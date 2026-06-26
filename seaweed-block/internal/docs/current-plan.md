@@ -1,118 +1,84 @@
-# Current Plan: Phase 81 Failback Service RPC
+# Current Plan: Phase 82 Failback Executor gRPC Runtime
 
 Status: complete.
 
 ## Goal
 
-Phase 80 exposed a master-owned failback runtime factory, but a separate
-executor process still needs a transport boundary to reach the master-owned
-Publisher. Phase 81 adds that boundary as a blockmaster FailbackService RPC,
-disabled by default.
+Phase 81 added a disabled-by-default blockmaster FailbackService RPC. Phase 82
+wires the failback executor to call that RPC as a runtime transport, still
+behind the existing explicit execution policy.
 
-The RPC is registered but not usable unless explicitly enabled:
-
-```text
---failback-runtime-rpc
-```
-
-Default installs do not pass that flag.
+Default behavior remains status-only. A gRPC address alone is rejected unless
+execution is explicitly requested.
 
 ## Deliverables
 
-### D1: Wire Contract
-
-Added protobuf service:
-
-```text
-service FailbackService {
-  rpc ExecuteFailback(FailbackRequest) returns (FailbackResponse);
-}
-```
-
-`FailbackRequest` carries:
-
-```text
-volume_id
-replica_id
-target_data_addr
-target_ctrl_addr
-expected_current_replica_id
-expected_current_epoch
-ack_eligible
-frontend_fenced_before_failback
-durable_frontier_covered
-no_cross_volume_identity_change
-evidence_refs
-```
-
-The request still carries no epoch to mint and no endpoint version. Those are
-authored only inside the master Publisher.
-
-### D2: Disabled-by-Default Gate
-
-Added blockmaster config/flag:
-
-```text
-Config.FailbackRuntimeRPC
---failback-runtime-rpc
-```
-
-Default:
-
-```text
-FailbackRuntimeRPC=false
-```
-
-When disabled, `ExecuteFailback` returns `FailedPrecondition` and does not
-mutate authority.
-
-### D3: Enabled Path
-
-When explicitly enabled, the handler delegates to:
-
-```text
-h.FailbackAuthorityRuntime().ExecuteFailback(...)
-```
-
-The enabled test proves:
-
-```text
-product-loop current authority -> ExecuteFailback -> Publisher line advanced
-authorityEpochAdvanced=true
-singlePrimaryAfterFailback=true
-publishTargetSwappedAfterFailback=true
-noStorageMutation=true
-```
-
-### D4: Gate
+### D1: gRPC Runtime Client
 
 Added:
 
 ```text
-scripts/run-phase81-failback-service-rpc-gate.sh
-testops/scenarios/failback-service-rpc-chain.yaml
+core/ops.GRPCFailbackRuntime
+core/ops.NewGRPCFailbackRuntime
+```
+
+The runtime maps `ops.FailbackRuntimeRequest` to:
+
+```text
+control.FailbackService.ExecuteFailback
+```
+
+and maps `FailbackResponse` back to `ops.FailbackRuntimeResult`.
+
+### D2: CLI Runtime Transport
+
+Added:
+
+```text
+sw-block ops failback-executor --failback-runtime-grpc-addr <blockmaster-addr>
+```
+
+Guardrails:
+
+```text
+--failback-runtime-grpc-addr requires --enable-execution
+--failback-runtime-url and --failback-runtime-grpc-addr are mutually exclusive
+--execution-policy is still required for any execution
+```
+
+The existing HTTP runtime remains supported.
+
+### D3: Gate
+
+Added:
+
+```text
+scripts/run-phase82-failback-executor-grpc-runtime-gate.sh
+testops/scenarios/failback-executor-grpc-runtime-chain.yaml
 ```
 
 The gate proves:
 
 ```text
-FailbackService is registered
-RPC is disabled by default
-flag default is false
-flag can opt in
-enabled RPC advances Publisher through master runtime
+gRPC runtime calls FailbackService
+request fields are mapped
+response terminal evidence is mapped
+CLI gRPC runtime writes failed_back status on terminal evidence
+gRPC runtime requires --enable-execution
+HTTP and gRPC transports are mutually exclusive
+HTTP runtime still works
 frontend publication remains false
 storage mutation remains false
 ```
 
 ## Non-Claims
 
-Phase 81 does not implement:
+Phase 82 does not implement:
 
 ```text
-chart-enabled failback RPC
+chart-enabled failback executor gRPC address
 automatic failback from the deployed controller loop
-failback executor HTTP/gRPC client to blockmaster
+default-enabled failback RPC
 blockvolume frontend switching
 frontend publication after failback
 storage rebuild/catch-up traffic
@@ -123,36 +89,38 @@ NVMe ANA behavior
 ## Verification
 
 ```text
-go test ./core/host/master -run "TestFailbackService|TestHostFailbackAuthorityRuntimeUsesLivePublisher" -count=1 -v
-go test ./cmd/blockmaster -run "TestParseFlags_FailbackRuntimeRPCDisabledByDefault|TestBlockmasterBareTopologyRegistersVolumeControlServices" -count=1 -v
+go test ./core/ops -run "TestGRPCFailbackRuntime" -count=1 -v
+go test ./cmd/sw-block -run "TestOpsFailbackExecutor(GRPCRuntimeWritesFailedBackStatus|RejectsGRPCRuntimeWithoutEnable|RejectsAmbiguousRuntimeTransports|RuntimeURLWritesFailedBackStatus)" -count=1 -v
 go test ./core/authority ./core/ops ./core/host/master ./cmd/blockmaster ./cmd/sw-block
 helm lint charts/seaweed-block
-"C:\Program Files\Git\bin\bash.exe" scripts/run-phase81-failback-service-rpc-gate.sh .
-C:\work\swblock.exe validate testops\scenarios\failback-service-rpc-chain.yaml
+"C:\Program Files\Git\bin\bash.exe" scripts/run-phase82-failback-executor-grpc-runtime-gate.sh .
+C:\work\swblock.exe validate testops\scenarios\failback-executor-grpc-runtime-chain.yaml
 git diff --check
 ```
 
 Terminal evidence:
 
 ```text
-phase81_failback_service_rpc_status=ok
-core_master_failback_service_tests=pass
-cmd_blockmaster_failback_service_tests=pass
-failback_service_default_disabled=true
-enabled_failback_service_advances_publisher=true
-failback_runtime_rpc_flag_default_false=true
-failback_runtime_rpc_flag_opt_in=true
-failback_service_registered=true
-authority_epoch_advanced=true
-single_primary_after_failback=true
-publish_target_swapped_after_failback=true
-public_rpc_enabled_by_default=false
+phase82_failback_executor_grpc_runtime_status=ok
+core_ops_grpc_failback_runtime_tests=pass
+cmd_failback_grpc_runtime_tests=pass
+grpc_runtime_calls_failback_service=true
+grpc_runtime_requires_address=true
+cmd_grpc_runtime_writes_failed_back_status=true
+cmd_grpc_runtime_requires_enable=true
+cmd_rejects_ambiguous_runtime_transports=true
+cmd_http_runtime_still_supported=true
+grpc_runtime_request_fields_mapped=true
+grpc_runtime_response_fields_mapped=true
+execution_policy_still_required=true
+http_grpc_runtime_mutually_exclusive=true
+authority_mutation_allowed_only_with_execution_policy=true
 frontend_publication_allowed=false
 storage_mutation_allowed=false
 ```
 
 ## Next
 
-The next phase should wire the failback executor to call this RPC when and only
-when execution policy is explicitly enabled, keeping default installs
-status-only.
+The next phase should add Helm/chart wiring for this transport while keeping it
+disabled by default, or run an integrated local blockmaster + executor smoke
+with both flags explicitly enabled.
