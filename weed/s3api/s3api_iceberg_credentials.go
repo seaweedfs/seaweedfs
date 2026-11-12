@@ -171,13 +171,14 @@ func tablePrefixSessionPolicy(bucket, prefix string, readOnly bool) (string, err
 			},
 			{
 				// Listing is granted on the bucket, so without the condition the
-				// session could enumerate every other table's object names.
+				// session could enumerate every other table's object names; the
+				// trailing slash keeps sibling tables like ns/t2 out.
 				"Effect":   "Allow",
 				"Action":   []string{"s3:ListBucket"},
 				"Resource": []string{fmt.Sprintf("arn:aws:s3:::%s", bucket)},
 				"Condition": map[string]interface{}{
 					"StringLike": map[string]interface{}{
-						"s3:prefix": []string{prefix, prefix + "/*"},
+						"s3:prefix": []string{prefix + "/", prefix + "/*"},
 					},
 				},
 			},

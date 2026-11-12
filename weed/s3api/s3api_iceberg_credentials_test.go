@@ -183,7 +183,9 @@ func TestTablePrefixSessionPolicyRestrictsListing(t *testing.T) {
 	}
 
 	prefixes := bucketStatement.Condition["StringLike"]["s3:prefix"]
-	want := map[string]bool{"analytics/events": true, "analytics/events/*": true}
+	// the table's directory, slash included: the bare prefix would also match
+	// sibling tables (analytics/events2/..., analytics/events-<uuid>/...)
+	want := map[string]bool{"analytics/events/": true, "analytics/events/*": true}
 	if len(prefixes) != len(want) {
 		t.Fatalf("s3:prefix = %v, want %v", prefixes, want)
 	}
