@@ -245,3 +245,10 @@ func (s *Server) currentMetadataBytes(ctx context.Context, getResp s3tables.GetT
 	}
 	return content, err
 }
+
+func notIcebergTable(getResp s3tables.GetTableResponse, tableName string) error {
+	if getResp.Format != "" && !strings.EqualFold(getResp.Format, s3tables.FormatIceberg) {
+		return fmt.Errorf("table %s is a %s table, not an Iceberg table", tableName, getResp.Format)
+	}
+	return nil
+}

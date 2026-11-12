@@ -252,6 +252,10 @@ func (s *Server) handleUpdateTable(w http.ResponseWriter, r *http.Request) {
 			writeError(w, reqErr.status, reqErr.errType, reqErr.message)
 			return
 		}
+		if formatErr := notIcebergTable(getResp, tableName); formatErr != nil {
+			writeError(w, http.StatusBadRequest, "BadRequestException", formatErr.Error())
+			return
+		}
 
 		location := tableLocation(getResp, bucketName, namespace, tableName)
 		locBucket, locPath, locErr := parseS3Location(location)

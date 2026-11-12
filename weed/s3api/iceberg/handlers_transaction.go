@@ -142,6 +142,9 @@ func (s *Server) prepareTableCommit(ctx context.Context, bucketName, bucketARN, 
 	if reqErr := s.authorizeCommit(ctx, bucketARN, namespace, tableName, identityName); reqErr != nil {
 		return nil, reqErr
 	}
+	if formatErr := notIcebergTable(getResp, tableName); formatErr != nil {
+		return nil, &icebergRequestError{http.StatusBadRequest, "BadRequestException", formatErr.Error()}
+	}
 
 	location := tableLocation(getResp, bucketName, namespace, tableName)
 	locBucket, locPath, locErr := parseS3Location(location)
