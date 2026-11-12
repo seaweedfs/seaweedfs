@@ -17,6 +17,8 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // registeredMetadata is a table's metadata.json with a schema and a snapshot,
@@ -364,6 +366,8 @@ func TestRegisterRefusesOversizedRemoteFilesAndNestedLocations(t *testing.T) {
 type failingFlipFiler struct {
 	*memFiler
 	failPath string
+	// failErr is what the failing flip answers (default: a plain error)
+	failErr error
 	// onFail runs as the failing flip is refused; beforeUpdate before every
 	// other update: each can land a concurrent write
 	onFail       func()
@@ -378,6 +382,9 @@ func (m *failingFlipFiler) UpdateEntry(ctx context.Context, in *filer_pb.UpdateE
 	if path.Join(in.Directory, in.Entry.Name) == m.failPath {
 		if m.onFail != nil {
 			m.onFail()
+		}
+		if m.failErr != nil {
+			return nil, m.failErr
 		}
 		return nil, errors.New("injected flip failure")
 	}
@@ -665,5 +672,102 @@ func TestInlineMetadataOverTheLimit(t *testing.T) {
 	}
 	if _, err := s.readMetadataDirFile(t.Context(), "warehouse", "finance/orders", path.Base(registeredLocation), uint64(len(registeredMetadata))); err != nil {
 		t.Fatalf("inline content at the limit: %v", err)
+	}
+}
+
+// A rollback restores a table only while it is the one the flip left; a later
+// write is kept, and so is the transaction's file.
+func TestARolledBackTransactionNeverOverwritesALaterWrite(t *testing.T) {
+	for _, when := range []string{"before the rollback", "during the restore's write"} {
+		t.Run(when, func(t *testing.T) {
+			fc := &failingFlipFiler{memFiler: newMemFiler(), failPath: s3tables.GetTablePath("warehouse", "finance", "b")}
+			seedNamespace(fc.memFiler, "warehouse", "finance", "alice")
+			seedRegisteredFile(fc.memFiler, []byte(registeredMetadata), false)
+			seedOwnedTable(fc.memFiler, "warehouse", "finance", "b", "alice")
+			s := NewServer(fc, nil)
+			registerLocationOnly(t, fc.memFiler, s)
+			ordersPath := s3tables.GetTablePath("warehouse", "finance", "orders")
+			concurrentWrite := func() {
+				var record map[string]any
+				_ = json.Unmarshal(fc.entries[ordersPath].Extended[s3tables.ExtendedKeyMetadata], &record)
+				record["versionToken"] = "a-later-write"
+				data, _ := json.Marshal(record)
+				fc.entries[ordersPath].Extended[s3tables.ExtendedKeyMetadata] = data
+			}
+			if when == "before the rollback" {
+				fc.onFail = concurrentWrite
+			} else {
+				conditional := 0
+				fc.beforeUpdate = func(p string, isConditional bool) {
+					if p == ordersPath && isConditional {
+						if conditional++; conditional == 2 { // the flip's, then the restore's
+							concurrentWrite()
+						}
+					}
+				}
+			}
+
+			body := `{"table-changes":[` +
+				`{"identifier":{"namespace":["finance"],"name":"orders"},"requirements":[],"updates":[{"action":"set-properties","updates":{"k":"v"}}]},` +
+				`{"identifier":{"namespace":["finance"],"name":"b"},"requirements":[],"updates":[{"action":"set-properties","updates":{"k":"v"}}]}]}`
+			r := httptest.NewRequest(http.MethodPost, "/v1/warehouse/transactions/commit", strings.NewReader(body))
+			r = mux.SetURLVars(r, map[string]string{"prefix": "warehouse"})
+			r = r.WithContext(s3_constants.SetIdentityNameInContext(r.Context(), "alice"))
+			w := httptest.NewRecorder()
+			s.handleCommitTransaction(w, r)
+			if w.Code < 400 {
+				t.Fatalf("transaction with a failing flip: status %d, want a failure", w.Code)
+			}
+			if !strings.Contains(string(fc.entries[ordersPath].Extended[s3tables.ExtendedKeyMetadata]), "a-later-write") {
+				t.Error("the rollback overwrote a write made after the flip")
+			}
+			location, _ := storedTableEntry(t, fc.memFiler, "orders")
+			if _, ok := fc.entries[path.Join(metadataDirPath("warehouse", "finance/orders"), path.Base(location))]; !ok || location == registeredLocation {
+				t.Errorf("orders points at %s: the transaction's file must stay while it is referenced", location)
+			}
+		})
+	}
+}
+
+// A table with no metadata location before the transaction keeps its change
+// and file, and the answer is 500 CommitStateUnknownException, not 409.
+func TestARolledBackTransactionKeepsTheFileOfATableItCannotRestore(t *testing.T) {
+	fc := &failingFlipFiler{memFiler: newMemFiler(), failPath: s3tables.GetTablePath("warehouse", "finance", "b"),
+		failErr: status.Error(codes.FailedPrecondition, "injected version race")}
+	seedNamespace(fc.memFiler, "warehouse", "finance", "alice")
+	seedOwnedTable(fc.memFiler, "warehouse", "finance", "b", "alice")
+	s := NewServer(fc, nil)
+	if err := fc.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
+		return s.tablesManager.Execute(context.Background(), s3tables.NewManagerClient(client), "CreateTable",
+			&s3tables.CreateTableRequest{TableBucketARN: buildTableBucketARN("warehouse"), Namespace: []string{"finance"}, Name: "fresh", Format: s3tables.FormatIceberg}, nil, "alice")
+	}); err != nil {
+		t.Fatal(err)
+	}
+	body := `{"table-changes":[` +
+		`{"identifier":{"namespace":["finance"],"name":"fresh"},"requirements":[],"updates":[{"action":"set-properties","updates":{"k":"v"}}]},` +
+		`{"identifier":{"namespace":["finance"],"name":"b"},"requirements":[],"updates":[{"action":"set-properties","updates":{"k":"v"}}]}]}`
+	r := httptest.NewRequest(http.MethodPost, "/v1/warehouse/transactions/commit", strings.NewReader(body))
+	r = mux.SetURLVars(r, map[string]string{"prefix": "warehouse"})
+	w := httptest.NewRecorder()
+	s.handleCommitTransaction(w, r.WithContext(s3_constants.SetIdentityNameInContext(r.Context(), "alice")))
+	if w.Code < 400 {
+		t.Fatalf("transaction with a failing flip: status %d, want a failure", w.Code)
+	}
+	location, _ := storedTableEntry(t, fc.memFiler, "fresh")
+	if location == "" {
+		t.Fatal("fresh has no metadata location: the transaction's change to it was not made")
+	}
+	if w.Code != http.StatusInternalServerError || !strings.Contains(w.Body.String(), "CommitStateUnknownException") {
+		t.Errorf("a transaction that kept a change answered %d %.200s, want 500 CommitStateUnknownException", w.Code, w.Body.String())
+	}
+	if _, ok := fc.entries["/buckets/"+strings.TrimPrefix(location, "s3://")]; !ok {
+		t.Errorf("fresh points at %s, which the rollback deleted", location)
+	}
+	lr := httptest.NewRequest(http.MethodGet, "/v1/warehouse/namespaces/finance/tables/fresh", nil)
+	lr = mux.SetURLVars(lr, map[string]string{"prefix": "warehouse", "namespace": "finance", "table": "fresh"})
+	lw := httptest.NewRecorder()
+	s.handleLoadTable(lw, lr.WithContext(s3_constants.SetIdentityNameInContext(lr.Context(), "alice")))
+	if lw.Code != http.StatusOK {
+		t.Errorf("load of fresh after the rollback: %d (%s)", lw.Code, lw.Body.String())
 	}
 }
