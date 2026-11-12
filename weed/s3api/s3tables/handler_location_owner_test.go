@@ -265,8 +265,9 @@ func TestLocationRaceBacksOut(t *testing.T) {
 		status, resp := runHandler(t, m, client, "RenameTable", &RenameTableRequest{
 			TableBucketARN: mustBucketARN(t), SourceNamespace: []string{"ns"}, SourceName: "c", DestNamespace: []string{"ns"}, DestName: "dest",
 		})
-		assert.Equal(t, http.StatusConflict, status, "%+v", resp)
-		require.True(t, client.planted)
+		// c has no stored location: the catalog refuses its rename before anything is written
+		assert.Equal(t, http.StatusBadRequest, status, "%+v", resp)
+		require.False(t, client.planted)
 		assert.Contains(t, fs.Get(nsPath, "c").Extended, ExtendedKeyMetadata)
 		if entry := fs.Get(nsPath, "dest"); entry != nil {
 			assert.NotContains(t, entry.Extended, ExtendedKeyMetadata)
