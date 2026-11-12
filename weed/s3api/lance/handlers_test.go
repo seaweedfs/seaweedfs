@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"path"
 	"strings"
 	"testing"
 	"time"
@@ -599,4 +600,71 @@ func TestDescribeTableInternalVendsWriteForTheVectorNamespace(t *testing.T) {
 			t.Errorf("%v: vended %q, want %q", tc.id, got, tc.want)
 		}
 	}
+}
+
+// actionsAuthenticator authenticates every request as name, holding actions.
+type actionsAuthenticator struct {
+	name    string
+	actions []string
+}
+
+func (a actionsAuthenticator) AuthenticateRequest(*http.Request) (string, interface{}, s3err.ErrorCode) {
+	return a.name, &struct {
+		Name    string
+		Actions []string
+	}{Name: a.name, Actions: a.actions}, s3err.ErrNone
+}
+
+func (actionsAuthenticator) DefaultAllow() bool { return false }
+
+func (actionsAuthenticator) AuthEnabled() bool { return true }
+
+// A register points a name at a dataset that exists: a location holding no
+// Lance dataset (nothing there, or a dropped table's root, which its drop
+// emptied) is refused, so a register never claims a location in the
+// catalog's stead; a location holding one (_versions/) registers.
+func TestRegisterNeedsALanceDataset(t *testing.T) {
+	h := newTestHarness(t)
+	h.createBucket(t, "analytics", s3tables.FormatLance)
+	h.mustDo(t, http.MethodPost, "/v1/namespace/analytics$sales/create", `{}`, http.StatusOK)
+
+	h.mustDo(t, http.MethodPost, "/v1/table/analytics$sales$empty/register", `{"location":"s3://analytics/sales/a"}`, http.StatusBadRequest)
+	// a caller who may not create there learns nothing about the location
+	server := NewServer(s3tables.NewManagerClient(h.filer.Client), actionsAuthenticator{name: "nobody", actions: []string{"s3tables:GetTable"}})
+	router := mux.NewRouter().SkipClean(true)
+	server.RegisterRoutes(router)
+	nobody := &testHarness{router: router, filer: h.filer, admin: h.admin, server: server}
+	if r := nobody.do(t, http.MethodPost, "/v1/table/analytics$sales$empty/register", `{"location":"s3://analytics/sales/a"}`); r.Code != http.StatusForbidden {
+		t.Errorf("register by a caller who may not create: %d (%s), want 403", r.Code, r.Body.String())
+	}
+
+	declared := decode[DeclareTableResponse](t,
+		h.mustDo(t, http.MethodPost, "/v1/table/analytics$sales$orders/declare", `{}`, http.StatusOK))
+	dir := "/buckets/" + strings.TrimPrefix(declared.Location, "s3://")
+	if h.filer.Get(path.Dir(dir), path.Base(dir)) == nil { // a declare at the name path made it already
+		h.filer.Put(path.Dir(dir), path.Base(dir), nil)
+	}
+	h.filer.Put(dir, versionsDir, nil)
+	h.filer.PutFile(dir+"/"+versionsDir, "1.manifest", time.Now())
+	h.mustDo(t, http.MethodPost, "/v1/table/analytics$sales$orders/drop", `{}`, http.StatusOK)
+	h.mustDo(t, http.MethodPost, "/v1/table/analytics$sales$dropped/register", `{"location":"`+declared.Location+`"}`, http.StatusBadRequest)
+
+	// a location in another namespace is refused alike whether a dataset is
+	// there or not: the register is no probe of other namespaces
+	h.mustDo(t, http.MethodPost, "/v1/namespace/analytics$secret/create", `{}`, http.StatusOK)
+	h.filer.Put("/buckets/analytics/secret", "ledger", nil)
+	h.filer.Put("/buckets/analytics/secret/ledger", versionsDir, nil)
+	h.filer.PutFile("/buckets/analytics/secret/ledger/"+versionsDir, "1.manifest", time.Now())
+	existing := h.do(t, http.MethodPost, "/v1/table/analytics$sales$probe/register", `{"location":"s3://analytics/secret/ledger"}`)
+	absent := h.do(t, http.MethodPost, "/v1/table/analytics$sales$probe/register", `{"location":"s3://analytics/secret/nothing"}`)
+	if existing.Code < 400 || existing.Code != absent.Code || existing.Body.String() != absent.Body.String() {
+		t.Errorf("register at another namespace's dataset: %d %s; at an absent path there: %d %s; want one refusal",
+			existing.Code, existing.Body.String(), absent.Code, absent.Body.String())
+	}
+
+	// positive control: a dataset written there registers
+	h.filer.Put("/buckets/analytics/sales", "imported", nil)
+	h.filer.Put("/buckets/analytics/sales/imported", versionsDir, nil)
+	h.filer.PutFile("/buckets/analytics/sales/imported/"+versionsDir, "1.manifest", time.Now())
+	h.mustDo(t, http.MethodPost, "/v1/table/analytics$sales$imported/register", `{"location":"s3://analytics/sales/imported"}`, http.StatusOK)
 }
