@@ -27,6 +27,7 @@ var (
 	ErrConcurrentUpdate  = errors.New("attribute changed concurrently")
 	ErrNameTaken         = errors.New("catalog name is taken")
 	ErrLocationInUse     = errors.New("location is in use by another table or view")
+	ErrLocationMove      = errors.New("a table's or view's location cannot be changed; commits write under the location it has")
 	// ErrPublishedRecordChanged is the ErrConcurrentUpdate a create returns
 	// when the record it wrote was already visible, and another caller changed
 	// it — updated it, or renamed it away — before the create could back it
