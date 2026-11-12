@@ -124,6 +124,15 @@ func (s *Server) authorizeCreateTable(ctx context.Context, bucketARN string, nam
 	})
 }
 
+// placeNewEntry is the catalog-assigned location of a new table or view; a
+// variable so tests can make two creates collide.
+var placeNewEntry = func(bucketName, entryPath string) string {
+	if warehouse := strings.TrimSuffix(os.Getenv("ICEBERG_WAREHOUSE"), "/"); warehouse != "" {
+		return fmt.Sprintf("%s/%s", warehouse, entryPath)
+	}
+	return fmt.Sprintf("s3://%s/%s", bucketName, entryPath)
+}
+
 // handleCreateTable creates a new table.
 func (s *Server) handleCreateTable(w http.ResponseWriter, r *http.Request) {
 	vars := mux.Vars(r)
@@ -159,31 +168,16 @@ func (s *Server) handleCreateTable(w http.ResponseWriter, r *http.Request) {
 	// A location the server picks is unique to the table, so its files never
 	// sit under a name a rename can hand to another table.
 	tablePath := path.Join(flattenNamespacePath(namespace), req.Name+"-"+tableUUID.String())
-	location := strings.TrimSuffix(req.Location, "/")
-	if location == "" {
-		if req.Properties != nil {
-			if warehouse := strings.TrimSuffix(req.Properties["warehouse"], "/"); warehouse != "" {
-				location = fmt.Sprintf("%s/%s", warehouse, tablePath)
-			}
-		}
-		if location == "" {
-			if warehouse := strings.TrimSuffix(os.Getenv("ICEBERG_WAREHOUSE"), "/"); warehouse != "" {
-				location = fmt.Sprintf("%s/%s", warehouse, tablePath)
-			}
-		}
-		if location == "" {
-			location = fmt.Sprintf("s3://%s/%s", bucketName, tablePath)
-		}
-	} else {
-		parsedBucket, parsedPath, err := parseS3Location(location)
-		if err != nil {
-			writeError(w, http.StatusBadRequest, "BadRequestException", "Invalid table location: "+err.Error())
-			return
-		}
-		if parsedPath == "" {
-			location = fmt.Sprintf("s3://%s/%s", parsedBucket, tablePath)
-		}
+	// The catalog assigns every new table's location, a fresh one per create:
+	// a create naming its own (the location field or property, stage-create or
+	// not) is refused before anything is written, and the client's warehouse
+	// property is not a location either. A location a client picks could be
+	// one another caller holds staged write credentials for.
+	if strings.TrimSpace(req.Location) != "" || strings.TrimSpace(req.Properties["location"]) != "" {
+		writeError(w, http.StatusBadRequest, "BadRequestException", s3tables.ErrClientTableLocation.Error())
+		return
 	}
+	location := placeNewEntry(bucketName, tablePath)
 
 	// Build proper Iceberg table metadata using iceberg-go types
 	metadata, err := newTableMetadata(tableUUID, location, req.Schema, req.partitionSpec(), req.writeOrder(), req.Properties)
@@ -331,7 +325,7 @@ func (s *Server) handleCreateTable(w http.ResponseWriter, r *http.Request) {
 
 	err = s.filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
 		mgrClient := s3tables.NewManagerClient(client)
-		return s.tablesManager.Execute(r.Context(), mgrClient, "CreateTable", createReq, &createResp, identityName)
+		return s.tablesManager.Execute(s3tables.WithCatalogAssignedLocation(r.Context()), mgrClient, "CreateTable", createReq, &createResp, identityName)
 	})
 	if err == nil && createResp.MetadataLocation != metadataLocation {
 		// Another create registered the name first.

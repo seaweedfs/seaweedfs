@@ -111,16 +111,17 @@ func (s *Server) handleUpdateTable(w http.ResponseWriter, r *http.Request) {
 		})
 		if err != nil {
 			if isS3TablesNotFound(err) {
-				location := fmt.Sprintf("s3://%s/%s", bucketName, path.Join(flattenNamespacePath(namespace), tableName))
+				location := placeNewEntry(bucketName, path.Join(flattenNamespacePath(namespace), tableName+"-"+uuid.New().String()))
 				tableUUID := generatedLegacyUUID
 				baseMetadataVersion := 0
 				baseMetadataLocation := ""
 				var baseMetadata table.Metadata
 
 				var latestMarker *stageCreateMarker
-				if stageCreateEnabled {
+				// only the caller's own stage, matched by its assign-uuid
+				if stagedUUID := assignedTableUUID(raw.Updates); stageCreateEnabled && stagedUUID != "" {
 					var markerErr error
-					latestMarker, markerErr = s.loadLatestStageCreateMarker(r.Context(), bucketName, namespace, tableName, assignedTableUUID(raw.Updates))
+					latestMarker, markerErr = s.loadLatestStageCreateMarker(r.Context(), bucketName, namespace, tableName, stagedUUID)
 					if markerErr != nil {
 						writeError(w, http.StatusInternalServerError, "InternalServerError", "Failed to load stage-create marker: "+markerErr.Error())
 						return

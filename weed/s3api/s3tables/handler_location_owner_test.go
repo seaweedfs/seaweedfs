@@ -385,3 +385,47 @@ func TestRecordGoneDropsItsMoveReservation(t *testing.T) {
 		reuse(t, m, fs, "d")
 	})
 }
+
+// assignedCtx is the context of a catalog call this process makes: the
+// Iceberg REST catalog and the Lance namespace pass the locations they were
+// assigned (or, for a register, existing files), which a client's CreateTable
+// or CreateView may not (WithCatalogAssignedLocation). Tests that are about
+// another rule set up their tables through it.
+func assignedCtx() context.Context {
+	return WithCatalogAssignedLocation(context.Background())
+}
+
+// A client's CreateTable or CreateView names no location: the catalog
+// assigns one. Naming one is refused with 400 and nothing is created; only
+// this process's own callers, which pass the location they were assigned, may.
+func TestAClientCreateNamesNoLocation(t *testing.T) {
+	fs, m := startRenameManager(t)
+	bucketARN := mustBucketARN(t)
+	nsPath := GetNamespacePath(renameTestBucket, "ns")
+	client := func(op string, req interface{}) error {
+		return m.Execute(context.Background(), NewManagerClient(fs.Client), op, req, nil, "")
+	}
+	for name, c := range map[string]struct {
+		op  string
+		req interface{}
+	}{
+		"iceberg table": {"CreateTable", &CreateTableRequest{TableBucketARN: bucketARN, Namespace: []string{"ns"}, Name: "mine", Format: FormatIceberg,
+			MetadataLocation: renameLocation("ns/mine/metadata/v1.metadata.json")}},
+		"lance table": {"CreateTable", &CreateTableRequest{TableBucketARN: bucketARN, Namespace: []string{"ns"}, Name: "mine2", Format: FormatLance,
+			MetadataLocation: renameLocation("ns/mine2")}},
+		"view": {"CreateView", &CreateViewRequest{TableBucketARN: bucketARN, Namespace: []string{"ns"}, Name: "mine3",
+			MetadataLocation: renameLocation("ns/mine3/metadata/v1.metadata.json")}},
+	} {
+		var s3Err *S3TablesError
+		if assert.ErrorAs(t, client(c.op, c.req), &s3Err, name) {
+			assert.Equal(t, ErrCodeInvalidRequest, s3Err.Type, name)
+		}
+	}
+	for _, name := range []string{"mine", "mine2", "mine3"} {
+		assert.Nil(t, fs.Get(nsPath, name), name)
+	}
+	// positive controls: a client create without a location, and the catalog's own call with one
+	require.NoError(t, client("CreateTable", &CreateTableRequest{TableBucketARN: bucketARN, Namespace: []string{"ns"}, Name: "plain", Format: FormatIceberg}))
+	require.NoError(t, m.Execute(assignedCtx(), NewManagerClient(fs.Client), "CreateTable", &CreateTableRequest{TableBucketARN: bucketARN, Namespace: []string{"ns"}, Name: "mine", Format: FormatIceberg,
+		MetadataLocation: renameLocation("ns/mine/metadata/v1.metadata.json")}, nil, ""))
+}

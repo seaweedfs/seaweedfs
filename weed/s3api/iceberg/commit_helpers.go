@@ -231,6 +231,13 @@ func (s *Server) finalizeCreateOnCommit(ctx context.Context, input createOnCommi
 		}
 	}
 
+	if strings.TrimSuffix(newMetadata.Location(), "/") != strings.TrimSuffix(input.location, "/") {
+		return nil, &icebergRequestError{
+			status:  http.StatusBadRequest,
+			errType: "BadRequestException",
+			message: s3tables.ErrClientTableLocation.Error(),
+		}
+	}
 	metadataBucket, metadataPath, err := parseS3Location(input.location)
 	if err != nil {
 		return nil, &icebergRequestError{
@@ -279,7 +286,7 @@ func (s *Server) finalizeCreateOnCommit(ctx context.Context, input createOnCommi
 	}
 	createErr := s.filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
 		mgrClient := s3tables.NewManagerClient(client)
-		return s.tablesManager.Execute(createCtx, mgrClient, "CreateTable", createReq, &createResp, input.identityName)
+		return s.tablesManager.Execute(s3tables.WithCatalogAssignedLocation(createCtx), mgrClient, "CreateTable", createReq, &createResp, input.identityName)
 	})
 	tableCreatedConcurrently := &icebergRequestError{
 		status:  http.StatusConflict,

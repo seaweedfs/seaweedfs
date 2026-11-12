@@ -19,7 +19,9 @@ import (
 // UUID, so it never lands on files another table left under its name.
 func TestCreateTableWithoutLocationUsesItsOwnDirectory(t *testing.T) {
 	const bucket = "warehouse"
-	for _, body := range []string{`{"name":"orders"}`, `{"name":"orders","location":"s3://warehouse"}`} {
+	// (a create naming the bare bucket was also placed there; a client
+	// location is now refused: TestARESTCreateNamesNoLocation)
+	for _, body := range []string{`{"name":"orders"}`} {
 		fc := newMemFiler()
 		seedNamespace(fc, bucket, "finance", "alice")
 		s := NewServer(fc, nil)
@@ -46,6 +48,47 @@ func TestCreateTableWithoutLocationUsesItsOwnDirectory(t *testing.T) {
 		if !strings.HasPrefix(created.MetadataLocation, want+"/metadata/") {
 			t.Errorf("%s: metadata-location = %q, want one under %s", body, created.MetadataLocation, want)
 		}
+	}
+}
+
+// A REST create names no location: the catalog assigns it. A create naming
+// one (the location field or property, stage-create or not, a table or a
+// view, even the bare bucket) is refused with 400 before anything is written.
+func TestARESTCreateNamesNoLocation(t *testing.T) {
+	t.Setenv("ICEBERG_ENABLE_STAGE_CREATE", "true")
+	const bucket = "warehouse"
+	for name, body := range map[string]string{
+		"location field":        `{"name":"mine","location":"s3://warehouse/finance/mine"}`,
+		"bare bucket":           `{"name":"mine","location":"s3://warehouse"}`,
+		"location property":     `{"name":"mine","properties":{"location":"s3://warehouse/finance/mine"}}`,
+		"stage-create":          `{"name":"mine","location":"s3://warehouse/finance/shared","stage-create":true}`,
+		"no location (control)": `{"name":"mine"}`,
+	} {
+		fc := &writeLogFiler{memFiler: newMemFiler()}
+		seedNamespace(fc.memFiler, bucket, "finance", "alice")
+		s := NewServer(fc, nil)
+		w := httptest.NewRecorder()
+		s.handleCreateTable(w, newCreateTableRequest(t, bucket, "finance", body, "alice"))
+		if name == "no location (control)" {
+			if w.Code != http.StatusOK {
+				t.Errorf("%s: status = %d (body: %s)", name, w.Code, w.Body.String())
+			}
+			continue
+		}
+		if w.Code != http.StatusBadRequest {
+			t.Errorf("%s: status = %d, want 400 (body: %s)", name, w.Code, w.Body.String())
+		}
+		if len(fc.created) != 0 {
+			t.Errorf("%s: a refused create wrote %v", name, fc.created)
+		}
+	}
+	fc := &writeLogFiler{memFiler: newMemFiler()}
+	seedNamespace(fc.memFiler, bucket, "finance", "alice")
+	s := NewServer(fc, nil)
+	w := httptest.NewRecorder()
+	s.handleCreateView(w, withActions(createViewAt(t, "v", "s3://warehouse/finance/v"), "alice", creatorActions...))
+	if w.Code != http.StatusBadRequest || len(fc.created) != 0 {
+		t.Errorf("create view naming a location: status = %d, wrote %v; want 400 and nothing", w.Code, fc.created)
 	}
 }
 
@@ -216,5 +259,93 @@ func raceAtSecondLookup(fc *memFiler, record string, create func()) {
 			fc.onLookup = nil
 			create()
 		}
+	}
+}
+
+// A create commit's metadata names the location the catalog assigned it: a
+// set-location elsewhere would have the table's files claimed at one location
+// and written at another, and is refused with 400.
+func TestACreateCommitCannotSetAnotherLocation(t *testing.T) {
+	t.Setenv("ICEBERG_ENABLE_STAGE_CREATE", "true")
+	fc := newMemFiler()
+	seedNamespace(fc, "warehouse", "finance", "alice")
+	s := NewServer(fc, nil)
+	commit := func(name, updates string) (int, string) {
+		r := httptest.NewRequest(http.MethodPost, "/v1/warehouse/namespaces/finance/tables/"+name,
+			strings.NewReader(`{"requirements":[{"type":"assert-create"}],"updates":[`+updates+`]}`))
+		r = mux.SetURLVars(r, map[string]string{"prefix": "warehouse", "namespace": "finance", "table": name})
+		w := httptest.NewRecorder()
+		s.handleUpdateTable(w, withActions(r, "alice", "s3tables:CreateTable", "s3tables:UpdateTable", "s3tables:GetTable"))
+		return w.Code, w.Body.String()
+	}
+	if code, body := commit("moved", `{"action":"set-location","location":"s3://warehouse/finance/elsewhere"}`); code != http.StatusBadRequest {
+		t.Errorf("create commit with a set-location elsewhere: %d (%.200s), want 400", code, body)
+	}
+	if _, ok := fc.entries[s3tables.GetTablePath("warehouse", "finance", "moved")]; ok {
+		t.Error("a refused create commit left a catalog record")
+	}
+	// positive control: the same create commit without it
+	if code, body := commit("kept", ""); code != http.StatusOK {
+		t.Errorf("create commit: %d (%.200s), want 200", code, body)
+	}
+}
+
+// A create commit picks up a stage only by the UUID that stage assigned: a
+// commit without assign-uuid, or with another UUID, is placed at a fresh
+// location of its own, never at a location another caller staged (and holds
+// write credentials for). The stager's own commit, carrying the staged UUID
+// as PyIceberg and Java send it, still lands on its stage.
+func TestACreateCommitTakesOnlyItsOwnStage(t *testing.T) {
+	t.Setenv("ICEBERG_ENABLE_STAGE_CREATE", "true")
+	fc := newMemFiler()
+	seedNamespace(fc, "warehouse", "finance", "alice")
+	s := NewServer(fc, nil)
+	stage := func(name string) (location, tableUUID string) {
+		w := httptest.NewRecorder()
+		s.handleCreateTable(w, newCreateTableRequest(t, "warehouse", "finance", `{"name":"`+name+`","stage-create":true}`, "alice"))
+		if w.Code != http.StatusOK {
+			t.Fatalf("stage %s: %d (%.200s)", name, w.Code, w.Body.String())
+		}
+		var res struct {
+			Metadata struct {
+				Location  string `json:"location"`
+				TableUUID string `json:"table-uuid"`
+			} `json:"metadata"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &res); err != nil || res.Metadata.Location == "" {
+			t.Fatalf("stage %s: no location in %.200s (%v)", name, w.Body.String(), err)
+		}
+		return strings.TrimSuffix(res.Metadata.Location, "/"), res.Metadata.TableUUID
+	}
+	commit := func(caller, name, updates string) (int, string) {
+		r := httptest.NewRequest(http.MethodPost, "/v1/warehouse/namespaces/finance/tables/"+name,
+			strings.NewReader(`{"requirements":[{"type":"assert-create"}],"updates":[`+updates+`]}`))
+		r = mux.SetURLVars(r, map[string]string{"prefix": "warehouse", "namespace": "finance", "table": name})
+		w := httptest.NewRecorder()
+		s.handleUpdateTable(w, withActions(r, caller, "s3tables:CreateTable", "s3tables:UpdateTable", "s3tables:GetTable"))
+		var res struct {
+			MetadataLocation string `json:"metadata-location"`
+		}
+		_ = json.Unmarshal(w.Body.Bytes(), &res)
+		return w.Code, res.MetadataLocation
+	}
+
+	staged, _ := stage("orders")
+	code, got := commit("bob", "orders", "")
+	if code != http.StatusOK {
+		t.Fatalf("bob's create commit: %d, want 200", code)
+	}
+	if strings.HasPrefix(got, staged+"/") {
+		t.Errorf("bob's create commit landed on alice's staged location %s", got)
+	}
+	if !strings.HasPrefix(got, "s3://warehouse/finance/orders-") {
+		t.Errorf("a create commit without a stage is placed at %s, want a fresh finance/orders-<uuid>", got)
+	}
+
+	// positive control: the stager's own commit names the staged UUID
+	staged, stagedUUID := stage("invoices")
+	code, got = commit("alice", "invoices", `{"action":"assign-uuid","uuid":"`+stagedUUID+`"}`)
+	if code != http.StatusOK || !strings.HasPrefix(got, staged+"/") {
+		t.Errorf("the stager's create commit: %d at %s, want 200 at %s", code, got, staged)
 	}
 }

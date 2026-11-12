@@ -23,10 +23,11 @@ import (
 )
 
 var (
-	ErrAttributeNotFound = errors.New("attribute not found")
-	ErrConcurrentUpdate  = errors.New("attribute changed concurrently")
-	ErrNameTaken         = errors.New("catalog name is taken")
-	ErrLocationInUse     = errors.New("location is in use by another table or view")
+	ErrAttributeNotFound   = errors.New("attribute not found")
+	ErrConcurrentUpdate    = errors.New("attribute changed concurrently")
+	ErrNameTaken           = errors.New("catalog name is taken")
+	ErrLocationInUse       = errors.New("location is in use by another table or view")
+	ErrClientTableLocation = errors.New("a new table's or view's location is assigned by the catalog; to use existing files, register their metadata")
 	// ErrPublishedRecordChanged is the ErrConcurrentUpdate a create returns
 	// when the record it wrote was already visible, and another caller changed
 	// it — updated it, or renamed it away — before the create could back it
@@ -1460,4 +1461,17 @@ func (h *S3TablesHandler) entryExists(ctx context.Context, client filer_pb.Seawe
 		Name:      name,
 	})
 	return err == nil
+}
+
+type catalogAssignedLocationKey struct{}
+
+// WithCatalogAssignedLocation marks an in-process catalog call whose location
+// the catalog assigned or checked; client CreateTable/CreateView may not name one.
+func WithCatalogAssignedLocation(ctx context.Context) context.Context {
+	return context.WithValue(ctx, catalogAssignedLocationKey{}, true)
+}
+
+func catalogAssignedLocation(ctx context.Context) bool {
+	v, _ := ctx.Value(catalogAssignedLocationKey{}).(bool)
+	return v
 }

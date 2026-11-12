@@ -146,7 +146,7 @@ func TestUpdateLocationIsCheckedAfterAuthorization(t *testing.T) {
 	m.SetTrusted(false)
 	m.SetDefaultAllow(false)
 	stranger := &testIdentity{Name: "stranger", Account: &testIdentityAccount{Id: "stranger"}}
-	ctx := s3_constants.SetIdentityInContext(context.Background(), stranger)
+	ctx := s3_constants.SetIdentityInContext(assignedCtx(), stranger)
 
 	err := updateTableAt(ctx, t, m, fs, "ns2", "s3://"+renameTestBucket+"/ns/elsewhere/metadata/v4.metadata.json")
 	require.Error(t, err)
@@ -159,14 +159,14 @@ func renameViewAcrossNamespaces(t *testing.T) (*s3tablestest.MemFiler, *Manager)
 	fs, m := startRenameManager(t)
 	seedView(t, fs, "v")
 	addRenameNamespace(t, fs, "ns2")
-	require.NoError(t, m.Execute(context.Background(), NewManagerClient(fs.Client), "RenameView", &RenameTableRequest{
+	require.NoError(t, m.Execute(assignedCtx(), NewManagerClient(fs.Client), "RenameView", &RenameTableRequest{
 		TableBucketARN: mustBucketARN(t), SourceNamespace: []string{"ns"}, SourceName: "v", DestNamespace: []string{"ns2"}, DestName: "v",
 	}, nil, ""))
 	return fs, m
 }
 
 func updateViewAt(t *testing.T, m *Manager, fs *s3tablestest.MemFiler, location string) error {
-	return m.Execute(context.Background(), NewManagerClient(fs.Client), "UpdateView", &UpdateViewRequest{TableBucketARN: mustBucketARN(t),
+	return m.Execute(assignedCtx(), NewManagerClient(fs.Client), "UpdateView", &UpdateViewRequest{TableBucketARN: mustBucketARN(t),
 		Namespace: []string{"ns2"}, Name: "v", MetadataVersion: 2, MetadataLocation: location}, nil, "")
 }
 

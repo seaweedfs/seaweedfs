@@ -30,7 +30,7 @@ func seedVectorBucket(t *testing.T, fs *s3tablestest.MemFiler, format string) *M
 	trusted.SetTrusted(true)
 	run := func(operation string, req interface{}) {
 		t.Helper()
-		require.NoError(t, trusted.Execute(context.Background(), NewManagerClient(fs.Client), operation, req, nil, ""))
+		require.NoError(t, trusted.Execute(assignedCtx(), NewManagerClient(fs.Client), operation, req, nil, ""))
 	}
 	arn := vectorTestARN(t)
 	run("CreateTableBucket", &CreateTableBucketRequest{Name: vectorTestBucket, Format: format})
@@ -50,7 +50,7 @@ func seedVectorBucket(t *testing.T, fs *s3tablestest.MemFiler, format string) *M
 func getTestTable(t *testing.T, m *Manager, fs *s3tablestest.MemFiler, namespace, name string) (*GetTableResponse, error) {
 	t.Helper()
 	var resp GetTableResponse
-	err := m.Execute(context.Background(), NewManagerClient(fs.Client), "GetTable", &GetTableRequest{
+	err := m.Execute(assignedCtx(), NewManagerClient(fs.Client), "GetTable", &GetTableRequest{
 		TableBucketARN: vectorTestARN(t), Namespace: []string{namespace}, Name: name}, &resp, "")
 	return &resp, err
 }
@@ -129,7 +129,7 @@ func TestVectorNamespaceRefusesUntrustedWrites(t *testing.T) {
 		assert.Error(t, err, "%s/%s should not exist", absent[0], absent[1])
 	}
 	var tags ListTagsForResourceResponse
-	require.NoError(t, trusted.Execute(context.Background(), NewManagerClient(fs.Client), "ListTagsForResource",
+	require.NoError(t, trusted.Execute(assignedCtx(), NewManagerClient(fs.Client), "ListTagsForResource",
 		&ListTagsForResourceRequest{ResourceARN: before.TableARN}, &tags, ""))
 	assert.Equal(t, map[string]string{"k": "v"}, tags.Tags)
 }
@@ -188,7 +188,7 @@ func TestVectorNamespaceAllowsReadsAndExistingCreate(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, before.VersionToken, after.VersionToken)
 
-	require.NoError(t, trusted.Execute(context.Background(), NewManagerClient(fs.Client), "DeleteTable",
+	require.NoError(t, trusted.Execute(assignedCtx(), NewManagerClient(fs.Client), "DeleteTable",
 		&DeleteTableRequest{TableBucketARN: arn, Namespace: vector, Name: "idx"}, nil, ""), "the trusted path stays writable")
 }
 
@@ -249,7 +249,7 @@ func TestVectorNamespaceDenialHidesBucketFormat(t *testing.T) {
 // its gate refuses the vector namespace as the create itself would.
 func TestAuthorizeCreateTableRefusesVectorNamespace(t *testing.T) {
 	identity := &testIdentity{Name: "reader", Account: &testIdentityAccount{Id: "reader"}, Actions: []string{"s3tables:*"}}
-	ctx := s3_constants.SetIdentityInContext(context.Background(), identity)
+	ctx := s3_constants.SetIdentityInContext(assignedCtx(), identity)
 	req := &CreateTableRequest{TableBucketARN: vectorTestARN(t), Namespace: []string{VectorIndexNamespace}, Name: "fresh"}
 
 	lanceFS := s3tablestest.Start(t)

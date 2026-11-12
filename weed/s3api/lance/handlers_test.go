@@ -341,7 +341,7 @@ func TestIcebergTablesAreInvisible(t *testing.T) {
 
 	manager := h.admin
 	var created s3tables.CreateTableResponse
-	err := manager.Execute(t.Context(), s3tables.NewManagerClient(h.filer.Client), "CreateTable", &s3tables.CreateTableRequest{
+	err := manager.Execute(s3tables.WithCatalogAssignedLocation(t.Context()), s3tables.NewManagerClient(h.filer.Client), "CreateTable", &s3tables.CreateTableRequest{
 		TableBucketARN:   h.bucketARN(t, "analytics"),
 		Namespace:        []string{"sales"},
 		Name:             "ledger",
@@ -524,17 +524,18 @@ func TestDeregisterAndReregisterNeedUpdateTable(t *testing.T) {
 		t.Fatal("a refused register brought the table back")
 	}
 
-	// Without GetTable the table looks absent, but CreateTable still returns it.
+	// Without GetTable the table looks absent; CreateTable of a name that exists
+	// answers 409 to a caller who may not read it (it returns nothing about the
+	// table), so the register stops there and the table stays deregistered.
 	blindServer := NewServer(s3tables.NewManagerClient(h.filer.Client), createOnlyAuthenticator{noRead: true})
 	blindServer.SetCredentialVendor(recordingVendor{})
 	blindRouter := mux.NewRouter().SkipClean(true)
 	blindServer.RegisterRoutes(blindRouter)
 	blind := &testHarness{router: blindRouter, filer: h.filer, admin: h.admin, server: blindServer}
 
-	blind.mustDo(t, http.MethodPost, "/v1/table/lnc$ns$theirs/register", `{"location":"s3://lnc/ns/theirs"}`, http.StatusNotFound)
-	if got := blind.vendedKey(t, "/v1/table/lnc$ns$theirs/declare", ""); got == "read-write" {
-		t.Error("a declare that found an unreadable table vended write credentials")
-	}
+	blind.mustDo(t, http.MethodPost, "/v1/table/lnc$ns$theirs/register", `{"location":"s3://lnc/ns/theirs"}`, http.StatusConflict)
+	// a declare that finds an unreadable table vends nothing: 409, no credentials
+	blind.mustDo(t, http.MethodPost, "/v1/table/lnc$ns$theirs/declare", `{}`, http.StatusConflict)
 	if h.filer.Get("/buckets/lnc/ns/theirs", deregisteredMarker) == nil {
 		t.Fatal("a caller without GetTable brought the table back")
 	}

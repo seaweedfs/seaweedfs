@@ -66,13 +66,13 @@ func startRenameManager(t *testing.T) (*s3tablestest.MemFiler, *Manager) {
 
 func runRename(t *testing.T, m *Manager, fs *s3tablestest.MemFiler, req *RenameTableRequest) error {
 	t.Helper()
-	return m.Execute(context.Background(), NewManagerClient(fs.Client), "RenameTable", req, nil, "")
+	return m.Execute(assignedCtx(), NewManagerClient(fs.Client), "RenameTable", req, nil, "")
 }
 
 func runGetTable(t *testing.T, m *Manager, fs *s3tablestest.MemFiler, namespace, name string) (*GetTableResponse, error) {
 	t.Helper()
 	resp := &GetTableResponse{}
-	err := m.Execute(context.Background(), NewManagerClient(fs.Client), "GetTable", &GetTableRequest{
+	err := m.Execute(assignedCtx(), NewManagerClient(fs.Client), "GetTable", &GetTableRequest{
 		TableBucketARN: mustBucketARN(t),
 		Namespace:      []string{namespace},
 		Name:           name,
@@ -260,7 +260,7 @@ func TestRenameTableDestNamespaceUnauthorized(t *testing.T) {
 	fs.Put(GetTableBucketPath(renameTestBucket), "dest", map[string][]byte{ExtendedKeyMetadata: destNsMeta})
 
 	mover := &testIdentity{Name: "mover", Account: &testIdentityAccount{Id: "mover"}}
-	ctx := s3_constants.SetIdentityInContext(context.Background(), mover)
+	ctx := s3_constants.SetIdentityInContext(assignedCtx(), mover)
 	err := m.Execute(ctx, NewManagerClient(fs.Client), "RenameTable", &RenameTableRequest{
 		TableBucketARN:  mustBucketARN(t),
 		SourceNamespace: []string{"ns"},

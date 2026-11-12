@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"os"
 	"path"
 	"strings"
 	"time"
@@ -102,31 +101,13 @@ func (s *Server) handleCreateView(w http.ResponseWriter, r *http.Request) {
 	identityName := s3_constants.GetIdentityNameFromContext(r)
 
 	viewPath := path.Join(flattenNamespacePath(namespace), req.Name+"-"+uuid.NewString())
-	location := strings.TrimSuffix(req.Location, "/")
-	if location == "" {
-		if req.Properties != nil {
-			if warehouse := strings.TrimSuffix(req.Properties["warehouse"], "/"); warehouse != "" {
-				location = fmt.Sprintf("%s/%s", warehouse, viewPath)
-			}
-		}
-		if location == "" {
-			if warehouse := strings.TrimSuffix(os.Getenv("ICEBERG_WAREHOUSE"), "/"); warehouse != "" {
-				location = fmt.Sprintf("%s/%s", warehouse, viewPath)
-			}
-		}
-		if location == "" {
-			location = fmt.Sprintf("s3://%s/%s", bucketName, viewPath)
-		}
-	} else {
-		parsedBucket, parsedPath, err := parseS3Location(location)
-		if err != nil {
-			writeError(w, http.StatusBadRequest, "BadRequestException", "Invalid view location: "+err.Error())
-			return
-		}
-		if parsedPath == "" {
-			location = fmt.Sprintf("s3://%s/%s", parsedBucket, viewPath)
-		}
+	// The catalog assigns every new view's location, a fresh one per create
+	// (see handleCreateTable); a create naming its own is refused.
+	if strings.TrimSpace(req.Location) != "" || strings.TrimSpace(req.Properties["location"]) != "" {
+		writeError(w, http.StatusBadRequest, "BadRequestException", s3tables.ErrClientTableLocation.Error())
+		return
 	}
+	location := placeNewEntry(bucketName, viewPath)
 
 	metadataBucket, metadataPath, err := parseS3Location(location)
 	if err != nil {
@@ -187,7 +168,7 @@ func (s *Server) handleCreateView(w http.ResponseWriter, r *http.Request) {
 	var createResp s3tables.CreateViewResponse
 	err = s.filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
 		mgrClient := s3tables.NewManagerClient(client)
-		return s.tablesManager.Execute(r.Context(), mgrClient, "CreateView", createReq, &createResp, identityName)
+		return s.tablesManager.Execute(s3tables.WithCatalogAssignedLocation(r.Context()), mgrClient, "CreateView", createReq, &createResp, identityName)
 	})
 	if err != nil {
 		if isViewAlreadyExists(err) {

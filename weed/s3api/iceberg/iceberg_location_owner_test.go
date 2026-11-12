@@ -89,8 +89,15 @@ func TestCreatePathsRefuseAnotherTablesLocation(t *testing.T) {
 
 			w := run(s, metadataLocation)
 
-			if w.Code != http.StatusConflict {
-				t.Errorf("status = %d, want %d (body: %s)", w.Code, http.StatusConflict, w.Body.String())
+			// the catalog refuses any client location on a create with 400
+			// (ErrClientTableLocation), before anything is read or written;
+			// a register names existing metadata and meets the claim (409)
+			want := http.StatusBadRequest
+			if name == "register" {
+				want = http.StatusConflict
+			}
+			if w.Code != want {
+				t.Errorf("status = %d, want %d (body: %s)", w.Code, want, w.Body.String())
 			}
 			if len(fc.created) != 0 {
 				t.Errorf("refused create wrote %v", fc.created)

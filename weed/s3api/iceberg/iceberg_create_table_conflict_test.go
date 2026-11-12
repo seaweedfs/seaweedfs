@@ -114,6 +114,12 @@ type conflictEnv struct {
 
 func newConflictEnv(t *testing.T) *conflictEnv {
 	t.Helper()
+	// Every create lands on conflictLocation, as two creates naming one
+	// location did before client locations were refused, so the
+	// catalog's placement is what the races here share.
+	placed := placeNewEntry
+	placeNewEntry = func(string, string) string { return conflictLocation }
+	t.Cleanup(func() { placeNewEntry = placed })
 	filer := s3tablestest.Start(t)
 	hooks := &filerHooks{}
 	server := NewServer(hookedFiler{base: s3tables.NewManagerClient(filer.Client), hooks: hooks}, openAuthenticator{})
@@ -134,7 +140,7 @@ func newConflictEnv(t *testing.T) *conflictEnv {
 
 func (e *conflictEnv) adminDo(op string, req, resp interface{}) {
 	e.t.Helper()
-	if err := e.admin.Execute(e.t.Context(), s3tables.NewManagerClient(e.filer.Client), op, req, resp, ""); err != nil {
+	if err := e.admin.Execute(s3tables.WithCatalogAssignedLocation(e.t.Context()), s3tables.NewManagerClient(e.filer.Client), op, req, resp, ""); err != nil {
 		e.t.Fatalf("%s: %v", op, err)
 	}
 }
@@ -358,7 +364,7 @@ func TestCreateTableKeepsUnregisteredMetadataFile(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	rec := e.createTable(conflictTableBody("col", `"location":"`+conflictLocation+`"`))
+	rec := e.createTable(conflictTableBody("col", ""))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("create = %d (%s)", rec.Code, rec.Body.String())
 	}
@@ -399,7 +405,7 @@ func TestConcurrentCreateTableHasOneWinner(t *testing.T) {
 			defer done.Done()
 			ready.Done()
 			<-start
-			rec := e.createTable(conflictTableBody(fmt.Sprintf("col_%d", i), `"location":"`+conflictLocation+`"`))
+			rec := e.createTable(conflictTableBody(fmt.Sprintf("col_%d", i), ""))
 			codes[i] = rec.Code
 		}()
 	}
@@ -450,7 +456,7 @@ func TestConcurrentCreateTableHasOneWinner(t *testing.T) {
 func TestOverlappingCreatesStageApart(t *testing.T) {
 	e := newConflictEnv(t)
 	body := func(column string) string {
-		return conflictTableBody(column, `"location":"`+conflictLocation+`"`)
+		return conflictTableBody(column, "")
 	}
 	isMetadataFile := func(in *filer_pb.CreateEntryRequest) bool {
 		return !in.Entry.IsDirectory && strings.HasSuffix(in.Entry.Name, ".metadata.json")
@@ -550,7 +556,7 @@ func TestCreateTableDiscardsFileWhenNameWasTakenMidFlight(t *testing.T) {
 				e.registerWinner(winnerLocation, winnerUUID)
 			}
 
-			rec := e.createTable(conflictTableBody("col", `"location":"`+conflictLocation+`"`))
+			rec := e.createTable(conflictTableBody("col", ""))
 			if !registered {
 				t.Fatal("the competing registration never ran")
 			}
@@ -572,7 +578,7 @@ func TestCreateTableDiscardsFileWhenNameWasTakenMidFlight(t *testing.T) {
 func TestLosingCreateKeepsReplacementAtReusedPath(t *testing.T) {
 	for name, create := range map[string]func(t *testing.T, e *conflictEnv){
 		"create table": func(t *testing.T, e *conflictEnv) {
-			if rec := e.createTable(conflictTableBody("col", `"location":"`+conflictLocation+`"`)); rec.Code != http.StatusConflict {
+			if rec := e.createTable(conflictTableBody("col", "")); rec.Code != http.StatusConflict {
 				t.Fatalf("create = %d (%s), want 409", rec.Code, rec.Body.String())
 			}
 		},
@@ -651,7 +657,7 @@ func TestCreateTableStagedFileOnRegistrationFailure(t *testing.T) {
 			return nil
 		}
 
-		rec := e.createTable(conflictTableBody("col", `"location":"`+conflictLocation+`"`))
+		rec := e.createTable(conflictTableBody("col", ""))
 		if rec.Code != http.StatusInternalServerError {
 			t.Fatalf("create = %d (%s), want 500", rec.Code, rec.Body.String())
 		}
@@ -672,7 +678,7 @@ func TestCreateTableStagedFileOnRegistrationFailure(t *testing.T) {
 			e.adminDo("DeleteNamespace", &s3tables.DeleteNamespaceRequest{TableBucketARN: e.arn, Namespace: []string{conflictNamespace}}, nil)
 		}
 
-		rec := e.createTable(conflictTableBody("col", `"location":"`+conflictLocation+`"`))
+		rec := e.createTable(conflictTableBody("col", ""))
 		if !revoked {
 			t.Fatal("the namespace was never removed")
 		}
@@ -719,7 +725,7 @@ func (e *conflictEnv) armSurvivingConflict(compete func(e *conflictEnv)) *bool {
 func TestCreateKeepsFileOfRecordThatSurvivedConflict(t *testing.T) {
 	creates := map[string]func(t *testing.T, e *conflictEnv) (int, string){
 		"create table": func(t *testing.T, e *conflictEnv) (int, string) {
-			rec := e.createTable(conflictTableBody("col", `"location":"`+conflictLocation+`"`))
+			rec := e.createTable(conflictTableBody("col", ""))
 			if rec.Code == http.StatusOK {
 				return rec.Code, ""
 			}
@@ -829,7 +835,7 @@ func TestCreateFailingToUnmarkRecordAnotherAdopted(t *testing.T) {
 				}
 			}
 
-			rec := e.createTable(conflictTableBody("col", `"location":"`+conflictLocation+`"`))
+			rec := e.createTable(conflictTableBody("col", ""))
 			if !adopted {
 				t.Fatal("the competing create never adopted the marked record")
 			}
@@ -902,7 +908,7 @@ func (e *conflictEnv) finalizeInput(tableUUID uuid.UUID) createOnCommitInput {
 // not the v1.metadata.json the winner's catalog record points at.
 func TestFinalizeCreateOnCommitLosesToExistingTable(t *testing.T) {
 	e := newConflictEnv(t)
-	if rec := e.createTable(conflictTableBody("winner_col", `"location":"`+conflictLocation+`"`)); rec.Code != http.StatusOK {
+	if rec := e.createTable(conflictTableBody("winner_col", "")); rec.Code != http.StatusOK {
 		t.Fatalf("create = %d (%s)", rec.Code, rec.Body.String())
 	}
 	record := e.mustRecord()

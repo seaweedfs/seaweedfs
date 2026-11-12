@@ -150,7 +150,7 @@ func storedMetadata(t *testing.T, s *Server, fc *memFiler, name string) *s3table
 	t.Helper()
 	var getResp s3tables.GetTableResponse
 	err := fc.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
-		return s.tablesManager.Execute(context.Background(), s3tables.NewManagerClient(client), "GetTable", &s3tables.GetTableRequest{
+		return s.tablesManager.Execute(s3tables.WithCatalogAssignedLocation(context.Background()), s3tables.NewManagerClient(client), "GetTable", &s3tables.GetTableRequest{
 			TableBucketARN: buildTableBucketARN(registerTestBucket),
 			Namespace:      []string{"finance"},
 			Name:           name,
@@ -227,7 +227,7 @@ func TestLoadTableReadsMetadataFileOfOlderRegistration(t *testing.T) {
 
 	// The record an older RegisterTable left: the location and nothing else.
 	err := fc.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
-		return s.tablesManager.Execute(context.Background(), s3tables.NewManagerClient(client), "RegisterTable", &s3tables.RegisterTableRequest{
+		return s.tablesManager.Execute(s3tables.WithCatalogAssignedLocation(context.Background()), s3tables.NewManagerClient(client), "RegisterTable", &s3tables.RegisterTableRequest{
 			TableBucketARN:   buildTableBucketARN(registerTestBucket),
 			Namespace:        []string{"finance"},
 			Name:             "events",
