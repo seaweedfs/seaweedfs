@@ -221,6 +221,14 @@ type WFS struct {
 	// Must be waited on before unmount cleanup to prevent data loss.
 	asyncFlushWg sync.WaitGroup
 
+	// metaFollowWg tracks the metadata subscription goroutine and
+	// metaFollowCancel ends it. Unmount closes the meta cache the follow writes
+	// into, so it has to be joined first: an event that lands after the cache
+	// is closed is the mount aborting on its own way out.
+	metaFollowMu     sync.Mutex
+	metaFollowCancel context.CancelFunc
+	metaFollowWg     sync.WaitGroup
+
 	// entryChanged is notified of every applied metadata event, for a front
 	// end that has to push invalidations to its own client.
 	entryChangeMu   sync.RWMutex
@@ -372,6 +380,8 @@ func NewSeaweedFileSystem(option *Option) *WFS {
 				asyncDrained = false
 			}
 		}
+		// End the metadata follow before closing the cache it writes into.
+		wfs.stopMetadataFollow()
 		wfs.metaCache.Shutdown()
 		if asyncDrained {
 			os.RemoveAll(option.getUniqueCacheDirForWrite())
@@ -520,15 +530,7 @@ func (wfs *WFS) StartBackgroundTasks() error {
 	}
 
 	startTime := time.Now()
-	go meta_cache.SubscribeMetaEvents(wfs.metaCache, wfs.signature, wfs, wfs.metadataLogLookupFn(), wfs.option.FilerMountRootPath, startTime.UnixNano(), wfs.option.WritebackCache, func(lastTsNs int64, err error) {
-		glog.Warningf("meta events follow retry from %v: %v", time.Unix(0, lastTsNs), err)
-		// A subscription gap may have dropped events, so distrust every cached
-		// listing. Reset the flags first (safe — it never deletes entries), then
-		// wipe the root's stale children through the apply loop so the delete
-		// cannot strand a concurrent rebuild cached-but-empty.
-		wfs.inodeToPath.InvalidateAllChildrenCache()
-		wfs.purgeDirectoryCache(util.FullPath(wfs.option.FilerMountRootPath))
-	}, follower)
+	wfs.followMetadataUpdates(startTime, follower)
 	go wfs.loopCheckQuota()
 	go wfs.loopFlushDirtyMetadata()
 	go wfs.loopEvictIdleDirCache()
@@ -538,6 +540,60 @@ func (wfs *WFS) StartBackgroundTasks() error {
 	}
 
 	return nil
+}
+
+// followMetadataUpdates starts the subscription that keeps the meta cache
+// current, tracked so unmount can end it. See stopMetadataFollow.
+func (wfs *WFS) followMetadataUpdates(startTime time.Time, follower *meta_cache.MetadataFollower) {
+	ctx, cancel := context.WithCancel(context.Background())
+
+	wfs.metaFollowMu.Lock()
+	wfs.metaFollowCancel = cancel
+	wfs.metaFollowMu.Unlock()
+
+	wfs.metaFollowWg.Add(1)
+	go func() {
+		defer wfs.metaFollowWg.Done()
+		meta_cache.SubscribeMetaEvents(ctx, wfs.metaCache, wfs.signature, wfs, wfs.metadataLogLookupFn(), wfs.option.FilerMountRootPath, startTime.UnixNano(), wfs.option.WritebackCache, func(lastTsNs int64, err error) {
+			glog.Warningf("meta events follow retry from %v: %v", time.Unix(0, lastTsNs), err)
+			// A subscription gap may have dropped events, so distrust every cached
+			// listing. Reset the flags first (safe — it never deletes entries), then
+			// wipe the root's stale children through the apply loop so the delete
+			// cannot strand a concurrent rebuild cached-but-empty.
+			wfs.inodeToPath.InvalidateAllChildrenCache()
+			wfs.purgeDirectoryCache(util.FullPath(wfs.option.FilerMountRootPath))
+		}, follower)
+	}()
+}
+
+// metadataFollowStopWait bounds the unmount wait for the metadata follow to
+// unwind. A subscriber stuck in a read against an unreachable filer must not
+// hold up an unmount; the closed-cache path covers the event it misses.
+const metadataFollowStopWait = 5 * time.Second
+
+// stopMetadataFollow ends the metadata subscription and waits for its
+// goroutine, so nothing is left writing into the meta cache when it closes.
+// Safe to call more than once and before the follow ever started.
+func (wfs *WFS) stopMetadataFollow() {
+	wfs.metaFollowMu.Lock()
+	cancel := wfs.metaFollowCancel
+	wfs.metaFollowCancel = nil
+	wfs.metaFollowMu.Unlock()
+	if cancel == nil {
+		return
+	}
+	cancel()
+
+	stopped := make(chan struct{})
+	go func() {
+		wfs.metaFollowWg.Wait()
+		close(stopped)
+	}()
+	select {
+	case <-stopped:
+	case <-time.After(metadataFollowStopWait):
+		glog.Warningf("metadata subscriber did not stop within %v", metadataFollowStopWait)
+	}
 }
 
 func (wfs *WFS) String() string {
@@ -1333,6 +1389,9 @@ func (wfs *WFS) getCurrentFiler() pb.ServerAddress {
 }
 
 func (wfs *WFS) ClearCacheDir() {
+	// End the metadata follow before closing the cache it writes into, so an
+	// event still in flight cannot land on a closed store.
+	wfs.stopMetadataFollow()
 	wfs.metaCache.Shutdown()
 	os.RemoveAll(wfs.option.getUniqueCacheDirForWrite())
 	os.RemoveAll(wfs.option.getUniqueCacheDirForRead())

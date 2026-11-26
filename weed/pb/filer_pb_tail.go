@@ -59,6 +59,11 @@ type MetadataFollowOption struct {
 	// durably processed watermark while StartTsNs keeps tracking positions the
 	// stream has merely seen.
 	GetResumeTsNs func() int64
+	// ParentContext bounds the subscription itself. Cancelling it ends the
+	// stream, so a consumer that is shutting down can quiesce the follow
+	// before closing what the events are applied to. Nil follows the stream's
+	// own lifetime, which is the subscription call alone.
+	ParentContext context.Context
 	// Resubscribe, when closed, drops the stream with ErrResubscribe so the
 	// caller's reconnect loop resubscribes from GetResumeTsNs and replays the
 	// events still pinning the processed watermark. Target-side job failures
@@ -103,7 +108,11 @@ func WithFilerClientFollowMetadata(filerClient filer_pb.FilerClient, option *Met
 
 func makeSubscribeMetadataFunc(option *MetadataFollowOption, processEventFn ProcessMetadataFunc) func(client filer_pb.SeaweedFilerClient) error {
 	return func(client filer_pb.SeaweedFilerClient) error {
-		ctx, cancel := context.WithCancel(context.Background())
+		parent := option.ParentContext
+		if parent == nil {
+			parent = context.Background()
+		}
+		ctx, cancel := context.WithCancel(parent)
 		defer cancel()
 		sinceNs := option.StartTsNs
 		if option.GetResumeTsNs != nil {

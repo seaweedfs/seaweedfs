@@ -47,7 +47,14 @@ func mergeProcessors(mainProcessor func(resp *filer_pb.SubscribeMetadataResponse
 	}
 }
 
-func SubscribeMetaEvents(mc *MetaCache, selfSignature int32, client filer_pb.FilerClient, lookupFn wdclient.LookupFileIdFunctionType, dir string, lastTsNs int64, skipSelfEvents bool, onRetry func(lastTsNs int64, err error), followers ...*MetadataFollower) error {
+// SubscribeMetaEvents keeps the meta cache current by following the filer's
+// metadata log until ctx is cancelled, the cache is closed, or the process
+// exits. Cancelling ctx is how a mount quiesces the follow before closing the
+// cache it writes into.
+func SubscribeMetaEvents(ctx context.Context, mc *MetaCache, selfSignature int32, client filer_pb.FilerClient, lookupFn wdclient.LookupFileIdFunctionType, dir string, lastTsNs int64, skipSelfEvents bool, onRetry func(lastTsNs int64, err error), followers ...*MetadataFollower) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 
 	var prefixes []string
 	for _, follower := range followers {
@@ -93,6 +100,7 @@ func SubscribeMetaEvents(mc *MetaCache, selfSignature int32, client filer_pb.Fil
 		StartTsNs:              lastTsNs,
 		StopTsNs:               0,
 		EventErrorType:         pb.FatalOnError,
+		ParentContext:          ctx,
 	}
 	// A nil lookup asks for decoded events instead: a keyless mount cannot
 	// read raw metadata-log chunks with its entry-scoped volume tokens.
@@ -102,12 +110,15 @@ func SubscribeMetaEvents(mc *MetaCache, selfSignature int32, client filer_pb.Fil
 		}
 	}
 	util.RetryUntil("followMetaUpdates", func() error {
+		if err := ctx.Err(); err != nil {
+			return fmt.Errorf("%w: %w", pb.ErrStopFollowing, err)
+		}
 		metadataFollowOption.ClientEpoch++
 		return pb.WithFilerClientFollowMetadata(client, metadataFollowOption, mergeProcessors(processEventFn, followers...))
 	}, func(err error) bool {
-		if errors.Is(err, ErrClosed) {
-			// Unmount closed the cache. Reconnecting would only replay events
-			// onto a store that no longer exists, so end the follow.
+		// Both ends of the subscription are terminal: a cache that is closed
+		// accepts nothing, and a cancelled follow was asked to stop.
+		if errors.Is(err, ErrClosed) || errors.Is(err, pb.ErrStopFollowing) {
 			glog.V(0).Infof("follow metadata updates stopped: %v", err)
 			return false
 		}

@@ -189,7 +189,7 @@ func testMountMetadataReplayAuthorization(t *testing.T, access string, readAuth 
 	followed := make(chan struct{})
 	go func() {
 		defer close(followed)
-		meta_cache.SubscribeMetaEvents(wfs.metaCache, wfs.signature, wfs, wfs.metadataLogLookupFn(), wfs.option.FilerMountRootPath, 0, false, nil)
+		meta_cache.SubscribeMetaEvents(context.Background(), wfs.metaCache, wfs.signature, wfs, wfs.metadataLogLookupFn(), wfs.option.FilerMountRootPath, 0, false, nil)
 	}()
 
 	select {
