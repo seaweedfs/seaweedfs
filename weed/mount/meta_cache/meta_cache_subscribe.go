@@ -2,6 +2,8 @@ package meta_cache
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"io"
 	"strings"
 
@@ -61,7 +63,15 @@ func SubscribeMetaEvents(mc *MetaCache, selfSignature int32, client filer_pb.Fil
 				}
 			}
 		}
-		return mc.ApplyMetadataResponse(context.Background(), resp, SubscriberMetadataResponseApplyOptions)
+		err := mc.ApplyMetadataResponse(context.Background(), resp, SubscriberMetadataResponseApplyOptions)
+		if errors.Is(err, ErrClosed) {
+			// The cache is gone: no event can be applied to it and no retry
+			// helps. Report it as the end of the subscription rather than as a
+			// failed event, which under the mount's FatalOnError would abort a
+			// process that is only unmounting.
+			return fmt.Errorf("%w: %w", pb.ErrStopFollowing, err)
+		}
+		return err
 	}
 
 	prefix := dir
@@ -95,6 +105,12 @@ func SubscribeMetaEvents(mc *MetaCache, selfSignature int32, client filer_pb.Fil
 		metadataFollowOption.ClientEpoch++
 		return pb.WithFilerClientFollowMetadata(client, metadataFollowOption, mergeProcessors(processEventFn, followers...))
 	}, func(err error) bool {
+		if errors.Is(err, ErrClosed) {
+			// Unmount closed the cache. Reconnecting would only replay events
+			// onto a store that no longer exists, so end the follow.
+			glog.V(0).Infof("follow metadata updates stopped: %v", err)
+			return false
+		}
 		if onRetry != nil {
 			onRetry(metadataFollowOption.StartTsNs, err)
 		}
