@@ -48,9 +48,9 @@ func mergeProcessors(mainProcessor func(resp *filer_pb.SubscribeMetadataResponse
 }
 
 // SubscribeMetaEvents keeps the meta cache current by following the filer's
-// metadata log until ctx is cancelled, the cache is closed, or the process
-// exits. Cancelling ctx is how a mount quiesces the follow before closing the
-// cache it writes into.
+// metadata log until ctx is cancelled, the cache is closed, the stream ends
+// cleanly, or the process exits. Cancelling ctx is how a mount quiesces the
+// follow before closing the cache it writes into.
 func SubscribeMetaEvents(ctx context.Context, mc *MetaCache, selfSignature int32, client filer_pb.FilerClient, lookupFn wdclient.LookupFileIdFunctionType, dir string, lastTsNs int64, skipSelfEvents bool, onRetry func(lastTsNs int64, err error), followers ...*MetadataFollower) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -116,9 +116,12 @@ func SubscribeMetaEvents(ctx context.Context, mc *MetaCache, selfSignature int32
 		metadataFollowOption.ClientEpoch++
 		return pb.WithFilerClientFollowMetadata(client, metadataFollowOption, mergeProcessors(processEventFn, followers...))
 	}, func(err error) bool {
-		// Both ends of the subscription are terminal: a cache that is closed
-		// accepts nothing, and a cancelled follow was asked to stop.
-		if errors.Is(err, ErrClosed) || errors.Is(err, pb.ErrStopFollowing) {
+		// A cancelled context is the common case here, and it does not arrive
+		// wrapped: the stream's own gRPC Canceled status surfaces bare. Without
+		// this the stop is logged as a gap, the retry callback wipes every cached
+		// listing on that assumption, and the loop sleeps before its own check
+		// ends it — so a clean unmount would read as a metadata failure.
+		if ctx.Err() != nil || errors.Is(err, ErrClosed) || errors.Is(err, pb.ErrStopFollowing) {
 			glog.V(0).Infof("follow metadata updates stopped: %v", err)
 			return false
 		}

@@ -2,6 +2,7 @@ package mount
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -10,6 +11,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -110,12 +112,15 @@ func newMetaSubscriberMount(t *testing.T) (*WFS, *eventFilerServer) {
 			// minimal WFS does not have.
 			VolumeServerAccess: "filerProxy",
 			FilerMountRootPath: "/",
+			CacheDirForRead:    filepath.Join(t.TempDir(), "read"),
+			CacheDirForWrite:   filepath.Join(t.TempDir(), "write"),
 			FilerAddresses: []pb.ServerAddress{
 				pb.NewServerAddress("127.0.0.1", grpcAddr.Port, grpcAddr.Port),
 			},
 			GrpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials()),
 		},
 	}
+	wfs.option.setupUniqueCacheDirectory()
 	wfs.metaCache = meta_cache.NewMetaCache(
 		filepath.Join(t.TempDir(), "meta"),
 		uidGidMapper,
@@ -271,4 +276,92 @@ func headLines(s string, n int) string {
 		return strings.Join(lines, "\n")
 	}
 	return fmt.Sprintf("%s\n... (%d more lines)", strings.Join(lines[:n], "\n"), len(lines)-n)
+}
+
+// TestMountMetaFollowCancelIsAStop not a failure: cancelling the follow context
+// must end the subscription without going through the retry path. onRetry wipes
+// every cached listing on the assumption that events were missed, so treating a
+// deliberate stop as a gap would throw away the whole cache on each unmount.
+func TestMountMetaFollowCancelIsAStop(t *testing.T) {
+	wfs, filer := newMetaSubscriberMount(t)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	stopped := make(chan error, 1)
+	var retries atomic.Int32
+	go func() {
+		stopped <- meta_cache.SubscribeMetaEvents(ctx, wfs.metaCache, wfs.signature, wfs, nil, "/", 0, false,
+			func(int64, error) { retries.Add(1) })
+	}()
+
+	select {
+	case <-filer.subscribed:
+	case <-time.After(15 * time.Second):
+		t.Fatal("the mount never subscribed to the filer")
+	}
+
+	cancel()
+
+	select {
+	case err := <-stopped:
+		if err != nil && !errors.Is(err, pb.ErrStopFollowing) && !errors.Is(err, context.Canceled) {
+			t.Fatalf("the follow ended with an unexpected error: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("cancelling the follow context did not end the subscription")
+	}
+
+	if got := retries.Load(); got != 0 {
+		t.Fatalf("a cancelled follow went through the retry path %d times; a cancel is a stop, not a gap", got)
+	}
+}
+
+// TestMountClearCacheDirStopsTheFollowFirst drives the production unmount entry
+// point, so the ordering it guards cannot rot: if stopMetadataFollow is dropped
+// from ClearCacheDir (or moved after metaCache.Shutdown), the follow is still
+// running when the cache closes and the late event aborts the mount again.
+func TestMountClearCacheDirStopsTheFollowFirst(t *testing.T) {
+	if os.Getenv(subscriberChildEnv) == "1" {
+		runClearCacheDirOrdering(t)
+		return
+	}
+
+	cmd := exec.Command(os.Args[0],
+		"-test.run=TestMountClearCacheDirStopsTheFollowFirst$",
+		"-test.timeout=120s",
+		"-test.v",
+	)
+	cmd.Env = append(os.Environ(), subscriberChildEnv+"=1")
+	out, err := cmd.CombinedOutput()
+	if err == nil && !strings.Contains(string(out), "--- PASS: TestMountClearCacheDirStopsTheFollowFirst") {
+		t.Fatalf("the child ran no test, so its exit code proved nothing:\n%s", headLines(string(out), 30))
+	}
+	if err != nil {
+		if ee, ok := err.(*exec.ExitError); ok && ee.ExitCode() == 255 {
+			t.Fatalf("the mount aborted during ClearCacheDir instead of stopping the follow first (exit 255).\n%s",
+				headLines(string(out), 40))
+		}
+		t.Fatalf("child test failed: %v\n%s", err, headLines(string(out), 40))
+	}
+}
+
+func runClearCacheDirOrdering(t *testing.T) {
+	wfs, filer := newMetaSubscriberMount(t)
+	wfs.followMetadataUpdates(time.Now(), &meta_cache.MetadataFollower{
+		PathPrefixToWatch: "/etc/seaweedfs/filer.conf",
+		ProcessEventFn:    func(*filer_pb.SubscribeMetadataResponse) error { return nil },
+	})
+
+	select {
+	case <-filer.subscribed:
+	case <-time.After(15 * time.Second):
+		t.Fatal("the mount never subscribed to the filer")
+	}
+
+	wfs.ClearCacheDir()
+	filer.push(createdEvent("late"))
+	time.Sleep(500 * time.Millisecond)
+
+	if stack := metadataSubscriberStack(); stack != "" {
+		t.Fatalf("ClearCacheDir left the metadata subscriber running against a closed cache:\n%s", headLines(stack, 20))
+	}
 }

@@ -547,11 +547,14 @@ func (wfs *WFS) StartBackgroundTasks() error {
 func (wfs *WFS) followMetadataUpdates(startTime time.Time, follower *meta_cache.MetadataFollower) {
 	ctx, cancel := context.WithCancel(context.Background())
 
+	// Publish the handle and bump the counter under one lock: stopMetadataFollow
+	// waits only on the counter it read, so an Add that lands after its Wait
+	// would let the join report success with the follow still running.
 	wfs.metaFollowMu.Lock()
 	wfs.metaFollowCancel = cancel
+	wfs.metaFollowWg.Add(1)
 	wfs.metaFollowMu.Unlock()
 
-	wfs.metaFollowWg.Add(1)
 	go func() {
 		defer wfs.metaFollowWg.Done()
 		meta_cache.SubscribeMetaEvents(ctx, wfs.metaCache, wfs.signature, wfs, wfs.metadataLogLookupFn(), wfs.option.FilerMountRootPath, startTime.UnixNano(), wfs.option.WritebackCache, func(lastTsNs int64, err error) {
