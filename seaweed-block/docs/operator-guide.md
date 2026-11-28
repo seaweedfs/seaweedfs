@@ -21,8 +21,9 @@ that runs it.
 
 `blockmaster` and `blockvolume` accept `--log-level info|debug` (default
 `info`). For the CLI, put the global flag before the subcommand:
-`sw-block --log-level debug ops workspace show ...`. Debug adds diagnostic
-lines; ordinary logs and every acknowledged HEAD write remain visible at INFO.
+`sw-block --log-level debug ops workspace show ...`. This switch configures the
+DEBUG filter; additional cut diagnostics follow separately. Ordinary logs and
+every acknowledged HEAD write remain visible at INFO.
 An unsupported level is refused before the command runs.
 
 Standard log timestamps are UTC with six fractional digits, for example
