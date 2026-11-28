@@ -109,6 +109,16 @@ func (wfs *WFS) SetAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse
 		}
 	}
 	if fh != nil {
+		if _, ok := input.GetSize(); ok && path != "" && (!wfs.option.WritebackCache || wfs.option.NfsExport) {
+			// A size change is stored before the reply, as it is without an
+			// open handle. Deferred ahead of the unlocks below so it runs
+			// after them: the flush takes these locks itself.
+			defer func() {
+				if code == fuse.OK {
+					code = wfs.doFlush(context.Background(), fh, input.Uid, input.Gid, false, metadataFlushTimeout)
+				}
+			}()
+		}
 		active := wfs.fhLockTable.AcquireLock("SetAttr", fh.fh, util.ExclusiveLock)
 		defer wfs.fhLockTable.ReleaseLock(fh.fh, active)
 		fh.entryLock.Lock()

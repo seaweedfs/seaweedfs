@@ -14,6 +14,7 @@ func TestSetAttrChargesTheGrowth(t *testing.T) {
 	atomic.StoreInt64(&uncommittedBytes, 0)
 	wfs, fh := newOpenFileHandle(t, 10)
 	wfs.option.Quota = 100 << 20
+	wfs.option.WritebackCache = true // the size is stored later, by a flush this fake has no filer for
 
 	in := &fuse.SetAttrIn{}
 	in.NodeId = fh.inode
