@@ -30,7 +30,7 @@ const goldenFixMessage = "the filer entries or their attributes changed from v1.
 
 // goldenEntriesAtV100 is entries.json's git blob hash as written on the
 // v1.0.0 tag checkout.
-const goldenEntriesAtV100 = "ENTRIES_JSON_HASH"
+const goldenEntriesAtV100 = "84cf8a9781c7526919164ad8fd595fb53094e5d2"
 
 // goldenEntry is one filer entry, without its times.
 type goldenEntry struct {
@@ -192,8 +192,10 @@ func TestLayoutStoreWritesTheV100Entries(t *testing.T) {
 }
 
 // Today's store reads the v1.0.0 entries: the VOLUME, the committed HEAD
-// with its snapshot, and every object's attributes, the unmarked segment and
-// root (no mark attribute at all) as unmarked and the chunk with its mark.
+// with its snapshot, and every object's attributes. v1.0.0 writes the mark
+// attribute on every object, empty while unmarked: the segment and root read
+// as unmarked, the chunk with its mark. An object with no mark attribute at
+// all reads as unmarked too.
 func TestLayoutStoreReadsTheV100Entries(t *testing.T) {
 	ctx := context.Background()
 	_, es := readGoldenEntries(t)
@@ -251,7 +253,7 @@ func TestLayoutStoreReadsTheV100Entries(t *testing.T) {
 		if err != nil || !found || meta.Volume != id || meta.Session != "s-1" {
 			t.Fatalf("object %s: %+v found=%t %v: %s", rel, meta, found, err, goldenFixMessage)
 		}
-		_, hasMark := e.Extended[layoutMark]
+		hasMark := e.Extended[layoutMark] != ""
 		switch {
 		case hasMark && meta.Mark == "m-1":
 			marked++
@@ -263,6 +265,17 @@ func TestLayoutStoreReadsTheV100Entries(t *testing.T) {
 	}
 	if marked != 1 || unmarked < 2 {
 		t.Fatalf("read %d marked and %d unmarked objects; the fixture has 1 marked and the segment and root unmarked", marked, unmarked)
+	}
+	// The same entries with the mark attribute removed from every unmarked
+	// object read unmarked, not as an error.
+	for p, e := range f.entries {
+		if rel, ok := relOfObject(p); ok && string(e.Extended[layoutMark]) == "" {
+			delete(e.Extended, layoutMark)
+			meta, found, err := s.Stat(ctx, rel)
+			if err != nil || !found || meta.Mark != "" || meta.Session != "s-1" {
+				t.Fatalf("object %s with no mark attribute: %+v found=%t %v", rel, meta, found, err)
+			}
+		}
 	}
 }
 

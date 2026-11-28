@@ -159,6 +159,7 @@ func TestLayoutEncodingsAreTheV100Bytes(t *testing.T) {
 // goldenAtV100 is each fixture's git blob hash as written on the v1.0.0
 // tag checkout. A fixture edit fails here, so it cannot hide a format change.
 var goldenAtV100 = map[string]string{
+	"head-clean-session.bin": "7016a05571254c23794b469e213056c682bb5373",
 	"head-deleting.bin": "d790a67071549b07bff1f3dd56c16eda5fa26d57",
 	"head-detached.bin": "00e72a4222045c64a4b640f75b89bb4e01a6102f",
 	"head-live-snapshots.bin": "c70763ccaf1d363461ed9f4d089305cd4c431ce0",
@@ -245,7 +246,7 @@ func TestStartOverAV100CleaningHead(t *testing.T) {
 		line  HolderID
 		local LocalRoot
 	}{
-		{"same root restarts", HolderID{Epoch: 3, Holder: "node-a/r1"}, LocalRoot{Geometry: g, ClaimID: "claim-1"}},
+		{"same root restarts", HolderID{Epoch: 3, Holder: "node-a/r1"}, LocalRoot{Geometry: g, ClaimID: "claim-1", Position: 42}},
 		{"a new claim", HolderID{Epoch: 4, Holder: "node-b/r1"}, LocalRoot{Geometry: g, ClaimID: "claim-2", Fresh: true, CanStartFrom: anyStart}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

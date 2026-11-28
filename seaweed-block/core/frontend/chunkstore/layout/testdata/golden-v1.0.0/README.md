@@ -7,6 +7,7 @@ Generated once by `TestWriteGoldenV100` (`golden_v100_test.go`), run with `SW_GO
 | head-unclaimed.bin | a new volume's HEAD |
 | head-live-snapshots.bin | a claimed live HEAD with a current root, two snapshots (scheduled with labels and a dependent; pinned with an expiry) |
 | head-snap-session.bin | the same HEAD with an open snap session |
+| head-clean-session.bin | the same HEAD with an open cleaning session (a holder stopped mid-pass); `TestStartOverAV100CleaningHead` attaches over it |
 | head-detached.bin | the same HEAD, detached |
 | head-deleting.bin | the HEAD of a volume being deleted |
 | head-tombstone.bin | a restore target's tombstone (deleted, idle) |
