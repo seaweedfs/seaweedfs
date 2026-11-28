@@ -92,6 +92,7 @@ type miniRecord struct {
 	PortShift int    `json:"port_shift"`
 	Weed      string `json:"weed,omitempty"` // empty: walstore, no weed
 	NQN       string `json:"nqn"`
+	Bin       string `json:"bin"` // the directory of blockmaster and blockvolume, absolute
 }
 
 const miniRecordFile = "mini.json"
@@ -123,7 +124,7 @@ func reuseMiniRecord(c *miniConfig, weedFound string) (string, error) {
 		return nil
 	}
 	for _, e := range []error{differs("size", c.SizeBytes, r.SizeBytes), differs("port-shift", c.PortShift, r.PortShift),
-		differs("nqn", c.NQN, r.NQN), differs("weed", c.Weed, r.Weed)} {
+		differs("nqn", c.NQN, r.NQN), differs("weed", c.Weed, r.Weed), differs("bin", c.Bin, r.Bin)} {
 		if e != nil {
 			return "", e
 		}
@@ -137,6 +138,9 @@ func reuseMiniRecord(c *miniConfig, weedFound string) (string, error) {
 		return "", fmt.Errorf("--reuse: this dir's run is walstore (no weed); a weed is found now: start a new dir for walstore-chunk")
 	}
 	c.SizeBytes, c.NQN, c.Weed = r.SizeBytes, r.NQN, r.Weed
+	if r.Bin != "" {
+		c.Bin = r.Bin
+	}
 	if r.PortShift != c.PortShift {
 		c.Ports = defaultMiniPorts.shifted(r.PortShift)
 		c.PortShift = r.PortShift
@@ -401,25 +405,14 @@ func runMini(args []string, stdout, stderr io.Writer) int {
 
 // mini runs the configuration until ctx ends or a child exits.
 func mini(ctx context.Context, cfg miniConfig, stdout, stderr io.Writer) (int, error) {
-	if cfg.Bin == "" {
-		exe, err := os.Executable()
-		if err != nil {
-			return 1, fmt.Errorf("locate sw-block: %w (pass --bin)", err)
-		}
-		cfg.Bin = filepath.Dir(exe)
-	}
-	master, volume := filepath.Join(cfg.Bin, "blockmaster"), filepath.Join(cfg.Bin, "blockvolume")
-	for _, b := range []string{master, volume} {
-		if st, err := os.Stat(b); err != nil || st.IsDir() {
-			return ops.VolumeStatusExitInvalid, fmt.Errorf("%s not found (pass --bin DIR)", b)
-		}
-	}
 	weed := cfg.Weed
 	if weed == "" {
 		weed, _ = exec.LookPath("weed")
 	} else if st, err := os.Stat(weed); err != nil || st.IsDir() {
 		return ops.VolumeStatusExitInvalid, fmt.Errorf("--weed %s not found", weed)
 	}
+	// A reuse takes the recorded run (its binaries included) before any
+	// lookup; a fresh start finds the binaries next to sw-block by default.
 	if cfg.Reuse {
 		if st, err := os.Stat(cfg.Dir); err != nil || !st.IsDir() {
 			return ops.VolumeStatusExitInvalid, fmt.Errorf("--reuse: %s is not an existing directory", cfg.Dir)
@@ -429,6 +422,22 @@ func mini(ctx context.Context, cfg miniConfig, stdout, stderr io.Writer) (int, e
 			return ops.VolumeStatusExitInvalid, err
 		}
 		weed = w
+	}
+	if cfg.Bin == "" {
+		exe, err := os.Executable()
+		if err != nil {
+			return 1, fmt.Errorf("locate sw-block: %w (pass --bin)", err)
+		}
+		cfg.Bin = filepath.Dir(exe)
+	}
+	if abs, err := filepath.Abs(cfg.Bin); err == nil {
+		cfg.Bin = abs
+	}
+	master, volume := filepath.Join(cfg.Bin, "blockmaster"), filepath.Join(cfg.Bin, "blockvolume")
+	for _, b := range []string{master, volume} {
+		if st, err := os.Stat(b); err != nil || st.IsDir() {
+			return ops.VolumeStatusExitInvalid, fmt.Errorf("%s not found (pass --bin DIR)", b)
+		}
 	}
 	chunk := weed != ""
 	if !chunk {
@@ -465,7 +474,7 @@ func mini(ctx context.Context, cfg miniConfig, stdout, stderr io.Writer) (int, e
 	}
 	defer unlock()
 	if !cfg.Reuse {
-		if err := writeMiniRecord(cfg.Dir, miniRecord{SizeBytes: cfg.SizeBytes, PortShift: cfg.PortShift, Weed: weed, NQN: cfg.NQN}); err != nil {
+		if err := writeMiniRecord(cfg.Dir, miniRecord{SizeBytes: cfg.SizeBytes, PortShift: cfg.PortShift, Weed: weed, NQN: cfg.NQN, Bin: cfg.Bin}); err != nil {
 			return 1, err
 		}
 	}
@@ -601,5 +610,5 @@ func miniBeforeStop(w io.Writer, c miniConfig) {
 
 // miniAfterStop says where the data is and how to resume it.
 func miniAfterStop(w io.Writer, c miniConfig) {
-	fmt.Fprintf(w, "sw-block mini: stopped. The data stays in %s; sw-block mini --dir %s --reuse starts it again, with this run's size, ports, mode and NQN (recorded in %s).\n", c.Dir, c.Dir, miniRecordFile)
+	fmt.Fprintf(w, "sw-block mini: stopped. The data stays in %s; sw-block mini --dir %s --reuse starts it again, with this run's size, ports, mode, NQN and binaries (recorded in %s).\n", c.Dir, c.Dir, miniRecordFile)
 }

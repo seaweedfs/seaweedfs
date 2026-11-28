@@ -585,7 +585,8 @@ func TestMiniReuseRestoresTheRecordedRun(t *testing.T) {
 	if err := os.WriteFile(weed, []byte("x"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	rec := miniRecord{SizeBytes: 1 << 30, PortShift: 1000, Weed: weed, NQN: "nqn.custom:v1"}
+	bin := t.TempDir()
+	rec := miniRecord{SizeBytes: 1 << 30, PortShift: 1000, Weed: weed, NQN: "nqn.custom:v1", Bin: bin}
 	dir := t.TempDir()
 	if err := writeMiniRecord(dir, rec); err != nil {
 		t.Fatal(err)
@@ -598,13 +599,18 @@ func TestMiniReuseRestoresTheRecordedRun(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got != weed || c.Weed != weed || c.SizeBytes != rec.SizeBytes || c.NQN != rec.NQN || c.PortShift != 1000 || c.Ports != defaultMiniPorts.shifted(1000) {
+	if got != weed || c.Weed != weed || c.SizeBytes != rec.SizeBytes || c.NQN != rec.NQN || c.PortShift != 1000 || c.Ports != defaultMiniPorts.shifted(1000) || c.Bin != bin {
 		t.Fatalf("reuse loaded %+v (weed %q); want the recorded run %+v", c, got, rec)
 	}
 	c = defaults()
 	c.Explicit["size"] = true
 	if _, err := reuseMiniRecord(&c, ""); err == nil || !strings.Contains(err.Error(), "--size") {
 		t.Fatalf("a --size that differs from the record: %v; want a refusal", err)
+	}
+	c = defaults()
+	c.Bin, c.Explicit["bin"] = t.TempDir(), true
+	if _, err := reuseMiniRecord(&c, ""); err == nil || !strings.Contains(err.Error(), "--bin") {
+		t.Fatalf("a --bin that differs from the record: %v; want a refusal", err)
 	}
 	c = defaults()
 	c.SizeBytes, c.Explicit["size"] = rec.SizeBytes, true
@@ -630,4 +636,36 @@ func TestMiniReuseRestoresTheRecordedRun(t *testing.T) {
 		t.Fatal("a dir without a record was reused")
 	}
 	_ = c
+}
+
+// End to end through mini: a run started with an explicit --bin records it,
+// and a bare --reuse finds the same binaries (none are next to the test
+// binary), stopping before any start only on its busy port.
+func TestMiniReuseFindsTheRecordedBinaries(t *testing.T) {
+	t.Setenv("PATH", t.TempDir())
+	bin := fakeBin(t)
+	dir := filepath.Join(t.TempDir(), "run")
+	ports := freePorts(t)
+	c := miniConfig{Dir: dir, Bin: bin, NQN: "n", SizeBytes: 1 << 20, Ports: ports, Explicit: map[string]bool{"bin": true}}
+	l, err := net.Listen("tcp", loopback(ports.NVMe)) // stop each run before it starts children
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	if code, err := mini(context.Background(), c, io.Discard, io.Discard); code == 0 || err == nil || !strings.Contains(err.Error(), "in use") {
+		t.Fatalf("setup: the fresh run should stop at the busy port: %d %v", code, err)
+	}
+	// The busy port refused before the dir was claimed: claim it as a real
+	// first run would, with the record.
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeMiniRecord(dir, miniRecord{SizeBytes: 1 << 20, NQN: "n", Bin: bin}); err != nil {
+		t.Fatal(err)
+	}
+	r := miniConfig{Dir: dir, NQN: "nqn.2026-05.io.seaweedfs:v1", SizeBytes: 256 << 20, Ports: ports, Reuse: true, Explicit: map[string]bool{}}
+	code, err := mini(context.Background(), r, io.Discard, io.Discard)
+	if err == nil || strings.Contains(err.Error(), "not found") || !strings.Contains(err.Error(), "in use") {
+		t.Fatalf("bare --reuse: %d %v; want the recorded binaries found (then the busy port)", code, err)
+	}
 }
