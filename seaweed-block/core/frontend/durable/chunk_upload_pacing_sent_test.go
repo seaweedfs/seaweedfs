@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"strings"
 	"sync"
 	"testing"
 
@@ -14,10 +15,12 @@ import (
 )
 
 // pacingCounter is a chunk budget that admits every cut and counts the
-// bytes the upload pacing is asked for.
+// bytes the upload pacing is asked for; while refuse is set, the pacing
+// refuses with it.
 type pacingCounter struct {
-	mu    sync.Mutex
-	paced int
+	mu     sync.Mutex
+	paced  int
+	refuse error
 }
 
 func (b *pacingCounter) Admit(context.Context, int64, func(error)) (uint64, error) { return 1, nil }
@@ -25,8 +28,11 @@ func (b *pacingCounter) ReserveCOW(uint64, int64) error                         
 func (b *pacingCounter) Release(uint64)                                            {}
 func (b *pacingCounter) WaitUpload(_ context.Context, n int) error {
 	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.refuse != nil {
+		return b.refuse
+	}
 	b.paced += n
-	b.mu.Unlock()
 	return nil
 }
 
@@ -100,5 +106,53 @@ func TestUploadPacingChargesOnlySentBytes(t *testing.T) {
 	}
 	if !bytes.Equal(fixture.block(t, 1), block(0x5A)) {
 		t.Fatal("the published HEAD lost the write")
+	}
+}
+
+// A pacing refusal on the layout path sends no chunk: the create is not
+// made, and the cut fails with the limiter's cause under its own name.
+func TestUploadPacingRefusalSendsNoChunk(t *testing.T) {
+	ctx := context.Background()
+	fixture := newLayoutCase(t, pcBlocks, pcChunkBlocks)
+	errRefused := errors.New("limiter refused")
+	budget := &pacingCounter{}
+	p := fixture.provider(t, t.TempDir(), v1View(), "s/r1", func(cfg *durable.ProviderConfig) {
+		cfg.ChunkBudget = budget
+	})
+	s := openRecovered(t, p)
+	if _, err := s.Write(1, block(0x6B)); err != nil {
+		t.Fatal(err)
+	}
+	chunks := func() int {
+		fixture.blobs.Lock()
+		defer fixture.blobs.Unlock()
+		n := 0
+		for _, b := range fixture.blobs.blobs {
+			if len(b) == pcChunkBlocks*4096 {
+				n++
+			}
+		}
+		return n
+	}
+	before := chunks()
+	budget.mu.Lock()
+	budget.refuse = errRefused
+	budget.mu.Unlock()
+	_, err := p.CaptureVolume(ctx, "v1")
+	if !errors.Is(err, errRefused) || !strings.Contains(err.Error(), "hostlimit: upload pacing before put ") {
+		t.Fatalf("refused cut: %v; want the limiter's cause under the pacing name", err)
+	}
+	if got := chunks() - before; got != 0 {
+		t.Fatalf("a refused pacing sent %d chunks, want 0", got)
+	}
+	// Control: the same cut publishes the chunk once the pacing admits it.
+	budget.mu.Lock()
+	budget.refuse = nil
+	budget.mu.Unlock()
+	if _, err := p.CaptureVolume(ctx, "v1"); err != nil {
+		t.Fatal(err)
+	}
+	if got := chunks() - before; got != 1 {
+		t.Fatalf("the admitted cut sent %d chunks, want 1", got)
 	}
 }

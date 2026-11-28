@@ -621,20 +621,14 @@ func (r *closeBoundRemote) Put(ctx context.Context, key string, data []byte) err
 	if r.waitUpload == nil {
 		return r.ChunkRemote.Put(c, key, data)
 	}
-	var refused error
 	wait := func(ctx context.Context, n int) error {
 		if err := r.waitUpload(ctx, n); err != nil {
-			refused = fmt.Errorf("hostlimit: upload pacing before put %s: %w", key, err)
-			return refused
+			return fmt.Errorf("hostlimit: upload pacing before put %s: %w", key, err)
 		}
 		return nil
 	}
 	if p, ok := r.ChunkRemote.(pacedPutter); ok {
-		err := p.PutPaced(c, key, data, wait)
-		if refused != nil {
-			return refused
-		}
-		return err
+		return p.PutPaced(c, key, data, wait)
 	}
 	if err := wait(c, len(data)); err != nil {
 		return err

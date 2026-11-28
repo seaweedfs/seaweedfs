@@ -5,6 +5,7 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"go/types"
 	"os"
 	"path/filepath"
 	"sort"
@@ -15,45 +16,56 @@ import (
 // dirtyMapInsertSites parses src and returns, for every call of
 // <x>.dm.put / putAt / putAtIfNewer, "file func method noted|unnoted". A put
 // or putAt is noted when one of the next two statements of the same block
-// calls noteChunkMutation.
+// is the call <x>.noteChunkMutation(<lba>) itself, on the insert's receiver
+// <x> and with the insert's first argument <lba>: not a method value, not a
+// call inside a condition or a defer, not a note of another receiver or LBA.
 func dirtyMapInsertSites(t *testing.T, file, src string) []string {
 	t.Helper()
 	f, err := parser.ParseFile(token.NewFileSet(), file, src, 0)
 	if err != nil {
 		t.Fatalf("parse %s: %v", file, err)
 	}
-	insert := func(s ast.Stmt) string {
+	// insert reports the method, the receiver of dm and the first argument
+	// of a dirty-map insert statement.
+	insert := func(s ast.Stmt) (method, owner, lba string) {
 		es, ok := s.(*ast.ExprStmt)
 		if !ok {
-			return ""
+			return "", "", ""
 		}
 		call, ok := es.X.(*ast.CallExpr)
 		if !ok {
-			return ""
+			return "", "", ""
 		}
 		sel, ok := call.Fun.(*ast.SelectorExpr)
 		if !ok {
-			return ""
+			return "", "", ""
 		}
 		recv, ok := sel.X.(*ast.SelectorExpr)
 		if !ok || recv.Sel.Name != "dm" {
-			return ""
+			return "", "", ""
 		}
 		switch sel.Sel.Name {
 		case "put", "putAt", "putAtIfNewer":
-			return sel.Sel.Name
-		}
-		return ""
-	}
-	notes := func(s ast.Stmt) bool {
-		found := false
-		ast.Inspect(s, func(n ast.Node) bool {
-			if sel, ok := n.(*ast.SelectorExpr); ok && sel.Sel.Name == "noteChunkMutation" {
-				found = true
+			if len(call.Args) == 0 {
+				return sel.Sel.Name, types.ExprString(recv.X), ""
 			}
-			return !found
-		})
-		return found
+			return sel.Sel.Name, types.ExprString(recv.X), types.ExprString(call.Args[0])
+		}
+		return "", "", ""
+	}
+	// notes reports whether s is the statement owner.noteChunkMutation(lba).
+	notes := func(s ast.Stmt, owner, lba string) bool {
+		es, ok := s.(*ast.ExprStmt)
+		if !ok {
+			return false
+		}
+		call, ok := es.X.(*ast.CallExpr)
+		if !ok || len(call.Args) != 1 {
+			return false
+		}
+		sel, ok := call.Fun.(*ast.SelectorExpr)
+		return ok && sel.Sel.Name == "noteChunkMutation" &&
+			types.ExprString(sel.X) == owner && types.ExprString(call.Args[0]) == lba
 	}
 	var sites []string
 	for _, d := range f.Decls {
@@ -68,14 +80,14 @@ func dirtyMapInsertSites(t *testing.T, file, src string) []string {
 				return true
 			}
 			for i, s := range blk.List {
-				m := insert(s)
+				m, owner, lba := insert(s)
 				if m == "" {
 					continue
 				}
 				counted[s] = true
 				state := "unnoted"
 				for j := i + 1; j < len(blk.List) && j <= i+2; j++ {
-					if notes(blk.List[j]) {
+					if notes(blk.List[j], owner, lba) {
 						state = "noted"
 					}
 				}
@@ -90,7 +102,7 @@ func dirtyMapInsertSites(t *testing.T, file, src string) []string {
 			if !ok {
 				return true
 			}
-			if m := insert(&ast.ExprStmt{X: call}); m != "" {
+			if m, _, _ := insert(&ast.ExprStmt{X: call}); m != "" {
 				inBlock := false
 				for s := range counted {
 					if s.(*ast.ExprStmt).X == call {
@@ -110,12 +122,10 @@ func dirtyMapInsertSites(t *testing.T, file, src string) []string {
 // A chunk compared equal to HEAD (or filled from it) is skipped by the next
 // cut only while its chunk version is unchanged; the version moves only in
 // noteChunkMutation. So every dirty-map insert of a guest or BASE write must
-// note the mutation. The one other insert, putAtIfNewer, is the WAL replay
-// (replayRecordV3): at open no chunk layer has marks yet, and the base
-// install that replays a received suffix clears every mark before it
-// serves. The census parses every production file of the package; the
-// controls show it finds an unnoted put, an insert past the window and an
-// insert inside an expression.
+// note the mutation of its own LBA. The one other insert, putAtIfNewer, is
+// the WAL replay (replayRecordV3), whose callers defer noteChunkRecovery:
+// every chunk's version moves. The census parses every production file of
+// the package; the controls show what it refuses.
 func TestEveryDirtyMapInsertNotesTheChunkMutation(t *testing.T) {
 	files, err := filepath.Glob("*.go")
 	if err != nil {
@@ -225,6 +235,30 @@ func TestEveryDirtyMapInsertNotesTheChunkMutation(t *testing.T) {
 		"an insert in a defer": {
 			"package storage\nfunc w(s *WALStore) { defer s.dm.put(1, 2, 3, 4); s.noteChunkMutation(1) }\n",
 			"x.go w put unnoted",
+		},
+		"a method value, not a call": {
+			"package storage\nfunc w(s *WALStore) { s.dm.put(1, 2, 3, 4); _ = s.noteChunkMutation }\n",
+			"x.go w put unnoted",
+		},
+		"a note inside a condition": {
+			"package storage\nfunc w(s *WALStore) { s.dm.put(1, 2, 3, 4); if false { s.noteChunkMutation(1) } }\n",
+			"x.go w put unnoted",
+		},
+		"a deferred note": {
+			"package storage\nfunc w(s *WALStore) { s.dm.put(1, 2, 3, 4); defer s.noteChunkMutation(1) }\n",
+			"x.go w put unnoted",
+		},
+		"a note on another store": {
+			"package storage\nfunc w(s, o *WALStore) { s.dm.put(1, 2, 3, 4); o.noteChunkMutation(1) }\n",
+			"x.go w put unnoted",
+		},
+		"a note of another LBA": {
+			"package storage\nfunc w(s *WALStore, a, b uint64) { s.dm.put(a, 2, 3, 4); s.noteChunkMutation(b) }\n",
+			"x.go w put unnoted",
+		},
+		"the matching note after one other statement": {
+			"package storage\nfunc w(s *WALStore, a uint64) { s.dm.put(uint64(a), 2, 3, 4); x(); s.noteChunkMutation(uint64(a)) }\n",
+			"x.go w put noted",
 		},
 	} {
 		if got := dirtyMapInsertSites(t, "x.go", c.src); len(got) != 1 || got[0] != c.want {
