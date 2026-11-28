@@ -423,7 +423,7 @@ sw-block mini --dir ./swb-mini          # blockmaster and blockvolume next to sw
 - **Visibility:** it prints every command before it runs it, and each process logs to `<dir>/<name>.log`.
 - **It does not connect the volume.** It never runs `sudo` or `nvme connect`; it prints the connect command, the status URL and the next commands (snapshot, checks).
 - **Stopping:** Ctrl-C stops everything it started, the last started first. So does any of its processes exiting.
-- **Refusals:** it refuses a `--dir` that already exists, unless you pass `--reuse` to start again on it, and refuses a port that is already in use.
+- **Refusals:** it refuses a `--dir` that already exists, unless you pass `--reuse` to start again on it, and refuses a port that is already in use. `--port-shift N` moves every port by N, for a host where a default port is taken.
 - **Size:** `--size` sets v1's size (default `256MiB`). Volumes above the release maximum are refused by blockmaster as usual.
 
 mini uses the commands of the sections below; the steps there remain the way to run each piece yourself.

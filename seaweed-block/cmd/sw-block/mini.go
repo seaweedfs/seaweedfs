@@ -25,7 +25,7 @@ import (
 // runs, never runs sudo or nvme connect (it prints the connect command), and
 // stops every child when interrupted or when one of them exits.
 
-const miniUsage = `usage: sw-block mini [--dir ./swb-mini] [--reuse] [--weed PATH] [--bin DIR] [--size 256MiB] [--nqn NQN]
+const miniUsage = `usage: sw-block mini [--dir ./swb-mini] [--reuse] [--weed PATH] [--bin DIR] [--size 256MiB] [--nqn NQN] [--port-shift N]
 
 Starts weed mini (when a weed binary is found: --weed, else PATH), blockmaster
 and one blockvolume (v1) on loopback, and prints every command it runs. With
@@ -40,9 +40,17 @@ type miniPorts struct {
 	Data, Ctrl, Status            int // blockvolume
 	NVMe                          int
 	WeedMaster, WeedFiler, WeedFG int // weed mini: master HTTP, filer HTTP, filer gRPC
+	WeedVolume                    int // weed mini: volume server HTTP
 }
 
-var defaultMiniPorts = miniPorts{Master: 9180, Data: 9201, Ctrl: 9202, Status: 9203, NVMe: 4420, WeedMaster: 9333, WeedFiler: 8888, WeedFG: 18888}
+// shifted moves every port by n (--port-shift), for a host where a default
+// port is taken or to run a second mini beside the first.
+func (p miniPorts) shifted(n int) miniPorts {
+	return miniPorts{Master: p.Master + n, Data: p.Data + n, Ctrl: p.Ctrl + n, Status: p.Status + n, NVMe: p.NVMe + n,
+		WeedMaster: p.WeedMaster + n, WeedFiler: p.WeedFiler + n, WeedFG: p.WeedFG + n, WeedVolume: p.WeedVolume + n}
+}
+
+var defaultMiniPorts = miniPorts{Master: 9180, Data: 9201, Ctrl: 9202, Status: 9203, NVMe: 4420, WeedMaster: 9333, WeedFiler: 8888, WeedFG: 18888, WeedVolume: 8080}
 
 // miniStartWait bounds each child's readiness, and miniResolveWait the
 // layout id lookup; miniStopWait bounds a child's exit after SIGTERM.
@@ -72,7 +80,8 @@ func loopback(port int) string { return net.JoinHostPort("127.0.0.1", strconv.It
 // miniWeedArgs is weed mini on loopback, its data under the run's dir.
 func miniWeedArgs(c miniConfig) []string {
 	return []string{"mini", "-dir=" + filepath.Join(c.Dir, "weed"), "-ip=127.0.0.1",
-		"-master.port=" + strconv.Itoa(c.Ports.WeedMaster), "-filer.port=" + strconv.Itoa(c.Ports.WeedFiler)}
+		"-master.port=" + strconv.Itoa(c.Ports.WeedMaster), "-filer.port=" + strconv.Itoa(c.Ports.WeedFiler),
+		"-filer.port.grpc=" + strconv.Itoa(c.Ports.WeedFG), "-volume.port=" + strconv.Itoa(c.Ports.WeedVolume)}
 }
 
 // miniMasterArgs is blockmaster as the standalone page runs it: with a chunk
@@ -262,18 +271,25 @@ func runMini(args []string, stdout, stderr io.Writer) int {
 	fs.Usage = func() { fmt.Fprintln(stderr, miniUsage) }
 	cfg := miniConfig{Ports: defaultMiniPorts}
 	var size string
+	var shift int
 	fs.StringVar(&cfg.Dir, "dir", "./swb-mini", "data directory (refused if it exists, unless --reuse)")
 	fs.BoolVar(&cfg.Reuse, "reuse", false, "start again on an existing --dir")
 	fs.StringVar(&cfg.Weed, "weed", "", "SeaweedFS weed binary (default: weed on PATH)")
 	fs.StringVar(&cfg.Bin, "bin", "", "directory holding blockmaster and blockvolume (default: sw-block's own)")
 	fs.StringVar(&size, "size", "256MiB", "size of volume v1")
 	fs.StringVar(&cfg.NQN, "nqn", "nqn.2026-05.io.seaweedfs:v1", "NVMe subsystem NQN of v1")
+	fs.IntVar(&shift, "port-shift", 0, "move every port by this many (for a host where a default port is taken)")
 	if err := fs.Parse(args); err != nil || fs.NArg() != 0 {
 		if err == nil {
 			fs.Usage()
 		}
 		return ops.VolumeStatusExitInvalid
 	}
+	if shift < 0 || shift > 10000 {
+		fmt.Fprintf(stderr, "sw-block mini: --port-shift %d out of range 0..10000\n", shift)
+		return ops.VolumeStatusExitInvalid
+	}
+	cfg.Ports = cfg.Ports.shifted(shift)
 	var err error
 	if cfg.SizeBytes, err = parseSize(size); err != nil {
 		fmt.Fprintf(stderr, "sw-block mini: %v\n", err)
@@ -320,12 +336,12 @@ func mini(ctx context.Context, cfg miniConfig, stdout, stderr io.Writer) (int, e
 	}
 	ports := []int{cfg.Ports.Master, cfg.Ports.Data, cfg.Ports.Ctrl, cfg.Ports.Status, cfg.Ports.NVMe}
 	if chunk {
-		ports = append(ports, cfg.Ports.WeedMaster, cfg.Ports.WeedFiler, cfg.Ports.WeedFG)
+		ports = append(ports, cfg.Ports.WeedMaster, cfg.Ports.WeedFiler, cfg.Ports.WeedFG, cfg.Ports.WeedVolume)
 	}
 	for _, p := range ports {
 		l, err := net.Listen("tcp", loopback(p))
 		if err != nil {
-			return ops.VolumeStatusExitInvalid, fmt.Errorf("port %d is in use: %v", p, err)
+			return ops.VolumeStatusExitInvalid, fmt.Errorf("port %d is in use: %v (move every port with --port-shift N)", p, err)
 		}
 		l.Close()
 	}

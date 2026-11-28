@@ -199,7 +199,7 @@ func freePorts(t *testing.T) miniPorts {
 	t.Helper()
 	var ps []int
 	var ls []net.Listener
-	for i := 0; i < 8; i++ {
+	for i := 0; i < 9; i++ {
 		l, err := net.Listen("tcp", "127.0.0.1:0")
 		if err != nil {
 			t.Fatal(err)
@@ -210,7 +210,7 @@ func freePorts(t *testing.T) miniPorts {
 	for _, l := range ls {
 		l.Close()
 	}
-	return miniPorts{Master: ps[0], Data: ps[1], Ctrl: ps[2], Status: ps[3], NVMe: ps[4], WeedMaster: ps[5], WeedFiler: ps[6], WeedFG: ps[7]}
+	return miniPorts{Master: ps[0], Data: ps[1], Ctrl: ps[2], Status: ps[3], NVMe: ps[4], WeedMaster: ps[5], WeedFiler: ps[6], WeedFG: ps[7], WeedVolume: ps[8]}
 }
 
 // The refusals happen before anything starts: an existing --dir without
