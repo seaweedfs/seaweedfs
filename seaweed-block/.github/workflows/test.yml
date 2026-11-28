@@ -19,17 +19,18 @@ concurrency:
 
 jobs:
   test:
-    # One job, two suites, one runner selection. 'unit' is the Go suite below;
+    # One job, three suites, one runner selection. 'unit' is the Go suite below;
     # 'process' runs the process-level tests: real blockmaster, blockvolume and
     # sw-block against a pinned SeaweedFS release. Those tests are named in
     # .github/process-level-tests.txt, and every one must PASS, so a test that
     # skips, fails, never starts or is cut off by the timeout fails the suite.
     # Tests that need root or systemd are not in the list (see its header).
+    # 'race' runs the focused status-listener lifetime regression under -race.
     strategy:
       fail-fast: false
       matrix:
-        suite: [unit, process]
-    name: ${{ matrix.suite == 'unit' && 'go test (linux)' || 'process-level tests (real binaries)' }}
+        suite: [unit, process, race]
+    name: ${{ matrix.suite == 'unit' && 'go test (linux)' || (matrix.suite == 'race' && 'go test (race)' || 'process-level tests (real binaries)') }}
     # The suite writes heavily to the runner disk (real files, fsync), so a
     # Draft PR skips it; its author tests locally until the PR is ready.
     if: github.event_name == 'push' || !github.event.pull_request.draft
@@ -38,10 +39,10 @@ jobs:
     # GitHub-hosted runner.
     runs-on: ${{ (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && 'tp04-seaweed-block' || 'ubuntu-latest' }}
     # process: 44 tests in 4 parallel shards of about 13 min each (55 min in sequence).
-    timeout-minutes: ${{ matrix.suite == 'unit' && 40 || 90 }}
+    timeout-minutes: ${{ matrix.suite == 'race' && 10 || (matrix.suite == 'unit' && 40 || 90) }}
     env:
       # Pure-Go build: no package in the default build needs cgo, and the
-      # hosted runner should not depend on a C toolchain being present.
+      # default suite does not depend on a C toolchain; the race step opts in.
       CGO_ENABLED: "0"
     steps:
       - name: Checkout
@@ -96,6 +97,12 @@ jobs:
       - name: Vet
         if: matrix.suite == 'unit'
         run: go vet ./...
+
+      - name: Race status listener shutdown
+        if: matrix.suite == 'race'
+        env:
+          CGO_ENABLED: "1"
+        run: go test -race ./core/host/volume -run '^TestStatusServerImmediateClose$' -count=50 -timeout=2m
 
       - name: Test default configuration
         if: matrix.suite == 'unit'
