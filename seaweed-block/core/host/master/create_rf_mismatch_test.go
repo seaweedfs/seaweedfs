@@ -43,7 +43,9 @@ func TestAnRF2CreateOnAnRF3MasterIsRefusedAndFailoverContinues(t *testing.T) {
 // The third door: a replicated volume created while the lifecycle product
 // loop is off (which alone binds and promotes it) would never get a primary,
 // so CreateVolume refuses it naming the flag; with the loop on the same
-// create is admitted, and an RF1 create is admitted either way.
+// create is admitted. A new RF1 volume absent from the static topology now
+// needs the same producer (S1 first-assignment admission); recorded retries
+// with the loop off are covered by the restart regression.
 func TestAReplicatedCreateWithTheProductLoopOffIsRefused(t *testing.T) {
 	for _, loop := range []bool{false, true} {
 		h, err := New(Config{AuthorityStoreDir: t.TempDir(), LifecycleStoreDir: t.TempDir(), Listen: "127.0.0.1:0", LifecycleProductLoop: loop})
@@ -59,8 +61,15 @@ func TestAReplicatedCreateWithTheProductLoopOffIsRefused(t *testing.T) {
 		if !loop && (status.Code(err) != codes.FailedPrecondition || !strings.Contains(err.Error(), "--lifecycle-product-loop-interval")) {
 			t.Fatalf("RF3 create with the loop off: %v; want FailedPrecondition naming the flag", err)
 		}
-		if _, err := svc.CreateVolume(context.Background(), &control.CreateVolumeRequest{VolumeId: "v-rf1", SizeBytes: 1 << 20, ReplicationFactor: 1}); err != nil {
+		_, err = svc.CreateVolume(context.Background(), &control.CreateVolumeRequest{VolumeId: "v-rf1", SizeBytes: 1 << 20, ReplicationFactor: 1})
+		if loop && err != nil {
 			t.Fatalf("RF1 create (loop %v): %v", loop, err)
+		}
+		if !loop {
+			assertNoAssignmentProducer(t, err)
+			if _, ok := h.Lifecycle().Volumes.GetVolume("v-rf1"); ok {
+				t.Fatal("refused dynamic RF1 create left a record")
+			}
 		}
 		closeTestMaster(t, h)
 	}
