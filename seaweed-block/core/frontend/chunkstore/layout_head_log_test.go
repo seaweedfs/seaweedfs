@@ -8,8 +8,76 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/filerpb"
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/layout"
 )
+
+type lostHeadReplyFiler struct {
+	Filer
+	applied bool
+	fault   error
+}
+
+func (f lostHeadReplyFiler) CreateEntry(ctx context.Context, dir string, e *filerpb.Entry, exclusive bool) error {
+	if f.applied {
+		if err := f.Filer.CreateEntry(ctx, dir, e, exclusive); err != nil {
+			return err
+		}
+	}
+	return f.fault
+}
+
+func (f lostHeadReplyFiler) UpdateEntry(ctx context.Context, dir string, e *filerpb.Entry, expected map[string][]byte) error {
+	if f.applied {
+		if err := f.Filer.UpdateEntry(ctx, dir, e, expected); err != nil {
+			return err
+		}
+	}
+	return f.fault
+}
+
+func TestHeadWriteLostAnswerWarnsWithoutClaimingSuccess(t *testing.T) {
+	for _, create := range []bool{true, false} {
+		for _, applied := range []bool{true, false} {
+			out := captureHeadWrites(t)
+			s, _ := causeStore(t)
+			ctx := context.Background()
+			h := layout.Unclaimed(s.id, nil)
+			if !create {
+				if err := s.CreateHead(ctx, h, layout.CauseCreate); err != nil {
+					t.Fatal(err)
+				}
+			}
+			out.Reset()
+			fault := errors.New("HEAD answer lost")
+			s.f = lostHeadReplyFiler{Filer: s.f, applied: applied, fault: fault}
+			var err error
+			if create {
+				err = s.CreateHead(ctx, h, layout.CauseCreate)
+			} else {
+				err = s.UpdateHead(ctx, 1, h, layout.CauseCommit)
+			}
+			if !errors.Is(err, fault) {
+				t.Fatalf("error changed: %v", err)
+			}
+			line := out.String()
+			if strings.Count(line, "outcome=unknown") != 1 || !strings.Contains(line, "level=WARN") || !strings.Contains(line, "expected_gen=") || !strings.Contains(line, "head_write=") || !strings.Contains(line, fault.Error()) || strings.Contains(line, "level=INFO") {
+				t.Fatalf("create=%t applied=%t: %q", create, applied, line)
+			}
+			got, found, err := s.ReadHead(ctx)
+			if err != nil || (create && found != applied) || (!create && got.Gen != 1+boolUint(applied)) {
+				t.Fatalf("stored outcome: found=%t gen=%d err=%v", found, got.Gen, err)
+			}
+		}
+	}
+}
+
+func boolUint(v bool) uint64 {
+	if v {
+		return 1
+	}
+	return 0
+}
 
 func captureHeadWrites(t *testing.T) *bytes.Buffer {
 	t.Helper()

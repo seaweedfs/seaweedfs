@@ -120,6 +120,8 @@ func (s *LayoutStore) UpdateHead(ctx context.Context, expectedGen uint64, next l
 	}
 	if err == nil {
 		s.logHeadWrite(ctx, expectedGen, next, cause, started)
+	} else {
+		s.logUnknownHeadWrite(ctx, expectedGen, next, cause, started, err)
 	}
 	return layoutError(err)
 }
