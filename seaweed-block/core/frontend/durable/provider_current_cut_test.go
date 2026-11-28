@@ -2,11 +2,13 @@ package durable_test
 
 import (
 	"context"
+	"encoding/json"
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore"
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/layout"
 	"github.com/seaweedfs/seaweed-block/core/frontend/durable"
 	"github.com/seaweedfs/seaweed-block/core/frontend/durable/testutil"
 	"github.com/seaweedfs/seaweed-block/core/storage"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -71,6 +73,13 @@ func TestDurableStatusExposesTheCurrentCutWithoutWaitingForCommit(t *testing.T) 
 	status := p.DurableStatuses()
 	if len(status) != 1 || status[0].Chunk == nil || status[0].Chunk.CurrentCut == nil || status[0].Chunk.CurrentCut.Phase != "commit" {
 		t.Fatalf("status=%+v", status)
+	}
+	wire, err := json.Marshal(status)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Count(string(wire), `"CurrentCut"`) != 1 {
+		t.Fatalf("CurrentCut must have one public location: %s", wire)
 	}
 	snapshot := *status[0].Chunk.CurrentCut
 	release.Do(func() { close(remote.release) })

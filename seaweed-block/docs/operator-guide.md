@@ -62,11 +62,30 @@ The holder's `/status/durable` response exposes `Volumes[].Chunk.CurrentCut`
 while a cut is active, and omits it when idle. Its typed `phase` is one of
 `admit`, `recover`, `stage`, `barrier`, `candidates`, `compare`, `upload`,
 `commit`, or `settle`; `started_at` is the UTC time the current phase began,
-and `attempt` identifies the attempt within this layer's lifetime. Repeated
-phase visits retain the attempt but start a new phase time. These are in-memory
+`attempt_started_at` is the start of the whole attempt, and `attempt` identifies
+the attempt within this layer's lifetime. Repeated
+phase visits retain the attempt and its start time but start a new phase time.
+A scheduled no-op may briefly show `admit` and other phases even on an idle
+volume; absence between polls does not prove no attempt occurred. These are in-memory
 observations, reset on a new attachment, and are never authority, ordering or
 proof of persistence. A status read does not wait for the cut's remote I/O.
 Runner boundary triggers use these typed fields rather than parsing log text.
+Only `Chunk.CurrentCut` is published; the counters do not expose a second copy.
+
+| Status phase | Log measurement covering the phase |
+| --- | --- |
+| `admit` | `total_ms` (admission and budget wait have no separate logged span) |
+| `recover` | `total_ms`; pending recovery is outside publication spans |
+| `stage` | `total_ms`; pre-barrier staging has no separate logged span |
+| `barrier` | `total_ms`; lock/drain/sync have no separate logged span |
+| `candidates` | `candidates_ms` |
+| `compare` | `compare_prepare_ms` and copy work within `upload_ms` |
+| `upload` | `upload_ms`; session admission also contributes to `compare_prepare_ms` |
+| `commit` | `commit_ms`, including `head_write_ms` |
+| `settle` | `settle_ms` (readback, local state and map persistence) |
+
+These are overlapping completion-dependent measurements, not a partition of
+attempt time. The zero, recovery and failure boundaries above still apply.
 
 ## Clock safety requirement
 

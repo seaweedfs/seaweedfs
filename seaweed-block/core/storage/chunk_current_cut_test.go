@@ -48,7 +48,9 @@ func (r *currentCutHeldRemote) GetHead(ctx context.Context) (chunkHead, error) {
 }
 func currentCutJSON(t *testing.T, layer chunkLayer) map[string]any {
 	t.Helper()
-	raw, err := json.Marshal(layer.Stats())
+	raw, err := json.Marshal(struct {
+		CurrentCut *CurrentCutStatus `json:",omitempty"`
+	}{layer.Stats().CurrentCut})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -92,6 +94,11 @@ func TestCurrentCutStatusNamesTheHeldPhaseAndClearsOnExit(t *testing.T) {
 			started, err := time.Parse(time.RFC3339Nano, cut["started_at"].(string))
 			if err != nil || started.IsZero() || started.After(time.Now()) {
 				t.Fatalf("start=%v error=%v", started, err)
+			}
+			attemptTime, ok := cut["attempt_started_at"].(string)
+			attemptStart, parseErr := time.Parse(time.RFC3339Nano, attemptTime)
+			if !ok || parseErr != nil || attemptStart.After(started) {
+				t.Fatalf("attempt start missing or newer than phase: %v", cut)
 			}
 			attempt := cut["attempt"].(float64)
 			if attempt < 1 {

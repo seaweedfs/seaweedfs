@@ -211,18 +211,15 @@ Durable store state of the served volume. Go type `volume.durableStatusBody`.
 | `Volumes[].CheckpointPersistence.LastAdvance` | time (RFC 3339) | when the latest advance happened; zero if none in this open |
 | `Volumes[].Chunk` | object | Chunk is the chunk layer's state and cut counters; walstore-chunk volumes only. |
 | `Volumes[].Chunk.CurrentCut` | object | active cut phase; absent when idle (omitted when empty) |
-| `Volumes[].Chunk.CurrentCut.phase` | string | — |
-| `Volumes[].Chunk.CurrentCut.started_at` | time (RFC 3339) | — |
-| `Volumes[].Chunk.CurrentCut.attempt` | uint64 | — |
+| `Volumes[].Chunk.CurrentCut.attempt_started_at` | time (RFC 3339) | start of the whole attempt, unchanged across phase visits |
+| `Volumes[].Chunk.CurrentCut.phase` | string | current pipeline phase |
+| `Volumes[].Chunk.CurrentCut.started_at` | time (RFC 3339) | UTC start of the current phase visit |
+| `Volumes[].Chunk.CurrentCut.attempt` | uint64 | attachment-local attempt identity, including failed attempts |
 | `Volumes[].Chunk.Attached` | bool | the chunk layer is attached to the remote |
 | `Volumes[].Chunk.AwaitingAuthority` | bool | recovered; the layer waits for master authority to attach |
 | `Volumes[].Chunk.Fenced` | bool | a newer holder fenced this layer: it publishes nothing |
 | `Volumes[].Chunk.RemoteLSN` | uint64 | the LSN of the remote HEAD (what the remote holds durably) |
 | `Volumes[].Chunk.Stats` | object | the layer's cut counters; zero until attached |
-| `Volumes[].Chunk.Stats.CurrentCut` | object | — (omitted when empty) |
-| `Volumes[].Chunk.Stats.CurrentCut.phase` | string | — |
-| `Volumes[].Chunk.Stats.CurrentCut.started_at` | time (RFC 3339) | — |
-| `Volumes[].Chunk.Stats.CurrentCut.attempt` | uint64 | — |
 | `Volumes[].Chunk.Stats.Hydration` | object | lazy fetches of absent chunks from the remote |
 | `Volumes[].Chunk.Stats.Hydration.WorkerLimit` | int | fetch workers allowed (--chunk-hydration-workers) |
 | `Volumes[].Chunk.Stats.Hydration.QueueDepth` | int | fetch queue capacity (--chunk-hydration-queue-depth) |
