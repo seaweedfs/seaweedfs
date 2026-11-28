@@ -31,7 +31,7 @@ func createReq(vol string) *control.CreateVolumeRequest {
 // it) and returns it with a lifecycle client.
 func hostOn(t *testing.T, authDir, lcDir string) (*Host, control.LifecycleServiceClient, func()) {
 	t.Helper()
-	h, err := New(Config{Listen: "127.0.0.1:0", AuthorityStoreDir: authDir, LifecycleStoreDir: lcDir})
+	h, err := New(Config{Listen: "127.0.0.1:0", AuthorityStoreDir: authDir, LifecycleStoreDir: lcDir, LifecycleProductLoop: true})
 	if err != nil {
 		t.Fatal(err)
 	}

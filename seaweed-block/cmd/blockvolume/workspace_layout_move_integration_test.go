@@ -155,7 +155,7 @@ func layoutMove(t *testing.T, exe string, cluster *w4WeedCluster, kind string) {
 		t.Fatal(err)
 	}
 	h, err = master.New(master.Config{AuthorityStoreDir: t.TempDir(), LifecycleStoreDir: t.TempDir(), Listen: "127.0.0.1:0",
-		WorkspaceRPC: true, WorkspaceHeadReader: reader, WorkspaceMaxClockSkew: 100 * time.Millisecond,
+		WorkspaceRPC: true, LifecycleProductLoop: true, WorkspaceHeadReader: reader, WorkspaceMaxClockSkew: 100 * time.Millisecond,
 		LayoutCreateVolume: layoutMasterWriter(t, cluster, base)})
 	if err != nil {
 		t.Fatal(err)
