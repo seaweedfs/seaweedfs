@@ -126,6 +126,16 @@ power-loss test):
   from the write-loss check above and were not found to be write loss; for the
   unresolved restore, the absence of loss was not established.
 
+**Planned hand-over between two machines** (v1.0.0-rc.3, 2026-11-28; two lab hosts
+with NVMe disks, blockmaster with mutual TLS, single-replica volumes):
+
+- A volume written with 512 blocks was sealed on one host (HEAD generation 4),
+  revoked, acknowledged, and moved clean to the other host. It served there and
+  read back all 512 written blocks, 0 mismatched.
+- In the same run, a snapshot of a second volume was restored into a new volume
+  on the other host, which read back its 512 blocks, 0 mismatched.
+- A forced move after a host loss was not part of this run.
+
 The lifecycle run above predates v1.0.0. In v1.0.0 the chunk path
 (`walstore-chunk`) is the supported single-replica configuration; see the
 [v1.0.0 release note](releases/v1.0.0.md). The

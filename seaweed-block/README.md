@@ -117,15 +117,18 @@ measured.
 ## Direction
 
 Seaweed Block is block storage for AI agent workspaces: one local-speed disk per sandbox or microVM, with its history
-(snapshots, restores, moves) in your own SeaweedFS. The same core serves Kubernetes block volumes.
+(snapshots, restores, moves) in your own SeaweedFS. The same core serves Kubernetes block volumes (alpha).
 
 - **Works today (v1.0.0):** single-replica volumes up to 256 GiB over NVMe/TCP or iSCSI; scheduled and manual
-  snapshots; restore into a new volume; a planned hand-over to another host, and a forced move after a host is lost;
-  volume delete. Each is a documented sequence of `sw-block ops` commands and systemd units.
+  snapshots; restore into a new volume; a planned hand-over to another machine (run across two machines on the
+  release candidate); a forced move after a host is lost, from the volume's last cut (tested with two server
+  identities on one machine); volume delete. Each is a documented sequence of `sw-block ops` commands and systemd
+  units.
 - **Next, planned for v1.0.1** (still single replica):
+  - `sw-block mini`: one command that starts a single-host trial;
   - volumes up to 1 TiB;
-  - whole-job volume commands, each one step: `sw-block volume start`, `stop` (it cuts first), `backup` and
-    `restore`;
+  - whole-job volume commands, each one command: `sw-block volume start`, `stop` (it publishes the volume's changes
+    first), `backup` and `restore`;
   - `sw-block shell` for inspection: status, lists, and `cluster.check`, a fixed list of checks whose troubleshooting
     page says what to do for each;
   - a log bundle without secrets, for bug reports;
