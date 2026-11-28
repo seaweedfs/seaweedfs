@@ -265,6 +265,8 @@ func validChunkKey(key string) error {
 
 // chunkLayerConfig configures one attachment.
 type chunkLayerConfig struct {
+	// VolumeID labels diagnostics only; it never decides identity or admission.
+	VolumeID string
 	// OnPublishSettled, when set, is called once per confirmed publication
 	// (a cut, a detach, or an earlier unresolved CAS found applied), with the
 	// HEAD before and after it (INV-PUBLISH-SETTLED-001). Calls are

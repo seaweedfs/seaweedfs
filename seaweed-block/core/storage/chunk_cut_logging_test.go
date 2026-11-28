@@ -16,6 +16,7 @@ func TestCutPhaseTimingIsDebugOnlyAndKeepsTheMeasuredHeadTime(t *testing.T) {
 	var out bytes.Buffer
 	log.SetOutput(&out)
 	s, remote, layer, writes := precopyLayer(t, 1024, 0)
+	layer.cfg.VolumeID = "cut-log-volume"
 	layer.remote = &fixedSpanRemote{fakeChunkRemote: remote, delay: 20 * time.Millisecond}
 	writes.write(t, s, 1, 0x32)
 	if err := logging.Configure("info"); err != nil {
@@ -37,7 +38,7 @@ func TestCutPhaseTimingIsDebugOnlyAndKeepsTheMeasuredHeadTime(t *testing.T) {
 		t.Fatal(err)
 	}
 	line := out.String()
-	for _, field := range []string{"level=DEBUG", "cut phases", "candidates_ms=", "compare_prepare_ms=", "upload_ms=", "commit_ms=", "head_write_ms=", "settle_ms=", "total_ms="} {
+	for _, field := range []string{"level=DEBUG", "cut phases", `volume="cut-log-volume"`, `err=""`, "candidates_ms=", "compare_prepare_ms=", "upload_ms=", "commit_ms=", "head_write_ms=", "settle_ms=", "total_ms="} {
 		if !strings.Contains(line, field) {
 			t.Fatalf("missing %s: %q", field, line)
 		}
