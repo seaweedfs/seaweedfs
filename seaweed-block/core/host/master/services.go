@@ -162,6 +162,16 @@ func (s *services) CreateVolume(ctx context.Context, req *control.CreateVolumeRe
 
 var errLayoutStoreNotReady = errors.New("layout store not ready")
 
+// restoreRefusedForGood: target creation refused the restore before any
+// write (RunAddDependent's checks, ahead of its update), for a reason no
+// replay changes: the snapshot names another volume's chunks, or it is
+// absent (a recorded dependent keeps a snapshot from being deleted). Other
+// refusals, such as a geometry mismatch with an existing VOLUME, can follow
+// the dependent's write and keep the record for the replay.
+func restoreRefusedForGood(err error) bool {
+	return errors.Is(err, layout.ErrForeignSource) || errors.Is(err, layout.ErrNoSnapshot)
+}
+
 // createLifecycleVolume is called under workspaceMu. A failed filer create
 // leaves the durable record not-ready; replay uses its same identity and
 // completes VOLUME/HEAD before publishing the one-way placement hint.
@@ -189,6 +199,15 @@ func (h *Host) createLifecycleVolume(ctx context.Context, spec lifecycle.VolumeS
 			return lifecycle.VolumeRecord{}, fmt.Errorf("%w: restore source or target creator is unavailable", errLayoutStoreNotReady)
 		}
 		createErr = h.cfg.LayoutCreateTarget(ctx, source.Spec, rec.Spec, rec.Spec.SourceSnapshot)
+		if restoreRefusedForGood(createErr) {
+			// Refused before it wrote anything, and a replay is refused the
+			// same way (a snapshot's root never changes): a refused restore
+			// changes nothing, so its not-ready record goes too.
+			if err := h.lifecycle.Volumes.DeleteVolume(rec.Spec.VolumeID); err != nil {
+				return lifecycle.VolumeRecord{}, fmt.Errorf("%w: %w (undo of its record: %v)", errLayoutStoreNotReady, createErr, err)
+			}
+			return lifecycle.VolumeRecord{}, createErr
+		}
 	} else {
 		createErr = h.cfg.LayoutCreateVolume(ctx, rec.Spec)
 	}
