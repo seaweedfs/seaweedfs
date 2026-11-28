@@ -10,6 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/seaweedfs/seaweed-block/core/authority"
 	"github.com/seaweedfs/seaweed-block/core/host/master"
@@ -26,15 +27,18 @@ import (
 type createAndPlaceReceiver struct {
 	control.UnimplementedLifecycleServiceServer
 	control.UnimplementedWorkspaceServiceServer
-	mu          sync.Mutex
-	calls       []string
-	failStep    string
-	failErr     error
-	createReply func(*control.CreateVolumeResponse)
-	bindReply   func(*control.WorkspaceBinding)
+	mu               sync.Mutex
+	calls            []string
+	failStep         string
+	failErr          error
+	createReply      func(*control.CreateVolumeResponse)
+	bindReply        func(*control.WorkspaceBinding)
+	consumeBudget    bool
+	createDeadline   time.Time
+	deadlineMismatch atomic.Bool
 }
 
-func (s *createAndPlaceReceiver) CreateVolume(_ context.Context, q *control.CreateVolumeRequest) (*control.CreateVolumeResponse, error) {
+func (s *createAndPlaceReceiver) CreateVolume(ctx context.Context, q *control.CreateVolumeRequest) (*control.CreateVolumeResponse, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if q.GetVolumeId() != "new-volume" || q.GetSizeBytes() != 268435456 || q.GetReplicationFactor() != 1 || q.GetProtocol() != "nvme" || q.GetFrontendTransport() != "tcp" || q.GetSourceVolume() != "" || q.GetSourceSnapshot() != "" || q.GetCreateRequestId() != "" {
@@ -48,10 +52,24 @@ func (s *createAndPlaceReceiver) CreateVolume(_ context.Context, q *control.Crea
 	if s.createReply != nil {
 		s.createReply(v)
 	}
+	if s.consumeBudget {
+		deadline, ok := ctx.Deadline()
+		if !ok {
+			return nil, status.Error(codes.FailedPrecondition, "missing create deadline")
+		}
+		s.createDeadline = deadline
+		timer := time.NewTimer(time.Until(deadline) - 100*time.Millisecond)
+		defer timer.Stop()
+		select {
+		case <-timer.C:
+		case <-ctx.Done():
+			return nil, status.FromContextError(ctx.Err()).Err()
+		}
+	}
 	return v, nil
 }
 
-func (s *createAndPlaceReceiver) RegisterWorkspaceBinding(_ context.Context, q *control.WorkspaceBinding) (*control.WorkspaceBinding, error) {
+func (s *createAndPlaceReceiver) RegisterWorkspaceBinding(ctx context.Context, q *control.WorkspaceBinding) (*control.WorkspaceBinding, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if !reflect.DeepEqual(s.calls, []string{"create"}) || q.GetVolumeId() != "new-volume" || q.GetServerId() != "registered-host" || q.GetDataAddr() != "192.0.2.10:9201" || q.GetCtrlAddr() != "192.0.2.10:9202" || q.GetRetired() {
@@ -63,6 +81,15 @@ func (s *createAndPlaceReceiver) RegisterWorkspaceBinding(_ context.Context, q *
 	}
 	if s.bindReply != nil {
 		s.bindReply(q)
+	}
+	if s.consumeBudget {
+		deadline, ok := ctx.Deadline()
+		if !ok || deadline.Sub(s.createDeadline).Abs() > 25*time.Millisecond {
+			s.deadlineMismatch.Store(true)
+			return nil, status.Error(codes.FailedPrecondition, "whole-operation deadline reset")
+		}
+		<-ctx.Done()
+		return nil, status.FromContextError(ctx.Err()).Err()
 	}
 	return q, nil
 }
@@ -133,6 +160,25 @@ func TestOpsVolumeCreateDefaultsToSupportedNVMeTCP(t *testing.T) {
 	var out, errout bytes.Buffer
 	if code := run(args, &out, &errout); code != 0 {
 		t.Fatalf("default must create supported nvme/tcp: exit=%d out=%q err=%q", code, &out, &errout)
+	}
+}
+
+func TestOpsVolumeCreateUsesOneDeadlineAcrossSteps(t *testing.T) {
+	s := &createAndPlaceReceiver{consumeBudget: true}
+	args := createAndPlaceArgs(serveCreateAndPlace(t, s))
+	for i := range args {
+		if args[i] == "--timeout" {
+			args[i+1] = "1s"
+		}
+	}
+	var out, errout bytes.Buffer
+	if code := run(args, &out, &errout); code != 75 || out.Len() != 0 || s.deadlineMismatch.Load() {
+		t.Fatalf("whole-operation budget: code=%d out=%q err=%q reset=%v", code, &out, &errout, s.deadlineMismatch.Load())
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !reflect.DeepEqual(s.calls, []string{"create", "bind"}) {
+		t.Fatalf("expired command reached another step: %v", s.calls)
 	}
 }
 
@@ -298,5 +344,27 @@ func testCreateAndPlaceLostReply(t *testing.T, lostReply string) {
 	var out, errout bytes.Buffer
 	if code := run(args, &out, &errout); code != 78 || out.Len() != 0 {
 		t.Fatalf("conflicting placement: code=%d out=%q err=%q", code, &out, &errout)
+	}
+	p, ok := h.Lifecycle().Placements.GetPlacementSnapshot("new-volume")
+	if !ok || len(p.Slots) != 1 || p.Slots[0].ServerID != "registered-host" || p.Slots[0].ReplicaID != "r1" || p.Slots[0].DataAddr != "192.0.2.10:9201" || p.Slots[0].CtrlAddr != "192.0.2.10:9202" {
+		t.Fatalf("refused conflict changed original placement: %+v", p)
+	}
+	args[len(args)-1] = "too-large"
+	for i := range args {
+		if args[i] == "--size-bytes" {
+			args[i+1] = "274877911040"
+		}
+	}
+	beforeBindings := bindingCalls.Load()
+	out.Reset()
+	errout.Reset()
+	if code := run(args, &out, &errout); code != 78 || !strings.Contains(errout.String(), "exceeds the maximum of 274877906944 bytes") || out.Len() != 0 {
+		t.Fatalf("size refusal: code=%d out=%q err=%q", code, &out, &errout)
+	}
+	if bindingCalls.Load() != beforeBindings {
+		t.Fatal("oversized create reached binding")
+	}
+	if _, err := lifecycleClient(t, h.Addr()).GetVolume(context.Background(), &control.GetLifecycleVolumeRequest{VolumeId: "too-large"}); status.Code(err) != codes.NotFound {
+		t.Fatalf("oversized create left a record: %v", err)
 	}
 }

@@ -307,6 +307,9 @@ command does not register a host. Use the same TLS environment as `ops chunk`.
 Invalid arguments exit 2, a definite refusal exits 78, and an unknown outcome
 or a store not yet ready exits 75. Earlier steps may already be recorded;
 retry with the identical name, size, protocol, host, replica and endpoints.
+If that retry reports `volume already assigned; use move` (exit 78), the
+master has already assigned the volume: inspect `ops workspace show` and
+follow its state. The command does not overwrite that assignment.
 The command does not roll back partial work. Its default deadline is 10 seconds
 for all three RPCs (`--timeout` changes only the wait).
 

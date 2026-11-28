@@ -64,6 +64,9 @@ admin; all three use strict audit admission. An operator-only caller can leave
 a created volume when binding is refused. A retry with a different placement
 cannot overwrite the existing intent: the master's conflicting-placement
 refusal remains the owner of that decision.
+If assignment has already happened before a retry, the master may refuse
+placement with `volume already assigned; use move` (exit 78). This is a safe
+refusal, not a rollback: inspect `ops workspace show` before further action.
 
 To abandon a created or prepared-but-unplaced volume, use `ops chunk
 volume-delete` as documented for a volume that never served. It removes the
