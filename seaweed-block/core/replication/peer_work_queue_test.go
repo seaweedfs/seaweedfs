@@ -5,7 +5,87 @@ import (
 	"errors"
 	"sync"
 	"testing"
+	"time"
+
+	"github.com/seaweedfs/seaweed-block/core/transport"
 )
+
+func TestSaturatedPeerQueueStillOwnsTheHealingExchange(t *testing.T) {
+	testSaturatedPeerQueueHealing(t, false)
+}
+
+func TestSaturatedPeerQueueFailureCleanupUnblocksTheWorker(t *testing.T) {
+	testSaturatedPeerQueueHealing(t, true)
+}
+
+func testSaturatedPeerQueueHealing(t *testing.T, cleanupEarly bool) {
+	t.Helper()
+	started, release := make(chan struct{}), make(chan struct{})
+	var releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+	q := newPeerWorkQueueWithOps("r2", 1, peerWorkQueueOps{
+		ship: func(context.Context, LocalWrite) (bool, error) {
+			close(started)
+			<-release
+			return false, nil
+		},
+	})
+	cleanup := func() {
+		unblock()
+		done := make(chan struct{})
+		go func() { q.closeAndWait(); close(done) }()
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+			t.Error("worker did not join after unconditional release")
+		}
+	}
+	defer cleanup()
+	results := make(chan peerWorkResult, 2)
+	if _, err := q.enqueueWrite(LocalWrite{LSN: 1}, results); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("worker did not start")
+	}
+	if cleanupEarly {
+		cleanup()
+		return
+	}
+	if _, err := q.enqueueWrite(LocalWrite{LSN: 2}, results); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := q.enqueueWrite(LocalWrite{LSN: 3}, results); !errors.Is(err, ErrPeerQueueSaturated) {
+		t.Fatalf("saturation: %v", err)
+	}
+	unblock()
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	ack, err := q.exchange(ctx, func(context.Context) (transport.BarrierAck, error) {
+		return transport.BarrierAck{AchievedLSN: 7}, nil
+	})
+	if err != nil || ack.AchievedLSN != 7 {
+		t.Fatalf("healing exchange: ack=%+v err=%v", ack, err)
+	}
+	readResult := func() peerWorkResult {
+		select {
+		case r := <-results:
+			return r
+		case <-ctx.Done():
+			t.Fatal("queue result deadline")
+			return peerWorkResult{}
+		}
+	}
+	readResult()
+	if r := readResult(); !errors.Is(r.err, ErrPeerQueueSaturated) {
+		t.Fatalf("pending steady work escaped terminal gate: %v", r.err)
+	}
+	if _, err := q.enqueueWrite(LocalWrite{LSN: 4}, results); !errors.Is(err, ErrPeerQueueSaturated) {
+		t.Fatalf("healing exchange reopened steady admission: %v", err)
+	}
+}
 
 func TestPeerWorkQueue_PreservesWriteBarrierOrder(t *testing.T) {
 	var (

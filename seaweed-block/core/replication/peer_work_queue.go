@@ -28,6 +28,7 @@ const (
 	// that never degrades it). It runs on the queue's one worker, so it
 	// never overlaps a ship or a data barrier on the peer's connection.
 	peerWorkLearnStore
+	peerWorkExchange
 )
 
 type peerWorkResult struct {
@@ -35,6 +36,7 @@ type peerWorkResult struct {
 	eligible bool
 	ackLSN   uint64
 	err      error
+	ack      transport.BarrierAck
 }
 
 type peerWork struct {
@@ -42,6 +44,8 @@ type peerWork struct {
 	write     LocalWrite
 	targetLSN uint64
 	result    chan<- peerWorkResult
+	ctx       context.Context
+	exchange  func(context.Context) (transport.BarrierAck, error)
 }
 
 type peerWorkQueueOps struct {
@@ -57,10 +61,12 @@ type peerWorkQueue struct {
 	peerID string
 	ops    peerWorkQueueOps
 
-	ctx    context.Context
-	cancel context.CancelFunc
-	jobs   chan peerWork
-	done   chan struct{}
+	ctx      context.Context
+	cancel   context.CancelFunc
+	jobs     chan peerWork
+	done     chan struct{}
+	stop     chan struct{}
+	stopping bool
 
 	mu          sync.Mutex
 	closed      bool
@@ -71,7 +77,7 @@ func newPeerWorkQueue(peer *ReplicaPeer, depth int) *peerWorkQueue {
 	return newPeerWorkQueueWithOps(peer.Target().ReplicaID, depth, peerWorkQueueOps{
 		ship: func(ctx context.Context, write LocalWrite) (bool, error) {
 			eligible := peer.countsTowardAcks()
-			err := peer.ShipEntry(ctx, transport.RecoveryLineage{}, write.LBA, write.LSN, write.Data)
+			err := peer.shipEntry(ctx, transport.RecoveryLineage{}, write.LBA, write.LSN, write.Data)
 			return eligible, err
 		},
 		barrier: func(ctx context.Context, targetLSN uint64) (uint64, error) {
@@ -79,7 +85,7 @@ func newPeerWorkQueue(peer *ReplicaPeer, depth int) *peerWorkQueue {
 			if s := peer.State(); s != ReplicaHealthy {
 				return 0, fmt.Errorf("%w: peer %s is %s", ErrPeerNotInSync, peer.Target().ReplicaID, s)
 			}
-			ack, err := peer.Barrier(ctx, targetLSN)
+			ack, err := peer.barrier(ctx, targetLSN)
 			if err != nil {
 				return 0, err
 			}
@@ -113,6 +119,7 @@ func newPeerWorkQueueWithOps(peerID string, depth int, ops peerWorkQueueOps) *pe
 		cancel: cancel,
 		jobs:   make(chan peerWork, depth),
 		done:   make(chan struct{}),
+		stop:   make(chan struct{}),
 	}
 	go q.run()
 	return q
@@ -170,6 +177,10 @@ func (q *peerWorkQueue) enqueue(work peerWork) (int, error) {
 
 func (q *peerWorkQueue) closeAndWait() {
 	q.mu.Lock()
+	if !q.stopping {
+		q.stopping = true
+		close(q.stop)
+	}
 	if !q.closed {
 		q.closed = true
 		q.terminalErr = fmt.Errorf("%w: peer %s", ErrPeerQueueClosed, q.peerID)
@@ -177,6 +188,29 @@ func (q *peerWorkQueue) closeAndWait() {
 	}
 	q.mu.Unlock()
 	<-q.done
+}
+
+// exchange admits a reconciliation even after steady-work saturation: healing
+// must use the same worker before the volume can reopen steady admission.
+// It waits for capacity rather than saturating the steady-write queue.
+func (q *peerWorkQueue) exchange(ctx context.Context, fn func(context.Context) (transport.BarrierAck, error)) (transport.BarrierAck, error) {
+	result := make(chan peerWorkResult, 1)
+	work := peerWork{kind: peerWorkExchange, ctx: ctx, exchange: fn, result: result}
+	select {
+	case <-ctx.Done():
+		return transport.BarrierAck{}, ctx.Err()
+	case <-q.stop:
+		return transport.BarrierAck{}, q.closedError()
+	case q.jobs <- work:
+	}
+	select {
+	case <-ctx.Done():
+		return transport.BarrierAck{}, ctx.Err()
+	case <-q.done:
+		return transport.BarrierAck{}, q.closedError()
+	case r := <-result:
+		return r.ack, r.err
+	}
 }
 
 func (q *peerWorkQueue) isTerminal() bool {
@@ -190,21 +224,33 @@ func (q *peerWorkQueue) run() {
 	defer q.failPending()
 	for {
 		select {
-		case <-q.ctx.Done():
+		case <-q.stop:
 			return
 		default:
 		}
 
 		select {
-		case <-q.ctx.Done():
+		case <-q.stop:
 			return
 		case work := <-q.jobs:
-			if err := q.ctx.Err(); err != nil {
+			select {
+			case <-q.stop:
 				q.complete(work, peerWorkResult{peerID: q.peerID, err: q.closedError()})
 				return
+			default:
+			}
+			if err := q.ctx.Err(); err != nil && work.kind != peerWorkExchange {
+				q.complete(work, peerWorkResult{peerID: q.peerID, err: q.closedError()})
+				continue
 			}
 			result := peerWorkResult{peerID: q.peerID}
 			switch work.kind {
+			case peerWorkExchange:
+				if err := work.ctx.Err(); err != nil {
+					result.err = err
+				} else {
+					result.ack, result.err = work.exchange(work.ctx)
+				}
 			case peerWorkWrite:
 				result.eligible, result.err = q.ops.ship(q.ctx, work.write)
 			case peerWorkBarrier:
