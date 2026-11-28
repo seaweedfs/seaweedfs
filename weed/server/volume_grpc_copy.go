@@ -64,6 +64,9 @@ func (vs *VolumeServer) VolumeCopy(req *volume_server_pb.VolumeCopyRequest, stre
 	if err := vs.checkGrpcAdminAuth(stream.Context()); err != nil {
 		return err
 	}
+	if err := checkVolumeCollection(req.Collection); err != nil {
+		return err
+	}
 	if err := vs.CheckMaintenanceMode(); err != nil {
 		return err
 	}
