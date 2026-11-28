@@ -15,18 +15,18 @@ func TestLiveLockMayReturnAfterOwnershipEviction(t *testing.T) {
 		} else {
 			manager.RemoveLock("key")
 		}
-		if !manager.InsertLock("key", expiry, "token", "", "owner", 3, 1) {
+		if !inserted(manager.InsertLock("key", expiry, "token", "", "owner", 3, 1)) {
 			t.Fatalf("live transfer rejected after eviction (SelectLocks=%v)", selectLocks)
 		}
-		if ok, _, _, err := manager.Unlock("key", "token"); !ok || err != nil {
-			t.Fatalf("unlock: ok=%v err=%v", ok, err)
+		if released, err := manager.Unlock("key", "token"); released == nil || err != nil {
+			t.Fatalf("unlock: released=%v err=%v", released, err)
 		}
-		if manager.InsertLock("key", expiry, "token", "", "owner", 3, 1) {
+		if inserted(manager.InsertLock("key", expiry, "token", "", "owner", 3, 1)) {
 			t.Fatal("completed unlock resurrected by transfer")
 		}
 		// Installing and then evicting a newer acquisition must not erase the
 		// earlier release record. The newer live lease may still return.
-		_, nextToken, gen, seq, err := manager.Lock("key", expiry, "", "next-owner")
+		_, nextToken, gen, seq, _, err := manager.Lock("key", expiry, "", "next-owner")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -35,14 +35,14 @@ func TestLiveLockMayReturnAfterOwnershipEviction(t *testing.T) {
 		} else {
 			manager.RemoveLock("key")
 		}
-		if manager.InsertLock("key", expiry, "token", "", "owner", 3, 1) {
+		if inserted(manager.InsertLock("key", expiry, "token", "", "owner", 3, 1)) {
 			t.Fatal("new acquisition and ownership eviction erased an earlier release")
 		}
 		manager.InsertBackupLock("key", expiry, "token", "", "owner", 3, 1)
 		if _, found := manager.GetLock("key"); found {
 			t.Fatal("earlier release resurrected by replication after ownership eviction")
 		}
-		if !manager.InsertLock("key", expiry, nextToken, "", "next-owner", gen, seq) {
+		if !inserted(manager.InsertLock("key", expiry, nextToken, "", "next-owner", gen, seq)) {
 			t.Fatal("newer live lease could not return after ownership eviction")
 		}
 	}

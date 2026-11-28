@@ -35,10 +35,10 @@ func TestLockManager_StaleTransferDoesNotResurrect(t *testing.T) {
 	manager := lm.NewLockManager()
 	expires := time.Now().Add(time.Minute).UnixNano()
 	manager.InsertLock("key", expires, "token", "", "owner", 3, 1)
-	if ok, _, _, err := manager.Unlock("key", "token"); !ok || err != nil {
-		t.Fatalf("unlock: ok=%v err=%v", ok, err)
+	if released, err := manager.Unlock("key", "token"); released == nil || err != nil {
+		t.Fatalf("unlock: released=%v err=%v", released, err)
 	}
-	if accepted := manager.InsertLock("key", expires, "token", "", "owner", 3, 1); accepted {
+	if _, accepted := manager.InsertLock("key", expires, "token", "", "owner", 3, 1); accepted {
 		t.Fatal("completed release was undone by a stale transfer")
 	}
 }

@@ -98,7 +98,7 @@ func TestDLM_FreshPrimaryAfterReleasedLease(t *testing.T) {
 			release.deliver(a)
 			for _, delayed := range previousAcquires {
 				delayed.deliver(a)
-				require.False(t, a.lockManager.InsertLock(key, delayed.expires, delayed.token, delayed.prev, delayed.owner, delayed.gen, delayed.seq))
+				require.False(t, inserted(a.lockManager.InsertLock(key, delayed.expires, delayed.token, delayed.prev, delayed.owner, delayed.gen, delayed.seq)))
 			}
 			lock, found = a.GetLock(key)
 			require.True(t, found)
@@ -151,7 +151,7 @@ func TestDLM_ReleaseCoversAllRenewalExpiries(t *testing.T) {
 	release.deliver(b)
 	for _, delayed := range []leaseMutation{acquire, renewal, retry} {
 		delayed.deliver(b)
-		require.False(t, b.lockManager.InsertLock(delayed.key, delayed.expires, delayed.token, delayed.prev, delayed.owner, delayed.gen, delayed.seq))
+		require.False(t, inserted(b.lockManager.InsertLock(delayed.key, delayed.expires, delayed.token, delayed.prev, delayed.owner, delayed.gen, delayed.seq)))
 	}
 	_, found := b.GetLock("key")
 	require.False(t, found)
@@ -182,10 +182,10 @@ func TestLockManager_ReleaseRecordReclamation(t *testing.T) {
 	for i := 0; i < 1000; i++ {
 		key := fmt.Sprintf("object-%d", i)
 		token := fmt.Sprintf("lease-%d/secret", i)
-		require.True(t, manager.InsertLock(key, expires, token, "", "writer", int64(i+1), 1))
-		ok, _, _, err := manager.Unlock(key, token)
+		require.True(t, inserted(manager.InsertLock(key, expires, token, "", "writer", int64(i+1), 1)))
+		released, err := manager.Unlock(key, token)
 		require.NoError(t, err)
-		require.True(t, ok)
+		require.NotNil(t, released)
 	}
 	require.Empty(t, manager.AllLocks())
 	require.Len(t, manager.removed, 1000)
@@ -194,14 +194,14 @@ func TestLockManager_ReleaseRecordReclamation(t *testing.T) {
 
 	// Replay the exact original payload after its actual validity bound passes.
 	expiredLease := time.Now().Add(100 * time.Millisecond).UnixNano()
-	require.True(t, manager.InsertLock("expired", expiredLease, "expired-lease/secret", "", "writer", 1, 1))
-	ok, _, _, err := manager.Unlock("expired", "expired-lease/secret")
+	require.True(t, inserted(manager.InsertLock("expired", expiredLease, "expired-lease/secret", "", "writer", 1, 1)))
+	released, err := manager.Unlock("expired", "expired-lease/secret")
 	require.NoError(t, err)
-	require.True(t, ok)
+	require.NotNil(t, released)
 	require.Eventually(t, func() bool { return time.Now().UnixNano() >= expiredLease }, time.Second, time.Millisecond)
 	manager.cleanUp(time.Now().UnixNano())
 	require.Nil(t, manager.removed)
-	require.False(t, manager.InsertLock("expired", expiredLease, "expired-lease/secret", "", "writer", 1, 1))
+	require.False(t, inserted(manager.InsertLock("expired", expiredLease, "expired-lease/secret", "", "writer", 1, 1)))
 	manager.InsertBackupLock("expired", expiredLease, "expired-lease/secret", "", "writer", 1, 1)
 	manager.RemoveBackupLockIfSeq("expired", 1, 2, "expired-lease/secret", expiredLease)
 	require.Empty(t, manager.locks)
@@ -212,14 +212,14 @@ func TestLockManager_FirstReplicationRacesWithRelease(t *testing.T) {
 	for _, replicateFirst := range []bool{false, true} {
 		t.Run(fmt.Sprint(replicateFirst), func(t *testing.T) {
 			manager := NewLockManager()
-			_, token, _, _, err := manager.Lock("key", time.Now().Add(time.Minute).UnixNano(), "", "owner")
+			_, token, _, _, _, err := manager.Lock("key", time.Now().Add(time.Minute).UnixNano(), "", "owner")
 			require.NoError(t, err)
 			if replicateFirst {
 				require.True(t, manager.markReplicated("key", token))
 			}
-			ok, _, _, err := manager.Unlock("key", token)
+			released, err := manager.Unlock("key", token)
 			require.NoError(t, err)
-			require.True(t, ok)
+			require.NotNil(t, released)
 			require.False(t, manager.markReplicated("key", token), "a released local lease cannot be sent later")
 			require.Equal(t, replicateFirst, len(manager.removed) != 0)
 		})
@@ -245,7 +245,7 @@ func TestDLM_HandoffTracksPreviouslyLocalLease(t *testing.T) {
 		t.Fatal("released lease was handed off")
 		return nil
 	}))
-	require.False(t, dlm.lockManager.InsertLock("key", expires, token, "", "owner", locks[0].Generation, locks[0].Seq))
+	require.False(t, inserted(dlm.lockManager.InsertLock("key", expires, token, "", "owner", locks[0].Generation, locks[0].Seq)))
 }
 
 func TestLockManager_LegacyReleaseMetadata(t *testing.T) {
@@ -255,7 +255,7 @@ func TestLockManager_LegacyReleaseMetadata(t *testing.T) {
 	require.True(t, manager.RemoveBackupLockIfSeq("key", 1, 2, "", 0))
 	_, found := manager.GetLock("key")
 	require.False(t, found)
-	require.True(t, manager.InsertLock("key", expires, "new-lease/secret", "", "owner", 1, 1))
+	require.True(t, inserted(manager.InsertLock("key", expires, "new-lease/secret", "", "owner", 1, 1)))
 	// An old primary could have released the previous generation-1 lease,
 	// or a handed-off slash-format lease. Its identityless message cannot
 	// distinguish those cases. Keep the valid lease until its expiry rather
@@ -279,7 +279,7 @@ func TestDLM_TransferReplicatesEffectiveExpiry(t *testing.T) {
 			now := time.Now()
 			storedExpiry := now.Add(time.Minute).UnixNano()
 			incomingExpiry := now.Add(incomingTTL).UnixNano()
-			require.True(t, a.lockManager.InsertLock("key", storedExpiry, "lease/old", "", "owner", 1, 1))
+			require.True(t, inserted(a.lockManager.InsertLock("key", storedExpiry, "lease/old", "", "owner", 1, 1)))
 			receive := captureLeaseMutations(t, a)
 			a.InsertLock("key", incomingExpiry, "lease/new", "lease/old", "owner", 1, 2)
 			mutation := receive()

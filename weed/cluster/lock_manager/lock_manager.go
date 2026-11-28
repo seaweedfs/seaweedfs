@@ -112,14 +112,9 @@ func (lm *LockManager) wasRemoved(path, token string) bool {
 	return lm.removed[releasedLease{path, leaseID(token)}] > time.Now().UnixNano()
 }
 
-func (lm *LockManager) Lock(path string, expiredAtNs int64, token string, owner string) (lockOwner, renewToken string, generation int64, seq int64, err error) {
-	lockOwner, renewToken, generation, seq, _, err = lm.lockWithExpiry(path, expiredAtNs, token, owner)
-	return
-}
-
-// lockWithExpiry also returns the effective expiry for replication. Renewals
-// cannot shorten it, so a release carries a validity bound for every older RPC.
-func (lm *LockManager) lockWithExpiry(path string, expiredAtNs int64, token string, owner string) (lockOwner, renewToken string, generation int64, seq int64, leaseExpires int64, err error) {
+// Lock also returns the effective expiry for replication. Renewals cannot
+// shorten it, so a release carries a validity bound for every older RPC.
+func (lm *LockManager) Lock(path string, expiredAtNs int64, token string, owner string) (lockOwner, renewToken string, generation int64, seq int64, leaseExpires int64, err error) {
 	lm.accessLock.Lock()
 	defer lm.accessLock.Unlock()
 	leaseExpires = expiredAtNs
@@ -197,17 +192,9 @@ func (lm *LockManager) lockWithExpiry(path string, expiredAtNs int64, token stri
 	}
 }
 
-func (lm *LockManager) Unlock(path string, token string) (isUnlocked bool, generation int64, seq int64, err error) {
-	released, err := lm.unlock(path, token)
-	if released != nil {
-		return true, released.Generation, released.Seq, err
-	}
-	return false, 0, 0, err
-}
-
-// unlock returns the released lease and its maximum expiry atomically, including
+// Unlock returns the released lease and its maximum expiry atomically, including
 // when the caller uses a superseded token after losing a renewal response.
-func (lm *LockManager) unlock(path, token string) (*Lock, error) {
+func (lm *LockManager) Unlock(path, token string) (*Lock, error) {
 	lm.accessLock.Lock()
 	defer lm.accessLock.Unlock()
 
@@ -286,14 +273,9 @@ func (lm *LockManager) SelectLocks(selectFn func(key string) bool) (locks []*Loc
 	return
 }
 
-// InsertLock inserts a lock from a transfer if it is newer than the current state.
-func (lm *LockManager) InsertLock(path string, expiredAtNs int64, token string, prevToken string, owner string, generation int64, seq int64) bool {
-	_, accepted := lm.insertLock(path, expiredAtNs, token, prevToken, owner, generation, seq)
-	return accepted
-}
-
-// insertLock returns the effective expiry atomically with installation.
-func (lm *LockManager) insertLock(path string, expiredAtNs int64, token string, prevToken string, owner string, generation int64, seq int64) (int64, bool) {
+// InsertLock inserts a lock from a transfer if it is newer than the current
+// state, returning the effective expiry atomically with installation.
+func (lm *LockManager) InsertLock(path string, expiredAtNs int64, token string, prevToken string, owner string, generation int64, seq int64) (leaseExpires int64, accepted bool) {
 	lm.accessLock.Lock()
 	defer lm.accessLock.Unlock()
 

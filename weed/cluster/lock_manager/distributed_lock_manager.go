@@ -73,7 +73,7 @@ func (dlm *DistributedLockManager) LockWithTimeout(key string, expiredAtNs int64
 		return
 	}
 	var seq, leaseExpires int64
-	lockOwner, renewToken, generation, seq, leaseExpires, err = dlm.lockManager.lockWithExpiry(key, expiredAtNs, token, owner)
+	lockOwner, renewToken, generation, seq, leaseExpires, err = dlm.lockManager.Lock(key, expiredAtNs, token, owner)
 	if err == nil && renewToken != "" {
 		dlm.replicateToBackup(key, leaseExpires, renewToken, token, owner, generation, seq, false)
 	}
@@ -120,7 +120,7 @@ func (dlm *DistributedLockManager) Unlock(key string, token string) (movedTo pb.
 		movedTo = primary
 		return
 	}
-	released, unlockErr := dlm.lockManager.unlock(key, token)
+	released, unlockErr := dlm.lockManager.Unlock(key, token)
 	err = unlockErr
 	if released != nil {
 		dlm.replicateToBackup(key, released.ExpiredAtNs, released.Token, "", released.Owner, released.Generation, released.Seq, true)
@@ -132,7 +132,7 @@ func (dlm *DistributedLockManager) Unlock(key string, token string) (movedTo pb.
 // It is used when a server is down and the lock is moved to another server.
 // After inserting, it replicates to the backup for this key.
 func (dlm *DistributedLockManager) InsertLock(key string, expiredAtNs int64, token string, prevToken string, owner string, generation int64, seq int64) {
-	if effectiveExpiry, accepted := dlm.lockManager.insertLock(key, expiredAtNs, token, prevToken, owner, generation, seq); accepted {
+	if effectiveExpiry, accepted := dlm.lockManager.InsertLock(key, expiredAtNs, token, prevToken, owner, generation, seq); accepted {
 		dlm.replicateToBackup(key, effectiveExpiry, token, prevToken, owner, generation, seq, false)
 	}
 }
