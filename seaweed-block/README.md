@@ -73,7 +73,7 @@ Lab runs, median of 3; not SLOs. Workloads: Firecracker microVMs (4 vCPU, 4 GiB)
 NVMe/TCP loopback, against a local file-backed disk. The two `fsync` rows marked "ublk" come from a later run on the
 same host with the ublk frontend, after the group-commit fix
 ([#173](https://github.com/seaweedfs/seaweed-block/pull/173)). The chart is drawn from
-[measured-results.csv](docs/assets/measured-results.csv) by `scripts/readme-chart.py`.
+[measured-results.csv](docs/assets/measured-results.csv) by `docs/assets/readme-chart.py`.
 
 | Measurement | Seaweed Block | Local disk |
 |---|---|---|

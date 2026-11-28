@@ -6,14 +6,14 @@ a local disk (local disk = 1.0), so rows with different units share one axis.
 Writes a light and a dark SVG next to the CSV. With --check, it writes nothing
 and exits 1 if either SVG differs from what the CSV gives.
 
-usage: python3 scripts/readme-chart.py [--check]
+usage: python3 docs/assets/readme-chart.py [--check]
 """
 import csv
 import sys
 from pathlib import Path
 from xml.sax.saxutils import escape
 
-ROOT = Path(__file__).resolve().parent.parent
+ROOT = Path(__file__).resolve().parent.parent.parent
 CSV = ROOT / "docs" / "assets" / "measured-results.csv"
 OUT = {"light": ROOT / "docs" / "assets" / "measured-results-light.svg",
        "dark": ROOT / "docs" / "assets" / "measured-results-dark.svg"}
@@ -110,7 +110,7 @@ def main():
         else:
             path.write_text(text, encoding="utf-8", newline="\n")
     if stale:
-        print("stale, rerun scripts/readme-chart.py: " + ", ".join(stale))
+        print("stale, rerun docs/assets/readme-chart.py: " + ", ".join(stale))
         return 1
     return 0
 
