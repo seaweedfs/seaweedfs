@@ -11,7 +11,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// What one write reads the store for (#5067). A create looked the path up to
+// What one write reads the store for. A create looked the path up to
 // decide what it makes of it; the store wrapper used to look it up again to
 // learn the hard link the name left behind. The write now takes that from the
 // lookup it already has, so a plain file write reads the path once.

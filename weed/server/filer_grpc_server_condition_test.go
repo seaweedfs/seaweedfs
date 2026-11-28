@@ -350,8 +350,8 @@ func TestCreateEntryConditionEnforced(t *testing.T) {
 
 // One create reads the path once, whether the caller brought the entry it
 // fetched or CreateEntry looked it up itself: existing saves the create's
-// lookup (#9645), and the write no longer reads the path a second time for the
-// hard link the name leaves behind (#5067). Either read coming back makes its
+// lookup, and the write no longer reads the path a second time for the
+// hard link the name leaves behind. Either read coming back makes its
 // run count two.
 func TestCreateEntryReadsThePathOnce(t *testing.T) {
 	existing := &filer.Entry{

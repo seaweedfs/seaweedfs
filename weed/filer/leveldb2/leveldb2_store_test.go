@@ -263,7 +263,7 @@ func benchLeveldb2Filer(b *testing.B) *filer.Filer {
 
 // BenchmarkCreateEntryOverwrite measures a create replacing a file: the path is
 // read to decide what the write replaces, and was read again by the store
-// wrapper to learn the hard link the name left behind (#5067).
+// wrapper to learn the hard link the name left behind.
 func BenchmarkCreateEntryOverwrite(b *testing.B) {
 	testFiler := benchLeveldb2Filer(b)
 	ctx := context.Background()
