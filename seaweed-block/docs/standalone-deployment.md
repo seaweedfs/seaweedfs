@@ -320,8 +320,10 @@ For a volume absent from the master's static topology, start blockmaster with
 `--lifecycle-product-loop-interval 100ms` (or another positive interval).
 Otherwise the first create is refused with exit 78 and `FailedPrecondition`,
 naming that flag as the cure, before any volume record or store is created.
-Placement has the same admission for an existing volume. A statically listed
+First placement has the same admission for an existing volume without an intent. A statically listed
 RF1 volume can use its static observation controller with the loop off.
+Turning the loop off later does not stop volumes already assigned; identical
+create and placement retries keep their existing result and conflict rules.
 
 New volumes are limited to **256 GiB** (274877906944 bytes). A larger create
 is refused with exit 78; its diagnostic includes `volume too large` and

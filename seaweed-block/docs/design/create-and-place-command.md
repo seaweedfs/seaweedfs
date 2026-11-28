@@ -62,11 +62,14 @@ The complete command requires ADMIN; all three calls use strict audit admission.
 A retry with a different placement
 cannot overwrite the existing intent: the master's conflicting-placement
 refusal remains the owner of that decision.
-When the master has its product loop off, both CreateVolume and PlaceWorkspace
-refuse a volume absent from its static topology with FailedPrecondition naming
+When the master has its product loop off, new CreateVolume records and first
+PlaceWorkspace intents for a volume absent from its static topology are refused with FailedPrecondition naming
 `--lifecycle-product-loop-interval` as the cure. The first door writes no record
 or store. This checks immutable startup configuration at the receiver, under
 workspaceMu; it is not a preflight RPC or a client claim about the configuration.
+Turning the loop off later does not stop volumes already assigned; the admission
+only prevents new records or first placements, and recorded retries keep their
+existing identity and conflict rules.
 If assignment has already happened before a retry, the master may refuse
 placement with `volume already assigned; use move` (exit 78). This is a safe
 refusal, not a rollback: inspect `ops workspace show` before further action.
@@ -83,4 +86,19 @@ Existing contracts relied on: M2 authority/assignment in invariants.md;
 INV-AUTH-HOLDER-IDENTITY-001 and INV-VOL-ID-NO-REUSE-001;
 core/host/master/services.go CreateVolume;
 core/host/master/workspace_binding.go RegisterWorkspaceBinding/PlaceWorkspace;
-core/rpc/proto/control.proto and workspace.proto. No guard is changed here.
+core/rpc/proto/control.proto and workspace.proto.
+
+### T5 upgrade compatibility
+
+Run these v1.0.0 procedures alongside the S1 admission matrix; do not enable a
+new scheduler to make them pass. The shared handoff binary arguments retain no
+`--lifecycle-product-loop-interval`. The move and lease fixtures already invoke
+`runProductLoop` and `tickAfterProcessReports` themselves; their Config boolean
+declares that existing producer rather than adding one.
+
+| Procedure | Existing witness | Assignment producer |
+| --- | --- | --- |
+| Planned handoff and restore | `TestStandalonePlannedHandoffToTheSameHost`, `TestStandaloneCleanMoveWithoutTheACKIsRefused`, `TestCutoverWriteSnapshotKillRestartRestore`, `TestCutoverCreateFromSnapshot` | Static topology, including the declared restore target; binary loop flag off |
+| Layout move | `TestIntegrationWorkspaceLayoutMove` | Existing fixture product ticks, with the same assertions |
+| Workspace lease | `TestBinaryWorkspaceLeaseOptInOwnsCLEANShutdown` | Existing fixture product ticks; the early-line negative control still bypasses them |
+| Restart with the loop off | `TestRecordedDynamicIntentRetriesAfterRestartWithTheLoopOff` | Persisted record and placement; no new tick after restart, both before and after an issued line |

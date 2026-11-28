@@ -309,7 +309,6 @@ func startHandoffEnvOnCluster(t *testing.T, n int, targets []string, tlsNotAfter
 	env.masterArgs = append([]string{
 		"--authority-store", filepath.Join(mstate, "authority"), "--lifecycle-store", filepath.Join(mstate, "lifecycle"),
 		"--cluster-spec", spec, "--expected-slots-per-volume", "1", "--listen", h.masterAddr,
-		"--lifecycle-product-loop-interval", "100ms",
 		"--workspace-rpc"}, masterArgs...)
 	env.masterArgs = append(env.masterArgs, "--chunk-filer", cluster.filerGRPC, "--chunk-path", chunkPath)
 	master := h.start(t, "blockmaster", h.master, env.masterArgs...)
