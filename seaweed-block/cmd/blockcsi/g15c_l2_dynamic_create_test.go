@@ -89,6 +89,7 @@ func startG15cMaster(t *testing.T, bin, art, lifecycleDir string) *g15aProc {
 	cmd := exec.Command(bin,
 		"--authority-store", filepath.Join(art, "authority-store"),
 		"--lifecycle-store", lifecycleDir,
+		"--expected-slots-per-volume", "2", // matches the RF2 provisioning request
 		"--listen", "127.0.0.1:0",
 		"--lifecycle-product-loop-interval", "100ms",
 		"--t0-print-ready",
