@@ -11,7 +11,7 @@ They are the durable authority lines (`*.v3auth.json`) and the forced-move lost 
 
 `TestAuthorityDecisionsOverTheV100WorkspaceLines` reloads them and checks the decisions: the recorded holder's renewal is granted, the clean move is issued on the recorded ACK, and both move ids are issued.
 
-Not pinned here: primary evidence, which only replicated volumes write. Replication is not supported in v1.0.x.
+Primary evidence: what a workspace move writes is pinned here. `wm.v3auth.json` carries the primary evidence of its moves, kind 3 after the forced move, and it is covered by the file's bytes and blob hash. Replicated promotion evidence is not pinned; replication is not supported in v1.0.x.
 
 A master upgraded first reads these files. The checks:
 - the store writes the same files for the same inputs;
