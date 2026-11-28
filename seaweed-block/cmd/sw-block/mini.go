@@ -37,9 +37,9 @@ snapshots). Ctrl-C stops everything it started.`
 // miniPorts are the loopback ports mini uses: the standalone page's, and
 // weed mini's defaults. Tests move them.
 type miniPorts struct {
-	Master                        int // blockmaster
-	Data, Ctrl, Status            int // blockvolume
-	NVMe                          int
+	Master             int // blockmaster
+	Data, Ctrl, Status int // blockvolume
+	NVMe               int
 	// weed mini's listeners (HTTP and gRPC of master, volume and filer),
 	// all set explicitly: its S3, WebDAV and admin UI are turned off.
 	WeedMaster, WeedMasterG, WeedVolume, WeedVolumeG, WeedFiler, WeedFG int
@@ -581,15 +581,30 @@ func miniCommands(c miniConfig, chunk bool) [][]string {
 }
 
 func miniDisconnect(c miniConfig) string {
-	return "sudo nvme disconnect -n " + c.NQN
+	return "sudo nvme disconnect -n " + shQuote(c.NQN)
+}
+
+// shQuote is s as one POSIX shell word: as is when it has only safe
+// characters, else single-quoted, so a printed command with a path that has
+// a space or a quote runs as printed.
+func shQuote(s string) string {
+	if s != "" && strings.Trim(s, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789@%+=:,./_-") == "" {
+		return s
+	}
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+// miniResume is the command that starts the recorded run in c.Dir again.
+func miniResume(c miniConfig) string {
+	return "sw-block mini --dir " + shQuote(c.Dir) + " --reuse"
 }
 
 // miniNextSteps prints what to run next; mini runs none of it.
 func miniNextSteps(w io.Writer, c miniConfig, chunk bool) {
 	mode := map[bool]string{true: "walstore-chunk on weed mini", false: "walstore, no snapshots"}[chunk]
-	fmt.Fprintf(w, "\nsw-block mini: running (%s). Ctrl-C stops everything it started. Logs: %s/*.log\n", mode, c.Dir)
+	fmt.Fprintf(w, "\nsw-block mini: running (%s). Ctrl-C stops everything it started. Logs: %s/*.log\n", mode, shQuote(c.Dir))
 	fmt.Fprintln(w, "sw-block mini: trial setup: one host, loopback, no authentication.")
-	fmt.Fprintf(w, "\nAttach v1 (mini does not do this for you):\n  sudo nvme connect -t tcp -a 127.0.0.1 -s %d -n %s --ctrl-loss-tmo=180 --reconnect-delay=2\n", c.Ports.NVMe, c.NQN)
+	fmt.Fprintf(w, "\nAttach v1 (mini does not do this for you):\n  sudo nvme connect -t tcp -a 127.0.0.1 -s %d -n %s --ctrl-loss-tmo=180 --reconnect-delay=2\n", c.Ports.NVMe, shQuote(c.NQN))
 	fmt.Fprintf(w, "Before stopping mini: unmount anything on v1, then\n  %s\n(else a mounted filesystem sits on a stopped target while the kernel retries for 3 minutes)\n", miniDisconnect(c))
 	fmt.Fprintf(w, "\nStatus:\n  curl -s 'http://%s/status?volume=%s'\n", loopback(c.Ports.Status), miniVolume)
 	if !chunk {
@@ -610,5 +625,5 @@ func miniBeforeStop(w io.Writer, c miniConfig) {
 
 // miniAfterStop says where the data is and how to resume it.
 func miniAfterStop(w io.Writer, c miniConfig) {
-	fmt.Fprintf(w, "sw-block mini: stopped. The data stays in %s; sw-block mini --dir %s --reuse starts it again, with this run's size, ports, mode, NQN and binaries (recorded in %s).\n", c.Dir, c.Dir, miniRecordFile)
+	fmt.Fprintf(w, "sw-block mini: stopped. The data stays in %s. This starts it again, with this run's size, ports, mode, NQN and binaries (recorded in %s):\n  %s\n", c.Dir, miniRecordFile, miniResume(c))
 }

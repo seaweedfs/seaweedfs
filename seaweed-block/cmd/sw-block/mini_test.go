@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"io"
 	"net"
 	"os"
@@ -343,7 +344,7 @@ func TestMiniInterruptStopsEveryChild(t *testing.T) {
 	case <-time.After(30 * time.Second):
 		t.Fatal("mini did not stop")
 	}
-	for _, want := range []string{"if v1 is connected: unmount it, then sudo nvme disconnect -n nqn.test:v1", "The data stays in " + c.Dir, "--reuse starts it again"} {
+	for _, want := range []string{"if v1 is connected: unmount it, then sudo nvme disconnect -n nqn.test:v1", "The data stays in " + c.Dir, "  " + miniResume(c) + "\n"} {
 		if !strings.Contains(out.String(), want) {
 			t.Fatalf("at stop, output lacks %q:\n%s", want, out.String())
 		}
@@ -667,5 +668,135 @@ func TestMiniReuseFindsTheRecordedBinaries(t *testing.T) {
 	code, err := mini(context.Background(), r, io.Discard, io.Discard)
 	if err == nil || strings.Contains(err.Error(), "not found") || !strings.Contains(err.Error(), "in use") {
 		t.Fatalf("bare --reuse: %d %v; want the recorded binaries found (then the busy port)", code, err)
+	}
+}
+
+// shellWords splits a line as a POSIX shell does for words: blanks separate,
+// '...' is literal, "..." keeps blanks (backslash escapes \\ \" \$ \`), and a
+// backslash outside quotes escapes the next character.
+func shellWords(line string) ([]string, error) {
+	var words []string
+	var w strings.Builder
+	in, quote := false, byte(0)
+	for i := 0; i < len(line); i++ {
+		ch := line[i]
+		switch {
+		case quote == '\'':
+			if ch == '\'' {
+				quote = 0
+			} else {
+				w.WriteByte(ch)
+			}
+		case quote == '"':
+			if ch == '"' {
+				quote = 0
+			} else if ch == '\\' && i+1 < len(line) && strings.IndexByte("\\\"$`", line[i+1]) >= 0 {
+				i++
+				w.WriteByte(line[i])
+			} else {
+				w.WriteByte(ch)
+			}
+		case ch == '\'' || ch == '"':
+			quote, in = ch, true
+		case ch == '\\' && i+1 < len(line):
+			i++
+			w.WriteByte(line[i])
+			in = true
+		case ch == ' ' || ch == '\t':
+			if in {
+				words = append(words, w.String())
+				w.Reset()
+				in = false
+			}
+		default:
+			w.WriteByte(ch)
+			in = true
+		}
+	}
+	if quote != 0 {
+		return nil, fmt.Errorf("unterminated %c quote", quote)
+	}
+	if in {
+		words = append(words, w.String())
+	}
+	return words, nil
+}
+
+func TestShQuoteRoundTrips(t *testing.T) {
+	for _, in := range []string{"plain", "/tmp/a b", "it's", `a"b`, "$HOME", "a\\b", "", "x;rm -rf y", "nqn.2026-05.io.seaweedfs:v1"} {
+		got, err := shellWords("cmd " + shQuote(in))
+		if err != nil || len(got) != 2 || got[1] != in {
+			t.Errorf("shQuote(%q) = %s: the shell reads %q (%v)", in, shQuote(in), got, err)
+		}
+	}
+	if shQuote("nqn.2026-05.io.seaweedfs:v1") != "nqn.2026-05.io.seaweedfs:v1" {
+		t.Error("a safe word was quoted")
+	}
+}
+
+// The printed resume line, run as printed (split as a shell splits it), on
+// a dir with a space and a quote, reaches that dir's recorded run: it stops
+// only at the lock this test holds, naming the dir. Control: the same line
+// with the dir unquoted is not that command.
+func TestMiniPrintedResumeRunsOnASpacedDir(t *testing.T) {
+	t.Setenv("PATH", t.TempDir())
+	bin := fakeBin(t)
+	dir := filepath.Join(t.TempDir(), "my run's dir")
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	shift := -1
+	for s := 3000; s <= 10000 && shift < 0; s += 37 { // a shift whose walstore ports are free here
+		p, free := defaultMiniPorts.shifted(s), true
+		for _, port := range []int{p.Master, p.Data, p.Ctrl, p.Status, p.NVMe} {
+			l, err := net.Listen("tcp", loopback(port))
+			if err != nil {
+				free = false
+				break
+			}
+			l.Close()
+		}
+		if free {
+			shift = s
+		}
+	}
+	if shift < 0 {
+		t.Skip("no free shifted ports")
+	}
+	if err := writeMiniRecord(dir, miniRecord{SizeBytes: 1 << 20, PortShift: shift, NQN: "n", Bin: bin}); err != nil {
+		t.Fatal(err)
+	}
+	unlock, err := miniLock(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unlock()
+	var out bytes.Buffer
+	miniAfterStop(&out, miniConfig{Dir: dir})
+	var line string
+	for _, l := range strings.Split(out.String(), "\n") {
+		if strings.HasPrefix(strings.TrimSpace(l), "sw-block mini ") {
+			line = strings.TrimSpace(l)
+		}
+	}
+	runLine := func(line string) (int, string) {
+		words, err := shellWords(line)
+		if err != nil {
+			return -1, err.Error()
+		}
+		if len(words) < 2 || words[0] != "sw-block" || words[1] != "mini" {
+			return -1, fmt.Sprintf("not a sw-block mini command: %q", words)
+		}
+		var errb bytes.Buffer
+		code := runMini(words[2:], io.Discard, &errb)
+		return code, errb.String()
+	}
+	code, e := runLine(line)
+	if code == 0 || !strings.Contains(e, dir+" is in use") {
+		t.Fatalf("the printed line %s: exit %d, %q; want it to reach %s (held here)", line, code, e, dir)
+	}
+	raw := "sw-block mini --dir " + dir + " --reuse"
+	if code, e := runLine(raw); strings.Contains(e, dir+" is in use") {
+		t.Fatalf("control: the unquoted line reached the dir too (exit %d)", code)
 	}
 }
