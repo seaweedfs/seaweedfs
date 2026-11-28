@@ -113,8 +113,27 @@ measured.
   [release note](docs/releases/v1.0.0.md) and its [known limits](docs/releases/v1.0.0.md#known-limits).
 - **Replicated volumes** are a preview ([replicated volumes preview](docs/releases/replicated-volumes-preview.md)).
 - **Kubernetes** is an alpha, for supported lab clusters ([Kubernetes status](docs/kubernetes-status.md)).
-- **Planned for v1.0.1:** larger volumes, a troubleshooting check and page, and an interactive `sw-block shell`.
+
+## Direction
+
+Seaweed Block is block storage for AI agent workspaces: one local-speed disk per sandbox or microVM, with its history
+(snapshots, restores, moves) in your own SeaweedFS. The same core serves Kubernetes block volumes.
+
+- **Works today (v1.0.0):** single-replica volumes up to 256 GiB over NVMe/TCP or iSCSI; scheduled and manual
+  snapshots; restore into a new volume; a planned hand-over to another host, and a forced move after a host is lost;
+  volume delete. Each is a documented sequence of `sw-block ops` commands and systemd units.
+- **Next, planned for v1.0.1** (still single replica):
+  - volumes up to 1 TiB;
+  - whole-job volume commands, each one step: `sw-block volume start`, `stop` (it cuts first), `backup` and
+    `restore`;
+  - `sw-block shell` for inspection: status, lists, and `cluster.check`, a fixed list of checks whose troubleshooting
+    page says what to do for each;
+  - a log bundle without secrets, for bug reports;
+  - a working `ops chunk verify`.
+
   The recovery point above does not change in v1.0.1.
+- **After that, planned:** replicated volumes beyond the preview; export of a snapshot to another object store, and
+  import from it; `volume fork` and `volume move` commands.
 
 ## Agent workspace disks: chunk lifecycle
 
