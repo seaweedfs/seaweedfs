@@ -672,19 +672,6 @@ Space comes back in two steps. Neither is immediate.
    # or, in weed shell:  volume.list   and   volume.vacuum -garbageThreshold 0.01
    ```
 
-Check the data afterwards. `--depth data` reads every chunk once.
-
-| Exit | Meaning |
-|---|---|
-| 0 | clean |
-| 3 | the pass found problems |
-| 1 | the pass could not complete, for example a filer or master is unreachable; the partial result is printed |
-| 2 | the command could not run: a usage error, or the filer is not the only filer of its group (it refuses to start) |
-
-```bash
-sw-block ops chunk verify --volume v1 --chunk-filer FILER --all-snapshots --depth data --timeout 30m
-```
-
 ### SeaweedFS maintenance commands that destroy chunk volumes
 
 A walstore-chunk volume keeps its data in SeaweedFS as needles that **no file's chunk list names**: the volume's
