@@ -44,7 +44,7 @@ func snapshotWithMeta(t *testing.T, c *BCatalog, v VolumeRef, name string, meta 
 			t.Fatal(err)
 		}
 	}
-	if _, err := layout.RunCommit(ctx, s, s, v.Name, me, layout.CommitRequest{Session: session, Prev: m, Next: m, Position: position, Snapshot: name, Meta: meta}); err != nil {
+	if _, err := layout.RunCommit(ctx, s, s, v.Name, me, layout.CommitRequest{Session: session, Prev: m, Next: m, Position: position, Snapshot: name, Meta: meta}, layout.CauseCommit); err != nil {
 		t.Fatal(err)
 	}
 }

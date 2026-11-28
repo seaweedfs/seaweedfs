@@ -132,7 +132,7 @@ func cliVolume(t *testing.T, store *memChunkStore, name, snap string) chunkstore
 			t.Fatal(err)
 		}
 	}
-	if _, err := layout.RunCommit(ctx, s, s, name, me, layout.CommitRequest{Session: "s1", Next: next, Position: 1, Snapshot: snap}); err != nil {
+	if _, err := layout.RunCommit(ctx, s, s, name, me, layout.CommitRequest{Session: "s1", Next: next, Position: 1, Snapshot: snap}, layout.CauseCommit); err != nil {
 		t.Fatal(err)
 	}
 	return v
@@ -350,7 +350,7 @@ func addSnapshot(t *testing.T, store *memChunkStore, v chunkstore.VolumeRef, nam
 			t.Fatal(err)
 		}
 	}
-	if _, err := layout.RunCommit(ctx, s, s, v.Name, me, layout.CommitRequest{Session: session, Prev: m, Next: m, Position: position, Snapshot: name, Meta: meta}); err != nil {
+	if _, err := layout.RunCommit(ctx, s, s, v.Name, me, layout.CommitRequest{Session: session, Prev: m, Next: m, Position: position, Snapshot: name, Meta: meta}, layout.CauseCommit); err != nil {
 		t.Fatal(err)
 	}
 }

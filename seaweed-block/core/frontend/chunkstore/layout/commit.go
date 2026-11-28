@@ -172,12 +172,12 @@ func (h Head) Commit(me HolderID, session string, root RootName, position uint64
 // reply finds a live commit applied and writes nothing. For a stop, the caller
 // reads HEAD after an unknown outcome: detached at its claim means stopped;
 // it never resumes serving without that read.
-func RunCommit(ctx context.Context, st HeadStore, os ObjectStore, vol string, me HolderID, req CommitRequest) (Head, error) {
+func RunCommit(ctx context.Context, st HeadStore, os ObjectStore, vol string, me HolderID, req CommitRequest, cause HeadWriteCause) (Head, error) {
 	root, segs, err := rootOf(req.Next)
 	if err != nil {
 		return Head{}, err
 	}
-	return runTransition(ctx, st, func(h Head) (Head, bool, error) {
+	return runTransition(ctx, st, cause, func(h Head) (Head, bool, error) {
 		return commitChecked(ctx, h, os, vol, me, req, root, segs, !req.ObjectsChecked)
 	})
 }

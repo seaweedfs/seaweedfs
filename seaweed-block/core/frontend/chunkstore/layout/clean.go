@@ -52,10 +52,11 @@ func (h Head) EndClean(me HolderID, session string) (next Head, changed bool, er
 
 // RunBeginClean applies BeginClean by one conditional update.
 func RunBeginClean(ctx context.Context, st HeadStore, me HolderID, session string) (Head, error) {
-	return runTransition(ctx, st, func(h Head) (Head, bool, error) { return h.BeginClean(me, session) })
+	return runTransition(ctx, st, CauseCleanBegin, func(h Head) (Head, bool, error) { return h.BeginClean(me, session) })
 }
 
-// RunEndClean applies EndClean by one conditional update.
-func RunEndClean(ctx context.Context, st HeadStore, me HolderID, session string) (Head, error) {
-	return runTransition(ctx, st, func(h Head) (Head, bool, error) { return h.EndClean(me, session) })
+// RunEndClean applies EndClean by one conditional update, as cause (its
+// census row).
+func RunEndClean(ctx context.Context, st HeadStore, me HolderID, session string, cause HeadWriteCause) (Head, error) {
+	return runTransition(ctx, st, cause, func(h Head) (Head, bool, error) { return h.EndClean(me, session) })
 }

@@ -81,7 +81,7 @@ func (h Head) AddDependent(name string, target Dependent, root RootName) (next H
 
 // RunDeleteSnapshot applies DeleteSnapshot by one conditional update.
 func RunDeleteSnapshot(ctx context.Context, st HeadStore, name string) (Head, error) {
-	return runTransition(ctx, st, func(h Head) (Head, bool, error) { return h.DeleteSnapshot(name) })
+	return runTransition(ctx, st, CauseSnapshotDelete, func(h Head) (Head, bool, error) { return h.DeleteSnapshot(name) })
 }
 
 // RunAddDependent checks that the named snapshot's root names no chunk of
@@ -106,7 +106,7 @@ func RunAddDependent(ctx context.Context, st HeadStore, r *Reader, name string, 
 	if foreign {
 		return Head{}, fmt.Errorf("%w: %q", ErrForeignSource, name)
 	}
-	return runTransition(ctx, st, func(h Head) (Head, bool, error) { return h.AddDependent(name, target, s.Root) })
+	return runTransition(ctx, st, CauseDependentAdd, func(h Head) (Head, bool, error) { return h.AddDependent(name, target, s.Root) })
 }
 
 // namesOtherThan reports whether root names a chunk owned by a volume
@@ -133,5 +133,5 @@ func (h Head) RetireSnapshot(name string, nowNs int64) (next Head, changed bool,
 
 // RunRetireSnapshot applies RetireSnapshot by one conditional update.
 func RunRetireSnapshot(ctx context.Context, st HeadStore, name string, nowNs int64) (Head, error) {
-	return runTransition(ctx, st, func(h Head) (Head, bool, error) { return h.RetireSnapshot(name, nowNs) })
+	return runTransition(ctx, st, CauseSnapshotRetire, func(h Head) (Head, bool, error) { return h.RetireSnapshot(name, nowNs) })
 }

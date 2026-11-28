@@ -39,13 +39,13 @@ func (v *memVolume) ReadHead(ctx context.Context) (Head, bool, error) {
 	return v.head.ReadHead(ctx)
 }
 
-func (v *memVolume) UpdateHead(ctx context.Context, gen uint64, next Head) error {
+func (v *memVolume) UpdateHead(ctx context.Context, gen uint64, next Head, cause HeadWriteCause) error {
 	apply, die, err := v.write("update HEAD")
 	if err != nil {
 		return err
 	}
 	if apply {
-		if err := v.head.UpdateHead(ctx, gen, next); err != nil {
+		if err := v.head.UpdateHead(ctx, gen, next, cause); err != nil {
 			return err
 		}
 	}
@@ -171,7 +171,7 @@ func snapshotSession(v *memVolume, session string, data map[uint64][]byte, req C
 		return ErrHeadAbsent
 	}
 	if h.Activity.Kind == ActSnap && h.heldBy(me) {
-		if _, err := RunAbort(ctx, v, me, h.Activity.Session); err != nil {
+		if _, err := RunAbort(ctx, v, me, h.Activity.Session, CauseSessionRollback); err != nil {
 			return err
 		}
 	}
@@ -208,7 +208,7 @@ func snapshotSession(v *memVolume, session string, data map[uint64][]byte, req C
 		return err
 	}
 	req.Session = session
-	_, err = RunCommit(ctx, v, v, "v1", me, req)
+	_, err = RunCommit(ctx, v, v, "v1", me, req, CauseCommit)
 	return err
 }
 

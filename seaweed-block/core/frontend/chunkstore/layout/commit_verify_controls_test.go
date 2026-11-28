@@ -87,7 +87,7 @@ func startCommit(t *testing.T, parent context.Context, st HeadStore, os ObjectSt
 	finished := make(chan struct{})
 	out := make(chan error, 1)
 	go func() {
-		_, err := RunCommit(ctx, st, os, "v1", me, req)
+		_, err := RunCommit(ctx, st, os, "v1", me, req, CauseCommit)
 		out <- err
 		close(finished)
 	}()

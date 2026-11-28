@@ -95,7 +95,7 @@ func goldenVolumeLife(t *testing.T) (*fakeFiler, VolumeRef) {
 	if err := layout.EnsureObject(ctx, s, rn.Path(), rb, "s-1"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := layout.RunCommit(ctx, s, s, v.Name, me, layout.CommitRequest{Session: "s-1", Next: next, Position: 1, Snapshot: "daily"}); err != nil {
+	if _, err := layout.RunCommit(ctx, s, s, v.Name, me, layout.CommitRequest{Session: "s-1", Next: next, Position: 1, Snapshot: "daily"}, layout.CauseCommit); err != nil {
 		t.Fatal(err)
 	}
 	meta, found, err := s.Stat(ctx, ch.Path())

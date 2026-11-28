@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/layout"
 	"github.com/seaweedfs/seaweed-block/core/frontend/durable"
 	"github.com/seaweedfs/seaweed-block/core/frontend/durable/testutil"
 )
@@ -53,7 +54,7 @@ func TestWALStoreChunk_RuntimeHeadFenceLatchesNotOperational(t *testing.T) {
 			next.Epoch, next.Holder = tc.epoch(head.Epoch), tc.holder
 			next.ClaimID = "foreign-claim"
 			next.Gen++
-			if err := store.UpdateHead(ctx, head.Gen, next); err != nil {
+			if err := store.UpdateHead(ctx, head.Gen, next, layout.CauseCommit); err != nil {
 				t.Fatal(err)
 			}
 			if _, err := s.Write(2, block(2)); err != nil {

@@ -56,7 +56,7 @@ func RunClaim(ctx context.Context, st HeadStore, lease LeaseWait, me HolderID, p
 	if lease == nil {
 		return Head{}, errors.New("layout: Claim needs a lease wait")
 	}
-	return runTransition(ctx, st, func(h Head) (Head, bool, error) {
+	return runTransition(ctx, st, CauseClaim, func(h Head) (Head, bool, error) {
 		for _, check := range pre {
 			if err := check(h); err != nil {
 				return Head{}, false, err

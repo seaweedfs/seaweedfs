@@ -46,8 +46,8 @@ func (r *heldTakeoverClaim) ReadHead(ctx context.Context) (layout.Head, bool, er
 	}
 	return r.StartStore.ReadHead(ctx)
 }
-func (r *heldTakeoverClaim) UpdateHead(ctx context.Context, expected uint64, next layout.Head) error {
-	err := r.StartStore.UpdateHead(ctx, expected, next)
+func (r *heldTakeoverClaim) UpdateHead(ctx context.Context, expected uint64, next layout.Head, cause layout.HeadWriteCause) error {
+	err := r.StartStore.UpdateHead(ctx, expected, next, cause)
 	if err != nil || next.Epoch != 4 {
 		return err
 	}

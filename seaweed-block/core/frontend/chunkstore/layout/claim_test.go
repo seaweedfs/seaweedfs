@@ -108,7 +108,7 @@ func TestRunClaim_VoidsTheOldSession(t *testing.T) {
 	if _, err := runCommit(st, f, req); !errors.Is(err, ErrNotHolder) {
 		t.Fatalf("the old holder's commit after a claim: %v; want ErrNotHolder", err)
 	}
-	if _, err := RunAbort(ctx, st, me, "s1"); !errors.Is(err, ErrNotHolder) {
+	if _, err := RunAbort(ctx, st, me, "s1", CauseSessionRollback); !errors.Is(err, ErrNotHolder) {
 		t.Fatalf("the old holder's abort after a claim: %v; want ErrNotHolder", err)
 	}
 	if _, err := RunBegin(ctx, st, me, "s9"); !errors.Is(err, ErrNotHolder) {

@@ -14,7 +14,10 @@ var _ layout.TargetStore = (*LayoutStore)(nil)
 
 // CreateHead writes the volume's first HEAD (unclaimed) exclusively;
 // layout.ErrExists if a HEAD is already there.
-func (s *LayoutStore) CreateHead(ctx context.Context, h layout.Head) error {
+func (s *LayoutStore) CreateHead(ctx context.Context, h layout.Head, cause layout.HeadWriteCause) error {
+	if cause != layout.CauseCreate {
+		return fmt.Errorf("chunkstore: a first HEAD is written as %q, not %q", layout.CauseCreate, cause)
+	}
 	if h.State != layout.StateLive || h.Holder != "" {
 		return errors.New("chunkstore: only an unclaimed live HEAD is created")
 	}
@@ -23,7 +26,10 @@ func (s *LayoutStore) CreateHead(ctx context.Context, h layout.Head) error {
 
 // CreateDeletedHead writes a deleted HEAD (a tombstone) exclusively;
 // layout.ErrExists if a HEAD is already there.
-func (s *LayoutStore) CreateDeletedHead(ctx context.Context, h layout.Head) error {
+func (s *LayoutStore) CreateDeletedHead(ctx context.Context, h layout.Head, cause layout.HeadWriteCause) error {
+	if cause != layout.CauseTombstone {
+		return fmt.Errorf("chunkstore: a tombstone HEAD is written as %q, not %q", layout.CauseTombstone, cause)
+	}
 	if h.State != layout.StateDeleted {
 		return errors.New("chunkstore: only a deleted HEAD is created as a tombstone")
 	}

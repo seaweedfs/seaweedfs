@@ -294,7 +294,7 @@ func cleaningPass(v *memVolume, session string, cands []ChunkName) error {
 		return ErrHeadAbsent
 	}
 	if h.Activity.Kind == ActClean && h.heldBy(me) {
-		if _, err := RunEndClean(ctx, v, me, h.Activity.Session); err != nil {
+		if _, err := RunEndClean(ctx, v, me, h.Activity.Session, CauseCleanEnd); err != nil {
 			return err
 		}
 	}
@@ -308,7 +308,7 @@ func cleaningPass(v *memVolume, session string, cands []ChunkName) error {
 	if _, err := RemoveUnreachable(ctx, v, r, v, me, session, 0, cands); err != nil {
 		return err
 	}
-	_, err = RunEndClean(ctx, v, me, session)
+	_, err = RunEndClean(ctx, v, me, session, CauseCleanEnd)
 	return err
 }
 

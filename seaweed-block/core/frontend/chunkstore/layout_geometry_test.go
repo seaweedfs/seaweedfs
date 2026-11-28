@@ -32,7 +32,7 @@ func TestBCatalogRestoreCopiesVolumeGeometry(t *testing.T) {
 	if err := layout.EnsureObject(ctx, st, rn.Path(), raw, session); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := layout.RunCommit(ctx, st, st, src.Name, me, layout.CommitRequest{Session: session, Snapshot: "s", State: layout.StateLive}); err != nil {
+	if _, err := layout.RunCommit(ctx, st, st, src.Name, me, layout.CommitRequest{Session: session, Snapshot: "s", State: layout.StateLive}, layout.CauseCommit); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := c.Restore(ctx, src, "s", target); err != nil {

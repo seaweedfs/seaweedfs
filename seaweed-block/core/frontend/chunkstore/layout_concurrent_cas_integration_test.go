@@ -273,14 +273,14 @@ func TestIntegration_ConcurrentConditionalWritesOneWinner(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 		defer cancel()
 		root, id, s := newVolume(t, "update")
-		if err := s.CreateHead(ctx, layout.Unclaimed(id, nil)); err != nil {
+		if err := s.CreateHead(ctx, layout.Unclaimed(id, nil), layout.CauseCreate); err != nil {
 			t.Fatal(err)
 		}
 		for round := 0; round < casRounds; round++ {
 			gen := uint64(round + 1)
 			proposal := func(i int) layout.Head { return at(id, uint64(1000*round+i+1)) }
 			errs, filer := raceRound(t, c, root, id, func(ctx context.Context, i int, s *LayoutStore) error {
-				return s.UpdateHead(ctx, gen, proposal(i))
+				return s.UpdateHead(ctx, gen, proposal(i), layout.CauseCommit)
 			})
 			won := oneWinner(t, fmt.Sprintf("round %d", round), errs, filer)
 			headIs(ctx, t, s, gen+1, proposal(won))
@@ -294,7 +294,7 @@ func TestIntegration_ConcurrentConditionalWritesOneWinner(t *testing.T) {
 			root, id, s := newVolume(t, "create")
 			proposal := func(i int) layout.Head { return at(id, uint64(i+1)) }
 			errs, filer := raceRound(t, c, root, id, func(ctx context.Context, i int, s *LayoutStore) error {
-				return s.UpdateHead(ctx, 0, proposal(i))
+				return s.UpdateHead(ctx, 0, proposal(i), layout.CauseCommit)
 			})
 			won := oneWinner(t, fmt.Sprintf("round %d", round), errs, filer)
 			headIs(ctx, t, s, 1, proposal(won))

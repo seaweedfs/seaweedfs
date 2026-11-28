@@ -16,7 +16,7 @@ func TestCommitDetached_ProofAndLostReply(t *testing.T) {
 			o, h, req := commitFixture(t)
 			req.State = StateDetached
 			st := &memHead{h: &h, killAt: 1, after: applied}
-			if _, err := RunCommit(context.Background(), st, o, "v1", me, req); !errors.Is(err, errKilled) {
+			if _, err := RunCommit(context.Background(), st, o, "v1", me, req, CauseCommit); !errors.Is(err, errKilled) {
 				t.Fatal("expected interrupted commit", err)
 			}
 			st.restart()

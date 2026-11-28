@@ -11,7 +11,7 @@ import (
 // (ErrExists if the entry is already there), and their reads.
 type NewVolumeStore interface {
 	ReadHead(ctx context.Context) (h Head, found bool, err error)
-	CreateHead(ctx context.Context, h Head) error
+	CreateHead(ctx context.Context, h Head, cause HeadWriteCause) error
 	ReadVolumeRecord(ctx context.Context) (v Volume, found bool, err error)
 	CreateVolumeRecord(ctx context.Context, v Volume) error
 }
@@ -95,7 +95,7 @@ func createVolume(ctx context.Context, st NewVolumeStore, v Volume, current *Roo
 	if err := h.check(); err != nil {
 		return Head{}, err
 	}
-	if err := st.CreateHead(ctx, h); err != nil {
+	if err := st.CreateHead(ctx, h, CauseCreate); err != nil {
 		if !errors.Is(err, ErrExists) {
 			return Head{}, err
 		}

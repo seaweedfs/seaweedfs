@@ -534,7 +534,7 @@ func TestWALStoreChunk_DetachAgainstNewerEpochStaysStopped(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := st.UpdateHead(ctx, cur.Gen, newer); err != nil {
+	if err := st.UpdateHead(ctx, cur.Gen, newer, layout.CauseCommit); err != nil {
 		t.Fatal(err)
 	}
 	if _, _, err := p.DetachVolume(ctx, "v1"); !errors.Is(err, storage.ErrChunkLayerFenced) || errors.Is(err, durable.ErrDetachAborted) {

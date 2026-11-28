@@ -29,14 +29,14 @@ type conflictBeforeCommitStore struct {
 	change func(context.Context) error
 }
 
-func (s *conflictBeforeCommitStore) UpdateHead(ctx context.Context, gen uint64, next layout.Head) error {
+func (s *conflictBeforeCommitStore) UpdateHead(ctx context.Context, gen uint64, next layout.Head, cause layout.HeadWriteCause) error {
 	if s.armed && next.Activity.Kind == layout.ActIdle && next.Current != nil {
 		s.armed = false
 		if err := s.change(ctx); err != nil {
 			return err
 		}
 	}
-	return s.sessionStore.UpdateHead(ctx, gen, next)
+	return s.sessionStore.UpdateHead(ctx, gen, next, cause)
 }
 
 func TestLayoutRemote_OperatorHEADWriteDuringCommitRetries(t *testing.T) {
@@ -292,8 +292,8 @@ type pauseCleanEndStore struct {
 	once      sync.Once
 }
 
-func (s *pauseCleanEndStore) UpdateHead(ctx context.Context, gen uint64, next layout.Head) error {
-	if err := s.sessionStore.UpdateHead(ctx, gen, next); err != nil {
+func (s *pauseCleanEndStore) UpdateHead(ctx context.Context, gen uint64, next layout.Head, cause layout.HeadWriteCause) error {
+	if err := s.sessionStore.UpdateHead(ctx, gen, next, cause); err != nil {
 		return err
 	}
 	if next.Activity.Kind == layout.ActIdle {

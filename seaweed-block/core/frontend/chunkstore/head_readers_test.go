@@ -294,7 +294,7 @@ type absentLayoutHead struct {
 	created *layout.Head
 }
 
-func (a *absentLayoutHead) CreateDeletedHead(_ context.Context, h layout.Head) error {
+func (a *absentLayoutHead) CreateDeletedHead(_ context.Context, h layout.Head, cause layout.HeadWriteCause) error {
 	a.created = &h
 	return nil
 }
@@ -303,7 +303,7 @@ func (a *absentLayoutHead) ReadHead(context.Context) (layout.Head, bool, error) 
 	return layout.Head{}, false, nil
 }
 
-func (a *absentLayoutHead) UpdateHead(context.Context, uint64, layout.Head) error {
+func (a *absentLayoutHead) UpdateHead(context.Context, uint64, layout.Head, layout.HeadWriteCause) error {
 	a.updates++
 	return nil
 }
@@ -339,7 +339,7 @@ func (p *presentLayoutHead) ReadHead(context.Context) (layout.Head, bool, error)
 	return layout.Head{Gen: 1, VolumeID: id, Epoch: 1, Holder: "h", ClaimID: "k", Activity: layout.Activity{Kind: layout.ActIdle}}, true, nil
 }
 
-func (p *presentLayoutHead) UpdateHead(context.Context, uint64, layout.Head) error {
+func (p *presentLayoutHead) UpdateHead(context.Context, uint64, layout.Head, layout.HeadWriteCause) error {
 	p.updates++
 	return nil
 }
@@ -355,7 +355,7 @@ type existsButAbsent struct{}
 func (existsButAbsent) ReadHead(context.Context) (layout.Head, bool, error) {
 	return layout.Head{}, false, nil
 }
-func (existsButAbsent) CreateHead(context.Context, layout.Head) error           { return layout.ErrExists }
+func (existsButAbsent) CreateHead(context.Context, layout.Head, layout.HeadWriteCause) error           { return layout.ErrExists }
 func (existsButAbsent) CreateVolumeRecord(context.Context, layout.Volume) error { return nil }
 func (existsButAbsent) ReadVolumeRecord(context.Context) (layout.Volume, bool, error) {
 	return layout.Volume{}, false, nil

@@ -31,7 +31,7 @@ func TestChunkControlSnapshotDeleteKicksTheCleaning(t *testing.T) {
 	r := layout.RootName{Hash: layout.Sum([]byte("root"))}
 	h.Snapshots = map[string]layout.Snapshot{"a": {Root: r}, "held": {Root: r, Dependents: []layout.Dependent{{Target: "t", TargetID: layout.VolumeID{9}, Root: r}}}}
 	s, _ := cat.Store(ref)
-	if err := s.UpdateHead(ctx, h.Gen, h); err != nil {
+	if err := s.UpdateHead(ctx, h.Gen, h, layout.CauseCommit); err != nil {
 		t.Fatal(err)
 	}
 	p := &fakeChunkProvider{}

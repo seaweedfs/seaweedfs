@@ -38,7 +38,7 @@ var (
 // a HEAD is already there.
 type TargetStore interface {
 	ReadHead(ctx context.Context) (h Head, found bool, err error)
-	CreateDeletedHead(ctx context.Context, h Head) error
+	CreateDeletedHead(ctx context.Context, h Head, cause HeadWriteCause) error
 }
 
 // DeleteAuthority is the master's side of a volume delete. Reserve durably
@@ -126,7 +126,7 @@ func RunMarkDeleting(ctx context.Context, st HeadStore, auth DeleteAuthority) (H
 	if auth == nil {
 		return Head{}, errors.New("layout: MarkDeleting needs the master's delete authority")
 	}
-	return runTransition(ctx, st, func(h Head) (Head, bool, error) {
+	return runTransition(ctx, st, CauseDeleteMarking, func(h Head) (Head, bool, error) {
 		next, changed, err := h.MarkDeleting()
 		if err != nil || !changed {
 			return next, changed, err
@@ -140,14 +140,14 @@ func RunMarkDeleting(ctx context.Context, st HeadStore, auth DeleteAuthority) (H
 
 // RunMarkDeleted applies MarkDeleted by one conditional update.
 func RunMarkDeleted(ctx context.Context, st HeadStore) (Head, error) {
-	return runTransition(ctx, st, func(h Head) (Head, bool, error) { return h.MarkDeleted() })
+	return runTransition(ctx, st, CauseDeleteDone, func(h Head) (Head, bool, error) { return h.MarkDeleted() })
 }
 
 // RunReleaseDependent applies ReleaseDependent to a source's HEAD by one
 // conditional update. Its callers know the target is gone: DeleteVolume
 // (the target's HEAD is deleting) and OperatorReleaseDependent (checked).
 func RunReleaseDependent(ctx context.Context, source HeadStore, target VolumeID) (Head, error) {
-	return runTransition(ctx, source, func(h Head) (Head, bool, error) { return h.ReleaseDependent(target) })
+	return runTransition(ctx, source, CauseDependentRelease, func(h Head) (Head, bool, error) { return h.ReleaseDependent(target) })
 }
 
 // DeleteVolume runs a volume delete in its order, every prefix safe and
@@ -241,7 +241,7 @@ func OperatorReleaseDependent(ctx context.Context, source HeadStore, target Targ
 		// later; only then is the dependent released. If a HEAD appeared
 		// first, the restore got there: refused, a re-run decides.
 		tomb := Head{VolumeID: targetID, Activity: Activity{Kind: ActIdle}, State: StateDeleted}
-		if err := target.CreateDeletedHead(ctx, tomb); err != nil {
+		if err := target.CreateDeletedHead(ctx, tomb, CauseTombstone); err != nil {
 			if errors.Is(err, ErrExists) {
 				return Head{}, fmt.Errorf("%w: %s appeared while being tombstoned; run again", ErrTargetLive, r.vol)
 			}

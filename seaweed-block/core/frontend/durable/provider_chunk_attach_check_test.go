@@ -43,9 +43,9 @@ func (s loggedStartStore) ReadHead(ctx context.Context) (layout.Head, bool, erro
 	return s.StartStore.ReadHead(ctx)
 }
 
-func (s loggedStartStore) UpdateHead(ctx context.Context, expected uint64, next layout.Head) error {
+func (s loggedStartStore) UpdateHead(ctx context.Context, expected uint64, next layout.Head, cause layout.HeadWriteCause) error {
 	s.log.add("updatehead")
-	return s.StartStore.UpdateHead(ctx, expected, next)
+	return s.StartStore.UpdateHead(ctx, expected, next, cause)
 }
 
 func checkedProvider(t *testing.T, fixture *testutil.LayoutFixture, log *orderLog, check func(context.Context, string, durable.ChunkGeometry) error) *durable.DurableProvider {

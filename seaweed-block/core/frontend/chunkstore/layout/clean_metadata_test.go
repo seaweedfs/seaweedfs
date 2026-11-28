@@ -158,7 +158,7 @@ func TestCleanerRecreatesRemovedRootBeforeRenamingIt(t *testing.T) {
 	prev := manifest(ref("v1", 0, "a"), ref("v1", 3, "b"))
 	h.Activity = Activity{Kind: ActSnap, Session: "again"}
 	st := &memHead{h: h}
-	published, err := RunCommit(ctx, st, o, "v1", me, CommitRequest{Session: "again", Prev: prev, Next: next, Position: 1, State: StateLive})
+	published, err := RunCommit(ctx, st, o, "v1", me, CommitRequest{Session: "again", Prev: prev, Next: next, Position: 1, State: StateLive}, CauseCommit)
 	if err != nil {
 		t.Fatal(err)
 	}

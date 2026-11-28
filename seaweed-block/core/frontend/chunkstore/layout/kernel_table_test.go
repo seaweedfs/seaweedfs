@@ -161,7 +161,7 @@ func kernelCell(t *testing.T, state, entry string) string {
 		}
 		prepared(t, o, cur, "s1")
 		objectWrites = len(o.writes)
-		_, err = RunCommit(ctx, nv, o, "v1", me, CommitRequest{Session: "s1", Prev: cur, Next: cur, Position: h.Position, State: StateLive})
+		_, err = RunCommit(ctx, nv, o, "v1", me, CommitRequest{Session: "s1", Prev: cur, Next: cur, Position: h.Position, State: StateLive}, CauseCommit)
 	case "CommitLower": // HEAD's image at a position below HEAD's
 		var cur map[uint64]Ref
 		if h.Current != nil {
@@ -183,7 +183,7 @@ func kernelCell(t *testing.T, state, entry string) string {
 		}
 		prepared(t, o, cur, "s1")
 		objectWrites = len(o.writes)
-		_, err = RunCommit(ctx, nv, o, "v1", me, CommitRequest{Session: "s1", Prev: cur, Next: cur, Position: lower, State: StateLive})
+		_, err = RunCommit(ctx, nv, o, "v1", me, CommitRequest{Session: "s1", Prev: cur, Next: cur, Position: lower, State: StateLive}, CauseCommit)
 	case "CommitNew": // a new image (not a replay of an applied commit)
 		var cur map[uint64]Ref
 		if h.Current != nil {
@@ -206,13 +206,13 @@ func kernelCell(t *testing.T, state, entry string) string {
 		next[9] = ref("v1", 9, "new")
 		prepared(t, o, next, "s1")
 		objectWrites = len(o.writes)
-		_, err = RunCommit(ctx, nv, o, "v1", me, CommitRequest{Session: "s1", Prev: cur, Next: next, Position: h.Position + 1, State: StateLive})
+		_, err = RunCommit(ctx, nv, o, "v1", me, CommitRequest{Session: "s1", Prev: cur, Next: next, Position: h.Position + 1, State: StateLive}, CauseCommit)
 	case "Abort":
-		_, err = RunAbort(ctx, nv, me, "s1")
+		_, err = RunAbort(ctx, nv, me, "s1", CauseSessionRollback)
 	case "BeginClean":
 		_, err = RunBeginClean(ctx, nv, me, "c2")
 	case "EndClean":
-		_, err = RunEndClean(ctx, nv, me, "c1")
+		_, err = RunEndClean(ctx, nv, me, "c1", CauseCleanEnd)
 	case "RemoveUnreachable":
 		_, err = RemoveUnreachable(ctx, nv, r, o, me, "c1", 0, orphans)
 	case "DeleteSnapshot":

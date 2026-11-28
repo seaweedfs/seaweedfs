@@ -411,12 +411,12 @@ type raceTarget struct {
 	appear *Head
 }
 
-func (r *raceTarget) CreateDeletedHead(ctx context.Context, h Head) error {
+func (r *raceTarget) CreateDeletedHead(ctx context.Context, h Head, cause HeadWriteCause) error {
 	if r.appear != nil {
 		n := r.appear.clone()
 		r.memHead.h, r.appear = &n, nil
 	}
-	return r.memHead.CreateDeletedHead(ctx, h)
+	return r.memHead.CreateDeletedHead(ctx, h, cause)
 }
 
 // A volume delete removes only content-named objects: a listing that

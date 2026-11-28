@@ -18,7 +18,7 @@ type layoutProofStore struct {
 func (s layoutProofStore) ReadHead(context.Context) (layout.Head, bool, error) {
 	return s.h, s.found, s.err
 }
-func (s layoutProofStore) UpdateHead(context.Context, uint64, layout.Head) error {
+func (s layoutProofStore) UpdateHead(context.Context, uint64, layout.Head, layout.HeadWriteCause) error {
 	return errors.New("proof must not write")
 }
 

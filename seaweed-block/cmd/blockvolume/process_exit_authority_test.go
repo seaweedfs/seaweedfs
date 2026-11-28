@@ -363,7 +363,7 @@ func testWorkspaceLayoutForeignClaimExit(t *testing.T, headEpoch, grantEpoch uin
 		t.Fatalf("initial HEAD: found=%v err=%v", found, err)
 	}
 	foreign.Epoch, foreign.Holder, foreign.ClaimID = headEpoch, "other/r", "other-claim"
-	if err := st.UpdateHead(ctx, foreign.Gen, foreign); err != nil {
+	if err := st.UpdateHead(ctx, foreign.Gen, foreign, layout.CauseCommit); err != nil {
 		t.Fatal(err)
 	}
 	foreign, _, err = st.ReadHead(ctx)
@@ -496,7 +496,7 @@ func TestWorkspaceOldLocalHolderForeignHeadChoosesNoRetry(t *testing.T) {
 			}
 			foreign := before
 			foreign.Epoch, foreign.Holder, foreign.ClaimID = 2, "other/r", "other-claim"
-			if err := st.UpdateHead(ctx, before.Gen, foreign); err != nil {
+			if err := st.UpdateHead(ctx, before.Gen, foreign, layout.CauseCommit); err != nil {
 				t.Fatal(err)
 			}
 			view.assigned.Store(!deferred)
@@ -546,7 +546,7 @@ type displacedLayoutClaimStore struct {
 	raced bool
 }
 
-func (s *displacedLayoutClaimStore) UpdateHead(ctx context.Context, expected uint64, next layout.Head) error {
+func (s *displacedLayoutClaimStore) UpdateHead(ctx context.Context, expected uint64, next layout.Head, cause layout.HeadWriteCause) error {
 	if !s.raced {
 		s.raced = true
 		current, found, err := s.StartStore.ReadHead(ctx)
@@ -555,11 +555,11 @@ func (s *displacedLayoutClaimStore) UpdateHead(ctx context.Context, expected uin
 		}
 		late := current
 		late.Epoch, late.Holder, late.ClaimID = s.epoch, "C", "late-claim"
-		if err := s.StartStore.UpdateHead(ctx, current.Gen, late); err != nil {
+		if err := s.StartStore.UpdateHead(ctx, current.Gen, late, cause); err != nil {
 			return err
 		}
 	}
-	return s.StartStore.UpdateHead(ctx, expected, next)
+	return s.StartStore.UpdateHead(ctx, expected, next, cause)
 }
 
 // The claim's conditional update loses to another holder. A re-read at or
@@ -598,7 +598,7 @@ func TestWorkspaceDisplacedClaimUsesAssignedEpoch(t *testing.T) {
 				t.Fatalf("initial HEAD: found=%v err=%v", found, err)
 			}
 			initial.Epoch, initial.Holder, initial.ClaimID = 1, "A", "first-claim"
-			if err := base.UpdateHead(ctx, initial.Gen, initial); err != nil {
+			if err := base.UpdateHead(ctx, initial.Gen, initial, layout.CauseCommit); err != nil {
 				t.Fatal(err)
 			}
 			store := &displacedLayoutClaimStore{StartStore: base, epoch: tc.epoch}

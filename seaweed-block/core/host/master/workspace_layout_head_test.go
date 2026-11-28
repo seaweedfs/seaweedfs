@@ -59,10 +59,10 @@ func TestWorkspaceLayoutHEADUsesTheMasterIdentity(t *testing.T) {
 	}
 	rn := layout.RootName{Hash: layout.Sum([]byte("committed root"))}
 	h := layout.Head{VolumeID: v.ID, Epoch: 3, Holder: "node/r", ClaimID: "claim", Activity: layout.Activity{Kind: layout.ActIdle}, Current: &rn, Position: 42, State: layout.StateDetached}
-	if err := s.CreateHead(ctx, layout.Unclaimed(v.ID, nil)); err != nil {
+	if err := s.CreateHead(ctx, layout.Unclaimed(v.ID, nil), layout.CauseCreate); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.UpdateHead(ctx, 1, h); err != nil {
+	if err := s.UpdateHead(ctx, 1, h, layout.CauseCommit); err != nil {
 		t.Fatal(err)
 	}
 	e, err := f.MemFiler.LookupEntry(ctx, "/chunks/"+v.Dir(), "HEAD")

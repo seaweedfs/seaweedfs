@@ -28,7 +28,7 @@ func TestLayoutStoreCreateVolumeThenStart(t *testing.T) {
 	if err != nil || h.Epoch != 1 || h.ClaimID != "root" || h.Gen != 2 {
 		t.Fatalf("first Start: %+v %v", h, err)
 	}
-	if err := s.CreateHead(ctx, layout.Unclaimed(s.id, nil)); !errors.Is(err, layout.ErrExists) {
+	if err := s.CreateHead(ctx, layout.Unclaimed(s.id, nil), layout.CauseCreate); !errors.Is(err, layout.ErrExists) {
 		t.Fatalf("second HEAD create: %v; want ErrExists", err)
 	}
 }
@@ -43,9 +43,9 @@ func TestLayoutStoreCreatesOnlyKernelShapes(t *testing.T) {
 	claimed.Epoch, claimed.Holder, claimed.ClaimID = 1, "s/r", "k"
 	other, _ := layout.NewVolumeID()
 	for name, err := range map[string]error{
-		"claimed HEAD":             s.CreateHead(ctx, claimed),
-		"live HEAD as a tombstone": s.CreateDeletedHead(ctx, layout.Unclaimed(s.id, nil)),
-		"another volume's HEAD":    s.CreateHead(ctx, layout.Unclaimed(other, nil)),
+		"claimed HEAD":             s.CreateHead(ctx, claimed, layout.CauseCreate),
+		"live HEAD as a tombstone": s.CreateDeletedHead(ctx, layout.Unclaimed(s.id, nil), layout.CauseTombstone),
+		"another volume's HEAD":    s.CreateHead(ctx, layout.Unclaimed(other, nil), layout.CauseCreate),
 		"another volume's VOLUME":  s.CreateVolumeRecord(ctx, layout.Volume{ID: other, Name: "v", Geometry: layout.Geometry{SizeBytes: 64 * 4096, BlockSize: 4096, ChunkBytes: 4 * 4096}, Format: layout.VolumeFormat}),
 	} {
 		if err == nil {
@@ -57,7 +57,7 @@ func TestLayoutStoreCreatesOnlyKernelShapes(t *testing.T) {
 	}
 	tomb := layout.Unclaimed(s.id, nil)
 	tomb.State = layout.StateDeleted
-	if err := s.CreateDeletedHead(ctx, tomb); err != nil {
+	if err := s.CreateDeletedHead(ctx, tomb, layout.CauseTombstone); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := layout.CreateVolume(ctx, s, layout.Volume{ID: s.id, Name: "v", Geometry: layout.Geometry{SizeBytes: 64 * 4096, BlockSize: 4096, ChunkBytes: 4 * 4096}, Format: layout.VolumeFormat}); !errors.Is(err, layout.ErrVolumeDeleting) {

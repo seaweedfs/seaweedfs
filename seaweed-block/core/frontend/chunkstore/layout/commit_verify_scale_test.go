@@ -55,7 +55,7 @@ func TestCommitVerifiesManyNewChunksWithinTheBudget(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	start := time.Now()
-	got, err := RunCommit(ctx, st, slow, "v1", me, req)
+	got, err := RunCommit(ctx, st, slow, "v1", me, req, CauseCommit)
 	if err != nil {
 		t.Fatalf("commit of 6000 new chunks after %v: %v", time.Since(start).Round(time.Millisecond), err)
 	}
@@ -74,7 +74,7 @@ func TestCommitRefusesWhenOneOfManyNewChunksIsNotPrepared(t *testing.T) {
 	missing := req.Next[1777].Chunk.Path()
 	delete(f.objs, f.full(missing))
 	before := *st.h
-	_, err := RunCommit(context.Background(), st, &slowObjects{memObjects: f}, "v1", me, req)
+	_, err := RunCommit(context.Background(), st, &slowObjects{memObjects: f}, "v1", me, req, CauseCommit)
 	if !errors.Is(err, ErrNotPrepared) {
 		t.Fatalf("commit with chunk 1777 absent: %v; want ErrNotPrepared", err)
 	}
@@ -93,7 +93,7 @@ func TestADetachingCommitOfManyNewChunksCompletesWithinTheBudget(t *testing.T) {
 	slow := &slowObjects{memObjects: f, delay: time.Millisecond}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	got, err := RunCommit(ctx, st, slow, "v1", me, req)
+	got, err := RunCommit(ctx, st, slow, "v1", me, req, CauseCommit)
 	if err != nil {
 		t.Fatalf("detaching commit of 6000 new chunks: %v", err)
 	}

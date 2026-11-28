@@ -208,8 +208,8 @@ type layoutLostClaimReply struct {
 	lose *bool
 }
 
-func (s *layoutLostClaimReply) UpdateHead(ctx context.Context, expected uint64, next layout.Head) error {
-	if err := s.StartStore.UpdateHead(ctx, expected, next); err != nil {
+func (s *layoutLostClaimReply) UpdateHead(ctx context.Context, expected uint64, next layout.Head, cause layout.HeadWriteCause) error {
+	if err := s.StartStore.UpdateHead(ctx, expected, next, cause); err != nil {
 		return err
 	}
 	if *s.lose {
