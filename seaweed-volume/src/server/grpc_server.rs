@@ -1604,6 +1604,7 @@ impl VolumeServer for VolumeGrpcService {
         self.check_grpc_admin_auth(&request)?;
         self.state.check_maintenance()?;
         let req = request.into_inner();
+        check_volume_collection(&req.collection).map_err(Status::invalid_argument)?;
         let vid = VolumeId(req.volume_id);
         let rp = crate::storage::super_block::ReplicaPlacement::from_string(&req.replication)
             .map_err(|e| Status::invalid_argument(e.to_string()))?;
@@ -2007,6 +2008,8 @@ impl VolumeServer for VolumeGrpcService {
     ) -> Result<Response<volume_server_pb::VolumeMountResponse>, Status> {
         self.check_grpc_admin_auth(&request)?;
         let req = request.into_inner();
+        check_volume_collection(req.collection.as_deref().unwrap_or_default())
+            .map_err(Status::invalid_argument)?;
         let vid = VolumeId(req.volume_id);
 
         // A decode in flight may be mid-compaction on this volume's
@@ -2367,6 +2370,7 @@ impl VolumeServer for VolumeGrpcService {
         self.check_grpc_admin_auth(&request)?;
         self.state.check_maintenance()?;
         let req = request.into_inner();
+        check_volume_collection(&req.collection).map_err(Status::invalid_argument)?;
         let vid = VolumeId(req.volume_id);
 
         if !self.state.allow_untrusted_remote_endpoints {
@@ -3457,6 +3461,7 @@ impl VolumeServer for VolumeGrpcService {
         self.check_grpc_admin_auth(&request)?;
         self.state.check_maintenance()?;
         let req = request.into_inner();
+        check_volume_collection(&req.collection).map_err(Status::invalid_argument)?;
         let vid = VolumeId(req.volume_id);
         let collection = &req.collection;
 
@@ -3927,6 +3932,7 @@ impl VolumeServer for VolumeGrpcService {
         self.check_grpc_admin_auth(&request)?;
         self.state.check_maintenance()?;
         let req = request.into_inner();
+        check_volume_collection(&req.collection).map_err(Status::invalid_argument)?;
         let vid = VolumeId(req.volume_id);
 
         if !self.state.allow_untrusted_remote_endpoints {
@@ -4007,6 +4013,7 @@ impl VolumeServer for VolumeGrpcService {
     ) -> Result<Response<volume_server_pb::VolumeEcShardsDeleteResponse>, Status> {
         self.check_grpc_admin_auth(&request)?;
         let req = request.into_inner();
+        check_volume_collection(&req.collection).map_err(Status::invalid_argument)?;
         let vid = VolumeId(req.volume_id);
 
         if req.full_teardown {
@@ -4150,6 +4157,7 @@ impl VolumeServer for VolumeGrpcService {
         request: Request<volume_server_pb::VolumeEcShardsMountRequest>,
     ) -> Result<Response<volume_server_pb::VolumeEcShardsMountResponse>, Status> {
         let req = request.into_inner();
+        check_volume_collection(&req.collection).map_err(Status::invalid_argument)?;
         let vid = VolumeId(req.volume_id);
 
         // Pre-validate the ENTIRE batch before any mutation: validating inside
@@ -4481,6 +4489,7 @@ impl VolumeServer for VolumeGrpcService {
         self.check_grpc_admin_auth(&request)?;
         self.state.check_maintenance()?;
         let req = request.into_inner();
+        check_volume_collection(&req.collection).map_err(Status::invalid_argument)?;
         let vid = VolumeId(req.volume_id);
 
         // Staged mode: the caller decoded off-box and streamed the normal volume
@@ -7568,8 +7577,8 @@ fn check_volume_file_extension(ext: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Mirrors Go's checkVolumeCollection: the client-supplied Collection that
-/// CopyFile and ReceiveFile fold into a path component ("<collection>_<vid>").
+/// Mirrors Go's checkVolumeCollection: a client-supplied Collection that a
+/// handler folds into a path component ("<collection>_<vid>").
 /// Collection names may hold '.' or '-', so this rejects only separators and
 /// bare parent references.
 fn check_volume_collection(collection: &str) -> Result<(), String> {
@@ -13373,6 +13382,121 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.code(), tonic::Code::Unavailable);
         assert!(err.message().contains("is being copied"), "{}", err.message());
+    }
+
+    #[tokio::test]
+    async fn test_handlers_reject_a_collection_that_leaves_the_volume_dir() {
+        use volume_server_pb::*;
+        let (service, _tmp) = make_local_service_with_volume("collection_check", None);
+        for collection in ["..", "../outside", "a/b", "a\\b"] {
+            let c = || collection.to_string();
+            let errs = [
+                (
+                    "allocate_volume",
+                    service
+                        .allocate_volume(Request::new(AllocateVolumeRequest {
+                            volume_id: 7,
+                            collection: c(),
+                            ..Default::default()
+                        }))
+                        .await
+                        .err(),
+                ),
+                (
+                    "volume_mount",
+                    service
+                        .volume_mount(Request::new(VolumeMountRequest {
+                            volume_id: 7,
+                            collection: Some(c()),
+                            ..Default::default()
+                        }))
+                        .await
+                        .err(),
+                ),
+                (
+                    "volume_copy",
+                    service
+                        .volume_copy(Request::new(VolumeCopyRequest {
+                            volume_id: 7,
+                            collection: c(),
+                            ..Default::default()
+                        }))
+                        .await
+                        .err(),
+                ),
+                (
+                    "volume_ec_shards_rebuild",
+                    service
+                        .volume_ec_shards_rebuild(Request::new(VolumeEcShardsRebuildRequest {
+                            volume_id: 7,
+                            collection: c(),
+                            ..Default::default()
+                        }))
+                        .await
+                        .err(),
+                ),
+                (
+                    "volume_ec_shards_copy",
+                    service
+                        .volume_ec_shards_copy(Request::new(VolumeEcShardsCopyRequest {
+                            volume_id: 7,
+                            collection: c(),
+                            ..Default::default()
+                        }))
+                        .await
+                        .err(),
+                ),
+                (
+                    "volume_ec_shards_delete",
+                    service
+                        .volume_ec_shards_delete(Request::new(VolumeEcShardsDeleteRequest {
+                            volume_id: 7,
+                            collection: c(),
+                            full_teardown: true,
+                            ..Default::default()
+                        }))
+                        .await
+                        .err(),
+                ),
+                (
+                    "volume_ec_shards_mount",
+                    service
+                        .volume_ec_shards_mount(Request::new(VolumeEcShardsMountRequest {
+                            volume_id: 7,
+                            collection: c(),
+                            shard_ids: vec![0],
+                            ..Default::default()
+                        }))
+                        .await
+                        .err(),
+                ),
+                (
+                    "volume_ec_shards_to_volume",
+                    service
+                        .volume_ec_shards_to_volume(Request::new(VolumeEcShardsToVolumeRequest {
+                            volume_id: 7,
+                            collection: c(),
+                            from_staged: true,
+                            ..Default::default()
+                        }))
+                        .await
+                        .err(),
+                ),
+            ];
+            for (name, err) in errs {
+                let err = err.unwrap_or_else(|| panic!("{name}({collection:?}) succeeded"));
+                assert_eq!(
+                    err.code(),
+                    tonic::Code::InvalidArgument,
+                    "{name}({collection:?})"
+                );
+                assert!(
+                    err.message().contains("invalid collection"),
+                    "{name}({collection:?}): {}",
+                    err.message()
+                );
+            }
+        }
     }
 
     /// The staged adoption renames .copying files into place and mounts, so
