@@ -508,6 +508,9 @@ func (fs *FilerServer) saveMetaData(ctx context.Context, r *http.Request, fileNa
 		}
 	}
 
+	// The recheck below reads the path; handing it to the create saves that a
+	// third lookup of the same entry follows.
+	var existingForWrite *filer.Entry
 	if isAppend || isOffsetWrite {
 		if distributedLock != nil && !distributedLock.IsLocked() {
 			replyerr = fmt.Errorf("lost distributed lock for %s; retry the request", path)
@@ -525,6 +528,7 @@ func (fs *FilerServer) saveMetaData(ctx context.Context, r *http.Request, fileNa
 			replyerr = fmt.Errorf("entry %s changed during append; retry the request", path)
 			return
 		}
+		existingForWrite = freshEntry
 	} else if fs.entryLockTable != nil {
 		// CreateEntry deletes the chunks of the entry it replaces, so concurrent
 		// overwrites must not both replace the same entry.
@@ -554,7 +558,7 @@ func (fs *FilerServer) saveMetaData(ctx context.Context, r *http.Request, fileNa
 		})
 	}
 	if !routed {
-		dbErr = fs.filer.CreateEntry(context.WithoutCancel(ctx), entry, nil, false, false, nil, skipCheckParentDirEntry(r), so.MaxFileNameLength)
+		dbErr = fs.filer.CreateEntry(context.WithoutCancel(ctx), entry, existingForWrite, false, false, nil, skipCheckParentDirEntry(r), so.MaxFileNameLength)
 	}
 	if dbErr != nil {
 		replyerr = dbErr

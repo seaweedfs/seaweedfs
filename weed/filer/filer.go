@@ -624,6 +624,11 @@ func (f *Filer) CreateEntry(ctx context.Context, entry *Entry, existing *Entry, 
 
 	unlockDirectory := func() {}
 	oldEntry := existing
+	// Whether oldEntry is what the store holds at the path, so that the write
+	// below can take its word for the hard link the name leaves behind instead
+	// of reading the path a second time. An entry a caller fetched is not that:
+	// this cannot tell how its lookup read.
+	oldFromStore := false
 	if oldEntry == nil {
 		var findErr error
 		// A lazy fetch here would persist outside the transaction and wait on
@@ -633,7 +638,7 @@ func (f *Filer) CreateEntry(ctx context.Context, entry *Entry, existing *Entry, 
 		if ctx.Value(storeTransactionKey{}) != nil && !o_excl {
 			findCtx = context.WithValue(ctx, lazyFetchContextKey{}, true)
 		}
-		oldEntry, findErr = f.FindEntry(findCtx, entry.FullPath)
+		oldEntry, oldFromStore, findErr = f.findEntry(findCtx, entry.FullPath)
 		if findErr != nil && !errors.Is(findErr, filer_pb.ErrNotFound) {
 			// A create cannot decide whether the path exists when the lookup
 			// itself failed; proceeding would upsert over it.
@@ -642,7 +647,7 @@ func (f *Filer) CreateEntry(ctx context.Context, entry *Entry, existing *Entry, 
 		if oldEntry == nil && entry.IsDirectory() {
 			unlockDirectory = f.lockDirectoryCreate(ctx, entry.FullPath)
 			defer unlockDirectory()
-			if oldEntry, findErr = f.FindEntry(context.WithValue(ctx, lazyFetchContextKey{}, true), entry.FullPath); findErr != nil && !errors.Is(findErr, filer_pb.ErrNotFound) {
+			if oldEntry, oldFromStore, findErr = f.findEntry(context.WithValue(ctx, lazyFetchContextKey{}, true), entry.FullPath); findErr != nil && !errors.Is(findErr, filer_pb.ErrNotFound) {
 				return fmt.Errorf("find entry %s: %w", entry.FullPath, findErr)
 			}
 		}
@@ -672,7 +677,16 @@ func (f *Filer) CreateEntry(ctx context.Context, entry *Entry, existing *Entry, 
 		stamped = true
 
 		glog.V(4).InfofCtx(ctx, "InsertEntry %s: new entry: %v", entry.FullPath, entry.Name())
-		if err := f.Store.InsertEntry(ctx, entry); err != nil {
+		// A lookup that read the store and found the path empty answers what the
+		// write otherwise reads it for: the hard link the name leaves behind. An
+		// entry that carries a link keeps the write's own read, which runs inside
+		// the change of its record: another filer storing the same name between
+		// this lookup and the write would otherwise have it counted twice.
+		insert := f.Store.InsertEntry
+		if oldFromStore && len(entry.HardLinkId) == 0 {
+			insert = f.Store.InsertEntryKnownAbsent
+		}
+		if err := insert(ctx, entry); err != nil {
 			glog.ErrorfCtx(ctx, "insert entry %s: %v", entry.FullPath, err)
 			return fmt.Errorf("insert entry %s: %v", entry.FullPath, err)
 		}
@@ -725,7 +739,7 @@ func (f *Filer) CreateEntry(ctx context.Context, entry *Entry, existing *Entry, 
 		glog.V(4).InfofCtx(ctx, "UpdateEntry %s: old entry: %v", entry.FullPath, oldEntry.Name())
 		f.stampEntryCommitTsNs(entry)
 		stamped = true
-		if err := f.UpdateEntry(ctx, oldEntry, entry, isFromOtherCluster); err != nil {
+		if err := f.updateEntry(ctx, oldEntry, entry, isFromOtherCluster, oldFromStore); err != nil {
 			if errors.Is(err, filer_pb.ErrExistingIsDirectory) || errors.Is(err, filer_pb.ErrExistingIsFile) {
 				glog.V(2).InfofCtx(ctx, "update entry %s: %v", entry.FullPath, err)
 			} else {
@@ -769,7 +783,7 @@ func (f *Filer) ReplaceFileForRename(ctx context.Context, entry *Entry, maxFilen
 	if entry.FullPath.HasDotSegment() {
 		return fmt.Errorf("invalid path %s", entry.FullPath)
 	}
-	current, findErr := f.FindEntry(context.WithValue(ctx, lazyFetchContextKey{}, true), entry.FullPath)
+	current, currentFromStore, findErr := f.findEntry(context.WithValue(ctx, lazyFetchContextKey{}, true), entry.FullPath)
 	if findErr != nil && !errors.Is(findErr, filer_pb.ErrNotFound) {
 		return fmt.Errorf("find entry %s: %w", entry.FullPath, findErr)
 	}
@@ -780,7 +794,19 @@ func (f *Filer) ReplaceFileForRename(ctx context.Context, entry *Entry, maxFilen
 		entry.Attr.Atime = entryInitialAtime(entry.Attr)
 	}
 	f.ensureEntryInode(entry)
-	if err := f.Store.InsertEntry(ctx, entry); err != nil {
+	// What this lookup found is what the write otherwise reads the path for
+	// again: the hard link the replaced name had. An entry that carries a link
+	// keeps the write's own read, as in CreateEntry.
+	insert := f.Store.InsertEntry
+	switch {
+	case current == nil && currentFromStore && len(entry.HardLinkId) == 0:
+		insert = f.Store.InsertEntryKnownAbsent
+	case current != nil:
+		insert = func(ctx context.Context, e *Entry) error {
+			return f.Store.InsertEntryReplaces(ctx, e, current)
+		}
+	}
+	if err := insert(ctx, entry); err != nil {
 		glog.ErrorfCtx(ctx, "replace entry %s: %v", entry.FullPath, err)
 		return fmt.Errorf("replace entry %s: %w", entry.FullPath, err)
 	}
@@ -1002,7 +1028,16 @@ func (f *Filer) EnsureDirectoryEntry(ctx context.Context, dirPath util.FullPath,
 	return nil
 }
 
+// UpdateEntry replaces the entry a caller read as oldEntry at entry's path.
 func (f *Filer) UpdateEntry(ctx context.Context, oldEntry, entry *Entry, isFromOtherCluster bool) (err error) {
+	return f.updateEntry(ctx, oldEntry, entry, isFromOtherCluster, false)
+}
+
+// updateEntry writes entry over oldEntry, which is what the store holds at its
+// path when oldFromStore: the write can then take the hard link it replaces
+// from oldEntry instead of reading the path again. See CreateEntry for the
+// lookup that sets it.
+func (f *Filer) updateEntry(ctx context.Context, oldEntry, entry *Entry, isFromOtherCluster bool, oldFromStore bool) (err error) {
 	if entry.FullPath.HasDotSegment() {
 		return fmt.Errorf("invalid path %s", entry.FullPath)
 	}
@@ -1041,6 +1076,9 @@ func (f *Filer) UpdateEntry(ctx context.Context, oldEntry, entry *Entry, isFromO
 	if entry.Attr.Atime.IsZero() {
 		entry.Attr.Atime = entryInitialAtime(entry.Attr)
 	}
+	if oldFromStore {
+		return f.Store.UpdateEntryReplaces(ctx, entry, oldEntry)
+	}
 	return f.Store.UpdateEntry(ctx, entry)
 }
 
@@ -1064,12 +1102,25 @@ var (
 	}
 )
 
+// FindEntry looks up the entry at p, serving a path the store does not hold
+// from a remote mount when one covers it.
 func (f *Filer) FindEntry(ctx context.Context, p util.FullPath) (entry *Entry, err error) {
+	entry, _, err = f.findEntry(ctx, p)
+	return
+}
+
+// findEntry also reports whether the entry it returns is what the store holds
+// at p. A write needs that to know it may skip reading the path itself: an
+// entry fetched from remote describes an object the store does not hold, and a
+// lookup inside a transaction lets an expired entry live until the commit, so
+// neither answer says what is stored there.
+func (f *Filer) findEntry(ctx context.Context, p util.FullPath) (entry *Entry, fromStore bool, err error) {
 
 	if string(p) == "/" {
-		return Root, nil
+		return Root, false, nil
 	}
 	entry, err = f.Store.FindEntry(ctx, p)
+	fromStore = true
 	// A directory is deleted here one row at a time, which would strand whatever is
 	// under it, so a TTL an older build left on one is not acted on.
 	if entry != nil && entry.TtlSec > 0 && !entry.IsDirectory() {
@@ -1077,16 +1128,21 @@ func (f *Filer) FindEntry(ctx context.Context, p util.FullPath) (entry *Entry, e
 			if entry.GetS3ExpireTime().Before(time.Now()) && !entry.IsS3Versioning() {
 				// Its remote delete and event would outlive a refused commit, so a
 				// lookup outside a transaction removes it.
+				gone := false
 				if ctx.Value(storeTransactionKey{}) == nil {
 					if delErr := f.doDeleteEntryMetaAndData(ctx, entry, true, false, nil); delErr != nil {
 						glog.ErrorfCtx(ctx, "FindEntry doDeleteEntryMetaAndData %s failed: %v", entry.FullPath, delErr)
+					} else {
+						gone = true
 					}
 				}
-				return nil, filer_pb.ErrNotFound
+				// The row still stands where the transaction keeps it or the delete
+				// failed, and a write replacing it owes that entry its hard link.
+				return nil, gone, filer_pb.ErrNotFound
 			}
 		} else if entry.Crtime.Add(time.Duration(entry.TtlSec) * time.Second).Before(time.Now()) {
-			f.Store.DeleteOneEntry(ctx, entry)
-			return nil, filer_pb.ErrNotFound
+			gone := f.Store.DeleteOneEntry(ctx, entry) == nil
+			return nil, gone, filer_pb.ErrNotFound
 		}
 	}
 
@@ -1094,11 +1150,11 @@ func (f *Filer) FindEntry(ctx context.Context, p util.FullPath) (entry *Entry, e
 		if lazy, lazyErr := f.maybeLazyFetchFromRemote(ctx, p); lazyErr != nil {
 			glog.V(1).InfofCtx(ctx, "FindEntry lazy fetch %s: %v", p, lazyErr)
 		} else if lazy != nil {
-			return lazy, nil
+			return lazy, false, nil
 		}
 	}
 
-	return entry, err
+	return entry, fromStore, err
 }
 
 // FindEntryWithoutRemoteFetch applies the usual expiry checks but leaves a
