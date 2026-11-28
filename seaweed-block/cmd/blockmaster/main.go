@@ -23,9 +23,11 @@ import (
 	"github.com/seaweedfs/seaweed-block/core/lifecycle"
 	"github.com/seaweedfs/seaweed-block/core/rpc/link"
 	"github.com/seaweedfs/seaweed-block/internal/buildinfo"
+	"github.com/seaweedfs/seaweed-block/internal/logging"
 )
 
 type flags struct {
+	logLevel                              string
 	insecureExternalBind                  bool
 	authorityStore                        string
 	lifecycleStore                        string
@@ -89,6 +91,7 @@ var errRemovedInV1 = errors.New("blockmaster: flag removed in v1")
 func parseFlags(args []string) (flags, error) {
 	var f flags
 	fs := flag.NewFlagSet("blockmaster", flag.ContinueOnError)
+	fs.StringVar(&f.logLevel, "log-level", "info", "log verbosity: info or debug; timestamps are UTC with microseconds")
 	removedHeadBase := false
 	fs.Func("workspace-head-base-url", "removed in v1, refused at start: blockmaster reads HEAD through the layout catalog (--chunk-filer, --chunk-path)", func(string) error {
 		removedHeadBase = true
@@ -147,6 +150,9 @@ func parseFlags(args []string) (flags, error) {
 	fs.BoolVar(&f.printReadyLine, "t0-print-ready", false, "internal test-only: emit one structured JSON line on stdout after listener bound")
 	fs.SetOutput(os.Stderr)
 	if err := fs.Parse(args); err != nil {
+		return flags{}, err
+	}
+	if err := logging.ValidateLevel(f.logLevel); err != nil {
 		return flags{}, err
 	}
 	if removedHeadBase {
@@ -218,6 +224,10 @@ func main() {
 	if f.version {
 		fmt.Println(buildinfo.Version("blockmaster"))
 		return
+	}
+	if err := logging.Configure(f.logLevel); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(2)
 	}
 	os.Exit(run(f))
 }

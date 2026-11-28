@@ -17,6 +17,22 @@ that runs it.
 - **SeaweedFS durability (a premise):** sw-block assumes SeaweedFS acknowledges a write only when it is durable;
   configuring SeaweedFS for that is the SeaweedFS deployment's responsibility.
 
+## Logs and verbosity
+
+`blockmaster` and `blockvolume` accept `--log-level info|debug` (default
+`info`). For the CLI, put the global flag before the subcommand:
+`sw-block --log-level debug ops workspace show ...`. Debug adds diagnostic
+lines; ordinary logs and every acknowledged HEAD write remain visible at INFO.
+An unsupported level is refused before the command runs.
+
+Standard log timestamps are UTC with six fractional digits, for example
+`2026/11/28 22:10:05.123456`. Ready JSON on stdout and command answers retain
+their existing formats. A HEAD-write line identifies `head_write`, volume,
+generation, session, resulting HEAD facts and elapsed milliseconds. Begin and
+commit are separate lines with the same session; errors do not claim a
+successful write. Log timestamps are observations, not authority or ordering
+proofs: use the generation and session fields to correlate writes.
+
 ## Clock safety requirement
 
 While volumes are served, blockmaster's host must keep its wall clock **slewed, not stepped**. Configure chrony to
