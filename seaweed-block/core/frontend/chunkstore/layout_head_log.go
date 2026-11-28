@@ -10,10 +10,11 @@ import (
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/layout"
 )
 
-func (s *LayoutStore) logUnknownHeadWrite(ctx context.Context, gen uint64, h layout.Head, cause layout.HeadWriteCause, started time.Time, err error) {
+func (s *LayoutStore) observeUnknownHeadWrite(ctx context.Context, gen uint64, h layout.Head, cause layout.HeadWriteCause, started time.Time, err error) {
 	if errors.Is(err, ErrPrecondition) || errors.Is(err, ErrExists) || errors.Is(err, ErrNotFound) {
 		return // A definite store refusal is not an unknown outcome.
 	}
+	s.headWrites.recordUnknown(cause)
 	log.Printf("layout: HEAD write level=WARN outcome=unknown volume=%q volume_id=%s expected_gen=%d head_write=%s session=%q took_ms=%.3f err=%q",
 		path.Base(s.root), h.VolumeID, gen, cause, layout.HeadWriteSession(ctx, gen, h), float64(time.Since(started))/float64(time.Millisecond), err.Error())
 }

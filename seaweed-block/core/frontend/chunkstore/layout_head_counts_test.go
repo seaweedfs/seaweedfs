@@ -99,3 +99,84 @@ func TestHeadWriteCountersDoNotCallAnUnknownAnswerAcknowledged(t *testing.T) {
 		}
 	}
 }
+
+type headOutcomeSource interface {
+	HeadWriteOutcomes() (map[layout.HeadWriteCause]uint64, map[layout.HeadWriteCause]uint64)
+}
+
+func readHeadOutcomes(t *testing.T, s *LayoutStore) (map[layout.HeadWriteCause]uint64, map[layout.HeadWriteCause]uint64) {
+	t.Helper()
+	source, ok := any(s).(headOutcomeSource)
+	if !ok {
+		t.Fatal("store has no typed unknown-outcome counter")
+	}
+	return source.HeadWriteOutcomes()
+}
+func TestHeadWriteUnknownOutcomesAreTypedAndNeverProofOfPersistence(t *testing.T) {
+	for _, create := range []bool{true, false} {
+		for _, applied := range []bool{false, true} {
+			s, _ := causeStore(t)
+			ctx := context.Background()
+			h := layout.Unclaimed(s.id, nil)
+			cause := layout.CauseCreate
+			if !create {
+				if err := s.CreateHead(ctx, h, cause); err != nil {
+					t.Fatal(err)
+				}
+				cause = layout.CauseCommit
+			}
+			beforeAck, beforeUnknown := readHeadOutcomes(t, s)
+			fault := errors.New("unknown write outcome")
+			s.f = lostHeadReplyFiler{Filer: s.f, applied: applied, fault: fault}
+			var err error
+			if create {
+				err = s.CreateHead(ctx, h, cause)
+			} else {
+				err = s.UpdateHead(ctx, 1, h, cause)
+			}
+			if !errors.Is(err, fault) {
+				t.Fatal(err)
+			}
+			ack, unknown := readHeadOutcomes(t, s)
+			if ack[cause] != beforeAck[cause] || unknown[cause] != beforeUnknown[cause]+1 {
+				t.Fatalf("create=%t applied=%t ACK=%v unknown=%v", create, applied, ack, unknown)
+			}
+			observed, found, err := s.ReadHead(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if create {
+				if found != applied {
+					t.Fatal("persisted outcome differs")
+				}
+			} else if observed.Gen != 1+boolUint(applied) {
+				t.Fatal("persisted generation differs")
+			}
+			unknown[cause] = 999
+			if _, again := readHeadOutcomes(t, s); again[cause] == 999 {
+				t.Fatal("unknown counter snapshot mutable")
+			}
+		}
+	}
+}
+func TestHeadWriteDefiniteRefusalsAreNotUnknownOutcomes(t *testing.T) {
+	s, _ := causeStore(t)
+	ctx := context.Background()
+	h := layout.Unclaimed(s.id, nil)
+	if err := s.CreateHead(ctx, h, layout.CauseCreate); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.CreateHead(ctx, h, layout.CauseCreate); err == nil {
+		t.Fatal("duplicate create accepted")
+	}
+	if err := s.UpdateHead(ctx, 99, h, layout.CauseCommit); err == nil {
+		t.Fatal("stale update accepted")
+	}
+	if err := s.UpdateHead(ctx, 1, h, layout.HeadWriteCause("not-a-row")); err == nil {
+		t.Fatal("unknown cause accepted")
+	}
+	_, unknown := readHeadOutcomes(t, s)
+	if len(unknown) != 0 {
+		t.Fatalf("refusal misclassified: %v", unknown)
+	}
+}

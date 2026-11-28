@@ -53,7 +53,7 @@ func (s *LayoutStore) createHead(ctx context.Context, h layout.Head, cause layou
 		s.headWrites.record(cause)
 		s.logHeadWrite(ctx, 0, h, cause, started)
 	} else {
-		s.logUnknownHeadWrite(ctx, 0, h, cause, started, err)
+		s.observeUnknownHeadWrite(ctx, 0, h, cause, started, err)
 	}
 	if errors.Is(err, ErrExists) {
 		return layout.ErrExists

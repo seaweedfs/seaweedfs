@@ -123,7 +123,7 @@ func (s *LayoutStore) UpdateHead(ctx context.Context, expectedGen uint64, next l
 		s.headWrites.record(cause)
 		s.logHeadWrite(ctx, expectedGen, next, cause, started)
 	} else {
-		s.logUnknownHeadWrite(ctx, expectedGen, next, cause, started, err)
+		s.observeUnknownHeadWrite(ctx, expectedGen, next, cause, started, err)
 	}
 	return layoutError(err)
 }

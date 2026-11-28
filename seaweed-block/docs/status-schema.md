@@ -74,6 +74,7 @@ Durable store state of the served volume. Go type `volume.durableStatusBody`.
 | `ReplicaID` | string | this host's replica |
 | `VolumeCount` | int | number of entries in Volumes |
 | `Volumes[]` | object | the durable store state of the served volume |
+| `Volumes[].UnknownOutcome{}` | uint64 | unknown HEAD-write answers by cause since catalog start; never implies persistence (omitted when empty) |
 | `Volumes[].HeadWrites{}` | uint64 | acknowledged HEAD writes by cause since holder catalog start; unknown replies excluded (omitted when empty) |
 | `Volumes[].VolumeID` | string | the volume |
 | `Volumes[].Path` | string | its store path under --durable-root |

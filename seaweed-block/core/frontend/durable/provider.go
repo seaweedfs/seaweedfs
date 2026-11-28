@@ -359,6 +359,7 @@ type volHandle struct {
 // handle. It intentionally exposes lineage and readiness facts without giving
 // callers a control surface.
 type VolumeStatus struct {
+	UnknownOutcome        map[layout.HeadWriteCause]uint64     `json:",omitempty"` // unknown HEAD-write answers by cause since catalog start; never implies persistence
 	HeadWrites            map[layout.HeadWriteCause]uint64     `json:",omitempty"` // acknowledged HEAD writes by cause since holder catalog start; unknown replies excluded
 	VolumeID              string                               // the volume
 	Path                  string                               // its store path under --durable-root
@@ -794,9 +795,9 @@ func (p *DurableProvider) DurableStatuses() []VolumeStatus {
 		if cv, ok := chunks[volumeID]; ok {
 			cs := &ChunkStatus{AwaitingAuthority: cv.awaiting}
 			if counts, ok := cv.head.(interface {
-				HeadWrites() map[layout.HeadWriteCause]uint64
+				HeadWriteOutcomes() (map[layout.HeadWriteCause]uint64, map[layout.HeadWriteCause]uint64)
 			}); ok {
-				st.HeadWrites = counts.HeadWrites()
+				st.HeadWrites, st.UnknownOutcome = counts.HeadWriteOutcomes()
 			}
 			if cv.layer != nil {
 				cs.Attached, cs.Fenced, cs.RemoteLSN, cs.Stats = true, cv.layer.Fenced(), cv.layer.RemoteLSN(), cv.layer.Stats()

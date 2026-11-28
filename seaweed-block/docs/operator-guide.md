@@ -62,12 +62,20 @@ The holder's `/status/durable` response also exposes `Volumes[].HeadWrites`,
 a snapshot of acknowledged HEAD writes by the census cause name since this
 holder's catalog started. Missing causes are zero. Counts survive temporary
 store handles and attachment retries within the same catalog, but reset with
-a new process/catalog. Definite refusals and ambiguous write answers do not
-count as acknowledged writes. An unacknowledged write may nevertheless have
-reached HEAD; these counters alone never prove that every persisted generation
-was observed. Runner comparisons must use the same live holder process and
-retain their own issued-operation history. A KILL window is checked against
-the whole-HEAD field-change census, not inferred from missing counters.
+a new process/catalog. `Volumes[].UnknownOutcome` separately counts ambiguous
+HEAD-write answers by cause; a single in-memory snapshot reads both maps.
+Definite refusals count in neither map. UnknownOutcome never implies
+persistence: its write may have applied or not applied.
+
+Runner comparisons use observations of the same live holder process and
+retain their own issued-operation history. In generation order, each step
+matches that history first, then an acknowledged count, then at most one
+unknown-outcome count whose census field mask fits the whole-HEAD diff.
+Each count is consumed at most once. An unmatched generation step is a
+violation; unused unknown counts are reported separately. The runner observes
+status before injecting a fault. A KILL window uses whole-HEAD census
+consistency and is reported as such; absence of a counter after KILL is not
+proof that a write never landed. Log sidecars are evidence, not verdict input.
 The versioned machine-readable table is
 [`head-write-census.json`](../core/frontend/chunkstore/layout/head-write-census.json).
 Its `may_change` masks use decoded HEAD fields; `SnapshotEntries` excludes
