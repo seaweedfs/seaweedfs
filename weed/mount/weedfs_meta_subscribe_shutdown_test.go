@@ -144,10 +144,9 @@ func createdEvent(name string) *filer_pb.SubscribeMetadataResponse {
 	}
 }
 
-// TestMountMetaSubscriberEndsWhenMetaCacheCloses reproduces issue #5289: a
-// metadata event that arrives after the metadata cache was closed reached
-// glog.Fatalf, so the mount aborted with a goroutine dump instead of exiting
-// cleanly. glog.Fatalf cannot be intercepted from another package (glog's
+// TestMountMetaSubscriberEndsWhenMetaCacheCloses: a metadata event that
+// arrives after the metadata cache was closed must not reach glog.Fatalf and
+// abort the mount with a goroutine dump. glog.Fatalf cannot be intercepted from another package (glog's
 // logExitFunc is unexported), so the child runs in its own process and the
 // parent reads the exit code: 255 is glog's fatal exit.
 func TestMountMetaSubscriberEndsWhenMetaCacheCloses(t *testing.T) {
