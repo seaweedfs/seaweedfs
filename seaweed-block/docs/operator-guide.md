@@ -203,6 +203,14 @@ default) can expire the host's slots; keep host clocks synchronized.
 
 ## Snapshots, restore and space
 
+**Warning: SeaweedFS's S3 backup sink is not a backup of a block volume.** Measured with SeaweedFS 4.53:
+`weed filer.backup` with its S3 sink, pointed at a volume's directory in the block store (`--chunk-path`,
+`/swblock/chunks` by default), copied every object byte for byte but none of the attributes that sw-block keeps on
+each filer entry. A store put back from that copy did not open: `blockvolume` refused it and did not serve. The sink
+also uploads the whole object again on each update of its entry: three attribute-only updates of one unchanged 4 MiB
+chunk sent three full 4 MiB uploads. Export of a snapshot to another object store, and import from it, is planned for
+v1.0.2.
+
 A chunk volume delete refuses to reserve a volume while its lease may still be live. Once the permanent
 reservation succeeds at blockmaster, the volume cannot be returned to service, even if a snapshot dependent
 refuses the next step. Resolve snapshot dependents and rerun with the same request id;
