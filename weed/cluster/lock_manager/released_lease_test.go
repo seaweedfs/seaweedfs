@@ -234,14 +234,15 @@ func TestDLM_HandoffTracksPreviouslyLocalLease(t *testing.T) {
 	require.NoError(t, err)
 	locks := dlm.AllLocks()
 	require.Len(t, locks, 1)
-	require.NoError(t, dlm.TransferLock("key", true, func(current *Lock) error {
+	require.NoError(t, handOff(t, dlm, "key", true, func(current *Lock) error {
 		require.Equal(t, token, current.Token)
 		return nil
 	}))
+	dlm.LockRing.SetSnapshot([]pb.ServerAddress{dlm.Host}, dlm.LockRing.Version()+1)
 	_, err = dlm.Unlock("key", token)
 	require.NoError(t, err)
 	require.NotEmpty(t, dlm.lockManager.removed)
-	require.NoError(t, dlm.TransferLock("key", true, func(*Lock) error {
+	require.NoError(t, handOff(t, dlm, "key", true, func(*Lock) error {
 		t.Fatal("released lease was handed off")
 		return nil
 	}))

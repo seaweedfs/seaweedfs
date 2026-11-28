@@ -20,7 +20,7 @@ func TestDLM_TransferLockUsesFreshSnapshot(t *testing.T) {
 	// A topology callback may have enumerated this key before its renewal.
 	_, renewed, _, _, err := dlm.LockWithTimeout("key", expires, original, "owner")
 	require.NoError(t, err)
-	require.NoError(t, dlm.TransferLock("key", true, func(current *Lock) error {
+	require.NoError(t, handOff(t, dlm, "key", true, func(current *Lock) error {
 		require.Equal(t, renewed, current.Token)
 		require.EqualValues(t, 2, current.Seq)
 		// The receiver can replicate the lease back before acknowledging.
@@ -44,7 +44,7 @@ func TestDLM_TransferLockFailureFreezesAuthority(t *testing.T) {
 	failed := errors.New("handoff failed")
 	target := NewDistributedLockManager("target:8888")
 	target.LockRing.SetSnapshot([]pb.ServerAddress{target.Host}, 1)
-	require.ErrorIs(t, dlm.TransferLock("key", false, func(current *Lock) error {
+	require.ErrorIs(t, handOff(t, dlm, "key", false, func(current *Lock) error {
 		// The receiver committed, but its acknowledgement was lost.
 		target.InsertLock(current.Key, current.ExpiredAtNs, current.Token, current.PrevToken, current.Owner, current.Generation, current.Seq)
 		// A stalled handoff must not hold a global mutex across its RPC.
@@ -55,6 +55,8 @@ func TestDLM_TransferLockFailureFreezesAuthority(t *testing.T) {
 		require.NoError(t, err)
 		return failed
 	}), failed)
+	// Back on the old ring, the frozen local copy itself must refuse.
+	dlm.LockRing.SetSnapshot([]pb.ServerAddress{dlm.Host}, dlm.LockRing.Version()+1)
 	current, found := dlm.GetLock("key")
 	require.True(t, found)
 	require.True(t, current.IsBackup)
@@ -75,7 +77,7 @@ func TestDLM_TransferCompletionPreservesDifferentLease(t *testing.T) {
 			dlm := NewDistributedLockManager("handoff:8888")
 			expires := time.Now().Add(time.Minute).UnixNano()
 			dlm.InsertLock("key", expires, "original/secret", "", "owner", 1, 1)
-			require.NoError(t, dlm.TransferLock("key", keepBackup, func(*Lock) error {
+			require.NoError(t, handOff(t, dlm, "key", keepBackup, func(*Lock) error {
 				// Incoming replication is independent of client admission.
 				dlm.InsertLock("key", expires, "replacement/secret", "", "new-owner", 2, 1)
 				return nil
@@ -108,15 +110,14 @@ func TestDLM_UnlockWaitsForHandoffAdmission(t *testing.T) {
 	var unblockOnce sync.Once
 	unblock := func() { unblockOnce.Do(func() { close(proceed) }) }
 	defer unblock()
+	source.TransferFn = func(_ pb.ServerAddress, lock *Lock) error {
+		close(entered)
+		<-proceed
+		target.InsertLock(lock.Key, lock.ExpiredAtNs, lock.Token, lock.PrevToken, lock.Owner, lock.Generation, lock.Seq)
+		return nil
+	}
 	transferred := make(chan error, 1)
-	go func() {
-		transferred <- source.TransferLock("key", false, func(lock *Lock) error {
-			close(entered)
-			<-proceed
-			target.InsertLock(lock.Key, lock.ExpiredAtNs, lock.Token, lock.PrevToken, lock.Owner, lock.Generation, lock.Seq)
-			return nil
-		})
-	}()
+	go func() { transferred <- source.TransferLockToOwner("key") }()
 	select {
 	case <-entered:
 	case <-time.After(5 * time.Second):
@@ -210,6 +211,30 @@ func TestDLM_ServesLocallyWhenHandoffEndsHere(t *testing.T) {
 	require.Empty(t, movedTo)
 	_, found := source.GetLock("key")
 	require.False(t, found)
+}
+
+// handOff moves key away from dlm and sends it through transfer. With
+// keepBackup, dlm stays in the ring as the key's backup.
+func handOff(t *testing.T, dlm *DistributedLockManager, key string, keepBackup bool, transfer func(*Lock) error) error {
+	t.Helper()
+	moveAway(t, dlm, key, keepBackup)
+	dlm.TransferFn = func(_ pb.ServerAddress, lock *Lock) error { return transfer(lock) }
+	return dlm.TransferLockToOwner(key)
+}
+
+func moveAway(t *testing.T, dlm *DistributedLockManager, key string, keepBackup bool) {
+	t.Helper()
+	for i := 0; i < 100; i++ {
+		servers := []pb.ServerAddress{pb.ServerAddress(fmt.Sprintf("target-%d:8888", i))}
+		if keepBackup {
+			servers = append(servers, dlm.Host)
+		}
+		dlm.LockRing.SetSnapshot(servers, dlm.LockRing.Version()+1)
+		if primary, backup := dlm.LockRing.GetPrimaryAndBackup(key); primary != dlm.Host && (backup == dlm.Host) == keepBackup {
+			return
+		}
+	}
+	t.Fatalf("no ring moves %s away from %s", key, dlm.Host)
 }
 
 // within fails the test if fn has not returned after five seconds.

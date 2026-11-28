@@ -190,33 +190,9 @@ func (dlm *DistributedLockManager) GetLock(key string) (*Lock, bool) {
 	return dlm.lockManager.GetLock(key)
 }
 
-// TransferLock serializes a fresh snapshot and handoff with local mutations.
-// Incoming replication bypasses admission so the receiver can replicate back.
-func (dlm *DistributedLockManager) TransferLock(key string, keepBackup bool, transfer func(*Lock) error) error {
-	mutation := dlm.acquireMutation(key)
-	defer dlm.mutations.ReleaseLock(key, mutation)
-	return dlm.transferLocked(key, keepBackup, transfer)
-}
-
-func (dlm *DistributedLockManager) transferLocked(key string, keepBackup bool, transfer func(*Lock) error) error {
-	current, err := dlm.sendTransferLocked(key, transfer)
-	if err != nil || current == nil {
-		return err
-	}
-	dlm.lockManager.finishTransfer(key, current.Token, keepBackup)
-	return nil
-}
-
-func (dlm *DistributedLockManager) sendTransferLocked(key string, transfer func(*Lock) error) (*Lock, error) {
-	current, found := dlm.lockManager.beginTransfer(key)
-	if !found {
-		return nil, nil
-	}
-	// On error retain the frozen copy: the receiver may have committed.
-	return current, transfer(current)
-}
-
-// TransferLockToOwner is also called by the retry worker without a ring change.
+// TransferLockToOwner serializes a fresh snapshot and handoff with local
+// mutations. Incoming replication bypasses admission so the receiver can
+// replicate back. The retry worker also calls it without a ring change.
 func (dlm *DistributedLockManager) TransferLockToOwner(key string) error {
 	mutation := dlm.acquireMutation(key)
 	defer dlm.mutations.ReleaseLock(key, mutation)
@@ -251,14 +227,13 @@ func (dlm *DistributedLockManager) transferToOwnerLocked(key string) (owner pb.S
 	if dlm.TransferFn == nil {
 		return "", LockHandoffPending
 	}
-	transferred, err := dlm.sendTransferLocked(key, func(lock *Lock) error {
-		return dlm.TransferFn(primary, lock)
-	})
-	if err != nil {
-		return primary, fmt.Errorf("%w: %w", LockHandoffPending, err)
-	}
-	if transferred == nil {
+	transferred, found := dlm.lockManager.beginTransfer(key)
+	if !found {
 		return primary, nil
+	}
+	// On error keep the frozen copy: the receiver may have committed.
+	if err = dlm.TransferFn(primary, transferred); err != nil {
+		return primary, fmt.Errorf("%w: %w", LockHandoffPending, err)
 	}
 	// Background retries can overlap a newer topology callback. Never evict
 	// a lease now owned here or discard it before its newest owner receives it.
