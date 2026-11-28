@@ -391,14 +391,15 @@ type VolumeStatus struct {
 // AwaitingAuthority: recovered, the layer waits for master authority to
 // attach. Stats is zero until the layer is attached.
 type ChunkStatus struct {
-	Attached          bool                     // the chunk layer is attached to the remote
-	AwaitingAuthority bool                     // recovered; the layer waits for master authority to attach
-	Fenced            bool                     // a newer holder fenced this layer: it publishes nothing
-	RemoteLSN         uint64                   // the LSN of the remote HEAD (what the remote holds durably)
-	Stats             storage.ChunkLayerStats  // the layer's cut counters; zero until attached
-	HostBudget        any                      `json:",omitempty"` // the host background-cut budget state, with --host-limit-dir
-	ScheduledSnapshot *ScheduledSnapshotStatus `json:",omitempty"` // the scheduled-snapshot state; absent when the schedule is off or its loop has not started
-	CutSchedule       *CutScheduleStatus       `json:",omitempty"` // the automatic-cut timer's state; absent when the timer is off or its loop has not started
+	CurrentCut        *storage.CurrentCutStatus `json:",omitempty"` // active cut phase; absent when idle
+	Attached          bool                      // the chunk layer is attached to the remote
+	AwaitingAuthority bool                      // recovered; the layer waits for master authority to attach
+	Fenced            bool                      // a newer holder fenced this layer: it publishes nothing
+	RemoteLSN         uint64                    // the LSN of the remote HEAD (what the remote holds durably)
+	Stats             storage.ChunkLayerStats   // the layer's cut counters; zero until attached
+	HostBudget        any                       `json:",omitempty"` // the host background-cut budget state, with --host-limit-dir
+	ScheduledSnapshot *ScheduledSnapshotStatus  `json:",omitempty"` // the scheduled-snapshot state; absent when the schedule is off or its loop has not started
+	CutSchedule       *CutScheduleStatus        `json:",omitempty"` // the automatic-cut timer's state; absent when the timer is off or its loop has not started
 }
 
 // CutScheduleStatus is the automatic-cut timer's view of host slot waits.
@@ -792,6 +793,7 @@ func (p *DurableProvider) DurableStatuses() []VolumeStatus {
 			cs := &ChunkStatus{AwaitingAuthority: cv.awaiting}
 			if cv.layer != nil {
 				cs.Attached, cs.Fenced, cs.RemoteLSN, cs.Stats = true, cv.layer.Fenced(), cv.layer.RemoteLSN(), cv.layer.Stats()
+				cs.CurrentCut = cs.Stats.CurrentCut
 			}
 			if budget, ok := p.cfg.ChunkBudget.(interface{ Snapshot() any }); ok {
 				cs.HostBudget = budget.Snapshot()

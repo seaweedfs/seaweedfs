@@ -61,6 +61,12 @@ func (l *chunkLayerImpl) putCapturedWith(ctx context.Context, key string, data [
 // No storage/publication lock is acquired by workers. Cancellation stops new
 // admission; a remote ignoring cancellation remains joined, never declared done.
 func (l *chunkLayerImpl) uploadBatch(ctx context.Context, n int, put func(context.Context, int) error) error {
+	if n > 0 {
+		previous := l.cutPhase("upload")
+		if previous != "" {
+			defer l.cutPhase(previous)
+		}
+	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	var mu sync.Mutex

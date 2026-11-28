@@ -58,6 +58,16 @@ attempt measurement up to logging; synchronous log output and subsequent
 cleanup can extend caller latency beyond it. Logging releases the statistics
 mutex first but remains within the cut's capture lock and in-flight lifetime.
 
+The holder's `/status/durable` response exposes `Volumes[].Chunk.CurrentCut`
+while a cut is active, and omits it when idle. Its typed `phase` is one of
+`admit`, `recover`, `stage`, `barrier`, `candidates`, `compare`, `upload`,
+`commit`, or `settle`; `started_at` is the UTC time the current phase began,
+and `attempt` identifies the attempt within this layer's lifetime. Repeated
+phase visits retain the attempt but start a new phase time. These are in-memory
+observations, reset on a new attachment, and are never authority, ordering or
+proof of persistence. A status read does not wait for the cut's remote I/O.
+Runner boundary triggers use these typed fields rather than parsing log text.
+
 ## Clock safety requirement
 
 While volumes are served, blockmaster's host must keep its wall clock **slewed, not stepped**. Configure chrony to
