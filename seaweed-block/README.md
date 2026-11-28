@@ -7,11 +7,12 @@
 
 **Block storage for AI agent workspaces at local-disk speed, with snapshots, restore and moves backed by your own
 [SeaweedFS](https://github.com/seaweedfs/seaweedfs).** Each sandbox or microVM gets a plain virtio block disk. Writes
-and `fsync` complete on the host's local disk; changed data goes to SeaweedFS in the background. The same core serves
-Kubernetes block volumes (alpha).
+and `fsync` complete on the host's local disk; cuts copy the changed data to SeaweedFS in the background. With the
+default settings that is one snapshot a day, so losing the host loses up to about a day of writes;
+`--chunk-capture-interval` (5 minutes or more) cuts more often. The same core serves Kubernetes block volumes (alpha).
 
 <p align="center">
-  <img src="docs/assets/seaweed-block-hero.svg" alt="Seaweed Block. Write path: an agent sandbox or microVM writes over ublk or NVMe/TCP to blockvolume, which completes the write and fsync on its local WAL and acknowledges; nothing on this path waits on the network. Background path: a cut, on a schedule, at a snapshot or at detach, uploads only the changed 4 MiB chunks to your SeaweedFS, then updates the HEAD root with a conditional update on generation and epoch. blockmaster issues epochs and leases. Snapshots name a root and share chunks; a restore reads the snapshot's chunks on first use; a move hands the volume to another host at a higher epoch, and a stale holder's update is refused." width="100%">
+  <img src="docs/assets/seaweed-block-hero.svg" alt="Seaweed Block. Write path: an agent sandbox or microVM writes over NVMe/TCP or iSCSI to blockvolume, which completes the write and fsync on its local WAL and acknowledges; nothing on this path waits on the network. Background path: a cut (by default one scheduled snapshot a day; periodic cuts are optional) uploads only the changed 4 MiB chunks to your SeaweedFS, then updates the HEAD root with a conditional update on generation and epoch. blockmaster issues epochs and leases. Snapshots name a root and share chunks; a restore reads the snapshot's chunks on first use; a move hands the volume to another host at a higher epoch, and a stale holder's update is refused." width="100%">
 </p>
 
 ## Install
@@ -47,13 +48,12 @@ above. To format and write, use the [write test](docs/standalone-deployment.md#w
 
 ## Why Seaweed Block
 
-- **Local-disk speed for agent work.** `npm ci`, `git clone` and untar run within 0-4% of a local disk; against a
-  FUSE file system on the same host, untar, `npm ci` and `git clone` were 5 to 62 times faster
+- **Local-disk speed for agent work.** `npm ci`, `git clone` and untar run within 0-4% of a local disk
   ([measured results](#measured-results), [how each was measured](docs/workspace-measurements.md)).
-- **`fsync` means durable.** Every guest `fsync` reaches the backend sync; no write cache is turned off to get the
-  speed (a gate counts flushes against backend syncs, with an unsafe-cache control). In fault injection on the
-  release candidate, 0 acknowledged writes were lost across 253 judged
-  ([records](docs/workspace-measurements.md)).
+- **`fsync` is durable on the host that serves the volume.** Every guest `fsync` reaches the host's disk; no write
+  cache is turned off to get the speed (a gate counts flushes against backend syncs, with an unsafe-cache control).
+  In fault injection on the release candidate, 0 acknowledged writes were lost across 253 judged. If the host itself
+  is lost, the volume comes back from its last cut ([records](docs/workspace-measurements.md)).
 - **Snapshots in your object store.** A cut uploads only the changed 4 MiB chunks. A snapshot names a root of about
   2 KB and shares its chunks; a restore makes a new volume that reads them on first use
   ([agent workspace design](docs/design/agent-workspace-design.md)).
@@ -61,32 +61,34 @@ above. To format and write, use the [write test](docs/standalone-deployment.md#w
   the store refuses a stale holder even before it notices it was replaced
   ([volume lifecycle](docs/volume-lifecycle.md), [TLA+ specifications](docs/spec/README.md)).
 - **Self-hosted.** Go, Apache-2.0, on your own hosts and your own SeaweedFS.
+- **Against one FUSE implementation on the same host,** untar, `npm ci` and `git clone` were 5 to 62 times faster;
+  `fsync`-bound work took the same time ([record](docs/workspace-measurements.md)).
 
 ## Measured results
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/measured-results-dark.svg">
-  <img src="docs/assets/measured-results-light.svg" alt="Time on Seaweed Block relative to a local disk: npm ci 1.00, git clone 1.02, untar 100,000 files 1.04, cold find and stat 0.97, 2,000 create plus write plus fsync 1.39, guest fsync median 1.18." width="100%">
+  <img src="docs/assets/measured-results-light.svg" alt="Time on Seaweed Block relative to a local disk, over NVMe/TCP loopback: npm ci 1.00, git clone 1.02, untar 100,000 files 1.04, cold find and stat 0.97, 2,000 create plus write plus fsync 1.52, guest fsync median 1.31." width="100%">
 </picture>
 
 Lab runs, median of 3; not SLOs. Workloads: Firecracker microVMs (4 vCPU, 4 GiB) on one bare-metal host over
-NVMe/TCP loopback, against a local file-backed disk. The two `fsync` rows marked "ublk" come from a later run on the
-same host with the ublk frontend, after the group-commit fix
-([#173](https://github.com/seaweedfs/seaweed-block/pull/173)). The chart is drawn from
+NVMe/TCP loopback, against a local file-backed disk. The two `fsync` rows come from a later run on the same host,
+after the group-commit fix ([#173](https://github.com/seaweedfs/seaweed-block/pull/173)). The chart is drawn from
 [measured-results.csv](docs/assets/measured-results.csv) by `docs/assets/readme-chart.py`.
 
 | Measurement | Seaweed Block | Local disk |
 |---|---|---|
 | `npm ci` (617 packages, offline) / `git clone` (Go 1.23, local) | 2.14 s / 7.10 s | 2.14 s / 6.99 s |
 | Untar 100,000 files / cold `find` + `stat` over them | 1.10 s / 0.32 s | 1.06 s / 0.33 s |
-| 2,000 × create + write + `fsync` (ublk) | 8.48 s | 6.11 s |
-| Guest `fsync` median, fio 4 KiB random write, one at a time (ublk) | 3.23 ms | 2.74 ms |
+| 2,000 × create + write + `fsync` | 9.27 s | 6.11 s |
+| Guest `fsync` median, fio 4 KiB random write, one at a time | 3.59 ms | 2.74 ms |
 | Snapshot of a 10 GiB volume (2,560 chunks) | 0.18 ms | |
 | Two-host lifecycle (pre-release): create, snapshot, fork, move, stale holder, delete, GC | 35 of 35 checks | |
 
 The snapshot row is a host-side proxy without network latency, guest `fsync` or the block frontend. The two-host
 lifecycle row is a pre-release run that included fork (removed from this release) and the earlier GC. The remaining
-cost is `fsync`: a median of 3.23 ms against 2.74 ms local with ublk (3.59 ms over NVMe/TCP loopback).
+cost is `fsync`: a median of 3.59 ms against 2.74 ms local over NVMe/TCP loopback. The ublk frontend measured
+3.23 ms in the same run; ublk is not among v1.0.0's supported frontends (NVMe/TCP and iSCSI).
 [Workspace measurements](docs/workspace-measurements.md) has every number, the FUSE comparison and how each was
 measured.
 
@@ -107,12 +109,16 @@ public documentation, and a given product may differ.
 
 ## Status and limits
 
+- **Recovery point:** with the default settings, a lost host loses what was written since the volume's last
+  successful snapshot, normally up to about a day (one scheduled snapshot a day). `--chunk-capture-interval`
+  (5 minutes or more) adds periodic cuts and shortens it.
 - **v1.0.0 supports** the single-replica volume (`--durable-impl walstore-chunk`), backed up to SeaweedFS with
   snapshots, restore, moves and volume delete. New volumes are at most 256 GiB. See the
   [release note](docs/releases/v1.0.0.md) and its [known limits](docs/releases/v1.0.0.md#known-limits).
 - **Replicated volumes** are a preview ([replicated volumes preview](docs/releases/replicated-volumes-preview.md)).
 - **Kubernetes** is an alpha, for supported lab clusters ([Kubernetes status](docs/kubernetes-status.md)).
 - **Planned for v1.0.1:** larger volumes, a troubleshooting check and page, and an interactive `sw-block shell`.
+  The recovery point above does not change in v1.0.1.
 
 ## Agent workspace disks: chunk lifecycle
 
@@ -199,8 +205,8 @@ Secrets first ([quickstart](docs/quickstart-kubernetes.md)).
 ### Not claimed yet
 
 - Production readiness, SLOs, or a published performance, RTO or RPO claim.
-- `fsync` parity with local disk. Today it is about 1.2× local (see Measured
-  results).
+- `fsync` parity with local disk. Today it is about 1.3× local over NVMe/TCP
+  (see Measured results).
 - ublk at high density. Unprivileged per-volume servers need a privileged
   control broker, which is not done.
 - Crash-restart recovery of a ublk server. A crashed server fails closed.

@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1200" height="580" viewBox="0 0 1200 580" font-family="-apple-system, Segoe UI, Helvetica, Arial, sans-serif" role="img" aria-labelledby="title desc">
   <title id="title">Seaweed Block: the write path and the background path</title>
-  <desc id="desc">Left, the write path: an agent sandbox or microVM writes to a plain virtio block disk; ublk or NVMe/TCP carries the request to blockvolume, which completes the write and fsync on its local WAL and acknowledges. Nothing on this path waits on the network. Right, the background path: a cut, on a schedule, at a snapshot or at detach, uploads only the changed 4 MiB chunks to your SeaweedFS and then updates the volume's HEAD root with a conditional update on generation and epoch. A snapshot names a root and shares its chunks; a restore makes a new volume that reads chunks on first use; a move lets another host take over at a higher epoch, and a stale holder's update is refused. Above both, blockmaster issues epochs and leases. The same core serves Kubernetes volumes through the CSI driver (alpha).</desc>
+  <desc id="desc">Left, the write path: an agent sandbox or microVM writes to a plain virtio block disk; NVMe/TCP or iSCSI carries the request to blockvolume, which completes the write and fsync on its local WAL and acknowledges. Nothing on this path waits on the network. Right, the background path: a cut (by default one scheduled snapshot a day; periodic cuts are optional) uploads only the changed 4 MiB chunks to your SeaweedFS and then updates the volume's HEAD root with a conditional update on generation and epoch. A snapshot names a root and shares its chunks; a restore makes a new volume that reads chunks on first use; a move lets another host take over at a higher epoch, and a stale holder's update is refused. Above both, blockmaster issues epochs and leases. The same core serves Kubernetes volumes through the CSI driver (alpha).</desc>
   <style>
     .bg { fill: #fcfcfb; }
     .box { fill: #ffffff; stroke: #d6d5d0; stroke-width: 1.2; }
@@ -56,7 +56,7 @@
   <text class="ink2" x="195" y="263" font-size="12" text-anchor="middle">a plain virtio block disk</text>
   <line class="sync" x1="195" y1="274" x2="195" y2="296" stroke-width="2" marker-end="url(#aS)"/>
   <rect class="box" x="60" y="298" width="270" height="40" rx="9"/>
-  <text class="ink" x="195" y="323" font-size="13.5" text-anchor="middle">ublk or NVMe/TCP</text>
+  <text class="ink" x="195" y="323" font-size="13.5" text-anchor="middle">NVMe/TCP or iSCSI</text>
   <line class="sync" x1="195" y1="338" x2="195" y2="360" stroke-width="2" marker-end="url(#aS)"/>
   <rect class="box" x="60" y="362" width="270" height="40" rx="9"/>
   <text class="ink" x="195" y="387" font-size="13.5" font-weight="600" text-anchor="middle">blockvolume (one per volume)</text>
@@ -75,7 +75,7 @@
   <!-- background chain -->
   <rect class="box" x="640" y="222" width="290" height="52" rx="9"/>
   <text class="ink" x="785" y="244" font-size="14" font-weight="600" text-anchor="middle">cut</text>
-  <text class="ink2" x="785" y="263" font-size="12" text-anchor="middle">on a schedule, at a snapshot, at detach</text>
+  <text class="ink2" x="785" y="263" font-size="12" text-anchor="middle">daily snapshot by default; optional periodic cuts</text>
   <line class="bgp" x1="785" y1="274" x2="785" y2="296" stroke-width="2" stroke-dasharray="6 4" marker-end="url(#aB)"/>
   <rect class="box" x="640" y="298" width="290" height="40" rx="9"/>
   <text class="ink" x="785" y="323" font-size="13.5" text-anchor="middle">only the changed 4 MiB chunks</text>

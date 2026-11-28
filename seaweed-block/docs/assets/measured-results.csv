@@ -3,5 +3,5 @@ npm ci (617 packages; offline),2.14,2.14,s,NVMe/TCP loopback
 git clone (Go 1.23; local),7.10,6.99,s,NVMe/TCP loopback
 "Untar 100,000 files",1.10,1.06,s,NVMe/TCP loopback
 Cold find + stat over them,0.32,0.33,s,NVMe/TCP loopback
-2000 x create + write + fsync,8.48,6.11,s,ublk
-Guest fsync median (fio 4 KiB),3.23,2.74,ms,ublk
+2000 x create + write + fsync,9.27,6.11,s,NVMe/TCP loopback
+Guest fsync median (fio 4 KiB),3.59,2.74,ms,NVMe/TCP loopback

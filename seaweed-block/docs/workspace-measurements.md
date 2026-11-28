@@ -34,8 +34,9 @@ bare-metal host; NVMe/TCP loopback; seconds):
 - The same comparison on an Azure `D16s_v5` nested-virtualization host gives
   the same picture.
 
-**The same workloads against a FUSE file system on the same host** (same run,
-`swbd0a-r5`, 2026-11-15; the FUSE file system ran on the same bare-metal host;
+**The same workloads against one FUSE implementation on the same host** (same
+run, `swbd0a-r5`, 2026-11-15; one FUSE file system implementation, run on the same
+bare-metal host; a single implementation, not FUSE file systems in general;
 seconds, median of 3):
 
 | Workload | Seaweed Block | FUSE file system | FUSE / Seaweed Block |

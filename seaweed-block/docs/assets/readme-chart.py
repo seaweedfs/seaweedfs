@@ -27,8 +27,8 @@ THEMES = {
 
 W, LABEL_W, RIGHT_W = 760, 250, 150
 ROW_H, BAR_H, TOP, BOTTOM = 34, 14, 56, 44
-XMAX = 1.5
-TICKS = [0.0, 0.5, 1.0, 1.5]
+XMAX = 2.0
+TICKS = [0.0, 0.5, 1.0, 1.5, 2.0]
 
 
 def rows():
@@ -55,6 +55,9 @@ def bar_path(x0, y, w, h, r=4):
 def svg(theme):
     t = THEMES[theme]
     data = rows()
+    for w, sb, lo, _, _ in data:
+        if sb / lo > XMAX:
+            raise SystemExit(f"{w}: {sb / lo:.2f} is beyond the axis ({XMAX}); raise XMAX")
     plot_w = W - LABEL_W - RIGHT_W
     h = TOP + ROW_H * len(data) + BOTTOM
 
