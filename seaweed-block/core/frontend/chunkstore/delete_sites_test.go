@@ -19,6 +19,12 @@ import (
 // master's volume record, never from a name given plus an id read from
 // that same directory. A new site fails until it is classified here.
 var deleteSites = map[string]string{
+	"cmd/sw-block/chunk_verify.go chunkVerify -> VolumeDir":                    "master-resolved full id and requested name; offline form accepts an explicit directory without discovering an identity",
+	"core/frontend/chunkstore/layout/verify.go verifier.chunks -> VolumeDir":   "chunk reference's owner name and full id",
+	"core/frontend/chunkstore/layout/verify.go verifier.depHead -> VolumeDir":  "HEAD dependent target name and full id",
+	"core/frontend/chunkstore/layout/verify.go verifier.orphans -> VolumeDir":  "HEAD dependent target name and full id",
+	"core/frontend/chunkstore/layout/verify.go verifier.volumeID -> VolumeDir": "validation only: compare inspected VOLUME name/id with the already selected directory, never choose a different directory",
+
 	"cmd/blockvolume/main.go parseFlags -> VolumeDir":        "validated master layout id and volume name; TestBlockvolumeLayoutIdentitySelectsTheLocalRoot",
 	"core/launcher/k8s_renderer.go durableRoot -> VolumeDir": "persisted workload plan layout id and name; launcher layout identity controls",
 

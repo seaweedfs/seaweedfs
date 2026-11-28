@@ -50,12 +50,13 @@ type Finding struct {
 // VerifyResult is one pass. Complete is false when the pass could not read
 // what it needed; Incomplete says why. Findings are sorted by path.
 type VerifyResult struct {
-	Complete           bool
-	Incomplete         string
-	Roots, Segments    int
-	Chunks, ChunksZero int
-	OrphansChecked     bool
-	Findings           []Finding
+	Complete              bool
+	Incomplete            string
+	Roots, Segments       int
+	Chunks, ChunksZero    int
+	OrphansChecked        bool
+	MasterIdentityChecked bool // full VOLUME id matched a master-resolved ExpectedID
+	Findings              []Finding
 }
 
 type verifier struct {
@@ -100,6 +101,7 @@ func Verify(ctx context.Context, base, vol string, fetch Fetch, opts VerifyOptio
 	}
 	if ok {
 		v.ownID = head.VolumeID
+		v.res.MasterIdentityChecked = !opts.ExpectedID.IsZero()
 		for _, rn := range HeadRoots(head) {
 			if err := v.root(ctx, vol, rn, true); err != nil {
 				return VerifyResult{}, err
@@ -175,6 +177,8 @@ func (v *verifier) volumeID(ctx context.Context, vol string, report bool) (Volum
 		if report {
 			v.find(FindMalformed, p, err.Error())
 			v.incomplete("VOLUME does not decode")
+		} else {
+			v.incomplete("dependent VOLUME does not decode: orphans not reported")
 		}
 		return VolumeID{}, false, nil
 	}
@@ -182,6 +186,8 @@ func (v *verifier) volumeID(ctx context.Context, vol string, report bool) (Volum
 		if report {
 			v.find(FindIdentity, p, "VOLUME name/id do not match its store directory")
 			v.incomplete("VOLUME directory identity mismatch")
+		} else {
+			v.incomplete("dependent VOLUME directory identity mismatch: orphans not reported")
 		}
 		return VolumeID{}, false, nil
 	}

@@ -117,7 +117,7 @@ func TestOpsChunk_VerifyExitCodes(t *testing.T) {
 	}
 
 	// Could not complete: a volume without VOLUME/HEAD.
-	code, out, errs = runChunk("verify", "--volume", "nope", "--chunk-filer", "filer:18888")
+	code, out, errs = runChunk("verify", "--volume", "nope", "--master", "m:1", "--chunk-filer", "filer:18888")
 	if res = decodeVerify(t, out); code != chunkExitFailed || res.Complete || !strings.Contains(errs, "incomplete") {
 		t.Fatalf("verify of a missing volume: %d %q %q", code, out, errs)
 	}

@@ -88,9 +88,13 @@ func TestVerifyLayoutThroughTheAdapter(t *testing.T) {
 	putFile(t, fb.fakeFiler, path.Join(path.Join("/blocks", layout.VolumeDir("v", id)), extra.Path()), []byte("zz"))
 	c0 := layout.NameChunk(0, []byte(strings.Repeat("a", 64)))
 	delete(fb.fakeFiler.entries, path.Join(path.Join("/blocks", layout.VolumeDir("v", id)), c0.Path()))
+	before = snapshotStore(fb)
 	r, err = VerifyLayout(ctx, fb, "/blocks", layout.VolumeDir("v", id), layout.VerifyOptions{Orphans: true})
 	if err != nil {
 		t.Fatal(err)
+	}
+	if after := snapshotStore(fb); after != before {
+		t.Fatalf("verify with findings changed the store: before %s after %s", before, after)
 	}
 	got := map[string]string{}
 	for _, f := range r.Findings {

@@ -809,6 +809,9 @@ sw-block ops chunk verify --master MASTER --volume v1 --chunk-filer FILER --orph
 sw-block ops chunk verify --master MASTER --volume v1 --chunk-filer FILER --depth data --timeout 10m --orphans
 ```
 
+The JSON field `MasterIdentityChecked` states whether the full VOLUME id was checked against the master. Offline directory inspection reports `false`. A name without `--master` that has no VOLUME in the supplied directory is an argument error, with no store finding.
+
+
 For offline inspection, omit `--master` and give the explicit store directory
 as `--volume v1-01234567`. No name scan or legacy name-only path is used. The
 directory must match its VOLUME name/id. With `--master`, the full resolved id

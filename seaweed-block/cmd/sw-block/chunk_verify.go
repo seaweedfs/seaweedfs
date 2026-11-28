@@ -97,6 +97,9 @@ func chunkVerify(args []string, stdout, stderr io.Writer) int {
 	if err != nil {
 		return verifyIncomplete(res, err, stdout, stderr)
 	}
+	if master == "" && res.Incomplete == "no VOLUME" {
+		return usage("no VOLUME in the supplied directory: give --master to resolve a name, or the <name>-<id8> store directory")
+	}
 	out, err := verifyJSON(res)
 	if err != nil {
 		fmt.Fprintf(stderr, "sw-block ops chunk verify: %v\n", err)

@@ -228,6 +228,66 @@ func TestVerifyDependentReachIsNotOrphanAndUnreadableDependentSuppresses(t *test
 	}
 }
 
+func TestVerifyDependentUncertainIdentitySuppressesOrphans(t *testing.T) {
+	for _, fault := range []string{"wrong-name", "malformed-volume", "head-read", "root-read"} {
+		t.Run(fault, func(t *testing.T) {
+			m, cur := newVol(t)
+			snap := putImage(t, m, "v1", map[uint64]string{4: "dddd"}, nil)
+			putHead(t, m, "v1", &cur, map[string]Snapshot{"s": {Root: snap, Dependents: []Dependent{{Target: "v2", TargetID: vid("v2", 0), Root: snap}}}})
+			borrowed := NameChunk(5, []byte("eeee"))
+			m.obj[path.Join(vbase, VolumeDir("v1", vid("v1", 0)), borrowed.Path())] = []byte("eeee")
+			root := putImage(t, m, "v2", nil, map[uint64]Ref{5: {Owner: "v1", OwnerID: vid("v1", 0), Chunk: borrowed}})
+			putHead(t, m, "v2", &root, nil)
+			dir := path.Join(vbase, VolumeDir("v2", vid("v2", 0)))
+			switch fault {
+			case "wrong-name":
+				rec, err := DecodeVolume(m.obj[path.Join(dir, VolumeName)])
+				if err != nil {
+					t.Fatal(err)
+				}
+				rec.Name = "other"
+				raw, err := rec.Encode()
+				if err != nil {
+					t.Fatal(err)
+				}
+				m.obj[path.Join(dir, VolumeName)] = raw
+			case "malformed-volume":
+				m.obj[path.Join(dir, VolumeName)] = []byte("{")
+			case "head-read":
+				m.readErr = path.Join(dir, HeadName)
+			case "root-read":
+				m.readErr = path.Join(dir, root.Path())
+			}
+			r, err := Verify(context.Background(), vbase, VolumeDir("v1", vid("v1", 0)), m.fetch, VerifyOptions{Orphans: true, List: m.list})
+			if (err == nil && r.Complete) || r.OrphansChecked {
+				t.Fatalf("uncertain dependent: %+v %v", r, err)
+			}
+			for _, f := range r.Findings {
+				if f.Class == FindOrphan {
+					t.Fatalf("uncertainty is not an orphan proof: %+v", r)
+				}
+			}
+		})
+	}
+}
+func TestVerifyMisplacedVolumeIsIncomplete(t *testing.T) {
+	m, _ := newVol(t)
+	p := path.Join(vbase, VolumeDir("v1", vid("v1", 0)), VolumeName)
+	rec, err := DecodeVolume(m.obj[p])
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec.Name = "other"
+	m.obj[p], err = rec.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := run(t, m, VerifyOptions{Orphans: true})
+	if r.Complete || r.OrphansChecked || classes(r) != "IDENTITY v1-76310000/VOLUME" {
+		t.Fatalf("misplaced VOLUME: %+v", r)
+	}
+}
+
 func TestVerifyVolumeRecordAndHeadID(t *testing.T) {
 	m, _ := newVol(t)
 	delete(m.obj, path.Join(vbase, VolumeDir("v1", vid("v1", 0)), VolumeName))
