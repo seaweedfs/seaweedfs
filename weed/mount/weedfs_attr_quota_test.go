@@ -2,6 +2,7 @@ package mount
 
 import (
 	"sync/atomic"
+	"syscall"
 	"testing"
 
 	"github.com/seaweedfs/go-fuse/v2/fuse"
@@ -35,5 +36,29 @@ func TestSetAttrChargesTheGrowth(t *testing.T) {
 	}
 	if got := wfs.GetUncommittedBytes(); got != 8192-10 {
 		t.Fatalf("uncommitted bytes after a shrink: got %d, want %d", got, 8192-10)
+	}
+}
+
+// A truncate up that would pass the quota is refused before the file grows,
+// so neither the size nor the charge is left behind for a flush to refuse.
+func TestSetAttrRefusesGrowthPastQuota(t *testing.T) {
+	atomic.StoreInt64(&uncommittedBytes, 0)
+	wfs, fh := newOpenFileHandle(t, 10)
+	wfs.option.Quota = 100
+	wfs.stats.UsedSize = 90
+
+	in := &fuse.SetAttrIn{}
+	in.NodeId = fh.inode
+	in.Valid = fuse.FATTR_SIZE
+	in.Size = 30
+	var out fuse.AttrOut
+	if status := wfs.SetAttr(nil, in, &out); status != fuse.Status(syscall.ENOSPC) {
+		t.Fatalf("SetAttr size past the quota: got %v, want ENOSPC", status)
+	}
+	if got := fh.GetEntry().GetEntry().Attributes.FileSize; got != 10 {
+		t.Fatalf("file size after the refusal: got %d, want 10", got)
+	}
+	if got := wfs.GetUncommittedBytes(); got != 0 {
+		t.Fatalf("uncommitted bytes after the refusal: got %d, want 0", got)
 	}
 }

@@ -141,6 +141,10 @@ func (wfs *WFS) SetAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse
 
 	if size, ok := input.GetSize(); ok {
 		glog.V(4).Infof("%v setattr set size=%v chunks=%d", path, size, len(entry.GetChunks()))
+		// Refused before anything changes: the flush would refuse it after.
+		if current := filer.FileSize(entry); size > current && wfs.isOverQuotaAfter(int64(size-current)) {
+			return fuse.Status(syscall.ENOSPC)
+		}
 		// Invalidate the open-mtime cache so the next Open does not set
 		// FOPEN_KEEP_CACHE with stale kernel page cache data.
 		wfs.invalidateOpenMtimeCache(input.NodeId)
