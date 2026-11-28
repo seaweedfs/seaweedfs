@@ -50,13 +50,28 @@ admission, matching reply identity and readiness. The real-master test checks
 identical retries and conflicting placement without restarting the master.
 These are control-plane tests, not guest-I/O acceptance.
 
-The default protocol is `iscsi` with no transport; `nvme` defaults to `tcp`.
+The default protocol is `nvme` with `tcp`, the supported guest path.
 Success prints one JSON object with `status: "placement_recorded"`, `volume`,
 `layout_id`, `server_id` and `replica_id`. Exit 2 means invalid arguments or
 connection configuration, 78 means a definite refusal, and 75 means an unknown
 RPC outcome or a not-ready store. On an error, the command stops before the
 next step. Earlier acknowledged steps remain recorded; retry the same name,
 geometry and placement. There is no automatic retry or rollback.
+
+Use an admin identity for the complete command: `CreateVolume` and
+`PlaceWorkspace` require operator, while `RegisterWorkspaceBinding` requires
+admin; all three use strict audit admission. An operator-only caller can leave
+a created volume when binding is refused. A retry with a different placement
+cannot overwrite the existing intent: the master's conflicting-placement
+refusal remains the owner of that decision.
+
+To abandon a created or prepared-but-unplaced volume, use `ops chunk
+volume-delete` as documented for a volume that never served. It removes the
+store and commits master deletion, including prepared bindings and their two
+endpoint reservations. Do not erase a binding file or the master record by
+hand. An already placed volume may have acquired a line or lease; follow the
+documented delete admission and printed lease horizon, or the running
+holder's seal/revoke/ACK procedure if it served. Deleted names are not reused.
 
 Existing contracts relied on: M2 authority/assignment in invariants.md;
 INV-AUTH-HOLDER-IDENTITY-001 and INV-VOL-ID-NO-REUSE-001;

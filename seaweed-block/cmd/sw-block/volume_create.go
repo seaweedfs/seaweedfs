@@ -26,7 +26,7 @@ func runOpsVolumeCreate(args []string, stdout, stderr io.Writer) int {
 	fs.Usage = func() { fmt.Fprintln(stderr, usage) }
 	master := fs.String("master", "", "master gRPC address")
 	size := fs.Uint64("size-bytes", 0, "volume size in bytes (multiple of 4096)")
-	protocol := fs.String("protocol", "iscsi", "iscsi or nvme")
+	protocol := fs.String("protocol", "nvme", "nvme (default) or iscsi")
 	transport := fs.String("transport", "", "NVMe transport: tcp (default) or rdma")
 	server := fs.String("server-id", "", "already registered host")
 	replica := fs.String("replica-id", "", "replica identity")
@@ -77,7 +77,8 @@ func runOpsVolumeCreate(args []string, stdout, stderr io.Writer) int {
 		return fail("create reply", status.Error(codes.FailedPrecondition, "identity or geometry does not match; no binding or placement attempted"))
 	}
 	if !v.GetStoreReady() {
-		return fail("create", status.Error(codes.Unavailable, "created, store not ready; no binding or placement attempted"))
+		fmt.Fprintln(stderr, "sw-block ops volume create: created, store not ready; no binding or placement attempted; retry the identical name, geometry and placement")
+		return 75
 	}
 	ws := control.NewWorkspaceServiceClient(conn)
 	b, err := ws.RegisterWorkspaceBinding(ctx, binding)

@@ -310,6 +310,30 @@ retry with the identical name, size, protocol, host, replica and endpoints.
 The command does not roll back partial work. Its default deadline is 10 seconds
 for all three RPCs (`--timeout` changes only the wait).
 
+The default is NVMe/TCP. Use an **admin** identity for the whole command:
+`CreateVolume` and `PlaceWorkspace` require operator, but preparing the binding
+requires admin. All three are strict audited writes. An operator-only identity
+may create the store and then be refused at binding registration.
+
+New volumes are limited to **256 GiB** (274877906944 bytes). A larger create
+is refused with exit 78; its diagnostic includes `volume too large` and
+`exceeds the maximum of 274877906944 bytes`. No binding or placement follows.
+
+To abandon the volume after creation or binding, delete the volume that never
+served:
+
+```bash
+sw-block ops chunk volume-delete --master MASTER --volume v1 \
+  --chunk-filer FILER --request-id abandon-v1
+```
+
+Keep that request id for retries. Completion removes the volume's store and
+master placement/binding records, releasing both prepared endpoint
+reservations. Do not remove master files by hand. If placement already resulted
+in a lease, obey the printed `live until` horizon; if the holder served, follow
+the seal/revoke/ACK steps in [Delete a volume](volume-lifecycle.md#delete-a-volume).
+The deleted name cannot be reused in this release.
+
 Check with `sw-block ops workspace show --master 127.0.0.1:9180
 --volume v1`; it names the first missing piece: `workspace RPC disabled`,
 `lifecycle store unavailable`, or `workspace move requires an existing RF1

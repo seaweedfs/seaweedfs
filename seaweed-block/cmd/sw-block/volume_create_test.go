@@ -8,6 +8,7 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/seaweedfs/seaweed-block/core/authority"
@@ -118,6 +119,23 @@ func TestOpsVolumeCreateAndPlaceWithoutMasterRestart(t *testing.T) {
 	}
 }
 
+func TestOpsVolumeCreateDefaultsToSupportedNVMeTCP(t *testing.T) {
+	s := &createAndPlaceReceiver{}
+	all := createAndPlaceArgs(serveCreateAndPlace(t, s))
+	var args []string
+	for i := 0; i < len(all); i++ {
+		if all[i] == "--protocol" || all[i] == "--transport" {
+			i++
+			continue
+		}
+		args = append(args, all[i])
+	}
+	var out, errout bytes.Buffer
+	if code := run(args, &out, &errout); code != 0 {
+		t.Fatalf("default must create supported nvme/tcp: exit=%d out=%q err=%q", code, &out, &errout)
+	}
+}
+
 func TestOpsVolumeCreateStopsAfterRefusedOrUnknownStep(t *testing.T) {
 	for i, step := range []string{"create", "bind", "place"} {
 		for _, tc := range []struct {
@@ -206,10 +224,35 @@ func TestOpsVolumeCreateValidatesBeforeAnyRPC(t *testing.T) {
 }
 
 func TestOpsVolumeCreateAndPlaceRetriesAgainstRunningMaster(t *testing.T) {
+	for _, lostReply := range []string{control.LifecycleService_CreateVolume_FullMethodName, control.WorkspaceService_RegisterWorkspaceBinding_FullMethodName, control.WorkspaceService_PlaceWorkspace_FullMethodName} {
+		t.Run(lostReply, func(t *testing.T) { testCreateAndPlaceLostReply(t, lostReply) })
+	}
+}
+
+func testCreateAndPlaceLostReply(t *testing.T, lostReply string) {
+	t.Helper()
 	for _, key := range []string{"SW_BLOCK_TLS_CERT", "SW_BLOCK_TLS_KEY", "SW_BLOCK_TLS_CA"} {
 		t.Setenv(key, "")
 	}
+	var dropped atomic.Bool
+	var bindingCalls, placementCalls atomic.Int32
+	// Lose the answer AFTER the real receiver commits. The client must stop,
+	// then an identical invocation must settle by the receiver's idempotence.
+	loseAnswer := func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
+		if info.FullMethod == control.WorkspaceService_RegisterWorkspaceBinding_FullMethodName {
+			bindingCalls.Add(1)
+		}
+		if info.FullMethod == control.WorkspaceService_PlaceWorkspace_FullMethodName {
+			placementCalls.Add(1)
+		}
+		reply, err := handler(ctx, req)
+		if err == nil && info.FullMethod == lostReply && dropped.CompareAndSwap(false, true) {
+			return nil, status.Error(codes.Unavailable, "answer lost after commit")
+		}
+		return reply, err
+	}
 	h, stop := startDeleteMaster(t, master.Config{Listen: "127.0.0.1:0", AuthorityStoreDir: t.TempDir(), LifecycleStoreDir: t.TempDir(), WorkspaceRPC: true,
+		ServerOptions: []grpc.ServerOption{grpc.ChainUnaryInterceptor(loseAnswer)},
 		WorkspaceHeadReader: func(context.Context, string) (authority.WorkspaceHead, error) {
 			return authority.WorkspaceHead{}, fmt.Errorf("create-and-place must not inspect a holder HEAD")
 		},
@@ -219,6 +262,17 @@ func TestOpsVolumeCreateAndPlaceRetriesAgainstRunningMaster(t *testing.T) {
 		t.Fatal(err)
 	}
 	args := createAndPlaceArgs(h.Addr())
+	var interrupted, diagnostics bytes.Buffer
+	if code := run(args, &interrupted, &diagnostics); code != 75 || interrupted.Len() != 0 || !dropped.Load() {
+		t.Fatalf("lost answer: code=%d out=%q err=%q", code, &interrupted, &diagnostics)
+	}
+	if lostReply == control.LifecycleService_CreateVolume_FullMethodName && bindingCalls.Load() != 0 || lostReply != control.WorkspaceService_PlaceWorkspace_FullMethodName && placementCalls.Load() != 0 {
+		t.Fatal("continued after unknown outcome")
+	}
+	before, err := lifecycleClient(t, h.Addr()).GetVolume(context.Background(), &control.GetLifecycleVolumeRequest{VolumeId: "new-volume"})
+	if err != nil || !before.GetStoreReady() {
+		t.Fatalf("create was not committed before lost answer: %v %v", before, err)
+	}
 	var first string
 	for i := 0; i < 2; i++ {
 		var out, errout bytes.Buffer
@@ -232,7 +286,7 @@ func TestOpsVolumeCreateAndPlaceRetriesAgainstRunningMaster(t *testing.T) {
 		}
 	}
 	v, err := lifecycleClient(t, h.Addr()).GetVolume(context.Background(), &control.GetLifecycleVolumeRequest{VolumeId: "new-volume"})
-	if err != nil || !v.GetStoreReady() || v.GetSizeBytes() != 268435456 || v.GetReplicationFactor() != 1 {
+	if err != nil || !v.GetStoreReady() || v.GetSizeBytes() != 268435456 || v.GetReplicationFactor() != 1 || v.GetLayoutId() != before.GetLayoutId() {
 		t.Fatalf("master volume=%v err=%v", v, err)
 	}
 	// Changing the desired placement cannot overwrite the recorded placement.
