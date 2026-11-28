@@ -773,6 +773,10 @@ func poll(t *testing.T, timeout time.Duration, what string, fn func() bool) {
 // nvmeInitiator is the smallest NVMe/TCP host the test needs: one admin and
 // one IO queue, Write, Flush and Read of namespace 1. It runs in the test
 // process, so the test needs neither root nor the kernel's nvme_tcp.
+// nvmeIODeadline bounds the NVMe initiator's connections. A var only so a
+// test can shorten it.
+var nvmeIODeadline = 60 * time.Second
+
 type nvmeInitiator struct {
 	admin, io net.Conn
 	r         *nvme.Reader
@@ -790,7 +794,7 @@ func dialNVMe(t *testing.T, addr, subNQN string) *nvmeInitiator {
 		if err != nil {
 			t.Fatalf("nvme dial %s: %v", addr, err)
 		}
-		_ = conn.SetDeadline(time.Now().Add(60 * time.Second))
+		_ = conn.SetDeadline(time.Now().Add(nvmeIODeadline))
 		r, w := nvme.NewReader(conn), nvme.NewWriter(conn)
 		if err := w.SendHeaderOnly(0x0, &nvme.ICRequest{PDUMaxR2T: 1}, 120); err != nil {
 			t.Fatalf("nvme ICReq: %v", err)

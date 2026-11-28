@@ -50,7 +50,17 @@ func TestWorkspaceSameHostSuccessorLockProbe(t *testing.T) {
 	}
 }
 
-func TestWorkspaceRPCSameHostForcedRecoveryRecordsLoss(t *testing.T) {
+func TestWorkspaceRPCSameHostForcedRecoveryRecordsLoss(t *testing.T) { sameHostForcedRecovery(t, 0) }
+
+// A slow host's setup must not use up the time the successor probe and the
+// later calls need: the same recovery with an 11 s pause before the probe,
+// longer than the helper's former 10 s budget. Both clocks the test reads are
+// fake, so the pause changes no lease.
+func TestWorkspaceRPCSameHostForcedRecoveryOutlivesASlowSetup(t *testing.T) {
+	sameHostForcedRecovery(t, 11*time.Second)
+}
+
+func sameHostForcedRecovery(t *testing.T, pause time.Duration) {
 	var nowNS atomic.Int64
 	nowNS.Store(time.Now().UnixNano())
 	var observed atomic.Pointer[authority.WorkspaceHead]
@@ -135,6 +145,7 @@ func TestWorkspaceRPCSameHostForcedRecoveryRecordsLoss(t *testing.T) {
 	if n, err := backend.Write(ctx, 4096, make([]byte, 4096)); n != 0 || !errors.Is(err, frontend.ErrStalePrimary) {
 		t.Fatalf("live old-epoch process served after the forced barrier: %d %v", n, err)
 	}
+	time.Sleep(pause)
 	probe := func(locked bool) {
 		t.Helper()
 		cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestWorkspaceSameHostSuccessorLockProbe$", "-test.count=1")
