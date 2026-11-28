@@ -61,7 +61,7 @@ func (wfs *WFS) IsOverQuotaWithUncommitted() bool {
 
 // isOverQuotaAfter reports whether charging growth more bytes on top of the
 // uncommitted writes would exceed the quota.
-func (wfs *WFS) isOverQuotaAfter(growth int64) bool {
+func (wfs *WFS) isOverQuotaAfter(growth uint64) bool {
 	if wfs.option.Quota <= 0 {
 		return false
 	}
@@ -70,7 +70,8 @@ func (wfs *WFS) isOverQuotaAfter(growth int64) bool {
 	}
 	uncommitted := atomic.LoadInt64(&uncommittedBytes)
 	_, usedSize := wfs.diskSizes()
-	return (int64(usedSize) + uncommitted + growth) > wfs.option.Quota
+	headroom := wfs.option.Quota - int64(usedSize) - uncommitted
+	return headroom < 0 || growth > uint64(headroom)
 }
 
 func (wfs *WFS) loopCheckQuota() {
