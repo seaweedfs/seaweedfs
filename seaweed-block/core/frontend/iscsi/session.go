@@ -95,6 +95,10 @@ type Session struct {
 	// Session lifetime.
 	closed atomic.Bool
 
+	// normalLive counts the target's live Normal sessions (nil: not
+	// counted, as in tests that build a session alone).
+	normalLive *atomic.Int64
+
 	// pending holds non-Data-Out PDUs read while collectWriteData is
 	// waiting for R2T-solicited Data-Out. The main loop drains this
 	// before reading the socket again, preserving serial command
@@ -141,6 +145,10 @@ func (s *Session) serve(ctx context.Context) error {
 	// need SendTargets, which comes from the TargetLister that
 	// was wired at construction.
 	if s.negResult.SessionType == SessionTypeNormal {
+		if s.normalLive != nil {
+			s.normalLive.Add(1)
+			defer s.normalLive.Add(-1)
+		}
 		backend, err := s.openBackendForNormalSession(ctx)
 		if err != nil {
 			return err

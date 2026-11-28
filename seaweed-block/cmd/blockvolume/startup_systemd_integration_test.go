@@ -631,7 +631,7 @@ func waitGAP1(t *testing.T, what string, bound time.Duration, ready func() bool)
 func gap1ShippedPolicy(t *testing.T) map[string]string {
 	t.Helper()
 	var first map[string]string
-	for _, name := range []string{"sw-blockvolume.service", "sw-blockvolume-ublk.service"} {
+	for _, name := range []string{"sw-blockvolume.service", "sw-blockvolume@.service", "sw-blockvolume-ublk.service"} {
 		raw, err := os.ReadFile(filepath.Join("..", "..", "deploy", "systemd", name))
 		if err != nil {
 			t.Fatal(err)

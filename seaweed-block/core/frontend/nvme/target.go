@@ -152,6 +152,15 @@ func (t *Target) releaseAdminController(id uint16) {
 	delete(t.ctrls, id)
 }
 
+// ConnectedHosts is how many hosts are connected now: the live admin
+// controllers, one per host admin queue, each released when its admin
+// queue closes.
+func (t *Target) ConnectedHosts() int {
+	t.ctrlMu.Lock()
+	defer t.ctrlMu.Unlock()
+	return len(t.ctrls)
+}
+
 // Start binds and spawns the accept loop. Returns the bound addr.
 func (t *Target) Start() (string, error) {
 	t.mu.Lock()

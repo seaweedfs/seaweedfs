@@ -1229,6 +1229,9 @@ func runVolume(f flags, exits *processExit) int {
 				_ = h.Close()
 				return 1
 			}
+			if status != nil {
+				status.SetGuestSource("iscsi", iscsiTarget.NormalSessions)
+			}
 			_ = json.NewEncoder(os.Stdout).Encode(iscsiReadyLine{
 				Component: "blockvolume",
 				Phase:     "iscsi-listening",
@@ -1358,6 +1361,9 @@ func runVolume(f flags, exits *processExit) int {
 				status.SetFrontendCapabilities(nvmeFrontendCapabilities(f.nvmeListen, f.nvmeTransport, true))
 				if source, ok := nvmeTarget.(interface{ Stats() nvme.Stats }); ok {
 					status.SetNVMeStatusSource(source)
+				}
+				if source, ok := nvmeTarget.(interface{ ConnectedHosts() int }); ok {
+					status.SetGuestSource("nvme", source.ConnectedHosts)
 				}
 			}
 		}

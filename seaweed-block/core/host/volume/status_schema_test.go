@@ -31,6 +31,7 @@ var statusRoutes = []struct {
 	{"/status/recovery", "the engine's replica projection (only with recovery enabled)", reflect.TypeOf(engine.ReplicaProjection{})},
 	{"/status/chunk", "chunk store usage of a walstore-chunk volume (only with --chunk-control-endpoint)", reflect.TypeOf(chunkstore.Usage{})},
 	{"/status/nvme", "NVMe/TCP frontend counters", reflect.TypeOf(NVMeStatus{})},
+	{"/status/guests", "the guests connected now through each frontend served", reflect.TypeOf(GuestsStatus{})},
 	{"/status/ublk", "ublk frontend counters", reflect.TypeOf(UblkStatus{})},
 	{"/status/frontend-capabilities", "the frontends this host can serve", reflect.TypeOf(FrontendCapabilitiesStatus{})},
 }

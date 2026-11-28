@@ -367,6 +367,16 @@ NVMe/TCP frontend counters. Go type `volume.NVMeStatus`.
 | `stats.write_completion_send_ops` | uint64 | completion sends to the host |
 | `stats.write_completion_send_ns` | uint64 | total nanoseconds of those operations |
 
+### `GET /status/guests`
+
+The guests connected now through each frontend served. Go type `volume.GuestsStatus`.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `volumeID` | string | the served volume |
+| `frontends{}` | int | guests connected now per frontend served ("nvme": hosts, "iscsi": Normal sessions) |
+| `connected` | int | the sum over Frontends |
+
 ### `GET /status/ublk`
 
 Ublk frontend counters. Go type `volume.UblkStatus`.

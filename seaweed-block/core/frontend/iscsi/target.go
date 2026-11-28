@@ -15,6 +15,7 @@ import (
 	"log"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/seaweedfs/seaweed-block/core/frontend"
@@ -86,7 +87,13 @@ type Target struct {
 	sessions sync.WaitGroup
 	logger   Logger
 	closed   chan struct{}
+
+	normal atomic.Int64 // Normal sessions past login, live now
 }
+
+// NormalSessions is how many initiators are connected now: the Normal
+// sessions past login (a Discovery session does not count).
+func (t *Target) NormalSessions() int { return int(t.normal.Load()) }
 
 // NewTarget builds a Target. Call Start to begin serving.
 func NewTarget(cfg TargetConfig) *Target {
@@ -222,6 +229,7 @@ func (t *Target) handleConn(conn net.Conn) {
 	// sessions.
 	sess := newSession(conn, t.cfg.Provider, t.cfg.ProbeProvider, t.cfg.VolumeID, t.cfg.Handler,
 		t.cfg.Negotiation, t.cfg.DataOutTimeout, t, t, t.logger)
+	sess.normalLive = &t.normal
 	if err := sess.serve(ctx); err != nil && !errors.Is(err, net.ErrClosed) {
 		t.logger.Printf("iscsi: session error (%s): %v", conn.RemoteAddr(), err)
 	}
