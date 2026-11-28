@@ -97,6 +97,7 @@ func DecodeLayoutHeadEntry(e *filerpb.Entry, id layout.VolumeID) (layout.Head, e
 }
 
 func (s *LayoutStore) UpdateHead(ctx context.Context, expectedGen uint64, next layout.Head, cause layout.HeadWriteCause) error {
+	started := time.Now()
 	if !cause.Known() {
 		return fmt.Errorf("chunkstore: HEAD update with cause %q, not a census row", cause)
 	}
@@ -116,6 +117,9 @@ func (s *LayoutStore) UpdateHead(ctx context.Context, expectedGen uint64, next l
 		err = s.f.CreateEntry(ctx, s.root, e, true)
 	} else {
 		err = s.f.UpdateEntry(ctx, s.root, e, map[string][]byte{layoutGen: []byte(strconv.FormatUint(expectedGen, 10)), layoutVolume: []byte(s.id.String())})
+	}
+	if err == nil {
+		s.logHeadWrite(ctx, expectedGen, next, cause, started)
 	}
 	return layoutError(err)
 }
