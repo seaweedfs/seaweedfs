@@ -2,6 +2,7 @@ package mount
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync/atomic"
 	"time"
@@ -53,8 +54,9 @@ func (wfs *WFS) withFilerClient(ctx context.Context, streamingMode bool, callWai
 				// glog.V(0).Infof("WithFilerClient %d %v: %v", x, filerGrpcAddress, err)
 				// A verdict is the filer's answer, and another filer would give
 				// the same one. Stop here, so that a later filer's transport
-				// error cannot replace it and turn it into a retry.
-				if filer_pb.IsFilerVerdict(err) {
+				// error cannot replace it and turn it into a retry. A consumer
+				// that stopped following is done with every filer.
+				if filer_pb.IsFilerVerdict(err) || errors.Is(err, pb.ErrStopFollowing) {
 					atomic.StoreInt32(&wfs.option.filerIndex, i)
 					return err
 				}
