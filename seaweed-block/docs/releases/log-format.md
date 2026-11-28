@@ -1,6 +1,6 @@
-# Diagnostic log format
+# v1.0.1 diagnostic log format
 
-The logging update changes standard log timestamps in `blockmaster`,
+The v1.0.1 logging update changes standard log timestamps in `blockmaster`,
 `blockvolume` and `sw-block` to UTC with microseconds, for example
 `2026/11/28 22:10:05.123456`. Parsers must accept the fractional suffix and use
 UTC for time windows. Structured ready JSON and command answers are unchanged.
