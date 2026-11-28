@@ -792,6 +792,42 @@ A restore makes a new volume from a snapshot. The new volume reads every chunk i
 - **`ops chunk release` is a repair step, not part of this procedure.** `sw-block ops chunk release --master MASTER --source v1 --target v2 --chunk-filer FILER` removes a restore target from its source snapshot's dependents. It works only when the target no longer names the source's chunks (it was deleted), or when the target never got its first HEAD (an interrupted restore). In the second case it first tombstones the target's name, so that name can never be created. A live target is refused with `target_live`.
 
 
+
 ### Comparing master and holder revisions
 
 `ClusterEvidenceService.GetClusterStatus.product_revision` and the holder's local `GET /status?volume=<name>` field `Version` both report component-independent buildinfo provenance as `<revision> modified=<true/false/unknown>`. The modified flag is appended so clean and modified source trees do not compare equal. Compare these values to check for different source revisions; the holder field is read on its host through the existing loopback status endpoint. Neither value is carried in `HeartbeatReport`. An absent value or `unknown` revision/modified field means provenance is unavailable: even matching unknown values do not establish equal builds. Matching provenance does not prove byte-identical binaries, and two dirty trees can differ despite matching revision/modified fields; the daemon's `--version` reports these same fields with its component name. These fields are diagnostic and do not affect readiness, leases or admissions.
+
+### Resuming cleaning passes
+
+A holder's cleaning removes unreferenced roots first, then segments, then chunk
+objects. Current and every snapshot root remain reachable; a restore dependent
+prevents its source snapshot from being deleted, including by retention.
+Each object is marked conditionally on its planned tag and deleted conditionally
+on that mark. An object reused by a successor defeats those late writes.
+
+The bounded pass retains an in-process phase, shard and name cursor. Its next
+pass resumes there after a timeout and wraps to the beginning after the last
+shard. Restarting the process resets the cursor. Every new pass re-reads tags and
+HEAD; the cursor carries no authority. Tag reads run with bounded concurrency,
+and a shard's reachable set is resolved once against that session's initial
+root set. Snapshot deletes keep that conservative superset until the session
+ends; an unexpected newly named root stops the pass for a fresh plan. Planned/removed counts include metadata;
+root and segment removals are also counted separately.
+
+### Request a scheduled snapshot now
+
+With `--chunk-control-endpoint`, a volume whose daily/weekly schedule is enabled
+accepts a local request to make an attempt now:
+
+```sh
+curl --fail -H 'Content-Type: application/json' \
+  -d '{"volumeID":"v1"}' http://127.0.0.1:9181/chunk/schedule/now
+```
+
+The reply is `{"volumeID":"v1","state":"queued"}`; it confirms scheduling, not
+snapshot completion. Check scheduled-snapshot status for its result. This runs
+the existing scheduler's capture, admission, retry and retention steps. It does
+not enable an off schedule or change the subsequent daily/weekly slots. An off
+or stopped schedule returns `schedule_not_running`. The route shares the other
+chunk control routes' opt-in and loopback-only restrictions.
+

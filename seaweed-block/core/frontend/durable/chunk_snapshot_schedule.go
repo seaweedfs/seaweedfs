@@ -192,8 +192,30 @@ func earlier(a, b time.Time) time.Time {
 // snapshotSlot guards one running loop's schedule: the loop records
 // outcomes, status readers read it.
 type snapshotSlot struct {
-	mu sync.Mutex
-	s  *snapshotSchedule
+	mu     sync.Mutex
+	s      *snapshotSchedule
+	dueNow chan struct{} // coalesced explicit trigger; set before the loop starts
+}
+
+// ScheduleSnapshotNow asks the existing daily/weekly loop for an attempt now.
+// It neither creates a second snapshot writer nor changes the configured slots.
+func (p *DurableProvider) ScheduleSnapshotNow(volumeID string) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	h := p.volumes[volumeID]
+	if h == nil || h.snapshots == nil || h.snapshots.dueNow == nil || h.chunkStop == nil || h.chunkDone == nil {
+		return false
+	}
+	select {
+	case <-h.chunkDone:
+		return false
+	default:
+	}
+	select {
+	case h.snapshots.dueNow <- struct{}{}:
+	default:
+	}
+	return true
 }
 
 func (sl *snapshotSlot) status(now time.Time) ScheduledSnapshotStatus {
@@ -236,6 +258,13 @@ func (p *DurableProvider) chunkSnapshotLoop(ctx context.Context, volumeID string
 		case <-ctx.Done():
 			return
 		case <-timer.C:
+		case <-slot.dueNow:
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
 		}
 		if ctx.Err() != nil || layer.Fenced() || !current() {
 			return

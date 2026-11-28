@@ -92,8 +92,8 @@ func TestBCatalog_CleanRemovesOnlyUnreachable(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if res.Shards != 2 || res.Planned != 3 || res.Removed != 2 {
-		t.Fatalf("clean: %+v; want 2 shards, 3 planned, 2 removed", res)
+	if res.Shards != 2 || res.Planned != 5 || res.Removed != 2 {
+		t.Fatalf("clean: %+v; want 2 shards, 5 planned (root, segment, 3 chunks), 2 removed", res)
 	}
 	for _, n := range orphans {
 		if present(t, s, n) {
@@ -269,14 +269,14 @@ func TestBCatalog_CleanAfterOverwriteAndSnapshotDelete(t *testing.T) {
 		t.Fatal(err)
 	}
 	res, _, err := cleanVia(ctx, c, v, cleanHolder)
-	if err != nil || res.Removed != 1 {
+	if err != nil || res.Removed != 3 || res.Roots != 1 || res.Segments != 1 {
 		t.Fatalf("clean: %+v %v; want exactly X's chunk removed", res, err)
 	}
 	after, err := c.listObjects(ctx, v)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(after) != len(before)-1 || present(t, s, cx) || !present(t, s, cy) {
+	if len(after) != len(before)-3 || present(t, s, cx) || !present(t, s, cy) {
 		t.Fatalf("objects %d -> %d, X present %v, Y present %v; want one fewer, X gone, Y kept", len(before), len(after), present(t, s, cx), present(t, s, cy))
 	}
 	h, _, err := c.ReadHead(ctx, v)

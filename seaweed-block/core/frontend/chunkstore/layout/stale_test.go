@@ -109,7 +109,14 @@ func TestHolderFunctions_RefuseAStaleHolder(t *testing.T) {
 			t.Errorf("CheckCommitObjects by %s over a snap(s) HEAD held by %s passed", who, me.Holder)
 		}
 	}
-	covered := map[string]bool{"RemoveUnreachable": true, "Start": true, "startCheck": true, "DetachedBy": true, "CheckCommitObjects": true, "commitChecked": true}
+	// The constructor has no effect; every Page still checks the supplied holder.
+	for who, caller := range callers {
+		o, h, r, rn, _ := metadataFixture(t)
+		if _, err := NewCleaner(&memHead{h: h}, r, o, caller, "c1").Page(context.Background(), RootDir, 0, []string{rn.String()}); !errors.Is(err, ErrNotHolder) || len(o.writes) != 0 {
+			t.Errorf("Cleaner by %s: %v writes=%v", who, err, o.writes)
+		}
+	}
+	covered := map[string]bool{"NewCleaner": true, "RemoveUnreachable": true, "Start": true, "startCheck": true, "DetachedBy": true, "CheckCommitObjects": true, "commitChecked": true}
 	var missing []string
 	for fname, src := range packageSources(t, false) {
 		file, err := parser.ParseFile(token.NewFileSet(), fname, src, 0)

@@ -432,7 +432,7 @@ func (p *DurableProvider) startChunkLoop(volumeID string, h *volHandle, layer st
 	if !snapshotsOn {
 		h.snapshots = nil
 	} else if h.snapshots == nil {
-		h.snapshots = &snapshotSlot{s: newSnapshotSchedule(volumeID, p.cfg.ChunkSnapshotPeriod, time.Now())}
+		h.snapshots = &snapshotSlot{s: newSnapshotSchedule(volumeID, p.cfg.ChunkSnapshotPeriod, time.Now()), dueNow: make(chan struct{}, 1)}
 	}
 	if p.cfg.ChunkCaptureInterval <= 0 {
 		h.cutWait = nil

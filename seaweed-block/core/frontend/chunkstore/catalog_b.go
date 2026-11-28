@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"path"
 	"sort"
+	"sync"
 
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/layout"
 )
@@ -24,9 +25,11 @@ func (v VolumeRef) Dir() string { return layout.VolumeDir(v.Name, v.ID) }
 // BCatalog is the volume catalog on the content-named layout: every
 // operation is a layout kernel step over the volume's filer store.
 type BCatalog struct {
-	f    Filer
-	b    Blobs
-	base string
+	f       Filer
+	b       Blobs
+	base    string
+	cleanMu sync.Mutex
+	cursors map[VolumeRef]*cleanCursor
 }
 
 // NewBCatalog returns the catalog of the volumes under base.

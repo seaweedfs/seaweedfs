@@ -4,62 +4,150 @@ import (
 	"context"
 	"errors"
 	"path"
+	"sort"
 	"strconv"
+	"sync"
 
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/layout"
 )
 
-// cleanPage is the number of pool names one removal step plans at once
-// (a variable only so tests can page with a small one).
 var cleanPage uint32 = 1000
 
-// CleanResult is what one cleaning pass removed.
+// CleanResult counts names examined/deleted by this bounded pass, all kinds.
 type CleanResult struct {
-	Shards  int // pool shards listed
-	Planned int // candidate names read
-	Removed int // names deleted
+	Shards   int
+	Planned  int
+	Removed  int
+	Roots    int
+	Segments int
 }
 
-// RemoveUnreachableAll is the cleaning's removal step over every pool shard
-// of v, page by page, for a holder whose clean(session) is open on HEAD
-// (opened by the holder's layout remote, LayoutRemote.Clean):
-// layout.RemoveUnreachable validates HEAD after reading each page's tags,
-// so it removes nothing unless clean(session) is this holder's.
+// The cursor is scheduling only: after a timeout a new session re-plans tags
+// and validates HEAD; no cached safety decision survives the pass. Completing
+// the last shard wraps to roots so earlier/new names are revisited next time.
+type cleanCursor struct {
+	mu        sync.Mutex
+	phase     int // roots, segments, chunks
+	shard     string
+	after     string
+	poolAfter string
+}
+
+func (c *BCatalog) cleaningCursor(v VolumeRef) *cleanCursor {
+	c.cleanMu.Lock()
+	defer c.cleanMu.Unlock()
+	if c.cursors == nil {
+		c.cursors = map[VolumeRef]*cleanCursor{}
+	}
+	cur := c.cursors[v]
+	if cur == nil {
+		cur = &cleanCursor{}
+		c.cursors[v] = cur
+	}
+	return cur
+}
+
+// RemoveUnreachableAll resumes a bounded cleaning. Roots are removed before
+// segments, then chunks; interruptions leave only unnamed content behind.
 func (c *BCatalog) RemoveUnreachableAll(ctx context.Context, v VolumeRef, me layout.HolderID, session string) (res CleanResult, err error) {
+	cur := c.cleaningCursor(v)
+	if !cur.mu.TryLock() {
+		return res, layout.ErrBusy
+	}
+	defer cur.mu.Unlock()
 	s, r, err := c.open(v)
 	if err != nil {
 		return res, err
+	}
+	cleaner := layout.NewCleaner(s, r, s, me, session)
+	// A resumed chunk cursor still starts this session with a metadata pass:
+	// cuts between bounded passes may have left additional unnamed roots.
+	if cur.phase == 2 {
+		cur.phase = 0
+		cur.after = ""
+	}
+	for cur.phase < 2 {
+		if err := ctx.Err(); err != nil {
+			return res, err
+		}
+		kind := layout.RootDir
+		if cur.phase == 1 {
+			kind = layout.SegDir
+		}
+		entries, err := c.f.ListEntries(ctx, path.Join(c.base, v.Dir(), kind), "", cur.after, cleanPage)
+		if err != nil {
+			return res, err
+		}
+		names := make([]string, 0, len(entries))
+		for _, e := range entries {
+			if e == nil || e.IsDirectory || e.Name <= cur.after {
+				return res, layout.ErrCorrupt
+			}
+			names = append(names, e.Name)
+		}
+		res.Planned += len(names)
+		out, err := cleaner.Page(ctx, kind, 0, names)
+		res.Removed += len(out.Names)
+		if kind == layout.RootDir {
+			res.Roots += len(out.Names)
+		} else {
+			res.Segments += len(out.Names)
+		}
+		if out.After != "" {
+			cur.after = path.Base(out.After)
+		}
+		if err != nil {
+			return res, err
+		}
+		if uint32(len(names)) < cleanPage {
+			cur.phase++
+			cur.after = ""
+		}
 	}
 	shards, err := s.List(ctx, path.Join(c.base, v.Dir(), layout.PoolDir))
 	if err != nil {
 		return res, err
 	}
+	sort.Strings(shards)
 	for _, name := range shards {
 		shard, perr := strconv.ParseUint(name, 10, 64)
 		if perr != nil || strconv.FormatUint(shard, 10) != name {
 			return res, errors.Join(layout.ErrCorrupt, errors.New("chunkstore: pool shard "+strconv.Quote(name)))
 		}
+		if name < cur.shard {
+			continue
+		}
+		if name != cur.shard {
+			cur.shard = name
+			cur.poolAfter = ""
+		}
 		res.Shards++
-		after := ""
 		for {
-			page, err := s.ListChunkCandidates(ctx, shard, after, cleanPage)
+			if err := ctx.Err(); err != nil {
+				return res, err
+			}
+			page, err := s.ListChunkCandidates(ctx, shard, cur.poolAfter, cleanPage)
 			if err != nil {
 				return res, err
 			}
-			if len(page) == 0 {
-				break
+			names := make([]string, len(page))
+			for i, n := range page {
+				names[i] = n.String()
 			}
 			res.Planned += len(page)
-			removed, err := layout.RemoveUnreachable(ctx, s, r, s, me, session, shard, page)
-			res.Removed += len(removed)
+			out, err := cleaner.Page(ctx, layout.PoolDir, shard, names)
+			res.Removed += len(out.Names)
+			if out.After != "" {
+				cur.poolAfter = path.Base(out.After)
+			}
 			if err != nil {
 				return res, err
 			}
 			if uint32(len(page)) < cleanPage {
 				break
 			}
-			after = page[len(page)-1].String()
 		}
 	}
+	cur.phase, cur.shard, cur.after, cur.poolAfter = 0, "", "", ""
 	return res, nil
 }
