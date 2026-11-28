@@ -30,6 +30,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/seaweedfs/seaweed-block/internal/logging"
 )
 
 // chunkHooks is what the WALStore holds for an attached layer.
@@ -767,6 +769,13 @@ func (l *chunkLayerImpl) captureLocked(ctx context.Context, detach bool) (res ch
 			observe(time.Duration(st.BarrierPauseNs))
 		}
 		l.recordCut(res, st, err)
+		// Existing spans overlap (upload includes copy, commit includes its
+		// HEAD exchange); report observations, never add them into a new total.
+		logging.Debugf("storage: cut phases holder=%q epoch=%d h=%d noop=%t candidates=%d uploaded=%d candidates_ms=%.3f compare_prepare_ms=%.3f upload_ms=%.3f commit_ms=%.3f head_write_ms=%.3f settle_ms=%.3f total_ms=%.3f err=%q",
+			l.cfg.Holder, l.cfg.Epoch, res.H, res.Noop, st.CandidateChunks, st.UploadedChunks,
+			float64(st.CandidateNs)/1e6, float64(st.PublishPrepareNs)/1e6, float64(st.UploadNs)/1e6,
+			float64(st.CASNs)/1e6, float64(st.CASWriteNs)/1e6,
+			float64(st.HeadReadbackNs+st.CommitStateNs+st.MapPersistNs)/1e6, float64(st.TotalNs)/1e6, fmt.Sprint(err))
 	}()
 	if err := l.admit(); err != nil {
 		return chunkCutResult{}, err

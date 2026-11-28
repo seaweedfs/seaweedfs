@@ -34,6 +34,15 @@ commit are separate lines with the same session; errors do not claim a
 successful write. Log timestamps are observations, not authority or ordering
 proofs: use the generation and session fields to correlate writes.
 
+At debug, each cut attempt reports `storage: cut phases`: `candidates_ms`
+is the existing candidate-scan span; `compare_prepare_ms` includes comparison,
+proposal preparation and session admission; `upload_ms` includes copy/upload;
+`commit_ms` includes the HEAD exchange, also shown as `head_write_ms`;
+`settle_ms` groups HEAD readback, local commit state and map persistence.
+These are existing diagnostic spans and can overlap: do not sum them.
+`total_ms` is the independently measured attempt duration. A zero span means
+that phase recorded no work; `noop` and `err` distinguish outcomes.
+
 ## Clock safety requirement
 
 While volumes are served, blockmaster's host must keep its wall clock **slewed, not stepped**. Configure chrony to
