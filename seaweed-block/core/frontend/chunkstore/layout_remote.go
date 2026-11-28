@@ -82,6 +82,33 @@ type pendingSnapshot struct {
 	meta layout.SnapshotMeta
 }
 
+// ProbeSnapshots reads only the snapshot names for maintenance scheduling. A
+// nil set means skipped: never wait behind a runtime call or probe inside an
+// open cut/cleaning. Holding mu across the read keeps a new local activity from
+// opening between the idle check and the read. This neither rolls back activity
+// nor changes the engine view; the cleaning kernel remains the safety gate.
+func (l *LayoutRemote) ProbeSnapshots(ctx context.Context) (map[string]struct{}, error) {
+	if !l.mu.TryLock() {
+		return nil, nil
+	}
+	defer l.mu.Unlock()
+	if l.session != "" || l.cleaning != "" {
+		return nil, nil
+	}
+	h, found, err := l.st.ReadHead(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if !found {
+		return nil, layout.ErrHeadAbsent
+	}
+	names := make(map[string]struct{}, len(h.Snapshots))
+	for name := range h.Snapshots {
+		names[name] = struct{}{}
+	}
+	return names, nil
+}
+
 var (
 	_ storage.ChunkRemote = (*LayoutRemote)(nil)
 	_ storage.ChunkKeyer  = (*LayoutRemote)(nil)

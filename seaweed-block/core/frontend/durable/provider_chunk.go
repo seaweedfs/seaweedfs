@@ -1048,22 +1048,20 @@ var maintenanceKickRetry = 30 * time.Second // a var only so tests can shorten i
 const maintenanceSnapshotProbeInterval = 30 * time.Second
 
 func (p *DurableProvider) maintenanceSnapshots(ctx context.Context, volumeID string) (map[string]struct{}, error) {
-	st, err := p.cfg.ChunkLayoutHeadFor(volumeID)
-	if err != nil {
-		return nil, err
+	p.mu.Lock()
+	h := p.volumes[volumeID]
+	var remote storage.ChunkRemote
+	if h != nil {
+		remote = h.layoutRemote
 	}
-	h, found, err := st.ReadHead(ctx)
-	if err != nil {
-		return nil, err
-	}
-	if !found {
-		return nil, layout.ErrHeadAbsent
-	}
-	names := make(map[string]struct{}, len(h.Snapshots))
-	for name := range h.Snapshots {
-		names[name] = struct{}{}
-	}
-	return names, nil
+	p.mu.Unlock()
+	probe, ok := remote.(interface {
+		ProbeSnapshots(context.Context) (map[string]struct{}, error)
+	})
+	if !ok {
+		return nil, nil
+	} // no attached runtime, no scheduling inference
+	return probe.ProbeSnapshots(ctx)
 }
 
 // KickMaintenance asks the volume's maintenance loop for one pass now, as

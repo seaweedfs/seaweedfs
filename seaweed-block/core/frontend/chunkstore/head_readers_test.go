@@ -24,7 +24,7 @@ import (
 // pins it. "GAP" marks a reader that takes an absent HEAD for an empty
 // one; a change that treats an absent HEAD as unknown flips those probes.
 var headReaders = map[string]string{
-	"core/frontend/durable/provider_chunk.go maintenanceSnapshots -> ReadHead":                   "absent or failed reads do not infer snapshot deletion or ask for cleaning (TestMaintenanceNoticesSnapshotDeleteWithoutNotification)",
+	"core/frontend/chunkstore/layout_remote.go ProbeSnapshots -> ReadHead":                       "absent or failed reads do not infer snapshot deletion; open local activity skips the read (TestMaintenanceNoticesSnapshotDeleteWithoutNotification, TestLayoutSnapshotProbeSkipsOpenActivityWithoutReadingHEAD)",
 	"core/frontend/durable/provider_seal_replay.go readLayoutSeal -> ReadHead":                   "absent, unreadable and foreign layout proof refuse without cached success (TestLayoutPlainDetachReplayAfterRestartNeedsNoLegacyFactory)",
 	"core/frontend/durable/provider_layout.go settleLayoutStop -> ReadHead":                      "absent refuses unknown stop outcome, never resumes (probe TestLayoutStopAbortMustConfirmItsOutcome)",
 	"core/frontend/durable/provider_layout.go startLayoutRoot -> ReadHead":                       "the diagnostic re-read after Start refusal cannot turn an absent HEAD into a claim; Start already refused it (probe TestLayoutStoreMissingHEADRefusesStart)",

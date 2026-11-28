@@ -8,10 +8,11 @@ import (
 	"time"
 
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/layout"
+	"github.com/seaweedfs/seaweed-block/core/storage"
 )
 
 type maintenanceProbeStore struct {
-	layout.StartStore
+	storage.ChunkRemote
 	head  layout.Head
 	found bool
 	err   error
@@ -27,7 +28,7 @@ func TestMaintenanceSnapshotProbeKeepsBusyRetryAndDirtyStartGate(t *testing.T) {
 				passes := 0
 				p := &DurableProvider{cfg: ProviderConfig{
 					ChunkMaintenanceInterval: time.Hour,
-					ChunkLayoutHeadFor:       func(string) (layout.StartStore, error) { return st, nil },
+					ChunkLayoutHeadFor:       func(string) (layout.StartStore, error) { return nil, nil },
 					ChunkMaintenance: func(context.Context, string) error {
 						passes++
 						if passes == 1 {
@@ -40,6 +41,7 @@ func TestMaintenanceSnapshotProbeKeepsBusyRetryAndDirtyStartGate(t *testing.T) {
 				if dirty {
 					start = &maintenanceStart{deadline: time.Now().Add(time.Hour)}
 				}
+				p.volumes = map[string]*volHandle{"v1": {layoutRemote: st}}
 				ctx, cancel := context.WithCancel(context.Background())
 				done := make(chan struct{})
 				go func() {
@@ -77,15 +79,31 @@ func (s *maintenanceProbeStore) ReadHead(context.Context) (layout.Head, bool, er
 	return s.head, s.found, s.err
 }
 
+func (s *maintenanceProbeStore) ProbeSnapshots(ctx context.Context) (map[string]struct{}, error) {
+	h, found, err := s.ReadHead(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if !found {
+		return nil, layout.ErrHeadAbsent
+	}
+	names := make(map[string]struct{}, len(h.Snapshots))
+	for n := range h.Snapshots {
+		names[n] = struct{}{}
+	}
+	return names, nil
+}
+
 func TestMaintenanceNoticesSnapshotDeleteWithoutNotification(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		st := &maintenanceProbeStore{found: true, head: layout.Head{Snapshots: map[string]layout.Snapshot{"a": {}, "b": {}}}}
 		passes := 0
 		p := &DurableProvider{cfg: ProviderConfig{
 			ChunkMaintenanceInterval: time.Hour,
-			ChunkLayoutHeadFor:       func(string) (layout.StartStore, error) { return st, nil },
+			ChunkLayoutHeadFor:       func(string) (layout.StartStore, error) { return nil, nil },
 			ChunkMaintenance:         func(context.Context, string) error { passes++; return nil },
 		}}
+		p.volumes = map[string]*volHandle{"v1": {layoutRemote: st}}
 		ctx, cancel := context.WithCancel(context.Background())
 		done := make(chan struct{})
 		go func() {
