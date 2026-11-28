@@ -2,7 +2,11 @@ package storage
 
 import (
 	"bytes"
+	"context"
+	"errors"
 	"log"
+	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -45,6 +49,78 @@ func TestCutPhaseTimingIsDebugOnlyAndKeepsTheMeasuredHeadTime(t *testing.T) {
 	}
 	if strings.Count(line, "cut phases") != 1 || r.Stats.CASWriteNs < int64(20*time.Millisecond) {
 		t.Fatalf("one cut with measured HEAD time: stats=%+v log=%s", r.Stats, line)
+	}
+	if cutLogMilliseconds(t, line, "head_write_ms") < 20 {
+		t.Fatalf("log omitted the delayed HEAD exchange: %s", line)
+	}
+	assertEveryHeadIsPrefixImage(t, remote, writes)
+}
+
+func cutLogMilliseconds(t *testing.T, line, field string) float64 {
+	t.Helper()
+	m := regexp.MustCompile(regexp.QuoteMeta(field) + `=([0-9.]+)`).FindStringSubmatch(line)
+	if len(m) != 2 {
+		t.Fatalf("missing numeric %s: %s", field, line)
+	}
+	v, err := strconv.ParseFloat(m[1], 64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return v
+}
+
+type cutLogFailedBegin struct {
+	*fakeChunkRemote
+	fault error
+}
+
+func (r cutLogFailedBegin) Begin(context.Context) (string, error) {
+	time.Sleep(20 * time.Millisecond)
+	return "", r.fault
+}
+
+func TestCutTimingFailedPhaseCanHaveIncompleteSpans(t *testing.T) {
+	old, flags := log.Writer(), log.Flags()
+	t.Cleanup(func() { _ = logging.Configure("info"); log.SetOutput(old); log.SetFlags(flags) })
+	s, remote, layer, writes := precopyLayer(t, 1024, 0)
+	fault := errors.New("begin unavailable")
+	layer.remote = cutLogFailedBegin{remote, fault}
+	writes.write(t, s, 1, 0x31)
+	var out bytes.Buffer
+	log.SetOutput(&out)
+	_ = logging.Configure("debug")
+	if _, err := layer.Cut(ctTimeout(t)); !errors.Is(err, fault) {
+		t.Fatalf("error=%v", err)
+	}
+	line := out.String()
+	if !strings.Contains(line, "begin unavailable") || !strings.Contains(line, "phase_scope=publication") || cutLogMilliseconds(t, line, "total_ms") < 20 || cutLogMilliseconds(t, line, "compare_prepare_ms") != 0 {
+		t.Fatalf("failed Begin duration was misrepresented: %s", line)
+	}
+}
+
+func TestCutTimingPendingRecoveryIsOnlyInTheAttemptTotal(t *testing.T) {
+	old, flags := log.Writer(), log.Flags()
+	t.Cleanup(func() { _ = logging.Configure("info"); log.SetOutput(old); log.SetFlags(flags) })
+	s, remote, layer, writes := precopyLayer(t, 1024, 0)
+	layer.remote = &fixedSpanRemote{remote, 20 * time.Millisecond}
+	writes.write(t, s, 1, 0x31)
+	remote.mu.Lock()
+	remote.casModes = []fakeCASMode{casUnknownNotApplied}
+	remote.mu.Unlock()
+	if _, err := layer.Cut(ctTimeout(t)); !errors.Is(err, errChunkCASOutcomeUnknown) {
+		t.Fatalf("first cut=%v", err)
+	}
+	before := remote.stats().cas
+	var out bytes.Buffer
+	log.SetOutput(&out)
+	_ = logging.Configure("debug")
+	r, err := layer.Cut(ctTimeout(t))
+	if err != nil || !r.Noop || remote.stats().cas != before+1 {
+		t.Fatalf("pending replay/no-op: %+v %v", r, err)
+	}
+	line := out.String()
+	if !strings.Contains(line, "phase_scope=publication") || cutLogMilliseconds(t, line, "head_write_ms") != 0 || cutLogMilliseconds(t, line, "total_ms") < 20 {
+		t.Fatalf("recovery HEAD exchange was not distinguished: %s", line)
 	}
 	assertEveryHeadIsPrefixImage(t, remote, writes)
 }

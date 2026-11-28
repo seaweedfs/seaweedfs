@@ -42,8 +42,20 @@ proposal preparation and session admission; `upload_ms` includes copy/upload;
 `commit_ms` includes the HEAD exchange, also shown as `head_write_ms`;
 `settle_ms` groups HEAD readback, local commit state and map persistence.
 These are existing diagnostic spans and can overlap: do not sum them.
-`total_ms` is the independently measured attempt duration. A zero span means
-that phase recorded no work; `noop` and `err` distinguish outcomes.
+`phase_scope=publication` means the phase spans describe the normal publication
+path. Recovery of an earlier unresolved publication can exchange HEAD before
+this path, then finish as a no-op: that recovery cost appears in `total_ms`,
+not necessarily in `commit_ms` or `head_write_ms`. `noop` does not mean the
+invocation made no remote call.
+
+Spans are completion-dependent and rounded to three decimal places in
+milliseconds: zero can mean
+unfinished or unmeasured work, or rounding, rather than no work. A failed
+session begin or upload can consume time without its completion span being
+recorded. `noop` and `err` distinguish outcomes. `total_ms` is the independent
+attempt measurement up to logging; synchronous log output and subsequent
+cleanup can extend caller latency beyond it. Logging releases the statistics
+mutex first but remains within the cut's capture lock and in-flight lifetime.
 
 ## Clock safety requirement
 
