@@ -50,7 +50,8 @@ above. To format and write, use the [write test](docs/standalone-deployment.md#w
 
 - **Close to local-disk speed for agent work.** In a pre-release run on the `walstore` engine (the local engine the
   released chunk path builds on), `npm ci`, `git clone` and untar ran within 0-4% of a local disk for the operation
-  itself, and 11-23% slower with the final file-system flush included. On the released path, `fsync` costs about
+  itself. With the final file-system flush included on both sides, they were 11-23% slower than the local disk, and
+  untar of 5,000 small files about 2.2 times slower. On the released path, `fsync` costs about
   1.3 times local ([measured results](#measured-results), [how each was measured](docs/workspace-measurements.md)).
 - **`fsync` is durable on the host that serves the volume.** Every guest `fsync` reaches the host's disk; no write
   cache is turned off to get the speed (a gate counts flushes against backend syncs, with an unsafe-cache control).
@@ -79,8 +80,8 @@ above. To format and write, use the [write test](docs/standalone-deployment.md#w
 
 Lab runs, median of 3; not SLOs. Workloads: Firecracker microVMs (4 vCPU, 4 GiB) on one bare-metal host over
 NVMe/TCP loopback, against a local file-backed disk. The first four rows come from a pre-release build on the
-`walstore` engine and time the operation itself; a final `syncfs` flush, recorded separately, adds 11-23% to the
-first three (see the measurements page). The two `fsync` rows come from a later run of the released path
+`walstore` engine and time the operation itself. With the final `syncfs` flush included on both sides (recorded
+separately), the first three are 11-23% slower than the local disk (see the measurements page). The two `fsync` rows come from a later run of the released path
 (`walstore-chunk`) on the same host, after the group-commit fix
 ([#173](https://github.com/seaweedfs/seaweed-block/pull/173)). The chart is drawn from
 [measured-results.csv](docs/assets/measured-results.csv) by `docs/assets/readme-chart.py`.
