@@ -12,9 +12,7 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
-	"github.com/seaweedfs/seaweedfs/weed/storage"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
-	"github.com/seaweedfs/seaweedfs/weed/storage/types"
 )
 
 type volumeCopyContextStream struct {
@@ -70,27 +68,17 @@ func TestVolumeHandlersRejectPathCollection(t *testing.T) {
 }
 
 type pathCollectionSource struct {
-	volumeCopyStatusServer
+	volume_server_pb.UnimplementedVolumeServerServer
 }
 
-func (s *pathCollectionSource) ReadVolumeFileStatus(ctx context.Context, req *volume_server_pb.ReadVolumeFileStatusRequest) (*volume_server_pb.ReadVolumeFileStatusResponse, error) {
-	resp, err := s.delegate.ReadVolumeFileStatus(ctx, req)
-	if resp != nil {
-		resp.Collection = "../outside"
-	}
-	return resp, err
+func (pathCollectionSource) ReadVolumeFileStatus(ctx context.Context, req *volume_server_pb.ReadVolumeFileStatusRequest) (*volume_server_pb.ReadVolumeFileStatusResponse, error) {
+	return &volume_server_pb.ReadVolumeFileStatusResponse{VolumeId: req.VolumeId, Collection: "../outside"}, nil
 }
 
 func TestVolumeCopyRejectsSourcePathCollection(t *testing.T) {
 	const vid = needle.VolumeId(43)
-	sourceStore := newVolumeCopyTestStore(t, t.TempDir())
-	if err := sourceStore.AddVolume(vid, "", storage.NeedleMapInMemory, "000", "", 0,
-		needle.GetCurrentVersion(), 0, types.HardDriveType, 0); err != nil {
-		t.Fatalf("add source volume: %v", err)
-	}
-	source := &pathCollectionSource{volumeCopyStatusServer{delegate: &VolumeServer{store: sourceStore}}}
 	port := serveGrpc(t, func(server *grpc.Server) {
-		volume_server_pb.RegisterVolumeServerServer(server, source)
+		volume_server_pb.RegisterVolumeServerServer(server, pathCollectionSource{})
 	})
 
 	targetDir := filepath.Join(t.TempDir(), "volumes")
