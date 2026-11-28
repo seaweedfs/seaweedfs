@@ -74,8 +74,15 @@ every acknowledged write is kept; no seal and no move are needed.
    To avoid the pause, stop the writer first. If the device does not come back by itself (I/O fails with `EIO`, or
    the controller is gone), connect it again with the same `nvme connect` command.
 
-Nothing the volume acknowledged is lost. If a volume does not serve again within its lease, follow
-[after a crash](volume-lifecycle.md#after-a-crash) for it before you go on.
+Nothing the volume acknowledged is lost. The answers of step 2 other than the expected one, and what to do:
+
+| Step | Answer | Do |
+|---|---|---|
+| cut | an error, `remote_unavailable`, or an unknown outcome | go on to the restart; the local WAL keeps every acknowledged write |
+| cut | the command is refused because the control endpoint is off | skip the cut |
+| restart | the unit fails to start (`systemctl status` shows it failed) | check the binary (`blockvolume --version`) and the unit's log, then start it again |
+| check | `"Healthy":false` or `"AuthorityRole"` not `primary`, with `NotReadyReason=lease_not_held` | wait: it is waiting for its re-grant ([after a crash](volume-lifecycle.md#after-a-crash), up to 65 s with the default flags); check again |
+| check | still not serving after that wait | stop here; follow [a volume waiting for blockmaster](operator-guide.md#a-volume-waiting-for-blockmaster) (its `MasterWait` reason names the cause) before you go on |
 
 You can instead combine the upgrade with a move: seal the volume and hand it over
 ([planned hand-over](volume-lifecycle.md#planned-hand-over)), and start it on the target host with the v1.0.1 binary.
