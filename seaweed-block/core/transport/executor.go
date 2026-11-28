@@ -577,11 +577,7 @@ func (e *BlockExecutor) Barrier(replicaID string, lineage RecoveryLineage, front
 	// emitConn. Its timer can write outside the peer worker, so the request
 	// uses the existing frame writer shared with emit/recovery. The peer
 	// queue remains the owner of the request/response exchange.
-	e.WalShipperFor(replicaID)
-	writeMu := e.WalShipperWriteMu(replicaID)
-	writeMu.Lock()
-	sendErr := sendBarrierReq(conn, lineage, recoveryConnTimeout)
-	writeMu.Unlock()
+	sendErr := e.sendSessionBarrier(replicaID, conn, lineage)
 	if err := sendErr; err != nil {
 		e.detachConn(session, conn)
 		_ = conn.Close()
@@ -611,6 +607,23 @@ func (e *BlockExecutor) Barrier(replicaID string, lineage RecoveryLineage, front
 		StoreID:          resp.StoreID,
 		Success:          true,
 	}, nil
+}
+
+// sendSessionBarrier shares the existing emitter's frame writer without
+// constructing/activating a sender just to attest a store. Before any emitter
+// exists, its registry lock excludes creation until the request frame is sent.
+// Lock order is registry -> frame writer, never the reverse.
+func (e *BlockExecutor) sendSessionBarrier(replicaID string, conn net.Conn, lineage RecoveryLineage) error {
+	e.walShipperMu.Lock()
+	entry := e.walShippers[replicaID]
+	if entry == nil {
+		defer e.walShipperMu.Unlock()
+		return sendBarrierReq(conn, lineage, recoveryConnTimeout)
+	}
+	entry.writeMu.Lock()
+	e.walShipperMu.Unlock()
+	defer entry.writeMu.Unlock()
+	return sendBarrierReq(conn, lineage, recoveryConnTimeout)
 }
 
 func (e *BlockExecutor) fireFenceComplete(result adapter.FenceResult) {
