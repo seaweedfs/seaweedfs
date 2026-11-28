@@ -741,6 +741,7 @@ func (l *chunkLayerImpl) captureLocked(ctx context.Context, detach bool) (res ch
 		st.MapPersistNs += time.Since(start).Nanoseconds()
 	}
 	readCapturedHead := func() (chunkHead, error) {
+		l.cutPhase("settle")
 		start := time.Now()
 		head, err := readChunkHead(ctx, l.remote)
 		st.HeadReadbackNs += time.Since(start).Nanoseconds()
