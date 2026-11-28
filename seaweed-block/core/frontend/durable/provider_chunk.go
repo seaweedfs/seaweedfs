@@ -608,13 +608,36 @@ func (r *closeBoundRemote) bind(ctx context.Context) (context.Context, func()) {
 	}
 }
 
+// pacedPutter is a remote that paces only the bytes it sends.
+type pacedPutter interface {
+	PutPaced(ctx context.Context, key string, data []byte, beforeSend func(context.Context, int) error) error
+}
+
+// Put paces the upload through the host limiter: on a remote that knows
+// whether it sends the bytes, only a send is paced; otherwise every put is.
 func (r *closeBoundRemote) Put(ctx context.Context, key string, data []byte) error {
 	c, end := r.bind(ctx)
 	defer end()
-	if r.waitUpload != nil {
-		if err := r.waitUpload(c, len(data)); err != nil {
-			return fmt.Errorf("hostlimit: upload pacing before put %s: %w", key, err)
+	if r.waitUpload == nil {
+		return r.ChunkRemote.Put(c, key, data)
+	}
+	var refused error
+	wait := func(ctx context.Context, n int) error {
+		if err := r.waitUpload(ctx, n); err != nil {
+			refused = fmt.Errorf("hostlimit: upload pacing before put %s: %w", key, err)
+			return refused
 		}
+		return nil
+	}
+	if p, ok := r.ChunkRemote.(pacedPutter); ok {
+		err := p.PutPaced(c, key, data, wait)
+		if refused != nil {
+			return refused
+		}
+		return err
+	}
+	if err := wait(c, len(data)); err != nil {
+		return err
 	}
 	return r.ChunkRemote.Put(c, key, data)
 }

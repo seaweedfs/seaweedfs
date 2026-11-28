@@ -208,6 +208,12 @@ func (l *LayoutRemote) rollBackLocked(ctx context.Context) (layout.Head, error) 
 // Put stores the chunk under its content name in this cut's session; it
 // returns only once the object entry exists.
 func (l *LayoutRemote) Put(ctx context.Context, key string, data []byte) error {
+	return l.PutPaced(ctx, key, data, nil)
+}
+
+// PutPaced is Put that calls beforeSend with the chunk's size only when the
+// bytes are sent (the object is absent), not for a chunk already stored.
+func (l *LayoutRemote) PutPaced(ctx context.Context, key string, data []byte, beforeSend func(context.Context, int) error) error {
 	ref, err := ParseLayoutKey(key)
 	if err != nil {
 		return err
@@ -221,7 +227,7 @@ func (l *LayoutRemote) Put(ctx context.Context, key string, data []byte) error {
 	if err := l.openSessionLocked(ctx); err != nil {
 		return err
 	}
-	return layoutRemoteErr(layout.EnsureObject(ctx, l.st, ref.Chunk.Path(), data, l.session))
+	return layoutRemoteErr(layout.EnsureObjectPaced(ctx, l.st, ref.Chunk.Path(), data, l.session, beforeSend))
 }
 
 // Get reads a chunk by its key through the volume's reader: the owner's
