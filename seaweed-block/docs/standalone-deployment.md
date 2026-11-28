@@ -802,6 +802,13 @@ A restore makes a new volume from a snapshot. The new volume reads every chunk i
 A holder's cleaning removes unreferenced roots first, then segments, then chunk
 objects. Current and every snapshot root remain reachable; a restore dependent
 prevents its source snapshot from being deleted, including by retention.
+The holder's maintenance loop probes HEAD every 30 seconds and asks for an early
+pass when a previously observed snapshot name disappears, including after a
+master-resolved snapshot delete. There is no notification channel or lease-loop
+work. This adds one HEAD read per volume per 30 seconds (about 7 reads/s for 200
+volumes), plus a baseline read when maintenance starts. A failed or absent HEAD
+read never means the snapshot set is empty. Space returns over several bounded
+passes as the cleaning cursor advances; a probe does not bypass an active cut.
 Each object is marked conditionally on its planned tag and deleted conditionally
 on that mark. An object reused by a successor defeats those late writes.
 

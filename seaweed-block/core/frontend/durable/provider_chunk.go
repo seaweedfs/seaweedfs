@@ -1042,6 +1042,30 @@ func (p *DurableProvider) maintenanceCurrent(volumeID string, h *volHandle, laye
 // (a cut session open: the cleaning never runs during one) is tried again.
 var maintenanceKickRetry = 30 * time.Second // a var only so tests can shorten it
 
+// maintenanceSnapshotProbeInterval costs one HEAD read per attached volume per
+// 30 seconds (about 7 reads/s at 200 volumes). This is a scheduling hint only;
+// the existing cleaning session still requires an idle, matching HEAD.
+const maintenanceSnapshotProbeInterval = 30 * time.Second
+
+func (p *DurableProvider) maintenanceSnapshots(ctx context.Context, volumeID string) (map[string]struct{}, error) {
+	st, err := p.cfg.ChunkLayoutHeadFor(volumeID)
+	if err != nil {
+		return nil, err
+	}
+	h, found, err := st.ReadHead(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if !found {
+		return nil, layout.ErrHeadAbsent
+	}
+	names := make(map[string]struct{}, len(h.Snapshots))
+	for name := range h.Snapshots {
+		names[name] = struct{}{}
+	}
+	return names, nil
+}
+
 // KickMaintenance asks the volume's maintenance loop for one pass now, as
 // after a snapshot delete. It reports whether a running loop was there to
 // ask (a stopped or ended loop is not); kicks coalesce, and the pass is the
@@ -1085,12 +1109,71 @@ func (p *DurableProvider) chunkMaintenanceLoop(ctx context.Context, volumeID str
 	}
 	timer := time.NewTimer(time.Until(due))
 	defer timer.Stop()
+	var probe <-chan time.Time
+	var seen, observed map[string]struct{}
+	readSnapshots := func() {
+		if ctx.Err() != nil || layer.Fenced() || !current() {
+			return
+		}
+		timeout := p.cfg.ChunkMaintenanceTimeout
+		if timeout <= 0 {
+			timeout = time.Minute
+		}
+		_ = boundedPass(ctx, layer, current, timeout, func(readCtx context.Context) error {
+			names, err := p.maintenanceSnapshots(readCtx, volumeID)
+			if err == nil {
+				observed = names
+			}
+			return err
+		})
+	}
+	if p.cfg.ChunkLayoutHeadFor != nil {
+		tick := time.NewTicker(maintenanceSnapshotProbeInterval)
+		defer tick.Stop()
+		probe = tick.C
+		readSnapshots() // establish a baseline without asking for a pass
+		seen = observed
+	}
 	kicked := false
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-timer.C:
+		case <-probe:
+			if ctx.Err() != nil || layer.Fenced() || !current() {
+				return
+			}
+			observed = nil
+			readSnapshots()
+			if observed == nil {
+				continue
+			} // unknown is never an empty set
+			missing := false
+			for name := range seen {
+				if _, ok := observed[name]; !ok {
+					missing = true
+					break
+				}
+			}
+			if seen == nil {
+				seen = make(map[string]struct{})
+			}
+			// Remember additions too: deleting one before the next ordinary pass
+			// must still be noticed. Keep missing names pending until a pass ends.
+			for name := range observed {
+				seen[name] = struct{}{}
+			}
+			if !missing {
+				continue
+			}
+			kicked = true
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
 		case <-kick:
 			kicked = true
 			if !timer.Stop() {
@@ -1130,6 +1213,9 @@ func (p *DurableProvider) chunkMaintenanceLoop(ctx context.Context, volumeID str
 		err := boundedPass(ctx, layer, current, timeout, func(passCtx context.Context) error {
 			return p.cfg.ChunkMaintenance(passCtx, volumeID)
 		})
+		if err == nil && observed != nil {
+			seen = observed
+		}
 		if err != nil && ctx.Err() == nil {
 			log.Printf("durable: maintenance volume=%s: %v", volumeID, err)
 		}

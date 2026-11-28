@@ -13,7 +13,8 @@ import (
 
 type maintenanceStubLayer struct{ storage.ChunkLayer }
 
-func (maintenanceStubLayer) Fenced() bool { return false }
+func (maintenanceStubLayer) Fenced() bool                   { return false }
+func (maintenanceStubLayer) Stats() storage.ChunkLayerStats { return storage.ChunkLayerStats{} }
 func TestMaintenanceRejectsForeignLineageBeforeAdmission(t *testing.T) {
 	for _, field := range []string{"epoch", "replica", "endpoint", "handle", "layer"} {
 		t.Run(field, func(t *testing.T) {
