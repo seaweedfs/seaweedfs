@@ -39,26 +39,34 @@ Services: [standalone deployment](docs/standalone-deployment.md). Operator guide
 
 ## Try it
 
-**From 1.0.1 (main), not in v1.0.0:** one command starts a single-host trial on loopback, with SeaweedFS's
-`weed mini` as the chunk store. Build `sw-block`, `blockmaster` and `blockvolume` from `main` (the v1.0.0 binaries
-above do not have it), and have SeaweedFS's `weed` on `PATH` or pass `--weed`:
-
-```bash
-sw-block mini --dir ./swb-mini --weed /path/to/weed
-```
-
-It starts `weed mini`, `blockmaster` and one `blockvolume` (volume `v1`, 256 MiB, `walstore-chunk`, so snapshots and
-restore work at once), and prints every command it runs. It never runs `sudo`: it prints the `nvme connect` command
-that attaches `v1`, and the status, check and snapshot commands. Before you stop it with Ctrl-C, unmount `v1` and run
-the `sudo nvme disconnect` it printed. Without a `weed` binary it starts the local engine only, with no snapshots
-and a banner saying so. More in [standalone deployment](docs/standalone-deployment.md#quick-start-sw-block-mini).
-
-**With v1.0.0:** The [first volume check](docs/standalone-deployment.md#first-volume-read-only-check)
+The [first volume check](docs/standalone-deployment.md#first-volume-read-only-check)
 starts `blockmaster` and one `blockvolume`, attaches a 256 MiB volume over
 NVMe/TCP on loopback, shows the device and its status, and stops. It does
 not format or write the attached device; it only creates local backing files
 and logs. It needs Linux, bash, `nvme-cli`, `sudo` and the binaries
 above. To format and write, use the [write test](docs/standalone-deployment.md#write-test-scratch-host-only) (scratch host only).
+
+### On main, coming in v1.0.1: `sw-block mini`
+
+`main` is unreleased: use it for a trial on a scratch host, not for data you keep. One command starts a single-host
+trial on loopback, with SeaweedFS's `weed mini` as the chunk store (run against SeaweedFS 4.53). Build all three
+binaries from `main` and run the one you built, so that `mini` finds its matching `blockmaster` and `blockvolume`
+next to it:
+
+```bash
+git clone https://github.com/seaweedfs/seaweed-block && cd seaweed-block
+for b in blockmaster blockvolume sw-block; do go build -o $b ./cmd/$b; done
+./sw-block mini --dir ./swb-mini --weed /path/to/weed
+```
+
+It starts `weed mini`, `blockmaster` and one `blockvolume` (volume `v1`, 256 MiB, `walstore-chunk` with its chunk
+control endpoint), so `v1` can take snapshots at once. A restore into a new volume needs the further steps of
+[restoring a snapshot](docs/standalone-deployment.md#restoring-a-snapshot-into-a-new-volume): `mini` starts only `v1`.
+It prints every command it runs and never runs `sudo`: it prints the `nvme connect` command that attaches `v1`, and
+the status, check and snapshot commands. Before you stop it with Ctrl-C, unmount `v1` and run the
+`sudo nvme disconnect` it printed. If no `weed` is found on `PATH` and `--weed` is not given, it starts the local
+engine only, with no snapshots and a banner saying so; a `--weed` path that does not exist is refused. More in
+[standalone deployment](docs/standalone-deployment.md#quick-start-sw-block-mini).
 
 ## Why Seaweed Block
 
