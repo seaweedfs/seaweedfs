@@ -70,10 +70,12 @@ func DialSWFS(cfg SWFSConfig) (*SWFS, error) {
 	}, nil
 }
 
-// blobIdleConnsPerHost is how many idle connections the blob client keeps
-// per volume server: at least as many as it runs requests at once (uploads,
-// hydration fetches and deletes, each at most 64), so a finished request's
-// connection is reused instead of closed and replaced by a new one.
+// blobIdleConnsPerHost is the blob client's retention budget: how many idle
+// connections it keeps per volume server for reuse. It is not a limit on
+// requests in flight. Each worker pool (uploads, hydration fetches, deletes)
+// runs at most 64 at once, but the pools can overlap, so above 64 in flight
+// to one server a finished request's connection may still be closed; up to
+// 64 it is kept and reused instead of replaced by a new one.
 const blobIdleConnsPerHost = 64
 
 // newBlobHTTPClient is the needle client's own transport. Go's shared
@@ -87,8 +89,12 @@ func newBlobHTTPClient(timeout time.Duration) *http.Client {
 	return &http.Client{Timeout: timeout, Transport: tr}
 }
 
-// Close releases the gRPC connection.
+// Close releases the gRPC connection and the blob client's idle
+// connections (the client owns its transport).
 func (c *SWFS) Close() error {
+	if c.http != nil {
+		c.http.CloseIdleConnections()
+	}
 	if c.conn == nil {
 		return nil
 	}
@@ -323,6 +329,9 @@ func (c *SWFS) getFrom(ctx context.Context, host, fid string) ([]byte, error) {
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
+		// Drain before close so the connection is reused: a 404 is an
+		// ordinary answer while a restore target hydrates.
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
 		return nil, &blobStatusError{code: resp.StatusCode, host: host}
 	}
 	return io.ReadAll(resp.Body)
