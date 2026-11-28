@@ -6032,6 +6032,8 @@ mod copy_source {
                 .await
                 .map_err(|e| Status::internal(format!("read volume file status failed, {}", e)))?
                 .into_inner();
+            super::check_volume_collection(&vol_info.collection)
+                .map_err(|e| Status::internal(format!("source volume {}: {}", volume_id, e)))?;
             Ok(Self(vol_info))
         }
     }
@@ -13497,6 +13499,35 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn test_volume_copy_rejects_a_source_collection_that_leaves_the_volume_dir() {
+        let (source_service, _source_tmp) = make_local_service_with_volume("a\\b", None);
+        let (port, _shutdown) = serve_source(source_service).await;
+        let (dest_service, _dest_tmp) = make_local_service_with_volume("", None);
+        dest_service
+            .state
+            .store
+            .write()
+            .unwrap()
+            .delete_volume(VolumeId(1), false, false, false)
+            .unwrap();
+
+        let err = dest_service
+            .volume_copy(Request::new(volume_server_pb::VolumeCopyRequest {
+                volume_id: 1,
+                source_data_node: format!("127.0.0.1:1.{}", port),
+                ..Default::default()
+            }))
+            .await
+            .err()
+            .expect("copy from a source reporting a path collection succeeded");
+        assert!(
+            err.message().contains("invalid collection"),
+            "{}",
+            err.message()
+        );
     }
 
     /// The staged adoption renames .copying files into place and mounts, so
