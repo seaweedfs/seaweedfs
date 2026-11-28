@@ -60,8 +60,11 @@ for b in blockmaster blockvolume sw-block; do go build -o $b ./cmd/$b; done
 ```
 
 It starts `weed mini`, `blockmaster` and one `blockvolume` (volume `v1`, 256 MiB, `walstore-chunk` with its chunk
-control endpoint), so `v1` can take snapshots at once. A restore into a new volume needs the further steps of
-[restoring a snapshot](docs/standalone-deployment.md#restoring-a-snapshot-into-a-new-volume): `mini` starts only `v1`.
+control endpoint). Snapshots of `v1` work at once. A restore into a new volume is not possible inside a `mini` trial
+yet: `mini`'s blockmaster is its own child and `mini` stops everything when a child exits, its blockmaster has a
+one-volume cluster spec and no product loop, and the online create command is not on `main` yet. It comes with
+`volume restore`; to restore today, use the standalone setup
+([restoring a snapshot](docs/standalone-deployment.md#restoring-a-snapshot-into-a-new-volume)).
 It prints every command it runs and never runs `sudo`: it prints the `nvme connect` command that attaches `v1`, and
 the status, check and snapshot commands. Before you stop it with Ctrl-C, unmount `v1` and run the
 `sudo nvme disconnect` it printed. If no `weed` is found on `PATH` and `--weed` is not given, it starts the local
