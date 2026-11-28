@@ -39,18 +39,26 @@ type miniPorts struct {
 	Master                        int // blockmaster
 	Data, Ctrl, Status            int // blockvolume
 	NVMe                          int
-	WeedMaster, WeedFiler, WeedFG int // weed mini: master HTTP, filer HTTP, filer gRPC
-	WeedVolume                    int // weed mini: volume server HTTP
+	// weed mini's listeners (HTTP and gRPC of master, volume and filer),
+	// all set explicitly: its S3, WebDAV and admin UI are turned off.
+	WeedMaster, WeedMasterG, WeedVolume, WeedVolumeG, WeedFiler, WeedFG int
 }
 
 // shifted moves every port by n (--port-shift), for a host where a default
 // port is taken or to run a second mini beside the first.
 func (p miniPorts) shifted(n int) miniPorts {
 	return miniPorts{Master: p.Master + n, Data: p.Data + n, Ctrl: p.Ctrl + n, Status: p.Status + n, NVMe: p.NVMe + n,
-		WeedMaster: p.WeedMaster + n, WeedFiler: p.WeedFiler + n, WeedFG: p.WeedFG + n, WeedVolume: p.WeedVolume + n}
+		WeedMaster: p.WeedMaster + n, WeedMasterG: p.WeedMasterG + n, WeedVolume: p.WeedVolume + n, WeedVolumeG: p.WeedVolumeG + n,
+		WeedFiler: p.WeedFiler + n, WeedFG: p.WeedFG + n}
 }
 
-var defaultMiniPorts = miniPorts{Master: 9180, Data: 9201, Ctrl: 9202, Status: 9203, NVMe: 4420, WeedMaster: 9333, WeedFiler: 8888, WeedFG: 18888, WeedVolume: 8080}
+// weed are weed mini's ports, as mini sets and checks them.
+func (p miniPorts) weed() []int {
+	return []int{p.WeedMaster, p.WeedMasterG, p.WeedVolume, p.WeedVolumeG, p.WeedFiler, p.WeedFG}
+}
+
+var defaultMiniPorts = miniPorts{Master: 9180, Data: 9201, Ctrl: 9202, Status: 9203, NVMe: 4420,
+	WeedMaster: 9333, WeedMasterG: 19333, WeedVolume: 9340, WeedVolumeG: 19340, WeedFiler: 8888, WeedFG: 18888}
 
 // miniStartWait bounds each child's readiness, and miniResolveWait the
 // layout id lookup; miniStopWait bounds a child's exit after SIGTERM.
@@ -77,11 +85,16 @@ const (
 
 func loopback(port int) string { return net.JoinHostPort("127.0.0.1", strconv.Itoa(port)) }
 
-// miniWeedArgs is weed mini on loopback, its data under the run's dir.
+// miniWeedArgs is weed mini bound to loopback only (-ip.bind; -ip alone is
+// just the advertised address), its data under the run's dir, every
+// listener's port explicit, and its S3, WebDAV and admin UI off.
 func miniWeedArgs(c miniConfig) []string {
-	return []string{"mini", "-dir=" + filepath.Join(c.Dir, "weed"), "-ip=127.0.0.1",
-		"-master.port=" + strconv.Itoa(c.Ports.WeedMaster), "-filer.port=" + strconv.Itoa(c.Ports.WeedFiler),
-		"-filer.port.grpc=" + strconv.Itoa(c.Ports.WeedFG), "-volume.port=" + strconv.Itoa(c.Ports.WeedVolume)}
+	port := func(f string, p int) string { return "-" + f + "=" + strconv.Itoa(p) }
+	return []string{"mini", "-dir=" + filepath.Join(c.Dir, "weed"), "-ip=127.0.0.1", "-ip.bind=127.0.0.1",
+		port("master.port", c.Ports.WeedMaster), port("master.port.grpc", c.Ports.WeedMasterG),
+		port("volume.port", c.Ports.WeedVolume), port("volume.port.grpc", c.Ports.WeedVolumeG),
+		port("filer.port", c.Ports.WeedFiler), port("filer.port.grpc", c.Ports.WeedFG),
+		"-s3=false", "-webdav=false", "-admin.ui=false"}
 }
 
 // miniMasterArgs is blockmaster as the standalone page runs it: with a chunk
@@ -139,7 +152,7 @@ func parseSize(s string) (uint64, error) {
 	for _, u := range units {
 		if strings.HasSuffix(s, u.suffix) {
 			n, err := strconv.ParseUint(strings.TrimSuffix(s, u.suffix), 10, 64)
-			if err != nil || n == 0 {
+			if err != nil || n == 0 || n > ^uint64(0)/u.mult {
 				return 0, fmt.Errorf("invalid --size %q", s)
 			}
 			b := n * u.mult
@@ -202,8 +215,8 @@ func (r *miniRun) start(name, bin string, args []string) (*miniChild, error) {
 func (r *miniRun) ready(ctx context.Context, c *miniChild, ports ...int) error {
 	deadline := time.Now().Add(miniStartWait)
 	for {
-		if c.exited() {
-			return fmt.Errorf("%s exited during startup: %v (see %s.log)", c.name, c.err, c.name)
+		if d := r.dead(); d != nil {
+			return fmt.Errorf("%s exited during startup: %v (see %s.log)", d.name, d.err, d.name)
 		}
 		up := true
 		for _, p := range ports {
@@ -226,6 +239,16 @@ func (r *miniRun) ready(ctx context.Context, c *miniChild, ports ...int) error {
 		case <-time.After(250 * time.Millisecond):
 		}
 	}
+}
+
+// dead is the first child that has exited, if any.
+func (r *miniRun) dead() *miniChild {
+	for _, c := range r.children {
+		if c.exited() {
+			return c
+		}
+	}
+	return nil
 }
 
 // stop ends every child still running, the last started first: SIGTERM,
@@ -329,14 +352,9 @@ func mini(ctx context.Context, cfg miniConfig, stdout, stderr io.Writer) (int, e
 	if !chunk {
 		fmt.Fprint(stdout, miniBanner())
 	}
-	if _, err := os.Stat(cfg.Dir); err == nil && !cfg.Reuse {
-		return ops.VolumeStatusExitInvalid, fmt.Errorf("%s exists: refusing to start over it (pass --reuse to start again on it, or another --dir)", cfg.Dir)
-	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return 1, err
-	}
 	ports := []int{cfg.Ports.Master, cfg.Ports.Data, cfg.Ports.Ctrl, cfg.Ports.Status, cfg.Ports.NVMe}
 	if chunk {
-		ports = append(ports, cfg.Ports.WeedMaster, cfg.Ports.WeedFiler, cfg.Ports.WeedFG, cfg.Ports.WeedVolume)
+		ports = append(ports, cfg.Ports.weed()...)
 	}
 	for _, p := range ports {
 		l, err := net.Listen("tcp", loopback(p))
@@ -345,7 +363,30 @@ func mini(ctx context.Context, cfg miniConfig, stdout, stderr io.Writer) (int, e
 		}
 		l.Close()
 	}
-	for _, d := range []string{cfg.Dir, filepath.Join(cfg.Dir, "master"), filepath.Join(cfg.Dir, "vol")} {
+	// The dir is claimed before anything is written: a fresh one by one
+	// exclusive mkdir, a reused one must exist; then a lock held for the run
+	// refuses a second mini on it.
+	if cfg.Reuse {
+		if st, err := os.Stat(cfg.Dir); err != nil || !st.IsDir() {
+			return ops.VolumeStatusExitInvalid, fmt.Errorf("--reuse: %s is not an existing directory", cfg.Dir)
+		}
+	} else {
+		if err := os.MkdirAll(filepath.Dir(filepath.Clean(cfg.Dir)), 0o755); err != nil {
+			return 1, err
+		}
+		if err := os.Mkdir(cfg.Dir, 0o755); err != nil {
+			if errors.Is(err, os.ErrExist) {
+				return ops.VolumeStatusExitInvalid, fmt.Errorf("%s exists: refusing to start over it (pass --reuse to start again on it, or another --dir)", cfg.Dir)
+			}
+			return 1, err
+		}
+	}
+	unlock, err := miniLock(cfg.Dir)
+	if err != nil {
+		return ops.VolumeStatusExitInvalid, err
+	}
+	defer unlock()
+	for _, d := range []string{filepath.Join(cfg.Dir, "master"), filepath.Join(cfg.Dir, "vol")} {
 		if err := os.MkdirAll(d, 0o755); err != nil {
 			return 1, err
 		}
@@ -364,7 +405,7 @@ func mini(ctx context.Context, cfg miniConfig, stdout, stderr io.Writer) (int, e
 		if err != nil {
 			return fail(err)
 		}
-		if err := r.ready(ctx, c, cfg.Ports.WeedMaster, cfg.Ports.WeedFiler, cfg.Ports.WeedFG); err != nil {
+		if err := r.ready(ctx, c, cfg.Ports.weed()...); err != nil {
 			return fail(err)
 		}
 		if err := os.WriteFile(filepath.Join(cfg.Dir, "cluster-spec.yaml"), []byte(miniClusterSpec(cfg)), 0o644); err != nil {
@@ -392,10 +433,16 @@ func mini(ctx context.Context, cfg miniConfig, stdout, stderr io.Writer) (int, e
 				layoutID = id.String()
 				break
 			}
-			if ctx.Err() != nil || time.Now().After(deadline) || mc.exited() {
+			if d := r.dead(); d != nil {
+				return fail(fmt.Errorf("%s exited while resolving %s's layout id: %v", d.name, miniVolume, d.err))
+			}
+			if ctx.Err() != nil || time.Now().After(deadline) {
 				return fail(fmt.Errorf("resolve %s's layout id: %v", miniVolume, err))
 			}
-			time.Sleep(time.Second)
+			select {
+			case <-ctx.Done():
+			case <-time.After(time.Second):
+			}
 		}
 	}
 	vc, err := r.start("blockvolume", volume, miniVolumeArgs(cfg, chunk, layoutID))

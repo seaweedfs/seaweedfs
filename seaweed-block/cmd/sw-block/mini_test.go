@@ -32,13 +32,20 @@ func TestMain(m *testing.M) {
 func fakeMiniChild(mode string) int {
 	name := filepath.Base(os.Args[0])
 	var ls []net.Listener
+	listen := func(addr string) bool {
+		l, err := net.Listen("tcp", addr)
+		if err != nil {
+			return false
+		}
+		ls = append(ls, l)
+		return true
+	}
 	for i, a := range os.Args {
-		if (a == "--listen" || a == "--status-addr" || a == "--nvme-listen") && i+1 < len(os.Args) {
-			l, err := net.Listen("tcp", os.Args[i+1])
-			if err != nil {
-				return 3
-			}
-			ls = append(ls, l)
+		if (a == "--listen" || a == "--status-addr" || a == "--nvme-listen") && i+1 < len(os.Args) && !listen(os.Args[i+1]) {
+			return 3
+		}
+		if k, v, ok := strings.Cut(a, "="); ok && strings.HasPrefix(k, "-") && strings.Contains(k, ".port") && !listen("127.0.0.1:"+v) {
+			return 3
 		}
 	}
 	defer func() {
@@ -167,7 +174,7 @@ func TestMiniSize(t *testing.T) {
 			t.Errorf("parseSize(%q) = %d %v, want %d", in, got, err, want)
 		}
 	}
-	for _, in := range []string{"", "0", "-1MiB", "100", "1.5GiB", "abc"} {
+	for _, in := range []string{"", "0", "-1MiB", "100", "1.5GiB", "abc", "17179869184GiB", "17179869185GiB", "18446744073709551615K"} {
 		if _, err := parseSize(in); err == nil {
 			t.Errorf("parseSize(%q) accepted", in)
 		}
@@ -187,7 +194,7 @@ func fakeBin(t *testing.T) string {
 		t.Fatal(err)
 	}
 	dir := t.TempDir()
-	for _, n := range []string{"blockmaster", "blockvolume"} {
+	for _, n := range []string{"blockmaster", "blockvolume", "weed"} {
 		if err := os.WriteFile(filepath.Join(dir, n), raw, 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -199,7 +206,7 @@ func freePorts(t *testing.T) miniPorts {
 	t.Helper()
 	var ps []int
 	var ls []net.Listener
-	for i := 0; i < 9; i++ {
+	for i := 0; i < 11; i++ {
 		l, err := net.Listen("tcp", "127.0.0.1:0")
 		if err != nil {
 			t.Fatal(err)
@@ -210,7 +217,8 @@ func freePorts(t *testing.T) miniPorts {
 	for _, l := range ls {
 		l.Close()
 	}
-	return miniPorts{Master: ps[0], Data: ps[1], Ctrl: ps[2], Status: ps[3], NVMe: ps[4], WeedMaster: ps[5], WeedFiler: ps[6], WeedFG: ps[7], WeedVolume: ps[8]}
+	return miniPorts{Master: ps[0], Data: ps[1], Ctrl: ps[2], Status: ps[3], NVMe: ps[4],
+		WeedMaster: ps[5], WeedMasterG: ps[6], WeedVolume: ps[7], WeedVolumeG: ps[8], WeedFiler: ps[9], WeedFG: ps[10]}
 }
 
 // The refusals happen before anything starts: an existing --dir without
@@ -302,10 +310,21 @@ func TestMiniInterruptStopsEveryChild(t *testing.T) {
 	t.Setenv("PATH", t.TempDir())
 	t.Setenv("SWB_MINI_FAKE_CHILD", "serve")
 	c := miniConfig{Dir: filepath.Join(t.TempDir(), "run"), Bin: fakeBin(t), NQN: "nqn.test:v1", SizeBytes: 1 << 20, Ports: freePorts(t)}
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	out := &syncBuf{}
 	done := make(chan int, 1)
 	go func() { code, _ := mini(ctx, c, out, io.Discard); done <- code }()
+	joined := false
+	t.Cleanup(func() { // registered before any assertion: a failure never leaks mini or its children
+		cancel()
+		if !joined {
+			select {
+			case <-done:
+			case <-time.After(30 * time.Second):
+				t.Error("mini did not stop at cleanup")
+			}
+		}
+	})
 	waitOutput(t, out, "sw-block mini: running")
 	for _, want := range []string{"+ " + filepath.Join(c.Bin, "blockmaster") + " ", "+ " + filepath.Join(c.Bin, "blockvolume") + " ", "sudo nvme connect -t tcp -a 127.0.0.1 -s " + strconv.Itoa(c.Ports.NVMe) + " -n nqn.test:v1", "sudo nvme disconnect -n nqn.test:v1",
 		"sw-block mini: no chunk store: snapshots unavailable", "trial setup: one host, loopback, no authentication"} {
@@ -316,6 +335,7 @@ func TestMiniInterruptStopsEveryChild(t *testing.T) {
 	cancel()
 	select {
 	case code := <-done:
+		joined = true
 		if code != 0 {
 			t.Fatalf("interrupted mini exited %d", code)
 		}
@@ -351,7 +371,9 @@ func TestMiniDeadChildStopsTheRest(t *testing.T) {
 	t.Setenv("SWB_MINI_FAKE_CHILD", "die-blockvolume")
 	c := miniConfig{Dir: filepath.Join(t.TempDir(), "run"), Bin: fakeBin(t), NQN: "n", SizeBytes: 1 << 20, Ports: freePorts(t)}
 	out := &syncBuf{}
-	code, err := mini(context.Background(), c, out, io.Discard)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	code, err := mini(ctx, c, out, io.Discard)
 	if code == 0 || err == nil || !strings.Contains(err.Error(), "blockvolume") {
 		t.Fatalf("a dead blockvolume: code %d err %v; want a non-zero exit naming it", code, err)
 	}
@@ -399,5 +421,152 @@ func TestMiniPrintedCommandsParse(t *testing.T) {
 	}
 	if miniCommands(c, false) != nil {
 		t.Fatal("without weed mini prints sw-block commands that need a chunk store")
+	}
+}
+
+// wantChunkCommands is the supported configuration's three commands, pinned
+// value for value; only the run's dir, the minted layout id and the ports
+// (here the defaults) vary between runs.
+func wantChunkCommands(dir, id string) map[string][]string {
+	return map[string][]string{
+		"weed": {"mini", "-dir=" + filepath.Join(dir, "weed"), "-ip=127.0.0.1", "-ip.bind=127.0.0.1",
+			"-master.port=9333", "-master.port.grpc=19333", "-volume.port=9340", "-volume.port.grpc=19340",
+			"-filer.port=8888", "-filer.port.grpc=18888", "-s3=false", "-webdav=false", "-admin.ui=false"},
+		"blockmaster": {"--authority-store", filepath.Join(dir, "master", "authority"), "--lifecycle-store", filepath.Join(dir, "master", "lifecycle"),
+			"--cluster-spec", filepath.Join(dir, "cluster-spec.yaml"), "--expected-slots-per-volume", "1", "--listen", "127.0.0.1:9180",
+			"--workspace-rpc", "--chunk-filer", "127.0.0.1:18888", "--chunk-path", "/swblock/chunks"},
+		"blockvolume": {"--master", "127.0.0.1:9180", "--server-id", "s1", "--volume-id", "v1", "--replica-id", "r1",
+			"--data-addr", "127.0.0.1:9201", "--ctrl-addr", "127.0.0.1:9202", "--status-addr", "127.0.0.1:9203",
+			"--durable-root", filepath.Join(dir, "vol"), "--durable-impl", "walstore-chunk", "--durable-blocks", "65536", "--durable-blocksize", "4096",
+			"--chunk-filer", "127.0.0.1:18888", "--chunk-path", "/swblock/chunks", "--chunk-control-endpoint", "--workspace-lease", "--layout-id", id,
+			"--nvme-listen", "127.0.0.1:4420", "--nvme-subsysnqn", "nqn.2026-05.io.seaweedfs:v1"},
+	}
+}
+
+func sameArgs(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// With weed, mini's weed, blockmaster and blockvolume commands are exactly
+// the pinned ones; controls: a changed value and a dropped required flag
+// are seen.
+func TestMiniChunkCommandsArePinned(t *testing.T) {
+	dir, id := "/tmp/m", "00112233445566778899aabbccddeeff"
+	cfg := miniConfig{Dir: dir, NQN: "nqn.2026-05.io.seaweedfs:v1", SizeBytes: 256 << 20, Ports: defaultMiniPorts}
+	got := map[string][]string{"weed": miniWeedArgs(cfg), "blockmaster": miniMasterArgs(cfg, true), "blockvolume": miniVolumeArgs(cfg, true, id)}
+	want := wantChunkCommands(dir, id)
+	for name, w := range want {
+		if !sameArgs(got[name], w) {
+			t.Errorf("%s with weed:\n got  %q\n want %q", name, got[name], w)
+		}
+	}
+	slots := append([]string{}, want["blockmaster"]...)
+	slots[7] = "2" // --expected-slots-per-volume
+	if sameArgs(slots, want["blockmaster"]) {
+		t.Fatal("control: a changed value compares equal")
+	}
+	dropped := append([]string{}, want["weed"][:3]...)
+	dropped = append(dropped, want["weed"][4:]...) // without -ip.bind
+	if sameArgs(dropped, want["weed"]) {
+		t.Fatal("control: a dropped flag compares equal")
+	}
+}
+
+// --port-shift moves every port, weed's included.
+func TestMiniPortShiftMovesEveryPort(t *testing.T) {
+	a, b := defaultMiniPorts, defaultMiniPorts.shifted(1000)
+	all := func(p miniPorts) []int { return append([]int{p.Master, p.Data, p.Ctrl, p.Status, p.NVMe}, p.weed()...) }
+	pa, pb := all(a), all(b)
+	for i := range pa {
+		if pb[i] != pa[i]+1000 {
+			t.Fatalf("port %d not shifted: %d -> %d", i, pa[i], pb[i])
+		}
+	}
+	if len(pa) != 11 {
+		t.Fatalf("%d ports; mini owns 11", len(pa))
+	}
+}
+
+// With weed, a busy port of weed's (here its master gRPC, one weed would
+// otherwise pick by itself) is refused before anything starts.
+func TestMiniRefusesABusyWeedPort(t *testing.T) {
+	bin := fakeBin(t)
+	c := miniConfig{Dir: filepath.Join(t.TempDir(), "run"), Bin: bin, Weed: filepath.Join(bin, "weed"), NQN: "n", SizeBytes: 1 << 20, Ports: freePorts(t)}
+	l, err := net.Listen("tcp", loopback(c.Ports.WeedMasterG))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	code, err := mini(context.Background(), c, io.Discard, io.Discard)
+	if code == 0 || err == nil || !strings.Contains(err.Error(), strconv.Itoa(c.Ports.WeedMasterG)) {
+		t.Fatalf("busy weed master gRPC port: code %d err %v", code, err)
+	}
+}
+
+// One mini per dir: a second start on a dir another mini holds is refused
+// before it writes, fresh or with --reuse; --reuse of a dir that does not
+// exist is refused too.
+func TestMiniDirIsOwnedByOneMini(t *testing.T) {
+	t.Setenv("PATH", t.TempDir())
+	bin := fakeBin(t)
+	dir := filepath.Join(t.TempDir(), "run")
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	unlock, err := miniLock(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unlock()
+	c := miniConfig{Dir: dir, Bin: bin, NQN: "n", SizeBytes: 1 << 20, Ports: freePorts(t), Reuse: true}
+	if code, err := mini(context.Background(), c, io.Discard, io.Discard); code == 0 || err == nil || !strings.Contains(err.Error(), "in use") {
+		t.Fatalf("--reuse of a held dir: code %d err %v; want a refusal", code, err)
+	}
+	if entries, _ := os.ReadDir(dir); len(entries) != 1 {
+		t.Fatalf("the refused start wrote into the held dir: %v", entries)
+	}
+	c.Reuse = false
+	if code, err := mini(context.Background(), c, io.Discard, io.Discard); code == 0 || err == nil || !strings.Contains(err.Error(), "--reuse") {
+		t.Fatalf("fresh start on a held dir: code %d err %v; want a refusal", code, err)
+	}
+	c.Dir, c.Reuse = filepath.Join(t.TempDir(), "absent"), true
+	if code, err := mini(context.Background(), c, io.Discard, io.Discard); code == 0 || err == nil || !strings.Contains(err.Error(), "not an existing directory") {
+		t.Fatalf("--reuse of an absent dir: code %d err %v", code, err)
+	}
+}
+
+// A weed that dies while mini waits for blockmaster's layout id stops the
+// rest at once, not at the resolve's 60 s bound.
+func TestMiniWeedDyingDuringStartupStopsTheRest(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("signals and listening children: Linux")
+	}
+	t.Setenv("SWB_MINI_FAKE_CHILD", "die-weed")
+	bin := fakeBin(t)
+	c := miniConfig{Dir: filepath.Join(t.TempDir(), "run"), Bin: bin, Weed: filepath.Join(bin, "weed"), NQN: "n", SizeBytes: 1 << 20, Ports: freePorts(t)}
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	out := &syncBuf{}
+	start := time.Now()
+	code, err := mini(ctx, c, out, io.Discard)
+	if code == 0 || err == nil || !strings.Contains(err.Error(), "weed") {
+		t.Fatalf("weed died during startup: code %d err %v; want a failure naming weed", code, err)
+	}
+	if took := time.Since(start); took > 20*time.Second {
+		t.Fatalf("the death was seen after %s; want at once", took)
+	}
+	for _, s := range stoppedRE.FindAllStringSubmatch(out.String(), -1) {
+		pid, _ := strconv.Atoi(s[2])
+		if processAlive(pid) {
+			t.Fatalf("%s (pid %d) still runs", s[1], pid)
+		}
 	}
 }
