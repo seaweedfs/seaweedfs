@@ -1,6 +1,7 @@
 package layout
 
 import (
+	"context"
 	"encoding/json"
 	"os"
 	"reflect"
@@ -30,14 +31,31 @@ func TestMachineReadableHeadCensusNamesExactlyTheTypedCauses(t *testing.T) {
 	if census.SchemaVersion != 1 {
 		t.Fatalf("schema=%d", census.SchemaVersion)
 	}
+	observable := map[string]bool{"volume_id": true, "epoch": true, "holder": true, "claim_id": true, "activity": true, "current": true, "position": true, "state": true, "snapshots": true, "snapshots[].Dependents": true}
+	for field := range census.FieldGroups {
+		if !observable[field] {
+			t.Fatalf("unobservable census field %s", field)
+		}
+	}
+	headFields := map[string]bool{"Gen": true, "VolumeID": true, "Epoch": true, "Holder": true, "ClaimID": true, "Activity": true, "Current": true, "Position": true, "Snapshots": true, "State": true}
+	typ := reflect.TypeOf(Head{})
+	for n := 0; n < typ.NumField(); n++ {
+		if !headFields[typ.Field(n).Name] {
+			t.Fatalf("HEAD field %s has no observable census category", typ.Field(n).Name)
+		}
+	}
 	seen := map[HeadWriteCause]bool{}
 	for _, row := range census.Rows {
 		if !row.Cause.Known() || seen[row.Cause] {
 			t.Fatalf("unknown/duplicate cause %q", row.Cause)
 		}
 		seen[row.Cause] = true
-		if row.Kind != "create" && row.Kind != "update" {
-			t.Fatalf("unknown kind %q", row.Kind)
+		expectedKind := "update"
+		if row.Cause == CauseCreate || row.Cause == CauseTombstone {
+			expectedKind = "create"
+		}
+		if row.Kind != expectedKind {
+			t.Fatalf("cause %s kind=%s want=%s", row.Cause, row.Kind, expectedKind)
 		}
 		if len(row.MayChange) == 0 {
 			t.Fatalf("cause %s has no field mask", row.Cause)
@@ -65,9 +83,10 @@ func TestMachineReadableHeadCensusNamesExactlyTheTypedCauses(t *testing.T) {
 func changedCensusGroups(before, after Head) []string {
 	var out []string
 	a, b := reflect.ValueOf(before), reflect.ValueOf(after)
+	jsonKeys := map[string]string{"VolumeID": "volume_id", "Epoch": "epoch", "Holder": "holder", "ClaimID": "claim_id", "Activity": "activity", "Current": "current", "Position": "position", "State": "state"}
 	for _, name := range []string{"VolumeID", "Epoch", "Holder", "ClaimID", "Activity", "Current", "Position", "State"} {
 		if !reflect.DeepEqual(a.FieldByName(name).Interface(), b.FieldByName(name).Interface()) {
-			out = append(out, name)
+			out = append(out, jsonKeys[name])
 		}
 	}
 	entriesChanged := len(before.Snapshots) != len(after.Snapshots)
@@ -88,10 +107,10 @@ func changedCensusGroups(before, after Head) []string {
 		}
 	}
 	if entriesChanged {
-		out = append(out, "SnapshotEntries")
+		out = append(out, "snapshots")
 	}
 	if depsChanged {
-		out = append(out, "SnapshotDependents")
+		out = append(out, "snapshots[].Dependents")
 	}
 	return out
 }
@@ -139,7 +158,7 @@ func TestMachineReadableHeadCensusCoversRealTransitionFieldSets(t *testing.T) {
 		{CauseCommit, snap, func(h Head) (Head, bool, error) {
 			return h.Commit(me, "s", newRoot, 6, "new", SnapshotMeta{}, StateDetached)
 		}},
-		{CauseSnapshotUnchanged, func() Head { h := snap(); h.Current = nil; h.Position = 0; return h }, func(h Head) (Head, bool, error) {
+		{CauseSnapshotUnchanged, func() Head { h := snap(); h.Current = nil; h.Snapshots = nil; h.Position = 0; return h }, func(h Head) (Head, bool, error) {
 			return h.Commit(me, "s", newRoot, 0, "first", SnapshotMeta{}, StateLive)
 		}},
 		{CauseStopAbort, snap, func(h Head) (Head, bool, error) { return h.Abort(me, "s") }},
@@ -163,9 +182,15 @@ func TestMachineReadableHeadCensusCoversRealTransitionFieldSets(t *testing.T) {
 	for _, row := range rows {
 		t.Run(string(row.cause), func(t *testing.T) {
 			before := row.before()
-			after, changed, err := row.step(before)
-			if err != nil || !changed {
-				t.Fatalf("transition did not write: %t %v", changed, err)
+			stored := before.clone()
+			store := &memHead{h: &stored}
+			_, err := runTransition(context.Background(), store, row.cause, row.step)
+			if err != nil || store.updates != 1 {
+				t.Fatalf("transition did not write exactly once: writes=%d err=%v", store.updates, err)
+			}
+			after := *store.h
+			if after.Gen != before.Gen+1 {
+				t.Fatalf("generation did not advance: %d -> %d", before.Gen, after.Gen)
 			}
 			for _, field := range changedCensusGroups(before, after) {
 				if !masks[row.cause][field] {

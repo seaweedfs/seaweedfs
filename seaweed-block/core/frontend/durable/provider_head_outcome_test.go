@@ -3,13 +3,14 @@ package durable_test
 import (
 	"context"
 	"errors"
+	"sync/atomic"
+	"testing"
+
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore"
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/filerpb"
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/layout"
 	"github.com/seaweedfs/seaweed-block/core/frontend/durable"
 	"github.com/seaweedfs/seaweed-block/core/frontend/durable/testutil"
-	"sync/atomic"
-	"testing"
 )
 
 type unknownStatusFiler struct {

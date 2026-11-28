@@ -7,175 +7,178 @@
   },
   "semantics": "Allowed field-group changes, not proof that a transition occurred. Compare whole decoded HEAD observations. Every update advances Gen separately. No row permits VolumeID change on an existing HEAD.",
   "field_groups": {
-    "VolumeID": "Head.VolumeID identity",
-    "Epoch": "Head.Epoch",
-    "Holder": "Head.Holder",
-    "ClaimID": "Head.ClaimID",
-    "Activity": "Head.Activity (kind and session as one record)",
-    "Current": "Head.Current (including nil)",
-    "Position": "Head.Position",
-    "State": "Head.State",
-    "SnapshotEntries": "Snapshot name membership and each entry Root, Position, Meta; excludes Dependents of retained entries",
-    "SnapshotDependents": "Dependents of retained snapshot entries, including target name, target id and root; excludes snapshot membership and other snapshot fields"
+    "volume_id": "Head.VolumeID identity",
+    "epoch": "Head.Epoch",
+    "holder": "Head.Holder",
+    "claim_id": "Head.ClaimID",
+    "activity": "Head.Activity (kind and session as one record)",
+    "current": "Head.Current (including nil)",
+    "position": "Head.Position",
+    "state": "Head.State",
+    "snapshots": "Snapshot name membership and each entry Root, Position, Meta; excludes Dependents of retained entries",
+    "snapshots[].Dependents": "Dependents of retained snapshot entries, including target name, target id and root; excludes snapshot membership and other snapshot fields"
   },
   "notes": [
-    "SnapshotEntries removal includes removal of its empty dependent list; snapshots with dependents cannot be removed.",
+    "snapshots removal includes removal of its empty dependent list; snapshots with dependents cannot be removed.",
     "snapshot-unchanged may initialize Current for the first empty-image snapshot; otherwise Current stays at the same root.",
-    "Several writes can occur between observations; a net diff is not itself a single transition or proof of a generation count."
+    "Several writes can occur between observations; a net diff is not itself a single transition or proof of a generation count.",
+    "Load this file from each observed holder build, record schema_version and file sha256, and refuse unknown/unobservable categories.",
+    "A build without this file, ProcessID, HeadWrites or UnknownOutcome provides coverage only, never an exact C5 pass. Counter maps must be non-null; supported zero counts serialize as empty objects.",
+    "In a mixed-build window each holder uses its own build census. A changed ProcessID resets the counter window and is handled as a kill-window."
   ],
   "rows": [
     {
       "cause": "create",
       "kind": "create",
       "may_change": [
-        "VolumeID",
-        "Epoch",
-        "Holder",
-        "ClaimID",
-        "Activity",
-        "Current",
-        "Position",
-        "State",
-        "SnapshotEntries",
-        "SnapshotDependents"
+        "volume_id",
+        "epoch",
+        "holder",
+        "claim_id",
+        "activity",
+        "current",
+        "position",
+        "state",
+        "snapshots",
+        "snapshots[].Dependents"
       ]
     },
     {
       "cause": "claim",
       "kind": "update",
       "may_change": [
-        "Epoch",
-        "Holder",
-        "ClaimID",
-        "Activity",
-        "State"
+        "epoch",
+        "holder",
+        "claim_id",
+        "activity",
+        "state"
       ]
     },
     {
       "cause": "start-rollback-snap",
       "kind": "update",
       "may_change": [
-        "Activity"
+        "activity"
       ]
     },
     {
       "cause": "start-rollback-clean",
       "kind": "update",
       "may_change": [
-        "Activity"
+        "activity"
       ]
     },
     {
       "cause": "session-begin",
       "kind": "update",
       "may_change": [
-        "Activity"
+        "activity"
       ]
     },
     {
       "cause": "session-rollback",
       "kind": "update",
       "may_change": [
-        "Activity"
+        "activity"
       ]
     },
     {
       "cause": "commit",
       "kind": "update",
       "may_change": [
-        "Current",
-        "Position",
-        "Activity",
-        "State",
-        "SnapshotEntries"
+        "current",
+        "position",
+        "activity",
+        "state",
+        "snapshots"
       ]
     },
     {
       "cause": "snapshot-unchanged",
       "kind": "update",
       "may_change": [
-        "Current",
-        "Activity",
-        "SnapshotEntries"
+        "current",
+        "activity",
+        "snapshots"
       ]
     },
     {
       "cause": "stop-abort",
       "kind": "update",
       "may_change": [
-        "Activity"
+        "activity"
       ]
     },
     {
       "cause": "clean-begin",
       "kind": "update",
       "may_change": [
-        "Activity"
+        "activity"
       ]
     },
     {
       "cause": "clean-end",
       "kind": "update",
       "may_change": [
-        "Activity"
+        "activity"
       ]
     },
     {
       "cause": "snapshot-retire",
       "kind": "update",
       "may_change": [
-        "SnapshotEntries"
+        "snapshots"
       ]
     },
     {
       "cause": "snapshot-delete",
       "kind": "update",
       "may_change": [
-        "SnapshotEntries"
+        "snapshots"
       ]
     },
     {
       "cause": "dependent-add",
       "kind": "update",
       "may_change": [
-        "SnapshotDependents"
+        "snapshots[].Dependents"
       ]
     },
     {
       "cause": "delete-marking",
       "kind": "update",
       "may_change": [
-        "State"
+        "state"
       ]
     },
     {
       "cause": "delete-done",
       "kind": "update",
       "may_change": [
-        "State"
+        "state"
       ]
     },
     {
       "cause": "dependent-release",
       "kind": "update",
       "may_change": [
-        "SnapshotDependents"
+        "snapshots[].Dependents"
       ]
     },
     {
       "cause": "tombstone",
       "kind": "create",
       "may_change": [
-        "VolumeID",
-        "Epoch",
-        "Holder",
-        "ClaimID",
-        "Activity",
-        "Current",
-        "Position",
-        "State",
-        "SnapshotEntries",
-        "SnapshotDependents"
+        "volume_id",
+        "epoch",
+        "holder",
+        "claim_id",
+        "activity",
+        "current",
+        "position",
+        "state",
+        "snapshots",
+        "snapshots[].Dependents"
       ]
     }
   ]

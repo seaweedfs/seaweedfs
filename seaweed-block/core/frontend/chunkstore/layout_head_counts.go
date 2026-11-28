@@ -1,8 +1,9 @@
 package chunkstore
 
 import (
-	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/layout"
 	"sync"
+
+	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/layout"
 )
 
 // One counter owner per catalog/volume, shared by its temporary store handles.

@@ -810,12 +810,18 @@ func (s *StatusServer) handleStatusDurable(w http.ResponseWriter, r *http.Reques
 		http.NotFound(w, r)
 		return
 	}
+	processID := ""
+	if host, ok := s.view.probe.(*Host); ok && host != nil {
+		processID = host.incarnation
+	}
 	body := struct {
+		ProcessID   string `json:",omitempty"`
 		VolumeID    string
 		ReplicaID   string
 		VolumeCount int
 		Volumes     []durable.VolumeStatus
 	}{
+		ProcessID:   processID,
 		VolumeID:    fp.VolumeID,
 		ReplicaID:   fp.ReplicaID,
 		VolumeCount: len(vols),

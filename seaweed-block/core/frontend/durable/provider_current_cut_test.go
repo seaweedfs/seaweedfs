@@ -3,15 +3,16 @@ package durable_test
 import (
 	"context"
 	"encoding/json"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore"
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/layout"
 	"github.com/seaweedfs/seaweed-block/core/frontend/durable"
 	"github.com/seaweedfs/seaweed-block/core/frontend/durable/testutil"
 	"github.com/seaweedfs/seaweed-block/core/storage"
-	"strings"
-	"sync"
-	"testing"
-	"time"
 )
 
 type statusCutRemote struct {

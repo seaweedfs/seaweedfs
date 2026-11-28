@@ -359,8 +359,8 @@ type volHandle struct {
 // handle. It intentionally exposes lineage and readiness facts without giving
 // callers a control surface.
 type VolumeStatus struct {
-	UnknownOutcome        map[layout.HeadWriteCause]uint64     `json:",omitempty"` // unknown HEAD-write answers by cause since catalog start; never implies persistence
-	HeadWrites            map[layout.HeadWriteCause]uint64     `json:",omitempty"` // acknowledged HEAD writes by cause since holder catalog start; unknown replies excluded
+	UnknownOutcome        map[layout.HeadWriteCause]uint64     // unknown HEAD-write answers by cause since catalog start; never implies persistence
+	HeadWrites            map[layout.HeadWriteCause]uint64     // acknowledged HEAD writes by cause since holder catalog start; unknown replies excluded
 	VolumeID              string                               // the volume
 	Path                  string                               // its store path under --durable-root
 	Impl                  string                               // the durable implementation (walstore, smartwal, walstore-chunk, ...)

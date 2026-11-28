@@ -78,11 +78,25 @@ consistency and is reported as such; absence of a counter after KILL is not
 proof that a write never landed. Log sidecars are evidence, not verdict input.
 The versioned machine-readable table is
 [`head-write-census.json`](../core/frontend/chunkstore/layout/head-write-census.json).
-Its `may_change` masks use decoded HEAD fields; `SnapshotEntries` excludes
-changes to dependents of retained entries, which have their own group.
+Its `may_change` masks use the observed JSON key names: `claim_id`, `activity`,
+`position`, `current`, `snapshots`, `snapshots[].Dependents`, `volume_id`,
+`epoch`, `holder` and `state`. Snapshot membership/content excludes dependents
+of retained entries, which have their own group.
 Generation increments are specified separately from those field groups.
 The table records permitted changes; it does not itself establish which
 operations occurred, how many occurred, or that an operation was acknowledged.
+
+The same response includes `ProcessID`, the existing live host process
+incarnation (not a new authority identity). Equal IDs are required before
+subtracting counters; a changed ID means a reset/kill window. If the source
+cannot supply a process identity, it is omitted and exact comparison is
+unavailable. Supported zero counter maps are `{}`, not omitted or null.
+
+The runner loads the census from each holder's own product checkout at its
+recorded build, pins its version and SHA256 in the run header, and refuses
+categories its HEAD observation cannot read. Mixed-build holders use their
+own tables. Builds without the file or required status fields contribute
+coverage only, never an exact C5 pass.
 
 The holder's `/status/durable` response exposes `Volumes[].Chunk.CurrentCut`
 while a cut is active, and omits it when idle. Its typed `phase` is one of
