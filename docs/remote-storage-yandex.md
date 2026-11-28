@@ -129,12 +129,15 @@ recursive, and the folder may hold files SeaweedFS never saw.
 
 An access token and its refresh token both live about a year. The client
 refreshes the access token when it expires or when the API answers 401, and
-uses the rotated refresh token Yandex returns. The refreshed token is kept in
-memory only: a client cannot write the configuration back to the filer. A
-restart within the token's lifetime keeps working with the stored refresh
-token; once Yandex rejects it (`invalid_grant`), issue a new one with
-`-yandex.oauth_url` and `-yandex.code` above. Yandex recommends refreshing a
-long-lived token every three months.
+uses the new refresh token Yandex returns. The refreshed token is kept in
+memory only: a client cannot write the configuration back to the filer, so
+every restart, and every other process using the same configuration, starts
+again from the stored refresh token. Yandex does not document whether that
+token stays valid once a newer one has been issued, so after a refresh a
+restart can fail with `invalid_grant`. Then, or when the stored token nears
+the end of its year, issue a new one with `-yandex.oauth_url` and
+`-yandex.code` above. Yandex recommends refreshing a long-lived token every
+three months.
 
 ## Not covered
 
