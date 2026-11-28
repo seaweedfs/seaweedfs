@@ -112,7 +112,14 @@ func goldenFiles(t *testing.T, root string) map[string][]byte {
 
 // goldenStoresAtV100 is each fixture file's git blob hash as written on the
 // v1.0.0 tag checkout.
-var goldenStoresAtV100 = map[string]string{}
+var goldenStoresAtV100 = map[string]string{
+	"bindings/bindings.json": "58547b1c1fc3ba5dd9c932b8264a6b64fe457f98",
+	"deletions/reservations.json": "82ccb05e41bee851282f1ccea667bbe5ea364f3a",
+	"nodes/node-a.json": "091a3e2da07d2ebfafc667f31a00cee3bc095566",
+	"placements/v1.json": "6d7fb9781db7032dc716ab61eef8bc4103988110",
+	"volumes/t1.json": "717358b423edcc94c50a279161791e955503137c",
+	"volumes/v1.json": "673ec9e0c943a1c50e0454cc24054412fc9ef62c",
+}
 
 // The fixtures are the files written on the v1.0.0 tag.
 func TestLifecycleGoldenFilesAreTheV100Files(t *testing.T) {

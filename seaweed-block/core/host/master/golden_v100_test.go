@@ -23,7 +23,7 @@ const goldenAttestationFix = "the store-attestation file format changed from v1.
 
 // goldenAttestationAtV100 is store-attestations.json's git blob hash as
 // written on the v1.0.0 tag checkout.
-const goldenAttestationAtV100 = "ATTESTATION_HASH"
+const goldenAttestationAtV100 = "b151a79ebf529518e4d86542204c6df99e7c64b5"
 
 // goldenAttestations writes the file under dir through the store's own
 // steps: a volume opened for two replicas and its first ready noted, then
