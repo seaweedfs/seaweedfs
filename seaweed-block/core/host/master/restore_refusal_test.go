@@ -100,7 +100,7 @@ func TestWorkspaceShowOfADeletedNotReadyNameSaysDeleted(t *testing.T) {
 	if _, err := h.lifecycle.Deletions.Admit("x", "del-x"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := svc.QueryWorkspace(context.Background(), q); status.Convert(err).Message() != "workspace: volume is being deleted" {
-		t.Fatalf("a deleted not-ready name: %v; want 'workspace: volume is being deleted'", err)
+	if _, err := svc.QueryWorkspace(context.Background(), q); status.Code(err) != codes.FailedPrecondition || status.Convert(err).Message() != "workspace: volume is being deleted" {
+		t.Fatalf("a deleted not-ready name: %v; want FailedPrecondition 'workspace: volume is being deleted'", err)
 	}
 }
