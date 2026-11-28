@@ -70,9 +70,6 @@ func (s *services) CreateVolume(ctx context.Context, req *control.CreateVolumeRe
 	if stores.Deletions.Reserved(spec.VolumeID) {
 		return nil, status.Errorf(codes.FailedPrecondition, "create volume: %s is being deleted or was deleted; its id is never reused", spec.VolumeID)
 	}
-	if err := s.host.requireAssignmentProducer(spec.VolumeID); err != nil {
-		return nil, err
-	}
 	// One replicated factor per cluster: the controller validates every
 	// replicated volume it decides against the master's one slot count and
 	// refuses the whole decision when one differs, so a volume of another
@@ -89,9 +86,14 @@ func (s *services) CreateVolume(ctx context.Context, req *control.CreateVolumeRe
 	// A retry may carry a different restore tuple. The target's durable
 	// binding decides that conflict before looking up the caller's new source
 	// snapshot, which might itself be absent.
-	if existing, ok := stores.Volumes.GetVolume(spec.VolumeID); ok &&
-		(existing.Spec.SourceVolume != spec.SourceVolume || existing.Spec.SourceSnapshot != spec.SourceSnapshot || existing.Spec.CreateRequestID != spec.CreateRequestID) {
-		return nil, status.Errorf(codes.AlreadyExists, "create volume: %s is bound to another restore request", spec.VolumeID)
+	if existing, ok := stores.Volumes.GetVolume(spec.VolumeID); ok {
+		if existing.Spec.SourceVolume != spec.SourceVolume || existing.Spec.SourceSnapshot != spec.SourceSnapshot || existing.Spec.CreateRequestID != spec.CreateRequestID {
+			return nil, status.Errorf(codes.AlreadyExists, "create volume: %s is bound to another restore request", spec.VolumeID)
+		}
+	} else if err := s.host.requireAssignmentProducer(spec.VolumeID); err != nil {
+		// Only a new record needs a producer. Recorded retries retain the
+		// store's existing identity, geometry and restore conflict checks.
+		return nil, err
 	}
 	if spec.SourceVolume != "" || spec.SourceSnapshot != "" || spec.CreateRequestID != "" {
 		if spec.SourceVolume == "" || spec.SourceSnapshot == "" || spec.CreateRequestID == "" || spec.SourceVolume == spec.VolumeID {

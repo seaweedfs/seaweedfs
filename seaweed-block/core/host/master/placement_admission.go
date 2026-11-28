@@ -6,8 +6,9 @@ import (
 )
 
 // Config and the accepted static topology are immutable during a master's
-// lifetime. Without either producer a dynamic placement can never be issued.
-// Both callers hold workspaceMu before reaching their first write.
+// lifetime. Without either producer a first dynamic placement cannot be issued.
+// Both callers hold workspaceMu and check recorded retries/conflicts before
+// requiring a producer for a new record or first placement.
 func (h *Host) requireAssignmentProducer(volume string) error {
 	if h.cfg.LifecycleProductLoop || volume == "" {
 		return nil // empty names retain the existing argument validation
