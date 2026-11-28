@@ -298,7 +298,8 @@ func testCreateAndPlaceLostReply(t *testing.T, lostReply string) {
 		return reply, err
 	}
 	h, stop := startDeleteMaster(t, master.Config{Listen: "127.0.0.1:0", AuthorityStoreDir: t.TempDir(), LifecycleStoreDir: t.TempDir(), WorkspaceRPC: true,
-		ServerOptions: []grpc.ServerOption{grpc.ChainUnaryInterceptor(loseAnswer)},
+		LifecycleProductLoop: true,
+		ServerOptions:        []grpc.ServerOption{grpc.ChainUnaryInterceptor(loseAnswer)},
 		WorkspaceHeadReader: func(context.Context, string) (authority.WorkspaceHead, error) {
 			return authority.WorkspaceHead{}, fmt.Errorf("create-and-place must not inspect a holder HEAD")
 		},

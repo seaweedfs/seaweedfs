@@ -70,6 +70,9 @@ func (s *services) CreateVolume(ctx context.Context, req *control.CreateVolumeRe
 	if stores.Deletions.Reserved(spec.VolumeID) {
 		return nil, status.Errorf(codes.FailedPrecondition, "create volume: %s is being deleted or was deleted; its id is never reused", spec.VolumeID)
 	}
+	if err := s.host.requireAssignmentProducer(spec.VolumeID); err != nil {
+		return nil, err
+	}
 	// One replicated factor per cluster: the controller validates every
 	// replicated volume it decides against the master's one slot count and
 	// refuses the whole decision when one differs, so a volume of another

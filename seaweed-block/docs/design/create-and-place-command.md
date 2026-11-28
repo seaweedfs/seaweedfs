@@ -58,12 +58,15 @@ RPC outcome or a not-ready store. On an error, the command stops before the
 next step. Earlier acknowledged steps remain recorded; retry the same name,
 geometry and placement. There is no automatic retry or rollback.
 
-Use an admin identity for the complete command: `CreateVolume` and
-`PlaceWorkspace` require operator, while `RegisterWorkspaceBinding` requires
-admin; all three use strict audit admission. An operator-only caller can leave
-a created volume when binding is refused. A retry with a different placement
+The complete command requires ADMIN; all three calls use strict audit admission.
+A retry with a different placement
 cannot overwrite the existing intent: the master's conflicting-placement
 refusal remains the owner of that decision.
+When the master has its product loop off, both CreateVolume and PlaceWorkspace
+refuse a volume absent from its static topology with FailedPrecondition naming
+`--lifecycle-product-loop-interval` as the cure. The first door writes no record
+or store. This checks immutable startup configuration at the receiver, under
+workspaceMu; it is not a preflight RPC or a client claim about the configuration.
 If assignment has already happened before a retry, the master may refuse
 placement with `volume already assigned; use move` (exit 78). This is a safe
 refusal, not a rollback: inspect `ops workspace show` before further action.

@@ -158,6 +158,9 @@ func (s *services) PlaceWorkspace(ctx context.Context, q *control.WorkspacePlace
 	if err := s.workspaceVolume(q.GetVolumeId()); err != nil {
 		return nil, err
 	}
+	if err := s.host.requireAssignmentProducer(q.GetVolumeId()); err != nil {
+		return nil, err
+	}
 	list, _, err := s.host.lifecycle.WorkspaceBindings.Get(q.GetVolumeId())
 	if err != nil {
 		return nil, workspaceError(err)

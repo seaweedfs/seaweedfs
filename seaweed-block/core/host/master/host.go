@@ -69,9 +69,9 @@ type Config struct {
 	ControllerConfig authority.TopologyControllerConfig
 
 	// LifecycleProductLoop reports that the host's lifecycle product loop
-	// runs (blockmaster --lifecycle-product-loop-interval above 0). Only
-	// that loop binds, mints and promotes a replicated lifecycle volume, so
-	// CreateVolume refuses a replicated volume while it is off.
+	// runs (blockmaster --lifecycle-product-loop-interval above 0). A volume
+	// absent from the static topology requires it at CreateVolume and
+	// PlaceWorkspace; replicated creates also require it in static topology.
 	LifecycleProductLoop bool
 
 	// LifecycleStoreDir, when non-empty, opens product lifecycle
