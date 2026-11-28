@@ -133,6 +133,9 @@ func (vs *VolumeServer) VolumeCopy(req *volume_server_pb.VolumeCopyRequest, stre
 		if nil != err {
 			return fmt.Errorf("read volume file status failed, %w", err)
 		}
+		if err = checkVolumeCollection(volFileInfoResp.Collection); err != nil {
+			return fmt.Errorf("source volume %d: %w", req.VolumeId, err)
+		}
 
 		diskType := volFileInfoResp.DiskType
 		if req.DiskType != "" {
