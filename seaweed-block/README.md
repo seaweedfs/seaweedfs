@@ -131,7 +131,6 @@ sw-block ops chunk snapshots --master <blockmaster> --volume v1 --chunk-filer <f
 sw-block ops chunk restore   --master <blockmaster> --chunk-filer <filer> --source v1 --snapshot s1 --target v3  # new volume from a snapshot
 sw-block ops chunk detach    --volume v1 --status-addr <status>  # final cut (seal); moving needs revoke + move, see docs/volume-lifecycle.md
 sw-block ops chunk volume-delete --volume v2 --chunk-filer <filer> --master <blockmaster> --request-id del-v2
-sw-block ops chunk verify    --volume v1 --chunk-filer <filer>   # read-only check of the remote image
 ```
 
 `volume-delete` is refused until the volume's holder has been revoked and its ACK

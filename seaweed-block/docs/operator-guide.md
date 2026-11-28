@@ -231,7 +231,6 @@ filled size must be at most about 4 min x your disk's read rate for its first cu
     snapshot delete made by the holder itself (the schedule's retention) and every `--chunk-maintenance-interval`
     (1 hour by default); a snapshot deleted with `ops chunk snapshot-delete` is cleaned at the next pass;
   - then the asynchronous SeaweedFS vacuum compacts the volume files;
-- `ops chunk verify`;
 - restoring a snapshot into a new volume, which reads the chunks it has not made local from that snapshot (fork is not supported in this release).
 
 A volume holds at most 10 snapshots. The next one is refused with `snapshot_limit` (HTTP 409, not retryable;
@@ -363,7 +362,6 @@ failed over by itself (see
 3. Read the printed lost range: writes acknowledged after the last cut and before the move's time may be lost.
    - Read it again later with `sw-block ops workspace lost-range`.
 4. Start `blockvolume` on the new node, then reconnect the guest.
-5. Optionally restore an older snapshot into a new volume and verify it with `ops chunk verify --depth data`.
 
 ## Host connect settings
 
@@ -477,7 +475,6 @@ Every command on the pages above, and the test that runs it.
 | `sw-block ops workspace force-move [--dry-run]`, `lost-range` | `TestProcedureForcedMoveWithTheOldHostReturning`, `TestProcedureRevokeWithoutACKThenForcedMove` | binary |
 | `sw-block ops volume-unheld --path` | `cmd/sw-block/volume_unheld_test.go` | CLI |
 | `sw-block ops chunk snapshot`, `snapshots`, `snapshot-delete` | `cmd/sw-block/chunk_test.go` | CLI |
-| `sw-block ops chunk verify --depth data [--orphans]` | `cmd/sw-block/chunk_verify_test.go` | CLI |
 | `sw-block ops chunk restore --source --snapshot --target [--request-id]` | `cmd/sw-block/chunk_b_test.go` | CLI |
 | `sw-block ops failover` | `cmd/sw-block/failover_test.go` | CLI |
 | Certificate issuance and rotation (`openssl` above) | not run in 1.0 as written | not run |
