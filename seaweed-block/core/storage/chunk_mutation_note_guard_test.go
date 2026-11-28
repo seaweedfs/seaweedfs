@@ -145,6 +145,48 @@ func TestEveryDirtyMapInsertNotesTheChunkMutation(t *testing.T) {
 		t.Fatalf("dirty-map inserts:\n  %s\nwant:\n  %s", strings.Join(sites, "\n  "), strings.Join(want, "\n  "))
 	}
 
+	// The WAL replay inserts without a per-chunk note: each caller of
+	// replayRecordV3 must defer noteChunkRecovery (every chunk's version
+	// moves), itself or in every function that calls it.
+	var replay []string
+	srcs := map[string]string{}
+	for _, p := range files {
+		if strings.HasSuffix(p, "_test.go") {
+			continue
+		}
+		b, err := os.ReadFile(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		srcs[p] = string(b)
+	}
+	replay = replayCallersNoted(t, srcs)
+	wantReplay := []string{
+		"base_install_v3.go resumeBaseInstallV3 noted",
+		"walstore_v3.go recoverV3 noted by Recover",
+	}
+	if fmt.Sprint(replay) != fmt.Sprint(wantReplay) {
+		t.Fatalf("replay callers: %v; want %v", replay, wantReplay)
+	}
+	for name, c := range map[string]struct{ src, want string }{
+		"a replay caller without the deferred note": {
+			"package storage\nfunc (s *WALStore) r() { s.replayRecordV3(x, 0, 0) }\n",
+			"x.go r unnoted",
+		},
+		"a note that is not deferred": {
+			"package storage\nfunc (s *WALStore) r() { s.noteChunkRecovery(); s.replayRecordV3(x, 0, 0) }\n",
+			"x.go r unnoted",
+		},
+		"a caller whose own caller does not defer it": {
+			"package storage\nfunc (s *WALStore) r() { s.replayRecordV3(x, 0, 0) }\nfunc (s *WALStore) R() { s.r() }\n",
+			"x.go r unnoted",
+		},
+	} {
+		if got := replayCallersNoted(t, map[string]string{"x.go": c.src}); len(got) != 1 || got[0] != c.want {
+			t.Errorf("replay control %q: found %v, want [%s]", name, got, c.want)
+		}
+	}
+
 	// The other writers of a chunk's local bytes write the extent directly.
 	// Each leaves the marks valid without a version move: the flusher writes
 	// bytes a noted insert already carries, a fill writes HEAD's own bytes
@@ -223,5 +265,75 @@ func callersOf(t *testing.T, file, src, name string) []string {
 			return true
 		})
 	}
+	return out
+}
+
+// replayCallersNoted returns "file func noted", "file func noted by
+// Caller[,Caller]" or "file func unnoted" for every function that calls
+// replayRecordV3: noted when it defers noteChunkRecovery, noted by its
+// callers when it has callers and each of them does.
+func replayCallersNoted(t *testing.T, srcs map[string]string) []string {
+	t.Helper()
+	type fnInfo struct {
+		file   string
+		defers bool
+		calls  map[string]bool
+	}
+	fns := map[string]*fnInfo{}
+	for file, src := range srcs {
+		f, err := parser.ParseFile(token.NewFileSet(), file, src, 0)
+		if err != nil {
+			t.Fatalf("parse %s: %v", file, err)
+		}
+		for _, d := range f.Decls {
+			fn, ok := d.(*ast.FuncDecl)
+			if !ok || fn.Body == nil {
+				continue
+			}
+			info := &fnInfo{file: file, calls: map[string]bool{}}
+			ast.Inspect(fn.Body, func(n ast.Node) bool {
+				if ds, ok := n.(*ast.DeferStmt); ok {
+					if sel, ok := ds.Call.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == "noteChunkRecovery" {
+						info.defers = true
+					}
+				}
+				if call, ok := n.(*ast.CallExpr); ok {
+					switch x := call.Fun.(type) {
+					case *ast.SelectorExpr:
+						info.calls[x.Sel.Name] = true
+					case *ast.Ident:
+						info.calls[x.Name] = true
+					}
+				}
+				return true
+			})
+			fns[fn.Name.Name] = info
+		}
+	}
+	var out []string
+	for name, info := range fns {
+		if !info.calls["replayRecordV3"] {
+			continue
+		}
+		state := "unnoted"
+		if info.defers {
+			state = "noted"
+		} else {
+			var callers []string
+			all := true
+			for cname, c := range fns {
+				if c.calls[name] {
+					callers = append(callers, cname)
+					all = all && c.defers
+				}
+			}
+			sort.Strings(callers)
+			if len(callers) > 0 && all {
+				state = "noted by " + strings.Join(callers, ",")
+			}
+		}
+		out = append(out, info.file+" "+name+" "+state)
+	}
+	sort.Strings(out)
 	return out
 }

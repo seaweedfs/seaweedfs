@@ -69,6 +69,10 @@ func (s *WALStore) resumeBaseInstallV3(id [16]byte) (*installHandleV3, error) {
 	defer v.syncMu.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	// The resume republishes the install's WAL records in the dirty map: an
+	// attached chunk layer counts it as a mutation of every chunk, before
+	// s.mu is released.
+	defer s.noteChunkRecovery()
 	if s.closed {
 		return nil, errors.New("storage: BASE resume after Close")
 	}
