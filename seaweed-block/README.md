@@ -90,7 +90,7 @@ how each was measured.
 
 ## Install
 
-The binaries are `blockmaster`, `blockvolume` and the `sw-block` CLI.
+The binaries are `blockmaster`, `blockvolume` and the `sw-block` CLI. The commands on this page are for v1.0.0.
 **Option 1:** copy them from the v1.0.0 image,
 `ghcr.io/seaweedfs/seaweed-block:v1.0.0` (index digest
 `sha256:648980beb519a086349d44367e9d19ba6ae94b8939456ae3eb7b7bb5e4b3b28b`):
@@ -131,7 +131,7 @@ sw-block ops chunk snapshot  --volume v1 --status-addr <status> --name s1   # na
 sw-block ops chunk snapshots --master <blockmaster> --volume v1 --chunk-filer <filer>   # list snapshots
 sw-block ops chunk restore   --master <blockmaster> --chunk-filer <filer> --source v1 --snapshot s1 --target v3  # new volume from a snapshot
 sw-block ops chunk detach    --volume v1 --status-addr <status>  # final cut (seal); moving needs revoke + move, see docs/volume-lifecycle.md
-sw-block ops chunk volume-delete --volume v2 --chunk-filer <filer> --master <blockmaster> --request-id del-v2
+sw-block ops chunk volume-delete --volume v3 --chunk-filer <filer> --master <blockmaster> --request-id del-v3
 ```
 
 `volume-delete` is refused until the volume's holder has been revoked and its ACK
