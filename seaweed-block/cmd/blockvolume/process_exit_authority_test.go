@@ -35,7 +35,7 @@ type exitAssignmentStream struct {
 	// recorded) with it; later ones get ackError.
 	ackFirstError error
 	acks          atomic.Int32
-	facts            chan *control.AssignmentFact
+	facts         chan *control.AssignmentFact
 }
 
 func (s *exitAssignmentStream) RenewWorkspaceLease(_ context.Context, id *control.WorkspaceIdentity) (*control.WorkspaceLeaseFact, error) {

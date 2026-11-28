@@ -355,7 +355,9 @@ type existsButAbsent struct{}
 func (existsButAbsent) ReadHead(context.Context) (layout.Head, bool, error) {
 	return layout.Head{}, false, nil
 }
-func (existsButAbsent) CreateHead(context.Context, layout.Head, layout.HeadWriteCause) error           { return layout.ErrExists }
+func (existsButAbsent) CreateHead(context.Context, layout.Head, layout.HeadWriteCause) error {
+	return layout.ErrExists
+}
 func (existsButAbsent) CreateVolumeRecord(context.Context, layout.Volume) error { return nil }
 func (existsButAbsent) ReadVolumeRecord(context.Context) (layout.Volume, bool, error) {
 	return layout.Volume{}, false, nil
