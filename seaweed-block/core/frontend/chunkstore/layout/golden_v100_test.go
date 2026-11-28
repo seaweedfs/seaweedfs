@@ -2,6 +2,7 @@ package layout
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha1"
 	"encoding/hex"
 	"fmt"
@@ -81,6 +82,10 @@ func goldenLayout(t *testing.T) map[string][]byte {
 	snap.Activity = Activity{Kind: ActSnap, Session: "s-0001"}
 	b, err = snap.Encode()
 	put("head-snap-session.bin", b, err)
+	clean := live
+	clean.Activity = Activity{Kind: ActClean, Session: "c-0001"}
+	b, err = clean.Encode()
+	put("head-clean-session.bin", b, err)
 	detached := live
 	detached.State = StateDetached
 	b, err = detached.Encode()
@@ -195,7 +200,7 @@ func TestLayoutV100FixturesRoundTrip(t *testing.T) {
 		vol  VolumeID
 	}{
 		{"head-unclaimed.bin", goldenID(0x10)}, {"head-live-snapshots.bin", goldenID(0x10)}, {"head-snap-session.bin", goldenID(0x10)},
-		{"head-detached.bin", goldenID(0x10)}, {"head-deleting.bin", goldenID(0x10)}, {"head-tombstone.bin", goldenID(0x40)},
+		{"head-detached.bin", goldenID(0x10)}, {"head-clean-session.bin", goldenID(0x10)}, {"head-deleting.bin", goldenID(0x10)}, {"head-tombstone.bin", goldenID(0x40)},
 	} {
 		h, err := DecodeHead(readGolden(t, c.name), 5, c.vol)
 		if err != nil {
@@ -227,5 +232,41 @@ func TestLayoutV100FixturesRoundTrip(t *testing.T) {
 		} else {
 			check(name, nil, err)
 		}
+	}
+}
+
+// A v1.0.0 holder stopped mid-cleaning leaves its clean session open in
+// HEAD. Today's Start over those bytes ends it: the same root restarting
+// (its claim) ends the cleaning; a new claim (a move) claims an idle HEAD.
+func TestStartOverAV100CleaningHead(t *testing.T) {
+	g := Geometry{SizeBytes: 64 * 4096, BlockSize: 4096, ChunkBytes: 4 * 4096}
+	for _, tc := range []struct {
+		name  string
+		line  HolderID
+		local LocalRoot
+	}{
+		{"same root restarts", HolderID{Epoch: 3, Holder: "node-a/r1"}, LocalRoot{Geometry: g, ClaimID: "claim-1"}},
+		{"a new claim", HolderID{Epoch: 4, Holder: "node-b/r1"}, LocalRoot{Geometry: g, ClaimID: "claim-2", Fresh: true, CanStartFrom: anyStart}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, err := DecodeHead(readGolden(t, "head-clean-session.bin"), 9, goldenID(0x10))
+			if err != nil {
+				t.Fatalf("decode: %v: %s", err, goldenFixMessage)
+			}
+			if h.Activity.Kind != ActClean {
+				t.Fatalf("setup: fixture activity %+v", h.Activity)
+			}
+			st := &memHead{h: &h}
+			got, err := Start(context.Background(), st, &fakeLease{ended: true}, tc.line, tc.local)
+			if err != nil {
+				t.Fatalf("start over a v1.0.0 cleaning HEAD: %v", err)
+			}
+			if got.Activity.Kind != ActIdle || st.h.Activity.Kind != ActIdle || st.updates != 1 {
+				t.Fatalf("cleaning not ended: returned %+v, stored %+v (%d writes)", got.Activity, st.h.Activity, st.updates)
+			}
+			if got.ClaimID != tc.local.ClaimID || got.Epoch != tc.line.Epoch {
+				t.Fatalf("HEAD after start: epoch %d claim %q; want %d %q", got.Epoch, got.ClaimID, tc.line.Epoch, tc.local.ClaimID)
+			}
+		})
 	}
 }
