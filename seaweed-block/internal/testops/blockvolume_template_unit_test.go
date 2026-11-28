@@ -22,11 +22,13 @@ func unitDirectives(body string) []string {
 
 // templatePerInstance are the only directives sw-blockvolume@.service may
 // set differently from sw-blockvolume.service: each instance's name, its
-// settings file and its state directory.
+// settings file, its state directory, and its volume id (the instance
+// name, so a settings file cannot name another volume).
 var templatePerInstance = map[string]string{
 	"Description=Seaweed Block volume (one replica)": "Description=Seaweed Block volume %i (one replica)",
 	"EnvironmentFile=/etc/sw-block/blockvolume.env":  "EnvironmentFile=/etc/sw-block/volumes/%i.env",
 	"StateDirectory=sw-block-volume":                 "StateDirectory=sw-block-volume/%i",
+	`--volume-id=${SWB_VOLUME_ID} \`:                 `--volume-id=%i \`,
 }
 
 // The per-volume template is the shipped single-volume unit, directive for

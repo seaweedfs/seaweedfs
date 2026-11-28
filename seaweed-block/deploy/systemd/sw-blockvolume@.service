@@ -3,7 +3,9 @@
 # and starts it. Settings: /etc/sw-block/volumes/<volume>.env (the same keys
 # as deploy/config/blockvolume.env), each instance with its own state
 # directory (/var/lib/sw-block-volume/<volume>; SWB_DURABLE_ROOT inside it),
-# ports and NQN. Apart from the lines marked "per instance" this unit is
+# ports and NQN. The volume id is the instance name (--volume-id=%i): the
+# settings file's SWB_VOLUME_ID is not read, so the two cannot differ.
+# Apart from the lines marked "per instance" this unit is
 # sw-blockvolume.service; a test keeps the two the same.
 [Unit]
 StartLimitIntervalSec=600
@@ -29,7 +31,7 @@ StateDirectoryMode=0750
 ExecStart=/usr/local/bin/blockvolume \
   --master=${SWB_MASTER_ADDR} \
   --server-id=${SWB_SERVER_ID} \
-  --volume-id=${SWB_VOLUME_ID} \
+  --volume-id=%i \
   --replica-id=${SWB_REPLICA_ID} \
   --data-addr=${SWB_DATA_ADDR} \
   --ctrl-addr=${SWB_CTRL_ADDR} \

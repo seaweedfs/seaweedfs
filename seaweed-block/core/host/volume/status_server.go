@@ -339,8 +339,8 @@ func (s *StatusServer) SetNVMeStatusSource(src nvmeStatusSource) {
 }
 
 // SetGuestSource registers how many guests are connected now through one
-// frontend ("nvme": connected hosts, "iscsi": Normal sessions), for
-// /status/guests.
+// frontend whose connections are counted ("nvme": NVMe/TCP hosts, "iscsi":
+// Normal sessions), for /status/guests.
 func (s *StatusServer) SetGuestSource(frontend string, connected func() int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -512,12 +512,16 @@ func (s *StatusServer) handleStatusUblk(w http.ResponseWriter, r *http.Request) 
 }
 
 // GuestsStatus is /status/guests: the guests connected now through each
-// frontend this host serves the volume on, and their total. A frontend not
-// served is absent.
+// counted frontend (NVMe/TCP and iSCSI), and their total. It is an
+// observation, not complete guest detection: a frontend absent from
+// Frontends is not served or not counted (ublk and NVMe/RDMA are not), a
+// vanished host stays counted until its TCP connection closes, and a guest
+// may connect right after the read. Connected 0 is not proof that nothing
+// uses the volume.
 type GuestsStatus struct {
 	VolumeID  string         `json:"volumeID"`  // the served volume
-	Frontends map[string]int `json:"frontends"` // guests connected now per frontend served ("nvme": hosts, "iscsi": Normal sessions)
-	Connected int            `json:"connected"` // the sum over Frontends
+	Frontends map[string]int `json:"frontends"` // guests connected now per counted frontend ("nvme": NVMe/TCP hosts, "iscsi": Normal sessions); absent: not served or not counted
+	Connected int            `json:"connected"` // the sum over Frontends; 0 is not proof that nothing uses the volume
 }
 
 func (s *StatusServer) handleStatusGuests(w http.ResponseWriter, r *http.Request) {

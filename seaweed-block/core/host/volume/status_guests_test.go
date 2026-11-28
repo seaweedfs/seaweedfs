@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"sync/atomic"
 	"testing"
 )
 
@@ -23,8 +24,8 @@ func getGuests(t *testing.T, addr, vol string) (int, GuestsStatus) {
 	return resp.StatusCode, body
 }
 
-// /status/guests reports the guests connected now through each frontend
-// served, read at request time, and their sum; with no frontend served it
+// /status/guests reports the guests connected now through each counted
+// frontend, read at request time, and their sum; with none registered it
 // reports none; another volume is not answered for.
 func TestStatusServer_GuestsEndpoint(t *testing.T) {
 	s := NewStatusServer(NewAdapterProjectionView(stubProjector{}, "v1", "r1", nil))
@@ -37,14 +38,17 @@ func TestStatusServer_GuestsEndpoint(t *testing.T) {
 	if code, body := getGuests(t, addr, "v1"); code != http.StatusOK || body.Connected != 0 || len(body.Frontends) != 0 {
 		t.Fatalf("no frontend served: %d %+v; want 200 and none", code, body)
 	}
-	nvmeHosts, iscsiSessions := 1, 2
-	s.SetGuestSource("nvme", func() int { return nvmeHosts })
-	s.SetGuestSource("iscsi", func() int { return iscsiSessions })
+	var nvmeHosts, iscsiSessions atomic.Int64 // read by the server's handler goroutine
+	nvmeHosts.Store(1)
+	iscsiSessions.Store(2)
+	s.SetGuestSource("nvme", func() int { return int(nvmeHosts.Load()) })
+	s.SetGuestSource("iscsi", func() int { return int(iscsiSessions.Load()) })
 	code, body := getGuests(t, addr, "v1")
 	if code != http.StatusOK || body.VolumeID != "v1" || body.Frontends["nvme"] != 1 || body.Frontends["iscsi"] != 2 || body.Connected != 3 {
 		t.Fatalf("two frontends: %d %+v; want nvme 1, iscsi 2, connected 3", code, body)
 	}
-	nvmeHosts, iscsiSessions = 0, 0
+	nvmeHosts.Store(0)
+	iscsiSessions.Store(0)
 	if _, body := getGuests(t, addr, "v1"); body.Connected != 0 || len(body.Frontends) != 2 {
 		t.Fatalf("all disconnected: %+v; want both frontends at 0 (read now, not cached)", body)
 	}

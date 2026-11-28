@@ -369,13 +369,13 @@ NVMe/TCP frontend counters. Go type `volume.NVMeStatus`.
 
 ### `GET /status/guests`
 
-The guests connected now through each frontend served. Go type `volume.GuestsStatus`.
+Guests connected now through the counted frontends (NVMe/TCP, iSCSI); an observation, not complete detection. Go type `volume.GuestsStatus`.
 
 | Field | Type | Meaning |
 |---|---|---|
 | `volumeID` | string | the served volume |
-| `frontends{}` | int | guests connected now per frontend served ("nvme": hosts, "iscsi": Normal sessions) |
-| `connected` | int | the sum over Frontends |
+| `frontends{}` | int | guests connected now per counted frontend ("nvme": NVMe/TCP hosts, "iscsi": Normal sessions); absent: not served or not counted |
+| `connected` | int | the sum over Frontends; 0 is not proof that nothing uses the volume |
 
 ### `GET /status/ublk`
 
