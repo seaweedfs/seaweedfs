@@ -48,7 +48,8 @@ every acknowledged write is kept; no seal and no move are needed.
    any `blockvolume` on this host that starts again, planned or not (for example after a lease expiry, exit 75, or a
    crash), starts as v1.0.1. That is supported: it is the same restart.
 2. **For each volume on the host, one at a time:**
-   1. Publish its changes with a cut, so that its recovery point is recent if the host is lost during the upgrade:
+   1. Publish its changes with a cut, so that its recovery point is recent if the host is lost during the upgrade.
+      `systemctl stop` and `systemctl restart` do not cut by themselves; run the cut step first:
 
       ```bash
       sw-block ops chunk cut --volume v1 --status-addr STATUS

@@ -188,7 +188,8 @@ default) can expire the host's slots; keep host clocks synchronized.
 - **For a newer recovery point:** set `--chunk-capture-interval` (at least 5 minutes), or take a snapshot before
   risky work.
 - **What does not publish:** a stop, a lease revocation and a lease expiry publish nothing. Only a cut, a snapshot or
-  a seal (`ops chunk detach --plain`) does.
+  a seal (`ops chunk detach --plain`) does. `systemctl stop` of a volume does not cut: before a stop after which the
+  host might not come back (maintenance, an upgrade), run `sw-block ops chunk cut` first.
 - **When SeaweedFS is unavailable** (the filer or a volume server is down):
   - Guest I/O continues from the local disk; in the tests no guest command failed, and every answer came within the
     test's 20 s bound (about 2 s at the slowest in the one measured run; that run's record was not kept).
