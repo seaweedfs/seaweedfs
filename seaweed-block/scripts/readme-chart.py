@@ -105,7 +105,7 @@ def main():
     for theme, path in OUT.items():
         text = svg(theme)
         if check:
-            if not path.exists() or path.read_text(encoding="utf-8") != text:
+            if not path.exists() or path.read_text(encoding="utf-8").replace("\r\n", "\n") != text:
                 stale.append(str(path.relative_to(ROOT)))
         else:
             path.write_text(text, encoding="utf-8", newline="\n")

@@ -1,92 +1,18 @@
 # Seaweed Block
 
-Block storage written in Go: a local-speed block device whose ownership is
-fenced by epochs. It serves agent workspace disks backed by
-[SeaweedFS](https://github.com/seaweedfs/seaweedfs) snapshots, and Kubernetes
-block volumes (alpha).
+[![tag](https://img.shields.io/github/v/tag/seaweedfs/seaweed-block?sort=semver&label=release)](docs/releases/v1.0.0.md)
+[![CI](https://github.com/seaweedfs/seaweed-block/actions/workflows/test.yml/badge.svg)](https://github.com/seaweedfs/seaweed-block/actions/workflows/test.yml)
+[![Go](https://img.shields.io/github/go-mod/go-version/seaweedfs/seaweed-block)](go.mod)
+[![License](https://img.shields.io/github/license/seaweedfs/seaweed-block)](LICENSE)
+
+**Block storage for AI agent workspaces at local-disk speed, with snapshots, restore and moves backed by your own
+[SeaweedFS](https://github.com/seaweedfs/seaweedfs).** Each sandbox or microVM gets a plain virtio block disk. Writes
+and `fsync` complete on the host's local disk; changed data goes to SeaweedFS in the background. The same core serves
+Kubernetes block volumes (alpha).
 
 <p align="center">
-  <img src="docs/assets/seaweed-block-hero.svg" alt="Seaweed Block: a shared core (blockvolume with ublk, NVMe/TCP and iSCSI frontends and the walstore WAL engine, plus blockmaster as the epoch authority) used for agent workspace disks with chunk snapshots in SeaweedFS and for Kubernetes PVCs, with optional RF=2 or RF=3 replication" width="100%">
+  <img src="docs/assets/seaweed-block-hero.svg" alt="Seaweed Block. Write path: an agent sandbox or microVM writes over ublk or NVMe/TCP to blockvolume, which completes the write and fsync on its local WAL and acknowledges; nothing on this path waits on the network. Background path: a cut, on a schedule, at a snapshot or at detach, uploads only the changed 4 MiB chunks to your SeaweedFS, then updates the HEAD root with a conditional update on generation and epoch. blockmaster issues epochs and leases. Snapshots name a root and share chunks; a restore reads the snapshot's chunks on first use; a move hands the volume to another host at a higher epoch, and a stale holder's update is refused." width="100%">
 </p>
-
-## What it is
-
-| | Agent workspace disks | Kubernetes block volumes |
-|---|---|---|
-| Consumer | an agent sandbox or microVM, as a plain virtio block device | an app pod, through a PVC and the CSI driver |
-| Frontend | NVMe/TCP loopback or ublk | iSCSI, or NVMe/TCP (source-gated) |
-| Durability | one local replica, with cuts to SeaweedFS | RF=1 with best-effort ack by default; synchronous RF=2 or RF=3 (`sync-quorum`, `sync-all`) when configured, in a supported lab |
-| Maturity | v1.0.0, single replica | alpha |
-
-Both uses share one core. `blockvolume` serves one volume replica; its
-frontends turn block requests into a single Read / Write / Sync contract, and
-`Sync` is the only durability point. Writes land in a local WAL engine,
-`walstore` (a WAL plus an extent). `blockvolume --durable-impl` defaults to
-auto: a new volume is created as `walstore` and an existing one opens with its
-on-disk format; auto refuses a `walstore-chunk` root, which needs
-`--durable-impl=walstore-chunk` with its remote configuration. `smartwal` is
-experimental. `blockmaster` is the only component that mints epochs. Each
-`blockvolume` admits I/O only while its local view of the assignment is
-current: a deposed primary refuses I/O once it observes the new assignment or
-a fence, or once its workspace lease expires. That is a local admission rule,
-not an instant global revocation. Separately, every remote HEAD publish is a
-conditional update on `{gen, epoch}`, so the store refuses a stale holder's
-publish even before that holder notices it was replaced. The design is in
-three documents: the [core design](docs/design/block-design.md), the [agent
-workspace design](docs/design/agent-workspace-design.md) and the [Kubernetes
-block design](docs/design/kubernetes-block-design.md). Each covers its parts,
-their invariants, the tests behind them and the known issues.
-
-## Highlights
-
-**Agent workspace disks**
-
-- **Local-speed disk.** Writes and `fsync` complete against the local WAL;
-  nothing on the write path waits on the network.
-- **Incremental snapshots.** A cut uploads only the changed 4 MiB chunks.
-  Chunks are immutable; the volume's state is a HEAD root of about 2 KB, and
-  every publish is a conditional update on `{gen, epoch}`.
-- **Cheap snapshot and restore.** A snapshot copies only the HEAD root; chunks
-  are shared. A restore makes a new volume that reads the snapshot's chunks.
-  The holder's cleaning removes the chunks that no snapshot, restore target
-  or current image names; SeaweedFS vacuum then returns the space.
-- **Move to any host.** Another host takes over with a higher epoch and fetches
-  chunks lazily on first read. A stale holder cannot publish.
-- **Single replica by design.** Losing a host loses at most the writes since
-  the last cut. Cut at semantic points: after an agent step, before a risky
-  command, on detach.
-
-**Kubernetes block volumes (alpha)**: Helm install, dynamic PVCs, RF=3
-recovery gates in a supported lab, support-bundle replay, and negative-first
-read-only status (stale evidence is `Ready=Unknown`, never a false ready).
-
-## Measured results
-
-Lab runs, median of 3; not SLOs. Workloads: Firecracker microVMs (4 vCPU,
-4 GiB) on one bare-metal host over NVMe/TCP loopback, against a local
-file-backed disk. The two `fsync` rows marked "ublk" come from a later run on
-the same host with the ublk frontend, after the group-commit fix
-([#173](https://github.com/seaweedfs/seaweed-block/pull/173)). For
-the snapshot row: a host-side proxy without network latency, guest `fsync` or the block
-frontend. The two-host lifecycle row is a pre-release run that included fork (removed
-from this release) and the earlier GC.
-
-| Measurement | Seaweed Block | Local disk |
-|---|---|---|
-| `npm ci` (617 packages, offline) / `git clone` (Go 1.23, local) | 2.14 s / 7.10 s | 2.14 s / 6.99 s |
-| Untar 100,000 files / cold `find` + `stat` over them | 1.10 s / 0.32 s | 1.06 s / 0.33 s |
-| 2,000 × create + write + `fsync` (ublk) | 8.48 s | 6.11 s |
-| Guest `fsync` median, fio 4 KiB random write, one at a time (ublk) | 3.23 ms | 2.74 ms |
-| Snapshot of a 10 GiB volume (2,560 chunks) | 0.18 ms | |
-| Two-host lifecycle (pre-release): create, snapshot, fork, move, stale holder, delete, GC | 35 of 35 checks | |
-
-Metadata-heavy workloads run at local-disk speed. The remaining cost is
-`fsync`: a median of 3.23 ms against 2.74 ms local with the ublk frontend
-(3.59 ms over NVMe/TCP loopback), down from about 7 ms before the group-commit
-fix. Every guest `fsync` still reaches the backend sync; no write cache is
-turned off to get there.
-[Workspace measurements](docs/workspace-measurements.md) has every number and
-how each was measured.
 
 ## Install
 
@@ -118,6 +44,75 @@ NVMe/TCP on loopback, shows the device and its status, and stops. It does
 not format or write the attached device; it only creates local backing files
 and logs. It needs Linux, bash, `nvme-cli`, `sudo` and the binaries
 above. To format and write, use the [write test](docs/standalone-deployment.md#write-test-scratch-host-only) (scratch host only).
+
+## Why Seaweed Block
+
+- **Local-disk speed for agent work.** `npm ci`, `git clone` and untar run within 0-4% of a local disk; against a
+  FUSE file system on the same host, untar, `npm ci` and `git clone` were 5 to 62 times faster
+  ([measured results](#measured-results), [how each was measured](docs/workspace-measurements.md)).
+- **`fsync` means durable.** Every guest `fsync` reaches the backend sync; no write cache is turned off to get the
+  speed (a gate counts flushes against backend syncs, with an unsafe-cache control). In fault injection on the
+  release candidate, 0 acknowledged writes were lost across 253 judged
+  ([records](docs/workspace-measurements.md)).
+- **Snapshots in your object store.** A cut uploads only the changed 4 MiB chunks. A snapshot names a root of about
+  2 KB and shares its chunks; a restore makes a new volume that reads them on first use
+  ([agent workspace design](docs/design/agent-workspace-design.md)).
+- **Safe moves between hosts.** One authority issues epochs. Every HEAD update is conditional on `{gen, epoch}`, so
+  the store refuses a stale holder even before it notices it was replaced
+  ([volume lifecycle](docs/volume-lifecycle.md), [TLA+ specifications](docs/spec/README.md)).
+- **Self-hosted.** Go, Apache-2.0, on your own hosts and your own SeaweedFS.
+
+## Measured results
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/measured-results-dark.svg">
+  <img src="docs/assets/measured-results-light.svg" alt="Time on Seaweed Block relative to a local disk: npm ci 1.00, git clone 1.02, untar 100,000 files 1.04, cold find and stat 0.97, 2,000 create plus write plus fsync 1.39, guest fsync median 1.18." width="100%">
+</picture>
+
+Lab runs, median of 3; not SLOs. Workloads: Firecracker microVMs (4 vCPU, 4 GiB) on one bare-metal host over
+NVMe/TCP loopback, against a local file-backed disk. The two `fsync` rows marked "ublk" come from a later run on the
+same host with the ublk frontend, after the group-commit fix
+([#173](https://github.com/seaweedfs/seaweed-block/pull/173)). The chart is drawn from
+[measured-results.csv](docs/assets/measured-results.csv) by `scripts/readme-chart.py`.
+
+| Measurement | Seaweed Block | Local disk |
+|---|---|---|
+| `npm ci` (617 packages, offline) / `git clone` (Go 1.23, local) | 2.14 s / 7.10 s | 2.14 s / 6.99 s |
+| Untar 100,000 files / cold `find` + `stat` over them | 1.10 s / 0.32 s | 1.06 s / 0.33 s |
+| 2,000 × create + write + `fsync` (ublk) | 8.48 s | 6.11 s |
+| Guest `fsync` median, fio 4 KiB random write, one at a time (ublk) | 3.23 ms | 2.74 ms |
+| Snapshot of a 10 GiB volume (2,560 chunks) | 0.18 ms | |
+| Two-host lifecycle (pre-release): create, snapshot, fork, move, stale holder, delete, GC | 35 of 35 checks | |
+
+The snapshot row is a host-side proxy without network latency, guest `fsync` or the block frontend. The two-host
+lifecycle row is a pre-release run that included fork (removed from this release) and the earlier GC. The remaining
+cost is `fsync`: a median of 3.23 ms against 2.74 ms local with ublk (3.59 ms over NVMe/TCP loopback).
+[Workspace measurements](docs/workspace-measurements.md) has every number, the FUSE comparison and how each was
+measured.
+
+## How it compares
+
+By design category; the other columns summarize what representative projects in each category state in their own
+public documentation, and a given product may differ.
+
+| | Seaweed Block | Replicated block storage for Kubernetes | Block devices in a distributed storage cluster | Hosted sandbox disks on object storage |
+|---|---|---|---|---|
+| A write is acknowledged | on the local WAL of the host that serves the volume | after the replicas complete it | after the primary has its replicas' confirmation | from a local cache, uploaded in the background |
+| Snapshots live | in your SeaweedFS, as shared 4 MiB chunks | with the replicas; backups go to an external store | in the cluster's pool | in the provider's object storage |
+| Restore | a new volume that reads the snapshot's chunks on first use | a new volume from a snapshot or backup | a rollback in place, or a copy-on-write clone | in place, replacing the writable layer |
+| Two writers are prevented by | an epoch authority and HEAD updates conditional on `{gen, epoch}` | one attachment per volume | an exclusive lock that a new holder breaks by blocklisting the old one | not stated |
+| A lost host loses | the writes since the last cut (one replica) | nothing the other replicas hold | nothing the other replicas hold | not stated |
+| Kubernetes | CSI driver (alpha), and standalone without it | runs on Kubernetes | optional CSI driver | not part of it |
+| Self-hosted | yes | yes | yes | no |
+
+## Status and limits
+
+- **v1.0.0 supports** the single-replica volume (`--durable-impl walstore-chunk`), backed up to SeaweedFS with
+  snapshots, restore, moves and volume delete. New volumes are at most 256 GiB. See the
+  [release note](docs/releases/v1.0.0.md) and its [known limits](docs/releases/v1.0.0.md#known-limits).
+- **Replicated volumes** are a preview ([replicated volumes preview](docs/releases/replicated-volumes-preview.md)).
+- **Kubernetes** is an alpha, for supported lab clusters ([Kubernetes status](docs/kubernetes-status.md)).
+- **Planned for v1.0.1:** larger volumes, a troubleshooting check and page, and an interactive `sw-block shell`.
 
 ## Agent workspace disks: chunk lifecycle
 
@@ -180,8 +175,7 @@ helm uninstall sw-block --namespace kube-system
 bash scripts/uninstall-k8s-alpha.sh "$PWD" && bash scripts/verify-helm-cleanup.sh
 ```
 
-
-## Status
+## Detailed status
 
 | Area | Status |
 |---|---|
@@ -260,6 +254,11 @@ go test ./cmd/sw-block ./core/ops ./core/csi ./core/launcher ./core/host/master 
 
 The full `go test ./...` sweep may include in-progress packages outside the
 release gate. `scripts/activate-k8s-alpha.sh` remains for local images.
+
+## Community
+
+Questions and bug reports: [GitHub Issues](https://github.com/seaweedfs/seaweed-block/issues). Seaweed Block builds on
+[SeaweedFS](https://github.com/seaweedfs/seaweedfs).
 
 ## License
 
