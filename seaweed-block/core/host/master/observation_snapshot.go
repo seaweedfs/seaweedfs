@@ -10,6 +10,7 @@ import (
 	"github.com/seaweedfs/seaweed-block/core/authority"
 	"github.com/seaweedfs/seaweed-block/core/lifecycle"
 	"github.com/seaweedfs/seaweed-block/core/ops"
+	"github.com/seaweedfs/seaweed-block/internal/buildinfo"
 )
 
 // ObservationSnapshot returns a read-only, operator-facing view of the
@@ -18,6 +19,7 @@ import (
 // Kubernetes.
 func (h *Host) ObservationSnapshot(now time.Time) ops.ClusterEvidence {
 	cluster := ops.NewClusterEvidence(now)
+	cluster.ProductRevision = buildinfo.Revision()
 	snapshot, ok := h.LifecycleSnapshot()
 	if !ok {
 		return cluster

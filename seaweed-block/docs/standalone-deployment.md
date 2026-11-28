@@ -768,3 +768,8 @@ A restore makes a new volume from a snapshot. The new volume reads every chunk i
 - **v2's own writes stay in v2:** the source's snapshot never changes.
 - **Deleting v2 releases the source snapshot:** `ops chunk volume-delete` of v2 removes it from the snapshot's dependents.
 - **`ops chunk release` is a repair step, not part of this procedure.** `sw-block ops chunk release --master MASTER --source v1 --target v2 --chunk-filer FILER` removes a restore target from its source snapshot's dependents. It works only when the target no longer names the source's chunks (it was deleted), or when the target never got its first HEAD (an interrupted restore). In the second case it first tombstones the target's name, so that name can never be created. A live target is refused with `target_live`.
+
+
+### Comparing master and holder revisions
+
+`ClusterEvidenceService.GetClusterStatus.product_revision` and the holder's local `GET /status?volume=<name>` field `Version` both report the component-independent VCS revision from buildinfo. Compare these values to check for different source revisions; the holder field is read on its host through the existing loopback status endpoint. Neither value is carried in `HeartbeatReport`. An absent or `unknown` value means provenance is unavailable: even two `unknown` values do not establish equal builds. A matching revision does not prove byte-identical binaries or a clean working tree; the daemon's `--version` also reports whether its source was modified. These fields are diagnostic and do not affect readiness, leases or admissions.
