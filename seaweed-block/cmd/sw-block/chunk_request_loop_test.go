@@ -107,7 +107,7 @@ const (
 	cutUnknown    = `{"code":"outcome_unknown","message":"storage: chunk HEAD CAS outcome unknown","retryable":true}`
 )
 
-// B2 (V1-SPEC r2.439): a snapshot whose work outlasts one request finishes across requests, every request carrying
+// The request loop: a snapshot whose work outlasts one request finishes across requests, every request carrying
 // the same body. The server answers a name it already holds from HEAD (TestLayoutProviderSnapshotVolume in
 // core/frontend/durable: a repeat of "daily" keeps the first CreatedNs), so a snapshot committed during a timed-out
 // request is found by the next one, not taken again.
@@ -176,7 +176,7 @@ func TestChunkLoopStopsOnANonRetryableRefusal(t *testing.T) {
 	}
 }
 
-// A --timeout within the per-request bound sends one request, as before B2.
+// A --timeout within the per-request bound sends one request, as before the loop.
 func TestChunkTimeoutWithinTheBoundSendsOneRequest(t *testing.T) {
 	shortLoop(t, 10*time.Second, 20*time.Millisecond, 20*time.Millisecond)
 	s := &scripted{replies: []scriptedReply{{503, timedOut}, {200, published}}}

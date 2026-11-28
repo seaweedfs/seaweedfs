@@ -42,7 +42,7 @@ func chunkMinRequest() time.Duration { return min(time.Second, chunkRequestBound
 // cannot take a request's time (2 s; less when the bound is short, as in tests).
 func chunkReadBound() time.Duration { return min(2*time.Second, chunkRequestBound/10) }
 
-// chunkPostLoop is B2 of the cut budget (v1.0.1, V1-SPEC r2.439): a cut,
+// chunkPostLoop is the cut budget's request loop (v1.0.1): a cut,
 // snapshot or detach whose work outlasts the server's bound on one request
 // (chunkRequestBound) finishes across requests. Each request carries the same
 // body; the server answers a snapshot name it already holds from HEAD, so a
