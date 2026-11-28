@@ -7,16 +7,27 @@ import (
 )
 
 func TestDeleteSafety_UntimedCleanupCannotProveFreshness(t *testing.T) {
-	decision := EvaluateSwBlockVolumeDeleteSafety(SwBlockVolumeDeleteSafetyFacts{
-		DeleteRequested: true, FinalizerPresent: true,
-		ObservedAt: time.Date(2026, 11, 17, 0, 0, 0, 0, time.UTC), MaxEvidenceAge: 15 * time.Minute,
-		Cleanup: &CleanupEvidence{Status: ObservationStatusOK, EvidenceRef: "untimed-cleanup.txt"},
-	})
-	if decision.FinalizerReleaseAllowed || decision.Decision != ManagedVolumeActionDecisionUnknown {
-		t.Fatalf("untimed cleanup accepted as fresh: %+v; require UNKNOWN and no finalizer release", decision)
-	}
-	if decision.Reason != ReasonCleanupEvidenceStale || !stringSliceContains(decision.MissingFacts, "cleanup.freshness") || decision.SafeNextAction != ManagedVolumeActionVerifyCleanup {
-		t.Fatalf("missing freshness must request cleanup verification: %+v", decision)
+	now := time.Date(2026, 11, 17, 0, 0, 0, 0, time.UTC)
+	for _, tt := range []struct {
+		name                    string
+		cleanupAt, evaluationAt time.Time
+	}{
+		{"cleanup_time_missing", time.Time{}, now},
+		{"evaluation_time_missing", now, time.Time{}},
+		{"both_times_missing", time.Time{}, time.Time{}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			decision := EvaluateSwBlockVolumeDeleteSafety(SwBlockVolumeDeleteSafetyFacts{
+				DeleteRequested: true, FinalizerPresent: true, ObservedAt: tt.evaluationAt, MaxEvidenceAge: 15 * time.Minute,
+				Cleanup: &CleanupEvidence{Status: ObservationStatusOK, ObservedAt: tt.cleanupAt, EvidenceRef: "cleanup-summary.txt"},
+			})
+			if decision.FinalizerReleaseAllowed || decision.Decision != ManagedVolumeActionDecisionUnknown {
+				t.Fatalf("missing timestamp accepted as fresh: %+v; require UNKNOWN and no finalizer release", decision)
+			}
+			if decision.Reason != ReasonCleanupEvidenceStale || !stringSliceContains(decision.MissingFacts, "cleanup.freshness") || decision.SafeNextAction != ManagedVolumeActionVerifyCleanup {
+				t.Fatalf("missing freshness must request cleanup verification: %+v", decision)
+			}
+		})
 	}
 }
 

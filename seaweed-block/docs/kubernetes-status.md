@@ -126,7 +126,8 @@ These are narrow alpha claims tied to documented gates. See
   report a `SwBlockVolume` deletion as releasable despite the status projection's
   15-minute evidence age bound ([#188](https://github.com/seaweedfs/seaweed-block/issues/188)).
   Supply a real observation timestamp in the cleanup summary. The v1.0.1 fix
-  reports UNKNOWN with missing `cleanup.freshness` when that timestamp is absent;
+  reports UNKNOWN with missing `cleanup.freshness` when either the cleanup or
+  evaluation timestamp is absent;
   the next action is to verify cleanup again. This is a Kubernetes status
   projection defect; no product delete acts on this decision.
 

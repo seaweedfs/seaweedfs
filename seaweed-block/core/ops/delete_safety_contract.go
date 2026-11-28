@@ -161,11 +161,8 @@ func cleanupEvidenceStale(facts SwBlockVolumeDeleteSafetyFacts) bool {
 	if facts.Cleanup == nil || facts.MaxEvidenceAge <= 0 {
 		return false
 	}
-	if facts.Cleanup.ObservedAt.IsZero() {
-		return true // An enabled age bound requires a timestamp to prove freshness.
-	}
-	if facts.ObservedAt.IsZero() {
-		return false
+	if facts.Cleanup.ObservedAt.IsZero() || facts.ObservedAt.IsZero() {
+		return true // An enabled age bound requires both timestamps to prove freshness.
 	}
 	return facts.Cleanup.ObservedAt.Add(facts.MaxEvidenceAge).Before(facts.ObservedAt)
 }
