@@ -816,9 +816,10 @@ passes as the cleaning cursor advances; a probe does not bypass an active cut.
 Each object is marked conditionally on its planned tag and deleted conditionally
 on that mark. An object reused by a successor defeats those late writes.
 
-The bounded pass retains an in-process phase, shard and name cursor. Its next
-pass resumes there after a timeout and wraps to the beginning after the last
-shard. Restarting the process resets the cursor. Every new pass re-reads tags and
+The bounded pass retains in-process segment and chunk shard/name progress. Each
+new session starts at the first root before resuming that progress: a snapshot
+may have been deleted since the previous session. It wraps to the beginning
+after the last shard. Restarting the process resets the cursor. Every new pass re-reads tags and
 HEAD; the cursor carries no authority. Tag reads run with bounded concurrency,
 and a shard's reachable set is resolved once against that session's initial
 root set. Snapshot deletes keep that conservative superset until the session

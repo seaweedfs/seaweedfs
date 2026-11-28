@@ -2,10 +2,11 @@ package durable
 
 import (
 	"context"
-	"github.com/seaweedfs/seaweed-block/core/storage"
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/seaweedfs/seaweed-block/core/storage"
 )
 
 func TestScheduledSnapshotDueNowUsesExistingLoop(t *testing.T) {
@@ -50,6 +51,34 @@ func TestScheduledSnapshotDueNowUsesExistingLoop(t *testing.T) {
 		<-done
 		if trigger.ScheduleSnapshotNow("v1") {
 			t.Fatal("trigger accepted an ended loop")
+		}
+	})
+}
+
+func TestScheduledSnapshotDueNowRefusesEndedWorkerWithBackgroundAlive(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		background := make(chan struct{})
+		worker := make(chan struct{})
+		slot := &snapshotSlot{s: newSnapshotSchedule("v1", 24*time.Hour, time.Now()), dueNow: make(chan struct{}, 1)}
+		p := &DurableProvider{volumes: map[string]*volHandle{"v1": {snapshots: slot, chunkStop: cancel, chunkDone: background}}}
+		current := true
+		go func() {
+			defer close(worker)
+			p.chunkSnapshotLoop(ctx, "v1", &progressLoopLayer{}, func() bool { return current }, slot, nil)
+		}()
+		synctest.Wait()
+		current = false
+		slot.dueNow <- struct{}{}
+		<-worker
+		if p.ScheduleSnapshotNow("v1") {
+			t.Fatal("queued into ended snapshot worker while background group stayed alive")
+		}
+		select {
+		case <-background:
+			t.Fatal("test closed aggregate background")
+		default:
 		}
 	})
 }

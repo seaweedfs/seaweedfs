@@ -26,11 +26,12 @@ type CleanResult struct {
 // and validates HEAD; no cached safety decision survives the pass. Completing
 // the last shard wraps to roots so earlier/new names are revisited next time.
 type cleanCursor struct {
-	mu        sync.Mutex
-	phase     int // roots, segments, chunks
-	shard     string
-	after     string
-	poolAfter string
+	mu           sync.Mutex
+	phase        int // roots, segments, chunks
+	shard        string
+	after        string
+	segmentAfter string
+	poolAfter    string
 }
 
 func (c *BCatalog) cleaningCursor(v VolumeRef) *cleanCursor {
@@ -60,12 +61,13 @@ func (c *BCatalog) RemoveUnreachableAll(ctx context.Context, v VolumeRef, me lay
 		return res, err
 	}
 	cleaner := layout.NewCleaner(s, r, s, me, session)
-	// A resumed chunk cursor still starts this session with a metadata pass:
-	// cuts between bounded passes may have left additional unnamed roots.
-	if cur.phase == 2 {
-		cur.phase = 0
-		cur.after = ""
+	// Every new session starts at the first root: between sessions an operator
+	// may un-name one whose segments this session would otherwise remove first.
+	// Preserve segment/chunk progress, but never carry a root-phase view forward.
+	if cur.phase == 1 {
+		cur.segmentAfter = cur.after
 	}
+	cur.phase, cur.after = 0, ""
 	for cur.phase < 2 {
 		if err := ctx.Err(); err != nil {
 			return res, err
@@ -102,6 +104,11 @@ func (c *BCatalog) RemoveUnreachableAll(ctx context.Context, v VolumeRef, me lay
 		if uint32(len(names)) < cleanPage {
 			cur.phase++
 			cur.after = ""
+			if cur.phase == 1 {
+				cur.after = cur.segmentAfter
+			} else {
+				cur.segmentAfter = ""
+			}
 		}
 	}
 	shards, err := s.List(ctx, path.Join(c.base, v.Dir(), layout.PoolDir))

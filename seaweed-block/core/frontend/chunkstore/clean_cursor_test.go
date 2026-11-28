@@ -1,6 +1,7 @@
 package chunkstore
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"path"
@@ -9,6 +10,65 @@ import (
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/filerpb"
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/layout"
 )
+
+func TestCleaningSegmentResumeReplansRootsBeforeRemovingSegments(t *testing.T) {
+	ctx := context.Background()
+	previousPage := cleanPage
+	cleanPage = 1
+	t.Cleanup(func() { cleanPage = previousPage })
+	c, v, s, _ := cleanFixture(t)
+	h, _, _ := s.ReadHead(ctx)
+	oldRoot := *h.Current
+	x := layout.NameChunk(1, bytes.Repeat([]byte{7}, 4096))
+	yData := bytes.Repeat([]byte{8}, 4096)
+	y := layout.NameChunk(1, yData)
+	m1 := map[uint64]layout.Ref{1: {Owner: v.Name, OwnerID: v.ID, Chunk: x}}
+	m2 := map[uint64]layout.Ref{1: {Owner: v.Name, OwnerID: v.ID, Chunk: y}}
+	commitImage(t, s, v.Name, "next", m1, m2, map[uint64][]byte{1: yData}, 2, "")
+	f := &cleaningListHook{Filer: c.f}
+	c.f = f
+	interrupt := true
+	f.before = func(dir, after string) error {
+		if dir == path.Join(s.root, layout.SegDir) {
+			if interrupt {
+				if after != "" {
+					return context.DeadlineExceeded
+				}
+				return nil // finish one segment page before interruption
+			}
+			if _, found, err := s.Stat(ctx, oldRoot.Path()); err != nil || found {
+				t.Fatalf("segment resume preceded removal of un-named root: found=%t err=%v", found, err)
+			}
+		}
+		return nil
+	}
+	if _, _, err := cleanVia(ctx, c, v, cleanHolder); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("interrupt: %v", err)
+	}
+	if c.cleaningCursor(v).phase != 1 {
+		t.Fatal("did not interrupt inside segment phase")
+	}
+	if c.cleaningCursor(v).after == "" {
+		t.Fatal("interruption did not retain segment progress")
+	}
+	if _, err := c.DeleteSnapshot(ctx, v, "s"); err != nil {
+		t.Fatal(err)
+	}
+	interrupt = false
+	if _, _, err := cleanVia(ctx, c, v, cleanHolder); err != nil {
+		t.Fatal(err)
+	}
+	_, r, _ := c.open(v)
+	h, _, _ = s.ReadHead(ctx)
+	img, err := r.Open(ctx, *h.Current)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := img.Chunk(ctx, 1)
+	if err != nil || !bytes.Equal(got.Data, yData) {
+		t.Fatalf("live image: %v %v", got, err)
+	}
+}
 
 type cleaningListHook struct {
 	Filer

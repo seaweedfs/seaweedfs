@@ -192,9 +192,11 @@ func earlier(a, b time.Time) time.Time {
 // snapshotSlot guards one running loop's schedule: the loop records
 // outcomes, status readers read it.
 type snapshotSlot struct {
-	mu     sync.Mutex
-	s      *snapshotSchedule
-	dueNow chan struct{} // coalesced explicit trigger; set before the loop starts
+	mu         sync.Mutex
+	s          *snapshotSchedule
+	dueNow     chan struct{} // coalesced explicit trigger; set before the loop starts
+	workerDone chan struct{} // the snapshot worker, not the aggregate background group
+	workerCtx  context.Context
 }
 
 // ScheduleSnapshotNow asks the existing daily/weekly loop for an attempt now.
@@ -208,6 +210,16 @@ func (p *DurableProvider) ScheduleSnapshotNow(volumeID string) bool {
 	}
 	select {
 	case <-h.chunkDone:
+		return false
+	default:
+	}
+	h.snapshots.mu.Lock()
+	defer h.snapshots.mu.Unlock()
+	if h.snapshots.workerDone == nil || h.snapshots.workerCtx.Err() != nil {
+		return false
+	}
+	select {
+	case <-h.snapshots.workerDone:
 		return false
 	default:
 	}
@@ -243,6 +255,11 @@ func (sl *snapshotSlot) record(now time.Time, err error) {
 // recorded. chunkBackground joins it with its other workers
 // (INV-MAINT-JOIN).
 func (p *DurableProvider) chunkSnapshotLoop(ctx context.Context, volumeID string, layer storage.ChunkLayer, current func() bool, slot *snapshotSlot, attempted func(storage.ChunkLayerStats, storage.ChunkLayerStats, error)) {
+	slot.mu.Lock()
+	workerDone := make(chan struct{})
+	slot.workerDone, slot.workerCtx = workerDone, ctx
+	slot.mu.Unlock()
+	defer close(workerDone)
 	timer := time.NewTimer(time.Until(slot.due()))
 	defer timer.Stop()
 	timeout := 2 * p.cfg.ChunkCutTimeout
