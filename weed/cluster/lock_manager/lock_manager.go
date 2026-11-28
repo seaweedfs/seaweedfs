@@ -278,23 +278,10 @@ func (lm *LockManager) SelectLocks(selectFn func(key string) bool) (locks []*Loc
 func (lm *LockManager) InsertLock(path string, expiredAtNs int64, token string, prevToken string, owner string, generation int64, seq int64) (leaseExpires int64, accepted bool) {
 	lm.accessLock.Lock()
 	defer lm.accessLock.Unlock()
-
-	if expiredAtNs <= time.Now().UnixNano() || lm.wasRemoved(path, token) {
-		return 0, false
+	if lock := lm.insertCopyLocked(path, expiredAtNs, token, prevToken, owner, generation, seq, false); lock != nil {
+		return lock.ExpiredAtNs, true
 	}
-
-	if existing, found := lm.locks[path]; found && existing.ExpiredAtNs > time.Now().UnixNano() {
-		if compareMutationVersion(generation, seq, existing.Generation, existing.Seq) <= 0 {
-			glog.V(4).Infof("lock %s: rejecting stale transfer gen=%d seq=%d (current gen=%d seq=%d)", path, generation, seq, existing.Generation, existing.Seq)
-			return 0, false
-		}
-		if leaseID(existing.Token) == leaseID(token) {
-			expiredAtNs = max(expiredAtNs, existing.ExpiredAtNs)
-		}
-	}
-	lm.locks[path] = &Lock{Token: token, PrevToken: prevToken, ExpiredAtNs: expiredAtNs, Owner: owner, Generation: generation, Seq: seq, replicated: true}
-	lm.advanceGenerationFloor(generation)
-	return expiredAtNs, true
+	return 0, false
 }
 
 // InsertBackupLock inserts or updates a lock as a backup copy.
@@ -304,35 +291,34 @@ func (lm *LockManager) InsertLock(path string, expiredAtNs int64, token string, 
 func (lm *LockManager) InsertBackupLock(path string, expiredAtNs int64, token string, prevToken string, owner string, generation int64, seq int64) {
 	lm.accessLock.Lock()
 	defer lm.accessLock.Unlock()
+	lm.insertCopyLocked(path, expiredAtNs, token, prevToken, owner, generation, seq, true)
+}
 
-	if expiredAtNs <= time.Now().UnixNano() || lm.wasRemoved(path, token) {
-		return
+// insertCopyLocked runs under accessLock. It rejects a copy that is expired,
+// released, or not newer than the live lock, and never shortens the same lease.
+func (lm *LockManager) insertCopyLocked(path string, expiredAtNs int64, token, prevToken, owner string, generation, seq int64, asBackup bool) *Lock {
+	now := time.Now().UnixNano()
+	if expiredAtNs <= now || lm.wasRemoved(path, token) {
+		return nil
 	}
-
-	if existing, found := lm.locks[path]; found && existing.ExpiredAtNs > time.Now().UnixNano() {
+	lock := &Lock{Token: token, PrevToken: prevToken, ExpiredAtNs: expiredAtNs, Owner: owner, IsBackup: asBackup, Generation: generation, Seq: seq, replicated: true}
+	if existing, found := lm.locks[path]; found && existing.ExpiredAtNs > now {
 		if compareMutationVersion(generation, seq, existing.Generation, existing.Seq) <= 0 {
-			glog.V(4).Infof("backup lock %s: rejecting stale gen=%d seq=%d (current gen=%d seq=%d)", path, generation, seq, existing.Generation, existing.Seq)
-			return
+			glog.V(4).Infof("lock %s: rejecting stale copy gen=%d seq=%d (current gen=%d seq=%d)", path, generation, seq, existing.Generation, existing.Seq)
+			return nil
 		}
-		if leaseID(existing.Token) == leaseID(token) {
-			expiredAtNs = max(expiredAtNs, existing.ExpiredAtNs)
+		sameLease := leaseID(existing.Token) == leaseID(token)
+		if sameLease {
+			lock.ExpiredAtNs = max(expiredAtNs, existing.ExpiredAtNs)
 		}
-		lm.locks[path] = &Lock{
-			Token:       token,
-			PrevToken:   prevToken,
-			ExpiredAtNs: expiredAtNs,
-			Owner:       owner,
-			IsBackup:    existing.IsBackup,
-			Generation:  generation,
-			Seq:         seq,
-			replicated:  true,
-			handoff:     existing.handoff && leaseID(existing.Token) == leaseID(token),
+		if asBackup {
+			lock.IsBackup = existing.IsBackup
+			lock.handoff = existing.handoff && sameLease
 		}
-		lm.advanceGenerationFloor(generation)
-		return
 	}
-	lm.locks[path] = &Lock{Token: token, PrevToken: prevToken, ExpiredAtNs: expiredAtNs, Owner: owner, IsBackup: true, Generation: generation, Seq: seq, replicated: true}
+	lm.locks[path] = lock
 	lm.advanceGenerationFloor(generation)
+	return lock
 }
 
 // markReplicated must precede sending a copy. If release won the race, skip
