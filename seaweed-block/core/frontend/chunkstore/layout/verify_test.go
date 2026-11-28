@@ -46,7 +46,7 @@ func putImage(t *testing.T, m *memStore, vol string, data map[uint64]string, bor
 	manifest := map[uint64]Ref{}
 	for i, d := range data {
 		c := NameChunk(i, []byte(d))
-		m.obj[path.Join(vbase, vol, c.Path())] = []byte(d)
+		m.obj[path.Join(vbase, VolumeDir(vol, vid(vol, 0)), c.Path())] = []byte(d)
 		manifest[i] = Ref{Owner: vol, OwnerID: vid(vol, 0), Chunk: c}
 	}
 	for i, r := range borrowed {
@@ -57,13 +57,13 @@ func putImage(t *testing.T, m *memStore, vol string, data map[uint64]string, bor
 		t.Fatal(err)
 	}
 	for n, b := range segs {
-		m.obj[path.Join(vbase, vol, n.Path())] = b
+		m.obj[path.Join(vbase, VolumeDir(vol, vid(vol, 0)), n.Path())] = b
 	}
 	rn, rb, err := NameRoot(root)
 	if err != nil {
 		t.Fatal(err)
 	}
-	m.obj[path.Join(vbase, vol, rn.Path())] = rb
+	m.obj[path.Join(vbase, VolumeDir(vol, vid(vol, 0)), rn.Path())] = rb
 	return rn
 }
 
@@ -81,7 +81,7 @@ func vputVolume(t *testing.T, m *memStore, vol string, id VolumeID) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	m.obj[path.Join(vbase, vol, VolumeName)] = b
+	m.obj[path.Join(vbase, VolumeDir(vol, id), VolumeName)] = b
 }
 
 func putHead(t *testing.T, m *memStore, vol string, cur *RootName, snaps map[string]Snapshot) {
@@ -92,7 +92,7 @@ func putHead(t *testing.T, m *memStore, vol string, cur *RootName, snaps map[str
 	if err != nil {
 		t.Fatal(err)
 	}
-	m.obj[path.Join(vbase, vol, HeadName)] = b
+	m.obj[path.Join(vbase, VolumeDir(vol, vid(vol, 0)), HeadName)] = b
 }
 
 func newVol(t *testing.T) (*memStore, RootName) {
@@ -105,7 +105,7 @@ func newVol(t *testing.T) (*memStore, RootName) {
 func run(t *testing.T, m *memStore, opts VerifyOptions) VerifyResult {
 	t.Helper()
 	opts.List = m.list
-	r, err := Verify(context.Background(), vbase, "v1", m.fetch, opts)
+	r, err := Verify(context.Background(), vbase, VolumeDir("v1", vid("v1", 0)), m.fetch, opts)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -129,7 +129,7 @@ func TestVerifyCleanVolume(t *testing.T) {
 }
 
 func chunkPath(i uint64, d string) string {
-	return path.Join(vbase, "v1", NameChunk(i, []byte(d)).Path())
+	return path.Join(vbase, VolumeDir("v1", vid("v1", 0)), NameChunk(i, []byte(d)).Path())
 }
 
 func TestVerifyFindsMissingAndCorrupt(t *testing.T) {
@@ -137,18 +137,18 @@ func TestVerifyFindsMissingAndCorrupt(t *testing.T) {
 	delete(m.obj, chunkPath(7, "bbbb"))
 	m.obj[chunkPath(0, "aaaa")] = []byte("XXXX")
 	r := run(t, m, VerifyOptions{Depth: DepthFull})
-	if c := classes(r); !strings.Contains(c, "MISSING v1/pool/0/7-") || !strings.Contains(c, "CORRUPT v1/pool/0/0-") || len(r.Findings) != 2 {
+	if c := classes(r); !strings.Contains(c, "MISSING v1-76310000/pool/0/7-") || !strings.Contains(c, "CORRUPT v1-76310000/pool/0/0-") || len(r.Findings) != 2 {
 		t.Fatalf("full depth: %s", c)
 	}
 	// names depth: presence only, by design (the bytes are not read)
 	r = run(t, m, VerifyOptions{Depth: DepthNames})
-	if c := classes(r); !strings.Contains(c, "MISSING v1/pool/0/7-") || strings.Contains(c, "CORRUPT") {
+	if c := classes(r); !strings.Contains(c, "MISSING v1-76310000/pool/0/7-") || strings.Contains(c, "CORRUPT") {
 		t.Fatalf("names depth: %s", c)
 	}
 	// a corrupt root and a missing segment
 	m2, rn2 := newVol(t)
-	m2.obj[path.Join(vbase, "v1", rn2.Path())] = []byte("not a root")
-	if c := classes(run(t, m2, VerifyOptions{})); !strings.Contains(c, "CORRUPT v1/root/") {
+	m2.obj[path.Join(vbase, VolumeDir("v1", vid("v1", 0)), rn2.Path())] = []byte("not a root")
+	if c := classes(run(t, m2, VerifyOptions{})); !strings.Contains(c, "CORRUPT v1-76310000/root/") {
 		t.Fatalf("corrupt root: %s", c)
 	}
 	m3, _ := newVol(t)
@@ -157,7 +157,7 @@ func TestVerifyFindsMissingAndCorrupt(t *testing.T) {
 			delete(m3.obj, p)
 		}
 	}
-	if c := classes(run(t, m3, VerifyOptions{})); !strings.Contains(c, "MISSING v1/seg/1-") {
+	if c := classes(run(t, m3, VerifyOptions{})); !strings.Contains(c, "MISSING v1-76310000/seg/1-") {
 		t.Fatalf("missing segment: %s", c)
 	}
 	_ = rn
@@ -165,13 +165,13 @@ func TestVerifyFindsMissingAndCorrupt(t *testing.T) {
 
 func TestVerifyHeadMissingOrMalformedIsIncomplete(t *testing.T) {
 	m, _ := newVol(t)
-	delete(m.obj, path.Join(vbase, "v1", HeadName))
+	delete(m.obj, path.Join(vbase, VolumeDir("v1", vid("v1", 0)), HeadName))
 	r := run(t, m, VerifyOptions{Orphans: true})
-	if r.Complete || classes(r) != "MISSING v1/HEAD" || r.OrphansChecked {
+	if r.Complete || classes(r) != "MISSING v1-76310000/HEAD" || r.OrphansChecked {
 		t.Fatalf("no HEAD: %+v", r)
 	}
-	m.obj[path.Join(vbase, "v1", HeadName)] = []byte("{")
-	if r = run(t, m, VerifyOptions{}); r.Complete || !strings.HasPrefix(classes(r), "MALFORMED v1/HEAD") {
+	m.obj[path.Join(vbase, VolumeDir("v1", vid("v1", 0)), HeadName)] = []byte("{")
+	if r = run(t, m, VerifyOptions{}); r.Complete || !strings.HasPrefix(classes(r), "MALFORMED v1-76310000/HEAD") {
 		t.Fatalf("bad HEAD: %+v", r)
 	}
 }
@@ -184,7 +184,7 @@ func TestVerifyWalksSnapshotRoots(t *testing.T) {
 		t.Fatalf("with snapshot: %+v", r)
 	}
 	delete(m.obj, chunkPath(2, "ssss"))
-	if c := classes(run(t, m, VerifyOptions{})); c != "MISSING v1/pool/0/"+NameChunk(2, []byte("ssss")).String() {
+	if c := classes(run(t, m, VerifyOptions{})); c != "MISSING v1-76310000/pool/0/"+NameChunk(2, []byte("ssss")).String() {
 		t.Fatalf("snapshot-only chunk: %s", c)
 	}
 }
@@ -192,10 +192,10 @@ func TestVerifyWalksSnapshotRoots(t *testing.T) {
 func TestVerifyOrphans(t *testing.T) {
 	m, _ := newVol(t)
 	extra := NameChunk(9, []byte("zzzz"))
-	m.obj[path.Join(vbase, "v1", extra.Path())] = []byte("zzzz")
-	m.obj[path.Join(vbase, "v1", SegDir, "garbage")] = []byte("x")
+	m.obj[path.Join(vbase, VolumeDir("v1", vid("v1", 0)), extra.Path())] = []byte("zzzz")
+	m.obj[path.Join(vbase, VolumeDir("v1", vid("v1", 0)), SegDir, "garbage")] = []byte("x")
 	r := run(t, m, VerifyOptions{Orphans: true})
-	if c := classes(r); c != "ORPHAN v1/"+extra.Path()+"; MALFORMED v1/seg/garbage" && c != "MALFORMED v1/seg/garbage; ORPHAN v1/"+extra.Path() {
+	if c := classes(r); c != "ORPHAN v1-76310000/"+extra.Path()+"; MALFORMED v1-76310000/seg/garbage" && c != "MALFORMED v1-76310000/seg/garbage; ORPHAN v1-76310000/"+extra.Path() {
 		t.Fatalf("orphans: %s", c)
 	}
 	if r = run(t, m, VerifyOptions{}); len(r.Findings) != 0 || r.OrphansChecked {
@@ -209,33 +209,33 @@ func TestVerifyDependentReachIsNotOrphanAndUnreadableDependentSuppresses(t *test
 	snap := putImage(t, m, "v1", map[uint64]string{4: "dddd"}, nil)
 	putHead(t, m, "v1", &cur, map[string]Snapshot{"s1": {Root: snap, Dependents: []Dependent{{Target: "v2", TargetID: vid("v2", 0), Root: snap}}}})
 	borrowed := NameChunk(5, []byte("eeee"))
-	m.obj[path.Join(vbase, "v1", borrowed.Path())] = []byte("eeee") // only v2 names it
+	m.obj[path.Join(vbase, VolumeDir("v1", vid("v1", 0)), borrowed.Path())] = []byte("eeee") // only v2 names it
 	v2 := putImage(t, m, "v2", nil, map[uint64]Ref{5: {Owner: "v1", OwnerID: vid("v1", 0), Chunk: borrowed}})
 	putHead(t, m, "v2", &v2, nil)
 	if r := run(t, m, VerifyOptions{Orphans: true}); !r.Complete || len(r.Findings) != 0 || !r.OrphansChecked {
 		t.Fatalf("a chunk only the dependent names is not an orphan: %+v", r)
 	}
-	head2 := m.obj[path.Join(vbase, "v2", HeadName)]
-	delete(m.obj, path.Join(vbase, "v2", HeadName))
+	head2 := m.obj[path.Join(vbase, VolumeDir("v2", vid("v2", 0)), HeadName)]
+	delete(m.obj, path.Join(vbase, VolumeDir("v2", vid("v2", 0)), HeadName))
 	if r := run(t, m, VerifyOptions{Orphans: true}); r.Complete || r.OrphansChecked || len(r.Findings) != 0 {
 		t.Fatalf("an unreadable dependent must suppress orphans: %+v", r)
 	}
 	// v2 created again under the same name (new id): no longer a dependent, so the borrowed chunk is an orphan
-	m.obj[path.Join(vbase, "v2", HeadName)] = head2
+	m.obj[path.Join(vbase, VolumeDir("v2", vid("v2", 0)), HeadName)] = head2
 	vputVolume(t, m, "v2", vid("v2", 1))
-	if r := run(t, m, VerifyOptions{Orphans: true}); !r.Complete || classes(r) != "ORPHAN v1/"+borrowed.Path() {
+	if r := run(t, m, VerifyOptions{Orphans: true}); !r.Complete || classes(r) != "ORPHAN v1-76310000/"+borrowed.Path() {
 		t.Fatalf("a re-created target matches no dependent: %+v", r)
 	}
 }
 
 func TestVerifyVolumeRecordAndHeadID(t *testing.T) {
 	m, _ := newVol(t)
-	delete(m.obj, path.Join(vbase, "v1", VolumeName))
-	if r := run(t, m, VerifyOptions{}); r.Complete || classes(r) != "MISSING v1/VOLUME" {
+	delete(m.obj, path.Join(vbase, VolumeDir("v1", vid("v1", 0)), VolumeName))
+	if r := run(t, m, VerifyOptions{}); r.Complete || classes(r) != "MISSING v1-76310000/VOLUME" {
 		t.Fatalf("no VOLUME: %+v", r)
 	}
 	vputVolume(t, m, "v1", vid("v1", 9)) // a VOLUME of another id: HEAD names v1's first id
-	if r := run(t, m, VerifyOptions{}); r.Complete || !strings.HasPrefix(classes(r), "MALFORMED v1/HEAD") {
+	if r := run(t, m, VerifyOptions{}); r.Complete || !strings.HasPrefix(classes(r), "MALFORMED v1-76310000/HEAD") {
 		t.Fatalf("HEAD of another volume id: %+v", r)
 	}
 }
@@ -247,12 +247,12 @@ func TestVerifyChunkOwnerIdentity(t *testing.T) {
 	snap := putImage(t, m2, "v1", nil, map[uint64]Ref{4: {Owner: "v3", OwnerID: vid("v3", 0), Chunk: NameChunk(4, []byte("gggg"))}})
 	cur := putImage(t, m2, "v1", map[uint64]string{0: "aaaa"}, nil)
 	putHead(t, m2, "v1", &cur, map[string]Snapshot{"s1": {Root: snap}})
-	m2.obj[path.Join(vbase, "v3", NameChunk(4, []byte("gggg")).Path())] = []byte("gggg") // v3 has no VOLUME
-	if c := classes(run(t, m2, VerifyOptions{Depth: DepthFull})); !strings.HasPrefix(c, "IDENTITY v3/pool/0/4-") {
+	m2.obj[path.Join(vbase, VolumeDir("v3", vid("v3", 0)), NameChunk(4, []byte("gggg")).Path())] = []byte("gggg") // v3 has no VOLUME
+	if c := classes(run(t, m2, VerifyOptions{Depth: DepthFull})); !strings.HasPrefix(c, "IDENTITY v3-76330000/pool/0/4-") {
 		t.Fatalf("a chunk of an owner without VOLUME: %s", c)
 	}
 	vputVolume(t, m2, "v3", vid("v3", 1)) // an owner VOLUME of another id
-	if c := classes(run(t, m2, VerifyOptions{Depth: DepthFull})); !strings.HasPrefix(c, "IDENTITY v3/pool/0/4-") {
+	if c := classes(run(t, m2, VerifyOptions{Depth: DepthFull})); !strings.HasPrefix(c, "IDENTITY v3-76330000/pool/0/4-") {
 		t.Fatalf("a chunk of an owner with another id: %s", c)
 	}
 	vputVolume(t, m2, "v3", vid("v3", 0))
@@ -265,7 +265,7 @@ func TestVerifyChunkOwnerIdentity(t *testing.T) {
 func TestVerifyReadErrorIsReturned(t *testing.T) {
 	m, _ := newVol(t)
 	m.readErr = chunkPath(7, "bbbb")
-	if _, err := Verify(context.Background(), vbase, "v1", m.fetch, VerifyOptions{}); err == nil {
+	if _, err := Verify(context.Background(), vbase, VolumeDir("v1", vid("v1", 0)), m.fetch, VerifyOptions{}); err == nil {
 		t.Fatal("a read failure must be returned, not judged")
 	}
 }

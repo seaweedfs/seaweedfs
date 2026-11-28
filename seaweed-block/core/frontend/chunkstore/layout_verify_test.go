@@ -44,13 +44,13 @@ func verifyFixtureVolume(t *testing.T) (filerBlobs, layout.VolumeID) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	putFile(t, f, "/blocks/v/"+layout.VolumeName, vb)
+	putFile(t, f, path.Join("/blocks", layout.VolumeDir("v", id))+"/"+layout.VolumeName, vb)
 	manifest := map[uint64]layout.Ref{}
-	putDir(t, f, "/blocks/v/pool/0")
+	putDir(t, f, path.Join("/blocks", layout.VolumeDir("v", id), "pool/0"))
 	for _, i := range []uint64{0, 5} {
 		d := []byte(strings.Repeat(string(rune('a'+i)), 64))
 		c := layout.NameChunk(i, d)
-		putFile(t, f, path.Join("/blocks/v", c.Path()), d)
+		putFile(t, f, path.Join(path.Join("/blocks", layout.VolumeDir("v", id)), c.Path()), d)
 		manifest[i] = layout.Ref{Owner: "v", OwnerID: id, Chunk: c}
 	}
 	root, segs, err := layout.Build(manifest)
@@ -58,26 +58,26 @@ func verifyFixtureVolume(t *testing.T) (filerBlobs, layout.VolumeID) {
 		t.Fatal(err)
 	}
 	for n, sb := range segs {
-		putFile(t, f, path.Join("/blocks/v", n.Path()), sb)
+		putFile(t, f, path.Join(path.Join("/blocks", layout.VolumeDir("v", id)), n.Path()), sb)
 	}
 	rn, rb, err := layout.NameRoot(root)
 	if err != nil {
 		t.Fatal(err)
 	}
-	putFile(t, f, path.Join("/blocks/v", rn.Path()), rb)
+	putFile(t, f, path.Join(path.Join("/blocks", layout.VolumeDir("v", id)), rn.Path()), rb)
 	hb, err := layout.Head{VolumeID: id, Epoch: 1, Holder: "s/r", ClaimID: "c", Activity: layout.Activity{Kind: layout.ActIdle}, Current: &rn}.Encode()
 	if err != nil {
 		t.Fatal(err)
 	}
-	putFile(t, f, "/blocks/v/"+layout.HeadName, hb)
+	putFile(t, f, path.Join("/blocks", layout.VolumeDir("v", id))+"/"+layout.HeadName, hb)
 	return filerBlobs{f, b}, id
 }
 
 func TestVerifyLayoutThroughTheAdapter(t *testing.T) {
-	fb, _ := verifyFixtureVolume(t)
+	fb, id := verifyFixtureVolume(t)
 	ctx := context.Background()
 	before := snapshotStore(fb)
-	r, err := VerifyLayout(ctx, fb, "/blocks", "v", layout.VerifyOptions{Depth: layout.DepthFull, Orphans: true})
+	r, err := VerifyLayout(ctx, fb, "/blocks", layout.VolumeDir("v", id), layout.VerifyOptions{Depth: layout.DepthFull, Orphans: true})
 	if err != nil || !r.Complete || len(r.Findings) != 0 || r.Chunks != 2 || !r.OrphansChecked {
 		t.Fatalf("clean: %+v %v", r, err)
 	}
@@ -85,10 +85,10 @@ func TestVerifyLayoutThroughTheAdapter(t *testing.T) {
 		t.Fatalf("verify changed the store:\nbefore %s\nafter  %s", before, after)
 	}
 	extra := layout.NameChunk(9, []byte("zz"))
-	putFile(t, fb.fakeFiler, path.Join("/blocks/v", extra.Path()), []byte("zz"))
+	putFile(t, fb.fakeFiler, path.Join(path.Join("/blocks", layout.VolumeDir("v", id)), extra.Path()), []byte("zz"))
 	c0 := layout.NameChunk(0, []byte(strings.Repeat("a", 64)))
-	delete(fb.fakeFiler.entries, path.Join("/blocks/v", c0.Path()))
-	r, err = VerifyLayout(ctx, fb, "/blocks", "v", layout.VerifyOptions{Orphans: true})
+	delete(fb.fakeFiler.entries, path.Join(path.Join("/blocks", layout.VolumeDir("v", id)), c0.Path()))
+	r, err = VerifyLayout(ctx, fb, "/blocks", layout.VolumeDir("v", id), layout.VerifyOptions{Orphans: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -96,27 +96,27 @@ func TestVerifyLayoutThroughTheAdapter(t *testing.T) {
 	for _, f := range r.Findings {
 		got[f.Path] = f.Class
 	}
-	if got["v/"+c0.Path()] != layout.FindMissing || got["v/"+extra.Path()] != layout.FindOrphan || len(got) != 2 {
+	if got[layout.VolumeDir("v", id)+"/"+c0.Path()] != layout.FindMissing || got[layout.VolumeDir("v", id)+"/"+extra.Path()] != layout.FindOrphan || len(got) != 2 {
 		t.Fatalf("findings: %+v", r.Findings)
 	}
 }
 
 func TestLayoutStoreListPagesAndStaysInBase(t *testing.T) {
 	fb, id := verifyFixtureVolume(t)
-	s, err := NewLayoutStore(fb.fakeFiler, fb.fakeBlobs, "/blocks/v", id)
+	s, err := NewLayoutStore(fb.fakeFiler, fb.fakeBlobs, path.Join("/blocks", layout.VolumeDir("v", id)), id)
 	if err != nil {
 		t.Fatal(err)
 	}
 	for i := 0; i < verifyListPage+3; i++ {
-		putFile(t, fb.fakeFiler, path.Join("/blocks/v/seg", strings.Repeat("x", 4)+string(rune('A'+i%26))+string(rune('a'+i/26%26))+string(rune('a'+i/676))), []byte("s"))
+		putFile(t, fb.fakeFiler, path.Join(path.Join("/blocks", layout.VolumeDir("v", id), "seg"), strings.Repeat("x", 4)+string(rune('A'+i%26))+string(rune('a'+i/26%26))+string(rune('a'+i/676))), []byte("s"))
 	}
-	names, err := s.List(context.Background(), "/blocks/v/seg")
+	names, err := s.List(context.Background(), path.Join("/blocks", layout.VolumeDir("v", id), "seg"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	segs := 0
 	for n := range fb.fakeFiler.entries {
-		if path.Dir(n) == "/blocks/v/seg" {
+		if path.Dir(n) == path.Join("/blocks", layout.VolumeDir("v", id), "seg") {
 			segs++
 		}
 	}
