@@ -391,7 +391,8 @@ func (s *StatusServer) Start(addr string) (string, error) {
 	}
 	s.srv = &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
 
-	go func() { _ = s.srv.Serve(ln) }()
+	srv := s.srv
+	go func() { _ = srv.Serve(ln) }()
 	return s.addr, nil
 }
 
