@@ -22,8 +22,10 @@ import (
 //
 // The caller's read is trusted only where the write has nothing to work out
 // from it: an entry with no hard link replacing a row with no hard link drops
-// no link and joins no record, so the read could only agree. Where a link is at
-// stake the path is read again, and for two reasons:
+// no link and joins no record. A link another filer stores at the name after
+// the caller's read stays counted, as it did when the path was read just before
+// a write it is not atomic with. Where a link is at stake the path is read
+// again, and for two reasons:
 //
 //   - entry has a hard link: changeLinkRecord may run its change again after
 //     the store refused a commit, and each run must judge the name as the store
