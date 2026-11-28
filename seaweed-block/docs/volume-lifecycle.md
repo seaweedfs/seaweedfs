@@ -225,7 +225,7 @@ Each procedure below runs as written on this page, with the real binaries, two
 | Delete a sealed volume after its holder was stopped by a signal | `TestProcedureDeleteAfterASignalStop` | holder stays down; first delete refuses the live lease with `live until <T>`, then the same request completes at or after T without an ACK; a repeated delete completes and a late start cannot serve |
 | After a crash: the process is killed while the guest writes, restart inside the lease | `TestProcedureCrashWithIOInFlight` | runs: every write acknowledged by a flush reads back |
 | The holder cannot reach blockmaster, then a forced move | `TestProcedureMasterUnreachableFencesBeforeForcedMove` | runs: the forced move is refused while the holder is alive and admitted only after it exited 75 (`reason=lease_expired`) |
-| Hand-over between two machines | none | not run (the tests use one machine's loopback) |
+| Hand-over between two machines | a release-candidate run, not a repository test ([workspace measurements](workspace-measurements.md)) | run once on two lab machines; the repository tests use one machine's loopback |
 
 ## Planned hand-over
 
