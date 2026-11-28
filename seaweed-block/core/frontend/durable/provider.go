@@ -359,6 +359,7 @@ type volHandle struct {
 // handle. It intentionally exposes lineage and readiness facts without giving
 // callers a control surface.
 type VolumeStatus struct {
+	HeadWrites            map[layout.HeadWriteCause]uint64     `json:",omitempty"` // acknowledged HEAD writes by cause since holder catalog start; unknown replies excluded
 	VolumeID              string                               // the volume
 	Path                  string                               // its store path under --durable-root
 	Impl                  string                               // the durable implementation (walstore, smartwal, walstore-chunk, ...)
@@ -770,6 +771,7 @@ func durableIdentityConflict(got, want frontend.Identity) error {
 // durable lineage latching without scraping logs.
 func (p *DurableProvider) DurableStatuses() []VolumeStatus {
 	type chunkView struct {
+		head      layout.HeadStore
 		layer     storage.ChunkLayer
 		awaiting  bool
 		snapshots *snapshotSlot
@@ -781,7 +783,7 @@ func (p *DurableProvider) DurableStatuses() []VolumeStatus {
 	for volumeID, h := range p.volumes {
 		handles[volumeID] = h
 		if p.cfg.Impl == ImplWALStoreChunk {
-			chunks[volumeID] = chunkView{layer: h.chunk, awaiting: h.waitGen != 0, snapshots: h.snapshots, cutWait: h.cutWait}
+			chunks[volumeID] = chunkView{head: h.layoutHead, layer: h.chunk, awaiting: h.waitGen != 0, snapshots: h.snapshots, cutWait: h.cutWait}
 		}
 	}
 	p.mu.Unlock()
@@ -791,6 +793,11 @@ func (p *DurableProvider) DurableStatuses() []VolumeStatus {
 		st := h.backend.durableStatus(volumeID, h.path, string(h.impl))
 		if cv, ok := chunks[volumeID]; ok {
 			cs := &ChunkStatus{AwaitingAuthority: cv.awaiting}
+			if counts, ok := cv.head.(interface {
+				HeadWrites() map[layout.HeadWriteCause]uint64
+			}); ok {
+				st.HeadWrites = counts.HeadWrites()
+			}
 			if cv.layer != nil {
 				cs.Attached, cs.Fenced, cs.RemoteLSN, cs.Stats = true, cv.layer.Fenced(), cv.layer.RemoteLSN(), cv.layer.Stats()
 				cs.CurrentCut = cs.Stats.CurrentCut

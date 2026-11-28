@@ -25,11 +25,12 @@ func (v VolumeRef) Dir() string { return layout.VolumeDir(v.Name, v.ID) }
 // BCatalog is the volume catalog on the content-named layout: every
 // operation is a layout kernel step over the volume's filer store.
 type BCatalog struct {
-	f       Filer
-	b       Blobs
-	base    string
-	cleanMu sync.Mutex
-	cursors map[VolumeRef]*cleanCursor
+	headWrites sync.Map // volume directory -> *headWriteCounters; catalog/process lifetime
+	f          Filer
+	b          Blobs
+	base       string
+	cleanMu    sync.Mutex
+	cursors    map[VolumeRef]*cleanCursor
 }
 
 // NewBCatalog returns the catalog of the volumes under base.
@@ -42,7 +43,13 @@ func NewBCatalog(f Filer, b Blobs, base string) (*BCatalog, error) {
 
 // Store returns the volume's filer store.
 func (c *BCatalog) Store(v VolumeRef) (*LayoutStore, error) {
-	return NewLayoutStore(c.f, c.b, path.Join(c.base, v.Dir()), v.ID)
+	s, err := NewLayoutStore(c.f, c.b, path.Join(c.base, v.Dir()), v.ID)
+	if err != nil {
+		return nil, err
+	}
+	counts, _ := c.headWrites.LoadOrStore(v.Dir(), s.headWrites)
+	s.headWrites = counts.(*headWriteCounters)
+	return s, nil
 }
 
 func (c *BCatalog) open(v VolumeRef) (*LayoutStore, *layout.Reader, error) {

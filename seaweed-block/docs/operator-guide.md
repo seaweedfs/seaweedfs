@@ -58,6 +58,17 @@ attempt measurement up to logging; synchronous log output and subsequent
 cleanup can extend caller latency beyond it. Logging releases the statistics
 mutex first but remains within the cut's capture lock and in-flight lifetime.
 
+The holder's `/status/durable` response also exposes `Volumes[].HeadWrites`,
+a snapshot of acknowledged HEAD writes by the census cause name since this
+holder's catalog started. Missing causes are zero. Counts survive temporary
+store handles and attachment retries within the same catalog, but reset with
+a new process/catalog. Definite refusals and ambiguous write answers do not
+count as acknowledged writes. An unacknowledged write may nevertheless have
+reached HEAD; these counters alone never prove that every persisted generation
+was observed. Runner comparisons must use the same live holder process and
+retain their own issued-operation history. A KILL window is checked against
+the whole-HEAD field-change census, not inferred from missing counters.
+
 The holder's `/status/durable` response exposes `Volumes[].Chunk.CurrentCut`
 while a cut is active, and omits it when idle. Its typed `phase` is one of
 `admit`, `recover`, `stage`, `barrier`, `candidates`, `compare`, `upload`,

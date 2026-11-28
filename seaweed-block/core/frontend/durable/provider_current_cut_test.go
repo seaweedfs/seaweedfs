@@ -58,6 +58,7 @@ func TestDurableStatusExposesTheCurrentCutWithoutWaitingForCommit(t *testing.T) 
 	if _, err = store.Write(1, block(0x41)); err != nil {
 		t.Fatal(err)
 	}
+	beforeCounts := p.DurableStatuses()[0].HeadWrites
 	remote.held = true
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -73,6 +74,9 @@ func TestDurableStatusExposesTheCurrentCutWithoutWaitingForCommit(t *testing.T) 
 	status := p.DurableStatuses()
 	if len(status) != 1 || status[0].Chunk == nil || status[0].Chunk.CurrentCut == nil || status[0].Chunk.CurrentCut.Phase != "commit" {
 		t.Fatalf("status=%+v", status)
+	}
+	if status[0].HeadWrites[layout.CauseSessionBegin] != beforeCounts[layout.CauseSessionBegin]+1 || status[0].HeadWrites[layout.CauseCommit] != beforeCounts[layout.CauseCommit] {
+		t.Fatalf("held commit counts=%v before=%v", status[0].HeadWrites, beforeCounts)
 	}
 	wire, err := json.Marshal(status)
 	if err != nil {
@@ -90,6 +94,10 @@ func TestDurableStatusExposesTheCurrentCutWithoutWaitingForCommit(t *testing.T) 
 		}
 	case <-ctx.Done():
 		t.Fatal("capture did not return")
+	}
+	afterCounts := p.DurableStatuses()[0].HeadWrites
+	if afterCounts[layout.CauseCommit] != beforeCounts[layout.CauseCommit]+1 || status[0].HeadWrites[layout.CauseCommit] != beforeCounts[layout.CauseCommit] {
+		t.Fatalf("ack count or immutable snapshot: after=%v held=%v", afterCounts, status[0].HeadWrites)
 	}
 	if p.DurableStatuses()[0].Chunk.CurrentCut != nil {
 		t.Fatal("idle CurrentCut still present")
