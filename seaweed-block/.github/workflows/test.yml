@@ -165,6 +165,7 @@ jobs:
           mkdir -p "$bins"
           for b in blockmaster blockvolume sw-block; do go build -o "$bins/$b" "./cmd/$b"; done
           go test -c -tags 'subprocess chunkstore_integration' -o "$bins/blockvolume.test" ./cmd/blockvolume
+          go test -c -o "$bins/blockcsi.test" ./cmd/blockcsi
           # The known-zero acceptance's first-start crash step holds a test-only
           # blockvolume (build tag kzhold, never released) at a chosen point.
           go build -tags kzhold -o "$RUNNER_TEMP/blockvolume-kzhold" ./cmd/blockvolume
@@ -192,8 +193,13 @@ jobs:
           # (SWBLOCK_TEST_PORT_SHARD) and its own TMPDIR; the gate judges every
           # named test from all the shards together.
           names=.github/process-level-tests.txt
+          # The manifest tags CSI entries; every other name uses blockvolume.test.
+          # The final checker still requires the complete, unsplit manifest.
+          awk '!/# package=blockcsi/' "$names" > "$RUNNER_TEMP/blockvolume-names.txt"
+          awk '/# package=blockcsi/ {sub(/#.*/, ""); if ($0 ~ /[^[:space:]]/) print}' "$names" > "$RUNNER_TEMP/blockcsi-names.txt"
+          test -s "$RUNNER_TEMP/blockcsi-names.txt"
           shards=4
-          python3 -I .github/scripts/shard-named-tests.py "$names" .github/process-level-seconds.txt "$shards" "$RUNNER_TEMP/shard"
+          python3 -I .github/scripts/shard-named-tests.py "$RUNNER_TEMP/blockvolume-names.txt" .github/process-level-seconds.txt "$shards" "$RUNNER_TEMP/shard"
           pids=()
           for k in $(seq 1 "$shards"); do
             mkdir -p "$RUNNER_TEMP/tmp-$k"
@@ -205,6 +211,12 @@ jobs:
           done
           for p in "${pids[@]}"; do wait "$p" || true; done
           for k in $(seq 1 "$shards"); do sed "s/^/[shard $k] /" "$RUNNER_TEMP/process-level-$k.log"; done
+          # CSI uses the same per-case isolation, timeout and verdict as the shards.
+          TEST_PKG=github.com/seaweedfs/seaweed-block/cmd/blockcsi \
+            bash .github/scripts/run-named-tests.sh "$SWBLOCK_TEST_BINS/blockcsi.test" "$RUNNER_TEMP/blockcsi-names.txt" \
+            "$RUNNER_TEMP/process-level-csi.json" "$RUNNER_TEMP/process-level-csi.status" "$TEST_TIMEOUT" cmd/blockcsi \
+            >"$RUNNER_TEMP/process-level-csi.log" 2>&1 || true
+          cat "$RUNNER_TEMP/process-level-csi.log"
           cat "$RUNNER_TEMP"/process-level-*.status >"$RUNNER_TEMP/process-level.status"
           python3 -I .github/scripts/required-tests-check.py --status "$RUNNER_TEMP/process-level.status" \
             "$names" "$RUNNER_TEMP"/process-level-*.json

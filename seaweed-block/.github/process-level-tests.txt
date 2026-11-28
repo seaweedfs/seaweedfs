@@ -1,4 +1,4 @@
-# Process-level tests (cmd/blockvolume, build tags subprocess and
+# Process-level tests (cmd/blockvolume with build tags subprocess and
 # chunkstore_integration, linux) named as release evidence. CI runs them
 # against real blockmaster, blockvolume and sw-block binaries and the pinned
 # SeaweedFS release. Every name here must PASS: a skip, a failure or a test
@@ -66,3 +66,9 @@ TestSnapshotLadderD4DeleteAllButOneThenCollect
 TestSnapshotLadderE1CrashDuringASnapshot
 TestCutoverCreateFromSnapshot
 TestCutoverWriteSnapshotKillRestartRestore
+
+# CSI real-binary seams: dispatched to blockcsi.test in the same process job.
+# package=blockcsi is routing metadata; the required-test checker needs all names.
+TestBlockCSI_BinaryStartsAndServesIdentity # package=blockcsi
+TestG15a_BlockCSIControllerPublishUsesMasterFrontendFact # package=blockcsi
+TestG15c_BlockCSICreateVolumeWritesMasterLifecycleIntent # package=blockcsi
