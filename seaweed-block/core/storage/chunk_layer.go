@@ -31,6 +31,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/seaweedfs/seaweed-block/internal/logging"
 )
 
 // chunkHooks is what the WALStore holds for an attached layer.
@@ -726,6 +728,7 @@ func (l *chunkLayerImpl) captureLocked(ctx context.Context, detach bool) (res ch
 	}
 	defer done()
 	start := time.Now()
+	recoveredPublication := l.pending != nil
 	var st chunkCutStats
 	persistCapturedMap := func(versions map[uint64]uint64) {
 		start := time.Now()
@@ -774,7 +777,12 @@ func (l *chunkLayerImpl) captureLocked(ctx context.Context, detach bool) (res ch
 		}
 		// Existing spans overlap (upload includes copy, commit includes its
 		// HEAD exchange); report observations, never add them into a new total.
-		log.Printf("level=INFO storage: cut phases phase_scope=publication volume=%q holder=%q epoch=%d h=%d noop=%t candidates=%d uploaded=%d candidates_ms=%.3f compare_prepare_ms=%.3f upload_ms=%.3f commit_ms=%.3f head_write_ms=%.3f settle_ms=%.3f total_ms=%.3f err=%q",
+		// Pending recovery can write HEAD even when normal publication is a no-op.
+		emit := func(format string, args ...any) { log.Printf("level=INFO "+format, args...) }
+		if err == nil && res.Noop && !recoveredPublication && st.CandidateChunks == 0 && st.UploadedChunks == 0 {
+			emit = logging.Debugf
+		}
+		emit("storage: cut phases phase_scope=publication volume=%q holder=%q epoch=%d h=%d noop=%t candidates=%d uploaded=%d candidates_ms=%.3f compare_prepare_ms=%.3f upload_ms=%.3f commit_ms=%.3f head_write_ms=%.3f settle_ms=%.3f total_ms=%.3f err=%q",
 			l.cfg.VolumeID, l.cfg.Holder, l.cfg.Epoch, res.H, res.Noop, st.CandidateChunks, st.UploadedChunks,
 			float64(st.CandidateNs)/1e6, float64(st.PublishPrepareNs)/1e6, float64(st.UploadNs)/1e6,
 			float64(st.CASNs)/1e6, float64(st.CASWriteNs)/1e6,

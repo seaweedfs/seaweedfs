@@ -22,8 +22,8 @@ that runs it.
 `blockmaster` and `blockvolume` accept `--log-level info|debug` (default
 `info`). For the CLI, put the global flag before the subcommand:
 `sw-block --log-level debug ops workspace show ...`. This configures the DEBUG
-filter. HEAD writes and cut-phase diagnostics remain INFO at both settings;
-the current logging update adds no debug-only diagnostics.
+filter. HEAD writes and failed or working cut attempts remain INFO at both settings;
+successful cut no-ops without pending recovery or candidate/upload work appear only at DEBUG.
 An unsupported level is refused before the command runs.
 
 Standard log timestamps are UTC with six fractional digits, for example
@@ -36,8 +36,8 @@ the expected generation: it describes an attempt, never proof of persistence.
 Log timestamps are observations, not authority or ordering
 proofs: use the generation and session fields to correlate writes.
 
-At the default INFO level, every cut attempt (including failures and no-ops)
-reports `storage: cut phases`: `candidates_ms`
+At the default INFO level, failed cut attempts and attempts that do work
+report `storage: cut phases`: `candidates_ms`
 is the existing candidate-scan span; `compare_prepare_ms` includes comparison,
 proposal preparation and session admission; `upload_ms` includes copy/upload;
 `commit_ms` includes the HEAD exchange, also shown as `head_write_ms`;

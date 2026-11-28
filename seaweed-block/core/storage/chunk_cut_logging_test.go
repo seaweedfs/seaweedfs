@@ -38,8 +38,15 @@ func TestCutPhaseTimingAtDefaultInfoKeepsTheMeasuredHeadTime(t *testing.T) {
 	if r, err := layer.Cut(ctTimeout(t)); err != nil || !r.Noop {
 		t.Fatalf("no-op control: %+v %v", r, err)
 	}
-	if strings.Count(out.String(), "cut phases") != 1 || !strings.Contains(out.String(), "level=INFO") || !strings.Contains(out.String(), "noop=true") {
-		t.Fatalf("default INFO omitted a no-op attempt: %s", out.String())
+	if strings.Contains(out.String(), "cut phases") {
+		t.Fatalf("default INFO exposed a successful no-op: %s", out.String())
+	}
+	_ = logging.Configure("debug")
+	if r, err := layer.Cut(ctTimeout(t)); err != nil || !r.Noop {
+		t.Fatalf("debug no-op control: %+v %v", r, err)
+	}
+	if strings.Count(out.String(), "cut phases") != 1 || !strings.Contains(out.String(), "level=DEBUG") || !strings.Contains(out.String(), "noop=true") || !strings.Contains(out.String(), `err=""`) {
+		t.Fatalf("debug omitted the successful no-op: %s", out.String())
 	}
 	out.Reset()
 	writes.write(t, s, 2, 0x41)
