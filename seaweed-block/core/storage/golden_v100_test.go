@@ -166,3 +166,84 @@ func TestFormatV3FixturesAreTheV100Files(t *testing.T) {
 		}
 	}
 }
+
+// goldenPresence is the .chunkpresence file of a fresh-from-HEAD volume
+// whose HEAD names chunks 1, 2 and 5 (absent), with one block of chunk 5
+// written locally and flushed (a local block of an absent chunk).
+func goldenPresence(t *testing.T) []byte {
+	t.Helper()
+	src := make([]byte, ctNumBlocks*ctBlockSize)
+	for _, lba := range []int{1 * ctChunkBlocks, 2*ctChunkBlocks + 3, 5 * ctChunkBlocks} {
+		copy(src[lba*ctBlockSize:], makeBlock(ctBlockSize, byte(0x30+lba)))
+	}
+	f := newFakeChunkRemote()
+	f.seedHead(t, src, 10, 1)
+	s, _ := newChunkTestStore(t)
+	if err := s.SeedChunkFrontier(10); err != nil {
+		t.Fatal(err)
+	}
+	cfg := ctConfig(2)
+	cfg.FreshFromHead = true
+	l := mustAttach(t, s, f, cfg).(*chunkLayerImpl)
+	if _, err := s.Write(uint32(5*ctChunkBlocks+2), makeBlock(ctBlockSize, 0xc5)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.flusher.flushOnce(); err != nil {
+		t.Fatal(err)
+	}
+	if err := l.persistPresence(); err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(l.presencePath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+// TestWriteGoldenV100Presence writes chunkpresence.txt when SW_GOLDEN_WRITE
+// names a directory. It is run once, on the v1.0.0 tag checkout; on main it
+// is a no-op.
+func TestWriteGoldenV100Presence(t *testing.T) {
+	dir := os.Getenv("SW_GOLDEN_WRITE")
+	if dir == "" {
+		t.Skip("set SW_GOLDEN_WRITE on the v1.0.0 tag checkout to write the fixture")
+	}
+	if err := os.WriteFile(filepath.Join(dir, "chunkpresence.txt"), goldenPresence(t), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// The chunk presence file is the v1.0.0 file for the same volume, and
+// today's layer loads that file as the absent chunks and local block it
+// names.
+func TestChunkPresenceIsTheV100File(t *testing.T) {
+	want, err := os.ReadFile("testdata/format_v3/chunkpresence.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want = bytes.ReplaceAll(want, []byte("\r\n"), []byte("\n")) // text; git stores it with LF
+	if got := goldenPresence(t); !bytes.Equal(got, want) {
+		t.Fatalf("chunk presence: %s\n got  %q\n want %q", goldenFixMessage, got, want)
+	}
+	s, _ := newChunkTestStore(t)
+	l := mustAttach(t, s, newFakeChunkRemote(), ctConfig(1)).(*chunkLayerImpl)
+	if err := os.WriteFile(l.presencePath(), want, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	l.stMu.Lock()
+	l.absent, l.localBlocks = map[uint64]bool{}, map[uint64]bool{}
+	l.stMu.Unlock()
+	if err := l.loadPresence(); err != nil {
+		t.Fatalf("load the v1.0.0 presence file: %v: %s", err, goldenFixMessage)
+	}
+	l.stMu.Lock()
+	absent, local := sortedKeys(l.absent), sortedKeys(l.localBlocks)
+	l.stMu.Unlock()
+	if !reflect.DeepEqual(absent, []uint64{1, 2, 5}) || !reflect.DeepEqual(local, []uint64{5*ctChunkBlocks + 2}) {
+		t.Fatalf("loaded absent %v local %v; want absent [1 2 5] local [%d]: %s", absent, local, 5*ctChunkBlocks+2, goldenFixMessage)
+	}
+}
