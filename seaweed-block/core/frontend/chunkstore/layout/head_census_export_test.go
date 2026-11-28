@@ -211,3 +211,54 @@ func TestMachineReadableHeadCensusCoversRealTransitionFieldSets(t *testing.T) {
 		})
 	}
 }
+
+func TestMachineReadableHeadCensusCoversExclusiveCreateWriters(t *testing.T) {
+	raw, err := os.ReadFile("head-write-census.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var census exportedHeadCensus
+	if err = json.Unmarshal(raw, &census); err != nil {
+		t.Fatal(err)
+	}
+	masks := map[HeadWriteCause]map[string]bool{}
+	for _, row := range census.Rows {
+		mask := map[string]bool{}
+		for _, field := range row.MayChange {
+			mask[field] = true
+		}
+		masks[row.Cause] = mask
+	}
+	check := func(cause HeadWriteCause, h Head) {
+		t.Helper()
+		if h.Gen != 1 {
+			t.Fatalf("create generation=%d", h.Gen)
+		}
+		for _, field := range changedCensusGroups(Head{}, h) {
+			if !masks[cause][field] {
+				t.Fatalf("create %s wrote %s outside census", cause, field)
+			}
+		}
+	}
+	ctx := context.Background()
+	root := RootName{Hash: Sum([]byte("restored image"))}
+	for _, current := range []*RootName{nil, &root} {
+		st := newMemNewVolume()
+		v := Volume{ID: idFor("created"), Name: "created", Geometry: Geometry{SizeBytes: 64 * 4096, BlockSize: 4096, ChunkBytes: 4 * 4096}, Format: VolumeFormat}
+		if _, err := createVolume(ctx, st, v, current); err != nil {
+			t.Fatal(err)
+		}
+		if st.h == nil {
+			t.Fatal("create wrote no HEAD")
+		}
+		check(CauseCreate, *st.h)
+	}
+	source, target, reader := operatorCase(t, nil, nil, false)
+	if _, err := OperatorReleaseDependent(ctx, source, target, reader, idFor("t")); err != nil {
+		t.Fatal(err)
+	}
+	if target.h == nil || target.h.State != StateDeleted {
+		t.Fatal("release wrote no tombstone")
+	}
+	check(CauseTombstone, *target.h)
+}
