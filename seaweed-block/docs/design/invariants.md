@@ -1110,6 +1110,12 @@ Notes:
 
 - B.10 rows are enforced in a library with no production caller; they say nothing about a running volume until a caller is added and its own rows name these.
 
+### B.11 Status listener lifetime
+
+| ID | Statement | Machine / transition | Enforced in | Test | TLA+ property | Status |
+| --- | --- | --- | --- | --- | --- | --- |
+| `INV-HTTP-SERVE-LIFETIME-001` | A status listener can close immediately after Start, before Serve runs, without a panic or a race on the mutable server pointer. The goroutine keeps the server instance created by that Start. | Local status listener Start → Close | `core/host/volume/status_server.go` `StatusServer.Start` | `TestStatusServerImmediateClose` (`core/host/volume/status_server_shutdown_test.go`) | Not modeled: local HTTP lifetime, no volume/authority state | ACTIVE |
+
 ## Part C. Change rules
 
 How a fix or a feature is calibrated against this model:
