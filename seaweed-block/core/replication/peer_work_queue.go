@@ -233,6 +233,12 @@ func (q *peerWorkQueue) run() {
 		case <-q.stop:
 			return
 		case work := <-q.jobs:
+			select {
+			case <-q.stop:
+				q.complete(work, peerWorkResult{peerID: q.peerID, err: q.closedError()})
+				return
+			default:
+			}
 			if err := q.ctx.Err(); err != nil && work.kind != peerWorkExchange {
 				q.complete(work, peerWorkResult{peerID: q.peerID, err: q.closedError()})
 				continue
