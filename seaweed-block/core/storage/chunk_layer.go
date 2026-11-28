@@ -896,9 +896,10 @@ func (l *chunkLayerImpl) captureLocked(ctx context.Context, detach bool) (res ch
 	// A chunk known to hold HEAD's bytes at its current version (a clean
 	// fill, or a compare by a cut that did not publish) is not compared
 	// again, whatever returned it to the dirty set: any write since raises
-	// its version, and a newer HEAD changes its ref.
+	// its version, and a newer HEAD changes its ref. A chunk an own batch
+	// re-uploads under this layer's key stays: equal bytes are its point.
 	for idx := range candidates {
-		if m, ok := l.filledClean[idx]; ok && l.chunkVersion(idx) == m.version && l.head.Chunks[idx] == m.ref {
+		if m, ok := l.filledClean[idx]; ok && !l.own[idx] && l.chunkVersion(idx) == m.version && l.head.Chunks[idx] == m.ref {
 			delete(candidates, idx)
 		}
 	}

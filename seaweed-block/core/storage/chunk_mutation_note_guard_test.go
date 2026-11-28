@@ -276,10 +276,11 @@ func replayCallersNoted(t *testing.T, srcs map[string]string) []string {
 	t.Helper()
 	type fnInfo struct {
 		file   string
+		name   string
 		defers bool
 		calls  map[string]bool
 	}
-	fns := map[string]*fnInfo{}
+	var fns []*fnInfo // every function, also two of one name on different types
 	for file, src := range srcs {
 		f, err := parser.ParseFile(token.NewFileSet(), file, src, 0)
 		if err != nil {
@@ -290,7 +291,7 @@ func replayCallersNoted(t *testing.T, srcs map[string]string) []string {
 			if !ok || fn.Body == nil {
 				continue
 			}
-			info := &fnInfo{file: file, calls: map[string]bool{}}
+			info := &fnInfo{file: file, name: fn.Name.Name, calls: map[string]bool{}}
 			ast.Inspect(fn.Body, func(n ast.Node) bool {
 				if ds, ok := n.(*ast.DeferStmt); ok {
 					if sel, ok := ds.Call.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == "noteChunkRecovery" {
@@ -307,11 +308,12 @@ func replayCallersNoted(t *testing.T, srcs map[string]string) []string {
 				}
 				return true
 			})
-			fns[fn.Name.Name] = info
+			fns = append(fns, info)
 		}
 	}
 	var out []string
-	for name, info := range fns {
+	for _, info := range fns {
+		name := info.name
 		if !info.calls["replayRecordV3"] {
 			continue
 		}
@@ -321,9 +323,9 @@ func replayCallersNoted(t *testing.T, srcs map[string]string) []string {
 		} else {
 			var callers []string
 			all := true
-			for cname, c := range fns {
+			for _, c := range fns {
 				if c.calls[name] {
-					callers = append(callers, cname)
+					callers = append(callers, c.name)
 					all = all && c.defers
 				}
 			}
