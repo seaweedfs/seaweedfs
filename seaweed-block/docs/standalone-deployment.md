@@ -424,7 +424,7 @@ sw-block mini --dir ./swb-mini          # blockmaster and blockvolume next to sw
 - **It does not connect the volume.** It never runs `sudo` or `nvme connect`; it prints the connect command, the status URL and the next commands (snapshot, checks).
 - **Stopping:** Ctrl-C stops everything it started, the last started first. So does any of its processes exiting.
   - If you connected v1, unmount it and run `sudo nvme disconnect -n <nqn>` **before** stopping mini. Otherwise a mounted filesystem sits on a stopped target while the kernel retries for 3 minutes. mini prints this with the connect command and again when it stops.
-  - The data stays in `--dir`; `sw-block mini --dir <dir> --reuse` starts it again.
+  - The data stays in `--dir`; `sw-block mini --dir <dir> --reuse` starts it again, with that run's size, ports, mode and NQN (recorded in `<dir>/mini.json`; a flag that differs is refused).
 - **It is a trial setup:** one host, loopback, no authentication.
 - **Refusals:** it refuses a `--dir` that already exists, unless you pass `--reuse` to start again on it, and refuses a port that is already in use. `--port-shift N` moves every port by N, for a host where a default port is taken.
 - **Size:** `--size` sets v1's size (default `256MiB`). Volumes above the release maximum are refused by blockmaster as usual.

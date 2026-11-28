@@ -206,7 +206,7 @@ func freePorts(t *testing.T) miniPorts {
 	t.Helper()
 	var ps []int
 	var ls []net.Listener
-	for i := 0; i < 11; i++ {
+	for i := 0; i < 13; i++ {
 		l, err := net.Listen("tcp", "127.0.0.1:0")
 		if err != nil {
 			t.Fatal(err)
@@ -218,7 +218,8 @@ func freePorts(t *testing.T) miniPorts {
 		l.Close()
 	}
 	return miniPorts{Master: ps[0], Data: ps[1], Ctrl: ps[2], Status: ps[3], NVMe: ps[4],
-		WeedMaster: ps[5], WeedMasterG: ps[6], WeedVolume: ps[7], WeedVolumeG: ps[8], WeedFiler: ps[9], WeedFG: ps[10]}
+		WeedMaster: ps[5], WeedMasterG: ps[6], WeedVolume: ps[7], WeedVolumeG: ps[8], WeedFiler: ps[9], WeedFG: ps[10],
+		WeedAdmin: ps[11], WeedAdminG: ps[12]}
 }
 
 // The refusals happen before anything starts: an existing --dir without
@@ -431,7 +432,8 @@ func wantChunkCommands(dir, id string) map[string][]string {
 	return map[string][]string{
 		"weed": {"mini", "-dir=" + filepath.Join(dir, "weed"), "-ip=127.0.0.1", "-ip.bind=127.0.0.1",
 			"-master.port=9333", "-master.port.grpc=19333", "-volume.port=9340", "-volume.port.grpc=19340",
-			"-filer.port=8888", "-filer.port.grpc=18888", "-s3=false", "-webdav=false", "-admin.ui=false"},
+			"-filer.port=8888", "-filer.port.grpc=18888", "-admin.port=12535", "-admin.port.grpc=22535", "-admin.port.legacy=0",
+			"-s3=false", "-webdav=false", "-admin.ui=false"},
 		"blockmaster": {"--authority-store", filepath.Join(dir, "master", "authority"), "--lifecycle-store", filepath.Join(dir, "master", "lifecycle"),
 			"--cluster-spec", filepath.Join(dir, "cluster-spec.yaml"), "--expected-slots-per-volume", "1", "--listen", "127.0.0.1:9180",
 			"--workspace-rpc", "--chunk-filer", "127.0.0.1:18888", "--chunk-path", "/swblock/chunks"},
@@ -490,8 +492,8 @@ func TestMiniPortShiftMovesEveryPort(t *testing.T) {
 			t.Fatalf("port %d not shifted: %d -> %d", i, pa[i], pb[i])
 		}
 	}
-	if len(pa) != 11 {
-		t.Fatalf("%d ports; mini owns 11", len(pa))
+	if len(pa) != 13 {
+		t.Fatalf("%d ports; mini owns 13", len(pa))
 	}
 }
 
@@ -521,6 +523,9 @@ func TestMiniDirIsOwnedByOneMini(t *testing.T) {
 	if err := os.Mkdir(dir, 0o755); err != nil {
 		t.Fatal(err)
 	}
+	if err := writeMiniRecord(dir, miniRecord{SizeBytes: 1 << 20, NQN: "n"}); err != nil {
+		t.Fatal(err)
+	}
 	unlock, err := miniLock(dir)
 	if err != nil {
 		t.Fatal(err)
@@ -530,7 +535,7 @@ func TestMiniDirIsOwnedByOneMini(t *testing.T) {
 	if code, err := mini(context.Background(), c, io.Discard, io.Discard); code == 0 || err == nil || !strings.Contains(err.Error(), "in use") {
 		t.Fatalf("--reuse of a held dir: code %d err %v; want a refusal", code, err)
 	}
-	if entries, _ := os.ReadDir(dir); len(entries) != 1 {
+	if entries, _ := os.ReadDir(dir); len(entries) != 2 { // the lock and the record only
 		t.Fatalf("the refused start wrote into the held dir: %v", entries)
 	}
 	c.Reuse = false
@@ -569,4 +574,60 @@ func TestMiniWeedDyingDuringStartupStopsTheRest(t *testing.T) {
 			t.Fatalf("%s (pid %d) still runs", s[1], pid)
 		}
 	}
+}
+
+// --reuse starts the recorded run again: its size, ports, mode (its weed)
+// and NQN, whatever the defaults are; a flag that differs from the record
+// is refused, and so are a recorded weed that is gone and a walstore run
+// while a weed is found.
+func TestMiniReuseRestoresTheRecordedRun(t *testing.T) {
+	weed := filepath.Join(t.TempDir(), "weed")
+	if err := os.WriteFile(weed, []byte("x"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	rec := miniRecord{SizeBytes: 1 << 30, PortShift: 1000, Weed: weed, NQN: "nqn.custom:v1"}
+	dir := t.TempDir()
+	if err := writeMiniRecord(dir, rec); err != nil {
+		t.Fatal(err)
+	}
+	defaults := func() miniConfig {
+		return miniConfig{Dir: dir, NQN: "nqn.2026-05.io.seaweedfs:v1", SizeBytes: 256 << 20, Ports: defaultMiniPorts, Reuse: true, Explicit: map[string]bool{}}
+	}
+	c := defaults()
+	got, err := reuseMiniRecord(&c, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != weed || c.Weed != weed || c.SizeBytes != rec.SizeBytes || c.NQN != rec.NQN || c.PortShift != 1000 || c.Ports != defaultMiniPorts.shifted(1000) {
+		t.Fatalf("reuse loaded %+v (weed %q); want the recorded run %+v", c, got, rec)
+	}
+	c = defaults()
+	c.Explicit["size"] = true
+	if _, err := reuseMiniRecord(&c, ""); err == nil || !strings.Contains(err.Error(), "--size") {
+		t.Fatalf("a --size that differs from the record: %v; want a refusal", err)
+	}
+	c = defaults()
+	c.SizeBytes, c.Explicit["size"] = rec.SizeBytes, true
+	if _, err := reuseMiniRecord(&c, ""); err != nil {
+		t.Fatalf("a --size equal to the record: %v", err)
+	}
+	if err := os.Remove(weed); err != nil {
+		t.Fatal(err)
+	}
+	c = defaults()
+	if _, err := reuseMiniRecord(&c, ""); err == nil || !strings.Contains(err.Error(), "not there now") {
+		t.Fatalf("a recorded weed that is gone: %v; want a refusal, not a walstore fall back", err)
+	}
+	if err := writeMiniRecord(dir, miniRecord{SizeBytes: 1 << 20, NQN: "n"}); err != nil {
+		t.Fatal(err)
+	}
+	c = defaults()
+	if _, err := reuseMiniRecord(&c, "/usr/bin/weed"); err == nil || !strings.Contains(err.Error(), "walstore") {
+		t.Fatalf("a walstore run reused while a weed is found: %v; want a refusal", err)
+	}
+	c = defaults()
+	if _, err := reuseMiniRecord(&miniConfig{Dir: t.TempDir(), Explicit: map[string]bool{}}, ""); err == nil {
+		t.Fatal("a dir without a record was reused")
+	}
+	_ = c
 }

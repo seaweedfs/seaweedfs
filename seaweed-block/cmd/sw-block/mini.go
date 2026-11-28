@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -42,6 +43,9 @@ type miniPorts struct {
 	// weed mini's listeners (HTTP and gRPC of master, volume and filer),
 	// all set explicitly: its S3, WebDAV and admin UI are turned off.
 	WeedMaster, WeedMasterG, WeedVolume, WeedVolumeG, WeedFiler, WeedFG int
+	// weed mini always runs its admin server (-admin.ui=false only hides the
+	// UI): its HTTP and worker gRPC ports are set too; its legacy pair is off.
+	WeedAdmin, WeedAdminG int
 }
 
 // shifted moves every port by n (--port-shift), for a host where a default
@@ -49,16 +53,17 @@ type miniPorts struct {
 func (p miniPorts) shifted(n int) miniPorts {
 	return miniPorts{Master: p.Master + n, Data: p.Data + n, Ctrl: p.Ctrl + n, Status: p.Status + n, NVMe: p.NVMe + n,
 		WeedMaster: p.WeedMaster + n, WeedMasterG: p.WeedMasterG + n, WeedVolume: p.WeedVolume + n, WeedVolumeG: p.WeedVolumeG + n,
-		WeedFiler: p.WeedFiler + n, WeedFG: p.WeedFG + n}
+		WeedFiler: p.WeedFiler + n, WeedFG: p.WeedFG + n, WeedAdmin: p.WeedAdmin + n, WeedAdminG: p.WeedAdminG + n}
 }
 
 // weed are weed mini's ports, as mini sets and checks them.
 func (p miniPorts) weed() []int {
-	return []int{p.WeedMaster, p.WeedMasterG, p.WeedVolume, p.WeedVolumeG, p.WeedFiler, p.WeedFG}
+	return []int{p.WeedMaster, p.WeedMasterG, p.WeedVolume, p.WeedVolumeG, p.WeedFiler, p.WeedFG, p.WeedAdmin, p.WeedAdminG}
 }
 
 var defaultMiniPorts = miniPorts{Master: 9180, Data: 9201, Ctrl: 9202, Status: 9203, NVMe: 4420,
-	WeedMaster: 9333, WeedMasterG: 19333, WeedVolume: 9340, WeedVolumeG: 19340, WeedFiler: 8888, WeedFG: 18888}
+	WeedMaster: 9333, WeedMasterG: 19333, WeedVolume: 9340, WeedVolumeG: 19340, WeedFiler: 8888, WeedFG: 18888,
+	WeedAdmin: 12535, WeedAdminG: 22535}
 
 // miniStartWait bounds each child's readiness, and miniResolveWait the
 // layout id lookup; miniStopWait bounds a child's exit after SIGTERM.
@@ -72,7 +77,71 @@ type miniConfig struct {
 	Dir, Bin, Weed, NQN string
 	Reuse               bool
 	SizeBytes           uint64
+	PortShift           int
 	Ports               miniPorts
+	// Explicit names the flags given on the command line (fs.Visit); a
+	// --reuse refuses one that differs from the recorded run.
+	Explicit map[string]bool
+}
+
+// miniRecord is what a fresh start records in <dir>/mini.json and --reuse
+// starts again with: the volume's size, the ports, the mode and its weed,
+// and the NQN.
+type miniRecord struct {
+	SizeBytes uint64 `json:"size_bytes"`
+	PortShift int    `json:"port_shift"`
+	Weed      string `json:"weed,omitempty"` // empty: walstore, no weed
+	NQN       string `json:"nqn"`
+}
+
+const miniRecordFile = "mini.json"
+
+func writeMiniRecord(dir string, r miniRecord) error {
+	b, err := json.MarshalIndent(r, "", "  ")
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(filepath.Join(dir, miniRecordFile), append(b, '\n'), 0o644)
+}
+
+// reuseMiniRecord loads the recorded run into c: a flag given now must agree
+// with the record, and a recorded weed must still be there (never a silent
+// fall back to walstore).
+func reuseMiniRecord(c *miniConfig, weedFound string) (string, error) {
+	b, err := os.ReadFile(filepath.Join(c.Dir, miniRecordFile))
+	if err != nil {
+		return "", fmt.Errorf("--reuse: %s has no %s (it was not started by sw-block mini): %w", c.Dir, miniRecordFile, err)
+	}
+	var r miniRecord
+	if err := json.Unmarshal(b, &r); err != nil {
+		return "", fmt.Errorf("--reuse: %s/%s: %w", c.Dir, miniRecordFile, err)
+	}
+	differs := func(flag string, now, then any) error {
+		if c.Explicit[flag] && fmt.Sprint(now) != fmt.Sprint(then) {
+			return fmt.Errorf("--reuse: --%s %v differs from this dir's run (%v); drop it to reuse the run as recorded", flag, now, then)
+		}
+		return nil
+	}
+	for _, e := range []error{differs("size", c.SizeBytes, r.SizeBytes), differs("port-shift", c.PortShift, r.PortShift),
+		differs("nqn", c.NQN, r.NQN), differs("weed", c.Weed, r.Weed)} {
+		if e != nil {
+			return "", e
+		}
+	}
+	if r.Weed != "" {
+		if st, err := os.Stat(r.Weed); err != nil || st.IsDir() {
+			return "", fmt.Errorf("--reuse: this dir's run used weed %s, which is not there now (pass it again with --weed, or start a new dir)", r.Weed)
+		}
+	}
+	if c.Explicit["weed"] == false && weedFound != "" && r.Weed == "" {
+		return "", fmt.Errorf("--reuse: this dir's run is walstore (no weed); a weed is found now: start a new dir for walstore-chunk")
+	}
+	c.SizeBytes, c.NQN, c.Weed = r.SizeBytes, r.NQN, r.Weed
+	if r.PortShift != c.PortShift {
+		c.Ports = defaultMiniPorts.shifted(r.PortShift)
+		c.PortShift = r.PortShift
+	}
+	return r.Weed, nil
 }
 
 const (
@@ -94,6 +163,7 @@ func miniWeedArgs(c miniConfig) []string {
 		port("master.port", c.Ports.WeedMaster), port("master.port.grpc", c.Ports.WeedMasterG),
 		port("volume.port", c.Ports.WeedVolume), port("volume.port.grpc", c.Ports.WeedVolumeG),
 		port("filer.port", c.Ports.WeedFiler), port("filer.port.grpc", c.Ports.WeedFG),
+		port("admin.port", c.Ports.WeedAdmin), port("admin.port.grpc", c.Ports.WeedAdminG), "-admin.port.legacy=0",
 		"-s3=false", "-webdav=false", "-admin.ui=false"}
 }
 
@@ -312,7 +382,9 @@ func runMini(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "sw-block mini: --port-shift %d out of range 0..10000\n", shift)
 		return ops.VolumeStatusExitInvalid
 	}
-	cfg.Ports = cfg.Ports.shifted(shift)
+	cfg.Ports, cfg.PortShift = cfg.Ports.shifted(shift), shift
+	cfg.Explicit = map[string]bool{}
+	fs.Visit(func(f *flag.Flag) { cfg.Explicit[f.Name] = true })
 	var err error
 	if cfg.SizeBytes, err = parseSize(size); err != nil {
 		fmt.Fprintf(stderr, "sw-block mini: %v\n", err)
@@ -348,6 +420,16 @@ func mini(ctx context.Context, cfg miniConfig, stdout, stderr io.Writer) (int, e
 	} else if st, err := os.Stat(weed); err != nil || st.IsDir() {
 		return ops.VolumeStatusExitInvalid, fmt.Errorf("--weed %s not found", weed)
 	}
+	if cfg.Reuse {
+		if st, err := os.Stat(cfg.Dir); err != nil || !st.IsDir() {
+			return ops.VolumeStatusExitInvalid, fmt.Errorf("--reuse: %s is not an existing directory", cfg.Dir)
+		}
+		w, err := reuseMiniRecord(&cfg, weed)
+		if err != nil {
+			return ops.VolumeStatusExitInvalid, err
+		}
+		weed = w
+	}
 	chunk := weed != ""
 	if !chunk {
 		fmt.Fprint(stdout, miniBanner())
@@ -366,11 +448,7 @@ func mini(ctx context.Context, cfg miniConfig, stdout, stderr io.Writer) (int, e
 	// The dir is claimed before anything is written: a fresh one by one
 	// exclusive mkdir, a reused one must exist; then a lock held for the run
 	// refuses a second mini on it.
-	if cfg.Reuse {
-		if st, err := os.Stat(cfg.Dir); err != nil || !st.IsDir() {
-			return ops.VolumeStatusExitInvalid, fmt.Errorf("--reuse: %s is not an existing directory", cfg.Dir)
-		}
-	} else {
+	if !cfg.Reuse {
 		if err := os.MkdirAll(filepath.Dir(filepath.Clean(cfg.Dir)), 0o755); err != nil {
 			return 1, err
 		}
@@ -386,6 +464,11 @@ func mini(ctx context.Context, cfg miniConfig, stdout, stderr io.Writer) (int, e
 		return ops.VolumeStatusExitInvalid, err
 	}
 	defer unlock()
+	if !cfg.Reuse {
+		if err := writeMiniRecord(cfg.Dir, miniRecord{SizeBytes: cfg.SizeBytes, PortShift: cfg.PortShift, Weed: weed, NQN: cfg.NQN}); err != nil {
+			return 1, err
+		}
+	}
 	for _, d := range []string{filepath.Join(cfg.Dir, "master"), filepath.Join(cfg.Dir, "vol")} {
 		if err := os.MkdirAll(d, 0o755); err != nil {
 			return 1, err
@@ -518,5 +601,5 @@ func miniBeforeStop(w io.Writer, c miniConfig) {
 
 // miniAfterStop says where the data is and how to resume it.
 func miniAfterStop(w io.Writer, c miniConfig) {
-	fmt.Fprintf(w, "sw-block mini: stopped. The data stays in %s; sw-block mini --dir %s --reuse starts it again.\n", c.Dir, c.Dir)
+	fmt.Fprintf(w, "sw-block mini: stopped. The data stays in %s; sw-block mini --dir %s --reuse starts it again, with this run's size, ports, mode and NQN (recorded in %s).\n", c.Dir, c.Dir, miniRecordFile)
 }
