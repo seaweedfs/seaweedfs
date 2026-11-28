@@ -316,8 +316,8 @@ func TestMountMetaFollowCancelIsAStop(t *testing.T) {
 
 // TestMountClearCacheDirStopsTheFollowFirst drives the production unmount entry
 // point, so the ordering it guards cannot rot: if stopMetadataFollow is dropped
-// from ClearCacheDir (or moved after metaCache.Shutdown), the follow is still
-// running when the cache closes and the late event aborts the mount again.
+// from ClearCacheDir, the subscriber is still running when ClearCacheDir
+// returns. The late event after that must not abort the mount either.
 func TestMountClearCacheDirStopsTheFollowFirst(t *testing.T) {
 	if os.Getenv(subscriberChildEnv) == "1" {
 		runClearCacheDirOrdering(t)
@@ -357,10 +357,10 @@ func runClearCacheDirOrdering(t *testing.T) {
 	}
 
 	wfs.ClearCacheDir()
-	filer.push(createdEvent("late"))
-	time.Sleep(500 * time.Millisecond)
-
 	if stack := metadataSubscriberStack(); stack != "" {
 		t.Fatalf("ClearCacheDir left the metadata subscriber running against a closed cache:\n%s", headLines(stack, 20))
 	}
+
+	filer.push(createdEvent("late"))
+	time.Sleep(500 * time.Millisecond)
 }
