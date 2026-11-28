@@ -328,3 +328,37 @@ func TestWithoutAFailedCutEveryUnknownChunkIsCompared(t *testing.T) {
 		t.Errorf("compared %d chunks, want %d", r.Stats.CandidateChunks, want)
 	}
 }
+
+// A write that lands after a cut's barrier, on a chunk the cut compared
+// equal, leaves no trusted mark: the mark is recorded with the version the
+// barrier captured and only while the chunk still has it, so the next cut
+// compares the chunk and publishes the write. Recording the current version
+// instead would hide the write from every later cut.
+func TestAWriteBetweenTheBarrierAndTheRecordingLeavesNoMark(t *testing.T) {
+	s, l, f := unknownFilledVolume(t)
+	local := makeBlock(ctBlockSize, 0xD7)
+	var wrote bool
+	l.testBeforeRecordMarksHook = func() {
+		if wrote {
+			return
+		}
+		wrote = true
+		if _, err := s.Write(ctChunkBlocks+1, local); err != nil { // chunk 1, compared equal by this cut
+			t.Error(err)
+		}
+	}
+	if _, err := l.Cut(ctTimeout(t)); err != nil {
+		t.Fatal(err)
+	}
+	l.testBeforeRecordMarksHook = nil
+	if !wrote {
+		t.Fatal("setup: the cut recorded no marks (the hook never ran)")
+	}
+	r, err := l.Cut(ctTimeout(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(blockOf(f.imageOf(t, r.Head), ctChunkBlocks+1), local) {
+		t.Fatalf("the write made between the barrier and the recording is not in HEAD (the next cut compared %d chunks): a mark hid it", r.Stats.CandidateChunks)
+	}
+}

@@ -147,6 +147,7 @@ type chunkLayerImpl struct {
 	testAfterStageReadHook       func(idx uint64)       // after a staging read, before its result is kept
 	testAfterBarrierSyncHook     func(h uint64)         // under the capture barrier, right after Sync fixed H
 	testBeforeBarrierLockHook    func()                 // right before the capture barrier's Lock request
+	testBeforeRecordMarksHook    func()                 // after a cut's compare, before it records its marks
 	syncDirFn                    func(dir string) error // directory fsync after a rename; syncDir in production
 
 	// Absence: chunks whose local bytes are not authoritative (fresh host,
@@ -1044,6 +1045,9 @@ func (l *chunkLayerImpl) captureLocked(ctx context.Context, detach bool) (res ch
 			continue
 		}
 		uploads = append(uploads, upload{c: c, key: l.keyFor(c.idx, c.sum, l.newKey(c.idx))})
+	}
+	if hook := l.testBeforeRecordMarksHook; hook != nil {
+		hook()
 	}
 	if len(equal) > 0 {
 		l.stMu.Lock()
