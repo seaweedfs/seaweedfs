@@ -3,6 +3,7 @@ package layout
 import (
 	"encoding/json"
 	"os"
+	"reflect"
 	"testing"
 )
 
@@ -56,5 +57,132 @@ func TestMachineReadableHeadCensusNamesExactlyTheTypedCauses(t *testing.T) {
 	}
 	if len(seen) != len(HeadWriteCauses) {
 		t.Fatal("extra row")
+	}
+}
+
+// Compare decoded records, separating snapshot membership/content from the
+// dependents of retained entries. Gen is the store's separate +1 condition.
+func changedCensusGroups(before, after Head) []string {
+	var out []string
+	a, b := reflect.ValueOf(before), reflect.ValueOf(after)
+	for _, name := range []string{"VolumeID", "Epoch", "Holder", "ClaimID", "Activity", "Current", "Position", "State"} {
+		if !reflect.DeepEqual(a.FieldByName(name).Interface(), b.FieldByName(name).Interface()) {
+			out = append(out, name)
+		}
+	}
+	entriesChanged := len(before.Snapshots) != len(after.Snapshots)
+	depsChanged := false
+	for name, old := range before.Snapshots {
+		next, ok := after.Snapshots[name]
+		if !ok {
+			entriesChanged = true
+			continue
+		}
+		if !reflect.DeepEqual(old.Dependents, next.Dependents) {
+			depsChanged = true
+		}
+		old.Dependents = nil
+		next.Dependents = nil
+		if !reflect.DeepEqual(old, next) {
+			entriesChanged = true
+		}
+	}
+	if entriesChanged {
+		out = append(out, "SnapshotEntries")
+	}
+	if depsChanged {
+		out = append(out, "SnapshotDependents")
+	}
+	return out
+}
+func TestMachineReadableHeadCensusCoversRealTransitionFieldSets(t *testing.T) {
+	raw, err := os.ReadFile("head-write-census.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var census exportedHeadCensus
+	if err = json.Unmarshal(raw, &census); err != nil {
+		t.Fatal(err)
+	}
+	masks := map[HeadWriteCause]map[string]bool{}
+	for _, row := range census.Rows {
+		mask := map[string]bool{}
+		for _, field := range row.MayChange {
+			mask[field] = true
+		}
+		masks[row.Cause] = mask
+	}
+	root := RootName{Hash: Sum([]byte("image"))}
+	newRoot := RootName{Hash: Sum([]byte("new-image"))}
+	base := func() Head {
+		h := idleHead()
+		h.State = StateLive
+		h.Current = &root
+		h.Position = 5
+		h.Snapshots = map[string]Snapshot{"daily": {Root: root, Position: 5}}
+		return h
+	}
+	snap := func() Head { h := base(); h.Activity = Activity{Kind: ActSnap, Session: "s"}; return h }
+	clean := func() Head { h := base(); h.Activity = Activity{Kind: ActClean, Session: "s"}; return h }
+	rows := []struct {
+		cause  HeadWriteCause
+		before func() Head
+		step   func(Head) (Head, bool, error)
+	}{
+		{CauseClaim, base, func(h Head) (Head, bool, error) {
+			return h.Claim(HolderID{Epoch: 4, Holder: "new", ClaimID: "new-claim"})
+		}},
+		{CauseStartRollbackSnap, snap, func(h Head) (Head, bool, error) { return h.Abort(me, "s") }},
+		{CauseStartRollbackClean, clean, func(h Head) (Head, bool, error) { return h.EndClean(me, "s") }},
+		{CauseSessionBegin, base, func(h Head) (Head, bool, error) { return h.Begin(me, "s") }},
+		{CauseSessionRollback, snap, func(h Head) (Head, bool, error) { return h.Abort(me, "s") }},
+		{CauseCommit, snap, func(h Head) (Head, bool, error) {
+			return h.Commit(me, "s", newRoot, 6, "new", SnapshotMeta{}, StateDetached)
+		}},
+		{CauseSnapshotUnchanged, func() Head { h := snap(); h.Current = nil; h.Position = 0; return h }, func(h Head) (Head, bool, error) {
+			return h.Commit(me, "s", newRoot, 0, "first", SnapshotMeta{}, StateLive)
+		}},
+		{CauseStopAbort, snap, func(h Head) (Head, bool, error) { return h.Abort(me, "s") }},
+		{CauseCleanBegin, base, func(h Head) (Head, bool, error) { return h.BeginClean(me, "s") }},
+		{CauseCleanEnd, clean, func(h Head) (Head, bool, error) { return h.EndClean(me, "s") }},
+		{CauseSnapshotRetire, base, func(h Head) (Head, bool, error) { return h.RetireSnapshot("daily", 1) }},
+		{CauseSnapshotDelete, base, func(h Head) (Head, bool, error) { return h.DeleteSnapshot("daily") }},
+		{CauseDependentAdd, base, func(h Head) (Head, bool, error) {
+			return h.AddDependent("daily", Dependent{Target: "target", TargetID: idFor("target"), Root: root}, root)
+		}},
+		{CauseDeleteMarking, base, func(h Head) (Head, bool, error) { return h.MarkDeleting() }},
+		{CauseDeleteDone, func() Head { h := base(); h.State = StateDeleting; return h }, func(h Head) (Head, bool, error) { return h.MarkDeleted() }},
+		{CauseDependentRelease, func() Head {
+			h := base()
+			sn := h.Snapshots["daily"]
+			sn.Dependents = deps(root, "target")
+			h.Snapshots["daily"] = sn
+			return h
+		}, func(h Head) (Head, bool, error) { return h.ReleaseDependent(idFor("target")) }},
+	}
+	for _, row := range rows {
+		t.Run(string(row.cause), func(t *testing.T) {
+			before := row.before()
+			after, changed, err := row.step(before)
+			if err != nil || !changed {
+				t.Fatalf("transition did not write: %t %v", changed, err)
+			}
+			for _, field := range changedCensusGroups(before, after) {
+				if !masks[row.cause][field] {
+					t.Errorf("%s changes %s outside exported census", row.cause, field)
+				}
+			}
+			// An identity rewrite is outside every update row, even a valid-looking one.
+			after.VolumeID = idFor("foreign")
+			foundForbidden := false
+			for _, field := range changedCensusGroups(before, after) {
+				if !masks[row.cause][field] {
+					foundForbidden = true
+				}
+			}
+			if !foundForbidden {
+				t.Fatal("census permits rewriting an existing volume identity")
+			}
+		})
 	}
 }
