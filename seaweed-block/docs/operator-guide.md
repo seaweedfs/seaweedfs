@@ -68,6 +68,13 @@ reached HEAD; these counters alone never prove that every persisted generation
 was observed. Runner comparisons must use the same live holder process and
 retain their own issued-operation history. A KILL window is checked against
 the whole-HEAD field-change census, not inferred from missing counters.
+The versioned machine-readable table is
+[`head-write-census.json`](../core/frontend/chunkstore/layout/head-write-census.json).
+Its `may_change` masks use decoded HEAD fields; `SnapshotEntries` excludes
+changes to dependents of retained entries, which have their own group.
+Generation increments are specified separately from those field groups.
+The table records permitted changes; it does not itself establish which
+operations occurred, how many occurred, or that an operation was acknowledged.
 
 The holder's `/status/durable` response exposes `Volumes[].Chunk.CurrentCut`
 while a cut is active, and omits it when idle. Its typed `phase` is one of
@@ -92,8 +99,8 @@ Only `Chunk.CurrentCut` is published; the counters do not expose a second copy.
 | `candidates` | `candidates_ms` |
 | `compare` | `compare_prepare_ms` and copy work within `upload_ms` |
 | `upload` | `upload_ms`; session admission also contributes to `compare_prepare_ms` |
-| `commit` | `commit_ms`, including `head_write_ms` |
-| `settle` | `settle_ms` (readback, local state and map persistence) |
+| `commit` | `commit_ms`, including `head_write_ms`; successful post-CAS confirmation also runs here, with its readback duration contributing to `settle_ms` |
+| `settle` | `settle_ms` (failed/unknown-CAS readback, local state and map persistence); this is not the sole phase in which HEAD is read |
 
 These are overlapping completion-dependent measurements, not a partition of
 attempt time. The zero, recovery and failure boundaries above still apply.

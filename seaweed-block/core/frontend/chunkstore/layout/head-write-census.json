@@ -1,0 +1,182 @@
+{
+  "schema_version": 1,
+  "head_type": "layout.Head",
+  "generation": {
+    "create": 1,
+    "update_increment": 1
+  },
+  "semantics": "Allowed field-group changes, not proof that a transition occurred. Compare whole decoded HEAD observations. Every update advances Gen separately. No row permits VolumeID change on an existing HEAD.",
+  "field_groups": {
+    "VolumeID": "Head.VolumeID identity",
+    "Epoch": "Head.Epoch",
+    "Holder": "Head.Holder",
+    "ClaimID": "Head.ClaimID",
+    "Activity": "Head.Activity (kind and session as one record)",
+    "Current": "Head.Current (including nil)",
+    "Position": "Head.Position",
+    "State": "Head.State",
+    "SnapshotEntries": "Snapshot name membership and each entry Root, Position, Meta; excludes Dependents of retained entries",
+    "SnapshotDependents": "Dependents of retained snapshot entries, including target name, target id and root; excludes snapshot membership and other snapshot fields"
+  },
+  "notes": [
+    "SnapshotEntries removal includes removal of its empty dependent list; snapshots with dependents cannot be removed.",
+    "snapshot-unchanged may initialize Current for the first empty-image snapshot; otherwise Current stays at the same root.",
+    "Several writes can occur between observations; a net diff is not itself a single transition or proof of a generation count."
+  ],
+  "rows": [
+    {
+      "cause": "create",
+      "kind": "create",
+      "may_change": [
+        "VolumeID",
+        "Epoch",
+        "Holder",
+        "ClaimID",
+        "Activity",
+        "Current",
+        "Position",
+        "State",
+        "SnapshotEntries",
+        "SnapshotDependents"
+      ]
+    },
+    {
+      "cause": "claim",
+      "kind": "update",
+      "may_change": [
+        "Epoch",
+        "Holder",
+        "ClaimID",
+        "Activity",
+        "State"
+      ]
+    },
+    {
+      "cause": "start-rollback-snap",
+      "kind": "update",
+      "may_change": [
+        "Activity"
+      ]
+    },
+    {
+      "cause": "start-rollback-clean",
+      "kind": "update",
+      "may_change": [
+        "Activity"
+      ]
+    },
+    {
+      "cause": "session-begin",
+      "kind": "update",
+      "may_change": [
+        "Activity"
+      ]
+    },
+    {
+      "cause": "session-rollback",
+      "kind": "update",
+      "may_change": [
+        "Activity"
+      ]
+    },
+    {
+      "cause": "commit",
+      "kind": "update",
+      "may_change": [
+        "Current",
+        "Position",
+        "Activity",
+        "State",
+        "SnapshotEntries"
+      ]
+    },
+    {
+      "cause": "snapshot-unchanged",
+      "kind": "update",
+      "may_change": [
+        "Current",
+        "Activity",
+        "SnapshotEntries"
+      ]
+    },
+    {
+      "cause": "stop-abort",
+      "kind": "update",
+      "may_change": [
+        "Activity"
+      ]
+    },
+    {
+      "cause": "clean-begin",
+      "kind": "update",
+      "may_change": [
+        "Activity"
+      ]
+    },
+    {
+      "cause": "clean-end",
+      "kind": "update",
+      "may_change": [
+        "Activity"
+      ]
+    },
+    {
+      "cause": "snapshot-retire",
+      "kind": "update",
+      "may_change": [
+        "SnapshotEntries"
+      ]
+    },
+    {
+      "cause": "snapshot-delete",
+      "kind": "update",
+      "may_change": [
+        "SnapshotEntries"
+      ]
+    },
+    {
+      "cause": "dependent-add",
+      "kind": "update",
+      "may_change": [
+        "SnapshotDependents"
+      ]
+    },
+    {
+      "cause": "delete-marking",
+      "kind": "update",
+      "may_change": [
+        "State"
+      ]
+    },
+    {
+      "cause": "delete-done",
+      "kind": "update",
+      "may_change": [
+        "State"
+      ]
+    },
+    {
+      "cause": "dependent-release",
+      "kind": "update",
+      "may_change": [
+        "SnapshotDependents"
+      ]
+    },
+    {
+      "cause": "tombstone",
+      "kind": "create",
+      "may_change": [
+        "VolumeID",
+        "Epoch",
+        "Holder",
+        "ClaimID",
+        "Activity",
+        "Current",
+        "Position",
+        "State",
+        "SnapshotEntries",
+        "SnapshotDependents"
+      ]
+    }
+  ]
+}

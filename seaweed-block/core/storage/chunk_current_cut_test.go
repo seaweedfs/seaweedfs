@@ -14,6 +14,7 @@ type currentCutHeldRemote struct {
 	phase            string
 	entered, release chan struct{}
 	once             sync.Once
+	committed        bool
 }
 
 func (r *currentCutHeldRemote) wait(ctx context.Context, phase string) error {
@@ -38,9 +39,16 @@ func (r *currentCutHeldRemote) CASHead(ctx context.Context, expected chunkHeadVe
 	if err := r.wait(ctx, "commit"); err != nil {
 		return 0, err
 	}
-	return r.fakeChunkRemote.CASHead(ctx, expected, next)
+	gen, err := r.fakeChunkRemote.CASHead(ctx, expected, next)
+	r.committed = err == nil
+	return gen, err
 }
 func (r *currentCutHeldRemote) GetHead(ctx context.Context) (chunkHead, error) {
+	if r.committed {
+		if err := r.wait(ctx, "confirm"); err != nil {
+			return chunkHead{}, err
+		}
+	}
 	if err := r.wait(ctx, "settle"); err != nil {
 		return chunkHead{}, err
 	}
@@ -48,9 +56,17 @@ func (r *currentCutHeldRemote) GetHead(ctx context.Context) (chunkHead, error) {
 }
 func currentCutJSON(t *testing.T, layer chunkLayer) map[string]any {
 	t.Helper()
+	snapshot := make(chan chunkLayerStats, 1)
+	go func() { snapshot <- layer.Stats() }()
+	var observed chunkLayerStats
+	select {
+	case observed = <-snapshot:
+	case <-time.After(time.Second):
+		t.Fatal("status blocked behind cut I/O")
+	}
 	raw, err := json.Marshal(struct {
 		CurrentCut *CurrentCutStatus `json:",omitempty"`
-	}{layer.Stats().CurrentCut})
+	}{observed.CurrentCut})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -61,7 +77,7 @@ func currentCutJSON(t *testing.T, layer chunkLayer) map[string]any {
 	return status
 }
 func TestCurrentCutStatusNamesTheHeldPhaseAndClearsOnExit(t *testing.T) {
-	for _, phase := range []string{"upload", "commit", "settle"} {
+	for _, phase := range []string{"upload", "commit", "settle", "confirm"} {
 		t.Run(phase, func(t *testing.T) {
 			s, remote, layer, writes := precopyLayer(t, 1024, 0)
 			if _, ok := currentCutJSON(t, layer)["CurrentCut"]; ok {
@@ -88,7 +104,11 @@ func TestCurrentCutStatusNamesTheHeldPhaseAndClearsOnExit(t *testing.T) {
 			}
 			status := currentCutJSON(t, layer)
 			cut, ok := status["CurrentCut"].(map[string]any)
-			if !ok || cut["phase"] != phase {
+			expectedPhase := phase
+			if phase == "confirm" {
+				expectedPhase = "commit"
+			}
+			if !ok || cut["phase"] != expectedPhase {
 				t.Fatalf("held %s status=%v", phase, status)
 			}
 			started, err := time.Parse(time.RFC3339Nano, cut["started_at"].(string))
@@ -116,7 +136,7 @@ func TestCurrentCutStatusNamesTheHeldPhaseAndClearsOnExit(t *testing.T) {
 			if _, ok := currentCutJSON(t, layer)["CurrentCut"]; ok {
 				t.Fatal("completed attempt remains current")
 			}
-			// A cancelled attempt must clear its status too, without publishing.
+			// A pre-cancelled attempt must clear its status too; in-flight cells follow below.
 			cancelled, cancelNow := context.WithCancel(context.Background())
 			cancelNow()
 			if _, err := layer.Cut(cancelled); err == nil {
@@ -124,6 +144,71 @@ func TestCurrentCutStatusNamesTheHeldPhaseAndClearsOnExit(t *testing.T) {
 			}
 			if _, ok := currentCutJSON(t, layer)["CurrentCut"]; ok {
 				t.Fatal("failed attempt remains current")
+			}
+			assertEveryHeadIsPrefixImage(t, remote, writes)
+		})
+	}
+}
+
+func TestCurrentCutHeldCancellationRetainsTheObservedPublicationOutcome(t *testing.T) {
+	for _, phase := range []string{"upload", "commit", "confirm"} {
+		t.Run(phase, func(t *testing.T) {
+			s, remote, layer, writes := precopyLayer(t, 1024, 0)
+			base, err := remote.GetHead(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			held := &currentCutHeldRemote{fakeChunkRemote: remote, phase: phase, entered: make(chan struct{}), release: make(chan struct{})}
+			layer.remote = held
+			writes.write(t, s, 1, 0x52)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			done := make(chan error, 1)
+			finished := make(chan struct{})
+			go func() { _, err := layer.Cut(ctx); done <- err; close(finished) }()
+			t.Cleanup(func() {
+				cancel()
+				close(held.release)
+				select {
+				case <-finished:
+				case <-time.After(time.Second):
+					t.Error("cancelled cut did not join")
+				}
+			})
+			select {
+			case <-held.entered:
+			case <-time.After(5 * time.Second):
+				t.Fatal("held boundary not reached")
+			}
+			status := currentCutJSON(t, layer)
+			if status["CurrentCut"] == nil {
+				t.Fatal("in-flight attempt absent")
+			}
+			cancel()
+			select {
+			case err := <-done:
+				if err == nil {
+					t.Fatal("held cancelled cut returned success")
+				}
+			case <-time.After(time.Second):
+				t.Fatal("cancel did not release cut")
+			}
+			if currentCutJSON(t, layer)["CurrentCut"] != nil {
+				t.Fatal("cancelled attempt still current")
+			}
+			head, err := remote.GetHead(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			expectedGen := base.Gen
+			if phase == "confirm" {
+				expectedGen++
+			}
+			if head.Gen != expectedGen {
+				t.Fatalf("phase=%s persisted generation=%d want=%d", phase, head.Gen, expectedGen)
+			}
+			if pending := layer.Stats().PendingUnresolved; pending != (phase != "upload") {
+				t.Fatalf("phase=%s pending=%t", phase, pending)
 			}
 			assertEveryHeadIsPrefixImage(t, remote, writes)
 		})
