@@ -3,6 +3,7 @@
 package main_test
 
 import (
+	"bytes"
 	"syscall"
 	"testing"
 	"time"
@@ -55,6 +56,26 @@ func TestCutoverWriteSnapshotKillRestartRestore(t *testing.T) {
 	poll(t, 60*time.Second, "restored target never ready", func() bool { return volumeFrontendReady(env.hosts["n-v2"].status, "v2") })
 	env.requireBlocks(t, "n-v2", 0, ladderLastBlock+1, before)
 	env.requireBlocks(t, "s1", 0, ladderLastBlock+1, after)
+}
+
+// The initiator's deadline bounds each command, not the connection's life: a
+// full-volume read loop on a slow host outlasts any fixed bound set at dial.
+// A connection idle for longer than the deadline still reads.
+func TestNVMeInitiatorDeadlineBoundsEachCommand(t *testing.T) {
+	env := startCutoverLayoutEnv(t, false)
+	env.volExtra = []string{"--chunk-capture-interval", "0", "--chunk-snapshot-schedule", "off"}
+	source := startCutoverVolume(t, env, "deadline-source", "s1")
+	env.adopt(t, source, "s1")
+	env.writeBlock(t, "s1", 5, pattern("deadline-block-A"))
+	old := nvmeIODeadline
+	nvmeIODeadline = 2 * time.Second
+	t.Cleanup(func() { nvmeIODeadline = old })
+	c := dialNVMe(t, env.hosts["s1"].nvme, plannedHandoffNQN)
+	defer c.close()
+	time.Sleep(2500 * time.Millisecond)
+	if got := c.read(t, 5, 4096); !bytes.Equal(got, pattern("deadline-block-A")) {
+		t.Fatal("the block read after the idle period differs")
+	}
 }
 
 func startCutoverLayoutEnv(t *testing.T, precreateTarget bool) *handoffEnv {
