@@ -7,31 +7,26 @@ import (
 
 // Version returns a compact provenance string suitable for lab artifacts.
 func Version(component string) string {
-	revision := Revision()
-	modified := "unknown"
-	if info, ok := debug.ReadBuildInfo(); ok {
-		for _, setting := range info.Settings {
-			switch setting.Key {
-			case "vcs.modified":
-				if setting.Value != "" {
-					modified = setting.Value
-				}
-			}
-		}
-	}
-	return fmt.Sprintf("%s revision=%s modified=%s", component, revision, modified)
+	return fmt.Sprintf("%s revision=%s", component, Revision())
 }
 
-// Revision is the component-independent VCS revision, or "unknown" when
-// build provenance is unavailable. It is diagnostic, never an identity or
-// admission fact; two unknown revisions do not establish equal builds.
+// Revision is the component-independent VCS revision and modified flag.
+// Unavailable build metadata is explicit; unknown never proves equal builds.
+// This is diagnostic, never an identity or admission fact.
 func Revision() string {
+	revision, modified := "unknown", "unknown"
 	if info, ok := debug.ReadBuildInfo(); ok {
 		for _, setting := range info.Settings {
-			if setting.Key == "vcs.revision" && setting.Value != "" {
-				return setting.Value
+			if setting.Value == "" {
+				continue
+			}
+			switch setting.Key {
+			case "vcs.revision":
+				revision = setting.Value
+			case "vcs.modified":
+				modified = setting.Value
 			}
 		}
 	}
-	return "unknown"
+	return fmt.Sprintf("%s modified=%s", revision, modified)
 }

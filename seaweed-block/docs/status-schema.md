@@ -19,6 +19,7 @@ The volume's authority and health projection. Go type `volume.StatusProjection`.
 | `Epoch` | uint64 | the authority epoch of the current assignment |
 | `EndpointVersion` | uint64 | the assignment's endpoint version within the epoch |
 | `Healthy` | bool | the replica may serve I/O at this epoch |
+| `Version` | string | Component-independent build provenance in `<revision> modified=<true/false/unknown>` form, matching master `product_revision`; missing revision is `unknown`. Unknown never establishes equal builds. Diagnostic only. |
 | `Memory` | object | Memory is the process's memory use at the time of the request. |
 | `Memory.HeapAllocBytes` | uint64 | Go heap bytes in live objects (runtime.MemStats.HeapAlloc) |
 | `Memory.HeapInuseBytes` | uint64 | Go heap bytes in in-use spans (HeapInuse) |

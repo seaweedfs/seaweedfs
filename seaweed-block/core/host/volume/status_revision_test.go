@@ -37,7 +37,7 @@ func TestStatusReportsComparableBuildRevision(t *testing.T) {
 	if err = json.NewDecoder(resp.Body).Decode(&body); err != nil {
 		t.Fatal(err)
 	}
-	want := strings.TrimPrefix(strings.Fields(buildinfo.Version("blockvolume"))[1], "revision=")
+	want := strings.TrimPrefix(buildinfo.Version("blockvolume"), "blockvolume revision=")
 	if body.Version == "" || body.Version != want || body.VolumeID != "v1" {
 		t.Fatalf("holder /status=%+v; --version revision=%q", body, want)
 	}

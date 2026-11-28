@@ -15,7 +15,7 @@ func TestGetClusterStatusReportsBuildRevision(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := strings.TrimPrefix(strings.Fields(buildinfo.Version("blockmaster"))[1], "revision=")
+	want := strings.TrimPrefix(buildinfo.Version("blockmaster"), "blockmaster revision=")
 	if resp.GetProductRevision() == "" || resp.GetProductRevision() != want {
 		t.Fatalf("master product_revision=%q; --version revision=%q", resp.GetProductRevision(), want)
 	}

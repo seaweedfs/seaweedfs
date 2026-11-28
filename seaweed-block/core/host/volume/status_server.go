@@ -189,7 +189,7 @@ const (
 // replica readiness from authority movement.
 type StatusProjection struct {
 	frontend.Projection
-	// Version is the build revision, in the same form as master product_revision.
+	// Version is the build revision plus modified flag, matching master product_revision.
 	// Unknown provenance does not prove that two builds are equal.
 	Version string
 	// Memory is the process's memory use at the time of the request.
