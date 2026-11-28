@@ -56,20 +56,7 @@ func (dlm *DistributedLockManager) acquireMutation(key string) *util.ActiveLock 
 func (dlm *DistributedLockManager) LockWithTimeout(key string, expiredAtNs int64, token string, owner string) (lockOwner string, renewToken string, generation int64, movedTo pb.ServerAddress, err error) {
 	mutation := dlm.acquireMutation(key)
 	defer dlm.mutations.ReleaseLock(key, mutation)
-	primary, _ := dlm.LockRing.GetPrimaryAndBackup(key)
-	if primary != "" && primary != dlm.Host {
-		// The new owner must receive any local lease before the client is
-		// forwarded. Only the new primary can rotate its renewal token.
-		if primary, err = dlm.transferToOwnerLocked(key); err != nil {
-			return
-		}
-	}
-	if primary == "" {
-		err = NoLockServerError
-		return
-	}
-	if primary != dlm.Host {
-		movedTo = primary
+	if movedTo, err = dlm.serverLocked(key); err != nil || movedTo != "" {
 		return
 	}
 	var seq, leaseExpires int64
@@ -78,6 +65,26 @@ func (dlm *DistributedLockManager) LockWithTimeout(key string, expiredAtNs int64
 		dlm.replicateToBackup(key, leaseExpires, renewToken, token, owner, generation, seq, false)
 	}
 	return
+}
+
+// serverLocked runs under key's mutation gate. It returns the primary to
+// forward to, or "" when this node serves key. The new owner must receive any
+// local lease first, since only it can rotate the renewal token; this holds
+// even when a request wins admission before the topology callback.
+func (dlm *DistributedLockManager) serverLocked(key string) (movedTo pb.ServerAddress, err error) {
+	primary, _ := dlm.LockRing.GetPrimaryAndBackup(key)
+	if primary != "" && primary != dlm.Host {
+		if primary, err = dlm.transferToOwnerLocked(key); err != nil {
+			return "", err
+		}
+	}
+	if primary == "" {
+		return "", NoLockServerError
+	}
+	if primary == dlm.Host {
+		return "", nil
+	}
+	return primary, nil
 }
 
 func (dlm *DistributedLockManager) FindLockOwner(key string) (owner string, movedTo pb.ServerAddress, err error) {
@@ -104,24 +111,10 @@ func (dlm *DistributedLockManager) FindLockOwner(key string) (owner string, move
 func (dlm *DistributedLockManager) Unlock(key string, token string) (movedTo pb.ServerAddress, err error) {
 	mutation := dlm.acquireMutation(key)
 	defer dlm.mutations.ReleaseLock(key, mutation)
-	primary, _ := dlm.LockRing.GetPrimaryAndBackup(key)
-	if primary != "" && primary != dlm.Host {
-		// Install the lease at the new primary before forwarding unlock,
-		// including when unlock wins admission before the topology callback.
-		if primary, err = dlm.transferToOwnerLocked(key); err != nil {
-			return
-		}
-	}
-	if primary == "" {
-		err = NoLockServerError
+	if movedTo, err = dlm.serverLocked(key); err != nil || movedTo != "" {
 		return
 	}
-	if primary != dlm.Host {
-		movedTo = primary
-		return
-	}
-	released, unlockErr := dlm.lockManager.Unlock(key, token)
-	err = unlockErr
+	released, err := dlm.lockManager.Unlock(key, token)
 	if released != nil {
 		dlm.replicateToBackup(key, released.ExpiredAtNs, released.Token, "", released.Owner, released.Generation, released.Seq, true)
 	}
