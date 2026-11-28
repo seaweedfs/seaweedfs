@@ -20,7 +20,6 @@ import (
 const (
 	jobType                 = "filer_ttl"
 	filerAddressParam       = "filer_address"
-	locationPrefixesParam   = "location_prefixes"
 	defaultDetectionMinutes = 24 * 60
 )
 
@@ -36,8 +35,8 @@ func init() {
 }
 
 // Handler removes the filer rows of entries whose filer.conf path TTL has
-// passed. A store without native TTL keeps such rows until something lists
-// their directory, long after the TTL volumes holding the data are gone.
+// passed. A store without native TTL keeps such rows until something looks
+// them up, long after the TTL volumes holding the data are gone.
 type Handler struct {
 	grpcDialOption grpc.DialOption
 }
@@ -54,7 +53,7 @@ func (h *Handler) Capability() *plugin_pb.JobTypeCapability {
 		MaxDetectionConcurrency: 1,
 		MaxExecutionConcurrency: 1,
 		DisplayName:             "Filer TTL",
-		Description:             "Walk filer.conf TTL paths so the filer removes the rows of expired entries.",
+		Description:             "Replay filer metadata events under filer.conf TTL paths so the filer removes the rows of expired entries.",
 		Weight:                  20,
 	}
 }
@@ -103,8 +102,8 @@ func (h *Handler) Detect(ctx context.Context, request *plugin_pb.RunDetectionReq
 			readErrors = append(readErrors, fmt.Sprintf("filer %s: %v", address, err))
 			continue
 		}
-		prefixes := ttlLocationPrefixes(fc)
-		if len(prefixes) == 0 {
+		rules := ttlRules(fc)
+		if len(rules) == 0 {
 			continue
 		}
 		proposals = append(proposals, &plugin_pb.JobProposal{
@@ -112,10 +111,9 @@ func (h *Handler) Detect(ctx context.Context, request *plugin_pb.RunDetectionReq
 			ProposalId: fmt.Sprintf("filer-ttl-%s-%d", address, time.Now().UnixNano()),
 			DedupeKey:  fmt.Sprintf("%s:%s", jobType, address),
 			Priority:   plugin_pb.JobPriority_JOB_PRIORITY_LOW,
-			Summary:    fmt.Sprintf("Walk %d TTL path(s) on the store of filer %s", len(prefixes), address),
+			Summary:    fmt.Sprintf("Expire entries under %d TTL path(s) on the store of filer %s", len(rules), address),
 			Parameters: map[string]*plugin_pb.ConfigValue{
-				filerAddressParam:     {Kind: &plugin_pb.ConfigValue_StringValue{StringValue: string(address)}},
-				locationPrefixesParam: {Kind: &plugin_pb.ConfigValue_StringList{StringList: &plugin_pb.StringList{Values: prefixes}}},
+				filerAddressParam: {Kind: &plugin_pb.ConfigValue_StringValue{StringValue: string(address)}},
 			},
 		})
 	}
@@ -153,7 +151,7 @@ func (c *adminFilerClient) GetLookupFileIdFunction() wdclient.LookupFileIdFuncti
 
 // oneFilerPerStore keeps the first reachable filer of each store signature:
 // filers sharing a store share its rows, and a filer with its own store has
-// rows no other filer's walk removes.
+// rows no other filer's job removes.
 func (h *Handler) oneFilerPerStore(ctx context.Context, filers []pb.ServerAddress, sender pluginworker.DetectionSender) []pb.ServerAddress {
 	seen := make(map[int32]bool)
 	var picked []pb.ServerAddress
@@ -191,28 +189,27 @@ func (h *Handler) Execute(ctx context.Context, request *plugin_pb.ExecuteJobRequ
 	if address == "" {
 		return fmt.Errorf("execute: missing %s in job parameters", filerAddressParam)
 	}
-	prefixes := pluginworker.ReadStringListConfig(request.Job.Parameters, locationPrefixesParam)
+	client := &adminFilerClient{address: pb.ServerAddress(address), grpcDialOption: h.grpcDialOption}
 
 	_ = sender.SendProgress(&plugin_pb.JobProgressUpdate{
 		JobId: request.Job.JobId, JobType: jobType,
-		State: plugin_pb.JobState_JOB_STATE_RUNNING, Stage: "walking",
-		Message: fmt.Sprintf("filer %s: %s", address, strings.Join(prefixes, ", ")),
+		State: plugin_pb.JobState_JOB_STATE_RUNNING, Stage: "replaying",
+		Message: fmt.Sprintf("filer %s", address),
 	})
 
-	stats := &walkStats{}
-	var resumed string
-	err := pb.WithGrpcFilerClient(true, 0, pb.ServerAddress(address), h.grpcDialOption, security.FilerAdminToken, func(client filer_pb.SeaweedFilerClient) error {
-		var walkErr error
-		resumed, walkErr = walkLocationPrefixes(ctx, client, prefixes, stats)
-		if walkErr != nil {
-			return fmt.Errorf("walk %w", walkErr)
-		}
-		return nil
-	})
+	stats := &runStats{}
+	var rules []ttlRule
+	fc, err := filer.ReadFilerConfFromClient(ctx, client, client)
+	if err == nil {
+		rules = ttlRules(fc)
+		err = client.WithFilerClient(true, func(c filer_pb.SeaweedFilerClient) error {
+			return expireByEvents(ctx, c, rules, stats)
+		})
+	}
 
-	summary := fmt.Sprintf("filer %s: walked %d TTL path(s), %d directories, %d live entries", address, len(prefixes), stats.directories, stats.entries)
-	if resumed != "" {
-		summary += fmt.Sprintf(", resumed from %s", resumed)
+	summary := fmt.Sprintf("filer %s: %d TTL path(s), %d events, %d expired entries looked up, %d still waiting", address, len(rules), stats.events, stats.expired, stats.pending)
+	if stats.directories > 0 {
+		summary += fmt.Sprintf(", listed %d directories and %d live entries", stats.directories, stats.entries)
 	}
 	completed := &plugin_pb.JobCompleted{
 		JobId:   request.Job.JobId,
@@ -221,6 +218,9 @@ func (h *Handler) Execute(ctx context.Context, request *plugin_pb.ExecuteJobRequ
 		Result: &plugin_pb.JobResult{
 			Summary: summary,
 			OutputValues: map[string]*plugin_pb.ConfigValue{
+				"events":      {Kind: &plugin_pb.ConfigValue_Int64Value{Int64Value: stats.events}},
+				"expired":     {Kind: &plugin_pb.ConfigValue_Int64Value{Int64Value: stats.expired}},
+				"pending":     {Kind: &plugin_pb.ConfigValue_Int64Value{Int64Value: stats.pending}},
 				"directories": {Kind: &plugin_pb.ConfigValue_Int64Value{Int64Value: stats.directories}},
 				"entries":     {Kind: &plugin_pb.ConfigValue_Int64Value{Int64Value: stats.entries}},
 			},

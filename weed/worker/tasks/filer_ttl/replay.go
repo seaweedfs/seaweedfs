@@ -1,0 +1,299 @@
+package filer_ttl
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/seaweedfs/seaweedfs/weed/filer"
+	"github.com/seaweedfs/seaweedfs/weed/glog"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
+	"github.com/seaweedfs/seaweedfs/weed/util"
+)
+
+const (
+	cursorDir      = filer.DirectoryEtcSeaweedFS + "/filer_ttl"
+	cursorSaveWait = 5 * time.Second
+)
+
+type ttlRule struct {
+	prefix string
+	ttlSec int32
+}
+
+// ruleCursor is how far a TTL rule's events are done: no event at or before
+// TsNs names an entry that is still waiting for its TTL.
+type ruleCursor struct {
+	TtlSec int32 `json:"ttl_sec"`
+	TsNs   int64 `json:"ts_ns"`
+}
+
+type savedCursors struct {
+	Rules map[string]ruleCursor `json:"rules"`
+}
+
+type runStats struct {
+	directories int64
+	entries     int64
+	events      int64
+	expired     int64
+	pending     int64
+}
+
+// ttlRules returns the filer.conf location rules that set a TTL.
+func ttlRules(fc *filer.FilerConf) []ttlRule {
+	var rules []ttlRule
+	for _, location := range fc.ToProto().Locations {
+		ttl, err := needle.ReadTTL(location.GetTtl())
+		if err != nil || ttl.ToSeconds() == 0 {
+			continue
+		}
+		rules = append(rules, ttlRule{prefix: location.LocationPrefix, ttlSec: int32(ttl.ToSeconds())})
+	}
+	sort.Slice(rules, func(i, j int) bool { return rules[i].prefix < rules[j].prefix })
+	return rules
+}
+
+// outermost drops the prefixes another one in the sorted list encloses.
+func outermost(prefixes []string) []string {
+	var outer []string
+	for _, prefix := range prefixes {
+		if n := len(outer); n > 0 && strings.HasPrefix(prefix, outer[n-1]) {
+			continue
+		}
+		outer = append(outer, prefix)
+	}
+	return outer
+}
+
+// owner is the longest TTL rule prefix of path, the rule whose TTL the filer
+// stamps on entries written there.
+func owner(rules []ttlRule, path string) string {
+	found := ""
+	for _, rule := range rules {
+		if len(rule.prefix) > len(found) && strings.HasPrefix(path, rule.prefix) {
+			found = rule.prefix
+		}
+	}
+	return found
+}
+
+// expiresAt is when the filer's lookups and listings start treating entry as
+// gone; ok is false for an entry they never expire.
+func expiresAt(entry *filer.Entry) (deadline time.Time, ok bool) {
+	if entry.IsDirectory() || entry.TtlSec <= 0 {
+		return time.Time{}, false
+	}
+	if entry.IsExpireS3Enabled() {
+		if entry.IsS3Versioning() {
+			return time.Time{}, false
+		}
+		return entry.GetS3ExpireTime(), true
+	}
+	return entry.Crtime.Add(time.Duration(entry.TtlSec) * time.Second), true
+}
+
+// cursorName is keyed by the store signature, so cursors that filer.sync
+// copies into another cluster's store are never read there.
+func cursorName(signature int32) string {
+	return fmt.Sprintf("cursors-%d.json", signature)
+}
+
+func loadCursors(ctx context.Context, client filer_pb.SeaweedFilerClient, name string) (map[string]ruleCursor, error) {
+	content, err := filer.ReadInsideFiler(ctx, client, cursorDir, name)
+	if errors.Is(err, filer_pb.ErrNotFound) {
+		return map[string]ruleCursor{}, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("read cursors: %w", err)
+	}
+	var saved savedCursors
+	if err := json.Unmarshal(content, &saved); err != nil {
+		glog.Warningf("filer_ttl: decode cursors: %v; starting every rule over", err)
+	}
+	if saved.Rules == nil {
+		saved.Rules = map[string]ruleCursor{}
+	}
+	return saved.Rules, nil
+}
+
+// saveCursors runs on its own context, so a run its deadline stopped still
+// keeps what it finished.
+func saveCursors(client filer_pb.SeaweedFilerClient, name string, cursors map[string]ruleCursor) error {
+	content, err := json.Marshal(savedCursors{Rules: cursors})
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), cursorSaveWait)
+	defer cancel()
+	if err := filer.SaveInsideFiler(ctx, client, cursorDir, name, content); err != nil {
+		return fmt.Errorf("save cursors: %w", err)
+	}
+	return nil
+}
+
+// expireByEvents replays each TTL rule's metadata events from its cursor and
+// has the filer remove every entry whose TTL has passed. A rule without a
+// cursor, or whose TTL changed, is listed first: rows written before its
+// replay window are only reached that way.
+func expireByEvents(ctx context.Context, client filer_pb.SeaweedFilerClient, rules []ttlRule, stats *runStats) error {
+	conf, err := client.GetFilerConfiguration(ctx, &filer_pb.GetFilerConfigurationRequest{})
+	if err != nil {
+		return fmt.Errorf("filer configuration: %w", err)
+	}
+	name := cursorName(conf.Signature)
+	saved, err := loadCursors(ctx, client, name)
+	if err != nil {
+		return err
+	}
+
+	runNow := time.Now()
+	cursors := make(map[string]ruleCursor, len(rules))
+	var walk []string
+	for _, rule := range rules {
+		c, found := saved[rule.prefix]
+		if found && c.TtlSec == rule.ttlSec {
+			cursors[rule.prefix] = c
+			continue
+		}
+		window := time.Duration(max(rule.ttlSec, c.TtlSec)) * time.Second
+		cursors[rule.prefix] = ruleCursor{TtlSec: rule.ttlSec, TsNs: runNow.Add(-window).UnixNano()}
+		walk = append(walk, rule.prefix)
+	}
+
+	var failed []string
+	unwalked := map[string]bool{}
+	for _, prefix := range outermost(walk) {
+		if err := walkLocationPrefix(ctx, client, prefix, stats); err != nil {
+			failed = append(failed, fmt.Sprintf("walk %s: %v", prefix, err))
+			for _, p := range walk {
+				if strings.HasPrefix(p, prefix) {
+					unwalked[p] = true
+				}
+			}
+		}
+	}
+
+	for _, rule := range rules {
+		if unwalked[rule.prefix] {
+			if c, found := saved[rule.prefix]; found {
+				cursors[rule.prefix] = c
+			} else {
+				delete(cursors, rule.prefix)
+			}
+			continue
+		}
+		c := cursors[rule.prefix]
+		tsNs, err := replayRule(ctx, client, rules, rule.prefix, c.TsNs, runNow, stats)
+		c.TsNs = tsNs
+		cursors[rule.prefix] = c
+		if err != nil {
+			failed = append(failed, fmt.Sprintf("replay %s: %v", rule.prefix, err))
+		}
+	}
+
+	if err := saveCursors(client, name, cursors); err != nil {
+		failed = append(failed, err.Error())
+	}
+	if len(failed) > 0 {
+		return errors.New(strings.Join(failed, "; "))
+	}
+	return nil
+}
+
+// replayRule reads the events under prefix after startTsNs up to runNow and
+// looks up every entry the rule owns whose TTL has passed; the lookup is what
+// makes the filer remove the expired row. It returns how far the events are
+// done: the first entry not yet due holds the cursor, so a later run replays
+// its event once the TTL has passed.
+func replayRule(ctx context.Context, client filer_pb.SeaweedFilerClient, rules []ttlRule, prefix string, startTsNs int64, runNow time.Time, stats *runStats) (int64, error) {
+	streamCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	untilNs := runNow.UnixNano()
+	stream, err := client.SubscribeMetadata(streamCtx, &filer_pb.SubscribeMetadataRequest{
+		ClientName:             "filer_ttl",
+		PathPrefix:             prefix,
+		SinceNs:                startTsNs,
+		UntilNs:                untilNs,
+		ClientId:               util.RandomInt32(),
+		ClientSupportsBatching: true,
+	})
+	if err != nil {
+		return startTsNs, fmt.Errorf("subscribe: %w", err)
+	}
+
+	done, held := startTsNs, false
+	handle := func(event *filer_pb.SubscribeMetadataResponse) error {
+		if event.EventNotification == nil || event.TsNs <= startTsNs {
+			return nil
+		}
+		stats.events++
+		waiting, err := expireEventEntry(streamCtx, client, rules, prefix, event, runNow, stats)
+		if err != nil {
+			return err
+		}
+		if waiting && !held {
+			held = true
+			if done == event.TsNs {
+				done--
+			}
+		}
+		if !held {
+			done = event.TsNs
+		}
+		return nil
+	}
+	for {
+		resp, err := stream.Recv()
+		if err == io.EOF {
+			return done, nil
+		}
+		if err != nil {
+			return done, err
+		}
+		for _, event := range append([]*filer_pb.SubscribeMetadataResponse{resp}, resp.Events...) {
+			if event.TsNs > untilNs {
+				return done, nil
+			}
+			if err := handle(event); err != nil {
+				return done, err
+			}
+		}
+	}
+}
+
+// expireEventEntry reports whether the entry an event wrote is still waiting
+// for its TTL, after looking it up if the TTL has passed.
+func expireEventEntry(ctx context.Context, client filer_pb.SeaweedFilerClient, rules []ttlRule, prefix string, event *filer_pb.SubscribeMetadataResponse, runNow time.Time, stats *runStats) (waiting bool, err error) {
+	notification := event.EventNotification
+	if notification.NewEntry == nil {
+		return false, nil
+	}
+	dir := notification.NewParentPath
+	if dir == "" {
+		dir = event.Directory
+	}
+	if owner(rules, string(util.NewFullPath(dir, notification.NewEntry.Name))) != prefix {
+		return false, nil
+	}
+	deadline, ok := expiresAt(filer.FromPbEntry(dir, notification.NewEntry))
+	if !ok {
+		return false, nil
+	}
+	if deadline.After(runNow) {
+		stats.pending++
+		return true, nil
+	}
+	_, err = filer_pb.LookupEntry(ctx, client, &filer_pb.LookupDirectoryEntryRequest{Directory: dir, Name: notification.NewEntry.Name})
+	if err != nil && !errors.Is(err, filer_pb.ErrNotFound) {
+		return false, fmt.Errorf("lookup %s/%s: %w", dir, notification.NewEntry.Name, err)
+	}
+	stats.expired++
+	return false, nil
+}

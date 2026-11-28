@@ -7,7 +7,6 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
-	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -25,87 +24,127 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-// ttlFiler lists like a filer on a store without native TTL: an expired
-// entry is skipped and its row deleted when a listing reaches it.
+// ttlFiler behaves like a filer on a store without native TTL: an expired
+// row stays until a lookup or a listing reaches it, and then it is deleted.
 type ttlFiler struct {
 	filer_pb.UnimplementedSeaweedFilerServer
-	signature int32
-	conf      []byte
-	volumeUrl string
-	mu        sync.Mutex
-	dirs      map[string]map[string]*filer_pb.Entry
-	expired   map[string]bool
-	files     map[string]*filer_pb.Entry
-	lists     map[string]int
-	failList  func(*filer_pb.ListEntriesRequest) bool
-	onList    func(dir string)
+	signature     int32
+	conf          []byte
+	volumeUrl     string
+	mu            sync.Mutex
+	dirs          map[string]map[string]*filer_pb.Entry
+	events        []*filer_pb.SubscribeMetadataResponse
+	lastTsNs      int64
+	lists         map[string]int
+	lookups       map[string]int
+	failLookup    string
+	subscriptions []*filer_pb.SubscribeMetadataRequest
 }
 
 func newTTLFiler(signature int32) *ttlFiler {
-	return &ttlFiler{signature: signature, dirs: map[string]map[string]*filer_pb.Entry{}, expired: map[string]bool{}, files: map[string]*filer_pb.Entry{}, lists: map[string]int{}}
+	return &ttlFiler{signature: signature, dirs: map[string]map[string]*filer_pb.Entry{}, lists: map[string]int{}, lookups: map[string]int{}}
 }
 
-func (f *ttlFiler) checkpoint() *walkCheckpoint {
+func gone(entry *filer_pb.Entry) bool {
+	attr := entry.GetAttributes()
+	return !entry.IsDirectory && attr.GetTtlSec() > 0 && time.Unix(attr.Crtime, 0).Add(time.Duration(attr.TtlSec)*time.Second).Before(time.Now())
+}
+
+func (f *ttlFiler) put(fullPath string, entry *filer_pb.Entry) {
+	dir, name := util.FullPath(fullPath).DirAndName()
+	entry.Name = name
+	if f.dirs[dir] == nil {
+		f.dirs[dir] = map[string]*filer_pb.Entry{}
+	}
+	f.dirs[dir][name] = entry
+}
+
+func (f *ttlFiler) row(fullPath string) *filer_pb.Entry {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	entry := f.files[checkpointDir+"/"+checkpointName(f.signature)]
+	dir, name := util.FullPath(fullPath).DirAndName()
+	return f.dirs[dir][name]
+}
+
+// add stores a row that no replayed event names.
+func (f *ttlFiler) add(fullPath string, isDirectory bool, crtime time.Time, ttlSec int32) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.put(fullPath, &filer_pb.Entry{IsDirectory: isDirectory, Attributes: &filer_pb.FuseAttributes{Crtime: crtime.Unix(), TtlSec: ttlSec}})
+}
+
+// write stores a file and logs its create event.
+func (f *ttlFiler) write(fullPath string, crtime time.Time, ttlSec int32) *filer_pb.SubscribeMetadataResponse {
+	tsNs := time.Now().UnixNano()
+	f.mu.Lock()
+	if tsNs <= f.lastTsNs {
+		tsNs = f.lastTsNs + 1
+	}
+	f.mu.Unlock()
+	return f.writeAt(tsNs, fullPath, crtime, ttlSec)
+}
+
+func (f *ttlFiler) writeAt(tsNs int64, fullPath string, crtime time.Time, ttlSec int32) *filer_pb.SubscribeMetadataResponse {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	entry := &filer_pb.Entry{Attributes: &filer_pb.FuseAttributes{Crtime: crtime.Unix(), TtlSec: ttlSec}}
+	f.put(fullPath, entry)
+	dir, _ := util.FullPath(fullPath).DirAndName()
+	event := &filer_pb.SubscribeMetadataResponse{Directory: dir, TsNs: tsNs, EventNotification: &filer_pb.EventNotification{NewEntry: proto.Clone(entry).(*filer_pb.Entry)}}
+	f.events = append(f.events, event)
+	f.lastTsNs = tsNs
+	return event
+}
+
+func (f *ttlFiler) remove(fullPath string) *filer_pb.SubscribeMetadataResponse {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	dir, name := util.FullPath(fullPath).DirAndName()
+	old := f.dirs[dir][name]
+	delete(f.dirs[dir], name)
+	f.lastTsNs = max(f.lastTsNs+1, time.Now().UnixNano())
+	event := &filer_pb.SubscribeMetadataResponse{Directory: dir, TsNs: f.lastTsNs, EventNotification: &filer_pb.EventNotification{OldEntry: old}}
+	f.events = append(f.events, event)
+	return event
+}
+
+func (f *ttlFiler) cursors() map[string]ruleCursor {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	entry := f.dirs[cursorDir][cursorName(f.signature)]
 	if entry == nil {
 		return nil
 	}
-	var cp walkCheckpoint
-	if err := json.Unmarshal(entry.Content, &cp); err != nil {
+	var saved savedCursors
+	if err := json.Unmarshal(entry.Content, &saved); err != nil {
 		return nil
 	}
-	return &cp
+	return saved.Rules
+}
+
+func (f *ttlFiler) saveCursors(t *testing.T, cursors map[string]ruleCursor) {
+	t.Helper()
+	content, err := json.Marshal(savedCursors{Rules: cursors})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.put(cursorDir+"/"+cursorName(f.signature), &filer_pb.Entry{Content: content, Attributes: &filer_pb.FuseAttributes{}})
 }
 
 func (f *ttlFiler) CreateEntry(_ context.Context, req *filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	key := req.Directory + "/" + req.Entry.Name
-	entry := proto.Clone(req.Entry).(*filer_pb.Entry)
-	if old := f.files[key]; old != nil && old.Attributes != nil && entry.Attributes != nil {
-		entry.Attributes.Crtime = old.Attributes.Crtime
-	}
-	f.files[key] = entry
+	f.put(req.Directory+"/"+req.Entry.Name, proto.Clone(req.Entry).(*filer_pb.Entry))
 	return &filer_pb.CreateEntryResponse{}, nil
 }
 
 func (f *ttlFiler) UpdateEntry(_ context.Context, req *filer_pb.UpdateEntryRequest) (*filer_pb.UpdateEntryResponse, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.files[req.Directory+"/"+req.Entry.Name] = proto.Clone(req.Entry).(*filer_pb.Entry)
+	f.put(req.Directory+"/"+req.Entry.Name, proto.Clone(req.Entry).(*filer_pb.Entry))
 	return &filer_pb.UpdateEntryResponse{}, nil
-}
-
-func (f *ttlFiler) DeleteEntry(_ context.Context, req *filer_pb.DeleteEntryRequest) (*filer_pb.DeleteEntryResponse, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	delete(f.files, req.Directory+"/"+req.Name)
-	return &filer_pb.DeleteEntryResponse{}, nil
-}
-
-func (f *ttlFiler) add(fullPath string, isDirectory, expired bool) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	dir, name := util.FullPath(fullPath).DirAndName()
-	if f.dirs[dir] == nil {
-		f.dirs[dir] = map[string]*filer_pb.Entry{}
-	}
-	f.dirs[dir][name] = &filer_pb.Entry{Name: name, IsDirectory: isDirectory}
-	if expired {
-		f.expired[fullPath] = true
-	}
-}
-
-func (f *ttlFiler) rows() int {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	n := 0
-	for _, entries := range f.dirs {
-		n += len(entries)
-	}
-	return n
 }
 
 func (f *ttlFiler) GetFilerConfiguration(context.Context, *filer_pb.GetFilerConfigurationRequest) (*filer_pb.GetFilerConfigurationResponse, error) {
@@ -113,23 +152,32 @@ func (f *ttlFiler) GetFilerConfiguration(context.Context, *filer_pb.GetFilerConf
 }
 
 func (f *ttlFiler) LookupDirectoryEntry(_ context.Context, req *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
-	f.mu.Lock()
-	file := f.files[req.Directory+"/"+req.Name]
-	f.mu.Unlock()
-	if file != nil {
-		return &filer_pb.LookupDirectoryEntryResponse{Entry: proto.Clone(file).(*filer_pb.Entry)}, nil
+	fullPath := req.Directory + "/" + req.Name
+	if req.Directory == filer.DirectoryEtcSeaweedFS && req.Name == filer.FilerConfName && f.conf != nil {
+		if f.volumeUrl != "" {
+			return &filer_pb.LookupDirectoryEntryResponse{Entry: &filer_pb.Entry{
+				Name:       req.Name,
+				Attributes: &filer_pb.FuseAttributes{FileSize: uint64(len(f.conf))},
+				Chunks:     []*filer_pb.FileChunk{{FileId: "3,01637037d6", Size: uint64(len(f.conf))}},
+			}}, nil
+		}
+		return &filer_pb.LookupDirectoryEntryResponse{Entry: &filer_pb.Entry{Name: req.Name, Content: f.conf}}, nil
 	}
-	if req.Directory != filer.DirectoryEtcSeaweedFS || req.Name != filer.FilerConfName || f.conf == nil {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.lookups[fullPath]++
+	if fullPath == f.failLookup {
+		return nil, status.Error(codes.Unavailable, "store unavailable")
+	}
+	entry := f.dirs[req.Directory][req.Name]
+	if entry == nil {
 		return nil, status.Error(codes.NotFound, filer_pb.ErrNotFound.Error())
 	}
-	if f.volumeUrl != "" {
-		return &filer_pb.LookupDirectoryEntryResponse{Entry: &filer_pb.Entry{
-			Name:       req.Name,
-			Attributes: &filer_pb.FuseAttributes{FileSize: uint64(len(f.conf))},
-			Chunks:     []*filer_pb.FileChunk{{FileId: "3,01637037d6", Size: uint64(len(f.conf))}},
-		}}, nil
+	if gone(entry) {
+		delete(f.dirs[req.Directory], req.Name)
+		return nil, status.Error(codes.NotFound, filer_pb.ErrNotFound.Error())
 	}
-	return &filer_pb.LookupDirectoryEntryResponse{Entry: &filer_pb.Entry{Name: req.Name, Content: f.conf}}, nil
+	return &filer_pb.LookupDirectoryEntryResponse{Entry: proto.Clone(entry).(*filer_pb.Entry)}, nil
 }
 
 func (f *ttlFiler) LookupVolume(_ context.Context, req *filer_pb.LookupVolumeRequest) (*filer_pb.LookupVolumeResponse, error) {
@@ -146,16 +194,8 @@ func (f *ttlFiler) ListEntries(req *filer_pb.ListEntriesRequest, stream filer_pb
 		dir = "/"
 	}
 	f.mu.Lock()
-	if f.failList != nil && f.failList(req) {
-		f.failList = nil
-		f.mu.Unlock()
-		return status.Error(codes.Unavailable, "listing interrupted")
-	}
 	if req.StartFromFileName == "" {
 		f.lists[dir]++
-	}
-	if f.onList != nil {
-		f.onList(dir)
 	}
 	var names []string
 	for name := range f.dirs[dir] {
@@ -169,8 +209,7 @@ func (f *ttlFiler) ListEntries(req *filer_pb.ListEntriesRequest, stream filer_pb
 		if uint32(len(page)) >= req.Limit {
 			break
 		}
-		fullPath := string(util.FullPath(dir).Child(name))
-		if f.expired[fullPath] {
+		if gone(f.dirs[dir][name]) {
 			delete(f.dirs[dir], name)
 			continue
 		}
@@ -179,6 +218,48 @@ func (f *ttlFiler) ListEntries(req *filer_pb.ListEntriesRequest, stream filer_pb
 	f.mu.Unlock()
 	for _, entry := range page {
 		if err := stream.Send(&filer_pb.ListEntriesResponse{Entry: entry}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// SubscribeMetadata sends the logged events of a bounded subscription two
+// per response, the second one batched.
+func (f *ttlFiler) SubscribeMetadata(req *filer_pb.SubscribeMetadataRequest, stream filer_pb.SeaweedFiler_SubscribeMetadataServer) error {
+	f.mu.Lock()
+	f.subscriptions = append(f.subscriptions, req)
+	var matched []*filer_pb.SubscribeMetadataResponse
+	for _, event := range f.events {
+		if event.TsNs <= req.SinceNs || (req.UntilNs != 0 && event.TsNs > req.UntilNs) {
+			continue
+		}
+		n := event.EventNotification
+		var paths []string
+		if n.OldEntry != nil {
+			paths = append(paths, event.Directory+"/"+n.OldEntry.Name)
+		}
+		if n.NewEntry != nil {
+			dir := n.NewParentPath
+			if dir == "" {
+				dir = event.Directory
+			}
+			paths = append(paths, dir+"/"+n.NewEntry.Name)
+		}
+		for _, p := range paths {
+			if strings.HasPrefix(p, req.PathPrefix) {
+				matched = append(matched, proto.Clone(event).(*filer_pb.SubscribeMetadataResponse))
+				break
+			}
+		}
+	}
+	f.mu.Unlock()
+	for i := 0; i < len(matched); i += 2 {
+		resp := matched[i]
+		if i+1 < len(matched) {
+			resp.Events = matched[i+1 : i+2]
+		}
+		if err := stream.Send(resp); err != nil {
 			return err
 		}
 	}
@@ -243,7 +324,24 @@ func newTestHandler() *Handler {
 	return NewHandler(grpc.WithTransportCredentials(insecure.NewCredentials()))
 }
 
-func TestTTLLocationPrefixesFoldsNestedRules(t *testing.T) {
+func executeOn(t *testing.T, address string) *plugin_pb.JobCompleted {
+	t.Helper()
+	sender := &executeRecorder{}
+	if err := newTestHandler().Execute(context.Background(), &plugin_pb.ExecuteJobRequest{Job: &plugin_pb.JobSpec{
+		JobType: jobType,
+		Parameters: map[string]*plugin_pb.ConfigValue{
+			filerAddressParam: {Kind: &plugin_pb.ConfigValue_StringValue{StringValue: address}},
+		},
+	}}, sender); err != nil {
+		t.Fatal(err)
+	}
+	if len(sender.completed) != 1 {
+		t.Fatalf("completed = %v", sender.completed)
+	}
+	return sender.completed[0]
+}
+
+func TestTTLRulesOwnerAndOutermost(t *testing.T) {
 	fc := filer.NewFilerConf()
 	for _, rule := range []*filer_pb.FilerConf_PathConf{
 		{LocationPrefix: "/buckets/logs/", Ttl: "7d"},
@@ -255,10 +353,23 @@ func TestTTLLocationPrefixesFoldsNestedRules(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	got := ttlLocationPrefixes(fc)
-	want := []string{"/buckets/logs/", "/tmp"}
-	if fmt.Sprint(got) != fmt.Sprint(want) {
-		t.Fatalf("prefixes = %v, want %v", got, want)
+	rules := ttlRules(fc)
+	if got := fmt.Sprint(rules); got != "[{/buckets/logs/ 604800} {/buckets/logs/debug/ 86400} {/tmp 3600}]" {
+		t.Fatalf("rules = %s", got)
+	}
+	for path, want := range map[string]string{
+		"/buckets/logs/a.log":         "/buckets/logs/",
+		"/buckets/logs/debug/a.log":   "/buckets/logs/debug/",
+		"/buckets/logs/debugging.log": "/buckets/logs/",
+		"/tmp-cache/x":                "/tmp",
+		"/buckets/archive/x":          "",
+	} {
+		if got := owner(rules, path); got != want {
+			t.Fatalf("owner(%s) = %q, want %q", path, got, want)
+		}
+	}
+	if got := fmt.Sprint(outermost([]string{"/buckets/logs/", "/buckets/logs/debug/", "/tmp"})); got != "[/buckets/logs/ /tmp]" {
+		t.Fatalf("outermost = %s", got)
 	}
 }
 
@@ -281,9 +392,6 @@ func TestDetectProposesOneJobPerStore(t *testing.T) {
 	var got []string
 	for _, p := range sender.proposals {
 		got = append(got, p.Parameters[filerAddressParam].GetStringValue())
-		if prefixes := p.Parameters[locationPrefixesParam].GetStringList().GetValues(); fmt.Sprint(prefixes) != "[/buckets/cam/]" {
-			t.Fatalf("prefixes = %v", prefixes)
-		}
 	}
 	if want := []string{addresses[0], addresses[2]}; fmt.Sprint(got) != fmt.Sprint(want) {
 		t.Fatalf("proposed filers = %v, want %v", got, want)
@@ -312,12 +420,8 @@ func TestDetectReadsEachStoresOwnFilerConf(t *testing.T) {
 	if len(sender.proposals) != 1 {
 		t.Fatalf("proposals = %d, want 1", len(sender.proposals))
 	}
-	p := sender.proposals[0]
-	if got := p.Parameters[filerAddressParam].GetStringValue(); got != addresses[1] {
+	if got := sender.proposals[0].Parameters[filerAddressParam].GetStringValue(); got != addresses[1] {
 		t.Fatalf("proposed filer = %s, want %s", got, addresses[1])
-	}
-	if prefixes := p.Parameters[locationPrefixesParam].GetStringList().GetValues(); fmt.Sprint(prefixes) != "[/clips/]" {
-		t.Fatalf("prefixes = %v", prefixes)
 	}
 }
 
@@ -337,217 +441,199 @@ func TestDetectWithoutTTLRulesProposesNothing(t *testing.T) {
 	}
 }
 
-func TestExecuteRemovesExpiredRowsNobodyVisits(t *testing.T) {
+func TestExecuteListsANewRuleOnceThenReplaysItsEvents(t *testing.T) {
+	now := time.Now()
 	f := newTTLFiler(1)
-	f.add("/buckets/cam/2026-11-01", true, false)
+	f.conf = filerConf(t, &filer_pb.FilerConf_PathConf{LocationPrefix: "/buckets/cam/", Ttl: "1h"})
+	f.add("/buckets/cam/2026-11-01", true, now, 0)
 	for i := 0; i < 2*walkPageSize+10; i++ {
-		f.add(fmt.Sprintf("/buckets/cam/2026-11-01/clip-%05d.mp4", i), false, true)
+		f.add(fmt.Sprintf("/buckets/cam/2026-11-01/clip-%05d.mp4", i), false, now.Add(-2*time.Hour), 3600)
 	}
-	f.add("/buckets/cam/2026-11-26", true, false)
-	for i := 0; i < walkPageSize+100; i++ {
-		f.add(fmt.Sprintf("/buckets/cam/2026-11-26/clip-%05d.mp4", i), false, false)
-	}
-	f.add("/buckets/cam/2026-11-26/zz-old.mp4", false, true)
-	f.add("/buckets/cam/2026-11-27", true, false)
-	f.add("/buckets/cam/2026-11-27/deep", true, false)
-	f.add("/buckets/cam/2026-11-27/deep/old.mp4", false, true)
-	f.add("/buckets/cam/2026-11-27/deep/new.mp4", false, false)
-	for _, dir := range []string{"/ttl-http-a", "/ttl-http-b", "/keep"} {
-		f.add(dir, true, false)
-		f.add(dir+"/old.bin", false, true)
-	}
+	f.add("/buckets/cam/2026-11-01/live.mp4", false, now, 3600)
+	f.add("/keep", true, now, 0)
+	f.add("/keep/old.bin", false, now.Add(-2*time.Hour), 3600)
 	address := serveFiler(t, f)
 
-	sender := &executeRecorder{}
-	err := newTestHandler().Execute(context.Background(), &plugin_pb.ExecuteJobRequest{Job: &plugin_pb.JobSpec{
-		JobType: jobType,
-		Parameters: map[string]*plugin_pb.ConfigValue{
-			filerAddressParam:     {Kind: &plugin_pb.ConfigValue_StringValue{StringValue: address}},
-			locationPrefixesParam: {Kind: &plugin_pb.ConfigValue_StringList{StringList: &plugin_pb.StringList{Values: []string{"/buckets/cam/", "/ttl-http-"}}}},
-		},
-	}}, sender)
-	if err != nil {
-		t.Fatal(err)
+	if c := executeOn(t, address); !c.Success {
+		t.Fatalf("first run: %s", c.ErrorMessage)
 	}
-	if len(sender.completed) != 1 || !sender.completed[0].Success {
-		t.Fatalf("completed = %v", sender.completed)
+	if n := len(f.dirs["/buckets/cam/2026-11-01"]); n != 1 || f.row("/buckets/cam/2026-11-01/live.mp4") == nil {
+		t.Fatalf("rows left under the TTL path = %d, want only the live one", n)
 	}
-	for _, expired := range []string{"/buckets/cam/2026-11-01/clip-02057.mp4", "/buckets/cam/2026-11-26/zz-old.mp4", "/buckets/cam/2026-11-27/deep/old.mp4", "/ttl-http-a/old.bin", "/ttl-http-b/old.bin"} {
-		dir, name := util.FullPath(expired).DirAndName()
-		if _, found := f.dirs[dir][name]; found {
-			t.Fatalf("%s is still stored", expired)
-		}
+	if f.row("/keep/old.bin") == nil {
+		t.Fatal("an entry outside every TTL path was removed")
 	}
-	if _, found := f.dirs["/keep"]["old.bin"]; !found {
-		t.Fatal("an entry outside every TTL path was listed")
+	c := f.cursors()["/buckets/cam/"]
+	if c.TtlSec != 3600 || c.TsNs < now.Add(-time.Hour-time.Minute).UnixNano() || c.TsNs > now.Add(-time.Hour+time.Minute).UnixNano() {
+		t.Fatalf("cursor = %+v, want ttl 3600 at about an hour ago", c)
 	}
-	if _, found := f.dirs["/buckets/cam/2026-11-27/deep"]["new.mp4"]; !found {
-		t.Fatal("a live entry was removed")
+
+	old := f.write("/buckets/cam/2026-11-02/rewritten.mp4", now.Add(-2*time.Hour), 3600)
+	if c := executeOn(t, address); !c.Success {
+		t.Fatalf("second run: %s", c.ErrorMessage)
 	}
-	if got := f.rows(); got != 8+1+walkPageSize+100 {
-		t.Fatalf("rows left = %d, want %d", got, 8+1+walkPageSize+100)
+	if got := f.lists["/buckets/cam"]; got != 1 {
+		t.Fatalf("TTL path listed %d times, want once", got)
+	}
+	if f.row("/buckets/cam/2026-11-02/rewritten.mp4") != nil {
+		t.Fatal("the expired entry of a replayed event is still stored")
+	}
+	if got := f.cursors()["/buckets/cam/"].TsNs; got != old.TsNs {
+		t.Fatalf("cursor = %d, want the last event %d", got, old.TsNs)
 	}
 }
 
-func executeOn(t *testing.T, address string, prefixes ...string) *plugin_pb.JobCompleted {
-	t.Helper()
-	sender := &executeRecorder{}
-	if err := newTestHandler().Execute(context.Background(), &plugin_pb.ExecuteJobRequest{Job: &plugin_pb.JobSpec{
-		JobType: jobType,
-		Parameters: map[string]*plugin_pb.ConfigValue{
-			filerAddressParam:     {Kind: &plugin_pb.ConfigValue_StringValue{StringValue: address}},
-			locationPrefixesParam: {Kind: &plugin_pb.ConfigValue_StringList{StringList: &plugin_pb.StringList{Values: prefixes}}},
-		},
-	}}, sender); err != nil {
-		t.Fatal(err)
-	}
-	if len(sender.completed) != 1 {
-		t.Fatalf("completed = %v", sender.completed)
-	}
-	return sender.completed[0]
-}
-
-func resumeTree() *ttlFiler {
+func TestExecuteHoldsTheCursorAtTheFirstEntryNotYetDue(t *testing.T) {
+	now := time.Now()
 	f := newTTLFiler(1)
-	for _, dir := range []string{"/a/d1", "/a/d2", "/a/d3", "/b"} {
-		f.add(dir, true, false)
-		f.add(dir+"/zz-old.bin", false, true)
-	}
-	for i := 0; i < 2*walkPageSize+5; i++ {
-		f.add(fmt.Sprintf("/a/d2/f-%05d", i), false, false)
-	}
-	return f
-}
-
-func TestExecuteResumesWhereAFailedWalkStopped(t *testing.T) {
-	saved := checkpointInterval
-	checkpointInterval = 0
-	t.Cleanup(func() { checkpointInterval = saved })
-
-	f := resumeTree()
-	f.failList = func(req *filer_pb.ListEntriesRequest) bool {
-		return req.Directory == "/a/d2" && req.StartFromFileName != ""
-	}
+	f.conf = filerConf(t, &filer_pb.FilerConf_PathConf{LocationPrefix: "/logs/", Ttl: "1h"})
+	f.saveCursors(t, map[string]ruleCursor{"/logs/": {TtlSec: 3600, TsNs: now.Add(-time.Hour).UnixNano()}})
+	a := f.write("/logs/a.log", now.Add(-2*time.Hour), 3600)
+	b := f.write("/logs/b.log", now, 3600)
+	f.write("/logs/c.log", now.Add(-3*time.Hour), 3600)
+	f.write("/logs/outside-ttl.log", now.Add(-3*time.Hour), 0)
+	f.write("/logs/d.log", now.Add(-3*time.Hour), 3600)
+	last := f.remove("/logs/d.log")
 	address := serveFiler(t, f)
 
-	if first := executeOn(t, address, "/b/", "/a/"); first.Success {
-		t.Fatal("the interrupted walk reported success")
+	if c := executeOn(t, address); !c.Success {
+		t.Fatalf("first run: %s", c.ErrorMessage)
 	}
-	cp := f.checkpoint()
-	if cp == nil || cp.Prefix != "/a/" || cp.Cursor != fmt.Sprintf("/a/d2/f-%05d", walkPageSize-1) {
-		t.Fatalf("checkpoint = %+v", cp)
+	if f.row("/logs/a.log") != nil || f.row("/logs/c.log") != nil {
+		t.Fatal("an entry whose TTL passed is still stored")
 	}
-	if _, found := f.dirs["/b"]["zz-old.bin"]; found {
-		t.Fatal("a prefix after the failure was not walked")
+	if f.row("/logs/b.log") == nil || f.lookups["/logs/b.log"] != 0 {
+		t.Fatal("an entry not yet due was looked up")
+	}
+	if f.row("/logs/outside-ttl.log") == nil {
+		t.Fatal("an entry without a TTL was removed")
+	}
+	if len(f.lists) != 0 {
+		t.Fatalf("a rule with a cursor was listed: %v", f.lists)
+	}
+	if got := f.cursors()["/logs/"].TsNs; got != a.TsNs {
+		t.Fatalf("cursor = %d, want the event before the waiting entry %d", got, a.TsNs)
 	}
 
-	second := executeOn(t, address, "/a/", "/b/")
-	if !second.Success || !strings.Contains(second.Result.Summary, "resumed from /a/d2/") {
-		t.Fatalf("second run = %+v", second)
+	f.mu.Lock()
+	b.EventNotification.NewEntry.Attributes.Crtime = now.Add(-2 * time.Hour).Unix()
+	f.dirs["/logs"]["b.log"].Attributes.Crtime = now.Add(-2 * time.Hour).Unix()
+	f.mu.Unlock()
+	if c := executeOn(t, address); !c.Success {
+		t.Fatalf("second run: %s", c.ErrorMessage)
 	}
-	if f.lists["/a/d1"] != 1 || f.lists["/a/d2"] != 1 || f.lists["/a/d3"] != 1 || f.lists["/b"] != 2 {
-		t.Fatalf("listings from the start: %v", f.lists)
+	if f.row("/logs/b.log") != nil {
+		t.Fatal("the held entry was not removed once its TTL passed")
 	}
-	for _, dir := range []string{"/a/d1", "/a/d2", "/a/d3"} {
-		if _, found := f.dirs[dir]["zz-old.bin"]; found {
-			t.Fatalf("%s/zz-old.bin is still stored", dir)
-		}
+	if got := f.subscriptions[1].SinceNs; got != a.TsNs {
+		t.Fatalf("second run subscribed from %d, want %d", got, a.TsNs)
 	}
-	if f.checkpoint() != nil {
-		t.Fatal("a finished pass left its checkpoint")
-	}
-}
-
-func TestExecuteSavesTheFailurePointBeforeWalkingOn(t *testing.T) {
-	saved := checkpointInterval
-	checkpointInterval = time.Hour
-	t.Cleanup(func() { checkpointInterval = saved })
-
-	f := resumeTree()
-	f.failList = func(req *filer_pb.ListEntriesRequest) bool {
-		return req.Directory == "/a/d2" && req.StartFromFileName != ""
-	}
-	var duringLaterPrefix *filer_pb.Entry
-	f.onList = func(dir string) {
-		if entry := f.files[checkpointDir+"/"+checkpointName(f.signature)]; dir == "/b" && entry != nil {
-			duringLaterPrefix = proto.Clone(entry).(*filer_pb.Entry)
-		}
-	}
-	address := serveFiler(t, f)
-
-	if done := executeOn(t, address, "/a/", "/b/"); done.Success {
-		t.Fatal("the interrupted walk reported success")
-	}
-	if duringLaterPrefix == nil {
-		t.Fatal("no checkpoint was stored while a later prefix was walked")
-	}
-	var cp walkCheckpoint
-	if err := json.Unmarshal(duringLaterPrefix.Content, &cp); err != nil {
-		t.Fatal(err)
-	}
-	if cp.Prefix != "/a/" || cp.Cursor != fmt.Sprintf("/a/d2/f-%05d", walkPageSize-1) {
-		t.Fatalf("checkpoint while walking /b/ = %+v", cp)
-	}
-	if ttl := time.Duration(duringLaterPrefix.GetAttributes().GetTtlSec()) * time.Second; ttl != checkpointMaxAge {
-		t.Fatalf("checkpoint ttl = %v, want %v so a path TTL rule cannot shorten it", ttl, checkpointMaxAge)
+	if got := f.cursors()["/logs/"].TsNs; got != last.TsNs {
+		t.Fatalf("cursor = %d, want the last event %d", got, last.TsNs)
 	}
 }
 
-func TestExecuteReplacesARejectedCheckpointWithAFreshRecord(t *testing.T) {
-	f := resumeTree()
-	key := checkpointDir + "/" + checkpointName(f.signature)
-	old := time.Now().Add(-6 * 24 * time.Hour)
-	content, _ := json.Marshal(walkCheckpoint{Prefixes: []string{"/a/"}, Prefix: "/a/", Cursor: "/a/d2", StartedNs: old.UnixNano()})
-	f.files[key] = &filer_pb.Entry{Name: checkpointName(f.signature), Content: content, Attributes: &filer_pb.FuseAttributes{Crtime: old.Unix(), TtlSec: int32(checkpointMaxAge / time.Second)}}
-	f.failList = func(req *filer_pb.ListEntriesRequest) bool {
-		return req.Directory == "/a/d2" && req.StartFromFileName != ""
+func TestExecuteHoldsTheCursorBelowATieWithAWaitingEntry(t *testing.T) {
+	now := time.Now()
+	f := newTTLFiler(1)
+	f.conf = filerConf(t, &filer_pb.FilerConf_PathConf{LocationPrefix: "/logs/", Ttl: "1h"})
+	f.saveCursors(t, map[string]ruleCursor{"/logs/": {TtlSec: 3600, TsNs: now.Add(-time.Hour).UnixNano()}})
+	tsNs := now.UnixNano()
+	f.writeAt(tsNs, "/logs/a.log", now.Add(-2*time.Hour), 3600)
+	f.writeAt(tsNs, "/logs/b.log", now, 3600)
+
+	if c := executeOn(t, serveFiler(t, f)); !c.Success {
+		t.Fatal(c.ErrorMessage)
 	}
+	if got := f.cursors()["/logs/"].TsNs; got != tsNs-1 {
+		t.Fatalf("cursor = %d, want %d so the waiting event is replayed", got, tsNs-1)
+	}
+}
+
+func TestExecuteLeavesANestedRulesEntriesToThatRule(t *testing.T) {
+	now := time.Now()
+	f := newTTLFiler(1)
+	f.conf = filerConf(t,
+		&filer_pb.FilerConf_PathConf{LocationPrefix: "/logs/", Ttl: "1d"},
+		&filer_pb.FilerConf_PathConf{LocationPrefix: "/logs/debug/", Ttl: "1h"})
+	f.saveCursors(t, map[string]ruleCursor{
+		"/logs/":       {TtlSec: 86400, TsNs: now.Add(-24 * time.Hour).UnixNano()},
+		"/logs/debug/": {TtlSec: 3600, TsNs: now.Add(-time.Hour).UnixNano()},
+	})
+	f.write("/logs/debug/trace.log", now.Add(-2*time.Hour), 3600)
+	f.write("/logs/app.log", now.Add(-2*time.Hour), 86400)
+
+	if c := executeOn(t, serveFiler(t, f)); !c.Success {
+		t.Fatal(c.ErrorMessage)
+	}
+	if f.row("/logs/debug/trace.log") != nil || f.lookups["/logs/debug/trace.log"] != 1 {
+		t.Fatalf("nested rule entry: stored=%v lookups=%d, want removed by one lookup", f.row("/logs/debug/trace.log") != nil, f.lookups["/logs/debug/trace.log"])
+	}
+	if f.row("/logs/app.log") == nil {
+		t.Fatal("an entry not yet due was removed")
+	}
+	var prefixes []string
+	for _, s := range f.subscriptions {
+		prefixes = append(prefixes, s.PathPrefix)
+	}
+	if fmt.Sprint(prefixes) != "[/logs/ /logs/debug/]" {
+		t.Fatalf("subscriptions = %v, want one per TTL rule", prefixes)
+	}
+}
+
+func TestExecuteListsARuleAgainWhenItsTTLChanged(t *testing.T) {
+	now := time.Now()
+	f := newTTLFiler(1)
+	f.conf = filerConf(t, &filer_pb.FilerConf_PathConf{LocationPrefix: "/logs/", Ttl: "1h"})
+	f.saveCursors(t, map[string]ruleCursor{
+		"/logs/": {TtlSec: 7200, TsNs: now.Add(-time.Hour).UnixNano()},
+		"/old/":  {TtlSec: 3600, TsNs: now.Add(-time.Hour).UnixNano()},
+	})
+	f.add("/logs/stale.log", false, now.Add(-90*time.Minute), 3600)
+
+	if c := executeOn(t, serveFiler(t, f)); !c.Success {
+		t.Fatal(c.ErrorMessage)
+	}
+	if f.lists["/logs"] != 1 || f.row("/logs/stale.log") != nil {
+		t.Fatalf("lists=%v stale stored=%v, want the TTL path listed once", f.lists, f.row("/logs/stale.log") != nil)
+	}
+	cursors := f.cursors()
+	if _, found := cursors["/old/"]; found {
+		t.Fatal("the cursor of a removed rule was kept")
+	}
+	c := cursors["/logs/"]
+	if c.TtlSec != 3600 || c.TsNs > now.Add(-2*time.Hour+time.Minute).UnixNano() {
+		t.Fatalf("cursor = %+v, want ttl 3600 starting two hours back, the longer of both TTLs", c)
+	}
+}
+
+func TestExecuteStopsAtAFailedLookupAndKeepsItsEvent(t *testing.T) {
+	now := time.Now()
+	f := newTTLFiler(1)
+	f.conf = filerConf(t, &filer_pb.FilerConf_PathConf{LocationPrefix: "/logs/", Ttl: "1h"})
+	f.saveCursors(t, map[string]ruleCursor{"/logs/": {TtlSec: 3600, TsNs: now.Add(-time.Hour).UnixNano()}})
+	a := f.write("/logs/a.log", now.Add(-2*time.Hour), 3600)
+	f.write("/logs/b.log", now.Add(-2*time.Hour), 3600)
+	c := f.write("/logs/c.log", now.Add(-2*time.Hour), 3600)
+	f.failLookup = "/logs/b.log"
 	address := serveFiler(t, f)
 
-	if done := executeOn(t, address, "/a/", "/b/"); done.Success {
-		t.Fatal("the interrupted walk reported success")
+	if completed := executeOn(t, address); completed.Success || !strings.Contains(completed.ErrorMessage, "/logs/b.log") {
+		t.Fatalf("completed = %+v, want a failure naming the lookup", completed)
+	}
+	if got := f.cursors()["/logs/"].TsNs; got != a.TsNs {
+		t.Fatalf("cursor = %d, want %d before the failed lookup", got, a.TsNs)
 	}
 	f.mu.Lock()
-	entry := f.files[key]
+	f.failLookup = ""
 	f.mu.Unlock()
-	if entry == nil {
-		t.Fatal("the interrupted walk stored no checkpoint")
+	if completed := executeOn(t, address); !completed.Success {
+		t.Fatal(completed.ErrorMessage)
 	}
-	if created := time.Unix(entry.GetAttributes().GetCrtime(), 0); time.Since(created) > time.Minute {
-		t.Fatalf("checkpoint created at %v, so its TTL counts from the rejected record", created)
+	if f.row("/logs/b.log") != nil || f.row("/logs/c.log") != nil {
+		t.Fatal("entries after the failed lookup were not removed on the next run")
 	}
-}
-
-func TestExecuteStartsOverWhenTheTTLPathsChanged(t *testing.T) {
-	f := resumeTree()
-	content, _ := json.Marshal(walkCheckpoint{Prefixes: []string{"/a/"}, Prefix: "/a/", Cursor: "/a/d2", StartedNs: time.Now().UnixNano()})
-	f.files[checkpointDir+"/"+checkpointName(f.signature)] = &filer_pb.Entry{Name: checkpointName(f.signature), Content: content}
-	address := serveFiler(t, f)
-
-	if done := executeOn(t, address, "/a/", "/b/"); !done.Success || strings.Contains(done.Result.Summary, "resumed") {
-		t.Fatalf("run = %+v", done)
-	}
-	if f.lists["/a/d1"] != 1 {
-		t.Fatalf("listings from the start: %v", f.lists)
-	}
-	if f.checkpoint() != nil {
-		t.Fatal("a finished pass left the stale checkpoint")
-	}
-}
-
-func TestCursorPathBelowTheWalkRoot(t *testing.T) {
-	for _, tc := range []struct {
-		root, cursor string
-		want         []string
-	}{
-		{"/", "/ttl-http-a/old.bin", []string{"ttl-http-a", "old.bin"}},
-		{"/buckets/cam/", "/buckets/cam/2026-11-01", []string{"2026-11-01"}},
-		{"/buckets/cam/", "/buckets/cam/", nil},
-		{"/buckets/cam/", "/buckets/camera/x", nil},
-		{"/buckets/cam/", "", nil},
-	} {
-		if got := cursorPath(util.FullPath(tc.root), tc.cursor); !slices.Equal(got, tc.want) {
-			t.Errorf("cursorPath(%q, %q) = %q, want %q", tc.root, tc.cursor, got, tc.want)
-		}
+	if got := f.cursors()["/logs/"].TsNs; got != c.TsNs {
+		t.Fatalf("cursor = %d, want %d", got, c.TsNs)
 	}
 }
