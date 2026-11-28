@@ -3,8 +3,8 @@
 **Use this when:** you run v1.0.0 single-replica volumes (`--durable-impl walstore-chunk`, standalone under systemd)
 and move them to v1.0.1.
 
-**What changes on disk:** nothing. v1.0.1 reads every v1.0.0 store as it is: the local data directory, the volume
-records and the chunks, roots and HEAD in SeaweedFS. There is no conversion step and no flag to set.
+**Format:** v1.0.1 makes no format change in a volume's remote image (its chunks, roots and HEAD in SeaweedFS) or
+in its log. There is no conversion step and no flag to set.
 
 ## Order
 
@@ -34,8 +34,8 @@ step 2 run from the v1.0.0 CLI.
 
 ## 2. Each volume host
 
-The upgrade of a volume host is a restart on the new binary. v1.0.1 opens the v1.0.0 local store and replays its WAL
-as on any restart, so every acknowledged write is kept; no seal and no move are needed.
+The upgrade of a volume host is a restart on the new binary. v1.0.1 replays the volume's WAL as on any restart, so
+every acknowledged write is kept; no seal and no move are needed.
 
 1. **Replace the binary**, once per host, by installing a new file, not by writing over the old one:
 
