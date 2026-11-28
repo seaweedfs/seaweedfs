@@ -571,6 +571,10 @@ Perform a clean hand-over in this order:
    sw-block ops chunk detach --plain --volume V --status-addr OLD_STATUS --timeout 120s >seal.json
    ```
 
+   The seal's final cut stops before `--timeout` ends: 4 s before it, or a
+   quarter of it for a timeout under 16 s. It keeps that reserve to settle
+   what happened, so a seal that runs out still answers within the timeout,
+   aborted (nothing published, the volume serves again) or unknown.
    Busy admission refuses the operation. Do not proceed on any failure or
    unknown outcome. JSON remains on stdout; a successful command also prints
    `sealed HEAD generation: G` on its own stderr line, taken from the same
