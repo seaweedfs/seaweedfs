@@ -159,6 +159,15 @@ func makeSubscribeMetadataFunc(option *MetadataFollowOption, processEventFn Proc
 			}()
 		}
 
+		resubscribeOr := func(err error) error {
+			select {
+			case <-option.Resubscribe:
+				return ErrResubscribe
+			default:
+			}
+			return err
+		}
+
 		handleErr := func(resp *filer_pb.SubscribeMetadataResponse, err error) error {
 			sourcePath := filer_pb.MetadataEventSourceFullPath(resp)
 			targetPath := filer_pb.MetadataEventTargetFullPath(resp)
@@ -172,7 +181,7 @@ func makeSubscribeMetadataFunc(option *MetadataFollowOption, processEventFn Proc
 				for ctx.Err() == nil {
 					err := processEventFn(resp)
 					if err == nil {
-						break
+						return nil
 					}
 					if errors.Is(err, ErrStopFollowing) {
 						return err
@@ -186,6 +195,8 @@ func makeSubscribeMetadataFunc(option *MetadataFollowOption, processEventFn Proc
 						waitTime += waitTime / 2
 					}
 				}
+				// The follow ended before the event applied: keep the cursor behind it.
+				return resubscribeOr(ctx.Err())
 			case DontLogError:
 				// pass
 			default:
@@ -301,12 +312,7 @@ func makeSubscribeMetadataFunc(option *MetadataFollowOption, processEventFn Proc
 				return drainPendingRefs()
 			}
 			if listenErr != nil {
-				select {
-				case <-option.Resubscribe:
-					return ErrResubscribe
-				default:
-				}
-				return listenErr
+				return resubscribeOr(listenErr)
 			}
 
 			// Accumulate log file chunk references (metadata chunks mode)
