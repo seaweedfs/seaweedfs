@@ -12,8 +12,10 @@ records and the chunks, roots and HEAD in SeaweedFS. There is no conversion step
 2. **Then each volume host, one at a time.** Each volume on the host serves again before you start on the next host.
 3. **The `sw-block` CLI last.**
 
-Before you start: take a snapshot of each volume (`sw-block ops chunk snapshot`), so that every volume has a recent
-restore point whatever happens during the upgrade.
+Before you start: take a snapshot of each volume (`sw-block ops chunk snapshot`). Every volume then has a recent
+restore point whatever happens during the upgrade, and the seal in step 2 has little left to copy. The seal runs on
+v1.0.0 with v1.0.0's limits: each request is bounded at 5 minutes, and a restore target's first cut reads every byte
+it has filled.
 
 ## 1. blockmaster
 
@@ -28,8 +30,9 @@ nothing. A longer stop is fail-closed: a holder whose lease ends stops I/O, exit
 started again by its unit and serves again once blockmaster is back and its barrier has passed (see
 [standalone deployment](standalone-deployment.md)). No acknowledged write is lost either way.
 
-During the rest of the upgrade, blockmaster is v1.0.1 and some volume hosts are still v1.0.0. This mixed state is
-supported: v1.0.0 holders keep serving, and snapshots and restores work.
+During the rest of the upgrade, blockmaster is v1.0.1 while some volume hosts and the `sw-block` CLI are still
+v1.0.0. This mixed state is supported: v1.0.0 holders keep serving, snapshots and restores work, and every command of
+step 2 runs from the v1.0.0 CLI.
 
 ## 2. Each volume host
 
@@ -39,11 +42,23 @@ swap in the middle:
 1. **Seal and hand back** (steps 1 to 5 of the [planned hand-over](volume-lifecycle.md#planned-hand-over)): read the
    holder, stop the writer, seal with `ops chunk detach --plain`, revoke with the sealed generation, and wait for the
    recorded ACK. The holder exits with status 0 after its ACK.
-2. **Replace** the `blockvolume` binary on the host with v1.0.1's. Check it: `blockvolume --version`.
+
+   If the seal answers a retryable error or an unknown outcome, run the same command again: repeating it is safe, and
+   once it has applied it answers from the sealed HEAD (`sw-block ops chunk show` then shows `head.State`
+   `detached`).
+2. **Replace** the `blockvolume` binary with v1.0.1's by installing a new file, not by writing over the old one:
+
+   ```bash
+   sudo install -m 0755 ./blockvolume /usr/local/bin/blockvolume
+   blockvolume --version
+   ```
+
+   `install` replaces the file, so processes still running from the old binary keep it. On a host with several
+   volumes the binary is one file: replace it once, at the first volume's step 2.
 3. **Move back to this host** (step 6, with your own host as the target: `--target-host` this host's `server_id` and
    the volume's usual `--target-data` and `--target-ctrl`).
-4. **Start** `blockvolume` within 30 seconds, with the unchanged settings and local root (step 7). It claims the
-   sealed HEAD at the new epoch and serves its sealed image.
+4. **Start** `blockvolume` within 30 seconds, with the unchanged settings and local root (step 7). Have the start
+   command ready before you run the move. It claims the sealed HEAD at the new epoch and serves its sealed image.
 5. **Verify** (step 8): the holder logs `adopted as PRIMARY`, and `ops workspace show` prints the new epoch. Reconnect
    the guest.
 
@@ -54,19 +69,22 @@ A host that holds several volumes runs one `blockvolume` per volume: upgrade the
 
 ## 3. The `sw-block` CLI
 
-Replace `sw-block` on every machine that runs it. Commands that changed in v1.0.1 are listed in the
-[v1.0.1 release note](releases/README.md).
+Replace `sw-block` on every machine that runs it.
 
 ## After the upgrade
 
-- Each volume's first cleaning pass under v1.0.1 runs at the next `--chunk-maintenance-interval` (hourly by default).
 - Check every volume with the read-only verify:
 
   ```bash
-  sw-block ops chunk verify --master MASTER --volume v1 --chunk-filer FILER --all-snapshots --depth data --orphans --timeout 30m
+  sw-block ops chunk verify --master MASTER --volume v1 --chunk-filer FILER --all-snapshots --depth data --timeout 30m
   ```
 
   Exit 0 is clean. A snapshot taken before the upgrade restores as before.
+- v1.0.0 left the roots and segments of old cuts in place. v1.0.1's cleaning removes them, starting at the next
+  `--chunk-maintenance-interval` (hourly by default) and over as many passes as it needs; each pass logs
+  `maintenance volume=<v> ... planned=N removed=N` on the volume's host. Until it has finished, the same verify with
+  `--orphans` lists those roots and segments: that is expected after an upgrade, not damage. Run the `--orphans`
+  check after the cleaning has passed; if it still lists them, run it again after the next pass.
 
 ## If a step is interrupted
 
