@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"testing"
 
 	"github.com/seaweedfs/seaweed-block/core/storage"
@@ -88,23 +89,72 @@ func TestAttestationsWriteTheV100File(t *testing.T) {
 	}
 }
 
-// Today's store loads the v1.0.0 file as the same attested stores: the
-// upgrade path of a master upgraded first.
-func TestAttestationsReadTheV100File(t *testing.T) {
-	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, storeAttestationFile), readGoldenAttestations(t), 0o644); err != nil {
-		t.Fatal(err)
-	}
+// wantAttestations is the v1.0.0 file's content, written out independently
+// of the store: every volume's primary, epoch, stores and initial replicas.
+var wantAttestations = map[string]attestedStores{
+	"v1": {Primary: "r1", Epoch: 3, Stores: map[string]string{"r1": "11111111111111111111111111111111", "r2": "22222222222222222222222222222222"}, Initial: []string{"r1", "r2"}},
+	"v2": {Primary: "r1", Epoch: 1, Stores: map[string]string{"r1": "33333333333333333333333333333333"}},
+}
+
+// readAttestations loads dir and returns how the loaded attestations differ
+// from the v1.0.0 ones, and whether the stores are found by replica.
+func readAttestations(dir string) []string {
 	s, err := loadStoreAttestations(dir)
 	if err != nil {
-		t.Fatalf("load the v1.0.0 attestations: %v: %s", err, goldenAttestationFix)
+		return []string{"load: " + err.Error()}
+	}
+	var bad []string
+	s.mu.Lock()
+	got := map[string]attestedStores{}
+	for k, v := range s.vols {
+		got[k] = v
+	}
+	s.mu.Unlock()
+	if !reflect.DeepEqual(got, wantAttestations) {
+		bad = append(bad, fmt.Sprintf("attestations: got %+v, want %+v", got, wantAttestations))
 	}
 	for _, c := range []struct {
 		vol, replica string
 		want         storage.StoreID
 	}{{"v1", "r1", storeID(0x11)}, {"v1", "r2", storeID(0x22)}, {"v2", "r1", storeID(0x33)}} {
-		if got, ok := s.lookup(c.vol, c.replica); !ok || got != c.want {
-			t.Errorf("%s/%s: store %x found=%t, want %x: %s", c.vol, c.replica, got, ok, c.want, goldenAttestationFix)
+		if id, ok := s.lookup(c.vol, c.replica); !ok || id != c.want {
+			bad = append(bad, fmt.Sprintf("%s/%s: store %x found=%t, want %x", c.vol, c.replica, id, ok, c.want))
 		}
+	}
+	return bad
+}
+
+// Today's store loads the v1.0.0 file as the same attestations, complete:
+// the upgrade path of a master upgraded first.
+func TestAttestationsReadTheV100File(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, storeAttestationFile), readGoldenAttestations(t), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, b := range readAttestations(dir) {
+		t.Errorf("%s: %s", b, goldenAttestationFix)
+	}
+}
+
+// Controls: the read check sees a dropped initial set and a reset epoch.
+func TestAttestationReadCheckSeesLostState(t *testing.T) {
+	for _, c := range []struct{ name, from, to string }{
+		{"v1's initial replicas", `,"initial":["r1","r2"]`, ``},
+		{"v1's epoch", `"epoch":3`, `"epoch":0`},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			b := readGoldenAttestations(t)
+			m := bytes.Replace(b, []byte(c.from), []byte(c.to), 1)
+			if bytes.Equal(m, b) {
+				t.Fatalf("setup: %q not in the fixture", c.from)
+			}
+			dir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(dir, storeAttestationFile), m, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if len(readAttestations(dir)) == 0 {
+				t.Fatalf("losing %s passes the read check", c.name)
+			}
+		})
 	}
 }

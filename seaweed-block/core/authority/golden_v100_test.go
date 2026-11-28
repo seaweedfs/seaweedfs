@@ -2,6 +2,7 @@ package authority
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha1"
 	"encoding/hex"
 	"fmt"
@@ -11,6 +12,7 @@ import (
 	"sort"
 	"strings"
 	"testing"
+	"time"
 )
 
 // The v1.0.0 files of the master's authority store: the durable authority
@@ -48,6 +50,71 @@ func goldenAuthority(t *testing.T, dir string) {
 	}
 	if err := s.Close(); err != nil {
 		t.Fatal(err)
+	}
+	goldenWorkspace(t, filepath.Join(dir, "workspace"))
+}
+
+// goldenWorkspaceT0 is the fixed clock the workspace lines are written at.
+var goldenWorkspaceT0 = time.Unix(1795800000, 0)
+
+const goldenWorkspaceSkew = 250 * time.Millisecond
+
+// goldenWorkspacePublisher is a publisher over store at the fixed clock now,
+// with the golden lease length and the stored clock-skew margin.
+func goldenWorkspacePublisher(store AuthorityStore, now *time.Time) *Publisher {
+	return NewPublisher(nil, WithStore(store), WithWorkspaceLeaseConfig(grantTTL, func() time.Time { return *now }), WithWorkspaceMaxClockSkew(goldenWorkspaceSkew))
+}
+
+func goldenAck(volume string) (WorkspaceRevokeAck, WorkspaceHead) {
+	return WorkspaceRevokeAck{ReplicaID: "r", Epoch: 1, HeadGen: predecessorHead.Gen, Holder: predecessorHead.Holder, RemoteLSN: predecessorHead.RemoteLSN},
+		WorkspaceHead{Detached: true, Epoch: 1, Holder: predecessorHead.Holder, RemoteLSN: predecessorHead.RemoteLSN}
+}
+
+func goldenCleanMove(volume string) WorkspaceMoveRequest {
+	return WorkspaceMoveRequest{RequestID: "clean-" + volume, VolumeID: volume, ExpectedReplicaID: "r", TargetReplicaID: "r", ExpectedHost: "old-node", TargetHost: "new-node", ExpectedEpoch: 1, TargetDataAddr: "nd", TargetCtrlAddr: "nc", Kind: "clean"}
+}
+
+func goldenForcedMove(volume string) WorkspaceMoveRequest {
+	return WorkspaceMoveRequest{RequestID: "forced-" + volume, VolumeID: volume, ExpectedReplicaID: "r", TargetReplicaID: "r", ExpectedHost: "new-node", TargetHost: "third-node", ExpectedEpoch: 2, TargetDataAddr: "td", TargetCtrlAddr: "tc", Kind: "forced", Force: true}
+}
+
+// goldenWorkspace writes three workspace lines through the publisher, as a
+// v1.0.0 master does: wl with a live lease; wa revoked with its ACK and not
+// moved; wm moved clean and then forced (two move records).
+func goldenWorkspace(t *testing.T, dir string) {
+	t.Helper()
+	ctx := context.Background()
+	store, err := NewFileAuthorityStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	now := goldenWorkspaceT0
+	p := goldenWorkspacePublisher(store, &now)
+	for _, v := range []string{"wl", "wa", "wm"} {
+		if err := p.apply(AssignmentAsk{VolumeID: v, ReplicaID: "r", DataAddr: "d", CtrlAddr: "c", Intent: IntentBind}); err != nil {
+			t.Fatalf("bind %s: %v", v, err)
+		}
+		if _, err := p.RenewWorkspaceLease(ctx, v, "r", 1); err != nil {
+			t.Fatalf("renew %s: %v", v, err)
+		}
+	}
+	for _, v := range []string{"wa", "wm"} {
+		if err := p.BeginWorkspaceRevocation(ctx, v, "r", 1); err != nil {
+			t.Fatalf("revoke %s: %v", v, err)
+		}
+		ack, head := goldenAck(v)
+		if err := p.AckWorkspaceRevocation(ctx, v, ack, head); err != nil {
+			t.Fatalf("ack %s: %v", v, err)
+		}
+	}
+	now = now.Add(100 * time.Millisecond)
+	if r, err := p.MoveWorkspace(ctx, goldenCleanMove("wm"), predecessorHead); err != nil || !r.Issued {
+		t.Fatalf("clean move of wm: %+v %v", r, err)
+	}
+	now = now.Add(grantTTL + grantTTL/2 + goldenWorkspaceSkew)
+	if r, err := p.MoveWorkspace(ctx, goldenForcedMove("wm"), predecessorHead); err != nil || !r.Issued {
+		t.Fatalf("forced move of wm: %+v %v", r, err)
 	}
 }
 
@@ -166,5 +233,65 @@ func TestAuthorityStoreReadsTheV100Files(t *testing.T) {
 	}
 	if !reflect.DeepEqual(ranges["v1"], goldenRanges) {
 		t.Fatalf("lost ranges of v1: got %+v, want %+v: %s", ranges["v1"], goldenRanges, goldenFixMessage)
+	}
+}
+
+// Over the v1.0.0 workspace lines, today's publisher makes the same
+// decisions a v1.0.0 master would: the recorded holder's renewal of the live
+// lease is granted; the clean move of the revoked line is issued on its
+// recorded ACK; the moved line keeps both move records, with their stored
+// names, and both request ids are issued.
+func TestAuthorityDecisionsOverTheV100WorkspaceLines(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	for name, b := range goldenAuthorityFiles(t, filepath.Join(goldenAuthorityDir, "workspace")) {
+		if err := os.WriteFile(filepath.Join(dir, name), b, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	store, err := NewFileAuthorityStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	now := goldenWorkspaceT0
+	p := goldenWorkspacePublisher(store, &now)
+
+	if l, err := p.RenewWorkspaceLease(ctx, "wl", "r", 1); err != nil || l.ReplicaID != "r" || l.Epoch != 1 || l.MaxClockSkewNS != int64(goldenWorkspaceSkew) {
+		t.Fatalf("renewal of wl by its recorded holder: %+v %v: %s", l, err, goldenFixMessage)
+	}
+	st := p.WorkspaceState("wa")
+	if st == nil || st.Ack == nil || st.Ack.Holder != predecessorHead.Holder || st.Lease == nil || !st.Lease.Revoking || len(st.Moves) != 0 {
+		t.Fatalf("wa: state %+v; want revoking, its ACK recorded, no move: %s", st, goldenFixMessage)
+	}
+	now = now.Add(100 * time.Millisecond)
+	if r, err := p.MoveWorkspace(ctx, goldenCleanMove("wa"), predecessorHead); err != nil || !r.Issued || r.NewEpoch != 2 {
+		t.Fatalf("clean move of wa on its recorded ACK: %+v %v: %s", r, err, goldenFixMessage)
+	}
+	st = p.WorkspaceState("wm")
+	if st == nil || len(st.Moves) != 2 {
+		t.Fatalf("wm: state %+v; want two move records: %s", st, goldenFixMessage)
+	}
+	kinds := map[string]WorkspaceMoveRecord{}
+	for _, m := range st.Moves {
+		kinds[m.Kind] = m
+	}
+	if c := kinds["clean"]; c.OldHost != "old-node" || c.NewHost != "new-node" || c.OldReplicaID != "r" || c.NewReplicaID != "r" || c.NewEpoch != 2 || !c.Issued {
+		t.Fatalf("wm clean move record: %+v: %s", c, goldenFixMessage)
+	}
+	if f := kinds["forced"]; f.OldHost != "new-node" || f.NewHost != "third-node" || f.OldEpoch != 2 || f.NewEpoch != 3 || !f.Issued {
+		t.Fatalf("wm forced move record: %+v: %s", f, goldenFixMessage)
+	}
+	for _, req := range []WorkspaceMoveRequest{goldenCleanMove("wm"), goldenForcedMove("wm")} {
+		if !p.IssuedWorkspaceMove(req) {
+			t.Fatalf("wm: %s is not issued over the v1.0.0 records: %s", req.RequestID, goldenFixMessage)
+		}
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, "wm.v3auth.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(raw, []byte(`"OldHolder"`)) || !bytes.Contains(raw, []byte(`"NewHolder"`)) {
+		t.Fatalf("wm.v3auth.json does not store the move holders as OldHolder/NewHolder: %s", goldenFixMessage)
 	}
 }

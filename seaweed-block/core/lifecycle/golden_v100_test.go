@@ -4,11 +4,11 @@ import (
 	"bytes"
 	"crypto/sha1"
 	"encoding/hex"
-	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"sort"
 	"strings"
 	"testing"
@@ -143,25 +143,41 @@ func TestLifecycleGoldenFilesAreTheV100Files(t *testing.T) {
 	}
 }
 
-// comparable is a fixture file as the write check compares it. A volume
-// record's layout ids are minted at random by the store (CreateVolume
-// refuses a given one), so they are blanked; every other byte of every file
-// is compared as written.
-func comparable(t *testing.T, name string, b []byte) []byte {
-	t.Helper()
+// mintedID matches a layout id field of a volume record: the only values
+// the store mints at random (CreateVolume refuses a given one).
+var mintedID = regexp.MustCompile(`"(layout_id|source_layout_id)": "([0-9a-f]{32})"`)
+
+// comparable is a fixture file as the write check compares it: its raw
+// bytes, with each minted layout id value replaced by a placeholder. Every
+// other byte, field names and unknown fields included, is compared as
+// written.
+func comparable(name string, b []byte) []byte {
 	if !strings.HasPrefix(name, "volumes/") {
 		return b
 	}
-	var r VolumeRecord
-	if err := json.Unmarshal(b, &r); err != nil {
-		t.Fatalf("%s: %v", name, err)
+	return mintedID.ReplaceAll(b, []byte(`"$1": "<minted>"`))
+}
+
+// mintedIDs checks the minted ids of a volume tree are well formed and
+// linked: the restore target names the source's id as its source, and the
+// two ids differ.
+func mintedIDs(files map[string][]byte) error {
+	ids := map[string]string{}
+	for _, f := range []string{"volumes/v1.json", "volumes/t1.json"} {
+		for _, m := range mintedID.FindAllSubmatch(files[f], -1) {
+			ids[f+" "+string(m[1])] = string(m[2])
+		}
 	}
-	r.Spec.LayoutID, r.Spec.SourceLayoutID = "", ""
-	out, err := json.MarshalIndent(r, "", "  ")
-	if err != nil {
-		t.Fatal(err)
+	v1, t1, src := ids["volumes/v1.json layout_id"], ids["volumes/t1.json layout_id"], ids["volumes/t1.json source_layout_id"]
+	switch {
+	case v1 == "" || t1 == "" || src == "":
+		return fmt.Errorf("a layout id is missing or not 32 hex digits: %v", ids)
+	case src != v1:
+		return fmt.Errorf("t1's source_layout_id %s is not v1's layout_id %s", src, v1)
+	case t1 == v1:
+		return fmt.Errorf("t1 and v1 have the same layout id %s", v1)
 	}
-	return out
+	return nil
 }
 
 // Today's stores write the v1.0.0 files for the same inputs.
@@ -175,7 +191,7 @@ func TestLifecycleStoresWriteTheV100Files(t *testing.T) {
 	}
 	sort.Strings(names)
 	for _, n := range names {
-		if g, w := comparable(t, n, got[n]), comparable(t, n, want[n]); !bytes.Equal(g, w) {
+		if g, w := comparable(n, got[n]), comparable(n, want[n]); !bytes.Equal(g, w) {
 			t.Errorf("%s: %s\n got  %s\n want %s", n, goldenFixMessage, g, w)
 		}
 	}
@@ -183,6 +199,24 @@ func TestLifecycleStoresWriteTheV100Files(t *testing.T) {
 		if _, ok := want[n]; !ok {
 			t.Errorf("%s: written today, not in v1.0.0: %s", n, goldenFixMessage)
 		}
+	}
+	for what, files := range map[string]map[string][]byte{"today": got, "v1.0.0": want} {
+		if err := mintedIDs(files); err != nil {
+			t.Errorf("%s volume records: %v", what, err)
+		}
+	}
+}
+
+// Control: the write check sees a field dropped from a volume record (a
+// field the reader would no longer keep), not only a changed id.
+func TestLifecycleWriteCheckSeesADroppedField(t *testing.T) {
+	want := goldenFiles(t, goldenStoresDir)["volumes/t1.json"]
+	dropped := regexp.MustCompile(`\n\s*"pvc_uid": "uid-1",`).ReplaceAll(want, nil)
+	if bytes.Equal(dropped, want) {
+		t.Fatal("setup: pvc_uid not found in the fixture")
+	}
+	if bytes.Equal(comparable("volumes/t1.json", dropped), comparable("volumes/t1.json", want)) {
+		t.Fatal("a volume record without pvc_uid compares equal to the v1.0.0 one")
 	}
 }
 
@@ -203,63 +237,116 @@ func copyTree(t *testing.T, from string) string {
 	return to
 }
 
-// Today's stores open the v1.0.0 files and read the same records: the
-// upgrade path of a master upgraded first.
-func TestLifecycleStoresReadTheV100Files(t *testing.T) {
-	dir := copyTree(t, goldenStoresDir)
-	fail := func(what string, got, want any) {
-		t.Helper()
-		t.Errorf("%s: got %+v, want %+v: %s", what, got, want, goldenFixMessage)
+// The v1.0.0 records, written out independently of the stores: what a store
+// opened over the fixtures must read, field for field (the historical ids
+// are the ones the fixtures hold).
+var (
+	wantV1 = VolumeRecord{Spec: VolumeSpec{VolumeID: "v1", LayoutID: "8ba950d8dcd72d13ff1cf6d6731644b2", SizeBytes: 1 << 30, BlockSize: 4096, ChunkBytes: 4 << 20,
+		ReplicationFactor: 1, Protocol: "nvme", FrontendTransport: "tcp"}, AttachedTo: "node-a", StoreReady: true}
+	wantT1 = VolumeRecord{Spec: VolumeSpec{VolumeID: "t1", LayoutID: "9292513c52dc3869a745d15610c970d0", SizeBytes: 1 << 30, BlockSize: 4096, ChunkBytes: 4 << 20,
+		SourceVolume: "v1", SourceLayoutID: "8ba950d8dcd72d13ff1cf6d6731644b2", SourceSnapshot: "daily", CreateRequestID: "restore-1",
+		ReplicationFactor: 1, Protocol: "iscsi", PVCName: "data", PVCNamespace: "ns", PVCUID: "uid-1", PVName: "pv-1"}}
+	wantPlacement = PlacementIntent{VolumeID: "v1", DesiredRF: 1, Slots: []PlacementSlotIntent{{ServerID: "node-a", PoolID: "pool-0", ReplicaID: "r1",
+		Source: PlacementSourceExistingReplica, DataAddr: "10.0.0.1:7001", CtrlAddr: "10.0.0.1:7002", NVMeListenPort: 4420}}}
+	wantNode = NodeRegistration{ServerID: "node-a", Addr: "10.0.0.1:7000", DataAddr: "10.0.0.1:7001", CtrlAddr: "10.0.0.1:7002",
+		Labels: map[string]string{"zone": "z1"}, SeenAt: goldenSeen}
+	wantGone     = DeletionReservation{VolumeID: "gone", State: "committed", Tokens: []string{"del-1"}}
+	wantGoing    = DeletionReservation{VolumeID: "going", State: "admitted", Tokens: []string{"del-2"}}
+	wantBindings = []WorkspaceBinding{
+		{VolumeID: "v1", ServerID: "node-a", DataAddr: "10.0.0.1:7001", CtrlAddr: "10.0.0.1:7002"},
+		{VolumeID: "v1", ServerID: "node-b", DataAddr: "10.0.0.2:7001", CtrlAddr: "10.0.0.2:7002", Retired: true, RetiredEpoch: 3},
+	}
+)
+
+// readLifecycle opens every store over dir and returns how its records
+// differ from the v1.0.0 ones; it also resumes the admitted deletion with
+// its recorded token, as an upgraded master would.
+func readLifecycle(dir string) []string {
+	var bad []string
+	differ := func(what string, got, want any) {
+		if !reflect.DeepEqual(got, want) {
+			bad = append(bad, fmt.Sprintf("%s: got %+v, want %+v", what, got, want))
+		}
 	}
 	vols, err := OpenFileStore(filepath.Join(dir, "volumes"))
 	if err != nil {
-		t.Fatalf("open the v1.0.0 volume records: %v: %s", err, goldenFixMessage)
+		return []string{"open the volume records: " + err.Error()}
 	}
-	if r, ok := vols.GetVolume("v1"); !ok || !r.StoreReady || r.AttachedTo != "node-a" || r.Spec.LayoutID == "" || r.Spec.Protocol != "nvme" {
-		fail("volume v1", r, "store-ready, attached to node-a")
-	}
-	if r, ok := vols.GetVolume("t1"); !ok || r.StoreReady || r.Spec.SourceVolume != "v1" || r.Spec.SourceSnapshot != "daily" || r.Spec.CreateRequestID != "restore-1" || r.Spec.PVName != "pv-1" {
-		fail("restore target t1", r, "a not-ready restore of v1/daily")
-	}
+	v1, _ := vols.GetVolume("v1")
+	t1, _ := vols.GetVolume("t1")
+	differ("volume v1", v1, wantV1)
+	differ("restore target t1", t1, wantT1)
+	differ("volume count", len(vols.ListVolumes()), 2)
 	places, err := OpenPlacementIntentStore(filepath.Join(dir, "placements"))
 	if err != nil {
-		t.Fatalf("open the v1.0.0 placements: %v: %s", err, goldenFixMessage)
+		return append(bad, "open the placements: "+err.Error())
 	}
-	if p, ok := places.GetPlacement("v1"); !ok || len(p.Slots) != 1 || p.Slots[0].ServerID != "node-a" || p.Slots[0].ReplicaID != "r1" {
-		fail("placement v1", p, "one slot on node-a, replica r1")
-	}
+	p, _ := places.GetPlacement("v1")
+	differ("placement v1", p, wantPlacement)
 	nodes, err := OpenNodeInventoryStore(filepath.Join(dir, "nodes"))
 	if err != nil {
-		t.Fatalf("open the v1.0.0 node inventory: %v: %s", err, goldenFixMessage)
+		return append(bad, "open the node inventory: "+err.Error())
 	}
-	if n, ok := nodes.GetNode("node-a"); !ok || n.DataAddr != "10.0.0.1:7001" || n.Labels["zone"] != "z1" || !n.SeenAt.Equal(goldenSeen) {
-		fail("node node-a", n, "its addresses, label and seen time")
+	n, _ := nodes.GetNode("node-a")
+	if !n.SeenAt.Equal(wantNode.SeenAt) {
+		bad = append(bad, fmt.Sprintf("node-a seen at %v, want %v", n.SeenAt, wantNode.SeenAt))
 	}
+	n.SeenAt = wantNode.SeenAt
+	differ("node node-a", n, wantNode)
 	dels, err := OpenDeletionReservationStore(filepath.Join(dir, "deletions"))
 	if err != nil {
-		t.Fatalf("open the v1.0.0 deletion reservations: %v: %s", err, goldenFixMessage)
+		return append(bad, "open the deletion reservations: "+err.Error())
 	}
-	if !dels.Reserved("gone") || !dels.Reserved("going") || dels.Reserved("v1") {
-		fail("reservations", []bool{dels.Reserved("gone"), dels.Reserved("going"), dels.Reserved("v1")}, "gone and going reserved, v1 not")
-	}
-	if !reflect.DeepEqual(dels.CommittedVolumes(), []string{"gone"}) {
-		fail("committed deletions", dels.CommittedVolumes(), []string{"gone"})
+	gone, _ := dels.Get("gone")
+	going, _ := dels.Get("going")
+	differ("reservation gone", gone, wantGone)
+	differ("reservation going", going, wantGoing)
+	if r, err := dels.Commit("going", "del-2"); err != nil || r.State != "committed" {
+		bad = append(bad, fmt.Sprintf("resume the admitted deletion of going with its token del-2: %+v %v", r, err))
 	}
 	binds, err := OpenWorkspaceBindingStore(filepath.Join(dir, "bindings"))
 	if err != nil {
-		t.Fatalf("open the v1.0.0 bindings: %v: %s", err, goldenFixMessage)
+		return append(bad, "open the bindings: "+err.Error())
 	}
 	bs, _, err := binds.Get("v1")
-	if err != nil || len(bs) != 2 {
-		fail("bindings of v1", bs, "two bindings")
+	if err != nil {
+		bad = append(bad, "bindings of v1: "+err.Error())
 	}
-	retired := 0
-	for _, b := range bs {
-		if b.Retired && b.ServerID == "node-b" && b.RetiredEpoch == 3 {
-			retired++
-		}
+	differ("bindings of v1", bs, wantBindings)
+	return bad
+}
+
+// Today's stores open the v1.0.0 files and read the same records, complete:
+// the upgrade path of a master upgraded first.
+func TestLifecycleStoresReadTheV100Files(t *testing.T) {
+	for _, b := range readLifecycle(copyTree(t, goldenStoresDir)) {
+		t.Errorf("%s: %s", b, goldenFixMessage)
 	}
-	if retired != 1 {
-		fail("retired binding", bs, "node-b retired at epoch 3")
+}
+
+// Controls: the read check sees a lost deletion token and a lost field.
+func TestLifecycleReadCheckSeesLostState(t *testing.T) {
+	for _, c := range []struct{ name, file, from, to string }{
+		{"the admitted deletion's token", "deletions/reservations.json", `"tokens":["del-2"]`, `"tokens":[]`},
+		{"the restore target's pvc_uid", "volumes/t1.json", `"pvc_uid": "uid-1"`, `"pvc_uid": ""`},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			dir := copyTree(t, goldenStoresDir)
+			p := filepath.Join(dir, filepath.FromSlash(c.file))
+			b, err := os.ReadFile(p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			m := bytes.Replace(b, []byte(c.from), []byte(c.to), 1)
+			if bytes.Equal(m, b) {
+				t.Fatalf("setup: %q not in %s", c.from, c.file)
+			}
+			if err := os.WriteFile(p, m, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if len(readLifecycle(dir)) == 0 {
+				t.Fatalf("losing %s passes the read check", c.name)
+			}
+		})
 	}
 }
