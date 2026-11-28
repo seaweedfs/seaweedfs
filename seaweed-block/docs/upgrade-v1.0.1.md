@@ -20,7 +20,8 @@ scheduled snapshot.
 ## 1. blockmaster
 
 1. Stop it: `systemctl stop sw-blockmaster`.
-2. Replace the `blockmaster` binary with v1.0.1's. Check it: `blockmaster --version`.
+2. Replace the `blockmaster` binary with v1.0.1's the same way as in step 2 below (stage
+   `/usr/local/bin/blockmaster.new`, check it with `--version`, then `mv` it over the old one).
 3. Start it with the same flags and the same stores (`--lifecycle-store`, the authority store, the cluster spec):
    `systemctl start sw-blockmaster`.
 
@@ -50,11 +51,14 @@ no move are needed.
 
    The cut needs the volume's `--chunk-control-endpoint`; without it, skip this step. If the cut answers a retryable
    error or an unknown outcome, go on: the restart keeps every acknowledged write in the local WAL either way.
-2. **Replace the binary**, once per host, by installing a new file (a rename), not by writing over the old one:
+2. **Replace the binary**, once per host: stage it next to the old one, check it, then rename it over the old one.
+   A rename in the same directory is atomic, so a unit that starts at any moment finds either the old or the new
+   binary, never a partial file:
 
    ```bash
-   sudo install -m 0755 ./blockvolume /usr/local/bin/blockvolume
-   blockvolume --version
+   sudo install -m 0755 ./blockvolume /usr/local/bin/blockvolume.new
+   /usr/local/bin/blockvolume.new --version
+   sudo mv /usr/local/bin/blockvolume.new /usr/local/bin/blockvolume
    ```
 
    The volumes still running keep their old process until they restart. From now on, any `blockvolume` on this host
@@ -91,7 +95,8 @@ binary. The restart above is the upgrade procedure.
 
 ## 3. The `sw-block` CLI
 
-Replace `sw-block` on every machine that runs it.
+Replace `sw-block` on every machine that runs it, the same way (stage, check with `--version`, `mv` over the old
+one).
 
 ## After the upgrade
 
