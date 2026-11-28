@@ -3,11 +3,16 @@ package main
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"net"
 	"reflect"
+	"strings"
 	"sync"
 	"testing"
 
+	"github.com/seaweedfs/seaweed-block/core/authority"
+	"github.com/seaweedfs/seaweed-block/core/host/master"
+	"github.com/seaweedfs/seaweed-block/core/lifecycle"
 	control "github.com/seaweedfs/seaweed-block/core/rpc/control"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -20,8 +25,12 @@ import (
 type createAndPlaceReceiver struct {
 	control.UnimplementedLifecycleServiceServer
 	control.UnimplementedWorkspaceServiceServer
-	mu    sync.Mutex
-	calls []string
+	mu          sync.Mutex
+	calls       []string
+	failStep    string
+	failErr     error
+	createReply func(*control.CreateVolumeResponse)
+	bindReply   func(*control.WorkspaceBinding)
 }
 
 func (s *createAndPlaceReceiver) CreateVolume(_ context.Context, q *control.CreateVolumeRequest) (*control.CreateVolumeResponse, error) {
@@ -31,7 +40,14 @@ func (s *createAndPlaceReceiver) CreateVolume(_ context.Context, q *control.Crea
 		return nil, status.Error(codes.InvalidArgument, "wrong ordinary RF1 create intent")
 	}
 	s.calls = append(s.calls, "create")
-	return &control.CreateVolumeResponse{VolumeId: q.VolumeId, SizeBytes: q.SizeBytes, ReplicationFactor: 1, Protocol: "nvme", FrontendTransport: "tcp", LayoutId: "1234567890abcdef1234567890abcdef", BlockSize: 4096, ChunkBytes: 4194304, StoreReady: true}, nil
+	if s.failStep == "create" {
+		return nil, s.failErr
+	}
+	v := &control.CreateVolumeResponse{VolumeId: q.VolumeId, SizeBytes: q.SizeBytes, ReplicationFactor: 1, Protocol: "nvme", FrontendTransport: "tcp", LayoutId: "1234567890abcdef1234567890abcdef", BlockSize: 4096, ChunkBytes: 4194304, StoreReady: true}
+	if s.createReply != nil {
+		s.createReply(v)
+	}
+	return v, nil
 }
 
 func (s *createAndPlaceReceiver) RegisterWorkspaceBinding(_ context.Context, q *control.WorkspaceBinding) (*control.WorkspaceBinding, error) {
@@ -41,6 +57,12 @@ func (s *createAndPlaceReceiver) RegisterWorkspaceBinding(_ context.Context, q *
 		return nil, status.Error(codes.FailedPrecondition, "binding must follow store-ready create with exact endpoints")
 	}
 	s.calls = append(s.calls, "bind")
+	if s.failStep == "bind" {
+		return nil, s.failErr
+	}
+	if s.bindReply != nil {
+		s.bindReply(q)
+	}
 	return q, nil
 }
 
@@ -51,10 +73,14 @@ func (s *createAndPlaceReceiver) PlaceWorkspace(_ context.Context, q *control.Wo
 		return nil, status.Error(codes.FailedPrecondition, "placement must follow the exact prepared binding")
 	}
 	s.calls = append(s.calls, "place")
+	if s.failStep == "place" {
+		return nil, s.failErr
+	}
 	return &control.WorkspaceEmpty{}, nil
 }
 
-func TestOpsVolumeCreateAndPlaceWithoutMasterRestart(t *testing.T) {
+func serveCreateAndPlace(t *testing.T, s *createAndPlaceReceiver) string {
+	t.Helper()
 	for _, key := range []string{"SW_BLOCK_TLS_CERT", "SW_BLOCK_TLS_KEY", "SW_BLOCK_TLS_CA"} {
 		t.Setenv(key, "")
 	}
@@ -62,20 +88,161 @@ func TestOpsVolumeCreateAndPlaceWithoutMasterRestart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s := &createAndPlaceReceiver{}
 	server := grpc.NewServer()
 	control.RegisterLifecycleServiceServer(server, s)
 	control.RegisterWorkspaceServiceServer(server, s)
 	go func() { _ = server.Serve(lis) }()
 	t.Cleanup(server.Stop)
+	return lis.Addr().String()
+}
+
+func createAndPlaceArgs(master string) []string {
+	return []string{"ops", "volume", "create", "--master", master, "--size-bytes", "268435456", "--protocol", "nvme", "--transport", "tcp", "--server-id", "registered-host", "--replica-id", "r1", "--data-addr", "192.0.2.10:9201", "--ctrl-addr", "192.0.2.10:9202", "--timeout", "5s", "new-volume"}
+}
+
+func TestOpsVolumeCreateAndPlaceWithoutMasterRestart(t *testing.T) {
+	s := &createAndPlaceReceiver{}
+	addr := serveCreateAndPlace(t, s)
 	var out, errout bytes.Buffer
-	code := run([]string{"ops", "volume", "create", "--master", lis.Addr().String(), "--size-bytes", "268435456", "--protocol", "nvme", "--transport", "tcp", "--server-id", "registered-host", "--replica-id", "r1", "--data-addr", "192.0.2.10:9201", "--ctrl-addr", "192.0.2.10:9202", "--timeout", "5s", "new-volume"}, &out, &errout)
+	code := run(createAndPlaceArgs(addr), &out, &errout)
 	if code != 0 {
 		t.Fatalf("online create-and-place: exit=%d stdout=%q stderr=%q", code, &out, &errout)
+	}
+	if !strings.Contains(out.String(), `"status":"placement_recorded"`) || strings.Contains(out.String(), `"serving"`) {
+		t.Fatalf("success must describe placement only: %s", &out)
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if !reflect.DeepEqual(s.calls, []string{"create", "bind", "place"}) {
 		t.Fatalf("master RPCs=%v; want one create, binding, placement on the running master", s.calls)
+	}
+}
+
+func TestOpsVolumeCreateStopsAfterRefusedOrUnknownStep(t *testing.T) {
+	for i, step := range []string{"create", "bind", "place"} {
+		for _, tc := range []struct {
+			code    codes.Code
+			exit    int
+			outcome string
+		}{
+			{codes.FailedPrecondition, 78, "refused"}, {codes.Unavailable, 75, "unknown"}, {codes.DeadlineExceeded, 75, "unknown"},
+		} {
+			t.Run(step+"/"+tc.code.String(), func(t *testing.T) {
+				s := &createAndPlaceReceiver{failStep: step, failErr: status.Error(tc.code, "injected")}
+				addr := serveCreateAndPlace(t, s)
+				var out, errout bytes.Buffer
+				code := run(createAndPlaceArgs(addr), &out, &errout)
+				if code != tc.exit || out.Len() != 0 || !strings.Contains(errout.String(), tc.outcome) {
+					t.Fatalf("code=%d out=%q err=%q", code, &out, &errout)
+				}
+				s.mu.Lock()
+				defer s.mu.Unlock()
+				if !reflect.DeepEqual(s.calls, []string{"create", "bind", "place"}[:i+1]) {
+					t.Fatalf("continued after %s: %v", step, s.calls)
+				}
+			})
+		}
+	}
+}
+
+func TestOpsVolumeCreateRefusesUnreadyOrMismatchedAnswers(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		create func(*control.CreateVolumeResponse)
+		bind   func(*control.WorkspaceBinding)
+		exit   int
+		calls  []string
+	}{
+		{"not-ready", func(v *control.CreateVolumeResponse) { v.StoreReady = false }, nil, 75, []string{"create"}},
+		{"foreign-volume", func(v *control.CreateVolumeResponse) { v.VolumeId = "other" }, nil, 78, []string{"create"}},
+		{"invalid-layout", func(v *control.CreateVolumeResponse) { v.LayoutId = "bad" }, nil, 78, []string{"create"}},
+		{"geometry", func(v *control.CreateVolumeResponse) { v.SizeBytes = 4096 }, nil, 78, []string{"create"}},
+		{"replicated", func(v *control.CreateVolumeResponse) { v.ReplicationFactor = 3 }, nil, 78, []string{"create"}},
+		{"foreign-binding", nil, func(v *control.WorkspaceBinding) { v.ServerId = "other" }, 78, []string{"create", "bind"}},
+		{"retired-binding", nil, func(v *control.WorkspaceBinding) { v.Retired = true }, 78, []string{"create", "bind"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := &createAndPlaceReceiver{createReply: tc.create, bindReply: tc.bind}
+			addr := serveCreateAndPlace(t, s)
+			var out, errout bytes.Buffer
+			code := run(createAndPlaceArgs(addr), &out, &errout)
+			if code != tc.exit || out.Len() != 0 {
+				t.Fatalf("code=%d out=%q err=%q", code, &out, &errout)
+			}
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			if !reflect.DeepEqual(s.calls, tc.calls) {
+				t.Fatalf("continued after bad answer: %v", s.calls)
+			}
+		})
+	}
+}
+
+func TestOpsVolumeCreateValidatesBeforeAnyRPC(t *testing.T) {
+	for _, tc := range []struct{ flag, value string }{
+		{"--size-bytes", "0"}, {"--size-bytes", "4097"}, {"--protocol", "other"}, {"--transport", "other"},
+		{"--server-id", ""}, {"--replica-id", ""}, {"--data-addr", "bad"}, {"--ctrl-addr", "192.0.2.10:9201"}, {"--timeout", "0s"},
+	} {
+		t.Run(tc.flag+tc.value, func(t *testing.T) {
+			s := &createAndPlaceReceiver{}
+			args := createAndPlaceArgs(serveCreateAndPlace(t, s))
+			for i := range args {
+				if args[i] == tc.flag {
+					args[i+1] = tc.value
+					break
+				}
+			}
+			var out, errout bytes.Buffer
+			if code := run(args, &out, &errout); code != 2 || out.Len() != 0 {
+				t.Fatalf("code=%d out=%q err=%q", code, &out, &errout)
+			}
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			if len(s.calls) != 0 {
+				t.Fatalf("invalid arguments wrote remote state: %v", s.calls)
+			}
+		})
+	}
+}
+
+func TestOpsVolumeCreateAndPlaceRetriesAgainstRunningMaster(t *testing.T) {
+	for _, key := range []string{"SW_BLOCK_TLS_CERT", "SW_BLOCK_TLS_KEY", "SW_BLOCK_TLS_CA"} {
+		t.Setenv(key, "")
+	}
+	h, stop := startDeleteMaster(t, master.Config{Listen: "127.0.0.1:0", AuthorityStoreDir: t.TempDir(), LifecycleStoreDir: t.TempDir(), WorkspaceRPC: true,
+		WorkspaceHeadReader: func(context.Context, string) (authority.WorkspaceHead, error) {
+			return authority.WorkspaceHead{}, fmt.Errorf("create-and-place must not inspect a holder HEAD")
+		},
+	})
+	defer stop()
+	if _, err := h.Lifecycle().Nodes.RegisterNode(lifecycle.NodeRegistration{ServerID: "registered-host", DataAddr: "192.0.2.10:9201", CtrlAddr: "192.0.2.10:9202"}); err != nil {
+		t.Fatal(err)
+	}
+	args := createAndPlaceArgs(h.Addr())
+	var first string
+	for i := 0; i < 2; i++ {
+		var out, errout bytes.Buffer
+		if code := run(args, &out, &errout); code != 0 {
+			t.Fatalf("attempt %d: exit=%d out=%q err=%q", i, code, &out, &errout)
+		}
+		if i == 0 {
+			first = out.String()
+		} else if out.String() != first {
+			t.Fatalf("retry changed result: %s -> %s", first, &out)
+		}
+	}
+	v, err := lifecycleClient(t, h.Addr()).GetVolume(context.Background(), &control.GetLifecycleVolumeRequest{VolumeId: "new-volume"})
+	if err != nil || !v.GetStoreReady() || v.GetSizeBytes() != 268435456 || v.GetReplicationFactor() != 1 {
+		t.Fatalf("master volume=%v err=%v", v, err)
+	}
+	// Changing the desired placement cannot overwrite the recorded placement.
+	for i := range args {
+		if args[i] == "--replica-id" {
+			args[i+1] = "r2"
+		}
+	}
+	var out, errout bytes.Buffer
+	if code := run(args, &out, &errout); code != 78 || out.Len() != 0 {
+		t.Fatalf("conflicting placement: code=%d out=%q err=%q", code, &out, &errout)
 	}
 }

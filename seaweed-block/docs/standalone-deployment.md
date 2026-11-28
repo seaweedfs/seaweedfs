@@ -290,7 +290,27 @@ listener before it has an assignment. Without one, the status shows
 **Workspace lease volumes (`--workspace-lease`).** Besides the steps above,
 blockmaster needs `--workspace-rpc`, `--chunk-filer` (and blockvolume's
 `--chunk-path`, when not the default) and `--lifecycle-store`, and the volume needs a single-replica volume record in
-that store. This release has no `sw-block` command that creates that record. Check with `sw-block ops workspace show --master 127.0.0.1:9180
+that store. To create and place an RF1 volume online on an already registered
+host, use:
+
+```bash
+sw-block ops volume create --master 127.0.0.1:9180 --size-bytes 268435456 \
+  --protocol nvme --transport tcp --server-id s1 --replica-id r1 \
+  --data-addr 192.0.2.10:9201 --ctrl-addr 192.0.2.10:9202 v1
+```
+
+This creates the volume's ready store, prepares its per-volume endpoints and
+records placement. Its JSON `status: "placement_recorded"` does not mean the
+target is serving: resolve its layout id below, then configure and start
+blockvolume as described above. Host registration is a prerequisite; this
+command does not register a host. Use the same TLS environment as `ops chunk`.
+Invalid arguments exit 2, a definite refusal exits 78, and an unknown outcome
+or a store not yet ready exits 75. Earlier steps may already be recorded;
+retry with the identical name, size, protocol, host, replica and endpoints.
+The command does not roll back partial work. Its default deadline is 10 seconds
+for all three RPCs (`--timeout` changes only the wait).
+
+Check with `sw-block ops workspace show --master 127.0.0.1:9180
 --volume v1`; it names the first missing piece: `workspace RPC disabled`,
 `lifecycle store unavailable`, or `workspace move requires an existing RF1
 volume`. A move target must also be a registered node, or the move is refused

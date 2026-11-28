@@ -1,11 +1,11 @@
 # Online create and placement command (v1.0.1 S1)
 
-Draft design and red test. This branch must not merge before v1.0.0 is cut.
+Draft implementation. This branch must not merge before v1.0.0 is cut.
 S1 is the single-replica operations item: create a volume and record its
 placement online, without restarting blockmaster. It composes existing RPCs;
 it does not add a state, grant, promotion, host registration or kernel transition.
 
-Proposed operator interface:
+Operator interface:
 
 ```sh
 sw-block ops volume create --master MASTER --size-bytes 268435456 \
@@ -44,10 +44,19 @@ No ordinary-create request ID is sent: that existing field denotes restore.
 The first red test, TestOpsVolumeCreateAndPlaceWithoutMasterRestart, invokes
 the real CLI dispatcher against public gRPC receivers. It requires exactly
 create -> bind -> place with the stated RF1 intent while one endpoint remains
-running. It fails on main because only volume resolve exists. It proves the
-missing command seam, not real store creation or guest I/O. Subsequent vertical
-slices must cover refusal/unknown outcomes, argument admission, matching reply
-identity, repeat intent and a real-master integration run before readiness.
+running. Before implementation it failed because only volume resolve existed.
+Additional CLI tests cover refusal/unknown outcomes at each step, argument
+admission, matching reply identity and readiness. The real-master test checks
+identical retries and conflicting placement without restarting the master.
+These are control-plane tests, not guest-I/O acceptance.
+
+The default protocol is `iscsi` with no transport; `nvme` defaults to `tcp`.
+Success prints one JSON object with `status: "placement_recorded"`, `volume`,
+`layout_id`, `server_id` and `replica_id`. Exit 2 means invalid arguments or
+connection configuration, 78 means a definite refusal, and 75 means an unknown
+RPC outcome or a not-ready store. On an error, the command stops before the
+next step. Earlier acknowledged steps remain recorded; retry the same name,
+geometry and placement. There is no automatic retry or rollback.
 
 Existing contracts relied on: M2 authority/assignment in invariants.md;
 INV-AUTH-HOLDER-IDENTITY-001 and INV-VOL-ID-NO-REUSE-001;
