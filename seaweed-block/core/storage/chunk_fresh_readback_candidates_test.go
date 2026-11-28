@@ -2,6 +2,7 @@ package storage
 
 import (
 	"bytes"
+	"errors"
 	"testing"
 )
 
@@ -261,5 +262,103 @@ func TestABaseInstallAfterCleanFillsEndsTheirRecords(t *testing.T) {
 	}
 	if r.Stats.CandidateChunks != ctNumBlocks/ctChunkBlocks {
 		t.Errorf("the cut after a BASE install compared %d chunks, want all %d", r.Stats.CandidateChunks, ctNumBlocks/ctChunkBlocks)
+	}
+}
+
+// unknownFilledVolume is filledFreshVolume with its clean-fill marks
+// cleared: every chunk holds HEAD's bytes but is UNKNOWN in the map, as
+// after a restart, so only a cut's own compare can mark it.
+func unknownFilledVolume(t *testing.T) (*WALStore, *chunkLayerImpl, *fakeChunkRemote) {
+	t.Helper()
+	s, l, f := filledFreshVolume(t)
+	l.stMu.Lock()
+	l.filledClean = map[uint64]filledMark{}
+	l.stMu.Unlock()
+	return s, l, f
+}
+
+// failedCompareCut runs one cut that compares every chunk equal to HEAD
+// and then fails: the no-op cut's authority read of HEAD (after the
+// compare) is made to fail.
+func failedCompareCut(t *testing.T, l *chunkLayerImpl, f *fakeChunkRemote) {
+	t.Helper()
+	f.mu.Lock()
+	f.failGet = errors.New("injected HEAD read failure after the compare")
+	f.mu.Unlock()
+	_, err := l.Cut(ctTimeout(t))
+	f.mu.Lock()
+	f.failGet = nil
+	f.mu.Unlock()
+	if err == nil {
+		t.Fatal("setup: the cut whose HEAD read failed published")
+	}
+}
+
+// A cut that compared its chunks with HEAD and then did not publish leaves
+// those it found equal marked: the rerun compares nothing that is unchanged,
+// not the whole volume again.
+func TestARerunAfterAFailedCutComparesOnlyWhatDiffers(t *testing.T) {
+	s, l, f := unknownFilledVolume(t)
+	failedCompareCut(t, l, f)
+	local := makeBlock(ctBlockSize, 0xEE)
+	if _, err := s.Write(ctChunkBlocks+1, local); err != nil { // written after the failed cut
+		t.Fatal(err)
+	}
+	r, err := l.Cut(ctTimeout(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.Stats.CandidateChunks != 1 {
+		t.Errorf("rerun after a failed cut compared %d of %d chunks, want 1 (the one written since)", r.Stats.CandidateChunks, ctNumBlocks/ctChunkBlocks)
+	}
+	if !bytes.Equal(blockOf(f.imageOf(t, r.Head), ctChunkBlocks+1), local) {
+		t.Fatal("the rerun lost the write")
+	}
+}
+
+// Control: the same volume without the failed cut compares every chunk
+// (none is marked), so the test above measures the marks.
+func TestWithoutAFailedCutEveryUnknownChunkIsCompared(t *testing.T) {
+	_, l, _ := unknownFilledVolume(t)
+	r, err := l.Cut(ctTimeout(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := ctNumBlocks / ctChunkBlocks; r.Stats.CandidateChunks != want {
+		t.Errorf("compared %d chunks, want %d", r.Stats.CandidateChunks, want)
+	}
+}
+
+// A write that lands after a cut's barrier, on a chunk the cut compared
+// equal, leaves no trusted mark: the mark is recorded with the version the
+// barrier captured and only while the chunk still has it, so the next cut
+// compares the chunk and publishes the write. Recording the current version
+// instead would hide the write from every later cut.
+func TestAWriteBetweenTheBarrierAndTheRecordingLeavesNoMark(t *testing.T) {
+	s, l, f := unknownFilledVolume(t)
+	local := makeBlock(ctBlockSize, 0xD7)
+	var wrote bool
+	l.testBeforeRecordMarksHook = func() {
+		if wrote {
+			return
+		}
+		wrote = true
+		if _, err := s.Write(ctChunkBlocks+1, local); err != nil { // chunk 1, compared equal by this cut
+			t.Error(err)
+		}
+	}
+	if _, err := l.Cut(ctTimeout(t)); err != nil {
+		t.Fatal(err)
+	}
+	l.testBeforeRecordMarksHook = nil
+	if !wrote {
+		t.Fatal("setup: the cut recorded no marks (the hook never ran)")
+	}
+	r, err := l.Cut(ctTimeout(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(blockOf(f.imageOf(t, r.Head), ctChunkBlocks+1), local) {
+		t.Fatalf("the write made between the barrier and the recording is not in HEAD (the next cut compared %d chunks): a mark hid it", r.Stats.CandidateChunks)
 	}
 }

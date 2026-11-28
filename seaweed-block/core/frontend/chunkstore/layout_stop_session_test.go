@@ -29,7 +29,7 @@ func TestLayoutRemoteSessionFieldSites(t *testing.T) {
 	}
 	// Begin returns the session it opened; CASHead's third read checks that
 	// it survived a concurrent operator HEAD write before retrying.
-	if !reflect.DeepEqual(fields, map[string]int{"openSessionLocked": 2, "rollBackLocked": 1, "Begin": 1, "Put": 1, "CASHead": 3, "CommitPendingSnapshot": 2, "writeRootLocked": 1, "Clean": 1, "syncSessionLocked": 3, "takeAbandonLocked": 1}) {
+	if !reflect.DeepEqual(fields, map[string]int{"openSessionLocked": 2, "rollBackLocked": 1, "Begin": 1, "PutPaced": 1, "CASHead": 3, "CommitPendingSnapshot": 2, "writeRootLocked": 1, "Clean": 1, "syncSessionLocked": 3, "takeAbandonLocked": 1}) {
 		t.Fatal("session field sites changed; enumerate and probe them", fields)
 	}
 }

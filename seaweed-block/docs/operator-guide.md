@@ -275,10 +275,10 @@ until it answers. A scheduled snapshot retries by itself (after 1 minute, doubli
 default is planned for a later release.
 
 With `--host-limit-dir` set (it is off by default), uploads are paced at `--host-limit-upload-bytes-sec` (64 MiB/s by
-default) shared by the host's 4 slots, about 16 MiB/s per volume, and the pacing is charged for chunks already
-uploaded too. A cut or snapshot with more than about 4.7 GiB changed then cannot finish within the 5 minutes, and a
-rerun does not help: the volume is stuck. Do not use `--host-limit-dir` in 1.0.0 for volumes that change more than
-about 4 GiB between snapshots. A fix is planned for a later release.
+default) shared by the host's 4 slots, about 16 MiB/s per volume. Only the bytes a cut sends are paced: a chunk
+already stored is not. A cut or snapshot with more than about 4.7 GiB changed does not finish within the 5 minutes;
+rerun it, and each rerun sends only the chunks not yet stored. In 1.0.0 the pacing was charged for stored chunks too,
+so such a rerun did not finish either.
 
 ## Moving a volume, and returning it
 

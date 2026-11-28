@@ -56,6 +56,13 @@ const maxEnsureRounds = 8
 // or delete of it fails its own condition from then on. An entry already
 // written by this session and unmarked needs nothing.
 func EnsureObject(ctx context.Context, os ObjectStore, rel string, data []byte, session string) error {
+	return EnsureObjectPaced(ctx, os, rel, data, session, nil)
+}
+
+// EnsureObjectPaced is EnsureObject that calls beforeSend (when set) with
+// the payload size before each Create, the only step that sends the bytes:
+// an entry already present costs a Stat and a metadata update, not a send.
+func EnsureObjectPaced(ctx context.Context, os ObjectStore, rel string, data []byte, session string, beforeSend func(context.Context, int) error) error {
 	if session == "" {
 		return errors.New("layout: EnsureObject needs a session")
 	}
@@ -66,6 +73,11 @@ func EnsureObject(ctx context.Context, os ObjectStore, rel string, data []byte, 
 		}
 		switch {
 		case !found:
+			if beforeSend != nil {
+				if err := beforeSend(ctx, len(data)); err != nil {
+					return err
+				}
+			}
 			err = os.Create(ctx, rel, data, session)
 			if errors.Is(err, ErrExists) {
 				continue

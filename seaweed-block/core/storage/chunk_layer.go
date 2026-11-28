@@ -147,18 +147,22 @@ type chunkLayerImpl struct {
 	testAfterStageReadHook       func(idx uint64)       // after a staging read, before its result is kept
 	testAfterBarrierSyncHook     func(h uint64)         // under the capture barrier, right after Sync fixed H
 	testBeforeBarrierLockHook    func()                 // right before the capture barrier's Lock request
+	testBeforeRecordMarksHook    func()                 // after a cut's compare, before it records its marks
 	syncDirFn                    func(dir string) error // directory fsync after a rename; syncDir in production
 
 	// Absence: chunks whose local bytes are not authoritative (fresh host,
 	// evicted), and blocks written locally inside such chunks since.
-	absent       map[uint64]bool
-	absentGen    map[uint64]uint64 // bumped on every eviction; binds a fill to its generation
-	localBlocks  map[uint64]bool
-	// filledClean: chunks a fill wrote entirely from HEAD, with no local
-	// block and no mutation during the fill, at that chunk's version and
-	// HEAD ref. While both are unchanged the local bytes are that HEAD's, so
-	// an UNKNOWN map entry alone does not make the chunk a cut candidate.
-	// Memory only: after a restart the next cut compares them once.
+	absent      map[uint64]bool
+	absentGen   map[uint64]uint64 // bumped on every eviction; binds a fill to its generation
+	localBlocks map[uint64]bool
+	// filledClean: chunks whose local bytes are known to equal a HEAD ref
+	// at a chunk version: written entirely by a fill from HEAD (no local
+	// block, no mutation during the fill), or compared equal to HEAD by a
+	// cut that then did not publish. While the version and HEAD's ref are
+	// both unchanged the local bytes are that HEAD's, so an UNKNOWN map
+	// entry alone does not make the chunk a cut candidate, and a rerun of a
+	// cut that ran out of time does not compare it again. Memory only:
+	// after a restart the next cut compares them once.
 	filledClean  map[uint64]filledMark
 	presenceVer  uint64
 	savedPresVer uint64
@@ -890,6 +894,16 @@ func (l *chunkLayerImpl) captureLocked(ctx context.Context, detach bool) (res ch
 			candidates[i] = true
 		}
 	}
+	// A chunk known to hold HEAD's bytes at its current version (a clean
+	// fill, or a compare by a cut that did not publish) is not compared
+	// again, whatever returned it to the dirty set: any write since raises
+	// its version, and a newer HEAD changes its ref. A chunk an own batch
+	// re-uploads under this layer's key stays: equal bytes are its point.
+	for idx := range candidates {
+		if m, ok := l.filledClean[idx]; ok && !l.own[idx] && l.chunkVersion(idx) == m.version && l.head.Chunks[idx] == m.ref {
+			delete(candidates, idx)
+		}
+	}
 	// A staged chunk stands for the barrier copy while no write reached
 	// it since staging (its version is unchanged) and HEAD is the one it
 	// was compared against.
@@ -1004,11 +1018,16 @@ func (l *chunkLayerImpl) captureLocked(ctx context.Context, detach bool) (res ch
 		key string
 	}
 	var uploads []upload
+	// equal: the chunks this cut compared equal to HEAD, at the version it
+	// captured; recorded as clean marks below, so a rerun after this cut
+	// fails does not compare them again.
+	var equal []uint64
 	for _, c := range captured {
 		ref, had := baseHead.Chunks[c.idx]
 		switch {
 		case c.zero && !had, unchangedFromHead(c, ref, had):
 			st.UnchangedChunks++
+			equal = append(equal, c.idx)
 			continue
 		case c.zero:
 			delete(next.Chunks, c.idx)
@@ -1026,6 +1045,18 @@ func (l *chunkLayerImpl) captureLocked(ctx context.Context, detach bool) (res ch
 			continue
 		}
 		uploads = append(uploads, upload{c: c, key: l.keyFor(c.idx, c.sum, l.newKey(c.idx))})
+	}
+	if hook := l.testBeforeRecordMarksHook; hook != nil {
+		hook()
+	}
+	if len(equal) > 0 {
+		l.stMu.Lock()
+		for _, idx := range equal {
+			if v, ok := capturedVersions[idx]; ok && l.chunkVersion(idx) == v {
+				l.filledClean[idx] = filledMark{version: v, ref: baseHead.Chunks[idx]}
+			}
+		}
+		l.stMu.Unlock()
 	}
 	// The holder's session is begun before the first upload: every object
 	// the cut writes belongs to it until the commit (CASHead) or Abort.
