@@ -36,37 +36,37 @@ step 2 run from the v1.0.0 CLI.
 
 ## 2. Each volume host
 
-The upgrade of a volume host is a restart on the new binary. v1.0.1 replays the volume's WAL as on any restart, so
-every acknowledged write is kept; no seal and no move are needed.
+The upgrade of a volume host is the documented
+[restart without a hand-over](volume-lifecycle.md#same-host) on the new binary: `systemctl restart` keeps the holder
+and its epoch, and the new process serves again from its local WAL, so every acknowledged write is kept. No seal and
+no move are needed.
 
-1. **Replace the binary**, once per host, by installing a new file, not by writing over the old one:
+1. **Cut each volume on the host** (recommended, not required): it narrows what a loss of the host during the
+   upgrade can cost. `systemctl stop` and `systemctl restart` do not cut by themselves.
+
+   ```bash
+   sw-block ops chunk cut --volume v1 --status-addr STATUS
+   ```
+
+   The cut needs the volume's `--chunk-control-endpoint`; without it, skip this step. If the cut answers a retryable
+   error or an unknown outcome, go on: the restart keeps every acknowledged write in the local WAL either way.
+2. **Replace the binary**, once per host, by installing a new file (a rename), not by writing over the old one:
 
    ```bash
    sudo install -m 0755 ./blockvolume /usr/local/bin/blockvolume
    blockvolume --version
    ```
 
-   `install` replaces the file, so the volumes still running keep their old process until they restart. From now on,
-   any `blockvolume` on this host that starts again, planned or not (for example after a lease expiry, exit 75, or a
-   crash), starts as v1.0.1. That is supported: it is the same restart.
-2. **For each volume on the host, one at a time:**
-   1. Publish its changes with a cut, so that its recovery point is recent if the host is lost during the upgrade.
-      `systemctl stop` and `systemctl restart` do not cut by themselves; run the cut step first:
-
-      ```bash
-      sw-block ops chunk cut --volume v1 --status-addr STATUS
-      ```
-
-      The cut needs the volume's `--chunk-control-endpoint`; without it, skip this step. If the cut answers a
-      retryable error or an unknown outcome, go on: the restart keeps every acknowledged write in the local WAL
-      either way.
-   2. Restart its unit: `systemctl restart <the volume's blockvolume unit>`. If the new process renews before its
-      lease ends, it serves again at once from its local WAL (see
-      [restart without a hand-over](volume-lifecycle.md#same-host)). If not, it waits for the re-grant described in
+   The volumes still running keep their old process until they restart. From now on, any `blockvolume` on this host
+   that starts again, planned or not (for example after a lease expiry, exit 75, or a crash), starts as v1.0.1. That
+   is supported: it is the same restart.
+3. **Restart each holder, one at a time:**
+   1. `systemctl restart <the volume's blockvolume unit>`. If the new process renews before its lease ends, it serves
+      again at once from its local WAL. If not, it waits for the re-grant described in
       [after a crash](volume-lifecycle.md#after-a-crash) (with the default flags, up to 65 seconds after it stopped)
       and then serves.
-   3. Check that it serves: its status shows `"Healthy":true` and `"AuthorityRole":"primary"`
-      (`curl -s 'http://STATUS/status?volume=v1'`). Wait for it to serve before you go on to the next volume.
+   2. Check that it serves: its status shows `"Healthy":true` and `"AuthorityRole":"primary"`
+      (`curl -s 'http://STATUS/status?volume=v1'`). Wait for it to serve before you restart the next holder.
 
    **The guest during the restart:** the restart stops the NVMe/TCP target the guest is connected to. The guest's I/O
    on the device pauses and continues when the holder serves again, if it connected with the options in
@@ -74,7 +74,7 @@ every acknowledged write is kept; no seal and no move are needed.
    To avoid the pause, stop the writer first. If the device does not come back by itself (I/O fails with `EIO`, or
    the controller is gone), connect it again with the same `nvme connect` command.
 
-Nothing the volume acknowledged is lost. The answers of step 2 other than the expected one, and what to do:
+Nothing the volume acknowledged is lost. The answers other than the expected one, and what to do:
 
 | Step | Answer | Do |
 |---|---|---|
@@ -84,9 +84,10 @@ Nothing the volume acknowledged is lost. The answers of step 2 other than the ex
 | check | `"Healthy":false` or `"AuthorityRole"` not `primary`, with `NotReadyReason=lease_not_held` | wait: it is waiting for its re-grant ([after a crash](volume-lifecycle.md#after-a-crash), up to 65 s with the default flags); check again |
 | check | still not serving after that wait | stop here; follow [a volume waiting for blockmaster](operator-guide.md#a-volume-waiting-for-blockmaster) (its `MasterWait` reason names the cause) before you go on |
 
-You can instead combine the upgrade with a move: seal the volume and hand it over
-([planned hand-over](volume-lifecycle.md#planned-hand-over)), and start it on the target host with the v1.0.1 binary.
-This is optional; the restart above is the upgrade procedure.
+
+**Optional:** combine the upgrade with a move: seal the volume and hand it over
+([planned hand-over](volume-lifecycle.md#planned-hand-over), or back to the same host), and start it with the v1.0.1
+binary. The restart above is the upgrade procedure.
 
 ## 3. The `sw-block` CLI
 
