@@ -116,3 +116,13 @@ func TestWithFilerClientStopsTheWalkOnStopFollowing(t *testing.T) {
 		t.Fatalf("the call ran on %d filers, want 1", n)
 	}
 }
+
+// A stopped follow stays final when its cause reads as a transport failure.
+func TestIsRetryableFilerCallStopFollowing(t *testing.T) {
+	for _, cause := range []string{"transport is closing", "connection refused"} {
+		err := fmt.Errorf("%w: %w", pb.ErrStopFollowing, errors.New(cause))
+		if isRetryableFilerCall(err) {
+			t.Fatalf("isRetryableFilerCall(%v) = true, want false", err)
+		}
+	}
+}

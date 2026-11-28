@@ -25,10 +25,11 @@ func (wfs *WFS) WithFilerClient(streamingMode bool, fn func(filer_pb.SeaweedFile
 }
 
 // isRetryableFilerCall decides whether withFilerClient tries a failed call
-// again. A filer verdict, such as a read-only path, is final whatever its
-// message says, and the path it names can contain "transport".
+// again. A filer verdict, such as a read-only path, and a consumer that
+// stopped following are final whatever their message says, and the path or
+// cause they name can contain "transport".
 func isRetryableFilerCall(err error) bool {
-	return !filer_pb.IsFilerVerdict(err) && util.IsTransientError(err)
+	return !filer_pb.IsFilerVerdict(err) && !errors.Is(err, pb.ErrStopFollowing) && util.IsTransientError(err)
 }
 
 // withFilerClient walks the filer addresses until one answers fn. callWait
