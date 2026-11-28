@@ -7,12 +7,12 @@
 
 **Block storage for AI agent workspaces at local-disk speed, with snapshots, restore and moves backed by your own
 [SeaweedFS](https://github.com/seaweedfs/seaweedfs).** Each sandbox or microVM gets a plain virtio block disk. Writes
-and `fsync` complete on the host's local disk; cuts copy the changed data to SeaweedFS in the background. With the
-default settings that is one snapshot a day, so losing the host loses up to about a day of writes;
-`--chunk-capture-interval` (5 minutes or more) cuts more often. The same core serves Kubernetes block volumes (alpha).
+and `fsync` complete on the host's local disk; cuts copy the changed data to SeaweedFS in the background. Losing the
+host loses what was written since the last successful cut: normally about a day with the default schedule (one
+snapshot a day), not a guaranteed bound; `--chunk-capture-interval` (5 minutes or more) cuts more often. The same core serves Kubernetes block volumes (alpha).
 
 <p align="center">
-  <img src="docs/assets/seaweed-block-hero.svg" alt="Seaweed Block. Write path: an agent sandbox or microVM writes over NVMe/TCP or iSCSI to blockvolume, which completes the write and fsync on its local WAL and acknowledges; nothing on this path waits on the network. Background path: a cut (by default one scheduled snapshot a day; periodic cuts are optional) uploads only the changed 4 MiB chunks to your SeaweedFS, then updates the HEAD root with a conditional update on generation and epoch. blockmaster issues epochs and leases. Snapshots name a root and share chunks; a restore reads the snapshot's chunks on first use; a move hands the volume to another host at a higher epoch, and a stale holder's update is refused." width="100%">
+  <img src="docs/assets/seaweed-block-hero.svg" alt="Seaweed Block. Write path: an agent sandbox or microVM writes over NVMe/TCP or iSCSI to blockvolume, which completes the write and fsync on its local WAL and acknowledges; a write does not wait on SeaweedFS, except that a restored volume fetches each chunk from its snapshot once, on its first read or write. Background path: a cut (by default one scheduled snapshot a day; periodic cuts are optional) uploads only the changed 4 MiB chunks to your SeaweedFS, then updates the HEAD root with a conditional update on generation and epoch. blockmaster issues epochs and leases. Snapshots name a root and share chunks; a restore reads the snapshot's chunks on first use; a move hands the volume to another host at a higher epoch, and a stale holder's update is refused." width="100%">
 </p>
 
 ## Install
@@ -48,21 +48,27 @@ above. To format and write, use the [write test](docs/standalone-deployment.md#w
 
 ## Why Seaweed Block
 
-- **Local-disk speed for agent work.** `npm ci`, `git clone` and untar run within 0-4% of a local disk
-  ([measured results](#measured-results), [how each was measured](docs/workspace-measurements.md)).
+- **Close to local-disk speed for agent work.** In a pre-release run on the `walstore` engine (the local engine the
+  released chunk path builds on), `npm ci`, `git clone` and untar ran within 0-4% of a local disk for the operation
+  itself, and 11-23% slower with the final file-system flush included. On the released path, `fsync` costs about
+  1.3 times local ([measured results](#measured-results), [how each was measured](docs/workspace-measurements.md)).
 - **`fsync` is durable on the host that serves the volume.** Every guest `fsync` reaches the host's disk; no write
   cache is turned off to get the speed (a gate counts flushes against backend syncs, with an unsafe-cache control).
-  In fault injection on the release candidate, 0 acknowledged writes were lost across 253 judged. If the host itself
-  is lost, the volume comes back from its last cut ([records](docs/workspace-measurements.md)).
+  In fault injection on the release candidate (process kills and a store pause on one host; not a power-loss test),
+  0 acknowledged writes were lost across 253 judged; the same runs failed other operation checks, listed with the
+  record. If the host itself is lost, the volume comes back from its last cut
+  ([records](docs/workspace-measurements.md)).
 - **Snapshots in your object store.** A cut uploads only the changed 4 MiB chunks. A snapshot names a root of about
   2 KB and shares its chunks; a restore makes a new volume that reads them on first use
   ([agent workspace design](docs/design/agent-workspace-design.md)).
-- **Safe moves between hosts.** One authority issues epochs. Every HEAD update is conditional on `{gen, epoch}`, so
-  the store refuses a stale holder even before it notices it was replaced
+- **Safe moves between hosts.** One blockmaster issues epochs and leases, and a holder admits I/O only while its own
+  lease is current; run exactly one blockmaster per cluster. Separately, every HEAD update is conditional on
+  `{gen, epoch}`, so the store refuses a stale holder's publish even before that holder notices it was replaced
   ([volume lifecycle](docs/volume-lifecycle.md), [TLA+ specifications](docs/spec/README.md)).
 - **Self-hosted.** Go, Apache-2.0, on your own hosts and your own SeaweedFS.
-- **Against one FUSE implementation on the same host,** untar, `npm ci` and `git clone` were 5 to 62 times faster;
-  `fsync`-bound work took the same time ([record](docs/workspace-measurements.md)).
+- **Against an early FUSE prototype on the same host** (host-side, built on the SeaweedFS filer; not a released
+  product), in the same pre-release run, untar, `npm ci` and `git clone` were 4 to 36 times faster with the final
+  flush included; `fsync`-bound work took the same time ([record](docs/workspace-measurements.md)).
 
 ## Measured results
 
@@ -72,8 +78,11 @@ above. To format and write, use the [write test](docs/standalone-deployment.md#w
 </picture>
 
 Lab runs, median of 3; not SLOs. Workloads: Firecracker microVMs (4 vCPU, 4 GiB) on one bare-metal host over
-NVMe/TCP loopback, against a local file-backed disk. The two `fsync` rows come from a later run on the same host,
-after the group-commit fix ([#173](https://github.com/seaweedfs/seaweed-block/pull/173)). The chart is drawn from
+NVMe/TCP loopback, against a local file-backed disk. The first four rows come from a pre-release build on the
+`walstore` engine and time the operation itself; a final `syncfs` flush, recorded separately, adds 11-23% to the
+first three (see the measurements page). The two `fsync` rows come from a later run of the released path
+(`walstore-chunk`) on the same host, after the group-commit fix
+([#173](https://github.com/seaweedfs/seaweed-block/pull/173)). The chart is drawn from
 [measured-results.csv](docs/assets/measured-results.csv) by `docs/assets/readme-chart.py`.
 
 | Measurement | Seaweed Block | Local disk |
@@ -92,25 +101,11 @@ cost is `fsync`: a median of 3.59 ms against 2.74 ms local over NVMe/TCP loopbac
 [Workspace measurements](docs/workspace-measurements.md) has every number, the FUSE comparison and how each was
 measured.
 
-## How it compares
-
-By design category; the other columns summarize what representative projects in each category state in their own
-public documentation, and a given product may differ.
-
-| | Seaweed Block | Replicated block storage for Kubernetes | Block devices in a distributed storage cluster | Hosted sandbox disks on object storage |
-|---|---|---|---|---|
-| A write is acknowledged | on the local WAL of the host that serves the volume | after the replicas complete it | after the primary has its replicas' confirmation | from a local cache, uploaded in the background |
-| Snapshots live | in your SeaweedFS, as shared 4 MiB chunks | with the replicas; backups go to an external store | in the cluster's pool | in the provider's object storage |
-| Restore | a new volume that reads the snapshot's chunks on first use | a new volume from a snapshot or backup | a rollback in place, or a copy-on-write clone | in place, replacing the writable layer |
-| Two writers are prevented by | an epoch authority and HEAD updates conditional on `{gen, epoch}` | one attachment per volume | an exclusive lock that a new holder breaks by blocklisting the old one | not stated |
-| A lost host loses | the writes since the last cut (one replica) | nothing the other replicas hold | nothing the other replicas hold | not stated |
-| Kubernetes | CSI driver (alpha), and standalone without it | runs on Kubernetes | optional CSI driver | not part of it |
-| Self-hosted | yes | yes | yes | no |
-
 ## Status and limits
 
-- **Recovery point:** with the default settings, a lost host loses what was written since the volume's last
-  successful snapshot, normally up to about a day (one scheduled snapshot a day). `--chunk-capture-interval`
+- **Recovery point:** a lost host loses what was written since the volume's last successful snapshot or cut:
+  normally about a day with the default schedule (one scheduled snapshot a day, which is attempted, not
+  guaranteed). `--chunk-capture-interval`
   (5 minutes or more) adds periodic cuts and shortens it.
 - **v1.0.0 supports** the single-replica volume (`--durable-impl walstore-chunk`), backed up to SeaweedFS with
   snapshots, restore, moves and volume delete. New volumes are at most 256 GiB. See the

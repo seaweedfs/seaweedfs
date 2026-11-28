@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1200" height="580" viewBox="0 0 1200 580" font-family="-apple-system, Segoe UI, Helvetica, Arial, sans-serif" role="img" aria-labelledby="title desc">
   <title id="title">Seaweed Block: the write path and the background path</title>
-  <desc id="desc">Left, the write path: an agent sandbox or microVM writes to a plain virtio block disk; NVMe/TCP or iSCSI carries the request to blockvolume, which completes the write and fsync on its local WAL and acknowledges. Nothing on this path waits on the network. Right, the background path: a cut (by default one scheduled snapshot a day; periodic cuts are optional) uploads only the changed 4 MiB chunks to your SeaweedFS and then updates the volume's HEAD root with a conditional update on generation and epoch. A snapshot names a root and shares its chunks; a restore makes a new volume that reads chunks on first use; a move lets another host take over at a higher epoch, and a stale holder's update is refused. Above both, blockmaster issues epochs and leases. The same core serves Kubernetes volumes through the CSI driver (alpha).</desc>
+  <desc id="desc">Left, the write path: an agent sandbox or microVM writes to a plain virtio block disk; NVMe/TCP or iSCSI carries the request to blockvolume, which completes the write and fsync on its local WAL and acknowledges. A write does not wait on SeaweedFS, except that a restored volume fetches each chunk from its snapshot once, on its first read or write. Right, the background path: a cut (by default one scheduled snapshot a day; periodic cuts are optional) uploads only the changed 4 MiB chunks to your SeaweedFS and then updates the volume's HEAD root with a conditional update on generation and epoch. A snapshot names a root and shares its chunks; a restore makes a new volume that reads chunks on first use; a move lets another host take over at a higher epoch, and a stale holder's update is refused. Above both, blockmaster issues epochs and leases. The same core serves Kubernetes volumes through the CSI driver (alpha).</desc>
   <style>
     .bg { fill: #fcfcfb; }
     .box { fill: #ffffff; stroke: #d6d5d0; stroke-width: 1.2; }
@@ -35,7 +35,7 @@
 
   <rect class="bg" width="1200" height="580" rx="16"/>
   <text class="ink" x="40" y="48" font-size="26" font-weight="700">Seaweed Block</text>
-  <text class="ink2" x="40" y="74" font-size="15">Local-disk speed on the write path; snapshots, restore and moves through your SeaweedFS in the background.</text>
+  <text class="ink2" x="40" y="74" font-size="15">Writes complete on the host's local disk; snapshots, restore and moves go through your SeaweedFS in the background.</text>
 
   <!-- blockmaster -->
   <rect class="box" x="430" y="96" width="340" height="58" rx="10"/>
@@ -66,8 +66,10 @@
   <text class="ink2" x="195" y="467" font-size="12" text-anchor="middle">walstore, on the host's disk</text>
   <!-- ack, on the left of the chain -->
   <path class="sync" d="M60,452 H44 V248 H56" fill="none" stroke-width="2" marker-end="url(#aS)"/>
-  <text class="ink2" x="378" y="244" font-size="12.5">nothing on this path</text>
-  <text class="ink2" x="378" y="262" font-size="12.5">waits on the network</text>
+  <text class="ink2" x="378" y="244" font-size="12.5">a write does not wait on</text>
+  <text class="ink2" x="378" y="262" font-size="12.5">SeaweedFS (a restored volume</text>
+  <text class="ink2" x="378" y="280" font-size="12.5">fetches each chunk once,</text>
+  <text class="ink2" x="378" y="298" font-size="12.5">on first read or write)</text>
   <text class="ink" x="378" y="446" font-size="13" font-weight="600">ack (left arrow)</text>
   <text class="ink2" x="378" y="464" font-size="12.5">write and fsync complete</text>
   <text class="ink2" x="378" y="482" font-size="12.5">on the local WAL</text>
@@ -102,7 +104,7 @@
 
   <!-- control lines from blockmaster -->
   <path class="ctl" d="M430,125 H352 V372 H334" fill="none" stroke-width="1.5" stroke-dasharray="2 4" marker-end="url(#aC)"/>
-  <text class="ink2" x="360" y="300" font-size="11.5">epoch, lease</text>
+  <text class="ink2" x="360" y="340" font-size="11.5">epoch, lease</text>
   <path class="ctl" d="M720,154 V170 H1110 V478 H934" fill="none" stroke-width="1.5" stroke-dasharray="2 4" marker-end="url(#aC)"/>
   <text class="ink2" x="1030" y="190" font-size="11.5">epoch fencing</text>
 

@@ -3,7 +3,7 @@
 <desc id="d">npm ci (617 packages; offline): 1.00 times local (2.14 s against 2.14 s); git clone (Go 1.23; local): 1.02 times local (7.10 s against 6.99 s); Untar 100,000 files: 1.04 times local (1.10 s against 1.06 s); Cold find + stat over them: 0.97 times local (0.32 s against 0.33 s); 2000 x create + write + fsync: 1.52 times local (9.27 s against 6.11 s); Guest fsync median (fio 4 KiB): 1.31 times local (3.59 ms against 2.74 ms)</desc>
 <rect width="760" height="304" fill="#fcfcfb"/>
 <text x="16" y="24" font-size="15" font-weight="600" fill="#0b0b0b">Time on Seaweed Block relative to a local disk (local disk = 1.0)</text>
-<text x="16" y="42" font-size="12" fill="#52514e">Lab runs, median of 3, not SLOs. Lower is faster.</text>
+<text x="16" y="42" font-size="12" fill="#52514e">Lab runs over NVMe/TCP loopback, median of 3, not SLOs. Lower is faster.</text>
 <line x1="250.0" y1="50" x2="250.0" y2="260" stroke="#e4e3df" stroke-width="1"/>
 <text x="250.0" y="278" font-size="11" text-anchor="middle" fill="#52514e">0.0</text>
 <line x1="340.0" y1="50" x2="340.0" y2="260" stroke="#e4e3df" stroke-width="1"/>
@@ -17,27 +17,27 @@
 <line x1="430.0" y1="50" x2="430.0" y2="260" stroke="#52514e" stroke-width="1.5" stroke-dasharray="4 3"/>
 <text x="430.0" y="294" font-size="11" text-anchor="middle" fill="#52514e">local disk</text>
 <text x="240" y="71.0" font-size="12" text-anchor="end" fill="#0b0b0b">npm ci (617 packages; offline)</text>
-<text x="240" y="84.0" font-size="10" text-anchor="end" fill="#52514e">NVMe/TCP loopback</text>
+<text x="240" y="84.0" font-size="10" text-anchor="end" fill="#52514e">pre-release walstore; operation only</text>
 <path d="M250.0,66.0 H426.0 Q430.0,66.0 430.0,70.0 V76.0 Q430.0,80.0 426.0,80.0 H250.0 Z" fill="#2a78d6"><title>npm ci (617 packages; offline): 1.00 x local (2.14 s against 2.14 s)</title></path>
 <text x="620.0" y="77.0" font-size="12" fill="#0b0b0b">1.00x <tspan fill="#52514e" font-size="11">(2.14 s / 2.14 s)</tspan></text>
 <text x="240" y="105.0" font-size="12" text-anchor="end" fill="#0b0b0b">git clone (Go 1.23; local)</text>
-<text x="240" y="118.0" font-size="10" text-anchor="end" fill="#52514e">NVMe/TCP loopback</text>
+<text x="240" y="118.0" font-size="10" text-anchor="end" fill="#52514e">pre-release walstore; operation only</text>
 <path d="M250.0,100.0 H428.8 Q432.8,100.0 432.8,104.0 V110.0 Q432.8,114.0 428.8,114.0 H250.0 Z" fill="#2a78d6"><title>git clone (Go 1.23; local): 1.02 x local (7.10 s against 6.99 s)</title></path>
 <text x="620.0" y="111.0" font-size="12" fill="#0b0b0b">1.02x <tspan fill="#52514e" font-size="11">(7.10 s / 6.99 s)</tspan></text>
 <text x="240" y="139.0" font-size="12" text-anchor="end" fill="#0b0b0b">Untar 100,000 files</text>
-<text x="240" y="152.0" font-size="10" text-anchor="end" fill="#52514e">NVMe/TCP loopback</text>
+<text x="240" y="152.0" font-size="10" text-anchor="end" fill="#52514e">pre-release walstore; operation only</text>
 <path d="M250.0,134.0 H432.8 Q436.8,134.0 436.8,138.0 V144.0 Q436.8,148.0 432.8,148.0 H250.0 Z" fill="#2a78d6"><title>Untar 100,000 files: 1.04 x local (1.10 s against 1.06 s)</title></path>
 <text x="620.0" y="145.0" font-size="12" fill="#0b0b0b">1.04x <tspan fill="#52514e" font-size="11">(1.10 s / 1.06 s)</tspan></text>
 <text x="240" y="173.0" font-size="12" text-anchor="end" fill="#0b0b0b">Cold find + stat over them</text>
-<text x="240" y="186.0" font-size="10" text-anchor="end" fill="#52514e">NVMe/TCP loopback</text>
+<text x="240" y="186.0" font-size="10" text-anchor="end" fill="#52514e">pre-release walstore</text>
 <path d="M250.0,168.0 H420.5 Q424.5,168.0 424.5,172.0 V178.0 Q424.5,182.0 420.5,182.0 H250.0 Z" fill="#2a78d6"><title>Cold find + stat over them: 0.97 x local (0.32 s against 0.33 s)</title></path>
 <text x="620.0" y="179.0" font-size="12" fill="#0b0b0b">0.97x <tspan fill="#52514e" font-size="11">(0.32 s / 0.33 s)</tspan></text>
 <text x="240" y="207.0" font-size="12" text-anchor="end" fill="#0b0b0b">2000 x create + write + fsync</text>
-<text x="240" y="220.0" font-size="10" text-anchor="end" fill="#52514e">NVMe/TCP loopback</text>
+<text x="240" y="220.0" font-size="10" text-anchor="end" fill="#52514e">walstore-chunk (released path)</text>
 <path d="M250.0,202.0 H519.1 Q523.1,202.0 523.1,206.0 V212.0 Q523.1,216.0 519.1,216.0 H250.0 Z" fill="#2a78d6"><title>2000 x create + write + fsync: 1.52 x local (9.27 s against 6.11 s)</title></path>
 <text x="620.0" y="213.0" font-size="12" fill="#0b0b0b">1.52x <tspan fill="#52514e" font-size="11">(9.27 s / 6.11 s)</tspan></text>
 <text x="240" y="241.0" font-size="12" text-anchor="end" fill="#0b0b0b">Guest fsync median (fio 4 KiB)</text>
-<text x="240" y="254.0" font-size="10" text-anchor="end" fill="#52514e">NVMe/TCP loopback</text>
+<text x="240" y="254.0" font-size="10" text-anchor="end" fill="#52514e">walstore-chunk (released path)</text>
 <path d="M250.0,236.0 H481.8 Q485.8,236.0 485.8,240.0 V246.0 Q485.8,250.0 481.8,250.0 H250.0 Z" fill="#2a78d6"><title>Guest fsync median (fio 4 KiB): 1.31 x local (3.59 ms against 2.74 ms)</title></path>
 <text x="620.0" y="247.0" font-size="12" fill="#0b0b0b">1.31x <tspan fill="#52514e" font-size="11">(3.59 ms / 2.74 ms)</tspan></text>
 </svg>

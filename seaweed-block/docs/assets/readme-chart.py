@@ -74,7 +74,7 @@ def svg(theme):
         f'<text x="16" y="24" font-size="15" font-weight="600" fill="{t["ink"]}">'
         'Time on Seaweed Block relative to a local disk (local disk = 1.0)</text>',
         f'<text x="16" y="42" font-size="12" fill="{t["ink2"]}">'
-        'Lab runs, median of 3, not SLOs. Lower is faster.</text>',
+        'Lab runs over NVMe/TCP loopback, median of 3, not SLOs. Lower is faster.</text>',
     ]
     for v in TICKS:
         parts.append(f'<line x1="{x(v):.1f}" y1="{TOP - 6}" x2="{x(v):.1f}" y2="{TOP + ROW_H * len(data)}" '

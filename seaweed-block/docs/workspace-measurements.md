@@ -12,17 +12,21 @@ microVMs (4 vCPU, 4 GiB, guest kernel 6.1). The snapshot, fork and cut numbers
 come from a host-side proxy, described with their table. Each number is the
 median of 3 runs. They are measurements, not SLOs.
 
-**Workspace workloads, Seaweed Block disk vs a local file-backed disk** (one
-bare-metal host; NVMe/TCP loopback; seconds):
+**Workspace workloads, Seaweed Block disk vs a local file-backed disk** (run
+`swbd0a-r5`, 2026-11-15; a pre-release build, commit `f7a6305`, with
+`--durable-impl walstore`, the local engine that the released `walstore-chunk`
+path builds on; one bare-metal host; NVMe/TCP loopback; seconds). The first two
+columns time the operation itself; the last two add the guest `syncfs` that
+followed it, recorded separately:
 
-| Workload | Seaweed Block | Local disk |
-|---|---|---|
-| `npm ci` (617 packages, offline) | 2.14 | 2.14 |
-| `git clone` (Go 1.23 repository, local) | 7.10 | 6.99 |
-| Untar 5,000 files | 0.31 | 0.31 |
-| Untar a 100,000-file tree | 1.10 | 1.06 |
-| `find` + `stat` over 100,000 files (cold) | 0.32 | 0.33 |
-| 2,000 × create + write + `fsync` | 14.33 | 6.09 |
+| Workload | Seaweed Block | Local disk | Seaweed Block with `syncfs` | Local disk with `syncfs` |
+|---|---|---|---|---|
+| `npm ci` (617 packages, offline) | 2.14 | 2.14 | 2.90 | 2.36 |
+| `git clone` (Go 1.23 repository, local) | 7.10 | 6.99 | 8.01 | 7.23 |
+| Untar 5,000 files | 0.31 | 0.31 | 1.07 | 0.49 |
+| Untar a 100,000-file tree | 1.10 | 1.06 | 1.32 | 1.17 |
+| `find` + `stat` over 100,000 files (cold) | 0.32 | 0.33 | | |
+| 2,000 × create + write + `fsync` | 14.33 | 6.09 | 14.34 | 6.09 |
 
 - Metadata-heavy agent workloads run at local-disk speed, because the guest
   kernel absorbs metadata and the block device only sees batched writes.
@@ -34,21 +38,22 @@ bare-metal host; NVMe/TCP loopback; seconds):
 - The same comparison on an Azure `D16s_v5` nested-virtualization host gives
   the same picture.
 
-**The same workloads against one FUSE implementation on the same host** (same
-run, `swbd0a-r5`, 2026-11-15; one FUSE file system implementation, run on the same
-bare-metal host; a single implementation, not FUSE file systems in general;
-seconds, median of 3):
+**The same workloads against an early FUSE prototype on the same host** (same
+run, `swbd0a-r5`; the comparator is a host-side FUSE prototype built on the
+SeaweedFS filer, not a released product and not FUSE file systems in general;
+seconds, median of 3; its times change by less than 0.01 s with `syncfs`):
 
-| Workload | Seaweed Block | FUSE file system | FUSE / Seaweed Block |
-|---|---|---|---|
-| `npm ci` (617 packages, offline) | 2.14 | 11.81 | 5.5× |
-| `git clone` (Go 1.23 repository, local) | 7.10 | 37.09 | 5.2× |
-| Untar 5,000 files | 0.31 | 19.28 | 62× |
-| Untar a 100,000-file tree | 1.10 | 47.54 | 43× |
-| 2,000 × create + write + `fsync` | 14.33 | 14.32 | 1.0× |
+| Workload | Seaweed Block | FUSE prototype | Factor | Seaweed Block with `syncfs` | Factor with `syncfs` |
+|---|---|---|---|---|---|
+| `npm ci` (617 packages, offline) | 2.14 | 11.81 | 5.5× | 2.90 | 4.1× |
+| `git clone` (Go 1.23 repository, local) | 7.10 | 37.09 | 5.2× | 8.01 | 4.6× |
+| Untar 5,000 files | 0.31 | 19.28 | 62× | 1.07 | 18× |
+| Untar a 100,000-file tree | 1.10 | 47.54 | 43× | 1.32 | 36× |
+| 2,000 × create + write + `fsync` | 14.33 | 14.32 | 1.0× | 14.34 | 1.0× |
 
-- Metadata-heavy work was 5 to 62 times faster on the block disk; `fsync`-bound
-  work took the same time on both.
+- Metadata-heavy work was 4 to 36 times faster on the block disk with the final
+  flush included (5 to 62 times for the operation alone); `fsync`-bound work
+  took the same time on both.
 - The cold `find` + `stat` row has no FUSE equivalent in this run (the FUSE
   runs measured a first and a second pass instead), so it is left out.
 
@@ -107,15 +112,19 @@ In the same proxy, a cut that writes 64 dirty chunks (256 MiB) took a median
   workspace's digest before and after GC.
 
 **Fault injection on the release candidate** (v1.0.0-rc.3, 2026-11-28; five
-runs on one lab host; each run injected a process kill during a snapshot, a
-kill during a write, and a pause of the object store during a snapshot):
+runs on one lab host, single-replica volumes, the same holder and object store;
+each run injected a process kill during a snapshot, a kill during a write, and a
+pause of the object store during a snapshot; process faults only, not a
+power-loss test):
 
 - The durability checker judged 253 writes across the five runs: acknowledged
   writes lost = 0, and writes of unknown outcome landing after a
   later durable write = 0.
-- The same night failed other checks of operation outcomes (snapshot, move and
-  restore results, including one restore whose outcome stayed unresolved).
-  They are not data loss and are not counted here.
+- Four of the five runs failed other checks: checks of operation outcomes
+  (snapshot, move and restore results), including a restore target that could
+  not be read and a restore whose outcome stayed unresolved. These are separate
+  from the write-loss check above and were not found to be write loss; for the
+  unresolved restore, the absence of loss was not established.
 
 The lifecycle run above predates v1.0.0. In v1.0.0 the chunk path
 (`walstore-chunk`) is the supported single-replica configuration; see the
