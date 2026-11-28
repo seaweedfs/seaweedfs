@@ -286,11 +286,21 @@ func TestMountMetaFollowCancelIsAStop(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	stopped := make(chan error, 1)
+	joined := make(chan struct{})
 	var retries atomic.Int32
 	go func() {
+		defer close(joined)
 		stopped <- meta_cache.SubscribeMetaEvents(ctx, wfs.metaCache, wfs.signature, wfs, nil, "/", 0, false,
 			func(int64, error) { retries.Add(1) })
 	}()
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case <-joined:
+			wfs.metaCache.Shutdown()
+		case <-time.After(10 * time.Second):
+		}
+	})
 
 	select {
 	case <-filer.subscribed:
