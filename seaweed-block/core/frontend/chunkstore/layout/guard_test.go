@@ -128,8 +128,8 @@ func owners(m map[string]bool) []string {
 //   - Release of a dependent: RunReleaseDependent is used only by
 //     DeleteVolume (its own HEAD is deleting) and OperatorReleaseDependent,
 //     which reads the target's HEAD before it releases.
-//   - Pool: a name starting with Delete or Remove is used only in
-//     RemoveUnreachable, whose only removal is DeleteMarked, each right
+//   - Objects: a name starting with Delete or Remove is used only in
+//     Cleaner.removePlanned, whose only removal is DeleteMarked, each right
 //     after a gate on its Mark's error, and in DeleteVolume, whose steps run
 //     in the delete's order: no holder, HEAD deleting, the dependents
 //     released, the objects deleted (conditional on the volume id), HEAD
@@ -227,7 +227,7 @@ func guardFindings(code map[string]map[string]bool, decl, tests map[string]bool)
 }
 
 // removerOrderFindings checks the removal rule (7') in the sources: in
-// RemoveUnreachable the only removal call is DeleteMarked (a delete
+// Cleaner.removePlanned the only removal call is DeleteMarked (a delete
 // conditional on the remover's own mark), and each is IMMEDIATELY
 // preceded, in the same block, by a mark gate: an if statement whose init
 // calls Mark and whose body leaves on its error (return or continue). An
@@ -321,17 +321,17 @@ func removerOrderFindings(t *testing.T, srcs map[string]string) []string {
 					deletes++
 					for _, name := range names {
 						if name != "DeleteMarked" {
-							bad = append(bad, "RemoveUnreachable calls "+name+": its only removal is DeleteMarked, conditional on its own mark")
+							bad = append(bad, "Cleaner.removePlanned calls "+name+": its only removal is DeleteMarked, conditional on its own mark")
 						}
 					}
 					if i == 0 || !markGate(blk.List[i-1]) {
-						bad = append(bad, "RemoveUnreachable removes without a mark gate immediately before it (an if on Mark's error that leaves)")
+						bad = append(bad, "Cleaner.removePlanned removes without a mark gate immediately before it (an if on Mark's error that leaves)")
 					}
 				}
 				return true
 			})
 			if deletes == 0 {
-				bad = append(bad, "RemoveUnreachable is declared and has no delete: the scan is broken")
+				bad = append(bad, "Cleaner.removePlanned is declared and has no delete: the scan is broken")
 			}
 		}
 	}
