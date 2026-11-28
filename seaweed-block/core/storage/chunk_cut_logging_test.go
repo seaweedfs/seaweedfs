@@ -14,7 +14,7 @@ import (
 	"github.com/seaweedfs/seaweed-block/internal/logging"
 )
 
-func TestCutPhaseTimingIsDebugOnlyAndKeepsTheMeasuredHeadTime(t *testing.T) {
+func TestCutPhaseTimingAtDefaultInfoKeepsTheMeasuredHeadTime(t *testing.T) {
 	old, flags := log.Writer(), log.Flags()
 	t.Cleanup(func() { _ = logging.Configure("info"); log.SetOutput(old); log.SetFlags(flags) })
 	var out bytes.Buffer
@@ -23,14 +23,23 @@ func TestCutPhaseTimingIsDebugOnlyAndKeepsTheMeasuredHeadTime(t *testing.T) {
 	layer.cfg.VolumeID = "cut-log-volume"
 	layer.remote = &fixedSpanRemote{fakeChunkRemote: remote, delay: 20 * time.Millisecond}
 	writes.write(t, s, 1, 0x32)
+	out.Reset() // The fixture itself publishes an initial empty image.
 	if err := logging.Configure("info"); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := layer.Cut(ctTimeout(t)); err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(out.String(), "cut phases") {
-		t.Fatalf("timing at INFO: %s", out.String())
+	first := out.String()
+	if strings.Count(first, "cut phases") != 1 || !strings.Contains(first, "level=INFO") || cutLogMilliseconds(t, first, "head_write_ms") < 20 {
+		t.Fatalf("default INFO omitted the measured cut: %s", first)
+	}
+	out.Reset()
+	if r, err := layer.Cut(ctTimeout(t)); err != nil || !r.Noop {
+		t.Fatalf("no-op control: %+v %v", r, err)
+	}
+	if strings.Count(out.String(), "cut phases") != 1 || !strings.Contains(out.String(), "level=INFO") || !strings.Contains(out.String(), "noop=true") {
+		t.Fatalf("default INFO omitted a no-op attempt: %s", out.String())
 	}
 	out.Reset()
 	writes.write(t, s, 2, 0x41)
@@ -42,7 +51,7 @@ func TestCutPhaseTimingIsDebugOnlyAndKeepsTheMeasuredHeadTime(t *testing.T) {
 		t.Fatal(err)
 	}
 	line := out.String()
-	for _, field := range []string{"level=DEBUG", "cut phases", `volume="cut-log-volume"`, `err=""`, "candidates_ms=", "compare_prepare_ms=", "upload_ms=", "commit_ms=", "head_write_ms=", "settle_ms=", "total_ms="} {
+	for _, field := range []string{"level=INFO", "cut phases", `volume="cut-log-volume"`, `err=""`, "candidates_ms=", "compare_prepare_ms=", "upload_ms=", "commit_ms=", "head_write_ms=", "settle_ms=", "total_ms="} {
 		if !strings.Contains(line, field) {
 			t.Fatalf("missing %s: %q", field, line)
 		}
@@ -88,12 +97,12 @@ func TestCutTimingFailedPhaseCanHaveIncompleteSpans(t *testing.T) {
 	writes.write(t, s, 1, 0x31)
 	var out bytes.Buffer
 	log.SetOutput(&out)
-	_ = logging.Configure("debug")
+	_ = logging.Configure("info")
 	if _, err := layer.Cut(ctTimeout(t)); !errors.Is(err, fault) {
 		t.Fatalf("error=%v", err)
 	}
 	line := out.String()
-	if !strings.Contains(line, "begin unavailable") || !strings.Contains(line, "phase_scope=publication") || cutLogMilliseconds(t, line, "total_ms") < 20 || cutLogMilliseconds(t, line, "compare_prepare_ms") != 0 {
+	if !strings.Contains(line, "level=INFO") || !strings.Contains(line, "begin unavailable") || !strings.Contains(line, "phase_scope=publication") || cutLogMilliseconds(t, line, "total_ms") < 20 || cutLogMilliseconds(t, line, "compare_prepare_ms") != 0 {
 		t.Fatalf("failed Begin duration was misrepresented: %s", line)
 	}
 }
@@ -113,13 +122,13 @@ func TestCutTimingPendingRecoveryIsOnlyInTheAttemptTotal(t *testing.T) {
 	before := remote.stats().cas
 	var out bytes.Buffer
 	log.SetOutput(&out)
-	_ = logging.Configure("debug")
+	_ = logging.Configure("info")
 	r, err := layer.Cut(ctTimeout(t))
 	if err != nil || !r.Noop || remote.stats().cas != before+1 {
 		t.Fatalf("pending replay/no-op: %+v %v", r, err)
 	}
 	line := out.String()
-	if !strings.Contains(line, "phase_scope=publication") || cutLogMilliseconds(t, line, "head_write_ms") != 0 || cutLogMilliseconds(t, line, "total_ms") < 20 {
+	if !strings.Contains(line, "level=INFO") || !strings.Contains(line, "phase_scope=publication") || cutLogMilliseconds(t, line, "head_write_ms") != 0 || cutLogMilliseconds(t, line, "total_ms") < 20 {
 		t.Fatalf("recovery HEAD exchange was not distinguished: %s", line)
 	}
 	assertEveryHeadIsPrefixImage(t, remote, writes)
