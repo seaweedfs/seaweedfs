@@ -307,7 +307,8 @@ func TestMiniInterruptStopsEveryChild(t *testing.T) {
 	done := make(chan int, 1)
 	go func() { code, _ := mini(ctx, c, out, io.Discard); done <- code }()
 	waitOutput(t, out, "sw-block mini: running")
-	for _, want := range []string{"+ " + filepath.Join(c.Bin, "blockmaster") + " ", "+ " + filepath.Join(c.Bin, "blockvolume") + " ", "sudo nvme connect -t tcp -a 127.0.0.1 -s " + strconv.Itoa(c.Ports.NVMe) + " -n nqn.test:v1", "no chunk store: snapshots unavailable"} {
+	for _, want := range []string{"+ " + filepath.Join(c.Bin, "blockmaster") + " ", "+ " + filepath.Join(c.Bin, "blockvolume") + " ", "sudo nvme connect -t tcp -a 127.0.0.1 -s " + strconv.Itoa(c.Ports.NVMe) + " -n nqn.test:v1", "sudo nvme disconnect -n nqn.test:v1",
+		"sw-block mini: no chunk store: snapshots unavailable", "trial setup: one host, loopback, no authentication"} {
 		if !strings.Contains(out.String(), want) {
 			t.Fatalf("output lacks %q:\n%s", want, out.String())
 		}
@@ -320,6 +321,14 @@ func TestMiniInterruptStopsEveryChild(t *testing.T) {
 		}
 	case <-time.After(30 * time.Second):
 		t.Fatal("mini did not stop")
+	}
+	for _, want := range []string{"if v1 is connected: unmount it, then sudo nvme disconnect -n nqn.test:v1", "The data stays in " + c.Dir, "--reuse starts it again"} {
+		if !strings.Contains(out.String(), want) {
+			t.Fatalf("at stop, output lacks %q:\n%s", want, out.String())
+		}
+	}
+	if strings.Contains(out.String(), "cluster.check") || strings.Contains(out.String(), "sw-block shell") {
+		t.Fatal("mini prints a check or a shell this binary does not have")
 	}
 	stops := stoppedRE.FindAllStringSubmatch(out.String(), -1)
 	if len(stops) != 2 || stops[0][1] != "blockvolume" || stops[1][1] != "blockmaster" {
@@ -363,4 +372,32 @@ func processAlive(pid int) bool {
 		return false
 	}
 	return p.Signal(syscall.Signal(0)) == nil
+}
+
+// Every sw-block command mini prints is one this binary parses: run against
+// ports where nothing listens, it may fail to connect, never on its flags.
+// A control with an unknown flag shows the check sees a flag error.
+func TestMiniPrintedCommandsParse(t *testing.T) {
+	c := miniConfig{Dir: t.TempDir(), NQN: "n", SizeBytes: 1 << 20, Ports: freePorts(t)}
+	cmds := miniCommands(c, true)
+	if len(cmds) == 0 {
+		t.Fatal("no commands")
+	}
+	flagError := func(args []string) (bool, string) {
+		var errb bytes.Buffer
+		run(args, io.Discard, &errb)
+		e := errb.String()
+		return strings.Contains(e, "flag provided but not defined") || strings.Contains(e, "usage:"), e
+	}
+	for _, args := range cmds {
+		if bad, e := flagError(args); bad {
+			t.Errorf("sw-block %s: refused its own flags: %s", strings.Join(args, " "), e)
+		}
+	}
+	if bad, _ := flagError(append(append([]string{}, cmds[0]...), "--no-such-flag")); !bad {
+		t.Fatal("control: an unknown flag was not reported as a flag error")
+	}
+	if miniCommands(c, false) != nil {
+		t.Fatal("without weed mini prints sw-block commands that need a chunk store")
+	}
 }

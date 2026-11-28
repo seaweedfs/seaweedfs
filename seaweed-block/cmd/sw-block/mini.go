@@ -409,33 +409,67 @@ func mini(ctx context.Context, cfg miniConfig, stdout, stderr io.Writer) (int, e
 	for {
 		for _, c := range r.children {
 			if c.exited() {
+				miniBeforeStop(stdout, cfg)
 				r.stop()
+				miniAfterStop(stdout, cfg)
 				return fail(fmt.Errorf("%s exited: %v; stopped the others", c.name, c.err))
 			}
 		}
 		select {
 		case <-ctx.Done():
 			fmt.Fprintln(stdout, "sw-block mini: interrupted: stopping")
+			miniBeforeStop(stdout, cfg)
 			r.stop()
+			miniAfterStop(stdout, cfg)
 			return 0, nil
 		case <-time.After(500 * time.Millisecond):
 		}
 	}
 }
 
+// miniCommands are the sw-block commands mini prints for the user to run
+// next (without the leading "sw-block"): only commands this binary has.
+func miniCommands(c miniConfig, chunk bool) [][]string {
+	if !chunk {
+		return nil
+	}
+	m, f := loopback(c.Ports.Master), loopback(c.Ports.WeedFG)
+	return [][]string{
+		{"ops", "workspace", "show", "--master", m, "--volume", miniVolume},
+		{"ops", "chunk", "snapshots", "--master", m, "--volume", miniVolume, "--chunk-filer", f},
+		{"ops", "chunk", "snapshot", "--volume", miniVolume, "--name", "first", "--status-addr", loopback(c.Ports.Status)},
+	}
+}
+
+func miniDisconnect(c miniConfig) string {
+	return "sudo nvme disconnect -n " + c.NQN
+}
+
 // miniNextSteps prints what to run next; mini runs none of it.
 func miniNextSteps(w io.Writer, c miniConfig, chunk bool) {
-	m := loopback(c.Ports.Master)
-	fmt.Fprintf(w, "\nsw-block mini: running (%s). Ctrl-C stops everything it started. Logs: %s/*.log\n", map[bool]string{true: "walstore-chunk on weed mini", false: "walstore, no snapshots"}[chunk], c.Dir)
+	mode := map[bool]string{true: "walstore-chunk on weed mini", false: "walstore, no snapshots"}[chunk]
+	fmt.Fprintf(w, "\nsw-block mini: running (%s). Ctrl-C stops everything it started. Logs: %s/*.log\n", mode, c.Dir)
+	fmt.Fprintln(w, "sw-block mini: trial setup: one host, loopback, no authentication.")
 	fmt.Fprintf(w, "\nAttach v1 (mini does not do this for you):\n  sudo nvme connect -t tcp -a 127.0.0.1 -s %d -n %s --ctrl-loss-tmo=180 --reconnect-delay=2\n", c.Ports.NVMe, c.NQN)
+	fmt.Fprintf(w, "Before stopping mini: unmount anything on v1, then\n  %s\n(else a mounted filesystem sits on a stopped target while the kernel retries for 3 minutes)\n", miniDisconnect(c))
 	fmt.Fprintf(w, "\nStatus:\n  curl -s 'http://%s/status?volume=%s'\n", loopback(c.Ports.Status), miniVolume)
 	if !chunk {
-		fmt.Fprintln(w, "\ncluster.check: no chunk store: snapshots unavailable")
+		fmt.Fprintln(w, "\nsw-block mini: no chunk store: snapshots unavailable (run with weed for snapshots and restore)")
 		return
 	}
-	f := loopback(c.Ports.WeedFG)
-	fmt.Fprintf(w, "\nCheck the cluster:\n  sw-block shell -master %s -filer %s\n  > cluster.check\n", m, f)
-	fmt.Fprintf(w, "  (until the shell lands, the same checks: sw-block ops workspace show --master %s --volume %s\n   and sw-block ops chunk snapshots --master %s --volume %s --chunk-filer %s)\n", m, miniVolume, m, miniVolume, f)
-	fmt.Fprintf(w, "\nSnapshot:\n  sw-block ops chunk snapshot --volume %s --name first --status-addr %s\n", miniVolume, loopback(c.Ports.Status))
+	cmds := miniCommands(c, chunk)
+	fmt.Fprintf(w, "\nCheck the volume:\n  sw-block %s\n  sw-block %s\n", strings.Join(cmds[0], " "), strings.Join(cmds[1], " "))
+	fmt.Fprintf(w, "\nSnapshot:\n  sw-block %s\n", strings.Join(cmds[2], " "))
 	fmt.Fprintf(w, "\nSeaweedFS itself: weed shell -master=%s\n", loopback(c.Ports.WeedMaster))
+}
+
+// miniBeforeStop reminds the user, before the target goes away, to have
+// disconnected v1.
+func miniBeforeStop(w io.Writer, c miniConfig) {
+	fmt.Fprintf(w, "sw-block mini: if v1 is connected: unmount it, then %s\n", miniDisconnect(c))
+}
+
+// miniAfterStop says where the data is and how to resume it.
+func miniAfterStop(w io.Writer, c miniConfig) {
+	fmt.Fprintf(w, "sw-block mini: stopped. The data stays in %s; sw-block mini --dir %s --reuse starts it again.\n", c.Dir, c.Dir)
 }
