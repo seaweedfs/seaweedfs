@@ -13,7 +13,9 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
 	"github.com/seaweedfs/seaweedfs/weed/security"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/connectivity"
+	"google.golang.org/grpc/status"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
@@ -139,7 +141,7 @@ func (s3a *S3ApiServer) withFilerClientFailover(ctx context.Context, preferred p
 		// the next one has no time left to answer either. Recorded as a failure, a
 		// slow master upstream would flag every filer in the walk, and the three
 		// that open the circuit take unrelated object reads down with them.
-		if ctx.Err() != nil {
+		if callerContextEnded(ctx, err) {
 			glog.V(2).Infof("WithFilerClient: giving up on %s, the caller's context ended: %v", filer, err)
 			return err
 		}
@@ -174,6 +176,19 @@ func (s3a *S3ApiServer) withFilerClientFailover(ctx context.Context, preferred p
 // errFilerConnNotReady marks a candidate whose channel never became usable, so
 // the request was provably never sent and the walk may continue.
 var errFilerConnNotReady = errors.New("filer connection not ready")
+
+// callerContextEnded reports whether ctx, not the filer, ended the call. gRPC
+// can surface its own DeadlineExceeded a tick before ctx.Err() becomes visible.
+func callerContextEnded(ctx context.Context, err error) bool {
+	if ctx.Err() != nil {
+		return true
+	}
+	if !errors.Is(err, context.DeadlineExceeded) && status.Code(err) != codes.DeadlineExceeded {
+		return false
+	}
+	deadline, ok := ctx.Deadline()
+	return ok && !deadline.After(time.Now())
+}
 
 // filerConnReadyWait bounds how long a candidate gets to bring its channel up
 // before the walk tries the next filer.

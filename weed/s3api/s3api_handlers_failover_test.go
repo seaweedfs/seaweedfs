@@ -188,6 +188,39 @@ func TestFailoverDoesNotBlameFilersForTheCallersExpiredBudget(t *testing.T) {
 	}
 }
 
+// pastDeadlineCtx is the window after gRPC has reported the deadline but before
+// the context's own timer has run: the deadline is behind it, Err is still nil.
+type pastDeadlineCtx struct{ context.Context }
+
+func (pastDeadlineCtx) Deadline() (time.Time, bool) { return time.Now().Add(-time.Millisecond), true }
+
+func TestFailoverDoesNotBlameFilersForADeadlineReportedBeforeCtxErr(t *testing.T) {
+	firstAddr := startFakeFiler(t, &hangingCollectionFiler{})
+	secondAddr := startFakeFiler(t, &hangingCollectionFiler{})
+	s3a := newFailoverTestServer(t, firstAddr, secondAddr)
+	ctx := pastDeadlineCtx{context.Background()}
+
+	var fnCalls int
+	for attempt := 0; attempt < 5; attempt++ {
+		err := s3a.withFilerClient(ctx, false, func(filer_pb.SeaweedFilerClient) error {
+			fnCalls++
+			return status.Error(codes.DeadlineExceeded, "context deadline exceeded")
+		})
+		if status.Code(err) != codes.DeadlineExceeded {
+			t.Fatalf("attempt %d: want the caller's deadline surfaced, got %v", attempt, err)
+		}
+	}
+
+	for _, addr := range []pb.ServerAddress{firstAddr, secondAddr} {
+		if s3a.filerClient.ShouldSkipUnhealthyFiler(addr) {
+			t.Errorf("filer %s was flagged unhealthy for the caller's own deadline", addr)
+		}
+	}
+	if fnCalls != 5 {
+		t.Errorf("fn ran %d times over 5 attempts; the walk went on to another filer with no budget left", fnCalls)
+	}
+}
+
 // hangingAssignFiler answers AssignVolume only when the caller gives up,
 // standing in for a filer still waiting on the master for a volume.
 type hangingAssignFiler struct {
