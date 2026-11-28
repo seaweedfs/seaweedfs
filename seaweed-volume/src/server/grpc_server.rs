@@ -7579,8 +7579,8 @@ fn check_volume_file_extension(ext: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Mirrors Go's checkVolumeCollection: a client-supplied Collection that a
-/// handler folds into a path component ("<collection>_<vid>").
+/// Mirrors Go's checkVolumeCollection: the client-supplied Collection that
+/// CopyFile and ReceiveFile fold into a path component ("<collection>_<vid>").
 /// Collection names may hold '.' or '-', so this rejects only separators and
 /// bare parent references.
 fn check_volume_collection(collection: &str) -> Result<(), String> {
