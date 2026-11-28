@@ -1,0 +1,41 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="304" viewBox="0 0 760 304" role="img" aria-labelledby="t d" font-family="-apple-system,Segoe UI,Helvetica,Arial,sans-serif">
+<title id="t">Workload time on Seaweed Block relative to a local disk</title>
+<desc id="d">npm ci (617 packages; offline): 1.00 times local (2.14 s against 2.14 s); git clone (Go 1.23; local): 1.02 times local (7.10 s against 6.99 s); Untar 100,000 files: 1.04 times local (1.10 s against 1.06 s); Cold find + stat over them: 0.97 times local (0.32 s against 0.33 s); 2000 x create + write + fsync: 1.39 times local (8.48 s against 6.11 s); Guest fsync median (fio 4 KiB): 1.18 times local (3.23 ms against 2.74 ms)</desc>
+<rect width="760" height="304" fill="#1a1a19"/>
+<text x="16" y="24" font-size="15" font-weight="600" fill="#f0efec">Time on Seaweed Block relative to a local disk (local disk = 1.0)</text>
+<text x="16" y="42" font-size="12" fill="#c3c2b7">Lab runs, median of 3, not SLOs. Lower is faster.</text>
+<line x1="250.0" y1="50" x2="250.0" y2="260" stroke="#383835" stroke-width="1"/>
+<text x="250.0" y="278" font-size="11" text-anchor="middle" fill="#c3c2b7">0.0</text>
+<line x1="370.0" y1="50" x2="370.0" y2="260" stroke="#383835" stroke-width="1"/>
+<text x="370.0" y="278" font-size="11" text-anchor="middle" fill="#c3c2b7">0.5</text>
+<line x1="490.0" y1="50" x2="490.0" y2="260" stroke="#383835" stroke-width="1"/>
+<text x="490.0" y="278" font-size="11" text-anchor="middle" fill="#c3c2b7">1.0</text>
+<line x1="610.0" y1="50" x2="610.0" y2="260" stroke="#383835" stroke-width="1"/>
+<text x="610.0" y="278" font-size="11" text-anchor="middle" fill="#c3c2b7">1.5</text>
+<line x1="490.0" y1="50" x2="490.0" y2="260" stroke="#c3c2b7" stroke-width="1.5" stroke-dasharray="4 3"/>
+<text x="490.0" y="294" font-size="11" text-anchor="middle" fill="#c3c2b7">local disk</text>
+<text x="240" y="71.0" font-size="12" text-anchor="end" fill="#f0efec">npm ci (617 packages; offline)</text>
+<text x="240" y="84.0" font-size="10" text-anchor="end" fill="#c3c2b7">NVMe/TCP loopback</text>
+<path d="M250.0,66.0 H486.0 Q490.0,66.0 490.0,70.0 V76.0 Q490.0,80.0 486.0,80.0 H250.0 Z" fill="#3987e5"><title>npm ci (617 packages; offline): 1.00 x local (2.14 s against 2.14 s)</title></path>
+<text x="620.0" y="77.0" font-size="12" fill="#f0efec">1.00x <tspan fill="#c3c2b7" font-size="11">(2.14 s / 2.14 s)</tspan></text>
+<text x="240" y="105.0" font-size="12" text-anchor="end" fill="#f0efec">git clone (Go 1.23; local)</text>
+<text x="240" y="118.0" font-size="10" text-anchor="end" fill="#c3c2b7">NVMe/TCP loopback</text>
+<path d="M250.0,100.0 H489.8 Q493.8,100.0 493.8,104.0 V110.0 Q493.8,114.0 489.8,114.0 H250.0 Z" fill="#3987e5"><title>git clone (Go 1.23; local): 1.02 x local (7.10 s against 6.99 s)</title></path>
+<text x="620.0" y="111.0" font-size="12" fill="#f0efec">1.02x <tspan fill="#c3c2b7" font-size="11">(7.10 s / 6.99 s)</tspan></text>
+<text x="240" y="139.0" font-size="12" text-anchor="end" fill="#f0efec">Untar 100,000 files</text>
+<text x="240" y="152.0" font-size="10" text-anchor="end" fill="#c3c2b7">NVMe/TCP loopback</text>
+<path d="M250.0,134.0 H495.1 Q499.1,134.0 499.1,138.0 V144.0 Q499.1,148.0 495.1,148.0 H250.0 Z" fill="#3987e5"><title>Untar 100,000 files: 1.04 x local (1.10 s against 1.06 s)</title></path>
+<text x="620.0" y="145.0" font-size="12" fill="#f0efec">1.04x <tspan fill="#c3c2b7" font-size="11">(1.10 s / 1.06 s)</tspan></text>
+<text x="240" y="173.0" font-size="12" text-anchor="end" fill="#f0efec">Cold find + stat over them</text>
+<text x="240" y="186.0" font-size="10" text-anchor="end" fill="#c3c2b7">NVMe/TCP loopback</text>
+<path d="M250.0,168.0 H478.7 Q482.7,168.0 482.7,172.0 V178.0 Q482.7,182.0 478.7,182.0 H250.0 Z" fill="#3987e5"><title>Cold find + stat over them: 0.97 x local (0.32 s against 0.33 s)</title></path>
+<text x="620.0" y="179.0" font-size="12" fill="#f0efec">0.97x <tspan fill="#c3c2b7" font-size="11">(0.32 s / 0.33 s)</tspan></text>
+<text x="240" y="207.0" font-size="12" text-anchor="end" fill="#f0efec">2000 x create + write + fsync</text>
+<text x="240" y="220.0" font-size="10" text-anchor="end" fill="#c3c2b7">ublk</text>
+<path d="M250.0,202.0 H579.1 Q583.1,202.0 583.1,206.0 V212.0 Q583.1,216.0 579.1,216.0 H250.0 Z" fill="#3987e5"><title>2000 x create + write + fsync: 1.39 x local (8.48 s against 6.11 s)</title></path>
+<text x="620.0" y="213.0" font-size="12" fill="#f0efec">1.39x <tspan fill="#c3c2b7" font-size="11">(8.48 s / 6.11 s)</tspan></text>
+<text x="240" y="241.0" font-size="12" text-anchor="end" fill="#f0efec">Guest fsync median (fio 4 KiB)</text>
+<text x="240" y="254.0" font-size="10" text-anchor="end" fill="#c3c2b7">ublk</text>
+<path d="M250.0,236.0 H528.9 Q532.9,236.0 532.9,240.0 V246.0 Q532.9,250.0 528.9,250.0 H250.0 Z" fill="#3987e5"><title>Guest fsync median (fio 4 KiB): 1.18 x local (3.23 ms against 2.74 ms)</title></path>
+<text x="620.0" y="247.0" font-size="12" fill="#f0efec">1.18x <tspan fill="#c3c2b7" font-size="11">(3.23 ms / 2.74 ms)</tspan></text>
+</svg>

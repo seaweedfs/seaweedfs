@@ -34,6 +34,23 @@ bare-metal host; NVMe/TCP loopback; seconds):
 - The same comparison on an Azure `D16s_v5` nested-virtualization host gives
   the same picture.
 
+**The same workloads against a FUSE file system on the same host** (same run,
+`swbd0a-r5`, 2026-11-15; the FUSE file system ran on the same bare-metal host;
+seconds, median of 3):
+
+| Workload | Seaweed Block | FUSE file system | FUSE / Seaweed Block |
+|---|---|---|---|
+| `npm ci` (617 packages, offline) | 2.14 | 11.81 | 5.5× |
+| `git clone` (Go 1.23 repository, local) | 7.10 | 37.09 | 5.2× |
+| Untar 5,000 files | 0.31 | 19.28 | 62× |
+| Untar a 100,000-file tree | 1.10 | 47.54 | 43× |
+| 2,000 × create + write + `fsync` | 14.33 | 14.32 | 1.0× |
+
+- Metadata-heavy work was 5 to 62 times faster on the block disk; `fsync`-bound
+  work took the same time on both.
+- The cold `find` + `stat` row has no FUSE equivalent in this run (the FUSE
+  runs measured a first and a second pass instead), so it is left out.
+
 **`fsync` after the group-commit fix** ([#173](https://github.com/seaweedfs/seaweed-block/pull/173);
 one bare-metal lab host; Firecracker guest; fio 4 KiB random write, one request
 at a time, `fsync` after every write, 60 s; median of 3 boots per setup):
@@ -88,6 +105,18 @@ In the same proxy, a cut that writes 64 dirty chunks (256 MiB) took a median
 - Everything still referenced read back byte-identical, including the moved
   workspace's digest before and after GC.
 
-These results cover the chunk path (`walstore-chunk`), which is a proof of
-concept: not yet a default, a release claim or a production path. The
+**Fault injection on the release candidate** (v1.0.0-rc.3, 2026-11-28; five
+runs on one lab host; each run injected a process kill during a snapshot, a
+kill during a write, and a pause of the object store during a snapshot):
+
+- The durability checker judged 253 writes across the five runs: acknowledged
+  writes lost = 0, and writes of unknown outcome landing after a
+  later durable write = 0.
+- The same night failed other checks of operation outcomes (snapshot, move and
+  restore results, including one restore whose outcome stayed unresolved).
+  They are not data loss and are not counted here.
+
+The lifecycle run above predates v1.0.0. In v1.0.0 the chunk path
+(`walstore-chunk`) is the supported single-replica configuration; see the
+[v1.0.0 release note](releases/v1.0.0.md). The
 [agent workspace design](design/agent-workspace-design.md) describes how it works.
