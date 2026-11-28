@@ -410,6 +410,24 @@ group while volumes run.
   unprivileged unit, and load `ublk_drv` at boot
   (`echo ublk_drv | sudo tee /etc/modules-load.d/ublk.conf`).
 
+## Quick start: sw-block mini
+
+One command starts a single-host setup on loopback, the way `weed mini` does for SeaweedFS:
+
+```bash
+sw-block mini --dir ./swb-mini          # blockmaster and blockvolume next to sw-block; weed from PATH or --weed
+```
+
+- **With a `weed` binary** (`--weed PATH`, or on PATH), mini starts `weed mini` and runs volume `v1` as `walstore-chunk`, with the chunk control endpoint on. This is the supported configuration: snapshots and restore work at once.
+- **Without `weed`,** it runs `walstore` and says so in its first lines: no snapshots, not the supported configuration.
+- **Visibility:** it prints every command before it runs it, and each process logs to `<dir>/<name>.log`.
+- **It does not connect the volume.** It never runs `sudo` or `nvme connect`; it prints the connect command, the status URL and the next commands (snapshot, checks).
+- **Stopping:** Ctrl-C stops everything it started, the last started first. So does any of its processes exiting.
+- **Refusals:** it refuses a `--dir` that already exists, unless you pass `--reuse` to start again on it, and refuses a port that is already in use.
+- **Size:** `--size` sets v1's size (default `256MiB`). Volumes above the release maximum are refused by blockmaster as usual.
+
+mini uses the commands of the sections below; the steps there remain the way to run each piece yourself.
+
 ## First volume (read-only check)
 
 Start one local volume, attach it over NVMe/TCP on loopback, and look at the

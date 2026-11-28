@@ -1,0 +1,425 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"os/exec"
+	"os/signal"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/seaweedfs/seaweed-block/core/ops"
+)
+
+// sw-block mini starts the single-host configuration in one command, after
+// SeaweedFS's `weed mini`: weed (when found), blockmaster and one
+// blockvolume, with the standalone page's flags. It prints every command it
+// runs, never runs sudo or nvme connect (it prints the connect command), and
+// stops every child when interrupted or when one of them exits.
+
+const miniUsage = `usage: sw-block mini [--dir ./swb-mini] [--reuse] [--weed PATH] [--bin DIR] [--size 256MiB] [--nqn NQN]
+
+Starts weed mini (when a weed binary is found: --weed, else PATH), blockmaster
+and one blockvolume (v1) on loopback, and prints every command it runs. With
+weed the volume is walstore-chunk with the chunk control endpoint, so
+snapshots and restore work at once; without weed it is walstore (no
+snapshots). Ctrl-C stops everything it started.`
+
+// miniPorts are the loopback ports mini uses: the standalone page's, and
+// weed mini's defaults. Tests move them.
+type miniPorts struct {
+	Master                        int // blockmaster
+	Data, Ctrl, Status            int // blockvolume
+	NVMe                          int
+	WeedMaster, WeedFiler, WeedFG int // weed mini: master HTTP, filer HTTP, filer gRPC
+}
+
+var defaultMiniPorts = miniPorts{Master: 9180, Data: 9201, Ctrl: 9202, Status: 9203, NVMe: 4420, WeedMaster: 9333, WeedFiler: 8888, WeedFG: 18888}
+
+// miniStartWait bounds each child's readiness, and miniResolveWait the
+// layout id lookup; miniStopWait bounds a child's exit after SIGTERM.
+var (
+	miniStartWait   = 30 * time.Second
+	miniResolveWait = 60 * time.Second
+	miniStopWait    = 10 * time.Second
+)
+
+type miniConfig struct {
+	Dir, Bin, Weed, NQN string
+	Reuse               bool
+	SizeBytes           uint64
+	Ports               miniPorts
+}
+
+const (
+	miniVolume    = "v1"
+	miniServer    = "s1"
+	miniReplica   = "r1"
+	miniBlockSize = 4096
+	miniChunkPath = "/swblock/chunks"
+)
+
+func loopback(port int) string { return net.JoinHostPort("127.0.0.1", strconv.Itoa(port)) }
+
+// miniWeedArgs is weed mini on loopback, its data under the run's dir.
+func miniWeedArgs(c miniConfig) []string {
+	return []string{"mini", "-dir=" + filepath.Join(c.Dir, "weed"), "-ip=127.0.0.1",
+		"-master.port=" + strconv.Itoa(c.Ports.WeedMaster), "-filer.port=" + strconv.Itoa(c.Ports.WeedFiler)}
+}
+
+// miniMasterArgs is blockmaster as the standalone page runs it: with a chunk
+// store (chunk), the lifecycle store, the cluster spec and the workspace RPC
+// the walstore-chunk volume needs; without, the page's walstore topology.
+func miniMasterArgs(c miniConfig, chunk bool) []string {
+	if !chunk {
+		return []string{"--authority-store", filepath.Join(c.Dir, "master"), "--listen", loopback(c.Ports.Master),
+			"--topology", filepath.Join(c.Dir, "topology.yaml"), "--expected-slots-per-volume", "1"}
+	}
+	return []string{"--authority-store", filepath.Join(c.Dir, "master", "authority"), "--lifecycle-store", filepath.Join(c.Dir, "master", "lifecycle"),
+		"--cluster-spec", filepath.Join(c.Dir, "cluster-spec.yaml"), "--expected-slots-per-volume", "1", "--listen", loopback(c.Ports.Master),
+		"--workspace-rpc", "--chunk-filer", loopback(c.Ports.WeedFG), "--chunk-path", miniChunkPath}
+}
+
+// miniVolumeArgs is blockvolume as swb_start runs it, plus, with a chunk
+// store, the walstore-chunk settings and the volume's layout id.
+func miniVolumeArgs(c miniConfig, chunk bool, layoutID string) []string {
+	args := []string{"--master", loopback(c.Ports.Master), "--server-id", miniServer, "--volume-id", miniVolume, "--replica-id", miniReplica,
+		"--data-addr", loopback(c.Ports.Data), "--ctrl-addr", loopback(c.Ports.Ctrl), "--status-addr", loopback(c.Ports.Status),
+		"--durable-root", filepath.Join(c.Dir, "vol")}
+	blocks := strconv.FormatUint(c.SizeBytes/miniBlockSize, 10)
+	if !chunk {
+		args = append(args, "--durable-impl", "walstore", "--durable-blocks", blocks)
+	} else {
+		args = append(args, "--durable-impl", "walstore-chunk", "--durable-blocks", blocks, "--durable-blocksize", strconv.Itoa(miniBlockSize),
+			"--chunk-filer", loopback(c.Ports.WeedFG), "--chunk-path", miniChunkPath, "--chunk-control-endpoint", "--workspace-lease", "--layout-id", layoutID)
+	}
+	return append(args, "--nvme-listen", loopback(c.Ports.NVMe), "--nvme-subsysnqn", c.NQN)
+}
+
+// miniTopology and miniClusterSpec place v1 on s1/r1.
+func miniTopology() string {
+	return fmt.Sprintf("volumes:\n  - volume_id: %s\n    slots:\n      - replica_id: %s\n        server_id: %s\n", miniVolume, miniReplica, miniServer)
+}
+
+func miniClusterSpec(c miniConfig) string {
+	return fmt.Sprintf("nodes:\n  - server_id: %s\n    data_addr: %s\n    ctrl_addr: %s\nvolumes:\n  - id: %s\n    size_bytes: %d\n    replication_factor: 1\n    placements:\n      - server_id: %s\n        replica_id: %s\n",
+		miniServer, loopback(c.Ports.Data), loopback(c.Ports.Ctrl), miniVolume, c.SizeBytes, miniServer, miniReplica)
+}
+
+// miniBanner is the fallback's first lines.
+func miniBanner() string {
+	return `sw-block mini: no SeaweedFS "weed" binary found (--weed, or PATH).
+sw-block mini: starting walstore: NO snapshots, NO restore. This is NOT the supported configuration.
+sw-block mini: get weed from https://github.com/seaweedfs/seaweedfs/releases and pass --weed PATH.
+`
+}
+
+func parseSize(s string) (uint64, error) {
+	units := []struct {
+		suffix string
+		mult   uint64
+	}{{"GiB", 1 << 30}, {"MiB", 1 << 20}, {"KiB", 1 << 10}, {"G", 1 << 30}, {"M", 1 << 20}, {"K", 1 << 10}, {"", 1}}
+	for _, u := range units {
+		if strings.HasSuffix(s, u.suffix) {
+			n, err := strconv.ParseUint(strings.TrimSuffix(s, u.suffix), 10, 64)
+			if err != nil || n == 0 {
+				return 0, fmt.Errorf("invalid --size %q", s)
+			}
+			b := n * u.mult
+			if b%miniBlockSize != 0 {
+				return 0, fmt.Errorf("--size %q is not a multiple of %d bytes", s, miniBlockSize)
+			}
+			return b, nil
+		}
+	}
+	return 0, fmt.Errorf("invalid --size %q", s)
+}
+
+// miniChild is one started process.
+type miniChild struct {
+	name string
+	cmd  *exec.Cmd
+	done chan struct{}
+	err  error
+}
+
+func (c *miniChild) exited() bool {
+	select {
+	case <-c.done:
+		return true
+	default:
+		return false
+	}
+}
+
+type miniRun struct {
+	cfg      miniConfig
+	out, log io.Writer
+	children []*miniChild
+}
+
+// start prints the command, then starts it with its output in <dir>/<name>.log.
+func (r *miniRun) start(name, bin string, args []string) (*miniChild, error) {
+	fmt.Fprintf(r.out, "+ %s %s\n", bin, strings.Join(args, " "))
+	lf, err := os.Create(filepath.Join(r.cfg.Dir, name+".log"))
+	if err != nil {
+		return nil, err
+	}
+	cmd := exec.Command(bin, args...)
+	cmd.Stdout, cmd.Stderr, cmd.Stdin = lf, lf, nil
+	if err := cmd.Start(); err != nil {
+		lf.Close()
+		return nil, fmt.Errorf("start %s: %w", name, err)
+	}
+	c := &miniChild{name: name, cmd: cmd, done: make(chan struct{})}
+	go func() {
+		c.err = cmd.Wait()
+		lf.Close()
+		close(c.done)
+	}()
+	r.children = append(r.children, c)
+	return c, nil
+}
+
+// ready waits until every port listens, while c is alive, bounded.
+func (r *miniRun) ready(ctx context.Context, c *miniChild, ports ...int) error {
+	deadline := time.Now().Add(miniStartWait)
+	for {
+		if c.exited() {
+			return fmt.Errorf("%s exited during startup: %v (see %s.log)", c.name, c.err, c.name)
+		}
+		up := true
+		for _, p := range ports {
+			conn, err := net.DialTimeout("tcp", loopback(p), 200*time.Millisecond)
+			if err != nil {
+				up = false
+				break
+			}
+			conn.Close()
+		}
+		if up {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("%s not ready within %s (ports %v; see %s.log)", c.name, miniStartWait, ports, c.name)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(250 * time.Millisecond):
+		}
+	}
+}
+
+// stop ends every child still running, the last started first: SIGTERM,
+// a bounded wait, then SIGKILL. It is safe to call again.
+func (r *miniRun) stop() {
+	for i := len(r.children) - 1; i >= 0; i-- {
+		c := r.children[i]
+		if c.exited() {
+			continue
+		}
+		fmt.Fprintf(r.out, "sw-block mini: stopping %s (pid %d)\n", c.name, c.cmd.Process.Pid)
+		if err := c.cmd.Process.Signal(syscall.SIGTERM); err != nil {
+			_ = c.cmd.Process.Kill()
+		}
+		select {
+		case <-c.done:
+		case <-time.After(miniStopWait):
+			fmt.Fprintf(r.out, "sw-block mini: %s did not exit within %s: killing it\n", c.name, miniStopWait)
+			_ = c.cmd.Process.Kill()
+			<-c.done
+		}
+	}
+}
+
+// tail prints the last lines of each child's log.
+func (r *miniRun) tail(n int) {
+	for _, c := range r.children {
+		b, err := os.ReadFile(filepath.Join(r.cfg.Dir, c.name+".log"))
+		if err != nil {
+			continue
+		}
+		lines := strings.Split(strings.TrimRight(string(b), "\n"), "\n")
+		if len(lines) > n {
+			lines = lines[len(lines)-n:]
+		}
+		fmt.Fprintf(r.log, "--- %s.log (last %d lines)\n%s\n", c.name, len(lines), strings.Join(lines, "\n"))
+	}
+}
+
+func runMini(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("sw-block mini", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	fs.Usage = func() { fmt.Fprintln(stderr, miniUsage) }
+	cfg := miniConfig{Ports: defaultMiniPorts}
+	var size string
+	fs.StringVar(&cfg.Dir, "dir", "./swb-mini", "data directory (refused if it exists, unless --reuse)")
+	fs.BoolVar(&cfg.Reuse, "reuse", false, "start again on an existing --dir")
+	fs.StringVar(&cfg.Weed, "weed", "", "SeaweedFS weed binary (default: weed on PATH)")
+	fs.StringVar(&cfg.Bin, "bin", "", "directory holding blockmaster and blockvolume (default: sw-block's own)")
+	fs.StringVar(&size, "size", "256MiB", "size of volume v1")
+	fs.StringVar(&cfg.NQN, "nqn", "nqn.2026-05.io.seaweedfs:v1", "NVMe subsystem NQN of v1")
+	if err := fs.Parse(args); err != nil || fs.NArg() != 0 {
+		if err == nil {
+			fs.Usage()
+		}
+		return ops.VolumeStatusExitInvalid
+	}
+	var err error
+	if cfg.SizeBytes, err = parseSize(size); err != nil {
+		fmt.Fprintf(stderr, "sw-block mini: %v\n", err)
+		return ops.VolumeStatusExitInvalid
+	}
+	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer cancel()
+	code, err := mini(ctx, cfg, stdout, stderr)
+	if err != nil {
+		fmt.Fprintf(stderr, "sw-block mini: %v\n", err)
+	}
+	return code
+}
+
+// mini runs the configuration until ctx ends or a child exits.
+func mini(ctx context.Context, cfg miniConfig, stdout, stderr io.Writer) (int, error) {
+	if cfg.Bin == "" {
+		exe, err := os.Executable()
+		if err != nil {
+			return 1, fmt.Errorf("locate sw-block: %w (pass --bin)", err)
+		}
+		cfg.Bin = filepath.Dir(exe)
+	}
+	master, volume := filepath.Join(cfg.Bin, "blockmaster"), filepath.Join(cfg.Bin, "blockvolume")
+	for _, b := range []string{master, volume} {
+		if st, err := os.Stat(b); err != nil || st.IsDir() {
+			return ops.VolumeStatusExitInvalid, fmt.Errorf("%s not found (pass --bin DIR)", b)
+		}
+	}
+	weed := cfg.Weed
+	if weed == "" {
+		weed, _ = exec.LookPath("weed")
+	} else if st, err := os.Stat(weed); err != nil || st.IsDir() {
+		return ops.VolumeStatusExitInvalid, fmt.Errorf("--weed %s not found", weed)
+	}
+	chunk := weed != ""
+	if !chunk {
+		fmt.Fprint(stdout, miniBanner())
+	}
+	if _, err := os.Stat(cfg.Dir); err == nil && !cfg.Reuse {
+		return ops.VolumeStatusExitInvalid, fmt.Errorf("%s exists: refusing to start over it (pass --reuse to start again on it, or another --dir)", cfg.Dir)
+	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return 1, err
+	}
+	ports := []int{cfg.Ports.Master, cfg.Ports.Data, cfg.Ports.Ctrl, cfg.Ports.Status, cfg.Ports.NVMe}
+	if chunk {
+		ports = append(ports, cfg.Ports.WeedMaster, cfg.Ports.WeedFiler, cfg.Ports.WeedFG)
+	}
+	for _, p := range ports {
+		l, err := net.Listen("tcp", loopback(p))
+		if err != nil {
+			return ops.VolumeStatusExitInvalid, fmt.Errorf("port %d is in use: %v", p, err)
+		}
+		l.Close()
+	}
+	for _, d := range []string{cfg.Dir, filepath.Join(cfg.Dir, "master"), filepath.Join(cfg.Dir, "vol")} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			return 1, err
+		}
+	}
+	r := &miniRun{cfg: cfg, out: stdout, log: stderr}
+	defer r.stop()
+	fail := func(err error) (int, error) {
+		r.tail(20)
+		return 1, err
+	}
+	if chunk {
+		if err := os.MkdirAll(filepath.Join(cfg.Dir, "weed"), 0o755); err != nil {
+			return 1, err
+		}
+		c, err := r.start("weed", weed, miniWeedArgs(cfg))
+		if err != nil {
+			return fail(err)
+		}
+		if err := r.ready(ctx, c, cfg.Ports.WeedMaster, cfg.Ports.WeedFiler, cfg.Ports.WeedFG); err != nil {
+			return fail(err)
+		}
+		if err := os.WriteFile(filepath.Join(cfg.Dir, "cluster-spec.yaml"), []byte(miniClusterSpec(cfg)), 0o644); err != nil {
+			return fail(err)
+		}
+	} else if err := os.WriteFile(filepath.Join(cfg.Dir, "topology.yaml"), []byte(miniTopology()), 0o644); err != nil {
+		return fail(err)
+	}
+	mc, err := r.start("blockmaster", master, miniMasterArgs(cfg, chunk))
+	if err != nil {
+		return fail(err)
+	}
+	if err := r.ready(ctx, mc, cfg.Ports.Master); err != nil {
+		return fail(err)
+	}
+	layoutID := ""
+	if chunk {
+		fmt.Fprintf(stdout, "+ sw-block ops volume resolve --master %s %s\n", loopback(cfg.Ports.Master), miniVolume)
+		deadline := time.Now().Add(miniResolveWait)
+		for {
+			rctx, rcancel := context.WithTimeout(ctx, 5*time.Second)
+			id, err := resolveVolumeID(rctx, loopback(cfg.Ports.Master), miniVolume)
+			rcancel()
+			if err == nil {
+				layoutID = id.String()
+				break
+			}
+			if ctx.Err() != nil || time.Now().After(deadline) || mc.exited() {
+				return fail(fmt.Errorf("resolve %s's layout id: %v", miniVolume, err))
+			}
+			time.Sleep(time.Second)
+		}
+	}
+	vc, err := r.start("blockvolume", volume, miniVolumeArgs(cfg, chunk, layoutID))
+	if err != nil {
+		return fail(err)
+	}
+	if err := r.ready(ctx, vc, cfg.Ports.Status, cfg.Ports.NVMe); err != nil {
+		return fail(err)
+	}
+	miniNextSteps(stdout, cfg, chunk)
+	for {
+		for _, c := range r.children {
+			if c.exited() {
+				r.stop()
+				return fail(fmt.Errorf("%s exited: %v; stopped the others", c.name, c.err))
+			}
+		}
+		select {
+		case <-ctx.Done():
+			fmt.Fprintln(stdout, "sw-block mini: interrupted: stopping")
+			r.stop()
+			return 0, nil
+		case <-time.After(500 * time.Millisecond):
+		}
+	}
+}
+
+// miniNextSteps prints what to run next; mini runs none of it.
+func miniNextSteps(w io.Writer, c miniConfig, chunk bool) {
+	m := loopback(c.Ports.Master)
+	fmt.Fprintf(w, "\nsw-block mini: running (%s). Ctrl-C stops everything it started. Logs: %s/*.log\n", map[bool]string{true: "walstore-chunk on weed mini", false: "walstore, no snapshots"}[chunk], c.Dir)
+	fmt.Fprintf(w, "\nAttach v1 (mini does not do this for you):\n  sudo nvme connect -t tcp -a 127.0.0.1 -s %d -n %s --ctrl-loss-tmo=180 --reconnect-delay=2\n", c.Ports.NVMe, c.NQN)
+	fmt.Fprintf(w, "\nStatus:\n  curl -s 'http://%s/status?volume=%s'\n", loopback(c.Ports.Status), miniVolume)
+	if !chunk {
+		fmt.Fprintln(w, "\ncluster.check: no chunk store: snapshots unavailable")
+		return
+	}
+	f := loopback(c.Ports.WeedFG)
+	fmt.Fprintf(w, "\nCheck the cluster:\n  sw-block shell -master %s -filer %s\n  > cluster.check\n", m, f)
+	fmt.Fprintf(w, "  (until the shell lands, the same checks: sw-block ops workspace show --master %s --volume %s\n   and sw-block ops chunk snapshots --master %s --volume %s --chunk-filer %s)\n", m, miniVolume, m, miniVolume, f)
+	fmt.Fprintf(w, "\nSnapshot:\n  sw-block ops chunk snapshot --volume %s --name first --status-addr %s\n", miniVolume, loopback(c.Ports.Status))
+	fmt.Fprintf(w, "\nSeaweedFS itself: weed shell -master=%s\n", loopback(c.Ports.WeedMaster))
+}
