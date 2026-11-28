@@ -506,7 +506,7 @@ func (v *ReplicationVolume) UpdateReplicaSet(generation uint64, targets []Replic
 			v.sessionIDs[id] = ids
 		}
 		executor.UseSessionIDs(ids)
-		peer, err := NewReplicaPeer(t, executor)
+		peer, err := newReplicaPeer(t, executor, v.peerQueueDepth)
 		if err != nil {
 			v.mu.Unlock()
 			executor.Stop()
@@ -536,7 +536,7 @@ func (v *ReplicationVolume) UpdateReplicaSet(generation uint64, targets []Replic
 		}
 		v.peers[id] = peer
 		v.executors[id] = executor
-		v.peerQueues[id] = newPeerWorkQueue(peer, v.peerQueueDepth)
+		v.peerQueues[id] = peer.queue
 		// Notify peer-lifecycle hook AFTER the peer is installed in
 		// the map so the host's registry can construct the per-peer
 		// adapter and prime it with the peer's identity.
@@ -669,6 +669,9 @@ func (v *ReplicationVolume) replaceTerminalPeerQueueLocked(id string, old *peerW
 	}
 	old.closeAndWait()
 	replacement := newPeerWorkQueue(peer, v.peerQueueDepth)
+	peer.mu.Lock()
+	peer.queue = replacement
+	peer.mu.Unlock()
 	v.peerQueues[id] = replacement
 	return replacement
 }

@@ -5,7 +5,49 @@ import (
 	"errors"
 	"sync"
 	"testing"
+	"time"
+
+	"github.com/seaweedfs/seaweed-block/core/transport"
 )
+
+func TestSaturatedPeerQueueStillOwnsTheHealingExchange(t *testing.T) {
+	started, release := make(chan struct{}), make(chan struct{})
+	q := newPeerWorkQueueWithOps("r2", 1, peerWorkQueueOps{
+		ship: func(context.Context, LocalWrite) (bool, error) {
+			close(started)
+			<-release
+			return false, nil
+		},
+	})
+	defer q.closeAndWait()
+	results := make(chan peerWorkResult, 2)
+	if _, err := q.enqueueWrite(LocalWrite{LSN: 1}, results); err != nil {
+		t.Fatal(err)
+	}
+	<-started
+	if _, err := q.enqueueWrite(LocalWrite{LSN: 2}, results); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := q.enqueueWrite(LocalWrite{LSN: 3}, results); !errors.Is(err, ErrPeerQueueSaturated) {
+		t.Fatalf("saturation: %v", err)
+	}
+	close(release)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	ack, err := q.exchange(ctx, func(context.Context) (transport.BarrierAck, error) {
+		return transport.BarrierAck{AchievedLSN: 7}, nil
+	})
+	if err != nil || ack.AchievedLSN != 7 {
+		t.Fatalf("healing exchange: ack=%+v err=%v", ack, err)
+	}
+	<-results
+	if r := <-results; !errors.Is(r.err, ErrPeerQueueSaturated) {
+		t.Fatalf("pending steady work escaped terminal gate: %v", r.err)
+	}
+	if _, err := q.enqueueWrite(LocalWrite{LSN: 4}, results); !errors.Is(err, ErrPeerQueueSaturated) {
+		t.Fatalf("healing exchange reopened steady admission: %v", err)
+	}
+}
 
 func TestPeerWorkQueue_PreservesWriteBarrierOrder(t *testing.T) {
 	var (

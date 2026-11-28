@@ -149,6 +149,7 @@ type ReplicaPeer struct {
 	mu     sync.Mutex
 	state  ReplicaState
 	closed bool
+	queue  *peerWorkQueue
 	// storeID is the store the peer's last successful barrier reported,
 	// cleared whenever the peer leaves Healthy: a store is attested only
 	// by a barrier it answered while counting toward write ACKs.
@@ -206,6 +207,10 @@ type ReplicaPeerStatus struct {
 // is responsible for executor lifecycle. Peer does not close the
 // executor.
 func NewReplicaPeer(target ReplicaTarget, executor *transport.BlockExecutor) (*ReplicaPeer, error) {
+	return newReplicaPeer(target, executor, defaultPeerWorkQueueDepth)
+}
+
+func newReplicaPeer(target ReplicaTarget, executor *transport.BlockExecutor, depth int) (*ReplicaPeer, error) {
 	if executor == nil {
 		return nil, fmt.Errorf("replication: NewReplicaPeer: executor is nil")
 	}
@@ -224,7 +229,7 @@ func NewReplicaPeer(target ReplicaTarget, executor *transport.BlockExecutor) (*R
 	if err := executor.RegisterLiveShipSession(lineage); err != nil {
 		return nil, fmt.Errorf("replication: NewReplicaPeer: register session: %w", err)
 	}
-	return &ReplicaPeer{
+	p := &ReplicaPeer{
 		target:      target,
 		executor:    executor,
 		sessionID:   sessionID,
@@ -232,7 +237,9 @@ func NewReplicaPeer(target ReplicaTarget, executor *transport.BlockExecutor) (*R
 		state:       ReplicaHealthy,
 		cooldownCfg: DefaultPeerProbeCooldown(),
 		expected:    target.StoreID,
-	}, nil
+	}
+	p.queue = newPeerWorkQueue(p, depth)
+	return p, nil
 }
 
 // RefreshLiveShipSessionAfter rotates the peer's steady live-ship
@@ -580,6 +587,32 @@ func (p *ReplicaPeer) Status() ReplicaPeerStatus {
 // Borrows: data slice — caller retains, ShipEntry does not mutate
 // and does not retain past return.
 func (p *ReplicaPeer) ShipEntry(ctx context.Context, lineage transport.RecoveryLineage, lba uint32, lsn uint64, data []byte) error {
+	_ = lineage // the peer owns its live lineage
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	// The caller may stop waiting on cancellation; the worker must then have
+	// its own immutable copy until the exchange completes.
+	data = append([]byte(nil), data...)
+	p.mu.Lock()
+	q, closed := p.queue, p.closed
+	p.mu.Unlock()
+	if closed {
+		return ErrPeerQueueClosed
+	}
+	result := make(chan peerWorkResult, 1)
+	if _, err := q.enqueueWrite(LocalWrite{LBA: lba, LSN: lsn, Data: data}, result); err != nil {
+		return err
+	}
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case r := <-result:
+		return r.err
+	}
+}
+
+func (p *ReplicaPeer) shipEntry(ctx context.Context, lineage transport.RecoveryLineage, lba uint32, lsn uint64, data []byte) error {
 	_ = lineage // peer-owned lineage; caller param is informational.
 	if err := ctx.Err(); err != nil {
 		return err
@@ -639,12 +672,30 @@ func (p *ReplicaPeer) ShipEntry(ctx context.Context, lineage transport.RecoveryL
 // Caller uses targetLSN at the coordinator layer (comparing against
 // ack.AchievedLSN) to decide per-mode durability arithmetic.
 //
-// Called by: peerWorkQueue for the production ordered barrier path, and by
-// DurabilityCoordinator.SyncLocalAndReplicas in synchronous contract tests.
+// Called by: reconciliation, promotion seeding and the durability coordinator.
+// All callers use the peer's one worker; the ordered durability queue invokes
+// barrier directly from that worker, never recursively queues itself.
 // Owns: the error → Invalidate translation (peer state mutation).
 // Borrows: ctx + targetLSN from caller; lineage is read from peer's
 // own registered state.
 func (p *ReplicaPeer) Barrier(ctx context.Context, targetLSN uint64) (transport.BarrierAck, error) {
+	return p.exchange(ctx, func(ctx context.Context) (transport.BarrierAck, error) {
+		return p.barrier(ctx, targetLSN)
+	})
+}
+
+func (p *ReplicaPeer) exchange(ctx context.Context, fn func(context.Context) (transport.BarrierAck, error)) (transport.BarrierAck, error) {
+	p.mu.Lock()
+	q := p.queue
+	closed := p.closed
+	p.mu.Unlock()
+	if closed {
+		return transport.BarrierAck{}, ErrPeerQueueClosed
+	}
+	return q.exchange(ctx, fn)
+}
+
+func (p *ReplicaPeer) barrier(ctx context.Context, targetLSN uint64) (transport.BarrierAck, error) {
 	if err := ctx.Err(); err != nil {
 		return transport.BarrierAck{}, err
 	}
@@ -723,6 +774,13 @@ func (p *ReplicaPeer) learningStore() bool {
 // Owns: error → Invalidate translation on failure.
 // Borrows: ctx + lineage from caller.
 func (p *ReplicaPeer) Fence(ctx context.Context, lineage transport.RecoveryLineage) error {
+	_, err := p.exchange(ctx, func(ctx context.Context) (transport.BarrierAck, error) {
+		return transport.BarrierAck{}, p.fence(ctx, lineage)
+	})
+	return err
+}
+
+func (p *ReplicaPeer) fence(ctx context.Context, lineage transport.RecoveryLineage) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -950,10 +1008,12 @@ func (p *ReplicaPeer) Close() error {
 		return nil
 	}
 	p.closed = true
+	queue := p.queue
 	sessionID := p.sessionID
 	replicaID := p.target.ReplicaID
 	p.state = ReplicaUnknown
 	p.mu.Unlock()
 	p.executor.InvalidateSession(replicaID, sessionID, "replica peer closed")
+	queue.closeAndWait()
 	return nil
 }

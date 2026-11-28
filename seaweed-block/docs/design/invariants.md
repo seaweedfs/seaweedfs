@@ -259,10 +259,18 @@ RF2 qualification limitation until ordered-live certification is wired (#297). S
 
 **Peer state, as the primary sees each replica** (type `ReplicaState` in `core/replication/peer.go`). A new peer starts `Healthy` (`NewReplicaPeer`).
 
+The peer queue owns steady-session exchanges, including reconciliation,
+promotion seed barriers and durability-coordinator barriers. Only its worker
+invokes the raw ship, barrier, store-learning and fence bodies. Saturation
+closes steady admission; reconciliation still uses that same worker so a
+successful heal can reopen admission. Closing the peer stops the worker.
+See `INV-REPL-SESSION-ONE-EXCHANGE-001` (`SessionOrder`).
+
 | From | To | Event and guard | Enforced in | Protects |
 |---|---|---|---|---|
 | `Healthy`, `Unknown` | `Degraded` or `CatchingUp` | ship, barrier or fence failure; or a probe that needs catch-up | `core/replication/peer.go` `ReplicaPeer.SetState`, `replicaStateTransitionAllowed` | `INV-REPL-PEER-TRANSITIONS-001` |
-| `Healthy` | `Degraded`, then `NeedsRebuild` | the promotion seed barrier, or a heal (engine healthy verdict, recovery session done), reconciles the peer by (last data epoch, end) against the epoch table and finds it diverged; a sync barrier counts only a `Healthy` peer | `core/replication/volume.go` `seedNewPeerLiveCursorsLocked`, `reconcilePeer`; `core/replication/peer.go` `HealIfInSync`; `core/replication/peer_work_queue.go` | `INV-REPL-DIVERGENT-TAIL-001`, `INV-REPL-EPOCH-TABLE-001` |
+| `Healthy` | `Degraded`, then `NeedsRebuild` | the promotion seed barrier, or a heal (engine healthy verdict, recovery session done), reconciles the peer by (last data epoch, end) against the epoch table and finds it diverged; a sync barrier counts only a `Healthy` peer | `core/replication/volume.go` `seedNewPeerLiveCursorsLocked`, `reconcilePeer`; `core/replication/peer.go` `HealIfInSync`; `core/replication/peer_work_queue.go` | `INV-REPL-SESSION-ONE-EXCHANGE-001` | At most one steady-session exchange is in flight per peer: the peer queue owns ship, barrier, store learning and fence; reconciliation and promotion seeding use it too. Saturation refuses steady work while healing stays on the same worker. | M3 peer session exchange ordering | `core/replication/peer.go`; `core/replication/peer_work_queue.go` | `TestPublishHealthyDoesNotRaceStoreAttestation` (`core/host/volume/peer_reconcile_attestation_test.go`); `TestPeerSessionExchangesHaveOnlyQueuedOwners`, `TestPeerSessionOwnerScanFindsABypass` (`core/replication/session_queue_guard_test.go`); `TestSaturatedPeerQueueStillOwnsTheHealingExchange` (`core/replication/peer_work_queue_test.go`) | `SessionOrder` one exchange in flight per session | ACTIVE |
+| `INV-REPL-DIVERGENT-TAIL-001`, `INV-REPL-EPOCH-TABLE-001` |
 | `Degraded` | `CatchingUp` or `NeedsRebuild` | the engine decides catch-up when the gap is in the primary WAL, rebuild when it is not | `core/engine/apply.go` `decide` | `INV-REPL-CATCHUP-REBUILD-001`, `INV-REPL-RECOVERY-SESSION-UNIQUE-001` |
 | `CatchingUp` | `Healthy`, `Degraded` or `NeedsRebuild` | done-acknowledgement; failure; WAL recycled or retries exhausted | `core/replication/peer.go` `ReplicaPeer.SetState` | `INV-REPL-PEER-TRANSITIONS-001` |
 | any but `NeedsRebuild` | `Healthy` | recovered | `core/replication/peer.go` `replicaStateTransitionAllowed` | `INV-REPL-PEER-TRANSITIONS-001` |
