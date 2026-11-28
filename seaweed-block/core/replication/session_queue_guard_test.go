@@ -61,11 +61,11 @@ func sessionExchangeSites(name string, source []byte) ([]string, error) {
 	}
 	var rows []string
 	for _, decl := range f.Decls {
-		fn, ok := decl.(*ast.FuncDecl)
-		if !ok {
-			continue
+		owner := "<package>"
+		if fn, ok := decl.(*ast.FuncDecl); ok {
+			owner = fn.Name.Name
 		}
-		ast.Inspect(fn, func(n ast.Node) bool {
+		ast.Inspect(decl, func(n ast.Node) bool {
 			sel, ok := n.(*ast.SelectorExpr)
 			if !ok {
 				return true
@@ -82,12 +82,24 @@ func sessionExchangeSites(name string, source []byte) ([]string, error) {
 				tracked = true
 			}
 			if tracked {
-				rows = append(rows, filepath.Base(name)+":"+fn.Name.Name+":"+sel.Sel.Name)
+				rows = append(rows, filepath.Base(name)+":"+owner+":"+sel.Sel.Name)
 			}
 			return true
 		})
 	}
 	return rows, nil
+}
+
+func TestPeerSessionOwnerScanFindsAPackageMethodAlias(t *testing.T) {
+	rows, err := sessionExchangeSites("alias.go", []byte(`package replication
+var rawBarrier = (*ReplicaPeer).barrier
+func bypass(p *ReplicaPeer) { rawBarrier(p, ctx, 0) }`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(rows, []string{"alias.go:<package>:barrier"}) {
+		t.Fatalf("missed package method alias: %v", rows)
+	}
 }
 
 func TestPeerSessionOwnerScanFindsABypass(t *testing.T) {

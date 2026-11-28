@@ -573,7 +573,16 @@ func (e *BlockExecutor) Barrier(replicaID string, lineage RecoveryLineage, front
 	// close it so the next barrier on this session re-dials (a caller that
 	// does not invalidate the session, such as the store learner, would
 	// otherwise reuse the dead socket forever).
-	if err := sendBarrierReq(conn, lineage, recoveryConnTimeout); err != nil {
+	// FeedLiveWrite installs this session connection as the shipper's
+	// emitConn. Its timer can write outside the peer worker, so the request
+	// uses the existing frame writer shared with emit/recovery. The peer
+	// queue remains the owner of the request/response exchange.
+	e.WalShipperFor(replicaID)
+	writeMu := e.WalShipperWriteMu(replicaID)
+	writeMu.Lock()
+	sendErr := sendBarrierReq(conn, lineage, recoveryConnTimeout)
+	writeMu.Unlock()
+	if err := sendErr; err != nil {
 		e.detachConn(session, conn)
 		_ = conn.Close()
 		return BarrierAck{}, fmt.Errorf("transport: barrier: send replica=%s: %w", replicaID, err)
