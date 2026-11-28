@@ -153,6 +153,10 @@ func goldenAuthorityFiles(t *testing.T, root string) map[string][]byte {
 // goldenAuthorityAtV100 is each fixture file's git blob hash as written on
 // the v1.0.0 tag checkout.
 var goldenAuthorityAtV100 = map[string]string{
+	"workspace/wa.v3auth.json": "954efb2d8afda475ac856c4dc907d7b58cb719eb",
+	"workspace/wl.v3auth.json": "79dc6696143165fef5b749b9ba81757ba50056b1",
+	"workspace/wm.lostrange.json": "a4f9f6a612eba987297def1f40eea5b92214575d",
+	"workspace/wm.v3auth.json": "c9adcceb41095cf4e5d06f12a442ec4f5fbbc725",
 	"v1.lostrange.json": "cb4200c2742a7c784d4eb2d1beed61a212053608",
 	"v1.v3auth.json": "88642d0ed99d19635e1ff3d2bd2082ecc319643e",
 	"v2.v3auth.json": "fb7a6a3cd8d2c81c955fc130566f6ae93c677c91",

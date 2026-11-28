@@ -4,6 +4,15 @@ Generated once by `TestWriteGoldenV100Authority` (`golden_v100_test.go`), run wi
 
 They are the durable authority lines (`*.v3auth.json`) and the forced-move lost ranges (`*.lostrange.json`).
 
+`workspace/` holds three workspace lines, written through the publisher at a fixed clock with a stored clock-skew margin:
+- `wl`: a live lease;
+- `wa`: revoked, with its ACK, not moved;
+- `wm`: moved clean and then forced, which leaves two move records (stored as `OldHolder`/`NewHolder`) and a lost range.
+
+`TestAuthorityDecisionsOverTheV100WorkspaceLines` reloads them and checks the decisions: the recorded holder's renewal is granted, the clean move is issued on the recorded ACK, and both move ids are issued.
+
+Not pinned here: primary evidence, which only replicated volumes write. Replication is not supported in v1.0.x.
+
 A master upgraded first reads these files. The checks:
 - the store writes the same files for the same inputs;
 - the store reads the files back as the same records;
