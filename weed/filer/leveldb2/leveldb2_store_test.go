@@ -2,12 +2,15 @@ package leveldb
 
 import (
 	"context"
+	"fmt"
 	"math"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
@@ -222,5 +225,91 @@ func TestUnavailableDatabaseFailsListAndDelete(t *testing.T) {
 	}
 	if err := store.DeleteFolderChildren(ctx, "/dir"); err == nil {
 		t.Fatal("delete children on a closed database succeeded")
+	}
+}
+
+// benchChunks is a file's chunk list, long enough that decoding the row a write
+// replaces is real work — which is what reading that path twice pays twice.
+func benchChunks(n int) []*filer_pb.FileChunk {
+	chunks := make([]*filer_pb.FileChunk, 0, n)
+	for i := 0; i < n; i++ {
+		chunks = append(chunks, &filer_pb.FileChunk{
+			FileId:       fmt.Sprintf("3,%08d", i),
+			Offset:       int64(i) * 4096,
+			Size:         4096,
+			ModifiedTsNs: 1700000000000000000 + int64(i),
+		})
+	}
+	return chunks
+}
+
+func benchLeveldb2Filer(b *testing.B) *filer.Filer {
+	b.Helper()
+	store := &LevelDB2Store{}
+	if err := store.initialize(b.TempDir(), 2); err != nil {
+		b.Fatalf("open store: %v", err)
+	}
+	// Filer.Shutdown would also stop the workers NewFiler starts, and is the
+	// right cleanup for a test. Here it waits out shutdownMetadataLogFlushBudget
+	// for the metadata-log windows these writes queue (measured at ~30s per
+	// invocation, two benchmarks per run), which a benchmark cannot pay. The
+	// store is closed either way, and the workers live only as long as the
+	// benchmark process.
+	b.Cleanup(store.Shutdown)
+	testFiler := filer.NewFiler(pb.ServerDiscovery{}, nil, "", "", "", "", "", 255, nil)
+	testFiler.SetStore(store)
+	return testFiler
+}
+
+// BenchmarkCreateEntryOverwrite measures a create replacing a file: the path is
+// read to decide what the write replaces, and was read again by the store
+// wrapper to learn the hard link the name left behind (#5067).
+func BenchmarkCreateEntryOverwrite(b *testing.B) {
+	testFiler := benchLeveldb2Filer(b)
+	ctx := context.Background()
+	path := util.FullPath("/d/f")
+	chunks := benchChunks(20)
+
+	seed := &filer.Entry{
+		FullPath: path,
+		Attr:     filer.Attr{Mode: 0o644, Mtime: time.Unix(1700000000, 0), Crtime: time.Unix(1700000000, 0)},
+		Chunks:   chunks,
+	}
+	if err := testFiler.CreateEntry(ctx, seed, nil, false, false, nil, true, 255); err != nil {
+		b.Fatalf("seed: %v", err)
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		entry := &filer.Entry{
+			FullPath: path,
+			Attr:     filer.Attr{Mode: 0o644, Mtime: time.Unix(1700000001, 0), Crtime: time.Unix(1700000000, 0)},
+			Chunks:   chunks,
+		}
+		if err := testFiler.CreateEntry(ctx, entry, nil, false, false, nil, true, 255); err != nil {
+			b.Fatalf("create: %v", err)
+		}
+	}
+}
+
+// BenchmarkCreateEntryNewFile is the other branch of a create: the lookup found
+// the path empty, and the write takes that for its answer as well.
+func BenchmarkCreateEntryNewFile(b *testing.B) {
+	testFiler := benchLeveldb2Filer(b)
+	ctx := context.Background()
+	chunks := benchChunks(20)
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		entry := &filer.Entry{
+			FullPath: util.FullPath(fmt.Sprintf("/d/f%d", i)),
+			Attr:     filer.Attr{Mode: 0o644, Mtime: time.Unix(1700000001, 0), Crtime: time.Unix(1700000000, 0)},
+			Chunks:   chunks,
+		}
+		if err := testFiler.CreateEntry(ctx, entry, nil, false, false, nil, true, 255); err != nil {
+			b.Fatalf("create: %v", err)
+		}
 	}
 }

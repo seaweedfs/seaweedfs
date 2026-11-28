@@ -348,9 +348,12 @@ func TestCreateEntryConditionEnforced(t *testing.T) {
 	}
 }
 
-// CreateEntry reuses a provided existing entry instead of reading the store
-// again; passing nil makes it look the path up itself.
-func TestCreateEntryReusesProvidedExisting(t *testing.T) {
+// One create reads the path once, whether the caller brought the entry it
+// fetched or CreateEntry looked it up itself: existing saves the create's
+// lookup (#9645), and the write no longer reads the path a second time for the
+// hard link the name leaves behind (#5067). Either read coming back makes its
+// run count two.
+func TestCreateEntryReadsThePathOnce(t *testing.T) {
 	existing := &filer.Entry{
 		FullPath: "/test/obj",
 		Attr:     filer.Attr{Inode: 1, Mtime: time.Unix(1700000000, 0), Crtime: time.Unix(1700000000, 0)},
@@ -363,9 +366,6 @@ func TestCreateEntryReusesProvidedExisting(t *testing.T) {
 		}
 	}
 
-	// Provided existing vs nil: the only difference is CreateEntry's own lookup,
-	// so providing it must save exactly one path read (other store-layer reads
-	// during the overwrite are the same in both runs).
 	store := newRenameTestStore()
 	store.entries["/test/obj"] = existing.ShallowClone()
 	f := newRenameTestFiler(t, store)
@@ -382,8 +382,25 @@ func TestCreateEntryReusesProvidedExisting(t *testing.T) {
 	}
 	withNil := store2.findEntryCallCount("/test/obj")
 
-	if withNil != withExisting+1 {
-		t.Fatalf("providing existing should save one path lookup: existing=%d nil=%d", withExisting, withNil)
+	if withExisting != 1 || withNil != 1 {
+		t.Fatalf("one create should read the path once: existing=%d nil=%d", withExisting, withNil)
+	}
+
+	// And the create has to use what it was given, not just count one read: over
+	// an empty store only the update branch carries crtime from the entry passed
+	// in, so a create that ignored it would look the path up, find nothing, and
+	// insert a row with no crtime.
+	store3 := newRenameTestStore()
+	f3 := newRenameTestFiler(t, store3)
+	if err := f3.CreateEntry(context.Background(), newEntry(), existing, false, false, nil, true, f3.MaxFilenameLength); err != nil {
+		t.Fatalf("create over an empty store: %v", err)
+	}
+	got, err := store3.FindEntry(context.Background(), "/test/obj")
+	if err != nil {
+		t.Fatalf("read back: %v", err)
+	}
+	if !got.Attr.Crtime.Equal(existing.Attr.Crtime) {
+		t.Fatalf("the create did not use the entry it was given: crtime %v, want %v", got.Attr.Crtime, existing.Attr.Crtime)
 	}
 }
 
