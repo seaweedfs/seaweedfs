@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/seaweedfs/seaweed-block/core/rpc/control"
+	"golang.org/x/sys/unix"
 	"google.golang.org/grpc"
 )
 
@@ -149,13 +150,17 @@ func TestLogCollectJournalsUseBoundsAndHeadSummaryIsReadOnly(t *testing.T) {
 func TestLogCollectJournalDeadlineAndLinkedFileAreUnavailable(t *testing.T) {
 	dir := t.TempDir()
 	file := filepath.Join(dir, "journalctl")
-	os.WriteFile(file, []byte("#!/bin/sh\nwhile :; do :; done\n"), 0700)
+	os.WriteFile(file, []byte("#!/bin/sh\nexec sleep 2\n"), 0700)
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	parent, release := context.WithCancel(context.Background())
+	defer release()
+	watchdog := time.AfterFunc(2*time.Second, release)
+	defer watchdog.Stop()
+	ctx, cancel := context.WithTimeout(parent, 30*time.Millisecond)
 	defer cancel()
 	started := time.Now()
 	_, err := bundleCommand(ctx, "journalctl", "--no-pager")
-	if err == nil || time.Since(started) > 2*time.Second {
+	if err == nil || time.Since(started) > time.Second {
 		t.Fatalf("journal was unbounded: %v", err)
 	}
 	// The command-level linked-file control must not follow a selected key link.
@@ -222,5 +227,55 @@ func TestLogCollectDefaultIncludesEveryTemplateInstanceWithoutAPlainHolder(t *te
 	raw, _ := os.ReadFile(filepath.Join(bundle, "unit-discovery.json"))
 	if !json.Valid(raw) {
 		t.Fatalf("missing unit discovery inventory: %s", raw)
+	}
+}
+
+// Model a pathname swapped after the collector's Lstat, before acquisition.
+func TestLogCollectChangedSourceCannotBlockAcquisition(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "daemon.log")
+	if err := os.WriteFile(path, []byte("old regular file"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.Lstat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := unix.Mkfifo(path, 0600); err != nil {
+		t.Fatal(err)
+	}
+	// This independent release also unblocks the old blocking-open mutant,
+	// so its failure is observed rather than hanging the package.
+	released := make(chan struct{})
+	watchdog := time.AfterFunc(time.Second, func() {
+		fd, err := unix.Open(path, unix.O_RDWR|unix.O_NONBLOCK, 0)
+		if err == nil {
+			unix.Close(fd)
+		}
+		close(released)
+	})
+	defer watchdog.Stop()
+	started := time.Now()
+	f, err := openBundleLog(path)
+	if err == nil {
+		info, statErr := f.Stat()
+		f.Close()
+		if statErr != nil {
+			t.Fatal(statErr)
+		}
+		if info.Mode().IsRegular() || os.SameFile(before, info) {
+			t.Fatal("substituted FIFO accepted as original regular file")
+		}
+	}
+	if time.Since(started) > 500*time.Millisecond {
+		t.Fatal("changed source needed watchdog to release acquisition")
+	}
+	select {
+	case <-released:
+		t.Fatal("acquisition reached watchdog")
+	default:
 	}
 }

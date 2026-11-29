@@ -173,13 +173,13 @@ func readBundleLog(path string, since, until time.Time) ([]byte, error) {
 	if !before.Mode().IsRegular() {
 		return nil, errors.New("log source must be a regular file, not a link or pipe")
 	}
-	f, err := os.Open(path)
+	f, err := openBundleLog(path)
 	if err != nil {
 		return nil, errors.New("cannot open log file")
 	}
 	defer f.Close()
 	after, err := f.Stat()
-	if err != nil || !os.SameFile(before, after) {
+	if err != nil || !after.Mode().IsRegular() || !os.SameFile(before, after) {
 		return nil, errors.New("log source changed during open")
 	}
 	if after.Size() > bundleSourceLimit {

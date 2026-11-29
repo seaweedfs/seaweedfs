@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -239,9 +240,16 @@ func TestLogCollectKeepsLocalLogsWhenTheMasterDoesNotAnswer(t *testing.T) {
 		t.Fatal(err)
 	}
 	done := make(chan struct{})
-	defer close(done)
+	var release sync.Once
+	releaseFixture := func() { release.Do(func() { close(done); _ = ln.Close() }) }
+	defer releaseFixture()
+	watchdog := time.AfterFunc(2*time.Second, releaseFixture)
+	defer watchdog.Stop()
 	defer ln.Close()
+	exited := make(chan struct{})
+	defer func() { releaseFixture(); <-exited }()
 	go func() {
+		defer close(exited)
 		c, err := ln.Accept()
 		if err != nil {
 			return
@@ -254,7 +262,11 @@ func TestLogCollectKeepsLocalLogsWhenTheMasterDoesNotAnswer(t *testing.T) {
 	bundle := filepath.Join(dir, "bundle")
 	os.WriteFile(file, []byte(time.Now().UTC().Format("2006/01/02 15:04:05.000000")+" local diagnostic\n"), 0600)
 	var out, errout bytes.Buffer
+	started := time.Now()
 	code := run([]string{"shell", "-master", ln.Addr().String(), "-timeout", "50ms", "-c", fmt.Sprintf("log.collect -out '%s' -log-file '%s'", filepath.ToSlash(bundle), filepath.ToSlash(file))}, &out, &errout)
+	if time.Since(started) > time.Second {
+		t.Fatal("collection needed the independent fixture watchdog")
+	}
 	if code != 3 {
 		t.Fatalf("stalled master result%d %s", code, &errout)
 	}
@@ -291,5 +303,102 @@ func TestLogCollectKeepsOrdinaryWordsAndGenerationsWhileRedactingTokens(t *testi
 	}
 	if bytes.Contains(raw, []byte(secret)) {
 		t.Fatalf("planted token escaped: %s", raw)
+	}
+}
+
+// Each case teaches the collector exactly one credential, without another
+// format accidentally supplying its value to discovery.
+func TestLogCollectRecognizedCredentialFormsNeverLeaveTheBundle(t *testing.T) {
+	cases := []struct{ name, record, status, secret string }{
+		{"short flag", `--password pw6abc`, "", "pw6abc"},
+		{"embedded authorization", `{"Authorization":"Bearer embed-auth-376123"}`, "", "embed-auth-376123"},
+		{"structured authorization", "diagnostic", `{"Authorization":"Basic structured-auth-82791"}`, "structured-auth-82791"},
+		{"equals argv", "diagnostic", `["daemon","--password=multi word credential-82731"]`, "multi word credential-82731"},
+		{"incomplete quoted", `password="incomplete credential-93812`, "", "incomplete credential-93812"},
+		{"escaped pem", `{"message":"-----BEGIN PRIVATE KEY-----\nbody-planted-894123\n-----END PRIVATE KEY-----"}`, "", "body-planted-894123"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			addr, closeMaster := startInspectionMaster(t)
+			defer closeMaster()
+			holder := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if tc.status != "" {
+					fmt.Fprint(w, tc.status)
+				} else {
+					fmt.Fprint(w, `{}`)
+				}
+			}))
+			defer holder.Close()
+			dir := t.TempDir()
+			file := filepath.Join(dir, "daemon.log")
+			bundle := filepath.Join(dir, "bundle")
+			stamp := time.Now().UTC().Format("2006/01/02 15:04:05.000000")
+			text := stamp + " " + tc.record + "\n" + stamp + " opaque repeat " + tc.secret + "\n"
+			if err := os.WriteFile(file, []byte(text), 0600); err != nil {
+				t.Fatal(err)
+			}
+			var out, errout bytes.Buffer
+			code := run([]string{"shell", "-master", addr, "-server-id", "host-b", "-status-addr", holder.URL, "-c", fmt.Sprintf("log.collect -out '%s' -log-file '%s'", filepath.ToSlash(bundle), filepath.ToSlash(file))}, &out, &errout)
+			if code != 3 {
+				t.Fatalf("exit%d %s", code, &errout)
+			}
+			count := 0
+			err := filepath.WalkDir(bundle, func(p string, e os.DirEntry, err error) error {
+				if err != nil {
+					return err
+				}
+				if e.IsDir() {
+					return nil
+				}
+				count++
+				raw, err := os.ReadFile(p)
+				if err != nil {
+					return err
+				}
+				if bytes.Contains(raw, []byte(tc.secret)) {
+					t.Errorf("credential survived in %s", e.Name())
+				}
+				return nil
+			})
+			if err != nil || count < 2 {
+				t.Fatalf("missing bundle: %d %v", count, err)
+			}
+			if strings.Contains(out.String()+errout.String(), tc.secret) {
+				t.Fatal("credential escaped command output")
+			}
+		})
+	}
+}
+
+func TestLogCollectPreservesExactLargeJSONNumbers(t *testing.T) {
+	addr, closeMaster := startInspectionMaster(t)
+	defer closeMaster()
+	holder := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"generation":18446744073709551615,"position":9007199254740993,"token":"number-test-credential"}`)
+	}))
+	defer holder.Close()
+	dir := t.TempDir()
+	file := filepath.Join(dir, "daemon.log")
+	bundle := filepath.Join(dir, "bundle")
+	os.WriteFile(file, []byte(time.Now().UTC().Format("2006/01/02 15:04:05.000000")+" safe\n"), 0600)
+	var out, errout bytes.Buffer
+	code := run([]string{"shell", "-master", addr, "-server-id", "host-b", "-status-addr", holder.URL, "-c", fmt.Sprintf("log.collect -out '%s' -log-file '%s'", filepath.ToSlash(bundle), filepath.ToSlash(file))}, &out, &errout)
+	if code != 3 {
+		t.Fatalf("exit%d %s", code, &errout)
+	}
+	raw, err := os.ReadFile(filepath.Join(bundle, "volume-001-status.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got struct {
+		Generation uint64
+		Position   uint64
+		Token      string
+	}
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Generation != 18446744073709551615 || got.Position != 9007199254740993 || got.Token != "[REDACTED]" {
+		t.Fatalf("changed numeric evidence: %s", raw)
 	}
 }

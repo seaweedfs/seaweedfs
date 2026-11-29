@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"io"
 	"net/url"
 	"regexp"
 	"sort"
@@ -13,8 +14,8 @@ const bundleRedacted = "[REDACTED]"
 
 // The same pass covers log text, structured status, startup arguments and errors.
 // Claim IDs are public process identifiers, not authorization credentials.
-var bundleSecretValue = regexp.MustCompile(`(?i)((?:--)?[a-z0-9_.-]*(?:password|passwd|token|secret|credential|api[_-]?key|access[_-]?key|private[_-]?key|control[_-]?key|tls[_-]?key|client[_-]?key|signing[_-]?key|jwt[a-z0-9_.-]*|hmac[a-z0-9_.-]*|key)[a-z0-9_.-]*["']?\s*(?:=|:|\s)\s*)(?:"((?:\\.|[^"\\])*)"|'([^']*)'|([^\s,;}]+))`)
-var bundleAuthorization = regexp.MustCompile(`(?i)(\bauthorization\s*[:=]\s*["']?(?:bearer|basic)\s+)([^\s"';,]+)`)
+var bundleSecretValue = regexp.MustCompile(`(?im)((?:--)?[a-z0-9_.-]*(?:password|passwd|token|secret|credential|api[_-]?key|access[_-]?key|private[_-]?key|control[_-]?key|tls[_-]?key|client[_-]?key|signing[_-]?key|jwt[a-z0-9_.-]*|hmac[a-z0-9_.-]*|key)[a-z0-9_.-]*["']?\s*(?:=|:|\s)\s*)(?:"((?:\\.|[^"\\\r\n])*)(?:"|$)|'([^'\r\n]*)(?:'|$)|([^\s,"';}]+))`)
+var bundleAuthorization = regexp.MustCompile(`(?i)(\bauthorization["']?\s*[:=]\s*["']?(?:bearer|basic)\s+)([^\s"';,]+)`)
 var bundlePrivateKey = regexp.MustCompile(`(?s)-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|\z)`)
 var bundleURLUser = regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]*://)([^\s/@]+)@`)
 
@@ -34,7 +35,15 @@ func bundleSensitiveKey(k string) bool {
 	return k == "key"
 }
 func (r *bundleRedactor) remember(s string) {
-	if len(s) < 8 || s == bundleRedacted {
+	ordinary := strings.ToLower(s)
+	switch ordinary {
+	case "", "true", "false", "yes", "no", "null":
+		return
+	}
+	if s == bundleRedacted {
+		return
+	}
+	if len(s) < 8 && strings.Trim(s, "0123456789") == "" {
 		return
 	}
 	if len(r.secrets) > 4096 {
@@ -60,9 +69,18 @@ func (r *bundleRedactor) jsonValue(v any) any {
 		}
 	case []any:
 		for i, value := range x {
-			if s, ok := value.(string); ok && strings.HasPrefix(s, "-") && !strings.Contains(s, "=") && bundleSensitiveKey(s) && i+1 < len(x) {
-				if _, ok := x[i+1].(string); ok {
-					x[i+1] = bundleRedacted
+			if s, ok := value.(string); ok && strings.HasPrefix(s, "-") {
+				flag, _, equals := strings.Cut(s, "=")
+				if bundleSensitiveKey(flag) {
+					if equals {
+						x[i] = flag + "=" + bundleRedacted
+						continue
+					}
+					if i+1 < len(x) {
+						if _, ok := x[i+1].(string); ok {
+							x[i+1] = bundleRedacted
+						}
+					}
 				}
 			}
 			x[i] = r.jsonValue(x[i])
@@ -74,7 +92,7 @@ func (r *bundleRedactor) jsonValue(v any) any {
 }
 func (r *bundleRedactor) discover(raw []byte) {
 	var v any
-	if json.Unmarshal(raw, &v) == nil {
+	if bundleDecodeJSON(raw, &v) == nil {
 		r.discoverValue(v)
 	}
 	r.discoverText(string(raw))
@@ -91,8 +109,15 @@ func (r *bundleRedactor) discoverValue(v any) {
 		}
 	case []any:
 		for i, v := range x {
-			if flag, ok := v.(string); ok && strings.HasPrefix(flag, "-") && !strings.Contains(flag, "=") && bundleSensitiveKey(flag) && i+1 < len(x) {
-				r.rememberValue(x[i+1])
+			if arg, ok := v.(string); ok && strings.HasPrefix(arg, "-") {
+				flag, value, equals := strings.Cut(arg, "=")
+				if bundleSensitiveKey(flag) {
+					if equals {
+						r.rememberValue(value)
+					} else if i+1 < len(x) {
+						r.rememberValue(x[i+1])
+					}
+				}
 			}
 			r.discoverValue(v)
 		}
@@ -127,6 +152,8 @@ func (r *bundleRedactor) discoverText(text string) {
 		}
 	}
 	for _, block := range bundlePrivateKey.FindAllString(text, -1) {
+		// A PEM embedded in a JSON log carries escaped line separators.
+		block = strings.NewReplacer(`\r\n`, "\n", `\n`, "\n", `\r`, "\n").Replace(block)
 		for _, line := range strings.Split(block, "\n") {
 			line = strings.TrimSpace(line)
 			if line != "" && !strings.Contains(line, "PRIVATE KEY-----") {
@@ -139,6 +166,12 @@ func (r *bundleRedactor) rememberValue(v any) {
 	switch x := v.(type) {
 	case string:
 		r.remember(x)
+		// Sensitive JSON keys identify the whole value; Authorization also
+		// identifies the credential independently of its scheme.
+		fields := strings.Fields(x)
+		if len(fields) == 2 && (strings.EqualFold(fields[0], "Bearer") || strings.EqualFold(fields[0], "Basic")) {
+			r.remember(fields[1])
+		}
 		r.discoverText(x)
 	case []any:
 		for _, v := range x {
@@ -157,7 +190,7 @@ func (r *bundleRedactor) rememberValue(v any) {
 }
 func (r *bundleRedactor) redact(raw []byte) []byte {
 	var v any
-	if json.Unmarshal(raw, &v) == nil {
+	if bundleDecodeJSON(raw, &v) == nil {
 		if b, err := json.MarshalIndent(r.jsonValue(v), "", "  "); err == nil {
 			return append(b, '\n')
 		}
@@ -185,4 +218,21 @@ func (r *bundleRedactor) redactText(text string) string {
 	}
 	text = r.replacer.Replace(text)
 	return text
+}
+
+// Preserve uint64 counters and positions exactly when sanitizing JSON.
+func bundleDecodeJSON(raw []byte, v *any) error {
+	d := json.NewDecoder(strings.NewReader(string(raw)))
+	d.UseNumber()
+	if err := d.Decode(v); err != nil {
+		return err
+	}
+	var trailing any
+	if err := d.Decode(&trailing); err != io.EOF {
+		if err != nil {
+			return err
+		}
+		return io.ErrUnexpectedEOF
+	}
+	return nil
 }

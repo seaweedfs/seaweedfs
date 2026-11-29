@@ -81,7 +81,10 @@ At most 32 explicit file/unit/PID selections and 32 volumes are collected. Sourc
 and sanitized artifacts are limited to 4 MiB each, with 32 MiB aggregate artifact
 budgets and 1 MiB log records. A file larger than 4 MiB is refused rather than
 starting inside an unrecognized multiline credential; rotate it or select a
-bounded journal window. Links, pipes and non-UTF-8 log files are refused.
+bounded journal window. Links, pipes and non-UTF-8 log files are refused. Linux acquisition is nonblocking
+and does not follow links, including if the path changes after inspection.
+Local file acquisition is supported on Linux and Windows; other platforms mark
+selected files unavailable. Structured JSON keeps exact integer values.
 The shell timeout bounds status and journal collection; the reused store command's
 name resolution and reads share the same deadline. No unbounded subprocess output is buffered.
 
@@ -93,10 +96,12 @@ The same boundary sanitizes structured status, startup arguments, logs and
 manifest errors. Sensitive key/value and flag names include password, token,
 credential, authorization, API/access/private/TLS/control/client/signing key, JWT and HMAC. Bearer and
 Basic authorization, URL user information and private-key PEM blocks are masked.
-Explicitly identified credential values of at least eight bytes, including
-JSON/URL-escaped forms, are also removed from other collected text. Bare whitespace
+Explicitly identified credential values, including short passwords and
+JSON/URL-escaped forms, are also removed from other collected text. Empty values,
+true/false/yes/no/null and digits-only values shorter than eight bytes do not seed
+global replacement. Bare whitespace
 prose never teaches global replacement rules; ordinary words, dates and generation
-numbers must remain readable. Shorter values are masked in their keyed/flag context. Unknown fields under a credential container are removed.
+numbers must remain readable. These ordinary values are still masked in their keyed/flag context. Unknown fields under a credential container are removed.
 
 Claim IDs remain support identifiers; they are not credentials. Ordinary diagnostic
 lines and typed observations remain useful. No configuration tree, environment,

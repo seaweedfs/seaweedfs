@@ -963,6 +963,16 @@ Notes:
 
 - `INV-WS-FREEZE-ACCOUNTING-001` details retained: A frozen detach validates a positive, non-future origin before admission, converts it once to a local monotonic origin, and subtracts elapsed time from the five-second freeze budget at forecast and barrier. Only explicit final override may exceed the forecast budget, and its report records that override and actual elapsed time. New F2 wire fields are durations, not a changed clock-origin request. Existing Unix-nanosecond origin validation/conversion remains; new advice is same-host only. Estimate growth and request delay may cause a bounded refusal, not a promise every advised cycle admits. No new margin.
 
+
+### B.5a Support-bundle collection (read-only client observations)
+
+| ID | Statement | Machine / transition | Enforced in | Test | TLA+ property | Status |
+|---|---|---|---|---|---|---|
+| `INV-CLI-BUNDLE-REDACTION-001` | Recognized credentials are discovered across bounded sources before any artifact is written, and their opaque repeats are masked. Bare prose does not seed global replacements; ordinary values are excluded. JSON counters retain exact integer values. | M9 read-only inspection; no state transition | `cmd/sw-block/log_collect_redact.go`; `logBundle.write` | `TestLogCollectPlantedSecretsNeverLeaveTheBundle`, `TestLogCollectRecognizedCredentialFormsNeverLeaveTheBundle`, `TestLogCollectKeepsOrdinaryWordsAndGenerationsWhileRedactingTokens`, `TestLogCollectPreservesExactLargeJSONNumbers` | — (pure client sanitization) | ACTIVE |
+| `INV-CLI-BUNDLE-LOCAL-RETENTION-001` | Selected local logs are collected before remote observations; an unresponsive master produces an incomplete bundle without discarding those logs. | M9 read-only inspection; no state transition | `cmd/sw-block/log_collect.go` `collectLogs` | `TestLogCollectKeepsLocalLogsWhenTheMasterDoesNotAnswer` | — (client ordering; no service-availability claim) | ACTIVE |
+| `INV-CLI-BUNDLE-DEFAULT-UNITS-001` | Default unit discovery includes template holder instances even when no plain holder unit exists; discovery or collection failures remain explicit unavailable sources. | M9 read-only inspection; no state transition | `cmd/sw-block/log_collect_local.go` `defaultBundleUnits` | `TestLogCollectDefaultIncludesEveryTemplateInstanceWithoutAPlainHolder` (`cmd/sw-block/log_collect_linux_test.go`; Linux qualification required) | — (local service discovery) | ACTIVE |
+| `INV-CLI-BUNDLE-SOURCE-ACQUISITION-001` | Linux local-log acquisition cannot block on a substituted FIFO and does not follow a substituted link; the opened file must still be the inspected regular file. | M9 read-only inspection; no state transition | `cmd/sw-block/log_collect_open_linux.go` `openBundleLog`; `readBundleLog` | `TestLogCollectChangedSourceCannotBlockAcquisition`, `TestLogCollectJournalDeadlineAndLinkedFileAreUnavailable` (`cmd/sw-block/log_collect_linux_test.go`; Linux qualification required) | — (local input acquisition) | ACTIVE |
+
 ### B.6 Workspace: chunk lifecycle, GC and delete
 
 | ID | Statement | Machine / transition | Enforced in | Test | TLA+ property | Status |
