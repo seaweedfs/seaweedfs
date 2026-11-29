@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"github.com/stretchr/testify/require"
 )
@@ -178,4 +179,46 @@ func TestNewLinkedNameStillReadsThePath(t *testing.T) {
 	require.NoError(t, f.CreateEntry(ctx, entry, nil, false, false, nil, true, 255))
 
 	require.Equal(t, 2, store.findCount(), "a linked name is counted from the store, not from the create's lookup")
+}
+
+// A rename and a delete look their path up for the row an ordinary lookup
+// hides inside a transaction: an expired S3 entry the transaction keeps. The
+// store is read a second time for that row only. Where it holds nothing at
+// the path, which is what a rename to a new name finds, a second read would
+// repeat the first.
+func TestLookupForOverwriteReadsAMissingPathOnce(t *testing.T) {
+	f, store := writeCountingFiler(t)
+	txCtx, err := f.BeginTransaction(context.Background())
+	require.NoError(t, err)
+
+	entry, err := f.FindEntryForOverwrite(txCtx, util.FullPath("/d/none"))
+
+	require.ErrorIs(t, err, filer_pb.ErrNotFound)
+	require.Nil(t, entry)
+	require.Equal(t, 1, store.findCount(), "the store said the path is empty; asking again repeats the read")
+}
+
+// The row the second read is for still comes back: expired, hidden from the
+// lookup, and kept in the store until the transaction commits.
+func TestLookupForOverwriteReturnsAnExpiredRowTheTransactionKeeps(t *testing.T) {
+	f, store := writeCountingFiler(t)
+	expired := fileAt("/d/expired")
+	expired.TtlSec = 1
+	expired.Mtime = time.Now().Add(-time.Hour)
+	expired.Extended = map[string][]byte{s3_constants.SeaweedFSExpiresS3: []byte("true")}
+	store.entries["/d/expired"] = expired
+	txCtx, err := f.BeginTransaction(context.Background())
+	require.NoError(t, err)
+
+	_, err = f.FindEntry(txCtx, util.FullPath("/d/expired"))
+	require.ErrorIs(t, err, filer_pb.ErrNotFound, "an ordinary lookup does not see an expired entry")
+
+	store.resetFindCount()
+	entry, err := f.FindEntryForOverwrite(txCtx, util.FullPath("/d/expired"))
+
+	require.NoError(t, err)
+	require.NotNil(t, entry)
+	require.Equal(t, "5,0c050a", entry.GetChunks()[0].FileId, "a write over the path owes the expired entry its chunks")
+	require.Equal(t, 2, store.findCount())
+	require.Contains(t, store.entries, "/d/expired", "the transaction keeps the row")
 }
