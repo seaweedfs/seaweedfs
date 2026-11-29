@@ -12,13 +12,13 @@ func TestCleaningRemovesUnreferencedRootsAndSegments(t *testing.T) {
 	s, layer, remote := lh.attach("metadata", true, true)
 	defer s.Close()
 	writeSync(t, s, map[uint32][]byte{0: block(1)})
-	remote.SetSnapshot("old", layout.SnapshotMeta{CreatedNs: 1, Class: layout.ClassSemantic})
+	remote.SetSnapshot("old", layout.SnapshotMeta{CreatedNs: 1, Class: layout.ClassSemantic}, 0)
 	if _, err := layer.Capture(ctx); err != nil {
 		t.Fatal(err)
 	}
 	old := *lh.head().Current
 	writeSync(t, s, map[uint32][]byte{0: block(2)})
-	remote.SetSnapshot("keep", layout.SnapshotMeta{CreatedNs: 2, Class: layout.ClassSemantic})
+	remote.SetSnapshot("keep", layout.SnapshotMeta{CreatedNs: 2, Class: layout.ClassSemantic}, 0)
 	if _, err := layer.Capture(ctx); err != nil {
 		t.Fatal(err)
 	}

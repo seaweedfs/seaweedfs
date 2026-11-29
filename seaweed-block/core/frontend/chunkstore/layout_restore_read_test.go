@@ -21,7 +21,7 @@ func TestLayoutRemote_RestoreTargetReadsItsSource(t *testing.T) {
 	s, l, r := src.attach("src", true, true)
 	want := map[uint32][]byte{0: block(1), 9: block(2), 17: block(3), 63: block(4)}
 	writeSync(t, s, want)
-	r.SetSnapshot("daily", layout.SnapshotMeta{CreatedNs: 1, Class: layout.ClassSemantic})
+	r.SetSnapshot("daily", layout.SnapshotMeta{CreatedNs: 1, Class: layout.ClassSemantic}, 0)
 	if _, err := l.Capture(ctx); err != nil {
 		t.Fatalf("source capture: %v", err)
 	}

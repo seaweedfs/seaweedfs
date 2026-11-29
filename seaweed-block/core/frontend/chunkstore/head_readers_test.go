@@ -206,7 +206,7 @@ func TestHeadReaders_AbsentHeadProbes(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		r.SetSnapshot("x", layout.SnapshotMeta{})
+		r.SetSnapshot("x", layout.SnapshotMeta{}, 0)
 		if err := r.CommitPendingSnapshot(ctx); !errors.Is(err, layout.ErrHeadAbsent) || len(f.written) != 0 {
 			t.Fatalf("naming over an absent HEAD: %v (%d writes); want ErrHeadAbsent and none", err, len(f.written))
 		}

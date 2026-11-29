@@ -67,7 +67,7 @@ func TestLayoutRemote_OperatorHEADWriteDuringCommitRetries(t *testing.T) {
 			s, layer, remote := lh.attach("active", true, true)
 			defer s.Close()
 			writeSync(t, s, map[uint32][]byte{2: block(2)})
-			remote.SetSnapshot("old", layout.SnapshotMeta{CreatedNs: 1})
+			remote.SetSnapshot("old", layout.SnapshotMeta{CreatedNs: 1}, 0)
 			if _, err := layer.Capture(ctx); err != nil {
 				t.Fatal(err)
 			}
@@ -168,7 +168,7 @@ func TestLayoutRemote_OperatorHEADWriteBetweenCommitAndReadback(t *testing.T) {
 				t.Fatal(err)
 			}
 			writeSync(t, s, map[uint32][]byte{2: block(2)})
-			inner.SetSnapshot("old", layout.SnapshotMeta{CreatedNs: 1})
+			inner.SetSnapshot("old", layout.SnapshotMeta{CreatedNs: 1}, 0)
 			if _, err := layer.Capture(ctx); err != nil {
 				t.Fatal(err)
 			}

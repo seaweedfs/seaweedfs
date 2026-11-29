@@ -181,7 +181,7 @@ func TestCommitPendingSnapshotLooksUpTheRootAndSegments(t *testing.T) {
 			roots.Add(1)
 		}
 	}
-	w.LayoutRemote.SetSnapshot("s1", layout.SnapshotMeta{})
+	w.LayoutRemote.SetSnapshot("s1", layout.SnapshotMeta{}, 0)
 	if err := w.LayoutRemote.CommitPendingSnapshot(context.Background()); err != nil {
 		t.Fatal(err)
 	}
