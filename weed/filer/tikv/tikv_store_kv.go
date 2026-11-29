@@ -21,8 +21,8 @@ func (store *TikvStore) KvGet(ctx context.Context, key []byte) ([]byte, error) {
 		return nil, err
 	}
 	var data []byte = nil
-	err = tw.RunInTxn(ctx, func(txn *txnkv.KVTxn) error {
-		val, err := txn.Get(ctx, key)
+	err = tw.RunInTxn(ctx, func(*txnkv.KVTxn) error {
+		val, err := tw.get(ctx, key)
 		if err == nil {
 			data = val
 		}

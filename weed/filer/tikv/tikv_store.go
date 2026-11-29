@@ -111,8 +111,8 @@ func (store *TikvStore) FindEntry(ctx context.Context, path util.FullPath) (*fil
 		return nil, err
 	}
 	var value []byte = nil
-	err = txn.RunInTxn(ctx, func(txn *txnkv.KVTxn) error {
-		val, err := txn.Get(ctx, key)
+	err = txn.RunInTxn(ctx, func(*txnkv.KVTxn) error {
+		val, err := txn.get(ctx, key)
 		if err == nil {
 			value = val
 		}
@@ -432,6 +432,35 @@ func (w *TxnWrapper) RunInTxn(ctx context.Context, f func(txn *txnkv.KVTxn) erro
 		return w.KVTxn.Commit(ctx)
 	}
 	return err
+}
+
+// get reads key in the transaction.
+//
+// A transaction reads the store as it was when the transaction began, so what
+// it read for a key stands until it ends. Only its own writes change that, and
+// those are answered from its buffer before the store is asked. Yet each read
+// was a request to TiKV, and a caller's transaction reads a key more than
+// once: a rename looks its source up when it starts and again to delete it,
+// and its target before the create and in it. The client keeps what a batch
+// get read with the transaction's snapshot, a key that is not there included,
+// and answers a later get of that key from it; what a get read it does not
+// keep. So inside a caller's transaction a key is read as a batch of one.
+//
+// A transaction the store began for this one read ends with it, and keeps the
+// plain get.
+func (w *TxnWrapper) get(ctx context.Context, key []byte) ([]byte, error) {
+	if !w.inContext {
+		return w.KVTxn.Get(ctx, key)
+	}
+	values, err := w.KVTxn.BatchGet(ctx, [][]byte{key})
+	if err != nil {
+		return nil, err
+	}
+	value, found := values[string(key)]
+	if !found {
+		return nil, tikverr.ErrNotExist
+	}
+	return value, nil
 }
 
 func (store *TikvStore) getTxn(ctx context.Context) (*TxnWrapper, error) {
