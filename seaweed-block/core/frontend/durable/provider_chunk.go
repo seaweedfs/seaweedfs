@@ -56,9 +56,10 @@ var (
 var ErrChunkStaleLocalRoot = errors.New("durable: local volume predates a HEAD published by another holder")
 
 var (
-	errProviderClosed    = errors.New("durable: provider closed")
-	errChunkForeignClaim = errors.New("durable: HEAD claim refused by another holder")
-	errChunkNoAuthority  = errors.New("durable: projection carries no master authority for the chunk layer")
+	errProviderClosed          = errors.New("durable: provider closed")
+	errChunkForeignClaim       = errors.New("durable: HEAD claim refused by another holder")
+	errChunkNoAuthority        = errors.New("durable: projection carries no master authority for the chunk layer")
+	errChunkRemoteCapabilities = errors.New("durable: layout remote requires CheckCommit, BoundsHeadStep and GetHeadRoot")
 )
 
 const (
@@ -506,6 +507,10 @@ func (p *DurableProvider) newChunkLayer(ctx context.Context, volumeID string, h 
 		inner, err = p.cfg.ChunkLayoutRemoteFor(volumeID, me)
 	}
 	if err == nil {
+		capabilities, ok := inner.(layoutRemoteCapabilities)
+		if !ok || !capabilities.BoundsHeadStep() {
+			return nil, errChunkRemoteCapabilities
+		}
 		p.mu.Lock()
 		h.layoutHolder, h.layoutHead, h.layoutRemote = me, st, inner
 		p.mu.Unlock()
@@ -593,6 +598,14 @@ func (p *DurableProvider) attachProgress() func(uint64) {
 	}
 	var done atomic.Uint64 // one attempt's
 	return func(n uint64) { report(storage.RecoveryAttach, done.Add(n)) }
+}
+
+// Layout adapters must keep the object's check outside the HEAD step and
+// provide an identity-only read. Wrapping must not manufacture these features.
+type layoutRemoteCapabilities interface {
+	storage.ChunkCommitChecker
+	storage.ChunkHeadStepBounder
+	storage.ChunkHeadRootReader
 }
 
 // closeBoundRemote ends every remote call when the provider closes, so a
@@ -710,7 +723,7 @@ func (r *closeBoundRemote) GetHeadRoot(ctx context.Context) (storage.ChunkHead, 
 	if reader, ok := r.ChunkRemote.(storage.ChunkHeadRootReader); ok {
 		return reader.GetHeadRoot(c)
 	}
-	return r.ChunkRemote.GetHead(c)
+	return storage.ChunkHead{}, fmt.Errorf("%w: GetHeadRoot unavailable", errChunkRemoteCapabilities)
 }
 
 func (r *closeBoundRemote) CASHead(ctx context.Context, expected storage.ChunkHeadVersion, next storage.ChunkHead) (uint64, error) {
@@ -720,15 +733,15 @@ func (r *closeBoundRemote) CASHead(ctx context.Context, expected storage.ChunkHe
 }
 
 // CheckCommit forwards the commit's object check (storage.ChunkCommitChecker)
-// with the same binding as CASHead. A remote without it passes: its CAS then
-// runs the check itself.
+// with the same binding as CASHead. A remote without it refuses; the
+// wrapper must never manufacture a successful object check.
 func (r *closeBoundRemote) CheckCommit(ctx context.Context, expected storage.ChunkHeadVersion, next storage.ChunkHead) error {
 	c, end := r.bind(ctx)
 	defer end()
 	if checker, ok := r.ChunkRemote.(storage.ChunkCommitChecker); ok {
 		return checker.CheckCommit(c, expected, next)
 	}
-	return nil
+	return fmt.Errorf("%w: CheckCommit unavailable", errChunkRemoteCapabilities)
 }
 
 // BoundsHeadStep forwards whether the wrapped remote bounds its own HEAD

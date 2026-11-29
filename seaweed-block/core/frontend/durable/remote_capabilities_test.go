@@ -58,7 +58,7 @@ type missingRootRemote struct {
 }
 
 func TestProviderRefusesLayoutRemoteMissingRequiredCapabilityAtStart(t *testing.T) {
-	for _, missing := range []string{"CheckCommit", "BoundsHeadStep", "GetHeadRoot"} {
+	for _, missing := range []string{"CheckCommit", "BoundsHeadStep", "GetHeadRoot", "complete"} {
 		t.Run(missing, func(t *testing.T) {
 			fixture := newKZLayout(t)
 			cfg := ProviderConfig{Impl: ImplWALStoreChunk, StorageRoot: t.TempDir(), NumBlocks: 256, BlockSize: 4096, ChunkBlocks: 16,
@@ -73,8 +73,10 @@ func TestProviderRefusesLayoutRemoteMissingRequiredCapabilityAtStart(t *testing.
 						return &missingCheckRemote{lr, lr, lr, lr}, nil
 					case "BoundsHeadStep":
 						return &missingBoundRemote{lr, lr, lr, lr}, nil
-					default:
+					case "GetHeadRoot":
 						return &missingRootRemote{lr, lr, lr, lr}, nil
+					default:
+						return lr, nil
 					}
 				},
 			}
@@ -86,12 +88,17 @@ func TestProviderRefusesLayoutRemoteMissingRequiredCapabilityAtStart(t *testing.
 			if _, err := p.EnsureStorage("v1"); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := p.RecoverVolume(context.Background(), "v1"); err == nil {
-				t.Fatalf("layout remote missing %s was accepted at startup", missing)
+			_, err = p.RecoverVolume(context.Background(), "v1")
+			if missing == "complete" {
+				if err != nil {
+					t.Fatalf("complete layout remote refused: %v", err)
+				}
+			} else if !errors.Is(err, errChunkRemoteCapabilities) {
+				t.Fatalf("missing %s: want capability refusal, got %v", missing, err)
 			}
 			for _, s := range p.DurableStatuses() {
-				if s.Operational {
-					t.Fatal("unsupported layout remote served")
+				if s.Operational != (missing == "complete") {
+					t.Fatalf("%s operational=%v", missing, s.Operational)
 				}
 			}
 		})

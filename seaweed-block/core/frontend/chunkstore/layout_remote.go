@@ -117,8 +117,11 @@ func (l *LayoutRemote) ProbeSnapshots(ctx context.Context) (map[string]struct{},
 }
 
 var (
-	_ storage.ChunkRemote = (*LayoutRemote)(nil)
-	_ storage.ChunkKeyer  = (*LayoutRemote)(nil)
+	_ storage.ChunkRemote          = (*LayoutRemote)(nil)
+	_ storage.ChunkKeyer           = (*LayoutRemote)(nil)
+	_ storage.ChunkCommitChecker   = (*LayoutRemote)(nil)
+	_ storage.ChunkHeadStepBounder = (*LayoutRemote)(nil)
+	_ storage.ChunkHeadRootReader  = (*LayoutRemote)(nil)
 )
 
 // NewLayoutRemote returns the remote of volume v for the holder me (the
