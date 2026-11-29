@@ -20,6 +20,10 @@ import (
 const (
 	cursorDir      = filer.DirectoryEtcSeaweedFS + "/filer_ttl"
 	cursorSaveWait = 5 * time.Second
+	// cursorTTL is given to the cursors when a TTL rule covers them, so the
+	// rule's TTL, which the filer applies to an entry without one, does not
+	// drop them between runs.
+	cursorTTL = 365 * 24 * time.Hour
 )
 
 type ttlRule struct {
@@ -125,14 +129,33 @@ func loadCursors(ctx context.Context, client filer_pb.SeaweedFilerClient, name s
 
 // saveCursors runs on its own context, so a run its deadline stopped still
 // keeps what it finished.
-func saveCursors(client filer_pb.SeaweedFilerClient, name string, cursors map[string]ruleCursor) error {
+func saveCursors(client filer_pb.SeaweedFilerClient, rules []ttlRule, name string, cursors map[string]ruleCursor) error {
 	content, err := json.Marshal(savedCursors{Rules: cursors})
 	if err != nil {
 		return err
 	}
+	var ttlSec int32
+	if owner(rules, cursorDir+"/"+name) != "" {
+		ttlSec = int32(cursorTTL / time.Second)
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), cursorSaveWait)
 	defer cancel()
-	if err := filer.SaveInsideFiler(ctx, client, cursorDir, name, content); err != nil {
+	now := time.Now().Unix()
+	if err := filer_pb.CreateEntry(ctx, client, &filer_pb.CreateEntryRequest{
+		Directory: cursorDir,
+		Entry: &filer_pb.Entry{
+			Name:    name,
+			Content: content,
+			Attributes: &filer_pb.FuseAttributes{
+				Mtime:    now,
+				Crtime:   now,
+				FileMode: 0644,
+				FileSize: uint64(len(content)),
+				Md5:      util.Md5(content),
+				TtlSec:   ttlSec,
+			},
+		},
+	}); err != nil {
 		return fmt.Errorf("save cursors: %w", err)
 	}
 	return nil
@@ -198,7 +221,7 @@ func expireByEvents(ctx context.Context, client filer_pb.SeaweedFilerClient, rul
 		}
 	}
 
-	if err := saveCursors(client, name, cursors); err != nil {
+	if err := saveCursors(client, rules, name, cursors); err != nil {
 		failed = append(failed, err.Error())
 	}
 	if len(failed) > 0 {

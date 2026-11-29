@@ -698,3 +698,28 @@ func TestExecuteHoldsAnEntryTheFilerStillServes(t *testing.T) {
 		t.Fatal("the held entry was not removed once the filer saw it expire")
 	}
 }
+
+func TestExecuteKeepsAPathTTLOffTheCursors(t *testing.T) {
+	for _, covered := range []bool{false, true} {
+		f := newTTLFiler(1)
+		rules := []*filer_pb.FilerConf_PathConf{{LocationPrefix: "/logs/", Ttl: "1h"}}
+		if covered {
+			rules = append(rules, &filer_pb.FilerConf_PathConf{LocationPrefix: "/etc/", Ttl: "1h"})
+		}
+		f.conf = filerConf(t, rules...)
+		if completed := executeOn(t, serveFiler(t, f)); !completed.Success {
+			t.Fatal(completed.ErrorMessage)
+		}
+		row := f.row(cursorDir + "/" + cursorName(1))
+		if row == nil {
+			t.Fatal("cursors not saved")
+		}
+		want := int32(0)
+		if covered {
+			want = int32(cursorTTL / time.Second)
+		}
+		if got := row.Attributes.TtlSec; got != want {
+			t.Fatalf("covered=%v: cursor TTL = %d, want %d", covered, got, want)
+		}
+	}
+}
