@@ -26,11 +26,13 @@ func (s *services) workspaceVolume(volume string) error {
 	if !ok || r.Spec.ReplicationFactor != 1 {
 		return status.Error(codes.FailedPrecondition, "workspace move requires an existing RF1 volume")
 	}
-	if !s.host.layoutStoreReady(volume) {
-		return status.Error(codes.FailedPrecondition, "workspace: created, store not ready; retry CreateVolume")
-	}
+	// Deletion first: a deleted name's CreateVolume is refused, so it must
+	// never be told to retry it.
 	if s.host.lifecycle.Deletions.Reserved(volume) {
 		return status.Error(codes.FailedPrecondition, "workspace: volume is being deleted")
+	}
+	if !s.host.layoutStoreReady(volume) {
+		return status.Error(codes.FailedPrecondition, "workspace: created, store not ready; retry CreateVolume")
 	}
 	return nil
 }
@@ -52,14 +54,14 @@ func (s *services) workspaceVolumeForRenewal(volume string) error {
 	if !ok || r.Spec.ReplicationFactor != 1 {
 		return status.Error(codes.FailedPrecondition, "workspace move requires an existing RF1 volume")
 	}
-	if !s.host.layoutStoreReady(volume) {
-		return status.Error(codes.FailedPrecondition, "workspace: created, store not ready; retry CreateVolume")
-	}
 	if s.host.lifecycle.Deletions.ReservedSnapshot(volume) {
 		if s.host.lifecycle.Deletions.CommittedSnapshot(volume) {
 			return leaseRefusal("workspace: volume is being deleted", control.WorkspaceLeaseRefusal_DELETED, 0)
 		}
 		return status.Error(codes.FailedPrecondition, "workspace: volume is being deleted")
+	}
+	if !s.host.layoutStoreReady(volume) {
+		return status.Error(codes.FailedPrecondition, "workspace: created, store not ready; retry CreateVolume")
 	}
 	return nil
 }

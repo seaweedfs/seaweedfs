@@ -123,6 +123,19 @@ func (s *services) CreateVolume(ctx context.Context, req *control.CreateVolumeRe
 			return nil, status.Error(codes.FailedPrecondition, "restore source HEAD is absent, foreign or not live/detached")
 		}
 		if _, ok := head.Snapshots[spec.SourceSnapshot]; !ok {
+			// A replay whose earlier attempt wrote the target's record and then
+			// stopped (a crash, or a removal that failed) settles it here: a
+			// recorded dependent keeps its snapshot, so an absent snapshot means
+			// no dependent of the target is recorded on the source now (one may
+			// have been, and released by the operator). Removing the record
+			// stays safe: a target's store directory is named by its id, so no
+			// later create reuses what this attempt may have written. The
+			// request tuple was matched above.
+			if existing, ok := stores.Volumes.GetVolume(spec.VolumeID); ok && !existing.StoreReady && existing.Spec.SourceLayoutID == source.Spec.LayoutID {
+				if err := undoRestoreRecord(s.host, spec.VolumeID); err != nil {
+					return nil, status.Errorf(codes.Unavailable, "restore source snapshot %q is absent; the target's pending record was not removed: %v; retry", spec.SourceSnapshot, err)
+				}
+			}
 			return nil, status.Errorf(codes.NotFound, "restore source snapshot %q is absent", spec.SourceSnapshot)
 		}
 		spec.SourceLayoutID = source.Spec.LayoutID
@@ -162,6 +175,22 @@ func (s *services) CreateVolume(ctx context.Context, req *control.CreateVolumeRe
 
 var errLayoutStoreNotReady = errors.New("layout store not ready")
 
+// undoRestoreRecord removes a refused restore's not-ready record; a variable
+// so a test can make the removal fail.
+var undoRestoreRecord = func(h *Host, volumeID string) error {
+	return h.lifecycle.Volumes.DeleteVolume(volumeID)
+}
+
+// restoreRefusedForGood: target creation refused the restore before any
+// write (RunAddDependent's checks, ahead of its update), for a reason no
+// replay changes: the snapshot names another volume's chunks, or it is
+// absent (a recorded dependent keeps a snapshot from being deleted). Other
+// refusals, such as a geometry mismatch with an existing VOLUME, can follow
+// the dependent's write and keep the record for the replay.
+func restoreRefusedForGood(err error) bool {
+	return errors.Is(err, layout.ErrForeignSource) || errors.Is(err, layout.ErrNoSnapshot)
+}
+
 // createLifecycleVolume is called under workspaceMu. A failed filer create
 // leaves the durable record not-ready; replay uses its same identity and
 // completes VOLUME/HEAD before publishing the one-way placement hint.
@@ -189,6 +218,17 @@ func (h *Host) createLifecycleVolume(ctx context.Context, spec lifecycle.VolumeS
 			return lifecycle.VolumeRecord{}, fmt.Errorf("%w: restore source or target creator is unavailable", errLayoutStoreNotReady)
 		}
 		createErr = h.cfg.LayoutCreateTarget(ctx, source.Spec, rec.Spec, rec.Spec.SourceSnapshot)
+		if restoreRefusedForGood(createErr) {
+			// Refused before it wrote anything, and a replay is refused the
+			// same way (a snapshot's root never changes): a refused restore
+			// changes nothing, so its not-ready record goes too.
+			if err := undoRestoreRecord(h, rec.Spec.VolumeID); err != nil {
+				// Not the refusal's answer: the record stays, so this is a
+				// retry (Unavailable), and the replay removes it.
+				return lifecycle.VolumeRecord{}, fmt.Errorf("%w: %v; its pending record was not removed: %v", errLayoutStoreNotReady, createErr, err)
+			}
+			return lifecycle.VolumeRecord{}, createErr
+		}
 	} else {
 		createErr = h.cfg.LayoutCreateVolume(ctx, rec.Spec)
 	}
