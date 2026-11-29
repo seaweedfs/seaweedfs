@@ -705,9 +705,11 @@ Perform a clean hand-over in this order:
    what happened, so a seal that runs out still answers within the timeout,
    aborted (nothing published, the volume serves again) or unknown.
    Busy admission refuses the operation. Do not proceed on any failure or
-   unknown outcome. Rerunning the same seal keeps completed uploads and
-   advances the cut in the same holder process; for a large volume, rerun
-   the seal until it succeeds. Never bypass it with a revoke `--without-seal`.
+   unknown outcome. A seal that runs out of time keeps the chunks it uploaded
+   and compared while the volume's process keeps running: rerun the same
+   command, and each rerun reuses the chunks already uploaded and compared,
+   so it advances. Seal a large volume by rerunning, never by a revoke with
+   `--without-seal`, which abandons the writes not yet published.
    JSON remains on stdout; a successful command also prints
    `sealed HEAD generation: G` on its own stderr line, taken from the same
    JSON `headGen` field on stdout. Copy the positive `G`.
