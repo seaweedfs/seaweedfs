@@ -49,11 +49,20 @@ func c1Layer(t *testing.T) (*layoutHost, *c1Remote, storage.ChunkLayer) {
 
 // A HEAD update whose outcome is unknown is proposed again in the same open
 // session; that attempt keeps the passed object check and its plan, so it
-// looks up no chunk. Clearing the check before the commit made every
-// re-proposal of a 1 TiB cut redo all its lookups inside the HEAD update's
-// budget, so the commit never finished.
+// looks up no chunk, neither in its check nor in its CAS. Clearing the check
+// before the commit made every re-proposal of a 1 TiB cut redo all its
+// lookups inside the HEAD update's budget, so the commit never finished;
+// redoing them in the re-proposal's check wastes the same work outside it.
 func TestReproposalAfterAnUnknownCommitOutcomeLooksUpNothing(t *testing.T) {
 	lh, w, l := c1Layer(t)
+	var total atomic.Int64
+	inCAS := lh.ff.afterLookup
+	lh.ff.afterLookup = func(p string) {
+		inCAS(p)
+		if strings.Contains(p, "/pool/") {
+			total.Add(1)
+		}
+	}
 	var lost atomic.Bool
 	lh.ff.failUpdate = func(p string) error { // under ff.mu: the update is lost before it applies
 		if strings.HasSuffix(p, "/HEAD") && w.inCAS.Load() && !lost.Load() {
@@ -71,11 +80,18 @@ func TestReproposalAfterAnUnknownCommitOutcomeLooksUpNothing(t *testing.T) {
 	if n := w.casGot.Load(); n != 0 {
 		t.Fatalf("setup: the first CAS looked up %d chunks after a passed pre-check", n)
 	}
+	if total.Load() == 0 {
+		t.Fatal("setup: the first cut's check looked up no chunk")
+	}
+	total.Store(0)
 	if _, err := l.Cut(context.Background()); err != nil {
 		t.Fatalf("the re-proposal after the unknown outcome: %v", err)
 	}
 	if n := w.casGot.Load(); n != 0 {
-		t.Fatalf("the re-proposal in the same session looked up %d chunks; the passed check was dropped", n)
+		t.Fatalf("the re-proposal in the same session looked up %d chunks in its CAS; the passed check was dropped", n)
+	}
+	if n := total.Load(); n != 0 {
+		t.Fatalf("the re-proposal in the same session looked up %d chunks in all; the passed check was redone", n)
 	}
 	if lh.head().Current == nil {
 		t.Fatal("no commit landed")

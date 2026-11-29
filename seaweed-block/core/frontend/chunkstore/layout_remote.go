@@ -356,10 +356,10 @@ func (l *LayoutRemote) prepareCommitLocked(ctx context.Context, expected storage
 	if expected.Gen != l.visible {
 		return layout.Head{}, layout.CommitRequest{}, false, storage.ErrChunkHeadPrecondition
 	}
-	if c := &l.checked; c.session != "" && c.session == l.session && c.expected == expected && reflect.DeepEqual(c.next, next) {
+	if l.isCheckedLocked(expected, next) {
 		// The checked commit, in its still open session: its manifests, root
 		// and segments are already prepared and its plan built.
-		return h, c.req, true, nil
+		return h, l.checked.req, true, nil
 	}
 	prev, nextM, err := l.manifests(ctx, h, next)
 	if err != nil {
@@ -387,6 +387,13 @@ func (l *LayoutRemote) prepareCommitLocked(ctx context.Context, expected storage
 func (l *LayoutRemote) CheckCommit(ctx context.Context, expected storage.ChunkHeadVersion, next storage.ChunkHead) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	l.takeAbandonLocked()
+	if l.isCheckedLocked(expected, next) {
+		// Already checked in this open session (a re-proposal after an
+		// unknown outcome): the check holds for every attempt of the
+		// session, and redoing it would look up every object again.
+		return nil
+	}
 	l.clearCheckedLocked()
 	h, req, _, err := l.prepareCommitLocked(ctx, expected, next)
 	if err != nil {
@@ -439,6 +446,13 @@ func (l *LayoutRemote) commitStepLocked(ctx context.Context, req layout.CommitRe
 	step, cancel := headStep(ctx)
 	defer cancel()
 	return layout.RunCommit(step, l.st, l.st, l.vol.Name, l.me, req, layout.CauseCommit)
+}
+
+// isCheckedLocked reports whether expected and next are exactly the checked
+// commit, in its still open session.
+func (l *LayoutRemote) isCheckedLocked(expected storage.ChunkHeadVersion, next storage.ChunkHead) bool {
+	c := &l.checked
+	return c.session != "" && c.session == l.session && c.expected == expected && reflect.DeepEqual(c.next, next)
 }
 
 // clearCheckedLocked forgets the checked commit.
