@@ -59,7 +59,7 @@ For a workspace volume that can change host, this page adds three things.
 | Answer | Setup | What this page offers |
 |---|---|---|
 | exit 0, `volume: v1 (query snapshot, ...)` | cluster spec with a lifecycle store and workspace RPCs | everything below |
-| exit 1, ends with `workspace RPC disabled` or `lifecycle store unavailable` | `--topology` only | **nothing on this page.** With `--workspace-lease` the volume never gets a lease and never serves; without it, it serves on its host but cannot be moved: neither the planned hand-over nor the forced move works |
+| exit 1, ends with `workspace RPC disabled` or `lifecycle store unavailable` | `--topology` only | **nothing on this page.** The volume never gets a lease and never serves. Starting walstore-chunk without `--workspace-lease` is refused; it is not an alternative deployment mode. |
 | exit 1, ends with `workspace move requires an existing RF1 volume` | lifecycle store without a volume record | fix the cluster spec below |
 
 **2. The volume record comes from the cluster spec.** There is no command that
