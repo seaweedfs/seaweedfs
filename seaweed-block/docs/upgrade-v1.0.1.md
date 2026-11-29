@@ -75,6 +75,8 @@ no move are needed.
    sudo mv /usr/local/bin/blockvolume.new /usr/local/bin/blockvolume
    ```
 
+   Update the installed blockvolume unit file together with the binary and run `systemctl daemon-reload`: v1.0.1's units list `79` in `RestartPreventExitStatus`, so leaving an old unit installed restarts a new holder after a recorded revocation and the no-restart fix is not in effect.
+
    The volumes still running keep their old process until they restart. From now on, any `blockvolume` on this host
    that starts again, planned or not (for example after a lease expiry, exit 75, or a crash), starts as v1.0.1. That
    is supported: it is the same restart.
