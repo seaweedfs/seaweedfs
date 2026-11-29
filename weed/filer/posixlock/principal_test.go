@@ -358,7 +358,7 @@ func TestManagerScopedTryLockRefusesALeaseThatHasAlreadyEnded(t *testing.T) {
 	}
 }
 
-func TestManagerSameGrantRenewalScansTheSessionAtMostOncePerQuarterTTL(t *testing.T) {
+func TestManagerSameGrantRenewalSkipsTheScanWhileKeysLastLongEnough(t *testing.T) {
 	m, clock, start := newScopedTestManager()
 	ss := Session{Principal: "a", Sid: 1}
 	lease := Lease{TTL: 16 * time.Second, NotAfter: start.Add(time.Hour), Grant: "g"}
@@ -366,19 +366,93 @@ func TestManagerSameGrantRenewalScansTheSessionAtMostOncePerQuarterTTL(t *testin
 	for _, key := range []string{"k1", "k2", "k3"} {
 		m.TryLock(key, lk, lease)
 	}
-	deadline := func(key string) time.Duration { return m.leases[ss][key].deadline.Sub(start) }
-
-	clock.Set(start.Add(10 * time.Second))
-	m.Renew("k1", ss, lease) // scans: every key now ends at 26s
-	clock.Set(start.Add(13 * time.Second))
-	m.Renew("k2", ss, lease) // within a quarter TTL of the scan: only k2 moves
-	if got := []time.Duration{deadline("k1"), deadline("k2"), deadline("k3")}; got[0] != 26*time.Second || got[1] != 29*time.Second || got[2] != 26*time.Second {
-		t.Fatalf("deadlines %v, want [26s 29s 26s]", got)
+	deadlines := func() []time.Duration {
+		var out []time.Duration
+		for _, key := range []string{"k1", "k2", "k3"} {
+			out = append(out, m.leases[ss][key].deadline.Sub(start))
+		}
+		return out
 	}
-	clock.Set(start.Add(14 * time.Second))
-	m.Renew("k1", ss, lease) // a quarter TTL after the scan: scans again
-	if got := []time.Duration{deadline("k1"), deadline("k2"), deadline("k3")}; got[0] != 30*time.Second || got[1] != 30*time.Second || got[2] != 30*time.Second {
-		t.Fatalf("deadlines %v, want [30s 30s 30s]", got)
+	steps := []struct {
+		at   time.Duration
+		key  string
+		want []time.Duration
+	}{
+		// Scans: every key ends at 26s.
+		{10 * time.Second, "k1", []time.Duration{26 * time.Second, 26 * time.Second, 26 * time.Second}},
+		// Every key still lasts 12s (three quarters of the TTL): only k2 moves.
+		{13 * time.Second, "k2", []time.Duration{26 * time.Second, 29 * time.Second, 26 * time.Second}},
+		{14 * time.Second, "k1", []time.Duration{30 * time.Second, 29 * time.Second, 26 * time.Second}},
+		// k3 would last less than 12s: scans again.
+		{14*time.Second + time.Millisecond, "k2", []time.Duration{30001 * time.Millisecond, 30001 * time.Millisecond, 30001 * time.Millisecond}},
+	}
+	for _, step := range steps {
+		clock.Set(start.Add(step.at))
+		m.Renew(step.key, ss, lease)
+		if got := deadlines(); !reflect.DeepEqual(got, step.want) {
+			t.Fatalf("after renewing %s at %v: deadlines %v, want %v", step.key, step.at, got, step.want)
+		}
+	}
+}
+
+func TestManagerSameGrantRenewalUnderALaterExpiringTokenScansAtOnce(t *testing.T) {
+	// A replacement token with the same id and grants but a later expiry must
+	// not leave the other keys on the old token's expiry.
+	m, clock, start := newScopedTestManager()
+	ss := Session{Principal: "a", Sid: 1}
+	expiring := Lease{TTL: 15 * time.Second, NotAfter: start.Add(2 * time.Second), Grant: "g"}
+	replaced := Lease{TTL: 15 * time.Second, NotAfter: start.Add(time.Hour), Grant: "g"}
+	lk := Range{Start: 0, End: 9, Type: Write, Sid: 1, Owner: 1, Principal: "a"}
+	probe := Range{Start: 0, End: 9, Type: Write, Sid: 9, Owner: 9, Principal: "probe"}
+	m.TryLock("k1", lk, expiring)
+	m.TryLock("k2", lk, expiring)
+	m.Renew("k1", ss, expiring) // every key ends at the token's expiry, 2s
+	clock.Set(start.Add(time.Second))
+	m.Renew("k1", ss, replaced)
+	clock.Set(start.Add(3 * time.Second))
+	if _, held := m.GetLk("k2", probe); !held {
+		t.Fatal("k2 expired with the old token although the replacement renewed its grant")
+	}
+}
+
+func TestManagerSameGrantRenewalScansAgainAfterAKeyIsLeasedForLess(t *testing.T) {
+	m, clock, start := newScopedTestManager()
+	ss := Session{Principal: "a", Sid: 1}
+	lease := Lease{TTL: 15 * time.Second, NotAfter: start.Add(time.Hour), Grant: "g"}
+	short := Lease{TTL: 15 * time.Second, NotAfter: start.Add(4 * time.Second), Grant: "g"}
+	lk := Range{Start: 0, End: 9, Type: Write, Sid: 1, Owner: 1, Principal: "a"}
+	probe := Range{Start: 0, End: 9, Type: Write, Sid: 9, Owner: 9, Principal: "probe"}
+	m.TryLock("k1", lk, lease)
+	m.Renew("k1", ss, lease) // floor at 15s
+	m.TryLock("k2", lk, short)
+	clock.Set(start.Add(time.Second))
+	m.Renew("k1", ss, lease) // k2 ends at 4s, below the floor: must scan
+	clock.Set(start.Add(5 * time.Second))
+	if _, held := m.GetLk("k2", probe); !held {
+		t.Fatal("k2 kept its shorter lease although its grant was renewed")
+	}
+}
+
+func TestManagerScopedKeepalivesWithoutLocksLeaveNoState(t *testing.T) {
+	m, _, start := newScopedTestManager()
+	lease := Lease{TTL: 15 * time.Second, NotAfter: start.Add(time.Hour), Grant: "g"}
+	for sid := uint64(1); sid <= 100; sid++ {
+		m.Renew("k", Session{Principal: "a", Sid: sid}, lease)
+	}
+	if len(m.floors) != 0 || len(m.leases) != 0 || len(m.bySession) != 0 {
+		t.Fatalf("keepalives of sessions without locks left state: %d floors, %d leases, %d sessions", len(m.floors), len(m.leases), len(m.bySession))
+	}
+	// A session's floors go with its last lease.
+	ss := Session{Principal: "a", Sid: 1}
+	lk := Range{Start: 0, End: 9, Type: Write, Sid: 1, Owner: 1, Principal: "a"}
+	m.TryLock("k", lk, lease)
+	m.Renew("k", ss, lease)
+	if len(m.floors[ss]) != 1 {
+		t.Fatalf("a renewing session should have one floor, got %v", m.floors[ss])
+	}
+	m.Unlock("k", lk)
+	if len(m.floors) != 0 || len(m.leases) != 0 {
+		t.Fatalf("unlocking the last lock left state: %v %v", m.floors, m.leases)
 	}
 }
 

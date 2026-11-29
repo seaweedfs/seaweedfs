@@ -22,9 +22,10 @@ import (
 // A scoped session is leased per key from its first acquisition: the lease ends
 // at the earlier of Lease.TTL after its last acquisition or renewal on that key
 // and Lease.NotAfter. A renewal also extends the session's other keys taken
-// under the same Lease.Grant, scanning them at most once per quarter TTL so a
-// mount renewing many keys one by one costs linear, not quadratic, work. Expired scoped locks are dropped before any
-// operation on their key, so they never block a new holder until the next sweep.
+// under the same Lease.Grant, skipping the scan while those keys already last
+// long enough, so a mount renewing many keys one by one costs linear, not
+// quadratic, work. Expired scoped locks are dropped before any operation on
+// their key, so they never block a new holder until the next sweep.
 type Manager struct {
 	mu        sync.Mutex
 	now       func() time.Time
@@ -32,7 +33,7 @@ type Manager struct {
 	bySession map[Session]map[string]bool      // session -> keys it currently holds locks on
 	lastSeen  map[Session]time.Time            // unscoped session -> last keepalive; only renewing sessions are leased
 	leases    map[Session]map[string]keyLease  // scoped session -> key -> lease
-	renewed   map[Session]map[string]time.Time // scoped session -> grant -> last renewal of all its keys
+	floors    map[Session]map[string]time.Time // scoped session -> grant -> deadline every live key under it reaches
 }
 
 // ErrLeaseEnded refuses a scoped lock whose lease would end before it is
@@ -81,7 +82,7 @@ func NewManagerWithClock(now func() time.Time) *Manager {
 		bySession: make(map[Session]map[string]bool),
 		lastSeen:  make(map[Session]time.Time),
 		leases:    make(map[Session]map[string]keyLease),
-		renewed:   make(map[Session]map[string]time.Time),
+		floors:    make(map[Session]map[string]time.Time),
 	}
 }
 
@@ -102,6 +103,7 @@ func (m *Manager) Renew(key string, ss Session, lease Lease) {
 	if l, held := m.leases[ss][key]; held {
 		l.deadline = m.deadline(lease)
 		m.leases[ss][key] = l
+		m.lowerFloor(ss, l)
 	}
 	m.renewGrant(ss, lease)
 }
@@ -321,7 +323,7 @@ func (m *Manager) ReleaseSession(ss Session) {
 	}
 	delete(m.bySession, ss)
 	delete(m.leases, ss)
-	delete(m.renewed, ss)
+	delete(m.floors, ss)
 }
 
 // live returns key's set after dropping the locks of scoped sessions whose
@@ -374,7 +376,18 @@ func (m *Manager) lease(ss Session, key string, lease Lease) {
 		keys = make(map[string]keyLease)
 		m.leases[ss] = keys
 	}
-	keys[key] = keyLease{deadline: m.deadline(lease), grant: lease.Grant}
+	l := keyLease{deadline: m.deadline(lease), grant: lease.Grant}
+	keys[key] = l
+	m.lowerFloor(ss, l)
+}
+
+// lowerFloor keeps ss's floor for l.grant at or below l's deadline, so a key
+// leased for less than the last same-grant renewal gave its peers is never
+// skipped by the next one.
+func (m *Manager) lowerFloor(ss Session, l keyLease) {
+	if f, ok := m.floors[ss][l.grant]; ok && l.deadline.Before(f) {
+		m.floors[ss][l.grant] = l.deadline
+	}
 }
 
 // deadline is the earlier of lease.TTL from now and lease.NotAfter.
@@ -390,31 +403,42 @@ func (m *Manager) deadline(lease Lease) time.Time {
 // A lease that has already ended stays ended even before it is swept, so when
 // a lease ends never depends on when the sweep runs.
 //
-// It scans the session's keys at most once per quarter lease.TTL per grant: a
-// mount that renews its keys one by one would otherwise cost a full scan per
-// key. Every key under the grant then ends no earlier than three quarters of a
-// TTL after the latest renewal, and the named key is always renewed in full.
+// A mount renews its keys one by one, and a scan per renewal would cost N² for
+// N keys. So the scan is skipped while every live key under the grant already
+// lasts until the earlier of lease's deadline and three quarters of a TTL from
+// now: the floor the last scan set, lowered by any key leased for less since.
+// A renewal with a later deadline than the floor, such as one under a
+// replacement token that expires later, scans as soon as the floor falls short.
 func (m *Manager) renewGrant(ss Session, lease Lease) {
-	if lease.Grant == "" {
+	keys := m.leases[ss]
+	if lease.Grant == "" || len(keys) == 0 {
 		return
 	}
 	now, deadline := m.now(), m.deadline(lease)
-	grants := m.renewed[ss]
-	if last, ok := grants[lease.Grant]; ok && now.Sub(last) < lease.TTL/4 {
+	enough := now.Add(lease.TTL * 3 / 4)
+	if deadline.Before(enough) {
+		enough = deadline
+	}
+	if f, ok := m.floors[ss][lease.Grant]; ok && !f.Before(enough) {
 		return
 	}
-	if grants == nil {
-		grants = make(map[string]time.Time)
-		m.renewed[ss] = grants
-	}
-	grants[lease.Grant] = now
-	keys := m.leases[ss]
+	renewed := false
 	for key, l := range keys {
 		if l.grant == lease.Grant && now.Before(l.deadline) {
 			l.deadline = deadline
 			keys[key] = l
+			renewed = true
 		}
 	}
+	if !renewed {
+		return
+	}
+	floors := m.floors[ss]
+	if floors == nil {
+		floors = make(map[string]time.Time)
+		m.floors[ss] = floors
+	}
+	floors[lease.Grant] = deadline
 }
 
 // afterRelease prunes the session index when ss no longer holds any lock on key,
@@ -452,7 +476,7 @@ func (m *Manager) deindex(ss Session, key string) {
 		delete(keys, key)
 		if len(keys) == 0 {
 			delete(m.leases, ss)
-			delete(m.renewed, ss)
+			delete(m.floors, ss)
 		}
 	}
 }
