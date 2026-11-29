@@ -330,15 +330,15 @@ type baseMark struct {
 	sent        map[string]bool
 }
 
-// maxFailedFolds bounds the failed folds a handle keeps over one base; at
-// most one of them can be stored over it.
+// maxFailedFolds bounds the failed folds a handle keeps over one base. A
+// merge reads the manifests of a fold it did not keep.
 const maxFailedFolds = 4
 
 // noteFailedFlush records the chunks a flush that failed over the current
 // base sent, and its fold (nil when the filer cannot hold it).
 func (fh *FileHandle) noteFailedFlush(f *chunkFold, sent []*filer_pb.FileChunk) {
 	fh.markBase(func(m *baseMark) {
-		if f != nil {
+		if f != nil && len(m.folds) < maxFailedFolds {
 			m.folds = append(m.folds[:len(m.folds):len(m.folds)], f)
 		}
 		inBase := make(map[string]bool, len(m.base.GetChunks()))
