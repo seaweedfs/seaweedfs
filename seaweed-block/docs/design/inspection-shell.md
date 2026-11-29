@@ -55,7 +55,7 @@ snapshots are explicit findings. Missing version, readiness or cut fields are
 reported as unavailable, with no inferred healthy default.
 
 The cleaning-result check reads `Chunk.Maintenance`: `passesOk`, optional
-`lastPass{atNs,planned,removed,error,headGen}`, `inProgress` and `currentStartNs`.
+`lastPass{atNs,planned,removed,error,headGen,headGenError}`, `inProgress` and `currentStartNs`.
 `removed` is the total number of removed chunks, roots and segments, not just
 chunks. `planned` is likewise the total planned removals. The row also shows
 `plannedChunks`, `plannedRoots`, `plannedSegments`, `removedChunks`,
@@ -63,8 +63,12 @@ chunks. `planned` is likewise the total planned removals. The row also shows
 backlog can be distinguished from chunk work. These six fields are counts of
 objects, not bytes; none replaces the corresponding total.
 An absent last pass or recorded error cannot become ok. Missing required fields,
-an unknown or zero cleaning HEAD generation, and an absent or null error field
-are unavailable. An explicit empty error is required for a completed pass.
+an unknown or zero cleaning HEAD generation without a diagnostic note, and an
+absent or null error field are unavailable. An explicit empty `error` is required
+for a completed pass. `headGenError` is a separate diagnostic: if cleaning
+completed but reading its HEAD generation failed, the row is `ok` and shows that
+note even with `headGen` zero. A nonempty `error` still reports a failed pass;
+the diagnostic never hides a cleaning failure.
 A pass still running is incomplete, with its start time shown. Older builds
 without Maintenance give an unavailable observation. Build revisions likewise
 depend on the master and holder publishing their revisions. This client does not

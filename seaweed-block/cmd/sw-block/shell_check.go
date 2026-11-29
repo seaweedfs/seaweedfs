@@ -55,6 +55,7 @@ type durableInspection struct {
 					Removed         *uint64 `json:"removed"`
 					Error           *string `json:"error"`
 					HeadGen         *uint64 `json:"headGen"`
+					HeadGenError    *string `json:"headGenError"`
 					PlannedChunks   *uint64 `json:"plannedChunks"`
 					PlannedRoots    *uint64 `json:"plannedRoots"`
 					PlannedSegments *uint64 `json:"plannedSegments"`
@@ -464,13 +465,17 @@ func (o *inspectionObservation) cleaning() checkFinding {
 			if p.AtNs == nil || p.Planned == nil || p.Removed == nil || p.HeadGen == nil || p.Error == nil || p.PlannedChunks == nil || p.PlannedRoots == nil || p.PlannedSegments == nil || p.RemovedChunks == nil || p.RemovedRoots == nil || p.RemovedSegments == nil {
 				return checkElsewhere("last cleaning result fields unavailable")
 			}
-			if *p.HeadGen == 0 {
+			if *p.HeadGen == 0 && (p.HeadGenError == nil || *p.HeadGenError == "") {
 				return checkElsewhere("cleaning HEAD generation unavailable; no observed cleaning pass")
 			}
 			if *p.AtNs <= 0 || *m.PassesOK == 0 {
 				return checkFail("no successful cleaning pass recorded")
 			}
-			return checkOK(fmt.Sprintf("last pass at_ns=%d planned=%d removed=%d plannedChunks=%d plannedRoots=%d plannedSegments=%d removedChunks=%d removedRoots=%d removedSegments=%d head_gen=%d passesOk=%d", *p.AtNs, *p.Planned, *p.Removed, *p.PlannedChunks, *p.PlannedRoots, *p.PlannedSegments, *p.RemovedChunks, *p.RemovedRoots, *p.RemovedSegments, *p.HeadGen, *m.PassesOK))
+			finding := fmt.Sprintf("last pass at_ns=%d planned=%d removed=%d plannedChunks=%d plannedRoots=%d plannedSegments=%d removedChunks=%d removedRoots=%d removedSegments=%d head_gen=%d passesOk=%d", *p.AtNs, *p.Planned, *p.Removed, *p.PlannedChunks, *p.PlannedRoots, *p.PlannedSegments, *p.RemovedChunks, *p.RemovedRoots, *p.RemovedSegments, *p.HeadGen, *m.PassesOK)
+			if p.HeadGenError != nil && *p.HeadGenError != "" {
+				finding += fmt.Sprintf(" headGenError=%q", *p.HeadGenError)
+			}
+			return checkOK(finding)
 		}
 		return checkFail("selected volume absent from durable status")
 	})

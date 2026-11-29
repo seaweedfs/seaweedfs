@@ -96,7 +96,7 @@ func TestShellCheckUsesTypedLeaseReadinessCutAndVersionAnswers(t *testing.T) {
 		{"healthy", ""}, {"disabled", "master.lifecycle"}, {"lease-expired", "volume.lease"}, {"lease-revoking", "volume.lease"}, {"lease-wrong-holder", "volume.lease"},
 		{"frontend-false", "volume.frontend"}, {"cut-pending", "volume.cut"}, {"snapshot-overdue", "volume.cut"}, {"missing-cut-fields", "volume.cut"}, {"version-missing", "versions.equal"}, {"version-mismatch", "versions.equal"},
 		{"cleaning-error", "volume.cleaning"}, {"cleaning-not-run", "volume.cleaning"}, {"cleaning-running", "volume.cleaning"}, {"cleaning-missing", "volume.cleaning"},
-		{"missing-cleaning-head-gen", "volume.cleaning"}, {"null-cleaning-head-gen", "volume.cleaning"}, {"missing-cleaning-breakdown", "volume.cleaning"}, {"retention-only", "volume.cleaning"}, {"missing-cleaning-error", "volume.cleaning"}, {"null-cleaning-error", "volume.cleaning"}, {"completed-empty", ""}, {"no-chunk-store", "volume.cut"},
+		{"missing-cleaning-head-gen", "volume.cleaning"}, {"null-cleaning-head-gen", "volume.cleaning"}, {"missing-cleaning-breakdown", "volume.cleaning"}, {"retention-only", "volume.cleaning"}, {"missing-cleaning-error", "volume.cleaning"}, {"null-cleaning-error", "volume.cleaning"}, {"completed-empty", ""}, {"completed-head-gen-note", ""}, {"failed-head-gen-note", "volume.cleaning"}, {"no-chunk-store", "volume.cut"},
 	} {
 		t.Run(tc.mode, func(t *testing.T) {
 			ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -127,7 +127,7 @@ func TestShellCheckUsesTypedLeaseReadinessCutAndVersionAnswers(t *testing.T) {
 					delete(stats, "PendingUnresolved")
 				}
 				chunk := map[string]any{"Attached": true, "Stats": stats, "ScheduledSnapshot": map[string]any{"snapshot_overdue": tc.mode == "snapshot-overdue", "lastFailure": map[string]any{"code": "remote_unavailable"}}}
-				lastPass := map[string]any{"atNs": time.Now().UnixNano(), "planned": 11, "removed": 6, "plannedChunks": 3, "plannedRoots": 5, "plannedSegments": 3, "removedChunks": 2, "removedRoots": 1, "removedSegments": 3, "error": "", "headGen": 7}
+				lastPass := map[string]any{"atNs": time.Now().UnixNano(), "planned": 11, "removed": 6, "plannedChunks": 3, "plannedRoots": 5, "plannedSegments": 3, "removedChunks": 2, "removedRoots": 1, "removedSegments": 3, "error": "", "headGen": 7, "headGenError": ""}
 				if tc.mode == "retention-only" || tc.mode == "completed-empty" {
 					lastPass["planned"] = 0
 					lastPass["removed"] = 0
@@ -143,6 +143,13 @@ func TestShellCheckUsesTypedLeaseReadinessCutAndVersionAnswers(t *testing.T) {
 				}
 				if tc.mode == "missing-cleaning-breakdown" {
 					delete(lastPass, "removedRoots")
+				}
+				if tc.mode == "completed-head-gen-note" || tc.mode == "failed-head-gen-note" {
+					lastPass["headGen"] = 0
+					lastPass["headGenError"] = "HEAD read unavailable after completed cleaning"
+				}
+				if tc.mode == "failed-head-gen-note" {
+					lastPass["error"] = "cleaning failed"
 				}
 				if tc.mode == "retention-only" {
 					lastPass["headGen"] = 0
@@ -216,6 +223,11 @@ func TestShellCheckUsesTypedLeaseReadinessCutAndVersionAnswers(t *testing.T) {
 			}
 			if code != 3 {
 				t.Fatalf("expected incomplete only for missing filer, exit=%d out=%s", code, &out)
+			}
+			if tc.mode == "completed-head-gen-note" {
+				if finding := rows["volume.cleaning"].Finding; !strings.Contains(finding, "HEAD read unavailable after completed cleaning") {
+					t.Fatalf("completed cleaning lost generation-read note: %s", finding)
+				}
 			}
 			if tc.mode == "healthy" {
 				finding := rows["volume.cleaning"].Finding
