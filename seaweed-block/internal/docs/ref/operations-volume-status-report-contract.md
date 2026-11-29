@@ -152,6 +152,7 @@ The contract should produce an append-only JSON object with these sections.
   - `operational`
   - `closed`
   - `evidence`
+  - `chunk` (optional): the holder's chunk-layer status for `walstore-chunk` volumes; absent for plain `walstore`.
 
 ### Residue
 

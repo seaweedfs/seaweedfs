@@ -122,6 +122,12 @@ These are narrow alpha claims tied to documented gates. See
 
 ## Known issues
 
+- The master's node evidence currently sets `ready` and `schedulable` to true
+  for registered nodes. Without a Kubernetes node-evidence overlay, these values
+  and the derived node-ready status do not prove host readiness or scheduling
+  eligibility; check the Kubernetes Node itself. Tracked for v1.1.0 in
+  [issue #762](https://github.com/seaweedfs/seaweed-block/issues/762).
+
 - In v1.0.0, cleanup evidence without `cleanup_observed_at` can incorrectly
   report a `SwBlockVolume` deletion as releasable despite the status projection's
   15-minute evidence age bound ([#188](https://github.com/seaweedfs/seaweed-block/issues/188)).

@@ -116,6 +116,9 @@ type DurableReport struct {
 	HeadLSN         uint64 `json:"head_lsn"`
 	Closed          bool   `json:"closed"`
 	Evidence        string `json:"evidence,omitempty"`
+
+	// Chunk preserves the holder's chunk-layer status for walstore-chunk volumes.
+	Chunk *durable.ChunkStatus `json:"chunk,omitempty"`
 }
 
 type ResidueReport struct {
@@ -287,6 +290,7 @@ func durableSnapshots(statuses []durable.VolumeStatus) []DurableReport {
 			HeadLSN:         st.HeadLSN,
 			Closed:          st.Closed,
 			Evidence:        st.Evidence,
+			Chunk:           st.Chunk,
 		})
 	}
 	return out
