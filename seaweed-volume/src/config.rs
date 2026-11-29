@@ -1157,48 +1157,20 @@ fn parse_security_config_with_env(path: &str, env: EnvLookup<'_>) -> SecurityCon
         if trimmed.starts_with('#') || trimmed.is_empty() {
             continue;
         }
-        if trimmed == "[jwt.signing.read]" {
-            section = Section::JwtSigningRead;
-            continue;
-        }
-        if trimmed == "[jwt.signing]" {
-            section = Section::JwtSigning;
-            continue;
-        }
-        if trimmed == "[https.client]" {
-            section = Section::HttpsClient;
-            continue;
-        }
-        if trimmed == "[grpc]" {
-            section = Section::Grpc;
-            continue;
-        }
-        if trimmed == "[https.volume]" {
-            section = Section::HttpsVolume;
-            continue;
-        }
-        if trimmed == "[grpc.volume]" {
-            section = Section::GrpcVolume;
-            continue;
-        }
-        if trimmed == "[tls]" {
-            section = Section::Tls;
-            continue;
-        }
-        if trimmed == "[guard]" {
-            section = Section::Guard;
-            continue;
-        }
-        if trimmed == "[access]" {
-            section = Section::Access;
-            continue;
-        }
-        if trimmed == "[fips]" {
-            section = Section::Fips;
-            continue;
-        }
-        if trimmed.starts_with('[') {
-            section = Section::None;
+        if let Some(header) = section_header(trimmed) {
+            section = match header {
+                "[jwt.signing.read]" => Section::JwtSigningRead,
+                "[jwt.signing]" => Section::JwtSigning,
+                "[https.client]" => Section::HttpsClient,
+                "[grpc]" => Section::Grpc,
+                "[https.volume]" => Section::HttpsVolume,
+                "[grpc.volume]" => Section::GrpcVolume,
+                "[tls]" => Section::Tls,
+                "[guard]" => Section::Guard,
+                "[access]" => Section::Access,
+                "[fips]" => Section::Fips,
+                _ => Section::None,
+            };
             continue;
         }
 
@@ -1303,6 +1275,20 @@ fn parse_security_config_with_env(path: &str, env: EnvLookup<'_>) -> SecurityCon
     cfg.file_read = true;
 
     cfg
+}
+
+/// The table header on a trimmed security.toml line, without the trailing
+/// comment TOML allows after it (`[fips] # policy` is `[fips]`), or `None`
+/// when the line is not a header. None of the sections read here has a `#`
+/// in its name.
+fn section_header(trimmed: &str) -> Option<&str> {
+    if !trimmed.starts_with('[') {
+        return None;
+    }
+    let header = trimmed
+        .split_once('#')
+        .map_or(trimmed, |(header, _)| header);
+    Some(header.trim_end())
 }
 
 /// Reads the right-hand side of `key = value` the way TOML (and so Go) does:
@@ -2337,6 +2323,24 @@ previous_key = "read-old"
 
         std::fs::write(tmp.path(), "[fips]\nmode = [\"strict\"]\n").unwrap();
         assert!(resolve_fips_setting_with_env(path, &fake_env(&[])).is_err());
+    }
+
+    #[test]
+    fn test_section_headers_with_a_trailing_comment() {
+        use seaweed_common::fips::FipsMode;
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        let text = "[fips] # deployment policy\nmode = \"on\"\n\
+                    [jwt.signing]   # comment\nkey = \"secret\"\n\
+                    [other] # not read\nkey = \"ignored\"\n";
+        std::fs::write(tmp.path(), text).unwrap();
+        let path = tmp.path().to_str().unwrap();
+        assert!(text.parse::<toml::Table>().is_ok(), "TOML, as Go reads it");
+
+        let cfg = parse_security_config_with_env(path, &fake_env(&[]));
+        assert_eq!(cfg.fips_mode.as_deref(), Some("on"));
+        assert_eq!(cfg.jwt_signing_key, b"secret");
+        let setting = resolve_fips_setting_with_env(path, &fake_env(&[])).unwrap();
+        assert_eq!(setting.mode, FipsMode::On);
     }
 
     #[test]
