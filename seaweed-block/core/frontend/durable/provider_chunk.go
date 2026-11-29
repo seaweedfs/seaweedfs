@@ -64,8 +64,11 @@ const (
 	// chunkAuthorityPoll is how often a volume awaiting authority checks
 	// the projection.
 	chunkAuthorityPoll = 20 * time.Millisecond
-	// chunkAttachTimeout bounds one deferred attach attempt; a failed
-	// attempt is retried after chunkAttachRetry.
+	// chunkAttachTimeout bounds each remote call of a deferred attach
+	// attempt (the attach check, the layout Start, and the layer's remote
+	// reads), never the attempt's volume-sized local work, which reports
+	// RecoveryAttach progress instead. A failed attempt is retried after
+	// chunkAttachRetry.
 	chunkAttachTimeout = 30 * time.Second
 	chunkAttachRetry   = time.Second
 )
@@ -265,9 +268,9 @@ func (p *DurableProvider) chunkAuthorityWait(volumeID string, h *volHandle, gen 
 			h.attachMu.Unlock()
 			return
 		}
-		ctx, cancel := context.WithTimeout(waitCtx, chunkAttachTimeout)
-		err := p.attachChunk(ctx, volumeID, h)
-		cancel()
+		// No bound on the attempt as a whole: each remote call carries
+		// chunkAttachTimeout, local work reports progress.
+		err := p.attachChunk(waitCtx, volumeID, h)
 		if err == nil {
 			err = chunkFenced(volumeID, h)
 		}
@@ -468,7 +471,7 @@ func (p *DurableProvider) newChunkLayer(ctx context.Context, volumeID string, h 
 	}
 	if check := p.cfg.ChunkAttachCheck; check != nil {
 		g := ChunkGeometry{NumBlocks: uint64(ws.NumBlocks()), BlockSize: uint32(ws.BlockSize()), ChunkBlocks: p.cfg.ChunkBlocks}
-		cctx, cancel := context.WithCancel(ctx)
+		cctx, cancel := context.WithTimeout(ctx, chunkAttachTimeout)
 		stop := context.AfterFunc(p.closeCtx, cancel)
 		err := check(cctx, volumeID, g)
 		stop()
@@ -486,7 +489,9 @@ func (p *DurableProvider) newChunkLayer(ctx context.Context, volumeID string, h 
 	if e != nil {
 		return nil, e
 	}
-	layoutHead, err = startLayoutRoot(ctx, ws, st, layout.HolderID{Epoch: proj.Epoch, Holder: holder})
+	sctx, scancel := context.WithTimeout(ctx, chunkAttachTimeout)
+	layoutHead, err = startLayoutRoot(sctx, ws, st, layout.HolderID{Epoch: proj.Epoch, Holder: holder})
+	scancel()
 	if err != nil {
 		return nil, err
 	}
@@ -532,6 +537,7 @@ func (p *DurableProvider) newChunkLayer(ctx context.Context, volumeID string, h 
 		CreatedThisStart:    h.fresh && h.createdThisStart,
 		ReadMissTimeout:     p.cfg.ChunkReadMissTimeout,
 		HydrationWorkers:    p.cfg.ChunkHydrationWorkers,
+		AttachProgress:      p.attachProgress(),
 		HydrationQueueDepth: p.cfg.ChunkHydrationQueueDepth,
 		UploadConcurrency:   p.cfg.ChunkUploadConcurrency,
 		PayloadMemoryBudget: p.cfg.ChunkPayloadMemoryBudget,
@@ -573,6 +579,23 @@ func (p *DurableProvider) newChunkLayer(ctx context.Context, volumeID string, h 
 	return layer, err
 }
 
+// attachProgress reports one attach attempt's completed local work to the
+// host's recovery progress callback as RecoveryAttach. Each attempt counts
+// from zero: a retry that redoes the same work reports nothing new to the
+// host's high-water mark, so an attach that keeps failing never renews the
+// inactivity window. nil without a callback.
+func (p *DurableProvider) attachProgress() func(uint64) {
+	report := p.cfg.RecoveryProgress
+	if report == nil {
+		return nil
+	}
+	var done uint64 // one attempt's; the layer reports from one goroutine
+	return func(n uint64) {
+		done += n
+		report(storage.RecoveryAttach, done)
+	}
+}
+
 // closeBoundRemote ends every remote call when the provider closes, so a
 // shutdown never waits on the remote for an attach or a cut. While an
 // attach runs, its calls also end with the attach caller's context.
@@ -596,6 +619,10 @@ func (r *closeBoundRemote) bind(ctx context.Context) (context.Context, func()) {
 	attach := r.attach
 	r.mu.Unlock()
 	c, cancel := context.WithCancel(ctx)
+	if attach != nil {
+		// An attach's remote call is bounded on its own, not by the attempt.
+		c, cancel = context.WithTimeout(ctx, chunkAttachTimeout)
+	}
 	stops := []func() bool{context.AfterFunc(r.done, cancel)}
 	if attach != nil {
 		stops = append(stops, context.AfterFunc(attach, cancel))

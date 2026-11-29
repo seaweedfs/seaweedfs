@@ -331,6 +331,13 @@ type chunkLayerConfig struct {
 	ReadMissTimeout time.Duration
 	// HydrationWorkers bounds layer-owned fetches (0 defaults to 2).
 	HydrationWorkers int
+	// AttachProgress, when set, observes the attach's completed local work
+	// (HEAD entries copied and marked, presence entries loaded): the HEAD copy
+	// as one report, the per-entry loops in batches of 256, and the rest at
+	// the end of the attempt, failed or not. n is the work completed
+	// since the previous call within this attach. It reports completed work
+	// only, never time. It must not call storage.
+	AttachProgress func(n uint64)
 	// HydrationQueueDepth bounds distinct queued/in-flight chunks (0 defaults to 64).
 	HydrationQueueDepth int
 	// Bitmap persists the legacy dirty-since-HEAD bitmap. Required for v2;

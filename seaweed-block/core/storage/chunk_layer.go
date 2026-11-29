@@ -54,7 +54,32 @@ type chunkHooks struct {
 
 const defaultReadMissTimeout = 30 * time.Second
 
+// attachProgress batches an attach's completed local work for
+// chunkLayerConfig.AttachProgress: a report once 256 entries completed.
+type attachProgress struct {
+	report  func(uint64)
+	pending uint64
+}
+
+func (a *attachProgress) add(n uint64) {
+	if a.report == nil {
+		return
+	}
+	a.pending += n
+	if a.pending >= 256 {
+		a.flush()
+	}
+}
+
+func (a *attachProgress) flush() {
+	if a.report != nil && a.pending > 0 {
+		a.report(a.pending)
+		a.pending = 0
+	}
+}
+
 type chunkLayerImpl struct {
+	attachProgress attachProgress // attach only; loadPresence reports through it
 	// capMu serializes pre-copy admission and its recent measurements.
 	precopyFreeze  func(uint64, time.Time, chunkCutStats) bool
 	precopyPrepare func(context.Context) (func(), error)
@@ -256,6 +281,8 @@ func attachChunkLayerImpl(s *WALStore, remote chunkRemote, cfg chunkLayerConfig)
 		syncDirFn:   syncDir,
 	}
 	l.chunkMut = make([]atomic.Uint64, l.numChunks)
+	l.attachProgress = attachProgress{report: cfg.AttachProgress}
+	defer l.attachProgress.flush() // work completed by a failed attempt still counts
 	var nb8 [8]byte
 	if _, err := rand.Read(nb8[:]); err != nil {
 		return nil, err
@@ -269,6 +296,7 @@ func attachChunkLayerImpl(s *WALStore, remote chunkRemote, cfg chunkLayerConfig)
 		return nil, fmt.Errorf("storage: chunk layer attach: read HEAD: %w", err)
 	}
 	l.head = copyHead(head)
+	l.attachProgress.add(uint64(len(head.Chunks)))
 	l.remoteLSN = head.RemoteLSN
 	// A HEAD that already belongs to a newer epoch or a competing holder is
 	// never used as this holder's publication guard.
@@ -295,6 +323,7 @@ func attachChunkLayerImpl(s *WALStore, remote chunkRemote, cfg chunkLayerConfig)
 		for idx := range head.Chunks {
 			l.absent[idx] = true
 			l.absentGen[idx]++
+			l.attachProgress.add(1)
 		}
 		l.presenceVer++
 		if cfg.CreatedThisStart {
@@ -1873,6 +1902,7 @@ func (l *chunkLayerImpl) loadPresence() error {
 		default:
 			return fmt.Errorf("storage: chunk presence: bad line %q", sc.Text())
 		}
+		l.attachProgress.add(1)
 	}
 	l.savedPresVer = l.presenceVer
 	return sc.Err()
