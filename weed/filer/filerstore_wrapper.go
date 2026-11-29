@@ -421,6 +421,14 @@ func (fsw *FilerStoreWrapper) ListDirectoryPrefixedEntries(ctx context.Context, 
 	return lastFileName, err
 }
 
+// ListsFullPages reports whether a listing of dirPath that ends short of its
+// limit has reached the end of the directory: the store that holds the
+// directory says so (FullPageListingStore).
+func (fsw *FilerStoreWrapper) ListsFullPages(dirPath util.FullPath) bool {
+	store, ok := fsw.getActualStore(dirPath + "/").(FullPageListingStore)
+	return ok && store.ListsFullPages()
+}
+
 // ScanEntries delegates to the default store. With path-specific stores
 // configured, entries below dirPath could live in several stores and one
 // snapshot per store is not one snapshot, so the scan is declined. Hard links

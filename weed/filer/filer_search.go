@@ -75,6 +75,18 @@ func (f *Filer) StreamListDirectoryEntries(ctx context.Context, p util.FullPath,
 	return
 }
 
+// ListsFullPages reports whether a page of p's listing that comes back short
+// of its limit is the last one (FullPageListingStore). The pages are refilled
+// for the entries that expire (doListValidEntries) or miss the name pattern on
+// the way, so what leaves one short is the store running out of names.
+func (f *Filer) ListsFullPages(p util.FullPath) bool {
+	if strings.HasSuffix(string(p), "/") && len(p) > 1 {
+		p = p[0 : len(p)-1]
+	}
+	fsw, ok := f.Store.(*FilerStoreWrapper)
+	return ok && fsw.ListsFullPages(p)
+}
+
 func (f *Filer) doListPatternMatchedEntries(ctx context.Context, p util.FullPath, startFileName string, inclusive bool, limit int64, prefix, restNamePattern string, namePatternExclude string, eachEntryFunc ListEachEntryFunc) (missedCount int64, lastFileName string, err error) {
 
 	if len(restNamePattern) == 0 && len(namePatternExclude) == 0 {

@@ -278,13 +278,15 @@ func (store *TikvStore) ListDirectoryPrefixedEntries(ctx context.Context, dirPat
 			}
 			fileName := store.getNameFromKey(key)
 			if fileName == "" {
-				if err := iter.Next(); err != nil {
+				if nextErr := iter.Next(); nextErr != nil {
+					err = nextErr
 					break
 				}
 				continue
 			}
 			if fileName == startFileName && !includeStartFile {
-				if err := iter.Next(); err != nil {
+				if nextErr := iter.Next(); nextErr != nil {
+					err = nextErr
 					break
 				}
 				continue
@@ -313,7 +315,8 @@ func (store *TikvStore) ListDirectoryPrefixedEntries(ctx context.Context, dirPat
 				if deleteErr := store.deleteExpiredEntry(ctx, entry.FullPath); deleteErr != nil {
 					glog.V(0).InfofCtx(ctx, "failed to delete expired entry %s: %v", entry.FullPath, deleteErr)
 				}
-				if err := iter.Next(); err != nil {
+				if nextErr := iter.Next(); nextErr != nil {
+					err = nextErr
 					break
 				}
 				continue
@@ -374,6 +377,14 @@ func (store *TikvStore) CommitTransaction(ctx context.Context) error {
 		return commitError(tx.Commit(context.Background()))
 	}
 	return nil
+}
+
+// ListsFullPages: a listing iterates the directory's keys until it has handed
+// over the limit or the keys end; an expired entry it deletes on the way does
+// not count toward the limit, and an iterator that fails ends the listing with
+// its error, not with a short page.
+func (store *TikvStore) ListsFullPages() bool {
+	return true
 }
 
 // IsolatesTransactions: every entry and KV call takes the transaction its

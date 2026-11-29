@@ -35,6 +35,12 @@ type LevelDBStore struct {
 	db *leveldb_handle.DB
 }
 
+// ListsFullPages: a listing iterates the directory's keys until it has handed
+// over the limit or the keys end, and skips none of them.
+func (store *LevelDBStore) ListsFullPages() bool {
+	return true
+}
+
 func (store *LevelDBStore) GetName() string {
 	return "leveldb"
 }

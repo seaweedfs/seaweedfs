@@ -84,10 +84,13 @@ func (fs *FilerServer) ListEntries(req *filer_pb.ListEntriesRequest, stream file
 	}
 	sentSnapshot := false
 	var listErr error
+	// whether a page that comes back short is the last one
+	fullPages := fs.filer.ListsFullPages(util.FullPath(req.Directory))
 	for limit > 0 {
-		var hasEntries bool
+		// entries this page handed over, the hidden ones included
+		var seen int
 		lastFileName, listErr = fs.filer.StreamListDirectoryEntries(stream.Context(), util.FullPath(req.Directory), lastFileName, includeLastFile, int64(paginationLimit), req.Prefix, "", "", func(entry *filer.Entry) (bool, error) {
-			hasEntries = true
+			seen++
 			if scopeHideListEntry(stream.Context(), req.Directory, entry.Name()) {
 				return true, nil
 			}
@@ -128,7 +131,11 @@ func (fs *FilerServer) ListEntries(req *filer_pb.ListEntriesRequest, stream file
 		if err != nil {
 			return err
 		}
-		if !hasEntries {
+		// An empty page ends the listing. So does a short one from a store
+		// that fills its pages: it ran out of names, and one more scan from
+		// the last name would return nothing. Any other store is asked until
+		// a page comes back empty.
+		if seen == 0 || fullPages && seen < paginationLimit {
 			break
 		}
 

@@ -60,6 +60,16 @@ type UnorderedListingStore interface {
 	ListsUnordered() bool
 }
 
+// FullPageListingStore is implemented by a store whose directory listings hand
+// over as many entries as the limit allows whenever the directory has that
+// many left, so a listing that ends short of its limit has reached the end of
+// the directory. A store says so itself, once its listing has been checked: one
+// that cuts a page of names to the limit and then drops the names whose entry
+// is gone or expired (the Redis stores) ends a page short with names behind it.
+type FullPageListingStore interface {
+	ListsFullPages() bool
+}
+
 // EntryScanner is an optional FilerStore capability: visit every entry at and
 // below dirPath, in any order, from one consistent snapshot of the store.
 //
