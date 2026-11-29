@@ -1,0 +1,103 @@
+package meta_log_purge
+
+import (
+	"context"
+	"errors"
+	"reflect"
+	"testing"
+	"time"
+
+	"github.com/seaweedfs/seaweedfs/weed/filer"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+)
+
+func TestKeepFromUsesRetentionDayStart(t *testing.T) {
+	runNow := time.Date(2026, 3, 20, 15, 30, 0, 0, time.UTC)
+	from, byCursor := keepFrom(runNow, 7*day, 0)
+	if want := time.Date(2026, 3, 13, 0, 0, 0, 0, time.UTC); !from.Equal(want) || byCursor {
+		t.Fatalf("keepFrom = %v %v, want %v false", from, byCursor, want)
+	}
+}
+
+func TestKeepFromHonorsOlderCursor(t *testing.T) {
+	runNow := time.Date(2026, 3, 20, 15, 30, 0, 0, time.UTC)
+	cursor := time.Date(2026, 3, 1, 10, 0, 0, 0, time.UTC).UnixNano()
+	from, byCursor := keepFrom(runNow, 7*day, cursor)
+	if want := time.Date(2026, 3, 1, 0, 0, 0, 0, time.UTC); !from.Equal(want) || !byCursor {
+		t.Fatalf("keepFrom = %v %v, want %v true", from, byCursor, want)
+	}
+	newer := time.Date(2026, 3, 19, 0, 0, 0, 0, time.UTC).UnixNano()
+	if from, byCursor = keepFrom(runNow, 7*day, newer); byCursor || !from.Equal(time.Date(2026, 3, 13, 0, 0, 0, 0, time.UTC)) {
+		t.Fatalf("a newer cursor moved the floor to %v", from)
+	}
+}
+
+func TestPurgeableDaysKeepsFloorDayAndSkipsOtherNames(t *testing.T) {
+	from := time.Date(2026, 3, 13, 0, 0, 0, 0, time.UTC)
+	names := []string{"2026-03-11", "2026-03-12", "2026-03-13", "2026-03-14", "notes", "2026-3-1"}
+	got := purgeableDays(names, from)
+	if want := []string{"2026-03-11", "2026-03-12"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("purgeableDays = %v, want %v", got, want)
+	}
+}
+
+func TestMaxPathTTL(t *testing.T) {
+	fc := filer.NewFilerConf()
+	for _, rule := range []*filer_pb.FilerConf_PathConf{
+		{LocationPrefix: "/a/", Ttl: "3d"},
+		{LocationPrefix: "/b/", Ttl: "2w"},
+		{LocationPrefix: "/c/", Replication: "001"},
+	} {
+		if err := fc.SetLocationConf(rule); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := maxPathTTL(fc); got != 14*day {
+		t.Fatalf("maxPathTTL = %v, want %v", got, 14*day)
+	}
+}
+
+func TestRetentionTakesLongest(t *testing.T) {
+	r := retention{duration: 7 * day, reason: "min_retention_days"}
+	r.atLeast(3*day, "short")
+	r.atLeast(31*day, "lifecycle")
+	r.atLeast(15*day, "ttl")
+	if r.duration != 31*day || r.reason != "lifecycle" {
+		t.Fatalf("retention = %+v", r)
+	}
+}
+
+func TestFailingRegisteredFloorStopsRun(t *testing.T) {
+	saved := retentionFloors
+	t.Cleanup(func() { retentionFloors = saved })
+	retentionFloors = nil
+	RegisterRetentionFloor("long", func(ctx context.Context) (time.Duration, error) { return 90 * day, nil })
+	newFakeFiler(t).withClient(t, func(client filer_pb.SeaweedFilerClient) {
+		r, err := storeRetention(context.Background(), client, filer.NewFilerConf(), 7*day)
+		if err != nil || r.duration != 90*day || r.reason != "long" {
+			t.Fatalf("storeRetention = %+v, %v", r, err)
+		}
+		RegisterRetentionFloor("broken", func(ctx context.Context) (time.Duration, error) { return 0, errors.New("unavailable") })
+		if _, err := storeRetention(context.Background(), client, filer.NewFilerConf(), 7*day); err == nil {
+			t.Fatal("a failing floor did not stop the run")
+		}
+	})
+}
+
+func TestOldestLiveCursorIgnoresStaleFiles(t *testing.T) {
+	runNow := time.Date(2026, 3, 20, 0, 0, 0, 0, time.UTC)
+	f := newFakeFiler(t)
+	live := time.Date(2026, 3, 2, 0, 0, 0, 0, time.UTC).UnixNano()
+	stale := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC).UnixNano()
+	older := time.Date(2026, 2, 25, 0, 0, 0, 0, time.UTC).UnixNano()
+	f.put(cursorDirs[0], "cursors-1.json", runNow.Add(-day), `{"rules":{"/a/":{"ts_ns":`+itoa(live)+`},"/b/":{"ts_ns":0}}}`)
+	f.put(cursorDirs[0], "cursors-2.json", runNow.Add(-30*day), `{"rules":{"/a/":{"ts_ns":`+itoa(stale)+`}}}`)
+	f.put(cursorDirs[1], "shard-03.json", runNow.Add(-2*day), `{"version":1,"shard_id":3,"ts_ns":`+itoa(older)+`}`)
+	f.put(cursorDirs[1], "full-pass.json", runNow.Add(-day), `{"version":1,"started_at_ns":1}`)
+	f.withClient(t, func(client filer_pb.SeaweedFilerClient) {
+		got, err := oldestLiveCursorNs(context.Background(), client, runNow)
+		if err != nil || got != older {
+			t.Fatalf("oldestLiveCursorNs = %d, %v, want %d", got, err, older)
+		}
+	})
+}

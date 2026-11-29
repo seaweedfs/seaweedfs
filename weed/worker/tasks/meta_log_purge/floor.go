@@ -1,0 +1,209 @@
+package meta_log_purge
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
+	"sync"
+	"time"
+
+	"github.com/seaweedfs/seaweedfs/weed/filer"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3lifecycle/dailyrun"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3lifecycle/engine"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3lifecycle/scheduler"
+	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
+)
+
+const (
+	logDayLayout = "2006-01-02"
+	day          = 24 * time.Hour
+	// A cursor not saved for this long belongs to a job that is not running,
+	// so it does not hold the log back.
+	cursorStaleAfter = 7 * day
+)
+
+// cursorDirs hold the saved positions of the jobs that replay the metadata log.
+var cursorDirs = []string{
+	filer.DirectoryEtcSeaweedFS + "/filer_ttl",
+	dailyrun.CursorDir,
+}
+
+// RetentionFloor reports how long the metadata log must be kept for a feature
+// the job does not know about.
+type RetentionFloor func(ctx context.Context) (time.Duration, error)
+
+var (
+	retentionFloorsLock sync.Mutex
+	retentionFloors     []namedFloor
+)
+
+type namedFloor struct {
+	name  string
+	floor RetentionFloor
+}
+
+// RegisterRetentionFloor adds a minimum retention every run honors. A floor
+// that returns an error stops the run before anything is purged.
+func RegisterRetentionFloor(name string, floor RetentionFloor) {
+	retentionFloorsLock.Lock()
+	defer retentionFloorsLock.Unlock()
+	retentionFloors = append(retentionFloors, namedFloor{name: name, floor: floor})
+}
+
+type retention struct {
+	duration time.Duration
+	reason   string
+}
+
+func (r *retention) atLeast(d time.Duration, reason string) {
+	if d > r.duration {
+		r.duration, r.reason = d, reason
+	}
+}
+
+// storeRetention is the longest time the store's metadata log must reach back.
+func storeRetention(ctx context.Context, client filer_pb.SeaweedFilerClient, fc *filer.FilerConf, minRetention time.Duration) (retention, error) {
+	r := retention{duration: minRetention, reason: "min_retention_days"}
+	if ttl := maxPathTTL(fc); ttl > 0 {
+		r.atLeast(ttl+day, "filer.conf TTL")
+	}
+	lifecycleTTL, err := maxLifecycleTTL(ctx, client)
+	if err != nil {
+		return r, err
+	}
+	if lifecycleTTL > 0 {
+		r.atLeast(lifecycleTTL+day, "S3 lifecycle rules")
+	}
+	retentionFloorsLock.Lock()
+	floors := append([]namedFloor(nil), retentionFloors...)
+	retentionFloorsLock.Unlock()
+	for _, f := range floors {
+		d, err := f.floor(ctx)
+		if err != nil {
+			return r, fmt.Errorf("%s: %w", f.name, err)
+		}
+		r.atLeast(d, f.name)
+	}
+	return r, nil
+}
+
+func maxPathTTL(fc *filer.FilerConf) time.Duration {
+	var longest time.Duration
+	for _, location := range fc.ToProto().Locations {
+		ttl, err := needle.ReadTTL(location.GetTtl())
+		if err != nil {
+			continue
+		}
+		if d := time.Duration(ttl.ToSeconds()) * time.Second; d > longest {
+			longest = d
+		}
+	}
+	return longest
+}
+
+func maxLifecycleTTL(ctx context.Context, client filer_pb.SeaweedFilerClient) (time.Duration, error) {
+	conf, err := client.GetFilerConfiguration(ctx, &filer_pb.GetFilerConfigurationRequest{})
+	if err != nil {
+		return 0, fmt.Errorf("filer configuration: %w", err)
+	}
+	bucketsPath := conf.GetDirBuckets()
+	if bucketsPath == "" {
+		bucketsPath = "/buckets"
+	}
+	inputs, _, err := scheduler.LoadCompileInputs(ctx, client, bucketsPath)
+	if errors.Is(err, filer_pb.ErrNotFound) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, fmt.Errorf("load lifecycle rules: %w", err)
+	}
+	if len(inputs) == 0 {
+		return 0, nil
+	}
+	eng := engine.New()
+	eng.Compile(inputs, engine.CompileOptions{PriorStates: scheduler.AllActivePriorStates(inputs)})
+	return engine.MaxEffectiveTTL(eng.Snapshot()), nil
+}
+
+type savedCursor struct {
+	TsNs  int64 `json:"ts_ns"`
+	Rules map[string]struct {
+		TsNs int64 `json:"ts_ns"`
+	} `json:"rules"`
+}
+
+// oldestLiveCursorNs is the oldest position a running replay job still has
+// to read from, or 0 when there is none.
+func oldestLiveCursorNs(ctx context.Context, client filer_pb.SeaweedFilerClient, runNow time.Time) (int64, error) {
+	var oldest int64
+	note := func(tsNs int64) {
+		if tsNs > 0 && (oldest == 0 || tsNs < oldest) {
+			oldest = tsNs
+		}
+	}
+	for _, dir := range cursorDirs {
+		var names []string
+		err := filer_pb.SeaweedList(ctx, client, dir, "", func(entry *filer_pb.Entry, isLast bool) error {
+			if entry.IsDirectory || runNow.Sub(time.Unix(entry.GetAttributes().GetMtime(), 0)) > cursorStaleAfter {
+				return nil
+			}
+			names = append(names, entry.Name)
+			return nil
+		}, "", false, math.MaxInt32)
+		if errors.Is(err, filer_pb.ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			return 0, fmt.Errorf("list %s: %w", dir, err)
+		}
+		for _, name := range names {
+			content, err := filer.ReadInsideFiler(ctx, client, dir, name)
+			if errors.Is(err, filer_pb.ErrNotFound) {
+				continue
+			}
+			if err != nil {
+				return 0, fmt.Errorf("read %s/%s: %w", dir, name, err)
+			}
+			var c savedCursor
+			if err := json.Unmarshal(content, &c); err != nil {
+				return 0, fmt.Errorf("decode %s/%s: %w", dir, name, err)
+			}
+			note(c.TsNs)
+			for _, rule := range c.Rules {
+				note(rule.TsNs)
+			}
+		}
+	}
+	return oldest, nil
+}
+
+// keepFrom is the start of the oldest log day to keep: the day holding
+// runNow-retention, or the day of an older live cursor.
+func keepFrom(runNow time.Time, retention time.Duration, oldestCursorNs int64) (time.Time, bool) {
+	from := runNow.UTC().Add(-retention)
+	byCursor := false
+	if oldestCursorNs > 0 {
+		if cursor := time.Unix(0, oldestCursorNs).UTC(); cursor.Before(from) {
+			from, byCursor = cursor, true
+		}
+	}
+	return from.Truncate(day), byCursor
+}
+
+// purgeableDays are the log day names whose whole day ends before from.
+func purgeableDays(names []string, from time.Time) []string {
+	var days []string
+	for _, name := range names {
+		t, err := time.Parse(logDayLayout, name)
+		if err != nil {
+			continue
+		}
+		if !t.Add(day).After(from) {
+			days = append(days, name)
+		}
+	}
+	return days
+}
