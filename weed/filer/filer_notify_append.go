@@ -95,6 +95,64 @@ func (f *Filer) metaLogReplicationFor(ruleReplication string) string {
 	return util.Nvl(f.metaLogTargetReplication, f.metaLogReplication, ruleReplication)
 }
 
+// metaLogAssignRequests lists the assigns to try, in order, for a metadata log
+// piece: the meta log collection, then the collection the log uses without
+// it, so a meta log collection that cannot grow does not stall the log.
+func (f *Filer) metaLogAssignRequests(targetFile string, size int) []*operation.VolumeAssignRequest {
+	diskType, rule := f.resolveMetadataLogAssignDiskType(targetFile)
+	request := &operation.VolumeAssignRequest{
+		Count:               1,
+		Collection:          f.metaLogCollectionFor(rule.Collection),
+		Replication:         f.metaLogReplicationFor(rule.Replication),
+		DiskType:            diskType,
+		WritableVolumeCount: rule.VolumeGrowthCount,
+		ExpectedDataSize:    uint64(size),
+	}
+	if f.metaLogTargetCollection == "" {
+		return []*operation.VolumeAssignRequest{request}
+	}
+	request.WritableVolumeCount = f.metaLogVolumeGrowthCount
+	shared := *request
+	shared.Collection = util.Nvl(f.metaLogCollection, rule.Collection)
+	shared.Replication = util.Nvl(f.metaLogReplication, rule.Replication)
+	shared.WritableVolumeCount = rule.VolumeGrowthCount
+	if shared.Collection == request.Collection {
+		return []*operation.VolumeAssignRequest{request}
+	}
+	return []*operation.VolumeAssignRequest{request, &shared}
+}
+
+var (
+	metaLogOwnAssignBudget = 10 * time.Second
+	metaLogOwnAssignPause  = time.Minute
+)
+
+// assignMetaLogPiece gives the meta log collection a bounded share of the
+// assign budget, since a collection that cannot grow can keep answering with
+// retryable errors. After it fails, pieces go straight to the fallback for a
+// while instead of waiting on it again at every flush, until the fallback
+// fails too.
+func (f *Filer) assignMetaLogPiece(ctx context.Context, requests []*operation.VolumeAssignRequest) (*operation.AssignResult, error) {
+	if len(requests) == 1 {
+		return operation.Assign(ctx, f.GetMaster, f.masterGrpcDialOption(), requests[0])
+	}
+	if time.Now().UnixNano() >= f.metaLogOwnAssignPausedUntil.Load() {
+		ownCtx, cancel := context.WithTimeout(ctx, metaLogOwnAssignBudget)
+		assignResult, err := operation.Assign(ownCtx, f.GetMaster, f.masterGrpcDialOption(), requests[0])
+		cancel()
+		if err == nil || ctx.Err() != nil {
+			return assignResult, err
+		}
+		glog.V(1).Infof("assign metadata log piece in collection %q: %v; using %q for %v", requests[0].Collection, err, requests[1].Collection, metaLogOwnAssignPause)
+		f.metaLogOwnAssignPausedUntil.Store(time.Now().Add(metaLogOwnAssignPause).UnixNano())
+	}
+	assignResult, err := operation.Assign(ctx, f.GetMaster, f.masterGrpcDialOption(), requests[1])
+	if err != nil {
+		f.metaLogOwnAssignPausedUntil.Store(0)
+	}
+	return assignResult, err
+}
+
 func (f *Filer) assignAndUpload(ctx context.Context, targetFile string, data []byte) (*operation.AssignResult, *operation.UploadResult, error) {
 	// Consecutive events repeat whole chunk lists, but the uploader only
 	// samples the first bytes before deciding to compress.
@@ -103,18 +161,7 @@ func (f *Filer) assignAndUpload(ctx context.Context, targetFile string, data []b
 		data, isCompressed = compressed, true
 	}
 
-	// assign a volume location
-	diskType, rule := f.resolveMetadataLogAssignDiskType(targetFile)
-	assignRequest := &operation.VolumeAssignRequest{
-		Count:               1,
-		Collection:          f.metaLogCollectionFor(rule.Collection),
-		Replication:         f.metaLogReplicationFor(rule.Replication),
-		DiskType:            diskType,
-		WritableVolumeCount: rule.VolumeGrowthCount,
-		ExpectedDataSize:    uint64(len(data)),
-	}
-
-	assignResult, err := operation.Assign(ctx, f.GetMaster, f.masterGrpcDialOption(), assignRequest)
+	assignResult, err := f.assignMetaLogPiece(ctx, f.metaLogAssignRequests(targetFile, len(data)))
 	if err != nil {
 		return nil, nil, fmt.Errorf("AssignVolume: %w", err)
 	}

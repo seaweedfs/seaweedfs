@@ -55,6 +55,8 @@ storage_class = "STANDARD_IA"
 #   000 has only one copy, copy_1
 #   010 and 001 has two copies, copy_2
 #   011 has only 3 copies, copy_3
+# The filer's metadata log collection grows by metaLog.volumeGrowthCount in
+# filer.toml instead; volume servers keep room for both by default (-max=10).
 [master.volume_growth]
 copy_1 = 7                # create 1 x 7 = 7 actual volumes
 copy_2 = 6                # create 2 x 6 = 12 actual volumes

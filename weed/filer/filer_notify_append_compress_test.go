@@ -11,12 +11,16 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/seaweedfs/seaweedfs/weed/operation"
@@ -132,4 +136,140 @@ func TestMetaLogPieceUploadsIncompressibleAsIs(t *testing.T) {
 	assert.Equal(t, data, piece.body)
 	assert.Zero(t, uploadResult.Gzip)
 	assert.Equal(t, uint32(len(data)), uploadResult.Size)
+}
+
+type fullCollectionMaster struct {
+	assignMaster
+	full     string
+	fullErr  error
+	attempts atomic.Int32
+}
+
+func (m *fullCollectionMaster) Assign(ctx context.Context, req *master_pb.AssignRequest) (*master_pb.AssignResponse, error) {
+	if req.Collection == m.full {
+		if m.attempts.Add(1) == 1 {
+			m.requests <- req
+		}
+		if m.fullErr != nil {
+			return nil, m.fullErr
+		}
+		return nil, fmt.Errorf("no free volumes left for collection %s", m.full)
+	}
+	return m.assignMaster.Assign(ctx, req)
+}
+
+func TestMetaLogPieceFallsBackWhenMetaCollectionIsFull(t *testing.T) {
+	volume := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusCreated)
+		_ = json.NewEncoder(w).Encode(operation.UploadResult{Size: 1})
+	}))
+	t.Cleanup(volume.Close)
+
+	master := &fullCollectionMaster{
+		assignMaster: assignMaster{
+			collectionDeleteMaster: collectionDeleteMaster{calls: make(chan collectionDeleteCall, 1)},
+			volumeUrl:              strings.TrimPrefix(volume.URL, "http://"),
+			requests:               make(chan *master_pb.AssignRequest, 2),
+		},
+		full: "filer-meta",
+	}
+	f, _ := newFilerWithMaster(t, master)
+	f.GrpcDialOption = grpc.WithTransportCredentials(insecure.NewCredentials())
+	f.metaLogTargetCollection = "filer-meta"
+	f.metaLogTargetReplication = "001"
+	f.metaLogVolumeGrowthCount = 2
+	f.metaLogCollection = "mydata"
+
+	_, _, err := f.assignAndUpload(context.Background(), string(appendTestLog), []byte("x"))
+	require.NoError(t, err)
+
+	own, shared := <-master.requests, <-master.requests
+	assert.Equal(t, "filer-meta", own.GetCollection())
+	assert.Equal(t, "001", own.GetReplication())
+	assert.Equal(t, uint32(2), own.GetWritableVolumeCount())
+	assert.Equal(t, "mydata", shared.GetCollection())
+	assert.Empty(t, shared.GetReplication())
+	assert.Zero(t, shared.GetWritableVolumeCount(), "the shared collection keeps its own growth count")
+}
+
+func TestMetaLogPieceFallsBackWhileMetaCollectionKeepsGrowing(t *testing.T) {
+	budget := metaLogOwnAssignBudget
+	metaLogOwnAssignBudget = time.Second
+	t.Cleanup(func() { metaLogOwnAssignBudget = budget })
+
+	volume := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusCreated)
+		_ = json.NewEncoder(w).Encode(operation.UploadResult{Size: 1})
+	}))
+	t.Cleanup(volume.Close)
+
+	master := &fullCollectionMaster{
+		assignMaster: assignMaster{
+			collectionDeleteMaster: collectionDeleteMaster{calls: make(chan collectionDeleteCall, 1)},
+			volumeUrl:              strings.TrimPrefix(volume.URL, "http://"),
+			requests:               make(chan *master_pb.AssignRequest, 3),
+		},
+		full:    "meta",
+		fullErr: status.Error(codes.ResourceExhausted, "no writable volumes for meta, volume growth in progress"),
+	}
+	f, _ := newFilerWithMaster(t, master)
+	f.GrpcDialOption = grpc.WithTransportCredentials(insecure.NewCredentials())
+	f.metaLogTargetCollection = "meta"
+	f.metaLogCollection = "mydata"
+
+	start := time.Now()
+	_, _, err := f.assignAndUpload(context.Background(), string(appendTestLog), []byte("x"))
+	require.NoError(t, err)
+	assert.Less(t, time.Since(start), 5*time.Second, "the fallback must not wait for the whole assign budget")
+	assert.Equal(t, "meta", (<-master.requests).GetCollection())
+	assert.Equal(t, "mydata", (<-master.requests).GetCollection())
+
+	attempts := master.attempts.Load()
+	_, _, err = f.assignAndUpload(context.Background(), string(appendTestLog), []byte("x"))
+	require.NoError(t, err)
+	assert.Equal(t, "mydata", (<-master.requests).GetCollection())
+	assert.Equal(t, attempts, master.attempts.Load(), "the next piece skips the collection that just failed")
+}
+
+func TestMetaLogPieceRetriesMetaCollectionWhenFallbackFails(t *testing.T) {
+	volume := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusCreated)
+		_ = json.NewEncoder(w).Encode(operation.UploadResult{Size: 1})
+	}))
+	t.Cleanup(volume.Close)
+
+	master := &fullCollectionMaster{
+		assignMaster: assignMaster{
+			collectionDeleteMaster: collectionDeleteMaster{calls: make(chan collectionDeleteCall, 1)},
+			volumeUrl:              strings.TrimPrefix(volume.URL, "http://"),
+			requests:               make(chan *master_pb.AssignRequest, 2),
+		},
+		full: "mydata",
+	}
+	f, _ := newFilerWithMaster(t, master)
+	f.GrpcDialOption = grpc.WithTransportCredentials(insecure.NewCredentials())
+	f.metaLogTargetCollection = "meta"
+	f.metaLogCollection = "mydata"
+	f.metaLogOwnAssignPausedUntil.Store(time.Now().Add(time.Hour).UnixNano())
+
+	_, _, err := f.assignAndUpload(context.Background(), string(appendTestLog), []byte("x"))
+	require.Error(t, err)
+	assert.Equal(t, "mydata", (<-master.requests).GetCollection())
+
+	_, _, err = f.assignAndUpload(context.Background(), string(appendTestLog), []byte("x"))
+	require.NoError(t, err, "a failed fallback ends the pause on the meta collection")
+	assert.Equal(t, "meta", (<-master.requests).GetCollection())
+}
+
+func TestMetaLogAssignWithoutOwnCollection(t *testing.T) {
+	f := &Filer{metaLogCollection: "mydata", metaLogVolumeGrowthCount: 2}
+	requests := f.metaLogAssignRequests(string(appendTestLog), 1)
+	require.Len(t, requests, 1)
+	assert.Equal(t, "mydata", requests[0].Collection)
+	assert.Zero(t, requests[0].WritableVolumeCount, "the growth count is only for the meta log collection")
+
+	f.metaLogTargetCollection = "mydata"
+	requests = f.metaLogAssignRequests(string(appendTestLog), 1)
+	require.Len(t, requests, 1)
+	assert.Equal(t, uint32(2), requests[0].WritableVolumeCount)
 }
