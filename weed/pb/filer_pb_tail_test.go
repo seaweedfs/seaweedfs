@@ -604,3 +604,75 @@ func TestChunkReplayCheckpointSurvivesReconnect(t *testing.T) {
 		t.Fatalf("expected subscribes at 100 then 101, got %v", sinceNs)
 	}
 }
+
+// A consumer reporting ErrStopFollowing is ending the subscription, not failing
+// one event: the follow must return it instead of routing it through the per
+// event error modes, and must leave the cursor behind the event it did not
+// apply so a later subscriber replays from there.
+func TestStopFollowingEndsStreamAndKeepsCursor(t *testing.T) {
+	const firstTs = int64(100)
+	const secondTs = int64(200)
+
+	option := &MetadataFollowOption{
+		ClientName:     "syncFrom_A_To_B",
+		StartTsNs:      firstTs,
+		EventErrorType: DontLogError,
+	}
+	stream := &fakeSubscribeStream{
+		responses: []*filer_pb.SubscribeMetadataResponse{
+			{Directory: "/watched", TsNs: secondTs, EventNotification: &filer_pb.EventNotification{NewEntry: &filer_pb.Entry{Name: "stop"}}},
+			{Directory: "/watched", TsNs: secondTs + 1, EventNotification: &filer_pb.EventNotification{NewEntry: &filer_pb.Entry{Name: "next"}}},
+		},
+	}
+
+	var seen int
+	fn := makeSubscribeMetadataFunc(option, func(resp *filer_pb.SubscribeMetadataResponse) error {
+		seen++
+		if seen == 1 {
+			return fmt.Errorf("%w: metadata cache is shut down", ErrStopFollowing)
+		}
+		t.Error("the stream kept delivering events after the consumer asked to stop")
+		return nil
+	})
+
+	err := fn(&fakeFilerClient{stream: stream})
+	if !errors.Is(err, ErrStopFollowing) {
+		t.Fatalf("expected the follow to end with ErrStopFollowing, got %v", err)
+	}
+	if seen != 1 {
+		t.Fatalf("events processed = %d, want 1", seen)
+	}
+	if option.StartTsNs != firstTs {
+		t.Fatalf("StartTsNs advanced to %d past the stopped event, want it to stay at %d", option.StartTsNs, firstTs)
+	}
+}
+
+// Cancelling the caller's context must end the stream, so a consumer can
+// quiesce the follow before closing what the events are applied to.
+func TestParentContextCancelEndsStream(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	option := &MetadataFollowOption{
+		ClientName:     "syncFrom_A_To_B",
+		EventErrorType: DontLogError,
+		ParentContext:  ctx,
+	}
+	fn := makeSubscribeMetadataFunc(option, func(resp *filer_pb.SubscribeMetadataResponse) error {
+		return nil
+	})
+
+	done := make(chan error, 1)
+	go func() {
+		done <- fn(&blockingFilerClient{})
+	}()
+
+	cancel()
+
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("the follow ended cleanly after its parent context was cancelled; it must report the failure")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("cancelling ParentContext did not end the subscription")
+	}
+}

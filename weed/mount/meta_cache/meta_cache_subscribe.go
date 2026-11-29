@@ -2,6 +2,8 @@ package meta_cache
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"io"
 	"strings"
 
@@ -45,7 +47,14 @@ func mergeProcessors(mainProcessor func(resp *filer_pb.SubscribeMetadataResponse
 	}
 }
 
-func SubscribeMetaEvents(mc *MetaCache, selfSignature int32, client filer_pb.FilerClient, lookupFn wdclient.LookupFileIdFunctionType, dir string, lastTsNs int64, skipSelfEvents bool, onRetry func(lastTsNs int64, err error), followers ...*MetadataFollower) error {
+// SubscribeMetaEvents keeps the meta cache current by following the filer's
+// metadata log until ctx is cancelled, the cache is closed, the stream ends
+// cleanly, or the process exits. Cancelling ctx is how a mount quiesces the
+// follow before closing the cache it writes into.
+func SubscribeMetaEvents(ctx context.Context, mc *MetaCache, selfSignature int32, client filer_pb.FilerClient, lookupFn wdclient.LookupFileIdFunctionType, dir string, lastTsNs int64, skipSelfEvents bool, onRetry func(lastTsNs int64, err error), followers ...*MetadataFollower) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 
 	var prefixes []string
 	for _, follower := range followers {
@@ -61,7 +70,15 @@ func SubscribeMetaEvents(mc *MetaCache, selfSignature int32, client filer_pb.Fil
 				}
 			}
 		}
-		return mc.ApplyMetadataResponse(context.Background(), resp, SubscriberMetadataResponseApplyOptions)
+		err := mc.ApplyMetadataResponse(context.Background(), resp, SubscriberMetadataResponseApplyOptions)
+		if errors.Is(err, ErrClosed) {
+			// The cache is gone: no event can be applied to it and no retry
+			// helps. Report it as the end of the subscription rather than as a
+			// failed event, which under the mount's FatalOnError would abort a
+			// process that is only unmounting.
+			return fmt.Errorf("%w: %w", pb.ErrStopFollowing, err)
+		}
+		return err
 	}
 
 	prefix := dir
@@ -83,6 +100,7 @@ func SubscribeMetaEvents(mc *MetaCache, selfSignature int32, client filer_pb.Fil
 		StartTsNs:              lastTsNs,
 		StopTsNs:               0,
 		EventErrorType:         pb.FatalOnError,
+		ParentContext:          ctx,
 	}
 	// A nil lookup asks for decoded events instead: a keyless mount cannot
 	// read raw metadata-log chunks with its entry-scoped volume tokens.
@@ -92,9 +110,21 @@ func SubscribeMetaEvents(mc *MetaCache, selfSignature int32, client filer_pb.Fil
 		}
 	}
 	util.RetryUntil("followMetaUpdates", func() error {
+		if err := ctx.Err(); err != nil {
+			return fmt.Errorf("%w: %w", pb.ErrStopFollowing, err)
+		}
 		metadataFollowOption.ClientEpoch++
 		return pb.WithFilerClientFollowMetadata(client, metadataFollowOption, mergeProcessors(processEventFn, followers...))
 	}, func(err error) bool {
+		// A cancelled context is the common case here, and it does not arrive
+		// wrapped: the stream's own gRPC Canceled status surfaces bare. Without
+		// this the stop is logged as a gap, the retry callback wipes every cached
+		// listing on that assumption, and the loop sleeps before its own check
+		// ends it — so a clean unmount would read as a metadata failure.
+		if ctx.Err() != nil || errors.Is(err, ErrClosed) || errors.Is(err, pb.ErrStopFollowing) {
+			glog.V(0).Infof("follow metadata updates stopped: %v", err)
+			return false
+		}
 		if onRetry != nil {
 			onRetry(metadataFollowOption.StartTsNs, err)
 		}

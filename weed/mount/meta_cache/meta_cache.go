@@ -70,7 +70,10 @@ type MetaCache struct {
 	invalidateWorker *util.AsyncBatchWorker[EntryInvalidation]
 }
 
-var errMetaCacheClosed = errors.New("metadata cache is shut down")
+// ErrClosed reports that the metadata cache is shut down, so no event can be
+// applied to it any more. Consumers distinguish it from a storage failure:
+// retrying an event against a closed cache cannot succeed.
+var ErrClosed = errors.New("metadata cache is shut down")
 
 type MetadataResponseApplyOptions struct {
 	NotifyDirectories bool
@@ -923,7 +926,7 @@ func (mc *MetaCache) enqueueApplyRequest(req metadataApplyRequest) error {
 	mc.applyStateMu.Lock()
 	if mc.applyClosed {
 		mc.applyStateMu.Unlock()
-		return errMetaCacheClosed
+		return ErrClosed
 	}
 	// Release the mutex before the potentially-blocking channel send so that
 	// Shutdown can still acquire it to set applyClosed when the channel is full.
@@ -932,7 +935,7 @@ func (mc *MetaCache) enqueueApplyRequest(req metadataApplyRequest) error {
 	case mc.applyCh <- req:
 		return nil
 	case <-mc.applyDone:
-		return errMetaCacheClosed
+		return ErrClosed
 	}
 }
 
@@ -955,7 +958,7 @@ func (mc *MetaCache) drainApplyCh() {
 	for {
 		select {
 		case req := <-mc.applyCh:
-			req.done <- errMetaCacheClosed
+			req.done <- ErrClosed
 			close(req.done)
 		default:
 			return
