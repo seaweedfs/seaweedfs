@@ -183,3 +183,18 @@ func TestFilerCursorPersister_FullPassRejectsUnknownVersion(t *testing.T) {
 	_, _, err := (&FilerCursorPersister{Store: store}).LoadFullPass(context.Background())
 	assert.Error(t, err)
 }
+
+func TestFilerCursorPersister_UnchangedCursorStillRewritten(t *testing.T) {
+	store := newFakeStore()
+	p := &FilerCursorPersister{Store: store}
+	c := Cursor{TsNs: 1700000000_000000123}
+	require.NoError(t, p.Save(context.Background(), 3, c))
+	first := string(store.files[store.key(CursorDir, cursorFileName(3))])
+	time.Sleep(time.Millisecond)
+	require.NoError(t, p.Save(context.Background(), 3, c))
+	assert.NotEqual(t, first, string(store.files[store.key(CursorDir, cursorFileName(3))]), "an unchanged cursor must still rewrite its file so its mtime advances")
+	got, found, err := p.Load(context.Background(), 3)
+	require.NoError(t, err)
+	require.True(t, found)
+	assert.Equal(t, c, got)
+}

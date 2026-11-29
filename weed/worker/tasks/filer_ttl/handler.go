@@ -12,8 +12,6 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/plugin_pb"
 	pluginworker "github.com/seaweedfs/seaweedfs/weed/plugin/worker"
-	"github.com/seaweedfs/seaweedfs/weed/security"
-	"github.com/seaweedfs/seaweedfs/weed/wdclient"
 	"google.golang.org/grpc"
 )
 
@@ -83,20 +81,15 @@ func (h *Handler) Detect(ctx context.Context, request *plugin_pb.RunDetectionReq
 	if request.JobType != "" && request.JobType != jobType {
 		return fmt.Errorf("job type %q is not handled by filer ttl handler", request.JobType)
 	}
-	var filers []pb.ServerAddress
-	for _, address := range request.GetClusterContext().GetFilerAddresses() {
-		if address != "" {
-			filers = append(filers, pb.ServerAddress(address))
-		}
-	}
+	filers := pluginworker.ClusterFilerAddresses(request.GetClusterContext())
 	if len(filers) == 0 {
 		_ = sender.SendActivity(pluginworker.BuildDetectorActivity("skipped", "no filer addresses in cluster context", nil))
 		return sender.SendComplete(&plugin_pb.DetectionComplete{JobType: jobType, Success: true})
 	}
 	var proposals []*plugin_pb.JobProposal
 	var readErrors []string
-	for _, address := range h.oneFilerPerStore(ctx, filers, sender) {
-		client := &adminFilerClient{address: address, grpcDialOption: h.grpcDialOption}
+	for _, address := range pluginworker.OneFilerPerStore(ctx, filers, h.grpcDialOption, sender) {
+		client := &pluginworker.AdminFilerClient{Address: address, GrpcDialOption: h.grpcDialOption}
 		fc, err := filer.ReadFilerConfFromClient(ctx, client, client)
 		if err != nil {
 			readErrors = append(readErrors, fmt.Sprintf("filer %s: %v", address, err))
@@ -130,54 +123,6 @@ func (h *Handler) Detect(ctx context.Context, request *plugin_pb.RunDetectionReq
 	})
 }
 
-// adminFilerClient reaches one filer with the admin token, so filer.conf is
-// read from that filer's own store, including a chunk-backed one.
-type adminFilerClient struct {
-	address        pb.ServerAddress
-	grpcDialOption grpc.DialOption
-}
-
-func (c *adminFilerClient) WithFilerClient(streamingMode bool, fn func(filer_pb.SeaweedFilerClient) error) error {
-	return pb.WithGrpcFilerClient(streamingMode, 0, c.address, c.grpcDialOption, security.FilerAdminToken, fn)
-}
-
-func (c *adminFilerClient) AdjustedUrl(location *filer_pb.Location) string { return location.Url }
-
-func (c *adminFilerClient) GetDataCenter() string { return "" }
-
-func (c *adminFilerClient) GetLookupFileIdFunction() wdclient.LookupFileIdFunctionType {
-	return filer.LookupFn(c)
-}
-
-// oneFilerPerStore keeps the first reachable filer of each store signature:
-// filers sharing a store share its rows, and a filer with its own store has
-// rows no other filer's job removes.
-func (h *Handler) oneFilerPerStore(ctx context.Context, filers []pb.ServerAddress, sender pluginworker.DetectionSender) []pb.ServerAddress {
-	seen := make(map[int32]bool)
-	var picked []pb.ServerAddress
-	for _, address := range filers {
-		var signature int32
-		err := pb.WithGrpcFilerClient(false, 0, address, h.grpcDialOption, security.FilerAdminToken, func(client filer_pb.SeaweedFilerClient) error {
-			resp, err := client.GetFilerConfiguration(ctx, &filer_pb.GetFilerConfigurationRequest{})
-			if err != nil {
-				return err
-			}
-			signature = resp.Signature
-			return nil
-		})
-		if err != nil {
-			_ = sender.SendActivity(pluginworker.BuildDetectorActivity("filer_unreachable", fmt.Sprintf("filer %s: %v", address, err), nil))
-			continue
-		}
-		if seen[signature] {
-			continue
-		}
-		seen[signature] = true
-		picked = append(picked, address)
-	}
-	return picked
-}
-
 func (h *Handler) Execute(ctx context.Context, request *plugin_pb.ExecuteJobRequest, sender pluginworker.ExecutionSender) error {
 	if request == nil || request.Job == nil || sender == nil {
 		return fmt.Errorf("execute: nil request/job/sender")
@@ -189,7 +134,7 @@ func (h *Handler) Execute(ctx context.Context, request *plugin_pb.ExecuteJobRequ
 	if address == "" {
 		return fmt.Errorf("execute: missing %s in job parameters", filerAddressParam)
 	}
-	client := &adminFilerClient{address: pb.ServerAddress(address), grpcDialOption: h.grpcDialOption}
+	client := &pluginworker.AdminFilerClient{Address: pb.ServerAddress(address), GrpcDialOption: h.grpcDialOption}
 
 	_ = sender.SendProgress(&plugin_pb.JobProgressUpdate{
 		JobId: request.Job.JobId, JobType: jobType,

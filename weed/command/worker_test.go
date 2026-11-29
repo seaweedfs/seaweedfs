@@ -21,6 +21,7 @@ func TestWorkerDefaultJobTypes(t *testing.T) {
 		"erasure_coding",
 		"filer_ttl",
 		"iceberg_maintenance",
+		"meta_log_purge",
 		"s3_lifecycle",
 		"vacuum",
 		"volume_balance",
