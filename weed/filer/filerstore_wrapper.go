@@ -29,6 +29,8 @@ type VirtualFilerStore interface {
 	DeleteHardLink(ctx context.Context, hardLinkId HardLinkId) error
 	DeleteOneEntry(ctx context.Context, entry *Entry) error
 	InsertEntryKnownAbsent(ctx context.Context, entry *Entry) error
+	InsertEntryReplaces(ctx context.Context, entry *Entry, existing *Entry) error
+	UpdateEntryReplaces(ctx context.Context, entry *Entry, existing *Entry) error
 	AddPathSpecificStore(path string, storeId string, store FilerStore)
 	OnBucketCreation(bucket string)
 	OnBucketDeletion(bucket string)
@@ -150,6 +152,19 @@ func (fsw *FilerStoreWrapper) Initialize(configuration util.Configuration, prefi
 }
 
 func (fsw *FilerStoreWrapper) InsertEntry(ctx context.Context, entry *Entry) error {
+	return fsw.insertEntry(ctx, entry, nil, false)
+}
+
+// InsertEntryReplaces stores entry at a path the caller has read and found
+// holding existing. The write works out from that read what hard link the name
+// leaves behind, instead of reading the path a second time to learn it. Where
+// existing is nil the caller did not read the path, so this reads it like
+// InsertEntry; a caller that found it empty says so with InsertEntryKnownAbsent.
+func (fsw *FilerStoreWrapper) InsertEntryReplaces(ctx context.Context, entry *Entry, existing *Entry) error {
+	return fsw.insertEntry(ctx, entry, existing, existing != nil)
+}
+
+func (fsw *FilerStoreWrapper) insertEntry(ctx context.Context, entry *Entry, existing *Entry, existingKnown bool) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -170,7 +185,7 @@ func (fsw *FilerStoreWrapper) InsertEntry(ctx context.Context, entry *Entry) err
 			entry.FullPath, entry.HardLinkId, entry.HardLinkCounter)
 	}
 
-	replacedLink, err := fsw.writeWithHardLink(ctx, entry, actualStore.InsertEntry)
+	replacedLink, err := fsw.writeWithHardLink(ctx, entry, existing, existingKnown, actualStore.InsertEntry)
 	if err != nil {
 		return err
 	}
@@ -179,7 +194,10 @@ func (fsw *FilerStoreWrapper) InsertEntry(ctx context.Context, entry *Entry) err
 }
 
 // InsertEntryKnownAbsent skips the pre-insert FindEntry path when the caller has
-// already established that the target path does not exist.
+// already established that the target path does not exist. It skips it for an
+// entry with a hard link too, where InsertEntryReplaces reads the path again: a
+// name the store does not hold joins its file's names, and no name there leaves
+// a link to drop.
 func (fsw *FilerStoreWrapper) InsertEntryKnownAbsent(ctx context.Context, entry *Entry) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -223,6 +241,18 @@ func (fsw *FilerStoreWrapper) InsertEntryKnownAbsent(ctx context.Context, entry 
 }
 
 func (fsw *FilerStoreWrapper) UpdateEntry(ctx context.Context, entry *Entry) error {
+	return fsw.updateEntry(ctx, entry, nil, false)
+}
+
+// UpdateEntryReplaces updates entry at a path the caller has read and found
+// holding existing, saving the read that would otherwise learn from the store
+// what hard link the name had before. As in InsertEntryReplaces, a nil existing
+// leaves the write to read the path itself.
+func (fsw *FilerStoreWrapper) UpdateEntryReplaces(ctx context.Context, entry *Entry, existing *Entry) error {
+	return fsw.updateEntry(ctx, entry, existing, existing != nil)
+}
+
+func (fsw *FilerStoreWrapper) updateEntry(ctx context.Context, entry *Entry, existing *Entry, existingKnown bool) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -243,7 +273,7 @@ func (fsw *FilerStoreWrapper) UpdateEntry(ctx context.Context, entry *Entry) err
 			entry.FullPath, entry.HardLinkId, entry.HardLinkCounter)
 	}
 
-	replacedLink, err := fsw.writeWithHardLink(ctx, entry, actualStore.UpdateEntry)
+	replacedLink, err := fsw.writeWithHardLink(ctx, entry, existing, existingKnown, actualStore.UpdateEntry)
 	if err != nil {
 		return err
 	}

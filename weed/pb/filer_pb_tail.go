@@ -59,6 +59,11 @@ type MetadataFollowOption struct {
 	// durably processed watermark while StartTsNs keeps tracking positions the
 	// stream has merely seen.
 	GetResumeTsNs func() int64
+	// ParentContext bounds the subscription itself. Cancelling it ends the
+	// stream, so a consumer that is shutting down can quiesce the follow
+	// before closing what the events are applied to. Nil follows the stream's
+	// own lifetime, which is the subscription call alone.
+	ParentContext context.Context
 	// Resubscribe, when closed, drops the stream with ErrResubscribe so the
 	// caller's reconnect loop resubscribes from GetResumeTsNs and replays the
 	// events still pinning the processed watermark. Target-side job failures
@@ -70,6 +75,15 @@ type MetadataFollowOption struct {
 // ErrResubscribe ends a metadata follow when the consumer asked for the
 // stream to drop so the reconnect replays what the resume watermark pins.
 var ErrResubscribe = errors.New("resubscribe to replay events behind the failed offset")
+
+// ErrStopFollowing ends a metadata follow because the consumer reported a
+// condition that no later event on this stream can get past — a metadata cache
+// that has been closed, for one. Unlike the errors that reach the event error
+// modes, it is not a failure of one event but the end of the subscription, so
+// it leaves the stream instead of being logged per event. It also keeps a
+// consumer's FatalOnError from firing on its own shutdown: the mount exiting is
+// not a fatal condition.
+var ErrStopFollowing = errors.New("stop following metadata")
 
 type ProcessMetadataFunc func(resp *filer_pb.SubscribeMetadataResponse) error
 
@@ -94,7 +108,11 @@ func WithFilerClientFollowMetadata(filerClient filer_pb.FilerClient, option *Met
 
 func makeSubscribeMetadataFunc(option *MetadataFollowOption, processEventFn ProcessMetadataFunc) func(client filer_pb.SeaweedFilerClient) error {
 	return func(client filer_pb.SeaweedFilerClient) error {
-		ctx, cancel := context.WithCancel(context.Background())
+		parent := option.ParentContext
+		if parent == nil {
+			parent = context.Background()
+		}
+		ctx, cancel := context.WithCancel(parent)
 		defer cancel()
 		sinceNs := option.StartTsNs
 		if option.GetResumeTsNs != nil {
@@ -141,7 +159,16 @@ func makeSubscribeMetadataFunc(option *MetadataFollowOption, processEventFn Proc
 			}()
 		}
 
-		handleErr := func(resp *filer_pb.SubscribeMetadataResponse, err error) {
+		resubscribeOr := func(err error) error {
+			select {
+			case <-option.Resubscribe:
+				return ErrResubscribe
+			default:
+			}
+			return err
+		}
+
+		handleErr := func(resp *filer_pb.SubscribeMetadataResponse, err error) error {
 			sourcePath := filer_pb.MetadataEventSourceFullPath(resp)
 			targetPath := filer_pb.MetadataEventTargetFullPath(resp)
 			switch option.EventErrorType {
@@ -152,11 +179,14 @@ func makeSubscribeMetadataFunc(option *MetadataFollowOption, processEventFn Proc
 			case RetryForeverOnError:
 				waitTime := time.Second
 				for ctx.Err() == nil {
-					if err := processEventFn(resp); err == nil {
-						break
-					} else {
-						glog.Errorf("process %s -> %s ts_ns=%d: %v", sourcePath, targetPath, resp.TsNs, err)
+					err := processEventFn(resp)
+					if err == nil {
+						return nil
 					}
+					if errors.Is(err, ErrStopFollowing) {
+						return err
+					}
+					glog.Errorf("process %s -> %s ts_ns=%d: %v", sourcePath, targetPath, resp.TsNs, err)
 					select {
 					case <-ctx.Done():
 					case <-time.After(waitTime):
@@ -165,11 +195,14 @@ func makeSubscribeMetadataFunc(option *MetadataFollowOption, processEventFn Proc
 						waitTime += waitTime / 2
 					}
 				}
+				// The follow ended before the event applied: keep the cursor behind it.
+				return resubscribeOr(ctx.Err())
 			case DontLogError:
 				// pass
 			default:
 				glog.Errorf("process %s -> %s ts_ns=%d: %v", sourcePath, targetPath, resp.TsNs, err)
 			}
+			return nil
 		}
 
 		// handleOneEvent processes a single response, whether it arrived as the
@@ -178,7 +211,7 @@ func makeSubscribeMetadataFunc(option *MetadataFollowOption, processEventFn Proc
 		// MaxUnsyncedEvents marker (empty one). Both route to OnIdleHeartbeat,
 		// else the marker pins sync_offset to the stale processed watermark and a
 		// nil heartbeat folded into a batch nil-derefs in the sync job path.
-		handleOneEvent := func(resp *filer_pb.SubscribeMetadataResponse) {
+		handleOneEvent := func(resp *filer_pb.SubscribeMetadataResponse) error {
 			if resp.EventNotification == nil || filer_pb.IsEmpty(resp) {
 				if resp.TsNs > 0 && option.OnIdleHeartbeat != nil {
 					option.OnIdleHeartbeat(resp.TsNs)
@@ -190,25 +223,39 @@ func makeSubscribeMetadataFunc(option *MetadataFollowOption, processEventFn Proc
 				if resp.EventNotification != nil && resp.TsNs > 0 {
 					if option.GetResumeTsNs != nil {
 						if err := processEventFn(resp); err != nil {
-							handleErr(resp, err)
+							if errors.Is(err, ErrStopFollowing) {
+								return err
+							}
+							if err := handleErr(resp, err); err != nil {
+								return err
+							}
 						}
 					} else {
 						option.StartTsNs = resp.TsNs
 					}
 				}
-				return
+				return nil
 			}
 			if err := processEventFn(resp); err != nil {
-				handleErr(resp, err)
+				// A consumer that reported the end of the subscription is not a
+				// failed event: the error modes would log it per event, and
+				// FatalOnError would abort a process that is only shutting down.
+				if errors.Is(err, ErrStopFollowing) {
+					return err
+				}
+				if err := handleErr(resp, err); err != nil {
+					return err
+				}
 				// RetryForeverOnError only returns once the event was handled;
 				// other modes leave it failed and the cursor stays behind it.
 				if option.EventErrorType != RetryForeverOnError {
-					return
+					return nil
 				}
 			}
 			if option.GetResumeTsNs == nil {
 				option.StartTsNs = resp.TsNs
 			}
+			return nil
 		}
 
 		var pendingRefs []*filer_pb.LogFileChunkRef
@@ -265,12 +312,7 @@ func makeSubscribeMetadataFunc(option *MetadataFollowOption, processEventFn Proc
 				return drainPendingRefs()
 			}
 			if listenErr != nil {
-				select {
-				case <-option.Resubscribe:
-					return ErrResubscribe
-				default:
-				}
-				return listenErr
+				return resubscribeOr(listenErr)
 			}
 
 			// Accumulate log file chunk references (metadata chunks mode)
@@ -288,9 +330,13 @@ func makeSubscribeMetadataFunc(option *MetadataFollowOption, processEventFn Proc
 			// The server folds a backlog into one response: the first event lives in
 			// the top-level fields, the rest in resp.Events. Either slot can hold a
 			// freshness signal, so both go through the same handler.
-			handleOneEvent(resp)
+			if err := handleOneEvent(resp); err != nil {
+				return err
+			}
 			for _, batchedEvent := range resp.Events {
-				handleOneEvent(batchedEvent)
+				if err := handleOneEvent(batchedEvent); err != nil {
+					return err
+				}
 			}
 		}
 	}

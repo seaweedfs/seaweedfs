@@ -16,23 +16,51 @@ import (
 // about to store, and returns the hard link of the name at entry's path when
 // the write replaces that name with another file. The caller drops that link
 // once the write has gone through (dropLink), not before. The name is looked
-// up with findCtx. names is for the caller to record before it stores entry
+// up with findCtx, unless existingKnown says a caller already read it and hands
+// it down as existing. names is for the caller to record before it stores entry
 // (recordLinkNames).
-func (fsw *FilerStoreWrapper) handleUpdateToHardLinks(ctx, findCtx context.Context, entry *Entry) (replaced HardLinkId, names *linkNames, err error) {
+//
+// The caller's read is trusted only where the write has nothing to work out
+// from it: an entry with no hard link replacing a row with no hard link drops
+// no link and joins no record. A link another filer stores at the name after
+// the caller's read stays counted, as it did when the path was read just before
+// a write it is not atomic with. Where a link is at stake the path is read
+// again, and for two reasons:
+//
+//   - entry has a hard link: changeLinkRecord may run its change again after
+//     the store refused a commit, and each run must judge the name as the store
+//     holds it by then;
+//   - the row read by the caller has one: it is about to be dropped, and a
+//     caller's read reaches further back than the write. Another filer that
+//     replaced the same name in between already dropped that link, and dropping
+//     it twice deletes the record under the file's remaining names.
+func (fsw *FilerStoreWrapper) handleUpdateToHardLinks(ctx, findCtx context.Context, entry *Entry, existing *Entry, existingKnown bool) (replaced HardLinkId, names *linkNames, err error) {
 
 	if entry.IsDirectory() {
 		return nil, nil, nil
 	}
 
-	// check what is existing entry
-	// glog.V(4).Infof("handleUpdateToHardLinks FindEntry %s", entry.FullPath)
-	actualStore := fsw.getActualStore(entry.FullPath)
-	existingEntry, err := actualStore.FindEntry(findCtx, entry.FullPath)
-	if err != nil && err != filer_pb.ErrNotFound {
-		return nil, nil, fmt.Errorf("update existing entry %s: %v", entry.FullPath, err)
+	var existingEntry *Entry
+	var found bool
+	if existingKnown && len(entry.HardLinkId) == 0 &&
+		(existing == nil || len(existing.HardLinkId) == 0) {
+		existingEntry, found = existing, existing != nil
+	} else {
+		// check what is existing entry
+		// glog.V(4).Infof("handleUpdateToHardLinks FindEntry %s", entry.FullPath)
+		actualStore := fsw.getActualStore(entry.FullPath)
+		var findErr error
+		if existingEntry, findErr = actualStore.FindEntry(findCtx, entry.FullPath); findErr != nil {
+			if findErr != filer_pb.ErrNotFound {
+				return nil, nil, fmt.Errorf("update existing entry %s: %v", entry.FullPath, findErr)
+			}
+			existingEntry = nil
+		} else {
+			found = existingEntry != nil
+		}
 	}
 	// the name at entry's path is one of the file's names already
-	held := err == nil && bytes.Equal(existingEntry.HardLinkId, entry.HardLinkId)
+	held := found && bytes.Equal(existingEntry.HardLinkId, entry.HardLinkId)
 
 	if len(entry.HardLinkId) > 0 {
 		// handle hard links
@@ -45,7 +73,7 @@ func (fsw *FilerStoreWrapper) handleUpdateToHardLinks(ctx, findCtx context.Conte
 	}
 
 	// the old hard link, dropped after the write
-	if err == nil && len(existingEntry.HardLinkId) != 0 && !held {
+	if found && len(existingEntry.HardLinkId) != 0 && !held {
 		return existingEntry.HardLinkId, names, nil
 	}
 	return nil, names, nil
@@ -58,8 +86,9 @@ func (fsw *FilerStoreWrapper) handleUpdateToHardLinks(ctx, findCtx context.Conte
 // A filer's own store looks the name up, counts it, saves the record, records
 // the name and stores it as one change of the record (changeLinkRecord):
 // another filer that deletes the name in between would otherwise leave it
-// stored and not counted.
-func (fsw *FilerStoreWrapper) writeWithHardLink(ctx context.Context, entry *Entry, write func(context.Context, *Entry) error) (replaced HardLinkId, err error) {
+// stored and not counted. A caller that has read the path itself hands the
+// entry it found down, and the write keeps to that one read.
+func (fsw *FilerStoreWrapper) writeWithHardLink(ctx context.Context, entry *Entry, existing *Entry, existingKnown bool, write func(context.Context, *Entry) error) (replaced HardLinkId, err error) {
 	// A name in a path-specific store is outside the record's transaction: a
 	// change run again would find the name its first run stored and count it
 	// as one the file already had. It is stored once the count is settled.
@@ -83,7 +112,7 @@ func (fsw *FilerStoreWrapper) writeWithHardLink(ctx context.Context, entry *Entr
 			findCtx = ctx
 		}
 		var err error
-		if replaced, names, err = fsw.handleUpdateToHardLinks(txCtx, findCtx, entry); err != nil {
+		if replaced, names, err = fsw.handleUpdateToHardLinks(txCtx, findCtx, entry, existing, existingKnown); err != nil {
 			return err
 		}
 		if err = fsw.recordLinkNames(txCtx, names); err != nil || !together {

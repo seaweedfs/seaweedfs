@@ -28,7 +28,8 @@ func (f *Filer) deleteExpiredEntry(ctx context.Context, p util.FullPath) error {
 		return err
 	}
 	if !current.IsExpireS3Enabled() {
-		return f.deleteIfExpired(ctx, p)
+		_, err = f.deleteIfExpired(ctx, p)
+		return err
 	}
 	// Its remote delete and event would outlive a refused commit, so it is
 	// removed outside a transaction.
@@ -39,39 +40,44 @@ func (f *Filer) deleteExpiredEntry(ctx context.Context, p util.FullPath) error {
 	return f.doDeleteEntryMetaAndData(ctx, current, true, false, nil)
 }
 
-// deleteIfExpired removes p's row if its TTL has passed. On a store that
-// refuses conflicting commits the re-read and the delete share a transaction,
-// so a replacement written through another filer is kept.
-func (f *Filer) deleteIfExpired(ctx context.Context, p util.FullPath) error {
+// deleteIfExpired removes p's row if its TTL has passed, and reports whether
+// the store then holds nothing at p. On a store that refuses conflicting
+// commits the re-read and the delete share a transaction, so a replacement
+// written through another filer is kept.
+func (f *Filer) deleteIfExpired(ctx context.Context, p util.FullPath) (gone bool, err error) {
 	if !f.RefusesConflictingCommits(p) || ctx.Value(storeTransactionKey{}) != nil {
 		return f.deleteRowIfExpired(ctx, p)
 	}
 	txCtx, err := f.BeginTransaction(ctx)
 	if err != nil {
-		return err
+		return false, err
 	}
-	if err = f.deleteRowIfExpired(txCtx, p); err == nil {
+	if gone, err = f.deleteRowIfExpired(txCtx, p); err == nil {
 		err = f.CommitTransaction(txCtx)
 	}
 	if err != nil {
 		f.RollbackTransaction(txCtx)
 		if errors.Is(err, ErrTransactionConflict) {
-			return nil
+			return false, nil
 		}
+		return false, err
 	}
-	return err
+	return gone, nil
 }
 
-func (f *Filer) deleteRowIfExpired(ctx context.Context, p util.FullPath) error {
+func (f *Filer) deleteRowIfExpired(ctx context.Context, p util.FullPath) (gone bool, err error) {
 	current, err := f.Store.FindEntry(ctx, p)
 	if err != nil {
 		if errors.Is(err, filer_pb.ErrNotFound) {
-			return nil
+			return true, nil
 		}
-		return err
+		return false, err
 	}
 	if current.IsDirectory() || current.TtlSec <= 0 || current.IsExpireS3Enabled() || !current.Crtime.Add(time.Duration(current.TtlSec)*time.Second).Before(time.Now()) {
-		return nil
+		return false, nil
 	}
-	return f.Store.DeleteOneEntry(ctx, current)
+	if err := f.Store.DeleteOneEntry(ctx, current); err != nil {
+		return false, err
+	}
+	return true, nil
 }
