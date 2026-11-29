@@ -245,8 +245,8 @@ func TestLogCollectChangedSourceCannotBlockAcquisition(t *testing.T) {
 		t.Fatal(err)
 	}
 	before, err := os.Lstat(path)
-	if err != nil {
-		t.Fatal(err)
+	if err != nil || !before.Mode().IsRegular() {
+		t.Fatalf("initial source is not regular: %v", err)
 	}
 	if err := os.Remove(path); err != nil {
 		t.Fatal(err)
@@ -273,8 +273,10 @@ func TestLogCollectChangedSourceCannotBlockAcquisition(t *testing.T) {
 		if statErr != nil {
 			t.Fatal(statErr)
 		}
-		if info.Mode().IsRegular() || os.SameFile(before, info) {
-			t.Fatal("substituted FIFO accepted as original regular file")
+		// Unlink/create may immediately reuse the same inode on ext4.
+		// SameFile alone is not a type check: production also checks IsRegular.
+		if info.Mode().IsRegular() || info.Mode()&os.ModeNamedPipe == 0 {
+			t.Fatal("replacement descriptor is not the expected non-regular FIFO")
 		}
 	}
 	if time.Since(started) > 500*time.Millisecond {
