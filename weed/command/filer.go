@@ -537,7 +537,8 @@ func (fo *FilerOptions) startFiler() {
 		glog.Fatalf("failed to listen on grpc port %d: %v", grpcPort, err)
 	}
 	grpcTLSOption, grpcTLSReloadOption := security.LoadServerTLS(util.GetViper(), "grpc.filer")
-	grpcOptions := append([]grpc.ServerOption{grpcTLSOption, grpcTLSReloadOption}, fs.GrpcScopeServerOptions()...)
+	grpcOptions := append([]grpc.ServerOption{grpcTLSOption, grpcTLSReloadOption}, weed_server.FilerGrpcMetricsServerOptions()...)
+	grpcOptions = append(grpcOptions, fs.GrpcScopeServerOptions()...)
 	grpcS := pb.NewGrpcServer(grpcOptions...)
 	filer_pb.RegisterSeaweedFilerServer(grpcS, fs)
 

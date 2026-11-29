@@ -226,6 +226,25 @@ var (
 			Buckets:   prometheus.ExponentialBuckets(0.0001, 2, 24),
 		}, []string{"type"})
 
+	// The mounts and the S3 gateway reach the filer over gRPC; the request
+	// counter and histogram above see its HTTP API only.
+	FilerGrpcRequestCounter = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: Namespace,
+			Subsystem: subsystemFiler,
+			Name:      "grpc_request_total",
+			Help:      "Counter of filer gRPC requests, by method and gRPC status code.",
+		}, []string{"method", "code"})
+
+	FilerGrpcRequestHistogram = prometheus.NewHistogramVec(
+		prometheus.HistogramOpts{
+			Namespace: Namespace,
+			Subsystem: subsystemFiler,
+			Name:      "grpc_request_seconds",
+			Help:      "Bucketed histogram of filer gRPC request processing time, by method.",
+			Buckets:   prometheus.ExponentialBuckets(0.0001, 2, 24),
+		}, []string{"method"})
+
 	FilerInFlightRequestsGauge = prometheus.NewGaugeVec(
 		prometheus.GaugeOpts{
 			Namespace: Namespace,
@@ -1154,6 +1173,8 @@ func init() {
 	Gather.MustRegister(FilerHandlerCounter)
 	Gather.MustRegister(FilerRequestHistogram)
 	Gather.MustRegister(FilerInFlightRequestsGauge)
+	Gather.MustRegister(FilerGrpcRequestCounter)
+	Gather.MustRegister(FilerGrpcRequestHistogram)
 	Gather.MustRegister(FilerInFlightUploadBytesGauge)
 	Gather.MustRegister(FilerInFlightUploadCountGauge)
 	Gather.MustRegister(FilerStoreCounter)
