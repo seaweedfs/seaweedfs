@@ -11,8 +11,6 @@ import (
 	"time"
 
 	"google.golang.org/grpc"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
 
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/filerpb"
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/masterpb"
@@ -41,11 +39,15 @@ var (
 // CheckSingleFiler asks the filer for its masters and filer group
 // (filer_pb.SeaweedFiler/GetFilerConfiguration), then asks every master for
 // the filers registered in that group (master_pb.Seaweed/ListClusterNodes,
-// client_type "filer"). It passes when a master lists exactly one filer and
-// that filer is the configured one. Any master listing another filer, or
-// several, refuses at once, whichever master answers first. No master
-// listing the target yet, or none answering, is retried until the bound and
-// then refused (fail closed).
+// client_type "filer"). It passes only in a round where EVERY master
+// answered, none refused, and at least one listed exactly the configured
+// filer. Any master listing another filer, or several, refuses at once,
+// whichever master answers first. A master that did not answer, for any
+// reason and at any time, leaves the round unconfirmed, and the masters are
+// asked again; so is a round where no master lists the target yet. The bound
+// only ends the asking: then the start is refused (fail closed), naming the
+// masters that did not answer. There is no clock in the verdict: a chunk
+// volume does not start while any master is unreachable.
 func (c *SWFS) CheckSingleFiler(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(ctx, singleFilerWait)
 	defer cancel()
@@ -57,50 +59,49 @@ func (c *SWFS) CheckSingleFiler(ctx context.Context) error {
 	if len(cfg.GetMasters()) == 0 {
 		return fmt.Errorf("%w: filer %s reports no master, cannot list its group", ErrNotSingleFiler, c.cfg.FilerGRPC)
 	}
-	var tried []string
+	var tried, unanswered []string
 	for {
-		ok, err := c.singleFilerRound(ctx, cfg, &tried)
+		ok, err := c.singleFilerRound(ctx, cfg, &tried, &unanswered)
 		if ok || err != nil {
 			return err
 		}
 		select {
 		case <-ctx.Done():
-			return fmt.Errorf("%w: could not confirm filer %s as the only filer within %s: %s", ErrNotSingleFiler, c.cfg.FilerGRPC, singleFilerWait, strings.Join(tried, "; "))
+			missing := ""
+			if len(unanswered) > 0 {
+				missing = "; every master must answer, these did not: " + strings.Join(unanswered, ", ") + " (rerun when they answer)"
+			}
+			return fmt.Errorf("%w: could not confirm filer %s as the only filer within %s: %s%s", ErrNotSingleFiler, c.cfg.FilerGRPC, singleFilerWait, strings.Join(tried, "; "), missing)
 		case <-time.After(singleFilerRetry):
 		}
 	}
 }
 
 // singleFilerRound asks every master once. It refuses when any master lists
-// several filers or a filer other than the target; it passes when no master
-// refuses and at least one lists exactly the target; otherwise it asks for
-// another round (tried keeps each master's answer).
-func (c *SWFS) singleFilerRound(ctx context.Context, cfg *filerpb.GetFilerConfigurationResponse, tried *[]string) (bool, error) {
-	*tried = (*tried)[:0]
+// several filers or a filer other than the target; it passes only when every
+// master answered, none refused, and at least one lists exactly the target;
+// otherwise it asks for another round. tried keeps each master's answer,
+// unanswered the masters that did not answer in this round.
+func (c *SWFS) singleFilerRound(ctx context.Context, cfg *filerpb.GetFilerConfigurationResponse, tried, unanswered *[]string) (bool, error) {
+	*tried, *unanswered = (*tried)[:0], (*unanswered)[:0]
 	group := cfg.GetFilerGroup()
 	sawTarget := false
 	for _, m := range cfg.GetMasters() {
 		addr, err := grpcAddress(m)
 		if err != nil {
 			*tried = append(*tried, fmt.Sprintf("%s: %v", m, err))
+			*unanswered = append(*unanswered, m)
 			continue
 		}
-		// When the bound, not the attempt, ends this call, a deadline answer
-		// is the bound's: a gRPC server's deadline is the timeout the client
-		// sent, so it runs out first and answers DeadlineExceeded while ctx
-		// is not done yet.
-		dl, bounded := ctx.Deadline()
-		byBound := bounded && time.Until(dl) <= singleFilerAttempt
 		actx, cancel := context.WithTimeout(ctx, singleFilerAttempt)
 		nodes, err := listFilers(actx, addr, group)
 		cancel()
 		if err != nil {
-			*tried = append(*tried, fmt.Sprintf("%s: %v", addr, err))
-			if byBound && (ctx.Err() != nil || errors.Is(err, context.DeadlineExceeded) || status.Code(err) == codes.DeadlineExceeded) {
-				// Cut by the bound: this master's view is unknown, so an
-				// earlier favourable answer does not count.
-				return false, nil
-			}
+			// Its view is unknown, whatever the reason and whenever it
+			// happened: the round is not confirmed (asking the rest still
+			// finds a refusal).
+			*tried = append(*tried, fmt.Sprintf("%s: no answer: %v", addr, err))
+			*unanswered = append(*unanswered, addr)
 			continue
 		}
 		switch {
@@ -114,13 +115,7 @@ func (c *SWFS) singleFilerRound(ctx context.Context, cfg *filerpb.GetFilerConfig
 			*tried = append(*tried, addr+": lists no filer in group "+strconv.Quote(group)+" yet")
 		}
 	}
-	if ctx.Err() != nil {
-		// The bound passed while a later master was still being asked:
-		// its view is unknown, so an earlier favourable answer does not
-		// count.
-		return false, nil
-	}
-	return sawTarget, nil
+	return sawTarget && len(*unanswered) == 0, nil
 }
 
 // isTarget reports whether a filer address listed by a master is the

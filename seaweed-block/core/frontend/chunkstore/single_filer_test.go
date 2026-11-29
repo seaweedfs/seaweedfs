@@ -189,7 +189,8 @@ func refusedAtBound(t *testing.T, what string, c *SWFS) {
 }
 
 // The configured filer passes only as the one filer of its group, listed by
-// a master; also when it registers only after a few rounds.
+// a master, in a round where every master answered; also when it registers
+// only after a few rounds.
 func TestCheckSingleFilerPasses(t *testing.T) {
 	shortBounds(t)
 	c, ms := cluster(t, "g1", lists("self"))
@@ -203,20 +204,10 @@ func TestCheckSingleFilerPasses(t *testing.T) {
 	if err := c.CheckSingleFiler(context.Background()); err != nil || ms[0].callCount() != 4 {
 		t.Fatalf("target registered on the 4th round: %v after %d calls; want a pass", err, ms[0].callCount())
 	}
-	// A dead or stalled first master does not hide a healthy second one, and
-	// a stalled call costs one attempt, not the whole bound.
-	c, _ = cluster(t, "", func(string) *nodesMaster { return &nodesMaster{stall: true} }, lists("self"))
-	start := time.Now()
-	if err := c.CheckSingleFiler(context.Background()); err != nil || time.Since(start) > 2*singleFilerAttempt {
-		t.Fatalf("stalled first master: %v after %s; want a pass within one attempt", err, time.Since(start))
-	}
-	f := &configFiler{}
-	c, self := startConfigFiler(t, f)
-	f.mu.Lock()
-	f.masters = []string{deadAddress(t), startMaster(t, &nodesMaster{filers: []string{self}})}
-	f.mu.Unlock()
+	// Two masters, both listing the target: a pass (every master answered).
+	c, _ = cluster(t, "", lists("self"), lists("self"))
 	if err := c.CheckSingleFiler(context.Background()); err != nil {
-		t.Fatalf("dead first master: %v", err)
+		t.Fatalf("two masters, both favourable: %v", err)
 	}
 }
 
@@ -261,35 +252,47 @@ func TestIsTargetComparesScopedAddresses(t *testing.T) {
 	}
 }
 
-// A favourable first master does not pass once the bound has run out while
-// a later master is still being asked: that master's view is unknown.
-func TestCheckSingleFilerFavourableThenStalledRefuses(t *testing.T) {
-	w, r, a := singleFilerWait, singleFilerRetry, singleFilerAttempt
-	singleFilerWait, singleFilerRetry, singleFilerAttempt = 800*time.Millisecond, 100*time.Millisecond, 5*time.Second
-	t.Cleanup(func() { singleFilerWait, singleFilerRetry, singleFilerAttempt = w, r, a })
-	c, _ := cluster(t, "", lists("self"), func(string) *nodesMaster { return &nodesMaster{stall: true} })
-	start := time.Now()
-	err := c.CheckSingleFiler(context.Background())
-	if !errors.Is(err, ErrNotSingleFiler) || time.Since(start) < singleFilerWait {
-		t.Fatalf("favourable then stalled past the bound: %v after %s; want a refusal at the bound", err, time.Since(start))
-	}
-}
-
-// The same, when the stalled master's answer arrives just BEFORE the bound
-// on the caller's clock: a gRPC server's deadline is the client's timeout
-// sent with the call, so it runs out first and answers DeadlineExceeded
-// while the caller's context is not done yet. That answer is cut by the
-// bound, not a master's view: the earlier favourable answer must not pass
-// alone (the flake of TestCheckSingleFilerFavourableThenStalledRefuses).
-func TestCheckSingleFilerFavourableThenCutByTheBoundRefuses(t *testing.T) {
-	w, r, a := singleFilerWait, singleFilerRetry, singleFilerAttempt
-	singleFilerWait, singleFilerRetry, singleFilerAttempt = 800*time.Millisecond, 100*time.Millisecond, 5*time.Second
-	t.Cleanup(func() { singleFilerWait, singleFilerRetry, singleFilerAttempt = w, r, a })
-	c, _ := cluster(t, "", lists("self"), func(string) *nodesMaster { return &nodesMaster{stall: true, early: 100 * time.Millisecond} })
-	start := time.Now()
-	err := c.CheckSingleFiler(context.Background())
-	if !errors.Is(err, ErrNotSingleFiler) {
-		t.Fatalf("favourable, then a master cut by the bound just before it: %v after %s; want a refusal", err, time.Since(start))
+// A round passes only when every master answered: with one favourable
+// master, any other master that does not answer (it stalls past its attempt,
+// answers DeadlineExceeded before its deadline, is down, or its address does
+// not parse), in either order, leaves every round unconfirmed, and the start
+// is refused at the bound naming it. No clock decides: the same master is a
+// refusal whenever it does not answer.
+func TestCheckSingleFilerNeedsEveryMasterToAnswer(t *testing.T) {
+	shortBounds(t)
+	for _, c := range []struct {
+		name  string
+		other func(t *testing.T) (string, func(string) *nodesMaster)
+	}{
+		{"stalled", func(t *testing.T) (string, func(string) *nodesMaster) {
+			return "", func(string) *nodesMaster { return &nodesMaster{stall: true} }
+		}},
+		{"deadline answer before its deadline", func(t *testing.T) (string, func(string) *nodesMaster) {
+			return "", func(string) *nodesMaster { return &nodesMaster{stall: true, early: 100 * time.Millisecond} }
+		}},
+		{"down", func(t *testing.T) (string, func(string) *nodesMaster) { return deadAddress(t), nil }},
+		{"address does not parse", func(t *testing.T) (string, func(string) *nodesMaster) { return "m1:9333.notaport", nil }},
+	} {
+		for _, otherFirst := range []bool{false, true} {
+			f := &configFiler{}
+			cl, self := startConfigFiler(t, f)
+			good := startMaster(t, &nodesMaster{filers: []string{self}})
+			bad, mk := c.other(t)
+			if mk != nil {
+				bad = startMaster(t, mk(self))
+			}
+			masters := []string{good, bad}
+			if otherFirst {
+				masters = []string{bad, good}
+			}
+			f.mu.Lock()
+			f.masters = masters
+			f.mu.Unlock()
+			err := cl.CheckSingleFiler(context.Background())
+			if !errors.Is(err, ErrNotSingleFiler) || !strings.Contains(err.Error(), "every master must answer") || !strings.Contains(err.Error(), "rerun when they answer") {
+				t.Errorf("%s (other first %v): %v; want a refusal naming the master that did not answer", c.name, otherFirst, err)
+			}
+		}
 	}
 }
 
