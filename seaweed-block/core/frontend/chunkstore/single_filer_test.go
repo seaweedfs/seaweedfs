@@ -49,6 +49,7 @@ type nodesMaster struct {
 	calls int
 	got   *masterpb.ListClusterNodesRequest
 	leader string
+	leaderOnList string
 }
 
 func (m *nodesMaster) GetMasterConfiguration(ctx context.Context, _ *masterpb.GetMasterConfigurationRequest) (*masterpb.GetMasterConfigurationResponse, error) {
@@ -66,6 +67,9 @@ func (m *nodesMaster) ListClusterNodes(ctx context.Context, r *masterpb.ListClus
 	m.mu.Lock()
 	m.got = r
 	m.calls++
+	if m.leaderOnList != "" {
+		m.leader = m.leaderOnList
+	}
 	calls, stall, early := m.calls, m.stall, m.early
 	filers := append([]string(nil), m.filers...)
 	m.mu.Unlock()
@@ -398,6 +402,13 @@ func TestGRPCAddress(t *testing.T) {
 // Followers keep no authoritative filer list; their reported leader decides.
 func TestSingleFilerCensusUsesTheAgreedLeader(t *testing.T) {
 	shortBounds(t)
+	t.Run("leader-changes-during-list", func(t *testing.T) {
+		c, ms := cluster(t, "", lists("self"))
+		ms[0].mu.Lock()
+		ms[0].leaderOnList = deadAddress(t)
+		ms[0].mu.Unlock()
+		refusedAtBound(t, "selected master stopped being leader while listing", c)
+	})
 	t.Run("one-leader-two-empty-followers", func(t *testing.T) {
 		c, ms := cluster(t, "", lists("self"), lists(), lists())
 		if err := c.CheckSingleFiler(context.Background()); err != nil {
