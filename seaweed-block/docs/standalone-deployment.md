@@ -864,8 +864,10 @@ default values; all named snapshots are checked sequentially without pacing.
 HEAD read before the walk and the confirmation read after it. Live dependent
 HEADs used for orphan reachability are confirmed too. A changed, absent,
 unreadable or generation-less HEAD makes the pass incomplete (exit 1), with
-those findings suppressed; retry against a stable volume. This is an observation
-window, not a lock against later writes. Master connections use the same TLS environment as
+those findings suppressed; retry against a stable volume. HEAD generation advances
+on every cut, snapshot and cleaning pass, so MISSING/ORPHAN verification may never
+complete on a served volume; run it on a stopped volume or between cuts, snapshots
+and cleaning passes. This is an observation window, not a lock against later writes. Master connections use the same TLS environment as
 the other `sw-block ops` commands.
 
 
