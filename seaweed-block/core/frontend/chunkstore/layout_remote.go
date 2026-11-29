@@ -59,6 +59,9 @@ type LayoutRemote struct {
 	// abandoned is set by the engine when a cut ends without a commit
 	// (Abort): the next call drops the session and the pending name.
 	abandoned atomic.Bool
+	// dropped is set by the engine's Abort: it dropped its staged uploads,
+	// so none of them waits for a commit any more (uncommitted).
+	dropped atomic.Bool
 	// checked is the commit whose object check passed (CheckCommit), in
 	// that open session: the expected version and next HEAD it was asked
 	// for, and its prepared request (manifests, root and segments written,
@@ -82,6 +85,10 @@ type LayoutRemote struct {
 	cleanCancel context.CancelFunc
 	cleanDone   chan struct{}
 	lastCommit  layout.Head
+	// uncommitted: an upload since the last cut's commit. The cleaning waits
+	// for that commit: between two requests of one long cut HEAD is idle, and
+	// a staged upload no root names yet must stay for the commit to adopt.
+	uncommitted bool
 }
 
 type pendingSnapshot struct {
@@ -289,10 +296,14 @@ func (l *LayoutRemote) PutPaced(ctx context.Context, key string, data []byte, be
 		return err
 	}
 	session := l.session
+	// An upload of this session starts: the cleaning waits for the commit
+	// that names it (or the engine dropping it), even if the session ends
+	// during the send.
+	l.uncommitted = true
 	l.mu.Unlock()
 	// Pacing and payload I/O do not serialize the upload workers or HEAD
 	// reads. Keep this upload's session even if it ends during the send:
-	// commit checks reject objects belonging to that ended session.
+	// the next commit adopts an object of an ended session of this volume.
 	return layoutRemoteErr(layout.EnsureObjectPaced(ctx, l.st, ref.Chunk.Path(), data, session, beforeSend))
 }
 
@@ -678,7 +689,7 @@ func (l *LayoutRemote) CASHead(ctx context.Context, expected storage.ChunkHeadVe
 		// which also re-derives this session from HEAD (syncSessionLocked).
 		return 0, layoutRemoteErr(err)
 	}
-	l.session, l.pending, l.lastCommit = "", nil, got
+	l.session, l.pending, l.lastCommit, l.uncommitted = "", nil, got, false
 	l.ownGen, l.visible, l.seen = got.Gen, got.Gen, imageOf(got)
 	l.clearCheckedLocked() // the session is closed: its check covers nothing more
 	return got.Gen, nil
@@ -918,7 +929,9 @@ func (l *LayoutRemote) LastCommit() layout.Head {
 func (l *LayoutRemote) Clean(ctx context.Context, run func(ctx context.Context, me layout.HolderID, session string) error) error {
 	l.mu.Lock()
 	l.takeAbandonLocked()
-	if l.session != "" || l.cleaning != "" {
+	// An upload not yet named by a commit (a cut over several requests,
+	// HEAD idle between them) holds the cleaning until that commit.
+	if l.session != "" || l.cleaning != "" || l.uncommitted {
 		l.mu.Unlock()
 		return layout.ErrBusy
 	}
@@ -1006,17 +1019,24 @@ func imageOf(h layout.Head) imageTuple {
 	return t
 }
 
-// Abort is the engine's notice that a cut ended without a commit. It
-// never blocks: the next call drops the session (HEAD's read then rolls
-// it back) and the pending snapshot name, which never rides onto a later
-// cut.
-func (l *LayoutRemote) Abort() { l.abandoned.Store(true) }
+// Abort is the engine's notice that a cut ended without a commit and its
+// staged uploads are dropped. It never blocks: the next call drops the
+// session (HEAD's read then rolls it back) and the pending snapshot name,
+// which never rides onto a later cut, and releases the cleaning's hold on
+// those uploads.
+func (l *LayoutRemote) Abort() {
+	l.dropped.Store(true)
+	l.abandoned.Store(true)
+}
 
 func (l *LayoutRemote) takeAbandonLocked() {
 	if l.abandoned.Swap(false) {
-		// Uploads the engine staged in the dropped session are caught by the
-		// commit (not prepared), which forces the view then.
+		// Uploads the engine staged in the dropped session are adopted by
+		// the next commit (CheckCommitObjects) while the engine keeps them.
 		l.session, l.pending = "", nil
+	}
+	if l.dropped.Swap(false) {
+		l.uncommitted = false // the engine dropped what it staged: nothing waits for a commit
 	}
 }
 

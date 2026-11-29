@@ -579,6 +579,11 @@ type chunkLayer interface {
 	// error wrapping errChunkCASOutcomeUnknown leaves it undecided: stay
 	// stopped. It never resumes on top of a possibly detached HEAD.
 	SettleDetach(ctx context.Context) (detachSettlement, chunkCutResult, error)
+	// ForgetAbortedDetach records that the caller settled an unresolved
+	// detach as aborted another way (its session aborted, HEAD live at this
+	// holder's claim, serving resumed): it is never proposed again. Required,
+	// not optional: without it a re-proposal of that detach could land.
+	ForgetAbortedDetach()
 	// MakeRemoteDurable is the durability point for snapshot, detach and
 	// migrate: a Capture whose H >= t. Only a nil return makes t remote
 	// durable; it requires the local Sync to cover t first, and fails

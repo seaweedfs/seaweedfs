@@ -1886,9 +1886,7 @@ func (p *DurableProvider) resumeAfterDetach(volumeID string, h *volHandle, layer
 		// HEAD live at this holder's claim: the detach is reported aborted,
 		// so the layer must not propose it again later (its next proposal
 		// adopts what the detach uploaded, and a stale detach would land).
-		if f, ok := layer.(interface{ ForgetAbortedDetach() }); ok {
-			f.ForgetAbortedDetach()
-		}
+		layer.ForgetAbortedDetach()
 	}
 	p.mu.Lock()
 	closed := p.closed || h.chunk != layer

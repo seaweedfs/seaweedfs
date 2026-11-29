@@ -138,12 +138,10 @@ func ownedOrAdopted(ctx context.Context, os ObjectStore, rel, session string, vo
 			return false, err
 		}
 		switch {
-		case !found:
-			return false, nil
+		case !found, meta.Volume != volume:
+			return false, nil // absent, or another volume's: never ours
 		case meta.Session == session && meta.Mark == "":
 			return true, nil
-		case meta.Volume != volume:
-			return false, nil
 		}
 		err = os.Reuse(ctx, rel, meta, session)
 		if errors.Is(err, ErrPrecondition) {

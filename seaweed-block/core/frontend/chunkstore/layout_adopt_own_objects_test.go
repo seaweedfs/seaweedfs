@@ -56,12 +56,11 @@ func TestARerunAfterATimedOutRequestCommitsTheUploadsOfItsAbortedSession(t *test
 	if _, err := l.Cut(ctx); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("setup: the first request did not run out of time after its uploads: %v", err)
 	}
-	// The request's settlement aborts its session on HEAD; the engine then
-	// takes the notice.
+	// The request's settlement aborts its session on HEAD; the engine keeps
+	// what it staged.
 	if outcome, err := inner.AbortOpenSession(ctx); err != nil || outcome != "aborted" {
 		t.Fatalf("setup: settling the timed-out request: %q, %v", outcome, err)
 	}
-	inner.Abort()
 	blobs := lh.cat.b.(*fakeBlobs)
 	putsBefore, _, _ := blobs.counts()
 	res, err := l.Cut(ctx)
@@ -117,7 +116,6 @@ func timedOutCut(t *testing.T, lh *layoutHost) (storage.ChunkLayer, *LayoutRemot
 	if outcome, err := inner.AbortOpenSession(ctx); err != nil || outcome != "aborted" {
 		t.Fatalf("setup: settling the timed-out request: %q, %v", outcome, err)
 	}
-	inner.Abort()
 	st, err := lh.cat.Store(lh.v)
 	if err != nil {
 		t.Fatal(err)
@@ -201,4 +199,38 @@ func TestACleaningRacingTheAdoptionKeepsTheObject(t *testing.T) {
 		t.Fatalf("after a cleaning pass: %+v found=%t %v; want the root-named chunk kept, unmarked", got, found, err)
 	}
 	lh.readBack("reader", map[uint32][]byte{0: block(7)})
+}
+
+// Between two requests of one cut HEAD is idle, and the holder's cleaning
+// could remove an upload no root names yet. While an upload awaits its
+// commit the cleaning is refused busy; once the cut commits it runs, and
+// the committed chunk stays.
+func TestTheCleaningWaitsForAnUploadNotYetCommitted(t *testing.T) {
+	ctx := context.Background()
+	lh := newLayoutHost(t)
+	l, r, st, _, rel := timedOutCut(t, lh)
+	if err := lh.cat.f.CreateEntry(ctx, path.Join(lh.cat.base, lh.v.Dir(), layout.PoolDir), &filerpb.Entry{Name: "0", IsDirectory: true}, false); err != nil {
+		t.Fatal(err)
+	}
+	clean := func() error {
+		return r.Clean(ctx, func(ctx context.Context, me layout.HolderID, session string) error {
+			_, err := lh.cat.RemoveUnreachableAll(ctx, lh.v, me, session)
+			return err
+		})
+	}
+	if err := clean(); !errors.Is(err, layout.ErrBusy) {
+		t.Fatalf("a cleaning while an upload awaits its commit: %v; want refused busy", err)
+	}
+	if _, found, err := st.Stat(ctx, rel); err != nil || !found {
+		t.Fatalf("the staged upload after the refused cleaning: found=%t %v", found, err)
+	}
+	if _, err := l.Cut(ctx); err != nil {
+		t.Fatalf("the rerun: %v", err)
+	}
+	if err := clean(); err != nil {
+		t.Fatalf("a cleaning after the commit: %v", err)
+	}
+	if got, found, err := st.Stat(ctx, rel); err != nil || !found || got.Mark != "" {
+		t.Fatalf("the committed chunk after the cleaning: %+v found=%t %v", got, found, err)
+	}
 }
