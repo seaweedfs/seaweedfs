@@ -186,22 +186,29 @@ func TestShellCheckUsesTypedLeaseReadinessCutAndVersionAnswers(t *testing.T) {
 				if tc.mode == "cleaning-running" || tc.mode == "cleaning-missing" || tc.mode == "retention-only" || tc.mode == "missing-cleaning-error" || tc.mode == "null-cleaning-error" || tc.mode == "missing-cleaning-head-gen" || tc.mode == "null-cleaning-head-gen" || tc.mode == "missing-cleaning-breakdown" || tc.mode == "no-chunk-store" {
 					want = "not checked here"
 				}
+				if tc.mode == "no-chunk-store" {
+					want = "not applicable"
+				}
 				r := rows[tc.id]
 				if r.Status != want {
 					t.Fatalf("typed outcome missing %+v want %s", r, want)
 				}
 				wantCode := 1
-				if want == "not checked here" {
+				if want == "not checked here" || want == "not applicable" {
 					wantCode = 3
 				}
 				if code != wantCode {
 					t.Fatalf("exit=%d want%d out=%s", code, wantCode, &out)
 				}
 				if tc.mode == "no-chunk-store" {
-					for _, id := range []string{"volume.chunkstore", "volume.cut", "volume.cleaning"} {
+					capability := rows["volume.chunkstore"]
+					if capability.Status != "ok" || !strings.Contains(capability.Finding, "local engine only: no snapshots") {
+						t.Fatalf("local-engine capability wrong: %+v", capability)
+					}
+					for _, id := range []string{"volume.cut", "volume.cleaning"} {
 						r := rows[id]
-						if r.Status != "not checked here" || !strings.Contains(r.Finding, "no chunk store: snapshots unavailable") {
-							t.Fatalf("no-store hint missing: %+v", r)
+						if r.Status != "not applicable" || !strings.Contains(r.Finding, "no chunk store") {
+							t.Fatalf("local-engine operation not inapplicable: %+v", r)
 						}
 					}
 				}

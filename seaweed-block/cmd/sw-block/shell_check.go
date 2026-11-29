@@ -237,6 +237,7 @@ func (o *inspectionObservation) each(local bool, run func(inspectedVolume) check
 		return checkElsewhere("no selected volume evidence")
 	}
 	state := "ok"
+	allNotApplicable := true
 	parts := []string{}
 	for _, v := range o.volumes {
 		var f checkFinding
@@ -249,12 +250,18 @@ func (o *inspectionObservation) each(local bool, run func(inspectedVolume) check
 		} else {
 			f = run(v)
 		}
+		if f.Status != "not applicable" {
+			allNotApplicable = false
+		}
 		if f.Status == "FAIL" {
 			state = "FAIL"
 		} else if f.Status == "not checked here" && state != "FAIL" {
 			state = "not checked here"
 		}
 		parts = append(parts, v.evidence.VolumeID+": "+f.Status+" "+f.Finding)
+	}
+	if state == "ok" && allNotApplicable {
+		state = "not applicable"
 	}
 	return checkFinding{state, strings.Join(parts, "; ")}
 }
@@ -366,7 +373,7 @@ func (o *inspectionObservation) chunkstore() checkFinding {
 				}
 				return checkOK("chunk store configured; snapshot observations follow")
 			case "walstore", "smartwal", "parallel-walstore":
-				return checkElsewhere("no chunk store: snapshots unavailable")
+				return checkOK("local engine only: no snapshots; not the supported configuration (start with a filer, see sw-block mini --weed)")
 			default:
 				return checkElsewhere("chunk store implementation unavailable")
 			}
@@ -387,7 +394,7 @@ func (o *inspectionObservation) cut() checkFinding {
 				continue
 			}
 			if d.Impl == "walstore" || d.Impl == "smartwal" || d.Impl == "parallel-walstore" {
-				return checkElsewhere("no chunk store: snapshots unavailable")
+				return checkFinding{"not applicable", "no chunk store"}
 			}
 			if d.Chunk == nil || d.Chunk.Stats == nil {
 				return checkFail("cut counters unavailable")
@@ -435,7 +442,7 @@ func (o *inspectionObservation) cleaning() checkFinding {
 				continue
 			}
 			if d.Impl == "walstore" || d.Impl == "smartwal" || d.Impl == "parallel-walstore" {
-				return checkElsewhere("no chunk store: snapshots unavailable")
+				return checkFinding{"not applicable", "no chunk store"}
 			}
 			if d.Chunk == nil || d.Chunk.Maintenance == nil {
 				return checkElsewhere("last cleaning result not exposed by this build; see maintenance log")

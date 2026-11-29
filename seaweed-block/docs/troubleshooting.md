@@ -1,7 +1,7 @@
 # Troubleshooting
 
 **Coming in v1.0.1 (on `main`, not in v1.0.0).** `cluster.check` in `sw-block shell` runs the checks below in the order a start-up fails and prints
-one line per check: `ok`, `FAIL` or `not checked here`. A `FAIL` line names its section on this page. Each section
+one line per check: `ok`, `FAIL`, `not checked here` or `not applicable`. A `FAIL` line names its section on this page. Each section
 begins with the same one-sentence cure the command prints, then says what you see and how to fix it.
 
 - Checks of blockmaster and the filer run on any machine that reaches them.
@@ -110,10 +110,13 @@ host: `not checked here: run on <server_id>`.
 
 Snapshots require a walstore-chunk backend: configure --durable-impl=walstore-chunk with its chunk store before taking snapshots.
 
-**What you see:** the volume runs on the local engine only (`walstore`, for example a `sw-block mini` trial
-without `weed`), so it has no chunk store: no cut, no snapshot and no restore.
+**What you see:** on a volume that runs on the local engine only (`walstore`, for example a `sw-block mini` trial
+without `weed`), this check prints `ok: local engine only: no snapshots; not the supported configuration (start with a filer, see
+sw-block mini --weed)`, and the exit code does not change. Such a volume runs, but it has no chunk store, so no cut,
+no snapshot and no restore, and it is not the supported configuration. `volume.cut`
+and `volume.cleaning` then print `not applicable: no chunk store`.
 
-**Fix:** run the volume with `--durable-impl=walstore-chunk` and its chunk store (`--chunk-filer`, and
+**Fix:** if you want snapshots, run the volume with `--durable-impl=walstore-chunk` and its chunk store (`--chunk-filer`, and
 `--chunk-path` when not the default); see [standalone deployment](standalone-deployment.md#blockvolume-settings).
 
 ## volume.cut
@@ -124,7 +127,8 @@ than one 5-minute request is retried by the schedule.
 **What you see:** read from the holder's `/status/durable`: a FAIL for an unresolved HEAD outcome
 (`PendingUnresolved`) or for `snapshot_overdue` with `ScheduledSnapshot.lastFailure.code`. Earlier failed cuts
 (`CutsFailed` above 0) and no completed cut since the holder started print `not checked here`: one reading cannot
-prove a new failure, so read the holder's log. Off the host: `not checked here: run on <server_id>`.
+prove a new failure, so read the holder's log. Off the host: `not checked here: run on <server_id>`. On a
+local-engine volume: `not applicable: no chunk store`.
 
 **Fix:** a retryable code (`remote_unavailable`) clears when SeaweedFS answers again; keep free capacity in
 SeaweedFS. See [recovery point and sync policy](operator-guide.md#recovery-point-and-sync-policy).
@@ -137,7 +141,8 @@ holder's log; cleaning runs every `--chunk-maintenance-interval` and after a sna
 **What you see:** read from the holder's `/status/durable`: the last pass's time, its planned and removed totals
 (with chunks, roots and segments counted apart), the HEAD generation it ran on, and its error. A FAIL for a pass
 that failed or for no pass completed since the holder started; `not checked here` while a pass is in progress. In
-the log, `durable: maintenance volume=<v>: <error>` after a failed pass.
+the log, `durable: maintenance volume=<v>: <error>` after a failed pass. On a local-engine volume:
+`not applicable: no chunk store`.
 
 **Fix:** act on the error. Space comes back only after the cleaning and then SeaweedFS's vacuum
 ([deleting snapshots and getting space back](standalone-deployment.md#deleting-snapshots-and-getting-space-back)).

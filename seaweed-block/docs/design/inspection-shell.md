@@ -31,7 +31,10 @@ Each failed line includes the same cure paragraph and a link to its page section
 Tests pin both order and cure paragraphs. Exit 0 means all checks completed
 without findings, 1 reports a failed check, 2 is invalid input and 3 means at
 least one check could not be performed here. Off-host or unavailable data never
-becomes `ok`. A stream retains any nonzero command result even if a later command
+becomes `ok`. A deliberately selected local-engine backend is a checked capability:
+`volume.chunkstore` reports `ok: local engine only: no snapshots`, while
+`volume.cut` and `volume.cleaning` report `not applicable: no chunk store`.
+Those capability outcomes do not change the exit code. A stream retains any nonzero command result even if a later command
 succeeds. Quotes group words; there is no shell expansion or subprocess execution.
 
 These are separate read observations, not one atomic snapshot. A changed primary
