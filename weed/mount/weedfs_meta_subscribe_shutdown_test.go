@@ -144,10 +144,9 @@ func createdEvent(name string) *filer_pb.SubscribeMetadataResponse {
 	}
 }
 
-// TestMountMetaSubscriberEndsWhenMetaCacheCloses reproduces issue #5289: a
-// metadata event that arrives after the metadata cache was closed reached
-// glog.Fatalf, so the mount aborted with a goroutine dump instead of exiting
-// cleanly. glog.Fatalf cannot be intercepted from another package (glog's
+// TestMountMetaSubscriberEndsWhenMetaCacheCloses: a metadata event that
+// arrives after the metadata cache was closed must not reach glog.Fatalf and
+// abort the mount with a goroutine dump. glog.Fatalf cannot be intercepted from another package (glog's
 // logExitFunc is unexported), so the child runs in its own process and the
 // parent reads the exit code: 255 is glog's fatal exit.
 func TestMountMetaSubscriberEndsWhenMetaCacheCloses(t *testing.T) {
@@ -287,11 +286,21 @@ func TestMountMetaFollowCancelIsAStop(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	stopped := make(chan error, 1)
+	joined := make(chan struct{})
 	var retries atomic.Int32
 	go func() {
+		defer close(joined)
 		stopped <- meta_cache.SubscribeMetaEvents(ctx, wfs.metaCache, wfs.signature, wfs, nil, "/", 0, false,
 			func(int64, error) { retries.Add(1) })
 	}()
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case <-joined:
+			wfs.metaCache.Shutdown()
+		case <-time.After(10 * time.Second):
+		}
+	})
 
 	select {
 	case <-filer.subscribed:
@@ -317,8 +326,8 @@ func TestMountMetaFollowCancelIsAStop(t *testing.T) {
 
 // TestMountClearCacheDirStopsTheFollowFirst drives the production unmount entry
 // point, so the ordering it guards cannot rot: if stopMetadataFollow is dropped
-// from ClearCacheDir (or moved after metaCache.Shutdown), the follow is still
-// running when the cache closes and the late event aborts the mount again.
+// from ClearCacheDir, the subscriber is still running when ClearCacheDir
+// returns. The late event after that must not abort the mount either.
 func TestMountClearCacheDirStopsTheFollowFirst(t *testing.T) {
 	if os.Getenv(subscriberChildEnv) == "1" {
 		runClearCacheDirOrdering(t)
@@ -358,10 +367,10 @@ func runClearCacheDirOrdering(t *testing.T) {
 	}
 
 	wfs.ClearCacheDir()
-	filer.push(createdEvent("late"))
-	time.Sleep(500 * time.Millisecond)
-
 	if stack := metadataSubscriberStack(); stack != "" {
 		t.Fatalf("ClearCacheDir left the metadata subscriber running against a closed cache:\n%s", headLines(stack, 20))
 	}
+
+	filer.push(createdEvent("late"))
+	time.Sleep(500 * time.Millisecond)
 }

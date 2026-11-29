@@ -159,7 +159,16 @@ func makeSubscribeMetadataFunc(option *MetadataFollowOption, processEventFn Proc
 			}()
 		}
 
-		handleErr := func(resp *filer_pb.SubscribeMetadataResponse, err error) {
+		resubscribeOr := func(err error) error {
+			select {
+			case <-option.Resubscribe:
+				return ErrResubscribe
+			default:
+			}
+			return err
+		}
+
+		handleErr := func(resp *filer_pb.SubscribeMetadataResponse, err error) error {
 			sourcePath := filer_pb.MetadataEventSourceFullPath(resp)
 			targetPath := filer_pb.MetadataEventTargetFullPath(resp)
 			switch option.EventErrorType {
@@ -170,11 +179,14 @@ func makeSubscribeMetadataFunc(option *MetadataFollowOption, processEventFn Proc
 			case RetryForeverOnError:
 				waitTime := time.Second
 				for ctx.Err() == nil {
-					if err := processEventFn(resp); err == nil {
-						break
-					} else {
-						glog.Errorf("process %s -> %s ts_ns=%d: %v", sourcePath, targetPath, resp.TsNs, err)
+					err := processEventFn(resp)
+					if err == nil {
+						return nil
 					}
+					if errors.Is(err, ErrStopFollowing) {
+						return err
+					}
+					glog.Errorf("process %s -> %s ts_ns=%d: %v", sourcePath, targetPath, resp.TsNs, err)
 					select {
 					case <-ctx.Done():
 					case <-time.After(waitTime):
@@ -183,11 +195,14 @@ func makeSubscribeMetadataFunc(option *MetadataFollowOption, processEventFn Proc
 						waitTime += waitTime / 2
 					}
 				}
+				// The follow ended before the event applied: keep the cursor behind it.
+				return resubscribeOr(ctx.Err())
 			case DontLogError:
 				// pass
 			default:
 				glog.Errorf("process %s -> %s ts_ns=%d: %v", sourcePath, targetPath, resp.TsNs, err)
 			}
+			return nil
 		}
 
 		// handleOneEvent processes a single response, whether it arrived as the
@@ -211,7 +226,9 @@ func makeSubscribeMetadataFunc(option *MetadataFollowOption, processEventFn Proc
 							if errors.Is(err, ErrStopFollowing) {
 								return err
 							}
-							handleErr(resp, err)
+							if err := handleErr(resp, err); err != nil {
+								return err
+							}
 						}
 					} else {
 						option.StartTsNs = resp.TsNs
@@ -226,7 +243,9 @@ func makeSubscribeMetadataFunc(option *MetadataFollowOption, processEventFn Proc
 				if errors.Is(err, ErrStopFollowing) {
 					return err
 				}
-				handleErr(resp, err)
+				if err := handleErr(resp, err); err != nil {
+					return err
+				}
 				// RetryForeverOnError only returns once the event was handled;
 				// other modes leave it failed and the cursor stays behind it.
 				if option.EventErrorType != RetryForeverOnError {
@@ -293,12 +312,7 @@ func makeSubscribeMetadataFunc(option *MetadataFollowOption, processEventFn Proc
 				return drainPendingRefs()
 			}
 			if listenErr != nil {
-				select {
-				case <-option.Resubscribe:
-					return ErrResubscribe
-				default:
-				}
-				return listenErr
+				return resubscribeOr(listenErr)
 			}
 
 			// Accumulate log file chunk references (metadata chunks mode)

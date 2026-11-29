@@ -647,6 +647,96 @@ func TestStopFollowingEndsStreamAndKeepsCursor(t *testing.T) {
 	}
 }
 
+// A consumer that stops while RetryForeverOnError retries an event ends the
+// follow too: the retry must not log the stop and try the event again.
+func TestStopFollowingDuringRetryEndsStream(t *testing.T) {
+	const firstTs = int64(100)
+	option := &MetadataFollowOption{
+		ClientName:     "syncFrom_A_To_B",
+		StartTsNs:      firstTs,
+		EventErrorType: RetryForeverOnError,
+	}
+	stream := &fakeSubscribeStream{
+		responses: []*filer_pb.SubscribeMetadataResponse{
+			{Directory: "/watched", TsNs: 200, EventNotification: &filer_pb.EventNotification{NewEntry: &filer_pb.Entry{Name: "stop"}}},
+			{Directory: "/watched", TsNs: 201, EventNotification: &filer_pb.EventNotification{NewEntry: &filer_pb.Entry{Name: "next"}}},
+		},
+	}
+
+	var calls atomic.Int32
+	fn := makeSubscribeMetadataFunc(option, func(resp *filer_pb.SubscribeMetadataResponse) error {
+		if calls.Add(1) == 1 {
+			return io.ErrUnexpectedEOF
+		}
+		return fmt.Errorf("%w: metadata cache is shut down", ErrStopFollowing)
+	})
+
+	done := make(chan error, 1)
+	go func() { done <- fn(&fakeFilerClient{stream: stream}) }()
+	select {
+	case err := <-done:
+		if !errors.Is(err, ErrStopFollowing) {
+			t.Fatalf("expected the follow to end with ErrStopFollowing, got %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatalf("the retry kept going after the consumer asked to stop (%d calls)", calls.Load())
+	}
+	if got := calls.Load(); got != 2 {
+		t.Fatalf("calls = %d, want 2: the failed attempt and the retry that stopped", got)
+	}
+	if option.StartTsNs != firstTs {
+		t.Fatalf("StartTsNs advanced to %d past the stopped event, want it to stay at %d", option.StartTsNs, firstTs)
+	}
+}
+
+// A follow that ends while RetryForeverOnError retries an event never applied
+// it, so the cursor stays behind the event and no later event runs.
+func TestParentContextCancelDuringRetryKeepsCursor(t *testing.T) {
+	const firstTs = int64(100)
+	parent, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	option := &MetadataFollowOption{
+		ClientName:     "syncFrom_A_To_B",
+		StartTsNs:      firstTs,
+		EventErrorType: RetryForeverOnError,
+		ParentContext:  parent,
+	}
+	stream := &fakeSubscribeStream{
+		responses: []*filer_pb.SubscribeMetadataResponse{{
+			Directory: "/watched", TsNs: 200, EventNotification: &filer_pb.EventNotification{NewEntry: &filer_pb.Entry{Name: "failed"}},
+			Events: []*filer_pb.SubscribeMetadataResponse{
+				{Directory: "/watched", TsNs: 201, EventNotification: &filer_pb.EventNotification{NewEntry: &filer_pb.Entry{Name: "next"}}},
+			},
+		}},
+	}
+
+	var calls atomic.Int32
+	fn := makeSubscribeMetadataFunc(option, func(resp *filer_pb.SubscribeMetadataResponse) error {
+		if calls.Add(1) == 1 {
+			cancel()
+			return io.ErrUnexpectedEOF
+		}
+		return nil
+	})
+
+	done := make(chan error, 1)
+	go func() { done <- fn(&fakeFilerClient{stream: stream}) }()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected the follow to end with context.Canceled, got %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the follow kept running after its parent context was cancelled")
+	}
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("calls = %d, want 1: nothing runs after the follow ended", got)
+	}
+	if option.StartTsNs != firstTs {
+		t.Fatalf("StartTsNs advanced to %d past the event that never applied, want it to stay at %d", option.StartTsNs, firstTs)
+	}
+}
+
 // Cancelling the caller's context must end the stream, so a consumer can
 // quiesce the follow before closing what the events are applied to.
 func TestParentContextCancelEndsStream(t *testing.T) {

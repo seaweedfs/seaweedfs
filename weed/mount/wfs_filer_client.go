@@ -2,6 +2,7 @@ package mount
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync/atomic"
 	"time"
@@ -24,10 +25,11 @@ func (wfs *WFS) WithFilerClient(streamingMode bool, fn func(filer_pb.SeaweedFile
 }
 
 // isRetryableFilerCall decides whether withFilerClient tries a failed call
-// again. A filer verdict, such as a read-only path, is final whatever its
-// message says, and the path it names can contain "transport".
+// again. A filer verdict, such as a read-only path, and a consumer that
+// stopped following are final whatever their message says, and the path or
+// cause they name can contain "transport".
 func isRetryableFilerCall(err error) bool {
-	return !filer_pb.IsFilerVerdict(err) && util.IsTransientError(err)
+	return !filer_pb.IsFilerVerdict(err) && !errors.Is(err, pb.ErrStopFollowing) && util.IsTransientError(err)
 }
 
 // withFilerClient walks the filer addresses until one answers fn. callWait
@@ -53,8 +55,9 @@ func (wfs *WFS) withFilerClient(ctx context.Context, streamingMode bool, callWai
 				// glog.V(0).Infof("WithFilerClient %d %v: %v", x, filerGrpcAddress, err)
 				// A verdict is the filer's answer, and another filer would give
 				// the same one. Stop here, so that a later filer's transport
-				// error cannot replace it and turn it into a retry.
-				if filer_pb.IsFilerVerdict(err) {
+				// error cannot replace it and turn it into a retry. A consumer
+				// that stopped following is done with every filer.
+				if filer_pb.IsFilerVerdict(err) || errors.Is(err, pb.ErrStopFollowing) {
 					atomic.StoreInt32(&wfs.option.filerIndex, i)
 					return err
 				}
