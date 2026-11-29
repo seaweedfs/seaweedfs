@@ -49,13 +49,21 @@ func newChunkMaintenance(cat *chunkstore.BCatalog, ref chunkstore.VolumeRef, cle
 		err = remote.Clean(ctx, func(ctx context.Context, me layout.HolderID, s string) error {
 			session = s
 			// This generation is diagnostic only; it does not authorize removal.
-			head, _, _ := cat.ReadHead(ctx, ref)
-			defer func() { durable.ReportMaintenance(ctx, int64(res.ChunkPlanned), int64(res.ChunkRemoved), head.Gen) }()
+			head, found, readErr := cat.ReadHead(ctx, ref)
+			diagnostic := ""
+			if readErr != nil {
+				diagnostic = fmt.Sprintf("HEAD generation not read: %v", readErr)
+			} else if !found {
+				diagnostic = "HEAD generation not read: HEAD absent"
+			}
+			defer func() {
+				durable.ReportMaintenance(ctx, durable.MaintenancePassStatus{Planned: int64(res.Planned), Removed: int64(res.Removed), RemovedChunks: int64(res.Removed - res.Roots - res.Segments), RemovedRoots: int64(res.Roots), RemovedSegments: int64(res.Segments), HeadGen: head.Gen, Error: diagnostic})
+			}()
 			var rerr error
 			res, rerr = cat.RemoveUnreachableAll(ctx, ref, me, s)
 			return rerr
 		})
-		log.Printf("blockvolume: maintenance volume=%s clean=%s shards=%d planned=%d removed=%d", vol, session, res.Shards, res.Planned, res.Removed)
+		log.Printf("blockvolume: maintenance volume=%s clean=%s shards=%d planned=%d removed=%d removedChunks=%d removedRoots=%d removedSegments=%d", vol, session, res.Shards, res.Planned, res.Removed, res.Removed-res.Roots-res.Segments, res.Roots, res.Segments)
 		// A cleaning refused because HEAD moved away from this holder is
 		// the same fence a cut would see: classified so the provider latches.
 		return chunkstore.LayoutErr(err)

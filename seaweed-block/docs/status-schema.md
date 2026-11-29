@@ -224,9 +224,12 @@ Durable store state of the served volume. Go type `volume.durableStatusBody`.
 | `Volumes[].Chunk.Maintenance.currentStartNs` | int64 | unix ns start of the running pass; zero when idle |
 | `Volumes[].Chunk.Maintenance.lastPass` | object | absent until a pass ends (omitted when empty) |
 | `Volumes[].Chunk.Maintenance.lastPass.atNs` | int64 | unix ns when the pass ended |
-| `Volumes[].Chunk.Maintenance.lastPass.planned` | int64 | chunk objects considered for removal |
-| `Volumes[].Chunk.Maintenance.lastPass.removed` | int64 | chunk objects removed |
-| `Volumes[].Chunk.Maintenance.lastPass.error` | string | one-line error; empty when completed |
+| `Volumes[].Chunk.Maintenance.lastPass.planned` | int64 | all objects considered for removal |
+| `Volumes[].Chunk.Maintenance.lastPass.removed` | int64 | all objects removed |
+| `Volumes[].Chunk.Maintenance.lastPass.removedChunks` | int64 | chunk objects removed |
+| `Volumes[].Chunk.Maintenance.lastPass.removedRoots` | int64 | root objects removed |
+| `Volumes[].Chunk.Maintenance.lastPass.removedSegments` | int64 | segment objects removed |
+| `Volumes[].Chunk.Maintenance.lastPass.error` | string | one-line pass/observation error; empty when both succeeded |
 | `Volumes[].Chunk.Maintenance.lastPass.headGen` | uint64 | observed cleaning HEAD generation; diagnostic only |
 | `Volumes[].Chunk.Attached` | bool | the chunk layer is attached to the remote |
 | `Volumes[].Chunk.AwaitingAuthority` | bool | recovered; the layer waits for master authority to attach |

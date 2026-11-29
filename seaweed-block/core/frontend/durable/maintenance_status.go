@@ -17,11 +17,14 @@ type MaintenanceStatus struct {
 
 // MaintenancePassStatus describes the last completed or failed pass.
 type MaintenancePassStatus struct {
-	AtNs    int64  `json:"atNs"`    // unix ns when the pass ended
-	Planned int64  `json:"planned"` // chunk objects considered for removal
-	Removed int64  `json:"removed"` // chunk objects removed
-	Error   string `json:"error"`   // one-line error; empty when completed
-	HeadGen uint64 `json:"headGen"` // observed cleaning HEAD generation; diagnostic only
+	AtNs            int64  `json:"atNs"`            // unix ns when the pass ended
+	Planned         int64  `json:"planned"`         // all objects considered for removal
+	Removed         int64  `json:"removed"`         // all objects removed
+	RemovedChunks   int64  `json:"removedChunks"`   // chunk objects removed
+	RemovedRoots    int64  `json:"removedRoots"`    // root objects removed
+	RemovedSegments int64  `json:"removedSegments"` // segment objects removed
+	Error           string `json:"error"`           // one-line pass/observation error; empty when both succeeded
+	HeadGen         uint64 `json:"headGen"`         // observed cleaning HEAD generation; diagnostic only
 }
 
 type maintenanceSlot struct {
@@ -33,14 +36,14 @@ type maintenanceContextKey struct{}
 
 // ReportMaintenance supplies counts from the existing cleaning callback. It does
 // not read or write storage, and cannot affect the pass's safety decisions.
-func ReportMaintenance(ctx context.Context, planned, removed int64, headGen uint64) {
+func ReportMaintenance(ctx context.Context, result MaintenancePassStatus) {
 	slot, _ := ctx.Value(maintenanceContextKey{}).(*maintenanceSlot)
 	if slot == nil {
 		return
 	}
 	slot.mu.Lock()
 	defer slot.mu.Unlock()
-	slot.result.Planned, slot.result.Removed, slot.result.HeadGen = planned, removed, headGen
+	slot.result = result
 }
 func (m *maintenanceSlot) begin() {
 	m.mu.Lock()
@@ -53,10 +56,12 @@ func (m *maintenanceSlot) end(err error) {
 	defer m.mu.Unlock()
 	m.result.AtNs = time.Now().UnixNano()
 	if err != nil {
-		m.result.Error = strings.Join(strings.Fields(err.Error()), " ")
+		m.result.Error = strings.TrimSpace(m.result.Error + "; " + err.Error())
+		m.result.Error = strings.TrimPrefix(m.result.Error, "; ")
 	} else {
 		m.s.PassesOK++
 	}
+	m.result.Error = strings.Join(strings.Fields(m.result.Error), " ")
 	last := m.result
 	m.s.LastPass, m.s.InProgress, m.s.CurrentStartNs = &last, false, 0
 }

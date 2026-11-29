@@ -4,14 +4,42 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore"
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/filerpb"
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/layout"
 	"github.com/seaweedfs/seaweed-block/core/frontend/durable"
 	"github.com/seaweedfs/seaweed-block/core/frontend/durable/testutil"
 	"path"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
+
+type maintenanceDiagnosticFiler struct {
+	chunkstore.Filer
+	fail atomic.Bool
+}
+
+func (f *maintenanceDiagnosticFiler) LookupEntry(ctx context.Context, dir, name string) (*filerpb.Entry, error) {
+	if name == layout.HeadName && f.fail.Swap(false) {
+		return nil, errors.New("diagnostic read unavailable")
+	}
+	return f.Filer.LookupEntry(ctx, dir, name)
+}
+
+type maintenanceDiagnosticCleaner struct {
+	layoutCleaner
+	filer *maintenanceDiagnosticFiler
+}
+
+func (c maintenanceDiagnosticCleaner) Clean(ctx context.Context, run func(context.Context, layout.HolderID, string) error) error {
+	return c.layoutCleaner.Clean(ctx, func(ctx context.Context, me layout.HolderID, s string) error {
+		c.filer.fail.Store(true)
+		return run(ctx, me, s)
+	})
+}
 
 func maintenanceJSON(t *testing.T, p *durable.DurableProvider) map[string]any {
 	t.Helper()
@@ -32,18 +60,31 @@ func maintenanceJSON(t *testing.T, p *durable.DurableProvider) map[string]any {
 }
 
 func TestMaintenanceStatusRealPassAndTimeout(t *testing.T) {
-	for _, timeout := range []bool{false, true} {
-		t.Run(map[bool]string{false: "completed", true: "timeout"}[timeout], func(t *testing.T) {
+	for _, kind := range []string{"completed", "metadata-only", "head-unread", "timeout"} {
+		t.Run(kind, func(t *testing.T) {
+			timeout := kind == "timeout"
 			ctx := context.Background()
 			fixture := testutil.NewLayoutFixture(t, "v1", 256, 16)
 			cfg := durable.ProviderConfig{Impl: durable.ImplWALStoreChunk, StorageRoot: t.TempDir(), BlockSize: 4096, NumBlocks: 256, ChunkBlocks: 16, ChunkMaintenanceInterval: time.Hour, ChunkMaintenanceTimeout: 100 * time.Millisecond, ChunkStagger: true}
 			fixture.Configure(&cfg)
 			var p *durable.DurableProvider
+			diagnosticFiler := &maintenanceDiagnosticFiler{Filer: fixture.Filer}
+			maintenanceCatalog := fixture.Catalog
+			if kind == "head-unread" {
+				var e error
+				maintenanceCatalog, e = chunkstore.NewBCatalog(diagnosticFiler, fixture.Blobs, "/provider-test")
+				if e != nil {
+					t.Fatal(e)
+				}
+			}
 			entered, release := make(chan struct{}), make(chan struct{})
-			pass := newChunkMaintenance(fixture.Catalog, fixture.Ref, func(ctx context.Context) (layoutCleaner, error) {
+			pass := newChunkMaintenance(maintenanceCatalog, fixture.Ref, func(ctx context.Context) (layoutCleaner, error) {
 				r, e := p.LayoutRemote(ctx, "v1")
 				if e != nil {
 					return nil, e
+				}
+				if kind == "head-unread" {
+					return maintenanceDiagnosticCleaner{layoutCleaner: r.(layoutCleaner), filer: diagnosticFiler}, nil
 				}
 				return r.(layoutCleaner), nil
 			}, true, time.Now)
@@ -85,7 +126,17 @@ func TestMaintenanceStatusRealPassAndTimeout(t *testing.T) {
 				if e = fixture.Filer.CreateEntry(ctx, path.Join("/provider-test", fixture.Ref.Dir(), layout.PoolDir), &filerpb.Entry{Name: "0", IsDirectory: true}, false); e != nil {
 					t.Fatal(e)
 				}
-				if e = layout.EnsureObject(ctx, st, layout.NameChunk(0, data).Path(), data, "ended-session"); e != nil {
+				chunk := layout.NameChunk(0, data)
+				if kind != "metadata-only" {
+					if e = layout.EnsureObject(ctx, st, chunk.Path(), data, "ended-session"); e != nil {
+						t.Fatal(e)
+					}
+				}
+				root, segs, e := layout.Build(map[uint64]layout.Ref{0: {Owner: fixture.Ref.Name, OwnerID: fixture.Ref.ID, Chunk: chunk}})
+				if e != nil {
+					t.Fatal(e)
+				}
+				if _, e = layout.PrepareRoot(ctx, st, root, segs, "ended-session"); e != nil {
 					t.Fatal(e)
 				}
 			}
@@ -133,11 +184,24 @@ func TestMaintenanceStatusRealPassAndTimeout(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if after.Gen != before.Gen+2 || m["passesOk"] != float64(1) || last["error"] != "" || last["headGen"].(float64) != float64(before.Gen+1) {
+			expectedGen := before.Gen + 1
+			if kind == "head-unread" {
+				expectedGen = 0
+				if !strings.Contains(last["error"].(string), "HEAD generation not read") {
+					t.Fatalf("missing diagnostic: %v", last)
+				}
+			} else if last["error"] != "" {
+				t.Fatalf("unexpected error: %v", last)
+			}
+			if after.Gen != before.Gen+2 || m["passesOk"] != float64(1) || last["headGen"].(float64) != float64(expectedGen) {
 				t.Fatalf("before=%d after=%d status=%v", before.Gen, after.Gen, m)
 			}
-			if last["planned"] != float64(1) || last["removed"] != float64(1) {
-				t.Fatalf("chunk counts=%v", last)
+			total, chunks := float64(3), float64(1)
+			if kind == "metadata-only" {
+				total, chunks = 2, 0
+			}
+			if last["planned"] != total || last["removed"] != total || last["removedChunks"] != chunks || last["removedRoots"] != float64(1) || last["removedSegments"] != float64(1) {
+				t.Fatalf("object counts=%v", last)
 			}
 			if _, ok := last["planned"]; !ok {
 				t.Fatal("planned absent")

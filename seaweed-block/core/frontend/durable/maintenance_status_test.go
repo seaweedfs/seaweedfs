@@ -9,10 +9,10 @@ import (
 func TestMaintenanceStatusSnapshotIsIndependent(t *testing.T) {
 	var s maintenanceSlot
 	s.begin()
-	ReportMaintenance(context.WithValue(context.Background(), maintenanceContextKey{}, &s), 9, 4, 7)
+	ReportMaintenance(context.WithValue(context.Background(), maintenanceContextKey{}, &s), MaintenancePassStatus{Planned: 9, Removed: 4, RemovedChunks: 1, RemovedRoots: 2, RemovedSegments: 1, HeadGen: 7})
 	s.end(errors.New("first line\nsecond line"))
 	a := s.status()
-	if a.LastPass.Error != "first line second line" || a.PassesOK != 0 || a.LastPass.Planned != 9 || a.LastPass.Removed != 4 || a.LastPass.HeadGen != 7 {
+	if a.LastPass.Error != "first line second line" || a.PassesOK != 0 || a.LastPass.Planned != 9 || a.LastPass.Removed != 4 || a.LastPass.HeadGen != 7 || a.LastPass.RemovedChunks != 1 || a.LastPass.RemovedRoots != 2 || a.LastPass.RemovedSegments != 1 {
 		t.Fatalf("failed=%+v", a)
 	}
 	a.LastPass.Removed = 99
