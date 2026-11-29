@@ -197,13 +197,6 @@ func enumerate(iter *gorocksdb.Iterator, prefix, lastKey []byte, includeLastKey 
 	i := int64(0)
 	for iter.Valid() {
 
-		if limit > 0 {
-			i++
-			if i > limit {
-				break
-			}
-		}
-
 		key := iter.Key().Data()
 
 		if !bytes.HasPrefix(key, prefix) {
@@ -218,6 +211,13 @@ func enumerate(iter *gorocksdb.Iterator, prefix, lastKey []byte, includeLastKey 
 		if fileName == startFileName && !includeLastKey {
 			iter.Next()
 			continue
+		}
+
+		if limit > 0 {
+			i++
+			if i > limit {
+				break
+			}
 		}
 
 		ret := fn(key, iter.Value().Data())

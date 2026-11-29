@@ -183,3 +183,30 @@ func TestListDirectoryWithPrefix(t *testing.T) {
 		}
 	}
 }
+
+// A page that starts after a name it skips still holds limit entries.
+func TestListDirectoryEntriesFillsThePageAfterTheStartName(t *testing.T) {
+	store := &RocksDBStore{}
+	store.initialize(t.TempDir())
+	defer store.Shutdown()
+	ctx := context.Background()
+
+	for i := 0; i < 10; i++ {
+		entry := &filer.Entry{FullPath: util.FullPath(fmt.Sprintf("/dir/f%02d", i)), Attr: filer.Attr{Mode: 0644}}
+		if err := store.InsertEntry(ctx, entry); err != nil {
+			t.Fatalf("InsertEntry: %v", err)
+		}
+	}
+
+	var names []string
+	last, err := store.ListDirectoryEntries(ctx, "/dir", "f02", false, 5, func(entry *filer.Entry) (bool, error) {
+		names = append(names, entry.Name())
+		return true, nil
+	})
+	if err != nil {
+		t.Fatalf("ListDirectoryEntries: %v", err)
+	}
+	if fmt.Sprint(names) != "[f03 f04 f05 f06 f07]" || last != "f07" {
+		t.Fatalf("listed %v up to %q, want [f03 f04 f05 f06 f07] up to f07", names, last)
+	}
+}
