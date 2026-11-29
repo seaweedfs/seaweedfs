@@ -2,7 +2,6 @@ package mount
 
 import (
 	"bytes"
-	"maps"
 	"os"
 	"sync"
 	"sync/atomic"
@@ -347,7 +346,9 @@ func (fh *FileHandle) noteFailedFlush(f *chunkFold, sent []*filer_pb.FileChunk) 
 			inBase[contentFileIdKey(c)] = true
 		}
 		own := make(map[string]bool, len(m.sent)+len(sent))
-		maps.Copy(own, m.sent)
+		for key := range m.sent {
+			own[key] = true
+		}
 		for _, c := range sent {
 			if key := contentFileIdKey(c); !inBase[key] {
 				own[key] = true
