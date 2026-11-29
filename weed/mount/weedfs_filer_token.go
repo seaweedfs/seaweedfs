@@ -65,3 +65,12 @@ func watchFilerToken(ctx context.Context, source security.FilerTokenSource, toke
 		}
 	}
 }
+
+// filerTokenExpiry is when token expires by its own claims, zero when it does
+// not say or cannot be decoded.
+func filerTokenExpiry(token security.EncodedJwt) time.Time {
+	if claims, ok := security.FilerTokenClaims(token); ok && claims.ExpiresAt != nil {
+		return claims.ExpiresAt.Time
+	}
+	return time.Time{}
+}

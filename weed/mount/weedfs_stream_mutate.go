@@ -13,6 +13,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/security"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	grpcMetadata "google.golang.org/grpc/metadata"
@@ -50,7 +51,7 @@ var ErrStreamTransport = errors.New("stream transport error")
 type streamMutateMux struct {
 	wfs *WFS
 
-	mu         sync.Mutex // protects stream, cancel, grpcConn, closed, stopSend, generation
+	mu         sync.Mutex // protects the fields below, up to draining
 	stream     filer_pb.SeaweedFiler_StreamMutateEntryClient
 	cancel     context.CancelFunc
 	grpcConn   *grpc.ClientConn // dedicated connection, closed on stream teardown
@@ -58,7 +59,21 @@ type streamMutateMux struct {
 	closed     bool
 	disabled   bool          // permanently disabled if filer doesn't support the RPC
 	stopSend   chan struct{} // closed to signal the current sendLoop to exit
+	sendDone   chan struct{} // closed when the current sendLoop has exited
 	generation uint64        // incremented each time a new stream is created
+
+	// A stream keeps the filer token it opened with. token and expiresAt
+	// (zero when unknown) describe it; a replaced or expiring token retires
+	// the stream before a successor opens (see retireLocked). active counts
+	// requests admitted to the current generation and not yet released;
+	// idle is closed when it reaches zero during a retirement, and draining
+	// is non-nil while one runs.
+	token     security.EncodedJwt
+	expiresAt time.Time
+	active    int
+	idle      chan struct{}
+	draining  chan struct{}
+	received  atomic.Uint64 // responses received, on any generation
 
 	nextID atomic.Uint64
 
@@ -169,6 +184,7 @@ func (m *streamMutateMux) Rename(ctx context.Context, req *filer_pb.StreamRename
 	if err != nil {
 		return fmt.Errorf("%w: %v", ErrStreamTransport, err)
 	}
+	defer m.release(gen)
 
 	id := m.nextID.Add(1)
 	ch := make(chan *filer_pb.StreamMutateEntryResponse, 64)
@@ -255,6 +271,7 @@ func (m *streamMutateMux) doUnary(ctx context.Context, req *filer_pb.StreamMutat
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrStreamTransport, err)
 	}
+	defer m.release(gen)
 
 	id := m.nextID.Add(1)
 	req.RequestId = id
@@ -318,44 +335,62 @@ func (m *streamMutateMux) doUnary(ctx context.Context, req *filer_pb.StreamMutat
 	}
 }
 
-// ensureStream opens the bidi stream if not already open. It returns the
-// stream generation so callers can tag outgoing requests.
+// ensureStream opens the bidi stream if not already open and admits one
+// request to it. It returns the stream generation so callers can tag outgoing
+// requests; the caller releases its admission with release(gen) once it stops
+// waiting for that request's replies.
 func (m *streamMutateMux) ensureStream() (uint64, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	if m.closed {
-		return 0, fmt.Errorf("stream mux is closed")
-	}
-	if m.disabled {
-		return 0, fmt.Errorf("StreamMutateEntry not supported by filer")
-	}
-	if m.stream != nil {
-		return m.generation, nil
-	}
-
-	// Wait for prior generation's recvLoop to fully tear down before opening
-	// a new stream. This guarantees all pending waiters from the old stream
-	// have been failed before we create a new generation.
-	if m.recvDone != nil {
-		done := m.recvDone
-		m.mu.Unlock()
-		<-done
-		m.mu.Lock()
-		// Re-check after reacquiring the lock.
+	for {
 		if m.closed {
 			return 0, fmt.Errorf("stream mux is closed")
 		}
 		if m.disabled {
 			return 0, fmt.Errorf("StreamMutateEntry not supported by filer")
 		}
-		if m.stream != nil {
-			return m.generation, nil
+		// A retiring stream admits nothing; its successor opens after it.
+		if draining := m.draining; draining != nil {
+			m.mu.Unlock()
+			<-draining
+			m.mu.Lock()
+			continue
 		}
+		if m.stream != nil {
+			retire, err := m.mustRetireLocked()
+			if err != nil {
+				return 0, err
+			}
+			if !retire {
+				m.active++
+				return m.generation, nil
+			}
+			m.retireLocked()
+			continue
+		}
+		// Wait for prior generation's recvLoop to fully tear down before
+		// opening a new stream. This guarantees all pending waiters from the
+		// old stream have been failed before we create a new generation.
+		if done := m.recvDone; done != nil {
+			select {
+			case <-done:
+			default:
+				m.mu.Unlock()
+				<-done
+				m.mu.Lock()
+				continue
+			}
+		}
+		break
 	}
 
+	token, expiresAt, err := m.streamToken()
+	if err != nil {
+		return 0, err
+	}
 	var stream filer_pb.SeaweedFiler_StreamMutateEntryClient
-	err := m.openStream(&stream)
+	err = m.openStream(&stream, token)
 	if err != nil {
 		if s, ok := status.FromError(err); ok && s.Code() == codes.Unimplemented {
 			m.disabled = true
@@ -366,16 +401,154 @@ func (m *streamMutateMux) ensureStream() (uint64, error) {
 
 	m.generation++
 	m.stream = stream
+	m.token, m.expiresAt = token, expiresAt
+	m.active = 1
 	m.stopSend = make(chan struct{})
+	m.sendDone = make(chan struct{})
 	recvDone := make(chan struct{})
 	m.recvDone = recvDone
 	gen := m.generation
-	go m.sendLoop(stream, m.stopSend, gen)
+	go m.sendLoop(stream, m.stopSend, m.sendDone, gen)
 	go m.recvLoop(stream, gen, recvDone)
 	return gen, nil
 }
 
-func (m *streamMutateMux) openStream(out *filer_pb.SeaweedFiler_StreamMutateEntryClient) error {
+// release ends one request's admission to generation gen.
+func (m *streamMutateMux) release(gen uint64) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if gen != m.generation || m.active == 0 {
+		return
+	}
+	m.active--
+	if m.active == 0 && m.idle != nil {
+		close(m.idle)
+		m.idle = nil
+	}
+}
+
+// streamToken resolves the filer token a new stream opens with. The stream
+// keeps it for its whole life, so a token that would expire before a request
+// sent now could be answered is refused: the caller's unary fallback, which
+// the filer checks when each call starts, is safe where the stream is not.
+func (m *streamMutateMux) streamToken() (security.EncodedJwt, time.Time, error) {
+	source := m.wfs.option.FilerTokenSource
+	if source == nil {
+		return "", time.Time{}, nil
+	}
+	token, err := source(context.Background())
+	if err != nil {
+		return "", time.Time{}, err
+	}
+	expiresAt := filerTokenExpiry(token)
+	if !expiresAt.IsZero() && !time.Now().Add(m.wfs.filerRPCWait()).Before(expiresAt) {
+		return "", time.Time{}, fmt.Errorf("filer token expires within %v", m.wfs.filerRPCWait())
+	}
+	return token, expiresAt, nil
+}
+
+// mustRetireLocked reports whether the open stream must stop admitting
+// requests: the token source now holds another token, or the stream's own
+// token would expire before a request sent now could be answered. The filer
+// refuses to send on a scoped stream once its token has expired, so a request
+// it applied at that moment would lose its reply. A source that cannot be
+// read fails the request.
+func (m *streamMutateMux) mustRetireLocked() (bool, error) {
+	source := m.wfs.option.FilerTokenSource
+	if source == nil {
+		return false, nil
+	}
+	token, err := source(context.Background())
+	if err != nil {
+		return false, err
+	}
+	if token != m.token {
+		return true, nil
+	}
+	return !m.expiresAt.IsZero() && !time.Now().Add(m.wfs.filerRPCWait()).Before(m.expiresAt), nil
+}
+
+// retireLocked ends the current stream so a successor can open with a new
+// token. It stops admitting requests, waits for the admitted ones to be
+// answered, half-closes the stream so the filer finishes it, and waits for
+// the receive loop to end. A wait gives up only after filerRPCWait without a
+// response, as a waiter's own timer does, so a long rename that keeps
+// answering is not cut short; the stream is then cancelled instead of closed.
+// Nothing is resent here: a request still unanswered when the wait gives up
+// fails as on a lost stream. Called with mu held; returns with mu held and no
+// stream open.
+func (m *streamMutateMux) retireLocked() {
+	draining := make(chan struct{})
+	m.draining = draining
+	stream, cancel, conn := m.stream, m.cancel, m.grpcConn
+	stopSend, sendDone, recvDone := m.stopSend, m.sendDone, m.recvDone
+	// The generation is this retirement's to end: teardownStream sees no
+	// stream and leaves it, and the filer index stays where it is.
+	m.stream, m.cancel, m.grpcConn, m.stopSend = nil, nil, nil, nil
+	var idle chan struct{}
+	if m.active > 0 {
+		idle = make(chan struct{})
+		m.idle = idle
+	}
+	m.mu.Unlock()
+
+	wait := m.wfs.filerRPCWait()
+	quiet := idle == nil || m.waitWhileAnswering(idle)
+	close(stopSend)
+	if quiet {
+		// CloseSend must not race the send loop's Send.
+		select {
+		case <-sendDone:
+		case <-time.After(wait):
+			quiet = false
+		}
+	}
+	if !quiet {
+		cancel()
+	}
+	<-sendDone
+	if quiet {
+		stream.CloseSend()
+		m.waitWhileAnswering(recvDone)
+	}
+	cancel()
+	<-recvDone
+	if conn != nil {
+		conn.Close()
+	}
+
+	m.mu.Lock()
+	m.idle = nil
+	m.draining = nil
+	close(draining)
+}
+
+// waitWhileAnswering waits for done until filerRPCWait passes without a
+// response arriving, and reports whether done closed.
+func (m *streamMutateMux) waitWhileAnswering(done <-chan struct{}) bool {
+	wait := m.wfs.filerRPCWait()
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	last := m.received.Load()
+	for {
+		select {
+		case <-done:
+			return true
+		case <-timer.C:
+			current := m.received.Load()
+			if current == last {
+				return false
+			}
+			last = current
+			timer.Reset(wait)
+		}
+	}
+}
+
+// openStream dials the first filer that accepts the stream, opening it with
+// token (none when empty).
+func (m *streamMutateMux) openStream(out *filer_pb.SeaweedFiler_StreamMutateEntryClient, token security.EncodedJwt) error {
+	streamToken := func(context.Context) (security.EncodedJwt, error) { return token, nil }
 	i := atomic.LoadInt32(&m.wfs.option.filerIndex)
 	n := int32(len(m.wfs.option.FilerAddresses))
 	var lastErr error
@@ -394,7 +567,7 @@ func (m *streamMutateMux) openStream(out *filer_pb.SeaweedFiler_StreamMutateEntr
 			continue
 		}
 
-		client := filer_pb.NewSeaweedFilerClient(grpcConn)
+		client := filer_pb.NewSeaweedFilerClient(security.WithFilerClientAuth(grpcConn, streamToken))
 		streamCtx, cancel := context.WithCancel(ctx)
 		stream, err := client.StreamMutateEntry(streamCtx)
 		if err != nil {
@@ -418,7 +591,8 @@ func (m *streamMutateMux) openStream(out *filer_pb.SeaweedFiler_StreamMutateEntr
 	return lastErr
 }
 
-func (m *streamMutateMux) sendLoop(stream filer_pb.SeaweedFiler_StreamMutateEntryClient, stop <-chan struct{}, gen uint64) {
+func (m *streamMutateMux) sendLoop(stream filer_pb.SeaweedFiler_StreamMutateEntryClient, stop <-chan struct{}, done chan<- struct{}, gen uint64) {
+	defer close(done)
 	defer m.drainSendCh()
 	for {
 		select {
@@ -456,6 +630,7 @@ func (m *streamMutateMux) recvLoop(stream filer_pb.SeaweedFiler_StreamMutateEntr
 			m.teardownStream(gen)
 			return
 		}
+		m.received.Add(1)
 
 		if ch, ok := m.pending.Load(resp.RequestId); ok {
 			ch.(chan *filer_pb.StreamMutateEntryResponse) <- resp
