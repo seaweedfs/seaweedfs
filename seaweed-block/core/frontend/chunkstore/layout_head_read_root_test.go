@@ -2,11 +2,13 @@ package chunkstore
 
 import (
 	"context"
+	"errors"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
 
+	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/layout"
 	"github.com/seaweedfs/seaweed-block/core/storage"
 )
 
@@ -104,5 +106,25 @@ func TestANoOpCutReadsNoManifestWhileHeadIsUnchanged(t *testing.T) {
 	}
 	if len(res.Head.Chunks) != lrBlocks/lrChunkBlocks {
 		t.Fatalf("the no-op cut's HEAD names %d chunks; want the %d it already held", len(res.Head.Chunks), lrBlocks/lrChunkBlocks)
+	}
+}
+
+// A no-op cut over a HEAD another holder has claimed since the last cut reads
+// HEAD's identity through the root reader, finds it changed, and fences: it
+// never keeps its base over a changed HEAD.
+func TestANoOpCutOverAForeignClaimFences(t *testing.T) {
+	ctx := context.Background()
+	_, w, l, _, _ := manifestReads(t)
+	if _, err := l.Cut(ctx); err != nil { // publish the written chunks
+		t.Fatal(err)
+	}
+	if _, err := layout.RunClaim(ctx, w.st, okClaimLease{}, layout.HolderID{Epoch: w.me.Epoch + 1, Holder: "foreign", ClaimID: "foreign-claim"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := l.Cut(ctx); !errors.Is(err, storage.ErrChunkLayerFenced) {
+		t.Fatalf("a no-op cut over a foreign claim: %v; want ErrChunkLayerFenced", err)
+	}
+	if !l.Fenced() {
+		t.Fatal("the layer is not fenced after a no-op cut over a foreign claim")
 	}
 }
