@@ -65,13 +65,36 @@ func DialSWFS(cfg SWFSConfig) (*SWFS, error) {
 		cfg:      cfg,
 		conn:     conn,
 		fc:       filerpb.NewSeaweedFilerClient(conn),
-		http:     &http.Client{Timeout: cfg.HTTPTimeout},
+		http:     newBlobHTTPClient(cfg.HTTPTimeout),
 		vidCache: map[string][]string{},
 	}, nil
 }
 
-// Close releases the gRPC connection.
+// blobIdleConnsPerHost is the blob client's retention budget: how many idle
+// connections it keeps per volume server for reuse. It is not a limit on
+// requests in flight. Each worker pool (uploads, hydration fetches, deletes)
+// runs at most 64 at once, but the pools can overlap, so above 64 in flight
+// to one server a finished request's connection may still be closed; up to
+// 64 it is kept and reused instead of replaced by a new one.
+const blobIdleConnsPerHost = 64
+
+// newBlobHTTPClient is the needle client's own transport. Go's shared
+// default keeps only two idle connections per host: every request past two
+// in flight to one volume server opened a new TCP connection and left a
+// TIME_WAIT behind, enough to exhaust ephemeral ports at a high rate.
+func newBlobHTTPClient(timeout time.Duration) *http.Client {
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.MaxIdleConnsPerHost = blobIdleConnsPerHost
+	tr.MaxIdleConns = 4 * blobIdleConnsPerHost
+	return &http.Client{Timeout: timeout, Transport: tr}
+}
+
+// Close releases the gRPC connection and the blob client's idle
+// connections (the client owns its transport).
 func (c *SWFS) Close() error {
+	if c.http != nil {
+		c.http.CloseIdleConnections()
+	}
 	if c.conn == nil {
 		return nil
 	}
@@ -306,6 +329,9 @@ func (c *SWFS) getFrom(ctx context.Context, host, fid string) ([]byte, error) {
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
+		// Drain before close so the connection is reused: a 404 is an
+		// ordinary answer while a restore target hydrates.
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
 		return nil, &blobStatusError{code: resp.StatusCode, host: host}
 	}
 	return io.ReadAll(resp.Body)
@@ -369,6 +395,8 @@ func (c *SWFS) DeleteBlob(ctx context.Context, fid string) error {
 		if err != nil {
 			return err
 		}
+		// Drain before close so the connection is reused.
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
 		resp.Body.Close()
 		if resp.StatusCode == http.StatusBadRequest {
 			return fmt.Errorf("%w: delete %s: http %d", ErrBlobDeleteRejected, fid, resp.StatusCode)
