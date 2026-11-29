@@ -1,0 +1,67 @@
+package mount
+
+import (
+	"context"
+	"time"
+
+	"github.com/seaweedfs/seaweedfs/weed/glog"
+	"github.com/seaweedfs/seaweedfs/weed/mount/meta_cache"
+	"github.com/seaweedfs/seaweedfs/weed/security"
+)
+
+// filerTokenPollInterval is how often an open metadata subscription checks
+// its token source for a replacement. Tests shorten it.
+var filerTokenPollInterval = time.Second
+
+// subscriptionCredentials opens each metadata subscription attempt with the
+// token current at that moment, and ends the attempt once the source holds a
+// different one, so the follow resubscribes from its checkpoint instead of
+// running on with the old token until the filer ends the stream at expiry. A
+// replacement must therefore reach the file before the old token expires;
+// without one, the filer's end of the stream takes the gap path as before.
+//
+// Cached listings survive a replacement whose grant covers the old one. When
+// the new token may show less, or either cannot be decoded, they are
+// distrusted as after a gap, so nothing the old grant showed outlives it.
+// Nil without a token source.
+func (wfs *WFS) subscriptionCredentials() meta_cache.SubscriptionCredentials {
+	source := wfs.option.FilerTokenSource
+	if source == nil {
+		return nil
+	}
+	// Attempts run one at a time, on the subscription goroutine.
+	var previous security.EncodedJwt
+	return func(ctx context.Context) (security.FilerTokenSource, <-chan struct{}, error) {
+		token, err := source(ctx)
+		if err != nil {
+			return nil, nil, err
+		}
+		if previous != "" && !security.FilerTokenGrantCovers(previous, token) {
+			glog.V(0).Infof("filer token grant may have narrowed: reading cached listings again")
+			wfs.distrustCachedListings()
+		}
+		previous = token
+		refresh := make(chan struct{})
+		go watchFilerToken(ctx, source, token, refresh)
+		return func(context.Context) (security.EncodedJwt, error) { return token, nil }, refresh, nil
+	}
+}
+
+// watchFilerToken closes refresh once source holds a token other than token.
+// A failed read leaves the open stream alone: its authority was fixed when it
+// opened, and the next attempt fails closed if the file is still unreadable.
+func watchFilerToken(ctx context.Context, source security.FilerTokenSource, token security.EncodedJwt, refresh chan<- struct{}) {
+	ticker := time.NewTicker(filerTokenPollInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if current, err := source(ctx); err == nil && current != token {
+				close(refresh)
+				return
+			}
+		}
+	}
+}

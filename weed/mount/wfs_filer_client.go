@@ -30,7 +30,13 @@ func (wfs *WFS) WithFilerClient(streamingMode bool, fn func(filer_pb.SeaweedFile
 // stopped following are final whatever their message says, and the path or
 // cause they name can contain "transport".
 func isRetryableFilerCall(err error) bool {
-	return !filer_pb.IsFilerVerdict(err) && !errors.Is(err, pb.ErrStopFollowing) && util.IsTransientError(err)
+	return !filer_pb.IsFilerVerdict(err) && !endsFollowAttempt(err) && util.IsTransientError(err)
+}
+
+// endsFollowAttempt reports a metadata follow its consumer ended, for good or
+// to resubscribe: no other filer should run the same attempt.
+func endsFollowAttempt(err error) bool {
+	return errors.Is(err, pb.ErrStopFollowing) || errors.Is(err, pb.ErrResubscribe)
 }
 
 // withFilerClient walks the filer addresses until one answers fn. callWait
@@ -57,8 +63,9 @@ func (wfs *WFS) withFilerClient(ctx context.Context, streamingMode bool, callWai
 				// A verdict is the filer's answer, and another filer would give
 				// the same one. Stop here, so that a later filer's transport
 				// error cannot replace it and turn it into a retry. A consumer
-				// that stopped following is done with every filer.
-				if filer_pb.IsFilerVerdict(err) || errors.Is(err, pb.ErrStopFollowing) {
+				// that stopped following, or asked to resubscribe, is done with
+				// this attempt on every filer.
+				if filer_pb.IsFilerVerdict(err) || endsFollowAttempt(err) {
 					atomic.StoreInt32(&wfs.option.filerIndex, i)
 					return err
 				}

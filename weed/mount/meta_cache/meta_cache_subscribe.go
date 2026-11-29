@@ -6,11 +6,13 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/security"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"github.com/seaweedfs/seaweedfs/weed/wdclient"
 )
@@ -47,11 +49,20 @@ func mergeProcessors(mainProcessor func(resp *filer_pb.SubscribeMetadataResponse
 	}
 }
 
+// SubscriptionCredentials resolves the bearer of one subscription attempt. It
+// is called before each attempt with a context that ends with the attempt, and
+// returns the attempt's token source and a channel that, once closed, ends the
+// attempt so the next one resubscribes from the checkpoint with a newer token.
+type SubscriptionCredentials func(ctx context.Context) (security.FilerTokenSource, <-chan struct{}, error)
+
 // SubscribeMetaEvents keeps the meta cache current by following the filer's
 // metadata log until ctx is cancelled, the cache is closed, the stream ends
 // cleanly, or the process exits. Cancelling ctx is how a mount quiesces the
-// follow before closing the cache it writes into.
-func SubscribeMetaEvents(ctx context.Context, mc *MetaCache, selfSignature int32, client filer_pb.FilerClient, lookupFn wdclient.LookupFileIdFunctionType, dir string, lastTsNs int64, skipSelfEvents bool, onRetry func(lastTsNs int64, err error), followers ...*MetadataFollower) error {
+// follow before closing the cache it writes into. credentials, when set,
+// authorizes each attempt; a resubscribe it asks for resumes at once from the
+// checkpoint and is not a gap, so onRetry is not called for it. Nil keeps the
+// client's own credentials.
+func SubscribeMetaEvents(ctx context.Context, mc *MetaCache, selfSignature int32, client filer_pb.FilerClient, lookupFn wdclient.LookupFileIdFunctionType, dir string, lastTsNs int64, skipSelfEvents bool, credentials SubscriptionCredentials, onRetry func(lastTsNs int64, err error), followers ...*MetadataFollower) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -109,12 +120,31 @@ func SubscribeMetaEvents(ctx context.Context, mc *MetaCache, selfSignature int32
 			return filer.NewChunkStreamReaderFromLookup(context.Background(), lookupFn, chunks), nil
 		}
 	}
-	util.RetryUntil("followMetaUpdates", func() error {
-		if err := ctx.Err(); err != nil {
-			return fmt.Errorf("%w: %w", pb.ErrStopFollowing, err)
+	follow := func() error {
+		attemptCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		if credentials != nil {
+			source, refresh, err := credentials(attemptCtx)
+			if err != nil {
+				return fmt.Errorf("subscription credentials: %w", err)
+			}
+			metadataFollowOption.FilerTokenSource = source
+			metadataFollowOption.Resubscribe = refresh
 		}
-		metadataFollowOption.ClientEpoch++
 		return pb.WithFilerClientFollowMetadata(client, metadataFollowOption, mergeProcessors(processEventFn, followers...))
+	}
+	util.RetryUntil("followMetaUpdates", func() error {
+		for {
+			if err := ctx.Err(); err != nil {
+				return fmt.Errorf("%w: %w", pb.ErrStopFollowing, err)
+			}
+			metadataFollowOption.ClientEpoch++
+			err := follow()
+			if credentials == nil || !errors.Is(err, pb.ErrResubscribe) {
+				return err
+			}
+			glog.V(1).Infof("follow metadata updates: resubscribing with a replaced filer token from %v", time.Unix(0, metadataFollowOption.StartTsNs))
+		}
 	}, func(err error) bool {
 		// A cancelled context is the common case here, and it does not arrive
 		// wrapped: the stream's own gRPC Canceled status surfaces bare. Without

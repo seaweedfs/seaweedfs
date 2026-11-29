@@ -565,16 +565,21 @@ func (wfs *WFS) followMetadataUpdates(startTime time.Time, follower *meta_cache.
 
 	go func() {
 		defer wfs.metaFollowWg.Done()
-		meta_cache.SubscribeMetaEvents(ctx, wfs.metaCache, wfs.signature, wfs, wfs.metadataLogLookupFn(), wfs.option.FilerMountRootPath, startTime.UnixNano(), wfs.option.WritebackCache, func(lastTsNs int64, err error) {
+		meta_cache.SubscribeMetaEvents(ctx, wfs.metaCache, wfs.signature, wfs, wfs.metadataLogLookupFn(), wfs.option.FilerMountRootPath, startTime.UnixNano(), wfs.option.WritebackCache, wfs.subscriptionCredentials(), func(lastTsNs int64, err error) {
 			glog.Warningf("meta events follow retry from %v: %v", time.Unix(0, lastTsNs), err)
-			// A subscription gap may have dropped events, so distrust every cached
-			// listing. Reset the flags first (safe — it never deletes entries), then
-			// wipe the root's stale children through the apply loop so the delete
-			// cannot strand a concurrent rebuild cached-but-empty.
-			wfs.inodeToPath.InvalidateAllChildrenCache()
-			wfs.purgeDirectoryCache(util.FullPath(wfs.option.FilerMountRootPath))
+			// A subscription gap may have dropped events.
+			wfs.distrustCachedListings()
 		}, follower)
 	}()
+}
+
+// distrustCachedListings makes every cached listing be read again from the
+// filer. It resets the flags first (safe — it never deletes entries), then
+// wipes the root's stale children through the apply loop so the delete cannot
+// strand a concurrent rebuild cached-but-empty.
+func (wfs *WFS) distrustCachedListings() {
+	wfs.inodeToPath.InvalidateAllChildrenCache()
+	wfs.purgeDirectoryCache(util.FullPath(wfs.option.FilerMountRootPath))
 }
 
 // metadataFollowStopWait bounds the unmount wait for the metadata follow to
