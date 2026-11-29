@@ -764,3 +764,24 @@ func TestExecuteListsANewNestedRuleAgainAtAnOlderEntrysDeadline(t *testing.T) {
 		t.Fatalf("nested rule lists again at %d after the entry went", got)
 	}
 }
+
+func TestExecuteHandsARemovedNestedRulesReplayToTheEnclosingRule(t *testing.T) {
+	now := time.Now()
+	f := newTTLFiler(1)
+	f.conf = filerConf(t, &filer_pb.FilerConf_PathConf{LocationPrefix: "/logs/", Ttl: "1d"})
+	f.saveCursors(t, map[string]ruleCursor{
+		"/logs/":       {TtlSec: 86400, TsNs: now.Add(-time.Minute).UnixNano()},
+		"/logs/debug/": {TtlSec: 3600, TsNs: now.Add(-2 * time.Hour).UnixNano()},
+	})
+	f.writeAt(now.Add(-90*time.Minute).UnixNano(), "/logs/debug/trace.log", now.Add(-90*time.Minute), 3600)
+
+	if completed := executeOn(t, serveFiler(t, f)); !completed.Success {
+		t.Fatal(completed.ErrorMessage)
+	}
+	if f.row("/logs/debug/trace.log") != nil {
+		t.Fatal("an expired entry of the removed rule was left behind the enclosing rule's cursor")
+	}
+	if _, found := f.cursors()["/logs/debug/"]; found {
+		t.Fatal("the cursor of the removed rule was kept")
+	}
+}

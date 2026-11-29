@@ -199,6 +199,20 @@ func expireByEvents(ctx context.Context, client filer_pb.SeaweedFilerClient, rul
 		cursors[rule.prefix] = c
 		walk = append(walk, rule.prefix)
 	}
+	// The entries of a removed rule now belong to the rule enclosing it,
+	// which takes over what that rule's replay had not finished.
+	for prefix, c := range saved {
+		enclosing := owner(rules, prefix)
+		if _, current := cursors[prefix]; current || enclosing == "" {
+			continue
+		}
+		e := cursors[enclosing]
+		e.TsNs = min(e.TsNs, c.TsNs)
+		if c.WalkAtNs != 0 && (e.WalkAtNs == 0 || c.WalkAtNs < e.WalkAtNs) {
+			e.WalkAtNs = c.WalkAtNs
+		}
+		cursors[enclosing] = e
+	}
 	walking := map[string]bool{}
 	for _, prefix := range walk {
 		walking[prefix] = true
@@ -239,6 +253,11 @@ func expireByEvents(ctx context.Context, client filer_pb.SeaweedFilerClient, rul
 		}
 	}
 
+	for prefix, c := range saved {
+		if _, current := cursors[prefix]; !current && unwalked[owner(rules, prefix)] {
+			cursors[prefix] = c
+		}
+	}
 	for _, rule := range rules {
 		if unwalked[rule.prefix] {
 			if c, found := saved[rule.prefix]; found {
