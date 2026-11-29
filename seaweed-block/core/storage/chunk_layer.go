@@ -1112,16 +1112,11 @@ func (l *chunkLayerImpl) captureLocked(ctx context.Context, detach bool) (res ch
 		return chunkCutResult{H: h, Head: copyHead(cur), Noop: true, FullHash: all}, nil
 	}
 	expected := chunkHeadVersion{Gen: baseHead.Gen, Epoch: baseHead.Epoch}
-	// The commit's object check runs here, with the cut's budget: inside the
-	// CAS it would share the 2 s HEAD update. A lookup failure writes nothing
-	// and leaves the session open; the dirty set returns for the next cut. A
-	// precondition or fence goes on to the CAS, which answers it from HEAD
-	// (before any lookup) and resolves it as without the check.
-	if c, ok := l.remote.(chunkCommitChecker); ok {
-		if err := c.CheckCommit(ctx, expected, next); err != nil && !errors.Is(err, errChunkHeadPrecondition) && !errors.Is(err, errChunkLayerFenced) {
-			l.requeueCut(all)
-			return chunkCutResult{}, fmt.Errorf("storage: commit check: %w: %w", errChunkRemoteUnavailable, err)
-		}
+	// A lookup failure writes nothing and leaves the session open; the dirty
+	// set returns for the next cut.
+	if err := l.checkCommitFirst(ctx, expected, next); err != nil {
+		l.requeueCut(all)
+		return chunkCutResult{}, fmt.Errorf("storage: commit check: %w: %w", errChunkRemoteUnavailable, err)
 	}
 	if err := l.admit(); err != nil { // admission re-checked right before the CAS
 		l.requeueCut(all)
@@ -1264,6 +1259,9 @@ func (l *chunkLayerImpl) SettleDetach(ctx context.Context) (settled detachSettle
 		cancel := copyHead(baseHead)
 		cancel.Epoch, cancel.Holder = l.cfg.Epoch, l.cfg.Holder
 		cancel.State, cancel.DetachedBy = chunkHeadActive, nil
+		if err := l.checkCommitFirst(ctx, base, cancel); err != nil {
+			return 0, chunkCutResult{}, fmt.Errorf("storage: detach outcome unresolved (%w); cancel check failed: %w", errChunkCASOutcomeUnknown, err)
+		}
 		gen, casErr := casAndConfirmChunkHead(ctx, l.remote, base, cancel)
 		if casErr == nil {
 			cancel.Gen = gen
@@ -1371,6 +1369,23 @@ func sameProposal(cur, next chunkHead) bool {
 }
 
 // resolvePending re-reads HEAD when an earlier CAS outcome is unresolved.
+// checkCommitFirst runs a HEAD commit's object check (chunkCommitChecker)
+// before its CAS, with the caller's budget: inside the CAS it would run in
+// the HEAD step's fixed limit, and its lookups grow with the volume. Every
+// HEAD commit of this layer calls it first. A remote without the check
+// passes. A precondition or fence goes on to the CAS, which answers it from
+// HEAD (before any lookup) and resolves it as without the check.
+func (l *chunkLayerImpl) checkCommitFirst(ctx context.Context, expected chunkHeadVersion, next chunkHead) error {
+	c, ok := l.remote.(chunkCommitChecker)
+	if !ok {
+		return nil
+	}
+	if err := c.CheckCommit(ctx, expected, next); err != nil && !errors.Is(err, errChunkHeadPrecondition) && !errors.Is(err, errChunkLayerFenced) {
+		return err
+	}
+	return nil
+}
+
 func (l *chunkLayerImpl) resolvePending(ctx context.Context) (err error) {
 	// Registered before the state unlock, so invalidation runs without stMu.
 	defer func() {
@@ -1398,6 +1413,9 @@ func (l *chunkLayerImpl) resolvePending(ctx context.Context) (err error) {
 		// the CAS unresolved.
 		if err := l.admit(); err != nil {
 			return fmt.Errorf("storage: capture: earlier CAS outcome still unresolved (%w); re-proposal refused: %w", errChunkCASOutcomeUnknown, err)
+		}
+		if err := l.checkCommitFirst(ctx, base, *pending); err != nil {
+			return fmt.Errorf("storage: capture: earlier CAS outcome still unresolved (%w); re-proposal check failed: %w", errChunkCASOutcomeUnknown, err)
 		}
 		gen, casErr := casAndConfirmChunkHead(ctx, l.remote, base, copyHead(*pending))
 		if casErr == nil {

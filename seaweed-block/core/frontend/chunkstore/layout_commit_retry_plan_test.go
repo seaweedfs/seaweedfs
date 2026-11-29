@@ -81,3 +81,44 @@ func TestReproposalAfterAnUnknownCommitOutcomeLooksUpNothing(t *testing.T) {
 		t.Fatal("no commit landed")
 	}
 }
+
+// A detach whose HEAD update is lost before it applies is settled by
+// cancelling it: the chunk layer publishes the base image again. That
+// cancellation is a commit of its own, with no new chunk but a new root
+// over the open snapshot session's segments; it is checked before its CAS
+// like every HEAD commit, so the CAS (the HEAD step under the fixed limit)
+// looks up no chunk, segment or root.
+func TestDetachCancellationAfterALostUpdateLooksUpNothingInTheHeadStep(t *testing.T) {
+	lh, w, l := c1Layer(t)
+	var inStep atomic.Int64
+	lh.ff.afterLookup = func(p string) {
+		if w.inCAS.Load() && (strings.Contains(p, "/pool/") || strings.Contains(p, "/seg/") || strings.Contains(p, "/root/")) {
+			inStep.Add(1)
+		}
+	}
+	var lost atomic.Bool
+	lh.ff.failUpdate = func(p string) error { // under ff.mu: the update is lost before it applies
+		if strings.HasSuffix(p, "/HEAD") && w.inCAS.Load() && !lost.Load() {
+			lost.Store(true)
+			return errors.New("connection reset: the update's reply is lost")
+		}
+		return nil
+	}
+	if _, err := l.Detach(context.Background()); err == nil {
+		t.Fatal("setup: the detach whose HEAD update was lost reported success")
+	}
+	if !lost.Load() {
+		t.Fatal("setup: no HEAD update was lost")
+	}
+	inStep.Store(0)
+	settled, _, err := l.SettleDetach(context.Background())
+	if err != nil {
+		t.Fatalf("settling the detach: %v", err)
+	}
+	if settled != storage.DetachNotPublished {
+		t.Fatalf("settled %v, want the detach cancelled (not published)", settled)
+	}
+	if n := inStep.Load(); n != 0 {
+		t.Fatalf("the cancellation's HEAD step looked up %d chunks, segments or roots; want 0 (checked before its CAS)", n)
+	}
+}
