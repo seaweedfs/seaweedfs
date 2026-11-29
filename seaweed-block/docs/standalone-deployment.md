@@ -776,6 +776,7 @@ Space comes back in two steps. Neither is immediate.
    # or, in weed shell:  volume.list   and   volume.vacuum -garbageThreshold 0.01
    ```
 
+
 ### Cut retries and cleaning after a dirty start
 
 Automatic cuts and scheduled snapshots retry at the next scheduling opportunity
@@ -797,6 +798,33 @@ in each attempt. Discard permits cleaning to remove unreferenced uploads; the ne
 cut reuses only content-named chunks that cleaning left behind. A running cut,
 a newer completed cut or staging counter, and an unresolved commit prevent that
 discard. The kernel's session exclusion and conditional removal remain authoritative.
+
+### Read-only store verification
+
+Resolve a volume's logical name through blockmaster and check its production
+store directory (`<name>-<id8>`):
+
+```sh
+sw-block ops chunk verify --master MASTER --volume v1 --chunk-filer FILER --orphans
+sw-block ops chunk verify --master MASTER --volume v1 --chunk-filer FILER --depth data --timeout 10m --orphans
+```
+
+The JSON field `MasterIdentityChecked` states whether the full VOLUME id was checked against the master. Offline directory inspection reports `false`. A name without `--master` that has no VOLUME in the supplied directory is an argument error, with no store finding.
+
+
+For offline inspection, omit `--master` and give the explicit store directory
+as `--volume v1-01234567`. No name scan or legacy name-only path is used. The
+directory must match its VOLUME name/id. With `--master`, the full resolved id
+must also match VOLUME; the eight-character directory suffix is not an identity
+check. Source and restore-target chunks are checked in their owners' canonical
+directories using each reference's full owner id.
+
+Verify is read-only: exit 0 means complete with no findings, 3 means complete
+with findings, 1 means incomplete, and 2 means invalid arguments. `--depth data`
+checks chunk hashes and requires an explicit timeout. `--orphans` only reports;
+it never deletes anything. Master connections use the same TLS environment as
+the other `sw-block ops` commands.
+
 
 ### SeaweedFS maintenance commands that destroy chunk volumes
 

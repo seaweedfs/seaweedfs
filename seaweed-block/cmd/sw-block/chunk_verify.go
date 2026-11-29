@@ -15,7 +15,7 @@ import (
 	"github.com/seaweedfs/seaweed-block/core/ops"
 )
 
-// chunkVerify: sw-block ops chunk verify --volume v --chunk-filer host:port
+// chunkVerify: sw-block ops chunk verify --master master:9180 --volume v --chunk-filer host:port
 // checks the volume's store read-only: VOLUME, HEAD, every root HEAD names
 // (the current image and every snapshot), their segments and chunks
 // (chunkstore.VerifyLayout). --orphans also reports the volume's own names
@@ -25,13 +25,14 @@ import (
 func chunkVerify(args []string, stdout, stderr io.Writer) int {
 	fs := chunkFlagSet("verify", stderr)
 	var (
-		volumeID, filer, base, snapshot, depth string
-		allSnapshots, orphans                  bool
-		concurrency                            int
-		bytesPerSec                            int64
-		timeout                                time.Duration
+		volumeID, master, filer, base, snapshot, depth string
+		allSnapshots, orphans                          bool
+		concurrency                                    int
+		bytesPerSec                                    int64
+		timeout                                        time.Duration
 	)
-	fs.StringVar(&volumeID, "volume", "", "volume id")
+	fs.StringVar(&volumeID, "volume", "", "volume name with --master, or an explicit <name>-<id8> store directory")
+	fs.StringVar(&master, "master", "", "blockmaster gRPC address (resolves --volume name to its full layout identity)")
 	fs.StringVar(&filer, "chunk-filer", "", "SeaweedFS filer gRPC address host:port")
 	fs.StringVar(&base, "chunk-path", defaultChunkPathCLI, "filer directory holding one directory per volume")
 	fs.StringVar(&snapshot, "snapshot", "", "accepted for compatibility: every snapshot HEAD names is always checked")
@@ -75,6 +76,15 @@ func chunkVerify(args []string, stdout, stderr io.Writer) int {
 	// false findings, so it runs the check.
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
+	dir := volumeID
+	opts := layout.VerifyOptions{Depth: d, Orphans: orphans}
+	if master != "" {
+		id, err := resolveVolumeID(ctx, master, volumeID)
+		if err != nil {
+			return verifyIncomplete(layout.VerifyResult{}, err, stdout, stderr)
+		}
+		dir, opts.ExpectedID = layout.VolumeDir(volumeID, id), id
+	}
 	f, closeFn, err := dialChunkFiler(filer)
 	if err != nil {
 		return usage(err.Error())
@@ -83,9 +93,12 @@ func chunkVerify(args []string, stdout, stderr io.Writer) int {
 	if exit := refuseUnlessSingleFiler("verify", f, timeout, stdout, stderr); exit >= 0 {
 		return exit
 	}
-	res, err := chunkstore.VerifyLayout(ctx, f, base, volumeID, layout.VerifyOptions{Depth: d, Orphans: orphans})
+	res, err := chunkstore.VerifyLayout(ctx, f, base, dir, opts)
 	if err != nil {
 		return verifyIncomplete(res, err, stdout, stderr)
+	}
+	if master == "" && res.Incomplete == "no VOLUME" {
+		return usage("no VOLUME in the supplied directory: give --master to resolve a name, or the <name>-<id8> store directory")
 	}
 	out, err := verifyJSON(res)
 	if err != nil {

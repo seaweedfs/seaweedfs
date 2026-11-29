@@ -14,7 +14,7 @@ func TestEachRefAndHeadRoots(t *testing.T) {
 	ctx := context.Background()
 	m := &memStore{obj: map[string][]byte{}}
 	rn := putImage(t, m, "v", map[uint64]string{0: "a", 1: "b", ShardSize + 2: "c"}, nil)
-	r, err := NewReader(vbase, "v", m.fetch)
+	r, err := NewReader(vbase, VolumeDir("v", vid("v", 0)), m.fetch)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -40,12 +40,12 @@ func TestEachRefAndHeadRoots(t *testing.T) {
 		t.Fatal(err)
 	}
 	seg := img.root.Segments[0]
-	m.readErr = path.Join(vbase, "v", seg.Path())
+	m.readErr = path.Join(vbase, VolumeDir("v", vid("v", 0)), seg.Path())
 	if _, err := visit(AllShards, -1); err == nil || errors.Is(err, ErrMissing) {
 		t.Fatalf("unreadable segment: %v; want the read error", err)
 	}
 	m.readErr = ""
-	delete(m.obj, path.Join(vbase, "v", seg.Path()))
+	delete(m.obj, path.Join(vbase, VolumeDir("v", vid("v", 0)), seg.Path()))
 	if _, err := visit(AllShards, -1); !errors.Is(err, ErrMissing) {
 		t.Fatalf("missing segment: %v; want ErrMissing", err)
 	}

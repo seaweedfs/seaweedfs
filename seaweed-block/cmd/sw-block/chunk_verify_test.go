@@ -27,7 +27,7 @@ func verifyCLIFixture(t *testing.T) (*manifestFixtureFiler, string) {
 		return mem, func() error { return nil }, nil
 	}
 	t.Cleanup(func() { dialChunkFiler = prev })
-	root := path.Join(defaultChunkPathCLI, "v1")
+	var root string
 	put := func(rel string, b []byte) {
 		p := path.Join(root, rel)
 		if err := mem.CreateEntry(ctx, path.Dir(p), &filerpb.Entry{Name: path.Base(p), Content: b}, true); err != nil {
@@ -38,6 +38,10 @@ func verifyCLIFixture(t *testing.T) (*manifestFixtureFiler, string) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	root = path.Join(defaultChunkPathCLI, layout.VolumeDir("v1", id))
+	oldResolve := resolveVolumeID
+	resolveVolumeID = func(context.Context, string, string) (layout.VolumeID, error) { return id, nil }
+	t.Cleanup(func() { resolveVolumeID = oldResolve })
 	vb, err := layout.Volume{ID: id, Name: "v1", Geometry: layout.Geometry{SizeBytes: 64 * 4096, BlockSize: 4096, ChunkBytes: 4 * 4096}, Format: layout.VolumeFormat}.Encode()
 	if err != nil {
 		t.Fatal(err)
@@ -85,7 +89,7 @@ func decodeVerify(t *testing.T, out string) layout.VerifyResult {
 // complete, 2 usage; the result is one JSON object with one finding per line.
 func TestOpsChunk_VerifyExitCodes(t *testing.T) {
 	mem, chunk1 := verifyCLIFixture(t)
-	filer := []string{"--volume", "v1", "--chunk-filer", "filer:18888"}
+	filer := []string{"--volume", "v1", "--master", "m:1", "--chunk-filer", "filer:18888"}
 
 	code, out, errs := runChunk(append([]string{"verify"}, filer...)...)
 	res := decodeVerify(t, out)
@@ -113,28 +117,28 @@ func TestOpsChunk_VerifyExitCodes(t *testing.T) {
 	}
 
 	// Could not complete: a volume without VOLUME/HEAD.
-	code, out, errs = runChunk("verify", "--volume", "nope", "--chunk-filer", "filer:18888")
+	code, out, errs = runChunk("verify", "--volume", "nope", "--master", "m:1", "--chunk-filer", "filer:18888")
 	if res = decodeVerify(t, out); code != chunkExitFailed || res.Complete || !strings.Contains(errs, "incomplete") {
 		t.Fatalf("verify of a missing volume: %d %q %q", code, out, errs)
 	}
 
 	for _, args := range [][]string{
-		{"verify", "--chunk-filer", "f:1"},                                      // no volume
-		{"verify", "--volume", "v1"},                                            // no filer
-		{"verify", "--volume", "v1", "--chunk-filer", "f:1", "--depth", "all"},  // bad depth
-		{"verify", "--volume", "v1", "--chunk-filer", "f:1", "--depth", "data"}, // data without --timeout
-		{"verify", "--volume", "v1", "--chunk-filer", "f:1", "--snapshot", "s1", "--all-snapshots"},
-		{"verify", "--volume", "v1", "--chunk-filer", "f:1", "--concurrency", "0"},
-		{"verify", "--volume", "v1", "--chunk-filer", "f:1", "--bytes-per-sec", "-1"},
-		{"verify", "--volume", "v1", "--chunk-filer", "f:1", "extra"},
-		{"verify", "--volume", "v1", "--chunk-filer", "f:1", "--bogus"},
+		{"verify", "--chunk-filer", "f:1"},                                                         // no volume
+		{"verify", "--volume", "v1", "--master", "m:1"},                                            // no filer
+		{"verify", "--volume", "v1", "--master", "m:1", "--chunk-filer", "f:1", "--depth", "all"},  // bad depth
+		{"verify", "--volume", "v1", "--master", "m:1", "--chunk-filer", "f:1", "--depth", "data"}, // data without --timeout
+		{"verify", "--volume", "v1", "--master", "m:1", "--chunk-filer", "f:1", "--snapshot", "s1", "--all-snapshots"},
+		{"verify", "--volume", "v1", "--master", "m:1", "--chunk-filer", "f:1", "--concurrency", "0"},
+		{"verify", "--volume", "v1", "--master", "m:1", "--chunk-filer", "f:1", "--bytes-per-sec", "-1"},
+		{"verify", "--volume", "v1", "--master", "m:1", "--chunk-filer", "f:1", "extra"},
+		{"verify", "--volume", "v1", "--master", "m:1", "--chunk-filer", "f:1", "--bogus"},
 	} {
 		code, out, _ := runChunk(args...)
 		if code != 2 || chunkErrorOut(t, out).Code != codeBadRequestCLI {
 			t.Fatalf("%v: exit %d %q; want 2 and bad_request", args, code, out)
 		}
 	}
-	if code, out, _ := runChunk("verify", "--volume", "v1", "--chunk-filer", "f:1", "--depth", "data"); !strings.Contains(out, "--timeout") {
+	if code, out, _ := runChunk("verify", "--volume", "v1", "--master", "m:1", "--chunk-filer", "f:1", "--depth", "data"); !strings.Contains(out, "--timeout") {
 		t.Fatalf("data without --timeout: %d %q; want the reason", code, out)
 	}
 }
@@ -161,7 +165,7 @@ func TestOpsChunk_VerifyReadErrorIsIncomplete(t *testing.T) {
 	dialChunkFiler = func(string) (chunkstore.Filer, func() error, error) {
 		return store, func() error { return nil }, nil
 	}
-	code, out, errs := runChunk("verify", "--volume", "v1", "--chunk-filer", "filer:18888", "--depth", "data", "--timeout", "10s")
+	code, out, errs := runChunk("verify", "--volume", "v1", "--master", "m:1", "--chunk-filer", "filer:18888", "--depth", "data", "--timeout", "10s")
 	if code != chunkExitFailed || !strings.Contains(out, "503") || !strings.Contains(errs, "incomplete") {
 		t.Fatalf("verify with an unreadable chunk: %d %q %q", code, out, errs)
 	}

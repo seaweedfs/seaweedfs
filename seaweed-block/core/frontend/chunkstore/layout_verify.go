@@ -35,7 +35,8 @@ func (s *LayoutStore) List(ctx context.Context, p string) ([]string, error) {
 	}
 }
 
-// VerifyLayout runs layout.Verify for vol under base through this adapter's
+// VerifyLayout runs layout.Verify for the canonical store directory vol under
+// base (VolumeDir(name, id), not a logical volume name) through this adapter's
 // Fetch and List (read-only; neither uses the volume id, which the pass
 // reads from VOLUME itself). f must also serve blobs, as the SWFS client does.
 func VerifyLayout(ctx context.Context, f Filer, base, vol string, opts layout.VerifyOptions) (layout.VerifyResult, error) {

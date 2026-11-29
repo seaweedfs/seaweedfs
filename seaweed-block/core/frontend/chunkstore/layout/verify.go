@@ -36,9 +36,10 @@ type List func(ctx context.Context, p string) ([]string, error)
 
 // VerifyOptions configures one pass.
 type VerifyOptions struct {
-	Depth   string // DepthNames (default) or DepthFull
-	Orphans bool   // also report unreachable own names (needs List)
-	List    List
+	ExpectedID VolumeID // optional full identity resolved by the master; zero for explicit directory inspection
+	Depth      string   // DepthNames (default) or DepthFull
+	Orphans    bool     // also report unreachable own names (needs List)
+	List       List
 }
 
 // Finding is one problem found at Path (relative to <base>).
@@ -49,12 +50,13 @@ type Finding struct {
 // VerifyResult is one pass. Complete is false when the pass could not read
 // what it needed; Incomplete says why. Findings are sorted by path.
 type VerifyResult struct {
-	Complete           bool
-	Incomplete         string
-	Roots, Segments    int
-	Chunks, ChunksZero int
-	OrphansChecked     bool
-	Findings           []Finding
+	Complete              bool
+	Incomplete            string
+	Roots, Segments       int
+	Chunks, ChunksZero    int
+	OrphansChecked        bool
+	MasterIdentityChecked bool // full VOLUME id matched a master-resolved ExpectedID
+	Findings              []Finding
 }
 
 type verifier struct {
@@ -65,6 +67,7 @@ type verifier struct {
 	ownPool   map[string]bool // reachable own names, by path relative to the volume
 	ownMeta   map[string]bool
 	owners    map[string]ownerID // VOLUME id per chunk owner, read once
+	ownID     VolumeID
 }
 
 type ownerID struct {
@@ -72,7 +75,8 @@ type ownerID struct {
 	ok bool
 }
 
-// Verify checks vol under base; see the top of this file.
+// Verify checks the canonical store directory vol under base; callers resolve
+// logical names through the master before choosing VolumeDir(name, id).
 func Verify(ctx context.Context, base, vol string, fetch Fetch, opts VerifyOptions) (VerifyResult, error) {
 	if err := checkOwner(vol); err != nil {
 		return VerifyResult{}, err
@@ -96,6 +100,8 @@ func Verify(ctx context.Context, base, vol string, fetch Fetch, opts VerifyOptio
 		return VerifyResult{}, err
 	}
 	if ok {
+		v.ownID = head.VolumeID
+		v.res.MasterIdentityChecked = !opts.ExpectedID.IsZero()
 		for _, rn := range HeadRoots(head) {
 			if err := v.root(ctx, vol, rn, true); err != nil {
 				return VerifyResult{}, err
@@ -171,7 +177,23 @@ func (v *verifier) volumeID(ctx context.Context, vol string, report bool) (Volum
 		if report {
 			v.find(FindMalformed, p, err.Error())
 			v.incomplete("VOLUME does not decode")
+		} else {
+			v.incomplete("dependent VOLUME does not decode: orphans not reported")
 		}
+		return VolumeID{}, false, nil
+	}
+	if vol != VolumeDir(rec.Name, rec.ID) {
+		if report {
+			v.find(FindIdentity, p, "VOLUME name/id do not match its store directory")
+			v.incomplete("VOLUME directory identity mismatch")
+		} else {
+			v.incomplete("dependent VOLUME directory identity mismatch: orphans not reported")
+		}
+		return VolumeID{}, false, nil
+	}
+	if report && !v.opts.ExpectedID.IsZero() && rec.ID != v.opts.ExpectedID {
+		v.find(FindIdentity, p, "VOLUME id differs from the master's resolved layout id")
+		v.incomplete("VOLUME identity mismatch")
 		return VolumeID{}, false, nil
 	}
 	return rec.ID, true, nil
@@ -277,29 +299,30 @@ func (v *verifier) chunks(ctx context.Context, r *Reader, seg Segment, count boo
 	sort.Slice(idx, func(i, j int) bool { return idx[i] < idx[j] })
 	for _, i := range idx {
 		ref := seg.Chunks[i]
-		if ref.Owner == v.vol {
+		if ref.OwnerID == v.ownID {
 			v.ownPool[ref.Chunk.Path()] = true
 		}
 		if !count {
 			continue
 		}
 		v.res.Chunks++
-		p := path.Join(ref.Owner, ref.Chunk.Path())
-		o, seen := v.owners[ref.Owner]
+		dir := VolumeDir(ref.Owner, ref.OwnerID)
+		p := path.Join(dir, ref.Chunk.Path())
+		o, seen := v.owners[dir]
 		if !seen {
-			id, ok, err := v.volumeID(ctx, ref.Owner, false)
+			id, ok, err := v.volumeID(ctx, dir, false)
 			if err != nil {
 				return err
 			}
 			o = ownerID{id, ok}
-			v.owners[ref.Owner] = o
+			v.owners[dir] = o
 		}
 		if !o.ok || o.id != ref.OwnerID {
 			v.find(FindIdentity, p, fmt.Sprintf("names owner %s id %s; its VOLUME has %s", ref.Owner, ref.OwnerID, map[bool]string{true: o.id.String(), false: "none"}[o.ok]))
 			continue
 		}
 		if v.opts.Depth == DepthFull {
-			if _, err := r.get(ctx, ref.Owner, ref.Chunk.Path(), ref.Chunk.Hash); err != nil {
+			if _, err := r.get(ctx, dir, ref.Chunk.Path(), ref.Chunk.Hash); err != nil {
 				if err := v.classify(p, err); err != nil {
 					return err
 				}
@@ -342,7 +365,7 @@ func (v *verifier) orphans(ctx context.Context, h Head) error {
 			continue
 		}
 		for _, rn := range HeadRoots(dh) {
-			if err := v.root(ctx, d, rn, false); err != nil {
+			if err := v.root(ctx, VolumeDir(d, deps[d]), rn, false); err != nil {
 				return err
 			}
 		}
@@ -400,13 +423,14 @@ func (v *verifier) depHead(ctx context.Context, d string, want VolumeID) (Head, 
 	if checkOwner(d) != nil {
 		return Head{}, false, nil
 	}
-	id, ok, err := v.volumeID(ctx, d, false)
+	dir := VolumeDir(d, want)
+	id, ok, err := v.volumeID(ctx, dir, false)
 	if err != nil || !ok || id != want {
 		return Head{}, false, err
 	}
-	b, ok, err := v.fetch(ctx, path.Join(v.base, d, HeadName))
+	b, ok, err := v.fetch(ctx, path.Join(v.base, dir, HeadName))
 	if err != nil {
-		return Head{}, false, fmt.Errorf("layout: read %s: %w", path.Join(d, HeadName), err)
+		return Head{}, false, fmt.Errorf("layout: read %s: %w", path.Join(dir, HeadName), err)
 	}
 	h, derr := DecodeHead(b, 0, id)
 	if !ok || derr != nil {

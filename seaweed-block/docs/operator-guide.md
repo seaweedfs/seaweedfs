@@ -482,6 +482,13 @@ failed over by itself (see
    - Read it again later with `sw-block ops workspace lost-range`.
 4. Start `blockvolume` on the new node, then reconnect the guest.
 
+## Read-only store verification
+
+Use `sw-block ops chunk verify --master MASTER --volume V --chunk-filer FILER`
+to resolve the logical name through blockmaster. To inspect an offline store,
+omit `--master` and pass its explicit `<name>-<id8>` directory as `--volume`.
+See [verification options and exit codes](standalone-deployment.md#read-only-store-verification).
+
 ## Host connect settings
 
 The guest's kernel keeps an NVMe/TCP controller whose target went away and keeps reconnecting to the same address.
