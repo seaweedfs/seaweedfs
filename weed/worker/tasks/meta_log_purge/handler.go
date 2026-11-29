@@ -13,6 +13,8 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/plugin_pb"
 	pluginworker "github.com/seaweedfs/seaweedfs/weed/plugin/worker"
+	"github.com/seaweedfs/seaweedfs/weed/shell"
+	"github.com/seaweedfs/seaweedfs/weed/wdclient"
 	"google.golang.org/grpc"
 )
 
@@ -26,6 +28,9 @@ const (
 )
 
 func init() {
+	shell.LogPurgeKeepFrom = func(ctx context.Context, client filer_pb.FilerClient, lookup wdclient.HasLookupFileIdFunction, runNow time.Time) (time.Time, string, error) {
+		return SafeKeepFrom(ctx, client, lookup, 0, runNow)
+	}
 	pluginworker.RegisterHandler(pluginworker.HandlerFactory{
 		JobType:  jobType,
 		Category: pluginworker.CategoryDefault,

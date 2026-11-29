@@ -72,6 +72,9 @@ func (r *retention) atLeast(d time.Duration, reason string) {
 // storeRetention is the longest time the store's metadata log must reach back.
 func storeRetention(ctx context.Context, client filer_pb.SeaweedFilerClient, fc *filer.FilerConf, minRetention time.Duration) (retention, error) {
 	r := retention{duration: minRetention, reason: "min_retention_days"}
+	if minRetention <= 0 {
+		r.reason = "the log being written"
+	}
 	if ttl := maxPathTTL(fc); ttl > 0 {
 		r.atLeast(plusDay(ttl), "filer.conf TTL")
 	}

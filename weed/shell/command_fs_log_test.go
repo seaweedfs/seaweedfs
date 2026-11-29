@@ -1,6 +1,8 @@
 package shell
 
 import (
+	"context"
+	"errors"
 	"slices"
 	"strings"
 	"testing"
@@ -9,6 +11,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/wdclient"
 )
 
 func TestResolveLogPurgeFilersExplicitList(t *testing.T) {
@@ -113,7 +116,7 @@ func TestPurgeFilerLogsKeepsCommandEnvFiler(t *testing.T) {
 	// original one never.
 	commandEnv := &CommandEnv{option: &ShellOptions{FilerAddress: "filer-original:8888"}}
 
-	_ = purgeFilerLogs(commandEnv, "filer-other:8888", 0, false, &strings.Builder{})
+	_ = purgeFilerLogs(commandEnv, "filer-other:8888", 0, false, false, &strings.Builder{})
 
 	if got := commandEnv.option.FilerAddress; got != "filer-original:8888" {
 		t.Fatalf("command env filer changed to %q, want filer-original:8888", got)
@@ -137,5 +140,52 @@ func TestFsLogPurgeContinuesPastUnreachableFiler(t *testing.T) {
 	}
 	if commandEnv.option.FilerAddress != reachable {
 		t.Fatalf("command env filer changed to %q, want %q", commandEnv.option.FilerAddress, reachable)
+	}
+}
+
+func TestFsLogPurgeKeepsLogsStillNeeded(t *testing.T) {
+	now := time.Now()
+	floorErr := errors.New("unreadable lifecycle rule")
+	for _, tc := range []struct {
+		name    string
+		force   bool
+		err     error
+		wantErr bool
+		deleted []string
+	}{
+		{name: "floor holds", deleted: []string{"2020-01-01"}},
+		{name: "force", force: true, deleted: []string{"2020-01-01", "held"}},
+		{name: "floor unreadable", err: floorErr, wantErr: true},
+		{name: "floor unreadable force", force: true, err: floorErr, deleted: []string{"2020-01-01", "held"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			saved := LogPurgeKeepFrom
+			t.Cleanup(func() { LogPurgeKeepFrom = saved })
+			LogPurgeKeepFrom = func(context.Context, filer_pb.FilerClient, wdclient.HasLookupFileIdFunction, time.Time) (time.Time, string, error) {
+				return now.Add(-10 * 24 * time.Hour), "S3 lifecycle rules", tc.err
+			}
+			stub := &stubFilerServer{entries: map[string]*filer_pb.Entry{
+				filer.SystemLogDir + "/2020-01-01": {IsDirectory: true, Attributes: &filer_pb.FuseAttributes{Mtime: 1}},
+				filer.SystemLogDir + "/held":       {IsDirectory: true, Attributes: &filer_pb.FuseAttributes{Mtime: now.Add(-5 * 24 * time.Hour).Unix()}},
+				filer.SystemLogDir + "/today":      {IsDirectory: true, Attributes: &filer_pb.FuseAttributes{Mtime: now.Unix()}},
+			}}
+			commandEnv := startStubFiler(t, stub)
+			args := []string{"-daysAgo=1", "-filer=" + string(commandEnv.option.FilerAddress)}
+			if tc.force {
+				args = append(args, "-force")
+			}
+			err := (&commandFsLogPurge{}).Do(args, commandEnv, &strings.Builder{})
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("error = %v, want error %v", err, tc.wantErr)
+			}
+			var want []string
+			for _, name := range tc.deleted {
+				want = append(want, filer.SystemLogDir+"/"+name)
+			}
+			slices.Sort(stub.deleted)
+			if !slices.Equal(stub.deleted, want) {
+				t.Fatalf("deleted %v, want %v", stub.deleted, want)
+			}
+		})
 	}
 }

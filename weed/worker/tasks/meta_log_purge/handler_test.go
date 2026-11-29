@@ -17,6 +17,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/plugin_pb"
 	pluginworker "github.com/seaweedfs/seaweedfs/weed/plugin/worker"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3lifecycle/scheduler"
+	"github.com/seaweedfs/seaweedfs/weed/shell"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
@@ -282,5 +283,20 @@ func TestDetectProposesPerStore(t *testing.T) {
 	}
 	if want := []string{a.address, b.address}; fmt.Sprint(got) != fmt.Sprint(want) {
 		t.Fatalf("proposals for %v, want %v", got, want)
+	}
+}
+
+func TestShellLogPurgeKeepsLifecycleHorizon(t *testing.T) {
+	f := newFakeFiler(t)
+	runNow := time.Now().UTC()
+	f.putEntry("/buckets", &filer_pb.Entry{Name: "b", IsDirectory: true, Extended: map[string][]byte{
+		scheduler.BucketLifecycleConfigurationXMLKey: []byte(lifecycle30Days),
+	}})
+	keep, reason, err := shell.LogPurgeKeepFrom(context.Background(), f.adminClient(), f.adminClient(), runNow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := runNow.Add(-31 * day); keep.After(want) || reason != "S3 lifecycle rules" {
+		t.Fatalf("keep from %v (%s), want at or before %v", keep, reason, want)
 	}
 }
