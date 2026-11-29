@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -112,10 +113,19 @@ func forcedMoveHost(t *testing.T, cfg Config) (*Host, func(), control.WorkspaceS
 func TestWorkspaceForcedMoveLostRangeOverRPC(t *testing.T) {
 	logs := &syncBuffer{}
 	headTime := time.Date(2026, 11, 21, 1, 2, 3, 0, time.UTC)
+	var headMode atomic.Int32
 	authDir := t.TempDir()
 	cfg := Config{WorkspaceMaxClockSkew: 100 * time.Millisecond, Listen: "127.0.0.1:0", AuthorityStoreDir: authDir, LifecycleStoreDir: t.TempDir(), WorkspaceRPC: true, LifecycleProductLoop: true, LayoutCreateVolume: testLayoutCreateVolume,
 		Logger: log.New(logs, "", 0),
 		WorkspaceHeadReader: func(context.Context, string) (authority.WorkspaceHead, error) {
+			switch headMode.Load() {
+			case 1:
+				return authority.WorkspaceHead{}, context.DeadlineExceeded
+			case 2:
+				return authority.WorkspaceHead{}, context.Canceled
+			case 3:
+				return authority.WorkspaceHead{Gen: 9, Epoch: 1, Holder: "foreign/r1", RemoteLSN: 42}, nil
+			}
 			return authority.WorkspaceHead{Gen: 9, Epoch: 1, Holder: "node-a/r1", RemoteLSN: 42, FilerMtimeNS: headTime.UnixNano()}, nil
 		}}
 	h, stop, client, move := forcedMoveHost(t, cfg)
@@ -128,6 +138,24 @@ func TestWorkspaceForcedMoveLostRangeOverRPC(t *testing.T) {
 	}
 	if pv.Code != codes.FailedPrecondition.String() || pv.Admitted || pv.LostUntilNs <= pv.MasterTimeNs || pv.HeadRead || !strings.Contains(pv.Reason, "has not elapsed") {
 		t.Fatalf("preview before the horizon: %+v", pv)
+	}
+	for _, tc := range []struct {
+		name   string
+		code   codes.Code
+		change func(*control.WorkspaceMove)
+	}{
+		{"invalid-kind", codes.InvalidArgument, func(q *control.WorkspaceMove) { q.Kind = "clean" }},
+		{"unknown-volume", codes.FailedPrecondition, func(q *control.WorkspaceMove) { q.VolumeId = "unknown" }},
+		{"invalid-endpoint", codes.FailedPrecondition, func(q *control.WorkspaceMove) { q.TargetDataAddr = "not-an-endpoint" }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			q := proto.Clone(move).(*control.WorkspaceMove)
+			tc.change(q)
+			p, err := client.PreviewWorkspaceMove(ctx, q)
+			if err != nil || p.GetAdmitted() || p.GetCode() != tc.code.String() {
+				t.Fatalf("preview=%+v err=%v want %s", p, err, tc.code)
+			}
+		})
 	}
 	if _, err := client.MoveWorkspace(ctx, move); status.Code(err) != codes.FailedPrecondition {
 		t.Fatalf("move before the horizon: %v; want FailedPrecondition", err)
@@ -144,6 +172,27 @@ func TestWorkspaceForcedMoveLostRangeOverRPC(t *testing.T) {
 	if pv2.Code != "" || !pv2.Admitted || !pv2.HeadRead || pv2.HeadGen != 9 || pv2.HeadRemoteLsn != 42 || !pv2.HeadTimeKnown || pv2.HeadTimeNs != headTime.UnixNano() || pv2.LostUntilNs != pv.LostUntilNs {
 		t.Fatalf("preview after the horizon: %+v", pv2)
 	}
+	for _, tc := range []struct {
+		name string
+		mode int32
+		code codes.Code
+	}{
+		{"head-deadline", 1, codes.DeadlineExceeded},
+		{"head-canceled", 2, codes.Canceled},
+		{"foreign-head", 3, codes.FailedPrecondition},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			headMode.Store(tc.mode)
+			p, err := client.PreviewWorkspaceMove(ctx, move)
+			if err != nil || p.GetAdmitted() || p.GetCode() != tc.code.String() {
+				t.Fatalf("preview=%+v err=%v want %s", p, err, tc.code)
+			}
+			if st := h.Publisher().WorkspaceState("vol-f"); len(st.Moves) != 0 {
+				t.Fatal("refused preview issued a move")
+			}
+		})
+	}
+	headMode.Store(0)
 	if st := h.Publisher().WorkspaceState("vol-f"); len(st.Moves) != 0 {
 		t.Fatalf("preview wrote a journal record: %+v", st.Moves)
 	}

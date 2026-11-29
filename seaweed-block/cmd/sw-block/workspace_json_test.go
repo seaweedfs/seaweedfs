@@ -97,3 +97,42 @@ func TestWorkspaceForceMoveJSONKeepsLocalConfirmationAndIssuedReadoutExits(t *te
 		t.Fatalf("issued but unproven readout: %d %q", code, out)
 	}
 }
+
+func TestWorkspaceForceMoveJSONBindsLossEvidenceToTheValidatedGrant(t *testing.T) {
+	for _, tc := range []struct {
+		name               string
+		gen, lsn           uint64
+		badRange, badGrant bool
+		exit               int
+		want               string
+	}{
+		{"zero-frontier", 17, 0, false, false, 0, `{"admitted":true,"until":"","code":"","move_id":"req-1","kept_gen":17,"kept_lsn":0,"lost_range":{"proven":true,"after_lsn":0,"until":"2026-11-21T01:05:00Z"}}` + "\n"},
+		{"large-frontier", 19, 9007199254740993, false, false, 0, `{"admitted":true,"until":"","code":"","move_id":"req-1","kept_gen":19,"kept_lsn":9007199254740993,"lost_range":{"proven":true,"after_lsn":9007199254740993,"until":"2026-11-21T01:05:00Z"}}` + "\n"},
+		{"mismatched-range", 23, 71, true, false, 4, `{"admitted":true,"until":"","code":"DataLoss","move_id":"req-1","kept_gen":23,"kept_lsn":71,"lost_range":{"proven":false}}` + "\n"},
+		{"mismatched-grant", 23, 71, false, true, 3, `{"admitted":false,"until":"","code":"Unknown"}` + "\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := &fakeWorkspace{status: wsHolder(), move: func(q *control.WorkspaceMove) (*control.WorkspaceGrant, error) {
+				g := wsGrant(q)
+				g.HeadGen, g.RemoteLsn = tc.gen, tc.lsn
+				g.LostRange.HeadGen, g.LostRange.LostAfterLsn = tc.gen, tc.lsn
+				if tc.badRange {
+					g.LostRange.RequestId = "another-move"
+					g.LostRange.LostAfterLsn = 999
+				}
+				if tc.badGrant {
+					g.VolumeId = "another-volume"
+				}
+				return g, nil
+			}}
+			addr, _ := startFakeWorkspace(t, f)
+			code, out, errs := runCLI(forceMoveArgs(addr, "--json", "--confirm-forced", "vol@3"))
+			if code != tc.exit || out != tc.want {
+				t.Fatalf("exit=%d out=%q stderr=%q; want %d %q", code, out, errs, tc.exit, tc.want)
+			}
+			if f.n("PreviewWorkspaceMove") != 0 {
+				t.Fatal("issued evidence came from a fresh preview")
+			}
+		})
+	}
+}
