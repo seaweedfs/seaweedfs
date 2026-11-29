@@ -487,7 +487,7 @@ func TestVolumeBackupTakesOneSnapshotAndRerunReplays(t *testing.T) {
 // answer lost or unknown: the failure names the same command; running it
 // completes with exactly one snapshot.
 func TestVolumeBackupInterruptedResumesWithTheSameCommand(t *testing.T) {
-	for _, c := range []string{"step", "lost", "unknown"} {
+	for _, c := range []string{"step", "lost", "unknown", "refuse"} {
 		t.Run(c, func(t *testing.T) {
 			h := newFakeHost(t)
 			env := h.env(t)
@@ -504,7 +504,11 @@ func TestVolumeBackupInterruptedResumesWithTheSameCommand(t *testing.T) {
 				sh.mode = c
 			}
 			code, _, errs := runBackup(env, "vol-a", "--name", "nightly")
-			if code != 1 || !strings.Contains(errs, "run the same command") || !strings.Contains(errs, "sudo sw-block volume backup vol-a --name nightly") {
+			wantCode := 1
+			if c == "refuse" {
+				wantCode = 2
+			}
+			if code != wantCode || !strings.Contains(errs, "run the same command") || !strings.Contains(errs, "sudo sw-block volume backup vol-a --name nightly") || !strings.Contains(errs, "keeps what it uploaded") {
 				t.Fatalf("interrupted backup: %d %s", code, errs)
 			}
 			env.Step, sh.mode = nil, ""
