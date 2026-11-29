@@ -1,0 +1,415 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"strings"
+	"time"
+
+	"github.com/seaweedfs/seaweed-block/core/ops"
+	"github.com/seaweedfs/seaweed-block/core/rpc/control"
+	"github.com/seaweedfs/seaweed-block/core/rpc/link"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+)
+
+type inspectionCheck struct {
+	ID, Title, Reach, Cure string
+	Run                    func(*inspectionObservation) checkFinding
+}
+
+type checkFinding struct{ Status, Finding string }
+type inspectionResult struct {
+	ID, Title, Reach, Status, Finding string
+	Cure, See                         string `json:",omitempty"`
+}
+
+func checkOK(s string) checkFinding        { return checkFinding{"ok", s} }
+func checkFail(s string) checkFinding      { return checkFinding{"FAIL", s} }
+func checkElsewhere(s string) checkFinding { return checkFinding{"not checked here", s} }
+
+type holderInspection struct {
+	VolumeID, ReplicaID, Version, NotReadyReason string
+	Epoch                                        uint64
+	FrontendPrimaryReady                         *bool
+}
+type durableInspection struct {
+	ProcessID string
+	Volumes   []struct {
+		VolumeID string
+		Chunk    *struct {
+			Attached bool
+			Stats    *struct {
+				LastCutNs         int64
+				CutsFailed        uint64
+				PendingUnresolved bool
+			}
+			ScheduledSnapshot *struct {
+				Overdue     bool                   `json:"snapshot_overdue"`
+				LastFailure *struct{ Code string } `json:"lastFailure"`
+			}
+			CurrentCut *struct {
+				Phase            string    `json:"phase"`
+				AttemptStartedAt time.Time `json:"attempt_started_at"`
+			}
+		}
+	}
+}
+type inspectedVolume struct {
+	evidence              ops.VolumeEvidence
+	lease                 *control.WorkspaceStatus
+	leaseErr              error
+	holder                holderInspection
+	durable               durableInspection
+	holderErr, durableErr error
+	local                 bool
+}
+type inspectionObservation struct {
+	shell                             inspectionShell
+	cluster                           ops.ClusterEvidence
+	masterErr, lifecycleErr, filerErr error
+	filerChecked                      bool
+	started, ended                    time.Time
+	volumes                           []inspectedVolume
+	requested                         string
+}
+
+func (s inspectionShell) check(volume, format string, stdout, stderr io.Writer) int {
+	ctx, cancel := context.WithTimeout(context.Background(), s.timeout)
+	defer cancel()
+	o := &inspectionObservation{shell: s, requested: volume, started: time.Now()}
+	o.cluster, o.masterErr = readMasterClusterEvidence(ctx, s.master)
+	o.ended = time.Now()
+	if o.masterErr == nil {
+		conn, err := link.DialMasterFromEnv(s.master)
+		o.lifecycleErr = err
+		if err == nil {
+			defer conn.Close()
+			client := control.NewWorkspaceServiceClient(conn)
+			// A nonexistent name still distinguishes a missing lifecycle store or disabled RPC.
+			_, err = client.QueryWorkspace(ctx, &control.WorkspaceVolume{VolumeId: "__cluster_check__"})
+			if status.Code(err) == codes.NotFound {
+				err = nil
+			}
+			o.lifecycleErr = err
+			for _, v := range o.cluster.Volumes {
+				if volume != "" && v.VolumeID != volume {
+					continue
+				}
+				iv := inspectedVolume{evidence: v}
+				iv.lease, iv.leaseErr = client.QueryWorkspace(ctx, &control.WorkspaceVolume{VolumeId: v.VolumeID})
+				iv.local = primaryInspectionHost(v) != "" && primaryInspectionHost(v) == s.serverID
+				if iv.local {
+					iv.holderErr = s.readHolder(ctx, "/status", v.VolumeID, &iv.holder)
+					if iv.holderErr == nil && (iv.holder.VolumeID != v.VolumeID || iv.holder.ReplicaID != v.PrimaryReplica || iv.holder.Epoch != v.Epoch) {
+						iv.holderErr = errors.New("holder status identity differs from master's primary")
+					}
+					iv.durableErr = s.readHolder(ctx, "/status/durable", v.VolumeID, &iv.durable)
+				}
+				o.volumes = append(o.volumes, iv)
+			}
+		}
+	}
+	if s.filer != "" {
+		o.filerChecked = true
+		f, closeF, err := dialChunkFiler(s.filer)
+		if err == nil {
+			err = checkSingleFiler(ctx, f)
+			_ = closeF()
+		}
+		o.filerErr = err
+	}
+	rows := make([]inspectionResult, 0, len(inspectionChecks))
+	code := 0
+	for _, c := range inspectionChecks {
+		f := c.Run(o)
+		if o.masterErr != nil && c.ID != "master.reachable" && c.ID != "filer.single" {
+			f = checkElsewhere("master did not answer; prerequisite unavailable")
+		}
+		r := inspectionResult{ID: c.ID, Title: c.Title, Reach: c.Reach, Status: f.Status, Finding: f.Finding}
+		if f.Status == "FAIL" {
+			code = 1
+			r.Cure = c.Cure
+			r.See = "docs/troubleshooting.md#" + c.ID
+		} else if f.Status == "not checked here" && code == 0 {
+			code = 3
+		}
+		rows = append(rows, r)
+	}
+	if format == "json" {
+		if err := json.NewEncoder(stdout).Encode(rows); err != nil {
+			fmt.Fprintln(stderr, err)
+			return 1
+		}
+	} else {
+		for _, r := range rows {
+			fmt.Fprintf(stdout, "%s %s: %s\n", r.Status, r.ID, r.Finding)
+			if r.Status == "FAIL" {
+				fmt.Fprintf(stdout, "  cure: %s; see %s\n", r.Cure, r.See)
+			}
+		}
+	}
+	return code
+}
+
+func (s inspectionShell) readHolder(ctx context.Context, path, volume string, dst any) error {
+	if s.statusAddr == "" {
+		return errors.New("status page is off: start blockvolume with --status-addr 127.0.0.1:<port>")
+	}
+	base := s.statusAddr
+	if !strings.Contains(base, "://") {
+		base = "http://" + base
+	}
+	u, err := url.Parse(base)
+	if err != nil {
+		return err
+	}
+	ip := net.ParseIP(u.Hostname())
+	if u.Scheme != "http" || ip == nil || !ip.IsLoopback() || u.User != nil || u.RawQuery != "" || (u.Path != "" && u.Path != "/") {
+		return errors.New("holder status requires an explicit loopback HTTP address")
+	}
+	u.Path = path
+	q := url.Values{}
+	q.Set("volume", volume)
+	u.RawQuery = q.Encode()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
+	if err != nil {
+		return err
+	}
+	client := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return errors.New("status redirects are refused") }}
+	resp, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("%s returned HTTP %d", path, resp.StatusCode)
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, (2<<20)+1))
+	if err != nil {
+		return err
+	}
+	if len(raw) > 2<<20 {
+		return errors.New("status exceeds 2 MiB")
+	}
+	return json.Unmarshal(raw, dst)
+}
+
+func primaryInspectionHost(v ops.VolumeEvidence) string {
+	if v.PrimaryNode != "" {
+		return v.PrimaryNode
+	}
+	for _, r := range v.Replicas {
+		if r.ReplicaID == v.PrimaryReplica {
+			return r.ServerID
+		}
+	}
+	return ""
+}
+func (o *inspectionObservation) each(local bool, run func(inspectedVolume) checkFinding) checkFinding {
+	if len(o.volumes) == 0 {
+		return checkElsewhere("no selected volume evidence")
+	}
+	state := "ok"
+	parts := []string{}
+	for _, v := range o.volumes {
+		var f checkFinding
+		if local && !v.local {
+			host := primaryInspectionHost(v.evidence)
+			if host == "" {
+				host = "unknown holder host"
+			}
+			f = checkElsewhere("run on " + host)
+		} else {
+			f = run(v)
+		}
+		if f.Status == "FAIL" {
+			state = "FAIL"
+		} else if f.Status == "not checked here" && state != "FAIL" {
+			state = "not checked here"
+		}
+		parts = append(parts, v.evidence.VolumeID+": "+f.Status+" "+f.Finding)
+	}
+	return checkFinding{state, strings.Join(parts, "; ")}
+}
+func (o *inspectionObservation) reachable() checkFinding {
+	if o.masterErr != nil {
+		return checkFail(o.masterErr.Error())
+	}
+	return checkOK(o.shell.master + " answered")
+}
+func (o *inspectionObservation) lifecycle() checkFinding {
+	if o.lifecycleErr != nil {
+		return checkFail(o.lifecycleErr.Error())
+	}
+	return checkOK("workspace query accepted")
+}
+func (o *inspectionObservation) version() checkFinding {
+	if unknownInspectionVersion(o.cluster.ProductRevision) {
+		return checkFail("no version reported")
+	}
+	return checkOK(o.cluster.ProductRevision)
+}
+func unknownInspectionVersion(v string) bool {
+	return v == "" || strings.Contains(strings.ToLower(v), "unknown")
+}
+func (o *inspectionObservation) filer() checkFinding {
+	if !o.filerChecked {
+		return checkElsewhere("set shell -filer for the single-filer check")
+	}
+	if o.filerErr != nil {
+		return checkFail(o.filerErr.Error())
+	}
+	return checkOK("one filer in its group at this moment")
+}
+func (o *inspectionObservation) heartbeat() checkFinding {
+	return o.each(false, func(v inspectedVolume) checkFinding {
+		if len(v.evidence.Replicas) == 0 {
+			return checkFail("no slot observations")
+		}
+		for _, r := range v.evidence.Replicas {
+			if !r.Observed {
+				return checkFail(r.ServerID + " not observed")
+			}
+		}
+		return checkOK("all slots observed; age not available")
+	})
+}
+func (o *inspectionObservation) known() checkFinding {
+	if o.requested != "" && len(o.volumes) == 0 {
+		return checkFail(o.requested + " not found")
+	}
+	if len(o.volumes) == 0 {
+		return checkElsewhere("no volumes registered")
+	}
+	return checkOK(fmt.Sprintf("%d volume records", len(o.volumes)))
+}
+func (o *inspectionObservation) assigned() checkFinding {
+	return o.each(false, func(v inspectedVolume) checkFinding {
+		if v.evidence.Epoch == 0 || v.evidence.PrimaryReplica == "" {
+			return checkFail("no primary (epoch 0)")
+		}
+		return checkOK(fmt.Sprintf("%s@%d on %s", v.evidence.PrimaryReplica, v.evidence.Epoch, primaryInspectionHost(v.evidence)))
+	})
+}
+func (o *inspectionObservation) lease() checkFinding {
+	return o.each(false, func(v inspectedVolume) checkFinding {
+		if v.evidence.ReplicationFactor != 1 {
+			return checkElsewhere("workspace lease check applies to RF1")
+		}
+		if v.leaseErr != nil {
+			return checkFail(v.leaseErr.Error())
+		}
+		l := v.lease.GetLease()
+		if l == nil || l.GetEpoch() != v.evidence.Epoch || l.GetReplicaId() != v.evidence.PrimaryReplica || l.GetValidForNs() <= 0 || l.GetRevoking() {
+			return checkFail("lease absent, expired, revoking or differs from the observed primary")
+		}
+		return checkOK("granted, not revoking (master observation)")
+	})
+}
+func (o *inspectionObservation) frontend() checkFinding {
+	return o.each(true, func(v inspectedVolume) checkFinding {
+		if v.holderErr != nil {
+			return checkFail(v.holderErr.Error())
+		}
+		if v.holder.FrontendPrimaryReady == nil {
+			return checkFail("frontend readiness field unavailable")
+		}
+		if !*v.holder.FrontendPrimaryReady {
+			return checkFail(v.holder.NotReadyReason)
+		}
+		return checkOK("holder's frontend serves")
+	})
+}
+func (o *inspectionObservation) cut() checkFinding {
+	return o.each(true, func(v inspectedVolume) checkFinding {
+		if v.holderErr != nil {
+			return checkFail(v.holderErr.Error())
+		}
+		if v.durableErr != nil {
+			return checkFail(v.durableErr.Error())
+		}
+		for _, d := range v.durable.Volumes {
+			if d.VolumeID != v.evidence.VolumeID {
+				continue
+			}
+			if d.Chunk == nil || d.Chunk.Stats == nil {
+				return checkFail("cut counters unavailable")
+			}
+			c := d.Chunk
+			st := c.Stats
+			finding := fmt.Sprintf("last_cut_ns=%d historical_failures=%d", st.LastCutNs, st.CutsFailed)
+			if c.CurrentCut != nil {
+				finding += fmt.Sprintf(" cut in phase %s since %s", c.CurrentCut.Phase, c.CurrentCut.AttemptStartedAt.UTC().Format(time.RFC3339Nano))
+			}
+			if st.PendingUnresolved {
+				return checkFail(finding + " pending HEAD outcome unresolved")
+			}
+			if c.ScheduledSnapshot != nil && c.ScheduledSnapshot.Overdue {
+				code := ""
+				if c.ScheduledSnapshot.LastFailure != nil {
+					code = c.ScheduledSnapshot.LastFailure.Code
+				}
+				return checkFail(finding + " snapshot_overdue " + code)
+			}
+			if st.CutsFailed > 0 {
+				return checkElsewhere(finding + "; one observation cannot prove a new failure; see the holder log")
+			}
+			if st.LastCutNs == 0 {
+				return checkElsewhere(finding + "; no completed cut since start")
+			}
+			return checkOK(finding)
+		}
+		return checkFail("selected volume absent from durable status")
+	})
+}
+func (o *inspectionObservation) cleaning() checkFinding {
+	return o.each(true, func(v inspectedVolume) checkFinding {
+		if v.holderErr != nil {
+			return checkFail(v.holderErr.Error())
+		}
+		if v.durableErr != nil {
+			return checkFail(v.durableErr.Error())
+		}
+		return checkElsewhere("last cleaning result status contract not available in this build; see maintenance log")
+	})
+}
+func (o *inspectionObservation) versions() checkFinding {
+	return o.each(true, func(v inspectedVolume) checkFinding {
+		if v.holderErr != nil {
+			return checkFail(v.holderErr.Error())
+		}
+		if unknownInspectionVersion(o.cluster.ProductRevision) || unknownInspectionVersion(v.holder.Version) {
+			return checkFail("master or holder revision unavailable")
+		}
+		if o.cluster.ProductRevision != v.holder.Version {
+			return checkFail("blockmaster " + o.cluster.ProductRevision + ", blockvolume " + v.holder.Version)
+		}
+		return checkOK(v.holder.Version)
+	})
+}
+func (o *inspectionObservation) clock() checkFinding {
+	return o.each(true, func(v inspectedVolume) checkFinding {
+		if o.cluster.CapturedAt.IsZero() {
+			return checkFail("master time unavailable")
+		}
+		rtt := o.ended.Sub(o.started)
+		mid := o.started.Add(rtt / 2)
+		diff := mid.Sub(o.cluster.CapturedAt)
+		if diff < 0 {
+			diff = -diff
+		}
+		bound := diff + rtt/2
+		finding := fmt.Sprintf("local clock difference plus RTT uncertainty %s; configured max skew %s", bound, o.shell.maxClockSkew)
+		if bound >= o.shell.maxClockSkew/2 {
+			return checkFail(finding)
+		}
+		return checkOK(finding)
+	})
+}

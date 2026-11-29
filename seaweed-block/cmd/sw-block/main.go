@@ -99,6 +99,9 @@ func run(args []string, stdout, stderr io.Writer) int {
 	if args[0] == "volume" {
 		return runVolume(args[1:], stdout, stderr)
 	}
+	if args[0] == "shell" {
+		return runShell(args[1:], os.Stdin, stdout, stderr)
+	}
 	if args[0] != "ops" {
 		fmt.Fprintf(stderr, "sw-block: unknown command %q\n", args[0])
 		usage(stderr)
@@ -2294,6 +2297,7 @@ func normalizeObservationVolumeArgs(args []string) []string {
 func usage(w io.Writer) {
 	fmt.Fprintln(w, "usage:")
 	fmt.Fprintln(w, "  sw-block --version")
+	fmt.Fprintln(w, "  sw-block shell -master <addr> [-filer <addr>] [-chunkPath <path>] [-c <command>]")
 	fmt.Fprintln(w, "  sw-block ops status --volume <id> --master <addr> --status-addr <addr|url> --out <dir>")
 	fmt.Fprintln(w, "  sw-block ops inventory --namespace <ns> [--master <addr>] --out <dir>")
 	fmt.Fprintln(w, "  sw-block ops cluster --namespace <ns> [--master <addr>|--master-api <addr>] [-o json]")
