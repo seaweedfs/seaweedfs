@@ -1020,7 +1020,9 @@ configuration, then probes conditional HEAD updates in a random
 `.startup-head-probe-<id>` directory under the configured chunk path. A fresh
 inline HEAD at generation 1 must reject an update expecting generation 2 and
 remain unchanged. An accepted wrong-generation update, an ambiguous answer or a
-changed probe refuses startup. A cleanup failure logs the leftover path and does
+changed probe refuses startup. Only the filer's definite failed-condition answer
+qualifies; a missing-entry answer does not prove the condition was checked.
+A cleanup failure logs the leftover path and does
 not refuse a start whose probe succeeded. No volume HEAD or chunk payload is touched.
 
 The exchange is bounded by 10 seconds plus up to 5 seconds for non-recursive

@@ -9,12 +9,27 @@ import (
 	"path"
 	"time"
 
+	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/filerpb"
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/layout"
 )
 
 // ErrConditionalHead refuses admission when the filer cannot demonstrate the
 // conditional HEAD update contract. The probe touches only its fresh directory.
 var ErrConditionalHead = errors.New("chunkstore: conditional HEAD startup probe failed")
+
+// probeFiler retains the exact synchronous update verdict before LayoutStore
+// normalizes NotFound and failed conditions to the same layout precondition.
+// It belongs to one probe and its one update; ordinary callers are unchanged.
+type probeFiler struct {
+	Filer
+	updateError error
+}
+
+func (f *probeFiler) UpdateEntry(ctx context.Context, dir string, e *filerpb.Entry, expected map[string][]byte) error {
+	err := f.Filer.UpdateEntry(ctx, dir, e, expected)
+	f.updateError = err
+	return err
+}
 
 func (c *BCatalog) checkConditionalHead(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
@@ -24,7 +39,8 @@ func (c *BCatalog) checkConditionalHead(ctx context.Context) error {
 		return fmt.Errorf("%w: probe identity: %v", ErrConditionalHead, err)
 	}
 	root := path.Join(c.base, ".startup-head-probe-"+id.String())
-	st, err := NewLayoutStore(c.f, c.b, root, id)
+	wire := &probeFiler{Filer: c.f}
+	st, err := NewLayoutStore(wire, c.b, root, id)
 	if err != nil {
 		return fmt.Errorf("%w: %v", ErrConditionalHead, err)
 	}
@@ -47,7 +63,8 @@ func (c *BCatalog) checkConditionalHead(ctx context.Context) error {
 	}()
 	// The exclusive create installed generation 1. No other actor knows this
 	// random directory: expected generation 2 must be refused, not acknowledged.
-	if err := st.UpdateHead(ctx, 2, h, layout.CauseCreate); !errors.Is(err, layout.ErrPrecondition) {
+	err = st.UpdateHead(ctx, 2, h, layout.CauseCreate)
+	if !errors.Is(wire.updateError, ErrPrecondition) {
 		return fmt.Errorf("%w: wrong-generation update of %s was not definitely refused: %v", ErrConditionalHead, root, err)
 	}
 	got, found, err := st.ReadHead(ctx)
