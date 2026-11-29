@@ -1011,3 +1011,20 @@ the existing scheduler's capture, admission, retry and retention steps. It does
 not enable an off schedule or change the subsequent daily/weekly slots. An off
 or stopped schedule returns `schedule_not_running`. The route shares the other
 chunk control routes' opt-in and loopback-only restrictions.
+
+
+### Conditional HEAD startup check
+
+Blockmaster and blockvolume catalog startup first checks the single-filer
+configuration, then probes conditional HEAD updates in a random
+`.startup-head-probe-<id>` directory under the configured chunk path. A fresh
+inline HEAD at generation 1 must reject an update expecting generation 2 and
+remain unchanged. Success, an ambiguous answer, a changed probe or a cleanup
+failure refuses startup. No volume HEAD or chunk payload is touched.
+
+The exchange is bounded by 10 seconds plus up to 5 seconds for non-recursive
+cleanup, in addition to the single-filer census. The service account needs
+create/read/update/delete permission under the chunk path. A failed or lost
+create answer may leave the named probe directory for inspection; the error
+names it. This is an admission check, not an ongoing fence against later filer
+configuration changes.

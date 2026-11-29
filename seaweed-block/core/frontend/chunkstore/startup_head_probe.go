@@ -1,0 +1,62 @@
+package chunkstore
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"path"
+	"time"
+
+	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/layout"
+)
+
+// ErrConditionalHead refuses admission when the filer cannot demonstrate the
+// conditional HEAD update contract. The probe touches only its fresh directory.
+var ErrConditionalHead = errors.New("chunkstore: conditional HEAD startup probe failed")
+
+func (c *BCatalog) checkConditionalHead(ctx context.Context) (result error) {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	id, err := layout.NewVolumeID()
+	if err != nil {
+		return fmt.Errorf("%w: probe identity: %v", ErrConditionalHead, err)
+	}
+	root := path.Join(c.base, ".startup-head-probe-"+id.String())
+	st, err := NewLayoutStore(c.f, c.b, root, id)
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrConditionalHead, err)
+	}
+	h := layout.Unclaimed(id, nil)
+	if err := st.UpdateHead(ctx, 0, h, layout.CauseCreate); err != nil {
+		return fmt.Errorf("%w: create disposable %s: %v", ErrConditionalHead, root, err)
+	}
+	// Only a successful exclusive create establishes cleanup ownership. Cleanup
+	// has its own bounded context, even when the exchange's context expires.
+	defer func() {
+		cleanup, done := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer done()
+		if err := c.f.DeleteEntry(cleanup, root, layout.HeadName, nil); err != nil {
+			result = errors.Join(result, fmt.Errorf("%w: cleanup %s/HEAD: %v", ErrConditionalHead, root, err))
+			return
+		}
+		if err := c.f.DeleteEntry(cleanup, path.Dir(root), path.Base(root), nil); err != nil {
+			result = errors.Join(result, fmt.Errorf("%w: cleanup empty %s: %v", ErrConditionalHead, root, err))
+		}
+	}()
+	// The exclusive create installed generation 1. No other actor knows this
+	// random directory: expected generation 2 must be refused, not acknowledged.
+	if err := st.UpdateHead(ctx, 2, h, layout.CauseCreate); !errors.Is(err, layout.ErrPrecondition) {
+		return fmt.Errorf("%w: wrong-generation update of %s was not definitely refused: %v", ErrConditionalHead, root, err)
+	}
+	got, found, err := st.ReadHead(ctx)
+	if err != nil || !found || got.Gen != 1 {
+		return fmt.Errorf("%w: confirm unchanged %s: found=%v generation=%d error=%v", ErrConditionalHead, root, found, got.Gen, err)
+	}
+	before, _ := h.Encode()
+	after, err := got.Encode()
+	if err != nil || !bytes.Equal(before, after) {
+		return fmt.Errorf("%w: wrong-generation update changed %s", ErrConditionalHead, root)
+	}
+	return nil
+}

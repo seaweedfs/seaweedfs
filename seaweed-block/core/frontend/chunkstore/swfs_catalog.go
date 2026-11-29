@@ -18,5 +18,9 @@ func DialBCatalog(ctx context.Context, cfg SWFSConfig) (*BCatalog, *SWFS, error)
 		_ = client.Close()
 		return nil, nil, err
 	}
+	if err := cat.checkConditionalHead(ctx); err != nil {
+		_ = client.Close()
+		return nil, nil, err
+	}
 	return cat, client, nil
 }
