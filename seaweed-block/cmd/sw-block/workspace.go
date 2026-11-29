@@ -124,10 +124,32 @@ func workspaceExit(o wsclient.Outcome) int {
 // workspaceForceMoveAnswer is output only; admission and exit policy stay in
 // the existing client/master paths. A preview never supplies a move id.
 type workspaceForceMoveAnswer struct {
-	Admitted bool   `json:"admitted"`
-	Until    string `json:"until"`
-	Code     string `json:"code"`
-	MoveID   string `json:"move_id,omitempty"`
+	Admitted  bool                    `json:"admitted"`
+	Until     string                  `json:"until"`
+	Code      string                  `json:"code"`
+	MoveID    string                  `json:"move_id,omitempty"`
+	KeptGen   *uint64                 `json:"kept_gen,omitempty"`
+	KeptLSN   *uint64                 `json:"kept_lsn,omitempty"`
+	LostRange *workspaceForceMoveLoss `json:"lost_range,omitempty"`
+}
+
+type workspaceForceMoveLoss struct {
+	Proven   bool    `json:"proven"`
+	AfterLSN *uint64 `json:"after_lsn,omitempty"`
+	Until    string  `json:"until,omitempty"`
+}
+
+func (a *workspaceForceMoveAnswer) issued(g *control.WorkspaceGrant, rangeProven bool) {
+	a.Admitted, a.MoveID = true, g.GetRequestId()
+	gen, lsn := g.GetHeadGen(), g.GetRemoteLsn()
+	a.KeptGen, a.KeptLSN = &gen, &lsn
+	a.LostRange = &workspaceForceMoveLoss{Proven: rangeProven}
+	if rangeProven {
+		r := g.GetLostRange()
+		after := r.GetLostAfterLsn()
+		a.LostRange.AfterLSN = &after
+		a.LostRange.Until = wsclient.FormatTime(r.GetLostUntilNs())
+	}
 }
 
 func runWorkspaceForceMove(args []string, stdout, stderr io.Writer) int {
@@ -186,7 +208,7 @@ func runWorkspaceForceMove(args []string, stdout, stderr io.Writer) int {
 	answer.Code = wsclient.CodeOf(err)
 	switch o := wsclient.OutcomeOf(err); o {
 	case wsclient.OutcomeOK:
-		answer.Admitted, answer.MoveID = true, g.GetRequestId()
+		answer.issued(g, true)
 		if jsonOutput {
 			return wsExitOK
 		}
@@ -196,7 +218,7 @@ func runWorkspaceForceMove(args []string, stdout, stderr io.Writer) int {
 		return wsExitOK
 	case wsclient.OutcomeReadoutUnproven:
 		if g != nil {
-			answer.Admitted, answer.MoveID = true, g.GetRequestId()
+			answer.issued(g, false)
 			if !jsonOutput {
 				printForcedGrant(stdout, g)
 			}

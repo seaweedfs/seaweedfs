@@ -411,12 +411,16 @@ is no bypass. Add `--json` to either the dry-run or real command for one JSON
 answer: `admitted` (boolean), `until` (UTC RFC3339Nano barrier time when known
 and not admitted, otherwise `""`), `code` (gRPC refusal code name such as
 `FailedPrecondition`, or `""` on success), and `move_id` once a matching issued
-move is known. A preview never supplies a move id and remains advisory.
+move is known. An issued answer also carries `kept_gen`, `kept_lsn` and
+`lost_range: {proven, after_lsn, until}`: writes through `after_lsn` are kept;
+acknowledged writes after it and before `until` (master clock) may be lost.
+A preview never supplies a move id and remains advisory.
 An older server without the preview code field yields `code: "Unknown"` on
 refusal; unrecognized output is unknown, never evidence of admission.
 An unknown real outcome has `admitted: false` and no move id: rerun the same
 request id. A move with an unproven lost-range readout still reports its known
-issued move id and `admitted: true`, with `code: "DataLoss"` and exit 4.
+issued move id and `admitted: true`, with `code: "DataLoss"` and exit 4. Its kept HEAD fields remain available,
+but `lost_range` is `{proven: false}` with no guessed loss bounds.
 The default text output and all exit codes are unchanged, including exit 0
 for a successfully answered dry-run that says `admitted: false`.
 Run the command again without `--dry-run`. It prints the lost

@@ -19,7 +19,7 @@ func TestWorkspaceForceMoveJSONGoldenAnswers(t *testing.T) {
 		{"preview-refused", true, false, `{"admitted":false,"until":"2026-11-21T01:05:00Z","code":"FailedPrecondition"}` + "\n", 0},
 		{"preview-admitted", true, true, `{"admitted":true,"until":"","code":""}` + "\n", 0},
 		{"move-refused", false, false, `{"admitted":false,"until":"2026-11-21T01:05:00Z","code":"FailedPrecondition"}` + "\n", 1},
-		{"move-issued", false, true, `{"admitted":true,"until":"","code":"","move_id":"req-1"}` + "\n", 0},
+		{"move-issued", false, true, `{"admitted":true,"until":"","code":"","move_id":"req-1","kept_gen":9,"kept_lsn":42,"lost_range":{"proven":true,"after_lsn":42,"until":"2026-11-21T01:05:00Z"}}` + "\n", 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			preview := &control.WorkspaceMovePreview{Admitted: tc.admitted, MasterTimeNs: wsLostUntil.Add(-time.Minute).UnixNano(), LostUntilNs: wsLostUntil.UnixNano(), Reason: "this reason is not a machine-readable verdict"}
@@ -93,7 +93,7 @@ func TestWorkspaceForceMoveJSONKeepsLocalConfirmationAndIssuedReadoutExits(t *te
 		t.Fatalf("local confirmation: %d %q dials=%d calls=%d", code, out, *dials, f.total())
 	}
 	code, out, _ = runCLI(forceMoveArgs(addr, "--json", "--confirm-forced", "vol@3"))
-	if code != 4 || out != `{"admitted":true,"until":"","code":"DataLoss","move_id":"req-1"}`+"\n" {
+	if code != 4 || out != `{"admitted":true,"until":"","code":"DataLoss","move_id":"req-1","kept_gen":9,"kept_lsn":42,"lost_range":{"proven":false}}`+"\n" {
 		t.Fatalf("issued but unproven readout: %d %q", code, out)
 	}
 }
