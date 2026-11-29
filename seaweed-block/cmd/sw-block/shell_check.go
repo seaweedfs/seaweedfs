@@ -44,6 +44,18 @@ type durableInspection struct {
 	Volumes   []struct {
 		VolumeID string
 		Chunk    *struct {
+			Maintenance *struct {
+				PassesOK       *uint64 `json:"passesOk"`
+				InProgress     *bool   `json:"inProgress"`
+				CurrentStartNs *int64  `json:"currentStartNs"`
+				LastPass       *struct {
+					AtNs    *int64  `json:"atNs"`
+					Planned *uint64 `json:"planned"`
+					Removed *uint64 `json:"removed"`
+					Error   string  `json:"error"`
+					HeadGen *uint64 `json:"headGen"`
+				} `json:"lastPass"`
+			}
 			Attached bool
 			Stats    *struct {
 				LastCutNs         *int64
@@ -381,7 +393,36 @@ func (o *inspectionObservation) cleaning() checkFinding {
 		if v.durableErr != nil {
 			return checkFail(v.durableErr.Error())
 		}
-		return checkElsewhere("last cleaning result status contract not available in this build; see maintenance log")
+		for _, d := range v.durable.Volumes {
+			if d.VolumeID != v.evidence.VolumeID {
+				continue
+			}
+			if d.Chunk == nil || d.Chunk.Maintenance == nil {
+				return checkElsewhere("last cleaning result not exposed by this build; see maintenance log")
+			}
+			m := d.Chunk.Maintenance
+			if m.PassesOK == nil || m.InProgress == nil || m.CurrentStartNs == nil {
+				return checkFail("maintenance counter fields unavailable")
+			}
+			if m.LastPass != nil && m.LastPass.Error != "" {
+				return checkFail("last cleaning pass: " + m.LastPass.Error)
+			}
+			if *m.InProgress {
+				return checkElsewhere(fmt.Sprintf("cleaning in progress since %d; passesOk=%d", *m.CurrentStartNs, *m.PassesOK))
+			}
+			p := m.LastPass
+			if p == nil {
+				return checkFail("no cleaning pass completed since start")
+			}
+			if p.AtNs == nil || p.Planned == nil || p.Removed == nil || p.HeadGen == nil {
+				return checkFail("last cleaning result fields unavailable")
+			}
+			if *p.AtNs <= 0 || *m.PassesOK == 0 {
+				return checkFail("no successful cleaning pass recorded")
+			}
+			return checkOK(fmt.Sprintf("last pass at_ns=%d planned=%d removed=%d head_gen=%d passesOk=%d", *p.AtNs, *p.Planned, *p.Removed, *p.HeadGen, *m.PassesOK))
+		}
+		return checkFail("selected volume absent from durable status")
 	})
 }
 func (o *inspectionObservation) versions() checkFinding {

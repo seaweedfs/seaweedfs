@@ -72,6 +72,7 @@ func TestShellCheckUsesTypedLeaseReadinessCutAndVersionAnswers(t *testing.T) {
 	for _, tc := range []struct{ mode, id string }{
 		{"healthy", ""}, {"disabled", "master.lifecycle"}, {"lease-expired", "volume.lease"}, {"lease-revoking", "volume.lease"}, {"lease-wrong-holder", "volume.lease"},
 		{"frontend-false", "volume.frontend"}, {"cut-pending", "volume.cut"}, {"snapshot-overdue", "volume.cut"}, {"missing-cut-fields", "volume.cut"}, {"version-missing", "versions.equal"}, {"version-mismatch", "versions.equal"},
+		{"cleaning-error", "volume.cleaning"}, {"cleaning-not-run", "volume.cleaning"}, {"cleaning-running", "volume.cleaning"}, {"cleaning-missing", "volume.cleaning"},
 	} {
 		t.Run(tc.mode, func(t *testing.T) {
 			ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -102,6 +103,18 @@ func TestShellCheckUsesTypedLeaseReadinessCutAndVersionAnswers(t *testing.T) {
 					delete(stats, "PendingUnresolved")
 				}
 				chunk := map[string]any{"Attached": true, "Stats": stats, "ScheduledSnapshot": map[string]any{"snapshot_overdue": tc.mode == "snapshot-overdue", "lastFailure": map[string]any{"code": "remote_unavailable"}}}
+				lastPass := map[string]any{"atNs": time.Now().UnixNano(), "planned": 3, "removed": 2, "error": "", "headGen": 7}
+				if tc.mode == "cleaning-error" {
+					lastPass["error"] = "filer unavailable"
+				}
+				maintenance := map[string]any{"passesOk": 1, "lastPass": lastPass, "inProgress": tc.mode == "cleaning-running", "currentStartNs": time.Now().UnixNano()}
+				if tc.mode == "cleaning-not-run" {
+					delete(maintenance, "lastPass")
+					maintenance["passesOk"] = 0
+				}
+				if tc.mode != "cleaning-missing" {
+					chunk["Maintenance"] = maintenance
+				}
 				_ = json.NewEncoder(w).Encode(map[string]any{"Volumes": []any{map[string]any{"VolumeID": "v1", "Chunk": chunk}}})
 			}))
 			defer h.Close()
@@ -112,15 +125,19 @@ func TestShellCheckUsesTypedLeaseReadinessCutAndVersionAnswers(t *testing.T) {
 				t.Fatalf("%v %s", err, &out)
 			}
 			if tc.id != "" {
+				want := "FAIL"
+				if tc.mode == "cleaning-running" || tc.mode == "cleaning-missing" {
+					want = "not checked here"
+				}
 				for _, r := range rows {
-					if r.ID == tc.id && r.Status != "FAIL" {
+					if r.ID == tc.id && r.Status != want {
 						t.Fatalf("typed refusal missing %+v", r)
 					}
 				}
 				return
 			}
 			for _, r := range rows {
-				if r.ID != "filer.single" && r.ID != "volume.cleaning" && r.Status != "ok" {
+				if r.ID != "filer.single" && r.Status != "ok" {
 					t.Fatalf("healthy typed source failed %+v", r)
 				}
 			}
@@ -198,11 +215,19 @@ func TestShellCheckCuresAndOrderMatchTheTroubleshootingPage(t *testing.T) {
 		t.Fatal(err)
 	}
 	sections := regexp.MustCompile(`(?m)^## `).Split(strings.ReplaceAll(string(raw), "\r\n", "\n"), -1)[1:]
-	if len(sections) < len(inspectionChecks) {
-		t.Fatal("page missing checks")
+	var checks []string
+	idHeading := regexp.MustCompile(`^[a-z]+\.[a-z]+$`)
+	for _, s := range sections {
+		name, _, _ := strings.Cut(s, "\n")
+		if idHeading.MatchString(strings.TrimSpace(name)) {
+			checks = append(checks, s)
+		}
+	}
+	if len(checks) != len(inspectionChecks) {
+		t.Fatal("page and command check counts differ")
 	}
 	for i, c := range inspectionChecks {
-		name, rest, _ := strings.Cut(sections[i], "\n")
+		name, rest, _ := strings.Cut(checks[i], "\n")
 		paragraph, _, _ := strings.Cut(strings.TrimSpace(rest), "\n\n")
 		if strings.TrimSpace(name) != c.ID || strings.Join(strings.Fields(paragraph), " ") != c.Cure {
 			t.Fatalf("page/table mismatch at %s", c.ID)

@@ -46,7 +46,10 @@ with the count and the log reference. Pending HEAD outcomes and overdue schedule
 snapshots are explicit findings. Missing version, readiness or cut fields are
 reported as unavailable, with no inferred healthy default.
 
-The cleaning-result check remains incomplete until the holder's typed last-pass
-status is available. Build revisions depend on the master and holder publishing
-their revisions; older builds give an unavailable finding. This client does not
+The cleaning-result check reads `Chunk.Maintenance`: `passesOk`, optional
+`lastPass{atNs,planned,removed,error,headGen}`, `inProgress` and `currentStartNs`.
+An absent last pass, recorded error or missing required fields cannot become ok.
+A pass still running is incomplete, with its start time shown. Older builds
+without Maintenance give an unavailable observation. Build revisions likewise
+depend on the master and holder publishing their revisions. This client does not
 implement the exact HEAD-generation accounting verdict.
