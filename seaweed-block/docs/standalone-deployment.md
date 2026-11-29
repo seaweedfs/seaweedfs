@@ -447,9 +447,12 @@ it must contain exactly the configured filer. A follower's empty list is
 not evidence for or against admission. A leader listing another filer or
 several refuses at once. Missing master answers, disagreement about the
 leader, or an empty leader list retry every second within 60 s, then refuse.
-A fresh filer can take several seconds to register with its leader. This is
-a startup census only, not a fence against later registration: do not add
-filers to the group while volumes run.
+The check does not detect a second filer started within about 15 seconds
+before the volume, or at any time after it starts, because the leader's
+registration list can lag: do not add filers to the group while volumes run.
+SeaweedFS 4.53 provides the typed `GetMasterConfiguration.leader` report
+(verified against that release's protocol and implementation); other versions
+are not qualified here, and a master lacking the report is refused at the bound.
 
 ## Notes
 
@@ -1007,4 +1010,3 @@ the existing scheduler's capture, admission, retry and retention steps. It does
 not enable an off schedule or change the subsequent daily/weekly slots. An off
 or stopped schedule returns `schedule_not_running`. The route shares the other
 chunk control routes' opt-in and loopback-only restrictions.
-
