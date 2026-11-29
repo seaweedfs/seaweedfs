@@ -445,7 +445,9 @@ once. If a master does not answer, or no master lists the filer yet (a fresh
 filer registers with its master some seconds after it serves), blockvolume
 asks again every second until 60 s, then refuses, naming the masters that
 did not answer. A chunk volume therefore does not start while any master of
-the filer's group is unreachable: start it again once they answer. This is
+the filer's group is unreachable: start it again once they answer. At start,
+the leader master listed this filer and no other; a filer added within about
+15 seconds before the start, or at any time after, is not detected. This is
 checked at startup only; do not add filers to the group while volumes run.
 
 ## Notes
