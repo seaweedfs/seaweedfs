@@ -562,6 +562,11 @@ and the volume does not serve. A monitor that only watches for failed units does
   spec all refuse the right host. Fix the address: a cluster-spec edit takes effect after a blockmaster restart, and a change to the unit's flags
   after that unit restarts. Once the master's records match, the waiting unit's next call passes without a restart of
   its own.
+- `workspace bindings uncertain; restart required`, `workspace durable store unavailable or uncertain`, or a move
+  with an `UNKNOWN outcome`: a write of blockmaster's workspace record or binding store had an unknown outcome.
+  Blockmaster keeps that uncertainty in memory only and refuses every renewal, move and delete of the volume, so its
+  holder cannot keep its lease and restarts (exit 75) again and again. Nothing but a blockmaster restart clears it:
+  once the store answers again, restart blockmaster; it reads the record back and serves the volume again.
 
 ## Limits
 
