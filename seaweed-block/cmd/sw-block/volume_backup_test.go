@@ -452,9 +452,14 @@ func TestVolumeRestoreCrashTableBothWays(t *testing.T) {
 					}
 					return
 				}
+				var firstAbortOut string
 				for i := 0; i < 2; i++ { // the abort, then the abort again (found done)
-					if code, out, errs := runRestore(env, "vol-a", "--snapshot", "s1", "--as", "vol-r", "--abort", "--timeout", "5s"); code != 0 {
+					code, out, errs := runRestore(env, "vol-a", "--snapshot", "s1", "--as", "vol-r", "--abort", "--timeout", "5s")
+					if code != 0 {
 						t.Fatalf("abort %d: %d %s %s", i, code, out, errs)
+					}
+					if i == 0 {
+						firstAbortOut = out
 					}
 				}
 				if _, err := os.Stat(filepath.Join(env.EtcDir, "vol-r.env")); !errors.Is(err, os.ErrNotExist) {
@@ -478,8 +483,14 @@ func TestVolumeRestoreCrashTableBothWays(t *testing.T) {
 						t.Fatalf("delete or release while the unit could serve: %v", *order)
 					}
 				}
-				if r.fail == "create-half" && !rec.tombstoned {
-					t.Fatalf("a target without HEAD must be tombstoned: %v", *order)
+				if !rec.ready && (!rec.tombstoned || rec.deleted) {
+					t.Fatalf("a target without HEAD must be tombstoned by release, not deleted: %+v %v", rec, *order)
+				}
+				if !rec.ready && !strings.Contains(firstAbortOut, "the master keeps its not-ready restore record") {
+					t.Fatalf("the release path must say what the master keeps: %s", firstAbortOut)
+				}
+				if rec.ready && strings.Contains(firstAbortOut, "not-ready restore record") {
+					t.Fatalf("a deleted target is not a kept not-ready record: %s", firstAbortOut)
 				}
 				// After an abort the name is never created again.
 				if code, _, errs := runRestore(env, restoreArgs(h)...); code != 2 || !strings.Contains(errs, "target_exists") {

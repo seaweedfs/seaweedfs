@@ -352,14 +352,27 @@ func volumeRestoreAbort(ctx context.Context, env verbEnv, o restoreOpts, stdout,
 	// finished): release, which tombstones T first, then releases. Either
 	// way the dependent goes only after T can no longer serve, and the name
 	// is never created again.
+	//
+	// volume_not_found names both "the master does not know T" and "T has
+	// no HEAD". The master answered for T just above (its NotFound ended the
+	// abort there), so a volume_not_found from the delete is the layout's:
+	// no HEAD. Should the master forget T in between, the release's own
+	// resolve fails and the abort says to run it again.
 	code, ecode, msg := runChunkStep(runOpsVolumeDelete, append([]string{"--volume", t, "--master", master, "--request-id", derivedID("abort", t, o.Source, o.Snapshot)}, filer...))
+	released := false
 	if code != 0 && ecode == "volume_not_found" {
 		code, ecode, msg = runChunkStep(runOpsRelease, append([]string{"--source", o.Source, "--target", t, "--master", master}, filer...))
+		released = true
 	}
 	if code != 0 {
 		return fail("delete", fmt.Errorf("exit %d: %s %s", code, ecode, msg))
 	}
 	fmt.Fprintf(stdout, "sw-block volume restore --abort: %s is deleted (its name is not reused); %s's snapshot %s is released\n", t, o.Source, shQuote(o.Snapshot))
+	if released {
+		// The release path changes only the layout: the master keeps the
+		// restore's not-ready record, so the name stays taken there too.
+		fmt.Fprintf(stdout, "sw-block volume restore --abort: %s never got its first HEAD: it is tombstoned; the master keeps its not-ready restore record (never placed or served; the name stays taken)\n", t)
+	}
 	return 0
 }
 

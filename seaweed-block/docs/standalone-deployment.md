@@ -529,7 +529,7 @@ The source is never touched, and `<new>` must be a new name. Refusals keep their
 3. It deletes `<new>`. A `<new>` with a HEAD goes through `ops chunk volume-delete`; one that never got its first HEAD goes through `ops chunk release`, which tombstones it.
 4. It releases the source snapshot's dependent, only after `<new>` can no longer serve.
 
-An abort is a delete, so `<new>`'s name is never created again; restore under another name. If the master never recorded `<new>` (the restore was refused before it wrote anything), there is nothing to undo and the abort says so. An interrupted abort is finished by running it again.
+An abort is a delete, so `<new>`'s name is never created again; restore under another name. Aborting a `<new>` that never got its first HEAD changes only the layout (the tombstone). The master keeps the restore's not-ready record of `<new>`, which is never placed or served, and the abort says so. If the master never recorded `<new>` (the restore was refused before it wrote anything), there is nothing to undo and the abort says so. An interrupted abort is finished by running it again.
 
 ## First volume (read-only check)
 
