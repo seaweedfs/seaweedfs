@@ -130,6 +130,7 @@ jobs:
         # hangs; this proves it before it judges the real run.
         run: |
           python3 -I .github/scripts/required-tests-check-test.py
+          bash .github/scripts/chunkstore-scope-test.sh
           bash .github/scripts/run-named-tests-test.sh
           python3 -I .github/scripts/shard-named-tests-test.py
 
@@ -169,16 +170,27 @@ jobs:
         env:
           EVENT: ${{ github.event_name }}
           HEAD_REF: ${{ github.head_ref }}
+        # .github/scripts/chunkstore-scope.sh decides; an error of that check
+        # runs the tests. Each filtered run must PASS at least one test, so a
+        # filter that matches nothing fails instead of passing empty.
         run: |
           set -euo pipefail
           if [ "$EVENT" != push ] && [[ "$HEAD_REF" != train/* ]]; then
-            if ! git diff --name-only HEAD^1 HEAD | grep -qE '^core/(frontend/chunkstore|storage)/'; then
-              echo "skipped: the PR touches neither core/frontend/chunkstore/ nor core/storage/"
-              exit 0
+            if out=$(bash .github/scripts/chunkstore-scope.sh HEAD^1 HEAD); then
+              case $out in
+              "skip "*) echo "skipped: the PR touches neither core/frontend/chunkstore/ nor core/storage/ ($out)"; exit 0 ;;
+              *) echo "real-filer integration tests run: $out" ;;
+              esac
+            else
+              echo "real-filer integration tests run: the scope check failed"
             fi
           fi
-          go test -count=1 -timeout 20m -tags chunkstore_integration -run '^TestIntegration' ./core/frontend/chunkstore/
-          go test -count=1 -timeout 20m -tags chunkstore_integration -run '^TestQD1LayoutSync' ./core/frontend/durable/
+          for spec in "./core/frontend/chunkstore/ ^TestIntegration" "./core/frontend/durable/ ^TestQD1LayoutSync"; do
+            pkg=${spec%% *}; filter=${spec#* }
+            log="$RUNNER_TEMP/integration-$(basename "$pkg").log"
+            go test -count=1 -v -timeout 20m -tags chunkstore_integration -run "$filter" "$pkg" 2>&1 | tee "$log"
+            grep -q '^--- PASS: ' "$log" || { echo "no test of $pkg matched $filter"; exit 1; }
+          done
 
       - name: Build the binaries and the test binary once
         if: matrix.suite == 'process' && steps.scope.outputs.docs_only != '1'
