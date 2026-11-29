@@ -385,12 +385,11 @@ func openWALStoreV3File(path string, f *os.File, requireMap bool, opts WALStoreO
 	}
 	var ownedMap *chunkLSNMapV3
 	var mapCurrent *chunkMapCandidateV3
+	openProgress := newRecoveryReporter(progressCtx, RecoveryOpenMap)
 	// Earlier dark row5 fixtures have no map tuple. A real immutable root is
 	// never optional: missing metadata is not a clean map.
 	if requireMap || d.MapRootHash != [32]byte{} {
-		progress := newRecoveryReporter(progressCtx, RecoveryOpenMap)
-		ownedMap, mapCurrent, err = openDescriptorMapV3Progress(path+".chunkmap", d, other, progress)
-		progress.finish()
+		ownedMap, mapCurrent, err = openDescriptorMapV3Progress(path+".chunkmap", d, other, openProgress)
 		if err != nil {
 			_ = f.Close()
 			return nil, err
@@ -452,9 +451,10 @@ func openWALStoreV3File(path string, f *os.File, requireMap bool, opts WALStoreO
 		v.wack.Store(d.W)
 		if ownedMap != nil {
 			v.mapProof = newMapProofEpochV3()
-			if err := v.pub.bindMapV3(mapCurrent, v.mapProof); err != nil {
+			if err := v.pub.bindMapV3Progress(mapCurrent, v.mapProof, openProgress); err != nil {
 				return err
 			}
+			openProgress.finish()
 			v.ownedMap = ownedMap
 			v.mapEntries, err = copyRecoveryMapPhase(progressCtx, RecoveryOpenCopy, nil, mapCurrent.entries)
 			if err != nil {
@@ -485,7 +485,6 @@ func (s *WALStore) recoverV3(ctx context.Context) (uint64, error) {
 		h()
 	}
 	d := v.pub.current()
-	s.dm.clear()
 	scan, err := scanWALV3AcceptedProgress(ctx, s.fd, d, v.pub.accept)
 	if err != nil {
 		if d.BaseState == BaseInstalling {
@@ -496,18 +495,25 @@ func (s *WALStore) recoverV3(ctx context.Context) (uint64, error) {
 		return 0, err
 	}
 	recs := make([]trustedRecordV3, 0, len(scan.Records))
+	projectProgress := newRecoveryReporter(ctx, RecoveryProject)
 	for _, r := range scan.Records {
 		last := r.Entry.LSN
 		if r.Entry.Type == walEntryWriteBatch {
 			last += r.Entry.BatchCount - 1
 		}
 		recs = append(recs, trustedRecordV3{FirstLSN: r.Entry.LSN, LastLSN: last, End: r.End})
+		projectProgress.advance(1)
 	}
-	o, err := decideRecoveryV3(d, recs, scan.MaxDurableLSN)
+	projectProgress.finish()
+	o, err := decideRecoveryV3Progress(d, recs, scan.MaxDurableLSN, newRecoveryReporter(ctx, RecoveryDecide))
 	if err != nil {
 		return 0, err // R < W*: fail closed (wal_corrupt)
 	}
 	if o.Installing {
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
+		s.dm.clear()
 		// The recovered bounds of an installing reopen (DESIGN 8.3), kept for
 		// a covering supersession: E, R and whether the suffix is damaged.
 		// Nothing is fenced, published or admitted here; the allocator
@@ -521,6 +527,7 @@ func (s *WALStore) recoverV3(ctx context.Context) (uint64, error) {
 		// resume or a fenced supersession then refuses before any I/O; the
 		// live install continues.
 		if d.BaseInstallID != v.liveInstallID {
+			installProgress := newRecoveryReporter(ctx, RecoveryInstall)
 			ro := &installReopenV3{id: d.BaseInstallID, E: o.E, R: o.R, damaged: o.Damaged, walSize: d.WALSize}
 			for _, r := range scan.Records {
 				if r.Entry.LSN > o.R {
@@ -529,12 +536,14 @@ func (s *WALStore) recoverV3(ctx context.Context) (uint64, error) {
 				if r.Entry.Type == walEntryWrite || r.Entry.Type == walEntryWriteBatch {
 					ro.records = append(ro.records, r)
 				}
+				installProgress.advance(1)
 			}
+			installProgress.finish()
 			v.installReopen = ro
 			if v.w != nil {
 				kept := scan
 				kept.End, kept.Frontier = o.E, o.R
-				if err := v.w.rememberReclaimScanV3(kept); err != nil {
+				if err := v.w.rememberReclaimScanV3Progress(kept, newRecoveryReporter(ctx, RecoveryReclaim)); err != nil {
 					return 0, err
 				}
 			}
@@ -550,12 +559,15 @@ func (s *WALStore) recoverV3(ctx context.Context) (uint64, error) {
 			// cleared, so the completed image serves them and not older BASE
 			// bytes; the volatile map coverage (the BASE writes' UNKNOWN) is
 			// kept as it is.
+			installProgress := newRecoveryReporter(ctx, RecoveryInstall)
 			for _, r := range scan.Records {
 				if r.Entry.LSN > o.R {
 					break
 				}
 				s.replayRecordV3(r, d.WALSize, d.BlockSize)
+				installProgress.advance(1)
 			}
+			installProgress.finish()
 		}
 		v.appended.Store(max(v.appended.Load(), o.R))
 		s.nextLSN = max(s.nextLSN, o.R+1)
@@ -574,13 +586,14 @@ func (s *WALStore) recoverV3(ctx context.Context) (uint64, error) {
 			return 0, err
 		}
 	}
+	// Cancellation is accepted only before replacing the live maps. Once
+	// replay begins, finish the existing fence/publication/admission sequence;
+	// returning halfway would expose a partial dirty map to direct callers.
+	s.dm.clear()
 	// Replay the records <= R into the dirty map (last writer wins); the
 	// rest are dropped and fenced below.
 	progress := newRecoveryReporter(ctx, RecoveryReplay)
 	for _, r := range scan.Records {
-		if err := ctx.Err(); err != nil {
-			return 0, err
-		}
 		e := r.Entry
 		if e.LSN > o.R {
 			break
@@ -632,7 +645,7 @@ func (s *WALStore) recoverV3(ctx context.Context) (uint64, error) {
 	}
 	restore := scan
 	restore.End = o.E
-	if err := v.w.restoreScanV3(restore); err != nil {
+	if err := v.w.restoreScanV3Progress(restore, newRecoveryReporter(ctx, RecoveryReclaim)); err != nil {
 		s.dm.clear()
 		return 0, err
 	}

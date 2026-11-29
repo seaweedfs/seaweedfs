@@ -83,6 +83,10 @@ func sameMapTupleV3(d descriptorV3, c *chunkMapCandidateV3) bool {
 // snapshot before installing the open proof domain. A fallback remains a root
 // even when none of its pages belong to the selected generation.
 func (p *descriptorPublisherV3) bindMapV3(c *chunkMapCandidateV3, d *mapProofEpochV3) error {
+	return p.bindMapV3Progress(c, d, nil)
+}
+
+func (p *descriptorPublisherV3) bindMapV3Progress(c *chunkMapCandidateV3, d *mapProofEpochV3, progress *recoveryReporter) error {
 	if c == nil || c.owner == nil || d == nil {
 		return mapCoverageRefusal("map_binding_missing")
 	}
@@ -92,14 +96,14 @@ func (p *descriptorPublisherV3) bindMapV3(c *chunkMapCandidateV3, d *mapProofEpo
 	if !sameMapTupleV3(current, c) {
 		return mapCoverageRefusal("map_tuple_changed")
 	}
-	if _, _, e := readChunkLSNMapV3(c.owner.fd, current, c.owner.chunkBlocks); e != nil {
+	if _, _, e := readChunkLSNMapV3Progress(c.owner.fd, current, c.owner.chunkBlocks, progress); e != nil {
 		return e
 	}
 	if otherValid {
 		if other.UUID != current.UUID || other.MapLineage != current.MapLineage || !sameGeometryV3(other, current) {
 			return ErrMapInvalid
 		}
-		if _, _, e := readChunkLSNMapV3(c.owner.fd, other, c.owner.chunkBlocks); e != nil {
+		if _, _, e := readChunkLSNMapV3Progress(c.owner.fd, other, c.owner.chunkBlocks, progress); e != nil {
 			return e
 		}
 	}

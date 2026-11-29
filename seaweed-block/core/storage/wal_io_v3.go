@@ -215,6 +215,10 @@ func (w *walWriterV3) advanceHeadV3(p uint64) error {
 // the owner must complete the durable drop fence and descriptor publication
 // before another append. No ring/nonce reset or floor waiver occurs here.
 func (w *walWriterV3) restoreScanV3(r walScanResultV3) error {
+	return w.restoreScanV3Progress(r, nil)
+}
+
+func (w *walWriterV3) restoreScanV3Progress(r walScanResultV3, progress *recoveryReporter) error {
 	d, floor, ok := w.pub.walSnapshotV3()
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -231,7 +235,7 @@ func (w *walWriterV3) restoreScanV3(r walScanResultV3) error {
 	// The owner fences any dropped suffix first. Its raw HighestLSN must not
 	// pin the allocator after that suffix has been discarded.
 	w.highestLSN = r.Frontier
-	w.indexReclaimScanLockedV3(r)
+	w.indexReclaimScanLockedV3Progress(r, progress)
 	return nil
 }
 
@@ -239,16 +243,25 @@ func (w *walWriterV3) restoreScanV3(r walScanResultV3) error {
 // NOT restore or rewind the writer position/LSN, including on an
 // installing reopen whose suffix cannot be admitted until resume.
 func (w *walWriterV3) rememberReclaimScanV3(r walScanResultV3) error {
+	return w.rememberReclaimScanV3Progress(r, nil)
+}
+
+func (w *walWriterV3) rememberReclaimScanV3Progress(r walScanResultV3, progress *recoveryReporter) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if r.Nonce != w.nonce {
 		return errWALBindingV3
 	}
-	w.indexReclaimScanLockedV3(r)
+	w.indexReclaimScanLockedV3Progress(r, progress)
 	return nil
 }
 
 func (w *walWriterV3) indexReclaimScanLockedV3(r walScanResultV3) {
+	w.indexReclaimScanLockedV3Progress(r, nil)
+}
+
+func (w *walWriterV3) indexReclaimScanLockedV3Progress(r walScanResultV3, progress *recoveryReporter) {
+	defer progress.finish()
 	w.reclaim = w.reclaim[:0]
 	for _, rec := range r.Records {
 		if rec.End > r.End {
@@ -264,6 +277,7 @@ func (w *walWriterV3) indexReclaimScanLockedV3(r walScanResultV3) {
 		if rec.Entry.Type == walEntryWrite || rec.Entry.Type == walEntryWriteBatch {
 			w.reclaim = append(w.reclaim, walReclaimPointV3{last, rec.End})
 		}
+		progress.advance(1)
 	}
 }
 
@@ -405,6 +419,8 @@ func scanWALV3AcceptedProgress(ctx context.Context, fd *os.File, d descriptorV3,
 	// LSN interval union, not an expansion proportional to an untrusted LSN gap
 	// or batch count. Record geometry and endpoints have already been validated.
 	type interval struct{ first, last uint64 }
+	progress.finish()
+	spansProgress := newRecoveryReporter(ctx, RecoveryScanSpans)
 	spans := make([]interval, 0, len(r.Records))
 	for _, record := range r.Records {
 		e := record.Entry
@@ -413,13 +429,32 @@ func scanWALV3AcceptedProgress(ctx context.Context, fd *os.File, d descriptorV3,
 			last += e.BatchCount - 1
 		}
 		spans = append(spans, interval{e.LSN, last})
+		spansProgress.advance(1)
 	}
-	sort.Slice(spans, func(i, j int) bool { return spans[i].first < spans[j].first })
+	spansProgress.finish()
+	sortProgress := newRecoveryReporter(ctx, RecoveryScanSort)
+	// Each comparison and the bounded swaps between comparisons are constant
+	// work. Check the clock every 256 completed comparisons, not once after
+	// the entire O(n log n) sort. The same input repeats the same frontier.
+	var comparisons uint64
+	sort.Slice(spans, func(i, j int) bool {
+		less := spans[i].first < spans[j].first
+		comparisons++
+		if comparisons%256 == 0 {
+			sortProgress.advance(256)
+		}
+		return less
+	})
+	sortProgress.advance(comparisons % 256)
+	sortProgress.finish()
+	frontierProgress := newRecoveryReporter(ctx, RecoveryScanFrontier)
 	for _, span := range spans {
 		if r.Frontier == counterMaxV3 || span.first > r.Frontier+1 {
 			break
 		}
 		r.Frontier = max(r.Frontier, span.last)
+		frontierProgress.advance(1)
 	}
+	frontierProgress.finish()
 	return r, nil
 }

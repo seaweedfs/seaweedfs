@@ -13,12 +13,20 @@ const (
 	RecoveryOpenMap RecoveryPhase = iota + 1
 	RecoveryOpenCopy
 	RecoveryScan
+	RecoveryScanSpans
+	RecoveryScanSort
+	RecoveryScanFrontier
+	RecoveryProject
+	RecoveryDecide
+	RecoveryInstall
 	RecoveryMap
 	RecoveryReplay
+	RecoveryReclaim
 	RecoveryAttach
 )
 
 type recoveryProgressKey struct{}
+type recoveryClockKey struct{}
 
 // WithRecoveryProgress carries a synchronous observer, not a deadline or an
 // admission grant. done is cumulative within phase, including across retries.
@@ -50,10 +58,18 @@ type recoveryReporter struct {
 }
 
 func newRecoveryReporter(ctx context.Context, phase RecoveryPhase) *recoveryReporter {
-	return &recoveryReporter{ctx: ctx, phase: phase, now: time.Now}
+	now := time.Now
+	// Package-local clock seam exercises the real loops without sleeping.
+	if clock, ok := ctx.Value(recoveryClockKey{}).(func(RecoveryPhase) time.Time); ok {
+		now = func() time.Time { return clock(phase) }
+	}
+	return &recoveryReporter{ctx: ctx, phase: phase, now: now}
 }
 
 func (r *recoveryReporter) advance(n uint64) {
+	if r == nil {
+		return
+	}
 	r.done += n
 	now := r.now()
 	if r.done-r.lastDone >= 256 || r.lastAt.IsZero() || now.Sub(r.lastAt) >= time.Second {
@@ -68,23 +84,32 @@ func (r *recoveryReporter) flushAt(now time.Time) {
 	}
 }
 
-func (r *recoveryReporter) finish() { r.flushAt(r.now()) }
+func (r *recoveryReporter) finish() {
+	if r != nil {
+		r.flushAt(r.now())
+	}
+}
 
 func copyRecoveryMap(ctx context.Context, dst, src []chunkLSNEntryV3) ([]chunkLSNEntryV3, error) {
 	return copyRecoveryMapPhase(ctx, RecoveryMap, dst, src)
 }
 
 func copyRecoveryMapPhase(ctx context.Context, phase RecoveryPhase, dst, src []chunkLSNEntryV3) ([]chunkLSNEntryV3, error) {
-	dst = dst[:0]
+	// A canceled copy must not change the live map, including its backing
+	// array. Publish this private candidate only after every entry was copied.
+	candidate := make([]chunkLSNEntryV3, 0, len(src))
 	progress := newRecoveryReporter(ctx, phase)
 	for start := 0; start < len(src); start += 256 {
 		if err := ctx.Err(); err != nil {
 			return dst, err
 		}
 		end := min(start+256, len(src))
-		dst = append(dst, src[start:end]...)
+		candidate = append(candidate, src[start:end]...)
 		progress.advance(uint64(end - start))
 	}
 	progress.finish()
-	return dst, nil
+	if err := ctx.Err(); err != nil {
+		return dst, err
+	}
+	return candidate, nil
 }
