@@ -72,3 +72,6 @@ TestCutoverWriteSnapshotKillRestartRestore
 TestBlockCSI_BinaryStartsAndServesIdentity # package=blockcsi
 TestG15a_BlockCSIControllerPublishUsesMasterFrontendFact # package=blockcsi
 TestG15c_BlockCSICreateVolumeWritesMasterLifecycleIntent # package=blockcsi
+
+# Typed delete stdout remains separate from HEAD diagnostics.
+TestDeleteNoRevokeKeepsTheTypedStdoutSeparate

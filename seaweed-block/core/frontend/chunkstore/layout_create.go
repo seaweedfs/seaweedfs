@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"time"
 
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/layout"
 )
@@ -21,7 +22,7 @@ func (s *LayoutStore) CreateHead(ctx context.Context, h layout.Head, cause layou
 	if h.State != layout.StateLive || h.Holder != "" {
 		return errors.New("chunkstore: only an unclaimed live HEAD is created")
 	}
-	return s.createHead(ctx, h)
+	return s.createHead(ctx, h, cause)
 }
 
 // CreateDeletedHead writes a deleted HEAD (a tombstone) exclusively;
@@ -33,10 +34,11 @@ func (s *LayoutStore) CreateDeletedHead(ctx context.Context, h layout.Head, caus
 	if h.State != layout.StateDeleted {
 		return errors.New("chunkstore: only a deleted HEAD is created as a tombstone")
 	}
-	return s.createHead(ctx, h)
+	return s.createHead(ctx, h, cause)
 }
 
-func (s *LayoutStore) createHead(ctx context.Context, h layout.Head) error {
+func (s *LayoutStore) createHead(ctx context.Context, h layout.Head, cause layout.HeadWriteCause) error {
+	started := time.Now()
 	if h.VolumeID != s.id {
 		return layout.ErrIdentity
 	}
@@ -47,6 +49,11 @@ func (s *LayoutStore) createHead(ctx context.Context, h layout.Head) error {
 	e := layoutEntry(layout.HeadName, raw)
 	e.Extended = map[string][]byte{layoutKind: []byte("head"), layoutGen: []byte(strconv.FormatUint(1, 10)), layoutVolume: []byte(s.id.String())}
 	err = s.f.CreateEntry(ctx, s.root, e, true)
+	if err == nil {
+		s.logHeadWrite(ctx, 0, h, cause, started)
+	} else {
+		s.logUnknownHeadWrite(ctx, 0, h, cause, started, err)
+	}
 	if errors.Is(err, ErrExists) {
 		return layout.ErrExists
 	}

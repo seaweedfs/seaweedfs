@@ -532,6 +532,9 @@ func runTransition(ctx context.Context, st HeadStore, cause HeadWriteCause, t fu
 	if err := next.check(); err != nil {
 		return Head{}, err
 	}
+	// Preserve the observed session for logging when the transition closes it.
+	// This metadata is never used to authorize or persist a transition.
+	ctx = context.WithValue(ctx, headWriteObservationKey{}, headWriteObservation{h.Gen, h.Activity.Session})
 	if err := st.UpdateHead(ctx, h.Gen, next, cause); err != nil {
 		return Head{}, err
 	}
