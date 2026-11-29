@@ -188,24 +188,20 @@ func (p *DurableProvider) chunkAuthorityWait(volumeID string, h *volHandle, gen 
 		log.Printf("durable: chunk authority wait for volume=%s ended after %s: %s", volumeID, time.Since(start), ended)
 	}()
 	retained := false // this generation already chose sealed replay or diagnostics
-	// expired: the wait gave up (deadline, or a permanent refusal). Without
-	// ChunkMasterWait the deadline is the fixed limit from now; with it the
-	// host's bound, which does not run while the master gives no reply.
+	// expired: the wait gave up (deadline, or a permanent refusal). The
+	// bound is checked between attempts, never around growing attach work.
 	expired := false
-	var waitCtx context.Context
-	var endWait context.CancelFunc
-	if p.cfg.ChunkMasterWait == nil {
-		waitCtx, endWait = context.WithTimeout(p.closeCtx, limit)
-	} else {
-		waitCtx, endWait = context.WithCancel(p.closeCtx)
-	}
+	// The assignment allowance is polled between attempts, just like the
+	// master's wait. It must not cancel an in-progress manifest read.
+	waitCtx, endWait := context.WithCancel(p.closeCtx)
 	defer endWait()
 	// gaveUp: a permanent refusal, or the host's one bound for this wait has
 	// passed (the window opens at the first reply after this wait started;
-	// none while the master gives no reply or refuses the node).
+	// none while the master gives no reply or refuses the node). Without a
+	// master wait, use the fixed assignment allowance from this wait's start.
 	gaveUp := func() bool {
 		if p.cfg.ChunkMasterWait == nil {
-			return false
+			return !time.Now().Before(start.Add(limit))
 		}
 		deadline, final := p.cfg.ChunkMasterWait(start)
 		return final || (!deadline.IsZero() && !time.Now().Before(deadline))
@@ -220,8 +216,8 @@ func (p *DurableProvider) chunkAuthorityWait(volumeID string, h *volHandle, gen 
 		if p.current(h, gen) && h.chunk == nil {
 			ended = fmt.Sprintf("assignment unavailable, not serving (projection lacks %s)", chunkAuthorityGap(p.view.Projection(), volumeID))
 			why := "master wait ended"
-			if !expired {
-				why = waitCtx.Err().Error() // the fixed limit: context deadline exceeded
+			if p.cfg.ChunkMasterWait == nil {
+				why = context.DeadlineExceeded.Error()
 			}
 			h.backend.SetOperational(false, "chunk assignment unavailable: "+why)
 			p.endChunkStartup(h, gen, nil)
@@ -259,6 +255,12 @@ func (p *DurableProvider) chunkAuthorityWait(volumeID string, h *volHandle, gen 
 				return
 			}
 			continue
+		}
+		// A first grant wins on the bound's tick. Later attempts must not
+		// start after expiry during the retry backoff or the next poll.
+		if attempts > 0 && gaveUp() {
+			expired, ended = true, "assignment allowance ended before attach retry"
+			return
 		}
 		if attempts++; attempts == 1 {
 			log.Printf("durable: chunk layer for volume=%s: master authority after %s (replica=%q epoch=%d endpoint=%d); first attach attempt",

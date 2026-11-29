@@ -115,8 +115,10 @@ type ProviderConfig struct {
 	OpenTimeout time.Duration
 
 	// ChunkAssignmentTimeout bounds deferred startup waiting for a healthy,
-	// nonzero master assignment and attach. Local recovery returns first so
-	// the host can apply its assignment. Zero defaults to 30s.
+	// nonzero master assignment. Attach attempts use per-fetch bounds and
+	// recovery progress, not this total allowance; failed attempts check it
+	// before retrying. Local recovery returns first so the host can apply
+	// its assignment. Zero defaults to 30s.
 	ChunkAssignmentTimeout time.Duration
 
 	// ChunkMasterWait, when set, replaces ChunkAssignmentTimeout's fixed
