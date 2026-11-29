@@ -16,6 +16,7 @@ import (
 	"github.com/seaweedfs/seaweed-block/core/frontend/nvme"
 	"github.com/seaweedfs/seaweed-block/core/frontend/ublk"
 	"github.com/seaweedfs/seaweed-block/core/replication"
+	"github.com/seaweedfs/seaweed-block/internal/buildinfo"
 )
 
 // StatusServer exposes this volume host's frontend.ProjectionView
@@ -188,6 +189,9 @@ const (
 // replica readiness from authority movement.
 type StatusProjection struct {
 	frontend.Projection
+	// Version is the build revision plus modified flag, matching master product_revision.
+	// Unknown provenance does not prove that two builds are equal.
+	Version string
 	// Memory is the process's memory use at the time of the request.
 	Memory ProcessMemoryStatus
 	// FrontendPrimaryReady: this replica is the healthy, non-superseded
@@ -616,6 +620,7 @@ func (s *StatusServer) authorityProjection() StatusProjection {
 		replicationRole = ReplicationRoleNotReady
 	}
 	out := StatusProjection{
+		Version:              buildinfo.Revision(),
 		Memory:               processMemoryStatus(),
 		Projection:           p,
 		FrontendPrimaryReady: p.Healthy && !superseded && !supportingReady,
