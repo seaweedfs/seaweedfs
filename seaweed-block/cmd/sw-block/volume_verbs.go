@@ -37,7 +37,9 @@ const volumeUsage = `usage: sudo sw-block volume start <volume> [flags]
 start: an existing volume (in the cluster spec) as the systemd unit
 sw-blockvolume@<volume>: writes /etc/sw-block/volumes/<volume>.env, resolves
 the volume's layout id (with --chunk-filer), starts the unit, waits until it
-serves, and prints the connect command.
+serves, and prints the connect command. A new volume, until volume start
+can create one: add it to blockmaster's cluster spec and restart blockmaster
+(the standalone page's "Required setup"), then volume start.
 
 stop: refuses while a guest is connected (unless --force), takes a cut,
 refuses when the cut failed or its outcome is unknown (unless --no-cut),
@@ -358,9 +360,15 @@ func volumeStop(ctx context.Context, env verbEnv, o stopOpts, stdout, stderr io.
 		return refuse("settings", fmt.Sprintf("%v (was %s started with sudo sw-block volume start?)", err, o.Volume))
 	}
 	status := e["SWB_STATUS_ADDR"]
-	if st, _ := env.Systemctl(ctx, "is-active", unit); st != "active" {
+	st, _ := env.Systemctl(ctx, "is-active", unit)
+	switch st {
+	case "inactive", "failed", "unknown", "":
 		fmt.Fprintf(stdout, "sw-block volume stop: %s is not running (%s): nothing to cut or stop\n", unit, st)
 		return 0
+	case "active":
+	default: // activating, deactivating, reloading: not serving now, but systemd may start it again
+		fmt.Fprintf(stdout, "sw-block volume stop: %s is %s, not serving: no guest read and no cut\n", unit, st)
+		return stopUnit(ctx, env, unit, o.Volume, "no cut taken ("+unit+" was "+st+"): "+recoveryPointAge(ctx, env, status, o.Volume)+"; writes after it are on this host only", stdout, stderr)
 	}
 	if err := env.step(stdout, "guests", "read the guests connected to "+o.Volume); err != nil {
 		return refuse("guests", err.Error())
@@ -396,20 +404,30 @@ func volumeStop(ctx context.Context, env verbEnv, o stopOpts, stdout, stderr io.
 		if err := env.step(stdout, "cut", "cut "+o.Volume+" (publish to the object store)"); err != nil {
 			return refuse("cut", err.Error())
 		}
+		// The time printed is taken before the request: the cut's barrier is
+		// no earlier, so "writes after it" never claims a write the cut missed.
+		cutAt := env.Now()
 		if err := volumeCut(ctx, env, status, o.Volume, o.Timeout); err != nil {
 			return refuse("cut", fmt.Sprintf("%v. Nothing was stopped; the local data is safe on this host. %s. "+
-				"Run the same command again, or pass --no-cut to stop without moving the recovery point.", err, recoveryPointAge(ctx, env, status, o.Volume)))
+				"A cut that timed out keeps what it uploaded: running the same command again continues from it. "+
+				"Or pass --no-cut to stop without moving the recovery point.", err, recoveryPointAge(ctx, env, status, o.Volume)))
 		}
-		final = fmt.Sprintf(stopRecoveryPoint, env.Now().UTC().Format(time.RFC3339))
+		final = fmt.Sprintf(stopRecoveryPoint, cutAt.UTC().Format(time.RFC3339))
 	}
+	return stopUnit(ctx, env, unit, o.Volume, final, stdout, stderr)
+}
+
+// stopUnit is stop's last step: systemctl stop, then the closing lines.
+func stopUnit(ctx context.Context, env verbEnv, unit, volume, final string, stdout, stderr io.Writer) int {
 	if err := env.step(stdout, "unit", "systemctl stop "+unit); err != nil {
-		return refuse("unit", err.Error())
+		fmt.Fprintf(stderr, "sw-block volume stop: unit: %v\n", err)
+		return ops.VolumeStatusExitInvalid
 	}
 	if out, err := env.Systemctl(ctx, "stop", unit); err != nil {
 		fmt.Fprintf(stderr, "sw-block volume stop: unit: %v: %s (see: journalctl -u %s; run the same command again)\n", err, out, unit)
 		return 1
 	}
-	fmt.Fprintf(stdout, "sw-block volume stop: %s stopped; sudo sw-block volume start %s (the same flags) starts it again\n", unit, o.Volume)
+	fmt.Fprintf(stdout, "sw-block volume stop: %s stopped; sudo sw-block volume start %s (the same flags) starts it again\n", unit, volume)
 	fmt.Fprintln(stdout, final)
 	return 0
 }

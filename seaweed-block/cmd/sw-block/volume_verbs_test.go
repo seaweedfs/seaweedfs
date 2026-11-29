@@ -195,6 +195,8 @@ func (h *fakeHost) systemctl(_ context.Context, args ...string) (string, error) 
 	switch args[0] {
 	case "is-active":
 		return h.unit, nil
+	case "set-state": // test only: put the unit in a state
+		h.unit = args[1]
 	case "enable":
 		if h.failStart {
 			h.unit = "failed"
@@ -572,5 +574,65 @@ func TestVolumePageSaysTheStopSentence(t *testing.T) {
 	}
 	if !strings.Contains(string(raw), strings.Replace(stopRecoveryPoint, "%s", "<time>", 1)) {
 		t.Fatal("docs/standalone-deployment.md does not carry the stop sentence")
+	}
+}
+
+// A unit systemd is restarting (activating) is not "nothing to stop": stop
+// runs systemctl stop without a guest read or a cut, and says no cut was
+// taken. Only inactive and failed are nothing to stop.
+func TestVolumeStopStopsAUnitThatIsActivating(t *testing.T) {
+	for _, st := range []string{"activating", "deactivating", "reloading"} {
+		h, env := startedHost(t, true)
+		_, _ = h.systemctl(context.Background(), "set-state", st)
+		code, out, errs := runStop(env, stopOpts{Volume: "vol-a", Timeout: time.Second})
+		if code != 0 || h.called("stop sw-blockvolume@vol-a.service") != 1 || h.cuts.Load() != 0 || !strings.Contains(out, "no cut taken") {
+			t.Fatalf("%s: %d %s %s (cuts %d, calls %v)", st, code, out, errs, h.cuts.Load(), h.calls)
+		}
+	}
+	for _, st := range []string{"inactive", "failed"} {
+		h, env := startedHost(t, true)
+		_, _ = h.systemctl(context.Background(), "set-state", st)
+		if code, out, _ := runStop(env, stopOpts{Volume: "vol-a", Timeout: time.Second}); code != 0 || h.called("stop ") != 0 || !strings.Contains(out, "nothing to cut or stop") {
+			t.Fatalf("%s: %d %s; want nothing to stop", st, code, out)
+		}
+	}
+}
+
+// The cut time printed is the one taken before the cut's request, never a
+// later reading: the barrier is no earlier than it.
+func TestVolumeStopPrintsTheTimeTakenBeforeTheCut(t *testing.T) {
+	h, env := startedHost(t, true)
+	var calls atomic.Int64
+	base := time.Date(2026, 11, 28, 23, 0, 0, 0, time.UTC)
+	env.Now = func() time.Time { return base.Add(time.Duration(calls.Add(1)) * time.Minute) }
+	cutsBefore := h.cuts.Load()
+	var seenAtCut atomic.Int64
+	env.Step = func(name string) error {
+		if name == "unit" {
+			seenAtCut.Store(calls.Load())
+		}
+		return nil
+	}
+	code, out, errs := runStop(env, stopOpts{Volume: "vol-a", Timeout: time.Second})
+	if code != 0 || h.cuts.Load() != cutsBefore+1 {
+		t.Fatalf("stop: %d %s", code, errs)
+	}
+	lines := strings.Split(strings.TrimSpace(out), "\n")
+	last := lines[len(lines)-1]
+	if want := base.Add(time.Minute).Format(time.RFC3339); !strings.Contains(last, "the cut at "+want) {
+		t.Fatalf("last line %q; want the time read before the cut (%s)", last, want)
+	}
+}
+
+// A timed-out cut's refusal says its progress is kept, and the help says
+// how to add a new volume until volume start can create one.
+func TestVolumeTextsForTimeoutsAndNewVolumes(t *testing.T) {
+	h, env := startedHost(t, true)
+	h.cutMode.Store("hang")
+	if _, _, errs := runStop(env, stopOpts{Volume: "vol-a", Timeout: 100 * time.Millisecond}); !strings.Contains(errs, "keeps what it uploaded") {
+		t.Fatalf("timed-out cut: %s", errs)
+	}
+	if !strings.Contains(volumeHelp(), "cluster spec and restart blockmaster") {
+		t.Fatal("the help does not say how to add a new volume")
 	}
 }
