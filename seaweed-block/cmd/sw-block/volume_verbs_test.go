@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -140,6 +141,8 @@ type fakeHost struct {
 	failStart bool
 	failStop  bool
 	healthy   atomic.Bool
+	notReady  atomic.Bool // Healthy, but the frontend does not admit I/O
+	queryErr  bool        // systemctl is-active cannot answer
 	guests    atomic.Int64
 	noGuests  atomic.Bool  // /status/guests answers 404
 	cutMode   atomic.Value // "ok", "fail", "hang"
@@ -153,7 +156,12 @@ func newFakeHost(t *testing.T) *fakeHost {
 	h.cutMode.Store("ok")
 	mux := http.NewServeMux()
 	mux.HandleFunc("/status", func(w http.ResponseWriter, r *http.Request) {
-		_ = json.NewEncoder(w).Encode(map[string]any{"Healthy": h.healthy.Load()})
+		ready := h.healthy.Load() && !h.notReady.Load()
+		reason := ""
+		if !ready {
+			reason = "durable_admission_refused"
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"VolumeID": "vol-a", "Healthy": h.healthy.Load(), "FrontendPrimaryReady": ready, "NotReadyReason": reason})
 	})
 	mux.HandleFunc("/status/guests", func(w http.ResponseWriter, r *http.Request) {
 		if h.noGuests.Load() {
@@ -172,6 +180,18 @@ func newFakeHost(t *testing.T) *fakeHost {
 		case "fail":
 			w.WriteHeader(http.StatusServiceUnavailable)
 			_ = json.NewEncoder(w).Encode(map[string]any{"code": "not_primary", "message": "not the primary"})
+		case "drop": // published, then the answer is lost
+			if hj, ok := w.(http.Hijacker); ok {
+				c, _, _ := hj.Hijack()
+				_ = c.Close()
+			}
+		case "malformed":
+			_, _ = io.WriteString(w, `{"volumeID": "vol-a", "cutL`)
+		case "foreign":
+			_ = json.NewEncoder(w).Encode(map[string]any{"volumeID": "vol-b", "cutLSN": 9})
+		case "unknown-code":
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": "outcome_unknown", "message": "the HEAD write's result is not known"})
 		case "hang": // past the command's timeout; bounded so the server can close
 			select {
 			case <-r.Context().Done():
@@ -194,7 +214,10 @@ func (h *fakeHost) systemctl(_ context.Context, args ...string) (string, error) 
 	h.calls = append(h.calls, strings.Join(args, " "))
 	switch args[0] {
 	case "is-active":
-		return h.unit, nil
+		if h.queryErr {
+			return "Failed to connect to bus", errors.New("exit status 1")
+		}
+		return h.unit, errors.New("exit status 3") // is-active exits non-zero unless active; the output decides
 	case "set-state": // test only: put the unit in a state
 		h.unit = args[1]
 	case "enable":
@@ -314,7 +337,7 @@ func TestVolumeStartRefusals(t *testing.T) {
 	if code, _, errs := runStart(env, other, startOpts{Wait: time.Second}); code == 0 || !strings.Contains(errs, "--replace") {
 		t.Fatalf("other settings: %d %s; want a refusal naming --replace", code, errs)
 	}
-	if code, _, errs := runStart(env, other, startOpts{Wait: time.Second, Replace: true}); code == 0 || !strings.Contains(errs, "is running") {
+	if code, _, errs := runStart(env, other, startOpts{Wait: time.Second, Replace: true}); code == 0 || !strings.Contains(errs, "is active") {
 		t.Fatalf("--replace while running: %d %s; want a refusal", code, errs)
 	}
 	before, _ := os.ReadFile(filepath.Join(env.EtcDir, "vol-a.env"))
@@ -402,7 +425,7 @@ func TestVolumeStopRefusalsLeaveTheUnitRunning(t *testing.T) {
 			h.cutMode.Store("fail")
 			h.lastCutNs.Store(time.Date(2026, 11, 28, 22, 50, 0, 0, time.UTC).UnixNano())
 		},
-			stopOpts{}, "the last cut was at 2026-11-28T22:50:00Z, 10m0s ago", 1},
+			stopOpts{}, "the last confirmed cut was at 2026-11-28T22:50:00Z, 10m0s ago", 1},
 		{"cut failed after a restart", func(h *fakeHost) { h.cutMode.Store("fail") }, stopOpts{}, "age unknown (since restart)", 1},
 		{"cut outcome unknown", func(h *fakeHost) { h.cutMode.Store("hang") }, stopOpts{Timeout: 100 * time.Millisecond}, "outcome is unknown", 1},
 	}
@@ -634,5 +657,119 @@ func TestVolumeTextsForTimeoutsAndNewVolumes(t *testing.T) {
 	}
 	if !strings.Contains(volumeHelp(), "cluster spec and restart blockmaster") {
 		t.Fatal("the help does not say how to add a new volume")
+	}
+}
+
+// start waits for the frontend to admit I/O, not authority Healthy alone:
+// Healthy with FrontendPrimaryReady false is not serving (the reason is
+// said), and the same start succeeds once it is ready.
+func TestVolumeStartWaitsForFrontendReadiness(t *testing.T) {
+	h := newFakeHost(t)
+	env := h.env(t)
+	h.notReady.Store(true)
+	code, _, errs := runStart(env, h.spec(false), startOpts{Wait: 100 * time.Millisecond})
+	if code == 0 || !strings.Contains(errs, "frontend not ready: durable_admission_refused") {
+		t.Fatalf("Healthy, not ready: %d %s; want a failure naming the reason", code, errs)
+	}
+	go func() { time.Sleep(50 * time.Millisecond); h.notReady.Store(false) }()
+	if code, out, errs := runStart(env, h.spec(false), startOpts{Wait: 5 * time.Second}); code != 0 || !strings.Contains(out, "serves") {
+		t.Fatalf("ready later: %d %s %s", code, out, errs)
+	}
+}
+
+// A state systemctl cannot report certifies nothing: stop refuses and does
+// nothing, and --replace is refused; a transitional unit is not stopped
+// for --replace either.
+func TestVolumeUnitStateErrorsAndTransitionsAreNotStopped(t *testing.T) {
+	h, env := startedHost(t, true)
+	h.mu.Lock()
+	h.queryErr = true
+	h.mu.Unlock()
+	if code, _, errs := runStop(env, stopOpts{Volume: "vol-a", Timeout: time.Second}); code != 2 || !strings.Contains(errs, "cannot tell whether") || h.called("stop ") != 0 || h.cuts.Load() != 0 {
+		t.Fatalf("stop with an unreadable unit state: %d %s", code, errs)
+	}
+	other := h.spec(true)
+	other.NVMeListen = "10.0.0.7:4421"
+	if code, _, errs := runStart(env, other, startOpts{Wait: time.Second, Replace: true}); code == 0 || !strings.Contains(errs, "cannot tell whether") {
+		t.Fatalf("--replace with an unreadable unit state: %d %s", code, errs)
+	}
+	h.mu.Lock()
+	h.queryErr = false
+	h.unit = "activating"
+	h.mu.Unlock()
+	if code, _, errs := runStart(env, other, startOpts{Wait: time.Second, Replace: true}); code == 0 || !strings.Contains(errs, "is activating") {
+		t.Fatalf("--replace while activating: %d %s", code, errs)
+	}
+}
+
+// Only a complete success answer for this volume is a cut. A published cut
+// whose answer is lost, a truncated answer, another volume's answer and
+// outcome_unknown are each an unknown outcome: stop refuses, says the cut
+// may have published, stops nothing; the same command then completes.
+func TestVolumeStopUnknownCutAnswersRefuse(t *testing.T) {
+	for _, mode := range []string{"drop", "malformed", "foreign", "unknown-code"} {
+		t.Run(mode, func(t *testing.T) {
+			h, env := startedHost(t, true)
+			h.cutMode.Store(mode)
+			code, _, errs := runStop(env, stopOpts{Volume: "vol-a", Timeout: time.Second})
+			if code != 2 || !strings.Contains(errs, "may have published") || h.called("stop ") != 0 {
+				t.Fatalf("%s: %d %s (calls %v)", mode, code, errs, h.calls)
+			}
+			if strings.Contains(errs, "did not move") {
+				t.Fatalf("%s: the refusal claims the recovery point did not move: %s", mode, errs)
+			}
+			h.cutMode.Store("ok")
+			if code, out, errs := runStop(env, stopOpts{Volume: "vol-a", Timeout: time.Second}); code != 0 || !strings.Contains(out, "recovery point in the object store") {
+				t.Fatalf("%s: re-run: %d %s", mode, code, errs)
+			}
+		})
+	}
+}
+
+// A guest that connects after the guest read does not stop the stop (the
+// read is an observation, not admission control); the closing line still
+// promises only the cut, writes after it being on this host.
+func TestVolumeStopGuestConnectingAfterTheRead(t *testing.T) {
+	h, env := startedHost(t, true)
+	env.Step = func(name string) error {
+		if name == "cut" {
+			h.guests.Store(1) // connects between the read and the cut
+		}
+		return nil
+	}
+	code, out, errs := runStop(env, stopOpts{Volume: "vol-a", Timeout: time.Second})
+	if code != 0 || !strings.Contains(out, "none connected (as counted") || !strings.Contains(out, "writes after it are on this host only") {
+		t.Fatalf("guest after the read: %d %s %s", code, out, errs)
+	}
+}
+
+// unitOnlyFlags are the flags the unit passes that mini does not: the
+// shipped settings file's defaults, which mini leaves to blockvolume's own.
+// They are listed, not compared: the two supervisors differ on exactly
+// these (the degraded probe interval is the one whose value differs from
+// blockvolume's default: 0 in the shipped file, 5s in blockvolume).
+var unitOnlyFlags = []string{"chunk-capture-interval", "chunk-collection", "chunk-replication", "chunk-snapshot-schedule",
+	"chunk-upload-concurrency", "degraded-probe-cooldown-base", "degraded-probe-cooldown-cap", "degraded-probe-interval",
+	"heartbeat-interval", "iscsi-dataout-timeout", "iscsi-lun", "iscsi-portal-addr", "nvme-max-h2c-data-length", "nvme-ns",
+	"recover-timeout", "recovery-mode", "replication-ack", "ublk-device", "ublk-queue-depth", "ublk-queues", "wal-retention-lsns"}
+
+// Every flag the unit passes is either one mini passes too (compared above)
+// or in unitOnlyFlags: a new unit flag must be classified here.
+func TestTheUnitOnlyFlagsAreListed(t *testing.T) {
+	v := testSpecs()["with-iscsi"]
+	mini := argFlags(v.args())
+	listed := map[string]bool{}
+	for _, f := range unitOnlyFlags {
+		listed[f] = true
+	}
+	for flag := range unitFlags(t, v.VolumeID, v.env()) {
+		if _, ok := mini[flag]; !ok && !listed[flag] {
+			t.Errorf("the unit passes --%s, which mini does not and unitOnlyFlags does not list", flag)
+		}
+	}
+	for f := range listed {
+		if _, ok := mini[f]; ok {
+			t.Errorf("--%s is listed as unit-only but mini passes it", f)
+		}
 	}
 }

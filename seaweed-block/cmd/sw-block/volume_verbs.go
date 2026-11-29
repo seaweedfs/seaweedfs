@@ -71,6 +71,22 @@ var volumeNameRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
 
 func volumeUnit(v string) string { return "sw-blockvolume@" + v + ".service" }
 
+// unitState is systemctl is-active's answer for unit. is-active exits
+// non-zero for every state but active, so its output decides: a known state
+// word is the answer; anything else (systemctl missing, a bus error) is an
+// error and certifies no state.
+func unitState(ctx context.Context, env verbEnv, unit string) (string, error) {
+	out, err := env.Systemctl(ctx, "is-active", unit)
+	switch out {
+	case "active", "inactive", "failed", "activating", "deactivating", "reloading", "refreshing", "maintenance":
+		return out, nil
+	}
+	return "", fmt.Errorf("systemctl is-active %s: %q (%v)", unit, out, err)
+}
+
+// unitStopped: only inactive and failed are a stopped unit.
+func unitStopped(state string) bool { return state == "inactive" || state == "failed" }
+
 func runVolume(args []string, stdout, stderr io.Writer) int {
 	if len(args) < 2 || (args[0] != "start" && args[0] != "stop") {
 		fmt.Fprintln(stderr, volumeHelp())
@@ -212,9 +228,13 @@ func volumeStart(ctx context.Context, env verbEnv, v volumeSpec, o startOpts, st
 	case err != nil && !errors.Is(err, os.ErrNotExist):
 		return fail("settings", err.Error(), "")
 	default:
-		if err == nil {
-			if st, _ := env.Systemctl(ctx, "is-active", unit); st == "active" {
-				return fail("settings", unit+" is running", "stop it first: sudo sw-block volume stop "+v.VolumeID)
+		if err == nil { // --replace: only over a stopped unit
+			st, serr := unitState(ctx, env, unit)
+			if serr != nil {
+				return fail("settings", "cannot tell whether "+unit+" is stopped: "+serr.Error(), "check systemctl, then run the same command again")
+			}
+			if !unitStopped(st) {
+				return fail("settings", unit+" is "+st, "stop it first: sudo sw-block volume stop "+v.VolumeID)
 			}
 		}
 		if err := writeFileAtomic(path, []byte(body), 0o640); err != nil {
@@ -232,14 +252,15 @@ func volumeStart(ctx context.Context, env verbEnv, v volumeSpec, o startOpts, st
 	}
 	deadline := time.Now().Add(o.Wait) // real time: env.Now dates only what the commands print
 	for {
-		if healthy(ctx, env, v.StatusAddr, v.VolumeID) {
+		ok, why := frontendReady(ctx, env, v.StatusAddr, v.VolumeID)
+		if ok {
 			break
 		}
-		if st, _ := env.Systemctl(ctx, "is-active", unit); st == "failed" || st == "inactive" {
+		if st, serr := unitState(ctx, env, unit); serr == nil && unitStopped(st) {
 			return fail("serve", unit+" is "+st, "see: journalctl -u "+unit)
 		}
 		if ctx.Err() != nil || !time.Now().Before(deadline) {
-			return fail("serve", fmt.Sprintf("not serving after %s", o.Wait), "the unit keeps running; see: journalctl -u "+unit+", and run the same command again to wait")
+			return fail("serve", fmt.Sprintf("not serving after %s: %s", o.Wait, why), "the unit keeps running; see: journalctl -u "+unit+", and run the same command again to wait")
 		}
 		select {
 		case <-ctx.Done():
@@ -298,9 +319,29 @@ func getJSON(ctx context.Context, env verbEnv, url string, into any) error {
 	return json.NewDecoder(resp.Body).Decode(into)
 }
 
-func healthy(ctx context.Context, env verbEnv, statusAddr, volume string) bool {
-	var st struct{ Healthy bool }
-	return getJSON(ctx, env, "http://"+statusAddr+"/status?volume="+volume, &st) == nil && st.Healthy
+// frontendReady: /status names this volume, Healthy, and FrontendPrimaryReady
+// (the frontend admits guest I/O); Healthy alone is not enough (a refused
+// durable admission, a missing workspace lease or an ACK-profile refusal
+// clears only readiness). why is the reason it is not ready yet.
+func frontendReady(ctx context.Context, env verbEnv, statusAddr, volume string) (bool, string) {
+	var st struct {
+		VolumeID             string
+		Healthy              bool
+		FrontendPrimaryReady bool
+		NotReadyReason       string
+	}
+	if err := getJSON(ctx, env, "http://"+statusAddr+"/status?volume="+volume, &st); err != nil {
+		return false, "status unreadable: " + err.Error()
+	}
+	switch {
+	case st.VolumeID != volume:
+		return false, fmt.Sprintf("status names volume %q", st.VolumeID)
+	case !st.Healthy:
+		return false, "not Healthy: " + st.NotReadyReason
+	case !st.FrontendPrimaryReady:
+		return false, "Healthy, frontend not ready: " + st.NotReadyReason
+	}
+	return true, ""
 }
 
 type stopOpts struct {
@@ -360,15 +401,19 @@ func volumeStop(ctx context.Context, env verbEnv, o stopOpts, stdout, stderr io.
 		return refuse("settings", fmt.Sprintf("%v (was %s started with sudo sw-block volume start?)", err, o.Volume))
 	}
 	status := e["SWB_STATUS_ADDR"]
-	st, _ := env.Systemctl(ctx, "is-active", unit)
-	switch st {
-	case "inactive", "failed", "unknown", "":
+	st, serr := unitState(ctx, env, unit)
+	switch {
+	case serr != nil:
+		return refuse("unit", "cannot tell whether "+unit+" runs: "+serr.Error()+"; nothing was done")
+	case unitStopped(st):
 		fmt.Fprintf(stdout, "sw-block volume stop: %s is not running (%s): nothing to cut or stop\n", unit, st)
 		return 0
+	}
+	switch st {
 	case "active":
 	default: // activating, deactivating, reloading: not serving now, but systemd may start it again
 		fmt.Fprintf(stdout, "sw-block volume stop: %s is %s, not serving: no guest read and no cut\n", unit, st)
-		return stopUnit(ctx, env, unit, o.Volume, "no cut taken ("+unit+" was "+st+"): "+recoveryPointAge(ctx, env, status, o.Volume)+"; writes after it are on this host only", stdout, stderr)
+		return stopUnit(ctx, env, unit, o.Volume, "no cut taken ("+unit+" was "+st+"): "+lastConfirmedCut(ctx, env, status, o.Volume)+"; writes after it are on this host only", stdout, stderr)
 	}
 	if err := env.step(stdout, "guests", "read the guests connected to "+o.Volume); err != nil {
 		return refuse("guests", err.Error())
@@ -399,7 +444,7 @@ func volumeStop(ctx context.Context, env verbEnv, o stopOpts, stdout, stderr io.
 		final = "walstore: no object store; all data is on this host only"
 	case o.NoCut:
 		fmt.Fprintln(stdout, "+ no cut (--no-cut)")
-		final = "no cut taken (--no-cut): " + recoveryPointAge(ctx, env, status, o.Volume) + "; writes after it are on this host only"
+		final = "no cut taken (--no-cut): " + lastConfirmedCut(ctx, env, status, o.Volume) + "; writes after it are on this host only"
 	default:
 		if err := env.step(stdout, "cut", "cut "+o.Volume+" (publish to the object store)"); err != nil {
 			return refuse("cut", err.Error())
@@ -407,11 +452,13 @@ func volumeStop(ctx context.Context, env verbEnv, o stopOpts, stdout, stderr io.
 		// The time printed is taken before the request: the cut's barrier is
 		// no earlier, so "writes after it" never claims a write the cut missed.
 		cutAt := env.Now()
-		if err := volumeCut(ctx, env, status, o.Volume, o.Timeout); err != nil {
-			return refuse("cut", fmt.Sprintf("%v. Nothing was stopped; the local data is safe on this host. %s. "+
+		res, err := volumeCut(ctx, env, status, o.Volume, o.Timeout)
+		if err != nil {
+			return refuse("cut", fmt.Sprintf("%v. Nothing was stopped; the local data is safe on this host; %s. "+
 				"A cut that timed out keeps what it uploaded: running the same command again continues from it. "+
-				"Or pass --no-cut to stop without moving the recovery point.", err, recoveryPointAge(ctx, env, status, o.Volume)))
+				"Or pass --no-cut to stop without a cut.", err, lastConfirmedCut(ctx, env, status, o.Volume)))
 		}
+		fmt.Fprintf(stdout, "  cut: LSN %d, head generation %d (the time below is the request's start; the cut covers every write before it)\n", res.CutLSN, res.HeadGen)
 		final = fmt.Sprintf(stopRecoveryPoint, cutAt.UTC().Format(time.RFC3339))
 	}
 	return stopUnit(ctx, env, unit, o.Volume, final, stdout, stderr)
@@ -432,48 +479,73 @@ func stopUnit(ctx context.Context, env verbEnv, unit, volume, final string, stdo
 	return 0
 }
 
-// volumeCut is POST /chunk/cut, one request bounded by timeout; a failure,
-// a refusal or an unknown outcome is an error.
-func volumeCut(ctx context.Context, env verbEnv, status, volume string, timeout time.Duration) error {
+// cutAnswer is the part of POST /chunk/cut's success body volume stop checks.
+type cutAnswer struct {
+	VolumeID string `json:"volumeID"`
+	CutLSN   uint64 `json:"cutLSN"`
+	HeadGen  uint64 `json:"headGen"`
+}
+
+// volumeCut is POST /chunk/cut, one request bounded by timeout. Only a
+// complete success answer for this volume is a cut; a refusal is an error,
+// and anything else (no answer, a timeout, an unreadable or foreign answer,
+// outcome_unknown) is an unknown outcome: the cut may have published.
+func volumeCut(ctx context.Context, env verbEnv, status, volume string, timeout time.Duration) (cutAnswer, error) {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	body, _ := json.Marshal(map[string]any{"volumeID": volume, "timeoutMs": timeout.Milliseconds()})
+	unknown := func(why string) (cutAnswer, error) {
+		return cutAnswer{}, fmt.Errorf("the cut's outcome is unknown (%s): it may have published", why)
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://"+status+"/chunk/cut", bytes.NewReader(body))
 	if err != nil {
-		return err
+		return cutAnswer{}, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	client := *env.HTTP
 	client.Timeout = timeout + 5*time.Second
 	resp, err := client.Do(req)
 	if err != nil {
-		return fmt.Errorf("the cut's outcome is unknown: %v", err)
+		return unknown(err.Error())
 	}
 	defer resp.Body.Close()
-	b, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+	b, err := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+	if err != nil {
+		return unknown("answer unreadable: " + err.Error())
+	}
 	if resp.StatusCode != http.StatusOK {
 		var eb struct{ Code, Message string }
-		_ = json.Unmarshal(b, &eb)
-		return fmt.Errorf("the cut failed: http %d %s %s", resp.StatusCode, eb.Code, eb.Message)
+		if json.Unmarshal(b, &eb) != nil || eb.Code == "" || eb.Code == "outcome_unknown" {
+			return unknown(fmt.Sprintf("http %d %s %s", resp.StatusCode, eb.Code, strings.TrimSpace(eb.Message)))
+		}
+		return cutAnswer{}, fmt.Errorf("the cut was refused: http %d %s %s", resp.StatusCode, eb.Code, eb.Message)
 	}
-	return nil
+	var a cutAnswer
+	if err := json.Unmarshal(b, &a); err != nil {
+		return unknown("answer not a cut: " + err.Error())
+	}
+	if a.VolumeID != volume {
+		return unknown(fmt.Sprintf("answer names volume %q", a.VolumeID))
+	}
+	return a, nil
 }
 
-// recoveryPointAge says how old the object store's recovery point is, from
-// the holder's last successful cut (in memory: unknown after a restart).
-func recoveryPointAge(ctx context.Context, env verbEnv, status, volume string) string {
+// lastConfirmedCut says when the holder last confirmed a cut (in its
+// memory: none after a restart). It is the last confirmed one, not proof
+// that a cut since did not land.
+func lastConfirmedCut(ctx context.Context, env verbEnv, status, volume string) string {
 	var d struct {
 		Volumes []struct {
 			Chunk *struct{ Stats struct{ LastCutNs int64 } }
 		}
 	}
 	if err := getJSON(ctx, env, "http://"+status+"/status/durable?volume="+volume, &d); err != nil || len(d.Volumes) == 0 || d.Volumes[0].Chunk == nil {
-		return "the remote recovery point did not move (its age could not be read)"
+		return "the last confirmed cut could not be read"
 	}
 	ns := d.Volumes[0].Chunk.Stats.LastCutNs
 	if ns == 0 {
-		return "the remote recovery point did not move (age unknown (since restart))"
+		return "no cut confirmed since the holder's restart (age unknown (since restart))"
 	}
 	at := time.Unix(0, ns).UTC()
-	return fmt.Sprintf("the remote recovery point did not move: the last cut was at %s, %s ago", at.Format(time.RFC3339), env.Now().Sub(at).Round(time.Second))
+	return fmt.Sprintf("the last confirmed cut was at %s, %s ago", at.Format(time.RFC3339), env.Now().Sub(at).Round(time.Second))
 }
