@@ -291,12 +291,16 @@ fn reqwest_tls(builder: reqwest::ClientBuilder, tls: &HttpsTls) -> Result<reqwes
 /// Server certificates are checked against `ca` (the system roots without
 /// one); with `insecure_skip_verify` they are not, but handshake signatures
 /// still are, with the provider's algorithms, and only its schemes are
-/// offered. HTTP/1.1 only, as the volume servers speak it.
+/// offered, and a malformed `ca` is still refused, as reqwest refuses it on
+/// every path. HTTP/1.1 only, as the volume servers speak it.
 fn fips_tls_config(tls: &HttpsTls, provider: Arc<CryptoProvider>) -> Result<rustls::ClientConfig> {
     let builder = rustls::ClientConfig::builder_with_provider(provider.clone())
         .with_safe_default_protocol_versions()
         .context("TLS versions")?;
     let builder = if tls.insecure_skip_verify {
+        if let Some(ca) = &tls.ca_pem {
+            ca_roots(ca)?;
+        }
         builder
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(UnverifiedServer { provider }))
@@ -712,6 +716,34 @@ mod tests {
             matches!(err, rustls::Error::InvalidCertificate(_)),
             "{err:?}"
         );
+    }
+
+    /// A PEM certificate block whose DER is not a certificate.
+    const MALFORMED_CA: &[u8] = b"-----BEGIN CERTIFICATE-----
+AAAA
+-----END CERTIFICATE-----
+";
+
+    #[test]
+    fn a_malformed_ca_is_refused_with_and_without_certificate_checks() {
+        for insecure_skip_verify in [false, true] {
+            let tls = HttpsTls {
+                ca_pem: Some(MALFORMED_CA.to_vec()),
+                insecure_skip_verify,
+                ..HttpsTls::default()
+            };
+            let err = fips_tls_config(&tls, fips_provider()).unwrap_err();
+            assert!(format!("{err:#}").contains("https.client.ca"), "{err:#}");
+            assert!(
+                HttpTransport::with_tls(&tls).is_err(),
+                "off mode, insecure_skip_verify = {insecure_skip_verify}"
+            );
+        }
+        let tls = HttpsTls {
+            ca_pem: Some(TEST_CA.to_vec()),
+            ..unverified()
+        };
+        assert!(fips_tls_config(&tls, fips_provider()).is_ok());
     }
 
     #[test]
