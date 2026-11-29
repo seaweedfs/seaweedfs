@@ -19,6 +19,7 @@ import (
 	control "github.com/seaweedfs/seaweed-block/core/rpc/control"
 	"github.com/seaweedfs/seaweed-block/core/rpc/link"
 	"github.com/seaweedfs/seaweed-block/internal/buildinfo"
+	"github.com/seaweedfs/seaweed-block/internal/logging"
 	"gopkg.in/yaml.v3"
 )
 
@@ -68,6 +69,22 @@ var (
 )
 
 func run(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("sw-block", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	level := fs.String("log-level", "info", "log verbosity: info or debug; timestamps are UTC with microseconds (before ops)")
+	version := fs.Bool("version", false, "print build provenance and exit")
+	if err := fs.Parse(args); err != nil {
+		return ops.VolumeStatusExitInvalid
+	}
+	if err := logging.Configure(*level); err != nil {
+		fmt.Fprintln(stderr, "sw-block:", err)
+		return ops.VolumeStatusExitInvalid
+	}
+	if *version {
+		fmt.Fprintln(stdout, buildinfo.Version("sw-block"))
+		return ops.VolumeStatusExitOK
+	}
+	args = fs.Args()
 	if len(args) == 0 {
 		usage(stderr)
 		return ops.VolumeStatusExitInvalid

@@ -75,3 +75,6 @@ TestG15c_BlockCSICreateVolumeWritesMasterLifecycleIntent # package=blockcsi
 
 # Typed delete stdout remains separate from HEAD diagnostics.
 TestDeleteNoRevokeKeepsTheTypedStdoutSeparate
+
+# Procedure ordering compares the UTC log instant including its fraction.
+TestProcedureLogTimesUseTheUTCInstant

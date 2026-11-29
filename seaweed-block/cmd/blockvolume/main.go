@@ -40,9 +40,11 @@ import (
 	"github.com/seaweedfs/seaweed-block/core/storeident"
 	"github.com/seaweedfs/seaweed-block/core/transport"
 	"github.com/seaweedfs/seaweed-block/internal/buildinfo"
+	"github.com/seaweedfs/seaweed-block/internal/logging"
 )
 
 type flags struct {
+	logLevel       string
 	cpuProfileDir  string
 	memoryLimitMiB int64
 	masterAddr     string
@@ -182,6 +184,7 @@ func printVisibleUsage(fs *flag.FlagSet) {
 func parseFlags(args []string) (flags, error) {
 	var f flags
 	fs := flag.NewFlagSet("blockvolume", flag.ContinueOnError)
+	fs.StringVar(&f.logLevel, "log-level", "info", "log verbosity: info or debug; timestamps are UTC with microseconds")
 	fs.Int64Var(&f.memoryLimitMiB, "memory-limit-mib", 4*storage.DefaultCutPayloadMemoryBudget/(1<<20), "process Go soft memory limit in MiB (0 preserves GOMEMLIMIT); explicit GOMEMLIMIT is preserved unless this flag is set")
 	fs.StringVar(&f.masterAddr, "master", "", "master gRPC address (required)")
 	fs.StringVar(&f.serverID, "server-id", "", "this server identity (required)")
@@ -274,6 +277,9 @@ func parseFlags(args []string) (flags, error) {
 	fs.SetOutput(os.Stderr)
 	fs.Usage = func() { printVisibleUsage(fs) }
 	if err := fs.Parse(args); err != nil {
+		return flags{}, err
+	}
+	if err := logging.ValidateLevel(f.logLevel); err != nil {
 		return flags{}, err
 	}
 	memoryFlagSet := false
@@ -572,6 +578,10 @@ func main() {
 	}
 	if f.memoryLimitMiB > 0 {
 		debug.SetMemoryLimit(f.memoryLimitMiB << 20)
+	}
+	if err := logging.Configure(f.logLevel); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(2)
 	}
 	os.Exit(run(f))
 }

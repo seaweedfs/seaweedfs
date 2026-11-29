@@ -6,6 +6,7 @@ is still outside the supported boundary.
 
 - [v1.0.0](v1.0.0.md)
 - [Planned cleaning convergence after v1.0.0](cleaning-convergence.md)
+- [Diagnostic log format](log-format.md)
 - [Holder identity and pre-release upgrades](holder-identity.md)
 - [One live process per volume per host](one-process-per-volume.md)
 - [Local disk headroom at volume create](local-disk-headroom.md)
