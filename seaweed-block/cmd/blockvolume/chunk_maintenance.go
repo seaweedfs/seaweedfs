@@ -22,7 +22,8 @@ var errNoLayoutHolder = errors.New("blockvolume: no layout holder identity for t
 // cleaning entry: a cut or a stop cancels it through the remote's state.
 // cleanerOf returns the remote Start established; its Begin refuses unless
 // HEAD is still that holder's at its epoch, so a process that lost the
-// volume removes nothing. Automatic cleaning stays default-off; retention runs either way.
+// volume removes nothing. Automatic cleaning is on by default (--chunk-maintenance-gc);
+// retention runs either way.
 // layoutCleaner is the holder's layout remote as the maintenance cleans
 // through it (chunkstore.LayoutRemote).
 type layoutCleaner interface {
