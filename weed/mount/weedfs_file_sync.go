@@ -580,9 +580,10 @@ const maxContentFlushMerges = 3
 // changed its size or wrote past it.
 // A different file at the path, inline content changed on both sides,
 // inline content next to chunks (reads stop at the inline bytes), a manifest
-// across the truncate (its members keep their sizes), or a local
-// whole-file rewrite (rewrote) over a peer's chunk change cannot be merged:
-// the rewrite carries the handle's stale view.
+// across the truncate (its members keep their sizes), a local truncate across
+// a chunk a peer wrote since base, or a local whole-file rewrite (rewrote)
+// over a peer's chunk change cannot be merged: the truncate and the rewrite
+// carry the handle's stale view.
 func mergeContentEntry(stored, base, local, sent *filer_pb.Entry, truncatedTo int64, rewrote bool) (*filer_pb.Entry, bool) {
 	if !sameContentFile(stored, base) {
 		return nil, false
@@ -597,8 +598,10 @@ func mergeContentEntry(stored, base, local, sent *filer_pb.Entry, truncatedTo in
 	}
 
 	inBase := make(map[string]bool, len(base.Chunks))
+	baseFiles := make(map[string]bool, len(base.Chunks))
 	for _, c := range base.Chunks {
 		inBase[contentChunkKey(c)] = true
+		baseFiles[contentFileIdKey(c)] = true
 	}
 	inLocal := make(map[string]bool, len(local.Chunks))
 	for _, c := range local.Chunks {
@@ -613,6 +616,9 @@ func mergeContentEntry(stored, base, local, sent *filer_pb.Entry, truncatedTo in
 	for _, c := range stored.Chunks {
 		key := contentChunkKey(c)
 		peerChanged = peerChanged || !inBase[key]
+		if truncatedTo >= 0 && c.Offset+int64(c.Size) > truncatedTo && !baseFiles[contentFileIdKey(c)] {
+			return nil, false
+		}
 		if inBase[key] && !inLocal[key] || truncatedTo >= 0 && c.Offset >= truncatedTo {
 			continue
 		}
