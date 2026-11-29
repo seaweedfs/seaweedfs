@@ -22,7 +22,7 @@ recursive_delete = false
 # Avoid a name a bucket maps to: deleting that bucket drops the collection.
 # Keep the target stable: log chunks written under an older value are not
 # moved, and old log entries keep referencing that collection's volumes.
-#metaLog.collection = "_filer-meta"
+#metaLog.collection = "_meta"
 #metaLog.replication = ""
 # volumes added each time the metadata log collection needs to grow.
 # Keep this many free volume slots for it beside the master's volume_growth

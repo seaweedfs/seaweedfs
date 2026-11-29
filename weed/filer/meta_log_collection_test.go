@@ -152,7 +152,7 @@ func TestMetaLogDefaultsToOwnCollection(t *testing.T) {
 		f.LocalMetaLogBuffer.ShutdownLogBuffer()
 		f.LocalMetaLogBuffer.WaitForShutdown()
 	}()
-	if f.metaLogTargetCollection != "_filer-meta" || f.metaLogVolumeGrowthCount != 2 {
+	if f.metaLogTargetCollection != "_meta" || f.metaLogVolumeGrowthCount != 2 {
 		t.Fatalf("defaults: collection %q growth %d", f.metaLogTargetCollection, f.metaLogVolumeGrowthCount)
 	}
 	if s3bucket.VerifyS3BucketName(defaultMetaLogCollection) == nil {

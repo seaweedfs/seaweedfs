@@ -56,7 +56,7 @@ type DialOptions struct {
 
 // No bucket maps to this collection: bucket names cannot contain "_", and a
 // filer group's buckets map to "<group>_<bucket>", with a "_" after the group.
-const defaultMetaLogCollection = "_filer-meta"
+const defaultMetaLogCollection = "_meta"
 
 type Filer struct {
 	UniqueFilerId       int32
