@@ -167,3 +167,50 @@ func TestDefaultGrantedAttachFailureEndsAtAssignmentAllowance(t *testing.T) {
 		t.Fatal("expired attach did not stay non-serving with the deadline outcome")
 	}
 }
+
+// Expiry during the backoff must prevent another attempt, in both modes.
+// A first grant still takes precedence over the assignment bound.
+func TestAttachRetryDoesNotStartAfterAllowanceExpiresInBackoff(t *testing.T) {
+	for _, masterWait := range []bool{false, true} {
+		name := "default"
+		if masterWait {
+			name = "master wait"
+		}
+		t.Run(name, func(t *testing.T) {
+			v := &arrivingAssignment{seen: make(chan struct{}), assigned: make(chan struct{})}
+			cfg := durable.ProviderConfig{Impl: durable.ImplWALStoreChunk, StorageRoot: t.TempDir(), NumBlocks: 64, BlockSize: 4096, ChunkBlocks: 4, ChunkAssignmentTimeout: 200 * time.Millisecond}
+			var attempts atomic.Int64
+			if masterWait {
+				cfg.ChunkMasterWait = func(start time.Time) (time.Time, bool) { return start.Add(200 * time.Millisecond), false }
+			}
+			testutil.NewLayoutFixture(t, "v1", 64, 4).Configure(&cfg)
+			cfg.ChunkLayoutHeadFor = func(string) (layout.StartStore, error) { attempts.Add(1); return nil, errHeadRead }
+			p, err := durable.NewDurableProvider(cfg, v)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer p.Close()
+			if _, err := p.EnsureStorage("v1"); err != nil {
+				t.Fatal(err)
+			}
+			v.active.Store(true)
+			if _, err := p.RecoverVolume(context.Background(), "v1"); err != nil {
+				t.Fatal(err)
+			}
+			close(v.assigned)
+			deadline := time.Now().Add(3 * time.Second)
+			for {
+				if _, failed := p.ChunkStartupOutcome("v1"); failed {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatal("startup did not expire")
+				}
+				time.Sleep(time.Millisecond)
+			}
+			if got := attempts.Load(); got != 1 {
+				t.Fatalf("started %d attempts; expiry during backoff must prevent a second attempt", got)
+			}
+		})
+	}
+}

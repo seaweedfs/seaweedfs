@@ -565,7 +565,7 @@ func TestVolumeBackupRefusals(t *testing.T) {
 	sh.snaps["taken"] = "someone-else"
 	sh.snaps["plain"] = ""
 	for _, name := range []string{"plain"} {
-		if code, _, errs := runBackup(env, "vol-a", "--name", name); code != 2 || !strings.Contains(errs, "snapshot_name_taken") {
+		if code, _, errs := runBackup(env, "vol-a", "--name", name); code != 2 || !strings.Contains(errs, "snapshot_name_taken") || !strings.Contains(errs, "choose a new snapshot name") || strings.Contains(errs, "run the same command") {
 			t.Fatalf("name %s without our label: %d %s", name, code, errs)
 		}
 	}
