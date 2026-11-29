@@ -52,8 +52,10 @@ func WithChunkCASAccounting(ctx context.Context) (context.Context, func() uint64
 // casChunkHead bounds a HEAD CAS by chunkHeadOperationTimeout: around the
 // HEAD step only for a remote that bounds that step itself (its preparation
 // runs under ctx, the caller's budget), around the whole call otherwise.
-// Either way no write of this CAS lands later than the bound after it was
-// issued, which the HEAD cooling window relies on.
+// The whole-call bound is the default for a remote with no preparation
+// before its step (the in-memory remote), not a second design for a remote
+// that prepares. Either way no write of this CAS lands later than the bound
+// after it was issued, which the HEAD cooling window relies on.
 func casChunkHead(ctx context.Context, remote chunkRemote, expected chunkHeadVersion, next chunkHead) (uint64, error) {
 	if counter, _ := ctx.Value(chunkCASCountKey{}).(*atomic.Uint64); counter != nil {
 		counter.Add(1)

@@ -316,6 +316,11 @@ func commitChecked(ctx context.Context, h Head, os ObjectStore, vol string, me H
 		return Head{}, false, fmt.Errorf("%w: index %d names %s's chunk", ErrForeignRefAdded, i, req.Next[i].Owner)
 	}
 	if lookups {
+		// A commit that was not checked first looks up every new chunk here,
+		// inside the HEAD step's fixed limit: work that grows with the
+		// volume. Every production commit is checked first (fixed-limits
+		// table, the unchecked-commit row, and its caller guard); a new
+		// caller must check first too.
 		if err := allOwnedBySession(ctx, os, plan.rels, req.Session); err != nil {
 			return Head{}, false, err
 		}

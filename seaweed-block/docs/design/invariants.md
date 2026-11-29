@@ -1151,6 +1151,7 @@ How a fix or a feature is calibrated against this model:
 4. **Every bug becomes a test and a row.** A bug found by a unit test, a review, a soak or chaos run, or a TLA+ counterexample becomes a regression test that fails before the fix and passes after it, and a new or updated Part B row naming that test.
 5. **Rows are stable.** IDs are never reused or renumbered. A retired row stays with status `ARCHIVED` and a reason. A narrowed statement says what was dropped in a note.
 6. **STUB rows block claims.** A release note or a design document must not claim a property backed only by a `STUB` row. Turning a `STUB` into `ACTIVE` is the test plus the status change.
+7. **A fixed limit surrounds bounded work only.** A time limit with a fixed value may surround only work whose amount does not grow with the volume's size (its chunk count, its log, its snapshot count). Work that grows is placed outside the limit and judged by progress: an attempt that ends without finishing keeps what it finished, and the next attempt does only the rest. A pull request that adds a limit, or adds work inside one, adds or updates its row in C.L and names the row's test.
 
 ### C.W Wait sites (SYSTEM-MATH Part C)
 
@@ -1170,6 +1171,24 @@ One row per wait in the data and control paths. Guest-visible rows on one path m
 | `core/frontend/chunkstore/layout/commit.go` `allOwnedBySession`, join (`wg.Wait`) | every admitted lookup to return | the slowest admitted lookup, bounded by the commit's context | `allOwnedBySession` (it admitted them; it returns only after the join, so none outlives the call) | none of its own, as the admission row | the caller's `LayoutRemote.mu`, as the admission row | indirect: within the cut or snapshot deadline (5 min) |
 
 Format v3 row 4 runs in production recovery (`WALStore.recoverV3`). Its typed scan result preserves trusted records, absolute end, highest LSN, contiguous frontier, trusted DurableLSN and stop cause separately. The W/BASE/fence owner (`WALStore.recoverV3`) must check R < W*, fence and publish bounds before readiness or append admission; neither codec nor scan success is readiness. The installed scan begins at max(BaseCursor, retainedTail). No ACTIVE v2 machine/guard is replaced by this step.
+
+### C.L Fixed limits
+
+One row per fixed time limit on a volume's path that surrounds, or once surrounded, work that grows with the volume. A limit around work that does not grow (one object, one lease call, a shutdown) needs no row.
+
+| Site | Limit | Inside the limit | Grows with the volume | Outside it, judged by progress | Test at 262,144 chunks |
+|---|---|---|---|---|---|
+| `core/storage/chunk_head_belt.go` `casChunkHead`, applied by `LayoutRemote.commitStepLocked` | 2 s per attempt | one HEAD step: the HEAD read, the commit's decision from its plan, the conditional write | no | the commit's preparation (the previous manifest, the next root and segments, the plan) and its object lookups, under the cut's limit; a commit after a passed check reuses the preparation | `TestHolderCommitAtOneTiBKeepsItsPreparationOutOfTheHeadStep`, `TestCommitUpdateStepDoesNotRereadTheManifests` |
+| the same step, for a commit that was NOT checked first | 2 s per attempt | the step and the object lookups of every new chunk | **yes** | nothing: no production caller commits without the check; a new caller must check first | none: a known gap, stated here so it is not claimed. Kept true by `TestEveryHeadCommitWithNewChunksIsCheckedFirst`, which enumerates every HEAD commit of the chunk layer and refuses one that adds chunks without the object check before it |
+| `DurableProvider.chunkCutContext` (`ChunkCutTimeout`) | 5 min per attempt | staging the changed chunks, the check, the commit | yes | uploads finished by an attempt are kept; the next attempt uploads only the rest (same process) | `TestACutAttemptThatRunsOutOfTimeLeavesUploadsTheNextAttemptKeeps` |
+| the cleaning pass (`boundedPass`) | the configured pass limit | listing and removing by page | yes | the pass resumes at its cursor; a session after a restart starts at the root page | the cleaning cursor's tests |
+| `core/host/volume/chunk_control.go` `chunkContext` (a chunk control operation: a cut, a snapshot or a detach, each of which takes a cut; the chunk status read also runs under it and reads one HEAD) | 5 min, or the request's shorter limit | the operation, including the cut it takes | yes | the cut's uploads, as the cut's row: an attempt that runs out of time keeps what it uploaded | STUB: no test at the control operation's level yet |
+| `core/host/volume/recovery_watchdog.go` (`--recover-timeout`), over `cmd/blockvolume/durable_startup.go` `openAndRecoverDurable` and the chunk layer's attach | 30 s for local recovery and the attach together | replay of the local log (bounded by the log's size, not the volume's) and a copy of the per-chunk map; then the attach | **yes** (the map copy and the attach) | nothing yet | STUB: not measured at 1 TiB; no test. A start of a 1 TiB volume is not claimed to fit this limit |
+| `core/frontend/durable/provider_chunk.go` `chunkAttachTimeout` | 30 s per attempt, retried | one attach of the chunk layer | **yes** | nothing yet: a retried attempt starts again | STUB: not measured at 1 TiB; no test |
+
+Known limits of this table: what an attempt keeps is kept in the memory of one process. After a restart the cut uploads again what it cannot prove was uploaded; names are by content, so this costs time and no correctness.
+
+The two STUB rows of the start path are measured by the 1 TiB row's kill-and-restart step (recovery, attach and their sum). If the sum does not leave a wide margin under the limit, the limit is changed to progress (a retry keeps the finished recovery) before 1 TiB is claimed.
 
 ### v3 offline reader (row12a)
 
