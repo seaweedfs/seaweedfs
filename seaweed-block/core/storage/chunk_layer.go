@@ -1891,7 +1891,9 @@ func (l *chunkLayerImpl) persistPresenceEach(each func(uint64)) error {
 		hook()
 	}
 	if fd := l.s.fd; fd != nil {
-		if err := fd.Sync(); err != nil {
+		// The store's fsync rule: refused once a fault is latched, and a
+		// failure latches it, so a failed fsync stays failed.
+		if err := l.s.syncFile(nil, fd.Sync); err != nil {
 			return fmt.Errorf("storage: chunk presence: fsync volume: %w", err)
 		}
 	}
