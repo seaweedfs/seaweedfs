@@ -352,7 +352,8 @@ type volHandle struct {
 	cutWait *cutWaitSlot
 	// maintKick asks the running maintenance loop for one pass now (one
 	// buffered token: kicks coalesce); nil when the loop is off.
-	maintKick chan struct{}
+	maintKick   chan struct{}
+	maintenance *maintenanceSlot
 }
 
 // VolumeStatus is a read-only diagnostic snapshot of one durable volume
@@ -393,7 +394,7 @@ type VolumeStatus struct {
 // AwaitingAuthority: recovered, the layer waits for master authority to
 // attach. Stats is zero until the layer is attached.
 type ChunkStatus struct {
-	CurrentCut        *storage.CurrentCutStatus `json:",omitempty"` // active cut phase; absent when idle
+	Maintenance       *MaintenanceStatus        `json:",omitempty"` // the holder maintenance loop; absent when disabled
 	Attached          bool                      // the chunk layer is attached to the remote
 	AwaitingAuthority bool                      // recovered; the layer waits for master authority to attach
 	Fenced            bool                      // a newer holder fenced this layer: it publishes nothing
@@ -402,6 +403,7 @@ type ChunkStatus struct {
 	HostBudget        any                       `json:",omitempty"` // the host background-cut budget state, with --host-limit-dir
 	ScheduledSnapshot *ScheduledSnapshotStatus  `json:",omitempty"` // the scheduled-snapshot state; absent when the schedule is off or its loop has not started
 	CutSchedule       *CutScheduleStatus        `json:",omitempty"` // the automatic-cut timer's state; absent when the timer is off or its loop has not started
+	CurrentCut        *storage.CurrentCutStatus `json:",omitempty"` // active cut phase; absent when idle
 }
 
 // CutScheduleStatus is the automatic-cut timer's view of host slot waits.
@@ -772,11 +774,12 @@ func durableIdentityConflict(got, want frontend.Identity) error {
 // durable lineage latching without scraping logs.
 func (p *DurableProvider) DurableStatuses() []VolumeStatus {
 	type chunkView struct {
-		head      layout.HeadStore
-		layer     storage.ChunkLayer
-		awaiting  bool
-		snapshots *snapshotSlot
-		cutWait   *cutWaitSlot
+		head        layout.HeadStore
+		layer       storage.ChunkLayer
+		awaiting    bool
+		snapshots   *snapshotSlot
+		cutWait     *cutWaitSlot
+		maintenance *maintenanceSlot
 	}
 	p.mu.Lock()
 	handles := make(map[string]*volHandle, len(p.volumes))
@@ -784,7 +787,11 @@ func (p *DurableProvider) DurableStatuses() []VolumeStatus {
 	for volumeID, h := range p.volumes {
 		handles[volumeID] = h
 		if p.cfg.Impl == ImplWALStoreChunk {
-			chunks[volumeID] = chunkView{head: h.layoutHead, layer: h.chunk, awaiting: h.waitGen != 0, snapshots: h.snapshots, cutWait: h.cutWait}
+			cv := chunkView{head: h.layoutHead, layer: h.chunk, awaiting: h.waitGen != 0, snapshots: h.snapshots, cutWait: h.cutWait}
+			if h.chunkStop != nil {
+				cv.maintenance = h.maintenance
+			}
+			chunks[volumeID] = cv
 		}
 	}
 	p.mu.Unlock()
@@ -813,6 +820,10 @@ func (p *DurableProvider) DurableStatuses() []VolumeStatus {
 			if cv.cutWait != nil {
 				cw := cv.cutWait.status(cs.Stats.CutSeq)
 				cs.CutSchedule = &cw
+			}
+			if cv.maintenance != nil {
+				m := cv.maintenance.status()
+				cs.Maintenance = &m
 			}
 			st.Chunk = cs
 		}

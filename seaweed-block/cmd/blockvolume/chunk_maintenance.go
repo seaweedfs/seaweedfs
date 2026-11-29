@@ -9,6 +9,7 @@ import (
 
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore"
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/layout"
+	"github.com/seaweedfs/seaweed-block/core/frontend/durable"
 )
 
 // errNoLayoutHolder: the process has no holder identity for the volume yet
@@ -47,6 +48,9 @@ func newChunkMaintenance(cat *chunkstore.BCatalog, ref chunkstore.VolumeRef, cle
 		var session string
 		err = remote.Clean(ctx, func(ctx context.Context, me layout.HolderID, s string) error {
 			session = s
+			// This generation is diagnostic only; it does not authorize removal.
+			head, _, _ := cat.ReadHead(ctx, ref)
+			defer func() { durable.ReportMaintenance(ctx, int64(res.ChunkPlanned), int64(res.ChunkRemoved), head.Gen) }()
 			var rerr error
 			res, rerr = cat.RemoveUnreachableAll(ctx, ref, me, s)
 			return rerr

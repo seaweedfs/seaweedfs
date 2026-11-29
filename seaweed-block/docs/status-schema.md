@@ -218,6 +218,16 @@ Durable store state of the served volume. Go type `volume.durableStatusBody`.
 | `Volumes[].Chunk.CurrentCut.phase` | string | current pipeline phase |
 | `Volumes[].Chunk.CurrentCut.started_at` | time (RFC 3339) | UTC start of the current phase visit |
 | `Volumes[].Chunk.CurrentCut.attempt` | uint64 | attachment-local attempt identity, including failed attempts |
+| `Volumes[].Chunk.Maintenance` | object | the holder maintenance loop; absent when disabled (omitted when empty) |
+| `Volumes[].Chunk.Maintenance.passesOk` | int64 | completed passes since this holder process started |
+| `Volumes[].Chunk.Maintenance.inProgress` | bool | a maintenance callback is running |
+| `Volumes[].Chunk.Maintenance.currentStartNs` | int64 | unix ns start of the running pass; zero when idle |
+| `Volumes[].Chunk.Maintenance.lastPass` | object | absent until a pass ends (omitted when empty) |
+| `Volumes[].Chunk.Maintenance.lastPass.atNs` | int64 | unix ns when the pass ended |
+| `Volumes[].Chunk.Maintenance.lastPass.planned` | int64 | chunk objects considered for removal |
+| `Volumes[].Chunk.Maintenance.lastPass.removed` | int64 | chunk objects removed |
+| `Volumes[].Chunk.Maintenance.lastPass.error` | string | one-line error; empty when completed |
+| `Volumes[].Chunk.Maintenance.lastPass.headGen` | uint64 | observed cleaning HEAD generation; diagnostic only |
 | `Volumes[].Chunk.Attached` | bool | the chunk layer is attached to the remote |
 | `Volumes[].Chunk.AwaitingAuthority` | bool | recovered; the layer waits for master authority to attach |
 | `Volumes[].Chunk.Fenced` | bool | a newer holder fenced this layer: it publishes nothing |
