@@ -129,7 +129,7 @@ type LifecycleStores struct {
 	Volumes           *lifecycle.FileStore
 	Nodes             *lifecycle.NodeInventoryStore
 	Placements        *lifecycle.PlacementIntentStore
-	WorkspaceBindings *lifecycle.WorkspaceBindingStore
+	WorkspaceBindings workspaceBindingStore
 	// Deletions holds the chunk-volume deletion reservations.
 	Deletions *lifecycle.DeletionReservationStore
 }
