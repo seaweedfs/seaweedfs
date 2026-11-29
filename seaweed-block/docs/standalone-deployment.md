@@ -856,7 +856,16 @@ directories using each reference's full owner id.
 Verify is read-only: exit 0 means complete with no findings, 3 means complete
 with findings, 1 means incomplete, and 2 means invalid arguments. `--depth data`
 checks chunk hashes and requires an explicit timeout. `--orphans` only reports;
-it never deletes anything. Master connections use the same TLS environment as
+it never deletes anything. `--snapshot`, `--all-snapshots`, `--concurrency` and
+`--bytes-per-sec` are unsupported and refuse even when explicitly set to their
+default values; all named snapshots are checked sequentially without pacing.
+
+`MISSING` and `ORPHAN` findings require matching nonzero generations on the
+HEAD read before the walk and the confirmation read after it. Live dependent
+HEADs used for orphan reachability are confirmed too. A changed, absent,
+unreadable or generation-less HEAD makes the pass incomplete (exit 1), with
+those findings suppressed; retry against a stable volume. This is an observation
+window, not a lock against later writes. Master connections use the same TLS environment as
 the other `sw-block ops` commands.
 
 
