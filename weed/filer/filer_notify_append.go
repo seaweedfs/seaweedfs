@@ -130,23 +130,27 @@ var (
 // assignMetaLogPiece gives the meta log collection a bounded share of the
 // assign budget, since a collection that cannot grow can keep answering with
 // retryable errors. After it fails, pieces go straight to the fallback for a
-// while instead of waiting on it again at every flush.
+// while instead of waiting on it again at every flush, until the fallback
+// fails too.
 func (f *Filer) assignMetaLogPiece(ctx context.Context, requests []*operation.VolumeAssignRequest) (*operation.AssignResult, error) {
-	if len(requests) > 1 && time.Now().UnixNano() < f.metaLogOwnAssignPausedUntil.Load() {
-		requests = requests[1:]
-	}
 	if len(requests) == 1 {
 		return operation.Assign(ctx, f.GetMaster, f.masterGrpcDialOption(), requests[0])
 	}
-	ownCtx, cancel := context.WithTimeout(ctx, metaLogOwnAssignBudget)
-	assignResult, err := operation.Assign(ownCtx, f.GetMaster, f.masterGrpcDialOption(), requests[0])
-	cancel()
-	if err == nil || ctx.Err() != nil {
-		return assignResult, err
+	if time.Now().UnixNano() >= f.metaLogOwnAssignPausedUntil.Load() {
+		ownCtx, cancel := context.WithTimeout(ctx, metaLogOwnAssignBudget)
+		assignResult, err := operation.Assign(ownCtx, f.GetMaster, f.masterGrpcDialOption(), requests[0])
+		cancel()
+		if err == nil || ctx.Err() != nil {
+			return assignResult, err
+		}
+		glog.V(1).Infof("assign metadata log piece in collection %q: %v; using %q for %v", requests[0].Collection, err, requests[1].Collection, metaLogOwnAssignPause)
+		f.metaLogOwnAssignPausedUntil.Store(time.Now().Add(metaLogOwnAssignPause).UnixNano())
 	}
-	glog.V(1).Infof("assign metadata log piece in collection %q: %v; using %q for %v", requests[0].Collection, err, requests[1].Collection, metaLogOwnAssignPause)
-	f.metaLogOwnAssignPausedUntil.Store(time.Now().Add(metaLogOwnAssignPause).UnixNano())
-	return operation.Assign(ctx, f.GetMaster, f.masterGrpcDialOption(), requests[1])
+	assignResult, err := operation.Assign(ctx, f.GetMaster, f.masterGrpcDialOption(), requests[1])
+	if err != nil {
+		f.metaLogOwnAssignPausedUntil.Store(0)
+	}
+	return assignResult, err
 }
 
 func (f *Filer) assignAndUpload(ctx context.Context, targetFile string, data []byte) (*operation.AssignResult, *operation.UploadResult, error) {

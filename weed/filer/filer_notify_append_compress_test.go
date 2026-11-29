@@ -231,6 +231,36 @@ func TestMetaLogPieceFallsBackWhileMetaCollectionKeepsGrowing(t *testing.T) {
 	assert.Equal(t, attempts, master.attempts.Load(), "the next piece skips the collection that just failed")
 }
 
+func TestMetaLogPieceRetriesMetaCollectionWhenFallbackFails(t *testing.T) {
+	volume := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusCreated)
+		_ = json.NewEncoder(w).Encode(operation.UploadResult{Size: 1})
+	}))
+	t.Cleanup(volume.Close)
+
+	master := &fullCollectionMaster{
+		assignMaster: assignMaster{
+			collectionDeleteMaster: collectionDeleteMaster{calls: make(chan collectionDeleteCall, 1)},
+			volumeUrl:              strings.TrimPrefix(volume.URL, "http://"),
+			requests:               make(chan *master_pb.AssignRequest, 2),
+		},
+		full: "mydata",
+	}
+	f, _ := newFilerWithMaster(t, master)
+	f.GrpcDialOption = grpc.WithTransportCredentials(insecure.NewCredentials())
+	f.metaLogTargetCollection = "meta"
+	f.metaLogCollection = "mydata"
+	f.metaLogOwnAssignPausedUntil.Store(time.Now().Add(time.Hour).UnixNano())
+
+	_, _, err := f.assignAndUpload(context.Background(), string(appendTestLog), []byte("x"))
+	require.Error(t, err)
+	assert.Equal(t, "mydata", (<-master.requests).GetCollection())
+
+	_, _, err = f.assignAndUpload(context.Background(), string(appendTestLog), []byte("x"))
+	require.NoError(t, err, "a failed fallback ends the pause on the meta collection")
+	assert.Equal(t, "meta", (<-master.requests).GetCollection())
+}
+
 func TestMetaLogAssignWithoutOwnCollection(t *testing.T) {
 	f := &Filer{metaLogCollection: "mydata", metaLogVolumeGrowthCount: 2}
 	requests := f.metaLogAssignRequests(string(appendTestLog), 1)
