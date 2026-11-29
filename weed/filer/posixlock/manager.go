@@ -29,13 +29,21 @@ import (
 // before any operation on their key, so they never block a new holder until
 // the next sweep.
 type Manager struct {
-	mu        sync.Mutex
-	now       func() time.Time
-	byKey     map[string]*Set                  // inode key -> held locks
-	bySession map[Session]map[string]bool      // session -> keys it currently holds locks on
-	lastSeen  map[Session]time.Time            // unscoped session -> last keepalive; only renewing sessions are leased
-	leases    map[Session]map[string]keyLease  // scoped session -> key -> lease
-	floors    map[Session]map[string]time.Time // scoped session -> grant -> deadline every live key under it reaches
+	mu       sync.Mutex
+	now      func() time.Time
+	byKey    map[string]*Set           // inode key -> held locks
+	sessions map[Session]*sessionState // session -> keys it holds locks on, and its leases
+}
+
+// sessionState is one session's index and lease state. keys maps each key the
+// session holds locks on to its lease there, which only a scoped session has.
+// lastSeen is an unscoped session's last keepalive, zero until it renews: only
+// renewing sessions are leased. floors maps a scoped session's grant to the
+// deadline every live key under it reaches.
+type sessionState struct {
+	keys     map[string]keyLease
+	lastSeen time.Time
+	floors   map[string]time.Time
 }
 
 // ErrLeaseEnded refuses a scoped lock whose lease would end before it is
@@ -79,12 +87,9 @@ func NewManager() *Manager {
 // NewManagerWithClock returns a Manager whose leases follow now.
 func NewManagerWithClock(now func() time.Time) *Manager {
 	return &Manager{
-		now:       now,
-		byKey:     make(map[string]*Set),
-		bySession: make(map[Session]map[string]bool),
-		lastSeen:  make(map[Session]time.Time),
-		leases:    make(map[Session]map[string]keyLease),
-		floors:    make(map[Session]map[string]time.Time),
+		now:      now,
+		byKey:    make(map[string]*Set),
+		sessions: make(map[Session]*sessionState),
 	}
 }
 
@@ -98,14 +103,16 @@ func (m *Manager) Renew(key string, ss Session, lease Lease) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if ss.Principal == "" {
-		m.lastSeen[ss] = m.now()
+		m.session(ss).lastSeen = m.now()
 		return
 	}
 	m.live(key)
-	if l, held := m.leases[ss][key]; held {
-		l.deadline = laterOf(l.deadline, m.deadline(lease))
-		m.leases[ss][key] = l
-		m.lowerFloor(ss, l)
+	if st := m.sessions[ss]; st != nil {
+		if l, held := st.keys[key]; held {
+			l.deadline = laterOf(l.deadline, m.deadline(lease))
+			st.keys[key] = l
+			st.lowerFloor(l)
+		}
 	}
 	m.renewGrant(ss, lease)
 }
@@ -120,36 +127,24 @@ func (m *Manager) ReapExpired(ttl time.Duration) []uint64 {
 	now := m.now()
 	cutoff := now.Add(-ttl)
 	var reaped []uint64
-	for ss, seen := range m.lastSeen {
-		if seen.After(cutoff) {
-			continue
-		}
-		for key := range m.bySession[ss] {
-			s := m.byKey[key]
-			if s == nil {
+	for ss, st := range m.sessions {
+		if ss.Principal == "" {
+			if st.lastSeen.IsZero() || st.lastSeen.After(cutoff) {
 				continue
 			}
-			s.ReleaseSession(ss)
-			if s.Empty() {
-				delete(m.byKey, key)
+			for key := range st.keys {
+				m.releaseOn(key, ss)
 			}
+			delete(m.sessions, ss)
+			reaped = append(reaped, ss.Sid)
+			continue
 		}
-		delete(m.bySession, ss)
-		delete(m.lastSeen, ss)
-		reaped = append(reaped, ss.Sid)
-	}
-	for ss, keys := range m.leases {
 		expired := false
-		for key, l := range keys {
+		for key, l := range st.keys {
 			if now.Before(l.deadline) {
 				continue
 			}
-			if s := m.byKey[key]; s != nil {
-				s.ReleaseSession(ss)
-				if s.Empty() {
-					delete(m.byKey, key)
-				}
-			}
+			m.releaseOn(key, ss)
 			m.deindex(ss, key)
 			expired = true
 		}
@@ -226,7 +221,7 @@ func (m *Manager) Reassert(key string, ss Session, locks []Range, lease Lease) (
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if ss.Principal == "" {
-		m.lastSeen[ss] = m.now()
+		m.session(ss).lastSeen = m.now()
 	}
 
 	s := m.live(key)
@@ -313,19 +308,24 @@ func (m *Manager) ReleaseFlockOwner(key string, ss Session, owner uint64) {
 func (m *Manager) ReleaseSession(ss Session) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	for key := range m.bySession[ss] {
-		s := m.byKey[key]
-		if s == nil {
-			continue
-		}
-		s.ReleaseSession(ss)
-		if s.Empty() {
-			delete(m.byKey, key)
+	if st := m.sessions[ss]; st != nil {
+		for key := range st.keys {
+			m.releaseOn(key, ss)
 		}
 	}
-	delete(m.bySession, ss)
-	delete(m.leases, ss)
-	delete(m.floors, ss)
+	delete(m.sessions, ss)
+}
+
+// releaseOn drops ss's locks on key, and the set when it empties.
+func (m *Manager) releaseOn(key string, ss Session) {
+	s := m.byKey[key]
+	if s == nil {
+		return
+	}
+	s.ReleaseSession(ss)
+	if s.Empty() {
+		delete(m.byKey, key)
+	}
 }
 
 // live returns key's set after dropping the locks of scoped sessions whose
@@ -347,8 +347,10 @@ func (m *Manager) live(key string) *Set {
 		if _, seen := expired[ss]; seen {
 			continue
 		}
-		if l, ok := m.leases[ss][key]; ok && now.Before(l.deadline) {
-			continue
+		if st := m.sessions[ss]; st != nil {
+			if l, ok := st.keys[key]; ok && now.Before(l.deadline) {
+				continue
+			}
 		}
 		if expired == nil {
 			expired = make(map[Session]struct{})
@@ -373,22 +375,18 @@ func (m *Manager) live(key string) *Set {
 
 // lease sets ss's lease on key to lease's deadline, held under lease.Grant.
 func (m *Manager) lease(ss Session, key string, lease Lease) {
-	keys := m.leases[ss]
-	if keys == nil {
-		keys = make(map[string]keyLease)
-		m.leases[ss] = keys
-	}
-	l := keyLease{deadline: laterOf(keys[key].deadline, m.deadline(lease)), grant: lease.Grant}
-	keys[key] = l
-	m.lowerFloor(ss, l)
+	st := m.session(ss)
+	l := keyLease{deadline: laterOf(st.keys[key].deadline, m.deadline(lease)), grant: lease.Grant}
+	st.keys[key] = l
+	st.lowerFloor(l)
 }
 
-// lowerFloor keeps ss's floor for l.grant at or below l's deadline, so a key
+// lowerFloor keeps the floor for l.grant at or below l's deadline, so a key
 // leased for less than the last same-grant renewal gave its peers is never
 // skipped by the next one.
-func (m *Manager) lowerFloor(ss Session, l keyLease) {
-	if f, ok := m.floors[ss][l.grant]; ok && l.deadline.Before(f) {
-		m.floors[ss][l.grant] = l.deadline
+func (st *sessionState) lowerFloor(l keyLease) {
+	if f, ok := st.floors[l.grant]; ok && l.deadline.Before(f) {
+		st.floors[l.grant] = l.deadline
 	}
 }
 
@@ -412,8 +410,8 @@ func (m *Manager) deadline(lease Lease) time.Time {
 // A renewal with a later deadline than the floor, such as one under a
 // replacement token that expires later, scans as soon as the floor falls short.
 func (m *Manager) renewGrant(ss Session, lease Lease) {
-	keys := m.leases[ss]
-	if lease.Grant == "" || len(keys) == 0 {
+	st := m.sessions[ss]
+	if lease.Grant == "" || st == nil {
 		return
 	}
 	now, deadline := m.now(), m.deadline(lease)
@@ -421,26 +419,24 @@ func (m *Manager) renewGrant(ss Session, lease Lease) {
 	if deadline.Before(enough) {
 		enough = deadline
 	}
-	if f, ok := m.floors[ss][lease.Grant]; ok && !f.Before(enough) {
+	if f, ok := st.floors[lease.Grant]; ok && !f.Before(enough) {
 		return
 	}
 	renewed := false
-	for key, l := range keys {
+	for key, l := range st.keys {
 		if l.grant == lease.Grant && now.Before(l.deadline) {
 			l.deadline = laterOf(l.deadline, deadline)
-			keys[key] = l
+			st.keys[key] = l
 			renewed = true
 		}
 	}
 	if !renewed {
 		return
 	}
-	floors := m.floors[ss]
-	if floors == nil {
-		floors = make(map[string]time.Time)
-		m.floors[ss] = floors
+	if st.floors == nil {
+		st.floors = make(map[string]time.Time)
 	}
-	floors[lease.Grant] = deadline
+	st.floors[lease.Grant] = deadline
 }
 
 func laterOf(a, b time.Time) time.Time {
@@ -464,29 +460,34 @@ func (m *Manager) afterRelease(key string, s *Set, ss Session) {
 	}
 }
 
-func (m *Manager) index(ss Session, key string) {
-	keys := m.bySession[ss]
-	if keys == nil {
-		keys = make(map[string]bool)
-		m.bySession[ss] = keys
+// session returns ss's state, creating it on first use.
+func (m *Manager) session(ss Session) *sessionState {
+	st := m.sessions[ss]
+	if st == nil {
+		st = &sessionState{keys: make(map[string]keyLease)}
+		m.sessions[ss] = st
 	}
-	keys[key] = true
+	return st
 }
 
-// deindex forgets that ss holds locks on key, along with its lease there.
-func (m *Manager) deindex(ss Session, key string) {
-	if keys := m.bySession[ss]; keys != nil {
-		delete(keys, key)
-		if len(keys) == 0 {
-			delete(m.bySession, ss)
-		}
+func (m *Manager) index(ss Session, key string) {
+	st := m.session(ss)
+	if _, ok := st.keys[key]; !ok {
+		st.keys[key] = keyLease{}
 	}
-	if keys := m.leases[ss]; keys != nil {
-		delete(keys, key)
-		if len(keys) == 0 {
-			delete(m.leases, ss)
-			delete(m.floors, ss)
-		}
+}
+
+// deindex forgets that ss holds locks on key, along with its lease there. A
+// session holding no keys is forgotten, with its floors, unless it is an
+// unscoped session that has renewed.
+func (m *Manager) deindex(ss Session, key string) {
+	st := m.sessions[ss]
+	if st == nil {
+		return
+	}
+	delete(st.keys, key)
+	if len(st.keys) == 0 && st.lastSeen.IsZero() {
+		delete(m.sessions, ss)
 	}
 }
 

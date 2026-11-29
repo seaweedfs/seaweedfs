@@ -104,11 +104,8 @@ func TestManagerScopedLeaseEndsAtEarlierOfTTLAndNotAfter(t *testing.T) {
 			if _, granted, _ := m.TryLock("k", other, Lease{TTL: 15 * time.Second, NotAfter: start.Add(time.Hour)}); !granted {
 				t.Fatal("an expired lease must not block a new holder")
 			}
-			if _, ok := m.bySession[lk.Session()]; ok {
-				t.Fatal("expired session should be gone from the index")
-			}
-			if _, ok := m.leases[lk.Session()]; ok {
-				t.Fatal("expired lease should be forgotten")
+			if _, ok := m.sessions[lk.Session()]; ok {
+				t.Fatal("expired session and its lease should be forgotten")
 			}
 		})
 	}
@@ -131,7 +128,7 @@ func TestManagerScopedRenewalExtendsOnlyTheRenewedKey(t *testing.T) {
 	if _, found := m.GetLk("b", other); found {
 		t.Fatal("key b was not renewed and must have expired")
 	}
-	if m.leases[ss]["b"] != (keyLease{}) || m.bySession[ss]["b"] {
+	if holds(m, ss, "b") {
 		t.Fatal("key b's lease and index entry should be gone")
 	}
 	clock.Set(start.Add(25 * time.Second))
@@ -143,8 +140,8 @@ func TestManagerScopedRenewalExtendsOnlyTheRenewedKey(t *testing.T) {
 func TestManagerScopedRenewWithoutLocksLeasesNothing(t *testing.T) {
 	m, _, start := newScopedTestManager()
 	m.Renew("k", Session{Principal: "a", Sid: 1}, Lease{TTL: 15 * time.Second, NotAfter: start.Add(time.Hour)})
-	if len(m.leases) != 0 || len(m.lastSeen) != 0 {
-		t.Fatalf("a renewal of nothing must record nothing: leases=%v lastSeen=%v", m.leases, m.lastSeen)
+	if len(m.sessions) != 0 {
+		t.Fatalf("a renewal of nothing must record nothing: %v", m.sessions)
 	}
 }
 
@@ -162,10 +159,10 @@ func TestManagerReapExpiredDropsScopedLeasesAndKeepsUnleasedUnscopedLocks(t *tes
 	if len(held["scoped"]) != 0 || len(held["unscoped"]) != 1 {
 		t.Fatalf("sweep should drop the scoped lock and keep the never-renewed unscoped one: %+v", held)
 	}
-	if len(m.leases) != 0 {
-		t.Fatalf("reaped leases should be forgotten: %v", m.leases)
+	if _, ok := m.sessions[Session{Principal: "a", Sid: 1}]; ok {
+		t.Fatal("reaped leases should be forgotten")
 	}
-	if !m.bySession[Session{Sid: 1}]["unscoped"] {
+	if !holds(m, Session{Sid: 1}, "unscoped") {
 		t.Fatal("the unscoped session's index must survive")
 	}
 }
@@ -193,7 +190,7 @@ func TestManagerExpiredScopedSessionWithManyRangesIsDroppedWhole(t *testing.T) {
 		t.Fatalf("expired session's ranges should be gone, conflict %+v", c)
 	}
 	expired := Session{Principal: "a", Sid: 1}
-	if _, indexed := m.bySession[expired]; indexed {
+	if _, indexed := m.sessions[expired]; indexed {
 		t.Fatal("expired session is still indexed")
 	}
 	if got := m.Snapshot()["k"]; len(got) != 2 || got[0] != keep {
@@ -225,7 +222,7 @@ func TestManagerSeveralExpiredScopedSessionsAreDroppedTogether(t *testing.T) {
 	}
 	for _, p := range []string{"a", "b", "c"} {
 		for sid := uint64(0); sid < 3; sid++ {
-			if _, indexed := m.bySession[Session{Principal: p, Sid: sid}]; indexed {
+			if _, indexed := m.sessions[Session{Principal: p, Sid: sid}]; indexed {
 				t.Fatalf("expired session %s/%d is still indexed", p, sid)
 			}
 		}
@@ -286,7 +283,7 @@ func TestManagerScopedRenewalExtendsTheSessionsKeysUnderTheSameGrant(t *testing.
 					t.Errorf("%s held=%v, want %v", key, held, want)
 				}
 			}
-			if got := m.leases[ss]["narrow1"].grant; got != r.keptGrant {
+			if got := m.sessions[ss].keys["narrow1"].grant; got != r.keptGrant {
 				t.Fatalf("narrow1 is held under grant %q, want %q", got, r.keptGrant)
 			}
 			clock.Set(start.Add(25 * time.Second))
@@ -343,8 +340,8 @@ func TestManagerScopedTryLockRefusesALeaseThatHasAlreadyEnded(t *testing.T) {
 	if _, held := m.GetLk("k", probe); held {
 		t.Fatal("a refused grant must leave no lock behind")
 	}
-	if len(m.bySession) != 0 || len(m.leases) != 0 || len(m.byKey) != 0 {
-		t.Fatalf("a refused grant must leave no state: %v %v %v", m.bySession, m.leases, m.byKey)
+	if len(m.sessions) != 0 || len(m.byKey) != 0 {
+		t.Fatalf("a refused grant must leave no state: %v %v", m.sessions, m.byKey)
 	}
 
 	live := Lease{TTL: 15 * time.Second, NotAfter: start.Add(time.Nanosecond), Grant: "g"}
@@ -369,7 +366,7 @@ func TestManagerSameGrantRenewalSkipsTheScanWhileKeysLastLongEnough(t *testing.T
 	deadlines := func() []time.Duration {
 		var out []time.Duration
 		for _, key := range []string{"k1", "k2", "k3"} {
-			out = append(out, m.leases[ss][key].deadline.Sub(start))
+			out = append(out, m.sessions[ss].keys[key].deadline.Sub(start))
 		}
 		return out
 	}
@@ -439,20 +436,20 @@ func TestManagerScopedKeepalivesWithoutLocksLeaveNoState(t *testing.T) {
 	for sid := uint64(1); sid <= 100; sid++ {
 		m.Renew("k", Session{Principal: "a", Sid: sid}, lease)
 	}
-	if len(m.floors) != 0 || len(m.leases) != 0 || len(m.bySession) != 0 {
-		t.Fatalf("keepalives of sessions without locks left state: %d floors, %d leases, %d sessions", len(m.floors), len(m.leases), len(m.bySession))
+	if len(m.sessions) != 0 {
+		t.Fatalf("keepalives of sessions without locks left state for %d sessions", len(m.sessions))
 	}
 	// A session's floors go with its last lease.
 	ss := Session{Principal: "a", Sid: 1}
 	lk := Range{Start: 0, End: 9, Type: Write, Sid: 1, Owner: 1, Principal: "a"}
 	m.TryLock("k", lk, lease)
 	m.Renew("k", ss, lease)
-	if len(m.floors[ss]) != 1 {
-		t.Fatalf("a renewing session should have one floor, got %v", m.floors[ss])
+	if len(m.sessions[ss].floors) != 1 {
+		t.Fatalf("a renewing session should have one floor, got %v", m.sessions[ss].floors)
 	}
 	m.Unlock("k", lk)
-	if len(m.floors) != 0 || len(m.leases) != 0 {
-		t.Fatalf("unlocking the last lock left state: %v %v", m.floors, m.leases)
+	if len(m.sessions) != 0 {
+		t.Fatalf("unlocking the last lock left state: %v", m.sessions)
 	}
 }
 

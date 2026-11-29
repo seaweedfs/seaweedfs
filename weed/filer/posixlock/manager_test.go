@@ -28,7 +28,7 @@ func TestManagerUnlockCleansEmptyKeyAndIndex(t *testing.T) {
 	lk := Range{Start: 0, End: 99, Type: Write, Sid: 1, Owner: 1}
 	m.TryLock("a", lk, Lease{})
 
-	if !m.bySession[Session{Sid: 1}]["a"] {
+	if !holds(m, Session{Sid: 1}, "a") {
 		t.Fatal("session index should record the held key")
 	}
 	m.Unlock("a", Range{Start: 0, End: 99, Type: Unlock, Sid: 1, Owner: 1})
@@ -36,7 +36,7 @@ func TestManagerUnlockCleansEmptyKeyAndIndex(t *testing.T) {
 	if _, ok := m.byKey["a"]; ok {
 		t.Fatal("empty set should be dropped from byKey")
 	}
-	if _, ok := m.bySession[Session{Sid: 1}]; ok {
+	if _, ok := m.sessions[Session{Sid: 1}]; ok {
 		t.Fatal("session index should be pruned when it holds nothing")
 	}
 }
@@ -48,7 +48,7 @@ func TestManagerPartialUnlockKeepsIndex(t *testing.T) {
 	// Release one of the two ranges; the session still holds the other.
 	m.Unlock("a", Range{Start: 0, End: 49, Type: Unlock, Sid: 1, Owner: 1})
 
-	if !m.bySession[Session{Sid: 1}]["a"] {
+	if !holds(m, Session{Sid: 1}, "a") {
 		t.Fatal("session still holds a lock on the key; index must remain")
 	}
 	if _, ok := m.byKey["a"]; !ok {
@@ -76,7 +76,7 @@ func TestManagerReleasePosixOwnerKeepsFlockAndIndex(t *testing.T) {
 	m.ReleasePosixOwner("a", Session{Sid: 1}, 1)
 
 	// flock lock for the same session remains, so the index must remain too.
-	if !m.bySession[Session{Sid: 1}]["a"] {
+	if !holds(m, Session{Sid: 1}, "a") {
 		t.Fatal("session still holds the flock lock; index must remain")
 	}
 	if _, found := m.GetLk("a", Range{Start: 0, End: 10, Type: Write, Sid: 2, Owner: 2, IsFlock: true}); !found {
@@ -95,7 +95,7 @@ func TestManagerReleaseSessionReapsAcrossKeys(t *testing.T) {
 
 	m.ReleaseSession(Session{Sid: 1})
 
-	if _, ok := m.bySession[Session{Sid: 1}]; ok {
+	if _, ok := m.sessions[Session{Sid: 1}]; ok {
 		t.Fatal("reaped session should be gone from the index")
 	}
 	if _, ok := m.byKey["a"]; ok {
@@ -105,7 +105,7 @@ func TestManagerReleaseSessionReapsAcrossKeys(t *testing.T) {
 	if _, found := m.GetLk("b", Range{Start: 200, End: 299, Type: Write, Sid: 9, Owner: 9}); !found {
 		t.Fatal("session 2's lock on b should remain after reaping session 1")
 	}
-	if !m.bySession[Session{Sid: 2}]["b"] {
+	if !holds(m, Session{Sid: 2}, "b") {
 		t.Fatal("session 2 index entry should remain")
 	}
 }
@@ -115,7 +115,7 @@ func TestManagerReapsOnlyStaleLeasedSessions(t *testing.T) {
 	// Session 1: holds a lock, leased but stale (renewed long ago).
 	m.TryLock("a", Range{Start: 0, End: 99, Type: Write, Sid: 1, Owner: 1}, Lease{})
 	m.Renew("", Session{Sid: 1}, Lease{})
-	m.lastSeen[Session{Sid: 1}] = time.Now().Add(-time.Hour)
+	m.sessions[Session{Sid: 1}].lastSeen = time.Now().Add(-time.Hour)
 	// Session 2: holds a lock, leased and fresh.
 	m.TryLock("b", Range{Start: 0, End: 99, Type: Write, Sid: 2, Owner: 1}, Lease{})
 	m.Renew("", Session{Sid: 2}, Lease{})
@@ -136,7 +136,7 @@ func TestManagerReapsOnlyStaleLeasedSessions(t *testing.T) {
 	if _, ok := m.byKey["c"]; !ok {
 		t.Fatal("never-renewed session must not be reaped")
 	}
-	if _, ok := m.lastSeen[Session{Sid: 1}]; ok {
+	if _, ok := m.sessions[Session{Sid: 1}]; ok {
 		t.Fatal("reaped session's lease entry should be cleared")
 	}
 }
@@ -188,7 +188,16 @@ func TestManagerConcurrentFlockMutualExclusion(t *testing.T) {
 	if len(m.byKey) != 0 {
 		t.Fatalf("all locks released; byKey should be empty, got %d", len(m.byKey))
 	}
-	if len(m.bySession) != 0 {
-		t.Fatalf("all locks released; bySession should be empty, got %d", len(m.bySession))
+	if len(m.sessions) != 0 {
+		t.Fatalf("all locks released; sessions should be empty, got %d", len(m.sessions))
 	}
+}
+
+func holds(m *Manager, ss Session, key string) bool {
+	st := m.sessions[ss]
+	if st == nil {
+		return false
+	}
+	_, ok := st.keys[key]
+	return ok
 }
