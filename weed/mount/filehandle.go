@@ -230,6 +230,7 @@ func (fh *FileHandle) rebaseEntry(merged, sent *filer_pb.Entry) {
 		inSent[contentChunkKey(c)] = true
 	}
 	merged = proto.Clone(merged).(*filer_pb.Entry)
+	fh.wfs.readAuth.Track(fh.FullPath(), merged.Chunks)
 	fh.UpdateEntry(func(e *filer_pb.Entry) {
 		chunks := merged.Chunks
 		for _, c := range e.Chunks {
@@ -256,6 +257,7 @@ func (fh *FileHandle) rebaseEntry(merged, sent *filer_pb.Entry) {
 // naming them would send reads to needles a vacuum removes. Chunks attached
 // after snapshot was taken were not part of the merge and stay.
 func (fh *FileHandle) installRewrittenChunks(snapshot, rewritten []*filer_pb.FileChunk) {
+	fh.wfs.readAuth.Track(fh.FullPath(), rewritten)
 	fh.UpdateEntry(func(e *filer_pb.Entry) {
 		chunks := withChunksAttachedSince(snapshot, rewritten, e.Chunks)
 		e.Chunks = chunks

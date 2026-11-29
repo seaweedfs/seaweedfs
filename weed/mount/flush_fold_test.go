@@ -548,6 +548,7 @@ func TestFlushInstallsTheChunksTheFilerFolded(t *testing.T) {
 	wfs.option.ConcurrentWriters = 4
 	wfs.option.uniqueCacheDirForWrite = t.TempDir()
 	wfs.concurrentWriters = util.NewLimitedConcurrentExecutor(4)
+	wfs.readAuth = newReadAuth(wfs)
 	fake := &noAssignFiler{refoldingFiler{foldMergeFiler: foldMergeFiler{volume: newVolumeStub(t)}, saver: foldMergeSaver{saved: 500}}}
 	startFakeFiler(t, wfs, fake)
 	wfs.option.VolumeServerAccess = "direct"
@@ -581,4 +582,7 @@ func TestFlushInstallsTheChunksTheFilerFolded(t *testing.T) {
 	require.Len(t, manifests, 1, "the filer folded the chunks")
 	require.Equal(t, stored, referenceCounts(fh.GetEntry().GetEntry().Chunks), "the handle holds what the filer stored")
 	require.Equal(t, stored, referenceCounts(fh.baseEntry.Load().Chunks), "the base is what the filer stored")
+	wfs.readAuth.mu.Lock()
+	defer wfs.readAuth.mu.Unlock()
+	require.Equal(t, util.FullPath("/dir/file"), wfs.readAuth.paths[manifests[0].GetFileIdString()], "its manifest reads with the file's token")
 }
