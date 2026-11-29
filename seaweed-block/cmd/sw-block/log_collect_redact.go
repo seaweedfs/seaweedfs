@@ -13,7 +13,7 @@ const bundleRedacted = "[REDACTED]"
 
 // The same pass covers log text, structured status, startup arguments and errors.
 // Claim IDs are public process identifiers, not authorization credentials.
-var bundleSecretValue = regexp.MustCompile(`(?i)((?:--)?[a-z0-9_.-]*(?:password|passwd|token|secret|credential|api[_-]?key|access[_-]?key|private[_-]?key|control[_-]?key|tls[_-]?key|client[_-]?key)[a-z0-9_.-]*["']?\s*(?:=|:|\s)\s*)(?:"((?:\\.|[^"\\])*)"|'([^']*)'|([^\s,;}]+))`)
+var bundleSecretValue = regexp.MustCompile(`(?i)((?:--)?[a-z0-9_.-]*(?:password|passwd|token|secret|credential|api[_-]?key|access[_-]?key|private[_-]?key|control[_-]?key|tls[_-]?key|client[_-]?key|signing[_-]?key|jwt[a-z0-9_.-]*|hmac[a-z0-9_.-]*|key)[a-z0-9_.-]*["']?\s*(?:=|:|\s)\s*)(?:"((?:\\.|[^"\\])*)"|'([^']*)'|([^\s,;}]+))`)
 var bundleAuthorization = regexp.MustCompile(`(?i)(\bauthorization\s*[:=]\s*["']?(?:bearer|basic)\s+)([^\s"';,]+)`)
 var bundlePrivateKey = regexp.MustCompile(`(?s)-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|\z)`)
 var bundleURLUser = regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]*://)([^\s/@]+)@`)
@@ -26,7 +26,7 @@ type bundleRedactor struct {
 
 func bundleSensitiveKey(k string) bool {
 	k = strings.ToLower(strings.NewReplacer("-", "", "_", "", ".", "").Replace(k))
-	for _, part := range []string{"password", "passwd", "token", "secret", "credential", "authorization", "apikey", "accesskey", "privatekey", "controlkey", "tlskey", "clientkey"} {
+	for _, part := range []string{"password", "passwd", "token", "secret", "credential", "authorization", "apikey", "accesskey", "privatekey", "controlkey", "tlskey", "clientkey", "signingkey", "jwt", "hmac", "keyfile"} {
 		if strings.Contains(k, part) {
 			return true
 		}

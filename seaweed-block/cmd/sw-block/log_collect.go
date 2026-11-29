@@ -128,11 +128,9 @@ func (s inspectionShell) collectLogs(args []string, stdout, stderr io.Writer) in
 	b := logBundle{Version: 1, Since: now.Add(-*since), Until: now}
 	ctx, cancel := context.WithTimeout(context.Background(), s.timeout)
 	defer cancel()
-	b.collectStatus(ctx, s)
 	if len(files) == 0 && len(units) == 0 {
 		units = bundleStrings{"sw-blockmaster.service", "sw-blockvolume.service"}
 	}
-	b.collectLocal(ctx, units, pids)
 	for i, p := range files {
 		if ctx.Err() != nil {
 			b.add(fmt.Sprintf("file-%03d.log", i+1), nil, ctx.Err())
@@ -141,6 +139,8 @@ func (s inspectionShell) collectLogs(args []string, stdout, stderr io.Writer) in
 		data, err := readBundleLog(p, b.Since, b.Until)
 		b.add(fmt.Sprintf("file-%03d.log", i+1), data, err)
 	}
+	b.collectLocal(ctx, units, pids)
+	b.collectStatus(ctx, s)
 	if err := b.write(dir); err != nil {
 		fmt.Fprintln(stderr, "cannot write bundle")
 		return 1

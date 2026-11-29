@@ -65,7 +65,8 @@ already sanitized directory; a missing manifest is not a completed bundle.
 ## Time and size bounds
 
 `-since` defaults to 15 minutes and accepts a positive duration up to 24 hours.
-The window ends when collection starts. Journal requests carry both endpoints,
+The window ends when collection starts. Local file logs are read before remote
+observations, so an unresponsive master does not consume their collection budget. Journal requests carry both endpoints,
 UTC output and no pager. Files accept the daemons' UTC Go timestamps (including
 microseconds) or ISO timestamps. Continuation lines follow their preceding dated
 record; undated leading text is omitted. A file with no dated records is unavailable.
@@ -84,7 +85,7 @@ All source data stays in bounded memory until credential discovery finishes.
 Only sanitized artifacts are written; raw sources are never staged in the bundle.
 The same boundary sanitizes structured status, startup arguments, logs and
 manifest errors. Sensitive key/value and flag names include password, token,
-credential, authorization, API/access/private/TLS/control/client key. Bearer and
+credential, authorization, API/access/private/TLS/control/client/signing key, JWT and HMAC. Bearer and
 Basic authorization, URL user information and private-key PEM blocks are masked.
 Identified credential values, including JSON/URL-escaped forms, are also removed
 from other collected text. Unknown fields under a credential container are removed.

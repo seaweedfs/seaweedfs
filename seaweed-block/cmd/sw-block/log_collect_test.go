@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -23,8 +24,10 @@ func TestLogCollectPlantedSecretsNeverLeaveTheBundle(t *testing.T) {
 	const private = "planted-private-key-5e700b96"
 	const auth = "authorization-planted-2b1176e08"
 	const password = "url-password-planted-1ce197ac"
+	const signing = "signing-key-planted-37cfe8cb"
 	log := fmt.Sprintf("%s safe diagnostic claim_id=claim-for-support\n%s api_token=%s\n%s replayed opaque %s\n%s -----BEGIN PRIVATE KEY-----\n%s\n-----END PRIVATE KEY-----\n", stamp, stamp, token, stamp, token, stamp, private)
 	log += fmt.Sprintf("%s Authorization: Bearer %s\n%s fetch http://support:%s@localhost/metrics\n%s repeated opaque %s\n", stamp, auth, stamp, password, stamp, password)
+	log += fmt.Sprintf("%s -jwt.signing.key=%s\n%s opaque signing value %s\n", stamp, signing, stamp, signing)
 	if err := os.WriteFile(input, []byte(log), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -60,7 +63,7 @@ func TestLogCollectPlantedSecretsNeverLeaveTheBundle(t *testing.T) {
 	}
 	combined.Write(out.Bytes())
 	combined.Write(errout.Bytes())
-	for _, secret := range []string{token, private, auth, password} {
+	for _, secret := range []string{token, private, auth, password, signing} {
 		if bytes.Contains(combined.Bytes(), []byte(secret)) {
 			t.Fatalf("planted secret left collection: %q", secret)
 		}
@@ -227,5 +230,36 @@ func TestLogCollectInvalidArgumentsNeverEchoSecretValues(t *testing.T) {
 		if code != 2 || strings.Contains(out.String()+errout.String(), "planted-value") {
 			t.Fatalf("invalid input leaked: exit%d %s %s", code, &out, &errout)
 		}
+	}
+}
+
+func TestLogCollectKeepsLocalLogsWhenTheMasterDoesNotAnswer(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	defer close(done)
+	defer ln.Close()
+	go func() {
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		<-done
+	}()
+	dir := t.TempDir()
+	file := filepath.Join(dir, "daemon.log")
+	bundle := filepath.Join(dir, "bundle")
+	os.WriteFile(file, []byte(time.Now().UTC().Format("2006/01/02 15:04:05.000000")+" local diagnostic\n"), 0600)
+	var out, errout bytes.Buffer
+	code := run([]string{"shell", "-master", ln.Addr().String(), "-timeout", "50ms", "-c", fmt.Sprintf("log.collect -out '%s' -log-file '%s'", filepath.ToSlash(bundle), filepath.ToSlash(file))}, &out, &errout)
+	if code != 3 {
+		t.Fatalf("stalled master result%d %s", code, &errout)
+	}
+	raw, err := os.ReadFile(filepath.Join(bundle, "file-001.log"))
+	if err != nil || !bytes.Contains(raw, []byte("local diagnostic")) {
+		t.Fatalf("master failure lost local logs: %v %s", err, raw)
 	}
 }
