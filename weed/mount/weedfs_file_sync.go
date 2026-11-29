@@ -420,7 +420,7 @@ func (wfs *WFS) flushMetadataToFiler(ctx context.Context, fh *FileHandle, dir, n
 	resp, merged, err := wfs.createContentEntry(commitCtx, fh, request, baseSnapshot, buffered, publication, fold)
 	end()
 	if err != nil {
-		fold.revert(fh)
+		fold.revert(fh, err)
 		glog.Errorf("fh flush create %s: %v", fileFullPath, err)
 		return &contentPublicationError{cause: fmt.Errorf("fh flush create %s: %w", fileFullPath, err), request: proto.Clone(request).(*filer_pb.CreateEntryRequest)}
 	}
@@ -540,11 +540,14 @@ func (wfs *WFS) createContentEntry(ctx context.Context, fh *FileHandle, request 
 		if stored == nil {
 			return resp, nil, err
 		}
+		// A retried request may have stored the flush's own fold already.
+		if fold.storedIn(stored.Chunks) {
+			fh.noteFailedFold(fold)
+		}
 		mark := fh.markSince(base)
-		// The flush's own fold is no change of content: merge the chunks. A
-		// retried request may have stored it already.
+		// The flush's own fold is no change of content: merge the chunks.
 		unfoldedLocal := fold.unfold(local)
-		next, ok := mergeContentEntry(mark.unfoldOwn(fold.unfold(stored)), base, unfoldedLocal, fold.unfold(sent), mark.truncatedTo, mark.rewrote)
+		next, ok := mergeContentEntry(mark.unfoldOwn(stored), base, unfoldedLocal, fold.unfold(sent), mark.truncatedTo, mark.rewrote)
 		if !ok || buffered && !mergeKeepsBuffered(next, unfoldedLocal) {
 			return resp, nil, err
 		}

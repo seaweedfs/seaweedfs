@@ -49,22 +49,30 @@ func newChunkFold(before, after []*filer_pb.FileChunk) *chunkFold {
 // they hold. A list that lacks any of those manifests is returned as it is:
 // it was not built from this fold.
 func (f *chunkFold) unfoldChunks(chunks []*filer_pb.FileChunk) []*filer_pb.FileChunk {
-	if f == nil {
+	if !f.storedIn(chunks) {
 		return chunks
 	}
 	unfolded := make([]*filer_pb.FileChunk, 0, len(chunks)-len(f.manifests)+len(f.members))
+	for _, c := range chunks {
+		if !c.IsChunkManifest || !f.manifests[contentChunkKey(c)] {
+			unfolded = append(unfolded, c)
+		}
+	}
+	return append(unfolded, f.members...)
+}
+
+// storedIn reports whether chunks hold every manifest the fold saved.
+func (f *chunkFold) storedIn(chunks []*filer_pb.FileChunk) bool {
+	if f == nil {
+		return false
+	}
 	found := 0
 	for _, c := range chunks {
 		if c.IsChunkManifest && f.manifests[contentChunkKey(c)] {
 			found++
-			continue
 		}
-		unfolded = append(unfolded, c)
 	}
-	if found != len(f.manifests) {
-		return chunks
-	}
-	return append(unfolded, f.members...)
+	return found == len(f.manifests)
 }
 
 // unfold returns a copy of entry with the fold undone (see unfoldChunks).
@@ -79,14 +87,17 @@ func (f *chunkFold) unfold(entry *filer_pb.Entry) *filer_pb.Entry {
 
 // revert puts the folded chunks back into the handle after the flush failed:
 // the handle's base still has them, and a later merge or flush must not take
-// the manifests for writes of its own. The filer may still have stored them,
-// so the fold is kept to tell them from a peer's.
-func (f *chunkFold) revert(fh *FileHandle) {
+// the manifests for writes of its own. A flush that failed without the filer's
+// answer may still have stored them, so its fold is kept to tell them from a
+// peer's.
+func (f *chunkFold) revert(fh *FileHandle, err error) {
 	if f == nil {
 		return
 	}
 	fh.UpdateEntry(func(e *filer_pb.Entry) {
 		e.Chunks = f.unfoldChunks(e.Chunks)
 	})
-	fh.noteFailedFold(f)
+	if !filer_pb.IsFilerVerdict(err) {
+		fh.noteFailedFold(f)
+	}
 }

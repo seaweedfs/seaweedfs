@@ -158,13 +158,15 @@ func TestMergeTakesAFailedFlushsFoldForItsOwn(t *testing.T) {
 	_, ok := mergeContentEntry(stored, base, local, local, 0, false)
 	require.False(t, ok, "an unknown manifest across the truncate is a peer's")
 
-	fh := &FileHandle{}
+	fh := newFileHandle(newInvalidateTestWFS(t), 1, 42, proto.Clone(stored).(*filer_pb.Entry))
+	t.Cleanup(func() { fh.dirtyPages.Destroy() })
 	fh.baseEntry.Store(base)
-	for i := 0; i < maxFailedFolds+2; i++ {
-		fh.noteFailedFold(fold)
-	}
+	fold.revert(fh, filer_pb.ErrPreconditionFailed)
+	require.Empty(t, fh.markSince(base).folds, "a refused flush stored nothing")
+	require.Equal(t, referenceCounts(written), referenceCounts(fh.GetEntry().GetEntry().Chunks))
+	fold.revert(fh, status.Error(codes.Unavailable, "connection lost"))
 	mark := fh.markSince(base)
-	require.Len(t, mark.folds, maxFailedFolds)
+	require.Len(t, mark.folds, 1)
 	merged, ok := mergeContentEntry(mark.unfoldOwn(stored), base, local, local, 0, false)
 	require.True(t, ok)
 	require.Equal(t, referenceCounts(written), referenceCounts(merged.Chunks))
