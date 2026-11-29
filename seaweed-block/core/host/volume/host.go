@@ -355,7 +355,7 @@ func New(cfg Config) (*Host, error) {
 	h.incarnation = newIncarnation()
 	h.mw = newMasterWait(nil, lg.Printf)
 	h.wd = newRecoveryWatchdog(cfg.RecoverTimeout)
-	h.log.Printf("blockvolume: volume %s recovery watchdog: a primary assignment must become promotion-ready within %s", cfg.VolumeID, h.wd.timeout)
+	h.log.Printf("blockvolume: volume %s recovery watchdog: primary startup inactivity window %s (new completed recovery/attach work renews it)", cfg.VolumeID, h.wd.timeout)
 	if cfg.ReplicationVolume != nil {
 		h.setReplicationLocked(cfg.ReplicationVolume)
 	}

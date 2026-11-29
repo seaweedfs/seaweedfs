@@ -59,6 +59,11 @@ type trustedRecordV3 struct {
 // in a trusted chain only increase; a decrease is a contradiction and is
 // refused.
 func contiguousPrefixV3(start, F uint64, recs []trustedRecordV3) (R, E uint64, err error) {
+	return contiguousPrefixV3Progress(start, F, recs, nil)
+}
+
+func contiguousPrefixV3Progress(start, F uint64, recs []trustedRecordV3, progress *recoveryReporter) (R, E uint64, err error) {
+	defer progress.finish()
 	R, E = F, start
 	var prev uint64
 	for _, r := range recs {
@@ -66,6 +71,7 @@ func contiguousPrefixV3(start, F uint64, recs []trustedRecordV3) (R, E uint64, e
 			// The loop returns at the first gap, so any padding seen here
 			// lies inside the kept run: E moves past it.
 			E = r.End
+			progress.advance(1)
 			continue
 		}
 		if r.FirstLSN == 0 || r.LastLSN < r.FirstLSN {
@@ -83,6 +89,7 @@ func contiguousPrefixV3(start, F uint64, recs []trustedRecordV3) (R, E uint64, e
 		default:
 			return R, E, nil // a gap: everything from here on is dropped
 		}
+		progress.advance(1)
 	}
 	return R, E, nil
 }
@@ -104,8 +111,12 @@ type recoveryOutcomeV3 struct {
 // installing outcomes are reported in the result, damaged or not, and the
 // caller wraps them in ErrBaseIncomplete.
 func decideRecoveryV3(d descriptorV3, recs []trustedRecordV3, maxDurable uint64) (recoveryOutcomeV3, error) {
+	return decideRecoveryV3Progress(d, recs, maxDurable, nil)
+}
+
+func decideRecoveryV3Progress(d descriptorV3, recs []trustedRecordV3, maxDurable uint64, progress *recoveryReporter) (recoveryOutcomeV3, error) {
 	o := recoveryOutcomeV3{Start: scanStartV3(d), F: replayFloorV3(d)}
-	R, E, err := contiguousPrefixV3(o.Start, o.F, recs)
+	R, E, err := contiguousPrefixV3Progress(o.Start, o.F, recs, progress)
 	if err != nil {
 		ierr := NewWALIntegrityFailure(err, err.Error())
 		if d.BaseState == BaseInstalling {

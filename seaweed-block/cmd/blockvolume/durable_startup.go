@@ -42,7 +42,7 @@ const (
 // is covered by the recovery_timeout fallback. An open failure that
 // cannot be classified returns durableStartupFatal, keeping the earlier
 // exit.
-func openAndRecoverDurable(dp durableStartup, h localRecoveryHost, volumeID string, recoverTimeout time.Duration) (durableStartupOutcome, string, error) {
+func openAndRecoverDurable(dp durableStartup, h localRecoveryHost, volumeID string, _ time.Duration) (durableStartupOutcome, string, error) {
 	if _, err := dp.EnsureStorage(volumeID); err != nil {
 		if volume.LocalRecoveryHealthReason(err) == "" {
 			return durableStartupFatal, "", err
@@ -52,8 +52,14 @@ func openAndRecoverDurable(dp durableStartup, h localRecoveryHost, volumeID stri
 		h.ReportLocalRecoveryFailure(err)
 		return durableStartupFaulted, evidence, err
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), recoverTimeout)
-	defer cancel()
+	// The host owns the shared inactivity clock. Volume-sized local replay
+	// must not consume an attach operation's fixed deadline.
+	ctx := context.Background()
+	if progress, ok := h.(interface {
+		ReportRecoveryProgress(storage.RecoveryPhase, uint64)
+	}); ok {
+		ctx = storage.WithRecoveryProgress(ctx, progress.ReportRecoveryProgress)
+	}
 	report, err := dp.RecoverVolume(ctx, volumeID)
 	if err != nil {
 		h.BlockLocalReadiness(report.Evidence)

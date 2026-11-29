@@ -338,6 +338,15 @@ without the move does not serve: a sealed HEAD stays sealed for its own epoch.
 
 ## After a crash
 
+At startup, `--recover-timeout` (default `30s`) is an inactivity window shared
+by local recovery and attachment, not a total startup deadline. Newly completed
+WAL records and chunk-map entries advance its progress frontier. Repeating the
+same preparation during a retry does not renew it. A full window without new
+work reports `recovery_timeout` in status and heartbeats and keeps I/O refused;
+it never grants a lease or moves a single-copy volume. Recovery corruption and
+I/O failures still report their typed errors immediately. After a physical
+restart, recovery reads authoritative local disk again.
+
 **The holder comes back within the lease.** A restarted process (the example
 unit restarts a crashed one after `RestartSec=5s`) renews at once and serves
 from its local WAL.

@@ -93,6 +93,8 @@ var ErrDetachOutcomeUnknown = errors.New("durable: detach outcome unknown; I/O s
 
 // ProviderConfig configures a DurableProvider.
 type ProviderConfig struct {
+	// RecoveryProgress observes completed local-open work before RecoverVolume.
+	RecoveryProgress func(storage.RecoveryPhase, uint64)
 	// Impl selects which LogicalStorage implementation to open or
 	// create. Zero value (ImplAuto): an existing volume opens with its
 	// on-disk implementation, and a new volume is created as walstore.
@@ -988,7 +990,7 @@ func (p *DurableProvider) openExisting(volumeID, path string, impl ImplName) (*v
 		if p.testWALStoreFactory != nil {
 			ws, err = p.testWALStoreFactory(path, false)
 		} else {
-			ws, err = storage.OpenWALStore(path)
+			ws, err = storage.OpenWALStoreWithOptions(path, storage.WALStoreOptions{RecoveryProgress: p.cfg.RecoveryProgress})
 		}
 		if err != nil {
 			return nil, fmt.Errorf("durable: OpenWALStore %s: %w", path, err)
@@ -1151,7 +1153,7 @@ func (p *DurableProvider) RecoverVolume(ctx context.Context, volumeID string) (R
 		h.startupIdentityRefused = false
 		p.mu.Unlock()
 	}
-	report := Recover(h.storage, volumeID)
+	report := recoverContext(ctx, h.storage, volumeID)
 	if report.Err != nil {
 		h.backend.setRecoveryFailure(report.Evidence, report.Err)
 		return report, report.Err

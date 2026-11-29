@@ -19,6 +19,7 @@ package durable
 // against master-published state.
 
 import (
+	"context"
 	"fmt"
 
 	"github.com/seaweedfs/seaweed-block/core/storage"
@@ -46,7 +47,19 @@ type RecoveryReport struct {
 // (or caller) is responsible for flipping the adapter's
 // operational gate based on the report.
 func Recover(s storage.LogicalStorage, volumeID string) RecoveryReport {
-	lsn, err := s.Recover()
+	return recoverContext(context.Background(), s, volumeID)
+}
+
+func recoverContext(ctx context.Context, s storage.LogicalStorage, volumeID string) RecoveryReport {
+	var lsn uint64
+	var err error
+	if observed, ok := s.(interface {
+		RecoverContext(context.Context) (uint64, error)
+	}); ok {
+		lsn, err = observed.RecoverContext(ctx)
+	} else {
+		lsn, err = s.Recover()
+	}
 	if err != nil {
 		return RecoveryReport{
 			VolumeID: volumeID,

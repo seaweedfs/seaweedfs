@@ -91,7 +91,7 @@ type WALStore struct {
 	testCloseSnapshot       func() // nil in production; called without captureMu
 
 	// chunk is the attached chunk layer's hooks; nil when none.
-	chunk     atomic.Pointer[chunkHooks]
+	chunk atomic.Pointer[chunkHooks]
 	// drainHeld (HoldExtentDrainUntilChunkLayer): the flusher drains no
 	// dirty block to the extent until a chunk layer is attached.
 	drainHeld atomic.Bool
@@ -418,6 +418,15 @@ func (s *WALStore) HolesSuspected() uint64 {
 // Idempotent: calling Recover twice on the same on-disk state yields
 // identical results.
 func (s *WALStore) Recover() (frontier uint64, err error) {
+	return s.RecoverContext(context.Background())
+}
+
+// RecoverContext preserves Recover's barriers and publication order, while
+// reporting completed startup work to the shared readiness observer.
+func (s *WALStore) RecoverContext(ctx context.Context) (frontier uint64, err error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
 	// Drain an attached COW window before taking any lower lock. The lease
 	// blocks a replacement window and retries a racing first attachment.
 	// Legacy fixtures retain their shared barrier ordering with full copying.
@@ -465,7 +474,7 @@ func (s *WALStore) Recover() (frontier uint64, err error) {
 	// before s.mu is released, so no read sees recovered bytes first.
 	defer s.noteChunkRecovery()
 
-	return s.recoverV3()
+	return s.recoverV3(ctx)
 
 }
 

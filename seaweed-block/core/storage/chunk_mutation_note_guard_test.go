@@ -173,7 +173,7 @@ func TestEveryDirtyMapInsertNotesTheChunkMutation(t *testing.T) {
 	replay = replayCallersNoted(t, srcs)
 	wantReplay := []string{
 		"base_install_v3.go resumeBaseInstallV3 noted",
-		"walstore_v3.go recoverV3 noted by Recover",
+		"walstore_v3.go recoverV3 noted by RecoverContext",
 	}
 	if fmt.Sprint(replay) != fmt.Sprint(wantReplay) {
 		t.Fatalf("replay callers: %v; want %v", replay, wantReplay)

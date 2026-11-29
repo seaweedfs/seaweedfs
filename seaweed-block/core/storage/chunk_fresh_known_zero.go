@@ -31,6 +31,7 @@ func (l *chunkLayerImpl) freshKnownZeroCandidates(head chunkHead) map[uint64]uin
 	defer s.mu.RUnlock()
 	out := map[uint64]uint64{}
 	for idx := uint64(0); idx < l.numChunks && idx < uint64(len(s.v3.mapEntries)); idx++ {
+		l.attachProgress.add(1) // attach only (its one caller): every inspected entry, candidate or not
 		if _, named := head.Chunks[idx]; named {
 			continue
 		}

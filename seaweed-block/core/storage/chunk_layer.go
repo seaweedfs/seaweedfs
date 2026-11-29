@@ -54,7 +54,44 @@ type chunkHooks struct {
 
 const defaultReadMissTimeout = 30 * time.Second
 
+// attachProgress batches an attach's completed local work for
+// chunkLayerConfig.AttachProgress: a report once 256 entries completed.
+type attachProgress struct {
+	report  func(uint64)
+	pending uint64
+	last    time.Time        // the last report
+	now     func() time.Time // nil: time.Now (a test's clock otherwise)
+}
+
+func (a *attachProgress) clock() time.Time {
+	if a.now != nil {
+		return a.now()
+	}
+	return time.Now()
+}
+
+// add counts n completed entries: reported at the first completion, every
+// 256, and about once a second while entries keep completing slowly (as
+// the recovery reporter does). Nothing is reported for work not completed.
+func (a *attachProgress) add(n uint64) {
+	if a.report == nil {
+		return
+	}
+	a.pending += n
+	if a.pending >= 256 || a.last.IsZero() || a.clock().Sub(a.last) >= time.Second {
+		a.flush()
+	}
+}
+
+func (a *attachProgress) flush() {
+	if a.report != nil && a.pending > 0 {
+		a.report(a.pending)
+		a.pending, a.last = 0, a.clock()
+	}
+}
+
 type chunkLayerImpl struct {
+	attachProgress attachProgress // attach only; loadPresence reports through it
 	// capMu serializes pre-copy admission and its recent measurements.
 	precopyFreeze  func(uint64, time.Time, chunkCutStats) bool
 	precopyPrepare func(context.Context) (func(), error)
@@ -256,6 +293,8 @@ func attachChunkLayerImpl(s *WALStore, remote chunkRemote, cfg chunkLayerConfig)
 		syncDirFn:   syncDir,
 	}
 	l.chunkMut = make([]atomic.Uint64, l.numChunks)
+	l.attachProgress = attachProgress{report: cfg.AttachProgress}
+	defer l.attachProgress.flush() // work completed by a failed attempt still counts
 	var nb8 [8]byte
 	if _, err := rand.Read(nb8[:]); err != nil {
 		return nil, err
@@ -268,7 +307,7 @@ func attachChunkLayerImpl(s *WALStore, remote chunkRemote, cfg chunkLayerConfig)
 		l.cancel()
 		return nil, fmt.Errorf("storage: chunk layer attach: read HEAD: %w", err)
 	}
-	l.head = copyHead(head)
+	l.head = copyHeadEach(head, l.attachProgress.add) // reports as it copies
 	l.remoteLSN = head.RemoteLSN
 	// A HEAD that already belongs to a newer epoch or a competing holder is
 	// never used as this holder's publication guard.
@@ -295,6 +334,7 @@ func attachChunkLayerImpl(s *WALStore, remote chunkRemote, cfg chunkLayerConfig)
 		for idx := range head.Chunks {
 			l.absent[idx] = true
 			l.absentGen[idx]++
+			l.attachProgress.add(1)
 		}
 		l.presenceVer++
 		if cfg.CreatedThisStart {
@@ -314,7 +354,7 @@ func attachChunkLayerImpl(s *WALStore, remote chunkRemote, cfg chunkLayerConfig)
 		l.cancel()
 		return nil, errors.New("storage: a chunk layer is already attached")
 	}
-	if err := l.persistPresence(); err != nil {
+	if err := l.persistPresenceEach(l.attachProgress.add); err != nil {
 		s.chunk.CompareAndSwap(hooks, nil)
 		l.cancel()
 		return nil, err
@@ -328,7 +368,11 @@ func attachChunkLayerImpl(s *WALStore, remote chunkRemote, cfg chunkLayerConfig)
 	return l, nil
 }
 
-func copyHead(h chunkHead) chunkHead {
+func copyHead(h chunkHead) chunkHead { return copyHeadEach(h, nil) }
+
+// copyHeadEach is copyHead reporting each copied segment and chunk entry to
+// each (nil: none).
+func copyHeadEach(h chunkHead, each func(uint64)) chunkHead {
 	out := h
 	if h.DetachedBy != nil {
 		d := *h.DetachedBy
@@ -338,11 +382,17 @@ func copyHead(h chunkHead) chunkHead {
 		out.Segments = make(map[uint64]ChunkSegment, len(h.Segments))
 		for k, v := range h.Segments {
 			out.Segments[k] = v
+			if each != nil {
+				each(1)
+			}
 		}
 	}
 	out.Chunks = make(map[uint64]chunkRef, len(h.Chunks))
 	for k, v := range h.Chunks {
 		out.Chunks[k] = v
+		if each != nil {
+			each(1)
+		}
 	}
 	return out
 }
@@ -1803,7 +1853,11 @@ func (l *chunkLayerImpl) presencePath() string { return l.s.path + ".chunkpresen
 
 // persistPresence makes the absence state durable. It fsyncs the volume
 // first, so a chunk recorded as present has its filled bytes on disk.
-func (l *chunkLayerImpl) persistPresence() error {
+func (l *chunkLayerImpl) persistPresence() error { return l.persistPresenceEach(nil) }
+
+// persistPresenceEach is persistPresence reporting each serialized entry to
+// each (the attach's progress; nil elsewhere).
+func (l *chunkLayerImpl) persistPresenceEach(each func(uint64)) error {
 	// The whole save runs under presMu, so a snapshot can never be written
 	// after a newer one. Lock order: WALStore.mu -> presMu -> stMu.
 	l.presMu.Lock()
@@ -1815,11 +1869,21 @@ func (l *chunkLayerImpl) persistPresence() error {
 		return nil
 	}
 	var b strings.Builder
-	for _, idx := range sortedKeys(l.absent) {
-		fmt.Fprintf(&b, "absent %d\n", idx)
+	absent, local := sortedKeys(l.absent), sortedKeys(l.localBlocks)
+	if each != nil { // the key collection and sort, completed
+		each(uint64(len(absent) + len(local)))
 	}
-	for _, lba := range sortedKeys(l.localBlocks) {
+	for _, idx := range absent {
+		fmt.Fprintf(&b, "absent %d\n", idx)
+		if each != nil {
+			each(1)
+		}
+	}
+	for _, lba := range local {
 		fmt.Fprintf(&b, "local %d\n", lba)
+		if each != nil {
+			each(1)
+		}
 	}
 	l.stMu.Unlock()
 	if hook := l.testPresenceSnapshotHook; hook != nil {
@@ -1873,6 +1937,7 @@ func (l *chunkLayerImpl) loadPresence() error {
 		default:
 			return fmt.Errorf("storage: chunk presence: bad line %q", sc.Text())
 		}
+		l.attachProgress.add(1)
 	}
 	l.savedPresVer = l.presenceVer
 	return sc.Err()
