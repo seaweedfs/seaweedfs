@@ -31,9 +31,9 @@ var cursorDirs = []string{
 	dailyrun.CursorDir,
 }
 
-// RetentionFloor reports how long the metadata log must be kept for a feature
-// the job does not know about.
-type RetentionFloor func(ctx context.Context) (time.Duration, error)
+// RetentionFloor reports how long the metadata log of the store behind client
+// must be kept for a feature the job does not know about.
+type RetentionFloor func(ctx context.Context, client filer_pb.SeaweedFilerClient) (time.Duration, error)
 
 var (
 	retentionFloorsLock sync.Mutex
@@ -81,7 +81,7 @@ func storeRetention(ctx context.Context, client filer_pb.SeaweedFilerClient, fc 
 	floors := append([]namedFloor(nil), retentionFloors...)
 	retentionFloorsLock.Unlock()
 	for _, f := range floors {
-		d, err := f.floor(ctx)
+		d, err := f.floor(ctx, client)
 		if err != nil {
 			return r, fmt.Errorf("%s: %w", f.name, err)
 		}

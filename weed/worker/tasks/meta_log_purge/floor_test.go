@@ -72,13 +72,18 @@ func TestFailingRegisteredFloorStopsRun(t *testing.T) {
 	saved := retentionFloors
 	t.Cleanup(func() { retentionFloors = saved })
 	retentionFloors = nil
-	RegisterRetentionFloor("long", func(ctx context.Context) (time.Duration, error) { return 90 * day, nil })
+	RegisterRetentionFloor("long", func(ctx context.Context, client filer_pb.SeaweedFilerClient) (time.Duration, error) {
+		_, err := client.GetFilerConfiguration(ctx, &filer_pb.GetFilerConfigurationRequest{})
+		return 90 * day, err
+	})
 	newFakeFiler(t).withClient(t, func(client filer_pb.SeaweedFilerClient) {
 		r, err := storeRetention(context.Background(), client, filer.NewFilerConf(), 7*day)
 		if err != nil || r.duration != 90*day || r.reason != "long" {
 			t.Fatalf("storeRetention = %+v, %v", r, err)
 		}
-		RegisterRetentionFloor("broken", func(ctx context.Context) (time.Duration, error) { return 0, errors.New("unavailable") })
+		RegisterRetentionFloor("broken", func(ctx context.Context, client filer_pb.SeaweedFilerClient) (time.Duration, error) {
+			return 0, errors.New("unavailable")
+		})
 		if _, err := storeRetention(context.Background(), client, filer.NewFilerConf(), 7*day); err == nil {
 			t.Fatal("a failing floor did not stop the run")
 		}
