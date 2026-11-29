@@ -957,3 +957,64 @@ func TestUnversionedWriteDoesNotInheritDirectoryFloor(t *testing.T) {
 	}
 	mc.WaitForEntryInvalidations()
 }
+
+// A listing snapshot can trail the listed entries: a peer's held watermark
+// caps it below writes already in the store. A delayed older event must not
+// roll a listed entry back to the state it replaced.
+func TestBuildKeepsListedEntryNewerThanSnapshot(t *testing.T) {
+	mc, _, _, _ := newTestMetaCache(t, map[util.FullPath]bool{
+		"/":    true,
+		"/dir": true,
+	})
+	defer mc.Shutdown()
+
+	if err := mc.BeginDirectoryBuild(context.Background(), util.FullPath("/dir")); err != nil {
+		t.Fatalf("begin build: %v", err)
+	}
+	if err := mc.doBatchInsertEntries(context.Background(), []*filer.Entry{{
+		FullPath: "/dir/file",
+		Attr: filer.Attr{
+			Crtime:   time.Unix(1, 0),
+			Mtime:    time.Unix(1, 0),
+			Mode:     0100644,
+			FileSize: 300,
+		},
+		CommitTsNs: 3000,
+	}}); err != nil {
+		t.Fatalf("batch insert: %v", err)
+	}
+	if err := mc.CompleteDirectoryBuild(context.Background(), util.FullPath("/dir"), 2000, nil); err != nil {
+		t.Fatalf("complete build: %v", err)
+	}
+
+	apply := func(tsNs int64, oldEntry, newEntry *filer_pb.Entry) {
+		t.Helper()
+		resp := &filer_pb.SubscribeMetadataResponse{
+			Directory: "/dir",
+			TsNs:      tsNs,
+			EventNotification: &filer_pb.EventNotification{
+				OldEntry:      oldEntry,
+				NewEntry:      newEntry,
+				NewParentPath: "/dir",
+			},
+		}
+		if err := mc.ApplyMetadataResponse(context.Background(), resp, SubscriberMetadataResponseApplyOptions); err != nil {
+			t.Fatalf("apply event at %d: %v", tsNs, err)
+		}
+	}
+	wantSize := func(want uint64, why string) {
+		t.Helper()
+		entry, _, err := mc.FindEntry(context.Background(), util.FullPath("/dir/file"))
+		if err != nil || entry.FileSize != want {
+			t.Fatalf("entry = %+v, %v; want size %d (%s)", entry, err, want, why)
+		}
+	}
+
+	apply(2500, nil, &filer_pb.Entry{Name: "file", CommitTsNs: 2500, Attributes: &filer_pb.FuseAttributes{FileMode: 0100644}})
+	wantSize(300, "the create below the listed commit is already reflected")
+	apply(2500, &filer_pb.Entry{Name: "file"}, nil)
+	wantSize(300, "a removal below the listed commit is already reflected")
+	apply(3500, &filer_pb.Entry{Name: "file"}, &filer_pb.Entry{Name: "file", CommitTsNs: 3500, Attributes: &filer_pb.FuseAttributes{FileSize: 500, FileMode: 0100644}})
+	wantSize(500, "a change past the listed commit applies")
+	mc.WaitForEntryInvalidations()
+}
