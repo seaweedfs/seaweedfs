@@ -527,6 +527,9 @@ func entryMatchesServerSideWholeFileCopy(copyRequest wholeFileServerCopyRequest,
 	return true
 }
 
+// filerCopyJWT signs the filer HTTP request of a server-side copy with the
+// filer HTTP key. A mount with only a filer token file holds no such key, and
+// its token is a gRPC credential, so server-side copy is unsupported there.
 func (wfs *WFS) filerCopyJWT() security.EncodedJwt {
 	if wfs.option == nil || len(wfs.option.FilerSigningKey) == 0 {
 		return ""

@@ -44,6 +44,10 @@ func RunMount(option *MountOptions, umask os.FileMode) bool {
 		fmt.Println("-idmap is only supported on Linux")
 		return false
 	}
+	if err := checkFilerTokenFile(option); err != nil {
+		fmt.Println(err)
+		return false
+	}
 
 	dir := *option.dir
 	if dir == "" {

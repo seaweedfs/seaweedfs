@@ -44,7 +44,11 @@ type Option struct {
 	GrpcDialOption              grpc.DialOption
 	FilerSigningKey             security.SigningKey
 	FilerSigningExpiresAfterSec int
-	FilerMountRootPath          string
+	// FilerTokenSource, when set, authorizes every filer gRPC call, stream
+	// opening and subscription of this mount; nil keeps the connection's own
+	// credentials. It is never sent to master, volume or peer mount services.
+	FilerTokenSource   security.FilerTokenSource
+	FilerMountRootPath string
 	// VolumeReadAuth reads chunks with the exact-fid read tokens the filer
 	// returns from LookupDirectoryEntries instead of signing them locally.
 	VolumeReadAuth     bool
@@ -271,11 +275,9 @@ func NewSeaweedFileSystem(option *Option) *WFS {
 		// Create FilerClient for efficient volume location caching
 		// Pass all filer addresses for high availability with automatic failover
 		// Configure URL preference based on VolumeServerAccess option
-		var opts *wdclient.FilerClientOption
+		opts := &wdclient.FilerClientOption{FilerTokenSource: option.FilerTokenSource}
 		if option.VolumeServerAccess == "publicUrl" {
-			opts = &wdclient.FilerClientOption{
-				UrlPreference: wdclient.PreferPublicUrl,
-			}
+			opts.UrlPreference = wdclient.PreferPublicUrl
 		}
 
 		filerClient = wdclient.NewFilerClient(
@@ -333,6 +335,7 @@ func NewSeaweedFileSystem(option *Option) *WFS {
 
 	if option.EnableDistributedLock && !option.WritebackCache && len(option.FilerAddresses) > 0 {
 		wfs.lockClient = cluster.NewLockClient(option.GrpcDialOption, option.FilerAddresses[0])
+		wfs.lockClient.TokenSource = option.FilerTokenSource
 		glog.V(0).Infof("distributed lock manager enabled for mount")
 	} else if option.EnableDistributedLock && option.WritebackCache {
 		glog.V(0).Infof("distributed lock manager disabled: writeback cache implies single-writer mode")
@@ -438,7 +441,7 @@ func NewSeaweedFileSystem(option *Option) *WFS {
 			option.PeerEnabled = false
 		} else {
 			dial := func(ctx context.Context, addr pb.ServerAddress, fn func(client filer_pb.SeaweedFilerClient) error) error {
-				return pb.WithGrpcFilerClient(false, 0, addr, option.GrpcDialOption, nil, fn)
+				return pb.WithGrpcFilerClient(false, 0, addr, option.GrpcDialOption, option.FilerTokenSource, fn)
 			}
 			wfs.peerRegistrar = NewPeerRegistrar(option.FilerAddresses, dial, selfAddr, option.PeerDataCenter, option.PeerRack)
 			if err := wfs.peerRegistrar.Start(context.Background()); err != nil {

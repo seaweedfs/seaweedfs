@@ -13,6 +13,7 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/security"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
@@ -99,7 +100,7 @@ func (wfs *WFS) filerRPCWait() time.Duration {
 func (wfs *WFS) callFiler(ctx context.Context, streamingMode bool, callWait time.Duration, filerGrpcAddress string, fn func(ctx context.Context, client filer_pb.SeaweedFilerClient) error) error {
 	if streamingMode {
 		return pb.WithGrpcClient(ctx, streamingMode, wfs.signature, func(grpcConnection *grpc.ClientConn) error {
-			return fn(ctx, filer_pb.NewSeaweedFilerClient(grpcConnection))
+			return fn(ctx, wfs.newFilerClient(grpcConnection))
 		}, filerGrpcAddress, false, wfs.option.GrpcDialOption)
 	}
 
@@ -112,7 +113,7 @@ func (wfs *WFS) callFiler(ctx context.Context, streamingMode bool, callWait time
 	done := make(chan error, 1)
 	go func() {
 		done <- pb.WithGrpcClient(attemptCtx, streamingMode, wfs.signature, func(grpcConnection *grpc.ClientConn) error {
-			return fn(attemptCtx, filer_pb.NewSeaweedFilerClient(grpcConnection))
+			return fn(attemptCtx, wfs.newFilerClient(grpcConnection))
 		}, filerGrpcAddress, false, wfs.option.GrpcDialOption)
 	}()
 
@@ -143,6 +144,13 @@ func (wfs *WFS) callFiler(ctx context.Context, streamingMode bool, callWait time
 		}
 		return status.Error(codes.Unavailable, fmt.Sprintf("filer %s: call timed out", filerGrpcAddress))
 	}
+}
+
+// newFilerClient authorizes each call through the client with the mount's
+// filer token source, resolved per attempt so a retry carries a replaced
+// token. The cached channel itself carries no identity.
+func (wfs *WFS) newFilerClient(conn *grpc.ClientConn) filer_pb.SeaweedFilerClient {
+	return filer_pb.NewSeaweedFilerClient(security.WithFilerClientAuth(conn, wfs.option.FilerTokenSource))
 }
 
 func (wfs *WFS) AdjustedUrl(location *filer_pb.Location) string {
