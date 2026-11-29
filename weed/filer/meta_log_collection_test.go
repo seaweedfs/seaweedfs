@@ -152,10 +152,15 @@ func TestMetaLogDefaultsToOwnCollection(t *testing.T) {
 		f.LocalMetaLogBuffer.ShutdownLogBuffer()
 		f.LocalMetaLogBuffer.WaitForShutdown()
 	}()
-	if f.metaLogTargetCollection != "_filer_meta" || f.metaLogVolumeGrowthCount != 2 {
+	if f.metaLogTargetCollection != "_filer-meta" || f.metaLogVolumeGrowthCount != 2 {
 		t.Fatalf("defaults: collection %q growth %d", f.metaLogTargetCollection, f.metaLogVolumeGrowthCount)
 	}
 	if s3bucket.VerifyS3BucketName(defaultMetaLogCollection) == nil {
 		t.Fatalf("a bucket can be named %q, so deleting it would drop the metadata log", defaultMetaLogCollection)
+	}
+	for i, c := range defaultMetaLogCollection {
+		if c == '_' && i > 0 && s3bucket.VerifyS3BucketName(defaultMetaLogCollection[i+1:]) == nil {
+			t.Fatalf("filer group %q with bucket %q maps to %q", defaultMetaLogCollection[:i], defaultMetaLogCollection[i+1:], defaultMetaLogCollection)
+		}
 	}
 }
