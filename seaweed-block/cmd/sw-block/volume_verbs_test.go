@@ -149,11 +149,12 @@ type fakeHost struct {
 	cuts      atomic.Int64
 	published atomic.Int64 // cuts the fake published although their answer was lost
 	lastCutNs atomic.Int64
+	name      string // the volume /status names (vol-a unless a test sets it)
 	srv       *httptest.Server
 }
 
 func newFakeHost(t *testing.T) *fakeHost {
-	h := &fakeHost{unit: "inactive"}
+	h := &fakeHost{unit: "inactive", name: "vol-a"}
 	h.cutMode.Store("ok")
 	mux := http.NewServeMux()
 	mux.HandleFunc("/status", func(w http.ResponseWriter, r *http.Request) {
@@ -162,7 +163,7 @@ func newFakeHost(t *testing.T) *fakeHost {
 		if !ready {
 			reason = "durable_admission_refused"
 		}
-		_ = json.NewEncoder(w).Encode(map[string]any{"VolumeID": "vol-a", "Healthy": h.healthy.Load(), "FrontendPrimaryReady": ready, "NotReadyReason": reason})
+		_ = json.NewEncoder(w).Encode(map[string]any{"VolumeID": h.name, "Healthy": h.healthy.Load(), "FrontendPrimaryReady": ready, "NotReadyReason": reason})
 	})
 	mux.HandleFunc("/status/guests", func(w http.ResponseWriter, r *http.Request) {
 		if h.noGuests.Load() {

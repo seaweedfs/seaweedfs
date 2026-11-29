@@ -33,6 +33,9 @@ const stopRecoveryPoint = "recovery point in the object store: the cut at %s; wr
 
 const volumeUsage = `usage: sudo sw-block volume start <volume> [flags]
        sudo sw-block volume stop <volume> [--force] [--no-cut] [--timeout 2m]
+       sudo sw-block volume backup <volume> [--name S]
+       sudo sw-block volume restore <volume> --snapshot S --as <new> [start flags for <new>]
+       sudo sw-block volume restore <volume> --snapshot S --as <new> --abort
 
 start: an existing volume (in the cluster spec) as the systemd unit
 sw-blockvolume@<volume>: writes /etc/sw-block/volumes/<volume>.env, resolves
@@ -43,7 +46,15 @@ can create one: add it to blockmaster's cluster spec and restart blockmaster
 
 stop: refuses while a guest is connected (unless --force), takes a cut,
 refuses when the cut failed or its outcome is unknown (unless --no-cut),
-stops the unit, and ends with: "` + stopRecoveryPoint + `".`
+stops the unit, and ends with: "` + stopRecoveryPoint + `".
+
+backup: a named snapshot of a running walstore-chunk volume (the name is
+printed; the same command with the same --name resumes it, never a second).
+
+restore: the snapshot into a new volume on this host (same master and chunk
+filer as the source), then volume start for it. Interrupted anywhere, the
+same command finishes it; --abort undoes it (stops and deletes the new
+volume, releases the snapshot, removes its settings).`
 
 // volumeHelp is the usage, with the stop sentence's time shown as <time>.
 func volumeHelp() string { return strings.Replace(volumeUsage, "%s", "<time>", 1) }
@@ -88,7 +99,7 @@ func unitState(ctx context.Context, env verbEnv, unit string) (string, error) {
 func unitStopped(state string) bool { return state == "inactive" || state == "failed" }
 
 func runVolume(args []string, stdout, stderr io.Writer) int {
-	if len(args) < 2 || (args[0] != "start" && args[0] != "stop") {
+	if len(args) < 2 || !strings.Contains(" start stop backup restore ", " "+args[0]+" ") {
 		fmt.Fprintln(stderr, volumeHelp())
 		return ops.VolumeStatusExitInvalid
 	}
@@ -103,6 +114,23 @@ func runVolume(args []string, stdout, stderr io.Writer) int {
 		}}
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
+	switch args[0] {
+	case "backup":
+		o, err := parseVolumeBackup(args[1:], env.Now(), stderr)
+		if err != nil {
+			return ops.VolumeStatusExitInvalid
+		}
+		return volumeBackup(ctx, env, o, stdout, stderr)
+	case "restore":
+		o, err := parseVolumeRestore(args[1:], stderr)
+		if err != nil {
+			return ops.VolumeStatusExitInvalid
+		}
+		if o.Abort {
+			return volumeRestoreAbort(ctx, env, o, stdout, stderr)
+		}
+		return volumeRestore(ctx, env, o, args[1:], stdout, stderr)
+	}
 	if args[0] == "start" {
 		spec, opts, err := parseVolumeStart(args[1:], stderr)
 		if err != nil {

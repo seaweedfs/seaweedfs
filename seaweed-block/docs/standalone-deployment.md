@@ -510,6 +510,27 @@ recovery point in the object store: the cut at <time>; writes after it are on th
 
 A walstore volume (no `--chunk-filer`) has no object store; its stop says so. `sw-block mini` stays a foreground trial with its own children; a mini and a unit cannot both serve one volume on a host (the host volume lock, and the store's lock on its root).
 
+### Volume backup and restore
+
+Both are whole-job commands over existing calls, for walstore-chunk volumes started with `volume start`. Neither keeps state of its own: every request id is derived from the command's arguments and every step checks before it acts. A command interrupted anywhere, a host power loss included, is finished by running it again unchanged. Every failure message names the exact command to run next.
+
+**`sudo sw-block volume backup <volume> [--name S]`** takes a named snapshot of the running volume through its holder (the call `ops chunk snapshot` makes). The name defaults to `backup-<UTC yyyymmddThhmmssZ>` and is printed before the request is sent. The same command with the same `--name` resumes the same request and finds the snapshot taken; it never takes a second one. The output names the snapshot's HEAD generation, cut LSN and time, and the restore command for it.
+
+**`sudo sw-block volume restore <volume> --snapshot S --as <new> --replica-id R --data-addr A --ctrl-addr A --status-addr 127.0.0.1:P --nvme-listen A`** restores the snapshot into a new volume on this host:
+1. **Restore.** It runs the master's restore create (the call `ops chunk restore` makes), with the request id derived from `<new>`, the source and the snapshot. The master journals the operation, so a re-run of the same request completes it, and a request with another id for the same name is refused (`target_exists`).
+2. **Place.** It records the new volume's binding and placement on this host (the calls `ops volume create` makes). This step runs only after the master confirms the new volume store-ready.
+3. **Start.** It runs `volume start`'s steps for `<new>`, with the source's master, server id and chunk filer and the restored size.
+
+The source is never touched, and `<new>` must be a new name. Refusals keep their typed codes (`snapshot_not_found`, `target_exists`, `restore_source_not_own`).
+
+**`sudo sw-block volume restore <volume> --snapshot S --as <new> --abort`** is the way back from a restore, finished or not:
+1. It stops and disables `<new>`'s unit.
+2. It removes `<new>`'s settings.
+3. It deletes `<new>`. A `<new>` with a HEAD goes through `ops chunk volume-delete`; one that never got its first HEAD goes through `ops chunk release`, which tombstones it.
+4. It releases the source snapshot's dependent, only after `<new>` can no longer serve.
+
+An abort is a delete, so `<new>`'s name is never created again; restore under another name. If the master never recorded `<new>` (the restore was refused before it wrote anything), there is nothing to undo and the abort says so. An interrupted abort is finished by running it again.
+
 ## First volume (read-only check)
 
 Start one local volume, attach it over NVMe/TCP on loopback, and look at the

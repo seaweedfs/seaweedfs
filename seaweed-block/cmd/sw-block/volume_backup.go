@@ -1,0 +1,410 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/layout"
+	"github.com/seaweedfs/seaweed-block/core/ops"
+	"github.com/seaweedfs/seaweed-block/core/rpc/control"
+	"github.com/seaweedfs/seaweed-block/core/rpc/link"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+)
+
+// volume backup and volume restore: whole-job commands composed of existing
+// calls (the holder's snapshot; the master's restore create, workspace
+// binding and placement; volume start's steps; ops chunk volume-delete for
+// the way back). The commands keep no state: every request id is derived
+// from the command's own arguments, every step checks before it acts, so a
+// command interrupted anywhere (the host losing power included) is finished
+// by running it again unchanged, or undone by restore --abort.
+
+// derivedID is a stable request id: the same inputs, the same request.
+func derivedID(prefix string, parts ...string) string {
+	sum := sha256.Sum256([]byte(strings.Join(parts, "\x00")))
+	return prefix + "-" + hex.EncodeToString(sum[:16])
+}
+
+type backupOpts struct {
+	Volume, Name string
+	Timeout      time.Duration
+}
+
+func parseVolumeBackup(args []string, now time.Time, stderr io.Writer) (backupOpts, error) {
+	fs := flag.NewFlagSet("sw-block volume backup", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	var o backupOpts
+	fs.StringVar(&o.Name, "name", "", "snapshot name (default backup-<UTC time>, printed; give it again to resume)")
+	fs.DurationVar(&o.Timeout, "timeout", 5*time.Minute, "bound on the snapshot")
+	if err := fs.Parse(volumeArgsFirst(args)); err != nil {
+		return o, err
+	}
+	if fs.NArg() != 1 || !volumeNameRE.MatchString(fs.Arg(0)) {
+		fmt.Fprintln(stderr, volumeHelp())
+		return o, errors.New("one volume")
+	}
+	o.Volume = fs.Arg(0)
+	if o.Name == "" {
+		o.Name = "backup-" + now.UTC().Format("20060102T150405Z")
+	}
+	return o, nil
+}
+
+// snapshotAnswer is the part of the holder's snapshot answer backup checks.
+type snapshotAnswer struct {
+	VolumeID  string  `json:"volumeID"`
+	Name      string  `json:"name"`
+	HeadGen   *uint64 `json:"headGen"`
+	CutLSN    uint64  `json:"cutLSN"`
+	CreatedNs int64   `json:"createdNs"`
+	Replayed  bool    `json:"replayed"`
+}
+
+// volumeBackup takes a named snapshot of a running walstore-chunk volume.
+func volumeBackup(ctx context.Context, env verbEnv, o backupOpts, stdout, stderr io.Writer) int {
+	refuse := func(step, msg string) int {
+		fmt.Fprintf(stderr, "sw-block volume backup: %s: %s\n", step, msg)
+		return ops.VolumeStatusExitInvalid
+	}
+	e, err := readEnvFile(filepath.Join(env.EtcDir, o.Volume+".env"))
+	if err != nil {
+		return refuse("settings", fmt.Sprintf("%v (was %s started with sudo sw-block volume start?)", err, o.Volume))
+	}
+	if e["SWB_DURABLE_IMPL"] != "walstore-chunk" {
+		return refuse("settings", o.Volume+" is walstore: it has no object store, so no snapshot (start it with --chunk-filer)")
+	}
+	again := fmt.Sprintf("sudo sw-block volume backup %s --name %s", o.Volume, shQuote(o.Name))
+	id := derivedID("backup", o.Volume, o.Name)
+	if err := env.step(stdout, "snapshot", fmt.Sprintf("snapshot %s as %s (request %s)", o.Volume, shQuote(o.Name), id)); err != nil {
+		fmt.Fprintf(stderr, "sw-block volume backup: snapshot: %v; to finish, run the same command: %s\n", err, again)
+		return 1
+	}
+	a, refusal, err := volumeSnapshot(ctx, env, e["SWB_STATUS_ADDR"], o.Volume, o.Name, id, o.Timeout)
+	if refusal != "" {
+		return refuse("snapshot", refusal)
+	}
+	if err != nil {
+		fmt.Fprintf(stderr, "sw-block volume backup: snapshot: %v; to finish, run the same command (it resumes the same request): %s\n", err, again)
+		return 1
+	}
+	note := ""
+	if a.Replayed {
+		note = " (taken by an earlier run of this command)"
+	}
+	fmt.Fprintf(stdout, "sw-block volume backup: snapshot %s of %s%s: head generation %d, cut LSN %d, at %s\n",
+		shQuote(a.Name), o.Volume, note, *a.HeadGen, a.CutLSN, time.Unix(0, a.CreatedNs).UTC().Format(time.RFC3339))
+	fmt.Fprintf(stdout, "Restore it into a new volume: sudo sw-block volume restore %s --snapshot %s --as <new> [flags]\n", o.Volume, shQuote(a.Name))
+	return 0
+}
+
+// volumeSnapshot is the holder's POST /chunk/snapshot with a fixed request
+// id. Only a complete answer naming this volume and name is the snapshot; a
+// refusal returns its code and message; anything else is an unknown outcome
+// that the same request resolves (a snapshot is one conditional HEAD write:
+// it exists or it does not, and a replay finds it).
+func volumeSnapshot(ctx context.Context, env verbEnv, status, volume, name, requestID string, timeout time.Duration) (snapshotAnswer, string, error) {
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	body, _ := json.Marshal(map[string]any{"volumeID": volume, "name": name, "requestID": requestID, "consistency": "crash", "labels": map[string]string{}})
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://"+status+"/chunk/snapshot", bytes.NewReader(body))
+	if err != nil {
+		return snapshotAnswer{}, "", err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	client := *env.HTTP
+	client.Timeout = timeout + 5*time.Second
+	unknown := func(why string) (snapshotAnswer, string, error) {
+		return snapshotAnswer{}, "", fmt.Errorf("the snapshot's outcome is unknown (%s)", why)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return unknown(err.Error())
+	}
+	defer resp.Body.Close()
+	b, err := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+	if err != nil {
+		return unknown("answer unreadable: " + err.Error())
+	}
+	if resp.StatusCode != http.StatusOK {
+		var eb struct{ Code, Message string }
+		if json.Unmarshal(b, &eb) != nil || eb.Code == "" || eb.Code == "outcome_unknown" {
+			return unknown(fmt.Sprintf("http %d %s %s", resp.StatusCode, eb.Code, strings.TrimSpace(eb.Message)))
+		}
+		return snapshotAnswer{}, eb.Code + ": " + eb.Message, nil
+	}
+	var a snapshotAnswer
+	if err := json.Unmarshal(b, &a); err != nil || a.VolumeID != volume || a.Name != name || a.HeadGen == nil {
+		return unknown("the answer is not this snapshot")
+	}
+	return a, "", nil
+}
+
+type restoreOpts struct {
+	Source, Snapshot string
+	New              volumeSpec // the new volume: its name and its own endpoints (from the flags)
+	Start            startOpts
+	Timeout          time.Duration
+	Abort            bool
+}
+
+func parseVolumeRestore(args []string, stderr io.Writer) (restoreOpts, error) {
+	fs := flag.NewFlagSet("sw-block volume restore", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	var o restoreOpts
+	v := &o.New
+	fs.StringVar(&o.Snapshot, "snapshot", "", "the source's snapshot to restore (required)")
+	fs.StringVar(&v.VolumeID, "as", "", "the new volume's name (required; never an existing one)")
+	fs.BoolVar(&o.Abort, "abort", false, "undo this restore: stop and delete the new volume, release the source snapshot, remove its settings")
+	fs.StringVar(&v.ReplicaID, "replica-id", "", "the new volume's replica id on this host (required)")
+	fs.StringVar(&v.DataAddr, "data-addr", "", "the new volume's replication data address (required)")
+	fs.StringVar(&v.CtrlAddr, "ctrl-addr", "", "the new volume's replication control address (required)")
+	fs.StringVar(&v.StatusAddr, "status-addr", "", "the new volume's status address, loopback (required)")
+	fs.StringVar(&v.NVMeListen, "nvme-listen", "", "the new volume's NVMe/TCP listen address (required)")
+	fs.StringVar(&v.NQN, "nqn", "", "the new volume's NVMe subsystem NQN (default nqn.2026-05.io.seaweedfs:<new>)")
+	fs.StringVar(&v.DurableRoot, "durable-root", "", "the new volume's local data directory (default /var/lib/sw-block-volume/<new>)")
+	fs.StringVar(&v.ISCSIListen, "iscsi-listen", "", "iSCSI listen address (optional)")
+	fs.StringVar(&v.IQN, "iqn", "", "iSCSI target IQN (with --iscsi-listen)")
+	fs.DurationVar(&o.Start.Wait, "wait", 2*time.Minute, "how long to wait until the new volume serves")
+	fs.DurationVar(&o.Timeout, "timeout", 6*time.Minute, "bound on the restore create and on the abort's delete")
+	if err := fs.Parse(volumeArgsFirst(args)); err != nil {
+		return o, err
+	}
+	bad := func(msg string) (restoreOpts, error) {
+		fmt.Fprintf(stderr, "sw-block volume restore: %s\n", msg)
+		return o, errors.New(msg)
+	}
+	if fs.NArg() != 1 || !volumeNameRE.MatchString(fs.Arg(0)) {
+		fmt.Fprintln(stderr, volumeHelp())
+		return o, errors.New("one source volume")
+	}
+	o.Source = fs.Arg(0)
+	if !volumeNameRE.MatchString(v.VolumeID) || v.VolumeID == o.Source {
+		return bad(fmt.Sprintf("--as %q: a new volume name, not the source", v.VolumeID))
+	}
+	if o.Snapshot == "" {
+		return bad("--snapshot is required")
+	}
+	if o.Abort {
+		return o, nil // the way back needs only the source, the snapshot and the new name
+	}
+	for _, r := range []struct{ name, val string }{{"--replica-id", v.ReplicaID}, {"--data-addr", v.DataAddr},
+		{"--ctrl-addr", v.CtrlAddr}, {"--status-addr", v.StatusAddr}, {"--nvme-listen", v.NVMeListen}} {
+		if r.val == "" {
+			return bad(r.name + " is required")
+		}
+	}
+	if (v.ISCSIListen == "") != (v.IQN == "") {
+		return bad("--iscsi-listen and --iqn go together")
+	}
+	if v.DurableRoot == "" {
+		v.DurableRoot = "/var/lib/sw-block-volume/" + v.VolumeID
+	}
+	if v.NQN == "" {
+		v.NQN = "nqn.2026-05.io.seaweedfs:" + v.VolumeID
+	}
+	return o, nil
+}
+
+// restoreCommands are the two ways on after a failure, as exact commands.
+func restoreCommands(o restoreOpts, args []string) (again, abort string) {
+	abort = fmt.Sprintf("sudo sw-block volume restore %s --snapshot %s --as %s --abort", o.Source, shQuote(o.Snapshot), o.New.VolumeID)
+	q := make([]string, len(args))
+	for i, a := range args {
+		q[i] = shQuote(a)
+	}
+	return "sudo sw-block volume restore " + strings.Join(q, " "), abort
+}
+
+// volumeRestore restores a snapshot of a running volume into a new volume
+// and starts it on this host: the master's restore create (a journaled
+// operation: a replay of the same request completes it), the new volume's
+// binding and placement, then volume start's steps. The source is never
+// touched; the new name must be new.
+func volumeRestore(ctx context.Context, env verbEnv, o restoreOpts, args []string, stdout, stderr io.Writer) int {
+	again, abort := restoreCommands(o, args)
+	ways := fmt.Sprintf("to finish, run the same command: %s; to undo it: %s", again, abort)
+	refuse := func(step, msg string) int {
+		fmt.Fprintf(stderr, "sw-block volume restore: %s: %s\n", step, msg)
+		return ops.VolumeStatusExitInvalid
+	}
+	unknown := func(step string, err error) int {
+		fmt.Fprintf(stderr, "sw-block volume restore: %s: %v; %s\n", step, err, ways)
+		return 1
+	}
+	src, err := readEnvFile(filepath.Join(env.EtcDir, o.Source+".env"))
+	if err != nil {
+		return refuse("settings", fmt.Sprintf("%v (was %s started with sudo sw-block volume start?)", err, o.Source))
+	}
+	if src["SWB_DURABLE_IMPL"] != "walstore-chunk" {
+		return refuse("settings", o.Source+" is walstore: it has no snapshots to restore")
+	}
+	master := src["SWB_MASTER_ADDR"]
+	v := o.New
+	v.Master, v.ServerID = master, src["SWB_SERVER_ID"] // the same host and master as the source
+	v.Chunk, v.BlockSize, v.ChunkFiler, v.ChunkPath = true, 4096, src["SWB_CHUNK_FILER"], src["SWB_CHUNK_PATH"]
+
+	id := derivedID("restore", v.VolumeID, o.Source, o.Snapshot) // ops chunk restore's own default derivation
+	if err := env.step(stdout, "restore", fmt.Sprintf("restore %s's snapshot %s as %s at %s (request %s)", o.Source, shQuote(o.Snapshot), v.VolumeID, master, id)); err != nil {
+		return unknown("restore", err)
+	}
+	rctx, cancel := context.WithTimeout(ctx, o.Timeout)
+	resp, err := restoreCreateRPC(rctx, master, &control.CreateVolumeRequest{VolumeId: v.VolumeID, SourceVolume: o.Source, SourceSnapshot: o.Snapshot, CreateRequestId: id})
+	cancel()
+	if err != nil {
+		if code := restoreRefusal(err); code != "" {
+			return refuse("restore", code+": "+err.Error())
+		}
+		return unknown("restore", fmt.Errorf("the outcome is unknown (%v)", err))
+	}
+	if resp.GetVolumeId() != v.VolumeID || !resp.GetStoreReady() {
+		return unknown("restore", errors.New("the master did not confirm the new volume store-ready"))
+	}
+	if _, err := layout.ParseVolumeID(resp.GetLayoutId()); err != nil || resp.GetSizeBytes() == 0 || resp.GetSizeBytes()%4096 != 0 {
+		return unknown("restore", errors.New("the master's answer has no valid layout id or size"))
+	}
+	v.Blocks = resp.GetSizeBytes() / 4096
+
+	if err := env.step(stdout, "place", fmt.Sprintf("bind and place %s on server %s (replica %s)", v.VolumeID, v.ServerID, v.ReplicaID)); err != nil {
+		return unknown("place", err)
+	}
+	if step, err := workspaceBindPlace(ctx, master, &control.WorkspaceBinding{VolumeId: v.VolumeID, ServerId: v.ServerID, DataAddr: v.DataAddr, CtrlAddr: v.CtrlAddr}, v.ReplicaID); err != nil {
+		switch status.Code(err) {
+		case codes.FailedPrecondition, codes.InvalidArgument, codes.AlreadyExists, codes.PermissionDenied:
+			fmt.Fprintf(stderr, "sw-block volume restore: %s: refused: %v; the new volume exists but is not placed; to undo it: %s\n", step, err, abort)
+			return ops.VolumeStatusExitInvalid
+		}
+		return unknown(step, err)
+	}
+	fmt.Fprintf(stdout, "sw-block volume restore: %s holds %s's snapshot %s; starting it\n", v.VolumeID, o.Source, shQuote(o.Snapshot))
+	if code := volumeStart(ctx, env, v, o.Start, stdout, stderr); code != 0 {
+		fmt.Fprintf(stderr, "sw-block volume restore: %s\n", ways)
+		return code
+	}
+	return 0
+}
+
+// volumeRestoreAbort is the one way back: it stops and disables the new
+// volume's unit, removes its settings, then deletes it (an abort is a
+// delete: the name is tombstoned, never created again) and releases the
+// source snapshot's dependent. Every step checks first, so an abort
+// interrupted anywhere is finished by running it again.
+func volumeRestoreAbort(ctx context.Context, env verbEnv, o restoreOpts, stdout, stderr io.Writer) int {
+	t := o.New.VolumeID
+	unit := volumeUnit(t)
+	again := fmt.Sprintf("sudo sw-block volume restore %s --snapshot %s --as %s --abort", o.Source, shQuote(o.Snapshot), t)
+	fail := func(step string, err error) int {
+		fmt.Fprintf(stderr, "sw-block volume restore --abort: %s: %v; run it again: %s\n", step, err, again)
+		return 1
+	}
+	src, err := readEnvFile(filepath.Join(env.EtcDir, o.Source+".env"))
+	if err != nil {
+		return fail("settings", fmt.Errorf("the source's settings: %w (the abort needs its master and chunk filer)", err))
+	}
+	if err := env.step(stdout, "unit", "stop and disable "+unit); err != nil {
+		return fail("unit", err)
+	}
+	if st, serr := unitState(ctx, env, unit); serr != nil {
+		return fail("unit", serr)
+	} else if !unitStopped(st) {
+		if out, err := env.Systemctl(ctx, "disable", "--now", unit); err != nil {
+			return fail("unit", fmt.Errorf("%v: %s", err, out))
+		}
+	} else if out, err := env.Systemctl(ctx, "disable", unit); err != nil && !strings.Contains(out, "not loaded") {
+		return fail("unit", fmt.Errorf("%v: %s", err, out))
+	}
+	if err := env.step(stdout, "settings", "remove "+filepath.Join(env.EtcDir, t+".env")); err != nil {
+		return fail("settings", err)
+	}
+	if err := os.Remove(filepath.Join(env.EtcDir, t+".env")); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fail("settings", err)
+	}
+	if err := env.step(stdout, "delete", fmt.Sprintf("delete %s (then release %s's snapshot %s)", t, o.Source, shQuote(o.Snapshot))); err != nil {
+		return fail("delete", err)
+	}
+	master, filer := src["SWB_MASTER_ADDR"], []string{"--chunk-filer", src["SWB_CHUNK_FILER"], "--chunk-path", src["SWB_CHUNK_PATH"], "--timeout", o.Timeout.String()}
+	rctx, cancel := context.WithTimeout(ctx, o.Timeout)
+	_, rerr := resolveVolumeID(rctx, master, t)
+	cancel()
+	if status.Code(rerr) == codes.NotFound {
+		// The master never recorded T: the restore was refused before it
+		// wrote anything (the master undid it), so there is nothing to delete.
+		fmt.Fprintf(stdout, "sw-block volume restore --abort: the master has no %s: the restore never created it; nothing to undo\n", t)
+		return 0
+	}
+	if rerr != nil {
+		return fail("delete", fmt.Errorf("resolve %s at the master: %w", t, rerr))
+	}
+	// T with its first HEAD: volume-delete (the master marks it deleting,
+	// then the dependent is released). T without HEAD (the restore never
+	// finished): release, which tombstones T first, then releases. Either
+	// way the dependent goes only after T can no longer serve, and the name
+	// is never created again.
+	code, ecode, msg := runChunkStep(runOpsVolumeDelete, append([]string{"--volume", t, "--master", master, "--request-id", derivedID("abort", t, o.Source, o.Snapshot)}, filer...))
+	if code != 0 && ecode == "volume_not_found" {
+		code, ecode, msg = runChunkStep(runOpsRelease, append([]string{"--source", o.Source, "--target", t, "--master", master}, filer...))
+	}
+	if code != 0 {
+		return fail("delete", fmt.Errorf("exit %d: %s %s", code, ecode, msg))
+	}
+	fmt.Fprintf(stdout, "sw-block volume restore --abort: %s is deleted (its name is not reused); %s's snapshot %s is released\n", t, o.Source, shQuote(o.Snapshot))
+	return 0
+}
+
+// runChunkStep runs one ops chunk command in-process and returns its exit
+// code, its JSON error code and its log line.
+func runChunkStep(cmd func(args []string, stdout, stderr io.Writer) int, args []string) (int, string, string) {
+	var out, errb bytes.Buffer
+	code := cmd(args, &out, &errb)
+	var e chunkErrBody
+	if code != 0 {
+		_ = json.Unmarshal(bytes.TrimSpace(out.Bytes()), &e)
+	}
+	return code, e.Code, strings.TrimSpace(errb.String())
+}
+
+// runOpsVolumeDelete and runOpsRelease are ops chunk volume-delete and ops
+// chunk release, run in-process (variables so tests can stand in for them).
+var (
+	runOpsVolumeDelete = chunkVolumeDelete
+	runOpsRelease      = chunkRelease
+)
+
+// restoreRefusal maps a refused restore create to its JSON code (the codes
+// ops chunk restore reports); "" for an outcome a re-run may change.
+func restoreRefusal(err error) string {
+	switch status.Code(err) {
+	case codes.NotFound:
+		return "snapshot_not_found"
+	case codes.AlreadyExists:
+		return "target_exists"
+	case codes.InvalidArgument:
+		return codeBadRequestCLI
+	case codes.FailedPrecondition:
+		return "not_admitted"
+	}
+	return ""
+}
+
+// workspaceBindPlace dials the master and records the new volume's binding
+// and placement (bindAndPlace, the calls ops volume create makes).
+var workspaceBindPlace = func(ctx context.Context, master string, b *control.WorkspaceBinding, replica string) (string, error) {
+	conn, err := link.DialMasterFromEnv(master)
+	if err != nil {
+		return "connect", err
+	}
+	defer conn.Close()
+	return bindAndPlace(ctx, control.NewWorkspaceServiceClient(conn), b, replica)
+}
