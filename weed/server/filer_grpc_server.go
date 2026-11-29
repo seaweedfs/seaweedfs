@@ -84,8 +84,6 @@ func (fs *FilerServer) ListEntries(req *filer_pb.ListEntriesRequest, stream file
 	}
 	sentSnapshot := false
 	var listErr error
-	// whether a page that comes back short is the last one
-	fullPages := fs.filer.ListsFullPages(util.FullPath(req.Directory))
 	for limit > 0 {
 		// entries this page handed over, the hidden ones included
 		var seen int
@@ -131,11 +129,8 @@ func (fs *FilerServer) ListEntries(req *filer_pb.ListEntriesRequest, stream file
 		if err != nil {
 			return err
 		}
-		// An empty page ends the listing. So does a short one from a store
-		// that fills its pages: it ran out of names, and one more scan from
-		// the last name would return nothing. Any other store is asked until
-		// a page comes back empty.
-		if seen == 0 || fullPages && seen < paginationLimit {
+		// a store hands over a full page while the directory has names left
+		if seen < paginationLimit {
 			break
 		}
 

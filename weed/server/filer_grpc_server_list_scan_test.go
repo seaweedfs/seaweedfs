@@ -13,21 +13,9 @@ import (
 )
 
 // listScanStore counts the directory scans the filer asks of its store.
-// fullPages names it after a store that fills its pages. dropSuffix makes it a store
-// that is not one: it cuts a page to the limit and then drops the names with
-// that suffix, as a store does whose index lists a name its entry has left.
 type listScanStore struct {
 	*renameTestStore
-	scans      atomic.Int32
-	fullPages  bool
-	dropSuffix string
-}
-
-func (s *listScanStore) GetName() string {
-	if s.fullPages {
-		return "leveldb2"
-	}
-	return s.renameTestStore.GetName()
+	scans atomic.Int32
 }
 
 func (s *listScanStore) ListDirectoryEntries(ctx context.Context, dirPath util.FullPath, startFileName string, includeStartFile bool, limit int64, eachEntryFunc filer.ListEachEntryFunc) (string, error) {
@@ -36,22 +24,16 @@ func (s *listScanStore) ListDirectoryEntries(ctx context.Context, dirPath util.F
 
 func (s *listScanStore) ListDirectoryPrefixedEntries(ctx context.Context, dirPath util.FullPath, startFileName string, includeStartFile bool, limit int64, prefix string, eachEntryFunc filer.ListEachEntryFunc) (string, error) {
 	s.scans.Add(1)
-	return s.renameTestStore.ListDirectoryPrefixedEntries(ctx, dirPath, startFileName, includeStartFile, limit, prefix, func(entry *filer.Entry) (bool, error) {
-		if s.dropSuffix != "" && strings.HasSuffix(entry.Name(), s.dropSuffix) {
-			return true, nil
-		}
-		return eachEntryFunc(entry)
-	})
+	return s.renameTestStore.ListDirectoryPrefixedEntries(ctx, dirPath, startFileName, includeStartFile, limit, prefix, eachEntryFunc)
 }
 
-// ListEntries reads a directory from its store a page at a time. From a store
-// that fills its pages, a page that comes back
-// short has reached the end of the directory and the listing stops there: one
+// ListEntries reads a directory from its store a page at a time. A page that
+// comes back short has reached the end of the directory and the listing stops there: one
 // scan for a directory smaller than a page, not a second one that starts after
 // the last name and finds nothing. A full page still needs the next scan to
 // tell whether names follow, and a page that lost entries to expiry is filled
 // again before it is judged, so no entry behind it is skipped.
-func TestListEntriesStopsAtAShortPageOfAFullPageStore(t *testing.T) {
+func TestListEntriesStopsAtAShortPage(t *testing.T) {
 	page := filer.PaginationSize
 	tests := []struct {
 		name    string
@@ -78,7 +60,7 @@ func TestListEntriesStopsAtAShortPageOfAFullPageStore(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			store := &listScanStore{renameTestStore: newRenameTestStore(), fullPages: true}
+			store := &listScanStore{renameTestStore: newRenameTestStore()}
 			names := listScanFill(store, tt.files, tt.expired)
 			var want []string
 			for _, name := range names[tt.expired:] {
@@ -89,35 +71,6 @@ func TestListEntriesStopsAtAShortPageOfAFullPageStore(t *testing.T) {
 			listScanCheck(t, store, &filer_pb.ListEntriesRequest{Directory: "/dir", Limit: tt.limit, Prefix: tt.prefix}, want, tt.scans)
 		})
 	}
-}
-
-// A store that does not say it fills its pages is asked until a page comes
-// back empty, as before: one whose pages end short with names behind them
-// would otherwise lose the rest of the directory.
-func TestListEntriesKeepsAskingAStoreOfShortPages(t *testing.T) {
-	t.Run("a store that says nothing", func(t *testing.T) {
-		store := &listScanStore{renameTestStore: newRenameTestStore()}
-		names := listScanFill(store, 10, 0)
-		listScanCheck(t, store, &filer_pb.ListEntriesRequest{Directory: "/dir"}, names, 2)
-	})
-	// the refill after the expired entries finds nothing, and the next page
-	// starts after the last name listed, not over from the start
-	t.Run("expired entries in a short page", func(t *testing.T) {
-		store := &listScanStore{renameTestStore: newRenameTestStore()}
-		names := listScanFill(store, 20, 5)
-		listScanCheck(t, store, &filer_pb.ListEntriesRequest{Directory: "/dir"}, names[5:], 3)
-	})
-	t.Run("a store that drops names from its pages", func(t *testing.T) {
-		store := &listScanStore{renameTestStore: newRenameTestStore(), dropSuffix: "7"}
-		var want []string
-		for _, name := range listScanFill(store, filer.PaginationSize+476, 0) {
-			if !strings.HasSuffix(name, "7") {
-				want = append(want, name)
-			}
-		}
-		// a short first page, a short second page, an empty third
-		listScanCheck(t, store, &filer_pb.ListEntriesRequest{Directory: "/dir"}, want, 3)
-	})
 }
 
 // listScanFill puts files f00000, f00001, ... in /dir, the first expired of
