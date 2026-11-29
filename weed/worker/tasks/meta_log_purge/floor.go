@@ -12,6 +12,7 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3lifecycle"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3lifecycle/dailyrun"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3lifecycle/dispatcher"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3lifecycle/engine"
@@ -135,6 +136,21 @@ func maxLifecycleTTL(ctx context.Context, client filer_pb.SeaweedFilerClient) (t
 	if len(parseErrors) > 0 {
 		return 0, fmt.Errorf("lifecycle configuration of bucket %s: %w", parseErrors[0].Bucket, parseErrors[0].Err)
 	}
+	// AllActivePriorStates activates disabled rules too.
+	enabled := inputs[:0]
+	for _, in := range inputs {
+		var rules []*s3lifecycle.Rule
+		for _, rule := range in.Rules {
+			if rule != nil && rule.Status == s3lifecycle.StatusEnabled {
+				rules = append(rules, rule)
+			}
+		}
+		if len(rules) > 0 {
+			in.Rules = rules
+			enabled = append(enabled, in)
+		}
+	}
+	inputs = enabled
 	if len(inputs) == 0 {
 		return 0, nil
 	}

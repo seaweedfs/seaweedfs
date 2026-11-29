@@ -225,6 +225,22 @@ func TestPurgeKeepsLogForHugeLifecycleTTL(t *testing.T) {
 	}
 }
 
+func TestPurgeIgnoresDisabledLifecycleRule(t *testing.T) {
+	f := newFakeFiler(t)
+	runNow := time.Now().UTC()
+	old := dayName(runNow.Add(-20 * day))
+	f.logDay(old)
+	disabled := strings.Replace(lifecycle30Days, "<Status>Enabled</Status>", "<Status>Disabled</Status>", 1)
+	f.putEntry("/buckets", &filer_pb.Entry{Name: "b", IsDirectory: true, Extended: map[string][]byte{scheduler.BucketLifecycleConfigurationXMLKey: []byte(disabled)}})
+	result, err := purge(context.Background(), f.adminClient(), 7*day, runNow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fmt.Sprint(result.purged) != fmt.Sprint([]string{old}) || result.reason != "min_retention_days" {
+		t.Fatalf("purged %v (%s), want %s", result.purged, result.reason, old)
+	}
+}
+
 func TestPurgeStopsOnUnreadableCursor(t *testing.T) {
 	f := newFakeFiler(t)
 	runNow := time.Now().UTC()
