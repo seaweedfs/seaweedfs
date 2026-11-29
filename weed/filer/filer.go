@@ -1085,7 +1085,9 @@ func (f *Filer) FindEntry(ctx context.Context, p util.FullPath) (entry *Entry, e
 				return nil, filer_pb.ErrNotFound
 			}
 		} else if entry.Crtime.Add(time.Duration(entry.TtlSec) * time.Second).Before(time.Now()) {
-			f.Store.DeleteOneEntry(ctx, entry)
+			if delErr := f.deleteIfExpired(ctx, p); delErr != nil {
+				return nil, fmt.Errorf("delete expired %s: %w", p, delErr)
+			}
 			return nil, filer_pb.ErrNotFound
 		}
 	}

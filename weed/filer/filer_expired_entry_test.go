@@ -2,10 +2,12 @@ package filer
 
 import (
 	"context"
+	"errors"
 	"os"
 	"testing"
 	"time"
 
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
@@ -163,5 +165,53 @@ func TestDeleteExpiredEntryRemovesAnExpiredS3Object(t *testing.T) {
 	}
 	if store.getEntry(string(p)) != nil {
 		t.Fatal("expired S3 object kept")
+	}
+}
+
+// A lookup through another filer on the same store meets an expired row that
+// this filer's writer is replacing: the lookup's delete re-reads in a
+// transaction the replacement makes it refuse.
+func TestFindEntryKeepsAReplacementFromAnotherFiler(t *testing.T) {
+	f, _ := newTestFilerWithStubStore(t)
+	store := newVersionedStore()
+	f.Store = NewFilerStoreWrapper(store)
+	other := NewFilerStoreWrapper(store)
+	ctx := context.Background()
+	p := util.FullPath("/logs/current")
+	old := time.Now().Add(-time.Hour)
+
+	if err := other.InsertEntry(ctx, &Entry{FullPath: p, Attr: Attr{Mode: 0o644, Crtime: old, Mtime: old, TtlSec: 120}}); err != nil {
+		t.Fatal(err)
+	}
+	ran := store.once(t, "r"+string(p), func() error {
+		return other.InsertEntry(ctx, &Entry{FullPath: p, Attr: Attr{Mode: 0o644, Crtime: time.Now(), Mtime: time.Now(), TtlSec: 120}})
+	})
+	if _, err := f.FindEntry(ctx, p); !errors.Is(err, filer_pb.ErrNotFound) {
+		t.Fatalf("lookup of the expired row: %v", err)
+	}
+	if !*ran {
+		t.Fatal("the expired row was not re-read in a transaction")
+	}
+	if store.getEntry(string(p)) == nil {
+		t.Fatal("replacement written through another filer removed")
+	}
+}
+
+type failingDeleteStore struct {
+	*stubFilerStore
+}
+
+func (s *failingDeleteStore) DeleteEntry(context.Context, util.FullPath) error {
+	return errors.New("store unavailable")
+}
+
+func TestFindEntryReportsAFailedExpiryDelete(t *testing.T) {
+	f, stub := newTestFilerWithStubStore(t)
+	f.Store = NewFilerStoreWrapper(&failingDeleteStore{stubFilerStore: stub})
+	p := util.FullPath("/logs/old")
+	putSweepTestEntry(t, stub, string(p), false, 120, time.Now().Add(-time.Hour))
+
+	if _, err := f.FindEntry(context.Background(), p); err == nil || errors.Is(err, filer_pb.ErrNotFound) {
+		t.Fatalf("lookup hid a failed delete of the expired row: %v", err)
 	}
 }
