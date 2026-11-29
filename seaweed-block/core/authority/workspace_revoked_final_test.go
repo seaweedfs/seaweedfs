@@ -2,6 +2,7 @@ package authority
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 )
@@ -9,7 +10,8 @@ import (
 func TestRevokingRenewalIsFinalOnlyAfterRecordedAck(t *testing.T) {
 	for _, recorded := range []bool{false, true} {
 		clock := newTestClock()
-		p := newLeasePublisher(t, &failingStore{}, time.Second, clock)
+		store := &failingStore{}
+		p := newLeasePublisher(t, store, time.Second, clock)
 		bindAndGrant(t, p, "v", "r")
 		ctx := context.Background()
 		if e := p.BeginWorkspaceRevocation(ctx, "v", "r", 1); e != nil {
@@ -23,11 +25,18 @@ func TestRevokingRenewalIsFinalOnlyAfterRecordedAck(t *testing.T) {
 		for _, at := range []float64{0, 100} {
 			clock.at(at)
 			l, e := p.RenewWorkspaceLease(ctx, "v", "r", 1)
-			if recorded && e == nil {
+			if recorded && !errors.Is(e, ErrWorkspaceRevoked) {
 				t.Fatalf("recorded ACK got another revoking grant at %.0f: %+v", at, l)
 			}
 			if !recorded && (e != nil || !l.Revoking) {
 				t.Fatalf("unrecorded revoke changed its retryable drain answer: %+v %v", l, e)
+			}
+		}
+		if recorded {
+			disk := &failingStore{records: []DurableRecord{store.records[len(store.records)-1]}}
+			again := newLeasePublisher(t, disk, time.Second, clock)
+			if _, e := again.RenewWorkspaceLease(ctx, "v", "r", 1); !errors.Is(e, ErrWorkspaceRevoked) {
+				t.Fatalf("reloaded ACK was not final: %v", e)
 			}
 		}
 	}

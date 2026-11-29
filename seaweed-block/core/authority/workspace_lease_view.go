@@ -2,10 +2,15 @@ package authority
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"time"
 )
+
+// ErrWorkspaceRevoked means this line's revocation stop is durably recorded.
+// Restarting that holder cannot restore its lease.
+var ErrWorkspaceRevoked = errors.New("workspace lease: revocation ACK is recorded")
 
 // leaseDerived is the part of a volume's lease view that is a pure function
 // of published publisher state (derive). Writers recompute it under
@@ -19,6 +24,7 @@ type leaseDerived struct {
 	issuedHost    string // NewHost of the issued move that minted the line; "" if none
 	leasePresent  bool
 	revoking      bool
+	ackRecorded   bool
 	movePending   bool // the last workspace move is reserved, not issued
 	uncertain     bool // a workspace write of the volume failed (INV-AUTH-UNCERTAIN-001)
 	storeless     bool
@@ -47,6 +53,7 @@ func (p *Publisher) deriveLeaseLocked(volume string) leaseDerived {
 		d.issuedHost, d.ownerFromMove = line.info.ServerID, line.info.OwnerFromMove
 	}
 	if s := p.workspace[volume]; s != nil {
+		d.ackRecorded = s.Ack != nil && s.Ack.ReplicaID == d.replica && s.Ack.Epoch == d.epoch
 		d.movePending = len(s.Moves) > 0 && !s.Moves[len(s.Moves)-1].Issued
 		if s.Lease != nil {
 			d.leasePresent, d.revoking, d.horizon, d.lease = true, s.Lease.Revoking, s.Lease.ExpiresAtNS, *s.Lease
@@ -241,6 +248,10 @@ func (p *Publisher) RenewWorkspaceLease(ctx context.Context, volume, holder stri
 	if lv == nil || !lv.d.bound || lv.d.replica != holder || lv.d.epoch != epoch {
 		unlock()
 		return WorkspaceLease{}, fmt.Errorf("workspace lease: stale authority")
+	}
+	if lv.d.revoking && lv.d.ackRecorded {
+		unlock()
+		return WorkspaceLease{}, ErrWorkspaceRevoked
 	}
 	if lv.d.movePending {
 		unlock()

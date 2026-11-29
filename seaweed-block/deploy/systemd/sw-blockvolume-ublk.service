@@ -71,7 +71,7 @@ ExecStart=/usr/local/bin/blockvolume \
 KillSignal=SIGTERM
 TimeoutStopSec=30s
 Restart=on-failure
-RestartPreventExitStatus=78
+RestartPreventExitStatus=78 79
 RestartSec=5s
 
 NoNewPrivileges=true
