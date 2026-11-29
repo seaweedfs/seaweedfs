@@ -131,6 +131,23 @@ func TestFilerGrpcMetricsCountAMissAsNotFound(t *testing.T) {
 	}
 }
 
+// A handler that returns its context's error reaches the client as Canceled or
+// DeadlineExceeded, and is counted so, wrapped or not.
+func TestFilerGrpcMetricsCountContextErrorsAsTheClientSeesThem(t *testing.T) {
+	for err, want := range map[error]string{
+		context.Canceled:                                              "Canceled",
+		context.DeadlineExceeded:                                      "DeadlineExceeded",
+		fmt.Errorf("batch: %w", context.Canceled):                     "Canceled",
+		fmt.Errorf("cache: %w", context.DeadlineExceeded):             "DeadlineExceeded",
+		fmt.Errorf("op: %w", status.Error(codes.Aborted, "conflict")): "Aborted",
+		errors.New("plain"):                                           "Unknown",
+	} {
+		if got := filerGrpcCodeLabel(err); got != want {
+			t.Errorf("filerGrpcCodeLabel(%v) = %q, want %q", err, got, want)
+		}
+	}
+}
+
 func TestFilerGrpcMethodLabel(t *testing.T) {
 	for full, want := range map[string]string{
 		"/filer_pb.SeaweedFiler/CreateEntry":              "CreateEntry",

@@ -72,5 +72,9 @@ func filerGrpcCodeLabel(err error) string {
 	if errors.Is(err, filer_pb.ErrNotFound) {
 		return codes.NotFound.String()
 	}
-	return status.Code(err).String()
+	s, ok := status.FromError(err)
+	if !ok {
+		s = status.FromContextError(err)
+	}
+	return s.Code().String()
 }
