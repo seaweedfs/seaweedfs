@@ -33,7 +33,7 @@ const stopRecoveryPoint = "recovery point in the object store: the cut at %s; wr
 
 const volumeUsage = `usage: sudo sw-block volume start <volume> [flags]
        sudo sw-block volume stop <volume> [--force] [--no-cut] [--timeout 2m]
-       sudo sw-block volume backup <volume> [--name S]
+       sudo sw-block volume backup <volume> --name S
        sudo sw-block volume restore <volume> --snapshot S --as <new> [start flags for <new>]
        sudo sw-block volume restore <volume> --snapshot S --as <new> --abort
 
@@ -48,8 +48,8 @@ stop: refuses while a guest is connected (unless --force), takes a cut,
 refuses when the cut failed or its outcome is unknown (unless --no-cut),
 stops the unit, and ends with: "` + stopRecoveryPoint + `".
 
-backup: a named snapshot of a running walstore-chunk volume (the name is
-printed; the same command with the same --name resumes it, never a second).
+backup: a named snapshot of a running walstore-chunk volume (--name is
+required; the same command with the same --name resumes it, never a second).
 
 restore: the snapshot into a new volume on this host (same master and chunk
 filer as the source), then volume start for it. Interrupted anywhere, the
@@ -116,7 +116,7 @@ func runVolume(args []string, stdout, stderr io.Writer) int {
 	defer cancel()
 	switch args[0] {
 	case "backup":
-		o, err := parseVolumeBackup(args[1:], env.Now(), stderr)
+		o, err := parseVolumeBackup(args[1:], stderr)
 		if err != nil {
 			return ops.VolumeStatusExitInvalid
 		}

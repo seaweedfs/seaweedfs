@@ -44,11 +44,11 @@ type backupOpts struct {
 	Timeout      time.Duration
 }
 
-func parseVolumeBackup(args []string, now time.Time, stderr io.Writer) (backupOpts, error) {
+func parseVolumeBackup(args []string, stderr io.Writer) (backupOpts, error) {
 	fs := flag.NewFlagSet("sw-block volume backup", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	var o backupOpts
-	fs.StringVar(&o.Name, "name", "", "snapshot name (default backup-<UTC time>, printed; give it again to resume)")
+	fs.StringVar(&o.Name, "name", "", "snapshot name (required: the same --name resumes this backup)")
 	fs.DurationVar(&o.Timeout, "timeout", 5*time.Minute, "bound on the snapshot")
 	if err := fs.Parse(volumeArgsFirst(args)); err != nil {
 		return o, err
@@ -59,7 +59,11 @@ func parseVolumeBackup(args []string, now time.Time, stderr io.Writer) (backupOp
 	}
 	o.Volume = fs.Arg(0)
 	if o.Name == "" {
-		o.Name = "backup-" + now.UTC().Format("20060102T150405Z")
+		// No generated default: a name chosen by the command is lost with
+		// its terminal, and the same command could not find that snapshot
+		// again. The operator's name is what a re-run resumes.
+		fmt.Fprintln(stderr, "sw-block volume backup: --name is required (the same command with the same --name resumes the backup)")
+		return o, errors.New("--name is required")
 	}
 	return o, nil
 }
@@ -309,6 +313,18 @@ func volumeRestore(ctx context.Context, env verbEnv, o restoreOpts, args []strin
 		fmt.Fprintln(stdout, "  already placed (an earlier run of this command)")
 	default:
 		if step, err := workspaceBindPlace(ctx, master, binding, v.ReplicaID); err != nil {
+			if status.Code(err) == codes.FailedPrecondition {
+				// The line may have been published between the read and the
+				// placement: this exact placement counts as done; anything
+				// else keeps the refusal.
+				if again, why2, qerr := restorePlaced(ctx, master, binding, v.ReplicaID); qerr == nil && again {
+					fmt.Fprintln(stdout, "  placed (published while placing)")
+					break
+				} else if qerr == nil && why2 != "" {
+					fmt.Fprintf(stderr, "sw-block volume restore: place: refused: %s; to undo it: %s\n", why2, abort)
+					return ops.VolumeStatusExitInvalid
+				}
+			}
 			switch status.Code(err) {
 			case codes.FailedPrecondition, codes.InvalidArgument, codes.AlreadyExists, codes.PermissionDenied:
 				fmt.Fprintf(stderr, "sw-block volume restore: %s: refused: %v; the new volume exists but is not placed; to undo it: %s\n", step, err, abort)
@@ -368,6 +384,26 @@ func volumeRestoreAbort(ctx context.Context, env verbEnv, o restoreOpts, stdout,
 	case rec.GetVolumeId() != t || rec.GetSourceVolume() != o.Source || rec.GetSourceSnapshot() != o.Snapshot || rec.GetCreateRequestId() != derivedID("restore", t, o.Source, o.Snapshot):
 		fmt.Fprintf(stderr, "sw-block volume restore --abort: verify: refused: %s is not the target of this restore (the master records source %q, snapshot %q, request %q); nothing was changed\n",
 			t, rec.GetSourceVolume(), rec.GetSourceSnapshot(), rec.GetCreateRequestId())
+		return ops.VolumeStatusExitInvalid
+	}
+	// And this host's T must be that target: its settings name this volume,
+	// this master and the record's layout id. Settings that name anything
+	// else are another installation; a running unit without settings cannot
+	// be confirmed. Either refuses with nothing changed. No settings and a
+	// stopped unit is an abort already past its settings step.
+	envPath := filepath.Join(env.EtcDir, t+".env")
+	if local, lerr := readEnvFile(envPath); lerr == nil {
+		if local["SWB_VOLUME_ID"] != t || local["SWB_MASTER_ADDR"] != master || !strings.Contains(" "+local["SWB_VOLUME_EXTRA_ARGS"]+" ", " --layout-id "+rec.GetLayoutId()+" ") {
+			fmt.Fprintf(stderr, "sw-block volume restore --abort: verify: refused: %s on this host is another installation (settings name volume %q, master %q, %q; the target is layout %s at %s); nothing was changed\n",
+				envPath, local["SWB_VOLUME_ID"], local["SWB_MASTER_ADDR"], local["SWB_VOLUME_EXTRA_ARGS"], rec.GetLayoutId(), master)
+			return ops.VolumeStatusExitInvalid
+		}
+	} else if !errors.Is(lerr, os.ErrNotExist) {
+		return fail("verify", fmt.Errorf("read %s: %w (nothing was changed)", envPath, lerr))
+	} else if st, serr := unitState(ctx, env, unit); serr != nil {
+		return fail("verify", fmt.Errorf("%s's state: %w (nothing was changed)", unit, serr))
+	} else if !unitStopped(st) {
+		fmt.Fprintf(stderr, "sw-block volume restore --abort: verify: refused: %s is %s but has no settings, so it cannot be confirmed as this restore's target; nothing was changed\n", unit, st)
 		return ops.VolumeStatusExitInvalid
 	}
 	if err := env.step(stdout, "unit", "stop and disable "+unit); err != nil {
@@ -458,22 +494,27 @@ func restoreRefusal(err error) string {
 	return ""
 }
 
-// restorePlaced reads the volume's placement at the master
-// (QueryWorkspace): placed when its authority line is this replica's and a
-// live binding names this server and these addresses; why is set when a
-// line exists for anything else; neither when no line exists yet (an
-// identical placement is then accepted again).
+// restorePlaced reads the volume's published authority line at the master
+// (QueryVolumeStatus: the publisher's line itself, which exists before any
+// lease is granted on it) and its bindings (QueryWorkspace): placed when
+// the line is this replica's and a live binding names this server and
+// these addresses; why is set when a line exists for anything else;
+// neither when no line is published yet (an identical placement is then
+// accepted again).
 func restorePlaced(ctx context.Context, master string, b *control.WorkspaceBinding, replica string) (placed bool, why string, err error) {
-	st, err := workspaceQuery(ctx, master, b.VolumeId)
+	line, err := volumeStatusQuery(ctx, master, b.VolumeId)
 	if err != nil {
 		return false, "", err
 	}
-	lease := st.GetLease()
-	if lease == nil {
+	if line.GetReplicaId() == "" || line.GetEpoch() == 0 {
 		return false, "", nil
 	}
-	if lease.GetReplicaId() != replica {
-		return false, fmt.Sprintf("%s's authority line is replica %q, not %q", b.VolumeId, lease.GetReplicaId(), replica), nil
+	if line.GetReplicaId() != replica {
+		return false, fmt.Sprintf("%s's authority line is replica %q, not %q", b.VolumeId, line.GetReplicaId(), replica), nil
+	}
+	st, err := workspaceQuery(ctx, master, b.VolumeId)
+	if err != nil {
+		return false, "", err
 	}
 	for _, have := range st.GetBindings() {
 		if have.GetServerId() == b.ServerId && have.GetDataAddr() == b.DataAddr && have.GetCtrlAddr() == b.CtrlAddr && !have.GetRetired() {
@@ -481,6 +522,17 @@ func restorePlaced(ctx context.Context, master string, b *control.WorkspaceBindi
 		}
 	}
 	return false, fmt.Sprintf("%s's authority line has no live binding for server %s at %s/%s", b.VolumeId, b.ServerId, b.DataAddr, b.CtrlAddr), nil
+}
+
+// volumeStatusQuery is the master's QueryVolumeStatus: the publisher's
+// current authority line for the volume.
+var volumeStatusQuery = func(ctx context.Context, master, volume string) (*control.StatusResponse, error) {
+	conn, err := link.DialMasterFromEnv(master)
+	if err != nil {
+		return nil, err
+	}
+	defer conn.Close()
+	return control.NewEvidenceServiceClient(conn).QueryVolumeStatus(ctx, &control.StatusRequest{VolumeId: volume})
 }
 
 // workspaceQuery is the master's QueryWorkspace.

@@ -107,6 +107,7 @@ func newSnapHolder(t *testing.T) *snapHolder {
 type restoreMaster struct {
 	control.UnimplementedLifecycleServiceServer
 	control.UnimplementedWorkspaceServiceServer
+	control.UnimplementedEvidenceServiceServer
 	mu        sync.Mutex
 	vols      map[string]*restoreRec
 	ids       map[string]layout.VolumeID // layout ids the master minted
@@ -142,8 +143,10 @@ func (m *restoreMaster) CreateVolume(ctx context.Context, q *control.CreateVolum
 	}
 	r, ok := m.vols[q.VolumeId]
 	switch {
-	case ok && (r.req != q.CreateRequestId || r.deleted):
-		return nil, status.Error(codes.AlreadyExists, "the name exists (another request, or deleted)")
+	case ok && r.req != q.CreateRequestId:
+		return nil, status.Error(codes.AlreadyExists, "create volume: vol-r is bound to another restore request")
+	case ok && r.deleted: // as the master answers a deleting target
+		return nil, status.Error(codes.FailedPrecondition, "restore target: "+layout.ErrVolumeDeleting.Error())
 	case !ok:
 		r = &restoreRec{source: q.SourceVolume, snap: q.SourceSnapshot, req: q.CreateRequestId}
 		m.vols[q.VolumeId] = r
@@ -166,8 +169,8 @@ func (m *restoreMaster) CreateVolume(ctx context.Context, q *control.CreateVolum
 		// The store and the dependent: the catalog's own restore. A tombstoned
 		// or existing target is the catalog's refusal.
 		if _, err := m.cat.Restore(ctx, m.src, "s1", chunkstore.VolumeRef{Name: q.VolumeId, ID: m.ids[q.VolumeId]}); err != nil {
-			if errors.Is(err, layout.ErrExists) {
-				return nil, status.Error(codes.AlreadyExists, "restore target: "+err.Error())
+			if errors.Is(err, layout.ErrExists) || errors.Is(err, layout.ErrVolumeDeleting) {
+				return nil, status.Error(codes.FailedPrecondition, "restore target: "+err.Error()) // the master's mapping
 			}
 			return nil, status.Error(codes.Internal, err.Error())
 		}
@@ -246,6 +249,14 @@ func (m *restoreMaster) PlaceWorkspace(_ context.Context, q *control.WorkspacePl
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.places++
+	if m.failNext == "publish-race" || m.failNext == "publish-race-other" { // the line is published just before this placement lands
+		rep := q.ReplicaId
+		if m.failNext == "publish-race-other" {
+			rep = "r1"
+		}
+		m.failNext = ""
+		m.placed[q.VolumeId], m.published[q.VolumeId] = rep, true
+	}
 	if m.published[q.VolumeId] { // RecordWorkspacePlacement once a line exists
 		return nil, status.Error(codes.FailedPrecondition, "workspace placement: volume already assigned; use move")
 	}
@@ -263,12 +274,23 @@ func (m *restoreMaster) PlaceWorkspace(_ context.Context, q *control.WorkspacePl
 func (m *restoreMaster) QueryWorkspace(_ context.Context, q *control.WorkspaceVolume) (*control.WorkspaceStatus, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	// Bindings only: no holder ever renews here, so no lease is granted,
+	// the interval a published line spends before its first lease.
 	out := &control.WorkspaceStatus{}
 	if b, ok := m.bound[q.GetVolumeId()]; ok {
 		out.Bindings = append(out.Bindings, b)
 	}
+	return out, nil
+}
+
+// QueryVolumeStatus is the publisher's line: present once published,
+// whether or not a lease was granted on it.
+func (m *restoreMaster) QueryVolumeStatus(_ context.Context, q *control.StatusRequest) (*control.StatusResponse, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := &control.StatusResponse{VolumeId: q.GetVolumeId()}
 	if m.published[q.GetVolumeId()] {
-		out.Lease = &control.WorkspaceLeaseFact{VolumeId: q.GetVolumeId(), ReplicaId: m.placed[q.GetVolumeId()], Epoch: 1}
+		out.ReplicaId, out.Epoch, out.Assigned = m.placed[q.GetVolumeId()], 1, true
 	}
 	return out, nil
 }
@@ -295,6 +317,7 @@ func serveRestoreMaster(t *testing.T) (*restoreMaster, string) {
 	server := grpc.NewServer()
 	control.RegisterLifecycleServiceServer(server, m)
 	control.RegisterWorkspaceServiceServer(server, m)
+	control.RegisterEvidenceServiceServer(server, m)
 	go func() { _ = server.Serve(lis) }()
 	t.Cleanup(server.Stop)
 	return m, lis.Addr().String()
@@ -357,7 +380,7 @@ func sourceEnv(t *testing.T, env verbEnv, master, status string, chunk bool) {
 
 func runBackup(env verbEnv, args ...string) (int, string, string) {
 	var out, errb bytes.Buffer
-	o, err := parseVolumeBackup(args, env.Now(), &errb)
+	o, err := parseVolumeBackup(args, &errb)
 	if err != nil {
 		return 2, out.String(), errb.String()
 	}
@@ -430,7 +453,12 @@ func TestVolumeBackupTakesOneSnapshotAndRerunReplays(t *testing.T) {
 	env := h.env(t)
 	sh := newSnapHolder(t)
 	sourceEnv(t, env, "127.0.0.1:1", strings.TrimPrefix(sh.srv.URL, "http://"), true)
-	code, out, errs := runBackup(env, "vol-a")
+	// No generated default: without --name the command refuses before
+	// any request (a name it chose would be lost with its terminal).
+	if code, _, errs := runBackup(env, "vol-a"); code != 2 || !strings.Contains(errs, "--name is required") || sh.posts != 0 {
+		t.Fatalf("no --name: %d %s (posts %d)", code, errs, sh.posts)
+	}
+	code, out, errs := runBackup(env, "vol-a", "--name", "backup-20261128T230000Z")
 	if code != 0 || !strings.Contains(out, "snapshot backup-20261128T230000Z of vol-a") || !strings.Contains(out, "sudo sw-block volume restore vol-a --snapshot backup-20261128T230000Z --as <new>") {
 		t.Fatalf("backup: %d\n%s\n%s", code, out, errs)
 	}
@@ -502,16 +530,16 @@ func TestVolumeBackupRefusals(t *testing.T) {
 	h := newFakeHost(t)
 	env := h.env(t)
 	sh := newSnapHolder(t)
-	if code, _, errs := runBackup(env, "vol-a"); code != 2 || !strings.Contains(errs, "was vol-a started") {
+	if code, _, errs := runBackup(env, "vol-a", "--name", "n1"); code != 2 || !strings.Contains(errs, "was vol-a started") {
 		t.Fatalf("unknown volume: %d %s", code, errs)
 	}
 	sourceEnv(t, env, "127.0.0.1:1", strings.TrimPrefix(sh.srv.URL, "http://"), false)
-	if code, _, errs := runBackup(env, "vol-a"); code != 2 || !strings.Contains(errs, "is walstore") || sh.posts != 0 {
+	if code, _, errs := runBackup(env, "vol-a", "--name", "n1"); code != 2 || !strings.Contains(errs, "is walstore") || sh.posts != 0 {
 		t.Fatalf("walstore: %d %s", code, errs)
 	}
 	sourceEnv(t, env, "127.0.0.1:1", strings.TrimPrefix(sh.srv.URL, "http://"), true)
 	sh.mode = "refuse"
-	if code, _, errs := runBackup(env, "vol-a"); code != 2 || !strings.Contains(errs, "not_primary") {
+	if code, _, errs := runBackup(env, "vol-a", "--name", "n1"); code != 2 || !strings.Contains(errs, "not_primary") {
 		t.Fatalf("refused: %d %s", code, errs)
 	}
 	sh.mode = ""
@@ -650,8 +678,10 @@ func TestVolumeRestoreCrashTableBothWays(t *testing.T) {
 				if rec.ready && strings.Contains(firstAbortOut, "not-ready restore record") {
 					t.Fatalf("a deleted target is not a kept not-ready record: %s", firstAbortOut)
 				}
-				// After an abort the name is never created again.
-				if code, _, errs := runRestore(env, restoreArgs(h)...); code != 2 || !strings.Contains(errs, "target_exists") {
+				// After an abort the name is never created again: the master
+				// refuses the deleting target, and the catalog's tombstone
+				// refuses a target that never had HEAD (FailedPrecondition).
+				if code, _, errs := runRestore(env, restoreArgs(h)...); code != 2 || !strings.Contains(errs, "not_admitted") || !strings.Contains(errs, "restore target:") {
 					t.Fatalf("restore after abort: %d %s", code, errs)
 				}
 			})
@@ -833,6 +863,74 @@ func TestVolumeRestorePlacementOfAnotherLineRefuses(t *testing.T) {
 			}
 			if h.called("enable") != 0 || m.places != 0 {
 				t.Fatalf("placed or started over another line: places %d", m.places)
+			}
+		})
+	}
+}
+
+// The line published between the placement read and the placement: the
+// master refuses the placement as already assigned; this exact placement
+// counts as done and the restore starts, another replica's refuses.
+func TestVolumeRestorePublicationDuringThePlacement(t *testing.T) {
+	h, env, m, _ := restoreSetup(t)
+	m.failNext = "publish-race"
+	code, out, errs := runRestore(env, restoreArgs(h)...)
+	if code != 0 || !strings.Contains(out, "published while placing") || h.called("enable") == 0 {
+		t.Fatalf("own publication during the placement: %d %s %s", code, out, errs)
+	}
+	h2, env2, m2, _ := restoreSetup(t)
+	m2.failNext = "publish-race-other"
+	code, _, errs = runRestore(env2, restoreArgs(h2)...)
+	if code != 2 || !strings.Contains(errs, `authority line is replica "r1"`) || h2.called("enable") != 0 {
+		t.Fatalf("another replica's publication during the placement: %d %s", code, errs)
+	}
+}
+
+// --abort leaves another installation of the same name on this host alone:
+// settings naming another master or layout, or a running unit with no
+// settings, refuse before any change (no systemctl, settings kept, no
+// delete or release), even though the master's record is this restore's.
+func TestVolumeRestoreAbortRefusesAnotherLocalInstallation(t *testing.T) {
+	for _, c := range []struct {
+		name     string
+		settings func(master, layoutID string) string // "" = no settings file
+		unit     string
+		want     string
+	}{
+		{"another master", func(_, id string) string {
+			return "SWB_VOLUME_ID=vol-r\nSWB_MASTER_ADDR=10.9.9.9:9180\nSWB_VOLUME_EXTRA_ARGS=\"--layout-id " + id + "\"\n"
+		}, "active", "is another installation"},
+		{"another layout", func(master, _ string) string {
+			return "SWB_VOLUME_ID=vol-r\nSWB_MASTER_ADDR=" + master + "\nSWB_VOLUME_EXTRA_ARGS=\"--layout-id ffffffffffffffffffffffffffffffff\"\n"
+		}, "active", "is another installation"},
+		{"running unit, no settings", nil, "active", "has no settings, so it cannot be confirmed"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			h, env, m, order := restoreSetup(t)
+			if code, _, errs := runRestore(env, restoreArgs(h)...); code != 0 {
+				t.Fatal(errs)
+			}
+			src, _ := readEnvFile(filepath.Join(env.EtcDir, "vol-a.env"))
+			settings := filepath.Join(env.EtcDir, "vol-r.env")
+			if c.settings == nil {
+				_ = os.Remove(settings)
+			} else if err := os.WriteFile(settings, []byte(c.settings(src["SWB_MASTER_ADDR"], m.ids["vol-r"].String())), 0o640); err != nil {
+				t.Fatal(err)
+			}
+			h.mu.Lock()
+			h.unit, h.calls = c.unit, nil
+			h.mu.Unlock()
+			code, _, errs := runRestore(env, "vol-a", "--snapshot", "s1", "--as", "vol-r", "--abort")
+			if code != 2 || !strings.Contains(errs, c.want) || !strings.Contains(errs, "nothing was changed") {
+				t.Fatalf("%s: %d %s", c.name, code, errs)
+			}
+			if h.called("disable") != 0 || h.called("stop") != 0 || len(*order) != 0 || m.reserves != 0 {
+				t.Fatalf("changed another installation: systemctl %v, chunk steps %v", h.calls, *order)
+			}
+			if c.settings != nil {
+				if _, err := os.Stat(settings); err != nil {
+					t.Fatalf("removed another installation's settings: %v", err)
+				}
 			}
 		})
 	}
