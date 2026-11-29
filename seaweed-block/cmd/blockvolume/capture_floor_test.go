@@ -12,7 +12,7 @@ import (
 // so 60 s is refused; a program that sets it to 30 s before parsing flags
 // accepts 30 s and refuses 29 s. The refusal names the floor in force.
 func TestCaptureIntervalFloor(t *testing.T) {
-	base := append(phase150RequiredBlockvolumeArgs(), "--durable-root=/tmp/sw-block", "--durable-impl=walstore-chunk", "--chunk-filer=x:1")
+	base := append(phase150RequiredBlockvolumeArgs(), "--durable-root=/tmp/sw-block", "--durable-impl=walstore-chunk", "--workspace-lease", "--chunk-filer=x:1")
 	parse := func(iv string) error {
 		_, err := parseFlags(append(append([]string{}, base...), "--chunk-capture-interval="+iv))
 		return err

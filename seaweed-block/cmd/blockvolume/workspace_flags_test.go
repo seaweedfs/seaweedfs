@@ -12,9 +12,8 @@ func TestWorkspaceLeaseFlagIsExplicitAndChunkOnly(t *testing.T) {
 		t.Fatal("workspace lease accepted without walstore-chunk")
 	}
 	chunk := append(append([]string{}, base...), "--durable-root", t.TempDir(), "--durable-impl", "walstore-chunk", "--chunk-filer", "127.0.0.1:18888")
-	disabled, err := parseFlags(chunk)
-	if err != nil || disabled.workspaceLease {
-		t.Fatal("ordinary chunk volume opted in", err)
+	if _, err := parseFlags(chunk); err == nil {
+		t.Fatal("chunk volume started without its required workspace lease")
 	}
 	enabled, err := parseFlags(append(chunk, "--workspace-lease"))
 	if err != nil || !enabled.workspaceLease {

@@ -12,7 +12,7 @@ import (
 // (the master's workspace RPCs already do).
 func TestChunkVolumeRefusesReplicationAckAtStart(t *testing.T) {
 	base := []string{"--master", "127.0.0.1:1", "--server-id", "node-a", "--volume-id", "v1", "--replica-id", "r1", "--data-addr", "127.0.0.1:9100", "--ctrl-addr", "127.0.0.1:9101"}
-	chunk := append(append([]string{}, base...), "--durable-root", t.TempDir(), "--durable-impl", "walstore-chunk", "--chunk-filer", "127.0.0.1:18888")
+	chunk := append(append([]string{}, base...), "--durable-root", t.TempDir(), "--durable-impl", "walstore-chunk", "--workspace-lease", "--chunk-filer", "127.0.0.1:18888")
 	for _, ack := range []string{"sync-quorum", "sync-all"} {
 		_, err := parseFlags(append(append([]string{}, chunk...), "--replication-ack", ack))
 		if err == nil || !strings.Contains(err.Error(), "single-replica") || !strings.Contains(err.Error(), "RF1 only") {

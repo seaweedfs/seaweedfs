@@ -287,7 +287,11 @@ listener before it has an assignment. Without one, the status shows
 | No error in either log, and `"Epoch":0` stays | `--expected-slots-per-volume` differs from the slot count (step 2), or `--server-id` or `--replica-id` differ from the slot (step 3) |
 | blockmaster logs `authority: rejected ask ...: workspace publication: no lifecycle VolumeRecord for v1; register it (CreateVolume) before publishing` | blockmaster runs with `--lifecycle-store`: a topology slot is then not enough, the volume also needs a volume record (below) |
 
-**Workspace lease volumes (`--workspace-lease`).** Besides the steps above,
+**Workspace lease volumes (`--workspace-lease`).** The flag is required for every
+`--durable-impl=walstore-chunk` volume. Blockvolume refuses to start without it:
+unleased holders can both acknowledge writes, and an old holder can lose
+acknowledged writes after a forced move. Plain walstore volumes do not require
+this flag. Besides the steps above,
 blockmaster needs `--workspace-rpc`, `--chunk-filer` (and blockvolume's
 `--chunk-path`, when not the default) and `--lifecycle-store`, and the volume needs a single-replica volume record in
 that store. To create and place an RF1 volume online on an already registered
@@ -430,7 +434,7 @@ volume or prove frontend readiness.
 | `SWB_CHUNK_SNAPSHOT_SCHEDULE` | `--chunk-snapshot-schedule` | `daily:7` | Scheduled named snapshots: `daily:N` or `weekly:N` (one per period at a per-volume offset, the newest N kept), or `off` |
 | `SWB_CHUNK_UPLOAD_CONCURRENCY` | `--chunk-upload-concurrency` | `8` | Parallel chunk uploads (1..64) |
 | `SWB_CHUNK_CONTROL_ENDPOINT` | `--chunk-control-endpoint` | `false` | `/chunk/*` routes on the status listener |
-| `SWB_WORKSPACE_LEASE` | `--workspace-lease` | `false` | Require a master lease; fail closed without one |
+| `SWB_WORKSPACE_LEASE` | `--workspace-lease` | `false` | Required for walstore-chunk: require a master lease; fail closed without one |
 | `SWB_VOLUME_EXTRA_ARGS` | any | empty | Other flags (Kubernetes gate and source-gated flags) |
 
 The `--chunk-*` and `--workspace-lease` flags are refused unless

@@ -91,7 +91,7 @@ func TestExistingDurableVolumeDisappearsDoesNotCreateFromIgnoredFlags(t *testing
 			}
 			args := append(phase150RequiredBlockvolumeArgs(), "--volume-id=v1", "--durable-root="+root, "--durable-impl="+string(impl), "--durable-blocks=4294967297")
 			if impl == durable.ImplWALStoreChunk {
-				args = append(args, "--chunk-filer=127.0.0.1:18888")
+				args = append(args, "--chunk-filer=127.0.0.1:18888", "--workspace-lease")
 			}
 			f, err := parseFlags(args)
 			if err != nil {

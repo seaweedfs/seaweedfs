@@ -29,7 +29,7 @@ func (cleaningView) Projection() frontend.Projection {
 // current root names and stops growing.
 func TestDefaultConfigCleansAfterEachSnapshotDelete(t *testing.T) {
 	ctx := context.Background()
-	d, err := parseFlags(append(phase150RequiredBlockvolumeArgs(), "--durable-root=/tmp/sw-block", "--durable-impl=walstore-chunk", "--chunk-filer=x:1"))
+	d, err := parseFlags(append(phase150RequiredBlockvolumeArgs(), "--durable-root=/tmp/sw-block", "--durable-impl=walstore-chunk", "--workspace-lease", "--chunk-filer=x:1"))
 	if err != nil {
 		t.Fatal(err)
 	}
