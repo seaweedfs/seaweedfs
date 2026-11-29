@@ -185,6 +185,7 @@ func TestHeadGenerationComparedOnlyByConditionalUpdate(t *testing.T) {
 	allowed := map[string]int{
 		"core/storage/chunk_head_belt.go confirmChunkHead got.Gen != want.Gen":   1, // publication confirmation
 		"core/storage/chunk_layer.go captureLocked sc.headGen == l.head.Gen":     1, // staged image cache
+		"core/storage/chunk_layer.go noopCutHead root.Gen == baseHead.Gen":       1, // no-op cut keeps its base while HEAD's image token is unchanged
 		"core/storage/chunk_layer.go captureLocked cur.Gen == expected.Gen":      1, // unresolved CAS base
 		"core/storage/chunk_layer.go SettleDetach cur.Gen == base.Gen":           2, // pending and cancelled CAS base
 		"core/storage/chunk_layer.go resolvePending cur.Gen == base.Gen":         2, // pending and cancelled CAS base

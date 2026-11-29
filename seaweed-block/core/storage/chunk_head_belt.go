@@ -68,10 +68,31 @@ func casChunkHead(ctx context.Context, remote chunkRemote, expected chunkHeadVer
 	return remote.CASHead(ctx, expected, next)
 }
 
+// readChunkHead reads HEAD with its whole manifest. A remote that bounds
+// its own HEAD step reads it fetch by fetch (the root, then each segment),
+// each fetch bounded by chunkHeadOperationTimeout and the read as a whole by
+// ctx only: the segment count grows with the volume. Any other remote's read
+// is bounded as one call.
 func readChunkHead(ctx context.Context, remote chunkRemote) (chunkHead, error) {
+	if b, ok := remote.(chunkHeadStepBounder); ok && b.BoundsHeadStep() {
+		return remote.GetHead(WithAttachFetch(ctx, AttachFetch{Bound: chunkHeadOperationTimeout}))
+	}
 	ctx, cancel := context.WithTimeout(ctx, chunkHeadOperationTimeout)
 	defer cancel()
 	return remote.GetHead(ctx)
+}
+
+// readChunkHeadRoot reads HEAD's identity without its manifest when the
+// remote can (ChunkHeadRootReader); ok is false otherwise.
+func readChunkHeadRoot(ctx context.Context, remote chunkRemote) (head chunkHead, ok bool, err error) {
+	reader, ok := remote.(ChunkHeadRootReader)
+	if !ok {
+		return chunkHead{}, false, nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, chunkHeadOperationTimeout)
+	defer cancel()
+	head, err = reader.GetHeadRoot(ctx)
+	return head, true, err
 }
 
 // ChunkHeadRootReader confirms publication identity without resolving every
