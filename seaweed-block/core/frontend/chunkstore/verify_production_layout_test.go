@@ -2,6 +2,9 @@ package chunkstore
 
 import (
 	"context"
+	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/filerpb"
+	"google.golang.org/protobuf/proto"
+	"path"
 	"testing"
 
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/layout"
@@ -33,5 +36,47 @@ func TestVerifyProductionLayoutCurrentAndRestored(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+type verifyMovingDependent struct {
+	verifyProductionStore
+	target string
+	reads  int
+}
+
+func (f *verifyMovingDependent) LookupEntry(ctx context.Context, dir, name string) (*filerpb.Entry, error) {
+	e, err := f.Filer.LookupEntry(ctx, dir, name)
+	if err == nil && dir == f.target && name == layout.HeadName {
+		f.reads++
+		if f.reads == 2 {
+			e = proto.Clone(e).(*filerpb.Entry)
+			e.Extended[layoutGen] = []byte("99")
+		}
+	}
+	return e, err
+}
+func TestVerifyConfirmsDependentHeadBeforeReportingOrphans(t *testing.T) {
+	ctx := context.Background()
+	c, source, _, _ := cleanFixture(t)
+	target := newRef(t, "restored")
+	if _, err := c.Restore(ctx, source, "s", target); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := cleanVia(ctx, c, source, cleanHolder); err != nil {
+		t.Fatal(err)
+	}
+	extra := layout.NameChunk(99, []byte("unused"))
+	if err := c.f.CreateEntry(ctx, path.Join(c.base, source.Dir(), path.Dir(extra.Path())), &filerpb.Entry{Name: path.Base(extra.Path()), Content: []byte("unused")}, true); err != nil {
+		t.Fatal(err)
+	}
+	stable, err := VerifyLayout(ctx, verifyProductionStore{c.f, c.b}, c.base, source.Dir(), layout.VerifyOptions{Orphans: true})
+	if err != nil || !stable.Complete || len(stable.Findings) != 1 || stable.Findings[0].Class != layout.FindOrphan {
+		t.Fatalf("stable: %+v %v", stable, err)
+	}
+	f := &verifyMovingDependent{verifyProductionStore: verifyProductionStore{c.f, c.b}, target: path.Join(c.base, target.Dir())}
+	r, err := VerifyLayout(ctx, f, c.base, source.Dir(), layout.VerifyOptions{Orphans: true})
+	if err != nil || r.Complete || r.OrphansChecked || len(r.Findings) != 0 || f.reads != 2 {
+		t.Fatalf("moving dependent: %+v %v reads=%d", r, err, f.reads)
 	}
 }

@@ -198,7 +198,7 @@ func parseFlags(args []string) (flags, error) {
 	fs.StringVar(&f.ctrlAddr, "ctrl-addr", "", "control-path address (required)")
 	fs.DurationVar(&f.hbInterval, "heartbeat-interval", 2*time.Second, "heartbeat send interval")
 	fs.DurationVar(&f.recoverTimeout, "recover-timeout", volume.DefaultRecoverTimeout, "maximum inactivity without new completed recovery or attach work for a primary-assigned replica before it reports unhealthy (recovery_timeout); not a total startup deadline")
-	fs.BoolVar(&f.workspaceLease, "workspace-lease", false, "walstore-chunk workspace: require host-owned master lease; fail closed when unavailable")
+	fs.BoolVar(&f.workspaceLease, "workspace-lease", false, "required for walstore-chunk: require host-owned master lease; fail closed when unavailable")
 	fs.BoolVar(&f.printReadyLine, "t0-print-ready", false, "internal test-only: emit one structured JSON line on stdout on first assignment")
 	fs.BoolVar(&f.enableT1Readiness, "t1-readiness", false, "enable readiness bridge (HealthyPathExecutor) so adapter projection reaches Healthy")
 	fs.StringVar(&f.statusAddr, "status-addr", "", "address for the status HTTP endpoint (e.g. 127.0.0.1:0); empty disables")
@@ -327,6 +327,9 @@ func parseFlags(args []string) (flags, error) {
 	}
 	if err := validateChunkFlags(f); err != nil {
 		return flags{}, err
+	}
+	if f.durableImpl == "walstore-chunk" && !f.workspaceLease {
+		return flags{}, fmt.Errorf("--workspace-lease is required for walstore-chunk: without a master lease two writers can acknowledge I/O and an old holder can lose acknowledged writes after a forced move; restart with --workspace-lease")
 	}
 	if f.durableWALMultiBlockRecords {
 		if f.durableRoot == "" {

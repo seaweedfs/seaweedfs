@@ -287,7 +287,11 @@ listener before it has an assignment. Without one, the status shows
 | No error in either log, and `"Epoch":0` stays | `--expected-slots-per-volume` differs from the slot count (step 2), or `--server-id` or `--replica-id` differ from the slot (step 3) |
 | blockmaster logs `authority: rejected ask ...: workspace publication: no lifecycle VolumeRecord for v1; register it (CreateVolume) before publishing` | blockmaster runs with `--lifecycle-store`: a topology slot is then not enough, the volume also needs a volume record (below) |
 
-**Workspace lease volumes (`--workspace-lease`).** Besides the steps above,
+**Workspace lease volumes (`--workspace-lease`).** The flag is required for every
+`--durable-impl=walstore-chunk` volume. Blockvolume refuses to start without it:
+unleased holders can both acknowledge writes, and an old holder can lose
+acknowledged writes after a forced move. Plain walstore volumes do not require
+this flag. Besides the steps above,
 blockmaster needs `--workspace-rpc`, `--chunk-filer` (and blockvolume's
 `--chunk-path`, when not the default) and `--lifecycle-store`, and the volume needs a single-replica volume record in
 that store. To create and place an RF1 volume online on an already registered
@@ -430,7 +434,7 @@ volume or prove frontend readiness.
 | `SWB_CHUNK_SNAPSHOT_SCHEDULE` | `--chunk-snapshot-schedule` | `daily:7` | Scheduled named snapshots: `daily:N` or `weekly:N` (one per period at a per-volume offset, the newest N kept), or `off` |
 | `SWB_CHUNK_UPLOAD_CONCURRENCY` | `--chunk-upload-concurrency` | `8` | Parallel chunk uploads (1..64) |
 | `SWB_CHUNK_CONTROL_ENDPOINT` | `--chunk-control-endpoint` | `false` | `/chunk/*` routes on the status listener |
-| `SWB_WORKSPACE_LEASE` | `--workspace-lease` | `false` | Require a master lease; fail closed without one |
+| `SWB_WORKSPACE_LEASE` | `--workspace-lease` | `false` | Required for walstore-chunk: require a master lease; fail closed without one |
 | `SWB_VOLUME_EXTRA_ARGS` | any | empty | Other flags (Kubernetes gate and source-gated flags) |
 
 The `--chunk-*` and `--workspace-lease` flags are refused unless
@@ -867,7 +871,18 @@ directories using each reference's full owner id.
 Verify is read-only: exit 0 means complete with no findings, 3 means complete
 with findings, 1 means incomplete, and 2 means invalid arguments. `--depth data`
 checks chunk hashes and requires an explicit timeout. `--orphans` only reports;
-it never deletes anything. Master connections use the same TLS environment as
+it never deletes anything. `--snapshot`, `--all-snapshots`, `--concurrency` and
+`--bytes-per-sec` are unsupported and refuse even when explicitly set to their
+default values; all named snapshots are checked sequentially without pacing.
+
+`MISSING` and `ORPHAN` findings require matching nonzero generations on the
+HEAD read before the walk and the confirmation read after it. Live dependent
+HEADs used for orphan reachability are confirmed too. A changed, absent,
+unreadable or generation-less HEAD makes the pass incomplete (exit 1), with
+those findings suppressed; retry against a stable volume. HEAD generation advances
+on every cut, snapshot and cleaning pass, so MISSING/ORPHAN verification may never
+complete on a served volume; run it on a stopped volume or between cuts, snapshots
+and cleaning passes. This is an observation window, not a lock against later writes. Master connections use the same TLS environment as
 the other `sw-block ops` commands.
 
 
@@ -935,6 +950,9 @@ A restore makes a new volume from a snapshot. The new volume reads every chunk i
 
 #### Lifetime of a restore target
 
+- **v2 never becomes independent of the source snapshot**, not even after its whole device has been read: the
+  snapshot stays pinned while v2 exists and counts toward the source's limit of 10 snapshots, and the source volume
+  cannot be deleted before v2. Making a restored volume independent is planned for v1.1.0.
 - **The source snapshot cannot be deleted** while v2 exists: `ops chunk snapshot-delete` is refused with `snapshot_has_dependents`. Delete v2 first (see [Delete a volume](volume-lifecycle.md#delete-a-volume)); the snapshot can be deleted after that.
 - **A snapshot of v2 cannot be restored:** it names the source's chunks. The restore exits 1 with `"code":"restore_source_not_own"` (from the master's typed reason, not its text) and a message ending in `snapshot names another volume's chunks: "<snapshot>"`. The refused restore changes nothing: the target name stays free, and a restore from the source's own snapshot may use it.
 - **v2's own writes stay in v2:** the source's snapshot never changes.

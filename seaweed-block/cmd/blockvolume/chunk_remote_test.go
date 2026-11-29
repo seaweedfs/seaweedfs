@@ -18,7 +18,7 @@ func TestWALStoreChunkFlags(t *testing.T) {
 	base := func(extra ...string) []string {
 		return append(phase150RequiredBlockvolumeArgs(), extra...)
 	}
-	f, err := parseFlags(base("--durable-root=/tmp/sw-block", "--durable-impl=walstore-chunk",
+	f, err := parseFlags(base("--durable-root=/tmp/sw-block", "--durable-impl=walstore-chunk", "--workspace-lease",
 		"--chunk-filer=127.0.0.1:18888", "--chunk-capture-interval=5m"))
 	if err != nil {
 		t.Fatalf("walstore-chunk with a filer: %v", err)
@@ -26,12 +26,12 @@ func TestWALStoreChunkFlags(t *testing.T) {
 	if f.chunk.filer != "127.0.0.1:18888" || f.chunk.path != defaultChunkPath || f.chunk.captureInterval != 5*time.Minute || f.chunk.controlEndpoint {
 		t.Fatalf("parsed chunk flags = %+v", f.chunk)
 	}
-	f, err = parseFlags(base("--durable-root=/tmp/sw-block", "--durable-impl=walstore-chunk", "--chunk-filer=x:1",
+	f, err = parseFlags(base("--durable-root=/tmp/sw-block", "--durable-impl=walstore-chunk", "--workspace-lease", "--chunk-filer=x:1",
 		"--status-addr=127.0.0.1:0", "--chunk-control-endpoint"))
 	if err != nil || !f.chunk.controlEndpoint {
 		t.Fatalf("walstore-chunk with the control endpoint: %+v %v", f.chunk, err)
 	}
-	d, err := parseFlags(base("--durable-root=/tmp/sw-block", "--durable-impl=walstore-chunk", "--chunk-filer=x:1"))
+	d, err := parseFlags(base("--durable-root=/tmp/sw-block", "--durable-impl=walstore-chunk", "--workspace-lease", "--chunk-filer=x:1"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -39,15 +39,15 @@ func TestWALStoreChunkFlags(t *testing.T) {
 		t.Fatalf("scheduler defaults: capture %s, maintenance %s, cleaning %v; want capture off (0), maintenance 1h and the cleaning on", d.chunk.captureInterval, d.chunk.maintenanceInterval, d.chunk.automaticGC)
 	}
 	// The cleaning is on by default; the one way to turn it off is explicit.
-	noClean, err := parseFlags(base("--durable-root=/tmp/sw-block", "--durable-impl=walstore-chunk", "--chunk-filer=x:1", "--chunk-maintenance-gc=false"))
+	noClean, err := parseFlags(base("--durable-root=/tmp/sw-block", "--durable-impl=walstore-chunk", "--workspace-lease", "--chunk-filer=x:1", "--chunk-maintenance-gc=false"))
 	if err != nil || noClean.chunk.automaticGC || noClean.chunk.maintenanceInterval != time.Hour {
 		t.Fatalf("turning the cleaning off: %+v %v", noClean.chunk, err)
 	}
-	on, err := parseFlags(base("--durable-root=/tmp/sw-block", "--durable-impl=walstore-chunk", "--chunk-filer=x:1", "--chunk-capture-interval=15m"))
+	on, err := parseFlags(base("--durable-root=/tmp/sw-block", "--durable-impl=walstore-chunk", "--workspace-lease", "--chunk-filer=x:1", "--chunk-capture-interval=15m"))
 	if err != nil || on.chunk.captureInterval != 15*time.Minute {
 		t.Fatalf("opting in to a 15m periodic cut: %+v %v", on.chunk, err)
 	}
-	off, err := parseFlags(base("--durable-root=/tmp/sw-block", "--durable-impl=walstore-chunk", "--chunk-filer=x:1",
+	off, err := parseFlags(base("--durable-root=/tmp/sw-block", "--durable-impl=walstore-chunk", "--workspace-lease", "--chunk-filer=x:1",
 		"--chunk-capture-interval=0"))
 	if err != nil || off.chunk.captureInterval != 0 {
 		t.Fatalf("disabling the timer: %+v %v", off.chunk, err)
@@ -56,27 +56,30 @@ func TestWALStoreChunkFlags(t *testing.T) {
 		t.Fatalf("walstore with the chunk defaults untouched: %v", err)
 	}
 	refused := map[string][]string{
-		"no filer":                base("--durable-root=/tmp/sw-block", "--durable-impl=walstore-chunk"),
-		"no durable root":         base("--durable-impl=walstore-chunk", "--chunk-filer=127.0.0.1:18888"),
-		"relative path":           base("--durable-root=/tmp/sw-block", "--durable-impl=walstore-chunk", "--chunk-filer=x:1", "--chunk-path=swblock"),
-		"root path":               base("--durable-root=/tmp/sw-block", "--durable-impl=walstore-chunk", "--chunk-filer=x:1", "--chunk-path=/"),
-		"below OSS capture floor": base("--durable-root=/tmp/sw-block", "--durable-impl=walstore-chunk", "--chunk-filer=x:1", "--chunk-capture-interval=4m59s"),
-		"60 s in an OSS build":    base("--durable-root=/tmp/sw-block", "--durable-impl=walstore-chunk", "--chunk-filer=x:1", "--chunk-capture-interval=60s"),
-		"negative maintenance":    base("--durable-root=/tmp/sw-block", "--durable-impl=walstore-chunk", "--chunk-filer=x:1", "--chunk-maintenance-interval=-1s"),
-		"negative interval":       base("--durable-root=/tmp/sw-block", "--durable-impl=walstore-chunk", "--chunk-filer=x:1", "--chunk-capture-interval=-1s"),
+		"no filer":                base("--durable-root=/tmp/sw-block", "--durable-impl=walstore-chunk", "--workspace-lease"),
+		"no durable root":         base("--durable-impl=walstore-chunk", "--workspace-lease", "--chunk-filer=127.0.0.1:18888"),
+		"relative path":           base("--durable-root=/tmp/sw-block", "--durable-impl=walstore-chunk", "--workspace-lease", "--chunk-filer=x:1", "--chunk-path=swblock"),
+		"root path":               base("--durable-root=/tmp/sw-block", "--durable-impl=walstore-chunk", "--workspace-lease", "--chunk-filer=x:1", "--chunk-path=/"),
+		"below OSS capture floor": base("--durable-root=/tmp/sw-block", "--durable-impl=walstore-chunk", "--workspace-lease", "--chunk-filer=x:1", "--chunk-capture-interval=4m59s"),
+		"60 s in an OSS build":    base("--durable-root=/tmp/sw-block", "--durable-impl=walstore-chunk", "--workspace-lease", "--chunk-filer=x:1", "--chunk-capture-interval=60s"),
+		"negative maintenance":    base("--durable-root=/tmp/sw-block", "--durable-impl=walstore-chunk", "--workspace-lease", "--chunk-filer=x:1", "--chunk-maintenance-interval=-1s"),
+		"negative interval":       base("--durable-root=/tmp/sw-block", "--durable-impl=walstore-chunk", "--workspace-lease", "--chunk-filer=x:1", "--chunk-capture-interval=-1s"),
 		"chunk flag on walstore":  base("--durable-root=/tmp/sw-block", "--durable-impl=walstore", "--chunk-filer=x:1"),
 		"chunk path on walstore":  base("--durable-root=/tmp/sw-block", "--durable-impl=walstore", "--chunk-path=/other"),
 		"control endpoint on walstore": base("--durable-root=/tmp/sw-block", "--durable-impl=walstore", "--status-addr=127.0.0.1:0",
 			"--chunk-control-endpoint"),
-		"control endpoint without a status listener": base("--durable-root=/tmp/sw-block", "--durable-impl=walstore-chunk",
+		"control endpoint without a status listener": base("--durable-root=/tmp/sw-block", "--durable-impl=walstore-chunk", "--workspace-lease",
 			"--chunk-filer=x:1", "--chunk-control-endpoint"),
-		"zero upload concurrency": base("--durable-root=/tmp/sw-block", "--durable-impl=walstore-chunk", "--chunk-filer=x:1", "--chunk-upload-concurrency=0"),
-		"too many uploads":        base("--durable-root=/tmp/sw-block", "--durable-impl=walstore-chunk", "--chunk-filer=x:1", "--chunk-upload-concurrency=65"),
+		"zero upload concurrency": base("--durable-root=/tmp/sw-block", "--durable-impl=walstore-chunk", "--workspace-lease", "--chunk-filer=x:1", "--chunk-upload-concurrency=0"),
+		"too many uploads":        base("--durable-root=/tmp/sw-block", "--durable-impl=walstore-chunk", "--workspace-lease", "--chunk-filer=x:1", "--chunk-upload-concurrency=65"),
 		"interval on walstore":    base("--durable-root=/tmp/sw-block", "--durable-impl=walstore", "--chunk-capture-interval=5s"),
 	}
 	for name, args := range refused {
-		if _, err := parseFlags(args); err == nil {
+		_, err := parseFlags(args)
+		if err == nil {
 			t.Errorf("%s: parseFlags succeeded; want an error", name)
+		} else if name == "no filer" && !strings.Contains(err.Error(), "requires --chunk-filer") {
+			t.Errorf("missing filer refused for wrong reason: %v", err)
 		}
 	}
 }
@@ -88,7 +91,7 @@ func TestChunkDetachPrecopyFlagRefused(t *testing.T) {
 	base := func(extra ...string) []string {
 		return append(phase150RequiredBlockvolumeArgs(), extra...)
 	}
-	valid := []string{"--durable-root=/tmp/sw-block", "--durable-impl=walstore-chunk", "--chunk-filer=x:1",
+	valid := []string{"--durable-root=/tmp/sw-block", "--durable-impl=walstore-chunk", "--workspace-lease", "--chunk-filer=x:1",
 		"--status-addr=127.0.0.1:0", "--chunk-control-endpoint"}
 	f, err := parseFlags(base(valid...))
 	if err != nil || f.chunk.detachPrecopy {
@@ -257,7 +260,7 @@ func (*layoutAttachFiler) Get(context.Context, string) ([]byte, error) {
 // replica id are different holders (B9 W2 appendix).
 func TestChunkHolderIsServerAndReplica(t *testing.T) {
 	f, err := parseFlags(append(phase150RequiredBlockvolumeArgs(), "--durable-root=/tmp/sw-block",
-		"--durable-impl=walstore-chunk", "--chunk-filer=x:1"))
+		"--durable-impl=walstore-chunk", "--workspace-lease", "--chunk-filer=x:1"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -270,7 +273,7 @@ func TestChunkHolderIsServerAndReplica(t *testing.T) {
 // copy-on-write budget (M5 Stage), so the flag never had an effect. A unit
 // that still passes it fails at start.
 func TestChunkDirtyThresholdFlagIsGone(t *testing.T) {
-	args := append(phase150RequiredBlockvolumeArgs(), "--durable-root=/tmp/sw-block", "--durable-impl=walstore-chunk", "--chunk-filer=x:1", "--chunk-dirty-threshold=512")
+	args := append(phase150RequiredBlockvolumeArgs(), "--durable-root=/tmp/sw-block", "--durable-impl=walstore-chunk", "--workspace-lease", "--chunk-filer=x:1", "--chunk-dirty-threshold=512")
 	if _, err := parseFlags(args); err == nil || !strings.Contains(err.Error(), "flag provided but not defined") {
 		t.Fatalf("--chunk-dirty-threshold: %v; want flag provided but not defined", err)
 	}
@@ -284,7 +287,7 @@ func TestChunkSnapshotScheduleFlag(t *testing.T) {
 		return append(phase150RequiredBlockvolumeArgs(), extra...)
 	}
 	chunk := func(extra ...string) []string {
-		return base(append([]string{"--durable-root=/tmp/sw-block", "--durable-impl=walstore-chunk", "--chunk-filer=x:1"}, extra...)...)
+		return base(append([]string{"--durable-root=/tmp/sw-block", "--durable-impl=walstore-chunk", "--workspace-lease", "--chunk-filer=x:1"}, extra...)...)
 	}
 	d, err := parseFlags(chunk())
 	if err != nil || d.chunk.snapshotSchedule != (snapshotSchedule{period: 24 * time.Hour, keep: 7}) {

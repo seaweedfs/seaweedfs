@@ -35,18 +35,25 @@ func chunkVerify(args []string, stdout, stderr io.Writer) int {
 	fs.StringVar(&master, "master", "", "blockmaster gRPC address (resolves --volume name to its full layout identity)")
 	fs.StringVar(&filer, "chunk-filer", "", "SeaweedFS filer gRPC address host:port")
 	fs.StringVar(&base, "chunk-path", defaultChunkPathCLI, "filer directory holding one directory per volume")
-	fs.StringVar(&snapshot, "snapshot", "", "accepted for compatibility: every snapshot HEAD names is always checked")
-	fs.BoolVar(&allSnapshots, "all-snapshots", false, "accepted for compatibility: every snapshot HEAD names is always checked")
+	fs.StringVar(&snapshot, "snapshot", "", "unsupported: every snapshot HEAD names is always checked")
+	fs.BoolVar(&allSnapshots, "all-snapshots", false, "unsupported: every snapshot HEAD names is always checked")
 	fs.StringVar(&depth, "depth", "bindings", "meta or bindings: every named object exists; data: and every chunk's bytes hash to its name")
 	fs.BoolVar(&orphans, "orphans", false, "also report the volume's own names no reachable root names (report only)")
-	fs.IntVar(&concurrency, "concurrency", 1, "accepted for compatibility: chunks are read one at a time")
-	fs.Int64Var(&bytesPerSec, "bytes-per-sec", 0, "accepted for compatibility: chunk reads are not paced")
+	fs.IntVar(&concurrency, "concurrency", 1, "unsupported: chunks are read one at a time")
+	fs.Int64Var(&bytesPerSec, "bytes-per-sec", 0, "unsupported: chunk reads are not paced")
 	fs.DurationVar(&timeout, "timeout", 10*time.Minute, "bound for the whole pass; required with --depth data")
 	if err := fs.Parse(args); err != nil {
 		return chunkFail(chunkName(fs), stdout, stderr, ops.VolumeStatusExitInvalid, codeBadRequestCLI, err.Error(), false)
 	}
 	timeoutSet := false
+	unsupported := ""
 	fs.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "snapshot", "all-snapshots", "concurrency", "bytes-per-sec":
+			if unsupported == "" {
+				unsupported = f.Name
+			}
+		}
 		if f.Name == "timeout" {
 			timeoutSet = true
 		}
@@ -56,6 +63,8 @@ func chunkVerify(args []string, stdout, stderr io.Writer) int {
 	}
 	d := map[string]string{"meta": layout.DepthNames, "bindings": layout.DepthNames, "data": layout.DepthFull}[depth]
 	switch {
+	case unsupported != "":
+		return usage("--" + unsupported + " is unsupported; verify checks every named snapshot sequentially without pacing")
 	case fs.NArg() != 0:
 		return usage("unexpected arguments")
 	case volumeID == "":
@@ -64,12 +73,10 @@ func chunkVerify(args []string, stdout, stderr io.Writer) int {
 		return usage("--chunk-filer is required")
 	case d == "":
 		return usage(fmt.Sprintf("--depth %q: meta, bindings or data", depth))
-	case snapshot != "" && allSnapshots:
-		return usage("--snapshot and --all-snapshots do not combine")
 	case d == layout.DepthFull && !timeoutSet:
 		return usage("--depth data reads every chunk: give an explicit --timeout for the pass")
-	case timeout <= 0 || concurrency <= 0 || bytesPerSec < 0:
-		return usage("--timeout and --concurrency must be positive and --bytes-per-sec not negative")
+	case timeout <= 0:
+		return usage("--timeout must be positive")
 	}
 	// One bound for the whole pass, the single-filer start check included.
 	// Verify writes nothing, but against a split filer view it would report

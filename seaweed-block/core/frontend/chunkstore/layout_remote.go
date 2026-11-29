@@ -117,8 +117,11 @@ func (l *LayoutRemote) ProbeSnapshots(ctx context.Context) (map[string]struct{},
 }
 
 var (
-	_ storage.ChunkRemote = (*LayoutRemote)(nil)
-	_ storage.ChunkKeyer  = (*LayoutRemote)(nil)
+	_ storage.ChunkRemote          = (*LayoutRemote)(nil)
+	_ storage.ChunkKeyer           = (*LayoutRemote)(nil)
+	_ storage.ChunkCommitChecker   = (*LayoutRemote)(nil)
+	_ storage.ChunkHeadStepBounder = (*LayoutRemote)(nil)
+	_ storage.ChunkHeadRootReader  = (*LayoutRemote)(nil)
 )
 
 // NewLayoutRemote returns the remote of volume v for the holder me (the
@@ -273,12 +276,17 @@ func (l *LayoutRemote) PutPaced(ctx context.Context, key string, data []byte, be
 		return fmt.Errorf("%w: %q is not this volume's name for these bytes", storage.ErrChunkKeyInvalid, key)
 	}
 	l.mu.Lock()
-	defer l.mu.Unlock()
 	l.takeAbandonLocked()
 	if err := l.openSessionLocked(ctx); err != nil {
+		l.mu.Unlock()
 		return err
 	}
-	return layoutRemoteErr(layout.EnsureObjectPaced(ctx, l.st, ref.Chunk.Path(), data, l.session, beforeSend))
+	session := l.session
+	l.mu.Unlock()
+	// Pacing and payload I/O do not serialize the upload workers or HEAD
+	// reads. Keep this upload's session even if it ends during the send:
+	// commit checks reject objects belonging to that ended session.
+	return layoutRemoteErr(layout.EnsureObjectPaced(ctx, l.st, ref.Chunk.Path(), data, session, beforeSend))
 }
 
 // Get reads a chunk by its key through the volume's reader: the owner's
@@ -299,26 +307,9 @@ func (l *LayoutRemote) Get(ctx context.Context, key string) ([]byte, error) {
 func (l *LayoutRemote) GetHead(ctx context.Context) (storage.ChunkHead, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	l.takeAbandonLocked()
-	h, err := l.rollBackLocked(ctx)
-	if err != nil {
-		return storage.ChunkHead{}, err
-	}
-	if h.State == layout.StateDeleting || h.State == layout.StateDeleted {
-		return storage.ChunkHead{}, storage.ErrChunkHeadDeleted
-	}
-	// Another claim at this holder's own epoch is another owner of HEAD: the
-	// head the engine sees carries no claim id, so it must not read as its own.
-	if h.Epoch == l.me.Epoch && h.Holder == l.me.Holder && h.ClaimID != l.me.ClaimID {
-		return storage.ChunkHead{}, fmt.Errorf("%w: HEAD is held by %s at epoch %d (claim %q)", storage.ErrChunkLayerFenced, h.Holder, h.Epoch, h.ClaimID)
-	}
-	out := storage.ChunkHead{Gen: l.visible, Epoch: h.Epoch, Holder: h.Holder, RemoteLSN: h.Position, Chunks: map[uint64]storage.ChunkRef{}, State: "active"}
-	if h.State == layout.StateDetached {
-		out.State = "detached"
-		out.DetachedBy = &storage.ChunkDetachedBy{Holder: h.Holder, Epoch: h.Epoch, Gen: h.Gen}
-	}
-	if h.Current == nil {
-		return out, nil
+	h, out, err := l.headIdentityLocked(ctx)
+	if err != nil || h.Current == nil {
+		return out, err
 	}
 	m, err := l.manifest(ctx, *h.Current)
 	if err != nil {
@@ -340,6 +331,45 @@ func (l *LayoutRemote) GetHead(ctx context.Context) (storage.ChunkHead, error) {
 		af.Done(pending)
 	}
 	return out, nil
+}
+
+// GetHeadRoot is GetHead without the manifest (storage.ChunkHeadRootReader):
+// the same view of HEAD, its generation token, epoch, holder, position and
+// state, after the same rollback and refusals, with no chunk listed. It reads
+// HEAD only, never a root or a segment, so it does not grow with the volume.
+// The token changes whenever HEAD's root does, so a caller that kept the
+// chunks of a HEAD with the same token still has them.
+func (l *LayoutRemote) GetHeadRoot(ctx context.Context) (storage.ChunkHead, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	_, out, err := l.headIdentityLocked(ctx)
+	out.Chunks = nil
+	return out, err
+}
+
+// headIdentityLocked reads HEAD as the engine's view, without its manifest:
+// the rollback of a session this process does not hold, the deleted and
+// other-claim refusals, and HEAD's identity (Chunks empty).
+func (l *LayoutRemote) headIdentityLocked(ctx context.Context) (layout.Head, storage.ChunkHead, error) {
+	l.takeAbandonLocked()
+	h, err := l.rollBackLocked(ctx)
+	if err != nil {
+		return layout.Head{}, storage.ChunkHead{}, err
+	}
+	if h.State == layout.StateDeleting || h.State == layout.StateDeleted {
+		return layout.Head{}, storage.ChunkHead{}, storage.ErrChunkHeadDeleted
+	}
+	// Another claim at this holder's own epoch is another owner of HEAD: the
+	// head the engine sees carries no claim id, so it must not read as its own.
+	if h.Epoch == l.me.Epoch && h.Holder == l.me.Holder && h.ClaimID != l.me.ClaimID {
+		return layout.Head{}, storage.ChunkHead{}, fmt.Errorf("%w: HEAD is held by %s at epoch %d (claim %q)", storage.ErrChunkLayerFenced, h.Holder, h.Epoch, h.ClaimID)
+	}
+	out := storage.ChunkHead{Gen: l.visible, Epoch: h.Epoch, Holder: h.Holder, RemoteLSN: h.Position, Chunks: map[uint64]storage.ChunkRef{}, State: "active"}
+	if h.State == layout.StateDetached {
+		out.State = "detached"
+		out.DetachedBy = &storage.ChunkDetachedBy{Holder: h.Holder, Epoch: h.Epoch, Gen: h.Gen}
+	}
+	return h, out, nil
 }
 
 // manifest is the chunk map root names. Within an attach (ctx carries

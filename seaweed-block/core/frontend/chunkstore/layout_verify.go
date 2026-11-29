@@ -3,7 +3,9 @@ package chunkstore
 import (
 	"context"
 	"errors"
+	"fmt"
 	"path"
+	"sort"
 	"strings"
 
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/layout"
@@ -49,5 +51,75 @@ func VerifyLayout(ctx context.Context, f Filer, base, vol string, opts layout.Ve
 	}
 	s := &LayoutStore{f: f, b: b, root: path.Join(base, vol)}
 	opts.List = s.List
-	return layout.Verify(ctx, base, vol, s.Fetch, opts)
+	// Keep the generation from the same lookup as the HEAD bytes walked by
+	// Verify. A later lookup must confirm every observed HEAD, including live
+	// dependent targets, before publishing absence/reachability findings.
+	heads := map[string]layout.Head{}
+	fetch := func(ctx context.Context, p string) ([]byte, bool, error) {
+		if path.Base(p) != layout.HeadName {
+			return s.Fetch(ctx, p)
+		}
+		b, head, found, err := s.verifyHead(ctx, p)
+		heads[p] = head
+		return b, found, err
+	}
+	res, err := layout.Verify(ctx, base, vol, fetch, opts)
+	if err != nil {
+		return res, err
+	}
+	why := ""
+	if len(heads) == 0 {
+		why = "HEAD generation unavailable"
+	}
+	paths := make([]string, 0, len(heads))
+	for p := range heads {
+		paths = append(paths, p)
+	}
+	sort.Strings(paths)
+	for _, p := range paths {
+		_, head, found, readErr := s.verifyHead(ctx, p)
+		if heads[p].Gen == 0 || !found || readErr != nil || head.Gen == 0 || head.Gen != heads[p].Gen || head.VolumeID != heads[p].VolumeID {
+			why = fmt.Sprintf("HEAD changed or generation unavailable: %s", p)
+			if readErr != nil {
+				why += ": " + readErr.Error()
+			}
+			break
+		}
+	}
+	if why != "" {
+		res.Complete = false
+		if res.Incomplete == "" {
+			res.Incomplete = why
+		}
+		res.OrphansChecked = false
+		kept := res.Findings[:0]
+		for _, f := range res.Findings {
+			if f.Class != layout.FindMissing && f.Class != layout.FindOrphan {
+				kept = append(kept, f)
+			}
+		}
+		res.Findings = kept
+	}
+	return res, nil
+}
+
+// verifyHead preserves inline bytes for the kernel's malformed/identity
+// diagnostics; an invalid envelope has no usable generation for confirmation.
+func (s *LayoutStore) verifyHead(ctx context.Context, p string) ([]byte, layout.Head, bool, error) {
+	e, err := s.f.LookupEntry(ctx, path.Dir(p), layout.HeadName)
+	if errors.Is(err, ErrNotFound) {
+		return nil, layout.Head{}, false, nil
+	}
+	if err != nil {
+		return nil, layout.Head{}, false, err
+	}
+	id, err := layout.ParseVolumeID(string(e.Extended[layoutVolume]))
+	if err != nil {
+		return e.Content, layout.Head{}, true, nil
+	}
+	h, err := DecodeLayoutHeadEntry(e, id)
+	if err != nil {
+		return e.Content, layout.Head{}, true, nil
+	}
+	return e.Content, h, true, nil
 }

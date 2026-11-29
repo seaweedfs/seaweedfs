@@ -24,6 +24,8 @@ import (
 // pins it. "GAP" marks a reader that takes an absent HEAD for an empty
 // one; a change that treats an absent HEAD as unknown flips those probes.
 var headReaders = map[string]string{
+	"core/frontend/chunkstore/layout_verify.go verifyHead -> LookupEntry":                        "absent or unknown generation makes verify incomplete and suppresses MISSING/ORPHAN (TestVerifyLayoutRequiresStableHeadForMissingAndOrphans)",
+	"core/frontend/chunkstore/layout_verify.go verifyHead -> DecodeLayoutHeadEntry":              "invalid inline envelope supplies no generation and cannot confirm findings (TestVerifyLayoutRequiresStableHeadForMissingAndOrphans)",
 	"cmd/blockvolume/chunk_maintenance.go newChunkMaintenance -> ReadHead":                       "diagnostic absent HEAD reports headGen0 and headGenError; it neither authorizes nor changes cleaning (TestMaintenanceStatusRealPassAndTimeout/head-absent)",
 	"core/frontend/chunkstore/layout_remote.go ProbeSnapshots -> ReadHead":                       "absent or failed reads do not infer snapshot deletion; open local activity skips the read (TestMaintenanceNoticesSnapshotDeleteWithoutNotification, TestLayoutSnapshotProbeSkipsOpenActivityWithoutReadingHEAD)",
 	"core/frontend/durable/provider_seal_replay.go readLayoutSeal -> ReadHead":                   "absent, unreadable and foreign layout proof refuse without cached success (TestLayoutPlainDetachReplayAfterRestartNeedsNoLegacyFactory)",
@@ -61,11 +63,11 @@ var headReaders = map[string]string{
 	"cmd/sw-block/chunk_b.go chunkShowContext -> ReadHead":               "found=false: prints a null head, including via the chunkShow wrapper (probe TestOpsChunk_AbsentVolume)",
 	"cmd/sw-block/chunk_b.go chunkSnapshots -> ReadHead":                 "refuses volume_not_found (probe TestOpsChunk_AbsentVolume)",
 	"core/frontend/durable/provider_chunk.go GetHead -> GetHead":         "ErrHeadAbsent from the layout remote (probe LayoutRemote)",
-	"core/frontend/durable/provider_chunk.go GetHeadRoot -> GetHead":     "ErrHeadAbsent from the layout remote (probe LayoutRemote)",
 	"core/frontend/durable/provider_chunk.go GetHeadRoot -> GetHeadRoot": "ErrHeadAbsent from the layout remote (probe LayoutRemote)",
 	"core/storage/chunk_head_belt.go confirmChunkHead -> GetHead":        "ErrHeadAbsent from the layout remote: not confirmed (probe LayoutRemote)",
 	"core/storage/chunk_head_belt.go confirmChunkHead -> GetHeadRoot":    "ErrHeadAbsent from the layout remote: not confirmed (probe LayoutRemote)",
 	"core/storage/chunk_head_belt.go readChunkHead -> GetHead":           "ErrHeadAbsent from the layout remote (probe LayoutRemote)",
+	"core/storage/chunk_head_belt.go readChunkHeadRoot -> GetHeadRoot":   "ErrHeadAbsent from the layout remote (probe LayoutRemote)",
 	"core/storage/chunk_layer.go attachChunkLayerImpl -> GetHead":        "ErrHeadAbsent from the layout remote (probe LayoutRemote)",
 }
 
@@ -216,6 +218,9 @@ func TestHeadReaders_AbsentHeadProbes(t *testing.T) {
 		}
 		if _, err := r.GetHead(ctx); !errors.Is(err, layout.ErrHeadAbsent) {
 			t.Fatalf("engine HEAD read of an absent HEAD: %v; want ErrHeadAbsent", err)
+		}
+		if _, err := r.GetHeadRoot(ctx); !errors.Is(err, layout.ErrHeadAbsent) {
+			t.Fatalf("engine HEAD identity read of an absent HEAD: %v; want ErrHeadAbsent", err)
 		}
 		if _, err := r.CASHead(ctx, storage.ChunkHeadVersion{Gen: 0, Epoch: 1}, storage.ChunkHead{Epoch: 1}); !errors.Is(err, layout.ErrHeadAbsent) || len(f.written) != 0 {
 			t.Fatalf("engine commit over an absent HEAD: %v (%d writes); want ErrHeadAbsent and none", err, len(f.written))

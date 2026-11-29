@@ -6,7 +6,7 @@ import (
 )
 
 func TestHostCutLimitFlags(t *testing.T) {
-	base := append(phase150RequiredBlockvolumeArgs(), "--durable-root="+t.TempDir(), "--durable-impl=walstore-chunk", "--chunk-filer=x:1")
+	base := append(phase150RequiredBlockvolumeArgs(), "--durable-root="+t.TempDir(), "--durable-impl=walstore-chunk", "--workspace-lease", "--chunk-filer=x:1")
 	dir := t.TempDir()
 	args := append(append([]string{}, base...), "--host-limit-dir="+dir, "--host-limit-normal-slots=2", "--host-limit-urgent-slots=1")
 	f, e := parseFlags(args)
