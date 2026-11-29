@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"path"
 	"sort"
+	"sync"
 )
 
 // ErrMissing reports an object a root reaches that is not in the store: a
@@ -29,7 +30,12 @@ type Fetch func(ctx context.Context, p string) (data []byte, found bool, err err
 type Reader struct {
 	base, vol string
 	fetch     Fetch
-	ids       map[string]VolumeID // VOLUME ids read so far, by volume name
+
+	// mu guards ids: a Reader is shared by concurrent reads (a cut's
+	// parallel uploads). It is a leaf lock, held only around the map's read
+	// and write, never across a fetch.
+	mu  sync.Mutex
+	ids map[string]VolumeID // VOLUME ids read so far, by volume name
 }
 
 // NewReader returns a Reader of vol under base.
@@ -46,7 +52,10 @@ func NewReader(base, vol string, fetch Fetch) (*Reader, error) {
 // VolumeID returns the id in the VOLUME record of the named volume, read
 // once per Reader. A missing VOLUME is ErrMissing.
 func (r *Reader) VolumeID(ctx context.Context, vol string) (VolumeID, error) {
-	if id, ok := r.ids[vol]; ok {
+	r.mu.Lock()
+	id, ok := r.ids[vol]
+	r.mu.Unlock()
+	if ok {
 		return id, nil
 	}
 	p := path.Join(r.base, vol, VolumeName)
@@ -61,7 +70,9 @@ func (r *Reader) VolumeID(ctx context.Context, vol string) (VolumeID, error) {
 	if err != nil {
 		return VolumeID{}, fmt.Errorf("%w: %s: %v", ErrCorrupt, p, err)
 	}
-	r.ids[vol] = v.ID
+	r.mu.Lock()
+	r.ids[vol] = v.ID // concurrent first reads store the same id
+	r.mu.Unlock()
 	return v.ID, nil
 }
 
