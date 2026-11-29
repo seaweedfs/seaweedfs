@@ -393,8 +393,8 @@ func TestSnapshotLadderB1SnapshotQuery(t *testing.T) {
 	}
 	out, errOut, code := env.h.run(t, "ops", "chunk", "restore", "--master", env.h.masterAddr, "--source", "v2", "--snapshot", "x", "--target", "v3",
 		"--chunk-filer", env.cluster.filerGRPC, "--chunk-path", env.chunkPath)
-	if code == 0 || !strings.Contains(out, `"code":"not_admitted"`) || !strings.Contains(out, "names another volume's chunks") {
-		t.Fatalf("restore from a restore target's snapshot: exit %d, want not_admitted naming another volume's chunks\n%s\n%s", code, out, errOut)
+	if code == 0 || !strings.Contains(out, `"code":"restore_source_not_own"`) || !strings.Contains(out, "names another volume's chunks") {
+		t.Fatalf("restore from a restore target's snapshot: exit %d, want restore_source_not_own naming another volume's chunks\n%s\n%s", code, out, errOut)
 	}
 }
 
@@ -679,8 +679,8 @@ func TestSnapshotLadderC3RestoreThenWriteThenSnapshotIt(t *testing.T) {
 
 	out, errOut, code := env.h.run(t, "ops", "chunk", "restore", "--master", env.h.masterAddr, "--source", "v2", "--snapshot", "mine", "--target", "v3",
 		"--chunk-filer", env.cluster.filerGRPC, "--chunk-path", env.chunkPath)
-	if code == 0 || !strings.Contains(out, `"code":"not_admitted"`) || !strings.Contains(out, "names another volume's chunks") {
-		t.Fatalf("restore from the restored volume's snapshot: exit %d, want not_admitted naming another volume's chunks\n%s\n%s", code, out, errOut)
+	if code == 0 || !strings.Contains(out, `"code":"restore_source_not_own"`) || !strings.Contains(out, "names another volume's chunks") {
+		t.Fatalf("restore from the restored volume's snapshot: exit %d, want restore_source_not_own naming another volume's chunks\n%s\n%s", code, out, errOut)
 	}
 	env.requireImage(t, "n-v2", mergeImages(src, own, ownLater), srcLater)
 	env.restoreInto(t, "v1", "base", "v4") // the source's snapshot is unchanged
