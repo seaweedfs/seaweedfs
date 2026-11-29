@@ -318,25 +318,28 @@ func (p *Publisher) AckWorkspaceRevocation(ctx context.Context, volume string, a
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	_, line, ok := p.workspaceLineLocked(volume)
 	s := cloneWorkspace(p.workspace[volume])
-	if !ok || line.info.ReplicaID != ack.ReplicaID || line.info.Epoch != ack.Epoch || ack.Holder == "" || s == nil || s.Lease == nil || !s.Lease.Revoking {
-		return fmt.Errorf("workspace revoke ACK: stale or unsolicited")
-	}
 	if !h.Detached || h.Deleting || h.Epoch != ack.Epoch || h.Holder != ack.Holder {
 		return fmt.Errorf("workspace revoke ACK: no detached HEAD for this holder")
 	}
 	ack.RemoteLSN = h.RemoteLSN
+	// A matching recorded stop is an answered operation, not a fresh lease
+	// admission. In particular, losing its answer does not make its retry
+	// expire. Generation remains readout only; retain the original ACK.
+	if s != nil && s.Ack != nil {
+		if s.Ack.ReplicaID != ack.ReplicaID || s.Ack.Epoch != ack.Epoch || s.Ack.Holder != ack.Holder || s.Ack.RemoteLSN != ack.RemoteLSN {
+			return fmt.Errorf("workspace revoke ACK changed")
+		}
+		return nil
+	}
+	_, line, ok := p.workspaceLineLocked(volume)
+	if !ok || line.info.ReplicaID != ack.ReplicaID || line.info.Epoch != ack.Epoch || ack.Holder == "" || s == nil || s.Lease == nil || !s.Lease.Revoking {
+		return fmt.Errorf("workspace revoke ACK: stale or unsolicited")
+	}
 	lease := *s.Lease
 	lease.ExpiresAtNS = min(lease.ExpiresAtNS, p.leaseDeadlineLocked(volume).UnixNano())
 	if p.WorkspaceLeaseValidity(lease) == 0 {
 		return fmt.Errorf("workspace revoke ACK: lease expired; forced move required")
-	}
-	if s.Ack != nil {
-		if s.Ack.ReplicaID != ack.ReplicaID || s.Ack.Epoch != ack.Epoch || s.Ack.Holder != ack.Holder || s.Ack.RemoteLSN != ack.RemoteLSN {
-			return fmt.Errorf("workspace revoke ACK changed")
-		}
-		return nil // generation is readout only; retain the original ACK
 	}
 	s.Ack = &ack
 	return p.persistWorkspaceLocked(volume, s)
