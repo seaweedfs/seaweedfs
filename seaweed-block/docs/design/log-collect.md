@@ -51,7 +51,13 @@ unavailable with the host to use; no unauthenticated external listener is enable
 These are separate observations, not an atomic snapshot.
 
 With no `-log-file` or `-unit`, collection selects `sw-blockmaster.service` and
-`sw-blockvolume.service`. Specify the ublk unit explicitly when applicable.
+discovers the host's loaded holder units with `systemctl list-units --all`,
+including active and inactive `sw-blockvolume@<volume>.service` instances from
+`volume start`, and any plain or ublk holder unit. Discovery is recorded in
+`unit-discovery.json`. Only when none are found does it try the legacy plain
+`sw-blockvolume.service`; failed discovery or sources remain incomplete. At most
+31 discovered holder units accompany the master unit. Explicit file/unit selections
+keep exactly the supplied sources.
 Each selected unit uses read-only `systemctl show` and `journalctl`; missing
 programs, permission errors, unavailable pages and old builds remain explicit.
 With file sources but no unit or PID, startup arguments are unavailable.

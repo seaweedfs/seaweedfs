@@ -181,3 +181,46 @@ func TestLogCollectJournalDeadlineAndLinkedFileAreUnavailable(t *testing.T) {
 		t.Fatal("linked content copied")
 	}
 }
+
+func TestLogCollectDefaultIncludesEveryTemplateInstanceWithoutAPlainHolder(t *testing.T) {
+	dir := t.TempDir()
+	stamp := time.Now().UTC().Format(time.RFC3339Nano)
+	scripts := map[string]string{
+		"systemctl":  "#!/bin/sh\nif [ \"$1\" = list-units ]; then\n printf '%s\\n' 'sw-blockvolume@first.service loaded active running first' 'sw-blockvolume@second.service loaded inactive dead second'\nelse\n printf '%s\\n' 'ExecStart=/bin/daemon --server-id=host-b'\nfi\n",
+		"journalctl": "#!/bin/sh\nfor arg in \"$@\"; do\n case \"$arg\" in\n --unit=sw-blockvolume.service) exit 9;;\n --unit=*) printf '%s %s\\n' '" + stamp + "' \"$arg\";;\n esac\ndone\n",
+	}
+	for name, script := range scripts {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(script), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	addr, closeMaster := startInspectionMaster(t)
+	defer closeMaster()
+	bundle := filepath.Join(dir, "bundle")
+	var out, errout bytes.Buffer
+	code := run([]string{"shell", "-master", addr, "-c", "log.collect -out '" + bundle + "'"}, &out, &errout)
+	if code != 3 {
+		t.Fatalf("incomplete remote observations result%d %s", code, &errout)
+	}
+	var combined bytes.Buffer
+	for _, name := range []string{"unit-001.log", "unit-002.log", "unit-003.log"} {
+		raw, err := os.ReadFile(filepath.Join(bundle, name))
+		if err != nil {
+			t.Fatalf("missing discovered log%s: %v", name, err)
+		}
+		combined.Write(raw)
+	}
+	for _, unit := range []string{"sw-blockmaster.service", "sw-blockvolume@first.service", "sw-blockvolume@second.service"} {
+		if !bytes.Contains(combined.Bytes(), []byte(unit)) {
+			t.Fatalf("missing default source %s: %s", unit, &combined)
+		}
+	}
+	if bytes.Contains(combined.Bytes(), []byte("--unit=sw-blockvolume.service")) {
+		t.Fatal("invented a plain holder unit")
+	}
+	raw, _ := os.ReadFile(filepath.Join(bundle, "unit-discovery.json"))
+	if !json.Valid(raw) {
+		t.Fatalf("missing unit discovery inventory: %s", raw)
+	}
+}

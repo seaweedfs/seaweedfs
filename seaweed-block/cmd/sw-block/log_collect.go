@@ -129,7 +129,9 @@ func (s inspectionShell) collectLogs(args []string, stdout, stderr io.Writer) in
 	ctx, cancel := context.WithTimeout(context.Background(), s.timeout)
 	defer cancel()
 	if len(files) == 0 && len(units) == 0 {
-		units = bundleStrings{"sw-blockmaster.service", "sw-blockvolume.service"}
+		discovered, err := defaultBundleUnits(ctx)
+		units = discovered
+		b.addJSON("unit-discovery.json", map[string]any{"units": discovered}, err)
 	}
 	for i, p := range files {
 		if ctx.Err() != nil {

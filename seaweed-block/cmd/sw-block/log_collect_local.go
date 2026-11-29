@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"regexp"
 	"runtime"
+	"sort"
 	"strings"
 	"time"
 )
@@ -39,6 +40,41 @@ func bundleCommand(ctx context.Context, command string, args ...string) ([]byte,
 	err := cmd.Run()
 	return out.Bytes(), err
 }
+
+// Discover running and inactive template instances without reading settings files.
+func defaultBundleUnits(ctx context.Context) (bundleStrings, error) {
+	raw, err := bundleCommand(ctx, "systemctl", "list-units", "sw-blockvolume*.service", "--all", "--plain", "--no-legend", "--no-pager")
+	found := map[string]bool{}
+	for _, line := range strings.Split(string(raw), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) == 0 {
+			continue
+		}
+		unit := fields[0]
+		if !strings.HasPrefix(unit, "sw-blockvolume") || !strings.HasSuffix(unit, ".service") {
+			continue
+		}
+		if !validBundleLocalSources([]string{unit}, nil) {
+			err = errors.New("a holder unit name could not be collected")
+			continue
+		}
+		found[unit] = true
+	}
+	holders := make([]string, 0, len(found))
+	for unit := range found {
+		holders = append(holders, unit)
+	}
+	sort.Strings(holders)
+	if len(holders) > 31 {
+		holders = holders[:31]
+		err = errors.New("holder unit discovery exceeds collection bound")
+	}
+	if len(holders) == 0 {
+		holders = []string{"sw-blockvolume.service"}
+	}
+	return append(bundleStrings{"sw-blockmaster.service"}, holders...), err
+}
+
 func (b *logBundle) collectLocal(ctx context.Context, units, pids []string) {
 	if len(units) == 0 && len(pids) == 0 {
 		b.add("startup-flags.json", nil, errors.New("no service unit or local process selected"))
