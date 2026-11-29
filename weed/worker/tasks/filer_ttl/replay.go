@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"sort"
 	"strings"
 	"time"
@@ -32,12 +33,14 @@ type ttlRule struct {
 }
 
 // ruleCursor is how far a TTL rule's events are done: no event at or before
-// TsNs names an entry that is still waiting for its TTL. WalkAtNs, when set,
-// is when the rule is listed again, for a live entry the last listing met
-// whose event the replay does not reach.
+// TsNs names an entry that is still waiting for its TTL. ReadNs is how far
+// the last replay read with no entry left waiting, so the events up to it
+// are no longer needed. WalkAtNs, when set, is when the rule is listed again,
+// for a live entry the last listing met whose event the replay does not reach.
 type ruleCursor struct {
 	TtlSec   int32 `json:"ttl_sec"`
 	TsNs     int64 `json:"ts_ns"`
+	ReadNs   int64 `json:"read_ns,omitempty"`
 	WalkAtNs int64 `json:"walk_at_ns,omitempty"`
 }
 
@@ -106,6 +109,53 @@ func expiresAt(entry *filer.Entry) (deadline time.Time, ok bool) {
 	return entry.Crtime.Add(time.Duration(entry.TtlSec) * time.Second), true
 }
 
+// oldestLogTsNs is when the oldest metadata log the filer keeps starts; the
+// events before it are gone. With no log kept it is runNow.
+func oldestLogTsNs(ctx context.Context, client filer_pb.SeaweedFilerClient, runNow time.Time) (int64, error) {
+	day, err := firstName(ctx, client, filer.SystemLogDir, func(name string) bool {
+		_, err := time.Parse("2006-01-02", name)
+		return err == nil
+	})
+	if err != nil || day == "" {
+		return runNow.UnixNano(), err
+	}
+	minute, err := firstName(ctx, client, filer.SystemLogDir+"/"+day, func(name string) bool {
+		if len(name) < 5 {
+			return false
+		}
+		_, err := time.Parse("15-04", name[:5])
+		return err == nil
+	})
+	if err != nil {
+		return 0, err
+	}
+	stamp := day + "-00-00"
+	if minute != "" {
+		stamp = day + "-" + minute[:5]
+	}
+	t, err := time.Parse("2006-01-02-15-04", stamp)
+	return t.UnixNano(), err
+}
+
+// firstName is the smallest name in dir that valid accepts. The whole
+// directory is read, since some stores do not list in name order.
+func firstName(ctx context.Context, client filer_pb.SeaweedFilerClient, dir string, valid func(string) bool) (string, error) {
+	first := ""
+	err := filer_pb.SeaweedList(ctx, client, dir, "", func(entry *filer_pb.Entry, isLast bool) error {
+		if valid(entry.Name) && (first == "" || entry.Name < first) {
+			first = entry.Name
+		}
+		return nil
+	}, "", false, math.MaxInt32)
+	if errors.Is(err, filer_pb.ErrNotFound) {
+		err = nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("list %s: %w", dir, err)
+	}
+	return first, nil
+}
+
 // cursorName is keyed by the store signature, so cursors that filer.sync
 // copies into another cluster's store are never read there.
 func cursorName(signature int32) string {
@@ -167,9 +217,11 @@ func saveCursors(client filer_pb.SeaweedFilerClient, rules []ttlRule, name strin
 // expireByEvents replays each TTL rule's metadata events from its cursor and
 // has the filer remove every entry whose TTL has passed. A rule without a
 // cursor, or whose TTL changed, is listed first: rows written before its
-// replay window are only reached that way. A live entry such a listing meets
-// that was last written before the window, for example one an enclosing rule
-// stamped with its longer TTL, has the rule listed again at its deadline.
+// replay window are only reached that way, and so are the rows of a rule
+// whose unfinished events the filer no longer keeps. A live entry such a
+// listing meets that was last written before the window, for example one an
+// enclosing rule stamped with its longer TTL, has the rule listed again at
+// its deadline.
 func expireByEvents(ctx context.Context, client filer_pb.SeaweedFilerClient, rules []ttlRule, stats *runStats) error {
 	conf, err := client.GetFilerConfiguration(ctx, &filer_pb.GetFilerConfigurationRequest{})
 	if err != nil {
@@ -182,6 +234,10 @@ func expireByEvents(ctx context.Context, client filer_pb.SeaweedFilerClient, rul
 	}
 
 	runNow := time.Now()
+	logStart, err := oldestLogTsNs(ctx, client, runNow)
+	if err != nil {
+		return fmt.Errorf("metadata log start: %w", err)
+	}
 	cursors := make(map[string]ruleCursor, len(rules))
 	var walk []string
 	for _, rule := range rules {
@@ -190,6 +246,8 @@ func expireByEvents(ctx context.Context, client filer_pb.SeaweedFilerClient, rul
 		case !found || c.TtlSec != rule.ttlSec:
 			window := time.Duration(max(rule.ttlSec, c.TtlSec)) * time.Second
 			c = ruleCursor{TtlSec: rule.ttlSec, TsNs: runNow.Add(-window).UnixNano()}
+		case max(c.TsNs, c.ReadNs) < logStart:
+			c = ruleCursor{TtlSec: c.TtlSec, TsNs: logStart - 1}
 		case c.WalkAtNs != 0 && c.WalkAtNs <= runNow.UnixNano():
 			c.WalkAtNs = 0
 		default:
@@ -207,7 +265,7 @@ func expireByEvents(ctx context.Context, client filer_pb.SeaweedFilerClient, rul
 			continue
 		}
 		e := cursors[enclosing]
-		e.TsNs = min(e.TsNs, c.TsNs)
+		e.TsNs, e.ReadNs = min(e.TsNs, c.TsNs), min(e.ReadNs, c.ReadNs)
 		if c.WalkAtNs != 0 && (e.WalkAtNs == 0 || c.WalkAtNs < e.WalkAtNs) {
 			e.WalkAtNs = c.WalkAtNs
 		}
@@ -268,8 +326,8 @@ func expireByEvents(ctx context.Context, client filer_pb.SeaweedFilerClient, rul
 			continue
 		}
 		c := cursors[rule.prefix]
-		tsNs, err := replayRule(ctx, client, rules, rule.prefix, c.TsNs, runNow, stats)
-		c.TsNs = tsNs
+		tsNs, readNs, err := replayRule(ctx, client, rules, rule.prefix, c.TsNs, runNow, stats)
+		c.TsNs, c.ReadNs = tsNs, readNs
 		cursors[rule.prefix] = c
 		if err != nil {
 			failed = append(failed, fmt.Sprintf("replay %s: %v", rule.prefix, err))
@@ -289,8 +347,9 @@ func expireByEvents(ctx context.Context, client filer_pb.SeaweedFilerClient, rul
 // looks up every entry the rule owns whose TTL has passed; the lookup is what
 // makes the filer remove the expired row. It returns how far the events are
 // done: the first entry not yet due holds the cursor, so a later run replays
-// its event once the TTL has passed.
-func replayRule(ctx context.Context, client filer_pb.SeaweedFilerClient, rules []ttlRule, prefix string, startTsNs int64, runNow time.Time, stats *runStats) (int64, error) {
+// its event once the TTL has passed. readNs is runNow when the replay read
+// to it with no entry left waiting, and 0 otherwise.
+func replayRule(ctx context.Context, client filer_pb.SeaweedFilerClient, rules []ttlRule, prefix string, startTsNs int64, runNow time.Time, stats *runStats) (done, readNs int64, err error) {
 	streamCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	untilNs := runNow.UnixNano()
@@ -303,10 +362,16 @@ func replayRule(ctx context.Context, client filer_pb.SeaweedFilerClient, rules [
 		ClientSupportsBatching: true,
 	})
 	if err != nil {
-		return startTsNs, fmt.Errorf("subscribe: %w", err)
+		return startTsNs, 0, fmt.Errorf("subscribe: %w", err)
 	}
 
 	done, held := startTsNs, false
+	finished := func() (int64, int64, error) {
+		if held {
+			return done, 0, nil
+		}
+		return done, untilNs, nil
+	}
 	handle := func(event *filer_pb.SubscribeMetadataResponse) error {
 		if event.EventNotification == nil || event.TsNs <= startTsNs {
 			return nil
@@ -327,17 +392,17 @@ func replayRule(ctx context.Context, client filer_pb.SeaweedFilerClient, rules [
 	for {
 		resp, err := stream.Recv()
 		if err == io.EOF {
-			return done, nil
+			return finished()
 		}
 		if err != nil {
-			return done, err
+			return done, 0, err
 		}
 		for _, event := range append([]*filer_pb.SubscribeMetadataResponse{resp}, resp.Events...) {
 			if event.TsNs > untilNs {
-				return done, nil
+				return finished()
 			}
 			if err := handle(event); err != nil {
-				return done, err
+				return done, 0, err
 			}
 		}
 	}

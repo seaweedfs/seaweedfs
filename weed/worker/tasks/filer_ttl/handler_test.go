@@ -42,8 +42,29 @@ type ttlFiler struct {
 	subscriptions []*filer_pb.SubscribeMetadataRequest
 }
 
+// newTTLFiler keeps metadata logs from 2000 on.
 func newTTLFiler(signature int32) *ttlFiler {
-	return &ttlFiler{signature: signature, dirs: map[string]map[string]*filer_pb.Entry{}, lists: map[string]int{}, lookups: map[string]int{}}
+	f := &ttlFiler{signature: signature, dirs: map[string]map[string]*filer_pb.Entry{}, lists: map[string]int{}, lookups: map[string]int{}}
+	f.keepLogsFrom(time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC))
+	return f
+}
+
+// keepLogsFrom stands for the persisted metadata logs, the oldest one
+// starting at the minute of start.
+func (f *ttlFiler) keepLogsFrom(start time.Time) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	delete(f.dirs, filer.SystemLogDir)
+	for dir := range f.dirs {
+		if strings.HasPrefix(dir, filer.SystemLogDir+"/") {
+			delete(f.dirs, dir)
+		}
+	}
+	start = start.UTC()
+	day := filer.SystemLogDir + "/" + start.Format("2006-01-02")
+	f.put(day, &filer_pb.Entry{IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}})
+	f.put(day+"/"+start.Format("15-04")+".0000000a", &filer_pb.Entry{Attributes: &filer_pb.FuseAttributes{}})
+	f.put(day+"/23-59.0000000a", &filer_pb.Entry{Attributes: &filer_pb.FuseAttributes{}})
 }
 
 // gone reports whether the filer, whose clock trails by clockLag, treats the
@@ -197,7 +218,7 @@ func (f *ttlFiler) ListEntries(req *filer_pb.ListEntriesRequest, stream filer_pb
 		dir = "/"
 	}
 	f.mu.Lock()
-	if req.StartFromFileName == "" {
+	if req.StartFromFileName == "" && !strings.HasPrefix(dir, filer.SystemLogDir) {
 		f.lists[dir]++
 	}
 	var names []string
@@ -783,5 +804,62 @@ func TestExecuteHandsARemovedNestedRulesReplayToTheEnclosingRule(t *testing.T) {
 	}
 	if _, found := f.cursors()["/logs/debug/"]; found {
 		t.Fatal("the cursor of the removed rule was kept")
+	}
+}
+
+func TestExecuteListsARuleWhoseUnfinishedEventsAreNoLongerLogged(t *testing.T) {
+	now := time.Now()
+	week := int32(7 * 86400)
+	f := newTTLFiler(1)
+	f.conf = filerConf(t, &filer_pb.FilerConf_PathConf{LocationPrefix: "/logs/", Ttl: "7d"})
+	held := now.Add(-3 * 24 * time.Hour)
+	f.saveCursors(t, map[string]ruleCursor{"/logs/": {TtlSec: week, TsNs: held.UnixNano()}})
+	f.add("/logs/expired.log", false, now.Add(-8*24*time.Hour), week)
+	f.add("/logs/live.log", false, held, week)
+	logStart := now.Add(-24 * time.Hour)
+	f.keepLogsFrom(logStart)
+	address := serveFiler(t, f)
+
+	if completed := executeOn(t, address); !completed.Success {
+		t.Fatal(completed.ErrorMessage)
+	}
+	if f.lists["/logs"] != 1 || f.row("/logs/expired.log") != nil || f.row("/logs/live.log") == nil {
+		t.Fatalf("lists=%v, want the rule listed once, the expired row removed and the live one kept", f.lists)
+	}
+	c := f.cursors()["/logs/"]
+	if oldest := logStart.UTC().Truncate(time.Minute); c.TsNs != oldest.UnixNano()-1 {
+		t.Fatalf("cursor = %d, want just before the oldest log %d", c.TsNs, oldest.UnixNano())
+	}
+	if want := time.Unix(held.Unix(), 0).Add(7 * 24 * time.Hour).UnixNano(); c.WalkAtNs != want {
+		t.Fatalf("lists again at %d, want the live entry's deadline %d", c.WalkAtNs, want)
+	}
+
+	if completed := executeOn(t, address); !completed.Success {
+		t.Fatal(completed.ErrorMessage)
+	}
+	if f.lists["/logs"] != 1 {
+		t.Fatalf("lists=%v, want no second listing before that deadline", f.lists)
+	}
+}
+
+func TestExecuteDoesNotListAQuietRuleAfterOldLogsArePurged(t *testing.T) {
+	now := time.Now()
+	f := newTTLFiler(1)
+	f.conf = filerConf(t, &filer_pb.FilerConf_PathConf{LocationPrefix: "/logs/", Ttl: "1d"})
+	f.saveCursors(t, map[string]ruleCursor{"/logs/": {TtlSec: 86400, TsNs: now.Add(-30 * 24 * time.Hour).UnixNano()}})
+	address := serveFiler(t, f)
+
+	if completed := executeOn(t, address); !completed.Success {
+		t.Fatal(completed.ErrorMessage)
+	}
+	if c := f.cursors()["/logs/"]; c.ReadNs < now.UnixNano() {
+		t.Fatalf("cursor = %+v, want the replay read up to the run", c)
+	}
+	f.keepLogsFrom(now.Add(-time.Hour))
+	if completed := executeOn(t, address); !completed.Success {
+		t.Fatal(completed.ErrorMessage)
+	}
+	if len(f.lists) != 0 {
+		t.Fatalf("lists=%v, want none: nothing the replay left waiting was purged", f.lists)
 	}
 }
