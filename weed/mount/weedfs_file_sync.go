@@ -375,9 +375,8 @@ func (wfs *WFS) flushMetadataToFiler(ctx context.Context, fh *FileHandle, dir, n
 		rewrote = true
 	}
 
-	// no chunk deleter here: a failed fold reports the blobs it saved
 	unfolded := chunks
-	chunks, manifestErr := filer.MaybeManifestize(wfs.saveDataAsChunk(fileFullPath), nil, chunks)
+	chunks, manifestErr := wfs.maybeManifestize(fh, fileFullPath, chunks)
 	if manifestErr != nil {
 		// not good, but should be ok
 		glog.V(0).Infof("MaybeManifestize: %v", manifestErr)
@@ -865,6 +864,17 @@ func oldestVisibleTsNs(visibles []*filer.Interval[*filer.VisibleInterval], start
 		return 0
 	}
 	return tsNs
+}
+
+// maybeManifestize folds a flush's chunks into manifests. A handle that keeps
+// maxFailedFolds failed folds over its base sends them unfolded, for the filer
+// to fold, until an answer shows which fold the filer stored.
+func (wfs *WFS) maybeManifestize(fh *FileHandle, fileFullPath util.FullPath, chunks []*filer_pb.FileChunk) ([]*filer_pb.FileChunk, error) {
+	if len(fh.markSince(fh.baseEntry.Load()).folds) >= maxFailedFolds {
+		return chunks, nil
+	}
+	// no chunk deleter here: a failed fold reports the blobs it saved
+	return filer.MaybeManifestize(wfs.saveDataAsChunk(fileFullPath), nil, chunks)
 }
 
 // maybeMergeChunks re-reads and re-uploads file data as properly sized chunks

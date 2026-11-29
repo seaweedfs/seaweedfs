@@ -328,6 +328,10 @@ type baseMark struct {
 	folds       []*chunkFold
 }
 
+// maxFailedFolds bounds the failed folds a handle keeps over one base; at
+// most one of them can be stored over it.
+const maxFailedFolds = 4
+
 // noteFailedFold records a fold whose flush failed over the current base.
 func (fh *FileHandle) noteFailedFold(f *chunkFold) {
 	fh.markBase(func(m *baseMark) {

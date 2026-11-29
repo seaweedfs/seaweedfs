@@ -6,6 +6,7 @@ import (
 	"io"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/seaweedfs/go-fuse/v2/fuse"
 	"github.com/stretchr/testify/require"
@@ -323,6 +324,59 @@ func testFlushRetryAfterLostAnswer(t *testing.T, failLookups int32) {
 	fake.mu.Lock()
 	defer fake.mu.Unlock()
 	require.Equal(t, referenceCounts(live.Chunks), referenceCounts(fake.entry.Chunks))
+}
+
+// noAnswerFiler fails every create without a verdict, as a stalled store
+// does: the filer may hold any of them.
+type noAnswerFiler struct{ foldMergeFiler }
+
+func (s *noAnswerFiler) CreateEntry(ctx context.Context, r *filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error) {
+	return nil, status.Error(codes.Internal, "store stalled")
+}
+
+// Flushes that keep failing without an answer keep at most maxFailedFolds
+// folds: the later ones send their chunks unfolded.
+func TestFailedFlushesKeepBoundedFolds(t *testing.T) {
+	const n = filer.SmallChunkManifestBatch + 4
+	wfs := newInvalidateTestWFS(t)
+	wfs.option.ConcurrentWriters = 4
+	wfs.option.uniqueCacheDirForWrite = t.TempDir()
+	wfs.concurrentWriters = util.NewLimitedConcurrentExecutor(4)
+	fake := &noAnswerFiler{foldMergeFiler{volume: newVolumeStub(t)}}
+	startFakeFiler(t, wfs, fake)
+	wfs.option.VolumeServerAccess = "direct"
+	wfs.filerClient = wdclient.NewFilerClient(wfs.option.FilerAddresses, wfs.option.GrpcDialOption, "")
+
+	base := flushConditionEntry(1, 2)
+	fake.entry = proto.Clone(base).(*filer_pb.Entry)
+	live := proto.Clone(base).(*filer_pb.Entry)
+	for i := 0; i < n; i++ {
+		live.Chunks = append(live.Chunks, &filer_pb.FileChunk{Fid: &filer_pb.FileId{VolumeId: 3, FileKey: uint64(i + 1), Cookie: 1}, Offset: int64(i) * 300, Size: 300, ModifiedTsNs: int64(100 + i)})
+	}
+	live.Attributes.FileSize = n * 300
+	observed := proto.Clone(base).(*filer_pb.Entry)
+	wfs.mapPbIdFromFilerToLocal(observed)
+	wfs.mapPbIdFromFilerToLocal(live)
+	fh := newFileHandle(wfs, 1, 42, live)
+	t.Cleanup(func() { fh.dirtyPages.Destroy() })
+	fh.baseEntry.Store(observed)
+	fh.RememberPath(util.FullPath("/dir/file"))
+	fh.dirtyMetadata = true
+
+	oldSleep := metadataFlushSleep
+	metadataFlushSleep = func(context.Context, time.Duration) {}
+	t.Cleanup(func() { metadataFlushSleep = oldSleep })
+
+	for i := 0; i < maxFailedFolds && len(fh.markSince(observed).folds) < maxFailedFolds; i++ {
+		require.NotEqual(t, fuse.OK, wfs.doFlush(context.Background(), fh, 1000, 20, false, 0))
+	}
+	require.Len(t, fh.markSince(observed).folds, maxFailedFolds)
+	assigns := fake.assigns.Load()
+	for i := 0; i < 2; i++ {
+		require.NotEqual(t, fuse.OK, wfs.doFlush(context.Background(), fh, 1000, 20, false, 0))
+	}
+	require.Len(t, fh.markSince(observed).folds, maxFailedFolds)
+	require.Equal(t, assigns, fake.assigns.Load(), "no more manifests are saved")
 }
 
 // refoldingFiler folds the small chunks of a create before it stores and
