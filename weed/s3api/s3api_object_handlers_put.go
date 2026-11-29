@@ -493,12 +493,13 @@ const maxDirectoryMarkerContentSize = 1024
 
 // directoryMarkerBodySize is the length the body of a "dir/" PUT declares, or -1
 // when it declares none. An aws-chunked body counts by its decoded length, which
-// getRequestDataReader holds it to, not by the encoded Content-Length.
+// getRequestDataReader holds it to, never by the encoded Content-Length.
 func directoryMarkerBodySize(r *http.Request) int64 {
 	if isAwsChunkedUpload(r) {
 		if decoded, ok := decodedContentLength(r); ok {
 			return decoded
 		}
+		return -1
 	}
 	return r.ContentLength
 }

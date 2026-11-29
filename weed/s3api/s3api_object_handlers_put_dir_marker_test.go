@@ -84,6 +84,14 @@ var dirKeyBodyRequests = []struct {
 		req.ContentLength = int64(len(encoded))
 		return req
 	}},
+	{"aws-chunked without decoded length", false, func(payload []byte) *http.Request {
+		req := unsignedChunkedRequest(string(payload), "")
+		req.URL.Path = "/b/dir/"
+		encoded, _ := io.ReadAll(req.Body)
+		req.Body = io.NopCloser(bytes.NewReader(encoded))
+		req.ContentLength = int64(len(encoded))
+		return req
+	}},
 }
 
 func newDirKeyPut(new func([]byte) *http.Request, payload []byte) (*http.Request, *markerDrainProbe) {
