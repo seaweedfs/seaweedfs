@@ -35,8 +35,10 @@ message WorkspaceLeaseFact {
 // IDENTITY (also on a SubscribeAssignments refusal): the caller's server id is
 // not registered, or it calls from another host than the registered one;
 // identity names which ("unregistered" or "wrong_host").
+// FINAL: this holder's revocation ACK is recorded; restarting it cannot
+// restore its lease. The holder stops without automatic restart.
 message WorkspaceLeaseRefusal {
-  enum Kind { OTHER = 0; BARRIER = 1; MOVED = 2; DELETED = 3; IDENTITY = 4; }
+  enum Kind { OTHER = 0; BARRIER = 1; MOVED = 2; DELETED = 3; IDENTITY = 4; FINAL = 5; }
   Kind kind = 1;
   int64 retry_after_ns = 2;
   string identity = 3;
