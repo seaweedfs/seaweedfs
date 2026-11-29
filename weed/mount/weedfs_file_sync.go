@@ -553,6 +553,7 @@ func (wfs *WFS) createContentEntry(ctx context.Context, fh *FileHandle, request 
 		if stored == nil {
 			return resp, nil, err
 		}
+		fh.keepStoredFolds(stored)
 		mark := fh.markSince(base)
 		// The flush's own fold is no change of content: merge the chunks. A
 		// retried request may have stored it already.

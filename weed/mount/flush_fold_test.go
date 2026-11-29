@@ -168,6 +168,15 @@ func TestMergeTakesAFailedFlushsFoldForItsOwn(t *testing.T) {
 	require.Equal(t, referenceCounts(written), referenceCounts(merged.Chunks))
 	require.Equal(t, local.Attributes.FileSize, merged.Attributes.FileSize)
 
+	refolded, err := filer.MaybeManifestize((&foldMergeSaver{saved: 500}).save, nil, written)
+	require.NoError(t, err)
+	fh.noteFailedFold(newChunkFold(written, refolded))
+	fh.keepStoredFolds(stored)
+	require.Len(t, fh.markSince(base).folds, 1, "only the fold stored holds")
+	fh.keepStoredFolds(base)
+	require.Empty(t, fh.markSince(base).folds)
+
+	fh.noteFailedFold(fold)
 	fh.adoptPeerBase(stored)
 	require.Empty(t, fh.markSince(stored).folds)
 }
