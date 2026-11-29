@@ -36,11 +36,13 @@ func (b *logBundle) addJSON(name string, v any, err error) {
 	b.add(name, raw, err)
 }
 func (b *logBundle) collectStatus(ctx context.Context, s inspectionShell) {
+	started := time.Now()
 	cluster, err := readMasterClusterEvidence(ctx, s.master)
+	ended := time.Now()
 	b.addJSON("versions.json", map[string]string{"client": buildinfo.Version("sw-block"), "master": cluster.ProductRevision}, nil)
 	b.addJSON("cluster.json", cluster, err)
 	var check, diagnostic bundleBuffer
-	code := s.checkContext(ctx, "", "json", &check, &diagnostic, 32)
+	code := s.checkObservation(ctx, &inspectionObservation{shell: s, cluster: cluster, masterErr: err, started: started, ended: ended}, "json", &check, &diagnostic, 32)
 	var rows []inspectionResult
 	checkErr := json.Unmarshal(check.Bytes(), &rows)
 	if len(cluster.Volumes) > 32 {

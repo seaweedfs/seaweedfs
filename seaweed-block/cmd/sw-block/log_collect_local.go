@@ -82,7 +82,8 @@ func (b *logBundle) collectLocal(ctx context.Context, units, pids []string) {
 	for i, u := range units {
 		flags, err := bundleCommand(ctx, "systemctl", "show", "--property=ExecStart", "--value", "--", u)
 		b.add(fmt.Sprintf("unit-%03d-flags.txt", i+1), flags, err)
-		raw, err := bundleCommand(ctx, "journalctl", "--no-pager", "--utc", "--output=short-iso-precise", "--since="+b.Since.Format(time.RFC3339Nano), "--until="+b.Until.Format(time.RFC3339Nano), "--unit="+u)
+		raw, err := bundleCommand(ctx, "journalctl", "--no-pager", "--utc", "--output=short-iso-precise", "--since="+b.Since.UTC().Format("2006-01-02 15:04:05.000000 UTC"), "--until="+b.Until.UTC().Format("2006-01-02 15:04:05.000000 UTC"), "--unit="+u)
+		b.discover(raw)
 		if err == nil {
 			raw, err = recentBundleLog(raw, b.Since, b.Until)
 		}

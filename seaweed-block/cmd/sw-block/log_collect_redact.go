@@ -8,13 +8,14 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 )
 
 const bundleRedacted = "[REDACTED]"
 
 // The same pass covers log text, structured status, startup arguments and errors.
 // Claim IDs are public process identifiers, not authorization credentials.
-var bundleSecretValue = regexp.MustCompile(`(?im)((?:--)?[a-z0-9_.-]*(?:password|passwd|token|secret|credential|api[_-]?key|access[_-]?key|private[_-]?key|control[_-]?key|tls[_-]?key|client[_-]?key|signing[_-]?key|jwt[a-z0-9_.-]*|hmac[a-z0-9_.-]*|key)[a-z0-9_.-]*["']?\s*(?:=|:|\s)\s*)(?:"((?:\\.|[^"\\\r\n])*)(?:"|$)|'([^'\r\n]*)(?:'|$)|([^\s,"';}]+))`)
+var bundleSecretValue = regexp.MustCompile(`(?im)((?:--)?[a-z0-9_.-]*(?:password|passwd|token|secret|credential|api[_-]?key|access[_-]?key|private[_-]?key|control[_-]?key|tls[_-]?key|client[_-]?key|signing[_-]?key|jwt[a-z0-9_.-]*|hmac[a-z0-9_.-]*|key)[a-z0-9_.-]*["']?\s*(?:=|:|\s)\s*)(?:"((?:\\.|[^"\\\r\n])*)(?:"|\\?\r?$)|'([^'\r\n]*)(?:'|$)|([^\s,"';}]+))`)
 var bundleAuthorization = regexp.MustCompile(`(?i)(\bauthorization["']?\s*[:=]\s*["']?(?:bearer|basic)\s+)([^\s"';,]+)`)
 var bundlePrivateKey = regexp.MustCompile(`(?s)-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|\z)`)
 var bundleURLUser = regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]*://)([^\s/@]+)@`)
@@ -126,7 +127,12 @@ func (r *bundleRedactor) discoverValue(v any) {
 	}
 }
 func (r *bundleRedactor) discoverText(text string) {
-	for _, m := range bundleSecretValue.FindAllStringSubmatch(text, 4097) {
+	matches := bundleSecretValue.FindAllStringSubmatch(text, 4097)
+	if len(matches) == 4097 {
+		r.overflow = true
+		return
+	}
+	for _, m := range matches {
 		prefix := strings.TrimSpace(m[1])
 		// Bare prose is masked in place, but is not a source of global secrets.
 		if !strings.ContainsAny(prefix, "=:") && !strings.HasPrefix(prefix, "-") {
@@ -139,10 +145,20 @@ func (r *bundleRedactor) discoverText(text string) {
 			}
 		}
 	}
-	for _, m := range bundleAuthorization.FindAllStringSubmatch(text, 4097) {
+	matches = bundleAuthorization.FindAllStringSubmatch(text, 4097)
+	if len(matches) == 4097 {
+		r.overflow = true
+		return
+	}
+	for _, m := range matches {
 		r.remember(m[2])
 	}
-	for _, m := range bundleURLUser.FindAllStringSubmatch(text, 4097) {
+	matches = bundleURLUser.FindAllStringSubmatch(text, 4097)
+	if len(matches) == 4097 {
+		r.overflow = true
+		return
+	}
+	for _, m := range matches {
 		if pair := strings.SplitN(m[2], ":", 2); len(pair) == 2 {
 			r.remember(m[2])
 			r.remember(pair[1])
@@ -158,6 +174,17 @@ func (r *bundleRedactor) discoverText(text string) {
 			line = strings.TrimSpace(line)
 			if line != "" && !strings.Contains(line, "PRIVATE KEY-----") {
 				r.remember(line)
+				fields := strings.Fields(line)
+				if len(fields) >= 3 {
+					if _, err := time.Parse("2006/01/02 15:04:05.999999", fields[0]+" "+fields[1]); err == nil {
+						r.remember(strings.Join(fields[2:], " "))
+					}
+				}
+				if len(fields) >= 2 {
+					if _, err := time.Parse(time.RFC3339Nano, fields[0]); err == nil {
+						r.remember(strings.Join(fields[1:], " "))
+					}
+				}
 			}
 		}
 	}

@@ -35,9 +35,26 @@ type logBundle struct {
 	Until     time.Time        `json:"until"`
 	Artifacts []bundleArtifact `json:"artifacts"`
 	bytes     int
+	redactor  *bundleRedactor
 }
 
+func (b *logBundle) discover(data []byte) {
+	if b.redactor == nil {
+		b.redactor = &bundleRedactor{secrets: map[string]bool{}}
+	}
+	if len(data) > bundleSourceLimit {
+		b.redactor.overflow = true
+		return
+	}
+	b.redactor.discover(data)
+}
 func (b *logBundle) add(name string, data []byte, err error) {
+	// Even a source omitted by the aggregate artifact budget can identify a
+	// credential repeated in a retained artifact. Keep only its bounded secrets.
+	b.discover(data)
+	if err != nil {
+		b.discover([]byte(err.Error()))
+	}
 	a := bundleArtifact{Name: name, State: "collected", data: data}
 	if !utf8.Valid(data) {
 		err = errors.New("source is not UTF-8 text")
@@ -59,11 +76,8 @@ func (b *logBundle) add(name string, data []byte, err error) {
 }
 func (b *logBundle) write(dir string) error {
 	// All discovery completes in memory. No raw artifact is ever staged on disk.
-	r := &bundleRedactor{secrets: map[string]bool{}}
-	for _, a := range b.Artifacts {
-		r.discover(a.data)
-		r.discover([]byte(a.Error))
-	}
+	b.discover(nil)
+	r := b.redactor
 	if r.overflow {
 		return errors.New("redaction discovery bound exceeded")
 	}
@@ -138,7 +152,7 @@ func (s inspectionShell) collectLogs(args []string, stdout, stderr io.Writer) in
 			b.add(fmt.Sprintf("file-%03d.log", i+1), nil, ctx.Err())
 			continue
 		}
-		data, err := readBundleLog(p, b.Since, b.Until)
+		data, err := readBundleLog(p, b.Since, b.Until, b.discover)
 		b.add(fmt.Sprintf("file-%03d.log", i+1), data, err)
 	}
 	b.collectLocal(ctx, units, pids)
@@ -165,7 +179,7 @@ func (s inspectionShell) collectLogs(args []string, stdout, stderr io.Writer) in
 	}
 	return 0
 }
-func readBundleLog(path string, since, until time.Time) ([]byte, error) {
+func readBundleLog(path string, since, until time.Time, discover ...func([]byte)) ([]byte, error) {
 	before, err := os.Lstat(path)
 	if err != nil {
 		return nil, errors.New("log file is unavailable")
@@ -191,6 +205,9 @@ func readBundleLog(path string, since, until time.Time) ([]byte, error) {
 	}
 	if !utf8.Valid(raw) {
 		return nil, errors.New("log source is not UTF-8 text")
+	}
+	for _, observe := range discover {
+		observe(raw)
 	}
 	return recentBundleLog(raw, since, until)
 }

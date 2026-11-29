@@ -110,6 +110,11 @@ func (s inspectionShell) checkContext(ctx context.Context, volume, format string
 	o := &inspectionObservation{shell: s, requested: volume, started: time.Now()}
 	o.cluster, o.masterErr = readMasterClusterEvidence(ctx, s.master)
 	o.ended = time.Now()
+	return s.checkObservation(ctx, o, format, stdout, stderr, volumeLimits...)
+}
+
+func (s inspectionShell) checkObservation(ctx context.Context, o *inspectionObservation, format string, stdout, stderr io.Writer, volumeLimits ...int) int {
+	volume := o.requested
 	if o.masterErr == nil {
 		conn, err := link.DialMasterFromEnv(s.master)
 		o.lifecycleErr = err

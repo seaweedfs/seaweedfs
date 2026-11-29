@@ -138,6 +138,13 @@ func TestLogCollectJournalsUseBoundsAndHeadSummaryIsReadOnly(t *testing.T) {
 			t.Fatalf("journal missing %s: %s", want, args)
 		}
 	}
+	for _, arg := range strings.Split(strings.TrimSpace(string(args)), "\n") {
+		if strings.HasPrefix(arg, "--since=") || strings.HasPrefix(arg, "--until=") {
+			if _, err := time.Parse("2006-01-02 15:04:05.000000 UTC", strings.SplitN(arg, "=", 2)[1]); err != nil {
+				t.Fatalf("journal bound is not systemd UTC form: %q", arg)
+			}
+		}
+	}
 	_, after, _ := runChunk(cliArgs("show", volArgs("volume", v))...)
 	if before != after {
 		t.Fatal("collection changed HEAD")

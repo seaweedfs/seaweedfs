@@ -90,7 +90,10 @@ name resolution and reads share the same deadline. No unbounded subprocess outpu
 
 ## Credential handling
 
-All source data stays in bounded memory until credential discovery finishes.
+All retained source data stays in bounded memory until credential discovery
+finishes. Bounded log inputs are scanned before the time filter; credentials in
+sources omitted by the aggregate artifact budget still teach redaction of their
+repeats. A discovery scan that exhausts its match bound refuses all output.
 Only sanitized artifacts are written; raw sources are never staged in the bundle.
 The same boundary sanitizes structured status, startup arguments, logs and
 manifest errors. Sensitive key/value and flag names include password, token,

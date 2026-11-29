@@ -2,8 +2,11 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/seaweedfs/seaweed-block/core/rpc/control"
+	"google.golang.org/grpc"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -11,6 +14,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -315,6 +319,7 @@ func TestLogCollectRecognizedCredentialFormsNeverLeaveTheBundle(t *testing.T) {
 		{"structured authorization", "diagnostic", `{"Authorization":"Basic structured-auth-82791"}`, "structured-auth-82791"},
 		{"equals argv", "diagnostic", `["daemon","--password=multi word credential-82731"]`, "multi word credential-82731"},
 		{"incomplete quoted", `password="incomplete credential-93812`, "", "incomplete credential-93812"},
+		{"incomplete escape", `password="incomplete escaped-371982\`, "", "incomplete escaped-371982"},
 		{"escaped pem", `{"message":"-----BEGIN PRIVATE KEY-----\nbody-planted-894123\n-----END PRIVATE KEY-----"}`, "", "body-planted-894123"},
 	}
 	for _, tc := range cases {
@@ -400,5 +405,129 @@ func TestLogCollectPreservesExactLargeJSONNumbers(t *testing.T) {
 	}
 	if got.Generation != 18446744073709551615 || got.Position != 9007199254740993 || got.Token != "[REDACTED]" {
 		t.Fatalf("changed numeric evidence: %s", raw)
+	}
+}
+
+func TestLogCollectRefusesExhaustedCredentialDiscovery(t *testing.T) {
+	addr, closeMaster := startInspectionMaster(t)
+	defer closeMaster()
+	dir := t.TempDir()
+	file := filepath.Join(dir, "daemon.log")
+	bundle := filepath.Join(dir, "bundle")
+	stamp := time.Now().UTC().Format("2006/01/02 15:04:05.000000")
+	text := strings.Repeat(stamp+" token=repeat\n", 4097) + stamp + " token=last-planted-73821\n" + stamp + " opaque last-planted-73821\n"
+	os.WriteFile(file, []byte(text), 0600)
+	var out, errout bytes.Buffer
+	code := run([]string{"shell", "-master", addr, "-c", fmt.Sprintf("log.collect -out '%s' -log-file '%s'", filepath.ToSlash(bundle), filepath.ToSlash(file))}, &out, &errout)
+	if code != 1 {
+		t.Fatalf("incomplete credential discovery wrote a bundle: exit%d", code)
+	}
+	if _, err := os.Stat(bundle); !os.IsNotExist(err) {
+		t.Fatal("discovery overflow wrote output")
+	}
+}
+
+func TestLogCollectDiscoversCredentialsBeforeTheTimeWindow(t *testing.T) {
+	addr, closeMaster := startInspectionMaster(t)
+	defer closeMaster()
+	dir := t.TempDir()
+	file := filepath.Join(dir, "daemon.log")
+	bundle := filepath.Join(dir, "bundle")
+	now := time.Now().UTC()
+	stamp := now.Format("2006/01/02 15:04:05.000000")
+	old := now.Add(-time.Hour).Format("2006/01/02 15:04:05.000000")
+	const secret = "window-body-923817"
+	text := old + " -----BEGIN PRIVATE KEY-----\n" + stamp + " " + secret + "\n" + stamp + " -----END PRIVATE KEY-----\n" + stamp + " opaque " + secret + "\n" + old + " old diagnostic\n"
+	os.WriteFile(file, []byte(text), 0600)
+	var out, errout bytes.Buffer
+	code := run([]string{"shell", "-master", addr, "-c", fmt.Sprintf("log.collect -out '%s' -log-file '%s' -since 1m", filepath.ToSlash(bundle), filepath.ToSlash(file))}, &out, &errout)
+	if code != 3 {
+		t.Fatalf("exit%d %s", code, &errout)
+	}
+	raw, err := os.ReadFile(filepath.Join(bundle, "file-001.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(raw, []byte(secret)) || bytes.Contains(raw, []byte("old diagnostic")) {
+		t.Fatal("window leaked key body or retained an old record")
+	}
+}
+
+func TestLogCollectDiscoversCredentialsInSourcesBeyondTheArtifactBudget(t *testing.T) {
+	addr, closeMaster := startInspectionMaster(t)
+	defer closeMaster()
+	dir := t.TempDir()
+	bundle := filepath.Join(dir, "bundle")
+	stamp := time.Now().UTC().Format("2006/01/02 15:04:05.000000")
+	const secret = "budget-planted-381927"
+	line := stamp + " " + strings.Repeat(" ", 65500) + "\n"
+	text := stamp + " opaque " + secret + "\n" + strings.Repeat(line, 63)
+	text += strings.Repeat(" ", (4<<20)-len(text)-1) + "\n"
+	command := fmt.Sprintf("log.collect -out '%s'", filepath.ToSlash(bundle))
+	for i := 0; i < 8; i++ {
+		file := filepath.Join(dir, fmt.Sprintf("log%d", i))
+		if err := os.WriteFile(file, []byte(text), 0600); err != nil {
+			t.Fatal(err)
+		}
+		command += fmt.Sprintf(" -log-file '%s'", filepath.ToSlash(file))
+	}
+	file := filepath.Join(dir, "flags.log")
+	os.WriteFile(file, []byte(stamp+" --password="+secret+"\n"), 0600)
+	command += fmt.Sprintf(" -log-file '%s'", filepath.ToSlash(file))
+	var out, errout bytes.Buffer
+	code := run([]string{"shell", "-master", addr, "-timeout", "1m", "-c", command}, &out, &errout)
+	if code != 3 {
+		t.Fatalf("exit%d %s", code, &errout)
+	}
+	raw, err := os.ReadFile(filepath.Join(bundle, "file-001.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(raw, []byte(secret)) {
+		t.Fatal("discarding later source lost credential discovery")
+	}
+	if _, err := os.Stat(filepath.Join(bundle, "file-009.log")); !os.IsNotExist(err) {
+		t.Fatal("artifact byte limit was not preserved")
+	}
+}
+
+type logCollectCountedInventory struct {
+	inspectionControlServer
+	reads atomic.Int32
+}
+
+func (s *logCollectCountedInventory) GetClusterStatus(ctx context.Context, q *control.GetClusterStatusRequest) (*control.ClusterStatusResponse, error) {
+	s.reads.Add(1)
+	return s.inspectionControlServer.GetClusterStatus(ctx, q)
+}
+func TestLogCollectUsesOneInventoryForChecksAndVolumeArtifacts(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := grpc.NewServer()
+	counted := &logCollectCountedInventory{}
+	control.RegisterClusterEvidenceServiceServer(server, counted)
+	control.RegisterWorkspaceServiceServer(server, counted)
+	go server.Serve(ln)
+	defer server.Stop()
+	defer ln.Close()
+	dir := t.TempDir()
+	file := filepath.Join(dir, "daemon.log")
+	bundle := filepath.Join(dir, "bundle")
+	os.WriteFile(file, []byte(time.Now().UTC().Format("2006/01/02 15:04:05.000000")+" safe\n"), 0600)
+	var out, errout bytes.Buffer
+	code := run([]string{"shell", "-master", ln.Addr().String(), "-c", fmt.Sprintf("log.collect -out '%s' -log-file '%s'", filepath.ToSlash(bundle), filepath.ToSlash(file))}, &out, &errout)
+	if code != 3 {
+		t.Fatalf("exit%d %s", code, &errout)
+	}
+	if counted.reads.Load() != 1 {
+		t.Fatalf("bundle used %d inventories", counted.reads.Load())
+	}
+	for _, name := range []string{"cluster.json", "cluster-check.json"} {
+		raw, err := os.ReadFile(filepath.Join(bundle, name))
+		if err != nil || !json.Valid(raw) {
+			t.Fatalf("missing inventory/check artifact %s: %v", name, err)
+		}
 	}
 }
