@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/filerpb"
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/masterpb"
@@ -83,11 +85,22 @@ func (c *SWFS) singleFilerRound(ctx context.Context, cfg *filerpb.GetFilerConfig
 			*tried = append(*tried, fmt.Sprintf("%s: %v", m, err))
 			continue
 		}
+		// When the bound, not the attempt, ends this call, a deadline answer
+		// is the bound's: a gRPC server's deadline is the timeout the client
+		// sent, so it runs out first and answers DeadlineExceeded while ctx
+		// is not done yet.
+		dl, bounded := ctx.Deadline()
+		byBound := bounded && time.Until(dl) <= singleFilerAttempt
 		actx, cancel := context.WithTimeout(ctx, singleFilerAttempt)
 		nodes, err := listFilers(actx, addr, group)
 		cancel()
 		if err != nil {
 			*tried = append(*tried, fmt.Sprintf("%s: %v", addr, err))
+			if byBound && (ctx.Err() != nil || errors.Is(err, context.DeadlineExceeded) || status.Code(err) == codes.DeadlineExceeded) {
+				// Cut by the bound: this master's view is unknown, so an
+				// earlier favourable answer does not count.
+				return false, nil
+			}
 			continue
 		}
 		switch {
