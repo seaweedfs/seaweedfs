@@ -202,23 +202,30 @@ func (l *LayoutRemote) openSessionLocked(ctx context.Context) error {
 	if l.session != "" {
 		return nil
 	}
+	_, err := l.beginSessionLocked(ctx)
+	return err
+}
+
+// beginSessionLocked opens a new session (no session is open) and returns
+// the HEAD its begin wrote.
+func (l *LayoutRemote) beginSessionLocked(ctx context.Context) (layout.Head, error) {
 	if err := l.stopCleaningLocked(ctx); err != nil {
-		return err
+		return layout.Head{}, err
 	}
 	if _, err := l.rollBackLocked(ctx); err != nil {
-		return err
+		return layout.Head{}, err
 	}
 	var b [16]byte
 	if _, err := rand.Read(b[:]); err != nil {
-		return err
+		return layout.Head{}, err
 	}
 	s := "s-" + hex.EncodeToString(b[:])
 	h, err := layout.RunBegin(ctx, l.st, l.me, s)
 	if err != nil {
-		return layoutRemoteErr(err)
+		return layout.Head{}, layoutRemoteErr(err)
 	}
 	l.session, l.ownGen = s, h.Gen
-	return nil
+	return h, nil
 }
 
 // rollBackLocked rolls back a session of this holder that HEAD shows open
@@ -471,8 +478,13 @@ func (l *LayoutRemote) prepareCommitLocked(ctx context.Context, expected storage
 	if err != nil {
 		return layout.Head{}, layout.CommitRequest{}, false, err
 	}
-	if err := l.openSessionLocked(ctx); err != nil {
-		return layout.Head{}, layout.CommitRequest{}, false, err
+	if l.session == "" {
+		// No upload of this cut opened its session (every chunk was staged
+		// in an earlier one, which a timed-out request aborted): open it
+		// here and check the commit against the HEAD the begin wrote.
+		if h, err = l.beginSessionLocked(ctx); err != nil {
+			return layout.Head{}, layout.CommitRequest{}, false, err
+		}
 	}
 	if err := l.writeRootLocked(ctx, nextM); err != nil {
 		return layout.Head{}, layout.CommitRequest{}, false, err

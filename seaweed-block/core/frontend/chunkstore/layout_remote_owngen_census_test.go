@@ -61,7 +61,7 @@ func TestLayoutRemoteOwnWritesCensus(t *testing.T) {
 		// abort of a dead session or end of a dead cleaning.
 		"Clean seen=no",
 		"Clean seen=no",
-		"openSessionLocked seen=no",
+		"beginSessionLocked seen=no",
 		"rollBackLocked seen=no",
 		"rollBackLocked seen=no",
 		// Not an own write: the view following a write by anyone else

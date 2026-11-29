@@ -147,7 +147,10 @@ type chunkLayerImpl struct {
 	// pendingCut is its cut result, installed as the detach result if the
 	// re-read shows it applied.
 	pendingDetach bool
-	pendingCut    chunkCutResult
+	// pendingAborted says the unresolved detach in pending was settled
+	// by its caller (ForgetAbortedDetach): it is never proposed again.
+	pendingAborted bool
+	pendingCut     chunkCutResult
 	// pendingBase is the version the unresolved CAS expected. While HEAD is
 	// still at it, that CAS may still land, so a read alone never settles it.
 	pendingBase chunkHeadVersion
@@ -1245,7 +1248,7 @@ func (l *chunkLayerImpl) captureLocked(ctx context.Context, detach bool) (res ch
 		l.stMu.Lock()
 		p := copyHead(next)
 		l.pending = &p
-		l.pendingDetach, l.pendingCut, l.pendingBase = detach, chunkCutResult{H: h, FullHash: all}, expected
+		l.pendingDetach, l.pendingCut, l.pendingBase, l.pendingAborted = detach, chunkCutResult{H: h, FullHash: all}, expected, false
 		l.stMu.Unlock()
 		// The session stays open: the commit may still land, and the
 		// settlement replays it in the same session (resolvePending).
@@ -1379,7 +1382,7 @@ func (l *chunkLayerImpl) SettleDetach(ctx context.Context) (settled detachSettle
 	defer l.stMu.Unlock()
 	cut := l.pendingCut
 	l.pending = nil
-	l.pendingDetach, l.pendingCut, l.pendingBase = false, chunkCutResult{}, chunkHeadVersion{}
+	l.pendingDetach, l.pendingCut, l.pendingBase, l.pendingAborted = false, chunkCutResult{}, chunkHeadVersion{}, false
 	switch {
 	case sameProposal(cur, *pending):
 		l.noteSettled(l.head, cur)
@@ -1396,6 +1399,24 @@ func (l *chunkLayerImpl) SettleDetach(ctx context.Context) (settled detachSettle
 	default:
 		l.head = copyHead(cur)
 		return detachNotPublished, chunkCutResult{}, nil
+	}
+}
+
+// ForgetAbortedDetach records that an unresolved detach proposal was settled
+// by its caller: the layout stop settlement aborted the session the detach
+// ran in and read HEAD live at this holder's claim, and serving resumed. The
+// detach must then never land, but a re-proposal could: the commit adopts
+// this volume's objects from an earlier session. The next settlement
+// (resolvePending) still reads HEAD and takes it as the base, but proposes
+// nothing and keeps what the detach staged, so the next proposal does not
+// upload it again. An unresolved ordinary cut is not affected.
+func (l *chunkLayerImpl) ForgetAbortedDetach() {
+	l.capMu.Lock()
+	defer l.unlockCap()
+	l.stMu.Lock()
+	defer l.stMu.Unlock()
+	if l.pending != nil && l.pendingDetach {
+		l.pendingAborted = true
 	}
 }
 
@@ -1505,7 +1526,7 @@ func (l *chunkLayerImpl) resolvePending(ctx context.Context) (err error) {
 		}
 	}()
 	l.stMu.Lock()
-	pending, base := l.pending, l.pendingBase
+	pending, base, aborted := l.pending, l.pendingBase, l.pendingAborted
 	l.stMu.Unlock()
 	if pending == nil {
 		return nil
@@ -1514,7 +1535,7 @@ func (l *chunkLayerImpl) resolvePending(ctx context.Context) (err error) {
 	if err != nil {
 		return fmt.Errorf("storage: capture: earlier CAS outcome still unresolved: %w: %w", errChunkCASOutcomeUnknown, err)
 	}
-	if !sameProposal(cur, *pending) && !l.publicationOwnerChanged(cur) && cur.Gen == base.Gen && cur.Epoch == base.Epoch {
+	if !aborted && !sameProposal(cur, *pending) && !l.publicationOwnerChanged(cur) && cur.Gen == base.Gen && cur.Epoch == base.Epoch {
 		// HEAD is still the unresolved CAS's base, so that CAS may still
 		// land. Settle it by issuing the same proposal at the same base:
 		// whichever lands first, HEAD ends at this proposal and the other
@@ -1545,13 +1566,16 @@ func (l *chunkLayerImpl) resolvePending(ctx context.Context) (err error) {
 		l.fencePublication(cur)
 		return errChunkLayerFenced
 	}
-	// Settled: the proposal landed or can never land.
-	l.discardStaged() // a landed proposal's commit already ended its session
+	// Settled: the proposal landed or can never land. An aborted detach's
+	// uploads stay staged for the next proposal, which adopts them.
+	if !aborted {
+		l.discardStaged() // a landed proposal's commit already ended its session
+	}
 	l.stMu.Lock()
 	defer l.stMu.Unlock()
 	l.pending = nil
 	wasDetach, cut := l.pendingDetach, l.pendingCut
-	l.pendingDetach, l.pendingCut, l.pendingBase = false, chunkCutResult{}, chunkHeadVersion{}
+	l.pendingDetach, l.pendingCut, l.pendingBase, l.pendingAborted = false, chunkCutResult{}, chunkHeadVersion{}, false
 	switch {
 	case sameProposal(cur, *pending):
 		l.noteSettled(l.head, cur)

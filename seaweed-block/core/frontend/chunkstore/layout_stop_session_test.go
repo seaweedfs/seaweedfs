@@ -32,9 +32,11 @@ func TestLayoutRemoteSessionFieldSites(t *testing.T) {
 	// the checked session, isCheckedLocked matches a call against it (for
 	// prepareCommitLocked's reuse of its preparation and CheckCommit's
 	// immediate return), and clearCheckedLocked forgets it.
+	// beginSessionLocked opens a session (openSessionLocked when none is
+	// open; prepareCommitLocked when no upload opened the cut's session).
 	// ProbeSnapshots skips open activity
 	// (TestLayoutSnapshotProbeSkipsOpenActivityWithoutReadingHEAD).
-	if !reflect.DeepEqual(fields, map[string]int{"openSessionLocked": 2, "rollBackLocked": 1, "Begin": 1, "PutPaced": 1, "CASHead": 2, "CheckCommit": 1, "clearCheckedLocked": 1, "isCheckedLocked": 3, "prepareCommitLocked": 1, "CommitPendingSnapshot": 2, "writeRootLocked": 1, "Clean": 1, "syncSessionLocked": 3, "takeAbandonLocked": 1, "ProbeSnapshots": 1}) {
+	if !reflect.DeepEqual(fields, map[string]int{"openSessionLocked": 1, "beginSessionLocked": 1, "rollBackLocked": 1, "Begin": 1, "PutPaced": 1, "CASHead": 2, "CheckCommit": 1, "clearCheckedLocked": 1, "isCheckedLocked": 3, "prepareCommitLocked": 2, "CommitPendingSnapshot": 2, "writeRootLocked": 1, "Clean": 1, "syncSessionLocked": 3, "takeAbandonLocked": 1, "ProbeSnapshots": 1}) {
 		t.Fatal("session field sites changed; enumerate and probe them", fields)
 	}
 }

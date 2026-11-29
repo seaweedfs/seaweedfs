@@ -263,7 +263,7 @@ func RunCommit(ctx context.Context, st HeadStore, os ObjectStore, vol string, me
 		return Head{}, err
 	}
 	return runTransition(ctx, st, cause, func(h Head) (Head, bool, error) {
-		return commitChecked(ctx, h, os, vol, me, req, plan, !req.ObjectsChecked)
+		return commitChecked(ctx, h, os, vol, me, req, plan, !req.ObjectsChecked, false)
 	})
 }
 
@@ -284,20 +284,30 @@ func (req CommitRequest) planned(vol string, lookups bool) (CommitPlan, error) {
 // its last upload, with the caller's budget rather than the HEAD update's:
 // no cleaning can begin while the session is open, so what it found holds
 // until that session's commit. A commit already applied passes.
+//
+// It adopts what an earlier session of this volume wrote: an object present
+// under its name, of h's volume, but stamped by another session or marked,
+// is re-stamped to req.Session by one conditional update (as EnsureObject
+// reuses an object it finds), so a cut whose upload outlived its session
+// (a request that ran out of time and aborted it) commits it without
+// sending it again. The name is the content's hash and an entry exists only
+// once complete, so the bytes are the ones the commit names. An object of
+// another volume, or absent, is refused as before.
 func CheckCommitObjects(ctx context.Context, h Head, os ObjectStore, vol string, me HolderID, req CommitRequest) error {
 	plan, err := req.planned(vol, true)
 	if err != nil {
 		return err
 	}
-	_, _, err = commitChecked(ctx, h, os, vol, me, req, plan, true)
+	_, _, err = commitChecked(ctx, h, os, vol, me, req, plan, true, true)
 	return err
 }
 
 // commitChecked is the commit of req against h after its checks; lookups
 // says whether the object lookups run. Apart from those lookups, its work
 // does not grow with the chunk count: everything computed from the request
-// alone is in plan.
-func commitChecked(ctx context.Context, h Head, os ObjectStore, vol string, me HolderID, req CommitRequest, plan CommitPlan, lookups bool) (Head, bool, error) {
+// alone is in plan. adopt re-stamps this volume's objects written by another
+// session (CheckCommitObjects only; never inside the HEAD step).
+func commitChecked(ctx context.Context, h Head, os ObjectStore, vol string, me HolderID, req CommitRequest, plan CommitPlan, lookups, adopt bool) (Head, bool, error) {
 	if next, changed, err := h.Commit(me, req.Session, plan.root, req.Position, req.Snapshot, req.Meta, req.State); err != nil || !changed {
 		return next, changed, err // refused, or already applied: no lookups
 	}
@@ -321,7 +331,7 @@ func commitChecked(ctx context.Context, h Head, os ObjectStore, vol string, me H
 		// volume. Every production commit is checked first (fixed-limits
 		// table, the unchecked-commit row, and its caller guard); a new
 		// caller must check first too.
-		if err := allOwnedBySession(ctx, os, plan.rels, req.Session); err != nil {
+		if err := allOwnedBySession(ctx, os, plan.rels, req.Session, h.VolumeID, adopt); err != nil {
 			return Head{}, false, err
 		}
 	}
@@ -335,14 +345,16 @@ func commitChecked(ctx context.Context, h Head, os ObjectStore, vol string, me H
 const commitVerifyParallel = 32
 
 // allOwnedBySession checks that every rel exists, is written by session and
-// is unmarked, with at most commitVerifyParallel lookups in flight. It is
+// is unmarked (with adopt, after re-stamping one of volume written by
+// another session or marked: ownedOrAdopted), with at most
+// commitVerifyParallel lookups in flight. It is
 // all-or-nothing, like a serial check: the first failing rel in rels order
 // decides the error (a lookup error before a "not prepared"), so the result
 // does not depend on which lookup finished first. Once any lookup fails no
 // new one starts: lookups start in rels order, so every rel before a failure
 // has already started and is waited for, and the first failure in order is
 // still the one reported.
-func allOwnedBySession(ctx context.Context, os ObjectStore, rels []string, session string) error {
+func allOwnedBySession(ctx context.Context, os ObjectStore, rels []string, session string, volume VolumeID, adopt bool) error {
 	type outcome struct {
 		done bool
 		ok   bool
@@ -362,7 +374,13 @@ func allOwnedBySession(ctx context.Context, os ObjectStore, rels []string, sessi
 		go func(i int, rel string) {
 			defer wg.Done()
 			defer func() { <-sem }()
-			ok, err := ownedBySession(ctx, os, rel, session)
+			var ok bool
+			var err error
+			if adopt {
+				ok, err = ownedOrAdopted(ctx, os, rel, session, volume)
+			} else {
+				ok, err = ownedBySession(ctx, os, rel, session)
+			}
 			got[i] = outcome{done: true, ok: ok, err: err}
 			if err != nil || !ok {
 				failed.Store(true)
