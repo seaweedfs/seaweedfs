@@ -210,3 +210,29 @@ func TestListDirectoryEntriesFillsThePageAfterTheStartName(t *testing.T) {
 		t.Fatalf("listed %v up to %q, want [f03 f04 f05 f06 f07] up to f07", names, last)
 	}
 }
+
+func TestListDirectoryEntriesFailsOnAnUndecodableEntry(t *testing.T) {
+	store := &RocksDBStore{}
+	store.initialize(t.TempDir())
+	defer store.Shutdown()
+	ctx := context.Background()
+
+	for i := 0; i < 4; i++ {
+		entry := &filer.Entry{FullPath: util.FullPath(fmt.Sprintf("/dir/f%02d", i)), Attr: filer.Attr{Mode: 0644}}
+		if err := store.InsertEntry(ctx, entry); err != nil {
+			t.Fatalf("InsertEntry: %v", err)
+		}
+	}
+	if err := store.db.Put(store.wo, genKey("/dir", "f01"), []byte{0xff, 0xff}); err != nil {
+		t.Fatalf("Put: %v", err)
+	}
+
+	var names []string
+	_, err := store.ListDirectoryEntries(ctx, "/dir", "", false, 10, func(entry *filer.Entry) (bool, error) {
+		names = append(names, entry.Name())
+		return true, nil
+	})
+	if err == nil {
+		t.Fatalf("listed %v without an error, want the decode error", names)
+	}
+}
