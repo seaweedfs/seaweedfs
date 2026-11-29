@@ -22,10 +22,10 @@ concurrency:
 jobs:
   trace:
     name: spec trace
-    # Same-repository PRs use the project's self-hosted runners, as the test
-    # workflow does; fork PRs stay on a GitHub-hosted runner, whose shared queue
-    # can wait for hours. No PR code runs here either way.
-    runs-on: ${{ github.event.pull_request.head.repo.full_name == github.repository && 'tp04-seaweed-block' || 'ubuntu-latest' }}
+    # A GitHub-hosted runner: this job only reads the description and the file
+    # list, and on the self-hosted runners it queued behind full test jobs and
+    # held merges back. No PR code is checked out or run here.
+    runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - name: Checkout base
