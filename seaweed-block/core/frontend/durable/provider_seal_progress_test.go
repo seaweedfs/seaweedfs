@@ -28,6 +28,14 @@ type sealProgressRemote struct {
 	calls        int
 }
 
+func (r *sealProgressRemote) CheckCommit(ctx context.Context, expected storage.ChunkHeadVersion, next storage.ChunkHead) error {
+	return r.layoutRemote.CheckCommit(ctx, expected, next)
+}
+func (r *sealProgressRemote) GetHeadRoot(ctx context.Context) (storage.ChunkHead, error) {
+	return r.layoutRemote.GetHeadRoot(ctx)
+}
+func (r *sealProgressRemote) BoundsHeadStep() bool { return r.layoutRemote.BoundsHeadStep() }
+
 func (r *sealProgressRemote) AbortOpenSession(ctx context.Context) (string, error) {
 	return r.layoutRemote.AbortOpenSession(ctx)
 }

@@ -64,6 +64,22 @@ func (g *gatedRemote) hold(ctx context.Context, what string, ch chan struct{}) e
 }
 
 func (g *gatedRemote) GetHead(ctx context.Context) (storage.ChunkHead, error) {
+	return g.getHead(ctx, false)
+}
+func (g *gatedRemote) GetHeadRoot(ctx context.Context) (storage.ChunkHead, error) {
+	return g.getHead(ctx, true)
+}
+func (g *gatedRemote) CheckCommit(ctx context.Context, expected storage.ChunkHeadVersion, next storage.ChunkHead) error {
+	return g.ChunkRemote.(storage.ChunkCommitChecker).CheckCommit(ctx, expected, next)
+}
+func (g *gatedRemote) BoundsHeadStep() bool {
+	return g.ChunkRemote.(storage.ChunkHeadStepBounder).BoundsHeadStep()
+}
+func (g *gatedRemote) getHead(ctx context.Context, rootOnly bool) (storage.ChunkHead, error) {
+	read := g.ChunkRemote.GetHead
+	if rootOnly {
+		read = g.ChunkRemote.(storage.ChunkHeadRootReader).GetHeadRoot
+	}
 	g.mu.Lock()
 	fail := g.failGetHead > 0
 	if fail {
@@ -75,14 +91,14 @@ func (g *gatedRemote) GetHead(ctx context.Context) (storage.ChunkHead, error) {
 		return storage.ChunkHead{}, errors.New("injected GetHead failure")
 	}
 	if g.holdAfter {
-		h, err := g.ChunkRemote.GetHead(ctx)
+		h, err := read(ctx)
 		_ = g.hold(ctx, "gethead", ch)
 		return h, err
 	}
 	if err := g.hold(ctx, "gethead", ch); err != nil {
 		return storage.ChunkHead{}, err
 	}
-	return g.ChunkRemote.GetHead(ctx)
+	return read(ctx)
 }
 
 // B Start reads HEAD through StartStore before constructing its content

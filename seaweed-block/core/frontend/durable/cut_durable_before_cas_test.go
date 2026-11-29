@@ -40,6 +40,20 @@ func (r *casObservedRemote) GetHead(ctx context.Context) (storage.ChunkHead, err
 	return r.ChunkRemote.GetHead(ctx)
 }
 
+func (r *casObservedRemote) GetHeadRoot(ctx context.Context) (storage.ChunkHead, error) {
+	r.reads++
+	if r.onGetHead != nil {
+		r.onGetHead(r.reads)
+	}
+	return r.ChunkRemote.(storage.ChunkHeadRootReader).GetHeadRoot(ctx)
+}
+func (r *casObservedRemote) CheckCommit(ctx context.Context, expected storage.ChunkHeadVersion, next storage.ChunkHead) error {
+	return r.ChunkRemote.(storage.ChunkCommitChecker).CheckCommit(ctx, expected, next)
+}
+func (r *casObservedRemote) BoundsHeadStep() bool {
+	return r.ChunkRemote.(storage.ChunkHeadStepBounder).BoundsHeadStep()
+}
+
 func (r *casObservedRemote) CASHead(ctx context.Context, expected storage.ChunkHeadVersion, next storage.ChunkHead) (uint64, error) {
 	r.cass++
 	gen, err := r.ChunkRemote.CASHead(ctx, expected, next)
