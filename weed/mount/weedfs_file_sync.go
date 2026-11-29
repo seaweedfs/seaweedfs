@@ -543,7 +543,7 @@ func (wfs *WFS) createContentEntry(ctx context.Context, fh *FileHandle, request 
 		mark := fh.markSince(base)
 		// The flush's own fold is no change of content: merge the chunks.
 		unfoldedLocal := fold.unfold(local)
-		next, ok := mergeContentEntry(stored, base, unfoldedLocal, fold.unfold(sent), mark.truncatedTo, mark.rewrote)
+		next, ok := mergeContentEntry(mark.unfoldOwn(stored), base, unfoldedLocal, fold.unfold(sent), mark.truncatedTo, mark.rewrote)
 		if !ok || buffered && !mergeKeepsBuffered(next, unfoldedLocal) {
 			return resp, nil, err
 		}

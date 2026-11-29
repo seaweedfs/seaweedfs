@@ -134,6 +134,44 @@ func TestMergeAfterFoldDoesNotRestoreChunksThePeerDropped(t *testing.T) {
 	require.Len(t, manifests, 1)
 }
 
+// A flush that truncated, folded and committed but lost the answer: the next
+// merge finds the fold's manifest stored and takes it for the handle's own
+// chunks, not for a peer's write across the truncate.
+func TestMergeTakesAFailedFlushsFoldForItsOwn(t *testing.T) {
+	base := flushConditionEntry(1, 2)
+	var written []*filer_pb.FileChunk
+	for i := 0; i < filer.SmallChunkManifestBatch+4; i++ {
+		written = append(written, &filer_pb.FileChunk{Fid: &filer_pb.FileId{VolumeId: 3, FileKey: uint64(i + 1), Cookie: 1}, Offset: int64(i) * 300, Size: 300, ModifiedTsNs: int64(100 + i)})
+	}
+	after, err := filer.MaybeManifestize((&foldMergeSaver{}).save, nil, written)
+	require.NoError(t, err)
+	fold := newChunkFold(written, after)
+	require.NotNil(t, fold)
+	local := proto.Clone(base).(*filer_pb.Entry)
+	local.Chunks = written
+	local.Attributes.FileSize = uint64(len(written)) * 300
+	stored := proto.Clone(local).(*filer_pb.Entry)
+	stored.Chunks = after
+
+	_, ok := mergeContentEntry(stored, base, local, local, 0, false)
+	require.False(t, ok, "an unknown manifest across the truncate is a peer's")
+
+	fh := &FileHandle{}
+	fh.baseEntry.Store(base)
+	for i := 0; i < maxFailedFolds+2; i++ {
+		fh.noteFailedFold(fold)
+	}
+	mark := fh.markSince(base)
+	require.Len(t, mark.folds, maxFailedFolds)
+	merged, ok := mergeContentEntry(mark.unfoldOwn(stored), base, local, local, 0, false)
+	require.True(t, ok)
+	require.Equal(t, referenceCounts(written), referenceCounts(merged.Chunks))
+	require.Equal(t, local.Attributes.FileSize, merged.Attributes.FileSize)
+
+	fh.adoptPeerBase(stored)
+	require.Empty(t, fh.markSince(stored).folds)
+}
+
 // foldMergeFiler keeps the stored entry and its IF_ENTRY_EQUAL condition like
 // contentFlushConditionFiler, and points AssignVolume at a volume stub, so a
 // flush can store the manifests it folds.

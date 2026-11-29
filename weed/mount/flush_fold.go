@@ -79,7 +79,8 @@ func (f *chunkFold) unfold(entry *filer_pb.Entry) *filer_pb.Entry {
 
 // revert puts the folded chunks back into the handle after the flush failed:
 // the handle's base still has them, and a later merge or flush must not take
-// the manifests for writes of its own.
+// the manifests for writes of its own. The filer may still have stored them,
+// so the fold is kept to tell them from a peer's.
 func (f *chunkFold) revert(fh *FileHandle) {
 	if f == nil {
 		return
@@ -87,4 +88,5 @@ func (f *chunkFold) revert(fh *FileHandle) {
 	fh.UpdateEntry(func(e *filer_pb.Entry) {
 		e.Chunks = f.unfoldChunks(e.Chunks)
 	})
+	fh.noteFailedFold(f)
 }

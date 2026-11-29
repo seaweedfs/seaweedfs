@@ -302,7 +302,7 @@ func (fh *FileHandle) mergePeerContent(peer, base *filer_pb.Entry) bool {
 		local = proto.Clone(e).(*filer_pb.Entry)
 	})
 	mark := fh.markSince(base)
-	merged, ok := mergeContentEntry(peer, base, local, local, mark.truncatedTo, mark.rewrote)
+	merged, ok := mergeContentEntry(mark.unfoldOwn(peer), base, local, local, mark.truncatedTo, mark.rewrote)
 	ok = ok && mergeKeepsBuffered(merged, local)
 	if ok {
 		fh.rebaseEntry(merged, local)
@@ -318,12 +318,38 @@ func mergeKeepsBuffered(merged, local *filer_pb.Entry) bool {
 }
 
 // baseMark records what the handle did over base that its entry does not
-// show: the lowest size a truncate set (-1 for none), and a whole-file
-// rewrite of its chunks.
+// show: the lowest size a truncate set (-1 for none), a whole-file rewrite of
+// its chunks, and the folds of flushes that failed over base: one may have
+// been committed with its answer lost.
 type baseMark struct {
 	base        *filer_pb.Entry
 	truncatedTo int64
 	rewrote     bool
+	folds       []*chunkFold
+}
+
+// maxFailedFolds bounds the failed flushes a mark remembers.
+const maxFailedFolds = 4
+
+// noteFailedFold records a fold whose flush failed over the current base.
+func (fh *FileHandle) noteFailedFold(f *chunkFold) {
+	fh.markBase(func(m *baseMark) {
+		kept := m.folds
+		if len(kept) >= maxFailedFolds {
+			kept = kept[len(kept)-maxFailedFolds+1:]
+		}
+		m.folds = append(kept[:len(kept):len(kept)], f)
+	})
+}
+
+// unfoldOwn returns stored with the manifests of the handle's failed flushes
+// replaced by the chunks they hold: those are the handle's own writes, not a
+// peer's.
+func (m baseMark) unfoldOwn(stored *filer_pb.Entry) *filer_pb.Entry {
+	for _, f := range m.folds {
+		stored = f.unfold(stored)
+	}
+	return stored
 }
 
 func (fh *FileHandle) markBase(update func(m *baseMark)) {
@@ -361,7 +387,7 @@ func (fh *FileHandle) adoptPeerBase(base *filer_pb.Entry) {
 	old := fh.baseEntry.Swap(base)
 	if m := fh.sinceBase.Load(); m != nil && m.base == old {
 		moved := *m
-		moved.base = base
+		moved.base, moved.folds = base, nil
 		fh.sinceBase.CompareAndSwap(m, &moved)
 	}
 }
