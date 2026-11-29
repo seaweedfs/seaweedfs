@@ -385,6 +385,13 @@ func (s3a *S3ApiServer) PutObjectHandler(w http.ResponseWriter, r *http.Request)
 			}
 		}
 
+		// A "dir/" key gets here only past what a marker holds; recheck against
+		// the state this write uses, in case versioning changed since.
+		if strings.HasSuffix(object, "/") && versioningState != s3_constants.VersioningEnabled {
+			s3err.WriteErrorResponse(w, r, s3err.ErrEntityTooLarge)
+			return
+		}
+
 		var aclCode s3err.ErrorCode
 		r, aclCode = s3a.preparePutObjectACL(r, bucket)
 		if aclCode != s3err.ErrNone {
