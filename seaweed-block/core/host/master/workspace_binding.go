@@ -9,6 +9,16 @@ import (
 	control "github.com/seaweedfs/seaweed-block/core/rpc/control"
 )
 
+// workspaceBindingStore is the persistence boundary used by the master.
+// The file-backed store remains the production implementation.
+type workspaceBindingStore interface {
+	Get(string) ([]lifecycle.WorkspaceBinding, bool, error)
+	CheckAvailable(lifecycle.WorkspaceBinding) error
+	Register(lifecycle.WorkspaceBinding) error
+	Retire(string, string, uint64) error
+	DeleteVolume(string) error
+}
+
 func bindingFact(b lifecycle.WorkspaceBinding) *control.WorkspaceBinding {
 	return &control.WorkspaceBinding{VolumeId: b.VolumeID, ServerId: b.ServerID, DataAddr: b.DataAddr, CtrlAddr: b.CtrlAddr, Retired: b.Retired}
 }
