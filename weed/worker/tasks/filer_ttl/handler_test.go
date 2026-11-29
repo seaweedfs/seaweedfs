@@ -668,3 +668,33 @@ func TestExecuteKeepsAFailedLookupThatTiesADoneEvent(t *testing.T) {
 		t.Fatal("the entry of the failed lookup was not removed on the next run")
 	}
 }
+
+func TestExecuteHoldsAnEntryTheFilerStillServes(t *testing.T) {
+	now := time.Now()
+	f := newTTLFiler(1)
+	f.conf = filerConf(t, &filer_pb.FilerConf_PathConf{LocationPrefix: "/logs/", Ttl: "1h"})
+	f.saveCursors(t, map[string]ruleCursor{"/logs/": {TtlSec: 3600, TsNs: now.Add(-2 * time.Hour).UnixNano()}})
+	first := f.write("/logs/a.log", now.Add(-2*time.Hour), 3600)
+	f.write("/logs/b.log", now.Add(-61*time.Minute), 3600)
+	f.clockLag = 5 * time.Minute
+	address := serveFiler(t, f)
+
+	if completed := executeOn(t, address); !completed.Success {
+		t.Fatal(completed.ErrorMessage)
+	}
+	if f.row("/logs/a.log") != nil || f.row("/logs/b.log") == nil {
+		t.Fatal("want the entry due on both clocks removed and the other one kept")
+	}
+	if got := f.cursors()["/logs/"].TsNs; got != first.TsNs {
+		t.Fatalf("cursor = %d, want %d before the entry the filer still serves", got, first.TsNs)
+	}
+	f.mu.Lock()
+	f.clockLag = 0
+	f.mu.Unlock()
+	if completed := executeOn(t, address); !completed.Success {
+		t.Fatal(completed.ErrorMessage)
+	}
+	if f.row("/logs/b.log") != nil {
+		t.Fatal("the held entry was not removed once the filer saw it expire")
+	}
+}

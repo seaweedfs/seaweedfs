@@ -287,10 +287,19 @@ func expireEventEntry(ctx context.Context, client filer_pb.SeaweedFilerClient, r
 		stats.pending++
 		return true, nil
 	}
-	_, err = filer_pb.LookupEntry(ctx, client, &filer_pb.LookupDirectoryEntryRequest{Directory: dir, Name: notification.NewEntry.Name})
-	if err != nil && !errors.Is(err, filer_pb.ErrNotFound) {
+	resp, err := filer_pb.LookupEntry(ctx, client, &filer_pb.LookupDirectoryEntryRequest{Directory: dir, Name: notification.NewEntry.Name})
+	if errors.Is(err, filer_pb.ErrNotFound) {
+		stats.expired++
+		return false, nil
+	}
+	if err != nil {
 		return false, fmt.Errorf("lookup %s/%s: %w", dir, notification.NewEntry.Name, err)
 	}
-	stats.expired++
+	// The filer, whose clock may trail this one, still serves it. A later
+	// write that moved its deadline has its own event.
+	if live, ok := expiresAt(filer.FromPbEntry(dir, resp.Entry)); ok && !live.After(deadline) {
+		stats.pending++
+		return true, nil
+	}
 	return false, nil
 }
