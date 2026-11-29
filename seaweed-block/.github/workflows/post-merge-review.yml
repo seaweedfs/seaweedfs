@@ -22,11 +22,12 @@ concurrency:
 jobs:
   paths:
     name: post-merge-review paths
-    # Like spec trace: a PR from a branch of this repository runs on the
-    # team's self-hosted runners, a PR from a fork on a GitHub-hosted one
-    # (pull_request_target starts for any PR without approval). No PR code
-    # is run.
-    runs-on: ${{ github.event.pull_request.head.repo.full_name == github.repository && 'tp04-seaweed-block' || 'ubuntu-latest' }}
+    # GitHub-hosted: on the self-hosted runners this job ended in 'Set up
+    # job' with no log on every runner (2026-11-29), while spec trace, on the
+    # same runners, passes. Unlabelled PRs only echo here, so the hosted
+    # queue costs little; the merge gate does not wait for it unless the PR
+    # is labelled.
+    runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - name: Not labelled
