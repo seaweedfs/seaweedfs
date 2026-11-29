@@ -441,8 +441,12 @@ func (p *DurableProvider) startChunkLoop(volumeID string, h *volHandle, layer st
 	}
 	if p.cfg.ChunkMaintenanceInterval <= 0 || p.cfg.ChunkMaintenance == nil {
 		h.maintKick = nil
+		h.maintenance = nil
 	} else if h.maintKick == nil {
 		h.maintKick = make(chan struct{}, 1)
+		if h.maintenance == nil {
+			h.maintenance = &maintenanceSlot{}
+		}
 	}
 	lin := h.chunkLineage
 	current := func() bool { return p.maintenanceCurrent(volumeID, h, layer, lin) }
@@ -1217,7 +1221,24 @@ func (p *DurableProvider) chunkMaintenanceLoop(ctx context.Context, volumeID str
 			timeout = time.Minute
 		}
 		err := boundedPass(ctx, layer, current, timeout, func(passCtx context.Context) error {
-			return p.cfg.ChunkMaintenance(passCtx, volumeID)
+			p.mu.Lock()
+			h := p.volumes[volumeID]
+			var slot *maintenanceSlot
+			if h != nil && h.chunk == layer {
+				slot = h.maintenance
+			}
+			p.mu.Unlock()
+			if slot == nil {
+				return p.cfg.ChunkMaintenance(passCtx, volumeID)
+			}
+			slot.begin()
+			err := p.cfg.ChunkMaintenance(context.WithValue(passCtx, maintenanceContextKey{}, slot), volumeID)
+			observedErr := err
+			if observedErr == nil {
+				observedErr = passCtx.Err()
+			}
+			slot.end(observedErr)
+			return err
 		})
 		if err == nil && observed != nil {
 			seen = observed

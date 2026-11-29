@@ -15,11 +15,14 @@ var cleanPage uint32 = 1000
 
 // CleanResult counts names examined/deleted by this bounded pass, all kinds.
 type CleanResult struct {
-	Shards   int
-	Planned  int
-	Removed  int
-	Roots    int
-	Segments int
+	Shards          int
+	Planned         int
+	PlannedChunks   int
+	PlannedRoots    int
+	PlannedSegments int
+	Removed         int
+	Roots           int
+	Segments        int
 }
 
 // The cursor is scheduling only: after a timeout a new session re-plans tags
@@ -88,6 +91,11 @@ func (c *BCatalog) RemoveUnreachableAll(ctx context.Context, v VolumeRef, me lay
 			names = append(names, e.Name)
 		}
 		res.Planned += len(names)
+		if kind == layout.RootDir {
+			res.PlannedRoots += len(names)
+		} else {
+			res.PlannedSegments += len(names)
+		}
 		out, err := cleaner.Page(ctx, kind, 0, names)
 		res.Removed += len(out.Names)
 		if kind == layout.RootDir {
@@ -142,6 +150,7 @@ func (c *BCatalog) RemoveUnreachableAll(ctx context.Context, v VolumeRef, me lay
 				names[i] = n.String()
 			}
 			res.Planned += len(page)
+			res.PlannedChunks += len(page)
 			out, err := cleaner.Page(ctx, layout.PoolDir, shard, names)
 			res.Removed += len(out.Names)
 			if out.After != "" {
