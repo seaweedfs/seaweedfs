@@ -54,7 +54,7 @@ func newPeerLogTestFiler(t *testing.T, withChunks bool) *Filer {
 			peerTestLogFile("2026-10-25", "12-31.0000beef", withChunks),
 		},
 	}
-	ma.peerLogDirLister = func(ctx context.Context, peer pb.ServerAddress, dir util.FullPath) ([]*Entry, error) {
+	ma.peerLogDirLister = func(ctx context.Context, peer pb.ServerAddress, dir util.FullPath, startFileName string, inclusive bool) ([]*Entry, error) {
 		if peer != own {
 			t.Errorf("listed %s on %s, which needs no listing", dir, peer)
 		}
@@ -138,4 +138,28 @@ func equalStrings(a, b []string) bool {
 		}
 	}
 	return true
+}
+
+// TestAggregatedLogListingFailsOnPeerError: a peer listing that fails fails
+// the read instead of hiding that peer's files, unless the peer was already
+// retired as unreachable.
+func TestAggregatedLogListingFailsOnPeerError(t *testing.T) {
+	f := newPeerLogTestFiler(t, true)
+	ma := f.MetaAggregator
+	ma.peerLogDirLister = func(ctx context.Context, peer pb.ServerAddress, dir util.FullPath, startFileName string, inclusive bool) ([]*Entry, error) {
+		return nil, context.DeadlineExceeded
+	}
+	start := log_buffer.NewMessagePosition(listingTestCursor.UnixNano(), -2)
+	if _, _, err := f.CollectLogFileRefs(WithPeerLogFiles(context.Background()), start, 0); err == nil {
+		t.Fatalf("CollectLogFileRefs succeeded with a peer it could not list")
+	}
+
+	ma.peerRemovedAtNs[pb.ServerAddress("own:8888")] = time.Now().UnixNano()
+	refs, _, err := f.CollectLogFileRefs(WithPeerLogFiles(context.Background()), start, 0)
+	if err != nil {
+		t.Fatalf("CollectLogFileRefs with the peer retired: %v", err)
+	}
+	if got := refNames(refs); !equalStrings(got, []string{"12-30.0000abcd"}) {
+		t.Fatalf("refs = %v, want only the own file", got)
+	}
 }

@@ -262,8 +262,12 @@ func (f *Filer) listLogDir(ctx context.Context, dir util.FullPath, startFileName
 	for _, entry := range entries {
 		names[entry.Name()] = true
 	}
+	peerEntries, err := f.MetaAggregator.listPeerLogDir(ctx, dir, startFileName, inclusive)
+	if err != nil {
+		return nil, err
+	}
 	merged := false
-	for _, entry := range f.MetaAggregator.listPeerLogDir(ctx, dir) {
+	for _, entry := range peerEntries {
 		name := entry.Name()
 		if names[name] || name < startFileName || (name == startFileName && !inclusive) {
 			continue
