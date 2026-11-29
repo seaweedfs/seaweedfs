@@ -182,14 +182,13 @@ func (store *UniversalRedisStore) ListDirectoryEntries(ctx context.Context, dirP
 		return strings.Compare(a, b)
 	})
 
-	// limit
-	if limit < int64(len(members)) {
-		members = members[:limit]
-	}
-
 	var entry *filer.Entry
+	var count int64
 	// fetch entry meta
 	for _, fileName := range members {
+		if count >= limit {
+			break
+		}
 		path := util.NewFullPath(string(dirPath), fileName)
 		entry, err = store.FindEntry(ctx, path)
 		lastFileName = fileName
@@ -200,6 +199,7 @@ func (store *UniversalRedisStore) ListDirectoryEntries(ctx context.Context, dirP
 				err = nil
 				continue
 			}
+			break
 		} else {
 			if entry.TtlSec > 0 {
 				if entry.Attr.Crtime.Add(time.Duration(entry.TtlSec) * time.Second).Before(time.Now()) {
@@ -209,6 +209,7 @@ func (store *UniversalRedisStore) ListDirectoryEntries(ctx context.Context, dirP
 				}
 			}
 
+			count++
 			resEachEntryFunc, resEachEntryFuncErr := eachEntryFunc(entry)
 			if resEachEntryFuncErr != nil {
 				err = fmt.Errorf("failed to process eachEntryFunc: %w", resEachEntryFuncErr)
