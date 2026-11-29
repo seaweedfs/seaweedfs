@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -140,5 +141,45 @@ func TestOpsChunk_StartCheckIsBoundedByTheTimeout(t *testing.T) {
 		if code == 0 || !strings.Contains(out.String(), "remote_unavailable") || !strings.Contains(out.String(), `"retryable":true`) {
 			t.Errorf("%s: exit %d, out %q; want a retryable remote_unavailable refusal", name, code, out.String())
 		}
+	}
+}
+
+// A filer implementation that cannot run the real group census must never
+// be mistaken for a successful single-filer observation.
+func TestSingleFilerCheckRefusesUnsupportedClients(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		filer chunkstore.Filer
+	}{
+		{"memory", chunkstore.NewMemFiler()},
+		{"nil", nil},
+		{"typed nil", (*chunkstore.SWFS)(nil)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			defer func() {
+				if r := recover(); r != nil {
+					t.Fatalf("start check panicked instead of refusing: %v", r)
+				}
+			}()
+			if err := checkSingleFiler(context.Background(), tc.filer); !errors.Is(err, chunkstore.ErrNotSingleFiler) {
+				t.Fatalf("unsupported filer start check: %v; want typed refusal", err)
+			}
+		})
+	}
+}
+
+func TestOpsChunkWritingRefusesUnsupportedFilerBeforeCatalogAccess(t *testing.T) {
+	mem := newMemChunkStore()
+	prevDial, prevResolve := dialChunkFiler, resolveVolumeID
+	t.Cleanup(func() { dialChunkFiler, resolveVolumeID = prevDial, prevResolve })
+	closed := false
+	dialChunkFiler = func(string) (chunkstore.Filer, func() error, error) {
+		return mem, func() error { closed = true; return nil }, nil
+	}
+	resolveVolumeID = func(context.Context, string, string) (layout.VolumeID, error) { return layout.VolumeID{1}, nil }
+	code, out, errs := runChunk("retain", "--volume", "v1", "--master", "master:1", "--chunk-filer", "filer:18888")
+	answer := chunkErrorOut(t, out)
+	if code != 2 || answer.Code != codeBadRequestCLI || answer.Retryable || !strings.Contains(answer.Message, "SWFS") || !closed || len(mem.blobs) != 0 {
+		t.Fatalf("unsupported filer was not refused before catalog work: exit=%d out=%s err=%s closed=%v blobs=%d", code, out, errs, closed, len(mem.blobs))
 	}
 }
