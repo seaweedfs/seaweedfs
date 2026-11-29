@@ -22,7 +22,9 @@ concurrency:
 jobs:
   paths:
     name: post-merge-review paths
-    runs-on: ubuntu-latest
+    # Self-hosted, like spec trace: it reads git objects only, and the
+    # organization's GitHub-hosted queue held it back. No PR code is run.
+    runs-on: tp04-seaweed-block
     timeout-minutes: 5
     steps:
       - name: Not labelled

@@ -22,10 +22,12 @@ concurrency:
 jobs:
   trace:
     name: spec trace
-    # A GitHub-hosted runner: this job only reads the description and the file
-    # list, and on the self-hosted runners it queued behind full test jobs and
-    # held merges back. No PR code is checked out or run here.
-    runs-on: ubuntu-latest
+    # The team's self-hosted runners: this job only reads the description and
+    # git objects, and the GitHub-hosted queue is shared with the whole
+    # organization, where it waited behind other repositories' jobs. Pull
+    # request suites run GitHub-hosted, so here it no longer queues behind
+    # them. No PR code is checked out or run.
+    runs-on: tp04-seaweed-block
     timeout-minutes: 5
     steps:
       - name: Checkout base
