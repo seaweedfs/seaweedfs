@@ -194,7 +194,7 @@ func TestLayoutStoreHEADGenerationAndVolumeIdentity(t *testing.T) {
 	s, f, _ := layoutStoreFixture(t)
 	ctx := context.Background()
 	h := layout.Head{VolumeID: s.id, Epoch: 1, Holder: "server/r", ClaimID: "local-root", State: layout.StateLive, Activity: layout.Activity{Kind: layout.ActIdle}}
-	if err := s.UpdateHead(ctx, 0, h); err != nil {
+	if err := s.UpdateHead(ctx, 0, h, layout.CauseCommit); err != nil {
 		t.Fatal(err)
 	}
 	read, found, err := s.ReadHead(ctx)
@@ -205,7 +205,7 @@ func TestLayoutStoreHEADGenerationAndVolumeIdentity(t *testing.T) {
 	if _, err := layout.RunBegin(ctx, s, me, "snap-a"); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.UpdateHead(ctx, 1, h); !errors.Is(err, layout.ErrPrecondition) {
+	if err := s.UpdateHead(ctx, 1, h, layout.CauseCommit); !errors.Is(err, layout.ErrPrecondition) {
 		t.Fatalf("stale HEAD replaced session: %v", err)
 	}
 	read, _, err = s.ReadHead(ctx)
@@ -213,11 +213,11 @@ func TestLayoutStoreHEADGenerationAndVolumeIdentity(t *testing.T) {
 		t.Fatal(read, err)
 	}
 	f.failUpdateAfterApply = func(string) error { return errors.New("reply lost") }
-	if _, err := layout.RunAbort(ctx, s, me, "snap-a"); err == nil {
+	if _, err := layout.RunAbort(ctx, s, me, "snap-a", layout.CauseSessionRollback); err == nil {
 		t.Fatal("unknown write was reported successful")
 	}
 	f.failUpdateAfterApply = nil
-	read, err = layout.RunAbort(ctx, s, me, "snap-a")
+	read, err = layout.RunAbort(ctx, s, me, "snap-a", layout.CauseSessionRollback)
 	if err != nil || read.Gen != 3 || read.Activity.Kind != layout.ActIdle {
 		t.Fatal("lost reply did not settle on replay", read, err)
 	}
@@ -230,7 +230,7 @@ func TestLayoutStoreHEADGenerationAndVolumeIdentity(t *testing.T) {
 		t.Fatalf("wrong volume accepted HEAD: %v", err)
 	}
 	h.VolumeID = id
-	if err := other.UpdateHead(ctx, 3, h); !errors.Is(err, layout.ErrPrecondition) {
+	if err := other.UpdateHead(ctx, 3, h, layout.CauseCommit); !errors.Is(err, layout.ErrPrecondition) {
 		t.Fatalf("old generation crossed volume identity: %v", err)
 	}
 }
@@ -334,7 +334,7 @@ func TestLayoutStoreCleaningReclaimsAnAbandonedMark(t *testing.T) {
 	}
 	h.Epoch, h.Holder, h.ClaimID = 1, "server/r", "root"
 	h.Activity = layout.Activity{Kind: layout.ActClean, Session: "next-clean"}
-	if err := s.UpdateHead(ctx, h.Gen, h); err != nil {
+	if err := s.UpdateHead(ctx, h.Gen, h, layout.CauseCommit); err != nil {
 		t.Fatal(err)
 	}
 	raw := []byte("unreachable")

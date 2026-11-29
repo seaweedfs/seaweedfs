@@ -32,7 +32,7 @@ func TestChunkControlUsesTheBoundLayoutIdentity(t *testing.T) {
 	r := layout.RootName{Hash: layout.Sum([]byte("root"))}
 	h.Snapshots = map[string]layout.Snapshot{"a": {Root: r}, "b": {Root: r}, "c": {Root: r}}
 	s, _ := cat.Store(ref)
-	if err := s.UpdateHead(ctx, h.Gen, h); err != nil {
+	if err := s.UpdateHead(ctx, h.Gen, h, layout.CauseCommit); err != nil {
 		t.Fatal(err)
 	}
 	ctl := NewChunkControl(&fakeChunkProvider{}, cat, ref)
@@ -73,7 +73,7 @@ func TestChunkControlUsesTheBoundLayoutIdentity(t *testing.T) {
 	}
 	h.Snapshots["a"] = layout.Snapshot{Root: r, Dependents: []layout.Dependent{{Target: "child", TargetID: layout.VolumeID{2}, Root: r}}}
 	h.Snapshots["a"] = layout.Snapshot{Root: r, Meta: layout.SnapshotMeta{CreatedNs: 7, Class: layout.ClassPinned, ExpiresNs: 20, Labels: map[string]string{"kind": "backup"}}, Dependents: h.Snapshots["a"].Dependents}
-	if err := s.UpdateHead(ctx, h.Gen, h); err != nil {
+	if err := s.UpdateHead(ctx, h.Gen, h, layout.CauseCommit); err != nil {
 		t.Fatal(err)
 	}
 	list, _, err = ctl.ListSnapshots(ctx, "v1", chunkstore.ListOptions{Prefix: "a"})

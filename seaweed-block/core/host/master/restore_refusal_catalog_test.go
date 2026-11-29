@@ -211,7 +211,7 @@ func catalogSnapshot(t *testing.T, cat *chunkstore.BCatalog, rec lifecycle.Volum
 	if err := layout.EnsureObject(ctx, st, rn.Path(), rb, "s-"+name); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := layout.RunCommit(ctx, st, st, v.Name, me, layout.CommitRequest{Session: "s-" + name, Prev: prev, Next: next, Position: 1, Snapshot: name}); err != nil {
+	if _, err := layout.RunCommit(ctx, st, st, v.Name, me, layout.CommitRequest{Session: "s-" + name, Prev: prev, Next: next, Position: 1, Snapshot: name}, layout.CauseCommit); err != nil {
 		t.Fatalf("snapshot %s of %s: %v", name, v.Name, err)
 	}
 }

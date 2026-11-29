@@ -92,7 +92,7 @@ func TestClean_ExcludesSnapshot(t *testing.T) {
 	if _, err := RunBegin(ctx, st, me, "s1"); !errors.Is(err, ErrBusy) {
 		t.Fatalf("Begin during a cleaning: %v; want ErrBusy", err)
 	}
-	if _, err := RunEndClean(ctx, st, me, "c1"); err != nil {
+	if _, err := RunEndClean(ctx, st, me, "c1", CauseCleanEnd); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := RunBegin(ctx, st, me, "s1"); err != nil {
@@ -106,7 +106,7 @@ func TestClean_ExcludesSnapshot(t *testing.T) {
 	if _, err := RunClaim(ctx, st2, &fakeLease{ended: true}, newer); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := RunEndClean(ctx, st2, me, "c1"); !errors.Is(err, ErrNotHolder) {
+	if _, err := RunEndClean(ctx, st2, me, "c1", CauseCleanEnd); !errors.Is(err, ErrNotHolder) {
 		t.Fatalf("the old holder's EndClean after a claim: %v; want ErrNotHolder", err)
 	}
 }
@@ -124,7 +124,7 @@ func TestRunBeginClean_InterruptAtEveryStep(t *testing.T) {
 
 func TestRunEndClean_InterruptAtEveryStep(t *testing.T) {
 	interruptHead(t, cleanHead("c1"), func(st HeadStore) error {
-		_, err := RunEndClean(context.Background(), st, me, "c1")
+		_, err := RunEndClean(context.Background(), st, me, "c1", CauseCleanEnd)
 		return err
 	}, func(t *testing.T, h Head) {
 		if h.Activity != (Activity{Kind: ActIdle}) {

@@ -226,12 +226,12 @@ func (l *LayoutRemote) rollBackLocked(ctx context.Context) (layout.Head, error) 
 	mine := h.Epoch == l.me.Epoch && h.Holder == l.me.Holder && h.ClaimID == l.me.ClaimID
 	switch {
 	case mine && h.Activity.Kind == layout.ActSnap && h.Activity.Session != l.session:
-		if h, err = layout.RunAbort(ctx, l.st, l.me, h.Activity.Session); err != nil {
+		if h, err = layout.RunAbort(ctx, l.st, l.me, h.Activity.Session, layout.CauseSessionRollback); err != nil {
 			return layout.Head{}, layoutRemoteErr(err)
 		}
 		l.ownGen = h.Gen
 	case mine && h.Activity.Kind == layout.ActClean && h.Activity.Session != l.cleaning:
-		if h, err = layout.RunEndClean(ctx, l.st, l.me, h.Activity.Session); err != nil {
+		if h, err = layout.RunEndClean(ctx, l.st, l.me, h.Activity.Session, layout.CauseSessionRollback); err != nil {
 			return layout.Head{}, layoutRemoteErr(err)
 		}
 		l.ownGen = h.Gen
@@ -422,13 +422,13 @@ func (l *LayoutRemote) CASHead(ctx context.Context, expected storage.ChunkHeadVe
 	// keeps a busy operator from starving the holder's cut indefinitely.
 	const maxMetadataCommitAttempts = 4
 	for attempt := 0; attempt < maxMetadataCommitAttempts; attempt++ {
-		got, err = layout.RunCommit(ctx, l.st, l.st, l.vol.Name, l.me, req)
+		got, err = layout.RunCommit(ctx, l.st, l.st, l.vol.Name, l.me, req, layout.CauseCommit)
 		if err != nil && req.Snapshot != "" && snapshotRefusal(err) {
 			// This snapshot cannot be named; the cut still commits unnamed and
 			// the request gets the typed refusal.
 			l.snapErr, l.pending = err, nil
 			req.Snapshot, req.Meta = "", layout.SnapshotMeta{}
-			got, err = layout.RunCommit(ctx, l.st, l.st, l.vol.Name, l.me, req)
+			got, err = layout.RunCommit(ctx, l.st, l.st, l.vol.Name, l.me, req, layout.CauseCommit)
 		}
 		if !errors.Is(err, layout.ErrPrecondition) {
 			break
@@ -597,7 +597,7 @@ func (l *LayoutRemote) CommitPendingSnapshot(ctx context.Context) error {
 	if err := l.writeRootLocked(ctx, m); err != nil {
 		return err
 	}
-	got, err := layout.RunCommit(ctx, l.st, l.st, l.vol.Name, l.me, layout.CommitRequest{Session: l.session, Prev: m, Next: m, Position: h.Position, State: layout.StateLive, Snapshot: p.name, Meta: p.meta})
+	got, err := layout.RunCommit(ctx, l.st, l.st, l.vol.Name, l.me, layout.CommitRequest{Session: l.session, Prev: m, Next: m, Position: h.Position, State: layout.StateLive, Snapshot: p.name, Meta: p.meta}, layout.CauseSnapshotUnchanged)
 	if err != nil {
 		if snapshotRefusal(err) {
 			l.pending = nil
@@ -660,12 +660,12 @@ func (l *LayoutRemote) AbortOpenSession(ctx context.Context) (string, error) {
 		case h.State != layout.StateLive:
 			return "", layoutRemoteErr(fmt.Errorf("%w: HEAD is %s", layout.ErrVolumeDeleting, h.State))
 		case h.Activity.Kind == layout.ActClean:
-			if _, err := layout.RunEndClean(ctx, l.st, l.me, h.Activity.Session); err != nil && !errors.Is(err, layout.ErrPrecondition) {
+			if _, err := layout.RunEndClean(ctx, l.st, l.me, h.Activity.Session, layout.CauseStopAbort); err != nil && !errors.Is(err, layout.ErrPrecondition) {
 				return "", layoutRemoteErr(err)
 			}
 			continue // read HEAD again: a session may follow
 		case h.Activity.Kind == layout.ActSnap:
-			if _, err := layout.RunAbort(ctx, l.st, l.me, h.Activity.Session); err != nil {
+			if _, err := layout.RunAbort(ctx, l.st, l.me, h.Activity.Session, layout.CauseStopAbort); err != nil {
 				if errors.Is(err, layout.ErrPrecondition) {
 					continue // HEAD moved (the commit landed): read it again
 				}
@@ -737,7 +737,7 @@ func (l *LayoutRemote) Clean(ctx context.Context, run func(ctx context.Context, 
 	// Bounded by the caller's context: a stop on a hung filer does not
 	// wait for the close; a cleaning left open is ended by the next cut
 	// (rollBackLocked) or the holder's next claim.
-	eh, endErr := layout.RunEndClean(ctx, l.st, l.me, c)
+	eh, endErr := layout.RunEndClean(ctx, l.st, l.me, c, layout.CauseCleanEnd)
 	cancel()
 
 	l.mu.Lock()

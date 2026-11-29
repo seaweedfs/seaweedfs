@@ -222,7 +222,7 @@ func commitImage(t *testing.T, s *LayoutStore, vol string, session string, prev,
 	if err := layout.EnsureObject(ctx, s, rn.Path(), rb, session); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := layout.RunCommit(ctx, s, s, vol, cleanHolder, layout.CommitRequest{Session: session, Prev: prev, Next: next, Position: position, Snapshot: snapshot}); err != nil {
+	if _, err := layout.RunCommit(ctx, s, s, vol, cleanHolder, layout.CommitRequest{Session: session, Prev: prev, Next: next, Position: position, Snapshot: snapshot}, layout.CauseCommit); err != nil {
 		t.Fatal(err)
 	}
 }

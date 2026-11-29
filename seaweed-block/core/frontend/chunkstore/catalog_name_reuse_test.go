@@ -72,7 +72,7 @@ func TestBCatalog_AbandonedRestoreNameReusedLateHeadCreateRefused(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := xs.CreateHead(ctx, layout.Unclaimed(x.ID, nil)); !errors.Is(err, layout.ErrExists) {
+	if err := xs.CreateHead(ctx, layout.Unclaimed(x.ID, nil), layout.CauseCreate); !errors.Is(err, layout.ErrExists) {
 		t.Fatalf("the abandoned restore's late HEAD create: %v; want ErrExists (a live target without its snapshot)", err)
 	}
 	if xh, found, err := c.ReadHead(ctx, x); err != nil || !found || xh.State != layout.StateDeleted {

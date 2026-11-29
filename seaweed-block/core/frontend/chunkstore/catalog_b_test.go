@@ -50,7 +50,7 @@ func commitSnapshot(t *testing.T, c *BCatalog, v VolumeRef, data []byte, name st
 	if err := layout.EnsureObject(ctx, s, rn.Path(), rb, "s1"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := layout.RunCommit(ctx, s, s, v.Name, me, layout.CommitRequest{Session: "s1", Next: next, Position: 1, Snapshot: name}); err != nil {
+	if _, err := layout.RunCommit(ctx, s, s, v.Name, me, layout.CommitRequest{Session: "s1", Next: next, Position: 1, Snapshot: name}, layout.CauseCommit); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -168,7 +168,7 @@ func TestBCatalog_RestoreOfARestoreTargetIsRefused(t *testing.T) {
 	if err := layout.EnsureObject(ctx, ts, rn.Path(), rb, "s2"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := layout.RunCommit(ctx, ts, ts, tgt.Name, me, layout.CommitRequest{Session: "s2", Prev: prev, Next: prev, Position: 2, Snapshot: "copy"}); err != nil {
+	if _, err := layout.RunCommit(ctx, ts, ts, tgt.Name, me, layout.CommitRequest{Session: "s2", Prev: prev, Next: prev, Position: 2, Snapshot: "copy"}, layout.CauseCommit); err != nil {
 		t.Fatalf("snapshot of the target: %v", err)
 	}
 	if _, err := c.Restore(ctx, tgt, "copy", again); !errors.Is(err, layout.ErrForeignSource) {

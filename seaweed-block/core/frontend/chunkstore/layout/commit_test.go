@@ -102,7 +102,7 @@ func commitFixture(t *testing.T) (*memObjects, Head, CommitRequest) {
 }
 
 func runCommit(st HeadStore, f *memObjects, req CommitRequest) (Head, error) {
-	return RunCommit(context.Background(), st, f, "v1", me, req)
+	return RunCommit(context.Background(), st, f, "v1", me, req, CauseCommit)
 }
 
 func TestRunCommit_LooksUpOnlyWhatIsNew(t *testing.T) {
@@ -263,7 +263,7 @@ func TestAbort_AfterCommitLeavesTheCommit(t *testing.T) {
 	}
 	committed := *st.h.Current
 	before := st.updates
-	if _, err := RunAbort(context.Background(), st, me, "s1"); err != nil {
+	if _, err := RunAbort(context.Background(), st, me, "s1", CauseSessionRollback); err != nil {
 		t.Fatalf("Abort after the commit: %v", err)
 	}
 	if st.updates != before || *st.h.Current != committed || st.h.Snapshots["hourly"].Root != committed {

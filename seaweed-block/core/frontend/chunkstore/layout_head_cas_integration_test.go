@@ -61,21 +61,21 @@ func TestIntegration_HeadConditionalWritesRefusedByAStockFiler(t *testing.T) {
 	}
 
 	h1 := layout.Unclaimed(id, nil)
-	if err := s.CreateHead(ctx, h1); err != nil {
+	if err := s.CreateHead(ctx, h1, layout.CauseCreate); err != nil {
 		t.Fatal(err)
 	}
 	want("create", 1, h1)
-	refused("a second exclusive create", s.UpdateHead(ctx, 0, at(id, 9)))
+	refused("a second exclusive create", s.UpdateHead(ctx, 0, at(id, 9), layout.CauseCommit))
 	want("after the refused create", 1, h1)
 
 	h2 := at(id, 42)
-	if err := s.UpdateHead(ctx, 1, h2); err != nil {
+	if err := s.UpdateHead(ctx, 1, h2, layout.CauseCommit); err != nil {
 		t.Fatalf("update at the current generation: %v", err)
 	}
 	want("update", 2, h2)
-	refused("a stale generation", s.UpdateHead(ctx, 1, at(id, 43)))
+	refused("a stale generation", s.UpdateHead(ctx, 1, at(id, 43), layout.CauseCommit))
 	want("after the stale update", 2, h2)
-	refused("a future generation", s.UpdateHead(ctx, 5, at(id, 44)))
+	refused("a future generation", s.UpdateHead(ctx, 5, at(id, 44), layout.CauseCommit))
 	want("after the future update", 2, h2)
 
 	// The right generation, but the condition names another volume: the
@@ -85,12 +85,12 @@ func TestIntegration_HeadConditionalWritesRefusedByAStockFiler(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	refused("another volume's identity", foreign.UpdateHead(ctx, 2, at(other, 45)))
+	refused("another volume's identity", foreign.UpdateHead(ctx, 2, at(other, 45), layout.CauseCommit))
 	want("after the foreign update", 2, h2)
 
 	// Control: the same write with the true condition lands.
 	h3 := at(id, 46)
-	if err := s.UpdateHead(ctx, 2, h3); err != nil {
+	if err := s.UpdateHead(ctx, 2, h3, layout.CauseCommit); err != nil {
 		t.Fatalf("control update: %v", err)
 	}
 	want("control", 3, h3)

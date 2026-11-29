@@ -332,7 +332,7 @@ func TestDurableProviderV3_InvalidHEADFrontierRefusesBeforeClaim(t *testing.T) {
 	}
 	bad := fixture.head(t)
 	bad.Epoch, bad.Holder, bad.ClaimID = 2, "old", "old-claim"
-	if err := store.UpdateHead(ctx, bad.Gen, bad); err != nil {
+	if err := store.UpdateHead(ctx, bad.Gen, bad, layout.CauseCommit); err != nil {
 		t.Fatal(err)
 	}
 	// An old writer could leave a HEAD with no next LSN. The current kernel
@@ -414,13 +414,13 @@ type formatV3RestoreRemote struct {
 	loseClaimResponse bool
 }
 
-func (r *formatV3RestoreRemote) UpdateHead(ctx context.Context, expected uint64, next layout.Head) error {
+func (r *formatV3RestoreRemote) UpdateHead(ctx context.Context, expected uint64, next layout.Head, cause layout.HeadWriteCause) error {
 	if next.Epoch == 4 {
 		if err := r.beforeClaim(); err != nil {
 			return err
 		}
 	}
-	err := r.StartStore.UpdateHead(ctx, expected, next)
+	err := r.StartStore.UpdateHead(ctx, expected, next, cause)
 	if err == nil && next.Epoch == 4 && r.loseClaimResponse {
 		return errors.New("claim response lost after commit")
 	}

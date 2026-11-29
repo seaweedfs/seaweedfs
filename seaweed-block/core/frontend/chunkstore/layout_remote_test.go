@@ -273,8 +273,8 @@ type lostReplyStore struct {
 	armed bool
 }
 
-func (s *lostReplyStore) UpdateHead(ctx context.Context, gen uint64, next layout.Head) error {
-	err := s.sessionStore.UpdateHead(ctx, gen, next)
+func (s *lostReplyStore) UpdateHead(ctx context.Context, gen uint64, next layout.Head, cause layout.HeadWriteCause) error {
+	err := s.sessionStore.UpdateHead(ctx, gen, next, cause)
 	if err == nil && s.armed && next.Activity.Kind == layout.ActIdle {
 		s.armed = false
 		return errors.New("reply lost")
@@ -459,7 +459,7 @@ func TestLayoutRemote_ASessionLostWhileAliveIsReplaced(t *testing.T) {
 		t.Fatal(err)
 	}
 	st, _ := lh.cat.Store(lh.v)
-	if _, err := layout.RunAbort(ctx, st, lh.me, lh.head().Activity.Session); err != nil {
+	if _, err := layout.RunAbort(ctx, st, lh.me, lh.head().Activity.Session, layout.CauseSessionRollback); err != nil {
 		t.Fatal(err)
 	}
 	// The abort is a write the engine did not see: its first cut after it
@@ -657,7 +657,7 @@ func TestLayoutRemote_AbortOpenSession(t *testing.T) {
 			_ = layout.EnsureObject(ctx, st, n.Path(), b, "s-stop")
 		}
 		_ = layout.EnsureObject(ctx, st, rn.Path(), rb, "s-stop")
-		if _, err := layout.RunCommit(ctx, st, st, lh.v.Name, lh.me, layout.CommitRequest{Session: "s-stop", Prev: m, Next: m, Position: h.Position, State: layout.StateDetached}); err != nil {
+		if _, err := layout.RunCommit(ctx, st, st, lh.v.Name, lh.me, layout.CommitRequest{Session: "s-stop", Prev: m, Next: m, Position: h.Position, State: layout.StateDetached}, layout.CauseCommit); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -673,13 +673,13 @@ type blockingCommitStore struct {
 	entered, release chan struct{}
 }
 
-func (s *blockingCommitStore) UpdateHead(ctx context.Context, gen uint64, next layout.Head) error {
+func (s *blockingCommitStore) UpdateHead(ctx context.Context, gen uint64, next layout.Head, cause layout.HeadWriteCause) error {
 	if next.Activity.Kind == layout.ActIdle && s.entered != nil {
 		close(s.entered)
 		s.entered = nil
 		<-s.release
 	}
-	return s.sessionStore.UpdateHead(ctx, gen, next)
+	return s.sessionStore.UpdateHead(ctx, gen, next, cause)
 }
 
 // The abort never waits behind the commit it aborts: while a commit is held

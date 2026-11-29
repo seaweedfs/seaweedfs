@@ -20,7 +20,7 @@ type restartStartStore struct {
 	closureSeen bool
 }
 
-func (s *restartStartStore) UpdateHead(ctx context.Context, gen uint64, next layout.Head) error {
+func (s *restartStartStore) UpdateHead(ctx context.Context, gen uint64, next layout.Head, cause layout.HeadWriteCause) error {
 	if next.Activity.Kind == layout.ActIdle && s.failClosure {
 		s.closureSeen = true
 		return errors.New("fixture: conditional Start closure failed")
@@ -28,7 +28,7 @@ func (s *restartStartStore) UpdateHead(ctx context.Context, gen uint64, next lay
 	if next.Activity.Kind == layout.ActIdle {
 		s.closureSeen = true
 	}
-	return s.StartStore.UpdateHead(ctx, gen, next)
+	return s.StartStore.UpdateHead(ctx, gen, next, cause)
 }
 
 type heldRestartDetach struct {
@@ -36,12 +36,12 @@ type heldRestartDetach struct {
 	held, release chan struct{}
 }
 
-func (s *heldRestartDetach) UpdateHead(ctx context.Context, gen uint64, next layout.Head) error {
+func (s *heldRestartDetach) UpdateHead(ctx context.Context, gen uint64, next layout.Head, cause layout.HeadWriteCause) error {
 	if next.State == layout.StateDetached {
 		close(s.held)
 		<-s.release
 	}
-	return s.StartStore.UpdateHead(ctx, gen, next)
+	return s.StartStore.UpdateHead(ctx, gen, next, cause)
 }
 
 // This uses the real provider open/close/reopen and kernel commit paths;
@@ -102,7 +102,7 @@ func TestLayoutRestartClosesActivityBeforeGuestWrites(t *testing.T) {
 			defer release()
 			done := make(chan error, 1)
 			go func() {
-				_, err := layout.RunCommit(ctx, held, st, "v1", me, layout.CommitRequest{Session: "old-stop", State: layout.StateDetached})
+				_, err := layout.RunCommit(ctx, held, st, "v1", me, layout.CommitRequest{Session: "old-stop", State: layout.StateDetached}, layout.CauseCommit)
 				done <- err
 			}()
 			select {

@@ -62,7 +62,7 @@ func (m *memNewVolume) ReadHead(ctx context.Context) (Head, bool, error) {
 	return m.memHead.ReadHead(ctx)
 }
 
-func (m *memNewVolume) CreateHead(_ context.Context, h Head) error {
+func (m *memNewVolume) CreateHead(_ context.Context, h Head, cause HeadWriteCause) error {
 	if m.memHead.h != nil && !m.killed {
 		return ErrExists
 	}

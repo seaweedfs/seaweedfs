@@ -78,7 +78,7 @@ func TestLayoutFenceLatchesAtEverySite(t *testing.T) {
 						t.Error(err)
 						return
 					}
-					if err := hs.UpdateHead(ctx, h.Gen, move(h)); err != nil {
+					if err := hs.UpdateHead(ctx, h.Gen, move(h), layout.CauseCommit); err != nil {
 						t.Error(err)
 					}
 				}

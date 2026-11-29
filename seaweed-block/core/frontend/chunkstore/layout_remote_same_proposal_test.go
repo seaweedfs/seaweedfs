@@ -24,8 +24,8 @@ type lostThenDownStore struct {
 	armed, down, lost bool
 }
 
-func (s *lostThenDownStore) UpdateHead(ctx context.Context, gen uint64, next layout.Head) error {
-	err := s.sessionStore.UpdateHead(ctx, gen, next)
+func (s *lostThenDownStore) UpdateHead(ctx context.Context, gen uint64, next layout.Head, cause layout.HeadWriteCause) error {
+	err := s.sessionStore.UpdateHead(ctx, gen, next, cause)
 	if err == nil && s.armed && next.Activity.Kind == layout.ActIdle {
 		s.armed, s.lost = false, true
 		return errors.New("reply lost")

@@ -99,9 +99,9 @@ func Start(ctx context.Context, st StartStore, lease LeaseWait, line HolderID, l
 		me := HolderID{Epoch: line.Epoch, Holder: line.Holder, ClaimID: local.ClaimID}
 		switch h.Activity.Kind {
 		case ActSnap:
-			return RunAbort(ctx, st, me, h.Activity.Session)
+			return RunAbort(ctx, st, me, h.Activity.Session, CauseStartRollbackSnap)
 		case ActClean:
-			return RunEndClean(ctx, st, me, h.Activity.Session)
+			return RunEndClean(ctx, st, me, h.Activity.Session, CauseStartRollbackClean)
 		}
 		return h, nil
 	}

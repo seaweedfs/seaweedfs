@@ -38,7 +38,7 @@ func TestLayoutRemote_NoOpCutAfterStopAbortKeepsTheHolder(t *testing.T) {
 			}
 			// This is the stop's kernel abort. Splitting its kernel write
 			// from its non-blocking adapter notice forces the model order.
-			if _, err := layout.RunAbort(ctx, st, lh.me, session); err != nil {
+			if _, err := layout.RunAbort(ctx, st, lh.me, session, layout.CauseSessionRollback); err != nil {
 				t.Fatal(err)
 			}
 			if readBeforeNotice {

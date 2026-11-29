@@ -471,7 +471,7 @@ var ErrPrecondition = errors.New("layout: HEAD generation moved")
 // unit). An absent HEAD reads as found=false.
 type HeadStore interface {
 	ReadHead(ctx context.Context) (h Head, found bool, err error)
-	UpdateHead(ctx context.Context, expectedGen uint64, next Head) error
+	UpdateHead(ctx context.Context, expectedGen uint64, next Head, cause HeadWriteCause) error
 }
 
 // RunBegin reads HEAD, applies Begin and commits it by one conditional
@@ -479,7 +479,7 @@ type HeadStore interface {
 // finds snap(session) and returns without writing. An absent HEAD refuses
 // (no path creates a HEAD here).
 func RunBegin(ctx context.Context, st HeadStore, me HolderID, session string) (Head, error) {
-	return runTransition(ctx, st, func(h Head) (Head, bool, error) { return h.Begin(me, session) })
+	return runTransition(ctx, st, CauseSessionBegin, func(h Head) (Head, bool, error) { return h.Begin(me, session) })
 }
 
 // Abort is transition 5: activity snap(session) -> idle, by the holder at
@@ -509,14 +509,15 @@ func (h Head) Abort(me HolderID, session string) (next Head, changed bool, err e
 }
 
 // RunAbort reads HEAD, applies Abort and commits it by one conditional
-// update. An absent HEAD refuses.
-func RunAbort(ctx context.Context, st HeadStore, me HolderID, session string) (Head, error) {
-	return runTransition(ctx, st, func(h Head) (Head, bool, error) { return h.Abort(me, session) })
+// update, as cause (its census row). An absent HEAD refuses.
+func RunAbort(ctx context.Context, st HeadStore, me HolderID, session string, cause HeadWriteCause) (Head, error) {
+	return runTransition(ctx, st, cause, func(h Head) (Head, bool, error) { return h.Abort(me, session) })
 }
 
 // runTransition is read HEAD, apply t, and one conditional update when t
-// changed it. An absent HEAD is refused: no transition creates one.
-func runTransition(ctx context.Context, st HeadStore, t func(Head) (Head, bool, error)) (Head, error) {
+// changed it, written as cause. An absent HEAD is refused: no transition
+// creates one.
+func runTransition(ctx context.Context, st HeadStore, cause HeadWriteCause, t func(Head) (Head, bool, error)) (Head, error) {
 	h, found, err := st.ReadHead(ctx)
 	if err != nil {
 		return Head{}, err
@@ -531,7 +532,7 @@ func runTransition(ctx context.Context, st HeadStore, t func(Head) (Head, bool, 
 	if err := next.check(); err != nil {
 		return Head{}, err
 	}
-	if err := st.UpdateHead(ctx, h.Gen, next); err != nil {
+	if err := st.UpdateHead(ctx, h.Gen, next, cause); err != nil {
 		return Head{}, err
 	}
 	next.Gen = h.Gen + 1

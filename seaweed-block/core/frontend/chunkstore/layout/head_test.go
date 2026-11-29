@@ -174,7 +174,7 @@ func (m *memHead) ReadHead(context.Context) (Head, bool, error) {
 	return h, true, err
 }
 
-func (m *memHead) UpdateHead(_ context.Context, gen uint64, next Head) error {
+func (m *memHead) UpdateHead(_ context.Context, gen uint64, next Head, cause HeadWriteCause) error {
 	if m.hook != nil {
 		hk := m.hook
 		m.hook = nil
@@ -208,7 +208,7 @@ func (m *memHead) UpdateHead(_ context.Context, gen uint64, next Head) error {
 }
 
 // CreateDeletedHead writes a deleted HEAD exclusively (a tombstone).
-func (m *memHead) CreateDeletedHead(_ context.Context, h Head) error {
+func (m *memHead) CreateDeletedHead(_ context.Context, h Head, cause HeadWriteCause) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.dead {
@@ -384,21 +384,21 @@ func TestAbort_RollBackAfterOwnCrash(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := RunAbort(ctx, st, me, cur.Activity.Session); err != nil {
+	if _, err := RunAbort(ctx, st, me, cur.Activity.Session, CauseSessionRollback); err != nil {
 		t.Fatal(err)
 	}
 	got, err := RunBegin(ctx, st, me, "s2")
 	if err != nil || got.Activity != (Activity{Kind: ActSnap, Session: "s2"}) || st.h.Gen != h.Gen+2 {
 		t.Fatalf("Begin after the roll back: %+v %v gen %d", got, err, st.h.Gen)
 	}
-	if _, err := RunAbort(ctx, &memHead{}, me, "s1"); !errors.Is(err, ErrHeadAbsent) {
+	if _, err := RunAbort(ctx, &memHead{}, me, "s1", CauseSessionRollback); !errors.Is(err, ErrHeadAbsent) {
 		t.Fatalf("Abort over an absent HEAD: %v", err)
 	}
 }
 
 func TestRunAbort_InterruptAtEveryStep(t *testing.T) {
 	interruptHead(t, snapHead("s1"), func(st HeadStore) error {
-		_, err := RunAbort(context.Background(), st, me, "s1")
+		_, err := RunAbort(context.Background(), st, me, "s1", CauseSessionRollback)
 		return err
 	}, func(t *testing.T, h Head) {
 		if h.Activity != (Activity{Kind: ActIdle}) || h.Position != 40 {

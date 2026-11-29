@@ -57,13 +57,13 @@ func TestLayoutRemote_ACutWaitsForAHungCleaningOnlyUntilItsContextEnds(t *testin
 // which hangs until the caller's context ends (a filer that stops answering).
 type hungEndStore struct{ sessionStore }
 
-func (s hungEndStore) UpdateHead(ctx context.Context, gen uint64, next layout.Head) error {
+func (s hungEndStore) UpdateHead(ctx context.Context, gen uint64, next layout.Head, cause layout.HeadWriteCause) error {
 	cur, _, err := s.sessionStore.ReadHead(ctx)
 	if err == nil && cur.Activity.Kind == layout.ActClean && next.Activity.Kind == layout.ActIdle {
 		<-ctx.Done()
 		return ctx.Err()
 	}
-	return s.sessionStore.UpdateHead(ctx, gen, next)
+	return s.sessionStore.UpdateHead(ctx, gen, next, cause)
 }
 
 // The cleaning's close (EndClean) on a store that stops answering ends with
