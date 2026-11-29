@@ -1,0 +1,159 @@
+# Troubleshooting
+
+**From 1.0.1.** `cluster.check` in `sw-block shell` runs the checks below in the order a start-up fails and prints
+one line per check: `ok`, `FAIL` or `not checked here`. A `FAIL` line names its section on this page. Each section
+begins with the same one-sentence cure the command prints, then says what you see and how to fix it.
+
+- Checks of blockmaster and the filer run on any machine that reaches them.
+- Checks of a volume's holder (frontend, last cut, last cleaning, clock) read the holder's status page, which listens
+  on loopback only. Off that host they print `not checked here: run on <server_id>`; run `cluster.check` on that
+  host for them. They never print `ok` off the host.
+- On a volume host whose `blockvolume` runs with `--status-addr` empty (the default), the holder's checks fail with
+  the cure: start `blockvolume` with `--status-addr 127.0.0.1:<port>`.
+
+This page and the command come from one list; a test keeps them equal.
+
+## master.reachable
+
+blockmaster did not answer at `-master`: check that it runs and that `-master` is its `--listen` address; a
+non-loopback address needs the client certificate the role file names.
+
+**What you see:** no other check can run. A volume host's `blockvolume` waits with `MasterWait.Reason`
+`unreachable` on its status page.
+
+**Fix:** `systemctl status sw-blockmaster`; compare `-master` with blockmaster's `--listen`. Off loopback,
+blockmaster requires mutual TLS: see [authenticate the control API](operator-guide.md#authenticate-the-control-api).
+
+## master.lifecycle
+
+blockmaster runs without `--lifecycle-store`: walstore-chunk volumes need it, so start blockmaster with it and
+restart.
+
+**What you see:** `FAIL master.lifecycle: lifecycle store unavailable`. The same check reports
+`workspace RPC disabled` when blockmaster runs without `--workspace-rpc`, which walstore-chunk volumes also need.
+
+**Fix:** set `--lifecycle-store` and `--workspace-rpc` on blockmaster (see
+[standalone deployment](standalone-deployment.md#blockmaster-settings)) and restart it.
+
+## master.version
+
+blockmaster did not report its version: it is older than v1.0.1, so upgrade it first.
+
+**What you see:** `FAIL master.version: no version reported`.
+
+**Fix:** follow [upgrade from v1.0.0 to v1.0.1](upgrade-v1.0.1.md): blockmaster first.
+
+## filer.single
+
+sw-block needs exactly one filer in its filer group: remove the other filers of the group or give the block store
+its own group, then restart the volume hosts.
+
+**What you see:** the group and the filers found, for example
+`filer group "" has 2 filers [...]`. The check can wait up to 60 s for an answer, and it reports the filers at
+this moment only.
+
+**Fix:** run one filer for the block store's group. A volume host checks this at start, so restart the volume hosts
+after the change.
+
+## host.heartbeat
+
+No fresh heartbeat from `<server_id>` for this volume: check that its blockvolume unit runs and reaches `--master`,
+and that its clock is synchronized (a backward step beyond the freshness window expires its slots).
+
+**What you see:** `FAIL host.heartbeat: <server_id> not observed`. A heartbeat is fresh for blockmaster's
+`--freshness-window` (30 s by default).
+
+**Fix:** `systemctl status` of the volume's unit on that host; check that it reaches blockmaster; keep the host on
+the same time source as blockmaster ([clock safety requirement](operator-guide.md#clock-safety-requirement)).
+
+## volume.known
+
+blockmaster does not know `<v>`: add it to the cluster spec (or register its volume record) and restart blockmaster.
+
+**What you see:** `FAIL volume.known: <v> not found`. The volume host logs
+`subscribe: volume "<v>" not in accepted topology`.
+
+**Fix:** [make the volume known to blockmaster](standalone-deployment.md#required-setup-make-the-volume-known-to-blockmaster).
+
+## volume.assigned
+
+No primary assigned: check that `--server-id` and `--replica-id` match the volume's slot and that
+`--expected-slots-per-volume` equals its slot count.
+
+**What you see:** `FAIL volume.assigned: no primary (epoch 0)`. The holder's status shows `"Epoch":0`,
+`"Healthy":false`, `"AuthorityRole":"unknown"`.
+
+**Fix:** compare the unit's flags with the volume's slot in the cluster spec; see the table under
+[make the volume known to blockmaster](standalone-deployment.md#required-setup-make-the-volume-known-to-blockmaster).
+
+## volume.lease
+
+The holder waits for its lease: read `MasterWait.Reason` on its status page; `unreachable`, `credentials` or
+`identity refused` each name what to fix.
+
+**What you see:** the holder's status shows `NotReadyReason=lease_not_held` and `MasterWait` with `Reason` and
+`SinceMs`; off the host, blockmaster's view of the lease (granted, expired or revoking).
+
+**Fix:** [a volume waiting for blockmaster](operator-guide.md#a-volume-waiting-for-blockmaster).
+
+## volume.frontend
+
+The frontend does not serve: the status page's `NotReadyReason` names the step (listener not up yet, the durable
+backend admits no I/O, lease, profile).
+
+**What you see:** `"FrontendPrimaryReady":false` on the holder's status page, with its `NotReadyReason`. Off the
+host: `not checked here: run on <server_id>`.
+
+**Fix:** act on the reason it names; `lease_not_held` is the section above.
+
+## volume.cut
+
+Cuts are behind or failing: read `lastFailure.code` and the holder's log for `capture` errors; a cut that needs more
+than one 5-minute request is retried by the schedule.
+
+**What you see:** on the holder's `/status/durable`: `snapshot_overdue`, a growing `CutsFailed` or
+`PendingUnresolved`, and `ScheduledSnapshot.lastFailure.code`. Off the host: the age of the volume's HEAD in the
+filer, as information only, and `not checked here`.
+
+**Fix:** a retryable code (`remote_unavailable`) clears when SeaweedFS answers again; keep free capacity in
+SeaweedFS. See [recovery point and sync policy](operator-guide.md#recovery-point-and-sync-policy).
+
+## volume.cleaning
+
+The volume's last cleaning pass failed or has not run: read its result on the holder's `/status/durable` and the
+holder's log; cleaning runs every `--chunk-maintenance-interval` and after a snapshot delete made by the holder.
+
+**What you see:** the last pass's time, the names it checked, the names it removed, and its error, on the holder's
+`/status/durable`; in the log, `durable: maintenance volume=<v>: <error>` after a failed pass.
+
+**Fix:** act on the error. Space comes back only after the cleaning and then SeaweedFS's vacuum
+([deleting snapshots and getting space back](standalone-deployment.md#deleting-snapshots-and-getting-space-back)).
+
+## versions.equal
+
+blockmaster and this volume's blockvolume run different releases: finish the upgrade in the documented order.
+
+**What you see:** `FAIL versions.equal: blockmaster <version>, blockvolume <version>`.
+
+**Fix:** [upgrade from v1.0.0 to v1.0.1](upgrade-v1.0.1.md): blockmaster first, then each volume host.
+
+## clock.skew
+
+This host's clock is far from blockmaster's: synchronize both to one time source (chrony, slewing, not stepping);
+beyond `--workspace-max-clock-skew` (20 s by default) the lease bound does not hold.
+
+**What you see:** `FAIL clock.skew: <d> from blockmaster`. The check measures this host's clock against the time
+blockmaster reports, so run `cluster.check` on each volume host.
+
+**Fix:** [clock safety requirement](operator-guide.md#clock-safety-requirement).
+
+## HEAD writes in the log
+
+Every acknowledged HEAD write logs one line at INFO:
+
+```text
+layout: HEAD write level=INFO volume="v1" volume_id=<id> gen=G->G+1 head_write=<cause> session="<s>" epoch=E holder="<h>" claim="<c>" activity=<a> state=<s> current="<root>" position=L snapshots=N dependents=N took_ms=T
+```
+
+The fields, a normal cut's begin and commit, and the warning line for a write whose outcome is not known will be
+listed here from the merged format.
