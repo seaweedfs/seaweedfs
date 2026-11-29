@@ -13,6 +13,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3lifecycle/dailyrun"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3lifecycle/dispatcher"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3lifecycle/engine"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3lifecycle/scheduler"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
@@ -156,6 +157,7 @@ func oldestLiveCursorNs(ctx context.Context, client filer_pb.SeaweedFilerClient,
 			oldest = tsNs
 		}
 	}
+	shardCursors := &dailyrun.FilerCursorPersister{Store: dispatcher.NewFilerStoreClient(client)}
 	for _, dir := range cursorDirs {
 		var walks, names []string
 		err := filer_pb.SeaweedList(ctx, client, dir, "", func(entry *filer_pb.Entry, isLast bool) error {
@@ -176,6 +178,16 @@ func oldestLiveCursorNs(ctx context.Context, client filer_pb.SeaweedFilerClient,
 			return 0, fmt.Errorf("list %s: %w", dir, err)
 		}
 		for _, name := range append(walks, names...) {
+			if shardID, ok := shardCursorID(dir, name); ok {
+				c, found, err := shardCursors.Load(ctx, shardID)
+				if err != nil {
+					return 0, err
+				}
+				if found {
+					note(c.TsNs)
+				}
+				continue
+			}
 			content, err := filer.ReadInsideFiler(ctx, client, dir, name)
 			if errors.Is(err, filer_pb.ErrNotFound) {
 				continue
@@ -197,6 +209,19 @@ func oldestLiveCursorNs(ctx context.Context, client filer_pb.SeaweedFilerClient,
 		}
 	}
 	return oldest, nil
+}
+
+// shardCursorID is the shard of a daily-replay cursor file, read with the
+// replay's own loader so the purge refuses what the replay refuses.
+func shardCursorID(dir, name string) (int, bool) {
+	var id int
+	if dir != dailyrun.CursorDir {
+		return 0, false
+	}
+	if _, err := fmt.Sscanf(name, "shard-%d.json", &id); err != nil || fmt.Sprintf("shard-%02d.json", id) != name {
+		return 0, false
+	}
+	return id, true
 }
 
 // keepFrom is the start of the oldest log day to keep: the day of the first

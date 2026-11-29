@@ -3,6 +3,7 @@ package meta_log_purge
 import (
 	"context"
 	"errors"
+	"fmt"
 	"reflect"
 	"testing"
 	"time"
@@ -107,7 +108,7 @@ func TestOldestLiveCursorIgnoresStaleFiles(t *testing.T) {
 	older := time.Date(2026, 2, 25, 0, 0, 0, 0, time.UTC).UnixNano()
 	f.put(cursorDirs[0], "cursors-1.json", runNow.Add(-day), `{"rules":{"/a/":{"ts_ns":`+itoa(live)+`},"/b/":{"ts_ns":0},"/idle/":{"ts_ns":`+itoa(stale)+`,"read_ns":`+itoa(live)+`}}}`)
 	f.put(cursorDirs[0], "cursors-2.json", runNow.Add(-30*day), `{"rules":{"/a/":{"ts_ns":`+itoa(stale)+`}}}`)
-	f.put(cursorDirs[1], "shard-03.json", runNow.Add(-2*day), `{"version":1,"shard_id":3,"ts_ns":`+itoa(older)+`}`)
+	f.put(cursorDirs[1], "shard-03.json", runNow.Add(-2*day), shardCursor(3, older))
 	f.put(cursorDirs[1], "full-pass.json", runNow.Add(-day), `{"version":1,"started_at_ns":1}`)
 	f.withClient(t, func(client filer_pb.SeaweedFilerClient) {
 		got, err := oldestLiveCursorNs(context.Background(), client, runNow, 0)
@@ -117,12 +118,28 @@ func TestOldestLiveCursorIgnoresStaleFiles(t *testing.T) {
 	})
 }
 
+func shardCursor(id int, tsNs int64) string {
+	zero := `"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="`
+	return fmt.Sprintf(`{"version":1,"shard_id":%d,"ts_ns":%d,"rule_set_hash":%s,"promoted_hash":%s}`, id, tsNs, zero, zero)
+}
+
+func TestOldestLiveCursorRefusesShardReplayRefuses(t *testing.T) {
+	runNow := time.Date(2026, 3, 20, 0, 0, 0, 0, time.UTC)
+	f := newFakeFiler(t)
+	f.put(cursorDirs[1], "shard-00.json", runNow, `{}`)
+	f.withClient(t, func(client filer_pb.SeaweedFilerClient) {
+		if got, err := oldestLiveCursorNs(context.Background(), client, runNow, 0); err == nil {
+			t.Fatalf("oldestLiveCursorNs = %d with a shard cursor the replay rejects", got)
+		}
+	})
+}
+
 func TestOldestLiveCursorHoldsWalkStart(t *testing.T) {
 	runNow := time.Date(2026, 3, 20, 0, 0, 0, 0, time.UTC)
 	started := runNow.Add(-3 * day)
 	finished := runNow.Add(-2 * day)
 	f := newFakeFiler(t)
-	f.put(cursorDirs[1], "shard-03.json", runNow.Add(-time.Hour), `{"version":1,"shard_id":3,"ts_ns":`+itoa(runNow.Add(-time.Hour).UnixNano())+`}`)
+	f.put(cursorDirs[1], "shard-03.json", runNow.Add(-time.Hour), shardCursor(3, runNow.Add(-time.Hour).UnixNano()))
 	f.put(cursorDirs[1], "walk-00-15.json", runNow.Add(-time.Hour), `{"version":1,"shards":[0,15],"done":["b1"],"started_ns":`+itoa(started.UnixNano())+`}`)
 	f.put(cursorDirs[1], "walk-16-31.json", runNow.Add(-time.Minute), `{"version":1,"shards":[16,31],"started_ns":`+itoa(finished.UnixNano())+`}`)
 	f.put(cursorDirs[1], "walk-32-47.json", runNow.Add(-30*day), `{"version":1,"shards":[32,47],"done":["b1"],"started_ns":`+itoa(runNow.Add(-90*day).UnixNano())+`}`)
@@ -145,7 +162,7 @@ func TestOldestLiveCursorSeesRewindOrHold(t *testing.T) {
 	runNow := time.Date(2026, 3, 20, 0, 0, 0, 0, time.UTC)
 	started := runNow.Add(-3 * day)
 	rewind := started.Add(-30 * day)
-	shard := func(tsNs int64) string { return `{"version":1,"shard_id":3,"ts_ns":` + itoa(tsNs) + `}` }
+	shard := func(tsNs int64) string { return shardCursor(3, tsNs) }
 	walk := func(done string, started time.Time) string {
 		return `{"version":1,"shards":[0,15],` + done + `"started_ns":` + itoa(started.UnixNano()) + `}`
 	}
