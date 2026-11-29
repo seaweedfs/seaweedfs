@@ -235,10 +235,7 @@ func replayRule(ctx context.Context, client filer_pb.SeaweedFilerClient, rules [
 		}
 		stats.events++
 		waiting, err := expireEventEntry(streamCtx, client, rules, prefix, event, runNow, stats)
-		if err != nil {
-			return err
-		}
-		if waiting && !held {
+		if (waiting || err != nil) && !held {
 			held = true
 			if done == event.TsNs {
 				done--
@@ -247,7 +244,7 @@ func replayRule(ctx context.Context, client filer_pb.SeaweedFilerClient, rules [
 		if !held {
 			done = event.TsNs
 		}
-		return nil
+		return err
 	}
 	for {
 		resp, err := stream.Recv()

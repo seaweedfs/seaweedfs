@@ -38,6 +38,7 @@ type ttlFiler struct {
 	lists         map[string]int
 	lookups       map[string]int
 	failLookup    string
+	clockLag      time.Duration
 	subscriptions []*filer_pb.SubscribeMetadataRequest
 }
 
@@ -45,9 +46,11 @@ func newTTLFiler(signature int32) *ttlFiler {
 	return &ttlFiler{signature: signature, dirs: map[string]map[string]*filer_pb.Entry{}, lists: map[string]int{}, lookups: map[string]int{}}
 }
 
-func gone(entry *filer_pb.Entry) bool {
+// gone reports whether the filer, whose clock trails by clockLag, treats the
+// entry as expired.
+func (f *ttlFiler) gone(entry *filer_pb.Entry) bool {
 	attr := entry.GetAttributes()
-	return !entry.IsDirectory && attr.GetTtlSec() > 0 && time.Unix(attr.Crtime, 0).Add(time.Duration(attr.TtlSec)*time.Second).Before(time.Now())
+	return !entry.IsDirectory && attr.GetTtlSec() > 0 && time.Unix(attr.Crtime, 0).Add(time.Duration(attr.TtlSec)*time.Second).Before(time.Now().Add(-f.clockLag))
 }
 
 func (f *ttlFiler) put(fullPath string, entry *filer_pb.Entry) {
@@ -173,7 +176,7 @@ func (f *ttlFiler) LookupDirectoryEntry(_ context.Context, req *filer_pb.LookupD
 	if entry == nil {
 		return nil, status.Error(codes.NotFound, filer_pb.ErrNotFound.Error())
 	}
-	if gone(entry) {
+	if f.gone(entry) {
 		delete(f.dirs[req.Directory], req.Name)
 		return nil, status.Error(codes.NotFound, filer_pb.ErrNotFound.Error())
 	}
@@ -209,7 +212,7 @@ func (f *ttlFiler) ListEntries(req *filer_pb.ListEntriesRequest, stream filer_pb
 		if uint32(len(page)) >= req.Limit {
 			break
 		}
-		if gone(f.dirs[dir][name]) {
+		if f.gone(f.dirs[dir][name]) {
 			delete(f.dirs[dir], name)
 			continue
 		}
@@ -635,5 +638,33 @@ func TestExecuteStopsAtAFailedLookupAndKeepsItsEvent(t *testing.T) {
 	}
 	if got := f.cursors()["/logs/"].TsNs; got != c.TsNs {
 		t.Fatalf("cursor = %d, want %d", got, c.TsNs)
+	}
+}
+
+func TestExecuteKeepsAFailedLookupThatTiesADoneEvent(t *testing.T) {
+	now := time.Now()
+	f := newTTLFiler(1)
+	f.conf = filerConf(t, &filer_pb.FilerConf_PathConf{LocationPrefix: "/logs/", Ttl: "1h"})
+	f.saveCursors(t, map[string]ruleCursor{"/logs/": {TtlSec: 3600, TsNs: now.Add(-time.Hour).UnixNano()}})
+	tsNs := now.UnixNano()
+	f.writeAt(tsNs, "/logs/a.log", now.Add(-2*time.Hour), 3600)
+	f.writeAt(tsNs, "/logs/b.log", now.Add(-2*time.Hour), 3600)
+	f.failLookup = "/logs/b.log"
+	address := serveFiler(t, f)
+
+	if completed := executeOn(t, address); completed.Success {
+		t.Fatal("a failed lookup reported success")
+	}
+	if got := f.cursors()["/logs/"].TsNs; got != tsNs-1 {
+		t.Fatalf("cursor = %d, want %d so the failed event is replayed", got, tsNs-1)
+	}
+	f.mu.Lock()
+	f.failLookup = ""
+	f.mu.Unlock()
+	if completed := executeOn(t, address); !completed.Success {
+		t.Fatal(completed.ErrorMessage)
+	}
+	if f.row("/logs/b.log") != nil {
+		t.Fatal("the entry of the failed lookup was not removed on the next run")
 	}
 }
