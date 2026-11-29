@@ -21,6 +21,7 @@ const (
 	filerAddressParam       = "filer_address"
 	minRetentionDaysKey     = "min_retention_days"
 	defaultMinRetentionDays = 7
+	maxMinRetentionDays     = 100 * 365
 	defaultDetectionMinutes = 24 * 60
 )
 
@@ -106,7 +107,7 @@ func minRetention(values map[string]*plugin_pb.ConfigValue) time.Duration {
 	if days < 1 {
 		days = defaultMinRetentionDays
 	}
-	return time.Duration(days) * day
+	return time.Duration(min(days, maxMinRetentionDays)) * day
 }
 
 func (h *Handler) Detect(ctx context.Context, request *plugin_pb.RunDetectionRequest, sender pluginworker.DetectionSender) error {

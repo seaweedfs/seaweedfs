@@ -9,6 +9,7 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/plugin_pb"
 )
 
 func TestKeepFromUsesRetentionDayStart(t *testing.T) {
@@ -100,4 +101,13 @@ func TestOldestLiveCursorIgnoresStaleFiles(t *testing.T) {
 			t.Fatalf("oldestLiveCursorNs = %d, %v, want %d", got, err, older)
 		}
 	})
+}
+
+func TestMinRetentionClampsLargeValues(t *testing.T) {
+	for days, want := range map[int64]time.Duration{0: 7 * day, 30: 30 * day, 1 << 62: maxMinRetentionDays * day} {
+		got := minRetention(map[string]*plugin_pb.ConfigValue{minRetentionDaysKey: {Kind: &plugin_pb.ConfigValue_Int64Value{Int64Value: days}}})
+		if got != want {
+			t.Errorf("minRetention(%d) = %v, want %v", days, got, want)
+		}
+	}
 }
