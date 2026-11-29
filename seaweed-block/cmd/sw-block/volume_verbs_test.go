@@ -1,0 +1,576 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/layout"
+)
+
+// --- the shared builder against the shipped unit ---
+
+// unitFlags renders the template unit's ExecStart for one instance: each
+// "--flag=${KEY}" takes the settings file's value, "--volume-id=%i" the
+// instance name, and $SWB_VOLUME_EXTRA_ARGS adds its words.
+func unitFlags(t *testing.T, instance string, env map[string]string) map[string]string {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join("..", "..", "deploy", "systemd", "sw-blockvolume@.service"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	flags := map[string]string{}
+	re := regexp.MustCompile(`--([a-z0-9-]+)=(\$\{([A-Z0-9_]+)\}|%i)`)
+	for _, m := range re.FindAllStringSubmatch(string(raw), -1) {
+		if m[2] == "%i" {
+			flags[m[1]] = instance
+		} else {
+			flags[m[1]] = env[m[3]]
+		}
+	}
+	if !strings.Contains(string(raw), "$SWB_VOLUME_EXTRA_ARGS") {
+		t.Fatal("the unit no longer passes $SWB_VOLUME_EXTRA_ARGS")
+	}
+	extra := strings.Fields(env["SWB_VOLUME_EXTRA_ARGS"])
+	for i := 0; i+1 < len(extra); i += 2 {
+		flags[strings.TrimPrefix(extra[i], "--")] = extra[i+1]
+	}
+	return flags
+}
+
+// argFlags is args() as flag -> value (a bare boolean flag is "true").
+func argFlags(args []string) map[string]string {
+	out := map[string]string{}
+	for i := 0; i < len(args); i++ {
+		name := strings.TrimPrefix(args[i], "--")
+		if i+1 < len(args) && !strings.HasPrefix(args[i+1], "--") {
+			out[name] = args[i+1]
+			i++
+		} else {
+			out[name] = "true"
+		}
+	}
+	return out
+}
+
+func testSpecs() map[string]volumeSpec {
+	base := volumeSpec{Master: "10.0.0.1:9180", ServerID: "s7", VolumeID: "vol-a", ReplicaID: "r3",
+		DataAddr: "10.0.0.7:9201", CtrlAddr: "10.0.0.7:9202", StatusAddr: "127.0.0.1:9203",
+		DurableRoot: "/var/lib/sw-block-volume/vol-a", Blocks: 262144, NVMeListen: "10.0.0.7:4420", NQN: "nqn.2026-05.io.seaweedfs:vol-a"}
+	chunk := base
+	chunk.Chunk, chunk.BlockSize, chunk.ChunkFiler, chunk.ChunkPath, chunk.LayoutID = true, 4096, "10.0.0.2:18888", "/swblock/chunks", "00112233445566778899aabbccddeeff"
+	iscsi := chunk
+	iscsi.ISCSIListen, iscsi.IQN = "10.0.0.7:3260", "iqn.2026-05.io.seaweedfs:vol-a"
+	return map[string]volumeSpec{"walstore": base, "walstore-chunk": chunk, "with-iscsi": iscsi}
+}
+
+// What volume start writes, passed through the shipped unit, is the flags
+// mini passes for the same settings: every flag of args() reaches
+// blockvolume with the same value. Control: a settings value changed after
+// rendering is seen.
+func TestVolumeSettingsThroughTheUnitAreMinisFlags(t *testing.T) {
+	for name, v := range testSpecs() {
+		got := unitFlags(t, v.VolumeID, v.env())
+		for flag, want := range argFlags(v.args()) {
+			if got[flag] != want {
+				t.Errorf("%s: --%s through the unit is %q; mini passes %q", name, flag, got[flag], want)
+			}
+		}
+	}
+	v := testSpecs()["walstore-chunk"]
+	e := v.env()
+	e["SWB_STATUS_ADDR"] = "127.0.0.1:1"
+	if unitFlags(t, v.VolumeID, e)["status-addr"] == argFlags(v.args())["status-addr"] {
+		t.Fatal("control: a changed settings value was not seen")
+	}
+}
+
+// The defaults volume start fills in are the shipped settings file's.
+func TestBlockvolumeEnvDefaultsAreTheShippedFile(t *testing.T) {
+	shipped, err := readEnvFile(filepath.Join("..", "..", "deploy", "config", "blockvolume.env"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(shipped) != len(blockvolumeEnvDefaults) {
+		t.Errorf("deploy/config/blockvolume.env has %d keys, blockvolumeEnvDefaults %d", len(shipped), len(blockvolumeEnvDefaults))
+	}
+	for k, v := range shipped {
+		if got, ok := blockvolumeEnvDefaults[k]; !ok || got != v {
+			t.Errorf("%s: shipped %q, blockvolumeEnvDefaults %q (present %v)", k, v, got, ok)
+		}
+	}
+}
+
+// A settings file reads back as written, quoted values included.
+func TestRenderEnvRoundTrips(t *testing.T) {
+	e := testSpecs()["with-iscsi"].env()
+	e["SWB_CHUNK_COLLECTION"] = `a "quoted" $value # x`
+	path := filepath.Join(t.TempDir(), "v.env")
+	if err := os.WriteFile(path, []byte(renderEnv("# h\n", e)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	back, err := readEnvFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for k, v := range e {
+		if back[k] != v {
+			t.Errorf("%s: wrote %q, read %q", k, v, back[k])
+		}
+	}
+}
+
+// --- a fake host: systemctl and the volume's status server ---
+
+type fakeHost struct {
+	mu        sync.Mutex
+	unit      string // "inactive", "active", "failed"
+	calls     []string
+	failStart bool
+	failStop  bool
+	healthy   atomic.Bool
+	guests    atomic.Int64
+	noGuests  atomic.Bool  // /status/guests answers 404
+	cutMode   atomic.Value // "ok", "fail", "hang"
+	cuts      atomic.Int64
+	lastCutNs atomic.Int64
+	srv       *httptest.Server
+}
+
+func newFakeHost(t *testing.T) *fakeHost {
+	h := &fakeHost{unit: "inactive"}
+	h.cutMode.Store("ok")
+	mux := http.NewServeMux()
+	mux.HandleFunc("/status", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"Healthy": h.healthy.Load()})
+	})
+	mux.HandleFunc("/status/guests", func(w http.ResponseWriter, r *http.Request) {
+		if h.noGuests.Load() {
+			http.Error(w, "404 page not found", http.StatusNotFound)
+			return
+		}
+		n := int(h.guests.Load())
+		_ = json.NewEncoder(w).Encode(map[string]any{"volumeID": "vol-a", "frontends": map[string]int{"nvme": n}, "connected": n})
+	})
+	mux.HandleFunc("/status/durable", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"Volumes": []any{map[string]any{"Chunk": map[string]any{"Stats": map[string]any{"LastCutNs": h.lastCutNs.Load()}}}}})
+	})
+	mux.HandleFunc("/chunk/cut", func(w http.ResponseWriter, r *http.Request) {
+		h.cuts.Add(1)
+		switch h.cutMode.Load().(string) {
+		case "fail":
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": "not_primary", "message": "not the primary"})
+		case "hang": // past the command's timeout; bounded so the server can close
+			select {
+			case <-r.Context().Done():
+			case <-time.After(2 * time.Second):
+			}
+		default:
+			_ = json.NewEncoder(w).Encode(map[string]any{"volumeID": "vol-a", "cutLSN": 9})
+		}
+	})
+	h.srv = httptest.NewServer(mux)
+	t.Cleanup(h.srv.Close)
+	return h
+}
+
+func (h *fakeHost) addr() string { return strings.TrimPrefix(h.srv.URL, "http://") }
+
+func (h *fakeHost) systemctl(_ context.Context, args ...string) (string, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.calls = append(h.calls, strings.Join(args, " "))
+	switch args[0] {
+	case "is-active":
+		return h.unit, nil
+	case "enable":
+		if h.failStart {
+			h.unit = "failed"
+			return "Job failed", errors.New("exit status 1")
+		}
+		h.unit = "active"
+		h.healthy.Store(true)
+	case "stop":
+		if h.failStop {
+			return "Job failed", errors.New("exit status 1")
+		}
+		h.unit = "inactive"
+		h.healthy.Store(false)
+	}
+	return "", nil
+}
+
+func (h *fakeHost) called(prefix string) int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	n := 0
+	for _, c := range h.calls {
+		if strings.HasPrefix(c, prefix) {
+			n++
+		}
+	}
+	return n
+}
+
+func (h *fakeHost) env(t *testing.T) verbEnv {
+	return verbEnv{EtcDir: t.TempDir(), Systemctl: h.systemctl, HTTP: &http.Client{Timeout: 5 * time.Second},
+		Now: func() time.Time { return time.Date(2026, 11, 28, 23, 0, 0, 0, time.UTC) }, Poll: 10 * time.Millisecond}
+}
+
+func (h *fakeHost) spec(chunk bool) volumeSpec {
+	v := testSpecs()["walstore"]
+	if chunk {
+		v = testSpecs()["walstore-chunk"]
+	}
+	v.StatusAddr = h.addr()
+	return v
+}
+
+func stubResolve(t *testing.T, id string, err error) {
+	old := resolveVolumeID
+	resolveVolumeID = func(context.Context, string, string) (layout.VolumeID, error) {
+		if err != nil {
+			return layout.VolumeID{}, err
+		}
+		return layout.ParseVolumeID(id)
+	}
+	t.Cleanup(func() { resolveVolumeID = old })
+}
+
+func runStart(env verbEnv, v volumeSpec, o startOpts) (int, string, string) {
+	var out, errb bytes.Buffer
+	code := volumeStart(context.Background(), env, v, o, &out, &errb)
+	return code, out.String(), errb.String()
+}
+
+func runStop(env verbEnv, o stopOpts) (int, string, string) {
+	var out, errb bytes.Buffer
+	code := volumeStop(context.Background(), env, o, &out, &errb)
+	return code, out.String(), errb.String()
+}
+
+// --- volume start ---
+
+// start writes the settings file (the layout id resolved from the master
+// for walstore-chunk), starts the unit, waits until the volume serves, and
+// prints the connect command; an identical re-run finds it done.
+func TestVolumeStartStartsTheUnitAndWaitsUntilItServes(t *testing.T) {
+	h := newFakeHost(t)
+	env := h.env(t)
+	stubResolve(t, "00112233445566778899aabbccddeeff", nil)
+	v := h.spec(true)
+	v.LayoutID = ""
+	code, out, errs := runStart(env, v, startOpts{Wait: 5 * time.Second})
+	if code != 0 {
+		t.Fatalf("start: %d %s", code, errs)
+	}
+	written, err := readEnvFile(filepath.Join(env.EtcDir, "vol-a.env"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if written["SWB_VOLUME_EXTRA_ARGS"] != "--layout-id 00112233445566778899aabbccddeeff" || written["SWB_DURABLE_IMPL"] != "walstore-chunk" {
+		t.Fatalf("settings: %v", written)
+	}
+	if h.called("enable --now sw-blockvolume@vol-a.service") != 1 {
+		t.Fatalf("systemctl calls: %v", h.calls)
+	}
+	for _, want := range []string{"+ resolve", "+ write", "+ systemctl enable --now", "+ wait until", "serves", "sudo nvme connect -t tcp -a 10.0.0.7 -s 4420 -n nqn.2026-05.io.seaweedfs:vol-a"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("output lacks %q:\n%s", want, out)
+		}
+	}
+	if code, out, errs := runStart(env, v, startOpts{Wait: 5 * time.Second}); code != 0 || !strings.Contains(out, "unchanged") {
+		t.Fatalf("identical re-run: %d %s %s", code, out, errs)
+	}
+}
+
+// start refuses other settings over a volume's file unless --replace, and
+// --replace while the unit runs; a unit that fails, a volume that never
+// serves within --wait, and a layout id that cannot be resolved each stop
+// start at their step.
+func TestVolumeStartRefusals(t *testing.T) {
+	h := newFakeHost(t)
+	env := h.env(t)
+	v := h.spec(false)
+	if code, _, errs := runStart(env, v, startOpts{Wait: time.Second}); code != 0 {
+		t.Fatalf("setup: %s", errs)
+	}
+	other := v
+	other.NVMeListen = "10.0.0.7:4421"
+	if code, _, errs := runStart(env, other, startOpts{Wait: time.Second}); code == 0 || !strings.Contains(errs, "--replace") {
+		t.Fatalf("other settings: %d %s; want a refusal naming --replace", code, errs)
+	}
+	if code, _, errs := runStart(env, other, startOpts{Wait: time.Second, Replace: true}); code == 0 || !strings.Contains(errs, "is running") {
+		t.Fatalf("--replace while running: %d %s; want a refusal", code, errs)
+	}
+	before, _ := os.ReadFile(filepath.Join(env.EtcDir, "vol-a.env"))
+	if !strings.Contains(string(before), "4420") {
+		t.Fatal("a refused start changed the settings file")
+	}
+
+	f := newFakeHost(t)
+	f.failStart = true
+	if code, _, errs := runStart(f.env(t), f.spec(false), startOpts{Wait: time.Second}); code == 0 || !strings.Contains(errs, "journalctl -u sw-blockvolume@vol-a.service") {
+		t.Fatalf("unit failing: %d %s", code, errs)
+	}
+
+	n := newFakeHost(t)
+	ne := n.env(t)
+	ne.Systemctl = func(ctx context.Context, a ...string) (string, error) { // starts, never serves
+		out, err := n.systemctl(ctx, a...)
+		n.healthy.Store(false)
+		return out, err
+	}
+	if code, _, errs := runStart(ne, n.spec(false), startOpts{Wait: 50 * time.Millisecond}); code == 0 || !strings.Contains(errs, "not serving after") {
+		t.Fatalf("never serving: %d %s", code, errs)
+	}
+
+	r := newFakeHost(t)
+	stubResolve(t, "", errors.New("volume vol-a not found"))
+	re := r.env(t)
+	if code, _, errs := runStart(re, r.spec(true), startOpts{Wait: time.Second}); code == 0 || !strings.Contains(errs, "existing volume") {
+		t.Fatalf("unresolvable: %d %s", code, errs)
+	}
+	if _, err := os.Stat(filepath.Join(re.EtcDir, "vol-a.env")); !os.IsNotExist(err) || r.called("enable") != 0 {
+		t.Fatal("an unresolvable volume got a settings file or a unit start")
+	}
+}
+
+// --- volume stop ---
+
+func startedHost(t *testing.T, chunk bool) (*fakeHost, verbEnv) {
+	h := newFakeHost(t)
+	env := h.env(t)
+	stubResolve(t, "00112233445566778899aabbccddeeff", nil)
+	if code, _, errs := runStart(env, h.spec(chunk), startOpts{Wait: time.Second}); code != 0 {
+		t.Fatalf("setup start: %s", errs)
+	}
+	return h, env
+}
+
+// stop with no guest: cut, then the unit stops, and the output ends with
+// the recovery-point sentence at the cut's time.
+func TestVolumeStopCutsThenStopsAndSaysWhatItPromises(t *testing.T) {
+	h, env := startedHost(t, true)
+	code, out, errs := runStop(env, stopOpts{Volume: "vol-a", Timeout: time.Second})
+	if code != 0 {
+		t.Fatalf("stop: %d %s", code, errs)
+	}
+	if h.cuts.Load() != 1 || h.called("stop sw-blockvolume@vol-a.service") != 1 {
+		t.Fatalf("cuts %d, calls %v", h.cuts.Load(), h.calls)
+	}
+	lines := strings.Split(strings.TrimSpace(out), "\n")
+	if want := "recovery point in the object store: the cut at 2026-11-28T23:00:00Z; writes after it are on this host only"; lines[len(lines)-1] != want {
+		t.Fatalf("last line %q; want %q", lines[len(lines)-1], want)
+	}
+	if strings.Index(out, "+ cut") > strings.Index(out, "+ systemctl stop") {
+		t.Fatal("the unit was stopped before the cut")
+	}
+	if code, out, _ := runStop(env, stopOpts{Volume: "vol-a", Timeout: time.Second}); code != 0 || !strings.Contains(out, "not running") || h.cuts.Load() != 1 {
+		t.Fatalf("second stop: %d %s (cuts %d)", code, out, h.cuts.Load())
+	}
+}
+
+// Every refusal stops before the unit: a connected guest (unless --force),
+// guests that cannot be read (unless --force), a failed cut and a cut whose
+// outcome is unknown (unless --no-cut), and an unknown volume.
+func TestVolumeStopRefusalsLeaveTheUnitRunning(t *testing.T) {
+	cases := []struct {
+		name    string
+		set     func(h *fakeHost)
+		opts    stopOpts
+		want    string
+		cutWant int64
+	}{
+		{"guest connected", func(h *fakeHost) { h.guests.Store(1) }, stopOpts{}, "vanished", 0},
+		{"guests unreadable", func(h *fakeHost) { h.noGuests.Store(true) }, stopOpts{}, "cannot read whether a guest is connected", 0},
+		{"cut failed", func(h *fakeHost) {
+			h.cutMode.Store("fail")
+			h.lastCutNs.Store(time.Date(2026, 11, 28, 22, 50, 0, 0, time.UTC).UnixNano())
+		},
+			stopOpts{}, "the last cut was at 2026-11-28T22:50:00Z, 10m0s ago", 1},
+		{"cut failed after a restart", func(h *fakeHost) { h.cutMode.Store("fail") }, stopOpts{}, "age unknown (since restart)", 1},
+		{"cut outcome unknown", func(h *fakeHost) { h.cutMode.Store("hang") }, stopOpts{Timeout: 100 * time.Millisecond}, "outcome is unknown", 1},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			h, env := startedHost(t, true)
+			c.set(h)
+			o := c.opts
+			o.Volume = "vol-a"
+			if o.Timeout == 0 {
+				o.Timeout = time.Second
+			}
+			code, _, errs := runStop(env, o)
+			if code != 2 || !strings.Contains(errs, c.want) {
+				t.Fatalf("exit %d, stderr %s; want 2 and %q", code, errs, c.want)
+			}
+			if h.called("stop ") != 0 || h.cuts.Load() != c.cutWant {
+				t.Fatalf("a refusal touched the unit or cut wrongly: calls %v, cuts %d", h.calls, h.cuts.Load())
+			}
+		})
+	}
+	h := newFakeHost(t)
+	if code, _, errs := runStop(h.env(t), stopOpts{Volume: "vol-a", Timeout: time.Second}); code != 2 || !strings.Contains(errs, "volume start") {
+		t.Fatalf("unknown volume: %d %s", code, errs)
+	}
+}
+
+// --force stops with a guest connected (it says the guest gets I/O errors);
+// --no-cut stops without a cut and says the recovery point did not move; a
+// walstore volume has no object store and says so.
+func TestVolumeStopForceNoCutAndWalstore(t *testing.T) {
+	h, env := startedHost(t, true)
+	h.guests.Store(2)
+	if code, out, errs := runStop(env, stopOpts{Volume: "vol-a", Force: true, Timeout: time.Second}); code != 0 || !strings.Contains(out, "I/O errors") || h.called("stop ") != 1 {
+		t.Fatalf("--force: %d %s %s", code, out, errs)
+	}
+	n, nenv := startedHost(t, true)
+	n.cutMode.Store("fail")
+	code, out, errs := runStop(nenv, stopOpts{Volume: "vol-a", NoCut: true, Timeout: time.Second})
+	if code != 0 || n.cuts.Load() != 0 || n.called("stop ") != 1 || !strings.Contains(out, "no cut taken (--no-cut)") || !strings.Contains(out, "since restart") {
+		t.Fatalf("--no-cut: %d %s %s (cuts %d)", code, out, errs, n.cuts.Load())
+	}
+	w, wenv := startedHost(t, false)
+	if code, out, _ := runStop(wenv, stopOpts{Volume: "vol-a", Timeout: time.Second}); code != 0 || w.cuts.Load() != 0 || !strings.Contains(out, "walstore: no object store") {
+		t.Fatalf("walstore: %d %s", code, out)
+	}
+	f, fenv := startedHost(t, true)
+	f.failStop = true
+	if code, _, errs := runStop(fenv, stopOpts{Volume: "vol-a", Timeout: time.Second}); code != 1 || !strings.Contains(errs, "journalctl") {
+		t.Fatalf("systemctl stop failing: %d %s", code, errs)
+	}
+}
+
+// --- interrupted at every step, then run again ---
+
+// An interrupt before any step of start leaves a state the same command
+// completes; one before any step of stop leaves the unit running (or, at
+// the last step, cut but running), and the same command completes.
+func TestVolumeVerbsInterruptedAtEveryStepComplete(t *testing.T) {
+	for _, step := range []string{"resolve", "settings", "unit", "serve"} {
+		t.Run("start/"+step, func(t *testing.T) {
+			h := newFakeHost(t)
+			env := h.env(t)
+			stubResolve(t, "00112233445566778899aabbccddeeff", nil)
+			env.Step = func(name string) error {
+				if name == step {
+					return errors.New("interrupted")
+				}
+				return nil
+			}
+			if code, _, _ := runStart(env, h.spec(true), startOpts{Wait: time.Second}); code == 0 {
+				t.Fatal("an interrupted start succeeded")
+			}
+			env.Step = nil
+			if code, _, errs := runStart(env, h.spec(true), startOpts{Wait: time.Second}); code != 0 {
+				t.Fatalf("re-run after an interrupt at %s: %s", step, errs)
+			}
+		})
+	}
+	for _, step := range []string{"guests", "cut", "unit"} {
+		t.Run("stop/"+step, func(t *testing.T) {
+			h, env := startedHost(t, true)
+			env.Step = func(name string) error {
+				if name == step {
+					return errors.New("interrupted")
+				}
+				return nil
+			}
+			if code, _, _ := runStop(env, stopOpts{Volume: "vol-a", Timeout: time.Second}); code == 0 {
+				t.Fatal("an interrupted stop succeeded")
+			}
+			if h.called("stop ") != 0 {
+				t.Fatalf("interrupted at %s, the unit was stopped", step)
+			}
+			env.Step = nil
+			if code, out, errs := runStop(env, stopOpts{Volume: "vol-a", Timeout: time.Second}); code != 0 || !strings.Contains(out, "recovery point in the object store") {
+				t.Fatalf("re-run after an interrupt at %s: %d %s", step, code, errs)
+			}
+		})
+	}
+}
+
+// --- the CLI ---
+
+// Without root both commands refuse before any step, naming sudo.
+func TestVolumeCommandsNeedRoot(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("running as root")
+	}
+	for _, verb := range []string{"start", "stop"} {
+		var out, errb bytes.Buffer
+		if code := run([]string{"volume", verb, "vol-a"}, &out, &errb); code != 2 || !strings.Contains(errb.String(), "run with sudo") || out.Len() != 0 {
+			t.Fatalf("volume %s without root: %d %q %q", verb, code, out.String(), errb.String())
+		}
+	}
+}
+
+// The help says the stop sentence, word for word.
+func TestVolumeHelpSaysTheStopSentence(t *testing.T) {
+	if !strings.Contains(volumeHelp(), strings.Replace(stopRecoveryPoint, "%s", "<time>", 1)) {
+		t.Fatal("the help does not carry the stop sentence")
+	}
+}
+
+// Start's flags: required ones refused when missing, the name checked, the
+// size a multiple of 4KiB, defaults derived from the volume.
+func TestVolumeStartFlags(t *testing.T) {
+	ok := []string{"vol-a", "--server-id", "s1", "--replica-id", "r1", "--data-addr", "a:1", "--ctrl-addr", "a:2", "--status-addr", "127.0.0.1:3", "--size", "1GiB", "--nvme-listen", "a:4420"}
+	v, _, err := parseVolumeStart(ok, &bytes.Buffer{})
+	if err != nil || v.Blocks != 262144 || v.DurableRoot != "/var/lib/sw-block-volume/vol-a" || v.NQN != "nqn.2026-05.io.seaweedfs:vol-a" || v.Chunk {
+		t.Fatalf("parse %+v %v", v, err)
+	}
+	for name, args := range map[string][]string{
+		"missing --server-id": append([]string{"vol-a"}, ok[3:]...),
+		"bad name":            append([]string{"vol/a"}, ok[1:]...),
+		"odd size":            append(append([]string{}, ok[:12]...), "1000", "--nvme-listen", "a:4420"),
+		"iscsi half":          append(append([]string{}, ok...), "--iscsi-listen", "a:3260"),
+	} {
+		if _, _, err := parseVolumeStart(args, &bytes.Buffer{}); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+}
+
+// Both supervisors take the host volume lock in its fixed directory:
+// neither mini's blockvolume flags nor the unit's ExecStart move it with
+// the test-only flag (blockvolume refuses that flag under systemd too).
+func TestMiniAndTheUnitKeepTheHostVolumeLock(t *testing.T) {
+	const testOnly = "volume-lock-dir-test-only"
+	raw, err := os.ReadFile(filepath.Join("..", "..", "deploy", "systemd", "sw-blockvolume@.service"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), testOnly) {
+		t.Fatal("the unit moves the host volume lock")
+	}
+	for name, v := range testSpecs() {
+		if strings.Contains(strings.Join(v.args(), " "), testOnly) || strings.Contains(renderEnv("", v.env()), testOnly) {
+			t.Fatalf("%s: mini's flags or the settings move the host volume lock", name)
+		}
+	}
+}
+
+// The page says the stop sentence word for word, as the help does.
+func TestVolumePageSaysTheStopSentence(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "..", "docs", "standalone-deployment.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), strings.Replace(stopRecoveryPoint, "%s", "<time>", 1)) {
+		t.Fatal("docs/standalone-deployment.md does not carry the stop sentence")
+	}
+}

@@ -79,6 +79,9 @@ func run(args []string, stdout, stderr io.Writer) int {
 	if args[0] == "mini" {
 		return runMini(args[1:], stdout, stderr)
 	}
+	if args[0] == "volume" {
+		return runVolume(args[1:], stdout, stderr)
+	}
 	if args[0] != "ops" {
 		fmt.Fprintf(stderr, "sw-block: unknown command %q\n", args[0])
 		usage(stderr)

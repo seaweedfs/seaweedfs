@@ -1,0 +1,461 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"os/exec"
+	"os/signal"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/seaweedfs/seaweed-block/core/ops"
+)
+
+// The whole-job volume commands: each runs on the volume's host, prints
+// every step before it runs it, and stops at the first step that answers
+// otherwise than expected, saying how to go on. A volume is an instance of
+// the sw-blockvolume@ unit; its settings file is the only state they keep.
+
+// The sentence volume stop ends with (and the help and the page say): what
+// it promises, and only that.
+const stopRecoveryPoint = "recovery point in the object store: the cut at %s; writes after it are on this host only"
+
+const volumeUsage = `usage: sudo sw-block volume start <volume> [flags]
+       sudo sw-block volume stop <volume> [--force] [--no-cut] [--timeout 2m]
+
+start: an existing volume (in the cluster spec) as the systemd unit
+sw-blockvolume@<volume>: writes /etc/sw-block/volumes/<volume>.env, resolves
+the volume's layout id (with --chunk-filer), starts the unit, waits until it
+serves, and prints the connect command.
+
+stop: refuses while a guest is connected (unless --force), takes a cut,
+refuses when the cut failed or its outcome is unknown (unless --no-cut),
+stops the unit, and ends with: "` + stopRecoveryPoint + `".`
+
+// volumeHelp is the usage, with the stop sentence's time shown as <time>.
+func volumeHelp() string { return strings.Replace(volumeUsage, "%s", "<time>", 1) }
+
+// verbEnv is where the commands act: the CLI fixes it (runVolume); tests
+// give their own directory, systemctl and clock.
+type verbEnv struct {
+	EtcDir    string                                                    // the settings files (/etc/sw-block/volumes)
+	Systemctl func(ctx context.Context, args ...string) (string, error) // runs systemctl, returns its output
+	HTTP      *http.Client
+	Now       func() time.Time        // the time the commands print (the cut's)
+	Poll      time.Duration           // between readiness reads
+	Step      func(name string) error // called before each step; nil in the CLI
+}
+
+func (e verbEnv) step(out io.Writer, name, what string) error {
+	fmt.Fprintf(out, "+ %s\n", what)
+	if e.Step != nil {
+		return e.Step(name)
+	}
+	return nil
+}
+
+var volumeNameRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
+
+func volumeUnit(v string) string { return "sw-blockvolume@" + v + ".service" }
+
+func runVolume(args []string, stdout, stderr io.Writer) int {
+	if len(args) < 2 || (args[0] != "start" && args[0] != "stop") {
+		fmt.Fprintln(stderr, volumeHelp())
+		return ops.VolumeStatusExitInvalid
+	}
+	if os.Geteuid() != 0 {
+		fmt.Fprintf(stderr, "sw-block volume %s: needs root (systemctl and /etc/sw-block): run with sudo\n", args[0])
+		return ops.VolumeStatusExitInvalid
+	}
+	env := verbEnv{EtcDir: "/etc/sw-block/volumes", HTTP: &http.Client{Timeout: 10 * time.Second}, Now: time.Now, Poll: time.Second,
+		Systemctl: func(ctx context.Context, a ...string) (string, error) {
+			out, err := exec.CommandContext(ctx, "systemctl", a...).CombinedOutput()
+			return strings.TrimSpace(string(out)), err
+		}}
+	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer cancel()
+	if args[0] == "start" {
+		spec, opts, err := parseVolumeStart(args[1:], stderr)
+		if err != nil {
+			return ops.VolumeStatusExitInvalid
+		}
+		return volumeStart(ctx, env, spec, opts, stdout, stderr)
+	}
+	opts, err := parseVolumeStop(args[1:], stderr)
+	if err != nil {
+		return ops.VolumeStatusExitInvalid
+	}
+	return volumeStop(ctx, env, opts, stdout, stderr)
+}
+
+type startOpts struct {
+	Replace bool
+	Wait    time.Duration
+}
+
+func parseVolumeStart(args []string, stderr io.Writer) (volumeSpec, startOpts, error) {
+	fs := flag.NewFlagSet("sw-block volume start", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	var v volumeSpec
+	var o startOpts
+	var size string
+	fs.StringVar(&v.Master, "master", "127.0.0.1:9180", "blockmaster address")
+	fs.StringVar(&v.ServerID, "server-id", "", "this host's server id in the cluster spec (required)")
+	fs.StringVar(&v.ReplicaID, "replica-id", "", "the volume's replica id on this host (required)")
+	fs.StringVar(&v.DataAddr, "data-addr", "", "replication data address (required)")
+	fs.StringVar(&v.CtrlAddr, "ctrl-addr", "", "replication control address (required)")
+	fs.StringVar(&v.StatusAddr, "status-addr", "", "status address, loopback (required)")
+	fs.StringVar(&v.DurableRoot, "durable-root", "", "local data directory (default /var/lib/sw-block-volume/<volume>, the unit's state directory)")
+	fs.StringVar(&size, "size", "", "volume size, the cluster spec's (required): 256MiB, 1GiB, ...")
+	fs.StringVar(&v.NVMeListen, "nvme-listen", "", "NVMe/TCP listen address (required)")
+	fs.StringVar(&v.NQN, "nqn", "", "NVMe subsystem NQN (default nqn.2026-05.io.seaweedfs:<volume>)")
+	fs.StringVar(&v.ISCSIListen, "iscsi-listen", "", "iSCSI listen address (optional)")
+	fs.StringVar(&v.IQN, "iqn", "", "iSCSI target IQN (with --iscsi-listen)")
+	fs.StringVar(&v.ChunkFiler, "chunk-filer", "", "SeaweedFS filer gRPC address: walstore-chunk (snapshots, restore); without it walstore")
+	fs.StringVar(&v.ChunkPath, "chunk-path", "/swblock/chunks", "chunk store path on the filer")
+	fs.BoolVar(&o.Replace, "replace", false, "replace a different settings file (the unit must be stopped)")
+	fs.DurationVar(&o.Wait, "wait", 2*time.Minute, "how long to wait until the volume serves")
+	if err := fs.Parse(volumeArgsFirst(args)); err != nil {
+		return v, o, err
+	}
+	if fs.NArg() != 1 {
+		fmt.Fprintln(stderr, volumeHelp())
+		return v, o, errors.New("one volume")
+	}
+	v.VolumeID = fs.Arg(0)
+	bad := func(msg string) (volumeSpec, startOpts, error) {
+		fmt.Fprintf(stderr, "sw-block volume start: %s\n", msg)
+		return v, o, errors.New(msg)
+	}
+	if !volumeNameRE.MatchString(v.VolumeID) {
+		return bad(fmt.Sprintf("volume name %q: letters, digits, '.', '_', '-' (a systemd instance name)", v.VolumeID))
+	}
+	for _, r := range []struct{ name, val string }{{"--server-id", v.ServerID}, {"--replica-id", v.ReplicaID}, {"--data-addr", v.DataAddr},
+		{"--ctrl-addr", v.CtrlAddr}, {"--status-addr", v.StatusAddr}, {"--size", size}, {"--nvme-listen", v.NVMeListen}} {
+		if r.val == "" {
+			return bad(r.name + " is required")
+		}
+	}
+	if (v.ISCSIListen == "") != (v.IQN == "") {
+		return bad("--iscsi-listen and --iqn go together")
+	}
+	b, err := parseSize(size)
+	if err != nil || b%4096 != 0 {
+		return bad(fmt.Sprintf("--size %q: a positive multiple of 4KiB", size))
+	}
+	v.Blocks = b / 4096
+	if v.DurableRoot == "" {
+		v.DurableRoot = "/var/lib/sw-block-volume/" + v.VolumeID
+	}
+	if v.NQN == "" {
+		v.NQN = "nqn.2026-05.io.seaweedfs:" + v.VolumeID
+	}
+	if v.ChunkFiler != "" {
+		v.Chunk, v.BlockSize = true, 4096
+	}
+	return v, o, nil
+}
+
+// volumeArgsFirst lets the volume name come before the flags too.
+func volumeArgsFirst(args []string) []string {
+	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
+		return append(append([]string{}, args[1:]...), args[0])
+	}
+	return args
+}
+
+// volumeStart runs start's steps. An identical re-run is safe: each step is
+// done again or found done.
+func volumeStart(ctx context.Context, env verbEnv, v volumeSpec, o startOpts, stdout, stderr io.Writer) int {
+	fail := func(step, msg, next string) int {
+		fmt.Fprintf(stderr, "sw-block volume start: %s: %s\n", step, msg)
+		if next != "" {
+			fmt.Fprintf(stderr, "sw-block volume start: %s\n", next)
+		}
+		return 1
+	}
+	unit := volumeUnit(v.VolumeID)
+	if v.Chunk {
+		if err := env.step(stdout, "resolve", "resolve "+v.VolumeID+"'s layout id at "+v.Master); err != nil {
+			return fail("resolve", err.Error(), "run the same command again")
+		}
+		id, err := resolveVolumeID(ctx, v.Master, v.VolumeID)
+		if err != nil {
+			return fail("resolve", err.Error(), "is "+v.VolumeID+" in blockmaster's cluster spec, and blockmaster running? (volume start starts an existing volume)")
+		}
+		v.LayoutID = id.String()
+	}
+	path := filepath.Join(env.EtcDir, v.VolumeID+".env")
+	if err := env.step(stdout, "settings", "write "+path); err != nil {
+		return fail("settings", err.Error(), "run the same command again")
+	}
+	body := renderEnv("# sw-block volume start "+v.VolumeID+": settings of "+unit+"\n", v.env())
+	old, err := os.ReadFile(path)
+	switch {
+	case err == nil && string(old) == body:
+		fmt.Fprintln(stdout, "  unchanged")
+	case err == nil && !o.Replace:
+		return fail("settings", path+" exists with other settings", "pass --replace to replace it (stop the volume first), or start another volume")
+	case err != nil && !errors.Is(err, os.ErrNotExist):
+		return fail("settings", err.Error(), "")
+	default:
+		if err == nil {
+			if st, _ := env.Systemctl(ctx, "is-active", unit); st == "active" {
+				return fail("settings", unit+" is running", "stop it first: sudo sw-block volume stop "+v.VolumeID)
+			}
+		}
+		if err := writeFileAtomic(path, []byte(body), 0o640); err != nil {
+			return fail("settings", err.Error(), "")
+		}
+	}
+	if err := env.step(stdout, "unit", "systemctl enable --now "+unit); err != nil {
+		return fail("unit", err.Error(), "run the same command again")
+	}
+	if out, err := env.Systemctl(ctx, "enable", "--now", unit); err != nil {
+		return fail("unit", fmt.Sprintf("%v: %s", err, out), "see: journalctl -u "+unit)
+	}
+	if err := env.step(stdout, "serve", fmt.Sprintf("wait until %s serves (up to %s)", v.VolumeID, o.Wait)); err != nil {
+		return fail("serve", err.Error(), "run the same command again")
+	}
+	deadline := time.Now().Add(o.Wait) // real time: env.Now dates only what the commands print
+	for {
+		if healthy(ctx, env, v.StatusAddr, v.VolumeID) {
+			break
+		}
+		if st, _ := env.Systemctl(ctx, "is-active", unit); st == "failed" || st == "inactive" {
+			return fail("serve", unit+" is "+st, "see: journalctl -u "+unit)
+		}
+		if ctx.Err() != nil || !time.Now().Before(deadline) {
+			return fail("serve", fmt.Sprintf("not serving after %s", o.Wait), "the unit keeps running; see: journalctl -u "+unit+", and run the same command again to wait")
+		}
+		select {
+		case <-ctx.Done():
+		case <-time.After(env.Poll):
+		}
+	}
+	fmt.Fprintf(stdout, "\nsw-block volume start: %s serves (%s).\n", v.VolumeID, unit)
+	fmt.Fprintf(stdout, "Connect:\n  sudo nvme connect -t tcp -a %s -s %s -n %s --ctrl-loss-tmo=180 --reconnect-delay=2\n",
+		shQuote(hostOf(v.NVMeListen)), shQuote(portOf(v.NVMeListen)), shQuote(v.NQN))
+	if v.ISCSIListen != "" {
+		fmt.Fprintf(stdout, "  sudo iscsiadm -m discovery -t sendtargets -p %s\n", shQuote(v.ISCSIListen))
+	}
+	fmt.Fprintf(stdout, "Before stopping: unmount it, then sudo nvme disconnect -n %s; then sudo sw-block volume stop %s\n", shQuote(v.NQN), v.VolumeID)
+	return 0
+}
+
+func hostOf(addr string) string {
+	if i := strings.LastIndex(addr, ":"); i >= 0 {
+		return addr[:i]
+	}
+	return addr
+}
+
+func portOf(addr string) string {
+	if i := strings.LastIndex(addr, ":"); i >= 0 {
+		return addr[i+1:]
+	}
+	return ""
+}
+
+func writeFileAtomic(path string, data []byte, mode os.FileMode) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, data, mode); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
+}
+
+func getJSON(ctx context.Context, env verbEnv, url string, into any) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return err
+	}
+	resp, err := env.HTTP.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		return fmt.Errorf("%s: http %d: %s", url, resp.StatusCode, strings.TrimSpace(string(b)))
+	}
+	return json.NewDecoder(resp.Body).Decode(into)
+}
+
+func healthy(ctx context.Context, env verbEnv, statusAddr, volume string) bool {
+	var st struct{ Healthy bool }
+	return getJSON(ctx, env, "http://"+statusAddr+"/status?volume="+volume, &st) == nil && st.Healthy
+}
+
+type stopOpts struct {
+	Volume       string
+	Force, NoCut bool
+	Timeout      time.Duration
+}
+
+func parseVolumeStop(args []string, stderr io.Writer) (stopOpts, error) {
+	fs := flag.NewFlagSet("sw-block volume stop", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	var o stopOpts
+	fs.BoolVar(&o.Force, "force", false, "stop although a guest is connected (it gets I/O errors), or although whether one is connected cannot be read")
+	fs.BoolVar(&o.NoCut, "no-cut", false, "stop without a cut (or although the cut failed): the recovery point in the object store does not move")
+	fs.DurationVar(&o.Timeout, "timeout", 2*time.Minute, "bound on the cut")
+	if err := fs.Parse(volumeArgsFirst(args)); err != nil {
+		return o, err
+	}
+	if fs.NArg() != 1 || !volumeNameRE.MatchString(fs.Arg(0)) {
+		fmt.Fprintln(stderr, volumeHelp())
+		return o, errors.New("one volume")
+	}
+	o.Volume = fs.Arg(0)
+	return o, nil
+}
+
+// readEnvFile reads a settings file volume start wrote.
+func readEnvFile(path string) (map[string]string, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	e := map[string]string{}
+	for _, line := range strings.Split(string(b), "\n") {
+		k, val, ok := strings.Cut(strings.TrimSpace(line), "=")
+		if !ok || strings.HasPrefix(k, "#") {
+			continue
+		}
+		if uq, err := strconv.Unquote(val); err == nil {
+			val = uq
+		}
+		e[k] = val
+	}
+	return e, nil
+}
+
+// volumeStop runs stop's steps: guests, cut, unit. Every refusal stops
+// before the unit is touched.
+func volumeStop(ctx context.Context, env verbEnv, o stopOpts, stdout, stderr io.Writer) int {
+	refuse := func(step, msg string) int {
+		fmt.Fprintf(stderr, "sw-block volume stop: %s: %s\n", step, msg)
+		return ops.VolumeStatusExitInvalid
+	}
+	unit := volumeUnit(o.Volume)
+	e, err := readEnvFile(filepath.Join(env.EtcDir, o.Volume+".env"))
+	if err != nil {
+		return refuse("settings", fmt.Sprintf("%v (was %s started with sudo sw-block volume start?)", err, o.Volume))
+	}
+	status := e["SWB_STATUS_ADDR"]
+	if st, _ := env.Systemctl(ctx, "is-active", unit); st != "active" {
+		fmt.Fprintf(stdout, "sw-block volume stop: %s is not running (%s): nothing to cut or stop\n", unit, st)
+		return 0
+	}
+	if err := env.step(stdout, "guests", "read the guests connected to "+o.Volume); err != nil {
+		return refuse("guests", err.Error())
+	}
+	var g struct {
+		Frontends map[string]int `json:"frontends"`
+		Connected int            `json:"connected"`
+	}
+	gerr := getJSON(ctx, env, "http://"+status+"/status/guests?volume="+o.Volume, &g)
+	switch {
+	case gerr != nil && !o.Force:
+		return refuse("guests", fmt.Sprintf("cannot read whether a guest is connected: %v; pass --force to stop anyway", gerr))
+	case gerr == nil && g.Connected > 0 && !o.Force:
+		return refuse("guests", fmt.Sprintf("%d guest connection(s) %v: disconnect them first (unmount, then sudo nvme disconnect, or iscsiadm logout); "+
+			"stopping now gives a connected guest I/O errors. A host that vanished (killed, partitioned) still counts until its TCP connection closes: "+
+			"if you know no guest uses %s, --force stops it. This protects the guest; it does not make the stop complete.", g.Connected, g.Frontends, o.Volume))
+	case gerr == nil && g.Connected > 0:
+		fmt.Fprintf(stdout, "  %d guest connection(s) %v; stopping anyway (--force): they get I/O errors\n", g.Connected, g.Frontends)
+	case gerr != nil:
+		fmt.Fprintf(stdout, "  guests unknown (%v); stopping anyway (--force)\n", gerr)
+	default:
+		fmt.Fprintln(stdout, "  none connected (as counted: NVMe/TCP and iSCSI)")
+	}
+	chunk := e["SWB_DURABLE_IMPL"] == "walstore-chunk"
+	final := ""
+	switch {
+	case !chunk:
+		final = "walstore: no object store; all data is on this host only"
+	case o.NoCut:
+		fmt.Fprintln(stdout, "+ no cut (--no-cut)")
+		final = "no cut taken (--no-cut): " + recoveryPointAge(ctx, env, status, o.Volume) + "; writes after it are on this host only"
+	default:
+		if err := env.step(stdout, "cut", "cut "+o.Volume+" (publish to the object store)"); err != nil {
+			return refuse("cut", err.Error())
+		}
+		if err := volumeCut(ctx, env, status, o.Volume, o.Timeout); err != nil {
+			return refuse("cut", fmt.Sprintf("%v. Nothing was stopped; the local data is safe on this host. %s. "+
+				"Run the same command again, or pass --no-cut to stop without moving the recovery point.", err, recoveryPointAge(ctx, env, status, o.Volume)))
+		}
+		final = fmt.Sprintf(stopRecoveryPoint, env.Now().UTC().Format(time.RFC3339))
+	}
+	if err := env.step(stdout, "unit", "systemctl stop "+unit); err != nil {
+		return refuse("unit", err.Error())
+	}
+	if out, err := env.Systemctl(ctx, "stop", unit); err != nil {
+		fmt.Fprintf(stderr, "sw-block volume stop: unit: %v: %s (see: journalctl -u %s; run the same command again)\n", err, out, unit)
+		return 1
+	}
+	fmt.Fprintf(stdout, "sw-block volume stop: %s stopped; sudo sw-block volume start %s (the same flags) starts it again\n", unit, o.Volume)
+	fmt.Fprintln(stdout, final)
+	return 0
+}
+
+// volumeCut is POST /chunk/cut, one request bounded by timeout; a failure,
+// a refusal or an unknown outcome is an error.
+func volumeCut(ctx context.Context, env verbEnv, status, volume string, timeout time.Duration) error {
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	body, _ := json.Marshal(map[string]any{"volumeID": volume, "timeoutMs": timeout.Milliseconds()})
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://"+status+"/chunk/cut", bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	client := *env.HTTP
+	client.Timeout = timeout + 5*time.Second
+	resp, err := client.Do(req)
+	if err != nil {
+		return fmt.Errorf("the cut's outcome is unknown: %v", err)
+	}
+	defer resp.Body.Close()
+	b, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+	if resp.StatusCode != http.StatusOK {
+		var eb struct{ Code, Message string }
+		_ = json.Unmarshal(b, &eb)
+		return fmt.Errorf("the cut failed: http %d %s %s", resp.StatusCode, eb.Code, eb.Message)
+	}
+	return nil
+}
+
+// recoveryPointAge says how old the object store's recovery point is, from
+// the holder's last successful cut (in memory: unknown after a restart).
+func recoveryPointAge(ctx context.Context, env verbEnv, status, volume string) string {
+	var d struct {
+		Volumes []struct {
+			Chunk *struct{ Stats struct{ LastCutNs int64 } }
+		}
+	}
+	if err := getJSON(ctx, env, "http://"+status+"/status/durable?volume="+volume, &d); err != nil || len(d.Volumes) == 0 || d.Volumes[0].Chunk == nil {
+		return "the remote recovery point did not move (its age could not be read)"
+	}
+	ns := d.Volumes[0].Chunk.Stats.LastCutNs
+	if ns == 0 {
+		return "the remote recovery point did not move (age unknown (since restart))"
+	}
+	at := time.Unix(0, ns).UTC()
+	return fmt.Sprintf("the remote recovery point did not move: the last cut was at %s, %s ago", at.Format(time.RFC3339), env.Now().Sub(at).Round(time.Second))
+}
