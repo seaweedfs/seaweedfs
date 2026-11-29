@@ -533,6 +533,12 @@ message CreateVolumeResponse {
     uint32 block_size = 11;
     uint64 chunk_bytes = 12;
     bool store_ready = 13; // false: created, store not ready; retry CreateVolume
+    // A restore target's recorded restore tuple (empty for a plain volume):
+    // read-only facts of the durable record, so a caller can tell which
+    // restore request a target belongs to before acting on it.
+    string source_volume = 14;
+    string source_snapshot = 15;
+    string create_request_id = 16;
 }
 
 message GetLifecycleVolumeRequest {

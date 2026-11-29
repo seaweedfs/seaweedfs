@@ -1,4 +1,8 @@
 # Exact repository-relative path<TAB>Module.Action; repeat a path for alternatives.
+cmd/sw-block/volume_backup.go	RestoreCommand.Abort
+cmd/sw-block/volume_backup.go	RestoreCommand.AbortVerify
+cmd/sw-block/volume_backup.go	RestoreCommand.Run
+cmd/sw-block/volume_backup.go	RestoreCommand.Start
 core/authority/workspace.go	HolderInterface.ForcedMove
 core/authority/workspace.go	HolderInterface.PlannedMove
 core/authority/workspace.go	MoveAdmission.Ack

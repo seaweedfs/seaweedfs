@@ -266,6 +266,9 @@ func lifecycleVolumeResponse(rec lifecycle.VolumeRecord) (*control.CreateVolumeR
 		PvcNamespace:      rec.Spec.PVCNamespace,
 		PvcUid:            rec.Spec.PVCUID,
 		PvName:            rec.Spec.PVName,
+		SourceVolume:      rec.Spec.SourceVolume,
+		SourceSnapshot:    rec.Spec.SourceSnapshot,
+		CreateRequestId:   rec.Spec.CreateRequestID,
 	}, nil
 }
 

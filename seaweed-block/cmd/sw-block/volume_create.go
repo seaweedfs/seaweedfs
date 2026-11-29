@@ -80,16 +80,8 @@ func runOpsVolumeCreate(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "sw-block ops volume create: created, store not ready; no binding or placement attempted; retry the identical name, geometry and placement")
 		return 75
 	}
-	ws := control.NewWorkspaceServiceClient(conn)
-	b, err := ws.RegisterWorkspaceBinding(ctx, binding)
-	if err != nil {
-		return fail("binding", err)
-	}
-	if b.GetVolumeId() != binding.VolumeId || b.GetServerId() != binding.ServerId || b.GetDataAddr() != binding.DataAddr || b.GetCtrlAddr() != binding.CtrlAddr || b.GetRetired() {
-		return fail("binding reply", status.Error(codes.FailedPrecondition, "binding does not match; no placement attempted"))
-	}
-	if _, err := ws.PlaceWorkspace(ctx, &control.WorkspacePlacement{VolumeId: q.VolumeId, ServerId: *server, ReplicaId: *replica}); err != nil {
-		return fail("placement", err)
+	if step, err := bindAndPlace(ctx, control.NewWorkspaceServiceClient(conn), binding, *replica); err != nil {
+		return fail(step, err)
 	}
 	if err := json.NewEncoder(stdout).Encode(struct {
 		Status    string `json:"status"`
@@ -102,4 +94,22 @@ func runOpsVolumeCreate(args []string, stdout, stderr io.Writer) int {
 		return 75
 	}
 	return 0
+}
+
+// bindAndPlace records a created volume's workspace binding and its
+// placement on the binding's server, the two workspace calls ops volume
+// create and volume restore both run. A binding answer that differs from
+// the request stops before the placement. step names the failed call.
+func bindAndPlace(ctx context.Context, ws control.WorkspaceServiceClient, binding *control.WorkspaceBinding, replica string) (step string, err error) {
+	b, err := ws.RegisterWorkspaceBinding(ctx, binding)
+	if err != nil {
+		return "binding", err
+	}
+	if b.GetVolumeId() != binding.VolumeId || b.GetServerId() != binding.ServerId || b.GetDataAddr() != binding.DataAddr || b.GetCtrlAddr() != binding.CtrlAddr || b.GetRetired() {
+		return "binding reply", status.Error(codes.FailedPrecondition, "binding does not match; no placement attempted")
+	}
+	if _, err := ws.PlaceWorkspace(ctx, &control.WorkspacePlacement{VolumeId: binding.VolumeId, ServerId: binding.ServerId, ReplicaId: replica}); err != nil {
+		return "placement", err
+	}
+	return "", nil
 }

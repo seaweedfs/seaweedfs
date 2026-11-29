@@ -40,6 +40,10 @@ func TestLayoutIdentityWriterAndReaders(t *testing.T) {
 		"cmd/sw-block/volume_spec.go env":  true,
 		// TestVolumeStartStartsTheUnitAndWaitsUntilItServes writes the resolved id; TestVolumeStartRefusals refuses an unresolvable one with no settings file.
 		"cmd/sw-block/volume_verbs.go volumeStart": true,
+		// TestVolumeRestoreRefusesAMalformedLayoutAnswer: a restore answer without a valid layout id is unknown, nothing placed or started.
+		"cmd/sw-block/volume_backup.go volumeRestore": true,
+		// TestVolumeRestoreAbortRefusesAnotherLocalInstallation: settings naming another layout id refuse with nothing changed.
+		"cmd/sw-block/volume_backup.go volumeRestoreAbort": true,
 	}
 	seen := map[string]bool{}
 	root := filepath.Join("..", "..")
