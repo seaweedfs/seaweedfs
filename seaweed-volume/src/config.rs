@@ -1157,48 +1157,20 @@ fn parse_security_config_with_env(path: &str, env: EnvLookup<'_>) -> SecurityCon
         if trimmed.starts_with('#') || trimmed.is_empty() {
             continue;
         }
-        if trimmed == "[jwt.signing.read]" {
-            section = Section::JwtSigningRead;
-            continue;
-        }
-        if trimmed == "[jwt.signing]" {
-            section = Section::JwtSigning;
-            continue;
-        }
-        if trimmed == "[https.client]" {
-            section = Section::HttpsClient;
-            continue;
-        }
-        if trimmed == "[grpc]" {
-            section = Section::Grpc;
-            continue;
-        }
-        if trimmed == "[https.volume]" {
-            section = Section::HttpsVolume;
-            continue;
-        }
-        if trimmed == "[grpc.volume]" {
-            section = Section::GrpcVolume;
-            continue;
-        }
-        if trimmed == "[tls]" {
-            section = Section::Tls;
-            continue;
-        }
-        if trimmed == "[guard]" {
-            section = Section::Guard;
-            continue;
-        }
-        if trimmed == "[access]" {
-            section = Section::Access;
-            continue;
-        }
-        if trimmed == "[fips]" {
-            section = Section::Fips;
-            continue;
-        }
-        if trimmed.starts_with('[') {
-            section = Section::None;
+        if let Some(header) = section_header(trimmed) {
+            section = match header {
+                "[jwt.signing.read]" => Section::JwtSigningRead,
+                "[jwt.signing]" => Section::JwtSigning,
+                "[https.client]" => Section::HttpsClient,
+                "[grpc]" => Section::Grpc,
+                "[https.volume]" => Section::HttpsVolume,
+                "[grpc.volume]" => Section::GrpcVolume,
+                "[tls]" => Section::Tls,
+                "[guard]" => Section::Guard,
+                "[access]" => Section::Access,
+                "[fips]" => Section::Fips,
+                _ => Section::None,
+            };
             continue;
         }
 
@@ -1305,6 +1277,20 @@ fn parse_security_config_with_env(path: &str, env: EnvLookup<'_>) -> SecurityCon
     cfg
 }
 
+/// The table header on a trimmed security.toml line, without the trailing
+/// comment TOML allows after it (`[fips] # policy` is `[fips]`), or `None`
+/// when the line is not a header. None of the sections read here has a `#`
+/// in its name.
+fn section_header(trimmed: &str) -> Option<&str> {
+    if !trimmed.starts_with('[') {
+        return None;
+    }
+    let header = trimmed
+        .split_once('#')
+        .map_or(trimmed, |(header, _)| header);
+    Some(header.trim_end())
+}
+
 /// Reads the right-hand side of `key = value` the way TOML (and so Go) does:
 /// escapes decoded, literal strings kept as written, a trailing comment
 /// dropped. Text TOML rejects keeps the plain quote trimming.
@@ -1343,8 +1329,26 @@ fn resolve_fips_setting_with_env(
             reason: e.to_string(),
         });
     }
-    let file_value = parse_security_config_with_env(&path.to_string_lossy(), env).fips_mode;
-    seaweed_common::fips::resolve(Some(&path), file_value.as_deref(), env)
+    let parsed = parse_security_config_with_env(&path.to_string_lossy(), env);
+    fips_setting_from_parsed(path, &parsed, env)
+}
+
+/// The FIPS mode `parsed`, the security.toml at `path`, sets with `env`
+/// applied. A parse that could not read the file is an error like the first
+/// read, so a file that stops being readable between the two reads cannot
+/// leave the mode off.
+fn fips_setting_from_parsed(
+    path: PathBuf,
+    parsed: &SecurityConfig,
+    env: EnvLookup<'_>,
+) -> Result<seaweed_common::fips::Setting, seaweed_common::fips::FipsModeError> {
+    if !parsed.file_read {
+        return Err(seaweed_common::fips::FipsModeError::File {
+            path,
+            reason: "could not be read".to_string(),
+        });
+    }
+    seaweed_common::fips::resolve(Some(&path), parsed.fips_mode.as_deref(), env)
 }
 
 fn resolve_security_config_path(path: &str, env: EnvLookup<'_>) -> Option<PathBuf> {
@@ -2340,6 +2344,24 @@ previous_key = "read-old"
     }
 
     #[test]
+    fn test_section_headers_with_a_trailing_comment() {
+        use seaweed_common::fips::FipsMode;
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        let text = "[fips] # deployment policy\nmode = \"on\"\n\
+                    [jwt.signing]   # comment\nkey = \"secret\"\n\
+                    [other] # not read\nkey = \"ignored\"\n";
+        std::fs::write(tmp.path(), text).unwrap();
+        let path = tmp.path().to_str().unwrap();
+        assert!(text.parse::<toml::Table>().is_ok(), "TOML, as Go reads it");
+
+        let cfg = parse_security_config_with_env(path, &fake_env(&[]));
+        assert_eq!(cfg.fips_mode.as_deref(), Some("on"));
+        assert_eq!(cfg.jwt_signing_key, b"secret");
+        let setting = resolve_fips_setting_with_env(path, &fake_env(&[])).unwrap();
+        assert_eq!(setting.mode, FipsMode::On);
+    }
+
+    #[test]
     fn test_fips_mode_refuses_a_security_file_it_cannot_read() {
         let tmp = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(tmp.path(), b"[fips]\nmode = \"on\"\n\xff\xfe\n").unwrap();
@@ -2353,6 +2375,27 @@ previous_key = "read-old"
         let missing = format!("{path}.missing");
         let setting = resolve_fips_setting_with_env(&missing, &fake_env(&[])).unwrap();
         assert_eq!(setting.mode, seaweed_common::fips::FipsMode::Off);
+    }
+
+    #[test]
+    fn test_fips_mode_refuses_a_parse_that_did_not_read_the_file() {
+        use seaweed_common::fips::FipsMode;
+        let path = PathBuf::from("/etc/seaweedfs/security.toml");
+        let unread = SecurityConfig::default();
+        let err = fips_setting_from_parsed(path.clone(), &unread, &fake_env(&[])).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("could not be read; cannot tell whether it sets fips.mode"),
+            "{err}"
+        );
+
+        let read = SecurityConfig {
+            file_read: true,
+            fips_mode: Some("on".to_string()),
+            ..SecurityConfig::default()
+        };
+        let setting = fips_setting_from_parsed(path, &read, &fake_env(&[])).unwrap();
+        assert_eq!(setting.mode, FipsMode::On);
     }
 
     #[test]

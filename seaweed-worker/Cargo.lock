@@ -6363,6 +6363,7 @@ dependencies = [
  "protoc-bin-vendored",
  "reqwest 0.12.28",
  "rustls",
+ "rustls-native-certs",
  "rustls-pemfile",
  "seaweed-common",
  "thiserror 2.0.20",

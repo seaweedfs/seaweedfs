@@ -238,9 +238,8 @@ impl HttpTransport {
     pub fn with_tls(tls: &HttpsTls) -> Result<Self> {
         install_crypto_provider();
         let builder = reqwest::Client::builder().connect_timeout(VOLUME_CONNECT_TIMEOUT);
-        let builder = if tls.insecure_skip_verify && seaweed_common::fips::process_mode().is_fips()
-        {
-            builder.use_preconfigured_tls(unverified_tls_config(
+        let builder = if seaweed_common::fips::process_mode().is_fips() {
+            builder.use_preconfigured_tls(fips_tls_config(
                 tls,
                 Arc::new(seaweed_common::tls::crypto_provider()),
             )?)
@@ -283,24 +282,31 @@ fn reqwest_tls(builder: reqwest::ClientBuilder, tls: &HttpsTls) -> Result<reqwes
     Ok(builder)
 }
 
-/// The client configuration for `https.client.insecure_skip_verify` in FIPS
-/// mode, on `provider`. reqwest's verifier for that setting advertises its own
-/// signature schemes (SHA-1, Ed448) whatever the provider allows, so this one
-/// is built here: the server certificate is not checked, but handshake
-/// signatures are, with the provider's algorithms, and only its schemes are
-/// offered. HTTP/1.1 only, as the volume servers speak it.
-fn unverified_tls_config(
-    tls: &HttpsTls,
-    provider: Arc<CryptoProvider>,
-) -> Result<rustls::ClientConfig> {
-    let verifier = Arc::new(UnverifiedServer {
-        provider: provider.clone(),
-    });
-    let builder = rustls::ClientConfig::builder_with_provider(provider)
+/// The client configuration for `tls` in FIPS mode, on `provider`. It is
+/// built here rather than by reqwest for two reasons: reqwest leaves
+/// `require_ems` at rustls's default, which is off for a provider that is not
+/// FIPS-validated, while Go requires the Extended Master Secret for TLS 1.2
+/// in FIPS mode; and reqwest's verifier for `insecure_skip_verify` advertises
+/// its own signature schemes (SHA-1, Ed448) whatever the provider allows.
+/// Server certificates are checked against `ca` (the system roots without
+/// one); with `insecure_skip_verify` they are not, but handshake signatures
+/// still are, with the provider's algorithms, and only its schemes are
+/// offered, and a malformed `ca` is still refused, as reqwest refuses it on
+/// every path. HTTP/1.1 only, as the volume servers speak it.
+fn fips_tls_config(tls: &HttpsTls, provider: Arc<CryptoProvider>) -> Result<rustls::ClientConfig> {
+    let builder = rustls::ClientConfig::builder_with_provider(provider.clone())
         .with_safe_default_protocol_versions()
-        .context("TLS versions")?
-        .dangerous()
-        .with_custom_certificate_verifier(verifier);
+        .context("TLS versions")?;
+    let builder = if tls.insecure_skip_verify {
+        if let Some(ca) = &tls.ca_pem {
+            ca_roots(ca)?;
+        }
+        builder
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(UnverifiedServer { provider }))
+    } else {
+        builder.with_root_certificates(root_certificates(tls)?)
+    };
     let mut config = match (&tls.cert_pem, &tls.key_pem) {
         (Some(cert), Some(key)) => {
             let chain = CertificateDer::pem_slice_iter(cert)
@@ -315,8 +321,45 @@ fn unverified_tls_config(
         _ => bail!("https.client needs both cert and key, or neither"),
     };
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
-    config.require_ems = config.require_ems || seaweed_common::tls::require_ems();
+    config.require_ems = true;
     Ok(config)
+}
+
+/// The roots server certificates are checked against: the certificates in
+/// `https.client.ca`, else the system's.
+fn root_certificates(tls: &HttpsTls) -> Result<rustls::RootCertStore> {
+    match &tls.ca_pem {
+        Some(ca) => ca_roots(ca),
+        None => native_roots(),
+    }
+}
+
+/// The certificates in an `https.client.ca` PEM, refused when one does not
+/// parse, as reqwest refuses them.
+fn ca_roots(ca: &[u8]) -> Result<rustls::RootCertStore> {
+    let mut roots = rustls::RootCertStore::empty();
+    for cert in CertificateDer::pem_slice_iter(ca) {
+        roots
+            .add(cert.context("https.client.ca")?)
+            .context("https.client.ca")?;
+    }
+    Ok(roots)
+}
+
+/// The system's root certificates as reqwest loads them: ones rustls cannot
+/// parse are skipped, and it is an error only when none parses and some did
+/// not.
+fn native_roots() -> Result<rustls::RootCertStore> {
+    let loaded = rustls_native_certs::load_native_certs();
+    let mut roots = rustls::RootCertStore::empty();
+    let (added, ignored) = roots.add_parsable_certificates(loaded.certs);
+    if added == 0 && ignored > 0 {
+        bail!(
+            "no valid certificate in the system root store: {:?}",
+            loaded.errors
+        );
+    }
+    Ok(roots)
 }
 
 /// Accepts any server certificate and host name, as `insecure_skip_verify`
@@ -573,31 +616,148 @@ mod tests {
         recorder.0.lock().unwrap().clone()
     }
 
-    #[test]
-    fn unverified_tls_in_fips_mode_offers_only_the_fips_schemes() {
-        let provider = Arc::new(seaweed_common::tls::provider_for(
+    /// The provider FIPS mode installs.
+    fn fips_provider() -> Arc<CryptoProvider> {
+        Arc::new(seaweed_common::tls::provider_for(
             seaweed_common::fips::FipsMode::On,
-        ));
-        let config = unverified_tls_config(&HttpsTls::default(), provider).unwrap();
-        let mut offered = offered_schemes(config);
+        ))
+    }
+
+    /// `https.client` with certificate checks off, as FIPS mode builds it.
+    fn unverified() -> HttpsTls {
+        HttpsTls {
+            insecure_skip_verify: true,
+            ..HttpsTls::default()
+        }
+    }
+
+    /// `https.client` with `ca` set to the lance test CA.
+    fn with_test_ca() -> HttpsTls {
+        HttpsTls {
+            ca_pem: Some(TEST_CA.to_vec()),
+            ..HttpsTls::default()
+        }
+    }
+
+    const TEST_CA: &[u8] = include_bytes!("../../lance/tests/tls/ca.pem");
+    const TEST_LEAF: &[u8] = include_bytes!("../../lance/tests/tls/a.pem");
+    const TEST_LEAF_KEY: &[u8] = include_bytes!("../../lance/tests/tls/a.key");
+
+    /// Runs a full handshake between `config` and a server presenting the
+    /// lance test leaf for `localhost`, in memory.
+    fn handshake(config: rustls::ClientConfig) -> std::result::Result<(), rustls::Error> {
+        let chain = CertificateDer::pem_slice_iter(TEST_LEAF)
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .unwrap();
+        let key = PrivateKeyDer::from_pem_slice(TEST_LEAF_KEY).unwrap();
+        let server_config = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(chain, key)
+        .unwrap();
+        let name = ServerName::try_from("localhost").unwrap();
+        let mut client = rustls::ClientConnection::new(Arc::new(config), name).unwrap();
+        let mut server = rustls::ServerConnection::new(Arc::new(server_config)).unwrap();
+        while client.is_handshaking() || server.is_handshaking() {
+            let mut flight = Vec::new();
+            client.write_tls(&mut flight).unwrap();
+            if !flight.is_empty() {
+                server.read_tls(&mut flight.as_slice()).unwrap();
+                server.process_new_packets()?;
+            }
+            let mut flight = Vec::new();
+            server.write_tls(&mut flight).unwrap();
+            if !flight.is_empty() {
+                client.read_tls(&mut flight.as_slice()).unwrap();
+                client.process_new_packets()?;
+            }
+        }
+        Ok(())
+    }
+
+    /// `offered` and the FIPS signature schemes, each sorted.
+    fn sorted_against_fips(
+        mut offered: Vec<SignatureScheme>,
+    ) -> (Vec<SignatureScheme>, Vec<SignatureScheme>) {
         let mut want = seaweed_common::tls::FIPS_SIGNATURE_SCHEMES.to_vec();
         offered.sort_by_key(|s| u16::from(*s));
         want.sort_by_key(|s| u16::from(*s));
+        (offered, want)
+    }
+
+    #[test]
+    fn unverified_tls_in_fips_mode_offers_only_the_fips_schemes() {
+        let config = fips_tls_config(&unverified(), fips_provider()).unwrap();
+        assert!(config.require_ems);
+        let (offered, want) = sorted_against_fips(offered_schemes(config));
         assert_eq!(offered, want);
         assert!(!offered.contains(&SignatureScheme::ED448));
         assert!(!offered.contains(&SignatureScheme::RSA_PKCS1_SHA1));
     }
 
     #[test]
-    fn unverified_tls_needs_both_halves_of_the_identity() {
-        let provider = Arc::new(seaweed_common::tls::provider_for(
-            seaweed_common::fips::FipsMode::On,
-        ));
-        let half = HttpsTls {
-            cert_pem: Some(b"x".to_vec()),
+    fn verified_tls_in_fips_mode_requires_ems_and_checks_the_server() {
+        let config = fips_tls_config(&with_test_ca(), fips_provider()).unwrap();
+        assert!(config.require_ems);
+        let (offered, want) = sorted_against_fips(offered_schemes(config.clone()));
+        assert_eq!(offered, want);
+        handshake(config).unwrap();
+
+        let wrong_ca = HttpsTls {
+            ca_pem: Some(TEST_LEAF.to_vec()),
             ..HttpsTls::default()
         };
-        assert!(unverified_tls_config(&half, provider).is_err());
+        let config = fips_tls_config(&wrong_ca, fips_provider()).unwrap();
+        let err = handshake(config).unwrap_err();
+        assert!(
+            matches!(err, rustls::Error::InvalidCertificate(_)),
+            "{err:?}"
+        );
+    }
+
+    /// A PEM certificate block whose DER is not a certificate.
+    const MALFORMED_CA: &[u8] = b"-----BEGIN CERTIFICATE-----
+AAAA
+-----END CERTIFICATE-----
+";
+
+    #[test]
+    fn a_malformed_ca_is_refused_with_and_without_certificate_checks() {
+        for insecure_skip_verify in [false, true] {
+            let tls = HttpsTls {
+                ca_pem: Some(MALFORMED_CA.to_vec()),
+                insecure_skip_verify,
+                ..HttpsTls::default()
+            };
+            let err = fips_tls_config(&tls, fips_provider()).unwrap_err();
+            assert!(format!("{err:#}").contains("https.client.ca"), "{err:#}");
+            assert!(
+                HttpTransport::with_tls(&tls).is_err(),
+                "off mode, insecure_skip_verify = {insecure_skip_verify}"
+            );
+        }
+        let tls = HttpsTls {
+            ca_pem: Some(TEST_CA.to_vec()),
+            ..unverified()
+        };
+        assert!(fips_tls_config(&tls, fips_provider()).is_ok());
+    }
+
+    #[test]
+    fn fips_tls_needs_both_halves_of_the_identity() {
+        let half = HttpsTls {
+            cert_pem: Some(b"x".to_vec()),
+            ..unverified()
+        };
+        assert!(fips_tls_config(&half, fips_provider()).is_err());
+        let half = HttpsTls {
+            cert_pem: Some(b"x".to_vec()),
+            ..with_test_ca()
+        };
+        assert!(fips_tls_config(&half, fips_provider()).is_err());
     }
 
     #[test]
