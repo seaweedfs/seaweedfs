@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+"fmt"
 	"fmt"
 	"path"
 	"strings"
@@ -226,4 +227,16 @@ func TestOpsChunk_VerifyStartCheckIsBoundedByTheTimeout(t *testing.T) {
 	if code == 0 || !strings.Contains(out.String(), "remote_unavailable") || !strings.Contains(out.String(), `"retryable":true`) {
 		t.Errorf("verify: exit %d, out %q; want a retryable remote_unavailable refusal", code, out.String())
 	}
+}
+
+func TestOpsChunkVerifyRefusesUnsupportedFlagsBeforeDial(t *testing.T) {
+ old := dialChunkFiler
+ dialChunkFiler = func(string) (chunkstore.Filer, func() error, error) { return nil, nil, fmt.Errorf("unsupported option reached dial") }
+ t.Cleanup(func(){ dialChunkFiler = old })
+ for _, arg := range []string{"--snapshot=s1", "--all-snapshots", "--all-snapshots=false", "--concurrency=1", "--bytes-per-sec=0"} {
+  t.Run(arg, func(t *testing.T){
+   code,out,_ := runChunk("verify", "--volume=v1", "--chunk-filer=f:1", arg)
+   if code != 2 || chunkErrorOut(t,out).Code != codeBadRequestCLI || !strings.Contains(out,"unsupported") { t.Fatalf("exit=%d out=%s",code,out) }
+  })
+ }
 }

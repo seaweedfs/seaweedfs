@@ -152,3 +152,42 @@ func snapshotStore(fb filerBlobs) string {
 	puts, _, stored := fb.fakeBlobs.counts()
 	return fmt.Sprintf("puts=%d stored=%d %s", puts, stored, strings.Join(keys, ","))
 }
+
+type verifyChangingHead struct { filerBlobs; reads int; mode string }
+func (f *verifyChangingHead) LookupEntry(ctx context.Context, dir, name string) (*filerpb.Entry,error) {
+ e,err := f.filerBlobs.LookupEntry(ctx,dir,name)
+ if name != layout.HeadName || err != nil { return e,err }
+ f.reads++
+ e=proto.Clone(e).(*filerpb.Entry)
+ if f.reads >= 2 {
+  switch f.mode {
+  case "advance": e.Extended[layoutGen]=[]byte("2")
+  case "absent": return nil,ErrNotFound
+  case "error": return nil,fmt.Errorf("injected confirmation failure")
+  case "unknown": delete(e.Extended,layoutGen)
+  }
+ }
+ return e,nil
+}
+func TestVerifyLayoutRequiresStableHeadForMissingAndOrphans(t *testing.T) {
+ for _,mode := range []string{"stable","advance","absent","error","unknown"} {
+  t.Run(mode,func(t *testing.T){
+   fb,id:=verifyFixtureVolume(t)
+   hp:=path.Join("/blocks",layout.VolumeDir("v",id),layout.HeadName)
+   fb.fakeFiler.entries[hp].Extended=map[string][]byte{layoutKind:[]byte("head"),layoutVolume:[]byte(id.String()),layoutGen:[]byte("1")}
+   c:=layout.NameChunk(0,[]byte(strings.Repeat("a",64)))
+   delete(fb.fakeFiler.entries,path.Join("/blocks",layout.VolumeDir("v",id),c.Path()))
+   extra:=layout.NameChunk(9,[]byte("orphan"))
+   putFile(t,fb.fakeFiler,path.Join("/blocks",layout.VolumeDir("v",id),extra.Path()),[]byte("orphan"))
+   f:=&verifyChangingHead{filerBlobs:fb,mode:mode}
+   r,err:=VerifyLayout(context.Background(),f,"/blocks",layout.VolumeDir("v",id),layout.VerifyOptions{Orphans:true})
+   if err != nil { t.Fatal(err) }
+   if mode=="stable" {
+    if !r.Complete || len(r.Findings)!=2 || f.reads!=2 { t.Fatalf("stable: %+v reads=%d",r,f.reads) }
+   } else {
+    for _,finding:=range r.Findings { if finding.Class==layout.FindMissing || finding.Class==layout.FindOrphan { t.Fatalf("unstable HEAD published finding: %+v reads=%d",r,f.reads) } }
+    if r.Complete || r.OrphansChecked || r.Incomplete=="" { t.Fatalf("unstable pass looks complete: %+v",r) }
+   }
+  })
+ }
+}
