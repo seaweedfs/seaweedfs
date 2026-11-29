@@ -29,7 +29,7 @@ type maintenanceDiagnosticFiler struct {
 func (f *maintenanceDiagnosticFiler) LookupEntry(ctx context.Context, dir, name string) (*filerpb.Entry, error) {
 	if name == layout.HeadName && f.fail.Swap(false) {
 		if f.absent {
-			return nil, nil
+			return nil, chunkstore.ErrNotFound
 		}
 		return nil, errors.New("diagnostic read unavailable")
 	}
@@ -250,6 +250,9 @@ func TestMaintenanceStatusRealPassAndTimeout(t *testing.T) {
 				expectedGen = 0
 				if last["error"] != "" || !strings.Contains(last["headGenError"].(string), "HEAD generation not read") {
 					t.Fatalf("missing diagnostic: %v", last)
+				}
+				if kind == "head-absent" && last["headGenError"] != "HEAD generation not read: HEAD absent" {
+					t.Fatalf("missing absent-HEAD diagnostic: %v", last)
 				}
 			} else if last["error"] != "" || last["headGenError"] != "" {
 				t.Fatalf("unexpected error: %v", last)
