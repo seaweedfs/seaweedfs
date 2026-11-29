@@ -12,6 +12,7 @@ import (
 	"github.com/seaweedfs/seaweed-block/core/auth"
 	"github.com/seaweedfs/seaweed-block/core/authority"
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/layout"
+	"github.com/seaweedfs/seaweed-block/core/rpc/lifecycleclient"
 	"github.com/seaweedfs/seaweed-block/core/lifecycle"
 	"github.com/seaweedfs/seaweed-block/core/ops"
 	control "github.com/seaweedfs/seaweed-block/core/rpc/control"
@@ -167,7 +168,11 @@ func (s *services) CreateVolume(ctx context.Context, req *control.CreateVolumeRe
 		if errors.Is(err, layout.ErrNoSnapshot) {
 			return nil, status.Errorf(codes.NotFound, "restore snapshot: %v", err)
 		}
-		if errors.Is(err, layout.ErrForeignSource) || errors.Is(err, layout.ErrVolumeDeleting) || errors.Is(err, layout.ErrExists) {
+		if errors.Is(err, layout.ErrForeignSource) {
+			// Typed, so a client decides by the reason, not the message text.
+			return nil, lifecycleclient.WithReason(status.Newf(codes.FailedPrecondition, "restore target: %v", err), lifecycleclient.ReasonRestoreSourceNotOwn).Err()
+		}
+		if errors.Is(err, layout.ErrVolumeDeleting) || errors.Is(err, layout.ErrExists) {
 			return nil, status.Errorf(codes.FailedPrecondition, "restore target: %v", err)
 		}
 		if errors.Is(err, errLayoutStoreNotReady) {

@@ -187,7 +187,7 @@ func TestOpsChunk_CatalogCommands(t *testing.T) {
 	if code, out, _ := runChunk("snapshots", "--chunk-filer", "f:1", "--volume", "src"); code != 2 || !strings.Contains(out, "--master is required") {
 		t.Fatalf("snapshots without --master: %d %q", code, out)
 	}
-	if code, out, _ := runChunk(cliArgs("snapshots", []string{"--volume", "unknown-to-the-master"})...); code != 2 || !strings.Contains(out, "resolve --volume") {
+	if code, out, _ := runChunk(cliArgs("snapshots", []string{"--volume", "unknown-to-the-master"})...); code != chunkExitFailed || chunkErrorOut(t, out).Code != "volume_not_found" || !strings.Contains(out, "resolve --volume") {
 		t.Fatalf("snapshots of a volume the master does not know: %d %q", code, out)
 	}
 }

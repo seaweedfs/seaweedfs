@@ -1,0 +1,43 @@
+package lifecycleclient
+
+import (
+	"errors"
+
+	"google.golang.org/genproto/googleapis/rpc/errdetails"
+	"google.golang.org/grpc/status"
+)
+
+// Typed refusal reasons the master attaches to a gRPC status (an ErrorInfo
+// detail in ErrorDomain), so a client decides by the reason, never by the
+// message text.
+const (
+	ErrorDomain = "seaweed-block"
+	// ReasonRestoreSourceNotOwn: a restore was refused because the snapshot
+	// names chunks of a volume other than its source (a restore target's
+	// snapshot cannot be restored again).
+	ReasonRestoreSourceNotOwn = "RESTORE_SOURCE_NOT_OWN"
+)
+
+// WithReason returns st with an ErrorInfo detail carrying reason in
+// ErrorDomain; st unchanged if the detail cannot be attached.
+func WithReason(st *status.Status, reason string) *status.Status {
+	if d, err := st.WithDetails(&errdetails.ErrorInfo{Reason: reason, Domain: ErrorDomain}); err == nil {
+		return d
+	}
+	return st
+}
+
+// Reason is the typed refusal reason in err's gRPC status (an ErrorInfo in
+// ErrorDomain), or "" when it carries none. err may be wrapped.
+func Reason(err error) string {
+	var se interface{ GRPCStatus() *status.Status }
+	if !errors.As(err, &se) {
+		return ""
+	}
+	for _, d := range se.GRPCStatus().Details() {
+		if info, ok := d.(*errdetails.ErrorInfo); ok && info.GetDomain() == ErrorDomain {
+			return info.GetReason()
+		}
+	}
+	return ""
+}
