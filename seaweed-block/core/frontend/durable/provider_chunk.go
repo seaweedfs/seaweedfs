@@ -256,6 +256,12 @@ func (p *DurableProvider) chunkAuthorityWait(volumeID string, h *volHandle, gen 
 			}
 			continue
 		}
+		// A first grant wins on the bound's tick. Later attempts must not
+		// start after expiry during the retry backoff or the next poll.
+		if attempts > 0 && gaveUp() {
+			expired, ended = true, "assignment allowance ended before attach retry"
+			return
+		}
 		if attempts++; attempts == 1 {
 			log.Printf("durable: chunk layer for volume=%s: master authority after %s (replica=%q epoch=%d endpoint=%d); first attach attempt",
 				volumeID, time.Since(start), proj.ReplicaID, proj.Epoch, proj.EndpointVersion)
