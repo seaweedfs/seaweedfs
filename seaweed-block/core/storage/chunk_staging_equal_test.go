@@ -26,9 +26,13 @@ func TestRefusedFullCutStagesOnlyTheUnmarkedChunk(t *testing.T) {
 	for idx := range l.filledClean {
 		marked[idx] = true
 	}
+	requeued := len(l.dirty)
 	l.stMu.Unlock()
 	if len(marked) != ctNumBlocks/ctChunkBlocks-1 {
 		t.Fatalf("kept %d equal marks, want %d", len(marked), ctNumBlocks/ctChunkBlocks-1)
+	}
+	if requeued != 1 {
+		t.Fatalf("refused cut requeued %d chunks, want only the unmarked chunk", requeued)
 	}
 	// The next pass can expose less than one chunk at its barrier. Staging
 	// therefore has to process every actual candidate, making its count exact.

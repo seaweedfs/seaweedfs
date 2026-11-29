@@ -486,8 +486,8 @@ func (l *chunkLayerImpl) captureCandidates() map[uint64]bool {
 			}
 		}
 		filled := map[uint64]bool{}
-		for idx, m := range l.filledClean {
-			if l.chunkVersion(idx) == m.version && l.head.Chunks[idx] == m.ref {
+		for idx := range l.filledClean {
+			if l.knownEqualToHeadLocked(idx) {
 				filled[idx] = true
 			}
 		}
@@ -511,6 +511,14 @@ func (l *chunkLayerImpl) captureCandidates() map[uint64]bool {
 type filledMark struct {
 	version uint64
 	ref     chunkRef
+}
+
+// knownEqualToHeadLocked holds only while both the local mutation version
+// and HEAD's reference match the proof. Own batches still upload equal bytes.
+// Caller holds stMu.
+func (l *chunkLayerImpl) knownEqualToHeadLocked(idx uint64) bool {
+	m, ok := l.filledClean[idx]
+	return ok && !l.own[idx] && l.chunkVersion(idx) == m.version && l.head.Chunks[idx] == m.ref
 }
 
 // chunkVersion is chunk idx's mutation count.
@@ -993,7 +1001,7 @@ func (l *chunkLayerImpl) captureLocked(ctx context.Context, detach bool) (res ch
 	// its version, and a newer HEAD changes its ref. A chunk an own batch
 	// re-uploads under this layer's key stays: equal bytes are its point.
 	for idx := range candidates {
-		if m, ok := l.filledClean[idx]; ok && !l.own[idx] && l.chunkVersion(idx) == m.version && l.head.Chunks[idx] == m.ref {
+		if l.knownEqualToHeadLocked(idx) {
 			delete(candidates, idx)
 		}
 	}
@@ -1735,6 +1743,9 @@ func (l *chunkLayerImpl) stage(ctx context.Context, st *chunkCutStats, spillCap 
 		l.stMu.Lock()
 		need := map[uint64]bool{}
 		consider := func(idx uint64) {
+			if l.knownEqualToHeadLocked(idx) {
+				return
+			}
 			if sc, ok := staged[idx]; ok && sc.ver == l.chunkVersion(idx) && sc.headGen == l.head.Gen {
 				return // still current
 			}
@@ -1813,7 +1824,9 @@ func (l *chunkLayerImpl) requeueCut(all bool) {
 	l.stMu.Lock()
 	defer l.stMu.Unlock()
 	for idx := range l.inflight {
-		l.dirty[idx] = true
+		if !l.knownEqualToHeadLocked(idx) {
+			l.dirty[idx] = true
+		}
 	}
 	l.inflight = map[uint64]bool{}
 	if all {
