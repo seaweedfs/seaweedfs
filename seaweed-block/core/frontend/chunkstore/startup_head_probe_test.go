@@ -35,6 +35,9 @@ func (f *conditionalProbeServer) UpdateEntry(ctx context.Context, r *filerpb.Upd
 	f.updates++
 	mode := f.mode
 	f.mu.Unlock()
+	if mode == "not-found" {
+		return nil, status.Error(codes.NotFound, "update target absent")
+	}
 	if mode == "transport-error" {
 		return nil, status.Error(codes.Unavailable, "lost answer")
 	}
@@ -74,7 +77,7 @@ func (f *conditionalProbeServer) DeleteEntry(ctx context.Context, r *filerpb.Del
 	return &filerpb.DeleteEntryResponse{}, nil
 }
 func TestCatalogStartupRequiresWrongGenerationHeadRefusal(t *testing.T) {
-	for _, mode := range []string{"ignores-conditions", "mutates-then-refuses", "transport-error", "conditional-filer", "cleanup-head-error", "cleanup-dir-error"} {
+	for _, mode := range []string{"ignores-conditions", "mutates-then-refuses", "transport-error", "not-found", "conditional-filer", "cleanup-head-error", "cleanup-dir-error"} {
 		t.Run(mode, func(t *testing.T) {
 			var logs bytes.Buffer
 			previous := log.Writer()
