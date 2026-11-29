@@ -69,7 +69,11 @@ func (f *Filer) StreamListDirectoryEntries(ctx context.Context, p util.FullPath,
 	missedCount, lastFileName, err = f.doListPatternMatchedEntries(ctx, p, startFileName, inclusive, limit, prefix, restNamePattern, namePatternExclude, eachEntryFunc)
 
 	for missedCount > 0 && err == nil {
-		missedCount, lastFileName, err = f.doListPatternMatchedEntries(ctx, p, lastFileName, false, missedCount, prefix, restNamePattern, namePatternExclude, eachEntryFunc)
+		var refillLastFileName string
+		missedCount, refillLastFileName, err = f.doListPatternMatchedEntries(ctx, p, lastFileName, false, missedCount, prefix, restNamePattern, namePatternExclude, eachEntryFunc)
+		if refillLastFileName != "" {
+			lastFileName = refillLastFileName
+		}
 	}
 
 	return
@@ -131,7 +135,11 @@ func (f *Filer) doListValidEntries(ctx context.Context, p util.FullPath, startFi
 	var expiredCount int64
 	expiredCount, lastFileName, err = f.doListDirectoryEntries(ctx, p, startFileName, inclusive, limit, prefix, eachEntryFunc)
 	for expiredCount > 0 && err == nil {
-		expiredCount, lastFileName, err = f.doListDirectoryEntries(ctx, p, lastFileName, false, expiredCount, prefix, eachEntryFunc)
+		var refillLastFileName string
+		expiredCount, refillLastFileName, err = f.doListDirectoryEntries(ctx, p, lastFileName, false, expiredCount, prefix, eachEntryFunc)
+		if refillLastFileName != "" {
+			lastFileName = refillLastFileName
+		}
 	}
 	return
 }

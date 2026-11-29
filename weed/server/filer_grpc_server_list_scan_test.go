@@ -95,6 +95,13 @@ func TestListEntriesKeepsAskingAStoreOfShortPages(t *testing.T) {
 		names := listScanFill(store, 10, 0)
 		listScanCheck(t, store, &filer_pb.ListEntriesRequest{Directory: "/dir"}, names, 2)
 	})
+	// the refill after the expired entries finds nothing, and the next page
+	// starts after the last name listed, not over from the start
+	t.Run("expired entries in a short page", func(t *testing.T) {
+		store := &listScanStore{renameTestStore: newRenameTestStore()}
+		names := listScanFill(store, 20, 5)
+		listScanCheck(t, store, &filer_pb.ListEntriesRequest{Directory: "/dir"}, names[5:], 3)
+	})
 	t.Run("a store that drops names from its pages", func(t *testing.T) {
 		store := &listScanStore{renameTestStore: newRenameTestStore(), dropSuffix: "7"}
 		var want []string
