@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
+	"strings"
 	"sync"
 	"time"
 
@@ -84,7 +86,7 @@ func (h *httpClient) sendMessageWithRetry(message *webhookMessage, depth int) er
 	}
 
 	req.Header.Set("Content-Type", "application/json")
-	if h.token != "" {
+	if h.token != "" && sameWebhookHost(h.endpoint, targetURL) {
 		req.Header.Set("Authorization", security.BearerPrefix+h.token)
 	}
 
@@ -162,6 +164,26 @@ func (h *httpClient) sendMessageWithRetry(message *webhookMessage, depth int) er
 	util_http.CloseResponse(resp)
 
 	return nil
+}
+
+// sameWebhookHost reports whether target may receive the endpoint's token:
+// same host and port, and no downgrade from https.
+func sameWebhookHost(endpoint, target string) bool {
+	if target == endpoint {
+		return true
+	}
+	e, err := url.Parse(endpoint)
+	if err != nil {
+		return false
+	}
+	t, err := url.Parse(target)
+	if err != nil {
+		return false
+	}
+	if strings.EqualFold(e.Scheme, "https") && !strings.EqualFold(t.Scheme, "https") {
+		return false
+	}
+	return strings.EqualFold(e.Host, t.Host)
 }
 
 func (h *httpClient) setFinalURL(url string) {
