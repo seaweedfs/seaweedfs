@@ -16,6 +16,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/plugin_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -554,6 +555,39 @@ func TestExecuteHoldsTheCursorAtTheFirstEntryNotYetDue(t *testing.T) {
 	}
 	if got := f.cursors()["/logs/"].TsNs; got != last.TsNs {
 		t.Fatalf("cursor = %d, want the last event %d", got, last.TsNs)
+	}
+}
+
+func TestExecuteLeavesS3LifecycleExpiryToTheLifecycleJob(t *testing.T) {
+	now := time.Now()
+	f := newTTLFiler(1)
+	f.conf = filerConf(t, &filer_pb.FilerConf_PathConf{LocationPrefix: "/buckets/cam/", Ttl: "1h"})
+	f.saveCursors(t, map[string]ruleCursor{"/buckets/cam/": {TtlSec: 3600, TsNs: now.Add(-time.Hour).UnixNano()}})
+	lifecycle := func(fullPath string, mtime time.Time, ttlSec int32) {
+		event := f.write(fullPath, mtime, ttlSec)
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		for _, entry := range []*filer_pb.Entry{event.EventNotification.NewEntry, f.dirs[event.Directory][event.EventNotification.NewEntry.Name]} {
+			entry.Attributes.Mtime = mtime.Unix()
+			entry.Extended = map[string][]byte{s3_constants.SeaweedFSExpiresS3: []byte("true")}
+		}
+	}
+	lifecycle("/buckets/cam/kept-a-year.mp4", now, 365*24*3600)
+	lifecycle("/buckets/cam/lifecycle-expired.mp4", now.Add(-2*time.Hour), 3600)
+	last := f.write("/buckets/cam/path-ttl.mp4", now.Add(-2*time.Hour), 3600)
+	address := serveFiler(t, f)
+
+	if c := executeOn(t, address); !c.Success {
+		t.Fatalf("run: %s", c.ErrorMessage)
+	}
+	if f.row("/buckets/cam/path-ttl.mp4") != nil {
+		t.Fatal("an entry past its path TTL is still stored")
+	}
+	if n := f.lookups["/buckets/cam/kept-a-year.mp4"] + f.lookups["/buckets/cam/lifecycle-expired.mp4"]; n != 0 {
+		t.Fatalf("entries with an S3 lifecycle expiry were looked up %d times", n)
+	}
+	if got := f.cursors()["/buckets/cam/"].TsNs; got != last.TsNs {
+		t.Fatalf("cursor = %d, want the last event %d: an S3 lifecycle expiry held it", got, last.TsNs)
 	}
 }
 

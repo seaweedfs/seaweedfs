@@ -95,16 +95,11 @@ func owner(rules []ttlRule, path string) string {
 }
 
 // expiresAt is when the filer's lookups and listings start treating entry as
-// gone; ok is false for an entry they never expire.
+// gone; ok is false for an entry they never expire, and for one whose TTL an
+// S3 lifecycle rule set, which the s3_lifecycle job expires.
 func expiresAt(entry *filer.Entry) (deadline time.Time, ok bool) {
-	if entry.IsDirectory() || entry.TtlSec <= 0 {
+	if entry.IsDirectory() || entry.TtlSec <= 0 || entry.IsExpireS3Enabled() {
 		return time.Time{}, false
-	}
-	if entry.IsExpireS3Enabled() {
-		if entry.IsS3Versioning() {
-			return time.Time{}, false
-		}
-		return entry.GetS3ExpireTime(), true
 	}
 	return entry.Crtime.Add(time.Duration(entry.TtlSec) * time.Second), true
 }
