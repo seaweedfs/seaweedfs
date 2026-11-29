@@ -116,7 +116,7 @@ func TestDefaultAttachAt262144EntriesOutlivesAssignmentWait(t *testing.T) {
 			break
 		}
 		if _, failed := p.ChunkStartupOutcome("v1"); failed {
-			t.Fatalf("default attach expired after %s: %+v; segments=%d progress=%d", time.Since(start), statuses, f.fetched.Load(), completed.Load())
+			t.Fatalf("default attach expired after %s; segments=%d progress=%d", time.Since(start), f.fetched.Load(), completed.Load())
 		}
 		if time.Now().After(deadline) {
 			t.Fatalf("attach never served: %+v", statuses)
