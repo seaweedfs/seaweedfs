@@ -131,7 +131,8 @@ func maxLifecycleTTL(ctx context.Context, client filer_pb.SeaweedFilerClient) (t
 type savedCursor struct {
 	TsNs  int64 `json:"ts_ns"`
 	Rules map[string]struct {
-		TsNs int64 `json:"ts_ns"`
+		TsNs   int64 `json:"ts_ns"`
+		ReadNs int64 `json:"read_ns"`
 	} `json:"rules"`
 }
 
@@ -173,7 +174,7 @@ func oldestLiveCursorNs(ctx context.Context, client filer_pb.SeaweedFilerClient,
 			}
 			note(c.TsNs)
 			for _, rule := range c.Rules {
-				note(rule.TsNs)
+				note(max(rule.TsNs, rule.ReadNs))
 			}
 		}
 	}

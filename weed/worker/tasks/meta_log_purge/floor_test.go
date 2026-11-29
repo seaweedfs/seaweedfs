@@ -90,7 +90,7 @@ func TestOldestLiveCursorIgnoresStaleFiles(t *testing.T) {
 	live := time.Date(2026, 3, 2, 0, 0, 0, 0, time.UTC).UnixNano()
 	stale := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC).UnixNano()
 	older := time.Date(2026, 2, 25, 0, 0, 0, 0, time.UTC).UnixNano()
-	f.put(cursorDirs[0], "cursors-1.json", runNow.Add(-day), `{"rules":{"/a/":{"ts_ns":`+itoa(live)+`},"/b/":{"ts_ns":0}}}`)
+	f.put(cursorDirs[0], "cursors-1.json", runNow.Add(-day), `{"rules":{"/a/":{"ts_ns":`+itoa(live)+`},"/b/":{"ts_ns":0},"/idle/":{"ts_ns":`+itoa(stale)+`,"read_ns":`+itoa(live)+`}}}`)
 	f.put(cursorDirs[0], "cursors-2.json", runNow.Add(-30*day), `{"rules":{"/a/":{"ts_ns":`+itoa(stale)+`}}}`)
 	f.put(cursorDirs[1], "shard-03.json", runNow.Add(-2*day), `{"version":1,"shard_id":3,"ts_ns":`+itoa(older)+`}`)
 	f.put(cursorDirs[1], "full-pass.json", runNow.Add(-day), `{"version":1,"started_at_ns":1}`)
