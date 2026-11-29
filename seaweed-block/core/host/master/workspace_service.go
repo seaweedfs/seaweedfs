@@ -544,11 +544,17 @@ func (s *services) QueryWorkspaceLostRange(ctx context.Context, q *control.Works
 // only once admitted, the HEAD read and HEAD rule, as the move does. A
 // refusal is an answer (admitted false, reason), not an RPC error.
 func (s *services) PreviewWorkspaceMove(ctx context.Context, q *control.WorkspaceMove) (*control.WorkspaceMovePreview, error) {
-	out := &control.WorkspaceMovePreview{}
+	out := &control.WorkspaceMovePreview{Code: codes.FailedPrecondition.String()}
+	defer func() {
+		if out.Admitted {
+			out.Code = ""
+		}
+	}()
 	if !s.host.cfg.WorkspaceRPC {
 		return nil, status.Error(codes.FailedPrecondition, "workspace RPC disabled")
 	}
 	if q.GetKind() != "forced" || !q.GetForce() {
+		out.Code = codes.InvalidArgument.String()
 		out.Reason = "workspace move preview: forced moves only (kind forced, force true)"
 		out.MasterTimeNs = time.Now().UnixNano()
 		return out, nil
@@ -560,6 +566,7 @@ func (s *services) PreviewWorkspaceMove(ctx context.Context, q *control.Workspac
 		defer s.host.workspaceMu.Unlock()
 		if err := s.workspaceVolume(q.GetVolumeId()); err != nil {
 			out.Reason = status.Convert(err).Message()
+			out.Code = status.Code(err).String()
 			return nil
 		}
 		r, target, _, why, err := s.workspaceMoveCheckLocked(q)
@@ -579,6 +586,7 @@ func (s *services) PreviewWorkspaceMove(ctx context.Context, q *control.Workspac
 		default:
 			if err := s.host.workspaceEndpointsAvailable(lifecycle.WorkspaceBinding{VolumeID: q.GetVolumeId(), ServerID: target.ServerID, DataAddr: q.GetTargetDataAddr(), CtrlAddr: q.GetTargetCtrlAddr()}); err != nil {
 				out.Admitted, out.Reason = false, err.Error()
+				out.Code = status.Code(workspaceError(err)).String()
 			}
 		}
 		return nil
@@ -598,6 +606,7 @@ func (s *services) PreviewWorkspaceMove(ctx context.Context, q *control.Workspac
 	head, err := s.host.cfg.WorkspaceHeadReader(readCtx, q.GetVolumeId())
 	if err != nil {
 		out.Admitted, out.HeadError = false, err.Error()
+		out.Code = status.Code(workspaceError(err)).String()
 		out.Reason = "workspace move: HEAD read failed: " + err.Error()
 		return out, nil
 	}

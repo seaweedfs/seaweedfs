@@ -126,7 +126,7 @@ func TestWorkspaceForcedMoveLostRangeOverRPC(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if pv.Admitted || pv.LostUntilNs <= pv.MasterTimeNs || pv.HeadRead || !strings.Contains(pv.Reason, "has not elapsed") {
+	if pv.Code != codes.FailedPrecondition.String() || pv.Admitted || pv.LostUntilNs <= pv.MasterTimeNs || pv.HeadRead || !strings.Contains(pv.Reason, "has not elapsed") {
 		t.Fatalf("preview before the horizon: %+v", pv)
 	}
 	if _, err := client.MoveWorkspace(ctx, move); status.Code(err) != codes.FailedPrecondition {
@@ -141,7 +141,7 @@ func TestWorkspaceForcedMoveLostRangeOverRPC(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !pv2.Admitted || !pv2.HeadRead || pv2.HeadGen != 9 || pv2.HeadRemoteLsn != 42 || !pv2.HeadTimeKnown || pv2.HeadTimeNs != headTime.UnixNano() || pv2.LostUntilNs != pv.LostUntilNs {
+	if pv2.Code != "" || !pv2.Admitted || !pv2.HeadRead || pv2.HeadGen != 9 || pv2.HeadRemoteLsn != 42 || !pv2.HeadTimeKnown || pv2.HeadTimeNs != headTime.UnixNano() || pv2.LostUntilNs != pv.LostUntilNs {
 		t.Fatalf("preview after the horizon: %+v", pv2)
 	}
 	if st := h.Publisher().WorkspaceState("vol-f"); len(st.Moves) != 0 {

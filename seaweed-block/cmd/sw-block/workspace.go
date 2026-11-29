@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
@@ -32,7 +33,7 @@ const workspaceUsage = `usage:
   sw-block ops workspace move --clean --master ADDR --volume V --replica R --epoch E
       --target-host H --target-data A --target-ctrl A --request-id ID [--timeout 30s]
   sw-block ops workspace force-move --master ADDR --volume V --target-host H --target-data A --target-ctrl A
-      --request-id ID --confirm-forced V@EPOCH [--dry-run] [--timeout 30s]
+      --request-id ID --confirm-forced V@EPOCH [--dry-run] [--json] [--timeout 30s]
   sw-block ops workspace lost-range --master ADDR --volume V [--request-id ID] [--timeout 30s]
 
 force-move FORCES an RF1 workspace volume's authority off a holder that is gone,
@@ -120,13 +121,30 @@ func workspaceExit(o wsclient.Outcome) int {
 	return wsExitUnknown
 }
 
+// workspaceForceMoveAnswer is output only; admission and exit policy stay in
+// the existing client/master paths. A preview never supplies a move id.
+type workspaceForceMoveAnswer struct {
+	Admitted bool   `json:"admitted"`
+	Until    string `json:"until"`
+	Code     string `json:"code"`
+	MoveID   string `json:"move_id,omitempty"`
+}
+
 func runWorkspaceForceMove(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet(workspaceForceMoveName, flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	fs.Usage = func() { fmt.Fprint(stderr, workspaceUsage) }
 	var m wsclient.ForcedMove
 	var master string
-	var dryRun bool
+	var dryRun, jsonOutput bool
+	answer := workspaceForceMoveAnswer{Code: "InvalidArgument"}
+	defer func() {
+		if jsonOutput {
+			if err := json.NewEncoder(stdout).Encode(answer); err != nil {
+				fmt.Fprintf(stderr, "%s: JSON output: %v\n", workspaceForceMoveName, err)
+			}
+		}
+	}()
 	var timeout time.Duration
 	fs.StringVar(&master, "master", "", "blockmaster gRPC address host:port")
 	fs.StringVar(&m.VolumeID, "volume", "", "volume id")
@@ -136,6 +154,7 @@ func runWorkspaceForceMove(args []string, stdout, stderr io.Writer) int {
 	fs.StringVar(&m.RequestID, "request-id", "", "this move's id; a rerun with the same id returns the stored grant")
 	fs.StringVar(&m.Confirm, "confirm-forced", "", "exactly <volume>@<expected epoch>")
 	fs.BoolVar(&dryRun, "dry-run", false, "advisory preview only; writes nothing")
+	fs.BoolVar(&jsonOutput, "json", false, "print typed admission, barrier, refusal code and issued move id")
 	fs.DurationVar(&timeout, "timeout", wsDefaultTimeout, "bound for the RPCs")
 	if err := fs.Parse(args); err != nil {
 		return wsExitRefusedLocally
@@ -158,18 +177,29 @@ func runWorkspaceForceMove(args []string, stdout, stderr io.Writer) int {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	if dryRun {
-		return workspacePreview(ctx, c, m, stdout, stderr)
+		if jsonOutput {
+			return workspacePreview(ctx, c, m, stdout, stderr, &answer)
+		}
+		return workspacePreview(ctx, c, m, stdout, stderr, nil)
 	}
 	g, err := c.ForceMove(ctx, m)
+	answer.Code = wsclient.CodeOf(err)
 	switch o := wsclient.OutcomeOf(err); o {
 	case wsclient.OutcomeOK:
+		answer.Admitted, answer.MoveID = true, g.GetRequestId()
+		if jsonOutput {
+			return wsExitOK
+		}
 		printForcedGrant(stdout, g)
 		fmt.Fprintln(stdout, wsclient.Readout(m.VolumeID, g.GetLostRange()))
 		fmt.Fprintf(stdout, "next: start volume %s on %s (this command moved authority only)\n", m.VolumeID, g.GetNewHost())
 		return wsExitOK
 	case wsclient.OutcomeReadoutUnproven:
 		if g != nil {
-			printForcedGrant(stdout, g)
+			answer.Admitted, answer.MoveID = true, g.GetRequestId()
+			if !jsonOutput {
+				printForcedGrant(stdout, g)
+			}
 		}
 		fmt.Fprintf(stderr, "%s: %v\n", workspaceForceMoveName, err)
 		fmt.Fprintf(stderr, "%s: the move IS issued; do not assume no loss. Check the master's load errors, and read the range with:\n", workspaceForceMoveName)
@@ -178,6 +208,7 @@ func runWorkspaceForceMove(args []string, stdout, stderr io.Writer) int {
 	case wsclient.OutcomeRefused:
 		fmt.Fprintf(stderr, "%s: refused by the master (nothing moved): %v\n", workspaceForceMoveName, err)
 		if at, ok := c.AdmissibleAt(ctx, m); ok {
+			answer.Until = wsclient.FormatTime(at.UnixNano())
 			fmt.Fprintf(stderr, "%s: admissible at %s, master clock (the lease horizon plus clock skew); wait, there is no bypass\n", workspaceForceMoveName, wsclient.FormatTime(at.UnixNano()))
 		}
 		return wsExitRefused
@@ -218,14 +249,29 @@ func printForcedGrant(w io.Writer, g *control.WorkspaceGrant) {
 
 // workspacePreview is the --dry-run row: advisory, writes nothing, exit 0
 // whatever the answer (a failed preview call is reported by its outcome).
-func workspacePreview(ctx context.Context, c *wsclient.Client, m wsclient.ForcedMove, stdout, stderr io.Writer) int {
+func workspacePreview(ctx context.Context, c *wsclient.Client, m wsclient.ForcedMove, stdout, stderr io.Writer, answer *workspaceForceMoveAnswer) int {
 	p, err := c.PreviewForcedMove(ctx, m)
 	if err != nil {
+		if answer != nil {
+			answer.Code = wsclient.CodeOf(err)
+		}
 		fmt.Fprintf(stderr, "%s --dry-run: %v\n", workspaceForceMoveName, err)
 		if wsclient.OutcomeOf(err) == wsclient.OutcomeUnknown {
 			fmt.Fprintf(stderr, "%s --dry-run: the preview failed; nothing was written\n", workspaceForceMoveName)
 		}
 		return workspaceExit(wsclient.OutcomeOf(err))
+	}
+	if answer != nil {
+		answer.Admitted, answer.Code = p.GetAdmitted(), p.GetCode()
+		if !p.GetAdmitted() {
+			if answer.Code == "" {
+				answer.Code = "Unknown"
+			} // older servers did not export a refusal code
+			if p.GetLostUntilNs() > p.GetMasterTimeNs() {
+				answer.Until = wsclient.FormatTime(p.GetLostUntilNs())
+			}
+		}
+		return wsExitOK
 	}
 	verdict := "not admitted"
 	if p.GetAdmitted() {

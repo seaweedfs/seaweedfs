@@ -405,10 +405,21 @@ sw-block ops workspace force-move --master MASTER --volume v1 \
 ```
 
 `--dry-run` writes nothing; it shows whether the move is admitted and, if not,
-`admissible at <time>, master clock`. It exits 0 whenever the check ran,
-admitted or not: read its `forced move admitted` or `forced move not admitted`
-line before you move. The same barrier as above applies; there
-is no bypass. Run the command again without `--dry-run`. It prints the lost
+`admissible at <time>, master clock`. Exit 0 means the check ran, admitted
+or not; read `admitted` from `--json` before moving. The same barrier as above applies; there
+is no bypass. Add `--json` to either the dry-run or real command for one JSON
+answer: `admitted` (boolean), `until` (UTC RFC3339Nano barrier time when known
+and not admitted, otherwise `""`), `code` (gRPC refusal code name such as
+`FailedPrecondition`, or `""` on success), and `move_id` once a matching issued
+move is known. A preview never supplies a move id and remains advisory.
+An older server without the preview code field yields `code: "Unknown"` on
+refusal; unrecognized output is unknown, never evidence of admission.
+An unknown real outcome has `admitted: false` and no move id: rerun the same
+request id. A move with an unproven lost-range readout still reports its known
+issued move id and `admitted: true`, with `code: "DataLoss"` and exit 4.
+The default text output and all exit codes are unchanged, including exit 0
+for a successfully answered dry-run that says `admitted: false`.
+Run the command again without `--dry-run`. It prints the lost
 range, for example `volume v1 restored to the last published image at <time>
 (gen N, LSN L): writes with LSN <= L are preserved; writes acknowledged by r1@E
 after that and before <time>, master clock, may be lost; ...`, and `next: start

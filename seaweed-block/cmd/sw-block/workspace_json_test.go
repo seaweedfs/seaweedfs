@@ -23,6 +23,9 @@ func TestWorkspaceForceMoveJSONGoldenAnswers(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			preview := &control.WorkspaceMovePreview{Admitted: tc.admitted, MasterTimeNs: wsLostUntil.Add(-time.Minute).UnixNano(), LostUntilNs: wsLostUntil.UnixNano(), Reason: "this reason is not a machine-readable verdict"}
+			if !tc.admitted {
+				preview.Code = codes.FailedPrecondition.String()
+			}
 			f := &fakeWorkspace{status: wsHolder(), preview: preview, move: func(q *control.WorkspaceMove) (*control.WorkspaceGrant, error) {
 				if !tc.admitted {
 					return nil, status.Error(codes.FailedPrecondition, "forced move admitted (misleading prose)")
@@ -42,5 +45,55 @@ func TestWorkspaceForceMoveJSONGoldenAnswers(t *testing.T) {
 				t.Fatal("preview sent a move")
 			}
 		})
+	}
+}
+
+func TestWorkspaceForceMoveJSONDoesNotGuessAdmission(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		rpcCode     codes.Code
+		dry, legacy bool
+		want        string
+		exit        int
+	}{
+		{"transport-unknown", codes.Unavailable, false, false, `{"admitted":false,"until":"","code":"Unavailable"}` + "\n", 3},
+		{"refusal-code", codes.NotFound, false, false, `{"admitted":false,"until":"","code":"NotFound"}` + "\n", 1},
+		{"legacy-preview", codes.OK, true, true, `{"admitted":false,"until":"2026-11-21T01:05:00.123456789Z","code":"Unknown"}` + "\n", 0},
+		{"preview-unavailable", codes.Unavailable, true, false, `{"admitted":false,"until":"","code":"Unavailable"}` + "\n", 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := &fakeWorkspace{status: wsHolder(), move: func(*control.WorkspaceMove) (*control.WorkspaceGrant, error) {
+				return nil, status.Error(tc.rpcCode, "admitted: true (untrusted prose)")
+			}}
+			if tc.legacy {
+				f.preview = &control.WorkspaceMovePreview{Reason: "admitted: true (legacy prose)", LostUntilNs: wsLostUntil.Add(123456789).UnixNano(), MasterTimeNs: wsLostUntil.Add(-time.Minute).UnixNano()}
+			}
+			addr, _ := startFakeWorkspace(t, f)
+			extra := []string{"--confirm-forced", "vol@3", "--json"}
+			if tc.dry {
+				extra = append(extra, "--dry-run")
+			}
+			code, out, errs := runCLI(forceMoveArgs(addr, extra...))
+			if code != tc.exit || out != tc.want {
+				t.Fatalf("exit=%d out=%q stderr=%q; want %d %q", code, out, errs, tc.exit, tc.want)
+			}
+		})
+	}
+}
+
+func TestWorkspaceForceMoveJSONKeepsLocalConfirmationAndIssuedReadoutExits(t *testing.T) {
+	f := &fakeWorkspace{status: wsHolder(), move: func(q *control.WorkspaceMove) (*control.WorkspaceGrant, error) {
+		g := wsGrant(q)
+		g.LostRange = nil
+		return g, nil
+	}}
+	addr, dials := startFakeWorkspace(t, f)
+	code, out, _ := runCLI(forceMoveArgs(addr, "--json"))
+	if code != 2 || out != `{"admitted":false,"until":"","code":"InvalidArgument"}`+"\n" || *dials != 0 || f.total() != 0 {
+		t.Fatalf("local confirmation: %d %q dials=%d calls=%d", code, out, *dials, f.total())
+	}
+	code, out, _ = runCLI(forceMoveArgs(addr, "--json", "--confirm-forced", "vol@3"))
+	if code != 4 || out != `{"admitted":true,"until":"","code":"DataLoss","move_id":"req-1"}`+"\n" {
+		t.Fatalf("issued but unproven readout: %d %q", code, out)
 	}
 }
