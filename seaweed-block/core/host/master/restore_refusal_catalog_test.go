@@ -365,3 +365,40 @@ func TestRenewalOfADeletedNotReadyNameSaysDeleted(t *testing.T) {
 		t.Fatalf("committed deletion: %q detail %v; want typed DELETED", text, r)
 	}
 }
+
+// Scope of the record removal: only a record that never left the creation
+// phase goes (a refused restore). A volume that served and was deleted keeps
+// its name reserved for good: neither a plain create nor the same restore
+// request can bring the name back, and no record or filer write appears.
+func TestAServedThenDeletedNameIsStillRefused(t *testing.T) {
+	h, svc, _, filer, _, tgt := catalogSourceAndTarget(t) // t: restored, store-ready, has served a snapshot
+	if !tgt.StoreReady {
+		t.Fatal("setup: the target is not store-ready")
+	}
+	if _, err := h.lifecycle.Deletions.Admit("t", "del-t"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.lifecycle.Deletions.Commit("t", "del-t"); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.lifecycle.Volumes.DeleteVolume("t"); err != nil {
+		t.Fatal(err)
+	}
+	writes := filer.count()
+	for name, req := range map[string]*control.CreateVolumeRequest{
+		"plain create":     {VolumeId: "t", SizeBytes: 64 * 4096, ReplicationFactor: 1},
+		"the same restore": {VolumeId: "t", SourceVolume: "src", SourceSnapshot: "daily", CreateRequestId: "restore-t"},
+		"a new restore":    {VolumeId: "t", SourceVolume: "src", SourceSnapshot: "daily", CreateRequestId: "restore-t-again"},
+	} {
+		_, err := svc.CreateVolume(context.Background(), req)
+		if status.Code(err) != codes.FailedPrecondition || !strings.Contains(err.Error(), "never reused") {
+			t.Fatalf("%s of the deleted served name: %v; want FailedPrecondition, never reused", name, err)
+		}
+		if rec, ok := h.Lifecycle().Volumes.GetVolume("t"); ok {
+			t.Fatalf("%s brought back a record %+v", name, rec)
+		}
+	}
+	if got := filer.count(); got != writes {
+		t.Fatalf("the refused creates made %d filer writes", got-writes)
+	}
+}
