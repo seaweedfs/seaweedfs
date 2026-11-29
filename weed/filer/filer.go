@@ -1141,7 +1141,10 @@ func (f *Filer) findEntry(ctx context.Context, p util.FullPath) (entry *Entry, f
 				return nil, gone, filer_pb.ErrNotFound
 			}
 		} else if entry.Crtime.Add(time.Duration(entry.TtlSec) * time.Second).Before(time.Now()) {
-			gone := f.Store.DeleteOneEntry(ctx, entry) == nil
+			gone, delErr := f.deleteIfExpired(ctx, p)
+			if delErr != nil {
+				return nil, false, fmt.Errorf("delete expired %s: %w", p, delErr)
+			}
 			return nil, gone, filer_pb.ErrNotFound
 		}
 	}
@@ -1180,7 +1183,6 @@ func (f *Filer) doListDirectoryEntries(ctx context.Context, p util.FullPath, sta
 
 	// Collect expired entries during iteration to avoid deadlock with DB connection pool
 	var expiredEntries []*Entry
-	var s3ExpiredEntries []*Entry
 	var hasValidEntries bool
 
 	lastFileName, err = f.Store.ListDirectoryPrefixedEntries(ctx, p, startFileName, inclusive, limit, prefix, func(entry *Entry) (bool, error) {
@@ -1193,7 +1195,7 @@ func (f *Filer) doListDirectoryEntries(ctx context.Context, p util.FullPath, sta
 				if entry.IsExpireS3Enabled() {
 					if entry.GetS3ExpireTime().Before(time.Now()) && !entry.IsS3Versioning() {
 						// Collect for deletion after iteration completes to avoid DB deadlock
-						s3ExpiredEntries = append(s3ExpiredEntries, entry)
+						expiredEntries = append(expiredEntries, entry)
 						expiredCount++
 						return true, nil
 					}
@@ -1214,15 +1216,10 @@ func (f *Filer) doListDirectoryEntries(ctx context.Context, p util.FullPath, sta
 	}
 
 	// Delete expired entries after iteration completes to avoid DB connection deadlock
-	if len(s3ExpiredEntries) > 0 || len(expiredEntries) > 0 {
-		for _, entry := range s3ExpiredEntries {
-			if delErr := f.doDeleteEntryMetaAndData(ctx, entry, true, false, nil); delErr != nil {
-				glog.ErrorfCtx(ctx, "doListDirectoryEntries doDeleteEntryMetaAndData %s failed: %v", entry.FullPath, delErr)
-			}
-		}
+	if len(expiredEntries) > 0 {
 		for _, entry := range expiredEntries {
-			if delErr := f.Store.DeleteOneEntry(ctx, entry); delErr != nil {
-				glog.ErrorfCtx(ctx, "doListDirectoryEntries DeleteOneEntry %s failed: %v", entry.FullPath, delErr)
+			if delErr := f.deleteExpiredEntry(ctx, entry.FullPath); delErr != nil {
+				glog.ErrorfCtx(ctx, "doListDirectoryEntries delete expired %s failed: %v", entry.FullPath, delErr)
 			}
 		}
 
