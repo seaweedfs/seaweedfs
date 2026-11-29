@@ -1,6 +1,7 @@
 package posixlock
 
 import (
+	"errors"
 	"math"
 	"sync"
 	"time"
@@ -21,16 +22,22 @@ import (
 // A scoped session is leased per key from its first acquisition: the lease ends
 // at the earlier of Lease.TTL after its last acquisition or renewal on that key
 // and Lease.NotAfter. A renewal also extends the session's other keys taken
-// under the same Lease.Grant. Expired scoped locks are dropped before any
+// under the same Lease.Grant, scanning them at most once per quarter TTL so a
+// mount renewing many keys one by one costs linear, not quadratic, work. Expired scoped locks are dropped before any
 // operation on their key, so they never block a new holder until the next sweep.
 type Manager struct {
 	mu        sync.Mutex
 	now       func() time.Time
-	byKey     map[string]*Set                 // inode key -> held locks
-	bySession map[Session]map[string]bool     // session -> keys it currently holds locks on
-	lastSeen  map[Session]time.Time           // unscoped session -> last keepalive; only renewing sessions are leased
-	leases    map[Session]map[string]keyLease // scoped session -> key -> lease
+	byKey     map[string]*Set                  // inode key -> held locks
+	bySession map[Session]map[string]bool      // session -> keys it currently holds locks on
+	lastSeen  map[Session]time.Time            // unscoped session -> last keepalive; only renewing sessions are leased
+	leases    map[Session]map[string]keyLease  // scoped session -> key -> lease
+	renewed   map[Session]map[string]time.Time // scoped session -> grant -> last renewal of all its keys
 }
+
+// ErrLeaseEnded refuses a scoped lock whose lease would end before it is
+// granted, such as a request admitted just before its token expired.
+var ErrLeaseEnded = errors.New("posix lock lease has already ended")
 
 // Session is a mount session under the authority that holds it. Sid is chosen
 // by the client; Principal, set by the server from the verified credential, is
@@ -74,6 +81,7 @@ func NewManagerWithClock(now func() time.Time) *Manager {
 		bySession: make(map[Session]map[string]bool),
 		lastSeen:  make(map[Session]time.Time),
 		leases:    make(map[Session]map[string]keyLease),
+		renewed:   make(map[Session]map[string]time.Time),
 	}
 }
 
@@ -150,17 +158,21 @@ func (m *Manager) ReapExpired(ttl time.Duration) []uint64 {
 
 // TryLock grants lk on key, or returns the conflicting lock and false. The set
 // is created on first use and dropped again when it empties. A grant to a
-// scoped session starts or extends its lease on key.
-func (m *Manager) TryLock(key string, lk Range, lease Lease) (Range, bool) {
+// scoped session starts or extends its lease on key; when that lease has
+// already ended, nothing is granted and the error is ErrLeaseEnded.
+func (m *Manager) TryLock(key string, lk Range, lease Lease) (Range, bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if lk.Principal != "" && !m.now().Before(m.deadline(lease)) {
+		return Range{}, false, ErrLeaseEnded
+	}
 	s := m.live(key)
 	created := s == nil
 	if created {
 		s = &Set{}
 	}
 	if c, granted := s.Acquire(lk); !granted {
-		return c, false
+		return c, false, nil
 	}
 	if created {
 		m.byKey[key] = s
@@ -169,7 +181,7 @@ func (m *Manager) TryLock(key string, lk Range, lease Lease) (Range, bool) {
 	if lk.Principal != "" {
 		m.lease(lk.Session(), key, lease)
 	}
-	return Range{}, true
+	return Range{}, true, nil
 }
 
 // Track records a lock the server already granted, without arbitration. A mount
@@ -309,6 +321,7 @@ func (m *Manager) ReleaseSession(ss Session) {
 	}
 	delete(m.bySession, ss)
 	delete(m.leases, ss)
+	delete(m.renewed, ss)
 }
 
 // live returns key's set after dropping the locks of scoped sessions whose
@@ -376,11 +389,25 @@ func (m *Manager) deadline(lease Lease) time.Time {
 // renewGrant extends ss's leases taken under lease.Grant to lease's deadline.
 // A lease that has already ended stays ended even before it is swept, so when
 // a lease ends never depends on when the sweep runs.
+//
+// It scans the session's keys at most once per quarter lease.TTL per grant: a
+// mount that renews its keys one by one would otherwise cost a full scan per
+// key. Every key under the grant then ends no earlier than three quarters of a
+// TTL after the latest renewal, and the named key is always renewed in full.
 func (m *Manager) renewGrant(ss Session, lease Lease) {
 	if lease.Grant == "" {
 		return
 	}
 	now, deadline := m.now(), m.deadline(lease)
+	grants := m.renewed[ss]
+	if last, ok := grants[lease.Grant]; ok && now.Sub(last) < lease.TTL/4 {
+		return
+	}
+	if grants == nil {
+		grants = make(map[string]time.Time)
+		m.renewed[ss] = grants
+	}
+	grants[lease.Grant] = now
 	keys := m.leases[ss]
 	for key, l := range keys {
 		if l.grant == lease.Grant && now.Before(l.deadline) {
@@ -425,6 +452,7 @@ func (m *Manager) deindex(ss Session, key string) {
 		delete(keys, key)
 		if len(keys) == 0 {
 			delete(m.leases, ss)
+			delete(m.renewed, ss)
 		}
 	}
 }

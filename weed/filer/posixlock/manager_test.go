@@ -11,14 +11,14 @@ import (
 
 func TestManagerGrantAndConflict(t *testing.T) {
 	m := NewManager()
-	if _, granted := m.TryLock("a", Range{Start: 0, End: 99, Type: Write, Sid: 1, Owner: 1}, Lease{}); !granted {
+	if _, granted, _ := m.TryLock("a", Range{Start: 0, End: 99, Type: Write, Sid: 1, Owner: 1}, Lease{}); !granted {
 		t.Fatal("first lock should be granted")
 	}
-	if c, granted := m.TryLock("a", Range{Start: 50, End: 149, Type: Write, Sid: 2, Owner: 1}, Lease{}); granted {
+	if c, granted, _ := m.TryLock("a", Range{Start: 50, End: 149, Type: Write, Sid: 2, Owner: 1}, Lease{}); granted {
 		t.Fatalf("overlapping lock from another session should conflict, got grant; conflict=%+v", c)
 	}
 	// A different key is independent.
-	if _, granted := m.TryLock("b", Range{Start: 0, End: 99, Type: Write, Sid: 2, Owner: 1}, Lease{}); !granted {
+	if _, granted, _ := m.TryLock("b", Range{Start: 0, End: 99, Type: Write, Sid: 2, Owner: 1}, Lease{}); !granted {
 		t.Fatal("lock on a different key should be granted")
 	}
 }
@@ -165,7 +165,7 @@ func TestManagerConcurrentFlockMutualExclusion(t *testing.T) {
 			token := int64(id + 1)
 			for i := 0; i < iters; i++ {
 				for {
-					if _, granted := m.TryLock(key, lk, Lease{}); granted {
+					if _, granted, _ := m.TryLock(key, lk, Lease{}); granted {
 						break
 					}
 					runtime.Gosched()

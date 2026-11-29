@@ -26,10 +26,10 @@ func TestReassertRebuildsOnFreshOwner(t *testing.T) {
 	}
 
 	// The owner now reports the same conflicts a foreign session would hit.
-	if _, granted := owner.TryLock("a", Range{Start: 50, End: 60, Type: Write, Sid: 99, Owner: 1}, Lease{}); granted {
+	if _, granted, _ := owner.TryLock("a", Range{Start: 50, End: 60, Type: Write, Sid: 99, Owner: 1}, Lease{}); granted {
 		t.Fatal("owner should block a foreign write after rebuild")
 	}
-	if _, granted := owner.TryLock("b", Range{Start: 0, End: 0, Type: Read, Sid: 99, Owner: 1, IsFlock: true}, Lease{}); granted {
+	if _, granted, _ := owner.TryLock("b", Range{Start: 0, End: 0, Type: Read, Sid: 99, Owner: 1, IsFlock: true}, Lease{}); granted {
 		t.Fatal("owner should block a foreign flock read after rebuild")
 	}
 }

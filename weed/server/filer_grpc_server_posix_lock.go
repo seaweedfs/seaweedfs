@@ -128,7 +128,10 @@ func (fs *FilerServer) PosixLock(ctx context.Context, req *filer_pb.PosixLockReq
 				break
 			}
 		}
-		if c, granted := fs.posixLocks.TryLock(req.Key, lk, lease); granted {
+		if c, granted, err := fs.posixLocks.TryLock(req.Key, lk, lease); err != nil {
+			// The token expired while the request waited: a grant would end at once.
+			return &filer_pb.PosixLockResponse{}, status.Error(codes.Unauthenticated, err.Error())
+		} else if granted {
 			resp.Granted = true
 		} else {
 			resp.HasConflict = true

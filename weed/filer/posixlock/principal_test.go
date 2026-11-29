@@ -1,6 +1,8 @@
 package posixlock
 
 import (
+	"errors"
+	"fmt"
 	"reflect"
 	"sync"
 	"testing"
@@ -34,13 +36,13 @@ func TestManagerOwnersWithEqualSidAndOwnerDifferUnderAnotherPrincipal(t *testing
 	m, _, start := newScopedTestManager()
 	lease := Lease{TTL: 15 * time.Second, NotAfter: start.Add(time.Hour)}
 	holder := Range{Start: 0, End: 99, Type: Write, Sid: 1, Owner: 1, Pid: 7, Principal: "a"}
-	if _, granted := m.TryLock("k", holder, lease); !granted {
+	if _, granted, _ := m.TryLock("k", holder, lease); !granted {
 		t.Fatal("holder should be granted")
 	}
 	for _, other := range []string{"b", ""} {
 		same := holder
 		same.Principal = other
-		if c, granted := m.TryLock("k", same, lease); granted || c.Pid != 7 {
+		if c, granted, _ := m.TryLock("k", same, lease); granted || c.Pid != 7 {
 			t.Fatalf("principal %q with the holder's sid/owner must conflict, got granted=%v conflict=%+v", other, granted, c)
 		}
 		if _, found := m.GetLk("k", same); !found {
@@ -99,7 +101,7 @@ func TestManagerScopedLeaseEndsAtEarlierOfTTLAndNotAfter(t *testing.T) {
 				t.Fatal("lease must hold until its deadline")
 			}
 			clock.Set(start.Add(tc.ends))
-			if _, granted := m.TryLock("k", other, Lease{TTL: 15 * time.Second, NotAfter: start.Add(time.Hour)}); !granted {
+			if _, granted, _ := m.TryLock("k", other, Lease{TTL: 15 * time.Second, NotAfter: start.Add(time.Hour)}); !granted {
 				t.Fatal("an expired lease must not block a new holder")
 			}
 			if _, ok := m.bySession[lk.Session()]; ok {
@@ -172,13 +174,13 @@ func TestManagerExpiredScopedSessionWithManyRangesIsDroppedWhole(t *testing.T) {
 	m, clock, start := newScopedTestManager()
 	lease := Lease{TTL: 15 * time.Second, NotAfter: start.Add(time.Hour)}
 	keep := Range{Start: 0, End: 9, Type: Read, Sid: 2, Owner: 2, Principal: "b"}
-	if _, granted := m.TryLock("k", keep, lease); !granted {
+	if _, granted, _ := m.TryLock("k", keep, lease); !granted {
 		t.Fatal("unexpired holder should be granted")
 	}
 	// Disjoint ranges that never coalesce, interleaved with another session's.
 	for i := uint64(1); i <= 50; i++ {
 		lk := Range{Start: i * 100, End: i*100 + 9, Type: Write, Sid: 1, Owner: 1, Principal: "a"}
-		if _, granted := m.TryLock("k", lk, lease); !granted {
+		if _, granted, _ := m.TryLock("k", lk, lease); !granted {
 			t.Fatalf("range %d should be granted", i)
 		}
 	}
@@ -187,7 +189,7 @@ func TestManagerExpiredScopedSessionWithManyRangesIsDroppedWhole(t *testing.T) {
 	clock.Set(start.Add(16 * time.Second))
 
 	other := Range{Start: 100, End: 5009, Type: Write, Sid: 3, Owner: 3, Principal: "c"}
-	if c, granted := m.TryLock("k", other, lease); !granted {
+	if c, granted, _ := m.TryLock("k", other, lease); !granted {
 		t.Fatalf("expired session's ranges should be gone, conflict %+v", c)
 	}
 	expired := Session{Principal: "a", Sid: 1}
@@ -207,7 +209,7 @@ func TestManagerSeveralExpiredScopedSessionsAreDroppedTogether(t *testing.T) {
 	for i := uint64(1); i <= 20; i++ {
 		principal := []string{"a", "b", "c"}[i%3]
 		lk := Range{Start: i * 100, End: i*100 + 9, Type: Read, Sid: i % 3, Owner: 1, Principal: principal}
-		if _, granted := m.TryLock("k", lk, lease); !granted {
+		if _, granted, _ := m.TryLock("k", lk, lease); !granted {
 			t.Fatalf("range %d should be granted", i)
 		}
 	}
@@ -254,7 +256,7 @@ func TestManagerScopedRenewalExtendsTheSessionsKeysUnderTheSameGrant(t *testing.
 			}
 			lock := func(key, principal string, sid uint64, grant string) {
 				lk := Range{Start: 0, End: 9, Type: Write, Sid: sid, Owner: 1, Principal: principal}
-				if _, granted := m.TryLock(key, lk, lease(grant)); !granted {
+				if _, granted, _ := m.TryLock(key, lk, lease(grant)); !granted {
 					t.Fatalf("%s should be granted", key)
 				}
 			}
@@ -324,6 +326,84 @@ func TestManagerSameGrantRenewalIsBoundedAndDoesNotReviveEndedLeases(t *testing.
 	for _, key := range []string{"live", "bounded"} {
 		if _, held := m.GetLk(key, probe); held {
 			t.Fatalf("%s outlived the renewal's NotAfter", key)
+		}
+	}
+}
+
+func TestManagerScopedTryLockRefusesALeaseThatHasAlreadyEnded(t *testing.T) {
+	m, _, start := newScopedTestManager()
+	lk := Range{Start: 0, End: 9, Type: Write, Sid: 1, Owner: 1, Principal: "a"}
+	probe := Range{Start: 0, End: 9, Type: Write, Sid: 9, Owner: 9, Principal: "probe"}
+
+	// The token expired while the request waited for the manager.
+	ended := Lease{TTL: 15 * time.Second, NotAfter: start, Grant: "g"}
+	if _, granted, err := m.TryLock("k", lk, ended); granted || !errors.Is(err, ErrLeaseEnded) {
+		t.Fatalf("granted=%v err=%v, want a refusal with ErrLeaseEnded", granted, err)
+	}
+	if _, held := m.GetLk("k", probe); held {
+		t.Fatal("a refused grant must leave no lock behind")
+	}
+	if len(m.bySession) != 0 || len(m.leases) != 0 || len(m.byKey) != 0 {
+		t.Fatalf("a refused grant must leave no state: %v %v %v", m.bySession, m.leases, m.byKey)
+	}
+
+	live := Lease{TTL: 15 * time.Second, NotAfter: start.Add(time.Nanosecond), Grant: "g"}
+	if _, granted, err := m.TryLock("k", lk, live); !granted || err != nil {
+		t.Fatalf("granted=%v err=%v, want a grant while the lease is still running", granted, err)
+	}
+	// Unscoped locks carry no lease.
+	unscoped := Range{Start: 0, End: 9, Type: Write, Sid: 2, Owner: 1}
+	if _, granted, err := m.TryLock("u", unscoped, Lease{}); !granted || err != nil {
+		t.Fatalf("granted=%v err=%v, want an unscoped grant", granted, err)
+	}
+}
+
+func TestManagerSameGrantRenewalScansTheSessionAtMostOncePerQuarterTTL(t *testing.T) {
+	m, clock, start := newScopedTestManager()
+	ss := Session{Principal: "a", Sid: 1}
+	lease := Lease{TTL: 16 * time.Second, NotAfter: start.Add(time.Hour), Grant: "g"}
+	lk := Range{Start: 0, End: 9, Type: Write, Sid: 1, Owner: 1, Principal: "a"}
+	for _, key := range []string{"k1", "k2", "k3"} {
+		m.TryLock(key, lk, lease)
+	}
+	deadline := func(key string) time.Duration { return m.leases[ss][key].deadline.Sub(start) }
+
+	clock.Set(start.Add(10 * time.Second))
+	m.Renew("k1", ss, lease) // scans: every key now ends at 26s
+	clock.Set(start.Add(13 * time.Second))
+	m.Renew("k2", ss, lease) // within a quarter TTL of the scan: only k2 moves
+	if got := []time.Duration{deadline("k1"), deadline("k2"), deadline("k3")}; got[0] != 26*time.Second || got[1] != 29*time.Second || got[2] != 26*time.Second {
+		t.Fatalf("deadlines %v, want [26s 29s 26s]", got)
+	}
+	clock.Set(start.Add(14 * time.Second))
+	m.Renew("k1", ss, lease) // a quarter TTL after the scan: scans again
+	if got := []time.Duration{deadline("k1"), deadline("k2"), deadline("k3")}; got[0] != 30*time.Second || got[1] != 30*time.Second || got[2] != 30*time.Second {
+		t.Fatalf("deadlines %v, want [30s 30s 30s]", got)
+	}
+}
+
+func TestManagerManyKeysRenewedOneByOneStayHeldThroughLongRounds(t *testing.T) {
+	// A mount renews its keys one keepalive at a time; a round over 128 keys at
+	// 200ms each takes 25.6s, longer than the 15s lease.
+	m, clock, start := newScopedTestManager()
+	ss := Session{Principal: "a", Sid: 1}
+	lease := Lease{TTL: 15 * time.Second, NotAfter: start.Add(time.Hour), Grant: "g"}
+	lk := Range{Start: 0, End: 9, Type: Write, Sid: 1, Owner: 1, Principal: "a"}
+	probe := Range{Start: 0, End: 9, Type: Write, Sid: 9, Owner: 9, Principal: "probe"}
+	keys := make([]string, 128)
+	for i := range keys {
+		keys[i] = fmt.Sprintf("k%03d", i)
+		m.TryLock(keys[i], lk, lease)
+	}
+	now := start
+	for step := 0; step < 3*len(keys); step++ {
+		now = now.Add(200 * time.Millisecond)
+		clock.Set(now)
+		m.Renew(keys[step%len(keys)], ss, lease)
+		for _, key := range keys {
+			if _, held := m.GetLk(key, probe); !held {
+				t.Fatalf("%s was lost at %v while its session kept renewing", key, now.Sub(start))
+			}
 		}
 	}
 }

@@ -141,11 +141,11 @@ func TestPosixLockForwardsToOwner(t *testing.T) {
 	}
 
 	// The lock landed on the owner: a conflicting acquire there is rejected.
-	if _, granted := owner.posixLocks.TryLock(key, posixlock.Range{Start: 50, End: 149, Type: posixlock.Write, Sid: 2, Owner: 1}, posixlock.Lease{}); granted {
+	if _, granted, _ := owner.posixLocks.TryLock(key, posixlock.Range{Start: 50, End: 149, Type: posixlock.Write, Sid: 2, Owner: 1}, posixlock.Lease{}); granted {
 		t.Fatal("owner should hold the forwarded lock")
 	}
 	// The sender did not apply locally.
-	if _, granted := self.posixLocks.TryLock(key, posixlock.Range{Start: 0, End: 99, Type: posixlock.Write, Sid: 9, Owner: 9}, posixlock.Lease{}); !granted {
+	if _, granted, _ := self.posixLocks.TryLock(key, posixlock.Range{Start: 0, End: 99, Type: posixlock.Write, Sid: 9, Owner: 9}, posixlock.Lease{}); !granted {
 		t.Fatal("sender must forward, not apply locally")
 	}
 }
