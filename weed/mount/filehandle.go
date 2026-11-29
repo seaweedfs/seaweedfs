@@ -267,6 +267,26 @@ func (fh *FileHandle) installRewrittenChunks(snapshot, rewritten []*filer_pb.Fil
 	})
 }
 
+// installStoredChunks gives the handle the chunks an acknowledged create
+// stored when they differ from those sent held (the filer folds a flat list):
+// they are its base, and a later merge takes the chunks the handle holds that
+// its base lacks for writes of its own.
+func (fh *FileHandle) installStoredChunks(stored, sent *filer_pb.Entry) {
+	count := make(map[string]int, len(sent.GetChunks()))
+	for _, c := range sent.GetChunks() {
+		count[contentChunkKey(c)]++
+	}
+	same := len(stored.GetChunks()) == len(sent.GetChunks())
+	for _, c := range stored.GetChunks() {
+		key := contentChunkKey(c)
+		same = same && count[key] > 0
+		count[key]--
+	}
+	if !same {
+		fh.installRewrittenChunks(sent.Chunks, stored.Chunks)
+	}
+}
+
 // withChunksAttachedSince returns processed, the chunks a flush made from
 // snapshot, followed by the chunks uploads attached to current after snapshot
 // was taken: they attach without the handle lock.

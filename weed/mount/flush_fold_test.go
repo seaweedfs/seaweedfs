@@ -508,3 +508,55 @@ func TestFlushMergeInstallsTheEntryTheFilerStored(t *testing.T) {
 	require.Equal(t, stored, referenceCounts(fh.GetEntry().GetEntry().Chunks), "the handle holds what the filer stored")
 	require.Equal(t, stored, referenceCounts(fh.baseEntry.Load().Chunks), "the base is what the filer stored")
 }
+
+// noAssignFiler assigns no volume, so the mount cannot fold, and folds a
+// create itself like refoldingFiler.
+type noAssignFiler struct{ refoldingFiler }
+
+func (s *noAssignFiler) AssignVolume(ctx context.Context, req *filer_pb.AssignVolumeRequest) (*filer_pb.AssignVolumeResponse, error) {
+	return &filer_pb.AssignVolumeResponse{Error: "no writable volumes"}, nil
+}
+
+// A flush the filer folds and acknowledges leaves the handle holding what the
+// filer stored, as after a merge: its flat chunks under the folded base would
+// count as writes of its own.
+func TestFlushInstallsTheChunksTheFilerFolded(t *testing.T) {
+	const n = filer.SmallChunkManifestBatch - 1
+	wfs := newInvalidateTestWFS(t)
+	wfs.option.ConcurrentWriters = 4
+	wfs.option.uniqueCacheDirForWrite = t.TempDir()
+	wfs.concurrentWriters = util.NewLimitedConcurrentExecutor(4)
+	fake := &noAssignFiler{refoldingFiler{foldMergeFiler: foldMergeFiler{volume: newVolumeStub(t)}, saver: foldMergeSaver{saved: 500}}}
+	startFakeFiler(t, wfs, fake)
+	wfs.option.VolumeServerAccess = "direct"
+	wfs.filerClient = wdclient.NewFilerClient(wfs.option.FilerAddresses, wfs.option.GrpcDialOption, "")
+
+	attrs := &filer_pb.FuseAttributes{Inode: 42, FileMode: 0644, Uid: 2000, Gid: 20, FileSize: n * 300}
+	base := &filer_pb.Entry{Name: "file", Attributes: attrs}
+	for i := 0; i < n; i++ {
+		base.Chunks = append(base.Chunks, &filer_pb.FileChunk{Fid: &filer_pb.FileId{VolumeId: 1, FileKey: uint64(i + 1), Cookie: 1}, Offset: int64(i) * 300, Size: 300, ModifiedTsNs: int64(100 + i)})
+	}
+	fake.entry = proto.Clone(base).(*filer_pb.Entry)
+
+	live := proto.Clone(base).(*filer_pb.Entry)
+	live.Chunks = append(live.Chunks, &filer_pb.FileChunk{Fid: &filer_pb.FileId{VolumeId: 1, FileKey: n + 1, Cookie: 1}, Offset: n * 300, Size: 300, ModifiedTsNs: 100 + n})
+	live.Attributes.FileSize = (n + 1) * 300
+	observed := proto.Clone(base).(*filer_pb.Entry)
+	wfs.mapPbIdFromFilerToLocal(observed)
+	wfs.mapPbIdFromFilerToLocal(live)
+	fh := newFileHandle(wfs, 1, 42, live)
+	t.Cleanup(func() { fh.dirtyPages.Destroy() })
+	fh.baseEntry.Store(observed)
+	fh.RememberPath(util.FullPath("/dir/file"))
+	fh.dirtyMetadata = true
+
+	require.Equal(t, fuse.OK, wfs.doFlush(context.Background(), fh, 1000, 20, false, 0))
+
+	fake.mu.Lock()
+	stored := referenceCounts(fake.entry.Chunks)
+	fake.mu.Unlock()
+	manifests, _ := filer.SeparateManifestChunks(fake.entry.Chunks)
+	require.Len(t, manifests, 1, "the filer folded the chunks")
+	require.Equal(t, stored, referenceCounts(fh.GetEntry().GetEntry().Chunks), "the handle holds what the filer stored")
+	require.Equal(t, stored, referenceCounts(fh.baseEntry.Load().Chunks), "the base is what the filer stored")
+}
