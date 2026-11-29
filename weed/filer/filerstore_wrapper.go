@@ -425,8 +425,12 @@ func (fsw *FilerStoreWrapper) ListDirectoryPrefixedEntries(ctx context.Context, 
 // limit has reached the end of the directory: the store that holds the
 // directory says so (FullPageListingStore).
 func (fsw *FilerStoreWrapper) ListsFullPages(dirPath util.FullPath) bool {
-	store, ok := fsw.getActualStore(dirPath + "/").(FullPageListingStore)
-	return ok && store.ListsFullPages()
+	store := fsw.getActualStore(dirPath + "/")
+	if t, ok := store.(*FilerStorePathTranslator); ok {
+		store = t.actualStore
+	}
+	fullPages, ok := store.(FullPageListingStore)
+	return ok && fullPages.ListsFullPages()
 }
 
 // ScanEntries delegates to the default store. With path-specific stores
