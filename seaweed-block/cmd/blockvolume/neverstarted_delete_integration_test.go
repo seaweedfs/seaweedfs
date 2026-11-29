@@ -140,6 +140,11 @@ func (env *handoffEnv) deleteNoRevoke(ctx context.Context, v, request string) (s
 	if err != nil {
 		code = -1
 	}
+	// runCLI records both streams. Only stdout is the typed success answer;
+	// stderr may contain acknowledged HEAD-write diagnostics on success too.
+	if code == 0 {
+		return out, code
+	}
 	return out + errOut, code
 }
 
