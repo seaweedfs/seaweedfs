@@ -18,6 +18,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3lifecycle/engine"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3lifecycle/scheduler"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
+	"github.com/seaweedfs/seaweedfs/weed/wdclient"
 )
 
 const (
@@ -246,6 +247,39 @@ func shardCursorID(dir, name string) (int, bool) {
 		return 0, false
 	}
 	return id, true
+}
+
+// SafeKeepFrom is the start of the oldest log day the store behind client
+// must keep, and what holds it there. Every input is read before it returns,
+// so an error means nothing may be purged.
+func SafeKeepFrom(ctx context.Context, client filer_pb.FilerClient, lookup wdclient.HasLookupFileIdFunction, minRetention time.Duration, runNow time.Time) (time.Time, string, error) {
+	fc, err := filer.ReadFilerConfFromClient(ctx, client, lookup)
+	if err != nil {
+		return time.Time{}, "", fmt.Errorf("read filer.conf: %w", err)
+	}
+	var from time.Time
+	var reason string
+	err = client.WithFilerClient(false, func(c filer_pb.SeaweedFilerClient) error {
+		r, err := storeRetention(ctx, c, fc, minRetention)
+		if err != nil {
+			return err
+		}
+		cursorNs, err := oldestLiveCursorNs(ctx, c, runNow, r.lifecycleTTL)
+		if err != nil {
+			return err
+		}
+		var byCursor bool
+		from, byCursor = keepFrom(runNow, r.duration, cursorNs)
+		reason = r.reason
+		if byCursor {
+			reason = "replay cursor"
+		}
+		return nil
+	})
+	if err != nil {
+		return time.Time{}, "", err
+	}
+	return from, reason, nil
 }
 
 // keepFrom is the start of the oldest log day to keep: the day of the first

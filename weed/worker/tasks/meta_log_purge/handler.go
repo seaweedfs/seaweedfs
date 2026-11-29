@@ -189,26 +189,13 @@ type purgeResult struct {
 // to the floor is read before the first delete, so a failing one purges nothing.
 func purge(ctx context.Context, client *pluginworker.AdminFilerClient, minRetention time.Duration, runNow time.Time) (purgeResult, error) {
 	var result purgeResult
-	fc, err := filer.ReadFilerConfFromClient(ctx, client, client)
+	var err error
+	result.keepFrom, result.reason, err = SafeKeepFrom(ctx, client, client, minRetention, runNow)
 	if err != nil {
-		return result, fmt.Errorf("read filer.conf: %w", err)
+		return result, err
 	}
 	var names []string
 	err = client.WithFilerClient(false, func(c filer_pb.SeaweedFilerClient) error {
-		r, err := storeRetention(ctx, c, fc, minRetention)
-		if err != nil {
-			return err
-		}
-		cursorNs, err := oldestLiveCursorNs(ctx, c, runNow, r.lifecycleTTL)
-		if err != nil {
-			return err
-		}
-		var byCursor bool
-		result.keepFrom, byCursor = keepFrom(runNow, r.duration, cursorNs)
-		result.reason = r.reason
-		if byCursor {
-			result.reason = "replay cursor"
-		}
 		names, err = logDayNames(ctx, c)
 		return err
 	})
