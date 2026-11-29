@@ -392,6 +392,14 @@ func TestMergeContentEntry(t *testing.T) {
 	if got := chunkFileKeys(merged); !slices.Equal(got, []uint64{1, 7}) || merged.Attributes.FileSize != 8 {
 		t.Fatalf("replayed commit kept %v, size %d", got, merged.Attributes.FileSize)
 	}
+	grown := proto.Clone(base).(*filer_pb.Entry)
+	grown.Chunks = append(grown.Chunks, regrown.Chunks[1])
+	grown.Attributes.FileSize = 8
+	committed.Attributes.FileSize = 8
+	merged, ok = mergeContentEntry(committed, base, grown, grown, -1, false)
+	if got := chunkFileKeys(merged); !ok || !slices.Equal(got, []uint64{1, 2, 7}) {
+		t.Fatalf("replayed commit without a truncate kept %v", got)
+	}
 
 	// Shortening a manifest reference leaves its members whole.
 	peerManifest := proto.Clone(base).(*filer_pb.Entry)

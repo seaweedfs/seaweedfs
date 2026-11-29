@@ -619,7 +619,7 @@ func mergeContentEntry(stored, base, local, sent *filer_pb.Entry, truncatedTo in
 		if truncatedTo >= 0 && c.Offset+int64(c.Size) > truncatedTo && !baseFiles[contentFileIdKey(c)] && !inLocal[key] {
 			return nil, false
 		}
-		if inBase[key] && !inLocal[key] || truncatedTo >= 0 && c.Offset >= truncatedTo {
+		if inBase[key] != inLocal[key] || truncatedTo >= 0 && c.Offset >= truncatedTo {
 			continue
 		}
 		c = proto.Clone(c).(*filer_pb.FileChunk)
