@@ -164,9 +164,9 @@ func TestInvariantRowsNameExistingTests(t *testing.T) {
 		}
 		seen[r.id] = r.line
 		switch r.status {
-		case "ACTIVE":
+		case "ACTIVE", "DORMANT":
 			if len(r.tests) == 0 {
-				t.Errorf("invariants.md:%d: %s is ACTIVE and names no test", r.line, r.id)
+				t.Errorf("invariants.md:%d: %s is %s and names no test", r.line, r.id, r.status)
 			}
 		case "STUB", "ARCHIVED":
 		default:
@@ -180,19 +180,19 @@ func TestInvariantRowsNameExistingTests(t *testing.T) {
 	}
 }
 
-// An ACTIVE row names the code and tests that hold it now: every repository
+// An ACTIVE or DORMANT row names the code and tests that hold it: every repository
 // .go path its code and test cells cite must exist (a deleted file is
 // rebound to its successor, or the row is retired).
 func TestActiveInvariantRowsCiteExistingPaths(t *testing.T) {
 	root := repoRoot(t)
 	rows, _ := partB(t, root)
 	for _, r := range rows {
-		if r.status != "ACTIVE" {
+		if r.status != "ACTIVE" && r.status != "DORMANT" {
 			continue
 		}
 		for _, p := range r.paths {
 			if _, err := os.Stat(filepath.Join(root, filepath.FromSlash(p))); err != nil {
-				t.Errorf("invariants.md:%d: %s is ACTIVE and cites %s, which does not exist", r.line, r.id, p)
+				t.Errorf("invariants.md:%d: %s is %s and cites %s, which does not exist", r.line, r.id, r.status, p)
 			}
 		}
 	}
@@ -206,7 +206,7 @@ func TestInvariantRowCount(t *testing.T) {
 	}
 	// The count is printed here, never kept by hand in the file: a hand-kept
 	// line made every pull request conflict with every merge.
-	t.Logf("%d rows: %d ACTIVE, %d STUB, %d ARCHIVED", len(rows), by["ACTIVE"], by["STUB"], by["ARCHIVED"])
+	t.Logf("%d rows: %d ACTIVE, %d DORMANT, %d STUB, %d ARCHIVED", len(rows), by["ACTIVE"], by["DORMANT"], by["STUB"], by["ARCHIVED"])
 	if m := countLine.FindString(doc); m != "" {
 		t.Fatalf("invariants.md states a row count (%q); remove it, this test prints the count", m)
 	}
