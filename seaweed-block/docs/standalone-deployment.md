@@ -462,6 +462,12 @@ group while volumes run.
   The device lookup below, and the CSI node plugin's, find the namespace as an `nvmeXnY` entry under
   `/sys/class/nvme-subsystem/nvme-subsysN/`; with multipath off that directory holds no namespace entry and
   neither finds the device. Check: `cat /sys/module/nvme_core/parameters/multipath` must print `Y`.
+- **A partition longer than `--ctrl-loss-tmo` less about 50 s (about 130 s with the 180 s in the commands on this
+  page) removes the disk from the guest:** the holder serves again about 50 s after the link is back, and by then
+  the host has given up on the controller and the namespace's device has gone. A longer value, or
+  `--ctrl-loss-tmo=-1` (retry without end), keeps the device, and its I/O blocks until the holder serves again
+  ([host connect settings](operator-guide.md#host-connect-settings)). The setting retries the configured address
+  only; after a move the guest must connect to the new host.
 - ublk needs root. Use `sw-blockvolume-ublk.service` instead of editing the
   unprivileged unit, and load `ublk_drv` at boot
   (`echo ublk_drv | sudo tee /etc/modules-load.d/ublk.conf`).
