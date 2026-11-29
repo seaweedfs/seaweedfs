@@ -112,10 +112,19 @@ func TestLayoutRemoteHeadReadDoesNotWaitForUpload(t *testing.T) {
 	entered := make(chan string, 1)
 	r.st = &heldUploadStore{sessionStore: r.st, entered: entered, release: release}
 	var wg sync.WaitGroup
+	done := make(chan error, 1)
 	wg.Add(1)
-	go func() { defer wg.Done(); data := block(1); _ = r.Put(ctx, r.ChunkKey(0, layout.Sum(data)), data) }()
-	defer func() { close(release); wg.Wait() }()
-	<-entered
+	go func() { defer wg.Done(); data := block(1); done <- r.Put(ctx, r.ChunkKey(0, layout.Sum(data)), data) }()
+	var releaseOnce sync.Once
+	finish := func() { releaseOnce.Do(func() { close(release) }); wg.Wait() }
+	defer finish()
+	select {
+	case <-entered:
+	case err := <-done:
+		t.Fatalf("upload returned before Create: %v", err)
+	case <-time.After(time.Second):
+		t.Fatal("upload did not enter Create")
+	}
 	read := make(chan error, 1)
 	wg.Add(1)
 	go func() { defer wg.Done(); _, err := r.GetHead(ctx); read <- err }()
@@ -126,6 +135,10 @@ func TestLayoutRemoteHeadReadDoesNotWaitForUpload(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("HEAD read waited behind upload")
+	}
+	finish()
+	if err := <-done; err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -155,7 +168,14 @@ func TestLayoutRemoteUploadFinishedAfterSessionEndCannotCommit(t *testing.T) {
 		}
 		wg.Wait()
 	}()
-	oldSession := <-entered
+	var oldSession string
+	select {
+	case oldSession = <-entered:
+	case err := <-done:
+		t.Fatalf("upload returned before Create: %v", err)
+	case <-time.After(time.Second):
+		t.Fatal("upload did not enter Create")
+	}
 	if outcome, err := r.AbortOpenSession(ctx); err != nil || outcome != SessionAborted {
 		t.Fatalf("abort: %s %v", outcome, err)
 	}
