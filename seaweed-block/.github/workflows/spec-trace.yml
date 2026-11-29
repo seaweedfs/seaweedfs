@@ -68,3 +68,13 @@ jobs:
           bash .github/scripts/public-text-check-test.sh
           printf '%s' "$TITLE" >title.txt
           bash .github/scripts/public-text-check.sh "$mb" "$HEAD" title.txt body.txt
+
+      - name: Invariants ledger anchors (report only)
+        # Every code and test anchor of docs/design/invariants.md must exist at
+        # the PR's commit (git objects only; nothing from the PR is run). It
+        # reports and does not fail the check while the known imprecise
+        # anchors are being corrected; then this step becomes gating.
+        continue-on-error: true
+        env:
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: python3 -I .github/scripts/ledger_check.py . "$HEAD" || true

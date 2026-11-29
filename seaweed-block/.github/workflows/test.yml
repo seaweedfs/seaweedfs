@@ -157,6 +157,29 @@ jobs:
           tar -xzf "$tgz" -C "$bin" weed
           echo "CHUNKSTORE_WEED=$bin/weed" >>"$GITHUB_ENV"
 
+      - name: Real-filer integration tests
+        if: matrix.suite == 'process' && steps.scope.outputs.docs_only != '1'
+        # The chunkstore_integration tests run against the pinned weed above
+        # (master, volume and filer as real processes): the conditional HEAD
+        # writes, cut uploads and object deletes of the chunk store, and the
+        # layout sync crash cases of the durable provider. They fail, never
+        # skip, without the binary. Pushes to main and train PRs always run
+        # them; another PR runs them when it touches core/frontend/chunkstore/
+        # or core/storage/.
+        env:
+          EVENT: ${{ github.event_name }}
+          HEAD_REF: ${{ github.head_ref }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT" != push ] && [[ "$HEAD_REF" != train/* ]]; then
+            if ! git diff --name-only HEAD^1 HEAD | grep -qE '^core/(frontend/chunkstore|storage)/'; then
+              echo "skipped: the PR touches neither core/frontend/chunkstore/ nor core/storage/"
+              exit 0
+            fi
+          fi
+          go test -count=1 -timeout 20m -tags chunkstore_integration -run '^TestIntegration' ./core/frontend/chunkstore/
+          go test -count=1 -timeout 20m -tags chunkstore_integration -run '^TestQD1LayoutSync' ./core/frontend/durable/
+
       - name: Build the binaries and the test binary once
         if: matrix.suite == 'process' && steps.scope.outputs.docs_only != '1'
         run: |
