@@ -64,14 +64,24 @@ func parseVolumeBackup(args []string, now time.Time, stderr io.Writer) (backupOp
 }
 
 // snapshotAnswer is the part of the holder's snapshot answer backup checks.
+// Every fact backup prints must be present in the answer (zero is a valid
+// value when present).
 type snapshotAnswer struct {
-	VolumeID  string  `json:"volumeID"`
-	Name      string  `json:"name"`
-	HeadGen   *uint64 `json:"headGen"`
-	CutLSN    uint64  `json:"cutLSN"`
-	CreatedNs int64   `json:"createdNs"`
-	Replayed  bool    `json:"replayed"`
+	VolumeID  string            `json:"volumeID"`
+	Name      string            `json:"name"`
+	HeadGen   *uint64           `json:"headGen"`
+	CutLSN    *uint64           `json:"cutLSN"`
+	CreatedNs *int64            `json:"createdNs"`
+	Labels    map[string]string `json:"labels"`
 }
+
+// backupLabel marks a snapshot taken by volume backup with its request:
+// the holder keeps a snapshot's labels and answers an existing name with
+// the snapshot it already has, so the label is how backup tells its own
+// snapshot (a resumed run) from another one of the same name.
+const backupLabel = "sw-block-backup"
+
+func backupTag(requestID string) string { return strings.TrimPrefix(requestID, "backup-") }
 
 // volumeBackup takes a named snapshot of a running walstore-chunk volume.
 func volumeBackup(ctx context.Context, env verbEnv, o backupOpts, stdout, stderr io.Writer) int {
@@ -100,12 +110,8 @@ func volumeBackup(ctx context.Context, env verbEnv, o backupOpts, stdout, stderr
 		fmt.Fprintf(stderr, "sw-block volume backup: snapshot: %v; to finish, run the same command (it resumes the same request): %s\n", err, again)
 		return 1
 	}
-	note := ""
-	if a.Replayed {
-		note = " (taken by an earlier run of this command)"
-	}
-	fmt.Fprintf(stdout, "sw-block volume backup: snapshot %s of %s%s: head generation %d, cut LSN %d, at %s\n",
-		shQuote(a.Name), o.Volume, note, *a.HeadGen, a.CutLSN, time.Unix(0, a.CreatedNs).UTC().Format(time.RFC3339))
+	fmt.Fprintf(stdout, "sw-block volume backup: snapshot %s of %s: head generation %d, cut LSN %d, at %s\n",
+		shQuote(a.Name), o.Volume, *a.HeadGen, *a.CutLSN, time.Unix(0, *a.CreatedNs).UTC().Format(time.RFC3339))
 	fmt.Fprintf(stdout, "Restore it into a new volume: sudo sw-block volume restore %s --snapshot %s --as <new> [flags]\n", o.Volume, shQuote(a.Name))
 	return 0
 }
@@ -118,7 +124,7 @@ func volumeBackup(ctx context.Context, env verbEnv, o backupOpts, stdout, stderr
 func volumeSnapshot(ctx context.Context, env verbEnv, status, volume, name, requestID string, timeout time.Duration) (snapshotAnswer, string, error) {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	body, _ := json.Marshal(map[string]any{"volumeID": volume, "name": name, "requestID": requestID, "consistency": "crash", "labels": map[string]string{}})
+	body, _ := json.Marshal(map[string]any{"volumeID": volume, "name": name, "requestID": requestID, "consistency": "crash", "labels": map[string]string{backupLabel: backupTag(requestID)}})
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://"+status+"/chunk/snapshot", bytes.NewReader(body))
 	if err != nil {
 		return snapshotAnswer{}, "", err
@@ -146,8 +152,14 @@ func volumeSnapshot(ctx context.Context, env verbEnv, status, volume, name, requ
 		return snapshotAnswer{}, eb.Code + ": " + eb.Message, nil
 	}
 	var a snapshotAnswer
-	if err := json.Unmarshal(b, &a); err != nil || a.VolumeID != volume || a.Name != name || a.HeadGen == nil {
+	if err := json.Unmarshal(b, &a); err != nil || a.VolumeID != volume || a.Name != name {
 		return unknown("the answer is not this snapshot")
+	}
+	if a.HeadGen == nil || a.CutLSN == nil || a.CreatedNs == nil {
+		return unknown("the answer lacks the snapshot's head generation, cut LSN or time")
+	}
+	if got := a.Labels[backupLabel]; got != backupTag(requestID) {
+		return snapshotAnswer{}, fmt.Sprintf("snapshot_name_taken: %s already has a snapshot %s that this command did not take (its %s label is %q); choose another --name", volume, shQuote(name), backupLabel, got), nil
 	}
 	return a, "", nil
 }
@@ -280,13 +292,29 @@ func volumeRestore(ctx context.Context, env verbEnv, o restoreOpts, args []strin
 	if err := env.step(stdout, "place", fmt.Sprintf("bind and place %s on server %s (replica %s)", v.VolumeID, v.ServerID, v.ReplicaID)); err != nil {
 		return unknown("place", err)
 	}
-	if step, err := workspaceBindPlace(ctx, master, &control.WorkspaceBinding{VolumeId: v.VolumeID, ServerId: v.ServerID, DataAddr: v.DataAddr, CtrlAddr: v.CtrlAddr}, v.ReplicaID); err != nil {
-		switch status.Code(err) {
-		case codes.FailedPrecondition, codes.InvalidArgument, codes.AlreadyExists, codes.PermissionDenied:
-			fmt.Fprintf(stderr, "sw-block volume restore: %s: refused: %v; the new volume exists but is not placed; to undo it: %s\n", step, err, abort)
-			return ops.VolumeStatusExitInvalid
+	binding := &control.WorkspaceBinding{VolumeId: v.VolumeID, ServerId: v.ServerID, DataAddr: v.DataAddr, CtrlAddr: v.CtrlAddr}
+	// Once the volume's authority line is published (the holder started),
+	// the master refuses any placement as already assigned, an identical one
+	// included. So check first: a line for this replica with this binding is
+	// this restore's placement, done; a line for anything else refuses.
+	placed, why, err := restorePlaced(ctx, master, binding, v.ReplicaID)
+	switch {
+	case err != nil:
+		return unknown("place", fmt.Errorf("read %s's placement at the master: %w", v.VolumeID, err))
+	case why != "":
+		fmt.Fprintf(stderr, "sw-block volume restore: place: refused: %s; to undo it: %s\n", why, abort)
+		return ops.VolumeStatusExitInvalid
+	case placed:
+		fmt.Fprintln(stdout, "  already placed (an earlier run of this command)")
+	default:
+		if step, err := workspaceBindPlace(ctx, master, binding, v.ReplicaID); err != nil {
+			switch status.Code(err) {
+			case codes.FailedPrecondition, codes.InvalidArgument, codes.AlreadyExists, codes.PermissionDenied:
+				fmt.Fprintf(stderr, "sw-block volume restore: %s: refused: %v; the new volume exists but is not placed; to undo it: %s\n", step, err, abort)
+				return ops.VolumeStatusExitInvalid
+			}
+			return unknown(step, err)
 		}
-		return unknown(step, err)
 	}
 	fmt.Fprintf(stdout, "sw-block volume restore: %s holds %s's snapshot %s; starting it\n", v.VolumeID, o.Source, shQuote(o.Snapshot))
 	if code := volumeStart(ctx, env, v, o.Start, stdout, stderr); code != 0 {
@@ -313,6 +341,34 @@ func volumeRestoreAbort(ctx context.Context, env verbEnv, o restoreOpts, stdout,
 	if err != nil {
 		return fail("settings", fmt.Errorf("the source's settings: %w (the abort needs its master and chunk filer)", err))
 	}
+	master, filer := src["SWB_MASTER_ADDR"], []string{"--chunk-filer", src["SWB_CHUNK_FILER"], "--chunk-path", src["SWB_CHUNK_PATH"], "--timeout", o.Timeout.String()}
+	// Before anything changes: T must be this restore's target, by the
+	// master's durable record of it (source, snapshot and request id). Any
+	// other answer stops the abort with nothing done.
+	if err := env.step(stdout, "verify", fmt.Sprintf("check at %s that %s is the target of this restore", master, t)); err != nil {
+		return fail("verify", err)
+	}
+	rctx, cancel := context.WithTimeout(ctx, o.Timeout)
+	rec, rerr := restoreTargetRecord(rctx, master, t)
+	cancel()
+	switch {
+	case status.Code(rerr) == codes.NotFound:
+		// The master has no record of T: the restore was refused before it
+		// wrote anything (the master undid it). Nothing to undo.
+		fmt.Fprintf(stdout, "sw-block volume restore --abort: the master has no record of %s: nothing to undo\n", t)
+		return 0
+	case rerr != nil:
+		return fail("verify", fmt.Errorf("read %s's record at the master: %w (nothing was changed)", t, rerr))
+	case rec.GetSourceVolume() == "" && rec.GetSourceSnapshot() == "" && rec.GetCreateRequestId() == "":
+		// Unknown, never a match: a blockmaster before v1.0.1 does not
+		// report the tuple, and a plain volume has none.
+		fmt.Fprintf(stderr, "sw-block volume restore --abort: verify: refused: the master's record of %s carries no restore tuple, so it cannot be confirmed as the target of this restore (a blockmaster before v1.0.1 does not report it; or %s is not a restore target); nothing was changed\n", t, t)
+		return ops.VolumeStatusExitInvalid
+	case rec.GetVolumeId() != t || rec.GetSourceVolume() != o.Source || rec.GetSourceSnapshot() != o.Snapshot || rec.GetCreateRequestId() != derivedID("restore", t, o.Source, o.Snapshot):
+		fmt.Fprintf(stderr, "sw-block volume restore --abort: verify: refused: %s is not the target of this restore (the master records source %q, snapshot %q, request %q); nothing was changed\n",
+			t, rec.GetSourceVolume(), rec.GetSourceSnapshot(), rec.GetCreateRequestId())
+		return ops.VolumeStatusExitInvalid
+	}
 	if err := env.step(stdout, "unit", "stop and disable "+unit); err != nil {
 		return fail("unit", err)
 	}
@@ -334,19 +390,6 @@ func volumeRestoreAbort(ctx context.Context, env verbEnv, o restoreOpts, stdout,
 	if err := env.step(stdout, "delete", fmt.Sprintf("delete %s (then release %s's snapshot %s)", t, o.Source, shQuote(o.Snapshot))); err != nil {
 		return fail("delete", err)
 	}
-	master, filer := src["SWB_MASTER_ADDR"], []string{"--chunk-filer", src["SWB_CHUNK_FILER"], "--chunk-path", src["SWB_CHUNK_PATH"], "--timeout", o.Timeout.String()}
-	rctx, cancel := context.WithTimeout(ctx, o.Timeout)
-	_, rerr := resolveVolumeID(rctx, master, t)
-	cancel()
-	if status.Code(rerr) == codes.NotFound {
-		// The master never recorded T: the restore was refused before it
-		// wrote anything (the master undid it), so there is nothing to delete.
-		fmt.Fprintf(stdout, "sw-block volume restore --abort: the master has no %s: the restore never created it; nothing to undo\n", t)
-		return 0
-	}
-	if rerr != nil {
-		return fail("delete", fmt.Errorf("resolve %s at the master: %w", t, rerr))
-	}
 	// T with its first HEAD: volume-delete (the master marks it deleting,
 	// then the dependent is released). T without HEAD (the restore never
 	// finished): release, which tombstones T first, then releases. Either
@@ -354,8 +397,8 @@ func volumeRestoreAbort(ctx context.Context, env verbEnv, o restoreOpts, stdout,
 	// is never created again.
 	//
 	// volume_not_found names both "the master does not know T" and "T has
-	// no HEAD". The master answered for T just above (its NotFound ended the
-	// abort there), so a volume_not_found from the delete is the layout's:
+	// no HEAD". The master answered for T at the verify step (its NotFound
+	// ended the abort there), so a volume_not_found from the delete is the layout's:
 	// no HEAD. Should the master forget T in between, the release's own
 	// resolve fails and the abort says to run it again.
 	code, ecode, msg := runChunkStep(runOpsVolumeDelete, append([]string{"--volume", t, "--master", master, "--request-id", derivedID("abort", t, o.Source, o.Snapshot)}, filer...))
@@ -409,6 +452,52 @@ func restoreRefusal(err error) string {
 		return "not_admitted"
 	}
 	return ""
+}
+
+// restorePlaced reads the volume's placement at the master
+// (QueryWorkspace): placed when its authority line is this replica's and a
+// live binding names this server and these addresses; why is set when a
+// line exists for anything else; neither when no line exists yet (an
+// identical placement is then accepted again).
+func restorePlaced(ctx context.Context, master string, b *control.WorkspaceBinding, replica string) (placed bool, why string, err error) {
+	st, err := workspaceQuery(ctx, master, b.VolumeId)
+	if err != nil {
+		return false, "", err
+	}
+	lease := st.GetLease()
+	if lease == nil {
+		return false, "", nil
+	}
+	if lease.GetReplicaId() != replica {
+		return false, fmt.Sprintf("%s's authority line is replica %q, not %q", b.VolumeId, lease.GetReplicaId(), replica), nil
+	}
+	for _, have := range st.GetBindings() {
+		if have.GetServerId() == b.ServerId && have.GetDataAddr() == b.DataAddr && have.GetCtrlAddr() == b.CtrlAddr && !have.GetRetired() {
+			return true, "", nil
+		}
+	}
+	return false, fmt.Sprintf("%s's authority line has no live binding for server %s at %s/%s", b.VolumeId, b.ServerId, b.DataAddr, b.CtrlAddr), nil
+}
+
+// workspaceQuery is the master's QueryWorkspace.
+var workspaceQuery = func(ctx context.Context, master, volume string) (*control.WorkspaceStatus, error) {
+	conn, err := link.DialMasterFromEnv(master)
+	if err != nil {
+		return nil, err
+	}
+	defer conn.Close()
+	return control.NewWorkspaceServiceClient(conn).QueryWorkspace(ctx, &control.WorkspaceVolume{VolumeId: volume})
+}
+
+// restoreTargetRecord is the master's GetVolume for a restore target: its
+// durable record, with the restore tuple it was created for.
+var restoreTargetRecord = func(ctx context.Context, master, name string) (*control.CreateVolumeResponse, error) {
+	conn, err := link.DialMasterFromEnv(master)
+	if err != nil {
+		return nil, err
+	}
+	defer conn.Close()
+	return control.NewLifecycleServiceClient(conn).GetVolume(ctx, &control.GetLifecycleVolumeRequest{VolumeId: name})
 }
 
 // workspaceBindPlace dials the master and records the new volume's binding

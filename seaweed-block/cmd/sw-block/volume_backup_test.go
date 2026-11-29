@@ -17,6 +17,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore"
+	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/layout"
 	control "github.com/seaweedfs/seaweed-block/core/rpc/control"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -29,9 +31,9 @@ import (
 // a replay of the same request id answers the same snapshot.
 type snapHolder struct {
 	mu    sync.Mutex
-	snaps map[string]string // name -> request id
+	snaps map[string]string // name -> its backup label ("" for a snapshot without one)
 	posts int
-	mode  string // "", "lost" (taken, answer lost), "refuse", "unknown"
+	mode  string // "", "lost" (taken, answer lost), "refuse", "unknown", "missing-<field>"
 	srv   *httptest.Server
 }
 
@@ -42,7 +44,10 @@ func newSnapHolder(t *testing.T) *snapHolder {
 			http.NotFound(w, r)
 			return
 		}
-		var q struct{ VolumeID, Name, RequestID string }
+		var q struct {
+			VolumeID, Name, RequestID string
+			Labels                    map[string]string
+		}
 		_ = json.NewDecoder(r.Body).Decode(&q)
 		h.mu.Lock()
 		defer h.mu.Unlock()
@@ -57,16 +62,21 @@ func newSnapHolder(t *testing.T) *snapHolder {
 			_ = json.NewEncoder(w).Encode(map[string]string{"code": "outcome_unknown", "message": "the HEAD write's result is not known"})
 			return
 		}
-		replayed := false
-		if id, ok := h.snaps[q.Name]; ok {
-			if id != q.RequestID {
-				w.WriteHeader(http.StatusConflict)
-				_ = json.NewEncoder(w).Encode(map[string]string{"code": "snapshot_exists", "message": "another request took this name"})
-				return
-			}
-			replayed = true
+		// As the holder does: the request id is not kept, and an existing
+		// name answers the snapshot already there, with its own labels.
+		if _, ok := h.snaps[q.Name]; !ok {
+			h.snaps[q.Name] = q.Labels[backupLabel]
 		}
-		h.snaps[q.Name] = q.RequestID
+		answer := map[string]any{"volumeID": q.VolumeID, "name": q.Name, "headGen": 5, "headEpoch": 1, "cutLSN": 42,
+			"createdNs": time.Date(2026, 11, 29, 10, 0, 0, 0, time.UTC).UnixNano(), "labels": map[string]string{backupLabel: h.snaps[q.Name]}}
+		if h.snaps[q.Name] == "" {
+			answer["labels"] = map[string]string{}
+		}
+		for _, f := range []string{"headGen", "cutLSN", "createdNs"} {
+			if h.mode == "missing-"+f {
+				delete(answer, f)
+			}
+		}
 		if h.mode == "lost" {
 			h.mode = ""
 			if hj, ok := w.(http.Hijacker); ok {
@@ -75,8 +85,7 @@ func newSnapHolder(t *testing.T) *snapHolder {
 			}
 			return
 		}
-		_ = json.NewEncoder(w).Encode(map[string]any{"volumeID": q.VolumeID, "name": q.Name, "headGen": 5, "headEpoch": 1, "cutLSN": 42,
-			"createdNs": time.Date(2026, 11, 29, 10, 0, 0, 0, time.UTC).UnixNano(), "replayed": replayed})
+		_ = json.NewEncoder(w).Encode(answer)
 	}))
 	t.Cleanup(h.srv.Close)
 	return h
@@ -85,24 +94,39 @@ func newSnapHolder(t *testing.T) *snapHolder {
 // restoreMaster is a running master's restore create (journaled: the same
 // request id completes it, another id is refused), GetVolume, and the
 // workspace binding and placement, behind real loopback gRPC.
+//
+// The target's store is the real layout catalog (the in-memory filer the
+// ops chunk tests use): a store-ready create runs the catalog's own
+// Restore, which adds the source snapshot's dependent; the abort runs the
+// production ops chunk volume-delete and release against it, so the
+// dependent's removal and the tombstone are the catalog's, not a flag.
+// Placement follows the real master: an identical placement is accepted
+// until the volume's authority line is published (the unit started), then
+// refused as already assigned; QueryWorkspace shows the line and bindings.
 type restoreMaster struct {
 	control.UnimplementedLifecycleServiceServer
 	control.UnimplementedWorkspaceServiceServer
-	mu       sync.Mutex
-	vols     map[string]*restoreRec
-	creates  int
-	binds    int
-	places   int
-	failNext string // "create-lost", "create-half", "create-notready", "place-lost", "bind-refuse"
+	mu        sync.Mutex
+	vols      map[string]*restoreRec
+	ids       map[string]layout.VolumeID // layout ids the master minted
+	src       chunkstore.VolumeRef       // vol-a in the catalog, with snapshot s1
+	cat       *chunkstore.BCatalog
+	creates   int
+	binds     int
+	places    int
+	reserves  int
+	bound     map[string]*control.WorkspaceBinding
+	placed    map[string]string // volume -> replica
+	published map[string]bool   // the authority line exists (the holder started)
+	failNext  string            // "create-lost", "create-half", "create-notready", "place-lost", "bind-refuse"
 }
 
 type restoreRec struct {
 	source, snap, req string
 	ready, deleted    bool
-	tombstoned        bool
 }
 
-func (m *restoreMaster) CreateVolume(_ context.Context, q *control.CreateVolumeRequest) (*control.CreateVolumeResponse, error) {
+func (m *restoreMaster) CreateVolume(ctx context.Context, q *control.CreateVolumeRequest) (*control.CreateVolumeResponse, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.creates++
@@ -114,11 +138,16 @@ func (m *restoreMaster) CreateVolume(_ context.Context, q *control.CreateVolumeR
 	}
 	r, ok := m.vols[q.VolumeId]
 	switch {
-	case ok && (r.req != q.CreateRequestId || r.deleted || r.tombstoned):
+	case ok && (r.req != q.CreateRequestId || r.deleted):
 		return nil, status.Error(codes.AlreadyExists, "the name exists (another request, or deleted)")
 	case !ok:
 		r = &restoreRec{source: q.SourceVolume, snap: q.SourceSnapshot, req: q.CreateRequestId}
 		m.vols[q.VolumeId] = r
+		id, err := layout.NewVolumeID()
+		if err != nil {
+			return nil, status.Error(codes.Internal, err.Error())
+		}
+		m.ids[q.VolumeId] = id
 	}
 	fail := m.failNext
 	if fail == "create-half" { // journaled not-ready; the store is never made
@@ -129,7 +158,17 @@ func (m *restoreMaster) CreateVolume(_ context.Context, q *control.CreateVolumeR
 		m.failNext = ""
 		return m.answer(q.VolumeId, r), nil
 	}
-	r.ready = true
+	if !r.ready {
+		// The store and the dependent: the catalog's own restore. A tombstoned
+		// or existing target is the catalog's refusal.
+		if _, err := m.cat.Restore(ctx, m.src, "s1", chunkstore.VolumeRef{Name: q.VolumeId, ID: m.ids[q.VolumeId]}); err != nil {
+			if errors.Is(err, layout.ErrExists) {
+				return nil, status.Error(codes.AlreadyExists, "restore target: "+err.Error())
+			}
+			return nil, status.Error(codes.Internal, err.Error())
+		}
+		r.ready = true
+	}
 	if fail == "create-lost" {
 		m.failNext = ""
 		return nil, status.Error(codes.Unavailable, "reply lost")
@@ -138,20 +177,50 @@ func (m *restoreMaster) CreateVolume(_ context.Context, q *control.CreateVolumeR
 }
 
 func (m *restoreMaster) answer(name string, r *restoreRec) *control.CreateVolumeResponse {
-	return &control.CreateVolumeResponse{VolumeId: name, SizeBytes: 1 << 30, ReplicationFactor: 1, LayoutId: "aabbccddeeff00112233445566778899", BlockSize: 4096, StoreReady: r.ready}
+	id, ok := m.ids[name]
+	lid := "aabbccddeeff00112233445566778899"
+	if ok {
+		lid = id.String()
+	}
+	return &control.CreateVolumeResponse{VolumeId: name, SizeBytes: 1 << 30, ReplicationFactor: 1, LayoutId: lid, BlockSize: 4096, StoreReady: r.ready,
+		SourceVolume: r.source, SourceSnapshot: r.snap, CreateRequestId: r.req}
 }
 
 func (m *restoreMaster) GetVolume(_ context.Context, q *control.GetLifecycleVolumeRequest) (*control.CreateVolumeResponse, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if q.VolumeId == "vol-a" {
-		return &control.CreateVolumeResponse{VolumeId: "vol-a", SizeBytes: 1 << 30, LayoutId: "00112233445566778899aabbccddeeff", StoreReady: true}, nil
+		return &control.CreateVolumeResponse{VolumeId: "vol-a", SizeBytes: 1 << 30, LayoutId: m.src.ID.String(), StoreReady: true}, nil
 	}
 	r, ok := m.vols[q.VolumeId]
 	if !ok {
 		return nil, status.Error(codes.NotFound, "no such volume")
 	}
 	return m.answer(q.VolumeId, r), nil
+}
+
+// ReserveVolumeDeletion and CheckVolumeNoLiveLease are the delete's master
+// authority (ops chunk volume-delete): the reservation marks the record
+// deleting for good.
+func (m *restoreMaster) ReserveVolumeDeletion(_ context.Context, q *control.MarkVolumeDeletingRequest) (*control.MarkVolumeDeletingResponse, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.reserves++
+	r, ok := m.vols[q.GetVolumeId()]
+	if !ok {
+		return nil, status.Error(codes.NotFound, "volume not found")
+	}
+	r.deleted = true
+	return &control.MarkVolumeDeletingResponse{}, nil
+}
+
+func (m *restoreMaster) CheckVolumeNoLiveLease(_ context.Context, q *control.MarkVolumeDeletingRequest) (*control.MarkVolumeDeletingResponse, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.published[q.GetVolumeId()] {
+		return nil, status.Error(codes.FailedPrecondition, "a live authority line")
+	}
+	return &control.MarkVolumeDeletingResponse{}, nil
 }
 
 func (m *restoreMaster) RegisterWorkspaceBinding(_ context.Context, q *control.WorkspaceBinding) (*control.WorkspaceBinding, error) {
@@ -165,6 +234,7 @@ func (m *restoreMaster) RegisterWorkspaceBinding(_ context.Context, q *control.W
 		return nil, status.Error(codes.FailedPrecondition, "server not registered")
 	}
 	m.binds++
+	m.bound[q.VolumeId] = q
 	return q, nil
 }
 
@@ -172,6 +242,13 @@ func (m *restoreMaster) PlaceWorkspace(_ context.Context, q *control.WorkspacePl
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.places++
+	if m.published[q.VolumeId] { // RecordWorkspacePlacement once a line exists
+		return nil, status.Error(codes.FailedPrecondition, "workspace placement: volume already assigned; use move")
+	}
+	if rep, ok := m.placed[q.VolumeId]; ok && rep != q.ReplicaId {
+		return nil, status.Error(codes.FailedPrecondition, "placement differs from the recorded one")
+	}
+	m.placed[q.VolumeId] = q.ReplicaId
 	if m.failNext == "place-lost" {
 		m.failNext = ""
 		return nil, status.Error(codes.Unavailable, "reply lost")
@@ -179,12 +256,34 @@ func (m *restoreMaster) PlaceWorkspace(_ context.Context, q *control.WorkspacePl
 	return &control.WorkspaceEmpty{}, nil
 }
 
+func (m *restoreMaster) QueryWorkspace(_ context.Context, q *control.WorkspaceVolume) (*control.WorkspaceStatus, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := &control.WorkspaceStatus{}
+	if b, ok := m.bound[q.GetVolumeId()]; ok {
+		out.Bindings = append(out.Bindings, b)
+	}
+	if m.published[q.GetVolumeId()] {
+		out.Lease = &control.WorkspaceLeaseFact{VolumeId: q.GetVolumeId(), ReplicaId: m.placed[q.GetVolumeId()], Epoch: 1}
+	}
+	return out, nil
+}
+
 func serveRestoreMaster(t *testing.T) (*restoreMaster, string) {
 	t.Helper()
 	for _, key := range []string{"SW_BLOCK_TLS_CERT", "SW_BLOCK_TLS_KEY", "SW_BLOCK_TLS_CA"} {
 		t.Setenv(key, "")
 	}
-	m := &restoreMaster{vols: map[string]*restoreRec{}}
+	store := newMemChunkStore()
+	cat, err := chunkstore.NewBCatalog(store, store, defaultChunkPathCLI)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prev := dialChunkFiler
+	dialChunkFiler = func(string) (chunkstore.Filer, func() error, error) { return store, func() error { return nil }, nil }
+	t.Cleanup(func() { dialChunkFiler = prev })
+	m := &restoreMaster{vols: map[string]*restoreRec{}, ids: map[string]layout.VolumeID{}, cat: cat, src: cliVolume(t, store, "vol-a", "s1"),
+		bound: map[string]*control.WorkspaceBinding{}, placed: map[string]string{}, published: map[string]bool{}}
 	lis, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -197,11 +296,10 @@ func serveRestoreMaster(t *testing.T) (*restoreMaster, string) {
 	return m, lis.Addr().String()
 }
 
-// stubChunkDelete stands in for ops chunk volume-delete and ops chunk
-// release against the fake master (they need a filer): delete refuses a
-// target without HEAD as volume_not_found; release tombstones it. order
-// records each call with the unit's state at that moment.
-func stubChunkDelete(t *testing.T, m *restoreMaster, h *fakeHost, order *[]string) {
+// recordChunkSteps runs the production ops chunk volume-delete and release
+// (against the catalog serveRestoreMaster dials), recording each call and
+// its exit with the unit's state at that moment.
+func recordChunkSteps(t *testing.T, h *fakeHost, order *[]string) {
 	oldD, oldR := runOpsVolumeDelete, runOpsRelease
 	t.Cleanup(func() { runOpsVolumeDelete, runOpsRelease = oldD, oldR })
 	flagOf := func(args []string, name string) string {
@@ -213,29 +311,32 @@ func stubChunkDelete(t *testing.T, m *restoreMaster, h *fakeHost, order *[]strin
 		return ""
 	}
 	unit := func() string { h.mu.Lock(); defer h.mu.Unlock(); return h.unit }
-	runOpsVolumeDelete = func(args []string, stdout, _ io.Writer) int {
-		v := flagOf(args, "--volume")
-		*order = append(*order, "delete "+v+" req="+flagOf(args, "--request-id")+" unit="+unit())
-		m.mu.Lock()
-		defer m.mu.Unlock()
-		r := m.vols[v]
-		if r == nil || !r.ready {
-			fmt.Fprintln(stdout, `{"code":"volume_not_found","message":"no HEAD"}`)
-			return chunkExitFailed
-		}
-		r.deleted = true
-		return 0
+	runOpsVolumeDelete = func(args []string, stdout, stderr io.Writer) int {
+		u := unit()
+		code := chunkVolumeDelete(args, stdout, stderr)
+		*order = append(*order, fmt.Sprintf("delete %s req=%s unit=%s exit=%d", flagOf(args, "--volume"), flagOf(args, "--request-id"), u, code))
+		return code
 	}
-	runOpsRelease = func(args []string, stdout, _ io.Writer) int {
-		v := flagOf(args, "--target")
-		*order = append(*order, "release "+flagOf(args, "--source")+" "+v+" unit="+unit())
-		m.mu.Lock()
-		defer m.mu.Unlock()
-		if r := m.vols[v]; r != nil {
-			r.tombstoned = true
-		}
-		return 0
+	runOpsRelease = func(args []string, stdout, stderr io.Writer) int {
+		u := unit()
+		code := chunkRelease(args, stdout, stderr)
+		*order = append(*order, fmt.Sprintf("release %s %s unit=%s exit=%d", flagOf(args, "--source"), flagOf(args, "--target"), u, code))
+		return code
 	}
+}
+
+// dependentsOf is the catalog's list of restore targets of vol-a's s1.
+func dependentsOf(t *testing.T, m *restoreMaster) []string {
+	t.Helper()
+	h, ok, err := m.cat.ReadHead(context.Background(), m.src)
+	if err != nil || !ok {
+		t.Fatalf("source HEAD: %v %v", ok, err)
+	}
+	var out []string
+	for _, d := range h.Snapshots["s1"].Dependents {
+		out = append(out, d.Target)
+	}
+	return out
 }
 
 // sourceEnv writes vol-a's settings as volume start would.
@@ -288,16 +389,31 @@ func restoreSetup(t *testing.T) (*fakeHost, verbEnv, *restoreMaster, *[]string) 
 	h.name = "vol-r"
 	env := h.env(t)
 	base := env.Systemctl
+	m, master := serveRestoreMaster(t)
+	// The holder starting publishes the volume's authority line; its stop
+	// ends it (the test stands the lease's expiry in for the real wait).
+	line := func(on bool) {
+		m.mu.Lock()
+		m.published["vol-r"] = on
+		m.mu.Unlock()
+	}
 	env.Systemctl = func(ctx context.Context, a ...string) (string, error) {
 		if a[0] == "disable" && len(a) > 1 && a[1] == "--now" {
 			_, _ = base(ctx, "stop", a[2])
+			line(false)
 		}
-		return base(ctx, a...)
+		out, err := base(ctx, a...)
+		if a[0] == "enable" && err == nil {
+			line(true)
+		}
+		if a[0] == "stop" {
+			line(false)
+		}
+		return out, err
 	}
-	m, master := serveRestoreMaster(t)
 	sourceEnv(t, env, master, h.addr(), true)
 	order := &[]string{}
-	stubChunkDelete(t, m, h, order)
+	recordChunkSteps(t, h, order)
 	return h, env, m, order
 }
 
@@ -314,11 +430,11 @@ func TestVolumeBackupTakesOneSnapshotAndRerunReplays(t *testing.T) {
 	if code != 0 || !strings.Contains(out, "snapshot backup-20261128T230000Z of vol-a") || !strings.Contains(out, "sudo sw-block volume restore vol-a --snapshot backup-20261128T230000Z --as <new>") {
 		t.Fatalf("backup: %d\n%s\n%s", code, out, errs)
 	}
-	if got := sh.snaps["backup-20261128T230000Z"]; got != derivedID("backup", "vol-a", "backup-20261128T230000Z") {
+	if got := sh.snaps["backup-20261128T230000Z"]; got != backupTag(derivedID("backup", "vol-a", "backup-20261128T230000Z")) {
 		t.Fatalf("request id %q is not derived from the volume and the name", got)
 	}
 	code, out, _ = runBackup(env, "vol-a", "--name", "backup-20261128T230000Z")
-	if code != 0 || !strings.Contains(out, "taken by an earlier run") || len(sh.snaps) != 1 {
+	if code != 0 || !strings.Contains(out, "snapshot backup-20261128T230000Z of vol-a") || len(sh.snaps) != 1 {
 		t.Fatalf("rerun: %d %s (snapshots %d)", code, out, len(sh.snaps))
 	}
 }
@@ -355,6 +471,29 @@ func TestVolumeBackupInterruptedResumesWithTheSameCommand(t *testing.T) {
 	}
 }
 
+// An answer missing a fact backup reports (head generation, cut LSN, time)
+// is an unknown outcome, never printed as zero; the same command then
+// completes with the one snapshot.
+func TestVolumeBackupIncompleteAnswerIsUnknown(t *testing.T) {
+	for _, f := range []string{"headGen", "cutLSN", "createdNs"} {
+		t.Run(f, func(t *testing.T) {
+			h := newFakeHost(t)
+			env := h.env(t)
+			sh := newSnapHolder(t)
+			sourceEnv(t, env, "127.0.0.1:1", strings.TrimPrefix(sh.srv.URL, "http://"), true)
+			sh.mode = "missing-" + f
+			code, out, errs := runBackup(env, "vol-a", "--name", "n1")
+			if code != 1 || !strings.Contains(errs, "outcome is unknown") || strings.Contains(out, "head generation") {
+				t.Fatalf("missing %s: %d %s %s", f, code, out, errs)
+			}
+			sh.mode = ""
+			if code, out, errs := runBackup(env, "vol-a", "--name", "n1"); code != 0 || !strings.Contains(out, "cut LSN 42") || len(sh.snaps) != 1 {
+				t.Fatalf("rerun: %d %s %s", code, out, errs)
+			}
+		})
+	}
+}
+
 func TestVolumeBackupRefusals(t *testing.T) {
 	h := newFakeHost(t)
 	env := h.env(t)
@@ -372,8 +511,17 @@ func TestVolumeBackupRefusals(t *testing.T) {
 		t.Fatalf("refused: %d %s", code, errs)
 	}
 	sh.mode = ""
+	// The holder answers an existing name with the snapshot already there:
+	// one another backup took (another label) or one taken without a label
+	// (ops chunk snapshot, the schedule) is refused, never reported as ours.
 	sh.snaps["taken"] = "someone-else"
-	if code, _, errs := runBackup(env, "vol-a", "--name", "taken"); code != 2 || !strings.Contains(errs, "snapshot_exists") {
+	sh.snaps["plain"] = ""
+	for _, name := range []string{"plain"} {
+		if code, _, errs := runBackup(env, "vol-a", "--name", name); code != 2 || !strings.Contains(errs, "snapshot_name_taken") {
+			t.Fatalf("name %s without our label: %d %s", name, code, errs)
+		}
+	}
+	if code, _, errs := runBackup(env, "vol-a", "--name", "taken"); code != 2 || !strings.Contains(errs, "snapshot_name_taken") {
 		t.Fatalf("name of another request: %d %s", code, errs)
 	}
 }
@@ -401,7 +549,7 @@ func TestVolumeRestoreCreatesPlacesAndStarts(t *testing.T) {
 	src, _ := readEnvFile(filepath.Join(env.EtcDir, "vol-a.env"))
 	for k, want := range map[string]string{"SWB_VOLUME_ID": "vol-r", "SWB_DURABLE_IMPL": "walstore-chunk", "SWB_DURABLE_BLOCKS": "262144",
 		"SWB_MASTER_ADDR": src["SWB_MASTER_ADDR"], "SWB_CHUNK_FILER": src["SWB_CHUNK_FILER"], "SWB_CHUNK_PATH": src["SWB_CHUNK_PATH"],
-		"SWB_SERVER_ID": src["SWB_SERVER_ID"], "SWB_REPLICA_ID": "r9", "SWB_VOLUME_EXTRA_ARGS": "--layout-id aabbccddeeff00112233445566778899"} {
+		"SWB_SERVER_ID": src["SWB_SERVER_ID"], "SWB_REPLICA_ID": "r9", "SWB_VOLUME_EXTRA_ARGS": "--layout-id " + m.ids["vol-r"].String()} {
 		if e[k] != want {
 			t.Errorf("%s = %q, want %q", k, e[k], want)
 		}
@@ -475,16 +623,22 @@ func TestVolumeRestoreCrashTableBothWays(t *testing.T) {
 					}
 					return
 				}
-				if !rec.deleted && !rec.tombstoned {
-					t.Fatalf("target neither deleted nor tombstoned: %+v (%v)", rec, *order)
+				// The catalog's facts: the source snapshot no longer lists the
+				// target as a dependent.
+				if deps := dependentsOf(t, m); len(deps) != 0 {
+					t.Fatalf("the source snapshot still lists dependents %v after the abort (%v)", deps, *order)
 				}
 				for _, o := range *order {
 					if strings.Contains(o, "unit=active") {
 						t.Fatalf("delete or release while the unit could serve: %v", *order)
 					}
 				}
-				if !rec.ready && (!rec.tombstoned || rec.deleted) {
-					t.Fatalf("a target without HEAD must be tombstoned by release, not deleted: %+v %v", rec, *order)
+				released := false
+				for _, o := range *order {
+					released = released || (strings.HasPrefix(o, "release ") && strings.HasSuffix(o, "exit=0"))
+				}
+				if rec.ready == released || (rec.ready && !rec.deleted) {
+					t.Fatalf("a target with HEAD goes through volume-delete (the master reserves it), one without through release: ready=%v deleted=%v %v", rec.ready, rec.deleted, *order)
 				}
 				if !rec.ready && !strings.Contains(firstAbortOut, "the master keeps its not-ready restore record") {
 					t.Fatalf("the release path must say what the master keeps: %s", firstAbortOut)
@@ -557,6 +711,118 @@ func TestVolumeRestoreRefusedPlacementNamesTheAbort(t *testing.T) {
 	}
 	if h.called("enable") != 0 {
 		t.Fatal("started after a refused placement")
+	}
+}
+
+// --abort acts only on this restore's own target: a volume the master
+// records for another source, snapshot or request, or a plain volume, is
+// refused before anything changes (no systemctl, settings kept, no delete
+// or release).
+func TestVolumeRestoreAbortRefusesAForeignTarget(t *testing.T) {
+	derived := derivedID("restore", "vol-r", "vol-a", "s1")
+	for _, c := range []struct {
+		name string
+		rec  restoreRec
+		want string
+	}{
+		// A plain volume, or any target read from a blockmaster before
+		// v1.0.1 (no tuple reported): unknown, never a match.
+		{"no tuple (plain volume or v1.0.0 master)", restoreRec{ready: true}, "carries no restore tuple"},
+		{"other source", restoreRec{source: "vol-b", snap: "s1", req: derived, ready: true}, "is not the target of this restore"},
+		{"other snapshot", restoreRec{source: "vol-a", snap: "s2", req: derived, ready: true}, "is not the target of this restore"},
+		{"other request", restoreRec{source: "vol-a", snap: "s1", req: "restore-someone-else", ready: true}, "is not the target of this restore"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			h, env, m, order := restoreSetup(t)
+			rec := c.rec
+			m.vols["vol-r"] = &rec
+			settings := filepath.Join(env.EtcDir, "vol-r.env")
+			if err := os.WriteFile(settings, []byte("# another volume's settings\n"), 0o640); err != nil {
+				t.Fatal(err)
+			}
+			h.mu.Lock()
+			h.unit = "active"
+			h.mu.Unlock()
+			code, _, errs := runRestore(env, "vol-a", "--snapshot", "s1", "--as", "vol-r", "--abort")
+			if code != 2 || !strings.Contains(errs, c.want) || !strings.Contains(errs, "nothing was changed") {
+				t.Fatalf("foreign target: %d %s", code, errs)
+			}
+			if n := len(h.calls); n != 0 {
+				t.Fatalf("systemctl called %d times: %v", n, h.calls)
+			}
+			if _, err := os.Stat(settings); err != nil {
+				t.Fatalf("settings removed: %v", err)
+			}
+			if len(*order) != 0 || m.vols["vol-r"].deleted || m.reserves != 0 {
+				t.Fatalf("deleted or released a foreign target: %v %+v", *order, rec)
+			}
+		})
+	}
+}
+
+// An abort interrupted before any of its steps is finished by running it
+// again: the dependent goes, the settings go, and an interrupt before the
+// verify changes nothing.
+func TestVolumeRestoreAbortInterruptedAtEveryStepCompletes(t *testing.T) {
+	for _, step := range []string{"verify", "unit", "settings", "delete"} {
+		t.Run(step, func(t *testing.T) {
+			h, env, m, order := restoreSetup(t)
+			if code, _, errs := runRestore(env, restoreArgs(h)...); code != 0 {
+				t.Fatal(errs)
+			}
+			env.Step = func(name string) error {
+				if name == step {
+					return errors.New("interrupted")
+				}
+				return nil
+			}
+			code, _, errs := runRestore(env, "vol-a", "--snapshot", "s1", "--as", "vol-r", "--abort")
+			if code != 1 || !strings.Contains(errs, "run it again: "+abortCmd) {
+				t.Fatalf("interrupted abort: %d %s", code, errs)
+			}
+			if step == "verify" && (h.called("disable") != 0 || len(*order) != 0) {
+				t.Fatalf("an abort interrupted before its verify changed something: %v %v", h.calls, *order)
+			}
+			env.Step = nil
+			if code, out, errs := runRestore(env, "vol-a", "--snapshot", "s1", "--as", "vol-r", "--abort"); code != 0 {
+				t.Fatalf("abort re-run: %d %s %s", code, out, errs)
+			}
+			if deps := dependentsOf(t, m); len(deps) != 0 || !m.vols["vol-r"].deleted {
+				t.Fatalf("after the re-run: dependents %v, record %+v", deps, m.vols["vol-r"])
+			}
+			if _, err := os.Stat(filepath.Join(env.EtcDir, "vol-r.env")); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("settings left: %v", err)
+			}
+		})
+	}
+}
+
+// A restore whose target's authority line belongs to another replica, or
+// lacks this server's binding, refuses at the placement and starts
+// nothing; the refusal names the abort.
+func TestVolumeRestorePlacementOfAnotherLineRefuses(t *testing.T) {
+	for _, c := range []struct {
+		name    string
+		replica string
+		binding *control.WorkspaceBinding
+		want    string
+	}{
+		{"another replica", "r1", &control.WorkspaceBinding{VolumeId: "vol-r", ServerId: "s7", DataAddr: "10.0.0.7:9301", CtrlAddr: "10.0.0.7:9302"}, `authority line is replica "r1"`},
+		{"another binding", "r9", &control.WorkspaceBinding{VolumeId: "vol-r", ServerId: "s8", DataAddr: "10.0.0.8:9301", CtrlAddr: "10.0.0.8:9302"}, "no live binding for server s7"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			h, env, m, _ := restoreSetup(t)
+			m.mu.Lock()
+			m.placed["vol-r"], m.bound["vol-r"], m.published["vol-r"] = c.replica, c.binding, true
+			m.mu.Unlock()
+			code, _, errs := runRestore(env, restoreArgs(h)...)
+			if code != 2 || !strings.Contains(errs, c.want) || !strings.Contains(errs, "to undo it: "+abortCmd) {
+				t.Fatalf("%s: %d %s", c.name, code, errs)
+			}
+			if h.called("enable") != 0 || m.places != 0 {
+				t.Fatalf("placed or started over another line: places %d", m.places)
+			}
+		})
 	}
 }
 
