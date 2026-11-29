@@ -129,7 +129,7 @@ func TestManagerScopedRenewalExtendsOnlyTheRenewedKey(t *testing.T) {
 	if _, found := m.GetLk("b", other); found {
 		t.Fatal("key b was not renewed and must have expired")
 	}
-	if m.leases[ss]["b"] != (time.Time{}) || m.bySession[ss]["b"] {
+	if m.leases[ss]["b"] != (keyLease{}) || m.bySession[ss]["b"] {
 		t.Fatal("key b's lease and index entry should be gone")
 	}
 	clock.Set(start.Add(25 * time.Second))
@@ -230,5 +230,100 @@ func TestManagerSeveralExpiredScopedSessionsAreDroppedTogether(t *testing.T) {
 	}
 	if got := m.Snapshot()["k"]; len(got) != 1 || got[0] != keep {
 		t.Fatalf("only the renewed holder should remain: %+v", got)
+	}
+}
+
+func TestManagerScopedRenewalExtendsTheSessionsKeysUnderTheSameGrant(t *testing.T) {
+	// A bare keepalive keeps the grant a key was taken under; a re-assertion
+	// takes the key again, under the request's grant.
+	renewals := []struct {
+		name      string
+		renew     func(m *Manager, key string, ss Session, lease Lease)
+		keptGrant string
+	}{
+		{name: "bare keepalive", keptGrant: "narrow", renew: func(m *Manager, key string, ss Session, lease Lease) { m.Renew(key, ss, lease) }},
+		{name: "reassertion", keptGrant: "g", renew: func(m *Manager, key string, ss Session, lease Lease) {
+			m.Reassert(key, ss, []Range{{Start: 0, End: 9, Type: Write, Owner: 1}}, lease)
+		}},
+	}
+	for _, r := range renewals {
+		t.Run(r.name, func(t *testing.T) {
+			m, clock, start := newScopedTestManager()
+			lease := func(grant string) Lease {
+				return Lease{TTL: 15 * time.Second, NotAfter: start.Add(time.Hour), Grant: grant}
+			}
+			lock := func(key, principal string, sid uint64, grant string) {
+				lk := Range{Start: 0, End: 9, Type: Write, Sid: sid, Owner: 1, Principal: principal}
+				if _, granted := m.TryLock(key, lk, lease(grant)); !granted {
+					t.Fatalf("%s should be granted", key)
+				}
+			}
+			ss := Session{Principal: "a", Sid: 1}
+			for _, key := range []string{"k1", "k2", "k3"} {
+				lock(key, "a", 1, "g")
+			}
+			lock("narrow1", "a", 1, "narrow")
+			lock("narrow2", "a", 1, "narrow")
+			lock("other-sid", "a", 2, "g")
+			lock("other-principal", "b", 1, "g")
+
+			clock.Set(start.Add(10 * time.Second))
+			r.renew(m, "k1", ss, lease("g"))
+			r.renew(m, "narrow1", ss, lease("g"))
+
+			clock.Set(start.Add(25*time.Second - time.Nanosecond))
+			probe := Range{Start: 0, End: 9, Type: Write, Sid: 9, Owner: 9, Principal: "probe"}
+			for key, want := range map[string]bool{
+				"k1": true, "k2": true, "k3": true, // same session, same grant
+				"narrow1":         true,  // renewed by name
+				"narrow2":         false, // another grant, not named
+				"other-sid":       false,
+				"other-principal": false,
+			} {
+				if _, held := m.GetLk(key, probe); held != want {
+					t.Errorf("%s held=%v, want %v", key, held, want)
+				}
+			}
+			if got := m.leases[ss]["narrow1"].grant; got != r.keptGrant {
+				t.Fatalf("narrow1 is held under grant %q, want %q", got, r.keptGrant)
+			}
+			clock.Set(start.Add(25 * time.Second))
+			for _, key := range []string{"k1", "k2", "k3", "narrow1"} {
+				if _, held := m.GetLk(key, probe); held {
+					t.Errorf("%s should end 15s after the renewal", key)
+				}
+			}
+		})
+	}
+}
+
+func TestManagerSameGrantRenewalIsBoundedAndDoesNotReviveEndedLeases(t *testing.T) {
+	m, clock, start := newScopedTestManager()
+	ss := Session{Principal: "a", Sid: 1}
+	lease := Lease{TTL: 15 * time.Second, NotAfter: start.Add(time.Hour), Grant: "g"}
+	lk := Range{Start: 0, End: 9, Type: Write, Sid: 1, Owner: 1, Principal: "a"}
+	probe := Range{Start: 0, End: 9, Type: Write, Sid: 9, Owner: 9, Principal: "probe"}
+	m.TryLock("ended", lk, lease)
+	clock.Set(start.Add(10 * time.Second))
+	m.TryLock("live", lk, lease)
+	m.TryLock("bounded", lk, lease)
+
+	// "ended" lapsed at 15s and has not been swept; a renewal must not revive it.
+	clock.Set(start.Add(15 * time.Second))
+	expiring := lease
+	expiring.NotAfter = start.Add(20 * time.Second)
+	m.Renew("live", ss, expiring)
+	if _, held := m.GetLk("ended", probe); held {
+		t.Fatal("a same-grant renewal revived an ended lease")
+	}
+	clock.Set(start.Add(20*time.Second - time.Nanosecond))
+	if _, held := m.GetLk("bounded", probe); !held {
+		t.Fatal("bounded should be held until the renewal's NotAfter")
+	}
+	clock.Set(start.Add(20 * time.Second))
+	for _, key := range []string{"live", "bounded"} {
+		if _, held := m.GetLk(key, probe); held {
+			t.Fatalf("%s outlived the renewal's NotAfter", key)
+		}
 	}
 }

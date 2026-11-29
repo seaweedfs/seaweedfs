@@ -2,6 +2,7 @@ package weed_server
 
 import (
 	"context"
+	"fmt"
 	"net"
 	"reflect"
 	"sync"
@@ -266,29 +267,114 @@ func TestScopedPosixLockLeaseEndsAtTokenExpiryPlusLeeway(t *testing.T) {
 func TestScopedPosixLockRenewalWithNarrowerGrantLeavesOtherKeysToExpire(t *testing.T) {
 	keyA := scopePosixLockKeyPrefix + "/locks/a"
 	keyB := scopePosixLockKeyPrefix + "/locks/b"
-	h := newPosixOwnershipHarness(t, 0)
-	wide := h.client(scopedToken("holder", time.Hour, []string{"/locks"}, nil))
-	h.must(wide, keyA, filer_pb.PosixLockOp_TRY_LOCK, pbLock(0, 99, posixlock.Write, 1, 2, 7, false))
-	h.must(wide, keyB, filer_pb.PosixLockOp_TRY_LOCK, pbLock(0, 99, posixlock.Write, 1, 2, 7, false))
+	for _, reassert := range []bool{false, true} {
+		t.Run(map[bool]string{false: "bare keepalive", true: "reassertion"}[reassert], func(t *testing.T) {
+			h := newPosixOwnershipHarness(t, 0)
+			wide := h.client(scopedToken("holder", time.Hour, []string{"/locks"}, nil))
+			h.must(wide, keyA, filer_pb.PosixLockOp_TRY_LOCK, pbLock(0, 99, posixlock.Write, 1, 2, 7, false))
+			h.must(wide, keyB, filer_pb.PosixLockOp_TRY_LOCK, pbLock(0, 99, posixlock.Write, 1, 2, 7, false))
 
-	h.at(10 * time.Second)
-	narrow := h.client(scopedToken("holder", time.Hour, []string{"/locks/a"}, nil))
-	h.must(narrow, keyA, filer_pb.PosixLockOp_KEEP_ALIVE, &filer_pb.PosixLockRange{Sid: 1}, pbLock(0, 99, posixlock.Write, 1, 2, 7, false))
-	_, err := h.call(narrow, keyB, filer_pb.PosixLockOp_KEEP_ALIVE, &filer_pb.PosixLockRange{Sid: 1})
-	expectPosixCode(t, "bare keepalive outside the renewed grant", err, codes.PermissionDenied)
-	_, err = h.call(narrow, keyB, filer_pb.PosixLockOp_KEEP_ALIVE, &filer_pb.PosixLockRange{Sid: 1}, pbLock(0, 99, posixlock.Write, 1, 2, 7, false))
-	expectPosixCode(t, "reassertion outside the renewed grant", err, codes.PermissionDenied)
+			h.at(10 * time.Second)
+			narrow := h.client(scopedToken("holder", time.Hour, []string{"/locks/a"}, nil))
+			var held []*filer_pb.PosixLockRange
+			if reassert {
+				held = []*filer_pb.PosixLockRange{pbLock(0, 99, posixlock.Write, 1, 2, 7, false)}
+			}
+			h.must(narrow, keyA, filer_pb.PosixLockOp_KEEP_ALIVE, &filer_pb.PosixLockRange{Sid: 1}, held...)
+			_, err := h.call(narrow, keyB, filer_pb.PosixLockOp_KEEP_ALIVE, &filer_pb.PosixLockRange{Sid: 1})
+			expectPosixCode(t, "bare keepalive outside the renewed grant", err, codes.PermissionDenied)
+			_, err = h.call(narrow, keyB, filer_pb.PosixLockOp_KEEP_ALIVE, &filer_pb.PosixLockRange{Sid: 1}, pbLock(0, 99, posixlock.Write, 1, 2, 7, false))
+			expectPosixCode(t, "reassertion outside the renewed grant", err, codes.PermissionDenied)
 
-	h.at(15 * time.Second)
-	if !h.grantable(keyB, false) {
-		t.Fatal("key b keeps only its previous deadline")
+			h.at(15 * time.Second)
+			if !h.grantable(keyB, false) {
+				t.Fatal("key b keeps only its previous deadline")
+			}
+			if h.grantable(keyA, false) {
+				t.Fatal("key a was renewed under the narrower grant")
+			}
+			h.at(25 * time.Second)
+			if !h.grantable(keyA, false) {
+				t.Fatal("key a's lease ends 15s after its renewal")
+			}
+		})
 	}
-	if h.grantable(keyA, false) {
-		t.Fatal("key a was renewed under the narrower grant")
+}
+
+func TestScopeGrantFingerprintIgnoresOrderAndRepetitionOnly(t *testing.T) {
+	base := []scopeGrant{{path: "/a", readWrite: true}, {path: "/b"}}
+	same := [][]scopeGrant{
+		{{path: "/b"}, {path: "/a", readWrite: true}},
+		{{path: "/a", readWrite: true}, {path: "/b"}, {path: "/a", readWrite: true}},
 	}
-	h.at(25 * time.Second)
-	if !h.grantable(keyA, false) {
-		t.Fatal("key a's lease ends 15s after its renewal")
+	different := [][]scopeGrant{
+		{{path: "/a", readWrite: true}},
+		{{path: "/a"}, {path: "/b"}},
+		{{path: "/a", readWrite: true}, {path: "/b", readWrite: true}},
+		{{path: "/a", readWrite: true}, {path: "/b/c"}},
+		{{path: "/a", readWrite: true}, {path: "/b"}, {path: "/b", readWrite: true}},
+		nil,
+	}
+	want := scopeGrantFingerprint(base)
+	for _, g := range same {
+		if got := scopeGrantFingerprint(g); got != want {
+			t.Errorf("%+v should match %+v", g, base)
+		}
+	}
+	for _, g := range different {
+		if got := scopeGrantFingerprint(g); got == want {
+			t.Errorf("%+v should not match %+v", g, base)
+		}
+	}
+}
+
+// A mount renews its keys one keepalive at a time; with many keys a round can
+// outlast the lease, so a keepalive renews all of the session's keys taken
+// under the same grants, not only the key it names.
+func TestScopedPosixLockKeepaliveRenewsTheSessionsKeysUnderTheSameGrants(t *testing.T) {
+	const keys = 128
+	key := func(i int) string { return fmt.Sprintf("%s/locks/f%d", scopePosixLockKeyPrefix, i) }
+	for _, reassert := range []bool{false, true} {
+		t.Run(map[bool]string{false: "bare keepalive", true: "reassertion"}[reassert], func(t *testing.T) {
+			h := newPosixOwnershipHarness(t, 0)
+			holder := h.client(scopedToken("holder", time.Hour, []string{"/locks", "/other"}, nil))
+			for i := 0; i < keys; i++ {
+				if !h.must(holder, key(i), filer_pb.PosixLockOp_TRY_LOCK, pbLock(0, 99, posixlock.Write, 1, 2, 7, false)).Granted {
+					t.Fatalf("key %d refused", i)
+				}
+			}
+			otherSid := scopePosixLockKeyPrefix + "/locks/other-sid"
+			h.must(holder, otherSid, filer_pb.PosixLockOp_TRY_LOCK, pbLock(0, 99, posixlock.Write, 3, 2, 7, false))
+
+			// Same grants in another order and a reused id, as a remount sends them.
+			h.at(10 * time.Second)
+			remount := h.client(scopedToken("holder", time.Hour, []string{"/other", "/locks", "/locks"}, nil))
+			var held []*filer_pb.PosixLockRange
+			if reassert {
+				held = []*filer_pb.PosixLockRange{pbLock(0, 99, posixlock.Write, 1, 2, 7, false)}
+			}
+			h.must(remount, key(0), filer_pb.PosixLockOp_KEEP_ALIVE, &filer_pb.PosixLockRange{Sid: 1}, held...)
+
+			probe := h.client(scopedToken("newcomer", time.Hour, []string{"/locks"}, nil))
+			grantable := func(k string) bool {
+				return !h.must(probe, k, filer_pb.PosixLockOp_GET_LK, pbLock(0, 99, posixlock.Write, 50, 51, 9, false)).GetHasConflict()
+			}
+			h.at(25*time.Second - time.Nanosecond)
+			for i := 0; i < keys; i++ {
+				if grantable(key(i)) {
+					t.Fatalf("key %d lapsed although its session renewed under the same grants", i)
+				}
+			}
+			if !grantable(otherSid) {
+				t.Fatal("another session's lock was renewed")
+			}
+			h.at(25 * time.Second)
+			for i := 0; i < keys; i++ {
+				if !grantable(key(i)) {
+					t.Fatalf("key %d outlived the renewed lease", i)
+				}
+			}
+		})
 	}
 }
 

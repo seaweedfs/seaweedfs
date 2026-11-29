@@ -20,15 +20,16 @@ import (
 // Unscoped sessions (empty Principal) are leased as a whole once they renew.
 // A scoped session is leased per key from its first acquisition: the lease ends
 // at the earlier of Lease.TTL after its last acquisition or renewal on that key
-// and Lease.NotAfter. Expired scoped locks are dropped before any operation on
-// their key, so they never block a new holder until the next sweep.
+// and Lease.NotAfter. A renewal also extends the session's other keys taken
+// under the same Lease.Grant. Expired scoped locks are dropped before any
+// operation on their key, so they never block a new holder until the next sweep.
 type Manager struct {
 	mu        sync.Mutex
 	now       func() time.Time
-	byKey     map[string]*Set                  // inode key -> held locks
-	bySession map[Session]map[string]bool      // session -> keys it currently holds locks on
-	lastSeen  map[Session]time.Time            // unscoped session -> last keepalive; only renewing sessions are leased
-	leases    map[Session]map[string]time.Time // scoped session -> key -> lease deadline
+	byKey     map[string]*Set                 // inode key -> held locks
+	bySession map[Session]map[string]bool     // session -> keys it currently holds locks on
+	lastSeen  map[Session]time.Time           // unscoped session -> last keepalive; only renewing sessions are leased
+	leases    map[Session]map[string]keyLease // scoped session -> key -> lease
 }
 
 // Session is a mount session under the authority that holds it. Sid is chosen
@@ -41,9 +42,24 @@ type Session struct {
 
 // Lease bounds a scoped session's hold on a key. It is ignored for unscoped
 // sessions.
+//
+// Grant identifies the authority the caller holds, such as a digest of its
+// verified grants. A key remembers the Grant it was acquired or re-asserted
+// under, and a renewal under the same non-empty Grant extends every such key of
+// the session: the caller could renew each of them on its own, and renewing
+// them together keeps a mount that holds many keys from losing some while it
+// renews them one by one. A key taken under another Grant, or under none, is
+// renewed only by name.
 type Lease struct {
 	TTL      time.Duration
 	NotAfter time.Time
+	Grant    string
+}
+
+// keyLease is a scoped session's lease on one key.
+type keyLease struct {
+	deadline time.Time
+	grant    string
 }
 
 func NewManager() *Manager {
@@ -57,7 +73,7 @@ func NewManagerWithClock(now func() time.Time) *Manager {
 		byKey:     make(map[string]*Set),
 		bySession: make(map[Session]map[string]bool),
 		lastSeen:  make(map[Session]time.Time),
-		leases:    make(map[Session]map[string]time.Time),
+		leases:    make(map[Session]map[string]keyLease),
 	}
 }
 
@@ -65,7 +81,8 @@ func NewManagerWithClock(now func() time.Time) *Manager {
 // lease management as a whole, regardless of key: only sessions that have
 // renewed are subject to ReapExpired, so a session that never sends keepalives
 // (e.g. before the mount keepalive exists) is never reaped. A scoped session
-// renews only its existing lease on key.
+// renews its existing lease on key, keeping the Grant the key was taken under,
+// and its other live leases taken under lease.Grant.
 func (m *Manager) Renew(key string, ss Session, lease Lease) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -74,9 +91,11 @@ func (m *Manager) Renew(key string, ss Session, lease Lease) {
 		return
 	}
 	m.live(key)
-	if _, held := m.leases[ss][key]; held {
-		m.lease(ss, key, lease)
+	if l, held := m.leases[ss][key]; held {
+		l.deadline = m.deadline(lease)
+		m.leases[ss][key] = l
 	}
+	m.renewGrant(ss, lease)
 }
 
 // ReapExpired releases the locks of every leased unscoped session whose last
@@ -109,8 +128,8 @@ func (m *Manager) ReapExpired(ttl time.Duration) []uint64 {
 	}
 	for ss, keys := range m.leases {
 		expired := false
-		for key, deadline := range keys {
-			if now.Before(deadline) {
+		for key, l := range keys {
+			if now.Before(l.deadline) {
 				continue
 			}
 			if s := m.byKey[key]; s != nil {
@@ -184,8 +203,9 @@ func (m *Manager) Snapshot() map[string][]Range {
 // list, renewing the lease. It replaces ss's existing locks on the key, then
 // re-acquires each asserted lock as ss — arbitrating against other sessions so
 // it never double-grants. Locks that lost to another session in a migration
-// window are returned as conflicts. The owner filer calls this on a
-// re-assertion keepalive.
+// window are returned as conflicts. A scoped re-assertion also renews ss's other
+// live leases taken under lease.Grant, as Renew does. The owner filer calls this
+// on a re-assertion keepalive.
 func (m *Manager) Reassert(key string, ss Session, locks []Range, lease Lease) (conflicts []Range) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -218,6 +238,9 @@ func (m *Manager) Reassert(key string, ss Session, locks []Range, lease Lease) (
 	}
 	if s.Empty() {
 		delete(m.byKey, key)
+	}
+	if ss.Principal != "" {
+		m.renewGrant(ss, lease)
 	}
 	return conflicts
 }
@@ -307,7 +330,7 @@ func (m *Manager) live(key string) *Set {
 		if _, seen := expired[ss]; seen {
 			continue
 		}
-		if deadline, ok := m.leases[ss][key]; ok && now.Before(deadline) {
+		if l, ok := m.leases[ss][key]; ok && now.Before(l.deadline) {
 			continue
 		}
 		if expired == nil {
@@ -331,19 +354,40 @@ func (m *Manager) live(key string) *Set {
 	return s
 }
 
-// lease sets ss's deadline on key to the earlier of lease.TTL from now and
-// lease.NotAfter.
+// lease sets ss's lease on key to lease's deadline, held under lease.Grant.
 func (m *Manager) lease(ss Session, key string, lease Lease) {
+	keys := m.leases[ss]
+	if keys == nil {
+		keys = make(map[string]keyLease)
+		m.leases[ss] = keys
+	}
+	keys[key] = keyLease{deadline: m.deadline(lease), grant: lease.Grant}
+}
+
+// deadline is the earlier of lease.TTL from now and lease.NotAfter.
+func (m *Manager) deadline(lease Lease) time.Time {
 	deadline := m.now().Add(lease.TTL)
 	if lease.NotAfter.Before(deadline) {
 		deadline = lease.NotAfter
 	}
-	keys := m.leases[ss]
-	if keys == nil {
-		keys = make(map[string]time.Time)
-		m.leases[ss] = keys
+	return deadline
+}
+
+// renewGrant extends ss's leases taken under lease.Grant to lease's deadline.
+// A lease that has already ended stays ended even before it is swept, so when
+// a lease ends never depends on when the sweep runs.
+func (m *Manager) renewGrant(ss Session, lease Lease) {
+	if lease.Grant == "" {
+		return
 	}
-	keys[key] = deadline
+	now, deadline := m.now(), m.deadline(lease)
+	keys := m.leases[ss]
+	for key, l := range keys {
+		if l.grant == lease.Grant && now.Before(l.deadline) {
+			l.deadline = deadline
+			keys[key] = l
+		}
+	}
 }
 
 // afterRelease prunes the session index when ss no longer holds any lock on key,

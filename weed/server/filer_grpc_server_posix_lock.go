@@ -2,7 +2,12 @@ package weed_server
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
+	"slices"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer/posixlock"
@@ -176,15 +181,33 @@ func (fs *FilerServer) PosixLock(ctx context.Context, req *filer_pb.PosixLockReq
 // scope interceptor admitted for a scoped token acts for that token's verified
 // id (jti): it controls only the locks it took, whatever sid or owner it names,
 // and each of its leases ends no later than the token's expiry plus the
-// verifier's clock leeway. Any other request, tokenless or carrying an unscoped
-// token, acts in the unscoped namespace, which never matches a scoped lock.
+// verifier's clock leeway. Its leases are held under a fingerprint of its
+// grants, so one keepalive renews every lock the session took under the same
+// grants, but not those a token reusing the id took under other grants. Any other
+// request, tokenless or carrying an unscoped token, acts in the unscoped
+// namespace, which never matches a scoped lock.
 func posixLockAuthority(ctx context.Context) (principal string, lease posixlock.Lease) {
 	authority, _ := ctx.Value(scopeWriteAuthorityKey{}).(*scopeWriteAuthority)
 	if authority == nil || authority.sc == nil {
 		return "", posixlock.Lease{}
 	}
 	sc := authority.sc
-	return sc.id, posixlock.Lease{TTL: posixLockSessionTTL, NotAfter: sc.exp.Add(sc.leeway)}
+	return sc.id, posixlock.Lease{TTL: posixLockSessionTTL, NotAfter: sc.exp.Add(sc.leeway), Grant: scopeGrantFingerprint(sc.grants)}
+}
+
+// scopeGrantFingerprint digests a token's verified grants, independent of
+// their order or repetition. Tokens with equal fingerprints may lock exactly
+// the same keys, which is what lets a keepalive under one renew the locks
+// taken under the other.
+func scopeGrantFingerprint(grants []scopeGrant) string {
+	entries := make([]string, 0, len(grants))
+	for _, g := range grants {
+		// Quoting keeps every entry on one line, so the joined list is unambiguous.
+		entries = append(entries, strconv.FormatBool(g.readWrite)+" "+strconv.Quote(g.path))
+	}
+	slices.Sort(entries)
+	sum := sha256.Sum256([]byte(strings.Join(slices.Compact(entries), "\n")))
+	return hex.EncodeToString(sum[:])
 }
 
 // checkScopedPosixLockRanges refuses a scoped request whose lock, or any
