@@ -95,6 +95,33 @@ func (f *Filer) metaLogReplicationFor(ruleReplication string) string {
 	return util.Nvl(f.metaLogTargetReplication, f.metaLogReplication, ruleReplication)
 }
 
+// metaLogAssignRequests lists the assigns to try, in order, for a metadata log
+// piece: the meta log collection, then the collection the log uses without
+// it, so a meta log collection that cannot grow does not stall the log.
+func (f *Filer) metaLogAssignRequests(targetFile string, size int) []*operation.VolumeAssignRequest {
+	diskType, rule := f.resolveMetadataLogAssignDiskType(targetFile)
+	request := &operation.VolumeAssignRequest{
+		Count:               1,
+		Collection:          f.metaLogCollectionFor(rule.Collection),
+		Replication:         f.metaLogReplicationFor(rule.Replication),
+		DiskType:            diskType,
+		WritableVolumeCount: rule.VolumeGrowthCount,
+		ExpectedDataSize:    uint64(size),
+	}
+	if f.metaLogTargetCollection == "" {
+		return []*operation.VolumeAssignRequest{request}
+	}
+	request.WritableVolumeCount = f.metaLogVolumeGrowthCount
+	shared := *request
+	shared.Collection = util.Nvl(f.metaLogCollection, rule.Collection)
+	shared.Replication = util.Nvl(f.metaLogReplication, rule.Replication)
+	shared.WritableVolumeCount = rule.VolumeGrowthCount
+	if shared.Collection == request.Collection {
+		return []*operation.VolumeAssignRequest{request}
+	}
+	return []*operation.VolumeAssignRequest{request, &shared}
+}
+
 func (f *Filer) assignAndUpload(ctx context.Context, targetFile string, data []byte) (*operation.AssignResult, *operation.UploadResult, error) {
 	// Consecutive events repeat whole chunk lists, but the uploader only
 	// samples the first bytes before deciding to compress.
@@ -103,18 +130,8 @@ func (f *Filer) assignAndUpload(ctx context.Context, targetFile string, data []b
 		data, isCompressed = compressed, true
 	}
 
-	// assign a volume location
-	diskType, rule := f.resolveMetadataLogAssignDiskType(targetFile)
-	assignRequest := &operation.VolumeAssignRequest{
-		Count:               1,
-		Collection:          f.metaLogCollectionFor(rule.Collection),
-		Replication:         f.metaLogReplicationFor(rule.Replication),
-		DiskType:            diskType,
-		WritableVolumeCount: rule.VolumeGrowthCount,
-		ExpectedDataSize:    uint64(len(data)),
-	}
-
-	assignResult, err := operation.Assign(ctx, f.GetMaster, f.masterGrpcDialOption(), assignRequest)
+	requests := f.metaLogAssignRequests(targetFile, len(data))
+	assignResult, err := operation.Assign(ctx, f.GetMaster, f.masterGrpcDialOption(), requests[0], requests[1:]...)
 	if err != nil {
 		return nil, nil, fmt.Errorf("AssignVolume: %w", err)
 	}

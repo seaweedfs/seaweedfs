@@ -133,3 +133,63 @@ func TestMetaLogPieceUploadsIncompressibleAsIs(t *testing.T) {
 	assert.Zero(t, uploadResult.Gzip)
 	assert.Equal(t, uint32(len(data)), uploadResult.Size)
 }
+
+type fullCollectionMaster struct {
+	assignMaster
+	full string
+}
+
+func (m *fullCollectionMaster) Assign(ctx context.Context, req *master_pb.AssignRequest) (*master_pb.AssignResponse, error) {
+	if req.Collection == m.full {
+		m.requests <- req
+		return nil, fmt.Errorf("no free volumes left for collection %s", m.full)
+	}
+	return m.assignMaster.Assign(ctx, req)
+}
+
+func TestMetaLogPieceFallsBackWhenMetaCollectionIsFull(t *testing.T) {
+	volume := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusCreated)
+		_ = json.NewEncoder(w).Encode(operation.UploadResult{Size: 1})
+	}))
+	t.Cleanup(volume.Close)
+
+	master := &fullCollectionMaster{
+		assignMaster: assignMaster{
+			collectionDeleteMaster: collectionDeleteMaster{calls: make(chan collectionDeleteCall, 1)},
+			volumeUrl:              strings.TrimPrefix(volume.URL, "http://"),
+			requests:               make(chan *master_pb.AssignRequest, 2),
+		},
+		full: "filer-meta",
+	}
+	f, _ := newFilerWithMaster(t, master)
+	f.GrpcDialOption = grpc.WithTransportCredentials(insecure.NewCredentials())
+	f.metaLogTargetCollection = "filer-meta"
+	f.metaLogTargetReplication = "001"
+	f.metaLogVolumeGrowthCount = 2
+	f.metaLogCollection = "mydata"
+
+	_, _, err := f.assignAndUpload(context.Background(), string(appendTestLog), []byte("x"))
+	require.NoError(t, err)
+
+	own, shared := <-master.requests, <-master.requests
+	assert.Equal(t, "filer-meta", own.GetCollection())
+	assert.Equal(t, "001", own.GetReplication())
+	assert.Equal(t, uint32(2), own.GetWritableVolumeCount())
+	assert.Equal(t, "mydata", shared.GetCollection())
+	assert.Empty(t, shared.GetReplication())
+	assert.Zero(t, shared.GetWritableVolumeCount(), "the shared collection keeps its own growth count")
+}
+
+func TestMetaLogAssignWithoutOwnCollection(t *testing.T) {
+	f := &Filer{metaLogCollection: "mydata", metaLogVolumeGrowthCount: 2}
+	requests := f.metaLogAssignRequests(string(appendTestLog), 1)
+	require.Len(t, requests, 1)
+	assert.Equal(t, "mydata", requests[0].Collection)
+	assert.Zero(t, requests[0].WritableVolumeCount, "the growth count is only for the meta log collection")
+
+	f.metaLogTargetCollection = "mydata"
+	requests = f.metaLogAssignRequests(string(appendTestLog), 1)
+	require.Len(t, requests, 1)
+	assert.Equal(t, uint32(2), requests[0].WritableVolumeCount)
+}

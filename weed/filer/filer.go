@@ -78,6 +78,7 @@ type Filer struct {
 	// behaviour. Set via viper: filer.options.metaLog.collection / .replication.
 	metaLogTargetCollection       string
 	metaLogTargetReplication      string
+	metaLogVolumeGrowthCount      uint32
 	DefaultDiskType               string
 	MetaAggregator                *MetaAggregator
 	Signature                     int32
@@ -188,8 +189,10 @@ func NewFiler(masters pb.ServerDiscovery, dialOptions *DialOptions, filerHost pb
 	v := util.GetViper()
 	v.SetDefault("filer.options.metaLog.collection", "")
 	v.SetDefault("filer.options.metaLog.replication", "")
+	v.SetDefault("filer.options.metaLog.volumeGrowthCount", 2)
 	f.metaLogTargetCollection = v.GetString("filer.options.metaLog.collection")
 	f.metaLogTargetReplication = v.GetString("filer.options.metaLog.replication")
+	f.metaLogVolumeGrowthCount = v.GetUint32("filer.options.metaLog.volumeGrowthCount")
 	if f.metaLogTargetCollection != "" {
 		glog.V(0).Infof("system metadata logs will be stored in collection %q", f.metaLogTargetCollection)
 	}
