@@ -622,8 +622,14 @@ func (mc *MetaCache) entryVersionBlocksLocked(ctx context.Context, fp util.FullP
 		// event can correct it.
 		return false
 	}
-	if !tombstone && !mc.entryExistsLocked(ctx, fp) {
+	entry, err := mc.localStore.FindEntry(ctx, fp)
+	live := err == nil && entry != nil && !isTtlExpired(entry)
+	if !tombstone && !live {
 		recordTsNs = 0
+	}
+	// A live entry reflects its own commit, even under an older listing floor.
+	if live && entry.CommitTsNs > recordTsNs {
+		recordTsNs = entry.CommitTsNs
 	}
 	floorTsNs := mc.entryVersionFloorLocked(fp, recordTsNs)
 	if removal && !tombstone {
