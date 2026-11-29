@@ -14,6 +14,7 @@ import (
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/layout"
 	"github.com/seaweedfs/seaweed-block/core/lifecycle"
 	control "github.com/seaweedfs/seaweed-block/core/rpc/control"
+	"github.com/seaweedfs/seaweed-block/core/rpc/lifecycleclient"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -252,6 +253,9 @@ func TestARealCatalogRestoreOfARestoreTargetLeavesNothing(t *testing.T) {
 	_, err := svc.CreateVolume(context.Background(), &control.CreateVolumeRequest{VolumeId: "t2", SourceVolume: "t", SourceSnapshot: "copy", CreateRequestId: "restore-t2"})
 	if status.Code(err) != codes.FailedPrecondition || !strings.Contains(err.Error(), "another volume's chunks") {
 		t.Fatalf("restore of a restore target's snapshot: %v; want FailedPrecondition naming the foreign chunks", err)
+	}
+	if r := lifecycleclient.Reason(err); r != lifecycleclient.ReasonRestoreSourceNotOwn {
+		t.Fatalf("the foreign-source refusal carries reason %q; want %q (typed, for clients)", r, lifecycleclient.ReasonRestoreSourceNotOwn)
 	}
 	if rec, ok := h.Lifecycle().Volumes.GetVolume("t2"); ok {
 		t.Fatalf("the refused restore left the record %+v", rec)

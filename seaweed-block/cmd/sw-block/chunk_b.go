@@ -130,6 +130,9 @@ func (c *bCommand) run(args []string, writes bool, refs func() error, do func(co
 		return chunkFail(name, c.stdout, c.stderr, ops.VolumeStatusExitInvalid, codeBadRequestCLI, err.Error(), false)
 	}
 	if err := refs(); err != nil {
+		if status.Code(err) == codes.NotFound { // the master does not know the volume
+			return chunkFail(name, c.stdout, c.stderr, chunkExitFailed, "volume_not_found", err.Error(), false)
+		}
 		return chunkFail(name, c.stdout, c.stderr, ops.VolumeStatusExitInvalid, codeBadRequestCLI, err.Error(), false)
 	}
 	cat, closeFn, exit := bCatalog(name, c.filer, c.base, writes, c.timeout, c.stdout, c.stderr)
@@ -281,6 +284,9 @@ func chunkRestore(args []string, stdout, stderr io.Writer) int {
 		case codes.InvalidArgument:
 			return chunkFail("restore", stdout, stderr, ops.VolumeStatusExitInvalid, codeBadRequestCLI, err.Error(), false)
 		case codes.FailedPrecondition:
+			if lifecycleclient.Reason(err) == lifecycleclient.ReasonRestoreSourceNotOwn {
+				return chunkFail("restore", stdout, stderr, chunkExitFailed, layoutCode(layout.ErrForeignSource), err.Error(), false)
+			}
 			return chunkFail("restore", stdout, stderr, chunkExitFailed, "not_admitted", err.Error(), false)
 		case codes.Unavailable, codes.DeadlineExceeded:
 			return chunkFail("restore", stdout, stderr, chunkExitFailed, codeUnavailableCLI, err.Error(), true)
