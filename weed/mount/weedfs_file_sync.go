@@ -577,7 +577,7 @@ const maxContentFlushMerges = 3
 // space). Everything else keeps the stored value. A local truncation keeps
 // the handle's size and clips stored chunks at the lowest size truncated to
 // (truncatedTo, or -1); otherwise the stored size stands unless the handle
-// changed its size or wrote past it.
+// changed its size or wrote past it. A time both sides moved keeps the later.
 // A different file at the path, inline content changed on both sides,
 // inline content next to chunks (reads stop at the inline bytes), a manifest
 // across the truncate (its members keep their sizes), a local truncate across
@@ -663,7 +663,11 @@ func mergeContentEntry(stored, base, local, sent *filer_pb.Entry, truncatedTo in
 	fields := m.Descriptor().Fields()
 	for i := 0; i < fields.Len(); i++ {
 		fd := fields.Get(i)
-		if fd.Name() == "file_size" || l.Get(fd).Equal(b.Get(fd)) {
+		switch fd.Name() {
+		case "file_size", "mtime", "mtime_ns", "ctime", "ctime_ns":
+			continue
+		}
+		if l.Get(fd).Equal(b.Get(fd)) {
 			continue
 		}
 		if s.Has(fd) {
@@ -671,6 +675,14 @@ func mergeContentEntry(stored, base, local, sent *filer_pb.Entry, truncatedTo in
 		} else {
 			m.Clear(fd)
 		}
+	}
+
+	sa, sn := stored.GetAttributes(), sent.GetAttributes()
+	if takesHandleTime(fuseTime(sa.GetMtime(), sa.GetMtimeNs()), fuseTime(baseAttrs.Mtime, baseAttrs.MtimeNs), fuseTime(localAttrs.Mtime, localAttrs.MtimeNs), fuseTime(sn.GetMtime(), sn.GetMtimeNs())) {
+		merged.Attributes.Mtime, merged.Attributes.MtimeNs = sn.GetMtime(), sn.GetMtimeNs()
+	}
+	if takesHandleTime(fuseTime(sa.GetCtime(), sa.GetCtimeNs()), fuseTime(baseAttrs.Ctime, baseAttrs.CtimeNs), fuseTime(localAttrs.Ctime, localAttrs.CtimeNs), fuseTime(sn.GetCtime(), sn.GetCtimeNs())) {
+		merged.Attributes.Ctime, merged.Attributes.CtimeNs = sn.GetCtime(), sn.GetCtimeNs()
 	}
 
 	for k, v := range local.Extended {
@@ -696,6 +708,17 @@ func mergeContentEntry(stored, base, local, sent *filer_pb.Entry, truncatedTo in
 		return nil, false
 	}
 	return merged, true
+}
+
+// takesHandleTime reports whether a merge takes the time the handle sends:
+// the handle moved it since base, and no peer moved it later. A delayed flush
+// must not move a peer's time back.
+func takesHandleTime(stored, base, local, sent time.Time) bool {
+	return !local.Equal(base) && (stored.Equal(base) || !stored.After(sent))
+}
+
+func fuseTime(sec int64, nsec int32) time.Time {
+	return time.Unix(sec, int64(nsec))
 }
 
 // sameContentFile reports whether stored is still the regular file base was:

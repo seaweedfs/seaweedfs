@@ -463,6 +463,41 @@ func TestMergeContentEntry(t *testing.T) {
 	}
 }
 
+// A delayed flush keeps the later of two moved times, and a time only the
+// handle moved, even back.
+func TestMergeContentEntryKeepsLaterTime(t *testing.T) {
+	base := flushConditionEntry(1)
+	base.Attributes.Mtime, base.Attributes.Ctime = 100, 100
+	stored := proto.Clone(base).(*filer_pb.Entry)
+	stored.Chunks = append(stored.Chunks, &filer_pb.FileChunk{Fid: &filer_pb.FileId{VolumeId: 1, FileKey: 9, Cookie: 1}, Offset: 1, Size: 1, ModifiedTsNs: 9})
+	stored.Attributes.Mtime, stored.Attributes.MtimeNs = 300, 5
+	stored.Attributes.Ctime, stored.Attributes.CtimeNs = 300, 5
+	local := proto.Clone(base).(*filer_pb.Entry)
+	local.Chunks = append(local.Chunks, &filer_pb.FileChunk{Fid: &filer_pb.FileId{VolumeId: 1, FileKey: 7, Cookie: 1}, Offset: 2, Size: 1, ModifiedTsNs: 7})
+	local.Attributes.Mtime, local.Attributes.MtimeNs = 300, 1
+	local.Attributes.Ctime, local.Attributes.CtimeNs = 200, 0
+
+	merged, ok := mergeContentEntry(stored, base, local, local, -1, false)
+	if !ok {
+		t.Fatal("not merged")
+	}
+	if a := merged.Attributes; a.Mtime != 300 || a.MtimeNs != 5 || a.Ctime != 300 || a.CtimeNs != 5 {
+		t.Fatalf("delayed flush moved times back: mtime %d.%d ctime %d.%d", a.Mtime, a.MtimeNs, a.Ctime, a.CtimeNs)
+	}
+
+	local.Attributes.Mtime, local.Attributes.MtimeNs = 400, 0
+	if merged, _ = mergeContentEntry(stored, base, local, local, -1, false); merged.Attributes.Mtime != 400 || merged.Attributes.MtimeNs != 0 {
+		t.Fatalf("later local mtime not kept: %d.%d", merged.Attributes.Mtime, merged.Attributes.MtimeNs)
+	}
+
+	peerChmod := proto.Clone(base).(*filer_pb.Entry)
+	peerChmod.Attributes.FileMode = 0600
+	local.Attributes.Mtime, local.Attributes.MtimeNs = 50, 0
+	if merged, _ = mergeContentEntry(peerChmod, base, local, local, -1, false); merged.Attributes.Mtime != 50 {
+		t.Fatalf("mtime only the handle set: %d", merged.Attributes.Mtime)
+	}
+}
+
 // A miss on state no peer changed is republished once against the stored
 // entry: a rename while open, or a filer uid the local id mapping cannot
 // reproduce (newInvalidateTestWFS maps local 1000 to filer 2000).
