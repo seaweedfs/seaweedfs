@@ -22,11 +22,15 @@ import (
 
 type maintenanceDiagnosticFiler struct {
 	chunkstore.Filer
-	fail atomic.Bool
+	fail   atomic.Bool
+	absent bool
 }
 
 func (f *maintenanceDiagnosticFiler) LookupEntry(ctx context.Context, dir, name string) (*filerpb.Entry, error) {
 	if name == layout.HeadName && f.fail.Swap(false) {
+		if f.absent {
+			return nil, nil
+		}
 		return nil, errors.New("diagnostic read unavailable")
 	}
 	return f.Filer.LookupEntry(ctx, dir, name)
@@ -63,7 +67,7 @@ func maintenanceJSON(t *testing.T, p *durable.DurableProvider) map[string]any {
 }
 
 func TestMaintenanceStatusRealPassAndTimeout(t *testing.T) {
-	for _, kind := range []string{"completed", "reachable", "metadata-only", "head-unread", "retention-only", "timeout"} {
+	for _, kind := range []string{"completed", "reachable", "metadata-only", "head-unread", "head-absent", "retention-only", "timeout"} {
 		t.Run(kind, func(t *testing.T) {
 			timeout := kind == "timeout"
 			ctx := context.Background()
@@ -71,9 +75,9 @@ func TestMaintenanceStatusRealPassAndTimeout(t *testing.T) {
 			cfg := durable.ProviderConfig{Impl: durable.ImplWALStoreChunk, StorageRoot: t.TempDir(), BlockSize: 4096, NumBlocks: 256, ChunkBlocks: 16, ChunkMaintenanceInterval: time.Hour, ChunkMaintenanceTimeout: 100 * time.Millisecond, ChunkStagger: true}
 			fixture.Configure(&cfg)
 			var p *durable.DurableProvider
-			diagnosticFiler := &maintenanceDiagnosticFiler{Filer: fixture.Filer}
+			diagnosticFiler := &maintenanceDiagnosticFiler{Filer: fixture.Filer, absent: kind == "head-absent"}
 			maintenanceCatalog := fixture.Catalog
-			if kind == "head-unread" {
+			if kind == "head-unread" || kind == "head-absent" {
 				var e error
 				maintenanceCatalog, e = chunkstore.NewBCatalog(diagnosticFiler, fixture.Blobs, "/provider-test")
 				if e != nil {
@@ -89,7 +93,7 @@ func TestMaintenanceStatusRealPassAndTimeout(t *testing.T) {
 				if e != nil {
 					return nil, e
 				}
-				if kind == "head-unread" {
+				if kind == "head-unread" || kind == "head-absent" {
 					return maintenanceDiagnosticCleaner{layoutCleaner: r.(layoutCleaner), filer: diagnosticFiler}, nil
 				}
 				return r.(layoutCleaner), nil
@@ -242,7 +246,7 @@ func TestMaintenanceStatusRealPassAndTimeout(t *testing.T) {
 				return
 			}
 			expectedGen := before.Gen + 1
-			if kind == "head-unread" {
+			if kind == "head-unread" || kind == "head-absent" {
 				expectedGen = 0
 				if last["error"] != "" || !strings.Contains(last["headGenError"].(string), "HEAD generation not read") {
 					t.Fatalf("missing diagnostic: %v", last)
