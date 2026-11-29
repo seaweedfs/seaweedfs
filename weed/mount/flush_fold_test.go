@@ -163,14 +163,14 @@ func TestMergeTakesAFailedFlushsFoldForItsOwn(t *testing.T) {
 	fh.baseEntry.Store(base)
 	fh.noteFailedFlush(fold, nil)
 	mark := fh.markSince(base)
-	require.Len(t, mark.folds, 1)
+	require.Len(t, mark.failed, 1)
 	merged, ok := mergeContentEntry(mark.unfoldOwn(stored, local), base, local, local, 0, false)
 	require.True(t, ok)
 	require.Equal(t, referenceCounts(written), referenceCounts(merged.Chunks))
 	require.Equal(t, local.Attributes.FileSize, merged.Attributes.FileSize)
 
 	fh.adoptPeerBase(stored)
-	require.Empty(t, fh.markSince(stored).folds)
+	require.Empty(t, fh.markSince(stored).failed)
 }
 
 // foldMergeFiler keeps the stored entry and its IF_ENTRY_EQUAL condition like
@@ -308,7 +308,7 @@ func testFlushRetryAfterLostAnswer(t *testing.T, failLookups int32) {
 	fake.failLookups.Store(failLookups)
 	if failLookups > 0 {
 		require.NotEqual(t, fuse.OK, wfs.doFlush(context.Background(), fh, 1000, 20, false, 0))
-		require.Len(t, fh.markSince(fh.baseEntry.Load()).folds, 1, "the fold the filer may hold is kept")
+		require.Len(t, fh.markSince(fh.baseEntry.Load()).failed, 1, "the fold the filer may hold is kept")
 	}
 	require.Equal(t, fuse.OK, wfs.doFlush(context.Background(), fh, 1000, 20, false, 0))
 	require.True(t, fake.lost.Load(), "the first commit's answer was dropped")
@@ -321,25 +321,50 @@ func testFlushRetryAfterLostAnswer(t *testing.T, failLookups int32) {
 // the handle then truncates them away. The next flush is refused over the
 // stored chunks, which are the handle's own cut writes, not a peer's: it must
 // publish the truncate instead of refusing the merge.
-// With the handle's folds full, the merge reads the fold it did not keep.
+// When the filer folded the chunks itself, the merge reads its manifest.
 func TestFlushAfterLostAnswerTakesItsOwnTruncate(t *testing.T) {
 	for _, c := range []struct {
-		n         int
-		foldsFull bool
+		n          int
+		filerFolds bool
 	}{{1, false}, {filer.SmallChunkManifestBatch + 4, false}, {filer.SmallChunkManifestBatch + 4, true}} {
-		t.Run(fmt.Sprintf("%d appended, folds full %v", c.n, c.foldsFull), func(t *testing.T) {
-			testFlushAfterLostAnswerTakesItsOwnTruncate(t, c.n, c.foldsFull)
+		t.Run(fmt.Sprintf("%d appended, filer folds %v", c.n, c.filerFolds), func(t *testing.T) {
+			testFlushAfterLostAnswerTakesItsOwnTruncate(t, c.n, c.filerFolds)
 		})
 	}
 }
 
-func testFlushAfterLostAnswerTakesItsOwnTruncate(t *testing.T, n int, foldsFull bool) {
+// refoldingLostAnswerFiler assigns no volume, so the mount cannot fold, and
+// folds a create before lostAnswerFiler stores it.
+type refoldingLostAnswerFiler struct {
+	*lostAnswerFiler
+	saver foldMergeSaver
+}
+
+func (s *refoldingLostAnswerFiler) AssignVolume(ctx context.Context, req *filer_pb.AssignVolumeRequest) (*filer_pb.AssignVolumeResponse, error) {
+	return &filer_pb.AssignVolumeResponse{Error: "no writable volumes"}, nil
+}
+
+func (s *refoldingLostAnswerFiler) CreateEntry(ctx context.Context, r *filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error) {
+	r = proto.Clone(r).(*filer_pb.CreateEntryRequest)
+	folded, err := filer.MaybeManifestize(s.saver.save, nil, r.Entry.Chunks)
+	if err != nil {
+		return nil, err
+	}
+	r.Entry.Chunks = folded
+	return s.lostAnswerFiler.CreateEntry(ctx, r)
+}
+
+func testFlushAfterLostAnswerTakesItsOwnTruncate(t *testing.T, n int, filerFolds bool) {
 	wfs := newInvalidateTestWFS(t)
 	wfs.option.ConcurrentWriters = 4
 	wfs.option.uniqueCacheDirForWrite = t.TempDir()
 	wfs.concurrentWriters = util.NewLimitedConcurrentExecutor(4)
 	fake := &lostAnswerFiler{foldMergeFiler: foldMergeFiler{volume: newVolumeStub(t)}}
-	startFakeFiler(t, wfs, fake)
+	var server filer_pb.SeaweedFilerServer = fake
+	if filerFolds {
+		server = &refoldingLostAnswerFiler{lostAnswerFiler: fake, saver: foldMergeSaver{saved: 500}}
+	}
+	startFakeFiler(t, wfs, server)
 	wfs.option.VolumeServerAccess = "direct"
 	wfs.filerClient = wdclient.NewFilerClient(wfs.option.FilerAddresses, wfs.option.GrpcDialOption, "")
 
@@ -358,10 +383,7 @@ func testFlushAfterLostAnswerTakesItsOwnTruncate(t *testing.T, n int, foldsFull 
 	fh.baseEntry.Store(observed)
 	fh.RememberPath(util.FullPath("/dir/file"))
 	fh.dirtyMetadata = true
-	if foldsFull {
-		for i := 0; i < maxFailedFolds; i++ {
-			fh.noteFailedFlush(&chunkFold{manifests: map[string]bool{fmt.Sprint("unseen", i): true}}, nil)
-		}
+	if filerFolds {
 		written := proto.Clone(live).(*filer_pb.Entry).Chunks
 		saved := truncateManifestResolver
 		t.Cleanup(func() { truncateManifestResolver = saved })
@@ -399,9 +421,9 @@ func (s *noAnswerFiler) CreateEntry(ctx context.Context, r *filer_pb.CreateEntry
 	return nil, status.Error(codes.Internal, "store stalled")
 }
 
-// Flushes that keep failing without an answer keep at most maxFailedFolds
-// folds, and the later ones still fold.
-func TestFailedFlushesKeepBoundedFolds(t *testing.T) {
+// Flushes that keep failing without an answer keep at most maxFailedFlushes
+// records, and the later ones still fold.
+func TestFailedFlushesKeepBoundedRecords(t *testing.T) {
 	const n = filer.SmallChunkManifestBatch + 4
 	wfs := newInvalidateTestWFS(t)
 	wfs.option.ConcurrentWriters = 4
@@ -432,15 +454,15 @@ func TestFailedFlushesKeepBoundedFolds(t *testing.T) {
 	metadataFlushSleep = func(context.Context, time.Duration) {}
 	t.Cleanup(func() { metadataFlushSleep = oldSleep })
 
-	for i := 0; i < maxFailedFolds && len(fh.markSince(observed).folds) < maxFailedFolds; i++ {
+	for i := 0; i < maxFailedFlushes && len(fh.markSince(observed).failed) < maxFailedFlushes; i++ {
 		require.NotEqual(t, fuse.OK, wfs.doFlush(context.Background(), fh, 1000, 20, false, 0))
 	}
-	require.Len(t, fh.markSince(observed).folds, maxFailedFolds)
+	require.Len(t, fh.markSince(observed).failed, maxFailedFlushes)
 	assigns := fake.assigns.Load()
 	for i := 0; i < 2; i++ {
 		require.NotEqual(t, fuse.OK, wfs.doFlush(context.Background(), fh, 1000, 20, false, 0))
 	}
-	require.Len(t, fh.markSince(observed).folds, maxFailedFolds)
+	require.Len(t, fh.markSince(observed).failed, maxFailedFlushes)
 	require.Greater(t, fake.assigns.Load(), assigns)
 }
 

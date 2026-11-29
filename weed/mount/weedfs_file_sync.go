@@ -518,16 +518,16 @@ func (wfs *WFS) createContentEntry(ctx context.Context, fh *FileHandle, request 
 		guard = &filer_pb.WriteCondition_Clause{Kind: filer_pb.WriteCondition_IF_ENTRY_EQUAL, ExpectedEntry: expected}
 	}
 	sent := request.Entry
-	// A failed flush keeps what it sent to tell it from a peer's chunks. Only
-	// the first request carries the flush's fold: unless the filer refused its
-	// only send, the filer may hold the fold's manifests.
-	foldSends, foldRefused := 0, false
+	// A failed flush the filer may have stored keeps what it sent, to tell it
+	// from a peer's chunks. Only the first request carries the flush's fold:
+	// unless the filer refused its only send, the filer may hold its manifests.
+	foldSends, foldRefused, mayStore := 0, false, false
 	defer func() {
-		if err == nil {
+		if err == nil || !mayStore {
 			return
 		}
 		kept := fold
-		if foldSends == 0 || foldSends == 1 && foldRefused {
+		if foldSends == 1 && foldRefused {
 			kept = nil
 		}
 		fh.noteFailedFlush(kept, fold.unfoldChunks(sent.Chunks))
@@ -547,6 +547,7 @@ func (wfs *WFS) createContentEntry(ctx context.Context, fh *FileHandle, request 
 				foldSends++
 				foldRefused = filer_pb.IsFilerVerdict(callErr)
 			}
+			mayStore = mayStore || callErr != nil && !filer_pb.IsFilerVerdict(callErr)
 			return callErr
 		})
 		if err == nil && request.Entry != sent {
@@ -598,7 +599,7 @@ func (wfs *WFS) lookupRefusedEntry(ctx context.Context, dir, name string) (store
 // expandStoredManifests returns stored with each manifest base and local lack
 // replaced by the chunks it holds, or nil when it has none or one cannot be
 // read. A fold changes no content, and the handle cannot name every fold of
-// its own chunks: one past maxFailedFolds, or one the filer made.
+// its own chunks: one the filer made, or one past maxFailedFlushes.
 func (wfs *WFS) expandStoredManifests(ctx context.Context, path util.FullPath, stored, base, local *filer_pb.Entry) *filer_pb.Entry {
 	known := make(map[string]bool, len(base.GetChunks())+len(local.GetChunks()))
 	for _, e := range []*filer_pb.Entry{base, local} {
