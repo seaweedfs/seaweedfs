@@ -406,8 +406,8 @@ sw-block ops workspace force-move --master MASTER --volume v1 \
 
 `--dry-run` writes nothing; it shows whether the move is admitted and, if not,
 `admissible at <time>, master clock`. Exit 0 means the check ran, admitted
-or not; read `admitted` from `--json` before moving. The same barrier as above applies; there
-is no bypass. Add `--json` to either the dry-run or real command for one JSON
+or not; read `admitted` from `--json` before moving. The same barrier as above
+applies; there is no bypass. Add `--json` to either the dry-run or real command for one JSON
 answer: `admitted` (boolean), `until` (UTC RFC3339Nano barrier time when known
 and not admitted, otherwise `""`), `code` (gRPC refusal code name such as
 `FailedPrecondition`, or `""` on success), and `move_id` once a matching issued
