@@ -353,7 +353,10 @@ blockmaster grants the lease again only after a barrier: the stored lease horizo
 (up to 45 s after the last renewal) and the last grant, each plus
 `--workspace-max-clock-skew` (default `20s`). With the defaults that is at most
 **65 seconds after the process stopped**; if blockmaster restarted meanwhile, also at
-least 50 seconds (30 s plus the skew) after that restart, whichever is later. The
+least 50 seconds (30 s plus the skew) after that restart, whichever is later. That
+floor applies only to a lease that expired (this case) and to a forced move to another
+holder: a live holder still inside its lease renews at once after a blockmaster
+restart, at the same epoch, with no wait. The
 refusal says when: `workspace lease: renewal failed after ...: workspace forced move
 lease expiry plus clock-skew margin has not elapsed (re-grant refused until <time>, in
 <duration>)`. The process sleeps until just after that time (then polls every 200 ms
