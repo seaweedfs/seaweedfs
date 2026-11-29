@@ -113,7 +113,7 @@ func TestProcedureKillDuringPlainDetachThenCompleteHandoff(t *testing.T) {
 	env.requireCutCrashImage(t, "s2", 'B')
 	verified, _ := env.h.command(t, "ops", "chunk", "verify", "--volume", "v1",
 		"--chunk-filer", env.cluster.filerGRPC, "--chunk-path", env.chunkPath,
-		"--depth", "data", "--timeout", "60s", "--bytes-per-sec", "0")
+		"--depth", "data", "--timeout", "60s")
 	var result layout.VerifyResult
 	if err := json.Unmarshal([]byte(verified), &result); err != nil || !result.Complete ||
 		len(result.Findings) != 0 || result.Chunks == 0 {
