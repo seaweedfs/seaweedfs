@@ -183,13 +183,24 @@ func (s3a *S3ApiServer) PutObjectHandler(w http.ResponseWriter, r *http.Request)
 	}
 
 	objectContentType := r.Header.Get("Content-Type")
-	if strings.HasSuffix(object, "/") {
-		// A body declared larger than a marker holds is refused before any of it
-		// is read. One of unknown length is checked as it is read, below.
-		if directoryMarkerBodySize(r) > maxDirectoryMarkerContentSize {
+	isDirectoryMarker := strings.HasSuffix(object, "/")
+	if isDirectoryMarker && directoryMarkerBodySize(r) > maxDirectoryMarkerContentSize {
+		// Past what a marker holds, only a versioned write keeps the key whole.
+		// Otherwise the body is refused before any of it is read; one of unknown
+		// length is checked as it is read, below.
+		versioningState, vErr := s3a.getVersioningState(bucket)
+		if vErr != nil && !errors.Is(vErr, filer_pb.ErrNotFound) {
+			glog.Errorf("PutObjectHandler: failed to check versioning for bucket %s: %v", bucket, vErr)
+			s3err.WriteErrorResponse(w, r, s3err.ErrInternalError)
+			return
+		}
+		if versioningState != s3_constants.VersioningEnabled {
 			s3err.WriteErrorResponse(w, r, s3err.ErrEntityTooLarge)
 			return
 		}
+		isDirectoryMarker = false
+	}
+	if isDirectoryMarker {
 		// The filer mkdir below would implicitly create a missing bucket, so gate it
 		// on the same auto-create policy as regular uploads.
 		if err := s3a.checkBucket(r, bucket); err == s3err.ErrNoSuchBucket {
@@ -484,11 +495,12 @@ func (s3a *S3ApiServer) PutObjectHandler(w http.ResponseWriter, r *http.Request)
 	writeSuccessResponseEmpty(w, r)
 }
 
-// maxDirectoryMarkerContentSize is the most content a "dir/" key can carry. The
+// maxDirectoryMarkerContentSize is the most content a "dir/" marker can carry. The
 // key is stored as the filer directory itself, its content inline in the entry,
 // where every listing of the parent and every metadata subscriber receives it.
-// The regular upload path cannot take a larger body either: it names the entry
-// by the last path element, so "dir/" would land on the object "dir/dir".
+// Only a versioning-enabled bucket takes a larger body, as a versioned object:
+// the unversioned paths name the entry by the last path element, so "dir/"
+// would land on the object "dir/dir".
 const maxDirectoryMarkerContentSize = 1024
 
 // directoryMarkerBodySize is the length the body of a "dir/" PUT declares, or -1

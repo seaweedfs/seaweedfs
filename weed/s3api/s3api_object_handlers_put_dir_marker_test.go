@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/gorilla/mux"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"github.com/stretchr/testify/require"
@@ -212,4 +213,23 @@ func TestPutObjectDirectoryKeyKeepsMarkerUpToLimit(t *testing.T) {
 			})
 		}
 	}
+}
+
+// A suspended bucket writes the null version of "dir/" through the unversioned
+// path, which would land on "dir/dir", so a body past what a marker holds is
+// refused there too. Only a versioning-enabled bucket stores it, as a version.
+func TestPutObjectDirectoryKeyLargerThanMarkerInSuspendedBucket(t *testing.T) {
+	s3a, filer, volume := newHeaderTestServer(t, s3_constants.VersioningSuspended)
+	req, probe := newDirKeyPut(dirKeyBodyRequests[0].new, bytes.Repeat([]byte("v"), 2000))
+
+	s3a.PutObjectHandler(probe, req)
+
+	apiErr := s3err.GetAPIError(s3err.ErrEntityTooLarge)
+	require.Equal(t, apiErr.HTTPStatusCode, probe.Code, probe.Body.String())
+	require.Zero(t, probe.readAtDrain, "body bytes read before refusing a declared length")
+	require.Zero(t, volume.storedCount(), "chunks stored on the volume server")
+	filer.mu.Lock()
+	defer filer.mu.Unlock()
+	require.Nil(t, filer.entries["/buckets/b/dir"], "directory marker created")
+	require.Nil(t, filer.entries["/buckets/b/dir/dir"], "PUT dir/ created the object dir/dir")
 }
