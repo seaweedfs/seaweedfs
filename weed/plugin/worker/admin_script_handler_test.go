@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/seaweedfs/seaweedfs/weed/cluster/maintenance"
 	"github.com/seaweedfs/seaweedfs/weed/pb/plugin_pb"
 	"github.com/seaweedfs/seaweedfs/weed/security"
 	"github.com/seaweedfs/seaweedfs/weed/util"
@@ -165,5 +166,16 @@ func TestAdminScriptDetectCreatesProposalWhenIntervalElapsed(t *testing.T) {
 	}
 	if sender.complete == nil || !sender.complete.Success || sender.complete.TotalProposals != 1 {
 		t.Fatalf("unexpected completion message: %+v", sender.complete)
+	}
+}
+
+func TestDefaultScriptsLeaveLogPurgeToItsJob(t *testing.T) {
+	for name, script := range map[string]string{
+		"admin_script": defaultAdminScript,
+		"master":       maintenance.DefaultMasterMaintenanceScripts,
+	} {
+		if strings.Contains(script, "fs.log.purge") {
+			t.Errorf("%s default script still purges the metadata log:\n%s", name, script)
+		}
 	}
 }
