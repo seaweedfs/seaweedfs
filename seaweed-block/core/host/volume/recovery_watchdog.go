@@ -16,7 +16,7 @@ import (
 //
 // A replica that holds the PRIMARY assignment but whose local recovery
 // has not produced the engine's promotion-ready fact within the recover
-// timeout reports an explicit unhealthy fact (Eligible=false plus a typed
+// inactivity window reports an explicit unhealthy fact (Eligible=false plus a typed
 // reason) instead of staying silently not-ready, so the master fails over
 // at once to a peer that passes the promotion evidence gate, or, with no
 // qualifying peer, promotes nobody and surfaces the reason.
@@ -24,8 +24,9 @@ import (
 //   - Scope: only a primary-assigned replica is flagged. A supporting
 //     replica in a long catch-up is not; its catch-up state (elapsed,
 //     lag) is visible in /status instead.
-//   - The timeout runs from the primary assignment in this incarnation
-//     (a new primary epoch restarts it).
+//   - The window starts at the primary assignment in this incarnation and
+//     advances only on a new (phase, cumulative completed work) high-water mark.
+//     A new primary epoch restarts the window, not the process's work frontier.
 //   - recovery_timeout latches until a fresh promotion-ready fact clears
 //     it (Eligible=true, reason empty). An epoch that already moved
 //     stays moved: the master decides that, not the volume.
@@ -59,8 +60,7 @@ const (
 	// directory and re-add it.
 	UnhealthyRebuildRetainedBase = "rebuild_retained_base"
 
-	// DefaultRecoverTimeout matches blockmaster's default freshness
-	// window.
+	// DefaultRecoverTimeout is the shared recovery/attach inactivity window.
 	DefaultRecoverTimeout = 30 * time.Second
 )
 
@@ -77,6 +77,9 @@ type recoveryWatchdog struct {
 	supportingEpoch uint64
 	timedOut        bool // recovery_timeout latched until a ready fact
 	readySeen       bool // promotion-ready once in this primary assignment: disarmed
+	progressPhase   storage.RecoveryPhase
+	progressDone    uint64
+	lastProgress    time.Time
 }
 
 func newRecoveryWatchdog(timeout time.Duration) *recoveryWatchdog {
@@ -84,6 +87,30 @@ func newRecoveryWatchdog(timeout time.Duration) *recoveryWatchdog {
 		timeout = DefaultRecoverTimeout
 	}
 	return &recoveryWatchdog{timeout: timeout, now: time.Now}
+}
+
+// ReportRecoveryProgress observes completed startup work; it grants no readiness.
+func (h *Host) ReportRecoveryProgress(phase storage.RecoveryPhase, done uint64) {
+	if h == nil || h.wd == nil || phase < storage.RecoveryOpenMap || phase > storage.RecoveryAttach || done == 0 {
+		return
+	}
+	w := h.wd
+	// Lock order: storage barriers -> watchdog.mu. Nothing under this lock
+	// calls storage or waits for storage; the callback only records a frontier.
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if phase < w.progressPhase || (phase == w.progressPhase && done <= w.progressDone) {
+		return
+	}
+	now := w.now()
+	since := w.primarySince
+	if w.lastProgress.After(since) {
+		since = w.lastProgress
+	}
+	if !w.primarySince.IsZero() && !w.readySeen && now.Sub(since) >= w.timeout {
+		w.timedOut = true
+	}
+	w.progressPhase, w.progressDone, w.lastProgress = phase, done, now
 }
 
 // primaryAssigned records a primary assignment for this replica. A new
@@ -152,7 +179,11 @@ func (w *recoveryWatchdog) reason(ready bool, readyEpoch uint64, roleAdmissionFa
 	if w.readySeen {
 		return "", false
 	}
-	if !w.timedOut && w.now().Sub(w.primarySince) >= w.timeout {
+	since := w.primarySince
+	if w.lastProgress.After(since) {
+		since = w.lastProgress
+	}
+	if !w.timedOut && w.now().Sub(since) >= w.timeout {
 		w.timedOut, fired = true, true
 	}
 	if w.timedOut {
@@ -195,7 +226,7 @@ func (h *Host) unhealthyReason(fact engine.PromotionReadyFact, ready bool) strin
 	local, _ := h.localRecoveryReason.Load().(string)
 	reason, fired := h.wd.reason(ready, fact.Epoch, failed, local)
 	if fired {
-		h.log.Printf("blockvolume: volume %s primary assignment epoch=%d not promotion-ready after %s: reporting unhealthy (%s)",
+		h.log.Printf("blockvolume: volume %s primary assignment epoch=%d has no new recovery/attach work for %s: reporting unhealthy (%s)",
 			h.cfg.VolumeID, h.wd.epoch(), h.wd.timeout, UnhealthyRecoveryTimeout)
 	}
 	return reason

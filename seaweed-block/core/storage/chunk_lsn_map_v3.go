@@ -147,6 +147,10 @@ func mapReadAtV3(f *os.File, off, n, size uint64) ([]byte, error) {
 // readChunkLSNMapV3 checks the descriptor tuple and every immutable dependency
 // before returning any entries. No corrupt root is treated as an empty map.
 func readChunkLSNMapV3(f *os.File, d descriptorV3, cb uint64) ([]chunkLSNEntryV3, []mapPageRefV3, error) {
+	return readChunkLSNMapV3Progress(f, d, cb, nil)
+}
+
+func readChunkLSNMapV3Progress(f *os.File, d descriptorV3, cb uint64, progress *recoveryReporter) ([]chunkLSNEntryV3, []mapPageRefV3, error) {
 	s, e := mapShapeForV3(d, cb)
 	if e != nil {
 		return nil, nil, e
@@ -213,6 +217,9 @@ func readChunkLSNMapV3(f *os.File, d descriptorV3, cb uint64) ([]chunkLSNEntryV3
 			entries = append(entries, chunkLSNEntryV3{LSN: lsn, Unknown: q[8] == 1})
 		}
 		refs = append(refs, r)
+		if progress != nil {
+			progress.advance(count)
+		}
 	}
 	return entries, refs, nil
 }
@@ -285,11 +292,15 @@ func createChunkLSNMapV3(path string, d descriptorV3, cb uint64) (*chunkLSNMapV3
 // Open validates the selected generation before permitting any append. The
 // caller must also validate the fallback descriptor before serving/retiring.
 func openChunkLSNMapV3(path string, d descriptorV3, cb uint64) (*chunkLSNMapV3, *chunkMapCandidateV3, error) {
+	return openChunkLSNMapV3Progress(path, d, cb, nil)
+}
+
+func openChunkLSNMapV3Progress(path string, d descriptorV3, cb uint64, progress *recoveryReporter) (*chunkLSNMapV3, *chunkMapCandidateV3, error) {
 	f, e := os.OpenFile(path, os.O_RDWR, 0)
 	if e != nil {
 		return nil, nil, e
 	}
-	es, refs, e := readChunkLSNMapV3(f, d, cb)
+	es, refs, e := readChunkLSNMapV3Progress(f, d, cb, progress)
 	if e != nil {
 		f.Close()
 		return nil, nil, e

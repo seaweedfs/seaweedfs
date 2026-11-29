@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -290,6 +291,12 @@ func scanWALV3(fd *os.File, d descriptorV3) (walScanResultV3, error) {
 // Only an already-bound metadata factory can authorize a companion format.
 // Standalone scans retain the OSS-only discriminator check.
 func scanWALV3Accepted(fd *os.File, d descriptorV3, accept slotImplAcceptor) (walScanResultV3, error) {
+	return scanWALV3AcceptedProgress(context.Background(), fd, d, accept)
+}
+
+func scanWALV3AcceptedProgress(ctx context.Context, fd *os.File, d descriptorV3, accept slotImplAcceptor) (walScanResultV3, error) {
+	progress := newRecoveryReporter(ctx, RecoveryScan)
+	defer progress.finish()
 	r := walScanResultV3{Nonce: d.Nonce}
 	if err := d.validate(accept); err != nil {
 		return r, err
@@ -322,6 +329,9 @@ func scanWALV3Accepted(fd *os.File, d descriptorV3, accept slotImplAcceptor) (wa
 	r.Frontier = base
 	r.HighestLSN = base
 	for cursor := start; cursor < limit; {
+		if err := ctx.Err(); err != nil {
+			return r, err
+		}
 		remaining := d.WALSize - cursor%d.WALSize
 		if remaining < walEntryHeaderSizeV3 {
 			if remaining > limit-cursor {
@@ -379,6 +389,7 @@ func scanWALV3Accepted(fd *os.File, d descriptorV3, accept slotImplAcceptor) (wa
 			break
 		}
 		cursor += size
+		progress.advance(1)
 		r.End = cursor
 		if e.Type == walEntryPadding {
 			continue

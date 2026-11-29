@@ -178,6 +178,10 @@ func (p *descriptorPublisherV3) invalidateMapProofV3() error {
 // dependencies before any store background worker is started. Geometry is
 // subsequently checked by the chunk/provider caller against its configuration.
 func openDescriptorMapV3(path string, selected descriptorV3, fallback *descriptorV3) (*chunkLSNMapV3, *chunkMapCandidateV3, error) {
+	return openDescriptorMapV3Progress(path, selected, fallback, nil)
+}
+
+func openDescriptorMapV3Progress(path string, selected descriptorV3, fallback *descriptorV3, progress *recoveryReporter) (*chunkLSNMapV3, *chunkMapCandidateV3, error) {
 	if selected.MapRootLocator > math.MaxInt64-64 {
 		return nil, nil, ErrMapInvalid
 	}
@@ -192,7 +196,7 @@ func openDescriptorMapV3(path string, selected descriptorV3, fallback *descripto
 		return nil, nil, err
 	}
 	cb := binary.LittleEndian.Uint64(raw[:])
-	m, c, err := openChunkLSNMapV3(path, selected, cb)
+	m, c, err := openChunkLSNMapV3Progress(path, selected, cb, progress)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -201,7 +205,7 @@ func openDescriptorMapV3(path string, selected descriptorV3, fallback *descripto
 			err = ErrMapInvalid
 		} else {
 			var refs []mapPageRefV3
-			if _, refs, err = readChunkLSNMapV3(m.fd, *fallback, cb); err == nil {
+			if _, refs, err = readChunkLSNMapV3Progress(m.fd, *fallback, cb, progress); err == nil {
 				if sh, e := mapShapeForV3(*fallback, cb); e == nil {
 					m.registerRootV3(fallback.MapGeneration, fallback.MapRootLocator, sh.aligned, refs)
 				}

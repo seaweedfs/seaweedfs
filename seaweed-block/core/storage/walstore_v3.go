@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/binary"
 	"errors"
@@ -30,10 +31,10 @@ type walStoreV3State struct {
 	// local root is fresh, when no guest write may be acknowledged.
 	layoutFresh atomic.Bool
 	pub         *descriptorPublisherV3
-	w          *walWriterV3
-	ownedMap   *chunkLSNMapV3
-	mapEntries []chunkLSNEntryV3 // guarded by WALStore.mu; UNKNOWN is never cleared here
-	mapProof   *mapProofEpochV3
+	w           *walWriterV3
+	ownedMap    *chunkLSNMapV3
+	mapEntries  []chunkLSNEntryV3 // guarded by WALStore.mu; UNKNOWN is never cleared here
+	mapProof    *mapProofEpochV3
 
 	appended atomic.Uint64 // highest LSN pwritten to the WAL
 	wack     atomic.Uint64 // highest acknowledged LSN (Sync completed)
@@ -355,6 +356,7 @@ func openWALStoreV3WithOptions(path string, requireMap bool, opts WALStoreOption
 // f is already locked. Creation retains this same descriptor and metadata
 // binding throughout initialization, so there is no close/reopen owner gap.
 func openWALStoreV3File(path string, f *os.File, requireMap bool, opts WALStoreOptions, metadata BlockMetadata, creating bool) (*WALStore, error) {
+	progressCtx := WithRecoveryProgress(context.Background(), opts.RecoveryProgress)
 	if err := refuseLegacyWALStore(f); err != nil {
 		_ = f.Close()
 		return nil, err
@@ -386,7 +388,9 @@ func openWALStoreV3File(path string, f *os.File, requireMap bool, opts WALStoreO
 	// Earlier dark row5 fixtures have no map tuple. A real immutable root is
 	// never optional: missing metadata is not a clean map.
 	if requireMap || d.MapRootHash != [32]byte{} {
-		ownedMap, mapCurrent, err = openDescriptorMapV3(path+".chunkmap", d, other)
+		progress := newRecoveryReporter(progressCtx, RecoveryOpenMap)
+		ownedMap, mapCurrent, err = openDescriptorMapV3Progress(path+".chunkmap", d, other, progress)
+		progress.finish()
 		if err != nil {
 			_ = f.Close()
 			return nil, err
@@ -452,7 +456,10 @@ func openWALStoreV3File(path string, f *os.File, requireMap bool, opts WALStoreO
 				return err
 			}
 			v.ownedMap = ownedMap
-			v.mapEntries = append([]chunkLSNEntryV3(nil), mapCurrent.entries...)
+			v.mapEntries, err = copyRecoveryMapPhase(progressCtx, RecoveryOpenCopy, nil, mapCurrent.entries)
+			if err != nil {
+				return err
+			}
 			ownedMap.latchPersistence = s.latchV3
 		}
 		s.v3 = v
@@ -470,7 +477,7 @@ func openWALStoreV3File(path string, f *os.File, requireMap bool, opts WALStoreO
 
 // recoverV3 is Recover for a v3 store (DESIGN 6.5, 6.6). The caller holds
 // captureMu, lifecycleMu and s.mu, as v2 Recover does.
-func (s *WALStore) recoverV3() (uint64, error) {
+func (s *WALStore) recoverV3(ctx context.Context) (uint64, error) {
 	v := s.v3
 	v.recoverGen.Add(1)       // under syncMu and s.mu (see recoverGen); odd now
 	defer v.recoverGen.Add(1) // even again at the end, on every path
@@ -479,7 +486,7 @@ func (s *WALStore) recoverV3() (uint64, error) {
 	}
 	d := v.pub.current()
 	s.dm.clear()
-	scan, err := scanWALV3Accepted(s.fd, d, v.pub.accept)
+	scan, err := scanWALV3AcceptedProgress(ctx, s.fd, d, v.pub.accept)
 	if err != nil {
 		if d.BaseState == BaseInstalling {
 			// Installing keeps its typed not-ready outcome; the cause is a
@@ -560,12 +567,20 @@ func (s *WALStore) recoverV3() (uint64, error) {
 	// speculative cache changes from a dropped suffix.
 	if v.ownedMap != nil {
 		v.pub.descMu.Lock()
-		v.mapEntries = append(v.mapEntries[:0], v.pub.mapCurrent.entries...)
+		var err error
+		v.mapEntries, err = copyRecoveryMap(ctx, v.mapEntries, v.pub.mapCurrent.entries)
 		v.pub.descMu.Unlock()
+		if err != nil {
+			return 0, err
+		}
 	}
 	// Replay the records <= R into the dirty map (last writer wins); the
 	// rest are dropped and fenced below.
+	progress := newRecoveryReporter(ctx, RecoveryReplay)
 	for _, r := range scan.Records {
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
 		e := r.Entry
 		if e.LSN > o.R {
 			break
@@ -586,7 +601,9 @@ func (s *WALStore) recoverV3() (uint64, error) {
 				s.recordMapWriteV3(e.LBA+i, e.LSN+i)
 			}
 		}
+		progress.advance(1)
 	}
+	progress.finish()
 	if h := v.testRecoverHold; h != nil {
 		h()
 	}
