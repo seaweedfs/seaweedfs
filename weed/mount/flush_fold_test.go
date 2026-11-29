@@ -163,14 +163,14 @@ func TestMergeTakesAFailedFlushsFoldForItsOwn(t *testing.T) {
 	fh.baseEntry.Store(base)
 	fh.noteFailedFlush(fold, nil)
 	mark := fh.markSince(base)
-	require.Len(t, mark.failed, 1)
+	require.Len(t, mark.folds, 1)
 	merged, ok := mergeContentEntry(mark.unfoldOwn(stored, local), base, local, local, 0, false)
 	require.True(t, ok)
 	require.Equal(t, referenceCounts(written), referenceCounts(merged.Chunks))
 	require.Equal(t, local.Attributes.FileSize, merged.Attributes.FileSize)
 
 	fh.adoptPeerBase(stored)
-	require.Empty(t, fh.markSince(stored).failed)
+	require.Empty(t, fh.markSince(stored).folds)
 }
 
 // foldMergeFiler keeps the stored entry and its IF_ENTRY_EQUAL condition like
@@ -240,12 +240,14 @@ func TestFlushMergeAfterFoldLeavesThePeersRewrite(t *testing.T) {
 	require.Equal(t, 1, keys[contentChunkKey(appended)])
 }
 
-// lostAnswerFiler stores the first create and then fails it like a dropped
+// lostAnswerFiler fails every create without a verdict while stalled, then
+// stores the first create and fails it like a dropped
 // connection, so the client retries the same request.
 type lostAnswerFiler struct {
 	foldMergeFiler
 	lost        atomic.Bool
 	failLookups atomic.Int32
+	stall       atomic.Bool
 }
 
 func (s *lostAnswerFiler) LookupDirectoryEntry(ctx context.Context, r *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
@@ -256,6 +258,9 @@ func (s *lostAnswerFiler) LookupDirectoryEntry(ctx context.Context, r *filer_pb.
 }
 
 func (s *lostAnswerFiler) CreateEntry(ctx context.Context, r *filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error) {
+	if s.stall.Load() {
+		return nil, status.Error(codes.Internal, "store stalled")
+	}
 	resp, err := s.foldMergeFiler.CreateEntry(ctx, r)
 	if err == nil && resp.GetError() == "" && s.lost.CompareAndSwap(false, true) {
 		return nil, status.Error(codes.Unavailable, "connection lost after commit")
@@ -308,7 +313,7 @@ func testFlushRetryAfterLostAnswer(t *testing.T, failLookups int32) {
 	fake.failLookups.Store(failLookups)
 	if failLookups > 0 {
 		require.NotEqual(t, fuse.OK, wfs.doFlush(context.Background(), fh, 1000, 20, false, 0))
-		require.Len(t, fh.markSince(fh.baseEntry.Load()).failed, 1, "the fold the filer may hold is kept")
+		require.Len(t, fh.markSince(fh.baseEntry.Load()).folds, 1, "the fold the filer may hold is kept")
 	}
 	require.Equal(t, fuse.OK, wfs.doFlush(context.Background(), fh, 1000, 20, false, 0))
 	require.True(t, fake.lost.Load(), "the first commit's answer was dropped")
@@ -322,13 +327,16 @@ func testFlushRetryAfterLostAnswer(t *testing.T, failLookups int32) {
 // stored chunks, which are the handle's own cut writes, not a peer's: it must
 // publish the truncate instead of refusing the merge.
 // When the filer folded the chunks itself, the merge reads its manifest.
+// With the handle's folds full from flushes that got no answer, the lost
+// flush also sent a chunk none of them did.
 func TestFlushAfterLostAnswerTakesItsOwnTruncate(t *testing.T) {
 	for _, c := range []struct {
 		n          int
 		filerFolds bool
-	}{{1, false}, {filer.SmallChunkManifestBatch + 4, false}, {filer.SmallChunkManifestBatch + 4, true}} {
-		t.Run(fmt.Sprintf("%d appended, filer folds %v", c.n, c.filerFolds), func(t *testing.T) {
-			testFlushAfterLostAnswerTakesItsOwnTruncate(t, c.n, c.filerFolds)
+		foldsFull  bool
+	}{{1, false, false}, {filer.SmallChunkManifestBatch + 4, false, false}, {filer.SmallChunkManifestBatch + 4, true, false}, {filer.SmallChunkManifestBatch + 4, false, true}} {
+		t.Run(fmt.Sprintf("%d appended, filer folds %v, folds full %v", c.n, c.filerFolds, c.foldsFull), func(t *testing.T) {
+			testFlushAfterLostAnswerTakesItsOwnTruncate(t, c.n, c.filerFolds, c.foldsFull)
 		})
 	}
 }
@@ -354,7 +362,7 @@ func (s *refoldingLostAnswerFiler) CreateEntry(ctx context.Context, r *filer_pb.
 	return s.lostAnswerFiler.CreateEntry(ctx, r)
 }
 
-func testFlushAfterLostAnswerTakesItsOwnTruncate(t *testing.T, n int, filerFolds bool) {
+func testFlushAfterLostAnswerTakesItsOwnTruncate(t *testing.T, n int, filerFolds, foldsFull bool) {
 	wfs := newInvalidateTestWFS(t)
 	wfs.option.ConcurrentWriters = 4
 	wfs.option.uniqueCacheDirForWrite = t.TempDir()
@@ -383,8 +391,22 @@ func testFlushAfterLostAnswerTakesItsOwnTruncate(t *testing.T, n int, filerFolds
 	fh.baseEntry.Store(observed)
 	fh.RememberPath(util.FullPath("/dir/file"))
 	fh.dirtyMetadata = true
-	if filerFolds {
-		written := proto.Clone(live).(*filer_pb.Entry).Chunks
+	if foldsFull {
+		oldSleep := metadataFlushSleep
+		metadataFlushSleep = func(context.Context, time.Duration) {}
+		t.Cleanup(func() { metadataFlushSleep = oldSleep })
+		fake.stall.Store(true)
+		failUntilFoldsFull(t, wfs, fh, observed)
+		fake.stall.Store(false)
+		fh.UpdateEntry(func(e *filer_pb.Entry) {
+			e.Chunks = append(e.Chunks, &filer_pb.FileChunk{Fid: &filer_pb.FileId{VolumeId: 3, FileKey: 999, Cookie: 1}, Offset: int64(e.Attributes.FileSize), Size: 300, ModifiedTsNs: 999})
+			e.Attributes.FileSize += 300
+		})
+	}
+
+	if filerFolds || foldsFull {
+		var written []*filer_pb.FileChunk
+		fh.UpdateEntry(func(e *filer_pb.Entry) { written = proto.Clone(e).(*filer_pb.Entry).Chunks })
 		saved := truncateManifestResolver
 		t.Cleanup(func() { truncateManifestResolver = saved })
 		truncateManifestResolver = func(ctx context.Context, wfs *WFS, manifest *filer_pb.FileChunk) (held []*filer_pb.FileChunk, err error) {
@@ -421,9 +443,9 @@ func (s *noAnswerFiler) CreateEntry(ctx context.Context, r *filer_pb.CreateEntry
 	return nil, status.Error(codes.Internal, "store stalled")
 }
 
-// Flushes that keep failing without an answer keep at most maxFailedFlushes
-// records, and the later ones still fold.
-func TestFailedFlushesKeepBoundedRecords(t *testing.T) {
+// Flushes that keep failing without an answer keep at most maxFailedFolds
+// folds, and the later ones still fold.
+func TestFailedFlushesKeepBoundedFolds(t *testing.T) {
 	const n = filer.SmallChunkManifestBatch + 4
 	wfs := newInvalidateTestWFS(t)
 	wfs.option.ConcurrentWriters = 4
@@ -454,16 +476,22 @@ func TestFailedFlushesKeepBoundedRecords(t *testing.T) {
 	metadataFlushSleep = func(context.Context, time.Duration) {}
 	t.Cleanup(func() { metadataFlushSleep = oldSleep })
 
-	for i := 0; i < maxFailedFlushes && len(fh.markSince(observed).failed) < maxFailedFlushes; i++ {
-		require.NotEqual(t, fuse.OK, wfs.doFlush(context.Background(), fh, 1000, 20, false, 0))
-	}
-	require.Len(t, fh.markSince(observed).failed, maxFailedFlushes)
+	failUntilFoldsFull(t, wfs, fh, observed)
 	assigns := fake.assigns.Load()
 	for i := 0; i < 2; i++ {
 		require.NotEqual(t, fuse.OK, wfs.doFlush(context.Background(), fh, 1000, 20, false, 0))
 	}
-	require.Len(t, fh.markSince(observed).failed, maxFailedFlushes)
+	require.Len(t, fh.markSince(observed).folds, maxFailedFolds)
 	require.Greater(t, fake.assigns.Load(), assigns)
+}
+
+// failUntilFoldsFull fails flushes until the handle keeps maxFailedFolds
+// folds over base.
+func failUntilFoldsFull(t *testing.T, wfs *WFS, fh *FileHandle, base *filer_pb.Entry) {
+	for i := 0; i < maxFailedFolds && len(fh.markSince(base).folds) < maxFailedFolds; i++ {
+		require.NotEqual(t, fuse.OK, wfs.doFlush(context.Background(), fh, 1000, 20, false, 0))
+	}
+	require.Len(t, fh.markSince(base).folds, maxFailedFolds)
 }
 
 // refoldingFiler folds the small chunks of a create before it stores and

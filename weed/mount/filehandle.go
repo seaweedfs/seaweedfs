@@ -341,56 +341,53 @@ func mergeKeepsBuffered(merged, local *filer_pb.Entry) bool {
 
 // baseMark records what the handle did over base that its entry does not
 // show: the lowest size a truncate set (-1 for none), a whole-file rewrite of
-// its chunks, and the flushes that failed over base where the filer may have
-// stored one (committed with its answer lost).
+// its chunks, and what the flushes that failed over base sent where the filer
+// may have stored one (committed with its answer lost).
 type baseMark struct {
 	base        *filer_pb.Entry
 	truncatedTo int64
 	rewrote     bool
-	failed      []failedFlush
+	folds       []*chunkFold
+	sent        *sentChunks
 }
 
-// failedFlush is what such a flush sent: its fold (nil when the filer refused
-// the request that carried it), and the file ids of the chunks base lacks.
-type failedFlush struct {
-	fold *chunkFold
-	sent map[string]bool
+// sentChunks holds the file ids, base lacks, of the chunks such flushes sent.
+// Every copy of a mark over one base shares it, and it only grows until the
+// base moves: the filer may hold any of those flushes, and a merge that
+// forgot one of its chunks would refuse the handle's own cut write as a
+// peer's. Each id is kept once.
+type sentChunks struct {
+	sync.Mutex
+	ids map[string]bool
 }
 
-// maxFailedFlushes bounds the failed flushes a handle keeps over one base.
-// Past it, a merge refuses the chunks of a flush it did not keep that the
-// handle has cut since, as a peer's.
-const maxFailedFlushes = 4
+// maxFailedFolds bounds the folds of failed flushes a handle keeps over one
+// base. A stored manifest of a fold past it is read when a refused merge
+// cannot place it.
+const maxFailedFolds = 4
 
 // noteFailedFlush records a flush that failed over the current base: its
 // fold, and the chunks it sent.
 func (fh *FileHandle) noteFailedFlush(f *chunkFold, sent []*filer_pb.FileChunk) {
 	fh.markBase(func(m *baseMark) {
-		if len(m.failed) >= maxFailedFlushes {
-			return
+		if f != nil && len(m.folds) < maxFailedFolds {
+			m.folds = append(m.folds[:len(m.folds):len(m.folds)], f)
+		}
+		if m.sent == nil {
+			m.sent = &sentChunks{ids: make(map[string]bool, len(sent))}
 		}
 		inBase := make(map[string]bool, len(m.base.GetChunks()))
 		for _, c := range m.base.GetChunks() {
 			inBase[contentFileIdKey(c)] = true
 		}
-		ids := make(map[string]bool, len(sent))
+		m.sent.Lock()
+		defer m.sent.Unlock()
 		for _, c := range sent {
 			if key := contentFileIdKey(c); !inBase[key] {
-				ids[key] = true
+				m.sent.ids[key] = true
 			}
 		}
-		m.failed = append(m.failed[:len(m.failed):len(m.failed)], failedFlush{fold: f, sent: ids})
 	})
-}
-
-// sentByHandle reports whether a failed flush sent the chunk with file id key.
-func (m baseMark) sentByHandle(key string) bool {
-	for _, f := range m.failed {
-		if f.sent[key] {
-			return true
-		}
-	}
-	return false
 }
 
 // unfoldOwn returns stored with the manifests of the handle's failed flushes
@@ -398,10 +395,10 @@ func (m baseMark) sentByHandle(key string) bool {
 // that local no longer holds: they are the handle's own writes, which it has
 // cut or replaced since, not a peer's.
 func (m baseMark) unfoldOwn(stored, local *filer_pb.Entry) *filer_pb.Entry {
-	for _, f := range m.failed {
-		stored = f.fold.unfold(stored)
+	for _, f := range m.folds {
+		stored = f.unfold(stored)
 	}
-	if len(m.failed) == 0 || stored == nil {
+	if m.sent == nil || stored == nil {
 		return stored
 	}
 	inLocal := make(map[string]bool, len(local.GetChunks()))
@@ -409,11 +406,13 @@ func (m baseMark) unfoldOwn(stored, local *filer_pb.Entry) *filer_pb.Entry {
 		inLocal[contentChunkKey(c)] = true
 	}
 	var kept []*filer_pb.FileChunk
+	m.sent.Lock()
 	for _, c := range stored.Chunks {
-		if !m.sentByHandle(contentFileIdKey(c)) || inLocal[contentChunkKey(c)] {
+		if !m.sent.ids[contentFileIdKey(c)] || inLocal[contentChunkKey(c)] {
 			kept = append(kept, c)
 		}
 	}
+	m.sent.Unlock()
 	if len(kept) == len(stored.Chunks) {
 		return stored
 	}
@@ -457,7 +456,7 @@ func (fh *FileHandle) adoptPeerBase(base *filer_pb.Entry) {
 	old := fh.baseEntry.Swap(base)
 	if m := fh.sinceBase.Load(); m != nil && m.base == old {
 		moved := *m
-		moved.base, moved.failed = base, nil
+		moved.base, moved.folds, moved.sent = base, nil, nil
 		fh.sinceBase.CompareAndSwap(m, &moved)
 	}
 }

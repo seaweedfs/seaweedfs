@@ -599,7 +599,7 @@ func (wfs *WFS) lookupRefusedEntry(ctx context.Context, dir, name string) (store
 // expandStoredManifests returns stored with each manifest base and local lack
 // replaced by the chunks it holds, or nil when it has none or one cannot be
 // read. A fold changes no content, and the handle cannot name every fold of
-// its own chunks: one the filer made, or one past maxFailedFlushes.
+// its own chunks: one the filer made, or one past maxFailedFolds.
 func (wfs *WFS) expandStoredManifests(ctx context.Context, path util.FullPath, stored, base, local *filer_pb.Entry) *filer_pb.Entry {
 	known := make(map[string]bool, len(base.GetChunks())+len(local.GetChunks()))
 	for _, e := range []*filer_pb.Entry{base, local} {
