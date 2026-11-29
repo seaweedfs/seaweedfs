@@ -30,7 +30,9 @@ func TestLayoutIdentityWriterAndReaders(t *testing.T) {
 		"cmd/blockmaster/layout_create.go layoutHeadReader":               true,
 		"cmd/blockmaster/layout_create.go layoutTargetCreator":            true,
 		"cmd/sw-block/chunk_b.go chunkRestore":                            true,
-		"core/rpc/lifecycleclient/identity.go ResolveVolume":              true,
+		// TestOpsVolumeCreateRefusesUnreadyOrMismatchedAnswers probes malformed identity replies before binding or placement.
+		"cmd/sw-block/volume_create.go runOpsVolumeCreate":   true,
+		"core/rpc/lifecycleclient/identity.go ResolveVolume": true,
 	}
 	seen := map[string]bool{}
 	root := filepath.Join("..", "..")

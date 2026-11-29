@@ -187,9 +187,10 @@ func TestMasterLifecycleSnapshot_PlacementWithoutNodeObservationIsNotVerified(t 
 func newTestMaster(t *testing.T, lifecycleDir string) *Host {
 	t.Helper()
 	h, err := New(Config{
-		AuthorityStoreDir: t.TempDir(),
-		LifecycleStoreDir: lifecycleDir,
-		Listen:            "127.0.0.1:0",
+		LifecycleProductLoop: true,
+		AuthorityStoreDir:    t.TempDir(),
+		LifecycleStoreDir:    lifecycleDir,
+		Listen:               "127.0.0.1:0",
 	})
 	if err != nil {
 		t.Fatalf("master.New: %v", err)
@@ -201,10 +202,11 @@ func newTestMaster(t *testing.T, lifecycleDir string) *Host {
 func newTestMasterWithControllerConfig(t *testing.T, lifecycleDir string, controller authority.TopologyControllerConfig) *Host {
 	t.Helper()
 	h, err := New(Config{
-		AuthorityStoreDir: t.TempDir(),
-		LifecycleStoreDir: lifecycleDir,
-		Listen:            "127.0.0.1:0",
-		ControllerConfig:  controller,
+		LifecycleProductLoop: true,
+		AuthorityStoreDir:    t.TempDir(),
+		LifecycleStoreDir:    lifecycleDir,
+		Listen:               "127.0.0.1:0",
+		ControllerConfig:     controller,
 	})
 	if err != nil {
 		t.Fatalf("master.New: %v", err)

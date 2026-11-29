@@ -170,7 +170,7 @@ func TestBinaryWorkspaceLeaseOptInOwnsCLEANShutdown(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			h, err = master.New(master.Config{AuthorityStoreDir: t.TempDir(), LifecycleStoreDir: t.TempDir(), Listen: "127.0.0.1:0", WorkspaceRPC: enabled, WorkspaceHeadReader: reader,
+			h, err = master.New(master.Config{AuthorityStoreDir: t.TempDir(), LifecycleStoreDir: t.TempDir(), Listen: "127.0.0.1:0", WorkspaceRPC: enabled, LifecycleProductLoop: true, WorkspaceHeadReader: reader,
 				LayoutCreateVolume: layoutMasterWriter(t, cluster, base)})
 			if err != nil {
 				t.Fatal(err)

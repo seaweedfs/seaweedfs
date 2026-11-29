@@ -190,6 +190,11 @@ func (s *services) PlaceWorkspace(ctx context.Context, q *control.WorkspacePlace
 			}
 			return fmt.Errorf("workspace placement: existing intent differs")
 		}
+		// The publisher's already-assigned refusal and recorded-intent
+		// replay/conflict rules above also apply with the loop now off.
+		if err := s.host.requireAssignmentProducer(q.GetVolumeId()); err != nil {
+			return err
+		}
 		_, e := s.host.lifecycle.Placements.ApplyPlan(lifecycle.PlacementPlan{VolumeID: q.GetVolumeId(), DesiredRF: 1, Candidates: []lifecycle.PlacementCandidate{{VolumeID: q.GetVolumeId(), ServerID: binding.ServerID, ReplicaID: q.GetReplicaId(), Source: lifecycle.PlacementSourceExistingReplica, DataAddr: binding.DataAddr, CtrlAddr: binding.CtrlAddr}}})
 		return e
 	})

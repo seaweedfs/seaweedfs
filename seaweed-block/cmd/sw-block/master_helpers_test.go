@@ -27,6 +27,9 @@ func lifecycleClient(t *testing.T, addr string) control.LifecycleServiceClient {
 
 func startDeleteMaster(t *testing.T, cfg master.Config) (*master.Host, func()) {
 	t.Helper()
+	// Normal lifecycle RPC fixtures have an assignment producer configured.
+	// Loop-off admission has its own real-master table in the master package.
+	cfg.LifecycleProductLoop = true
 	if cfg.WorkspaceRPC && cfg.LayoutCreateVolume == nil {
 		store := newMemChunkStore()
 		catalog, err := chunkstore.NewBCatalog(store, store, defaultChunkPathCLI)
