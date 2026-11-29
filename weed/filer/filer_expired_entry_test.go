@@ -127,16 +127,41 @@ func (s *replacingStore) ListDirectoryPrefixedEntries(ctx context.Context, dirPa
 }
 
 func TestListingKeepsAnExpiredEntryReplacedMeanwhile(t *testing.T) {
-	f, stub := newTestFilerWithStubStore(t)
-	p := util.FullPath("/clips/latest.mp4")
-	f.Store = NewFilerStoreWrapper(&replacingStore{stubFilerStore: stub, replaced: p})
-	putSweepTestEntry(t, stub, "/clips", true, 0, time.Now())
-	putSweepTestEntry(t, stub, string(p), false, 120, time.Now().Add(-time.Hour))
+	for _, s3Expiring := range []bool{false, true} {
+		f, stub := newTestFilerWithStubStore(t)
+		p := util.FullPath("/clips/latest.mp4")
+		f.Store = NewFilerStoreWrapper(&replacingStore{stubFilerStore: stub, replaced: p})
+		putSweepTestEntry(t, stub, "/clips", true, 0, time.Now())
+		old := time.Now().Add(-time.Hour)
+		expired := &Entry{FullPath: p, Attr: Attr{Mode: 0o644, Crtime: old, Mtime: old, TtlSec: 120}}
+		if s3Expiring {
+			expired.Extended = map[string][]byte{s3_constants.SeaweedFSExpiresS3: []byte("true")}
+		}
+		if err := stub.InsertEntry(context.Background(), expired); err != nil {
+			t.Fatal(err)
+		}
 
-	if _, _, err := f.ListDirectoryEntries(context.Background(), "/clips", "", false, 100, "", "", ""); err != nil {
+		if _, _, err := f.ListDirectoryEntries(context.Background(), "/clips", "", false, 100, "", "", ""); err != nil {
+			t.Fatal(err)
+		}
+		if stub.getEntry(string(p)) == nil {
+			t.Fatalf("s3Expiring=%v: replacement written after the listing read the expired row was removed", s3Expiring)
+		}
+	}
+}
+
+func TestDeleteExpiredEntryRemovesAnExpiredS3Object(t *testing.T) {
+	f, store := newTestFilerWithStubStore(t)
+	p := util.FullPath("/buckets/b/old.txt")
+	old := time.Now().Add(-time.Hour)
+	if err := store.InsertEntry(context.Background(), &Entry{FullPath: p, Attr: Attr{Mode: 0o644, Crtime: old, Mtime: old, TtlSec: 120},
+		Extended: map[string][]byte{s3_constants.SeaweedFSExpiresS3: []byte("true")}}); err != nil {
 		t.Fatal(err)
 	}
-	if stub.getEntry(string(p)) == nil {
-		t.Fatal("replacement written after the listing read the expired row was removed")
+	if err := f.deleteExpiredEntry(context.Background(), p); err != nil {
+		t.Fatal(err)
+	}
+	if store.getEntry(string(p)) != nil {
+		t.Fatal("expired S3 object kept")
 	}
 }

@@ -20,14 +20,37 @@ func (f *Filer) deleteExpiredEntry(ctx context.Context, p util.FullPath) error {
 		}
 		defer lt.ReleaseLock(p, lock)
 	}
-	if !f.RefusesConflictingCommits(p) || ctx.Value(storeTransactionKey{}) != nil {
+	current, err := f.Store.FindEntry(ctx, p)
+	if err != nil {
+		if errors.Is(err, filer_pb.ErrNotFound) {
+			return nil
+		}
+		return err
+	}
+	if !current.IsExpireS3Enabled() {
 		return f.deleteIfExpired(ctx, p)
+	}
+	// Its remote delete and event would outlive a refused commit, so it is
+	// removed outside a transaction.
+	if ctx.Value(storeTransactionKey{}) != nil || current.IsDirectory() || current.TtlSec <= 0 ||
+		current.IsS3Versioning() || !current.GetS3ExpireTime().Before(time.Now()) {
+		return nil
+	}
+	return f.doDeleteEntryMetaAndData(ctx, current, true, false, nil)
+}
+
+// deleteIfExpired removes p's row if its TTL has passed. On a store that
+// refuses conflicting commits the re-read and the delete share a transaction,
+// so a replacement written through another filer is kept.
+func (f *Filer) deleteIfExpired(ctx context.Context, p util.FullPath) error {
+	if !f.RefusesConflictingCommits(p) || ctx.Value(storeTransactionKey{}) != nil {
+		return f.deleteRowIfExpired(ctx, p)
 	}
 	txCtx, err := f.BeginTransaction(ctx)
 	if err != nil {
 		return err
 	}
-	if err = f.deleteIfExpired(txCtx, p); err == nil {
+	if err = f.deleteRowIfExpired(txCtx, p); err == nil {
 		err = f.CommitTransaction(txCtx)
 	}
 	if err != nil {
@@ -39,7 +62,7 @@ func (f *Filer) deleteExpiredEntry(ctx context.Context, p util.FullPath) error {
 	return err
 }
 
-func (f *Filer) deleteIfExpired(ctx context.Context, p util.FullPath) error {
+func (f *Filer) deleteRowIfExpired(ctx context.Context, p util.FullPath) error {
 	current, err := f.Store.FindEntry(ctx, p)
 	if err != nil {
 		if errors.Is(err, filer_pb.ErrNotFound) {
