@@ -80,6 +80,8 @@ message WorkspaceMovePreview {
   bool head_read = 5; string head_error = 6;
   uint64 head_gen = 7; uint64 head_epoch = 8; string head_holder = 9; uint64 head_remote_lsn = 10;
   int64 head_time_ns = 11; bool head_time_known = 12;
+  // gRPC status code name for a refusal; empty when admitted. Additive output only.
+  string code = 13;
 }
 message WorkspaceStatus {
   WorkspaceLeaseFact lease = 1; WorkspaceRevocationAck revocation_ack = 2;

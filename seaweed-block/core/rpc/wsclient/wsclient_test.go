@@ -3,6 +3,9 @@ package wsclient
 import (
 	"context"
 	"errors"
+	"fmt"
+	"github.com/seaweedfs/seaweed-block/core/rpc/link"
+	"strings"
 	"testing"
 	"time"
 
@@ -220,5 +223,29 @@ func TestReadoutWording(t *testing.T) {
 	r.HeadGen = 0
 	if got := Readout("vol", r); got != "no remote image exists: everything written by r1@3 is lost." {
 		t.Fatalf("no-HEAD readout: %s", got)
+	}
+}
+
+func TestForceMovePreservesRemoteCodesThroughOperatorTextAndWrapping(t *testing.T) {
+	t.Setenv(link.EnvTLSCert, "")
+	for _, tc := range []struct {
+		code    codes.Code
+		message string
+		outcome Outcome
+		text    string
+	}{
+		{codes.Unauthenticated, "no certificate", OutcomeNotAuthorized, "not authorized by blockmaster"},
+		{codes.PermissionDenied, "role denied", OutcomeNotAuthorized, "not authorized by blockmaster"},
+		{codes.DataLoss, "range unreadable", OutcomeReadoutUnproven, "range unreadable"},
+		{codes.Unavailable, "error reading server preface", OutcomeNotAuthorized, "requires mutual TLS"},
+	} {
+		t.Run(tc.code.String(), func(t *testing.T) {
+			f := &fakeRPC{status: &control.WorkspaceStatus{Lease: &control.WorkspaceLeaseFact{VolumeId: "vol", ReplicaId: "r1", Epoch: 3}}, moveErr: status.Error(tc.code, tc.message)}
+			_, err := New(f).ForceMove(context.Background(), testMove)
+			wrapped := fmt.Errorf("outer context: %w", err)
+			if OutcomeOf(wrapped) != tc.outcome || CodeOf(wrapped) != tc.code.String() || !strings.Contains(err.Error(), tc.text) {
+				t.Fatalf("outcome=%v code=%q err=%v", OutcomeOf(wrapped), CodeOf(wrapped), err)
+			}
+		})
 	}
 }
