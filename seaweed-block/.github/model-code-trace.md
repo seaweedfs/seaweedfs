@@ -10,8 +10,8 @@ expanded. Missing, empty or malformed mappings refuse the check.
 
 The reviewed map uses the neutral public module names: `SnapshotRemoval`,
 `RestoreTarget`, `HolderInterface`, `EngineAdapter`, `StopAndRestart`,
-`MoveAdmission`, `Promotion`, `ProbeRound`, `FencingRound`, `VolumeCreate`
-and `ReplicationPeer`.
+`MoveAdmission`, `Promotion`, `ProbeRound`, `FencingRound`, `VolumeCreate`,
+`ReplicationPeer` and `RestoreCommand`.
 Actions name top-level definitions used by the corresponding model's `Next`.
 The mapping is the source of accepted citations; private model names and
 storage locations do not belong in the public map or PR description.
