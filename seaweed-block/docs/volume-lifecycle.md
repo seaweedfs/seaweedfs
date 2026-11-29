@@ -411,7 +411,8 @@ applies; there is no bypass. Add `--json` to either the dry-run or real command 
 answer: `admitted` (boolean), `until` (UTC RFC3339Nano barrier time when known
 and not admitted, otherwise `""`), `code` (gRPC refusal code name such as
 `FailedPrecondition`, or `""` on success), and `move_id` once a matching issued
-move is known. An issued answer also carries `kept_gen`, `kept_lsn` and
+move is known. An issued answer also carries `new_epoch`, `new_host` and
+`new_replica` from that same validated grant, plus `kept_gen`, `kept_lsn` and
 `lost_range: {proven, after_lsn, until}`: writes through `after_lsn` are kept;
 acknowledged writes after it and before `until` (master clock) may be lost.
 A preview never supplies a move id and remains advisory.

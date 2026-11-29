@@ -93,7 +93,7 @@ func TestWorkspaceForceMoveJSONKeepsLocalConfirmationAndIssuedReadoutExits(t *te
 		t.Fatalf("local confirmation: %d %q dials=%d calls=%d", code, out, *dials, f.total())
 	}
 	code, out, _ = runCLI(forceMoveArgs(addr, "--json", "--confirm-forced", "vol@3"))
-	if code != 4 || out != `{"admitted":true,"until":"","code":"DataLoss","move_id":"req-1","kept_gen":9,"kept_lsn":42,"lost_range":{"proven":false}}`+"\n" {
+	if code != 4 || out != `{"admitted":true,"until":"","code":"DataLoss","move_id":"req-1","new_epoch":4,"new_host":"node-b","new_replica":"r1","kept_gen":9,"kept_lsn":42,"lost_range":{"proven":false}}`+"\n" {
 		t.Fatalf("issued but unproven readout: %d %q", code, out)
 	}
 }
@@ -106,9 +106,9 @@ func TestWorkspaceForceMoveJSONBindsLossEvidenceToTheValidatedGrant(t *testing.T
 		exit               int
 		want               string
 	}{
-		{"zero-frontier", 17, 0, false, false, 0, `{"admitted":true,"until":"","code":"","move_id":"req-1","kept_gen":17,"kept_lsn":0,"lost_range":{"proven":true,"after_lsn":0,"until":"2026-11-21T01:05:00Z"}}` + "\n"},
-		{"large-frontier", 19, 9007199254740993, false, false, 0, `{"admitted":true,"until":"","code":"","move_id":"req-1","kept_gen":19,"kept_lsn":9007199254740993,"lost_range":{"proven":true,"after_lsn":9007199254740993,"until":"2026-11-21T01:05:00Z"}}` + "\n"},
-		{"mismatched-range", 23, 71, true, false, 4, `{"admitted":true,"until":"","code":"DataLoss","move_id":"req-1","kept_gen":23,"kept_lsn":71,"lost_range":{"proven":false}}` + "\n"},
+		{"zero-frontier", 17, 0, false, false, 0, `{"admitted":true,"until":"","code":"","move_id":"req-1","new_epoch":4,"new_host":"node-b","new_replica":"r1","kept_gen":17,"kept_lsn":0,"lost_range":{"proven":true,"after_lsn":0,"until":"2026-11-21T01:05:00Z"}}` + "\n"},
+		{"large-frontier", 19, 9007199254740993, false, false, 0, `{"admitted":true,"until":"","code":"","move_id":"req-1","new_epoch":4,"new_host":"node-b","new_replica":"r1","kept_gen":19,"kept_lsn":9007199254740993,"lost_range":{"proven":true,"after_lsn":9007199254740993,"until":"2026-11-21T01:05:00Z"}}` + "\n"},
+		{"mismatched-range", 23, 71, true, false, 4, `{"admitted":true,"until":"","code":"DataLoss","move_id":"req-1","new_epoch":4,"new_host":"node-b","new_replica":"r1","kept_gen":23,"kept_lsn":71,"lost_range":{"proven":false}}` + "\n"},
 		{"mismatched-grant", 23, 71, false, true, 3, `{"admitted":false,"until":"","code":"Unknown"}` + "\n"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
