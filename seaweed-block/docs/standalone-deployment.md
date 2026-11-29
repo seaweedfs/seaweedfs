@@ -487,6 +487,29 @@ sw-block mini --dir ./swb-mini          # blockmaster and blockvolume next to sw
 
 mini uses the commands of the sections below; the steps there remain the way to run each piece yourself.
 
+## Volume start and stop (systemd)
+
+`sw-block volume start` and `sw-block volume stop` run one volume as an instance of the template unit `sw-blockvolume@<volume>.service` (`deploy/systemd/sw-blockvolume@.service`). Each is one command for the whole job; each prints every step before it runs it and stops at the first step that answers otherwise than expected, saying how to go on. Both need root (`sudo`): they write under `/etc/sw-block` and run `systemctl`.
+
+**`sudo sw-block volume start <volume> --server-id S --replica-id R --data-addr A --ctrl-addr A --status-addr 127.0.0.1:P --size 1GiB --nvme-listen A [--chunk-filer F]`**
+- It starts an **existing volume**: one already in blockmaster's cluster spec. Creating a volume from this command comes later; until then, for a new volume add it to the cluster spec and restart blockmaster (see "Required setup" above), then run `volume start`.
+- It writes `/etc/sw-block/volumes/<volume>.env` (the keys of `deploy/config/blockvolume.env`), resolves the volume's layout id at `--master` (with `--chunk-filer`: walstore-chunk), runs `systemctl enable --now`, waits until `/status` reports the volume Healthy (`--wait`, default 2m), and prints the connect command.
+- The unit's volume id is its instance name; the local data goes to `/var/lib/sw-block-volume/<volume>` unless `--durable-root` says otherwise.
+- The same command again is safe. Other settings over an existing file are refused unless `--replace`, and `--replace` is refused while the unit runs.
+
+**`sudo sw-block volume stop <volume> [--force] [--no-cut] [--timeout 2m]`**
+1. **Guests.** It refuses while a guest is connected (`/status/guests`: NVMe/TCP hosts and iSCSI sessions), unless `--force`. This protects a connected guest from I/O errors; it is not a completeness guarantee. A host that vanished (a killed VM, a partitioned host) still counts until its TCP connection closes: when you know nothing uses the volume, `--force` stops it. ublk and NVMe/RDMA guests are not counted.
+2. **Cut.** It takes a cut (walstore-chunk). When the cut fails or its outcome is unknown, it refuses and stops nothing: the local data is safe on this host, and the message gives the age of the object store's recovery point (from the holder's last cut; "age unknown (since restart)" after a restart). A cut that timed out keeps what it uploaded, so running the same command again continues from it. `--no-cut` stops without a cut. The time in the closing line is taken before the cut's request, so the cut covers every write before it.
+3. **Unit.** It runs `systemctl stop`. Only an `inactive` or `failed` unit is "nothing to stop". A unit in a transitional state (`activating`, `deactivating`, `reloading`) may still have a live holder, so the guest read and the cut stay; if the holder is down they refuse, and `--force --no-cut` stops the unit. The unit stays enabled, so it starts again at boot; `volume start` with the same flags starts it now.
+
+Its output ends with what it promises, and only that:
+
+```text
+recovery point in the object store: the cut at <time>; writes after it are on this host only
+```
+
+A walstore volume (no `--chunk-filer`) has no object store; its stop says so. `sw-block mini` stays a foreground trial with its own children; a mini and a unit cannot both serve one volume on a host (the host volume lock, and the store's lock on its root).
+
 ## First volume (read-only check)
 
 Start one local volume, attach it over NVMe/TCP on loopback, and look at the

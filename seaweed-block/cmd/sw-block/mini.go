@@ -187,17 +187,20 @@ func miniMasterArgs(c miniConfig, chunk bool) []string {
 // miniVolumeArgs is blockvolume as swb_start runs it, plus, with a chunk
 // store, the walstore-chunk settings and the volume's layout id.
 func miniVolumeArgs(c miniConfig, chunk bool, layoutID string) []string {
-	args := []string{"--master", loopback(c.Ports.Master), "--server-id", miniServer, "--volume-id", miniVolume, "--replica-id", miniReplica,
-		"--data-addr", loopback(c.Ports.Data), "--ctrl-addr", loopback(c.Ports.Ctrl), "--status-addr", loopback(c.Ports.Status),
-		"--durable-root", filepath.Join(c.Dir, "vol")}
-	blocks := strconv.FormatUint(c.SizeBytes/miniBlockSize, 10)
-	if !chunk {
-		args = append(args, "--durable-impl", "walstore", "--durable-blocks", blocks)
-	} else {
-		args = append(args, "--durable-impl", "walstore-chunk", "--durable-blocks", blocks, "--durable-blocksize", strconv.Itoa(miniBlockSize),
-			"--chunk-filer", loopback(c.Ports.WeedFG), "--chunk-path", miniChunkPath, "--chunk-control-endpoint", "--workspace-lease", "--layout-id", layoutID)
+	return miniVolumeSpec(c, chunk, layoutID).args()
+}
+
+// miniVolumeSpec is mini's v1: the same settings volume start writes for a
+// unit (volumeSpec), on loopback under the run's dir.
+func miniVolumeSpec(c miniConfig, chunk bool, layoutID string) volumeSpec {
+	v := volumeSpec{Master: loopback(c.Ports.Master), ServerID: miniServer, VolumeID: miniVolume, ReplicaID: miniReplica,
+		DataAddr: loopback(c.Ports.Data), CtrlAddr: loopback(c.Ports.Ctrl), StatusAddr: loopback(c.Ports.Status),
+		DurableRoot: filepath.Join(c.Dir, "vol"), Blocks: c.SizeBytes / miniBlockSize,
+		NVMeListen: loopback(c.Ports.NVMe), NQN: c.NQN}
+	if chunk {
+		v.Chunk, v.BlockSize, v.ChunkFiler, v.ChunkPath, v.LayoutID = true, miniBlockSize, loopback(c.Ports.WeedFG), miniChunkPath, layoutID
 	}
-	return append(args, "--nvme-listen", loopback(c.Ports.NVMe), "--nvme-subsysnqn", c.NQN)
+	return v
 }
 
 // miniTopology and miniClusterSpec place v1 on s1/r1.
