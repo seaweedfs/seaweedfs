@@ -46,6 +46,31 @@ not format or write the attached device; it only creates local backing files
 and logs. It needs Linux, bash, `nvme-cli`, `sudo` and the binaries
 above. To format and write, use the [write test](docs/standalone-deployment.md#write-test-scratch-host-only) (scratch host only).
 
+### On main, coming in v1.0.1: `sw-block mini`
+
+`main` is unreleased: use it for a trial on a scratch host, not for data you keep. One command starts a single-host
+trial on loopback, with SeaweedFS's `weed mini` as the chunk store (run against SeaweedFS 4.53). Build all three
+binaries from `main` and run the one you built, so that `mini` finds its matching `blockmaster` and `blockvolume`
+next to it:
+
+```bash
+git clone https://github.com/seaweedfs/seaweed-block && cd seaweed-block
+for b in blockmaster blockvolume sw-block; do go build -o $b ./cmd/$b; done
+./sw-block mini --dir ./swb-mini --weed /path/to/weed
+```
+
+It starts `weed mini`, `blockmaster` and one `blockvolume` (volume `v1`, 256 MiB, `walstore-chunk` with its chunk
+control endpoint). Snapshots of `v1` work at once. A restore into a new volume is not possible inside a `mini` trial
+yet: `mini`'s blockmaster is its own child and `mini` stops everything when a child exits, and that blockmaster
+refuses a volume that is not in its one-volume cluster spec while its product loop is off. To restore today, use the
+standalone setup
+([restoring a snapshot](docs/standalone-deployment.md#restoring-a-snapshot-into-a-new-volume)).
+It prints every command it runs and never runs `sudo`: it prints the `nvme connect` command that attaches `v1`, and
+the status, check and snapshot commands. Before you stop it with Ctrl-C, unmount `v1` and run the
+`sudo nvme disconnect` it printed. If no `weed` is found on `PATH` and `--weed` is not given, it starts the local
+engine only, with no snapshots and a banner saying so; a `--weed` path that does not exist is refused. More in
+[standalone deployment](docs/standalone-deployment.md#quick-start-sw-block-mini).
+
 ## Why Seaweed Block
 
 - **Close to local-disk speed for agent work.** In a pre-release run on the `walstore` engine (the local engine the
