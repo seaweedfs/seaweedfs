@@ -109,6 +109,7 @@ func (v volumeFlags) ref(flagName string) (chunkstore.VolumeRef, error) {
 // --chunk-path and --timeout) and opens the catalog.
 type bCommand struct {
 	parent              context.Context
+	growing             bool // volume-delete bounds each sweep, not the whole growing operation
 	fs                  *flag.FlagSet
 	filer, base, master string
 	timeout             time.Duration
@@ -150,7 +151,11 @@ func (c *bCommand) run(args []string, writes bool, refs func() error, do func(co
 		return exit
 	}
 	defer closeFn()
-	ctx, cancel := context.WithTimeout(c.operationContext(), c.timeout)
+	ctx, cancel := context.WithCancel(c.operationContext())
+	if !c.growing {
+		cancel()
+		ctx, cancel = context.WithTimeout(c.operationContext(), c.timeout)
+	}
 	defer cancel()
 	v, err := do(ctx, cat)
 	return chunkResult(name, v, err, c.stdout, c.stderr)

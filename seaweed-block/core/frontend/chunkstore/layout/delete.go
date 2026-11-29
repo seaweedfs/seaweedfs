@@ -150,6 +150,14 @@ func RunReleaseDependent(ctx context.Context, source HeadStore, target VolumeID)
 	return runTransition(ctx, source, CauseDependentRelease, func(h Head) (Head, bool, error) { return h.ReleaseDependent(target) })
 }
 
+// DeleteProgress observes one bounded sweep. Object is empty for the listing;
+// Done reports a completed conditional removal (including an absent object).
+type DeleteProgress struct {
+	Objects []string
+	Object  string
+	Done    bool
+}
+
 // DeleteVolume runs a volume delete in its order, every prefix safe and
 // the whole re-runnable: the master's delete reservation (no line is
 // granted for the volume from then on), then HEAD deleting (refused while
@@ -166,7 +174,7 @@ func RunReleaseDependent(ctx context.Context, source HeadStore, target VolumeID)
 // holder uploaded before the reservation escapes the listing. A re-run on
 // a deleted HEAD lists and deletes again: the operator's sweep for a late
 // object of a dead holder.
-func DeleteVolume(ctx context.Context, st HeadStore, auth DeleteAuthority, id VolumeID, sources []HeadStore, os ObjectStore, list func(context.Context) ([]string, error)) error {
+func DeleteVolume(ctx context.Context, st HeadStore, auth DeleteAuthority, id VolumeID, sources []HeadStore, os ObjectStore, list func(context.Context) ([]string, error), progress ...func(DeleteProgress)) error {
 	if auth == nil || os == nil || list == nil {
 		return errors.New("layout: delete needs the master's delete authority, an object store and a lister")
 	}
@@ -190,13 +198,22 @@ func DeleteVolume(ctx context.Context, st HeadStore, auth DeleteAuthority, id Vo
 			return fmt.Errorf("%w: %q is not a pool, segment or root object; HEAD, VOLUME and the directory stay", ErrMalformed, rel)
 		}
 	}
+	report := func(p DeleteProgress) {
+		for _, f := range progress {
+			f(p)
+		}
+	}
+	report(DeleteProgress{Objects: objects})
 	for _, rel := range objects {
+		report(DeleteProgress{Object: rel})
 		if err := os.DeleteOfVolume(ctx, rel, id); err != nil {
-			if errors.Is(err, ErrPrecondition) {
-				continue // the name holds another volume's object now
+			if errors.Is(err, ErrPrecondition) || errors.Is(err, ErrMissing) {
+				report(DeleteProgress{Object: rel, Done: true})
+				continue // absent or the name holds another volume's object now
 			}
 			return fmt.Errorf("layout: delete %s: %w", rel, err)
 		}
+		report(DeleteProgress{Object: rel, Done: true})
 	}
 	_, err = RunMarkDeleted(ctx, st)
 	return err

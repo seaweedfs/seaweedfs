@@ -201,7 +201,7 @@ func (c *BCatalog) ReleaseTarget(ctx context.Context, src, target VolumeRef) (la
 // re-run after an interruption at any step completes it. It returns the
 // roots HEAD names that were already deleted and so were not read (see
 // foreignOwners).
-func (c *BCatalog) DeleteVolume(ctx context.Context, v VolumeRef, auth layout.DeleteAuthority) ([]layout.RootName, error) {
+func (c *BCatalog) DeleteVolume(ctx context.Context, v VolumeRef, auth layout.DeleteAuthority, progress ...func(layout.DeleteProgress)) ([]layout.RootName, error) {
 	s, r, err := c.open(v)
 	if err != nil {
 		return nil, err
@@ -226,7 +226,7 @@ func (c *BCatalog) DeleteVolume(ctx context.Context, v VolumeRef, auth layout.De
 		sources = append(sources, ss)
 	}
 	list := func(ctx context.Context) ([]string, error) { return c.listObjects(ctx, v) }
-	return skipped, layout.DeleteVolume(ctx, s, auth, v.ID, sources, s, list)
+	return skipped, layout.DeleteVolume(ctx, s, auth, v.ID, sources, s, list, progress...)
 }
 
 // foreignOwners returns the volumes, other than h's own, whose chunks a
