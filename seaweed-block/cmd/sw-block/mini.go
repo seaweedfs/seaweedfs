@@ -31,8 +31,9 @@ const miniUsage = `usage: sw-block mini [--dir ./swb-mini] [--reuse] [--weed PAT
 Starts weed mini (when a weed binary is found: --weed, else PATH), blockmaster
 and one blockvolume (v1) on loopback, and prints every command it runs. With
 weed the volume is walstore-chunk with the chunk control endpoint, so
-snapshots and restore work at once; without weed it is walstore (no
-snapshots). Ctrl-C stops everything it started.`
+snapshots work at once (a restore into a new volume needs the standalone
+setup); without weed it is walstore (no snapshots). Ctrl-C stops everything
+it started.`
 
 // miniPorts are the loopback ports mini uses: the standalone page's, and
 // weed mini's defaults. Tests move them.
