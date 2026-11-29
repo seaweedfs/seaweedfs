@@ -19,6 +19,7 @@ import (
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/layout"
 	"github.com/seaweedfs/seaweed-block/core/ops"
 	"github.com/seaweedfs/seaweed-block/core/rpc/control"
+	"github.com/seaweedfs/seaweed-block/core/rpc/lifecycleclient"
 	"github.com/seaweedfs/seaweed-block/core/rpc/link"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -441,6 +442,9 @@ var (
 // restoreRefusal maps a refused restore create to its JSON code (the codes
 // ops chunk restore reports); "" for an outcome a re-run may change.
 func restoreRefusal(err error) string {
+	if lifecycleclient.Reason(err) == lifecycleclient.ReasonRestoreSourceNotOwn {
+		return "restore_source_not_own"
+	}
 	switch status.Code(err) {
 	case codes.NotFound:
 		return "snapshot_not_found"
