@@ -33,6 +33,15 @@ func TestKeepFromHonorsOlderCursor(t *testing.T) {
 	}
 }
 
+func TestKeepFromKeepsDayOfFileHoldingCursor(t *testing.T) {
+	runNow := time.Date(2026, 3, 20, 15, 30, 0, 0, time.UTC)
+	cursor := time.Date(2026, 3, 1, 0, 0, 10, 0, time.UTC).UnixNano()
+	from, _ := keepFrom(runNow, 7*day, cursor)
+	if want := time.Date(2026, 2, 28, 0, 0, 0, 0, time.UTC); !from.Equal(want) {
+		t.Fatalf("keepFrom = %v, want %v: a file flushed from before midnight holds events after the cursor", from, want)
+	}
+}
+
 func TestPurgeableDaysKeepsFloorDayAndSkipsOtherNames(t *testing.T) {
 	from := time.Date(2026, 3, 13, 0, 0, 0, 0, time.UTC)
 	names := []string{"2026-03-11", "2026-03-12", "2026-03-13", "2026-03-14", "notes", "2026-3-1"}

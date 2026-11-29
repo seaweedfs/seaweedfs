@@ -196,8 +196,8 @@ func oldestLiveCursorNs(ctx context.Context, client filer_pb.SeaweedFilerClient,
 	return oldest, nil
 }
 
-// keepFrom is the start of the oldest log day to keep: the day holding
-// runNow-retention, or the day of an older live cursor.
+// keepFrom is the start of the oldest log day to keep: the day of the first
+// file a read from runNow-retention, or from an older live cursor, lists.
 func keepFrom(runNow time.Time, retention time.Duration, oldestCursorNs int64) (time.Time, bool) {
 	from := runNow.UTC().Add(-retention)
 	byCursor := false
@@ -206,7 +206,7 @@ func keepFrom(runNow time.Time, retention time.Duration, oldestCursorNs int64) (
 			from, byCursor = cursor, true
 		}
 	}
-	return from.Truncate(day), byCursor
+	return time.Unix(0, filer.PersistedLogScanStartTsNs(from)).UTC().Truncate(day), byCursor
 }
 
 // purgeableDays are the log day names whose whole day ends before from.
