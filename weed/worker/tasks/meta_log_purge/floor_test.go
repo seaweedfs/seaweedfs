@@ -132,6 +132,30 @@ func TestOldestLiveCursorHoldsWalkStart(t *testing.T) {
 	})
 }
 
+func TestOldestLiveCursorSeesRewindOrHold(t *testing.T) {
+	runNow := time.Date(2026, 3, 20, 0, 0, 0, 0, time.UTC)
+	started := runNow.Add(-3 * day)
+	rewind := started.Add(-30 * day)
+	shard := func(tsNs int64) string { return `{"version":1,"shard_id":3,"ts_ns":` + itoa(tsNs) + `}` }
+	walk := func(done string, started time.Time) string {
+		return `{"version":1,"shards":[0,15],` + done + `"started_ns":` + itoa(started.UnixNano()) + `}`
+	}
+	f := newFakeFiler(t)
+	f.put(cursorDirs[1], "shard-03.json", runNow.Add(-time.Hour), shard(runNow.Add(-time.Hour).UnixNano()))
+	f.put(cursorDirs[1], "walk-00-15.json", runNow.Add(-time.Hour), walk(`"done":["b1"],`, started))
+	f.afterLookup = func() {
+		f.put(cursorDirs[1], "walk-00-15.json", runNow, walk("", started))
+		f.put(cursorDirs[1], "shard-03.json", runNow, shard(rewind.UnixNano()))
+		f.put(cursorDirs[1], "walk-00-15.json", runNow, walk(`"done":["b1"],`, runNow.Add(-time.Minute)))
+	}
+	f.withClient(t, func(client filer_pb.SeaweedFilerClient) {
+		got, err := oldestLiveCursorNs(context.Background(), client, runNow, 30*day)
+		if err != nil || got != rewind.UnixNano() {
+			t.Fatalf("oldestLiveCursorNs = %v, %v, want the rewind %v", time.Unix(0, got).UTC(), err, rewind)
+		}
+	})
+}
+
 func TestMinRetentionClampsLargeValues(t *testing.T) {
 	for days, want := range map[int64]time.Duration{0: 7 * day, 30: 30 * day, 1 << 62: maxMinRetentionDays * day} {
 		got := minRetention(map[string]*plugin_pb.ConfigValue{minRetentionDaysKey: {Kind: &plugin_pb.ConfigValue_Int64Value{Int64Value: days}}})

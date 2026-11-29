@@ -49,19 +49,22 @@ type walkCheckpointFile struct {
 	SavedNs   int64             `json:"saved_ns,omitempty"`
 }
 
+// WalkCheckpointPrefix starts the name of every walk checkpoint in CursorDir.
+const WalkCheckpointPrefix = "walk-"
+
 func walkCheckpointFileName(shards []int) string {
 	contiguous := len(shards) > 1
 	for i := 1; i < len(shards); i++ {
 		contiguous = contiguous && shards[i] == shards[i-1]+1
 	}
 	if contiguous {
-		return fmt.Sprintf("walk-%02d-%02d.json", shards[0], shards[len(shards)-1])
+		return fmt.Sprintf(WalkCheckpointPrefix+"%02d-%02d.json", shards[0], shards[len(shards)-1])
 	}
 	parts := make([]string, len(shards))
 	for i, sh := range shards {
 		parts[i] = fmt.Sprintf("%02d", sh)
 	}
-	return "walk-" + strings.Join(parts, "_") + ".json"
+	return WalkCheckpointPrefix + strings.Join(parts, "_") + ".json"
 }
 
 func (p *FilerCursorPersister) LoadWalk(ctx context.Context, shards []int) (WalkCheckpoint, bool, error) {

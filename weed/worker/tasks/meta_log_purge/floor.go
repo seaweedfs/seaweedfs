@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"strings"
 	"sync"
 	"time"
 
@@ -143,6 +144,8 @@ type savedCursor struct {
 // to read from, or 0 when there is none. A lifecycle walk replays from its
 // start minus lifecycleTTL once it completes, and it clears its checkpoint
 // before its shards save that rewind, so a finished checkpoint holds too.
+// Checkpoints are read before the shard cursors: a later walk replaces a
+// checkpoint only after the rewind it held for is saved.
 func oldestLiveCursorNs(ctx context.Context, client filer_pb.SeaweedFilerClient, runNow time.Time, lifecycleTTL time.Duration) (int64, error) {
 	var oldest int64
 	note := func(tsNs int64) {
@@ -151,12 +154,16 @@ func oldestLiveCursorNs(ctx context.Context, client filer_pb.SeaweedFilerClient,
 		}
 	}
 	for _, dir := range cursorDirs {
-		var names []string
+		var walks, names []string
 		err := filer_pb.SeaweedList(ctx, client, dir, "", func(entry *filer_pb.Entry, isLast bool) error {
 			if entry.IsDirectory || runNow.Sub(time.Unix(entry.GetAttributes().GetMtime(), 0)) > cursorStaleAfter {
 				return nil
 			}
-			names = append(names, entry.Name)
+			if strings.HasPrefix(entry.Name, dailyrun.WalkCheckpointPrefix) {
+				walks = append(walks, entry.Name)
+			} else {
+				names = append(names, entry.Name)
+			}
 			return nil
 		}, "", false, math.MaxInt32)
 		if errors.Is(err, filer_pb.ErrNotFound) {
@@ -165,7 +172,7 @@ func oldestLiveCursorNs(ctx context.Context, client filer_pb.SeaweedFilerClient,
 		if err != nil {
 			return 0, fmt.Errorf("list %s: %w", dir, err)
 		}
-		for _, name := range names {
+		for _, name := range append(walks, names...) {
 			content, err := filer.ReadInsideFiler(ctx, client, dir, name)
 			if errors.Is(err, filer_pb.ErrNotFound) {
 				continue

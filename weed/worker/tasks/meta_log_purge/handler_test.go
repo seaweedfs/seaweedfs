@@ -30,6 +30,8 @@ type fakeFiler struct {
 	signature int32
 	dirs      map[string]map[string]*filer_pb.Entry
 	address   string
+	// afterLookup runs once, after the next entry read and before its reply.
+	afterLookup func()
 }
 
 func newFakeFiler(t *testing.T) *fakeFiler {
@@ -98,12 +100,20 @@ func (f *fakeFiler) GetFilerConfiguration(context.Context, *filer_pb.GetFilerCon
 
 func (f *fakeFiler) LookupDirectoryEntry(_ context.Context, req *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
 	f.mu.Lock()
-	defer f.mu.Unlock()
 	entry := f.dirs[req.Directory][req.Name]
+	if entry != nil {
+		entry = proto.Clone(entry).(*filer_pb.Entry)
+	}
+	after := f.afterLookup
+	f.afterLookup = nil
+	f.mu.Unlock()
+	if after != nil {
+		after()
+	}
 	if entry == nil {
 		return nil, status.Error(codes.NotFound, filer_pb.ErrNotFound.Error())
 	}
-	return &filer_pb.LookupDirectoryEntryResponse{Entry: proto.Clone(entry).(*filer_pb.Entry)}, nil
+	return &filer_pb.LookupDirectoryEntryResponse{Entry: entry}, nil
 }
 
 func (f *fakeFiler) ListEntries(req *filer_pb.ListEntriesRequest, stream filer_pb.SeaweedFiler_ListEntriesServer) error {
