@@ -313,16 +313,16 @@ func TestManagerSameGrantRenewalIsBoundedAndDoesNotReviveEndedLeases(t *testing.
 	// "ended" lapsed at 15s and has not been swept; a renewal must not revive it.
 	clock.Set(start.Add(15 * time.Second))
 	expiring := lease
-	expiring.NotAfter = start.Add(20 * time.Second)
+	expiring.NotAfter = start.Add(28 * time.Second)
 	m.Renew("live", ss, expiring)
 	if _, held := m.GetLk("ended", probe); held {
 		t.Fatal("a same-grant renewal revived an ended lease")
 	}
-	clock.Set(start.Add(20*time.Second - time.Nanosecond))
+	clock.Set(start.Add(28*time.Second - time.Nanosecond))
 	if _, held := m.GetLk("bounded", probe); !held {
 		t.Fatal("bounded should be held until the renewal's NotAfter")
 	}
-	clock.Set(start.Add(20 * time.Second))
+	clock.Set(start.Add(28 * time.Second))
 	for _, key := range []string{"live", "bounded"} {
 		if _, held := m.GetLk(key, probe); held {
 			t.Fatalf("%s outlived the renewal's NotAfter", key)
@@ -479,5 +479,33 @@ func TestManagerManyKeysRenewedOneByOneStayHeldThroughLongRounds(t *testing.T) {
 				t.Fatalf("%s was lost at %v while its session kept renewing", key, now.Sub(start))
 			}
 		}
+	}
+}
+
+func TestManagerScopedRenewalUnderAnEarlierExpiringTokenKeepsTheLaterLease(t *testing.T) {
+	// A request under the old token can land after the replacement renewed the
+	// key; it must not cut the lease back to the old token's expiry.
+	m, clock, start := newScopedTestManager()
+	ss := Session{Principal: "a", Sid: 1}
+	expiring := Lease{TTL: 15 * time.Second, NotAfter: start.Add(2 * time.Second), Grant: "g"}
+	replaced := Lease{TTL: 15 * time.Second, NotAfter: start.Add(time.Hour), Grant: "g"}
+	lk := Range{Start: 0, End: 9, Type: Write, Sid: 1, Owner: 1, Principal: "a"}
+	probe := Range{Start: 0, End: 9, Type: Write, Sid: 9, Owner: 9, Principal: "probe"}
+	for name, late := range map[string]func(){
+		"renew":    func() { m.Renew("k", ss, expiring) },
+		"reassert": func() { m.Reassert("k", ss, []Range{lk}, expiring) },
+		"trylock":  func() { m.TryLock("k", lk, expiring) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			clock.Set(start)
+			m.ReleaseSession(ss)
+			m.TryLock("k", lk, replaced)
+			clock.Set(start.Add(time.Second))
+			late()
+			clock.Set(start.Add(3 * time.Second))
+			if _, held := m.GetLk("k", probe); !held {
+				t.Fatal("the old token's request cut the replacement's lease back to its own expiry")
+			}
+		})
 	}
 }

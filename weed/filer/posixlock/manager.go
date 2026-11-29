@@ -21,11 +21,13 @@ import (
 // Unscoped sessions (empty Principal) are leased as a whole once they renew.
 // A scoped session is leased per key from its first acquisition: the lease ends
 // at the earlier of Lease.TTL after its last acquisition or renewal on that key
-// and Lease.NotAfter. A renewal also extends the session's other keys taken
-// under the same Lease.Grant, skipping the scan while those keys already last
-// long enough, so a mount renewing many keys one by one costs linear, not
-// quadratic, work. Expired scoped locks are dropped before any operation on
-// their key, so they never block a new holder until the next sweep.
+// and Lease.NotAfter; no request moves it earlier, so a late request under an
+// older token cannot cut short a replacement's renewal. A renewal also extends
+// the session's other keys taken under the same Lease.Grant, skipping the scan
+// while those keys already last long enough, so a mount renewing many keys one
+// by one costs linear, not quadratic, work. Expired scoped locks are dropped
+// before any operation on their key, so they never block a new holder until
+// the next sweep.
 type Manager struct {
 	mu        sync.Mutex
 	now       func() time.Time
@@ -101,7 +103,7 @@ func (m *Manager) Renew(key string, ss Session, lease Lease) {
 	}
 	m.live(key)
 	if l, held := m.leases[ss][key]; held {
-		l.deadline = m.deadline(lease)
+		l.deadline = laterOf(l.deadline, m.deadline(lease))
 		m.leases[ss][key] = l
 		m.lowerFloor(ss, l)
 	}
@@ -376,7 +378,7 @@ func (m *Manager) lease(ss Session, key string, lease Lease) {
 		keys = make(map[string]keyLease)
 		m.leases[ss] = keys
 	}
-	l := keyLease{deadline: m.deadline(lease), grant: lease.Grant}
+	l := keyLease{deadline: laterOf(keys[key].deadline, m.deadline(lease)), grant: lease.Grant}
 	keys[key] = l
 	m.lowerFloor(ss, l)
 }
@@ -425,7 +427,7 @@ func (m *Manager) renewGrant(ss Session, lease Lease) {
 	renewed := false
 	for key, l := range keys {
 		if l.grant == lease.Grant && now.Before(l.deadline) {
-			l.deadline = deadline
+			l.deadline = laterOf(l.deadline, deadline)
 			keys[key] = l
 			renewed = true
 		}
@@ -439,6 +441,13 @@ func (m *Manager) renewGrant(ss Session, lease Lease) {
 		m.floors[ss] = floors
 	}
 	floors[lease.Grant] = deadline
+}
+
+func laterOf(a, b time.Time) time.Time {
+	if a.After(b) {
+		return a
+	}
+	return b
 }
 
 // afterRelease prunes the session index when ss no longer holds any lock on key,
