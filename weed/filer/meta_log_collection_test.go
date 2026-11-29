@@ -98,8 +98,9 @@ func TestViperReadsMetaLogOverrides(t *testing.T) {
 	v.Set("filer.options.metaLog.collection", "meta-elsewhere")
 	v.Set("filer.options.metaLog.replication", "100")
 	defer func() {
-		v.Set("filer.options.metaLog.collection", defaultMetaLogCollection)
-		v.Set("filer.options.metaLog.replication", "")
+		// nil drops the override, so later reads see the defaults again.
+		v.Set("filer.options.metaLog.collection", nil)
+		v.Set("filer.options.metaLog.replication", nil)
 	}()
 
 	f := NewFiler(pb.ServerDiscovery{}, nil, "", "", "", "", "", 255, nil)
