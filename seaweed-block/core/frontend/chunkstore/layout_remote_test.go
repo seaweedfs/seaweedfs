@@ -6,6 +6,7 @@ import (
 	"errors"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -671,13 +672,16 @@ func TestLayoutRemote_AbortOpenSession(t *testing.T) {
 type blockingCommitStore struct {
 	sessionStore
 	entered, release chan struct{}
+	once             sync.Once // the first commit is held; the fields are never written after setup
 }
 
 func (s *blockingCommitStore) UpdateHead(ctx context.Context, gen uint64, next layout.Head, cause layout.HeadWriteCause) error {
-	if next.Activity.Kind == layout.ActIdle && s.entered != nil {
-		close(s.entered)
-		s.entered = nil
-		<-s.release
+	if next.Activity.Kind == layout.ActIdle {
+		held := false
+		s.once.Do(func() { close(s.entered); held = true })
+		if held {
+			<-s.release
+		}
 	}
 	return s.sessionStore.UpdateHead(ctx, gen, next, cause)
 }
