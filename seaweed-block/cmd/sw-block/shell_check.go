@@ -43,17 +43,24 @@ type durableInspection struct {
 	ProcessID string
 	Volumes   []struct {
 		VolumeID string
+		Impl     string
 		Chunk    *struct {
 			Maintenance *struct {
 				PassesOK       *uint64 `json:"passesOk"`
 				InProgress     *bool   `json:"inProgress"`
 				CurrentStartNs *int64  `json:"currentStartNs"`
 				LastPass       *struct {
-					AtNs    *int64  `json:"atNs"`
-					Planned *uint64 `json:"planned"`
-					Removed *uint64 `json:"removed"`
-					Error   string  `json:"error"`
-					HeadGen *uint64 `json:"headGen"`
+					AtNs            *int64  `json:"atNs"`
+					Planned         *uint64 `json:"planned"`
+					Removed         *uint64 `json:"removed"`
+					Error           *string `json:"error"`
+					HeadGen         *uint64 `json:"headGen"`
+					PlannedChunks   *uint64 `json:"plannedChunks"`
+					PlannedRoots    *uint64 `json:"plannedRoots"`
+					PlannedSegments *uint64 `json:"plannedSegments"`
+					RemovedChunks   *uint64 `json:"removedChunks"`
+					RemovedRoots    *uint64 `json:"removedRoots"`
+					RemovedSegments *uint64 `json:"removedSegments"`
 				} `json:"lastPass"`
 			}
 			Attached bool
@@ -340,6 +347,33 @@ func (o *inspectionObservation) frontend() checkFinding {
 		return checkOK("holder's frontend serves")
 	})
 }
+func (o *inspectionObservation) chunkstore() checkFinding {
+	return o.each(true, func(v inspectedVolume) checkFinding {
+		if v.holderErr != nil {
+			return checkFail(v.holderErr.Error())
+		}
+		if v.durableErr != nil {
+			return checkFail(v.durableErr.Error())
+		}
+		for _, d := range v.durable.Volumes {
+			if d.VolumeID != v.evidence.VolumeID {
+				continue
+			}
+			switch d.Impl {
+			case "walstore-chunk":
+				if d.Chunk == nil {
+					return checkElsewhere("chunk store status unavailable")
+				}
+				return checkOK("chunk store configured; snapshot observations follow")
+			case "walstore", "smartwal", "parallel-walstore":
+				return checkElsewhere("no chunk store: snapshots unavailable")
+			default:
+				return checkElsewhere("chunk store implementation unavailable")
+			}
+		}
+		return checkElsewhere("selected volume absent from durable status")
+	})
+}
 func (o *inspectionObservation) cut() checkFinding {
 	return o.each(true, func(v inspectedVolume) checkFinding {
 		if v.holderErr != nil {
@@ -351,6 +385,9 @@ func (o *inspectionObservation) cut() checkFinding {
 		for _, d := range v.durable.Volumes {
 			if d.VolumeID != v.evidence.VolumeID {
 				continue
+			}
+			if d.Impl == "walstore" || d.Impl == "smartwal" || d.Impl == "parallel-walstore" {
+				return checkElsewhere("no chunk store: snapshots unavailable")
 			}
 			if d.Chunk == nil || d.Chunk.Stats == nil {
 				return checkFail("cut counters unavailable")
@@ -397,6 +434,9 @@ func (o *inspectionObservation) cleaning() checkFinding {
 			if d.VolumeID != v.evidence.VolumeID {
 				continue
 			}
+			if d.Impl == "walstore" || d.Impl == "smartwal" || d.Impl == "parallel-walstore" {
+				return checkElsewhere("no chunk store: snapshots unavailable")
+			}
 			if d.Chunk == nil || d.Chunk.Maintenance == nil {
 				return checkElsewhere("last cleaning result not exposed by this build; see maintenance log")
 			}
@@ -404,8 +444,8 @@ func (o *inspectionObservation) cleaning() checkFinding {
 			if m.PassesOK == nil || m.InProgress == nil || m.CurrentStartNs == nil {
 				return checkFail("maintenance counter fields unavailable")
 			}
-			if m.LastPass != nil && m.LastPass.Error != "" {
-				return checkFail("last cleaning pass: " + m.LastPass.Error)
+			if m.LastPass != nil && m.LastPass.Error != nil && *m.LastPass.Error != "" {
+				return checkFail("last cleaning pass: " + *m.LastPass.Error)
 			}
 			if *m.InProgress {
 				return checkElsewhere(fmt.Sprintf("cleaning in progress since %d; passesOk=%d", *m.CurrentStartNs, *m.PassesOK))
@@ -414,13 +454,16 @@ func (o *inspectionObservation) cleaning() checkFinding {
 			if p == nil {
 				return checkFail("no cleaning pass completed since start")
 			}
-			if p.AtNs == nil || p.Planned == nil || p.Removed == nil || p.HeadGen == nil {
-				return checkFail("last cleaning result fields unavailable")
+			if p.AtNs == nil || p.Planned == nil || p.Removed == nil || p.HeadGen == nil || p.Error == nil || p.PlannedChunks == nil || p.PlannedRoots == nil || p.PlannedSegments == nil || p.RemovedChunks == nil || p.RemovedRoots == nil || p.RemovedSegments == nil {
+				return checkElsewhere("last cleaning result fields unavailable")
+			}
+			if *p.HeadGen == 0 {
+				return checkElsewhere("cleaning HEAD generation unavailable; no observed cleaning pass")
 			}
 			if *p.AtNs <= 0 || *m.PassesOK == 0 {
 				return checkFail("no successful cleaning pass recorded")
 			}
-			return checkOK(fmt.Sprintf("last pass at_ns=%d planned=%d removed=%d head_gen=%d passesOk=%d", *p.AtNs, *p.Planned, *p.Removed, *p.HeadGen, *m.PassesOK))
+			return checkOK(fmt.Sprintf("last pass at_ns=%d planned=%d removed=%d plannedChunks=%d plannedRoots=%d plannedSegments=%d removedChunks=%d removedRoots=%d removedSegments=%d head_gen=%d passesOk=%d", *p.AtNs, *p.Planned, *p.Removed, *p.PlannedChunks, *p.PlannedRoots, *p.PlannedSegments, *p.RemovedChunks, *p.RemovedRoots, *p.RemovedSegments, *p.HeadGen, *m.PassesOK))
 		}
 		return checkFail("selected volume absent from durable status")
 	})

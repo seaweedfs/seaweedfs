@@ -21,6 +21,29 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
+func requireInspectionOutput(t *testing.T, raw []byte) map[string]inspectionResult {
+	t.Helper()
+	want := []string{"master.reachable", "master.lifecycle", "master.version", "filer.single", "host.heartbeat", "volume.known", "volume.assigned", "volume.lease", "volume.frontend", "volume.chunkstore", "volume.cut", "volume.cleaning", "versions.equal", "clock.skew"}
+	var rows []inspectionResult
+	if err := json.Unmarshal(raw, &rows); err != nil {
+		t.Fatalf("invalid output: %v: %s", err, raw)
+	}
+	if len(rows) != len(want) {
+		t.Fatalf("output inventory got%d want%d: %s", len(rows), len(want), raw)
+	}
+	got := map[string]inspectionResult{}
+	for i, r := range rows {
+		if r.ID != want[i] {
+			t.Fatalf("output ID/order[%d]=%q want%q", i, r.ID, want[i])
+		}
+		if _, exists := got[r.ID]; exists {
+			t.Fatalf("duplicate ID %s", r.ID)
+		}
+		got[r.ID] = r
+	}
+	return got
+}
+
 func TestShellClusterStatusReadsTheMasterWithoutKubernetes(t *testing.T) {
 	addr, closeMaster := startCmdFakeMaster(t)
 	defer closeMaster()
@@ -73,6 +96,7 @@ func TestShellCheckUsesTypedLeaseReadinessCutAndVersionAnswers(t *testing.T) {
 		{"healthy", ""}, {"disabled", "master.lifecycle"}, {"lease-expired", "volume.lease"}, {"lease-revoking", "volume.lease"}, {"lease-wrong-holder", "volume.lease"},
 		{"frontend-false", "volume.frontend"}, {"cut-pending", "volume.cut"}, {"snapshot-overdue", "volume.cut"}, {"missing-cut-fields", "volume.cut"}, {"version-missing", "versions.equal"}, {"version-mismatch", "versions.equal"},
 		{"cleaning-error", "volume.cleaning"}, {"cleaning-not-run", "volume.cleaning"}, {"cleaning-running", "volume.cleaning"}, {"cleaning-missing", "volume.cleaning"},
+		{"missing-cleaning-head-gen", "volume.cleaning"}, {"null-cleaning-head-gen", "volume.cleaning"}, {"missing-cleaning-breakdown", "volume.cleaning"}, {"retention-only", "volume.cleaning"}, {"missing-cleaning-error", "volume.cleaning"}, {"null-cleaning-error", "volume.cleaning"}, {"completed-empty", ""}, {"no-chunk-store", "volume.cut"},
 	} {
 		t.Run(tc.mode, func(t *testing.T) {
 			ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -103,7 +127,32 @@ func TestShellCheckUsesTypedLeaseReadinessCutAndVersionAnswers(t *testing.T) {
 					delete(stats, "PendingUnresolved")
 				}
 				chunk := map[string]any{"Attached": true, "Stats": stats, "ScheduledSnapshot": map[string]any{"snapshot_overdue": tc.mode == "snapshot-overdue", "lastFailure": map[string]any{"code": "remote_unavailable"}}}
-				lastPass := map[string]any{"atNs": time.Now().UnixNano(), "planned": 3, "removed": 2, "error": "", "headGen": 7}
+				lastPass := map[string]any{"atNs": time.Now().UnixNano(), "planned": 11, "removed": 6, "plannedChunks": 3, "plannedRoots": 5, "plannedSegments": 3, "removedChunks": 2, "removedRoots": 1, "removedSegments": 3, "error": "", "headGen": 7}
+				if tc.mode == "retention-only" || tc.mode == "completed-empty" {
+					lastPass["planned"] = 0
+					lastPass["removed"] = 0
+					for _, key := range []string{"plannedChunks", "plannedRoots", "plannedSegments", "removedChunks", "removedRoots", "removedSegments"} {
+						lastPass[key] = 0
+					}
+				}
+				if tc.mode == "missing-cleaning-head-gen" {
+					delete(lastPass, "headGen")
+				}
+				if tc.mode == "null-cleaning-head-gen" {
+					lastPass["headGen"] = nil
+				}
+				if tc.mode == "missing-cleaning-breakdown" {
+					delete(lastPass, "removedRoots")
+				}
+				if tc.mode == "retention-only" {
+					lastPass["headGen"] = 0
+				}
+				if tc.mode == "missing-cleaning-error" {
+					delete(lastPass, "error")
+				}
+				if tc.mode == "null-cleaning-error" {
+					lastPass["error"] = nil
+				}
 				if tc.mode == "cleaning-error" {
 					lastPass["error"] = "filer unavailable"
 				}
@@ -115,15 +164,18 @@ func TestShellCheckUsesTypedLeaseReadinessCutAndVersionAnswers(t *testing.T) {
 				if tc.mode != "cleaning-missing" {
 					chunk["Maintenance"] = maintenance
 				}
-				_ = json.NewEncoder(w).Encode(map[string]any{"Volumes": []any{map[string]any{"VolumeID": "v1", "Chunk": chunk}}})
+				var chunkValue any = chunk
+				impl := "walstore-chunk"
+				if tc.mode == "no-chunk-store" {
+					impl = "walstore"
+					chunkValue = nil
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{"Volumes": []any{map[string]any{"VolumeID": "v1", "Impl": impl, "Chunk": chunkValue}}})
 			}))
 			defer h.Close()
 			var out, errout bytes.Buffer
-			run([]string{"shell", "-master", ln.Addr().String(), "-server-id", "m02", "-status-addr", h.URL, "-c", "cluster.check -o json"}, &out, &errout)
-			var rows []inspectionResult
-			if err := json.Unmarshal(out.Bytes(), &rows); err != nil {
-				t.Fatalf("%v %s", err, &out)
-			}
+			code := run([]string{"shell", "-master", ln.Addr().String(), "-server-id", "m02", "-status-addr", h.URL, "-c", "cluster.check -o json"}, &out, &errout)
+			rows := requireInspectionOutput(t, out.Bytes())
 			for _, r := range rows {
 				if r.Status == "FAIL" && (r.See != "docs/troubleshooting.md#"+strings.ReplaceAll(r.ID, ".", "") || r.Cure == "") {
 					t.Fatalf("failure lacks a working page link and cure: %+v", r)
@@ -131,15 +183,40 @@ func TestShellCheckUsesTypedLeaseReadinessCutAndVersionAnswers(t *testing.T) {
 			}
 			if tc.id != "" {
 				want := "FAIL"
-				if tc.mode == "cleaning-running" || tc.mode == "cleaning-missing" {
+				if tc.mode == "cleaning-running" || tc.mode == "cleaning-missing" || tc.mode == "retention-only" || tc.mode == "missing-cleaning-error" || tc.mode == "null-cleaning-error" || tc.mode == "missing-cleaning-head-gen" || tc.mode == "null-cleaning-head-gen" || tc.mode == "missing-cleaning-breakdown" || tc.mode == "no-chunk-store" {
 					want = "not checked here"
 				}
-				for _, r := range rows {
-					if r.ID == tc.id && r.Status != want {
-						t.Fatalf("typed refusal missing %+v", r)
+				r := rows[tc.id]
+				if r.Status != want {
+					t.Fatalf("typed outcome missing %+v want %s", r, want)
+				}
+				wantCode := 1
+				if want == "not checked here" {
+					wantCode = 3
+				}
+				if code != wantCode {
+					t.Fatalf("exit=%d want%d out=%s", code, wantCode, &out)
+				}
+				if tc.mode == "no-chunk-store" {
+					for _, id := range []string{"volume.chunkstore", "volume.cut", "volume.cleaning"} {
+						r := rows[id]
+						if r.Status != "not checked here" || !strings.Contains(r.Finding, "no chunk store: snapshots unavailable") {
+							t.Fatalf("no-store hint missing: %+v", r)
+						}
 					}
 				}
 				return
+			}
+			if code != 3 {
+				t.Fatalf("expected incomplete only for missing filer, exit=%d out=%s", code, &out)
+			}
+			if tc.mode == "healthy" {
+				finding := rows["volume.cleaning"].Finding
+				for _, part := range []string{"planned=11", "removed=6", "plannedChunks=3", "plannedRoots=5", "plannedSegments=3", "removedChunks=2", "removedRoots=1", "removedSegments=3"} {
+					if !strings.Contains(finding, part) {
+						t.Fatalf("cleaning totals/breakdown omitted %s: %s", part, finding)
+					}
+				}
 			}
 			for _, r := range rows {
 				if r.ID != "filer.single" && r.Status != "ok" {
@@ -168,15 +245,10 @@ func TestShellClockCannotCallAnOverflowingDifferenceOK(t *testing.T) {
 	defer srv.Stop()
 	defer ln.Close()
 	var out, errout bytes.Buffer
-	run([]string{"shell", "-master", ln.Addr().String(), "-server-id", "m02", "-c", "cluster.check -o json"}, &out, &errout)
-	var rows []inspectionResult
-	if err := json.Unmarshal(out.Bytes(), &rows); err != nil {
-		t.Fatal(err)
-	}
-	for _, r := range rows {
-		if r.ID == "clock.skew" && r.Status != "FAIL" {
-			t.Fatalf("impossible clock accepted: %+v", r)
-		}
+	code := run([]string{"shell", "-master", ln.Addr().String(), "-server-id", "m02", "-c", "cluster.check -o json"}, &out, &errout)
+	rows := requireInspectionOutput(t, out.Bytes())
+	if r := rows["clock.skew"]; r.Status != "FAIL" || code != 1 {
+		t.Fatalf("impossible clock accepted: %+v exit%d", r, code)
 	}
 }
 
@@ -191,19 +263,13 @@ func TestShellCheckNeverCallsOffHostChecksOK(t *testing.T) {
 	}))
 	defer holder.Close()
 	code := run([]string{"shell", "-master", addr, "-server-id", "laptop", "-status-addr", holder.URL, "-c", "cluster.check -o json"}, &out, &errout)
-	if code == 2 {
+	if code == 2 || code == 0 {
 		t.Fatalf("command absent: %s", &errout)
 	}
-	var rows []struct{ ID, Status, Finding string }
-	if err := json.Unmarshal(out.Bytes(), &rows); err != nil {
-		t.Fatalf("%v: %s", err, &out)
-	}
-	if len(rows) != 13 {
-		t.Fatalf("got %d checks", len(rows))
-	}
+	rows := requireInspectionOutput(t, out.Bytes())
 	for _, r := range rows {
 		switch r.ID {
-		case "volume.frontend", "volume.cut", "volume.cleaning", "versions.equal", "clock.skew":
+		case "volume.frontend", "volume.chunkstore", "volume.cut", "volume.cleaning", "versions.equal", "clock.skew":
 			if r.Status != "not checked here" || !strings.Contains(r.Finding, "m02") {
 				t.Fatalf("off-host claim: %+v", r)
 			}
@@ -288,15 +354,10 @@ func TestShellCheckRefusesWrongHolderAndDoesNotFollowStatusRedirects(t *testing.
 				statusAddr = ""
 			}
 			var out, errout bytes.Buffer
-			run([]string{"shell", "-master", addr, "-server-id", "m02", "-status-addr", statusAddr, "-c", "cluster.check -o json"}, &out, &errout)
-			var rows []inspectionResult
-			if err := json.Unmarshal(out.Bytes(), &rows); err != nil {
-				t.Fatalf("%v %s", err, &out)
-			}
-			for _, r := range rows {
-				if r.ID == "volume.frontend" && r.Status != "FAIL" {
-					t.Fatalf("wrong holder accepted: %+v", r)
-				}
+			code := run([]string{"shell", "-master", addr, "-server-id", "m02", "-status-addr", statusAddr, "-c", "cluster.check -o json"}, &out, &errout)
+			rows := requireInspectionOutput(t, out.Bytes())
+			if r := rows["volume.frontend"]; r.Status != "FAIL" || code != 1 {
+				t.Fatalf("wrong holder accepted %+v exit%d", r, code)
 			}
 			if redirected.Load() != 0 {
 				t.Fatal("followed a status redirect")
