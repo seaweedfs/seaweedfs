@@ -49,7 +49,24 @@ this path, then finish as a no-op: that recovery cost appears in `total_ms`,
 not necessarily in `commit_ms` or `head_write_ms`. `noop` does not mean the
 invocation made no remote call.
 
-Spans are completion-dependent and rounded to three decimal places in
+The same line carries attempt work even if it aborts: `candidates` is the
+planned set at the last staging/barrier step reached; `compared` counts completed
+chunk reads/hashes compared against HEAD, including repeated staging work;
+`staged` counts completed reusable staging results; `uploaded` counts payload
+PUTs completed or resolved by exact-byte readback in this attempt. A failed batch
+retains the work its workers finished. These are observations, not persistence
+proofs or runner verdict inputs; `noop=true` only says no new image was published.
+
+`work_scope=attempt` applies to the new elapsed work spans: `manifest_read_ms`
+measures root/segment manifest reads; `segment_writes_ms` measures building and
+preparing segments plus their root (including reuse/tag checks); `commit_check_ms`
+measures the commit-check call, including its manifest/root preparation. They
+record elapsed time on errors as well as success, add repeated calls within the
+attempt, and can nest or overlap. They include pending-recovery work when it
+reaches those paths. An unstarted work span is zero; millisecond values are
+rounded to three decimals. Do not sum these spans.
+
+The older publication spans are completion-dependent and rounded to three decimal places in
 milliseconds: zero can mean
 unfinished or unmeasured work, or rounding, rather than no work. A failed
 session begin or upload can consume time without its completion span being

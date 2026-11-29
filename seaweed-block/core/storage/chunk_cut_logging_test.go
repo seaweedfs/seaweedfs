@@ -172,3 +172,41 @@ func TestAbortedCutLogsEachCompletedCompareAndUpload(t *testing.T) {
 		}
 	}
 }
+
+type cancelCutAfterPut struct {
+	*fakeChunkRemote
+	cancel context.CancelFunc
+	done   int
+}
+
+func (r *cancelCutAfterPut) Put(ctx context.Context, key string, data []byte) error {
+	err := r.fakeChunkRemote.Put(ctx, key, data)
+	if err == nil {
+		r.done++
+		if r.done == 3 {
+			r.cancel()
+		}
+	}
+	return err
+}
+func TestAbortedStagingLogsCompletedWork(t *testing.T) {
+	old, flags := log.Writer(), log.Flags()
+	t.Cleanup(func() { _ = logging.Configure("info"); log.SetOutput(old); log.SetFlags(flags) })
+	_, remote, layer, _ := precopyLayer(t, 1, 5)
+	layer.cfg.UploadConcurrency = 1
+	ctx, cancel := context.WithCancel(ctTimeout(t))
+	defer cancel()
+	layer.remote = &cancelCutAfterPut{fakeChunkRemote: remote, cancel: cancel}
+	var out bytes.Buffer
+	log.SetOutput(&out)
+	_ = logging.Configure("info")
+	if _, err := layer.Cut(ctx); err == nil {
+		t.Fatal("aborted staging published")
+	}
+	line := out.String()
+	for _, field := range []string{"level=INFO", "noop=false", "candidates=5", "compared=3", "uploaded=3", "staged=3"} {
+		if !strings.Contains(line, field) {
+			t.Fatalf("lost staged work %s: %s", field, line)
+		}
+	}
+}

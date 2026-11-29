@@ -347,6 +347,7 @@ func (l *LayoutRemote) GetHead(ctx context.Context) (storage.ChunkHead, error) {
 // under their own bound, each completed segment reported as progress, and
 // no bound on the read as a whole (the segment count grows with the volume).
 func (l *LayoutRemote) manifest(ctx context.Context, rn layout.RootName) (map[uint64]layout.Ref, error) {
+	defer storage.MeasureCutWork(ctx, storage.CutManifestRead)()
 	if af, ok := storage.AttachFetchFrom(ctx); ok {
 		m, err := boundedManifest(ctx, l.r, rn, af)
 		if err != nil {
@@ -674,6 +675,7 @@ func (l *LayoutRemote) manifests(ctx context.Context, h layout.Head, next storag
 // writeRootLocked writes next's segments and root in this session, so the
 // commit finds them prepared.
 func (l *LayoutRemote) writeRootLocked(ctx context.Context, next map[uint64]layout.Ref) error {
+	defer storage.MeasureCutWork(ctx, storage.CutSegmentWrites)()
 	root, segs, err := layout.Build(next)
 	if err != nil {
 		return err
