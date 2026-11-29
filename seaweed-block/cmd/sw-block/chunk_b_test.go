@@ -57,6 +57,7 @@ var testIDs sync.Map
 // names against testIDs.
 func useMemChunkStore(t *testing.T, store *memChunkStore) {
 	t.Helper()
+	assumeSingleFilerFixture(t)
 	prev, prevResolve, prevRestore := dialChunkFiler, resolveVolumeID, restoreCreateRPC
 	dialChunkFiler = func(string) (chunkstore.Filer, func() error, error) { return store, func() error { return nil }, nil }
 	resolveVolumeID = testResolve
@@ -428,4 +429,13 @@ func TestOpsChunkVolumeDeleteRequiresTheMastersLeaseProof(t *testing.T) {
 	if err != nil || !found || h.State != layout.StateLive {
 		t.Fatalf("HEAD changed despite refused proof: %+v %v %v", h, found, err)
 	}
+}
+
+// Catalog fixtures model one in-memory namespace; inject that census result
+// explicitly. Production clients must perform the live SWFS group census.
+func assumeSingleFilerFixture(t *testing.T) {
+	t.Helper()
+	prev := checkSingleFiler
+	checkSingleFiler = func(context.Context, chunkstore.Filer) error { return nil }
+	t.Cleanup(func() { checkSingleFiler = prev })
 }

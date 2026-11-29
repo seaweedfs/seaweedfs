@@ -318,6 +318,7 @@ func serveRestoreMaster(t *testing.T) (*restoreMaster, string) {
 		t.Fatal(err)
 	}
 	prev := dialChunkFiler
+	assumeSingleFilerFixture(t)
 	dialChunkFiler = func(string) (chunkstore.Filer, func() error, error) { return store, func() error { return nil }, nil }
 	t.Cleanup(func() { dialChunkFiler = prev })
 	m := &restoreMaster{vols: map[string]*restoreRec{}, ids: map[string]layout.VolumeID{}, cat: cat, src: cliVolume(t, store, "vol-a", "s1"),
