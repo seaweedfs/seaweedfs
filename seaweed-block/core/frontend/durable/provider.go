@@ -394,6 +394,7 @@ type VolumeStatus struct {
 // AwaitingAuthority: recovered, the layer waits for master authority to
 // attach. Stats is zero until the layer is attached.
 type ChunkStatus struct {
+	CurrentCut        *storage.CurrentCutStatus `json:",omitempty"` // active cut phase; absent when idle
 	Maintenance       *MaintenanceStatus        `json:",omitempty"` // the holder maintenance loop; absent when disabled
 	Attached          bool                      // the chunk layer is attached to the remote
 	AwaitingAuthority bool                      // recovered; the layer waits for master authority to attach
@@ -403,7 +404,6 @@ type ChunkStatus struct {
 	HostBudget        any                       `json:",omitempty"` // the host background-cut budget state, with --host-limit-dir
 	ScheduledSnapshot *ScheduledSnapshotStatus  `json:",omitempty"` // the scheduled-snapshot state; absent when the schedule is off or its loop has not started
 	CutSchedule       *CutScheduleStatus        `json:",omitempty"` // the automatic-cut timer's state; absent when the timer is off or its loop has not started
-	CurrentCut        *storage.CurrentCutStatus `json:",omitempty"` // active cut phase; absent when idle
 }
 
 // CutScheduleStatus is the automatic-cut timer's view of host slot waits.
