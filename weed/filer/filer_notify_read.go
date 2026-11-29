@@ -250,10 +250,32 @@ func clampLogRefsCursor(lastTsNs, startTsNs int64) int64 {
 	return lastTsNs
 }
 
-// listLogDir lists a metadata log directory from startFileName.
+// listLogDir lists a metadata log directory from startFileName. Under
+// WithPeerLogFiles the files of peers with their own store are merged in by
+// name, as one shared store lists the same file on every filer using it.
 func (f *Filer) listLogDir(ctx context.Context, dir util.FullPath, startFileName string, inclusive bool) ([]*Entry, error) {
 	entries, _, err := f.ListDirectoryEntries(ctx, dir, startFileName, inclusive, math.MaxInt32, "", "", "")
-	return entries, err
+	if err != nil || !readsPeerLogFiles(ctx) || f.MetaAggregator == nil {
+		return entries, err
+	}
+	names := make(map[string]bool, len(entries))
+	for _, entry := range entries {
+		names[entry.Name()] = true
+	}
+	merged := false
+	for _, entry := range f.MetaAggregator.listPeerLogDir(ctx, dir) {
+		name := entry.Name()
+		if names[name] || name < startFileName || (name == startFileName && !inclusive) {
+			continue
+		}
+		names[name] = true
+		entries = append(entries, entry)
+		merged = true
+	}
+	if merged {
+		sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
+	}
+	return entries, nil
 }
 
 func (f *Filer) HasPersistedLogFiles(startPosition log_buffer.MessagePosition) (bool, error) {
