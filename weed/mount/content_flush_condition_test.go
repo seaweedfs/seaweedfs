@@ -382,6 +382,16 @@ func TestMergeContentEntry(t *testing.T) {
 	if _, ok := mergeContentEntry(stored, base, regrown, regrown, 1, false); ok {
 		t.Fatal("a stale truncate cut the chunk a peer wrote")
 	}
+	// The handle's own commit whose answer was lost is no peer write.
+	committed := proto.Clone(base).(*filer_pb.Entry)
+	committed.Chunks = append(committed.Chunks, regrown.Chunks[1])
+	merged, ok = mergeContentEntry(committed, base, regrown, regrown, 1, false)
+	if !ok {
+		t.Fatal("refused the handle's own committed chunk")
+	}
+	if got := chunkFileKeys(merged); !slices.Equal(got, []uint64{1, 7}) || merged.Attributes.FileSize != 8 {
+		t.Fatalf("replayed commit kept %v, size %d", got, merged.Attributes.FileSize)
+	}
 
 	// Shortening a manifest reference leaves its members whole.
 	peerManifest := proto.Clone(base).(*filer_pb.Entry)

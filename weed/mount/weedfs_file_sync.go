@@ -616,7 +616,7 @@ func mergeContentEntry(stored, base, local, sent *filer_pb.Entry, truncatedTo in
 	for _, c := range stored.Chunks {
 		key := contentChunkKey(c)
 		peerChanged = peerChanged || !inBase[key]
-		if truncatedTo >= 0 && c.Offset+int64(c.Size) > truncatedTo && !baseFiles[contentFileIdKey(c)] {
+		if truncatedTo >= 0 && c.Offset+int64(c.Size) > truncatedTo && !baseFiles[contentFileIdKey(c)] && !inLocal[key] {
 			return nil, false
 		}
 		if inBase[key] && !inLocal[key] || truncatedTo >= 0 && c.Offset >= truncatedTo {
