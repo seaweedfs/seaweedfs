@@ -63,7 +63,7 @@ func maintenanceJSON(t *testing.T, p *durable.DurableProvider) map[string]any {
 }
 
 func TestMaintenanceStatusRealPassAndTimeout(t *testing.T) {
-	for _, kind := range []string{"completed", "metadata-only", "head-unread", "retention-only", "timeout"} {
+	for _, kind := range []string{"completed", "reachable", "metadata-only", "head-unread", "retention-only", "timeout"} {
 		t.Run(kind, func(t *testing.T) {
 			timeout := kind == "timeout"
 			ctx := context.Background()
@@ -150,6 +150,21 @@ func TestMaintenanceStatusRealPassAndTimeout(t *testing.T) {
 				orphanPaths = append(orphanPaths, rn.Path())
 				for sn := range segs {
 					orphanPaths = append(orphanPaths, sn.Path())
+				}
+			}
+			if kind == "reachable" {
+				local, e := p.EnsureStorage("v1")
+				if e != nil {
+					t.Fatal(e)
+				}
+				if _, e = local.Write(0, bytes.Repeat([]byte{42}, 4096)); e != nil {
+					t.Fatal(e)
+				}
+				if _, e = local.Sync(); e != nil {
+					t.Fatal(e)
+				}
+				if _, e = p.CaptureVolume(ctx, "v1"); e != nil {
+					t.Fatal(e)
 				}
 			}
 			before, _, err := fixture.Catalog.ReadHead(ctx, fixture.Ref)
@@ -242,7 +257,11 @@ func TestMaintenanceStatusRealPassAndTimeout(t *testing.T) {
 			if kind == "metadata-only" {
 				total, chunks = 2, 0
 			}
-			if last["plannedChunks"] != chunks || last["plannedRoots"] != float64(1) || last["plannedSegments"] != float64(1) || last["planned"] != total || last["removed"] != total || last["removedChunks"] != chunks || last["removedRoots"] != float64(1) || last["removedSegments"] != float64(1) {
+			plannedTotal, plannedChunks, plannedRoots, plannedSegments := total, chunks, float64(1), float64(1)
+			if kind == "reachable" {
+				plannedTotal, plannedChunks, plannedRoots, plannedSegments = 6, 2, 2, 2
+			}
+			if last["plannedChunks"] != plannedChunks || last["plannedRoots"] != plannedRoots || last["plannedSegments"] != plannedSegments || last["planned"] != plannedTotal || last["removed"] != total || last["removedChunks"] != chunks || last["removedRoots"] != float64(1) || last["removedSegments"] != float64(1) {
 				t.Fatalf("object counts=%v", last)
 			}
 			if _, ok := last["planned"]; !ok {
