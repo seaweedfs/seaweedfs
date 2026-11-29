@@ -162,6 +162,12 @@ func (m *restoreMaster) CreateVolume(ctx context.Context, q *control.CreateVolum
 		m.failNext = ""
 		return nil, status.Error(codes.Unavailable, "master lost")
 	}
+	if fail == "create-badlayout" { // a store-ready answer without a valid layout id
+		m.failNext = ""
+		a := m.answer(q.VolumeId, r)
+		a.StoreReady, a.LayoutId = true, "not-a-layout-id"
+		return a, nil
+	}
 	if fail == "create-notready" { // answered, but the record is not ready yet
 		m.failNext = ""
 		return m.answer(q.VolumeId, r), nil
@@ -958,6 +964,20 @@ func TestVolumeRestoreAbortRefusesAnotherLocalInstallation(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// A restore answer without a valid layout id is an unknown outcome:
+// nothing is placed or started, and the message names both commands.
+func TestVolumeRestoreRefusesAMalformedLayoutAnswer(t *testing.T) {
+	h, env, m, _ := restoreSetup(t)
+	m.failNext = "create-badlayout"
+	code, _, errs := runRestore(env, restoreArgs(h)...)
+	if code != 1 || !strings.Contains(errs, "no valid layout id") || !strings.Contains(errs, "to undo it: "+abortCmd) {
+		t.Fatalf("malformed layout answer: %d %s", code, errs)
+	}
+	if m.binds != 0 || h.called("enable") != 0 {
+		t.Fatalf("placed or started on a malformed layout id (binds %d)", m.binds)
 	}
 }
 
