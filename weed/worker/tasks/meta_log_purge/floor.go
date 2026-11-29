@@ -116,12 +116,15 @@ func maxLifecycleTTL(ctx context.Context, client filer_pb.SeaweedFilerClient) (t
 	if bucketsPath == "" {
 		bucketsPath = "/buckets"
 	}
-	inputs, _, err := scheduler.LoadCompileInputs(ctx, client, bucketsPath)
+	inputs, parseErrors, err := scheduler.LoadCompileInputs(ctx, client, bucketsPath)
 	if errors.Is(err, filer_pb.ErrNotFound) {
 		return 0, nil
 	}
 	if err != nil {
 		return 0, fmt.Errorf("load lifecycle rules: %w", err)
+	}
+	if len(parseErrors) > 0 {
+		return 0, fmt.Errorf("lifecycle configuration of bucket %s: %w", parseErrors[0].Bucket, parseErrors[0].Err)
 	}
 	if len(inputs) == 0 {
 		return 0, nil

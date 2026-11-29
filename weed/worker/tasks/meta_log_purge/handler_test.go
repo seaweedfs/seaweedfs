@@ -193,6 +193,22 @@ func TestPurgeKeepsLongestLifecycleRule(t *testing.T) {
 	}
 }
 
+func TestPurgeStopsOnUnreadableLifecyclePolicy(t *testing.T) {
+	f := newFakeFiler(t)
+	runNow := time.Now().UTC()
+	f.logDay(dayName(runNow.Add(-20 * day)))
+	f.putEntry("/buckets", &filer_pb.Entry{Name: "broken", IsDirectory: true, Extended: map[string][]byte{
+		scheduler.BucketLifecycleConfigurationXMLKey: []byte("<LifecycleConfiguration><Rule>"),
+	}})
+	_, err := purge(context.Background(), f.adminClient(), 7*day, runNow)
+	if err == nil || !strings.Contains(err.Error(), "broken") {
+		t.Fatalf("purge error = %v, want one naming the bucket", err)
+	}
+	if days := f.logDays(); len(days) != 1 {
+		t.Fatalf("log days = %v", days)
+	}
+}
+
 func TestPurgeStopsOnUnreadableCursor(t *testing.T) {
 	f := newFakeFiler(t)
 	runNow := time.Now().UTC()
