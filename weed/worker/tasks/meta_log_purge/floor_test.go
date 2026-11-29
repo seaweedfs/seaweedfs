@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"reflect"
 	"testing"
 	"time"
@@ -154,6 +155,17 @@ func TestOldestLiveCursorHoldsWalkStart(t *testing.T) {
 		got, err := oldestLiveCursorNs(context.Background(), client, runNow, 30*day)
 		if want := finished.Add(-30 * day).UnixNano(); err != nil || got != want {
 			t.Fatalf("a cleared checkpoint released its hold: %v, %v, want %v", time.Unix(0, got).UTC(), err, time.Unix(0, want).UTC())
+		}
+	})
+}
+
+func TestOldestLiveCursorHoldsWalkPastHugeTTL(t *testing.T) {
+	runNow := time.Date(2026, 3, 20, 0, 0, 0, 0, time.UTC)
+	f := newFakeFiler(t)
+	f.put(cursorDirs[1], "walk-00-15.json", runNow, `{"version":1,"shards":[0,15],"done":["b1"],"started_ns":`+itoa(runNow.Add(-day).UnixNano())+`}`)
+	f.withClient(t, func(client filer_pb.SeaweedFilerClient) {
+		if got, err := oldestLiveCursorNs(context.Background(), client, runNow, math.MaxInt64); err != nil || got != 1 {
+			t.Fatalf("oldestLiveCursorNs = %d, %v, want the oldest position", got, err)
 		}
 	})
 }

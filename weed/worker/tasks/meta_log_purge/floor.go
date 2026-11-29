@@ -71,7 +71,7 @@ func (r *retention) atLeast(d time.Duration, reason string) {
 func storeRetention(ctx context.Context, client filer_pb.SeaweedFilerClient, fc *filer.FilerConf, minRetention time.Duration) (retention, error) {
 	r := retention{duration: minRetention, reason: "min_retention_days"}
 	if ttl := maxPathTTL(fc); ttl > 0 {
-		r.atLeast(ttl+day, "filer.conf TTL")
+		r.atLeast(plusDay(ttl), "filer.conf TTL")
 	}
 	lifecycleTTL, err := maxLifecycleTTL(ctx, client)
 	if err != nil {
@@ -79,7 +79,7 @@ func storeRetention(ctx context.Context, client filer_pb.SeaweedFilerClient, fc 
 	}
 	if lifecycleTTL > 0 {
 		r.lifecycleTTL = lifecycleTTL
-		r.atLeast(lifecycleTTL+day, "S3 lifecycle rules")
+		r.atLeast(plusDay(lifecycleTTL), "S3 lifecycle rules")
 	}
 	retentionFloorsLock.Lock()
 	floors := append([]namedFloor(nil), retentionFloors...)
@@ -92,6 +92,14 @@ func storeRetention(ctx context.Context, client filer_pb.SeaweedFilerClient, fc 
 		r.atLeast(d, f.name)
 	}
 	return r, nil
+}
+
+// plusDay is d plus a day, held at the largest duration instead of wrapping.
+func plusDay(d time.Duration) time.Duration {
+	if d > math.MaxInt64-day {
+		return math.MaxInt64
+	}
+	return d + day
 }
 
 func maxPathTTL(fc *filer.FilerConf) time.Duration {
@@ -201,7 +209,7 @@ func oldestLiveCursorNs(ctx context.Context, client filer_pb.SeaweedFilerClient,
 			}
 			note(c.TsNs)
 			if c.StartedNs > 0 {
-				note(c.StartedNs - int64(lifecycleTTL))
+				note(max(c.StartedNs-int64(lifecycleTTL), 1))
 			}
 			for _, rule := range c.Rules {
 				note(max(rule.TsNs, rule.ReadNs))

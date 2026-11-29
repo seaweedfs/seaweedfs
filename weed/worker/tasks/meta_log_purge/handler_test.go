@@ -209,6 +209,22 @@ func TestPurgeStopsOnUnreadableLifecyclePolicy(t *testing.T) {
 	}
 }
 
+func TestPurgeKeepsLogForHugeLifecycleTTL(t *testing.T) {
+	f := newFakeFiler(t)
+	runNow := time.Now().UTC()
+	f.logDay(dayName(runNow.Add(-20 * day)))
+	huge := strings.Replace(lifecycle30Days, "<Days>30</Days>", "<Days>106751</Days>", 1)
+	f.putEntry("/buckets", &filer_pb.Entry{Name: "huge", IsDirectory: true, Extended: map[string][]byte{scheduler.BucketLifecycleConfigurationXMLKey: []byte(huge)}})
+	f.putEntry("/buckets", &filer_pb.Entry{Name: "month", IsDirectory: true, Extended: map[string][]byte{scheduler.BucketLifecycleConfigurationXMLKey: []byte(lifecycle30Days)}})
+	result, err := purge(context.Background(), f.adminClient(), 7*day, runNow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(result.purged) != 0 || result.reason != "S3 lifecycle rules" {
+		t.Fatalf("purged %v (%s), want nothing", result.purged, result.reason)
+	}
+}
+
 func TestPurgeStopsOnUnreadableCursor(t *testing.T) {
 	f := newFakeFiler(t)
 	runNow := time.Now().UTC()
