@@ -562,7 +562,13 @@ func (wfs *WFS) createContentEntry(ctx context.Context, fh *FileHandle, request 
 		// The flush's own fold is no change of content: merge the chunks. A
 		// retried request may have stored it already.
 		unfoldedLocal := fold.unfold(local)
-		next, ok := mergeContentEntry(mark.unfoldOwn(fold.unfold(stored), unfoldedLocal), base, unfoldedLocal, fold.unfold(sent), mark.truncatedTo, mark.rewrote)
+		own := mark.unfoldOwn(fold.unfold(stored), unfoldedLocal)
+		next, ok := mergeContentEntry(own, base, unfoldedLocal, fold.unfold(sent), mark.truncatedTo, mark.rewrote)
+		if !ok && sameContentFile(stored, base) {
+			if expanded := wfs.expandStoredManifests(ctx, util.FullPath(request.Directory).Child(request.Entry.Name), own, base, unfoldedLocal); expanded != nil {
+				next, ok = mergeContentEntry(mark.unfoldOwn(expanded, unfoldedLocal), base, unfoldedLocal, fold.unfold(sent), mark.truncatedTo, mark.rewrote)
+			}
+		}
 		if !ok || buffered && !mergeKeepsBuffered(next, unfoldedLocal) {
 			return resp, nil, err
 		}
@@ -585,6 +591,50 @@ func (wfs *WFS) lookupRefusedEntry(ctx context.Context, dir, name string) (store
 		return err
 	})
 	return stored
+}
+
+// expandStoredManifests returns stored with each manifest base and local lack
+// replaced by the chunks it holds, or nil when it has none or one cannot be
+// read. A fold changes no content, and the handle cannot name every fold of
+// its own chunks: one past maxFailedFolds, or one the filer made.
+func (wfs *WFS) expandStoredManifests(ctx context.Context, path util.FullPath, stored, base, local *filer_pb.Entry) *filer_pb.Entry {
+	known := make(map[string]bool, len(base.GetChunks())+len(local.GetChunks()))
+	for _, e := range []*filer_pb.Entry{base, local} {
+		for _, c := range e.GetChunks() {
+			known[contentChunkKey(c)] = true
+		}
+	}
+	var unknown []*filer_pb.FileChunk
+	for _, c := range stored.GetChunks() {
+		if c.IsChunkManifest && !known[contentChunkKey(c)] {
+			unknown = append(unknown, c)
+		}
+	}
+	if len(unknown) == 0 {
+		return nil
+	}
+	wfs.readAuth.Track(path, unknown)
+	ctx, cancel := context.WithTimeout(ctx, wfs.filerRPCWait())
+	defer cancel()
+	resolve := func(manifest *filer_pb.FileChunk) ([]*filer_pb.FileChunk, error) {
+		return truncateManifestResolver(ctx, wfs, manifest)
+	}
+	chunks := make([]*filer_pb.FileChunk, 0, len(stored.Chunks))
+	for _, c := range stored.Chunks {
+		if !c.IsChunkManifest || known[contentChunkKey(c)] {
+			chunks = append(chunks, c)
+			continue
+		}
+		held, err := expandManifestAt(c, -1, resolve, 1)
+		if err != nil {
+			glog.V(1).Infof("content flush %s: %v", path, err)
+			return nil
+		}
+		chunks = append(chunks, held...)
+	}
+	expanded := proto.Clone(stored).(*filer_pb.Entry)
+	expanded.Chunks = chunks
+	return expanded
 }
 
 // maxContentFlushMerges bounds how often one flush rebases onto a moving entry.

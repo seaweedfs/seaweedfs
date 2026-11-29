@@ -321,15 +321,19 @@ func testFlushRetryAfterLostAnswer(t *testing.T, failLookups int32) {
 // the handle then truncates them away. The next flush is refused over the
 // stored chunks, which are the handle's own cut writes, not a peer's: it must
 // publish the truncate instead of refusing the merge.
+// With the handle's folds full, the merge reads the fold it did not keep.
 func TestFlushAfterLostAnswerTakesItsOwnTruncate(t *testing.T) {
-	for _, n := range []int{1, filer.SmallChunkManifestBatch + 4} {
-		t.Run(fmt.Sprintf("%d appended", n), func(t *testing.T) {
-			testFlushAfterLostAnswerTakesItsOwnTruncate(t, n)
+	for _, c := range []struct {
+		n         int
+		foldsFull bool
+	}{{1, false}, {filer.SmallChunkManifestBatch + 4, false}, {filer.SmallChunkManifestBatch + 4, true}} {
+		t.Run(fmt.Sprintf("%d appended, folds full %v", c.n, c.foldsFull), func(t *testing.T) {
+			testFlushAfterLostAnswerTakesItsOwnTruncate(t, c.n, c.foldsFull)
 		})
 	}
 }
 
-func testFlushAfterLostAnswerTakesItsOwnTruncate(t *testing.T, n int) {
+func testFlushAfterLostAnswerTakesItsOwnTruncate(t *testing.T, n int, foldsFull bool) {
 	wfs := newInvalidateTestWFS(t)
 	wfs.option.ConcurrentWriters = 4
 	wfs.option.uniqueCacheDirForWrite = t.TempDir()
@@ -354,6 +358,22 @@ func testFlushAfterLostAnswerTakesItsOwnTruncate(t *testing.T, n int) {
 	fh.baseEntry.Store(observed)
 	fh.RememberPath(util.FullPath("/dir/file"))
 	fh.dirtyMetadata = true
+	if foldsFull {
+		for i := 0; i < maxFailedFolds; i++ {
+			fh.noteFailedFlush(&chunkFold{manifests: map[string]bool{fmt.Sprint("unseen", i): true}}, nil)
+		}
+		written := proto.Clone(live).(*filer_pb.Entry).Chunks
+		saved := truncateManifestResolver
+		t.Cleanup(func() { truncateManifestResolver = saved })
+		truncateManifestResolver = func(ctx context.Context, wfs *WFS, manifest *filer_pb.FileChunk) (held []*filer_pb.FileChunk, err error) {
+			for _, c := range written {
+				if c.Offset >= manifest.Offset && chunkSpanEnd(c) <= chunkSpanEnd(manifest) {
+					held = append(held, proto.Clone(c).(*filer_pb.FileChunk))
+				}
+			}
+			return held, nil
+		}
+	}
 
 	fake.failLookups.Store(1)
 	require.NotEqual(t, fuse.OK, wfs.doFlush(context.Background(), fh, 1000, 20, false, 0))
