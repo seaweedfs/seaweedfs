@@ -14,7 +14,8 @@ sw-block shell -master 127.0.0.1:9000 -filer 127.0.0.1:18888 -server-id host1 -s
 The inspection commands are `cluster.status`, `cluster.check [volume]`,
 `volume.list`, `volume.status <volume>`, `volume.explain <volume>`,
 `snapshot.list <volume>`, `store.show <volume>`, `store.usage <volume>` and
-`volume.verify <volume>`. `-o json` selects JSON. Store commands reuse the
+`volume.verify <volume>`. `log.collect -out DIR` creates a local support bundle;
+see [Log collection](log-collect.md). `-o json` selects JSON. Store commands reuse the
 existing chunk commands' JSON bodies in either output mode. Mutations are not
 inspection commands; use the existing admitted `ops` paths.
 

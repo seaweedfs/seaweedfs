@@ -96,7 +96,7 @@ func (v volumeFlags) ref(flagName string) (chunkstore.VolumeRef, error) {
 	if v.cmd.master == "" {
 		return chunkstore.VolumeRef{}, errors.New("--master is required (it resolves the volume's layout id)")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), v.cmd.timeout)
+	ctx, cancel := context.WithTimeout(v.cmd.operationContext(), v.cmd.timeout)
 	defer cancel()
 	id, err := resolveVolumeID(ctx, v.cmd.master, v.name)
 	if err != nil {
@@ -108,6 +108,7 @@ func (v volumeFlags) ref(flagName string) (chunkstore.VolumeRef, error) {
 // bCommand parses a catalog command's flags (with --chunk-filer,
 // --chunk-path and --timeout) and opens the catalog.
 type bCommand struct {
+	parent              context.Context
 	fs                  *flag.FlagSet
 	filer, base, master string
 	timeout             time.Duration
@@ -121,6 +122,15 @@ func newBCommand(name string, timeout time.Duration, stdout, stderr io.Writer) *
 	c.fs.DurationVar(&c.timeout, "timeout", timeout, "filer timeout")
 	c.fs.StringVar(&c.master, "master", "", "blockmaster gRPC address (resolves each volume's layout id)")
 	return c
+}
+
+// operationContext preserves the standalone commands' background context while
+// allowing a composite read-only command to share its caller's deadline.
+func (c *bCommand) operationContext() context.Context {
+	if c.parent != nil {
+		return c.parent
+	}
+	return context.Background()
 }
 
 // run parses args, resolves the refs, opens the catalog and calls do.
@@ -140,7 +150,7 @@ func (c *bCommand) run(args []string, writes bool, refs func() error, do func(co
 		return exit
 	}
 	defer closeFn()
-	ctx, cancel := context.WithTimeout(context.Background(), c.timeout)
+	ctx, cancel := context.WithTimeout(c.operationContext(), c.timeout)
 	defer cancel()
 	v, err := do(ctx, cat)
 	return chunkResult(name, v, err, c.stdout, c.stderr)
@@ -210,7 +220,12 @@ func chunkSnapshotDelete(args []string, stdout, stderr io.Writer) int {
 
 // chunkShow prints a volume's VOLUME record and HEAD.
 func chunkShow(args []string, stdout, stderr io.Writer) int {
+	return chunkShowContext(context.Background(), args, stdout, stderr)
+}
+
+func chunkShowContext(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	c := newBCommand("show", 30*time.Second, stdout, stderr)
+	c.parent = ctx
 	var vol volumeFlags
 	c.bindVolume(&vol, "volume", "volume")
 	var ref chunkstore.VolumeRef

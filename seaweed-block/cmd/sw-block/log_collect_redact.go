@@ -1,0 +1,183 @@
+package main
+
+import (
+	"encoding/json"
+	"net/url"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+)
+
+const bundleRedacted = "[REDACTED]"
+
+// The same pass covers log text, structured status, startup arguments and errors.
+// Claim IDs are public process identifiers, not authorization credentials.
+var bundleSecretValue = regexp.MustCompile(`(?i)((?:--)?[a-z0-9_.-]*(?:password|passwd|token|secret|credential|api[_-]?key|access[_-]?key|private[_-]?key|control[_-]?key|tls[_-]?key|client[_-]?key)[a-z0-9_.-]*["']?\s*(?:=|:|\s)\s*)(?:"((?:\\.|[^"\\])*)"|'([^']*)'|([^\s,;}]+))`)
+var bundleAuthorization = regexp.MustCompile(`(?i)(\bauthorization\s*[:=]\s*["']?(?:bearer|basic)\s+)([^\s"';,]+)`)
+var bundlePrivateKey = regexp.MustCompile(`(?s)-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|\z)`)
+var bundleURLUser = regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]*://)([^\s/@]+)@`)
+
+type bundleRedactor struct {
+	secrets  map[string]bool
+	overflow bool
+	replacer *strings.Replacer
+}
+
+func bundleSensitiveKey(k string) bool {
+	k = strings.ToLower(strings.NewReplacer("-", "", "_", "", ".", "").Replace(k))
+	for _, part := range []string{"password", "passwd", "token", "secret", "credential", "authorization", "apikey", "accesskey", "privatekey", "controlkey", "tlskey", "clientkey"} {
+		if strings.Contains(k, part) {
+			return true
+		}
+	}
+	return k == "key"
+}
+func (r *bundleRedactor) remember(s string) {
+	if s == "" || s == bundleRedacted {
+		return
+	}
+	if len(r.secrets) > 4096 {
+		r.overflow = true
+		return
+	}
+	r.secrets[s] = true
+	// An escaped appearance of an already identified secret is still a secret.
+	if b, err := json.Marshal(s); err == nil {
+		r.secrets[string(b[1:len(b)-1])] = true
+	}
+	r.secrets[url.QueryEscape(s)] = true
+}
+func (r *bundleRedactor) jsonValue(v any) any {
+	switch x := v.(type) {
+	case map[string]any:
+		for k, value := range x {
+			if bundleSensitiveKey(k) {
+				x[k] = bundleRedacted
+			} else {
+				x[k] = r.jsonValue(value)
+			}
+		}
+	case []any:
+		for i, value := range x {
+			if s, ok := value.(string); ok && strings.HasPrefix(s, "-") && !strings.Contains(s, "=") && bundleSensitiveKey(s) && i+1 < len(x) {
+				if _, ok := x[i+1].(string); ok {
+					x[i+1] = bundleRedacted
+				}
+			}
+			x[i] = r.jsonValue(x[i])
+		}
+	case string:
+		return r.redactText(x)
+	}
+	return v
+}
+func (r *bundleRedactor) discover(raw []byte) {
+	var v any
+	if json.Unmarshal(raw, &v) == nil {
+		r.discoverValue(v)
+	}
+	r.discoverText(string(raw))
+}
+func (r *bundleRedactor) discoverValue(v any) {
+	switch x := v.(type) {
+	case map[string]any:
+		for k, v := range x {
+			if bundleSensitiveKey(k) {
+				r.rememberValue(v)
+			} else {
+				r.discoverValue(v)
+			}
+		}
+	case []any:
+		for i, v := range x {
+			if flag, ok := v.(string); ok && strings.HasPrefix(flag, "-") && !strings.Contains(flag, "=") && bundleSensitiveKey(flag) && i+1 < len(x) {
+				r.rememberValue(x[i+1])
+			}
+			r.discoverValue(v)
+		}
+	case string:
+		r.discoverText(x)
+	}
+}
+func (r *bundleRedactor) discoverText(text string) {
+	for _, m := range bundleSecretValue.FindAllStringSubmatch(text, 4097) {
+		for _, s := range m[2:] {
+			r.remember(s)
+			if decoded, e := strconv.Unquote(`"` + s + `"`); e == nil {
+				r.remember(decoded)
+			}
+		}
+	}
+	for _, m := range bundleAuthorization.FindAllStringSubmatch(text, 4097) {
+		r.remember(m[2])
+	}
+	for _, m := range bundleURLUser.FindAllStringSubmatch(text, 4097) {
+		if pair := strings.SplitN(m[2], ":", 2); len(pair) == 2 {
+			r.remember(m[2])
+			r.remember(pair[1])
+			if decoded, err := url.PathUnescape(pair[1]); err == nil {
+				r.remember(decoded)
+			}
+		}
+	}
+	for _, block := range bundlePrivateKey.FindAllString(text, -1) {
+		for _, line := range strings.Split(block, "\n") {
+			line = strings.TrimSpace(line)
+			if line != "" && !strings.Contains(line, "PRIVATE KEY-----") {
+				r.remember(line)
+			}
+		}
+	}
+}
+func (r *bundleRedactor) rememberValue(v any) {
+	switch x := v.(type) {
+	case string:
+		r.remember(x)
+		r.discoverText(x)
+	case []any:
+		for _, v := range x {
+			r.rememberValue(v)
+		}
+	case map[string]any:
+		for _, v := range x {
+			r.rememberValue(v)
+		}
+	default:
+		if v != nil {
+			raw, _ := json.Marshal(v)
+			r.remember(string(raw))
+		}
+	}
+}
+func (r *bundleRedactor) redact(raw []byte) []byte {
+	var v any
+	if json.Unmarshal(raw, &v) == nil {
+		if b, err := json.MarshalIndent(r.jsonValue(v), "", "  "); err == nil {
+			return append(b, '\n')
+		}
+	}
+	return []byte(r.redactText(string(raw)))
+}
+func (r *bundleRedactor) redactText(text string) string {
+	text = bundlePrivateKey.ReplaceAllString(text, "[REDACTED PRIVATE KEY]")
+	text = bundleAuthorization.ReplaceAllString(text, "${1}"+bundleRedacted)
+	text = bundleSecretValue.ReplaceAllString(text, "${1}"+`"`+bundleRedacted+`"`)
+	text = bundleURLUser.ReplaceAllString(text, "${1}"+bundleRedacted+"@")
+	if r.replacer == nil {
+		secrets := make([]string, 0, len(r.secrets))
+		for s := range r.secrets {
+			if s != "" {
+				secrets = append(secrets, s)
+			}
+		}
+		sort.Slice(secrets, func(i, j int) bool { return len(secrets[i]) > len(secrets[j]) })
+		pairs := make([]string, 0, 2*len(secrets))
+		for _, secret := range secrets {
+			pairs = append(pairs, secret, bundleRedacted)
+		}
+		r.replacer = strings.NewReplacer(pairs...)
+	}
+	text = r.replacer.Replace(text)
+	return text
+}

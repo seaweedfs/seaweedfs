@@ -1,0 +1,183 @@
+//go:build linux
+
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/seaweedfs/seaweed-block/core/rpc/control"
+	"google.golang.org/grpc"
+)
+
+func TestLogCollectArgumentHelper(t *testing.T) {
+	if os.Getenv("SWB_LOG_COLLECT_CHILD") == "1" {
+		time.Sleep(time.Minute)
+	}
+}
+func TestLogCollectFindsCredentialsInProcessArgsBeforeWritingLogs(t *testing.T) {
+	const secret = "process-planted-7a71d6e691"
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	child := exec.Command(exe, "-test.run=^TestLogCollectArgumentHelper$", "--", "--api-token", secret)
+	child.Env = append(os.Environ(), "SWB_LOG_COLLECT_CHILD=1")
+	if err := child.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = child.Process.Kill(); _ = child.Wait() }()
+	addr, closeMaster := startInspectionMaster(t)
+	defer closeMaster()
+	dir := t.TempDir()
+	file := filepath.Join(dir, "daemon.log")
+	bundle := filepath.Join(dir, "bundle")
+	os.WriteFile(file, []byte(time.Now().UTC().Format("2006/01/02 15:04:05.000000")+" message "+secret+"\n"), 0600)
+	var out, errout bytes.Buffer
+	code := run([]string{"shell", "-master", addr, "-server-id", "host-b", "-c", fmt.Sprintf("log.collect -out '%s' -log-file '%s' -pid %d", bundle, file, child.Process.Pid)}, &out, &errout)
+	if code != 3 {
+		t.Fatalf("exit%d %s", code, &errout)
+	}
+	raw, err := os.ReadFile(filepath.Join(bundle, "process-001-flags.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var args []string
+	if json.Unmarshal(raw, &args) != nil || !bytes.Contains(raw, []byte("--api-token")) {
+		t.Fatalf("invalid process flags: %s", raw)
+	}
+	filepath.WalkDir(bundle, func(p string, e os.DirEntry, err error) error {
+		if err == nil && !e.IsDir() {
+			b, _ := os.ReadFile(p)
+			if bytes.Contains(b, []byte(secret)) {
+				t.Errorf("process credential escaped in %s", e.Name())
+			}
+		}
+		return err
+	})
+}
+func TestLogCollectJournalsUseBoundsAndHeadSummaryIsReadOnly(t *testing.T) {
+	const secret = "unit-planted-2d1bbc76e1"
+	dir := t.TempDir()
+	argfile := filepath.Join(dir, "journal-args")
+	stamp := time.Now().UTC().Format(time.RFC3339Nano)
+	old := time.Now().Add(-time.Hour).UTC().Format(time.RFC3339Nano)
+	scripts := map[string]string{
+		"systemctl":  "#!/bin/sh\nprintf '%s\\n' 'ExecStart=/bin/blockvolume --api-token=" + secret + " --volume-id=v1'\n",
+		"journalctl": "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$SWB_JOURNAL_ARGS\"\nprintf '%s\\n' '" + old + " old journal record' '" + stamp + " recent journal record " + secret + "'\n",
+	}
+	for name, script := range scripts {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(script), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("SWB_JOURNAL_ARGS", argfile)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := grpc.NewServer()
+	s := inspectionControlServer{}
+	control.RegisterClusterEvidenceServiceServer(srv, s)
+	control.RegisterWorkspaceServiceServer(srv, s)
+	go srv.Serve(ln)
+	defer srv.Stop()
+	defer ln.Close()
+	store := newMemChunkStore()
+	useMemChunkStore(t, store)
+	v := cliVolume(t, store, "v1", "daily")
+	_ = volArgs("volume", v)
+	_, before, _ := runChunk(cliArgs("show", volArgs("volume", v))...)
+	holder := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/status":
+			fmt.Fprint(w, `{"VolumeID":"v1","ReplicaID":"r2","Epoch":2,"FrontendPrimaryReady":true,"Version":"test-rev"}`)
+		case "/status/durable":
+			fmt.Fprintf(w, `{"Volumes":[{"VolumeID":"v1","Impl":"walstore-chunk","Chunk":{"Attached":true,"Stats":{"LastCutNs":%d,"CutsFailed":0,"PendingUnresolved":false},"Maintenance":{"passesOk":1,"inProgress":false,"currentStartNs":0,"lastPass":{"atNs":%d,"planned":0,"removed":0,"plannedChunks":0,"plannedRoots":0,"plannedSegments":0,"removedChunks":0,"removedRoots":0,"removedSegments":0,"error":"","headGen":7,"headGenError":""}}}}]}`, time.Now().UnixNano(), time.Now().UnixNano())
+		case "/status/nvme":
+			fmt.Fprint(w, `{"connected":true}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer holder.Close()
+	bundle := filepath.Join(dir, "bundle")
+	var out, errout bytes.Buffer
+	code := run([]string{"shell", "-master", ln.Addr().String(), "-filer", "test-filer", "-server-id", "host-b", "-status-addr", holder.URL, "-c", "log.collect -out '" + bundle + "' -unit sw-blockvolume.service -since 1m -o json"}, &out, &errout)
+	if code != 0 {
+		m, _ := os.ReadFile(filepath.Join(bundle, "manifest.json"))
+		t.Fatalf("complete collection exit%d %s %s manifest%s", code, &out, &errout, m)
+	}
+	log, err := os.ReadFile(filepath.Join(bundle, "unit-001.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(log, []byte("recent journal record")) || bytes.Contains(log, []byte("old journal record")) || bytes.Contains(log, []byte(secret)) {
+		t.Fatalf("journal window or redaction: %s", log)
+	}
+	flags, _ := os.ReadFile(filepath.Join(bundle, "unit-001-flags.txt"))
+	if bytes.Contains(flags, []byte(secret)) || !bytes.Contains(flags, []byte("REDACTED")) {
+		t.Fatalf("unsafe flags: %s", flags)
+	}
+	args, _ := os.ReadFile(argfile)
+	for _, want := range []string{"--no-pager", "--utc", "--since=", "--until=", "--unit=sw-blockvolume.service"} {
+		if !bytes.Contains(args, []byte(want)) {
+			t.Fatalf("journal missing %s: %s", want, args)
+		}
+	}
+	_, after, _ := runChunk(cliArgs("show", volArgs("volume", v))...)
+	if before != after {
+		t.Fatal("collection changed HEAD")
+	}
+	head, err := os.ReadFile(filepath.Join(bundle, "volume-001-head.json"))
+	if err != nil || !bytes.Contains(head, []byte("daily")) {
+		t.Fatalf("HEAD summary missing %v: %s", err, head)
+	}
+}
+func TestLogCollectJournalDeadlineAndLinkedFileAreUnavailable(t *testing.T) {
+	dir := t.TempDir()
+	file := filepath.Join(dir, "journalctl")
+	os.WriteFile(file, []byte("#!/bin/sh\nwhile :; do :; done\n"), 0700)
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer cancel()
+	started := time.Now()
+	_, err := bundleCommand(ctx, "journalctl", "--no-pager")
+	if err == nil || time.Since(started) > 2*time.Second {
+		t.Fatalf("journal was unbounded: %v", err)
+	}
+	// The command-level linked-file control must not follow a selected key link.
+	addr, closeMaster := startInspectionMaster(t)
+	defer closeMaster()
+	target := filepath.Join(dir, "private-key")
+	link := filepath.Join(dir, "daemon.log")
+	os.WriteFile(target, []byte("do-not-copy"), 0600)
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	var out, errout bytes.Buffer
+	bundle := filepath.Join(dir, "bundle")
+	code := run([]string{"shell", "-master", addr, "-c", "log.collect -out '" + bundle + "' -log-file '" + link + "'"}, &out, &errout)
+	if code != 3 {
+		t.Fatalf("link certified: exit%d", code)
+	}
+	raw, _ := os.ReadFile(filepath.Join(bundle, "manifest.json"))
+	if !strings.Contains(string(raw), "regular file") {
+		t.Fatalf("link refusal missing: %s", raw)
+	}
+	if _, err := os.Stat(filepath.Join(bundle, "file-001.log")); !os.IsNotExist(err) {
+		t.Fatal("linked content copied")
+	}
+}
