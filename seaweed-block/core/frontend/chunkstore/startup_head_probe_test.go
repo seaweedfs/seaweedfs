@@ -1,8 +1,10 @@
 package chunkstore
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"log"
 	"net"
 	"path"
 	"strings"
@@ -60,6 +62,9 @@ func (f *conditionalProbeServer) LookupDirectoryEntry(ctx context.Context, r *fi
 	return &filerpb.LookupDirectoryEntryResponse{Entry: e}, nil
 }
 func (f *conditionalProbeServer) DeleteEntry(ctx context.Context, r *filerpb.DeleteEntryRequest) (*filerpb.DeleteEntryResponse, error) {
+	if (f.mode == "cleanup-head-error" && r.Name == "HEAD") || (f.mode == "cleanup-dir-error" && strings.HasPrefix(r.Name, ".startup-head-probe-")) {
+		return nil, status.Error(codes.Unavailable, "injected cleanup failure")
+	}
 	if r.IsRecursive {
 		return nil, status.Error(codes.InvalidArgument, "recursive probe cleanup")
 	}
@@ -69,8 +74,12 @@ func (f *conditionalProbeServer) DeleteEntry(ctx context.Context, r *filerpb.Del
 	return &filerpb.DeleteEntryResponse{}, nil
 }
 func TestCatalogStartupRequiresWrongGenerationHeadRefusal(t *testing.T) {
-	for _, mode := range []string{"ignores-conditions", "mutates-then-refuses", "transport-error", "conditional-filer"} {
+	for _, mode := range []string{"ignores-conditions", "mutates-then-refuses", "transport-error", "conditional-filer", "cleanup-head-error", "cleanup-dir-error"} {
 		t.Run(mode, func(t *testing.T) {
+			var logs bytes.Buffer
+			previous := log.Writer()
+			log.SetOutput(&logs)
+			defer log.SetOutput(previous)
 			srv := grpc.NewServer()
 			lis, err := net.Listen("tcp", "127.0.0.1:0")
 			if err != nil {
@@ -90,12 +99,15 @@ func TestCatalogStartupRequiresWrongGenerationHeadRefusal(t *testing.T) {
 			if client != nil {
 				defer client.Close()
 			}
-			if mode != "conditional-filer" {
+			if mode != "conditional-filer" && !strings.HasPrefix(mode, "cleanup-") {
 				if !errors.Is(err, ErrConditionalHead) || cat != nil || !strings.Contains(err.Error(), "conditional HEAD") {
 					t.Fatalf("broken conditional startup: cat=%v err=%v", cat, err)
 				}
 			} else if err != nil || cat == nil {
 				t.Fatalf("conditional startup: %v", err)
+			}
+			if strings.HasPrefix(mode, "cleanup-") && (!strings.Contains(logs.String(), "leftover=") || !strings.Contains(logs.String(), "injected cleanup failure")) {
+				t.Fatalf("cleanup warning missing: %s", logs.String())
 			}
 			f.mu.Lock()
 			updates := f.updates
@@ -105,10 +117,17 @@ func TestCatalogStartupRequiresWrongGenerationHeadRefusal(t *testing.T) {
 			}
 			f.store.mu.Lock()
 			defer f.store.mu.Unlock()
-			if len(f.store.entries) != 1 {
+			wantEntries := 1
+			if mode == "cleanup-head-error" {
+				wantEntries = 2
+			}
+			if len(f.store.entries) != wantEntries {
 				t.Fatalf("store changed: %d entries", len(f.store.entries))
 			}
 			for p, e := range f.store.entries {
+				if mode == "cleanup-head-error" && strings.Contains(p, "/.startup-head-probe-") && path.Base(p) == "HEAD" {
+					continue
+				}
 				if p != "/blocks/existing/keep" || string(e.Content) != "untouched" {
 					t.Fatalf("probe leftover or unrelated change: %s", path.Clean(p))
 				}
