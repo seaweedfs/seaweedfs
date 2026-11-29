@@ -68,6 +68,7 @@ jsonwebtoken = { version = "10", features = ["rust_crypto"] }
 rustls = "0.23"
 tokio-rustls = "0.26"
 rustls-pemfile = "2"
+webpki-roots = "1"
 
 # LevelDB (via RocksDB for better Rust support)
 # Using rusty-leveldb for pure Rust LevelDB
