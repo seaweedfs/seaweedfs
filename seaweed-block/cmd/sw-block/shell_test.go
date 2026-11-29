@@ -124,6 +124,11 @@ func TestShellCheckUsesTypedLeaseReadinessCutAndVersionAnswers(t *testing.T) {
 			if err := json.Unmarshal(out.Bytes(), &rows); err != nil {
 				t.Fatalf("%v %s", err, &out)
 			}
+			for _, r := range rows {
+				if r.Status == "FAIL" && (r.See != "docs/troubleshooting.md#"+strings.ReplaceAll(r.ID, ".", "") || r.Cure == "") {
+					t.Fatalf("failure lacks a working page link and cure: %+v", r)
+				}
+			}
 			if tc.id != "" {
 				want := "FAIL"
 				if tc.mode == "cleaning-running" || tc.mode == "cleaning-missing" {

@@ -149,7 +149,7 @@ func (s inspectionShell) check(volume, format string, stdout, stderr io.Writer) 
 		if f.Status == "FAIL" {
 			code = 1
 			r.Cure = c.Cure
-			r.See = "docs/troubleshooting.md#" + c.ID
+			r.See = "docs/troubleshooting.md#" + strings.ReplaceAll(c.ID, ".", "")
 		} else if f.Status == "not checked here" && code == 0 {
 			code = 3
 		}
