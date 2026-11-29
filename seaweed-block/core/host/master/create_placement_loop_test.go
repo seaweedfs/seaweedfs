@@ -131,7 +131,7 @@ func TestRecordedDynamicIntentRetriesAfterRestartWithTheLoopOff(t *testing.T) {
 	}
 }
 
-// S1/r2.380: a dynamic volume has no assignment producer with the loop off.
+// A dynamic volume has no assignment producer with the loop off.
 // The first door must refuse before creating its record or remote store; the
 // second door must also refuse a record left by an older master/configuration.
 func TestCreateVolumeRequiresAnAssignmentProducerBeforeAnyWrite(t *testing.T) {
