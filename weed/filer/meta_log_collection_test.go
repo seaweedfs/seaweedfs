@@ -94,11 +94,10 @@ func TestMetaLogReplicationResolution(t *testing.T) {
 // are read into the fields a running filer uses.
 func TestViperReadsMetaLogOverrides(t *testing.T) {
 	v := util.GetViper()
-	v.Set("filer.options.metaLog.collection", "filer-meta")
+	v.Set("filer.options.metaLog.collection", "meta-elsewhere")
 	v.Set("filer.options.metaLog.replication", "100")
 	defer func() {
-		// Reset so other tests see the unset default.
-		v.Set("filer.options.metaLog.collection", "")
+		v.Set("filer.options.metaLog.collection", defaultMetaLogCollection)
 		v.Set("filer.options.metaLog.replication", "")
 	}()
 
@@ -109,7 +108,7 @@ func TestViperReadsMetaLogOverrides(t *testing.T) {
 		f.LocalMetaLogBuffer.ShutdownLogBuffer()
 		f.LocalMetaLogBuffer.WaitForShutdown()
 	}()
-	if got := f.metaLogTargetCollection; got != "filer-meta" {
+	if got := f.metaLogTargetCollection; got != "meta-elsewhere" {
 		t.Fatalf("NewFiler did not read the collection override: %q", got)
 	}
 	if got := f.metaLogTargetReplication; got != "100" {
@@ -140,5 +139,18 @@ func TestBucketCollectionKeepsMetaLogTargetCollection(t *testing.T) {
 	case call := <-master.calls:
 		t.Fatalf("the meta-log target collection was deleted by a bucket delete: %q", call.name)
 	default:
+	}
+}
+
+func TestMetaLogDefaultsToOwnCollection(t *testing.T) {
+	f := NewFiler(pb.ServerDiscovery{}, nil, "", "", "", "", "", 255, nil)
+	defer func() {
+		close(f.deletionQuit)
+		f.flushCancel()
+		f.LocalMetaLogBuffer.ShutdownLogBuffer()
+		f.LocalMetaLogBuffer.WaitForShutdown()
+	}()
+	if f.metaLogTargetCollection != "filer-meta" || f.metaLogVolumeGrowthCount != 2 {
+		t.Fatalf("defaults: collection %q growth %d", f.metaLogTargetCollection, f.metaLogVolumeGrowthCount)
 	}
 }

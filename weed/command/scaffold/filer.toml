@@ -17,12 +17,17 @@ recursive_delete = false
 # increase this if using tools like Spark that create temporary directories.
 #s3.empty_folder_cleanup_delay = "2m"
 # where the filer's internal system metadata log chunks are stored.
-# By default the log follows the filer's -collection flag; set this to keep
-# the internal log in its own collection, out of the default one.
+# By default the log has its own collection, so purging old log days frees
+# whole volumes. Set it to "" to keep the log in the filer's -collection.
 # Keep the target stable: log chunks written under an older value are not
 # moved, and old log entries keep referencing that collection's volumes.
 #metaLog.collection = "filer-meta"
 #metaLog.replication = ""
+# volumes added each time the metadata log collection needs to grow.
+# Keep this many free volume slots for it beside the master's volume_growth
+# count; 0 uses the master's count. When the collection cannot grow, log
+# chunks go to the filer's -collection until it can.
+#metaLog.volumeGrowthCount = 2
 
 ####################################################
 # The following are filer store options

@@ -54,6 +54,8 @@ type DialOptions struct {
 	Volume grpc.DialOption
 }
 
+const defaultMetaLogCollection = "filer-meta"
+
 type Filer struct {
 	UniqueFilerId       int32
 	UniqueFilerEpoch    int32
@@ -73,9 +75,9 @@ type Filer struct {
 	LocalMetaLogBuffer      *log_buffer.LogBuffer
 	metaLogCollection       string
 	metaLogReplication      string
-	// Override where system metadata-log chunks are assigned, keeping the
-	// internal log out of the default collection; empty keeps today's
-	// behaviour. Set via viper: filer.options.metaLog.collection / .replication.
+	// Where system metadata-log chunks are assigned, keeping the internal log
+	// out of the default collection; empty follows the filer's collection.
+	// Set via viper: filer.options.metaLog.collection / .replication.
 	metaLogTargetCollection       string
 	metaLogTargetReplication      string
 	metaLogVolumeGrowthCount      uint32
@@ -182,12 +184,8 @@ func NewFiler(masters pb.ServerDiscovery, dialOptions *DialOptions, filerHost pb
 	f.metaLogCollection = collection
 	f.metaLogReplication = replication
 
-	// Optional override for where the system metadata-log chunks land, so
-	// operators can keep internal log volumes out of the default collection.
-	// Unset (""), this changes nothing: meta logs keep following the filer
-	// default exactly as before.
 	v := util.GetViper()
-	v.SetDefault("filer.options.metaLog.collection", "")
+	v.SetDefault("filer.options.metaLog.collection", defaultMetaLogCollection)
 	v.SetDefault("filer.options.metaLog.replication", "")
 	v.SetDefault("filer.options.metaLog.volumeGrowthCount", 2)
 	f.metaLogTargetCollection = v.GetString("filer.options.metaLog.collection")
