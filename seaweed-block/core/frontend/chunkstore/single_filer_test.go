@@ -45,18 +45,25 @@ type nodesMaster struct {
 	// early, with stall: answers DeadlineExceeded this long BEFORE its own
 	// deadline, as a gRPC server whose deadline (from the client's
 	// grpc-timeout) runs out ahead of the client's context does.
-	early time.Duration
-	calls int
-	got   *masterpb.ListClusterNodesRequest
-	leader string
+	early        time.Duration
+	calls        int
+	got          *masterpb.ListClusterNodesRequest
+	leader       string
 	leaderOnList string
 }
 
 func (m *nodesMaster) GetMasterConfiguration(ctx context.Context, _ *masterpb.GetMasterConfigurationRequest) (*masterpb.GetMasterConfigurationResponse, error) {
 	m.mu.Lock()
-	leader, stall := m.leader, m.stall
+	leader, stall, early := m.leader, m.stall, m.early
 	m.mu.Unlock()
 	if stall {
+		if dl, ok := ctx.Deadline(); ok && early > 0 {
+			select {
+			case <-ctx.Done():
+			case <-time.After(time.Until(dl) - early):
+			}
+			return nil, status.Error(codes.DeadlineExceeded, "context deadline exceeded")
+		}
 		<-ctx.Done()
 		return nil, ctx.Err()
 	}
