@@ -21,9 +21,9 @@ that runs it.
 
 `blockmaster` and `blockvolume` accept `--log-level info|debug` (default
 `info`). For the CLI, put the global flag before the subcommand:
-`sw-block --log-level debug ops workspace show ...`. This switch configures the
-DEBUG filter; additional cut diagnostics follow separately. Ordinary logs and
-every acknowledged HEAD write remain visible at INFO.
+`sw-block --log-level debug ops workspace show ...`. This configures the DEBUG
+filter. HEAD writes and failed or working cut attempts remain INFO at both settings;
+successful cut no-ops without pending recovery or candidate/upload work appear only at DEBUG.
 An unsupported level is refused before the command runs.
 
 Standard log timestamps are UTC with six fractional digits, for example
@@ -31,8 +31,32 @@ Standard log timestamps are UTC with six fractional digits, for example
 their existing formats. A HEAD-write line identifies `head_write`, volume,
 generation, session, resulting HEAD facts and elapsed milliseconds. Begin and
 commit are separate lines with the same session; errors do not claim a
-successful write. Log timestamps are observations, not authority or ordering
+successful write. An ambiguous store answer emits WARN `outcome=unknown` with
+the expected generation: it describes an attempt, never proof of persistence.
+Log timestamps are observations, not authority or ordering
 proofs: use the generation and session fields to correlate writes.
+
+At the default INFO level, failed cut attempts and attempts that do work
+report `storage: cut phases`: `candidates_ms`
+is the existing candidate-scan span; `compare_prepare_ms` includes comparison,
+proposal preparation and session admission; `upload_ms` includes copy/upload;
+`commit_ms` includes the HEAD exchange, also shown as `head_write_ms`;
+`settle_ms` groups HEAD readback, local commit state and map persistence.
+These are existing diagnostic spans and can overlap: do not sum them.
+`phase_scope=publication` means the phase spans describe the normal publication
+path. Recovery of an earlier unresolved publication can exchange HEAD before
+this path, then finish as a no-op: that recovery cost appears in `total_ms`,
+not necessarily in `commit_ms` or `head_write_ms`. `noop` does not mean the
+invocation made no remote call.
+
+Spans are completion-dependent and rounded to three decimal places in
+milliseconds: zero can mean
+unfinished or unmeasured work, or rounding, rather than no work. A failed
+session begin or upload can consume time without its completion span being
+recorded. `noop` and `err` distinguish outcomes. `total_ms` is the independent
+attempt measurement up to logging; synchronous log output and subsequent
+cleanup can extend caller latency beyond it. Logging releases the statistics
+mutex first but remains within the cut's capture lock and in-flight lifetime.
 
 ## Clock safety requirement
 
