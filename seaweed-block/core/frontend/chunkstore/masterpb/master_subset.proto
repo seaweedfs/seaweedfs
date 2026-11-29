@@ -2,7 +2,7 @@
 // used by the single-filer startup check.
 //
 // Package, service, message names and field numbers are copied verbatim so
-// the wire format and the gRPC method path (/master_pb.Seaweed/ListClusterNodes)
+// the wire format and the gRPC method paths (GetMasterConfiguration and ListClusterNodes)
 // match a real master. Fields the check never reads are omitted; protobuf
 // keeps them as unknown fields on decode.
 //
