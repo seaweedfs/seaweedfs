@@ -1,0 +1,1 @@
+{"v":1,"body":{"VolumeID":"v2","ReplicaID":"r1","Epoch":1,"EndpointVersion":1,"DataAddr":"10.0.0.2:7001","CtrlAddr":"10.0.0.2:7002","WriteSeq":1},"checksum":"9babb9679cb24f04bc3ef6ddee97405dbdf0990f65701aba52e4abc17b734e6b"}

@@ -1,0 +1,14 @@
+{
+  "spec": {
+    "volume_id": "v1",
+    "layout_id": "8ba950d8dcd72d13ff1cf6d6731644b2",
+    "size_bytes": 1073741824,
+    "block_size": 4096,
+    "chunk_bytes": 4194304,
+    "replication_factor": 1,
+    "protocol": "nvme",
+    "frontend_transport": "tcp"
+  },
+  "attached_to": "node-a",
+  "store_ready": true
+}
