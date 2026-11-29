@@ -438,12 +438,17 @@ The `--chunk-*` and `--workspace-lease` flags are refused unless
 
 `--chunk-filer` must name the only filer of its filer group. At startup
 blockvolume asks that filer for its masters, then every master for the
-filers in the group. It starts only when a master lists exactly that filer.
-Any master listing another filer, or several, refuses at once. If no master
-lists it yet (a fresh filer registers with its master some seconds after it
-serves), or none answers, blockvolume asks again every second until 60 s,
-then refuses. This is checked at startup only; do not add filers to the
-group while volumes run.
+filers in the group. It starts only when, in one round, every master
+answers, none lists another filer or several, and at least one lists
+exactly that filer. Any master listing another filer, or several, refuses at
+once. If a master does not answer, or no master lists the filer yet (a fresh
+filer registers with its master some seconds after it serves), blockvolume
+asks again every second until 60 s, then refuses, naming the masters that
+did not answer. A chunk volume therefore does not start while any master of
+the filer's group is unreachable: start it again once they answer. At start,
+the leader master listed this filer and no other; a filer added within about
+15 seconds before the start, or at any time after, is not detected. This is
+checked at startup only; do not add filers to the group while volumes run.
 
 ## Notes
 
