@@ -3,8 +3,10 @@
 **Use this when:** you run v1.0.0 single-replica volumes (`--durable-impl walstore-chunk`, standalone under systemd)
 and move them to v1.0.1.
 
-**Format:** v1.0.1 makes no format change in a volume's remote image (its chunks, roots and HEAD in SeaweedFS) or
-in its log. There is no conversion step and no flag to set.
+**Format:** v1.0.1 makes no format change in anything it stores: a volume's remote image (its chunks, roots and
+HEAD in SeaweedFS), blockmaster's stores, and the volume host's files (its log included).
+[Persisted state](persisted-state.md) lists each one, how it is encoded and which ones a test pins to the v1.0.0
+bytes. There is no conversion step and no flag to set.
 
 ## Order
 
