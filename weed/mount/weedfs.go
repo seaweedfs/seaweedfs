@@ -117,6 +117,10 @@ type Option struct {
 	// mounts. Disabled under writeback cache, which implies single-writer.
 	EnableDistributedLock bool
 
+	// ConcurrentWriteMerge merges a handle's writes with chunks another mount
+	// committed since the handle's base; otherwise its flush fails with EIO.
+	ConcurrentWriteMerge bool
+
 	// WritebackCache enables async flush on close for improved small file write performance.
 	// When true, Flush() returns immediately and data upload + metadata flush happen in background.
 	WritebackCache bool

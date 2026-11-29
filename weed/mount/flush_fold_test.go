@@ -6,9 +6,12 @@ import (
 	"io"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/seaweedfs/go-fuse/v2/fuse"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
@@ -134,6 +137,42 @@ func TestMergeAfterFoldDoesNotRestoreChunksThePeerDropped(t *testing.T) {
 	require.Len(t, manifests, 1)
 }
 
+// A flush that truncated, folded and committed but lost the answer: the next
+// merge finds the fold's manifest stored and takes it for the handle's own
+// chunks, not for a peer's write across the truncate.
+func TestMergeTakesAFailedFlushsFoldForItsOwn(t *testing.T) {
+	base := flushConditionEntry(1, 2)
+	var written []*filer_pb.FileChunk
+	for i := 0; i < filer.SmallChunkManifestBatch+4; i++ {
+		written = append(written, &filer_pb.FileChunk{Fid: &filer_pb.FileId{VolumeId: 3, FileKey: uint64(i + 1), Cookie: 1}, Offset: int64(i) * 300, Size: 300, ModifiedTsNs: int64(100 + i)})
+	}
+	after, err := filer.MaybeManifestize((&foldMergeSaver{}).save, nil, written)
+	require.NoError(t, err)
+	fold := newChunkFold(written, after)
+	require.NotNil(t, fold)
+	local := proto.Clone(base).(*filer_pb.Entry)
+	local.Chunks = written
+	local.Attributes.FileSize = uint64(len(written)) * 300
+	stored := proto.Clone(local).(*filer_pb.Entry)
+	stored.Chunks = after
+
+	_, ok := mergeContentEntry(stored, base, local, local, 0, false)
+	require.False(t, ok, "an unknown manifest across the truncate is a peer's")
+
+	fh := &FileHandle{}
+	fh.baseEntry.Store(base)
+	fh.noteFailedFlush(fold, nil)
+	mark := fh.markSince(base)
+	require.Len(t, mark.folds, 1)
+	merged, ok := mergeContentEntry(mark.unfoldOwn(stored, local), base, local, local, 0, false)
+	require.True(t, ok)
+	require.Equal(t, referenceCounts(written), referenceCounts(merged.Chunks))
+	require.Equal(t, local.Attributes.FileSize, merged.Attributes.FileSize)
+
+	fh.adoptPeerBase(stored)
+	require.Empty(t, fh.markSince(stored).folds)
+}
+
 // foldMergeFiler keeps the stored entry and its IF_ENTRY_EQUAL condition like
 // contentFlushConditionFiler, and points AssignVolume at a volume stub, so a
 // flush can store the manifests it folds.
@@ -159,6 +198,7 @@ func (s *foldMergeFiler) AssignVolume(ctx context.Context, req *filer_pb.AssignV
 func TestFlushMergeAfterFoldLeavesThePeersRewrite(t *testing.T) {
 	const n = filer.SmallChunkManifestBatch + 44
 	wfs := newInvalidateTestWFS(t)
+	wfs.option.ConcurrentWriteMerge = true
 	wfs.option.ConcurrentWriters = 4
 	wfs.option.uniqueCacheDirForWrite = t.TempDir()
 	wfs.concurrentWriters = util.NewLimitedConcurrentExecutor(4)
@@ -199,6 +239,260 @@ func TestFlushMergeAfterFoldLeavesThePeersRewrite(t *testing.T) {
 	require.Len(t, keys, 2, "the peer's rewrite and the handle's append: %v", keys)
 	require.Equal(t, 1, keys[contentChunkKey(rewrite)])
 	require.Equal(t, 1, keys[contentChunkKey(appended)])
+}
+
+// lostAnswerFiler fails every create without a verdict while stalled, then
+// stores the first create and fails it like a dropped
+// connection, so the client retries the same request.
+type lostAnswerFiler struct {
+	foldMergeFiler
+	lost        atomic.Bool
+	failLookups atomic.Int32
+	stall       atomic.Bool
+}
+
+func (s *lostAnswerFiler) LookupDirectoryEntry(ctx context.Context, r *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
+	if s.failLookups.Add(-1) >= 0 {
+		return nil, status.Error(codes.Internal, "lookup failed")
+	}
+	return s.foldMergeFiler.LookupDirectoryEntry(ctx, r)
+}
+
+func (s *lostAnswerFiler) CreateEntry(ctx context.Context, r *filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error) {
+	if s.stall.Load() {
+		return nil, status.Error(codes.Internal, "store stalled")
+	}
+	resp, err := s.foldMergeFiler.CreateEntry(ctx, r)
+	if err == nil && resp.GetError() == "" && s.lost.CompareAndSwap(false, true) {
+		return nil, status.Error(codes.Unavailable, "connection lost after commit")
+	}
+	return resp, err
+}
+
+// A flush that truncated and folded its writes commits, loses the answer, and
+// retries the same request: the retry is refused over the manifest it stored
+// itself, which the merge must take for the flush's own chunks.
+func TestFlushRetryAfterLostAnswerTakesItsOwnFold(t *testing.T) {
+	for _, failLookups := range []int32{0, 1} {
+		t.Run(fmt.Sprintf("failed lookups %d", failLookups), func(t *testing.T) {
+			testFlushRetryAfterLostAnswer(t, failLookups)
+		})
+	}
+}
+
+// With the refusal lookup failing, the flush fails; the next flush must still
+// know the stored manifest for its own.
+func testFlushRetryAfterLostAnswer(t *testing.T, failLookups int32) {
+	const n = filer.SmallChunkManifestBatch + 4
+	wfs := newInvalidateTestWFS(t)
+	wfs.option.ConcurrentWriters = 4
+	wfs.option.uniqueCacheDirForWrite = t.TempDir()
+	wfs.concurrentWriters = util.NewLimitedConcurrentExecutor(4)
+	fake := &lostAnswerFiler{foldMergeFiler: foldMergeFiler{volume: newVolumeStub(t)}}
+	startFakeFiler(t, wfs, fake)
+	wfs.option.VolumeServerAccess = "direct"
+	wfs.filerClient = wdclient.NewFilerClient(wfs.option.FilerAddresses, wfs.option.GrpcDialOption, "")
+
+	base := flushConditionEntry(1, 2)
+	fake.entry = proto.Clone(base).(*filer_pb.Entry)
+	live := proto.Clone(base).(*filer_pb.Entry)
+	live.Chunks = nil
+	for i := 0; i < n; i++ {
+		live.Chunks = append(live.Chunks, &filer_pb.FileChunk{Fid: &filer_pb.FileId{VolumeId: 3, FileKey: uint64(i + 1), Cookie: 1}, Offset: int64(i) * 300, Size: 300, ModifiedTsNs: int64(100 + i)})
+	}
+	live.Attributes.FileSize = n * 300
+	observed := proto.Clone(base).(*filer_pb.Entry)
+	wfs.mapPbIdFromFilerToLocal(observed)
+	wfs.mapPbIdFromFilerToLocal(live)
+	fh := newFileHandle(wfs, 1, 42, live)
+	t.Cleanup(func() { fh.dirtyPages.Destroy() })
+	fh.baseEntry.Store(observed)
+	fh.noteTruncate(0)
+	fh.RememberPath(util.FullPath("/dir/file"))
+	fh.dirtyMetadata = true
+
+	fake.failLookups.Store(failLookups)
+	if failLookups > 0 {
+		require.NotEqual(t, fuse.OK, wfs.doFlush(context.Background(), fh, 1000, 20, false, 0))
+		require.Len(t, fh.markSince(fh.baseEntry.Load()).folds, 1, "the fold the filer may hold is kept")
+	}
+	require.Equal(t, fuse.OK, wfs.doFlush(context.Background(), fh, 1000, 20, false, 0))
+	require.True(t, fake.lost.Load(), "the first commit's answer was dropped")
+	fake.mu.Lock()
+	defer fake.mu.Unlock()
+	require.Equal(t, referenceCounts(live.Chunks), referenceCounts(fake.entry.Chunks))
+}
+
+// A flush commits the handle's appended chunks, loses the answer and fails;
+// the handle then truncates them away. The next flush is refused over the
+// stored chunks, which are the handle's own cut writes, not a peer's: it must
+// publish the truncate instead of refusing the merge.
+// When the filer folded the chunks itself, the merge reads its manifest.
+// With the handle's folds full from flushes that got no answer, the lost
+// flush also sent a chunk none of them did.
+func TestFlushAfterLostAnswerTakesItsOwnTruncate(t *testing.T) {
+	for _, c := range []struct {
+		n          int
+		filerFolds bool
+		foldsFull  bool
+	}{{1, false, false}, {filer.SmallChunkManifestBatch + 4, false, false}, {filer.SmallChunkManifestBatch + 4, true, false}, {filer.SmallChunkManifestBatch + 4, false, true}} {
+		t.Run(fmt.Sprintf("%d appended, filer folds %v, folds full %v", c.n, c.filerFolds, c.foldsFull), func(t *testing.T) {
+			testFlushAfterLostAnswerTakesItsOwnTruncate(t, c.n, c.filerFolds, c.foldsFull)
+		})
+	}
+}
+
+// refoldingLostAnswerFiler assigns no volume, so the mount cannot fold, and
+// folds a create before lostAnswerFiler stores it.
+type refoldingLostAnswerFiler struct {
+	*lostAnswerFiler
+	saver foldMergeSaver
+}
+
+func (s *refoldingLostAnswerFiler) AssignVolume(ctx context.Context, req *filer_pb.AssignVolumeRequest) (*filer_pb.AssignVolumeResponse, error) {
+	return &filer_pb.AssignVolumeResponse{Error: "no writable volumes"}, nil
+}
+
+func (s *refoldingLostAnswerFiler) CreateEntry(ctx context.Context, r *filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error) {
+	r = proto.Clone(r).(*filer_pb.CreateEntryRequest)
+	folded, err := filer.MaybeManifestize(s.saver.save, nil, r.Entry.Chunks)
+	if err != nil {
+		return nil, err
+	}
+	r.Entry.Chunks = folded
+	return s.lostAnswerFiler.CreateEntry(ctx, r)
+}
+
+func testFlushAfterLostAnswerTakesItsOwnTruncate(t *testing.T, n int, filerFolds, foldsFull bool) {
+	wfs := newInvalidateTestWFS(t)
+	wfs.option.ConcurrentWriters = 4
+	wfs.option.uniqueCacheDirForWrite = t.TempDir()
+	wfs.concurrentWriters = util.NewLimitedConcurrentExecutor(4)
+	fake := &lostAnswerFiler{foldMergeFiler: foldMergeFiler{volume: newVolumeStub(t)}}
+	var server filer_pb.SeaweedFilerServer = fake
+	if filerFolds {
+		server = &refoldingLostAnswerFiler{lostAnswerFiler: fake, saver: foldMergeSaver{saved: 500}}
+	}
+	startFakeFiler(t, wfs, server)
+	wfs.option.VolumeServerAccess = "direct"
+	wfs.filerClient = wdclient.NewFilerClient(wfs.option.FilerAddresses, wfs.option.GrpcDialOption, "")
+
+	base := flushConditionEntry(1, 2)
+	fake.entry = proto.Clone(base).(*filer_pb.Entry)
+	live := proto.Clone(base).(*filer_pb.Entry)
+	for i := 0; i < n; i++ {
+		live.Chunks = append(live.Chunks, &filer_pb.FileChunk{Fid: &filer_pb.FileId{VolumeId: 3, FileKey: uint64(i + 1), Cookie: 1}, Offset: 3 + int64(i)*300, Size: 300, ModifiedTsNs: int64(100 + i)})
+	}
+	live.Attributes.FileSize = 3 + uint64(n)*300
+	observed := proto.Clone(base).(*filer_pb.Entry)
+	wfs.mapPbIdFromFilerToLocal(observed)
+	wfs.mapPbIdFromFilerToLocal(live)
+	fh := newFileHandle(wfs, 1, 42, live)
+	t.Cleanup(func() { fh.dirtyPages.Destroy() })
+	fh.baseEntry.Store(observed)
+	fh.RememberPath(util.FullPath("/dir/file"))
+	fh.dirtyMetadata = true
+	if foldsFull {
+		oldSleep := metadataFlushSleep
+		metadataFlushSleep = func(context.Context, time.Duration) {}
+		t.Cleanup(func() { metadataFlushSleep = oldSleep })
+		fake.stall.Store(true)
+		failUntilFoldsFull(t, wfs, fh, observed)
+		fake.stall.Store(false)
+		fh.UpdateEntry(func(e *filer_pb.Entry) {
+			e.Chunks = append(e.Chunks, &filer_pb.FileChunk{Fid: &filer_pb.FileId{VolumeId: 3, FileKey: 999, Cookie: 1}, Offset: int64(e.Attributes.FileSize), Size: 300, ModifiedTsNs: 999})
+			e.Attributes.FileSize += 300
+		})
+	}
+
+	if filerFolds || foldsFull {
+		var written []*filer_pb.FileChunk
+		fh.UpdateEntry(func(e *filer_pb.Entry) { written = proto.Clone(e).(*filer_pb.Entry).Chunks })
+		saved := truncateManifestResolver
+		t.Cleanup(func() { truncateManifestResolver = saved })
+		truncateManifestResolver = func(ctx context.Context, wfs *WFS, manifest *filer_pb.FileChunk) (held []*filer_pb.FileChunk, err error) {
+			for _, c := range written {
+				if c.Offset >= manifest.Offset && chunkSpanEnd(c) <= chunkSpanEnd(manifest) {
+					held = append(held, proto.Clone(c).(*filer_pb.FileChunk))
+				}
+			}
+			return held, nil
+		}
+	}
+
+	fake.failLookups.Store(1)
+	require.NotEqual(t, fuse.OK, wfs.doFlush(context.Background(), fh, 1000, 20, false, 0))
+	require.True(t, fake.lost.Load(), "the first commit's answer was dropped")
+
+	fh.UpdateEntry(func(e *filer_pb.Entry) {
+		e.Chunks = e.Chunks[:2]
+		e.Attributes.FileSize = 3
+	})
+	fh.noteTruncate(3)
+	require.Equal(t, fuse.OK, wfs.doFlush(context.Background(), fh, 1000, 20, false, 0))
+	fake.mu.Lock()
+	defer fake.mu.Unlock()
+	require.Equal(t, referenceCounts(base.Chunks), referenceCounts(fake.entry.Chunks))
+	require.Equal(t, uint64(3), fake.entry.Attributes.FileSize)
+}
+
+// noAnswerFiler fails every create without a verdict, as a stalled store
+// does: the filer may hold any of them.
+type noAnswerFiler struct{ foldMergeFiler }
+
+func (s *noAnswerFiler) CreateEntry(ctx context.Context, r *filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error) {
+	return nil, status.Error(codes.Internal, "store stalled")
+}
+
+// Flushes that keep failing without an answer keep at most maxFailedFolds
+// folds, and the later ones still fold.
+func TestFailedFlushesKeepBoundedFolds(t *testing.T) {
+	const n = filer.SmallChunkManifestBatch + 4
+	wfs := newInvalidateTestWFS(t)
+	wfs.option.ConcurrentWriters = 4
+	wfs.option.uniqueCacheDirForWrite = t.TempDir()
+	wfs.concurrentWriters = util.NewLimitedConcurrentExecutor(4)
+	fake := &noAnswerFiler{foldMergeFiler{volume: newVolumeStub(t)}}
+	startFakeFiler(t, wfs, fake)
+	wfs.option.VolumeServerAccess = "direct"
+	wfs.filerClient = wdclient.NewFilerClient(wfs.option.FilerAddresses, wfs.option.GrpcDialOption, "")
+
+	base := flushConditionEntry(1, 2)
+	fake.entry = proto.Clone(base).(*filer_pb.Entry)
+	live := proto.Clone(base).(*filer_pb.Entry)
+	for i := 0; i < n; i++ {
+		live.Chunks = append(live.Chunks, &filer_pb.FileChunk{Fid: &filer_pb.FileId{VolumeId: 3, FileKey: uint64(i + 1), Cookie: 1}, Offset: int64(i) * 300, Size: 300, ModifiedTsNs: int64(100 + i)})
+	}
+	live.Attributes.FileSize = n * 300
+	observed := proto.Clone(base).(*filer_pb.Entry)
+	wfs.mapPbIdFromFilerToLocal(observed)
+	wfs.mapPbIdFromFilerToLocal(live)
+	fh := newFileHandle(wfs, 1, 42, live)
+	t.Cleanup(func() { fh.dirtyPages.Destroy() })
+	fh.baseEntry.Store(observed)
+	fh.RememberPath(util.FullPath("/dir/file"))
+	fh.dirtyMetadata = true
+
+	oldSleep := metadataFlushSleep
+	metadataFlushSleep = func(context.Context, time.Duration) {}
+	t.Cleanup(func() { metadataFlushSleep = oldSleep })
+
+	failUntilFoldsFull(t, wfs, fh, observed)
+	assigns := fake.assigns.Load()
+	for i := 0; i < 2; i++ {
+		require.NotEqual(t, fuse.OK, wfs.doFlush(context.Background(), fh, 1000, 20, false, 0))
+	}
+	require.Len(t, fh.markSince(observed).folds, maxFailedFolds)
+	require.Greater(t, fake.assigns.Load(), assigns)
+}
+
+// failUntilFoldsFull fails flushes until the handle keeps maxFailedFolds
+// folds over base.
+func failUntilFoldsFull(t *testing.T, wfs *WFS, fh *FileHandle, base *filer_pb.Entry) {
+	for i := 0; i < maxFailedFolds && len(fh.markSince(base).folds) < maxFailedFolds; i++ {
+		require.NotEqual(t, fuse.OK, wfs.doFlush(context.Background(), fh, 1000, 20, false, 0))
+	}
+	require.Len(t, fh.markSince(base).folds, maxFailedFolds)
 }
 
 // refoldingFiler folds the small chunks of a create before it stores and
@@ -264,4 +558,60 @@ func TestFlushMergeInstallsTheEntryTheFilerStored(t *testing.T) {
 	require.Len(t, manifests, 1, "the filer folded the merged chunks")
 	require.Equal(t, stored, referenceCounts(fh.GetEntry().GetEntry().Chunks), "the handle holds what the filer stored")
 	require.Equal(t, stored, referenceCounts(fh.baseEntry.Load().Chunks), "the base is what the filer stored")
+}
+
+// noAssignFiler assigns no volume, so the mount cannot fold, and folds a
+// create itself like refoldingFiler.
+type noAssignFiler struct{ refoldingFiler }
+
+func (s *noAssignFiler) AssignVolume(ctx context.Context, req *filer_pb.AssignVolumeRequest) (*filer_pb.AssignVolumeResponse, error) {
+	return &filer_pb.AssignVolumeResponse{Error: "no writable volumes"}, nil
+}
+
+// A flush the filer folds and acknowledges leaves the handle holding what the
+// filer stored, as after a merge: its flat chunks under the folded base would
+// count as writes of its own.
+func TestFlushInstallsTheChunksTheFilerFolded(t *testing.T) {
+	const n = filer.SmallChunkManifestBatch - 1
+	wfs := newInvalidateTestWFS(t)
+	wfs.option.ConcurrentWriters = 4
+	wfs.option.uniqueCacheDirForWrite = t.TempDir()
+	wfs.concurrentWriters = util.NewLimitedConcurrentExecutor(4)
+	wfs.readAuth = newReadAuth(wfs)
+	fake := &noAssignFiler{refoldingFiler{foldMergeFiler: foldMergeFiler{volume: newVolumeStub(t)}, saver: foldMergeSaver{saved: 500}}}
+	startFakeFiler(t, wfs, fake)
+	wfs.option.VolumeServerAccess = "direct"
+	wfs.filerClient = wdclient.NewFilerClient(wfs.option.FilerAddresses, wfs.option.GrpcDialOption, "")
+
+	attrs := &filer_pb.FuseAttributes{Inode: 42, FileMode: 0644, Uid: 2000, Gid: 20, FileSize: n * 300}
+	base := &filer_pb.Entry{Name: "file", Attributes: attrs}
+	for i := 0; i < n; i++ {
+		base.Chunks = append(base.Chunks, &filer_pb.FileChunk{Fid: &filer_pb.FileId{VolumeId: 1, FileKey: uint64(i + 1), Cookie: 1}, Offset: int64(i) * 300, Size: 300, ModifiedTsNs: int64(100 + i)})
+	}
+	fake.entry = proto.Clone(base).(*filer_pb.Entry)
+
+	live := proto.Clone(base).(*filer_pb.Entry)
+	live.Chunks = append(live.Chunks, &filer_pb.FileChunk{Fid: &filer_pb.FileId{VolumeId: 1, FileKey: n + 1, Cookie: 1}, Offset: n * 300, Size: 300, ModifiedTsNs: 100 + n})
+	live.Attributes.FileSize = (n + 1) * 300
+	observed := proto.Clone(base).(*filer_pb.Entry)
+	wfs.mapPbIdFromFilerToLocal(observed)
+	wfs.mapPbIdFromFilerToLocal(live)
+	fh := newFileHandle(wfs, 1, 42, live)
+	t.Cleanup(func() { fh.dirtyPages.Destroy() })
+	fh.baseEntry.Store(observed)
+	fh.RememberPath(util.FullPath("/dir/file"))
+	fh.dirtyMetadata = true
+
+	require.Equal(t, fuse.OK, wfs.doFlush(context.Background(), fh, 1000, 20, false, 0))
+
+	fake.mu.Lock()
+	stored := referenceCounts(fake.entry.Chunks)
+	fake.mu.Unlock()
+	manifests, _ := filer.SeparateManifestChunks(fake.entry.Chunks)
+	require.Len(t, manifests, 1, "the filer folded the chunks")
+	require.Equal(t, stored, referenceCounts(fh.GetEntry().GetEntry().Chunks), "the handle holds what the filer stored")
+	require.Equal(t, stored, referenceCounts(fh.baseEntry.Load().Chunks), "the base is what the filer stored")
+	wfs.readAuth.mu.Lock()
+	defer wfs.readAuth.mu.Unlock()
+	require.Equal(t, util.FullPath("/dir/file"), wfs.readAuth.paths[manifests[0].GetFileIdString()], "its manifest reads with the file's token")
 }

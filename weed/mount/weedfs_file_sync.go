@@ -430,6 +430,8 @@ func (wfs *WFS) flushMetadataToFiler(ctx context.Context, fh *FileHandle, dir, n
 		merged = wfs.ackedBase(resp, merged)
 		fh.rebaseEntry(merged, requestEntry)
 		baseSnapshot = merged
+	} else {
+		fh.installStoredChunks(wfs.ackedBase(resp, baseSnapshot), baseSnapshot)
 	}
 
 	event := resp.GetMetadataEvent()
@@ -516,6 +518,20 @@ func (wfs *WFS) createContentEntry(ctx context.Context, fh *FileHandle, request 
 		guard = &filer_pb.WriteCondition_Clause{Kind: filer_pb.WriteCondition_IF_ENTRY_EQUAL, ExpectedEntry: expected}
 	}
 	sent := request.Entry
+	// A failed flush the filer may have stored keeps what it sent, to tell it
+	// from a peer's chunks. Only the first request carries the flush's fold:
+	// unless the filer refused its only send, the filer may hold its manifests.
+	foldSends, foldRefused, mayStore := 0, false, false
+	defer func() {
+		if err == nil || !mayStore {
+			return
+		}
+		kept := fold
+		if foldSends == 1 && foldRefused {
+			kept = nil
+		}
+		fh.noteFailedFlush(kept, fold.unfoldChunks(sent.Chunks))
+	}()
 	for attempt := 0; ; attempt++ {
 		if guardErr := wfs.checkContentPublication(fh, guard.ExpectedEntry); guardErr != nil {
 			return nil, nil, guardErr
@@ -527,6 +543,11 @@ func (wfs *WFS) createContentEntry(ctx context.Context, fh *FileHandle, request 
 			if errors.Is(callErr, filer_pb.ErrPreconditionFailed) {
 				publication.refused = true
 			}
+			if attempt == 0 {
+				foldSends++
+				foldRefused = filer_pb.IsFilerVerdict(callErr)
+			}
+			mayStore = mayStore || callErr != nil && !filer_pb.IsFilerVerdict(callErr)
 			return callErr
 		})
 		if err == nil && request.Entry != sent {
@@ -541,9 +562,16 @@ func (wfs *WFS) createContentEntry(ctx context.Context, fh *FileHandle, request 
 			return resp, nil, err
 		}
 		mark := fh.markSince(base)
-		// The flush's own fold is no change of content: merge the chunks.
+		// The flush's own fold is no change of content: merge the chunks. A
+		// retried request may have stored it already.
 		unfoldedLocal := fold.unfold(local)
-		next, ok := mergeContentEntry(stored, base, unfoldedLocal, fold.unfold(sent), mark.truncatedTo, mark.rewrote)
+		own := mark.unfoldOwn(fold.unfold(stored), unfoldedLocal)
+		next, ok := wfs.mergeOwnContent(own, base, unfoldedLocal, fold.unfold(sent), mark)
+		if !ok && sameContentFile(stored, base) {
+			if expanded := wfs.expandStoredManifests(ctx, util.FullPath(request.Directory).Child(request.Entry.Name), own, base, unfoldedLocal); expanded != nil {
+				next, ok = wfs.mergeOwnContent(mark.unfoldOwn(expanded, unfoldedLocal), base, unfoldedLocal, fold.unfold(sent), mark)
+			}
+		}
 		if !ok || buffered && !mergeKeepsBuffered(next, unfoldedLocal) {
 			return resp, nil, err
 		}
@@ -568,6 +596,87 @@ func (wfs *WFS) lookupRefusedEntry(ctx context.Context, dir, name string) (store
 	return stored
 }
 
+// expandStoredManifests returns stored with each manifest base and local lack
+// replaced by the chunks it holds, or nil when it has none or one cannot be
+// read. A fold changes no content, and the handle cannot name every fold of
+// its own chunks: one the filer made, or one past maxFailedFolds.
+func (wfs *WFS) expandStoredManifests(ctx context.Context, path util.FullPath, stored, base, local *filer_pb.Entry) *filer_pb.Entry {
+	known := make(map[string]bool, len(base.GetChunks())+len(local.GetChunks()))
+	for _, e := range []*filer_pb.Entry{base, local} {
+		for _, c := range e.GetChunks() {
+			known[contentChunkKey(c)] = true
+		}
+	}
+	var unknown []*filer_pb.FileChunk
+	for _, c := range stored.GetChunks() {
+		if c.IsChunkManifest && !known[contentChunkKey(c)] {
+			unknown = append(unknown, c)
+		}
+	}
+	if len(unknown) == 0 {
+		return nil
+	}
+	wfs.readAuth.Track(path, unknown)
+	ctx, cancel := context.WithTimeout(ctx, wfs.filerRPCWait())
+	defer cancel()
+	resolve := func(manifest *filer_pb.FileChunk) ([]*filer_pb.FileChunk, error) {
+		return truncateManifestResolver(ctx, wfs, manifest)
+	}
+	chunks := make([]*filer_pb.FileChunk, 0, len(stored.Chunks))
+	for _, c := range stored.Chunks {
+		if !c.IsChunkManifest || known[contentChunkKey(c)] {
+			chunks = append(chunks, c)
+			continue
+		}
+		held, err := expandManifestAt(c, -1, resolve, 1)
+		if err != nil {
+			glog.V(1).Infof("content flush %s: %v", path, err)
+			return nil
+		}
+		chunks = append(chunks, held...)
+	}
+	expanded := proto.Clone(stored).(*filer_pb.Entry)
+	expanded.Chunks = chunks
+	return expanded
+}
+
+// mergeOwnContent merges as mergeContentEntry does. Without
+// ConcurrentWriteMerge a stored chunk change that is neither base's nor the
+// handle's is not merged: only attributes, and the handle's own commits, are.
+func (wfs *WFS) mergeOwnContent(stored, base, local, sent *filer_pb.Entry, mark baseMark) (*filer_pb.Entry, bool) {
+	if !wfs.option.ConcurrentWriteMerge && peerChangedChunks(stored, base, local) {
+		return nil, false
+	}
+	return mergeContentEntry(stored, base, local, sent, mark.truncatedTo, mark.rewrote)
+}
+
+// peerChangedChunks reports a chunk change in stored that is neither base's
+// nor local's: a chunk added beside them, or a base chunk local still holds
+// but stored dropped.
+func peerChangedChunks(stored, base, local *filer_pb.Entry) bool {
+	held := make(map[string]bool, len(base.GetChunks())+len(local.GetChunks()))
+	for _, c := range local.GetChunks() {
+		held[contentChunkKey(c)] = true
+	}
+	inStored := make(map[string]bool, len(stored.GetChunks()))
+	for _, c := range stored.GetChunks() {
+		inStored[contentChunkKey(c)] = true
+	}
+	for _, c := range base.GetChunks() {
+		key := contentChunkKey(c)
+		if held[key] && !inStored[key] {
+			return true
+		}
+		held[key] = true
+	}
+	for _, c := range stored.GetChunks() {
+		if !held[contentChunkKey(c)] {
+			return true
+		}
+	}
+	return false
+}
+
 // maxContentFlushMerges bounds how often one flush rebases onto a moving entry.
 const maxContentFlushMerges = 3
 
@@ -577,12 +686,13 @@ const maxContentFlushMerges = 3
 // space). Everything else keeps the stored value. A local truncation keeps
 // the handle's size and clips stored chunks at the lowest size truncated to
 // (truncatedTo, or -1); otherwise the stored size stands unless the handle
-// changed its size or wrote past it.
+// changed its size or wrote past it. A time both sides moved keeps the later.
 // A different file at the path, inline content changed on both sides,
 // inline content next to chunks (reads stop at the inline bytes), a manifest
-// across the truncate (its members keep their sizes), or a local
-// whole-file rewrite (rewrote) over a peer's chunk change cannot be merged:
-// the rewrite carries the handle's stale view.
+// across the truncate (its members keep their sizes), a local truncate across
+// a chunk a peer wrote since base, or a local whole-file rewrite (rewrote)
+// over a peer's chunk change cannot be merged: the truncate and the rewrite
+// carry the handle's stale view.
 func mergeContentEntry(stored, base, local, sent *filer_pb.Entry, truncatedTo int64, rewrote bool) (*filer_pb.Entry, bool) {
 	if !sameContentFile(stored, base) {
 		return nil, false
@@ -597,8 +707,10 @@ func mergeContentEntry(stored, base, local, sent *filer_pb.Entry, truncatedTo in
 	}
 
 	inBase := make(map[string]bool, len(base.Chunks))
+	baseFiles := make(map[string]bool, len(base.Chunks))
 	for _, c := range base.Chunks {
 		inBase[contentChunkKey(c)] = true
+		baseFiles[contentFileIdKey(c)] = true
 	}
 	inLocal := make(map[string]bool, len(local.Chunks))
 	for _, c := range local.Chunks {
@@ -613,7 +725,10 @@ func mergeContentEntry(stored, base, local, sent *filer_pb.Entry, truncatedTo in
 	for _, c := range stored.Chunks {
 		key := contentChunkKey(c)
 		peerChanged = peerChanged || !inBase[key]
-		if inBase[key] && !inLocal[key] || truncatedTo >= 0 && c.Offset >= truncatedTo {
+		if truncatedTo >= 0 && c.Offset+int64(c.Size) > truncatedTo && !baseFiles[contentFileIdKey(c)] && !inLocal[key] {
+			return nil, false
+		}
+		if inBase[key] != inLocal[key] || truncatedTo >= 0 && c.Offset >= truncatedTo {
 			continue
 		}
 		c = proto.Clone(c).(*filer_pb.FileChunk)
@@ -657,7 +772,11 @@ func mergeContentEntry(stored, base, local, sent *filer_pb.Entry, truncatedTo in
 	fields := m.Descriptor().Fields()
 	for i := 0; i < fields.Len(); i++ {
 		fd := fields.Get(i)
-		if fd.Name() == "file_size" || l.Get(fd).Equal(b.Get(fd)) {
+		switch fd.Name() {
+		case "file_size", "mtime", "mtime_ns", "ctime", "ctime_ns":
+			continue
+		}
+		if l.Get(fd).Equal(b.Get(fd)) {
 			continue
 		}
 		if s.Has(fd) {
@@ -665,6 +784,14 @@ func mergeContentEntry(stored, base, local, sent *filer_pb.Entry, truncatedTo in
 		} else {
 			m.Clear(fd)
 		}
+	}
+
+	sa, sn := stored.GetAttributes(), sent.GetAttributes()
+	if takesHandleTime(fuseTime(sa.GetMtime(), sa.GetMtimeNs()), fuseTime(baseAttrs.Mtime, baseAttrs.MtimeNs), fuseTime(localAttrs.Mtime, localAttrs.MtimeNs), fuseTime(sn.GetMtime(), sn.GetMtimeNs())) {
+		merged.Attributes.Mtime, merged.Attributes.MtimeNs = sn.GetMtime(), sn.GetMtimeNs()
+	}
+	if takesHandleTime(fuseTime(sa.GetCtime(), sa.GetCtimeNs()), fuseTime(baseAttrs.Ctime, baseAttrs.CtimeNs), fuseTime(localAttrs.Ctime, localAttrs.CtimeNs), fuseTime(sn.GetCtime(), sn.GetCtimeNs())) {
+		merged.Attributes.Ctime, merged.Attributes.CtimeNs = sn.GetCtime(), sn.GetCtimeNs()
 	}
 
 	for k, v := range local.Extended {
@@ -690,6 +817,17 @@ func mergeContentEntry(stored, base, local, sent *filer_pb.Entry, truncatedTo in
 		return nil, false
 	}
 	return merged, true
+}
+
+// takesHandleTime reports whether a merge takes the time the handle sends:
+// the handle moved it since base, and no peer moved it later. A delayed flush
+// must not move a peer's time back.
+func takesHandleTime(stored, base, local, sent time.Time) bool {
+	return !local.Equal(base) && (stored.Equal(base) || !stored.After(sent))
+}
+
+func fuseTime(sec int64, nsec int32) time.Time {
+	return time.Unix(sec, int64(nsec))
 }
 
 // sameContentFile reports whether stored is still the regular file base was:
