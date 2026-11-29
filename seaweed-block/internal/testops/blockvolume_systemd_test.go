@@ -7,7 +7,7 @@ import (
 
 // M2 restart: the shipped supervisor bounds retries after exit 75.
 func TestBlockvolumeUnitsBoundStartupRetries(t *testing.T) {
-	for _, name := range []string{"sw-blockvolume.service", "sw-blockvolume-ublk.service"} {
+	for _, name := range []string{"sw-blockvolume.service", "sw-blockvolume@.service", "sw-blockvolume-ublk.service"} {
 		t.Run(name, func(t *testing.T) {
 			body := readRepoFile(t, "deploy", "systemd", name)
 			section := ""

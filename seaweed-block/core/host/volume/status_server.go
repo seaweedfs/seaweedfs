@@ -67,6 +67,7 @@ type StatusServer struct {
 	durableSource   durableStatusSource
 	masterWait      func() *MasterWait // why a workspace primary holds no grant; nil: not wired
 	nvmeSource      nvmeStatusSource
+	guestSources    map[string]func() int // frontend -> guests connected now
 	ublkSource      ublkStatusSource
 	runtimeSource   runtimeRecoverySource
 	frontendCaps    []FrontendTransportCapability
@@ -337,6 +338,18 @@ func (s *StatusServer) SetNVMeStatusSource(src nvmeStatusSource) {
 	s.nvmeSource = src
 }
 
+// SetGuestSource registers how many guests are connected now through one
+// frontend whose connections are counted ("nvme": NVMe/TCP hosts, "iscsi":
+// Normal sessions), for /status/guests.
+func (s *StatusServer) SetGuestSource(frontend string, connected func() int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.guestSources == nil {
+		s.guestSources = map[string]func() int{}
+	}
+	s.guestSources[frontend] = connected
+}
+
 func (s *StatusServer) SetRuntimeRecoverySource(src runtimeRecoverySource) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -381,6 +394,7 @@ func (s *StatusServer) Start(addr string) (string, error) {
 	mux.HandleFunc("/status/peers", s.handleStatusPeers)
 	mux.HandleFunc("/status/durable", s.handleStatusDurable)
 	mux.HandleFunc("/status/nvme", s.handleStatusNVMe)
+	mux.HandleFunc("/status/guests", s.handleStatusGuests)
 	mux.HandleFunc("/status/ublk", s.handleStatusUblk)
 	mux.HandleFunc("/status/frontend-capabilities", s.handleFrontendCapabilities)
 	if s.recoveryEnabled {
@@ -495,6 +509,50 @@ func (s *StatusServer) handleStatusUblk(w http.ResponseWriter, r *http.Request) 
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(UblkStatus{VolumeID: p.VolumeID, Stats: src.Stats()})
+}
+
+// GuestsStatus is /status/guests: the guests connected now through each
+// counted frontend (NVMe/TCP and iSCSI), and their total. It is an
+// observation, not complete guest detection: a frontend absent from
+// Frontends is not served or not counted (ublk and NVMe/RDMA are not), a
+// vanished host stays counted until its TCP connection closes, and a guest
+// may connect right after the read. Connected 0 is not proof that nothing
+// uses the volume.
+type GuestsStatus struct {
+	VolumeID  string         `json:"volumeID"`  // the served volume
+	Frontends map[string]int `json:"frontends"` // guests connected now per counted frontend ("nvme": NVMe/TCP hosts, "iscsi": Normal sessions); absent: not served or not counted
+	Connected int            `json:"connected"` // the sum over Frontends; 0 is not proof that nothing uses the volume
+}
+
+func (s *StatusServer) handleStatusGuests(w http.ResponseWriter, r *http.Request) {
+	if !s.externalAccessAllowed() && !isLoopbackRemote(r.RemoteAddr) {
+		http.Error(w, "status endpoint restricted to loopback", http.StatusForbidden)
+		return
+	}
+	vol := r.URL.Query().Get("volume")
+	if vol == "" {
+		http.Error(w, "missing volume query param", http.StatusBadRequest)
+		return
+	}
+	p := s.statusProjection()
+	if p.VolumeID != vol {
+		http.Error(w, fmt.Sprintf("volume %q not served by this host (serves %q)", vol, p.VolumeID), http.StatusNotFound)
+		return
+	}
+	s.mu.Lock()
+	srcs := make(map[string]func() int, len(s.guestSources))
+	for k, f := range s.guestSources {
+		srcs[k] = f
+	}
+	s.mu.Unlock()
+	out := GuestsStatus{VolumeID: p.VolumeID, Frontends: map[string]int{}}
+	for k, f := range srcs {
+		n := f()
+		out.Frontends[k] = n
+		out.Connected += n
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(out)
 }
 
 func (s *StatusServer) handleStatusNVMe(w http.ResponseWriter, r *http.Request) {
