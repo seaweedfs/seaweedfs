@@ -87,8 +87,10 @@ The same boundary sanitizes structured status, startup arguments, logs and
 manifest errors. Sensitive key/value and flag names include password, token,
 credential, authorization, API/access/private/TLS/control/client/signing key, JWT and HMAC. Bearer and
 Basic authorization, URL user information and private-key PEM blocks are masked.
-Identified credential values, including JSON/URL-escaped forms, are also removed
-from other collected text. Unknown fields under a credential container are removed.
+Explicitly identified credential values of at least eight bytes, including
+JSON/URL-escaped forms, are also removed from other collected text. Bare whitespace
+prose never teaches global replacement rules; ordinary words, dates and generation
+numbers must remain readable. Shorter values are masked in their keyed/flag context. Unknown fields under a credential container are removed.
 
 Claim IDs remain support identifiers; they are not credentials. Ordinary diagnostic
 lines and typed observations remain useful. No configuration tree, environment,

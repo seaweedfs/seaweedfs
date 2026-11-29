@@ -34,7 +34,7 @@ func bundleSensitiveKey(k string) bool {
 	return k == "key"
 }
 func (r *bundleRedactor) remember(s string) {
-	if s == "" || s == bundleRedacted {
+	if len(s) < 8 || s == bundleRedacted {
 		return
 	}
 	if len(r.secrets) > 4096 {
@@ -102,6 +102,11 @@ func (r *bundleRedactor) discoverValue(v any) {
 }
 func (r *bundleRedactor) discoverText(text string) {
 	for _, m := range bundleSecretValue.FindAllStringSubmatch(text, 4097) {
+		prefix := strings.TrimSpace(m[1])
+		// Bare prose is masked in place, but is not a source of global secrets.
+		if !strings.ContainsAny(prefix, "=:") && !strings.HasPrefix(prefix, "-") {
+			continue
+		}
 		for _, s := range m[2:] {
 			r.remember(s)
 			if decoded, e := strconv.Unquote(`"` + s + `"`); e == nil {

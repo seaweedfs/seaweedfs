@@ -263,3 +263,33 @@ func TestLogCollectKeepsLocalLogsWhenTheMasterDoesNotAnswer(t *testing.T) {
 		t.Fatalf("master failure lost local logs: %v %s", err, raw)
 	}
 }
+
+func TestLogCollectKeepsOrdinaryWordsAndGenerationsWhileRedactingTokens(t *testing.T) {
+	addr, closeMaster := startInspectionMaster(t)
+	defer closeMaster()
+	dir := t.TempDir()
+	file := filepath.Join(dir, "daemon.log")
+	bundle := filepath.Join(dir, "bundle")
+	stamp := time.Now().UTC().Format("2006/01/02 15:04:05.000000")
+	const secret = "7e0adc2391fa44d09d6f0a77b8c2f196"
+	text := fmt.Sprintf("%s lease token is stale for volume v1 / deletion tokens=2 gen=12->13 / this is fine\n%s token=%s\n%s opaque %s\n", stamp, stamp, secret, stamp, secret)
+	text += stamp + " lease token unavailable / status remains unavailable\n"
+	os.WriteFile(file, []byte(text), 0600)
+	var out, errout bytes.Buffer
+	code := run([]string{"shell", "-master", addr, "-c", fmt.Sprintf("log.collect -out '%s' -log-file '%s'", filepath.ToSlash(bundle), filepath.ToSlash(file))}, &out, &errout)
+	if code != 3 {
+		t.Fatalf("exit%d %s", code, &errout)
+	}
+	raw, err := os.ReadFile(filepath.Join(bundle, "file-001.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, safe := range []string{stamp, "this is fine", "gen=12->13", "status remains unavailable"} {
+		if !bytes.Contains(raw, []byte(safe)) {
+			t.Fatalf("ordinary evidence %q destroyed: %s", safe, raw)
+		}
+	}
+	if bytes.Contains(raw, []byte(secret)) {
+		t.Fatalf("planted token escaped: %s", raw)
+	}
+}
