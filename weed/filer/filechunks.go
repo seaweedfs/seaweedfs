@@ -47,6 +47,9 @@ func FileSize(entry *filer_pb.Entry) (size uint64) {
 
 func ETag(entry *filer_pb.Entry) (etag string) {
 	if entry.Attributes == nil || entry.Attributes.Md5 == nil {
+		if etag, ok := ETagOfInlineContent(entry); ok {
+			return etag
+		}
 		return ETagChunks(entry.GetChunks())
 	}
 	return fmt.Sprintf("%x", entry.Attributes.Md5)
@@ -57,9 +60,24 @@ func ETagEntry(entry *Entry) (etag string) {
 		return entry.Remote.RemoteETag
 	}
 	if entry.Attr.Md5 == nil {
+		if len(entry.GetChunks()) == 0 && entry.FileSize <= uint64(len(entry.Content)) {
+			return util.Md5String(entry.Content)
+		}
 		return ETagChunks(entry.GetChunks())
 	}
 	return fmt.Sprintf("%x", entry.Attr.Md5)
+}
+
+// ETagOfInlineContent is the ETag of an entry that stores no MD5 and whose
+// bytes are its inline content, possibly none: their MD5, as for content the
+// filer stored itself. A mount writes such an entry for an empty file, and for
+// a small one it keeps inline. ok is false for an entry with chunks, or with a
+// size past its content (a hole no chunk covers), which ETagChunks names.
+func ETagOfInlineContent(entry *filer_pb.Entry) (etag string, ok bool) {
+	if len(entry.GetChunks()) != 0 || FileSize(entry) > uint64(len(entry.Content)) {
+		return "", false
+	}
+	return util.Md5String(entry.Content), true
 }
 
 func ETagChunks(chunks []*filer_pb.FileChunk) (etag string) {
