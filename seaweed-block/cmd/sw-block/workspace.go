@@ -124,13 +124,16 @@ func workspaceExit(o wsclient.Outcome) int {
 // workspaceForceMoveAnswer is output only; admission and exit policy stay in
 // the existing client/master paths. A preview never supplies a move id.
 type workspaceForceMoveAnswer struct {
-	Admitted  bool                    `json:"admitted"`
-	Until     string                  `json:"until"`
-	Code      string                  `json:"code"`
-	MoveID    string                  `json:"move_id,omitempty"`
-	KeptGen   *uint64                 `json:"kept_gen,omitempty"`
-	KeptLSN   *uint64                 `json:"kept_lsn,omitempty"`
-	LostRange *workspaceForceMoveLoss `json:"lost_range,omitempty"`
+	Admitted   bool                    `json:"admitted"`
+	Until      string                  `json:"until"`
+	Code       string                  `json:"code"`
+	MoveID     string                  `json:"move_id,omitempty"`
+	NewEpoch   *uint64                 `json:"new_epoch,omitempty"`
+	NewHost    string                  `json:"new_host,omitempty"`
+	NewReplica string                  `json:"new_replica,omitempty"`
+	KeptGen    *uint64                 `json:"kept_gen,omitempty"`
+	KeptLSN    *uint64                 `json:"kept_lsn,omitempty"`
+	LostRange  *workspaceForceMoveLoss `json:"lost_range,omitempty"`
 }
 
 type workspaceForceMoveLoss struct {
@@ -141,6 +144,8 @@ type workspaceForceMoveLoss struct {
 
 func (a *workspaceForceMoveAnswer) issued(g *control.WorkspaceGrant, rangeProven bool) {
 	a.Admitted, a.MoveID = true, g.GetRequestId()
+	epoch := g.GetNewEpoch()
+	a.NewEpoch, a.NewHost, a.NewReplica = &epoch, g.GetNewHost(), g.GetNewReplicaId()
 	gen, lsn := g.GetHeadGen(), g.GetRemoteLsn()
 	a.KeptGen, a.KeptLSN = &gen, &lsn
 	a.LostRange = &workspaceForceMoveLoss{Proven: rangeProven}
