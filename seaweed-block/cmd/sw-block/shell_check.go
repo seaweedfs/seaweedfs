@@ -46,9 +46,9 @@ type durableInspection struct {
 		Chunk    *struct {
 			Attached bool
 			Stats    *struct {
-				LastCutNs         int64
-				CutsFailed        uint64
-				PendingUnresolved bool
+				LastCutNs         *int64
+				CutsFailed        *uint64
+				PendingUnresolved *bool
 			}
 			ScheduledSnapshot *struct {
 				Overdue     bool                   `json:"snapshot_overdue"`
@@ -345,11 +345,14 @@ func (o *inspectionObservation) cut() checkFinding {
 			}
 			c := d.Chunk
 			st := c.Stats
-			finding := fmt.Sprintf("last_cut_ns=%d historical_failures=%d", st.LastCutNs, st.CutsFailed)
+			if st.LastCutNs == nil || st.CutsFailed == nil || st.PendingUnresolved == nil {
+				return checkFail("cut counter fields unavailable")
+			}
+			finding := fmt.Sprintf("last_cut_ns=%d historical_failures=%d", *st.LastCutNs, *st.CutsFailed)
 			if c.CurrentCut != nil {
 				finding += fmt.Sprintf(" cut in phase %s since %s", c.CurrentCut.Phase, c.CurrentCut.AttemptStartedAt.UTC().Format(time.RFC3339Nano))
 			}
-			if st.PendingUnresolved {
+			if *st.PendingUnresolved {
 				return checkFail(finding + " pending HEAD outcome unresolved")
 			}
 			if c.ScheduledSnapshot != nil && c.ScheduledSnapshot.Overdue {
@@ -359,10 +362,10 @@ func (o *inspectionObservation) cut() checkFinding {
 				}
 				return checkFail(finding + " snapshot_overdue " + code)
 			}
-			if st.CutsFailed > 0 {
+			if *st.CutsFailed > 0 {
 				return checkElsewhere(finding + "; one observation cannot prove a new failure; see the holder log")
 			}
-			if st.LastCutNs == 0 {
+			if *st.LastCutNs == 0 {
 				return checkElsewhere(finding + "; no completed cut since start")
 			}
 			return checkOK(finding)
