@@ -409,11 +409,11 @@ func volumeStop(ctx context.Context, env verbEnv, o stopOpts, stdout, stderr io.
 		fmt.Fprintf(stdout, "sw-block volume stop: %s is not running (%s): nothing to cut or stop\n", unit, st)
 		return 0
 	}
-	switch st {
-	case "active":
-	default: // activating, deactivating, reloading: not serving now, but systemd may start it again
-		fmt.Fprintf(stdout, "sw-block volume stop: %s is %s, not serving: no guest read and no cut\n", unit, st)
-		return stopUnit(ctx, env, unit, o.Volume, "no cut taken ("+unit+" was "+st+"): "+lastConfirmedCut(ctx, env, status, o.Volume)+"; writes after it are on this host only", stdout, stderr)
+	if st != "active" {
+		// activating, deactivating, reloading: a holder may still be live,
+		// so the guest read and the cut stay; if the holder is down they
+		// refuse, and --force --no-cut stops the unit anyway.
+		fmt.Fprintf(stdout, "  %s is %s: a holder may still run; if it does not, the steps below refuse and --force --no-cut stops the unit\n", unit, st)
 	}
 	if err := env.step(stdout, "guests", "read the guests connected to "+o.Volume); err != nil {
 		return refuse("guests", err.Error())
@@ -458,7 +458,7 @@ func volumeStop(ctx context.Context, env verbEnv, o stopOpts, stdout, stderr io.
 				"A cut that timed out keeps what it uploaded: running the same command again continues from it. "+
 				"Or pass --no-cut to stop without a cut.", err, lastConfirmedCut(ctx, env, status, o.Volume)))
 		}
-		fmt.Fprintf(stdout, "  cut: LSN %d, head generation %d (the time below is the request's start; the cut covers every write before it)\n", res.CutLSN, res.HeadGen)
+		fmt.Fprintf(stdout, "  cut: LSN %d, head generation %d (the time below is the request's start; the cut covers every write before it)\n", *res.CutLSN, *res.HeadGen)
 		final = fmt.Sprintf(stopRecoveryPoint, cutAt.UTC().Format(time.RFC3339))
 	}
 	return stopUnit(ctx, env, unit, o.Volume, final, stdout, stderr)
@@ -481,9 +481,9 @@ func stopUnit(ctx context.Context, env verbEnv, unit, volume, final string, stdo
 
 // cutAnswer is the part of POST /chunk/cut's success body volume stop checks.
 type cutAnswer struct {
-	VolumeID string `json:"volumeID"`
-	CutLSN   uint64 `json:"cutLSN"`
-	HeadGen  uint64 `json:"headGen"`
+	VolumeID string  `json:"volumeID"`
+	CutLSN   *uint64 `json:"cutLSN"`  // required (0 is a legitimate empty volume's)
+	HeadGen  *uint64 `json:"headGen"` // required
 }
 
 // volumeCut is POST /chunk/cut, one request bounded by timeout. Only a
@@ -526,6 +526,9 @@ func volumeCut(ctx context.Context, env verbEnv, status, volume string, timeout 
 	}
 	if a.VolumeID != volume {
 		return unknown(fmt.Sprintf("answer names volume %q", a.VolumeID))
+	}
+	if a.CutLSN == nil || a.HeadGen == nil {
+		return unknown("answer lacks cutLSN or headGen")
 	}
 	return a, nil
 }

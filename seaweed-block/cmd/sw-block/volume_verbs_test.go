@@ -147,6 +147,7 @@ type fakeHost struct {
 	noGuests  atomic.Bool  // /status/guests answers 404
 	cutMode   atomic.Value // "ok", "fail", "hang"
 	cuts      atomic.Int64
+	published atomic.Int64 // cuts the fake published although their answer was lost
 	lastCutNs atomic.Int64
 	srv       *httptest.Server
 }
@@ -180,7 +181,9 @@ func newFakeHost(t *testing.T) *fakeHost {
 		case "fail":
 			w.WriteHeader(http.StatusServiceUnavailable)
 			_ = json.NewEncoder(w).Encode(map[string]any{"code": "not_primary", "message": "not the primary"})
-		case "drop": // published, then the answer is lost
+		case "drop": // published (the holder confirms it), then the answer is lost
+			h.lastCutNs.Store(time.Date(2026, 11, 28, 22, 59, 0, 0, time.UTC).UnixNano())
+			h.published.Add(1)
 			if hj, ok := w.(http.Hijacker); ok {
 				c, _, _ := hj.Hijack()
 				_ = c.Close()
@@ -197,8 +200,12 @@ func newFakeHost(t *testing.T) *fakeHost {
 			case <-r.Context().Done():
 			case <-time.After(2 * time.Second):
 			}
+		case "missing-fields":
+			_ = json.NewEncoder(w).Encode(map[string]any{"volumeID": "vol-a"})
+		case "zero":
+			_ = json.NewEncoder(w).Encode(map[string]any{"volumeID": "vol-a", "cutLSN": 0, "headGen": 1})
 		default:
-			_ = json.NewEncoder(w).Encode(map[string]any{"volumeID": "vol-a", "cutLSN": 9})
+			_ = json.NewEncoder(w).Encode(map[string]any{"volumeID": "vol-a", "cutLSN": 9, "headGen": 4})
 		}
 	})
 	h.srv = httptest.NewServer(mux)
@@ -600,16 +607,31 @@ func TestVolumePageSaysTheStopSentence(t *testing.T) {
 	}
 }
 
-// A unit systemd is restarting (activating) is not "nothing to stop": stop
-// runs systemctl stop without a guest read or a cut, and says no cut was
-// taken. Only inactive and failed are nothing to stop.
-func TestVolumeStopStopsAUnitThatIsActivating(t *testing.T) {
+// A transitional unit (activating, deactivating, reloading) may have a live
+// holder: stop keeps the guest read and the cut. Live: it refuses for a
+// guest, otherwise cuts and stops. Down (status unreadable): it refuses,
+// and --force --no-cut stops it. Only inactive and failed are nothing to
+// stop.
+func TestVolumeStopKeepsItsChecksForATransitionalUnit(t *testing.T) {
 	for _, st := range []string{"activating", "deactivating", "reloading"} {
 		h, env := startedHost(t, true)
 		_, _ = h.systemctl(context.Background(), "set-state", st)
-		code, out, errs := runStop(env, stopOpts{Volume: "vol-a", Timeout: time.Second})
-		if code != 0 || h.called("stop sw-blockvolume@vol-a.service") != 1 || h.cuts.Load() != 0 || !strings.Contains(out, "no cut taken") {
-			t.Fatalf("%s: %d %s %s (cuts %d, calls %v)", st, code, out, errs, h.cuts.Load(), h.calls)
+		h.guests.Store(1)
+		if code, _, errs := runStop(env, stopOpts{Volume: "vol-a", Timeout: time.Second}); code != 2 || h.called("stop ") != 0 || !strings.Contains(errs, "guest connection") {
+			t.Fatalf("%s with a guest: %d %s; want the guest refusal", st, code, errs)
+		}
+		h.guests.Store(0)
+		if code, out, errs := runStop(env, stopOpts{Volume: "vol-a", Timeout: time.Second}); code != 0 || h.cuts.Load() != 1 || h.called("stop ") != 1 || !strings.Contains(out, "recovery point in the object store") {
+			t.Fatalf("%s, live holder: %d %s %s (cuts %d)", st, code, out, errs, h.cuts.Load())
+		}
+		d, denv := startedHost(t, true)
+		_, _ = d.systemctl(context.Background(), "set-state", st)
+		d.srv.Close() // the holder is down: status unreadable
+		if code, _, errs := runStop(denv, stopOpts{Volume: "vol-a", Timeout: time.Second}); code != 2 || d.called("stop ") != 0 {
+			t.Fatalf("%s, holder down: %d %s; want a refusal", st, code, errs)
+		}
+		if code, out, errs := runStop(denv, stopOpts{Volume: "vol-a", Force: true, NoCut: true, Timeout: time.Second}); code != 0 || d.called("stop ") != 1 || !strings.Contains(out, "no cut taken") {
+			t.Fatalf("%s, holder down, --force --no-cut: %d %s %s", st, code, out, errs)
 		}
 	}
 	for _, st := range []string{"inactive", "failed"} {
@@ -618,6 +640,16 @@ func TestVolumeStopStopsAUnitThatIsActivating(t *testing.T) {
 		if code, out, _ := runStop(env, stopOpts{Volume: "vol-a", Timeout: time.Second}); code != 0 || h.called("stop ") != 0 || !strings.Contains(out, "nothing to cut or stop") {
 			t.Fatalf("%s: %d %s; want nothing to stop", st, code, out)
 		}
+	}
+}
+
+// A zero cut LSN (an empty volume) with a head generation is a complete
+// answer; a success answer without the fields is not (above).
+func TestVolumeStopAcceptsAZeroLSNCut(t *testing.T) {
+	h, env := startedHost(t, true)
+	h.cutMode.Store("zero")
+	if code, out, errs := runStop(env, stopOpts{Volume: "vol-a", Timeout: time.Second}); code != 0 || !strings.Contains(out, "cut: LSN 0, head generation 1") {
+		t.Fatalf("zero LSN: %d %s %s", code, out, errs)
 	}
 }
 
@@ -707,13 +739,16 @@ func TestVolumeUnitStateErrorsAndTransitionsAreNotStopped(t *testing.T) {
 // outcome_unknown are each an unknown outcome: stop refuses, says the cut
 // may have published, stops nothing; the same command then completes.
 func TestVolumeStopUnknownCutAnswersRefuse(t *testing.T) {
-	for _, mode := range []string{"drop", "malformed", "foreign", "unknown-code"} {
+	for _, mode := range []string{"drop", "malformed", "foreign", "unknown-code", "missing-fields"} {
 		t.Run(mode, func(t *testing.T) {
 			h, env := startedHost(t, true)
 			h.cutMode.Store(mode)
 			code, _, errs := runStop(env, stopOpts{Volume: "vol-a", Timeout: time.Second})
 			if code != 2 || !strings.Contains(errs, "may have published") || h.called("stop ") != 0 {
 				t.Fatalf("%s: %d %s (calls %v)", mode, code, errs, h.calls)
+			}
+			if mode == "drop" && (h.published.Load() != 1 || !strings.Contains(errs, "the last confirmed cut was at 2026-11-28T22:59:00Z")) {
+				t.Fatalf("drop: published %d; the refusal must report the holder's confirmed cut: %s", h.published.Load(), errs)
 			}
 			if strings.Contains(errs, "did not move") {
 				t.Fatalf("%s: the refusal claims the recovery point did not move: %s", mode, errs)
