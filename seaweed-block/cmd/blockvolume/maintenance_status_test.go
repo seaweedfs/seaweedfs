@@ -10,7 +10,10 @@ import (
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/layout"
 	"github.com/seaweedfs/seaweed-block/core/frontend/durable"
 	"github.com/seaweedfs/seaweed-block/core/frontend/durable/testutil"
+	"os"
 	"path"
+	"path/filepath"
+	"reflect"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -60,7 +63,7 @@ func maintenanceJSON(t *testing.T, p *durable.DurableProvider) map[string]any {
 }
 
 func TestMaintenanceStatusRealPassAndTimeout(t *testing.T) {
-	for _, kind := range []string{"completed", "metadata-only", "head-unread", "timeout"} {
+	for _, kind := range []string{"completed", "metadata-only", "head-unread", "retention-only", "timeout"} {
 		t.Run(kind, func(t *testing.T) {
 			timeout := kind == "timeout"
 			ctx := context.Background()
@@ -78,7 +81,10 @@ func TestMaintenanceStatusRealPassAndTimeout(t *testing.T) {
 				}
 			}
 			entered, release := make(chan struct{}), make(chan struct{})
+			var cleanerRequests atomic.Int32
+			var orphanPaths []string
 			pass := newChunkMaintenance(maintenanceCatalog, fixture.Ref, func(ctx context.Context) (layoutCleaner, error) {
+				cleanerRequests.Add(1)
 				r, e := p.LayoutRemote(ctx, "v1")
 				if e != nil {
 					return nil, e
@@ -87,7 +93,7 @@ func TestMaintenanceStatusRealPassAndTimeout(t *testing.T) {
 					return maintenanceDiagnosticCleaner{layoutCleaner: r.(layoutCleaner), filer: diagnosticFiler}, nil
 				}
 				return r.(layoutCleaner), nil
-			}, true, time.Now)
+			}, kind != "retention-only", time.Now)
 			cfg.ChunkMaintenance = func(ctx context.Context, v string) error {
 				close(entered)
 				if timeout {
@@ -131,13 +137,19 @@ func TestMaintenanceStatusRealPassAndTimeout(t *testing.T) {
 					if e = layout.EnsureObject(ctx, st, chunk.Path(), data, "ended-session"); e != nil {
 						t.Fatal(e)
 					}
+					orphanPaths = append(orphanPaths, chunk.Path())
 				}
 				root, segs, e := layout.Build(map[uint64]layout.Ref{0: {Owner: fixture.Ref.Name, OwnerID: fixture.Ref.ID, Chunk: chunk}})
 				if e != nil {
 					t.Fatal(e)
 				}
-				if _, e = layout.PrepareRoot(ctx, st, root, segs, "ended-session"); e != nil {
+				rn, e := layout.PrepareRoot(ctx, st, root, segs, "ended-session")
+				if e != nil {
 					t.Fatal(e)
+				}
+				orphanPaths = append(orphanPaths, rn.Path())
+				for sn := range segs {
+					orphanPaths = append(orphanPaths, sn.Path())
 				}
 			}
 			before, _, err := fixture.Catalog.ReadHead(ctx, fixture.Ref)
@@ -183,6 +195,36 @@ func TestMaintenanceStatusRealPassAndTimeout(t *testing.T) {
 			after, _, err := fixture.Catalog.ReadHead(ctx, fixture.Ref)
 			if err != nil {
 				t.Fatal(err)
+			}
+			if kind == "retention-only" {
+				if cleanerRequests.Load() != 0 || !reflect.DeepEqual(before, after) || m["passesOk"] != float64(1) || last["headGen"] != float64(0) || last["error"] != "" {
+					t.Fatalf("retention reported a clean: requests=%d status=%v", cleanerRequests.Load(), m)
+				}
+				st, e := fixture.Catalog.Store(fixture.Ref)
+				if e != nil {
+					t.Fatal(e)
+				}
+				for _, name := range orphanPaths {
+					_, found, e := st.Stat(ctx, name)
+					if e != nil || !found {
+						t.Fatalf("retention-only removed %s: found=%t err=%v", name, found, e)
+					}
+				}
+				// The shared fixture is produced by the real callback/status projection;
+				// normalize only its already-checked wall-clock end timestamp.
+				last["atNs"] = float64(1)
+				raw, e := os.ReadFile(filepath.Join("testdata", "maintenance-retention-only.json"))
+				if e != nil {
+					t.Fatal(e)
+				}
+				var want map[string]any
+				if e = json.Unmarshal(raw, &want); e != nil {
+					t.Fatal(e)
+				}
+				if !reflect.DeepEqual(m, want) {
+					t.Fatalf("retention-only contract changed: got=%v want=%v", m, want)
+				}
+				return
 			}
 			expectedGen := before.Gen + 1
 			if kind == "head-unread" {
