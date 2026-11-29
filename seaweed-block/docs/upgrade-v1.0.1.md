@@ -38,11 +38,14 @@ During the rest of the upgrade, blockmaster is v1.0.1 while some volume hosts an
 v1.0.0. This mixed state is supported: v1.0.0 holders keep serving, snapshots and restores work, and the commands of
 step 2 run from the v1.0.0 CLI. In it:
 
-- Do not create a volume larger than 256 GiB until every host runs v1.0.1. A v1.0.0 holder cannot serve one (see
+- Do not create a volume larger than 256 GiB until every host runs v1.0.1. A v1.0.0 holder of such a volume is not
+  supported: its cut's commit check can run past its time limit, leaving a snapshot's outcome unknown (see
   [Downgrade](#downgrade)).
 - A restore's target must be in the cluster spec before the restore: a v1.0.1 blockmaster refuses a target that is
-  not.
-- `cluster.check` against a volume whose holder is still v1.0.0 reports an older build for it, never `ok`.
+  not, unless it runs with `--lifecycle-product-loop-interval`; its refusal names that flag.
+- `cluster.check` is in the v1.0.1 `sw-block`; since the CLI is upgraded last, run it from a v1.0.1 binary during the
+  upgrade. Against a volume whose holder is still v1.0.0 it reports the holder's version as unavailable (a v1.0.0
+  holder does not report one), never `ok`.
 
 ## 2. Each volume host
 
