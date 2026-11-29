@@ -7,6 +7,7 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3bucket"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
@@ -150,7 +151,10 @@ func TestMetaLogDefaultsToOwnCollection(t *testing.T) {
 		f.LocalMetaLogBuffer.ShutdownLogBuffer()
 		f.LocalMetaLogBuffer.WaitForShutdown()
 	}()
-	if f.metaLogTargetCollection != "filer-meta" || f.metaLogVolumeGrowthCount != 2 {
+	if f.metaLogTargetCollection != "_filer_meta" || f.metaLogVolumeGrowthCount != 2 {
 		t.Fatalf("defaults: collection %q growth %d", f.metaLogTargetCollection, f.metaLogVolumeGrowthCount)
+	}
+	if s3bucket.VerifyS3BucketName(defaultMetaLogCollection) == nil {
+		t.Fatalf("a bucket can be named %q, so deleting it would drop the metadata log", defaultMetaLogCollection)
 	}
 }

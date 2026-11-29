@@ -19,9 +19,10 @@ recursive_delete = false
 # where the filer's internal system metadata log chunks are stored.
 # By default the log has its own collection, so purging old log days frees
 # whole volumes. Set it to "" to keep the log in the filer's -collection.
+# Avoid a name a bucket maps to: deleting that bucket drops the collection.
 # Keep the target stable: log chunks written under an older value are not
 # moved, and old log entries keep referencing that collection's volumes.
-#metaLog.collection = "filer-meta"
+#metaLog.collection = "_filer_meta"
 #metaLog.replication = ""
 # volumes added each time the metadata log collection needs to grow.
 # Keep this many free volume slots for it beside the master's volume_growth
