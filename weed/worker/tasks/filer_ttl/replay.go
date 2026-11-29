@@ -32,10 +32,13 @@ type ttlRule struct {
 }
 
 // ruleCursor is how far a TTL rule's events are done: no event at or before
-// TsNs names an entry that is still waiting for its TTL.
+// TsNs names an entry that is still waiting for its TTL. WalkAtNs, when set,
+// is when the rule is listed again, for a live entry the last listing met
+// whose event the replay does not reach.
 type ruleCursor struct {
-	TtlSec int32 `json:"ttl_sec"`
-	TsNs   int64 `json:"ts_ns"`
+	TtlSec   int32 `json:"ttl_sec"`
+	TsNs     int64 `json:"ts_ns"`
+	WalkAtNs int64 `json:"walk_at_ns,omitempty"`
 }
 
 type savedCursors struct {
@@ -164,7 +167,9 @@ func saveCursors(client filer_pb.SeaweedFilerClient, rules []ttlRule, name strin
 // expireByEvents replays each TTL rule's metadata events from its cursor and
 // has the filer remove every entry whose TTL has passed. A rule without a
 // cursor, or whose TTL changed, is listed first: rows written before its
-// replay window are only reached that way.
+// replay window are only reached that way. A live entry such a listing meets
+// that was last written before the window, for example one an enclosing rule
+// stamped with its longer TTL, has the rule listed again at its deadline.
 func expireByEvents(ctx context.Context, client filer_pb.SeaweedFilerClient, rules []ttlRule, stats *runStats) error {
 	conf, err := client.GetFilerConfiguration(ctx, &filer_pb.GetFilerConfigurationRequest{})
 	if err != nil {
@@ -181,19 +186,50 @@ func expireByEvents(ctx context.Context, client filer_pb.SeaweedFilerClient, rul
 	var walk []string
 	for _, rule := range rules {
 		c, found := saved[rule.prefix]
-		if found && c.TtlSec == rule.ttlSec {
+		switch {
+		case !found || c.TtlSec != rule.ttlSec:
+			window := time.Duration(max(rule.ttlSec, c.TtlSec)) * time.Second
+			c = ruleCursor{TtlSec: rule.ttlSec, TsNs: runNow.Add(-window).UnixNano()}
+		case c.WalkAtNs != 0 && c.WalkAtNs <= runNow.UnixNano():
+			c.WalkAtNs = 0
+		default:
 			cursors[rule.prefix] = c
 			continue
 		}
-		window := time.Duration(max(rule.ttlSec, c.TtlSec)) * time.Second
-		cursors[rule.prefix] = ruleCursor{TtlSec: rule.ttlSec, TsNs: runNow.Add(-window).UnixNano()}
+		cursors[rule.prefix] = c
 		walk = append(walk, rule.prefix)
+	}
+	walking := map[string]bool{}
+	for _, prefix := range walk {
+		walking[prefix] = true
+	}
+	recordUnreplayed := func(dir util.FullPath, entry *filer_pb.Entry) {
+		prefix := owner(rules, string(dir.Child(entry.Name)))
+		if !walking[prefix] {
+			return
+		}
+		deadline, ok := expiresAt(filer.FromPbEntry(string(dir), entry))
+		if !ok || !deadline.After(runNow) {
+			return
+		}
+		written := entry.GetAttributes().GetMtime()
+		if written == 0 {
+			written = entry.GetAttributes().GetCrtime()
+		}
+		c := cursors[prefix]
+		if time.Unix(written, 0).UnixNano() > c.TsNs {
+			return
+		}
+		if c.WalkAtNs == 0 || deadline.UnixNano() < c.WalkAtNs {
+			c.WalkAtNs = deadline.UnixNano()
+			cursors[prefix] = c
+		}
 	}
 
 	var failed []string
 	unwalked := map[string]bool{}
 	for _, prefix := range outermost(walk) {
-		if err := walkLocationPrefix(ctx, client, prefix, stats); err != nil {
+		if err := walkLocationPrefix(ctx, client, prefix, stats, recordUnreplayed); err != nil {
 			failed = append(failed, fmt.Sprintf("walk %s: %v", prefix, err))
 			for _, p := range walk {
 				if strings.HasPrefix(p, prefix) {

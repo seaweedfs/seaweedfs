@@ -10,19 +10,20 @@ import (
 
 const walkPageSize = 1024
 
-// walkLocationPrefix lists every entry under a filer.conf location prefix.
-// Listing is what removes expired rows: the filer drops each expired entry it
-// meets and deletes the directories that leaves empty.
-func walkLocationPrefix(ctx context.Context, client filer_pb.SeaweedFilerClient, locationPrefix string, stats *runStats) error {
+// walkLocationPrefix lists every entry under a filer.conf location prefix and
+// passes each live one to each. Listing is what removes expired rows: the
+// filer drops each expired entry it meets and deletes the directories that
+// leaves empty.
+func walkLocationPrefix(ctx context.Context, client filer_pb.SeaweedFilerClient, locationPrefix string, stats *runStats, each func(dir util.FullPath, entry *filer_pb.Entry)) error {
 	root, namePrefix := util.FullPath(locationPrefix), ""
 	if !strings.HasSuffix(locationPrefix, "/") {
 		dir, name := root.DirAndName()
 		root, namePrefix = util.FullPath(dir), name
 	}
-	return walkDirectory(filer_pb.WithChunksOmitted(ctx), client, root, namePrefix, stats)
+	return walkDirectory(filer_pb.WithChunksOmitted(ctx), client, root, namePrefix, stats, each)
 }
 
-func walkDirectory(ctx context.Context, client filer_pb.SeaweedFilerClient, dir util.FullPath, namePrefix string, stats *runStats) error {
+func walkDirectory(ctx context.Context, client filer_pb.SeaweedFilerClient, dir util.FullPath, namePrefix string, stats *runStats, each func(dir util.FullPath, entry *filer_pb.Entry)) error {
 	stats.directories++
 	startFrom := ""
 	for {
@@ -34,6 +35,8 @@ func walkDirectory(ctx context.Context, client filer_pb.SeaweedFilerClient, dir 
 			stats.entries++
 			if entry.IsDirectory {
 				subDirs = append(subDirs, dir.Child(entry.Name))
+			} else {
+				each(dir, entry)
 			}
 			return nil
 		}, startFrom, false, walkPageSize)
@@ -41,7 +44,7 @@ func walkDirectory(ctx context.Context, client filer_pb.SeaweedFilerClient, dir 
 			return err
 		}
 		for _, subDir := range subDirs {
-			if err := walkDirectory(ctx, client, subDir, "", stats); err != nil {
+			if err := walkDirectory(ctx, client, subDir, "", stats, each); err != nil {
 				return err
 			}
 		}

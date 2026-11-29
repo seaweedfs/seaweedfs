@@ -723,3 +723,44 @@ func TestExecuteKeepsAPathTTLOffTheCursors(t *testing.T) {
 		}
 	}
 }
+
+func TestExecuteListsANewNestedRuleAgainAtAnOlderEntrysDeadline(t *testing.T) {
+	now := time.Now()
+	f := newTTLFiler(1)
+	f.conf = filerConf(t,
+		&filer_pb.FilerConf_PathConf{LocationPrefix: "/logs/", Ttl: "7d"},
+		&filer_pb.FilerConf_PathConf{LocationPrefix: "/logs/debug/", Ttl: "1h"})
+	f.saveCursors(t, map[string]ruleCursor{"/logs/": {TtlSec: 7 * 86400, TsNs: now.Add(-7 * 24 * time.Hour).UnixNano()}})
+	written := now.Add(-3 * 24 * time.Hour)
+	f.writeAt(written.UnixNano(), "/logs/debug/trace.log", written, 7*86400)
+	address := serveFiler(t, f)
+
+	if completed := executeOn(t, address); !completed.Success {
+		t.Fatal(completed.ErrorMessage)
+	}
+	deadline := written.Add(7 * 24 * time.Hour)
+	if got := f.cursors()["/logs/debug/"].WalkAtNs; got != time.Unix(deadline.Unix(), 0).UnixNano() {
+		t.Fatalf("nested rule lists again at %d, want the entry's deadline %d", got, deadline.UnixNano())
+	}
+	if got := f.cursors()["/logs/"].WalkAtNs; got != 0 {
+		t.Fatalf("enclosing rule lists again at %d, want never", got)
+	}
+
+	cursors := f.cursors()
+	c := cursors["/logs/debug/"]
+	c.WalkAtNs = now.UnixNano()
+	cursors["/logs/debug/"] = c
+	f.saveCursors(t, cursors)
+	f.mu.Lock()
+	f.dirs["/logs/debug"]["trace.log"].Attributes.Crtime = now.Add(-8 * 24 * time.Hour).Unix()
+	f.mu.Unlock()
+	if completed := executeOn(t, address); !completed.Success {
+		t.Fatal(completed.ErrorMessage)
+	}
+	if f.row("/logs/debug/trace.log") != nil || f.lists["/logs/debug"] != 2 {
+		t.Fatalf("stored=%v lists=%v, want the nested rule listed again and the entry removed", f.row("/logs/debug/trace.log") != nil, f.lists)
+	}
+	if got := f.cursors()["/logs/debug/"].WalkAtNs; got != 0 {
+		t.Fatalf("nested rule lists again at %d after the entry went", got)
+	}
+}
