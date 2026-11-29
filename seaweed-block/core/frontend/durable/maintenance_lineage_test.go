@@ -13,7 +13,8 @@ import (
 
 type maintenanceStubLayer struct{ storage.ChunkLayer }
 
-func (maintenanceStubLayer) Fenced() bool { return false }
+func (maintenanceStubLayer) Fenced() bool                   { return false }
+func (maintenanceStubLayer) Stats() storage.ChunkLayerStats { return storage.ChunkLayerStats{} }
 func TestMaintenanceRejectsForeignLineageBeforeAdmission(t *testing.T) {
 	for _, field := range []string{"epoch", "replica", "endpoint", "handle", "layer"} {
 		t.Run(field, func(t *testing.T) {
@@ -43,7 +44,7 @@ func TestMaintenanceRejectsForeignLineageBeforeAdmission(t *testing.T) {
 			p.cfg.ChunkMaintenance = func(context.Context, string) error { calls++; return nil }
 			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 			defer cancel()
-			p.chunkMaintenanceLoop(ctx, "v1", layer, func() bool { return p.maintenanceCurrent("v1", h, layer, lin) }, nil)
+			p.chunkMaintenanceLoop(ctx, "v1", layer, func() bool { return p.maintenanceCurrent("v1", h, layer, lin) }, nil, nil)
 			if calls != 0 {
 				t.Fatalf("foreign attachment admitted %d passes", calls)
 			}
@@ -117,7 +118,7 @@ func TestMaintenanceRefusalReachesTheLayer(t *testing.T) {
 	}}}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	go p.chunkMaintenanceLoop(ctx, "v1", layer, func() bool { return true }, nil)
+	go p.chunkMaintenanceLoop(ctx, "v1", layer, func() bool { return true }, nil, nil)
 	select {
 	case err := <-layer.seen:
 		if !errors.Is(err, storage.ErrChunkLayerFenced) {

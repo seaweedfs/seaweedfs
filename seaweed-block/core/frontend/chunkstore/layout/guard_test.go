@@ -128,8 +128,8 @@ func owners(m map[string]bool) []string {
 //   - Release of a dependent: RunReleaseDependent is used only by
 //     DeleteVolume (its own HEAD is deleting) and OperatorReleaseDependent,
 //     which reads the target's HEAD before it releases.
-//   - Pool: a name starting with Delete or Remove is used only in
-//     RemoveUnreachable, whose only removal is DeleteMarked, each right
+//   - Objects: a name starting with Delete or Remove is used only in
+//     Cleaner.removePlanned, whose only removal is DeleteMarked, each right
 //     after a gate on its Mark's error, and in DeleteVolume, whose steps run
 //     in the delete's order: no holder, HEAD deleting, the dependents
 //     released, the objects deleted (conditional on the volume id), HEAD
@@ -216,8 +216,8 @@ func guardFindings(code map[string]map[string]bool, decl, tests map[string]bool)
 		}
 		if strings.HasPrefix(name, "Delete") || strings.HasPrefix(name, "Remove") {
 			for _, fn := range owners(by) {
-				if fn != "RemoveUnreachable" && fn != "DeleteVolume" {
-					bad = append(bad, fn+" uses "+name+": only RemoveUnreachable (mark-gated) and DeleteVolume (after HEAD deleting and the dependents released) remove")
+				if fn != "Cleaner.removePlanned" && fn != "DeleteVolume" {
+					bad = append(bad, fn+" uses "+name+": only Cleaner.removePlanned (mark-gated) and DeleteVolume (after HEAD deleting and the dependents released) remove")
 				}
 			}
 		}
@@ -227,7 +227,7 @@ func guardFindings(code map[string]map[string]bool, decl, tests map[string]bool)
 }
 
 // removerOrderFindings checks the removal rule (7') in the sources: in
-// RemoveUnreachable the only removal call is DeleteMarked (a delete
+// Cleaner.removePlanned the only removal call is DeleteMarked (a delete
 // conditional on the remover's own mark), and each is IMMEDIATELY
 // preceded, in the same block, by a mark gate: an if statement whose init
 // calls Mark and whose body leaves on its error (return or continue). An
@@ -286,6 +286,12 @@ func removerOrderFindings(t *testing.T, srcs map[string]string) []string {
 		})
 		return leaves
 	}
+	writer := "RemoveUnreachable"
+	for _, src := range srcs {
+		if strings.Contains(src, "func (c *Cleaner) removePlanned(") {
+			writer = "removePlanned"
+		}
+	}
 	var bad []string
 	for fname, src := range srcs {
 		file, err := parser.ParseFile(token.NewFileSet(), fname, src, 0)
@@ -294,7 +300,7 @@ func removerOrderFindings(t *testing.T, srcs map[string]string) []string {
 		}
 		for _, d := range file.Decls {
 			fn, ok := d.(*ast.FuncDecl)
-			if !ok || fn.Body == nil || fn.Name.Name != "RemoveUnreachable" {
+			if !ok || fn.Body == nil || fn.Name.Name != writer {
 				continue
 			}
 			deletes := 0
@@ -315,17 +321,17 @@ func removerOrderFindings(t *testing.T, srcs map[string]string) []string {
 					deletes++
 					for _, name := range names {
 						if name != "DeleteMarked" {
-							bad = append(bad, "RemoveUnreachable calls "+name+": its only removal is DeleteMarked, conditional on its own mark")
+							bad = append(bad, "Cleaner.removePlanned calls "+name+": its only removal is DeleteMarked, conditional on its own mark")
 						}
 					}
 					if i == 0 || !markGate(blk.List[i-1]) {
-						bad = append(bad, "RemoveUnreachable removes without a mark gate immediately before it (an if on Mark's error that leaves)")
+						bad = append(bad, "Cleaner.removePlanned removes without a mark gate immediately before it (an if on Mark's error that leaves)")
 					}
 				}
 				return true
 			})
 			if deletes == 0 {
-				bad = append(bad, "RemoveUnreachable is declared and has no delete: the scan is broken")
+				bad = append(bad, "Cleaner.removePlanned is declared and has no delete: the scan is broken")
 			}
 		}
 	}
@@ -445,7 +451,7 @@ func TestGuard_Controls(t *testing.T) {
 		"untested transition":      {src: `func RunZz(ctx context.Context, st HeadStore) (Head, error) { return runTransition(ctx, st, nil) }`, want: "has no TestZz_Closure"},
 		"lease wait outside claim": {src: `func w(ctx context.Context, l LeaseWait) error { return l.OldLeaseEnded(ctx, 1) }`, want: "only RunClaim claims"},
 		"remover outside RemoveUnreachable": {src: `type p interface{ DeleteObject(context.Context, string) error }
-func w(ctx context.Context, x p) error { return x.DeleteObject(ctx, "o") }`, want: "only RemoveUnreachable (mark-gated) and DeleteVolume"},
+func w(ctx context.Context, x p) error { return x.DeleteObject(ctx, "o") }`, want: "only Cleaner.removePlanned (mark-gated) and DeleteVolume"},
 		"claim without lease wait": {src: `func RunClaim(ctx context.Context, st HeadStore, lease LeaseWait, me HolderID) (Head, error) {
 	return runTransition(ctx, st, func(h Head) (Head, bool, error) { return h, false, nil })
 }`, want: "does not wait for the old lease", file: "claim.go"},
@@ -500,7 +506,7 @@ func w(ctx context.Context, x g) error { return x.NoLiveLease(ctx) }`, want: "on
 		"a fourth HEAD create":                     {src: `func w(ctx context.Context, st NewVolumeStore, h Head) { _ = st.CreateHead(ctx, h) }`, want: "only createVolume creates a HEAD"},
 		"tombstone outside the operator's release": {src: `func w(ctx context.Context, t TargetStore, h Head) { _ = t.CreateDeletedHead(ctx, h) }`, want: "only the operator's release writes a tombstone"},
 		"remover method value": {src: `type p interface{ RemoveName(string) }
-func w(x p) { f := x.RemoveName; f("o") }`, want: "only RemoveUnreachable (mark-gated) and DeleteVolume"},
+func w(x p) { f := x.RemoveName; f("o") }`, want: "only Cleaner.removePlanned (mark-gated) and DeleteVolume"},
 	} {
 		srcs := packageSources(t, false)
 		file := c.file
@@ -524,22 +530,21 @@ func removeVariant(t *testing.T, mode string) string {
 		t.Fatal(err)
 	}
 	src := strings.ReplaceAll(string(b), "\r\n", "\n")
-	gate := "if err := os.Mark(ctx, c.Path(), tag, session); err != nil {"
+	gate := "if err := c.os.Mark(ctx, rel, tag.meta, c.session); err != nil {"
 	if !strings.Contains(src, gate) {
 		t.Fatal("remove.go mark gate not found")
 	}
 	switch mode {
 	case "ignored":
-		i := strings.Index(src, gate)
-		j := strings.Index(src[i:], "\n\t\t}\n") + i + len("\n\t\t}\n")
-		src = src[:i] + "_ = os.Mark(ctx, c.Path(), plan, session)\n" + src[j:]
+		src = strings.Replace(src, gate, "if err := error(nil); err != nil {", 1)
 	case "second":
-		src = strings.Replace(src, "removed = append(removed, c)", "_ = os.DeleteMarked(ctx, c.Path(), session)\n\t\tremoved = append(removed, c)", 1)
+		src = strings.Replace(src, "out.Names = append(out.Names, rel)", "_ = c.os.DeleteMarked(ctx, rel, c.session)\n out.Names = append(out.Names, rel)", 1)
 	case "other":
-		src = strings.Replace(src, "removed = append(removed, c)", "_ = os.RemoveOther(ctx, c.Path())\n\t\tremoved = append(removed, c)", 1)
+		src = strings.Replace(src, "out.Names = append(out.Names, rel)", "_ = c.os.RemoveOther(ctx, rel)\n out.Names = append(out.Names, rel)", 1)
 	case "unconditional":
-		src = strings.Replace(src, "if err := os.DeleteMarked(ctx, c.Path(), session); err != nil {", "if err := os.DeleteObject(ctx, c.Path()); err != nil {", 1)
+		src = strings.Replace(src, "if err := c.os.DeleteMarked(ctx, rel, c.session); err != nil {", "if err := c.os.DeleteObject(ctx, rel); err != nil {", 1)
 	}
+
 	i := strings.Index(src, ")\n")
 	return src[i+2:]
 }

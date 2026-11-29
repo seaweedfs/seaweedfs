@@ -77,7 +77,7 @@ func TestLayoutRemote_CleanAfterOverwriteAndSnapshotDelete(t *testing.T) {
 	if _, err := lh.cat.DeleteSnapshot(ctx, lh.v, "s1"); err != nil {
 		t.Fatal(err)
 	}
-	if res := clean(); res.Removed != 1 {
+	if res := clean(); res.Removed != 3 || res.Roots != 1 || res.Segments != 1 {
 		t.Fatalf("clean after deleting s1: %+v; want exactly the overwritten chunk", res)
 	}
 	if after := poolObjects(t, lh.cat, lh.v); after != before-1 {

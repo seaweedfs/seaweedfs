@@ -24,6 +24,7 @@ import (
 // pins it. "GAP" marks a reader that takes an absent HEAD for an empty
 // one; a change that treats an absent HEAD as unknown flips those probes.
 var headReaders = map[string]string{
+	"core/frontend/chunkstore/layout_remote.go ProbeSnapshots -> ReadHead":                       "absent or failed reads do not infer snapshot deletion; open local activity skips the read (TestMaintenanceNoticesSnapshotDeleteWithoutNotification, TestLayoutSnapshotProbeSkipsOpenActivityWithoutReadingHEAD)",
 	"core/frontend/durable/provider_seal_replay.go readLayoutSeal -> ReadHead":                   "absent, unreadable and foreign layout proof refuse without cached success (TestLayoutPlainDetachReplayAfterRestartNeedsNoLegacyFactory)",
 	"core/frontend/durable/provider_layout.go settleLayoutStop -> ReadHead":                      "absent refuses unknown stop outcome, never resumes (probe TestLayoutStopAbortMustConfirmItsOutcome)",
 	"core/frontend/durable/provider_layout.go startLayoutRoot -> ReadHead":                       "the diagnostic re-read after Start refusal cannot turn an absent HEAD into a claim; Start already refused it (probe TestLayoutStoreMissingHEADRefusesStart)",
@@ -38,7 +39,7 @@ var headReaders = map[string]string{
 	"core/host/volume/chunk_control.go ListSnapshots -> ReadHead":                                "refuses ErrHeadAbsent without creating HEAD (TestChunkControlUsesTheBoundLayoutIdentity)",
 	"core/frontend/chunkstore/layout/delete.go OperatorReleaseDependent -> ReadHead":             "reads the source's HEAD (absent: refuses ErrHeadAbsent) and the target's: a target without HEAD (never created, or a restore that died between its VOLUME and its HEAD) gets a deleted HEAD written exclusively before the release (probe LayoutOperatorRelease)",
 	"core/frontend/chunkstore/layout/start.go Start -> ReadHead":                                 "refuses ErrHeadAbsent and creates nothing (probe LayoutStart)",
-	"core/frontend/chunkstore/layout/remove.go RemoveUnreachable -> ReadHead":                    "refuses ErrHeadAbsent and writes nothing to the objects (probe LayoutRemoval)",
+	"core/frontend/chunkstore/layout/remove.go removePlanned -> ReadHead":                        "refuses ErrHeadAbsent and writes nothing to chunks, roots or segments (probe LayoutRemoval)",
 	"core/frontend/chunkstore/layout/snapshots.go RunAddDependent -> ReadHead":                   "refuses ErrHeadAbsent before reading any root and writes nothing (probe LayoutAddDependent)",
 	"core/frontend/chunkstore/catalog_b.go DeleteVolume -> ReadHead":                             "refuses ErrHeadAbsent before any write (probe BCatalog)",
 	"core/frontend/chunkstore/catalog_b.go ReadHead -> ReadHead":                                 "found=false to the caller, which reports no HEAD (probe BCatalog)",
@@ -236,6 +237,14 @@ func TestHeadReaders_AbsentHeadProbes(t *testing.T) {
 		pool := &countingPool{}
 		if _, err := layout.RemoveUnreachable(ctx, &absentLayoutHead{}, r, pool, layout.HolderID{Epoch: 1, Holder: "h"}, "c", 0, []layout.ChunkName{layout.NameChunk(1, []byte("x"))}); !errors.Is(err, layout.ErrHeadAbsent) {
 			t.Fatalf("layout removal over an absent HEAD: %v; want ErrHeadAbsent", err)
+		}
+		for kind, name := range map[string]string{
+			layout.RootDir: (layout.RootName{Hash: layout.Sum([]byte("root"))}).String(),
+			layout.SegDir:  (layout.SegName{Hash: layout.Sum([]byte("segment"))}).String(),
+		} {
+			if _, err := layout.NewCleaner(&absentLayoutHead{}, r, pool, layout.HolderID{Epoch: 1, Holder: "h"}, "c").Page(ctx, kind, 0, []string{name}); !errors.Is(err, layout.ErrHeadAbsent) {
+				t.Fatalf("%s removal over absent HEAD: %v", kind, err)
+			}
 		}
 		if pool.writes != 0 {
 			t.Fatalf("layout removal over an absent HEAD wrote %d times to the objects", pool.writes)

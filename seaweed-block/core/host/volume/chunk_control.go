@@ -239,6 +239,7 @@ func (s *StatusServer) chunkMux() http.Handler {
 	mux.HandleFunc("/chunk/snapshot", s.handleChunkSnapshot)
 	mux.HandleFunc("/chunk/snapshots", s.handleChunkSnapshots)
 	mux.HandleFunc("/chunk/snapshot/delete", s.handleChunkSnapshotDelete)
+	mux.HandleFunc("/chunk/schedule/now", s.handleChunkScheduleNow)
 	mux.HandleFunc("/chunk/detach", s.handleChunkDetach)
 	// Any other /chunk path: a typed JSON 404, like every other /chunk
 	// error, not net/http's plain-text page.
@@ -553,6 +554,30 @@ func (s *StatusServer) handleChunkSnapshotDelete(w http.ResponseWriter, r *http.
 	writeChunkJSON(w, http.StatusOK, chunkstore.SnapshotDeleteBody{VolumeID: req.VolumeID, Name: req.Name, State: state})
 }
 
+// This is an explicit trigger of the configured schedule, not a new snapshot
+// writer. The normal scheduler retains admission, retry and retention behavior.
+func (s *StatusServer) handleChunkScheduleNow(w http.ResponseWriter, r *http.Request) {
+	if !s.chunkAdmit(w, r, http.MethodPost) {
+		return
+	}
+	var req struct {
+		VolumeID string `json:"volumeID"`
+	}
+	if !decodeChunkBody(w, r, &req) {
+		return
+	}
+	ctl := s.chunkTarget(w, req.VolumeID)
+	if ctl == nil {
+		return
+	}
+	trigger, ok := ctl.(interface{ ScheduleSnapshotNow(string) bool })
+	if !ok || !trigger.ScheduleSnapshotNow(req.VolumeID) {
+		writeChunkErr(w, http.StatusConflict, "schedule_not_running", false, "volume %q has no running snapshot schedule", req.VolumeID)
+		return
+	}
+	writeChunkJSON(w, http.StatusOK, map[string]string{"volumeID": req.VolumeID, "state": "queued"})
+}
+
 func (s *StatusServer) handleChunkDetach(w http.ResponseWriter, r *http.Request) {
 	if !s.chunkAdmit(w, r, http.MethodPost) {
 		return
@@ -733,6 +758,14 @@ func (c *chunkControl) DeleteSnapshot(ctx context.Context, volumeID, name string
 	// cleaning: ask for it now rather than at the next interval.
 	c.p.KickMaintenance(volumeID)
 	return "deleted", nil
+}
+
+func (c *chunkControl) ScheduleSnapshotNow(volumeID string) bool {
+	if _, err := c.catalogVolume(volumeID); err != nil {
+		return false
+	}
+	trigger, ok := c.p.(interface{ ScheduleSnapshotNow(string) bool })
+	return ok && trigger.ScheduleSnapshotNow(volumeID)
 }
 
 func (c *chunkControl) Usage(ctx context.Context, volumeID string) (chunkstore.Usage, error) {

@@ -100,6 +100,7 @@ type snapshotSchedule struct {
 	next     time.Time
 	failure  *ScheduledSnapshotFailure
 	attempts int
+	stalled  int // consecutive failed attempts without new staging
 	skipped  map[string]int64
 }
 
@@ -130,15 +131,16 @@ func (s *snapshotSchedule) record(now time.Time, err error) {
 	var skip *SnapshotSkip
 	switch {
 	case err == nil:
-		s.lastOK, s.failure, s.attempts = now, nil, 0
+		s.lastOK, s.failure, s.attempts, s.stalled = now, nil, 0, 0
 		s.next = s.slotAfter(now)
 	case errors.As(err, &skip):
 		s.skipped[skip.Reason]++
 		s.next = earlier(now.Add(snapshotRetryMax), s.slotAfter(now))
 	default:
 		s.attempts++
+		s.stalled++
 		s.failure = &ScheduledSnapshotFailure{Code: snapshotFailureCode(err), AtNs: now.UnixNano()}
-		backoff := snapshotRetryMin << min(s.attempts-1, 30)
+		backoff := snapshotRetryMin << min(s.stalled-1, 30)
 		if backoff > snapshotRetryMax || backoff <= 0 {
 			backoff = snapshotRetryMax
 		}
@@ -190,8 +192,42 @@ func earlier(a, b time.Time) time.Time {
 // snapshotSlot guards one running loop's schedule: the loop records
 // outcomes, status readers read it.
 type snapshotSlot struct {
-	mu sync.Mutex
-	s  *snapshotSchedule
+	mu         sync.Mutex
+	s          *snapshotSchedule
+	dueNow     chan struct{} // coalesced explicit trigger; set before the loop starts
+	workerDone chan struct{} // the snapshot worker, not the aggregate background group
+	workerCtx  context.Context
+}
+
+// ScheduleSnapshotNow asks the existing daily/weekly loop for an attempt now.
+// It neither creates a second snapshot writer nor changes the configured slots.
+func (p *DurableProvider) ScheduleSnapshotNow(volumeID string) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	h := p.volumes[volumeID]
+	if h == nil || h.snapshots == nil || h.snapshots.dueNow == nil || h.chunkStop == nil || h.chunkDone == nil {
+		return false
+	}
+	select {
+	case <-h.chunkDone:
+		return false
+	default:
+	}
+	h.snapshots.mu.Lock()
+	defer h.snapshots.mu.Unlock()
+	if h.snapshots.workerDone == nil || h.snapshots.workerCtx.Err() != nil {
+		return false
+	}
+	select {
+	case <-h.snapshots.workerDone:
+		return false
+	default:
+	}
+	select {
+	case h.snapshots.dueNow <- struct{}{}:
+	default:
+	}
+	return true
 }
 
 func (sl *snapshotSlot) status(now time.Time) ScheduledSnapshotStatus {
@@ -218,7 +254,12 @@ func (sl *snapshotSlot) record(now time.Time, err error) {
 // the snapshot record. An attempt cut short by the loop's own end is not
 // recorded. chunkBackground joins it with its other workers
 // (INV-MAINT-JOIN).
-func (p *DurableProvider) chunkSnapshotLoop(ctx context.Context, volumeID string, layer storage.ChunkLayer, current func() bool, slot *snapshotSlot) {
+func (p *DurableProvider) chunkSnapshotLoop(ctx context.Context, volumeID string, layer storage.ChunkLayer, current func() bool, slot *snapshotSlot, attempted func(storage.ChunkLayerStats, storage.ChunkLayerStats, error)) {
+	slot.mu.Lock()
+	workerDone := make(chan struct{})
+	slot.workerDone, slot.workerCtx = workerDone, ctx
+	slot.mu.Unlock()
+	defer close(workerDone)
 	timer := time.NewTimer(time.Until(slot.due()))
 	defer timer.Stop()
 	timeout := 2 * p.cfg.ChunkCutTimeout
@@ -234,11 +275,19 @@ func (p *DurableProvider) chunkSnapshotLoop(ctx context.Context, volumeID string
 		case <-ctx.Done():
 			return
 		case <-timer.C:
+		case <-slot.dueNow:
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
 		}
 		if ctx.Err() != nil || layer.Fenced() || !current() {
 			return
 		}
 		at := time.Now()
+		before := layer.Stats()
 		var err error
 		if layer.Stats().AbsentChunks > 0 {
 			// Restoring: HEAD names chunks this volume has not fetched yet.
@@ -251,7 +300,17 @@ func (p *DurableProvider) chunkSnapshotLoop(ctx context.Context, volumeID string
 		if ctx.Err() != nil {
 			return
 		}
+		after := layer.Stats()
+		if attempted != nil {
+			attempted(before, after, err)
+		}
 		slot.record(time.Now(), err)
+		if err != nil && after.StagedChunks > before.StagedChunks {
+			slot.mu.Lock()
+			slot.s.next = time.Now()
+			slot.s.stalled = 0 // progress breaks the backoff, not the reported attempt count
+			slot.mu.Unlock()
+		}
 		if err != nil {
 			next := time.Until(slot.due()).Round(time.Second)
 			if note, stuck := capturePendingNote(err); stuck {

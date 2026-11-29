@@ -161,7 +161,7 @@ func TestBCatalog_OperatorSnapshotDeleteDuringACleaning(t *testing.T) {
 	// Convergence: the next cleaning removes the chunk only s1 named.
 	f.hook = nil
 	res, _, err = cleanVia(ctx, c, v, cleanHolder)
-	if err != nil || res.Removed != 1 || present(t, s, cx) || !present(t, s, cy) {
+	if err != nil || res.Removed != 3 || res.Roots != 1 || res.Segments != 1 || present(t, s, cx) || !present(t, s, cy) {
 		t.Fatalf("the next pass: %+v %v, X %v, Y %v; want X removed, Y kept", res, err, present(t, s, cx), present(t, s, cy))
 	}
 	if err := headNamesMissing(ctx, c, v); err != nil {

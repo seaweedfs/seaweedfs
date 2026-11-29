@@ -753,6 +753,28 @@ Space comes back in two steps. Neither is immediate.
    # or, in weed shell:  volume.list   and   volume.vacuum -garbageThreshold 0.01
    ```
 
+### Cut retries and cleaning after a dirty start
+
+Automatic cuts and scheduled snapshots retry at the next scheduling opportunity
+when a failed attempt finished staging new chunks. An attempt with no new staging
+keeps the ordinary doubling backoff. The per-attempt deadline is unchanged; retry
+progress is in-process, and a restart recovers objects by their content names.
+
+When the layer starts dirty, its first cleaning pass waits for the first cut
+attempt that reached the store (periodic, scheduled or requested) to return, or for one
+maintenance interval from startup, whichever comes first. This also applies when
+periodic cuts are disabled; it does not enable them. Refused cuts do not end this
+wait because they did not reach the store. Clean starts are unchanged. After three consecutive failed background
+attempts without staging progress, the holder drops its reusable staging session
+and kicks cleaning. Capture refusals, restoring-snapshot skips and host-slot refusals do not count:
+no store attempt ran. Progress or a successful cut resets the count. K counts
+attempts, not elapsed time: the first two zero-progress waits are 1 and 2 seconds
+for automatic cuts, or 1 and 2 minutes for scheduled snapshots, plus the time spent
+in each attempt. Discard permits cleaning to remove unreferenced uploads; the next
+cut reuses only content-named chunks that cleaning left behind. A running cut,
+a newer completed cut or staging counter, and an unresolved commit prevent that
+discard. The kernel's session exclusion and conditional removal remain authoritative.
+
 ### SeaweedFS maintenance commands that destroy chunk volumes
 
 A walstore-chunk volume keeps its data in SeaweedFS as needles that **no file's chunk list names**: the volume's
@@ -824,6 +846,54 @@ A restore makes a new volume from a snapshot. The new volume reads every chunk i
 - **`ops chunk release` is a repair step, not part of this procedure.** `sw-block ops chunk release --master MASTER --source v1 --target v2 --chunk-filer FILER` removes a restore target from its source snapshot's dependents. It works only when the target no longer names the source's chunks (it was deleted), or when the target never got its first HEAD (an interrupted restore). In the second case it first tombstones the target's name, so that name can never be created. A live target is refused with `target_live`.
 
 
+
 ### Comparing master and holder revisions
 
 `ClusterEvidenceService.GetClusterStatus.product_revision` and the holder's local `GET /status?volume=<name>` field `Version` both report component-independent buildinfo provenance as `<revision> modified=<true/false/unknown>`. The modified flag is appended so clean and modified source trees do not compare equal. Compare these values to check for different source revisions; the holder field is read on its host through the existing loopback status endpoint. Neither value is carried in `HeartbeatReport`. An absent value or `unknown` revision/modified field means provenance is unavailable: even matching unknown values do not establish equal builds. Matching provenance does not prove byte-identical binaries, and two dirty trees can differ despite matching revision/modified fields; the daemon's `--version` reports these same fields with its component name. These fields are diagnostic and do not affect readiness, leases or admissions.
+
+### Resuming cleaning passes
+
+A holder's cleaning removes unreferenced roots first, then segments, then chunk
+objects. Current and every snapshot root remain reachable; a restore dependent
+prevents its source snapshot from being deleted, including by retention.
+The holder's maintenance loop probes HEAD every 30 seconds and asks for an early
+pass when a previously observed snapshot name disappears, including after a
+master-resolved snapshot delete. There is no notification channel or lease-loop
+work. A busy runtime or an open cut session/cleaning skips the probe without a
+HEAD read. When idle this adds one HEAD read per volume per 30 seconds (about
+7 reads/s for 200 volumes), plus a baseline read when maintenance starts. The
+200-volume and AG1b (thousands of volumes per host) qualification rows measure
+this added read rate per host against filer capacity; above 1% the probe design
+must be revisited. A failed or absent HEAD
+read never means the snapshot set is empty. Space returns over several bounded
+passes as the cleaning cursor advances; a probe does not bypass an active cut.
+Each object is marked conditionally on its planned tag and deleted conditionally
+on that mark. An object reused by a successor defeats those late writes.
+
+The bounded pass retains in-process segment and chunk shard/name progress. Each
+new session starts at the first root before resuming that progress: a snapshot
+may have been deleted since the previous session. It wraps to the beginning
+after the last shard. Restarting the process resets the cursor. Every new pass re-reads tags and
+HEAD; the cursor carries no authority. Tag reads run with bounded concurrency,
+and a shard's reachable set is resolved once against that session's initial
+root set. Snapshot deletes keep that conservative superset until the session
+ends; an unexpected newly named root stops the pass for a fresh plan. Planned/removed counts include metadata;
+root and segment removals are also counted separately.
+
+### Request a scheduled snapshot now
+
+With `--chunk-control-endpoint`, a volume whose daily/weekly schedule is enabled
+accepts a local request to make an attempt now:
+
+```sh
+curl --fail -H 'Content-Type: application/json' \
+  -d '{"volumeID":"v1"}' http://127.0.0.1:9181/chunk/schedule/now
+```
+
+The reply is `{"volumeID":"v1","state":"queued"}`; it confirms scheduling, not
+snapshot completion. Check scheduled-snapshot status for its result. This runs
+the existing scheduler's capture, admission, retry and retention steps. It does
+not enable an off schedule or change the subsequent daily/weekly slots. An off
+or stopped schedule returns `schedule_not_running`. The route shares the other
+chunk control routes' opt-in and loopback-only restrictions.
+
