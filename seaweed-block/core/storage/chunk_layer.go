@@ -190,6 +190,7 @@ type chunkLayerImpl struct {
 	testAfterBarrierSyncHook     func(h uint64)         // under the capture barrier, right after Sync fixed H
 	testBeforeBarrierLockHook    func()                 // right before the capture barrier's Lock request
 	testBeforeRecordMarksHook    func()                 // after a cut's compare, before it records its marks
+	testAfterCompareHook         func(idx uint64)       // after a captured chunk is compared (and marked if equal)
 	syncDirFn                    func(dir string) error // directory fsync after a rename; syncDir in production
 
 	// Absence: chunks whose local bytes are not authoritative (fresh host,
