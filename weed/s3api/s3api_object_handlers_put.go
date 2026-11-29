@@ -2967,6 +2967,11 @@ func objectETag(entry *filer_pb.Entry) string {
 	if entry.Attributes != nil && len(entry.Attributes.Md5) > 0 {
 		return fmt.Sprintf("\"%x\"", entry.Attributes.Md5)
 	}
+	// No stored MD5 and no chunks: the bytes are the inline content, possibly
+	// none (an empty file written through a mount), and the ETag is their MD5
+	if etag, ok := filer.ETagOfInlineContent(entry); ok {
+		return quoteETag(etag)
+	}
 	// Fallback: calculate ETag from chunks
 	if len(entry.Chunks) == 0 {
 		return `""`

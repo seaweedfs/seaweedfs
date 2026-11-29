@@ -306,3 +306,28 @@ func TestSetResponseHeadersIgnoresOverridesForAnonymous(t *testing.T) {
 		}
 	}
 }
+
+// A file written through a mount stores no MD5. When it also has no chunks
+// (it is empty, or small and kept inline) S3 answers with the MD5 of its
+// bytes, as AWS does for an empty object, not with an empty ETag.
+func TestObjectETagOfAnEntryWithoutChunks(t *testing.T) {
+	s3a := &S3ApiServer{}
+	tests := []struct {
+		name  string
+		entry *filer_pb.Entry
+		want  string
+	}{
+		{"empty file", &filer_pb.Entry{Attributes: &filer_pb.FuseAttributes{}}, `"d41d8cd98f00b204e9800998ecf8427e"`},
+		{"inline content", &filer_pb.Entry{Content: []byte("hello"), Attributes: &filer_pb.FuseAttributes{FileSize: 5}}, `"5d41402abc4b2a76b9719d911017c592"`},
+		{"a stored MD5 wins", &filer_pb.Entry{Attributes: &filer_pb.FuseAttributes{Md5: []byte{0xab, 0xcd}}}, `"abcd"`},
+		// a hole no chunk covers is not inline content: no hash to give
+		{"a hole only", &filer_pb.Entry{Attributes: &filer_pb.FuseAttributes{FileSize: 4096}}, `""`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := s3a.getObjectETag(tt.entry); got != tt.want {
+				t.Errorf("getObjectETag() = %s, want %s", got, tt.want)
+			}
+		})
+	}
+}
