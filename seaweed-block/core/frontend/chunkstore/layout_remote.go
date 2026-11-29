@@ -58,12 +58,16 @@ type LayoutRemote struct {
 	// abandoned is set by the engine when a cut ends without a commit
 	// (Abort): the next call drops the session and the pending name.
 	abandoned atomic.Bool
-	// checked is the (session, root) whose commit's object check passed
-	// (CheckCommit), in that open session: CASHead skips the lookups only for
-	// exactly that pair. A new session has a new id, so it never matches.
+	// checked is the commit whose object check passed (CheckCommit), in
+	// that open session: its session, root, manifests and plan. CASHead
+	// skips the lookups, and reuses the plan, only for a request of exactly
+	// that session and those manifests, on every attempt of that session. A
+	// new session has a new id, so it never matches.
 	checked struct {
-		session string
-		root    layout.RootName
+		session    string
+		root       layout.RootName
+		prev, next map[uint64]layout.Ref
+		plan       layout.CommitPlan
 	}
 	pending *pendingSnapshot
 	// snapErr is why the last commit could not name its snapshot (the cut
@@ -375,15 +379,16 @@ func (l *LayoutRemote) prepareCommitLocked(ctx context.Context, expected storage
 func (l *LayoutRemote) CheckCommit(ctx context.Context, expected storage.ChunkHeadVersion, next storage.ChunkHead) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	l.checked.session, l.checked.root = "", layout.RootName{}
+	l.clearCheckedLocked()
 	h, req, err := l.prepareCommitLocked(ctx, expected, next)
 	if err != nil {
 		return err
 	}
-	root, err := layout.CommitRoot(req.Next)
+	plan, err := layout.PlanCommit(l.vol.Name, req, true)
 	if err != nil {
 		return err
 	}
+	req.Plan = &plan
 	if err := layout.CheckCommitObjects(ctx, h, l.st, l.vol.Name, l.me, req); err != nil {
 		if errors.Is(err, layout.ErrNotPrepared) {
 			l.forceView = true // as CASHead: the re-read drops what the ended session staged
@@ -391,8 +396,39 @@ func (l *LayoutRemote) CheckCommit(ctx context.Context, expected storage.ChunkHe
 		}
 		return layoutRemoteErr(err)
 	}
-	l.checked.session, l.checked.root = req.Session, root
+	l.checked.session, l.checked.root = req.Session, plan.Root()
+	l.checked.prev, l.checked.next, l.checked.plan = req.Prev, req.Next, plan
 	return nil
+}
+
+// clearCheckedLocked forgets the checked commit.
+func (l *LayoutRemote) clearCheckedLocked() {
+	l.checked.session, l.checked.root = "", layout.RootName{}
+	l.checked.prev, l.checked.next, l.checked.plan = nil, nil, layout.CommitPlan{}
+}
+
+// checkedPlanLocked returns the checked commit's plan when req is exactly
+// that commit: the same open session and the same manifests (so the same
+// root and the same base).
+func (l *LayoutRemote) checkedPlanLocked(req layout.CommitRequest) (layout.CommitPlan, bool) {
+	c := &l.checked
+	if c.session == "" || c.session != req.Session || !sameRefs(c.prev, req.Prev) || !sameRefs(c.next, req.Next) {
+		return layout.CommitPlan{}, false
+	}
+	return c.plan, true
+}
+
+// sameRefs reports whether two manifests hold the same references.
+func sameRefs(a, b map[uint64]layout.Ref) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i, r := range a {
+		if o, ok := b[i]; !ok || o != r {
+			return false
+		}
+	}
+	return true
 }
 
 func (l *LayoutRemote) CASHead(ctx context.Context, expected storage.ChunkHeadVersion, next storage.ChunkHead) (uint64, error) {
@@ -402,10 +438,16 @@ func (l *LayoutRemote) CASHead(ctx context.Context, expected storage.ChunkHeadVe
 	if err != nil {
 		return 0, err
 	}
-	if root, rerr := layout.CommitRoot(req.Next); rerr == nil && l.checked.session != "" && l.checked.session == req.Session && l.checked.root == root {
+	// The plan of the checked commit is reused on every attempt of this
+	// session, so no attempt rebuilds the root or redoes the lookups inside
+	// the HEAD update's budget; any other request is planned with lookups.
+	plan, ok := l.checkedPlanLocked(req)
+	if ok {
 		req.ObjectsChecked = true
+	} else if plan, err = layout.PlanCommit(l.vol.Name, req, true); err != nil {
+		return 0, layoutRemoteErr(err)
 	}
-	l.checked.session, l.checked.root = "", layout.RootName{}
+	req.Plan = &plan
 	if l.pending != nil {
 		if err := layout.CheckSnapshot(l.pending.name, l.pending.meta); err != nil {
 			// A name or facts the commit would refuse: the cut commits
@@ -471,6 +513,7 @@ func (l *LayoutRemote) CASHead(ctx context.Context, expected storage.ChunkHeadVe
 	}
 	l.session, l.pending, l.lastCommit = "", nil, got
 	l.ownGen, l.visible, l.seen = got.Gen, got.Gen, imageOf(got)
+	l.clearCheckedLocked() // the session is closed: its check covers nothing more
 	return got.Gen, nil
 }
 
