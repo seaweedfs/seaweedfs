@@ -120,7 +120,8 @@ type restoreMaster struct {
 	bound     map[string]*control.WorkspaceBinding
 	placed    map[string]string // volume -> replica
 	published map[string]bool   // the authority line exists (the holder started)
-	failNext  string            // "create-lost", "create-half", "create-notready", "place-lost", "bind-refuse"
+	failNext  string            // "create-lost", "create-half", "create-notready", "place-lost", "bind-refuse", "publish-race[-other|-reread-fails]"
+	statusErr bool              // the next QueryVolumeStatus fails (Unavailable)
 }
 
 type restoreRec struct {
@@ -249,11 +250,12 @@ func (m *restoreMaster) PlaceWorkspace(_ context.Context, q *control.WorkspacePl
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.places++
-	if m.failNext == "publish-race" || m.failNext == "publish-race-other" { // the line is published just before this placement lands
+	if strings.HasPrefix(m.failNext, "publish-race") { // the line is published just before this placement lands
 		rep := q.ReplicaId
 		if m.failNext == "publish-race-other" {
 			rep = "r1"
 		}
+		m.statusErr = m.failNext == "publish-race-reread-fails"
 		m.failNext = ""
 		m.placed[q.VolumeId], m.published[q.VolumeId] = rep, true
 	}
@@ -288,6 +290,10 @@ func (m *restoreMaster) QueryWorkspace(_ context.Context, q *control.WorkspaceVo
 func (m *restoreMaster) QueryVolumeStatus(_ context.Context, q *control.StatusRequest) (*control.StatusResponse, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.statusErr {
+		m.statusErr = false
+		return nil, status.Error(codes.Unavailable, "master unavailable")
+	}
 	out := &control.StatusResponse{VolumeId: q.GetVolumeId()}
 	if m.published[q.GetVolumeId()] {
 		out.ReplicaId, out.Epoch, out.Assigned = m.placed[q.GetVolumeId()], 1, true
@@ -884,6 +890,17 @@ func TestVolumeRestorePublicationDuringThePlacement(t *testing.T) {
 	if code != 2 || !strings.Contains(errs, `authority line is replica "r1"`) || h2.called("enable") != 0 {
 		t.Fatalf("another replica's publication during the placement: %d %s", code, errs)
 	}
+	// The re-read after the refusal fails: the outcome is unknown (the line
+	// may be published), never "not placed"; the same command then converges.
+	h3, env3, m3, _ := restoreSetup(t)
+	m3.failNext = "publish-race-reread-fails"
+	code, _, errs = runRestore(env3, restoreArgs(h3)...)
+	if code != 1 || !strings.Contains(errs, "outcome is unknown") || strings.Contains(errs, "not placed") || !strings.Contains(errs, "to finish, run the same command") {
+		t.Fatalf("failed re-read: %d %s", code, errs)
+	}
+	if code, _, errs := runRestore(env3, restoreArgs(h3)...); code != 0 {
+		t.Fatalf("re-run after the failed re-read: %d %s", code, errs)
+	}
 }
 
 // --abort leaves another installation of the same name on this host alone:
@@ -902,6 +919,14 @@ func TestVolumeRestoreAbortRefusesAnotherLocalInstallation(t *testing.T) {
 		}, "active", "is another installation"},
 		{"another layout", func(master, _ string) string {
 			return "SWB_VOLUME_ID=vol-r\nSWB_MASTER_ADDR=" + master + "\nSWB_VOLUME_EXTRA_ARGS=\"--layout-id ffffffffffffffffffffffffffffffff\"\n"
+		}, "active", "is another installation"},
+		// The unit passes the extra arguments after its own flags: a second
+		// layout id, or a --master there, overrides the nominal settings.
+		{"layout id followed by another", func(master, id string) string {
+			return "SWB_VOLUME_ID=vol-r\nSWB_MASTER_ADDR=" + master + "\nSWB_VOLUME_EXTRA_ARGS=\"--layout-id " + id + " --layout-id ffffffffffffffffffffffffffffffff\"\n"
+		}, "active", "is another installation"},
+		{"master override in the extra arguments", func(master, id string) string {
+			return "SWB_VOLUME_ID=vol-r\nSWB_MASTER_ADDR=" + master + "\nSWB_VOLUME_EXTRA_ARGS=\"--layout-id " + id + " --master 10.9.9.9:9180\"\n"
 		}, "active", "is another installation"},
 		{"running unit, no settings", nil, "active", "has no settings, so it cannot be confirmed"},
 	} {

@@ -317,12 +317,19 @@ func volumeRestore(ctx context.Context, env verbEnv, o restoreOpts, args []strin
 				// The line may have been published between the read and the
 				// placement: this exact placement counts as done; anything
 				// else keeps the refusal.
-				if again, why2, qerr := restorePlaced(ctx, master, binding, v.ReplicaID); qerr == nil && again {
+				again, why2, qerr := restorePlaced(ctx, master, binding, v.ReplicaID)
+				switch {
+				case qerr != nil:
+					// The line may well be published: unknown, not "not placed".
+					return unknown("place", fmt.Errorf("the placement was refused (%v) and the re-read failed (%v): its outcome is unknown", err, qerr))
+				case again:
 					fmt.Fprintln(stdout, "  placed (published while placing)")
-					break
-				} else if qerr == nil && why2 != "" {
+				case why2 != "":
 					fmt.Fprintf(stderr, "sw-block volume restore: place: refused: %s; to undo it: %s\n", why2, abort)
 					return ops.VolumeStatusExitInvalid
+				}
+				if again {
+					break
 				}
 			}
 			switch status.Code(err) {
@@ -393,7 +400,12 @@ func volumeRestoreAbort(ctx context.Context, env verbEnv, o restoreOpts, stdout,
 	// stopped unit is an abort already past its settings step.
 	envPath := filepath.Join(env.EtcDir, t+".env")
 	if local, lerr := readEnvFile(envPath); lerr == nil {
-		if local["SWB_VOLUME_ID"] != t || local["SWB_MASTER_ADDR"] != master || !strings.Contains(" "+local["SWB_VOLUME_EXTRA_ARGS"]+" ", " --layout-id "+rec.GetLayoutId()+" ") {
+		// The unit passes SWB_VOLUME_EXTRA_ARGS after its own flags, so a
+		// flag there overrides the nominal settings: only the exact pair
+		// volume start writes (--layout-id <id>) is accepted; anything more
+		// (another layout id after it, a --master or --volume-id override)
+		// fails closed.
+		if local["SWB_VOLUME_ID"] != t || local["SWB_MASTER_ADDR"] != master || strings.Join(strings.Fields(local["SWB_VOLUME_EXTRA_ARGS"]), " ") != "--layout-id "+rec.GetLayoutId() {
 			fmt.Fprintf(stderr, "sw-block volume restore --abort: verify: refused: %s on this host is another installation (settings name volume %q, master %q, %q; the target is layout %s at %s); nothing was changed\n",
 				envPath, local["SWB_VOLUME_ID"], local["SWB_MASTER_ADDR"], local["SWB_VOLUME_EXTRA_ARGS"], rec.GetLayoutId(), master)
 			return ops.VolumeStatusExitInvalid

@@ -76,7 +76,10 @@ have no v1.0.0 bytes to pin.
 | File | Written by | Read by | Format |
 |---|---|---|---|
 | `/etc/sw-block/volumes/<volume>.env` | `sudo sw-block volume start <volume>` (mode 0640; replaced only with `--replace`, and only while the unit is stopped) | the `sw-blockvolume@<volume>` unit, as its environment (`EnvironmentFile=`), and `volume start` itself on its next run | `KEY=value` lines, sorted, values with spaces or quotes quoted |
+| `/etc/sw-block/volumes/<new>.env` | `sudo sw-block volume restore <volume> --snapshot S --as <new>` (through `volume start`'s step, the same file and mode); removed by `volume restore ... --abort`, only after it confirmed that the file names exactly that restore's target | as for `volume start` | as for `volume start`; `--abort` accepts only `SWB_VOLUME_EXTRA_ARGS="--layout-id <id>"`, the value `volume start` writes |
 | `<dir>/mini.json` | `sw-block mini --dir <dir>` (mode 0644) | `sw-block mini --reuse` | JSON: size, port shift, weed path, NQN, binary directory |
+
+`sw-block volume backup` writes no file on the host: its snapshot lives in the volume's HEAD, with the label `sw-block-backup` (the request) among the snapshot's labels. `volume restore`'s record is blockmaster's existing restore target record (above); v1.0.1 only reports its restore tuple in `GetVolume`, without writing anything new.
 
 The unit template `sw-blockvolume@.service` is shipped in `deploy/systemd/` and installed by you; it is not written
 by a command.
