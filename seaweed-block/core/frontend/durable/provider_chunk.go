@@ -10,6 +10,7 @@ import (
 	"math/rand/v2"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/seaweedfs/seaweed-block/core/frontend"
@@ -518,8 +519,9 @@ func (p *DurableProvider) newChunkLayer(ctx context.Context, volumeID string, h 
 	}); ok {
 		bound.waitUpload = pace.WaitUpload
 	}
-	bound.setAttach(ctx) // the attach's calls also end with the caller's ctx
-	defer bound.setAttach(nil)
+	report := p.attachProgress() // one attempt's: the layer's local work and the manifest read's segments
+	bound.setAttach(ctx, report) // the attach's calls also end with the caller's ctx
+	defer bound.setAttach(nil, nil)
 	keyer, ok := inner.(storage.ChunkKeyer)
 	if !ok {
 		return nil, errors.New("durable: layout remote lacks content keys")
@@ -537,7 +539,7 @@ func (p *DurableProvider) newChunkLayer(ctx context.Context, volumeID string, h 
 		CreatedThisStart:    h.fresh && h.createdThisStart,
 		ReadMissTimeout:     p.cfg.ChunkReadMissTimeout,
 		HydrationWorkers:    p.cfg.ChunkHydrationWorkers,
-		AttachProgress:      p.attachProgress(),
+		AttachProgress:      report,
 		HydrationQueueDepth: p.cfg.ChunkHydrationQueueDepth,
 		UploadConcurrency:   p.cfg.ChunkUploadConcurrency,
 		PayloadMemoryBudget: p.cfg.ChunkPayloadMemoryBudget,
@@ -589,11 +591,8 @@ func (p *DurableProvider) attachProgress() func(uint64) {
 	if report == nil {
 		return nil
 	}
-	var done uint64 // one attempt's; the layer reports from one goroutine
-	return func(n uint64) {
-		done += n
-		report(storage.RecoveryAttach, done)
-	}
+	var done atomic.Uint64 // one attempt's
+	return func(n uint64) { report(storage.RecoveryAttach, done.Add(n)) }
 }
 
 // closeBoundRemote ends every remote call when the provider closes, so a
@@ -604,14 +603,39 @@ type closeBoundRemote struct {
 	done       context.Context
 	waitUpload func(context.Context, int) error
 
-	mu     sync.Mutex
-	attach context.Context
+	mu         sync.Mutex
+	attach     context.Context
+	attachDone func(uint64) // the attempt's progress, for the manifest read's segments
 }
 
-func (r *closeBoundRemote) setAttach(ctx context.Context) {
+func (r *closeBoundRemote) setAttach(ctx context.Context, done func(uint64)) {
 	r.mu.Lock()
-	r.attach = ctx
+	r.attach, r.attachDone = ctx, done
 	r.mu.Unlock()
+}
+
+// bindManifest binds a whole-manifest read (GetHead): during an attach it
+// carries the per-fetch rule (each root or segment fetch bounded by
+// chunkAttachTimeout on its own, each completed segment reported) instead
+// of one bound around the read, whose fetch count grows with the volume.
+func (r *closeBoundRemote) bindManifest(ctx context.Context) (context.Context, func()) {
+	r.mu.Lock()
+	attach, done := r.attach, r.attachDone
+	r.mu.Unlock()
+	if attach == nil {
+		return r.bind(ctx)
+	}
+	c, cancel := context.WithCancel(storage.WithAttachFetch(ctx, storage.AttachFetch{Bound: chunkAttachTimeout, Done: done}))
+	stops := []func() bool{context.AfterFunc(r.done, cancel), context.AfterFunc(attach, cancel)}
+	if r.done.Err() != nil || attach.Err() != nil {
+		cancel()
+	}
+	return c, func() {
+		for _, stop := range stops {
+			stop()
+		}
+		cancel()
+	}
 }
 
 func (r *closeBoundRemote) bind(ctx context.Context) (context.Context, func()) {
@@ -675,13 +699,13 @@ func (r *closeBoundRemote) Get(ctx context.Context, key string) ([]byte, error) 
 }
 
 func (r *closeBoundRemote) GetHead(ctx context.Context) (storage.ChunkHead, error) {
-	c, end := r.bind(ctx)
+	c, end := r.bindManifest(ctx)
 	defer end()
 	return r.ChunkRemote.GetHead(c)
 }
 
 func (r *closeBoundRemote) GetHeadRoot(ctx context.Context) (storage.ChunkHead, error) {
-	c, end := r.bind(ctx)
+	c, end := r.bindManifest(ctx)
 	defer end()
 	if reader, ok := r.ChunkRemote.(storage.ChunkHeadRootReader); ok {
 		return reader.GetHeadRoot(c)

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 // attachCounter records AttachProgress reports.
@@ -50,11 +51,13 @@ func TestAttachReportsItsVolumeSizedLocalWork(t *testing.T) {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { _ = layer.Close() })
-		if c.total != 2*n {
-			t.Fatalf("reported %d entries, want %d (the HEAD copy and the absent marking)", c.total, 2*n)
+		// The HEAD copy, the absent marking and the presence save: every
+		// entry of each, as it completes.
+		if c.total != 3*n {
+			t.Fatalf("reported %d entries, want %d (the HEAD copy, the absent marking, the presence save)", c.total, 3*n)
 		}
-		if c.calls > n/256+2 {
-			t.Fatalf("%d reports for %d entries: not batched", c.calls, 2*n)
+		if c.calls > 3*n/256+10 {
+			t.Fatalf("%d reports for %d entries: not batched", c.calls, 3*n)
 		}
 	})
 	t.Run("existing presence", func(t *testing.T) {
@@ -89,11 +92,65 @@ func TestAttachReportsItsVolumeSizedLocalWork(t *testing.T) {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { _ = layer.Close() })
-		if c.total != 2*n { // the HEAD copy and n "absent" presence lines
+		if c.total != 2*n { // the HEAD copy and n "absent" presence lines (an unchanged presence is not saved again)
 			t.Fatalf("reported %d entries, want %d", c.total, 2*n)
 		}
-		if c.calls > n/256+2 {
+		if c.calls > 2*n/256+10 {
 			t.Fatalf("%d reports: not batched", c.calls)
 		}
 	})
+}
+
+// A host that created its store at this start also scans for chunks it
+// knows to be zero; that scan reports each candidate it finds.
+func TestAttachReportsTheCreatedThisStartScan(t *testing.T) {
+	s, err := CreateWALStoreWithOptions(filepath.Join(t.TempDir(), "volume"), 1024, 4096, WALStoreOptions{ChunkBlocks: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	s.DisableAutoFlushForRecoveryTest()
+	if _, err := s.Recover(); err != nil {
+		t.Fatal(err)
+	}
+	remote := newFakeChunkRemote()
+	remote.head = chunkHead{Gen: 1, Epoch: 1, Holder: "old", Chunks: map[uint64]chunkRef{}}
+	var c attachCounter
+	layer, err := attachChunkLayer(s, remote, chunkLayerConfig{ChunkBlocks: 1, Epoch: 2, Holder: "me", FreshFromHead: true, CreatedThisStart: true, AttachProgress: c.report})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = layer.Close() })
+	if c.total == 0 {
+		t.Fatal("the created-this-start scan reported nothing")
+	}
+}
+
+// The batcher reports the first completion, every 256 entries, and about
+// once a second while entries keep completing slowly: a slow loop of fewer
+// than 256 entries is never silent for the whole window, and nothing is
+// reported for work not completed.
+func TestAttachProgressFlushesSlowWorkAboutEverySecond(t *testing.T) {
+	now := time.Unix(1000, 0)
+	var reports []uint64
+	a := attachProgress{report: func(n uint64) { reports = append(reports, n) }, now: func() time.Time { return now }}
+	a.add(1) // the first completion
+	for i := 0; i < 10; i++ {
+		now = now.Add(300 * time.Millisecond)
+		a.add(1)
+	}
+	// 3 s of slow entries: the first, then about one report a second.
+	if len(reports) < 3 || len(reports) > 5 {
+		t.Fatalf("reports %v over 3 s of slow entries: want the first and about one a second", reports)
+	}
+	sum := uint64(0)
+	for _, r := range reports {
+		sum += r
+	}
+	a.flush()
+	if sum > 11 || sum+a.pending > 11 {
+		t.Fatalf("reported %d of 11 completed entries", sum)
+	}
+	b := attachProgress{report: func(uint64) { t.Fatal("reported with no completed work") }, now: func() time.Time { return now }}
+	b.flush()
 }

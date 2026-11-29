@@ -38,6 +38,7 @@ func (l *chunkLayerImpl) freshKnownZeroCandidates(head chunkHead) map[uint64]uin
 			continue
 		}
 		out[idx] = l.chunkVersion(idx)
+		l.attachProgress.add(1) // attach only (its one caller): a candidate found
 	}
 	if len(out) == 0 {
 		return nil

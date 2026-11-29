@@ -320,8 +320,18 @@ func (l *LayoutRemote) GetHead(ctx context.Context) (storage.ChunkHead, error) {
 	return out, nil
 }
 
-// manifest is the chunk map root names.
+// manifest is the chunk map root names. Within an attach (ctx carries
+// storage.AttachFetch) it is read fetch by fetch: the root and each segment
+// under their own bound, each completed segment reported as progress, and
+// no bound on the read as a whole (the segment count grows with the volume).
 func (l *LayoutRemote) manifest(ctx context.Context, rn layout.RootName) (map[uint64]layout.Ref, error) {
+	if af, ok := storage.AttachFetchFrom(ctx); ok {
+		m, err := boundedManifest(ctx, l.r, rn, af)
+		if err != nil {
+			return nil, layoutRemoteErr(err)
+		}
+		return m, nil
+	}
 	m := map[uint64]layout.Ref{}
 	err := l.r.EachRef(ctx, rn, layout.AllShards, func(idx uint64, ref layout.Ref) bool {
 		m[idx] = ref
@@ -329,6 +339,41 @@ func (l *LayoutRemote) manifest(ctx context.Context, rn layout.RootName) (map[ui
 	})
 	if err != nil {
 		return nil, layoutRemoteErr(err)
+	}
+	return m, nil
+}
+
+// boundedManifest reads root rn's chunk map one fetch at a time: the root,
+// then each segment, every fetch under af.Bound on its own, reporting each
+// completed segment's entries to af.Done. A fetch that cannot finish within
+// its bound fails the read (never a partial map).
+func boundedManifest(ctx context.Context, r *layout.Reader, rn layout.RootName, af storage.AttachFetch) (map[uint64]layout.Ref, error) {
+	fetchCtx := func() (context.Context, context.CancelFunc) {
+		if af.Bound > 0 {
+			return context.WithTimeout(ctx, af.Bound)
+		}
+		return context.WithCancel(ctx)
+	}
+	c, cancel := fetchCtx()
+	img, err := r.Open(c, rn)
+	cancel()
+	if err != nil {
+		return nil, err
+	}
+	m := map[uint64]layout.Ref{}
+	for _, sh := range img.Shards() {
+		c, cancel := fetchCtx()
+		seg, _, err := img.Segment(c, sh)
+		cancel()
+		if err != nil {
+			return nil, err
+		}
+		for idx, ref := range seg.Chunks {
+			m[idx] = ref
+		}
+		if af.Done != nil {
+			af.Done(uint64(len(seg.Chunks)))
+		}
 	}
 	return m, nil
 }
