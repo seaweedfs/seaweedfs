@@ -199,7 +199,7 @@ func purge(ctx context.Context, client *pluginworker.AdminFilerClient, minRetent
 		if err != nil {
 			return err
 		}
-		cursorNs, err := oldestLiveCursorNs(ctx, c, runNow)
+		cursorNs, err := oldestLiveCursorNs(ctx, c, runNow, r.lifecycleTTL)
 		if err != nil {
 			return err
 		}

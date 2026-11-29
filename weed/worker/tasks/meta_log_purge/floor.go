@@ -54,8 +54,9 @@ func RegisterRetentionFloor(name string, floor RetentionFloor) {
 }
 
 type retention struct {
-	duration time.Duration
-	reason   string
+	duration     time.Duration
+	reason       string
+	lifecycleTTL time.Duration
 }
 
 func (r *retention) atLeast(d time.Duration, reason string) {
@@ -75,6 +76,7 @@ func storeRetention(ctx context.Context, client filer_pb.SeaweedFilerClient, fc 
 		return r, err
 	}
 	if lifecycleTTL > 0 {
+		r.lifecycleTTL = lifecycleTTL
 		r.atLeast(lifecycleTTL+day, "S3 lifecycle rules")
 	}
 	retentionFloorsLock.Lock()
@@ -129,16 +131,20 @@ func maxLifecycleTTL(ctx context.Context, client filer_pb.SeaweedFilerClient) (t
 }
 
 type savedCursor struct {
-	TsNs  int64 `json:"ts_ns"`
-	Rules map[string]struct {
+	TsNs      int64             `json:"ts_ns"`
+	StartedNs int64             `json:"started_ns"`
+	Done      []string          `json:"done"`
+	Resume    map[string]string `json:"resume"`
+	Rules     map[string]struct {
 		TsNs   int64 `json:"ts_ns"`
 		ReadNs int64 `json:"read_ns"`
 	} `json:"rules"`
 }
 
 // oldestLiveCursorNs is the oldest position a running replay job still has
-// to read from, or 0 when there is none.
-func oldestLiveCursorNs(ctx context.Context, client filer_pb.SeaweedFilerClient, runNow time.Time) (int64, error) {
+// to read from, or 0 when there is none. An unfinished lifecycle walk replays
+// from its start minus lifecycleTTL once it completes.
+func oldestLiveCursorNs(ctx context.Context, client filer_pb.SeaweedFilerClient, runNow time.Time, lifecycleTTL time.Duration) (int64, error) {
 	var oldest int64
 	note := func(tsNs int64) {
 		if tsNs > 0 && (oldest == 0 || tsNs < oldest) {
@@ -173,6 +179,9 @@ func oldestLiveCursorNs(ctx context.Context, client filer_pb.SeaweedFilerClient,
 				return 0, fmt.Errorf("decode %s/%s: %w", dir, name, err)
 			}
 			note(c.TsNs)
+			if c.StartedNs > 0 && (len(c.Done) > 0 || len(c.Resume) > 0) {
+				note(c.StartedNs - int64(lifecycleTTL))
+			}
 			for _, rule := range c.Rules {
 				note(max(rule.TsNs, rule.ReadNs))
 			}

@@ -101,9 +101,24 @@ func TestOldestLiveCursorIgnoresStaleFiles(t *testing.T) {
 	f.put(cursorDirs[1], "shard-03.json", runNow.Add(-2*day), `{"version":1,"shard_id":3,"ts_ns":`+itoa(older)+`}`)
 	f.put(cursorDirs[1], "full-pass.json", runNow.Add(-day), `{"version":1,"started_at_ns":1}`)
 	f.withClient(t, func(client filer_pb.SeaweedFilerClient) {
-		got, err := oldestLiveCursorNs(context.Background(), client, runNow)
+		got, err := oldestLiveCursorNs(context.Background(), client, runNow, 0)
 		if err != nil || got != older {
 			t.Fatalf("oldestLiveCursorNs = %d, %v, want %d", got, err, older)
+		}
+	})
+}
+
+func TestOldestLiveCursorHoldsUnfinishedWalk(t *testing.T) {
+	runNow := time.Date(2026, 3, 20, 0, 0, 0, 0, time.UTC)
+	started := runNow.Add(-3 * day)
+	f := newFakeFiler(t)
+	f.put(cursorDirs[1], "shard-03.json", runNow.Add(-time.Hour), `{"version":1,"shard_id":3,"ts_ns":`+itoa(runNow.Add(-time.Hour).UnixNano())+`}`)
+	f.put(cursorDirs[1], "walk-00-15.json", runNow.Add(-time.Hour), `{"version":1,"shards":[0,15],"done":["b1"],"started_ns":`+itoa(started.UnixNano())+`}`)
+	f.put(cursorDirs[1], "walk-16-31.json", runNow.Add(-time.Hour), `{"version":1,"shards":[16,31],"started_ns":`+itoa(runNow.Add(-90*day).UnixNano())+`}`)
+	f.withClient(t, func(client filer_pb.SeaweedFilerClient) {
+		got, err := oldestLiveCursorNs(context.Background(), client, runNow, 30*day)
+		if want := started.Add(-30 * day).UnixNano(); err != nil || got != want {
+			t.Fatalf("oldestLiveCursorNs = %v, %v, want %v", time.Unix(0, got).UTC(), err, time.Unix(0, want).UTC())
 		}
 	})
 }
