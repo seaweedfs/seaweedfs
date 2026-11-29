@@ -566,10 +566,10 @@ func (wfs *WFS) createContentEntry(ctx context.Context, fh *FileHandle, request 
 		// retried request may have stored it already.
 		unfoldedLocal := fold.unfold(local)
 		own := mark.unfoldOwn(fold.unfold(stored), unfoldedLocal)
-		next, ok := mergeContentEntry(own, base, unfoldedLocal, fold.unfold(sent), mark.truncatedTo, mark.rewrote)
+		next, ok := wfs.mergeOwnContent(own, base, unfoldedLocal, fold.unfold(sent), mark)
 		if !ok && sameContentFile(stored, base) {
 			if expanded := wfs.expandStoredManifests(ctx, util.FullPath(request.Directory).Child(request.Entry.Name), own, base, unfoldedLocal); expanded != nil {
-				next, ok = mergeContentEntry(mark.unfoldOwn(expanded, unfoldedLocal), base, unfoldedLocal, fold.unfold(sent), mark.truncatedTo, mark.rewrote)
+				next, ok = wfs.mergeOwnContent(mark.unfoldOwn(expanded, unfoldedLocal), base, unfoldedLocal, fold.unfold(sent), mark)
 			}
 		}
 		if !ok || buffered && !mergeKeepsBuffered(next, unfoldedLocal) {
@@ -638,6 +638,43 @@ func (wfs *WFS) expandStoredManifests(ctx context.Context, path util.FullPath, s
 	expanded := proto.Clone(stored).(*filer_pb.Entry)
 	expanded.Chunks = chunks
 	return expanded
+}
+
+// mergeOwnContent merges as mergeContentEntry does. Without
+// ConcurrentWriteMerge a stored chunk change that is neither base's nor the
+// handle's is not merged: only attributes, and the handle's own commits, are.
+func (wfs *WFS) mergeOwnContent(stored, base, local, sent *filer_pb.Entry, mark baseMark) (*filer_pb.Entry, bool) {
+	if !wfs.option.ConcurrentWriteMerge && peerChangedChunks(stored, base, local) {
+		return nil, false
+	}
+	return mergeContentEntry(stored, base, local, sent, mark.truncatedTo, mark.rewrote)
+}
+
+// peerChangedChunks reports a chunk change in stored that is neither base's
+// nor local's: a chunk added beside them, or a base chunk local still holds
+// but stored dropped.
+func peerChangedChunks(stored, base, local *filer_pb.Entry) bool {
+	held := make(map[string]bool, len(base.GetChunks())+len(local.GetChunks()))
+	for _, c := range local.GetChunks() {
+		held[contentChunkKey(c)] = true
+	}
+	inStored := make(map[string]bool, len(stored.GetChunks()))
+	for _, c := range stored.GetChunks() {
+		inStored[contentChunkKey(c)] = true
+	}
+	for _, c := range base.GetChunks() {
+		key := contentChunkKey(c)
+		if held[key] && !inStored[key] {
+			return true
+		}
+		held[key] = true
+	}
+	for _, c := range stored.GetChunks() {
+		if !held[contentChunkKey(c)] {
+			return true
+		}
+	}
+	return false
 }
 
 // maxContentFlushMerges bounds how often one flush rebases onto a moving entry.

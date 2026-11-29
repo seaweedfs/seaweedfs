@@ -2087,8 +2087,17 @@ func TestAckFromAnotherFilerIsNotDroppedBehindForeignFence(t *testing.T) {
 
 // A peer's append reaching a dirty handle is merged under the handle's own
 // writes: the uploaded chunk and the unflushed pages both survive.
-func TestPeerAppendMergesIntoDirtyHandle(t *testing.T) {
+func TestPeerAppendMergesIntoDirtyHandle(t *testing.T) { assertPeerAppendIntoDirtyHandle(t, true) }
+
+// Without ConcurrentWriteMerge the handle keeps its writes and base, so its
+// flush fails instead of merging.
+func TestPeerAppendLeavesDirtyHandleByDefault(t *testing.T) {
+	assertPeerAppendIntoDirtyHandle(t, false)
+}
+
+func assertPeerAppendIntoDirtyHandle(t *testing.T, merge bool) {
 	wfs := newInvalidateTestWFS(t)
+	wfs.option.ConcurrentWriteMerge = merge
 
 	inode := wfs.inodeToPath.Lookup(util.FullPath("/dir/file"), time.Now().Unix(), false, false, 0, false)
 	fh, _, _, _ := wfs.fhMap.AcquireFileHandle(wfs, inode, flushConditionEntry(1), 0, 0)
@@ -2117,6 +2126,15 @@ func TestPeerAppendMergesIntoDirtyHandle(t *testing.T) {
 		t.Fatal("dirty pages destroyed by a peer append")
 	}
 	entry := fh.GetEntry().GetEntry()
+	if !merge {
+		if got := len(entry.Chunks); got != 2 {
+			t.Fatalf("handle has %d chunks; want only its own", got)
+		}
+		if base := fh.baseEntry.Load(); len(base.GetChunks()) != 1 {
+			t.Fatalf("base %v, want the handle's own base", base)
+		}
+		return
+	}
 	if got := len(entry.Chunks); got != 3 || entry.Attributes.FileSize != 4 {
 		t.Fatalf("handle has %d chunks, size %d; want the peer's and its own", got, entry.Attributes.FileSize)
 	}

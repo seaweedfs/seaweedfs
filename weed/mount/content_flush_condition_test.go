@@ -88,6 +88,7 @@ func TestContentFlushPreservesPeerChunks(t *testing.T) {
 	for _, name := range []string{"single-writer", "peer-append", "replaced", "deleted", "deferred-create", "deferred-create-race"} {
 		t.Run(name, func(t *testing.T) {
 			wfs := newInvalidateTestWFS(t)
+			wfs.option.ConcurrentWriteMerge = true
 			observed := flushConditionEntry(1)
 			live := flushConditionEntry(1, 3)
 			live.Chunks[1].Offset = 2
@@ -252,6 +253,7 @@ func chunkFileKeys(e *filer_pb.Entry) (keys []uint64) {
 // overwrite a peer's append either.
 func TestPeriodicMetadataFlushPreservesPeerChunks(t *testing.T) {
 	wfs := newInvalidateTestWFS(t)
+	wfs.option.ConcurrentWriteMerge = true
 	current := flushConditionEntry(1, 2)
 	fake := &contentFlushConditionFiler{entry: proto.Clone(current).(*filer_pb.Entry)}
 	startFakeFiler(t, wfs, fake)
@@ -285,6 +287,7 @@ func TestPeriodicMetadataFlushPreservesPeerChunks(t *testing.T) {
 // the peer's chunk is not dropped by the next publication from this handle.
 func TestContentFlushMergeThenRepeat(t *testing.T) {
 	wfs := newInvalidateTestWFS(t)
+	wfs.option.ConcurrentWriteMerge = true
 	fake := &contentFlushConditionFiler{entry: flushConditionEntry(1, 2)}
 	startFakeFiler(t, wfs, fake)
 	observed := flushConditionEntry(1)

@@ -198,6 +198,7 @@ func (s *foldMergeFiler) AssignVolume(ctx context.Context, req *filer_pb.AssignV
 func TestFlushMergeAfterFoldLeavesThePeersRewrite(t *testing.T) {
 	const n = filer.SmallChunkManifestBatch + 44
 	wfs := newInvalidateTestWFS(t)
+	wfs.option.ConcurrentWriteMerge = true
 	wfs.option.ConcurrentWriters = 4
 	wfs.option.uniqueCacheDirForWrite = t.TempDir()
 	wfs.concurrentWriters = util.NewLimitedConcurrentExecutor(4)
