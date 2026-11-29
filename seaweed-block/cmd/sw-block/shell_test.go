@@ -2,7 +2,9 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -10,6 +12,11 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
+
+	"github.com/seaweedfs/seaweed-block/core/rpc/control"
+	"google.golang.org/grpc"
+	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 func TestShellClusterStatusReadsTheMasterWithoutKubernetes(t *testing.T) {
@@ -26,6 +33,36 @@ func TestShellClusterStatusReadsTheMasterWithoutKubernetes(t *testing.T) {
 	}
 	if body["schema_version"] == nil || body["volumes"] == nil {
 		t.Fatalf("not cluster evidence: %s", &out)
+	}
+}
+
+type futureInspectionMaster struct{ cmdFakeClusterEvidenceServer }
+
+func (futureInspectionMaster) GetClusterStatus(ctx context.Context, q *control.GetClusterStatusRequest) (*control.ClusterStatusResponse, error) {
+	r, err := (cmdFakeClusterEvidenceServer{}).GetClusterStatus(ctx, q)
+	r.CapturedAt = timestamppb.New(time.Date(3000, 1, 1, 0, 0, 0, 0, time.UTC))
+	return r, err
+}
+func TestShellClockCannotCallAnOverflowingDifferenceOK(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := grpc.NewServer()
+	control.RegisterClusterEvidenceServiceServer(srv, futureInspectionMaster{})
+	go func() { _ = srv.Serve(ln) }()
+	defer srv.Stop()
+	defer ln.Close()
+	var out, errout bytes.Buffer
+	run([]string{"shell", "-master", ln.Addr().String(), "-server-id", "m02", "-c", "cluster.check -o json"}, &out, &errout)
+	var rows []inspectionResult
+	if err := json.Unmarshal(out.Bytes(), &rows); err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range rows {
+		if r.ID == "clock.skew" && r.Status != "FAIL" {
+			t.Fatalf("impossible clock accepted: %+v", r)
+		}
 	}
 }
 

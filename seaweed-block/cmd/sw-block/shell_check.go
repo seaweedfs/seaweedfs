@@ -133,6 +133,7 @@ func (s inspectionShell) check(volume, format string, stdout, stderr io.Writer) 
 			f = checkElsewhere("master did not answer; prerequisite unavailable")
 		}
 		r := inspectionResult{ID: c.ID, Title: c.Title, Reach: c.Reach, Status: f.Status, Finding: f.Finding}
+		r.Finding = strings.Join(strings.Fields(r.Finding), " ")
 		if f.Status == "FAIL" {
 			code = 1
 			r.Cure = c.Cure
@@ -405,9 +406,12 @@ func (o *inspectionObservation) clock() checkFinding {
 		if diff < 0 {
 			diff = -diff
 		}
-		bound := diff + rtt/2
-		finding := fmt.Sprintf("local clock difference plus RTT uncertainty %s; configured max skew %s", bound, o.shell.maxClockSkew)
-		if bound >= o.shell.maxClockSkew/2 {
+		if diff < 0 {
+			return checkFail("clock difference exceeds the duration range")
+		}
+		finding := fmt.Sprintf("local clock difference %s plus RTT uncertainty %s; configured max skew %s", diff, rtt/2, o.shell.maxClockSkew)
+		limit := o.shell.maxClockSkew / 2
+		if diff >= limit || rtt/2 >= limit-diff {
 			return checkFail(finding)
 		}
 		return checkOK(finding)
