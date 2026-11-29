@@ -22,9 +22,11 @@ concurrency:
 jobs:
   paths:
     name: post-merge-review paths
-    # Self-hosted, like spec trace: it reads git objects only, and the
-    # organization's GitHub-hosted queue held it back. No PR code is run.
-    runs-on: tp04-seaweed-block
+    # Like spec trace: a PR from a branch of this repository runs on the
+    # team's self-hosted runners, a PR from a fork on a GitHub-hosted one
+    # (pull_request_target starts for any PR without approval). No PR code
+    # is run.
+    runs-on: ${{ github.event.pull_request.head.repo.full_name == github.repository && 'tp04-seaweed-block' || 'ubuntu-latest' }}
     timeout-minutes: 5
     steps:
       - name: Not labelled
@@ -48,6 +50,6 @@ jobs:
         run: |
           set -euo pipefail
           bash .github/scripts/post-merge-review-check-test.sh
-          git fetch --no-tags origin "+refs/pull/${PR}/head:refs/remotes/pr/head"
+          git -c fetch.fsckObjects=true fetch --no-tags origin "+refs/pull/${PR}/head:refs/remotes/pr/head"
           bash .github/scripts/post-merge-review-changed.sh "$BASE" "$HEAD" >changed.bin
           bash .github/scripts/post-merge-review-check.sh .github/post-merge-review-allow.txt <changed.bin

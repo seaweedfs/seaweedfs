@@ -22,12 +22,13 @@ concurrency:
 jobs:
   trace:
     name: spec trace
-    # The team's self-hosted runners: this job only reads the description and
-    # git objects, and the GitHub-hosted queue is shared with the whole
-    # organization, where it waited behind other repositories' jobs. Pull
-    # request suites run GitHub-hosted, so here it no longer queues behind
-    # them. No PR code is checked out or run.
-    runs-on: tp04-seaweed-block
+    # A PR from a branch of this repository runs on the team's self-hosted
+    # runners: the GitHub-hosted queue is shared with the whole organization,
+    # where this five-minute check waited behind other repositories' jobs.
+    # pull_request_target starts for any PR without approval, so a PR from a
+    # fork keeps a throw-away GitHub-hosted machine. No PR code is checked
+    # out or run on either.
+    runs-on: ${{ github.event.pull_request.head.repo.full_name == github.repository && 'tp04-seaweed-block' || 'ubuntu-latest' }}
     timeout-minutes: 5
     steps:
       - name: Checkout base
@@ -38,6 +39,14 @@ jobs:
           ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
+
+      # spec-trace-check.sh builds the trusted sametokens.go; a self-hosted
+      # runner has no Go on its PATH unless the job sets it up.
+      - name: Set up Go
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version-file: go.mod
+          cache: false
 
       - name: Check spec trace
         env:
@@ -50,19 +59,16 @@ jobs:
           set -euo pipefail
           bash .github/scripts/spec-trace-check-test.sh
           python3 -B .github/scripts/model-trace-check-test.py
-          git fetch --no-tags origin "+refs/pull/${PR}/head:refs/remotes/pr/head"
+          bash .github/scripts/changed-go-blobs-test.sh
+          # fsckObjects: a PR's objects are checked as they arrive, so a tree
+          # with a '..' or '.git' entry is refused here.
+          git -c fetch.fsckObjects=true fetch --no-tags origin "+refs/pull/${PR}/head:refs/remotes/pr/head"
           printf '%s' "$BODY" >body.txt
           bash .github/scripts/post-merge-review-changed.sh "$BASE" "$HEAD" >changed.bin
           # Old and new blobs of each changed non-test Go file, for kind DOCS
-          # (objects only; nothing from the PR is built or run).
+          # (objects only; a path that would leave blobs/ is refused).
           mb=$(git merge-base "$BASE" "$HEAD")
-          git diff --name-only --no-renames -z "$mb" "$HEAD" -- "*.go" ":(exclude)*_test.go" |
-            while IFS= read -r -d "" p; do
-              mkdir -p "blobs/old/$(dirname "$p")" "blobs/new/$(dirname "$p")"
-              git show "$mb:$p" >"blobs/old/$p" 2>/dev/null || rm -f "blobs/old/$p"
-              git show "$HEAD:$p" >"blobs/new/$p" 2>/dev/null || rm -f "blobs/new/$p"
-            done
-          mkdir -p blobs
+          bash .github/scripts/changed-go-blobs.sh "$mb" "$HEAD" blobs
           # Mapping and validator come from the trusted base checkout above.
           bash .github/scripts/spec-trace-check.sh body.txt blobs .github/model-code-trace.tsv <changed.bin
           # Internal names stay out of this public repository: added lines,
