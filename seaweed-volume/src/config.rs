@@ -175,7 +175,7 @@ pub struct Cli {
 
     /// Maximum numbers of volumes, count[,count]...
     /// If set to zero, the limit will be auto configured as free disk space divided by volume size.
-    #[arg(long = "max", default_value = "8")]
+    #[arg(long = "max", default_value = "10")]
     pub max: String,
 
     /// Comma separated IP addresses having write permission. No limit if empty.
