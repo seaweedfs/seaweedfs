@@ -46,7 +46,7 @@ func filerGrpcMetricsStream(srv any, ss grpc.ServerStream, info *grpc.StreamServ
 	err := handler(srv, ss)
 	method := filerGrpcMethodLabel(info.FullMethod)
 	stats.FilerGrpcRequestCounter.WithLabelValues(method, filerGrpcCodeLabel(err)).Inc()
-	if !info.IsClientStream && !strings.HasPrefix(method, "Subscribe") {
+	if !info.IsClientStream && !strings.HasPrefix(method, "Subscribe") && method != "grpc.health.v1.Health/Watch" {
 		stats.FilerGrpcRequestHistogram.WithLabelValues(method).Observe(time.Since(start).Seconds())
 	}
 	return err

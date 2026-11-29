@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/prometheus/client_golang/prometheus/testutil"
@@ -79,11 +80,15 @@ func TestFilerGrpcMetricsCountUnaryCallsByMethodAndCode(t *testing.T) {
 	}
 }
 
-// A stream is counted when it ends. A listing is timed; a subscription, which
-// the client holds open, and a client stream are not.
+// A stream is counted when it ends. A listing is timed; a subscription or a
+// health watch, which the client holds open, and a client stream are not.
 func TestFilerGrpcMetricsCountStreamsAndTimeTheFiniteOnes(t *testing.T) {
 	run := func(method string, clientStream bool, err error) {
-		info := &grpc.StreamServerInfo{FullMethod: "/filer_pb.SeaweedFiler/" + method, IsServerStream: true, IsClientStream: clientStream}
+		fullMethod := "/filer_pb.SeaweedFiler/" + method
+		if strings.Contains(method, "/") {
+			fullMethod = "/" + method
+		}
+		info := &grpc.StreamServerInfo{FullMethod: fullMethod, IsServerStream: true, IsClientStream: clientStream}
 		if got := filerGrpcMetricsStream(nil, nil, info, func(srv any, stream grpc.ServerStream) error { return err }); got != err {
 			t.Fatalf("%s: the handler's error did not come through: %v", method, got)
 		}
@@ -98,6 +103,7 @@ func TestFilerGrpcMetricsCountStreamsAndTimeTheFiniteOnes(t *testing.T) {
 		{"MetricsTestList", false, nil, "OK", 1},
 		{"SubscribeMetricsTest", false, status.Error(codes.Canceled, "client left"), "Canceled", 0},
 		{"MetricsTestBidi", true, nil, "OK", 0},
+		{"grpc.health.v1.Health/Watch", false, status.Error(codes.Canceled, "client left"), "Canceled", 0},
 	}
 	for _, tt := range tests {
 		counted0, timed0 := grpcRequests(tt.method, tt.code), grpcTimed(t, tt.method)
