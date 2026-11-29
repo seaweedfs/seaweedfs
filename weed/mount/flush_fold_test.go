@@ -9,6 +9,8 @@ import (
 
 	"github.com/seaweedfs/go-fuse/v2/fuse"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
@@ -237,6 +239,60 @@ func TestFlushMergeAfterFoldLeavesThePeersRewrite(t *testing.T) {
 	require.Len(t, keys, 2, "the peer's rewrite and the handle's append: %v", keys)
 	require.Equal(t, 1, keys[contentChunkKey(rewrite)])
 	require.Equal(t, 1, keys[contentChunkKey(appended)])
+}
+
+// lostAnswerFiler stores the first create and then fails it like a dropped
+// connection, so the client retries the same request.
+type lostAnswerFiler struct {
+	foldMergeFiler
+	lost atomic.Bool
+}
+
+func (s *lostAnswerFiler) CreateEntry(ctx context.Context, r *filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error) {
+	resp, err := s.foldMergeFiler.CreateEntry(ctx, r)
+	if err == nil && resp.GetError() == "" && s.lost.CompareAndSwap(false, true) {
+		return nil, status.Error(codes.Unavailable, "connection lost after commit")
+	}
+	return resp, err
+}
+
+// A flush that truncated and folded its writes commits, loses the answer, and
+// retries the same request: the retry is refused over the manifest it stored
+// itself, which the merge must take for the flush's own chunks.
+func TestFlushRetryAfterLostAnswerTakesItsOwnFold(t *testing.T) {
+	const n = filer.SmallChunkManifestBatch + 4
+	wfs := newInvalidateTestWFS(t)
+	wfs.option.ConcurrentWriters = 4
+	wfs.option.uniqueCacheDirForWrite = t.TempDir()
+	wfs.concurrentWriters = util.NewLimitedConcurrentExecutor(4)
+	fake := &lostAnswerFiler{foldMergeFiler: foldMergeFiler{volume: newVolumeStub(t)}}
+	startFakeFiler(t, wfs, fake)
+	wfs.option.VolumeServerAccess = "direct"
+	wfs.filerClient = wdclient.NewFilerClient(wfs.option.FilerAddresses, wfs.option.GrpcDialOption, "")
+
+	base := flushConditionEntry(1, 2)
+	fake.entry = proto.Clone(base).(*filer_pb.Entry)
+	live := proto.Clone(base).(*filer_pb.Entry)
+	live.Chunks = nil
+	for i := 0; i < n; i++ {
+		live.Chunks = append(live.Chunks, &filer_pb.FileChunk{Fid: &filer_pb.FileId{VolumeId: 3, FileKey: uint64(i + 1), Cookie: 1}, Offset: int64(i) * 300, Size: 300, ModifiedTsNs: int64(100 + i)})
+	}
+	live.Attributes.FileSize = n * 300
+	observed := proto.Clone(base).(*filer_pb.Entry)
+	wfs.mapPbIdFromFilerToLocal(observed)
+	wfs.mapPbIdFromFilerToLocal(live)
+	fh := newFileHandle(wfs, 1, 42, live)
+	t.Cleanup(func() { fh.dirtyPages.Destroy() })
+	fh.baseEntry.Store(observed)
+	fh.noteTruncate(0)
+	fh.RememberPath(util.FullPath("/dir/file"))
+	fh.dirtyMetadata = true
+
+	require.Equal(t, fuse.OK, wfs.doFlush(context.Background(), fh, 1000, 20, false, 0))
+	require.True(t, fake.lost.Load(), "the first commit's answer was dropped")
+	fake.mu.Lock()
+	defer fake.mu.Unlock()
+	require.Equal(t, referenceCounts(live.Chunks), referenceCounts(fake.entry.Chunks))
 }
 
 // refoldingFiler folds the small chunks of a create before it stores and
