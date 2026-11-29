@@ -301,8 +301,29 @@ func TestStoredEntryETag(t *testing.T) {
 	if got := storedEntryETag(remoteStale); got != "ab" {
 		t.Errorf("stale remote size falls to md5: got %q", got)
 	}
-	if got := storedEntryETag(&filer.Entry{}); got != "" {
+	if got := storedEntryETag(&filer.Entry{}); got != "d41d8cd98f00b204e9800998ecf8427e" {
 		t.Errorf("empty entry: got %q", got)
+	}
+	inline := &filer.Entry{Attr: filer.Attr{FileSize: 5}, Content: []byte("hello")}
+	if got := storedEntryETag(inline); got != "5d41402abc4b2a76b9719d911017c592" {
+		t.Errorf("inline content: got %q", got)
+	}
+	if got := storedEntryETag(&filer.Entry{Attr: filer.Attr{FileSize: 4096}}); got != "" {
+		t.Errorf("hole only: got %q", got)
+	}
+}
+
+// A mount writes an empty file with no MD5 and no chunks; If-Match with the
+// ETag the gateway answers for it (the MD5 of nothing) must hold.
+func TestETagMatchOnEntryWithoutChunks(t *testing.T) {
+	empty := &filer.Entry{FullPath: "/buckets/b/empty"}
+	match := one(&filer_pb.WriteCondition_Clause{Kind: filer_pb.WriteCondition_IF_ETAG_MATCH, Etags: []string{`"d41d8cd98f00b204e9800998ecf8427e"`}})
+	if !writeConditionSatisfied(match, empty) {
+		t.Error("If-Match with the MD5 of nothing must hold for an empty file")
+	}
+	noneMatch := one(&filer_pb.WriteCondition_Clause{Kind: filer_pb.WriteCondition_IF_ETAG_NOT_MATCH, Etags: []string{`"d41d8cd98f00b204e9800998ecf8427e"`}})
+	if writeConditionSatisfied(noneMatch, empty) {
+		t.Error("If-None-Match with the MD5 of nothing must fail for an empty file")
 	}
 }
 
