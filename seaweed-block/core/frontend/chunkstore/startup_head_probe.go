@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"path"
 	"time"
 
@@ -15,7 +16,7 @@ import (
 // conditional HEAD update contract. The probe touches only its fresh directory.
 var ErrConditionalHead = errors.New("chunkstore: conditional HEAD startup probe failed")
 
-func (c *BCatalog) checkConditionalHead(ctx context.Context) (result error) {
+func (c *BCatalog) checkConditionalHead(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	id, err := layout.NewVolumeID()
@@ -37,11 +38,11 @@ func (c *BCatalog) checkConditionalHead(ctx context.Context) (result error) {
 		cleanup, done := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer done()
 		if err := c.f.DeleteEntry(cleanup, root, layout.HeadName, nil); err != nil {
-			result = errors.Join(result, fmt.Errorf("%w: cleanup %s/HEAD: %v", ErrConditionalHead, root, err))
+			log.Printf("chunkstore: WARNING conditional HEAD probe cleanup failed: leftover=%q error=%v", root, err)
 			return
 		}
 		if err := c.f.DeleteEntry(cleanup, path.Dir(root), path.Base(root), nil); err != nil {
-			result = errors.Join(result, fmt.Errorf("%w: cleanup empty %s: %v", ErrConditionalHead, root, err))
+			log.Printf("chunkstore: WARNING conditional HEAD probe cleanup failed: leftover=%q error=%v", root, err)
 		}
 	}()
 	// The exclusive create installed generation 1. No other actor knows this

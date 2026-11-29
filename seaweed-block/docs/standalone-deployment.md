@@ -1019,12 +1019,16 @@ Blockmaster and blockvolume catalog startup first checks the single-filer
 configuration, then probes conditional HEAD updates in a random
 `.startup-head-probe-<id>` directory under the configured chunk path. A fresh
 inline HEAD at generation 1 must reject an update expecting generation 2 and
-remain unchanged. Success, an ambiguous answer, a changed probe or a cleanup
-failure refuses startup. No volume HEAD or chunk payload is touched.
+remain unchanged. An accepted wrong-generation update, an ambiguous answer or a
+changed probe refuses startup. A cleanup failure logs the leftover path and does
+not refuse a start whose probe succeeded. No volume HEAD or chunk payload is touched.
 
 The exchange is bounded by 10 seconds plus up to 5 seconds for non-recursive
 cleanup, in addition to the single-filer census. The service account needs
 create/read/update/delete permission under the chunk path. A failed or lost
 create answer may leave the named probe directory for inspection; the error
-names it. This is an admission check, not an ongoing fence against later filer
+names it. A daemon killed before cleanup can also leave a
+`.startup-head-probe-<id>` directory; these disposable probe directories are safe
+to delete, and the product does not sweep them automatically. This is an
+admission check, not an ongoing fence against later filer
 configuration changes.
