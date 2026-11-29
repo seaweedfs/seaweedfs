@@ -47,6 +47,18 @@ type nodesMaster struct {
 	early time.Duration
 	calls int
 	got   *masterpb.ListClusterNodesRequest
+	leader string
+}
+
+func (m *nodesMaster) GetMasterConfiguration(ctx context.Context, _ *masterpb.GetMasterConfigurationRequest) (*masterpb.GetMasterConfigurationResponse, error) {
+	m.mu.Lock()
+	leader, stall := m.leader, m.stall
+	m.mu.Unlock()
+	if stall {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	return &masterpb.GetMasterConfigurationResponse{Leader: leader}, nil
 }
 
 func (m *nodesMaster) ListClusterNodes(ctx context.Context, r *masterpb.ListClusterNodesRequest) (*masterpb.ListClusterNodesResponse, error) {
@@ -96,7 +108,11 @@ func startMaster(t *testing.T, m *nodesMaster) string {
 	go func() { _ = srv.Serve(lis) }()
 	t.Cleanup(srv.Stop)
 	_, port, _ := net.SplitHostPort(lis.Addr().String())
-	return "127.0.0.1:9333." + port
+	addr := "127.0.0.1:9333." + port
+	m.mu.Lock()
+	m.leader = addr
+	m.mu.Unlock()
+	return addr
 }
 
 // deadAddress is a gRPC port nothing listens on.
@@ -144,6 +160,11 @@ func cluster(t *testing.T, group string, masters ...func(self string) *nodesMast
 		m := mk(self)
 		ms = append(ms, m)
 		addrs = append(addrs, startMaster(t, m))
+	}
+	for _, m := range ms {
+		m.mu.Lock()
+		m.leader = addrs[0]
+		m.mu.Unlock()
 	}
 	f.mu.Lock()
 	f.masters = addrs
@@ -357,4 +378,44 @@ func TestGRPCAddress(t *testing.T) {
 			t.Errorf("%q: got %q %v, want %q", in, got, err, want)
 		}
 	}
+}
+
+// Followers keep no authoritative filer list; their reported leader decides.
+func TestSingleFilerCensusUsesTheAgreedLeader(t *testing.T) {
+	shortBounds(t)
+	t.Run("leader-two-followers-empty", func(t *testing.T) {
+		c, _ := cluster(t, "", lists("self", "10.0.0.2:8888"), lists(), lists())
+		refusedAtOnce(t, "leader lists two", c, "10.0.0.2:8888")
+	})
+	t.Run("follower-list-is-not-authority", func(t *testing.T) {
+		c, ms := cluster(t, "", lists("self"), lists("10.0.0.2:8888"))
+		if err := c.CheckSingleFiler(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if ms[1].callCount() != 0 {
+			t.Fatal("queried follower's non-authoritative list")
+		}
+	})
+	t.Run("empty-leader-favourable-follower", func(t *testing.T) {
+		c, _ := cluster(t, "", lists(), lists("self"))
+		refusedAtBound(t, "leader has no filer", c)
+	})
+	t.Run("disagreement", func(t *testing.T) {
+		c, ms := cluster(t, "", lists("self"), lists())
+		ms[1].mu.Lock()
+		ms[1].leader = "127.0.0.1:9333.19999"
+		ms[1].mu.Unlock()
+		refusedAtBound(t, "masters disagree", c)
+	})
+	t.Run("missing-report", func(t *testing.T) {
+		c, ms := cluster(t, "", lists("self"), lists())
+		ms[1].mu.Lock()
+		ms[1].leader = ""
+		ms[1].mu.Unlock()
+		refusedAtBound(t, "missing leader", c)
+	})
+	t.Run("unreachable-follower", func(t *testing.T) {
+		c, _ := cluster(t, "", lists("self"), func(string) *nodesMaster { return &nodesMaster{stall: true} })
+		refusedAtBound(t, "master never answers", c)
+	})
 }

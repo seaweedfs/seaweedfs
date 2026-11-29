@@ -16,7 +16,14 @@ package master_pb;
 option go_package = "github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/masterpb";
 
 service Seaweed {
+  rpc GetMasterConfiguration (GetMasterConfigurationRequest) returns (GetMasterConfigurationResponse) {}
   rpc ListClusterNodes (ListClusterNodesRequest) returns (ListClusterNodesResponse) {}
+}
+
+message GetMasterConfigurationRequest {}
+
+message GetMasterConfigurationResponse {
+  string leader = 5;
 }
 
 message ListClusterNodesRequest {
