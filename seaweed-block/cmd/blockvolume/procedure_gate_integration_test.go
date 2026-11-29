@@ -290,14 +290,14 @@ func TestProcedureStartInsideTheBarrierWaitIsReGranted(t *testing.T) {
 		t.Fatal("the returning holder never served within 90 s")
 	}
 	// Started before the barrier, its renewals must have been refused for it
-	// at least once; log times have 1 s resolution.
+	// at least once; the UTC log timestamp retains its microseconds.
 	last := lastLogTime(back, "clock-skew margin has not elapsed")
 	if last.IsZero() {
 		t.Fatal("started 40 s after the stop, the returning holder logged no renewal refused for the barrier")
 	}
-	if ready[0].Before(last.Add(time.Second)) {
+	if ready[0].Before(last) {
 		t.Errorf("the returning holder served at %s, while its renewal was still refused for the barrier at %s: it served without a lease",
-			ready[0].Format("15:04:05.000"), last.Format("15:04:05"))
+			ready[0].Format("15:04:05.000"), last.Format("15:04:05.000000"))
 	}
 	if !back.has("workspace lease: re-granted after ") {
 		t.Error("the returning holder served without logging its re-grant")
@@ -310,14 +310,16 @@ func TestProcedureStartInsideTheBarrierWaitIsReGranted(t *testing.T) {
 	}
 }
 
-// lastLogTime is the time of the last log line containing s (second
-// resolution, the log's local time), or zero.
+// lastLogTime is the UTC instant of the last standard log line containing s,
+// retaining its fractional seconds, or zero. The process log uses UTC even when
+// the test runner's local timezone differs.
 func lastLogTime(d *daemon, s string) time.Time {
 	data, _ := os.ReadFile(d.log)
 	var last time.Time
 	for _, l := range strings.Split(string(data), "\n") {
-		if strings.Contains(l, s) && len(l) >= 19 {
-			if ts, err := time.ParseInLocation("2006/01/02 15:04:05", l[:19], time.Local); err == nil {
+		fields := strings.Fields(l)
+		if strings.Contains(l, s) && len(fields) >= 2 {
+			if ts, err := time.ParseInLocation("2006/01/02 15:04:05.999999", fields[0]+" "+fields[1], time.UTC); err == nil {
 				last = ts
 			}
 		}
