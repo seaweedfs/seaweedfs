@@ -339,21 +339,6 @@ func (fh *FileHandle) noteFailedFold(f *chunkFold) {
 	})
 }
 
-// keepStoredFolds drops the failed folds whose manifests stored lacks: a
-// refused create shows stored moved off base, so no request guarded by base
-// can store them any more.
-func (fh *FileHandle) keepStoredFolds(stored *filer_pb.Entry) {
-	fh.markBase(func(m *baseMark) {
-		var kept []*chunkFold
-		for _, f := range m.folds {
-			if f.storedIn(stored.Chunks) {
-				kept = append(kept, f)
-			}
-		}
-		m.folds = kept
-	})
-}
-
 // unfoldOwn returns stored with the manifests of the handle's failed flushes
 // replaced by the chunks they hold: those are the handle's own writes, not a
 // peer's.

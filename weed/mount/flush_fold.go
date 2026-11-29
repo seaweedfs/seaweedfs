@@ -67,17 +67,6 @@ func (f *chunkFold) unfoldChunks(chunks []*filer_pb.FileChunk) []*filer_pb.FileC
 	return append(unfolded, f.members...)
 }
 
-// storedIn reports whether chunks hold every manifest the fold saved.
-func (f *chunkFold) storedIn(chunks []*filer_pb.FileChunk) bool {
-	found := 0
-	for _, c := range chunks {
-		if c.IsChunkManifest && f.manifests[contentChunkKey(c)] {
-			found++
-		}
-	}
-	return found == len(f.manifests)
-}
-
 // unfold returns a copy of entry with the fold undone (see unfoldChunks).
 func (f *chunkFold) unfold(entry *filer_pb.Entry) *filer_pb.Entry {
 	if f == nil || entry == nil {

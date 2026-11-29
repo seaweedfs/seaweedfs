@@ -552,7 +552,6 @@ func (wfs *WFS) createContentEntry(ctx context.Context, fh *FileHandle, request 
 		if stored == nil {
 			return resp, nil, err
 		}
-		fh.keepStoredFolds(stored)
 		mark := fh.markSince(base)
 		// The flush's own fold is no change of content: merge the chunks. A
 		// retried request may have stored it already.
@@ -868,7 +867,7 @@ func oldestVisibleTsNs(visibles []*filer.Interval[*filer.VisibleInterval], start
 
 // maybeManifestize folds a flush's chunks into manifests. A handle that keeps
 // maxFailedFolds failed folds over its base sends them unfolded, for the filer
-// to fold, until an answer shows which fold the filer stored.
+// to fold, until its base moves.
 func (wfs *WFS) maybeManifestize(fh *FileHandle, fileFullPath util.FullPath, chunks []*filer_pb.FileChunk) ([]*filer_pb.FileChunk, error) {
 	if len(fh.markSince(fh.baseEntry.Load()).folds) >= maxFailedFolds {
 		return chunks, nil
