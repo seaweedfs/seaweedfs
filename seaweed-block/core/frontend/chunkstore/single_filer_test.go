@@ -40,18 +40,29 @@ type nodesMaster struct {
 	filers []string
 	emptyN int  // the first emptyN calls list no filer (not registered yet)
 	stall  bool // never answers (until the caller's deadline)
-	calls  int
-	got    *masterpb.ListClusterNodesRequest
+	// early, with stall: answers DeadlineExceeded this long BEFORE its own
+	// deadline, as a gRPC server whose deadline (from the client's
+	// grpc-timeout) runs out ahead of the client's context does.
+	early time.Duration
+	calls int
+	got   *masterpb.ListClusterNodesRequest
 }
 
 func (m *nodesMaster) ListClusterNodes(ctx context.Context, r *masterpb.ListClusterNodesRequest) (*masterpb.ListClusterNodesResponse, error) {
 	m.mu.Lock()
 	m.got = r
 	m.calls++
-	calls, stall := m.calls, m.stall
+	calls, stall, early := m.calls, m.stall, m.early
 	filers := append([]string(nil), m.filers...)
 	m.mu.Unlock()
 	if stall {
+		if dl, ok := ctx.Deadline(); ok && early > 0 {
+			select {
+			case <-ctx.Done():
+			case <-time.After(time.Until(dl) - early):
+			}
+			return nil, status.Error(codes.DeadlineExceeded, "context deadline exceeded")
+		}
 		<-ctx.Done()
 		return nil, ctx.Err()
 	}
@@ -261,6 +272,24 @@ func TestCheckSingleFilerFavourableThenStalledRefuses(t *testing.T) {
 	err := c.CheckSingleFiler(context.Background())
 	if !errors.Is(err, ErrNotSingleFiler) || time.Since(start) < singleFilerWait {
 		t.Fatalf("favourable then stalled past the bound: %v after %s; want a refusal at the bound", err, time.Since(start))
+	}
+}
+
+// The same, when the stalled master's answer arrives just BEFORE the bound
+// on the caller's clock: a gRPC server's deadline is the client's timeout
+// sent with the call, so it runs out first and answers DeadlineExceeded
+// while the caller's context is not done yet. That answer is cut by the
+// bound, not a master's view: the earlier favourable answer must not pass
+// alone (the flake of TestCheckSingleFilerFavourableThenStalledRefuses).
+func TestCheckSingleFilerFavourableThenCutByTheBoundRefuses(t *testing.T) {
+	w, r, a := singleFilerWait, singleFilerRetry, singleFilerAttempt
+	singleFilerWait, singleFilerRetry, singleFilerAttempt = 800*time.Millisecond, 100*time.Millisecond, 5*time.Second
+	t.Cleanup(func() { singleFilerWait, singleFilerRetry, singleFilerAttempt = w, r, a })
+	c, _ := cluster(t, "", lists("self"), func(string) *nodesMaster { return &nodesMaster{stall: true, early: 100 * time.Millisecond} })
+	start := time.Now()
+	err := c.CheckSingleFiler(context.Background())
+	if !errors.Is(err, ErrNotSingleFiler) {
+		t.Fatalf("favourable, then a master cut by the bound just before it: %v after %s; want a refusal", err, time.Since(start))
 	}
 }
 
