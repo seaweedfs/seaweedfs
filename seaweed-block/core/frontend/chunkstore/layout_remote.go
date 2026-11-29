@@ -273,12 +273,17 @@ func (l *LayoutRemote) PutPaced(ctx context.Context, key string, data []byte, be
 		return fmt.Errorf("%w: %q is not this volume's name for these bytes", storage.ErrChunkKeyInvalid, key)
 	}
 	l.mu.Lock()
-	defer l.mu.Unlock()
 	l.takeAbandonLocked()
 	if err := l.openSessionLocked(ctx); err != nil {
+		l.mu.Unlock()
 		return err
 	}
-	return layoutRemoteErr(layout.EnsureObjectPaced(ctx, l.st, ref.Chunk.Path(), data, l.session, beforeSend))
+	session := l.session
+	l.mu.Unlock()
+	// Pacing and payload I/O do not serialize the upload workers or HEAD
+	// reads. Keep this upload's session even if it ends during the send:
+	// commit checks reject objects belonging to that ended session.
+	return layoutRemoteErr(layout.EnsureObjectPaced(ctx, l.st, ref.Chunk.Path(), data, session, beforeSend))
 }
 
 // Get reads a chunk by its key through the volume's reader: the owner's
