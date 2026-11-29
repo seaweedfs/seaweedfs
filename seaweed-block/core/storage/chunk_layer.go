@@ -1869,13 +1869,17 @@ func (l *chunkLayerImpl) persistPresenceEach(each func(uint64)) error {
 		return nil
 	}
 	var b strings.Builder
-	for _, idx := range sortedKeys(l.absent) {
+	absent, local := sortedKeys(l.absent), sortedKeys(l.localBlocks)
+	if each != nil { // the key collection and sort, completed
+		each(uint64(len(absent) + len(local)))
+	}
+	for _, idx := range absent {
 		fmt.Fprintf(&b, "absent %d\n", idx)
 		if each != nil {
 			each(1)
 		}
 	}
-	for _, lba := range sortedKeys(l.localBlocks) {
+	for _, lba := range local {
 		fmt.Fprintf(&b, "local %d\n", lba)
 		if each != nil {
 			each(1)

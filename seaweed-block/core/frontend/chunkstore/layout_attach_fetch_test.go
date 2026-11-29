@@ -99,14 +99,47 @@ func TestAttachManifestReadBoundsEachFetch(t *testing.T) {
 		}
 	}
 
+	// An outer deadline of its own, far above the expected run: without the
+	// per-fetch bound (the regression) the read ends here, not at the suite's.
+	outer, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
 	src2 := &slowObjects{objs: objs, delay: time.Millisecond, stallOn: segPaths[13]}
 	r2, _ := layout.NewReader("/blocks", v.Dir(), src2.fetch)
 	var got int
-	_, err = boundedManifest(context.Background(), r2, rn, storage.AttachFetch{Bound: bound, Done: func(uint64) { got++ }})
+	start = time.Now()
+	_, err = boundedManifest(outer, r2, rn, storage.AttachFetch{Bound: bound, Done: func(uint64) { got++ }})
+	if time.Since(start) > 10*time.Second {
+		t.Fatalf("a stalled segment fetch held the read %s: no per-fetch bound", time.Since(start))
+	}
 	if err == nil || !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("a stalled segment fetch: %v (want its own deadline)", err)
 	}
 	if got >= 27 {
 		t.Fatalf("a stalled read reported every segment (%d)", got)
+	}
+}
+
+// stallHeadStore is a layout store whose HEAD read never answers.
+type stallHeadStore struct{ sessionStore }
+
+func (stallHeadStore) ReadHead(ctx context.Context) (layout.Head, bool, error) {
+	<-ctx.Done()
+	return layout.Head{}, false, ctx.Err()
+}
+
+// The real GetHead reads HEAD (and rolls back a crashed session) before the
+// manifest: within an attach that object call is bounded on its own too, so
+// a stalled HEAD read fails the attempt instead of holding it.
+func TestAttachGetHeadBoundsTheHeadRead(t *testing.T) {
+	l := &LayoutRemote{st: stallHeadStore{}, vol: VolumeRef{Name: "v", ID: layout.VolumeID{7}}, me: layout.HolderID{Epoch: 1, Holder: "h", ClaimID: "k"}}
+	outer, cancel := context.WithTimeout(context.Background(), 20*time.Second) // independent of the bound under test
+	defer cancel()
+	start := time.Now()
+	_, err := l.GetHead(storage.WithAttachFetch(outer, storage.AttachFetch{Bound: 50 * time.Millisecond}))
+	if took := time.Since(start); took > 10*time.Second {
+		t.Fatalf("a stalled HEAD read held GetHead %s: no bound on it", took)
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("a stalled HEAD read: %v (want its own deadline)", err)
 	}
 }

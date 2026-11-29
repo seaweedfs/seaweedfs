@@ -51,13 +51,13 @@ func TestAttachReportsItsVolumeSizedLocalWork(t *testing.T) {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { _ = layer.Close() })
-		// The HEAD copy, the absent marking and the presence save: every
-		// entry of each, as it completes.
-		if c.total != 3*n {
-			t.Fatalf("reported %d entries, want %d (the HEAD copy, the absent marking, the presence save)", c.total, 3*n)
+		// The HEAD copy, the absent marking and the presence save (its key
+		// preparation, then each serialized line): every entry, as it completes.
+		if c.total != 4*n {
+			t.Fatalf("reported %d entries, want %d (the HEAD copy, the absent marking, the presence save's keys and lines)", c.total, 4*n)
 		}
-		if c.calls > 3*n/256+10 {
-			t.Fatalf("%d reports for %d entries: not batched", c.calls, 3*n)
+		if c.calls > 4*n/256+10 {
+			t.Fatalf("%d reports for %d entries: not batched", c.calls, 4*n)
 		}
 	})
 	t.Run("existing presence", func(t *testing.T) {
@@ -101,28 +101,38 @@ func TestAttachReportsItsVolumeSizedLocalWork(t *testing.T) {
 	})
 }
 
-// A host that created its store at this start also scans for chunks it
-// knows to be zero; that scan reports each candidate it finds.
+// A host that created its store at this start also scans every chunk for
+// ones it knows to be zero; that scan reports each entry it inspects, also
+// when none is a candidate (a dense HEAD names them all).
 func TestAttachReportsTheCreatedThisStartScan(t *testing.T) {
-	s, err := CreateWALStoreWithOptions(filepath.Join(t.TempDir(), "volume"), 1024, 4096, WALStoreOptions{ChunkBlocks: 1})
-	if err != nil {
-		t.Fatal(err)
+	const n = 1024
+	attach := func(t *testing.T, named int, created bool) uint64 {
+		s, err := CreateWALStoreWithOptions(filepath.Join(t.TempDir(), "volume"), n, 4096, WALStoreOptions{ChunkBlocks: 1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = s.Close() })
+		s.DisableAutoFlushForRecoveryTest()
+		if _, err := s.Recover(); err != nil {
+			t.Fatal(err)
+		}
+		remote := newFakeChunkRemote()
+		remote.head = chunkHead{Gen: 1, Epoch: 1, Holder: "old", Chunks: map[uint64]chunkRef{}}
+		for i := 0; i < named; i++ {
+			remote.head.Chunks[uint64(i)] = chunkRef{Key: fmt.Sprintf("c%d", i)}
+		}
+		var c attachCounter
+		layer, err := attachChunkLayer(s, remote, chunkLayerConfig{ChunkBlocks: 1, Epoch: 2, Holder: "me", FreshFromHead: true, CreatedThisStart: created, AttachProgress: c.report})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = layer.Close() })
+		return c.total
 	}
-	t.Cleanup(func() { _ = s.Close() })
-	s.DisableAutoFlushForRecoveryTest()
-	if _, err := s.Recover(); err != nil {
-		t.Fatal(err)
-	}
-	remote := newFakeChunkRemote()
-	remote.head = chunkHead{Gen: 1, Epoch: 1, Holder: "old", Chunks: map[uint64]chunkRef{}}
-	var c attachCounter
-	layer, err := attachChunkLayer(s, remote, chunkLayerConfig{ChunkBlocks: 1, Epoch: 2, Holder: "me", FreshFromHead: true, CreatedThisStart: true, AttachProgress: c.report})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = layer.Close() })
-	if c.total == 0 {
-		t.Fatal("the created-this-start scan reported nothing")
+	for _, named := range []int{0, n} { // sparse (all candidates), dense (none)
+		if d := attach(t, named, true) - attach(t, named, false); d != n {
+			t.Fatalf("HEAD naming %d of %d chunks: the created-this-start scan reported %d entries, want %d (every inspected entry)", named, n, d, n)
+		}
 	}
 }
 

@@ -222,7 +222,11 @@ func (l *LayoutRemote) openSessionLocked(ctx context.Context) error {
 // but this process does not hold (it died with the process), and returns
 // HEAD.
 func (l *LayoutRemote) rollBackLocked(ctx context.Context) (layout.Head, error) {
-	h, found, err := l.st.ReadHead(ctx)
+	// Within an attach every object call here (the HEAD read, a rollback's
+	// writes) carries its own bound, as each manifest fetch does.
+	rctx, cancel := attachFetchBound(ctx)
+	h, found, err := l.st.ReadHead(rctx)
+	cancel()
 	if err != nil {
 		return layout.Head{}, err
 	}
@@ -233,12 +237,18 @@ func (l *LayoutRemote) rollBackLocked(ctx context.Context) (layout.Head, error) 
 	mine := h.Epoch == l.me.Epoch && h.Holder == l.me.Holder && h.ClaimID == l.me.ClaimID
 	switch {
 	case mine && h.Activity.Kind == layout.ActSnap && h.Activity.Session != l.session:
-		if h, err = layout.RunAbort(ctx, l.st, l.me, h.Activity.Session, layout.CauseSessionRollback); err != nil {
+		actx, cancel := attachFetchBound(ctx)
+		h, err = layout.RunAbort(actx, l.st, l.me, h.Activity.Session, layout.CauseSessionRollback)
+		cancel()
+		if err != nil {
 			return layout.Head{}, layoutRemoteErr(err)
 		}
 		l.ownGen = h.Gen
 	case mine && h.Activity.Kind == layout.ActClean && h.Activity.Session != l.cleaning:
-		if h, err = layout.RunEndClean(ctx, l.st, l.me, h.Activity.Session, layout.CauseSessionRollback); err != nil {
+		actx, cancel := attachFetchBound(ctx)
+		h, err = layout.RunEndClean(actx, l.st, l.me, h.Activity.Session, layout.CauseSessionRollback)
+		cancel()
+		if err != nil {
 			return layout.Head{}, layoutRemoteErr(err)
 		}
 		l.ownGen = h.Gen
@@ -314,8 +324,20 @@ func (l *LayoutRemote) GetHead(ctx context.Context) (storage.ChunkHead, error) {
 	if err != nil {
 		return storage.ChunkHead{}, err
 	}
+	// Within an attach the conversion reports its completed entries too.
+	af, _ := storage.AttachFetchFrom(ctx)
+	var pending uint64
 	for idx, ref := range m {
 		out.Chunks[idx] = storage.ChunkRef{Key: LayoutKey(ref), SHA256: ref.Chunk.Hash, Encoding: "full"}
+		if af.Done != nil {
+			if pending++; pending == 256 {
+				af.Done(pending)
+				pending = 0
+			}
+		}
+	}
+	if af.Done != nil && pending > 0 {
+		af.Done(pending)
 	}
 	return out, nil
 }
@@ -341,6 +363,15 @@ func (l *LayoutRemote) manifest(ctx context.Context, rn layout.RootName) (map[ui
 		return nil, layoutRemoteErr(err)
 	}
 	return m, nil
+}
+
+// attachFetchBound bounds one object call of an attach's manifest read by
+// the AttachFetch bound ctx carries; without one it is ctx unchanged.
+func attachFetchBound(ctx context.Context) (context.Context, context.CancelFunc) {
+	if af, ok := storage.AttachFetchFrom(ctx); ok && af.Bound > 0 {
+		return context.WithTimeout(ctx, af.Bound)
+	}
+	return context.WithCancel(ctx)
 }
 
 // boundedManifest reads root rn's chunk map one fetch at a time: the root,
