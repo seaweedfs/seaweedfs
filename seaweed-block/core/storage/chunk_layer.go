@@ -1176,7 +1176,7 @@ func (l *chunkLayerImpl) captureLocked(ctx context.Context, detach bool) (res ch
 	if !detach && len(changed) == 0 && h == baseHead.RemoteLSN && baseHead.Gen != 0 && !chunkHeadIsDetached(baseHead) {
 		// A no-op cut still observes authority: a fresh host may have
 		// claimed HEAD without uploading a single chunk since our last cut.
-		cur, err := readCapturedHead()
+		cur, err := l.noopCutHead(ctx, baseHead, readCapturedHead)
 		if err != nil {
 			l.requeueCut(all)
 			return chunkCutResult{}, fmt.Errorf("storage: no-op cut authority read: %w: %w", errChunkRemoteUnavailable, err)
@@ -1423,6 +1423,23 @@ func (l *chunkLayerImpl) supersededBy(cur chunkHead) bool {
 // and who detached; the segments; per chunk its key, content hash and
 // encoding. A value the store does not keep (a chunk's birth) or that it
 // owns (a generation) would make an applied commit look foreign.
+// noopCutHead is a no-op cut's authority read. When the remote reads HEAD's
+// identity alone (ChunkHeadRootReader) and HEAD is still the image baseHead
+// names (the same generation token, epoch, holder, position and detach
+// state; the token changes whenever HEAD's root does), it is baseHead with
+// its chunks, and no manifest is read. Otherwise it is the whole HEAD (full).
+func (l *chunkLayerImpl) noopCutHead(ctx context.Context, baseHead chunkHead, full func() (chunkHead, error)) (chunkHead, error) {
+	root, ok, err := readChunkHeadRoot(ctx, l.remote)
+	if err != nil {
+		return chunkHead{}, err
+	}
+	if ok && root.Gen == baseHead.Gen && root.Epoch == baseHead.Epoch && root.Holder == baseHead.Holder &&
+		root.RemoteLSN == baseHead.RemoteLSN && chunkHeadIsDetached(root) == chunkHeadIsDetached(baseHead) {
+		return copyHead(baseHead), nil
+	}
+	return full()
+}
+
 func sameProposal(cur, next chunkHead) bool {
 	if (cur.Segments == nil) != (next.Segments == nil) || cur.ChunkBytes != next.ChunkBytes || cur.ManifestChunkCount != next.ManifestChunkCount || len(cur.Segments) != len(next.Segments) {
 		return false

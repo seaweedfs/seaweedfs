@@ -66,6 +66,7 @@ var headReaders = map[string]string{
 	"core/storage/chunk_head_belt.go confirmChunkHead -> GetHead":        "ErrHeadAbsent from the layout remote: not confirmed (probe LayoutRemote)",
 	"core/storage/chunk_head_belt.go confirmChunkHead -> GetHeadRoot":    "ErrHeadAbsent from the layout remote: not confirmed (probe LayoutRemote)",
 	"core/storage/chunk_head_belt.go readChunkHead -> GetHead":           "ErrHeadAbsent from the layout remote (probe LayoutRemote)",
+	"core/storage/chunk_head_belt.go readChunkHeadRoot -> GetHeadRoot":   "ErrHeadAbsent from the layout remote (probe LayoutRemote)",
 	"core/storage/chunk_layer.go attachChunkLayerImpl -> GetHead":        "ErrHeadAbsent from the layout remote (probe LayoutRemote)",
 }
 
@@ -216,6 +217,9 @@ func TestHeadReaders_AbsentHeadProbes(t *testing.T) {
 		}
 		if _, err := r.GetHead(ctx); !errors.Is(err, layout.ErrHeadAbsent) {
 			t.Fatalf("engine HEAD read of an absent HEAD: %v; want ErrHeadAbsent", err)
+		}
+		if _, err := r.GetHeadRoot(ctx); !errors.Is(err, layout.ErrHeadAbsent) {
+			t.Fatalf("engine HEAD identity read of an absent HEAD: %v; want ErrHeadAbsent", err)
 		}
 		if _, err := r.CASHead(ctx, storage.ChunkHeadVersion{Gen: 0, Epoch: 1}, storage.ChunkHead{Epoch: 1}); !errors.Is(err, layout.ErrHeadAbsent) || len(f.written) != 0 {
 			t.Fatalf("engine commit over an absent HEAD: %v (%d writes); want ErrHeadAbsent and none", err, len(f.written))
