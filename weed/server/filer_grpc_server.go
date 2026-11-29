@@ -62,6 +62,19 @@ func (fs *FilerServer) LookupDirectoryEntry(ctx context.Context, req *filer_pb.L
 	}, nil
 }
 
+// listSnapshotTsNs is the position a listing claims to be complete through.
+// The local claim only accounts for this filer's in-flight writes; a peer on
+// the same store may have stamped a write below it that is not committed yet.
+// Capping at the aggregated subscription's hold keeps such a write above the
+// snapshot, so the client applies its event instead of dropping it as listed.
+func (fs *FilerServer) listSnapshotTsNs(nowNs int64) int64 {
+	snapshotTsNs := fs.filer.LocalDeliveredThroughTsNs(nowNs)
+	if ma := fs.filer.MetaAggregator; ma != nil {
+		snapshotTsNs = min(snapshotTsNs, resolveAggReadHoldTsNs(ma.PeerLowWatermarkTsNs(), nowNs, metadataGapSettledHorizon))
+	}
+	return snapshotTsNs
+}
+
 func (fs *FilerServer) ListEntries(req *filer_pb.ListEntriesRequest, stream filer_pb.SeaweedFiler_ListEntriesServer) (err error) {
 
 	glog.V(4).Infof("ListEntries %v", req)
@@ -80,7 +93,7 @@ func (fs *FilerServer) ListEntries(req *filer_pb.ListEntriesRequest, stream file
 	includeLastFile := req.InclusiveStartFrom
 	snapshotTsNs := req.SnapshotTsNs
 	if snapshotTsNs == 0 {
-		snapshotTsNs = fs.filer.LocalDeliveredThroughTsNs(time.Now().UnixNano())
+		snapshotTsNs = fs.listSnapshotTsNs(time.Now().UnixNano())
 	}
 	sentSnapshot := false
 	var listErr error
