@@ -420,7 +420,7 @@ func (wfs *WFS) flushMetadataToFiler(ctx context.Context, fh *FileHandle, dir, n
 	resp, merged, err := wfs.createContentEntry(commitCtx, fh, request, baseSnapshot, buffered, publication, fold)
 	end()
 	if err != nil {
-		fold.revert(fh, err)
+		fold.revert(fh)
 		glog.Errorf("fh flush create %s: %v", fileFullPath, err)
 		return &contentPublicationError{cause: fmt.Errorf("fh flush create %s: %w", fileFullPath, err), request: proto.Clone(request).(*filer_pb.CreateEntryRequest)}
 	}
@@ -516,6 +516,15 @@ func (wfs *WFS) createContentEntry(ctx context.Context, fh *FileHandle, request 
 		guard = &filer_pb.WriteCondition_Clause{Kind: filer_pb.WriteCondition_IF_ENTRY_EQUAL, ExpectedEntry: expected}
 	}
 	sent := request.Entry
+	// Only the first request carries the flush's fold. Unless the filer refused
+	// its only send, the filer may hold the fold's manifests, and a failed
+	// flush keeps the fold to tell them from a peer's.
+	foldSends, foldRefused := 0, false
+	defer func() {
+		if err != nil && fold != nil && foldSends > 0 && (foldSends > 1 || !foldRefused) {
+			fh.noteFailedFold(fold)
+		}
+	}()
 	for attempt := 0; ; attempt++ {
 		if guardErr := wfs.checkContentPublication(fh, guard.ExpectedEntry); guardErr != nil {
 			return nil, nil, guardErr
@@ -526,6 +535,10 @@ func (wfs *WFS) createContentEntry(ctx context.Context, fh *FileHandle, request 
 			resp, callErr = filer_pb.CreateEntryWithResponse(ctx, client, request)
 			if errors.Is(callErr, filer_pb.ErrPreconditionFailed) {
 				publication.refused = true
+			}
+			if attempt == 0 {
+				foldSends++
+				foldRefused = filer_pb.IsFilerVerdict(callErr)
 			}
 			return callErr
 		})
@@ -540,14 +553,11 @@ func (wfs *WFS) createContentEntry(ctx context.Context, fh *FileHandle, request 
 		if stored == nil {
 			return resp, nil, err
 		}
-		// A retried request may have stored the flush's own fold already.
-		if fold.storedIn(stored.Chunks) {
-			fh.noteFailedFold(fold)
-		}
 		mark := fh.markSince(base)
-		// The flush's own fold is no change of content: merge the chunks.
+		// The flush's own fold is no change of content: merge the chunks. A
+		// retried request may have stored it already.
 		unfoldedLocal := fold.unfold(local)
-		next, ok := mergeContentEntry(mark.unfoldOwn(stored), base, unfoldedLocal, fold.unfold(sent), mark.truncatedTo, mark.rewrote)
+		next, ok := mergeContentEntry(mark.unfoldOwn(fold.unfold(stored)), base, unfoldedLocal, fold.unfold(sent), mark.truncatedTo, mark.rewrote)
 		if !ok || buffered && !mergeKeepsBuffered(next, unfoldedLocal) {
 			return resp, nil, err
 		}

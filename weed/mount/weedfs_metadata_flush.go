@@ -195,7 +195,7 @@ func (wfs *WFS) flushFileMetadata(fh *FileHandle) error {
 
 	resp, merged, err := wfs.createContentEntry(context.Background(), fh, request, baseSnapshot, true, &contentPublication{}, fold)
 	if err != nil {
-		fold.revert(fh, err)
+		fold.revert(fh)
 		return err
 	}
 	if merged != nil {

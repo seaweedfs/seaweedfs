@@ -158,13 +158,9 @@ func TestMergeTakesAFailedFlushsFoldForItsOwn(t *testing.T) {
 	_, ok := mergeContentEntry(stored, base, local, local, 0, false)
 	require.False(t, ok, "an unknown manifest across the truncate is a peer's")
 
-	fh := newFileHandle(newInvalidateTestWFS(t), 1, 42, proto.Clone(stored).(*filer_pb.Entry))
-	t.Cleanup(func() { fh.dirtyPages.Destroy() })
+	fh := &FileHandle{}
 	fh.baseEntry.Store(base)
-	fold.revert(fh, filer_pb.ErrPreconditionFailed)
-	require.Empty(t, fh.markSince(base).folds, "a refused flush stored nothing")
-	require.Equal(t, referenceCounts(written), referenceCounts(fh.GetEntry().GetEntry().Chunks))
-	fold.revert(fh, status.Error(codes.Unavailable, "connection lost"))
+	fh.noteFailedFold(fold)
 	mark := fh.markSince(base)
 	require.Len(t, mark.folds, 1)
 	merged, ok := mergeContentEntry(mark.unfoldOwn(stored), base, local, local, 0, false)
@@ -247,7 +243,15 @@ func TestFlushMergeAfterFoldLeavesThePeersRewrite(t *testing.T) {
 // connection, so the client retries the same request.
 type lostAnswerFiler struct {
 	foldMergeFiler
-	lost atomic.Bool
+	lost        atomic.Bool
+	failLookups atomic.Int32
+}
+
+func (s *lostAnswerFiler) LookupDirectoryEntry(ctx context.Context, r *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
+	if s.failLookups.Add(-1) >= 0 {
+		return nil, status.Error(codes.Internal, "lookup failed")
+	}
+	return s.foldMergeFiler.LookupDirectoryEntry(ctx, r)
 }
 
 func (s *lostAnswerFiler) CreateEntry(ctx context.Context, r *filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error) {
@@ -262,6 +266,16 @@ func (s *lostAnswerFiler) CreateEntry(ctx context.Context, r *filer_pb.CreateEnt
 // retries the same request: the retry is refused over the manifest it stored
 // itself, which the merge must take for the flush's own chunks.
 func TestFlushRetryAfterLostAnswerTakesItsOwnFold(t *testing.T) {
+	for _, failLookups := range []int32{0, 1} {
+		t.Run(fmt.Sprintf("failed lookups %d", failLookups), func(t *testing.T) {
+			testFlushRetryAfterLostAnswer(t, failLookups)
+		})
+	}
+}
+
+// With the refusal lookup failing, the flush fails; the next flush must still
+// know the stored manifest for its own.
+func testFlushRetryAfterLostAnswer(t *testing.T, failLookups int32) {
 	const n = filer.SmallChunkManifestBatch + 4
 	wfs := newInvalidateTestWFS(t)
 	wfs.option.ConcurrentWriters = 4
@@ -290,6 +304,11 @@ func TestFlushRetryAfterLostAnswerTakesItsOwnFold(t *testing.T) {
 	fh.RememberPath(util.FullPath("/dir/file"))
 	fh.dirtyMetadata = true
 
+	fake.failLookups.Store(failLookups)
+	if failLookups > 0 {
+		require.NotEqual(t, fuse.OK, wfs.doFlush(context.Background(), fh, 1000, 20, false, 0))
+		require.Len(t, fh.markSince(fh.baseEntry.Load()).folds, 1, "the fold the filer may hold is kept")
+	}
 	require.Equal(t, fuse.OK, wfs.doFlush(context.Background(), fh, 1000, 20, false, 0))
 	require.True(t, fake.lost.Load(), "the first commit's answer was dropped")
 	fake.mu.Lock()
