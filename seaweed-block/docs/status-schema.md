@@ -232,7 +232,8 @@ Durable store state of the served volume. Go type `volume.durableStatusBody`.
 | `Volumes[].Chunk.Maintenance.lastPass.removedChunks` | int64 | chunk objects removed |
 | `Volumes[].Chunk.Maintenance.lastPass.removedRoots` | int64 | root objects removed |
 | `Volumes[].Chunk.Maintenance.lastPass.removedSegments` | int64 | segment objects removed |
-| `Volumes[].Chunk.Maintenance.lastPass.error` | string | one-line pass/observation error; empty when both succeeded |
+| `Volumes[].Chunk.Maintenance.lastPass.error` | string | one-line callback error; empty when the callback completed |
+| `Volumes[].Chunk.Maintenance.lastPass.headGenError` | string | diagnostic HEAD read error; empty when read |
 | `Volumes[].Chunk.Maintenance.lastPass.headGen` | uint64 | observed cleaning HEAD generation; diagnostic only |
 | `Volumes[].Chunk.Attached` | bool | the chunk layer is attached to the remote |
 | `Volumes[].Chunk.AwaitingAuthority` | bool | recovered; the layer waits for master authority to attach |

@@ -37,7 +37,7 @@ breakdown. `removedChunks`, `removedRoots`, and `removedSegments` give the delet
 breakdown; metadata is included in the total. A metadata-only pass therefore
 never reports `removed: 0` when it reclaimed roots or segments. A pass that fails before entering
 cleaning has zero counts and generation; these zeros do not prove a clean store.
-An unreadable HEAD generation is named as "not read" in `error`; its zero
+An unreadable HEAD generation is named as "not read" in `headGenError`; its zero
 generation is unavailable, not a storage fact. This diagnostic does not fail the
 cleaning callback or suppress its success count. A timed-out pass is recorded as an error and does not increment `passesOk`.
 These are process-local observations, not authority or a safety decision.

@@ -244,10 +244,10 @@ func TestMaintenanceStatusRealPassAndTimeout(t *testing.T) {
 			expectedGen := before.Gen + 1
 			if kind == "head-unread" {
 				expectedGen = 0
-				if !strings.Contains(last["error"].(string), "HEAD generation not read") {
+				if last["error"] != "" || !strings.Contains(last["headGenError"].(string), "HEAD generation not read") {
 					t.Fatalf("missing diagnostic: %v", last)
 				}
-			} else if last["error"] != "" {
+			} else if last["error"] != "" || last["headGenError"] != "" {
 				t.Fatalf("unexpected error: %v", last)
 			}
 			if after.Gen != before.Gen+2 || m["passesOk"] != float64(1) || last["headGen"].(float64) != float64(expectedGen) {

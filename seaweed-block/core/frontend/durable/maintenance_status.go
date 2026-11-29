@@ -26,7 +26,8 @@ type MaintenancePassStatus struct {
 	RemovedChunks   int64  `json:"removedChunks"`   // chunk objects removed
 	RemovedRoots    int64  `json:"removedRoots"`    // root objects removed
 	RemovedSegments int64  `json:"removedSegments"` // segment objects removed
-	Error           string `json:"error"`           // one-line pass/observation error; empty when both succeeded
+	Error           string `json:"error"`           // one-line callback error; empty when the callback completed
+	HeadGenError    string `json:"headGenError"`    // diagnostic HEAD read error; empty when read
 	HeadGen         uint64 `json:"headGen"`         // observed cleaning HEAD generation; diagnostic only
 }
 
@@ -59,12 +60,12 @@ func (m *maintenanceSlot) end(err error) {
 	defer m.mu.Unlock()
 	m.result.AtNs = time.Now().UnixNano()
 	if err != nil {
-		m.result.Error = strings.TrimSpace(m.result.Error + "; " + err.Error())
-		m.result.Error = strings.TrimPrefix(m.result.Error, "; ")
+		m.result.Error = err.Error()
 	} else {
 		m.s.PassesOK++
 	}
 	m.result.Error = strings.Join(strings.Fields(m.result.Error), " ")
+	m.result.HeadGenError = strings.Join(strings.Fields(m.result.HeadGenError), " ")
 	last := m.result
 	m.s.LastPass, m.s.InProgress, m.s.CurrentStartNs = &last, false, 0
 }

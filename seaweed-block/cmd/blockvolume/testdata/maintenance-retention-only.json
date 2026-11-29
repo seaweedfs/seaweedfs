@@ -13,6 +13,7 @@
     "removedRoots": 0,
     "removedSegments": 0,
     "error": "",
+    "headGenError": "",
     "headGen": 0
   }
 }
