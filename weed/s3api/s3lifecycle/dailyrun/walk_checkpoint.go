@@ -146,11 +146,12 @@ func loadWalkProgress(ctx context.Context, store WalkCheckpointPersister, view *
 	sorted := slices.Clone(shards)
 	slices.Sort(sorted)
 	now := time.Now()
+	// A fresh walk saves at its first progress: until then no record holds
+	// the metadata log its completion will replay.
 	w := &walkProgress{
-		store:   store,
-		cp:      WalkCheckpoint{ViewHash: engine.WalkContentHash(view), Shards: sorted, Resume: map[string]string{}, StartedAt: now},
-		done:    map[string]bool{},
-		savedAt: now,
+		store: store,
+		cp:    WalkCheckpoint{ViewHash: engine.WalkContentHash(view), Shards: sorted, Resume: map[string]string{}, StartedAt: now},
+		done:  map[string]bool{},
 	}
 	if store == nil {
 		return w
@@ -185,6 +186,7 @@ func loadWalkProgress(ctx context.Context, store WalkCheckpointPersister, view *
 	w.cp.SavedAt = saved.SavedAt
 	w.resumed = len(w.done) > 0 || len(w.cp.Resume) > 0
 	if w.resumed {
+		w.savedAt = now
 		w.cp.StartedAt = saved.StartedAt
 		glog.V(0).Infof("walker: shards %v resume with %d bucket(s) done and %d partly walked", sorted, len(w.done), len(w.cp.Resume))
 	}
