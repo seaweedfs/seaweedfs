@@ -351,7 +351,8 @@ type baseMark struct {
 	sent        *sentChunks
 }
 
-// sentChunks holds the file ids, base lacks, of the chunks such flushes sent.
+// sentChunks holds what the chunks such flushes sent add over base: the file
+// ids base lacks, and the references a truncate shortened from base's files.
 // Every copy of a mark over one base shares it, and it only grows until the
 // base moves: the filer may hold any of those flushes, and a merge that
 // forgot one of its chunks would refuse the handle's own cut write as a
@@ -376,15 +377,18 @@ func (fh *FileHandle) noteFailedFlush(f *chunkFold, sent []*filer_pb.FileChunk) 
 		if m.sent == nil {
 			m.sent = &sentChunks{ids: make(map[string]bool, len(sent))}
 		}
-		inBase := make(map[string]bool, len(m.base.GetChunks()))
+		inBase := make(map[string]bool, 2*len(m.base.GetChunks()))
 		for _, c := range m.base.GetChunks() {
 			inBase[contentFileIdKey(c)] = true
+			inBase[contentChunkKey(c)] = true
 		}
 		m.sent.Lock()
 		defer m.sent.Unlock()
 		for _, c := range sent {
 			if key := contentFileIdKey(c); !inBase[key] {
 				m.sent.ids[key] = true
+			} else if ref := contentChunkKey(c); !inBase[ref] {
+				m.sent.ids[ref] = true
 			}
 		}
 	})
@@ -408,7 +412,8 @@ func (m baseMark) unfoldOwn(stored, local *filer_pb.Entry) *filer_pb.Entry {
 	var kept []*filer_pb.FileChunk
 	m.sent.Lock()
 	for _, c := range stored.Chunks {
-		if !m.sent.ids[contentFileIdKey(c)] || inLocal[contentChunkKey(c)] {
+		key := contentChunkKey(c)
+		if !m.sent.ids[contentFileIdKey(c)] && !m.sent.ids[key] || inLocal[key] {
 			kept = append(kept, c)
 		}
 	}
