@@ -13,7 +13,7 @@ import (
 )
 
 // listScanStore counts the directory scans the filer asks of its store.
-// fullPages makes it a filer.FullPageListingStore. dropSuffix makes it a store
+// fullPages names it after a store that fills its pages. dropSuffix makes it a store
 // that is not one: it cuts a page to the limit and then drops the names with
 // that suffix, as a store does whose index lists a name its entry has left.
 type listScanStore struct {
@@ -23,7 +23,12 @@ type listScanStore struct {
 	dropSuffix string
 }
 
-func (s *listScanStore) ListsFullPages() bool { return s.fullPages }
+func (s *listScanStore) GetName() string {
+	if s.fullPages {
+		return "leveldb2"
+	}
+	return s.renameTestStore.GetName()
+}
 
 func (s *listScanStore) ListDirectoryEntries(ctx context.Context, dirPath util.FullPath, startFileName string, includeStartFile bool, limit int64, eachEntryFunc filer.ListEachEntryFunc) (string, error) {
 	return s.ListDirectoryPrefixedEntries(ctx, dirPath, startFileName, includeStartFile, limit, "", eachEntryFunc)
@@ -40,7 +45,7 @@ func (s *listScanStore) ListDirectoryPrefixedEntries(ctx context.Context, dirPat
 }
 
 // ListEntries reads a directory from its store a page at a time. From a store
-// that fills its pages (filer.FullPageListingStore), a page that comes back
+// that fills its pages, a page that comes back
 // short has reached the end of the directory and the listing stops there: one
 // scan for a directory smaller than a page, not a second one that starts after
 // the last name and finds nothing. A full page still needs the next scan to

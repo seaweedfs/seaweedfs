@@ -46,12 +46,6 @@ type LevelDB3Store struct {
 	compactionTableSizeMB int
 }
 
-// ListsFullPages: a listing iterates the directory's keys until it has handed
-// over the limit or the keys end, and skips none of them.
-func (store *LevelDB3Store) ListsFullPages() bool {
-	return true
-}
-
 func (store *LevelDB3Store) GetName() string {
 	return "leveldb3"
 }

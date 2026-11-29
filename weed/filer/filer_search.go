@@ -79,16 +79,21 @@ func (f *Filer) StreamListDirectoryEntries(ctx context.Context, p util.FullPath,
 	return
 }
 
+// fullPageListingStores hand over a full page whenever the directory has that
+// many names left. Others, such as the Redis stores, cut a page of names to the
+// limit and then drop the ones whose entry is gone or expired.
+var fullPageListingStores = map[string]bool{"leveldb": true, "leveldb2": true, "leveldb3": true, "tikv": true}
+
 // ListsFullPages reports whether a page of p's listing that comes back short
-// of its limit is the last one (FullPageListingStore). The pages are refilled
-// for the entries that expire (doListValidEntries) or miss the name pattern on
-// the way, so what leaves one short is the store running out of names.
+// of its limit is the last one. The filer refills a page for the entries that
+// expire or miss the name pattern, so only the store running out of names
+// leaves it short.
 func (f *Filer) ListsFullPages(p util.FullPath) bool {
 	if strings.HasSuffix(string(p), "/") && len(p) > 1 {
 		p = p[0 : len(p)-1]
 	}
 	fsw, ok := f.Store.(*FilerStoreWrapper)
-	return ok && fsw.ListsFullPages(p)
+	return ok && fullPageListingStores[fsw.getActualStore(p+"/").GetName()]
 }
 
 func (f *Filer) doListPatternMatchedEntries(ctx context.Context, p util.FullPath, startFileName string, inclusive bool, limit int64, prefix, restNamePattern string, namePatternExclude string, eachEntryFunc ListEachEntryFunc) (missedCount int64, lastFileName string, err error) {

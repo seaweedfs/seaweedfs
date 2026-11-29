@@ -379,14 +379,6 @@ func (store *TikvStore) CommitTransaction(ctx context.Context) error {
 	return nil
 }
 
-// ListsFullPages: a listing iterates the directory's keys until it has handed
-// over the limit or the keys end; an expired entry it deletes on the way does
-// not count toward the limit, and an iterator that fails ends the listing with
-// its error, not with a short page.
-func (store *TikvStore) ListsFullPages() bool {
-	return true
-}
-
 // IsolatesTransactions: every entry and KV call takes the transaction its
 // context carries (getTxn), and TiKV keeps a transaction's writes to itself
 // until its commit.
