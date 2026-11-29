@@ -137,8 +137,11 @@ func (s inspectionShell) execute(line string, stdout, stderr io.Writer) int {
 		return 0
 	}
 	name, args := words[0], words[1:]
+	if name == "log.collect" {
+		return s.collectLogs(args, stdout, stderr)
+	}
 	if name == "help" {
-		fmt.Fprintln(stdout, "cluster.status, cluster.check [volume], volume.list, volume.status <volume>, volume.explain <volume>, snapshot.list <volume>, store.show <volume>, store.usage <volume>, volume.verify <volume>; each supports -o json; quit")
+		fmt.Fprintln(stdout, "cluster.status, cluster.check [volume], volume.list, volume.status <volume>, volume.explain <volume>, snapshot.list <volume>, store.show <volume>, store.usage <volume>, volume.verify <volume>, log.collect -out DIR; each supports -o json; quit")
 		return 0
 	}
 	format := "text"

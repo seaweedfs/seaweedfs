@@ -103,9 +103,18 @@ type inspectionObservation struct {
 func (s inspectionShell) check(volume, format string, stdout, stderr io.Writer) int {
 	ctx, cancel := context.WithTimeout(context.Background(), s.timeout)
 	defer cancel()
+	return s.checkContext(ctx, volume, format, stdout, stderr)
+}
+
+func (s inspectionShell) checkContext(ctx context.Context, volume, format string, stdout, stderr io.Writer, volumeLimits ...int) int {
 	o := &inspectionObservation{shell: s, requested: volume, started: time.Now()}
 	o.cluster, o.masterErr = readMasterClusterEvidence(ctx, s.master)
 	o.ended = time.Now()
+	return s.checkObservation(ctx, o, format, stdout, stderr, volumeLimits...)
+}
+
+func (s inspectionShell) checkObservation(ctx context.Context, o *inspectionObservation, format string, stdout, stderr io.Writer, volumeLimits ...int) int {
+	volume := o.requested
 	if o.masterErr == nil {
 		conn, err := link.DialMasterFromEnv(s.master)
 		o.lifecycleErr = err
@@ -118,7 +127,11 @@ func (s inspectionShell) check(volume, format string, stdout, stderr io.Writer) 
 				err = nil
 			}
 			o.lifecycleErr = err
-			for _, v := range o.cluster.Volumes {
+			volumes := o.cluster.Volumes
+			if len(volumeLimits) > 0 && volumeLimits[0] > 0 && len(volumes) > volumeLimits[0] {
+				volumes = volumes[:volumeLimits[0]]
+			}
+			for _, v := range volumes {
 				if volume != "" && v.VolumeID != volume {
 					continue
 				}

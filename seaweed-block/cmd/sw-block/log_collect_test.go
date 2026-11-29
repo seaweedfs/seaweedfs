@@ -1,0 +1,533 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"github.com/seaweedfs/seaweed-block/core/rpc/control"
+	"google.golang.org/grpc"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+func TestLogCollectPlantedSecretsNeverLeaveTheBundle(t *testing.T) {
+	addr, closeMaster := startInspectionMaster(t)
+	defer closeMaster()
+	dir := t.TempDir()
+	input := filepath.Join(dir, "daemon.log")
+	stamp := time.Now().UTC().Format("2006/01/02 15:04:05.000000")
+	const token = "planted-token-7c88293bd9"
+	const private = "planted-private-key-5e700b96"
+	const auth = "authorization-planted-2b1176e08"
+	const password = "url-password-planted-1ce197ac"
+	const signing = "signing-key-planted-37cfe8cb"
+	log := fmt.Sprintf("%s safe diagnostic claim_id=claim-for-support\n%s api_token=%s\n%s replayed opaque %s\n%s -----BEGIN PRIVATE KEY-----\n%s\n-----END PRIVATE KEY-----\n", stamp, stamp, token, stamp, token, stamp, private)
+	log += fmt.Sprintf("%s Authorization: Bearer %s\n%s fetch http://support:%s@localhost/metrics\n%s repeated opaque %s\n", stamp, auth, stamp, password, stamp, password)
+	log += fmt.Sprintf("%s -jwt.signing.key=%s\n%s opaque signing value %s\n", stamp, signing, stamp, signing)
+	if err := os.WriteFile(input, []byte(log), 0600); err != nil {
+		t.Fatal(err)
+	}
+	outDir := filepath.Join(dir, "bundle")
+	var out, errout bytes.Buffer
+	code := run([]string{"shell", "-master", addr, "-server-id", "host-b", "-c", fmt.Sprintf("log.collect -out '%s' -log-file '%s' -since 15m -o json", filepath.ToSlash(outDir), filepath.ToSlash(input))}, &out, &errout)
+	if code != 0 && code != 3 {
+		t.Fatalf("collect exit%d: %s %s", code, &out, &errout)
+	}
+	var result map[string]any
+	if json.Unmarshal(out.Bytes(), &result) != nil || result["bundle_written"] != true {
+		t.Fatalf("invalid collection result: %s", &out)
+	}
+	var combined bytes.Buffer
+	entries := 0
+	err := filepath.WalkDir(outDir, func(path string, entry os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if entry.IsDir() {
+			return nil
+		}
+		entries++
+		b, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		combined.Write(b)
+		return nil
+	})
+	if err != nil || entries < 2 {
+		t.Fatalf("missing real bundle: entries%d err%v", entries, err)
+	}
+	combined.Write(out.Bytes())
+	combined.Write(errout.Bytes())
+	for _, secret := range []string{token, private, auth, password, signing} {
+		if bytes.Contains(combined.Bytes(), []byte(secret)) {
+			t.Fatalf("planted secret left collection: %q", secret)
+		}
+	}
+	for _, safe := range []string{"safe diagnostic", "claim-for-support", "REDACTED"} {
+		if !strings.Contains(combined.String(), safe) {
+			t.Fatalf("lost useful evidence %q", safe)
+		}
+	}
+	raw, _ := os.ReadFile(input)
+	if string(raw) != log {
+		t.Fatal("collector changed source log")
+	}
+}
+
+func TestLogCollectIncludesStatusAndReportsUnavailableSources(t *testing.T) {
+	addr, closeMaster := startInspectionMaster(t)
+	defer closeMaster()
+	const secret = "status-planted-credential-8b942d"
+	holder := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/status":
+			fmt.Fprintf(w, `{"VolumeID":"v1","ReplicaID":"r2","Epoch":2,"FrontendPrimaryReady":true,"Version":"test-rev","api_token":%q}`, secret)
+		case "/status/durable":
+			fmt.Fprintf(w, `{"ProcessID":"test-process","Volumes":[],"claim_id":"support-claim","credentials":{"password":%q}}`, secret)
+		case "/status/nvme":
+			fmt.Fprint(w, `{"connected":true}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer holder.Close()
+	dir := t.TempDir()
+	file := filepath.Join(dir, "daemon.log")
+	os.WriteFile(file, []byte(time.Now().UTC().Format("2006/01/02 15:04:05.000000")+" diagnostic\n"), 0600)
+	bundle := filepath.Join(dir, "bundle")
+	var out, errout bytes.Buffer
+	code := run([]string{"shell", "-master", addr, "-server-id", "host-b", "-status-addr", holder.URL, "-c", fmt.Sprintf("log.collect -out '%s' -log-file '%s'", filepath.ToSlash(bundle), filepath.ToSlash(file))}, &out, &errout)
+	if code != 3 {
+		t.Fatalf("missing filer/start flags must be incomplete: exit%d %s", code, &errout)
+	}
+	for _, name := range []string{"versions.json", "cluster.json", "cluster-check.json", "volume-001-status.json", "volume-001-durable.json", "volume-001-nvme.json", "manifest.json"} {
+		raw, err := os.ReadFile(filepath.Join(bundle, name))
+		if err != nil {
+			t.Fatalf("missing %s: %v", name, err)
+		}
+		var value any
+		if json.Unmarshal(raw, &value) != nil {
+			t.Fatalf("invalid JSON %s: %s", name, raw)
+		}
+		if bytes.Contains(raw, []byte(secret)) {
+			t.Fatalf("status secret escaped in %s", name)
+		}
+	}
+	raw, _ := os.ReadFile(filepath.Join(bundle, "volume-001-durable.json"))
+	if !bytes.Contains(raw, []byte("support-claim")) {
+		t.Fatal("lost claim identifier")
+	}
+	var m struct {
+		Artifacts []struct{ Name, State, Error string }
+	}
+	raw, _ = os.ReadFile(filepath.Join(bundle, "manifest.json"))
+	json.Unmarshal(raw, &m)
+	found := map[string]bool{}
+	for _, a := range m.Artifacts {
+		if a.State == "unavailable" {
+			found[a.Name] = a.Error != ""
+		}
+	}
+	for _, name := range []string{"volume-001-head.json", "startup-flags.json"} {
+		if !found[name] {
+			t.Fatalf("missing explicit incomplete source %s", name)
+		}
+	}
+}
+
+func TestLogCollectUsesTheWindowAndRefusesExistingOutput(t *testing.T) {
+	addr, closeMaster := startInspectionMaster(t)
+	defer closeMaster()
+	dir := t.TempDir()
+	input := filepath.Join(dir, "events.log")
+	now := time.Now().UTC()
+	text := now.Add(-time.Hour).Format("2006/01/02 15:04:05.000000") + " old record\nold continuation\n" + now.Format("2006/01/02 15:04:05.000000") + " recent record\nrecent continuation\n" + now.Add(time.Hour).Format(time.RFC3339Nano) + " future record\n"
+	os.WriteFile(input, []byte(text), 0600)
+	bundle := filepath.Join(dir, "bundle")
+	args := []string{"shell", "-master", addr, "-c", fmt.Sprintf("log.collect -out '%s' -log-file '%s' -since 1m", filepath.ToSlash(bundle), filepath.ToSlash(input))}
+	var out, errout bytes.Buffer
+	if code := run(args, &out, &errout); code != 3 {
+		t.Fatalf("partial bundle exit%d %s", code, &errout)
+	}
+	raw, err := os.ReadFile(filepath.Join(bundle, "file-001.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(raw, []byte("recent record\nrecent continuation")) || bytes.Contains(raw, []byte("old record")) || bytes.Contains(raw, []byte("future record")) {
+		t.Fatalf("wrong window: %s", raw)
+	}
+	before, _ := os.ReadFile(filepath.Join(bundle, "manifest.json"))
+	if code := run(args, &out, &errout); code != 2 {
+		t.Fatalf("existing output replaced: exit%d", code)
+	}
+	after, _ := os.ReadFile(filepath.Join(bundle, "manifest.json"))
+	if !bytes.Equal(before, after) {
+		t.Fatal("existing bundle changed")
+	}
+}
+
+func TestLogCollectReportsUnreadableAndUnboundedInputs(t *testing.T) {
+	addr, closeMaster := startInspectionMaster(t)
+	defer closeMaster()
+	for _, kind := range []string{"missing", "oversized", "unparseable", "binary"} {
+		t.Run(kind, func(t *testing.T) {
+			dir := t.TempDir()
+			input := filepath.Join(dir, "daemon.log")
+			bundle := filepath.Join(dir, "bundle")
+			var data []byte
+			switch kind {
+			case "oversized":
+				data = bytes.Repeat([]byte("x"), (4<<20)+1)
+			case "unparseable":
+				data = []byte("no timestamp and token=do-not-copy-this\n")
+			case "binary":
+				data = []byte{0xff, 0xfe, 0, 1}
+			}
+			if kind != "missing" {
+				if err := os.WriteFile(input, data, 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var out, errout bytes.Buffer
+			code := run([]string{"shell", "-master", addr, "-c", fmt.Sprintf("log.collect -out '%s' -log-file '%s'", filepath.ToSlash(bundle), filepath.ToSlash(input))}, &out, &errout)
+			if code != 3 {
+				t.Fatalf("source failure became success: exit%d %s", code, &errout)
+			}
+			raw, err := os.ReadFile(filepath.Join(bundle, "manifest.json"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var m struct {
+				Artifacts []struct{ Name, State, Error string }
+			}
+			if json.Unmarshal(raw, &m) != nil {
+				t.Fatal("manifest is not JSON")
+			}
+			found := false
+			for _, a := range m.Artifacts {
+				if a.Name == "file-001.log" {
+					found = a.State == "unavailable" && a.Error != ""
+				}
+			}
+			if !found {
+				t.Fatal("unavailable source disappeared")
+			}
+			if _, err := os.Stat(filepath.Join(bundle, "file-001.log")); !os.IsNotExist(err) {
+				t.Fatal("unsafe source was copied")
+			}
+		})
+	}
+}
+func TestLogCollectInvalidArgumentsNeverEchoSecretValues(t *testing.T) {
+	for _, args := range []string{"-unit 'bad;api_token=planted-value'", "-pid 'password=planted-value'", "-since planted-value", "-unknown planted-value"} {
+		var out, errout bytes.Buffer
+		code := run([]string{"shell", "-master", "127.0.0.1:1", "-c", "log.collect -out unused " + args}, &out, &errout)
+		if code != 2 || strings.Contains(out.String()+errout.String(), "planted-value") {
+			t.Fatalf("invalid input leaked: exit%d %s %s", code, &out, &errout)
+		}
+	}
+}
+
+func TestLogCollectKeepsLocalLogsWhenTheMasterDoesNotAnswer(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	var release sync.Once
+	releaseFixture := func() { release.Do(func() { close(done); _ = ln.Close() }) }
+	defer releaseFixture()
+	watchdog := time.AfterFunc(2*time.Second, releaseFixture)
+	defer watchdog.Stop()
+	defer ln.Close()
+	exited := make(chan struct{})
+	defer func() { releaseFixture(); <-exited }()
+	go func() {
+		defer close(exited)
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		<-done
+	}()
+	dir := t.TempDir()
+	file := filepath.Join(dir, "daemon.log")
+	bundle := filepath.Join(dir, "bundle")
+	os.WriteFile(file, []byte(time.Now().UTC().Format("2006/01/02 15:04:05.000000")+" local diagnostic\n"), 0600)
+	var out, errout bytes.Buffer
+	started := time.Now()
+	code := run([]string{"shell", "-master", ln.Addr().String(), "-timeout", "50ms", "-c", fmt.Sprintf("log.collect -out '%s' -log-file '%s'", filepath.ToSlash(bundle), filepath.ToSlash(file))}, &out, &errout)
+	if time.Since(started) > time.Second {
+		t.Fatal("collection needed the independent fixture watchdog")
+	}
+	if code != 3 {
+		t.Fatalf("stalled master result%d %s", code, &errout)
+	}
+	raw, err := os.ReadFile(filepath.Join(bundle, "file-001.log"))
+	if err != nil || !bytes.Contains(raw, []byte("local diagnostic")) {
+		t.Fatalf("master failure lost local logs: %v %s", err, raw)
+	}
+}
+
+func TestLogCollectKeepsOrdinaryWordsAndGenerationsWhileRedactingTokens(t *testing.T) {
+	addr, closeMaster := startInspectionMaster(t)
+	defer closeMaster()
+	dir := t.TempDir()
+	file := filepath.Join(dir, "daemon.log")
+	bundle := filepath.Join(dir, "bundle")
+	stamp := time.Now().UTC().Format("2006/01/02 15:04:05.000000")
+	const secret = "7e0adc2391fa44d09d6f0a77b8c2f196"
+	text := fmt.Sprintf("%s lease token is stale for volume v1 / deletion tokens=2 gen=12->13 / this is fine\n%s token=%s\n%s opaque %s\n", stamp, stamp, secret, stamp, secret)
+	text += stamp + " lease token unavailable / status remains unavailable\n"
+	os.WriteFile(file, []byte(text), 0600)
+	var out, errout bytes.Buffer
+	code := run([]string{"shell", "-master", addr, "-c", fmt.Sprintf("log.collect -out '%s' -log-file '%s'", filepath.ToSlash(bundle), filepath.ToSlash(file))}, &out, &errout)
+	if code != 3 {
+		t.Fatalf("exit%d %s", code, &errout)
+	}
+	raw, err := os.ReadFile(filepath.Join(bundle, "file-001.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, safe := range []string{stamp, "this is fine", "gen=12->13", "status remains unavailable"} {
+		if !bytes.Contains(raw, []byte(safe)) {
+			t.Fatalf("ordinary evidence %q destroyed: %s", safe, raw)
+		}
+	}
+	if bytes.Contains(raw, []byte(secret)) {
+		t.Fatalf("planted token escaped: %s", raw)
+	}
+}
+
+// Each case teaches the collector exactly one credential, without another
+// format accidentally supplying its value to discovery.
+func TestLogCollectRecognizedCredentialFormsNeverLeaveTheBundle(t *testing.T) {
+	cases := []struct{ name, record, status, secret string }{
+		{"short flag", `--password pw6abc`, "", "pw6abc"},
+		{"embedded authorization", `{"Authorization":"Bearer embed-auth-376123"}`, "", "embed-auth-376123"},
+		{"structured authorization", "diagnostic", `{"Authorization":"Basic structured-auth-82791"}`, "structured-auth-82791"},
+		{"equals argv", "diagnostic", `["daemon","--password=multi word credential-82731"]`, "multi word credential-82731"},
+		{"incomplete quoted", `password="incomplete credential-93812`, "", "incomplete credential-93812"},
+		{"incomplete escape", `password="incomplete escaped-371982\`, "", "incomplete escaped-371982"},
+		{"escaped pem", `{"message":"-----BEGIN PRIVATE KEY-----\nbody-planted-894123\n-----END PRIVATE KEY-----"}`, "", "body-planted-894123"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			addr, closeMaster := startInspectionMaster(t)
+			defer closeMaster()
+			holder := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if tc.status != "" {
+					fmt.Fprint(w, tc.status)
+				} else {
+					fmt.Fprint(w, `{}`)
+				}
+			}))
+			defer holder.Close()
+			dir := t.TempDir()
+			file := filepath.Join(dir, "daemon.log")
+			bundle := filepath.Join(dir, "bundle")
+			stamp := time.Now().UTC().Format("2006/01/02 15:04:05.000000")
+			text := stamp + " " + tc.record + "\n" + stamp + " opaque repeat " + tc.secret + "\n"
+			if err := os.WriteFile(file, []byte(text), 0600); err != nil {
+				t.Fatal(err)
+			}
+			var out, errout bytes.Buffer
+			code := run([]string{"shell", "-master", addr, "-server-id", "host-b", "-status-addr", holder.URL, "-c", fmt.Sprintf("log.collect -out '%s' -log-file '%s'", filepath.ToSlash(bundle), filepath.ToSlash(file))}, &out, &errout)
+			if code != 3 {
+				t.Fatalf("exit%d %s", code, &errout)
+			}
+			count := 0
+			err := filepath.WalkDir(bundle, func(p string, e os.DirEntry, err error) error {
+				if err != nil {
+					return err
+				}
+				if e.IsDir() {
+					return nil
+				}
+				count++
+				raw, err := os.ReadFile(p)
+				if err != nil {
+					return err
+				}
+				if bytes.Contains(raw, []byte(tc.secret)) {
+					t.Errorf("credential survived in %s", e.Name())
+				}
+				return nil
+			})
+			if err != nil || count < 2 {
+				t.Fatalf("missing bundle: %d %v", count, err)
+			}
+			if strings.Contains(out.String()+errout.String(), tc.secret) {
+				t.Fatal("credential escaped command output")
+			}
+		})
+	}
+}
+
+func TestLogCollectPreservesExactLargeJSONNumbers(t *testing.T) {
+	addr, closeMaster := startInspectionMaster(t)
+	defer closeMaster()
+	holder := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"generation":18446744073709551615,"position":9007199254740993,"token":"number-test-credential"}`)
+	}))
+	defer holder.Close()
+	dir := t.TempDir()
+	file := filepath.Join(dir, "daemon.log")
+	bundle := filepath.Join(dir, "bundle")
+	os.WriteFile(file, []byte(time.Now().UTC().Format("2006/01/02 15:04:05.000000")+" safe\n"), 0600)
+	var out, errout bytes.Buffer
+	code := run([]string{"shell", "-master", addr, "-server-id", "host-b", "-status-addr", holder.URL, "-c", fmt.Sprintf("log.collect -out '%s' -log-file '%s'", filepath.ToSlash(bundle), filepath.ToSlash(file))}, &out, &errout)
+	if code != 3 {
+		t.Fatalf("exit%d %s", code, &errout)
+	}
+	raw, err := os.ReadFile(filepath.Join(bundle, "volume-001-status.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got struct {
+		Generation uint64
+		Position   uint64
+		Token      string
+	}
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Generation != 18446744073709551615 || got.Position != 9007199254740993 || got.Token != "[REDACTED]" {
+		t.Fatalf("changed numeric evidence: %s", raw)
+	}
+}
+
+func TestLogCollectRefusesExhaustedCredentialDiscovery(t *testing.T) {
+	addr, closeMaster := startInspectionMaster(t)
+	defer closeMaster()
+	dir := t.TempDir()
+	file := filepath.Join(dir, "daemon.log")
+	bundle := filepath.Join(dir, "bundle")
+	stamp := time.Now().UTC().Format("2006/01/02 15:04:05.000000")
+	text := strings.Repeat(stamp+" token=repeat\n", 4097) + stamp + " token=last-planted-73821\n" + stamp + " opaque last-planted-73821\n"
+	os.WriteFile(file, []byte(text), 0600)
+	var out, errout bytes.Buffer
+	code := run([]string{"shell", "-master", addr, "-c", fmt.Sprintf("log.collect -out '%s' -log-file '%s'", filepath.ToSlash(bundle), filepath.ToSlash(file))}, &out, &errout)
+	if code != 1 {
+		t.Fatalf("incomplete credential discovery wrote a bundle: exit%d", code)
+	}
+	if _, err := os.Stat(bundle); !os.IsNotExist(err) {
+		t.Fatal("discovery overflow wrote output")
+	}
+}
+
+func TestLogCollectDiscoversCredentialsBeforeTheTimeWindow(t *testing.T) {
+	addr, closeMaster := startInspectionMaster(t)
+	defer closeMaster()
+	dir := t.TempDir()
+	file := filepath.Join(dir, "daemon.log")
+	bundle := filepath.Join(dir, "bundle")
+	now := time.Now().UTC()
+	stamp := now.Format("2006/01/02 15:04:05.000000")
+	old := now.Add(-time.Hour).Format("2006/01/02 15:04:05.000000")
+	const secret = "window-body-923817"
+	text := old + " -----BEGIN PRIVATE KEY-----\n" + stamp + " " + secret + "\n" + stamp + " -----END PRIVATE KEY-----\n" + stamp + " opaque " + secret + "\n" + old + " old diagnostic\n"
+	os.WriteFile(file, []byte(text), 0600)
+	var out, errout bytes.Buffer
+	code := run([]string{"shell", "-master", addr, "-c", fmt.Sprintf("log.collect -out '%s' -log-file '%s' -since 1m", filepath.ToSlash(bundle), filepath.ToSlash(file))}, &out, &errout)
+	if code != 3 {
+		t.Fatalf("exit%d %s", code, &errout)
+	}
+	raw, err := os.ReadFile(filepath.Join(bundle, "file-001.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(raw, []byte(secret)) || bytes.Contains(raw, []byte("old diagnostic")) {
+		t.Fatal("window leaked key body or retained an old record")
+	}
+}
+
+func TestLogCollectDiscoversCredentialsInSourcesBeyondTheArtifactBudget(t *testing.T) {
+	addr, closeMaster := startInspectionMaster(t)
+	defer closeMaster()
+	dir := t.TempDir()
+	bundle := filepath.Join(dir, "bundle")
+	stamp := time.Now().UTC().Format("2006/01/02 15:04:05.000000")
+	const secret = "budget-planted-381927"
+	line := stamp + " " + strings.Repeat(" ", 65500) + "\n"
+	text := stamp + " opaque " + secret + "\n" + strings.Repeat(line, 63)
+	text += strings.Repeat(" ", (4<<20)-len(text)-1) + "\n"
+	command := fmt.Sprintf("log.collect -out '%s'", filepath.ToSlash(bundle))
+	for i := 0; i < 8; i++ {
+		file := filepath.Join(dir, fmt.Sprintf("log%d", i))
+		if err := os.WriteFile(file, []byte(text), 0600); err != nil {
+			t.Fatal(err)
+		}
+		command += fmt.Sprintf(" -log-file '%s'", filepath.ToSlash(file))
+	}
+	file := filepath.Join(dir, "flags.log")
+	os.WriteFile(file, []byte(stamp+" --password="+secret+"\n"), 0600)
+	command += fmt.Sprintf(" -log-file '%s'", filepath.ToSlash(file))
+	var out, errout bytes.Buffer
+	code := run([]string{"shell", "-master", addr, "-timeout", "1m", "-c", command}, &out, &errout)
+	if code != 3 {
+		t.Fatalf("exit%d %s", code, &errout)
+	}
+	raw, err := os.ReadFile(filepath.Join(bundle, "file-001.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(raw, []byte(secret)) {
+		t.Fatal("discarding later source lost credential discovery")
+	}
+	if _, err := os.Stat(filepath.Join(bundle, "file-009.log")); !os.IsNotExist(err) {
+		t.Fatal("artifact byte limit was not preserved")
+	}
+}
+
+type logCollectCountedInventory struct {
+	inspectionControlServer
+	reads atomic.Int32
+}
+
+func (s *logCollectCountedInventory) GetClusterStatus(ctx context.Context, q *control.GetClusterStatusRequest) (*control.ClusterStatusResponse, error) {
+	s.reads.Add(1)
+	return s.inspectionControlServer.GetClusterStatus(ctx, q)
+}
+func TestLogCollectUsesOneInventoryForChecksAndVolumeArtifacts(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := grpc.NewServer()
+	counted := &logCollectCountedInventory{}
+	control.RegisterClusterEvidenceServiceServer(server, counted)
+	control.RegisterWorkspaceServiceServer(server, counted)
+	go server.Serve(ln)
+	defer server.Stop()
+	defer ln.Close()
+	dir := t.TempDir()
+	file := filepath.Join(dir, "daemon.log")
+	bundle := filepath.Join(dir, "bundle")
+	os.WriteFile(file, []byte(time.Now().UTC().Format("2006/01/02 15:04:05.000000")+" safe\n"), 0600)
+	var out, errout bytes.Buffer
+	code := run([]string{"shell", "-master", ln.Addr().String(), "-c", fmt.Sprintf("log.collect -out '%s' -log-file '%s'", filepath.ToSlash(bundle), filepath.ToSlash(file))}, &out, &errout)
+	if code != 3 {
+		t.Fatalf("exit%d %s", code, &errout)
+	}
+	if counted.reads.Load() != 1 {
+		t.Fatalf("bundle used %d inventories", counted.reads.Load())
+	}
+	for _, name := range []string{"cluster.json", "cluster-check.json"} {
+		raw, err := os.ReadFile(filepath.Join(bundle, name))
+		if err != nil || !json.Valid(raw) {
+			t.Fatalf("missing inventory/check artifact %s: %v", name, err)
+		}
+	}
+}
