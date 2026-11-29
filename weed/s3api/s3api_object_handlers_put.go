@@ -183,7 +183,13 @@ func (s3a *S3ApiServer) PutObjectHandler(w http.ResponseWriter, r *http.Request)
 	}
 
 	objectContentType := r.Header.Get("Content-Type")
-	if strings.HasSuffix(object, "/") && r.ContentLength <= 1024 {
+	if strings.HasSuffix(object, "/") {
+		// A body declared larger than a marker holds is refused before any of it
+		// is read. One of unknown length is checked as it is read, below.
+		if directoryMarkerBodySize(r) > maxDirectoryMarkerContentSize {
+			s3err.WriteErrorResponse(w, r, s3err.ErrEntityTooLarge)
+			return
+		}
 		// The filer mkdir below would implicitly create a missing bucket, so gate it
 		// on the same auto-create policy as regular uploads.
 		if err := s3a.checkBucket(r, bucket); err == s3err.ErrNoSuchBucket {
@@ -229,11 +235,12 @@ func (s3a *S3ApiServer) PutObjectHandler(w http.ResponseWriter, r *http.Request)
 			fullDirPath = fullDirPath + "/" + dirName
 		}
 
-		// Read any content through dataReader (handles chunked encoding properly)
+		// Read any content through dataReader (handles chunked encoding properly),
+		// never more than a marker holds plus the byte that proves it too large.
 		var dirContent []byte
 		if r.ContentLength != 0 {
 			var readErr error
-			dirContent, readErr = io.ReadAll(dataReader)
+			dirContent, readErr = io.ReadAll(io.LimitReader(dataReader, maxDirectoryMarkerContentSize+1))
 			if readErr != nil {
 				glog.Errorf("PutObjectHandler: failed to read directory marker content %s/%s: %v", bucket, object, readErr)
 				if strings.Contains(readErr.Error(), s3err.ErrMsgContentSha256Mismatch) {
@@ -243,6 +250,10 @@ func (s3a *S3ApiServer) PutObjectHandler(w http.ResponseWriter, r *http.Request)
 				} else {
 					s3err.WriteErrorResponse(w, r, s3err.ErrInternalError)
 				}
+				return
+			}
+			if len(dirContent) > maxDirectoryMarkerContentSize {
+				s3err.WriteErrorResponse(w, r, s3err.ErrEntityTooLarge)
 				return
 			}
 		}
@@ -471,6 +482,25 @@ func (s3a *S3ApiServer) PutObjectHandler(w http.ResponseWriter, r *http.Request)
 	stats_collect.S3UploadedObjectsCounter.WithLabelValues(bucket).Inc()
 
 	writeSuccessResponseEmpty(w, r)
+}
+
+// maxDirectoryMarkerContentSize is the most content a "dir/" key can carry. The
+// key is stored as the filer directory itself, its content inline in the entry,
+// where every listing of the parent and every metadata subscriber receives it.
+// The regular upload path cannot take a larger body either: it names the entry
+// by the last path element, so "dir/" would land on the object "dir/dir".
+const maxDirectoryMarkerContentSize = 1024
+
+// directoryMarkerBodySize is the length the body of a "dir/" PUT declares, or -1
+// when it declares none. An aws-chunked body counts by its decoded length, which
+// getRequestDataReader holds it to, not by the encoded Content-Length.
+func directoryMarkerBodySize(r *http.Request) int64 {
+	if isAwsChunkedUpload(r) {
+		if decoded, ok := decodedContentLength(r); ok {
+			return decoded
+		}
+	}
+	return r.ContentLength
 }
 
 func (s3a *S3ApiServer) withObjectWriteLock(bucket, object string, preconditionFn func() s3err.ErrorCode, fn func() s3err.ErrorCode) s3err.ErrorCode {
