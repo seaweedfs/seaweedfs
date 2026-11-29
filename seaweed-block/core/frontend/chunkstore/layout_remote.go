@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -58,12 +59,18 @@ type LayoutRemote struct {
 	// abandoned is set by the engine when a cut ends without a commit
 	// (Abort): the next call drops the session and the pending name.
 	abandoned atomic.Bool
-	// checked is the (session, root) whose commit's object check passed
-	// (CheckCommit), in that open session: CASHead skips the lookups only for
-	// exactly that pair. A new session has a new id, so it never matches.
+	// checked is the commit whose object check passed (CheckCommit), in
+	// that open session: the expected version and next HEAD it was asked
+	// for, and its prepared request (manifests, root and segments written,
+	// plan). CASHead reuses that preparation and skips the lookups only for
+	// a call of exactly that session, version and next HEAD, on every
+	// attempt of that session. A new session has a new id, so it never
+	// matches.
 	checked struct {
-		session string
-		root    layout.RootName
+		session  string
+		expected storage.ChunkHeadVersion
+		next     storage.ChunkHead
+		req      layout.CommitRequest
 	}
 	pending *pendingSnapshot
 	// snapErr is why the last commit could not name its snapshot (the cut
@@ -333,37 +340,42 @@ func (l *LayoutRemote) manifest(ctx context.Context, rn layout.RootName) (map[ui
 // a foreign claim or detached/deleted state remains a final refusal.
 // prepareCommitLocked reads HEAD and builds next's commit request in the
 // open session, its root and segments written (CASHead and CheckCommit).
-func (l *LayoutRemote) prepareCommitLocked(ctx context.Context, expected storage.ChunkHeadVersion, next storage.ChunkHead) (layout.Head, layout.CommitRequest, error) {
+func (l *LayoutRemote) prepareCommitLocked(ctx context.Context, expected storage.ChunkHeadVersion, next storage.ChunkHead) (layout.Head, layout.CommitRequest, bool, error) {
 	l.takeAbandonLocked()
 	if expected.Epoch != l.me.Epoch || next.Epoch != l.me.Epoch {
-		return layout.Head{}, layout.CommitRequest{}, storage.ErrChunkHeadPrecondition
+		return layout.Head{}, layout.CommitRequest{}, false, storage.ErrChunkHeadPrecondition
 	}
 	h, found, err := l.st.ReadHead(ctx)
 	if err != nil {
-		return layout.Head{}, layout.CommitRequest{}, err
+		return layout.Head{}, layout.CommitRequest{}, false, err
 	}
 	if !found {
-		return layout.Head{}, layout.CommitRequest{}, layout.ErrHeadAbsent
+		return layout.Head{}, layout.CommitRequest{}, false, layout.ErrHeadAbsent
 	}
 	l.viewLocked(h)
 	if expected.Gen != l.visible {
-		return layout.Head{}, layout.CommitRequest{}, storage.ErrChunkHeadPrecondition
+		return layout.Head{}, layout.CommitRequest{}, false, storage.ErrChunkHeadPrecondition
+	}
+	if l.isCheckedLocked(expected, next) {
+		// The checked commit, in its still open session: its manifests, root
+		// and segments are already prepared and its plan built.
+		return h, l.checked.req, true, nil
 	}
 	prev, nextM, err := l.manifests(ctx, h, next)
 	if err != nil {
-		return layout.Head{}, layout.CommitRequest{}, err
+		return layout.Head{}, layout.CommitRequest{}, false, err
 	}
 	if err := l.openSessionLocked(ctx); err != nil {
-		return layout.Head{}, layout.CommitRequest{}, err
+		return layout.Head{}, layout.CommitRequest{}, false, err
 	}
 	if err := l.writeRootLocked(ctx, nextM); err != nil {
-		return layout.Head{}, layout.CommitRequest{}, err
+		return layout.Head{}, layout.CommitRequest{}, false, err
 	}
 	req := layout.CommitRequest{Session: l.session, Prev: prev, Next: nextM, Position: next.RemoteLSN, State: layout.StateLive}
 	if next.State == "detached" {
 		req.State = layout.StateDetached
 	}
-	return h, req, nil
+	return h, req, false, nil
 }
 
 // CheckCommit runs the object check of next's commit (every new chunk,
@@ -375,15 +387,23 @@ func (l *LayoutRemote) prepareCommitLocked(ctx context.Context, expected storage
 func (l *LayoutRemote) CheckCommit(ctx context.Context, expected storage.ChunkHeadVersion, next storage.ChunkHead) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	l.checked.session, l.checked.root = "", layout.RootName{}
-	h, req, err := l.prepareCommitLocked(ctx, expected, next)
+	l.takeAbandonLocked()
+	if l.isCheckedLocked(expected, next) {
+		// Already checked in this open session (a re-proposal after an
+		// unknown outcome): the check holds for every attempt of the
+		// session, and redoing it would look up every object again.
+		return nil
+	}
+	l.clearCheckedLocked()
+	h, req, _, err := l.prepareCommitLocked(ctx, expected, next)
 	if err != nil {
 		return err
 	}
-	root, err := layout.CommitRoot(req.Next)
+	plan, err := layout.PlanCommit(l.vol.Name, req, true)
 	if err != nil {
 		return err
 	}
+	req.Plan = &plan
 	if err := layout.CheckCommitObjects(ctx, h, l.st, l.vol.Name, l.me, req); err != nil {
 		if errors.Is(err, layout.ErrNotPrepared) {
 			l.forceView = true // as CASHead: the re-read drops what the ended session staged
@@ -391,21 +411,90 @@ func (l *LayoutRemote) CheckCommit(ctx context.Context, expected storage.ChunkHe
 		}
 		return layoutRemoteErr(err)
 	}
-	l.checked.session, l.checked.root = req.Session, root
+	l.checked.session, l.checked.expected, l.checked.next, l.checked.req = req.Session, expected, cloneChunkHead(next), req
 	return nil
+}
+
+// cloneChunkHead copies h with its maps and pointer, so a later change by
+// the caller to what it passed cannot make another next HEAD compare equal.
+func cloneChunkHead(h storage.ChunkHead) storage.ChunkHead {
+	if h.Chunks != nil {
+		c := make(map[uint64]storage.ChunkRef, len(h.Chunks))
+		for i, r := range h.Chunks {
+			c[i] = r
+		}
+		h.Chunks = c
+	}
+	if h.Segments != nil {
+		c := make(map[uint64]storage.ChunkSegment, len(h.Segments))
+		for i, sg := range h.Segments {
+			c[i] = sg
+		}
+		h.Segments = c
+	}
+	if h.DetachedBy != nil {
+		d := *h.DetachedBy
+		h.DetachedBy = &d
+	}
+	return h
+}
+
+// commitStepLocked runs one attempt of req's commit (its plan built) as one
+// HEAD step: the HEAD read, the step and the conditional write, bounded by
+// the caller's step budget.
+func (l *LayoutRemote) commitStepLocked(ctx context.Context, req layout.CommitRequest) (layout.Head, error) {
+	step, cancel := headStep(ctx)
+	defer cancel()
+	return layout.RunCommit(step, l.st, l.st, l.vol.Name, l.me, req, layout.CauseCommit)
+}
+
+// isCheckedLocked reports whether expected and next are exactly the checked
+// commit, in its still open session.
+func (l *LayoutRemote) isCheckedLocked(expected storage.ChunkHeadVersion, next storage.ChunkHead) bool {
+	c := &l.checked
+	return c.session != "" && c.session == l.session && c.expected == expected && reflect.DeepEqual(c.next, next)
+}
+
+// clearCheckedLocked forgets the checked commit.
+func (l *LayoutRemote) clearCheckedLocked() {
+	l.checked.session, l.checked.expected, l.checked.next, l.checked.req = "", storage.ChunkHeadVersion{}, storage.ChunkHead{}, layout.CommitRequest{}
+}
+
+// BoundsHeadStep: CASHead bounds its own HEAD step by
+// storage.ChunkHeadStepBudget (storage.ChunkHeadStepBounder), so its
+// preparation runs under the caller's budget.
+func (l *LayoutRemote) BoundsHeadStep() bool { return true }
+
+// headStep is the context of one HEAD step: ctx bounded by the step budget
+// the caller set, or ctx itself when none is set (the caller bounds the
+// whole call).
+func headStep(ctx context.Context) (context.Context, context.CancelFunc) {
+	if d, ok := storage.ChunkHeadStepBudget(ctx); ok {
+		return context.WithTimeout(ctx, d)
+	}
+	return ctx, func() {}
 }
 
 func (l *LayoutRemote) CASHead(ctx context.Context, expected storage.ChunkHeadVersion, next storage.ChunkHead) (uint64, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	h, req, err := l.prepareCommitLocked(ctx, expected, next)
+	// The checked commit's preparation is reused on every attempt of this
+	// session; any other commit is prepared and planned (with its lookups)
+	// here. Either way the preparation runs under ctx, the caller's budget:
+	// only each attempt's HEAD step is bounded by the step budget.
+	h, req, reused, err := l.prepareCommitLocked(ctx, expected, next)
 	if err != nil {
 		return 0, err
 	}
-	if root, rerr := layout.CommitRoot(req.Next); rerr == nil && l.checked.session != "" && l.checked.session == req.Session && l.checked.root == root {
+	if reused {
 		req.ObjectsChecked = true
+	} else {
+		plan, err := layout.PlanCommit(l.vol.Name, req, true)
+		if err != nil {
+			return 0, layoutRemoteErr(err)
+		}
+		req.Plan = &plan
 	}
-	l.checked.session, l.checked.root = "", layout.RootName{}
 	if l.pending != nil {
 		if err := layout.CheckSnapshot(l.pending.name, l.pending.meta); err != nil {
 			// A name or facts the commit would refuse: the cut commits
@@ -422,18 +511,20 @@ func (l *LayoutRemote) CASHead(ctx context.Context, expected storage.ChunkHeadVe
 	// keeps a busy operator from starving the holder's cut indefinitely.
 	const maxMetadataCommitAttempts = 4
 	for attempt := 0; attempt < maxMetadataCommitAttempts; attempt++ {
-		got, err = layout.RunCommit(ctx, l.st, l.st, l.vol.Name, l.me, req, layout.CauseCommit)
+		got, err = l.commitStepLocked(ctx, req)
 		if err != nil && req.Snapshot != "" && snapshotRefusal(err) {
 			// This snapshot cannot be named; the cut still commits unnamed and
 			// the request gets the typed refusal.
 			l.snapErr, l.pending = err, nil
 			req.Snapshot, req.Meta = "", layout.SnapshotMeta{}
-			got, err = layout.RunCommit(ctx, l.st, l.st, l.vol.Name, l.me, req, layout.CauseCommit)
+			got, err = l.commitStepLocked(ctx, req)
 		}
 		if !errors.Is(err, layout.ErrPrecondition) {
 			break
 		}
-		cur, found, readErr := l.st.ReadHead(ctx)
+		step, cancel := headStep(ctx)
+		cur, found, readErr := l.st.ReadHead(step)
+		cancel()
 		if readErr != nil {
 			return 0, layoutRemoteErr(readErr)
 		}
@@ -471,6 +562,7 @@ func (l *LayoutRemote) CASHead(ctx context.Context, expected storage.ChunkHeadVe
 	}
 	l.session, l.pending, l.lastCommit = "", nil, got
 	l.ownGen, l.visible, l.seen = got.Gen, got.Gen, imageOf(got)
+	l.clearCheckedLocked() // the session is closed: its check covers nothing more
 	return got.Gen, nil
 }
 

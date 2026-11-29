@@ -22,6 +22,22 @@ func validateHeadCoolingWindow(window time.Duration) error {
 
 type chunkCASCountKey struct{}
 
+type chunkHeadStepBudgetKey struct{}
+
+// WithChunkHeadStepBudget is ctx carrying d as the HEAD step budget a
+// remote that bounds its own HEAD step applies (ChunkHeadStepBudget).
+func WithChunkHeadStepBudget(ctx context.Context, d time.Duration) context.Context {
+	return context.WithValue(ctx, chunkHeadStepBudgetKey{}, d)
+}
+
+// ChunkHeadStepBudget is the bound a remote that bounds its own HEAD step
+// (ChunkHeadStepBounder) applies around each attempt's HEAD read and
+// conditional write; ok is false when no step budget was set.
+func ChunkHeadStepBudget(ctx context.Context) (time.Duration, bool) {
+	d, ok := ctx.Value(chunkHeadStepBudgetKey{}).(time.Duration)
+	return d, ok
+}
+
 // WithChunkCASAccounting counts actual CAS attempts through final publication
 // and its settlement. Reusing its context preserves the same operation scope.
 func WithChunkCASAccounting(ctx context.Context) (context.Context, func() uint64) {
@@ -33,12 +49,22 @@ func WithChunkCASAccounting(ctx context.Context) (context.Context, func() uint64
 	return ctx, counter.Load
 }
 
+// casChunkHead bounds a HEAD CAS by chunkHeadOperationTimeout: around the
+// HEAD step only for a remote that bounds that step itself (its preparation
+// runs under ctx, the caller's budget), around the whole call otherwise.
+// The whole-call bound is the default for a remote with no preparation
+// before its step (the in-memory remote), not a second design for a remote
+// that prepares. Either way no write of this CAS lands later than the bound
+// after it was issued, which the HEAD cooling window relies on.
 func casChunkHead(ctx context.Context, remote chunkRemote, expected chunkHeadVersion, next chunkHead) (uint64, error) {
-	ctx, cancel := context.WithTimeout(ctx, chunkHeadOperationTimeout)
-	defer cancel()
 	if counter, _ := ctx.Value(chunkCASCountKey{}).(*atomic.Uint64); counter != nil {
 		counter.Add(1)
 	}
+	if b, ok := remote.(chunkHeadStepBounder); ok && b.BoundsHeadStep() {
+		return remote.CASHead(WithChunkHeadStepBudget(ctx, chunkHeadOperationTimeout), expected, next)
+	}
+	ctx, cancel := context.WithTimeout(ctx, chunkHeadOperationTimeout)
+	defer cancel()
 	return remote.CASHead(ctx, expected, next)
 }
 

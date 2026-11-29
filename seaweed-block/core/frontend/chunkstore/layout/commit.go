@@ -51,6 +51,10 @@ type CommitRequest struct {
 	// session and root, in the same open session: RunCommit then skips the
 	// object lookups. The caller keys it to exactly (session, root).
 	ObjectsChecked bool
+	// Plan, when set, is PlanCommit of this request built beforehand (with
+	// lookups unless ObjectsChecked), so no attempt of the commit rebuilds
+	// it. The caller keys it to exactly this request.
+	Plan *CommitPlan
 }
 
 // CommitRoot is the root a commit of next names.
@@ -80,22 +84,6 @@ func newOwn(vol string, prev, next map[uint64]Ref) map[uint64]Ref {
 		}
 	}
 	return out
-}
-
-// addedForeign returns an index of next holding another volume's chunk
-// that prev does not hold at that index (the smallest, for a stable
-// refusal). Another volume is told by identity, name and id: a volume
-// re-created under this name is another volume.
-func addedForeign(vol string, id VolumeID, prev, next map[uint64]Ref) (uint64, bool) {
-	var found bool
-	var at uint64
-	for i, r := range next {
-		own := r.Owner == vol && r.OwnerID == id
-		if !own && prev[i] != r && (!found || i < at) {
-			found, at = true, i
-		}
-	}
-	return at, found
 }
 
 // Commit is transition 4 as a pure step on HEAD: for the holder at HEAD's
@@ -163,6 +151,103 @@ func (h Head) Commit(me HolderID, session string, root RootName, position uint64
 	return next, true, nil
 }
 
+// CommitPlan is what a commit of a request computes from the request
+// alone: the new root and its segments, the root of Prev, the owners of the
+// entries that changed (for the foreign-reference check), and, when the
+// object lookups run, the objects to look up in order. It is built once per
+// request, outside the conditional HEAD update, so that update's step does no
+// work that grows with the chunk count, on any attempt.
+type CommitPlan struct {
+	root      RootName
+	segs      map[SegName][]byte
+	base      RootName
+	prevEmpty bool
+	owners    []changedOwner
+	lookups   bool
+	rels      []string
+}
+
+// changedOwner is one owner of the entries of Next that differ from Prev at
+// the same index, with the smallest such index it holds.
+type changedOwner struct {
+	owner string
+	id    VolumeID
+	first uint64
+}
+
+// PlanCommit builds req's plan for vol; lookups says whether the plan carries
+// the objects to look up (RunCommitPlanned refuses an unchecked request
+// without them).
+func PlanCommit(vol string, req CommitRequest, lookups bool) (CommitPlan, error) {
+	root, segs, err := rootOf(req.Next)
+	if err != nil {
+		return CommitPlan{}, err
+	}
+	base, _, err := rootOf(req.Prev)
+	if err != nil {
+		return CommitPlan{}, err
+	}
+	p := CommitPlan{root: root, segs: segs, base: base, prevEmpty: len(req.Prev) == 0, lookups: lookups}
+	type key struct {
+		owner string
+		id    VolumeID
+	}
+	first := map[key]uint64{}
+	for i, r := range req.Next {
+		if req.Prev[i] == r {
+			continue
+		}
+		k := key{r.Owner, r.OwnerID}
+		if at, ok := first[k]; !ok || i < at {
+			first[k] = i
+		}
+	}
+	for k, at := range first {
+		p.owners = append(p.owners, changedOwner{owner: k.owner, id: k.id, first: at})
+	}
+	sort.Slice(p.owners, func(a, b int) bool { return p.owners[a].first < p.owners[b].first })
+	if lookups {
+		chunks := newOwn(vol, req.Prev, req.Next)
+		idx := make([]uint64, 0, len(chunks))
+		for i := range chunks {
+			idx = append(idx, i)
+		}
+		sort.Slice(idx, func(a, b int) bool { return idx[a] < idx[b] })
+		for _, i := range idx {
+			p.rels = append(p.rels, chunks[i].Chunk.Path())
+		}
+		names := make([]SegName, 0, len(segs))
+		for n := range segs {
+			names = append(names, n)
+		}
+		sort.Slice(names, func(a, b int) bool { return names[a].Shard < names[b].Shard })
+		for _, n := range names {
+			p.rels = append(p.rels, n.Path())
+		}
+		p.rels = append(p.rels, root.Path())
+	}
+	return p, nil
+}
+
+// Root is the root the planned commit names.
+func (p CommitPlan) Root() RootName { return p.root }
+
+// foreignAt returns an index of next holding another volume's chunk that
+// prev does not hold at that index (the smallest, for a stable refusal),
+// from the plan's changed owners. Another volume is told by identity, name
+// and id: a volume re-created under this name is another volume.
+func (p CommitPlan) foreignAt(vol string, id VolumeID) (uint64, bool) {
+	// The owners are distinct and ordered by their smallest changed index,
+	// and at most one of them is this volume, so the first foreign owner is
+	// one of the first two.
+	for i := 0; i < len(p.owners) && i < 2; i++ {
+		if o := p.owners[i]; !(o.owner == vol && o.id == id) {
+			return o.first, true
+		}
+	}
+	return 0, false
+}
+
 // RunCommit checks that every object the new root reaches is written by
 // this session and unmarked (the new chunks of this volume against HEAD's
 // current root, every segment, the root: see EnsureObject), then commits
@@ -173,13 +258,25 @@ func (h Head) Commit(me HolderID, session string, root RootName, position uint64
 // reads HEAD after an unknown outcome: detached at its claim means stopped;
 // it never resumes serving without that read.
 func RunCommit(ctx context.Context, st HeadStore, os ObjectStore, vol string, me HolderID, req CommitRequest, cause HeadWriteCause) (Head, error) {
-	root, segs, err := rootOf(req.Next)
+	plan, err := req.planned(vol, !req.ObjectsChecked)
 	if err != nil {
 		return Head{}, err
 	}
 	return runTransition(ctx, st, cause, func(h Head) (Head, bool, error) {
-		return commitChecked(ctx, h, os, vol, me, req, root, segs, !req.ObjectsChecked)
+		return commitChecked(ctx, h, os, vol, me, req, plan, !req.ObjectsChecked)
 	})
+}
+
+// planned returns req's plan: req.Plan when set, else built here. A plan
+// without its object lookups is refused when lookups must run.
+func (req CommitRequest) planned(vol string, lookups bool) (CommitPlan, error) {
+	if req.Plan == nil {
+		return PlanCommit(vol, req, lookups)
+	}
+	if lookups && !req.Plan.lookups {
+		return CommitPlan{}, errors.New("layout: an unchecked commit needs a plan with its object lookups")
+	}
+	return *req.Plan, nil
 }
 
 // CheckCommitObjects runs RunCommit's checks of req against h, the object
@@ -188,18 +285,20 @@ func RunCommit(ctx context.Context, st HeadStore, os ObjectStore, vol string, me
 // no cleaning can begin while the session is open, so what it found holds
 // until that session's commit. A commit already applied passes.
 func CheckCommitObjects(ctx context.Context, h Head, os ObjectStore, vol string, me HolderID, req CommitRequest) error {
-	root, segs, err := rootOf(req.Next)
+	plan, err := req.planned(vol, true)
 	if err != nil {
 		return err
 	}
-	_, _, err = commitChecked(ctx, h, os, vol, me, req, root, segs, true)
+	_, _, err = commitChecked(ctx, h, os, vol, me, req, plan, true)
 	return err
 }
 
 // commitChecked is the commit of req against h after its checks; lookups
-// says whether the object lookups run.
-func commitChecked(ctx context.Context, h Head, os ObjectStore, vol string, me HolderID, req CommitRequest, root RootName, segs map[SegName][]byte, lookups bool) (Head, bool, error) {
-	if next, changed, err := h.Commit(me, req.Session, root, req.Position, req.Snapshot, req.Meta, req.State); err != nil || !changed {
+// says whether the object lookups run. Apart from those lookups, its work
+// does not grow with the chunk count: everything computed from the request
+// alone is in plan.
+func commitChecked(ctx context.Context, h Head, os ObjectStore, vol string, me HolderID, req CommitRequest, plan CommitPlan, lookups bool) (Head, bool, error) {
+	if next, changed, err := h.Commit(me, req.Session, plan.root, req.Position, req.Snapshot, req.Meta, req.State); err != nil || !changed {
 		return next, changed, err // refused, or already applied: no lookups
 	}
 	// The base is HEAD's current root. Before any commit there is none
@@ -207,46 +306,26 @@ func commitChecked(ctx context.Context, h Head, os ObjectStore, vol string, me H
 	// empty image, which is a real root) the previous manifest must
 	// build to it.
 	if h.Current == nil {
-		if len(req.Prev) > 0 {
+		if !plan.prevEmpty {
 			return Head{}, false, ErrStaleBase
 		}
-	} else {
-		base, _, err := rootOf(req.Prev)
-		if err != nil {
-			return Head{}, false, err
-		}
-		if base != *h.Current {
-			return Head{}, false, ErrStaleBase
-		}
+	} else if plan.base != *h.Current {
+		return Head{}, false, ErrStaleBase
 	}
-	if i, ok := addedForeign(vol, h.VolumeID, req.Prev, req.Next); ok {
+	if i, ok := plan.foreignAt(vol, h.VolumeID); ok {
 		return Head{}, false, fmt.Errorf("%w: index %d names %s's chunk", ErrForeignRefAdded, i, req.Next[i].Owner)
 	}
-	var rels []string
-	chunks := newOwn(vol, req.Prev, req.Next)
-	idx := make([]uint64, 0, len(chunks))
-	for i := range chunks {
-		idx = append(idx, i)
-	}
-	sort.Slice(idx, func(a, b int) bool { return idx[a] < idx[b] })
-	for _, i := range idx {
-		rels = append(rels, chunks[i].Chunk.Path())
-	}
-	names := make([]SegName, 0, len(segs))
-	for n := range segs {
-		names = append(names, n)
-	}
-	sort.Slice(names, func(a, b int) bool { return names[a].Shard < names[b].Shard })
-	for _, n := range names {
-		rels = append(rels, n.Path())
-	}
-	rels = append(rels, root.Path())
 	if lookups {
-		if err := allOwnedBySession(ctx, os, rels, req.Session); err != nil {
+		// A commit that was not checked first looks up every new chunk here,
+		// inside the HEAD step's fixed limit: work that grows with the
+		// volume. Every production commit is checked first (fixed-limits
+		// table, the unchecked-commit row, and its caller guard); a new
+		// caller must check first too.
+		if err := allOwnedBySession(ctx, os, plan.rels, req.Session); err != nil {
 			return Head{}, false, err
 		}
 	}
-	return h.Commit(me, req.Session, root, req.Position, req.Snapshot, req.Meta, req.State)
+	return h.Commit(me, req.Session, plan.root, req.Position, req.Snapshot, req.Meta, req.State)
 }
 
 // commitVerifyParallel bounds the object lookups one commit runs at once.
