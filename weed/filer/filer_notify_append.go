@@ -122,6 +122,33 @@ func (f *Filer) metaLogAssignRequests(targetFile string, size int) []*operation.
 	return []*operation.VolumeAssignRequest{request, &shared}
 }
 
+var (
+	metaLogOwnAssignBudget = 10 * time.Second
+	metaLogOwnAssignPause  = time.Minute
+)
+
+// assignMetaLogPiece gives the meta log collection a bounded share of the
+// assign budget, since a collection that cannot grow can keep answering with
+// retryable errors. After it fails, pieces go straight to the fallback for a
+// while instead of waiting on it again at every flush.
+func (f *Filer) assignMetaLogPiece(ctx context.Context, requests []*operation.VolumeAssignRequest) (*operation.AssignResult, error) {
+	if len(requests) > 1 && time.Now().UnixNano() < f.metaLogOwnAssignPausedUntil.Load() {
+		requests = requests[1:]
+	}
+	if len(requests) == 1 {
+		return operation.Assign(ctx, f.GetMaster, f.masterGrpcDialOption(), requests[0])
+	}
+	ownCtx, cancel := context.WithTimeout(ctx, metaLogOwnAssignBudget)
+	assignResult, err := operation.Assign(ownCtx, f.GetMaster, f.masterGrpcDialOption(), requests[0])
+	cancel()
+	if err == nil || ctx.Err() != nil {
+		return assignResult, err
+	}
+	glog.V(1).Infof("assign metadata log piece in collection %q: %v; using %q for %v", requests[0].Collection, err, requests[1].Collection, metaLogOwnAssignPause)
+	f.metaLogOwnAssignPausedUntil.Store(time.Now().Add(metaLogOwnAssignPause).UnixNano())
+	return operation.Assign(ctx, f.GetMaster, f.masterGrpcDialOption(), requests[1])
+}
+
 func (f *Filer) assignAndUpload(ctx context.Context, targetFile string, data []byte) (*operation.AssignResult, *operation.UploadResult, error) {
 	// Consecutive events repeat whole chunk lists, but the uploader only
 	// samples the first bytes before deciding to compress.
@@ -130,8 +157,7 @@ func (f *Filer) assignAndUpload(ctx context.Context, targetFile string, data []b
 		data, isCompressed = compressed, true
 	}
 
-	requests := f.metaLogAssignRequests(targetFile, len(data))
-	assignResult, err := operation.Assign(ctx, f.GetMaster, f.masterGrpcDialOption(), requests[0], requests[1:]...)
+	assignResult, err := f.assignMetaLogPiece(ctx, f.metaLogAssignRequests(targetFile, len(data)))
 	if err != nil {
 		return nil, nil, fmt.Errorf("AssignVolume: %w", err)
 	}

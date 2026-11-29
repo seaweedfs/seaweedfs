@@ -11,12 +11,16 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/seaweedfs/seaweedfs/weed/operation"
@@ -136,12 +140,19 @@ func TestMetaLogPieceUploadsIncompressibleAsIs(t *testing.T) {
 
 type fullCollectionMaster struct {
 	assignMaster
-	full string
+	full     string
+	fullErr  error
+	attempts atomic.Int32
 }
 
 func (m *fullCollectionMaster) Assign(ctx context.Context, req *master_pb.AssignRequest) (*master_pb.AssignResponse, error) {
 	if req.Collection == m.full {
-		m.requests <- req
+		if m.attempts.Add(1) == 1 {
+			m.requests <- req
+		}
+		if m.fullErr != nil {
+			return nil, m.fullErr
+		}
 		return nil, fmt.Errorf("no free volumes left for collection %s", m.full)
 	}
 	return m.assignMaster.Assign(ctx, req)
@@ -179,6 +190,45 @@ func TestMetaLogPieceFallsBackWhenMetaCollectionIsFull(t *testing.T) {
 	assert.Equal(t, "mydata", shared.GetCollection())
 	assert.Empty(t, shared.GetReplication())
 	assert.Zero(t, shared.GetWritableVolumeCount(), "the shared collection keeps its own growth count")
+}
+
+func TestMetaLogPieceFallsBackWhileMetaCollectionKeepsGrowing(t *testing.T) {
+	budget := metaLogOwnAssignBudget
+	metaLogOwnAssignBudget = time.Second
+	t.Cleanup(func() { metaLogOwnAssignBudget = budget })
+
+	volume := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusCreated)
+		_ = json.NewEncoder(w).Encode(operation.UploadResult{Size: 1})
+	}))
+	t.Cleanup(volume.Close)
+
+	master := &fullCollectionMaster{
+		assignMaster: assignMaster{
+			collectionDeleteMaster: collectionDeleteMaster{calls: make(chan collectionDeleteCall, 1)},
+			volumeUrl:              strings.TrimPrefix(volume.URL, "http://"),
+			requests:               make(chan *master_pb.AssignRequest, 3),
+		},
+		full:    "meta",
+		fullErr: status.Error(codes.ResourceExhausted, "no writable volumes for meta, volume growth in progress"),
+	}
+	f, _ := newFilerWithMaster(t, master)
+	f.GrpcDialOption = grpc.WithTransportCredentials(insecure.NewCredentials())
+	f.metaLogTargetCollection = "meta"
+	f.metaLogCollection = "mydata"
+
+	start := time.Now()
+	_, _, err := f.assignAndUpload(context.Background(), string(appendTestLog), []byte("x"))
+	require.NoError(t, err)
+	assert.Less(t, time.Since(start), 5*time.Second, "the fallback must not wait for the whole assign budget")
+	assert.Equal(t, "meta", (<-master.requests).GetCollection())
+	assert.Equal(t, "mydata", (<-master.requests).GetCollection())
+
+	attempts := master.attempts.Load()
+	_, _, err = f.assignAndUpload(context.Background(), string(appendTestLog), []byte("x"))
+	require.NoError(t, err)
+	assert.Equal(t, "mydata", (<-master.requests).GetCollection())
+	assert.Equal(t, attempts, master.attempts.Load(), "the next piece skips the collection that just failed")
 }
 
 func TestMetaLogAssignWithoutOwnCollection(t *testing.T) {

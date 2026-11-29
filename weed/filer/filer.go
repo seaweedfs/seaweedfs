@@ -81,6 +81,7 @@ type Filer struct {
 	metaLogTargetCollection       string
 	metaLogTargetReplication      string
 	metaLogVolumeGrowthCount      uint32
+	metaLogOwnAssignPausedUntil   atomic.Int64
 	DefaultDiskType               string
 	MetaAggregator                *MetaAggregator
 	Signature                     int32
