@@ -20,6 +20,9 @@ type MaintenancePassStatus struct {
 	AtNs            int64  `json:"atNs"`            // unix ns when the pass ended
 	Planned         int64  `json:"planned"`         // all objects considered for removal
 	Removed         int64  `json:"removed"`         // all objects removed
+	PlannedChunks   int64  `json:"plannedChunks"`   // chunk objects considered for removal
+	PlannedRoots    int64  `json:"plannedRoots"`    // root objects considered for removal
+	PlannedSegments int64  `json:"plannedSegments"` // segment objects considered for removal
 	RemovedChunks   int64  `json:"removedChunks"`   // chunk objects removed
 	RemovedRoots    int64  `json:"removedRoots"`    // root objects removed
 	RemovedSegments int64  `json:"removedSegments"` // segment objects removed

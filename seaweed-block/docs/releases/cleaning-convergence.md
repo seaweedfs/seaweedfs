@@ -32,7 +32,8 @@ is loopback-only: an off-host checker reports "not checked here".
 `currentStartNs` show a running pass (unix nanoseconds; zero start when idle).
 `lastPass` is absent until a pass ends, then records `atNs` (unix nanosecond end),
 `planned` and `removed` total object counts, a one-line `error` (empty on success),
-and `headGen`, the generation observed after opening the cleaning. `removedChunks`, `removedRoots`, and `removedSegments` give the deletion
+and `headGen`, the generation observed after opening the cleaning. `plannedChunks`, `plannedRoots`, and `plannedSegments` give the planning
+breakdown. `removedChunks`, `removedRoots`, and `removedSegments` give the deletion
 breakdown; metadata is included in the total. A metadata-only pass therefore
 never reports `removed: 0` when it reclaimed roots or segments. A pass that fails before entering
 cleaning has zero counts and generation; these zeros do not prove a clean store.

@@ -226,6 +226,9 @@ Durable store state of the served volume. Go type `volume.durableStatusBody`.
 | `Volumes[].Chunk.Maintenance.lastPass.atNs` | int64 | unix ns when the pass ended |
 | `Volumes[].Chunk.Maintenance.lastPass.planned` | int64 | all objects considered for removal |
 | `Volumes[].Chunk.Maintenance.lastPass.removed` | int64 | all objects removed |
+| `Volumes[].Chunk.Maintenance.lastPass.plannedChunks` | int64 | chunk objects considered for removal |
+| `Volumes[].Chunk.Maintenance.lastPass.plannedRoots` | int64 | root objects considered for removal |
+| `Volumes[].Chunk.Maintenance.lastPass.plannedSegments` | int64 | segment objects considered for removal |
 | `Volumes[].Chunk.Maintenance.lastPass.removedChunks` | int64 | chunk objects removed |
 | `Volumes[].Chunk.Maintenance.lastPass.removedRoots` | int64 | root objects removed |
 | `Volumes[].Chunk.Maintenance.lastPass.removedSegments` | int64 | segment objects removed |

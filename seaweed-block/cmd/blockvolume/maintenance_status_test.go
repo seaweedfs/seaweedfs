@@ -200,7 +200,7 @@ func TestMaintenanceStatusRealPassAndTimeout(t *testing.T) {
 			if kind == "metadata-only" {
 				total, chunks = 2, 0
 			}
-			if last["planned"] != total || last["removed"] != total || last["removedChunks"] != chunks || last["removedRoots"] != float64(1) || last["removedSegments"] != float64(1) {
+			if last["plannedChunks"] != chunks || last["plannedRoots"] != float64(1) || last["plannedSegments"] != float64(1) || last["planned"] != total || last["removed"] != total || last["removedChunks"] != chunks || last["removedRoots"] != float64(1) || last["removedSegments"] != float64(1) {
 				t.Fatalf("object counts=%v", last)
 			}
 			if _, ok := last["planned"]; !ok {
