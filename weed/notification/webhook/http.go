@@ -167,7 +167,7 @@ func (h *httpClient) sendMessageWithRetry(message *webhookMessage, depth int) er
 }
 
 // sameWebhookHost reports whether target may receive the endpoint's token:
-// same host and port, and no downgrade from https.
+// same host and port, or the default-port upgrade from http to https.
 func sameWebhookHost(endpoint, target string) bool {
 	if target == endpoint {
 		return true
@@ -180,10 +180,23 @@ func sameWebhookHost(endpoint, target string) bool {
 	if err != nil {
 		return false
 	}
-	if strings.EqualFold(e.Scheme, "https") && !strings.EqualFold(t.Scheme, "https") {
+	if !strings.EqualFold(e.Hostname(), t.Hostname()) {
 		return false
 	}
-	return strings.EqualFold(e.Host, t.Host)
+	if e.Scheme == t.Scheme {
+		return webhookPort(e) == webhookPort(t)
+	}
+	return e.Scheme == "http" && t.Scheme == "https" && webhookPort(e) == "80" && webhookPort(t) == "443"
+}
+
+func webhookPort(u *url.URL) string {
+	if p := u.Port(); p != "" {
+		return p
+	}
+	if u.Scheme == "https" {
+		return "443"
+	}
+	return "80"
 }
 
 func (h *httpClient) setFinalURL(url string) {

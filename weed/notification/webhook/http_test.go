@@ -584,6 +584,13 @@ func TestSameWebhookHost(t *testing.T) {
 		{"http://127.0.0.1:8080/a", "http://127.0.0.1:9090/a", false},
 		{"https://hooks.example.com/a", "http://169.254.169.254/latest", false},
 		{"https://hooks.example.com/a", "://bad", false},
+		{"https://hooks.example.com/a", "https://hooks.example.com:443/b", true},
+		{"http://hooks.example.com:80/a", "http://hooks.example.com/b", true},
+		{"http://hooks.example.com:8080/a", "https://hooks.example.com/a", false},
+		{"https://hooks.example.com:8443/a", "https://hooks.example.com:8443/b", true},
+		{"http://[::1]:8080/a", "http://[::1]:8080/b", true},
+		{"http://[::1]:8080/a", "http://[::1]:9090/a", false},
+		{"http://hooks.example.com/a", "ftp://hooks.example.com/a", false},
 	}
 	for _, c := range cases {
 		if got := sameWebhookHost(c.endpoint, c.target); got != c.want {
