@@ -443,7 +443,8 @@ The `--chunk-*` and `--workspace-lease` flags are refused unless
 `--chunk-filer` must name the only filer of its filer group. At startup
 blockvolume asks that filer for its masters, then requires every configured
 master to answer and name the same leader. Only that leader's list decides:
-it must contain exactly the configured filer. A follower's empty list is
+it must contain exactly the configured filer, and the selected master must
+confirm its leadership again after listing. A follower's empty list is
 not evidence for or against admission. A leader listing another filer or
 several refuses at once. Missing master answers, disagreement about the
 leader, or an empty leader list retry every second within 60 s, then refuse.

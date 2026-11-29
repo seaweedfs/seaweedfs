@@ -123,6 +123,16 @@ func (c *SWFS) singleFilerRound(ctx context.Context, cfg *filerpb.GetFilerConfig
 		*tried = append(*tried, fmt.Sprintf("leader %s list: %v", leader, err))
 		return false, nil
 	}
+	// The list is not authoritative if this master lost leadership while
+	// answering. Confirm after the observation; a changed or unknown report
+	// can only make us retry, never admit from a stale list.
+	actx, cancel = context.WithTimeout(ctx, singleFilerAttempt)
+	confirmed, err := masterLeader(actx, leader)
+	cancel()
+	if err != nil || confirmed != leader || ctx.Err() != nil {
+		*tried = append(*tried, fmt.Sprintf("leader %s after list reports %q: %v", leader, confirmed, err))
+		return false, nil
+	}
 	switch {
 	case len(nodes) > 1:
 		return false, fmt.Errorf("%w: filer group %q has %d filers %v (leader %s)", ErrNotSingleFiler, cfg.GetFilerGroup(), len(nodes), nodes, leader)
