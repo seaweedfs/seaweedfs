@@ -252,6 +252,16 @@ type chunkCommitChecker interface {
 	CheckCommit(ctx context.Context, expected chunkHeadVersion, next chunkHead) error
 }
 
+// chunkHeadStepBounder is a chunkRemote whose CASHead bounds its own HEAD
+// step (each attempt's HEAD read and conditional write) by
+// ChunkHeadStepBudget. The storage layer then bounds only that step, not the
+// whole call: the preparation before the step grows with the volume and runs
+// under the caller's (the cut's) budget. BoundsHeadStep false means the remote
+// does not, and the whole call is bounded as for any remote.
+type chunkHeadStepBounder interface {
+	BoundsHeadStep() bool
+}
+
 // validChunkKey is the chunk key domain: a non-empty, valid UTF-8 string.
 // Every remote refuses any other key at Put, before it persists anything (an
 // encoding that replaced invalid bytes would store another key than the

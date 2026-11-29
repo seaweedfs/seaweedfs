@@ -237,14 +237,15 @@ func (p CommitPlan) Root() RootName { return p.root }
 // from the plan's changed owners. Another volume is told by identity, name
 // and id: a volume re-created under this name is another volume.
 func (p CommitPlan) foreignAt(vol string, id VolumeID) (uint64, bool) {
-	var found bool
-	var at uint64
-	for _, o := range p.owners {
-		if !(o.owner == vol && o.id == id) && (!found || o.first < at) {
-			found, at = true, o.first
+	// The owners are distinct and ordered by their smallest changed index,
+	// and at most one of them is this volume, so the first foreign owner is
+	// one of the first two.
+	for i := 0; i < len(p.owners) && i < 2; i++ {
+		if o := p.owners[i]; !(o.owner == vol && o.id == id) {
+			return o.first, true
 		}
 	}
-	return at, found
+	return 0, false
 }
 
 // RunCommit checks that every object the new root reaches is written by

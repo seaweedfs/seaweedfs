@@ -107,8 +107,12 @@ func TestProviderWrappedRemoteKeepsTheLayoutRemotesOptionalInterfaces(t *testing
 	checks := map[string]func(storage.ChunkRemote) bool{
 		"ChunkHeadRootReader": func(r storage.ChunkRemote) bool { _, ok := r.(storage.ChunkHeadRootReader); return ok },
 		"ChunkCommitChecker":  func(r storage.ChunkRemote) bool { _, ok := r.(storage.ChunkCommitChecker); return ok },
-		"ChunkKeyer":          func(r storage.ChunkRemote) bool { _, ok := r.(storage.ChunkKeyer); return ok },
-		"ChunkPutRounds":      func(r storage.ChunkRemote) bool { _, ok := r.(storage.ChunkPutRounds); return ok },
+		"ChunkHeadStepBounder": func(r storage.ChunkRemote) bool {
+			b, ok := r.(storage.ChunkHeadStepBounder)
+			return ok && b.BoundsHeadStep()
+		},
+		"ChunkKeyer":     func(r storage.ChunkRemote) bool { _, ok := r.(storage.ChunkKeyer); return ok },
+		"ChunkPutRounds": func(r storage.ChunkRemote) bool { _, ok := r.(storage.ChunkPutRounds); return ok },
 	}
 	for name, has := range checks {
 		if has(lr) && !has(wrapped) {

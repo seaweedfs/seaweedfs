@@ -118,3 +118,40 @@ func TestUnknownCommitOutcomeAtOneTiBResolvesWithoutLookups(t *testing.T) {
 	}
 	t.Logf("retry of a %d-chunk applied commit took %v", oneTiBChunks, time.Since(start).Round(time.Millisecond))
 }
+
+// The foreign-reference check reports the smallest changed index held by
+// another volume, also among many distinct owners, with the volume's own
+// owner first or not; it looks at no more than the first two owners, which
+// are ordered by their smallest changed index.
+func TestForeignReferenceRefusalAmongManyOwnersNamesTheSmallestIndex(t *testing.T) {
+	for _, ownFirst := range []bool{true, false} {
+		next := map[uint64]Ref{}
+		const owners = 5000
+		for i := uint64(0); i < owners; i++ {
+			name := fmt.Sprintf("src%04d", i)
+			next[100+i] = Ref{Owner: name, OwnerID: idFor(name), Chunk: NameChunk(100+i, []byte(name))}
+		}
+		if ownFirst {
+			next[7] = ref("v1", 7, "own") // the volume's own chunk at a smaller index
+		}
+		plan, err := PlanCommit("v1", CommitRequest{Session: "s1", Next: next}, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(plan.owners) < owners {
+			t.Fatalf("setup: %d changed owners, want at least %d", len(plan.owners), owners)
+		}
+		at, ok := plan.foreignAt("v1", idFor("v1"))
+		if !ok || at != 100 {
+			t.Fatalf("own first=%v: foreign reference at %d (found %v), want index 100, the smallest foreign one", ownFirst, at, ok)
+		}
+	}
+	// Control: only the volume's own chunks changed: no foreign reference.
+	plan, err := PlanCommit("v1", CommitRequest{Session: "s1", Next: manifest(ref("v1", 1, "a"), ref("v1", 2, "b"))}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if at, ok := plan.foreignAt("v1", idFor("v1")); ok {
+		t.Fatalf("own chunks only: a foreign reference at %d", at)
+	}
+}

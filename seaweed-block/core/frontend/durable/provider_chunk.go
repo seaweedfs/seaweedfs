@@ -675,6 +675,13 @@ func (r *closeBoundRemote) CheckCommit(ctx context.Context, expected storage.Chu
 	return nil
 }
 
+// BoundsHeadStep forwards whether the wrapped remote bounds its own HEAD
+// step (storage.ChunkHeadStepBounder); a remote without it does not.
+func (r *closeBoundRemote) BoundsHeadStep() bool {
+	b, ok := r.ChunkRemote.(storage.ChunkHeadStepBounder)
+	return ok && b.BoundsHeadStep()
+}
+
 func (r *closeBoundRemote) Delete(ctx context.Context, key string) error {
 	c, end := r.bind(ctx)
 	defer end()
