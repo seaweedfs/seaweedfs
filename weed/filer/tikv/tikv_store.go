@@ -278,13 +278,15 @@ func (store *TikvStore) ListDirectoryPrefixedEntries(ctx context.Context, dirPat
 			}
 			fileName := store.getNameFromKey(key)
 			if fileName == "" {
-				if err := iter.Next(); err != nil {
+				if nextErr := iter.Next(); nextErr != nil {
+					err = nextErr
 					break
 				}
 				continue
 			}
 			if fileName == startFileName && !includeStartFile {
-				if err := iter.Next(); err != nil {
+				if nextErr := iter.Next(); nextErr != nil {
+					err = nextErr
 					break
 				}
 				continue
@@ -313,7 +315,8 @@ func (store *TikvStore) ListDirectoryPrefixedEntries(ctx context.Context, dirPat
 				if deleteErr := store.deleteExpiredEntry(ctx, entry.FullPath); deleteErr != nil {
 					glog.V(0).InfofCtx(ctx, "failed to delete expired entry %s: %v", entry.FullPath, deleteErr)
 				}
-				if err := iter.Next(); err != nil {
+				if nextErr := iter.Next(); nextErr != nil {
+					err = nextErr
 					break
 				}
 				continue

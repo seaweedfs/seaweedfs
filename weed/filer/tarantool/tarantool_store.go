@@ -269,34 +269,29 @@ func (store *TarantoolStore) ListDirectoryEntries(ctx context.Context, dirPath w
 
 	rows, ok := results[0].([]interface{})
 	if !ok {
-		glog.ErrorfCtx(ctx, "Can't convert results[0] to list")
-		return
+		return lastFileName, fmt.Errorf("list %s: reply is %T, not a list", dirPath, results[0])
 	}
 
 	for _, result := range rows {
 		row, ok := result.([]interface{})
 		if !ok {
-			glog.ErrorfCtx(ctx, "Can't convert result to list")
-			return
+			return lastFileName, fmt.Errorf("list %s: row is %T, not a list", dirPath, result)
 		}
 
 		if len(row) < 5 {
-			glog.ErrorfCtx(ctx, "Length of result is less than needed: %v", len(row))
-			return
+			return lastFileName, fmt.Errorf("list %s: row has %d fields, want 5", dirPath, len(row))
 		}
 
 		nameRaw := row[2]
 		name, ok := nameRaw.(string)
 		if !ok {
-			glog.ErrorfCtx(ctx, "Can't convert name field to string. Actual type: %v, value: %v", reflect.TypeOf(nameRaw), nameRaw)
-			return
+			return lastFileName, fmt.Errorf("list %s: name field is %v, not a string", dirPath, reflect.TypeOf(nameRaw))
 		}
 
 		dataRaw := row[4]
 		data, ok := dataRaw.(string)
 		if !ok {
-			glog.ErrorfCtx(ctx, "Can't convert data field to string. Actual type: %v, value: %v", reflect.TypeOf(dataRaw), dataRaw)
-			return
+			return lastFileName, fmt.Errorf("list %s: data field of %s is %v, not a string", dirPath, name, reflect.TypeOf(dataRaw))
 		}
 
 		entry := &filer.Entry{

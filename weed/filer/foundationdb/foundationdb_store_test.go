@@ -12,6 +12,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/apple/foundationdb/bindings/go/src/fdb"
+	"github.com/apple/foundationdb/bindings/go/src/fdb/tuple"
+
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
@@ -682,4 +685,50 @@ func TestFoundationDBStore_DeleteFolderChildrenWithBatching(t *testing.T) {
 
 	// Cleanup
 	store.DeleteFolderChildren(ctx, testDir)
+}
+
+// A listing longer than one range read reads on in batches, and an entry it
+// cannot decode does not count toward the limit.
+func TestFoundationDBStore_ListDirectoryEntriesFillsThePage(t *testing.T) {
+	store := getTestStore(t)
+	defer store.Shutdown()
+
+	ctx := context.Background()
+	dir := util.FullPath(fmt.Sprintf("/test_list_pages_%d", time.Now().UnixNano()))
+	defer store.DeleteFolderChildren(ctx, dir)
+
+	files := MAX_DIRECTORY_LIST_LIMIT + 105
+	for i := 0; i < files; i++ {
+		entry := &filer.Entry{FullPath: dir.Child(fmt.Sprintf("f%04d", i)), Attr: filer.Attr{Mode: 0644, Mtime: time.Now()}}
+		if err := store.InsertEntry(ctx, entry); err != nil {
+			t.Fatalf("InsertEntry: %v", err)
+		}
+	}
+	if _, err := store.database.Transact(func(tr fdb.Transaction) (interface{}, error) {
+		tr.Set(store.seaweedfsDir.Pack(tuple.Tuple{string(dir), "f0010"}), []byte{0xff, 0xff})
+		return nil, nil
+	}); err != nil {
+		t.Fatalf("plant an undecodable entry: %v", err)
+	}
+
+	for _, tt := range []struct {
+		limit int64
+		want  int
+		last  string
+	}{
+		{limit: int64(MAX_DIRECTORY_LIST_LIMIT) + 100, want: MAX_DIRECTORY_LIST_LIMIT + 100, last: fmt.Sprintf("f%04d", MAX_DIRECTORY_LIST_LIMIT+100)},
+		{limit: int64(files) + 100, want: files - 1, last: fmt.Sprintf("f%04d", files-1)},
+	} {
+		listed := 0
+		last, err := store.ListDirectoryEntries(ctx, dir, "", false, tt.limit, func(entry *filer.Entry) (bool, error) {
+			listed++
+			return true, nil
+		})
+		if err != nil {
+			t.Fatalf("ListDirectoryEntries: %v", err)
+		}
+		if listed != tt.want || last != tt.last {
+			t.Errorf("limit %d: listed %d entries up to %q, want %d up to %q", tt.limit, listed, last, tt.want, tt.last)
+		}
+	}
 }
