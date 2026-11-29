@@ -98,12 +98,14 @@ type chunkLayerImpl struct {
 	hydrationStarted bool
 	closeDone        chan struct{} // closed when Close has finished
 
-	stMu     sync.Mutex
-	closed   bool
-	head     chunkHead
-	pending  *chunkHead // a proposal whose CAS outcome is unresolved
-	fenced   bool
-	detached *chunkCutResult // set by a successful Detach
+	cutAttempt uint64            // stMu; process-local observational attempt identity
+	currentCut *CurrentCutStatus // stMu; nil outside captureLocked
+	stMu       sync.Mutex
+	closed     bool
+	head       chunkHead
+	pending    *chunkHead // a proposal whose CAS outcome is unresolved
+	fenced     bool
+	detached   *chunkCutResult // set by a successful Detach
 	// pendingDetach says the unresolved proposal in pending is a Detach;
 	// pendingCut is its cut result, installed as the detach result if the
 	// re-read shows it applied.
@@ -727,15 +729,19 @@ func (l *chunkLayerImpl) captureLocked(ctx context.Context, detach bool) (res ch
 		return chunkCutResult{}, err
 	}
 	defer done()
+	l.startCutStatus()
+	defer l.clearCutStatus()
 	start := time.Now()
 	recoveredPublication := l.pending != nil
 	var st chunkCutStats
 	persistCapturedMap := func(versions map[uint64]uint64) {
+		l.cutPhase("settle")
 		start := time.Now()
 		l.persistCapturedMapV3(versions)
 		st.MapPersistNs += time.Since(start).Nanoseconds()
 	}
 	readCapturedHead := func() (chunkHead, error) {
+		l.cutPhase("settle")
 		start := time.Now()
 		head, err := readChunkHead(ctx, l.remote)
 		st.HeadReadbackNs += time.Since(start).Nanoseconds()
@@ -825,12 +831,14 @@ func (l *chunkLayerImpl) captureLocked(ctx context.Context, detach bool) (res ch
 		}
 	}
 
+	l.cutPhase("recover")
 	if err := l.resolvePending(ctx); err != nil {
 		return chunkCutResult{}, err
 	}
 
 	// Pre-copy large native dirty sets outside the barrier, bounded by the
 	// remaining COW exposure rather than a fixed candidate count.
+	l.cutPhase("stage")
 	stageStart := time.Now()
 	var staged map[uint64]stagedChunk
 	_, guestFrozen := FrozenDetachFromContext(ctx)
@@ -852,6 +860,7 @@ func (l *chunkLayerImpl) captureLocked(ctx context.Context, detach bool) (res ch
 	// waits for writers already holding it (e.g. parked in WAL admission) is
 	// paused too. LockWaitNs reports that wait on its own.
 	payloadBeforeBarrier = st.PayloadNs
+	l.cutPhase("barrier")
 	pauseStart = time.Now()
 	var releasePrecopy func()
 	if prepare := l.precopyPrepare; prepare != nil {
@@ -894,6 +903,7 @@ func (l *chunkLayerImpl) captureLocked(ctx context.Context, detach bool) (res ch
 		st.BarrierPauseNs = time.Since(pauseStart).Nanoseconds()
 		return chunkCutResult{}, fmt.Errorf("storage: capture sync: %w", err)
 	}
+	l.cutPhase("candidates")
 	candidateStart := time.Now()
 	candidates := map[uint64]bool{}
 	for idx := range l.captureCandidates() {
@@ -948,6 +958,7 @@ func (l *chunkLayerImpl) captureLocked(ctx context.Context, detach bool) (res ch
 	l.cutLSN = h
 	baseHead := copyHead(l.head)
 	l.stMu.Unlock()
+	l.cutPhase("compare")
 	// Candidates, mutation versions and the copy-order hint belong to the same barrier.
 	// Do not sample the owned map after COW writers are admitted again.
 	recent := l.chunkRecency(candidates, h)
@@ -1080,6 +1091,7 @@ func (l *chunkLayerImpl) captureLocked(ctx context.Context, detach bool) (res ch
 	}
 	// The holder's session is begun before the first upload: every object
 	// the cut writes belongs to it until the commit (CASHead) or Abort.
+	l.cutPhase("upload")
 	uploadStart := time.Now()
 	if len(uploads) > 0 {
 		if _, err := l.remote.Begin(ctx); err != nil {
@@ -1155,6 +1167,7 @@ func (l *chunkLayerImpl) captureLocked(ctx context.Context, detach bool) (res ch
 		l.abortCOW(errChunkLayerFenced)
 		return chunkCutResult{}, errChunkLayerFenced
 	}
+	l.cutPhase("commit")
 	casStart := time.Now()
 	gen, casErr := casAndConfirmChunkHeadMeasured(ctx, l.remote, expected, next, &st)
 	st.CASNs = time.Since(casStart).Nanoseconds()
@@ -1165,6 +1178,7 @@ func (l *chunkLayerImpl) captureLocked(ctx context.Context, detach bool) (res ch
 		st.CASResult = "unknown"
 	}
 	if casErr == nil {
+		l.cutPhase("settle")
 		next.Gen = gen
 		finishCapturedCut(next, h, changed, newKeys)
 		persistCapturedMap(capturedVersions)
@@ -1532,6 +1546,10 @@ func (l *chunkLayerImpl) recordCut(r chunkCutResult, st chunkCutStats, err error
 func (l *chunkLayerImpl) Stats() chunkLayerStats {
 	l.stMu.Lock()
 	out := l.stats
+	if l.currentCut != nil {
+		current := *l.currentCut
+		out.CurrentCut = &current
+	}
 	out.Hydration.WorkerLimit = l.cfg.HydrationWorkers
 	out.Hydration.QueueDepth = l.cfg.HydrationQueueDepth
 	for _, f := range l.hydration {

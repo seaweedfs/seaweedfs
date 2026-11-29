@@ -459,6 +459,7 @@ type chunkCutStats struct {
 //     successful cuts of this layer (in-process): it identifies the latest
 //     cut and orders cuts without any clock.
 type chunkLayerStats struct {
+	CurrentCut        *CurrentCutStatus   `json:"-"` // status plumbing; published only as Chunk.CurrentCut
 	Hydration         ChunkHydrationStats // lazy fetches of absent chunks from the remote
 	CutsOK            uint64              // cuts that installed a HEAD
 	CutsNoop          uint64              // cuts with nothing new (no CAS)

@@ -44,6 +44,7 @@ type peersStatusBody struct {
 }
 
 type durableStatusBody struct {
+	ProcessID   string                 `json:",omitempty"` // holder process incarnation from the live host; absent when unavailable
 	VolumeID    string                 // the served volume
 	ReplicaID   string                 // this host's replica
 	VolumeCount int                    // number of entries in Volumes

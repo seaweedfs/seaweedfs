@@ -29,17 +29,18 @@ var ErrLegacyStore = errors.New("chunkstore: legacy store format; recreate the v
 // Objects carry their immutable bytes as file chunks; metadata updates preserve
 // those chunks, and deletion delegates their reclamation to the filer.
 type LayoutStore struct {
-	f    Filer
-	b    Blobs
-	root string
-	id   layout.VolumeID
+	headWrites *headWriteCounters
+	f          Filer
+	b          Blobs
+	root       string
+	id         layout.VolumeID
 }
 
 func NewLayoutStore(f Filer, b Blobs, root string, id layout.VolumeID) (*LayoutStore, error) {
 	if f == nil || b == nil || id.IsZero() || !path.IsAbs(root) || path.Clean(root) != root || root == "/" {
 		return nil, errors.New("chunkstore: layout store needs filer, blobs, a clean volume root and volume id")
 	}
-	return &LayoutStore{f: f, b: b, root: root, id: id}, nil
+	return &LayoutStore{f: f, b: b, root: root, id: id, headWrites: &headWriteCounters{}}, nil
 }
 
 var _ layout.HeadStore = (*LayoutStore)(nil)
@@ -119,9 +120,10 @@ func (s *LayoutStore) UpdateHead(ctx context.Context, expectedGen uint64, next l
 		err = s.f.UpdateEntry(ctx, s.root, e, map[string][]byte{layoutGen: []byte(strconv.FormatUint(expectedGen, 10)), layoutVolume: []byte(s.id.String())})
 	}
 	if err == nil {
+		s.headWrites.record(cause)
 		s.logHeadWrite(ctx, expectedGen, next, cause, started)
 	} else {
-		s.logUnknownHeadWrite(ctx, expectedGen, next, cause, started, err)
+		s.observeUnknownHeadWrite(ctx, expectedGen, next, cause, started, err)
 	}
 	return layoutError(err)
 }

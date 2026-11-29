@@ -50,9 +50,10 @@ func (s *LayoutStore) createHead(ctx context.Context, h layout.Head, cause layou
 	e.Extended = map[string][]byte{layoutKind: []byte("head"), layoutGen: []byte(strconv.FormatUint(1, 10)), layoutVolume: []byte(s.id.String())}
 	err = s.f.CreateEntry(ctx, s.root, e, true)
 	if err == nil {
+		s.headWrites.record(cause)
 		s.logHeadWrite(ctx, 0, h, cause, started)
 	} else {
-		s.logUnknownHeadWrite(ctx, 0, h, cause, started, err)
+		s.observeUnknownHeadWrite(ctx, 0, h, cause, started, err)
 	}
 	if errors.Is(err, ErrExists) {
 		return layout.ErrExists

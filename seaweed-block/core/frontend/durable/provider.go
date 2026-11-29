@@ -359,6 +359,8 @@ type volHandle struct {
 // handle. It intentionally exposes lineage and readiness facts without giving
 // callers a control surface.
 type VolumeStatus struct {
+	UnknownOutcome        map[layout.HeadWriteCause]uint64     // unknown HEAD-write answers by cause since catalog start; never implies persistence
+	HeadWrites            map[layout.HeadWriteCause]uint64     // acknowledged HEAD writes by cause since holder catalog start; unknown replies excluded
 	VolumeID              string                               // the volume
 	Path                  string                               // its store path under --durable-root
 	Impl                  string                               // the durable implementation (walstore, smartwal, walstore-chunk, ...)
@@ -391,14 +393,15 @@ type VolumeStatus struct {
 // AwaitingAuthority: recovered, the layer waits for master authority to
 // attach. Stats is zero until the layer is attached.
 type ChunkStatus struct {
-	Attached          bool                     // the chunk layer is attached to the remote
-	AwaitingAuthority bool                     // recovered; the layer waits for master authority to attach
-	Fenced            bool                     // a newer holder fenced this layer: it publishes nothing
-	RemoteLSN         uint64                   // the LSN of the remote HEAD (what the remote holds durably)
-	Stats             storage.ChunkLayerStats  // the layer's cut counters; zero until attached
-	HostBudget        any                      `json:",omitempty"` // the host background-cut budget state, with --host-limit-dir
-	ScheduledSnapshot *ScheduledSnapshotStatus `json:",omitempty"` // the scheduled-snapshot state; absent when the schedule is off or its loop has not started
-	CutSchedule       *CutScheduleStatus       `json:",omitempty"` // the automatic-cut timer's state; absent when the timer is off or its loop has not started
+	CurrentCut        *storage.CurrentCutStatus `json:",omitempty"` // active cut phase; absent when idle
+	Attached          bool                      // the chunk layer is attached to the remote
+	AwaitingAuthority bool                      // recovered; the layer waits for master authority to attach
+	Fenced            bool                      // a newer holder fenced this layer: it publishes nothing
+	RemoteLSN         uint64                    // the LSN of the remote HEAD (what the remote holds durably)
+	Stats             storage.ChunkLayerStats   // the layer's cut counters; zero until attached
+	HostBudget        any                       `json:",omitempty"` // the host background-cut budget state, with --host-limit-dir
+	ScheduledSnapshot *ScheduledSnapshotStatus  `json:",omitempty"` // the scheduled-snapshot state; absent when the schedule is off or its loop has not started
+	CutSchedule       *CutScheduleStatus        `json:",omitempty"` // the automatic-cut timer's state; absent when the timer is off or its loop has not started
 }
 
 // CutScheduleStatus is the automatic-cut timer's view of host slot waits.
@@ -769,6 +772,7 @@ func durableIdentityConflict(got, want frontend.Identity) error {
 // durable lineage latching without scraping logs.
 func (p *DurableProvider) DurableStatuses() []VolumeStatus {
 	type chunkView struct {
+		head      layout.HeadStore
 		layer     storage.ChunkLayer
 		awaiting  bool
 		snapshots *snapshotSlot
@@ -780,7 +784,7 @@ func (p *DurableProvider) DurableStatuses() []VolumeStatus {
 	for volumeID, h := range p.volumes {
 		handles[volumeID] = h
 		if p.cfg.Impl == ImplWALStoreChunk {
-			chunks[volumeID] = chunkView{layer: h.chunk, awaiting: h.waitGen != 0, snapshots: h.snapshots, cutWait: h.cutWait}
+			chunks[volumeID] = chunkView{head: h.layoutHead, layer: h.chunk, awaiting: h.waitGen != 0, snapshots: h.snapshots, cutWait: h.cutWait}
 		}
 	}
 	p.mu.Unlock()
@@ -790,8 +794,14 @@ func (p *DurableProvider) DurableStatuses() []VolumeStatus {
 		st := h.backend.durableStatus(volumeID, h.path, string(h.impl))
 		if cv, ok := chunks[volumeID]; ok {
 			cs := &ChunkStatus{AwaitingAuthority: cv.awaiting}
+			if counts, ok := cv.head.(interface {
+				HeadWriteOutcomes() (map[layout.HeadWriteCause]uint64, map[layout.HeadWriteCause]uint64)
+			}); ok {
+				st.HeadWrites, st.UnknownOutcome = counts.HeadWriteOutcomes()
+			}
 			if cv.layer != nil {
 				cs.Attached, cs.Fenced, cs.RemoteLSN, cs.Stats = true, cv.layer.Fenced(), cv.layer.RemoteLSN(), cv.layer.Stats()
+				cs.CurrentCut = cs.Stats.CurrentCut
 			}
 			if budget, ok := p.cfg.ChunkBudget.(interface{ Snapshot() any }); ok {
 				cs.HostBudget = budget.Snapshot()

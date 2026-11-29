@@ -70,10 +70,13 @@ Durable store state of the served volume. Go type `volume.durableStatusBody`.
 
 | Field | Type | Meaning |
 |---|---|---|
+| `ProcessID` | string | holder process incarnation from the live host; absent when unavailable (omitted when empty) |
 | `VolumeID` | string | the served volume |
 | `ReplicaID` | string | this host's replica |
 | `VolumeCount` | int | number of entries in Volumes |
 | `Volumes[]` | object | the durable store state of the served volume |
+| `Volumes[].UnknownOutcome{}` | uint64 | unknown HEAD-write answers by cause since catalog start; never implies persistence |
+| `Volumes[].HeadWrites{}` | uint64 | acknowledged HEAD writes by cause since holder catalog start; unknown replies excluded |
 | `Volumes[].VolumeID` | string | the volume |
 | `Volumes[].Path` | string | its store path under --durable-root |
 | `Volumes[].Impl` | string | the durable implementation (walstore, smartwal, walstore-chunk, ...) |
@@ -210,6 +213,11 @@ Durable store state of the served volume. Go type `volume.durableStatusBody`.
 | `Volumes[].CheckpointPersistence.Advances` | uint64 | successes that moved CheckpointLSN forward |
 | `Volumes[].CheckpointPersistence.LastAdvance` | time (RFC 3339) | when the latest advance happened; zero if none in this open |
 | `Volumes[].Chunk` | object | Chunk is the chunk layer's state and cut counters; walstore-chunk volumes only. |
+| `Volumes[].Chunk.CurrentCut` | object | active cut phase; absent when idle (omitted when empty) |
+| `Volumes[].Chunk.CurrentCut.attempt_started_at` | time (RFC 3339) | start of the whole attempt, unchanged across phase visits |
+| `Volumes[].Chunk.CurrentCut.phase` | string | current pipeline phase |
+| `Volumes[].Chunk.CurrentCut.started_at` | time (RFC 3339) | UTC start of the current phase visit |
+| `Volumes[].Chunk.CurrentCut.attempt` | uint64 | attachment-local attempt identity, including failed attempts |
 | `Volumes[].Chunk.Attached` | bool | the chunk layer is attached to the remote |
 | `Volumes[].Chunk.AwaitingAuthority` | bool | recovered; the layer waits for master authority to attach |
 | `Volumes[].Chunk.Fenced` | bool | a newer holder fenced this layer: it publishes nothing |

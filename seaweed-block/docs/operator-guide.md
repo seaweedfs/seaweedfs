@@ -58,6 +58,75 @@ attempt measurement up to logging; synchronous log output and subsequent
 cleanup can extend caller latency beyond it. Logging releases the statistics
 mutex first but remains within the cut's capture lock and in-flight lifetime.
 
+The holder's `/status/durable` response also exposes `Volumes[].HeadWrites`,
+a snapshot of acknowledged HEAD writes by the census cause name since this
+holder's catalog started. Missing causes are zero. Counts survive temporary
+store handles and attachment retries within the same catalog, but reset with
+a new process/catalog. `Volumes[].UnknownOutcome` separately counts ambiguous
+HEAD-write answers by cause; a single in-memory snapshot reads both maps.
+Definite refusals count in neither map. UnknownOutcome never implies
+persistence: its write may have applied or not applied.
+
+Runner comparisons use observations of the same live holder process and
+retain their own issued-operation history. In generation order, each step
+matches that history first, then an acknowledged count, then at most one
+unknown-outcome count whose census field mask fits the whole-HEAD diff.
+Each count is consumed at most once. An unmatched generation step is a
+violation; unused unknown counts are reported separately. The runner observes
+status before injecting a fault. A KILL window uses whole-HEAD census
+consistency and is reported as such; absence of a counter after KILL is not
+proof that a write never landed. Log sidecars are evidence, not verdict input.
+The versioned machine-readable table is
+[`head-write-census.json`](../core/frontend/chunkstore/layout/head-write-census.json).
+Its `may_change` masks use the observed JSON key names: `claim_id`, `activity`,
+`position`, `current`, `snapshots`, `snapshots[].Dependents`, `volume_id`,
+`epoch`, `holder` and `state`. Snapshot membership/content excludes dependents
+of retained entries, which have their own group.
+Generation increments are specified separately from those field groups.
+The table records permitted changes; it does not itself establish which
+operations occurred, how many occurred, or that an operation was acknowledged.
+
+The same response includes `ProcessID`, the existing live host process
+incarnation (not a new authority identity). Equal IDs are required before
+subtracting counters; a changed ID means a reset/kill window. If the source
+cannot supply a process identity, it is omitted and exact comparison is
+unavailable. Supported zero counter maps are `{}`, not omitted or null.
+
+The runner loads the census from each holder's own product checkout at its
+recorded build, pins its version and SHA256 in the run header, and refuses
+categories its HEAD observation cannot read. Mixed-build holders use their
+own tables. Builds without the file or required status fields contribute
+coverage only, never an exact C5 pass.
+
+The holder's `/status/durable` response exposes `Volumes[].Chunk.CurrentCut`
+while a cut is active, and omits it when idle. Its typed `phase` is one of
+`admit`, `recover`, `stage`, `barrier`, `candidates`, `compare`, `upload`,
+`commit`, or `settle`; `started_at` is the UTC time the current phase began,
+`attempt_started_at` is the start of the whole attempt, and `attempt` identifies
+the attempt within this layer's lifetime. Repeated
+phase visits retain the attempt and its start time but start a new phase time.
+A scheduled no-op may briefly show `admit` and other phases even on an idle
+volume; absence between polls does not prove no attempt occurred. These are in-memory
+observations, reset on a new attachment, and are never authority, ordering or
+proof of persistence. A status read does not wait for the cut's remote I/O.
+Runner boundary triggers use these typed fields rather than parsing log text.
+Only `Chunk.CurrentCut` is published; the counters do not expose a second copy.
+
+| Status phase | Log measurement covering the phase |
+| --- | --- |
+| `admit` | `total_ms` (admission and budget wait have no separate logged span) |
+| `recover` | `total_ms`; pending recovery is outside publication spans |
+| `stage` | `total_ms`; pre-barrier staging has no separate logged span |
+| `barrier` | `total_ms`; lock/drain/sync have no separate logged span |
+| `candidates` | `candidates_ms` |
+| `compare` | `compare_prepare_ms` and copy work within `upload_ms` |
+| `upload` | `upload_ms`; session admission also contributes to `compare_prepare_ms` |
+| `commit` | `commit_ms`, including `head_write_ms`; successful post-CAS confirmation also runs here, with its readback duration contributing to `settle_ms` |
+| `settle` | `settle_ms` (failed/unknown-CAS readback, local state and map persistence); this is not the sole phase in which HEAD is read |
+
+These are overlapping completion-dependent measurements, not a partition of
+attempt time. The zero, recovery and failure boundaries above still apply.
+
 ## Clock safety requirement
 
 While volumes are served, blockmaster's host must keep its wall clock **slewed, not stepped**. Configure chrony to
