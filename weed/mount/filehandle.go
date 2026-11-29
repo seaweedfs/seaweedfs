@@ -2,6 +2,7 @@ package mount
 
 import (
 	"bytes"
+	"maps"
 	"os"
 	"sync"
 	"sync/atomic"
@@ -302,7 +303,7 @@ func (fh *FileHandle) mergePeerContent(peer, base *filer_pb.Entry) bool {
 		local = proto.Clone(e).(*filer_pb.Entry)
 	})
 	mark := fh.markSince(base)
-	merged, ok := mergeContentEntry(mark.unfoldOwn(peer), base, local, local, mark.truncatedTo, mark.rewrote)
+	merged, ok := mergeContentEntry(mark.unfoldOwn(peer, local), base, local, local, mark.truncatedTo, mark.rewrote)
 	ok = ok && mergeKeepsBuffered(merged, local)
 	if ok {
 		fh.rebaseEntry(merged, local)
@@ -319,33 +320,69 @@ func mergeKeepsBuffered(merged, local *filer_pb.Entry) bool {
 
 // baseMark records what the handle did over base that its entry does not
 // show: the lowest size a truncate set (-1 for none), a whole-file rewrite of
-// its chunks, and the folds of flushes that failed over base: one may have
-// been committed with its answer lost.
+// its chunks, and what flushes that failed over base sent (one may have been
+// committed with its answer lost): their folds, and the file ids of the
+// chunks base lacks.
 type baseMark struct {
 	base        *filer_pb.Entry
 	truncatedTo int64
 	rewrote     bool
 	folds       []*chunkFold
+	sent        map[string]bool
 }
 
 // maxFailedFolds bounds the failed folds a handle keeps over one base; at
 // most one of them can be stored over it.
 const maxFailedFolds = 4
 
-// noteFailedFold records a fold whose flush failed over the current base.
-func (fh *FileHandle) noteFailedFold(f *chunkFold) {
+// noteFailedFlush records the chunks a flush that failed over the current
+// base sent, and its fold (nil when the filer cannot hold it).
+func (fh *FileHandle) noteFailedFlush(f *chunkFold, sent []*filer_pb.FileChunk) {
 	fh.markBase(func(m *baseMark) {
-		m.folds = append(m.folds[:len(m.folds):len(m.folds)], f)
+		if f != nil {
+			m.folds = append(m.folds[:len(m.folds):len(m.folds)], f)
+		}
+		inBase := make(map[string]bool, len(m.base.GetChunks()))
+		for _, c := range m.base.GetChunks() {
+			inBase[contentFileIdKey(c)] = true
+		}
+		own := make(map[string]bool, len(m.sent)+len(sent))
+		maps.Copy(own, m.sent)
+		for _, c := range sent {
+			if key := contentFileIdKey(c); !inBase[key] {
+				own[key] = true
+			}
+		}
+		m.sent = own
 	})
 }
 
 // unfoldOwn returns stored with the manifests of the handle's failed flushes
-// replaced by the chunks they hold: those are the handle's own writes, not a
-// peer's.
-func (m baseMark) unfoldOwn(stored *filer_pb.Entry) *filer_pb.Entry {
+// replaced by the chunks they hold, and without the chunks those flushes sent
+// that local no longer holds: they are the handle's own writes, which it has
+// cut or replaced since, not a peer's.
+func (m baseMark) unfoldOwn(stored, local *filer_pb.Entry) *filer_pb.Entry {
 	for _, f := range m.folds {
 		stored = f.unfold(stored)
 	}
+	if len(m.sent) == 0 || stored == nil {
+		return stored
+	}
+	inLocal := make(map[string]bool, len(local.GetChunks()))
+	for _, c := range local.GetChunks() {
+		inLocal[contentChunkKey(c)] = true
+	}
+	var kept []*filer_pb.FileChunk
+	for _, c := range stored.Chunks {
+		if !m.sent[contentFileIdKey(c)] || inLocal[contentChunkKey(c)] {
+			kept = append(kept, c)
+		}
+	}
+	if len(kept) == len(stored.Chunks) {
+		return stored
+	}
+	stored = proto.Clone(stored).(*filer_pb.Entry)
+	stored.Chunks = kept
 	return stored
 }
 
@@ -384,7 +421,7 @@ func (fh *FileHandle) adoptPeerBase(base *filer_pb.Entry) {
 	old := fh.baseEntry.Swap(base)
 	if m := fh.sinceBase.Load(); m != nil && m.base == old {
 		moved := *m
-		moved.base, moved.folds = base, nil
+		moved.base, moved.folds, moved.sent = base, nil, nil
 		fh.sinceBase.CompareAndSwap(m, &moved)
 	}
 }

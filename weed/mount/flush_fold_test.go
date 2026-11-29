@@ -161,10 +161,10 @@ func TestMergeTakesAFailedFlushsFoldForItsOwn(t *testing.T) {
 
 	fh := &FileHandle{}
 	fh.baseEntry.Store(base)
-	fh.noteFailedFold(fold)
+	fh.noteFailedFlush(fold, nil)
 	mark := fh.markSince(base)
 	require.Len(t, mark.folds, 1)
-	merged, ok := mergeContentEntry(mark.unfoldOwn(stored), base, local, local, 0, false)
+	merged, ok := mergeContentEntry(mark.unfoldOwn(stored, local), base, local, local, 0, false)
 	require.True(t, ok)
 	require.Equal(t, referenceCounts(written), referenceCounts(merged.Chunks))
 	require.Equal(t, local.Attributes.FileSize, merged.Attributes.FileSize)
@@ -315,6 +315,60 @@ func testFlushRetryAfterLostAnswer(t *testing.T, failLookups int32) {
 	fake.mu.Lock()
 	defer fake.mu.Unlock()
 	require.Equal(t, referenceCounts(live.Chunks), referenceCounts(fake.entry.Chunks))
+}
+
+// A flush commits the handle's appended chunks, loses the answer and fails;
+// the handle then truncates them away. The next flush is refused over the
+// stored chunks, which are the handle's own cut writes, not a peer's: it must
+// publish the truncate instead of refusing the merge.
+func TestFlushAfterLostAnswerTakesItsOwnTruncate(t *testing.T) {
+	for _, n := range []int{1, filer.SmallChunkManifestBatch + 4} {
+		t.Run(fmt.Sprintf("%d appended", n), func(t *testing.T) {
+			testFlushAfterLostAnswerTakesItsOwnTruncate(t, n)
+		})
+	}
+}
+
+func testFlushAfterLostAnswerTakesItsOwnTruncate(t *testing.T, n int) {
+	wfs := newInvalidateTestWFS(t)
+	wfs.option.ConcurrentWriters = 4
+	wfs.option.uniqueCacheDirForWrite = t.TempDir()
+	wfs.concurrentWriters = util.NewLimitedConcurrentExecutor(4)
+	fake := &lostAnswerFiler{foldMergeFiler: foldMergeFiler{volume: newVolumeStub(t)}}
+	startFakeFiler(t, wfs, fake)
+	wfs.option.VolumeServerAccess = "direct"
+	wfs.filerClient = wdclient.NewFilerClient(wfs.option.FilerAddresses, wfs.option.GrpcDialOption, "")
+
+	base := flushConditionEntry(1, 2)
+	fake.entry = proto.Clone(base).(*filer_pb.Entry)
+	live := proto.Clone(base).(*filer_pb.Entry)
+	for i := 0; i < n; i++ {
+		live.Chunks = append(live.Chunks, &filer_pb.FileChunk{Fid: &filer_pb.FileId{VolumeId: 3, FileKey: uint64(i + 1), Cookie: 1}, Offset: 3 + int64(i)*300, Size: 300, ModifiedTsNs: int64(100 + i)})
+	}
+	live.Attributes.FileSize = 3 + uint64(n)*300
+	observed := proto.Clone(base).(*filer_pb.Entry)
+	wfs.mapPbIdFromFilerToLocal(observed)
+	wfs.mapPbIdFromFilerToLocal(live)
+	fh := newFileHandle(wfs, 1, 42, live)
+	t.Cleanup(func() { fh.dirtyPages.Destroy() })
+	fh.baseEntry.Store(observed)
+	fh.RememberPath(util.FullPath("/dir/file"))
+	fh.dirtyMetadata = true
+
+	fake.failLookups.Store(1)
+	require.NotEqual(t, fuse.OK, wfs.doFlush(context.Background(), fh, 1000, 20, false, 0))
+	require.True(t, fake.lost.Load(), "the first commit's answer was dropped")
+
+	fh.UpdateEntry(func(e *filer_pb.Entry) {
+		e.Chunks = e.Chunks[:2]
+		e.Attributes.FileSize = 3
+	})
+	fh.noteTruncate(3)
+	require.Equal(t, fuse.OK, wfs.doFlush(context.Background(), fh, 1000, 20, false, 0))
+	fake.mu.Lock()
+	defer fake.mu.Unlock()
+	require.Equal(t, referenceCounts(base.Chunks), referenceCounts(fake.entry.Chunks))
+	require.Equal(t, uint64(3), fake.entry.Attributes.FileSize)
 }
 
 // noAnswerFiler fails every create without a verdict, as a stalled store

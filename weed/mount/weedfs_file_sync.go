@@ -515,14 +515,19 @@ func (wfs *WFS) createContentEntry(ctx context.Context, fh *FileHandle, request 
 		guard = &filer_pb.WriteCondition_Clause{Kind: filer_pb.WriteCondition_IF_ENTRY_EQUAL, ExpectedEntry: expected}
 	}
 	sent := request.Entry
-	// Only the first request carries the flush's fold. Unless the filer refused
-	// its only send, the filer may hold the fold's manifests, and a failed
-	// flush keeps the fold to tell them from a peer's.
+	// A failed flush keeps what it sent to tell it from a peer's chunks. Only
+	// the first request carries the flush's fold: unless the filer refused its
+	// only send, the filer may hold the fold's manifests.
 	foldSends, foldRefused := 0, false
 	defer func() {
-		if err != nil && fold != nil && foldSends > 0 && (foldSends > 1 || !foldRefused) {
-			fh.noteFailedFold(fold)
+		if err == nil {
+			return
 		}
+		kept := fold
+		if foldSends == 0 || foldSends == 1 && foldRefused {
+			kept = nil
+		}
+		fh.noteFailedFlush(kept, fold.unfoldChunks(sent.Chunks))
 	}()
 	for attempt := 0; ; attempt++ {
 		if guardErr := wfs.checkContentPublication(fh, guard.ExpectedEntry); guardErr != nil {
@@ -556,7 +561,7 @@ func (wfs *WFS) createContentEntry(ctx context.Context, fh *FileHandle, request 
 		// The flush's own fold is no change of content: merge the chunks. A
 		// retried request may have stored it already.
 		unfoldedLocal := fold.unfold(local)
-		next, ok := mergeContentEntry(mark.unfoldOwn(fold.unfold(stored)), base, unfoldedLocal, fold.unfold(sent), mark.truncatedTo, mark.rewrote)
+		next, ok := mergeContentEntry(mark.unfoldOwn(fold.unfold(stored), unfoldedLocal), base, unfoldedLocal, fold.unfold(sent), mark.truncatedTo, mark.rewrote)
 		if !ok || buffered && !mergeKeepsBuffered(next, unfoldedLocal) {
 			return resp, nil, err
 		}
