@@ -170,6 +170,7 @@ func TestFsLogPurgeKeepsLogsStillNeeded(t *testing.T) {
 				filer.SystemLogDir + "/today":      {IsDirectory: true, Attributes: &filer_pb.FuseAttributes{Mtime: now.Unix()}},
 			}}
 			commandEnv := startStubFiler(t, stub)
+			commandEnv.MasterClient = nil
 			args := []string{"-daysAgo=1", "-filer=" + string(commandEnv.option.FilerAddress)}
 			if tc.force {
 				args = append(args, "-force")
