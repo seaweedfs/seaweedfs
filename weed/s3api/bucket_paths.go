@@ -224,8 +224,8 @@ func volumeVerifyPutAllowed(r *http.Request, object string) bool {
 // tableBucketLayoutMessage is what a write the table bucket layout refuses
 // says, so a client that put a plain file there does not read the refusal as
 // a permissions problem.
-const tableBucketLayoutMessage = "table buckets accept only Iceberg files under <namespace>/<table>/data/ or <namespace>/<table>/metadata/; " +
-	"put other objects in a general purpose bucket"
+const tableBucketLayoutMessage = "table buckets accept only table files under <namespace>/<table>/: Iceberg data/ and metadata/ files, " +
+	"or a table format's own _-prefixed directories; put other objects in a general purpose bucket"
 
 // writeTableLayoutDenied answers a write that validateTableBucketObjectPath
 // refused. The explanation tells the caller the bucket is a table bucket, so
