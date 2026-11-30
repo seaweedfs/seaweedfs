@@ -386,6 +386,10 @@ the snapshot name exists only after a request for it succeeds (check with `sw-bl
 (`TestKnownDefectSnapshotRetryAfterAGenuineConflictCommitsTheDataUnnamed`). A retry that names the snapshot at once is
 planned for a later release.
 
+A snapshot delete can answer `head_conflict` (HTTP 409, retryable) too: another write to the volume's HEAD, such as the
+holder's cleaning beginning, landed between the delete's read of HEAD and its write. Nothing of the delete applied;
+retry it (`TestSnapshotDeleteRacedByACleanBeginIsAHeadConflict`).
+
 A snapshot's time grows with the data changed since the volume's last cut. `sw-block ops chunk snapshot` waits 60 s by default, so pass `--timeout` above the expected time; the
 server bounds one request at 5 minutes whatever `--timeout` says. A request that runs
 out of time answers a retryable code: `remote_unavailable` or `deadline_exceeded` when it ran out before its commit,
