@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"reflect"
 	"regexp"
 	"slices"
 	"strings"
@@ -706,15 +707,21 @@ func (iam *IdentityAccessManagement) loadS3ApiConfigurationFromFile(fileName str
 		glog.Warningf("S3 config %s: ignoring unknown top-level keys %v", fileName, unknown)
 	}
 
+	// The identities are parsed before KMS is loaded, so a file whose identities don't parse
+	// changes neither.
+	config, err := parseS3ApiConfiguration(content, true)
+	if err != nil {
+		return err
+	}
+
 	// Initialize KMS if configuration contains KMS settings
 	if err := iam.initializeKMSFromConfig(content); err != nil {
-		glog.Warningf("KMS initialization failed: %v", err)
+		glog.Errorf("KMS initialization failed: %v", err)
 	}
 
 	// fromStaticFile=true: this file is the source of truth for its static
 	// identities, so a reload overwrites them (e.g. a rotated secretKey).
-	config, err := iam.loadS3ApiConfigurationFromBytes(content, true)
-	if err != nil {
+	if err := iam.loadS3ApiConfigurationWithSource(config, true); err != nil {
 		return err
 	}
 	// Identities listed in a config file are static (immutable). Mark them on
@@ -758,6 +765,17 @@ func (iam *IdentityAccessManagement) LoadS3ApiConfigurationFromBytes(content []b
 }
 
 func (iam *IdentityAccessManagement) loadS3ApiConfigurationFromBytes(content []byte, fromStaticFile bool) (*iam_pb.S3ApiConfiguration, error) {
+	s3ApiConfiguration, err := parseS3ApiConfiguration(content, fromStaticFile)
+	if err != nil {
+		return nil, err
+	}
+	if err := iam.loadS3ApiConfigurationWithSource(s3ApiConfiguration, fromStaticFile); err != nil {
+		return nil, err
+	}
+	return s3ApiConfiguration, nil
+}
+
+func parseS3ApiConfiguration(content []byte, fromStaticFile bool) (*iam_pb.S3ApiConfiguration, error) {
 	s3ApiConfiguration := &iam_pb.S3ApiConfiguration{}
 	if err := filer.ParseS3ConfigurationFromBytes(normalizeAdvancedIAMPolicies(content), s3ApiConfiguration); err != nil {
 		glog.Warningf("unmarshal error: %v", err)
@@ -774,10 +792,6 @@ func (iam *IdentityAccessManagement) loadS3ApiConfigurationFromBytes(content []b
 	}
 
 	if err := filer.CheckDuplicateAccessKey(s3ApiConfiguration); err != nil {
-		return nil, err
-	}
-
-	if err := iam.loadS3ApiConfigurationWithSource(s3ApiConfiguration, fromStaticFile); err != nil {
 		return nil, err
 	}
 	return s3ApiConfiguration, nil
@@ -2756,23 +2770,21 @@ func (iam *IdentityAccessManagement) LoadS3ApiConfigurationFromCredentialManager
 	return nil
 }
 
-// initializeKMSFromConfig loads the optional "kms" block of the JSON identities file.
-// A file that isn't JSON is left for the identities load to report.
+// initializeKMSFromConfig loads the optional "kms" block of the JSON identities file. A file
+// without one drops the providers, so a reload that took the block out turns SSE-KMS off.
 func (iam *IdentityAccessManagement) initializeKMSFromConfig(configContent []byte) error {
 	var m map[string]any
 	if err := json.Unmarshal(configContent, &m); err != nil {
-		return nil
+		// encoding/json's errors quote what they reject, which can be key material. protojson
+		// skips the values of keys it doesn't know without reading their numbers, so after it
+		// accepted the file this is one out of float64 range.
+		var typeErr *json.UnmarshalTypeError
+		if errors.As(err, &typeErr) && typeErr.Type.Kind() == reflect.Float64 {
+			return errors.New("failed to parse S3 config: a number in it is out of float64 range")
+		}
+		return errors.New("failed to parse S3 config")
 	}
-	kmsVal, ok := m["kms"]
-	if !ok {
-		glog.V(2).Infof("No KMS configuration found in S3 config - SSE-KMS will not be available")
-		return nil
-	}
-	if err := kms.LoadKMSFromConfig(kmsVal); err != nil {
-		return err
-	}
-	glog.V(1).Infof("Successfully loaded KMS configuration from JSON format")
-	return nil
+	return kms.LoadKMSFromConfig(m["kms"])
 }
 
 // SetIAMIntegration sets the IAM integration for advanced authentication and authorization.

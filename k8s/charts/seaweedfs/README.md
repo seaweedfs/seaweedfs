@@ -386,14 +386,15 @@ filer:
   need one, and so do changes to the values the chart generates its own Secret from, such
   as `s3.credentials`.
 - Every reload also re-creates the KMS providers configured in the identities file, and
-  drops the ones it no longer lists. A provider that fails to load keeps its previous
-  instance, unless it's the one S3 uses, which fails the KMS reload. S3 uses
-  `default_provider`, or the first provider by name when it isn't set, so set it when you
-  list more than one, as adding a provider whose name sorts first would switch S3 to it.
-  The `local` provider reads its `keys` list again, so objects encrypted under those keys
-  stay readable. The keys it generates in memory are lost on a reload, as on a restart, so
-  list every key that protects objects you need to keep, and give the alias `aws/s3` to
-  the one that should serve requests naming no key.
+  drops the ones it no longer lists. A file whose identities don't parse changes neither.
+  A provider that fails to load keeps its previous instance, unless it's the one S3 uses,
+  which fails the KMS reload. S3 uses `default_provider`, or the first provider by name
+  when it isn't set, so set it when you list more than one, as adding a provider whose
+  name sorts first would switch S3 to it. The `local` provider reads its `keys` list
+  again, so objects encrypted under those keys stay readable. The keys it generates in
+  memory are lost on a reload, as on a restart, so list every key that protects objects
+  you need to keep, and give the alias `aws/s3` to the one that should serve requests
+  naming no key.
 - The pod shares its process namespace (see [Sharing the process namespace](#sharing-the-process-namespace)),
   so the sidecar can see SeaweedFS. It uses the component's image and container security
   context, because it must run as the same user as SeaweedFS to signal it. If it can't
