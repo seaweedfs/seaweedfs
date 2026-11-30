@@ -22,6 +22,7 @@ func TestCompleteMultipartUploadPreservesPartLogicalLayout(t *testing.T) {
 		{"out_of_order", []*filer_pb.FileChunk{{FileId: "3,01637037d6", Offset: 4, Size: 2}, {FileId: "3,02637037d6", Size: 4}}},
 		{"overlap", []*filer_pb.FileChunk{{FileId: "3,01637037d6", Offset: 2, Size: 4, ModifiedTsNs: 1}, {FileId: "3,02637037d6", Size: 4, ModifiedTsNs: 2}}},
 		{"holes", []*filer_pb.FileChunk{{FileId: "3,01637037d6", Offset: 2, Size: 1}}},
+		{"all_hole", nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := &memCompleteFiler{entries: map[string]map[string]*filer_pb.Entry{}}

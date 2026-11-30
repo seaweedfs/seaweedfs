@@ -473,8 +473,8 @@ func (s3a *S3ApiServer) prepareMultipartCompletionState(r *http.Request, input *
 				stats.S3HandlerCounter.WithLabelValues(stats.ErrorCompletedEtagMismatch).Inc()
 				continue
 			}
-			if len(entry.Chunks) == 0 && partNumber != maxPartNo {
-				glog.Warningf("completeMultipartUpload %s empty chunks", entry.Name)
+			if filer.FileSize(entry) == 0 && partNumber != maxPartNo {
+				glog.Warningf("completeMultipartUpload %s empty part", entry.Name)
 				stats.S3HandlerCounter.WithLabelValues(stats.ErrorCompletedPartEmpty).Inc()
 				continue
 			}
