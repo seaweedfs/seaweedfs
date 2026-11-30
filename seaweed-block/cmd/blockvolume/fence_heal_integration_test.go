@@ -191,15 +191,10 @@ func fencingRoundHeal(t *testing.T, rejoin bool) {
 	// not ready, and the gate then fences once more and continues r1 at the
 	// next epoch, which is the designed answer to a primary that is not
 	// ready, not a failure of the rejoin.
-	epoch := statusEpoch(t, r1.status)
-	if epoch < 2 {
-		t.Fatalf("r1 is at epoch %d after its heal at 2", epoch)
-	}
+	epoch := waitRejoinConverged(t, r1.status, 2, "r2", "r3")
 	if epoch > 2 {
 		t.Logf("a further fencing round continued r1 at epoch %d after the pause", epoch)
 	}
-	h.waitPrimaryAt(t, r1.status, epoch)
-	waitPeersHealthy(t, r1.status, epoch)
 	if master.has("direct_reassign=r2") || master.has("direct_reassign=r3") {
 		t.Fatal("a replica was promoted instead of r1 being continued")
 	}
@@ -208,6 +203,61 @@ func fencingRoundHeal(t *testing.T, rejoin bool) {
 	if got := c.read(t, 0, 8192); !bytes.Equal(got, append(append([]byte(nil), a...), b...)) {
 		t.Fatal("blocks A and B did not read back after the rejoin")
 	}
+}
+
+// waitRejoinConverged polls until the primary at statusAddr is a healthy
+// primary at some epoch e >= minEpoch and every replica in rids is a healthy
+// peer at that same e, all read in one pass; it returns e. Reading the epoch
+// once and then waiting for that exact epoch would fail if a further round
+// moved it in between.
+func waitRejoinConverged(t *testing.T, statusAddr string, minEpoch uint64, rids ...string) uint64 {
+	t.Helper()
+	c := &http.Client{Timeout: 5 * time.Second}
+	get := func(path string) []byte {
+		resp, err := c.Get("http://" + statusAddr + path)
+		if err != nil {
+			return nil
+		}
+		defer resp.Body.Close()
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		return b
+	}
+	var last string
+	for end := time.Now().Add(120 * time.Second); time.Now().Before(end); time.Sleep(200 * time.Millisecond) {
+		var st struct{ Epoch uint64 }
+		sb := get("/status?volume=v1")
+		if json.Unmarshal(sb, &st) != nil || st.Epoch < minEpoch || !statusPrimary(sb, st.Epoch) {
+			last = string(sb)
+			continue
+		}
+		pb := get("/status/peers?volume=v1")
+		last = string(pb)
+		var ps struct {
+			Peers []struct {
+				ReplicaID string
+				State     string
+				Epoch     uint64
+			}
+		}
+		if json.Unmarshal(pb, &ps) != nil {
+			continue
+		}
+		healthy := map[string]bool{}
+		for _, p := range ps.Peers {
+			if p.State == "healthy" && p.Epoch == st.Epoch {
+				healthy[p.ReplicaID] = true
+			}
+		}
+		all := true
+		for _, r := range rids {
+			all = all && healthy[r]
+		}
+		if all {
+			return st.Epoch
+		}
+	}
+	t.Fatalf("the primary and %v never converged on one epoch >= %d; last answer: %s", rids, minEpoch, last)
+	return 0
 }
 
 // statusEpoch is the epoch a host's /status reports.
