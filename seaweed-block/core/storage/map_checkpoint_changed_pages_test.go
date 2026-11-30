@@ -1,9 +1,13 @@
 package storage
 
 import (
+	"errors"
+	"os"
 	"path/filepath"
 	"runtime"
 	"testing"
+
+	"github.com/seaweedfs/seaweed-block/core/geometry"
 )
 
 // This allocation bound is deliberately loose: one changed leaf and its
@@ -52,5 +56,37 @@ func TestChunkMapCheckpointOneChangedPageDoesNotCopyTheWholeMap(t *testing.T) {
 	const allocationBound = 2 << 20
 	if allocated := after.TotalAlloc - before.TotalAlloc; allocated > allocationBound {
 		t.Fatalf("one changed page allocated %d bytes at 1 TiB; bound %d excludes a whole-map copy", allocated, allocationBound)
+	}
+}
+
+// Release creation must not bypass its geometry admission through the store
+// API. Stop at ownership acquisition on a broken build: this red must never
+// reserve or initialize a hundreds-of-GiB file on the test machine.
+func TestReleaseStoreCreatorAppliesTheGeometryCapBeforeIO(t *testing.T) {
+	if geometry.LabBigVolume {
+		t.Skip("the lab size override is a separate format-creation contract")
+	}
+	t.Setenv("SWBLOCK_ALLOCATION", "sparse")
+	t.Setenv("SWBLOCK_PREZERO", "0")
+	t.Setenv("SWBLOCK_SYNC", "fsync")
+	previous := testCreateOwnerV3
+	testCreateOwnerV3 = func(fd *os.File, published bool) {
+		if err := fd.Close(); err != nil {
+			t.Error(err)
+		}
+		t.Fatalf("creation above the release geometry cap reached file ownership (published=%v); legacy-map admission is unbounded", published)
+	}
+	t.Cleanup(func() { testCreateOwnerV3 = previous })
+	path := filepath.Join(t.TempDir(), "oversized")
+	blocks := uint32(geometry.MaxNewVolumeBytes/4096 + 1)
+	s, err := CreateWALStore(path, blocks, 4096)
+	if s != nil {
+		s.Close()
+	}
+	if !errors.Is(err, geometry.ErrVolumeTooLarge) {
+		t.Fatalf("oversized release create: %v", err)
+	}
+	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("refused create left a store: %v", err)
 	}
 }
