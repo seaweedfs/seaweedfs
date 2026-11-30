@@ -194,6 +194,10 @@ func loadChunkRecord(dir string, chunks uint64, marked bool, epoch, storePos uin
 			damaged = append(damaged, seg)
 			continue
 		}
+		if !complete && p.ValidThrough < storePos {
+			out.Discarded = fmt.Sprintf("unfinished record: page %d valid through %d, store at %d", seg, p.ValidThrough, storePos)
+			return out, nil
+		}
 		pages[seg] = p
 	}
 	out.Complete, out.Header, out.Pages, out.Damaged = complete, h, pages, damaged
