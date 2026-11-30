@@ -96,9 +96,21 @@ func readUpgradePassCursor(dir string, epoch uint64) (upgradePassCursor, error) 
 // ErrUpgradePassRunning refuses a second walker: one Run at a time.
 var ErrUpgradePassRunning = errors.New("storage: upgrade pass: already running")
 
+// noRewind marks no rewind outstanding.
+const noRewind = ^uint64(0)
+
 // upgradePass runs the pass. One Run at a time walks the chunks; Rewind,
 // Admit and Hurry may be called from anywhere. After a Rewind while no Run is
 // active, the pass's owner starts Run again: Admit refuses until it ends.
+//
+// THE CURSOR RULE. The persisted cursor is only ever min(the earliest rewind
+// not yet published, the last position whose pages were written through), and
+// no page is written while a rewind below the persisted cursor is
+// unpublished. So every chunk behind the persisted cursor was compared and
+// its page written, or its page is still damaged on disk (found again at the
+// next open). A rebuilt page is written by the caller only after Rewind has
+// returned nil.
+//
 // Every field after construction is guarded by mu.
 type upgradePass struct {
 	dir     string
@@ -114,9 +126,11 @@ type upgradePass struct {
 	mu      sync.Mutex
 	cur     upgradePassCursor // the persisted cursor
 	next    uint64            // the next chunk to compare, in memory
+	wt      uint64            // the last position written through (lowered by a rewind)
+	rew     uint64            // the earliest rewind not yet published, or noRewind
 	pending uint64            // chunks compared since the persisted cursor (work, not position)
-	since   uint64            // chunks walked since the persisted cursor
-	gen     uint64            // moves on every rewind: a compare begun before it does not move next
+	since   uint64            // chunks walked since the last write-through
+	gen     uint64            // moves on every rewind: work begun before it does not raise next or wt
 	done    bool
 	running bool
 	hurry   int // requests waiting: the pass runs at full rate
@@ -131,7 +145,7 @@ func newUpgradePass(dir string, epoch, chunks uint64, pages upgradePassPages, co
 		c = upgradePassCursor{Epoch: epoch}
 	}
 	return &upgradePass{dir: dir, chunks: chunks, pages: pages, compare: compare, persistEvery: 64,
-		cur: c, next: c.Next, done: c.Next == chunks}, nil
+		cur: c, next: c.Next, wt: c.Next, rew: noRewind, done: c.Next == chunks}, nil
 }
 
 // Admit answers a request that needs every chunk's hash known: nil once the
@@ -161,47 +175,60 @@ func (p *upgradePass) Hurry() func() {
 	}
 }
 
-// Rewind moves the cursor back to chunk (the first chunk of a page rebuilt
-// after damage): a rebuilt chunk is unknown again, and a cursor past it would
-// never compare it. Admission closes and the walk position moves back BEFORE
-// the cursor is written, so a failed write leaves the pass refusing and the
-// next Run compares from chunk; that Run's next persist writes the lower
-// cursor.
+// Rewind moves the pass back to chunk (the first chunk of a page rebuilt
+// after damage). Admission closes and the rewind is recorded as outstanding
+// before the cursor is written; a failed write keeps it outstanding, so every
+// later write (and every page write) honours it. The caller writes the
+// rebuilt page only after Rewind returns nil.
 func (p *upgradePass) Rewind(chunk uint64) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if chunk >= p.next && chunk >= p.cur.Next {
+	if chunk >= p.next && chunk >= p.cur.Next && p.rew == noRewind {
 		return nil
 	}
 	p.done = false
 	p.gen++
-	if chunk < p.next {
-		p.next = chunk
-	}
+	p.next = min(p.next, chunk)
+	p.rew = min(p.rew, chunk)
+	p.wt = min(p.wt, chunk)
 	p.since = 0
-	// The walk position is the earliest outstanding rewind: a rewind whose
-	// cursor write failed is kept there, and a later rewind writes it.
-	if p.next >= p.cur.Next {
-		return nil
-	}
-	c := p.cur
-	c.Next = p.next
-	return p.persistLocked(c)
+	return p.publishLocked(false)
 }
 
-func (p *upgradePass) persistLocked(c upgradePassCursor) error {
+// publishLocked writes the cursor of the rule: min(rew, wt). On success the
+// outstanding rewind is published.
+func (p *upgradePass) publishLocked(addPending bool) error {
+	c := p.cur
+	c.Next = min(p.rew, p.wt)
+	if addPending {
+		c.Compared += p.pending
+	}
+	if c == p.cur && p.rew == noRewind {
+		if addPending {
+			p.pending = 0
+		}
+		return nil
+	}
 	if err := writeChunkRecordFile(p.dir, upgradePassCursorName, encodeUpgradePassCursor(c)); err != nil {
 		return err
 	}
-	p.cur = c
+	p.cur, p.rew = c, noRewind
+	if addPending {
+		p.pending = 0
+	}
 	return nil
 }
 
-// advance persists the cursor at the walk position: the pages of every chunk
-// below it first, then the cursor with the work counted since the last one.
-// A rewind between the two keeps the lower cursor it wrote.
+// advance writes through the walk position and then the cursor. An
+// outstanding rewind is published first; until it is, no page is written.
 func (p *upgradePass) advance() error {
 	p.mu.Lock()
+	if p.rew != noRewind {
+		if err := p.publishLocked(false); err != nil {
+			p.mu.Unlock()
+			return err
+		}
+	}
 	end, gen := p.next, p.gen
 	p.mu.Unlock()
 	if err := p.pages.WriteThrough(end); err != nil {
@@ -209,16 +236,11 @@ func (p *upgradePass) advance() error {
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.gen != gen {
+	if p.gen != gen { // a rewind meanwhile lowered wt and recorded itself
 		return nil
 	}
-	c := p.cur
-	c.Next, c.Compared = end, c.Compared+p.pending
-	if err := p.persistLocked(c); err != nil {
-		return err
-	}
-	p.pending, p.since = 0, 0
-	return nil
+	p.wt, p.since = end, 0
+	return p.publishLocked(true)
 }
 
 // Run walks the chunks from the walk position to the end. It returns when the
@@ -250,7 +272,7 @@ func (p *upgradePass) Run(ctx context.Context) error {
 				return err
 			}
 			p.mu.Lock()
-			end := p.gen == gen && p.next >= p.chunks
+			end := p.gen == gen && p.next >= p.chunks && p.cur.Next >= p.chunks && p.rew == noRewind
 			if end {
 				p.done = true
 			}
