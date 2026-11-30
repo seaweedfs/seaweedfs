@@ -1,0 +1,19 @@
+version	component	placement	field	bits	source	action
+lba-width-census/1	walstore-v3	disk	walEntryV3.LBA	64	core/storage/wal_entry_v3.go:127	LE uint64 bytes 18:26; preserve existing encoding
+lba-width-census/1	walstore-v3	disk	descriptorV3.VolumeSize/BaseCursor	64	core/storage/superblock_v3.go:141	Byte size and BASE cursor already uint64
+lba-width-census/1	walstore-v3	disk	map page index	64	core/storage/chunk_lsn_map_v3.go:86	LE uint64 bytes 48:56; block/chunk identity is implicit in page and entry ordinal
+lba-width-census/1	walstore-v3	disk	map root chunks/chunkBlocks/pages	64	core/storage/chunk_lsn_map_v3.go:120	LE uint64 at 48/56/72; entries carry LSN not LBA
+lba-width-census/1	walstore-v3	disk	presence absent/local index	64	core/storage/chunk_layer.go:2003	Canonical decimal parsed with bitSize 64; new bitmap replaces this in the single upgrade
+lba-width-census/1	chunk-record	disk-proposed	page segment / header chunks	64	core/storage/chunk_record.go (#816)	page Segment and header Chunks already uint64; chunk within segment implicit; candidates uint32 is bounded count not LBA
+lba-width-census/1	remote-layout	disk	segment shard/chunk index/root shard	64	core/frontend/chunkstore/layout/layout.go:181	uint64 uvarint; no new remote format needed for address width
+lba-width-census/1	smartwal	disk	record.LBA	32	core/storage/smartwal/record.go:79	LE uint32 bytes 4:8; requires versioned widening and explicit legacy policy
+lba-width-census/1	smartwal	disk	header.NumBlocks	32	core/storage/smartwal/superblock.go:90	LE uint32 bytes 28:32; widen with its record codec, not independently
+lba-width-census/1	parallelwal	disk	walRecord.LBA	32	core/storage/parallelwal/record.go:43	LE uint32 bytes 16:20; requires versioned widening and explicit legacy policy
+lba-width-census/1	parallelwal	disk	fileHeader.NumBlocks	32	core/storage/parallelwal/header.go:95	LE uint32 bytes 28:32; widen with its record codec, not independently
+lba-width-census/1	storage-contract	memory	LogicalStorage addresses and NumBlocks	32	core/storage/logical_storage.go:63	Must widen for serving high addresses; current geometry refuses above uint32
+lba-width-census/1	storage-contract	memory	RecoveryEntry.LBA	32	core/storage/recovery_contract.go:80	Scan/restore narrow existing 64-bit WAL addresses; update every adapter
+lba-width-census/1	storage-contract	memory	BlockMetadata hooks and NumBlocks	32	core/storage/block_metadata.go:15	Enterprise metadata seam must be widened or explicitly refused; no OSS persisted index here
+lba-width-census/1	replication	wire	Entry/base/WAL addresses and counts	32	core/transport/protocol.go:235;core/recovery/wire.go:115	Not disk format; cannot serve large replicated volumes until negotiation/codecs and callers are widened
+lba-width-census/1	geometry	admission	MaxVolumeBytes / ValidateBlockGeometry	32	core/geometry/volume_size.go	Existing cap is API capacity, not proof of a narrow default WAL field; keep until full path is qualified
+lba-width-census/1	memorywal-and-BlockStore	memory	maps and addresses	32	core/storage/memorywal/store.go;core/storage/store.go	No disk format; adapters still must satisfy widened contract
+lba-width-census/1	v1-bitmap	disk-owed	per-block local bitmap	64	V1 format slice	Global block/chunk/page identity and coverage counts must be uint64; bit within bounded page may stay bounded
