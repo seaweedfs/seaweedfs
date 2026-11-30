@@ -62,6 +62,7 @@ type MessageQueueBroker struct {
 	PubBalancer       *pub_balancer.PubBalancer
 	// nil until a filer is found to hold the balancer election on
 	lockAsBalancer atomic.Pointer[cluster.LiveLock]
+	balancerRing   lockRing
 	// TODO: Add native offset management to broker
 	// ASSUMPTION: BrokerOffsetManager handles all partition offset assignment
 	offsetManager  *BrokerOffsetManager
@@ -110,6 +111,17 @@ func NewMessageBroker(option *MessageQueueBrokerOption, grpcDialOption grpc.Dial
 	subCoordinator.FilerClientAccessor = fca
 
 	mqBroker.MasterClient.SetOnPeerUpdateFn(mqBroker.OnBrokerUpdate)
+	// Subscribe before connecting: the master sends the full ring only on connect.
+	mqBroker.MasterClient.SetOnLockRingUpdateFn(func(update *master_pb.LockRingUpdate) {
+		servers := make([]pb.ServerAddress, 0, len(update.Servers))
+		for _, s := range update.Servers {
+			servers = append(servers, pb.ServerAddress(s))
+		}
+		mqBroker.balancerRing.set(servers, update.Version)
+	})
+	mqBroker.MasterClient.SetOnMasterChangeFn(func(previous, current pb.ServerAddress) {
+		mqBroker.balancerRing.reset()
+	})
 	pubBalancer.OnPartitionChange = mqBroker.SubCoordinator.OnPartitionChange
 
 	go mqBroker.MasterClient.KeepConnectedToMaster(context.Background())
@@ -151,6 +163,7 @@ func NewMessageBroker(option *MessageQueueBrokerOption, grpcDialOption grpc.Dial
 		newBrokerBalancerCh := make(chan string, 1)
 		lockClient := cluster.NewLockClient(grpcDialOption, filer)
 		lockClient.TokenSource = security.FilerAdminToken
+		mqBroker.balancerRing.attach(lockClient)
 		mqBroker.lockAsBalancer.Store(lockClient.StartLongLivedLock(pub_balancer.LockBrokerBalancer, string(self), func(newLockOwner string) {
 			glog.V(0).Infof("broker %s found balancer %s", self, newLockOwner)
 			newBrokerBalancerCh <- newLockOwner

@@ -4,11 +4,15 @@ import (
 	"context"
 	"testing"
 
+	"github.com/seaweedfs/seaweedfs/weed/cluster"
 	"github.com/seaweedfs/seaweedfs/weed/mq/pub_balancer"
+	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/mq_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/schema_pb"
 	"github.com/stretchr/testify/assert"
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 )
 
@@ -34,4 +38,17 @@ func TestBalancerRequestsBeforeElection(t *testing.T) {
 		Topic: &schema_pb.Topic{Namespace: "test", Name: "t"},
 	})
 	assert.Equal(t, codes.Unavailable, status.Code(err))
+}
+
+func TestLockRingAppliedWhenClientAttaches(t *testing.T) {
+	var ring lockRing
+	ring.set([]pb.ServerAddress{"filer1:8888"}, 3)
+
+	client := cluster.NewLockClient(grpc.WithTransportCredentials(insecure.NewCredentials()), "filer0:8888")
+	assert.Equal(t, pb.ServerAddress(""), client.PrimaryForKey(pub_balancer.LockBrokerBalancer))
+	ring.attach(client)
+	assert.Equal(t, pb.ServerAddress("filer1:8888"), client.PrimaryForKey(pub_balancer.LockBrokerBalancer))
+
+	ring.set([]pb.ServerAddress{"filer2:8888"}, 4)
+	assert.Equal(t, pb.ServerAddress("filer2:8888"), client.PrimaryForKey(pub_balancer.LockBrokerBalancer))
 }
