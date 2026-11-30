@@ -210,7 +210,7 @@ func TestRefineDenialRules(t *testing.T) {
 	// a lookup that failed is "unknown", never "missing": the denial stays 403
 	f.iam.bucketMissing = func(string) bool { return false }
 	assert.Equal(t, s3err.ErrAccessDenied, f.iam.refineDenial(req(rdMissing), tenant, s3err.ErrAccessDenied, authTypeSigned))
-	// NoSuchBucketWhenDenied off (no lookup wired): every denial stays 403
+	// no lookup wired: every denial stays 403
 	f.iam.bucketMissing = nil
 	assert.Equal(t, s3err.ErrAccessDenied, f.iam.refineDenial(req(rdMissing), tenant, s3err.ErrAccessDenied, authTypeSigned))
 }

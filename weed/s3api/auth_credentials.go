@@ -95,8 +95,7 @@ type IdentityAccessManagement struct {
 
 	// bucketMissing reports whether a bucket is known NOT to exist; a failed
 	// lookup is not "missing". Used only by refineDenial. Set by
-	// NewS3ApiServer when NoSuchBucketWhenDenied is on; nil otherwise, which
-	// keeps every denial 403.
+	// NewS3ApiServer; nil in tests, which keeps every denial 403.
 	bucketMissing func(bucket string) bool
 
 	// Cached policy engine for IAM policy fallback evaluation.
@@ -1839,7 +1838,6 @@ func (iam *IdentityAccessManagement) AuthPostPolicy(f http.HandlerFunc, action A
 // gives a denied request: 404 NoSuchBucket when the bucket does not exist and
 // the caller's signature (or token) verified. AWS tells an authenticated
 // caller whether a bucket name exists; it tells an anonymous one nothing.
-// Only with NoSuchBucketWhenDenied (bucketMissing wired); otherwise unchanged.
 //   - the anonymous identity, under any auth type (a streaming-unsigned PUT
 //     without a signature resolves to it), keeps 403;
 //   - a bucket-level PUT (CreateBucket, or configuring a bucket) keeps 403,

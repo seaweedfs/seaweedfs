@@ -90,7 +90,6 @@ type S3Options struct {
 
 	allowUntrustedRemoteEndpoints *bool
 	allowBackslashInKey           *bool
-	noSuchBucketWhenDenied        *bool
 	iamSelfServiceRequiresGrant   *bool
 	preStopSeconds                *int
 	routedLookupTimeout           *time.Duration
@@ -155,7 +154,6 @@ func init() {
 	s3StandaloneOptions.readerCacheSizeMB = cmdS3.Flag.Int64("readerCacheSizeMB", 0, "memory budget in MiB for downloaded and in-flight reader buffers across all S3 GETs (0 means unlimited)")
 	s3StandaloneOptions.allowUntrustedRemoteEndpoints = cmdS3.Flag.Bool("allowUntrustedRemoteEndpoints", false, allowUntrustedRemoteEndpointsUsage)
 	s3StandaloneOptions.allowBackslashInKey = cmdS3.Flag.Bool("allowBackslashInKey", false, allowBackslashInKeyUsage)
-	s3StandaloneOptions.noSuchBucketWhenDenied = cmdS3.Flag.Bool("noSuchBucketWhenDenied", false, noSuchBucketWhenDeniedUsage)
 	s3StandaloneOptions.iamSelfServiceRequiresGrant = cmdS3.Flag.Bool("iam.selfServiceRequiresGrant", false, iamSelfServiceRequiresGrantUsage)
 	s3StandaloneOptions.preStopSeconds = cmdS3.Flag.Int("preStopSeconds", 0, s3PreStopSecondsUsage)
 	s3StandaloneOptions.routedLookupTimeout = cmdS3.Flag.Duration("routedLookupTimeout", defaultS3RoutedLookupTimeout, s3RoutedLookupTimeoutUsage)
@@ -438,7 +436,6 @@ func (s3opt *S3Options) startS3Server() bool {
 
 		AllowUntrustedRemoteEndpoints: *s3opt.allowUntrustedRemoteEndpoints,
 		AllowBackslashInKey:           *s3opt.allowBackslashInKey,
-		NoSuchBucketWhenDenied:        *s3opt.noSuchBucketWhenDenied,
 		LancePort:                     s3opt.lancePort(),
 		S3Endpoint:                    s3opt.s3Endpoint(),
 		IamSelfServiceRequiresGrant:   *s3opt.iamSelfServiceRequiresGrant,
