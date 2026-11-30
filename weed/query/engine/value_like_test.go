@@ -37,3 +37,25 @@ func TestValueLikeTreatsRegexCharactersLiterally(t *testing.T) {
 		}
 	}
 }
+
+func TestValueLikeBackslashEscape(t *testing.T) {
+	e := &SQLEngine{}
+	tests := []struct {
+		value, pattern string
+		want           bool
+	}{
+		{"50%", `50\%`, true},
+		{"500", `50\%`, false},
+		{"a_b", `a\_b`, true},
+		{"axb", `a\_b`, false},
+		{`a\b`, `a\\b`, true},
+		{"ab", `a\b`, true},
+		{`a\`, `a\`, false},
+	}
+	for _, tt := range tests {
+		got := e.valueLike(&schema_pb.Value{Kind: &schema_pb.Value_StringValue{StringValue: tt.value}}, tt.pattern)
+		if got != tt.want {
+			t.Errorf("%q LIKE %q = %v, want %v", tt.value, tt.pattern, got, tt.want)
+		}
+	}
+}

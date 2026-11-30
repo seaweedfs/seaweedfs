@@ -3430,18 +3430,28 @@ func (e *SQLEngine) valueLike(fieldValue *schema_pb.Value, compareValue interfac
 	}
 
 	// % matches any sequence of characters, _ matches a single character,
-	// and every other character matches itself
+	// a backslash makes the next character literal, and every other
+	// character matches itself
 	var regexPattern strings.Builder
 	regexPattern.WriteString("^")
+	escaped := false
 	for _, r := range pattern {
-		switch r {
-		case '%':
+		switch {
+		case escaped:
+			regexPattern.WriteString(regexp.QuoteMeta(string(r)))
+			escaped = false
+		case r == '\\':
+			escaped = true
+		case r == '%':
 			regexPattern.WriteString(".*")
-		case '_':
+		case r == '_':
 			regexPattern.WriteString(".")
 		default:
 			regexPattern.WriteString(regexp.QuoteMeta(string(r)))
 		}
+	}
+	if escaped {
+		return false // Invalid pattern
 	}
 	regexPattern.WriteString("$")
 
