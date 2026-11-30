@@ -553,7 +553,7 @@ func hasEligibleCompaction(
 	}
 	targetSize := compactionTargetSizeForPlan(config, rewritePlan)
 	bins := buildCompactionBins(candidateEntries, targetSize, minInputFiles, meta)
-	heavyBins, err := buildDeleteHeavyBins(heavyEntries, dvs, targetSize, compactionInputCapForPlan(config, rewritePlan), bucketName, dataPath)
+	heavyBins, err := buildDeleteHeavyBins(heavyEntries, dvs, targetSize, compactionInputCapForPlan(config, rewritePlan), meta, bucketName, dataPath)
 	if err != nil {
 		return false, err
 	}

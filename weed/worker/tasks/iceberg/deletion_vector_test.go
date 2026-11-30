@@ -605,7 +605,7 @@ func TestDeleteHeavyBinsKeepSortInputCap(t *testing.T) {
 		}
 		dvs.cardinality[key] = 2
 	}
-	bins, err := buildDeleteHeavyBins(entries, dvs, 100, 100, "test-bucket", "ns/tbl")
+	bins, err := buildDeleteHeavyBins(entries, dvs, 100, 100, nil, "test-bucket", "ns/tbl")
 	if err != nil {
 		t.Fatalf("buildDeleteHeavyBins: %v", err)
 	}
@@ -635,5 +635,47 @@ func TestSplitDeleteHeavyAtExactThreshold(t *testing.T) {
 	}
 	if len(heavy) != 1 {
 		t.Fatal("a file deleted exactly at the threshold was not selected")
+	}
+}
+
+// Delete-heavy files merge in the order of their bounds, not manifest order.
+func TestDeleteHeavyBinsFollowBounds(t *testing.T) {
+	meta, err := table.NewMetadata(newTestSchema(), iceberg.UnpartitionedSpec, table.UnsortedSortOrder, "s3://test-bucket/ns/tbl", nil)
+	if err != nil {
+		t.Fatalf("create metadata: %v", err)
+	}
+	dvs := &deletionVectorSet{cardinality: map[string]int64{}}
+	var entries []iceberg.ManifestEntry
+	for _, f := range []struct {
+		name   string
+		lo, hi int64
+	}{{"c.parquet", 20, 29}, {"a.parquet", 0, 9}, {"b.parquet", 10, 19}} {
+		dfb, err := iceberg.NewDataFileBuilder(*iceberg.UnpartitionedSpec, iceberg.EntryContentData, "data/"+f.name,
+			iceberg.ParquetFile, map[int]any{}, nil, nil, 10, 100)
+		if err != nil {
+			t.Fatalf("build data file: %v", err)
+		}
+		lo, _ := iceberg.Int64Literal(f.lo).MarshalBinary()
+		hi, _ := iceberg.Int64Literal(f.hi).MarshalBinary()
+		dfb.LowerBoundValues(map[int][]byte{1: lo}).UpperBoundValues(map[int][]byte{1: hi})
+		snapID := int64(1)
+		entries = append(entries, iceberg.NewManifestEntry(iceberg.EntryStatusADDED, &snapID, nil, nil, dfb.Build()))
+		key, err := normalizeIcebergPath("data/"+f.name, "test-bucket", "ns/tbl")
+		if err != nil {
+			t.Fatal(err)
+		}
+		dvs.cardinality[key] = 5
+	}
+	bins, err := buildDeleteHeavyBins(entries, dvs, 4096, 0, meta, "test-bucket", "ns/tbl")
+	if err != nil {
+		t.Fatalf("buildDeleteHeavyBins: %v", err)
+	}
+	if len(bins) != 1 || len(bins[0].Entries) != 3 {
+		t.Fatalf("bins = %+v, want one bin of 3 files", bins)
+	}
+	for i, want := range []string{"data/a.parquet", "data/b.parquet", "data/c.parquet"} {
+		if got := bins[0].Entries[i].DataFile().FilePath(); got != want {
+			t.Fatalf("file %d = %s, want %s", i, got, want)
+		}
 	}
 }
