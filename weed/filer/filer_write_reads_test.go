@@ -181,11 +181,7 @@ func TestNewLinkedNameStillReadsThePath(t *testing.T) {
 	require.Equal(t, 2, store.findCount(), "a linked name is counted from the store, not from the create's lookup")
 }
 
-// A rename and a delete look their path up for the row an ordinary lookup
-// hides inside a transaction: an expired S3 entry the transaction keeps. The
-// store is read a second time for that row only. Where it holds nothing at
-// the path, which is what a rename to a new name finds, a second read would
-// repeat the first.
+// A rename to a new name finds nothing at the path; the store is read once.
 func TestLookupForOverwriteReadsAMissingPathOnce(t *testing.T) {
 	f, store := writeCountingFiler(t)
 	txCtx, err := f.BeginTransaction(context.Background())
@@ -198,8 +194,7 @@ func TestLookupForOverwriteReadsAMissingPathOnce(t *testing.T) {
 	require.Equal(t, 1, store.findCount(), "the store said the path is empty; asking again repeats the read")
 }
 
-// The row the second read is for still comes back: expired, hidden from the
-// lookup, and kept in the store until the transaction commits.
+// The expired S3 row a transaction keeps still comes back from the second read.
 func TestLookupForOverwriteReturnsAnExpiredRowTheTransactionKeeps(t *testing.T) {
 	f, store := writeCountingFiler(t)
 	expired := fileAt("/d/expired")
