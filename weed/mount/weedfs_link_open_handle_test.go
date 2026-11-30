@@ -658,7 +658,7 @@ func TestCloseDuringFailedUnlinkPublishes(t *testing.T) {
 		wfs.ReleaseHandle(fh.fh)
 		closed <- code
 	}()
-	time.Sleep(50 * time.Millisecond)
+	waitAttributeReadFrame(t, "doFlush", "AcquireLock")
 	close(fake.deleteRelease)
 	if code := <-unlinked; code == fuse.OK {
 		t.Fatal("an unlink the filer refused returned OK")
@@ -696,7 +696,7 @@ func TestQueuedCloseDuringUnlinkStaysUnlinked(t *testing.T) {
 	}()
 	<-fake.deleteEntered
 	go wfs.processAsyncFlushItem(item)
-	time.Sleep(50 * time.Millisecond)
+	waitAttributeReadFrame(t, "processAsyncFlushItem", "AcquireLock")
 	close(fake.deleteRelease)
 	if code := <-unlinked; code != fuse.OK {
 		t.Fatalf("unlink: %v", code)
