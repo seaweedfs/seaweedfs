@@ -52,6 +52,7 @@ func waitSignal(t *testing.T, ch chan struct{}, what string) {
 // recycles the WAL entry; the eviction then resumes. After a crash, LBA 9
 // must read back as the local write, not be refetched from the older HEAD.
 func TestChunkLayer_PresenceSaveCannotOverwriteNewerSave(t *testing.T) {
+	v10Only(t) // the v1.0 presence file
 	s, path, crash := crashableStore(t)
 	f := newFakeChunkRemote()
 	cfg := ctConfig(1)
@@ -271,6 +272,7 @@ func TestChunkLayer_CloseWaitsForAdmittedCapture(t *testing.T) {
 // unchanged); after the fault clears, a retry advances it and the local
 // write inside the evicted chunk survives a crash.
 func TestChunkLayer_FailedDirSyncLeavesPresenceUnsaved(t *testing.T) {
+	v10Only(t) // the v1.0 presence file
 	for _, fault := range []string{"directory open fails", "directory fsync fails"} {
 		t.Run(fault, func(t *testing.T) {
 			s, path, crash := crashableStore(t)

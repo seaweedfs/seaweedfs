@@ -583,9 +583,17 @@ func TestCutCOWV3_DestructiveSnapshotRetriesFirstAttachment(t *testing.T) {
 		t.Run(map[bool]string{false: "Recover", true: "Reset"}[reset], func(t *testing.T) {
 			s, _ := newChunkTestStore(t)
 			snapshot, release := make(chan struct{}), make(chan struct{})
-			var once, releaseOnce sync.Once
+			var releaseOnce sync.Once
+			var first atomic.Bool
 			unblock := func() { releaseOnce.Do(func() { close(release) }) }
-			s.testDestructiveSnapshot = func() { once.Do(func() { close(snapshot); <-release }) }
+			// Only the first snapshot (the transition's) is held; any later
+			// one (an attach's own barrier on the v1.1 format) passes.
+			s.testDestructiveSnapshot = func() {
+				if first.CompareAndSwap(false, true) {
+					close(snapshot)
+					<-release
+				}
+			}
 			done := make(chan struct{})
 			var transitionErr error
 			t.Cleanup(func() { unblock(); cowWaitSignal(t, done, "first-attach transition cleanup") })

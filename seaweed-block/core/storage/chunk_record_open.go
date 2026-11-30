@@ -76,10 +76,21 @@ func (l *chunkLayerImpl) upgradeChunkRecordV11(dir string, epoch uint64) error {
 		kinds, hashes := l.engineRecordState()
 		return writeChunkRecordPages(dir, kinds, hashes, snap.position)
 	}
+	// The coverage initialization runs with extent draining held (a
+	// provider holds it from before recovery; attach releases it once the
+	// hooks publish). The store's bits are marked at WAL insert and replay,
+	// so a layer attached without the hold takes it here.
+	s.drainHeld.Store(true)
 	// Both store steps take s.captureMu themselves (the coverage
 	// initialization and the fence the record's completion runs).
 	s.captureMu.Unlock()
-	err := s.InitializeChunkCoverage(l.ctx, epoch, seed, prepare)
+	// The upgrade is taken at a synced store position (the coverage view and
+	// the pages are valid through it): writes recovered or assigned before
+	// attach are synced first.
+	_, err := s.Sync()
+	if err == nil {
+		err = s.InitializeChunkCoverage(l.ctx, epoch, seed, prepare)
+	}
 	if err == nil {
 		err = completeChunkRecord(s, dir, epoch, l.numChunks)
 	}

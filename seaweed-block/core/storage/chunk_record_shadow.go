@@ -302,6 +302,24 @@ func (s *chunkRecordShadow) changed(chunk uint64, cov string) {
 
 func dash(chunkkernel.Kind) chunkkernel.Arg { return chunkkernel.Arg{Value: "-"} }
 
+// openedChangedLocked: on a record opened from its pages, a chunk the open
+// judged changed (U: its store position was above its page, for example a
+// cut's commit whose page write a crash lost) and not written since (its
+// version is still the open's, 0). The engine knows the commit and does not
+// name it; the record compares it once. Caller holds s.mu.
+func (s *chunkRecordShadow) openedChangedLocked(chunk uint64, k chunkkernel.Kind) bool {
+	return s.v11 && k == chunkkernel.Unknown && s.version != nil && s.version(chunk) == 0
+}
+
+// OpenedClean: on a record opened from its pages, a chunk its page holds
+// clean (HP), not judged changed at open and not written since (version 0).
+// The engine loses its clean marks at a restart and compares such a chunk
+// again; the record remembers it (an exemption the checker names). The
+// caller (the barrier check's skip) holds the record's lock.
+func (s *chunkRecordShadow) openedCleanRecLocked(chunk uint64) bool {
+	return s.v11 && s.version != nil && s.version(chunk) == 0 && s.rec.kinds[chunk] == chunkkernel.HashPublished
+}
+
 // scratchHoldsLocked reports whether a P chunk's scratch-cut exemption
 // still holds: the chunk keeps the version the scratch cut captured. A
 // write since (P stays P) ends it. Caller holds s.mu.
@@ -328,7 +346,7 @@ func (s *chunkRecordShadow) check(engine map[uint64]bool, skip func(uint64) bool
 		s.mu.Lock()
 		s.fullScans++
 		for idx, k := range s.rec.kinds {
-			if isRecordCandidate(k) && !engine[uint64(idx)] && !s.scratchHoldsLocked(uint64(idx), k) {
+			if isRecordCandidate(k) && !engine[uint64(idx)] && !s.scratchHoldsLocked(uint64(idx), k) && !s.openedChangedLocked(uint64(idx), k) {
 				extra = append(extra, uint64(idx))
 			}
 		}

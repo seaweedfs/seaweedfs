@@ -56,15 +56,22 @@ func TestShadowWriteCoverageFollowsTheStoreBitmap(t *testing.T) {
 		if _, err := s.Write(idx*ctChunkBlocks+i, makeBlock(ctBlockSize, byte(0xC0+i))); err != nil {
 			t.Fatal(err)
 		}
-		if k := shadowKind(l, idx); k != chunkkernel.Partial {
-			t.Fatalf("after %d of %d blocks in the WAL: %s, want P", i+1, ctChunkBlocks, k)
+		// On v1.1 the store's bits mark each write at its WAL insert, so the
+		// last missing block's write is all (U); on v1.0 the bitmap learns
+		// only direct landings, and the chunk stays P.
+		want := chunkkernel.Partial
+		if l.shadow.v11 && i == ctChunkBlocks-1 {
+			want = chunkkernel.Unknown
+		}
+		if k := shadowKind(l, idx); k != want {
+			t.Fatalf("after %d of %d blocks in the WAL: %s, want %s", i+1, ctChunkBlocks, k, want)
 		}
 	}
 	if err := s.flusher.flushOnce(); err != nil {
 		t.Fatal(err)
 	}
-	if k := shadowKind(l, idx); k != chunkkernel.Partial {
-		t.Fatalf("flushed guest writes: %s, want P (no direct landing)", k)
+	if k, want := shadowKind(l, idx), map[bool]chunkkernel.Kind{false: chunkkernel.Partial, true: chunkkernel.Unknown}[l.shadow.v11]; k != want {
+		t.Fatalf("flushed guest writes: %s, want %s", k, want)
 	}
 	if _, err := l.Cut(ctTimeout(t)); err != nil {
 		t.Fatal(err)

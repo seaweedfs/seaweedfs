@@ -18,6 +18,15 @@ func withV11Format(t *testing.T) {
 	t.Cleanup(func() { chunkV11Format = prev })
 }
 
+// v10Only runs a test on the v1.0 store format (.chunkpresence), whatever
+// format the run selected: what it asserts is v1.0's.
+func v10Only(t *testing.T) {
+	t.Helper()
+	prev := chunkV11Format
+	chunkV11Format = false
+	t.Cleanup(func() { chunkV11Format = prev })
+}
+
 // v11Store is a mapped store, recovered, with extent draining held: what a
 // provider has before it attaches a chunk layer.
 func v11Store(t *testing.T) (*WALStore, string) {
@@ -43,6 +52,7 @@ func v11Attach(t *testing.T, s *WALStore, f *fakeChunkRemote) *chunkLayerImpl {
 // A store without the format build keeps the v1.0 path: no marker, no record.
 func TestV11AttachUpgradesTheStoreOnce(t *testing.T) {
 	t.Run("v1.0 build", func(t *testing.T) {
+		v10Only(t)
 		s, path := v11Store(t)
 		l := v11Attach(t, s, newFakeChunkRemote())
 		if marked, _ := s.ChunkStateMarker(); marked || l.shadow.v11 {

@@ -222,6 +222,7 @@ func TestWriteGoldenV100Presence(t *testing.T) {
 // today's layer loads that file as the absent chunks and local block it
 // names.
 func TestChunkPresenceIsTheV100File(t *testing.T) {
+	v10Only(t) // the v1.0 presence file
 	want, err := os.ReadFile("testdata/format_v3/chunkpresence.txt")
 	if err != nil {
 		t.Fatal(err)

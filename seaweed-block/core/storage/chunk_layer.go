@@ -913,6 +913,9 @@ func (l *chunkLayerImpl) shadowExemptLocked(idx uint64) bool {
 	if v, ok := l.shadow.settledAt(idx); ok && v == l.chunkVersion(idx) {
 		return true // committed at a delayed settlement, unchanged since
 	}
+	if l.shadow.openedCleanRecLocked(idx) {
+		return true // clean in its page at open, unchanged since
+	}
 	v, ok := l.shadow.recoverKilled(idx)
 	m, marked := l.filledClean[idx]
 	return ok && marked && v == l.chunkVersion(idx) && l.head.Chunks[idx] == m.ref
