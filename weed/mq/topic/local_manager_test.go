@@ -135,3 +135,30 @@ func TestShutdownWaitsForPartitionsRetiredByCleanup(t *testing.T) {
 		t.Fatal("Shutdown returned before a partition retired by idle cleanup flushed")
 	}
 }
+
+func TestShutdownWaitsForDrainedPartitions(t *testing.T) {
+	manager := NewLocalTopicManager()
+	flushed := make(chan []byte, 4)
+	flushFn := func(_ *log_buffer.LogBuffer, _, _ time.Time, buf []byte, _, _ int64) {
+		time.Sleep(100 * time.Millisecond)
+		flushed <- append([]byte(nil), buf...)
+	}
+	tp := NewTopic("test", "drained")
+	partition := Partition{RingSize: 2520, RangeStart: 0, RangeStop: 2520}
+	p := NewLocalPartition(partition, 3600, flushFn, nil)
+	manager.AddLocalPartition(tp, p)
+	if err := p.LogBuffer.AddDataToBuffer([]byte("k"), []byte("v"), time.Now().UnixNano()); err != nil {
+		t.Fatal(err)
+	}
+	if !manager.RemoveLocalPartition(tp, partition) {
+		t.Fatal("partition not removed")
+	}
+
+	manager.Shutdown()
+
+	select {
+	case <-flushed:
+	default:
+		t.Fatal("Shutdown returned before a drained partition flushed")
+	}
+}

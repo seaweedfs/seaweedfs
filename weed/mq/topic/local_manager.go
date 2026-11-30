@@ -21,7 +21,9 @@ type LocalTopicManager struct {
 	// stopMu orders partition adds and cleanup passes against Shutdown
 	stopMu   sync.RWMutex
 	stopped  bool
-	retiring sync.WaitGroup // partitions shut down whose last flush is pending
+	// partitions shut down whose last flush is still pending
+	retiringMu sync.Mutex
+	retiring   map[*LocalPartition]struct{}
 }
 
 // NewLocalTopicManager creates a new LocalTopicManager
@@ -29,6 +31,7 @@ func NewLocalTopicManager() *LocalTopicManager {
 	return &LocalTopicManager{
 		topics:      cmap.New[*LocalTopic](),
 		cleanupDone: make(chan struct{}),
+		retiring:    make(map[*LocalPartition]struct{}),
 	}
 }
 
@@ -130,10 +133,14 @@ func (manager *LocalTopicManager) WaitForCleanupShutdown() {
 // retire shuts a partition down and makes Shutdown wait for its last flush.
 func (manager *LocalTopicManager) retire(p *LocalPartition) {
 	p.Shutdown()
-	manager.retiring.Add(1)
+	manager.retiringMu.Lock()
+	manager.retiring[p] = struct{}{}
+	manager.retiringMu.Unlock()
 	go func() {
-		defer manager.retiring.Done()
 		p.LogBuffer.WaitForShutdown()
+		manager.retiringMu.Lock()
+		delete(manager.retiring, p)
+		manager.retiringMu.Unlock()
 	}()
 }
 
@@ -153,7 +160,16 @@ func (manager *LocalTopicManager) Shutdown() {
 	for _, p := range partitions {
 		manager.retire(p)
 	}
-	manager.retiring.Wait()
+	// Anything removed before the snapshot was retired before it, so it is here too.
+	manager.retiringMu.Lock()
+	partitions = partitions[:0]
+	for p := range manager.retiring {
+		partitions = append(partitions, p)
+	}
+	manager.retiringMu.Unlock()
+	for _, p := range partitions {
+		p.LogBuffer.WaitForShutdown()
+	}
 }
 
 // AddLocalPartition adds a partition, or reports false once Shutdown has started.
@@ -194,7 +210,12 @@ func (manager *LocalTopicManager) RemoveLocalPartition(topic Topic, partition Pa
 	if !ok {
 		return false
 	}
-	return localTopic.removePartition(partition)
+	p := localTopic.removePartition(partition)
+	if p == nil {
+		return false
+	}
+	manager.retire(p)
+	return true
 }
 
 func (manager *LocalTopicManager) ClosePublishers(topic Topic, unixTsNs int64) (removed bool) {
