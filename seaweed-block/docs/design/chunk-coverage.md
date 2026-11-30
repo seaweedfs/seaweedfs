@@ -86,7 +86,10 @@ flowchart TD
 A marked map can be overwritten by an old writer before that writer publishes
 its next descriptor. The opener can then select the other slot only when it is
 valid, unmarked, and has an intact map, with the same identity, geometry, nonce
-and map lineage. Operational I/O errors do not authorize fallback. The discarded
+and map lineage. Every leaf of a wrapped or joined cause tree must be an integrity error;
+a short-read joined with a failed close does not authorize fallback. If the
+fallback map also fails, both causes are returned. Operational I/O errors do
+not authorize fallback. The discarded
 marked slot is excluded from map binding; Recover replaces it through the sole
 publisher. Both-marked map damage refuses, even when the older marked map is
 intact, because falling back there could lose acknowledged marked writes.

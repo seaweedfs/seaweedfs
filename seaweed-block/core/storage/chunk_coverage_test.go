@@ -5,7 +5,9 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"os"
+	"syscall"
 	"testing"
 )
 
@@ -678,5 +680,170 @@ func TestChunkCoverageBothMarkedDamagedMapNeverFallsBack(t *testing.T) {
 	}
 	if !errors.Is(err, ErrMapInvalid) || events != 0 {
 		t.Fatalf("marked dependency loss was hidden: err=%v events=%d", err, events)
+	}
+}
+
+func TestChunkCoverageFallbackRequiresIntegrityOnlyErrorTree(t *testing.T) {
+	s, _ := newMappedCheckpointStoreV3(t)
+	legacy := s.v3.pub.current()
+	marked := legacy
+	marked.SlotGen++
+	marked.ChunkStateFormat = 1
+	marked.LocalWorkEpoch = 7
+	marked.MapFormatID = mapFormatIDCoverage
+	cases := []struct {
+		name  string
+		cause error
+		want  bool
+	}{
+		{"nil", nil, false}, {"invalid", ErrMapInvalid, true}, {"eof", io.EOF, true}, {"short", io.ErrUnexpectedEOF, true},
+		{"wrapped-eof", fmt.Errorf("read: %w", io.EOF), true}, {"joined-integrity", errors.Join(io.EOF, ErrMapInvalid), true},
+		{"eio", syscall.EIO, false}, {"permission", os.ErrPermission, false},
+		{"joined-eof-eio", errors.Join(io.EOF, syscall.EIO), false},
+		{"nested-operational", fmt.Errorf("map: %w", errors.Join(ErrMapInvalid, fmt.Errorf("close: %w", syscall.EIO))), false},
+		{"multiple-wrap-operational", fmt.Errorf("read %w; close %w", io.ErrUnexpectedEOF, os.ErrPermission), false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := coverageHalfFenceFallbackEligible(marked, &legacy, tc.cause); got != tc.want {
+				t.Fatalf("eligibility=%v want=%v cause=%v", got, tc.want, tc.cause)
+			}
+		})
+	}
+}
+
+func TestChunkCoverageFallbackAuthorityGuards(t *testing.T) {
+	s, _ := newMappedCheckpointStoreV3(t)
+	legacy := s.v3.pub.current()
+	marked := legacy
+	marked.SlotGen++
+	marked.ChunkStateFormat = 1
+	marked.LocalWorkEpoch = 7
+	marked.MapFormatID = mapFormatIDCoverage
+	cases := []struct {
+		name   string
+		change func(*descriptorV3, **descriptorV3)
+		want   bool
+	}{
+		{"intact-unmarked-half", func(*descriptorV3, **descriptorV3) {}, true},
+		{"selected-unmarked", func(d *descriptorV3, _ **descriptorV3) { d.ChunkStateFormat = 0 }, false},
+		{"selected-format1", func(d *descriptorV3, _ **descriptorV3) { d.MapFormatID = mapFormatIDV1 }, false},
+		{"missing-other", func(_ *descriptorV3, o **descriptorV3) { *o = nil }, false},
+		{"other-marked", func(_ *descriptorV3, o **descriptorV3) { (*o).ChunkStateFormat = 1 }, false},
+		{"other-format2", func(_ *descriptorV3, o **descriptorV3) { (*o).MapFormatID = mapFormatIDCoverage }, false},
+		{"other-migration", func(_ *descriptorV3, o **descriptorV3) { (*o).MigrationPhase = MigrationPhase(1) }, false},
+		{"same-generation", func(d *descriptorV3, o **descriptorV3) { (*o).SlotGen = d.SlotGen }, false},
+		{"newer-other", func(d *descriptorV3, o **descriptorV3) { (*o).SlotGen = d.SlotGen + 1 }, false},
+		{"identity", func(_ *descriptorV3, o **descriptorV3) { (*o).UUID[0] ^= 1 }, false},
+		{"volume-size", func(_ *descriptorV3, o **descriptorV3) { (*o).VolumeSize += 4096 }, false},
+		{"extent-size", func(_ *descriptorV3, o **descriptorV3) { (*o).ExtentSize += 4096 }, false},
+		{"block-size", func(_ *descriptorV3, o **descriptorV3) { (*o).BlockSize *= 2 }, false},
+		{"wal-offset", func(_ *descriptorV3, o **descriptorV3) { (*o).WALOffset += 4096 }, false},
+		{"wal-size", func(_ *descriptorV3, o **descriptorV3) { (*o).WALSize += 4096 }, false},
+		{"nonce", func(_ *descriptorV3, o **descriptorV3) { (*o).Nonce[0] ^= 1 }, false},
+		{"map-lineage", func(_ *descriptorV3, o **descriptorV3) { (*o).MapLineage[0] ^= 1 }, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			d, o := marked, legacy
+			other := &o
+			tc.change(&d, &other)
+			if got := coverageHalfFenceFallbackEligible(d, other, ErrMapInvalid); got != tc.want {
+				t.Fatalf("eligibility=%v want=%v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestChunkCoverageFallbackRefusesUnavailableOtherDependencies(t *testing.T) {
+	for _, point := range []string{"invalid-other-slot", "missing-map", "directory-map", "damaged-other-root", "truncated-other-root"} {
+		t.Run(point, func(t *testing.T) {
+			s, path := newMappedCheckpointStoreV3(t)
+			s.HoldExtentDrainUntilChunkLayer()
+			if _, err := s.Recover(); err != nil {
+				t.Fatal(err)
+			}
+			writes := 0
+			s.v3.testBeforeSlotWrite = func() error {
+				writes++
+				if writes == 2 {
+					return errors.New("half fence")
+				}
+				return nil
+			}
+			if err := s.InitializeChunkCoverage(context.Background(), 7, func(uint64, uint64) (ChunkCoverageSeed, error) { return ChunkCoverageSeed{Blocks: []uint64{1}}, nil }, coverageNoPages); err == nil {
+				t.Fatal("half fence completed")
+			}
+			marked, legacy, slot := s.v3.pub.current(), s.v3.pub.other, s.v3.pub.curSlot
+			s.v3.testBeforeSlotWrite = nil
+			_ = s.Close()
+			mapPath := path + ".chunkmap"
+			f, err := os.OpenFile(mapPath, os.O_RDWR, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := f.WriteAt([]byte("BAD!"), int64(marked.MapRootLocator)); err != nil {
+				f.Close()
+				t.Fatal(err)
+			}
+			if point == "damaged-other-root" {
+				if _, err := f.WriteAt([]byte("BAD!"), int64(legacy.MapRootLocator)); err != nil {
+					f.Close()
+					t.Fatal(err)
+				}
+			}
+			if point == "truncated-other-root" {
+				if err := f.Truncate(int64(legacy.MapRootLocator + 32)); err != nil {
+					f.Close()
+					t.Fatal(err)
+				}
+			}
+			if err := f.Sync(); err != nil {
+				f.Close()
+				t.Fatal(err)
+			}
+			if err := f.Close(); err != nil {
+				t.Fatal(err)
+			}
+			switch point {
+			case "invalid-other-slot":
+				f, err := os.OpenFile(path, os.O_RDWR, 0)
+				if err != nil {
+					t.Fatal(err)
+				}
+				offset := int64(slotAOffsetV3)
+				if slot == slotA {
+					offset = slotBOffsetV3
+				}
+				if _, err := f.WriteAt([]byte("BAD!"), offset); err != nil {
+					f.Close()
+					t.Fatal(err)
+				}
+				if err := f.Sync(); err != nil {
+					f.Close()
+					t.Fatal(err)
+				}
+				if err := f.Close(); err != nil {
+					t.Fatal(err)
+				}
+			case "missing-map", "directory-map":
+				if err := os.Remove(mapPath); err != nil {
+					t.Fatal(err)
+				}
+				if point == "directory-map" {
+					if err := os.Mkdir(mapPath, 0700); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			events := 0
+			next, err := openWALStoreV3WithOptions(path, true, WALStoreOptions{RecoveryEvent: func(RecoveryEvent) { events++ }})
+			if next != nil {
+				next.Close()
+			}
+			if err == nil || next != nil || events != 0 {
+				t.Fatalf("unavailable dependency authorized fallback: err=%v store=%v events=%d", err, next != nil, events)
+			}
+		})
 	}
 }

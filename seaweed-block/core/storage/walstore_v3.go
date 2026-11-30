@@ -411,6 +411,8 @@ func openWALStoreV3File(path string, f *os.File, requireMap bool, opts WALStoreO
 				other = nil
 				ownedMap, mapCurrent, err = back, candidate, nil
 				ownedMap.live.halfFenceFallbacks.Add(1)
+			} else {
+				err = errors.Join(err, fmt.Errorf("half-fence fallback map: %w", backErr))
 			}
 		}
 		if err != nil {
@@ -509,11 +511,38 @@ func openWALStoreV3File(path string, f *os.File, requireMap bool, opts WALStoreO
 // recovery to an older checkpoint. Identity, incarnation and map lineage must
 // agree, and operational I/O errors do not authorize another slot.
 func coverageHalfFenceFallbackEligible(selected descriptorV3, other *descriptorV3, cause error) bool {
-	integrityFailure := errors.Is(cause, ErrMapInvalid) || errors.Is(cause, io.EOF) || errors.Is(cause, io.ErrUnexpectedEOF)
+	integrityFailure := mapIntegrityFailureOnly(cause)
 	return integrityFailure && selected.ChunkStateFormat != 0 && selected.MapFormatID == mapFormatIDCoverage &&
 		other != nil && other.ChunkStateFormat == 0 && other.MapFormatID == mapFormatIDV1 &&
 		other.MigrationPhase == MigrationNormal && other.SlotGen < selected.SlotGen &&
 		other.UUID == selected.UUID && sameGeometryV3(*other, selected) && other.Nonce == selected.Nonce && other.MapLineage == selected.MapLineage
+}
+
+// Every leaf must be an integrity failure. errors.Is on a joined error is
+// insufficient: a short root read joined with a failed close still contains an
+// operational I/O failure and cannot authorize another slot.
+func mapIntegrityFailureOnly(cause error) bool {
+	if cause == nil {
+		return false
+	}
+	switch wrapped := cause.(type) {
+	case interface{ Unwrap() []error }:
+		found := false
+		for _, child := range wrapped.Unwrap() {
+			if child == nil {
+				continue
+			}
+			found = true
+			if !mapIntegrityFailureOnly(child) {
+				return false
+			}
+		}
+		return found
+	case interface{ Unwrap() error }:
+		return mapIntegrityFailureOnly(wrapped.Unwrap())
+	default:
+		return cause == ErrMapInvalid || cause == io.EOF || cause == io.ErrUnexpectedEOF
+	}
 }
 
 // recoverV3 is Recover for a v3 store (DESIGN 6.5, 6.6). The caller holds
