@@ -420,32 +420,32 @@ func (s *Server) handleRegisterTable(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	default:
-		// a register of a new name needs an existing dataset; authorize before probing the location
-		if authErr := s.manager(r).AuthorizeCreateTable(r.Context(), s.filerClient, &s3tables.CreateTableRequest{
-			TableBucketARN: bucketARN(bucket), Namespace: ns, Name: name, Format: s3tables.FormatLance,
-			MetadataLocation: location,
-		}, s3_constants.GetIdentityNameFromContext(r)); authErr != nil {
-			writeStorageError(w, r, authErr)
-			return
-		}
-		// an existing record (even one the caller cannot read) is left to createTable
-		_, recordErr := s.loadLanceTableInternal(r, bucket, ns, name)
+		// an existing record, of any format and even one the caller cannot read, is left to createTable
+		recordErr := s.executeInternal(r, "GetTable", &s3tables.GetTableRequest{
+			TableBucketARN: bucketARN(bucket), Namespace: ns, Name: name,
+		}, &s3tables.GetTableResponse{})
 		if recordErr != nil && !isNotFound(recordErr) {
 			writeStorageError(w, r, recordErr)
 			return
 		}
-		hasDataset := recordErr == nil
-		if !hasDataset {
-			var existsErr error
-			hasDataset, existsErr = s.entryExists(r, datasetDir(location), versionsDir)
+		if recordErr != nil {
+			// a register of a new name needs an existing dataset; authorize before probing the location
+			if authErr := s.manager(r).AuthorizeCreateTable(r.Context(), s.filerClient, &s3tables.CreateTableRequest{
+				TableBucketARN: bucketARN(bucket), Namespace: ns, Name: name, Format: s3tables.FormatLance,
+				MetadataLocation: location,
+			}, s3_constants.GetIdentityNameFromContext(r)); authErr != nil {
+				writeStorageError(w, r, authErr)
+				return
+			}
+			hasDataset, existsErr := s.entryExists(r, datasetDir(location), versionsDir)
 			if existsErr != nil {
 				writeError(w, r, http.StatusInternalServerError, codeInternal, existsErr.Error())
 				return
 			}
-		}
-		if !hasDataset {
-			writeError(w, r, http.StatusBadRequest, codeInvalidInput, "location holds no Lance dataset (no "+versionsDir+"/): register points a name at an existing dataset")
-			return
+			if !hasDataset {
+				writeError(w, r, http.StatusBadRequest, codeInvalidInput, "location holds no Lance dataset (no "+versionsDir+"/): register points a name at an existing dataset")
+				return
+			}
 		}
 		if location, err = s.createTable(r, bucket, ns, name, location); err != nil {
 			writeStorageError(w, r, err)

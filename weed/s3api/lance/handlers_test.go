@@ -668,3 +668,40 @@ func TestRegisterNeedsALanceDataset(t *testing.T) {
 	h.filer.PutFile("/buckets/analytics/sales/imported/"+versionsDir, "1.manifest", time.Now())
 	h.mustDo(t, http.MethodPost, "/v1/table/analytics$sales$imported/register", `{"location":"s3://analytics/sales/imported"}`, http.StatusOK)
 }
+
+// A register of a name that already has a record answers for that record,
+// whatever the location it names holds.
+func TestRegisterOfAnExistingName(t *testing.T) {
+	h := newTestHarness(t)
+	h.createBucket(t, "analytics", "")
+	h.mustDo(t, http.MethodPost, "/v1/namespace/analytics$sales/create", `{}`, http.StatusOK)
+	if err := h.admin.Execute(t.Context(), s3tables.NewManagerClient(h.filer.Client), "CreateTable", &s3tables.CreateTableRequest{
+		TableBucketARN:   h.bucketARN(t, "analytics"),
+		Namespace:        []string{"sales"},
+		Name:             "ledger",
+		Format:           s3tables.FormatIceberg,
+		MetadataLocation: "s3://analytics/sales/ledger/metadata/v1.metadata.json",
+	}, &s3tables.CreateTableResponse{}, ""); err != nil {
+		t.Fatalf("create iceberg table: %v", err)
+	}
+	declared := decode[DeclareTableResponse](t,
+		h.mustDo(t, http.MethodPost, "/v1/table/analytics$sales$orders/declare", `{}`, http.StatusOK))
+
+	t.Run("another format", func(t *testing.T) {
+		recorder := h.mustDo(t, http.MethodPost, "/v1/table/analytics$sales$ledger/register", `{"location":"s3://analytics/sales/nothing"}`, http.StatusConflict)
+		if got := decode[errorResponse](t, recorder); got.Code != codeTableAlreadyExists {
+			t.Fatalf("error code = %d, want %d", got.Code, codeTableAlreadyExists)
+		}
+	})
+	t.Run("a caller who may only create", func(t *testing.T) {
+		server := NewServer(s3tables.NewManagerClient(h.filer.Client), actionsAuthenticator{name: "creator", actions: []string{"s3tables:CreateTable"}})
+		router := mux.NewRouter().SkipClean(true)
+		server.RegisterRoutes(router)
+		creator := &testHarness{router: router, filer: h.filer, admin: h.admin, server: server}
+		got := decode[RegisterTableResponse](t,
+			creator.mustDo(t, http.MethodPost, "/v1/table/analytics$sales$orders/register", `{"location":"s3://analytics/sales/ledger"}`, http.StatusOK))
+		if got.Location != declared.Location {
+			t.Fatalf("register answered %q, want the record's own %q", got.Location, declared.Location)
+		}
+	})
+}
