@@ -131,6 +131,8 @@ func NewMasterServer(r *mux.Router, option *MasterOption, peers map[string]pb.Se
 
 	v.SetDefault("master.replication.treat_replication_as_minimums", false)
 	replicationAsMin := v.GetBool("master.replication.treat_replication_as_minimums")
+	v.SetDefault("master.replication.degraded_growth_min_copies", 0)
+	degradedGrowthMinCopies := v.GetInt("master.replication.degraded_growth_min_copies")
 
 	v.SetDefault("master.volume_growth.copy_1", topology.VolumeGrowStrategy.Copy1Count)
 	v.SetDefault("master.volume_growth.copy_2", topology.VolumeGrowStrategy.Copy2Count)
@@ -185,6 +187,10 @@ func NewMasterServer(r *mux.Router, option *MasterOption, peers map[string]pb.Se
 	}
 	ms.Topo = topology.NewTopology("topo", seq, uint64(ms.option.VolumeSizeLimitMB)*1024*1024, 5, replicationAsMin)
 	ms.Topo.SetMaxWritableVolumes(ms.option.MaxWritableVolumes)
+	ms.Topo.SetDegradedGrowthMinCopies(degradedGrowthMinCopies)
+	if degradedGrowthMinCopies > 0 {
+		glog.V(0).Infof("degraded volume growth enabled, min copies %d", degradedGrowthMinCopies)
+	}
 	ms.Topo.SetGrowthFreezeConfig(
 		v.GetBool("master.volume_growth.freeze_on_topology_mismatch"),
 		v.GetDuration("master.volume_growth.state_loss_recovery_wait"))

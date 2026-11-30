@@ -79,3 +79,10 @@ disable = false           # disables volume growth if true
 # try to replicate to all available volumes. You should only use this option
 # if you are doing your own replication or periodic sync of volumes.
 treat_replication_as_minimums = false
+# when the topology no longer has enough data centers, racks or servers for a
+# replica placement (e.g. one of 3 data centers down with 200), grow volumes
+# with fewer copies instead of failing writes, never below this number of
+# copies. These volumes keep the requested placement: once the topology can
+# hold it again they turn read-only until volume.fix.replication restores the
+# missing copies. A lack of free space never triggers it. 0 disables it.
+degraded_growth_min_copies = 0

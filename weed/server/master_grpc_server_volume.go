@@ -270,11 +270,16 @@ func (ms *MasterServer) LookupVolume(ctx context.Context, req *master_pb.LookupV
 			if result.NotFound {
 				notFoundCount++
 			}
+			var minWritableCopies int
+			if volumeId, err := needle.NewVolumeId(vid); err == nil {
+				minWritableCopies = ms.Topo.DegradedMinCopies(req.Collection, volumeId)
+			}
 			resp.VolumeIdLocations = append(resp.VolumeIdLocations, &master_pb.LookupVolumeResponse_VolumeIdLocation{
-				VolumeOrFileId: result.VolumeOrFileId,
-				Locations:      locations,
-				Error:          result.Error,
-				Auth:           auth,
+				VolumeOrFileId:    result.VolumeOrFileId,
+				Locations:         locations,
+				Error:             result.Error,
+				Auth:              auth,
+				MinWritableCopies: uint32(minWritableCopies),
 			})
 		}
 	}

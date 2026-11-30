@@ -1,0 +1,205 @@
+package topology
+
+import (
+	"testing"
+
+	"github.com/seaweedfs/seaweedfs/weed/storage"
+	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
+	"github.com/seaweedfs/seaweedfs/weed/storage/super_block"
+	"github.com/seaweedfs/seaweedfs/weed/storage/types"
+)
+
+// dc3 has no data node left, as when a whole data center is down.
+var topologyLayoutOneDataCenterDown = `
+{
+  "dc1":{"rack1":{"server11":{"ip":"10.0.0.11","volumes":[],"limit":10}}},
+  "dc2":{"rack1":{"server21":{"ip":"10.0.0.21","volumes":[],"limit":10}}},
+  "dc3":{}
+}
+`
+
+// All three data centers are up, but dc3 has no free slot.
+var topologyLayoutOneDataCenterFull = `
+{
+  "dc1":{"rack1":{"server11":{"ip":"10.0.0.11","volumes":[],"limit":10}}},
+  "dc2":{"rack1":{"server21":{"ip":"10.0.0.21","volumes":[],"limit":10}}},
+  "dc3":{"rack1":{"server31":{"ip":"10.0.0.31","volumes":[],"limit":0}}}
+}
+`
+
+func mustPlacement(t *testing.T, s string) *super_block.ReplicaPlacement {
+	t.Helper()
+	rp, err := super_block.NewReplicaPlacementFromString(s)
+	if err != nil {
+		t.Fatalf("placement %s: %v", s, err)
+	}
+	return rp
+}
+
+func TestDegradedPlacements(t *testing.T) {
+	cases := []struct {
+		rp        string
+		minCopies int
+		want      []string
+	}{
+		{"200", 2, []string{"100"}},
+		{"200", 1, []string{"100", "000"}},
+		{"011", 2, []string{"001"}},
+		{"110", 2, []string{"010"}},
+		{"001", 2, nil},
+		{"000", 1, nil},
+	}
+	for _, c := range cases {
+		got := degradedPlacements(mustPlacement(t, c.rp), c.minCopies)
+		if len(got) != len(c.want) {
+			t.Fatalf("%s min %d: got %v, want %v", c.rp, c.minCopies, got, c.want)
+		}
+		for i := range got {
+			if got[i].String() != c.want[i] {
+				t.Errorf("%s min %d: got %v, want %v", c.rp, c.minCopies, got, c.want)
+			}
+		}
+	}
+}
+
+func TestTopologyCanHold(t *testing.T) {
+	down := setup(topologyLayoutOneDataCenterDown)
+	if topologyCanHold(down, mustPlacement(t, "200")) {
+		t.Error("200 should not fit two data centers")
+	}
+	if !topologyCanHold(down, mustPlacement(t, "100")) {
+		t.Error("100 should fit two data centers")
+	}
+	full := setup(topologyLayoutOneDataCenterFull)
+	if !topologyCanHold(full, mustPlacement(t, "200")) {
+		t.Error("a full data center still holds 200; free space is not the topology")
+	}
+}
+
+func TestFindDegradedSlots(t *testing.T) {
+	vg := NewDefaultVolumeGrowth()
+	option := &VolumeGrowOption{ReplicaPlacement: mustPlacement(t, "200")}
+
+	down := setup(topologyLayoutOneDataCenterDown)
+	if _, _, _, ok := vg.findDegradedSlots(down, option); ok {
+		t.Fatal("degraded growth must stay off by default")
+	}
+
+	down.SetDegradedGrowthMinCopies(2)
+	servers, reservation, rp, ok := vg.findDegradedSlots(down, option)
+	if !ok {
+		t.Fatal("expected degraded slots with one data center down")
+	}
+	defer reservation.releaseAllReservations()
+	if rp.String() != "100" || len(servers) != 2 {
+		t.Fatalf("got placement %s on %d servers, want 100 on 2", rp, len(servers))
+	}
+	if servers[0].GetDataCenterId() == servers[1].GetDataCenterId() {
+		t.Errorf("both copies in %s", servers[0].GetDataCenterId())
+	}
+
+	full := setup(topologyLayoutOneDataCenterFull)
+	full.SetDegradedGrowthMinCopies(2)
+	if _, _, _, ok := vg.findDegradedSlots(full, option); ok {
+		t.Error("lack of free space must not degrade the placement")
+	}
+}
+
+func TestDegradedVolumeWritability(t *testing.T) {
+	topo := setup(topologyLayoutOneDataCenterDown)
+	rp := mustPlacement(t, "200")
+	vl := topo.GetVolumeLayout("", rp, needle.EMPTY_TTL, types.HardDriveType)
+
+	register := func(vid needle.VolumeId, servers ...string) []*DataNode {
+		var dns []*DataNode
+		for _, id := range servers {
+			dn := findDataNode(t, topo, id)
+			vi := storage.VolumeInfo{Id: vid, ReplicaPlacement: rp, Ttl: needle.EMPTY_TTL, Version: needle.GetCurrentVersion()}
+			dn.AddOrUpdateVolume(vi)
+			topo.RegisterVolumeLayout(vi, dn)
+			dns = append(dns, dn)
+		}
+		return dns
+	}
+	writable := func(vid needle.VolumeId) bool {
+		vl.accessLock.RLock()
+		defer vl.accessLock.RUnlock()
+		_, ok := vl.writableMembers[vid]
+		return ok
+	}
+
+	register(1, "server11", "server21")
+	if writable(1) {
+		t.Fatal("a volume missing a copy must stay read-only without the degraded flag")
+	}
+
+	vl.markDegraded(2, 2)
+	dns := register(2, "server11", "server21")
+	if !writable(2) {
+		t.Fatal("a degraded volume with its minimum copies should be writable")
+	}
+	if n := topo.DegradedMinCopies("", 2); n != 0 {
+		t.Fatalf("lookup reports %d min copies while degraded growth is off", n)
+	}
+	topo.SetDegradedGrowthMinCopies(2)
+	if n := topo.DegradedMinCopies("", 2); n != 2 {
+		t.Fatalf("lookup reports %d min copies for the degraded volume, want 2", n)
+	}
+	if n := topo.DegradedMinCopies("", 1); n != 0 {
+		t.Fatalf("lookup reports %d min copies for a regular volume, want 0", n)
+	}
+
+	vl.SetVolumeUnavailable(dns[1], 2)
+	if writable(2) {
+		t.Fatal("a degraded volume below its minimum copies must be read-only")
+	}
+	register(2, "server21")
+	if !writable(2) {
+		t.Fatal("the degraded volume should be writable again with its copies back")
+	}
+
+	// dc3 comes back: the topology holds 200 again.
+	rack := NewRack("rack1")
+	findDataCenter(t, topo, "dc3").LinkChildNode(rack)
+	dn := NewDataNode("server31")
+	dn.Ip = "10.0.0.31"
+	rack.LinkChildNode(dn)
+	dn.getOrCreateDisk("").UpAdjustDiskUsageDelta("", &DiskUsageCounts{maxVolumeCount: 10})
+
+	topo.ReleaseDegradedVolumes()
+	if writable(2) {
+		t.Error("once the topology holds the placement, the degraded volume waits for repair read-only")
+	}
+	if vl.hasDegradedVolumes() {
+		t.Error("degraded flags should be cleared")
+	}
+	if n := topo.DegradedMinCopies("", 2); n != 0 {
+		t.Errorf("lookup still reports %d min copies after release", n)
+	}
+}
+
+func findDataCenter(t *testing.T, topo *Topology, id string) *DataCenter {
+	t.Helper()
+	for _, dc := range topo.Children() {
+		if string(dc.Id()) == id {
+			return dc.(*DataCenter)
+		}
+	}
+	t.Fatalf("data center %s not found", id)
+	return nil
+}
+
+func findDataNode(t *testing.T, topo *Topology, id string) *DataNode {
+	t.Helper()
+	for _, dc := range topo.Children() {
+		for _, rack := range dc.Children() {
+			for _, n := range rack.Children() {
+				if string(n.Id()) == id {
+					return n.(*DataNode)
+				}
+			}
+		}
+	}
+	t.Fatalf("data node %s not found", id)
+	return nil
+}
