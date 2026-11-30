@@ -577,12 +577,13 @@ async fn master_lookup_once(
 
 /// Look up volume locations over the master's gRPC port, like Go's
 /// operation.LookupVolumeIds: the master's HTTP port need not speak the
-/// `[https.client]` scheme.
+/// `[https.client]` scheme. Also returns the master's min_writable_copies
+/// (0 unless the volume was grown degraded).
 async fn lookup_volume(
     tls: Option<&OutgoingGrpcTlsConfig>,
     master_url: &str,
     volume_id: u32,
-) -> Result<Vec<VolumeLocation>, String> {
+) -> Result<(Vec<VolumeLocation>, u32), String> {
     let grpc_addr = parse_grpc_address(master_url)?;
     let cached = MASTER_LOOKUP_CHANNEL
         .lock()
@@ -618,15 +619,17 @@ async fn lookup_volume(
         }
     };
     let mut locations = Vec::new();
+    let mut min_writable_copies = 0;
     for found in resp.volume_id_locations {
         // Mirror Go: a per-volume error in an answered lookup (e.g. a missing
         // volume) means "no locations"; only a failed call is an error.
         if !found.error.is_empty() {
             tracing::debug!("volume {} lookup: {}", volume_id, found.error);
         }
+        min_writable_copies = min_writable_copies.max(found.min_writable_copies);
         locations.extend(found.locations.into_iter().map(VolumeLocation::from));
     }
-    Ok(locations)
+    Ok((locations, min_writable_copies))
 }
 
 fn grpc_address_for_location(location: &VolumeLocation) -> Result<String, String> {
@@ -678,7 +681,7 @@ async fn batch_delete_file_ids(
         let locations = if let Some(locations) = lookup_cache.get(&volume_id) {
             locations.clone()
         } else {
-            let locations = lookup_volume(
+            let (locations, _) = lookup_volume(
                 state.outgoing_grpc_tls.as_ref(),
                 &state.current_master().await,
                 volume_id,
@@ -828,7 +831,7 @@ async fn do_replicated_request(
     body: Option<bytes::Bytes>,
     replica_jwt: Option<&ReplicaJwt>,
 ) -> Result<(), String> {
-    let locations = lookup_volume(
+    let (locations, min_writable_copies) = lookup_volume(
         state.outgoing_grpc_tls.as_ref(),
         &state.current_master().await,
         vid,
@@ -839,8 +842,14 @@ async fn do_replicated_request(
     let copy_count = {
         let store = state.store.read().unwrap();
         store.find_volume(VolumeId(vid)).map_or(1, |(_, v)| {
-            v.super_block().replica_placement.get_copy_count()
+            v.super_block().replica_placement.get_copy_count() as u32
         })
+    };
+    // A degraded volume is writable with fewer copies, like Go's
+    // getRemoteReplications.
+    let copy_count = match min_writable_copies {
+        n if n > 0 && n < copy_count => n,
+        _ => copy_count,
     };
     let allow_delete = method == axum::http::Method::DELETE;
     let eligible_locations: Vec<_> = locations
@@ -1009,7 +1018,7 @@ async fn proxy_or_redirect_to_target(
     )
     .await
     {
-        Ok(locs) => locs,
+        Ok((locs, _)) => locs,
         Err(e) => {
             tracing::warn!("volume lookup failed for {}: {}", vid.0, e);
             // Go: master lookup failure is 500 in proxy mode, 404 for redirect
@@ -4927,7 +4936,7 @@ async fn read_remote_chunk_needle(
     fid: &str,
     how: RemoteRead,
 ) -> Result<ChunkBytes, String> {
-    let locations = lookup_volume(
+    let (locations, _) = lookup_volume(
         state.outgoing_grpc_tls.as_ref(),
         &state.current_master().await,
         vid.0,
@@ -5482,6 +5491,60 @@ mod tests {
             )
             .await;
             assert_eq!(sent.is_ok(), done, "{method}: {sent:?}");
+        }
+    }
+
+    /// A volume grown degraded keeps its placement's copy count in the super
+    /// block; the master's min_writable_copies lets it write with fewer.
+    #[tokio::test]
+    async fn test_replicated_write_uses_the_master_min_writable_copies() {
+        let app = axum::Router::new().fallback(|| async { StatusCode::CREATED });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        for (min_writable_copies, written) in [(0, false), (2, true), (3, false)] {
+            let master = spawn_lookup_master(move |vid| {
+                let location = |url: String| master_pb::Location {
+                    url,
+                    ..Default::default()
+                };
+                let mut answer = lookup_answer(
+                    vid,
+                    vec![
+                        location("198.51.100.8:8080".to_string()),
+                        location(peer.to_string()),
+                    ],
+                    "",
+                );
+                answer.volume_id_locations[0].min_writable_copies = min_writable_copies;
+                Ok(answer)
+            })
+            .await;
+            let tmp = tempfile::TempDir::new().unwrap();
+            let state = remote_manifest_state(&tmp, master);
+            state
+                .store
+                .read()
+                .unwrap()
+                .find_volume(VolumeId(1))
+                .unwrap()
+                .1
+                .set_replica_placement(
+                    crate::storage::super_block::ReplicaPlacement::from_string("200").unwrap(),
+                )
+                .unwrap();
+            let sent = do_replicated_request(
+                &state,
+                1,
+                axum::http::Method::POST,
+                "/1,01ab",
+                "",
+                &axum::http::HeaderMap::new(),
+                Some(bytes::Bytes::from_static(b"x")),
+                None,
+            )
+            .await;
+            assert_eq!(sent.is_ok(), written, "{min_writable_copies}: {sent:?}");
         }
     }
 
@@ -6420,7 +6483,7 @@ mod tests {
         .await;
 
         for _ in 0..2 {
-            let locations = super::lookup_volume(None, &master_url, 31)
+            let (locations, _) = super::lookup_volume(None, &master_url, 31)
                 .await
                 .expect("lookup over the master's gRPC port");
             assert_eq!(locations.len(), 1);
@@ -6471,7 +6534,7 @@ mod tests {
         })
         .await;
 
-        let locations = super::lookup_volume(None, &master_url, 7)
+        let (locations, _) = super::lookup_volume(None, &master_url, 7)
             .await
             .expect("missing volume is not a lookup failure");
         assert!(locations.is_empty());
