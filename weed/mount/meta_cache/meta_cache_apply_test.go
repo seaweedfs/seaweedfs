@@ -986,6 +986,10 @@ func TestBuildKeepsListedEntryNewerThanSnapshot(t *testing.T) {
 	if err := mc.CompleteDirectoryBuild(context.Background(), util.FullPath("/dir"), 2000, nil); err != nil {
 		t.Fatalf("complete build: %v", err)
 	}
+	// open handles compare invalidations against this version
+	if _, versionTsNs, err := mc.FindEntry(context.Background(), util.FullPath("/dir/file")); err != nil || versionTsNs != 3000 {
+		t.Fatalf("listed entry version = %d, %v; want its commit 3000", versionTsNs, err)
+	}
 
 	apply := func(tsNs int64, oldEntry, newEntry *filer_pb.Entry) {
 		t.Helper()
