@@ -251,7 +251,7 @@ func (h *Handler) Descriptor() *plugin_pb.JobTypeDescriptor {
 						{
 							Name:        "spatial_row_group_size_mb",
 							Label:       "Spatial Row Group Size (MB)",
-							Description: "Approximate compressed size of one row group of a spatially ordered file; the table property write.parquet.row-group-size-bytes caps it. Small row groups are what a spatial filter skips.",
+							Description: "Approximate compressed size of one row group of a spatially ordered file; Row Group Size above, or the table property write.parquet.row-group-size-bytes, caps it. Small row groups are what a spatial filter skips.",
 							FieldType:   plugin_pb.ConfigFieldType_CONFIG_FIELD_TYPE_INT64,
 							Widget:      plugin_pb.ConfigWidget_CONFIG_WIDGET_NUMBER,
 							MinValue:    &plugin_pb.ConfigValue{Kind: &plugin_pb.ConfigValue_Int64Value{Int64Value: 1}},

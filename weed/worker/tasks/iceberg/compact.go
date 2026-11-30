@@ -1241,8 +1241,8 @@ func rowsPerRowGroup(bin compactionBin, config Config) int64 {
 }
 
 // rowsPerRowGroupFor is rowsPerRowGroup for the plan: a spatial rewrite
-// targets the smaller spatial row group size (capped by the table's
-// write.parquet.row-group-size-bytes), with a floor of minSpatialRowGroupRows
+// targets the smaller spatial row group size (capped by row_group_size_mb or
+// the table's write.parquet.row-group-size-bytes), with a floor of minSpatialRowGroupRows
 // rows instead of minRowGroupRows, since a row group is what a spatial filter
 // skips and a row of a large polygon can be tens of kilobytes (5,210
 // administrative areas in 3 row groups read 377 MB per point lookup, in 82
