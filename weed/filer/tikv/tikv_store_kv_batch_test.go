@@ -3,6 +3,7 @@
 package tikv
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"reflect"
@@ -20,18 +21,39 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
-// kvRequests counts the requests the store sends to TiKV, by kind.
+// kvRequests counts the requests the store sends to TiKV, by kind: all of
+// them, or with keyPrefix set, those that read a key with that prefix.
 type kvRequests struct {
 	tikv.Client
-	mu   sync.Mutex
-	sent map[tikvrpc.CmdType]int
+	mu        sync.Mutex
+	sent      map[tikvrpc.CmdType]int
+	keyPrefix []byte
 }
 
 func (r *kvRequests) SendRequest(ctx context.Context, addr string, req *tikvrpc.Request, timeout time.Duration) (*tikvrpc.Response, error) {
 	r.mu.Lock()
-	r.sent[req.Type]++
+	if r.reads(req) {
+		r.sent[req.Type]++
+	}
 	r.mu.Unlock()
 	return r.Client.SendRequest(ctx, addr, req, timeout)
+}
+
+func (r *kvRequests) reads(req *tikvrpc.Request) bool {
+	if r.keyPrefix == nil {
+		return true
+	}
+	switch req.Type {
+	case tikvrpc.CmdGet:
+		return bytes.HasPrefix(req.Get().GetKey(), r.keyPrefix)
+	case tikvrpc.CmdBatchGet:
+		for _, key := range req.BatchGet().GetKeys() {
+			if bytes.HasPrefix(key, r.keyPrefix) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // during runs f and returns the gets and batch gets it sent.
@@ -140,6 +162,7 @@ func TestListingReadsTheHardLinkRecordsOfAPageInOneRequest(t *testing.T) {
 		}
 	}
 
+	requests.keyPrefix = []byte("link-")
 	type seen struct {
 		name  string
 		size  uint64
