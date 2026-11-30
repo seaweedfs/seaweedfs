@@ -142,6 +142,8 @@ var cmdFilerSynchronize = &Command{
 	
 	If restarted, the synchronization will resume from the previous checkpoints, persisted every minute.
 	A fresh sync will start from the earliest metadata logs.
+	The position is also saved hourly on the source filer under /etc/seaweedfs/filer_sync, so fs.log.purge
+	there keeps the logs the sync still needs, until the sync has been stopped for 7 days.
 
 `,
 }
@@ -420,6 +422,36 @@ func doSubscribeFilerMetaChanges(clientId int32, clientEpoch int32, sourceGrpcDi
 	processor := NewMetadataProcessor(processEventFn, concurrency, sourceFilerOffsetTsNs)
 	processor.SetMetrics(sourceFiler.String(), targetFiler.String(), clientName, sourcePath)
 
+	// the cursor is rewritten hourly even when the position is stuck, so the
+	// purge keeps honoring a running sync and lets a stopped one expire
+	cursorName := syncCursorName(targetFilerSignature, signaturePrefix)
+	var storedOffsetTsNs, firstSeenTsNs atomic.Int64
+	storedOffsetTsNs.Store(sourceFilerOffsetTsNs)
+	stopCursorSaves := make(chan struct{})
+	defer close(stopCursorSaves)
+	go func() {
+		ticker := time.NewTicker(time.Minute)
+		defer ticker.Stop()
+		var lastCursorSaveTime time.Time
+		for {
+			tsNs := storedOffsetTsNs.Load()
+			if tsNs <= 0 {
+				// a fresh sync has no checkpoint until its oldest event finishes,
+				// and a restart replays everything it has received
+				tsNs = firstSeenTsNs.Load() - 1
+			}
+			if tsNs > 0 && (lastCursorSaveTime.IsZero() || time.Since(lastCursorSaveTime) >= syncCursorSaveInterval) {
+				lastCursorSaveTime = time.Now()
+				saveSyncCursor(sourceGrpcDialOption, sourceFiler, sourceTokenSource, cursorName, tsNs)
+			}
+			select {
+			case <-stopCursorSaves:
+				return
+			case <-ticker.C:
+			}
+		}
+	}()
+
 	// update sync state for graceful shutdown checkpoint saving
 	if statePtr != nil {
 		statePtr.Store(&syncState{
@@ -466,6 +498,9 @@ func doSubscribeFilerMetaChanges(clientId int32, clientEpoch int32, sourceGrpcDi
 	var lastLogTsNs = time.Now().UnixNano()
 	var lastProgressedTsNs int64
 	processEventFnWithOffset := pb.AddOffsetFunc(func(resp *filer_pb.SubscribeMetadataResponse) error {
+		if resp.TsNs > 0 {
+			firstSeenTsNs.CompareAndSwap(0, resp.TsNs)
+		}
 		processor.AddSyncJob(resp)
 		return nil
 	}, 3*time.Second, func(counter int64, lastTsNs int64) error {
@@ -491,7 +526,12 @@ func doSubscribeFilerMetaChanges(clientId int32, clientEpoch int32, sourceGrpcDi
 		lastProgressedTsNs = offsetTsNs
 		// collect synchronous offset
 		statsCollect.FilerSyncOffsetGauge.WithLabelValues(sourceFiler.String(), targetFiler.String(), clientName, sourcePath).Set(float64(offsetTsNs))
-		return setOffset(targetGrpcDialOption, targetFiler, sinkTokenSource, signaturePrefix, sourceFilerSignature, resumeTsNsFor(processor))
+		resumeTsNs := resumeTsNsFor(processor)
+		if err := setOffset(targetGrpcDialOption, targetFiler, sinkTokenSource, signaturePrefix, sourceFilerSignature, resumeTsNs); err != nil {
+			return err
+		}
+		storedOffsetTsNs.Store(resumeTsNs)
+		return nil
 	})
 
 	prefix := sourcePath

@@ -26,6 +26,7 @@ const (
 	DirectoryEtcRoot      = "/etc/"
 	DirectoryEtcSeaweedFS = "/etc/seaweedfs"
 	DirectoryEtcRemote    = "/etc/remote"
+	SyncCursorDir         = DirectoryEtcSeaweedFS + "/filer_sync"
 	FilerConfName         = "filer.conf"
 	IamConfigDirectory    = "/etc/iam"
 	IamIdentityFile       = "identity.json"
