@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/layout"
 	"github.com/seaweedfs/seaweed-block/core/storage"
@@ -129,4 +130,37 @@ func TestCutWorkCountsOutsideAnAttempt(t *testing.T) {
 	if get(storage.CountSegmentReads) != 2 || get(storage.CutWorkCount(250)) != 0 {
 		t.Fatalf("segment reads %d, unknown kind %d; want 2 and 0", get(storage.CountSegmentReads), get(storage.CutWorkCount(250)))
 	}
+}
+
+// A HEAD read under an attach fetch (the cut's own HEAD re-read after a lost
+// answer reads HEAD this way) counts the root and each segment as it reads
+// them: 1 and 3 on three shards. When a later segment fetch fails, the reads
+// that completed before it stay counted.
+func TestBoundedHeadReadCountsItsRootAndSegments(t *testing.T) {
+	t.Run("all fetches", func(t *testing.T) {
+		ctx, _, r, _ := threeShardVolume(t)
+		octx, get := storage.ObserveCutWork(ctx)
+		if _, err := r.GetHead(storage.WithAttachFetch(octx, storage.AttachFetch{Bound: 5 * time.Second})); err != nil {
+			t.Fatal(err)
+		}
+		if got, want := readWork(get), (manifestWork{rootReads: 1, segReads: 3}); got != want {
+			t.Fatalf("bounded HEAD read: %+v; want %+v", got, want)
+		}
+	})
+	t.Run("a later fetch fails", func(t *testing.T) {
+		ctx, ff, r, _ := threeShardVolume(t)
+		ff.failLookup = func(p string) error {
+			if strings.Contains(p, "/seg/1-") {
+				return errors.New("segment fetch failed")
+			}
+			return nil
+		}
+		octx, get := storage.ObserveCutWork(ctx)
+		if _, err := r.GetHead(storage.WithAttachFetch(octx, storage.AttachFetch{Bound: 5 * time.Second})); err == nil {
+			t.Fatal("setup: the HEAD read with a failing segment fetch succeeded")
+		}
+		if got, want := readWork(get), (manifestWork{rootReads: 1, segReads: 1}); got != want {
+			t.Fatalf("bounded HEAD read failing at shard 1: %+v; want %+v (the root and shard 0 completed)", got, want)
+		}
+	})
 }

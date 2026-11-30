@@ -15,9 +15,9 @@ import (
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/layout"
 )
 
-// lostAnswerFiler applies the first HEAD update after it is armed and then
-// reports the answer lost; from then on each root or segment lookup takes
-// 30 ms, so only a HEAD re-read after the lost answer reads the manifest
+// lostAnswerFiler applies the commit's HEAD update after it is armed and
+// then reports the answer lost; from then on each root or segment lookup
+// takes 50 ms, so the HEAD re-read after the lost answer reads the manifest
 // slowly.
 type lostAnswerFiler struct {
 	*chunkstore.MemFiler
@@ -39,15 +39,17 @@ func (f *lostAnswerFiler) UpdateEntry(ctx context.Context, dir string, e *filerp
 
 func (f *lostAnswerFiler) LookupEntry(ctx context.Context, dir, name string) (*filerpb.Entry, error) {
 	if p := path.Join(dir, name); f.lost.Load() && (strings.Contains(p, "/root/") || strings.Contains(p, "/seg/")) {
-		time.Sleep(30 * time.Millisecond)
+		time.Sleep(50 * time.Millisecond)
 	}
 	return f.MemFiler.LookupEntry(ctx, dir, name)
 }
 
 // A cut whose HEAD update answer is lost settles by reading HEAD again, and
 // that re-read reads the manifest inside HeadReadbackNs. ManifestNs is the
-// commit check's manifest work only, so the two pre-copy parts stay
-// disjoint: the slow re-read is in HeadReadbackNs and not in ManifestNs.
+// commit check's manifest work only, so the two parts are disjoint intervals
+// of the attempt: their sum never exceeds the attempt's total (counting the
+// slow re-read in both makes it exceed it by the re-read's 100 ms). The read
+// counts are the whole attempt's: the check's and the re-read's.
 func TestManifestNsLeavesAHeadReReadToHeadReadback(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
@@ -91,10 +93,13 @@ func TestManifestNsLeavesAHeadReReadToHeadReadback(t *testing.T) {
 		t.Fatalf("the cut did not settle its lost answer: %v", err)
 	}
 	st := res.Stats
-	if st.HeadReadbackNs < int64(30*time.Millisecond) {
+	if st.HeadReadbackNs < int64(100*time.Millisecond) {
 		t.Fatalf("setup: the settlement did not read the manifest again (HeadReadbackNs %v)", time.Duration(st.HeadReadbackNs))
 	}
-	if st.ManifestNs >= int64(30*time.Millisecond) {
-		t.Fatalf("ManifestNs %v includes the HEAD re-read's manifest (HeadReadbackNs %v): the parts overlap", time.Duration(st.ManifestNs), time.Duration(st.HeadReadbackNs))
+	if st.ManifestNs+st.HeadReadbackNs > st.TotalNs {
+		t.Fatalf("ManifestNs %v + HeadReadbackNs %v exceed the attempt's total %v: the re-read's manifest is counted in both", time.Duration(st.ManifestNs), time.Duration(st.HeadReadbackNs), time.Duration(st.TotalNs))
+	}
+	if st.ManifestRootReads < 2 || st.ManifestSegmentReads < 2 {
+		t.Fatalf("read counts %d roots, %d segments; want the commit check's and the re-read's (at least 2 each)", st.ManifestRootReads, st.ManifestSegmentReads)
 	}
 }

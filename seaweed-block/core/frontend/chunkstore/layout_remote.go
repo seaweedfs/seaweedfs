@@ -464,6 +464,7 @@ func boundedManifest(ctx context.Context, r *layout.Reader, rn layout.RootName, 
 	if err != nil {
 		return nil, err
 	}
+	storage.CountCutWork(ctx, storage.CountRootReads, 1)
 	m := map[uint64]layout.Ref{}
 	for _, sh := range img.Shards() {
 		c, cancel := fetchCtx()
@@ -472,6 +473,7 @@ func boundedManifest(ctx context.Context, r *layout.Reader, rn layout.RootName, 
 		if err != nil {
 			return nil, err
 		}
+		storage.CountCutWork(ctx, storage.CountSegmentReads, 1)
 		for idx, ref := range seg.Chunks {
 			m[idx] = ref
 		}
