@@ -141,7 +141,8 @@ func (b *MessageQueueBroker) buildFollowerLogBuffer(inMemoryBuffers *buffered_qu
 				return
 			}
 			inMemoryBuffers.Enqueue(memBuffer{
-				buf:       buf,
+				// The flush callback borrows buf only until it returns.
+				buf:       append([]byte(nil), buf...),
 				startTime: startTime,
 				stopTime:  stopTime,
 			})
