@@ -374,7 +374,7 @@ func doSubscribeFilerMetaChanges(clientId int32, clientEpoch int32, sourceGrpcDi
 	}
 
 	glog.V(0).Infof("start sync %s(%d) => %s(%d) from %v(%d)", sourceFiler, sourceFilerSignature, targetFiler, targetFilerSignature, time.Unix(0, sourceFilerOffsetTsNs), sourceFilerOffsetTsNs)
-	warnMetadataLogGap(sourceGrpcDialOption, sourceFiler, sourceTokenSource, sourcePath, targetFiler, sourceFilerOffsetTsNs)
+	warnMetadataLogGap(sourceGrpcDialOption, sourceFiler, sourceTokenSource, sourcePath, sourceExcludePaths, targetFiler, sourceFilerOffsetTsNs)
 
 	// create filer sink
 	filerSource := &source.FilerSource{}

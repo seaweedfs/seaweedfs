@@ -55,12 +55,12 @@ func oldestMetadataLogTime(ctx context.Context, client filer_pb.SeaweedFilerClie
 	return oldest, nil
 }
 
-// entryChangedBefore is a child of dir whose last change is older than t, so
-// a replay of the log from t never writes it.
-func entryChangedBefore(ctx context.Context, client filer_pb.SeaweedFilerClient, dir string, t time.Time) (*filer_pb.Entry, error) {
+// entryChangedBefore is a synced child of dir whose last change is older than
+// t, so a replay of the log from t never writes it.
+func entryChangedBefore(ctx context.Context, client filer_pb.SeaweedFilerClient, dir string, excludePaths []string, t time.Time) (*filer_pb.Entry, error) {
 	var found *filer_pb.Entry
 	err := filer_pb.SeaweedList(ctx, client, dir, "", func(entry *filer_pb.Entry, isLast bool) error {
-		if found != nil || isSystemLogAncestor(util.NewFullPath(dir, entry.Name)) {
+		if found != nil || isNotSynced(string(util.NewFullPath(dir, entry.Name)), excludePaths) {
 			return nil
 		}
 		if entryLastChange(entry).Before(t) {
@@ -81,14 +81,14 @@ func entryLastChange(entry *filer_pb.Entry) time.Time {
 	return time.Unix(entry.GetAttributes().GetMtime(), 0)
 }
 
-func isSystemLogAncestor(p util.FullPath) bool {
-	s := string(p)
-	return s == filer.SystemLogDir || strings.HasPrefix(filer.SystemLogDir, s+"/") || strings.HasPrefix(s, filer.SystemLogDir+"/")
+func isNotSynced(p string, excludePaths []string) bool {
+	return util.IsEqualOrUnder(p, filer.SystemLogDir) || strings.HasPrefix(filer.SystemLogDir, p+"/") ||
+		isMultipartUploadDir(p+"/") || matchesExcludePath(p, excludePaths)
 }
 
 // metadataLogGap describes what a sync starting at offsetTsNs cannot replay
 // because the source no longer keeps the metadata log for it, or "".
-func metadataLogGap(ctx context.Context, client filer_pb.SeaweedFilerClient, sourcePath string, offsetTsNs int64) (string, error) {
+func metadataLogGap(ctx context.Context, client filer_pb.SeaweedFilerClient, sourcePath string, excludePaths []string, offsetTsNs int64) (string, error) {
 	logStart, err := oldestMetadataLogTime(ctx, client)
 	if err != nil || logStart.IsZero() {
 		return "", err
@@ -99,19 +99,19 @@ func metadataLogGap(ctx context.Context, client filer_pb.SeaweedFilerClient, sou
 		}
 		return "its metadata log starts at " + logStart.UTC().Format(time.RFC3339) + ", after the saved sync position " + time.Unix(0, offsetTsNs).UTC().Format(time.RFC3339) + "; changes made in between, if any, were purged and are not replicated", nil
 	}
-	entry, err := entryChangedBefore(ctx, client, sourcePath, logStart)
+	entry, err := entryChangedBefore(ctx, client, sourcePath, excludePaths, logStart)
 	if err != nil || entry == nil {
 		return "", err
 	}
 	return "there is no saved sync position, so the sync replays its metadata log from its oldest file at " + logStart.UTC().Format(time.RFC3339) + ", but " + string(util.NewFullPath(sourcePath, entry.Name)) + " was last changed at " + entryLastChange(entry).UTC().Format(time.RFC3339) + "; entries not changed since the log was purged are not copied, so seed the target with the existing data first", nil
 }
 
-func warnMetadataLogGap(sourceGrpcDialOption grpc.DialOption, sourceFiler pb.ServerAddress, sourceTokenSource security.FilerTokenSource, sourcePath string, targetFiler pb.ServerAddress, offsetTsNs int64) {
+func warnMetadataLogGap(sourceGrpcDialOption grpc.DialOption, sourceFiler pb.ServerAddress, sourceTokenSource security.FilerTokenSource, sourcePath string, excludePaths []string, targetFiler pb.ServerAddress, offsetTsNs int64) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
 	var gap string
 	err := pb.WithGrpcFilerClient(false, 0, sourceFiler, sourceGrpcDialOption, sourceTokenSource, func(client filer_pb.SeaweedFilerClient) (err error) {
-		gap, err = metadataLogGap(ctx, client, sourcePath, offsetTsNs)
+		gap, err = metadataLogGap(ctx, client, sourcePath, excludePaths, offsetTsNs)
 		return err
 	})
 	if err != nil {
