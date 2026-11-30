@@ -141,7 +141,9 @@ func (vl *VolumeLayout) unmarkDegraded(vid needle.VolumeId) {
 // exactly the servers it was grown on. A degraded volume missing one of them
 // turns read-only like any other volume, so a copy that comes back has missed
 // no write; a replacement copy does not stand in for a missing one; and the
-// volume is not writable before all of its copies are registered.
+// volume is not writable before all of its copies are registered. The mark
+// is dropped once the volume has no location left, so a degraded volume
+// whose copies all disconnected stays read-only until it is repaired.
 // Callers hold accessLock.
 func (vl *VolumeLayout) degradedWritable(vid needle.VolumeId) bool {
 	nodes, ok := vl.degradedVolumes[vid]
