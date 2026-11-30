@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 )
@@ -174,5 +175,52 @@ func TestCredentialDurationHeaderReachesTheVendor(t *testing.T) {
 		if vendor.gotSeconds != tc.want {
 			t.Errorf("header %q (set=%v): vendor asked for %d s, want %d", tc.header, tc.set, vendor.gotSeconds, tc.want)
 		}
+	}
+}
+
+// A load or view answer that carries vended credentials is never stored by a
+// cache; one without them keeps its usual caching.
+func TestVendedLoadAnswerIsNoStore(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		delegate    bool
+		wantNoStore bool
+	}{
+		{"vended", true, true},
+		{"not vended", false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			vendor := &stubVendor{credentials: &VendedCredentials{
+				AccessKeyID: "ASIAEXAMPLE", SecretAccessKey: "secret", SessionToken: "token",
+			}}
+			s := vendingServer(vendor)
+			r := httptest.NewRequest("GET", "/v1/namespaces/ns/tables/t", nil)
+			if tc.delegate {
+				r.Header.Set(accessDelegationHeader, "vended-credentials")
+			}
+			config, storageCredentials := s.buildFileIOConfig(r, "s3://warehouse/ns/t", nil)
+			if tc.delegate && config["s3.session-token"] != "token" {
+				t.Fatalf("nothing vended: %v", config)
+			}
+			if !tc.delegate && config["s3.endpoint"] == "" {
+				t.Fatalf("no FileIO config built: %v", config)
+			}
+			table := LoadTableResult{Config: config, StorageCredentials: storageCredentials}
+			for _, result := range []interface{}{
+				table,
+				&table,
+				LoadTableResult{StorageCredentials: storageCredentials},
+				ViewResponse{Config: config},
+			} {
+				w := httptest.NewRecorder()
+				writeLoadResult(w, 200, result)
+				if got := w.Header().Get("Cache-Control") == "no-store"; got != tc.wantNoStore {
+					t.Errorf("%T: Cache-Control = %q, want no-store=%v", result, w.Header().Get("Cache-Control"), tc.wantNoStore)
+				}
+				if got := w.Header().Get("Vary"); !strings.Contains(got, accessDelegationHeader) {
+					t.Errorf("%T: Vary = %q, want it to name %q", result, got, accessDelegationHeader)
+				}
+			}
+		})
 	}
 }
