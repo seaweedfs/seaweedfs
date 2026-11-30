@@ -794,16 +794,25 @@ func (s *STSService) AssumeRoleWithCredentials(ctx context.Context, request *Ass
 
 	// 4-7. Mint the session
 	return s.issueSession(request.RoleArn, request.RoleId, request.RoleSessionName, sessionPolicy,
-		request.DurationSeconds, provider.Name(), externalIdentity.UserID)
+		request.DurationSeconds, time.Time{}, provider.Name(), externalIdentity.UserID)
 }
 
 // issueSession mints temporary credentials and the self-contained JWT that
-// carries the whole session, shared by every assume-role entry point.
+// carries the whole session, shared by every assume-role entry point. A
+// non-zero notAfter caps the session's expiry.
 func (s *STSService) issueSession(roleArn, roleId, roleSessionName, sessionPolicy string,
-	durationSeconds *int64, providerName, subject string, options ...func(*STSSessionClaims)) (*AssumeRoleResponse, error) {
+	durationSeconds *int64, notAfter time.Time, providerName, subject string, options ...func(*STSSessionClaims)) (*AssumeRoleResponse, error) {
 
 	sessionDuration := s.CalculateSessionDuration(durationSeconds)
-	expiresAt := time.Now().Add(sessionDuration)
+	now := time.Now()
+	expiresAt := now.Add(sessionDuration)
+	if !notAfter.IsZero() && expiresAt.After(notAfter) {
+		if !notAfter.After(now) {
+			return nil, fmt.Errorf("session would expire at %s, before it starts", notAfter.UTC().Format(time.RFC3339))
+		}
+		expiresAt = notAfter
+		sessionDuration = notAfter.Sub(now)
+	}
 
 	sessionId, err := GenerateSessionId()
 	if err != nil {
@@ -919,6 +928,10 @@ type AssumeRoleForPrincipalRequest struct {
 
 	// BoundAccessKeyFingerprint identifies the bound credential instance.
 	BoundAccessKeyFingerprint string
+
+	// NotAfter, when set, is the latest the session may expire, such as when
+	// the caller's own credential does.
+	NotAfter time.Time
 }
 
 // AssumeRoleForPrincipal issues session credentials for a caller that a
@@ -964,7 +977,7 @@ func (s *STSService) AssumeRoleForPrincipal(ctx context.Context, request *Assume
 	// Iceberg credential vending resolves no role definition, so its sessions
 	// carry no role ID and stay bound by name.
 	return s.issueSession(request.RoleArn, "", request.RoleSessionName, sessionPolicy,
-		request.DurationSeconds, request.ProviderName, request.Principal,
+		request.DurationSeconds, request.NotAfter, request.ProviderName, request.Principal,
 		func(c *STSSessionClaims) {
 			c.WithSourceAccessKeyId(request.SourceAccessKeyId)
 			c.WithBoundAccessKey(request.BoundAccessKeyId, request.BoundAccessKeyFingerprint)

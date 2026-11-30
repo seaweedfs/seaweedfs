@@ -14,12 +14,15 @@ import (
 )
 
 // unsetDefaultCRS makes an input file declare the default CRS as no CRS at
-// all, as DuckDB and other writers do; parquet.Geometry("") spells it out.
+// all, as DuckDB and other writers do.
 func unsetDefaultCRS(t *testing.T, data []byte) []byte {
 	t.Helper()
-	out, changed, err := withDefaultGeometryCRSUnset(data, geoTestSchema(iceberg.GeometryType{}))
-	if err != nil || !changed {
-		t.Fatalf("unset the input's default CRS: changed %v, %v", changed, err)
+	out, _, err := withDefaultGeometryCRSUnset(data, geoTestSchema(iceberg.GeometryType{}))
+	if err != nil {
+		t.Fatalf("unset the input's default CRS: %v", err)
+	}
+	if crs, ok := footerGeometryCRS(t, out, "geom"); !ok || crs != "" {
+		t.Fatalf("unset the input's default CRS: the file declares %q (geometry %v)", crs, ok)
 	}
 	return out
 }
@@ -37,14 +40,12 @@ func fiveGeoFiles() []geoFile {
 	return files
 }
 
-// The Parquet CRS of a default-CRS geometry column survives compaction as the
-// inputs declared it: none. The control shows what parquet-go does with the
-// same schema on its own: it spells the default out.
+// The Parquet CRS of a default-CRS geometry column is written as none, as most
+// inputs declare it, even when one input spells the default out. The control
+// shows what parquet-go does with such an input's schema on its own: it keeps
+// the default spelled out.
 func TestCompactWritesDefaultCRSGeometryWithoutCRS(t *testing.T) {
-	control := unsetDefaultCRS(t, writeGeoParquet(t, []geoRow{{1, wkbPoint(1, 2)}}, ""))
-	if crs, ok := footerGeometryCRS(t, control, "geom"); !ok || crs != "" {
-		t.Fatalf("setup: an input file declares CRS %q (geometry %v), want none", crs, ok)
-	}
+	control := writeGeoParquet(t, []geoRow{{1, wkbPoint(1, 2)}}, iceberg.DefaultGeoCRS)
 	f, err := parquet.OpenFile(bytes.NewReader(control), int64(len(control)))
 	if err != nil {
 		t.Fatal(err)
@@ -117,7 +118,7 @@ func TestCompactKeepsExplicitGeometryCRS(t *testing.T) {
 func TestDefaultCRSUnsetForNestedGeometry(t *testing.T) {
 	schema := parquet.NewSchema("table", parquet.Group{
 		"id":  parquet.FieldID(parquet.Compressed(parquet.Int(64), &zstd.Codec{}), 1),
-		"loc": parquet.FieldID(parquet.Group{"geom": parquet.FieldID(parquet.Optional(parquet.Geometry("")), 3)}, 2),
+		"loc": parquet.FieldID(parquet.Group{"geom": parquet.FieldID(parquet.Optional(parquet.Geometry(iceberg.DefaultGeoCRS)), 3)}, 2),
 	})
 	var buf bytes.Buffer
 	w := parquet.NewGenericWriter[any](&buf, schema)
@@ -175,7 +176,7 @@ func footerGeometryCRSs(t *testing.T, data []byte) map[string]string {
 // A file without field ids is matched to the table by name: through the
 // LIST and MAP wrapper groups too, which Iceberg's field names leave out.
 func TestDefaultCRSUnsetWithoutFieldIDs(t *testing.T) {
-	geom := func() parquet.Node { return parquet.Optional(parquet.Geometry("")) }
+	geom := func() parquet.Node { return parquet.Optional(parquet.Geometry(iceberg.DefaultGeoCRS)) }
 	element := func(id int, typ iceberg.Type) *iceberg.ListType {
 		return &iceberg.ListType{ElementID: id, Element: typ, ElementRequired: false}
 	}
@@ -226,7 +227,7 @@ func TestDefaultCRSUnsetWithoutFieldIDs(t *testing.T) {
 // as large as the target file size, and a copy of it would double the memory
 // the rewrite needs.
 func TestDefaultCRSUnsetReusesBuffer(t *testing.T) {
-	data := writeGeoParquet(t, []geoRow{{1, wkbPoint(1, 2)}, {2, wkbPoint(3, 4)}}, "")
+	data := writeGeoParquet(t, []geoRow{{1, wkbPoint(1, 2)}, {2, wkbPoint(3, 4)}}, iceberg.DefaultGeoCRS)
 	if crs, ok := footerGeometryCRS(t, data, "geom"); !ok || crs != iceberg.DefaultGeoCRS {
 		t.Fatalf("setup: CRS %q (geometry %v); the control is the spelled-out default", crs, ok)
 	}

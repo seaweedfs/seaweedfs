@@ -83,9 +83,9 @@ func TestCompactRecordsGeometryBounds(t *testing.T) {
 	}
 }
 
-// A sorted rewrite may write its output without row-group geospatial
-// statistics; the file then gets no geometry bound, never one that misses
-// a row.
+// A sorted rewrite whose bin fits the sort buffer is written by the sorting
+// writer without spilling a run; its row groups keep their geospatial
+// statistics and the file gets a geometry bound that covers every row.
 func TestCompactSortedGeometryBoundCoversEveryRow(t *testing.T) {
 	fs, client := startFakeFiler(t)
 	setup := tableSetup{BucketName: "tb", Namespace: "ns", TableName: "geo"}
@@ -97,9 +97,19 @@ func TestCompactSortedGeometryBoundCoversEveryRow(t *testing.T) {
 	populateGeoTable(t, fs, setup, files, geoTableOptions{sortOrder: &so})
 	compactGeo(t, client, setup, Config{RewriteStrategy: "sort", SortBufferRows: minSortBufferRows})
 	geo, _ := compactedGeoBounds(t, client, setup)
+	if len(geo) == 0 {
+		t.Fatal("no compacted data file")
+	}
 	for p, got := range geo {
-		if got != nil && !got.covers(want) {
+		if got == nil {
+			t.Errorf("%s: no geometry bound on sorted output", p)
+		} else if !got.covers(want) {
 			t.Errorf("%s: geometry bound %s does not cover every geometry %s", p, got, want)
+		}
+	}
+	for name, data := range compactedFiles(t, fs, setup) {
+		if _, _, _, _, ok := footerGeoBox(t, data); !ok {
+			t.Errorf("%s: no row-group geometry statistics on sorted output", name)
 		}
 	}
 }

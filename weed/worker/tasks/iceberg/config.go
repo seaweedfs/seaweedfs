@@ -24,13 +24,16 @@ const (
 	defaultDeleteMinInputFiles    = 2
 	defaultDeleteMaxGroupSizeMB   = 256
 	defaultDeleteMaxOutputFiles   = 8
-	defaultRewriteStrategy        = "binpack"
-	rewriteStrategyAuto           = "auto"
-	defaultSortBufferRows         = 262144
-	minSortBufferRows             = 1024
-	defaultMinManifestsToRewrite  = 5
-	minManifestsToRewrite         = 2
-	defaultOperations             = "all"
+	// a data file whose deletion vector deletes at least this share of its rows
+	// (percent) is rewritten in a bin of its own; 0 = off
+	defaultDeleteRatioThresholdPercent = 0
+	defaultRewriteStrategy             = "binpack"
+	rewriteStrategyAuto                = "auto"
+	defaultSortBufferRows              = 262144
+	minSortBufferRows                  = 1024
+	defaultMinManifestsToRewrite       = 5
+	minManifestsToRewrite              = 2
+	defaultOperations                  = "all"
 
 	// Metric keys returned by maintenance operations.
 	MetricFilesMerged          = "files_merged"
@@ -121,6 +124,8 @@ type Config struct {
 	DeleteMinInputFiles         int64
 	DeleteMaxFileGroupSizeBytes int64
 	DeleteMaxOutputFiles        int64
+	// DeleteRatioThresholdPercent: see defaultDeleteRatioThresholdPercent; 0 turns the delete-driven selection off
+	DeleteRatioThresholdPercent int64
 	MinManifestsToRewrite       int64
 	Operations                  string
 	TablePropertiesOverride     bool
@@ -150,6 +155,7 @@ func ParseConfig(values map[string]*plugin_pb.ConfigValue) Config {
 		DeleteMinInputFiles:         readInt64Config(values, "delete_min_input_files", defaultDeleteMinInputFiles),
 		DeleteMaxFileGroupSizeBytes: readSizeMBConfig(values, "delete_max_file_group_size_mb", defaultDeleteMaxGroupSizeMB),
 		DeleteMaxOutputFiles:        readInt64Config(values, "delete_max_output_files", defaultDeleteMaxOutputFiles),
+		DeleteRatioThresholdPercent: readInt64Config(values, "delete_ratio_threshold_percent", defaultDeleteRatioThresholdPercent),
 		MinManifestsToRewrite:       readInt64Config(values, "min_manifests_to_rewrite", defaultMinManifestsToRewrite),
 		Operations:                  readStringConfig(values, "operations", defaultOperations),
 		TablePropertiesOverride:     readBoolConfig(values, "table_properties_override", true),
@@ -196,6 +202,9 @@ func applyThresholdDefaults(cfg Config) Config {
 	}
 	if cfg.DeleteMaxFileGroupSizeBytes <= 0 {
 		cfg.DeleteMaxFileGroupSizeBytes = defaultDeleteMaxGroupSizeMB * 1024 * 1024
+	}
+	if cfg.DeleteRatioThresholdPercent < 0 || cfg.DeleteRatioThresholdPercent > 100 {
+		cfg.DeleteRatioThresholdPercent = defaultDeleteRatioThresholdPercent
 	}
 	if cfg.DeleteMaxOutputFiles <= 0 {
 		cfg.DeleteMaxOutputFiles = defaultDeleteMaxOutputFiles
