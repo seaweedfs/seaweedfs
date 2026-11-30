@@ -13,6 +13,8 @@ import (
 type compactionRewritePlan struct {
 	strategy   string
 	sortFields []compactionSortField
+	// set for the spatial strategy (spatial_order.go)
+	spatial *spatialPlan
 	// Carried on the plan so the merge does not need the whole Config.
 	bufferRows int64
 	spillDir   string
@@ -28,6 +30,13 @@ func resolveCompactionRewritePlan(config Config, meta table.Metadata) (*compacti
 	strategy := strings.TrimSpace(strings.ToLower(config.RewriteStrategy))
 	if strategy == "" {
 		strategy = defaultRewriteStrategy
+	}
+	// A v3 table with one geometry column and no declared sort order is written in spatial order whatever the
+	// strategy (spatial_order.go); a declared sort order is honoured as before.
+	if strategy == defaultRewriteStrategy || strategy == rewriteStrategyAuto || strategy == "sort" {
+		if sp := resolveSpatialPlan(config, meta); sp != nil {
+			return &compactionRewritePlan{strategy: rewriteStrategySpatial, spatial: sp, bufferRows: config.SortBufferRows, spillDir: config.SortSpillDir}, nil
+		}
 	}
 	if strategy == defaultRewriteStrategy {
 		return &compactionRewritePlan{strategy: defaultRewriteStrategy}, nil
@@ -120,16 +129,21 @@ func resolveCompactionSortFields(meta table.Metadata) ([]compactionSortField, er
 	return fields, nil
 }
 
+// sorts reports whether the plan sorts rows (sort or spatial): the sort input cap applies to both.
+func (p *compactionRewritePlan) sorts() bool {
+	return p != nil && (p.strategy == "sort" || p.strategy == rewriteStrategySpatial)
+}
+
 func compactionTargetSizeForPlan(config Config, plan *compactionRewritePlan) int64 {
 	targetSize := config.TargetFileSizeBytes
-	if plan != nil && plan.strategy == "sort" && config.SortMaxInputBytes > 0 && config.SortMaxInputBytes < targetSize {
+	if plan.sorts() && config.SortMaxInputBytes > 0 && config.SortMaxInputBytes < targetSize {
 		return config.SortMaxInputBytes
 	}
 	return targetSize
 }
 
 func filterCompactionBinsByPlan(bins []compactionBin, config Config, plan *compactionRewritePlan) []compactionBin {
-	if plan == nil || plan.strategy != "sort" || config.SortMaxInputBytes <= 0 {
+	if !plan.sorts() || config.SortMaxInputBytes <= 0 {
 		return bins
 	}
 
@@ -143,13 +157,16 @@ func filterCompactionBinsByPlan(bins []compactionBin, config Config, plan *compa
 }
 
 func compactionNoEligibleMessage(config Config, plan *compactionRewritePlan, initialBinCount int) string {
-	if plan != nil && plan.strategy == "sort" && config.SortMaxInputBytes > 0 && initialBinCount > 0 {
+	if plan.sorts() && config.SortMaxInputBytes > 0 && initialBinCount > 0 {
 		return fmt.Sprintf("no files eligible for sorted compaction within %d MB sort input cap", config.SortMaxInputBytes/bytesPerMB)
 	}
 	return "no files eligible for compaction"
 }
 
 func (p *compactionRewritePlan) summaryLabel() string {
+	if p != nil && p.strategy == rewriteStrategySpatial && p.spatial != nil {
+		return fmt.Sprintf("spatial (%s)", p.spatial.column)
+	}
 	if p == nil || p.strategy != "sort" {
 		return defaultRewriteStrategy
 	}

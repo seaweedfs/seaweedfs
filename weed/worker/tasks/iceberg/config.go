@@ -31,6 +31,11 @@ const (
 	defaultMinManifestsToRewrite  = 5
 	minManifestsToRewrite         = 2
 	defaultOperations             = "all"
+	// a spatial rewrite's row groups: small enough that an area query skips most of a file
+	defaultSpatialRowGroupSizeMB = 2
+	minSpatialRowGroupRows       = 16
+	// a closed day or hour partition still takes late batches for a while: its spatial rewrite waits
+	defaultSpatialOpenPartitionGraceMinutes = 120
 
 	// Metric keys returned by maintenance operations.
 	MetricFilesMerged          = "files_merged"
@@ -134,6 +139,14 @@ type Config struct {
 	// properties; zero means the default.
 	RowGroupSizeBytes int64
 	RowGroupRowLimit  int64
+	// SpatialClustering (off by default) writes a v3 table with one geometry column and no declared sort order in the
+	// spatial order of its geometries (spatial_order.go), in row groups of about SpatialRowGroupSizeBytes.
+	SpatialClustering        bool
+	SpatialRowGroupSizeBytes int64
+	// SpatialHoldOpenPartitions leaves a day or hour partition in write (time) order until it has closed and
+	// SpatialOpenPartitionGrace has passed (spatial_open.go).
+	SpatialHoldOpenPartitions bool
+	SpatialOpenPartitionGrace time.Duration
 }
 
 // ParseConfig extracts an iceberg maintenance Config from plugin config values.
@@ -159,6 +172,14 @@ func ParseConfig(values map[string]*plugin_pb.ConfigValue) Config {
 		SortMaxInputBytes:           readSizeMBConfig(values, "sort_max_input_mb", 0),
 		SortBufferRows:              readInt64Config(values, "sort_buffer_rows", defaultSortBufferRows),
 		SortSpillDir:                strings.TrimSpace(readStringConfig(values, "sort_spill_dir", "")),
+		SpatialClustering:           readBoolConfig(values, "spatial_clustering", false),
+		SpatialRowGroupSizeBytes:    readSizeMBConfig(values, "spatial_row_group_size_mb", defaultSpatialRowGroupSizeMB),
+		SpatialHoldOpenPartitions:   readBoolConfig(values, "spatial_hold_open_partitions", true),
+		SpatialOpenPartitionGrace: time.Duration(readInt64Config(values, "spatial_open_partition_grace_minutes",
+			defaultSpatialOpenPartitionGraceMinutes)) * time.Minute,
+	}
+	if cfg.SpatialOpenPartitionGrace < 0 {
+		cfg.SpatialOpenPartitionGrace = 0
 	}
 
 	// Clamp the fields that are always defaulted by worker config parsing.
