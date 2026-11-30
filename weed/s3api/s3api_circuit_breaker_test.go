@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/gorilla/mux"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/s3_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
@@ -546,5 +547,26 @@ func TestLimitBucketBytesRejectsDeclaredOversizedPut(t *testing.T) {
 	}
 	if n := atomic.LoadInt64(&cb.s3a.inFlightDataSize); n != 0 {
 		t.Fatalf("upload budget after rejection %d, want 0", n)
+	}
+}
+
+func TestDeletingTheCircuitBreakerConfigResetsIt(t *testing.T) {
+	s3a := &S3ApiServer{cb: &CircuitBreaker{counters: make(map[string]*int64), limitations: make(map[string]int64)}}
+	entry := &filer_pb.Entry{
+		Name:    s3_constants.CircuitBreakerConfigFile,
+		Content: []byte(`{"global": {"enabled": true, "actions": {"Read:Count": 1}}, "buckets": {"b": {"enabled": true, "actions": {"Write:Count": 2}}}}`),
+	}
+	if err := s3a.onCircuitBreakerConfigChange(s3_constants.CircuitBreakerConfigDir, nil, entry); err != nil {
+		t.Fatal(err)
+	}
+	if !s3a.cb.Enabled || len(s3a.cb.limitations) != 2 {
+		t.Fatalf("config not loaded: enabled=%v limitations=%v", s3a.cb.Enabled, s3a.cb.limitations)
+	}
+
+	if err := s3a.onCircuitBreakerConfigChange(s3_constants.CircuitBreakerConfigDir, entry, nil); err != nil {
+		t.Fatal(err)
+	}
+	if s3a.cb.Enabled || len(s3a.cb.limitations) != 0 {
+		t.Errorf("config not reset: enabled=%v limitations=%v", s3a.cb.Enabled, s3a.cb.limitations)
 	}
 }
