@@ -213,6 +213,56 @@ func TestStreamMutateDrainsBeforeReopeningWithReplacedToken(t *testing.T) {
 	}
 }
 
+// A request cancelled while the retiring stream drains returns at once and is
+// never sent; the retirement and the next stream carry on.
+func TestStreamMutateCancelledWhileDrainingIsNotSent(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "token")
+	writeMountTokenFile(t, path, "token-a")
+	wfs, fake := newTokenMutateMount(t, security.FilerTokenFile(path))
+
+	fake.hold("first")
+	first := make(chan error, 1)
+	go func() { first <- createThroughMount(wfs, "first") }()
+	awaitArrival(t, fake, "first")
+
+	writeMountTokenFile(t, path, "token-b")
+	ctx, cancel := context.WithCancel(context.Background())
+	cancelled := make(chan error, 1)
+	go func() {
+		_, err := wfs.streamMutate.CreateEntry(ctx, &filer_pb.CreateEntryRequest{
+			Directory: "/dir", Entry: &filer_pb.Entry{Name: "cancelled"},
+		})
+		cancelled <- err
+	}()
+	select {
+	case err := <-cancelled:
+		t.Fatalf("request returned %v before the old stream drained", err)
+	case <-time.After(200 * time.Millisecond):
+	}
+	cancel()
+	select {
+	case err := <-cancelled:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("cancelled request returned %v, want context.Canceled", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("a cancelled request kept waiting for the old stream to drain")
+	}
+
+	fake.release("first")
+	if err := <-first; err != nil {
+		t.Fatalf("first create: %v", err)
+	}
+	if err := createThroughMount(wfs, "after"); err != nil {
+		t.Fatalf("create after: %v", err)
+	}
+	awaitArrival(t, fake, "after")
+	records, _, _ := fake.snapshot()
+	wantRecords(t, records,
+		mutateRecord{stream: 1, token: "Bearer token-a", name: "first"},
+		mutateRecord{stream: 2, token: "Bearer token-b", name: "after"})
+}
+
 // Each replacement retires the stream in turn; requests in between share it.
 func TestStreamMutateConsecutiveTokenReplacements(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "token")

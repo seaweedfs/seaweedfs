@@ -66,6 +66,10 @@ func EnsureVisited(ctx context.Context, mc *MetaCache, client filer_pb.FilerClie
 		path := p // capture for closure
 		g.Go(func() error {
 			err := doEnsureVisited(ctx, mc, client, path, maxCacheableEntries)
+			// A build discarded by a distrust lists the directory again.
+			for attempt := 1; errors.Is(err, ErrDirectoryBuildDiscarded) && attempt < maxDiscardedBuildRetries; attempt++ {
+				err = doEnsureVisited(ctx, mc, client, path, maxCacheableEntries)
+			}
 			var tooLarge *DirectoryTooLargeError
 			if errors.As(err, &tooLarge) && path != dirPath {
 				// An ancestor found oversized just reads through; failing the
@@ -84,6 +88,10 @@ func EnsureVisited(ctx context.Context, mc *MetaCache, client filer_pb.FilerClie
 // 100 provides a balance between memory usage (~100 Entry pointers) and write efficiency
 // (fewer disk syncs). Larger values reduce I/O overhead but increase memory and latency.
 const batchInsertSize = 100
+
+// maxDiscardedBuildRetries bounds how often one visit lists a directory whose
+// build a distrust discarded.
+const maxDiscardedBuildRetries = 3
 
 const (
 	emptyRebuildConfirmations = 2

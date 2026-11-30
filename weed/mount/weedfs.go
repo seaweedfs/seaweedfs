@@ -574,11 +574,14 @@ func (wfs *WFS) followMetadataUpdates(startTime time.Time, follower *meta_cache.
 }
 
 // distrustCachedListings makes every cached listing be read again from the
-// filer. It resets the flags first (safe — it never deletes entries), then
-// wipes the root's stale children through the apply loop so the delete cannot
-// strand a concurrent rebuild cached-but-empty.
+// filer. It resets the flags first (safe — it never deletes entries). Through
+// the apply loop it then discards the directory builds in flight and resets the
+// flags again, so no listing read before the distrust is published after it,
+// and wipes the root's stale children so the delete cannot strand a concurrent
+// rebuild cached-but-empty.
 func (wfs *WFS) distrustCachedListings() {
 	wfs.inodeToPath.InvalidateAllChildrenCache()
+	wfs.metaCache.DiscardDirectoryBuilds(wfs.inodeToPath.InvalidateAllChildrenCache)
 	wfs.purgeDirectoryCache(util.FullPath(wfs.option.FilerMountRootPath))
 }
 

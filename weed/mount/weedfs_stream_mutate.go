@@ -180,8 +180,11 @@ func (m *streamMutateMux) DeleteEntry(ctx context.Context, req *filer_pb.DeleteE
 // response events until is_last=true. The callback is invoked for each
 // intermediate rename event (same as the current StreamRenameEntry recv loop).
 func (m *streamMutateMux) Rename(ctx context.Context, req *filer_pb.StreamRenameEntryRequest, onEvent func(*filer_pb.StreamRenameEntryResponse) error) error {
-	gen, err := m.ensureStream()
+	gen, err := m.ensureStream(ctx)
 	if err != nil {
+		if ctx.Err() != nil && errors.Is(err, ctx.Err()) {
+			return err
+		}
 		return fmt.Errorf("%w: %v", ErrStreamTransport, err)
 	}
 	defer m.release(gen)
@@ -267,8 +270,11 @@ func (m *streamMutateMux) Rename(ctx context.Context, req *filer_pb.StreamRename
 
 // doUnary sends a single-response request and waits for the reply.
 func (m *streamMutateMux) doUnary(ctx context.Context, req *filer_pb.StreamMutateEntryRequest) (*filer_pb.StreamMutateEntryResponse, error) {
-	gen, err := m.ensureStream()
+	gen, err := m.ensureStream(ctx)
 	if err != nil {
+		if ctx.Err() != nil && errors.Is(err, ctx.Err()) {
+			return nil, err
+		}
 		return nil, fmt.Errorf("%w: %v", ErrStreamTransport, err)
 	}
 	defer m.release(gen)
@@ -338,8 +344,9 @@ func (m *streamMutateMux) doUnary(ctx context.Context, req *filer_pb.StreamMutat
 // ensureStream opens the bidi stream if not already open and admits one
 // request to it. It returns the stream generation so callers can tag outgoing
 // requests; the caller releases its admission with release(gen) once it stops
-// waiting for that request's replies.
-func (m *streamMutateMux) ensureStream() (uint64, error) {
+// waiting for that request's replies. A caller whose ctx ends while a retiring
+// stream drains returns ctx's error unadmitted; the retirement carries on.
+func (m *streamMutateMux) ensureStream(ctx context.Context) (uint64, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -353,7 +360,12 @@ func (m *streamMutateMux) ensureStream() (uint64, error) {
 		// A retiring stream admits nothing; its successor opens after it.
 		if draining := m.draining; draining != nil {
 			m.mu.Unlock()
-			<-draining
+			select {
+			case <-draining:
+			case <-ctx.Done():
+				m.mu.Lock()
+				return 0, ctx.Err()
+			}
 			m.mu.Lock()
 			continue
 		}
@@ -469,14 +481,16 @@ func (m *streamMutateMux) mustRetireLocked() (bool, error) {
 }
 
 // retireLocked ends the current stream so a successor can open with a new
-// token. It stops admitting requests, waits for the admitted ones to be
-// answered, half-closes the stream so the filer finishes it, and waits for
-// the receive loop to end. A wait gives up only after filerRPCWait without a
-// response, as a waiter's own timer does, so a long rename that keeps
-// answering is not cut short; the stream is then cancelled instead of closed.
-// Nothing is resent here: a request still unanswered when the wait gives up
-// fails as on a lost stream. Called with mu held; returns with mu held and no
-// stream open.
+// token. It stops admitting requests and, in the background, waits for the
+// admitted ones to be answered, half-closes the stream so the filer finishes
+// it, and waits for the receive loop to end; m.draining closes when that is
+// done. Running it in the background lets a request that triggered or waits
+// for the retirement give up on its own context without cutting the admitted
+// requests short. A wait gives up only after filerRPCWait without a response,
+// as a waiter's own timer does, so a long rename that keeps answering is not
+// cut short; the stream is then cancelled instead of closed. Nothing is resent
+// here: a request still unanswered when the wait gives up fails as on a lost
+// stream. Called with mu held; returns with mu held and no stream open.
 func (m *streamMutateMux) retireLocked() {
 	draining := make(chan struct{})
 	m.draining = draining
@@ -490,37 +504,39 @@ func (m *streamMutateMux) retireLocked() {
 		idle = make(chan struct{})
 		m.idle = idle
 	}
-	m.mu.Unlock()
 
-	wait := m.wfs.filerRPCWait()
-	quiet := idle == nil || m.waitWhileAnswering(idle)
-	close(stopSend)
-	if quiet {
-		// CloseSend must not race the send loop's Send.
-		select {
-		case <-sendDone:
-		case <-time.After(wait):
-			quiet = false
+	go func() {
+		wait := m.wfs.filerRPCWait()
+		quiet := idle == nil || m.waitWhileAnswering(idle)
+		close(stopSend)
+		if quiet {
+			// CloseSend must not race the send loop's Send.
+			select {
+			case <-sendDone:
+			case <-time.After(wait):
+				quiet = false
+			}
 		}
-	}
-	if !quiet {
+		if !quiet {
+			cancel()
+		}
+		<-sendDone
+		if quiet {
+			stream.CloseSend()
+			m.waitWhileAnswering(recvDone)
+		}
 		cancel()
-	}
-	<-sendDone
-	if quiet {
-		stream.CloseSend()
-		m.waitWhileAnswering(recvDone)
-	}
-	cancel()
-	<-recvDone
-	if conn != nil {
-		conn.Close()
-	}
+		<-recvDone
+		if conn != nil {
+			conn.Close()
+		}
 
-	m.mu.Lock()
-	m.idle = nil
-	m.draining = nil
-	close(draining)
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		m.idle = nil
+		m.draining = nil
+		close(draining)
+	}()
 }
 
 // waitWhileAnswering waits for done until filerRPCWait passes without a

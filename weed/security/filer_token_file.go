@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"os"
 	"path"
 	"slices"
 	"strings"
@@ -25,7 +24,7 @@ const maxFilerTokenFileSize = 64 << 10
 // Errors name the path but never carry the file's contents.
 func FilerTokenFile(path string) FilerTokenSource {
 	return func(context.Context) (EncodedJwt, error) {
-		f, err := os.Open(path)
+		f, err := openFilerTokenFile(path)
 		if err != nil {
 			return "", fmt.Errorf("filer token file: %w", err)
 		}

@@ -2,6 +2,7 @@ package security
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -42,8 +43,9 @@ func TestFilerTokenFileFailsClosedWithoutLeakingContents(t *testing.T) {
 		name  string
 		setup func(path string)
 		want  string
+		is    error // checked instead of want for errors the platform words
 	}{
-		{name: "missing", setup: func(string) {}, want: "no such file"},
+		{name: "missing", setup: func(string) {}, is: os.ErrNotExist},
 		{name: "empty", setup: func(p string) { writeTokenFile(t, p, "") }, want: "empty"},
 		{name: "whitespace only", setup: func(p string) { writeTokenFile(t, p, " \n\t ") }, want: "empty"},
 		{name: "unreadable", setup: func(p string) {
@@ -66,7 +68,11 @@ func TestFilerTokenFileFailsClosedWithoutLeakingContents(t *testing.T) {
 			if token != "" {
 				t.Fatal("a failed read returned a token")
 			}
-			if !strings.Contains(err.Error(), tt.want) {
+			if tt.is != nil {
+				if !errors.Is(err, tt.is) {
+					t.Fatalf("error %q is not %v", err, tt.is)
+				}
+			} else if !strings.Contains(err.Error(), tt.want) {
 				t.Fatalf("error %q does not explain the failure (%q)", err, tt.want)
 			}
 			if strings.Contains(err.Error(), secret) {
