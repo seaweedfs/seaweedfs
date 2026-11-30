@@ -3,8 +3,6 @@ name: Publish alpha images
 on:
   workflow_dispatch:
   push:
-    branches:
-      - main
     tags:
       - "v*"
 
@@ -19,6 +17,8 @@ env:
 
 jobs:
   publish:
+    # Publish only from a version tag; a manual run from a branch must not move :alpha.
+    if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -39,33 +39,26 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          # A release candidate (a version with a pre-release suffix, e.g. v1.0.1-rc.2) publishes only
+          # its own version tag. Only a stable-line release (e.g. v1.0.1) also moves :alpha and sha-*.
           short_sha="${GITHUB_SHA::12}"
-          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
-            version="${GITHUB_REF_NAME}"
-            {
-              echo "block_tags<<EOF"
-              echo "${BLOCK_IMAGE}:${version}"
+          version="${GITHUB_REF_NAME}"
+          {
+            echo "block_tags<<EOF"
+            echo "${BLOCK_IMAGE}:${version}"
+            if [[ "${version}" != *-* ]]; then
               echo "${BLOCK_IMAGE}:alpha"
               echo "${BLOCK_IMAGE}:sha-${short_sha}"
-              echo "EOF"
-              echo "csi_tags<<EOF"
-              echo "${CSI_IMAGE}:${version}"
+            fi
+            echo "EOF"
+            echo "csi_tags<<EOF"
+            echo "${CSI_IMAGE}:${version}"
+            if [[ "${version}" != *-* ]]; then
               echo "${CSI_IMAGE}:alpha"
               echo "${CSI_IMAGE}:sha-${short_sha}"
-              echo "EOF"
-            } >> "$GITHUB_OUTPUT"
-          else
-            {
-              echo "block_tags<<EOF"
-              echo "${BLOCK_IMAGE}:alpha"
-              echo "${BLOCK_IMAGE}:sha-${short_sha}"
-              echo "EOF"
-              echo "csi_tags<<EOF"
-              echo "${CSI_IMAGE}:alpha"
-              echo "${CSI_IMAGE}:sha-${short_sha}"
-              echo "EOF"
-            } >> "$GITHUB_OUTPUT"
-          fi
+            fi
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Build and push block image
         uses: docker/build-push-action@v6
