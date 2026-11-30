@@ -130,8 +130,9 @@ type Config struct {
 	SortMaxInputBytes           int64
 	SortBufferRows              int64
 	SortSpillDir                string
-	// Row groups of a compacted file, from the table's write.parquet.*
-	// properties; zero means the default.
+	// Row groups of a compacted file. RowGroupSizeBytes starts from the
+	// worker's row_group_size_mb; the table's write.parquet.* properties win
+	// over it. Zero means Iceberg's default.
 	RowGroupSizeBytes int64
 	RowGroupRowLimit  int64
 }
@@ -159,6 +160,7 @@ func ParseConfig(values map[string]*plugin_pb.ConfigValue) Config {
 		SortMaxInputBytes:           readSizeMBConfig(values, "sort_max_input_mb", 0),
 		SortBufferRows:              readInt64Config(values, "sort_buffer_rows", defaultSortBufferRows),
 		SortSpillDir:                strings.TrimSpace(readStringConfig(values, "sort_spill_dir", "")),
+		RowGroupSizeBytes:           readSizeMBConfig(values, "row_group_size_mb", 0),
 	}
 
 	// Clamp the fields that are always defaulted by worker config parsing.
