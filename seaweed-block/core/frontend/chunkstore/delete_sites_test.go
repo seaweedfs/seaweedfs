@@ -19,6 +19,7 @@ import (
 // master's volume record, never from a name given plus an id read from
 // that same directory. A new site fails until it is classified here.
 var deleteSites = map[string]string{
+	"core/frontend/chunkstore/startup_head_probe.go BCatalog.cleanStartupProbes -> DeleteEntry":   "only exact reserved 32-hex probe directories observed before the full active-probe grace; nonrecursive HEAD and empty directory deletes, no volume directory (TestConditionalHeadNextStartCleansCrashLeftovers)",
 	"core/frontend/chunkstore/startup_head_probe.go BCatalog.checkConditionalHead -> DeleteEntry": "only the disposable HEAD and empty random probe directory after successful exclusive create; no volume directory is used (TestCatalogStartupRequiresWrongGenerationHeadRefusal)",
 	"cmd/sw-block/chunk_verify.go chunkVerify -> VolumeDir":                                       "master-resolved full id and requested name; offline form accepts an explicit directory without discovering an identity",
 	"core/frontend/chunkstore/layout/verify.go verifier.chunks -> VolumeDir":                      "chunk reference's owner name and full id",

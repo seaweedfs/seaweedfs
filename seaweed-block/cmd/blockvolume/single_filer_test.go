@@ -42,6 +42,18 @@ func (f *groupFiler) LookupDirectoryEntry(ctx context.Context, r *filerpb.Lookup
 	e, err := f.store.LookupEntry(ctx, r.Directory, r.Name)
 	return &filerpb.LookupDirectoryEntryResponse{Entry: e}, groupFilerError(err)
 }
+func (f *groupFiler) ListEntries(r *filerpb.ListEntriesRequest, stream grpc.ServerStreamingServer[filerpb.ListEntriesResponse]) error {
+	entries, err := f.store.ListEntries(stream.Context(), r.Directory, r.Prefix, r.StartFromFileName, r.Limit)
+	if err != nil {
+		return groupFilerError(err)
+	}
+	for _, e := range entries {
+		if err := stream.Send(&filerpb.ListEntriesResponse{Entry: e}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
 func (f *groupFiler) DeleteEntry(ctx context.Context, r *filerpb.DeleteEntryRequest) (*filerpb.DeleteEntryResponse, error) {
 	if r.IsRecursive {
 		return nil, status.Error(codes.InvalidArgument, "recursive delete not supported by this fixture")

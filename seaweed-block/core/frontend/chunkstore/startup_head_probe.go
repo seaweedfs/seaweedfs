@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"path"
+	"strings"
 	"time"
 
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/filerpb"
@@ -14,7 +15,8 @@ import (
 )
 
 // ErrConditionalHead refuses admission when the filer cannot demonstrate the
-// conditional HEAD update contract. The probe touches only its fresh directory.
+// conditional HEAD update contract. Only reserved disposable probe directories
+// are touched; volume directories are excluded.
 var ErrConditionalHead = errors.New("chunkstore: conditional HEAD startup probe failed")
 
 // probeFiler retains the exact synchronous update verdict before LayoutStore
@@ -31,14 +33,90 @@ func (f *probeFiler) UpdateEntry(ctx context.Context, dir string, e *filerpb.Ent
 	return err
 }
 
+const (
+	startupProbePrefix         = ".startup-head-probe-"
+	startupProbeTimeout        = 10 * time.Second
+	startupProbeCleanupTimeout = 5 * time.Second
+)
+
+// Only exact reserved directory names qualify. A volume directory always ends
+// in -<8 hex>, whereas this suffix is 32 uninterrupted hex digits.
+func isStartupProbe(e *filerpb.Entry) bool {
+	if e == nil || !e.IsDirectory || !strings.HasPrefix(e.Name, startupProbePrefix) {
+		return false
+	}
+	_, err := layout.ParseVolumeID(strings.TrimPrefix(e.Name, startupProbePrefix))
+	return err == nil
+}
+
+// Capture names before waiting: another startup may still own an observed
+// probe. Wait its entire exchange and cleanup budget, measured locally, before
+// sweeping only those names. Newly created probes are never swept by this pass.
+// Each RPC is bounded; a growing set of leftovers is not one fixed-time batch.
+func (c *BCatalog) cleanStartupProbes(ctx context.Context) error {
+	var names []string
+	after := ""
+	for {
+		call, cancel := context.WithTimeout(ctx, startupProbeCleanupTimeout)
+		entries, err := c.f.ListEntries(call, c.base, startupProbePrefix, after, 100)
+		cancel()
+		if err != nil {
+			return fmt.Errorf("list leftover probes: %w", err)
+		}
+		for _, e := range entries {
+			if isStartupProbe(e) {
+				names = append(names, e.Name)
+			}
+		}
+		if len(entries) < 100 {
+			break
+		}
+		next := entries[len(entries)-1].Name
+		if next <= after {
+			return fmt.Errorf("list leftover probes did not advance at %q", after)
+		}
+		after = next
+	}
+	if len(names) == 0 {
+		return nil
+	}
+	timer := time.NewTimer(startupProbeTimeout + startupProbeCleanupTimeout)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+	}
+	for _, name := range names {
+		root := path.Join(c.base, name)
+		call, cancel := context.WithTimeout(ctx, startupProbeCleanupTimeout)
+		err := c.f.DeleteEntry(call, root, layout.HeadName, nil)
+		cancel()
+		if err != nil {
+			log.Printf("chunkstore: WARNING conditional HEAD probe cleanup failed: leftover=%q error=%v", root, err)
+			continue
+		}
+		call, cancel = context.WithTimeout(ctx, startupProbeCleanupTimeout)
+		err = c.f.DeleteEntry(call, c.base, name, nil)
+		cancel()
+		if err != nil {
+			log.Printf("chunkstore: WARNING conditional HEAD probe cleanup failed: leftover=%q error=%v", root, err)
+		}
+	}
+	return nil
+}
+
 func (c *BCatalog) checkConditionalHead(ctx context.Context) error {
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	if err := c.cleanStartupProbes(ctx); err != nil {
+		log.Printf("chunkstore: WARNING conditional HEAD probe leftover sweep failed: base=%q error=%v", c.base, err)
+	}
+	ctx, cancel := context.WithTimeout(ctx, startupProbeTimeout)
 	defer cancel()
 	id, err := layout.NewVolumeID()
 	if err != nil {
 		return fmt.Errorf("%w: probe identity: %v", ErrConditionalHead, err)
 	}
-	root := path.Join(c.base, ".startup-head-probe-"+id.String())
+	root := path.Join(c.base, startupProbePrefix+id.String())
 	wire := &probeFiler{Filer: c.f}
 	st, err := NewLayoutStore(wire, c.b, root, id)
 	if err != nil {
@@ -51,7 +129,7 @@ func (c *BCatalog) checkConditionalHead(ctx context.Context) error {
 	// Only a successful exclusive create establishes cleanup ownership. Cleanup
 	// has its own bounded context, even when the exchange's context expires.
 	defer func() {
-		cleanup, done := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		cleanup, done := context.WithTimeout(context.WithoutCancel(ctx), startupProbeCleanupTimeout)
 		defer done()
 		if err := c.f.DeleteEntry(cleanup, root, layout.HeadName, nil); err != nil {
 			log.Printf("chunkstore: WARNING conditional HEAD probe cleanup failed: leftover=%q error=%v", root, err)

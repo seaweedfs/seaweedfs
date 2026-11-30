@@ -9,6 +9,7 @@ import (
 	"path"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/filerpb"
@@ -68,6 +69,18 @@ func (f *conditionalProbeServer) LookupDirectoryEntry(ctx context.Context, r *fi
 		return nil, status.Error(codes.NotFound, err.Error())
 	}
 	return &filerpb.LookupDirectoryEntryResponse{Entry: e}, nil
+}
+func (f *conditionalProbeServer) ListEntries(r *filerpb.ListEntriesRequest, stream grpc.ServerStreamingServer[filerpb.ListEntriesResponse]) error {
+	entries, err := f.store.ListEntries(stream.Context(), r.Directory, r.Prefix, r.StartFromFileName, r.Limit)
+	if err != nil {
+		return err
+	}
+	for _, e := range entries {
+		if err := stream.Send(&filerpb.ListEntriesResponse{Entry: e}); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 func (f *conditionalProbeServer) DeleteEntry(ctx context.Context, r *filerpb.DeleteEntryRequest) (*filerpb.DeleteEntryResponse, error) {
 	if (f.mode == "cleanup-head-error" && r.Name == "HEAD") || (f.mode == "cleanup-dir-error" && strings.HasPrefix(r.Name, ".startup-head-probe-")) {
@@ -154,4 +167,107 @@ func TestCatalogStartupRequiresWrongGenerationHeadRefusal(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A probe abandoned between create and cleanup (or between its two deletes)
+// is removed at the next start. A real volume with a near-matching name stays.
+func TestConditionalHeadNextStartCleansCrashLeftovers(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := context.Background()
+		f, b := newFakeFiler(), newFakeBlobs()
+		c, err := NewBCatalog(f, b, "/blocks")
+		if err != nil {
+			t.Fatal(err)
+		}
+		id, err := layout.ParseVolumeID(strings.Repeat("1", 32))
+		if err != nil {
+			t.Fatal(err)
+		}
+		abandoned := ".startup-head-probe-" + id.String()
+		empty := ".startup-head-probe-" + strings.Repeat("2", 32)
+		for _, name := range []string{abandoned, empty} {
+			if err := f.CreateEntry(ctx, "/blocks", &filerpb.Entry{Name: name, IsDirectory: true}, true); err != nil {
+				t.Fatal(err)
+			}
+		}
+		st, err := NewLayoutStore(f, b, path.Join("/blocks", abandoned), id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := st.UpdateHead(ctx, 0, layout.Unclaimed(id, nil), layout.CauseCreate); err != nil {
+			t.Fatal(err)
+		}
+		// Even a dot-prefixed valid volume name gets the extra '-<8 hex>'
+		// suffix, which cannot be the probe's uninterrupted 32-hex suffix.
+		real := VolumeRef{Name: ".startup-head-probe-" + id.String()[:24], ID: id}
+		if real.Dir() == abandoned {
+			t.Fatal("probe namespace overlaps a volume directory")
+		}
+		if _, err := c.CreateVolume(ctx, real, layout.Geometry{SizeBytes: 4096, BlockSize: 4096, ChunkBytes: 4096}); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.CreateEntry(ctx, "/blocks", &filerpb.Entry{Name: real.Dir(), IsDirectory: true}, true); err != nil {
+			t.Fatal(err)
+		}
+		before, found, err := c.ReadHead(ctx, real)
+		if err != nil || !found {
+			t.Fatalf("real volume before: found=%v err=%v", found, err)
+		}
+		if err := c.checkConditionalHead(ctx); err != nil {
+			t.Fatal(err)
+		}
+		for _, name := range []string{abandoned, empty} {
+			if _, err := f.LookupEntry(ctx, "/blocks", name); !errors.Is(err, ErrNotFound) {
+				t.Fatalf("crash probe directory remains %s: %v", name, err)
+			}
+			if _, err := f.LookupEntry(ctx, path.Join("/blocks", name), layout.HeadName); !errors.Is(err, ErrNotFound) {
+				t.Fatalf("crash probe HEAD remains %s: %v", name, err)
+			}
+		}
+		after, found, err := c.ReadHead(ctx, real)
+		if err != nil || !found || after.Gen != before.Gen || after.VolumeID != before.VolumeID {
+			t.Fatalf("real volume changed: %+v %v", after, err)
+		}
+		if _, err := c.ReadVolume(ctx, real); err != nil {
+			t.Fatalf("real VOLUME changed: %v", err)
+		}
+	})
+}
+
+func TestConditionalHeadSweepWaitsAndLeavesNewProbes(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := context.Background()
+		f := newFakeFiler()
+		c, err := NewBCatalog(f, newFakeBlobs(), "/blocks")
+		if err != nil {
+			t.Fatal(err)
+		}
+		old := startupProbePrefix + strings.Repeat("3", 32)
+		fresh := startupProbePrefix + strings.Repeat("4", 32)
+		put := func(name string) {
+			t.Helper()
+			if err := f.CreateEntry(ctx, "/blocks", &filerpb.Entry{Name: name, IsDirectory: true}, true); err != nil {
+				t.Fatal(err)
+			}
+		}
+		put(old)
+		done := make(chan error, 1)
+		go func() { done <- c.cleanStartupProbes(ctx) }()
+		synctest.Wait()
+		time.Sleep(startupProbeTimeout + startupProbeCleanupTimeout - time.Nanosecond)
+		if _, err := f.LookupEntry(ctx, "/blocks", old); err != nil {
+			t.Fatalf("observed probe removed before grace: %v", err)
+		}
+		put(fresh)
+		time.Sleep(time.Nanosecond)
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.LookupEntry(ctx, "/blocks", old); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("old probe remains: %v", err)
+		}
+		if _, err := f.LookupEntry(ctx, "/blocks", fresh); err != nil {
+			t.Fatalf("new probe removed: %v", err)
+		}
+	})
 }
