@@ -172,7 +172,7 @@ type LiveLock struct {
 	isLocked            int32 // 0 = unlocked, 1 = locked; use atomic operations
 	self                string
 	lc                  *LockClient
-	owner               string
+	owner               atomic.Pointer[string] // read by other goroutines through LockOwner
 	lockTTL             time.Duration
 	consecutiveFailures int // Track connection failures to trigger fallback
 }
@@ -497,7 +497,7 @@ func (lock *LiveLock) doLock(lockDuration, attemptTimeout time.Duration) (errorM
 		lock.key, lock.hostFiler, lock.self)
 
 	previousHostFiler := lock.hostFiler
-	previousOwner := lock.owner
+	previousOwner := lock.LockOwner()
 
 	err = pb.WithGrpcFilerClient(false, 0, lock.hostFiler, lock.grpcDialOption, lock.lc.TokenSource, func(client filer_pb.SeaweedFilerClient) error {
 		// Bound each attempt: a ring member that is reachable from the masters
@@ -549,12 +549,12 @@ func (lock *LiveLock) doLock(lockDuration, attemptTimeout time.Duration) (errorM
 			if resp.LockOwner != "" && resp.LockOwner != previousOwner {
 				// Only log if the owner actually changed
 				glog.V(2).Infof("LOCK: Owner changed from %s to %s for key=%s", previousOwner, resp.LockOwner, lock.key)
-				lock.owner = resp.LockOwner
+				lock.owner.Store(&resp.LockOwner)
 			} else if resp.LockOwner != "" {
-				lock.owner = resp.LockOwner
+				lock.owner.Store(&resp.LockOwner)
 			} else if previousOwner != "" {
 				glog.V(2).Infof("LOCK: Owner cleared for key=%s", lock.key)
-				lock.owner = ""
+				lock.owner.Store(nil)
 			}
 		}
 		return err
@@ -575,7 +575,10 @@ func (lock *LiveLock) doLock(lockDuration, attemptTimeout time.Duration) (errorM
 }
 
 func (lock *LiveLock) LockOwner() string {
-	return lock.owner
+	if owner := lock.owner.Load(); owner != nil {
+		return *owner
+	}
+	return ""
 }
 
 // Generation returns the fencing token for this lock.
