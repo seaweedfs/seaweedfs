@@ -1854,7 +1854,7 @@ func (iam *IdentityAccessManagement) refineDenial(r *http.Request, identity *Ide
 	if errCode != s3err.ErrAccessDenied || identity == nil || iam.bucketMissing == nil {
 		return errCode
 	}
-	if !isSignedAuthType(at) || iam.isAnonymousIdentity(identity) {
+	if !isSignedAuthType(r, at) || iam.isAnonymousIdentity(identity) {
 		return errCode
 	}
 	bucket, object := s3_constants.GetBucketAndObject(r)
@@ -1870,15 +1870,18 @@ func (iam *IdentityAccessManagement) refineDenial(r *http.Request, identity *Ide
 	return errCode
 }
 
-// isSignedAuthType reports whether requests of this type carry a signature or
-// a token that authentication verified. Streaming-unsigned names only the body
-// encoding (botocore sends it for a plain PUT, signed or not); an unsigned one
-// resolves to the anonymous identity, which isAnonymousIdentity refuses.
-func isSignedAuthType(at authType) bool {
+// isSignedAuthType reports whether the request carried a signature or a token
+// that authentication verified. Streaming-unsigned names only the body
+// encoding, so it counts only with the SigV4 or JWT credential
+// authenticateRequestInternal dispatches it on; without one the identity came
+// from a client certificate or is the anonymous one.
+func isSignedAuthType(r *http.Request, at authType) bool {
 	switch at {
-	case authTypeSigned, authTypePresigned, authTypeStreamingSigned, authTypeStreamingUnsigned,
+	case authTypeSigned, authTypePresigned, authTypeStreamingSigned,
 		authTypeSignedV2, authTypePresignedV2, authTypeJWT:
 		return true
+	case authTypeStreamingUnsigned:
+		return isRequestSignatureV4(r) || isRequestPresignedSignatureV4(r) || isRequestJWT(r)
 	}
 	return false
 }

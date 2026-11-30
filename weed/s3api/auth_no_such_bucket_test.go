@@ -1,6 +1,8 @@
 package s3api
 
 import (
+	"crypto/tls"
+	"crypto/x509"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -45,6 +47,8 @@ func newRefineFixture(t *testing.T) *refineFixture {
 				Credentials: []*iam_pb.Credential{{AccessKey: "RDADMINKEY0000000001", SecretKey: "rd-admin-secret"}}},
 			{Name: "tenant", Actions: []string{"Read:" + rdOwnBucket, "List:" + rdOwnBucket},
 				Credentials: []*iam_pb.Credential{{AccessKey: rdAccessKey, SecretKey: rdSecretKey}}},
+			{Name: "cert-tenant", Actions: []string{"Read:" + rdOwnBucket},
+				Certificates: []*iam_pb.CertificateMatch{{SubjectCn: "rd-cert-tenant"}}},
 			{Name: s3_constants.AccountAnonymousId}, // a configured anonymous identity with no actions
 		},
 	}))
@@ -151,6 +155,27 @@ func TestRefineDenialAnonymousLearnsNothing(t *testing.T) {
 	assert.Empty(t, f.lookups, "anonymous traffic never drives a bucket lookup")
 }
 
+// A client certificate is not a signature: its denials stay 403 whether or not
+// the body is streamed unsigned.
+func TestRefineDenialClientCertificateKeeps403(t *testing.T) {
+	f := newRefineFixture(t)
+	for _, streaming := range []bool{false, true} {
+		r := rdRequest(t, http.MethodPut, rdMissing, "k.parquet", false)
+		cert := clientCertificate("rd-cert-tenant", "")
+		r.TLS = &tls.ConnectionState{PeerCertificates: []*x509.Certificate{cert}, VerifiedChains: [][]*x509.Certificate{{cert}}}
+		if streaming {
+			r.Header.Set("x-amz-content-sha256", "STREAMING-UNSIGNED-PAYLOAD-TRAILER")
+		}
+		identity, errCode := f.iam.AuthenticateRequest(r)
+		require.Equal(t, s3err.ErrNone, errCode)
+		require.Equal(t, "cert-tenant", identity.Name)
+		code, ran := f.serve(t, r, s3_constants.ACTION_WRITE)
+		assert.False(t, ran)
+		assert.Equal(t, http.StatusForbidden, code, "streaming=%v", streaming)
+	}
+	assert.Empty(t, f.lookups)
+}
+
 // The unit rules, including the cases no wrapper test reaches.
 func TestRefineDenialRules(t *testing.T) {
 	f := newRefineFixture(t)
@@ -171,6 +196,7 @@ func TestRefineDenialRules(t *testing.T) {
 		{"too short", "ab", tenant, authTypeSigned, s3err.ErrAccessDenied, s3err.ErrInvalidBucketName},
 		{"presigned, missing", rdMissing, tenant, authTypePresigned, s3err.ErrAccessDenied, s3err.ErrNoSuchBucket},
 		{"JWT, missing", rdMissing, tenant, authTypeJWT, s3err.ErrAccessDenied, s3err.ErrNoSuchBucket},
+		{"streaming-unsigned without a credential", rdMissing, tenant, authTypeStreamingUnsigned, s3err.ErrAccessDenied, s3err.ErrAccessDenied},
 		// authentication failures and allowed requests are never refined, whatever the name
 		{"authN failed (no identity), malformed name", "Bad_Bucket", nil, authTypeUnknown, s3err.ErrAccessDenied, s3err.ErrAccessDenied},
 		{"allowed", rdMissing, tenant, authTypeSigned, s3err.ErrNone, s3err.ErrNone},
