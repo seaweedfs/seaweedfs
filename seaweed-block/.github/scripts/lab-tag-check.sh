@@ -16,6 +16,13 @@ tag=swblock_lab_bigvol
 allowed='.github/scripts/lab-tag-check-test.sh
 .github/scripts/lab-tag-check.sh
 .github/workflows/test.yml
+cmd/blockvolume/heapprofile_lab.go
+cmd/blockvolume/heapprofile_lab_other.go
+cmd/blockvolume/heapprofile_lab_test.go
+cmd/blockvolume/heapprofile_lab_unix.go
+cmd/blockvolume/heapprofile_lab_unix_test.go
+cmd/blockvolume/heapprofile_release.go
+cmd/blockvolume/heapprofile_release_test.go
 core/frontend/durable/headroom.go
 core/frontend/durable/headroom_lab_test.go
 core/geometry/volume_size.go
@@ -24,6 +31,7 @@ core/geometry/volume_size_lab_test.go
 core/geometry/volume_size_release.go
 core/geometry/volume_size_release_test.go
 docs/design/invariants.md
+docs/lab-heap-profiles.md
 internal/buildinfo/buildinfo.go
 scripts/refuse-lab-binary.sh'
 fail() { echo "lab-tag: $*" >&2; exit 1; }
