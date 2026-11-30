@@ -607,3 +607,64 @@ func TestUpgradePassRewindWritesNoCursorPastTheWrittenPages(t *testing.T) {
 		t.Fatalf("cursor %d published past chunks compared but not written (20..29)", c.Next)
 	}
 }
+
+// parkedPages parks the first write-through until released.
+type parkedPages struct {
+	inner          upgradePassPages
+	parked, resume chan struct{}
+	once           sync.Once
+}
+
+func (w *parkedPages) WriteThrough(end uint64) error {
+	first := false
+	w.once.Do(func() { first = true })
+	if first {
+		close(w.parked)
+		<-w.resume
+	}
+	return w.inner.WriteThrough(end)
+}
+
+// A rewind waits for a page write in flight, then its lower cursor wins: no
+// page write can be in flight while a rewind is unpublished.
+func TestUpgradePassRewindWaitsForAPageWriteInFlight(t *testing.T) {
+	dir := t.TempDir()
+	v := newPassVolume()
+	w := &parkedPages{inner: v, parked: make(chan struct{}), resume: make(chan struct{})}
+	p, err := newUpgradePass(dir, 7, 100, w, v.compare)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.persistEvery = 80
+	var release sync.Once
+	runDone := make(chan error, 1)
+	go func() { runDone <- p.Run(context.Background()) }()
+	t.Cleanup(func() {
+		release.Do(func() { close(w.resume) })
+		<-runDone
+	})
+	select {
+	case <-w.parked:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the page write never started")
+	}
+	rewound := make(chan error, 1)
+	go func() { rewound <- p.Rewind(20) }()
+	select {
+	case err := <-rewound:
+		t.Fatalf("Rewind returned (%v) while a page write was in flight", err)
+	case <-time.After(300 * time.Millisecond):
+	}
+	release.Do(func() { close(w.resume) })
+	select {
+	case err := <-rewound:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("Rewind never returned")
+	}
+	if c, _ := readUpgradePassCursor(dir, 7); c.Next > 20 {
+		t.Fatalf("persisted cursor %d after the rewind to 20", c.Next)
+	}
+}
