@@ -499,7 +499,7 @@ name `--volume v1`.
 On a completed retry, an optional `already_deleted_roots` array names roots
 already removed by the earlier completion; `state` remains `deleted`. A missing
 root of a volume not already deleted is still an error.
-A 1 TiB delete may take several minutes or invocations. `--timeout` (default
+A delete of a large volume may take several minutes or invocations. `--timeout` (default
 120 seconds) bounds one sweep and the no-progress window, rather than the
 whole growing delete. Confirmed object removals extend that window. Progress
 on stderr reports `deleted N of M objects` for this invocation; stdout remains
