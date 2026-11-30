@@ -93,6 +93,11 @@ type IdentityAccessManagement struct {
 	// NewS3ApiServer; nil in tests.
 	objectEntryForPolicy func(r *http.Request, bucket, object string) (map[string][]byte, bool)
 
+	// bucketMissing reports whether a bucket is known NOT to exist; a failed
+	// lookup is not "missing". Used only by refineDenialForBucketName. Set by
+	// NewS3ApiServer; nil in tests, which keeps every denial 403.
+	bucketMissing func(bucket string) bool
+
 	// Cached policy engine for IAM policy fallback evaluation.
 	// Keyed by policy name, kept in sync by PutPolicy/DeletePolicy.
 	iamPolicyEngine *policy_engine.PolicyEngine
@@ -1781,7 +1786,7 @@ func (iam *IdentityAccessManagement) Auth(f http.HandlerFunc, action Action) htt
 		// requester; a failed authN resolves no identity at all.
 		since := iam.inFlightGeneration()
 		identity, errCode, _ := iam.authRequestWithAuthType(r, action)
-		errCode = refineDenialForBucketName(r, identity, errCode)
+		errCode = iam.refineDenialForBucketName(r, identity, errCode)
 		if errCode != s3err.ErrNone {
 			glog.V(3).Infof("auth error: %v", errCode)
 		}
@@ -1820,7 +1825,7 @@ func (iam *IdentityAccessManagement) AuthPostPolicy(f http.HandlerFunc, action A
 			}
 		}
 
-		errCode = refineDenialForBucketName(r, identity, errCode)
+		errCode = iam.refineDenialForBucketName(r, identity, errCode)
 		if errCode != s3err.ErrNone {
 			glog.V(3).Infof("auth error: %v", errCode)
 		}
@@ -1829,23 +1834,47 @@ func (iam *IdentityAccessManagement) AuthPostPolicy(f http.HandlerFunc, action A
 	}
 }
 
-// refineDenialForBucketName answers 400 InvalidBucketName, as AWS S3 does,
-// when an authenticated caller is denied on a bucket whose name breaks the S3
-// naming rules. The rules are public and the answer depends on the name alone,
-// so it tells the caller nothing about which buckets exist. Authentication
-// failures (no identity resolved) and every other answer are left unchanged.
-func refineDenialForBucketName(r *http.Request, identity *Identity, errCode s3err.ErrorCode) s3err.ErrorCode {
+// refineDenialForBucketName refines a denial to the answer AWS S3 gives for
+// the bucket the request names, when the caller resolved to an identity:
+//   - 400 InvalidBucketName when the name breaks the S3 naming rules. The
+//     rules are public, so this tells the caller nothing about which buckets
+//     exist, and it applies to the anonymous identity too;
+//   - 404 NoSuchBucket when the bucket does not exist. The anonymous identity
+//     keeps 403, as anonymous object reads mask a missing bucket; a
+//     bucket-level PUT (CreateBucket, or configuring a bucket) keeps 403, as
+//     AWS answers a refused create; a lookup that fails, or no lookup wired,
+//     keeps 403: unknown is never "missing".
+//
+// Authentication failures (no identity resolved) and every other answer are
+// left unchanged.
+func (iam *IdentityAccessManagement) refineDenialForBucketName(r *http.Request, identity *Identity, errCode s3err.ErrorCode) s3err.ErrorCode {
 	if errCode != s3err.ErrAccessDenied || identity == nil {
 		return errCode
 	}
-	bucket, _ := s3_constants.GetBucketAndObject(r)
+	bucket, object := s3_constants.GetBucketAndObject(r)
 	if bucket == "" {
 		return errCode
 	}
 	if !isASCIIBucketName(bucket) || s3bucket.VerifyS3BucketName(bucket) != nil {
 		return s3err.ErrInvalidBucketName
 	}
+	if iam.bucketMissing == nil || isAnonymousIdentity(identity) {
+		return errCode
+	}
+	if r.Method == http.MethodPut && (object == "" || object == "/") {
+		return errCode
+	}
+	if iam.bucketMissing(bucket) {
+		return s3err.ErrNoSuchBucket
+	}
 	return errCode
+}
+
+// The configured anonymous identity always carries the anonymous name and
+// account, so no read of iam.identityAnonymous (and of iam.m) is needed.
+func isAnonymousIdentity(identity *Identity) bool {
+	return identity.Name == "" || identity.Name == s3_constants.AccountAnonymousId ||
+		(identity.Account != nil && identity.Account.Id == s3_constants.AccountAnonymousId)
 }
 
 // isASCIIBucketName reports whether name uses only the characters S3 allows

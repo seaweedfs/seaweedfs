@@ -187,7 +187,7 @@ func (s3a *S3ApiServer) authorizeAnonymousBucketList(r *http.Request, bucket str
 func (s3a *S3ApiServer) writeAnonymousAwareNotFound(w http.ResponseWriter, r *http.Request, bucket string, code s3err.ErrorCode) {
 	if isAnonymousObjectRead(r) && s3a.authorizeAnonymousBucketList(r, bucket) != s3err.ErrNone {
 		identity, _ := s3_constants.GetIdentityFromContext(r).(*Identity)
-		s3err.WriteErrorResponse(w, r, refineDenialForBucketName(r, identity, s3err.ErrAccessDenied))
+		s3err.WriteErrorResponse(w, r, s3a.iam.refineDenialForBucketName(r, identity, s3err.ErrAccessDenied))
 		return
 	}
 	s3err.WriteErrorResponse(w, r, code)

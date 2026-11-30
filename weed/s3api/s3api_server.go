@@ -443,6 +443,13 @@ func NewS3ApiServerWithStore(router *mux.Router, option *S3ApiServerOption, expl
 		}
 		return entry.Extended, true
 	}
+	// Through the bucket config cache (positive and negative entries), which
+	// the IAM path above has often just filled: a denied request costs no
+	// extra filer lookup when the answer is cached.
+	iam.bucketMissing = func(bucket string) bool {
+		_, errCode := s3ApiServer.getBucketConfig(bucket)
+		return errCode == s3err.ErrNoSuchBucket
+	}
 
 	// Initialize advanced IAM system if config is provided or explicitly enabled
 	if option.IamConfig != "" || option.EnableIam {
@@ -722,7 +729,7 @@ func (s3a *S3ApiServer) recheckPolicyWithObjectEntry(r *http.Request, bucket, ob
 		// Refined like writeAnonymousAwareNotFound's masked miss, so a denied
 		// existing key and a missing key answer alike on a malformed name.
 		identity, _ := GetIdentityFromContext(r).(*Identity)
-		return refineDenialForBucketName(r, identity, s3a.authorizeAnonymousObjectRead(r, bucket, object, objectEntry))
+		return s3a.iam.refineDenialForBucketName(r, identity, s3a.authorizeAnonymousObjectRead(r, bucket, object, objectEntry))
 	}
 	if s3a.isVersionFileKey(object, objectEntry) {
 		return s3err.ErrAccessDenied
