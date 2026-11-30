@@ -54,7 +54,7 @@ var headReaders = map[string]string{
 	"core/frontend/chunkstore/layout_remote.go CommitPendingSnapshot -> ReadHead":                "refuses ErrHeadAbsent, commits nothing (probe LayoutRemote)",
 	"core/frontend/durable/provider_layout_snapshot.go SnapshotVolume -> ReadHead":               "the layout remote's HEAD read: refuses ErrHeadAbsent, names nothing (probe LayoutRemote)",
 	"core/frontend/chunkstore/layout_remote.go prepareCommitLocked -> ReadHead":                  "refuses ErrHeadAbsent, writes nothing (probe LayoutRemote: CASHead, CheckCommit)",
-	"core/frontend/chunkstore/layout_remote.go CASHead -> ReadHead":                              "refuses ErrHeadAbsent, writes nothing (probe LayoutRemote)",
+	"core/frontend/chunkstore/layout_remote.go casHead -> ReadHead":                              "refuses ErrHeadAbsent, writes nothing (probe LayoutRemote; CASHead and CASHeadDelta)",
 	"core/frontend/chunkstore/layout_remote.go ReadHead -> ReadHead":                             "refuses ErrHeadAbsent (probe LayoutRemote)",
 	"core/frontend/chunkstore/layout_remote.go rollBackLocked -> ReadHead":                       "refuses ErrHeadAbsent before any Begin or upload (probe LayoutRemote)",
 	"core/frontend/chunkstore/layout/create.go createVolume -> ReadHead":                         "reads HEAD only after its exclusive create found one; absent then refuses ErrIdentity, writes nothing more (probe LayoutCreate)",

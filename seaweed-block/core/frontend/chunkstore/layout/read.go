@@ -118,6 +118,15 @@ func (r *Reader) ReadRef(ctx context.Context, ref Ref) ([]byte, error) {
 	return r.get(ctx, dir, ref.Chunk.Path(), ref.Chunk.Hash)
 }
 
+// Root returns a copy of the image's root (its segment names).
+func (img *Image) Root() Root {
+	out := Root{Segments: make(map[uint64]SegName, len(img.root.Segments))}
+	for sh, n := range img.root.Segments {
+		out.Segments[sh] = n
+	}
+	return out
+}
+
 // Shards returns the shards the image's root names, in order.
 func (img *Image) Shards() []uint64 {
 	out := make([]uint64, 0, len(img.root.Segments))

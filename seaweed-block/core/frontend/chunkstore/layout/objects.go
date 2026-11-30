@@ -123,6 +123,31 @@ func PrepareRoot(ctx context.Context, os ObjectStore, root Root, segs map[SegNam
 	return rn, EnsureObject(ctx, os, rn.Path(), rb, session)
 }
 
+// PrepareRootDelta writes a commit by change's objects in session: each of
+// segs (the changed shards' new segments, each named by root), then root.
+// The segments root names and segs does not are the previous root's; they
+// are not written or read here.
+func PrepareRootDelta(ctx context.Context, os ObjectStore, root Root, segs map[SegName][]byte, session string) (RootName, error) {
+	names := make([]SegName, 0, len(segs))
+	for n := range segs {
+		if root.Segments[n.Shard] != n {
+			return RootName{}, fmt.Errorf("layout: segment %s is not the one the root names for shard %d", n.Path(), n.Shard)
+		}
+		names = append(names, n)
+	}
+	sort.Slice(names, func(a, b int) bool { return names[a].Shard < names[b].Shard })
+	for _, n := range names {
+		if err := EnsureObject(ctx, os, n.Path(), segs[n], session); err != nil {
+			return RootName{}, err
+		}
+	}
+	rn, rb, err := NameRoot(root)
+	if err != nil {
+		return RootName{}, err
+	}
+	return rn, EnsureObject(ctx, os, rn.Path(), rb, session)
+}
+
 // ownedBySession reports whether rel exists, carries session as its writer
 // and is unmarked: an object a commit of that session may name.
 // ownedOrAdopted is ownedBySession that first adopts rel when it is an

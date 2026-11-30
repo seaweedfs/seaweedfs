@@ -1183,3 +1183,7 @@ func captureWhenReconciled(ctx context.Context, p *durable.DurableProvider, vol 
 		time.Sleep(10 * time.Millisecond)
 	}
 }
+
+func (g *gatedRemote) CheckCommitDelta(ctx context.Context, expected storage.ChunkHeadVersion, next storage.ChunkHead, changes map[uint64]*storage.ChunkRef) error {
+	return g.ChunkRemote.(storage.ChunkCommitChecker).CheckCommitDelta(ctx, expected, next, changes)
+}
