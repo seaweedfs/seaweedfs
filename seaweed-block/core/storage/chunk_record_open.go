@@ -74,7 +74,7 @@ func (l *chunkLayerImpl) upgradeChunkRecordV11(dir string, epoch uint64) error {
 			return errors.New("storage: chunk record upgrade: unexpected coverage view")
 		}
 		kinds, hashes := l.engineRecordState()
-		return writeChunkRecordPages(dir, kinds, hashes, snap.position)
+		return writeChunkRecordPages(dir, kinds, hashes, snap.position, l.attachProgress.add)
 	}
 	// The coverage initialization runs with extent draining held (a
 	// provider holds it from before recovery; attach releases it once the
@@ -140,8 +140,9 @@ func (l *chunkLayerImpl) engineRecordState() ([]chunkkernel.Kind, [][32]byte) {
 }
 
 // writeChunkRecordPages writes every page of kinds and hashes, valid
-// through pos.
-func writeChunkRecordPages(dir string, kinds []chunkkernel.Kind, hashes [][32]byte, pos uint64) error {
+// through pos, reporting each page's entries (attach progress: volume-sized
+// work reports as it completes, a page at a time).
+func writeChunkRecordPages(dir string, kinds []chunkkernel.Kind, hashes [][32]byte, pos uint64, progress func(uint64)) error {
 	chunks := uint64(len(kinds))
 	for seg := uint64(0); seg < chunkRecordSegments(chunks); seg++ {
 		p := &chunkRecordPage{Segment: seg, ValidThrough: pos, Entries: make([]chunkRecordEntry, chunkRecordSegmentLen(chunks, seg))}
@@ -159,6 +160,7 @@ func writeChunkRecordPages(dir string, kinds []chunkkernel.Kind, hashes [][32]by
 		if err := writeChunkRecordPage(dir, p); err != nil {
 			return err
 		}
+		progress(uint64(len(p.Entries)))
 	}
 	return nil
 }
@@ -212,6 +214,9 @@ func (l *chunkLayerImpl) loadChunkRecordV11(dir string, epoch uint64) (*chunkRec
 	// on a damaged page, with the coverage the store's bits give.
 	s.mu.RLock()
 	for c := uint64(0); c < l.numChunks; c++ {
+		if c%chunkRecordSegment == 0 && c > 0 {
+			l.attachProgress.add(chunkRecordSegment) // the chunks judged so far, a page at a time
+		}
 		seg := c / chunkRecordSegment
 		e := s.v3.mapEntries[c]
 		ev := chunkkernel.Event("")
@@ -230,6 +235,11 @@ func (l *chunkLayerImpl) loadChunkRecordV11(dir string, epoch uint64) (*chunkRec
 		}
 		kinds[c], hashes[c] = res.State.Kind, [32]byte{}
 		changedAtOpen[seg] = true
+	}
+	if rem := l.numChunks % chunkRecordSegment; rem != 0 {
+		l.attachProgress.add(rem)
+	} else if l.numChunks > 0 {
+		l.attachProgress.add(chunkRecordSegment)
 	}
 	// The engine's absence and local blocks, from the record and the bits.
 	l.stMu.Lock()

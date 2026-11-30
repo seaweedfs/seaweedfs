@@ -133,4 +133,51 @@ func TestV11ReopenJudgesAWriteAfterThePageAsChanged(t *testing.T) {
 
 func bytesEqual(a, b []byte) bool { return string(a) == string(b) }
 
-var _ = filepath.Join
+
+
+// Stop-time red at the 1 TiB shape (262,144 chunks): on the v1.1 format a
+// clean stop's chunk-layer work is the record's dirty pages, never the
+// volume. After a cut and a flush, one write dirties one page; Close then
+// writes that one page (and the header) and no .chunkpresence. On the v1.0
+// format the same stop rewrites .chunkpresence whole.
+func TestV11CleanStopWritesOnlyTheDirtyPages(t *testing.T) {
+	if testing.Short() {
+		t.Skip("262,144 chunks")
+	}
+	withV11Format(t)
+	const n, bs = 262144, 512
+	path := filepath.Join(t.TempDir(), "big")
+	s, err := createMappedWALStoreV3ForTest(path, n, bs, v3TestWAL, WModeStrict, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.DisableAutoFlushForRecoveryTest()
+	t.Cleanup(func() { _ = s.Close() })
+	s.HoldExtentDrainUntilChunkLayer()
+	if _, err := s.Recover(); err != nil {
+		t.Fatal(err)
+	}
+	cfg := ctConfig(1)
+	cfg.Bitmap, cfg.ChunkBlocks = nil, 1
+	l := mustAttach(t, s, newFakeChunkRemote(), cfg).(*chunkLayerImpl)
+	if _, err := l.Cut(ctTimeout(t)); err != nil {
+		t.Fatal(err)
+	}
+	if err := l.shadow.rec.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Write(123456, make([]byte, bs)); err != nil {
+		t.Fatal(err)
+	}
+	var pages []uint64
+	l.shadow.rec.testBeforePageWrite = func(seg uint64) { pages = append(pages, seg) }
+	if err := l.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if want := uint64(123456 / chunkRecordSegment); len(pages) != 1 || pages[0] != want {
+		t.Fatalf("a clean stop wrote pages %v, want only [%d] (the one changed)", pages, want)
+	}
+	if _, err := os.Stat(l.presencePath()); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("a v1.1 stop wrote .chunkpresence: %v", err)
+	}
+}

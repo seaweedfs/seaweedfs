@@ -53,8 +53,15 @@ func TestAttachReportsItsVolumeSizedLocalWork(t *testing.T) {
 		t.Cleanup(func() { _ = layer.Close() })
 		// The HEAD copy, the absent marking and the presence save (its key
 		// preparation, then each serialized line): every entry, as it completes.
-		if c.total != 4*n {
-			t.Fatalf("reported %d entries, want %d (the HEAD copy, the absent marking, the presence save's keys and lines)", c.total, 4*n)
+		// On the v1.1 format the presence save is gone; the record's pages
+		// (one entry per chunk of the volume) are written at the upgrade and
+		// judged at the open.
+		want := uint64(4 * n)
+		if chunkV11Format {
+			want = 2*n + 2*uint64(s.NumBlocks())
+		}
+		if c.total != want {
+			t.Fatalf("reported %d entries, want %d (the HEAD copy, the absent marking, then the presence save's keys and lines, or the record's pages written and judged)", c.total, want)
 		}
 		if c.calls > 4*n/256+10 {
 			t.Fatalf("%d reports for %d entries: not batched", c.calls, 4*n)
@@ -92,8 +99,15 @@ func TestAttachReportsItsVolumeSizedLocalWork(t *testing.T) {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { _ = layer.Close() })
-		if c.total != 2*n { // the HEAD copy and n "absent" presence lines (an unchanged presence is not saved again)
-			t.Fatalf("reported %d entries, want %d", c.total, 2*n)
+		// The HEAD copy and n "absent" presence lines (an unchanged presence
+		// is not saved again); on the v1.1 format, the HEAD copy and the
+		// record's pages judged at the open.
+		want := uint64(2 * n)
+		if chunkV11Format {
+			want = n + uint64(s.NumBlocks())
+		}
+		if c.total != want {
+			t.Fatalf("reported %d entries, want %d", c.total, want)
 		}
 		if c.calls > 2*n/256+10 {
 			t.Fatalf("%d reports: not batched", c.calls)
