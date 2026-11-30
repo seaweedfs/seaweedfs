@@ -406,7 +406,7 @@ type WebDavFile struct {
 	bufWriter        *buffered_writer.BufferedWriteCloser
 	ctx              context.Context
 	created          bool  // this open created or replaced the entry, so a failed upload removes it
-	createdTsNs      int64 // commit stamp of that entry; another writer's version is not removed
+	createdTsNs      int64 // commit stamp of that entry; a version another writer stored is kept
 }
 
 func NewWebDavFileSystem(option *WebDavOption) (webdav.FileSystem, error) {
@@ -846,7 +846,6 @@ func (f *WebDavFile) Write(buf []byte) (int, error) {
 	ctx := context.Background()
 	if f.entry == nil {
 		f.entry, _, _, getErr = filer_pb.GetEntry(context.Background(), f.fs, fullPath)
-		f.created = f.created && f.entry.GetCommitTsNs() == f.createdTsNs
 	}
 
 	if f.entry == nil {
@@ -864,8 +863,10 @@ func (f *WebDavFile) Write(buf []byte) (int, error) {
 
 			if flushErr != nil {
 				if f.created {
-					if err := f.fs.removeAll(ctx, f.name, false); err != nil {
-						glog.Errorf("bufWriter.Flush remove file error: %+v", f.name)
+					if stored, _, _, _ := filer_pb.GetEntry(ctx, f.fs, fullPath); stored != nil && stored.CommitTsNs == f.createdTsNs {
+						if err := f.fs.removeAll(ctx, f.name, false); err != nil {
+							glog.Errorf("bufWriter.Flush remove file error: %+v", f.name)
+						}
 					}
 				}
 				return fmt.Errorf("%s upload result: %v", f.name, flushErr)
