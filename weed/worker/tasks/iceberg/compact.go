@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"path"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -32,6 +33,9 @@ type compactionBin struct {
 	SpecID       int32
 	Entries      []iceberg.ManifestEntry
 	TotalSize    int64
+	// DropOnly: every row of every file is deleted; the files
+	// leave the table without being read and nothing is written for them.
+	DropOnly bool
 }
 
 // compactDataFiles reads manifests to find small Parquet data files, groups
@@ -113,7 +117,7 @@ func (h *Handler) compactDataFiles(
 	var positionDeletes map[string][]int64
 	var eqDeleteGroups []equalityDeleteGroup
 	var allDeleteEntries []iceberg.ManifestEntry
-	var dvPaths map[string]bool
+	var dvs *deletionVectorSet
 	if config.ApplyDeletes && len(deleteManifests) > 0 {
 		for _, mf := range deleteManifests {
 			manifestData, err := loadFileByIcebergPath(ctx, filerClient, bucketName, dataPath, mf.FilePath())
@@ -128,7 +132,7 @@ func (h *Handler) compactDataFiles(
 		}
 
 		var err error
-		dvPaths, err = deletionVectorPaths(allDeleteEntries, bucketName, dataPath)
+		dvs, err = indexDeletionVectors(allDeleteEntries, bucketName, dataPath)
 		if err != nil {
 			return "", nil, err
 		}
@@ -170,10 +174,7 @@ func (h *Handler) compactDataFiles(
 		}
 	}
 
-	candidateEntries, err := excludeDeletionVectorFiles(allEntries, dvPaths, bucketName, dataPath)
-	if err != nil {
-		return "", nil, err
-	}
+	candidateEntries := allEntries
 	if predicate != nil {
 		filtered := make([]iceberg.ManifestEntry, 0, len(candidateEntries))
 		for _, entry := range candidateEntries {
@@ -192,6 +193,35 @@ func (h *Handler) compactDataFiles(
 		candidateEntries = filtered
 	}
 
+	// Read the deletion vectors of the candidates; a file whose
+	// vector cannot be read stays out of every bin. The positions join the
+	// Parquet position deletes the merge already applies.
+	if dvs != nil && len(dvs.entries) > 0 {
+		var covered []string
+		for _, entry := range candidateEntries {
+			key, err := normalizeIcebergPath(entry.DataFile().FilePath(), bucketName, dataPath)
+			if err != nil {
+				return "", nil, fmt.Errorf("resolve data file %s: %w", entry.DataFile().FilePath(), err)
+			}
+			if dvs.covers(key) {
+				covered = append(covered, key)
+			}
+		}
+		dvs.read(ctx, filerClient, bucketName, dataPath, covered)
+		if positionDeletes == nil {
+			positionDeletes = map[string][]int64{}
+		}
+		for key, positions := range dvs.positions {
+			merged := append(append([]int64(nil), positionDeletes[key]...), positions...)
+			sort.Slice(merged, func(i, j int) bool { return merged[i] < merged[j] })
+			positionDeletes[key] = slices.Compact(merged) // a legacy position delete may name a row the vector does
+		}
+	}
+	heavyEntries, candidateEntries, err := splitDeleteHeavy(candidateEntries, dvs, config.DeleteRatioThresholdPercent, compactionTargetSizeForPlan(config, rewritePlan), bucketName, dataPath)
+	if err != nil {
+		return "", nil, err
+	}
+
 	minInputFiles, err := compactionMinInputFiles(config.MinInputFiles)
 	if err != nil {
 		return "", nil, err
@@ -199,9 +229,15 @@ func (h *Handler) compactDataFiles(
 
 	// Build compaction bins: group small data files by partition, each bin's
 	// files in the order of their bounds so the merged file keeps the
-	// ordering its inputs had.
+	// ordering its inputs had. Files with many deleted rows get bins of
+	// their own, whatever min_input_files says.
 	targetSize := compactionTargetSizeForPlan(config, rewritePlan)
 	bins := buildCompactionBins(candidateEntries, targetSize, minInputFiles, meta)
+	heavyBins, err := buildDeleteHeavyBins(heavyEntries, dvs, targetSize, bucketName, dataPath)
+	if err != nil {
+		return "", nil, err
+	}
+	bins = append(bins, heavyBins...)
 	initialBinCount := len(bins)
 	bins = filterCompactionBinsByPlan(bins, config, rewritePlan)
 	if len(bins) == 0 {
@@ -248,6 +284,20 @@ func (h *Handler) compactDataFiles(
 		return entrySeqNum(entry)
 	}
 
+	// removeBinEntries marks a bin's files removed by this snapshot.
+	removeBinEntries := func(bin compactionBin) {
+		for _, entry := range bin.Entries {
+			summary.removeFile(entry.DataFile())
+			deletedManifestEntries = append(deletedManifestEntries, iceberg.NewManifestEntry(
+				iceberg.EntryStatusDELETED,
+				&newSnapID,
+				entrySeqNum(entry), entryFileSeqNum(entry),
+				entry.DataFile(),
+			))
+		}
+		totalMerged += len(bin.Entries)
+	}
+
 	metaDir := path.Join(s3tables.TablesPath, bucketName, dataPath, "metadata")
 	dataDir := path.Join(s3tables.TablesPath, bucketName, dataPath, "data")
 
@@ -279,6 +329,15 @@ func (h *Handler) compactDataFiles(
 		default:
 		}
 
+		if bin.DropOnly {
+			// every row is deleted: the files go, nothing is read or written
+			removeBinEntries(bin)
+			if onProgress != nil {
+				onProgress(binIdx, len(bins))
+			}
+			continue
+		}
+
 		mergedFileName := fmt.Sprintf("compact-%d-%d-%s-%d.parquet", snapshotID, newSnapID, artifactSuffix, binIdx)
 		mergedFilePath := absoluteIcebergPath(bucketName, dataPath, "data", mergedFileName)
 
@@ -300,6 +359,11 @@ func (h *Handler) compactDataFiles(
 		}
 		if err != nil {
 			glog.Warningf("iceberg compact: failed to merge bin %d (%d files): %v", binIdx, len(bin.Entries), err)
+			goto binDone
+		}
+		if recordCount == 0 {
+			// the deletes left no row: no empty file is written
+			removeBinEntries(bin)
 			goto binDone
 		}
 		// A default-CRS geometry column declares no CRS (geometry_crs.go). A
@@ -379,18 +443,7 @@ func (h *Handler) compactDataFiles(
 			newManifestEntries = append(newManifestEntries, newEntry)
 
 			// Mark original entries as deleted
-			for _, entry := range bin.Entries {
-				summary.removeFile(entry.DataFile())
-				delEntry := iceberg.NewManifestEntry(
-					iceberg.EntryStatusDELETED,
-					&newSnapID,
-					entrySeqNum(entry), entryFileSeqNum(entry),
-					entry.DataFile(),
-				)
-				deletedManifestEntries = append(deletedManifestEntries, delEntry)
-			}
-
-			totalMerged += len(bin.Entries)
+			removeBinEntries(bin)
 		}
 
 	binDone:
@@ -399,7 +452,7 @@ func (h *Handler) compactDataFiles(
 		}
 	}
 
-	if len(newManifestEntries) == 0 {
+	if totalMerged == 0 {
 		return "no bins successfully compacted", nil, nil
 	}
 
@@ -503,7 +556,25 @@ func (h *Handler) compactDataFiles(
 		}
 	}
 	if carryDeletes {
-		allManifests = append(allManifests, deleteManifests...)
+		// A deletion vector whose data file this compaction removed leaves
+		// with it; the rest of the delete files carry on.
+		consumed, err := consumedDeletionVectors(dvs, deletedManifestEntries, bucketName, dataPath)
+		if err != nil {
+			return "", nil, err
+		}
+		if len(consumed) == 0 {
+			allManifests = append(allManifests, deleteManifests...)
+		} else {
+			rewritten, names, err := rewriteDeleteManifestsWithout(ctx, filerClient, bucketName, dataPath, metaDir,
+				deleteManifests, consumed, version, specLookup, schema, newSnapID, artifactSuffix, &summary)
+			for _, name := range names {
+				writtenArtifacts = append(writtenArtifacts, artifact{dir: metaDir, fileName: name})
+			}
+			if err != nil {
+				return "", nil, err
+			}
+			allManifests = append(allManifests, rewritten...)
+		}
 	} else {
 		// All files were compacted, so the deletes leave the table with them.
 		for _, entry := range allDeleteEntries {
@@ -772,48 +843,6 @@ func partitionKey(partition map[int]any) string {
 // "PUFFIN".
 func isPuffin(df iceberg.DataFile) bool {
 	return strings.EqualFold(string(df.FileFormat()), string(iceberg.PuffinFile))
-}
-
-// deletionVectorPaths names the data files a Puffin deletion-vector entry
-// covers, normalized to merge-time keys. Merging a covered file needs a
-// Puffin reader to apply the vector; without one the merge would resurrect
-// deleted rows, so the file must stay out of compaction bins.
-func deletionVectorPaths(entries []iceberg.ManifestEntry, bucketName, dataPath string) (map[string]bool, error) {
-	paths := make(map[string]bool)
-	for _, entry := range entries {
-		df := entry.DataFile()
-		if df.ContentType() != iceberg.EntryContentPosDeletes || !isPuffin(df) {
-			continue
-		}
-		ref := df.ReferencedDataFile()
-		if ref == nil || *ref == "" {
-			return nil, fmt.Errorf("deletion vector %s has no referenced data file", df.FilePath())
-		}
-		normalized, err := normalizeIcebergPath(*ref, bucketName, dataPath)
-		if err != nil {
-			return nil, fmt.Errorf("resolve deletion vector source %s: %w", *ref, err)
-		}
-		paths[normalized] = true
-	}
-	return paths, nil
-}
-
-// excludeDeletionVectorFiles drops entries a deletion vector covers.
-func excludeDeletionVectorFiles(entries []iceberg.ManifestEntry, dvPaths map[string]bool, bucketName, dataPath string) ([]iceberg.ManifestEntry, error) {
-	if len(dvPaths) == 0 {
-		return entries, nil
-	}
-	kept := make([]iceberg.ManifestEntry, 0, len(entries))
-	for _, entry := range entries {
-		normalized, err := normalizeIcebergPath(entry.DataFile().FilePath(), bucketName, dataPath)
-		if err != nil {
-			return nil, fmt.Errorf("resolve data file %s: %w", entry.DataFile().FilePath(), err)
-		}
-		if !dvPaths[normalized] {
-			kept = append(kept, entry)
-		}
-	}
-	return kept, nil
 }
 
 // collectPositionDeletes reads position delete Parquet files and returns a map

@@ -482,7 +482,7 @@ func hasEligibleCompaction(
 	schema := meta.CurrentSchema()
 
 	var allEntries []iceberg.ManifestEntry
-	var dvPaths map[string]bool
+	var dvs *deletionVectorSet
 	for _, mf := range dataManifests {
 		manifestData, err := loadFileByIcebergPath(ctx, filerClient, bucketName, dataPath, mf.FilePath())
 		if err != nil {
@@ -495,8 +495,9 @@ func hasEligibleCompaction(
 		allEntries = append(allEntries, entries...)
 	}
 
-	// Deletion vectors exist only from format version 3.
-	if hasRowLineage(meta.Version()) {
+	// Deletion vectors exist only from format version 3; with apply_deletes off
+	// execution skips any table with deletes, so planning ignores them too.
+	if hasRowLineage(meta.Version()) && config.ApplyDeletes {
 		var deleteEntries []iceberg.ManifestEntry
 		for _, mf := range manifests {
 			if mf.ManifestContent() != iceberg.ManifestContentDeletes {
@@ -512,15 +513,14 @@ func hasEligibleCompaction(
 			}
 			deleteEntries = append(deleteEntries, entries...)
 		}
-		if dvPaths, err = deletionVectorPaths(deleteEntries, bucketName, dataPath); err != nil {
+		if dvs, err = indexDeletionVectors(deleteEntries, bucketName, dataPath); err != nil {
 			return false, err
 		}
 	}
 
-	candidateEntries, err := excludeDeletionVectorFiles(allEntries, dvPaths, bucketName, dataPath)
-	if err != nil {
-		return false, err
-	}
+	// Planning reads no vector: a vector's manifest record_count is its
+	// cardinality, which is all the delete ratio needs.
+	candidateEntries := allEntries
 	if predicate != nil {
 		filtered := make([]iceberg.ManifestEntry, 0, len(candidateEntries))
 		for _, entry := range candidateEntries {
@@ -544,8 +544,17 @@ func hasEligibleCompaction(
 		return false, fmt.Errorf("resolve rewrite strategy: %w", err)
 	}
 
+	heavyEntries, candidateEntries, err := splitDeleteHeavy(candidateEntries, dvs, config.DeleteRatioThresholdPercent, compactionTargetSizeForPlan(config, rewritePlan), bucketName, dataPath)
+	if err != nil {
+		return false, err
+	}
 	targetSize := compactionTargetSizeForPlan(config, rewritePlan)
 	bins := buildCompactionBins(candidateEntries, targetSize, minInputFiles, meta)
+	heavyBins, err := buildDeleteHeavyBins(heavyEntries, dvs, targetSize, bucketName, dataPath)
+	if err != nil {
+		return false, err
+	}
+	bins = append(bins, heavyBins...)
 	bins = filterCompactionBinsByPlan(bins, config, rewritePlan)
 	return len(bins) > 0, nil
 }
