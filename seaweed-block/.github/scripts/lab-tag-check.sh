@@ -16,13 +16,10 @@ tag=swblock_lab_bigvol
 allowed='.github/scripts/lab-tag-check-test.sh
 .github/scripts/lab-tag-check.sh
 .github/workflows/test.yml
-cmd/blockvolume/heapprofile_lab.go
-cmd/blockvolume/heapprofile_lab_other.go
-cmd/blockvolume/heapprofile_lab_test.go
-cmd/blockvolume/heapprofile_lab_unix.go
-cmd/blockvolume/heapprofile_lab_unix_test.go
-cmd/blockvolume/heapprofile_release.go
-cmd/blockvolume/heapprofile_release_test.go
+core/host/volume/status_heap_lab.go
+core/host/volume/status_heap_lab_test.go
+core/host/volume/status_heap_release.go
+core/host/volume/status_heap_release_test.go
 core/frontend/durable/headroom.go
 core/frontend/durable/headroom_lab_test.go
 core/geometry/volume_size.go
