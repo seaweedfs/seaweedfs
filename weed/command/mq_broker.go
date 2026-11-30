@@ -116,9 +116,7 @@ func (mqBrokerOpt *MessageQueueBrokerOptions) startQueueServer() bool {
 	grpcS := pb.NewGrpcServer(serverOptions...)
 	mq_pb.RegisterSeaweedMessagingServer(grpcS, qs)
 	reflection.Register(grpcS)
-	// Hooks run last-registered first: flush the partitions, then drop the connections.
 	grace.OnInterrupt(grpcS.Stop)
-	grace.OnInterrupt(qs.Stop)
 
 	// Start localhost listener if available
 	if localL != nil {
@@ -133,6 +131,8 @@ func (mqBrokerOpt *MessageQueueBrokerOptions) startQueueServer() bool {
 			}
 		}()
 	}
+	// Hooks run last-registered first: flush the partitions, then drop the connections.
+	grace.OnInterrupt(qs.Stop)
 
 	glog.V(0).Infof("MQ Broker listening on %s:%d", *mqBrokerOpt.ipBind, *mqBrokerOpt.port)
 	if err := grpcS.Serve(grpcL); err != nil && err != grpc.ErrServerStopped {
