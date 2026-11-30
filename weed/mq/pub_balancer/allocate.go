@@ -74,7 +74,7 @@ func pickBrokers(brokers cmap.ConcurrentMap[string, *BrokerStats], count int32) 
 func pickBrokersExcluded(brokers []string, count int, excludedLeadBroker string, excludedBroker string) []string {
 	pickedBrokers := make([]string, 0, count)
 	for i, broker := range brokers {
-		if broker == excludedBroker {
+		if broker == excludedBroker || broker == excludedLeadBroker {
 			continue
 		}
 		if len(pickedBrokers) < count {
@@ -123,6 +123,7 @@ func EnsureAssignmentsToActiveBrokers(activeBrokers cmap.ConcurrentMap[string, *
 		} else if canonical, found := findActiveBroker(activeBrokers, assignment.FollowerBroker); !found {
 			assignment.FollowerBroker = ""
 			count++
+			hasChanges = true
 		} else if canonical != assignment.FollowerBroker {
 			assignment.FollowerBroker = canonical
 			hasChanges = true

@@ -204,3 +204,21 @@ func TestEnsureAssignmentsToActiveBrokersX(t *testing.T) {
 		})
 	}
 }
+
+func brokerSet(addresses ...string) cmap.ConcurrentMap[string, *BrokerStats] {
+	brokers := cmap.New[*BrokerStats]()
+	for _, address := range addresses {
+		brokers.Set(address, &BrokerStats{})
+	}
+	return brokers
+}
+
+func TestEnsureAssignmentsNeverFollowsItself(t *testing.T) {
+	brokers := brokerSet("localhost:1")
+	assignments := AllocateTopicPartitions(brokers, 1)
+	for i := 0; i < 10; i++ {
+		EnsureAssignmentsToActiveBrokers(brokers, 1, assignments)
+	}
+	assert.Equal(t, "localhost:1", assignments[0].LeaderBroker)
+	assert.Equal(t, "", assignments[0].FollowerBroker)
+}
