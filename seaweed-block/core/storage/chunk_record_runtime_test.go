@@ -48,12 +48,14 @@ func TestRecordRuntimeAppliesTheKernel(t *testing.T) {
 		}
 	}
 	r.Apply(1, chunkkernel.Write, chunkkernel.Arg{Value: "some"}, nil)
+	ver, changed, hash := r.dirtyVer[0], r.changed, r.hashes[1]
 	var defect *chunkkernel.CallerDefect
-	if _, err := r.Apply(1, chunkkernel.Hash, chunkkernel.Arg{Value: "-"}, nil); !errors.As(err, &defect) {
-		t.Fatalf("hash on a partial chunk answered %v, want the kernel's refusal", err)
+	eff, err := r.Apply(1, chunkkernel.Hash, chunkkernel.Arg{Value: "-"}, &[32]byte{5})
+	if !errors.As(err, &defect) || eff != chunkkernel.None {
+		t.Fatalf("hash on a partial chunk answered %s %v, want the kernel's refusal", eff, err)
 	}
-	if r.Kind(1) != chunkkernel.Partial {
-		t.Fatalf("a refused event changed the state to %s", r.Kind(1))
+	if r.Kind(1) != chunkkernel.Partial || r.dirtyVer[0] != ver || r.changed != changed || r.hashes[1] != hash {
+		t.Fatalf("a refused event changed the record: %s ver %d->%d changed %d->%d", r.Kind(1), ver, r.dirtyVer[0], changed, r.changed)
 	}
 }
 
@@ -65,7 +67,7 @@ func TestRecordRuntimeEvictWritesThePageFirst(t *testing.T) {
 		t.Fatal(err)
 	}
 	if r.Kind(2) != chunkkernel.HashPublished {
-		t.Skipf("fill gives %s; the evict control needs a published hash", r.Kind(2))
+		t.Fatalf("fill gives %s; the evict control needs a published hash", r.Kind(2))
 	}
 	eff, err := r.Apply(2, chunkkernel.Evict, chunkkernel.Arg{Value: "-"}, nil)
 	if err != nil || eff != chunkkernel.PageBeforeBytes {
@@ -203,5 +205,106 @@ func TestRecordRuntimeNoHeaderOverAPageDirtiedDuringFlush(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(r.dir, chunkRecordHeaderName)); err != nil {
 		t.Fatalf("no header after a clean flush: %v", err)
+	}
+}
+
+// Two page writers of one segment publish in snapshot order: a writer parked
+// with an older snapshot never lands after a newer one.
+func TestRecordRuntimePageWritersPublishInOrder(t *testing.T) {
+	pos := uint64(10)
+	r := newTestRuntime(t, 4, &pos)
+	r.Apply(1, chunkkernel.Write, chunkkernel.Arg{Value: "some"}, nil) // version 1: chunk 1 P
+	parked, resume := make(chan struct{}), make(chan struct{})
+	first := true
+	r.testBeforePageWrite = func(uint64) {
+		if first {
+			first = false
+			close(parked)
+			<-resume
+		}
+	}
+	aDone := make(chan error, 1)
+	go func() { aDone <- r.WriteThrough(4) }()
+	<-parked
+	r.Apply(2, chunkkernel.Write, chunkkernel.Arg{Value: "all"}, nil) // version 2: chunk 2 U
+	bDone := make(chan error, 1)
+	go func() { bDone <- r.Flush() }()
+	select {
+	case err := <-bDone:
+		close(resume)
+		<-aDone
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(300 * time.Millisecond):
+		close(resume)
+		if err := <-aDone; err != nil {
+			t.Fatal(err)
+		}
+		if err := <-bDone; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := r.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	got, err := loadChunkRecord(r.dir, 4, true, 7, pos)
+	if err != nil || !got.Complete {
+		t.Fatalf("%+v %v", got, err)
+	}
+	if k, _ := chunkRecordKind(got.Pages[0].Entries[2].State); k != chunkkernel.Unknown {
+		t.Fatalf("the page on disk says chunk 2 is %s: an older snapshot landed after the newer one", k)
+	}
+}
+
+// Ignored events keep the hash; a transition to a known hash needs its hash;
+// a commit needs the captured hash to still be the chunk's.
+func TestRecordRuntimeHashEvidence(t *testing.T) {
+	pos := uint64(10)
+	r := newTestRuntime(t, 4, &pos)
+	h1, h2 := [32]byte{1}, [32]byte{2}
+	if _, err := r.Apply(0, chunkkernel.Fill, chunkkernel.Arg{Value: "-"}, &h1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Apply(0, chunkkernel.Fill, chunkkernel.Arg{Value: "-"}, &h2); err != nil { // ignored on HP
+		t.Fatal(err)
+	}
+	if r.hashes[0] != h1 {
+		t.Fatal("an ignored fill replaced the hash")
+	}
+	r.Apply(1, chunkkernel.Write, chunkkernel.Arg{Value: "all"}, nil) // U
+	if _, err := r.Apply(1, chunkkernel.Hash, chunkkernel.Arg{Value: "-"}, nil); err == nil {
+		t.Fatal("a hash event without a hash made the hash known")
+	}
+	if r.Kind(1) != chunkkernel.Unknown {
+		t.Fatalf("a refused hash changed the state to %s", r.Kind(1))
+	}
+	// A stale commit: hash h1 captured by a cut; then a write and a new hash
+	// h2; the late commit for h1 must not mark h2 published.
+	r.Apply(2, chunkkernel.Write, chunkkernel.Arg{Value: "all"}, nil)
+	r.Apply(2, chunkkernel.Hash, chunkkernel.Arg{Value: "-"}, &h1) // HU h1, captured
+	r.Apply(2, chunkkernel.Write, chunkkernel.Arg{Value: "all"}, nil)
+	r.Apply(2, chunkkernel.Hash, chunkkernel.Arg{Value: "-"}, &h2) // HU h2
+	if _, err := r.Apply(2, chunkkernel.Commit, chunkkernel.Arg{Value: "-"}, &h1); err == nil {
+		t.Fatal("a commit of a stale captured hash was taken")
+	}
+	if r.Kind(2) != chunkkernel.HashUnpublished || r.hashes[2] != h2 {
+		t.Fatalf("a stale commit changed chunk 2 to %s / %x", r.Kind(2), r.hashes[2][:1])
+	}
+	if _, err := r.Apply(2, chunkkernel.Commit, chunkkernel.Arg{Value: "-"}, &h2); err != nil || r.Kind(2) != chunkkernel.HashPublished {
+		t.Fatalf("the matching commit: %s %v", r.Kind(2), err)
+	}
+}
+
+// The runtime owns its state: the caller's slices are copied.
+func TestRecordRuntimeCopiesItsInputs(t *testing.T) {
+	kinds := []chunkkernel.Kind{chunkkernel.Absent, chunkkernel.Absent}
+	r, err := newChunkRecordRuntime(t.TempDir(), 2, 7, func() uint64 { return 1 }, kinds, make([][32]byte, 2), make([]uint64, 1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	kinds[0] = chunkkernel.HashPublished
+	if r.Kind(0) != chunkkernel.Absent {
+		t.Fatal("the caller's slice changed the runtime's state without the kernel")
 	}
 }
