@@ -1881,6 +1881,13 @@ const (
 // periodic cuts restart, the stop is lifted, and the volume serves again.
 // Only then is resumed (if set) called. The caller holds h.attachMu.
 func (p *DurableProvider) resumeAfterDetach(volumeID string, h *volHandle, layer storage.ChunkLayer, cause error, resumed func()) error {
+	if h.layoutHead != nil {
+		// The layout stop settlement aborted the detach's session and found
+		// HEAD live at this holder's claim: the detach is reported aborted,
+		// so the layer must not propose it again later (its next proposal
+		// adopts what the detach uploaded, and a stale detach would land).
+		layer.ForgetAbortedDetach()
+	}
 	p.mu.Lock()
 	closed := p.closed || h.chunk != layer
 	if !closed {

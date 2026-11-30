@@ -11,7 +11,7 @@ import (
 // layoutSnapshotter is the named-snapshot surface of the attached layout
 // remote (chunkstore.LayoutRemote).
 type layoutSnapshotter interface {
-	SetSnapshot(name string, meta layout.SnapshotMeta)
+	SetSnapshot(name string, meta layout.SnapshotMeta, from uint64)
 	DropSnapshot()
 	TakeSnapshotErr() error
 	CommitPendingSnapshot(ctx context.Context) error
@@ -60,7 +60,13 @@ func (p *DurableProvider) SnapshotVolume(ctx context.Context, volumeID, name str
 	if len(h.Snapshots) >= layout.MaxSnapshots {
 		return layout.Head{}, fmt.Errorf("%w: at most %d per volume; delete a snapshot, or let retention prune", layout.ErrTooManySnapshots, layout.MaxSnapshots)
 	}
-	sr.SetSnapshot(name, meta)
+	// The name may only ride on a commit that holds every write acknowledged
+	// before this request: one at or past the last written position now.
+	h0, _, err := p.chunkHandle(volumeID)
+	if err != nil {
+		return layout.Head{}, err
+	}
+	sr.SetSnapshot(name, meta, h0.storage.NextLSN()-1)
 	// A request that fails withdraws its name: the cut may keep its session
 	// for a retry, and the name must not ride onto that later image.
 	if _, err := p.CutVolume(ctx, volumeID, 0); err != nil {

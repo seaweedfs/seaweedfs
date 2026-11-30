@@ -147,7 +147,10 @@ type chunkLayerImpl struct {
 	// pendingCut is its cut result, installed as the detach result if the
 	// re-read shows it applied.
 	pendingDetach bool
-	pendingCut    chunkCutResult
+	// pendingAborted says the unresolved detach in pending was settled
+	// by its caller (ForgetAbortedDetach): it is never proposed again.
+	pendingAborted bool
+	pendingCut     chunkCutResult
 	// pendingBase is the version the unresolved CAS expected. While HEAD is
 	// still at it, that CAS may still land, so a read alone never settles it.
 	pendingBase chunkHeadVersion
@@ -483,8 +486,8 @@ func (l *chunkLayerImpl) captureCandidates() map[uint64]bool {
 			}
 		}
 		filled := map[uint64]bool{}
-		for idx, m := range l.filledClean {
-			if l.chunkVersion(idx) == m.version && l.head.Chunks[idx] == m.ref {
+		for idx := range l.filledClean {
+			if l.knownEqualToHeadLocked(idx) {
 				filled[idx] = true
 			}
 		}
@@ -508,6 +511,14 @@ func (l *chunkLayerImpl) captureCandidates() map[uint64]bool {
 type filledMark struct {
 	version uint64
 	ref     chunkRef
+}
+
+// knownEqualToHeadLocked holds only while both the local mutation version
+// and HEAD's reference match the proof. Own batches still upload equal bytes.
+// Caller holds stMu.
+func (l *chunkLayerImpl) knownEqualToHeadLocked(idx uint64) bool {
+	m, ok := l.filledClean[idx]
+	return ok && !l.own[idx] && l.chunkVersion(idx) == m.version && l.head.Chunks[idx] == m.ref
 }
 
 // chunkVersion is chunk idx's mutation count.
@@ -773,6 +784,18 @@ func (l *chunkLayerImpl) latchIdentityMoved(err error) error {
 // an identity-moved signal; it returns err unchanged.
 func (l *chunkLayerImpl) ObserveRemoteError(err error) error { return l.latchIdentityMoved(err) }
 
+// recordCapturedEqualMarks shares the success and copy-abort proof rule.
+// A mark names the barrier-captured version and base HEAD ref, never bytes
+// uploaded but not committed or a version written after that barrier.
+func (l *chunkLayerImpl) recordCapturedEqualMarks(captured []capturedChunk, versions map[uint64]uint64, head chunkHead) {
+	for _, c := range captured {
+		if v, ok := versions[c.idx]; ok {
+			c.version = v
+			l.markEqualNow(c, head)
+		}
+	}
+}
+
 func (l *chunkLayerImpl) captureLocked(ctx context.Context, detach bool) (res chunkCutResult, err error) {
 	defer func() { err = l.latchIdentityMoved(err) }()
 	done, err := l.register()
@@ -785,6 +808,8 @@ func (l *chunkLayerImpl) captureLocked(ctx context.Context, detach bool) (res ch
 	start := time.Now()
 	recoveredPublication := l.pending != nil
 	var st chunkCutStats
+	work := &cutAttemptObservation{}
+	ctx = context.WithValue(ctx, cutObservationKey{}, work)
 	persistCapturedMap := func(versions map[uint64]uint64) {
 		l.cutPhase("settle")
 		start := time.Now()
@@ -845,11 +870,12 @@ func (l *chunkLayerImpl) captureLocked(ctx context.Context, detach bool) (res ch
 		// HEAD exchange); report observations, never add them into a new total.
 		// Pending recovery can write HEAD even when normal publication is a no-op.
 		emit := func(format string, args ...any) { log.Printf("level=INFO "+format, args...) }
-		if err == nil && res.Noop && !recoveredPublication && st.CandidateChunks == 0 && st.UploadedChunks == 0 {
+		if err == nil && res.Noop && !recoveredPublication && st.CandidateChunks == 0 && st.UploadedChunks == 0 && work.compared.Load() == 0 && work.staged.Load() == 0 && work.uploaded.Load() == 0 {
 			emit = logging.Debugf
 		}
-		emit("storage: cut phases phase_scope=publication volume=%q holder=%q epoch=%d h=%d noop=%t candidates=%d uploaded=%d candidates_ms=%.3f compare_prepare_ms=%.3f upload_ms=%.3f commit_ms=%.3f head_write_ms=%.3f settle_ms=%.3f total_ms=%.3f err=%q",
-			l.cfg.VolumeID, l.cfg.Holder, l.cfg.Epoch, res.H, res.Noop, st.CandidateChunks, st.UploadedChunks,
+		emit("storage: cut phases phase_scope=publication work_scope=attempt volume=%q holder=%q epoch=%d h=%d noop=%t candidates=%d compared=%d staged=%d uploaded=%d manifest_read_ms=%.3f segment_writes_ms=%.3f commit_check_ms=%.3f candidates_ms=%.3f compare_prepare_ms=%.3f upload_ms=%.3f commit_ms=%.3f head_write_ms=%.3f settle_ms=%.3f total_ms=%.3f err=%q",
+			l.cfg.VolumeID, l.cfg.Holder, l.cfg.Epoch, res.H, res.Noop, st.CandidateChunks, work.compared.Load(), work.staged.Load(), work.uploaded.Load(),
+			float64(work.spans[CutManifestRead].Load())/1e6, float64(work.spans[CutSegmentWrites].Load())/1e6, float64(work.spans[CutCommitCheck].Load())/1e6,
 			float64(st.CandidateNs)/1e6, float64(st.PublishPrepareNs)/1e6, float64(st.UploadNs)/1e6,
 			float64(st.CASNs)/1e6, float64(st.CASWriteNs)/1e6,
 			float64(st.HeadReadbackNs+st.CommitStateNs+st.MapPersistNs)/1e6, float64(st.TotalNs)/1e6, errorText)
@@ -990,7 +1016,7 @@ func (l *chunkLayerImpl) captureLocked(ctx context.Context, detach bool) (res ch
 	// its version, and a newer HEAD changes its ref. A chunk an own batch
 	// re-uploads under this layer's key stays: equal bytes are its point.
 	for idx := range candidates {
-		if m, ok := l.filledClean[idx]; ok && !l.own[idx] && l.chunkVersion(idx) == m.version && l.head.Chunks[idx] == m.ref {
+		if l.knownEqualToHeadLocked(idx) {
 			delete(candidates, idx)
 		}
 	}
@@ -1047,7 +1073,7 @@ func (l *chunkLayerImpl) captureLocked(ctx context.Context, detach bool) (res ch
 		return chunkCutResult{}, fmt.Errorf("%w: %w: cut LSN %d, HEAD remote_lsn %d", errChunkCaptureRefused, errChunkLSNBehind, h, baseHead.RemoteLSN)
 	}
 
-	st.CandidateChunks = len(candidates)
+	st.CandidateChunks = max(st.CandidateChunks, len(candidates))
 	var copyErr error
 	copyStart := time.Now()
 	bytesBeforeCopy := st.UploadedBytes
@@ -1086,6 +1112,7 @@ func (l *chunkLayerImpl) captureLocked(ctx context.Context, detach bool) (res ch
 	}
 	st.UploadNs = st.CopyNs
 	if copyErr != nil {
+		l.recordCapturedEqualMarks(captured, capturedVersions, baseHead)
 		l.requeueCut(all)
 		return chunkCutResult{}, fmt.Errorf("storage: capture copy: %w", copyErr)
 	}
@@ -1109,16 +1136,11 @@ func (l *chunkLayerImpl) captureLocked(ctx context.Context, detach bool) (res ch
 		key string
 	}
 	var uploads []upload
-	// equal: the chunks this cut compared equal to HEAD, at the version it
-	// captured; recorded as clean marks below, so a rerun after this cut
-	// fails does not compare them again.
-	var equal []uint64
 	for _, c := range captured {
 		ref, had := baseHead.Chunks[c.idx]
 		switch {
 		case c.zero && !had, unchangedFromHead(c, ref, had):
 			st.UnchangedChunks++
-			equal = append(equal, c.idx)
 			continue
 		case c.zero:
 			delete(next.Chunks, c.idx)
@@ -1140,15 +1162,7 @@ func (l *chunkLayerImpl) captureLocked(ctx context.Context, detach bool) (res ch
 	if hook := l.testBeforeRecordMarksHook; hook != nil {
 		hook()
 	}
-	if len(equal) > 0 {
-		l.stMu.Lock()
-		for _, idx := range equal {
-			if v, ok := capturedVersions[idx]; ok && l.chunkVersion(idx) == v {
-				l.filledClean[idx] = filledMark{version: v, ref: baseHead.Chunks[idx]}
-			}
-		}
-		l.stMu.Unlock()
-	}
+	l.recordCapturedEqualMarks(captured, capturedVersions, baseHead)
 	// The holder's session is begun before the first upload: every object
 	// the cut writes belongs to it until the commit (CASHead) or Abort.
 	l.cutPhase("upload")
@@ -1164,7 +1178,11 @@ func (l *chunkLayerImpl) captureLocked(ctx context.Context, detach bool) (res ch
 	put := l.beginPutRound(len(uploads))
 	if err := l.uploadBatch(ctx, len(uploads), func(ctx context.Context, i int) error {
 		u := uploads[i]
-		return l.putCapturedWith(ctx, u.key, u.c.data, func(ctx context.Context) error { return put(ctx, i, u.key, u.c.data) })
+		err := l.putCapturedWith(ctx, u.key, u.c.data, func(ctx context.Context) error { return put(ctx, i, u.key, u.c.data) })
+		if err == nil {
+			work.uploaded.Add(1)
+		}
+		return err
 	}); err != nil {
 		l.requeueCut(all)
 		return chunkCutResult{}, fmt.Errorf("storage: capture upload: %w", errors.Join(errChunkRemoteUnavailable, errCutUpload, err))
@@ -1245,7 +1263,7 @@ func (l *chunkLayerImpl) captureLocked(ctx context.Context, detach bool) (res ch
 		l.stMu.Lock()
 		p := copyHead(next)
 		l.pending = &p
-		l.pendingDetach, l.pendingCut, l.pendingBase = detach, chunkCutResult{H: h, FullHash: all}, expected
+		l.pendingDetach, l.pendingCut, l.pendingBase, l.pendingAborted = detach, chunkCutResult{H: h, FullHash: all}, expected, false
 		l.stMu.Unlock()
 		// The session stays open: the commit may still land, and the
 		// settlement replays it in the same session (resolvePending).
@@ -1379,7 +1397,7 @@ func (l *chunkLayerImpl) SettleDetach(ctx context.Context) (settled detachSettle
 	defer l.stMu.Unlock()
 	cut := l.pendingCut
 	l.pending = nil
-	l.pendingDetach, l.pendingCut, l.pendingBase = false, chunkCutResult{}, chunkHeadVersion{}
+	l.pendingDetach, l.pendingCut, l.pendingBase, l.pendingAborted = false, chunkCutResult{}, chunkHeadVersion{}, false
 	switch {
 	case sameProposal(cur, *pending):
 		l.noteSettled(l.head, cur)
@@ -1396,6 +1414,24 @@ func (l *chunkLayerImpl) SettleDetach(ctx context.Context) (settled detachSettle
 	default:
 		l.head = copyHead(cur)
 		return detachNotPublished, chunkCutResult{}, nil
+	}
+}
+
+// ForgetAbortedDetach records that an unresolved detach proposal was settled
+// by its caller: the layout stop settlement aborted the session the detach
+// ran in and read HEAD live at this holder's claim, and serving resumed. The
+// detach must then never land, but a re-proposal could: the commit adopts
+// this volume's objects from an earlier session. The next settlement
+// (resolvePending) still reads HEAD and takes it as the base, but proposes
+// nothing and keeps what the detach staged, so the next proposal does not
+// upload it again. An unresolved ordinary cut is not affected.
+func (l *chunkLayerImpl) ForgetAbortedDetach() {
+	l.capMu.Lock()
+	defer l.unlockCap()
+	l.stMu.Lock()
+	defer l.stMu.Unlock()
+	if l.pending != nil && l.pendingDetach {
+		l.pendingAborted = true
 	}
 }
 
@@ -1487,6 +1523,7 @@ func sameProposal(cur, next chunkHead) bool {
 // passes. A precondition or fence goes on to the CAS, which answers it from
 // HEAD (before any lookup) and resolves it as without the check.
 func (l *chunkLayerImpl) checkCommitFirst(ctx context.Context, expected chunkHeadVersion, next chunkHead) error {
+	defer MeasureCutWork(ctx, CutCommitCheck)()
 	c, ok := l.remote.(chunkCommitChecker)
 	if !ok {
 		return nil
@@ -1505,7 +1542,7 @@ func (l *chunkLayerImpl) resolvePending(ctx context.Context) (err error) {
 		}
 	}()
 	l.stMu.Lock()
-	pending, base := l.pending, l.pendingBase
+	pending, base, aborted := l.pending, l.pendingBase, l.pendingAborted
 	l.stMu.Unlock()
 	if pending == nil {
 		return nil
@@ -1514,7 +1551,7 @@ func (l *chunkLayerImpl) resolvePending(ctx context.Context) (err error) {
 	if err != nil {
 		return fmt.Errorf("storage: capture: earlier CAS outcome still unresolved: %w: %w", errChunkCASOutcomeUnknown, err)
 	}
-	if !sameProposal(cur, *pending) && !l.publicationOwnerChanged(cur) && cur.Gen == base.Gen && cur.Epoch == base.Epoch {
+	if !aborted && !sameProposal(cur, *pending) && !l.publicationOwnerChanged(cur) && cur.Gen == base.Gen && cur.Epoch == base.Epoch {
 		// HEAD is still the unresolved CAS's base, so that CAS may still
 		// land. Settle it by issuing the same proposal at the same base:
 		// whichever lands first, HEAD ends at this proposal and the other
@@ -1545,13 +1582,16 @@ func (l *chunkLayerImpl) resolvePending(ctx context.Context) (err error) {
 		l.fencePublication(cur)
 		return errChunkLayerFenced
 	}
-	// Settled: the proposal landed or can never land.
-	l.discardStaged() // a landed proposal's commit already ended its session
+	// Settled: the proposal landed or can never land. An aborted detach's
+	// uploads stay staged for the next proposal, which adopts them.
+	if !aborted {
+		l.discardStaged() // a landed proposal's commit already ended its session
+	}
 	l.stMu.Lock()
 	defer l.stMu.Unlock()
 	l.pending = nil
 	wasDetach, cut := l.pendingDetach, l.pendingCut
-	l.pendingDetach, l.pendingCut, l.pendingBase = false, chunkCutResult{}, chunkHeadVersion{}
+	l.pendingDetach, l.pendingCut, l.pendingBase, l.pendingAborted = false, chunkCutResult{}, chunkHeadVersion{}, false
 	switch {
 	case sameProposal(cur, *pending):
 		l.noteSettled(l.head, cur)
@@ -1711,6 +1751,9 @@ func (l *chunkLayerImpl) stage(ctx context.Context, st *chunkCutStats, spillCap 
 		l.stMu.Lock()
 		need := map[uint64]bool{}
 		consider := func(idx uint64) {
+			if l.knownEqualToHeadLocked(idx) {
+				return
+			}
 			if sc, ok := staged[idx]; ok && sc.ver == l.chunkVersion(idx) && sc.headGen == l.head.Gen {
 				return // still current
 			}
@@ -1755,6 +1798,7 @@ func (l *chunkLayerImpl) stage(ctx context.Context, st *chunkCutStats, spillCap 
 		head := copyHead(l.head)
 		l.stMu.Unlock()
 		st.StageRounds++
+		st.CandidateChunks = max(st.CandidateChunks, len(batch))
 		roundChunks, err := l.stagePayloadRound(ctx, batch, vers, head, st)
 		if err != nil {
 			return nil, err
@@ -1789,7 +1833,9 @@ func (l *chunkLayerImpl) requeueCut(all bool) {
 	l.stMu.Lock()
 	defer l.stMu.Unlock()
 	for idx := range l.inflight {
-		l.dirty[idx] = true
+		if !l.knownEqualToHeadLocked(idx) {
+			l.dirty[idx] = true
+		}
 	}
 	l.inflight = map[uint64]bool{}
 	if all {
@@ -1917,7 +1963,9 @@ func (l *chunkLayerImpl) persistPresenceEach(each func(uint64)) error {
 		hook()
 	}
 	if fd := l.s.fd; fd != nil {
-		if err := fd.Sync(); err != nil {
+		// The store's fsync rule: refused once a fault is latched, and a
+		// failure latches it, so a failed fsync stays failed.
+		if err := l.s.syncFile(nil, fd.Sync); err != nil {
 			return fmt.Errorf("storage: chunk presence: fsync volume: %w", err)
 		}
 	}

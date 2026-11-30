@@ -58,6 +58,10 @@ func (l *chunkLayerImpl) streamCutPayloads(ctx context.Context, batch []uint64, 
 		if err != nil {
 			return err
 		}
+		work := cutObservation(ctx)
+		if work != nil {
+			work.compared.Add(1)
+		}
 		ref, had := head.Chunks[c.idx]
 		if !c.zero && !(had && ref.SHA256 == c.sum && !l.owning(c.idx)) {
 			c.key, c.size = l.keyFor(c.idx, c.sum, keys[i]), len(c.data)
@@ -69,9 +73,18 @@ func (l *chunkLayerImpl) streamCutPayloads(ctx context.Context, batch []uint64, 
 				return fmt.Errorf("storage: capture upload: %w", errors.Join(errChunkRemoteUnavailable, errCutUpload, err))
 			}
 		}
+		if work != nil {
+			if c.key != "" {
+				work.uploaded.Add(1)
+			}
+			if staging {
+				work.staged.Add(1)
+			}
+		}
 		l.rememberPayload(c, head.Gen, staging)
-		if !staging {
-			l.markEqualNow(c, head)
+		l.markEqualNow(c, head)
+		if hook := l.testAfterCompareHook; hook != nil {
+			hook(c.idx)
 		}
 		c.data = nil
 		out[i] = c
@@ -84,7 +97,7 @@ func (l *chunkLayerImpl) streamCutPayloads(ctx context.Context, batch []uint64, 
 }
 
 // markEqualNow records a captured chunk that compared equal to HEAD as a
-// clean mark as soon as it is compared, at the version the barrier captured
+// clean mark as soon as it is compared, at the version its read captured
 // and only while the chunk still has it, so a cut that runs out of time
 // keeps every chunk it finished comparing and the next request continues
 // from there (the same mark the cut records for all of them after the
@@ -97,9 +110,6 @@ func (l *chunkLayerImpl) markEqualNow(c capturedChunk, head chunkHead) {
 			l.filledClean[c.idx] = filledMark{version: c.version, ref: ref}
 		}
 		l.stMu.Unlock()
-	}
-	if hook := l.testAfterCompareHook; hook != nil {
-		hook(c.idx)
 	}
 }
 
