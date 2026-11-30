@@ -40,13 +40,13 @@ func TestLayoutRemote_CleanAfterOverwriteAndSnapshotDelete(t *testing.T) {
 	defer s.Close()
 	want := map[uint32][]byte{0: block(1), 9: block(2), 63: block(4)}
 	writeSync(t, s, want)
-	r.SetSnapshot("s1", layout.SnapshotMeta{CreatedNs: 1, Class: layout.ClassSemantic})
+	r.SetSnapshot("s1", layout.SnapshotMeta{CreatedNs: 1, Class: layout.ClassSemantic}, 0)
 	if _, err := l.Capture(ctx); err != nil {
 		t.Fatalf("capture s1: %v", err)
 	}
 	want[9] = block(9)
 	writeSync(t, s, map[uint32][]byte{9: want[9]})
-	r.SetSnapshot("s2", layout.SnapshotMeta{CreatedNs: 2, Class: layout.ClassSemantic})
+	r.SetSnapshot("s2", layout.SnapshotMeta{CreatedNs: 2, Class: layout.ClassSemantic}, 0)
 	if _, err := l.Capture(ctx); err != nil {
 		t.Fatalf("capture s2: %v", err)
 	}

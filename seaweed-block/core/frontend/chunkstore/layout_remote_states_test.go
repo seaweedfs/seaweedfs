@@ -105,7 +105,7 @@ func TestLayoutRemote_StateByCallTable(t *testing.T) {
 			}
 			r.Abort()
 		case "pending":
-			r.SetSnapshot("p", layout.SnapshotMeta{CreatedNs: 1})
+			r.SetSnapshot("p", layout.SnapshotMeta{CreatedNs: 1}, 0)
 		case "cleaning":
 			// a cleaning tick that runs until a session's call stops it
 			// (or the test ends)

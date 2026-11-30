@@ -141,7 +141,7 @@ func TestLayoutRemote_CutCommitsThroughTheKernel(t *testing.T) {
 	}
 	want[9] = block(9)
 	writeSync(t, s, map[uint32][]byte{9: want[9]})
-	r.SetSnapshot("daily", layout.SnapshotMeta{CreatedNs: 5, Class: layout.ClassSemantic})
+	r.SetSnapshot("daily", layout.SnapshotMeta{CreatedNs: 5, Class: layout.ClassSemantic}, 0)
 	if _, err := l.Capture(ctx); err != nil {
 		t.Fatalf("named capture: %v", err)
 	}
@@ -345,12 +345,12 @@ func TestLayoutRemote_ARefusedSnapshotNameStillCommitsTheCut(t *testing.T) {
 	s, l, r := lh.attach("a", true, true)
 	defer s.Close()
 	writeSync(t, s, map[uint32][]byte{1: block(1)})
-	r.SetSnapshot("daily", layout.SnapshotMeta{CreatedNs: 1})
+	r.SetSnapshot("daily", layout.SnapshotMeta{CreatedNs: 1}, 0)
 	if _, err := l.Capture(ctx); err != nil || r.TakeSnapshotErr() != nil {
 		t.Fatal(err)
 	}
 	writeSync(t, s, map[uint32][]byte{2: block(2)})
-	r.SetSnapshot("daily", layout.SnapshotMeta{CreatedNs: 2})
+	r.SetSnapshot("daily", layout.SnapshotMeta{CreatedNs: 2}, 0)
 	h2, err := l.Capture(ctx)
 	if err != nil {
 		t.Fatalf("cut with a taken snapshot name: %v", err)
@@ -428,7 +428,7 @@ func TestLayoutRemote_AnAbandonedNamedCutDropsItsName(t *testing.T) {
 	fail := &failingCreateStore{sessionStore: r.st, armed: true}
 	r.st = fail
 	writeSync(t, s, map[uint32][]byte{5: block(5)})
-	r.SetSnapshot("weekly", layout.SnapshotMeta{CreatedNs: 1})
+	r.SetSnapshot("weekly", layout.SnapshotMeta{CreatedNs: 1}, 0)
 	if _, err := l.Capture(ctx); err == nil {
 		t.Fatal("a cut whose upload failed committed")
 	}
@@ -529,7 +529,7 @@ func TestLayoutRemote_ABadSnapshotNameIsRefusedBeforeTheCommit(t *testing.T) {
 	s, l, r := lh.attach("a", true, true)
 	defer s.Close()
 	writeSync(t, s, map[uint32][]byte{1: block(1)})
-	r.SetSnapshot(strings.Repeat("n", layout.MaxSnapshotNameBytes+1), layout.SnapshotMeta{})
+	r.SetSnapshot(strings.Repeat("n", layout.MaxSnapshotNameBytes+1), layout.SnapshotMeta{}, 0)
 	h, err := l.Capture(ctx)
 	if err != nil {
 		t.Fatalf("cut with a too-long snapshot name: %v", err)
@@ -551,7 +551,7 @@ func TestLayoutRemote_AForeignSnapshotDeleteDoesNotMoveTheView(t *testing.T) {
 	s, l, r := lh.attach("a", true, true)
 	defer s.Close()
 	writeSync(t, s, map[uint32][]byte{2: block(2)})
-	r.SetSnapshot("old", layout.SnapshotMeta{CreatedNs: 1})
+	r.SetSnapshot("old", layout.SnapshotMeta{CreatedNs: 1}, 0)
 	if _, err := l.Capture(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -609,7 +609,7 @@ func TestLayoutRemote_AbortOpenSession(t *testing.T) {
 	if got, err := r.AbortOpenSession(ctx); err != nil || got != SessionIdle {
 		t.Fatalf("nothing open: %q %v", got, err)
 	}
-	r.SetSnapshot("x", layout.SnapshotMeta{})
+	r.SetSnapshot("x", layout.SnapshotMeta{}, 0)
 	if _, err := r.Begin(ctx); err != nil {
 		t.Fatal(err)
 	}

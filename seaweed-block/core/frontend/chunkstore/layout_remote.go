@@ -94,6 +94,9 @@ type LayoutRemote struct {
 type pendingSnapshot struct {
 	name string
 	meta layout.SnapshotMeta
+	// from is the log position of the last write acknowledged when the
+	// name was set: only a commit at or past it may record the name.
+	from uint64
 }
 
 // ProbeSnapshots reads only the snapshot names for maintenance scheduling. A
@@ -144,12 +147,16 @@ func NewLayoutRemote(cat *BCatalog, v VolumeRef, me layout.HolderID) (*LayoutRem
 	return &LayoutRemote{st: st, r: r, vol: v, me: me}, nil
 }
 
-// SetSnapshot names the snapshot the next commit records, with its
-// retention facts; a commit consumes it.
-func (l *LayoutRemote) SetSnapshot(name string, meta layout.SnapshotMeta) {
+// SetSnapshot names the snapshot the next commit at or past position from
+// records, with its retention facts: from is the last write acknowledged
+// when the request arrived, so every such write is in the image. A commit
+// before it (a cut already past its barrier) commits unnamed and leaves the
+// name pending for the request's own cut; the commit that records it
+// consumes it.
+func (l *LayoutRemote) SetSnapshot(name string, meta layout.SnapshotMeta, from uint64) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	l.pending = &pendingSnapshot{name: name, meta: meta}
+	l.pending = &pendingSnapshot{name: name, meta: meta, from: from}
 }
 
 // DropSnapshot withdraws a pending snapshot name whose request gave up (its
@@ -624,7 +631,7 @@ func (l *LayoutRemote) CASHead(ctx context.Context, expected storage.ChunkHeadVe
 		}
 		req.Plan = &plan
 	}
-	if l.pending != nil {
+	if l.pending != nil && next.RemoteLSN >= l.pending.from {
 		if err := layout.CheckSnapshot(l.pending.name, l.pending.meta); err != nil {
 			// A name or facts the commit would refuse: the cut commits
 			// unnamed and the request gets the refusal.
@@ -689,7 +696,10 @@ func (l *LayoutRemote) CASHead(ctx context.Context, expected storage.ChunkHeadVe
 		// which also re-derives this session from HEAD (syncSessionLocked).
 		return 0, layoutRemoteErr(err)
 	}
-	l.session, l.pending, l.lastCommit, l.uncommitted = "", nil, got, false
+	l.session, l.lastCommit, l.uncommitted = "", got, false
+	if req.Snapshot != "" {
+		l.pending = nil // recorded; a name this commit was before stays pending
+	}
 	l.ownGen, l.visible, l.seen = got.Gen, got.Gen, imageOf(got)
 	l.clearCheckedLocked() // the session is closed: its check covers nothing more
 	return got.Gen, nil
@@ -809,6 +819,11 @@ func (l *LayoutRemote) CommitPendingSnapshot(ctx context.Context) error {
 		return layout.ErrHeadAbsent
 	}
 	l.viewLocked(h)
+	if h.Position < p.from {
+		// HEAD's image is older than the request: naming it would leave out
+		// writes acknowledged before the request.
+		return fmt.Errorf("%w: HEAD at position %d is before the snapshot request's %d", storage.ErrChunkHeadPrecondition, h.Position, p.from)
+	}
 	m := map[uint64]layout.Ref{}
 	if h.Current != nil {
 		if m, err = l.manifest(ctx, *h.Current); err != nil {
