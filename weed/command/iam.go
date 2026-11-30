@@ -28,14 +28,15 @@ var (
 )
 
 type IamOptions struct {
-	filer                    *string
-	masters                  *string
-	ip                       *string
-	ipBind                   *string
-	listenOnLocalhost        *bool
-	port                     *int
-	idleTimeout              *int
-	selfServiceRequiresGrant *bool
+	filer                      *string
+	masters                    *string
+	ip                         *string
+	ipBind                     *string
+	listenOnLocalhost          *bool
+	port                       *int
+	idleTimeout                *int
+	selfServiceRequiresGrant   *bool
+	selfServiceTargetsSelfOnly *bool
 }
 
 func init() {
@@ -47,6 +48,7 @@ func init() {
 	iamStandaloneOptions.port = cmdIam.Flag.Int("port", 8111, "iam server http listen port")
 	iamStandaloneOptions.idleTimeout = cmdIam.Flag.Int("idleTimeout", 10, "connection idle seconds")
 	iamStandaloneOptions.selfServiceRequiresGrant = cmdIam.Flag.Bool("selfServiceRequiresGrant", false, iamSelfServiceRequiresGrantUsage)
+	iamStandaloneOptions.selfServiceTargetsSelfOnly = cmdIam.Flag.Bool("selfServiceTargetsSelfOnly", false, iamSelfServiceTargetsSelfOnlyUsage)
 }
 
 var cmdIam = &Command{
@@ -111,11 +113,12 @@ func (iamopt *IamOptions) startIamServer() bool {
 	masters := pb.ServerAddresses(*iamopt.masters).ToAddressMap()
 	router := mux.NewRouter().SkipClean(true)
 	iamApiServer, iamApiServer_err := iamapi.NewIamApiServer(router, &iamapi.IamServerOption{
-		Masters:                     masters,
-		Filers:                      filerAddresses,
-		Port:                        *iamopt.port,
-		GrpcDialOption:              grpcDialOption,
-		IamSelfServiceRequiresGrant: *iamopt.selfServiceRequiresGrant,
+		Masters:                       masters,
+		Filers:                        filerAddresses,
+		Port:                          *iamopt.port,
+		GrpcDialOption:                grpcDialOption,
+		IamSelfServiceRequiresGrant:   *iamopt.selfServiceRequiresGrant,
+		IamSelfServiceTargetsSelfOnly: *iamopt.selfServiceTargetsSelfOnly,
 	})
 	glog.V(0).Info("NewIamApiServer created")
 	if iamApiServer_err != nil {

@@ -217,3 +217,58 @@ func TestAuthorizeIamActionSelfServiceDefaultUnchanged(t *testing.T) {
 		assert.Equal(t, s3err.ErrNone, iam.AuthorizeIamAction(iamPostRequest(""), powerUser, action, "power_user"), action)
 	}
 }
+
+const broadSelfServicePolicy = `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["iam:CreateAccessKey","iam:DeleteAccessKey","iam:UpdateAccessKey","iam:ListAccessKeys","iam:GetUser","iam:CreateServiceAccount"],"Resource":["*"]}]}`
+
+// With selfServiceTargetsSelfOnly, a grant written as Resource "*" (or iam:*)
+// lets a non-admin manage its own keys only: naming another identity, the
+// admin included, is refused for the five access-key actions and for
+// CreateServiceAccount, with or without selfServiceRequiresGrant. The admin
+// keeps every target, and with the option off the same grants reach others.
+func TestAuthorizeIamActionSelfServiceTargetsSelfOnly(t *testing.T) {
+	actions := append(append([]string{}, iamSelfServiceActionNames...), "CreateServiceAccount")
+	setup := func(selfOnly, requireGrant bool) *IdentityAccessManagement {
+		iam := newIamAuthzTestIam(t)
+		iam.selfServiceTargetsSelfOnly = selfOnly
+		iam.selfServiceRequiresGrant = requireGrant
+		require.NoError(t, iam.PutPolicy("BroadSelfService", broadSelfServicePolicy))
+		require.NoError(t, iam.PutPolicy("IamAdminPolicy", iamAdminPolicy))
+		return iam
+	}
+	holders := []*Identity{
+		{Name: "key_owner", PolicyNames: []string{"BroadSelfService"}},
+		{Name: "iam_operator", PolicyNames: []string{"IamAdminPolicy"}},
+	}
+	admin := &Identity{Name: "admin", Actions: []Action{s3_constants.ACTION_ADMIN}}
+
+	for _, requireGrant := range []bool{false, true} {
+		iam := setup(true, requireGrant)
+		for _, action := range actions {
+			for _, holder := range holders {
+				assert.Equal(t, s3err.ErrNone, iam.AuthorizeIamAction(iamPostRequest(""), holder, action, holder.Name),
+					"requireGrant=%v: %s by %s on itself", requireGrant, action, holder.Name)
+				if action != "CreateServiceAccount" { // its ParentUser is required
+					assert.Equal(t, s3err.ErrNone, iam.AuthorizeIamAction(iamPostRequest(""), holder, action, ""),
+						"requireGrant=%v: %s by %s on itself, implicit", requireGrant, action, holder.Name)
+				}
+				for _, other := range []string{"victim", "admin"} {
+					assert.Equal(t, s3err.ErrAccessDenied, iam.AuthorizeIamAction(iamPostRequest(""), holder, action, other),
+						"requireGrant=%v: %s by %s on %s", requireGrant, action, holder.Name, other)
+				}
+			}
+			assert.Equal(t, s3err.ErrNone, iam.AuthorizeIamAction(iamPostRequest(""), admin, action, "victim"),
+				"requireGrant=%v: admin %s on another user", requireGrant, action)
+		}
+	}
+
+	// option off: unchanged, the grants reach other identities
+	for _, requireGrant := range []bool{false, true} {
+		iam := setup(false, requireGrant)
+		for _, action := range actions {
+			for _, holder := range holders {
+				assert.Equal(t, s3err.ErrNone, iam.AuthorizeIamAction(iamPostRequest(""), holder, action, "victim"),
+					"option off, requireGrant=%v: %s by %s on another user", requireGrant, action, holder.Name)
+			}
+		}
+	}
+}

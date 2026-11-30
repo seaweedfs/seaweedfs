@@ -2687,6 +2687,10 @@ func iamTargetUserName(action string, r *http.Request) string {
 // iam:<Action> grant as AWS requires, authorized against the target user's
 // ARN (the caller's own when UserName is empty), so a policy can confine it
 // to the caller's own keys.
+//
+// With selfServiceTargetsSelfOnly set, a non-admin may name only itself in
+// the self-service actions and in CreateServiceAccount, whatever the
+// resource of its grant.
 func (iam *IdentityAccessManagement) AuthorizeIamAction(r *http.Request, identity *Identity, action, targetUserName string) s3err.ErrorCode {
 	// The anonymous identity has no user of its own, so every self-service
 	// action it names would run against someone else's.
@@ -2713,7 +2717,18 @@ func (iam *IdentityAccessManagement) AuthorizeIamAction(r *http.Request, identit
 		}
 		resource = fmt.Sprintf("arn:aws:iam:::user/%s", target)
 	}
-	return iam.VerifyActionPermission(r, identity, Action("iam:"+action), resource, "")
+	if errCode := iam.VerifyActionPermission(r, identity, Action("iam:"+action), resource, ""); errCode != s3err.ErrNone {
+		return errCode
+	}
+	// A grant written with Resource "*" for self-rotation also reaches every
+	// other identity, the admin included. With selfServiceTargetsSelfOnly
+	// set, managing another identity's keys and service accounts stays with
+	// the admin.
+	if iam.selfServiceTargetsSelfOnly && (iamRequiresAdminForOthers(action) || iamRequiresSelfTarget(action)) &&
+		targetUserName != "" && targetUserName != identity.Name {
+		return s3err.ErrAccessDenied
+	}
+	return s3err.ErrNone
 }
 
 // AuthIamManagement authenticates an IAM management request and authorizes the

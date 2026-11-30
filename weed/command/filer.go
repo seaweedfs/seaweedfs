@@ -56,6 +56,10 @@ const filerDigestUsage = "[md5|sha256] hash behind ETags, chunk digests and hash
 
 // iamSelfServiceRequiresGrantUsage documents the flag shared by every command
 // that runs the embedded IAM API.
+// iamSelfServiceTargetsSelfOnlyUsage documents the flag shared by every
+// command that serves the IAM API.
+const iamSelfServiceTargetsSelfOnlyUsage = "if true, a non-admin may run the self-service access-key actions (CreateAccessKey, DeleteAccessKey, UpdateAccessKey, ListAccessKeys, GetUser) and CreateServiceAccount only on itself, whatever the resource of its iam: grant; managing another identity's keys and service accounts stays with the admin."
+
 const iamSelfServiceRequiresGrantUsage = "if true, an identity needs an explicit iam: grant to manage its own access keys (CreateAccessKey, DeleteAccessKey, UpdateAccessKey, ListAccessKeys, GetUser), as on AWS. Default allows it to every authenticated identity."
 
 const s3PreStopSecondsUsage = "seconds to keep serving after SIGTERM, with /status, /healthz and /readyz returning 503, before the S3 gateway shuts down. Gives load balancers and Kubernetes Services time to stop routing to it. 0 shuts down at once"
@@ -221,6 +225,7 @@ func init() {
 	filerS3Options.allowUntrustedRemoteEndpoints = cmdFiler.Flag.Bool("s3.allowUntrustedRemoteEndpoints", false, allowUntrustedRemoteEndpointsUsage)
 	filerS3Options.allowBackslashInKey = cmdFiler.Flag.Bool("s3.allowBackslashInKey", false, allowBackslashInKeyUsage)
 	filerS3Options.iamSelfServiceRequiresGrant = cmdFiler.Flag.Bool("s3.iam.selfServiceRequiresGrant", false, iamSelfServiceRequiresGrantUsage)
+	filerS3Options.iamSelfServiceTargetsSelfOnly = cmdFiler.Flag.Bool("s3.iam.selfServiceTargetsSelfOnly", false, iamSelfServiceTargetsSelfOnlyUsage)
 	filerS3Options.routedLookupTimeout = cmdFiler.Flag.Duration("s3.routedLookupTimeout", defaultS3RoutedLookupTimeout, s3RoutedLookupTimeoutUsage)
 	filerS3Options.unreachableOwnerTTL = cmdFiler.Flag.Duration("s3.unreachableOwnerTTL", defaultS3UnreachableOwnerTTL, s3UnreachableOwnerTTLUsage)
 	filerS3Options.volumeLookupTimeout = cmdFiler.Flag.Duration("s3.volumeLookupTimeout", defaultS3VolumeLookupTimeout, s3VolumeLookupTimeoutUsage)
@@ -246,6 +251,7 @@ func init() {
 	filerIamOptions.port = cmdFiler.Flag.Int("iam.port", 8111, "iam server http listen port")
 	filerIamOptions.idleTimeout = cmdFiler.Flag.Int("iam.idleTimeout", 10, "connection idle seconds")
 	filerIamOptions.selfServiceRequiresGrant = filerS3Options.iamSelfServiceRequiresGrant
+	filerIamOptions.selfServiceTargetsSelfOnly = filerS3Options.iamSelfServiceTargetsSelfOnly
 
 	filerStartSftp = cmdFiler.Flag.Bool("sftp", false, "whether to start the SFTP server")
 	filerSftpOptions.port = cmdFiler.Flag.Int("sftp.port", 2022, "SFTP server listen port")

@@ -94,6 +94,10 @@ type S3ApiServerOption struct {
 	// GetUser) need an explicit iam: grant instead of being allowed to every
 	// authenticated identity.
 	IamSelfServiceRequiresGrant bool
+	// IamSelfServiceTargetsSelfOnly confines a non-admin's self-service
+	// access-key actions and CreateServiceAccount to its own identity,
+	// whatever the resource of its iam: grant.
+	IamSelfServiceTargetsSelfOnly bool
 	// RoutedLookupTimeout bounds a route-by-key entry lookup at a key owner
 	// that is not the current filer; past it the read fails over to the next
 	// filer. 0 leaves the lookup unbounded.

@@ -75,6 +75,11 @@ type IdentityAccessManagement struct {
 	// grant like every other IAM action. Off by default.
 	selfServiceRequiresGrant bool
 
+	// selfServiceTargetsSelfOnly lets a non-admin name only itself in the
+	// self-service IAM actions and CreateServiceAccount, even when its grant
+	// covers other users. Off by default.
+	selfServiceTargetsSelfOnly bool
+
 	// Serializes resyncs of the policy set into the advanced IAM manager so that
 	// concurrent policy updates can't apply stale views out of order. See
 	// resyncIAMManagerPolicies.
@@ -354,6 +359,7 @@ func NewIdentityAccessManagementWithStore(option *S3ApiServerOption, filerClient
 		filerClient:  filerClient,
 	}
 	iam.selfServiceRequiresGrant = option.IamSelfServiceRequiresGrant
+	iam.selfServiceTargetsSelfOnly = option.IamSelfServiceTargetsSelfOnly
 
 	// Always initialize credential manager with fallback to defaults
 	credentialManager, err := credential.NewCredentialManagerWithDefaults(credential.CredentialStoreTypeName(explicitStore))
