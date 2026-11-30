@@ -61,7 +61,7 @@ func (h *Handler) Descriptor() *plugin_pb.JobTypeDescriptor {
 		DisplayName:       "Iceberg Maintenance",
 		Description:       "Automated maintenance for Iceberg tables: data compaction, delete-file rewrite, snapshot expiration, orphan removal, and manifest rewriting",
 		Icon:              "fas fa-snowflake",
-		DescriptorVersion: 1,
+		DescriptorVersion: 2,
 		AdminConfigForm: &plugin_pb.ConfigForm{
 			FormId:      "iceberg-maintenance-admin",
 			Title:       "Iceberg Maintenance Admin Config",
