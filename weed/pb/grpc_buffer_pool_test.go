@@ -14,6 +14,23 @@ func TestGrpcBufferPoolIsTheDefault(t *testing.T) {
 	}
 }
 
+func TestGrpcBufferPoolTiers(t *testing.T) {
+	for _, tc := range []struct{ size, wantCap int }{
+		{4 << 10, 4 << 10},
+		{(32 << 10) + 1, 64 << 10},
+		{40 << 10, 64 << 10},
+		{100 << 10, 128 << 10},
+		{(256 << 10) + 1, 512 << 10},
+		{1 << 20, 1 << 20},
+	} {
+		buf := grpcBufferPool.Get(tc.size)
+		if len(*buf) != tc.size || cap(*buf) != tc.wantCap {
+			t.Errorf("Get(%d): len %d cap %d, want len %d cap %d", tc.size, len(*buf), cap(*buf), tc.size, tc.wantCap)
+		}
+		grpcBufferPool.Put(buf)
+	}
+}
+
 // A message between 32 KB and 1 MB takes a buffer from the pool, which zeroes
 // the whole buffer before handing it out. Compares gRPC's default tiers with
 // grpcBufferPool.
