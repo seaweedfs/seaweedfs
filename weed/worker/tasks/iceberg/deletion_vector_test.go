@@ -605,7 +605,7 @@ func TestDeleteHeavyBinsKeepSortInputCap(t *testing.T) {
 		}
 		dvs.cardinality[key] = 2
 	}
-	bins, err := buildDeleteHeavyBins(entries, dvs, 100, 100, nil, "test-bucket", "ns/tbl")
+	bins, err := buildDeleteHeavyBins(entries, dvs, 100, 100, nil, nil, "test-bucket", "ns/tbl")
 	if err != nil {
 		t.Fatalf("buildDeleteHeavyBins: %v", err)
 	}
@@ -666,7 +666,7 @@ func TestDeleteHeavyBinsFollowBounds(t *testing.T) {
 		}
 		dvs.cardinality[key] = 5
 	}
-	bins, err := buildDeleteHeavyBins(entries, dvs, 4096, 0, meta, "test-bucket", "ns/tbl")
+	bins, err := buildDeleteHeavyBins(entries, dvs, 4096, 0, meta, nil, "test-bucket", "ns/tbl")
 	if err != nil {
 		t.Fatalf("buildDeleteHeavyBins: %v", err)
 	}
@@ -722,7 +722,7 @@ func TestDeleteHeavyBinsCountWholeFileWhenPositionsDisagree(t *testing.T) {
 		dvs.cardinality[key] = 4
 		dvs.positions[key] = []int64{4, 5, 6, 7}
 	}
-	bins, err := buildDeleteHeavyBins(entries, dvs, 100, 0, nil, "test-bucket", "ns/tbl")
+	bins, err := buildDeleteHeavyBins(entries, dvs, 100, 0, nil, nil, "test-bucket", "ns/tbl")
 	if err != nil {
 		t.Fatalf("buildDeleteHeavyBins: %v", err)
 	}
