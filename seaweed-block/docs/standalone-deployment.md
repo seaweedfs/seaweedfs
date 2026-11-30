@@ -1013,3 +1013,39 @@ the existing scheduler's capture, admission, retry and retention steps. It does
 not enable an off schedule or change the subsequent daily/weekly slots. An off
 or stopped schedule returns `schedule_not_running`. The route shares the other
 chunk control routes' opt-in and loopback-only restrictions.
+
+
+### Conditional HEAD startup check
+
+Blockmaster and blockvolume catalog startup first checks the single-filer
+configuration, then probes conditional HEAD updates in a random
+`.startup-head-probe-<id>` directory under the configured chunk path. A fresh
+inline HEAD at generation 1 must reject an update expecting generation 2 and
+remain unchanged. An accepted wrong-generation update, an ambiguous answer or a
+changed probe refuses startup. Only the filer's definite failed-condition answer
+qualifies; a missing-entry answer does not prove the condition was checked.
+A cleanup failure logs the leftover path and does
+not refuse a start whose probe succeeded. No volume HEAD or chunk payload is touched. The random identity labels only this
+probe's HEAD and directory; it is never registered as a lifecycle volume or
+written into a VOLUME entry. The identity-mint guard explicitly classifies this
+isolated capability check; actual volume identities still come from lifecycle
+create.
+
+The exchange is bounded by 10 seconds plus up to 5 seconds for non-recursive
+cleanup, in addition to the single-filer census. The service account needs
+create/read/list/update/delete permission under the chunk path. A failed or lost
+create answer may leave the named probe directory for inspection; the error
+names it. A daemon killed before cleanup can also leave a
+`.startup-head-probe-<id>` directory; these disposable probe directories are safe
+to delete. After the next catalog start proves conditional support and admits
+its caller, a background task lists exact reserved probe names. If any exist,
+it waits the existing 10-second exchange plus 5-second cleanup window before
+removing only the observed HEAD entries and empty directories, non-recursively.
+The wait, listing and removals do not delay catalog readiness. Newly listed
+names with anything other than 32 lower-case nonzero hex digits after the prefix
+are not probes; real volume directories end in a separate `-<8 hex>` suffix.
+Each sweep RPC has a 5-second bound; a failed sweep logs a warning and a later
+start retries. Closing the filer client cancels and joins this background task.
+An undeletable leftover cannot add a sweep delay to later starts. This is an
+admission check, not an ongoing fence against later filer
+configuration changes.

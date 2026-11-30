@@ -11,6 +11,14 @@ import (
 )
 
 func TestLayoutIdentityWriterAndReaders(t *testing.T) {
+	// Product volume identities still come only from lifecycle create. The
+	// one other mint is an isolated metadata capability probe, never a VOLUME
+	// or a lifecycle record; its RPC containment is tested at catalog startup.
+	mintSites := map[string]string{
+		"core/lifecycle/store.go CreateVolume":                                "durable lifecycle volume identity",
+		"core/frontend/chunkstore/startup_head_probe.go checkConditionalHead": "disposable HEAD only, exclusive create in its random probe namespace; TestCatalogStartupRequiresWrongGenerationHeadRefusal",
+	}
+	seenMints := map[string]bool{}
 	want := map[string]bool{
 		"core/lifecycle/store.go CreateVolume":                            true,
 		"core/lifecycle/store.go volumeSpecsCompatible":                   true,
@@ -85,8 +93,11 @@ func TestLayoutIdentityWriterAndReaders(t *testing.T) {
 								t.Errorf("layout identity reader/writer needs a probe: %s", site)
 							}
 						}
-						if s.Sel.Name == "NewVolumeID" && site != "core/lifecycle/store.go CreateVolume" {
-							t.Errorf("layout identity minted outside lifecycle create: %s", site)
+						if s.Sel.Name == "NewVolumeID" {
+							seenMints[site] = true
+							if mintSites[site] == "" {
+								t.Errorf("layout identity mint needs a classified reason and probe: %s", site)
+							}
 						}
 					}
 					return true
@@ -96,6 +107,11 @@ func TestLayoutIdentityWriterAndReaders(t *testing.T) {
 		})
 		if err != nil {
 			t.Fatal(err)
+		}
+	}
+	for site := range mintSites {
+		if !seenMints[site] {
+			t.Errorf("classified identity mint site no longer exists: %s", site)
 		}
 	}
 	for site := range want {

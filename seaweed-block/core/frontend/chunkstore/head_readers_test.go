@@ -26,6 +26,7 @@ import (
 var headReaders = map[string]string{
 	"core/frontend/chunkstore/layout_verify.go verifyHead -> LookupEntry":                        "absent or unknown generation makes verify incomplete and suppresses MISSING/ORPHAN (TestVerifyLayoutRequiresStableHeadForMissingAndOrphans)",
 	"core/frontend/chunkstore/layout_verify.go verifyHead -> DecodeLayoutHeadEntry":              "invalid inline envelope supplies no generation and cannot confirm findings (TestVerifyLayoutRequiresStableHeadForMissingAndOrphans)",
+	"core/frontend/chunkstore/startup_head_probe.go checkConditionalHead -> ReadHead":            "absent/unreadable/changed disposable HEAD refuses startup; no volume HEAD is read (TestCatalogStartupRequiresWrongGenerationHeadRefusal)",
 	"cmd/blockvolume/chunk_maintenance.go newChunkMaintenance -> ReadHead":                       "diagnostic absent HEAD reports headGen0 and headGenError; it neither authorizes nor changes cleaning (TestMaintenanceStatusRealPassAndTimeout/head-absent)",
 	"core/frontend/chunkstore/layout_remote.go ProbeSnapshots -> ReadHead":                       "absent or failed reads do not infer snapshot deletion; open local activity skips the read (TestMaintenanceNoticesSnapshotDeleteWithoutNotification, TestLayoutSnapshotProbeSkipsOpenActivityWithoutReadingHEAD)",
 	"core/frontend/durable/provider_seal_replay.go readLayoutSeal -> ReadHead":                   "absent, unreadable and foreign layout proof refuse without cached success (TestLayoutPlainDetachReplayAfterRestartNeedsNoLegacyFactory)",
