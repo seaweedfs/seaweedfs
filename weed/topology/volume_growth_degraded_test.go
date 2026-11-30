@@ -28,6 +28,16 @@ var topologyLayoutOneDataCenterFull = `
 }
 `
 
+// Only dc1 is left, with one rack of two servers.
+var topologyLayoutOneDataCenterLeft = `
+{
+  "dc1":{"rack1":{"server11":{"ip":"10.0.0.11","volumes":[],"limit":10},
+                  "server12":{"ip":"10.0.0.12","volumes":[],"limit":10}}},
+  "dc2":{},
+  "dc3":{}
+}
+`
+
 // Neither data center holds 011: dc1 has one rack, dc2 one server per rack.
 var topologyLayoutRacksSplit = `
 {
@@ -53,11 +63,11 @@ func TestDegradedPlacements(t *testing.T) {
 		minCopies int
 		want      []string
 	}{
-		{"200", 2, []string{"100"}},
-		{"200", 1, []string{"100", "000"}},
-		{"210", 2, []string{"200", "110", "100", "010"}},
+		{"200", 2, []string{"100", "010", "001"}},
+		{"200", 1, []string{"100", "010", "001", "000"}},
+		{"210", 2, []string{"200", "110", "101", "020", "011", "002", "100", "010", "001"}},
 		{"011", 2, []string{"010", "001"}},
-		{"110", 2, []string{"100", "010"}},
+		{"110", 2, []string{"100", "010", "001"}},
 		{"001", 2, nil},
 		{"000", 1, nil},
 	}
@@ -107,6 +117,16 @@ func TestFindDegradedSlots(t *testing.T) {
 	}
 	if servers[0].GetDataCenterId() == servers[1].GetDataCenterId() {
 		t.Errorf("both copies in %s", servers[0].GetDataCenterId())
+	}
+
+	left := setup(topologyLayoutOneDataCenterLeft)
+	servers, reservation, rp, ok = vg.findDegradedSlots(left, option)
+	if !ok {
+		t.Fatal("expected two copies in the one data center left")
+	}
+	defer reservation.releaseAllReservations()
+	if rp.String() != "001" || len(servers) != 2 || servers[0] == servers[1] {
+		t.Fatalf("got placement %s on %v, want 001 on two servers", rp, servers)
 	}
 
 	full := setup(topologyLayoutOneDataCenterFull)

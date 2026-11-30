@@ -2,7 +2,6 @@ package topology
 
 import (
 	"slices"
-	"sort"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
@@ -24,26 +23,23 @@ import (
 const degradedGrowthMinCopies = 2
 
 // degradedPlacements lists the placements to try when rp cannot be
-// satisfied: every placement with fewer copies in some dimension, keeping as
-// many copies as possible, then as many other data centers, then as many
-// other racks, and never going below minCopies copies.
+// satisfied: every placement with fewer copies, no more data centers than rp
+// and at least minCopies copies, the remaining copies spread over racks or
+// servers instead. They keep as many copies as possible, then as many other
+// data centers, then as many other racks.
 func degradedPlacements(rp *super_block.ReplicaPlacement, minCopies int) (ret []*super_block.ReplicaPlacement) {
-	for dc := rp.DiffDataCenterCount; dc >= 0; dc-- {
-		for rack := rp.DiffRackCount; rack >= 0; rack-- {
-			for node := rp.SameRackCount; node >= 0; node-- {
-				if dc == rp.DiffDataCenterCount && rack == rp.DiffRackCount && node == rp.SameRackCount {
-					continue
-				}
-				if dc+rack+node+1 < minCopies {
+	copies := rp.GetCopyCount()
+	for total := copies - 1; total >= max(minCopies, 1); total-- {
+		for dc := min(rp.DiffDataCenterCount, total-1); dc >= 0; dc-- {
+			for rack := min(total-1-dc, 9); rack >= 0; rack-- {
+				node := total - 1 - dc - rack
+				if node > 9 {
 					continue
 				}
 				ret = append(ret, &super_block.ReplicaPlacement{DiffDataCenterCount: dc, DiffRackCount: rack, SameRackCount: node})
 			}
 		}
 	}
-	// the loops already order by data centers, racks, then servers; a stable
-	// sort by copy count keeps that order within each count
-	sort.SliceStable(ret, func(i, j int) bool { return ret[i].GetCopyCount() > ret[j].GetCopyCount() })
 	return
 }
 
