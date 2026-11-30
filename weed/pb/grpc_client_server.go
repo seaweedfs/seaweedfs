@@ -23,12 +23,12 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
 	"github.com/seaweedfs/seaweedfs/weed/security"
 	"github.com/seaweedfs/seaweedfs/weed/util"
+	util_mem "github.com/seaweedfs/seaweedfs/weed/util/mem"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/experimental"
 	"google.golang.org/grpc/keepalive"
-	"google.golang.org/grpc/mem"
 	"google.golang.org/grpc/status"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
@@ -267,18 +267,12 @@ func (l *localSocketListener) Accept() (net.Conn, error) {
 }
 
 // gRPC's default tiers jump from 32 KB to 1 MB, and a pooled buffer is zeroed whole on every Get, so
-// a 40 KB message zeroed 1 MB. Power-of-two tiers bound the zeroing to twice the message size.
-// Dials read the default pool per connection; servers copy gRPC's defaults, which captured the old
-// pool before this init ran, so NewGrpcServer passes it explicitly.
-var grpcBufferPool = func() mem.BufferPool {
-	if pool, err := mem.NewBinaryTieredBufferPool(8, 12, 14, 15, 16, 17, 18, 19, 20); err == nil {
-		return pool
-	}
-	return mem.DefaultBufferPool()
-}()
-
+// a 40 KB message zeroed 1 MB. The slot pool rounds up to the next power of two and skips the
+// zeroing, since gRPC writes a pooled buffer before reading it. Dials read the default pool per
+// connection; servers copy gRPC's defaults, which captured the old pool before this init ran, so
+// NewGrpcServer passes it explicitly.
 func init() {
-	experimental.SetDefaultBufferPool(grpcBufferPool)
+	experimental.SetDefaultBufferPool(util_mem.SlotPool{})
 }
 
 func NewGrpcServer(opts ...grpc.ServerOption) *grpc.Server {
@@ -299,7 +293,7 @@ func NewGrpcServer(opts ...grpc.ServerOption) *grpc.Server {
 		grpc.InitialConnWindowSize(16*1024*1024), // 16MB connection window
 		grpc.MaxHeaderListSize(8*1024*1024),      // 8MB header list limit
 		grpc.UnaryInterceptor(requestIDUnaryInterceptor()),
-		experimental.BufferPool(grpcBufferPool),
+		experimental.BufferPool(util_mem.SlotPool{}),
 	)
 	for _, opt := range opts {
 		if opt != nil {

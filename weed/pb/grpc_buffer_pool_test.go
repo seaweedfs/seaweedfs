@@ -4,46 +4,29 @@ import (
 	"strconv"
 	"testing"
 
+	util_mem "github.com/seaweedfs/seaweedfs/weed/util/mem"
 	"google.golang.org/grpc/mem"
 )
 
 // The proto codec takes its buffers from the process-wide default pool.
 func TestGrpcBufferPoolIsTheDefault(t *testing.T) {
-	if mem.DefaultBufferPool() != grpcBufferPool {
-		t.Fatal("gRPC's default buffer pool is not grpcBufferPool")
+	if mem.DefaultBufferPool() != (util_mem.SlotPool{}) {
+		t.Fatal("gRPC's default buffer pool is not the slot pool")
 	}
 }
 
-func TestGrpcBufferPoolTiers(t *testing.T) {
-	for _, tc := range []struct{ size, wantCap int }{
-		{4 << 10, 4 << 10},
-		{(32 << 10) + 1, 64 << 10},
-		{40 << 10, 64 << 10},
-		{100 << 10, 128 << 10},
-		{(256 << 10) + 1, 512 << 10},
-		{1 << 20, 1 << 20},
-	} {
-		buf := grpcBufferPool.Get(tc.size)
-		if len(*buf) != tc.size || cap(*buf) != tc.wantCap {
-			t.Errorf("Get(%d): len %d cap %d, want len %d cap %d", tc.size, len(*buf), cap(*buf), tc.size, tc.wantCap)
-		}
-		grpcBufferPool.Put(buf)
-	}
-}
-
-// A message between 32 KB and 1 MB takes a buffer from the pool, which zeroes
-// the whole buffer before handing it out. Compares gRPC's default tiers with
-// grpcBufferPool.
+// gRPC's default pool zeroes the whole buffer on every Get, and between 32 KB and 1 MB that buffer
+// is 1 MB. Compares it with the slot pool.
 func BenchmarkGrpcBufferPoolGet(b *testing.B) {
 	defaultTiers, err := mem.NewBinaryTieredBufferPool(8, 12, 14, 15, 20)
 	if err != nil {
 		b.Fatal(err)
 	}
-	for _, size := range []int{40 << 10, 100 << 10, 300 << 10} {
+	for _, size := range []int{40 << 10, 100 << 10, 300 << 10, 3 << 20} {
 		for _, p := range []struct {
 			name string
 			pool mem.BufferPool
-		}{{"grpc-default", defaultTiers}, {"power-of-two", grpcBufferPool}} {
+		}{{"grpc-default", defaultTiers}, {"slots", util_mem.SlotPool{}}} {
 			b.Run(p.name+"/"+strconv.Itoa(size>>10)+"KB", func(b *testing.B) {
 				b.SetBytes(int64(size))
 				for i := 0; i < b.N; i++ {
