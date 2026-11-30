@@ -244,6 +244,10 @@ func (s3a *S3ApiServer) writeTableLayoutDenied(w http.ResponseWriter, r *http.Re
 		s3err.WriteErrorResponse(w, r, errCode)
 		return
 	}
+	if errCode := s3a.recheckTagConditionedPolicyWithLookup(r, bucket, object, "", string(s3_constants.ACTION_WRITE), "writeTableLayoutDenied"); errCode != s3err.ErrNone {
+		s3err.WriteErrorResponse(w, r, errCode)
+		return
+	}
 	s3err.WriteErrorResponseWithMessage(w, r, s3err.ErrAccessDenied, tableBucketLayoutMessage)
 }
 

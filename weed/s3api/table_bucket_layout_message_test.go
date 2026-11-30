@@ -154,3 +154,33 @@ func TestTableBucketLayoutRefusalLoadsTheBucketPolicy(t *testing.T) {
 	require.Equal(t, http.StatusForbidden, code)
 	assert.Equal(t, s3err.GetAPIError(s3err.ErrAccessDenied).Description, resp.Message)
 }
+
+// A Deny on the existing object's tags governs a layout-refused key the same
+// as a layout-accepted one, so the explanation does not reach that caller.
+func TestTableBucketLayoutRefusalAppliesExistingObjectTagDeny(t *testing.T) {
+	s3a, filer := newColdLayoutMessageServer(t, `{
+		"Version": "2012-10-17",
+		"Statement": [{
+			"Effect": "Deny",
+			"Principal": "*",
+			"Action": ["s3:PutObject"],
+			"Resource": ["arn:aws:s3:::`+layoutMessageBucket+`/*"],
+			"Condition": {"StringEquals": {"s3:ExistingObjectTag/team": "locked"}}
+		}]
+	}`)
+	dir := "/buckets/" + layoutMessageBucket + "/ns/t/data"
+	for _, name := range []string{"notes.txt", "part-00000.parquet"} {
+		filer.entries[dir+"/"+name] = &filer_pb.Entry{
+			Name:       name,
+			Attributes: &filer_pb.FuseAttributes{},
+			Extended:   map[string][]byte{s3_constants.AmzObjectTaggingPrefix + "team": []byte("locked")},
+		}
+	}
+	put := func(s *S3ApiServer) http.HandlerFunc { return s.PutObjectHandler }
+	code, resp := layoutAnswer(t, s3a, put, layoutMessageRequest(http.MethodPut, "ns/t/data/notes.txt", ""))
+	require.Equal(t, http.StatusForbidden, code)
+	assert.Equal(t, s3err.GetAPIError(s3err.ErrAccessDenied).Description, resp.Message)
+	validCode, validResp := layoutAnswer(t, s3a, put, layoutMessageRequest(http.MethodPut, "ns/t/data/part-00000.parquet", ""))
+	assert.Equal(t, validCode, code)
+	assert.Equal(t, validResp.Message, resp.Message)
+}
