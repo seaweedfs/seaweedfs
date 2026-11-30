@@ -18,6 +18,7 @@ func recordPagesAt(t *testing.T, s *WALStore, dir string, pos uint64) uint64 {
 		for i := range p.Entries {
 			p.Entries[i] = chunkRecordEntry{State: 2, Hash: [32]byte{byte(i)}}
 		}
+		p.Candidates, p.PublishedSegment = 3, "seg/v1-0001"
 		if err := writeChunkRecordPage(dir, p); err != nil {
 			t.Fatal(err)
 		}
@@ -148,7 +149,7 @@ func TestCurrentPagesCompleteAfterTheFence(t *testing.T) {
 	dir := chunkRecordDir(path)
 	pos := s.NextLSN() - 1
 	chunks := recordPagesAt(t, s, dir, pos)
-	if err := completeChunkRecord(s, dir, chunkRecordHeader{Epoch: 7, Chunks: chunks, G: pos}); err != nil {
+	if err := completeChunkRecord(s, dir, 7, chunks); err != nil {
 		t.Fatal(err)
 	}
 	marked, epoch := s.ChunkStateMarker()
@@ -174,7 +175,7 @@ func TestRecordHeaderWaitsForTheFence(t *testing.T) {
 		}
 		return nil
 	}
-	if err := completeChunkRecord(s, dir, chunkRecordHeader{Epoch: 7, Chunks: chunks}); err == nil {
+	if err := completeChunkRecord(s, dir, 7, chunks); err == nil {
 		t.Fatal("header written with one slot fenced")
 	}
 	if _, err := os.Stat(filepath.Join(dir, chunkRecordHeaderName)); !errors.Is(err, os.ErrNotExist) {
@@ -190,21 +191,30 @@ func TestDamagedPage(t *testing.T) {
 	pos := s.NextLSN() - 1
 	chunks := recordPagesAt(t, s, dir, pos)
 	page := filepath.Join(dir, chunkRecordPageName(0))
-	b, err := os.ReadFile(page)
-	if err != nil {
-		t.Fatal(err)
+	damage := func() {
+		t.Helper()
+		b, err := os.ReadFile(page)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b[40] ^= 1
+		if err := os.WriteFile(page, b, 0o644); err != nil {
+			t.Fatal(err)
+		}
 	}
-	b[30] ^= 1
-	if err := os.WriteFile(page, b, 0o644); err != nil {
-		t.Fatal(err)
-	}
+	damage()
 	got, err := loadChunkRecord(dir, chunks, true, 7, pos)
 	if err != nil || got.Pages != nil || got.Discarded == "" {
 		t.Fatalf("unfinished record with a damaged page: %+v %v", got, err)
 	}
-	if err := completeChunkRecord(s, dir, chunkRecordHeader{Epoch: 7, Chunks: chunks, G: pos}); err != nil {
+	if err := completeChunkRecord(s, dir, 7, chunks); !errors.Is(err, errChunkRecordNotCurrent) {
+		t.Fatalf("a record with a damaged page was completed: %v", err)
+	}
+	recordPagesAt(t, s, dir, pos)
+	if err := completeChunkRecord(s, dir, 7, chunks); err != nil {
 		t.Fatal(err)
 	}
+	damage()
 	got, err = loadChunkRecord(dir, chunks, true, 7, pos)
 	if err != nil || !got.Complete || len(got.Damaged) != 1 || got.Damaged[0] != 0 {
 		t.Fatalf("complete record with a damaged page: %+v %v", got, err)
@@ -225,7 +235,7 @@ func TestStalePagesAreNeverCompleted(t *testing.T) {
 	crashStore(t, old)
 
 	next := reopenRecovered(t, path)
-	if err := completeChunkRecord(next, dir, chunkRecordHeader{Epoch: 7, Chunks: chunks, G: next.NextLSN() - 1}); err == nil {
+	if err := completeChunkRecord(next, dir, 7, chunks); err == nil {
 		t.Fatal("a header was written over pages that miss an acknowledged write")
 	}
 	if _, err := os.Stat(filepath.Join(dir, chunkRecordHeaderName)); !errors.Is(err, os.ErrNotExist) {
@@ -257,7 +267,7 @@ func TestCompleteRecordAheadOfTheStoreIsNotTrusted(t *testing.T) {
 	dir := chunkRecordDir(path)
 	pos := s.NextLSN() - 1
 	chunks := recordPagesAt(t, s, dir, pos)
-	if err := completeChunkRecord(s, dir, chunkRecordHeader{Epoch: 7, Chunks: chunks, G: pos}); err != nil {
+	if err := completeChunkRecord(s, dir, 7, chunks); err != nil {
 		t.Fatal(err)
 	}
 	if err := writeChunkRecordFile(dir, chunkRecordHeaderName, encodeChunkRecordHeader(chunkRecordHeader{Epoch: 7, Chunks: chunks, G: pos + 5})); err != nil {
@@ -269,5 +279,38 @@ func TestCompleteRecordAheadOfTheStoreIsNotTrusted(t *testing.T) {
 	}
 	if got.Complete || got.Pages != nil {
 		t.Fatalf("a header ahead of the store was trusted: %+v", got)
+	}
+}
+
+// In a complete record a page ahead of the store is damaged; a page behind G
+// is taken (valid through G); the V4 fields round-trip.
+func TestCompleteRecordPagePositions(t *testing.T) {
+	s, path := newMappedCheckpointStoreV3(t)
+	writeSynced(t, s, 1, 2)
+	dir := chunkRecordDir(path)
+	pos := s.NextLSN() - 1
+	chunks := recordPagesAt(t, s, dir, pos)
+	if err := completeChunkRecord(s, dir, 7, chunks); err != nil {
+		t.Fatal(err)
+	}
+	ahead := &chunkRecordPage{Segment: 0, ValidThrough: pos + 1, Entries: make([]chunkRecordEntry, chunkRecordSegmentLen(chunks, 0))}
+	if err := writeChunkRecordPage(dir, ahead); err != nil {
+		t.Fatal(err)
+	}
+	got, err := loadChunkRecord(dir, chunks, true, 7, pos)
+	if err != nil || !got.Complete || len(got.Damaged) != 1 || got.Damaged[0] != 0 {
+		t.Fatalf("page ahead of the store in a complete record: %+v %v", got, err)
+	}
+	behind := &chunkRecordPage{Segment: 0, ValidThrough: pos - 1, Candidates: 9, PublishedSegment: "seg/x", Entries: make([]chunkRecordEntry, chunkRecordSegmentLen(chunks, 0))}
+	if err := writeChunkRecordPage(dir, behind); err != nil {
+		t.Fatal(err)
+	}
+	writeSynced(t, s, 3, 3)
+	got, err = loadChunkRecord(dir, chunks, true, 7, s.NextLSN()-1)
+	if err != nil || !got.Complete || len(got.Damaged) != 0 {
+		t.Fatalf("cold page behind G not taken: %+v %v", got, err)
+	}
+	if p := got.Pages[0]; p.Candidates != 9 || p.PublishedSegment != "seg/x" || p.ValidThrough != pos-1 {
+		t.Fatalf("page fields: %+v", p)
 	}
 }
