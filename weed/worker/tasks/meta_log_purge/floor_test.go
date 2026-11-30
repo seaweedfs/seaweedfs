@@ -119,6 +119,20 @@ func TestOldestLiveCursorIgnoresStaleFiles(t *testing.T) {
 	})
 }
 
+func TestOldestLiveCursorCountsSyncPositions(t *testing.T) {
+	runNow := time.Date(2026, 3, 20, 0, 0, 0, 0, time.UTC)
+	f := newFakeFiler(t)
+	synced := time.Date(2026, 3, 1, 0, 0, 0, 0, time.UTC).UnixNano()
+	f.put(filer.SyncCursorDir, "0000000a-0000000000000001.json", runNow.Add(-time.Hour), `{"ts_ns":`+itoa(synced)+`}`)
+	f.put(filer.SyncCursorDir, "0000000b-0000000000000001.json", runNow.Add(-8*day), `{"ts_ns":1}`)
+	f.withClient(t, func(client filer_pb.SeaweedFilerClient) {
+		got, err := oldestLiveCursorNs(context.Background(), client, runNow, 0)
+		if err != nil || got != synced {
+			t.Fatalf("oldestLiveCursorNs = %d, %v, want %d", got, err, synced)
+		}
+	})
+}
+
 func shardCursor(id int, tsNs int64) string {
 	zero := `"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="`
 	return fmt.Sprintf(`{"version":1,"shard_id":%d,"ts_ns":%d,"rule_set_hash":%s,"promoted_hash":%s}`, id, tsNs, zero, zero)

@@ -44,8 +44,9 @@ func (c *commandFsLogPurge) Help() string {
 	registered with the master by default. Use -filer to restrict it to a
 	subset of the cluster.
 
-	Logs still needed by a filer.conf TTL, an S3 lifecycle rule or a running
-	replay job are kept even when older than -daysAgo, and a filer whose
+	Logs still needed by a filer.conf TTL, an S3 lifecycle rule, a running
+	replay job or a filer.sync reading from the filer (until it has been
+	stopped for 7 days) are kept even when older than -daysAgo, and a filer whose
 	needs cannot be read is not purged. Pass -force to purge them anyway.
 `
 }
