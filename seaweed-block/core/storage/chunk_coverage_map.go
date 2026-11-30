@@ -10,6 +10,33 @@ import (
 
 const coveragePagePayload uint64 = 4000
 
+// Admission for the current eager runtime, not a disk-format limit. Count the
+// logical bitmap and entry/reference tables before allocating any of them.
+// A later paged runtime can lift this without another on-disk format change.
+const coverageShapeBudget uint64 = 1 << 30
+
+func coverageShapeAdmitted(shape mapShapeV3, cb uint64) bool {
+	remaining := coverageShapeBudget
+	take := func(count, width uint64) bool {
+		if width == 0 || count > remaining/width {
+			return false
+		}
+		remaining -= count * width
+		return true
+	}
+	if cb > counterMaxV3-63 || !take(shape.chunks, ((cb+63)/64)*8) || !take(shape.chunks, chunkMapEntryMemoryBytes) {
+		return false
+	}
+	for nodes := shape.pages; ; nodes = (nodes + coverageTreeFanout - 1) / coverageTreeFanout {
+		if !take(nodes, 40) {
+			return false
+		}
+		if nodes <= coverageTreeFanout {
+			return true
+		}
+	}
+}
+
 type coverageMapMetadata struct{ zeroPosition uint64 }
 type coverageMapPreparation struct {
 	format       uint32

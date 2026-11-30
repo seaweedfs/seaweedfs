@@ -2,6 +2,7 @@ package storage
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"testing"
@@ -513,5 +514,61 @@ func TestChunkCoverageHalfFenceReusedMapOpensTheIntactLegacySlot(t *testing.T) {
 	}
 	if string(got) != string(payload) {
 		t.Fatal("legacy fallback lost acknowledged bytes")
+	}
+}
+
+func TestChunkCoveragePreparedReaderRemainsImmutableAfterWrites(t *testing.T) {
+	s, _ := newMappedCheckpointStoreV3(t)
+	s.HoldExtentDrainUntilChunkLayer()
+	if _, err := s.Recover(); err != nil {
+		t.Fatal(err)
+	}
+	var prepared ChunkCoverageReader
+	if err := s.InitializeChunkCoverage(context.Background(), 7, func(uint64, uint64) (ChunkCoverageSeed, error) { return ChunkCoverageSeed{}, nil }, func(view ChunkCoverageReader) error { prepared = view; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Write(1, make([]byte, 4096)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	if c, p, err := s.Coverage(0); err != nil || c != CoverageSome || p != 1 {
+		t.Fatalf("live %d/%d: %v", c, p, err)
+	}
+	if c, p, err := prepared.Coverage(0); err != nil || c != CoverageNone || p != 0 {
+		t.Fatalf("retained prepared view changed: %d/%d: %v", c, p, err)
+	}
+}
+
+func TestChunkCoverageRejectsRehashedImpossibleBitmapGeometry(t *testing.T) {
+	s, _ := newMappedCheckpointStoreV3(t)
+	s.HoldExtentDrainUntilChunkLayer()
+	if _, err := s.Recover(); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.InitializeChunkCoverage(context.Background(), 7, func(uint64, uint64) (ChunkCoverageSeed, error) { return ChunkCoverageSeed{}, nil }, coverageNoPages); err != nil {
+		t.Fatal(err)
+	}
+	d := s.v3.pub.current()
+	const impossibleChunkBlocks = uint64(1) << 63
+	// Stop the red before exercising the allocator: the old admission accepts
+	// petabytes of references here. This assertion is the safe negative control.
+	if shape, err := mapShapeForV3(d, impossibleChunkBlocks); err == nil {
+		t.Fatalf("impossible allocation admitted: %+v", shape)
+	}
+	root := make([]byte, 4096)
+	if _, err := s.v3.ownedMap.fd.ReadAt(root, int64(d.MapRootLocator)); err != nil {
+		t.Fatal(err)
+	}
+	binary.LittleEndian.PutUint64(root[56:], impossibleChunkBlocks)
+	hash := mapDigestV3(mapRootDomainV3, root[:4064])
+	copy(root[4064:], hash[:])
+	d.MapRootHash = hash
+	if _, err := s.v3.ownedMap.fd.WriteAt(root, int64(d.MapRootLocator)); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := readChunkLSNMapV3(s.v3.ownedMap.fd, d, impossibleChunkBlocks); !errors.Is(err, ErrMapInvalid) {
+		t.Fatalf("rehashed impossible root answered %v", err)
 	}
 }

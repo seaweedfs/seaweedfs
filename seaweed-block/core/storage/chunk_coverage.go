@@ -31,9 +31,18 @@ type ChunkCoverageSeed struct {
 // ChunkCoverageReader is the atomic read seam shared by the live store and an
 // immutable prepared bitmap. The prepared view lets the caller persist record
 // pages before the store publishes its one-way descriptor fence.
+// A read costs O(1), performs no I/O and returns coverage and position together.
+// The live store takes lifecycle/store read locks; the prepared reader takes no
+// locks and remains immutable after the callback returns. Bounds, unavailable
+// recovery/initialization and latched store faults are errors, never CoverageNone.
 type ChunkCoverageReader interface {
 	Coverage(chunk uint64) (LocalCoverage, uint64, error)
 }
+
+var (
+	_ ChunkCoverageReader = (*WALStore)(nil)
+	_ ChunkCoverageReader = chunkCoverageSnapshot{}
+)
 
 type chunkCoverageSnapshot struct {
 	entries  []chunkLSNEntryV3
@@ -196,7 +205,7 @@ func (s *WALStore) InitializeChunkCoverage(ctx context.Context, epoch uint64, se
 		return err
 	}
 	prepared := &preparedMapPublicationV3{candidate: candidate, proof: proof}
-	if err := preparePages(chunkCoverageSnapshot{entries: entries, position: position}); err != nil {
+	if err := preparePages(chunkCoverageSnapshot{entries: append([]chunkLSNEntryV3(nil), entries...), position: position}); err != nil {
 		prepared.abandonV3()
 		return err
 	}

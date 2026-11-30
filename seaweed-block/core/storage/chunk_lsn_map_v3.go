@@ -67,6 +67,9 @@ func mapShapeForV3(d descriptorV3, cb uint64) (mapShapeV3, error) {
 	}
 	if d.MapFormatID == mapFormatIDCoverage {
 		s.raw, s.aligned = 4096, 4096
+		if !coverageShapeAdmitted(s, cb) {
+			return s, ErrMapInvalid
+		}
 		return s, nil
 	}
 	s.raw = 120 + 40*s.pages

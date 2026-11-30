@@ -53,8 +53,8 @@ domains. A zero locator AND zero hash is a virtual subtree: every entry has
 the root's default position, Unknown true, and no local bits. A physical page
 at locator zero has a nonzero hash. Virtual references pin no file extent.
 
-Unchanged leaves and index branches are shared across roots. New pages are
-synced before their root, and the root is synced before descriptor publication.
+Unchanged leaves and index branches are shared across roots. New leaves are
+synced first; index pages and the root share the final sync before descriptor publication.
 A captured bitmap's data file is synced before preparing its metadata pages.
 
 ## Qualification boundary
@@ -64,7 +64,11 @@ are integrated and qualified. This draft implements recovery, initialization,
 WAL write/replay, and checkpoint observations. Fill/BASE bitmap updates and
 metadata-only persistence still need integration. The disk tree allows bounded
 fanout, but the current runtime retains full entry/reference arrays and scans
-them during preparation. No proportional runtime cost or scale claim is made.
+them during preparation. No proportional runtime cost or scale claim is made. Before allocation, eager
+runtime admission limits the combined logical bitmap and entry/reference tables
+to a 1-GiB shape estimate. This is a runtime guard, not an on-disk format limit
+or a total resident-memory promise; larger geometry refuses with ErrMapInvalid
+until a paged implementation is qualified.
 
 ## Open half-fence recovery premise
 
