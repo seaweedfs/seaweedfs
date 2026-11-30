@@ -3,6 +3,7 @@ package broker
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer_client"
@@ -59,7 +60,8 @@ type MessageQueueBroker struct {
 	currentFiler      pb.ServerAddress
 	localTopicManager *topic.LocalTopicManager
 	PubBalancer       *pub_balancer.PubBalancer
-	lockAsBalancer    *cluster.LiveLock
+	// nil until a filer is found to hold the balancer election on
+	lockAsBalancer atomic.Pointer[cluster.LiveLock]
 	// TODO: Add native offset management to broker
 	// ASSUMPTION: BrokerOffsetManager handles all partition offset assignment
 	offsetManager  *BrokerOffsetManager
@@ -149,10 +151,10 @@ func NewMessageBroker(option *MessageQueueBrokerOption, grpcDialOption grpc.Dial
 		newBrokerBalancerCh := make(chan string, 1)
 		lockClient := cluster.NewLockClient(grpcDialOption, filer)
 		lockClient.TokenSource = security.FilerAdminToken
-		mqBroker.lockAsBalancer = lockClient.StartLongLivedLock(pub_balancer.LockBrokerBalancer, string(self), func(newLockOwner string) {
-			glog.V(0).Infof("broker %s found balanacer %s", self, newLockOwner)
+		mqBroker.lockAsBalancer.Store(lockClient.StartLongLivedLock(pub_balancer.LockBrokerBalancer, string(self), func(newLockOwner string) {
+			glog.V(0).Infof("broker %s found balancer %s", self, newLockOwner)
 			newBrokerBalancerCh <- newLockOwner
-		}, lock_manager.LiveLockTTL)
+		}, lock_manager.LiveLockTTL))
 		mqBroker.KeepConnectedToBrokerBalancer(newBrokerBalancerCh)
 	}()
 

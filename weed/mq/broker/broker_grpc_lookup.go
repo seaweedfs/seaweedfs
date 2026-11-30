@@ -19,7 +19,7 @@ import (
 // LookupTopicBrokers returns the brokers that are serving the topic
 func (b *MessageQueueBroker) LookupTopicBrokers(ctx context.Context, request *mq_pb.LookupTopicBrokersRequest) (resp *mq_pb.LookupTopicBrokersResponse, err error) {
 	if !b.isLockOwner() {
-		proxyErr := b.withBrokerClient(false, pb.ServerAddress(b.lockAsBalancer.LockOwner()), func(client mq_pb.SeaweedMessagingClient) error {
+		proxyErr := b.withBalancerClient(func(client mq_pb.SeaweedMessagingClient) error {
 			resp, err = client.LookupTopicBrokers(ctx, request)
 			return nil
 		})
@@ -52,8 +52,7 @@ func (b *MessageQueueBroker) ListTopics(ctx context.Context, request *mq_pb.List
 	glog.V(4).Infof("📋 ListTopics called, isLockOwner=%v", b.isLockOwner())
 
 	if !b.isLockOwner() {
-		glog.V(4).Infof("📋 ListTopics proxying to lock owner: %s", b.lockAsBalancer.LockOwner())
-		proxyErr := b.withBrokerClient(false, pb.ServerAddress(b.lockAsBalancer.LockOwner()), func(client mq_pb.SeaweedMessagingClient) error {
+		proxyErr := b.withBalancerClient(func(client mq_pb.SeaweedMessagingClient) error {
 			resp, err = client.ListTopics(ctx, request)
 			return nil
 		})
@@ -190,7 +189,7 @@ func (b *MessageQueueBroker) TopicExists(ctx context.Context, request *mq_pb.Top
 	if !b.isLockOwner() {
 		var resp *mq_pb.TopicExistsResponse
 		var err error
-		proxyErr := b.withBrokerClient(false, pb.ServerAddress(b.lockAsBalancer.LockOwner()), func(client mq_pb.SeaweedMessagingClient) error {
+		proxyErr := b.withBalancerClient(func(client mq_pb.SeaweedMessagingClient) error {
 			resp, err = client.TopicExists(ctx, request)
 			return nil
 		})
@@ -276,7 +275,7 @@ func (b *MessageQueueBroker) TopicExists(ctx context.Context, request *mq_pb.Top
 // GetTopicConfiguration returns the complete configuration of a topic including schema and partition assignments
 func (b *MessageQueueBroker) GetTopicConfiguration(ctx context.Context, request *mq_pb.GetTopicConfigurationRequest) (resp *mq_pb.GetTopicConfigurationResponse, err error) {
 	if !b.isLockOwner() {
-		proxyErr := b.withBrokerClient(false, pb.ServerAddress(b.lockAsBalancer.LockOwner()), func(client mq_pb.SeaweedMessagingClient) error {
+		proxyErr := b.withBalancerClient(func(client mq_pb.SeaweedMessagingClient) error {
 			resp, err = client.GetTopicConfiguration(ctx, request)
 			return nil
 		})
@@ -320,7 +319,7 @@ func (b *MessageQueueBroker) GetTopicConfiguration(ctx context.Context, request 
 // GetTopicPublishers returns the active publishers for a topic
 func (b *MessageQueueBroker) GetTopicPublishers(ctx context.Context, request *mq_pb.GetTopicPublishersRequest) (resp *mq_pb.GetTopicPublishersResponse, err error) {
 	if !b.isLockOwner() {
-		proxyErr := b.withBrokerClient(false, pb.ServerAddress(b.lockAsBalancer.LockOwner()), func(client mq_pb.SeaweedMessagingClient) error {
+		proxyErr := b.withBalancerClient(func(client mq_pb.SeaweedMessagingClient) error {
 			resp, err = client.GetTopicPublishers(ctx, request)
 			return nil
 		})
@@ -374,7 +373,7 @@ func (b *MessageQueueBroker) GetTopicPublishers(ctx context.Context, request *mq
 // GetTopicSubscribers returns the active subscribers for a topic
 func (b *MessageQueueBroker) GetTopicSubscribers(ctx context.Context, request *mq_pb.GetTopicSubscribersRequest) (resp *mq_pb.GetTopicSubscribersResponse, err error) {
 	if !b.isLockOwner() {
-		proxyErr := b.withBrokerClient(false, pb.ServerAddress(b.lockAsBalancer.LockOwner()), func(client mq_pb.SeaweedMessagingClient) error {
+		proxyErr := b.withBalancerClient(func(client mq_pb.SeaweedMessagingClient) error {
 			resp, err = client.GetTopicSubscribers(ctx, request)
 			return nil
 		})
@@ -434,8 +433,4 @@ func (b *MessageQueueBroker) GetTopicSubscribers(ctx context.Context, request *m
 	return &mq_pb.GetTopicSubscribersResponse{
 		Subscribers: subscribers,
 	}, nil
-}
-
-func (b *MessageQueueBroker) isLockOwner() bool {
-	return pb.ServerAddress(b.lockAsBalancer.LockOwner()).Equals(b.option.BrokerAddress())
 }
