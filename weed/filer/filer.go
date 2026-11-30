@@ -1174,9 +1174,10 @@ func (f *Filer) FindEntryWithoutRemoteFetch(ctx context.Context, p util.FullPath
 // transaction. A replacement must account for its chunks and hard links and
 // publish its deletion after commit: once overwritten, no later lookup can
 // discover it for expiry cleanup. Ordinary lookups still see it as absent.
+// A miss the store itself answered is not read again.
 func (f *Filer) FindEntryForOverwrite(ctx context.Context, p util.FullPath) (*Entry, error) {
-	entry, err := f.FindEntry(ctx, p)
-	if errors.Is(err, filer_pb.ErrNotFound) && ctx.Value(storeTransactionKey{}) != nil {
+	entry, fromStore, err := f.findEntry(ctx, p)
+	if errors.Is(err, filer_pb.ErrNotFound) && !fromStore && ctx.Value(storeTransactionKey{}) != nil {
 		return f.Store.FindEntry(ctx, p)
 	}
 	return entry, err

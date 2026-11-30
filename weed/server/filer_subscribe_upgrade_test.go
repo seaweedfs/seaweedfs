@@ -43,7 +43,7 @@ func TestSubscribeMetadataLocalStreamEndsWhenRemotePeerAppears(t *testing.T) {
 	waitForEvents(t, r, []int64{localTs}, 3*time.Second)
 
 	// The master announces a second filer, as OnPeerUpdate does in production.
-	ma.TrackPeerForTesting(testPeerAddress)
+	trackPeerOnStore(ma, testPeerAddress)
 
 	// The local stream must end so the client reconnects to the aggregated path.
 	select {
@@ -72,7 +72,7 @@ func TestSubscribeMetadataAggregatedPathAfterPeerArrival(t *testing.T) {
 	r := h.subscribeAggregated(0)
 	waitForEvents(t, r, []int64{localTs}, 3*time.Second)
 
-	ma.TrackPeerForTesting(testPeerAddress)
+	trackPeerOnStore(ma, testPeerAddress)
 	select {
 	case <-r.done:
 	case <-time.After(5 * time.Second):
