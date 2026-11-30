@@ -450,7 +450,7 @@ func TestCloseOfTargetDuringRefusedRenamePublishes(t *testing.T) {
 		wfs.ReleaseHandle(FileHandleId(dst.Fh))
 		closed <- st
 	}()
-	waitAttributeReadFrame(t, "doFlush", "AcquireLock")
+	waitForHandleLockWaiter(t, "doFlush")
 	releaseRename()
 
 	if st := waitStatus(t, "Rename", renamed); st == fuse.OK {
