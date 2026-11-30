@@ -135,7 +135,7 @@ func filterCompactionBinsByPlan(bins []compactionBin, config Config, plan *compa
 
 	filtered := make([]compactionBin, 0, len(bins))
 	for _, bin := range bins {
-		if bin.TotalSize <= config.SortMaxInputBytes {
+		if bin.DropOnly || bin.TotalSize <= config.SortMaxInputBytes {
 			filtered = append(filtered, bin)
 		}
 	}

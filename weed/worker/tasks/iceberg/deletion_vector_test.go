@@ -571,3 +571,16 @@ func TestDetectSkipsDeletesWhenApplyDeletesOff(t *testing.T) {
 		t.Fatalf("candidates = %d, want 0: execution skips this table", len(tables))
 	}
 }
+
+// A drop-only bin reads nothing, so the sort input cap does not apply to it.
+func TestSortInputCapKeepsDropOnlyBin(t *testing.T) {
+	config := Config{SortMaxInputBytes: 100}
+	plan := &compactionRewritePlan{strategy: "sort"}
+	bins := filterCompactionBinsByPlan([]compactionBin{
+		{TotalSize: 1000, DropOnly: true},
+		{TotalSize: 1000},
+	}, config, plan)
+	if len(bins) != 1 || !bins[0].DropOnly {
+		t.Fatalf("bins = %+v, want only the drop-only bin", bins)
+	}
+}
