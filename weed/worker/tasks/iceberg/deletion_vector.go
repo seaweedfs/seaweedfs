@@ -235,7 +235,12 @@ func buildDeleteHeavyBins(entries []iceberg.ManifestEntry, dvs *deletionVectorSe
 			continue
 		}
 		g.rewrite = append(g.rewrite, entry)
-		g.live[df.FilePath()] = int64(float64(df.FileSizeBytes()) * (1 - share))
+		live := int64(float64(df.FileSizeBytes()) * (1 - share))
+		if share >= 1 {
+			// the count says every row, the positions do not: count the whole file
+			live = df.FileSizeBytes()
+		}
+		g.live[df.FilePath()] = live
 	}
 	sort.Strings(order)
 

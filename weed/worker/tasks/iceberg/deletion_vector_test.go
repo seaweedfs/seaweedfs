@@ -701,3 +701,32 @@ func TestCompactSkipsVectorOfFileAtTargetSize(t *testing.T) {
 		t.Fatal("read the vector of a file no bin can take")
 	}
 }
+
+// A file whose count says every row is deleted but whose positions do not is
+// rewritten, and packs by its whole size rather than by zero live bytes.
+func TestDeleteHeavyBinsCountWholeFileWhenPositionsDisagree(t *testing.T) {
+	dvs := &deletionVectorSet{cardinality: map[string]int64{}, positions: map[string][]int64{}}
+	var entries []iceberg.ManifestEntry
+	for _, name := range []string{"a.parquet", "b.parquet"} {
+		dfb, err := iceberg.NewDataFileBuilder(*iceberg.UnpartitionedSpec, iceberg.EntryContentData, "data/"+name,
+			iceberg.ParquetFile, map[int]any{}, nil, nil, 4, 75)
+		if err != nil {
+			t.Fatalf("build data file: %v", err)
+		}
+		snapID := int64(1)
+		entries = append(entries, iceberg.NewManifestEntry(iceberg.EntryStatusADDED, &snapID, nil, nil, dfb.Build()))
+		key, err := normalizeIcebergPath("data/"+name, "test-bucket", "ns/tbl")
+		if err != nil {
+			t.Fatal(err)
+		}
+		dvs.cardinality[key] = 4
+		dvs.positions[key] = []int64{4, 5, 6, 7}
+	}
+	bins, err := buildDeleteHeavyBins(entries, dvs, 100, 0, nil, "test-bucket", "ns/tbl")
+	if err != nil {
+		t.Fatalf("buildDeleteHeavyBins: %v", err)
+	}
+	if len(bins) != 2 || bins[0].DropOnly || bins[1].DropOnly {
+		t.Fatalf("bins = %+v, want two rewrite bins of one file each", bins)
+	}
+}
