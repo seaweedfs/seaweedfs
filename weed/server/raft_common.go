@@ -75,3 +75,19 @@ func EnsureTopologyId(topo *topology.Topology, checkLeaderFn func() bool, persis
 		break
 	}
 }
+
+// EnsureStartedAt records when the cluster started, once. A cluster that
+// predates the record gets the time its first upgraded leader runs this.
+func EnsureStartedAt(topo *topology.Topology, checkLeaderFn func() bool, persistFn func(*topology.MaxVolumeIdCommand) error) {
+	for topo.GetStartedAt() == 0 {
+		if !checkLeaderFn() {
+			return
+		}
+		command := topology.NewMaxVolumeIdCommand(topo.GetMaxVolumeId(), topo.GetTopologyId())
+		command.StartedAt = time.Now().Unix()
+		if err := persistFn(command); err != nil {
+			glog.Errorf("failed to record cluster StartedAt, will retry: %v", err)
+			time.Sleep(time.Second)
+		}
+	}
+}
