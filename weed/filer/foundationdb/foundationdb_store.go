@@ -766,6 +766,39 @@ func (store *FoundationDBStore) KvGet(ctx context.Context, key []byte) ([]byte, 
 	return data, nil
 }
 
+// KvBatchGet issues every read of one transaction before it waits for any.
+func (store *FoundationDBStore) KvBatchGet(ctx context.Context, keys [][]byte) (map[string][]byte, error) {
+	read := func(rtr fdb.ReadTransaction) (interface{}, error) {
+		futures := make([]fdb.FutureByteSlice, len(keys))
+		for i, key := range keys {
+			futures[i] = rtr.Get(store.kvDir.Pack(tuple.Tuple{key}))
+		}
+		values := make(map[string][]byte, len(keys))
+		for i, future := range futures {
+			data, err := future.Get()
+			if err != nil {
+				return nil, err
+			}
+			if data != nil {
+				values[string(keys[i])] = data
+			}
+		}
+		return values, nil
+	}
+
+	var result interface{}
+	var err error
+	if tx, exists := store.getTransactionFromContext(ctx); exists {
+		result, err = read(tx)
+	} else {
+		result, err = store.database.ReadTransact(read)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("kv batch get: %w", err)
+	}
+	return result.(map[string][]byte), nil
+}
+
 func (store *FoundationDBStore) KvDelete(ctx context.Context, key []byte) error {
 	fdbKey := store.kvDir.Pack(tuple.Tuple{key})
 
