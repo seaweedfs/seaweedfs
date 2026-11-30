@@ -98,8 +98,10 @@ type ChunkCutStatsBody struct {
 	BarrierCopyChunks  int    `json:"barrierCopyChunks"`
 	BarrierOverBound   bool   `json:"barrierOverBound"` // always false in production: its bound is set only by legacy test fixtures
 
-	// The commit's manifest work (ManifestNs is its time): HEAD's roots and
-	// segments read, the roots and segments written, and their bytes.
+	// The attempt's manifest work, counted as each piece completes: HEAD's
+	// roots and segments read (the commit check's and any HEAD re-read's), and
+	// the roots and segments sent (an object already present sends nothing)
+	// with their bytes. ManifestNs is the commit check's share of that time.
 	ManifestRootReads     int64 `json:"manifestRootReads"`
 	ManifestSegmentReads  int64 `json:"manifestSegmentReads"`
 	ManifestRootWrites    int64 `json:"manifestRootWrites"`

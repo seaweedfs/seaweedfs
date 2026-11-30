@@ -456,9 +456,11 @@ type chunkCutStats struct {
 	BarrierCopyChunks int
 	BarrierOverBound  bool
 
-	// The commit's manifest work, as the remote counts it: HEAD's roots and
-	// segments read, and the roots and segments written with their bytes
-	// (ManifestNs is its time: the manifest read and the segment writes).
+	// The attempt's manifest work, as the remote counts it when each piece
+	// completes: HEAD's roots and segments read (the commit check's and any
+	// HEAD re-read's), and the roots and segments sent (an acknowledged create;
+	// an object already present sends nothing) with their bytes. ManifestNs is
+	// the commit check's share of that time.
 	ManifestRootReads     int64
 	ManifestSegmentReads  int64
 	ManifestRootWrites    int64

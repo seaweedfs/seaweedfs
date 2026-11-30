@@ -847,9 +847,6 @@ func (l *chunkLayerImpl) captureLocked(ctx context.Context, detach bool) (res ch
 			st.CandidateNs += time.Since(scanStart).Nanoseconds()
 		}
 		st.TotalNs = time.Since(start).Nanoseconds()
-		// The manifest read and the segment writes run inside the commit
-		// check, outside every other measured part: their time is ManifestNs.
-		st.ManifestNs = work.spans[CutManifestRead].Load() + work.spans[CutSegmentWrites].Load()
 		st.ManifestRootReads, st.ManifestSegmentReads = work.counts[CountRootReads].Load(), work.counts[CountSegmentReads].Load()
 		st.ManifestRootWrites, st.ManifestSegmentWrites = work.counts[CountRootWrites].Load(), work.counts[CountSegmentWrites].Load()
 		st.ManifestBytesWritten = work.counts[CountManifestBytesWritten].Load()
@@ -1231,7 +1228,13 @@ func (l *chunkLayerImpl) captureLocked(ctx context.Context, detach bool) (res ch
 	expected := chunkHeadVersion{Gen: baseHead.Gen, Epoch: baseHead.Epoch}
 	// A lookup failure writes nothing and leaves the session open; the dirty
 	// set returns for the next cut.
-	if err := l.checkCommitFirst(ctx, expected, next); err != nil {
+	// ManifestNs is the manifest work of the commit check only: the check
+	// runs outside every other measured part, while a HEAD re-read (a
+	// settlement) reads the manifest inside HeadReadbackNs.
+	manifestBefore := work.spans[CutManifestRead].Load() + work.spans[CutSegmentWrites].Load()
+	checkErr := l.checkCommitFirst(ctx, expected, next)
+	st.ManifestNs += work.spans[CutManifestRead].Load() + work.spans[CutSegmentWrites].Load() - manifestBefore
+	if err := checkErr; err != nil {
 		l.requeueCut(all)
 		return chunkCutResult{}, fmt.Errorf("storage: commit check: %w: %w", errChunkRemoteUnavailable, err)
 	}

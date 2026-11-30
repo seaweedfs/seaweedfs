@@ -882,10 +882,7 @@ func (l *LayoutRemote) deltaLocked(ctx context.Context, h layout.Head, changes m
 // this session, so the commit finds them prepared.
 func (l *LayoutRemote) writeDeltaRootLocked(ctx context.Context, plan layout.CommitPlan) error {
 	defer storage.MeasureCutWork(ctx, storage.CutSegmentWrites)()
-	_, err := layout.PrepareRootDelta(ctx, l.st, plan.RootObject(), plan.Segments(), l.session)
-	if err == nil {
-		countManifestWrites(ctx, plan.RootObject(), plan.Segments())
-	}
+	_, err := layout.PrepareRootDelta(ctx, manifestSends{l.st}, plan.RootObject(), plan.Segments(), l.session)
 	return layoutRemoteErr(err)
 }
 
@@ -897,28 +894,31 @@ func (l *LayoutRemote) writeRootLocked(ctx context.Context, next map[uint64]layo
 	if err != nil {
 		return err
 	}
-	_, err = layout.PrepareRoot(ctx, l.st, root, segs, l.session)
-	if err == nil {
-		countManifestWrites(ctx, root, segs)
-	}
+	_, err = layout.PrepareRoot(ctx, manifestSends{l.st}, root, segs, l.session)
 	return layoutRemoteErr(err)
 }
 
-// countManifestWrites counts a commit's prepared manifest objects: each
-// segment it ensured (written, or found already written by this volume) and
-// the root, with their bytes. A full commit ensures every segment; a commit
-// by change only the changed shards' new ones.
-func countManifestWrites(ctx context.Context, root layout.Root, segs map[layout.SegName][]byte) {
-	var bytes int64
-	for _, b := range segs {
-		bytes += int64(len(b))
+// manifestSends counts each root and segment object a commit actually sends
+// (an acknowledged Create, with its bytes) as it completes. An object already
+// present costs no Create and counts nothing; a Create whose answer is lost
+// is not counted (its outcome is unknown).
+type manifestSends struct{ layout.ObjectStore }
+
+func (m manifestSends) Create(ctx context.Context, rel string, data []byte, session string) error {
+	err := m.ObjectStore.Create(ctx, rel, data, session)
+	if err != nil {
+		return err
 	}
-	if rb, err := root.Encode(); err == nil {
-		bytes += int64(len(rb))
+	switch {
+	case strings.HasPrefix(rel, layout.SegDir+"/"):
+		storage.CountCutWork(ctx, storage.CountSegmentWrites, 1)
+	case strings.HasPrefix(rel, layout.RootDir+"/"):
+		storage.CountCutWork(ctx, storage.CountRootWrites, 1)
+	default:
+		return nil
 	}
-	storage.CountCutWork(ctx, storage.CountSegmentWrites, int64(len(segs)))
-	storage.CountCutWork(ctx, storage.CountRootWrites, 1)
-	storage.CountCutWork(ctx, storage.CountManifestBytesWritten, bytes)
+	storage.CountCutWork(ctx, storage.CountManifestBytesWritten, int64(len(data)))
+	return nil
 }
 
 // Begin opens the cut's session on HEAD (the kernel's Begin), or replays
