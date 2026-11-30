@@ -28,8 +28,9 @@ import (
 func TestFencingRoundHealContinuesThePrimary(t *testing.T) { fencingRoundHeal(t, false) }
 
 // TestFencingRoundSurvivorRejoins is the same scenario carried one step
-// further: once r3 can persist again, both replicas serve r1 at epoch 2
-// (healthy peers of the primary), even across a short host scheduling pause.
+// further: once r3 can persist again, both replicas serve r1 as healthy
+// peers of the primary, even across a short host scheduling pause (at
+// epoch 2, or later when the pause made the gate fence r1 once more).
 func TestFencingRoundSurvivorRejoins(t *testing.T) { fencingRoundHeal(t, true) }
 
 func fencingRoundHeal(t *testing.T, rejoin bool) {
@@ -184,7 +185,29 @@ func fencingRoundHeal(t *testing.T, rejoin bool) {
 	if err := r1.d.proc.Signal(syscall.SIGCONT); err != nil {
 		t.Fatal(err)
 	}
-	waitPeersHealthy(t, r1.status, 2)
+	// The property is the rejoin: both replicas serve r1 as healthy peers,
+	// r1 stays the primary, and nothing written is lost. The epoch is not
+	// part of it: on a loaded host the resumed r1 may answer the gate's probe
+	// not ready, and the gate then fences once more and continues r1 at the
+	// next epoch, which is the designed answer to a primary that is not
+	// ready, not a failure of the rejoin.
+	epoch := statusEpoch(t, r1.status)
+	if epoch < 2 {
+		t.Fatalf("r1 is at epoch %d after its heal at 2", epoch)
+	}
+	if epoch > 2 {
+		t.Logf("a further fencing round continued r1 at epoch %d after the pause", epoch)
+	}
+	h.waitPrimaryAt(t, r1.status, epoch)
+	waitPeersHealthy(t, r1.status, epoch)
+	if master.has("direct_reassign=r2") || master.has("direct_reassign=r3") {
+		t.Fatal("a replica was promoted instead of r1 being continued")
+	}
+	c = dialNVMe(t, r1.nvme, plannedHandoffNQN)
+	defer c.close()
+	if got := c.read(t, 0, 8192); !bytes.Equal(got, append(append([]byte(nil), a...), b...)) {
+		t.Fatal("blocks A and B did not read back after the rejoin")
+	}
 }
 
 // statusEpoch is the epoch a host's /status reports.
