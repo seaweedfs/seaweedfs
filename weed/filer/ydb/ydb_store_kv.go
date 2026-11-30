@@ -65,6 +65,56 @@ func (store *YdbStore) KvGet(ctx context.Context, key []byte) (value []byte, err
 	return value, nil
 }
 
+// kvBatchGetSize bounds the keys of one query.
+const kvBatchGetSize = 256
+
+func (store *YdbStore) KvBatchGet(ctx context.Context, keys [][]byte) (map[string][]byte, error) {
+	values := make(map[string][]byte, len(keys))
+	for start := 0; start < len(keys); start += kvBatchGetSize {
+		batch := keys[start:min(start+kvBatchGetSize, len(keys))]
+		asked := make(map[[2]string][]string, len(batch))
+		tuples := make([]types.Value, len(batch))
+		for i, key := range batch {
+			dirStr, dirHash, name := abstract_sql.GenDirAndName(key)
+			pair := [2]string{dirStr, name}
+			asked[pair] = append(asked[pair], string(key))
+			tuples[i] = types.TupleValue(types.Int64Value(dirHash), types.UTF8Value(dirStr), types.UTF8Value(name))
+		}
+		err := store.DB.Query().Do(ctx, func(ctx context.Context, s query.Session) error {
+			res, err := s.Query(ctx, *withPragma(&store.tablePathPrefix, findBatchQuery),
+				query.WithParameters(table.NewQueryParameters(
+					table.ValueParam("$keys", types.ListValue(tuples...)))), roQC)
+			if err != nil {
+				return fmt.Errorf("kv batch get execute: %v", err)
+			}
+			defer func() { _ = res.Close(ctx) }()
+			for rs, err := range res.ResultSets(ctx) {
+				if err != nil {
+					return err
+				}
+				for row, err := range rs.Rows(ctx) {
+					if err != nil {
+						return err
+					}
+					var dirStr, name string
+					var value []byte
+					if err := row.Scan(&dirStr, &name, &value); err != nil {
+						return fmt.Errorf("kv batch get scan: %v", err)
+					}
+					for _, key := range asked[[2]string{dirStr, name}] {
+						values[key] = value
+					}
+				}
+			}
+			return nil
+		}, query.WithIdempotent())
+		if err != nil {
+			return nil, err
+		}
+	}
+	return values, nil
+}
+
 func (store *YdbStore) KvDelete(ctx context.Context, key []byte) (err error) {
 	dirStr, dirHash, name := abstract_sql.GenDirAndName(key)
 	return store.DB.Query().Do(ctx, func(ctx context.Context, s query.Session) (err error) {

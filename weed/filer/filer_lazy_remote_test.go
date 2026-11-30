@@ -107,6 +107,10 @@ func (s *stubFilerStore) KvGet(_ context.Context, key []byte) ([]byte, error) {
 	}
 	return append([]byte(nil), value...), nil
 }
+
+func (s *stubFilerStore) KvBatchGet(ctx context.Context, keys [][]byte) (map[string][]byte, error) {
+	return KvGetEach(ctx, s.KvGet, keys, 1)
+}
 func (s *stubFilerStore) KvDelete(_ context.Context, key []byte) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()

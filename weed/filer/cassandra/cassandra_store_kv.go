@@ -41,6 +41,14 @@ func (store *CassandraStore) KvGet(ctx context.Context, key []byte) (data []byte
 	return data, nil
 }
 
+// KvBatchGet runs the reads concurrently: CQL has no read of several
+// partitions that is cheaper than one query each.
+func (store *CassandraStore) KvBatchGet(ctx context.Context, keys [][]byte) (map[string][]byte, error) {
+	return filer.KvGetEach(ctx, store.KvGet, keys, kvBatchGetConcurrency)
+}
+
+const kvBatchGetConcurrency = 16
+
 func (store *CassandraStore) KvDelete(ctx context.Context, key []byte) (err error) {
 	dir, name := genDirAndName(key)
 

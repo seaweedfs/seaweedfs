@@ -46,16 +46,29 @@ func AllocationSize(size int) int {
 	return size
 }
 
-func Allocate(size int) []byte {
+// SlotPool serves the slots through gRPC's mem.BufferPool interface. Buffers are not zeroed.
+type SlotPool struct{}
+
+func (SlotPool) Get(size int) *[]byte {
 	if pool, found := getSlotPool(size); found {
-		slab := *pool.Get().(*[]byte)
-		return slab[:size]
+		buf := pool.Get().(*[]byte)
+		*buf = (*buf)[:size]
+		return buf
 	}
-	return make([]byte, size)
+	buf := make([]byte, size)
+	return &buf
+}
+
+func (SlotPool) Put(buf *[]byte) {
+	if pool, found := getSlotPool(cap(*buf)); found && cap(*buf) == AllocationSize(cap(*buf)) {
+		pool.Put(buf)
+	}
+}
+
+func Allocate(size int) []byte {
+	return *SlotPool{}.Get(size)
 }
 
 func Free(buf []byte) {
-	if pool, found := getSlotPool(cap(buf)); found {
-		pool.Put(&buf)
-	}
+	SlotPool{}.Put(&buf)
 }

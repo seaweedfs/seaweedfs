@@ -467,36 +467,27 @@ const hardLinkBatchSize = 256
 // Read as each entry arrives, that is a round trip to the store for every
 // hard-linked name, made one after the other while the store iterates: a
 // directory of hard-linked files lists many times slower than one of plain
-// files. Where the store that lists is the default store, which holds the
-// records, and reads KV keys in batches (KvBatchReader), the entries from the
-// first hard-linked one on wait, up to hardLinkBatchSize of them, and their
-// records are read together. The caller gets the entries in the order the
-// store lists them either way.
+// files. Instead the entries from the first hard-linked one on wait, up to
+// hardLinkBatchSize of them, and their records are read together with
+// KvBatchGet. Every store's listing hands over an *Entry of its own for each
+// name, so the entries can wait. The caller gets them in the order the store
+// lists them.
 type hardLinkListing struct {
 	fsw    *FilerStoreWrapper
 	ctx    context.Context
 	each   ListEachEntryFunc
-	reader KvBatchReader // nil: a record is read when its entry arrives
-	held   []*Entry      // waiting for their records; the first has a hard link
-	last   string        // the name of the last entry handed on
-	ended  bool          // each ended the listing or failed
-	passed bool          // each ended it at an entry with others waiting behind
+	held   []*Entry // waiting for their records; the first has a hard link
+	last   string   // the name of the last entry handed on
+	ended  bool     // each ended the listing or failed
+	passed bool     // each ended it at an entry with others waiting behind
 }
 
-func (fsw *FilerStoreWrapper) newHardLinkListing(ctx context.Context, actualStore FilerStore, eachEntryFunc ListEachEntryFunc) *hardLinkListing {
-	listing := &hardLinkListing{fsw: fsw, ctx: ctx, each: eachEntryFunc}
-	if actualStore == fsw.defaultStore {
-		listing.reader, _ = actualStore.(KvBatchReader)
-	}
-	return listing
+func (fsw *FilerStoreWrapper) newHardLinkListing(ctx context.Context, eachEntryFunc ListEachEntryFunc) *hardLinkListing {
+	return &hardLinkListing{fsw: fsw, ctx: ctx, each: eachEntryFunc}
 }
 
 // add takes the next entry of the store's listing.
 func (l *hardLinkListing) add(entry *Entry) (bool, error) {
-	if l.reader == nil {
-		l.fsw.maybeReadHardLink(l.ctx, entry)
-		return l.handOn(entry)
-	}
 	if len(l.held) == 0 && len(entry.HardLinkId) == 0 {
 		return l.handOn(entry)
 	}
@@ -523,14 +514,14 @@ func (l *hardLinkListing) release() (bool, error) {
 			keys = append(keys, entry.HardLinkId)
 		}
 	}
-	records, batchErr := l.reader.KvBatchGet(l.ctx, keys)
+	records, batchErr := l.fsw.KvBatchGet(l.ctx, keys)
 	if batchErr != nil {
 		glog.ErrorfCtx(l.ctx, "read %d hard link records together: %v", len(keys), batchErr)
 	}
 	for i, entry := range held {
 		if len(entry.HardLinkId) != 0 {
 			if batchErr != nil {
-				// one at a time, as from a store without batches
+				// one at a time
 				l.fsw.maybeReadHardLink(l.ctx, entry)
 			} else if record, found := records[string(entry.HardLinkId)]; found {
 				if err := entry.DecodeAttributesAndChunks(record); err != nil {
@@ -567,9 +558,6 @@ func (l *hardLinkListing) handOn(entry *Entry) (bool, error) {
 // error the store ran into past that entry is not the caller's either: handed
 // each entry as it arrived, the caller would have stopped the store before.
 func (l *hardLinkListing) finish(lastFileName string, err error) (string, error) {
-	if l.reader == nil {
-		return lastFileName, err
-	}
 	if !l.ended && len(l.held) > 0 {
 		// The store handed these over and went on, to the end of its listing
 		// or to an error. Where the caller ends the listing among them, or

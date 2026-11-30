@@ -176,10 +176,7 @@ func (up *UploadPipeline) MaybeReadDataAt(p []byte, off int64, tsNs int64) (maxS
 	logicChunkIndex := LogicChunkIndex(off / up.ChunkSize)
 
 	up.chunksLock.Lock()
-	defer func() {
-		up.readerCountCond.Signal()
-		up.chunksLock.Unlock()
-	}()
+	defer up.chunksLock.Unlock()
 
 	// read from sealed chunks first
 	sealedChunk, found := up.sealedChunks[logicChunkIndex]

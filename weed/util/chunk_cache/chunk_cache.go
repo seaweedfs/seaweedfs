@@ -8,6 +8,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	"github.com/seaweedfs/seaweedfs/weed/storage/types"
+	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
 var ErrorOutOfBounds = errors.New("attempt to read out of bounds")
@@ -37,22 +38,35 @@ type TieredChunkCache struct {
 	onDiskCacheSizeLimit1  uint64
 	onDiskCacheSizeLimit2  uint64
 	maxFilePartSizeInCache uint64
+	// diskSpace keeps the disk layers above the disk's minimum free space;
+	// nil when there is none to keep.
+	diskSpace *diskSpaceGuard
 }
 
 var _ ChunkCache = &TieredChunkCache{}
 
-func NewTieredChunkCache(maxEntries int64, dir string, diskSizeInUnit int64, unitSize int64) *TieredChunkCache {
+// diskLayerNames prefix the files of the three disk layers, smallest chunks first.
+var diskLayerNames = [3]string{"c0_2", "c1_3", "c2_2"}
+
+// NewTieredChunkCache keeps chunks in memory and in up to
+// diskSizeInUnit*unitSize bytes of files in dir. A non-nil minFreeSpace also
+// keeps that much of the disk holding dir free: the disk cache shrinks to fit
+// above it, possibly to nothing, and takes new disk space only while the
+// space above it covers the write.
+func NewTieredChunkCache(maxEntries int64, dir string, diskSizeInUnit int64, unitSize int64, minFreeSpace *util.MinFreeSpace) *TieredChunkCache {
 
 	c := &TieredChunkCache{
-		memCache: NewChunkCacheInMemory(maxEntries),
+		memCache:  NewChunkCacheInMemory(maxEntries),
+		diskSpace: newDiskSpaceGuard(dir, minFreeSpace),
 	}
+	diskSizeInUnit = c.diskSpace.capacity(diskSizeInUnit*unitSize) / unitSize
 	c.diskCaches = make([]*OnDiskCacheLayer, 3)
 	c.onDiskCacheSizeLimit0 = uint64(unitSize)
 	c.onDiskCacheSizeLimit1 = 4 * c.onDiskCacheSizeLimit0
 	c.onDiskCacheSizeLimit2 = 2 * c.onDiskCacheSizeLimit1
-	c.diskCaches[0] = NewOnDiskCacheLayer(dir, "c0_2", diskSizeInUnit*unitSize/8, 2)
-	c.diskCaches[1] = NewOnDiskCacheLayer(dir, "c1_3", diskSizeInUnit*unitSize/4+diskSizeInUnit*unitSize/8, 3)
-	c.diskCaches[2] = NewOnDiskCacheLayer(dir, "c2_2", diskSizeInUnit*unitSize/2, 2)
+	c.diskCaches[0] = NewOnDiskCacheLayer(dir, diskLayerNames[0], diskSizeInUnit*unitSize/8, 2, c.diskSpace)
+	c.diskCaches[1] = NewOnDiskCacheLayer(dir, diskLayerNames[1], diskSizeInUnit*unitSize/4+diskSizeInUnit*unitSize/8, 3, c.diskSpace)
+	c.diskCaches[2] = NewOnDiskCacheLayer(dir, diskLayerNames[2], diskSizeInUnit*unitSize/2, 2, c.diskSpace)
 	c.maxFilePartSizeInCache = uint64(unitSize*diskSizeInUnit) / 4
 
 	return c

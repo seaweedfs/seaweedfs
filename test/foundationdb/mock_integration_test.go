@@ -187,6 +187,10 @@ func (store *MockFoundationDBStore) KvGet(ctx context.Context, key []byte) ([]by
 	return value, nil
 }
 
+func (store *MockFoundationDBStore) KvBatchGet(ctx context.Context, keys [][]byte) (map[string][]byte, error) {
+	return filer.KvGetEach(ctx, store.KvGet, keys, 1)
+}
+
 func (store *MockFoundationDBStore) KvDelete(ctx context.Context, key []byte) error {
 	delete(store.kvStore, string(key))
 	return nil

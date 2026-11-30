@@ -34,6 +34,7 @@ type MetaCache struct {
 	invalidateFunc       func(EntryInvalidation)
 	onDirectoryUpdate    func(dir util.FullPath)
 	pinnedChildFn        func(*filer.Entry) bool // a child a rebuild must not drop (local-only, not yet on the filer); nil disables
+	dropListingFn        func(dir util.FullPath) // drops a directory's cached listing; see dropListingsOf. nil disables
 	visitGroup           singleflight.Group      // deduplicates concurrent EnsureVisited calls for the same path
 	applyCh              chan metadataApplyRequest
 	applyDone            chan struct{}
@@ -756,6 +757,49 @@ func (mc *MetaCache) SetPinnedChildFn(fn func(*filer.Entry) bool) {
 	mc.pinnedChildFn = fn
 }
 
+// SetDropListingFn installs how a directory's cached listing is dropped, so the
+// directory is read from the filer again on its next use. See dropListingsOf.
+func (mc *MetaCache) SetDropListingFn(fn func(dir util.FullPath)) {
+	mc.dropListingFn = fn
+}
+
+// dropListingsOf answers an event the local store could not take, as when the
+// cache disk is full: the cached listings the event changes no longer match
+// the filer, so each one is dropped and read from the filer again, the way a
+// local change whose apply failed drops its directory's listing. The event's
+// kernel invalidations and directory notifications still go out, as for an
+// event the store took. It runs in the apply loop, in the step that failed, so
+// no later request is applied before the event's invalidations: a later
+// create of the same name must not be moved by this event's rename.
+func (mc *MetaCache) dropListingsOf(resp *filer_pb.SubscribeMetadataResponse, options MetadataResponseApplyOptions) {
+	if mc.dropListingFn != nil {
+		for _, dir := range listingsChangedBy(resp) {
+			mc.dropListingFn(dir)
+		}
+	}
+	// A directory being built is not notified: its build replays the event's
+	// part for it, which applyMetadataResponseNow kept, and invalidates its
+	// entries again.
+	mc.applyMetadataSideEffectsSkippingBuildingDirs(resp, options)
+}
+
+// listingsChangedBy lists the directories whose cached listings an event
+// changes: the parents it leaves and enters, and a directory it creates, moves
+// or deletes.
+func listingsChangedBy(resp *filer_pb.SubscribeMetadataResponse) []util.FullPath {
+	dirs := collectDirectoryNotifications(resp)
+	if old := resp.GetEventNotification().GetOldEntry(); old != nil && old.IsDirectory {
+		oldPath := util.NewFullPath(resp.Directory, old.Name)
+		for _, dir := range dirs {
+			if dir == oldPath {
+				return dirs
+			}
+		}
+		dirs = append(dirs, oldPath)
+	}
+	return dirs
+}
+
 // rebuildWipeBatchSize caps how many cached children one locked step of a
 // rebuild's wipe visits. Every metadata read in the mount takes mc's read lock,
 // and a pending writer blocks new readers, so a wipe that held the write lock
@@ -1053,19 +1097,29 @@ func (mc *MetaCache) applyMetadataResponseNow(ctx context.Context, resp *filer_p
 
 	immediateEvents, bufferedEvents := mc.routeMetadataResponse(resp)
 	if len(bufferedEvents) == 0 {
-		return mc.applyMetadataResponseDirect(ctx, resp, options, false)
+		err := mc.applyMetadataResponseDirect(ctx, resp, options, false)
+		if err != nil {
+			mc.dropListingsOf(resp, options)
+		}
+		return err
 	}
 
+	var immediateErr error
 	for _, immediateEvent := range immediateEvents {
-		if err := mc.applyMetadataResponseDirect(ctx, immediateEvent, MetadataResponseApplyOptions{}, false); err != nil {
-			return err
+		if immediateErr = mc.applyMetadataResponseDirect(ctx, immediateEvent, MetadataResponseApplyOptions{}, false); immediateErr != nil {
+			break
 		}
 	}
-	// Apply side effects but skip directory notifications for dirs that are
-	// currently being built. Notifying a building dir can trigger
-	// markDirectoryReadThrough → DeleteFolderChildren, wiping entries that
-	// EnsureVisited already inserted, leaving an incomplete cache.
-	mc.applyMetadataSideEffectsSkippingBuildingDirs(resp, options)
+	if immediateErr == nil {
+		// Apply side effects but skip directory notifications for dirs that are
+		// currently being built. Notifying a building dir can trigger
+		// markDirectoryReadThrough → DeleteFolderChildren, wiping entries that
+		// EnsureVisited already inserted, leaving an incomplete cache.
+		mc.applyMetadataSideEffectsSkippingBuildingDirs(resp, options)
+	}
+	// A building directory's part is kept for its replay even when the part
+	// applied now failed: a build that published its listing without it would
+	// hide a file renamed into the directory.
 	for buildDir, events := range bufferedEvents {
 		state := mc.buildingDirs[buildDir]
 		if state == nil {
@@ -1079,7 +1133,10 @@ func (mc *MetaCache) applyMetadataResponseNow(ctx context.Context, resp *filer_p
 			state.declinedRemovals[declined] = struct{}{}
 		}
 	}
-	return nil
+	if immediateErr != nil {
+		mc.dropListingsOf(resp, options)
+	}
+	return immediateErr
 }
 
 // vacateDuringWipe takes out of the store, at once, the paths that events

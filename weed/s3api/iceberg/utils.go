@@ -109,11 +109,45 @@ func wantsVendedCredentials(r *http.Request) bool {
 	return false
 }
 
+// credentialDurationHeader lets a client that asks for vended credentials ask
+// for a session shorter than the catalog's configured lifetime, as
+// DurationSeconds does for AWS STS and Lake Formation's temporary credentials.
+// The Iceberg REST spec has no parameter for it.
+const credentialDurationHeader = "X-SeaweedFS-Credential-Duration-Seconds"
+
+// maxCredentialDurationDigits bounds the header's length: anything longer is
+// far past any session lifetime and is ignored rather than parsed.
+const maxCredentialDurationDigits = 9
+
+// requestedCredentialDuration returns the session lifetime the client asked
+// for in credentialDurationHeader, or 0 when it asked for none: a missing,
+// malformed, zero, signed or overlong value is ignored (no error), so a client
+// that never sends the header sees no change. The vendor caps it at the
+// configured lifetime and raises it to its floor.
+func requestedCredentialDuration(r *http.Request) int64 {
+	if r == nil {
+		return 0
+	}
+	value := strings.TrimSpace(r.Header.Get(credentialDurationHeader))
+	if value == "" || len(value) > maxCredentialDurationDigits {
+		return 0
+	}
+	for _, c := range value {
+		if c < '0' || c > '9' {
+			return 0
+		}
+	}
+	// At most 9 digits: ParseInt cannot fail, and "0", "000" mean nothing.
+	seconds, _ := strconv.ParseInt(value, 10, 64)
+	return seconds
+}
+
 // writeLoadResult writes a table or view load response. The FileIO config it
-// carries depends on the delegation the client asked for, so a cache between
-// us and the client must key on that header and not on the URL alone.
+// carries depends on the delegation and the session lifetime the client asked
+// for, so a cache between us and the client must key on those headers and not
+// on the URL alone.
 func writeLoadResult(w http.ResponseWriter, status int, v interface{}) {
-	w.Header().Set("Vary", accessDelegationHeader)
+	w.Header().Set("Vary", accessDelegationHeader+", "+credentialDurationHeader)
 	writeJSON(w, status, v)
 }
 

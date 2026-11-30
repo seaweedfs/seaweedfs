@@ -73,6 +73,15 @@ func (s *RaftServer) monitorLeaderLoop(updatePeers bool) {
 					}
 					return s.RaftHashicorp.Apply(b, 5*time.Second).Error()
 				})
+				EnsureStartedAt(s.topo, func() bool {
+					return s.RaftHashicorp.State() == hashicorpRaft.Leader
+				}, func(command *topology.MaxVolumeIdCommand) error {
+					b, err := json.Marshal(command)
+					if err != nil {
+						return err
+					}
+					return s.RaftHashicorp.Apply(b, 5*time.Second).Error()
+				})
 
 				stats.MasterLeaderChangeCounter.WithLabelValues(fmt.Sprintf("%+v", leader)).Inc()
 			} else {

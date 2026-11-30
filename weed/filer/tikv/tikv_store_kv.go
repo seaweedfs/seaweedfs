@@ -49,8 +49,6 @@ func (store *TikvStore) KvBatchGet(ctx context.Context, keys [][]byte) (map[stri
 	return values, err
 }
 
-var _ filer.KvBatchReader = (*TikvStore)(nil)
-
 func (store *TikvStore) KvDelete(ctx context.Context, key []byte) error {
 	return store.runTxn(ctx, func(txn *txnkv.KVTxn) error {
 		return txn.Delete(key)

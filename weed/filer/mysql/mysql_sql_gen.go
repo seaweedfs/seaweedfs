@@ -2,6 +2,7 @@ package mysql
 
 import (
 	"fmt"
+	"strings"
 
 	_ "github.com/go-sql-driver/mysql"
 	"github.com/seaweedfs/seaweedfs/weed/filer/abstract_sql"
@@ -44,6 +45,13 @@ func (gen *SqlGenMysql) GetSqlUpdate(tableName string) string {
 
 func (gen *SqlGenMysql) GetSqlFind(tableName string) string {
 	return fmt.Sprintf("SELECT `meta` FROM `%s` WHERE `dirhash` = ? AND `name` = ? AND `directory` = ?", tableName)
+}
+
+// GetSqlFindBatch matches each row by equality, which MySQL turns into one
+// primary-key lookup per key.
+func (gen *SqlGenMysql) GetSqlFindBatch(tableName string, count int) string {
+	match := strings.TrimSuffix(strings.Repeat("(`dirhash` = ? AND `name` = ? AND `directory` = ?) OR ", count), " OR ")
+	return fmt.Sprintf("SELECT `dirhash`, `name`, `directory`, `meta` FROM `%s` WHERE %s", tableName, match)
 }
 
 func (gen *SqlGenMysql) GetSqlDelete(tableName string) string {
