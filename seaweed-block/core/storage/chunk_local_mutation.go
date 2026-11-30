@@ -19,7 +19,7 @@ func (e *ChunkCoverageRangeError) Error() string {
 // It must not hold the chunk layer's state mutex across this call. An error
 // never grants permission to discard bytes.
 func (s *WALStore) ClearChunkLocal(chunk uint64) error {
-	return s.publishChunkLocal(chunk, false)
+	return s.publishChunksLocal([]uint64{chunk}, false)
 }
 
 // MarkChunkLocal durably marks every block of a completely resolved fill.
@@ -28,10 +28,23 @@ func (s *WALStore) ClearChunkLocal(chunk uint64) error {
 // Extent bytes are synced before the bitmap is persisted. Only success
 // permits a record page to claim that the whole chunk is local.
 func (s *WALStore) MarkChunkLocal(chunk uint64) error {
-	return s.publishChunkLocal(chunk, true)
+	return s.MarkChunksLocal([]uint64{chunk})
 }
 
-func (s *WALStore) publishChunkLocal(chunk uint64, all bool) error {
+// MarkChunksLocal syncs the batch's extent bytes and makes one durable bitmap
+// publication for all its completely resolved chunks. Every chunk must meet
+// MarkChunkLocal's admission requirements until publication returns. Validate
+// the whole batch before changing memory; an empty batch is a no-op. Duplicate
+// indexes are harmless. Until preparation is proportional to changed pages,
+// callers must batch fills on their record-page schedule, not call per fill.
+func (s *WALStore) MarkChunksLocal(chunks []uint64) error {
+	return s.publishChunksLocal(chunks, true)
+}
+
+func (s *WALStore) publishChunksLocal(chunks []uint64, all bool) error {
+	if len(chunks) == 0 {
+		return nil
+	}
 	s.lifecycleMu.RLock()
 	defer s.lifecycleMu.RUnlock()
 	s.mu.Lock()
@@ -53,9 +66,11 @@ func (s *WALStore) publishChunkLocal(chunk uint64, all bool) error {
 		s.mu.Unlock()
 		return ErrChunkCoverageUnavailable
 	}
-	if chunk >= uint64(len(v.mapEntries)) {
-		s.mu.Unlock()
-		return &ChunkCoverageRangeError{Chunk: chunk, Chunks: uint64(len(v.mapEntries))}
+	for _, chunk := range chunks {
+		if chunk >= uint64(len(v.mapEntries)) {
+			s.mu.Unlock()
+			return &ChunkCoverageRangeError{Chunk: chunk, Chunks: uint64(len(v.mapEntries))}
+		}
 	}
 	if d.BaseState != BaseNone {
 		s.mu.Unlock()
@@ -65,13 +80,15 @@ func (s *WALStore) publishChunkLocal(chunk uint64, all bool) error {
 		s.mu.Unlock()
 		return err
 	}
-	bits := noChunkLocalBits
-	if all {
-		cb := v.ownedMap.chunkBlocks
-		blocks := min(cb, s.sb.VolumeSize/uint64(s.sb.BlockSize)-chunk*cb)
-		bits = &chunkLocalBits{blocks: blocks, all: true}
+	for _, chunk := range chunks {
+		bits := noChunkLocalBits
+		if all {
+			cb := v.ownedMap.chunkBlocks
+			blocks := min(cb, s.sb.VolumeSize/uint64(s.sb.BlockSize)-chunk*cb)
+			bits = &chunkLocalBits{blocks: blocks, all: true}
+		}
+		v.mapEntries[chunk].Local = bits
 	}
-	v.mapEntries[chunk].Local = bits
 	proof := v.mapProof.snapshotV3()
 	recoveryGen := v.recoverGen.Load()
 	s.mu.Unlock()
