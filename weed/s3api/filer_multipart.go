@@ -545,15 +545,24 @@ func (s3a *S3ApiServer) prepareMultipartCompletionState(r *http.Request, input *
 			partStartOffset := offset
 			partETag := getEtagFromEntry(entry)
 
+			partSize := filer.FileSize(entry)
+			if partSize > uint64(math.MaxInt64-offset) {
+				return nil, nil, s3err.ErrEntityTooLarge
+			}
 			for _, chunk := range entry.GetChunks() {
-				finalChunk, chunkErr := completedMultipartChunk(chunk, offset, sses3Info)
+				if chunk.Offset < 0 || uint64(chunk.Offset) > partSize || chunk.Size > partSize-uint64(chunk.Offset) {
+					return nil, nil, s3err.ErrInternalError
+				}
+				// Keep part-local offsets for encryption metadata derivation;
+				// only the destination chunk's position is translated.
+				finalChunk, chunkErr := completedMultipartChunk(chunk, partStartOffset+chunk.Offset, sses3Info)
 				if chunkErr != nil {
 					glog.Errorf("completeMultipartUpload %s %s SSE-S3 chunk metadata error: %v", *input.Bucket, *input.UploadId, chunkErr)
 					return nil, nil, s3err.ErrInternalError
 				}
 				finalParts = append(finalParts, finalChunk)
-				offset += int64(chunk.Size)
 			}
+			offset = partStartOffset + int64(partSize)
 
 			partEndChunk := len(finalParts)
 			partBoundaries = append(partBoundaries, multipartPartBoundary{
