@@ -655,3 +655,15 @@ func TestRemoteMetadataCacheCarriesTheLimit(t *testing.T) {
 		t.Errorf("cached %d times, want the filer to refuse", fc.cached)
 	}
 }
+
+func TestInlineMetadataOverTheLimit(t *testing.T) {
+	fc := &remoteMemFiler{memFiler: newMemFiler(), remote: map[string][]byte{}}
+	seedRegisteredFile(fc.memFiler, []byte(registeredMetadata), false)
+	s := NewServer(fc, nil)
+	if _, err := s.readMetadataDirFile(t.Context(), "warehouse", "finance/orders", path.Base(registeredLocation), 64); err == nil {
+		t.Fatal("read inline content larger than the limit")
+	}
+	if _, err := s.readMetadataDirFile(t.Context(), "warehouse", "finance/orders", path.Base(registeredLocation), uint64(len(registeredMetadata))); err != nil {
+		t.Fatalf("inline content at the limit: %v", err)
+	}
+}

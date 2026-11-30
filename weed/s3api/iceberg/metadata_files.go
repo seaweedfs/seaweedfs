@@ -269,6 +269,9 @@ func (s *Server) readMetadataDirFile(ctx context.Context, bucketName, tablePath,
 		return nil, err
 	}
 	if len(entry.Content) > 0 {
+		if uint64(len(entry.Content)) > limit {
+			return nil, fmt.Errorf("%s/%s is %d bytes, larger than the %d byte limit", metadataDir, fileName, len(entry.Content), limit)
+		}
 		return append([]byte(nil), entry.Content...), nil
 	}
 	if len(entry.GetChunks()) == 0 {
