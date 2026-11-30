@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/metadata"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb"
@@ -353,4 +354,308 @@ func TestStreamMutateFailsClosedWithoutTokenFile(t *testing.T) {
 	}
 	records, _, _ := fake.snapshot()
 	wantRecords(t, records, mutateRecord{stream: 1, token: "Bearer token-a", name: "before"})
+}
+
+// A request whose reply does not come back while the stream's token is about
+// to expire may have been applied by the filer, which refuses to answer on an
+// expired stream. It fails as unknown instead of going out again over unary,
+// so the filer sees it exactly once.
+func TestStreamMutateReplyLostNearExpiryIsNotReplayed(t *testing.T) {
+	key := randomFilerKey(t)
+	token := security.GenJwtForFilerScope(key, 6*time.Second, "short", []string{"/dir"}, nil)
+	path := filepath.Join(t.TempDir(), "token")
+	writeMountTokenFile(t, path, string(token))
+	wfs, fake := newTokenMutateMount(t, security.FilerTokenFile(path))
+	wfs.filerCallTimeout = time.Second
+	expiresAt := filerTokenExpiry(token)
+	// Half a wait before the margin ends: the request is still admitted and
+	// sent, and its reply wait ends within the margin.
+	sendAt := expiresAt.Add(-wfs.filerCallTimeout * 3 / 2)
+	if time.Until(sendAt) <= 0 {
+		t.Skip("token already too close to expiry")
+	}
+
+	if err := createThroughMount(wfs, "early"); err != nil {
+		t.Fatalf("early create: %v", err)
+	}
+	awaitArrival(t, fake, "early")
+
+	// Admitted and sent with the margin intact; the filer applies it and does
+	// not answer before the reply wait ends, inside the margin.
+	fake.hold("held")
+	defer fake.release("held")
+	time.Sleep(time.Until(sendAt))
+	err := createThroughMount(wfs, "held")
+	records, _, _ := fake.snapshot()
+	if len(records) != 2 {
+		t.Fatalf("filer received %+v, want early and held once each", records)
+	}
+	if records[1].stream == 0 {
+		// The expiry is wall-clock time; a clock step during the sleep can
+		// leave too little margin to send, and the request then correctly
+		// went out once over unary instead.
+		t.Skipf("wall clock passed the margin before the send (%v left); held went out over unary once", time.Until(expiresAt))
+	}
+	if err == nil || errors.Is(err, ErrStreamTransport) {
+		t.Fatalf("create whose reply was lost near expiry = %v, want a failure that is not resent", err)
+	}
+	wantRecords(t, records,
+		mutateRecord{stream: 1, token: "Bearer " + string(token), name: "early"},
+		mutateRecord{stream: 1, token: "Bearer " + string(token), name: "held"})
+}
+
+// The send loop checks the token's margin again right before sending: a
+// request admitted with the margin that waited behind a slow send until the
+// margin was gone is not sent, and fails with a transport error so it goes out
+// once over unary.
+func TestStreamMutateSendLoopHoldsBackRequestOnceMarginIsGone(t *testing.T) {
+	wfs := newInvalidateTestWFS(t)
+	wfs.filerCallTimeout = 300 * time.Millisecond
+	m := newStreamMutateMux(wfs)
+	stream := newFakeMutateClientStream("slow")
+	expiresAt := time.Now().Add(wfs.filerCallTimeout + 200*time.Millisecond)
+	stop, done := make(chan struct{}), make(chan struct{})
+	go m.sendLoop(stream, stop, done, 1, expiresAt)
+	defer func() {
+		close(stop)
+		stream.cancel()
+		<-done
+	}()
+
+	slow, late := queueFakeCreate(m, "slow"), queueFakeCreate(m, "late")
+	stream.awaitSend(t, "slow")
+	time.Sleep(time.Until(expiresAt.Add(-wfs.filerCallTimeout)) + 50*time.Millisecond)
+	close(stream.unblock)
+
+	if err := <-slow; err != nil {
+		t.Fatalf("slow send: %v", err)
+	}
+	if err := <-late; !errors.Is(err, ErrStreamTransport) {
+		t.Fatalf("send after the margin was gone = %v, want a transport error", err)
+	}
+	if sent := stream.sentNames(); len(sent) != 1 || sent[0] != "slow" {
+		t.Fatalf("stream sent %v, want only slow", sent)
+	}
+}
+
+// A token file replaced while the stream opens is caught when the first
+// request is admitted: that stream is retired unused and the request goes out
+// on a successor carrying the new token.
+func TestStreamMutateTokenReplacedWhileOpeningIsNotUsed(t *testing.T) {
+	var reads atomic.Int32
+	source := func(context.Context) (security.EncodedJwt, error) {
+		if reads.Add(1) == 1 {
+			return "token-a", nil
+		}
+		return "token-b", nil
+	}
+	wfs, fake := newTokenMutateMount(t, source)
+	if err := createThroughMount(wfs, "first"); err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	awaitArrival(t, fake, "first")
+	records, streams, finished := fake.snapshot()
+	wantRecords(t, records, mutateRecord{stream: 2, token: "Bearer token-b", name: "first"})
+	if streams != 2 || len(finished) != 1 || finished[0] != 1 {
+		t.Fatalf("streams = %d, cleanly finished %v; want the first retired unused", streams, finished)
+	}
+}
+
+// Unmount during a retirement does not wait for the admitted requests to be
+// answered: the retiring stream is cancelled, and its waiters return.
+func TestStreamMutateCloseCutsRetirementShort(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "token")
+	writeMountTokenFile(t, path, "token-a")
+	wfs, fake := newTokenMutateMount(t, security.FilerTokenFile(path))
+	m := wfs.streamMutate
+
+	fake.hold("first")
+	defer fake.release("first")
+	first := goFakeCreate(m, "first")
+	awaitArrival(t, fake, "first")
+	writeMountTokenFile(t, path, "token-b")
+	second := goFakeCreate(m, "second")
+	awaitRetiring(t, m)
+
+	start := time.Now()
+	m.Close()
+	limit := wfs.filerCallTimeout / 5
+	if elapsed := time.Since(start); elapsed > limit {
+		t.Fatalf("Close took %v during a retirement, want under %v", elapsed, limit)
+	}
+	for _, ch := range []chan error{first, second} {
+		select {
+		case err := <-ch:
+			if err == nil {
+				t.Fatal("a request succeeded after Close")
+			}
+		case <-time.After(limit):
+			t.Fatal("a request kept waiting after Close")
+		}
+	}
+	records, _, _ := fake.snapshot()
+	wantRecords(t, records, mutateRecord{stream: 1, token: "Bearer token-a", name: "first"})
+}
+
+// A waiter that gives up on a retiring stream stops it at once, as on an open
+// stream: its request, possibly still queued behind a stuck send, falls back to
+// unary and must never go out on the old stream afterwards.
+func TestStreamMutateSendTimeoutStopsRetiringStream(t *testing.T) {
+	wfs := newInvalidateTestWFS(t)
+	wfs.filerCallTimeout = 500 * time.Millisecond
+	var current atomic.Value
+	current.Store(security.EncodedJwt("token-a"))
+	wfs.option.FilerTokenSource = func(context.Context) (security.EncodedJwt, error) {
+		return current.Load().(security.EncodedJwt), nil
+	}
+	// The successor opens on a real filer.
+	wfs.option.FilerAddresses = []pb.ServerAddress{listenFiler(t, newTokenMutateFiler())}
+	atomic.StoreInt32(&wfs.option.filerIndex, 0)
+	m := newStreamMutateMux(wfs)
+	t.Cleanup(m.Close)
+	stream := newFakeMutateClientStream("stuck")
+	m.mu.Lock()
+	m.startLocked(stream, "token-a", time.Time{})
+	m.cancel = stream.cancel
+	m.mu.Unlock()
+
+	stuck := goFakeCreate(m, "stuck")
+	stream.awaitSend(t, "stuck")
+	queued := goFakeCreate(m, "queued")
+	awaitActive(t, m, 2)
+	current.Store(security.EncodedJwt("token-b"))
+	next := goFakeCreate(m, "next")
+	awaitRetiring(t, m)
+
+	for _, ch := range []chan error{stuck, queued} {
+		if err := <-ch; !errors.Is(err, ErrStreamTransport) {
+			t.Fatalf("timed-out send = %v, want a transport error", err)
+		}
+	}
+	if stream.ctx.Err() == nil {
+		t.Fatal("the retiring stream kept running after its waiters fell back to unary")
+	}
+	if err := <-next; err != nil {
+		t.Fatalf("create on the successor: %v", err)
+	}
+	if sent := stream.sentNames(); len(sent) != 0 {
+		t.Fatalf("the retiring stream sent %v after its waiters gave up", sent)
+	}
+}
+
+// fakeMutateClientStream is the client end of a mutation stream whose Send of
+// the named message blocks until unblock closes or the stream is cancelled.
+type fakeMutateClientStream struct {
+	grpc.ClientStream
+	ctx     context.Context
+	cancel  context.CancelFunc
+	block   string
+	unblock chan struct{}
+	entered chan string
+	mu      sync.Mutex
+	sent    []string
+}
+
+func newFakeMutateClientStream(block string) *fakeMutateClientStream {
+	ctx, cancel := context.WithCancel(context.Background())
+	return &fakeMutateClientStream{ctx: ctx, cancel: cancel, block: block, unblock: make(chan struct{}), entered: make(chan string, 16)}
+}
+
+func (s *fakeMutateClientStream) Send(req *filer_pb.StreamMutateEntryRequest) error {
+	name := req.GetCreateRequest().GetEntry().GetName()
+	s.entered <- name
+	if name == s.block {
+		select {
+		case <-s.unblock:
+		case <-s.ctx.Done():
+			return s.ctx.Err()
+		}
+	}
+	if s.ctx.Err() != nil {
+		return s.ctx.Err()
+	}
+	s.mu.Lock()
+	s.sent = append(s.sent, name)
+	s.mu.Unlock()
+	return nil
+}
+
+func (s *fakeMutateClientStream) Recv() (*filer_pb.StreamMutateEntryResponse, error) {
+	<-s.ctx.Done()
+	return nil, s.ctx.Err()
+}
+
+func (s *fakeMutateClientStream) CloseSend() error { return nil }
+
+func (s *fakeMutateClientStream) sentNames() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]string(nil), s.sent...)
+}
+
+func (s *fakeMutateClientStream) awaitSend(t *testing.T, want string) {
+	t.Helper()
+	select {
+	case got := <-s.entered:
+		if got != want {
+			t.Fatalf("stream sending %q, want %q", got, want)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatalf("stream never started sending %q", want)
+	}
+}
+
+// queueFakeCreate queues a create for generation 1 straight onto the send
+// loop and returns its send result.
+func queueFakeCreate(m *streamMutateMux, name string) chan error {
+	errCh := make(chan error, 1)
+	m.sendCh <- &streamMutateReq{
+		req: &filer_pb.StreamMutateEntryRequest{
+			Request: &filer_pb.StreamMutateEntryRequest_CreateRequest{CreateRequest: &filer_pb.CreateEntryRequest{
+				Directory: "/dir", Entry: &filer_pb.Entry{Name: name},
+			}},
+		},
+		errCh: errCh,
+		gen:   1,
+	}
+	return errCh
+}
+
+// goFakeCreate runs a create through the mux, without the unary fallback.
+func goFakeCreate(m *streamMutateMux, name string) chan error {
+	done := make(chan error, 1)
+	go func() {
+		_, err := m.CreateEntry(context.Background(), &filer_pb.CreateEntryRequest{
+			Directory: "/dir", Entry: &filer_pb.Entry{Name: name},
+		})
+		done <- err
+	}()
+	return done
+}
+
+func awaitRetiring(t *testing.T, m *streamMutateMux) {
+	t.Helper()
+	awaitMux(t, m, "a retirement", func() bool { return m.draining != nil })
+}
+
+func awaitActive(t *testing.T, m *streamMutateMux, n int) {
+	t.Helper()
+	awaitMux(t, m, "admissions", func() bool { return m.active == n })
+}
+
+func awaitMux(t *testing.T, m *streamMutateMux, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		m.mu.Lock()
+		ok := cond()
+		m.mu.Unlock()
+		if ok {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("mux never reached %s", what)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
 }

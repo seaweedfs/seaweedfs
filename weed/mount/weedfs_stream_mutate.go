@@ -67,13 +67,15 @@ type streamMutateMux struct {
 	// the stream before a successor opens (see retireLocked). active counts
 	// requests admitted to the current generation and not yet released;
 	// idle is closed when it reaches zero during a retirement, and draining
-	// is non-nil while one runs.
-	token     security.EncodedJwt
-	expiresAt time.Time
-	active    int
-	idle      chan struct{}
-	draining  chan struct{}
-	received  atomic.Uint64 // responses received, on any generation
+	// is non-nil while one runs. retireCancel cancels the retiring stream,
+	// for Close and for a waiter that gives up on it.
+	token        security.EncodedJwt
+	expiresAt    time.Time
+	active       int
+	idle         chan struct{}
+	draining     chan struct{}
+	retireCancel context.CancelFunc
+	received     atomic.Uint64 // responses received, on any generation
 
 	nextID atomic.Uint64
 
@@ -180,7 +182,7 @@ func (m *streamMutateMux) DeleteEntry(ctx context.Context, req *filer_pb.DeleteE
 // response events until is_last=true. The callback is invoked for each
 // intermediate rename event (same as the current StreamRenameEntry recv loop).
 func (m *streamMutateMux) Rename(ctx context.Context, req *filer_pb.StreamRenameEntryRequest, onEvent func(*filer_pb.StreamRenameEntryResponse) error) error {
-	gen, err := m.ensureStream(ctx)
+	gen, expiresAt, err := m.ensureStream(ctx)
 	if err != nil {
 		if ctx.Err() != nil && errors.Is(err, ctx.Err()) {
 			return err
@@ -230,7 +232,7 @@ func (m *streamMutateMux) Rename(ctx context.Context, req *filer_pb.StreamRename
 		select {
 		case resp, ok := <-ch:
 			if !ok {
-				return fmt.Errorf("rename recv: %w: stream closed", ErrStreamTransport)
+				return m.lostReply(expiresAt, fmt.Errorf("rename recv: %w: stream closed", ErrStreamTransport))
 			}
 			// Applying an event can legitimately outlast the silence bound —
 			// a directory rename migrates an open child's DLM lock under
@@ -261,7 +263,7 @@ func (m *streamMutateMux) Rename(ctx context.Context, req *filer_pb.StreamRename
 			respTimer.Reset(m.wfs.filerRPCWait())
 		case <-respTimer.C:
 			m.teardownStream(gen)
-			return fmt.Errorf("rename recv: %w: timed out", ErrStreamTransport)
+			return m.lostReply(expiresAt, fmt.Errorf("rename recv: %w: timed out", ErrStreamTransport))
 		case <-ctx.Done():
 			return ctx.Err()
 		}
@@ -270,7 +272,7 @@ func (m *streamMutateMux) Rename(ctx context.Context, req *filer_pb.StreamRename
 
 // doUnary sends a single-response request and waits for the reply.
 func (m *streamMutateMux) doUnary(ctx context.Context, req *filer_pb.StreamMutateEntryRequest) (*filer_pb.StreamMutateEntryResponse, error) {
-	gen, err := m.ensureStream(ctx)
+	gen, expiresAt, err := m.ensureStream(ctx)
 	if err != nil {
 		if ctx.Err() != nil && errors.Is(err, ctx.Err()) {
 			return nil, err
@@ -319,7 +321,7 @@ func (m *streamMutateMux) doUnary(ctx context.Context, req *filer_pb.StreamMutat
 	case resp, ok := <-ch:
 		respTimer.Stop()
 		if !ok {
-			return nil, fmt.Errorf("%w: stream closed", ErrStreamTransport)
+			return nil, m.lostReply(expiresAt, fmt.Errorf("%w: stream closed", ErrStreamTransport))
 		}
 		// A failed create still carries a structured error code in its nested
 		// CreateEntryResponse, so hand that back for CreateEntry to unwrap and
@@ -334,7 +336,7 @@ func (m *streamMutateMux) doUnary(ctx context.Context, req *filer_pb.StreamMutat
 		return resp, nil
 	case <-respTimer.C:
 		m.teardownStream(gen)
-		return nil, fmt.Errorf("%w: response timed out", ErrStreamTransport)
+		return nil, m.lostReply(expiresAt, fmt.Errorf("%w: response timed out", ErrStreamTransport))
 	case <-ctx.Done():
 		respTimer.Stop()
 		return nil, ctx.Err()
@@ -343,19 +345,20 @@ func (m *streamMutateMux) doUnary(ctx context.Context, req *filer_pb.StreamMutat
 
 // ensureStream opens the bidi stream if not already open and admits one
 // request to it. It returns the stream generation so callers can tag outgoing
-// requests; the caller releases its admission with release(gen) once it stops
-// waiting for that request's replies. A caller whose ctx ends while a retiring
-// stream drains returns ctx's error unadmitted; the retirement carries on.
-func (m *streamMutateMux) ensureStream(ctx context.Context) (uint64, error) {
+// requests, and when the stream's token expires (zero when unknown); the
+// caller releases its admission with release(gen) once it stops waiting for
+// that request's replies. A caller whose ctx ends while a retiring stream
+// drains returns ctx's error unadmitted; the retirement carries on.
+func (m *streamMutateMux) ensureStream(ctx context.Context) (uint64, time.Time, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
 	for {
 		if m.closed {
-			return 0, fmt.Errorf("stream mux is closed")
+			return 0, time.Time{}, fmt.Errorf("stream mux is closed")
 		}
 		if m.disabled {
-			return 0, fmt.Errorf("StreamMutateEntry not supported by filer")
+			return 0, time.Time{}, fmt.Errorf("StreamMutateEntry not supported by filer")
 		}
 		// A retiring stream admits nothing; its successor opens after it.
 		if draining := m.draining; draining != nil {
@@ -364,7 +367,7 @@ func (m *streamMutateMux) ensureStream(ctx context.Context) (uint64, error) {
 			case <-draining:
 			case <-ctx.Done():
 				m.mu.Lock()
-				return 0, ctx.Err()
+				return 0, time.Time{}, ctx.Err()
 			}
 			m.mu.Lock()
 			continue
@@ -372,11 +375,11 @@ func (m *streamMutateMux) ensureStream(ctx context.Context) (uint64, error) {
 		if m.stream != nil {
 			retire, err := m.mustRetireLocked()
 			if err != nil {
-				return 0, err
+				return 0, time.Time{}, err
 			}
 			if !retire {
 				m.active++
-				return m.generation, nil
+				return m.generation, m.expiresAt, nil
 			}
 			m.retireLocked()
 			continue
@@ -394,12 +397,21 @@ func (m *streamMutateMux) ensureStream(ctx context.Context) (uint64, error) {
 				continue
 			}
 		}
-		break
+		// A new stream is admitted through the checks above like an open one:
+		// the token file may have been replaced, or the token neared expiry,
+		// while it opened.
+		if err := m.openLocked(); err != nil {
+			return 0, time.Time{}, err
+		}
 	}
+}
 
+// openLocked opens a stream with the current filer token and starts its loops,
+// with no request admitted yet. Called with mu held.
+func (m *streamMutateMux) openLocked() error {
 	token, expiresAt, err := m.streamToken()
 	if err != nil {
-		return 0, err
+		return err
 	}
 	var stream filer_pb.SeaweedFiler_StreamMutateEntryClient
 	err = m.openStream(&stream, token)
@@ -408,21 +420,25 @@ func (m *streamMutateMux) ensureStream(ctx context.Context) (uint64, error) {
 			m.disabled = true
 			glog.V(0).Infof("filer does not support StreamMutateEntry, falling back to unary RPCs")
 		}
-		return 0, err
+		return err
 	}
+	m.startLocked(stream, token, expiresAt)
+	return nil
+}
 
+// startLocked makes stream, opened with token, the current generation and
+// starts its loops. Called with mu held.
+func (m *streamMutateMux) startLocked(stream filer_pb.SeaweedFiler_StreamMutateEntryClient, token security.EncodedJwt, expiresAt time.Time) {
 	m.generation++
 	m.stream = stream
 	m.token, m.expiresAt = token, expiresAt
-	m.active = 1
+	m.active = 0
 	m.stopSend = make(chan struct{})
 	m.sendDone = make(chan struct{})
 	recvDone := make(chan struct{})
 	m.recvDone = recvDone
-	gen := m.generation
-	go m.sendLoop(stream, m.stopSend, m.sendDone, gen)
-	go m.recvLoop(stream, gen, recvDone)
-	return gen, nil
+	go m.sendLoop(stream, m.stopSend, m.sendDone, m.generation, expiresAt)
+	go m.recvLoop(stream, m.generation, recvDone)
 }
 
 // release ends one request's admission to generation gen.
@@ -453,10 +469,32 @@ func (m *streamMutateMux) streamToken() (security.EncodedJwt, time.Time, error) 
 		return "", time.Time{}, err
 	}
 	expiresAt := filerTokenExpiry(token)
-	if !expiresAt.IsZero() && !time.Now().Add(m.wfs.filerRPCWait()).Before(expiresAt) {
+	if m.tokenExpiring(expiresAt) {
 		return "", time.Time{}, fmt.Errorf("filer token expires within %v", m.wfs.filerRPCWait())
 	}
 	return token, expiresAt, nil
+}
+
+// tokenExpiring reports whether a stream token expiring at expiresAt (zero
+// when unknown) has filerRPCWait or less left, so that a reply to a request
+// sent now might come after the filer stops answering on that stream.
+func (m *streamMutateMux) tokenExpiring(expiresAt time.Time) bool {
+	return !expiresAt.IsZero() && !time.Now().Add(m.wfs.filerRPCWait()).Before(expiresAt)
+}
+
+// lostReply returns err, the transport error for a sent request whose reply
+// never came, unless the stream's token is about to expire or has expired.
+// The filer may then have applied the request and refused to send its reply,
+// so the outcome is unknown: the request is reported as failed with EIO,
+// which callers do not resend over the unary path.
+func (m *streamMutateMux) lostReply(expiresAt time.Time, err error) error {
+	if !m.tokenExpiring(expiresAt) {
+		return err
+	}
+	return &streamMutateError{
+		msg:   fmt.Sprintf("%v near filer token expiry; the filer may have applied it", err),
+		errno: syscall.EIO,
+	}
 }
 
 // mustRetireLocked reports whether the open stream must stop admitting
@@ -477,7 +515,7 @@ func (m *streamMutateMux) mustRetireLocked() (bool, error) {
 	if token != m.token {
 		return true, nil
 	}
-	return !m.expiresAt.IsZero() && !time.Now().Add(m.wfs.filerRPCWait()).Before(m.expiresAt), nil
+	return m.tokenExpiring(m.expiresAt), nil
 }
 
 // retireLocked ends the current stream so a successor can open with a new
@@ -490,15 +528,17 @@ func (m *streamMutateMux) mustRetireLocked() (bool, error) {
 // as a waiter's own timer does, so a long rename that keeps answering is not
 // cut short; the stream is then cancelled instead of closed. Nothing is resent
 // here: a request still unanswered when the wait gives up fails as on a lost
-// stream. Called with mu held; returns with mu held and no stream open.
+// stream. Close cancels the stream through m.retireCancel instead of waiting.
+// Called with mu held; returns with mu held and no stream open.
 func (m *streamMutateMux) retireLocked() {
 	draining := make(chan struct{})
 	m.draining = draining
 	stream, cancel, conn := m.stream, m.cancel, m.grpcConn
 	stopSend, sendDone, recvDone := m.stopSend, m.sendDone, m.recvDone
 	// The generation is this retirement's to end: teardownStream sees no
-	// stream and leaves it, and the filer index stays where it is.
+	// stream and only cancels it, and the filer index stays where it is.
 	m.stream, m.cancel, m.grpcConn, m.stopSend = nil, nil, nil, nil
+	m.retireCancel = cancel
 	var idle chan struct{}
 	if m.active > 0 {
 		idle = make(chan struct{})
@@ -535,6 +575,7 @@ func (m *streamMutateMux) retireLocked() {
 		defer m.mu.Unlock()
 		m.idle = nil
 		m.draining = nil
+		m.retireCancel = nil
 		close(draining)
 	}()
 }
@@ -607,7 +648,9 @@ func (m *streamMutateMux) openStream(out *filer_pb.SeaweedFiler_StreamMutateEntr
 	return lastErr
 }
 
-func (m *streamMutateMux) sendLoop(stream filer_pb.SeaweedFiler_StreamMutateEntryClient, stop <-chan struct{}, done chan<- struct{}, gen uint64) {
+// sendLoop sends the requests queued for generation gen, whose token expires
+// at expiresAt (zero when unknown).
+func (m *streamMutateMux) sendLoop(stream filer_pb.SeaweedFiler_StreamMutateEntryClient, stop <-chan struct{}, done chan<- struct{}, gen uint64, expiresAt time.Time) {
 	defer close(done)
 	defer m.drainSendCh()
 	for {
@@ -618,6 +661,14 @@ func (m *streamMutateMux) sendLoop(stream filer_pb.SeaweedFiler_StreamMutateEntr
 			}
 			if req.gen != gen {
 				req.errCh <- fmt.Errorf("%w: stream generation mismatch", ErrStreamTransport)
+				continue
+			}
+			// A request admitted with the token's margin may have waited here
+			// until the margin was gone; its reply could then be refused. Not
+			// sending it lets it go out over unary, which is safe because the
+			// filer never saw it.
+			if m.tokenExpiring(expiresAt) {
+				req.errCh <- fmt.Errorf("%w: filer token expires within %v, not sent", ErrStreamTransport, m.wfs.filerRPCWait())
 				continue
 			}
 			err := stream.Send(req.req)
@@ -662,6 +713,12 @@ func (m *streamMutateMux) recvLoop(stream filer_pb.SeaweedFiler_StreamMutateEntr
 func (m *streamMutateMux) teardownStream(gen uint64) {
 	m.mu.Lock()
 	if m.generation != gen || m.stream == nil {
+		// A retiring stream is ended by its retirement, but one a waiter gave
+		// up on must stop at once, as a torn-down stream does: a request still
+		// queued on it must not go out after its waiter fell back to unary.
+		if m.generation == gen && m.retireCancel != nil {
+			m.retireCancel()
+		}
 		m.mu.Unlock()
 		return
 	}
@@ -745,6 +802,11 @@ func (m *streamMutateMux) Close() {
 	m.stream = nil // prevent teardownStream from acting after Close
 	cancel := m.cancel
 	m.cancel = nil
+	// A retirement would wait for its admitted requests to be answered;
+	// unmount cuts it short instead.
+	if cancel == nil {
+		cancel = m.retireCancel
+	}
 	grpcConn := m.grpcConn
 	m.grpcConn = nil
 	recvDone := m.recvDone
