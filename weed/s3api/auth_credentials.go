@@ -1854,7 +1854,7 @@ func (iam *IdentityAccessManagement) refineDenial(r *http.Request, identity *Ide
 	if errCode != s3err.ErrAccessDenied || identity == nil || iam.bucketMissing == nil {
 		return errCode
 	}
-	if !isSignedAuthType(r, at) || iam.isAnonymousIdentity(identity) {
+	if !isSignedAuthType(r, at) || isAnonymousIdentity(identity) {
 		return errCode
 	}
 	bucket, object := s3_constants.GetBucketAndObject(r)
@@ -1886,8 +1886,10 @@ func isSignedAuthType(r *http.Request, at authType) bool {
 	return false
 }
 
-func (iam *IdentityAccessManagement) isAnonymousIdentity(identity *Identity) bool {
-	return identity == iam.identityAnonymous || identity.Name == "" || identity.Name == s3_constants.AccountAnonymousId ||
+// The configured anonymous identity always carries the anonymous name and
+// account, so no read of iam.identityAnonymous (and of iam.m) is needed.
+func isAnonymousIdentity(identity *Identity) bool {
+	return identity.Name == "" || identity.Name == s3_constants.AccountAnonymousId ||
 		(identity.Account != nil && identity.Account.Id == s3_constants.AccountAnonymousId)
 }
 
