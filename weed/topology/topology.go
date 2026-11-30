@@ -51,7 +51,7 @@ type Topology struct {
 	volumeSizeLimit          uint64
 	replicationAsMin         bool
 	maxWritableVolumes       int
-	degradedGrowthMinCopies  int         // > 0 enables degraded volume growth, see volume_growth_degraded.go
+	degradedGrown            atomic.Bool // set once a volume was grown degraded, see volume_growth_degraded.go
 	vacuumDisabledByOperator atomic.Bool // true when operator manually disables vacuum
 	vacuumDisabledByPlugin   atomic.Bool // true when disabled by the vacuum plugin monitor
 	adminServerConnectedFunc func() bool // optional callback to check admin server presence

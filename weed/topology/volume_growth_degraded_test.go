@@ -97,11 +97,6 @@ func TestFindDegradedSlots(t *testing.T) {
 	option := &VolumeGrowOption{ReplicaPlacement: mustPlacement(t, "200")}
 
 	down := setup(topologyLayoutOneDataCenterDown)
-	if _, _, _, ok := vg.findDegradedSlots(down, option); ok {
-		t.Fatal("degraded growth must stay off by default")
-	}
-
-	down.SetDegradedGrowthMinCopies(2)
 	servers, reservation, rp, ok := vg.findDegradedSlots(down, option)
 	if !ok {
 		t.Fatal("expected degraded slots with one data center down")
@@ -115,7 +110,6 @@ func TestFindDegradedSlots(t *testing.T) {
 	}
 
 	full := setup(topologyLayoutOneDataCenterFull)
-	full.SetDegradedGrowthMinCopies(2)
 	if _, _, _, ok := vg.findDegradedSlots(full, option); ok {
 		t.Error("lack of free space must not degrade the placement")
 	}
@@ -128,7 +122,6 @@ func TestFindDegradedSlots(t *testing.T) {
 	// 010 is tried first and fits dc2, not the requested dc1; 001 has as
 	// many copies and fits dc1.
 	split := setup(topologyLayoutRacksSplit)
-	split.SetDegradedGrowthMinCopies(2)
 	inDc1 := &VolumeGrowOption{ReplicaPlacement: mustPlacement(t, "011"), DataCenter: "dc1"}
 	servers, reservation, rp, ok = vg.findDegradedSlots(split, inDc1)
 	if !ok {
@@ -178,9 +171,9 @@ func TestDegradedVolumeWritability(t *testing.T) {
 		t.Fatal("a degraded volume with its minimum copies should be writable")
 	}
 	if n := topo.DegradedMinCopies("", 2); n != 0 {
-		t.Fatalf("lookup reports %d min copies while degraded growth is off", n)
+		t.Fatalf("lookup reports %d min copies before any degraded growth", n)
 	}
-	topo.SetDegradedGrowthMinCopies(2)
+	topo.degradedGrown.Store(true)
 	if n := topo.DegradedMinCopies("", 2); n != 2 {
 		t.Fatalf("lookup reports %d min copies for the degraded volume, want 2", n)
 	}
