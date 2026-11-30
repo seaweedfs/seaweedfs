@@ -4,11 +4,25 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/seaweedfs/seaweed-block/core/chunkkernel"
 )
+
+// waitFor bounds a test's wait on a channel.
+func waitFor[T any](t *testing.T, ch <-chan T, what string) T {
+	t.Helper()
+	select {
+	case v := <-ch:
+		return v
+	case <-time.After(10 * time.Second):
+		t.Fatalf("timed out waiting for %s", what)
+	}
+	var zero T
+	return zero
+}
 
 func newTestRuntime(t *testing.T, chunks uint64, pos *uint64) *chunkRecordRuntime {
 	t.Helper()
@@ -17,7 +31,7 @@ func newTestRuntime(t *testing.T, chunks uint64, pos *uint64) *chunkRecordRuntim
 		kinds[i] = chunkkernel.Absent
 	}
 	r, err := newChunkRecordRuntime(filepath.Join(t.TempDir(), "rec"), chunks, 7, func() uint64 { return *pos },
-		kinds, make([][32]byte, chunks), make([]uint64, chunkRecordSegments(chunks)), 0)
+		kinds, make([][32]byte, chunks), make([]uint64, chunkRecordSegments(chunks)), 0, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -231,6 +245,7 @@ func TestRecordRuntimeEvictDuringAFlushLandsLast(t *testing.T) {
 	r := newTestRuntime(t, 4, &pos)
 	r.Apply(3, chunkkernel.Fill, chunkkernel.Arg{Value: "-"}, &[32]byte{4}) // HP
 	parked, resume := make(chan struct{}), make(chan struct{})
+	var release sync.Once
 	first := true
 	r.testBeforePageWrite = func(uint64) {
 		if first {
@@ -239,22 +254,37 @@ func TestRecordRuntimeEvictDuringAFlushLandsLast(t *testing.T) {
 			<-resume
 		}
 	}
-	flushed := make(chan error, 1)
+	flushed, evicted := make(chan error, 1), make(chan error, 1)
 	go func() { flushed <- r.Flush() }()
-	<-parked
-	evicted := make(chan error, 1)
+	evictStarted := false
+	t.Cleanup(func() {
+		release.Do(func() { close(resume) })
+		waitFor(t, flushed, "the flush")
+		if evictStarted {
+			waitFor(t, evicted, "the evict")
+		}
+	})
+	waitFor(t, parked, "the flush's snapshot")
+	evictStarted = true
 	go func() {
 		_, err := r.Apply(3, chunkkernel.Evict, chunkkernel.Arg{Value: "-"}, nil)
 		evicted <- err
 	}()
-	time.Sleep(100 * time.Millisecond)
-	close(resume)
-	if err := <-flushed; err != nil {
+	select {
+	case err := <-evicted:
+		evicted <- err
+		t.Fatalf("the evict wrote its page (%v) while the flush held an older snapshot", err)
+	case <-time.After(200 * time.Millisecond):
+	}
+	release.Do(func() { close(resume) })
+	if err := waitFor(t, flushed, "the flush"); err != nil {
 		t.Fatal(err)
 	}
-	if err := <-evicted; err != nil {
+	flushed <- nil
+	if err := waitFor(t, evicted, "the evict"); err != nil {
 		t.Fatal(err)
 	}
+	evicted <- nil
 	b, err := os.ReadFile(filepath.Join(r.dir, chunkRecordPageName(0)))
 	if err != nil {
 		t.Fatal(err)
@@ -293,8 +323,9 @@ func TestRecordRuntimePageWritesFollowChangesNotSize(t *testing.T) {
 func TestRecordRuntimePageWritersPublishInOrder(t *testing.T) {
 	pos := uint64(10)
 	r := newTestRuntime(t, 4, &pos)
-	r.Apply(1, chunkkernel.Write, chunkkernel.Arg{Value: "some"}, nil) // version 1: chunk 1 P
+	r.Apply(1, chunkkernel.Write, chunkkernel.Arg{Value: "some"}, nil) // chunk 1 P
 	parked, resume := make(chan struct{}), make(chan struct{})
+	var release sync.Once
 	first := true
 	r.testBeforePageWrite = func(uint64) {
 		if first {
@@ -303,28 +334,35 @@ func TestRecordRuntimePageWritersPublishInOrder(t *testing.T) {
 			<-resume
 		}
 	}
-	aDone := make(chan error, 1)
+	aDone, bDone := make(chan error, 1), make(chan error, 1)
 	go func() { aDone <- r.WriteThrough(4) }()
-	<-parked
-	r.Apply(2, chunkkernel.Write, chunkkernel.Arg{Value: "all"}, nil) // version 2: chunk 2 U
-	bDone := make(chan error, 1)
+	bStarted := false
+	t.Cleanup(func() { // release and join on every path
+		release.Do(func() { close(resume) })
+		waitFor(t, aDone, "the first writer")
+		if bStarted {
+			waitFor(t, bDone, "the second writer")
+		}
+	})
+	waitFor(t, parked, "the first writer's snapshot")
+	r.Apply(2, chunkkernel.Write, chunkkernel.Arg{Value: "all"}, nil) // chunk 2 U, after the snapshot
+	bStarted = true
 	go func() { bDone <- r.Flush() }()
 	select {
 	case err := <-bDone:
-		close(resume)
-		<-aDone
-		if err != nil {
-			t.Fatal(err)
-		}
-	case <-time.After(300 * time.Millisecond):
-		close(resume)
-		if err := <-aDone; err != nil {
-			t.Fatal(err)
-		}
-		if err := <-bDone; err != nil {
-			t.Fatal(err)
-		}
+		bDone <- err
+		t.Fatalf("the second writer published (%v) while the first held an older snapshot", err)
+	case <-time.After(200 * time.Millisecond):
 	}
+	release.Do(func() { close(resume) })
+	if err := waitFor(t, aDone, "the first writer"); err != nil {
+		t.Fatal(err)
+	}
+	aDone <- nil
+	if err := waitFor(t, bDone, "the second writer"); err != nil {
+		t.Fatal(err)
+	}
+	bDone <- nil
 	if err := r.Flush(); err != nil {
 		t.Fatal(err)
 	}
@@ -382,7 +420,7 @@ func TestRecordRuntimeHashEvidence(t *testing.T) {
 // The runtime owns its state: the caller's slices are copied.
 func TestRecordRuntimeCopiesItsInputs(t *testing.T) {
 	kinds := []chunkkernel.Kind{chunkkernel.Absent, chunkkernel.Absent}
-	r, err := newChunkRecordRuntime(t.TempDir(), 2, 7, func() uint64 { return 1 }, kinds, make([][32]byte, 2), make([]uint64, 1), 0)
+	r, err := newChunkRecordRuntime(t.TempDir(), 2, 7, func() uint64 { return 1 }, kinds, make([][32]byte, 2), make([]uint64, 1), 0, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -398,7 +436,7 @@ func TestRecordRuntimeAPageChangedAtOpenHoldsG(t *testing.T) {
 	pos := uint64(20)
 	kinds := []chunkkernel.Kind{chunkkernel.Unknown, chunkkernel.Absent} // disk said HP for chunk 0
 	r, err := newChunkRecordRuntime(filepath.Join(t.TempDir(), "rec"), 2, 7, func() uint64 { return pos },
-		kinds, make([][32]byte, 2), []uint64{10}, 10)
+		kinds, make([][32]byte, 2), []uint64{10}, 10, []bool{true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -407,5 +445,18 @@ func TestRecordRuntimeAPageChangedAtOpenHoldsG(t *testing.T) {
 	}
 	if h, err := readChunkRecordHeader(r.dir); err == nil && h.G > 10 {
 		t.Fatalf("header G %d passed a page changed at open and not yet written (valid through 10)", h.G)
+	}
+	if due := r.Due(time.Now().Add(2 * time.Minute)); len(due) != 1 {
+		t.Fatalf("the page changed at open is not due by its age: %v", due)
+	}
+	if err := r.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	got, err := loadChunkRecord(r.dir, 2, true, 7, pos)
+	if err != nil || !got.Complete || got.Header.G != 20 {
+		t.Fatalf("after the page is written: %+v %v", got, err)
+	}
+	if k, _ := chunkRecordKind(got.Pages[0].Entries[0].State); k != chunkkernel.Unknown {
+		t.Fatalf("the rewritten page says %s, want U", k)
 	}
 }

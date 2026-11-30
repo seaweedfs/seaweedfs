@@ -82,6 +82,10 @@ var (
 //     keeps the hash. A refusal changes nothing.
 //   - An event whose effect is "page before bytes" (an evict) writes that page
 //     before Apply returns; the caller drops the bytes after.
+//   - PAGES CHANGED AT OPEN. A page whose chunks the open judged changed or
+//     rebuilt is not current on disk: the constructor takes them as dirty
+//     from their on-disk position, so G does not pass them until they are
+//     written again (by their age).
 //   - The shell staggers the schedule by the volume's phase (it calls Due and
 //     WriteDue at its own offset), so a host's volumes do not write together.
 type chunkRecordRuntime struct {
@@ -110,17 +114,29 @@ type chunkRecordRuntime struct {
 	headerG    uint64      // the G last written
 }
 
-func newChunkRecordRuntime(dir string, chunks, epoch uint64, appliedPos func() uint64, kinds []chunkkernel.Kind, hashes [][32]byte, valid []uint64, headerG uint64) (*chunkRecordRuntime, error) {
+// newChunkRecordRuntime builds the runtime from the record as the open left
+// it: each chunk's state and hash, each page's on-disk valid position, the
+// header's G, and changedAtOpen (nil for none): the pages whose content the
+// open changed (chunks judged changed or rebuilt), which start dirty.
+func newChunkRecordRuntime(dir string, chunks, epoch uint64, appliedPos func() uint64, kinds []chunkkernel.Kind, hashes [][32]byte, valid []uint64, headerG uint64, changedAtOpen []bool) (*chunkRecordRuntime, error) {
 	segs := chunkRecordSegments(chunks)
-	if uint64(len(kinds)) != chunks || uint64(len(hashes)) != chunks || uint64(len(valid)) != segs {
+	if uint64(len(kinds)) != chunks || uint64(len(hashes)) != chunks || uint64(len(valid)) != segs ||
+		(changedAtOpen != nil && uint64(len(changedAtOpen)) != segs) {
 		return nil, errors.New("storage: chunk record: runtime shape does not match the volume")
 	}
-	return &chunkRecordRuntime{dir: dir, chunks: chunks, epoch: epoch, appliedPos: appliedPos,
+	r := &chunkRecordRuntime{dir: dir, chunks: chunks, epoch: epoch, appliedPos: appliedPos,
 		maxEntries: 1000, maxAge: time.Minute,
 		kinds: append([]chunkkernel.Kind(nil), kinds...), hashes: append([][32]byte(nil), hashes...),
 		valid:    append([]uint64(nil), valid...),
 		dirtyVer: make([]uint64, segs), writtenVer: make([]uint64, segs), since: make([]uint64, segs),
-		changes: make([]int, segs), firstDirty: make([]time.Time, segs), headerG: headerG}, nil
+		changes: make([]int, segs), firstDirty: make([]time.Time, segs), headerG: headerG}
+	now := time.Now()
+	for seg, changed := range changedAtOpen {
+		if changed {
+			r.dirtyVer[seg], r.since[seg], r.firstDirty[seg] = 1, r.valid[seg], now
+		}
+	}
+	return r, nil
 }
 
 // Kind is a chunk's state.
