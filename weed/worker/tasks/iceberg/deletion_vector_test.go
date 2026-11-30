@@ -618,3 +618,22 @@ func TestDeleteHeavyBinsKeepSortInputCap(t *testing.T) {
 		t.Fatalf("bins = %d, want 2", len(bins))
 	}
 }
+
+// 29 of 50 rows is exactly 58%: a float share (29.0/50*100 = 57.99...) missed it.
+func TestSplitDeleteHeavyAtExactThreshold(t *testing.T) {
+	snapID := int64(1)
+	entry := iceberg.NewManifestEntry(iceberg.EntryStatusADDED, &snapID, nil, nil,
+		mustDataFile(t, *iceberg.UnpartitionedSpec, "data/a.parquet", 50))
+	key, err := normalizeIcebergPath("data/a.parquet", "test-bucket", "ns/tbl")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dvs := &deletionVectorSet{cardinality: map[string]int64{key: 29}}
+	heavy, _, err := splitDeleteHeavy([]iceberg.ManifestEntry{entry}, dvs, 58, 4096, "test-bucket", "ns/tbl")
+	if err != nil {
+		t.Fatalf("splitDeleteHeavy: %v", err)
+	}
+	if len(heavy) != 1 {
+		t.Fatal("a file deleted exactly at the threshold was not selected")
+	}
+}

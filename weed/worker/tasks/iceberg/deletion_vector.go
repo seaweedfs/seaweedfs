@@ -185,7 +185,7 @@ func splitDeleteHeavy(entries []iceberg.ManifestEntry, dvs *deletionVectorSet, t
 		}
 		df := entry.DataFile()
 		share := dvs.deletedShare(key, df.Count())
-		if thresholdPercent > 0 && share > 0 && share*100 >= float64(thresholdPercent) &&
+		if thresholdPercent > 0 && share > 0 && min(dvs.cardinality[key], df.Count())*100 >= thresholdPercent*df.Count() &&
 			// only Parquet merges; a file past the target size is read whole into memory by the merge, so it is
 			// taken only when it is dropped unread (every row deleted)
 			strings.EqualFold(string(df.FileFormat()), string(iceberg.ParquetFile)) &&
