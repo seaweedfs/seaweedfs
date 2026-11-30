@@ -29,12 +29,13 @@ import (
 type walStoreV3State struct {
 	// layoutFresh mirrors the descriptor's layout identity: set while the
 	// local root is fresh, when no guest write may be acknowledged.
-	layoutFresh atomic.Bool
-	pub         *descriptorPublisherV3
-	w           *walWriterV3
-	ownedMap    *chunkLSNMapV3
-	mapEntries  []chunkLSNEntryV3 // guarded by WALStore.mu; UNKNOWN is never cleared here
-	mapProof    *mapProofEpochV3
+	layoutFresh       atomic.Bool
+	pub               *descriptorPublisherV3
+	w                 *walWriterV3
+	ownedMap          *chunkLSNMapV3
+	coverageRecovered bool              // store.mu; derived from the last completed Recover
+	mapEntries        []chunkLSNEntryV3 // guarded by WALStore.mu; UNKNOWN is never cleared here
+	mapProof          *mapProofEpochV3
 
 	appended atomic.Uint64 // highest LSN pwritten to the WAL
 	wack     atomic.Uint64 // highest acknowledged LSN (Sync completed)
@@ -282,7 +283,7 @@ func createWALStoreV3Configured(path string, numBlocks, blockSize uint32, walSiz
 			shape, e := mapShapeForV3(d, chunkBlocks)
 			if e != nil {
 				err = e
-			} else if shape.chunks > uint64(int(^uint(0)>>1))/16 {
+			} else if shape.chunks > uint64(int(^uint(0)>>1))/chunkMapEntryMemoryBytes {
 				err = ErrMapInvalid
 			} else {
 				entries := make([]chunkLSNEntryV3, int(shape.chunks))
@@ -385,11 +386,35 @@ func openWALStoreV3File(path string, f *os.File, requireMap bool, opts WALStoreO
 	}
 	var ownedMap *chunkLSNMapV3
 	var mapCurrent *chunkMapCandidateV3
+	var fallbackEvent *RecoveryEvent
 	openProgress := newRecoveryReporter(progressCtx, RecoveryOpenMap)
 	// Earlier dark row5 fixtures have no map tuple. A real immutable root is
 	// never optional: missing metadata is not a clean map.
 	if requireMap || d.MapRootHash != [32]byte{} {
 		ownedMap, mapCurrent, err = openDescriptorMapV3Progress(path+".chunkmap", d, other, openProgress)
+		// An old writer can reuse pages named only by the marked half of a
+		// fence, then crash before overwriting that descriptor. Only an intact
+		// UNMARKED slot can restart this upgrade; a marked fallback may hide
+		// acknowledged writes and is never eligible.
+		if err != nil && coverageHalfFenceFallbackEligible(d, other, err) {
+			back, candidate, backErr := openDescriptorMapV3Progress(path+".chunkmap", *other, nil, openProgress)
+			if backErr == nil {
+				fallbackEvent = &RecoveryEvent{Kind: RecoveryHalfFenceFallback, DiscardedSlotGeneration: d.SlotGen, SelectedSlotGeneration: other.SlotGen}
+				d = *other
+				if id == slotA {
+					id = slotB
+				} else {
+					id = slotA
+				}
+				// The discarded slot is not a live map dependency. Recover will
+				// replace it through the existing single descriptor publisher.
+				other = nil
+				ownedMap, mapCurrent, err = back, candidate, nil
+				ownedMap.live.halfFenceFallbacks.Add(1)
+			} else {
+				err = errors.Join(err, fmt.Errorf("half-fence fallback map: %w", backErr))
+			}
+		}
 		if err != nil {
 			_ = f.Close()
 			return nil, err
@@ -476,7 +501,48 @@ func openWALStoreV3File(path string, f *os.File, requireMap bool, opts WALStoreO
 		_ = f.Close()
 		return nil, err
 	}
+	if fallbackEvent != nil && opts.RecoveryEvent != nil {
+		opts.RecoveryEvent(*fallbackEvent)
+	}
 	return s, nil
+}
+
+// A fallback is a half-fence recovery decision, never general corruption
+// recovery to an older checkpoint. Identity, incarnation and map lineage must
+// agree, and operational I/O errors do not authorize another slot.
+func coverageHalfFenceFallbackEligible(selected descriptorV3, other *descriptorV3, cause error) bool {
+	integrityFailure := mapIntegrityFailureOnly(cause)
+	return integrityFailure && selected.ChunkStateFormat != 0 && selected.MapFormatID == mapFormatIDCoverage &&
+		other != nil && other.ChunkStateFormat == 0 && other.MapFormatID == mapFormatIDV1 &&
+		other.MigrationPhase == MigrationNormal && other.SlotGen < selected.SlotGen &&
+		other.UUID == selected.UUID && sameGeometryV3(*other, selected) && other.Nonce == selected.Nonce && other.MapLineage == selected.MapLineage
+}
+
+// Every leaf must be an integrity failure. errors.Is on a joined error is
+// insufficient: a short root read joined with a failed close still contains an
+// operational I/O failure and cannot authorize another slot.
+func mapIntegrityFailureOnly(cause error) bool {
+	if cause == nil {
+		return false
+	}
+	switch wrapped := cause.(type) {
+	case interface{ Unwrap() []error }:
+		found := false
+		for _, child := range wrapped.Unwrap() {
+			if child == nil {
+				continue
+			}
+			found = true
+			if !mapIntegrityFailureOnly(child) {
+				return false
+			}
+		}
+		return found
+	case interface{ Unwrap() error }:
+		return mapIntegrityFailureOnly(wrapped.Unwrap())
+	default:
+		return cause == ErrMapInvalid || cause == io.EOF || cause == io.ErrUnexpectedEOF
+	}
 }
 
 // recoverV3 is Recover for a v3 store (DESIGN 6.5, 6.6). The caller holds
@@ -615,7 +681,7 @@ func (s *WALStore) recoverV3(ctx context.Context) (uint64, error) {
 		}
 		for i := uint64(0); i < count; i++ {
 			if e.LSN+i > d.CheckpointLSN {
-				s.recordMapWriteV3(e.LBA+i, e.LSN+i)
+				s.recordMapReplayV3(e.LBA+i, e.LSN+i)
 			}
 		}
 		progress.advance(1)

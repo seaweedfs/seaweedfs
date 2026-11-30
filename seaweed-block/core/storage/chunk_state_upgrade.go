@@ -30,6 +30,12 @@ func (s *WALStore) FenceChunkStateUpgrade(epoch uint64) error {
 	defer v.syncMu.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.fenceChunkStateUpgradeLocked(epoch)
+}
+
+// Caller holds the store lifecycle, sync-leader and store locks.
+func (s *WALStore) fenceChunkStateUpgradeLocked(epoch uint64) error {
+	v := s.v3
 	if s.closed {
 		return errors.New("storage: chunk-state upgrade after Close")
 	}
