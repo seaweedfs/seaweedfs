@@ -467,8 +467,9 @@ In the acknowledging modes, acknowledged writes were read back intact in every r
 release supports without these limits is the single-replica volume.
 
 **Planned for a later release.** Supported replicated volumes are planned for a later release; v1.0.1 keeps every replicated
-configuration a preview. In every replicated configuration, an old primary cut off from blockmaster by a partition
-may keep serving reads of older data until its lease ends.
+configuration a preview. Replicated volumes are a preview: a primary cut off from the block master is not stopped
+by a lease and may serve stale reads to a guest still connected to it; do not use replicated volumes for data you
+cannot lose.
 
 
 ## When a host is lost
