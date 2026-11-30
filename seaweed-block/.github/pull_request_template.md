@@ -10,6 +10,7 @@ Decided by: <whose decision this is, and where it is recorded>
 Layer use: <conventional: the layer below is used the usual way; or the deviation>
 Deviation buys: <what the deviation buys, measured; or none: no deviation>
 Weakens: <which existing guarantee this weakens (its cost, the way it fails, a mode it leaves out, whether its proof runs on the production type), or none and why>
+Facts: <per fact this change adds or changes, stored or in memory: where it lives; what a restart and an abort do to it; what rebuilding it costs at the largest promised size; which way its loss fails (refuses or proceeds). Or none -- and why>
 
 <!--
 The spec-trace check reads the lines above.
@@ -31,8 +32,8 @@ DOCS may still change contract text (docs/design/invariants.md): the reviewer is
 NONE needs a reason of at least 10 characters. Simplest is required when the PR
 changes non-test Go under core/ or cmd/.
 
-Weakens is required on every PR that changes product code: a review is refused
-without it. "none" needs its reason.
+Weakens and Facts are required on every PR that changes product code: a review
+is refused without them. "none" needs its reason.
 
 Mapped files in .github/model-code-trace.tsv require a listed Module.Action
 or NONE (pure function of Module). Separate citations for multiple modules
