@@ -39,7 +39,8 @@ func TestKvBatchGetReadsTheKeysHeld(t *testing.T) {
 		t.Fatal(err)
 	}
 	want["short"] = []byte("s")
-	keys = append(keys, []byte("short"))
+	want["short\x00"] = []byte("s")
+	keys = append(keys, []byte("short"), []byte("short\x00"))
 
 	values, err := store.KvBatchGet(ctx, keys)
 	if err != nil {

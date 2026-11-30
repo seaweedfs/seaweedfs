@@ -31,14 +31,14 @@ func TestKvBatchGetReadsTheKeysHeld(t *testing.T) {
 	if err := store.KvPut(ctx, []byte("short"), []byte("s")); err != nil {
 		t.Fatal(err)
 	}
-	keys = append(keys, []byte("short"), []byte("missing"))
+	keys = append(keys, []byte("short"), []byte("short\x00"), []byte("missing"))
 
 	values, err := store.KvBatchGet(ctx, keys)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(values) != 401 {
-		t.Fatalf("%d values, want 401", len(values))
+	if len(values) != 402 {
+		t.Fatalf("%d values, want 402", len(values))
 	}
 	for i := 0; i < 600; i++ {
 		value, found := values[fmt.Sprintf("hardlink-%08d", i)]
@@ -50,7 +50,7 @@ func TestKvBatchGetReadsTheKeysHeld(t *testing.T) {
 			t.Fatalf("key %d: %q, want %q", i, value, want)
 		}
 	}
-	if string(values["short"]) != "s" {
-		t.Fatalf("short key: %q", values["short"])
+	if string(values["short"]) != "s" || string(values["short\x00"]) != "s" {
+		t.Fatalf("short keys: %q %q", values["short"], values["short\x00"])
 	}
 }

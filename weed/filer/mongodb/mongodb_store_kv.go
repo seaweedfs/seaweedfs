@@ -61,11 +61,12 @@ func (store *MongodbStore) KvBatchGet(ctx context.Context, keys [][]byte) (map[s
 	if len(keys) == 0 {
 		return values, nil
 	}
-	asked := make(map[[2]string]string, len(keys))
+	asked := make(map[[2]string][]string, len(keys))
 	match := make([]bson.M, 0, len(keys))
 	for _, key := range keys {
 		dir, name := genDirAndName(key)
-		asked[[2]string{dir, name}] = string(key)
+		pair := [2]string{dir, name}
+		asked[pair] = append(asked[pair], string(key))
 		match = append(match, bson.M{"directory": dir, "name": name})
 	}
 	cur, err := store.connect.Database(store.database).Collection(store.collectionName).Find(ctx, bson.M{"$or": match})
@@ -78,7 +79,10 @@ func (store *MongodbStore) KvBatchGet(ctx context.Context, keys [][]byte) (map[s
 		if err := cur.Decode(&data); err != nil {
 			return nil, fmt.Errorf("kv batch get: %w", err)
 		}
-		if key, found := asked[[2]string{data.Directory, data.Name}]; found && len(data.Meta) > 0 {
+		if len(data.Meta) == 0 {
+			continue
+		}
+		for _, key := range asked[[2]string{data.Directory, data.Name}] {
 			values[key] = data.Meta
 		}
 	}

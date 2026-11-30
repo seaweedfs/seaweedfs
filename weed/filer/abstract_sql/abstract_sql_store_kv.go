@@ -89,11 +89,12 @@ func (store *AbstractSqlStore) KvBatchGet(ctx context.Context, keys [][]byte) (m
 			dirHash         int64
 			name, directory string
 		}
-		asked := make(map[row]string, len(batch))
+		asked := make(map[row][]string, len(batch))
 		args := make([]interface{}, 0, 3*len(batch))
 		for _, key := range batch {
 			dirStr, dirHash, name := GenDirAndName(key)
-			asked[row{dirHash, name, dirStr}] = string(key)
+			r := row{dirHash, name, dirStr}
+			asked[r] = append(asked[r], string(key))
 			args = append(args, dirHash, name, dirStr)
 		}
 		if err := func() error {
@@ -108,7 +109,7 @@ func (store *AbstractSqlStore) KvBatchGet(ctx context.Context, keys [][]byte) (m
 				if err := rows.Scan(&r.dirHash, &r.name, &r.directory, &value); err != nil {
 					return err
 				}
-				if key, found := asked[r]; found {
+				for _, key := range asked[r] {
 					values[key] = value
 				}
 			}

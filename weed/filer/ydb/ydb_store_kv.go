@@ -72,11 +72,12 @@ func (store *YdbStore) KvBatchGet(ctx context.Context, keys [][]byte) (map[strin
 	values := make(map[string][]byte, len(keys))
 	for start := 0; start < len(keys); start += kvBatchGetSize {
 		batch := keys[start:min(start+kvBatchGetSize, len(keys))]
-		asked := make(map[[2]string]string, len(batch))
+		asked := make(map[[2]string][]string, len(batch))
 		tuples := make([]types.Value, len(batch))
 		for i, key := range batch {
 			dirStr, dirHash, name := abstract_sql.GenDirAndName(key)
-			asked[[2]string{dirStr, name}] = string(key)
+			pair := [2]string{dirStr, name}
+			asked[pair] = append(asked[pair], string(key))
 			tuples[i] = types.TupleValue(types.Int64Value(dirHash), types.UTF8Value(dirStr), types.UTF8Value(name))
 		}
 		err := store.DB.Query().Do(ctx, func(ctx context.Context, s query.Session) error {
@@ -100,7 +101,7 @@ func (store *YdbStore) KvBatchGet(ctx context.Context, keys [][]byte) (map[strin
 					if err := row.Scan(&dirStr, &name, &value); err != nil {
 						return fmt.Errorf("kv batch get scan: %v", err)
 					}
-					if key, found := asked[[2]string{dirStr, name}]; found {
+					for _, key := range asked[[2]string{dirStr, name}] {
 						values[key] = value
 					}
 				}
