@@ -153,3 +153,5 @@ target_replica_id must be equal. ID-changing requests are refused before any
 move journal or authority epoch is persisted. Dynamic subscription/peer changes
 for a different logical slot are outside v1. Use the existing logical replica
 ID for CLEAN and FORCED moves.
+
+An ACK retry matching a recorded stop (replica, epoch, holder and stopped position) returns the recorded success before lease admission checks, even after the deadline; it writes nothing and extends no lease. A first ACK after expiry remains refused. RPC caller identity and detached-HEAD stop checks still apply; HEAD generation is readout only.
