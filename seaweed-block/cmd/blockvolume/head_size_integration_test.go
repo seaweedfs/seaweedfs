@@ -270,7 +270,7 @@ func headSzLoopbackAddr(t *testing.T) string {
 	for i := 0; i < 500; i++ {
 		lo, hi := testPortSpan(10000, 20000)
 		p := lo + rand.Intn(hi-lo)
-		if handoffPorts.used[p] {
+		if handoffPorts.used[p] || !claimHostPort(p) {
 			continue
 		}
 		addr := fmt.Sprintf("127.0.0.1:%d", p)
