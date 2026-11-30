@@ -111,8 +111,8 @@ func (store *TikvStore) FindEntry(ctx context.Context, path util.FullPath) (*fil
 		return nil, err
 	}
 	var value []byte = nil
-	err = txn.RunInTxn(ctx, func(txn *txnkv.KVTxn) error {
-		val, err := txn.Get(ctx, key)
+	err = txn.RunInTxn(ctx, func(*txnkv.KVTxn) error {
+		val, err := txn.get(ctx, key)
 		if err == nil {
 			value = val
 		}
@@ -432,6 +432,24 @@ func (w *TxnWrapper) RunInTxn(ctx context.Context, f func(txn *txnkv.KVTxn) erro
 		return w.KVTxn.Commit(ctx)
 	}
 	return err
+}
+
+// get reads key in the transaction. In a caller's transaction it reads a batch
+// of one: the client keeps batch-get answers, misses included, with the
+// transaction's snapshot, so a later read of the key does not ask TiKV again.
+func (w *TxnWrapper) get(ctx context.Context, key []byte) ([]byte, error) {
+	if !w.inContext {
+		return w.KVTxn.Get(ctx, key)
+	}
+	values, err := w.KVTxn.BatchGet(ctx, [][]byte{key})
+	if err != nil {
+		return nil, err
+	}
+	value, found := values[string(key)]
+	if !found {
+		return nil, tikverr.ErrNotExist
+	}
+	return value, nil
 }
 
 func (store *TikvStore) getTxn(ctx context.Context) (*TxnWrapper, error) {
