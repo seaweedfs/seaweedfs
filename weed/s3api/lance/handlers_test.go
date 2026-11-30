@@ -700,7 +700,7 @@ func TestRegisterOfAnExistingName(t *testing.T) {
 	h := newTestHarness(t)
 	h.createBucket(t, "analytics", "")
 	h.mustDo(t, http.MethodPost, "/v1/namespace/analytics$sales/create", `{}`, http.StatusOK)
-	if err := h.admin.Execute(t.Context(), s3tables.NewManagerClient(h.filer.Client), "CreateTable", &s3tables.CreateTableRequest{
+	if err := h.admin.Execute(s3tables.WithCatalogAssignedLocation(t.Context()), s3tables.NewManagerClient(h.filer.Client), "CreateTable", &s3tables.CreateTableRequest{
 		TableBucketARN:   h.bucketARN(t, "analytics"),
 		Namespace:        []string{"sales"},
 		Name:             "ledger",
@@ -723,10 +723,11 @@ func TestRegisterOfAnExistingName(t *testing.T) {
 		router := mux.NewRouter().SkipClean(true)
 		server.RegisterRoutes(router)
 		creator := &testHarness{router: router, filer: h.filer, admin: h.admin, server: server}
-		got := decode[RegisterTableResponse](t,
-			creator.mustDo(t, http.MethodPost, "/v1/table/analytics$sales$orders/register", `{"location":"s3://analytics/sales/ledger"}`, http.StatusOK))
-		if got.Location != declared.Location {
-			t.Fatalf("register answered %q, want the record's own %q", got.Location, declared.Location)
+		for _, location := range []string{"s3://analytics/sales/ledger", "s3://analytics/sales/nothing", declared.Location} {
+			recorder := creator.mustDo(t, http.MethodPost, "/v1/table/analytics$sales$orders/register", `{"location":"`+location+`"}`, http.StatusConflict)
+			if got := decode[errorResponse](t, recorder); got.Code != codeTableAlreadyExists {
+				t.Fatalf("%s: error code = %d, want %d", location, got.Code, codeTableAlreadyExists)
+			}
 		}
 	})
 }

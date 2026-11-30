@@ -155,7 +155,7 @@ func TestCatalogOnlyTableRefusesIcebergCommits(t *testing.T) {
 		{"CreateTable", &s3tables.CreateTableRequest{TableBucketARN: arn, Namespace: []string{"ds"},
 			Name: "t", Format: s3tables.FormatLance, MetadataLocation: datasetRoot}},
 	} {
-		if err := admin.Execute(t.Context(), client, op.name, op.req, nil, ""); err != nil {
+		if err := admin.Execute(s3tables.WithCatalogAssignedLocation(t.Context()), client, op.name, op.req, nil, ""); err != nil {
 			t.Fatalf("%s: %v", op.name, err)
 		}
 	}
