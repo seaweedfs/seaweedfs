@@ -404,15 +404,16 @@ func sortIDNameRows(rows []idNameRow) {
 //     in spec 0 and in spec 2's a;
 //     eb under spec 1, partition b: 21;
 //     e2 under spec 2, partition a: 41; and 10, which lives in spec 1's a;
-//     en under spec 1, partition a, by name: "zz", which no row has;
-//     eg under spec 0, global: 2, 12, 31.
+//     en under spec 1, partition a, by name: "zz", which no row there has;
+//     eg under spec 0, global: 2, 12, 31;
+//     egn under spec 0, global, by name: "zz", which u1 has.
 func wholePassFiles() []wholePassFile {
 	a := map[int]any{wholePassNameField: "a"}
 	b := map[int]any{wholePassNameField: "b"}
 	c := map[int]any{wholePassNameField: "c"}
 	data, del := iceberg.EntryContentData, iceberg.EntryContentEqDeletes
 	return []wholePassFile{
-		{Name: "u1.parquet", Content: data, SpecID: 0, Seq: 1, Rows: []idNameRow{{1, "a"}, {2, "b"}, {3, "c"}}},
+		{Name: "u1.parquet", Content: data, SpecID: 0, Seq: 1, Rows: []idNameRow{{1, "a"}, {2, "b"}, {3, "c"}, {5, "zz"}}},
 		{Name: "u2.parquet", Content: data, SpecID: 0, Seq: 1, Rows: []idNameRow{{4, "a"}}},
 		{Name: "pa1.parquet", Content: data, SpecID: 1, Partition: a, Seq: 1, Rows: []idNameRow{{10, "a"}, {11, "a"}, {12, "a"}}},
 		{Name: "pa2.parquet", Content: data, SpecID: 1, Partition: a, Seq: 2, Rows: []idNameRow{{11, "a"}}},
@@ -426,6 +427,7 @@ func wholePassFiles() []wholePassFile {
 		{Name: "e2.parquet", Content: del, SpecID: 2, Partition: a, Seq: 2, Rows: []idNameRow{{41, ""}, {10, ""}}},
 		{Name: "en.parquet", Content: del, SpecID: 1, Partition: a, Seq: 2, Rows: []idNameRow{{0, "zz"}}, EqFields: []int{2}},
 		{Name: "eg.parquet", Content: del, SpecID: 0, Seq: 2, Rows: []idNameRow{{2, ""}, {12, ""}, {31, ""}}},
+		{Name: "egn.parquet", Content: del, SpecID: 0, Seq: 2, Rows: []idNameRow{{0, "zz"}}, EqFields: []int{2}},
 	}
 }
 
