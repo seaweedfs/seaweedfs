@@ -364,7 +364,6 @@ func resolveMountRoot(filerMountRootPath string) string {
 	return mountRoot
 }
 
-// resolveCacheDirs falls back to the read cache when no write cache is set.
 // parseCacheMinFreeSpace reads -cacheMinFreeSpace, written like the volume
 // server's -minFreeSpace.
 func parseCacheMinFreeSpace(option *MountOptions) (*util.MinFreeSpace, error) {
@@ -378,6 +377,7 @@ func parseCacheMinFreeSpace(option *MountOptions) (*util.MinFreeSpace, error) {
 	return minFreeSpace, nil
 }
 
+// resolveCacheDirs falls back to the read cache when no write cache is set.
 func resolveCacheDirs(option *MountOptions) (string, string) {
 	cacheDirForRead := util.ResolvePath(*option.cacheDirForRead)
 	cacheDirForWrite := util.ResolvePath(*option.cacheDirForWrite)
