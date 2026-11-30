@@ -200,7 +200,10 @@ func (f *Filer) doBatchDeleteFolderMetaAndData(ctx context.Context, entry *Entry
 	var chunksToDelete, fsyncChunksToDelete []*filer_pb.FileChunk
 	lastFileName := ""
 	includeLastFile := false
-	listedChildren := !isDeletingBucket || !f.Store.CanDropWholeBucket()
+	// A store that keeps each bucket apart drops a deleted bucket whole, so
+	// only a non-recursive delete lists it, to refuse one that has children.
+	dropsWholeBucket := isDeletingBucket && f.Store.CanDropWholeBucket()
+	listedChildren := !dropsWholeBucket || !isRecursive
 	if listedChildren {
 		for {
 			entries, _, err := f.ListDirectoryEntries(ctx, entry.FullPath, lastFileName, includeLastFile, PaginationSize, "", "", "")
@@ -265,9 +268,9 @@ func (f *Filer) doBatchDeleteFolderMetaAndData(ctx context.Context, entry *Entry
 
 	glog.V(3).InfofCtx(ctx, "deleting directory %v delete chunks: %v", entry.FullPath, shouldDeleteChunks)
 
-	// a non-recursive delete already proved the folder empty above, so sweeping the
-	// children now can only remove entries that raced in after that listing
-	if isRecursive || !listedChildren {
+	// a non-recursive delete proved the folder empty above and sweeps only to
+	// free an empty bucket the store keeps apart
+	if isRecursive || dropsWholeBucket {
 		if storeDeletionErr := f.Store.DeleteFolderChildren(ctx, entry.FullPath); storeDeletionErr != nil {
 			return fmt.Errorf("filer store delete: %w", storeDeletionErr)
 		}
