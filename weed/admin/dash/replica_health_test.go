@@ -1,0 +1,46 @@
+package dash
+
+import (
+	"testing"
+
+	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
+)
+
+func TestCountReplicaIssues(t *testing.T) {
+	node := func(id string, volumes ...*master_pb.VolumeInformationMessage) *master_pb.DataNodeInfo {
+		return &master_pb.DataNodeInfo{
+			Id:        id,
+			Address:   id,
+			DiskInfos: map[string]*master_pb.DiskInfo{"": {VolumeInfos: volumes}},
+		}
+	}
+	volume := func(id uint32, placement uint32) *master_pb.VolumeInformationMessage {
+		return &master_pb.VolumeInformationMessage{Id: id, ReplicaPlacement: placement}
+	}
+	dc := func(id string, nodes ...*master_pb.DataNodeInfo) *master_pb.DataCenterInfo {
+		return &master_pb.DataCenterInfo{Id: id, RackInfos: []*master_pb.RackInfo{{Id: "rack1", DataNodeInfos: nodes}}}
+	}
+	// placements are stored as their decimal digits: 200, 100, 001 as 1.
+	topo := &master_pb.TopologyInfo{DataCenterInfos: []*master_pb.DataCenterInfo{
+		dc("dc1",
+			node("10.0.0.11:8080", volume(1, 200), volume(2, 200), volume(3, 100), volume(4, 1), volume(5, 0)),
+			node("10.0.0.12:8080", volume(4, 1))),
+		dc("dc2", node("10.0.0.21:8080", volume(1, 200), volume(2, 200), volume(3, 100))),
+		dc("dc3", node("10.0.0.31:8080", volume(1, 200))),
+	}}
+	// volume 1 has its 3 copies; volume 2, grown degraded, misses its dc3 copy.
+	under, misplaced := countReplicaIssues(topo)
+	if under != 1 || misplaced != 0 {
+		t.Fatalf("got %d under-replicated and %d misplaced, want 1 and 0", under, misplaced)
+	}
+
+	// volume 6 (010) has its two racks, but in two data centers.
+	dc1 := topo.DataCenterInfos[0].RackInfos[0].DataNodeInfos[0].DiskInfos[""]
+	dc2 := topo.DataCenterInfos[1].RackInfos[0].DataNodeInfos[0].DiskInfos[""]
+	dc1.VolumeInfos = append(dc1.VolumeInfos, volume(6, 10))
+	dc2.VolumeInfos = append(dc2.VolumeInfos, volume(6, 10))
+	under, misplaced = countReplicaIssues(topo)
+	if under != 1 || misplaced != 1 {
+		t.Fatalf("got %d under-replicated and %d misplaced, want 1 and 1", under, misplaced)
+	}
+}
