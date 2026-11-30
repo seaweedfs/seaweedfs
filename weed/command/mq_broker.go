@@ -111,13 +111,15 @@ func (mqBrokerOpt *MessageQueueBrokerOptions) startQueueServer() bool {
 	}
 
 	// Create main gRPC server
-	grpcS := pb.NewGrpcServer(security.LoadServerTLS(util.GetViper(), "grpc.msg_broker"))
+	tlsCreds, tlsVerify := security.LoadServerTLS(util.GetViper(), "grpc.msg_broker")
+	serverOptions := append([]grpc.ServerOption{tlsCreds, tlsVerify}, broker.GrpcServerOptions()...)
+	grpcS := pb.NewGrpcServer(serverOptions...)
 	mq_pb.RegisterSeaweedMessagingServer(grpcS, qs)
 	reflection.Register(grpcS)
 
 	// Start localhost listener if available
 	if localL != nil {
-		localGrpcS := pb.NewGrpcServer(security.LoadServerTLS(util.GetViper(), "grpc.msg_broker"))
+		localGrpcS := pb.NewGrpcServer(serverOptions...)
 		mq_pb.RegisterSeaweedMessagingServer(localGrpcS, qs)
 		reflection.Register(localGrpcS)
 		go func() {
