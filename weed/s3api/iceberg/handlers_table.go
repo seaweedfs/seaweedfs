@@ -271,7 +271,7 @@ func (s *Server) handleCreateTable(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if clientLocation != "" {
-		if reqErr := s.checkFreshLocation(r.Context(), bucketName, namespace, metadataPath, location); reqErr != nil {
+		if reqErr := s.checkFreshLocation(r.Context(), bucketName, namespace, metadataPath, location, "", true); reqErr != nil {
 			writeError(w, reqErr.status, reqErr.errType, reqErr.message)
 			return
 		}
@@ -292,6 +292,15 @@ func (s *Server) handleCreateTable(w http.ResponseWriter, r *http.Request) {
 			glog.V(1).Infof("Iceberg: failed to persist stage-create marker for %s.%s: %v", flattenNamespacePath(namespace), tableName, markerErr)
 			writeError(w, http.StatusInternalServerError, "InternalServerError", "Failed to save stage-create marker")
 			return
+		}
+		if clientLocation != "" {
+			if reqErr := s.checkFreshLocation(r.Context(), bucketName, namespace, metadataPath, location, tableUUID.String(), true); reqErr != nil {
+				if err := s.deleteStageCreate(r.Context(), bucketName, namespace, tableName, tableUUID); err != nil {
+					glog.V(1).Infof("Iceberg: failed to remove stage-create for %s.%s: %v", flattenNamespacePath(namespace), tableName, err)
+				}
+				writeError(w, reqErr.status, reqErr.errType, reqErr.message)
+				return
+			}
 		}
 		// The staged table is not registered yet, so there is nothing to
 		// authorize an update against; the create gate above is the write
@@ -314,6 +323,13 @@ func (s *Server) handleCreateTable(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "InternalServerError", "Failed to save metadata file: "+err.Error())
 		return
+	}
+	if clientLocation != "" {
+		if reqErr := s.checkFreshLocation(r.Context(), bucketName, namespace, metadataPath, location, "", false); reqErr != nil {
+			s.discardStagedMetadata(r.Context(), metadataBucket, metadataPath, metadataFileName, metadataLocation, stageToken)
+			writeError(w, reqErr.status, reqErr.errType, reqErr.message)
+			return
+		}
 	}
 
 	// Use S3 Tables manager to create table

@@ -255,6 +255,22 @@ func (s *Server) writeStageCreateMarker(ctx context.Context, bucketName string, 
 	})
 }
 
+// deleteStageCreate removes one stage: its marker and its staged metadata.
+func (s *Server) deleteStageCreate(ctx context.Context, bucketName string, namespace []string, tableName string, tableUUID uuid.UUID) error {
+	opCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+
+	markerDir := stageCreateMarkerDir(bucketName, namespace, tableName)
+	return s.filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
+		for _, name := range []string{tableUUID.String() + ".json", tableUUID.String()} {
+			if err := filer_pb.DoRemove(opCtx, client, markerDir, name, true, true, true, false, nil); err != nil && !errors.Is(err, filer_pb.ErrNotFound) {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
 func (s *Server) deleteStageCreateMarkers(ctx context.Context, bucketName string, namespace []string, tableName string) error {
 	opCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
@@ -298,10 +314,12 @@ func assignedTableUUID(updates []json.RawMessage) string {
 	return ""
 }
 
-// checkFreshLocation accepts a client-named table location only when nothing is
-// stored under it, no table keeps its metadata above it, and no live stage
-// holds a location at, above or under it.
-func (s *Server) checkFreshLocation(ctx context.Context, bucketName string, namespace []string, locationPath, location string) *icebergRequestError {
+// checkFreshLocation accepts a client-named table location only when no live
+// stage but ownStage holds a location at, above or under it and, with files
+// set, nothing is stored under it and no table keeps its metadata above it.
+// A create checks again once its own stage marker or metadata file is written:
+// of two creates racing for overlapping locations, at least one sees the other.
+func (s *Server) checkFreshLocation(ctx context.Context, bucketName string, namespace []string, locationPath, location, ownStage string, files bool) *icebergRequestError {
 	opCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 
@@ -340,21 +358,23 @@ func (s *Server) checkFreshLocation(ctx context.Context, bucketName string, name
 				}
 			}
 		}
-		if err := list(path.Join(s3tables.TablesPath, bucketName, locationPath), func(*filer_pb.Entry) bool {
-			inUse = true
-			return false
-		}); err != nil || inUse {
-			return err
-		}
-		for dir := path.Dir(locationPath); strings.HasPrefix(dir, flattenNamespacePath(namespace)+"/"); dir = path.Dir(dir) {
-			if _, err := filer_pb.LookupEntry(opCtx, client, &filer_pb.LookupDirectoryEntryRequest{
-				Directory: path.Join(s3tables.TablesPath, bucketName, dir),
-				Name:      "metadata",
-			}); err == nil {
+		if files {
+			if err := list(path.Join(s3tables.TablesPath, bucketName, locationPath), func(*filer_pb.Entry) bool {
 				inUse = true
-				return nil
-			} else if !errors.Is(err, filer_pb.ErrNotFound) {
+				return false
+			}); err != nil || inUse {
 				return err
+			}
+			for dir := path.Dir(locationPath); strings.HasPrefix(dir, flattenNamespacePath(namespace)+"/"); dir = path.Dir(dir) {
+				if _, err := filer_pb.LookupEntry(opCtx, client, &filer_pb.LookupDirectoryEntryRequest{
+					Directory: path.Join(s3tables.TablesPath, bucketName, dir),
+					Name:      "metadata",
+				}); err == nil {
+					inUse = true
+					return nil
+				} else if !errors.Is(err, filer_pb.ErrNotFound) {
+					return err
+				}
 			}
 		}
 		namespaceDir := path.Join(s3tables.TablesPath, bucketName, stageCreateMarkerDirName, stageCreateMarkerNamespaceKey(namespace))
@@ -371,7 +391,7 @@ func (s *Server) checkFreshLocation(ctx context.Context, bucketName string, name
 		for _, tableDir := range tableDirs {
 			if err := list(path.Join(namespaceDir, tableDir), func(entry *filer_pb.Entry) bool {
 				var marker stageCreateMarker
-				if entry.IsDirectory || json.Unmarshal(entry.Content, &marker) != nil {
+				if entry.IsDirectory || json.Unmarshal(entry.Content, &marker) != nil || (ownStage != "" && marker.TableUUID == ownStage) {
 					return true
 				}
 				expiresAt, err := time.Parse(time.RFC3339Nano, marker.ExpiresAt)

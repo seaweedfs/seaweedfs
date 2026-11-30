@@ -484,3 +484,81 @@ func TestAFreshLocationIsApartFromOtherTables(t *testing.T) {
 		t.Errorf("create beside a stage: %d, want 200", code)
 	}
 }
+
+// claimRaceFiler runs onCreate once, right after the first write it matches.
+type claimRaceFiler struct {
+	*memFiler
+	onCreate func(p string) bool
+}
+
+func (f *claimRaceFiler) WithFilerClient(_ bool, fn func(client filer_pb.SeaweedFilerClient) error) error {
+	return fn(f)
+}
+
+func (f *claimRaceFiler) CreateEntry(ctx context.Context, in *filer_pb.CreateEntryRequest, opts ...grpc.CallOption) (*filer_pb.CreateEntryResponse, error) {
+	resp, err := f.memFiler.CreateEntry(ctx, in, opts...)
+	if err == nil && f.onCreate != nil && f.onCreate(path.Join(in.Directory, in.Entry.Name)) {
+		f.onCreate = nil
+	}
+	return resp, err
+}
+
+func TestARacingCreateBacksOutOfAnOverlappingLocation(t *testing.T) {
+	t.Setenv("ICEBERG_ENABLE_STAGE_CREATE", "true")
+	const bucket = "warehouse"
+	markers := path.Join(s3tables.TablesPath, bucket, stageCreateMarkerDirName, stageCreateMarkerNamespaceKey([]string{"finance"}))
+	otherStage := func(fc *claimRaceFiler, location string) {
+		live, _ := json.Marshal(stageCreateMarker{
+			TableUUID: uuid.NewString(),
+			Location:  location,
+			ExpiresAt: time.Now().UTC().Add(time.Hour).Format(time.RFC3339Nano),
+		})
+		fc.seed(path.Join(markers, "other"), &filer_pb.Entry{Name: "other", IsDirectory: true})
+		fc.seed(path.Join(markers, "other", "o.json"), &filer_pb.Entry{Name: "o.json", Content: live})
+	}
+	cases := []struct {
+		name, body string
+		ownWrite   string
+		race       func(fc *claimRaceFiler)
+	}{
+		{"stage after a stage", `{"name":"a","location":"s3://warehouse/finance/shared","stage-create":true}`, path.Join(markers, "a"),
+			func(fc *claimRaceFiler) { otherStage(fc, "s3://warehouse/finance/shared/child") }},
+		{"create after a stage", `{"name":"a","location":"s3://warehouse/finance/shared"}`, path.Join(s3tables.TablesPath, bucket, "finance/shared/metadata"),
+			func(fc *claimRaceFiler) { otherStage(fc, "s3://warehouse/finance/shared") }},
+		{"stage after a create", `{"name":"a","location":"s3://warehouse/finance/shared/child","stage-create":true}`, path.Join(markers, "a"),
+			func(fc *claimRaceFiler) {
+				dir := path.Join(s3tables.TablesPath, bucket, "finance/shared/metadata")
+				fc.seed(path.Dir(dir), &filer_pb.Entry{Name: "shared", IsDirectory: true})
+				fc.seed(dir, &filer_pb.Entry{Name: "metadata", IsDirectory: true})
+				fc.seed(path.Join(dir, "v1.metadata.json"), &filer_pb.Entry{Name: "v1.metadata.json"})
+			}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fc := &claimRaceFiler{memFiler: newMemFiler()}
+			seedNamespace(fc.memFiler, bucket, "finance", "alice")
+			var written []string
+			fc.onCreate = func(p string) bool {
+				if path.Dir(p) != tc.ownWrite || !strings.HasSuffix(p, ".json") {
+					return false
+				}
+				written = append(written, p)
+				tc.race(fc)
+				return true
+			}
+			w := httptest.NewRecorder()
+			NewServer(fc, nil).handleCreateTable(w, newCreateTableRequest(t, bucket, "finance", tc.body, "alice"))
+			if w.Code != http.StatusBadRequest {
+				t.Fatalf("status = %d %s, want 400", w.Code, w.Body.String())
+			}
+			if len(written) != 1 {
+				t.Fatalf("the race never ran")
+			}
+			for p := range fc.entries {
+				if strings.HasPrefix(p, tc.ownWrite+"/") {
+					t.Errorf("a create that backed out left %s", p)
+				}
+			}
+		})
+	}
+}
