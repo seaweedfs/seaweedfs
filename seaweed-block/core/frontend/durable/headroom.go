@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"log"
 
+	"github.com/seaweedfs/seaweed-block/core/geometry"
 	"github.com/seaweedfs/seaweed-block/core/storage"
 )
 
@@ -22,7 +23,17 @@ func (p *DurableProvider) refuseCreateWithoutHeadroom(volumeID string) error {
 	}
 	have, err := free()
 	size := int64(p.cfg.NumBlocks) * int64(p.cfg.BlockSize)
-	if need := size + storage.DefaultWALBytes; err == nil && have < need {
+	need := size + storage.DefaultWALBytes
+	if geometry.LabBigVolume {
+		// A lab build (swblock_lab_bigvol): scale rehearsals create sparse
+		// volumes far larger than the disk. Warn, never refuse.
+		if err == nil && have < need {
+			log.Printf("durable: LAB BUILD: creating volume %s with %d bytes free on %s, below its size %d + WAL %d; guest writes fail when the disk fills",
+				volumeID, have, p.cfg.StorageRoot, size, storage.DefaultWALBytes)
+		}
+		return nil
+	}
+	if err == nil && have < need {
 		return fmt.Errorf("durable: %s has %d bytes free; volume %s needs %d (size %d + WAL %d): free space on it or use a larger file system",
 			p.cfg.StorageRoot, have, volumeID, need, size, storage.DefaultWALBytes)
 	}
