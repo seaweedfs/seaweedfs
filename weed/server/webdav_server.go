@@ -405,7 +405,8 @@ type WebDavFile struct {
 	reader           *filer.ChunkReadAt
 	bufWriter        *buffered_writer.BufferedWriteCloser
 	ctx              context.Context
-	created          bool // this open created or replaced the entry, so a failed first upload removes it
+	created          bool  // this open created or replaced the entry, so a failed upload removes it
+	createdTsNs      int64 // commit stamp of that entry; another writer's version is not removed
 }
 
 func NewWebDavFileSystem(option *WebDavOption) (webdav.FileSystem, error) {
@@ -596,6 +597,7 @@ func (fs *WebDavFileSystem) OpenFile(ctx context.Context, fullFilePath string, f
 			bufWriter:   buffered_writer.NewBufferedWriteCloser(fs.option.MaxMB * 1024 * 1024),
 			ctx:         ctx,
 			created:     true,
+			createdTsNs: resp.GetMetadataEvent().GetEventNotification().GetNewEntry().GetCommitTsNs(),
 		}, nil
 	}
 
@@ -844,6 +846,7 @@ func (f *WebDavFile) Write(buf []byte) (int, error) {
 	ctx := context.Background()
 	if f.entry == nil {
 		f.entry, _, _, getErr = filer_pb.GetEntry(context.Background(), f.fs, fullPath)
+		f.created = f.created && f.entry.GetCommitTsNs() == f.createdTsNs
 	}
 
 	if f.entry == nil {
