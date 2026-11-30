@@ -54,6 +54,6 @@ fi
 # every process step it can skip names its output.
 step=$(grep -n -A3 'name: Docs-only pull request' "$workflow" | grep "if:" || true)
 check "scope step condition" "1" "$(printf '%s' "$step" | grep -c "matrix.suite == 'process' && github.event_name == 'pull_request'" || true)"
-check "process steps gated" "4" "$(grep -c "if: matrix.suite == 'process' && steps.scope.outputs.docs_only != '1'" "$workflow" || true)"
+check "process steps gated" "5" "$(grep -c "if: matrix.suite == 'process' && steps.scope.outputs.docs_only != '1'" "$workflow" || true)"
 check "no ungated process step" "0" "$(grep -c "if: matrix.suite == 'process'$" "$workflow" || true)"
 exit "$fail"
