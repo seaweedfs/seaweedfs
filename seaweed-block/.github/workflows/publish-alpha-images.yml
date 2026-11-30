@@ -3,8 +3,6 @@ name: Publish alpha images
 on:
   workflow_dispatch:
   push:
-    branches:
-      - main
     tags:
       - "v*"
 
@@ -19,6 +17,8 @@ env:
 
 jobs:
   publish:
+    # Publish only from a version tag; a manual run from a branch must not move :alpha.
+    if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
