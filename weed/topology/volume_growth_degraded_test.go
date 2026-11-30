@@ -12,7 +12,8 @@ import (
 // dc3 has no data node left, as when a whole data center is down.
 var topologyLayoutOneDataCenterDown = `
 {
-  "dc1":{"rack1":{"server11":{"ip":"10.0.0.11","volumes":[],"limit":10}}},
+  "dc1":{"rack1":{"server11":{"ip":"10.0.0.11","volumes":[],"limit":10},
+                  "server12":{"ip":"10.0.0.12","volumes":[],"limit":10}}},
   "dc2":{"rack1":{"server21":{"ip":"10.0.0.21","volumes":[],"limit":10}}},
   "dc3":{}
 }
@@ -24,6 +25,16 @@ var topologyLayoutOneDataCenterFull = `
   "dc1":{"rack1":{"server11":{"ip":"10.0.0.11","volumes":[],"limit":10}}},
   "dc2":{"rack1":{"server21":{"ip":"10.0.0.21","volumes":[],"limit":10}}},
   "dc3":{"rack1":{"server31":{"ip":"10.0.0.31","volumes":[],"limit":0}}}
+}
+`
+
+// Neither data center holds 011: dc1 has one rack, dc2 one server per rack.
+var topologyLayoutRacksSplit = `
+{
+  "dc1":{"rack1":{"server11":{"ip":"10.0.0.11","volumes":[],"limit":10},
+                  "server12":{"ip":"10.0.0.12","volumes":[],"limit":10}}},
+  "dc2":{"rack1":{"server21":{"ip":"10.0.0.21","volumes":[],"limit":10}},
+         "rack2":{"server22":{"ip":"10.0.0.22","volumes":[],"limit":10}}}
 }
 `
 
@@ -113,6 +124,20 @@ func TestFindDegradedSlots(t *testing.T) {
 	if _, _, _, ok := vg.findDegradedSlots(full, &VolumeGrowOption{ReplicaPlacement: mustPlacement(t, "210")}); ok {
 		t.Error("a relaxed placement the topology holds must not be relaxed further for lack of space")
 	}
+
+	// 010 is tried first and fits dc2, not the requested dc1; 001 has as
+	// many copies and fits dc1.
+	split := setup(topologyLayoutRacksSplit)
+	split.SetDegradedGrowthMinCopies(2)
+	inDc1 := &VolumeGrowOption{ReplicaPlacement: mustPlacement(t, "011"), DataCenter: "dc1"}
+	servers, reservation, rp, ok = vg.findDegradedSlots(split, inDc1)
+	if !ok {
+		t.Fatal("expected an equal-copy alternative in the requested data center")
+	}
+	defer reservation.releaseAllReservations()
+	if rp.String() != "001" || servers[0].GetDataCenterId() != "dc1" || servers[1].GetDataCenterId() != "dc1" {
+		t.Errorf("got %s on %s and %s, want 001 in dc1", rp, servers[0].GetDataCenterId(), servers[1].GetDataCenterId())
+	}
 }
 
 func TestDegradedVolumeWritability(t *testing.T) {
@@ -143,7 +168,7 @@ func TestDegradedVolumeWritability(t *testing.T) {
 		t.Fatal("a volume missing a copy must stay read-only without the degraded flag")
 	}
 
-	vl.markDegraded(2, 2)
+	vl.markDegraded(2, []*DataNode{findDataNode(t, topo, "server11"), findDataNode(t, topo, "server21")})
 	dns := register(2, "server11")
 	if writable(2) {
 		t.Fatal("a degraded volume must not be writable before all its copies are registered")
@@ -167,6 +192,14 @@ func TestDegradedVolumeWritability(t *testing.T) {
 	if writable(2) {
 		t.Fatal("a degraded volume missing one of its copies must be read-only")
 	}
+	if n := topo.DegradedMinCopies("", 2); n != 0 {
+		t.Fatalf("lookup reports %d min copies for a degraded volume missing a copy, want 0", n)
+	}
+	replacement := register(2, "server12")
+	if writable(2) {
+		t.Fatal("a replacement copy must not stand in for a missing original one")
+	}
+	vl.SetVolumeUnavailable(replacement[0], 2)
 	register(2, "server21")
 	if !writable(2) {
 		t.Fatal("the degraded volume should be writable again with its copies back")

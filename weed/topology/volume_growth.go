@@ -252,7 +252,7 @@ func (vg *VolumeGrowth) findAndGrow(grpcDialOption grpc.DialOption, topo *Topolo
 		// Flag before grow registers the volume, so it turns writable with
 		// the copies it gets; the super block keeps the requested placement.
 		vl := topo.GetVolumeLayout(option.Collection, option.ReplicaPlacement, option.Ttl, option.DiskType)
-		vl.markDegraded(vid, len(servers))
+		vl.markDegraded(vid, servers)
 		defer func() {
 			if err != nil {
 				vl.unmarkDegraded(vid)

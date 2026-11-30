@@ -85,8 +85,8 @@ type VolumeLayout struct {
 	volumeSizeLimit  uint64
 	replicationAsMin bool
 	// degradedVolumes holds the volumes grown with fewer copies than rp
-	// asks for, with the number of copies they were grown with.
-	degradedVolumes map[needle.VolumeId]int
+	// asks for, with the servers they were grown on.
+	degradedVolumes map[needle.VolumeId][]NodeId
 	// maxWritableVolumes caps how many writables PickForWrite spreads over;
 	// 0 means every writable volume is a candidate.
 	maxWritableVolumes int
@@ -119,7 +119,7 @@ func NewVolumeLayout(rp *super_block.ReplicaPlacement, ttl *needle.TTL, diskType
 		deletingVolumes:  make(map[needle.VolumeId]struct{}),
 		volumeSizeLimit:  volumeSizeLimit,
 		replicationAsMin: replicationAsMin,
-		degradedVolumes:  make(map[needle.VolumeId]int),
+		degradedVolumes:  make(map[needle.VolumeId][]NodeId),
 		sizeTracking:     make(map[needle.VolumeId]*volumeSizeTracking),
 	}
 }
