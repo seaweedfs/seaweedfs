@@ -543,3 +543,35 @@ func TestRenameReadsMatchSnapshot(t *testing.T) {
 		})
 	}
 }
+
+// A rename moves the catalog record, never the files. A record without a
+// stored location (a Lance dataset; a table of an older build at its name
+// path) keeps its files at its name path, so its rename is refused: the record
+// would claim the new name path, and the next table created under the old name
+// would sit on the dataset (load it, get credentials for it, purge it with its
+// drop). A table with a stored location renames as before.
+func TestRenameRefusesARecordWithoutAStoredLocation(t *testing.T) {
+	fs, m := startRenameManager(t)
+	bucketARN := mustBucketARN(t)
+	addRenameNamespace(t, fs, "ns2")
+	requireOK(t, m, fs, "CreateTable", &CreateTableRequest{TableBucketARN: bucketARN, Namespace: []string{"ns"}, Name: "l", Format: FormatLance})
+	lpath := GetTablePath(renameTestBucket, "ns", "l")
+	fs.Put(lpath, "_versions", nil)
+	fs.PutFile(path.Join(lpath, "_versions"), "1.manifest", time.Now())
+	bare, err := json.Marshal(tableMetadataInternal{Name: "bare", Namespace: "ns", Format: FormatIceberg, OwnerAccountID: DefaultAccountID, VersionToken: "v1"})
+	require.NoError(t, err)
+	fs.Put(GetNamespacePath(renameTestBucket, "ns"), "bare", map[string][]byte{ExtendedKeyMetadata: bare, ExtendedKeyEntryType: []byte(EntryTypeTable)})
+
+	for _, rename := range []*RenameTableRequest{
+		{TableBucketARN: bucketARN, SourceNamespace: []string{"ns"}, SourceName: "l", DestNamespace: []string{"ns"}, DestName: "l2"},
+		{TableBucketARN: bucketARN, SourceNamespace: []string{"ns"}, SourceName: "bare", DestNamespace: []string{"ns2"}, DestName: "bare"},
+	} {
+		status, resp := runHandler(t, m, fs.Client, "RenameTable", rename)
+		assert.Equal(t, http.StatusBadRequest, status, "rename %s: %+v", rename.SourceName, resp)
+		assert.Contains(t, fs.Get(GetNamespacePath(renameTestBucket, "ns"), rename.SourceName).Extended, ExtendedKeyMetadata)
+	}
+	assert.NotNil(t, fs.Get(path.Join(lpath, "_versions"), "1.manifest"))
+
+	// positive control: a table with a stored location renames
+	requireOK(t, m, fs, "RenameTable", &RenameTableRequest{TableBucketARN: bucketARN, SourceNamespace: []string{"ns"}, SourceName: "t", DestNamespace: []string{"ns2"}, DestName: "t"})
+}

@@ -29,6 +29,7 @@ var (
 	ErrNameTaken           = errors.New("catalog name is taken")
 	ErrLocationInUse       = errors.New("location is in use by another table or view")
 	ErrClientTableLocation = errors.New("a new table's or view's location is assigned by the catalog; to use existing files, register their metadata")
+	ErrLocationMove        = errors.New("a table's or view's location cannot be changed; commits write under the location it has")
 	// ErrPublishedRecordChanged is the ErrConcurrentUpdate a create returns
 	// when the record it wrote was already visible, and another caller changed
 	// it — updated it, or renamed it away — before the create could back it

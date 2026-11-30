@@ -58,6 +58,9 @@ type Option struct {
 	ReaderCacheSizeMB  int64
 	CacheDirForRead    string
 	CacheSizeMBForRead int64
+	// CacheMinFreeSpace is the free space the chunk cache leaves on the disk
+	// holding CacheDirForRead; nil leaves the cache its full size.
+	CacheMinFreeSpace  *util.MinFreeSpace
 	CacheDirForWrite   string
 	WriteBufferSizeMB  int64
 	CacheMetaTTlSec    int
@@ -346,7 +349,7 @@ func NewSeaweedFileSystem(option *Option) *WFS {
 	wfs.option.filerIndex = int32(rand.IntN(len(option.FilerAddresses)))
 	wfs.option.setupUniqueCacheDirectory()
 	if option.CacheSizeMBForRead > 0 {
-		wfs.chunkCache = chunk_cache.NewTieredChunkCache(256, option.getUniqueCacheDirForRead(), option.CacheSizeMBForRead, 1024*1024)
+		wfs.chunkCache = chunk_cache.NewTieredChunkCache(256, option.getUniqueCacheDirForRead(), option.CacheSizeMBForRead, 1024*1024, option.CacheMinFreeSpace)
 	}
 	if option.WriteBufferSizeMB > 0 {
 		wfs.writeBufferAccountant = page_writer.NewWriteBufferAccountant(option.WriteBufferSizeMB * 1024 * 1024)
@@ -362,6 +365,7 @@ func NewSeaweedFileSystem(option *Option) *WFS {
 			return wfs.inodeToPath.IsChildrenCached(path)
 		}, wfs.onEntryInvalidation, nil)
 	wfs.metaCache.SetPinnedChildFn(wfs.isLocalOnlyEntry)
+	wfs.metaCache.SetDropListingFn(wfs.inodeToPath.InvalidateChildrenCache)
 	grace.OnInterrupt(func() {
 		// grace calls os.Exit(0) after all hooks, so WaitForAsyncFlush
 		// after server.Serve() would never execute.  Drain here first.

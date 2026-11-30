@@ -76,8 +76,11 @@ func vectorNamespaceWrites(t *testing.T, indexARN, versionToken string) []vector
 		{"CreateTable", &CreateTableRequest{TableBucketARN: arn, Namespace: vector, Name: "fresh", Format: FormatLance}},
 		{"RegisterTable", &RegisterTableRequest{TableBucketARN: arn, Namespace: vector, Name: "registered",
 			MetadataLocation: "s3://" + vectorTestBucket + "/vector/registered/metadata/v1.metadata.json"}},
+		// at idx's own root: the catalog refuses an update that moves a record's root
+		// before anything is written (ErrLocationMove), so only a write the fence
+		// sees tests the fence
 		{"UpdateTable", &UpdateTableRequest{TableBucketARN: arn, Namespace: vector, Name: "idx", VersionToken: versionToken,
-			MetadataLocation: "s3://" + vectorTestBucket + "/vector/elsewhere"}},
+			MetadataLocation: "s3://" + vectorTestBucket + "/vector/idx"}},
 		{"DeleteTable", &DeleteTableRequest{TableBucketARN: arn, Namespace: vector, Name: "idx"}},
 		{"RenameTable out", &RenameTableRequest{TableBucketARN: arn, SourceNamespace: vector, SourceName: "idx",
 			DestNamespace: []string{"other"}, DestName: "moved"}},

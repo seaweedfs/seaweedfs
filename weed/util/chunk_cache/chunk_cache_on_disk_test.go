@@ -17,7 +17,7 @@ func TestOnDisk(t *testing.T) {
 
 	totalDiskSizeInKB := int64(32)
 
-	cache := NewTieredChunkCache(2, tmpDir, totalDiskSizeInKB, 1024)
+	cache := NewTieredChunkCache(2, tmpDir, totalDiskSizeInKB, 1024, nil)
 
 	writeCount := 5
 	type test_data struct {
@@ -80,7 +80,7 @@ func TestOnDisk(t *testing.T) {
 
 	cache.Shutdown()
 
-	cache = NewTieredChunkCache(2, tmpDir, totalDiskSizeInKB, 1024)
+	cache = NewTieredChunkCache(2, tmpDir, totalDiskSizeInKB, 1024, nil)
 
 	// After cache restart, entries may or may not be persisted depending on eviction
 	// With new validation system, we should get either correct data or cache misses
@@ -152,7 +152,7 @@ func TestLoadOrCreateChunkCacheVolumeClosesFilesOnError(t *testing.T) {
 
 	before := openFDCount()
 
-	_, err := LoadOrCreateChunkCacheVolume(fileName, 1024)
+	_, err := LoadOrCreateChunkCacheVolume(fileName, 1024, 1024)
 	if err == nil {
 		t.Fatal("expected error")
 	}

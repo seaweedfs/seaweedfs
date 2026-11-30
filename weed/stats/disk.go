@@ -122,6 +122,17 @@ func NewDiskStatus(path string) (disk *volume_server_pb.DiskStatus) {
 	return
 }
 
+// DiskUsage reads the size and free space of the disk holding path. Unlike
+// NewDiskStatus it returns the statfs error and logs nothing, for callers
+// that read it often. All is 0 where the platform cannot tell.
+func DiskUsage(path string) (*volume_server_pb.DiskStatus, error) {
+	disk := &volume_server_pb.DiskStatus{Dir: path}
+	if err := fillInDiskStatus(disk); err != nil {
+		return nil, err
+	}
+	return disk, nil
+}
+
 func NewDiskStatusOnStart(path string, config DiskIOProbeConfig) (disk *volume_server_pb.DiskStatus) {
 	disk = &volume_server_pb.DiskStatus{Dir: path}
 	diskProbe(disk, config)
