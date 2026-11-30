@@ -26,7 +26,7 @@ writing guest:
    replica, so a replica whose connection dropped can keep showing `healthy` while it misses writes. Use `sync-quorum`
    when the replicas must hold the data.
 
-**Planned for v1.1.0.** Supported replicated volumes are planned for v1.1.0; v1.0.1 keeps every replicated
+**Planned for a later release.** Supported replicated volumes are planned for a later release; v1.0.1 keeps every replicated
 configuration a preview. In every replicated configuration, an old primary cut off from blockmaster by a partition
 may keep serving reads of older data until its lease ends.
 

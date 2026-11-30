@@ -953,7 +953,7 @@ A restore makes a new volume from a snapshot. The new volume reads every chunk i
 
 - **v2 never becomes independent of the source snapshot**, not even after its whole device has been read: the
   snapshot stays pinned while v2 exists and counts toward the source's limit of 10 snapshots, and the source volume
-  cannot be deleted before v2. Making a restored volume independent is planned for v1.1.0.
+  cannot be deleted before v2. Making a restored volume independent is planned for a later release.
 - **The source snapshot cannot be deleted** while v2 exists: `ops chunk snapshot-delete` is refused with `snapshot_has_dependents`. Delete v2 first (see [Delete a volume](volume-lifecycle.md#delete-a-volume)); the snapshot can be deleted after that.
 - **A snapshot of v2 cannot be restored:** it names the source's chunks. The restore exits 1 with `"code":"restore_source_not_own"` (from the master's typed reason, not its text) and a message ending in `snapshot names another volume's chunks: "<snapshot>"`. The refused restore changes nothing: the target name stays free, and a restore from the source's own snapshot may use it.
 - **v2's own writes stay in v2:** the source's snapshot never changes.
