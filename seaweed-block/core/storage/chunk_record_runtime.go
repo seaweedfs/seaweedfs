@@ -35,6 +35,14 @@ func chunkRecordKind(code uint8) (chunkkernel.Kind, error) {
 	return "", fmt.Errorf("%w: state code %d", errChunkRecordCheck, code)
 }
 
+var (
+	// ErrChunkRecordStaleCommit refuses a commit whose captured hash is no
+	// longer the chunk's: the chunk changed after its cut captured it.
+	ErrChunkRecordStaleCommit = errors.New("storage: chunk record: commit of a hash the chunk no longer has")
+	// ErrChunkRecordNoHash refuses a transition into a known hash without it.
+	ErrChunkRecordNoHash = errors.New("storage: chunk record: a known hash needs the hash")
+)
+
 // chunkRecordRuntime is the record while the volume serves: every chunk's
 // state in memory, changed only through the kernel, and the pages written on
 // their own schedule, never tied to the store's checkpoint.
@@ -56,6 +64,15 @@ func chunkRecordKind(code uint8) (chunkkernel.Kind, error) {
 //     or maxAge since the first unwritten change.
 //   - WriteThrough(end) writes the dirty pages of the chunks below end (the
 //     upgrade pass persists its cursor after it).
+//   - PAGES ARE PUBLISHED IN ORDER. pubMu is held across a page's snapshot
+//     and its write, and across the header's write, so a write never lands
+//     an older snapshot after a newer one. Lock order: pubMu, then mu.
+//   - HASH EVIDENCE. A transition into a known hash needs the hash: Hash and
+//     Fill take it from the caller; Commit takes the hash its cut captured
+//     and is refused unless that is still the chunk's hash (a write and a new
+//     hash after the capture make the commit stale). An ignored event keeps
+//     the hash. A refusal changes nothing.
+//   - appliedPos is called under mu; it must not call back into the record.
 type chunkRecordRuntime struct {
 	dir    string
 	chunks uint64
@@ -66,8 +83,9 @@ type chunkRecordRuntime struct {
 	maxEntries int
 	maxAge     time.Duration
 
-	testBeforePageWrite func(seg uint64) // tests only: runs outside the lock before a page write
+	testBeforePageWrite func(seg uint64) // tests only: runs outside mu, under pubMu, before a page write
 
+	pubMu      sync.Mutex // see PAGES ARE PUBLISHED IN ORDER
 	mu         sync.Mutex
 	kinds      []chunkkernel.Kind
 	hashes     [][32]byte
@@ -85,7 +103,8 @@ func newChunkRecordRuntime(dir string, chunks, epoch uint64, appliedPos func() u
 	}
 	return &chunkRecordRuntime{dir: dir, chunks: chunks, epoch: epoch, appliedPos: appliedPos,
 		maxEntries: 1000, maxAge: time.Minute,
-		kinds: kinds, hashes: hashes, valid: valid,
+		kinds: append([]chunkkernel.Kind(nil), kinds...), hashes: append([][32]byte(nil), hashes...),
+		valid:    append([]uint64(nil), valid...),
 		dirtyVer: make([]uint64, segs), writtenVer: make([]uint64, segs)}, nil
 }
 
@@ -110,14 +129,24 @@ func (r *chunkRecordRuntime) Apply(chunk uint64, ev chunkkernel.Event, arg chunk
 		r.mu.Unlock()
 		return chunkkernel.None, err
 	}
-	r.kinds[chunk] = res.State.Kind
-	switch res.State.Kind {
-	case chunkkernel.HashUnpublished, chunkkernel.HashPublished:
-		if hash != nil {
+	if res.Outcome == chunkkernel.Applied {
+		known := res.State.Kind == chunkkernel.HashUnpublished || res.State.Kind == chunkkernel.HashPublished
+		switch {
+		case ev == chunkkernel.Commit:
+			if hash == nil || *hash != r.hashes[chunk] {
+				r.mu.Unlock()
+				return chunkkernel.None, ErrChunkRecordStaleCommit
+			}
+		case known && (ev == chunkkernel.Hash || ev == chunkkernel.Fill):
+			if hash == nil {
+				r.mu.Unlock()
+				return chunkkernel.None, ErrChunkRecordNoHash
+			}
 			r.hashes[chunk] = *hash
+		case !known:
+			r.hashes[chunk] = [32]byte{}
 		}
-	default:
-		r.hashes[chunk] = [32]byte{}
+		r.kinds[chunk] = res.State.Kind
 	}
 	seg := chunk / chunkRecordSegment
 	r.dirtyVer[seg]++
@@ -127,7 +156,9 @@ func (r *chunkRecordRuntime) Apply(chunk uint64, ev chunkkernel.Event, arg chunk
 	r.changed++
 	r.mu.Unlock()
 	if eff == chunkkernel.PageBeforeBytes {
-		if err := r.writeSegments(seg, seg+1); err != nil {
+		r.pubMu.Lock()
+		defer r.pubMu.Unlock()
+		if err := r.writeSegmentsLocked(seg, seg+1); err != nil {
 			return eff, err
 		}
 	}
@@ -147,14 +178,20 @@ func (r *chunkRecordRuntime) WriteThrough(end uint64) error {
 		return nil
 	}
 	last := (min(end, r.chunks) + chunkRecordSegment - 1) / chunkRecordSegment
-	return r.writeSegments(0, last)
+	r.pubMu.Lock()
+	defer r.pubMu.Unlock()
+	return r.writeSegmentsLocked(0, last)
 }
 
 // Flush writes every dirty page, then, if no page was dirtied meanwhile, the
 // header with G = the applied position read before the pages.
 func (r *chunkRecordRuntime) Flush() error {
+	r.pubMu.Lock()
+	defer r.pubMu.Unlock()
+	r.mu.Lock()
 	g := r.appliedPos()
-	if err := r.writeSegments(0, chunkRecordSegments(r.chunks)); err != nil {
+	r.mu.Unlock()
+	if err := r.writeSegmentsLocked(0, chunkRecordSegments(r.chunks)); err != nil {
 		return err
 	}
 	r.mu.Lock()
@@ -174,10 +211,10 @@ func (r *chunkRecordRuntime) Flush() error {
 	return writeChunkRecordFile(r.dir, chunkRecordHeaderName, encodeChunkRecordHeader(chunkRecordHeader{Epoch: r.epoch, Chunks: r.chunks, G: g}))
 }
 
-// writeSegments writes the dirty pages of segments [from, to). Each page is
-// snapshotted under the lock and written outside it; a change while it is
-// written leaves the page dirty.
-func (r *chunkRecordRuntime) writeSegments(from, to uint64) error {
+// writeSegmentsLocked writes the dirty pages of segments [from, to), with
+// pubMu held. Each page is snapshotted under mu and written outside it; a
+// change while it is written leaves the page dirty.
+func (r *chunkRecordRuntime) writeSegmentsLocked(from, to uint64) error {
 	for seg := from; seg < to; seg++ {
 		r.mu.Lock()
 		ver := r.dirtyVer[seg]
@@ -204,9 +241,7 @@ func (r *chunkRecordRuntime) writeSegments(from, to uint64) error {
 			return err
 		}
 		r.mu.Lock()
-		if r.writtenVer[seg] < ver {
-			r.writtenVer[seg], r.valid[seg] = ver, pos
-		}
+		r.writtenVer[seg], r.valid[seg] = ver, pos // in order under pubMu
 		r.mu.Unlock()
 	}
 	return nil
