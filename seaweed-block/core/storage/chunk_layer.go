@@ -44,7 +44,7 @@ type chunkHooks struct {
 	closer func() error
 	// mutated runs after every dirty-map insert (a write, a batch write,
 	// a replica apply) with the LBA: O(1), lock-free, on the write path.
-	mutated func(lba uint64)
+	mutated func(lba, lsn uint64)
 	// recovered runs when Recover republished the dirty map (any chunk
 	// may have changed), before reads resume.
 	recovered func()
@@ -453,7 +453,7 @@ func (l *chunkLayerImpl) OnExtentWrite(lba uint64, lsn uint64) {
 		}
 	}
 	if lsn == 0 { // a BASE block lands in the extent directly
-		l.noteMutation(lba)
+		l.noteMutation(lba, 0)
 	}
 	l.dirtyVer++
 }
@@ -461,10 +461,10 @@ func (l *chunkLayerImpl) OnExtentWrite(lba uint64, lsn uint64) {
 // noteMutation counts a mutation of lba's chunk. It runs after the
 // mutation is visible to reads, so a staging read that sampled the count
 // first either sees the new bytes or a stale count (never reused).
-func (l *chunkLayerImpl) noteMutation(lba uint64) {
+func (l *chunkLayerImpl) noteMutation(lba, lsn uint64) {
 	if idx := l.chunkOf(lba); idx < uint64(len(l.chunkMut)) {
 		if sh := l.shadow; sh != nil {
-			sh.write(idx, func() { l.chunkMut[idx].Add(1) })
+			sh.write(idx, lsn, func() { l.chunkMut[idx].Add(1) })
 			return
 		}
 		l.chunkMut[idx].Add(1)

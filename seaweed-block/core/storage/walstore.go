@@ -571,7 +571,7 @@ func (s *WALStore) WriteContext(ctx context.Context, lba uint32, data []byte) (u
 	}
 	dirtyStart := time.Now()
 	s.dm.put(uint64(lba), walRelOff, lsn, uint32(len(data)))
-	s.noteChunkMutation(uint64(lba))
+	s.noteChunkMutation(uint64(lba), lsn)
 	s.instr.recordDirtyMapUpdate(1, time.Since(dirtyStart))
 
 	s.nextLSN++
@@ -1015,9 +1015,9 @@ func (s *WALStore) noteChunkRecovery() {
 
 // noteChunkMutation tells an attached chunk layer that lba changed; it
 // runs after the dirty-map insert that made the change visible.
-func (s *WALStore) noteChunkMutation(lba uint64) {
+func (s *WALStore) noteChunkMutation(lba, lsn uint64) {
 	if h := s.chunk.Load(); h != nil && h.mutated != nil {
-		h.mutated(lba)
+		h.mutated(lba, lsn)
 	}
 }
 

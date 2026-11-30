@@ -443,7 +443,7 @@ func (s *WALStore) applyEntryV3(lba uint32, data []byte, lsn uint64, installLane
 		return err
 	}
 	s.dm.put(uint64(lba), phys, lsn, uint32(len(dataCopy)))
-	s.noteChunkMutation(uint64(lba))
+	s.noteChunkMutation(uint64(lba), lsn)
 	if lsn >= s.nextLSN {
 		s.nextLSN = lsn + 1
 	}

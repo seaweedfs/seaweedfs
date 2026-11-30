@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"sync"
+	"sync/atomic"
 
 	"github.com/seaweedfs/seaweed-block/core/chunkkernel"
 )
@@ -48,6 +49,9 @@ type chunkRecordShadow struct {
 	settled map[uint64]uint64
 	// fullScans counts the test-only scans of the whole record.
 	fullScans int
+	// applied is the store position through which every write has reached
+	// the record (the runtime's applied position).
+	applied atomic.Uint64
 }
 
 // settled: chunks a delayed settlement committed, with their captured
@@ -149,7 +153,14 @@ func (s *chunkRecordShadow) defect(chunk uint64, ev chunkkernel.Event, err error
 // write is E1: a write's version bump and its Write, in one step. The
 // argument is the resulting chunk's coverage: some while its absence stands
 // (A, P), all once its bytes are local.
-func (s *chunkRecordShadow) write(chunk uint64, bump func()) {
+//
+// lsn is the write's store position. Once its Write is applied the shell's
+// applied position rises to it (THE APPLIED POSITION of the runtime): writes
+// reach the hook serially under the store's lock, so every write at or below
+// it has been applied. A write with no position (0, a BASE block landing
+// directly) leaves it.
+func (s *chunkRecordShadow) write(chunk, lsn uint64, bump func()) {
+	defer s.raiseApplied(lsn)
 	_, _, err := s.rec.ApplyIf(chunk, chunkkernel.Write, func(k chunkkernel.Kind) chunkkernel.Arg {
 		if k == chunkkernel.Absent || k == chunkkernel.Partial {
 			return chunkkernel.Arg{Value: "some"}
@@ -158,6 +169,16 @@ func (s *chunkRecordShadow) write(chunk uint64, bump func()) {
 	}, nil, func(chunkkernel.Kind) bool { bump(); return true })
 	if err != nil {
 		s.defect(chunk, chunkkernel.Write, err)
+	}
+}
+
+// raiseApplied raises the applied position to lsn, never lowering it.
+func (s *chunkRecordShadow) raiseApplied(lsn uint64) {
+	for {
+		cur := s.applied.Load()
+		if lsn <= cur || s.applied.CompareAndSwap(cur, lsn) {
+			return
+		}
 	}
 }
 
