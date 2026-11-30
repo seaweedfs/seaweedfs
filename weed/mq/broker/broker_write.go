@@ -20,13 +20,18 @@ func (b *MessageQueueBroker) appendToFile(targetFile string, data []byte) error 
 	return b.appendToFileWithBufferIndex(targetFile, data, 0)
 }
 
-func (b *MessageQueueBroker) appendToFileWithBufferIndex(targetFile string, data []byte, bufferOffset int64, offsetArgs ...int64) error {
-	// Extract optional offset parameters (minOffset, maxOffset)
-	var minOffset, maxOffset int64
-	if len(offsetArgs) >= 2 {
-		minOffset = offsetArgs[0]
-		maxOffset = offsetArgs[1]
+// offsetRange reads the optional (minOffset, maxOffset) of a flushed window.
+// A partition's first window starts at offset 0.
+func offsetRange(offsetArgs []int64) (minOffset, maxOffset int64, ok bool) {
+	if len(offsetArgs) < 2 {
+		return 0, 0, false
 	}
+	minOffset, maxOffset = offsetArgs[0], offsetArgs[1]
+	return minOffset, maxOffset, minOffset >= 0 && maxOffset >= minOffset
+}
+
+func (b *MessageQueueBroker) appendToFileWithBufferIndex(targetFile string, data []byte, bufferOffset int64, offsetArgs ...int64) error {
+	minOffset, maxOffset, hasOffsetRange := offsetRange(offsetArgs)
 
 	fileId, uploadResult, err2 := b.assignAndUpload(targetFile, data)
 	if err2 != nil {
@@ -60,7 +65,7 @@ func (b *MessageQueueBroker) appendToFileWithBufferIndex(targetFile string, data
 		}
 
 		// Add offset range metadata for Kafka integration
-		if minOffset > 0 && maxOffset >= minOffset {
+		if hasOffsetRange {
 			if entry.Extended == nil {
 				entry.Extended = make(map[string][]byte)
 			}
@@ -108,7 +113,7 @@ func (b *MessageQueueBroker) appendToFileWithBufferIndex(targetFile string, data
 		}
 
 		// Update offset range metadata for existing files
-		if minOffset > 0 && maxOffset >= minOffset {
+		if hasOffsetRange {
 			// Update minimum offset if this chunk has a lower minimum
 			if existingMinData, exists := entry.Extended[mq.ExtendedAttrOffsetMin]; exists && len(existingMinData) == 8 {
 				existingMin := int64(binary.BigEndian.Uint64(existingMinData))
