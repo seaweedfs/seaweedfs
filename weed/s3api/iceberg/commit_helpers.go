@@ -319,7 +319,7 @@ func (s *Server) finalizeCreateOnCommit(ctx context.Context, input createOnCommi
 	if markerBucket == "" {
 		markerBucket = metadataBucket
 	}
-	if markerErr := s.deleteStageCreateMarkers(ctx, markerBucket, input.namespace, input.tableName); markerErr != nil {
+	if markerErr := s.deleteStageCreateMarkers(ctx, markerBucket, input.namespace, input.tableName, input.location); markerErr != nil {
 		glog.V(1).Infof("Iceberg: failed to cleanup stage-create markers for %s.%s after finalize: %v", flattenNamespacePath(input.namespace), input.tableName, markerErr)
 	}
 

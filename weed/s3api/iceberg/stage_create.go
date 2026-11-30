@@ -85,8 +85,10 @@ func (s *Server) pruneExpiredStageCreateMarkers(ctx context.Context, bucketName 
 				continue
 			}
 
-			if err := filer_pb.DoRemove(opCtx, client, markerDir, resp.Entry.Name, true, false, true, false, nil); err != nil && !errors.Is(err, filer_pb.ErrNotFound) {
-				return err
+			for _, name := range []string{resp.Entry.Name, strings.TrimSuffix(resp.Entry.Name, ".json")} {
+				if err := filer_pb.DoRemove(opCtx, client, markerDir, name, true, true, true, false, nil); err != nil && !errors.Is(err, filer_pb.ErrNotFound) {
+					return err
+				}
 			}
 		}
 	})
@@ -271,20 +273,70 @@ func (s *Server) deleteStageCreate(ctx context.Context, bucketName string, names
 	})
 }
 
-func (s *Server) deleteStageCreateMarkers(ctx context.Context, bucketName string, namespace []string, tableName string) error {
+// deleteStageCreateMarkers removes the stages of the table that its record at
+// location now covers. Any other stage keeps its location until it expires:
+// its credentials are still live.
+func (s *Server) deleteStageCreateMarkers(ctx context.Context, bucketName string, namespace []string, tableName, location string) error {
+	_, locationPath, err := parseS3Location(location)
+	if err != nil {
+		return err
+	}
+	locationPath = path.Clean(locationPath)
 	opCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 
-	parentDir := path.Dir(stageCreateMarkerDir(bucketName, namespace, tableName))
-	targetName := path.Base(stageCreateMarkerDir(bucketName, namespace, tableName))
-
-	return s.filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
-		err := filer_pb.DoRemove(opCtx, client, parentDir, targetName, true, true, true, false, nil)
-		if errors.Is(err, filer_pb.ErrNotFound) {
-			return nil
+	var covered []uuid.UUID
+	if err := s.filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
+		startFrom := ""
+		for {
+			stream, err := client.ListEntries(opCtx, &filer_pb.ListEntriesRequest{Directory: stageCreateMarkerDir(bucketName, namespace, tableName), Limit: stageListPageSize, StartFromFileName: startFrom})
+			if err != nil {
+				if errors.Is(err, filer_pb.ErrNotFound) || strings.Contains(strings.ToLower(err.Error()), "not found") {
+					return nil
+				}
+				return err
+			}
+			received := 0
+			for {
+				resp, recvErr := stream.Recv()
+				if recvErr == io.EOF {
+					break
+				}
+				if recvErr != nil {
+					return recvErr
+				}
+				if resp.Entry == nil {
+					continue
+				}
+				received++
+				startFrom = resp.Entry.Name
+				var marker stageCreateMarker
+				if resp.Entry.IsDirectory || json.Unmarshal(resp.Entry.Content, &marker) != nil {
+					continue
+				}
+				id, err := uuid.Parse(strings.TrimSuffix(resp.Entry.Name, ".json"))
+				if err != nil {
+					continue
+				}
+				if _, markerPath, err := parseS3Location(marker.Location); err == nil {
+					if markerPath = path.Clean(markerPath); markerPath == locationPath || strings.HasPrefix(markerPath, locationPath+"/") {
+						covered = append(covered, id)
+					}
+				}
+			}
+			if received < stageListPageSize {
+				return nil
+			}
 		}
+	}); err != nil {
 		return err
-	})
+	}
+	for _, id := range covered {
+		if err := s.deleteStageCreate(ctx, bucketName, namespace, tableName, id); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func isStageCreateEnabled() bool {

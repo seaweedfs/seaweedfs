@@ -585,3 +585,60 @@ func TestARacingCreateBacksOutOfAnOverlappingLocation(t *testing.T) {
 		})
 	}
 }
+
+// A create removes only the stages of its name that its own location covers;
+// another stage keeps holding its location while its credentials are live.
+func TestACreateKeepsTheStagesItDoesNotCover(t *testing.T) {
+	t.Setenv("ICEBERG_ENABLE_STAGE_CREATE", "true")
+	const bucket = "warehouse"
+	fc := newMemFiler()
+	seedNamespace(fc, bucket, "finance", "alice")
+	s := NewServer(fc, nil)
+	create := func(body string) int {
+		w := httptest.NewRecorder()
+		s.handleCreateTable(w, newCreateTableRequest(t, bucket, "finance", body, "alice"))
+		return w.Code
+	}
+	markers := func(table string) int {
+		n := 0
+		for p := range fc.entries {
+			if path.Dir(p) == stageCreateMarkerDir(bucket, []string{"finance"}, table) && strings.HasSuffix(p, ".json") {
+				n++
+			}
+		}
+		return n
+	}
+
+	if code := create(`{"name":"t","location":"s3://warehouse/finance/x","stage-create":true}`); code != http.StatusOK {
+		t.Fatalf("stage: %d", code)
+	}
+	if code := create(`{"name":"t","location":"s3://warehouse/finance/y"}`); code != http.StatusOK {
+		t.Fatalf("create of the staged name elsewhere: %d", code)
+	}
+	if markers("t") != 1 {
+		t.Errorf("the create removed a stage it does not cover")
+	}
+	if code := create(`{"name":"u","location":"s3://warehouse/finance/x","stage-create":true}`); code != http.StatusConflict {
+		t.Errorf("stage at the location of a live stage whose name was taken: %d, want 409", code)
+	}
+
+	stage := func() createdResult {
+		w := httptest.NewRecorder()
+		s.handleCreateTable(w, newCreateTableRequest(t, bucket, "finance", `{"name":"v","stage-create":true}`, "alice"))
+		return decodeCreated(t, w)
+	}
+	first, second := stage(), stage()
+	body := `{"requirements":[{"type":"assert-create"}],"updates":[{"action":"assign-uuid","uuid":"` + first.Metadata.TableUUID + `"}]}`
+	r := httptest.NewRequest(http.MethodPost, "/v1/"+bucket+"/namespaces/finance/tables/v", strings.NewReader(body))
+	r = mux.SetURLVars(r, map[string]string{"prefix": bucket, "namespace": "finance", "table": "v"})
+	r = r.WithContext(s3_constants.SetIdentityNameInContext(r.Context(), "alice"))
+	w := httptest.NewRecorder()
+	s.handleUpdateTable(w, r)
+	decodeCreated(t, w)
+	if markers("v") != 1 {
+		t.Fatalf("a commit left %d stages of its name, want only the other one", markers("v"))
+	}
+	if code := create(`{"name":"w","location":"` + second.Metadata.Location + `","stage-create":true}`); code != http.StatusConflict {
+		t.Errorf("stage at the location of the stage a commit did not take: %d, want 409", code)
+	}
+}
