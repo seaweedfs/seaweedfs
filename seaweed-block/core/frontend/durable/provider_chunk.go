@@ -753,6 +753,25 @@ func (r *closeBoundRemote) CheckCommit(ctx context.Context, expected storage.Chu
 	return fmt.Errorf("%w: CheckCommit unavailable", errChunkRemoteCapabilities)
 }
 
+// CASHeadDelta forwards the commit by change with the same binding as
+// CASHead.
+func (r *closeBoundRemote) CASHeadDelta(ctx context.Context, expected storage.ChunkHeadVersion, next storage.ChunkHead, changes map[uint64]*storage.ChunkRef) (uint64, error) {
+	c, end := r.bind(ctx)
+	defer end()
+	return r.ChunkRemote.CASHeadDelta(c, expected, next, changes)
+}
+
+// CheckCommitDelta forwards the object check of a commit by change with the
+// same binding as CheckCommit; a remote without it refuses.
+func (r *closeBoundRemote) CheckCommitDelta(ctx context.Context, expected storage.ChunkHeadVersion, next storage.ChunkHead, changes map[uint64]*storage.ChunkRef) error {
+	c, end := r.bind(ctx)
+	defer end()
+	if checker, ok := r.ChunkRemote.(storage.ChunkCommitChecker); ok {
+		return checker.CheckCommitDelta(c, expected, next, changes)
+	}
+	return fmt.Errorf("%w: CheckCommitDelta unavailable", errChunkRemoteCapabilities)
+}
+
 // BoundsHeadStep forwards whether the wrapped remote bounds its own HEAD
 // step (storage.ChunkHeadStepBounder); a remote without it does not.
 func (r *closeBoundRemote) BoundsHeadStep() bool {

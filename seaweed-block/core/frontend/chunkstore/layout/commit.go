@@ -171,6 +171,7 @@ func (h Head) Commit(me HolderID, session string, root RootName, position uint64
 // request, outside the conditional HEAD update, so that update's step does no
 // work that grows with the chunk count, on any attempt.
 type CommitPlan struct {
+	rootObj   Root // a commit by change's new root (PrepareRootDelta writes it)
 	root      RootName
 	segs      map[SegName][]byte
 	base      RootName
@@ -271,7 +272,7 @@ func planDelta(vol string, d CommitDelta, lookups bool) (CommitPlan, error) {
 	if err != nil {
 		return CommitPlan{}, err
 	}
-	p := CommitPlan{root: rn, segs: segs, prevEmpty: d.Base == nil, lookups: lookups}
+	p := CommitPlan{rootObj: root, root: rn, segs: segs, prevEmpty: d.Base == nil, lookups: lookups}
 	if d.Base != nil {
 		p.base = *d.Base
 	}
@@ -325,6 +326,10 @@ func (p CommitPlan) Root() RootName { return p.root }
 // name: every segment of the new root (a full commit), or only the changed
 // shards' new ones (a commit by change).
 func (p CommitPlan) Segments() map[SegName][]byte { return p.segs }
+
+// RootObject is a commit by change's new root (empty for a full commit,
+// whose root PrepareRoot builds from the manifest).
+func (p CommitPlan) RootObject() Root { return p.rootObj }
 
 // Lookups are the objects the planned commit looks up, in order.
 func (p CommitPlan) Lookups() []string { return p.rels }
