@@ -410,7 +410,11 @@ func (vg *VolumeGrowth) findEmptySlotsForOneVolume(topo *Topology, option *Volum
 		servers = append(servers, server.(*DataNode))
 	}
 	for _, rack := range otherRacks {
-		r := rand.Int64N(availableSpaceFunc(rack, option))
+		available := availableSpaceFunc(rack, option)
+		if available <= 0 {
+			return servers, nil, fmt.Errorf("no available capacity in rack %s", rack.Id())
+		}
+		r := rand.Int64N(available)
 		if server, e := reserveOneVolumeFunc(rack, r, option); e == nil {
 			servers = append(servers, server)
 
@@ -428,7 +432,11 @@ func (vg *VolumeGrowth) findEmptySlotsForOneVolume(topo *Topology, option *Volum
 		}
 	}
 	for _, datacenter := range otherDataCenters {
-		r := rand.Int64N(availableSpaceFunc(datacenter, option))
+		available := availableSpaceFunc(datacenter, option)
+		if available <= 0 {
+			return servers, nil, fmt.Errorf("no available capacity in data center %s", datacenter.Id())
+		}
+		r := rand.Int64N(available)
 		if server, e := reserveOneVolumeFunc(datacenter, r, option); e == nil {
 			servers = append(servers, server)
 
