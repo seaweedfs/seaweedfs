@@ -67,3 +67,20 @@ func TestFreeKeepsOnlySlotSizedBuffers(t *testing.T) {
 		}
 	}
 }
+
+func TestSlotPoolGetPut(t *testing.T) {
+	for _, tc := range []struct{ size, wantCap int }{
+		{0, 1 << 10},
+		{4 << 10, 4 << 10},
+		{(32 << 10) + 1, 64 << 10},
+		{40 << 10, 64 << 10},
+		{(1 << 20) + 1, 2 << 20},
+		{3 << 20, 4 << 20},
+	} {
+		buf := SlotPool{}.Get(tc.size)
+		if len(*buf) != tc.size || cap(*buf) != tc.wantCap {
+			t.Errorf("Get(%d): len %d cap %d, want len %d cap %d", tc.size, len(*buf), cap(*buf), tc.size, tc.wantCap)
+		}
+		SlotPool{}.Put(buf)
+	}
+}
