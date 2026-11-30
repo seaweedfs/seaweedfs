@@ -65,3 +65,15 @@ WAL write/replay, and checkpoint observations. Fill/BASE bitmap updates and
 metadata-only persistence still need integration. The disk tree allows bounded
 fanout, but the current runtime retains full entry/reference arrays and scans
 them during preparation. No proportional runtime cost or scale claim is made.
+
+## Open half-fence recovery premise
+
+The fault control `TestChunkCoverageHalfFenceReusedMapOpensTheIntactLegacySlot`
+is intentionally RED in this draft. It leaves one marked map-format-2 slot,
+opens the unmarked format-1 root with the unchanged legacy map allocator,
+prepares the allocator's next candidate without publishing its descriptor,
+and confirms that the new map was overwritten while the old map remains
+intact. Current reopening refuses the selected damaged map. Safe fallback to
+an intact legacy slot needs the extended SlotFence model before implementation.
+The test also requires acknowledged bytes to replay exactly after that fallback;
+it cannot pass by accepting an unreadable root or skipping recovery.
