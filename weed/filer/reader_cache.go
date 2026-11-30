@@ -480,9 +480,14 @@ func newSingleChunkCacher(parent *ReaderCache, fileId string, cipherKey []byte, 
 func (s *SingleChunkCacher) startCaching() {
 	defer func() {
 		s.cancel()
+		failed := s.hasCompletedError()
+		if !failed {
+			// before done, so a reader that saw it finish finds it evictable
+			s.parent.budget.complete(s)
+		}
 		close(s.done)
 		s.wg.Done()
-		if s.hasCompletedError() {
+		if failed {
 			s.parent.remove(s)
 			// remove() does nothing for a download no longer in the map:
 			// whoever took it out destroys it, possibly a ReaderCache.destroy()
@@ -490,8 +495,6 @@ func (s *SingleChunkCacher) startCaching() {
 			// download holds no buffer, so give its reservation back now;
 			// release is idempotent.
 			s.parent.budget.release(s)
-		} else {
-			s.parent.budget.complete(s)
 		}
 	}()
 
