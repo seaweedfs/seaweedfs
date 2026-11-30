@@ -538,6 +538,14 @@ func (wfs *WFS) markHandleDeleted(inode uint64) uint64 {
 	return epoch
 }
 
+// handleDeleted reads the unlink mark under the handle's lock, which Unlink
+// sets it under while the delete is in flight.
+func (wfs *WFS) handleDeleted(fh *FileHandle) bool {
+	lock := wfs.fhLockTable.AcquireLock("handleDeleted", fh.fh, util.SharedLock)
+	defer wfs.fhLockTable.ReleaseLock(fh.fh, lock)
+	return fh.isDeleted
+}
+
 // lockHandleForDelete holds the flush lock of the inode's open handle over a
 // delete whose outcome is not known yet. mark flags the handle as
 // markHandleDeleted does, without taking the lock again.
