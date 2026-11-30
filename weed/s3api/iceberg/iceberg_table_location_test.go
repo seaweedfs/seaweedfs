@@ -690,3 +690,42 @@ func TestAnAssignedStageBacksOutOfARacingStage(t *testing.T) {
 		}
 	}
 }
+
+func TestAStageHoldsItsLocationWhileItsCredentialsLast(t *testing.T) {
+	t.Setenv("ICEBERG_ENABLE_STAGE_CREATE", "true")
+	const bucket = "warehouse"
+	fc := newMemFiler()
+	seedNamespace(fc, bucket, "finance", "alice")
+	s := NewServer(fc, nil)
+	s.s3Endpoint = "http://s3.example:8333"
+	expiry := time.Now().Add(stageCreateMarkerTTL + 96*time.Hour).Truncate(time.Millisecond)
+	s.SetCredentialVendor(&stubVendor{credentials: &VendedCredentials{AccessKeyID: "ASIA", SecretAccessKey: "s", SessionToken: "t", Expiration: expiry}})
+
+	r := newCreateTableRequest(t, bucket, "finance", `{"name":"t","location":"s3://warehouse/finance/x","stage-create":true}`, "alice")
+	r.Header.Set(accessDelegationHeader, "vended-credentials")
+	w := httptest.NewRecorder()
+	s.handleCreateTable(w, r)
+	decodeCreated(t, w)
+
+	found := false
+	for p, e := range fc.entries {
+		if path.Dir(p) != stageCreateMarkerDir(bucket, []string{"finance"}, "t") || !strings.HasSuffix(p, ".json") {
+			continue
+		}
+		var marker stageCreateMarker
+		if err := json.Unmarshal(e.Content, &marker); err != nil {
+			t.Fatal(err)
+		}
+		expiresAt, err := time.Parse(time.RFC3339Nano, marker.ExpiresAt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if expiresAt.Before(expiry) {
+			t.Errorf("stage marker expires at %v, before its credentials at %v", expiresAt, expiry)
+		}
+		found = true
+	}
+	if !found {
+		t.Fatal("no stage marker")
+	}
+}

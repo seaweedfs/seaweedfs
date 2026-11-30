@@ -287,8 +287,13 @@ func (s *Server) handleCreateTable(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		stagedMetadataLocation := fmt.Sprintf("s3://%s/%s/metadata/%s", metadataBucket, stagedTablePath, metadataFileName)
-		// The marker is how the commit finds the location handed out here.
-		if markerErr := s.writeStageCreateMarker(r.Context(), bucketName, namespace, tableName, tableUUID, location, stagedMetadataLocation); markerErr != nil {
+		// The staged table is not registered yet, so there is nothing to
+		// authorize an update against; the create gate above is the write
+		// authority for the prefix the staged table will occupy.
+		config, storageCredentials := s.buildFileIOConfig(r, location, func() bool { return true })
+		// The marker is how the commit finds the location handed out here, and
+		// holds that location for as long as the credentials can write it.
+		if markerErr := s.writeStageCreateMarker(r.Context(), bucketName, namespace, tableName, tableUUID, location, stagedMetadataLocation, vendedUntil(config)); markerErr != nil {
 			glog.V(1).Infof("Iceberg: failed to persist stage-create marker for %s.%s: %v", flattenNamespacePath(namespace), tableName, markerErr)
 			writeError(w, http.StatusInternalServerError, "InternalServerError", "Failed to save stage-create marker")
 			return
@@ -300,10 +305,6 @@ func (s *Server) handleCreateTable(w http.ResponseWriter, r *http.Request) {
 			writeError(w, reqErr.status, reqErr.errType, reqErr.message)
 			return
 		}
-		// The staged table is not registered yet, so there is nothing to
-		// authorize an update against; the create gate above is the write
-		// authority for the prefix the staged table will occupy.
-		config, storageCredentials := s.buildFileIOConfig(r, location, func() bool { return true })
 		result := LoadTableResult{
 			MetadataLocation:   metadataLocation,
 			Metadata:           metadata,
@@ -734,6 +735,16 @@ func (s *Server) vendCredentials(r *http.Request, location string, canWrite func
 		vended["s3.session-token-expires-at-ms"] = strconv.FormatInt(credentials.Expiration.UnixMilli(), 10)
 	}
 	return vended
+}
+
+// vendedUntil returns when the credentials in config expire, or zero if it
+// carries none.
+func vendedUntil(config iceberg.Properties) time.Time {
+	ms, err := strconv.ParseInt(config["s3.session-token-expires-at-ms"], 10, 64)
+	if err != nil {
+		return time.Time{}
+	}
+	return time.UnixMilli(ms)
 }
 
 // mayUpdateTable reports whether the caller may commit to the table the
