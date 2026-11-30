@@ -29,14 +29,21 @@ func (b *MessageQueueBroker) balancerSettleDeadline() time.Time {
 	return b.settleDeadline(generation, time.Now())
 }
 
+// balancerSettle is the balancer lease the settle window counts from.
+type balancerSettle struct {
+	sync.Mutex
+	generation int64
+	since      time.Time
+}
+
 func (b *MessageQueueBroker) settleDeadline(generation int64, now time.Time) time.Time {
-	since := b.balancerSince.Load()
-	if since == 0 || generation != b.balancerGeneration.Load() {
-		since = now.UnixNano()
-		b.balancerGeneration.Store(generation)
-		b.balancerSince.Store(since)
+	s := &b.balancerSettle
+	s.Lock()
+	defer s.Unlock()
+	if s.since.IsZero() || generation != s.generation {
+		s.generation, s.since = generation, now
 	}
-	return time.Unix(0, since).Add(balancerSettleTime)
+	return s.since.Add(balancerSettleTime)
 }
 
 // topicConfExpiry ends a config cached by a settling balancer at the settle

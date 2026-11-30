@@ -62,9 +62,8 @@ type MessageQueueBroker struct {
 	PubBalancer       *pub_balancer.PubBalancer
 	// nil until a filer is found to hold the balancer election on
 	lockAsBalancer atomic.Pointer[cluster.LiveLock]
-	// the balancer lease the settle window counts from
-	balancerSince, balancerGeneration atomic.Int64
-	balancerRing                      lockRing
+	balancerSettle balancerSettle
+	balancerRing   lockRing
 	// TODO: Add native offset management to broker
 	// ASSUMPTION: BrokerOffsetManager handles all partition offset assignment
 	offsetManager  *BrokerOffsetManager
