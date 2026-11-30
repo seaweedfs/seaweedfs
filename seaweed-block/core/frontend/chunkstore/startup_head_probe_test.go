@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/filerpb"
+	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/layout"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -22,9 +23,13 @@ type conditionalProbeServer struct {
 	store   *fakeFiler
 	mode    string
 	updates int
+	creates []*filerpb.CreateEntryRequest
 }
 
 func (f *conditionalProbeServer) CreateEntry(ctx context.Context, r *filerpb.CreateEntryRequest) (*filerpb.CreateEntryResponse, error) {
+	f.mu.Lock()
+	f.creates = append(f.creates, r)
+	f.mu.Unlock()
 	if err := f.store.CreateEntry(ctx, r.Directory, r.Entry, r.OExcl); err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
@@ -114,7 +119,19 @@ func TestCatalogStartupRequiresWrongGenerationHeadRefusal(t *testing.T) {
 			}
 			f.mu.Lock()
 			updates := f.updates
+			creates := append([]*filerpb.CreateEntryRequest(nil), f.creates...)
 			f.mu.Unlock()
+			// This mint is a disposable HEAD label, not an alternate volume
+			// creator. No VOLUME, lifecycle identity or real volume root is used.
+			if len(creates) != 1 {
+				t.Fatalf("probe created %d entries; want only its disposable HEAD", len(creates))
+			}
+			created := creates[0]
+			name := path.Base(created.Directory)
+			probeID := strings.TrimPrefix(name, ".startup-head-probe-")
+			if !created.OExcl || path.Dir(created.Directory) != "/blocks" || name == probeID || len(probeID) != 32 || created.Entry.GetName() != layout.HeadName || string(created.Entry.Extended[layoutVolume]) != probeID {
+				t.Fatalf("probe mint escaped its exclusive HEAD namespace: %+v", created)
+			}
 			if updates != 1 {
 				t.Fatalf("wrong-generation exchanges=%d want1", updates)
 			}

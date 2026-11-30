@@ -1023,7 +1023,11 @@ remain unchanged. An accepted wrong-generation update, an ambiguous answer or a
 changed probe refuses startup. Only the filer's definite failed-condition answer
 qualifies; a missing-entry answer does not prove the condition was checked.
 A cleanup failure logs the leftover path and does
-not refuse a start whose probe succeeded. No volume HEAD or chunk payload is touched.
+not refuse a start whose probe succeeded. No volume HEAD or chunk payload is touched. The random identity labels only this
+probe's HEAD and directory; it is never registered as a lifecycle volume or
+written into a VOLUME entry. The identity-mint guard explicitly classifies this
+isolated capability check; actual volume identities still come from lifecycle
+create.
 
 The exchange is bounded by 10 seconds plus up to 5 seconds for non-recursive
 cleanup, in addition to the single-filer census. The service account needs
