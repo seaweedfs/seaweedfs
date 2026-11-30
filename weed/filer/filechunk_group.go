@@ -101,7 +101,13 @@ func (group *ChunkGroup) ReadDataAt(ctx context.Context, fileSize int64, buff []
 		return 0, 0, group.resolveErr
 	}
 
-	sectionIndexStart, sectionIndexStop := SectionIndex(offset/SectionSize), SectionIndex((offset+int64(len(buff)))/SectionSize)
+	if len(buff) == 0 {
+		return 0, 0, nil
+	}
+	if int64(len(buff)) > fileSize-offset {
+		buff = buff[:fileSize-offset]
+	}
+	sectionIndexStart, sectionIndexStop := SectionIndex(offset/SectionSize), SectionIndex((offset+int64(len(buff))-1)/SectionSize)
 	numSections := int(sectionIndexStop - sectionIndexStart + 1)
 
 	// For single section or when concurrency is disabled, use sequential reading
