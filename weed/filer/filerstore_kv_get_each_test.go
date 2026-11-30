@@ -24,15 +24,18 @@ func TestKvGetEachLeavesOutMissingKeys(t *testing.T) {
 		}
 		return nil, ErrKvNotFound
 	}
-	values, err := KvGetEach(context.Background(), kvGet, [][]byte{[]byte("a"), []byte("b"), []byte("c"), []byte("a")}, 2)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(values) != 2 || string(values["a"]) != "1" || string(values["c"]) != "3" {
-		t.Fatalf("values = %q", values)
-	}
-	if most.Load() > 2 {
-		t.Fatalf("%d reads at a time, want at most 2", most.Load())
+	for _, concurrency := range []int32{1, 2} {
+		most.Store(0)
+		values, err := KvGetEach(context.Background(), kvGet, [][]byte{[]byte("a"), []byte("b"), []byte("c"), []byte("a")}, int(concurrency))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(values) != 2 || string(values["a"]) != "1" || string(values["c"]) != "3" {
+			t.Fatalf("concurrency %d: values = %q", concurrency, values)
+		}
+		if most.Load() > concurrency {
+			t.Fatalf("%d reads at a time, want at most %d", most.Load(), concurrency)
+		}
 	}
 }
 
@@ -44,7 +47,9 @@ func TestKvGetEachFailsOnAReadError(t *testing.T) {
 		}
 		return key, nil
 	}
-	if _, err := KvGetEach(context.Background(), kvGet, [][]byte{[]byte("a"), []byte("b")}, 1); !errors.Is(err, failure) {
-		t.Fatalf("err = %v, want %v", err, failure)
+	for _, concurrency := range []int{1, 2} {
+		if _, err := KvGetEach(context.Background(), kvGet, [][]byte{[]byte("a"), []byte("b")}, concurrency); !errors.Is(err, failure) {
+			t.Fatalf("concurrency %d: err = %v, want %v", concurrency, err, failure)
+		}
 	}
 }

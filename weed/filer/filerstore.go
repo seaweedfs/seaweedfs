@@ -58,11 +58,21 @@ type FilerStore interface {
 // for a store without a batch read of its own. A key not found is left out.
 func KvGetEach(ctx context.Context, kvGet func(context.Context, []byte) ([]byte, error), keys [][]byte, concurrency int) (map[string][]byte, error) {
 	values := make(map[string][]byte, len(keys))
+	if concurrency <= 1 {
+		for _, key := range keys {
+			value, err := kvGet(ctx, key)
+			if errors.Is(err, ErrKvNotFound) {
+				continue
+			}
+			if err != nil {
+				return nil, err
+			}
+			values[string(key)] = value
+		}
+		return values, nil
+	}
 	var mu sync.Mutex
 	g, gCtx := errgroup.WithContext(ctx)
-	if concurrency < 1 {
-		concurrency = 1
-	}
 	g.SetLimit(concurrency)
 	for _, key := range keys {
 		g.Go(func() error {
