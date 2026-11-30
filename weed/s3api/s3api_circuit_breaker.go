@@ -86,7 +86,6 @@ func (cb *CircuitBreaker) loadCircuitBreakerConfig(cfg *s3_pb.S3CircuitBreakerCo
 			limitations[action] = limit
 		}
 	}
-	cb.Enabled = globalEnabled
 
 	//buckets
 	for bucket, cbOptions := range cfg.Buckets {
@@ -97,7 +96,10 @@ func (cb *CircuitBreaker) loadCircuitBreakerConfig(cfg *s3_pb.S3CircuitBreakerCo
 		}
 	}
 
+	cb.Lock()
+	cb.Enabled = globalEnabled
 	cb.limitations = limitations
+	cb.Unlock()
 	return nil
 }
 
@@ -125,7 +127,10 @@ func (cb *CircuitBreaker) Limit(f func(w http.ResponseWriter, r *http.Request), 
 		}
 
 		// Apply circuit breaker logic
-		if !cb.Enabled {
+		cb.RLock()
+		enabled := cb.Enabled
+		cb.RUnlock()
+		if !enabled {
 			f(w, r)
 			return
 		}
@@ -284,11 +289,11 @@ func (cb *CircuitBreaker) limit(r *http.Request, bucket string, action string) (
 
 func (cb *CircuitBreaker) loadCounterAndCompare(key string, inc int64, errCode s3err.ErrorCode) (f func(), e s3err.ErrorCode) {
 	e = s3err.ErrNone
-	if max, ok := cb.limitations[key]; ok {
-		cb.RLock()
-		counter, exists := cb.counters[key]
-		cb.RUnlock()
-
+	cb.RLock()
+	max, ok := cb.limitations[key]
+	counter, exists := cb.counters[key]
+	cb.RUnlock()
+	if ok {
 		if !exists {
 			cb.Lock()
 			counter, exists = cb.counters[key]

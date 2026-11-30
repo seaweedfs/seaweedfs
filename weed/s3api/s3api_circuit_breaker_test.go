@@ -570,3 +570,29 @@ func TestDeletingTheCircuitBreakerConfigResetsIt(t *testing.T) {
 		t.Errorf("config not reset: enabled=%v limitations=%v", s3a.cb.Enabled, s3a.cb.limitations)
 	}
 }
+
+// Config changes and deletes swap the limits while requests read them.
+func TestCircuitBreakerConfigChangesDuringRequests(t *testing.T) {
+	s3a := &S3ApiServer{cb: &CircuitBreaker{counters: make(map[string]*int64), limitations: make(map[string]int64)}}
+	entry := &filer_pb.Entry{
+		Name:    s3_constants.CircuitBreakerConfigFile,
+		Content: []byte(`{"global": {"enabled": true, "actions": {"Read:Count": 1000}}}`),
+	}
+	h, _ := s3a.cb.Limit(func(w http.ResponseWriter, r *http.Request) {}, s3_constants.ACTION_READ)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; i < 200; i++ {
+			_ = s3a.onCircuitBreakerConfigChange(s3_constants.CircuitBreakerConfigDir, nil, entry)
+			_ = s3a.onCircuitBreakerConfigChange(s3_constants.CircuitBreakerConfigDir, entry, nil)
+		}
+	}()
+	for {
+		select {
+		case <-done:
+			return
+		default:
+			h(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/b/k", nil))
+		}
+	}
+}
