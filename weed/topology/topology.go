@@ -73,6 +73,7 @@ type Topology struct {
 
 	topologyId     string
 	topologyIdLock sync.RWMutex
+	startedAt      atomic.Int64
 
 	lastLeaderChangeTime     time.Time
 	hadVolumesAtLeaderChange bool
@@ -91,6 +92,7 @@ type Topology struct {
 	lastPersistedMaxVolumeId  atomic.Uint32
 	lastPersistedTopologyId   atomic.Value
 	lastPersistedGrowthFrozen atomic.Bool
+	lastPersistedStartedAt    atomic.Int64
 
 	// growthFrozenState packs the freeze flag and its generation into one
 	// value: 0 = unfrozen, -1 = frozen without a recorded instant (entries
@@ -1611,6 +1613,21 @@ func (t *Topology) SetTopologyId(topologyId string) {
 	}
 }
 
+// GetStartedAt returns when the cluster started, in unix seconds, or 0 if not
+// recorded yet.
+func (t *Topology) GetStartedAt() int64 {
+	return t.startedAt.Load()
+}
+
+// SetStartedAt records when the cluster started. Only the first non-zero
+// value is kept, so replayed or racing entries cannot move it.
+func (t *Topology) SetStartedAt(startedAt int64) {
+	if startedAt <= 0 || !t.startedAt.CompareAndSwap(0, startedAt) {
+		return
+	}
+	glog.V(0).Infof("cluster StartedAt: %s", time.Unix(startedAt, 0).UTC().Format(time.RFC3339))
+}
+
 func (t *Topology) SetGrowthFreezeConfig(freezeOnMismatch bool, recoveryWait time.Duration) {
 	t.freezeOnMismatch.Store(freezeOnMismatch)
 	t.stateLossRecoveryWait.Store(int64(recoveryWait))
@@ -2019,6 +2036,8 @@ func (t *Topology) SetMaxVolumeIdFile(file string) {
 		t.lastPersistedGrowthFrozen.Store(*cmd.GrowthFrozen)
 		t.SetGrowthFrozen(*cmd.GrowthFrozen, cmd.GrowthFrozenAt, 0)
 	}
+	t.lastPersistedStartedAt.Store(cmd.StartedAt)
+	t.SetStartedAt(cmd.StartedAt)
 }
 
 // PersistMaxVolumeId writes the bound to the mirror file. Called by the
@@ -2027,8 +2046,9 @@ func (t *Topology) SetMaxVolumeIdFile(file string) {
 func (t *Topology) PersistMaxVolumeId(vid needle.VolumeId) error {
 	topoId := t.GetTopologyId()
 	frozen, frozenAt := t.GrowthFreezeState()
+	startedAt := t.GetStartedAt()
 	mirrored := func() bool {
-		return t.lastPersistedMaxVolumeId.Load() >= uint32(vid) && t.lastPersistedTopologyId.Load() == topoId && t.lastPersistedGrowthFrozen.Load() == frozen
+		return t.lastPersistedMaxVolumeId.Load() >= uint32(vid) && t.lastPersistedTopologyId.Load() == topoId && t.lastPersistedGrowthFrozen.Load() == frozen && t.lastPersistedStartedAt.Load() == startedAt
 	}
 	if mirrored() {
 		return nil
@@ -2042,6 +2062,7 @@ func (t *Topology) PersistMaxVolumeId(vid needle.VolumeId) error {
 		t.lastPersistedMaxVolumeId.Store(uint32(vid))
 		t.lastPersistedTopologyId.Store(topoId)
 		t.lastPersistedGrowthFrozen.Store(frozen)
+		t.lastPersistedStartedAt.Store(startedAt)
 		return nil
 	}
 	cmd := NewMaxVolumeIdCommand(vid, topoId)
@@ -2049,6 +2070,7 @@ func (t *Topology) PersistMaxVolumeId(vid needle.VolumeId) error {
 	if frozen {
 		cmd.GrowthFrozenAt = frozenAt
 	}
+	cmd.StartedAt = startedAt
 	b, err := json.Marshal(cmd)
 	if err != nil {
 		return err
@@ -2078,5 +2100,6 @@ func (t *Topology) PersistMaxVolumeId(vid needle.VolumeId) error {
 	t.lastPersistedMaxVolumeId.Store(uint32(vid))
 	t.lastPersistedTopologyId.Store(topoId)
 	t.lastPersistedGrowthFrozen.Store(frozen)
+	t.lastPersistedStartedAt.Store(startedAt)
 	return nil
 }
