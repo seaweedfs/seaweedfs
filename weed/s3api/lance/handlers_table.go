@@ -127,11 +127,11 @@ func (s *Server) handleDeclareTable(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if strings.TrimSpace(req.Location) != "" {
+	location := tableLocation(bucket, ns, name)
+	if requested := strings.TrimSuffix(strings.TrimSpace(req.Location), "/"); requested != "" && requested != location {
 		writeError(w, r, http.StatusBadRequest, codeInvalidInput, s3tables.ErrClientTableLocation.Error())
 		return
 	}
-	location := tableLocation(bucket, ns, name)
 
 	_, lookupErr := s.loadLanceTableInternal(r, bucket, ns, name)
 	location, err = s.createTable(r, bucket, ns, name, location)

@@ -601,3 +601,16 @@ func TestDescribeTableInternalVendsWriteForTheVectorNamespace(t *testing.T) {
 		}
 	}
 }
+
+// A declare may restate the dataset's own name path; any other location is refused.
+func TestDeclareTakesOnlyItsNamePath(t *testing.T) {
+	h := newTestHarness(t)
+	h.createBucket(t, "analytics", s3tables.FormatLance)
+	h.mustDo(t, http.MethodPost, "/v1/namespace/analytics$sales/create", `{}`, http.StatusOK)
+	h.mustDo(t, http.MethodPost, "/v1/table/analytics$sales$other/declare", `{"location":"s3://analytics/sales/elsewhere"}`, http.StatusBadRequest)
+	declared := decode[DeclareTableResponse](t,
+		h.mustDo(t, http.MethodPost, "/v1/table/analytics$sales$orders/declare", `{"location":"s3://analytics/sales/orders/"}`, http.StatusOK))
+	if declared.Location != "s3://analytics/sales/orders" {
+		t.Fatalf("declared location = %q", declared.Location)
+	}
+}
