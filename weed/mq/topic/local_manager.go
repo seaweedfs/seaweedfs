@@ -19,8 +19,8 @@ type LocalTopicManager struct {
 	cleanupTimer *time.Ticker
 
 	// stopMu orders partition adds and cleanup passes against Shutdown
-	stopMu   sync.RWMutex
-	stopped  bool
+	stopMu  sync.RWMutex
+	stopped bool
 	// partitions shut down whose last flush is still pending
 	retiringMu sync.Mutex
 	retiring   map[*LocalPartition]struct{}
