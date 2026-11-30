@@ -44,8 +44,9 @@ func TestDegradedPlacements(t *testing.T) {
 	}{
 		{"200", 2, []string{"100"}},
 		{"200", 1, []string{"100", "000"}},
-		{"011", 2, []string{"001"}},
-		{"110", 2, []string{"010"}},
+		{"210", 2, []string{"200", "110", "100", "010"}},
+		{"011", 2, []string{"010", "001"}},
+		{"110", 2, []string{"100", "010"}},
 		{"001", 2, nil},
 		{"000", 1, nil},
 	}
@@ -73,6 +74,10 @@ func TestTopologyCanHold(t *testing.T) {
 	full := setup(topologyLayoutOneDataCenterFull)
 	if !topologyCanHold(full, mustPlacement(t, "200")) {
 		t.Error("a full data center still holds 200; free space is not the topology")
+	}
+	findDataNode(t, full, "server31").SetMaintenanceMode(true)
+	if topologyCanHold(full, mustPlacement(t, "200")) {
+		t.Error("a data node in maintenance receives no volume and must not count")
 	}
 }
 
@@ -102,6 +107,11 @@ func TestFindDegradedSlots(t *testing.T) {
 	full.SetDegradedGrowthMinCopies(2)
 	if _, _, _, ok := vg.findDegradedSlots(full, option); ok {
 		t.Error("lack of free space must not degrade the placement")
+	}
+	// 210 cannot fit one rack per data center; 200 can, but dc3 has no free slot.
+	// Dropping to 100 would lose a copy for lack of space.
+	if _, _, _, ok := vg.findDegradedSlots(full, &VolumeGrowOption{ReplicaPlacement: mustPlacement(t, "210")}); ok {
+		t.Error("a relaxed placement the topology holds must not be relaxed further for lack of space")
 	}
 }
 
@@ -134,7 +144,11 @@ func TestDegradedVolumeWritability(t *testing.T) {
 	}
 
 	vl.markDegraded(2, 2)
-	dns := register(2, "server11", "server21")
+	dns := register(2, "server11")
+	if writable(2) {
+		t.Fatal("a degraded volume must not be writable before all its copies are registered")
+	}
+	dns = append(dns, register(2, "server21")...)
 	if !writable(2) {
 		t.Fatal("a degraded volume with its minimum copies should be writable")
 	}
@@ -151,7 +165,7 @@ func TestDegradedVolumeWritability(t *testing.T) {
 
 	vl.SetVolumeUnavailable(dns[1], 2)
 	if writable(2) {
-		t.Fatal("a degraded volume below its minimum copies must be read-only")
+		t.Fatal("a degraded volume missing one of its copies must be read-only")
 	}
 	register(2, "server21")
 	if !writable(2) {

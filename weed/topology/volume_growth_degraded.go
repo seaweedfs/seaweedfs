@@ -1,6 +1,8 @@
 package topology
 
 import (
+	"sort"
+
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	"github.com/seaweedfs/seaweedfs/weed/storage/super_block"
@@ -28,39 +30,47 @@ func (t *Topology) SetDegradedGrowthMinCopies(n int) {
 	t.degradedGrowthMinCopies = n
 }
 
-// degradedPlacements lists the placements to try, in order, when rp cannot
-// be satisfied: other data centers are dropped first, then other racks, then
-// other servers on the same rack, never going below minCopies copies.
+// degradedPlacements lists the placements to try when rp cannot be
+// satisfied: every placement with fewer copies in some dimension, keeping as
+// many copies as possible, then as many other data centers, then as many
+// other racks, and never going below minCopies copies.
 func degradedPlacements(rp *super_block.ReplicaPlacement, minCopies int) (ret []*super_block.ReplicaPlacement) {
-	dc, rack, node := rp.DiffDataCenterCount, rp.DiffRackCount, rp.SameRackCount
-	for {
-		switch {
-		case dc > 0:
-			dc--
-		case rack > 0:
-			rack--
-		case node > 0:
-			node--
-		default:
-			return
+	for dc := rp.DiffDataCenterCount; dc >= 0; dc-- {
+		for rack := rp.DiffRackCount; rack >= 0; rack-- {
+			for node := rp.SameRackCount; node >= 0; node-- {
+				if dc == rp.DiffDataCenterCount && rack == rp.DiffRackCount && node == rp.SameRackCount {
+					continue
+				}
+				if dc+rack+node+1 < minCopies {
+					continue
+				}
+				ret = append(ret, &super_block.ReplicaPlacement{DiffDataCenterCount: dc, DiffRackCount: rack, SameRackCount: node})
+			}
 		}
-		if dc+rack+node+1 < minCopies {
-			return
-		}
-		ret = append(ret, &super_block.ReplicaPlacement{DiffDataCenterCount: dc, DiffRackCount: rack, SameRackCount: node})
 	}
+	// the loops already order by data centers, racks, then servers; a stable
+	// sort by copy count keeps that order within each count
+	sort.SliceStable(ret, func(i, j int) bool { return ret[i].GetCopyCount() > ret[j].GetCopyCount() })
+	return
 }
 
 // topologyCanHold reports whether the topology has enough data centers,
-// racks and data nodes for rp, regardless of free space. Degraded growth only
-// applies when it cannot: a placement that fails for lack of free slots must
-// keep failing rather than silently lose copies.
+// racks and data nodes for rp, regardless of free space. Data nodes in
+// maintenance mode receive no volumes and do not count. Degraded growth only
+// applies when the topology cannot hold a placement: a placement that fails
+// for lack of free slots must keep failing rather than silently lose copies.
 func topologyCanHold(topo *Topology, rp *super_block.ReplicaPlacement) bool {
 	dataCenters, hasMain := 0, false
 	for _, dc := range topo.Children() {
 		racks, hasMainRack := 0, false
 		for _, rack := range dc.Children() {
-			nodes := len(rack.Children())
+			nodes := 0
+			for _, n := range rack.Children() {
+				if dn, ok := n.(*DataNode); ok && dn.InMaintenanceMode() {
+					continue
+				}
+				nodes++
+			}
 			if nodes == 0 {
 				continue
 			}
@@ -82,28 +92,35 @@ func topologyCanHold(topo *Topology, rp *super_block.ReplicaPlacement) bool {
 
 // findDegradedSlots looks for servers for one volume under a relaxed
 // placement, when degraded growth is enabled and the topology cannot hold
-// the requested one.
+// the requested one. It uses the first relaxed placement the topology can
+// hold; if that one lacks free slots, it gives up instead of dropping more
+// copies.
 func (vg *VolumeGrowth) findDegradedSlots(topo *Topology, option *VolumeGrowOption) (servers []*DataNode, reservation *VolumeGrowReservation, placement *super_block.ReplicaPlacement, ok bool) {
 	minCopies := topo.degradedGrowthMinCopies
 	if minCopies <= 0 || topologyCanHold(topo, option.ReplicaPlacement) {
 		return nil, nil, nil, false
 	}
 	for _, rp := range degradedPlacements(option.ReplicaPlacement, minCopies) {
+		if !topologyCanHold(topo, rp) {
+			continue
+		}
 		relaxed := *option
 		relaxed.ReplicaPlacement = rp
 		relaxed.refused = nil
-		if s, r, err := vg.findEmptySlotsForOneVolume(topo, &relaxed, true); err == nil {
-			return s, r, rp, true
+		s, r, err := vg.findEmptySlotsForOneVolume(topo, &relaxed, true)
+		if err != nil {
+			return nil, nil, nil, false
 		}
+		return s, r, rp, true
 	}
 	return nil, nil, nil, false
 }
 
-// markDegraded lets vid stay writable with at least minCopies copies.
-func (vl *VolumeLayout) markDegraded(vid needle.VolumeId, minCopies int) {
+// markDegraded lets vid be writable with the copies it was grown with.
+func (vl *VolumeLayout) markDegraded(vid needle.VolumeId, copies int) {
 	vl.accessLock.Lock()
 	defer vl.accessLock.Unlock()
-	vl.degradedVolumes[vid] = minCopies
+	vl.degradedVolumes[vid] = copies
 }
 
 func (vl *VolumeLayout) unmarkDegraded(vid needle.VolumeId) {
@@ -112,33 +129,37 @@ func (vl *VolumeLayout) unmarkDegraded(vid needle.VolumeId) {
 	delete(vl.degradedVolumes, vid)
 }
 
-// degradedWritable reports whether vid is a degraded volume that still has
-// its minimum number of copies. Callers hold accessLock.
+// degradedWritable reports whether vid is a degraded volume with exactly the
+// copies it was grown with. A degraded volume missing one of them turns
+// read-only like any other volume, so a copy that comes back has missed no
+// write; and it is not writable before all of them are registered.
+// Callers hold accessLock.
 func (vl *VolumeLayout) degradedWritable(vid needle.VolumeId) bool {
-	minCopies, ok := vl.degradedVolumes[vid]
+	copies, ok := vl.degradedVolumes[vid]
 	if !ok {
 		return false
 	}
 	location, found := vl.vid2location[vid]
-	return found && location.Length() >= minCopies
+	return found && location.Length() == copies
 }
 
-func (vl *VolumeLayout) degradedMinCopies(vid needle.VolumeId) int {
+func (vl *VolumeLayout) degradedCopies(vid needle.VolumeId) int {
 	vl.accessLock.RLock()
 	defer vl.accessLock.RUnlock()
 	return vl.degradedVolumes[vid]
 }
 
 // DegradedMinCopies returns how many writable copies a degraded volume needs
-// to accept writes, or 0 when vid is not degraded. Volume servers use it to
-// replicate a write to fewer copies than the volume's placement asks for.
+// to accept writes (the copies it was grown with), or 0 when vid is not
+// degraded. Volume servers use it to replicate a write to fewer copies than
+// the volume's placement asks for.
 func (t *Topology) DegradedMinCopies(collection string, vid needle.VolumeId) int {
 	if t.degradedGrowthMinCopies <= 0 {
 		return 0
 	}
 	inCollection := func(c *Collection) int {
 		for _, vl := range c.GetAllVolumeLayouts() {
-			if n := vl.degradedMinCopies(vid); n > 0 {
+			if n := vl.degradedCopies(vid); n > 0 {
 				return n
 			}
 		}

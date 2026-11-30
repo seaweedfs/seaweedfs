@@ -85,7 +85,7 @@ type VolumeLayout struct {
 	volumeSizeLimit  uint64
 	replicationAsMin bool
 	// degradedVolumes holds the volumes grown with fewer copies than rp
-	// asks for, with the copy count they need to stay writable.
+	// asks for, with the number of copies they were grown with.
 	degradedVolumes map[needle.VolumeId]int
 	// maxWritableVolumes caps how many writables PickForWrite spreads over;
 	// 0 means every writable volume is a candidate.

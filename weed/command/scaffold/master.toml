@@ -82,7 +82,8 @@ treat_replication_as_minimums = false
 # when the topology no longer has enough data centers, racks or servers for a
 # replica placement (e.g. one of 3 data centers down with 200), grow volumes
 # with fewer copies instead of failing writes, never below this number of
-# copies. These volumes keep the requested placement: once the topology can
-# hold it again they turn read-only until volume.fix.replication restores the
-# missing copies. A lack of free space never triggers it. 0 disables it.
+# copies. These volumes keep the requested placement and turn read-only if
+# they lose one of their copies; once the topology can hold the placement
+# again they turn read-only until volume.fix.replication restores the missing
+# copies. A lack of free space never triggers it. 0 disables it.
 degraded_growth_min_copies = 0
