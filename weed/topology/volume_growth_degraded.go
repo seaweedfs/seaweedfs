@@ -159,28 +159,33 @@ func (vl *VolumeLayout) degradedWritable(vid needle.VolumeId) bool {
 }
 
 // degradedCopies returns the copies a degraded volume writes to, only while
-// it is in that exact state.
-func (vl *VolumeLayout) degradedCopies(vid needle.VolumeId) int {
+// it is in that exact state on the servers at urls.
+func (vl *VolumeLayout) degradedCopies(vid needle.VolumeId, urls []string) int {
 	vl.accessLock.RLock()
 	defer vl.accessLock.RUnlock()
-	if !vl.degradedWritable(vid) {
+	if !vl.degradedWritable(vid) || len(urls) != len(vl.degradedVolumes[vid]) {
 		return 0
 	}
-	return len(vl.degradedVolumes[vid])
+	for _, dn := range vl.vid2location[vid].list {
+		if !slices.Contains(urls, dn.Url()) {
+			return 0
+		}
+	}
+	return len(urls)
 }
 
 // DegradedMinCopies returns how many writable copies a degraded volume needs
 // to accept writes (the copies it was grown with), or 0 when vid is not
-// degraded or not on exactly the servers it was grown on. Volume servers use
-// it to replicate a write to fewer copies than the volume's placement asks
-// for.
-func (t *Topology) DegradedMinCopies(collection string, vid needle.VolumeId) int {
+// degraded or urls are not exactly the servers it was grown on. Volume
+// servers use it to replicate a write to fewer copies than the volume's
+// placement asks for, to the locations it is returned with.
+func (t *Topology) DegradedMinCopies(collection string, vid needle.VolumeId, urls []string) int {
 	if !t.degradedGrown.Load() {
 		return 0
 	}
 	inCollection := func(c *Collection) int {
 		for _, vl := range c.GetAllVolumeLayouts() {
-			if n := vl.degradedCopies(vid); n > 0 {
+			if n := vl.degradedCopies(vid, urls); n > 0 {
 				return n
 			}
 		}

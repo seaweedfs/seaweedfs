@@ -252,7 +252,9 @@ func (ms *MasterServer) LookupVolume(ctx context.Context, req *master_pb.LookupV
 		}
 		if result, found := volumeLocations[vid]; found {
 			var locations []*master_pb.Location
+			var urls []string
 			for _, loc := range result.Locations {
+				urls = append(urls, loc.Url)
 				locations = append(locations, &master_pb.Location{
 					Url:               loc.Url,
 					PublicUrl:         loc.PublicUrl,
@@ -272,7 +274,7 @@ func (ms *MasterServer) LookupVolume(ctx context.Context, req *master_pb.LookupV
 			}
 			var minWritableCopies int
 			if volumeId, err := needle.NewVolumeId(vid); err == nil {
-				minWritableCopies = ms.Topo.DegradedMinCopies(req.Collection, volumeId)
+				minWritableCopies = ms.Topo.DegradedMinCopies(req.Collection, volumeId, urls)
 			}
 			resp.VolumeIdLocations = append(resp.VolumeIdLocations, &master_pb.LookupVolumeResponse_VolumeIdLocation{
 				VolumeOrFileId:    result.VolumeOrFileId,

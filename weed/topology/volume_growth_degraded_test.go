@@ -190,22 +190,30 @@ func TestDegradedVolumeWritability(t *testing.T) {
 	if !writable(2) {
 		t.Fatal("a degraded volume with its minimum copies should be writable")
 	}
-	if n := topo.DegradedMinCopies("", 2); n != 0 {
+	urls := []string{dns[0].Url(), dns[1].Url()}
+	if n := topo.DegradedMinCopies("", 2, urls); n != 0 {
 		t.Fatalf("lookup reports %d min copies before any degraded growth", n)
 	}
 	topo.degradedGrown.Store(true)
-	if n := topo.DegradedMinCopies("", 2); n != 2 {
+	if n := topo.DegradedMinCopies("", 2, urls); n != 2 {
 		t.Fatalf("lookup reports %d min copies for the degraded volume, want 2", n)
 	}
-	if n := topo.DegradedMinCopies("", 1); n != 0 {
+	if n := topo.DegradedMinCopies("", 1, urls); n != 0 {
 		t.Fatalf("lookup reports %d min copies for a regular volume, want 0", n)
+	}
+	// locations read from another layout state than the current one
+	other := findDataNode(t, topo, "server12").Url()
+	for _, stale := range [][]string{{urls[0], other}, {urls[0]}, {urls[0], urls[1], other}} {
+		if n := topo.DegradedMinCopies("", 2, stale); n != 0 {
+			t.Fatalf("lookup reports %d min copies with locations %v, want 0", n, stale)
+		}
 	}
 
 	vl.SetVolumeUnavailable(dns[1], 2)
 	if writable(2) {
 		t.Fatal("a degraded volume missing one of its copies must be read-only")
 	}
-	if n := topo.DegradedMinCopies("", 2); n != 0 {
+	if n := topo.DegradedMinCopies("", 2, urls); n != 0 {
 		t.Fatalf("lookup reports %d min copies for a degraded volume missing a copy, want 0", n)
 	}
 	replacement := register(2, "server12")
@@ -233,7 +241,7 @@ func TestDegradedVolumeWritability(t *testing.T) {
 	if vl.hasDegradedVolumes() {
 		t.Error("degraded flags should be cleared")
 	}
-	if n := topo.DegradedMinCopies("", 2); n != 0 {
+	if n := topo.DegradedMinCopies("", 2, urls); n != 0 {
 		t.Errorf("lookup still reports %d min copies after release", n)
 	}
 }
