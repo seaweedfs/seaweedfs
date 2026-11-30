@@ -216,6 +216,10 @@ func TestConditionalHeadNextStartCleansCrashLeftovers(t *testing.T) {
 		if err := c.checkConditionalHead(ctx); err != nil {
 			t.Fatal(err)
 		}
+		// DialBCatalog runs this sweep in the background after admission.
+		if err := c.cleanStartupProbes(ctx); err != nil {
+			t.Fatal(err)
+		}
 		for _, name := range []string{abandoned, empty} {
 			if _, err := f.LookupEntry(ctx, "/blocks", name); !errors.Is(err, ErrNotFound) {
 				t.Fatalf("crash probe directory remains %s: %v", name, err)
@@ -270,4 +274,36 @@ func TestConditionalHeadSweepWaitsAndLeavesNewProbes(t *testing.T) {
 			t.Fatalf("new probe removed: %v", err)
 		}
 	})
+}
+
+func TestCatalogStartupDoesNotWaitForUndeletableProbe(t *testing.T) {
+	srv := grpc.NewServer()
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := &conditionalProbeServer{store: newFakeFiler(), mode: "cleanup-head-error"}
+	leftover := startupProbePrefix + strings.Repeat("5", 32)
+	if err := f.store.CreateEntry(context.Background(), "/blocks", &filerpb.Entry{Name: leftover, IsDirectory: true}, true); err != nil {
+		t.Fatal(err)
+	}
+	filerpb.RegisterSeaweedFilerServer(srv, f)
+	go func() { _ = srv.Serve(lis) }()
+	t.Cleanup(srv.Stop)
+	_, port, _ := net.SplitHostPort(lis.Addr().String())
+	f.masters = []string{startMaster(t, &nodesMaster{filers: []string{"127.0.0.1:8888." + port}})}
+	// Readiness must fit this budget even though the leftover sweep waits 15 s
+	// and deletion of every probe HEAD fails. No wider startup timeout is needed.
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	cat, client, err := DialBCatalog(ctx, SWFSConfig{FilerGRPC: lis.Addr().String(), AssignPath: "/blocks"})
+	if client != nil {
+		defer client.Close()
+	}
+	if err != nil || cat == nil {
+		t.Fatalf("leftover delayed catalog readiness: %v", err)
+	}
+	if _, err := f.store.LookupEntry(ctx, "/blocks", leftover); err != nil {
+		t.Fatalf("undeletable leftover disappeared: %v", err)
+	}
 }

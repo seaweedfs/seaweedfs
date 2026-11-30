@@ -41,6 +41,9 @@ type SWFS struct {
 
 	mu       sync.Mutex
 	vidCache map[string][]string // volume id -> volume server urls
+
+	probeCleanupCancel context.CancelFunc
+	probeCleanupDone   <-chan struct{}
 }
 
 // filerNotFoundText is the text of seaweed-mono's filer_pb.ErrNotFound
@@ -92,6 +95,10 @@ func newBlobHTTPClient(timeout time.Duration) *http.Client {
 // Close releases the gRPC connection and the blob client's idle
 // connections (the client owns its transport).
 func (c *SWFS) Close() error {
+	if c.probeCleanupCancel != nil {
+		c.probeCleanupCancel()
+		<-c.probeCleanupDone
+	}
 	if c.http != nil {
 		c.http.CloseIdleConnections()
 	}

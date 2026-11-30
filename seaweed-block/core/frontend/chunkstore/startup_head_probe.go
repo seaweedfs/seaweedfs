@@ -107,9 +107,6 @@ func (c *BCatalog) cleanStartupProbes(ctx context.Context) error {
 }
 
 func (c *BCatalog) checkConditionalHead(ctx context.Context) error {
-	if err := c.cleanStartupProbes(ctx); err != nil {
-		log.Printf("chunkstore: WARNING conditional HEAD probe leftover sweep failed: base=%q error=%v", c.base, err)
-	}
 	ctx, cancel := context.WithTimeout(ctx, startupProbeTimeout)
 	defer cancel()
 	id, err := layout.NewVolumeID()
@@ -139,8 +136,9 @@ func (c *BCatalog) checkConditionalHead(ctx context.Context) error {
 			log.Printf("chunkstore: WARNING conditional HEAD probe cleanup failed: leftover=%q error=%v", root, err)
 		}
 	}()
-	// The exclusive create installed generation 1. No other actor knows this
-	// random directory: expected generation 2 must be refused, not acknowledged.
+	// The exclusive create installed generation 1: expected generation 2 must
+	// be refused, not acknowledged. A concurrent sweep may instead make this
+	// probe fail closed; it can never establish conditional support by deletion.
 	err = st.UpdateHead(ctx, 2, h, layout.CauseCreate)
 	if !errors.Is(wire.updateError, ErrPrecondition) {
 		return fmt.Errorf("%w: wrong-generation update of %s was not definitely refused: %v", ErrConditionalHead, root, err)

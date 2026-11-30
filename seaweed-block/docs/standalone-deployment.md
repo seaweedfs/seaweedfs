@@ -1035,13 +1035,15 @@ create/read/list/update/delete permission under the chunk path. A failed or lost
 create answer may leave the named probe directory for inspection; the error
 names it. A daemon killed before cleanup can also leave a
 `.startup-head-probe-<id>` directory; these disposable probe directories are safe
-to delete. At the next catalog start, the product lists exact reserved probe
-names before creating its own probe. If any exist, it waits the existing
-10-second exchange plus 5-second cleanup window before removing only the
-observed HEAD entries and empty directories, non-recursively. Newly listed
+to delete. After the next catalog start proves conditional support and admits
+its caller, a background task lists exact reserved probe names. If any exist,
+it waits the existing 10-second exchange plus 5-second cleanup window before
+removing only the observed HEAD entries and empty directories, non-recursively.
+The wait, listing and removals do not delay catalog readiness. Newly listed
 names with anything other than 32 lower-case nonzero hex digits after the prefix
 are not probes; real volume directories end in a separate `-<8 hex>` suffix.
 Each sweep RPC has a 5-second bound; a failed sweep logs a warning and a later
-start retries. The extra wait occurs only when leftovers were observed. This is an
+start retries. Closing the filer client cancels and joins this background task.
+An undeletable leftover cannot add a sweep delay to later starts. This is an
 admission check, not an ongoing fence against later filer
 configuration changes.
