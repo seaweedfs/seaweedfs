@@ -27,6 +27,10 @@ func (s *kvOnlyStore) KvGet(_ context.Context, key []byte) ([]byte, error) {
 	return value, nil
 }
 
+func (s *kvOnlyStore) KvBatchGet(ctx context.Context, keys [][]byte) (map[string][]byte, error) {
+	return filer.KvGetEach(ctx, s.KvGet, keys, 1)
+}
+
 func (s *kvOnlyStore) KvPut(_ context.Context, key []byte, value []byte) error {
 	s.kv[string(key)] = value
 	return nil

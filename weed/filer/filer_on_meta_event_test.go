@@ -39,6 +39,9 @@ func (s *bucketTrackingStore) KvPut(context.Context, []byte, []byte) error { ret
 func (s *bucketTrackingStore) KvGet(context.Context, []byte) ([]byte, error) {
 	return nil, ErrKvNotFound
 }
+func (s *bucketTrackingStore) KvBatchGet(context.Context, [][]byte) (map[string][]byte, error) {
+	return map[string][]byte{}, nil
+}
 func (s *bucketTrackingStore) KvDelete(context.Context, []byte) error { return nil }
 func (s *bucketTrackingStore) Shutdown()                              {}
 func (s *bucketTrackingStore) OnBucketCreation(bucket string)         { s.created = append(s.created, bucket) }

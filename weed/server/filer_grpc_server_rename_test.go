@@ -136,6 +136,10 @@ func (s *renameTestStore) KvGet(_ context.Context, key []byte) ([]byte, error) {
 	}
 	return nil, filer.ErrKvNotFound
 }
+
+func (s *renameTestStore) KvBatchGet(ctx context.Context, keys [][]byte) (map[string][]byte, error) {
+	return filer.KvGetEach(ctx, s.KvGet, keys, 1)
+}
 func (s *renameTestStore) KvDelete(_ context.Context, key []byte) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
