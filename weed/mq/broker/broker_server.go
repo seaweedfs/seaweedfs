@@ -193,8 +193,10 @@ func (b *MessageQueueBroker) joinBalancer() {
 	}, lock_manager.LiveLockTTL)
 	b.lockAsBalancer.Store(lock)
 	if b.ctx.Err() != nil {
-		// Stop ran before the lock was published, so it is ours to release
-		lock.Stop()
+		// Stop may have run before the lock was published
+		if lock := b.lockAsBalancer.Swap(nil); lock != nil {
+			lock.Stop()
+		}
 		return
 	}
 	b.KeepConnectedToBrokerBalancer(newBrokerBalancerCh)
@@ -204,7 +206,7 @@ func (b *MessageQueueBroker) joinBalancer() {
 func (b *MessageQueueBroker) Stop() {
 	b.stopOnce.Do(func() {
 		b.cancel()
-		if lock := b.lockAsBalancer.Load(); lock != nil {
+		if lock := b.lockAsBalancer.Swap(nil); lock != nil {
 			if err := lock.Stop(); err != nil {
 				glog.Warningf("release broker balancer lock: %v", err)
 			}
