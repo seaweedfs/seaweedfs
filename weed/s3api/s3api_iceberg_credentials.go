@@ -17,6 +17,9 @@ import (
 // catalog mints, so audit trails can tell them apart from ordinary logins.
 const icebergVendedCredentialsProvider = "iceberg-catalog"
 
+// minVendedSessionSeconds is the shortest session STS issues.
+const minVendedSessionSeconds = 900
+
 // SetIcebergCredentialRole configures the role the Iceberg catalog assumes when
 // a client asks for vended credentials. Vending stays off until it is set.
 func (s3a *S3ApiServer) SetIcebergCredentialRole(roleArn string, durationSeconds int64) {
@@ -35,8 +38,10 @@ type VendedCredentials struct {
 // VendTableCredentials mints credentials that can read exactly one table's
 // prefix, and write it too unless readOnly, for a caller the Iceberg catalog
 // has already authenticated and authorized. Returns nil when no role is
-// configured, which leaves the catalog telling the client to keep using its
-// own credentials.
+// configured, or when the caller's own credential expires sooner than the
+// shortest session STS issues, which leaves the catalog telling the client to
+// keep using its own credentials. The session never outlives the caller's
+// credential.
 //
 // The access key the caller authenticated with (from ctx) is recorded in the
 // session: a short hash of it ends the session name, so the audit log's
@@ -91,6 +96,15 @@ func (s3a *S3ApiServer) VendTableCredentials(ctx context.Context, principal, buc
 	if s3a.icebergCredentialDuration > 0 {
 		duration := s3a.icebergCredentialDuration
 		request.DurationSeconds = &duration
+	}
+	// The vended session must not outlive the caller's own credential. When
+	// too little of it remains for the shortest session STS issues, vend
+	// nothing: the client keeps using its own credentials until they expire.
+	if expiresAt := s3_constants.CredentialExpirationFromContext(ctx); expiresAt > 0 {
+		request.NotAfter = time.Unix(expiresAt, 0)
+		if time.Until(request.NotAfter) < minVendedSessionSeconds*time.Second {
+			return nil, nil
+		}
 	}
 
 	resp, err := stsService.AssumeRoleForPrincipal(ctx, request)

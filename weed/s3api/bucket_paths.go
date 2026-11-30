@@ -11,6 +11,7 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables"
 )
@@ -218,6 +219,36 @@ func volumeVerifyPutAllowed(r *http.Request, object string) bool {
 		}
 	}
 	return true
+}
+
+// tableBucketLayoutMessage is what a write the table bucket layout refuses
+// says, so a client that put a plain file there does not read the refusal as
+// a permissions problem.
+const tableBucketLayoutMessage = "table buckets accept only table files under <namespace>/<table>/: Iceberg data/ and metadata/ files, " +
+	"or a table format's own _-prefixed directories; put other objects in a general purpose bucket"
+
+// writeTableLayoutDenied answers a write that validateTableBucketObjectPath
+// refused. The explanation tells the caller the bucket is a table bucket, so
+// it goes only to a caller the bucket policy lets write the key; a caller the
+// policy denies gets the policy's own bare refusal, exactly as for a key the
+// layout accepts.
+func (s3a *S3ApiServer) writeTableLayoutDenied(w http.ResponseWriter, r *http.Request, bucket, object string) {
+	// The bucket's policy reaches the engine when the bucket loads.
+	if _, errCode := s3a.getBucketConfig(bucket); errCode != s3err.ErrNone && errCode != s3err.ErrNoSuchBucket {
+		s3err.WriteErrorResponse(w, r, errCode)
+		return
+	}
+	if errCode, _ := s3a.checkPolicyWithEntry(r, bucket, object, string(s3_constants.ACTION_WRITE), "", nil); errCode != s3err.ErrNone {
+		// A policy that cannot be evaluated answers the same error for any
+		// key, so the answer never depends on the layout.
+		s3err.WriteErrorResponse(w, r, errCode)
+		return
+	}
+	if errCode := s3a.recheckTagConditionedPolicyWithLookup(r, bucket, object, "", string(s3_constants.ACTION_WRITE), "writeTableLayoutDenied"); errCode != s3err.ErrNone {
+		s3err.WriteErrorResponse(w, r, errCode)
+		return
+	}
+	s3err.WriteErrorResponseWithMessage(w, r, s3err.ErrAccessDenied, tableBucketLayoutMessage)
 }
 
 func (s3a *S3ApiServer) bucketPrefix(bucket string) string {

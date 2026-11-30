@@ -1772,6 +1772,7 @@ func TestDetectSchedulesCompactionWithDeleteManifestPresent(t *testing.T) {
 		TargetFileSizeBytes: 4096,
 		MinInputFiles:       2,
 		Operations:          "compact",
+		ApplyDeletes:        true,
 	}
 
 	tables, err := handler.scanTablesForMaintenance(context.Background(), client, config, "", "", "", 0)

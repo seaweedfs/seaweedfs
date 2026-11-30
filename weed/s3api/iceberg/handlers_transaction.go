@@ -142,8 +142,8 @@ func (s *Server) prepareTableCommit(ctx context.Context, bucketName, bucketARN, 
 	if reqErr := s.authorizeCommit(ctx, bucketARN, namespace, tableName, identityName); reqErr != nil {
 		return nil, reqErr
 	}
-	if formatErr := notIcebergTable(getResp, tableName); formatErr != nil {
-		return nil, &icebergRequestError{http.StatusBadRequest, "BadRequestException", formatErr.Error()}
+	if reqErr := refuseCatalogOnlyCommit(getResp, tableName); reqErr != nil {
+		return nil, reqErr
 	}
 
 	location := tableLocation(getResp, bucketName, namespace, tableName)
@@ -185,6 +185,11 @@ func (s *Server) prepareTableCommit(ctx context.Context, bucketName, bucketARN, 
 			glog.Errorf("Iceberg: CommitTransaction placeholder metadata for %s: %v", tableName, err)
 			return nil, &icebergRequestError{http.StatusInternalServerError, "InternalServerError", "Failed to build current metadata"}
 		}
+	}
+	// the stored UUID follows the metadata the transaction builds on, not a
+	// record's that disagrees with it
+	if u := currentMetadata.TableUUID(); u != uuid.Nil {
+		tableUUID = u
 	}
 
 	for _, requirement := range requirements {
@@ -393,4 +398,13 @@ func (s *Server) cleanupPreparedMetadata(ctx context.Context, prepared []prepare
 			glog.V(1).Infof("Iceberg: failed to cleanup metadata file %s: %v", pc.newMetadataLoc, cleanupErr)
 		}
 	}
+}
+
+// refuseCatalogOnlyCommit refuses an Iceberg commit to a catalog-only table:
+// its record's location is the dataset root its own client owns.
+func refuseCatalogOnlyCommit(getResp s3tables.GetTableResponse, tableName string) *icebergRequestError {
+	if !s3tables.IsCatalogOnlyFormat(getResp.Format) {
+		return nil
+	}
+	return &icebergRequestError{http.StatusBadRequest, "BadRequestException", fmt.Sprintf("table %s is a %s table, not an Iceberg table", tableName, getResp.Format)}
 }

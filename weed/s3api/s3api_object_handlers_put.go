@@ -112,7 +112,13 @@ func (s3a *S3ApiServer) PutObjectHandler(w http.ResponseWriter, r *http.Request)
 		s3err.WriteErrorResponse(w, r, s3err.ErrKeyTooLongError)
 		return
 	}
-	if isVerify, err := s3a.validateTableBucketObjectPathOrVerify(bucket, object); err != nil || (isVerify && !volumeVerifyPutAllowed(r, object)) {
+	isVerify, err := s3a.validateTableBucketObjectPathOrVerify(bucket, object)
+	if err != nil {
+		s3a.writeTableLayoutDenied(w, r, bucket, object)
+		return
+	}
+	if isVerify && !volumeVerifyPutAllowed(r, object) {
+		// a verification key refused for its headers or age, not for the layout
 		s3err.WriteErrorResponse(w, r, s3err.ErrAccessDenied)
 		return
 	}
