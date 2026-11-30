@@ -26,8 +26,10 @@ import (
 // geometry bounds of each file, as DuckDB writes them.
 
 const (
-	geoTestIDField   = 1
-	geoTestGeomField = 2
+	geoTestIDField           = 1
+	geoTestGeomField         = 2
+	geoTestDayField          = 3    // geoTableOptions.dayPartitioned only
+	geoTestDayPartitionField = 1000 // its day partition field
 )
 
 func wkbPoint(x, y float64) []byte {
@@ -83,7 +85,11 @@ type geoRow struct {
 type geoFile struct {
 	Name          string
 	Rows          []geoRow
-	ParquetCRSSet bool // declare the default CRS in the Parquet logical type
+	ParquetCRSSet bool   // declare the default CRS in the Parquet logical type
+	NoBounds      bool   // the manifest entry records no geometry bounds
+	GeomName      string // the Parquet name of the geometry column ("" = geom)
+	NoFieldIDs    bool   // write no field ids (readers then match columns by name)
+	Day           int32  // the file's day partition (days since the epoch) when the table is dayPartitioned
 }
 
 type geoTableOptions struct {
@@ -93,6 +99,9 @@ type geoTableOptions struct {
 	properties  iceberg.Properties
 	// fixup, when set, rewrites each input file after it is written
 	fixup func(t *testing.T, data []byte) []byte
+	// dayPartitioned adds an optional date column the files do not carry and partitions the table by day of it, as a
+	// streaming table is often partitioned by day(ts); each file's partition is its Day
+	dayPartitioned bool
 }
 
 func geoTestSchema(geomType iceberg.Type) *iceberg.Schema {
@@ -104,14 +113,23 @@ func geoTestSchema(geomType iceberg.Type) *iceberg.Schema {
 
 func writeGeoParquet(t *testing.T, rows []geoRow, crs string) []byte {
 	t.Helper()
-	schema := parquet.NewSchema("table", parquet.Group{
-		"id":   parquet.FieldID(parquet.Compressed(parquet.Int(64), &zstd.Codec{}), geoTestIDField),
-		"geom": parquet.FieldID(parquet.Compressed(parquet.Optional(parquet.Geometry(crs)), &zstd.Codec{}), geoTestGeomField),
-	})
+	return writeGeoParquetWith(t, rows, crs, "geom", true)
+}
+
+// writeGeoParquetWith is writeGeoParquet with the geometry column's Parquet
+// name and, optionally, no field ids.
+func writeGeoParquetWith(t *testing.T, rows []geoRow, crs, geomName string, fieldIDs bool) []byte {
+	t.Helper()
+	id := parquet.Compressed(parquet.Int(64), &zstd.Codec{})
+	geom := parquet.Compressed(parquet.Optional(parquet.Geometry(crs)), &zstd.Codec{})
+	if fieldIDs {
+		id, geom = parquet.FieldID(id, geoTestIDField), parquet.FieldID(geom, geoTestGeomField)
+	}
+	schema := parquet.NewSchema("table", parquet.Group{"id": id, geomName: geom})
 	geomCol, idCol := -1, -1
 	for i, p := range schema.Columns() {
 		switch strings.Join(p, ".") {
-		case "geom":
+		case geomName:
 			geomCol = i
 		case "id":
 			idCol = i
@@ -190,6 +208,12 @@ func populateGeoTable(t *testing.T, fs *fakeFilerServer, setup tableSetup, files
 	}
 	schema := geoTestSchema(geomType)
 	spec := *iceberg.UnpartitionedSpec
+	if opt.dayPartitioned {
+		schema = iceberg.NewSchema(0, append(schema.Fields(),
+			iceberg.NestedField{ID: geoTestDayField, Type: iceberg.PrimitiveTypes.Date, Name: "day", Required: false})...)
+		spec = iceberg.NewPartitionSpecID(0, iceberg.PartitionField{SourceIDs: []int{geoTestDayField}, FieldID: geoTestDayPartitionField,
+			Name: "day_day", Transform: iceberg.DayTransform{}})
+	}
 	location := "s3://" + setup.BucketName + "/" + setup.dataPath()
 	props := iceberg.Properties{"format-version": "3"}
 	for k, v := range opt.properties {
@@ -218,12 +242,20 @@ func populateGeoTable(t *testing.T, fs *fakeFilerServer, setup tableSetup, files
 		if f.ParquetCRSSet && crs == "" {
 			crs = iceberg.DefaultGeoCRS
 		}
-		data := writeGeoParquet(t, f.Rows, crs)
+		geomName := f.GeomName
+		if geomName == "" {
+			geomName = "geom"
+		}
+		data := writeGeoParquetWith(t, f.Rows, crs, geomName, !f.NoFieldIDs)
 		if opt.fixup != nil && !f.ParquetCRSSet {
 			data = opt.fixup(t, data)
 		}
 		putFile(dataDir, f.Name, data)
-		dfb, err := iceberg.NewDataFileBuilder(spec, iceberg.EntryContentData, setup.fileRef("data", f.Name), iceberg.ParquetFile, map[int]any{}, nil, nil, int64(len(f.Rows)), int64(len(data)))
+		partition := map[int]any{}
+		if opt.dayPartitioned {
+			partition[geoTestDayPartitionField] = iceberg.Date(f.Day)
+		}
+		dfb, err := iceberg.NewDataFileBuilder(spec, iceberg.EntryContentData, setup.fileRef("data", f.Name), iceberg.ParquetFile, partition, nil, nil, int64(len(f.Rows)), int64(len(data)))
 		if err != nil {
 			t.Fatalf("data file %s: %v", f.Name, err)
 		}
@@ -233,7 +265,7 @@ func populateGeoTable(t *testing.T, fs *fakeFilerServer, setup tableSetup, files
 		}
 		lower := map[int][]byte{geoTestIDField: geoLE64(lo)}
 		upper := map[int][]byte{geoTestIDField: geoLE64(hi)}
-		if xmin, ymin, xmax, ymax, ok := footerGeoBox(t, data); ok {
+		if xmin, ymin, xmax, ymax, ok := footerGeoBox(t, data); ok && !f.NoBounds {
 			lower[geoTestGeomField], upper[geoTestGeomField] = xyBound(xmin, ymin), xyBound(xmax, ymax)
 		}
 		dfb.LowerBoundValues(lower)

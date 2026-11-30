@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"sync"
 	"sync/atomic"
-	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/util/chunk_cache"
@@ -29,14 +28,17 @@ type ReaderCache struct {
 	downloaders map[string]*SingleChunkCacher
 	limit       int
 	budget      *ReaderCacheBudget
+	// completions orders finished downloads for eviction: wall clock time ties
+	// within its resolution and can step back.
+	completions atomic.Int64
 }
 
 type SingleChunkCacher struct {
-	completedTimeNew int64
-	readers          int32
-	consumed         int32
-	pins             int32 // streams currently positioned inside this chunk
-	left             int32 // set once the last pinning stream moved on
+	completed int64 // position among the parent's finished downloads, 0 while running
+	readers   int32
+	consumed  int32
+	pins      int32 // streams currently positioned inside this chunk
+	left      int32 // set once the last pinning stream moved on
 	sync.Mutex
 	parent         *ReaderCache
 	chunkFileId    string
@@ -223,19 +225,19 @@ retry:
 	// clean up old downloaders; prefer one no stream is positioned in, but
 	// fall back to a pinned one so abandoned pins cannot bypass the limit
 	if len(rc.downloaders) >= rc.limit {
-		oldestFid, oldestTime := "", time.Now().UnixNano()
-		pinnedFid, pinnedTime := "", int64(0)
+		oldestFid, oldest := "", int64(0)
+		pinnedFid, pinnedOldest := "", int64(0)
 		for fid, downloader := range rc.downloaders {
-			completedTime := atomic.LoadInt64(&downloader.completedTimeNew)
-			if completedTime <= 0 {
+			completed := atomic.LoadInt64(&downloader.completed)
+			if completed == 0 {
 				continue
 			}
 			if atomic.LoadInt32(&downloader.pins) == 0 {
-				if completedTime < oldestTime {
-					oldestFid, oldestTime = fid, completedTime
+				if oldestFid == "" || completed < oldest {
+					oldestFid, oldest = fid, completed
 				}
-			} else if pinnedFid == "" || completedTime < pinnedTime {
-				pinnedFid, pinnedTime = fid, completedTime
+			} else if pinnedFid == "" || completed < pinnedOldest {
+				pinnedFid, pinnedOldest = fid, completed
 			}
 		}
 		if oldestFid == "" {
@@ -523,7 +525,7 @@ func (s *SingleChunkCacher) startCaching() {
 
 	// Now acquire lock to update state
 	s.Lock()
-	atomic.StoreInt64(&s.completedTimeNew, time.Now().UnixNano())
+	atomic.StoreInt64(&s.completed, s.parent.completions.Add(1))
 	if fetchErr != nil {
 		s.err = fetchErr
 	} else {
@@ -539,11 +541,11 @@ func (s *SingleChunkCacher) setError(err error) {
 	s.Lock()
 	defer s.Unlock()
 	s.err = err
-	atomic.StoreInt64(&s.completedTimeNew, time.Now().UnixNano())
+	atomic.StoreInt64(&s.completed, s.parent.completions.Add(1))
 }
 
 func (s *SingleChunkCacher) hasCompletedError() bool {
-	if atomic.LoadInt64(&s.completedTimeNew) == 0 {
+	if atomic.LoadInt64(&s.completed) == 0 {
 		return false
 	}
 	s.Lock()

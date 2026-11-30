@@ -19,6 +19,7 @@ import (
 	"google.golang.org/grpc/reflection"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
+	"github.com/seaweedfs/seaweedfs/weed/iam/sts"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/s3_lifecycle_pb"
@@ -58,6 +59,11 @@ type S3Options struct {
 	portLance                 *int
 	icebergCredentialRole     *string
 	icebergCredentialDuration *int
+
+	// icebergCredentialMinDuration is the floor of a catalog-vended session
+	// that asked for a shorter lifetime (-iceberg.credentialMinDurationSeconds).
+	icebergCredentialMinDuration *int
+
 	config                    *string
 	iamConfig                 *string
 	domainName                *string
@@ -122,6 +128,7 @@ func init() {
 	s3StandaloneOptions.portLance = cmdS3.Flag.Int("port.lance", 9101, "Lance Namespace server listen port (0 to disable); credential vending uses -iceberg.credentialRole")
 	s3StandaloneOptions.icebergCredentialRole = cmdS3.Flag.String("iceberg.credentialRole", "", "IAM role ARN the Iceberg catalog assumes to vend table-scoped credentials (empty disables vending)")
 	s3StandaloneOptions.icebergCredentialDuration = cmdS3.Flag.Int("iceberg.credentialDurationSeconds", 3600, "lifetime of credentials vended by the Iceberg catalog")
+	s3StandaloneOptions.icebergCredentialMinDuration = cmdS3.Flag.Int("iceberg.credentialMinDurationSeconds", 900, "shortest session a client may ask the Iceberg catalog to vend (header X-SeaweedFS-Credential-Duration-Seconds); 1-900, other STS actions keep 900")
 	s3StandaloneOptions.domainName = cmdS3.Flag.String("domainName", "", "suffix of the host name in comma separated list, {bucket}.{domainName}")
 	s3StandaloneOptions.allowedOrigins = cmdS3.Flag.String("allowedOrigins", "*", "comma separated list of allowed origins")
 	s3StandaloneOptions.dataCenter = cmdS3.Flag.String("dataCenter", "", "prefer to read and write to volumes in this data center")
@@ -679,6 +686,14 @@ func (s3opt *S3Options) setCredentialRole(s3ApiServer *s3api.S3ApiServer) {
 		duration = int64(*s3opt.icebergCredentialDuration)
 	}
 	s3ApiServer.SetIcebergCredentialRole(*s3opt.icebergCredentialRole, duration)
+	if s3opt.icebergCredentialMinDuration != nil {
+		minDuration := int64(*s3opt.icebergCredentialMinDuration)
+		if minDuration <= 0 || minDuration > sts.MinSessionDurationSeconds {
+			glog.Warningf("Iceberg: credentialMinDurationSeconds=%d is outside 1-%d; vended sessions keep a %d s floor",
+				minDuration, sts.MinSessionDurationSeconds, sts.MinSessionDurationSeconds)
+		}
+		s3ApiServer.SetIcebergCredentialMinDuration(minDuration)
+	}
 }
 
 // startIcebergServer starts the Iceberg REST Catalog server on a separate port.
@@ -948,8 +963,8 @@ type icebergCredentialVendor struct {
 	server *s3api.S3ApiServer
 }
 
-func (v icebergCredentialVendor) VendTableCredentials(ctx context.Context, principal, bucket, prefix string, readOnly bool) (*iceberg.VendedCredentials, error) {
-	credentials, err := v.server.VendTableCredentials(ctx, principal, bucket, prefix, readOnly)
+func (v icebergCredentialVendor) VendTableCredentials(ctx context.Context, principal, bucket, prefix string, readOnly bool, requestedSeconds int64) (*iceberg.VendedCredentials, error) {
+	credentials, err := v.server.VendTableCredentials(ctx, principal, bucket, prefix, readOnly, requestedSeconds)
 	if err != nil || credentials == nil {
 		return nil, err
 	}
@@ -968,7 +983,8 @@ type lanceCredentialVendor struct {
 }
 
 func (v lanceCredentialVendor) VendTableCredentials(ctx context.Context, principal, bucket, prefix string, readOnly bool) (*lance.VendedCredentials, error) {
-	credentials, err := v.server.VendTableCredentials(ctx, principal, bucket, prefix, readOnly)
+	// Lance has no way to ask for a shorter session: the configured lifetime.
+	credentials, err := v.server.VendTableCredentials(ctx, principal, bucket, prefix, readOnly, 0)
 	if err != nil || credentials == nil {
 		return nil, err
 	}

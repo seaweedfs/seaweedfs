@@ -2,9 +2,19 @@ package s3api
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
+	"net/http"
+	"net/url"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/seaweedfs/seaweedfs/weed/iam/sts"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 )
 
 func TestTablePrefixSessionPolicyScopesToTheTable(t *testing.T) {
@@ -131,7 +141,7 @@ func TestIcebergSessionNameIsBounded(t *testing.T) {
 // telling clients to use their own credentials.
 func TestVendTableCredentialsDisabledWithoutRole(t *testing.T) {
 	s3a := &S3ApiServer{}
-	credentials, err := s3a.VendTableCredentials(context.Background(), "admin", "warehouse", "ns/t", false)
+	credentials, err := s3a.VendTableCredentials(context.Background(), "admin", "warehouse", "ns/t", false, 0)
 	if err != nil {
 		t.Fatalf("VendTableCredentials() error = %v, want nil", err)
 	}
@@ -144,7 +154,7 @@ func TestVendTableCredentialsNeedsSTS(t *testing.T) {
 	s3a := &S3ApiServer{}
 	s3a.SetIcebergCredentialRole("arn:aws:iam::role/IcebergTableAccess", 3600)
 
-	if _, err := s3a.VendTableCredentials(context.Background(), "admin", "warehouse", "ns/t", false); err == nil {
+	if _, err := s3a.VendTableCredentials(context.Background(), "admin", "warehouse", "ns/t", false, 0); err == nil {
 		t.Error("VendTableCredentials() error = nil, want an error when STS is not configured")
 	}
 }
@@ -205,4 +215,110 @@ func TestTablePrefixSessionPolicyRefusesWildcards(t *testing.T) {
 	if _, err := tablePrefixSessionPolicy("ware*house", "analytics/events", false); err == nil {
 		t.Error("a wildcard in the bucket name was accepted")
 	}
+}
+
+// vendLifetime vends with requestedSeconds and returns the session's lifetime
+// as its JWT states it (exp - iat), checking the expiry handed to the client
+// is the JWT's.
+func vendLifetime(t *testing.T, s3a *S3ApiServer, requestedSeconds int64) int64 {
+	t.Helper()
+	ctx := s3_constants.SetAccessKeyIdInContext(context.Background(), sharedKeyA)
+	ctx = s3_constants.SetStoredAccessKeyIdInContext(ctx, sharedKeyA, sharedSecretA)
+	creds, err := s3a.VendTableCredentials(ctx, "shared-user", "warehouse", "ns/t", false, requestedSeconds)
+	require.NoError(t, err)
+	require.NotNil(t, creds)
+
+	parts := strings.Split(creds.SessionToken, ".")
+	require.Len(t, parts, 3)
+	payload, err := base64.RawURLEncoding.DecodeString(parts[1])
+	require.NoError(t, err)
+	var claims struct {
+		Exp    int64 `json:"exp"`
+		Iat    int64 `json:"iat"`
+		MaxDur int64 `json:"max_dur"`
+	}
+	require.NoError(t, json.Unmarshal(payload, &claims))
+	require.NotZero(t, claims.Exp)
+	require.NotZero(t, claims.Iat)
+	require.NotZero(t, claims.MaxDur)
+	assert.Equal(t, claims.Exp, creds.Expiration.Unix(), "the client is told the JWT's expiry")
+	// exp is set a moment before iat and both are whole seconds, so a second
+	// boundary between the two reads one second short.
+	assert.InDelta(t, claims.MaxDur, claims.Exp-claims.Iat, 1, "the JWT's exp - iat is its lifetime")
+	return claims.MaxDur
+}
+
+// A vend may ask for a shorter session (X-SeaweedFS-Credential-Duration-Seconds), never
+// a longer one, and never below the catalog's floor (900 s unless set).
+func TestVendDurationRequestOnlyShortensTheSession(t *testing.T) {
+	for _, tc := range []struct {
+		name               string
+		floor, requested   int64
+		wantLifetimeSecond int64
+	}{
+		{"nothing asked keeps the configured lifetime", 60, 0, 3600},
+		{"a shorter session is honoured", 60, 120, 120},
+		{"the floor itself is honoured", 60, 60, 60},
+		{"a longer session is capped", 60, 7200, 3600},
+		{"below the floor is raised to it", 60, 30, 60},
+		{"floor unset keeps 900", 0, 120, 900},
+		{"floor 900 keeps 900", 900, 120, 900},
+		{"a floor above 900 is 900", 1200, 120, 900},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s3a := vendingServer(t)
+			s3a.SetIcebergCredentialMinDuration(tc.floor)
+			assert.Equal(t, tc.wantLifetimeSecond, vendLifetime(t, s3a, tc.requested))
+		})
+	}
+}
+
+// The catalog's floor is its own: with it at 60 s the vend gets 60 s (positive
+// control) while an STS AssumeRole for 60 s on the same server is refused.
+func TestVendFloorDoesNotLowerAssumeRole(t *testing.T) {
+	s3a := vendingServer(t)
+	s3a.SetIcebergCredentialMinDuration(60)
+	require.Equal(t, int64(60), vendLifetime(t, s3a, 60), "positive control: the catalog vends 60 s")
+
+	form := url.Values{"Action": {"AssumeRole"}, "DurationSeconds": {"60"}}
+	r, err := http.NewRequest(http.MethodPost, "/", strings.NewReader(form.Encode()))
+	require.NoError(t, err)
+	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	_, _, err = NewSTSHandlers(s3a.stsService(), s3a.iam).parseDurationSeconds(r)
+	assert.Error(t, err, "AssumeRole keeps the 900 s floor")
+
+	sixty := int64(60)
+	_, err = s3a.stsService().AssumeRoleWithCredentials(context.Background(), &sts.AssumeRoleWithCredentialsRequest{
+		RoleArn: "arn:aws:iam::role/IcebergTableAccess", Username: "u", Password: "p",
+		RoleSessionName: "s", ProviderName: icebergVendedCredentialsProvider, DurationSeconds: &sixty,
+	})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "DurationSeconds", "AssumeRoleWithCredentials keeps the 900 s floor")
+}
+
+// With no configured duration the session a caller gets without asking is
+// STS's default capped at MaxSessionLength: a request between the two is not
+// shorter, so it changes nothing, and is never sent to STS to be refused.
+func TestVendDurationRequestRespectsMaxSessionLength(t *testing.T) {
+	s3a := vendingServer(t)
+	s3a.SetIcebergCredentialRole("arn:aws:iam::role/IcebergTableAccess", 0)
+	s3a.SetIcebergCredentialMinDuration(60)
+	s3a.stsService().Config.MaxSessionLength = sts.FlexibleDuration{Duration: 1800 * time.Second} // TokenDuration is 3600
+	assert.Equal(t, int64(1800), vendLifetime(t, s3a, 2000))
+	assert.Equal(t, int64(1800), vendLifetime(t, s3a, 0), "control: nothing asked")
+	assert.Equal(t, int64(600), vendLifetime(t, s3a, 600))
+}
+
+// The catalog's floor only admits a session a caller asked to shorten: a
+// configured duration under 900 s is refused as it always was.
+func TestVendFloorDoesNotAdmitAConfiguredDurationBelow900(t *testing.T) {
+	s3a := vendingServer(t)
+	s3a.SetIcebergCredentialRole("arn:aws:iam::role/IcebergTableAccess", 120)
+	s3a.SetIcebergCredentialMinDuration(60)
+	ctx := s3_constants.SetAccessKeyIdInContext(context.Background(), sharedKeyA)
+	ctx = s3_constants.SetStoredAccessKeyIdInContext(ctx, sharedKeyA, sharedSecretA)
+	_, err := s3a.VendTableCredentials(ctx, "shared-user", "warehouse", "ns/t", false, 0)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "DurationSeconds must be between 900 and")
+	assert.Equal(t, int64(60), vendLifetime(t, s3a, 60), "control: a requested 60 s is shorter and admitted")
 }
