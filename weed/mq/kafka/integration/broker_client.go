@@ -2,7 +2,6 @@ package integration
 
 import (
 	"context"
-	"encoding/binary"
 	"fmt"
 	"io"
 	"strings"
@@ -312,8 +311,7 @@ func (bc *BrokerClient) getOffsetRangeFromChunkMetadata(topic string, partition 
 
 	// Scan all message files to find the highest offset_max and lowest offset_min
 	partitionPath := fmt.Sprintf("%s/%s", versionPath, partitionDir)
-	highWaterMark = 0
-	earliestOffset = -1 // -1 indicates no data found yet
+	var offsetRange mq.OffsetRange
 
 	err = bc.filerClientAccessor.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
 		stream, err := client.ListEntries(context.Background(), &filer_pb.ListEntriesRequest{
@@ -333,23 +331,7 @@ func (bc *BrokerClient) getOffsetRangeFromChunkMetadata(topic string, partition 
 			}
 			if resp.Entry != nil && !resp.Entry.IsDirectory && resp.Entry.Name != "checkpoint.offset" {
 				// Check for offset ranges in Extended attributes (both log files and parquet files)
-				if resp.Entry.Extended != nil {
-					// Track maximum offset for high water mark
-					if maxOffsetBytes, exists := resp.Entry.Extended[mq.ExtendedAttrOffsetMax]; exists && len(maxOffsetBytes) == 8 {
-						maxOffset := int64(binary.BigEndian.Uint64(maxOffsetBytes))
-						if maxOffset > highWaterMark {
-							highWaterMark = maxOffset
-						}
-					}
-
-					// Track minimum offset for earliest offset
-					if minOffsetBytes, exists := resp.Entry.Extended[mq.ExtendedAttrOffsetMin]; exists && len(minOffsetBytes) == 8 {
-						minOffset := int64(binary.BigEndian.Uint64(minOffsetBytes))
-						if earliestOffset == -1 || minOffset < earliestOffset {
-							earliestOffset = minOffset
-						}
-					}
-				}
+				offsetRange.Add(resp.Entry.Extended)
 			}
 		}
 		return nil
@@ -358,15 +340,7 @@ func (bc *BrokerClient) getOffsetRangeFromChunkMetadata(topic string, partition 
 		return 0, 0, fmt.Errorf("failed to scan message files: %v", err)
 	}
 
-	// High water mark is the next offset after the highest written offset
-	if highWaterMark > 0 {
-		highWaterMark++
-	}
-
-	// If no data found, set earliest offset to 0
-	if earliestOffset == -1 {
-		earliestOffset = 0
-	}
+	earliestOffset, highWaterMark = offsetRange.Bounds()
 
 	return earliestOffset, highWaterMark, nil
 }
