@@ -24,10 +24,12 @@ var walStoreMethods = map[string]string{
 	"BeginBaseInstall": "base", "CommitChunkAttachV3": "base", "SeedChunkFrontier": "base", "SyncInstallLog": "base",
 	"AdvanceWALTail": "replication", "FormatV3": "base", "Recover": "recovery", "RecoverContext": "recovery (observed Recover; does not admit guest writes)",
 
-	"FenceChunkStateUpgrade": "control (format upgrade; no guest write or layout-fresh release)", "SetLayoutIdentity": "control", "SetWMode": "control", "SetMultiBlockRecords": "control", "SetRecoveryRetentionLSNs": "control",
+	"InitializeChunkCoverage": "control (startup bitmap upgrade; no guest write or layout-fresh release)",
+	"FenceChunkStateUpgrade":  "control (format upgrade; no guest write or layout-fresh release)", "SetLayoutIdentity": "control", "SetWMode": "control", "SetMultiBlockRecords": "control", "SetRecoveryRetentionLSNs": "control",
 	"SetRecycleFloorSource": "control", "AllowBaseRetirementV3": "control", "DeferBaseRetirementV3": "control", "HoldExtentDrainUntilChunkLayer": "control (holds the extent drain until the chunk layer attaches)",
 	"DisableAutoFlushForRecoveryTest": "test control", "ResetFlusherForMeasurement": "test control", "Sync": "control", "Close": "control",
 
+	"Coverage":  "read (atomic local bitmap coverage and chunk position)",
 	"AllBlocks": "read", "AppliedLSNs": "read", "CanSeedChunkFrontier": "read (the seed precondition, no write)", "BlockSize": "read", "StoreID": "read (the superblock UUID)", "ChunkBlocks": "read (immutable local map shape)", "ChunkStateMarker": "read (the descriptor's chunk-state marker)", "Boundaries": "read", "CheckpointLSN": "read",
 	"CheckpointLSNForPOC": "read", "CheckpointPersistence": "read", "ChunkMapStatsV3": "read", "DataSyncPolicy": "read",
 	"DurabilityLatency": "read", "ExtentDrainHeld": "read", "FlushCount": "read", "FlusherInstrumentation": "read", "HolesSuspected": "read",
