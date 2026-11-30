@@ -18,4 +18,3 @@ Mark: caller has resolved a current fill, installed every missing extent block w
 Both operations preserve the chunk's LSN, checkpoint and log tail; no acknowledged write is discarded by the store boundary itself. The caller's clean-eviction admission is mandatory. Concurrent Recover is checked with the existing generation/proof and leader rules. The new methods do not write record pages or activate the draft format.
 
 Cost limit: the current shared map preparer still copies/validates the full map per publication. This small prerequisite exposes the correct durable boundary first; The checkpoint-by-changed-pages work owns removal of the O(S) work. No proportional-cost or stop-time claim here.
-
