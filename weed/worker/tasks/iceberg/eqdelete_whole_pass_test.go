@@ -54,6 +54,10 @@ var wholePassSetup = tableSetup{BucketName: "test-bucket", Namespace: "ns", Tabl
 
 const wholePassNameField = 1000 // the identity(name) partition field of specs 1 and 2
 
+// wholePassSnapshotID counts down as the sequence number counts up, so a
+// snapshot ID read in place of a sequence number reorders the commits.
+func wholePassSnapshotID(seq int64) int64 { return 1000 - seq }
+
 func wholePassDataDir() string {
 	return path.Join(s3tables.TablesPath, wholePassSetup.BucketName, wholePassSetup.dataPath(), "data")
 }
@@ -156,7 +160,7 @@ func populateWholePassTable(t *testing.T, fs *fakeFilerServer, files []wholePass
 			dfb.EqualityFieldIDs(fields)
 		}
 		g := group{f.Seq, f.Content, f.SpecID}
-		snapID := f.Seq // the commit's snapshot; the data sequence number is inherited from its manifest
+		snapID := wholePassSnapshotID(f.Seq) // the data sequence number is inherited from its manifest
 		entries[g] = append(entries[g], iceberg.NewManifestEntry(iceberg.EntryStatusADDED, &snapID, nil, nil, dfb.Build()))
 		rows[g] += int64(len(f.Rows))
 		head = max(head, f.Seq)
@@ -183,12 +187,12 @@ func populateWholePassTable(t *testing.T, fs *fakeFilerServer, files []wholePass
 		var content []byte
 		if g.content == iceberg.EntryContentData {
 			var buf bytes.Buffer
-			if written, err = iceberg.WriteManifest(setup.fileRef("metadata", name), &buf, version, specFor(g.specID), schema, g.seq, entries[g]); err != nil {
+			if written, err = iceberg.WriteManifest(setup.fileRef("metadata", name), &buf, version, specFor(g.specID), schema, wholePassSnapshotID(g.seq), entries[g]); err != nil {
 				t.Fatalf("write %s: %v", name, err)
 			}
 			content = buf.Bytes()
 		} else {
-			written, content = writeDeleteManifestForTest(t, setup.fileRef("metadata", name), version, specFor(g.specID), schema, g.seq, entries[g])
+			written, content = writeDeleteManifestForTest(t, setup.fileRef("metadata", name), version, specFor(g.specID), schema, wholePassSnapshotID(g.seq), entries[g])
 		}
 		fs.putEntry(metaDir, name, &filer_pb.Entry{Name: name, Content: content,
 			Attributes: &filer_pb.FuseAttributes{Mtime: time.Now().Unix(), FileSize: uint64(len(content))}})
@@ -197,7 +201,7 @@ func populateWholePassTable(t *testing.T, fs *fakeFilerServer, files []wholePass
 		if g.content != iceberg.EntryContentData {
 			mc = iceberg.ManifestContentDeletes
 		}
-		manifests = append(manifests, iceberg.NewManifestFile(version, written.FilePath(), written.Length(), int32(g.specID), g.seq).
+		manifests = append(manifests, iceberg.NewManifestFile(version, written.FilePath(), written.Length(), int32(g.specID), wholePassSnapshotID(g.seq)).
 			Content(mc).SequenceNum(g.seq, g.seq).AddedFiles(int32(len(entries[g]))).ExistingFiles(0).DeletedFiles(0).
 			AddedRows(rows[g]).ExistingRows(0).DeletedRows(0).Partitions(written.Partitions()).Build())
 	}
@@ -219,22 +223,22 @@ func populateWholePassTable(t *testing.T, fs *fakeFilerServer, files []wholePass
 		var mlBuf bytes.Buffer
 		var parent *int64
 		if seq > 1 {
-			p := seq - 1
+			p := wholePassSnapshotID(seq - 1)
 			parent = &p
 		}
 		s := seq
-		if err := iceberg.WriteManifestList(version, &mlBuf, seq, parent, &s, 0, listed); err != nil {
+		if err := iceberg.WriteManifestList(version, &mlBuf, wholePassSnapshotID(seq), parent, &s, 0, listed); err != nil {
 			t.Fatalf("write manifest list %d: %v", seq, err)
 		}
 		fs.putEntry(metaDir, listName, &filer_pb.Entry{Name: listName, Content: mlBuf.Bytes(),
 			Attributes: &filer_pb.FuseAttributes{Mtime: time.Now().Unix(), FileSize: uint64(mlBuf.Len())}})
-		snap := table.Snapshot{SnapshotID: seq, ParentSnapshotID: parent, SequenceNumber: seq, TimestampMs: now - (head-seq)*1000,
+		snap := table.Snapshot{SnapshotID: wholePassSnapshotID(seq), ParentSnapshotID: parent, SequenceNumber: seq, TimestampMs: now - (head-seq)*1000,
 			ManifestList: setup.fileRef("metadata", listName)}
 		if err := builder.AddSnapshot(&snap); err != nil {
 			t.Fatalf("add snapshot %d: %v", seq, err)
 		}
 	}
-	if err := builder.SetSnapshotRef(table.MainBranch, head, table.BranchRef); err != nil {
+	if err := builder.SetSnapshotRef(table.MainBranch, wholePassSnapshotID(head), table.BranchRef); err != nil {
 		t.Fatalf("set ref: %v", err)
 	}
 	if meta, err = builder.Build(); err != nil {
