@@ -22,7 +22,10 @@ const MaxVolumeBytes uint64 = (16 << 40) - 4096
 // in flight. Halved for the rest of the update (the HEAD write, the
 // manifest segments, a loaded or remote filer) and rounded down to a power
 // of two, that is 65,536 chunks.
-const MaxNewVolumeBytes uint64 = 256 << 30
+//
+// A lab build (the swblock_lab_bigvol tag, volume_size_lab.go) raises it to
+// MaxVolumeBytes for scale rehearsals; a release build never carries that tag.
+const MaxNewVolumeBytes uint64 = newVolumeCap
 
 // ErrVolumeTooLarge refuses a new volume above MaxNewVolumeBytes.
 var ErrVolumeTooLarge = errors.New("volume too large")

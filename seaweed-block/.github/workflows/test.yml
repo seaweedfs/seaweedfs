@@ -100,6 +100,19 @@ jobs:
         if: matrix.suite == 'unit'
         run: go vet ./...
 
+      - name: Lab build tag stays out of images and releases
+        if: matrix.suite == 'unit'
+        # swblock_lab_bigvol lifts the 256 GiB create cap and the local
+        # headroom refusal for scale rehearsals only. The default test run
+        # pins the release cap (TestReleaseBuildKeepsTheCreateCap); this step
+        # refuses the tag in any image or release build and tests the lab build.
+        run: |
+          set -euo pipefail
+          bash .github/scripts/lab-tag-check.sh .
+          bash .github/scripts/lab-tag-check-test.sh
+          go vet -tags swblock_lab_bigvol ./core/geometry/ ./core/frontend/durable/
+          go test -count=1 -tags swblock_lab_bigvol -run 'Lab|Headroom' ./core/geometry/ ./core/frontend/durable/
+
       - name: Test default configuration
         if: matrix.suite == 'unit'
         # The runner disk is shared, so the long, disk-heavy, timing-sensitive
