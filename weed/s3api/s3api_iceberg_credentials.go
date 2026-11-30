@@ -101,12 +101,9 @@ func (s3a *S3ApiServer) VendTableCredentials(ctx context.Context, principal, buc
 	// too little of it remains for the shortest session STS issues, vend
 	// nothing: the client keeps using its own credentials until they expire.
 	if expiresAt := s3_constants.CredentialExpirationFromContext(ctx); expiresAt > 0 {
-		remaining := int64(time.Until(time.Unix(expiresAt, 0)) / time.Second)
-		if remaining < minVendedSessionSeconds {
+		request.NotAfter = time.Unix(expiresAt, 0)
+		if time.Until(request.NotAfter) < minVendedSessionSeconds*time.Second {
 			return nil, nil
-		}
-		if remaining < int64(stsService.CalculateSessionDuration(request.DurationSeconds)/time.Second) {
-			request.DurationSeconds = &remaining
 		}
 	}
 

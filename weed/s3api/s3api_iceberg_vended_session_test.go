@@ -252,8 +252,7 @@ func TestVendedSessionEndsWithTheCallersCredential(t *testing.T) {
 
 	creds, expiresAt := vendExpiring(20 * time.Minute)
 	require.NotNil(t, creds)
-	assert.False(t, creds.Expiration.After(expiresAt), "session %v outlives the caller's credential %v", creds.Expiration, expiresAt)
-	assert.WithinDuration(t, expiresAt, creds.Expiration, 2*time.Second)
+	assert.True(t, creds.Expiration.Equal(expiresAt), "session ends at %v, the caller's credential at %v", creds.Expiration, expiresAt)
 	assert.Equal(t, s3err.ErrNone, use(t, s3a, creds))
 
 	creds, expiresAt = vendExpiring(3 * time.Hour)
