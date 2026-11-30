@@ -444,3 +444,43 @@ func TestAFreshLocationCheckReadsEveryStage(t *testing.T) {
 		t.Fatalf("create at a location a stage past the first page holds: %d %s, want 400", w.Code, w.Body.String())
 	}
 }
+
+func TestAFreshLocationIsApartFromOtherTables(t *testing.T) {
+	t.Setenv("ICEBERG_ENABLE_STAGE_CREATE", "true")
+	const bucket = "warehouse"
+	fc := newMemFiler()
+	seedNamespace(fc, bucket, "finance", "alice")
+	pending := path.Join(s3tables.TablesPath, bucket, "finance", "pending")
+	fc.seed(pending, &filer_pb.Entry{Name: "pending", IsDirectory: true})
+	fc.seed(path.Join(pending, "metadata"), &filer_pb.Entry{Name: "metadata", IsDirectory: true})
+	fc.seed(path.Join(pending, "metadata", "v1.metadata.json"), &filer_pb.Entry{Name: "v1.metadata.json"})
+	s := NewServer(fc, nil)
+	create := func(body string) int {
+		w := httptest.NewRecorder()
+		s.handleCreateTable(w, newCreateTableRequest(t, bucket, "finance", body, "alice"))
+		return w.Code
+	}
+
+	if code := create(`{"name":"shared","location":"s3://warehouse/finance/shared","stage-create":true}`); code != http.StatusOK {
+		t.Fatalf("stage at a fresh location: %d", code)
+	}
+	if code := create(`{"name":"deep","location":"s3://warehouse/finance/deep/table","stage-create":true}`); code != http.StatusOK {
+		t.Fatalf("stage at a fresh nested location: %d", code)
+	}
+	tables := 0
+	for name, location := range map[string]string{
+		"under a stage":               "s3://warehouse/finance/shared/child",
+		"above a stage":               "s3://warehouse/finance/deep",
+		"under another table's files": "s3://warehouse/finance/pending/child",
+	} {
+		for _, stage := range []string{"false", "true"} {
+			tables++
+			if code := create(fmt.Sprintf(`{"name":"t%d","location":%q,"stage-create":%s}`, tables, location, stage)); code != http.StatusBadRequest {
+				t.Errorf("%s (stage %s): status = %d, want 400", name, stage, code)
+			}
+		}
+	}
+	if code := create(`{"name":"sibling","location":"s3://warehouse/finance/shared2"}`); code != http.StatusOK {
+		t.Errorf("create beside a stage: %d, want 200", code)
+	}
+}

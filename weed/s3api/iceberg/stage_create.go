@@ -299,7 +299,8 @@ func assignedTableUUID(updates []json.RawMessage) string {
 }
 
 // checkFreshLocation accepts a client-named table location only when nothing is
-// stored under it and no live stage was handed it.
+// stored under it, no table keeps its metadata above it, and no live stage
+// holds a location at, above or under it.
 func (s *Server) checkFreshLocation(ctx context.Context, bucketName string, namespace []string, locationPath, location string) *icebergRequestError {
 	opCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
@@ -345,6 +346,17 @@ func (s *Server) checkFreshLocation(ctx context.Context, bucketName string, name
 		}); err != nil || inUse {
 			return err
 		}
+		for dir := path.Dir(locationPath); strings.HasPrefix(dir, flattenNamespacePath(namespace)+"/"); dir = path.Dir(dir) {
+			if _, err := filer_pb.LookupEntry(opCtx, client, &filer_pb.LookupDirectoryEntryRequest{
+				Directory: path.Join(s3tables.TablesPath, bucketName, dir),
+				Name:      "metadata",
+			}); err == nil {
+				inUse = true
+				return nil
+			} else if !errors.Is(err, filer_pb.ErrNotFound) {
+				return err
+			}
+		}
 		namespaceDir := path.Join(s3tables.TablesPath, bucketName, stageCreateMarkerDirName, stageCreateMarkerNamespaceKey(namespace))
 		var tableDirs []string
 		if err := list(namespaceDir, func(entry *filer_pb.Entry) bool {
@@ -362,8 +374,12 @@ func (s *Server) checkFreshLocation(ctx context.Context, bucketName string, name
 				if entry.IsDirectory || json.Unmarshal(entry.Content, &marker) != nil {
 					return true
 				}
-				if expiresAt, err := time.Parse(time.RFC3339Nano, marker.ExpiresAt); err == nil && expiresAt.After(now) &&
-					strings.TrimSuffix(marker.Location, "/") == location {
+				expiresAt, err := time.Parse(time.RFC3339Nano, marker.ExpiresAt)
+				if err != nil || !expiresAt.After(now) {
+					return true
+				}
+				if markerBucket, markerPath, err := parseS3Location(marker.Location); err == nil && markerBucket == bucketName &&
+					s3tables.PathsOverlap(path.Clean(markerPath), path.Clean(locationPath)) {
 					inUse = true
 				}
 				return !inUse
