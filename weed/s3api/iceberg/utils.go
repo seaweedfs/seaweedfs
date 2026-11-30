@@ -145,10 +145,49 @@ func requestedCredentialDuration(r *http.Request) int64 {
 // writeLoadResult writes a table or view load response. The FileIO config it
 // carries depends on the delegation and the session lifetime the client asked
 // for, so a cache between us and the client must key on those headers and not
-// on the URL alone.
+// on the URL alone. A response that carries vended credentials must not be
+// stored by any cache at all (Cache-Control: no-store, as for the OAuth token
+// response).
 func writeLoadResult(w http.ResponseWriter, status int, v interface{}) {
 	w.Header().Set("Vary", accessDelegationHeader+", "+credentialDurationHeader)
+	if carriesCredentials(v) {
+		w.Header().Set("Cache-Control", "no-store")
+	}
 	writeJSON(w, status, v)
+}
+
+// carriesCredentials reports whether a load response holds vended
+// credentials, in storage-credentials or in its FileIO config.
+func carriesCredentials(v interface{}) bool {
+	var config iceberg.Properties
+	switch result := v.(type) {
+	case LoadTableResult:
+		if len(result.StorageCredentials) > 0 {
+			return true
+		}
+		config = result.Config
+	case *LoadTableResult:
+		if result == nil {
+			return false
+		}
+		if len(result.StorageCredentials) > 0 {
+			return true
+		}
+		config = result.Config
+	case ViewResponse:
+		config = result.Config
+	case *ViewResponse:
+		if result == nil {
+			return false
+		}
+		config = result.Config
+	}
+	for _, key := range []string{"s3.access-key-id", "s3.secret-access-key", "s3.session-token"} {
+		if config[key] != "" {
+			return true
+		}
+	}
+	return false
 }
 
 // writeJSON writes a JSON response.
