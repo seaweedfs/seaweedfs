@@ -46,6 +46,7 @@ import (
 type flags struct {
 	logLevel       string
 	cpuProfileDir  string
+	heapProfileDir string
 	memoryLimitMiB int64
 	masterAddr     string
 	serverID       string
@@ -203,6 +204,7 @@ func parseFlags(args []string) (flags, error) {
 	fs.BoolVar(&f.enableT1Readiness, "t1-readiness", false, "enable readiness bridge (HealthyPathExecutor) so adapter projection reaches Healthy")
 	fs.StringVar(&f.statusAddr, "status-addr", "", "address for the status HTTP endpoint (e.g. 127.0.0.1:0); empty disables")
 	fs.StringVar(&f.cpuProfileDir, "cpu-profile-dir", os.Getenv(cpuProfileEnv), "diagnostics: an existing directory; SIGUSR1 then toggles a CPU profile written there (default $"+cpuProfileEnv+"; empty disables)")
+	registerHeapProfileFlag(fs, &f)
 	fs.BoolVar(&f.statusRecovery, "status-recovery", false, "expose /status/recovery?volume=<id> with engine.ReplicaProjection (Mode/R/S/H/RecoveryDecision); off by default; loopback-only; intended for hardware test orchestration")
 	fs.BoolVar(&f.allowExternalStatusBind, "allow-external-status-bind", false, "allow the unauthenticated status endpoint to bind and serve non-loopback addresses; intended only for explicit Kubernetes node-loss gates")
 	fs.BoolVar(&f.runtimeRebuildEndpoint, "runtime-rebuild-endpoint", false, "expose POST /runtime/rebuild on the status HTTP listener; off by default; starts primary-side rebuild/catch-up traffic only after request lineage validation")
@@ -650,6 +652,12 @@ func runVolume(f flags, exits *processExit) int {
 		return 1
 	}
 	defer stopProfile()
+	stopHeap, err := startHeapProfileSignal(f.heapProfileDir)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "blockvolume:", err)
+		return 1
+	}
+	defer stopHeap()
 	readyCh := make(chan adapter.AssignmentInfo, 16)
 
 	dialTLS, err := masterDialTLS(f)
