@@ -103,6 +103,11 @@ type descriptorV3 struct {
 	WMode          WMode
 	MigrationPhase MigrationPhase
 
+	// ChunkStateFormat marks the one-way chunk-state upgrade. Zero is the
+	// legacy layout; format 1 carries the epoch of local work.
+	ChunkStateFormat uint16
+	LocalWorkEpoch   uint64
+
 	// The layout identity of this local root: the claim id its marker
 	// carries (written before any claim) and whether the root is fresh
 	// (until its restore base is durable). Bytes 88-122 of the slot.
@@ -123,7 +128,7 @@ var crc32cTable = crc32.MakeTable(crc32.Castagnoli)
 
 // reservedRangesV3 are the [start, end) byte ranges that must be zero.
 var reservedRangesV3 = [][2]int{
-	{9, 12}, {122, 128}, {164, 168}, {240, 256}, {273, 280}, {306, slotCRCOffsetV3},
+	{9, 12}, {122, 128}, {164, 168}, {240, 256}, {273, 280}, {308, 312}, {320, slotCRCOffsetV3},
 }
 
 // encode serializes d into one sealed slot. It does not validate; callers
@@ -170,6 +175,8 @@ func (d *descriptorV3) encode() []byte {
 	copy(b[288:304], d.BaseInstallID[:])
 	b[304] = uint8(d.WMode)
 	b[305] = uint8(d.MigrationPhase)
+	le.PutUint16(b[306:], d.ChunkStateFormat)
+	le.PutUint64(b[312:], d.LocalWorkEpoch)
 	le.PutUint32(b[slotCRCOffsetV3:], crc32.Checksum(b[:slotCRCOffsetV3], crc32cTable))
 	return b
 }
@@ -240,6 +247,8 @@ func decodeSlotV3(b []byte, accept slotImplAcceptor) (descriptorV3, error) {
 	copy(d.BaseInstallID[:], b[288:304])
 	d.WMode = WMode(b[304])
 	d.MigrationPhase = MigrationPhase(b[305])
+	d.ChunkStateFormat = le.Uint16(b[306:])
+	d.LocalWorkEpoch = le.Uint64(b[312:])
 	if err := d.validate(accept); err != nil {
 		return descriptorV3{}, err
 	}
@@ -284,6 +293,11 @@ func invalidV3(format string, args ...any) error {
 
 // validate applies the field rules of DESIGN 2.1/2.2 that need no sidecar.
 func (d *descriptorV3) validate(accept slotImplAcceptor) error {
+	if (d.ChunkStateFormat == 0 && d.LocalWorkEpoch != 0) ||
+		(d.ChunkStateFormat == 1 && (d.LocalWorkEpoch == 0 || d.LocalWorkEpoch > counterMaxV3)) ||
+		d.ChunkStateFormat > 1 {
+		return invalidV3("chunk-state format %d epoch %d", d.ChunkStateFormat, d.LocalWorkEpoch)
+	}
 	if accept == nil {
 		accept = ossSlotImplAcceptor
 	}

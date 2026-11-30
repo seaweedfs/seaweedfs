@@ -418,6 +418,10 @@ func openWALStoreV3File(path string, f *os.File, requireMap bool, opts WALStoreO
 		v := &walStoreV3State{}
 		v.layoutFresh.Store(d.LayoutSet && d.LayoutFresh)
 		v.pub = newDescriptorPublisherV3(d, id, other, descriptorIOV3{
+			readSlot: func(off int64, buf []byte) error {
+				_, err := f.ReadAt(buf, off)
+				return err
+			},
 			writeSlot: func(off int64, buf []byte) error {
 				if h := s.v3.testBeforeSlotWrite; h != nil {
 					if err := h(); err != nil {
