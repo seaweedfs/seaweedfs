@@ -237,14 +237,19 @@ const peerLogListTimeout = 30 * time.Second
 // listPeerLogDir lists a metadata log directory on every followed peer not
 // known to share this filer's store, from the bound the caller chose for its
 // own store. A failed listing fails the read: the files it hides would be
-// skipped for good. Peers already retired as unreachable are left out, as
+// skipped for good. Peers marked removed, or refusing connections for
+// peerUnreachableRemovalAfter even after their mark expired, are left out, as
 // their unflushed events are once the settled horizon passes.
 func (ma *MetaAggregator) listPeerLogDir(ctx context.Context, dir util.FullPath, startFileName string, inclusive bool) (entries []*Entry, err error) {
+	nowNs := time.Now().UnixNano()
 	ma.peerChansLock.Lock()
 	ma.peerWatermarksLock.Lock()
 	var peers []pb.ServerAddress
 	for peer := range ma.peerChans {
-		if _, removed := ma.peerRemovedAtNs[peer]; peer != ma.self && !ma.peerSharesStore[peer] && !removed {
+		_, removed := ma.peerRemovedAtNs[peer]
+		since, failing := ma.peerUnreachableSinceNs[peer]
+		retired := removed || failing && nowNs-since >= int64(peerUnreachableRemovalAfter)
+		if peer != ma.self && !ma.peerSharesStore[peer] && !retired {
 			peers = append(peers, peer)
 		}
 	}

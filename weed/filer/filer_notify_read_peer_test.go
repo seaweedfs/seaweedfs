@@ -142,7 +142,7 @@ func equalStrings(a, b []string) bool {
 
 // TestAggregatedLogListingFailsOnPeerError: a peer listing that fails fails
 // the read instead of hiding that peer's files, unless the peer was already
-// retired as unreachable.
+// retired as unreachable, also once its removal mark expired.
 func TestAggregatedLogListingFailsOnPeerError(t *testing.T) {
 	f := newPeerLogTestFiler(t, true)
 	ma := f.MetaAggregator
@@ -154,12 +154,29 @@ func TestAggregatedLogListingFailsOnPeerError(t *testing.T) {
 		t.Fatalf("CollectLogFileRefs succeeded with a peer it could not list")
 	}
 
-	ma.peerRemovedAtNs[pb.ServerAddress("own:8888")] = time.Now().UnixNano()
-	refs, _, err := f.CollectLogFileRefs(WithPeerLogFiles(context.Background()), start, 0)
-	if err != nil {
-		t.Fatalf("CollectLogFileRefs with the peer retired: %v", err)
+	own := pb.ServerAddress("own:8888")
+	ma.peerUnreachableSinceNs[own] = time.Now().UnixNano()
+	if _, _, err := f.CollectLogFileRefs(WithPeerLogFiles(context.Background()), start, 0); err == nil {
+		t.Fatalf("CollectLogFileRefs succeeded with a peer unreachable only briefly")
 	}
-	if got := refNames(refs); !equalStrings(got, []string{"12-30.0000abcd"}) {
-		t.Fatalf("refs = %v, want only the own file", got)
+
+	for _, retire := range []struct {
+		name string
+		mark func()
+	}{
+		{"marked removed", func() { ma.peerRemovedAtNs[own] = time.Now().UnixNano() }},
+		{"mark expired, still unreachable", func() {
+			delete(ma.peerRemovedAtNs, own)
+			ma.peerUnreachableSinceNs[own] = time.Now().Add(-peerUnreachableRemovalAfter - time.Hour).UnixNano()
+		}},
+	} {
+		retire.mark()
+		refs, _, err := f.CollectLogFileRefs(WithPeerLogFiles(context.Background()), start, 0)
+		if err != nil {
+			t.Fatalf("%s: CollectLogFileRefs: %v", retire.name, err)
+		}
+		if got := refNames(refs); !equalStrings(got, []string{"12-30.0000abcd"}) {
+			t.Fatalf("%s: refs = %v, want only the own file", retire.name, got)
+		}
 	}
 }
