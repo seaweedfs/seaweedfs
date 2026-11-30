@@ -546,3 +546,28 @@ func TestCompactionPlanningConfigHashCoversApplyDeletes(t *testing.T) {
 		t.Fatal("apply_deletes on and off share a cached compaction plan")
 	}
 }
+
+// Execution skips a table with deletes while apply_deletes is off, so
+// detection must not propose it either.
+func TestDetectSkipsDeletesWhenApplyDeletesOff(t *testing.T) {
+	config := Config{
+		SnapshotRetentionMs: hoursToMs(24 * 365),
+		MaxSnapshotsToKeep:  10,
+		TargetFileSizeBytes: 4096,
+		MinInputFiles:       2,
+		Operations:          "compact",
+	}
+	fs, client := startFakeFiler(t)
+	setup := tableSetup{BucketName: "test-bucket", Namespace: "ns", TableName: "tbl"}
+	writeV3Table(t, fs, setup,
+		[]iceberg.ManifestEntry{dvDataEntry(t, "a.parquet", 3), dvDataEntry(t, "b.parquet", 3)},
+		[]iceberg.ManifestEntry{putDeletionVector(t, fs, setup, "dv.puffin", "data/a.parquet", 0)},
+		0, 6)
+	tables, err := NewHandler(nil).scanTablesForMaintenance(context.Background(), client, config, "", "", "", 0)
+	if err != nil {
+		t.Fatalf("scanTablesForMaintenance: %v", err)
+	}
+	if len(tables) != 0 {
+		t.Fatalf("candidates = %d, want 0: execution skips this table", len(tables))
+	}
+}

@@ -466,6 +466,10 @@ func hasEligibleCompaction(
 	specIDs := make(map[int32]struct{})
 	for _, mf := range manifests {
 		if mf.ManifestContent() != iceberg.ManifestContentData {
+			if !config.ApplyDeletes {
+				// execution skips a table with deletes while apply_deletes is off
+				return false, nil
+			}
 			continue
 		}
 		dataManifests = append(dataManifests, mf)
@@ -495,9 +499,8 @@ func hasEligibleCompaction(
 		allEntries = append(allEntries, entries...)
 	}
 
-	// Deletion vectors exist only from format version 3; with apply_deletes off
-	// execution skips any table with deletes, so planning ignores them too.
-	if hasRowLineage(meta.Version()) && config.ApplyDeletes {
+	// Deletion vectors exist only from format version 3.
+	if hasRowLineage(meta.Version()) {
 		var deleteEntries []iceberg.ManifestEntry
 		for _, mf := range manifests {
 			if mf.ManifestContent() != iceberg.ManifestContentDeletes {
