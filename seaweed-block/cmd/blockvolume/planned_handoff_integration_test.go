@@ -520,7 +520,7 @@ func handoffAddress(t *testing.T) string {
 	for i := 0; i < 500; i++ {
 		lo, hi := testPortSpan(10000, 20000)
 		p := lo + rand.Intn(hi-lo)
-		if handoffPorts.used[p] {
+		if handoffPorts.used[p] || !claimHostPort(p) {
 			continue
 		}
 		addr := fmt.Sprintf("%s:%d", testListenHost(), p)
@@ -646,6 +646,19 @@ func (d *daemon) line(s string) string {
 
 func (d *daemon) has(s string) bool { return d.line(s) != "" }
 
+// tail is the last n lines of the child's log, for a failure report.
+func (d *daemon) tail(n int) string {
+	b, err := os.ReadFile(d.log)
+	if err != nil {
+		return "(log unreadable: " + err.Error() + ")"
+	}
+	lines := strings.Split(strings.TrimRight(string(b), "\n"), "\n")
+	if len(lines) > n {
+		lines = lines[len(lines)-n:]
+	}
+	return strings.Join(lines, "\n")
+}
+
 // waitLog waits for a log line containing s and returns it. A child that
 // exits first fails the test at once.
 func (d *daemon) waitLog(t *testing.T, timeout time.Duration, s string) string {
@@ -660,11 +673,11 @@ func (d *daemon) waitLog(t *testing.T, timeout time.Duration, s string) string {
 			if l := d.line(s); l != "" {
 				return l
 			}
-			t.Fatalf("%s exited (%v) before logging %q", d.name, d.err, s)
+			t.Fatalf("%s exited (%v) before logging %q; its log ends:\n%s", d.name, d.err, s, d.tail(40))
 		default:
 		}
 		if time.Now().After(end) {
-			t.Fatalf("%s did not log %q within %s", d.name, s, timeout)
+			t.Fatalf("%s did not log %q within %s; its log ends:\n%s", d.name, s, timeout, d.tail(40))
 		}
 		time.Sleep(100 * time.Millisecond)
 	}

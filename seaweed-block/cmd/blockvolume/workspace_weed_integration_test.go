@@ -66,6 +66,9 @@ func w4FreePortPair(t *testing.T, used map[int]bool) int {
 		if (p >= lo && p <= hi) || (p+10000 >= lo && p+10000 <= hi) {
 			continue
 		}
+		if !claimHostPort(p) || !claimHostPort(p+10000) {
+			continue
+		}
 		ok := true
 		for _, q := range []int{p, p + 10000} {
 			l, err := net.Listen("tcp", fmt.Sprintf("%s:%d", testListenHost(), q))
