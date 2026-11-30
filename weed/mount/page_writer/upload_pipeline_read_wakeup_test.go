@@ -1,6 +1,8 @@
 package page_writer
 
 import (
+	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -9,10 +11,26 @@ import (
 
 const wakeupTestChunkSize = 2 * 1024 * 1024
 
+// parkedUploads counts the uploads waiting on readerCountCond. The wait keeps
+// no state to look at, so the goroutines' stack frames are the witness.
+func parkedUploads() int {
+	buf := make([]byte, 1<<20)
+	buf = buf[:runtime.Stack(buf, true)]
+	parked := 0
+	for _, stack := range strings.Split(string(buf), "\n\n") {
+		if strings.Contains(stack, "(*UploadPipeline).moveToSealed") && strings.Contains(stack, "sync.(*Cond).Wait") {
+			parked++
+		}
+	}
+	return parked
+}
+
 // parkUploads seals a gated chunk at each index while a read holds them, lets
-// every upload finish, and gives the uploaders time to park on the read.
+// every upload finish, and returns once each of them waits on the read.
+// Uploads that an earlier test left waiting are counted out.
 func parkUploads(t *testing.T, up *UploadPipeline, indexes ...LogicChunkIndex) []*gatedChunk {
 	t.Helper()
+	before := parkedUploads()
 	chunks := make([]*gatedChunk, len(indexes))
 	up.chunksLock.Lock()
 	for i, index := range indexes {
@@ -24,9 +42,13 @@ func parkUploads(t *testing.T, up *UploadPipeline, indexes ...LogicChunkIndex) [
 		close(c.gate)
 		<-c.saved
 	}
-	// An uploader that has not parked by the time the read ends finds it gone
-	// and goes on: that can only let a broken build pass, never fail a good one.
-	time.Sleep(100 * time.Millisecond)
+	deadline := time.Now().Add(5 * time.Second)
+	for parkedUploads() < before+len(indexes) {
+		if time.Now().After(deadline) {
+			t.Fatalf("the %d uploads never waited on the read", len(indexes))
+		}
+		runtime.Gosched()
+	}
 	return chunks
 }
 
