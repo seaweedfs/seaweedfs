@@ -63,7 +63,12 @@ no move are needed.
 
    The cut needs the volume's `--chunk-control-endpoint`; without it, skip this step. If the cut answers a retryable
    error or an unknown outcome, go on: the restart keeps every acknowledged write in the local WAL either way.
-2. **Replace the binary**, once per host: stage it next to the old one, check it, then rename it over the old one.
+2. **Update the unit, then replace the binary**, once per host. Before installing or switching to the new binary,
+   update each installed blockvolume unit from the matching v1.0.1 shipped unit (preserving local settings), then
+   run `sudo systemctl daemon-reload`. The added `79` in `RestartPreventExitStatus` also works with the old binary
+   (which never exits 79). Do this first so even an unplanned restart during the switch cannot run a new holder
+   under an old restart policy. Leaving an old unit installed restarts a new holder after a recorded revocation,
+   and the no-restart fix is not in effect. Then stage the binary next to the old one, check it, and rename it:
    A rename in the same directory is atomic, so a unit that starts at any moment finds either the old or the new
    binary, never a partial file:
 

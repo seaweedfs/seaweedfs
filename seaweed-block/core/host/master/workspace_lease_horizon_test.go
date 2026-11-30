@@ -105,7 +105,7 @@ func TestWorkspaceLeaseGuardFencesByHorizonUnderStalledStore(t *testing.T) {
 // Control 6a and the reply clamp: through the services layer, QueryWorkspace
 // and RevokeWorkspace report the granted expiry, not the durable horizon; a
 // renewal during a held reservation write of the SAME volume (revoked and
-// ACKed, so deletion is admitted) returns the revoking lease without waiting,
+// ACKed, so deletion is admitted) returns typed FINAL without waiting,
 // and once the reservation is published renewals are refused.
 func TestWorkspaceRenewalRPCDuringHeldSameVolumeReservation(t *testing.T) {
 	h, c, ctx := reviewBindingHost(t)
@@ -128,6 +128,12 @@ func TestWorkspaceRenewalRPCDuringHeldSameVolumeReservation(t *testing.T) {
 	rv, err := svc.RevokeWorkspace(ctx, id)
 	if err != nil || !rv.Revoking || rv.ExpiresAtNs != first.ExpiresAtNs {
 		t.Fatalf("RevokeWorkspace must report the grant %d, got %+v %v", first.ExpiresAtNs, rv, err)
+	}
+	// Before the ACK is recorded, the holder must still receive the
+	// revoking grant so it can drain and acknowledge the stop.
+	beforeAck, err := svc.RenewWorkspaceLease(loopbackPeer(ctx), id)
+	if err != nil || beforeAck == nil || !beforeAck.Revoking || beforeAck.ExpiresAtNs != first.ExpiresAtNs {
+		t.Fatalf("renewal before the ACK: %+v %v; want the revoking lease with granted expiry", beforeAck, err)
 	}
 	if _, err := svc.AckWorkspaceRevoked(loopbackPeer(ctx), &control.WorkspaceRevocationAck{Identity: id, HeadGen: 9}); err != nil {
 		t.Fatal(err)
@@ -212,8 +218,9 @@ func TestWorkspaceRenewalRPCDuringHeldSameVolumeReservation(t *testing.T) {
 	case f := <-renewed:
 		err := <-renewErr
 		renewErr <- err
-		if err != nil || !f.Revoking || f.ExpiresAtNs != first.ExpiresAtNs {
-			t.Fatalf("renewal during the held same-volume reservation: %+v %v; want the revoking lease with the granted expiry", f, err)
+		_, kind := refusalOf(t, "renewal during held same-volume reservation", err)
+		if f != nil || kind == nil || kind.GetKind() != control.WorkspaceLeaseRefusal_FINAL {
+			t.Fatalf("renewal after recorded ACK during the held reservation: %+v %v; want typed FINAL", f, err)
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("renewal waited on the held reservation write")

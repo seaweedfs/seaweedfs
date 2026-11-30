@@ -168,6 +168,9 @@ func (s *services) RenewWorkspaceLease(ctx context.Context, q *control.Workspace
 		return nil, status.Error(codes.FailedPrecondition, text)
 	}
 	l, err := s.host.Publisher().RenewWorkspaceLease(ctx, q.GetVolumeId(), q.GetReplicaId(), q.GetEpoch())
+	if errors.Is(err, authority.ErrWorkspaceRevoked) {
+		return nil, leaseRefusal(fmt.Sprintf("volume %s was moved or revoked; inspect sw-block ops workspace show --master MASTER --volume %s, complete the intended move, and leave this old unit stopped", q.GetVolumeId(), q.GetVolumeId()), control.WorkspaceLeaseRefusal_FINAL, 0)
+	}
 	var barrier *authority.LeaseBarrierError
 	if errors.As(err, &barrier) {
 		return nil, leaseRefusal(err.Error(), control.WorkspaceLeaseRefusal_BARRIER, barrier.RetryAfter)

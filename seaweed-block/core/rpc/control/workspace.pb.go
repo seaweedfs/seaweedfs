@@ -29,6 +29,7 @@ const (
 	WorkspaceLeaseRefusal_MOVED    WorkspaceLeaseRefusal_Kind = 2
 	WorkspaceLeaseRefusal_DELETED  WorkspaceLeaseRefusal_Kind = 3
 	WorkspaceLeaseRefusal_IDENTITY WorkspaceLeaseRefusal_Kind = 4
+	WorkspaceLeaseRefusal_FINAL    WorkspaceLeaseRefusal_Kind = 5
 )
 
 // Enum value maps for WorkspaceLeaseRefusal_Kind.
@@ -39,6 +40,7 @@ var (
 		2: "MOVED",
 		3: "DELETED",
 		4: "IDENTITY",
+		5: "FINAL",
 	}
 	WorkspaceLeaseRefusal_Kind_value = map[string]int32{
 		"OTHER":    0,
@@ -46,6 +48,7 @@ var (
 		"MOVED":    2,
 		"DELETED":  3,
 		"IDENTITY": 4,
+		"FINAL":    5,
 	}
 )
 
@@ -315,6 +318,8 @@ func (x *WorkspaceLeaseFact) GetRevoking() bool {
 // IDENTITY (also on a SubscribeAssignments refusal): the caller's server id is
 // not registered, or it calls from another host than the registered one;
 // identity names which ("unregistered" or "wrong_host").
+// FINAL: this holder's revocation ACK is recorded; restarting it cannot
+// restore its lease. The holder stops without automatic restart.
 type WorkspaceLeaseRefusal struct {
 	state         protoimpl.MessageState     `protogen:"open.v1"`
 	Kind          WorkspaceLeaseRefusal_Kind `protobuf:"varint,1,opt,name=kind,proto3,enum=seaweedfs.block.control.WorkspaceLeaseRefusal_Kind" json:"kind,omitempty"`
@@ -1279,17 +1284,18 @@ const file_workspace_proto_rawDesc = "" +
 	"\rexpires_at_ns\x18\x04 \x01(\x03R\vexpiresAtNs\x12 \n" +
 	"\fvalid_for_ns\x18\x05 \x01(\x03R\n" +
 	"validForNs\x12\x1a\n" +
-	"\brevoking\x18\x06 \x01(\bR\brevoking\"\xe8\x01\n" +
+	"\brevoking\x18\x06 \x01(\bR\brevoking\"\xf3\x01\n" +
 	"\x15WorkspaceLeaseRefusal\x12G\n" +
 	"\x04kind\x18\x01 \x01(\x0e23.seaweedfs.block.control.WorkspaceLeaseRefusal.KindR\x04kind\x12$\n" +
 	"\x0eretry_after_ns\x18\x02 \x01(\x03R\fretryAfterNs\x12\x1a\n" +
-	"\bidentity\x18\x03 \x01(\tR\bidentity\"D\n" +
+	"\bidentity\x18\x03 \x01(\tR\bidentity\"O\n" +
 	"\x04Kind\x12\t\n" +
 	"\x05OTHER\x10\x00\x12\v\n" +
 	"\aBARRIER\x10\x01\x12\t\n" +
 	"\x05MOVED\x10\x02\x12\v\n" +
 	"\aDELETED\x10\x03\x12\f\n" +
-	"\bIDENTITY\x10\x04\"{\n" +
+	"\bIDENTITY\x10\x04\x12\t\n" +
+	"\x05FINAL\x10\x05\"{\n" +
 	"\x16WorkspaceRevocationAck\x12F\n" +
 	"\bidentity\x18\x01 \x01(\v2*.seaweedfs.block.control.WorkspaceIdentityR\bidentity\x12\x19\n" +
 	"\bhead_gen\x18\x02 \x01(\x04R\aheadGen\"\xf6\x02\n" +

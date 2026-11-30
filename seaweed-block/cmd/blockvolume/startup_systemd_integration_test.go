@@ -643,7 +643,7 @@ func gap1ShippedPolicy(t *testing.T) map[string]string {
 				fields[key] = value
 			}
 		}
-		if fields["Restart"] != "on-failure" || fields["RestartPreventExitStatus"] != "78" || fields["RestartSec"] != "5s" {
+		if fields["Restart"] != "on-failure" || fields["RestartPreventExitStatus"] != "78 79" || fields["RestartSec"] != "5s" {
 			t.Fatalf("shipped policy changed: %s %+v", name, fields)
 		}
 		if first != nil {

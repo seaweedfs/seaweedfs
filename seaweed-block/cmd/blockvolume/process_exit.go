@@ -16,6 +16,7 @@ import (
 const (
 	exitWorkspaceRetry      = 75
 	exitWorkspaceSuperseded = 78
+	exitWorkspaceRevoked    = 79
 	// Post-drain ACK wait; M2 Revoking -> Revoked, Part D. It covers the
 	// guard's stop reply (the resource owner has drained by then) and its
 	// ACK attempts, which the guard repeats until the lease deadline when an
@@ -262,12 +263,16 @@ func chooseChunkStartupExit(e *processExit, f flags, h *volume.Host, p chunkStar
 		out = workspaceExit{code: exitWorkspaceSuperseded, reason: "layout_identity_mismatch", detail: "VOLUME/HEAD disagrees with --layout-id; retry with the layout id from the master's volume record"}
 	}
 	if h != nil {
-		// A typed MOVED or DELETED master refusal is permanent: 78 at once,
+		// Typed MOVED/DELETED refusals exit 78 and a recorded revocation
+		// (FINAL) exits 79 at once; both are permanent,
 		// never a restart loop to the unit's start limit. It is the reason
 		// that ended the wait, so it names the exit even when a newer
 		// foreign line was also observed (superseded).
 		if _, final := h.MasterWaitState(); final != "" {
 			out = workspaceExit{code: exitWorkspaceSuperseded, reason: final, detail: h.MasterWaitDetail()}
+			if final == "revoked" {
+				out.code = exitWorkspaceRevoked
+			}
 		}
 	}
 	if c, ok := p.(interface{ ChunkStartupCure(string, uint64) string }); ok {

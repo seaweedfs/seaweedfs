@@ -84,8 +84,9 @@ The binaries take command-line flags. The `SWB_*` variables are read only by
 the example units, which turn them into flags. blockvolume itself reads only
 `SW_BLOCK_ISCSI_CHAP_USERNAME` and `SW_BLOCK_ISCSI_CHAP_SECRET`.
 
-Both blockvolume units restart failed processes after 5 seconds, except exit 78
-(a no-restart outcome; the final log line names the reason). Exit 75 retries
+All shipped blockvolume units restart failed processes after 5 seconds, except
+exit 78 (superseded/deleted) and exit 79 (a revocation ACK is already recorded);
+these are no-restart outcomes, and the final log line names the reason. Exit 75 retries
 through the ordinary lease and HEAD-claim gates.
 `StartLimitIntervalSec=600` and `StartLimitBurst=10` in `[Unit]` allow at most
 10 starts in a 10-minute window; another start in that window is refused and
