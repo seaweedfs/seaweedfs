@@ -23,14 +23,12 @@ func syncCursorName(targetFilerSignature int32, signaturePrefix string) string {
 
 // saveSyncCursor keeps the sync position on the source filer as a replay
 // cursor, so a metadata log purge there keeps the logs the sync has yet to read.
-func saveSyncCursor(sourceGrpcDialOption grpc.DialOption, sourceFiler pb.ServerAddress, sourceTokenSource security.FilerTokenSource, name string, tsNs int64) {
-	if tsNs <= 0 {
+func saveSyncCursor(sourceGrpcDialOption grpc.DialOption, sourceFiler pb.ServerAddress, sourceTokenSource security.FilerTokenSource, name string, cursor filer.SyncCursor) {
+	if cursor.TsNs <= 0 {
 		return
 	}
-	content, err := json.Marshal(struct {
-		TsNs    int64 `json:"ts_ns"`
-		SavedNs int64 `json:"saved_ns"`
-	}{tsNs, time.Now().UnixNano()})
+	cursor.SavedNs = time.Now().UnixNano()
+	content, err := json.Marshal(cursor)
 	if err != nil {
 		return
 	}

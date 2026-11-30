@@ -25,6 +25,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"github.com/seaweedfs/seaweedfs/weed/util/grace"
 	util_http_client "github.com/seaweedfs/seaweedfs/weed/util/http/client"
+	"github.com/seaweedfs/seaweedfs/weed/util/version"
 	"github.com/seaweedfs/seaweedfs/weed/util/wildcard"
 	"google.golang.org/grpc"
 )
@@ -143,7 +144,8 @@ var cmdFilerSynchronize = &Command{
 	If restarted, the synchronization will resume from the previous checkpoints, persisted every minute.
 	A fresh sync will start from the earliest metadata logs.
 	The position is also saved hourly on the source filer under /etc/seaweedfs/filer_sync, so fs.log.purge
-	there keeps the logs the sync still needs, until the sync has been stopped for 7 days.
+	there keeps the logs the sync still needs, until the sync has been stopped for 7 days. That copy also
+	describes the sync (paths, target, host, progress) for display; the checkpoint on the target stays authoritative.
 
 `,
 }
@@ -427,6 +429,18 @@ func doSubscribeFilerMetaChanges(clientId int32, clientEpoch int32, sourceGrpcDi
 	cursorName := syncCursorName(targetFilerSignature, signaturePrefix)
 	var storedOffsetTsNs, firstSeenTsNs atomic.Int64
 	storedOffsetTsNs.Store(sourceFilerOffsetTsNs)
+	host, _ := os.Hostname()
+	cursor := filer.SyncCursor{
+		SourceFiler:     string(sourceFiler),
+		SourcePath:      sourcePath,
+		ExcludePaths:    sourceExcludePaths,
+		TargetFiler:     string(targetFiler),
+		TargetPath:      targetPath,
+		TargetSignature: targetFilerSignature,
+		Host:            host,
+		Version:         strings.TrimSpace(version.Version()),
+		SyncStartedNs:   time.Now().UnixNano(),
+	}
 	stopCursorSaves := make(chan struct{})
 	defer close(stopCursorSaves)
 	go func() {
@@ -435,6 +449,7 @@ func doSubscribeFilerMetaChanges(clientId int32, clientEpoch int32, sourceGrpcDi
 		var lastCursorSaveTime time.Time
 		for {
 			tsNs := storedOffsetTsNs.Load()
+			cursor.Checkpointed = tsNs > 0
 			if tsNs <= 0 {
 				// a fresh sync has no checkpoint until its oldest event finishes,
 				// and a restart replays everything it has received
@@ -442,7 +457,10 @@ func doSubscribeFilerMetaChanges(clientId int32, clientEpoch int32, sourceGrpcDi
 			}
 			if tsNs > 0 && (lastCursorSaveTime.IsZero() || time.Since(lastCursorSaveTime) >= syncCursorSaveInterval) {
 				lastCursorSaveTime = time.Now()
-				saveSyncCursor(sourceGrpcDialOption, sourceFiler, sourceTokenSource, cursorName, tsNs)
+				cursor.TsNs = tsNs
+				cursor.ProcessedTsNs = processor.processedTsWatermark.Load()
+				cursor.OldestFailedTsNs = processor.OldestFailedTsNs()
+				saveSyncCursor(sourceGrpcDialOption, sourceFiler, sourceTokenSource, cursorName, cursor)
 			}
 			select {
 			case <-stopCursorSaves:
