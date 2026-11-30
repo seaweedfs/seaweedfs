@@ -126,6 +126,19 @@ jobs:
           # (2026-11-22), past the old 10m, so any PR touching it failed.
           go test -p=1 -short -count=1 -timeout 20m $pkgs
 
+      - name: Format v3 tagged tests
+        if: matrix.suite == 'unit'
+        # The swblock_format_v3_test tests of the four packages that carry them.
+        # Five durable tests are skipped by name: each installs a BASE on a chunk
+        # store, which no production path does (its invariant row is DORMANT);
+        # they are rewritten at the start of the next release, then this skip
+        # goes.
+        run: |
+          set -euo pipefail
+          skip='^(TestDurableProviderV3_AttachesCompletedChunkBASE|TestDurableProviderV3_CompletedBASEDoesNotRestoreOlderHEAD|TestDurableProviderV3_DefersBASERetirementUntilLocalPresence|TestDurableProviderV3_FreshMarkerCrashKeepsCompletedBASE|TestDurableProviderV3_FreshMarkerCaptureCrashKeepsCompletedBASE)$'
+          go test -p=1 -count=1 -timeout 20m -tags swblock_format_v3_test -skip "$skip" \
+            ./core/frontend/durable/ ./core/recovery/ ./core/replication/ ./core/transport/
+
       - name: Self-test of the required-tests gate
         if: matrix.suite == 'process' && steps.scope.outputs.docs_only != '1'
         # The gate must fail on a skip, a failure, a test that never ran, one
