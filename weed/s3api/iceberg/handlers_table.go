@@ -583,8 +583,9 @@ func (s *Server) buildLoadTableResult(r *http.Request, getResp s3tables.GetTable
 		return LoadTableResult{}, fmt.Errorf("build metadata for %s: %w", tableName, err)
 	}
 
+	catalogOnly := s3tables.IsCatalogOnlyFormat(getResp.Format)
 	config, storageCredentials := s.buildFileIOConfig(r, location, func() bool {
-		return s.mayUpdateTable(r, bucketName, namespace, tableName)
+		return !catalogOnly && s.mayUpdateTable(r, bucketName, namespace, tableName)
 	})
 	return LoadTableResult{
 		MetadataLocation:   getResp.MetadataLocation,
