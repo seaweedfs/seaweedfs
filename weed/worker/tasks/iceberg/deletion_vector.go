@@ -201,8 +201,8 @@ func splitDeleteHeavy(entries []iceberg.ManifestEntry, dvs *deletionVectorSet, t
 // buildDeleteHeavyBins groups delete-heavy files by partition spec and value.
 // A file whose every row is deleted goes to a drop-only bin (removed, never
 // read). The others (each under targetSize, splitDeleteHeavy) pack by their
-// live bytes up to targetSize.
-func buildDeleteHeavyBins(entries []iceberg.ManifestEntry, dvs *deletionVectorSet, targetSize int64,
+// live bytes up to targetSize, and by their input bytes up to inputCap (0 = no cap).
+func buildDeleteHeavyBins(entries []iceberg.ManifestEntry, dvs *deletionVectorSet, targetSize, inputCap int64,
 	bucketName, dataPath string) ([]compactionBin, error) {
 	type group struct {
 		drop    compactionBin
@@ -254,7 +254,7 @@ func buildDeleteHeavyBins(entries []iceberg.ManifestEntry, dvs *deletionVectorSe
 		for _, entry := range g.rewrite {
 			df := entry.DataFile()
 			live := g.live[df.FilePath()]
-			if len(cur.Entries) > 0 && curLive+live > targetSize {
+			if len(cur.Entries) > 0 && (curLive+live > targetSize || (inputCap > 0 && cur.TotalSize+df.FileSizeBytes() > inputCap)) {
 				flush()
 			}
 			if len(cur.Entries) == 0 {

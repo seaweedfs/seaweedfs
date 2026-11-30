@@ -233,7 +233,7 @@ func (h *Handler) compactDataFiles(
 	// their own, whatever min_input_files says.
 	targetSize := compactionTargetSizeForPlan(config, rewritePlan)
 	bins := buildCompactionBins(candidateEntries, targetSize, minInputFiles, meta)
-	heavyBins, err := buildDeleteHeavyBins(heavyEntries, dvs, targetSize, bucketName, dataPath)
+	heavyBins, err := buildDeleteHeavyBins(heavyEntries, dvs, targetSize, compactionInputCapForPlan(config, rewritePlan), bucketName, dataPath)
 	if err != nil {
 		return "", nil, err
 	}

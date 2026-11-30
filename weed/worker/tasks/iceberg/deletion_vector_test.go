@@ -584,3 +584,37 @@ func TestSortInputCapKeepsDropOnlyBin(t *testing.T) {
 		t.Fatalf("bins = %+v, want only the drop-only bin", bins)
 	}
 }
+
+// Under the sort input cap, delete-heavy files pack by their input bytes too:
+// two half-deleted 75-byte files fit a 100-byte cap by live bytes, but not
+// together by the bytes the merge reads.
+func TestDeleteHeavyBinsKeepSortInputCap(t *testing.T) {
+	dvs := &deletionVectorSet{cardinality: map[string]int64{}, entries: map[string]iceberg.ManifestEntry{}}
+	var entries []iceberg.ManifestEntry
+	for _, name := range []string{"a.parquet", "b.parquet"} {
+		dfb, err := iceberg.NewDataFileBuilder(*iceberg.UnpartitionedSpec, iceberg.EntryContentData, "data/"+name,
+			iceberg.ParquetFile, map[int]any{}, nil, nil, 4, 75)
+		if err != nil {
+			t.Fatalf("build data file: %v", err)
+		}
+		snapID := int64(1)
+		entries = append(entries, iceberg.NewManifestEntry(iceberg.EntryStatusADDED, &snapID, nil, nil, dfb.Build()))
+		key, err := normalizeIcebergPath("data/"+name, "test-bucket", "ns/tbl")
+		if err != nil {
+			t.Fatal(err)
+		}
+		dvs.cardinality[key] = 2
+	}
+	bins, err := buildDeleteHeavyBins(entries, dvs, 100, 100, "test-bucket", "ns/tbl")
+	if err != nil {
+		t.Fatalf("buildDeleteHeavyBins: %v", err)
+	}
+	for _, bin := range bins {
+		if bin.TotalSize > 100 {
+			t.Fatalf("bin reads %d bytes, past the 100-byte sort input cap", bin.TotalSize)
+		}
+	}
+	if len(bins) != 2 {
+		t.Fatalf("bins = %d, want 2", len(bins))
+	}
+}

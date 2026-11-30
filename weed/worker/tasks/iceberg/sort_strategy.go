@@ -128,14 +128,23 @@ func compactionTargetSizeForPlan(config Config, plan *compactionRewritePlan) int
 	return targetSize
 }
 
-func filterCompactionBinsByPlan(bins []compactionBin, config Config, plan *compactionRewritePlan) []compactionBin {
+// compactionInputCapForPlan is the most input bytes one sorted bin may read; 0 = no cap.
+func compactionInputCapForPlan(config Config, plan *compactionRewritePlan) int64 {
 	if plan == nil || plan.strategy != "sort" || config.SortMaxInputBytes <= 0 {
+		return 0
+	}
+	return config.SortMaxInputBytes
+}
+
+func filterCompactionBinsByPlan(bins []compactionBin, config Config, plan *compactionRewritePlan) []compactionBin {
+	inputCap := compactionInputCapForPlan(config, plan)
+	if inputCap <= 0 {
 		return bins
 	}
 
 	filtered := make([]compactionBin, 0, len(bins))
 	for _, bin := range bins {
-		if bin.DropOnly || bin.TotalSize <= config.SortMaxInputBytes {
+		if bin.DropOnly || bin.TotalSize <= inputCap {
 			filtered = append(filtered, bin)
 		}
 	}
