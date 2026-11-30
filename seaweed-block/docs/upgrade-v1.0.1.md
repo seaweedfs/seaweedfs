@@ -120,10 +120,10 @@ one).
 - Check every volume with the read-only verify:
 
   ```bash
-  sw-block ops chunk verify --master MASTER --volume v1 --chunk-filer FILER --all-snapshots --depth data --timeout 30m
+  sw-block ops chunk verify --master MASTER --volume v1 --chunk-filer FILER --depth data --timeout 30m
   ```
 
-  Exit 0 is clean. A snapshot taken before the upgrade restores as before.
+  It checks every named snapshot in turn. Exit 0 is clean. A snapshot taken before the upgrade restores as before.
 - v1.0.0 left the roots and segments of old cuts in place. v1.0.1's cleaning removes them, starting at the next
   `--chunk-maintenance-interval` (hourly by default); each pass logs `maintenance volume=<v> ... planned=N removed=N`
   on the volume's host. A pass is bounded in time and the next one continues, so this can take several passes. Until

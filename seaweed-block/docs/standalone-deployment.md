@@ -873,9 +873,9 @@ directories using each reference's full owner id.
 Verify is read-only: exit 0 means complete with no findings, 3 means complete
 with findings, 1 means incomplete, and 2 means invalid arguments. `--depth data`
 checks chunk hashes and requires an explicit timeout. `--orphans` only reports;
-it never deletes anything. `--snapshot`, `--all-snapshots`, `--concurrency` and
-`--bytes-per-sec` are unsupported and refuse even when explicitly set to their
-default values; all named snapshots are checked sequentially without pacing.
+it never deletes anything. Verify checks every named snapshot in turn, without
+pacing; it has no flag to choose snapshots or to set a pace, and a command that
+passes one is refused (exit 2), even with its default value.
 
 `MISSING` and `ORPHAN` findings require matching nonzero generations on the
 HEAD read before the walk and the confirmation read after it. Live dependent
