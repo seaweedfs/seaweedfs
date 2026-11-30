@@ -11,6 +11,7 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/mq/topic"
+	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/mq_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/schema_pb"
 	"google.golang.org/grpc/peer"
@@ -61,8 +62,7 @@ func (b *MessageQueueBroker) PublishMessage(stream mq_pb.SeaweedMessaging_Publis
 		return stream.Send(response)
 	}
 
-	currentBrokerAddress := fmt.Sprintf("%s:%d", b.option.Ip, b.option.Port)
-	if leaderBroker != currentBrokerAddress {
+	if !pb.ServerAddress(leaderBroker).Equals(b.option.BrokerAddress()) {
 		response.ErrorCode, response.Error = CreateBrokerError(BrokerErrorNotLeaderOrFollower, fmt.Sprintf("not the leader for this partition, leader is: %s", leaderBroker))
 		glog.V(1).Infof("rejecting publish request: not the leader for partition, leader is: %s", leaderBroker)
 		return stream.Send(response)
