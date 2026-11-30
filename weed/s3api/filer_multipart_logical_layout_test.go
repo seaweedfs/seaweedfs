@@ -2,6 +2,7 @@ package s3api
 
 import (
 	"context"
+	"fmt"
 	"net/http/httptest"
 	"testing"
 
@@ -73,5 +74,28 @@ func TestCompleteMultipartUploadPreservesPartLogicalLayout(t *testing.T) {
 				t.Fatal("read view count changed")
 			}
 		})
+	}
+}
+
+func TestCompleteMultipartUploadRejectsHoleOnlyObject(t *testing.T) {
+	const etag = "5eb63bbbe01eeed093cb22bb8f5acdc3"
+	for _, sizes := range [][]uint64{{4}, {multiPartMinSize, 4}} {
+		f := &memCompleteFiler{entries: map[string]map[string]*filer_pb.Entry{}}
+		s3a := newCompleteTestServer(t, f)
+		uploadDir := s3a.genUploadsFolder("b") + "/u1"
+		f.entries[uploadDir] = map[string]*filer_pb.Entry{}
+		parts := &CompleteMultipartUpload{}
+		for i, size := range sizes {
+			f.put(uploadDir, &filer_pb.Entry{Name: fmt.Sprintf("%04d.part", i+1), Attributes: &filer_pb.FuseAttributes{FileSize: size}, Extended: map[string][]byte{s3_constants.ExtETagKey: []byte(etag)}})
+			parts.Parts = append(parts.Parts, CompletedPart{PartNumber: i + 1, ETag: etag})
+		}
+		input := &s3.CompleteMultipartUploadInput{Bucket: aws.String("b"), Key: aws.String("a.bin"), UploadId: aws.String("u1")}
+		_, code := s3a.completeMultipartUpload(httptest.NewRequest("POST", "/b/a.bin?uploadId=u1", nil), input, parts)
+		if code != s3err.ErrInvalidPart {
+			t.Errorf("%d hole-only parts: got %v, want InvalidPart", len(sizes), code)
+		}
+		if got := f.entries[s3a.bucketDir("b")]["a.bin"]; got != nil {
+			t.Errorf("%d hole-only parts committed an object GET cannot serve: %v", len(sizes), got)
+		}
 	}
 }

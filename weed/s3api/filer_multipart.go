@@ -577,6 +577,13 @@ func (s3a *S3ApiServer) prepareMultipartCompletionState(r *http.Request, input *
 			found = true
 		}
 	}
+	// GET refuses a non-empty object with no chunks, so a layout of holes only
+	// must not commit.
+	if len(finalParts) == 0 && offset > 0 {
+		glog.Warningf("completeMultipartUpload %s %s parts hold %d bytes of holes and no data", *input.Bucket, *input.UploadId, offset)
+		stats.S3HandlerCounter.WithLabelValues(stats.ErrorCompletedPartEmpty).Inc()
+		return nil, nil, s3err.ErrInvalidPart
+	}
 
 	// Compute the object checksum from per-part checksums if the upload was
 	// initiated with a checksum algorithm (stored in the upload dir entry).
