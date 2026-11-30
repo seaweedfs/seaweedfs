@@ -124,6 +124,25 @@ func TestHoldOpenTimePartitionsSkipsBinsWithoutSpatialExtent(t *testing.T) {
 	}
 }
 
+// A drop-only bin (every row deleted) writes no file, so an open partition does not hold it back.
+func TestHoldOpenTimePartitionsKeepsDropOnlyBins(t *testing.T) {
+	specs := map[int]iceberg.PartitionSpec{1: daySpec()}
+	now := time.Date(2026, 10, 6, 1, 30, 0, 0, time.UTC)
+	config := Config{SpatialHoldOpenPartitions: true, SpatialOpenPartitionGrace: 2 * time.Hour}
+	plan := &compactionRewritePlan{strategy: rewriteStrategySpatial, spatial: &spatialPlan{fieldID: 2, column: "geom", geographic: true}}
+	bins := []compactionBin{
+		{PartitionKey: "today", SpecID: 1, Partition: map[int]any{1000: iceberg.Date(20732)}, DropOnly: true},
+		{PartitionKey: "today", SpecID: 1, Partition: map[int]any{1000: iceberg.Date(20732)}},
+	}
+	kept, release := holdOpenTimePartitions(bins, specs, plan, config, now)
+	if len(kept) != 1 || !kept[0].DropOnly {
+		t.Errorf("kept %+v, want only the drop-only bin", kept)
+	}
+	if want := time.Date(2026, 10, 7, 2, 0, 0, 0, time.UTC); !release.Equal(want) {
+		t.Errorf("release %v, want %v for the held rewrite bin", release, want)
+	}
+}
+
 // A planning index that held an open partition back answers from its cache only until the partition is released:
 // past it, detection recomputes, so a table nobody writes to after midnight still has its last day ordered.
 func TestPlanningIndexCompactionRechecksAfterRelease(t *testing.T) {
