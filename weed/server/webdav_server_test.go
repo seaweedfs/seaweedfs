@@ -332,6 +332,25 @@ func TestWebDavFileSystem_MissingParent(t *testing.T) {
 	assert.NoError(t, fs.Mkdir(context.Background(), "/top/", 0755), "a folder at the root needs no parent")
 }
 
+// An empty PUT never calls Write, so the entry keeps the time it was created with.
+func TestWebDavFileSystem_CreateSetsMtime(t *testing.T) {
+	filer := &createRecordingFiler{}
+	filerAddr := startFakeWebDavFiler(t, filer)
+	fs := &WebDavFileSystem{option: &WebDavOption{
+		Filer:          filerAddr,
+		GrpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials()),
+	}}
+
+	f, err := fs.OpenFile(context.Background(), "/empty.txt", os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	assert.NotZero(t, filer.req.Entry.Attributes.Mtime)
+}
+
 // A PUT overwrite checks the parent before deleting the file it replaces:
 // a failed check must leave the old file in place.
 func TestWebDavFileSystem_OverwriteKeepsTargetOnParentFailure(t *testing.T) {
