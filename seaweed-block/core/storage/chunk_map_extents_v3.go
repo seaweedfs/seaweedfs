@@ -36,12 +36,11 @@ type mapRootExtentsV3 struct {
 
 // chunkMapLiveV3 is the live set of one owned map.
 type chunkMapLiveV3 struct {
-	roots              map[mapRootKeyV3]mapRootExtentsV3
-	inflight           map[mapRootKeyV3]bool
-	truncations        atomic.Uint64
-	priorRefused       atomic.Uint64 // prepares refused because their prior root was released
-	halfFenceFallbacks atomic.Uint64 // successful opens selecting an intact unmarked slot
-	fileBytes          atomic.Uint64 // set at open, after each prepare and truncation
+	roots        map[mapRootKeyV3]mapRootExtentsV3
+	inflight     map[mapRootKeyV3]bool
+	truncations  atomic.Uint64
+	priorRefused atomic.Uint64 // prepares refused because their prior root was released
+	fileBytes    atomic.Uint64 // set at open, after each prepare and truncation
 }
 
 // ChunkMapStats reports the owned map file's size, the bytes its live roots
@@ -49,7 +48,6 @@ type chunkMapLiveV3 struct {
 // prepares were refused because their prior root had been released.
 type ChunkMapStats struct {
 	FileBytes, LiveBytes, Truncations, PriorReleased uint64
-	HalfFenceFallbacks                               uint64 // since this process opened the store; not a replay/ready count
 }
 
 // registerRootV3 records a slot-named root read at open. Caller holds no lock
@@ -61,11 +59,9 @@ func (m *chunkLSNMapV3) registerRootV3(gen, rootOff, rootLen uint64, refs []mapP
 }
 
 func rootExtentsV3(rootOff, rootLen uint64, refs []mapPageRefV3) mapRootExtentsV3 {
-	x := mapRootExtentsV3{rootOff: rootOff, rootLen: rootLen, pages: make([]uint64, 0, len(refs))}
-	for _, r := range refs {
-		if !isCoverageZeroRef(r) {
-			x.pages = append(x.pages, r.Offset)
-		}
+	x := mapRootExtentsV3{rootOff: rootOff, rootLen: rootLen, pages: make([]uint64, len(refs))}
+	for i, r := range refs {
+		x.pages[i] = r.Offset
 	}
 	return x
 }
@@ -224,7 +220,7 @@ func (a *extentAllocatorV3) alloc(n uint64) uint64 {
 // bytes are computed on demand from a snapshot.
 func (m *chunkLSNMapV3) Stats() ChunkMapStats {
 	_, live := usedPagesV3(m.liveSnapshotV3())
-	return ChunkMapStats{FileBytes: m.live.fileBytes.Load(), LiveBytes: live, Truncations: m.live.truncations.Load(), PriorReleased: m.live.priorRefused.Load(), HalfFenceFallbacks: m.live.halfFenceFallbacks.Load()}
+	return ChunkMapStats{FileBytes: m.live.fileBytes.Load(), LiveBytes: live, Truncations: m.live.truncations.Load(), PriorReleased: m.live.priorRefused.Load()}
 }
 
 // ChunkMapStatsV3 reports the owned map file's bounded-growth counters, or

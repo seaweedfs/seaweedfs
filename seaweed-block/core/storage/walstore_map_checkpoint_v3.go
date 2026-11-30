@@ -21,29 +21,6 @@ func (s *WALStore) recordMapWriteV3(lba, lsn uint64) {
 		e.Unknown = true
 	}
 	e.LSN = max(e.LSN, lsn)
-	if e.Local != nil {
-		cb := v.ownedMap.chunkBlocks
-		start := (lba / cb) * cb
-		count := min(cb, s.sb.VolumeSize/uint64(s.sb.BlockSize)-start)
-		e.Local = e.Local.mark(lba%cb, count)
-	}
-}
-
-// Recover may scan retained records already represented by the durable bitmap.
-// Re-mark only the suffix above that chunk's persisted position; otherwise an
-// epoch reset could resurrect local work that the bitmap durably cleared.
-func (s *WALStore) recordMapReplayV3(lba, lsn uint64) {
-	v := s.v3
-	if v.ownedMap == nil {
-		return
-	}
-	index := lba / v.ownedMap.chunkBlocks
-	prior := v.mapEntries[index].Local
-	baseline := v.pub.mapCurrent.entries[index].LSN
-	s.recordMapWriteV3(lba, lsn)
-	if lsn <= baseline {
-		v.mapEntries[index].Local = prior
-	}
 }
 
 func (s *WALStore) prepareOwnedMapCheckpointV3(cp uint64) (*preparedMapPublicationV3, error) {
@@ -66,14 +43,6 @@ func (s *WALStore) prepareOwnedMapCheckpointV3(cp uint64) (*preparedMapPublicati
 	entries := append([]chunkLSNEntryV3(nil), v.mapEntries...)
 	v.pub.descMu.Unlock()
 	s.mu.RUnlock()
-	// Capture bitmap entries before the data sync. A fill or append may have
-	// arrived after the flusher's earlier sync; publishing that bit first could
-	// make an unwritten extent authoritative after a crash.
-	if prior.formatID() == mapFormatIDCoverage {
-		if err := s.syncFile(nil, s.fd.Sync); err != nil {
-			return nil, err
-		}
-	}
 	c, err := v.ownedMap.prepareNextV3(cp, entries, prior)
 	if err != nil {
 		return nil, err

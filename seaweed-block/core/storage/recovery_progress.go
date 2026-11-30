@@ -25,19 +25,6 @@ const (
 	RecoveryAttach
 )
 
-// RecoveryEventKind names a diagnostic decision, not a readiness grant.
-type RecoveryEventKind string
-
-const RecoveryHalfFenceFallback RecoveryEventKind = "chunk_coverage_half_fence_fallback"
-
-// RecoveryEvent reports a validated open-time choice. A fallback means legacy
-// recovery and upgrade must restart; it does not report replay or serving done.
-type RecoveryEvent struct {
-	Kind                    RecoveryEventKind
-	DiscardedSlotGeneration uint64
-	SelectedSlotGeneration  uint64
-}
-
 type recoveryProgressKey struct{}
 type recoveryClockKey struct{}
 

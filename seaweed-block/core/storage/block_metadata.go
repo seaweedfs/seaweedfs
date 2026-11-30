@@ -46,9 +46,6 @@ type BlockMetadataBinding struct {
 // on open it must accept exactly the stored version. No registry or hook chain.
 type BlockMetadataFactory func(BlockMetadataFile, BlockMetadataLayout) (BlockMetadataBinding, error)
 type WALStoreOptions struct {
-	// RecoveryEvent observes typed open-time diagnostic decisions synchronously.
-	// It must not call storage or perform I/O; it authorizes no serving or writes.
-	RecoveryEvent func(RecoveryEvent)
 	// RecoveryProgress observes validated open-map entries. It may take the
 	// watchdog lock, but must never call back into storage or perform I/O.
 	RecoveryProgress func(RecoveryPhase, uint64)
