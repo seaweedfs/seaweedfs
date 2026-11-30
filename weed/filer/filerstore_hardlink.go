@@ -480,6 +480,7 @@ type hardLinkListing struct {
 	held   []*Entry      // waiting for their records; the first has a hard link
 	last   string        // the name of the last entry handed on
 	ended  bool          // each ended the listing or failed
+	passed bool          // each ended it at an entry with others waiting behind
 }
 
 func (fsw *FilerStoreWrapper) newHardLinkListing(ctx context.Context, actualStore FilerStore, eachEntryFunc ListEachEntryFunc) *hardLinkListing {
@@ -526,7 +527,7 @@ func (l *hardLinkListing) release() (bool, error) {
 	if batchErr != nil {
 		glog.ErrorfCtx(l.ctx, "read %d hard link records together: %v", len(keys), batchErr)
 	}
-	for _, entry := range held {
+	for i, entry := range held {
 		if len(entry.HardLinkId) != 0 {
 			if batchErr != nil {
 				// one at a time, as from a store without batches
@@ -538,6 +539,7 @@ func (l *hardLinkListing) release() (bool, error) {
 			}
 		}
 		if more, err := l.handOn(entry); err != nil || !more {
+			l.passed = err == nil && i < len(held)-1
 			return more, err
 		}
 	}
@@ -560,19 +562,28 @@ func (l *hardLinkListing) handOn(entry *Entry) (bool, error) {
 // still wait, and returns what the listing returns to its caller.
 //
 // The store may have gone past the entry its caller ended the listing at,
-// with entries that waited behind it: the last name listed is then the one
-// the caller ended at, and a listing that continues from there has them.
+// with entries that waited behind it. The last name listed is then the one
+// the caller ended at, and a listing that continues from there has them. An
+// error the store ran into past that entry is not the caller's either: handed
+// each entry as it arrived, the caller would have stopped the store before.
 func (l *hardLinkListing) finish(lastFileName string, err error) (string, error) {
 	if l.reader == nil {
 		return lastFileName, err
 	}
 	if !l.ended && len(l.held) > 0 {
-		// the store handed these over before it ended, or failed
-		if _, releaseErr := l.release(); releaseErr != nil && err == nil {
-			err = releaseErr
+		// The store handed these over and went on, to the end of its listing
+		// or to an error. Where the caller ends the listing among them, or
+		// fails, that is how the listing ends.
+		more, eachErr := l.release()
+		if eachErr != nil {
+			return lastFileName, eachErr
 		}
+		if !more {
+			return l.last, nil
+		}
+		return lastFileName, err
 	}
-	if l.ended && err == nil {
+	if l.ended && (err == nil || l.passed) {
 		return l.last, nil
 	}
 	return lastFileName, err

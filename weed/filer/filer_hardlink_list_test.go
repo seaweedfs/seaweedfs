@@ -24,17 +24,29 @@ type rowListingStore struct {
 	*stubFilerStore
 	failAfter int   // fail the listing once it has handed over this many entries
 	listErr   error // with this
+	// A store may take one more step after its caller ended the listing, as
+	// TiKV moves its iterator on before it looks at the answer. stopErr is
+	// that step failing behind the entry numbered failStopAt.
+	failStopAt int
+	stopErr    error
 }
 
 func (s *rowListingStore) list(listed func(each ListEachEntryFunc) (string, error), eachEntryFunc ListEachEntryFunc) (string, error) {
-	handed := 0
+	handed, endedAt := 0, 0
 	lastFileName, err := listed(func(entry *Entry) (bool, error) {
 		if s.listErr != nil && handed == s.failAfter {
 			return false, s.listErr
 		}
 		handed++
-		return eachEntryFunc(entry.ShallowClone())
+		more, err := eachEntryFunc(entry.ShallowClone())
+		if err == nil && !more {
+			endedAt = handed
+		}
+		return more, err
 	})
+	if err == nil && s.stopErr != nil && endedAt == s.failStopAt {
+		return lastFileName, s.stopErr
+	}
 	return lastFileName, err
 }
 
@@ -314,6 +326,81 @@ func TestListingHandsOnWhatTheStoreListedBeforeItFailed(t *testing.T) {
 		})
 		require.ErrorIs(t, err, broken, "failed after %d entries", failAfter)
 		require.Equal(t, want[:failAfter], append([]listed{}, got...), "failed after %d entries", failAfter)
+	}
+}
+
+// listUntil lists dir and ends the listing at its entry numbered stopAt.
+func listUntil(store FilerStore, dir string, stopAt int) (entries []listed, lastFileName string, err error) {
+	lastFileName, err = NewFilerStoreWrapper(store).ListDirectoryEntries(context.Background(), util.FullPath(dir), "", false, 100000, func(entry *Entry) (bool, error) {
+		entries = append(entries, see(entry))
+		return len(entries) < stopAt, nil
+	})
+	return entries, lastFileName, err
+}
+
+// The store goes on past the entry its caller ends the listing at, to the
+// entries that wait with it, and may fail there. Handed each entry as it
+// arrived, the caller would have stopped the store before that: the listing
+// ends where the caller ended it, and its own failure is the one it gets.
+func TestListingEndedByItsCallerIsNotFailedByWhatTheStoreMetBehind(t *testing.T) {
+	oneByOne, _, batched, _ := linkListingStores(t, mixedDirectory(t))
+	want, _ := listAll(t, oneByOne, "/d", "", 100)
+	broken := errors.New("iterator closed")
+
+	// the store hands over a to e and then fails; b to e wait for their records
+	oneByOne.failAfter, oneByOne.listErr = 5, broken
+	batched.failAfter, batched.listErr = 5, broken
+	for stopAt := 1; stopAt <= 5; stopAt++ {
+		_, _, err := listUntil(oneByOne, "/d", stopAt)
+		require.NoError(t, err, "one at a time, ended at entry %d", stopAt)
+
+		got, lastFileName, err := listUntil(batched, "/d", stopAt)
+		require.NoError(t, err, "ended at entry %d", stopAt)
+		require.Equal(t, want[:stopAt], got, "ended at entry %d", stopAt)
+		require.Equal(t, want[stopAt-1].Name, lastFileName, "ended at entry %d", stopAt)
+	}
+
+	refused := errors.New("refused")
+	for failAt := 2; failAt <= 5; failAt++ {
+		handed := 0
+		_, err := NewFilerStoreWrapper(batched).ListDirectoryEntries(context.Background(), "/d", "", false, 100, func(entry *Entry) (bool, error) {
+			handed++
+			if handed == failAt {
+				return false, refused
+			}
+			return true, nil
+		})
+		require.ErrorIs(t, err, refused, "failed at entry %d", failAt)
+		require.NotErrorIs(t, err, broken, "failed at entry %d", failAt)
+	}
+}
+
+// The same for the step a store takes after its caller has ended the listing.
+// It fails behind the last entry that waits: a caller that ended the listing
+// at an earlier one had stopped the store before, and a caller that ended it
+// at that last one gets the failure, as it does from a store that hands each
+// entry on as it arrives.
+func TestListingEndedByItsCallerIsNotFailedByTheStoresStepBehind(t *testing.T) {
+	const names = hardLinkBatchSize + 50
+	oneByOne, _, batched, _ := linkListingStores(t, func(store *stubFilerStore) {
+		for i := 0; i < names; i++ {
+			linkedName(t, store, HardLinkId(fmt.Sprintf("link-%05d-012345", i)), fmt.Sprintf("/d/n%05d", i), uint64(1+i), 2)
+		}
+	})
+	broken := errors.New("iterator closed")
+	oneByOne.failStopAt, oneByOne.stopErr = hardLinkBatchSize, broken
+	batched.failStopAt, batched.stopErr = hardLinkBatchSize, broken
+
+	for _, stopAt := range []int{1, 10, hardLinkBatchSize - 1, hardLinkBatchSize, hardLinkBatchSize + 1, names} {
+		want, wantLast, wantErr := listUntil(oneByOne, "/d", stopAt)
+		got, gotLast, gotErr := listUntil(batched, "/d", stopAt)
+
+		require.Equal(t, stopAt == hardLinkBatchSize, wantErr != nil, "one at a time, ended at entry %d", stopAt)
+		require.Equal(t, wantErr, gotErr, "ended at entry %d", stopAt)
+		require.Equal(t, want, got, "ended at entry %d", stopAt)
+		if wantErr == nil {
+			require.Equal(t, wantLast, gotLast, "ended at entry %d", stopAt)
+		}
 	}
 }
 
