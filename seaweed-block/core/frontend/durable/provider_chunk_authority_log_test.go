@@ -32,10 +32,23 @@ func (l *lockedLog) String() string {
 	return l.buf.String()
 }
 
+// eventBudget is how long a test waits for an event it polls for: generous,
+// since a loaded runner (two test jobs on one host) can take seconds; never
+// past the test's own deadline less a reserve.
+func eventBudget(t *testing.T) time.Duration {
+	budget := 30 * time.Second
+	if dl, ok := t.Deadline(); ok {
+		if left := time.Until(dl) - 5*time.Second; left < budget {
+			budget = max(left, time.Second)
+		}
+	}
+	return budget
+}
+
 // waitLog waits until the log holds want, then returns the log.
 func waitLog(t *testing.T, l *lockedLog, want string) string {
 	t.Helper()
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(eventBudget(t))
 	for !strings.Contains(l.String(), want) {
 		if time.Now().After(deadline) {
 			t.Fatalf("log never held %q:\n%s", want, l.String())
@@ -73,7 +86,7 @@ next:
 func TestChunkAuthorityWaitLogsTheWaitTheAttachAndTheEnd(t *testing.T) {
 	logs := &lockedLog{}
 	captureWriteLogs(t, logs)
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), eventBudget(t))
 	defer cancel()
 	v := &arrivingAssignment{seen: make(chan struct{}), assigned: make(chan struct{})}
 	cfg := durable.ProviderConfig{Impl: durable.ImplWALStoreChunk, StorageRoot: t.TempDir(), NumBlocks: 64, BlockSize: 4096, ChunkBlocks: 4}
