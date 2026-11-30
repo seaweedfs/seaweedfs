@@ -184,7 +184,10 @@ func (b *MessageQueueBroker) genLocalPartitionFromFiler(t topic.Topic, partition
 // Returns true if assignments were changed. Caller must save config to filer if hasChanges=true.
 // Note: Assumes caller holds topicCacheMu lock or is OK with concurrent access to conf
 func (b *MessageQueueBroker) ensureTopicActiveAssignmentsUnsafe(t topic.Topic, conf *mq_pb.ConfigureTopicResponse) (hasChanges bool) {
-	// also fix assignee broker if invalid
+	// Only the balancer knows which brokers are live, and only once they have reconnected to it.
+	if !b.isLockOwner() || !b.balancerSettled() {
+		return false
+	}
 	hasChanges = pub_balancer.EnsureAssignmentsToActiveBrokers(b.PubBalancer.Brokers, 1, conf.BrokerPartitionAssignments)
 	return hasChanges
 }

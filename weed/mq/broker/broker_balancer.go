@@ -2,6 +2,7 @@ package broker
 
 import (
 	"sync"
+	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/cluster"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
@@ -9,6 +10,15 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
+
+// balancerSettleTime outlasts a broker's lock retry (5 x LiveLockTTL/2) plus its
+// reconnect, so a new balancer does not take a broker still reconnecting for dead.
+const balancerSettleTime = 30 * time.Second
+
+func (b *MessageQueueBroker) balancerSettled() bool {
+	since := b.balancerSince.Load()
+	return since != 0 && time.Since(time.Unix(0, since)) > balancerSettleTime
+}
 
 // isLockOwner reports whether this broker holds an unexpired balancer lease.
 func (b *MessageQueueBroker) isLockOwner() bool {

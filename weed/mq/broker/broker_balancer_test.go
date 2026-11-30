@@ -6,6 +6,7 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/cluster"
 	"github.com/seaweedfs/seaweedfs/weed/mq/pub_balancer"
+	"github.com/seaweedfs/seaweedfs/weed/mq/topic"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/mq_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/schema_pb"
@@ -51,4 +52,18 @@ func TestLockRingAppliedWhenClientAttaches(t *testing.T) {
 
 	ring.set([]pb.ServerAddress{"filer2:8888"}, 4)
 	assert.Equal(t, pb.ServerAddress("filer2:8888"), client.PrimaryForKey(pub_balancer.LockBrokerBalancer))
+}
+
+// Only the balancer tracks live brokers; any other broker sees an empty set and
+// used to blank every leader of the topic it read.
+func TestNonBalancerKeepsStoredAssignments(t *testing.T) {
+	b := newUnelectedBroker()
+	conf := &mq_pb.ConfigureTopicResponse{
+		BrokerPartitionAssignments: []*mq_pb.BrokerPartitionAssignment{
+			{LeaderBroker: "10.0.0.1:17777", FollowerBroker: "10.0.0.2:17777", Partition: &schema_pb.Partition{RingSize: 2520, RangeStop: 2520}},
+		},
+	}
+	assert.False(t, b.ensureTopicActiveAssignmentsUnsafe(topic.NewTopic("test", "t"), conf))
+	assert.Equal(t, "10.0.0.1:17777", conf.BrokerPartitionAssignments[0].LeaderBroker)
+	assert.Equal(t, "10.0.0.2:17777", conf.BrokerPartitionAssignments[0].FollowerBroker)
 }
