@@ -539,6 +539,17 @@ func (i *InodeToPath) HasInode(inode uint64) bool {
 	return found
 }
 
+// DirectoryInodes returns the inodes of the directories the kernel holds.
+func (i *InodeToPath) DirectoryInodes() []uint64 {
+	i.RLock()
+	defer i.RUnlock()
+	inodes := make([]uint64, 0, len(i.dirStates))
+	for inode := range i.dirStates {
+		inodes = append(inodes, inode)
+	}
+	return inodes
+}
+
 func (i *InodeToPath) InvalidateAllChildrenCache() {
 	i.Lock()
 	defer i.Unlock()

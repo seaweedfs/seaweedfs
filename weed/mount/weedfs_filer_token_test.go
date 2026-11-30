@@ -5,10 +5,13 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"path/filepath"
+	"slices"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/seaweedfs/go-fuse/v2/fuse"
 	"google.golang.org/grpc/metadata"
 
 	"github.com/seaweedfs/seaweedfs/weed/mount/meta_cache"
@@ -63,9 +66,42 @@ func nextSubscription(t *testing.T, subscribed <-chan subscription) subscription
 	}
 }
 
+// kernelNotifies records the inodes passed to kernelInodeNotify.
+type kernelNotifies struct {
+	mu     sync.Mutex
+	inodes []uint64
+}
+
+func recordKernelNotifies(t *testing.T) *kernelNotifies {
+	t.Helper()
+	n := &kernelNotifies{}
+	old := kernelInodeNotify
+	kernelInodeNotify = func(_ *fuse.Server, inode uint64) fuse.Status {
+		n.mu.Lock()
+		n.inodes = append(n.inodes, inode)
+		n.mu.Unlock()
+		return fuse.OK
+	}
+	t.Cleanup(func() { kernelInodeNotify = old })
+	return n
+}
+
+func (n *kernelNotifies) since(mark int) []uint64 {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return append([]uint64(nil), n.inodes[mark:]...)
+}
+
+func (n *kernelNotifies) count() int {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return len(n.inodes)
+}
+
 // A replaced token ends the subscription and the follow resubscribes with it
 // from the last applied event. Cached listings stay while the new grant covers
-// the old one, and are read again when it may not.
+// the old one, and are read again when it may not, both the mount's own and
+// those the kernel keeps for the directories it holds.
 func TestMetadataSubscriptionResubscribesWithReplacedToken(t *testing.T) {
 	oldInterval := filerTokenPollInterval
 	filerTokenPollInterval = 10 * time.Millisecond
@@ -88,6 +124,8 @@ func TestMetadataSubscriptionResubscribesWithReplacedToken(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			wfs, _ := newMetaSubscriberMount(t)
+			notifies := recordKernelNotifies(t)
+			wfs.fuseServer = &fuse.Server{}
 			event := createdEvent("a")
 			fake := &tokenSubscriberFiler{subscribed: make(chan subscription, 4)}
 			fake.event.Store(event)
@@ -99,8 +137,9 @@ func TestMetadataSubscriptionResubscribesWithReplacedToken(t *testing.T) {
 
 			root, dir := util.FullPath("/"), util.FullPath("/dir")
 			wfs.inodeToPath.MarkChildrenCached(root)
-			wfs.inodeToPath.Lookup(dir, time.Now().Unix(), true, false, 0, false)
+			dirInode := wfs.inodeToPath.Lookup(dir, time.Now().Unix(), true, false, 0, false)
 			wfs.inodeToPath.MarkChildrenCached(dir)
+			rootInode, _ := wfs.inodeToPath.GetInode(root)
 
 			follower := &meta_cache.MetadataFollower{
 				PathPrefixToWatch: "/etc/seaweedfs/",
@@ -126,6 +165,7 @@ func TestMetadataSubscriptionResubscribesWithReplacedToken(t *testing.T) {
 				time.Sleep(10 * time.Millisecond)
 			}
 
+			mark := notifies.count()
 			writeMountTokenFile(t, path, string(tt.next))
 			got := nextSubscription(t, fake.subscribed)
 			if got.token != "Bearer "+string(tt.next) {
@@ -136,6 +176,14 @@ func TestMetadataSubscriptionResubscribesWithReplacedToken(t *testing.T) {
 			}
 			if kept := wfs.inodeToPath.IsChildrenCached(dir); kept != tt.wantKeep {
 				t.Fatalf("cached listing kept = %v, want %v", kept, tt.wantKeep)
+			}
+			notified := notifies.since(mark)
+			if tt.wantKeep {
+				if len(notified) != 0 {
+					t.Fatalf("kernel listings dropped for inodes %v, want none", notified)
+				}
+			} else if !slices.Contains(notified, rootInode) || !slices.Contains(notified, dirInode) {
+				t.Fatalf("kernel listings dropped for inodes %v, want root %d and dir %d", notified, rootInode, dirInode)
 			}
 			select {
 			case extra := <-fake.subscribed:

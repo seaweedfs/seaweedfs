@@ -22,7 +22,9 @@ var filerTokenPollInterval = time.Second
 //
 // Cached listings survive a replacement whose grant covers the old one. When
 // the new token may show less, or either cannot be decoded, they are
-// distrusted as after a gap, so nothing the old grant showed outlives it.
+// distrusted as after a gap, and the kernel drops the listings it keeps for
+// the directories it holds, so no listing the old grant showed outlives it.
+// A readdir already under way on an open handle finishes from what it read.
 // Nil without a token source.
 func (wfs *WFS) subscriptionCredentials() meta_cache.SubscriptionCredentials {
 	source := wfs.option.FilerTokenSource
@@ -39,6 +41,7 @@ func (wfs *WFS) subscriptionCredentials() meta_cache.SubscriptionCredentials {
 		if previous != "" && !security.FilerTokenGrantCovers(previous, token) {
 			glog.V(0).Infof("filer token grant may have narrowed: reading cached listings again")
 			wfs.distrustCachedListings()
+			wfs.invalidateKernelListings()
 		}
 		previous = token
 		refresh := make(chan struct{})

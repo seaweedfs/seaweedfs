@@ -1157,8 +1157,31 @@ func (wfs *WFS) invalidateKernelDirListing(path util.FullPath) {
 	}
 	// ENOENT is the kernel not holding the inode, ENOSYS a kernel without the
 	// notify; neither is worth a line.
-	if status := server.InodeNotify(dirInode, 0, -1); status != fuse.OK && status != fuse.ENOENT && status != fuse.ENOSYS {
+	if status := kernelInodeNotify(server, dirInode); status != fuse.OK && status != fuse.ENOENT && status != fuse.ENOSYS {
 		glog.V(4).Infof("invalidate kernel listing of %s: %v", dir, status)
+	}
+}
+
+// kernelInodeNotify drops the kernel's cached data and attributes of an
+// inode. Tests replace it.
+var kernelInodeNotify = func(server *fuse.Server, inode uint64) fuse.Status {
+	return server.InodeNotify(inode, 0, -1)
+}
+
+// invalidateKernelListings drops the listing the kernel keeps for every
+// directory it holds: OpenDir lets it keep listings in the page cache across
+// opens, so without a notify it serves them again without asking the mount.
+// Must not run on a thread serving a kernel request, for the reasons
+// invalidateKernelDirListing gives.
+func (wfs *WFS) invalidateKernelListings() {
+	server := wfs.fuseServer
+	if server == nil {
+		return
+	}
+	for _, inode := range wfs.inodeToPath.DirectoryInodes() {
+		if status := kernelInodeNotify(server, inode); status != fuse.OK && status != fuse.ENOENT && status != fuse.ENOSYS {
+			glog.V(4).Infof("invalidate kernel listing of inode %d: %v", inode, status)
+		}
 	}
 }
 
