@@ -12,6 +12,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -110,4 +111,46 @@ func TestTableBucketVerifyRefusalIsNotALayoutRefusal(t *testing.T) {
 	assert.Equal(t, http.StatusForbidden, code)
 	assert.Equal(t, "AccessDenied", resp.Code)
 	assert.NotEqual(t, tableBucketLayoutMessage, resp.Message)
+}
+
+func newColdLayoutMessageServer(t *testing.T, policy string) (*S3ApiServer, *ambiguousPutFiler) {
+	t.Helper()
+	bucketEntry := &filer_pb.Entry{
+		Name:        layoutMessageBucket,
+		IsDirectory: true,
+		Attributes:  &filer_pb.FuseAttributes{},
+		Extended: map[string][]byte{
+			s3_constants.ExtAmzOwnerKey:     []byte("000000000000"),
+			s3tables.ExtendedKeyTableBucket: []byte("{}"),
+			BUCKET_POLICY_METADATA_KEY:      []byte(policy),
+		},
+	}
+	filer := &ambiguousPutFiler{
+		volume:  startFakeVolumeServer(t),
+		entries: map[string]*filer_pb.Entry{"/buckets/" + layoutMessageBucket: bucketEntry},
+	}
+	s3a := newPostAutoCreateServer(t, filer)
+	s3a.iam = &IdentityAccessManagement{}
+	s3a.policyEngine = NewBucketPolicyEngine()
+	s3a.bucketRegistry = NewBucketRegistry(s3a)
+	return s3a, filer
+}
+
+// With authentication off nothing loads the bucket before the handler, so the
+// refusal loads it itself: a stored Deny keeps the answer bare on the first
+// request after a restart.
+func TestTableBucketLayoutRefusalLoadsTheBucketPolicy(t *testing.T) {
+	s3a, _ := newColdLayoutMessageServer(t, `{
+		"Version": "2012-10-17",
+		"Statement": [{
+			"Effect": "Deny",
+			"Principal": "*",
+			"Action": ["s3:PutObject"],
+			"Resource": ["arn:aws:s3:::`+layoutMessageBucket+`/*"]
+		}]
+	}`)
+	put := func(s *S3ApiServer) http.HandlerFunc { return s.PutObjectHandler }
+	code, resp := layoutAnswer(t, s3a, put, layoutMessageRequest(http.MethodPut, "ns/t/data/notes.txt", ""))
+	require.Equal(t, http.StatusForbidden, code)
+	assert.Equal(t, s3err.GetAPIError(s3err.ErrAccessDenied).Description, resp.Message)
 }

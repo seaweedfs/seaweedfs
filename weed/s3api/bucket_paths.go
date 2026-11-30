@@ -233,6 +233,11 @@ const tableBucketLayoutMessage = "table buckets accept only Iceberg files under 
 // policy denies gets the policy's own bare refusal, exactly as for a key the
 // layout accepts.
 func (s3a *S3ApiServer) writeTableLayoutDenied(w http.ResponseWriter, r *http.Request, bucket, object string) {
+	// The bucket's policy reaches the engine when the bucket loads.
+	if _, errCode := s3a.getBucketConfig(bucket); errCode != s3err.ErrNone && errCode != s3err.ErrNoSuchBucket {
+		s3err.WriteErrorResponse(w, r, errCode)
+		return
+	}
 	if errCode, _ := s3a.checkPolicyWithEntry(r, bucket, object, string(s3_constants.ACTION_WRITE), "", nil); errCode != s3err.ErrNone {
 		// A policy that cannot be evaluated answers the same error for any
 		// key, so the answer never depends on the layout.
