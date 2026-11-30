@@ -77,14 +77,21 @@ type MessageQueueBroker struct {
 	topicCache    map[string]*topicCacheEntry
 	topicCacheMu  sync.RWMutex
 	topicCacheTTL time.Duration
+
+	ctx      context.Context
+	cancel   context.CancelFunc
+	stopOnce sync.Once
 }
 
 func NewMessageBroker(option *MessageQueueBrokerOption, grpcDialOption grpc.DialOption) (mqBroker *MessageQueueBroker, err error) {
 
 	pubBalancer := pub_balancer.NewPubBalancer()
 	subCoordinator := sub_coordinator.NewSubCoordinator()
+	ctx, cancel := context.WithCancel(context.Background())
 
 	mqBroker = &MessageQueueBroker{
+		ctx:               ctx,
+		cancel:            cancel,
 		option:            option,
 		grpcDialOption:    grpcDialOption,
 		MasterClient:      wdclient.NewMasterClient(grpcDialOption, option.FilerGroup, cluster.BrokerType, option.BrokerAddress(), option.DataCenter, option.Rack, *pb.NewServiceDiscoveryFromMap(option.Masters)),
@@ -125,57 +132,85 @@ func NewMessageBroker(option *MessageQueueBrokerOption, grpcDialOption grpc.Dial
 	})
 	pubBalancer.OnPartitionChange = mqBroker.SubCoordinator.OnPartitionChange
 
-	go mqBroker.MasterClient.KeepConnectedToMaster(context.Background())
+	go mqBroker.MasterClient.KeepConnectedToMaster(ctx)
 
 	// Initialize offset manager using the filer accessor
 	// The filer accessor will automatically use the current filer address as it gets discovered
 	// No hardcoded namespace/topic - offset storage now derives paths from actual topic information
 	mqBroker.offsetManager = NewBrokerOffsetManagerWithFilerAccessor(fca)
-	glog.V(0).Infof("broker initialized offset manager with filer accessor (current filer: %s)", mqBroker.GetFiler())
 
 	// Start idle partition cleanup task
 	// Cleans up partitions with no publishers/subscribers after 5 minutes of idle time
 	// Checks every 1 minute to avoid memory bloat from short-lived topics
 	mqBroker.localTopicManager.StartIdlePartitionCleanup(
-		context.Background(),
+		ctx,
 		1*time.Minute, // Check interval
 		5*time.Minute, // Idle timeout - clean up after 5 minutes of no activity
 	)
 	glog.V(0).Info("Started idle partition cleanup task (check: 1m, timeout: 5m)")
 
-	existingNodes, listErr := cluster.ListExistingPeerUpdates(context.Background(), mqBroker.MasterClient.GetMaster(context.Background()), grpcDialOption, option.FilerGroup, cluster.FilerType)
+	go mqBroker.joinBalancer()
+
+	return mqBroker, nil
+}
+
+// joinBalancer waits for a filer, then runs for balancer and keeps this
+// broker connected to whichever broker holds the role.
+func (b *MessageQueueBroker) joinBalancer() {
+	existingNodes, listErr := cluster.ListExistingPeerUpdates(b.ctx, b.MasterClient.GetMaster(b.ctx), b.grpcDialOption, b.option.FilerGroup, cluster.FilerType)
 	if listErr != nil {
 		glog.Warningf("broker failed to list existing peers: %v", listErr)
 	}
 	for _, newNode := range existingNodes {
-		mqBroker.OnBrokerUpdate(newNode, time.Now())
+		b.OnBrokerUpdate(newNode, time.Now())
 	}
 
-	// keep connecting to balancer
-	go func() {
-		filer := mqBroker.GetFiler()
-		for filer == "" {
-			time.Sleep(time.Millisecond * 237)
-			filer = mqBroker.GetFiler()
+	filer := b.GetFiler()
+	for filer == "" {
+		select {
+		case <-b.ctx.Done():
+			return
+		case <-time.After(237 * time.Millisecond):
 		}
-		self := option.BrokerAddress()
-		glog.V(0).Infof("broker %s found filer %s", self, filer)
+		filer = b.GetFiler()
+	}
+	self := b.option.BrokerAddress()
+	glog.V(0).Infof("broker %s found filer %s", self, filer)
 
-		newBrokerBalancerCh := make(chan string, 1)
-		lockClient := cluster.NewLockClient(grpcDialOption, filer)
-		lockClient.TokenSource = security.FilerAdminToken
-		mqBroker.balancerRing.attach(lockClient)
-		mqBroker.lockAsBalancer.Store(lockClient.StartLongLivedLock(pub_balancer.LockBrokerBalancer, string(self), func(newLockOwner string) {
-			glog.V(0).Infof("broker %s found balancer %s", self, newLockOwner)
-			if pb.ServerAddress(newLockOwner).Equals(self) {
-				mqBroker.balancerSince.Store(time.Now().UnixNano())
+	newBrokerBalancerCh := make(chan string, 1)
+	lockClient := cluster.NewLockClient(b.grpcDialOption, filer)
+	lockClient.TokenSource = security.FilerAdminToken
+	b.balancerRing.attach(lockClient)
+	lock := lockClient.StartLongLivedLock(pub_balancer.LockBrokerBalancer, string(self), func(newLockOwner string) {
+		glog.V(0).Infof("broker %s found balancer %s", self, newLockOwner)
+		if pb.ServerAddress(newLockOwner).Equals(self) {
+			b.balancerSince.Store(time.Now().UnixNano())
+		}
+		select {
+		case newBrokerBalancerCh <- newLockOwner:
+		case <-b.ctx.Done():
+		}
+	}, lock_manager.LiveLockTTL)
+	b.lockAsBalancer.Store(lock)
+	if b.ctx.Err() != nil {
+		// Stop ran before the lock was published, so it is ours to release
+		lock.Stop()
+		return
+	}
+	b.KeepConnectedToBrokerBalancer(newBrokerBalancerCh)
+}
+
+// Stop releases the balancer role and flushes every partition this broker holds.
+func (b *MessageQueueBroker) Stop() {
+	b.stopOnce.Do(func() {
+		b.cancel()
+		if lock := b.lockAsBalancer.Load(); lock != nil {
+			if err := lock.Stop(); err != nil {
+				glog.Warningf("release broker balancer lock: %v", err)
 			}
-			newBrokerBalancerCh <- newLockOwner
-		}, lock_manager.LiveLockTTL))
-		mqBroker.KeepConnectedToBrokerBalancer(newBrokerBalancerCh)
-	}()
-
-	return mqBroker, nil
+		}
+		b.localTopicManager.Shutdown()
+	})
 }
 
 func (b *MessageQueueBroker) OnBrokerUpdate(update *master_pb.ClusterNodeUpdate, startFrom time.Time) {

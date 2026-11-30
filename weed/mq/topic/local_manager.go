@@ -117,6 +117,22 @@ func (manager *LocalTopicManager) WaitForCleanupShutdown() {
 	glog.V(1).Info("Idle partition cleanup shutdown complete")
 }
 
+// Shutdown closes every partition and waits until each has flushed what it holds.
+func (manager *LocalTopicManager) Shutdown() {
+	var partitions []*LocalPartition
+	manager.topics.IterCb(func(_ string, localTopic *LocalTopic) {
+		localTopic.partitionLock.RLock()
+		partitions = append(partitions, localTopic.Partitions...)
+		localTopic.partitionLock.RUnlock()
+	})
+	for _, p := range partitions {
+		p.Shutdown()
+	}
+	for _, p := range partitions {
+		p.LogBuffer.WaitForShutdown()
+	}
+}
+
 // AddLocalPartition adds a topic to the local topic manager
 func (manager *LocalTopicManager) AddLocalPartition(topic Topic, localPartition *LocalPartition) {
 	localTopic, ok := manager.topics.Get(topic.String())

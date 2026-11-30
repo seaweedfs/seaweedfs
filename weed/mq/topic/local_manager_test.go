@@ -3,6 +3,8 @@ package topic
 import (
 	"testing"
 	"time"
+
+	"github.com/seaweedfs/seaweedfs/weed/util/log_buffer"
 )
 
 // cleanupIdlePartitions used to call manager.topics.Remove from inside
@@ -71,5 +73,31 @@ func TestCleanupIdlePartitionsKeepsActiveTopic(t *testing.T) {
 	}
 	if manager.GetLocalPartition(tp, localPartition.Partition) == nil {
 		t.Errorf("active partition should still be registered")
+	}
+}
+
+func TestShutdownFlushesEveryPartition(t *testing.T) {
+	manager := NewLocalTopicManager()
+	flushed := make(chan []byte, 4)
+	flushFn := func(_ *log_buffer.LogBuffer, _, _ time.Time, buf []byte, _, _ int64) {
+		flushed <- append([]byte(nil), buf...)
+	}
+	tp := NewTopic("test", "shutdown")
+	// a flush interval long enough that only the shutdown can flush
+	p := NewLocalPartition(Partition{RingSize: 2520, RangeStart: 0, RangeStop: 2520}, 3600, flushFn, nil)
+	manager.AddLocalPartition(tp, p)
+	if err := p.LogBuffer.AddDataToBuffer([]byte("k"), []byte("v"), time.Now().UnixNano()); err != nil {
+		t.Fatal(err)
+	}
+
+	manager.Shutdown()
+
+	select {
+	case buf := <-flushed:
+		if len(buf) == 0 {
+			t.Fatal("shutdown flushed an empty buffer")
+		}
+	default:
+		t.Fatal("Shutdown returned before the partition flushed")
 	}
 }
