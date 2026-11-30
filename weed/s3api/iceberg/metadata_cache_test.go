@@ -3,6 +3,7 @@ package iceberg
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"net/http/httptest"
 	"strings"
 	"sync"
@@ -200,6 +201,12 @@ func TestMetadataCacheSharedEntryUnderConcurrency(t *testing.T) {
 		t.Fatal(err)
 	}
 	loc := "s3://bkt/ns/t/metadata/v5.metadata.json"
+	// parsed once before the workers start, so every one of them is handed this
+	// same entry (a worker that parsed its own copy would race on nothing)
+	shared, err := cache.parse("bkt", loc, raw)
+	if err != nil {
+		t.Fatal(err)
+	}
 	var wg sync.WaitGroup
 	errs := make(chan error, 64)
 	for i := 0; i < 32; i++ {
@@ -209,6 +216,10 @@ func TestMetadataCacheSharedEntryUnderConcurrency(t *testing.T) {
 			e, err := cache.parse("bkt", loc, raw)
 			if err != nil {
 				errs <- err
+				return
+			}
+			if e != shared {
+				errs <- errors.New("a worker was given its own entry, not the shared one")
 				return
 			}
 			if i%2 == 0 {
@@ -237,8 +248,7 @@ func TestMetadataCacheSharedEntryUnderConcurrency(t *testing.T) {
 	for err := range errs {
 		t.Fatal(err)
 	}
-	e, _ := cache.parse("bkt", loc, raw)
-	if n := len(e.parsed.Snapshots()); n != 5 {
+	if n := len(shared.parsed.Snapshots()); n != 5 {
 		t.Fatalf("a commit's builder changed the shared metadata: %d snapshots, want 5", n)
 	}
 }
