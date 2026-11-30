@@ -451,6 +451,7 @@ func configureMountMemory(option *MountOptions) error {
 		}
 		if *option.memoryLimitMB > 0 {
 			debug.SetMemoryLimit(*option.memoryLimitMB << 20)
+			glog.V(0).Infof("Go memory limit: %d MiB from -memoryLimitMB", *option.memoryLimitMB)
 		}
 	}
 	return nil

@@ -2,9 +2,11 @@ package main
 
 import (
 	"embed"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
+	"math"
 	"os"
 	"strings"
 	"sync"
@@ -17,6 +19,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	flag "github.com/seaweedfs/seaweedfs/weed/util/fla9"
 
+	"github.com/KimMachineGun/automemlimit/memlimit"
 	"github.com/getsentry/sentry-go"
 	"github.com/seaweedfs/seaweedfs/weed/command"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
@@ -88,6 +91,7 @@ func main() {
 	if args[0] != command.GetFuseCommandName() {
 		util_http.InitGlobalHttpClient()
 	}
+	memoryLimit, memoryLimitErr := memlimit.Set()
 	for _, cmd := range commands {
 		if cmd.Name() == args[0] && cmd.Run != nil {
 			cmd.Flag.Usage = func() { cmd.Usage() }
@@ -96,6 +100,7 @@ func main() {
 			IsDebug = cmd.IsDebug
 			if isLongRunningCommand(cmd.Name()) {
 				util.LogTransparentHugePages()
+				logMemoryLimit(memoryLimit, memoryLimitErr)
 			}
 			if !cmd.Run(cmd, args) {
 				fmt.Fprintf(os.Stderr, "\n")
@@ -132,6 +137,18 @@ func isLongRunningCommand(name string) bool {
 		return true
 	}
 	return false
+}
+
+// logMemoryLimit reports the Go soft memory limit memlimit.Set left in place:
+// 90% of the cgroup memory limit unless GOMEMLIMIT or AUTOMEMLIMIT overrides it.
+func logMemoryLimit(limit int64, err error) {
+	switch {
+	case errors.Is(err, memlimit.ErrCgroupsNotSupported):
+	case err != nil:
+		glog.Warning(err)
+	case limit != math.MaxInt64:
+		glog.V(0).Infof("Go memory limit: %d MiB; set GOMEMLIMIT, or AUTOMEMLIMIT to a ratio or off, to change it", limit>>20)
+	}
 }
 
 var usageTemplate = `
