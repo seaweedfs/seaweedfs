@@ -169,7 +169,7 @@ func (wfs *WFS) openExistingForCreate(ctx context.Context, in *fuse.CreateIn, en
 		return status
 	}
 	if in.Flags&syscall.O_TRUNC != 0 && in.Flags&fuse.O_ANYWRITE != 0 {
-		if code := wfs.truncateEntry(entryFullPath, entry); code != fuse.OK {
+		if code := wfs.truncateEntry(ctx, entryFullPath, entry); code != fuse.OK {
 			wfs.ReleaseHandle(openFh)
 			return code
 		}
@@ -614,25 +614,30 @@ func (wfs *WFS) asyncCreateEntry(dirFullPath util.FullPath, entry *filer_pb.Entr
 	}()
 }
 
-func (wfs *WFS) truncateEntry(entryFullPath util.FullPath, entry *filer_pb.Entry) fuse.Status {
+// truncateEntry empties the file as a conditional update: like an attribute
+// change it goes to the entry's write owner and, refused, is replayed on the
+// owner's entry. Written unconditionally to another filer, it dropped chunks
+// that a write already accepted by the owner put back.
+func (wfs *WFS) truncateEntry(ctx context.Context, entryFullPath util.FullPath, entry *filer_pb.Entry) fuse.Status {
 	if entry == nil {
 		return fuse.EIO
 	}
-	if entry.Attributes == nil {
-		entry.Attributes = &filer_pb.FuseAttributes{}
-	}
-
-	entry.Content = nil
-	entry.Chunks = nil
-	entry.Attributes.FileSize = 0
-	clearS3Encryption(entry)
-	truncNow := time.Now()
-	entry.Attributes.Mtime = truncNow.Unix()
-	entry.Attributes.MtimeNs = int32(truncNow.Nanosecond())
-	entry.Attributes.Ctime = truncNow.Unix()
-	entry.Attributes.CtimeNs = int32(truncNow.Nanosecond())
-
-	if code := wfs.saveEntry(entryFullPath, entry); code != fuse.OK {
+	truncated, code := wfs.saveEntryAttributes(ctx, entryFullPath, entry, 0, func(next *filer_pb.Entry) fuse.Status {
+		if next.Attributes == nil {
+			next.Attributes = &filer_pb.FuseAttributes{}
+		}
+		next.Content = nil
+		next.Chunks = nil
+		next.Attributes.FileSize = 0
+		clearS3Encryption(next)
+		truncNow := time.Now()
+		next.Attributes.Mtime = truncNow.Unix()
+		next.Attributes.MtimeNs = int32(truncNow.Nanosecond())
+		next.Attributes.Ctime = truncNow.Unix()
+		next.Attributes.CtimeNs = int32(truncNow.Nanosecond())
+		return fuse.OK
+	}, func(live, acked *filer_pb.Entry) {})
+	if code != fuse.OK {
 		return code
 	}
 
@@ -641,8 +646,8 @@ func (wfs *WFS) truncateEntry(entryFullPath util.FullPath, entry *filer_pb.Entry
 		if fh, fhFound := wfs.fhMap.FindFileHandle(inode); fhFound {
 			fhActiveLock := fh.wfs.fhLockTable.AcquireLock("truncateEntry", fh.fh, util.ExclusiveLock)
 			fh.ResetDirtyPages()
-			fh.SetEntry(entry)
-			fh.setAuthoritativeBase(proto.Clone(entry).(*filer_pb.Entry))
+			fh.SetEntry(truncated)
+			fh.setAuthoritativeBase(proto.Clone(truncated).(*filer_pb.Entry))
 			fh.wfs.fhLockTable.ReleaseLock(fh.fh, fhActiveLock)
 		}
 	}
