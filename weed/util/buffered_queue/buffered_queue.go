@@ -46,12 +46,12 @@ func NewBufferedQueue[T any](chunkSize int) *BufferedQueue[T] {
 // Enqueue adds a job to the queue
 func (q *BufferedQueue[T]) Enqueue(job T) error {
 
+	q.mutex.Lock()
+	defer q.mutex.Unlock()
+
 	if q.isClosed {
 		return fmt.Errorf("queue is closed")
 	}
-
-	q.mutex.Lock()
-	defer q.mutex.Unlock()
 
 	// If the tail chunk is full, create a new chunk (reusing empty chunks if available)
 	if q.tail.tailIndex == q.chunkSize {
