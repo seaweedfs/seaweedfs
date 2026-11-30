@@ -329,6 +329,10 @@ func (s *Server) handleUpdateTable(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, "BadRequestException", "Failed to build new metadata: "+err.Error())
 			return
 		}
+		if reqErr := keepsLocation(currentMetadata, newMetadata); reqErr != nil {
+			writeError(w, reqErr.status, reqErr.errType, reqErr.message)
+			return
+		}
 
 		metadataVersion := getResp.MetadataVersion + 1
 		metadataFileName := fmt.Sprintf("v%d.metadata.json", metadataVersion)

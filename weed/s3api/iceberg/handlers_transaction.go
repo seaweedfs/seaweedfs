@@ -203,6 +203,9 @@ func (s *Server) prepareTableCommit(ctx context.Context, bucketName, bucketARN, 
 	if err != nil {
 		return nil, &icebergRequestError{http.StatusBadRequest, "BadRequestException", "Failed to build new metadata: " + err.Error()}
 	}
+	if reqErr := keepsLocation(currentMetadata, newMetadata); reqErr != nil {
+		return nil, reqErr
+	}
 
 	metadataVersion := getResp.MetadataVersion + 1
 	metadataFileName := fmt.Sprintf("v%d.metadata.json", metadataVersion)

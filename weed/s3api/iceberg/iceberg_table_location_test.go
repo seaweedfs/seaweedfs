@@ -364,3 +364,42 @@ func TestACreateCommitTakesOnlyItsOwnStage(t *testing.T) {
 		t.Errorf("the stager's create commit: %d at %s, want 200 at %s", code, got, staged)
 	}
 }
+
+// A commit or a transaction on an existing table cannot set another location.
+func TestACommitCannotMoveATable(t *testing.T) {
+	fc := newMemFiler()
+	seedNamespace(fc, "warehouse", "finance", "alice")
+	s := NewServer(fc, nil)
+	w := httptest.NewRecorder()
+	s.handleCreateTable(w, newCreateTableRequest(t, "warehouse", "finance", `{"name":"orders"}`, "alice"))
+	if w.Code != http.StatusOK {
+		t.Fatalf("create: %d (%.200s)", w.Code, w.Body.String())
+	}
+	before := string(fc.entries[s3tables.GetTablePath("warehouse", "finance", "orders")].Extended[s3tables.ExtendedKeyMetadata])
+	commit := func(updates string) int {
+		r := httptest.NewRequest(http.MethodPost, "/v1/warehouse/namespaces/finance/tables/orders",
+			strings.NewReader(`{"requirements":[],"updates":[`+updates+`]}`))
+		r = mux.SetURLVars(r, map[string]string{"prefix": "warehouse", "namespace": "finance", "table": "orders"})
+		w := httptest.NewRecorder()
+		s.handleUpdateTable(w, withActions(r, "alice", "s3tables:UpdateTable", "s3tables:GetTable"))
+		return w.Code
+	}
+	moveTo := `{"action":"set-location","location":"s3://warehouse/finance/elsewhere"}`
+	if code := commit(moveTo); code != http.StatusBadRequest {
+		t.Errorf("commit with set-location elsewhere: %d, want 400", code)
+	}
+	tr := httptest.NewRequest(http.MethodPost, "/v1/warehouse/transactions/commit", strings.NewReader(
+		`{"table-changes":[{"identifier":{"namespace":["finance"],"name":"orders"},"requirements":[],"updates":[`+moveTo+`]}]}`))
+	tr = mux.SetURLVars(tr, map[string]string{"prefix": "warehouse"})
+	tw := httptest.NewRecorder()
+	s.handleCommitTransaction(tw, withActions(tr, "alice", "s3tables:UpdateTable", "s3tables:GetTable"))
+	if tw.Code != http.StatusBadRequest {
+		t.Errorf("transaction with set-location elsewhere: %d (%.200s), want 400", tw.Code, tw.Body.String())
+	}
+	if after := string(fc.entries[s3tables.GetTablePath("warehouse", "finance", "orders")].Extended[s3tables.ExtendedKeyMetadata]); after != before {
+		t.Error("a refused move changed the table")
+	}
+	if code := commit(`{"action":"set-properties","updates":{"k":"v"}}`); code != http.StatusOK {
+		t.Errorf("plain commit: %d, want 200", code)
+	}
+}

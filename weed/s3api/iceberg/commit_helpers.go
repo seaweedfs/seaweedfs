@@ -403,3 +403,11 @@ func (s *Server) authorizeViewCommit(ctx context.Context, bucketARN string, name
 	glog.V(1).Infof("Iceberg: view commit authorization for %s failed: %v", viewName, err)
 	return &icebergRequestError{http.StatusInternalServerError, "InternalServerError", "Failed to authorize commit: " + err.Error()}
 }
+
+// keepsLocation refuses a commit whose set-location would move an existing table.
+func keepsLocation(base, updated table.Metadata) *icebergRequestError {
+	if strings.TrimSuffix(updated.Location(), "/") != strings.TrimSuffix(base.Location(), "/") {
+		return &icebergRequestError{http.StatusBadRequest, "BadRequestException", "a table's location cannot be changed"}
+	}
+	return nil
+}
