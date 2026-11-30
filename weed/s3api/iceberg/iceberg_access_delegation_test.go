@@ -53,13 +53,15 @@ func TestBuildFileIOConfigWithholdsEndpointFromCredentialVendingClients(t *testi
 	}
 }
 
-// The body of a load response depends on the delegation header, so a cache in
-// front of the catalog must not key on the URL alone.
+// The body of a load response depends on the delegation header and on the
+// session lifetime asked for, so a cache in front of the catalog must not key
+// on the URL alone, nor hand a session vended for one lifetime to another.
 func TestWriteLoadResultVariesOnTheDelegationHeader(t *testing.T) {
 	rec := httptest.NewRecorder()
 	writeLoadResult(rec, http.StatusOK, LoadTableResult{})
-	if got := rec.Header().Get("Vary"); got != accessDelegationHeader {
-		t.Fatalf("Vary = %q, want %q", got, accessDelegationHeader)
+	want := accessDelegationHeader + ", " + credentialDurationHeader
+	if got := rec.Header().Get("Vary"); got != want {
+		t.Fatalf("Vary = %q, want %q", got, want)
 	}
 }
 

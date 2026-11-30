@@ -24,6 +24,55 @@ func (s3a *S3ApiServer) SetIcebergCredentialRole(roleArn string, durationSeconds
 	s3a.icebergCredentialDuration = durationSeconds
 }
 
+// SetIcebergCredentialMinDuration sets the shortest session a vend may ask
+// for (the catalog's own floor, below STS's 900 s for other actions). Values
+// outside (0, 900] keep the 900 s floor.
+func (s3a *S3ApiServer) SetIcebergCredentialMinDuration(minSeconds int64) {
+	s3a.icebergCredentialMinDuration = minSeconds
+}
+
+// icebergCredentialFloor is the effective floor of a catalog-vended session.
+func (s3a *S3ApiServer) icebergCredentialFloor() int64 {
+	if m := s3a.icebergCredentialMinDuration; m > 0 && m <= sts.MinSessionDurationSeconds {
+		return m
+	}
+	return sts.MinSessionDurationSeconds
+}
+
+// icebergVendDuration is the DurationSeconds of one vend: the configured
+// duration, or the caller's requested one raised to the catalog's floor when
+// that is shorter than the session it would otherwise get. A request can only
+// shorten a session; requestedSeconds <= 0 (nothing asked) keeps the
+// configured duration exactly, 0 leaving the lifetime to STS's default.
+// shortened reports that the requested duration was used, which is the only
+// case the catalog's floor may apply to (a configured duration keeps STS's
+// floor, as before).
+func (s3a *S3ApiServer) icebergVendDuration(stsService *sts.STSService, requestedSeconds int64) (duration int64, shortened bool) {
+	configured := s3a.icebergCredentialDuration
+	if requestedSeconds <= 0 {
+		return configured, false
+	}
+	// The session the caller gets without asking: the configured duration or
+	// STS's default, capped at MaxSessionLength as STS caps it.
+	ceiling := configured
+	if stsService != nil && stsService.Config != nil {
+		if ceiling <= 0 {
+			ceiling = int64(stsService.Config.TokenDuration.Duration / time.Second)
+		}
+		if limit := int64(stsService.Config.MaxSessionLength.Duration / time.Second); limit > 0 && ceiling > limit {
+			ceiling = limit
+		}
+	}
+	effective := requestedSeconds
+	if floor := s3a.icebergCredentialFloor(); effective < floor {
+		effective = floor
+	}
+	if ceiling <= 0 || effective >= ceiling {
+		return configured, false
+	}
+	return effective, true
+}
+
 // VendedCredentials are short-lived S3 credentials scoped to one table.
 type VendedCredentials struct {
 	AccessKeyID     string
@@ -45,7 +94,10 @@ type VendedCredentials struct {
 // in the session token, binding the session to it: the session ends when the
 // key is deleted or deactivated, or its identity removed or disabled
 // (validateSTSSessionToken).
-func (s3a *S3ApiServer) VendTableCredentials(ctx context.Context, principal, bucket, prefix string, readOnly bool) (*VendedCredentials, error) {
+//
+// requestedSeconds > 0 asks for a shorter session than configured
+// (icebergVendDuration); it never lengthens one. 0 keeps the configured one.
+func (s3a *S3ApiServer) VendTableCredentials(ctx context.Context, principal, bucket, prefix string, readOnly bool, requestedSeconds int64) (*VendedCredentials, error) {
 	if s3a.icebergCredentialRole == "" {
 		return nil, nil
 	}
@@ -88,9 +140,15 @@ func (s3a *S3ApiServer) VendTableCredentials(ctx context.Context, principal, buc
 		request.BoundAccessKeyId = storedKey
 		request.BoundAccessKeyFingerprint = s3_constants.StoredCredentialFingerprint(s3a.iam.stsSigningKey(), storedKey, storedSecret)
 	}
-	if s3a.icebergCredentialDuration > 0 {
-		duration := s3a.icebergCredentialDuration
+	duration, shortened := s3a.icebergVendDuration(stsService, requestedSeconds)
+	if duration > 0 {
 		request.DurationSeconds = &duration
+	}
+	if shortened {
+		// The catalog's floor applies to a session the caller asked to
+		// shorten, and to this request alone: every other STS action, and a
+		// vend at the configured duration, keeps the 900 s floor.
+		request.MinDurationSeconds = s3a.icebergCredentialFloor()
 	}
 
 	resp, err := stsService.AssumeRoleForPrincipal(ctx, request)

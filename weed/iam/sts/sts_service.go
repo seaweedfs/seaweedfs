@@ -850,18 +850,33 @@ func (s *STSService) issueSession(roleArn, roleId, roleSessionName, sessionPolic
 // AWS STS does. Every assume-role entry point runs it, so a duration that came
 // from configuration is checked the same as one from a request.
 func (s *STSService) validateSessionDurationSeconds(durationSeconds *int64) error {
+	return s.validateSessionDurationSecondsAtLeast(durationSeconds, MinSessionDurationSeconds)
+}
+
+// MinSessionDurationSeconds is the shortest session any STS action grants, as
+// in AWS. Only a SeaweedFS service minting a session for a caller it has
+// already authorized (AssumeRoleForPrincipal) may ask for a lower floor.
+const MinSessionDurationSeconds int64 = 900
+
+// validateSessionDurationSecondsAtLeast is validateSessionDurationSeconds with
+// an explicit floor. A floor outside (0, MinSessionDurationSeconds] is the
+// default floor: it can only lower the bound, never raise it.
+func (s *STSService) validateSessionDurationSecondsAtLeast(durationSeconds *int64, minSeconds int64) error {
 	if durationSeconds == nil {
 		return nil
+	}
+	if minSeconds <= 0 || minSeconds > MinSessionDurationSeconds {
+		minSeconds = MinSessionDurationSeconds
 	}
 	maxSec := int64(DefaultMaxSessionLength)
 	if s.Config != nil && s.Config.MaxSessionLength.Duration > 0 {
 		configuredMax := int64(s.Config.MaxSessionLength.Duration / time.Second)
-		if configuredMax >= 900 {
+		if configuredMax >= MinSessionDurationSeconds {
 			maxSec = configuredMax
 		}
 	}
-	if *durationSeconds < 900 || *durationSeconds > maxSec {
-		return fmt.Errorf("DurationSeconds must be between 900 and %d seconds", maxSec)
+	if *durationSeconds < minSeconds || *durationSeconds > maxSec {
+		return fmt.Errorf("DurationSeconds must be between %d and %d seconds", minSeconds, maxSec)
 	}
 	return nil
 }
@@ -886,6 +901,12 @@ type AssumeRoleForPrincipalRequest struct {
 
 	// DurationSeconds requests a session lifetime.
 	DurationSeconds *int64
+
+	// MinDurationSeconds lowers the floor DurationSeconds is checked against
+	// for this request only (the Iceberg catalog's vend, whose floor is its
+	// own setting). Zero, negative, or above MinSessionDurationSeconds keeps
+	// the default floor; no other STS action has this field.
+	MinDurationSeconds int64
 
 	// SourceAccessKeyId optionally records the access key the caller
 	// authenticated with, so the session can be tied to that key.
@@ -918,7 +939,7 @@ func (s *STSService) AssumeRoleForPrincipal(ctx context.Context, request *Assume
 	if request.Principal == "" {
 		return nil, fmt.Errorf("principal cannot be empty")
 	}
-	if err := s.validateSessionDurationSeconds(request.DurationSeconds); err != nil {
+	if err := s.validateSessionDurationSecondsAtLeast(request.DurationSeconds, request.MinDurationSeconds); err != nil {
 		return nil, fmt.Errorf("invalid request: %w", err)
 	}
 

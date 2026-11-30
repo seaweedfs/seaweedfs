@@ -51,7 +51,7 @@ func vend(t *testing.T, s3a *S3ApiServer, principal, accessKey, secret string) *
 	if secret != "" {
 		ctx = s3_constants.SetStoredAccessKeyIdInContext(ctx, accessKey, secret)
 	}
-	creds, err := s3a.VendTableCredentials(ctx, principal, "warehouse", "ns/t", false)
+	creds, err := s3a.VendTableCredentials(ctx, principal, "warehouse", "ns/t", false, 0)
 	require.NoError(t, err)
 	require.NotNil(t, creds)
 	return creds

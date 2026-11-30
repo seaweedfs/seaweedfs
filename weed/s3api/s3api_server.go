@@ -139,8 +139,11 @@ type S3ApiServer struct {
 	// table-scoped credentials; empty leaves vending off.
 	icebergCredentialRole     string
 	icebergCredentialDuration int64
-	cipher                    bool // encrypt data on volume servers
-	newObjectWriteLock        func(bucket, object string) (objectWriteLock, error)
+	// icebergCredentialMinDuration is the floor a vend that asks for a shorter
+	// session is raised to; 0 means STS's default floor (900 s).
+	icebergCredentialMinDuration int64
+	cipher                       bool // encrypt data on volume servers
+	newObjectWriteLock           func(bucket, object string) (objectWriteLock, error)
 	// objectWriteLockClient resolves a key's owner filer for route-by-key.
 	objectWriteLockClient *cluster.LockClient
 	// unreachableOwners holds owners (pb.ServerAddress -> expiry time.Time) whose
