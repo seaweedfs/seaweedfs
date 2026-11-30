@@ -179,11 +179,13 @@ func (p *upgradePass) Rewind(chunk uint64) error {
 		p.next = chunk
 	}
 	p.since = 0
-	if chunk >= p.cur.Next {
+	// The walk position is the earliest outstanding rewind: a rewind whose
+	// cursor write failed is kept there, and a later rewind writes it.
+	if p.next >= p.cur.Next {
 		return nil
 	}
 	c := p.cur
-	c.Next = chunk
+	c.Next = p.next
 	return p.persistLocked(c)
 }
 
