@@ -377,7 +377,7 @@ func (wfs *WFS) flushMetadataToFiler(ctx context.Context, fh *FileHandle, dir, n
 
 	// no chunk deleter here: a failed fold reports the blobs it saved
 	unfolded := chunks
-	chunks, manifestErr := filer.MaybeManifestize(wfs.saveDataAsChunk(fileFullPath), nil, chunks)
+	chunks, manifestErr := wfs.maybeManifestize(fileFullPath, chunks)
 	if manifestErr != nil {
 		// not good, but should be ok
 		glog.V(0).Infof("MaybeManifestize: %v", manifestErr)
@@ -522,13 +522,6 @@ func (wfs *WFS) createContentEntry(ctx context.Context, fh *FileHandle, request 
 	// from a peer's chunks. Only the first request carries the flush's fold:
 	// unless the filer refused its only send, the filer may hold its manifests.
 	foldSends, foldRefused, mayStore := 0, false, false
-	defer func() {
-		// The chunks the fold packed into manifests are stored now, inside
-		// them, so the request never named them: drop their proofs too.
-		if err == nil && fold != nil {
-			wfs.chunkProofs.release(fold.members)
-		}
-	}()
 	defer func() {
 		if err == nil || !mayStore {
 			return

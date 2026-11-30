@@ -515,10 +515,11 @@ func TestScopedMountRefusedCommitKeepsProof(t *testing.T) {
 	}
 }
 
-// The manifest a flush folds small chunks into is a new chunk too: it is
-// stored with its proof, and the proofs of the chunks it holds are dropped
-// with its acknowledgement.
-func TestScopedMountManifestCarriesProof(t *testing.T) {
+// A filer serving a scoped token stores no new chunk in an entry that holds
+// manifests, so a mount with a token keeps the chunk list flat where an
+// unscoped mount would fold it: the flush that completes a batch of small
+// chunks commits them as they are, and the file stays writable.
+func TestScopedMountKeepsChunkListsFlat(t *testing.T) {
 	cluster := newProofCluster()
 	fake, addr := newProofFiler(t, cluster, newVolumeStub(t))
 	wfs := newProofMount(t, scopedMountToken(), addr)
@@ -529,17 +530,20 @@ func TestScopedMountManifestCarriesProof(t *testing.T) {
 	if status := flushFile(wfs, fh); status != fuse.OK {
 		t.Fatalf("Flush = %v, want OK", status)
 	}
-	if got := fake.assigns.Load(); got != 2 {
-		t.Fatalf("AssignVolume calls = %d, want the data chunk and the manifest", got)
+	if got := fake.assigns.Load(); got != 1 {
+		t.Fatalf("AssignVolume calls = %d, want only the data chunk", got)
 	}
 	committed := cluster.entry("/dir/file").GetChunks()
-	if len(committed) != 1 || !committed[0].GetIsChunkManifest() {
-		t.Fatalf("stored chunks = %v, want one manifest", committed)
+	if len(committed) != filer.SmallChunkManifestBatch {
+		t.Fatalf("stored %d chunks, want the %d small chunks unfolded", len(committed), filer.SmallChunkManifestBatch)
 	}
-	requests := cluster.requests()
-	checkCarriesProofs(t, requests[len(requests)-1].auth, committed[0].GetFileIdString())
+	for _, chunk := range committed {
+		if chunk.GetIsChunkManifest() {
+			t.Fatalf("stored a manifest %s; a scoped filer refuses later writes to such an entry", chunk.GetFileIdString())
+		}
+	}
 	if n := wfs.chunkProofs.count(); n != 0 {
-		t.Fatalf("%d proofs kept after the manifest was acknowledged, want 0", n)
+		t.Fatalf("%d proofs kept after the commit was acknowledged, want 0", n)
 	}
 }
 

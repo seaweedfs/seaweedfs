@@ -25,6 +25,18 @@ func (wfs *WFS) shouldCacheUploadedChunk(offset int64) bool {
 	return wfs.chunkCache != nil && (offset == 0 || wfs.peerAnnouncer != nil || wfs.readAuth != nil)
 }
 
+// maybeManifestize folds a file's chunks into manifests as
+// filer.MaybeManifestize does, except on a mount with a filer token: a filer
+// serving a scoped token stores no new chunk in an entry that holds manifests,
+// so every later write to a folded file would be refused. Such a mount keeps
+// chunk lists flat.
+func (wfs *WFS) maybeManifestize(fullPath util.FullPath, chunks []*filer_pb.FileChunk) ([]*filer_pb.FileChunk, error) {
+	if wfs.chunkProofs != nil {
+		return chunks, nil
+	}
+	return filer.MaybeManifestize(wfs.saveDataAsChunk(fullPath), nil, chunks)
+}
+
 func (wfs *WFS) saveDataAsChunk(fullPath util.FullPath) filer.SaveDataAsChunkFunctionType {
 
 	// Backstop: FUSE entry points sanitize names before they reach
