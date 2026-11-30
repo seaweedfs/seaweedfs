@@ -808,6 +808,8 @@ func (l *chunkLayerImpl) captureLocked(ctx context.Context, detach bool) (res ch
 	start := time.Now()
 	recoveredPublication := l.pending != nil
 	var st chunkCutStats
+	work := &cutAttemptObservation{}
+	ctx = context.WithValue(ctx, cutObservationKey{}, work)
 	persistCapturedMap := func(versions map[uint64]uint64) {
 		l.cutPhase("settle")
 		start := time.Now()
@@ -868,11 +870,12 @@ func (l *chunkLayerImpl) captureLocked(ctx context.Context, detach bool) (res ch
 		// HEAD exchange); report observations, never add them into a new total.
 		// Pending recovery can write HEAD even when normal publication is a no-op.
 		emit := func(format string, args ...any) { log.Printf("level=INFO "+format, args...) }
-		if err == nil && res.Noop && !recoveredPublication && st.CandidateChunks == 0 && st.UploadedChunks == 0 {
+		if err == nil && res.Noop && !recoveredPublication && st.CandidateChunks == 0 && st.UploadedChunks == 0 && work.compared.Load() == 0 && work.staged.Load() == 0 && work.uploaded.Load() == 0 {
 			emit = logging.Debugf
 		}
-		emit("storage: cut phases phase_scope=publication volume=%q holder=%q epoch=%d h=%d noop=%t candidates=%d uploaded=%d candidates_ms=%.3f compare_prepare_ms=%.3f upload_ms=%.3f commit_ms=%.3f head_write_ms=%.3f settle_ms=%.3f total_ms=%.3f err=%q",
-			l.cfg.VolumeID, l.cfg.Holder, l.cfg.Epoch, res.H, res.Noop, st.CandidateChunks, st.UploadedChunks,
+		emit("storage: cut phases phase_scope=publication work_scope=attempt volume=%q holder=%q epoch=%d h=%d noop=%t candidates=%d compared=%d staged=%d uploaded=%d manifest_read_ms=%.3f segment_writes_ms=%.3f commit_check_ms=%.3f candidates_ms=%.3f compare_prepare_ms=%.3f upload_ms=%.3f commit_ms=%.3f head_write_ms=%.3f settle_ms=%.3f total_ms=%.3f err=%q",
+			l.cfg.VolumeID, l.cfg.Holder, l.cfg.Epoch, res.H, res.Noop, st.CandidateChunks, work.compared.Load(), work.staged.Load(), work.uploaded.Load(),
+			float64(work.spans[CutManifestRead].Load())/1e6, float64(work.spans[CutSegmentWrites].Load())/1e6, float64(work.spans[CutCommitCheck].Load())/1e6,
 			float64(st.CandidateNs)/1e6, float64(st.PublishPrepareNs)/1e6, float64(st.UploadNs)/1e6,
 			float64(st.CASNs)/1e6, float64(st.CASWriteNs)/1e6,
 			float64(st.HeadReadbackNs+st.CommitStateNs+st.MapPersistNs)/1e6, float64(st.TotalNs)/1e6, errorText)
@@ -1175,7 +1178,11 @@ func (l *chunkLayerImpl) captureLocked(ctx context.Context, detach bool) (res ch
 	put := l.beginPutRound(len(uploads))
 	if err := l.uploadBatch(ctx, len(uploads), func(ctx context.Context, i int) error {
 		u := uploads[i]
-		return l.putCapturedWith(ctx, u.key, u.c.data, func(ctx context.Context) error { return put(ctx, i, u.key, u.c.data) })
+		err := l.putCapturedWith(ctx, u.key, u.c.data, func(ctx context.Context) error { return put(ctx, i, u.key, u.c.data) })
+		if err == nil {
+			work.uploaded.Add(1)
+		}
+		return err
 	}); err != nil {
 		l.requeueCut(all)
 		return chunkCutResult{}, fmt.Errorf("storage: capture upload: %w", errors.Join(errChunkRemoteUnavailable, errCutUpload, err))
@@ -1516,6 +1523,7 @@ func sameProposal(cur, next chunkHead) bool {
 // passes. A precondition or fence goes on to the CAS, which answers it from
 // HEAD (before any lookup) and resolves it as without the check.
 func (l *chunkLayerImpl) checkCommitFirst(ctx context.Context, expected chunkHeadVersion, next chunkHead) error {
+	defer MeasureCutWork(ctx, CutCommitCheck)()
 	c, ok := l.remote.(chunkCommitChecker)
 	if !ok {
 		return nil

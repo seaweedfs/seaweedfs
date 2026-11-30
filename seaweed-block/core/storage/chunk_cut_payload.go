@@ -58,6 +58,10 @@ func (l *chunkLayerImpl) streamCutPayloads(ctx context.Context, batch []uint64, 
 		if err != nil {
 			return err
 		}
+		work := cutObservation(ctx)
+		if work != nil {
+			work.compared.Add(1)
+		}
 		ref, had := head.Chunks[c.idx]
 		if !c.zero && !(had && ref.SHA256 == c.sum && !l.owning(c.idx)) {
 			c.key, c.size = l.keyFor(c.idx, c.sum, keys[i]), len(c.data)
@@ -67,6 +71,14 @@ func (l *chunkLayerImpl) streamCutPayloads(ctx context.Context, batch []uint64, 
 			}
 			if err := l.putCapturedWith(ctx, c.key, c.data, func(ctx context.Context) error { return put(ctx, i, c.key, c.data) }); err != nil {
 				return fmt.Errorf("storage: capture upload: %w", errors.Join(errChunkRemoteUnavailable, errCutUpload, err))
+			}
+		}
+		if work != nil {
+			if c.key != "" {
+				work.uploaded.Add(1)
+			}
+			if staging {
+				work.staged.Add(1)
 			}
 		}
 		l.rememberPayload(c, head.Gen, staging)
