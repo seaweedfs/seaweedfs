@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"net/url"
 	"os"
 	"path"
@@ -294,4 +295,71 @@ func assignedTableUUID(updates []json.RawMessage) string {
 		}
 	}
 	return ""
+}
+
+// checkFreshLocation accepts a client-named table location only when nothing is
+// stored under it and no live stage was handed it.
+func (s *Server) checkFreshLocation(ctx context.Context, bucketName string, namespace []string, locationPath, location string) *icebergRequestError {
+	opCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+
+	inUse := false
+	err := s.filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
+		list := func(dir string, limit uint32, fn func(*filer_pb.Entry)) error {
+			stream, err := client.ListEntries(opCtx, &filer_pb.ListEntriesRequest{Directory: dir, Limit: limit})
+			if err != nil {
+				if errors.Is(err, filer_pb.ErrNotFound) || strings.Contains(strings.ToLower(err.Error()), "not found") {
+					return nil
+				}
+				return err
+			}
+			for {
+				resp, recvErr := stream.Recv()
+				if recvErr == io.EOF {
+					return nil
+				}
+				if recvErr != nil {
+					return recvErr
+				}
+				if resp.Entry != nil {
+					fn(resp.Entry)
+				}
+			}
+		}
+		if err := list(path.Join(s3tables.TablesPath, bucketName, locationPath), 1, func(*filer_pb.Entry) { inUse = true }); err != nil || inUse {
+			return err
+		}
+		namespaceDir := path.Join(s3tables.TablesPath, bucketName, stageCreateMarkerDirName, stageCreateMarkerNamespaceKey(namespace))
+		var tableDirs []string
+		if err := list(namespaceDir, 0, func(entry *filer_pb.Entry) {
+			if entry.IsDirectory {
+				tableDirs = append(tableDirs, entry.Name)
+			}
+		}); err != nil {
+			return err
+		}
+		now := time.Now().UTC()
+		for _, tableDir := range tableDirs {
+			if err := list(path.Join(namespaceDir, tableDir), 0, func(entry *filer_pb.Entry) {
+				var marker stageCreateMarker
+				if entry.IsDirectory || json.Unmarshal(entry.Content, &marker) != nil {
+					return
+				}
+				if expiresAt, err := time.Parse(time.RFC3339Nano, marker.ExpiresAt); err == nil && expiresAt.After(now) &&
+					strings.TrimSuffix(marker.Location, "/") == location {
+					inUse = true
+				}
+			}); err != nil || inUse {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return &icebergRequestError{http.StatusInternalServerError, "InternalServerError", "Failed to check table location: " + err.Error()}
+	}
+	if inUse {
+		return &icebergRequestError{http.StatusBadRequest, "BadRequestException", fmt.Sprintf("table location %s is not empty", location)}
+	}
+	return nil
 }

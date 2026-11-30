@@ -101,12 +101,7 @@ func (s *Server) handleCreateView(w http.ResponseWriter, r *http.Request) {
 	identityName := s3_constants.GetIdentityNameFromContext(r)
 
 	viewPath := path.Join(flattenNamespacePath(namespace), req.Name+"-"+uuid.NewString())
-	// The catalog assigns every new view's location, a fresh one per create
-	// (see handleCreateTable); a create naming its own is refused.
-	if strings.TrimSpace(req.Location) != "" || strings.TrimSpace(req.Properties["location"]) != "" {
-		writeError(w, http.StatusBadRequest, "BadRequestException", s3tables.ErrClientTableLocation.Error())
-		return
-	}
+	// a view holds only metadata files, so a client-named location is not used
 	location := placeNewEntry(bucketName, viewPath)
 
 	metadataBucket, metadataPath, err := parseS3Location(location)

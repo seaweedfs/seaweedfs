@@ -11,6 +11,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/gorilla/mux"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables"
 )
@@ -19,9 +20,7 @@ import (
 // UUID, so it never lands on files another table left under its name.
 func TestCreateTableWithoutLocationUsesItsOwnDirectory(t *testing.T) {
 	const bucket = "warehouse"
-	// (a create naming the bare bucket was also placed there; a client
-	// location is now refused: TestARESTCreateNamesNoLocation)
-	for _, body := range []string{`{"name":"orders"}`} {
+	for _, body := range []string{`{"name":"orders"}`, `{"name":"orders","location":"s3://warehouse"}`} {
 		fc := newMemFiler()
 		seedNamespace(fc, bucket, "finance", "alice")
 		s := NewServer(fc, nil)
@@ -51,44 +50,60 @@ func TestCreateTableWithoutLocationUsesItsOwnDirectory(t *testing.T) {
 	}
 }
 
-// A REST create names no location: the catalog assigns it. A create naming
-// one (the location field or property, stage-create or not, a table or a
-// view, even the bare bucket) is refused with 400 before anything is written.
-func TestARESTCreateNamesNoLocation(t *testing.T) {
+// A REST create may name a location only while nothing is stored under it and
+// no live stage holds it; a view always gets the location the catalog assigns.
+func TestARESTCreateTakesOnlyAFreshLocation(t *testing.T) {
 	t.Setenv("ICEBERG_ENABLE_STAGE_CREATE", "true")
 	const bucket = "warehouse"
-	for name, body := range map[string]string{
-		"location field":        `{"name":"mine","location":"s3://warehouse/finance/mine"}`,
-		"bare bucket":           `{"name":"mine","location":"s3://warehouse"}`,
-		"location property":     `{"name":"mine","properties":{"location":"s3://warehouse/finance/mine"}}`,
-		"stage-create":          `{"name":"mine","location":"s3://warehouse/finance/shared","stage-create":true}`,
-		"no location (control)": `{"name":"mine"}`,
-	} {
-		fc := &writeLogFiler{memFiler: newMemFiler()}
-		seedNamespace(fc.memFiler, bucket, "finance", "alice")
-		s := NewServer(fc, nil)
+	fc := &writeLogFiler{memFiler: newMemFiler()}
+	seedNamespace(fc.memFiler, bucket, "finance", "alice")
+	used := path.Join(s3tables.TablesPath, bucket, "finance", "used")
+	fc.entries[used] = &filer_pb.Entry{Name: "used", IsDirectory: true}
+	fc.entries[path.Join(used, "data")] = &filer_pb.Entry{Name: "data", IsDirectory: true}
+	s := NewServer(fc, nil)
+	create := func(body string) (int, string) {
 		w := httptest.NewRecorder()
 		s.handleCreateTable(w, newCreateTableRequest(t, bucket, "finance", body, "alice"))
-		if name == "no location (control)" {
-			if w.Code != http.StatusOK {
-				t.Errorf("%s: status = %d (body: %s)", name, w.Code, w.Body.String())
-			}
-			continue
+		var res struct {
+			Metadata struct {
+				Location string `json:"location"`
+			} `json:"metadata"`
 		}
-		if w.Code != http.StatusBadRequest {
-			t.Errorf("%s: status = %d, want 400 (body: %s)", name, w.Code, w.Body.String())
+		_ = json.Unmarshal(w.Body.Bytes(), &res)
+		return w.Code, res.Metadata.Location
+	}
+
+	if code, location := create(`{"name":"fresh","location":"s3://warehouse/finance/fresh"}`); code != http.StatusOK || location != "s3://warehouse/finance/fresh" {
+		t.Errorf("create at a fresh location: %d at %q, want 200 there", code, location)
+	}
+	_, staged := create(`{"name":"orders","stage-create":true}`)
+	if staged == "" {
+		t.Fatal("stage-create returned no location")
+	}
+	for name, body := range map[string]string{
+		"location with files":    `{"name":"mine1","location":"s3://warehouse/finance/used"}`,
+		"another caller's stage": `{"name":"mine2","location":"` + staged + `"}`,
+		"stage over a stage":     `{"name":"mine3","location":"` + staged + `","stage-create":true}`,
+	} {
+		fc.created = nil
+		if code, _ := create(body); code != http.StatusBadRequest {
+			t.Errorf("%s: status = %d, want 400", name, code)
 		}
 		if len(fc.created) != 0 {
 			t.Errorf("%s: a refused create wrote %v", name, fc.created)
 		}
 	}
-	fc := &writeLogFiler{memFiler: newMemFiler()}
-	seedNamespace(fc.memFiler, bucket, "finance", "alice")
-	s := NewServer(fc, nil)
+
 	w := httptest.NewRecorder()
-	s.handleCreateView(w, withActions(createViewAt(t, "v", "s3://warehouse/finance/v"), "alice", creatorActions...))
-	if w.Code != http.StatusBadRequest || len(fc.created) != 0 {
-		t.Errorf("create view naming a location: status = %d, wrote %v; want 400 and nothing", w.Code, fc.created)
+	s.handleCreateView(w, withActions(createViewAt(t, "v", "s3://warehouse/finance/used"), "alice", creatorActions...))
+	var view struct {
+		Metadata struct {
+			Location string `json:"location"`
+		} `json:"metadata"`
+	}
+	_ = json.Unmarshal(w.Body.Bytes(), &view)
+	if w.Code != http.StatusOK || !strings.HasPrefix(view.Metadata.Location, "s3://warehouse/finance/v-") {
+		t.Errorf("create view naming a location: %d at %q, want 200 at an assigned location", w.Code, view.Metadata.Location)
 	}
 }
 

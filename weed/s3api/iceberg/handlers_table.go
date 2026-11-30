@@ -168,16 +168,20 @@ func (s *Server) handleCreateTable(w http.ResponseWriter, r *http.Request) {
 	// A location the server picks is unique to the table, so its files never
 	// sit under a name a rename can hand to another table.
 	tablePath := path.Join(flattenNamespacePath(namespace), req.Name+"-"+tableUUID.String())
-	// The catalog assigns every new table's location, a fresh one per create:
-	// a create naming its own (the location field or property, stage-create or
-	// not) is refused before anything is written, and the client's warehouse
-	// property is not a location either. A location a client picks could be
-	// one another caller holds staged write credentials for.
-	if strings.TrimSpace(req.Location) != "" || strings.TrimSpace(req.Properties["location"]) != "" {
-		writeError(w, http.StatusBadRequest, "BadRequestException", s3tables.ErrClientTableLocation.Error())
-		return
-	}
 	location := placeNewEntry(bucketName, tablePath)
+	clientLocation := strings.TrimSuffix(strings.TrimSpace(req.Location), "/")
+	if clientLocation != "" {
+		_, clientPath, err := parseS3Location(clientLocation)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "BadRequestException", "Invalid table location: "+err.Error())
+			return
+		}
+		if clientPath == "" {
+			clientLocation = ""
+		} else {
+			location = clientLocation
+		}
+	}
 
 	// Build proper Iceberg table metadata using iceberg-go types
 	metadata, err := newTableMetadata(tableUUID, location, req.Schema, req.partitionSpec(), req.writeOrder(), req.Properties)
@@ -265,6 +269,12 @@ func (s *Server) handleCreateTable(w http.ResponseWriter, r *http.Request) {
 	if err := s3tables.ValidateMetadataLocation(metadataLocation, bucketName, flattenNamespacePath(namespace)); err != nil {
 		writeError(w, http.StatusBadRequest, "BadRequestException", err.Error())
 		return
+	}
+	if clientLocation != "" {
+		if reqErr := s.checkFreshLocation(r.Context(), bucketName, namespace, metadataPath, location); reqErr != nil {
+			writeError(w, reqErr.status, reqErr.errType, reqErr.message)
+			return
+		}
 	}
 
 	// Stage-create persists metadata in the internal staged area and skips S3Tables registration.

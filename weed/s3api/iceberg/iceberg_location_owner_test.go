@@ -75,11 +75,6 @@ func TestCreatePathsRefuseAnotherTablesLocation(t *testing.T) {
 			s.handleCreateTable(w, withActions(r, "mallory", creatorActions...))
 			return w
 		},
-		"create-view": func(s *Server, _ string) *httptest.ResponseRecorder {
-			w := httptest.NewRecorder()
-			s.handleCreateView(w, withActions(createViewAt(t, "alias", ordersLocation), "mallory", creatorActions...))
-			return w
-		},
 	}
 	for name, run := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -89,15 +84,8 @@ func TestCreatePathsRefuseAnotherTablesLocation(t *testing.T) {
 
 			w := run(s, metadataLocation)
 
-			// the catalog refuses any client location on a create with 400
-			// (ErrClientTableLocation), before anything is read or written;
-			// a register names existing metadata and meets the claim (409)
-			want := http.StatusBadRequest
-			if name == "register" {
-				want = http.StatusConflict
-			}
-			if w.Code != want {
-				t.Errorf("status = %d, want %d (body: %s)", w.Code, want, w.Body.String())
+			if w.Code != http.StatusConflict {
+				t.Errorf("status = %d, want %d (body: %s)", w.Code, http.StatusConflict, w.Body.String())
 			}
 			if len(fc.created) != 0 {
 				t.Errorf("refused create wrote %v", fc.created)
