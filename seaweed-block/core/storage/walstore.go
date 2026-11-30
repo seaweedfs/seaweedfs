@@ -445,9 +445,6 @@ func (s *WALStore) RecoverContext(ctx context.Context) (frontier uint64, err err
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	s.v3.coverageRecovered = false
-	defer func() { s.v3.coverageRecovered = err == nil }()
-
 	// The store lock orders both epoch boundaries with real map publishers.
 	// START invalidates old candidates; END also invalidates candidates
 	// prepared while this Recover was in flight, including on failure.
