@@ -17,6 +17,8 @@ then does the store publish the bitmap root and epoch together and complete the
 two-slot fence, including sync and exact readback of both slots. The caller may
 write the completion header and remove legacy presence only after success.
 A same-epoch retry reuses the recovered bitmap and calls preparePages again.
+An active BASE install or descriptor reset refuses before calling either
+callback or publishing any candidate.
 
 A later epoch may seed an empty map. Each chunk position is raised to the
 acknowledged frontier at the reset. Retained WAL records at or below that

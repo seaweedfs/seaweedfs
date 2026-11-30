@@ -114,6 +114,13 @@ func (s *WALStore) InitializeChunkCoverage(ctx context.Context, epoch uint64, se
 		return err
 	}
 	current := v.pub.current()
+	v.pub.descMu.Lock()
+	resetting := v.pub.otherValid && v.pub.other.Nonce != current.Nonce
+	v.pub.descMu.Unlock()
+	if current.BaseState != BaseNone || resetting {
+		s.mu.RUnlock()
+		return fmt.Errorf("%w: initialize coverage during BASE install or reset", errDescriptorTransition)
+	}
 	if current.LocalWorkEpoch > epoch {
 		s.mu.RUnlock()
 		return fmt.Errorf("%w: coverage epoch moved backwards", errDescriptorTransition)

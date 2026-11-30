@@ -3,6 +3,7 @@ package storage
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 )
 
@@ -342,4 +343,93 @@ func TestChunkCoverageDataSyncPrecedesBitmapPreparation(t *testing.T) {
 		t.Fatal(err)
 	}
 	prepared.abandonV3()
+}
+
+func TestChunkCoverageFailedPublicationResumesAfterRecovery(t *testing.T) {
+	for _, point := range []string{"write1", "write2", "sync1", "sync2", "read1", "read2"} {
+		t.Run(point, func(t *testing.T) {
+			s, path := newMappedCheckpointStoreV3(t)
+			s.HoldExtentDrainUntilChunkLayer()
+			if _, err := s.Recover(); err != nil {
+				t.Fatal(err)
+			}
+			seed := func(uint64, uint64) (ChunkCoverageSeed, error) { return ChunkCoverageSeed{Blocks: []uint64{1}}, nil }
+			writes, syncs, reads := 0, 0, 0
+			originalSync, originalRead := s.v3.pub.io.fsync, s.v3.pub.io.readSlot
+			injected := errors.New("lost " + point)
+			s.v3.testBeforeSlotWrite = func() error {
+				writes++
+				if point == fmt.Sprint("write", writes) {
+					return injected
+				}
+				return nil
+			}
+			s.v3.pub.io.fsync = func() error {
+				syncs++
+				if point == fmt.Sprint("sync", syncs) {
+					return injected
+				}
+				return originalSync()
+			}
+			s.v3.pub.io.readSlot = func(off int64, b []byte) error {
+				reads++
+				if point == fmt.Sprint("read", reads) {
+					return injected
+				}
+				return originalRead(off, b)
+			}
+			if err := s.InitializeChunkCoverage(context.Background(), 7, seed, coverageNoPages); err == nil {
+				t.Fatal("uncertain initialization completed")
+			}
+			s.v3.testBeforeSlotWrite = nil
+			s.v3.pub.io.fsync, s.v3.pub.io.readSlot = originalSync, originalRead
+			if err := s.InitializeChunkCoverage(context.Background(), 7, seed, coverageNoPages); err == nil {
+				t.Fatal("latched initialization completed before reopen")
+			}
+			_ = s.Close()
+			next, err := openWALStoreV3MapInternalForTest(path, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { next.Close() })
+			next.HoldExtentDrainUntilChunkLayer()
+			next.DisableAutoFlushForRecoveryTest()
+			if _, err := next.Recover(); err != nil {
+				t.Fatal(err)
+			}
+			if err := next.InitializeChunkCoverage(context.Background(), 7, seed, func(view ChunkCoverageReader) error {
+				if c, p, err := view.Coverage(0); err != nil || c != CoverageSome || p != 0 {
+					return fmt.Errorf("prepared view %d/%d: %v", c, p, err)
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if c, p, err := next.Coverage(0); err != nil || c != CoverageSome || p != 0 {
+				t.Fatalf("reopened view %d/%d: %v", c, p, err)
+			}
+			current := next.v3.pub.current()
+			next.v3.pub.descMu.Lock()
+			other := next.v3.pub.other
+			next.v3.pub.descMu.Unlock()
+			if current.MapFormatID != mapFormatIDCoverage || other.MapFormatID != mapFormatIDCoverage || current.LocalWorkEpoch != 7 || other.LocalWorkEpoch != 7 {
+				t.Fatal("returned before both bitmap slots were published")
+			}
+		})
+	}
+}
+
+func TestChunkCoverageInitializationRefusesActiveBaseBeforeWriting(t *testing.T) {
+	s, _ := newMappedCheckpointStoreV3(t)
+	s.HoldExtentDrainUntilChunkLayer()
+	if _, err := s.Recover(); err != nil {
+		t.Fatal(err)
+	}
+	_ = beginV3(t, s, 0, idA)
+	before := s.v3.pub.current()
+	seedCalls, pageCalls := 0, 0
+	err := s.InitializeChunkCoverage(context.Background(), 7, func(uint64, uint64) (ChunkCoverageSeed, error) { seedCalls++; return ChunkCoverageSeed{}, nil }, func(ChunkCoverageReader) error { pageCalls++; return nil })
+	if err == nil || seedCalls != 0 || pageCalls != 0 || s.v3.pub.current() != before {
+		t.Fatalf("active BASE refusal wrote state: err=%v seed=%d pages=%d changed=%v", err, seedCalls, pageCalls, s.v3.pub.current() != before)
+	}
 }
