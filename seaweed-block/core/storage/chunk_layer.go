@@ -213,6 +213,13 @@ type chunkLayerImpl struct {
 	presenceVer  uint64
 	savedPresVer uint64
 	dirtyVer     uint64
+
+	// shadow is the chunk record driven beside the maps above (set at
+	// attach, before the hooks publish; nil only in a layer built by hand).
+	shadow *chunkRecordShadow
+	// testShadowCheck receives each barrier's misses and extra record
+	// candidates; set, it also makes the barrier collect the extras.
+	testShadowCheck func(miss, extra []uint64)
 }
 
 func attachChunkLayerImpl(s *WALStore, remote chunkRemote, cfg chunkLayerConfig) (chunkLayer, error) {
@@ -348,6 +355,10 @@ func attachChunkLayerImpl(s *WALStore, remote chunkRemote, cfg chunkLayerConfig)
 		l.cancel()
 		return nil, err
 	}
+	if l.shadow, err = newChunkRecordShadow(l); err != nil {
+		l.cancel()
+		return nil, err
+	}
 	hooks := &chunkHooks{sink: l, closer: l.Close, mutated: l.noteMutation, recovered: l.noteAllMutated}
 
 	hooks.baseTransitionV3 = l.holdBaseTransitionV3
@@ -433,6 +444,9 @@ func (l *chunkLayerImpl) OnExtentWrite(lba uint64, lsn uint64) {
 	if l.absent[idx] {
 		l.localBlocks[lba] = true
 		l.presenceVer++
+		if sh := l.shadow; sh != nil && l.chunkLocalLocked(idx) {
+			sh.landed(idx)
+		}
 	}
 	if lsn == 0 { // a BASE block lands in the extent directly
 		l.noteMutation(lba)
@@ -445,6 +459,10 @@ func (l *chunkLayerImpl) OnExtentWrite(lba uint64, lsn uint64) {
 // first either sees the new bytes or a stale count (never reused).
 func (l *chunkLayerImpl) noteMutation(lba uint64) {
 	if idx := l.chunkOf(lba); idx < uint64(len(l.chunkMut)) {
+		if sh := l.shadow; sh != nil {
+			sh.write(idx, func() { l.chunkMut[idx].Add(1) })
+			return
+		}
 		l.chunkMut[idx].Add(1)
 	}
 }
@@ -455,6 +473,77 @@ func (l *chunkLayerImpl) noteMutation(lba uint64) {
 func (l *chunkLayerImpl) noteAllMutated() {
 	for i := range l.chunkMut {
 		l.chunkMut[i].Add(1)
+	}
+	if sh := l.shadow; sh != nil {
+		l.recoveredLocked(sh)
+	}
+}
+
+// recoveredLocked tells the record which chunks Recover changed: the
+// version bump above is bookkeeping, the store fact is the dirt Recover
+// republished, a WAL entry or a map position above HEAD's. Each such chunk
+// gets Changed with its coverage from the store: all for a present chunk;
+// for an absent one, the blocks landed locally or held in the WAL (none,
+// some or all). A clean chunk's bytes did not change and get no event.
+// Recover holds s.mu (write); the WAL and map are read directly.
+func (l *chunkLayerImpl) recoveredLocked(sh *chunkRecordShadow) {
+	l.stMu.Lock()
+	defer l.stMu.Unlock()
+	base := l.remoteLSN
+	wal := map[uint64]map[uint64]bool{} // chunk -> blocks with a WAL entry above HEAD
+	for _, e := range l.s.dm.snapshot() {
+		if e.LSN > base {
+			idx := l.chunkOf(e.LBA)
+			if wal[idx] == nil {
+				wal[idx] = map[uint64]bool{}
+			}
+			wal[idx][e.LBA] = true
+		}
+	}
+	changed := map[uint64]bool{}
+	for idx := range wal {
+		changed[idx] = true
+	}
+	for idx, e := range l.s.v3.mapEntries {
+		if e.LSN > base {
+			changed[uint64(idx)] = true
+		}
+	}
+	// Clean marks Recover's bumps alone killed: the chunk is not dirt, and
+	// its version is one above the mark's, or one above the version an
+	// earlier Recover left.
+	for idx, m := range l.filledClean {
+		v := l.chunkVersion(idx)
+		prev, again := sh.recoverKilled(idx)
+		if !changed[idx] && (v == m.version+1 || (again && v == prev+1)) {
+			sh.noteRecoverKilled(idx, v)
+		}
+	}
+	for idx := range changed {
+		if idx >= l.numChunks {
+			continue
+		}
+		cov := "all"
+		if l.absent[idx] {
+			n, total := uint64(0), uint64(0)
+			for i := uint64(0); i < l.chunkBlocks; i++ {
+				b := idx*l.chunkBlocks + i
+				if b >= uint64(l.s.NumBlocks()) {
+					break
+				}
+				total++
+				if l.localBlocks[b] || wal[idx][b] {
+					n++
+				}
+			}
+			switch {
+			case n == 0:
+				cov = "none"
+			case n < total:
+				cov = "some"
+			}
+		}
+		sh.changed(idx, cov)
 	}
 }
 
@@ -540,6 +629,9 @@ func (l *chunkLayerImpl) BeforeCheckpointAdvance(lsn uint64) error {
 		l.filledClean = map[uint64]filledMark{}
 		l.presenceVer++
 		l.stMu.Unlock()
+		if sh := l.shadow; sh != nil {
+			sh.changedAll()
+		}
 	}
 	return l.persistPresence()
 }
@@ -604,6 +696,9 @@ func (l *chunkLayerImpl) fillOnce(ctx context.Context, idx, gen uint64, ref chun
 	}
 	if !l.chunkHasLocalLocked(idx) && l.chunkVersion(idx) == version {
 		l.filledClean[idx] = filledMark{version: version, ref: ref}
+	}
+	if sh := l.shadow; sh != nil {
+		sh.fill(idx, ref.SHA256)
 	}
 	delete(l.absent, idx)
 	for i := uint64(0); i < l.chunkBlocks; i++ {
@@ -787,6 +882,36 @@ func (l *chunkLayerImpl) ObserveRemoteError(err error) error { return l.latchIde
 // recordCapturedEqualMarks shares the success and copy-abort proof rule.
 // A mark names the barrier-captured version and base HEAD ref, never bytes
 // uploaded but not committed or a version written after that barrier.
+// shadowExemptLocked names the engine candidates the record need not name:
+// a chunk an own batch re-uploads (a candidate by choice, not by change),
+// and a chunk whose clean mark Recover's bookkeeping bump alone killed (its
+// bytes did not change: the version is still the one Recover left, and the
+// mark still names HEAD's ref). A write since, with or without its event,
+// moves the version on and ends the exemption. Caller holds stMu.
+func (l *chunkLayerImpl) shadowExemptLocked(idx uint64) bool {
+	if l.own[idx] {
+		return true
+	}
+	v, ok := l.shadow.recoverKilled(idx)
+	m, marked := l.filledClean[idx]
+	return ok && marked && v == l.chunkVersion(idx) && l.head.Chunks[idx] == m.ref
+}
+
+// shadowCommit is the record's E6: the HEAD just installed names every
+// captured chunk's hash at its captured version.
+func (l *chunkLayerImpl) shadowCommit(captured []capturedChunk, versions map[uint64]uint64) {
+	sh := l.shadow
+	if sh == nil {
+		return
+	}
+	for _, c := range captured {
+		if v, ok := versions[c.idx]; ok {
+			c.version = v
+			sh.commit(c, func() uint64 { return l.chunkVersion(c.idx) })
+		}
+	}
+}
+
 func (l *chunkLayerImpl) recordCapturedEqualMarks(captured []capturedChunk, versions map[uint64]uint64, head chunkHead) {
 	for _, c := range captured {
 		if v, ok := versions[c.idx]; ok {
@@ -1022,6 +1147,12 @@ func (l *chunkLayerImpl) captureLocked(ctx context.Context, detach bool) (res ch
 	for idx := range candidates {
 		if l.knownEqualToHeadLocked(idx) {
 			delete(candidates, idx)
+		}
+	}
+	if sh := l.shadow; sh != nil {
+		miss, extra := sh.check(candidates, l.shadowExemptLocked, l.testShadowCheck != nil)
+		if hook := l.testShadowCheck; hook != nil {
+			hook(miss, extra)
 		}
 	}
 	// A staged chunk stands for the barrier copy while no write reached
@@ -1264,6 +1395,7 @@ func (l *chunkLayerImpl) captureLocked(ctx context.Context, detach bool) (res ch
 		l.cutPhase("settle")
 		next.Gen = gen
 		finishCapturedCut(next, h, changed, newKeys)
+		l.shadowCommit(captured, capturedVersions)
 		persistCapturedMap(capturedVersions)
 		return l.cutDone(chunkCutResult{H: h, Head: copyHead(next), FullHash: all}, detach), nil
 	}
@@ -1304,6 +1436,7 @@ func (l *chunkLayerImpl) captureLocked(ctx context.Context, detach bool) (res ch
 	if sameProposal(cur, next) {
 		st.CASResult = "resolved-by-reread"
 		finishCapturedCut(cur, h, changed, newKeys)
+		l.shadowCommit(captured, capturedVersions)
 		persistCapturedMap(capturedVersions)
 		return l.cutDone(chunkCutResult{H: h, Head: copyHead(cur), FullHash: all}, detach), nil
 	}
@@ -1320,8 +1453,12 @@ func (l *chunkLayerImpl) captureLocked(ctx context.Context, detach bool) (res ch
 		return chunkCutResult{}, errors.Join(errChunkLayerFenced, casErr)
 	}
 	l.stMu.Lock()
-	l.head = copyHead(cur)
+	foreign := l.adoptHeadLocked(cur)
 	l.stMu.Unlock()
+	if foreign != nil {
+		l.abortCOW(errChunkLayerFenced)
+		return chunkCutResult{}, errors.Join(foreign, casErr)
+	}
 	// HEAD moved past the CAS's base without it, and not to a holder that
 	// supersedes this one: a head conflict, whatever error the CAS returned.
 	if !errors.Is(casErr, errChunkHeadPrecondition) {
@@ -1422,7 +1559,9 @@ func (l *chunkLayerImpl) SettleDetach(ctx context.Context) (settled detachSettle
 		l.head = copyHead(cur)
 		return detachFenced, chunkCutResult{}, nil
 	default:
-		l.head = copyHead(cur)
+		if l.adoptHeadLocked(cur) != nil {
+			return detachFenced, chunkCutResult{}, nil
+		}
 		return detachNotPublished, chunkCutResult{}, nil
 	}
 }
@@ -1618,9 +1757,45 @@ func (l *chunkLayerImpl) resolvePending(ctx context.Context) (err error) {
 	default:
 		// HEAD moved past the unresolved CAS's base without it: that CAS
 		// can never land.
-		l.head = copyHead(cur)
+		return l.adoptHeadLocked(cur)
 	}
 	return nil
+}
+
+// errChunkForeignRoot fences a layer whose HEAD moved, without superseding
+// it, to a chunk root it did not propose. The only writers that may move
+// HEAD past this holder without superseding it write metadata (snapshot
+// delete, cleaning) and keep the root: every chunk the layer holds clean
+// still has the bytes HEAD names. A changed root breaks that, so the layer
+// stops publishing rather than serve chunks it calls clean against a root
+// that no longer names them.
+var errChunkForeignRoot = fmt.Errorf("%w: HEAD moved to a chunk root this holder did not propose, without superseding it", errChunkLayerFenced)
+
+// adoptHeadLocked installs a HEAD that moved past this holder's base
+// without superseding it and is not its own proposal. Its chunk root must be
+// the one the layer holds; otherwise the layer is fenced
+// (errChunkForeignRoot). Caller holds stMu.
+func (l *chunkLayerImpl) adoptHeadLocked(cur chunkHead) error {
+	same := sameChunkRoot(l.head.Chunks, cur.Chunks)
+	l.head = copyHead(cur)
+	if !same {
+		l.fenced = true
+		log.Printf("level=WARN storage: chunk layer fenced: HEAD gen %d moved the chunk root without superseding holder %q epoch %d", cur.Gen, l.cfg.Holder, l.cfg.Epoch)
+		return errChunkForeignRoot
+	}
+	return nil
+}
+
+func sameChunkRoot(a, b map[uint64]chunkRef) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for idx, ra := range a {
+		if rb, ok := b[idx]; !ok || rb != ra {
+			return false
+		}
+	}
+	return true
 }
 
 // recordCut updates the cumulative counters after one cut attempt.
@@ -1928,6 +2103,9 @@ func (l *chunkLayerImpl) EvictChunk(idx uint64) error {
 		delete(l.localBlocks, first+i)
 	}
 	l.presenceVer++
+	if sh := l.shadow; sh != nil {
+		sh.evict(idx)
+	}
 	l.stMu.Unlock()
 	return l.persistPresence()
 }

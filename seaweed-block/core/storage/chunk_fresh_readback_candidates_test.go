@@ -271,9 +271,7 @@ func TestABaseInstallAfterCleanFillsEndsTheirRecords(t *testing.T) {
 func unknownFilledVolume(t *testing.T) (*WALStore, *chunkLayerImpl, *fakeChunkRemote) {
 	t.Helper()
 	s, l, f := filledFreshVolume(t)
-	l.stMu.Lock()
-	l.filledClean = map[uint64]filledMark{}
-	l.stMu.Unlock()
+	forgetMarksAsARestart(t, l)
 	return s, l, f
 }
 

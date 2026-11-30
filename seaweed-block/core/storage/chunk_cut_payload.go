@@ -103,6 +103,9 @@ func (l *chunkLayerImpl) streamCutPayloads(ctx context.Context, batch []uint64, 
 // from there (the same mark the cut records for all of them after the
 // compare loop).
 func (l *chunkLayerImpl) markEqualNow(c capturedChunk, head chunkHead) {
+	if sh := l.shadow; sh != nil {
+		sh.hashed(c, func() uint64 { return l.chunkVersion(c.idx) }, head)
+	}
 	ref, had := head.Chunks[c.idx]
 	if (c.zero && !had) || unchangedFromHead(c, ref, had) {
 		l.stMu.Lock()

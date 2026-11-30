@@ -97,6 +97,9 @@ type chunkRecordRuntime struct {
 
 	maxEntries int
 	maxAge     time.Duration
+	// noPages keeps the record in memory only: no page is written, an
+	// evict's included (the engine's shadow until pages are wired).
+	noPages bool
 
 	testBeforePageWrite func(seg uint64) // tests only: runs outside mu, under pubMu, before a page write
 
@@ -149,11 +152,35 @@ func (r *chunkRecordRuntime) Kind(chunk uint64) chunkkernel.Kind {
 // Apply runs one kernel event on a chunk. hash is the evidence the event
 // carries (the chunk's hash for Hash and Fill, the captured hash for Commit).
 func (r *chunkRecordRuntime) Apply(chunk uint64, ev chunkkernel.Event, arg chunkkernel.Arg, hash *[32]byte) (chunkkernel.Effect, error) {
+	eff, _, err := r.ApplyIf(chunk, ev, func(chunkkernel.Kind) chunkkernel.Arg { return arg }, hash, nil)
+	return eff, err
+}
+
+// ApplyIf is Apply with the shell's premise checked under the record's lock:
+// cond (nil for none) decides from the chunk's state, and whatever shell
+// fact it reads, whether the event happens at all, and argFor chooses the
+// argument from the state. A shell event that changes the chunk (a write)
+// changes the fact cond reads (its version) inside its own cond, so an event
+// guarded by cond either sees that change and is skipped, or lands before it.
+// ok reports whether cond held. The callbacks run under r.mu: they may read
+// and bump atomics only, take no other lock (the caller may hold stMu: stMu
+// is taken before r.mu, never after), do no I/O and never call the record.
+func (r *chunkRecordRuntime) ApplyIf(chunk uint64, ev chunkkernel.Event, argFor func(chunkkernel.Kind) chunkkernel.Arg, hash *[32]byte, cond func(chunkkernel.Kind) bool) (eff chunkkernel.Effect, ok bool, err error) {
 	r.mu.Lock()
 	if chunk >= r.chunks {
 		r.mu.Unlock()
-		return chunkkernel.None, fmt.Errorf("storage: chunk record: chunk %d out of range", chunk)
+		return chunkkernel.None, false, fmt.Errorf("storage: chunk record: chunk %d out of range", chunk)
 	}
+	if cond != nil && !cond(r.kinds[chunk]) {
+		r.mu.Unlock()
+		return chunkkernel.None, false, nil
+	}
+	eff, err = r.applyLocked(chunk, ev, argFor(r.kinds[chunk]), hash)
+	return eff, err == nil, err
+}
+
+// applyLocked steps the kernel with r.mu held and releases it.
+func (r *chunkRecordRuntime) applyLocked(chunk uint64, ev chunkkernel.Event, arg chunkkernel.Arg, hash *[32]byte) (chunkkernel.Effect, error) {
 	res, eff, err := chunkkernel.Step(chunkkernel.State{Kind: r.kinds[chunk]}, ev, arg)
 	if err != nil {
 		r.mu.Unlock()
@@ -190,7 +217,7 @@ func (r *chunkRecordRuntime) Apply(chunk uint64, ev chunkkernel.Event, arg chunk
 		r.changes[seg]++
 	}
 	r.mu.Unlock()
-	if eff == chunkkernel.PageBeforeBytes {
+	if eff == chunkkernel.PageBeforeBytes && !r.noPages {
 		r.pubMu.Lock()
 		defer r.pubMu.Unlock()
 		if err := r.writeSegmentLocked(seg); err != nil {
@@ -258,6 +285,9 @@ func (r *chunkRecordRuntime) Flush() error {
 // position and the positions at which still-dirty pages went dirty, when it
 // is above the G already written. pubMu is held.
 func (r *chunkRecordRuntime) writeHeaderLocked() error {
+	if r.noPages {
+		return nil
+	}
 	r.mu.Lock()
 	g := r.appliedPos()
 	for seg := range r.dirtyVer {
@@ -283,6 +313,9 @@ func (r *chunkRecordRuntime) writeHeaderLocked() error {
 // is snapshotted under mu, valid through the applied position read with it,
 // and written outside mu; its trigger state is reset by what was taken.
 func (r *chunkRecordRuntime) writeSegmentLocked(seg uint64) error {
+	if r.noPages {
+		return nil
+	}
 	r.mu.Lock()
 	ver := r.dirtyVer[seg]
 	if ver == r.writtenVer[seg] {
