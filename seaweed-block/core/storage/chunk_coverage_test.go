@@ -120,47 +120,66 @@ func TestChunkCoverageCheckpointKeepsAllAcrossAPageBoundary(t *testing.T) {
 	}
 }
 
-func TestChunkCoverageNewEpochDoesNotReplayClearedLocalWork(t *testing.T) {
-	s, path := newMappedCheckpointStoreV3(t)
+func TestChunkCoverageMarkedEpochNeverReseedsPresence(t *testing.T) {
+	for _, want := range []uint64{6, 7, 8} {
+		t.Run(fmt.Sprint(want), func(t *testing.T) {
+			s, _ := newMappedCheckpointStoreV3(t)
+			s.HoldExtentDrainUntilChunkLayer()
+			if _, err := s.Recover(); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.InitializeChunkCoverage(context.Background(), 7, func(uint64, uint64) (ChunkCoverageSeed, error) { return ChunkCoverageSeed{}, nil }, coverageNoPages); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := s.Write(1, make([]byte, 4096)); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := s.Sync(); err != nil {
+				t.Fatal(err)
+			}
+			before := s.v3.pub.current()
+			seeds, pages := 0, 0
+			err := s.InitializeChunkCoverage(context.Background(), want, func(uint64, uint64) (ChunkCoverageSeed, error) { seeds++; return ChunkCoverageSeed{All: true}, nil }, func(view ChunkCoverageReader) error {
+				pages++
+				if c, p, err := view.Coverage(0); err != nil || c != CoverageSome || p != 1 {
+					t.Fatalf("bitmap view %d/%d %v", c, p, err)
+				}
+				return nil
+			})
+			if seeds != 0 {
+				t.Fatalf("read presence after marker: %d", seeds)
+			}
+			if want == 7 {
+				if err != nil || pages != 1 {
+					t.Fatalf("same epoch did not rebuild from bitmap: %v pages=%d", err, pages)
+				}
+			} else {
+				var mismatch *ChunkCoverageEpochMismatchError
+				if !errors.As(err, &mismatch) || mismatch.StoredEpoch != 7 || mismatch.RequestedEpoch != want || pages != 0 || before != s.v3.pub.current() {
+					t.Fatalf("epoch mismatch not typed/unchanged: %v pages=%d", err, pages)
+				}
+			}
+			if c, p, err := s.Coverage(0); err != nil || c != CoverageSome || p != 1 {
+				t.Fatalf("marked bits changed: %d/%d %v", c, p, err)
+			}
+		})
+	}
+}
+
+func TestChunkCoverageMarkerWithoutBitmapCannotReadPresence(t *testing.T) {
+	s, _ := newMappedCheckpointStoreV3(t)
 	s.HoldExtentDrainUntilChunkLayer()
 	if _, err := s.Recover(); err != nil {
 		t.Fatal(err)
 	}
-	empty := func(chunk, blocks uint64) (ChunkCoverageSeed, error) { return ChunkCoverageSeed{}, nil }
-	if err := s.InitializeChunkCoverage(context.Background(), 7, empty, coverageNoPages); err != nil {
+	if err := s.FenceChunkStateUpgrade(7); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.Write(1, make([]byte, 4096)); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := s.Sync(); err != nil {
-		t.Fatal(err)
-	}
-	if err := s.InitializeChunkCoverage(context.Background(), 8, empty, coverageNoPages); err != nil {
-		t.Fatal(err)
-	}
-	crashStore(t, s)
-	next, err := openWALStoreV3MapInternalForTest(path, true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	next.HoldExtentDrainUntilChunkLayer()
-	next.DisableAutoFlushForRecoveryTest()
-	t.Cleanup(func() { next.Close() })
-	if _, err := next.Recover(); err != nil {
-		t.Fatal(err)
-	}
-	if coverage, pos, err := next.Coverage(0); err != nil || coverage != CoverageNone || pos != 1 {
-		t.Fatalf("old epoch resurrected: %d/%d %v", coverage, pos, err)
-	}
-	if _, err := next.Write(2, make([]byte, 4096)); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := next.Sync(); err != nil {
-		t.Fatal(err)
-	}
-	if coverage, pos, err := next.Coverage(0); err != nil || coverage != CoverageSome || pos != 2 {
-		t.Fatalf("new work missing: %d/%d %v", coverage, pos, err)
+	before := s.v3.pub.current()
+	seeds, pages := 0, 0
+	err := s.InitializeChunkCoverage(context.Background(), 7, func(uint64, uint64) (ChunkCoverageSeed, error) { seeds++; return ChunkCoverageSeed{All: true}, nil }, func(ChunkCoverageReader) error { pages++; return nil })
+	if !errors.Is(err, ErrChunkCoverageUnavailable) || seeds != 0 || pages != 0 || before != s.v3.pub.current() {
+		t.Fatalf("marked legacy map read presence: err=%v seed=%d pages=%d", err, seeds, pages)
 	}
 }
 

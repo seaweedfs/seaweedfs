@@ -20,6 +20,14 @@ const (
 // initialized. An old presence cache is not evidence for this answer.
 var ErrChunkCoverageUnavailable = errors.New("storage: durable chunk coverage unavailable; initialize the bitmap before using coverage")
 
+// ChunkCoverageEpochMismatchError refuses upgrade seeding across a marked
+// local-work epoch. Attach-after-move, not legacy presence, owns that transition.
+type ChunkCoverageEpochMismatchError struct{ StoredEpoch, RequestedEpoch uint64 }
+
+func (e *ChunkCoverageEpochMismatchError) Error() string {
+	return fmt.Sprintf("storage: chunk coverage epoch %d differs from requested epoch %d; attach-after-move must establish the epoch", e.StoredEpoch, e.RequestedEpoch)
+}
+
 // ChunkCoverageSeed supplies the legacy local blocks of a chunk during the
 // one-way upgrade. Blocks are offsets within the chunk. All avoids enumerating
 // every block of a wholly local chunk; All and Blocks must not both be set.
@@ -96,7 +104,8 @@ func (s *WALStore) Coverage(chunk uint64) (LocalCoverage, uint64, error) {
 // InitializeChunkCoverage runs before chunk attachment, with extent draining
 // held and recovery complete. The seed reads no guest bytes; it describes the
 // legacy presence and recovered local blocks. A completed same-epoch call is
-// idempotent. A later epoch may clear old local work through an empty seed.
+// idempotent. After a marker, presence is never seeded again; a different
+// epoch is refused because attach-after-move owns that transition.
 // The bitmap pages are persisted first; preparePages then receives an immutable
 // view and must persist the matching chunk-record pages. Only after it succeeds
 // does the store publish both descriptor slots. The caller writes the record's
@@ -130,9 +139,15 @@ func (s *WALStore) InitializeChunkCoverage(ctx context.Context, epoch uint64, se
 		s.mu.RUnlock()
 		return fmt.Errorf("%w: initialize coverage during BASE install or reset", errDescriptorTransition)
 	}
-	if current.LocalWorkEpoch > epoch {
-		s.mu.RUnlock()
-		return fmt.Errorf("%w: coverage epoch moved backwards", errDescriptorTransition)
+	if current.ChunkStateFormat != 0 {
+		if current.LocalWorkEpoch != epoch {
+			s.mu.RUnlock()
+			return &ChunkCoverageEpochMismatchError{StoredEpoch: current.LocalWorkEpoch, RequestedEpoch: epoch}
+		}
+		if current.MapFormatID != mapFormatIDCoverage {
+			s.mu.RUnlock()
+			return ErrChunkCoverageUnavailable
+		}
 	}
 	position := v.wack.Load()
 	if s.nextLSN-1 != position {

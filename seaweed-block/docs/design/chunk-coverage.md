@@ -20,11 +20,13 @@ A same-epoch retry reuses the recovered bitmap and calls preparePages again.
 An active BASE install or descriptor reset refuses before calling either
 callback or publishing any candidate.
 
-A later epoch may seed an empty map. Each chunk position is raised to the
-acknowledged frontier at the reset. Retained WAL records at or below that
-position cannot reintroduce dropped bits; newer records do introduce bits.
-This is the store boundary for Drop followed by FinishAttach, not a daemon
-upgrade caller. Failed or uncertain descriptor publication retains the existing
+Presence is evidence only before the marker. Once marked at this epoch, the
+initializer never calls seed: it rebuilds pages from the recovered bitmap. A
+marked store without a readable initialized bitmap refuses as unavailable.
+A marker at another epoch returns `ChunkCoverageEpochMismatchError` before
+calling either callback or writing storage. Attach-after-move owns Drop and
+the new epoch; this initialization API cannot reset or reseed a marked store.
+Failed or uncertain descriptor publication retains the existing
 fault latch and requires reopening.
 
 ## Map format 2
