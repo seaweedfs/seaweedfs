@@ -3,12 +3,16 @@
 package chunkkernel
 
 import (
+	"crypto/sha256"
 	_ "embed"
 	"fmt"
 	"strings"
 )
 
 const Version = "chunk-kernel/2"
+
+// SHA256 of the model export; a model revision must update this pin with the table.
+const tableSHA256 = "b0324908925b5c99ae5f749a498e0c006ca54b9a26fa99a0a0fec8411f1bb1b5"
 
 type Kind string
 
@@ -88,11 +92,14 @@ type transition struct {
 	effect Effect
 }
 
-//go:embed testdata/chunk-kernel-2.tsv
+//go:embed chunk-kernel-2.tsv
 var exportedTable string
 var transitions = loadTable()
 
 func loadTable() map[edge]transition {
+	if fmt.Sprintf("%x", sha256.Sum256([]byte(exportedTable))) != tableSHA256 {
+		panic("chunk kernel: exported table SHA256 mismatch")
+	}
 	table := map[edge]transition{}
 	version := ""
 	for _, line := range strings.Split(exportedTable, "\n") {
@@ -122,6 +129,10 @@ func loadTable() map[edge]transition {
 	return table
 }
 
+// Step performs one fixed-table lookup, with no volume-sized work or I/O.
+// Table verification and parsing happen once at package initialization. A refusal
+// allocates the typed caller-defect error.
+//
 // Step reads the exported model table. Refused edges and inputs outside its
 // domain return a typed caller defect, the input state and no effect.
 //

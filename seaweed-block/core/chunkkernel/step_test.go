@@ -9,7 +9,7 @@ import (
 )
 
 func TestExportedModelEdges(t *testing.T) {
-	f, err := os.Open("testdata/chunk-kernel-2.tsv")
+	f, err := os.Open("chunk-kernel-2.tsv")
 	if err != nil {
 		t.Fatal(err)
 	}
