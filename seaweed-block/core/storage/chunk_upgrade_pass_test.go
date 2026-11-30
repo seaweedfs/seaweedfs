@@ -208,7 +208,7 @@ func TestUpgradePassRewindAfterARebuiltPage(t *testing.T) {
 		delete(v.durable, c)
 	}
 	v.mu.Unlock()
-	if err := p.Rewind(40); err != nil {
+	if err := p.Rewind(40, nil); err != nil {
 		t.Fatal(err)
 	}
 	if c, _ := readUpgradePassCursor(dir, 7); c.Next != 40 {
@@ -281,7 +281,7 @@ func TestUpgradePassFailedRewindKeepsAdmissionClosed(t *testing.T) {
 		t.Fatal(err)
 	}
 	p.dir = blocked // the cursor write fails
-	if err := p.Rewind(40); err == nil {
+	if err := p.Rewind(40, nil); err == nil {
 		t.Fatal("the control needs a failed cursor write")
 	}
 	if err := p.Admit(); err == nil {
@@ -335,7 +335,7 @@ func TestUpgradePassOneRunAndRewindDuringACompare(t *testing.T) {
 		delete(v.durable, c)
 	}
 	v.mu.Unlock()
-	if err := p.Rewind(20); err != nil {
+	if err := p.Rewind(20, nil); err != nil {
 		t.Fatal(err)
 	}
 	release.Do(func() { close(resume) })
@@ -373,11 +373,11 @@ func TestUpgradePassAFailedRewindIsKeptByTheNext(t *testing.T) {
 		t.Fatal(err)
 	}
 	p.dir = blocked
-	if err := p.Rewind(20); err == nil {
+	if err := p.Rewind(20, nil); err == nil {
 		t.Fatal("the control needs a failed cursor write")
 	}
 	p.dir = dir
-	if err := p.Rewind(60); err != nil {
+	if err := p.Rewind(60, nil); err != nil {
 		t.Fatal(err)
 	}
 	c, err := readUpgradePassCursor(dir, 7)
@@ -513,13 +513,17 @@ func TestUpgradePassCursorRuleUnderInterleavings(t *testing.T) {
 			case 2, 3: // a page is damaged; the rebuild rewinds, then writes the page only on success
 				pg := uint64(rng.Intn(chunks / passPage))
 				for c := pg * passPage; c < (pg+1)*passPage; c++ {
-					v.known[c], v.durable[c], v.damaged[c] = false, false, true
+					v.durable[c], v.damaged[c] = false, true // the page is lost on disk
 				}
 				fail := rng.Intn(3) == 0
 				if fail {
 					p.dir = blocked
 				}
-				err := p.Rewind(pg * passPage)
+				err := p.Rewind(pg*passPage, func() {
+					for c := pg * passPage; c < (pg+1)*passPage; c++ {
+						v.known[c] = false // rebuilt in memory: unknown
+					}
+				})
 				p.dir = dir
 				if err == nil {
 					for c := pg * passPage; c < (pg+1)*passPage; c++ {
@@ -534,7 +538,7 @@ func TestUpgradePassCursorRuleUnderInterleavings(t *testing.T) {
 				p = open()
 				for pg := uint64(0); pg < chunks/passPage; pg++ {
 					if v.damaged[pg*passPage] {
-						if err := p.Rewind(pg * passPage); err == nil {
+						if err := p.Rewind(pg*passPage, nil); err == nil {
 							for c := pg * passPage; c < (pg+1)*passPage; c++ {
 								v.damaged[c] = false
 							}
@@ -582,7 +586,7 @@ func TestUpgradePassRewindWritesNoCursorPastTheWrittenPages(t *testing.T) {
 		delete(v.durable, c)
 	}
 	p.dir = blocked
-	if err := p.Rewind(20); err == nil {
+	if err := p.Rewind(20, nil); err == nil {
 		t.Fatal("the control needs a failed cursor write")
 	}
 	p.dir = dir
@@ -596,7 +600,7 @@ func TestUpgradePassRewindWritesNoCursorPastTheWrittenPages(t *testing.T) {
 		return v.compare(c, ch)
 	}
 	_ = p.Run(ctx)
-	if err := p.Rewind(60); err != nil {
+	if err := p.Rewind(60, nil); err != nil {
 		t.Fatal(err)
 	}
 	c, err := readUpgradePassCursor(dir, 7)
@@ -649,7 +653,7 @@ func TestUpgradePassRewindWaitsForAPageWriteInFlight(t *testing.T) {
 		t.Fatal("the page write never started")
 	}
 	rewound := make(chan error, 1)
-	go func() { rewound <- p.Rewind(20) }()
+	go func() { rewound <- p.Rewind(20, nil) }()
 	select {
 	case err := <-rewound:
 		t.Fatalf("Rewind returned (%v) while a page write was in flight", err)

@@ -111,6 +111,13 @@ const noRewind = ^uint64(0)
 // next open). A rebuilt page is written by the caller only after Rewind has
 // returned nil.
 //
+// THE PAGE LOCK. pageMu is held across a write-through (the publication of an
+// outstanding rewind, the page write, the cursor that follows it) and across
+// a rewind (the caller's rebuild in memory, the rewind's publication). So no
+// page write is in flight while a rewind is being made or is unpublished:
+// a page write never carries a rebuilt page's unknown chunks under a cursor
+// past them.
+//
 // Every field after construction is guarded by mu.
 type upgradePass struct {
 	dir     string
@@ -122,6 +129,8 @@ type upgradePass struct {
 	// persisted cursors.
 	interval     time.Duration
 	persistEvery uint64
+
+	pageMu sync.Mutex // see THE PAGE LOCK; taken before mu
 
 	mu      sync.Mutex
 	cur     upgradePassCursor // the persisted cursor
@@ -176,11 +185,18 @@ func (p *upgradePass) Hurry() func() {
 }
 
 // Rewind moves the pass back to chunk (the first chunk of a page rebuilt
-// after damage). Admission closes and the rewind is recorded as outstanding
-// before the cursor is written; a failed write keeps it outstanding, so every
-// later write (and every page write) honours it. The caller writes the
-// rebuilt page only after Rewind returns nil.
-func (p *upgradePass) Rewind(chunk uint64) error {
+// after damage). It waits for a page write in flight, then runs rebuild (the
+// caller's rebuild of the page in memory; nil for none) under the page lock.
+// Admission closes and the rewind is recorded as outstanding before the
+// cursor is written; a failed write keeps it outstanding, so every later
+// write (and every page write) honours it. The caller writes the rebuilt page
+// only after Rewind returns nil.
+func (p *upgradePass) Rewind(chunk uint64, rebuild func()) error {
+	p.pageMu.Lock()
+	defer p.pageMu.Unlock()
+	if rebuild != nil {
+		rebuild()
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if chunk >= p.next && chunk >= p.cur.Next && p.rew == noRewind {
@@ -222,6 +238,8 @@ func (p *upgradePass) publishLocked(addPending bool) error {
 // advance writes through the walk position and then the cursor. An
 // outstanding rewind is published first; until it is, no page is written.
 func (p *upgradePass) advance() error {
+	p.pageMu.Lock()
+	defer p.pageMu.Unlock()
 	p.mu.Lock()
 	if p.rew != noRewind {
 		if err := p.publishLocked(false); err != nil {
