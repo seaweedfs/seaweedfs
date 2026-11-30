@@ -99,3 +99,19 @@ func TestTopicConfCachedNoLongerThanTheSettleWindow(t *testing.T) {
 	assert.Equal(t, now.Add(ttl), cacheExpiry(now, ttl, now.Add(time.Minute)), "deadline past the TTL")
 	assert.Equal(t, now.Add(ttl), cacheExpiry(now, ttl, now.Add(-time.Second)), "settled")
 }
+
+// The balancer records an assignment the broker acknowledged, so a stopping
+// broker must refuse it rather than drop the partition and report success.
+func TestStoppingBrokerRefusesAssignment(t *testing.T) {
+	b := newUnelectedBroker()
+	b.localTopicManager = topic.NewLocalTopicManager()
+	b.localTopicManager.Shutdown()
+
+	_, err := b.AssignTopicPartitions(context.Background(), &mq_pb.AssignTopicPartitionsRequest{
+		Topic: &schema_pb.Topic{Namespace: "test", Name: "t"},
+		BrokerPartitionAssignments: []*mq_pb.BrokerPartitionAssignment{
+			{Partition: &schema_pb.Partition{RingSize: 2520, RangeStop: 2520}},
+		},
+	})
+	assert.Equal(t, codes.Unavailable, status.Code(err))
+}
