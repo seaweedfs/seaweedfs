@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path"
 	"testing"
@@ -84,6 +85,9 @@ func readFlags(t *testing.T, name string, data []byte) map[int64]*bool {
 			out[id] = flag
 		}
 		if err != nil {
+			if err != io.EOF {
+				t.Fatalf("%s: read rows: %v", name, err)
+			}
 			break
 		}
 	}
@@ -284,6 +288,9 @@ func TestCompactMergesNonDictionaryInt32AndDateColumns(t *testing.T) {
 				}
 			}
 			if err != nil {
+				if err != io.EOF {
+					t.Fatalf("%s: read rows: %v", name, err)
+				}
 				break
 			}
 		}
