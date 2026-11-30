@@ -642,3 +642,51 @@ func TestACreateKeepsTheStagesItDoesNotCover(t *testing.T) {
 		t.Errorf("stage at the location of the stage a commit did not take: %d, want 409", code)
 	}
 }
+
+func TestAnAssignedStageBacksOutOfARacingStage(t *testing.T) {
+	t.Setenv("ICEBERG_ENABLE_STAGE_CREATE", "true")
+	const bucket = "warehouse"
+	fc := &claimRaceFiler{memFiler: newMemFiler()}
+	seedNamespace(fc.memFiler, bucket, "finance", "alice")
+	s := NewServer(fc, nil)
+	create := func(body string) int {
+		w := httptest.NewRecorder()
+		s.handleCreateTable(w, newCreateTableRequest(t, bucket, "finance", body, "alice"))
+		return w.Code
+	}
+	if code := create(`{"name":"a","stage-create":true}`); code != http.StatusOK {
+		t.Fatalf("stage at an assigned location: %d", code)
+	}
+	if code := create(`{"name":"b","stage-create":true}`); code != http.StatusOK {
+		t.Fatalf("second stage at an assigned location: %d", code)
+	}
+
+	t.Setenv("ICEBERG_WAREHOUSE", "s3://warehouse/finance/base")
+	markers := seedStageDirs(fc.memFiler, bucket, "finance")
+	raced := false
+	fc.onCreate = func(p string) bool {
+		if path.Dir(p) != path.Join(markers, "orders") {
+			return false
+		}
+		live, _ := json.Marshal(stageCreateMarker{
+			TableUUID: uuid.NewString(),
+			Location:  "s3://warehouse/finance/base",
+			ExpiresAt: time.Now().UTC().Add(time.Hour).Format(time.RFC3339Nano),
+		})
+		fc.seed(path.Join(markers, "outer"), &filer_pb.Entry{Name: "outer", IsDirectory: true})
+		fc.seed(path.Join(markers, "outer", "o.json"), &filer_pb.Entry{Name: "o.json", Content: live})
+		raced = true
+		return true
+	}
+	if code := create(`{"name":"orders","stage-create":true}`); code != http.StatusConflict {
+		t.Errorf("stage assigned under a racing stage: %d, want 409", code)
+	}
+	if !raced {
+		t.Fatal("the race never ran")
+	}
+	for p := range fc.entries {
+		if strings.HasPrefix(p, path.Join(markers, "orders")+"/") {
+			t.Errorf("a stage that backed out left %s", p)
+		}
+	}
+}

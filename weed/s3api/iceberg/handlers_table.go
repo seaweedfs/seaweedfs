@@ -293,14 +293,12 @@ func (s *Server) handleCreateTable(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusInternalServerError, "InternalServerError", "Failed to save stage-create marker")
 			return
 		}
-		if clientLocation != "" {
-			if reqErr := s.checkFreshLocation(r.Context(), bucketName, namespace, tableName, metadataPath, location, tableUUID.String(), true); reqErr != nil {
-				if err := s.deleteStageCreate(r.Context(), bucketName, namespace, tableName, tableUUID); err != nil {
-					glog.V(1).Infof("Iceberg: failed to remove stage-create for %s.%s: %v", flattenNamespacePath(namespace), tableName, err)
-				}
-				writeError(w, reqErr.status, reqErr.errType, reqErr.message)
-				return
+		if reqErr := s.checkFreshLocation(r.Context(), bucketName, namespace, tableName, metadataPath, location, tableUUID.String(), true); reqErr != nil {
+			if err := s.deleteStageCreate(r.Context(), bucketName, namespace, tableName, tableUUID); err != nil {
+				glog.V(1).Infof("Iceberg: failed to remove stage-create for %s.%s: %v", flattenNamespacePath(namespace), tableName, err)
 			}
+			writeError(w, reqErr.status, reqErr.errType, reqErr.message)
+			return
 		}
 		// The staged table is not registered yet, so there is nothing to
 		// authorize an update against; the create gate above is the write
