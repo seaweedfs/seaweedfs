@@ -113,9 +113,12 @@ func TestKvBatchGetReadsItsKeysInOneRequest(t *testing.T) {
 	}
 }
 
-// oneByOne hides the store's batch read, which leaves a listing to read each
-// hard link record as its entry arrives.
+// oneByOne serves a batch read with a get for each key.
 type oneByOne struct{ filer.FilerStore }
+
+func (s oneByOne) KvBatchGet(ctx context.Context, keys [][]byte) (map[string][]byte, error) {
+	return filer.KvGetEach(ctx, s.KvGet, keys, 1)
+}
 
 // A page of hard-linked names costs one request for their records, where it
 // cost one for each name.

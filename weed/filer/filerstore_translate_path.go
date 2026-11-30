@@ -154,6 +154,10 @@ func (t *FilerStorePathTranslator) KvPut(ctx context.Context, key []byte, value 
 func (t *FilerStorePathTranslator) KvGet(ctx context.Context, key []byte) (value []byte, err error) {
 	return t.actualStore.KvGet(ctx, key)
 }
+func (t *FilerStorePathTranslator) KvBatchGet(ctx context.Context, keys [][]byte) (values map[string][]byte, err error) {
+	return t.actualStore.KvBatchGet(ctx, keys)
+}
+
 func (t *FilerStorePathTranslator) KvDelete(ctx context.Context, key []byte) (err error) {
 	return t.actualStore.KvDelete(ctx, key)
 }

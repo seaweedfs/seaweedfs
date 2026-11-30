@@ -389,7 +389,7 @@ func (fsw *FilerStoreWrapper) ListDirectoryEntries(ctx context.Context, dirPath 
 		stats.FilerStoreHistogram.WithLabelValues(actualStore.GetName(), "list").Observe(time.Since(start).Seconds())
 	}()
 
-	listing := fsw.newHardLinkListing(ctx, actualStore, eachEntryFunc)
+	listing := fsw.newHardLinkListing(ctx, eachEntryFunc)
 	defer func() {
 		lastFileName, err = listing.finish(lastFileName, err)
 	}()
@@ -411,7 +411,7 @@ func (fsw *FilerStoreWrapper) ListDirectoryPrefixedEntries(ctx context.Context, 
 	if limit > math.MaxInt32-1 {
 		limit = math.MaxInt32 - 1
 	}
-	listing := fsw.newHardLinkListing(ctx, actualStore, eachEntryFunc)
+	listing := fsw.newHardLinkListing(ctx, eachEntryFunc)
 	defer func() {
 		lastFileName, err = listing.finish(lastFileName, err)
 	}()
@@ -568,6 +568,10 @@ func (fsw *FilerStoreWrapper) KvPut(ctx context.Context, key []byte, value []byt
 func (fsw *FilerStoreWrapper) KvGet(ctx context.Context, key []byte) (value []byte, err error) {
 	ctx = context.WithoutCancel(ctx)
 	return fsw.getDefaultStore().KvGet(ctx, key)
+}
+func (fsw *FilerStoreWrapper) KvBatchGet(ctx context.Context, keys [][]byte) (values map[string][]byte, err error) {
+	ctx = context.WithoutCancel(ctx)
+	return fsw.getDefaultStore().KvBatchGet(ctx, keys)
 }
 func (fsw *FilerStoreWrapper) KvDelete(ctx context.Context, key []byte) (err error) {
 	if err := ctx.Err(); err != nil {

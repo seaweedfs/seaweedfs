@@ -14,9 +14,10 @@ import (
 )
 
 // What a listing reads the store for besides the listing itself: the shared
-// record of every hard-linked entry. A store that reads KV keys in batches is
-// asked for the records of the waiting entries together; the caller of the
-// listing must not be able to tell, except by how long it takes.
+// record of every hard-linked entry. The store is asked for the records of the
+// waiting entries together; the caller of the listing must not be able to tell
+// that from a listing that reads each record as its entry arrives, except by
+// how long it takes.
 
 // rowListingStore hands over an entry of its own for each name it lists, as a
 // store that decodes rows does. It can fail a listing part of the way.
@@ -62,7 +63,7 @@ func (s *rowListingStore) ListDirectoryPrefixedEntries(ctx context.Context, dirP
 	}, eachEntryFunc)
 }
 
-// batchReadingStore also reads KV keys in batches.
+// batchReadingStore also records the batches it is asked for.
 type batchReadingStore struct {
 	*rowListingStore
 	batches  [][]string // the keys of each batch it was asked for
@@ -89,9 +90,9 @@ func (s *batchReadingStore) KvBatchGet(_ context.Context, keys [][]byte) (map[st
 	return values, nil
 }
 
-// linkListingStores returns the same directory in a store that reads records
-// one at a time and in one that reads them in batches, each with a count of
-// the single reads it serves.
+// linkListingStores returns the same directory in two stores, one to list with
+// oneAtATime and one that records its batches, each with a count of the single
+// reads it serves.
 func linkListingStores(t *testing.T, fill func(store *stubFilerStore)) (oneByOne *rowListingStore, oneReads *int, batched *batchReadingStore, batchedReads *int) {
 	t.Helper()
 	build := func() (*rowListingStore, *int) {
@@ -148,9 +149,31 @@ func see(entry *Entry) listed {
 	}
 }
 
-func listAll(t *testing.T, store FilerStore, dir string, startFileName string, limit int64) (entries []listed, lastFileName string) {
+type lister func(ctx context.Context, dir util.FullPath, startFileName string, limit int64, each ListEachEntryFunc) (string, error)
+
+// throughWrapper lists as the filer does.
+func throughWrapper(store FilerStore) lister {
+	return func(ctx context.Context, dir util.FullPath, startFileName string, limit int64, each ListEachEntryFunc) (string, error) {
+		return NewFilerStoreWrapper(store).ListDirectoryEntries(ctx, dir, startFileName, false, limit, each)
+	}
+}
+
+// oneAtATime lists reading each record as its entry arrives, and hands the
+// entry on before the store lists the next one.
+func oneAtATime(store FilerStore) lister {
+	fsw := NewFilerStoreWrapper(store)
+	return func(ctx context.Context, dir util.FullPath, startFileName string, limit int64, each ListEachEntryFunc) (string, error) {
+		return store.ListDirectoryEntries(ctx, dir, startFileName, false, limit, func(entry *Entry) (bool, error) {
+			fsw.maybeReadHardLink(ctx, entry)
+			filer_pb.AfterEntryDeserialization(entry.GetChunks())
+			return each(entry)
+		})
+	}
+}
+
+func listAll(t *testing.T, list lister, dir string, startFileName string, limit int64) (entries []listed, lastFileName string) {
 	t.Helper()
-	lastFileName, err := NewFilerStoreWrapper(store).ListDirectoryEntries(context.Background(), util.FullPath(dir), startFileName, false, limit, func(entry *Entry) (bool, error) {
+	lastFileName, err := list(context.Background(), util.FullPath(dir), startFileName, limit, func(entry *Entry) (bool, error) {
 		entries = append(entries, see(entry))
 		return true, nil
 	})
@@ -175,8 +198,8 @@ func mixedDirectory(t *testing.T) func(store *stubFilerStore) {
 func TestListingReadsHardLinkRecordsTogether(t *testing.T) {
 	oneByOne, oneReads, batched, batchedReads := linkListingStores(t, mixedDirectory(t))
 
-	want, wantLast := listAll(t, oneByOne, "/d", "", 100)
-	got, gotLast := listAll(t, batched, "/d", "", 100)
+	want, wantLast := listAll(t, oneAtATime(oneByOne), "/d", "", 100)
+	got, gotLast := listAll(t, throughWrapper(batched), "/d", "", 100)
 
 	require.Equal(t, []string{"a", "b", "c", "d", "e", "f", "g"}, namesOf(want))
 	require.Equal(t, listed{Name: "b", Size: 11, Mode: 0o600, Links: 2, Chunks: "7,0b"}, want[1], "a linked name lists what its record holds")
@@ -227,8 +250,8 @@ func TestListingKeepsItsOrderAcrossBatches(t *testing.T) {
 		}
 	})
 
-	want, _ := listAll(t, oneByOne, "/d", "", names+1)
-	got, lastFileName := listAll(t, batched, "/d", "", names+1)
+	want, _ := listAll(t, oneAtATime(oneByOne), "/d", "", names+1)
+	got, lastFileName := listAll(t, throughWrapper(batched), "/d", "", names+1)
 
 	require.Len(t, got, names)
 	require.Equal(t, want, got)
@@ -244,7 +267,7 @@ func TestListingKeepsItsOrderAcrossBatches(t *testing.T) {
 	const pageSize = hardLinkBatchSize + 100
 	var paged []listed
 	for start := ""; ; {
-		page, last := listAll(t, batched, "/d", start, pageSize)
+		page, last := listAll(t, throughWrapper(batched), "/d", start, pageSize)
 		paged = append(paged, page...)
 		if len(page) < pageSize {
 			break
@@ -260,7 +283,7 @@ func TestListingKeepsItsOrderAcrossBatches(t *testing.T) {
 // is given back has every one of them.
 func TestListingEndedByItsCallerContinuesFromWhereItEnded(t *testing.T) {
 	oneByOne, _, batched, _ := linkListingStores(t, mixedDirectory(t))
-	want, _ := listAll(t, oneByOne, "/d", "", 100)
+	want, _ := listAll(t, oneAtATime(oneByOne), "/d", "", 100)
 
 	for stopAt := 1; stopAt <= len(want); stopAt++ {
 		var got []listed
@@ -272,7 +295,7 @@ func TestListingEndedByItsCallerContinuesFromWhereItEnded(t *testing.T) {
 		require.Equal(t, want[:stopAt], got, "ended at entry %d", stopAt)
 		require.Equal(t, want[stopAt-1].Name, lastFileName, "ended at entry %d", stopAt)
 
-		rest, _ := listAll(t, batched, "/d", lastFileName, 100)
+		rest, _ := listAll(t, throughWrapper(batched), "/d", lastFileName, 100)
 		require.Equal(t, want[stopAt:], append([]listed{}, rest...), "continued after entry %d", stopAt)
 	}
 }
@@ -297,13 +320,13 @@ func TestListingReturnsItsCallersError(t *testing.T) {
 	}
 }
 
-// The records are then read one at a time, as from a store without batches.
+// The records are then read one at a time.
 func TestListingReadsRecordsOneByOneWhenTheBatchFails(t *testing.T) {
 	oneByOne, _, batched, batchedReads := linkListingStores(t, mixedDirectory(t))
 	batched.batchErr = errors.New("region unavailable")
 
-	want, _ := listAll(t, oneByOne, "/d", "", 100)
-	got, _ := listAll(t, batched, "/d", "", 100)
+	want, _ := listAll(t, oneAtATime(oneByOne), "/d", "", 100)
+	got, _ := listAll(t, throughWrapper(batched), "/d", "", 100)
 
 	require.Equal(t, want, got)
 	require.Equal(t, 4, *batchedReads)
@@ -315,7 +338,7 @@ func TestListingReadsRecordsOneByOneWhenTheBatchFails(t *testing.T) {
 func TestListingHandsOnWhatTheStoreListedBeforeItFailed(t *testing.T) {
 	oneByOne, _, batched, _ := linkListingStores(t, mixedDirectory(t))
 	broken := errors.New("iterator closed")
-	want, _ := listAll(t, oneByOne, "/d", "", 100)
+	want, _ := listAll(t, oneAtATime(oneByOne), "/d", "", 100)
 
 	for failAfter := 0; failAfter <= 6; failAfter++ {
 		batched.failAfter, batched.listErr = failAfter, broken
@@ -330,8 +353,8 @@ func TestListingHandsOnWhatTheStoreListedBeforeItFailed(t *testing.T) {
 }
 
 // listUntil lists dir and ends the listing at its entry numbered stopAt.
-func listUntil(store FilerStore, dir string, stopAt int) (entries []listed, lastFileName string, err error) {
-	lastFileName, err = NewFilerStoreWrapper(store).ListDirectoryEntries(context.Background(), util.FullPath(dir), "", false, 100000, func(entry *Entry) (bool, error) {
+func listUntil(list lister, dir string, stopAt int) (entries []listed, lastFileName string, err error) {
+	lastFileName, err = list(context.Background(), util.FullPath(dir), "", 100000, func(entry *Entry) (bool, error) {
 		entries = append(entries, see(entry))
 		return len(entries) < stopAt, nil
 	})
@@ -344,17 +367,17 @@ func listUntil(store FilerStore, dir string, stopAt int) (entries []listed, last
 // ends where the caller ended it, and its own failure is the one it gets.
 func TestListingEndedByItsCallerIsNotFailedByWhatTheStoreMetBehind(t *testing.T) {
 	oneByOne, _, batched, _ := linkListingStores(t, mixedDirectory(t))
-	want, _ := listAll(t, oneByOne, "/d", "", 100)
+	want, _ := listAll(t, oneAtATime(oneByOne), "/d", "", 100)
 	broken := errors.New("iterator closed")
 
 	// the store hands over a to e and then fails; b to e wait for their records
 	oneByOne.failAfter, oneByOne.listErr = 5, broken
 	batched.failAfter, batched.listErr = 5, broken
 	for stopAt := 1; stopAt <= 5; stopAt++ {
-		_, _, err := listUntil(oneByOne, "/d", stopAt)
+		_, _, err := listUntil(oneAtATime(oneByOne), "/d", stopAt)
 		require.NoError(t, err, "one at a time, ended at entry %d", stopAt)
 
-		got, lastFileName, err := listUntil(batched, "/d", stopAt)
+		got, lastFileName, err := listUntil(throughWrapper(batched), "/d", stopAt)
 		require.NoError(t, err, "ended at entry %d", stopAt)
 		require.Equal(t, want[:stopAt], got, "ended at entry %d", stopAt)
 		require.Equal(t, want[stopAt-1].Name, lastFileName, "ended at entry %d", stopAt)
@@ -392,8 +415,8 @@ func TestListingEndedByItsCallerIsNotFailedByTheStoresStepBehind(t *testing.T) {
 	batched.failStopAt, batched.stopErr = hardLinkBatchSize, broken
 
 	for _, stopAt := range []int{1, 10, hardLinkBatchSize - 1, hardLinkBatchSize, hardLinkBatchSize + 1, names} {
-		want, wantLast, wantErr := listUntil(oneByOne, "/d", stopAt)
-		got, gotLast, gotErr := listUntil(batched, "/d", stopAt)
+		want, wantLast, wantErr := listUntil(oneAtATime(oneByOne), "/d", stopAt)
+		got, gotLast, gotErr := listUntil(throughWrapper(batched), "/d", stopAt)
 
 		require.Equal(t, stopAt == hardLinkBatchSize, wantErr != nil, "one at a time, ended at entry %d", stopAt)
 		require.Equal(t, wantErr, gotErr, "ended at entry %d", stopAt)
@@ -404,17 +427,18 @@ func TestListingEndedByItsCallerIsNotFailedByTheStoresStepBehind(t *testing.T) {
 	}
 }
 
-// The records are in the default store. A directory another store lists keeps
-// the read per entry: nothing says that store's listing hands over entries
-// that can wait.
-func TestListingOfAPathSpecificStoreReadsRecordsOneByOne(t *testing.T) {
+// The records are in the default store, and a directory another store lists
+// reads them from there together too.
+func TestListingOfAPathSpecificStoreReadsRecordsTogether(t *testing.T) {
 	_, _, batched, batchedReads := linkListingStores(t, mixedDirectory(t))
 	other := &rowListingStore{stubFilerStore: newStubFilerStore()}
 	// the store keeps its paths without the prefix it is mounted at
-	other.entries["/d/n"] = &Entry{
-		FullPath:   "/d/n",
-		Attr:       Attr{Mode: 0o644},
-		HardLinkId: HardLinkId("link-x-0123456789"),
+	for _, name := range []string{"/d/m", "/d/n"} {
+		other.entries[name] = &Entry{
+			FullPath:   util.FullPath(name),
+			Attr:       Attr{Mode: 0o644},
+			HardLinkId: HardLinkId("link-x-0123456789"),
+		}
 	}
 	wrapper := NewFilerStoreWrapper(batched)
 	wrapper.AddPathSpecificStore("/other/", "other", other)
@@ -426,9 +450,12 @@ func TestListingOfAPathSpecificStoreReadsRecordsOneByOne(t *testing.T) {
 	})
 
 	require.NoError(t, err)
-	require.Equal(t, []listed{{Name: "n", Size: 11, Mode: 0o600, Links: 2, Chunks: "7,0b"}}, got)
-	require.Equal(t, 1, *batchedReads)
-	require.Empty(t, batched.batches)
+	linked := listed{Size: 11, Mode: 0o600, Links: 2, Chunks: "7,0b"}
+	m, n := linked, linked
+	m.Name, n.Name = "m", "n"
+	require.Equal(t, []listed{m, n}, got)
+	require.Zero(t, *batchedReads)
+	require.Equal(t, [][]string{{"link-x-0123456789"}}, batched.batches)
 }
 
 func namesOf(entries []listed) (names []string) {

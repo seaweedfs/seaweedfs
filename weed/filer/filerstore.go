@@ -46,6 +46,9 @@ type FilerStore interface {
 
 	KvPut(ctx context.Context, key []byte, value []byte) (err error)
 	KvGet(ctx context.Context, key []byte) (value []byte, err error)
+	// KvBatchGet returns the values of the keys the store holds, by key. A
+	// key it does not hold is left out.
+	KvBatchGet(ctx context.Context, keys [][]byte) (values map[string][]byte, err error)
 	KvDelete(ctx context.Context, key []byte) (err error)
 
 	Shutdown()
@@ -103,19 +106,6 @@ type UnorderedListingStore interface {
 // made with it (hard-link records) see the same instant.
 type EntryScanner interface {
 	ScanEntries(ctx context.Context, dirPath util.FullPath, fn func(ctx context.Context, entry *Entry) error) error
-}
-
-// KvBatchReader is implemented by a store that reads several KV keys in one
-// round trip. A directory listing reads the shared record of every hard-linked
-// entry it lists; from such a store it reads the records of a run of entries
-// together, instead of one at a time while the store iterates.
-//
-// The listing keeps the entries the store hands over until their records are
-// read, so each of them is an *Entry of its own.
-type KvBatchReader interface {
-	// KvBatchGet returns the values of the keys the store holds, by key. A
-	// key it does not hold is left out.
-	KvBatchGet(ctx context.Context, keys [][]byte) (values map[string][]byte, err error)
 }
 
 type BucketAware interface {
