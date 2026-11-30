@@ -27,6 +27,10 @@ func TestGetPartIncompleteUploadActionIgnoresRequestShape(t *testing.T) {
 func TestGetPartIsNotAPartsListing(t *testing.T) {
 	assert.Equal(t, Action(""), multipartListingAction(getPartRequest(), s3_constants.ACTION_READ))
 
+	withUploads := getPartRequest()
+	withUploads.URL.RawQuery = "part&partNumber=1&uploadId=abc&uploads"
+	assert.Equal(t, Action(""), multipartListingAction(withUploads, s3_constants.ACTION_READ))
+
 	listing := getPartRequest()
 	listing.URL.RawQuery = "uploadId=abc"
 	assert.Equal(t, Action(s3_constants.ACTION_LIST_PARTS), multipartListingAction(listing, s3_constants.ACTION_READ))
