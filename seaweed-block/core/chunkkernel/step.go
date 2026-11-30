@@ -1,22 +1,23 @@
-// Package chunkkernel implements the pure chunk-kernel/1 transition table.
-// It performs no storage I/O and is not connected to the serving path.
+// Package chunkkernel implements the pure chunk-kernel/2 transition table.
+// It performs no storage I/O and has no production callers.
 package chunkkernel
 
 import (
+	_ "embed"
 	"fmt"
-	"slices"
+	"strings"
 )
 
-const Version = "chunk-kernel/1"
+const Version = "chunk-kernel/2"
 
 type Kind string
 
 const (
-	Absent  Kind = "A"
-	Partial Kind = "P"
-	Unknown Kind = "U"
-	Hashed  Kind = "H"
-	Ignored Kind = "ignored"
+	Absent          Kind = "A"
+	Partial         Kind = "P"
+	Unknown         Kind = "U"
+	HashUnpublished Kind = "HU"
+	HashPublished   Kind = "HP"
 )
 
 type Event string
@@ -25,6 +26,7 @@ const (
 	Write   Event = "Write"
 	Fill    Event = "Fill"
 	Hash    Event = "Hash"
+	Commit  Event = "Commit"
 	Evict   Event = "Evict"
 	Move    Event = "Move"
 	Changed Event = "Changed"
@@ -41,21 +43,27 @@ const (
 	CursorBack      Effect = "cursor_back"
 )
 
-// State describes local coverage. Blocks is the partial chunk's local-block
-// bitmap represented as block indices; other kinds do not retain this bitmap.
-// The shell owns bytes, hashes, persistence and the meaning of block indices.
-type State struct {
-	Kind   Kind
-	Blocks []uint64
-}
+// State contains only the model state. The shell owns the durable bitmap,
+// bytes, hashes and geometry; there is no second copy of those facts here.
+type State struct{ Kind Kind }
 
-// Arg.Value is the model's coverage (none/some/all), comparison (equal/differs)
-// or '-' argument. WrittenBlocks names only this write's blocks. Changed and
-// Rebuilt receive the store's complete local bitmap in LocalBlocks.
-// Coverage is supplied by the shell; this kernel has no volume geometry.
-type Arg struct {
-	Value                      string
-	WrittenBlocks, LocalBlocks []uint64
+// Arg.Value is coverage (none/some/all), comparison (equal/differs), or '-'.
+// For Write, coverage describes the resulting chunk, not just this write.
+type Arg struct{ Value string }
+
+type Outcome string
+
+const (
+	Applied Outcome = "applied"
+	Ignored Outcome = "ignored"
+	Refused Outcome = "refused"
+)
+
+// Result separates the state a caller can store from the transition outcome.
+// Ignored and refused results preserve the exact input state.
+type Result struct {
+	State   State
+	Outcome Outcome
 }
 
 // CallerDefect is a refused table edge or an input outside the table domain.
@@ -70,98 +78,64 @@ func (e *CallerDefect) Error() string {
 	return fmt.Sprintf("chunk kernel: refused %s/%s/%s", e.State, e.Event, e.Arg)
 }
 
-// Step returns the model result and the effect the shell must carry out.
-// Ignored means no change and no record. Refusal is a typed caller defect.
-// All returned bitmaps are fresh; neither input nor a previous result is mutated.
-func Step(s State, e Event, a Arg) (State, Effect, error) {
-	refuse := func() (State, Effect, error) { return State{}, None, &CallerDefect{s.Kind, e, a.Value} }
-	if s.Kind != Absent && s.Kind != Partial && s.Kind != Unknown && s.Kind != Hashed {
-		return refuse()
-	}
-	valid := false
-	switch e {
-	case Write:
-		valid = a.Value == "some" || a.Value == "all"
-	case Fill, Hash:
-		valid = a.Value == "-"
-	case Evict, Move:
-		valid = a.Value == "equal" || a.Value == "differs"
-	case Changed, Rebuilt:
-		valid = a.Value == "none" || a.Value == "some" || a.Value == "all"
-	}
-	if !valid {
-		return refuse()
-	}
-	result, effect := State{}, None
-	switch e {
-	case Write:
-		if a.Value == "all" {
-			result.Kind = Unknown
-		} else if s.Kind == Absent || s.Kind == Partial {
-			result.Kind = Partial
-			// An absent chunk may carry stale caller memory: never merge that bitmap.
-			if s.Kind == Partial {
-				result.Blocks = append(result.Blocks, s.Blocks...)
+type edge struct {
+	state Kind
+	event Event
+	arg   string
+}
+type transition struct {
+	result string
+	effect Effect
+}
+
+//go:embed testdata/chunk-kernel-2.tsv
+var exportedTable string
+var transitions = loadTable()
+
+func loadTable() map[edge]transition {
+	table := map[edge]transition{}
+	version := ""
+	for _, line := range strings.Split(exportedTable, "\n") {
+		line = strings.TrimSuffix(line, "\r")
+		if line == "" {
+			continue
+		}
+		if strings.HasPrefix(line, "#") {
+			if _, v, ok := strings.Cut(line, "version: "); ok {
+				version = v
 			}
-			result.Blocks = append(result.Blocks, a.WrittenBlocks...)
-			slices.Sort(result.Blocks)
-			result.Blocks = slices.Compact(result.Blocks)
-		} else {
-			return refuse()
+			continue
 		}
-	case Fill:
-		switch s.Kind {
-		case Absent:
-			result.Kind = Hashed
-		case Partial:
-			result.Kind = Unknown
-		default:
-			result.Kind = Ignored
+		c := strings.Split(line, "\t")
+		if len(c) != 5 {
+			panic("chunk kernel: malformed exported table row")
 		}
-	case Hash:
-		switch s.Kind {
-		case Unknown:
-			result.Kind = Hashed
-		case Hashed:
-			result.Kind = Ignored
-		default:
-			return refuse()
+		key := edge{Kind(c[0]), Event(c[1]), c[2]}
+		if _, exists := table[key]; exists {
+			panic("chunk kernel: duplicate exported edge")
 		}
-	case Evict:
-		switch {
-		case s.Kind == Absent:
-			result.Kind = Ignored
-		case s.Kind == Hashed && a.Value == "equal":
-			result.Kind = Absent
-			effect = PageBeforeBytes
-		default:
-			return refuse()
-		}
-	case Move:
-		result.Kind = Absent
-		switch s.Kind {
-		case Partial, Unknown:
-			effect = DeclaredLoss
-		case Hashed:
-			if a.Value == "equal" {
-				result.Kind = Hashed
-			} else {
-				effect = Drop
-			}
-		}
-	case Changed, Rebuilt:
-		switch a.Value {
-		case "none":
-			result.Kind = Absent
-		case "some":
-			result.Kind = Partial
-			result.Blocks = append([]uint64(nil), a.LocalBlocks...)
-		case "all":
-			result.Kind = Unknown
-		}
-		if e == Rebuilt {
-			effect = CursorBack
-		}
+		table[key] = transition{c[3], Effect(c[4])}
 	}
-	return result, effect, nil
+	if version != Version {
+		panic("chunk kernel: exported table version mismatch")
+	}
+	return table
+}
+
+// Step reads the exported model table. Refused edges and inputs outside its
+// domain return a typed caller defect, the input state and no effect.
+//
+// Commit is a shell premise: the known hash must equal the hash the committed
+// HEAD names, at the captured version. State HU alone cannot establish this;
+// another write and hash during a cut may have replaced the known hash.
+// The shell also owns persistence and the ordering required by each Effect.
+func Step(s State, e Event, a Arg) (Result, Effect, error) {
+	t, ok := transitions[edge{s.Kind, e, a.Value}]
+	if !ok || t.result == "refused" {
+		return Result{s, Refused}, None, &CallerDefect{s.Kind, e, a.Value}
+	}
+	if t.result == "ignored" {
+		return Result{s, Ignored}, t.effect, nil
+	}
+	return Result{State{Kind(t.result)}, Applied}, t.effect, nil
 }
