@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"testing"
+	"time"
 
 	hashicorpRaft "github.com/hashicorp/raft"
 	"github.com/seaweedfs/seaweedfs/weed/topology"
@@ -51,7 +52,8 @@ func TestEnsureStartedAtSkipsFollower(t *testing.T) {
 func TestStartedAtSurvivesSnapshot(t *testing.T) {
 	topo := topology.NewTopology("topo", nil, 0, 5, false)
 	topo.SetTopologyId("cluster-a")
-	topo.SetStartedAt(1700000000)
+	startedAt := time.Now().Unix()
+	topo.SetStartedAt(startedAt)
 	state, err := StateMachine{topo: topo}.Save()
 	if err != nil {
 		t.Fatalf("save: %v", err)
@@ -61,14 +63,14 @@ func TestStartedAtSurvivesSnapshot(t *testing.T) {
 	if err := (StateMachine{topo: restored}).Recovery(state); err != nil {
 		t.Fatalf("recovery: %v", err)
 	}
-	if got := restored.GetStartedAt(); got != 1700000000 {
-		t.Fatalf("recovered StartedAt = %d, want 1700000000", got)
+	if got := restored.GetStartedAt(); got != startedAt {
+		t.Fatalf("recovered StartedAt = %d, want %d", got, startedAt)
 	}
 
 	fromState := topology.NewTopology("topo", nil, 0, 5, false)
 	fromState.SetTopologyId("cluster-a")
 	recoverTopologyIdFromState(state, fromState)
-	if got := fromState.GetStartedAt(); got != 1700000000 {
-		t.Fatalf("StartedAt from snapshot state = %d, want 1700000000", got)
+	if got := fromState.GetStartedAt(); got != startedAt {
+		t.Fatalf("StartedAt from snapshot state = %d, want %d", got, startedAt)
 	}
 }
