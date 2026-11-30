@@ -91,3 +91,11 @@ func TestSettleWindowRestartsWithANewLease(t *testing.T) {
 	regained := start.Add(2 * time.Minute)
 	assert.Equal(t, regained.Add(balancerSettleTime).UnixNano(), b.settleDeadline(2, regained).UnixNano())
 }
+
+func TestTopicConfCachedNoLongerThanTheSettleWindow(t *testing.T) {
+	now := time.Now()
+	ttl := 30 * time.Second
+	assert.Equal(t, now.Add(10*time.Second), cacheExpiry(now, ttl, now.Add(10*time.Second)), "settling: until the deadline")
+	assert.Equal(t, now.Add(ttl), cacheExpiry(now, ttl, now.Add(time.Minute)), "deadline past the TTL")
+	assert.Equal(t, now.Add(ttl), cacheExpiry(now, ttl, now.Add(-time.Second)), "settled")
+}

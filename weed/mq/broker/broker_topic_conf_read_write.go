@@ -115,7 +115,7 @@ func (b *MessageQueueBroker) getTopicConfFromCache(t topic.Topic) (*mq_pb.Config
 		// Cache the updated config with validated assignments
 		b.topicCache[topicKey] = &topicCacheEntry{
 			conf:      conf,
-			expiresAt: time.Now().Add(b.topicCacheTTL),
+			expiresAt: b.topicConfExpiry(),
 		}
 		b.topicCacheMu.Unlock()
 		glog.V(4).Infof("Updated cache for %s after assignment update", topicKey)
@@ -126,7 +126,7 @@ func (b *MessageQueueBroker) getTopicConfFromCache(t topic.Topic) (*mq_pb.Config
 	b.topicCacheMu.Lock()
 	b.topicCache[topicKey] = &topicCacheEntry{
 		conf:      conf,
-		expiresAt: time.Now().Add(b.topicCacheTTL),
+		expiresAt: b.topicConfExpiry(),
 	}
 	b.topicCacheMu.Unlock()
 	glog.V(4).Infof("Topic config cached for %s", topicKey)

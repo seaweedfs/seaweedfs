@@ -39,6 +39,23 @@ func (b *MessageQueueBroker) settleDeadline(generation int64, now time.Time) tim
 	return time.Unix(0, since).Add(balancerSettleTime)
 }
 
+// topicConfExpiry ends a config cached by a settling balancer at the settle
+// deadline, so the repair it skipped runs as soon as it may.
+func (b *MessageQueueBroker) topicConfExpiry() time.Time {
+	now := time.Now()
+	if b.isLockOwner() {
+		return cacheExpiry(now, b.topicCacheTTL, b.balancerSettleDeadline())
+	}
+	return now.Add(b.topicCacheTTL)
+}
+
+func cacheExpiry(now time.Time, ttl time.Duration, settleDeadline time.Time) time.Time {
+	if expiry := now.Add(ttl); !now.Before(settleDeadline) || expiry.Before(settleDeadline) {
+		return expiry
+	}
+	return settleDeadline
+}
+
 // isLockOwner reports whether this broker holds an unexpired balancer lease.
 func (b *MessageQueueBroker) isLockOwner() bool {
 	lock := b.lockAsBalancer.Load()
