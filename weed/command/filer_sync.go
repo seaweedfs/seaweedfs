@@ -424,8 +424,6 @@ func doSubscribeFilerMetaChanges(clientId int32, clientEpoch int32, sourceGrpcDi
 	processor := NewMetadataProcessor(processEventFn, concurrency, sourceFilerOffsetTsNs)
 	processor.SetMetrics(sourceFiler.String(), targetFiler.String(), clientName, sourcePath)
 
-	// the cursor is rewritten hourly even when the position is stuck, so the
-	// purge keeps honoring a running sync and lets a stopped one expire
 	cursorName := syncCursorName(targetFilerSignature, signaturePrefix)
 	var storedOffsetTsNs, firstSeenTsNs atomic.Int64
 	storedOffsetTsNs.Store(sourceFilerOffsetTsNs)
@@ -443,32 +441,16 @@ func doSubscribeFilerMetaChanges(clientId int32, clientEpoch int32, sourceGrpcDi
 	}
 	stopCursorSaves := make(chan struct{})
 	defer close(stopCursorSaves)
-	go func() {
-		ticker := time.NewTicker(time.Minute)
-		defer ticker.Stop()
-		var lastCursorSaveTime time.Time
-		for {
-			tsNs := storedOffsetTsNs.Load()
-			cursor.Checkpointed = tsNs > 0
-			if tsNs <= 0 {
-				// a fresh sync has no checkpoint until its oldest event finishes,
-				// and a restart replays everything it has received
-				tsNs = firstSeenTsNs.Load() - 1
-			}
-			if tsNs > 0 && (lastCursorSaveTime.IsZero() || time.Since(lastCursorSaveTime) >= syncCursorSaveInterval) {
-				lastCursorSaveTime = time.Now()
-				cursor.TsNs = tsNs
-				cursor.ProcessedTsNs = processor.processedTsWatermark.Load()
-				cursor.OldestFailedTsNs = processor.OldestFailedTsNs()
-				saveSyncCursor(sourceGrpcDialOption, sourceFiler, sourceTokenSource, cursorName, cursor)
-			}
-			select {
-			case <-stopCursorSaves:
-				return
-			case <-ticker.C:
-			}
-		}
-	}()
+	firstSeen := make(chan struct{})
+	cursorTicker := time.NewTicker(time.Minute)
+	defer cursorTicker.Stop()
+	go keepSyncCursor(stopCursorSaves, firstSeen, cursorTicker.C, &storedOffsetTsNs, &firstSeenTsNs, func(tsNs int64, checkpointed bool) error {
+		cursor.TsNs = tsNs
+		cursor.Checkpointed = checkpointed
+		cursor.ProcessedTsNs = processor.processedTsWatermark.Load()
+		cursor.OldestFailedTsNs = processor.OldestFailedTsNs()
+		return saveSyncCursor(sourceGrpcDialOption, sourceFiler, sourceTokenSource, cursorName, cursor)
+	})
 
 	// update sync state for graceful shutdown checkpoint saving
 	if statePtr != nil {
@@ -516,8 +498,8 @@ func doSubscribeFilerMetaChanges(clientId int32, clientEpoch int32, sourceGrpcDi
 	var lastLogTsNs = time.Now().UnixNano()
 	var lastProgressedTsNs int64
 	processEventFnWithOffset := pb.AddOffsetFunc(func(resp *filer_pb.SubscribeMetadataResponse) error {
-		if resp.TsNs > 0 {
-			firstSeenTsNs.CompareAndSwap(0, resp.TsNs)
+		if resp.TsNs > 0 && firstSeenTsNs.CompareAndSwap(0, resp.TsNs) {
+			close(firstSeen)
 		}
 		processor.AddSyncJob(resp)
 		return nil
