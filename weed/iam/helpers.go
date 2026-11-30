@@ -156,6 +156,7 @@ var baseS3ActionMap = map[string]string{
 	// resolved request action.
 	"ListBucketMultipartUploads": s3_constants.ACTION_LIST_MULTIPART_UPLOADS,
 	"ListMultipartUploadParts":   s3_constants.ACTION_LIST_PARTS,
+	"GetIncompleteUpload":        s3_constants.ACTION_GET_INCOMPLETE_UPLOAD,
 	// Retention and legal hold operations
 	"GetObjectRetention":        s3_constants.ACTION_GET_OBJECT_RETENTION,
 	"PutObjectRetention":        s3_constants.ACTION_PUT_OBJECT_RETENTION,
@@ -230,6 +231,8 @@ func MapToIdentitiesAction(action string) string {
 		return "ListBucketMultipartUploads"
 	case s3_constants.ACTION_LIST_PARTS:
 		return "ListMultipartUploadParts"
+	case s3_constants.ACTION_GET_INCOMPLETE_UPLOAD:
+		return "GetIncompleteUpload"
 	default:
 		return ""
 	}

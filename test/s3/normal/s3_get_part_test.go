@@ -15,7 +15,9 @@ import (
 
 	"github.com/aws/aws-sdk-go/aws"
 	"github.com/aws/aws-sdk-go/aws/credentials"
+	"github.com/aws/aws-sdk-go/aws/session"
 	v4 "github.com/aws/aws-sdk-go/aws/signer/v4"
+	"github.com/aws/aws-sdk-go/service/iam"
 	"github.com/aws/aws-sdk-go/service/s3"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -197,6 +199,76 @@ func TestS3GetPart(t *testing.T) {
 		resp, body := getPart(t, cluster, admin, bucket, key, aws.StringValue(other.UploadId), 1, nil)
 		require.Equal(t, http.StatusNotFound, resp.StatusCode)
 		assert.Equal(t, "NoSuchUpload", errorCode(t, body))
+	})
+}
+
+// TestS3GetPartIncompleteUploadGrant checks that reading a part of an open
+// upload needs s3:GetIncompleteUpload on top of s3:GetObject, while a
+// completed upload's part needs only the read grant.
+func TestS3GetPartIncompleteUploadGrant(t *testing.T) {
+	if testing.Short() {
+		t.Skip("Skipping integration test in short mode")
+	}
+	cluster, err := startMiniCluster(t)
+	require.NoError(t, err)
+	defer cluster.Stop()
+
+	client := cluster.s3Client
+	bucket := createTestBucket(t, cluster, "test-get-part-grant-")
+	openKey, doneKey := "open.bin", "done.bin"
+
+	start := func(key string) (string, *s3.UploadPartOutput) {
+		created, err := client.CreateMultipartUpload(&s3.CreateMultipartUploadInput{Bucket: aws.String(bucket), Key: aws.String(key)})
+		require.NoError(t, err)
+		part, err := client.UploadPart(&s3.UploadPartInput{
+			Bucket: aws.String(bucket), Key: aws.String(key), UploadId: created.UploadId,
+			PartNumber: aws.Int64(1), Body: strings.NewReader("only part"),
+		})
+		require.NoError(t, err)
+		return aws.StringValue(created.UploadId), part
+	}
+	openID, _ := start(openKey)
+	doneID, donePart := start(doneKey)
+	_, err = client.CompleteMultipartUpload(&s3.CompleteMultipartUploadInput{
+		Bucket: aws.String(bucket), Key: aws.String(doneKey), UploadId: aws.String(doneID),
+		MultipartUpload: &s3.CompletedMultipartUpload{Parts: []*s3.CompletedPart{{PartNumber: aws.Int64(1), ETag: donePart.ETag}}},
+	})
+	require.NoError(t, err)
+
+	sess, err := session.NewSession(client.Config.Copy())
+	require.NoError(t, err)
+	iamClient := iam.New(sess)
+	userName := "getpart-reader"
+	_, err = iamClient.CreateUser(&iam.CreateUserInput{UserName: aws.String(userName)})
+	require.NoError(t, err)
+	key, err := iamClient.CreateAccessKey(&iam.CreateAccessKeyInput{UserName: aws.String(userName)})
+	require.NoError(t, err)
+	reader := credentials.NewStaticCredentials(aws.StringValue(key.AccessKey.AccessKeyId), aws.StringValue(key.AccessKey.SecretAccessKey), "")
+
+	grant := func(actions ...string) {
+		policy := fmt.Sprintf(`{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["%s"],"Resource":["arn:aws:s3:::%s/*"]}]}`, strings.Join(actions, `","`), bucket)
+		_, err := iamClient.PutUserPolicy(&iam.PutUserPolicyInput{UserName: aws.String(userName), PolicyName: aws.String("reader"), PolicyDocument: aws.String(policy)})
+		require.NoError(t, err)
+	}
+	expectStatus := func(t *testing.T, key, uploadID string, want int) {
+		t.Helper()
+		require.Eventually(t, func() bool {
+			resp, _ := getPart(t, cluster, reader, bucket, key, uploadID, 1, nil)
+			return resp.StatusCode == want
+		}, 10*time.Second, 200*time.Millisecond)
+	}
+
+	grant("s3:GetObject")
+	t.Run("read grant alone reads a completed part", func(t *testing.T) {
+		expectStatus(t, doneKey, doneID, http.StatusOK)
+	})
+	t.Run("read grant alone cannot read an open part", func(t *testing.T) {
+		expectStatus(t, openKey, openID, http.StatusForbidden)
+	})
+
+	grant("s3:GetObject", "s3:GetIncompleteUpload")
+	t.Run("GetIncompleteUpload opens the part", func(t *testing.T) {
+		expectStatus(t, openKey, openID, http.StatusOK)
 	})
 }
 

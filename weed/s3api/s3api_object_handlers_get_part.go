@@ -66,6 +66,10 @@ func (s3a *S3ApiServer) GetPartHandler(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s3a *S3ApiServer) getOpenUploadPart(w http.ResponseWriter, r *http.Request, bucket, object, uploadID string, partNumber int) {
+	if errCode := s3a.checkIncompleteUploadGrant(r, bucket, object); errCode != s3err.ErrNone {
+		s3err.WriteErrorResponse(w, r, errCode)
+		return
+	}
 	part, err := s3a.latestPartAttempt(bucket, object, uploadID, partNumber)
 	if err != nil {
 		if isFilerNotFound(err) {
@@ -193,6 +197,17 @@ func (s3a *S3ApiServer) latestPartAttempt(bucket, object, uploadID string, partN
 		return false
 	})
 	return latest, err
+}
+
+// checkIncompleteUploadGrant enforces s3:GetIncompleteUpload, which AWS
+// requires on top of the read grant before a part of an open upload is served.
+func (s3a *S3ApiServer) checkIncompleteUploadGrant(r *http.Request, bucket, object string) s3err.ErrorCode {
+	if identity, ok := s3_constants.GetIdentityFromContext(r).(*Identity); ok && identity != nil {
+		if errCode := s3a.iam.VerifyActionPermission(r, identity, s3_constants.ACTION_GET_INCOMPLETE_UPLOAD, bucket, object); errCode != s3err.ErrNone {
+			return errCode
+		}
+	}
+	return s3a.recheckPolicyWithObjectEntry(r, bucket, object, s3_constants.ACTION_GET_INCOMPLETE_UPLOAD, nil, "GetPartHandler")
 }
 
 // partRangeWriter answers a read of a completed upload's part the way GetPart

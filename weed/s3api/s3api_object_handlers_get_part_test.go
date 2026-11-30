@@ -19,6 +19,11 @@ func getPartRequest() *http.Request {
 	return mux.SetURLVars(req, map[string]string{"bucket": "bucket", "object": "key"})
 }
 
+func TestGetPartIncompleteUploadActionIgnoresRequestShape(t *testing.T) {
+	assert.Equal(t, s3_constants.S3_ACTION_GET_INCOMPLETE_UPLOAD,
+		ResolveS3Action(getPartRequest(), s3_constants.ACTION_GET_INCOMPLETE_UPLOAD, "bucket", "key"))
+}
+
 func TestGetPartIsNotAPartsListing(t *testing.T) {
 	assert.Equal(t, Action(""), multipartListingAction(getPartRequest(), s3_constants.ACTION_READ))
 

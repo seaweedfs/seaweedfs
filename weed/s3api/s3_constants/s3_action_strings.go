@@ -45,6 +45,7 @@ const (
 	S3_ACTION_UPLOAD_PART_COPY       = "s3:UploadPartCopy"
 	S3_ACTION_LIST_PARTS             = "s3:ListMultipartUploadParts"
 	S3_ACTION_LIST_MULTIPART_UPLOADS = "s3:ListBucketMultipartUploads"
+	S3_ACTION_GET_INCOMPLETE_UPLOAD  = "s3:GetIncompleteUpload"
 
 	// Bucket operations
 	S3_ACTION_CREATE_BUCKET        = "s3:CreateBucket"
