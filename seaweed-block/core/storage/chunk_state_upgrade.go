@@ -8,11 +8,13 @@ import (
 // FenceChunkStateUpgrade is the store's completion boundary for the chunk-state
 // format upgrade. The caller must persist the new bitmap and record pages first.
 // Success means BOTH descriptor slots carry the format marker and local-work
-// epoch, each published through the store's fsync leaf and read back. Only then
+// epoch, confirmed through the store's fsync leaf and read back. Only then
 // may the caller write the complete record header or remove legacy presence.
 //
 // A failed publication/readback latches the store until reopen. A retry after
-// reopen completes a half fence. Before completion the legacy presence and its
+// reopen completes a half fence. An already-matching pair is freshly synced:
+// process reopen may retain bytes from an earlier failed sync in the OS cache.
+// Before completion the legacy presence and its
 // WAL dependencies must remain intact, and no acknowledgement may depend only
 // on the new bitmap. This method changes neither the WAL bounds nor map roots.
 func (s *WALStore) FenceChunkStateUpgrade(epoch uint64) error {
@@ -52,12 +54,26 @@ func (s *WALStore) FenceChunkStateUpgrade(epoch uint64) error {
 	if p.io.readSlot == nil {
 		return errors.New("storage: chunk-state upgrade has no descriptor reader")
 	}
+	published := false
 	for !chunkStateSlotMatches(p.cur, epoch) || !p.otherValid || !chunkStateSlotMatches(p.other, epoch) {
 		if _, err := p.publishLockedCoreV3(func(n *descriptorV3) error {
 			n.ChunkStateFormat, n.LocalWorkEpoch = 1, epoch
 			return nil
 		}, nil, false); err != nil {
 			return err
+		}
+		published = true
+	}
+	if !published {
+		// Reading matching slots after process reopen proves only their bytes,
+		// not the durability of a previous failed publication. Confirm the pair
+		// through the same serialized file-sync leaf without changing its fields.
+		if err := p.io.syncFile(func() error { return nil }, p.io.fsync); err != nil {
+			p.failed = fmt.Errorf("%w: upgrade pair confirmation: %w", ErrDescriptorPublishUncertain, err)
+			if p.io.latch != nil {
+				p.io.latch(p.failed)
+			}
+			return p.failed
 		}
 	}
 	// The descriptor lock excludes other publications across both observations.

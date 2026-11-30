@@ -3,6 +3,7 @@ package storage
 import (
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"hash/crc32"
 	"os"
 	"testing"
@@ -206,5 +207,107 @@ func TestChunkStateUpgradeOldReaderPublicationRestartsTheFence(t *testing.T) {
 	}
 	if writes != 2 {
 		t.Fatalf("erased marker did not restart both-slot fence: %d writes", writes)
+	}
+}
+
+func TestChunkStateUpgradeReopenedCachedPairNeedsFreshSync(t *testing.T) {
+	s, path := newMappedCheckpointStoreV3(t)
+	originalSync := s.v3.pub.io.fsync
+	syncs := 0
+	s.v3.pub.io.fsync = func() error {
+		syncs++
+		if syncs == 2 {
+			return errors.New("second sync did not confirm persistence")
+		}
+		return originalSync()
+	}
+	if err := s.FenceChunkStateUpgrade(7); !errors.Is(err, ErrDescriptorPublishUncertain) {
+		t.Fatalf("second-sync failure completed: %v", err)
+	}
+	crashStore(t, s) // process-only close; deliberately retain the OS cache
+	next, err := openWALStoreV3MapInternalForTest(path, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	next.DisableAutoFlushForRecoveryTest()
+	t.Cleanup(func() { next.Close() })
+	p := next.v3.pub
+	if !p.otherValid || !chunkStateSlotMatches(p.cur, 7) || !chunkStateSlotMatches(p.other, 7) {
+		t.Fatal("control did not retain both newly written slot images")
+	}
+	calls := 0
+	realSync := p.io.fsync
+	p.io.fsync = func() error { calls++; return errors.New("fresh confirmation failed") }
+	if err := next.FenceChunkStateUpgrade(7); !errors.Is(err, ErrDescriptorPublishUncertain) || calls != 1 {
+		t.Fatalf("cached reopened pair completed without a fresh sync: calls=%d err=%v", calls, err)
+	}
+	p.io.fsync = realSync
+	if err := next.FenceChunkStateUpgrade(7); !errors.Is(err, ErrDescriptorPublishUncertain) {
+		t.Fatalf("failed fresh confirmation was not latched: %v", err)
+	}
+	crashStore(t, next)
+	final, err := openWALStoreV3MapInternalForTest(path, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	final.DisableAutoFlushForRecoveryTest()
+	t.Cleanup(func() { final.Close() })
+	calls = 0
+	original := final.v3.pub.io.fsync
+	final.v3.pub.io.fsync = func() error { calls++; return original() }
+	before := final.v3.pub.current().SlotGen
+	if err := final.FenceChunkStateUpgrade(7); err != nil || calls != 1 {
+		t.Fatalf("fresh confirmation did not complete: calls=%d err=%v", calls, err)
+	}
+	if final.v3.pub.current().SlotGen != before {
+		t.Fatal("confirmation changed descriptor generation")
+	}
+}
+
+func TestChunkStateUpgradeRejectsSuccessfulWrongReadback(t *testing.T) {
+	for _, point := range []string{"corrupt-checksum", "wrong-marker", "wrong-epoch", "unequal-valid-descriptor"} {
+		for _, slot := range []int64{slotAOffsetV3, slotBOffsetV3} {
+			t.Run(fmt.Sprintf("%s/slot-%d", point, slot), func(t *testing.T) {
+				s, _ := newMappedCheckpointStoreV3(t)
+				read := s.v3.pub.io.readSlot
+				s.v3.pub.io.readSlot = func(off int64, b []byte) error {
+					if err := read(off, b); err != nil {
+						return err
+					}
+					if off != slot {
+						return nil
+					}
+					if point == "corrupt-checksum" {
+						b[slotCRCOffsetV3] ^= 1
+						return nil
+					}
+					d, err := decodeSlotV3(b, s.v3.pub.accept)
+					if err != nil {
+						t.Fatal(err)
+					}
+					switch point {
+					case "wrong-marker":
+						d.ChunkStateFormat, d.LocalWorkEpoch = 0, 0
+					case "wrong-epoch":
+						d.LocalWorkEpoch++
+					case "unequal-valid-descriptor":
+						d.SlotGen++
+					}
+					raw := d.encode()
+					if _, err := decodeSlotV3(raw, s.v3.pub.accept); err != nil {
+						t.Fatalf("wrong-content control must be valid: %v", err)
+					}
+					copy(b, raw)
+					return nil
+				}
+				if err := s.FenceChunkStateUpgrade(7); !errors.Is(err, ErrDescriptorPublishUncertain) {
+					t.Fatalf("successful wrong readback completed: %v", err)
+				}
+				s.v3.pub.io.readSlot = read
+				if err := s.FenceChunkStateUpgrade(7); !errors.Is(err, ErrDescriptorPublishUncertain) {
+					t.Fatalf("wrong readback did not latch: %v", err)
+				}
+			})
+		}
 	}
 }

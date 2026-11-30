@@ -2,8 +2,10 @@ package storage
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -336,5 +338,41 @@ func TestRecordHeaderIsNotWrittenAheadOfTheSyncedStore(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(dir, chunkRecordHeaderName)); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("header exists ahead of the synced store: %v", err)
+	}
+}
+
+func TestRecordEntryPayloadRoundTripsAcrossSegments(t *testing.T) {
+	const chunks = uint64(chunkRecordSegment + 2)
+	dir := filepath.Join(t.TempDir(), "record")
+	expected := map[uint64]*chunkRecordPage{}
+	for seg := uint64(0); seg < chunkRecordSegments(chunks); seg++ {
+		p := &chunkRecordPage{Segment: seg, ValidThrough: 17, PublishedSegment: fmt.Sprintf("segment-%d", seg), Entries: make([]chunkRecordEntry, chunkRecordSegmentLen(chunks, seg))}
+		for i := range p.Entries {
+			index := seg*chunkRecordSegment + uint64(i)
+			p.Entries[i].State = uint8(index % 5)
+			for j := range p.Entries[i].Hash {
+				p.Entries[i].Hash[j] = byte(index*37 + uint64(j)*13 + index/251)
+			}
+		}
+		p.Candidates = uint32(len(p.Entries))
+		expected[seg] = p
+		if err := writeChunkRecordPage(dir, p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := writeChunkRecordFile(dir, chunkRecordHeaderName, encodeChunkRecordHeader(chunkRecordHeader{Epoch: 7, Chunks: chunks, G: 17})); err != nil {
+		t.Fatal(err)
+	}
+	got, err := loadChunkRecord(dir, chunks, true, 7, 17)
+	if err != nil || !got.Complete || len(got.Damaged) != 0 {
+		t.Fatalf("load: %+v %v", got, err)
+	}
+	if !reflect.DeepEqual(got.Pages, expected) {
+		t.Fatal("entry state/hash or segment payload changed during persisted round trip")
+	}
+	// Explicitly keep the two neighboring entries at the segment boundary distinct.
+	left, right := got.Pages[0].Entries[chunkRecordSegment-1], got.Pages[1].Entries[0]
+	if left == right {
+		t.Fatal("boundary fixture did not distinguish adjacent entries")
 	}
 }
