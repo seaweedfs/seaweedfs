@@ -160,3 +160,95 @@ func TestBuildDeltaRefusesAWrongPreviousSegment(t *testing.T) {
 		t.Fatalf("the base's own segment: %v", err)
 	}
 }
+
+// A commit by change plans what the full commit plans, and looks up less:
+// the same root, base and changed owners, and the full plan's lookups
+// without the unchanged segments (the new chunks of this volume, the new
+// segments, the root, in the same order).
+func TestPlanDeltaMatchesTheFullPlan(t *testing.T) {
+	rng := rand.New(rand.NewSource(2))
+	for round := 0; round < 200; round++ {
+		prev := map[uint64]Ref{}
+		for k := 0; k < 1+rng.Intn(30); k++ {
+			i := uint64(rng.Intn(5))*ShardSize + uint64(rng.Intn(40))
+			prev[i] = deltaRef("v", i, 0)
+		}
+		changes := map[uint64]*Ref{}
+		for k := 0; k < 1+rng.Intn(6); k++ {
+			i := uint64(rng.Intn(5))*ShardSize + uint64(rng.Intn(40))
+			switch rng.Intn(4) {
+			case 0:
+				changes[i] = nil
+			case 1:
+				r := deltaRef("src", i, round)
+				changes[i] = &r
+			case 2:
+				if r, ok := prev[i]; ok {
+					changes[i] = &r // rewritten with the same reference
+					continue
+				}
+				fallthrough
+			default:
+				r := deltaRef("v", i, 1+round)
+				changes[i] = &r
+			}
+		}
+		next := applyAll(prev, changes)
+		full, err := PlanCommit("v", CommitRequest{Prev: prev, Next: next}, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		base, baseSegs, err := Build(prev)
+		if err != nil {
+			t.Fatal(err)
+		}
+		bn, _, err := NameRoot(base)
+		if err != nil {
+			t.Fatal(err)
+		}
+		d := CommitDelta{Base: &bn, BaseRoot: base, Prev: prevSegsOf(t, base, baseSegs, changes), Changes: changes}
+		got, err := PlanCommit("v", CommitRequest{Delta: &d}, true)
+		if err != nil {
+			t.Fatalf("round %d: %v", round, err)
+		}
+		if got.root != full.root || got.base != full.base || got.prevEmpty != full.prevEmpty {
+			t.Fatalf("round %d: delta plan root/base %s/%s, full %s/%s", round, got.root, got.base, full.root, full.base)
+		}
+		if fmt.Sprint(got.owners) != fmt.Sprint(full.owners) {
+			t.Fatalf("round %d: owners %v, full %v", round, got.owners, full.owners)
+		}
+		unchanged := map[string]bool{}
+		for _, n := range base.Segments {
+			unchanged[n.Path()] = true
+		}
+		var want []string
+		for _, rel := range full.rels {
+			if !unchanged[rel] {
+				want = append(want, rel)
+			}
+		}
+		if fmt.Sprint(got.rels) != fmt.Sprint(want) {
+			t.Fatalf("round %d: lookups %v, want %v", round, got.rels, want)
+		}
+	}
+}
+
+// A delta whose base root does not hash to its name, or a base root with no
+// name, is refused before anything is built.
+func TestPlanDeltaRefusesAnUnnamedOrMisnamedBase(t *testing.T) {
+	a := deltaRef("v", 1, 0)
+	base, _, err := Build(map[uint64]Ref{1: a})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrong := RootName{Hash: Sum([]byte("another root"))}
+	r := deltaRef("v", 2, 1)
+	for name, d := range map[string]CommitDelta{
+		"misnamed": {Base: &wrong, BaseRoot: base, Changes: map[uint64]*Ref{ShardSize: &r}},
+		"unnamed":  {BaseRoot: base, Changes: map[uint64]*Ref{ShardSize: &r}},
+	} {
+		if _, err := PlanCommit("v", CommitRequest{Delta: &d}, true); !errors.Is(err, ErrMalformed) {
+			t.Fatalf("%s: %v, want ErrMalformed", name, err)
+		}
+	}
+}
