@@ -1441,3 +1441,57 @@ func TestIsUploadBackpressure(t *testing.T) {
 		}
 	}
 }
+
+// assignSequenceClient answers each AssignVolume with the next response.
+type assignSequenceClient struct {
+	filer_pb.SeaweedFilerClient
+	responses []*filer_pb.AssignVolumeResponse
+	calls     int
+}
+
+func (c *assignSequenceClient) AssignVolume(context.Context, *filer_pb.AssignVolumeRequest, ...grpc.CallOption) (*filer_pb.AssignVolumeResponse, error) {
+	resp := c.responses[c.calls]
+	c.calls++
+	return resp, nil
+}
+
+func (c *assignSequenceClient) WithFilerClient(_ bool, fn func(filer_pb.SeaweedFilerClient) error) error {
+	return fn(c)
+}
+func (c *assignSequenceClient) AdjustedUrl(loc *filer_pb.Location) string { return loc.GetUrl() }
+func (c *assignSequenceClient) GetDataCenter() string                     { return "" }
+
+// The result carries the assignment proof of the file id the data was stored
+// under, never one of an assignment the upload abandoned.
+func TestUploadWithRetryReturnsProofOfFinalAssignment(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		secondProof string
+	}{
+		{name: "reassigned with a proof", secondProof: "proof-second"},
+		{name: "reassigned without a proof", secondProof: ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			failed := scriptedHTTPResponse{status: http.StatusInternalServerError, body: `{"error":"volume down"}`}
+			httpClient := &scriptedHTTPClient{responses: map[string][]scriptedHTTPResponse{
+				"http://volume-a/1,first":  {failed, failed, failed},
+				"http://volume-b/2,second": {{status: http.StatusCreated, body: `{"size":3}`}},
+			}}
+			client := &assignSequenceClient{responses: []*filer_pb.AssignVolumeResponse{
+				{FileId: "1,first", Count: 1, Location: &filer_pb.Location{Url: "volume-a"}, AssignAuth: "proof-first"},
+				{FileId: "2,second", Count: 1, Location: &filer_pb.Location{Url: "volume-b"}, AssignAuth: tc.secondProof},
+			}}
+			fileID, result, err, _ := newUploader(httpClient).UploadWithRetry(client,
+				&filer_pb.AssignVolumeRequest{Count: 1, Path: "/dir/file"}, &UploadOption{}, strings.NewReader("abc"))
+			if err != nil {
+				t.Fatalf("upload: %v", err)
+			}
+			if fileID != "2,second" || client.calls != 2 {
+				t.Fatalf("file id %s after %d assignments, want 2,second after 2", fileID, client.calls)
+			}
+			if result.AssignAuth != tc.secondProof {
+				t.Fatalf("assignment proof = %q, want %q", result.AssignAuth, tc.secondProof)
+			}
+		})
+	}
+}
