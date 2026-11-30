@@ -72,14 +72,34 @@ to a 1-GiB shape estimate. This is a runtime guard, not an on-disk format limit
 or a total resident-memory promise; larger geometry refuses with ErrMapInvalid
 until a paged implementation is qualified.
 
-## Open half-fence recovery premise
+## Half-fence recovery
 
-The fault control `TestChunkCoverageHalfFenceReusedMapOpensTheIntactLegacySlot`
-is intentionally RED in this draft. It leaves one marked map-format-2 slot,
-opens the unmarked format-1 root with the unchanged legacy map allocator,
-prepares the allocator's next candidate without publishing its descriptor,
-and confirms that the new map was overwritten while the old map remains
-intact. Current reopening refuses the selected damaged map. Safe fallback to
-an intact legacy slot needs the extended SlotFence model before implementation.
-The test also requires acknowledged bytes to replay exactly after that fallback;
-it cannot pass by accepting an unreadable root or skipping recovery.
+```mermaid
+flowchart TD
+  A[Selected slot map] --> B{Intact?}
+  B -->|yes| C[Open selected slot]
+  B -->|no| D{Selected marked; other valid, unmarked and intact?}
+  D -->|yes| E[Open legacy slot; restart recovery and upgrade]
+  D -->|no| F[Refuse open]
+```
+
+A marked map can be overwritten by an old writer before that writer publishes
+its next descriptor. The opener can then select the other slot only when it is
+valid, unmarked, and has an intact map, with the same identity, geometry, nonce
+and map lineage. Operational I/O errors do not authorize fallback. The discarded
+marked slot is excluded from map binding; Recover replaces it through the sole
+publisher. Both-marked map damage refuses, even when the older marked map is
+intact, because falling back there could lose acknowledged marked writes.
+
+`WALStoreOptions.RecoveryEvent` observes a typed `RecoveryHalfFenceFallback`
+event after successful open, carrying discarded and selected slot generations.
+The observer performs no I/O or storage calls. `ChunkMapStatsV3.HalfFenceFallbacks`
+counts these opens in this process (zero on an ordinary reopen). Neither means
+replay, upgrade or readiness is complete. Legacy presence remains the evidence
+for restarting the unmarked upgrade; stale record pages must not be trusted.
+
+The component control uses the unchanged format-1 allocator with only the
+legacy root visible, prepares pages without a descriptor publication, confirms
+marked-root damage and intact legacy dependencies, then checks byte-exact ACKed
+replay, re-upgrade and another reopen. This is not the separately owed actual
+released-binary downgrade/crash qualification. Ledger and trace remain STUB.

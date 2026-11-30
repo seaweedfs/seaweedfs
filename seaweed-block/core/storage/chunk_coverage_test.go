@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"os"
 	"testing"
 )
 
@@ -478,7 +479,12 @@ func TestChunkCoverageHalfFenceReusedMapOpensTheIntactLegacySlot(t *testing.T) {
 		}
 		return nil
 	}
-	if err := s.InitializeChunkCoverage(context.Background(), 7, func(uint64, uint64) (ChunkCoverageSeed, error) { return ChunkCoverageSeed{Blocks: []uint64{1}}, nil }, coverageNoPages); err == nil {
+	if err := s.InitializeChunkCoverage(context.Background(), 7, func(chunk, _ uint64) (ChunkCoverageSeed, error) {
+		if chunk == 0 {
+			return ChunkCoverageSeed{Blocks: []uint64{1}}, nil
+		}
+		return ChunkCoverageSeed{}, nil
+	}, coverageNoPages); err == nil {
 		t.Fatal("half fence completed")
 	}
 	marked := s.v3.pub.current()
@@ -514,11 +520,15 @@ func TestChunkCoverageHalfFenceReusedMapOpensTheIntactLegacySlot(t *testing.T) {
 	if err := oldMap.Close(); err != nil {
 		t.Fatal(err)
 	}
-	next, err := openWALStoreV3MapInternalForTest(path, true)
+	var events []RecoveryEvent
+	next, err := openWALStoreV3WithOptions(path, true, WALStoreOptions{RecoveryEvent: func(event RecoveryEvent) { events = append(events, event) }})
 	if err != nil {
 		t.Fatalf("intact legacy slot could not reopen after half-fence page reuse: %v", err)
 	}
 	defer next.Close()
+	if len(events) != 1 || events[0].Kind != RecoveryHalfFenceFallback || events[0].DiscardedSlotGeneration != marked.SlotGen || events[0].SelectedSlotGeneration != legacy.SlotGen || next.ChunkMapStatsV3().HalfFenceFallbacks != 1 {
+		t.Fatalf("missing typed fallback receipt: events=%+v stats=%+v", events, next.ChunkMapStatsV3())
+	}
 	next.DisableAutoFlushForRecoveryTest()
 	next.HoldExtentDrainUntilChunkLayer()
 	if next.v3.pub.current().ChunkStateFormat != 0 {
@@ -533,6 +543,33 @@ func TestChunkCoverageHalfFenceReusedMapOpensTheIntactLegacySlot(t *testing.T) {
 	}
 	if string(got) != string(payload) {
 		t.Fatal("legacy fallback lost acknowledged bytes")
+	}
+	if err := next.InitializeChunkCoverage(context.Background(), 7, func(chunk, _ uint64) (ChunkCoverageSeed, error) {
+		if chunk == 0 {
+			return ChunkCoverageSeed{Blocks: []uint64{1}}, nil
+		}
+		return ChunkCoverageSeed{}, nil
+	}, coverageNoPages); err != nil {
+		t.Fatalf("upgrade after fallback did not converge: %v", err)
+	}
+	if err := next.Close(); err != nil {
+		t.Fatal(err)
+	}
+	again, err := openWALStoreV3WithOptions(path, true, WALStoreOptions{RecoveryEvent: func(event RecoveryEvent) { events = append(events, event) }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer again.Close()
+	again.DisableAutoFlushForRecoveryTest()
+	again.HoldExtentDrainUntilChunkLayer()
+	if len(events) != 1 || again.ChunkMapStatsV3().HalfFenceFallbacks != 0 {
+		t.Fatal("normal reopen reported another fallback")
+	}
+	if _, err := again.Recover(); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := again.Read(1); err != nil || string(got) != string(payload) {
+		t.Fatalf("completed upgrade lost acknowledged bytes: %v", err)
 	}
 }
 
@@ -589,5 +626,57 @@ func TestChunkCoverageRejectsRehashedImpossibleBitmapGeometry(t *testing.T) {
 	}
 	if _, _, err := readChunkLSNMapV3(s.v3.ownedMap.fd, d, impossibleChunkBlocks); !errors.Is(err, ErrMapInvalid) {
 		t.Fatalf("rehashed impossible root answered %v", err)
+	}
+}
+
+func TestChunkCoverageBothMarkedDamagedMapNeverFallsBack(t *testing.T) {
+	s, path := newMappedCheckpointStoreV3(t)
+	s.HoldExtentDrainUntilChunkLayer()
+	if _, err := s.Recover(); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.InitializeChunkCoverage(context.Background(), 7, func(uint64, uint64) (ChunkCoverageSeed, error) { return ChunkCoverageSeed{}, nil }, coverageNoPages); err != nil {
+		t.Fatal(err)
+	}
+	prepared, err := s.prepareOwnedMapCheckpointV3(s.v3.pub.current().MapCoveredCheckpoint)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.v3.pub.publishMapV3(nil, nil, prepared, nil); err != nil {
+		t.Fatal(err)
+	}
+	marked, other := s.v3.pub.current(), s.v3.pub.other
+	if marked.ChunkStateFormat == 0 || other.ChunkStateFormat == 0 || marked.MapRootLocator == other.MapRootLocator {
+		t.Fatal("control did not create two independent marked roots")
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.OpenFile(path+".chunkmap", os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteAt([]byte("BAD!"), int64(marked.MapRootLocator)); err != nil {
+		f.Close()
+		t.Fatal(err)
+	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		t.Fatal(err)
+	}
+	if _, _, err := readChunkLSNMapV3(f, other, 4); err != nil {
+		f.Close()
+		t.Fatalf("older marked root not intact: %v", err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	events := 0
+	next, err := openWALStoreV3WithOptions(path, true, WALStoreOptions{RecoveryEvent: func(RecoveryEvent) { events++ }})
+	if next != nil {
+		next.Close()
+	}
+	if !errors.Is(err, ErrMapInvalid) || events != 0 {
+		t.Fatalf("marked dependency loss was hidden: err=%v events=%d", err, events)
 	}
 }
