@@ -37,6 +37,14 @@ const (
 		FROM ` + asql.DEFAULT_TABLE + ` 
 		WHERE dir_hash = $dir_hash AND directory = $directory AND name = $name;`
 
+	findBatchQuery = `
+		PRAGMA TablePathPrefix("%v");
+		DECLARE $keys AS List<Tuple<int64, Utf8, Utf8>>;
+
+		SELECT directory, name, meta
+		FROM ` + asql.DEFAULT_TABLE + `
+		WHERE (dir_hash, directory, name) IN $keys;`
+
 	deleteFolderChildrenQuery = `
 		PRAGMA TablePathPrefix("%v");
 		DECLARE $dir_hash AS int64;
