@@ -582,11 +582,13 @@ func (wfs *WFS) followMetadataUpdates(startTime time.Time, follower *meta_cache.
 // the apply loop it then discards the directory builds in flight and resets the
 // flags again, so no listing read before the distrust is published after it,
 // and wipes the root's stale children so the delete cannot strand a concurrent
-// rebuild cached-but-empty.
+// rebuild cached-but-empty. Last, the kernel drops its copies too: the events
+// that would have dropped them one directory at a time may be missing.
 func (wfs *WFS) distrustCachedListings() {
 	wfs.inodeToPath.InvalidateAllChildrenCache()
 	wfs.metaCache.DiscardDirectoryBuilds(wfs.inodeToPath.InvalidateAllChildrenCache)
 	wfs.purgeDirectoryCache(util.FullPath(wfs.option.FilerMountRootPath))
+	wfs.invalidateKernelListings()
 }
 
 // metadataFollowStopWait bounds the unmount wait for the metadata follow to

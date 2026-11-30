@@ -9,12 +9,16 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"path/filepath"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/seaweedfs/go-fuse/v2/fuse"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/seaweedfs/seaweedfs/weed/mount/meta_cache"
@@ -218,5 +222,63 @@ func testMountMetadataReplayAuthorization(t *testing.T, access string, readAuth 
 	}
 	if entry.Attr.FileSize != 7 {
 		t.Errorf("replayed file size %d, want 7", entry.Attr.FileSize)
+	}
+}
+
+// gapFilerServer breaks the first subscription, losing whatever it would have
+// sent, and holds every later one open.
+type gapFilerServer struct {
+	filer_pb.UnimplementedSeaweedFilerServer
+	attempts atomic.Int32
+	resumed  chan struct{}
+}
+
+func (s *gapFilerServer) SubscribeMetadata(req *filer_pb.SubscribeMetadataRequest, stream filer_pb.SeaweedFiler_SubscribeMetadataServer) error {
+	if s.attempts.Add(1) == 1 {
+		return status.Error(codes.Internal, "stream broken")
+	}
+	select {
+	case s.resumed <- struct{}{}:
+	default:
+	}
+	<-stream.Context().Done()
+	return stream.Context().Err()
+}
+
+// After a subscription gap the kernel's cached listings go along with the
+// mount's: the events that would have dropped them may be among those missed.
+func TestSubscriptionGapDropsKernelListings(t *testing.T) {
+	wfs, _ := newMetaSubscriberMount(t)
+	notifies := recordKernelNotifies(t)
+	wfs.fuseServer = &fuse.Server{}
+	fake := &gapFilerServer{resumed: make(chan struct{}, 1)}
+	wfs.option.FilerAddresses = []pb.ServerAddress{listenFiler(t, fake)}
+
+	root, dir := util.FullPath("/"), util.FullPath("/dir")
+	dirInode := wfs.inodeToPath.Lookup(dir, time.Now().Unix(), true, false, 0, false)
+	wfs.inodeToPath.MarkChildrenCached(dir)
+	rootInode, _ := wfs.inodeToPath.GetInode(root)
+
+	follower := &meta_cache.MetadataFollower{
+		PathPrefixToWatch: "/etc/seaweedfs/",
+		ProcessEventFn:    func(*filer_pb.SubscribeMetadataResponse) error { return nil },
+	}
+	wfs.followMetadataUpdates(time.Unix(0, 1), follower)
+	t.Cleanup(func() {
+		wfs.stopMetadataFollow()
+		wfs.metaCache.Shutdown()
+	})
+
+	select {
+	case <-fake.resumed:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the follow never resubscribed after the gap")
+	}
+	if wfs.inodeToPath.IsChildrenCached(dir) {
+		t.Fatal("cached listing survived the gap")
+	}
+	notified := notifies.since(0)
+	if !slices.Contains(notified, rootInode) || !slices.Contains(notified, dirInode) {
+		t.Fatalf("kernel listings dropped for inodes %v, want root %d and dir %d", notified, rootInode, dirInode)
 	}
 }
