@@ -662,6 +662,11 @@ func TestRegisterNeedsALanceDataset(t *testing.T) {
 			existing.Code, existing.Body.String(), absent.Code, absent.Body.String())
 	}
 
+	// a file named _versions is no dataset
+	h.filer.Put("/buckets/analytics/sales", "flat", nil)
+	h.filer.PutFile("/buckets/analytics/sales/flat", versionsDir, time.Now())
+	h.mustDo(t, http.MethodPost, "/v1/table/analytics$sales$flat/register", `{"location":"s3://analytics/sales/flat"}`, http.StatusBadRequest)
+
 	// positive control: a dataset written there registers
 	h.filer.Put("/buckets/analytics/sales", "imported", nil)
 	h.filer.Put("/buckets/analytics/sales/imported", versionsDir, nil)

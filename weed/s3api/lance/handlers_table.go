@@ -437,12 +437,12 @@ func (s *Server) handleRegisterTable(w http.ResponseWriter, r *http.Request) {
 				writeStorageError(w, r, authErr)
 				return
 			}
-			hasDataset, existsErr := s.entryExists(r, datasetDir(location), versionsDir)
-			if existsErr != nil {
-				writeError(w, r, http.StatusInternalServerError, codeInternal, existsErr.Error())
+			versions, lookupErr := s.lookupEntry(r, datasetDir(location), versionsDir)
+			if lookupErr != nil {
+				writeError(w, r, http.StatusInternalServerError, codeInternal, lookupErr.Error())
 				return
 			}
-			if !hasDataset {
+			if versions == nil || !versions.IsDirectory {
 				writeError(w, r, http.StatusBadRequest, codeInvalidInput, "location holds no Lance dataset (no "+versionsDir+"/): register points a name at an existing dataset")
 				return
 			}
