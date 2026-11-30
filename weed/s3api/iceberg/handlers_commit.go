@@ -180,9 +180,17 @@ func (s *Server) handleUpdateTable(w http.ResponseWriter, r *http.Request) {
 					writeError(w, http.StatusNotFound, "NoSuchTableException", fmt.Sprintf("Table does not exist: %s", tableName))
 					return
 				}
+				var stagedAt time.Time
+				if latestMarker != nil {
+					stagedAt, _ = time.Parse(time.RFC3339Nano, latestMarker.CreatedAt)
+				}
+				authCtx := r.Context()
+				if !stagedAt.IsZero() {
+					authCtx = s3tables.WithTableStagedAt(authCtx, stagedAt)
+				}
 				// From here the commit creates the table, writing its metadata
 				// file before the create that authorizes it.
-				if authErr := s.authorizeCreateTable(r.Context(), bucketARN, namespace, tableName, identityName, location); authErr != nil {
+				if authErr := s.authorizeCreateTable(authCtx, bucketARN, namespace, tableName, identityName, location); authErr != nil {
 					writeManagerError(w, authErr)
 					return
 				}
@@ -219,10 +227,6 @@ func (s *Server) handleUpdateTable(w http.ResponseWriter, r *http.Request) {
 
 				repairManifests(location)
 
-				var stagedAt time.Time
-				if latestMarker != nil {
-					stagedAt, _ = time.Parse(time.RFC3339Nano, latestMarker.CreatedAt)
-				}
 				result, reqErr := s.finalizeCreateOnCommit(r.Context(), createOnCommitInput{
 					bucketARN:         bucketARN,
 					markerBucket:      bucketName,

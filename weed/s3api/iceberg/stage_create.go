@@ -440,26 +440,12 @@ func (s *Server) checkFreshLocation(ctx context.Context, bucketName string, name
 		if err != nil {
 			return err
 		}
-		if held = s3tables.RootClaimed(roots, s3tables.GetTablePath(bucketName, flattenNamespacePath(namespace), tableName), root); held {
-			return nil
+		self := ""
+		if ownStage != "" {
+			self = path.Join(stageCreateMarkerDir(bucketName, namespace, tableName), ownStage+".json")
 		}
-		// The roots skip the stages of this name; they may not overlap either.
-		now := time.Now().UTC()
-		return list(stageCreateMarkerDir(bucketName, namespace, tableName), func(entry *filer_pb.Entry) bool {
-			var marker stageCreateMarker
-			if entry.IsDirectory || json.Unmarshal(entry.Content, &marker) != nil || (ownStage != "" && marker.TableUUID == ownStage) {
-				return true
-			}
-			expiresAt, err := time.Parse(time.RFC3339Nano, marker.ExpiresAt)
-			if err != nil || !expiresAt.After(now) {
-				return true
-			}
-			if markerBucket, markerPath, err := parseS3Location(marker.Location); err == nil && markerBucket == bucketName &&
-				s3tables.PathsOverlap(path.Clean(markerPath), path.Clean(locationPath)) {
-				held = true
-			}
-			return !held
-		})
+		held = s3tables.RootClaimed(roots, self, root)
+		return nil
 	})
 	if err != nil {
 		return &icebergRequestError{http.StatusInternalServerError, "InternalServerError", "Failed to check table location: " + err.Error()}

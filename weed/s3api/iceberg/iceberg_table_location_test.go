@@ -762,3 +762,42 @@ func TestACreateDuringAStageLeavesItsClaim(t *testing.T) {
 		t.Errorf("stage at the location of a live stage: %d, want 409", code)
 	}
 }
+
+func TestAStageBacksOutOfASameNameCreateOverItsLocation(t *testing.T) {
+	t.Setenv("ICEBERG_ENABLE_STAGE_CREATE", "true")
+	const bucket = "warehouse"
+	fc := &claimRaceFiler{memFiler: newMemFiler()}
+	seedNamespace(fc.memFiler, bucket, "finance", "alice")
+	s := NewServer(fc, nil)
+	raced := false
+	fc.onCreate = func(p string) bool {
+		if raced || !strings.Contains(p, "/"+stageCreateMarkerDirName+"/") || !strings.HasSuffix(p, "/metadata/v1.metadata.json") {
+			return false
+		}
+		raced = true
+		err := s.tablesManager.Execute(context.Background(), s3tables.NewManagerClient(fc), "CreateTable", &s3tables.CreateTableRequest{
+			TableBucketARN: buildTableBucketARN(bucket),
+			Namespace:      []string{"finance"},
+			Name:           "t",
+			Format:         s3tables.FormatLance,
+		}, &s3tables.CreateTableResponse{}, "alice")
+		if err != nil {
+			t.Errorf("lance create of the staged name: %v", err)
+		}
+		return true
+	}
+	w := httptest.NewRecorder()
+	s.handleCreateTable(w, newCreateTableRequest(t, bucket, "finance", `{"name":"t","location":"s3://warehouse/finance/t/data","stage-create":true}`, "alice"))
+	if !raced {
+		t.Fatal("the race never ran")
+	}
+	if w.Code != http.StatusConflict {
+		t.Errorf("stage under a same-name table: %d, want 409 (body: %s)", w.Code, w.Body.String())
+	}
+	markerDir := stageCreateMarkerDir(bucket, []string{"finance"}, "t")
+	for p := range fc.entries {
+		if path.Dir(p) == markerDir && strings.HasSuffix(p, ".json") {
+			t.Errorf("stage marker %s left behind", p)
+		}
+	}
+}

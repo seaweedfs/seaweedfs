@@ -460,7 +460,8 @@ func TestALiveStageHoldsItsLocation(t *testing.T) {
 
 	stage(t, "lance2", "ns/lance2/data", time.Now().Add(time.Hour))
 	status, resp = create("lance2")
-	assert.Equal(t, http.StatusOK, status, "%+v", resp)
+	assert.Equal(t, http.StatusConflict, status, "a stage of the same name: %+v", resp)
+	assert.Nil(t, fs.Get(GetNamespacePath(renameTestBucket, "ns"), "lance2"))
 
 	stage(t, "expired", "ns/lance3/data", time.Now().Add(-time.Hour))
 	status, resp = create("lance3")

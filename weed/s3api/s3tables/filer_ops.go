@@ -1076,8 +1076,8 @@ func (m *tableMetadataInternal) root(bucketName, recordPath string) string {
 // CatalogRecordRoots maps every table and view record of the bucket, in any
 // namespace, to the directories it keeps its files under: the one its metadata
 // gives it and, while an update moves it, the one it moves to. A renamed record
-// keeps the directory of its old name. A live stage-create counts as the record
-// it would commit to.
+// keeps the directory of its old name. A live stage-create counts under its
+// marker, holding its location and the path of the record it would commit to.
 func CatalogRecordRoots(ctx context.Context, client filer_pb.SeaweedFilerClient, bucketName string) (map[string][]string, error) {
 	var namespaces []string
 	if err := eachDirEntry(ctx, client, GetTableBucketPath(bucketName), func(entry *filer_pb.Entry) bool {
@@ -1119,8 +1119,8 @@ func CatalogRecordRoots(ctx context.Context, client filer_pb.SeaweedFilerClient,
 	return roots, nil
 }
 
-// addStagedRoots adds the location of every live Iceberg stage-create to
-// roots, under the record its commit would write.
+// addStagedRoots adds every live Iceberg stage-create to roots, under its
+// marker: its location and the record its commit would write.
 func addStagedRoots(ctx context.Context, client filer_pb.SeaweedFilerClient, bucketName string, roots map[string][]string) error {
 	stagedDir := path.Join(GetTableBucketPath(bucketName), StagedTablesDirName)
 	var namespaceKeys []string
@@ -1157,7 +1157,8 @@ func addStagedRoots(ctx context.Context, client filer_pb.SeaweedFilerClient, buc
 		}
 		for _, tableName := range tableNames {
 			recordPath := GetTablePath(bucketName, namespace, tableName)
-			if err := eachDirEntry(ctx, client, path.Join(stagedDir, key, tableName), func(entry *filer_pb.Entry) bool {
+			markerDir := path.Join(stagedDir, key, tableName)
+			if err := eachDirEntry(ctx, client, markerDir, func(entry *filer_pb.Entry) bool {
 				var marker struct {
 					Location  string `json:"location"`
 					ExpiresAt string `json:"expires_at"`
@@ -1169,7 +1170,7 @@ func addStagedRoots(ctx context.Context, client filer_pb.SeaweedFilerClient, buc
 					return true
 				}
 				if root := warehouseDir(marker.Location); strings.HasPrefix(root, bucketPath) {
-					roots[recordPath] = append(roots[recordPath], root)
+					roots[path.Join(markerDir, entry.Name)] = []string{root, recordPath}
 				}
 				return true
 			}); err != nil {
@@ -1228,6 +1229,15 @@ func checkLocationUnclaimed(ctx context.Context, client filer_pb.SeaweedFilerCli
 	roots, err := CatalogRecordRoots(ctx, client, bucketName)
 	if err != nil {
 		return err
+	}
+	if _, ok := ctx.Value(tableStagedAtKey{}).(time.Time); ok {
+		// A staged create's commit takes the location its own stage holds.
+		stagedDir := path.Join(GetTableBucketPath(bucketName), StagedTablesDirName) + "/"
+		for key, held := range roots {
+			if strings.HasPrefix(key, stagedDir) && len(held) == 2 && held[0] == root && held[1] == recordPath {
+				delete(roots, key)
+			}
+		}
 	}
 	if RootClaimed(roots, recordPath, root) {
 		return ErrLocationInUse
