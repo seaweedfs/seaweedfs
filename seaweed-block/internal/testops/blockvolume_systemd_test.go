@@ -39,3 +39,23 @@ func TestBlockvolumeUnitsBoundStartupRetries(t *testing.T) {
 		})
 	}
 }
+
+func TestBlockvolumeUnitsPreventRestartAfterRecordedRevocation(t *testing.T) {
+	for _, name := range []string{"sw-blockvolume.service", "sw-blockvolume@.service", "sw-blockvolume-ublk.service"} {
+		body := readRepoFile(t, "deploy", "systemd", name)
+		found := false
+		for _, line := range strings.Split(body, "\n") {
+			key, value, ok := strings.Cut(strings.TrimSpace(line), "=")
+			if ok && key == "RestartPreventExitStatus" {
+				for _, code := range strings.Fields(value) {
+					if code == "79" {
+						found = true
+					}
+				}
+			}
+		}
+		if !found {
+			t.Errorf("%s: recorded revocation exit 79 must prevent restart", name)
+		}
+	}
+}

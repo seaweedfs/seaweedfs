@@ -84,8 +84,9 @@ The binaries take command-line flags. The `SWB_*` variables are read only by
 the example units, which turn them into flags. blockvolume itself reads only
 `SW_BLOCK_ISCSI_CHAP_USERNAME` and `SW_BLOCK_ISCSI_CHAP_SECRET`.
 
-Both blockvolume units restart failed processes after 5 seconds, except exit 78
-(a no-restart outcome; the final log line names the reason). Exit 75 retries
+All shipped blockvolume units restart failed processes after 5 seconds, except
+exit 78 (superseded/deleted) and exit 79 (a revocation ACK is already recorded);
+these are no-restart outcomes, and the final log line names the reason. Exit 75 retries
 through the ordinary lease and HEAD-claim gates.
 `StartLimitIntervalSec=600` and `StartLimitBurst=10` in `[Unit]` allow at most
 10 starts in a 10-minute window; another start in that window is refused and
@@ -431,7 +432,7 @@ volume or prove frontend readiness.
 | `SWB_CHUNK_PATH` | `--chunk-path` | `/swblock/chunks` | Filer directory, one directory per volume |
 | `SWB_CHUNK_COLLECTION`, `SWB_CHUNK_REPLICATION` | `--chunk-collection`, `--chunk-replication` | empty (filer default) | Placement of chunk needles |
 | `SWB_CHUNK_CAPTURE_INTERVAL` | `--chunk-capture-interval` | `0` (no timer) | Automatic cut interval, e.g. `15m` |
-| `SWB_CHUNK_SNAPSHOT_SCHEDULE` | `--chunk-snapshot-schedule` | `daily:7` | Scheduled named snapshots: `daily:N` or `weekly:N` (one per period at a per-volume offset, the newest N kept), or `off` |
+| `SWB_CHUNK_SNAPSHOT_SCHEDULE` | `--chunk-snapshot-schedule` | `daily:7` | Scheduled named snapshots: `daily:N` or `weekly:N` (one per period on a stable per-volume grid, the newest N kept), or `off` |
 | `SWB_CHUNK_UPLOAD_CONCURRENCY` | `--chunk-upload-concurrency` | `8` | Parallel chunk uploads (1..64) |
 | `SWB_CHUNK_CONTROL_ENDPOINT` | `--chunk-control-endpoint` | `false` | `/chunk/*` routes on the status listener |
 | `SWB_WORKSPACE_LEASE` | `--workspace-lease` | `false` | Required for walstore-chunk: require a master lease; fail closed without one |
@@ -787,7 +788,7 @@ The commands below use these placeholders:
 
 ### Scheduled snapshots
 
-- **Schedule:** with the default `--chunk-snapshot-schedule=daily:7`, each attached volume takes one named snapshot (`sched-<UTC time>`) once per 24 h, at a per-volume offset rather than at a wall-clock hour.
+- **Schedule:** with the default `--chunk-snapshot-schedule=daily:7`, each attached volume takes one named snapshot (`sched-<UTC time>`) per 24 h. On attach, HEAD's newest scheduled snapshot seeds the last success and the next due time (the first per-volume grid slot after its creation time); an overdue snapshot or a volume without scheduled history is due immediately. After the immediate first attempt, slots stay spread by a deterministic per-volume offset on a grid anchored at the Unix epoch, independent of boot time. Restarting does not reset that age, shift the grid or postpone a missed attempt. A scheduled creation time ahead of this host's clock is treated as now, so it cannot push the next attempt beyond one period. A recent manual snapshot does not reset the scheduled clock. After seeding, the running worker uses monotonic time; persisted creation times rely on the hosts' wall clocks being synchronized.
 - **Retention:** keeps the newest 7 scheduled snapshots. It counts only the scheduled class, so other snapshots are not affected.
 - **Deleting by hand:** scheduled snapshots are safe to delete with `snapshot-delete` like any other.
 - **Restoring volumes:** a volume still restoring is skipped, and the skip is counted.
@@ -1013,3 +1014,39 @@ the existing scheduler's capture, admission, retry and retention steps. It does
 not enable an off schedule or change the subsequent daily/weekly slots. An off
 or stopped schedule returns `schedule_not_running`. The route shares the other
 chunk control routes' opt-in and loopback-only restrictions.
+
+
+### Conditional HEAD startup check
+
+Blockmaster and blockvolume catalog startup first checks the single-filer
+configuration, then probes conditional HEAD updates in a random
+`.startup-head-probe-<id>` directory under the configured chunk path. A fresh
+inline HEAD at generation 1 must reject an update expecting generation 2 and
+remain unchanged. An accepted wrong-generation update, an ambiguous answer or a
+changed probe refuses startup. Only the filer's definite failed-condition answer
+qualifies; a missing-entry answer does not prove the condition was checked.
+A cleanup failure logs the leftover path and does
+not refuse a start whose probe succeeded. No volume HEAD or chunk payload is touched. The random identity labels only this
+probe's HEAD and directory; it is never registered as a lifecycle volume or
+written into a VOLUME entry. The identity-mint guard explicitly classifies this
+isolated capability check; actual volume identities still come from lifecycle
+create.
+
+The exchange is bounded by 10 seconds plus up to 5 seconds for non-recursive
+cleanup, in addition to the single-filer census. The service account needs
+create/read/list/update/delete permission under the chunk path. A failed or lost
+create answer may leave the named probe directory for inspection; the error
+names it. A daemon killed before cleanup can also leave a
+`.startup-head-probe-<id>` directory; these disposable probe directories are safe
+to delete. After the next catalog start proves conditional support and admits
+its caller, a background task lists exact reserved probe names. If any exist,
+it waits the existing 10-second exchange plus 5-second cleanup window before
+removing only the observed HEAD entries and empty directories, non-recursively.
+The wait, listing and removals do not delay catalog readiness. Newly listed
+names with anything other than 32 lower-case nonzero hex digits after the prefix
+are not probes; real volume directories end in a separate `-<8 hex>` suffix.
+Each sweep RPC has a 5-second bound; a failed sweep logs a warning and a later
+start retries. Closing the filer client cancels and joins this background task.
+An undeletable leftover cannot add a sweep delay to later starts. This is an
+admission check, not an ongoing fence against later filer
+configuration changes.

@@ -465,3 +465,23 @@ func TestIdentityRefusalEndsAndDecays(t *testing.T) {
 		t.Fatalf("status %+v after the decay; want no_assignment with the 30 s bound", s)
 	}
 }
+
+func TestRecordedRevocationFinalRequiresTypedFailedPrecondition(t *testing.T) {
+	for _, code := range []codes.Code{codes.FailedPrecondition, codes.Unavailable} {
+		w := newMasterWait(nil, func(string, ...any) {})
+		st, e := status.New(code, "volume was moved or revoked").WithDetails(&control.WorkspaceLeaseRefusal{Kind: control.WorkspaceLeaseRefusal_FINAL})
+		if e != nil {
+			t.Fatal(e)
+		}
+		w.renewal(time.Now(), st.Err())
+		_, final := w.state()
+		if (final == "revoked") != (code == codes.FailedPrecondition) {
+			t.Fatalf("code=%v final=%q", code, final)
+		}
+	}
+	w := newMasterWait(nil, func(string, ...any) {})
+	w.renewal(time.Now(), status.Error(codes.FailedPrecondition, "FINAL: recorded ACK"))
+	if _, final := w.state(); final != "" {
+		t.Fatal("log text became a terminal verdict")
+	}
+}

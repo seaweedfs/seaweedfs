@@ -19,6 +19,7 @@ import (
 // one root naming chunks 0 and 1) on an in-memory filer and blob store; it
 // returns the store and chunk 1's pool path.
 func verifyCLIFixture(t *testing.T) (*manifestFixtureFiler, string) {
+	assumeSingleFilerFixture(t)
 	t.Helper()
 	ctx := context.Background()
 	mem := newManifestFixtureFiler(chunkstore.NewMemFiler())

@@ -113,6 +113,8 @@ func (w *masterWait) call(err error) {
 			w.final, w.finalDetail = "moved", status.Convert(err).Message()
 		case control.WorkspaceLeaseRefusal_DELETED:
 			w.final, w.finalDetail = "deleted", status.Convert(err).Message()
+		case control.WorkspaceLeaseRefusal_FINAL:
+			w.final, w.finalDetail = "revoked", status.Convert(err).Message()
 		}
 	}
 	switch {

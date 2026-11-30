@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/layout"
 	"github.com/seaweedfs/seaweed-block/core/hostlimit"
 	"github.com/seaweedfs/seaweed-block/core/storage"
 )
@@ -69,7 +70,7 @@ type ScheduledSnapshotStatus struct {
 	// PeriodNs is the schedule period; zero means off.
 	PeriodNs int64 `json:"periodNs"`
 	// LastOkNs is when the last scheduled snapshot succeeded; zero: none
-	// since the schedule started.
+	// in HEAD or since the schedule started.
 	LastOkNs int64 `json:"lastOkNs"`
 	// NextDueNs is when the next attempt is due.
 	NextDueNs int64 `json:"nextDueNs"`
@@ -86,15 +87,13 @@ type ScheduledSnapshotStatus struct {
 }
 
 // snapshotSchedule decides when one volume's scheduled snapshot is due and
-// records the outcome of each attempt, on this process's monotonic time
-// (every time in it is a time.Now() reading or derived from one), so
-// wall-clock steps move nothing. Slots are the start plus the volume's
-// offset (spread over the whole period) plus whole periods: "daily" is
-// once per 24 h at a per-volume offset, not at a wall-clock hour. A
-// restart starts a fresh schedule. It is not safe for concurrent use.
+// records the outcome of each attempt on this process's monotonic time.
+// Attach seeds it once from HEAD; later wall-clock steps move no slot.
+// Slots use a stable per-volume grid; the last success chooses the next one.
+// It is not safe for concurrent use.
 type snapshotSchedule struct {
 	period   time.Duration
-	origin   time.Time // the first slot: the start plus the volume's offset
+	origin   time.Time // slot grid, seeded from HEAD for an attached volume
 	started  time.Time
 	lastOK   time.Time
 	next     time.Time
@@ -108,6 +107,32 @@ type snapshotSchedule struct {
 func newSnapshotSchedule(vol string, period time.Duration, now time.Time) *snapshotSchedule {
 	s := &snapshotSchedule{period: period, origin: now.Add(hostlimit.Phase(vol+":snapshot", period)), started: now, skipped: map[string]int64{}}
 	s.next = s.origin
+	return s
+}
+
+// snapshotScheduleFromHead uses the scheduled snapshot's durable creation time
+// once, converting its age to this process's monotonic clock. An overdue slot
+// remains due, rather than being advanced past the missed attempt. With no
+// scheduled history the first attempt is due now: repeated restarts must not
+// postpone the first snapshot forever either.
+func snapshotScheduleFromHead(vol string, period time.Duration, now time.Time, head layout.Head) *snapshotSchedule {
+	// A fixed epoch plus the volume's phase defines the same grid on every
+	// boot. The wall grid is converted once to this process's monotonic time.
+	grid := time.Unix(0, int64(hostlimit.Phase(vol+":snapshot", period)))
+	s := &snapshotSchedule{period: period, origin: now.Add(grid.Sub(now)), started: now, next: now, skipped: map[string]int64{}}
+	var newest int64
+	for _, snapshot := range head.Snapshots {
+		if snapshot.Meta.Class == layout.ClassScheduled && snapshot.Meta.CreatedNs > newest {
+			newest = snapshot.Meta.CreatedNs
+		}
+	}
+	if newest > 0 {
+		// A prior host's clock may be ahead. It cannot postpone this
+		// host's next attempt by more than one period.
+		newest = min(newest, now.UnixNano())
+		s.lastOK = now.Add(time.Unix(0, newest).Sub(now))
+		s.next = s.slotAfter(s.lastOK)
+	}
 	return s
 }
 
