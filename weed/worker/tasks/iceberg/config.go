@@ -140,8 +140,9 @@ type Config struct {
 	SortMaxInputBytes           int64
 	SortBufferRows              int64
 	SortSpillDir                string
-	// Row groups of a compacted file, from the table's write.parquet.*
-	// properties; zero means the default.
+	// Row groups of a compacted file. RowGroupSizeBytes starts from the
+	// worker's row_group_size_mb; the table's write.parquet.* properties win
+	// over it. Zero means Iceberg's default.
 	RowGroupSizeBytes int64
 	RowGroupRowLimit  int64
 	// SpatialClustering (off by default) writes a v3 table with one geometry column and no declared sort order in the
@@ -179,6 +180,7 @@ func ParseConfig(values map[string]*plugin_pb.ConfigValue) Config {
 		SortBufferRows:              readInt64Config(values, "sort_buffer_rows", defaultSortBufferRows),
 		SortSpillDir:                strings.TrimSpace(readStringConfig(values, "sort_spill_dir", "")),
 		SpatialClustering:           readBoolConfig(values, "spatial_clustering", false),
+		RowGroupSizeBytes:           readSizeMBConfig(values, "row_group_size_mb", 0),
 		SpatialRowGroupSizeBytes:    readSizeMBConfig(values, "spatial_row_group_size_mb", defaultSpatialRowGroupSizeMB),
 		SpatialHoldOpenPartitions:   readBoolConfig(values, "spatial_hold_open_partitions", true),
 		SpatialOpenPartitionGrace: time.Duration(readInt64Config(values, "spatial_open_partition_grace_minutes",

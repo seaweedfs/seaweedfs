@@ -61,7 +61,7 @@ func (h *Handler) Descriptor() *plugin_pb.JobTypeDescriptor {
 		DisplayName:       "Iceberg Maintenance",
 		Description:       "Automated maintenance for Iceberg tables: data compaction, delete-file rewrite, snapshot expiration, orphan removal, and manifest rewriting",
 		Icon:              "fas fa-snowflake",
-		DescriptorVersion: 1,
+		DescriptorVersion: 2,
 		AdminConfigForm: &plugin_pb.ConfigForm{
 			FormId:      "iceberg-maintenance-admin",
 			Title:       "Iceberg Maintenance Admin Config",
@@ -219,6 +219,14 @@ func (h *Handler) Descriptor() *plugin_pb.JobTypeDescriptor {
 							Widget:      plugin_pb.ConfigWidget_CONFIG_WIDGET_TEXT,
 						},
 						{
+							Name:        "row_group_size_mb",
+							Label:       "Row Group Size (MB)",
+							Description: "Approximate size of one row group in a compacted file, for tables that set no write.parquet.row-group-size-bytes (the table property wins). Zero = Iceberg's default, 128 MB. A spatially ordered rewrite targets Spatial Row Group Size instead, which this only caps.",
+							FieldType:   plugin_pb.ConfigFieldType_CONFIG_FIELD_TYPE_INT64,
+							Widget:      plugin_pb.ConfigWidget_CONFIG_WIDGET_NUMBER,
+							MinValue:    &plugin_pb.ConfigValue{Kind: &plugin_pb.ConfigValue_Int64Value{Int64Value: 0}},
+						},
+						{
 							Name:        "spatial_clustering",
 							Label:       "Spatial Clustering",
 							Description: "Write a format-version 3 table with one geometry column and no declared sort order in the Hilbert order of its geometries, so readers skip files and row groups by location. The table property seaweedfs.compaction.spatial-column names the column when there are several, or opts the table out with none. Off by default.",
@@ -243,7 +251,7 @@ func (h *Handler) Descriptor() *plugin_pb.JobTypeDescriptor {
 						{
 							Name:        "spatial_row_group_size_mb",
 							Label:       "Spatial Row Group Size (MB)",
-							Description: "Approximate compressed size of one row group of a spatially ordered file; the table property write.parquet.row-group-size-bytes caps it. Small row groups are what a spatial filter skips.",
+							Description: "Approximate compressed size of one row group of a spatially ordered file; Row Group Size above, or the table property write.parquet.row-group-size-bytes, caps it. Small row groups are what a spatial filter skips.",
 							FieldType:   plugin_pb.ConfigFieldType_CONFIG_FIELD_TYPE_INT64,
 							Widget:      plugin_pb.ConfigWidget_CONFIG_WIDGET_NUMBER,
 							MinValue:    &plugin_pb.ConfigValue{Kind: &plugin_pb.ConfigValue_Int64Value{Int64Value: 1}},
@@ -386,6 +394,7 @@ func (h *Handler) Descriptor() *plugin_pb.JobTypeDescriptor {
 				"sort_max_input_mb":                    {Kind: &plugin_pb.ConfigValue_Int64Value{Int64Value: 0}},
 				"sort_buffer_rows":                     {Kind: &plugin_pb.ConfigValue_Int64Value{Int64Value: defaultSortBufferRows}},
 				"sort_spill_dir":                       {Kind: &plugin_pb.ConfigValue_StringValue{StringValue: ""}},
+				"row_group_size_mb":                    {Kind: &plugin_pb.ConfigValue_Int64Value{Int64Value: 0}},
 				"spatial_clustering":                   {Kind: &plugin_pb.ConfigValue_BoolValue{BoolValue: false}},
 				"spatial_row_group_size_mb":            {Kind: &plugin_pb.ConfigValue_Int64Value{Int64Value: defaultSpatialRowGroupSizeMB}},
 				"spatial_hold_open_partitions":         {Kind: &plugin_pb.ConfigValue_BoolValue{BoolValue: true}},
@@ -424,6 +433,7 @@ func (h *Handler) Descriptor() *plugin_pb.JobTypeDescriptor {
 			"sort_max_input_mb":                    {Kind: &plugin_pb.ConfigValue_Int64Value{Int64Value: 0}},
 			"sort_buffer_rows":                     {Kind: &plugin_pb.ConfigValue_Int64Value{Int64Value: defaultSortBufferRows}},
 			"sort_spill_dir":                       {Kind: &plugin_pb.ConfigValue_StringValue{StringValue: ""}},
+			"row_group_size_mb":                    {Kind: &plugin_pb.ConfigValue_Int64Value{Int64Value: 0}},
 			"spatial_clustering":                   {Kind: &plugin_pb.ConfigValue_BoolValue{BoolValue: false}},
 			"spatial_row_group_size_mb":            {Kind: &plugin_pb.ConfigValue_Int64Value{Int64Value: defaultSpatialRowGroupSizeMB}},
 			"spatial_hold_open_partitions":         {Kind: &plugin_pb.ConfigValue_BoolValue{BoolValue: true}},
