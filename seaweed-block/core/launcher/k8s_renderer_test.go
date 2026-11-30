@@ -786,3 +786,17 @@ func TestK8sRenderer_MasterTLSMountsTheServersNodeSecret(t *testing.T) {
 		t.Fatalf("external status with master TLS: %v, want refused", err)
 	}
 }
+
+// The removed experimental engines are refused with the advice an operator
+// acts on; no manifest selects them.
+func TestK8sRendererRefusesRemovedEngines(t *testing.T) {
+	for _, impl := range []string{"smartwal", "parallel-walstore"} {
+		_, err := RenderBlockVolumeDeployments(sampleWorkloadPlan(), K8sRenderConfig{
+			MasterAddr:  "m:9333",
+			DurableImpl: impl,
+		})
+		if err == nil || !strings.Contains(err.Error(), "removed experimental engine") || !strings.Contains(err.Error(), "copy the data to a walstore volume with v1.0.x first") {
+			t.Fatalf("DurableImpl %q: err=%v, want the removed-engine refusal", impl, err)
+		}
+	}
+}

@@ -79,6 +79,39 @@ const DefaultChunkBlocks = 1024
 // tests can errors.Is on it.
 var ErrImplKindMismatch = errors.New("durable: impl kind mismatch between selector and on-disk superblock")
 
+// RemovedEngineAdvice is what an operator is told about a volume created by an
+// experimental engine that this release no longer carries (smartwal,
+// parallel-walstore): it does not open, and nothing converts it in place.
+const RemovedEngineAdvice = "created by a removed experimental engine; copy the data to a walstore volume with v1.0.x first"
+
+// removedEngines maps each removed experimental engine's selector name to its
+// on-disk magic. Only the names and magics remain, so both are refused typed.
+var removedEngines = map[ImplName]string{"smartwal": "SWAW", "parallel-walstore": "SWPW"}
+
+// parallelHeaderSlot1 is the offset of a parallel-walstore volume's second
+// header, which carries the same magic: a volume whose first header is torn is
+// still recognised (and refused) by it.
+const parallelHeaderSlot1 = 4096
+
+// RemovedEngineError refuses a selector naming a removed experimental engine
+// (Path empty), or a volume such an engine created (Path set). Match it with
+// errors.As.
+type RemovedEngineError struct {
+	Engine ImplName
+	Path   string
+}
+
+func (e *RemovedEngineError) Error() string {
+	if e.Path != "" {
+		return fmt.Sprintf("durable: %s was %s (engine %s)", e.Path, RemovedEngineAdvice, e.Engine)
+	}
+	return fmt.Sprintf("durable: impl %q is a removed experimental engine; a volume it %s", e.Engine, RemovedEngineAdvice)
+}
+
+// RemovedEngineName returns the typed refusal for a selector naming a removed
+// experimental engine, or nil. (Seam: nothing is refused yet.)
+func RemovedEngineName(name string) error { return nil }
+
 // ErrVolumeNotOpen is returned by RecoverVolume / Close when the
 // volumeID has not been Open'd.
 var ErrVolumeNotOpen = errors.New("durable: volume not opened")
