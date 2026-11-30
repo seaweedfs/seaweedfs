@@ -1308,13 +1308,17 @@ func (mc *MetaCache) applyMetadataResponseLocked(ctx context.Context, resp *file
 	mc.Lock()
 	// Last-writer-wins per entry: an event at or below an entry's version is
 	// already reflected in it, and applying it would roll the entry back while
-	// the version keeps the newer claim. Each half is gated independently.
+	// the version keeps the newer claim. Each half is gated independently,
+	// except an in-place update: a reflected one must not remove its entry.
 	if resp.TsNs != 0 {
 		if oldPath != "" && mc.entryVersionBlocksLocked(ctx, oldPath, resp.TsNs, true) {
 			oldPath = ""
 		}
 		if newEntry != nil {
 			if mc.entryVersionBlocksLocked(ctx, newEntry.FullPath, resp.TsNs, false) {
+				if oldPath == newEntry.FullPath {
+					oldPath = ""
+				}
 				newEntry = nil
 			} else if mc.hardLinkVersionFloorLocked(ctx, newEntry.HardLinkId) > resp.TsNs {
 				// The group's shared content is newer than this event — the

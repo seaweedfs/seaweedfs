@@ -1014,6 +1014,8 @@ func TestBuildKeepsListedEntryNewerThanSnapshot(t *testing.T) {
 	wantSize(300, "the create below the listed commit is already reflected")
 	apply(2500, &filer_pb.Entry{Name: "file"}, nil)
 	wantSize(300, "a removal below the listed commit is already reflected")
+	apply(3000, &filer_pb.Entry{Name: "file"}, &filer_pb.Entry{Name: "file", CommitTsNs: 3000, Attributes: &filer_pb.FuseAttributes{FileSize: 300, FileMode: 0100644}})
+	wantSize(300, "the update that made the listed commit is already reflected")
 	apply(3500, &filer_pb.Entry{Name: "file"}, &filer_pb.Entry{Name: "file", CommitTsNs: 3500, Attributes: &filer_pb.FuseAttributes{FileSize: 500, FileMode: 0100644}})
 	wantSize(500, "a change past the listed commit applies")
 	mc.WaitForEntryInvalidations()
