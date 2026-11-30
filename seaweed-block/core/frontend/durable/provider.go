@@ -205,9 +205,9 @@ type ProviderConfig struct {
 	ChunkMaintenanceTimeout  time.Duration
 	ChunkMaintenance         func(context.Context, string) error
 	// ChunkSnapshotPeriod schedules a named snapshot of each attached
-	// healthy volume once per period, at a per-volume offset (zero
-	// disables it). ChunkScheduledSnapshot takes one: it cuts through cut
-	// (one urgent cut) and records the snapshot of the HEAD cut returns. A
+	// healthy volume on its stable per-volume grid after HEAD's latest snapshot
+	// (zero disables it; no history means due now). ChunkScheduledSnapshot
+	// takes one: it cuts through cut (one urgent cut) and records the snapshot of the HEAD cut returns. A
 	// *SnapshotSkip skips the attempt, counted by reason; a
 	// *SnapshotFailure carries the failure's code.
 	ChunkSnapshotPeriod    time.Duration

@@ -584,6 +584,13 @@ func (p *DurableProvider) newChunkLayer(ctx context.Context, volumeID string, h 
 	layer, err := storage.AttachChunkLayer(ws, remote, cfg)
 	if err == nil {
 		h.chunkLineage = lin
+		// Start already read and validated HEAD. Seed only a new schedule;
+		// a re-armed worker keeps its retry state and successful attempts.
+		p.mu.Lock()
+		if h.snapshots == nil && p.cfg.ChunkSnapshotPeriod > 0 && p.cfg.ChunkScheduledSnapshot != nil {
+			h.snapshots = &snapshotSlot{s: snapshotScheduleFromHead(volumeID, p.cfg.ChunkSnapshotPeriod, time.Now(), layoutHead), dueNow: make(chan struct{}, 1)}
+		}
+		p.mu.Unlock()
 	}
 	return layer, err
 }
