@@ -20,6 +20,7 @@ const (
 type cutAttemptObservation struct {
 	compared, staged, uploaded atomic.Int64
 	spans                      [cutWorkSpanCount]atomic.Int64
+	counts                     [cutWorkCountCount]atomic.Int64
 }
 type cutObservationKey struct{}
 
@@ -37,4 +38,26 @@ func MeasureCutWork(ctx context.Context, span CutWorkSpan) func() {
 	}
 	start := time.Now()
 	return func() { w.spans[span].Add(time.Since(start).Nanoseconds()) }
+}
+
+// CutWorkCount identifies a counted unit of a cut's manifest work: the
+// objects the commit read or wrote, and the bytes it wrote. Like the spans,
+// counts include work repeated by a retry within one attempt.
+type CutWorkCount uint8
+
+const (
+	CountRootReads CutWorkCount = iota
+	CountSegmentReads
+	CountRootWrites
+	CountSegmentWrites
+	CountManifestBytesWritten
+	cutWorkCountCount
+)
+
+// CountCutWork adds n to a count of this cut attempt. Outside a cut attempt
+// it is a no-op.
+func CountCutWork(ctx context.Context, c CutWorkCount, n int64) {
+	if w := cutObservation(ctx); w != nil && c < cutWorkCountCount {
+		w.counts[c].Add(n)
+	}
 }

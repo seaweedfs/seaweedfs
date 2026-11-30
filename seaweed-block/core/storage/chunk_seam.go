@@ -455,6 +455,15 @@ type chunkCutStats struct {
 	StagedChunksUsed  int
 	BarrierCopyChunks int
 	BarrierOverBound  bool
+
+	// The commit's manifest work, as the remote counts it: HEAD's roots and
+	// segments read, and the roots and segments written with their bytes
+	// (ManifestNs is its time: the manifest read and the segment writes).
+	ManifestRootReads     int64
+	ManifestSegmentReads  int64
+	ManifestRootWrites    int64
+	ManifestSegmentWrites int64
+	ManifestBytesWritten  int64
 }
 
 // chunkLayerStats are a layer's cumulative cut counters and its last

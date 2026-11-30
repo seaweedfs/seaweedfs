@@ -419,13 +419,21 @@ func (l *LayoutRemote) manifest(ctx context.Context, rn layout.RootName) (map[ui
 		}
 		return m, nil
 	}
-	m := map[uint64]layout.Ref{}
-	err := l.r.EachRef(ctx, rn, layout.AllShards, func(idx uint64, ref layout.Ref) bool {
-		m[idx] = ref
-		return true
-	})
+	img, err := l.r.Open(ctx, rn)
 	if err != nil {
 		return nil, layoutRemoteErr(err)
+	}
+	storage.CountCutWork(ctx, storage.CountRootReads, 1)
+	m := map[uint64]layout.Ref{}
+	for _, sh := range img.Shards() {
+		seg, _, err := img.Segment(ctx, sh)
+		if err != nil {
+			return nil, layoutRemoteErr(err)
+		}
+		storage.CountCutWork(ctx, storage.CountSegmentReads, 1)
+		for idx, ref := range seg.Chunks {
+			m[idx] = ref
+		}
 	}
 	return m, nil
 }
@@ -853,6 +861,7 @@ func (l *LayoutRemote) deltaLocked(ctx context.Context, h layout.Head, changes m
 	if err != nil {
 		return layout.CommitDelta{}, layoutRemoteErr(err)
 	}
+	storage.CountCutWork(ctx, storage.CountRootReads, 1)
 	base := *h.Current
 	d.Base, d.BaseRoot = &base, img.Root()
 	shards, _ := layout.ChangesByShard(d.Changes)
@@ -862,6 +871,7 @@ func (l *LayoutRemote) deltaLocked(ctx context.Context, h layout.Head, changes m
 			return layout.CommitDelta{}, layoutRemoteErr(err)
 		}
 		if ok {
+			storage.CountCutWork(ctx, storage.CountSegmentReads, 1)
 			d.Prev[sh] = seg
 		}
 	}
@@ -873,6 +883,9 @@ func (l *LayoutRemote) deltaLocked(ctx context.Context, h layout.Head, changes m
 func (l *LayoutRemote) writeDeltaRootLocked(ctx context.Context, plan layout.CommitPlan) error {
 	defer storage.MeasureCutWork(ctx, storage.CutSegmentWrites)()
 	_, err := layout.PrepareRootDelta(ctx, l.st, plan.RootObject(), plan.Segments(), l.session)
+	if err == nil {
+		countManifestWrites(ctx, plan.RootObject(), plan.Segments())
+	}
 	return layoutRemoteErr(err)
 }
 
@@ -885,7 +898,27 @@ func (l *LayoutRemote) writeRootLocked(ctx context.Context, next map[uint64]layo
 		return err
 	}
 	_, err = layout.PrepareRoot(ctx, l.st, root, segs, l.session)
+	if err == nil {
+		countManifestWrites(ctx, root, segs)
+	}
 	return layoutRemoteErr(err)
+}
+
+// countManifestWrites counts a commit's prepared manifest objects: each
+// segment it ensured (written, or found already written by this volume) and
+// the root, with their bytes. A full commit ensures every segment; a commit
+// by change only the changed shards' new ones.
+func countManifestWrites(ctx context.Context, root layout.Root, segs map[layout.SegName][]byte) {
+	var bytes int64
+	for _, b := range segs {
+		bytes += int64(len(b))
+	}
+	if rb, err := root.Encode(); err == nil {
+		bytes += int64(len(rb))
+	}
+	storage.CountCutWork(ctx, storage.CountSegmentWrites, int64(len(segs)))
+	storage.CountCutWork(ctx, storage.CountRootWrites, 1)
+	storage.CountCutWork(ctx, storage.CountManifestBytesWritten, bytes)
 }
 
 // Begin opens the cut's session on HEAD (the kernel's Begin), or replays
