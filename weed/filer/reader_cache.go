@@ -172,6 +172,9 @@ func (rc *ReaderCache) ReadChunkAt(ctx context.Context, buffer []byte, fileId st
 }
 
 func (rc *ReaderCache) readChunkAt(ctx context.Context, stream *chunkStream, buffer []byte, fileId string, cipherKey []byte, isGzipped bool, offset int64, chunkSize int, shouldCache bool) (int, error) {
+	// A stream reading another chunk has left its own. It is unpinned before
+	// this read makes room, or its pin would count against another stream's chunk.
+	rc.unpin(stream.leave(fileId))
 retry:
 	rc.RLock()
 	if cacher, found := rc.downloaders[fileId]; found {
@@ -223,16 +226,24 @@ retry:
 	}
 
 	// clean up old downloaders; prefer one no stream is positioned in, but
-	// fall back to a pinned one so abandoned pins cannot bypass the limit
+	// fall back to a pinned one once pinned ones alone fill the limit, so
+	// abandoned pins cannot bypass it. Below that, a download still running
+	// holds the rest of the slots and is evicted once it finishes; going over
+	// the limit until then, as when every download is running, keeps a
+	// stream's buffer.
 	if len(rc.downloaders) >= rc.limit {
 		oldestFid, oldest := "", int64(0)
-		pinnedFid, pinnedOldest := "", int64(0)
+		pinnedFid, pinnedOldest, pinned := "", int64(0), 0
 		for fid, downloader := range rc.downloaders {
+			isPinned := atomic.LoadInt32(&downloader.pins) > 0
+			if isPinned {
+				pinned++
+			}
 			completed := atomic.LoadInt64(&downloader.completed)
 			if completed == 0 {
 				continue
 			}
-			if atomic.LoadInt32(&downloader.pins) == 0 {
+			if !isPinned {
 				if oldestFid == "" || completed < oldest {
 					oldestFid, oldest = fid, completed
 				}
@@ -240,7 +251,7 @@ retry:
 				pinnedFid, pinnedOldest = fid, completed
 			}
 		}
-		if oldestFid == "" {
+		if oldestFid == "" && pinned >= rc.limit {
 			oldestFid = pinnedFid
 		}
 		if oldestFid != "" {
@@ -288,10 +299,35 @@ func (stream *chunkStream) pin(cacher *SingleChunkCacher) (previous *SingleChunk
 	if stream.cacher == cacher {
 		return nil
 	}
-	atomic.AddInt32(&cacher.pins, 1)
+	if atomic.AddInt32(&cacher.pins, 1) == 1 {
+		cacher.parent.budget.pinsChanged(cacher)
+	}
 	previous = stream.cacher
 	stream.cacher = cacher
 	return previous
+}
+
+// leave detaches the stream from its chunk if that isn't fileId and returns
+// the chunk for the caller to unpin.
+func (stream *chunkStream) leave(fileId string) (previous *SingleChunkCacher) {
+	if stream == nil {
+		return nil
+	}
+	stream.mu.Lock()
+	defer stream.mu.Unlock()
+	if stream.cacher == nil || stream.cacher.chunkFileId == fileId {
+		return nil
+	}
+	previous = stream.cacher
+	stream.cacher = nil
+	return previous
+}
+
+// in reports whether the stream is positioned in fileId's chunk.
+func (stream *chunkStream) in(fileId string) bool {
+	stream.mu.Lock()
+	defer stream.mu.Unlock()
+	return stream.cacher != nil && stream.cacher.chunkFileId == fileId
 }
 
 // detach unpins the stream from its chunk and returns that chunk for the
@@ -320,6 +356,25 @@ func (rc *ReaderCache) releaseIfFinished(stream *chunkStream, cacher *SingleChun
 	rc.unpin(stream.detach(cacher))
 }
 
+// hold registers a read on the download the stream is positioned in, if it is
+// fileId's and still in the map, as readChunkAt does, so the download outlives
+// the stream leaving it. The caller must read it once with its readChunkAt,
+// which releases the read.
+func (rc *ReaderCache) hold(stream *chunkStream, fileId string) *SingleChunkCacher {
+	if !stream.in(fileId) {
+		return nil
+	}
+	rc.RLock()
+	defer rc.RUnlock()
+	cacher, found := rc.downloaders[fileId]
+	if !found || cacher.hasCompletedError() {
+		return nil
+	}
+	cacher.wg.Add(1)
+	atomic.AddInt32(&cacher.readers, 1)
+	return cacher
+}
+
 // releaseStream unpins whatever chunk the stream is positioned in.
 func (rc *ReaderCache) releaseStream(stream *chunkStream) {
 	rc.unpin(stream.detach(nil))
@@ -334,6 +389,7 @@ func (rc *ReaderCache) unpin(downloader *SingleChunkCacher) {
 	}
 	if atomic.AddInt32(&downloader.pins, -1) == 0 {
 		atomic.StoreInt32(&downloader.left, 1)
+		rc.budget.pinsChanged(downloader)
 	}
 	rc.removeConsumed(downloader)
 }

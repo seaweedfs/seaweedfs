@@ -7,9 +7,11 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/util/chunk_cache"
 	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
+	"github.com/seaweedfs/seaweedfs/weed/util/mem"
 )
 
 // Two streams (e.g. two S3 GETs) reading the same object through one shared
@@ -575,5 +577,581 @@ func TestChunkReadAtPinnedEvictionFallsBackWhenAllPinned(t *testing.T) {
 	}
 	if !isRetained(rc, "chunk2") {
 		t.Fatal("new downloader missing after pinned fallback eviction")
+	}
+}
+
+// newReaderCacheWithPrefetch returns a cache whose download of "prefetched"
+// runs until release is closed, and counts fetches of chunk0.
+func newReaderCacheWithPrefetch(limit int, release chan struct{}, chunk0Fetches *int32, budgets ...*ReaderCacheBudget) *ReaderCache {
+	rc := NewReaderCache(limit, newMockChunkCacheForReaderCache(), func(context.Context, string) ([]string, error) {
+		return []string{"unused"}, nil
+	}, nil, budgets...)
+	rc.fetchChunkDataFn = func(ctx context.Context, buffer []byte, _ []string, _ []byte, _ bool, _ bool, _ int64, fileId string, _ util_http.RefreshUrlsFunc) (int, error) {
+		switch fileId {
+		case "chunk0":
+			atomic.AddInt32(chunk0Fetches, 1)
+		case "prefetched":
+			select {
+			case <-release:
+			case <-ctx.Done():
+			}
+		}
+		return len(buffer), nil
+	}
+	return rc
+}
+
+// startPrefetch registers "prefetched" the way MaybeCache does: running and
+// pinned by no stream. It returns once the download holds its reservation,
+// which it takes after it signals that it started.
+func startPrefetch(rc *ReaderCache, chunkSize int) {
+	rc.Lock()
+	cacher := newSingleChunkCacher(rc, "prefetched", nil, false, chunkSize, false)
+	cacher.wg.Add(1)
+	rc.downloaders["prefetched"] = cacher
+	rc.Unlock()
+	go cacher.startCaching()
+	<-cacher.cacheStartedCh
+	for rc.budget != nil {
+		rc.budget.Lock()
+		_, reserved := rc.budget.reservations[cacher]
+		rc.budget.Unlock()
+		if reserved {
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// A running download takes a slot it gives up once it finishes, so a stream's
+// chunk is not evicted to make room next to it.
+func TestChunkReadAtPinnedChunkSurvivesARunningPrefetch(t *testing.T) {
+	const chunkSize = 64 << 10
+	var fetches int32
+	release := make(chan struct{})
+	rc := newReaderCacheWithPrefetch(2, release, &fetches)
+	defer rc.destroy()
+	defer close(release)
+
+	stream := &chunkStream{}
+	buf := make([]byte, 16<<10)
+	if _, err := rc.readChunkAt(context.Background(), stream, buf, "chunk0", nil, false, 0, chunkSize, false); err != nil {
+		t.Fatal(err)
+	}
+	startPrefetch(rc, chunkSize)
+
+	if _, err := rc.ReadChunkAt(context.Background(), buf, "chunk1", nil, false, 0, chunkSize, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rc.readChunkAt(context.Background(), stream, buf, "chunk0", nil, false, 16<<10, chunkSize, false); err != nil {
+		t.Fatal(err)
+	}
+	if got := atomic.LoadInt32(&fetches); got != 1 {
+		t.Errorf("chunk0 fetched %d times, want 1", got)
+	}
+}
+
+// Once pinned chunks fill the limit on their own, the oldest is evicted even
+// while a download runs, so abandoned pins cannot grow the cache past it.
+func TestChunkReadAtPinnedEvictionFallsBackWhilePrefetchRuns(t *testing.T) {
+	const chunkSize = 64 << 10
+	var fetches int32
+	release := make(chan struct{})
+	rc := newReaderCacheWithPrefetch(2, release, &fetches)
+	defer rc.destroy()
+	defer close(release)
+
+	buf := make([]byte, 16<<10)
+	if _, err := rc.readChunkAt(context.Background(), &chunkStream{}, buf, "chunk0", nil, false, 0, chunkSize, false); err != nil {
+		t.Fatal(err)
+	}
+	startPrefetch(rc, chunkSize)
+	if _, err := rc.readChunkAt(context.Background(), &chunkStream{}, buf, "chunk1", nil, false, 0, chunkSize, false); err != nil {
+		t.Fatal(err)
+	}
+	if !isRetained(rc, "chunk0") {
+		t.Fatal("a pinned chunk was evicted while pinned chunks did not fill the limit")
+	}
+
+	if _, err := rc.readChunkAt(context.Background(), &chunkStream{}, buf, "chunk2", nil, false, 0, chunkSize, false); err != nil {
+		t.Fatal(err)
+	}
+	if isRetained(rc, "chunk0") {
+		t.Fatal("oldest pinned downloader was not evicted once pinned ones filled the limit")
+	}
+	for _, fileId := range []string{"chunk1", "chunk2", "prefetched"} {
+		if !isRetained(rc, fileId) {
+			t.Fatalf("%s missing after pinned fallback eviction", fileId)
+		}
+	}
+}
+
+// The budget analog: a running download no stream is in holds the rest of the
+// budget, so a stream's chunk is not evicted to make room next to it.
+func TestChunkReadAtPinnedChunkSurvivesARunningPrefetchInTheBudget(t *testing.T) {
+	const chunkSize = 64 << 10
+	var fetches int32
+	release := make(chan struct{})
+	budget := NewReaderCacheBudget(int64(2 * mem.AllocationSize(chunkSize)))
+	rc := newReaderCacheWithPrefetch(8, release, &fetches, budget)
+	defer rc.destroy()
+	defer close(release)
+
+	stream := &chunkStream{}
+	buf := make([]byte, 16<<10)
+	if _, err := rc.readChunkAt(context.Background(), stream, buf, "chunk0", nil, false, 0, chunkSize, false); err != nil {
+		t.Fatal(err)
+	}
+	startPrefetch(rc, chunkSize)
+
+	read := make(chan error, 1)
+	go func() {
+		_, err := rc.ReadChunkAt(context.Background(), buf, "chunk1", nil, false, 0, chunkSize, false)
+		read <- err
+	}()
+	// give the read's download time to evict chunk0 for its reservation
+	for i := 0; i < 100 && isRetained(rc, "chunk0"); i++ {
+		time.Sleep(time.Millisecond)
+	}
+	if _, err := rc.readChunkAt(context.Background(), stream, make([]byte, 16<<10), "chunk0", nil, false, 16<<10, chunkSize, false); err != nil {
+		t.Fatal(err)
+	}
+	if got := atomic.LoadInt32(&fetches); got != 1 {
+		t.Errorf("chunk0 fetched %d times, want 1", got)
+	}
+	release <- struct{}{}
+	if err := <-read; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A stream that leaves its chunk before the end frees that chunk's slot, so
+// the read it leaves for doesn't evict another stream's chunk.
+func TestChunkReadAtLeavingStreamKeepsAnotherStreamsChunk(t *testing.T) {
+	const chunkSize = 64 << 10
+	var fetches int32
+	rc := NewReaderCache(2, newMockChunkCacheForReaderCache(), func(context.Context, string) ([]string, error) {
+		return []string{"unused"}, nil
+	}, nil)
+	defer rc.destroy()
+	rc.fetchChunkDataFn = func(_ context.Context, buffer []byte, _ []string, _ []byte, _ bool, _ bool, _ int64, fileId string, _ util_http.RefreshUrlsFunc) (int, error) {
+		if fileId == "chunk1" {
+			atomic.AddInt32(&fetches, 1)
+		}
+		return len(buffer), nil
+	}
+
+	a, b := &chunkStream{}, &chunkStream{}
+	buf := make([]byte, 16<<10)
+	if _, err := rc.readChunkAt(context.Background(), b, buf, "chunk1", nil, false, 0, chunkSize, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rc.readChunkAt(context.Background(), a, buf, "chunk0", nil, false, 0, chunkSize, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rc.readChunkAt(context.Background(), a, buf, "chunk2", nil, false, 0, chunkSize, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rc.readChunkAt(context.Background(), b, buf, "chunk1", nil, false, 16<<10, chunkSize, false); err != nil {
+		t.Fatal(err)
+	}
+	if got := atomic.LoadInt32(&fetches); got != 1 {
+		t.Errorf("chunk1 fetched %d times, want 1", got)
+	}
+	if isRetained(rc, "chunk0") {
+		t.Error("the chunk stream a left is still cached")
+	}
+}
+
+// A stream reaching a running download can leave pinned chunks filling the
+// budget, so a read waiting for that download evicts the oldest pinned chunk
+// at once instead.
+func TestChunkReadAtBudgetWaitWakesWhenAStreamReachesARunningDownload(t *testing.T) {
+	const chunkSize = 64 << 10
+	var fetches int32
+	release := make(chan struct{})
+	budget := NewReaderCacheBudget(int64(2 * mem.AllocationSize(chunkSize)))
+	rc := newReaderCacheWithPrefetch(8, release, &fetches, budget)
+	defer rc.destroy()
+	defer close(release)
+
+	if _, err := rc.readChunkAt(context.Background(), &chunkStream{}, make([]byte, 16<<10), "chunk0", nil, false, 0, chunkSize, false); err != nil {
+		t.Fatal(err)
+	}
+	startPrefetch(rc, chunkSize)
+	read := make(chan error, 1)
+	go func() {
+		_, err := rc.ReadChunkAt(context.Background(), make([]byte, 16<<10), "chunk1", nil, false, 0, chunkSize, false)
+		read <- err
+	}()
+	select {
+	case err := <-read:
+		t.Fatalf("read with no room in the budget: %v", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+	go func() {
+		_, _ = rc.readChunkAt(context.Background(), &chunkStream{}, make([]byte, 16<<10), "prefetched", nil, false, 0, chunkSize, false)
+	}()
+
+	select {
+	case err := <-read:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the read kept waiting for the running download after a stream reached it")
+	}
+}
+
+// A read across a chunk boundary moves the stream to the chunk it ends in, so
+// that chunk keeps its slot while reads without a stream fill the cache.
+func TestChunkReadAtBoundaryReadMovesTheStream(t *testing.T) {
+	const chunkSize = 64 << 10
+	// past the mock chunk cache's cutoff, so chunks don't land in it
+	const base = 2 << 20
+	rc := NewReaderCache(2, newMockChunkCacheForReaderCache(), func(context.Context, string) ([]string, error) {
+		return []string{"unused"}, nil
+	}, nil)
+	defer rc.destroy()
+	fetches := fetchRecorder(rc)
+	reader := NewChunkReaderAtFromClient(context.Background(), rc, sequentialChunkViews(base, chunkSize, 3), base+3*chunkSize, 0)
+	defer reader.ReleaseStream()
+
+	if _, err := reader.ReadAt(make([]byte, 56<<10), base); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reader.ReadAt(make([]byte, 16<<10), base+56<<10); err != nil {
+		t.Fatal(err)
+	}
+	if isRetained(rc, "chunk0") {
+		t.Error("the chunk the stream finished is still cached")
+	}
+	for _, fileId := range []string{"filler0", "filler1"} {
+		if _, err := rc.ReadChunkAt(context.Background(), make([]byte, 1), fileId, nil, false, 0, chunkSize, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := reader.ReadAt(make([]byte, 16<<10), base+72<<10); err != nil {
+		t.Fatal(err)
+	}
+	if n := countFetches(fetches, "chunk1"); n != 1 {
+		t.Errorf("chunk1 fetched %d times, want 1", n)
+	}
+}
+
+func sequentialChunkViews(base int64, chunkSize, count int) *IntervalList[*ChunkView] {
+	views := NewIntervalList[*ChunkView]()
+	for i := 0; i < count; i++ {
+		views.AppendInterval(&Interval[*ChunkView]{
+			StartOffset: base + int64(i*chunkSize),
+			StopOffset:  base + int64((i+1)*chunkSize),
+			Value:       &ChunkView{FileId: fmt.Sprintf("chunk%d", i), ViewSize: uint64(chunkSize), ViewOffset: base + int64(i*chunkSize), ChunkSize: uint64(chunkSize)},
+		})
+	}
+	return views
+}
+
+func countFetches(fetches *[]recordedFetch, fileId string) (n int) {
+	for _, f := range *fetches {
+		if f.fileId == fileId {
+			n++
+		}
+	}
+	return n
+}
+
+// A read across a chunk boundary moves the stream when it reaches the last
+// chunk, not when it ends, so a later read in another chunk that ends first
+// keeps the stream, and its chunk stays cached.
+func TestChunkReadAtBoundaryReadKeepsALaterReadsPosition(t *testing.T) {
+	const chunkSize = 64 << 10
+	const base = 2 << 20
+	for name, size := range map[string]int{"stays": 16 << 10, "finishes": 8<<10 + chunkSize} {
+		t.Run(name, func(t *testing.T) {
+			rc := NewReaderCache(64, newMockChunkCacheForReaderCache(), func(context.Context, string) ([]string, error) {
+				return []string{"unused"}, nil
+			}, nil)
+			defer rc.destroy()
+			var mu sync.Mutex
+			fetches := map[string]int{}
+			var once sync.Once
+			started, release := make(chan struct{}), make(chan struct{})
+			rc.fetchChunkDataFn = func(_ context.Context, buffer []byte, _ []string, _ []byte, _ bool, _ bool, _ int64, fileId string, _ util_http.RefreshUrlsFunc) (int, error) {
+				mu.Lock()
+				fetches[fileId]++
+				mu.Unlock()
+				if fileId == "chunk1" {
+					once.Do(func() { close(started) })
+					<-release
+				}
+				return len(buffer), nil
+			}
+			reader := NewChunkReaderAtFromClient(context.Background(), rc, sequentialChunkViews(base, chunkSize, 3), base+3*chunkSize, 0)
+			defer reader.ReleaseStream()
+
+			if _, err := reader.ReadAt(make([]byte, 56<<10), base); err != nil {
+				t.Fatal(err)
+			}
+			boundary := make(chan error, 1)
+			go func() {
+				_, err := reader.ReadAt(make([]byte, size), base+56<<10)
+				boundary <- err
+			}()
+			<-started
+			if _, err := reader.ReadAt(make([]byte, 16<<10), base+2*chunkSize); err != nil {
+				t.Fatal(err)
+			}
+			close(release)
+			if err := <-boundary; err != nil {
+				t.Fatal(err)
+			}
+			if _, err := reader.ReadAt(make([]byte, 16<<10), base+2*chunkSize+16<<10); err != nil {
+				t.Fatal(err)
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if fetches["chunk2"] != 1 {
+				t.Errorf("chunk2 fetched %d times, want 1 (fetches %v)", fetches["chunk2"], fetches)
+			}
+		})
+	}
+}
+
+// A read across a chunk boundary leaves the stream's chunk before it makes
+// room for the chunks it reads, as a read of one chunk does, so with pinned
+// chunks at the limit it doesn't evict another stream's chunk. It still reads
+// the tail of the chunk it leaves from the cache.
+func TestChunkReadAtBoundaryReadLeavesItsChunkBeforeMakingRoom(t *testing.T) {
+	const chunkSize = 64 << 10
+	const base = 2 << 20
+	tests := map[string]struct {
+		offset int64
+		size   int
+	}{
+		"from its chunk": {base + 56<<10, 16 << 10},
+		// more chunks than run at once, so the last one starts after others
+		// made room, and the last one is read as a range, so the stream is in
+		// no chunk while they do
+		"past its chunk": {base + chunkSize + 56<<10, 16<<10 + 3*chunkSize},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			rc := NewReaderCache(2, newMockChunkCacheForReaderCache(), func(context.Context, string) ([]string, error) {
+				return []string{"unused"}, nil
+			}, nil)
+			defer rc.destroy()
+			fetches := fetchRecorder(rc)
+			other := &chunkStream{}
+			if _, err := rc.readChunkAt(context.Background(), other, make([]byte, 1), "other", nil, false, 0, chunkSize, false); err != nil {
+				t.Fatal(err)
+			}
+			views := sequentialChunkViews(base, chunkSize, 5)
+			views.AppendInterval(&Interval[*ChunkView]{
+				StartOffset: base + 5*chunkSize,
+				StopOffset:  base + 5*chunkSize + 8<<10,
+				Value:       &ChunkView{FileId: "chunk5", ViewSize: 8 << 10, ViewOffset: base + 5*chunkSize, ChunkSize: chunkSize},
+			})
+			reader := NewChunkReaderAtFromClient(context.Background(), rc, views, base+5*chunkSize+8<<10, 0)
+			defer reader.ReleaseStream()
+
+			if _, err := reader.ReadAt(make([]byte, 56<<10), base); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := reader.ReadAt(make([]byte, tc.size), tc.offset); err != nil && err != io.EOF {
+				t.Fatal(err)
+			}
+			if _, err := rc.readChunkAt(context.Background(), other, make([]byte, 1), "other", nil, false, 1, chunkSize, false); err != nil {
+				t.Fatal(err)
+			}
+			for _, fileId := range []string{"other", "chunk0"} {
+				if n := countFetches(fetches, fileId); n != 1 {
+					t.Errorf("%s fetched %d times, want 1", fileId, n)
+				}
+			}
+		})
+	}
+}
+
+func chunkViewList(chunkViews ...*ChunkView) *IntervalList[*ChunkView] {
+	views := NewIntervalList[*ChunkView]()
+	for _, v := range chunkViews {
+		views.AppendInterval(&Interval[*ChunkView]{StartOffset: v.ViewOffset, StopOffset: v.ViewOffset + int64(v.ViewSize), Value: v})
+	}
+	return views
+}
+
+// A compressed chunk written over in the middle shows up as two views of it,
+// and a read across both that starts in it, where the stream is, downloads it
+// once although the stream leaves it for the last chunk.
+func TestChunkReadAtBoundaryReadHoldsEveryViewOfTheChunkItLeaves(t *testing.T) {
+	const chunkSize = 64 << 10
+	const base = 2 << 20
+	rc := newStreamTestReaderCache(newMockChunkCacheForReaderCache())
+	defer rc.destroy()
+	fetches := fetchRecorder(rc)
+	views := chunkViewList(
+		&ChunkView{FileId: "A", IsGzipped: true, ViewSize: 16 << 10, ViewOffset: base, ChunkSize: chunkSize},
+		&ChunkView{FileId: "B", ViewSize: 16 << 10, ViewOffset: base + 16<<10, ChunkSize: 16 << 10},
+		&ChunkView{FileId: "A", IsGzipped: true, OffsetInChunk: 32 << 10, ViewSize: 32 << 10, ViewOffset: base + 32<<10, ChunkSize: chunkSize},
+		&ChunkView{FileId: "C", ViewSize: chunkSize, ViewOffset: base + chunkSize, ChunkSize: chunkSize},
+	)
+	reader := NewChunkReaderAtFromClient(context.Background(), rc, views, base+2*chunkSize, 0)
+	defer reader.ReleaseStream()
+
+	if _, err := reader.ReadAt(make([]byte, 8<<10), base); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, chunkSize)
+	if _, err := reader.ReadAt(buf, base+8<<10); err != nil {
+		t.Fatal(err)
+	}
+	if n := countFetches(fetches, "A"); n != 1 {
+		t.Errorf("A fetched %d times, want 1", n)
+	}
+	for i, want := range map[int]byte{0: 'A', 8 << 10: 'B', 24 << 10: 'A', 56 << 10: 'C'} {
+		if buf[i] != want {
+			t.Errorf("byte %d is %q, want %q", i, buf[i], want)
+		}
+	}
+}
+
+// The views of the chunk the stream leaves don't queue for a slot, as evicting
+// that chunk waits for them. With more chunks than run at once ahead of one of
+// them and the budget full of that chunk, the reads making room would otherwise
+// wait for a view that can't start.
+func TestChunkReadAtBoundaryReadDoesNotQueueTheChunkItLeaves(t *testing.T) {
+	const chunkSize = 64 << 10
+	const base = 2 << 20
+	budget := NewReaderCacheBudget(int64(mem.AllocationSize(chunkSize)))
+	rc := NewReaderCache(64, newMockChunkCacheForReaderCache(), func(context.Context, string) ([]string, error) {
+		return []string{"unused"}, nil
+	}, nil, budget)
+	fetchRecorder(rc)
+	list := []*ChunkView{{FileId: "A", IsGzipped: true, ViewSize: 16 << 10, ViewOffset: base, ChunkSize: chunkSize}}
+	end := int64(base + 16<<10)
+	for i := 0; i <= minReadConcurrency; i++ {
+		list = append(list, &ChunkView{FileId: fmt.Sprintf("B%d", i), ViewSize: chunkSize, ViewOffset: end, ChunkSize: chunkSize})
+		end += chunkSize
+	}
+	list = append(list,
+		&ChunkView{FileId: "A", IsGzipped: true, OffsetInChunk: 16 << 10, ViewSize: 48 << 10, ViewOffset: end, ChunkSize: chunkSize},
+		&ChunkView{FileId: "C", ViewSize: chunkSize, ViewOffset: end + 48<<10, ChunkSize: chunkSize},
+	)
+	end += 48<<10 + 8<<10
+	reader := NewChunkReaderAtFromClient(context.Background(), rc, chunkViewList(list...), end+chunkSize, 0)
+
+	if _, err := reader.ReadAt(make([]byte, 8<<10), base); err != nil {
+		t.Fatal(err)
+	}
+	read := make(chan error, 1)
+	go func() {
+		_, err := reader.ReadAt(make([]byte, end-(base+8<<10)), base+8<<10)
+		read <- err
+	}()
+	select {
+	case err := <-read:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		// no cleanup: destroy would wait for the stuck downloads
+		t.Fatal("the read waited for a view of the chunk it left that couldn't start")
+	}
+	reader.ReleaseStream()
+	rc.destroy()
+}
+
+// A read across a chunk boundary starts its other chunks while the chunk the
+// stream leaves still downloads, here for a concurrent read on the same reader,
+// even with as many views of that chunk as chunks run at once.
+func TestChunkReadAtBoundaryReadDoesNotWaitForTheChunkItLeaves(t *testing.T) {
+	const chunkSize = 64 << 10
+	const base = 2 << 20
+	rc := newStreamTestReaderCache(newMockChunkCacheForReaderCache())
+	defer rc.destroy()
+	gate := make(chan struct{})
+	chunk1Started := make(chan struct{})
+	rc.fetchChunkDataFn = func(_ context.Context, buffer []byte, _ []string, _ []byte, _ bool, _ bool, _ int64, fileId string, _ util_http.RefreshUrlsFunc) (int, error) {
+		switch fileId {
+		case "chunk0":
+			<-gate
+		case "chunk1":
+			close(chunk1Started)
+		}
+		return len(buffer), nil
+	}
+	var list []*ChunkView
+	for i := int64(0); i < minReadConcurrency; i++ {
+		list = append(list,
+			&ChunkView{FileId: "chunk0", IsGzipped: true, OffsetInChunk: i * 16 << 10, ViewSize: 8 << 10, ViewOffset: base + i*16<<10, ChunkSize: chunkSize},
+			&ChunkView{FileId: fmt.Sprintf("gap%d", i), ViewSize: 8 << 10, ViewOffset: base + i*16<<10 + 8<<10, ChunkSize: 8 << 10},
+		)
+	}
+	list = append(list, &ChunkView{FileId: "chunk1", ViewSize: chunkSize, ViewOffset: base + chunkSize, ChunkSize: chunkSize})
+	reader := NewChunkReaderAtFromClient(context.Background(), rc, chunkViewList(list...), base+2*chunkSize, 0)
+	defer reader.ReleaseStream()
+
+	head := make(chan error, 1)
+	go func() {
+		_, err := reader.ReadAt(make([]byte, 8<<10), base)
+		head <- err
+	}()
+	for !reader.stream.in("chunk0") {
+		time.Sleep(time.Millisecond)
+	}
+	boundary := make(chan error, 1)
+	go func() {
+		_, err := reader.ReadAt(make([]byte, chunkSize+8<<10), base)
+		boundary <- err
+	}()
+	select {
+	case <-chunk1Started:
+	case <-time.After(5 * time.Second):
+		t.Error("chunk1 was not fetched while chunk0 was still downloading")
+	}
+	close(gate)
+	for _, done := range []chan error{head, boundary} {
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// After a read across a chunk boundary the stream stays out of a last chunk it
+// finished or read as a range, as after a read of that chunk alone, so it
+// doesn't keep that chunk cached once another stream leaves it.
+func TestChunkReadAtBoundaryReadLeavesAFinishedOrRangeChunk(t *testing.T) {
+	const chunkSize = 64 << 10
+	const base = 2 << 20
+	for name, lastView := range map[string]int{"finished": chunkSize, "range": 8 << 10} {
+		t.Run(name, func(t *testing.T) {
+			rc := newStreamTestReaderCache(newMockChunkCacheForReaderCache())
+			defer rc.destroy()
+			views := NewIntervalList[*ChunkView]()
+			views.AppendInterval(&Interval[*ChunkView]{
+				StartOffset: base,
+				StopOffset:  base + chunkSize,
+				Value:       &ChunkView{FileId: "chunk0", ViewSize: chunkSize, ViewOffset: base, ChunkSize: chunkSize},
+			})
+			views.AppendInterval(&Interval[*ChunkView]{
+				StartOffset: base + chunkSize,
+				StopOffset:  base + chunkSize + int64(lastView),
+				Value:       &ChunkView{FileId: "chunk1", ViewSize: uint64(lastView), ViewOffset: base + chunkSize, ChunkSize: chunkSize},
+			})
+			other := &chunkStream{}
+			if _, err := rc.readChunkAt(context.Background(), other, make([]byte, 1), "chunk1", nil, false, 0, chunkSize, false); err != nil {
+				t.Fatal(err)
+			}
+			reader := NewChunkReaderAtFromClient(context.Background(), rc, views, base+chunkSize+int64(lastView), 0)
+			defer reader.ReleaseStream()
+
+			if _, err := reader.ReadAt(make([]byte, 8<<10+lastView), base+chunkSize-8<<10); err != nil && err != io.EOF {
+				t.Fatal(err)
+			}
+			rc.releaseStream(other)
+			if isRetained(rc, "chunk1") {
+				t.Error("the stream kept a chunk it is done with cached")
+			}
+		})
 	}
 }

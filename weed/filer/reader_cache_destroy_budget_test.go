@@ -12,6 +12,7 @@ import (
 	"time"
 
 	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
+	"github.com/seaweedfs/seaweedfs/weed/util/mem"
 )
 
 // budgetTestViews returns one whole-chunk view per file id. The views lie past
@@ -385,4 +386,97 @@ func TestReaderCacheBudgetStreamsStress(t *testing.T) {
 	}
 	waitBudgetDrained(t, budget)
 	t.Logf("%d reads with data", reads.Load())
+}
+
+// A reservation waiting for room wakes when the last stream leaves an idle
+// chunk, also one already out of the map, which leaving doesn't release.
+func TestReaderCacheBudgetWaitWakesWhenAStreamLeaves(t *testing.T) {
+	const chunkSize = 64 << 10
+	budget := NewReaderCacheBudget(int64(2 * mem.AllocationSize(chunkSize)))
+	rc := NewReaderCache(8, newMockChunkCacheForReaderCache(), nil, nil, budget)
+	defer rc.destroy()
+
+	left := newSingleChunkCacher(rc, "left", nil, false, chunkSize, false)
+	running := newSingleChunkCacher(rc, "running", nil, false, chunkSize, false)
+	for _, s := range []*SingleChunkCacher{left, running} {
+		if err := budget.reserve(s); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// left has finished and has one stream in it but isn't in the map; running
+	// holds the rest of the budget and doesn't finish during the test
+	budget.complete(left)
+	atomic.StoreInt32(&left.pins, 1)
+
+	waiting := newSingleChunkCacher(rc, "waiting", nil, false, chunkSize, false)
+	reserved := make(chan error, 1)
+	go func() { reserved <- budget.reserve(waiting) }()
+	select {
+	case err := <-reserved:
+		t.Fatalf("reserved with no room: %v", err)
+	case <-time.After(20 * time.Millisecond):
+	}
+	// a stream reaching running takes away what the reservation waits for
+	atomic.StoreInt32(&running.pins, 1)
+	rc.unpin(left)
+
+	select {
+	case err := <-reserved:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the reservation kept waiting after the last stream left an idle chunk")
+	}
+	budget.release(running)
+	budget.release(waiting)
+}
+
+// A reservation waiting for room wakes when a download a stream is in
+// reserves, as pinned chunks then hold more of the budget. A stream pins its
+// download before the download reserves.
+func TestReaderCacheBudgetWaitWakesWhenAPinnedDownloadReserves(t *testing.T) {
+	const big, small = 32 << 10, 16 << 10
+	budget := NewReaderCacheBudget(2 * big)
+	rc := NewReaderCache(8, newMockChunkCacheForReaderCache(), nil, nil, budget)
+	defer rc.destroy()
+
+	// idle has finished and has a stream in it, and running holds part of the
+	// rest and doesn't finish during the test
+	idle := newSingleChunkCacher(rc, "idle", nil, false, big, false)
+	running := newSingleChunkCacher(rc, "running", nil, false, small, false)
+	for _, s := range []*SingleChunkCacher{idle, running} {
+		if err := budget.reserve(s); err != nil {
+			t.Fatal(err)
+		}
+	}
+	budget.complete(idle)
+	atomic.StoreInt32(&idle.pins, 1)
+
+	waiting := newSingleChunkCacher(rc, "waiting", nil, false, big, false)
+	reserved := make(chan error, 1)
+	go func() { reserved <- budget.reserve(waiting) }()
+	select {
+	case err := <-reserved:
+		t.Fatalf("reserved with no room: %v", err)
+	case <-time.After(20 * time.Millisecond):
+	}
+	// with the rest pinned too, the reservation can only get room from idle
+	pinned := newSingleChunkCacher(rc, "pinned", nil, false, small, false)
+	atomic.StoreInt32(&pinned.pins, 1)
+	if err := budget.reserve(pinned); err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case err := <-reserved:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the reservation kept waiting after a pinned download took the rest of the budget")
+	}
+	for _, s := range []*SingleChunkCacher{running, pinned, waiting} {
+		budget.release(s)
+	}
 }
