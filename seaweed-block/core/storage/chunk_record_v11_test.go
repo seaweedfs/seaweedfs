@@ -181,3 +181,105 @@ func TestV11CleanStopWritesOnlyTheDirtyPages(t *testing.T) {
 		t.Fatalf("a v1.1 stop wrote .chunkpresence: %v", err)
 	}
 }
+
+// v11Reopen crashes the store and attaches again on the same path.
+func v11Reopen(t *testing.T, s *WALStore, path string, f *fakeChunkRemote) *chunkLayerImpl {
+	t.Helper()
+	crashStore(t, s)
+	r := reopenRecovered(t, path)
+	r.HoldExtentDrainUntilChunkLayer()
+	return v11Attach(t, r, f)
+}
+
+// A crash at each step of the upgrade is recovered by the next attach:
+//   - stale pages left before the store was marked are rewritten (an
+//     unmarked store discards its pages);
+//   - a marked store whose record header was never written is completed
+//     again, with the same states;
+//   - a .chunkpresence left after the record completed is removed, and its
+//     content is not read (the record holds presence).
+func TestV11UpgradeRecoversFromACrashAtEachStep(t *testing.T) {
+	t.Run("stale pages before the marker", func(t *testing.T) {
+		withV11Format(t)
+		s, path := v11Store(t)
+		dir := chunkRecordDir(path)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		stale := &chunkRecordPage{Segment: 0, ValidThrough: 999, Entries: make([]chunkRecordEntry, chunkRecordSegmentLen(16, 0))}
+		for i := range stale.Entries {
+			stale.Entries[i].State = 5 // HP: would hide a write if trusted
+		}
+		if err := writeChunkRecordPage(dir, stale); err != nil {
+			t.Fatal(err)
+		}
+		writeSynced(t, s, 5, 5)
+		l := v11Attach(t, s, newFakeChunkRemote())
+		if k := shadowKind(l, 5/ctChunkBlocks); k != chunkkernel.Unknown {
+			t.Fatalf("a stale page was trusted: %s, want U", k)
+		}
+	})
+	t.Run("marked, no header", func(t *testing.T) {
+		withV11Format(t)
+		s, path := v11Store(t)
+		writeSynced(t, s, 5, 5)
+		f := newFakeChunkRemote()
+		v11Attach(t, s, f)
+		if err := os.Remove(filepath.Join(chunkRecordDir(path), chunkRecordHeaderName)); err != nil {
+			t.Fatal(err)
+		}
+		l := v11Reopen(t, s, path, f)
+		if _, err := readChunkRecordHeader(chunkRecordDir(path)); err != nil {
+			t.Fatalf("the record was not completed again: %v", err)
+		}
+		if k := shadowKind(l, 5/ctChunkBlocks); k != chunkkernel.Unknown {
+			t.Fatalf("after completing again: %s, want U", k)
+		}
+	})
+	t.Run("presence left after completion", func(t *testing.T) {
+		withV11Format(t)
+		s, path := v11Store(t)
+		f := newFakeChunkRemote()
+		l := v11Attach(t, s, f)
+		if err := os.WriteFile(l.presencePath(), []byte("absent 3\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		l2 := v11Reopen(t, s, path, f)
+		if _, err := os.Stat(l2.presencePath()); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("a leftover .chunkpresence was not removed: %v", err)
+		}
+		l2.stMu.Lock()
+		absent := l2.absent[3]
+		l2.stMu.Unlock()
+		if absent || shadowKind(l2, 3) == chunkkernel.Absent {
+			t.Fatal("a leftover .chunkpresence was read on a marked store")
+		}
+	})
+}
+
+// A damaged page is rebuilt from the store's per-block bits: a chunk whose
+// blocks are all local reopens U, never the damaged page's word for it.
+func TestV11DamagedPageIsRebuiltFromTheStoreBits(t *testing.T) {
+	withV11Format(t)
+	s, path := v11Store(t)
+	f := newFakeChunkRemote()
+	l := v11Attach(t, s, f)
+	if _, err := l.Cut(ctTimeout(t)); err != nil {
+		t.Fatal(err)
+	}
+	if err := l.shadow.rec.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(chunkRecordDir(path), chunkRecordPageName(0)), []byte("damaged"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	l2 := v11Reopen(t, s, path, f)
+	for c := uint64(0); c < l2.numChunks; c++ {
+		if k := shadowKind(l2, c); k != chunkkernel.Unknown {
+			t.Fatalf("chunk %d on the damaged page: %s, want U (rebuilt: every block local)", c, k)
+		}
+	}
+	if _, err := l2.Cut(ctTimeout(t)); err != nil {
+		t.Fatal(err)
+	}
+}

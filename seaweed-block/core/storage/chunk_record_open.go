@@ -44,6 +44,11 @@ func (l *chunkLayerImpl) openChunkRecordV11() (*chunkRecordShadow, error) {
 			return nil, fmt.Errorf("storage: chunk record upgrade: %w", err)
 		}
 	}
+	// A crash after the record completed and before .chunkpresence was
+	// removed leaves it; a marked store never reads it again.
+	if err := os.Remove(l.presencePath()); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
 	return l.loadChunkRecordV11(dir, epoch)
 }
 
