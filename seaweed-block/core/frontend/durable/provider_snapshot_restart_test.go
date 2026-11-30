@@ -8,6 +8,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/seaweedfs/seaweed-block/core/frontend"
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/layout"
 	"github.com/seaweedfs/seaweed-block/core/frontend/durable"
 	"github.com/seaweedfs/seaweed-block/core/frontend/durable/testutil"
@@ -156,4 +157,53 @@ func restartSnapshotProvider(t *testing.T, f *testutil.LayoutFixture, root strin
 	t.Cleanup(func() { _ = p.Close() })
 	openRecovered(t, p)
 	return p
+}
+
+func TestScheduledSnapshotProvidersSpreadAfterImmediateFirstAttempt(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const period = 24 * time.Hour
+		start := time.Now()
+		seen := map[int64]bool{}
+		for _, vol := range []string{"v1", "v2", "v3"} {
+			f := testutil.NewLayoutFixture(t, vol, pcBlocks, pcChunkBlocks)
+			var p *durable.DurableProvider
+			cfg := durable.ProviderConfig{Impl: durable.ImplWALStoreChunk, StorageRoot: t.TempDir(), BlockSize: 4096, NumBlocks: pcBlocks, ChunkBlocks: pcChunkBlocks, ChunkSnapshotPeriod: period}
+			cfg.ChunkScheduledSnapshot = func(ctx context.Context, id string, at time.Time, _ func(context.Context) (storage.ChunkHead, error)) error {
+				_, err := p.SnapshotVolume(ctx, id, "first", layout.SnapshotMeta{Class: layout.ClassScheduled, CreatedNs: at.UnixNano()})
+				return err
+			}
+			f.Configure(&cfg)
+			var err error
+			p, err = durable.NewDurableProvider(cfg, newStubView(healthyProj(frontend.Identity{VolumeID: vol, ReplicaID: "r1", Epoch: 3, EndpointVersion: 1})))
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = p.Close() })
+			if _, err = p.EnsureStorage(vol); err != nil {
+				t.Fatal(err)
+			}
+			if _, err = p.RecoverVolume(context.Background(), vol); err != nil {
+				t.Fatal(err)
+			}
+			synctest.Wait()
+			found := false
+			for _, st := range p.DurableStatuses() {
+				if st.VolumeID != vol || st.Chunk == nil || st.Chunk.ScheduledSnapshot == nil {
+					continue
+				}
+				found = true
+				got := st.Chunk.ScheduledSnapshot
+				// The bubble starts at a whole-day boundary. Compare the public
+				// status with the documented per-volume phase, not another schedule.
+				want := start.Add(hostlimit.Phase(vol+":snapshot", period)).UnixNano()
+				if got.LastOkNs != start.UnixNano() || got.NextDueNs != want || seen[got.NextDueNs] {
+					t.Fatalf("%s status %+v; want immediate first success then distinct next due %d", vol, got, want)
+				}
+				seen[got.NextDueNs] = true
+			}
+			if !found {
+				t.Fatalf("%s has no scheduled status", vol)
+			}
+		}
+	})
 }

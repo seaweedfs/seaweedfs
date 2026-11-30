@@ -89,7 +89,7 @@ type ScheduledSnapshotStatus struct {
 // snapshotSchedule decides when one volume's scheduled snapshot is due and
 // records the outcome of each attempt on this process's monotonic time.
 // Attach seeds it once from HEAD; later wall-clock steps move no slot.
-// Slots advance by whole periods from that seed, not by wall-clock hour.
+// Slots use a stable per-volume grid; the last success chooses the next one.
 // It is not safe for concurrent use.
 type snapshotSchedule struct {
 	period   time.Duration
@@ -115,8 +115,11 @@ func newSnapshotSchedule(vol string, period time.Duration, now time.Time) *snaps
 // remains due, rather than being advanced past the missed attempt. With no
 // scheduled history the first attempt is due now: repeated restarts must not
 // postpone the first snapshot forever either.
-func snapshotScheduleFromHead(period time.Duration, now time.Time, head layout.Head) *snapshotSchedule {
-	s := &snapshotSchedule{period: period, origin: now, started: now, next: now, skipped: map[string]int64{}}
+func snapshotScheduleFromHead(vol string, period time.Duration, now time.Time, head layout.Head) *snapshotSchedule {
+	// A fixed epoch plus the volume's phase defines the same grid on every
+	// boot. The wall grid is converted once to this process's monotonic time.
+	grid := time.Unix(0, int64(hostlimit.Phase(vol+":snapshot", period)))
+	s := &snapshotSchedule{period: period, origin: now.Add(grid.Sub(now)), started: now, next: now, skipped: map[string]int64{}}
 	var newest int64
 	for _, snapshot := range head.Snapshots {
 		if snapshot.Meta.Class == layout.ClassScheduled && snapshot.Meta.CreatedNs > newest {
@@ -124,9 +127,11 @@ func snapshotScheduleFromHead(period time.Duration, now time.Time, head layout.H
 		}
 	}
 	if newest > 0 {
+		// A prior host's clock may be ahead. It cannot postpone this
+		// host's next attempt by more than one period.
+		newest = min(newest, now.UnixNano())
 		s.lastOK = now.Add(time.Unix(0, newest).Sub(now))
-		s.origin = s.lastOK
-		s.next = s.lastOK.Add(period)
+		s.next = s.slotAfter(s.lastOK)
 	}
 	return s
 }

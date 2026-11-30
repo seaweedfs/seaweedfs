@@ -588,7 +588,7 @@ func (p *DurableProvider) newChunkLayer(ctx context.Context, volumeID string, h 
 		// a re-armed worker keeps its retry state and successful attempts.
 		p.mu.Lock()
 		if h.snapshots == nil && p.cfg.ChunkSnapshotPeriod > 0 && p.cfg.ChunkScheduledSnapshot != nil {
-			h.snapshots = &snapshotSlot{s: snapshotScheduleFromHead(p.cfg.ChunkSnapshotPeriod, time.Now(), layoutHead), dueNow: make(chan struct{}, 1)}
+			h.snapshots = &snapshotSlot{s: snapshotScheduleFromHead(volumeID, p.cfg.ChunkSnapshotPeriod, time.Now(), layoutHead), dueNow: make(chan struct{}, 1)}
 		}
 		p.mu.Unlock()
 	}

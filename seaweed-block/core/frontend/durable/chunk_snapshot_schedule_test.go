@@ -118,7 +118,7 @@ func TestSnapshotScheduleHeadSeedKeepsPerVolumeGrid(t *testing.T) {
 	now := time.Unix(0, 100*int64(period))
 	seen := map[int64]bool{}
 	for _, vol := range []string{"v1", "v2", "v3"} {
-		s := snapshotScheduleFromHead(period, now, layout.Head{})
+		s := snapshotScheduleFromHead(vol, period, now, layout.Head{})
 		if !s.due().Equal(now) {
 			t.Fatalf("%s first due %v; want immediate", vol, s.due())
 		}
@@ -137,7 +137,7 @@ func TestSnapshotScheduleHeadSeedKeepsPerVolumeGrid(t *testing.T) {
 		}
 		// A snapshot at that slot must not acquire another offset on restart.
 		head := layout.Head{Snapshots: map[string]layout.Snapshot{"scheduled": {Meta: layout.SnapshotMeta{Class: layout.ClassScheduled, CreatedNs: want.UnixNano()}}}}
-		restarted := snapshotScheduleFromHead(period, want.Add(time.Minute), head)
+		restarted := snapshotScheduleFromHead(vol, period, want.Add(time.Minute), head)
 		if !restarted.due().Equal(want.Add(period)) {
 			t.Fatalf("%s restart shifted the grid: %v", vol, restarted.due())
 		}
@@ -148,7 +148,7 @@ func TestSnapshotScheduleHeadSeedClampsFutureCreationTime(t *testing.T) {
 	const period = 24 * time.Hour
 	now := schedT0
 	head := layout.Head{Snapshots: map[string]layout.Snapshot{"future": {Meta: layout.SnapshotMeta{Class: layout.ClassScheduled, CreatedNs: now.Add(10 * period).UnixNano()}}}}
-	s := snapshotScheduleFromHead(period, now, head)
+	s := snapshotScheduleFromHead("v1", period, now, head)
 	st := s.status(now)
 	if st.LastOkNs != now.UnixNano() || s.due().Before(now) || s.due().After(now.Add(period)) {
 		t.Fatalf("future creation time: status %+v due %v; want clamped last success and due within one period", st, s.due())
