@@ -1785,8 +1785,8 @@ func (iam *IdentityAccessManagement) Auth(f http.HandlerFunc, action Action) htt
 		// succeeds but authZ denies, so the denied request still audits its
 		// requester; a failed authN resolves no identity at all.
 		since := iam.inFlightGeneration()
-		identity, errCode, authType := iam.authRequestWithAuthType(r, action)
-		errCode = iam.refineDenial(r, identity, errCode, authType)
+		identity, errCode, _ := iam.authRequestWithAuthType(r, action)
+		errCode = iam.refineDenial(r, identity, errCode)
 		if errCode != s3err.ErrNone {
 			glog.V(3).Infof("auth error: %v", errCode)
 		}
@@ -1825,7 +1825,7 @@ func (iam *IdentityAccessManagement) AuthPostPolicy(f http.HandlerFunc, action A
 			}
 		}
 
-		errCode = iam.refineDenial(r, identity, errCode, authType)
+		errCode = iam.refineDenial(r, identity, errCode)
 		if errCode != s3err.ErrNone {
 			glog.V(3).Infof("auth error: %v", errCode)
 		}
@@ -1836,23 +1836,16 @@ func (iam *IdentityAccessManagement) AuthPostPolicy(f http.HandlerFunc, action A
 
 // refineDenial extends refineDenialForBucketName with the other answer AWS S3
 // gives a denied request: 404 NoSuchBucket when the bucket does not exist and
-// the caller's signature (or token) verified. AWS tells an authenticated
-// caller whether a bucket name exists; it tells an anonymous one nothing.
-//   - the anonymous identity, under any auth type (a streaming-unsigned PUT
-//     without a signature resolves to it), keeps 403;
+// the caller authenticated as an identity.
+//   - the anonymous identity keeps 403, as anonymous object reads mask a
+//     missing bucket;
 //   - a bucket-level PUT (CreateBucket, or configuring a bucket) keeps 403,
 //     as AWS answers a refused create;
 //   - a lookup that fails, or no lookup wired, keeps 403: unknown is never
 //     "missing".
-//
-// at is the request's auth type; callers that verified a signature themselves
-// (the POST policy handler) pass authTypeSigned.
-func (iam *IdentityAccessManagement) refineDenial(r *http.Request, identity *Identity, errCode s3err.ErrorCode, at authType) s3err.ErrorCode {
+func (iam *IdentityAccessManagement) refineDenial(r *http.Request, identity *Identity, errCode s3err.ErrorCode) s3err.ErrorCode {
 	errCode = refineDenialForBucketName(r, identity, errCode)
-	if errCode != s3err.ErrAccessDenied || identity == nil || iam.bucketMissing == nil {
-		return errCode
-	}
-	if !isSignedAuthType(r, at) || isAnonymousIdentity(identity) {
+	if errCode != s3err.ErrAccessDenied || identity == nil || iam.bucketMissing == nil || isAnonymousIdentity(identity) {
 		return errCode
 	}
 	bucket, object := s3_constants.GetBucketAndObject(r)
@@ -1866,22 +1859,6 @@ func (iam *IdentityAccessManagement) refineDenial(r *http.Request, identity *Ide
 		return s3err.ErrNoSuchBucket
 	}
 	return errCode
-}
-
-// isSignedAuthType reports whether the request carried a signature or a token
-// that authentication verified. Streaming-unsigned names only the body
-// encoding, so it counts only with the SigV4 or JWT credential
-// authenticateRequestInternal dispatches it on; without one the identity came
-// from a client certificate or is the anonymous one.
-func isSignedAuthType(r *http.Request, at authType) bool {
-	switch at {
-	case authTypeSigned, authTypePresigned, authTypeStreamingSigned,
-		authTypeSignedV2, authTypePresignedV2, authTypeJWT:
-		return true
-	case authTypeStreamingUnsigned:
-		return isRequestSignatureV4(r) || isRequestPresignedSignatureV4(r) || isRequestJWT(r)
-	}
-	return false
 }
 
 // The configured anonymous identity always carries the anonymous name and

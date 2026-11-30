@@ -18,9 +18,9 @@ import (
 )
 
 // A denied request on a bucket that does not exist answers 404 NoSuchBucket, as
-// AWS S3 does, when the caller's signature verified; a malformed name answers
-// 400 InvalidBucketName (auth_invalid_bucket_name_test.go). Everything else,
-// including every anonymous request, is unchanged.
+// AWS S3 does, when the caller authenticated as an identity; a malformed name
+// answers 400 InvalidBucketName (auth_invalid_bucket_name_test.go). Everything
+// else, including every anonymous request, is unchanged.
 
 const (
 	rdAccessKey = "RDTENANTKEY000000001"
@@ -155,25 +155,26 @@ func TestRefineDenialAnonymousLearnsNothing(t *testing.T) {
 	assert.Empty(t, f.lookups, "anonymous traffic never drives a bucket lookup")
 }
 
-// A client certificate is not a signature: its denials stay 403 whether or not
-// the body is streamed unsigned.
-func TestRefineDenialClientCertificateKeeps403(t *testing.T) {
+// A client certificate identity gets the same answers as a signed caller,
+// whether or not the body is streamed unsigned.
+func TestRefineDenialClientCertificate(t *testing.T) {
 	f := newRefineFixture(t)
 	for _, streaming := range []bool{false, true} {
-		r := rdRequest(t, http.MethodPut, rdMissing, "k.parquet", false)
-		cert := clientCertificate("rd-cert-tenant", "")
-		r.TLS = &tls.ConnectionState{PeerCertificates: []*x509.Certificate{cert}, VerifiedChains: [][]*x509.Certificate{{cert}}}
-		if streaming {
-			r.Header.Set("x-amz-content-sha256", "STREAMING-UNSIGNED-PAYLOAD-TRAILER")
+		for b, want := range map[string]int{rdMissing: http.StatusNotFound, rdForeign: http.StatusForbidden} {
+			r := rdRequest(t, http.MethodPut, b, "k.parquet", false)
+			cert := clientCertificate("rd-cert-tenant", "")
+			r.TLS = &tls.ConnectionState{PeerCertificates: []*x509.Certificate{cert}, VerifiedChains: [][]*x509.Certificate{{cert}}}
+			if streaming {
+				r.Header.Set("x-amz-content-sha256", "STREAMING-UNSIGNED-PAYLOAD-TRAILER")
+			}
+			identity, errCode := f.iam.AuthenticateRequest(r)
+			require.Equal(t, s3err.ErrNone, errCode)
+			require.Equal(t, "cert-tenant", identity.Name)
+			code, ran := f.serve(t, r, s3_constants.ACTION_WRITE)
+			assert.False(t, ran)
+			assert.Equal(t, want, code, "streaming=%v bucket=%s", streaming, b)
 		}
-		identity, errCode := f.iam.AuthenticateRequest(r)
-		require.Equal(t, s3err.ErrNone, errCode)
-		require.Equal(t, "cert-tenant", identity.Name)
-		code, ran := f.serve(t, r, s3_constants.ACTION_WRITE)
-		assert.False(t, ran)
-		assert.Equal(t, http.StatusForbidden, code, "streaming=%v", streaming)
 	}
-	assert.Empty(t, f.lookups)
 }
 
 // The unit rules, including the cases no wrapper test reaches.
@@ -183,36 +184,38 @@ func TestRefineDenialRules(t *testing.T) {
 	req := func(bucket string) *http.Request {
 		return mux.SetURLVars(httptest.NewRequest(http.MethodGet, "/", nil), map[string]string{"bucket": bucket})
 	}
+	anonymous := &Identity{Name: s3_constants.AccountAnonymousId, Account: &AccountAnonymous}
 	cases := []struct {
 		name     string
 		bucket   string
 		identity *Identity
-		at       authType
 		in, want s3err.ErrorCode
 	}{
-		{"space in the name", "bucket name", tenant, authTypeSigned, s3err.ErrAccessDenied, s3err.ErrInvalidBucketName},
-		{"non-ASCII letter", "bücket", tenant, authTypeSigned, s3err.ErrAccessDenied, s3err.ErrInvalidBucketName},
-		{"superscript digit", "b²cket", tenant, authTypeSigned, s3err.ErrAccessDenied, s3err.ErrInvalidBucketName},
-		{"too short", "ab", tenant, authTypeSigned, s3err.ErrAccessDenied, s3err.ErrInvalidBucketName},
-		{"presigned, missing", rdMissing, tenant, authTypePresigned, s3err.ErrAccessDenied, s3err.ErrNoSuchBucket},
-		{"JWT, missing", rdMissing, tenant, authTypeJWT, s3err.ErrAccessDenied, s3err.ErrNoSuchBucket},
-		{"streaming-unsigned without a credential", rdMissing, tenant, authTypeStreamingUnsigned, s3err.ErrAccessDenied, s3err.ErrAccessDenied},
+		{"space in the name", "bucket name", tenant, s3err.ErrAccessDenied, s3err.ErrInvalidBucketName},
+		{"non-ASCII letter", "bücket", tenant, s3err.ErrAccessDenied, s3err.ErrInvalidBucketName},
+		{"superscript digit", "b²cket", tenant, s3err.ErrAccessDenied, s3err.ErrInvalidBucketName},
+		{"too short", "ab", tenant, s3err.ErrAccessDenied, s3err.ErrInvalidBucketName},
+		{"missing", rdMissing, tenant, s3err.ErrAccessDenied, s3err.ErrNoSuchBucket},
+		{"existing", rdForeign, tenant, s3err.ErrAccessDenied, s3err.ErrAccessDenied},
+		{"anonymous identity, missing", rdMissing, anonymous, s3err.ErrAccessDenied, s3err.ErrAccessDenied},
+		{"unnamed identity, missing", rdMissing, &Identity{}, s3err.ErrAccessDenied, s3err.ErrAccessDenied},
 		// authentication failures and allowed requests are never refined, whatever the name
-		{"authN failed (no identity), malformed name", "Bad_Bucket", nil, authTypeUnknown, s3err.ErrAccessDenied, s3err.ErrAccessDenied},
-		{"allowed", rdMissing, tenant, authTypeSigned, s3err.ErrNone, s3err.ErrNone},
-		{"bad signature", rdMissing, nil, authTypeSigned, s3err.ErrSignatureDoesNotMatch, s3err.ErrSignatureDoesNotMatch},
-		{"unknown key", "bad name", nil, authTypeSigned, s3err.ErrInvalidAccessKeyID, s3err.ErrInvalidAccessKeyID},
-		{"no bucket in the request", "", tenant, authTypeSigned, s3err.ErrAccessDenied, s3err.ErrAccessDenied},
+		{"authN failed (no identity), malformed name", "Bad_Bucket", nil, s3err.ErrAccessDenied, s3err.ErrAccessDenied},
+		{"authN failed (no identity), missing", rdMissing, nil, s3err.ErrAccessDenied, s3err.ErrAccessDenied},
+		{"allowed", rdMissing, tenant, s3err.ErrNone, s3err.ErrNone},
+		{"bad signature", rdMissing, nil, s3err.ErrSignatureDoesNotMatch, s3err.ErrSignatureDoesNotMatch},
+		{"unknown key", "bad name", nil, s3err.ErrInvalidAccessKeyID, s3err.ErrInvalidAccessKeyID},
+		{"no bucket in the request", "", tenant, s3err.ErrAccessDenied, s3err.ErrAccessDenied},
 	}
 	for _, c := range cases {
-		assert.Equal(t, c.want, f.iam.refineDenial(req(c.bucket), c.identity, c.in, c.at), c.name)
+		assert.Equal(t, c.want, f.iam.refineDenial(req(c.bucket), c.identity, c.in), c.name)
 	}
 	// a lookup that failed is "unknown", never "missing": the denial stays 403
 	f.iam.bucketMissing = func(string) bool { return false }
-	assert.Equal(t, s3err.ErrAccessDenied, f.iam.refineDenial(req(rdMissing), tenant, s3err.ErrAccessDenied, authTypeSigned))
+	assert.Equal(t, s3err.ErrAccessDenied, f.iam.refineDenial(req(rdMissing), tenant, s3err.ErrAccessDenied))
 	// no lookup wired: every denial stays 403
 	f.iam.bucketMissing = nil
-	assert.Equal(t, s3err.ErrAccessDenied, f.iam.refineDenial(req(rdMissing), tenant, s3err.ErrAccessDenied, authTypeSigned))
+	assert.Equal(t, s3err.ErrAccessDenied, f.iam.refineDenial(req(rdMissing), tenant, s3err.ErrAccessDenied))
 }
 
 // A browser POST upload verifies its signature in the handler; a verified form
