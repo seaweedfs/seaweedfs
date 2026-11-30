@@ -76,6 +76,50 @@ func (store *AbstractSqlStore) KvGet(ctx context.Context, key []byte) (value []b
 	return
 }
 
+// kvBatchGetSize bounds the keys of one query, well under the bind parameter
+// limit of every SQL store.
+const kvBatchGetSize = 256
+
+func (store *AbstractSqlStore) KvBatchGet(ctx context.Context, keys [][]byte) (map[string][]byte, error) {
+	db := store.kvDB(ctx)
+	values := make(map[string][]byte, len(keys))
+	for start := 0; start < len(keys); start += kvBatchGetSize {
+		batch := keys[start:min(start+kvBatchGetSize, len(keys))]
+		type row struct {
+			dirHash         int64
+			name, directory string
+		}
+		asked := make(map[row]string, len(batch))
+		args := make([]interface{}, 0, 3*len(batch))
+		for _, key := range batch {
+			dirStr, dirHash, name := GenDirAndName(key)
+			asked[row{dirHash, name, dirStr}] = string(key)
+			args = append(args, dirHash, name, dirStr)
+		}
+		if err := func() error {
+			rows, err := db.QueryContext(ctx, store.GetSqlFindBatch(DEFAULT_TABLE, len(batch)), args...)
+			if err != nil {
+				return err
+			}
+			defer rows.Close()
+			for rows.Next() {
+				var r row
+				var value []byte
+				if err := rows.Scan(&r.dirHash, &r.name, &r.directory, &value); err != nil {
+					return err
+				}
+				if key, found := asked[r]; found {
+					values[key] = value
+				}
+			}
+			return rows.Err()
+		}(); err != nil {
+			return nil, fmt.Errorf("kv batch get: %w", err)
+		}
+	}
+	return values, nil
+}
+
 func (store *AbstractSqlStore) KvDelete(ctx context.Context, key []byte) (err error) {
 
 	db := store.kvDB(ctx)
