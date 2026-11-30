@@ -56,6 +56,38 @@ func (store *MongodbStore) KvGet(ctx context.Context, key []byte) (value []byte,
 	return data.Meta, nil
 }
 
+func (store *MongodbStore) KvBatchGet(ctx context.Context, keys [][]byte) (map[string][]byte, error) {
+	values := make(map[string][]byte, len(keys))
+	if len(keys) == 0 {
+		return values, nil
+	}
+	asked := make(map[[2]string]string, len(keys))
+	match := make([]bson.M, 0, len(keys))
+	for _, key := range keys {
+		dir, name := genDirAndName(key)
+		asked[[2]string{dir, name}] = string(key)
+		match = append(match, bson.M{"directory": dir, "name": name})
+	}
+	cur, err := store.connect.Database(store.database).Collection(store.collectionName).Find(ctx, bson.M{"$or": match})
+	if err != nil {
+		return nil, fmt.Errorf("kv batch get: %w", err)
+	}
+	defer cur.Close(ctx)
+	for cur.Next(ctx) {
+		var data Model
+		if err := cur.Decode(&data); err != nil {
+			return nil, fmt.Errorf("kv batch get: %w", err)
+		}
+		if key, found := asked[[2]string{data.Directory, data.Name}]; found && len(data.Meta) > 0 {
+			values[key] = data.Meta
+		}
+	}
+	if err := cur.Err(); err != nil {
+		return nil, fmt.Errorf("kv batch get: %w", err)
+	}
+	return values, nil
+}
+
 func (store *MongodbStore) KvDelete(ctx context.Context, key []byte) (err error) {
 
 	dir, name := genDirAndName(key)
