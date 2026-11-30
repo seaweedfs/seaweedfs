@@ -390,6 +390,7 @@ func (s *StatusServer) Start(addr string) (string, error) {
 	s.addr = ln.Addr().String()
 
 	mux := http.NewServeMux()
+	registerLabHeapProfile(mux)
 	mux.HandleFunc("/status", s.handleStatus)
 	mux.HandleFunc("/status/peers", s.handleStatusPeers)
 	mux.HandleFunc("/status/durable", s.handleStatusDurable)
