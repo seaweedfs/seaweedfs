@@ -110,6 +110,7 @@ type capabilityProbe struct {
 	got       context.Context
 	expected  storage.ChunkHeadVersion
 	next      storage.ChunkHead
+	changes   map[uint64]*storage.ChunkRef
 	rootCalls int
 }
 
@@ -119,6 +120,13 @@ func (r *capabilityProbe) CheckCommit(c context.Context, e storage.ChunkHeadVers
 	r.got = c
 	r.expected = e
 	r.next = n
+	return errProbeCheck
+}
+func (r *capabilityProbe) CheckCommitDelta(c context.Context, e storage.ChunkHeadVersion, n storage.ChunkHead, changes map[uint64]*storage.ChunkRef) error {
+	r.got = c
+	r.expected = e
+	r.next = n
+	r.changes = changes
 	return errProbeCheck
 }
 func (r *capabilityProbe) BoundsHeadStep() bool { return true }
@@ -136,6 +144,10 @@ func TestCloseBoundRemoteForwardsCapabilitiesAndClose(t *testing.T) {
 	next := storage.ChunkHead{Gen: 17, Epoch: 3, Holder: "host-a/replica"}
 	if err := r.CheckCommit(context.Background(), expected, next); !errors.Is(err, errProbeCheck) || probe.expected != expected || probe.next.Holder != next.Holder {
 		t.Fatalf("check not forwarded: err=%v expected=%+v next=%+v", err, probe.expected, probe.next)
+	}
+	changes := map[uint64]*storage.ChunkRef{4: nil}
+	if err := r.CheckCommitDelta(context.Background(), expected, next, changes); !errors.Is(err, errProbeCheck) || len(probe.changes) != 1 {
+		t.Fatalf("check by change not forwarded: err=%v changes=%v", err, probe.changes)
 	}
 	if !r.BoundsHeadStep() {
 		t.Fatal("bounded step lost")
