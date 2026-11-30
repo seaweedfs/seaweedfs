@@ -5497,13 +5497,28 @@ mod tests {
     /// A volume grown degraded keeps its placement's copy count in the super
     /// block; the master's min_writable_copies lets it write with fewer.
     #[tokio::test]
-    async fn test_replicated_write_uses_the_master_min_writable_copies() {
+    async fn http_replicated_write_uses_the_master_min_writable_copies() {
+        use crate::storage::super_block::ReplicaPlacement;
+        use tower::ServiceExt;
+
         let app = axum::Router::new().fallback(|| async { StatusCode::CREATED });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let peer = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         for (min_writable_copies, written) in [(0, false), (2, true), (3, false)] {
-            let master = spawn_lookup_master(move |vid| {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let mut state = volume_test_state(&tmp);
+            Arc::get_mut(&mut state).unwrap().self_url = "127.0.0.1:8080".to_string();
+            state
+                .store
+                .read()
+                .unwrap()
+                .find_volume(VolumeId(1))
+                .unwrap()
+                .1
+                .set_replica_placement(ReplicaPlacement::from_string("200").unwrap())
+                .unwrap();
+            *state.current_master_url.write().await = spawn_lookup_master(move |vid| {
                 let location = |url: String| master_pb::Location {
                     url,
                     ..Default::default()
@@ -5511,7 +5526,7 @@ mod tests {
                 let mut answer = lookup_answer(
                     vid,
                     vec![
-                        location("198.51.100.8:8080".to_string()),
+                        location("127.0.0.1:8080".to_string()),
                         location(peer.to_string()),
                     ],
                     "",
@@ -5520,31 +5535,23 @@ mod tests {
                 Ok(answer)
             })
             .await;
-            let tmp = tempfile::TempDir::new().unwrap();
-            let state = remote_manifest_state(&tmp, master);
-            state
-                .store
-                .read()
-                .unwrap()
-                .find_volume(VolumeId(1))
-                .unwrap()
-                .1
-                .set_replica_placement(
-                    crate::storage::super_block::ReplicaPlacement::from_string("200").unwrap(),
+
+            let response = super::super::volume_server::build_admin_router(state)
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri(format!("/1,{:x}{TEST_COOKIE:08x}", 0x6e7a_0c04u64))
+                        .body(Body::from("x"))
+                        .unwrap(),
                 )
+                .await
                 .unwrap();
-            let sent = do_replicated_request(
-                &state,
-                1,
-                axum::http::Method::POST,
-                "/1,01ab",
-                "",
-                &axum::http::HeaderMap::new(),
-                Some(bytes::Bytes::from_static(b"x")),
-                None,
-            )
-            .await;
-            assert_eq!(sent.is_ok(), written, "{min_writable_copies}: {sent:?}");
+            assert_eq!(
+                response.status() == StatusCode::CREATED,
+                written,
+                "{min_writable_copies}: {}",
+                response.status()
+            );
         }
     }
 
