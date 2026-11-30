@@ -1097,6 +1097,19 @@ func (l *chunkLayerImpl) captureLocked(ctx context.Context, detach bool) (res ch
 	}
 	st.UploadNs = st.CopyNs
 	if copyErr != nil {
+		// Staged captures already compared equal before the window failed.
+		// Keep that work only at the version captured by this barrier:
+		// a guest write after capture must remain a retry candidate.
+		l.stMu.Lock()
+		for _, c := range captured {
+			ref, had := baseHead.Chunks[c.idx]
+			if c.zero && !had || unchangedFromHead(c, ref, had) {
+				if v, ok := capturedVersions[c.idx]; ok && l.chunkVersion(c.idx) == v {
+					l.filledClean[c.idx] = filledMark{version: v, ref: ref}
+				}
+			}
+		}
+		l.stMu.Unlock()
 		l.requeueCut(all)
 		return chunkCutResult{}, fmt.Errorf("storage: capture copy: %w", copyErr)
 	}
