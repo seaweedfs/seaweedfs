@@ -52,6 +52,9 @@ type chunkRecordShadow struct {
 	// applied is the store position through which every write has reached
 	// the record (the runtime's applied position).
 	applied atomic.Uint64
+	// v11: the record was opened on the v1.1 format: its pages are written
+	// (page I/O on) and the store's per-block bits give coverage.
+	v11 bool
 }
 
 // settled: chunks a delayed settlement committed, with their captured
@@ -159,10 +162,17 @@ func (s *chunkRecordShadow) defect(chunk uint64, ev chunkkernel.Event, err error
 // reach the hook serially under the store's lock, so every write at or below
 // it has been applied. A write with no position (0, a BASE block landing
 // directly) leaves it.
-func (s *chunkRecordShadow) write(chunk, lsn uint64, bump func()) {
+//
+// cov (nil for none) is the store's coverage of the chunk after the write
+// (on the v1.1 format: the per-block bits the write just marked): all on
+// the last missing block of an absent chunk.
+func (s *chunkRecordShadow) write(chunk, lsn uint64, bump func(), cov func() string) {
 	defer s.raiseApplied(lsn)
 	_, _, err := s.rec.ApplyIf(chunk, chunkkernel.Write, func(k chunkkernel.Kind) chunkkernel.Arg {
 		if k == chunkkernel.Absent || k == chunkkernel.Partial {
+			if cov != nil && cov() == "all" {
+				return chunkkernel.Arg{Value: "all"}
+			}
 			return chunkkernel.Arg{Value: "some"}
 		}
 		return chunkkernel.Arg{Value: "all"}

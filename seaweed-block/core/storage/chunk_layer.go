@@ -359,7 +359,12 @@ func attachChunkLayerImpl(s *WALStore, remote chunkRemote, cfg chunkLayerConfig)
 		l.cancel()
 		return nil, err
 	}
-	if l.shadow, err = newChunkRecordShadow(l); err != nil {
+	if chunkV11Format {
+		l.shadow, err = l.openChunkRecordV11()
+	} else {
+		l.shadow, err = newChunkRecordShadow(l)
+	}
+	if err != nil {
 		l.cancel()
 		return nil, err
 	}
@@ -377,6 +382,10 @@ func attachChunkLayerImpl(s *WALStore, remote chunkRemote, cfg chunkLayerConfig)
 		s.chunk.CompareAndSwap(hooks, nil)
 		l.cancel()
 		return nil, err
+	}
+	if sh := l.shadow; sh != nil && sh.v11 {
+		l.wg.Add(1)
+		go l.writeDueLoop(l.ctx, sh)
 	}
 	// Every later drain reaches OnExtentWrite: release a held drain.
 	s.drainHeld.Store(false)
@@ -464,7 +473,12 @@ func (l *chunkLayerImpl) OnExtentWrite(lba uint64, lsn uint64) {
 func (l *chunkLayerImpl) noteMutation(lba, lsn uint64) {
 	if idx := l.chunkOf(lba); idx < uint64(len(l.chunkMut)) {
 		if sh := l.shadow; sh != nil {
-			sh.write(idx, lsn, func() { l.chunkMut[idx].Add(1) })
+			var cov func() string
+			if sh.v11 && lsn != 0 {
+				// Under s.mu (the write's insert): the bits it just marked.
+				cov = func() string { return coverageArg(l.s.v3.mapEntries[idx].Local) }
+			}
+			sh.write(idx, lsn, func() { l.chunkMut[idx].Add(1) }, cov)
 			return
 		}
 		l.chunkMut[idx].Add(1)
@@ -2156,6 +2170,9 @@ func (l *chunkLayerImpl) persistPresence() error { return l.persistPresenceEach(
 // persistPresenceEach is persistPresence reporting each serialized entry to
 // each (the attach's progress; nil elsewhere).
 func (l *chunkLayerImpl) persistPresenceEach(each func(uint64)) error {
+	if sh := l.shadow; sh != nil && sh.v11 {
+		return nil // v1.1: the record and the store's bits hold presence
+	}
 	// The whole save runs under presMu, so a snapshot can never be written
 	// after a newer one. Lock order: WALStore.mu -> presMu -> stMu.
 	l.presMu.Lock()
@@ -2326,6 +2343,13 @@ func (l *chunkLayerImpl) Close() error {
 	l.reusable = nil
 	unresolved := l.pending != nil
 	l.stMu.Unlock()
+	// A clean stop writes the record's dirty pages and its header: work in
+	// the pages changed, never in the volume's size.
+	if sh := l.shadow; sh != nil && sh.v11 {
+		if err := sh.rec.Flush(); err != nil {
+			l.recordPageError(err)
+		}
+	}
 	// Layer cancellation has joined all owners. A cut left open ends here;
 	// an unresolved commit keeps its session (its re-proposal, or the next
 	// holder, settles it).
