@@ -1070,7 +1070,7 @@ func (l *chunkLayerImpl) captureLocked(ctx context.Context, detach bool) (res ch
 		return chunkCutResult{}, fmt.Errorf("%w: %w: cut LSN %d, HEAD remote_lsn %d", errChunkCaptureRefused, errChunkLSNBehind, h, baseHead.RemoteLSN)
 	}
 
-	st.CandidateChunks = len(candidates)
+	st.CandidateChunks = max(st.CandidateChunks, len(candidates))
 	var copyErr error
 	copyStart := time.Now()
 	bytesBeforeCopy := st.UploadedBytes
@@ -1790,6 +1790,7 @@ func (l *chunkLayerImpl) stage(ctx context.Context, st *chunkCutStats, spillCap 
 		head := copyHead(l.head)
 		l.stMu.Unlock()
 		st.StageRounds++
+		st.CandidateChunks = max(st.CandidateChunks, len(batch))
 		roundChunks, err := l.stagePayloadRound(ctx, batch, vers, head, st)
 		if err != nil {
 			return nil, err

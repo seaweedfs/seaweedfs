@@ -91,13 +91,11 @@ func TestCopyErrorKeepsCapturedEqualMarks(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			wantCompared, wantCandidates := int64(2), 0
+			wantCompared := int64(2)
 			if mode == "write_after_capture" {
 				wantCompared++
 			}
-			if want == 5 {
-				wantCandidates = 1
-			}
+			wantCandidates := int(wantCompared)
 			if result.Stats.CandidateChunks != wantCandidates || compared.Load() != wantCompared || repeated.Load() != 0 {
 				t.Fatalf("retry candidates=%d compared=%d repeated=%d; want %d,%d,0", result.Stats.CandidateChunks, compared.Load(), repeated.Load(), wantCandidates, wantCompared)
 			}
@@ -174,12 +172,31 @@ func TestInterruptedStagingKeepsEqualWork(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if result.Stats.CandidateChunks != 1 || retryReads.Load() != int64(8-want) || repeated.Load() != 0 {
-				t.Fatalf("retry candidates=%d reads=%d repeated=%d, want 1,%d,0", result.Stats.CandidateChunks, retryReads.Load(), repeated.Load(), 8-want)
+			if result.Stats.CandidateChunks != 8-want || retryReads.Load() != int64(8-want) || repeated.Load() != 0 {
+				t.Fatalf("retry candidates=%d reads=%d repeated=%d, want %d,%d,0", result.Stats.CandidateChunks, retryReads.Load(), repeated.Load(), 8-want, 8-want)
 			}
 			if !bytes.Equal(blockOf(f.imageOf(t, result.Head), uint32(written*ctChunkBlocks)), makeBlock(ctBlockSize, 0xEC)) {
 				t.Fatal("retry lost the write after the staging read")
 			}
 		})
+	}
+}
+
+func TestStagingEqualChunksStillCountAsCandidates(t *testing.T) {
+	_, l, _ := unknownFilledVolume(t)
+	l.cfg.UploadConcurrency = 1
+	l.cfg.COWSpillFree = func() (int64, error) { return 2 * (cowSpillFreeReserve + ctChunkBytes), nil }
+	var reads atomic.Int64
+	l.testAfterStageReadHook = func(uint64) { reads.Add(1) }
+	result, err := l.Cut(ctTimeout(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const total = ctNumBlocks / ctChunkBlocks
+	if reads.Load() != total || result.Stats.StagedChunks != total {
+		t.Fatalf("fixture reads=%d staged=%d, want %d", reads.Load(), result.Stats.StagedChunks, total)
+	}
+	if result.Stats.CandidateChunks != total {
+		t.Fatalf("staging compared %d equal chunks, CandidateChunks=%d, want %d", total, result.Stats.CandidateChunks, total)
 	}
 }
