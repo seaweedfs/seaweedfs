@@ -1,0 +1,113 @@
+package page_writer
+
+import (
+	"testing"
+	"time"
+
+	"github.com/seaweedfs/seaweedfs/weed/util"
+)
+
+const wakeupTestChunkSize = 2 * 1024 * 1024
+
+// parkUploads seals a gated chunk at each index while a read holds them, lets
+// every upload finish, and gives the uploaders time to park on the read.
+func parkUploads(t *testing.T, up *UploadPipeline, indexes ...LogicChunkIndex) []*gatedChunk {
+	t.Helper()
+	chunks := make([]*gatedChunk, len(indexes))
+	up.chunksLock.Lock()
+	for i, index := range indexes {
+		chunks[i] = newGatedChunk()
+		up.moveToSealed(chunks[i], index)
+	}
+	up.chunksLock.Unlock()
+	for _, c := range chunks {
+		close(c.gate)
+		<-c.saved
+	}
+	// An uploader that has not parked by the time the read ends finds it gone
+	// and goes on: that can only let a broken build pass, never fail a good one.
+	time.Sleep(100 * time.Millisecond)
+	return chunks
+}
+
+// waitUploadsDone waits for each upload to drop its chunk, which it does only
+// once it is past the read.
+func waitUploadsDone(t *testing.T, chunks ...*gatedChunk) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for i, c := range chunks {
+		for c.freeCount.Load() == 0 {
+			if time.Now().After(deadline) {
+				t.Fatalf("upload %d is still parked 3s after the read ended", i)
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
+}
+
+// executorIdle checks that all n slots of the executor are free again. A
+// parked upload keeps its slot, and a mount shares one executor between all
+// of its files.
+func executorIdle(t *testing.T, executor *util.LimitedConcurrentExecutor, n int) {
+	t.Helper()
+	started, release := make(chan struct{}, n), make(chan struct{})
+	defer close(release)
+	for i := 0; i < n; i++ {
+		go executor.Execute(func() {
+			started <- struct{}{}
+			<-release
+		})
+	}
+	for i := 0; i < n; i++ {
+		select {
+		case <-started:
+		case <-time.After(3 * time.Second):
+			t.Fatalf("only %d of the executor's %d slots are free", i, n)
+		}
+	}
+}
+
+// An upload that finishes while a read holds its chunk waits for the read to
+// end, and must go on when it does. A read that ends before its dirty-page
+// pass, because its chunk fetch failed or the request was interrupted, used to
+// leave the upload parked for good, with the executor slot and the buffer it
+// holds.
+func TestUploadParkedOnAReadGoesOnWhenTheReadEnds(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		readsDirtyPages bool
+	}{
+		{"read that ended before its dirty-page pass", false},
+		{"read that reached its dirty-page pass", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			executor := util.NewLimitedConcurrentExecutor(1)
+			up := NewUploadPipeline(executor, wakeupTestChunkSize, nil, 16, "", nil)
+
+			up.LockForRead(0, 4096)
+			chunks := parkUploads(t, up, 0)
+			if tc.readsDirtyPages {
+				up.MaybeReadDataAt(make([]byte, 4096), 0, 0)
+			}
+			up.UnlockForRead(0, 4096)
+
+			waitUploadsDone(t, chunks...)
+			executorIdle(t, executor, 1)
+		})
+	}
+}
+
+// A read across a chunk boundary holds both chunks, and the uploads parked on
+// either of them all go on when it ends.
+func TestReadAcrossChunksReleasesEveryParkedUpload(t *testing.T) {
+	executor := util.NewLimitedConcurrentExecutor(2)
+	up := NewUploadPipeline(executor, wakeupTestChunkSize, nil, 16, "", nil)
+
+	start, stop := int64(wakeupTestChunkSize-4096), int64(wakeupTestChunkSize+4096)
+	up.LockForRead(start, stop)
+	chunks := parkUploads(t, up, 0, 1)
+	up.UnlockForRead(start, stop)
+
+	waitUploadsDone(t, chunks...)
+	executorIdle(t, executor, 2)
+}
