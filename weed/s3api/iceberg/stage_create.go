@@ -22,6 +22,7 @@ const (
 	stageCreateMarkerDirName = ".iceberg_staged"
 	// Keep staged markers long enough to avoid deleting in-progress create transactions.
 	stageCreateMarkerTTL = 72 * time.Hour
+	stageListPageSize    = 1024
 )
 
 type stageCreateMarker struct {
@@ -305,50 +306,67 @@ func (s *Server) checkFreshLocation(ctx context.Context, bucketName string, name
 
 	inUse := false
 	err := s.filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
-		list := func(dir string, limit uint32, fn func(*filer_pb.Entry)) error {
-			stream, err := client.ListEntries(opCtx, &filer_pb.ListEntriesRequest{Directory: dir, Limit: limit})
-			if err != nil {
-				if errors.Is(err, filer_pb.ErrNotFound) || strings.Contains(strings.ToLower(err.Error()), "not found") {
-					return nil
-				}
-				return err
-			}
+		list := func(dir string, fn func(*filer_pb.Entry) bool) error {
+			startFrom := ""
 			for {
-				resp, recvErr := stream.Recv()
-				if recvErr == io.EOF {
+				stream, err := client.ListEntries(opCtx, &filer_pb.ListEntriesRequest{Directory: dir, Limit: stageListPageSize, StartFromFileName: startFrom})
+				if err != nil {
+					if errors.Is(err, filer_pb.ErrNotFound) || strings.Contains(strings.ToLower(err.Error()), "not found") {
+						return nil
+					}
+					return err
+				}
+				received := 0
+				for {
+					resp, recvErr := stream.Recv()
+					if recvErr == io.EOF {
+						break
+					}
+					if recvErr != nil {
+						return recvErr
+					}
+					if resp.Entry == nil {
+						continue
+					}
+					received++
+					startFrom = resp.Entry.Name
+					if !fn(resp.Entry) {
+						return nil
+					}
+				}
+				if received < stageListPageSize {
 					return nil
-				}
-				if recvErr != nil {
-					return recvErr
-				}
-				if resp.Entry != nil {
-					fn(resp.Entry)
 				}
 			}
 		}
-		if err := list(path.Join(s3tables.TablesPath, bucketName, locationPath), 1, func(*filer_pb.Entry) { inUse = true }); err != nil || inUse {
+		if err := list(path.Join(s3tables.TablesPath, bucketName, locationPath), func(*filer_pb.Entry) bool {
+			inUse = true
+			return false
+		}); err != nil || inUse {
 			return err
 		}
 		namespaceDir := path.Join(s3tables.TablesPath, bucketName, stageCreateMarkerDirName, stageCreateMarkerNamespaceKey(namespace))
 		var tableDirs []string
-		if err := list(namespaceDir, 0, func(entry *filer_pb.Entry) {
+		if err := list(namespaceDir, func(entry *filer_pb.Entry) bool {
 			if entry.IsDirectory {
 				tableDirs = append(tableDirs, entry.Name)
 			}
+			return true
 		}); err != nil {
 			return err
 		}
 		now := time.Now().UTC()
 		for _, tableDir := range tableDirs {
-			if err := list(path.Join(namespaceDir, tableDir), 0, func(entry *filer_pb.Entry) {
+			if err := list(path.Join(namespaceDir, tableDir), func(entry *filer_pb.Entry) bool {
 				var marker stageCreateMarker
 				if entry.IsDirectory || json.Unmarshal(entry.Content, &marker) != nil {
-					return
+					return true
 				}
 				if expiresAt, err := time.Parse(time.RFC3339Nano, marker.ExpiresAt); err == nil && expiresAt.After(now) &&
 					strings.TrimSuffix(marker.Location, "/") == location {
 					inUse = true
 				}
+				return !inUse
 			}); err != nil || inUse {
 				return err
 			}

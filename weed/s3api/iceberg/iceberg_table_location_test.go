@@ -3,17 +3,20 @@ package iceberg
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"path"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/gorilla/mux"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables"
+	"google.golang.org/grpc"
 )
 
 // A table created without a location gets a directory named after it and its
@@ -401,5 +404,43 @@ func TestACommitCannotMoveATable(t *testing.T) {
 	}
 	if code := commit(`{"action":"set-properties","updates":{"k":"v"}}`); code != http.StatusOK {
 		t.Errorf("plain commit: %d, want 200", code)
+	}
+}
+
+// listingCapFiler answers a listing that names no limit with a few entries,
+// as a filer's dirListLimit does.
+type listingCapFiler struct{ *memFiler }
+
+func (f *listingCapFiler) WithFilerClient(_ bool, fn func(client filer_pb.SeaweedFilerClient) error) error {
+	return fn(f)
+}
+
+func (f *listingCapFiler) ListEntries(ctx context.Context, in *filer_pb.ListEntriesRequest, opts ...grpc.CallOption) (filer_pb.SeaweedFiler_ListEntriesClient, error) {
+	if in.Limit == 0 {
+		in = &filer_pb.ListEntriesRequest{Directory: in.Directory, Prefix: in.Prefix, StartFromFileName: in.StartFromFileName, InclusiveStartFrom: in.InclusiveStartFrom, Limit: 3}
+	}
+	return f.memFiler.ListEntries(ctx, in, opts...)
+}
+
+func TestAFreshLocationCheckReadsEveryStage(t *testing.T) {
+	t.Setenv("ICEBERG_ENABLE_STAGE_CREATE", "true")
+	const bucket = "warehouse"
+	fc := &listingCapFiler{memFiler: newMemFiler()}
+	seedNamespace(fc.memFiler, bucket, "finance", "alice")
+	markers := path.Join(s3tables.TablesPath, bucket, stageCreateMarkerDirName, stageCreateMarkerNamespaceKey([]string{"finance"}))
+	for i := 0; i <= stageListPageSize; i++ {
+		name := fmt.Sprintf("t%05d", i)
+		fc.seed(path.Join(markers, name), &filer_pb.Entry{Name: name, IsDirectory: true})
+	}
+	live, _ := json.Marshal(stageCreateMarker{
+		Location:  "s3://warehouse/finance/held",
+		ExpiresAt: time.Now().UTC().Add(time.Hour).Format(time.RFC3339Nano),
+	})
+	fc.seed(path.Join(markers, fmt.Sprintf("t%05d", stageListPageSize), "x.json"), &filer_pb.Entry{Name: "x.json", Content: live})
+
+	w := httptest.NewRecorder()
+	NewServer(fc, nil).handleCreateTable(w, newCreateTableRequest(t, bucket, "finance", `{"name":"mine","location":"s3://warehouse/finance/held"}`, "alice"))
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("create at a location a stage past the first page holds: %d %s, want 400", w.Code, w.Body.String())
 	}
 }
