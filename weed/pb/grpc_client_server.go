@@ -266,13 +266,10 @@ func (l *localSocketListener) Accept() (net.Conn, error) {
 	return c, nil
 }
 
-// gRPC's default buffer pool has tiers of 256 B, 4 KB, 16 KB, 32 KB and 1 MB: every message between
-// 32 KB and 1 MB (a filer entry holding a table's Iceberg metadata is one) takes a 1 MB buffer that
-// the pool zeroes whole before handing it out: 8% of the CPU under an Iceberg commit load.
-// Power-of-two tiers up to 1 MB bound the zeroing to twice the message size; buffers are still
-// zeroed. The proto codec reads only the process-wide default (set at init, as gRPC requires); a
-// server and a client connection take the pool as an option, because gRPC's own defaults captured
-// the old pool before this package's init ran.
+// gRPC's default tiers jump from 32 KB to 1 MB, and a pooled buffer is zeroed whole on every Get, so
+// a 40 KB message zeroed 1 MB. Power-of-two tiers bound the zeroing to twice the message size.
+// Dials read the default pool per connection; servers copy gRPC's defaults, which captured the old
+// pool before this init ran, so NewGrpcServer passes it explicitly.
 var grpcBufferPool = func() mem.BufferPool {
 	if pool, err := mem.NewBinaryTieredBufferPool(8, 12, 14, 15, 16, 17, 18, 19, 20); err == nil {
 		return pool
@@ -359,8 +356,7 @@ func GrpcDial(ctx context.Context, address string, waitForReady bool, opts ...gr
 			// Disable pings when there are no active streams to avoid triggering
 			// server enforcement for too-frequent pings from idle clients.
 			PermitWithoutStream: false,
-		}),
-		experimental.WithBufferPool(grpcBufferPool))
+		}))
 	for _, opt := range opts {
 		if opt != nil {
 			options = append(options, opt)
