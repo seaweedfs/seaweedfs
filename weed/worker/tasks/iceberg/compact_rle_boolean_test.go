@@ -82,6 +82,9 @@ func readFlags(t *testing.T, name string, data []byte) map[int64]*bool {
 					}
 				}
 			}
+			if _, dup := out[id]; dup {
+				t.Fatalf("%s: id %d read twice", name, id)
+			}
 			out[id] = flag
 		}
 		if err != nil {
@@ -266,7 +269,7 @@ func TestCompactMergesNonDictionaryInt32AndDateColumns(t *testing.T) {
 		}
 		r := parquet.NewReader(f)
 		rows := make([]parquet.Row, 512)
-		seen, wrong := 0, 0
+		seen, wrong := map[int64]bool{}, 0
 		for {
 			n, err := r.ReadRows(rows)
 			for _, row := range rows[:n] {
@@ -282,7 +285,10 @@ func TestCompactMergesNonDictionaryInt32AndDateColumns(t *testing.T) {
 						day = v
 					}
 				}
-				seen++
+				if seen[id] || id < 0 || id >= 3000 {
+					wrong++
+				}
+				seen[id] = true
 				if (id%7 == 0) != num.IsNull() || (!num.IsNull() && int64(num.Int32()) != id) || day.Int32() != firstDay+int32(id%300) {
 					wrong++
 				}
@@ -294,8 +300,8 @@ func TestCompactMergesNonDictionaryInt32AndDateColumns(t *testing.T) {
 				break
 			}
 		}
-		if seen != 3000 || wrong != 0 {
-			t.Fatalf("%s: %d rows, %d wrong", name, seen, wrong)
+		if len(seen) != 3000 || wrong != 0 {
+			t.Fatalf("%s: %d distinct ids, %d wrong", name, len(seen), wrong)
 		}
 	}
 }
