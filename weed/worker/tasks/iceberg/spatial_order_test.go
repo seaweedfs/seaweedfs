@@ -381,6 +381,52 @@ func TestSpatialFileOrder(t *testing.T) {
 	}
 }
 
+// Under a spatial plan, delete-heavy files pack in the Hilbert order of their geometry bounds, like any other bin.
+func TestDeleteHeavyBinsFollowSpatialOrder(t *testing.T) {
+	fs, client := startFakeFiler(t)
+	setup := tableSetup{BucketName: "tb", Namespace: "ns", TableName: "geo"}
+	centres := [][2]float64{{50, 50}, {-50, -50}, {50, -50}, {-50, 50}, {0, 0}}
+	var files []geoFile
+	for i, c := range centres {
+		box := wkbBox(c[0]-1, c[1]-1, c[0]+1, c[1]+1)
+		files = append(files, geoFile{Name: fmt.Sprintf("c%d.parquet", i), Rows: []geoRow{{int64(2 * i), box}, {int64(2*i + 1), box}}})
+	}
+	populateGeoTable(t, fs, setup, files, geoTableOptions{})
+	entries := currentDataEntries(t, client, setup)
+	dvs := &deletionVectorSet{cardinality: map[string]int64{}}
+	for _, e := range entries {
+		key, err := normalizeIcebergPath(e.DataFile().FilePath(), setup.BucketName, setup.tablePath())
+		if err != nil {
+			t.Fatal(err)
+		}
+		dvs.cardinality[key] = 1
+	}
+	world := geoBox4{-180, -90, 180, 90}
+	keys := func(es []iceberg.ManifestEntry) []int64 {
+		var out []int64
+		for _, e := range es {
+			b, _ := entryGeoBox(e, geoTestGeomField)
+			out = append(out, int64(hilbertIndex(hilbertOrder, gridCell((b.xmin+b.xmax)/2, world.xmin, world.xmax), gridCell((b.ymin+b.ymax)/2, world.ymin, world.ymax))))
+		}
+		return out
+	}
+	sorted := func(k []int64) bool { return sort.SliceIsSorted(k, func(i, j int) bool { return k[i] < k[j] }) }
+	if sorted(keys(entries)) {
+		t.Fatal("control: the files are already in key order")
+	}
+	plan := &compactionRewritePlan{strategy: rewriteStrategySpatial, spatial: &spatialPlan{fieldID: geoTestGeomField, column: "geom", geographic: true}}
+	bins, err := buildDeleteHeavyBins(entries, dvs, 1<<30, 0, currentTableMetadata(t, client, setup), plan, setup.BucketName, setup.tablePath())
+	if err != nil {
+		t.Fatalf("buildDeleteHeavyBins: %v", err)
+	}
+	if len(bins) != 1 || bins[0].DropOnly || len(bins[0].Entries) != len(centres) {
+		t.Fatalf("bins = %+v, want one rewrite bin of %d files", bins, len(centres))
+	}
+	if k := keys(bins[0].Entries); !sorted(k) {
+		t.Errorf("files not in key order: %v", k)
+	}
+}
+
 func currentTableMetadata(t *testing.T, client filer_pb.SeaweedFilerClient, setup tableSetup) table.Metadata {
 	t.Helper()
 	state, err := loadCurrentMetadata(context.Background(), client, setup.BucketName, setup.tablePath())

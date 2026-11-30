@@ -238,7 +238,7 @@ func (h *Handler) compactDataFiles(
 	// ordering its inputs had. Files with many deleted rows get bins of
 	// their own, whatever min_input_files says.
 	bins := buildPlannedCompactionBins(candidateEntries, targetSize, minInputFiles, meta, rewritePlan)
-	heavyBins, err := buildDeleteHeavyBins(heavyEntries, dvs, targetSize, compactionInputCapForPlan(config, rewritePlan), meta, bucketName, dataPath)
+	heavyBins, err := buildDeleteHeavyBins(heavyEntries, dvs, targetSize, compactionInputCapForPlan(config, rewritePlan), meta, rewritePlan, bucketName, dataPath)
 	if err != nil {
 		return "", nil, err
 	}

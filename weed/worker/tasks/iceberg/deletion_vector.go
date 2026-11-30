@@ -202,10 +202,10 @@ func splitDeleteHeavy(entries []iceberg.ManifestEntry, dvs *deletionVectorSet, t
 // buildDeleteHeavyBins groups delete-heavy files by partition spec and value.
 // A file whose every row is deleted goes to a drop-only bin (removed, never
 // read). The others (each under targetSize, splitDeleteHeavy) pack in the
-// order of their bounds, like buildCompactionBins, by their live bytes up to
-// targetSize, and by their input bytes up to inputCap (0 = no cap).
+// plan's file order, like buildPlannedCompactionBins, by their live bytes up
+// to targetSize, and by their input bytes up to inputCap (0 = no cap).
 func buildDeleteHeavyBins(entries []iceberg.ManifestEntry, dvs *deletionVectorSet, targetSize, inputCap int64,
-	meta table.Metadata, bucketName, dataPath string) ([]compactionBin, error) {
+	meta table.Metadata, plan *compactionRewritePlan, bucketName, dataPath string) ([]compactionBin, error) {
 	type group struct {
 		drop    compactionBin
 		rewrite []iceberg.ManifestEntry
@@ -250,7 +250,7 @@ func buildDeleteHeavyBins(entries []iceberg.ManifestEntry, dvs *deletionVectorSe
 		if len(g.drop.Entries) > 0 {
 			bins = append(bins, g.drop)
 		}
-		resolveCompactionOrder(meta, g.rewrite).sortEntries(g.rewrite)
+		compactionOrderFor(meta, g.rewrite, plan).sortEntries(g.rewrite)
 		var cur compactionBin
 		var curLive int64
 		flush := func() {
