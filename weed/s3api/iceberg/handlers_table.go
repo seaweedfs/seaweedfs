@@ -584,13 +584,15 @@ func (s *Server) buildLoadTableResult(r *http.Request, getResp s3tables.GetTable
 		return LoadTableResult{}, fmt.Errorf("load metadata for %s: %w", tableName, err)
 	}
 	var metadata table.Metadata
+	var cached *cachedMetadata
 	if len(metadataBytes) > 0 {
 		// metadata that does not parse fails the load: an empty table in its
 		// place reads as no rows, and a writer could commit over it
-		metadata, err = table.ParseMetadataBytes(metadataBytes)
+		cached, err = tableMetadataCache.parse(bucketName, getResp.MetadataLocation, metadataBytes)
 		if err != nil {
 			return LoadTableResult{}, fmt.Errorf("read metadata of %s at %s: %w", tableName, getResp.MetadataLocation, err)
 		}
+		metadata = cached.parsed
 	} else {
 		// No full metadata, create synthetic
 		// TODO: If we had stored schema in IcebergMetadata, we would pass it here
@@ -611,6 +613,7 @@ func (s *Server) buildLoadTableResult(r *http.Request, getResp s3tables.GetTable
 		Metadata:           metadata,
 		Config:             config,
 		StorageCredentials: storageCredentials,
+		cached:             cached,
 	}, nil
 }
 

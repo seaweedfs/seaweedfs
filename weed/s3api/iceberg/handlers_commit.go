@@ -289,12 +289,13 @@ func (s *Server) handleUpdateTable(w http.ResponseWriter, r *http.Request) {
 		}
 		var currentMetadata table.Metadata
 		if len(currentBytes) > 0 {
-			currentMetadata, err = table.ParseMetadataBytes(currentBytes)
-			if err != nil {
-				glog.Errorf("Iceberg: Failed to parse current metadata for %s: %v", tableName, err)
+			cached, parseErr := tableMetadataCache.parse(bucketName, getResp.MetadataLocation, currentBytes)
+			if parseErr != nil {
+				glog.Errorf("Iceberg: Failed to parse current metadata for %s: %v", tableName, parseErr)
 				writeError(w, http.StatusInternalServerError, "InternalServerError", "Failed to parse current metadata")
 				return
 			}
+			currentMetadata = cached.parsed
 			// A record that kept only a metadata location carries no UUID of
 			// its own; the one in its metadata file is the table's.
 			if tableUUID == uuid.Nil {
@@ -413,6 +414,7 @@ func (s *Server) handleUpdateTable(w http.ResponseWriter, r *http.Request) {
 			return s.tablesManager.Execute(r.Context(), mgrClient, "UpdateTable", updateReq, nil, identityName)
 		})
 		if err == nil {
+			tableMetadataCache.remember(bucketName, newMetadataLocation, metadataBytes, newMetadata, getResp.MetadataLocation)
 			result := CommitTableResponse{
 				MetadataLocation: newMetadataLocation,
 				Metadata:         newMetadata,

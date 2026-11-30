@@ -153,6 +153,18 @@ func writeLoadResult(w http.ResponseWriter, status int, v interface{}) {
 	if carriesCredentials(v) {
 		w.Header().Set("Cache-Control", "no-store")
 	}
+	if result, ok := v.(LoadTableResult); ok {
+		// json.Marshal would compact MarshalJSON's output once more; encoding
+		// before the status is sent makes a failure a 500.
+		data, err := result.MarshalJSON()
+		if err != nil {
+			glog.Errorf("Iceberg: failed to encode response: %v", err)
+			writeError(w, http.StatusInternalServerError, "InternalServerError", "Failed to encode table metadata")
+			return
+		}
+		writeJSONBytes(w, status, data)
+		return
+	}
 	writeJSON(w, status, v)
 }
 
@@ -202,6 +214,13 @@ func writeJSON(w http.ResponseWriter, status int, v interface{}) {
 		}
 		w.Write(data)
 	}
+}
+
+// writeJSONBytes writes an already encoded JSON response.
+func writeJSONBytes(w http.ResponseWriter, status int, data []byte) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	w.Write(data)
 }
 
 // writeError writes an Iceberg error response.
