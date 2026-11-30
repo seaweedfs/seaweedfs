@@ -131,7 +131,8 @@ prove a new failure, so read the holder's log. Off the host: `not checked here: 
 local-engine volume: `not applicable: no chunk store`.
 
 **Fix:** a retryable code (`remote_unavailable`) clears when SeaweedFS answers again; keep free capacity in
-SeaweedFS. See [recovery point and sync policy](operator-guide.md#recovery-point-and-sync-policy).
+SeaweedFS. `remote_unavailable` also follows a request that ran out of its own 5-minute bound while SeaweedFS was
+still answering (a long first cut); rerun it: the work already done is kept. See [recovery point and sync policy](operator-guide.md#recovery-point-and-sync-policy).
 
 ## volume.cleaning
 
