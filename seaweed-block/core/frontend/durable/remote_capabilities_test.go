@@ -165,4 +165,19 @@ func TestCloseBoundRemoteForwardsCapabilitiesAndClose(t *testing.T) {
 	if !errors.Is(probe.got.Err(), context.Canceled) {
 		t.Fatal("GetHeadRoot not canceled on Close")
 	}
+	_ = r.CheckCommitDelta(context.Background(), expected, next, changes)
+	if !errors.Is(probe.got.Err(), context.Canceled) {
+		t.Fatal("CheckCommitDelta not canceled on Close")
+	}
+	probe.got = nil
+	if _, err := r.CASHeadDelta(context.Background(), expected, next, changes); !errors.Is(err, errProbeCheck) || probe.got == nil || !errors.Is(probe.got.Err(), context.Canceled) {
+		t.Fatalf("CASHeadDelta not forwarded with the Close binding: err=%v", err)
+	}
+}
+
+// CASHeadDelta records the context it is called with (the wrapper's binding).
+func (r *capabilityProbe) CASHeadDelta(c context.Context, e storage.ChunkHeadVersion, n storage.ChunkHead, changes map[uint64]*storage.ChunkRef) (uint64, error) {
+	r.got = c
+	r.changes = changes
+	return 0, errProbeCheck
 }
