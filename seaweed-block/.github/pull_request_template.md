@@ -10,7 +10,7 @@ Decided by: <whose decision this is, and where it is recorded>
 Layer use: <conventional: the layer below is used the usual way; or the deviation>
 Deviation buys: <what the deviation buys, measured; or none: no deviation>
 Weakens: <which existing guarantee this weakens (its cost, the way it fails, a mode it leaves out, whether its proof runs on the production type), or none and why>
-Facts: <per fact this change adds or changes, stored or in memory: where it lives; what a restart and an abort do to it; what rebuilding it costs at the largest promised size; which way its loss fails (refuses or proceeds). Or none -- and why>
+Facts: <per fact this change adds or changes, its one placement class: DURABLE; MEMORY-REBUILT-FAST (its rebuild cost, bounded by the change since the last durable point, or constant); or MEMORY-MAY-BE-LOST (its loss only delays or repeats bounded idempotent work, and resets to refuse). Also where it lives and what a restart and an abort do. Or none -- and why>
 
 <!--
 The spec-trace check reads the lines above.
@@ -34,6 +34,8 @@ changes non-test Go under core/ or cmd/.
 
 Weakens and Facts are required on every PR that changes product code: a review
 is refused without them. "none" needs its reason.
+A fact that fits none of the three placement classes is a finding: the review
+is refused.
 
 Mapped files in .github/model-code-trace.tsv require a listed Module.Action
 or NONE (pure function of Module). Separate citations for multiple modules
