@@ -327,7 +327,7 @@ type grantingLockFiler struct {
 }
 
 func (s *grantingLockFiler) DistributedLock(ctx context.Context, req *filer_pb.LockRequest) (*filer_pb.LockResponse, error) {
-	return &filer_pb.LockResponse{RenewToken: "tok"}, nil
+	return &filer_pb.LockResponse{RenewToken: "tok", LockOwner: req.Owner}, nil
 }
 
 type rotatingAuthLockFiler struct {
@@ -817,5 +817,31 @@ func TestLiveLockIsLockedOnlyWithinLease(t *testing.T) {
 	atomic.StoreInt64(&lock.expireAtNs, time.Now().Add(-time.Millisecond).UnixNano())
 	if lock.IsLocked() {
 		t.Fatal("a lock whose lease ran out must not read as locked")
+	}
+}
+
+// Other goroutines read the owner while renewals rewrite it.
+func TestLiveLockOwnerReadDuringRenewal(t *testing.T) {
+	lock := newGrantingLockClient(t).NewShortLivedLock("test-key", "test-owner")
+	if lock == nil {
+		t.Fatal("lock not granted")
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; i < 20; i++ {
+			lock.AttemptToLock(5 * time.Second)
+		}
+	}()
+	for {
+		select {
+		case <-done:
+			if got := lock.LockOwner(); got != "test-owner" {
+				t.Fatalf("owner = %q, want test-owner", got)
+			}
+			return
+		default:
+			_ = lock.LockOwner()
+		}
 	}
 }
