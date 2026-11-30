@@ -36,18 +36,11 @@ var (
 	singleFilerAttempt = 5 * time.Second
 )
 
-// CheckSingleFiler asks the filer for its masters and filer group
-// (filer_pb.SeaweedFiler/GetFilerConfiguration), then asks every master for
-// the filers registered in that group (master_pb.Seaweed/ListClusterNodes,
-// client_type "filer"). It passes only in a round where EVERY master
-// answered, none refused, and at least one listed exactly the configured
-// filer. Any master listing another filer, or several, refuses at once,
-// whichever master answers first. A master that did not answer, for any
-// reason and at any time, leaves the round unconfirmed, and the masters are
-// asked again; so is a round where no master lists the target yet. The bound
-// only ends the asking: then the start is refused (fail closed), naming the
-// masters that did not answer. There is no clock in the verdict: a chunk
-// volume does not start while any master is unreachable.
+// CheckSingleFiler asks the filer for its masters and filer group, then
+// requires every master to report the same leader. Only that leader's
+// ListClusterNodes answer decides the census. Missing answers, leader
+// disagreement and an empty leader listing retry within the startup bound.
+// The leader listing another filer or several refuses immediately.
 func (c *SWFS) CheckSingleFiler(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(ctx, singleFilerWait)
 	defer cancel()
@@ -77,45 +70,99 @@ func (c *SWFS) CheckSingleFiler(ctx context.Context) error {
 	}
 }
 
-// singleFilerRound asks every master once. It refuses when any master lists
-// several filers or a filer other than the target; it passes only when every
-// master answered, none refused, and at least one lists exactly the target;
-// otherwise it asks for another round. tried keeps each master's answer,
-// unanswered the masters that did not answer in this round.
+// singleFilerRound requires all configured masters to answer and agree.
+// A follower's list cannot confirm or refuse the census: only the leader
+// owns the registered filer list. Unknown views retry, never admit.
 func (c *SWFS) singleFilerRound(ctx context.Context, cfg *filerpb.GetFilerConfigurationResponse, tried, unanswered *[]string) (bool, error) {
 	*tried, *unanswered = (*tried)[:0], (*unanswered)[:0]
-	group := cfg.GetFilerGroup()
-	sawTarget := false
+	leader := ""
+	reports := make(map[string]string)
+	complete := true
 	for _, m := range cfg.GetMasters() {
 		addr, err := grpcAddress(m)
 		if err != nil {
 			*tried = append(*tried, fmt.Sprintf("%s: %v", m, err))
 			*unanswered = append(*unanswered, m)
+			complete = false
 			continue
 		}
 		actx, cancel := context.WithTimeout(ctx, singleFilerAttempt)
-		nodes, err := listFilers(actx, addr, group)
+		reported, err := masterLeader(actx, addr)
 		cancel()
 		if err != nil {
-			// Its view is unknown, whatever the reason and whenever it
-			// happened: the round is not confirmed (asking the rest still
-			// finds a refusal).
-			*tried = append(*tried, fmt.Sprintf("%s: no answer: %v", addr, err))
+			*tried = append(*tried, fmt.Sprintf("%s: leader report: %v", addr, err))
 			*unanswered = append(*unanswered, addr)
+			complete = false
 			continue
 		}
-		switch {
-		case len(nodes) > 1:
-			return false, fmt.Errorf("%w: filer group %q has %d filers %v (master %s)", ErrNotSingleFiler, group, len(nodes), nodes, addr)
-		case len(nodes) == 1 && !c.isTarget(ctx, nodes[0]):
-			return false, fmt.Errorf("%w: master %s lists filer %s in group %q, not the configured %s", ErrNotSingleFiler, addr, nodes[0], group, c.cfg.FilerGRPC)
-		case len(nodes) == 1:
-			sawTarget = true
-		default:
-			*tried = append(*tried, addr+": lists no filer in group "+strconv.Quote(group)+" yet")
+		reports[addr] = reported
+		*tried = append(*tried, fmt.Sprintf("%s: leader %s", addr, reported))
+		if leader == "" {
+			leader = reported
+		} else if leader != reported {
+			complete = false
 		}
 	}
-	return sawTarget && len(*unanswered) == 0, nil
+	if !complete || leader == "" || ctx.Err() != nil {
+		return false, nil
+	}
+	// A seed list can omit the elected leader. It must answer for itself too.
+	if _, ok := reports[leader]; !ok {
+		actx, cancel := context.WithTimeout(ctx, singleFilerAttempt)
+		own, err := masterLeader(actx, leader)
+		cancel()
+		if err != nil || own != leader {
+			*tried = append(*tried, fmt.Sprintf("leader %s self-report %q: %v", leader, own, err))
+			return false, nil
+		}
+	}
+	actx, cancel := context.WithTimeout(ctx, singleFilerAttempt)
+	nodes, err := listFilers(actx, leader, cfg.GetFilerGroup())
+	cancel()
+	if err != nil || ctx.Err() != nil {
+		*tried = append(*tried, fmt.Sprintf("leader %s list: %v", leader, err))
+		return false, nil
+	}
+	// The list is not authoritative if this master lost leadership while
+	// answering. Confirm after the observation; a changed or unknown report
+	// can only make us retry, never admit from a stale list.
+	actx, cancel = context.WithTimeout(ctx, singleFilerAttempt)
+	confirmed, err := masterLeader(actx, leader)
+	cancel()
+	if err != nil || confirmed != leader || ctx.Err() != nil {
+		*tried = append(*tried, fmt.Sprintf("leader %s after list reports %q: %v", leader, confirmed, err))
+		return false, nil
+	}
+	switch {
+	case len(nodes) > 1:
+		return false, fmt.Errorf("%w: filer group %q has %d filers %v (leader %s)", ErrNotSingleFiler, cfg.GetFilerGroup(), len(nodes), nodes, leader)
+	case len(nodes) == 1 && !c.isTarget(ctx, nodes[0]):
+		return false, fmt.Errorf("%w: leader %s lists filer %s in group %q, not the configured %s", ErrNotSingleFiler, leader, nodes[0], cfg.GetFilerGroup(), c.cfg.FilerGRPC)
+	case len(nodes) == 1:
+		return ctx.Err() == nil, nil
+	default:
+		*tried = append(*tried, leader+": lists no filer in group "+strconv.Quote(cfg.GetFilerGroup())+" yet")
+		return false, nil
+	}
+}
+
+// masterLeader reads SeaweedFS GetMasterConfigurationResponse.leader (field 5).
+// The master derives this from its own Raft topology, not from filer lists.
+func masterLeader(ctx context.Context, addr string) (string, error) {
+	conn, err := link.Dial(addr)
+	if err != nil {
+		return "", err
+	}
+	defer conn.Close()
+	resp, err := masterpb.NewSeaweedClient(conn).GetMasterConfiguration(ctx, &masterpb.GetMasterConfigurationRequest{})
+	if err != nil {
+		return "", err
+	}
+	leader, err := grpcAddress(resp.GetLeader())
+	if err != nil {
+		return "", fmt.Errorf("invalid leader %q: %w", resp.GetLeader(), err)
+	}
+	return leader, nil
 }
 
 // isTarget reports whether a filer address listed by a master is the

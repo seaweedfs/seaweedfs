@@ -26,7 +26,12 @@ func (f *unansweredFiler) GetFilerConfiguration(context.Context, *filerpb.GetFil
 
 type listingMaster struct {
 	masterpb.UnimplementedSeaweedServer
-	filer string
+	filer  string
+	leader string
+}
+
+func (m *listingMaster) GetMasterConfiguration(context.Context, *masterpb.GetMasterConfigurationRequest) (*masterpb.GetMasterConfigurationResponse, error) {
+	return &masterpb.GetMasterConfigurationResponse{Leader: m.leader}, nil
 }
 
 func (m *listingMaster) ListClusterNodes(context.Context, *masterpb.ListClusterNodesRequest) (*masterpb.ListClusterNodesResponse, error) {
@@ -48,11 +53,11 @@ func TestOpsChunk_StartCheckRefusesAnUnparsableMaster(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	_, mport, _ := net.SplitHostPort(mlis.Addr().String())
 	ms := grpc.NewServer()
-	masterpb.RegisterSeaweedServer(ms, &listingMaster{filer: "127.0.0.1:8888." + fport})
+	masterpb.RegisterSeaweedServer(ms, &listingMaster{filer: "127.0.0.1:8888." + fport, leader: "127.0.0.1:9333." + mport})
 	go func() { _ = ms.Serve(mlis) }()
 	t.Cleanup(ms.Stop)
-	_, mport, _ := net.SplitHostPort(mlis.Addr().String())
 	fs := grpc.NewServer()
 	filerpb.RegisterSeaweedFilerServer(fs, &unansweredFiler{masters: []string{"127.0.0.1:9333." + mport, "m1:9333.notaport"}})
 	go func() { _ = fs.Serve(flis) }()

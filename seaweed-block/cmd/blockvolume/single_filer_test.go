@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"sync"
 	"testing"
 
 	"google.golang.org/grpc"
@@ -25,6 +26,14 @@ func (f *groupFiler) GetFilerConfiguration(context.Context, *filerpb.GetFilerCon
 type groupMaster struct {
 	masterpb.UnimplementedSeaweedServer
 	filers []string
+	mu     sync.Mutex
+	leader string
+}
+
+func (m *groupMaster) GetMasterConfiguration(context.Context, *masterpb.GetMasterConfigurationRequest) (*masterpb.GetMasterConfigurationResponse, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return &masterpb.GetMasterConfigurationResponse{Leader: m.leader}, nil
 }
 
 func (m *groupMaster) ListClusterNodes(context.Context, *masterpb.ListClusterNodesRequest) (*masterpb.ListClusterNodesResponse, error) {
@@ -68,10 +77,14 @@ func TestChunkWiringRefusesAMultiFilerGroup(t *testing.T) {
 			filer := lis.Addr().String()
 			_, fport, _ := net.SplitHostPort(filer)
 			self := "127.0.0.1:8888." + fport // the filer as a master lists it
+			master := &groupMaster{filers: append([]string{self}, c.other...)}
 			m := serve(t, func(s *grpc.Server) {
-				masterpb.RegisterSeaweedServer(s, &groupMaster{filers: append([]string{self}, c.other...)})
+				masterpb.RegisterSeaweedServer(s, master)
 			})
 			_, mport, _ := net.SplitHostPort(m)
+			master.mu.Lock()
+			master.leader = "127.0.0.1:9333." + mport
+			master.mu.Unlock()
 			srv := grpc.NewServer()
 			filerpb.RegisterSeaweedFilerServer(srv, &groupFiler{master: "127.0.0.1:9333." + mport})
 			go func() { _ = srv.Serve(lis) }()

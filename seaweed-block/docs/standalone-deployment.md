@@ -441,18 +441,19 @@ The `--chunk-*` and `--workspace-lease` flags are refused unless
 `--durable-impl=walstore-chunk`; leave them at their defaults otherwise.
 
 `--chunk-filer` must name the only filer of its filer group. At startup
-blockvolume asks that filer for its masters, then every master for the
-filers in the group. It starts only when, in one round, every master
-answers, none lists another filer or several, and at least one lists
-exactly that filer. Any master listing another filer, or several, refuses at
-once. If a master does not answer, or no master lists the filer yet (a fresh
-filer registers with its master some seconds after it serves), blockvolume
-asks again every second until 60 s, then refuses, naming the masters that
-did not answer. A chunk volume therefore does not start while any master of
-the filer's group is unreachable: start it again once they answer. At start,
-the leader master listed this filer and no other; a filer added within about
-15 seconds before the start, or at any time after, is not detected. This is
-checked at startup only; do not add filers to the group while volumes run.
+blockvolume asks that filer for its masters, then requires every configured
+master to answer and name the same leader. Only that leader's list decides:
+it must contain exactly the configured filer, and the selected master must
+confirm its leadership again after listing. A follower's empty list is
+not evidence for or against admission. A leader listing another filer or
+several refuses at once. Missing master answers, disagreement about the
+leader, or an empty leader list retry every second within 60 s, then refuse.
+The check does not detect a second filer started within about 15 seconds
+before the volume, or at any time after it starts, because the leader's
+registration list can lag: do not add filers to the group while volumes run.
+SeaweedFS 4.53 provides the typed `GetMasterConfiguration.leader` report
+(verified against that release's protocol and implementation); other versions
+are not qualified here, and a master lacking the report is refused at the bound.
 
 ## Notes
 
@@ -1010,4 +1011,3 @@ the existing scheduler's capture, admission, retry and retention steps. It does
 not enable an off schedule or change the subsequent daily/weekly slots. An off
 or stopped schedule returns `schedule_not_running`. The route shares the other
 chunk control routes' opt-in and loopback-only restrictions.
-
