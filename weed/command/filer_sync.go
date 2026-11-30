@@ -767,8 +767,8 @@ func genProcessFunction(sourcePath string, targetPath string, excludePaths []str
 		// Compute per-side exclusion so that rename events crossing an
 		// exclude boundary are handled as delete + create rather than
 		// being entirely skipped.
-		oldExcluded := oldDirExcluded || isEntryExcluded(resp.Directory, message.OldEntry, reExcludeFileName, excludeFileNames, excludePathPatterns)
-		newExcluded := newDirExcluded || isEntryExcluded(targetDir, message.NewEntry, reExcludeFileName, excludeFileNames, excludePathPatterns)
+		oldExcluded := oldDirExcluded || isSyncCursor(sourceOldKey) || isEntryExcluded(resp.Directory, message.OldEntry, reExcludeFileName, excludeFileNames, excludePathPatterns)
+		newExcluded := newDirExcluded || isSyncCursor(sourceNewKey) || isEntryExcluded(targetDir, message.NewEntry, reExcludeFileName, excludeFileNames, excludePathPatterns)
 
 		if oldExcluded && newExcluded {
 			return nil
@@ -935,6 +935,10 @@ func destKey(dataSink sink.ReplicationSink, targetPath, sourcePath string, sourc
 	}
 	dateKey := time.Unix(mTime, 0).Format("2006-01-02")
 	return util.Join(targetPath, dateKey, relative)
+}
+
+func isSyncCursor(key util.FullPath) bool {
+	return key != "" && util.IsEqualOrUnder(string(key), filer.SyncCursorDir)
 }
 
 // isEntryExcluded checks whether a single side (old or new) of an event is excluded
