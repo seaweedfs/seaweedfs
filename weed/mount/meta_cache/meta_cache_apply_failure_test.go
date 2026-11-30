@@ -220,3 +220,82 @@ func TestSubscribedEventOnAClosedCacheEndsTheSubscription(t *testing.T) {
 		t.Errorf("dropped listings %v on a closed cache", got)
 	}
 }
+
+// A file renamed into a directory whose listing is being built, while the
+// disk is full: the part of the event that leaves the source is refused, and
+// the part for the building directory must still reach its build. Otherwise
+// the build publishes a listing taken before the rename, without the file,
+// and the file stays hidden after the disk has room again.
+func TestRenameIntoABuildingDirectoryIsReplayedAfterTheStoreRefusedIt(t *testing.T) {
+	mc, store, dropped, _ := newFullDiskMetaCache(t, "/", "/d")
+	defer mc.Shutdown()
+	ctx := context.Background()
+
+	if err := mc.InsertEntry(ctx, &filer.Entry{
+		FullPath: "/d/x",
+		Attr:     filer.Attr{Mode: 0644, Crtime: time.Unix(1, 0), Mtime: time.Unix(1, 0), FileSize: 3},
+	}, 0); err != nil {
+		t.Fatalf("insert /d/x: %v", err)
+	}
+	if err := mc.BeginDirectoryBuild(ctx, "/e"); err != nil {
+		t.Fatalf("begin build of /e: %v", err)
+	}
+
+	store.full.Store(true)
+	tsNs := time.Now().UnixNano()
+	resp := &filer_pb.SubscribeMetadataResponse{
+		Directory: "/d",
+		EventNotification: &filer_pb.EventNotification{
+			OldEntry:      fileEntry("x", 1),
+			NewEntry:      fileEntry("x", 2),
+			NewParentPath: "/e",
+		},
+		TsNs: tsNs,
+	}
+	if err := applySubscribedEvent(mc, resp); err != nil {
+		t.Fatalf("an event the store refused failed the subscription: %v", err)
+	}
+	if got, want := dropped(), []util.FullPath{"/d", "/e"}; !sameDirs(got, want) {
+		t.Errorf("dropped listings %v, want %v", got, want)
+	}
+
+	store.full.Store(false)
+	// The build's listing was taken before the rename.
+	if err := mc.CompleteDirectoryBuild(ctx, "/e", tsNs-1, nil); err != nil {
+		t.Fatalf("complete build of /e: %v", err)
+	}
+	if entry, _, err := mc.FindEntry(ctx, "/e/x"); err != nil || entry == nil {
+		t.Fatalf("/e/x is missing from the listing the build published: %v", err)
+	}
+}
+
+// A refused event is handled in the apply step that refused it, before the
+// apply returns and so before any request queued after it. Handled later, a
+// peer's rename of /d/x to /e/x could be handled after this mount's own create
+// of a new /d/x, and the rename's kernel invalidation, which moves the inode
+// at /d/x to /e/x, would move the new file.
+func TestRefusedEventIsHandledInTheApplyStepThatRefusedIt(t *testing.T) {
+	mc, store, dropped, invalidations := newFullDiskMetaCache(t, "/", "/d", "/e")
+	defer mc.Shutdown()
+	store.full.Store(true)
+
+	resp := &filer_pb.SubscribeMetadataResponse{
+		Directory: "/d",
+		EventNotification: &filer_pb.EventNotification{
+			OldEntry:      fileEntry("x", 1),
+			NewEntry:      fileEntry("x", 1),
+			NewParentPath: "/e",
+		},
+		TsNs: time.Now().UnixNano(),
+	}
+	if err := mc.ApplyMetadataResponse(context.Background(), resp, SubscriberMetadataResponseApplyOptions); err == nil {
+		t.Fatal("the full store took the rename")
+	}
+	if got, want := dropped(), []util.FullPath{"/d", "/e"}; !sameDirs(got, want) {
+		t.Errorf("listings dropped by the apply: %v, want %v", got, want)
+	}
+	mc.WaitForEntryInvalidations()
+	if got := invalidations.paths(); countPath(got, "/d/x") == 0 || countPath(got, "/e/x") == 0 {
+		t.Errorf("kernel invalidations from the apply: %v, want /d/x and /e/x", got)
+	}
+}

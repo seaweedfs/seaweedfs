@@ -67,15 +67,15 @@ func applySubscribedEvent(mc *MetaCache, resp *filer_pb.SubscribeMetadataRespons
 	// Failing the event aborts the mount under FatalOnError, and every file
 	// open on it, for good. An event replayed from the persisted log is
 	// returned to the follow loop instead, which resubscribes from it and
-	// fails on it again, so no later event reaches the cache. Drop the
-	// listings the event changes instead: the next lookup reads the filer,
-	// and the next listing rebuilds them once the cache can hold them.
+	// fails on it again, so no later event reaches the cache. The apply
+	// already dropped the listings the event changes (dropListingsOf): the
+	// next lookup reads the filer, and the next listing rebuilds them once the
+	// cache can hold them. So the follow goes on.
 	if n := failedApplies.Add(1); n == 1 || time.Since(time.Unix(0, lastFailedApplyLog.Load())) >= failedApplyLogInterval {
 		lastFailedApplyLog.Store(time.Now().UnixNano())
 		glog.Warningf("metadata cache did not take an event (%d so far), reading the directories it changes from the filer: %s: %v",
 			n, filer_pb.MetadataEventTargetFullPath(resp), err)
 	}
-	mc.dropListingsOf(resp, SubscriberMetadataResponseApplyOptions)
 	return nil
 }
 
