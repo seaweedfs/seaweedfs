@@ -81,6 +81,8 @@ type MessageQueueBroker struct {
 	ctx      context.Context
 	cancel   context.CancelFunc
 	stopOnce sync.Once
+	// unix nanos after which a failing flush gives up; 0 until Stop
+	flushDeadline atomic.Int64
 }
 
 func NewMessageBroker(option *MessageQueueBrokerOption, grpcDialOption grpc.DialOption) (mqBroker *MessageQueueBroker, err error) {
@@ -203,6 +205,7 @@ func (b *MessageQueueBroker) joinBalancer() {
 func (b *MessageQueueBroker) Stop() {
 	b.stopOnce.Do(func() {
 		b.cancel()
+		b.flushDeadline.Store(time.Now().Add(shutdownFlushBudget).UnixNano())
 		if lock := b.lockAsBalancer.Swap(nil); lock != nil {
 			if err := lock.Stop(); err != nil {
 				glog.Warningf("release broker balancer lock: %v", err)

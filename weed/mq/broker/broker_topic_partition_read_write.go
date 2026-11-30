@@ -9,6 +9,10 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/util/log_buffer"
 )
 
+// shutdownFlushBudget bounds how long Stop lets failing flushes retry, so an
+// unreachable filer cannot hold the process open.
+const shutdownFlushBudget = 15 * time.Second
+
 // LogBufferStart tracks the starting buffer offset for a live log file
 // Buffer offsets are monotonically increasing, count = number of chunks
 // Now stored in binary format for efficiency
@@ -32,12 +36,17 @@ func (b *MessageQueueBroker) genLogFlushFunc(t topic.Topic, p topic.Partition) l
 		bufferOffset := logBuffer.GetOffset()
 
 		for {
-			if err := b.appendToFileWithBufferIndex(targetFile, buf, bufferOffset, minOffset, maxOffset); err != nil {
-				glog.V(0).Infof("metadata log write failed %s: %v", targetFile, err)
-				time.Sleep(737 * time.Millisecond)
-			} else {
+			err := b.appendToFileWithBufferIndex(targetFile, buf, bufferOffset, minOffset, maxOffset)
+			if err == nil {
 				break
 			}
+			glog.V(0).Infof("metadata log write failed %s: %v", targetFile, err)
+			if deadline := b.flushDeadline.Load(); deadline != 0 && time.Now().UnixNano() >= deadline {
+				logBuffer.NoteFlushDropped(len(buf))
+				glog.Warningf("flush to %s abandoned during shutdown, %d bytes dropped: %v", targetFile, len(buf), err)
+				return
+			}
+			time.Sleep(737 * time.Millisecond)
 		}
 
 		logBuffer.SetLastFlushTsNs(stopTime.UnixNano())
