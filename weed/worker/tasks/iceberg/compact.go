@@ -898,7 +898,7 @@ func readPositionDeleteFile(
 			if readErr == io.EOF {
 				break
 			}
-			return nil, readErr
+			return nil, fmt.Errorf("read rows from %s: %w", filePath, readErr)
 		}
 	}
 	return result, nil
@@ -1038,7 +1038,7 @@ func readEqualityDeleteFile(
 			if readErr == io.EOF {
 				break
 			}
-			return nil, readErr
+			return nil, fmt.Errorf("read rows from %s: %w", filePath, readErr)
 		}
 	}
 	return result, nil

@@ -62,7 +62,8 @@ func putInlineFile(t *testing.T, fs *fakeFilerServer, bucket, dataPath, file str
 
 // corruptPageFile is a position delete file whose footer is intact but some
 // bytes of its data pages are altered (the writer recorded no page CRC). It
-// opens; decoding its rows panics inside parquet-go.
+// opens; decoding its rows fails inside parquet-go (with an error since
+// v0.33.0, with a panic before).
 func corruptPageFile(t *testing.T) []byte {
 	t.Helper()
 	b, err := os.ReadFile("testdata/corrupt_page_deletes.parquet")
@@ -104,23 +105,6 @@ func TestUnopenableParquetFileIsAnErrorNotAPanic(t *testing.T) {
 
 func TestCorruptPageIsAnErrorNamingTheFileNotAPanic(t *testing.T) {
 	body := corruptPageFile(t)
-
-	// Control: parquet-go itself panics while decoding this file's rows.
-	panicked := func() (p bool) {
-		defer func() { p = recover() != nil }()
-		r := parquet.NewReader(bytes.NewReader(body))
-		defer r.Close()
-		rows := make([]parquet.Row, 64)
-		for {
-			if _, err := r.ReadRows(rows); err != nil {
-				return false
-			}
-		}
-	}()
-	if !panicked {
-		t.Fatal("control: decoding the corrupt page no longer panics parquet-go; the test file needs replacing")
-	}
-
 	fs, client := startFakeFiler(t)
 	const bucket, dataPath, file = "b", "ns/t", "data/corrupt-deletes.parquet"
 	putInlineFile(t, fs, bucket, dataPath, file, body)
@@ -128,7 +112,7 @@ func TestCorruptPageIsAnErrorNamingTheFileNotAPanic(t *testing.T) {
 	noPanic(t, func() {
 		_, err = readPositionDeleteFile(context.Background(), client, bucket, dataPath, file)
 	})
-	if err == nil || !strings.Contains(err.Error(), file) || !strings.Contains(err.Error(), "panic") {
+	if err == nil || !strings.Contains(err.Error(), file) {
 		t.Fatalf("err = %v, want an error naming %s", err, file)
 	}
 }
@@ -257,7 +241,7 @@ func TestMergeFailsOnACorruptPageNamingTheFile(t *testing.T) {
 		Content: corruptPageFile(t),
 	})
 
-	// Its footer reads fine, so the panic comes from its pages inside the
+	// Its footer reads fine, so the failure comes from its pages inside the
 	// merge's row decoder.
 	var err error
 	noPanic(t, func() {
@@ -265,7 +249,7 @@ func TestMergeFailsOnACorruptPageNamingTheFile(t *testing.T) {
 			[]iceberg.ManifestEntry{schemaFileEntry(t, "data/corrupt.parquet", 1)},
 			nil, nil, newTestSchema(), 0, false, nil)
 	})
-	if err == nil || !strings.Contains(err.Error(), "corrupt.parquet") || !strings.Contains(err.Error(), "panic") {
+	if err == nil || !strings.Contains(err.Error(), "corrupt.parquet") {
 		t.Fatalf("err = %v, want an error naming corrupt.parquet", err)
 	}
 }
