@@ -431,7 +431,7 @@ volume or prove frontend readiness.
 | `SWB_CHUNK_PATH` | `--chunk-path` | `/swblock/chunks` | Filer directory, one directory per volume |
 | `SWB_CHUNK_COLLECTION`, `SWB_CHUNK_REPLICATION` | `--chunk-collection`, `--chunk-replication` | empty (filer default) | Placement of chunk needles |
 | `SWB_CHUNK_CAPTURE_INTERVAL` | `--chunk-capture-interval` | `0` (no timer) | Automatic cut interval, e.g. `15m` |
-| `SWB_CHUNK_SNAPSHOT_SCHEDULE` | `--chunk-snapshot-schedule` | `daily:7` | Scheduled named snapshots: `daily:N` or `weekly:N` (one per period at a per-volume offset, the newest N kept), or `off` |
+| `SWB_CHUNK_SNAPSHOT_SCHEDULE` | `--chunk-snapshot-schedule` | `daily:7` | Scheduled named snapshots: `daily:N` or `weekly:N` (one per period from the last scheduled snapshot, the newest N kept), or `off` |
 | `SWB_CHUNK_UPLOAD_CONCURRENCY` | `--chunk-upload-concurrency` | `8` | Parallel chunk uploads (1..64) |
 | `SWB_CHUNK_CONTROL_ENDPOINT` | `--chunk-control-endpoint` | `false` | `/chunk/*` routes on the status listener |
 | `SWB_WORKSPACE_LEASE` | `--workspace-lease` | `false` | Required for walstore-chunk: require a master lease; fail closed without one |
@@ -786,7 +786,7 @@ The commands below use these placeholders:
 
 ### Scheduled snapshots
 
-- **Schedule:** with the default `--chunk-snapshot-schedule=daily:7`, each attached volume takes one named snapshot (`sched-<UTC time>`) once per 24 h, at a per-volume offset rather than at a wall-clock hour.
+- **Schedule:** with the default `--chunk-snapshot-schedule=daily:7`, each attached volume takes one named snapshot (`sched-<UTC time>`) per 24 h. On attach, HEAD's newest scheduled snapshot seeds the last success and the next due time (its creation time plus the period); an overdue snapshot or a volume without scheduled history is due immediately. Restarting does not reset that age or postpone a missed attempt. A recent manual snapshot does not reset the scheduled clock. After seeding, the running worker uses monotonic time; persisted creation times rely on the hosts' wall clocks being synchronized.
 - **Retention:** keeps the newest 7 scheduled snapshots. It counts only the scheduled class, so other snapshots are not affected.
 - **Deleting by hand:** scheduled snapshots are safe to delete with `snapshot-delete` like any other.
 - **Restoring volumes:** a volume still restoring is skipped, and the skip is counted.

@@ -2,6 +2,7 @@ package durable_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"testing"
 	"testing/synctest"
@@ -15,7 +16,7 @@ import (
 )
 
 // Each boot uses the real provider and the same persisted HEAD/local root.
-// Virtual time makes a day's worth of frequent restarts deterministic.
+// Virtual time follows the final hour of a persisted daily snapshot's age.
 func TestScheduledSnapshotRestartsStillTakeTheDueSnapshot(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		const period = 24 * time.Hour
@@ -47,7 +48,7 @@ func TestScheduledSnapshotRestartsStillTakeTheDueSnapshot(t *testing.T) {
 			return p
 		}
 		p := boot(false)
-		seed := time.Now()
+		seed := time.Now().Add(-23 * time.Hour)
 		if _, err := p.SnapshotVolume(context.Background(), "v1", "previous", layout.SnapshotMeta{Class: layout.ClassScheduled, CreatedNs: seed.UnixNano()}); err != nil {
 			t.Fatal(err)
 		}
@@ -73,4 +74,86 @@ func TestScheduledSnapshotRestartsStillTakeTheDueSnapshot(t *testing.T) {
 			t.Fatalf("%d scheduled snapshots after a period of restarts every %s (less than the offset); want 1", calls, step)
 		}
 	})
+}
+
+// A failed immediate attempt must not erase durable overdue history, and a
+// recent manual snapshot cannot stand in for the scheduled one.
+func TestScheduledSnapshotRestartPreservesOverdueFromHEAD(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const period = 24 * time.Hour
+		f := testutil.NewLayoutFixture(t, "v1", pcBlocks, pcChunkBlocks)
+		root := t.TempDir()
+		p := restartSnapshotProvider(t, f, root, 0, nil)
+		newest := time.Now().Add(-26 * time.Hour)
+		for _, item := range []struct {
+			name  string
+			at    time.Time
+			class string
+		}{
+			{"older", newest.Add(-period), layout.ClassScheduled},
+			{"newest", newest, layout.ClassScheduled},
+			{"manual", time.Now(), layout.ClassSemantic},
+		} {
+			if _, err := p.SnapshotVolume(context.Background(), "v1", item.name, layout.SnapshotMeta{Class: item.class, CreatedNs: item.at.UnixNano()}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := p.Close(); err != nil {
+			t.Fatal(err)
+		}
+		for i := 0; i < 2; i++ {
+			p = restartSnapshotProvider(t, f, root, period, errors.New("filer unavailable"))
+			synctest.Wait()
+			st := scheduledStatus(t, p)
+			if st == nil || !st.Overdue || st.LastOkNs != newest.UnixNano() || st.LastFailure == nil {
+				t.Fatalf("boot %d status %+v; want persisted scheduled time %d, overdue and a failed immediate attempt", i, st, newest.UnixNano())
+			}
+			if err := p.Close(); err != nil {
+				t.Fatal(err)
+			}
+			time.Sleep(30 * time.Second)
+		}
+	})
+}
+
+func TestScheduledSnapshotWithoutHistoryIsImmediatelyDue(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := testutil.NewLayoutFixture(t, "v1", pcBlocks, pcChunkBlocks)
+		p := restartSnapshotProvider(t, f, t.TempDir(), 24*time.Hour, nil)
+		synctest.Wait()
+		if st := scheduledStatus(t, p); st == nil || st.LastOkNs == 0 {
+			t.Fatalf("status %+v; want a first snapshot without waiting for a restartable offset", st)
+		}
+		h := layoutHead(t, f)
+		if len(h.Snapshots) != 1 {
+			t.Fatalf("HEAD holds %d snapshots; want the first scheduled snapshot", len(h.Snapshots))
+		}
+		for _, sn := range h.Snapshots {
+			if sn.Meta.Class != layout.ClassScheduled {
+				t.Fatal("first snapshot has wrong class")
+			}
+		}
+	})
+}
+
+func restartSnapshotProvider(t *testing.T, f *testutil.LayoutFixture, root string, period time.Duration, fail error) *durable.DurableProvider {
+	t.Helper()
+	var p *durable.DurableProvider
+	cfg := durable.ProviderConfig{Impl: durable.ImplWALStoreChunk, StorageRoot: root, BlockSize: 4096, NumBlocks: pcBlocks, ChunkBlocks: pcChunkBlocks, ChunkSnapshotPeriod: period}
+	cfg.ChunkScheduledSnapshot = func(ctx context.Context, id string, at time.Time, _ func(context.Context) (storage.ChunkHead, error)) error {
+		if fail != nil {
+			return fail
+		}
+		_, err := p.SnapshotVolume(ctx, id, fmt.Sprintf("sched-%d", at.UnixNano()), layout.SnapshotMeta{Class: layout.ClassScheduled, CreatedNs: at.UnixNano()})
+		return err
+	}
+	f.Configure(&cfg)
+	var err error
+	p, err = durable.NewDurableProvider(cfg, v1View())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = p.Close() })
+	openRecovered(t, p)
+	return p
 }
