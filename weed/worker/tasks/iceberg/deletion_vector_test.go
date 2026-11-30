@@ -679,3 +679,25 @@ func TestDeleteHeavyBinsFollowBounds(t *testing.T) {
 		}
 	}
 }
+
+// A covered file at the target size enters no bin, so its vector is not read.
+func TestCompactSkipsVectorOfFileAtTargetSize(t *testing.T) {
+	fs, client := startFakeFiler(t)
+	setup := tableSetup{BucketName: "test-bucket", Namespace: "ns", TableName: "tbl"}
+	putDataFileRows(t, fs, "f1.parquet", []lineageDataRow{{1, "a"}, {2, "b"}, {3, "c"}, {4, "d"}})
+	writeV3Table(t, fs, setup, []iceberg.ManifestEntry{dvDataEntry(t, "f1.parquet", 4)},
+		[]iceberg.ManifestEntry{putDeletionVector(t, fs, setup, "dv.puffin", "data/f1.parquet", 1)}, 0, 4)
+	var read bool
+	fs.beforeLookup = func(_ *fakeFilerServer, req *filer_pb.LookupDirectoryEntryRequest) {
+		if req.Name == "dv.puffin" {
+			read = true
+		}
+	}
+	config := Config{TargetFileSizeBytes: 512, MinInputFiles: 2, ApplyDeletes: true} // the entry says 1024 bytes
+	if _, _, err := NewHandler(nil).compactDataFiles(context.Background(), client, setup.BucketName, setup.tablePath(), config, nil); err != nil {
+		t.Fatalf("compactDataFiles: %v", err)
+	}
+	if read {
+		t.Fatal("read the vector of a file no bin can take")
+	}
+}

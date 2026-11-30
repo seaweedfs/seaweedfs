@@ -196,12 +196,18 @@ func (h *Handler) compactDataFiles(
 	// Read the deletion vectors of the candidates; a file whose
 	// vector cannot be read stays out of every bin. The positions join the
 	// Parquet position deletes the merge already applies.
+	targetSize := compactionTargetSizeForPlan(config, rewritePlan)
 	if dvs != nil && len(dvs.entries) > 0 {
 		var covered []string
 		for _, entry := range candidateEntries {
-			key, err := normalizeIcebergPath(entry.DataFile().FilePath(), bucketName, dataPath)
+			df := entry.DataFile()
+			key, err := normalizeIcebergPath(df.FilePath(), bucketName, dataPath)
 			if err != nil {
-				return "", nil, fmt.Errorf("resolve data file %s: %w", entry.DataFile().FilePath(), err)
+				return "", nil, fmt.Errorf("resolve data file %s: %w", df.FilePath(), err)
+			}
+			// a file at the target size enters no bin unless it may be dropped whole
+			if df.FileSizeBytes() >= targetSize && (config.DeleteRatioThresholdPercent <= 0 || dvs.deletedShare(key, df.Count()) < 1) {
+				continue
 			}
 			if dvs.covers(key) {
 				covered = append(covered, key)
@@ -217,7 +223,7 @@ func (h *Handler) compactDataFiles(
 			positionDeletes[key] = slices.Compact(merged) // a legacy position delete may name a row the vector does
 		}
 	}
-	heavyEntries, candidateEntries, err := splitDeleteHeavy(candidateEntries, dvs, config.DeleteRatioThresholdPercent, compactionTargetSizeForPlan(config, rewritePlan), bucketName, dataPath)
+	heavyEntries, candidateEntries, err := splitDeleteHeavy(candidateEntries, dvs, config.DeleteRatioThresholdPercent, targetSize, bucketName, dataPath)
 	if err != nil {
 		return "", nil, err
 	}
@@ -231,7 +237,6 @@ func (h *Handler) compactDataFiles(
 	// files in the order of their bounds so the merged file keeps the
 	// ordering its inputs had. Files with many deleted rows get bins of
 	// their own, whatever min_input_files says.
-	targetSize := compactionTargetSizeForPlan(config, rewritePlan)
 	bins := buildCompactionBins(candidateEntries, targetSize, minInputFiles, meta)
 	heavyBins, err := buildDeleteHeavyBins(heavyEntries, dvs, targetSize, compactionInputCapForPlan(config, rewritePlan), meta, bucketName, dataPath)
 	if err != nil {
