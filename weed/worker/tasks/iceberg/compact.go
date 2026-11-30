@@ -1228,7 +1228,7 @@ func rowsPerRowGroup(bin compactionBin, config Config) int64 {
 	}
 	if totalRows > 0 && bin.TotalSize > 0 {
 		bytesPerRow := max(bin.TotalSize/totalRows, 1)
-		estimated := sizeBytes / bytesPerRow
+		estimated := max(sizeBytes/bytesPerRow, 1)
 		if !explicit {
 			estimated = max(estimated, minRowGroupRows)
 		}
