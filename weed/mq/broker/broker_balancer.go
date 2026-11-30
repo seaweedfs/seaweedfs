@@ -65,12 +65,15 @@ func (r *lockRing) set(servers []pb.ServerAddress, version int64) {
 	r.servers, r.version = servers, version
 }
 
+// reset drops the version gate: ring versions count per master.
 func (r *lockRing) reset() {
 	r.Lock()
 	defer r.Unlock()
 	if r.client != nil {
 		r.client.ResetRing()
+		return
 	}
+	r.version = 0
 }
 
 func (r *lockRing) attach(client *cluster.LockClient) {

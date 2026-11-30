@@ -67,3 +67,15 @@ func TestNonBalancerKeepsStoredAssignments(t *testing.T) {
 	assert.Equal(t, "10.0.0.1:17777", conf.BrokerPartitionAssignments[0].LeaderBroker)
 	assert.Equal(t, "10.0.0.2:17777", conf.BrokerPartitionAssignments[0].FollowerBroker)
 }
+
+// A new master's ring versions start over, even before the client attaches.
+func TestLockRingResetBeforeClientAttaches(t *testing.T) {
+	var ring lockRing
+	ring.set([]pb.ServerAddress{"filer1:8888"}, 100)
+	ring.reset()
+	client := cluster.NewLockClient(grpc.WithTransportCredentials(insecure.NewCredentials()), "filer0:8888")
+	ring.attach(client)
+
+	ring.set([]pb.ServerAddress{"filer2:8888"}, 1)
+	assert.Equal(t, pb.ServerAddress("filer2:8888"), client.PrimaryForKey(pub_balancer.LockBrokerBalancer))
+}
