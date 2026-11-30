@@ -602,17 +602,12 @@ func (s *Server) buildLoadTableResult(r *http.Request, getResp s3tables.GetTable
 	}, nil
 }
 
-// wantsRefsOnly reports ?snapshots=refs (applySnapshotsParam).
-func wantsRefsOnly(r *http.Request) bool {
-	return strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("snapshots")), "refs")
-}
-
 // applySnapshotsParam honours ?snapshots=refs, which asks for only the
 // snapshots that branches and tags point at. Clients use it to avoid pulling a
 // long snapshot history they will not read. Anything else, including the
 // default, returns the metadata untouched.
 func applySnapshotsParam(r *http.Request, metadata table.Metadata) (table.Metadata, error) {
-	if !wantsRefsOnly(r) {
+	if !strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("snapshots")), "refs") {
 		return metadata, nil
 	}
 	if metadata == nil {

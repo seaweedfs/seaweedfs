@@ -280,8 +280,7 @@ func (s *Server) handleUpdateTable(w http.ResponseWriter, r *http.Request) {
 		if len(currentBytes) > 0 {
 			cached, parseErr := tableMetadataCache.parse(bucketName, getResp.MetadataLocation, currentBytes)
 			if parseErr != nil {
-				err = parseErr
-				glog.Errorf("Iceberg: Failed to parse current metadata for %s: %v", tableName, err)
+				glog.Errorf("Iceberg: Failed to parse current metadata for %s: %v", tableName, parseErr)
 				writeError(w, http.StatusInternalServerError, "InternalServerError", "Failed to parse current metadata")
 				return
 			}
