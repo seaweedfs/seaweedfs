@@ -43,6 +43,8 @@ type chunkRecordShadow struct {
 	// with the version Recover left (an exemption the checker names).
 	killed  map[uint64]uint64
 	settled map[uint64]uint64
+	// fullScans counts the test-only scans of the whole record.
+	fullScans int
 }
 
 // settled: chunks a delayed settlement committed, with their captured
@@ -268,15 +270,16 @@ var errShadowMiss = errors.New("storage: chunk record shadow: an engine candidat
 // skip names the chunks exempt from coverage (an own batch's). It returns
 // the misses and, when withExtra (tests: a full scan of the record, too
 // slow for a barrier), the record's extra candidates. Caller holds stMu.
-func (s *chunkRecordShadow) check(engine map[uint64]bool, skip func(uint64) bool, withExtra bool) (miss, extra []uint64) {
+func (s *chunkRecordShadow) check(engine map[uint64]bool, skip func(uint64) bool, withExtra, proceeds bool) (miss, extra []uint64) {
 	s.rec.mu.Lock()
 	for idx := range engine {
 		if !isRecordCandidate(s.rec.kinds[idx]) && !skip(idx) {
 			miss = append(miss, idx)
 		}
 	}
-	if withExtra || shadowFindings != nil { // tests only: O(chunks), never at a production barrier
+	if withExtra || (shadowFindings != nil && proceeds) { // tests only: O(chunks), never at a production barrier
 		s.mu.Lock()
+		s.fullScans++
 		for idx, k := range s.rec.kinds {
 			if isRecordCandidate(k) && !engine[uint64(idx)] && !(k == chunkkernel.Partial && s.scratchP[uint64(idx)]) {
 				extra = append(extra, uint64(idx))

@@ -182,7 +182,7 @@ func TestShadowAttachKeepsACheckpointedWriteACandidate(t *testing.T) {
 	}
 	cands := l.captureCandidates()
 	l.stMu.Lock()
-	miss, _ := l.shadow.check(cands, func(uint64) bool { return false }, false)
+	miss, _ := l.shadow.check(cands, func(uint64) bool { return false }, false, true)
 	l.stMu.Unlock()
 	if len(miss) != 0 {
 		t.Fatalf("attach: engine candidates %v are not record candidates", miss)
@@ -503,5 +503,33 @@ func TestShadowDelayedSettlementCommitsTheCapturedChunks(t *testing.T) {
 		if n := shadowDefects(l); n != 0 {
 			t.Fatalf("%d shell events refused", n)
 		}
+	}
+}
+
+// The production barrier check is bounded by the engine's candidates: on a
+// 262,144-chunk record with one candidate it looks that candidate up and
+// never scans the record (the full scan is the test build's).
+func TestShadowProductionCheckDoesNotScanTheRecord(t *testing.T) {
+	const chunks = 262144
+	kinds := make([]chunkkernel.Kind, chunks)
+	for i := range kinds {
+		kinds[i] = chunkkernel.HashPublished
+	}
+	kinds[7] = chunkkernel.Unknown
+	rec, err := newChunkRecordRuntime("", chunks, 1, func() uint64 { return 0 }, kinds, make([][32]byte, chunks), make([]uint64, chunkRecordSegments(chunks)), 0, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec.noPages = true
+	sh := &chunkRecordShadow{rec: rec}
+	prev := shadowFindings
+	shadowFindings = nil // as in production
+	defer func() { shadowFindings = prev }()
+	miss, extra := sh.check(map[uint64]bool{7: true}, func(uint64) bool { return false }, false, true)
+	if len(miss) != 0 || extra != nil || sh.fullScans != 0 {
+		t.Fatalf("production check: miss %v extra %v full scans %d; want none, none, 0", miss, extra, sh.fullScans)
+	}
+	if _, extra = sh.check(map[uint64]bool{}, func(uint64) bool { return false }, true, true); sh.fullScans != 1 || len(extra) != 1 || extra[0] != 7 {
+		t.Fatalf("test check: extra %v full scans %d; want [7], 1", extra, sh.fullScans)
 	}
 }

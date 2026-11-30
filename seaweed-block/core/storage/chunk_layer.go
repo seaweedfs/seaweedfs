@@ -1175,7 +1175,11 @@ func (l *chunkLayerImpl) captureLocked(ctx context.Context, detach bool) (res ch
 		}
 	}
 	if sh := l.shadow; sh != nil {
-		miss, extra := sh.check(candidates, l.shadowExemptLocked, l.testShadowCheck != nil)
+		// Extras are judged only for a cut that can proceed: a store behind
+		// HEAD (H below its RemoteLSN) is refused before any upload, and its
+		// writes are not dirt above HEAD to the engine.
+		proceeds := h >= l.head.RemoteLSN
+		miss, extra := sh.check(candidates, l.shadowExemptLocked, l.testShadowCheck != nil && proceeds, proceeds)
 		if hook := l.testShadowCheck; hook != nil {
 			hook(miss, extra)
 		}
