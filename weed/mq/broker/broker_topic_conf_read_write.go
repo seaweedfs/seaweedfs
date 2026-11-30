@@ -166,7 +166,10 @@ func (b *MessageQueueBroker) genLocalPartitionFromFiler(t topic.Topic, partition
 			// Initialize offset from existing data to ensure continuity on restart
 			b.initializePartitionOffsetFromExistingData(localPartition, t, partition)
 
-			b.localTopicManager.AddLocalPartition(t, localPartition)
+			if !b.localTopicManager.AddLocalPartition(t, localPartition) {
+				localPartition.Shutdown()
+				return nil, false, fmt.Errorf("broker is stopping")
+			}
 			isGenerated = true
 			glog.V(4).Infof("Successfully added local partition %s %s to localTopicManager", t, partition)
 			break

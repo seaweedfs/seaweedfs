@@ -34,8 +34,9 @@ func (b *MessageQueueBroker) AssignTopicPartitions(c context.Context, request *m
 				// Initialize offset from existing data to ensure continuity on restart
 				b.initializePartitionOffsetFromExistingData(localPartition, t, partition)
 
-				b.localTopicManager.AddLocalPartition(t, localPartition)
-			} else {
+				if !b.localTopicManager.AddLocalPartition(t, localPartition) {
+					localPartition.Shutdown()
+				}
 			}
 		}
 		b.accessLock.Unlock()

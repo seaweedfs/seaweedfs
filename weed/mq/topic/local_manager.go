@@ -2,6 +2,7 @@ package topic
 
 import (
 	"context"
+	"sync"
 	"time"
 
 	cmap "github.com/orcaman/concurrent-map/v2"
@@ -16,6 +17,11 @@ type LocalTopicManager struct {
 	topics       cmap.ConcurrentMap[string, *LocalTopic]
 	cleanupDone  chan struct{} // Signal cleanup goroutine to stop
 	cleanupTimer *time.Ticker
+
+	// stopMu orders partition adds and cleanup passes against Shutdown
+	stopMu   sync.RWMutex
+	stopped  bool
+	retiring sync.WaitGroup // partitions shut down whose last flush is pending
 }
 
 // NewLocalTopicManager creates a new LocalTopicManager
@@ -51,6 +57,11 @@ func (manager *LocalTopicManager) StartIdlePartitionCleanup(ctx context.Context,
 
 // cleanupIdlePartitions removes idle partitions from memory
 func (manager *LocalTopicManager) cleanupIdlePartitions(idleTimeout time.Duration) {
+	manager.stopMu.RLock()
+	defer manager.stopMu.RUnlock()
+	if manager.stopped {
+		return
+	}
 	cleanedCount := 0
 	var emptyTopics []string
 
@@ -70,8 +81,7 @@ func (manager *LocalTopicManager) cleanupIdlePartitions(idleTimeout time.Duratio
 					partition.Publishers.Size(),
 					partition.Subscribers.Size())
 
-				// Shutdown the partition (closes LogBuffer, etc.)
-				partition.Shutdown()
+				manager.retire(partition)
 
 				// Remove from slice
 				localTopic.Partitions = append(localTopic.Partitions[:i], localTopic.Partitions[i+1:]...)
@@ -117,8 +127,23 @@ func (manager *LocalTopicManager) WaitForCleanupShutdown() {
 	glog.V(1).Info("Idle partition cleanup shutdown complete")
 }
 
+// retire shuts a partition down and makes Shutdown wait for its last flush.
+func (manager *LocalTopicManager) retire(p *LocalPartition) {
+	p.Shutdown()
+	manager.retiring.Add(1)
+	go func() {
+		defer manager.retiring.Done()
+		p.LogBuffer.WaitForShutdown()
+	}()
+}
+
 // Shutdown closes every partition and waits until each has flushed what it holds.
+// Partitions cannot be added once it starts.
 func (manager *LocalTopicManager) Shutdown() {
+	manager.stopMu.Lock()
+	manager.stopped = true
+	manager.stopMu.Unlock()
+
 	var partitions []*LocalPartition
 	manager.topics.IterCb(func(_ string, localTopic *LocalTopic) {
 		localTopic.partitionLock.RLock()
@@ -126,15 +151,18 @@ func (manager *LocalTopicManager) Shutdown() {
 		localTopic.partitionLock.RUnlock()
 	})
 	for _, p := range partitions {
-		p.Shutdown()
+		manager.retire(p)
 	}
-	for _, p := range partitions {
-		p.LogBuffer.WaitForShutdown()
-	}
+	manager.retiring.Wait()
 }
 
-// AddLocalPartition adds a topic to the local topic manager
-func (manager *LocalTopicManager) AddLocalPartition(topic Topic, localPartition *LocalPartition) {
+// AddLocalPartition adds a partition, or reports false once Shutdown has started.
+func (manager *LocalTopicManager) AddLocalPartition(topic Topic, localPartition *LocalPartition) bool {
+	manager.stopMu.RLock()
+	defer manager.stopMu.RUnlock()
+	if manager.stopped {
+		return false
+	}
 	localTopic, ok := manager.topics.Get(topic.String())
 	if !ok {
 		localTopic = NewLocalTopic(topic)
@@ -143,6 +171,7 @@ func (manager *LocalTopicManager) AddLocalPartition(topic Topic, localPartition 
 		localTopic, _ = manager.topics.Get(topic.String())
 	}
 	localTopic.addPartition(localPartition)
+	return true
 }
 
 // GetLocalPartition gets a topic from the local topic manager
