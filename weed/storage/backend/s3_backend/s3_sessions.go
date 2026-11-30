@@ -43,6 +43,16 @@ type httpOptions struct {
 	idleConnTimeout time.Duration
 }
 
+// With disable_http2 every request needs a connection of its own, so the
+// client also gets a larger idle pool than Go's default of 2 per host, a
+// shorter bound on the wait for response headers, and more retries with
+// back-off for 5xx, 503 SlowDown and throttling.
+const (
+	http1MaxIdleConns          = 100
+	http1ResponseHeaderTimeout = 30 * time.Second
+	http1MaxRetries            = 5
+)
+
 func (o httpOptions) newTransport() *http.Transport {
 	t := http.DefaultTransport.(*http.Transport).Clone()
 	t.DialContext = (&net.Dialer{Timeout: s3ConnectTimeout, KeepAlive: 30 * time.Second}).DialContext
@@ -50,6 +60,9 @@ func (o httpOptions) newTransport() *http.Transport {
 	if o.disableHTTP2 {
 		t.ForceAttemptHTTP2 = false
 		t.TLSNextProto = map[string]func(string, *tls.Conn) http.RoundTripper{}
+		t.MaxIdleConns = http1MaxIdleConns
+		t.MaxIdleConnsPerHost = http1MaxIdleConns
+		t.ResponseHeaderTimeout = http1ResponseHeaderTimeout
 	}
 	if o.maxConnsPerHost > 0 {
 		t.MaxConnsPerHost = o.maxConnsPerHost
@@ -79,6 +92,9 @@ func createSession(awsAccessKeyId, awsSecretAccessKey, region, endpoint string, 
 		S3ForcePathStyle:              aws.Bool(forcePathStyle),
 		S3DisableContentMD5Validation: aws.Bool(true),
 		HTTPClient:                    &http.Client{Transport: httpOpts.newTransport()},
+	}
+	if httpOpts.disableHTTP2 {
+		config.MaxRetries = aws.Int(http1MaxRetries)
 	}
 	if awsAccessKeyId != "" && awsSecretAccessKey != "" {
 		config.Credentials = credentials.NewStaticCredentials(awsAccessKeyId, awsSecretAccessKey, "")

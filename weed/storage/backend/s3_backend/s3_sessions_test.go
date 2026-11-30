@@ -218,3 +218,38 @@ func TestS3BackendIdleTimeoutOverflowFallsBackToDefault(t *testing.T) {
 		}
 	}
 }
+
+// With disable_http2 each request needs its own connection, so the client also
+// gets an idle pool of 100, a 30 s bound on response headers and 5 retries.
+func TestS3BackendHTTP1ClientDefaults(t *testing.T) {
+	s, err := newS3BackendStorage(testProperties{"endpoint": "http://127.0.0.1:11", "disable_http2": "true"}, "", "http1-defaults")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr := backendTransport(t, s)
+	if tr == nil {
+		t.Fatal("disable_http2 set, yet the client has no transport of its own")
+	}
+	if tr.MaxIdleConns != http1MaxIdleConns || tr.MaxIdleConnsPerHost != http1MaxIdleConns {
+		t.Errorf("idle pool %d/%d per host, want %d/%d", tr.MaxIdleConns, tr.MaxIdleConnsPerHost, http1MaxIdleConns, http1MaxIdleConns)
+	}
+	if tr.ResponseHeaderTimeout != http1ResponseHeaderTimeout {
+		t.Errorf("response header timeout %v, want %v", tr.ResponseHeaderTimeout, http1ResponseHeaderTimeout)
+	}
+	if got := s.conn.(*s3.S3).Client.Config.MaxRetries; got == nil || *got != http1MaxRetries {
+		t.Errorf("MaxRetries %v, want %d", got, http1MaxRetries)
+	}
+
+	// without disable_http2 the client keeps the SDK's retries, the default
+	// idle pool and the s3ReadTimeout header bound
+	plain, err := newS3BackendStorage(testProperties{"endpoint": "http://127.0.0.1:12", "max_connections": "8"}, "", "http1-plain")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := plain.conn.(*s3.S3).Client.Config.MaxRetries; got != nil && *got == http1MaxRetries {
+		t.Error("MaxRetries raised without disable_http2")
+	}
+	if tr := backendTransport(t, plain); tr == nil || tr.ResponseHeaderTimeout != s3ReadTimeout || tr.MaxIdleConnsPerHost == http1MaxIdleConns {
+		t.Error("the HTTP/1.1 defaults applied to a client without disable_http2")
+	}
+}
