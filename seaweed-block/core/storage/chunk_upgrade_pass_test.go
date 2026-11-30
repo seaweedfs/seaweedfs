@@ -3,6 +3,8 @@ package storage
 import (
 	"context"
 	"errors"
+	"fmt"
+	"math/rand"
 	"os"
 	"path/filepath"
 	"strings"
@@ -427,5 +429,181 @@ func TestUpgradePassKeepsItsCountAcrossRuns(t *testing.T) {
 				t.Fatalf("persisted %+v, want cursor 100 and 90 compared", c)
 			}
 		})
+	}
+}
+
+// pagedVolume is a record of pages of passPage chunks: a write-through below
+// end writes every page that holds a chunk below end, whole, as memory says;
+// a damaged page is lost on disk until it is rewritten.
+const passPage = 10
+
+type pagedVolume struct {
+	known, durable, damaged map[uint64]bool
+	failPages               bool
+}
+
+func (v *pagedVolume) WriteThrough(end uint64) error {
+	if v.failPages {
+		return errors.New("page write fails")
+	}
+	for pg := uint64(0); pg*passPage < end; pg++ {
+		for c := pg * passPage; c < (pg+1)*passPage; c++ {
+			v.durable[c], v.damaged[c] = v.known[c], false
+		}
+	}
+	return nil
+}
+
+func (v *pagedVolume) compare(_ context.Context, c uint64) (bool, error) {
+	if v.known[c] {
+		return false, nil
+	}
+	v.known[c] = true
+	return true, nil
+}
+
+// The cursor rule under random interleavings of partial walks, page damage
+// and rewinds, failed page and cursor writes, and crashes with reopen: every
+// chunk behind the persisted cursor is compared and written, or its page is
+// still damaged on disk.
+func TestUpgradePassCursorRuleUnderInterleavings(t *testing.T) {
+	const chunks = 60
+	for seed := int64(1); seed <= 80; seed++ {
+		rng := rand.New(rand.NewSource(seed))
+		dir := t.TempDir()
+		blocked := filepath.Join(t.TempDir(), "not-a-dir")
+		if err := os.WriteFile(blocked, nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		v := &pagedVolume{known: map[uint64]bool{}, durable: map[uint64]bool{}, damaged: map[uint64]bool{}}
+		every := uint64(1 + rng.Intn(8))
+		open := func() *upgradePass {
+			p, err := newUpgradePass(dir, 7, chunks, v, v.compare)
+			if err != nil {
+				t.Fatal(err)
+			}
+			p.persistEvery = every
+			return p
+		}
+		p := open()
+		var trace []string
+		for op := 0; op < 40; op++ {
+			switch k := rng.Intn(6); k {
+			case 0, 1: // a partial walk; its page or cursor writes may fail
+				n, walked := rng.Intn(15)+1, 0
+				ctx, cancel := context.WithCancel(context.Background())
+				p.compare = func(c context.Context, ch uint64) (bool, error) {
+					if walked == n {
+						cancel()
+						return false, c.Err()
+					}
+					walked++
+					return v.compare(c, ch)
+				}
+				failPages := rng.Intn(4) == 0
+				v.failPages = failPages
+				failCursor := rng.Intn(4) == 0
+				if failCursor {
+					p.dir = blocked
+				}
+				_ = p.Run(ctx)
+				cancel()
+				p.dir, v.failPages = dir, false
+				trace = append(trace, fmt.Sprintf("walk%d pf=%v cf=%v", n, failPages, failCursor))
+			case 2, 3: // a page is damaged; the rebuild rewinds, then writes the page only on success
+				pg := uint64(rng.Intn(chunks / passPage))
+				for c := pg * passPage; c < (pg+1)*passPage; c++ {
+					v.known[c], v.durable[c], v.damaged[c] = false, false, true
+				}
+				fail := rng.Intn(3) == 0
+				if fail {
+					p.dir = blocked
+				}
+				err := p.Rewind(pg * passPage)
+				p.dir = dir
+				if err == nil {
+					for c := pg * passPage; c < (pg+1)*passPage; c++ {
+						v.durable[c], v.damaged[c] = false, false // the rebuilt page: all unknown
+					}
+				}
+				trace = append(trace, fmt.Sprintf("damage%d rewind-ok=%v", pg, err == nil))
+			case 4: // crash and reopen; a damaged page found again is rebuilt
+				for c := range v.known {
+					v.known[c] = v.durable[c]
+				}
+				p = open()
+				for pg := uint64(0); pg < chunks/passPage; pg++ {
+					if v.damaged[pg*passPage] {
+						if err := p.Rewind(pg * passPage); err == nil {
+							for c := pg * passPage; c < (pg+1)*passPage; c++ {
+								v.damaged[c] = false
+							}
+						}
+					}
+				}
+				trace = append(trace, "crash")
+			case 5:
+				p.compare = v.compare
+				_ = p.Run(context.Background())
+				trace = append(trace, "run")
+			}
+			c, err := readUpgradePassCursor(dir, 7)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for ch := uint64(0); ch < c.Next; ch++ {
+				if !v.durable[ch] && !v.damaged[ch] {
+					t.Fatalf("seed %d: chunk %d behind the persisted cursor %d is neither written nor damaged; trace %v", seed, ch, c.Next, trace)
+				}
+			}
+		}
+	}
+}
+
+// The witness of the review: a failed rewind to 20, a walk through 20..29
+// without a write-through, then a rewind to 60: the cursor written is not past
+// the written-through position.
+func TestUpgradePassRewindWritesNoCursorPastTheWrittenPages(t *testing.T) {
+	dir := t.TempDir()
+	v := newPassVolume()
+	p, err := newUpgradePass(dir, 7, 100, v, v.compare)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Run(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	blocked := filepath.Join(t.TempDir(), "not-a-dir")
+	if err := os.WriteFile(blocked, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for c := uint64(20); c < 40; c++ {
+		delete(v.known, c)
+		delete(v.durable, c)
+	}
+	p.dir = blocked
+	if err := p.Rewind(20); err == nil {
+		t.Fatal("the control needs a failed cursor write")
+	}
+	p.dir = dir
+	p.persistEvery = 1000 // no write-through during the walk
+	ctx, cancel := context.WithCancel(context.Background())
+	p.compare = func(c context.Context, ch uint64) (bool, error) {
+		if ch == 30 {
+			cancel()
+			return false, c.Err()
+		}
+		return v.compare(c, ch)
+	}
+	_ = p.Run(ctx)
+	if err := p.Rewind(60); err != nil {
+		t.Fatal(err)
+	}
+	c, err := readUpgradePassCursor(dir, 7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Next > 20 {
+		t.Fatalf("cursor %d published past chunks compared but not written (20..29)", c.Next)
 	}
 }
