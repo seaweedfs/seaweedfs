@@ -3,6 +3,9 @@ package storage
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -177,6 +180,11 @@ func TestUpgradePassRefusesWithProgress(t *testing.T) {
 	if refused.Total != 100 || refused.Cursor != 30 || refused.Compared != 30 {
 		t.Fatalf("progress %+v, want 30 of 100 at cursor 30", refused)
 	}
+	for _, want := range []string{"in_progress", "upgrade_compare", "compared 30 of 100", "kept: true"} {
+		if !strings.Contains(refused.Error(), want) {
+			t.Fatalf("refusal %q lacks %q", refused.Error(), want)
+		}
+	}
 }
 
 // A page rebuilt after damage moves the cursor back to its first chunk,
@@ -220,19 +228,150 @@ func TestUpgradePassRewindAfterARebuiltPage(t *testing.T) {
 	}
 }
 
-// A waiting request lifts the pause: the pass runs at full rate.
-func TestUpgradePassHurry(t *testing.T) {
+// The pause is the rate limit: without a waiting request the pass waits
+// after a chunk; a waiting request lifts it; a released one restores it.
+func TestUpgradePassPauseAndHurry(t *testing.T) {
+	run := func(hurry, release bool) (error, int) {
+		v := newPassVolume()
+		p, err := newUpgradePass(t.TempDir(), 7, 50, v, v.compare)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p.interval = time.Hour
+		if hurry {
+			done := p.Hurry()
+			if release {
+				done()
+			} else {
+				defer done()
+			}
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		err = p.Run(ctx)
+		return err, len(v.compares)
+	}
+	if err, n := run(false, false); !errors.Is(err, context.DeadlineExceeded) || n != 1 {
+		t.Fatalf("an unhurried pass did not pause after one chunk: %v, %d compared", err, n)
+	}
+	if err, n := run(true, false); err != nil || n != 50 {
+		t.Fatalf("a hurried pass did not run at full rate: %v, %d compared", err, n)
+	}
+	if err, n := run(true, true); !errors.Is(err, context.DeadlineExceeded) || n != 1 {
+		t.Fatalf("a released hurry still lifts the pause: %v, %d compared", err, n)
+	}
+}
+
+// A Rewind whose cursor write fails still closes admission: the rebuilt
+// chunks are unknown whatever the disk says.
+func TestUpgradePassFailedRewindKeepsAdmissionClosed(t *testing.T) {
+	dir := t.TempDir()
 	v := newPassVolume()
-	p, err := newUpgradePass(t.TempDir(), 7, 50, v, v.compare)
+	p, err := newUpgradePass(dir, 7, 100, v, v.compare)
 	if err != nil {
 		t.Fatal(err)
 	}
-	p.interval = time.Hour
-	release := p.Hurry()
-	defer release()
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	if err := p.Run(ctx); err != nil {
-		t.Fatalf("a hurried pass did not finish: %v", err)
+	if err := p.Run(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	blocked := filepath.Join(t.TempDir(), "not-a-dir")
+	if err := os.WriteFile(blocked, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	p.dir = blocked // the cursor write fails
+	if err := p.Rewind(40); err == nil {
+		t.Fatal("the control needs a failed cursor write")
+	}
+	if err := p.Admit(); err == nil {
+		t.Fatal("a pass whose rewind failed admits a cut")
+	}
+}
+
+// One walker at a time; a rewind during a compare is not overrun by it.
+func TestUpgradePassOneRunAndRewindDuringACompare(t *testing.T) {
+	v := newPassVolume()
+	p, err := newUpgradePass(t.TempDir(), 7, 100, v, v.compare)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parked, resume := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	p.compare = func(c context.Context, chunk uint64) (bool, error) {
+		if chunk == 80 {
+			first := false
+			once.Do(func() { first = true })
+			if first {
+				close(parked)
+				<-resume
+			}
+		}
+		return v.compare(c, chunk)
+	}
+	done := make(chan error, 1)
+	go func() { done <- p.Run(context.Background()) }()
+	<-parked
+	if err := p.Run(context.Background()); err == nil {
+		t.Fatal("a second walker ran beside the first")
+	}
+	v.mu.Lock()
+	for c := uint64(20); c < 40; c++ {
+		delete(v.known, c)
+		delete(v.durable, c)
+	}
+	v.mu.Unlock()
+	if err := p.Rewind(20); err != nil {
+		t.Fatal(err)
+	}
+	close(resume)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	for c := uint64(20); c < 40; c++ {
+		if !v.durable[c] {
+			t.Fatalf("rebuilt chunk %d skipped: the walker overran the rewind", c)
+		}
+	}
+}
+
+// Work counted but not yet persisted survives a cancel or a failed write on
+// the same instance; chunks already known add nothing.
+func TestUpgradePassKeepsItsCountAcrossRuns(t *testing.T) {
+	for _, stop := range []string{"cancel", "write"} {
+		t.Run(stop, func(t *testing.T) {
+			dir := t.TempDir()
+			v := newPassVolume()
+			for c := uint64(90); c < 100; c++ {
+				v.known[c] = true // already known: no work
+			}
+			p, err := newUpgradePass(dir, 7, 100, v, v.compare)
+			if err != nil {
+				t.Fatal(err)
+			}
+			p.persistEvery = 64
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			if stop == "cancel" {
+				p.compare = func(c context.Context, chunk uint64) (bool, error) {
+					if chunk == 20 {
+						cancel()
+						return false, c.Err()
+					}
+					return v.compare(c, chunk)
+				}
+			} else {
+				v.failWrite = func(uint64) error { return errors.New("page write fails") }
+			}
+			if err := p.Run(ctx); err == nil {
+				t.Fatal("the first run did not stop")
+			}
+			p.compare, v.failWrite = v.compare, nil
+			if err := p.Run(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			c, _ := readUpgradePassCursor(dir, 7)
+			if c.Next != 100 || c.Compared != 90 {
+				t.Fatalf("persisted %+v, want cursor 100 and 90 compared", c)
+			}
+		})
 	}
 }
