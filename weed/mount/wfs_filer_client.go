@@ -155,9 +155,10 @@ func (wfs *WFS) callFiler(ctx context.Context, streamingMode bool, callWait time
 
 // newFilerClient authorizes each call through the client with the mount's
 // filer token source, resolved per attempt so a retry carries a replaced
-// token. The cached channel itself carries no identity.
+// token. The cached channel itself carries no identity. Creates and updates
+// carry the assignment proofs of the new chunks they store.
 func (wfs *WFS) newFilerClient(conn *grpc.ClientConn) filer_pb.SeaweedFilerClient {
-	return filer_pb.NewSeaweedFilerClient(security.WithFilerClientAuth(conn, wfs.option.FilerTokenSource))
+	return filer_pb.NewSeaweedFilerClient(wfs.chunkProofs.conn(security.WithFilerClientAuth(conn, wfs.option.FilerTokenSource)))
 }
 
 func (wfs *WFS) AdjustedUrl(location *filer_pb.Location) string {

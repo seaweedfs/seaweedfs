@@ -56,6 +56,12 @@ func (wfs *WFS) saveDataAsChunk(fullPath util.FullPath) filer.SaveDataAsChunkFun
 			}
 		}
 
+		// A filer serving a scoped token stores the chunk only with the
+		// assignment proof it returns, so make room to keep it first.
+		if err = wfs.chunkProofs.reserve(1); err != nil {
+			glog.V(0).Infof("upload data %v: %v", filename, err)
+			return nil, fmt.Errorf("upload data: %w", err)
+		}
 		fileId, uploadResult, err, data := uploader.UploadWithRetry(
 			wfs,
 			&filer_pb.AssignVolumeRequest{
@@ -71,13 +77,16 @@ func (wfs *WFS) saveDataAsChunk(fullPath util.FullPath) filer.SaveDataAsChunkFun
 		)
 
 		if err != nil {
+			wfs.chunkProofs.unreserve(1)
 			glog.V(0).Infof("upload data %v: %v", filename, err)
 			return nil, fmt.Errorf("upload data: %w", err)
 		}
 		if uploadResult.Error != "" {
+			wfs.chunkProofs.unreserve(1)
 			glog.V(0).Infof("upload failure %v: %v", filename, err)
 			return nil, fmt.Errorf("upload result: %v", uploadResult.Error)
 		}
+		wfs.chunkProofs.keep(fileId, uploadResult.AssignAuth, 1)
 
 		// shouldCacheUploadedChunk explains when and why every uploaded
 		// chunk is cached (peer sharing, and read-auth read-after-write).

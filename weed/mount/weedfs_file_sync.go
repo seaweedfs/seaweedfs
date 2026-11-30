@@ -523,6 +523,13 @@ func (wfs *WFS) createContentEntry(ctx context.Context, fh *FileHandle, request 
 	// unless the filer refused its only send, the filer may hold its manifests.
 	foldSends, foldRefused, mayStore := 0, false, false
 	defer func() {
+		// The chunks the fold packed into manifests are stored now, inside
+		// them, so the request never named them: drop their proofs too.
+		if err == nil && fold != nil {
+			wfs.chunkProofs.release(fold.members)
+		}
+	}()
+	defer func() {
 		if err == nil || !mayStore {
 			return
 		}
