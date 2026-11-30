@@ -649,6 +649,20 @@ func (s *WALStore) recoverV3(ctx context.Context) (uint64, error) {
 	// speculative cache changes from a dropped suffix.
 	if v.ownedMap != nil {
 		v.pub.descMu.Lock()
+		if v.pub.mapCurrent.formatID() == mapFormatIDCoverage {
+			for index, entry := range v.pub.mapCurrent.entries {
+				if index%256 == 0 {
+					if err := ctx.Err(); err != nil {
+						v.pub.descMu.Unlock()
+						return 0, err
+					}
+				}
+				if entry.LSN > o.R {
+					v.pub.descMu.Unlock()
+					return 0, NewWALIntegrityFailure(nil, fmt.Sprintf("coverage chunk %d position %d exceeds retained WAL frontier %d", index, entry.LSN, o.R))
+				}
+			}
+		}
 		var err error
 		v.mapEntries, err = copyRecoveryMap(ctx, v.mapEntries, v.pub.mapCurrent.entries)
 		v.pub.descMu.Unlock()

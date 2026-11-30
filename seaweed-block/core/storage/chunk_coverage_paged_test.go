@@ -2,11 +2,62 @@ package storage
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
+	"errors"
 	"io"
 	"os"
 	"testing"
 )
+
+func TestChunkCoverageMapProgressCountsValidatedEntries(t *testing.T) {
+	for _, badPadding := range []bool{false, true} {
+		d := descriptorV3{BlockSize: 4096, VolumeSize: 9 * 4096, MapFormatID: mapFormatIDCoverage, MapGeneration: 3, MapRootLocator: 4096}
+		d.UUID[0], d.MapLineage[0] = 1, 2
+		entries := []chunkLSNEntryV3{{Local: noChunkLocalBits}, {Local: noChunkLocalBits}, {Local: noChunkLocalBits.mark(0, 1)}}
+		leaf, err := encodeCoverageMapPageV3(d, 3, 0, 4, entries, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if badPadding {
+			leaf[64+2*17+16] |= 0x80 // not an addressable block of the short last chunk
+		}
+		hash := mapDigestV3(mapPageDomainV3, leaf[:4064])
+		copy(leaf[4064:], hash[:])
+		root, _, err := encodeCoverageTreeRootV3(d, 3, 4, 0, []mapPageRefV3{{Hash: hash}}, nil, 0, func([]byte) (uint64, error) {
+			t.Fatal("small map unexpectedly needs an index")
+			return 0, nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		f, err := os.CreateTemp(t.TempDir(), "progress-map")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { f.Close() })
+		if _, err := f.Write(append(leaf, root...)); err != nil {
+			t.Fatal(err)
+		}
+		var observed uint64
+		reporter := newRecoveryReporter(WithRecoveryProgress(context.Background(), func(phase RecoveryPhase, done uint64) {
+			if phase != RecoveryOpenMap {
+				t.Fatal("unexpected progress phase")
+			}
+			observed = done
+		}), RecoveryOpenMap)
+		shape, _ := mapShapeForV3(d, 4)
+		_, _, err = readCoverageMapPagesV3(f, d, 4, shape, root, 8192, reporter)
+		reporter.finish()
+		want := uint64(3)
+		if badPadding {
+			want = 2
+		}
+		if observed != want || (badPadding && !errors.Is(err, ErrMapInvalid)) || (!badPadding && err != nil) {
+			t.Fatalf("padding=%v: completed=%d want=%d err=%v", badPadding, observed, want, err)
+		}
+	}
+}
 
 // This independent, test-only reader pins the format's paging boundary. The
 // production reader deliberately remains eager; no cache or runtime API is added.

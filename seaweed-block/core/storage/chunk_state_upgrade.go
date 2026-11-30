@@ -51,6 +51,9 @@ func (s *WALStore) fenceChunkStateUpgradeLocked(epoch uint64) error {
 	if err := s.stickyIOFault(); err != nil {
 		return err
 	}
+	if p.cur.MapFormatID == mapFormatIDCoverage && p.cur.LocalWorkEpoch != epoch {
+		return &ChunkCoverageEpochMismatchError{StoredEpoch: p.cur.LocalWorkEpoch, RequestedEpoch: epoch}
+	}
 	if p.cur.LocalWorkEpoch > epoch {
 		return fmt.Errorf("%w: local-work epoch moved backwards", errDescriptorTransition)
 	}

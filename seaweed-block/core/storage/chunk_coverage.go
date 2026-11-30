@@ -139,6 +139,12 @@ func (s *WALStore) InitializeChunkCoverage(ctx context.Context, epoch uint64, se
 		s.mu.RUnlock()
 		return fmt.Errorf("%w: initialize coverage during BASE install or reset", errDescriptorTransition)
 	}
+	shapeDescriptor := current
+	shapeDescriptor.MapFormatID = mapFormatIDCoverage
+	if _, err := mapShapeForV3(shapeDescriptor, v.ownedMap.chunkBlocks); err != nil {
+		s.mu.RUnlock()
+		return err
+	}
 	if current.ChunkStateFormat != 0 {
 		if current.LocalWorkEpoch != epoch {
 			s.mu.RUnlock()

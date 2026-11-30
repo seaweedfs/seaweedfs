@@ -216,8 +216,7 @@ func openDescriptorMapV3Progress(path string, selected descriptorV3, fallback *d
 			}
 		}
 		if err != nil {
-			_ = m.Close()
-			return nil, nil, err
+			return nil, nil, errors.Join(err, m.Close())
 		}
 	}
 	return m, c, nil

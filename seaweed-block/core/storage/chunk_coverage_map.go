@@ -234,9 +234,6 @@ func readCoverageMapPagesV3(f *os.File, d descriptorV3, cb uint64, shape mapShap
 				e.Local.words[bit/64] |= uint64(value) << (bit % 64)
 			}
 		}
-		if progress != nil {
-			progress.advance(end - start)
-		}
 	}
 	for i := range entries {
 		e := &entries[i]
@@ -245,6 +242,7 @@ func readCoverageMapPagesV3(f *os.File, d descriptorV3, cb uint64, shape mapShap
 		}
 		if e.Local == nil {
 			e.Local = noChunkLocalBits
+			progress.advance(1)
 			continue
 		}
 		for bit := e.Local.blocks; bit < cb; bit++ {
@@ -261,6 +259,7 @@ func readCoverageMapPagesV3(f *os.File, d descriptorV3, cb uint64, shape mapShap
 		if e.Local.count() == e.Local.blocks {
 			e.Local = &chunkLocalBits{blocks: e.Local.blocks, all: true}
 		}
+		progress.advance(1)
 	}
 	return entries, refs, nil
 }

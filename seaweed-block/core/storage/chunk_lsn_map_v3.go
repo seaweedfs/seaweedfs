@@ -334,8 +334,7 @@ func openChunkLSNMapV3Progress(path string, d descriptorV3, cb uint64, progress 
 	var metadata coverageMapMetadata
 	es, refs, e := readChunkLSNMapV3Progress(f, d, cb, progress, &metadata)
 	if e != nil {
-		f.Close()
-		return nil, nil, e
+		return nil, nil, errors.Join(e, f.Close())
 	}
 	m := &chunkLSNMapV3{fd: f, identity: d, chunkBlocks: cb, lastGeneration: d.MapGeneration}
 	m.initLiveV3()

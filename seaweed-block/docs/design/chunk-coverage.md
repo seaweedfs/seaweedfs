@@ -1,10 +1,12 @@
 # Durable chunk coverage (draft)
 
+This draft specifies the storage-only target contract below. Its component tests do not establish daemon activation; the ledger remains STUB until that integration is qualified.
+
 The store exposes `Coverage(chunk uint64) (LocalCoverage, uint64, error)`.
 The coverage and position are one observation under the store lock. Coverage
 is `CoverageNone`, `CoverageSome`, or `CoverageAll`; it describes local blocks,
 not equality with a remote reference. An uninitialized or unrecovered store
-returns `ErrChunkCoverageUnavailable`. Failed recovery invalidates the answer.
+returns `ErrChunkCoverageUnavailable`. Failed recovery invalidates the answer. A persisted chunk position above the retained WAL frontier refuses recovery with a WAL-integrity error; later LSN reuse cannot authorize those bits.
 
 ## Upgrade boundary
 
@@ -25,7 +27,7 @@ initializer never calls seed: it rebuilds pages from the recovered bitmap. A
 marked store without a readable initialized bitmap refuses as unavailable.
 A marker at another epoch returns `ChunkCoverageEpochMismatchError` before
 calling either callback or writing storage. Attach-after-move owns Drop and
-the new epoch; this initialization API cannot reset or reseed a marked store.
+the new epoch; neither this initialization API nor the legacy fence can relabel an initialized coverage map.
 Failed or uncertain descriptor publication retains the existing
 fault latch and requires reopening.
 
@@ -51,8 +53,7 @@ level, UUID, lineage, generation, first leaf index (offset 48), child count
 (offset 56), zero padding through offset 63, and references from offset 64.
 Their final 32 bytes hash the preceding 4064 bytes with domain
 `swblock:chunk-map:index:v2\0`. Root and leaf hashes retain their existing
-domains. A zero locator AND zero hash is a virtual subtree: every entry has
-the root's default position, Unknown true, and no local bits. A physical page
+domains. A zero locator AND zero hash is a virtual subtree: the reader supplies the root-defined default byte at each entry-relative offset covered by that subtree. Bytes supplied by other leaves remain unchanged. A physical page
 at locator zero has a nonzero hash. Virtual references pin no file extent.
 
 Unchanged leaves and index branches are shared across roots. New leaves are
@@ -78,7 +79,7 @@ until a paged implementation is qualified.
 flowchart TD
   A[Selected slot map] --> B{Intact?}
   B -->|yes| C[Open selected slot]
-  B -->|no| D{Selected marked; other valid, unmarked and intact?}
+  B -->|no| D{Integrity-only failure; selected marked; same incarnation; other valid, unmarked and intact?}
   D -->|yes| E[Open legacy slot; restart recovery and upgrade]
   D -->|no| F[Refuse open]
 ```

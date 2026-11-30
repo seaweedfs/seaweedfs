@@ -268,6 +268,115 @@ func TestChunkCoverageSeedsPartialWholeAndLastShortChunk(t *testing.T) {
 
 func coverageNoPages(ChunkCoverageReader) error { return nil }
 
+func TestChunkCoverageLegacyFenceCannotRelabelAnInitializedEpoch(t *testing.T) {
+	s, _ := newMappedCheckpointStoreV3(t)
+	s.HoldExtentDrainUntilChunkLayer()
+	if _, err := s.Recover(); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.InitializeChunkCoverage(context.Background(), 7, func(uint64, uint64) (ChunkCoverageSeed, error) {
+		return ChunkCoverageSeed{Blocks: []uint64{1}}, nil
+	}, coverageNoPages); err != nil {
+		t.Fatal(err)
+	}
+	before := s.v3.pub.current()
+	for _, epoch := range []uint64{8, 6} {
+		var mismatch *ChunkCoverageEpochMismatchError
+		if err := s.FenceChunkStateUpgrade(epoch); !errors.As(err, &mismatch) || mismatch.StoredEpoch != 7 || mismatch.RequestedEpoch != epoch {
+			t.Fatalf("legacy fence relabeled coverage epoch %d: %v", epoch, err)
+		}
+		if s.v3.pub.current() != before {
+			t.Fatal("refused legacy fence changed descriptor")
+		}
+	}
+	if err := s.FenceChunkStateUpgrade(7); err != nil {
+		t.Fatalf("same epoch confirmation refused: %v", err)
+	}
+}
+
+func TestChunkCoverageBaselineCannotOutliveItsRetainedWAL(t *testing.T) {
+	for _, damaged := range []bool{false, true} {
+		t.Run(fmt.Sprint(damaged), func(t *testing.T) {
+			s, _ := newMappedCheckpointStoreV3(t)
+			s.HoldExtentDrainUntilChunkLayer()
+			if _, err := s.Recover(); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.InitializeChunkCoverage(context.Background(), 7, func(uint64, uint64) (ChunkCoverageSeed, error) {
+				return ChunkCoverageSeed{}, nil
+			}, coverageNoPages); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := s.Write(0, blk(0x61)); err != nil {
+				t.Fatal(err)
+			}
+			off, _, _, _, ok := s.dm.get(0)
+			if !ok {
+				t.Fatal("write missing from WAL")
+			}
+			prepared, err := s.prepareOwnedMapCheckpointV3(0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := s.v3.pub.publishMapV3(&s.mu, nil, prepared, nil); err != nil {
+				t.Fatal(err)
+			}
+			if s.v3.pub.current().W != 0 || s.v3.pub.mapCurrent.entries[0].LSN != 1 {
+				t.Fatal("control did not persist a bitmap ahead of W")
+			}
+			if damaged {
+				if _, err := s.fd.WriteAt([]byte{0x62}, int64(s.sb.WALOffset+off+walEntryPrefixSizeV3)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			_, err = s.Recover()
+			if damaged {
+				if !isWALCorrupt(err) {
+					t.Fatalf("coverage baseline survived discarded WAL: %v", err)
+				}
+				if _, _, err := s.Coverage(0); !errors.Is(err, ErrChunkCoverageUnavailable) {
+					t.Fatalf("failed recovery exposed bitmap: %v", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, pos, err := s.Coverage(0)
+			if err != nil || got != CoverageSome || pos != 1 {
+				t.Fatalf("intact retained WAL lost coverage: %v/%d %v", got, pos, err)
+			}
+			data, readErr := s.Read(0)
+			if readErr != nil || string(data) != string(blk(0x61)) {
+				t.Fatalf("intact retained bytes differ: %v", readErr)
+			}
+		})
+	}
+}
+
+func TestChunkCoverageAdmissionPrecedesSeed(t *testing.T) {
+	s, _ := newMappedCheckpointStoreV3(t)
+	s.HoldExtentDrainUntilChunkLayer()
+	if _, err := s.Recover(); err != nil {
+		t.Fatal(err)
+	}
+	// Inject the oversized shape at the admission boundary, avoiding an actual
+	// multi-gigabyte legacy fixture just to prove callbacks have not begun.
+	before := s.v3.pub.cur
+	cb := s.v3.ownedMap.chunkBlocks
+	s.v3.pub.cur.VolumeSize = 34_000_000 * 64 * 4096
+	s.v3.ownedMap.chunkBlocks = 64
+	defer func() { s.v3.pub.cur = before; s.v3.ownedMap.chunkBlocks = cb }()
+	calls := 0
+	err := s.InitializeChunkCoverage(context.Background(), 7, func(uint64, uint64) (ChunkCoverageSeed, error) {
+		calls++
+		return ChunkCoverageSeed{}, nil
+	}, coverageNoPages)
+	if !errors.Is(err, ErrMapInvalid) || calls != 0 {
+		t.Fatalf("oversized initialization began seed: calls=%d err=%v", calls, err)
+	}
+}
+
 func TestChunkCoveragePreparedViewPrecedesTheFence(t *testing.T) {
 	s, _ := newMappedCheckpointStoreV3(t)
 	s.HoldExtentDrainUntilChunkLayer()
