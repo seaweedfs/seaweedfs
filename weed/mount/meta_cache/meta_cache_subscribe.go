@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"sync/atomic"
+	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
@@ -47,6 +49,45 @@ func mergeProcessors(mainProcessor func(resp *filer_pb.SubscribeMetadataResponse
 	}
 }
 
+// applySubscribedEvent applies one event of the filer's metadata log to the
+// cache. It fails only to end the subscription, when the cache is closed.
+func applySubscribedEvent(mc *MetaCache, resp *filer_pb.SubscribeMetadataResponse) error {
+	err := mc.ApplyMetadataResponse(context.Background(), resp, SubscriberMetadataResponseApplyOptions)
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, ErrClosed) {
+		// The cache is gone: no event can be applied to it and no retry
+		// helps. Report it as the end of the subscription rather than as a
+		// failed event, which under the mount's FatalOnError would abort a
+		// process that is only unmounting.
+		return fmt.Errorf("%w: %w", pb.ErrStopFollowing, err)
+	}
+	// The local store did not take the event: its disk is full or failing.
+	// Failing the event aborts the mount under FatalOnError, and every file
+	// open on it, for good. An event replayed from the persisted log is
+	// returned to the follow loop instead, which resubscribes from it and
+	// fails on it again, so no later event reaches the cache. Drop the
+	// listings the event changes instead: the next lookup reads the filer,
+	// and the next listing rebuilds them once the cache can hold them.
+	if n := failedApplies.Add(1); n == 1 || time.Since(time.Unix(0, lastFailedApplyLog.Load())) >= failedApplyLogInterval {
+		lastFailedApplyLog.Store(time.Now().UnixNano())
+		glog.Warningf("metadata cache did not take an event (%d so far), reading the directories it changes from the filer: %s: %v",
+			n, filer_pb.MetadataEventTargetFullPath(resp), err)
+	}
+	mc.dropListingsOf(resp, SubscriberMetadataResponseApplyOptions)
+	return nil
+}
+
+// failedApplies counts the events the cache did not take; a warning goes out
+// for the first and then at most once per failedApplyLogInterval, since a
+// full disk fails every event.
+var (
+	failedApplies          atomic.Int64
+	lastFailedApplyLog     atomic.Int64
+	failedApplyLogInterval = time.Minute
+)
+
 // SubscribeMetaEvents keeps the meta cache current by following the filer's
 // metadata log until ctx is cancelled, the cache is closed, the stream ends
 // cleanly, or the process exits. Cancelling ctx is how a mount quiesces the
@@ -70,15 +111,7 @@ func SubscribeMetaEvents(ctx context.Context, mc *MetaCache, selfSignature int32
 				}
 			}
 		}
-		err := mc.ApplyMetadataResponse(context.Background(), resp, SubscriberMetadataResponseApplyOptions)
-		if errors.Is(err, ErrClosed) {
-			// The cache is gone: no event can be applied to it and no retry
-			// helps. Report it as the end of the subscription rather than as a
-			// failed event, which under the mount's FatalOnError would abort a
-			// process that is only unmounting.
-			return fmt.Errorf("%w: %w", pb.ErrStopFollowing, err)
-		}
-		return err
+		return applySubscribedEvent(mc, resp)
 	}
 
 	prefix := dir
