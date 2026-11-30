@@ -2055,8 +2055,12 @@ func (t *Topology) PersistMaxVolumeId(vid needle.VolumeId) error {
 	}
 	t.maxVolumeIdFileLock.Lock()
 	defer t.maxVolumeIdFileLock.Unlock()
+	startedAt = t.GetStartedAt()
 	if mirrored() {
 		return nil
+	}
+	if persisted := needle.VolumeId(t.lastPersistedMaxVolumeId.Load()); persisted > vid {
+		vid = persisted
 	}
 	if t.maxVolumeIdFile == "" {
 		t.lastPersistedMaxVolumeId.Store(uint32(vid))
