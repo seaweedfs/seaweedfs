@@ -3,6 +3,7 @@ package util
 import (
 	"errors"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 
@@ -89,7 +90,7 @@ var ErrMinFreeSpaceBadValue = errors.New("minFreeSpace is invalid")
 func ParseMinFreeSpace(s string) (*MinFreeSpace, error) {
 	s = strings.TrimSpace(s)
 	if percent, e := strconv.ParseFloat(s, 32); e == nil {
-		if percent < 0 || percent > 100 {
+		if math.IsNaN(percent) || percent < 0 || percent > 100 {
 			return nil, ErrMinFreeSpaceBadValue
 		}
 		return &MinFreeSpace{Type: AsPercent, Percent: float32(percent), Raw: s}, nil
