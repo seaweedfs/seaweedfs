@@ -551,7 +551,12 @@ func TestScopedMountKeepsChunkListsFlat(t *testing.T) {
 // same chunks and no chunk_auth, whether or not the mount has a token.
 func TestUnscopedMountRequestsCarryNoProofs(t *testing.T) {
 	var lists [][]string
-	for _, token := range []security.EncodedJwt{"", security.GenJwtForFilerScope(proofTestKey, time.Hour, "mount-1", nil, nil)} {
+	// A filer token with no path grants is unscoped: it has full access.
+	unscoped := security.GenJwtForFilerAdmin(proofTestKey, 3600)
+	if unscoped == "" {
+		t.Fatal("no unscoped filer token was signed")
+	}
+	for _, token := range []security.EncodedJwt{"", unscoped} {
 		cluster := newProofCluster()
 		_, addr := newProofFiler(t, cluster, newVolumeStub(t))
 		wfs := newProofMount(t, token, addr)
