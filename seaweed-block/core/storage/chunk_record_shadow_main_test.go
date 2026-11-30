@@ -21,7 +21,7 @@ func TestMain(m *testing.M) {
 	code := m.Run()
 	mu.Lock()
 	defer mu.Unlock()
-	if len(found) > 0 && !shadowFindingsExpected {
+	if len(found) > 0 {
 		fmt.Fprintf(os.Stderr, "FAIL: %d chunk record shadow findings; first: %s\n", len(found), found[0])
 		if code == 0 {
 			code = 1
@@ -29,10 +29,6 @@ func TestMain(m *testing.M) {
 	}
 	os.Exit(code)
 }
-
-// shadowFindingsExpected is set by no test today; it exists so a focused
-// run can inspect findings without failing (go test -run X with it set).
-var shadowFindingsExpected = os.Getenv("SHADOW_FINDINGS_OK") != ""
 
 // forgetMarksAsARestart drops the clean marks, which are memory only, as a
 // restart does, and rebuilds the chunk record from the engine's state as a

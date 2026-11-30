@@ -5,7 +5,9 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/seaweedfs/seaweed-block/core/chunkkernel"
 )
@@ -99,17 +101,43 @@ func TestShadowFillRacedByAWriteEndsUnknown(t *testing.T) {
 	f.getHoldOne, f.getHoldIn = release, held
 	f.mu.Unlock()
 	read := make(chan error, 1)
+	var once sync.Once
+	letGo := func() { once.Do(func() { close(release) }) }
+	// Registered before the reader starts: a failed check below still
+	// releases the held fetch and joins the reader before the store closes.
+	t.Cleanup(func() {
+		letGo()
+		select {
+		case <-read:
+		case <-time.After(ctLocalBound):
+			t.Error("the reader did not return")
+		}
+	})
 	go func() { _, err := s.Read(idx * ctChunkBlocks); read <- err }()
-	<-held
+	select {
+	case <-held:
+	case err := <-read:
+		read <- err // keep it for the cleanup's join
+		t.Fatalf("setup: the read returned before its fetch was held: %v", err)
+	case <-time.After(ctLocalBound):
+		t.Fatal("setup: the fetch was never held")
+	}
 	if _, err := s.Write(idx*ctChunkBlocks+2, makeBlock(ctBlockSize, 0xE1)); err != nil {
 		t.Fatal(err)
 	}
 	if k := shadowKind(l, idx); k != chunkkernel.Partial {
 		t.Fatalf("a write during the fetch: %s, want P", k)
 	}
-	close(release)
-	if err := <-read; err != nil {
-		t.Fatal(err)
+	letGo()
+	var readErr error
+	select {
+	case readErr = <-read:
+		read <- readErr // keep it for the cleanup's join
+	case <-time.After(ctLocalBound):
+		t.Fatal("the released read did not return")
+	}
+	if readErr != nil {
+		t.Fatal(readErr)
 	}
 	if k := shadowKind(l, idx); k != chunkkernel.Unknown {
 		t.Fatalf("the raced fill: %s, want U", k)
@@ -151,7 +179,7 @@ func TestShadowCutOfAPartialChunkKeepsItPartial(t *testing.T) {
 	l.stMu.Unlock()
 	k := shadowKind(l, idx)
 	l.shadow.mu.Lock()
-	scratch := l.shadow.scratchP[idx]
+	_, scratch := l.shadow.scratchP[idx]
 	l.shadow.mu.Unlock()
 	switch {
 	case absent && (k != chunkkernel.Partial || !scratch):
@@ -531,5 +559,54 @@ func TestShadowProductionCheckDoesNotScanTheRecord(t *testing.T) {
 	}
 	if _, extra = sh.check(map[uint64]bool{}, func(uint64) bool { return false }, true, true); sh.fullScans != 1 || len(extra) != 1 || extra[0] != 7 {
 		t.Fatalf("test check: extra %v full scans %d; want [7], 1", extra, sh.fullScans)
+	}
+}
+
+// The scratch-cut exemption holds only at the version the scratch cut
+// captured: a write since (the chunk stays P) ends it, and a stale capture
+// (taken before a write) never grants it. Each case leaves a P chunk the
+// engine does not name, and only the unchanged post-scratch case is exempt.
+func TestShadowScratchExemptionIsBoundToItsCapturedVersion(t *testing.T) {
+	for _, c := range []struct {
+		name   string
+		before bool // a write before the capture is hashed (the capture is stale)
+		after  bool // a write after the scratch capture
+		exempt bool
+	}{{"unchanged after the scratch cut", false, false, true}, {"written after it", false, true, false}, {"stale capture", true, false, false}} {
+		t.Run(c.name, func(t *testing.T) {
+			s, l, _ := lazyFreshVolume(t)
+			const idx = 3
+			if _, err := s.Write(idx*ctChunkBlocks+1, makeBlock(ctBlockSize, 0xD1)); err != nil {
+				t.Fatal(err)
+			}
+			captured := capturedChunk{idx: idx, version: l.chunkVersion(idx), sum: [32]byte{1}}
+			if c.before {
+				if _, err := s.Write(idx*ctChunkBlocks+2, makeBlock(ctBlockSize, 0xD2)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			l.shadow.hashed(captured, func() uint64 { return l.chunkVersion(idx) }, chunkHead{})
+			if c.after {
+				if _, err := s.Write(idx*ctChunkBlocks+2, makeBlock(ctBlockSize, 0xD3)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if k := shadowKind(l, idx); k != chunkkernel.Partial {
+				t.Fatalf("setup: %s, want P", k)
+			}
+			prev := shadowFindings
+			shadowFindings = nil // this control asserts its own extra
+			defer func() { shadowFindings = prev }()
+			l.stMu.Lock()
+			_, extra := l.shadow.check(map[uint64]bool{}, func(uint64) bool { return false }, true, true)
+			l.stMu.Unlock()
+			named := false
+			for _, e := range extra {
+				named = named || e == idx
+			}
+			if named == c.exempt {
+				t.Fatalf("chunk %d reported as an extra: %v, want %v", idx, named, !c.exempt)
+			}
+		})
 	}
 }

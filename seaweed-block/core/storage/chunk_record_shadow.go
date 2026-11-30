@@ -38,7 +38,10 @@ type chunkRecordShadow struct {
 	// scratchP: chunks a cut hashed while their absence stood (P), from a
 	// scratch merge of the missing blocks. They get no event and stay P, an
 	// extra candidate the full check exempts and names (model answer M1).
-	scratchP map[uint64]bool
+	scratchP map[uint64]uint64 // chunk -> the version the scratch cut captured
+	// version reads a chunk's mutation version (the engine's counter): a
+	// scratch exemption holds only while the chunk keeps its captured one.
+	version func(uint64) uint64
 	// killed: chunks whose clean mark only Recover's version bump killed,
 	// with the version Recover left (an exemption the checker names).
 	killed  map[uint64]uint64
@@ -129,7 +132,7 @@ func newChunkRecordShadow(l *chunkLayerImpl) (*chunkRecordShadow, error) {
 		return nil, err
 	}
 	rec.noPages = true
-	return &chunkRecordShadow{rec: rec, zeroSum: zero}, nil
+	return &chunkRecordShadow{rec: rec, zeroSum: zero, version: l.chunkVersion}, nil
 }
 
 func (s *chunkRecordShadow) defect(chunk uint64, ev chunkkernel.Event, err error) {
@@ -185,15 +188,20 @@ func (s *chunkRecordShadow) hashed(c capturedChunk, current func() uint64, head 
 		return // a synthetic capture beyond the volume (tests drive the payload stream directly)
 	}
 	same := capturedAt(c.version, current)
-	partial := false
-	guard := func(k chunkkernel.Kind) bool { partial = k == chunkkernel.Partial; return same(k) }
+	// A scratch cut is evidence only at the version it captured: a stale
+	// capture (the chunk written since) proves nothing.
+	scratch := false
+	guard := func(k chunkkernel.Kind) bool {
+		scratch = k == chunkkernel.Partial && current() == c.version
+		return same(k)
+	}
 	_, ok, err := s.rec.ApplyIf(c.idx, chunkkernel.Hash, dash, &c.sum, guard)
-	if partial {
+	if scratch {
 		s.mu.Lock()
 		if s.scratchP == nil {
-			s.scratchP = map[uint64]bool{}
+			s.scratchP = map[uint64]uint64{}
 		}
-		s.scratchP[c.idx] = true
+		s.scratchP[c.idx] = c.version
 		s.mu.Unlock()
 	}
 	if err != nil {
@@ -263,6 +271,14 @@ func (s *chunkRecordShadow) changed(chunk uint64, cov string) {
 
 func dash(chunkkernel.Kind) chunkkernel.Arg { return chunkkernel.Arg{Value: "-"} }
 
+// scratchHoldsLocked reports whether a P chunk's scratch-cut exemption
+// still holds: the chunk keeps the version the scratch cut captured. A
+// write since (P stays P) ends it. Caller holds s.mu.
+func (s *chunkRecordShadow) scratchHoldsLocked(chunk uint64, k chunkkernel.Kind) bool {
+	v, ok := s.scratchP[chunk]
+	return ok && k == chunkkernel.Partial && s.version != nil && s.version(chunk) == v
+}
+
 // errShadowMiss is what a test sees when the record missed a candidate.
 var errShadowMiss = errors.New("storage: chunk record shadow: an engine candidate is not a record candidate")
 
@@ -281,7 +297,7 @@ func (s *chunkRecordShadow) check(engine map[uint64]bool, skip func(uint64) bool
 		s.mu.Lock()
 		s.fullScans++
 		for idx, k := range s.rec.kinds {
-			if isRecordCandidate(k) && !engine[uint64(idx)] && !(k == chunkkernel.Partial && s.scratchP[uint64(idx)]) {
+			if isRecordCandidate(k) && !engine[uint64(idx)] && !s.scratchHoldsLocked(uint64(idx), k) {
 				extra = append(extra, uint64(idx))
 			}
 		}
