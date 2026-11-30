@@ -221,7 +221,7 @@ func (h *Handler) Descriptor() *plugin_pb.JobTypeDescriptor {
 						{
 							Name:        "row_group_size_mb",
 							Label:       "Row Group Size (MB)",
-							Description: "Approximate size of one row group in a compacted file, for tables that set no write.parquet.row-group-size-bytes (the table property wins). Zero = Iceberg's default, 128 MB.",
+							Description: "Approximate size of one row group in a compacted file, for tables that set no write.parquet.row-group-size-bytes (the table property wins). Zero = Iceberg's default, 128 MB. A spatially ordered rewrite targets Spatial Row Group Size instead, which this only caps.",
 							FieldType:   plugin_pb.ConfigFieldType_CONFIG_FIELD_TYPE_INT64,
 							Widget:      plugin_pb.ConfigWidget_CONFIG_WIDGET_NUMBER,
 							MinValue:    &plugin_pb.ConfigValue{Kind: &plugin_pb.ConfigValue_Int64Value{Int64Value: 0}},
