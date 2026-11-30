@@ -113,7 +113,6 @@ func (s *Server) handleCommitTransaction(w http.ResponseWriter, r *http.Request)
 			return
 		}
 	}
-	// the versions these commits replaced will not be read again
 	for i := range prepared {
 		tableMetadataCache.forget(bucketName, prepared[i].prevMetadataLoc)
 	}

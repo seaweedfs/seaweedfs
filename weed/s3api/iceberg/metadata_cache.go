@@ -10,24 +10,15 @@ import (
 	"github.com/apache/iceberg-go/table"
 )
 
-// tableMetadataCache remembers the parsed form, and the rendered response
-// form, of the table metadata documents the catalog read last.
-//
-// An Iceberg writer loads a table and then commits to it; both requests read
-// the same stored metadata document, and before this cache each parsed it
-// again (and the load also re-marshalled it): about a quarter of the server's
-// CPU under a commit load, growing with the table's snapshot history. An entry
-// is used only when the stored bytes are identical to the bytes it was parsed
-// from, so a hit returns exactly what parsing those bytes would; the key
-// (bucket and metadata location) only finds the candidate. The parsed
-// metadata is shared between requests and read only: iceberg-go's lazily
-// decoded snapshots are guarded by its own sync.Once and lock, and the
-// metadata builder copies what it changes.
+// tableMetadataCache keeps the parsed and rendered forms of recently read table
+// metadata. An entry is used only when the stored bytes equal the bytes it was
+// parsed from; the key (bucket and metadata location) only finds the
+// candidate. The parsed metadata is shared between requests and never
+// modified: the metadata builder copies what it changes.
 var tableMetadataCache = newMetadataCache(64 << 20)
 
 // metadataCostFactor estimates an entry's memory as a multiple of its source
-// bytes: the copy kept for comparison, the parsed form (whose decoded snapshots
-// can take several times the JSON) and the rendered form.
+// bytes: the kept source, the parsed form and the rendered form.
 const metadataCostFactor = 6
 
 type cachedMetadata struct {
@@ -39,9 +30,8 @@ type cachedMetadata struct {
 	renderErr  error
 }
 
-// renders reports whether md is this entry's parsed metadata itself, so its
-// rendering may stand for md. Parsed metadata is always a pointer; anything
-// else is never taken for it.
+// renders reports whether md is this entry's own parsed metadata, so its
+// rendering may stand for md.
 func (e *cachedMetadata) renders(md table.Metadata) bool {
 	if e == nil || md == nil || reflect.ValueOf(md).Kind() != reflect.Pointer {
 		return false
@@ -49,9 +39,8 @@ func (e *cachedMetadata) renders(md table.Metadata) bool {
 	return md == e.parsed
 }
 
-// render returns the metadata as a load response carries it: marshalled, with
-// the spec-required fields iceberg-go omits restored. The bytes are shared:
-// callers never modify them.
+// render returns the metadata as a load response carries it. The bytes are
+// shared and must not be modified.
 func (e *cachedMetadata) render() ([]byte, error) {
 	e.renderOnce.Do(func() {
 		b, err := json.Marshal(e.parsed)
@@ -102,8 +91,7 @@ func (c *metadataCache) parse(bucket, location string, source []byte) (*cachedMe
 		c.ll.MoveToFront(el)
 	}
 	c.mu.Unlock()
-	// an entry's source never changes: compare outside the lock every load and
-	// commit of every tenant takes
+	// an entry's source never changes, so compare outside the lock
 	if candidate != nil && bytes.Equal(candidate.source, source) {
 		return candidate, nil
 	}
@@ -117,10 +105,8 @@ func (c *metadataCache) parse(bucket, location string, source []byte) (*cachedMe
 	return c.put(key, &cachedMetadata{source: own, parsed: md}, cost), nil
 }
 
-// remember keeps a document the caller has just written and parsed from these
-// exact bytes (a commit's new version), so the next load of it is a hit, and
-// drops the version it replaced. source and parsed are kept as they are: the
-// caller hands them over and does not change them.
+// remember keeps a commit's new version, parsed from exactly these bytes, and
+// drops the version it replaced. The caller hands over source and parsed.
 func (c *metadataCache) remember(bucket, location string, source []byte, parsed table.Metadata, replaced string) {
 	if replaced != "" {
 		c.forget(bucket, replaced)

@@ -115,9 +115,8 @@ func wantsVendedCredentials(r *http.Request) bool {
 func writeLoadResult(w http.ResponseWriter, status int, v interface{}) {
 	w.Header().Set("Vary", accessDelegationHeader)
 	if result, ok := v.(LoadTableResult); ok {
-		// json.Marshal would call MarshalJSON and then validate and compact
-		// its output, the whole metadata document, once more. Encoded before
-		// the status is sent, so a failure is a 500, not an empty 200.
+		// json.Marshal would compact MarshalJSON's output once more; encoding
+		// before the status is sent makes a failure a 500.
 		data, err := result.MarshalJSON()
 		if err != nil {
 			glog.Errorf("Iceberg: failed to encode response: %v", err)

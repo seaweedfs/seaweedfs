@@ -394,8 +394,6 @@ func (s *Server) handleUpdateTable(w http.ResponseWriter, r *http.Request) {
 			return s.tablesManager.Execute(r.Context(), mgrClient, "UpdateTable", updateReq, nil, identityName)
 		})
 		if err == nil {
-			// newMetadata was parsed from exactly the bytes the table now
-			// stores: the next load of this version needs no parse of its own
 			tableMetadataCache.remember(bucketName, newMetadataLocation, metadataBytes, newMetadata, getResp.MetadataLocation)
 			result := CommitTableResponse{
 				MetadataLocation: newMetadataLocation,

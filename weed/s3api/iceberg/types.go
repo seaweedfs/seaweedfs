@@ -107,9 +107,8 @@ type LoadTableResult struct {
 	Config             iceberg.Properties  `json:"config"`
 	StorageCredentials []StorageCredential `json:"storage-credentials,omitempty"`
 
-	// cached is the cache entry Metadata was parsed into. MarshalJSON uses
-	// its rendering only while Metadata is still that entry's own parsed
-	// metadata, so a filtered or replaced Metadata is always marshalled.
+	// cached is the cache entry Metadata was parsed into; its rendering is
+	// used only while Metadata is still that entry's parsed metadata.
 	cached *cachedMetadata
 }
 
@@ -148,12 +147,9 @@ func (r LoadTableResult) MarshalJSON() ([]byte, error) {
 		metaBytes = ensureMetadataSpecCompliance(metaBytes)
 	}
 
-	// Assembled by hand rather than through json.Marshal of a struct holding
-	// metaBytes as a json.RawMessage: that validates and compacts the whole
-	// metadata document again, and so does the encoder calling this method,
-	// costing more than the rest of a load under a commit load. metaBytes is
-	// json.Marshal's own output (or a splice of it), already compact and
-	// HTML-escaped, so the bytes are the same (TestLoadTableResultMarshalBytes).
+	// Assembled by hand: a json.RawMessage field would validate and compact
+	// the whole document again. metaBytes is already compact and HTML-escaped
+	// json.Marshal output, so the bytes are unchanged.
 	var buf bytes.Buffer
 	buf.Grow(len(metaBytes) + 512)
 	buf.WriteByte('{')
