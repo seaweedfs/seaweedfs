@@ -13,14 +13,15 @@ import (
 // state bytes (JSON-encoded MaxVolumeIdCommand). Both raft implementations
 // call this after reading their snapshot in their own format.
 func recoverTopologyIdFromState(fsmState []byte, topo *topology.Topology) {
-	if topo.GetTopologyId() != "" {
+	if topo.GetTopologyId() != "" && topo.GetStartedAt() != 0 {
 		return
 	}
 	var cmd topology.MaxVolumeIdCommand
 	if err := json.Unmarshal(fsmState, &cmd); err != nil {
 		return
 	}
-	if cmd.TopologyId != "" {
+	topo.SetStartedAt(cmd.StartedAt)
+	if cmd.TopologyId != "" && topo.GetTopologyId() == "" {
 		topo.SetTopologyId(cmd.TopologyId)
 		glog.V(0).Infof("Recovered TopologyId from snapshot: %s", cmd.TopologyId)
 	}
