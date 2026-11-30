@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"path"
@@ -53,6 +54,9 @@ func (m *remoteMemFiler) CacheRemoteObjectToLocalCluster(_ context.Context, in *
 	content, ok := m.remote[p]
 	if !ok {
 		return nil, filer_pb.ErrNotFound
+	}
+	if in.MaxSize > 0 && int64(len(content)) > in.MaxSize {
+		return nil, fmt.Errorf("remote object %s is %d bytes, over the %d byte limit", p, len(content), in.MaxSize)
 	}
 	m.cached++
 	entry := &filer_pb.Entry{Name: in.Name, Content: content, RemoteEntry: m.entries[p].RemoteEntry}
@@ -634,5 +638,20 @@ func TestACommitStoresTheBaseMetadatasUUID(t *testing.T) {
 				t.Errorf("stored record UUID = %q, want the base metadata's %s (the stored metadata itself carries %s)", got, fileUUID, fileUUID)
 			}
 		})
+	}
+}
+
+// The remote size the lookup saw can be stale: the cache request carries the
+// limit so the filer refuses a larger replacement before downloading it.
+func TestRemoteMetadataCacheCarriesTheLimit(t *testing.T) {
+	fc := &remoteMemFiler{memFiler: newMemFiler(), remote: map[string][]byte{}}
+	seedRegisteredFile(fc.memFiler, []byte("{}"), true)
+	fc.remote[path.Join(metadataDirPath("warehouse", "finance/orders"), path.Base(registeredLocation))] = []byte(registeredMetadata)
+	s := NewServer(fc, nil)
+	if _, err := s.readMetadataDirFile(t.Context(), "warehouse", "finance/orders", path.Base(registeredLocation), 64); err == nil {
+		t.Fatal("read a remote file larger than the limit")
+	}
+	if fc.cached != 0 {
+		t.Errorf("cached %d times, want the filer to refuse", fc.cached)
 	}
 }

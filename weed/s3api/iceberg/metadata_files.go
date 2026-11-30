@@ -250,6 +250,7 @@ func (s *Server) readMetadataDirFile(ctx context.Context, bucketName, tablePath,
 			cached, err := client.CacheRemoteObjectToLocalCluster(opCtx, &filer_pb.CacheRemoteObjectToLocalClusterRequest{
 				Directory: metadataDir,
 				Name:      fileName,
+				MaxSize:   int64(limit),
 			})
 			if err != nil {
 				return fmt.Errorf("cache remote %s/%s: %w", metadataDir, fileName, err)
