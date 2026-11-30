@@ -93,7 +93,13 @@ func readUpgradePassCursor(dir string, epoch uint64) (upgradePassCursor, error) 
 	return c, nil
 }
 
-// upgradePass runs the pass. Its fields after construction are guarded by mu.
+// ErrUpgradePassRunning refuses a second walker: one Run at a time.
+var ErrUpgradePassRunning = errors.New("storage: upgrade pass: already running")
+
+// upgradePass runs the pass. One Run at a time walks the chunks; Rewind,
+// Admit and Hurry may be called from anywhere. After a Rewind while no Run is
+// active, the pass's owner starts Run again: Admit refuses until it ends.
+// Every field after construction is guarded by mu.
 type upgradePass struct {
 	dir     string
 	chunks  uint64
@@ -108,9 +114,12 @@ type upgradePass struct {
 	mu      sync.Mutex
 	cur     upgradePassCursor // the persisted cursor
 	next    uint64            // the next chunk to compare, in memory
+	pending uint64            // chunks compared since the persisted cursor (work, not position)
+	since   uint64            // chunks walked since the persisted cursor
+	gen     uint64            // moves on every rewind: a compare begun before it does not move next
 	done    bool
+	running bool
 	hurry   int // requests waiting: the pass runs at full rate
-	rewound bool
 }
 
 func newUpgradePass(dir string, epoch, chunks uint64, pages upgradePassPages, compare upgradePassCompare) (*upgradePass, error) {
@@ -142,31 +151,40 @@ func (p *upgradePass) Hurry() func() {
 	p.mu.Lock()
 	p.hurry++
 	p.mu.Unlock()
+	var once sync.Once
 	return func() {
-		p.mu.Lock()
-		p.hurry--
-		p.mu.Unlock()
+		once.Do(func() {
+			p.mu.Lock()
+			p.hurry--
+			p.mu.Unlock()
+		})
 	}
 }
 
 // Rewind moves the cursor back to chunk (the first chunk of a page rebuilt
-// after damage) and persists it before returning: a rebuilt chunk is unknown
-// again, and a cursor past it would never compare it.
+// after damage): a rebuilt chunk is unknown again, and a cursor past it would
+// never compare it. Admission closes and the walk position moves back BEFORE
+// the cursor is written, so a failed write leaves the pass refusing and the
+// next Run compares from chunk; that Run's next persist writes the lower
+// cursor.
 func (p *upgradePass) Rewind(chunk uint64) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if chunk >= p.next && chunk >= p.cur.Next {
 		return nil
 	}
+	p.done = false
+	p.gen++
+	if chunk < p.next {
+		p.next = chunk
+	}
+	p.since = 0
+	if chunk >= p.cur.Next {
+		return nil
+	}
 	c := p.cur
-	if chunk < c.Next {
-		c.Next = chunk
-	}
-	if err := p.persistLocked(c); err != nil {
-		return err
-	}
-	p.next, p.done, p.rewound = c.Next, false, true
-	return nil
+	c.Next = chunk
+	return p.persistLocked(c)
 }
 
 func (p *upgradePass) persistLocked(c upgradePassCursor) error {
@@ -177,50 +195,68 @@ func (p *upgradePass) persistLocked(c upgradePassCursor) error {
 	return nil
 }
 
-// advance persists the cursor at end: the pages of every chunk below end
-// first, then the cursor.
-func (p *upgradePass) advance(end, compared uint64) error {
+// advance persists the cursor at the walk position: the pages of every chunk
+// below it first, then the cursor with the work counted since the last one.
+// A rewind between the two keeps the lower cursor it wrote.
+func (p *upgradePass) advance() error {
+	p.mu.Lock()
+	end, gen := p.next, p.gen
+	p.mu.Unlock()
 	if err := p.pages.WriteThrough(end); err != nil {
 		return err
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.rewound { // a rewind persisted a lower cursor meanwhile
+	if p.gen != gen {
 		return nil
 	}
 	c := p.cur
-	c.Next, c.Compared = end, c.Compared+compared
-	return p.persistLocked(c)
+	c.Next, c.Compared = end, c.Compared+p.pending
+	if err := p.persistLocked(c); err != nil {
+		return err
+	}
+	p.pending, p.since = 0, 0
+	return nil
 }
 
-// Run walks the chunks from the cursor to the end. It returns when the pass
-// has ended, ctx ends, or a compare or a write fails; a later Run continues.
+// Run walks the chunks from the walk position to the end. It returns when the
+// pass has ended, ctx ends, or a compare or a write fails; a later Run on the
+// same pass continues with the work it counted. A second Run while one walks
+// is refused.
 func (p *upgradePass) Run(ctx context.Context) error {
-	var compared, since uint64
+	p.mu.Lock()
+	if p.running {
+		p.mu.Unlock()
+		return ErrUpgradePassRunning
+	}
+	p.running = true
+	p.mu.Unlock()
+	defer func() {
+		p.mu.Lock()
+		p.running = false
+		p.mu.Unlock()
+	}()
 	for {
 		p.mu.Lock()
-		if p.rewound {
-			p.rewound, compared, since = false, 0, 0
-		}
-		i, pause := p.next, p.interval
+		i, gen, pause := p.next, p.gen, p.interval
 		if p.hurry > 0 {
 			pause = 0
 		}
 		p.mu.Unlock()
 		if i >= p.chunks {
-			if err := p.advance(p.chunks, compared); err != nil {
+			if err := p.advance(); err != nil {
 				return err
 			}
 			p.mu.Lock()
-			if !p.rewound {
+			end := p.gen == gen && p.next >= p.chunks
+			if end {
 				p.done = true
 			}
-			again := p.rewound
 			p.mu.Unlock()
-			if again {
-				continue
+			if end {
+				return nil
 			}
-			return nil
+			continue
 		}
 		if err := ctx.Err(); err != nil {
 			return err
@@ -229,20 +265,20 @@ func (p *upgradePass) Run(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		if did {
-			compared++
-		}
-		since++
 		p.mu.Lock()
-		if !p.rewound {
-			p.next = i + 1
+		if did {
+			p.pending++
 		}
+		if p.gen == gen {
+			p.next = i + 1
+			p.since++
+		}
+		persist := p.since >= p.persistEvery
 		p.mu.Unlock()
-		if since >= p.persistEvery {
-			if err := p.advance(i+1, compared); err != nil {
+		if persist {
+			if err := p.advance(); err != nil {
 				return err
 			}
-			compared, since = 0, 0
 		}
 		if pause > 0 {
 			t := time.NewTimer(pause)
