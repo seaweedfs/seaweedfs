@@ -48,10 +48,10 @@ var dialChunkFiler = func(addr string) (chunkstore.Filer, func() error, error) {
 // metadata: block metadata goes through exactly one filer, the
 // same rule blockvolume enforces at start. Tests replace it.
 var checkSingleFiler = func(ctx context.Context, f chunkstore.Filer) error {
-	if s, ok := f.(*chunkstore.SWFS); ok {
+	if s, ok := f.(*chunkstore.SWFS); ok && s != nil {
 		return s.CheckSingleFiler(ctx)
 	}
-	return nil
+	return fmt.Errorf("%w: single-filer census requires a live SWFS client, got %T", chunkstore.ErrNotSingleFiler, f)
 }
 
 // refuseUnlessSingleFiler runs the start check within the command's own
