@@ -124,6 +124,15 @@ func (s *Server) authorizeCreateTable(ctx context.Context, bucketARN string, nam
 	})
 }
 
+// placeNewEntry is the catalog-assigned location of a new table or view; a
+// variable so tests can make two creates collide.
+var placeNewEntry = func(bucketName, entryPath string) string {
+	if warehouse := strings.TrimSuffix(os.Getenv("ICEBERG_WAREHOUSE"), "/"); warehouse != "" {
+		return fmt.Sprintf("%s/%s", warehouse, entryPath)
+	}
+	return fmt.Sprintf("s3://%s/%s", bucketName, entryPath)
+}
+
 // handleCreateTable creates a new table.
 func (s *Server) handleCreateTable(w http.ResponseWriter, r *http.Request) {
 	vars := mux.Vars(r)
@@ -159,29 +168,18 @@ func (s *Server) handleCreateTable(w http.ResponseWriter, r *http.Request) {
 	// A location the server picks is unique to the table, so its files never
 	// sit under a name a rename can hand to another table.
 	tablePath := path.Join(flattenNamespacePath(namespace), req.Name+"-"+tableUUID.String())
-	location := strings.TrimSuffix(req.Location, "/")
-	if location == "" {
-		if req.Properties != nil {
-			if warehouse := strings.TrimSuffix(req.Properties["warehouse"], "/"); warehouse != "" {
-				location = fmt.Sprintf("%s/%s", warehouse, tablePath)
-			}
-		}
-		if location == "" {
-			if warehouse := strings.TrimSuffix(os.Getenv("ICEBERG_WAREHOUSE"), "/"); warehouse != "" {
-				location = fmt.Sprintf("%s/%s", warehouse, tablePath)
-			}
-		}
-		if location == "" {
-			location = fmt.Sprintf("s3://%s/%s", bucketName, tablePath)
-		}
-	} else {
-		parsedBucket, parsedPath, err := parseS3Location(location)
+	location := placeNewEntry(bucketName, tablePath)
+	clientLocation := strings.TrimSuffix(strings.TrimSpace(req.Location), "/")
+	if clientLocation != "" {
+		_, clientPath, err := parseS3Location(clientLocation)
 		if err != nil {
 			writeError(w, http.StatusBadRequest, "BadRequestException", "Invalid table location: "+err.Error())
 			return
 		}
-		if parsedPath == "" {
-			location = fmt.Sprintf("s3://%s/%s", parsedBucket, tablePath)
+		if clientPath == "" {
+			clientLocation = ""
+		} else {
+			location = clientLocation
 		}
 	}
 
@@ -272,6 +270,12 @@ func (s *Server) handleCreateTable(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "BadRequestException", err.Error())
 		return
 	}
+	if clientLocation != "" {
+		if reqErr := s.checkFreshLocation(r.Context(), bucketName, namespace, tableName, metadataPath, location, "", true); reqErr != nil {
+			writeError(w, reqErr.status, reqErr.errType, reqErr.message)
+			return
+		}
+	}
 
 	// Stage-create persists metadata in the internal staged area and skips S3Tables registration.
 	if req.StageCreate {
@@ -283,16 +287,24 @@ func (s *Server) handleCreateTable(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		stagedMetadataLocation := fmt.Sprintf("s3://%s/%s/metadata/%s", metadataBucket, stagedTablePath, metadataFileName)
-		// The marker is how the commit finds the location handed out here.
-		if markerErr := s.writeStageCreateMarker(r.Context(), bucketName, namespace, tableName, tableUUID, location, stagedMetadataLocation); markerErr != nil {
-			glog.V(1).Infof("Iceberg: failed to persist stage-create marker for %s.%s: %v", flattenNamespacePath(namespace), tableName, markerErr)
-			writeError(w, http.StatusInternalServerError, "InternalServerError", "Failed to save stage-create marker")
-			return
-		}
 		// The staged table is not registered yet, so there is nothing to
 		// authorize an update against; the create gate above is the write
 		// authority for the prefix the staged table will occupy.
 		config, storageCredentials := s.buildFileIOConfig(r, location, func() bool { return true })
+		// The marker is how the commit finds the location handed out here, and
+		// holds that location for as long as the credentials can write it.
+		if markerErr := s.writeStageCreateMarker(r.Context(), bucketName, namespace, tableName, tableUUID, location, stagedMetadataLocation, vendedUntil(config)); markerErr != nil {
+			glog.V(1).Infof("Iceberg: failed to persist stage-create marker for %s.%s: %v", flattenNamespacePath(namespace), tableName, markerErr)
+			writeError(w, http.StatusInternalServerError, "InternalServerError", "Failed to save stage-create marker")
+			return
+		}
+		if reqErr := s.checkFreshLocation(r.Context(), bucketName, namespace, tableName, metadataPath, location, tableUUID.String(), true); reqErr != nil {
+			if err := s.deleteStageCreate(r.Context(), bucketName, namespace, tableName, tableUUID); err != nil {
+				glog.V(1).Infof("Iceberg: failed to remove stage-create for %s.%s: %v", flattenNamespacePath(namespace), tableName, err)
+			}
+			writeError(w, reqErr.status, reqErr.errType, reqErr.message)
+			return
+		}
 		result := LoadTableResult{
 			MetadataLocation:   metadataLocation,
 			Metadata:           metadata,
@@ -310,6 +322,13 @@ func (s *Server) handleCreateTable(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "InternalServerError", "Failed to save metadata file: "+err.Error())
 		return
+	}
+	if clientLocation != "" {
+		if reqErr := s.checkFreshLocation(r.Context(), bucketName, namespace, tableName, metadataPath, location, "", false); reqErr != nil {
+			s.discardStagedMetadata(r.Context(), metadataBucket, metadataPath, metadataFileName, metadataLocation, stageToken)
+			writeError(w, reqErr.status, reqErr.errType, reqErr.message)
+			return
+		}
 	}
 
 	// Use S3 Tables manager to create table
@@ -331,7 +350,7 @@ func (s *Server) handleCreateTable(w http.ResponseWriter, r *http.Request) {
 
 	err = s.filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
 		mgrClient := s3tables.NewManagerClient(client)
-		return s.tablesManager.Execute(r.Context(), mgrClient, "CreateTable", createReq, &createResp, identityName)
+		return s.tablesManager.Execute(s3tables.WithCatalogAssignedLocation(r.Context()), mgrClient, "CreateTable", createReq, &createResp, identityName)
 	})
 	if err == nil && createResp.MetadataLocation != metadataLocation {
 		// Another create registered the name first.
@@ -363,7 +382,7 @@ func (s *Server) handleCreateTable(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if markerErr := s.deleteStageCreateMarkers(r.Context(), bucketName, namespace, tableName); markerErr != nil {
+	if markerErr := s.deleteStageCreateMarkers(r.Context(), bucketName, namespace, tableName, location); markerErr != nil {
 		glog.V(1).Infof("Iceberg: failed to cleanup stage-create markers for %s.%s after create: %v", flattenNamespacePath(namespace), tableName, markerErr)
 	}
 
@@ -713,6 +732,16 @@ func (s *Server) vendCredentials(r *http.Request, location string, canWrite func
 		vended["s3.session-token-expires-at-ms"] = strconv.FormatInt(credentials.Expiration.UnixMilli(), 10)
 	}
 	return vended
+}
+
+// vendedUntil returns when the credentials in config expire, or zero if it
+// carries none.
+func vendedUntil(config iceberg.Properties) time.Time {
+	ms, err := strconv.ParseInt(config["s3.session-token-expires-at-ms"], 10, 64)
+	if err != nil {
+		return time.Time{}
+	}
+	return time.UnixMilli(ms)
 }
 
 // mayUpdateTable reports whether the caller may commit to the table the

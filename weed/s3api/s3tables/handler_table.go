@@ -39,6 +39,10 @@ func (h *S3TablesHandler) handleCreateTable(w http.ResponseWriter, r *http.Reque
 		h.writeError(w, http.StatusBadRequest, ErrCodeInvalidRequest, fmt.Sprintf("unsupported format %q", req.Format))
 		return fmt.Errorf("invalid format")
 	}
+	if req.MetadataLocation != "" && !catalogAssignedLocation(r.Context()) {
+		h.writeError(w, http.StatusBadRequest, ErrCodeInvalidRequest, ErrClientTableLocation.Error())
+		return ErrClientTableLocation
+	}
 
 	target, err := h.authorizeCreateTable(w, r, filerClient, req.TableBucketARN, req.Namespace, req.Name, req.Tags, false)
 	if err != nil {
@@ -89,6 +93,16 @@ func (h *S3TablesHandler) handleCreateTable(w http.ResponseWriter, r *http.Reque
 		if existingIsView {
 			h.writeError(w, http.StatusConflict, ErrCodeTableAlreadyExists, fmt.Sprintf("a view named %s already exists", tableName))
 			return fmt.Errorf("view name conflict: %s", tableName)
+		}
+		// only a caller who may read the existing table gets it back
+		readable, readErr := h.mayReadTable(r, filerClient, bucketName, namespaceName, tableName, tablePath, existingMetadata.OwnerAccountID)
+		if readErr != nil {
+			h.writeError(w, http.StatusInternalServerError, ErrCodeInternalError, "failed to check table")
+			return readErr
+		}
+		if !readable {
+			h.writeError(w, http.StatusConflict, ErrCodeTableAlreadyExists, fmt.Sprintf("table %s already exists", tableName))
+			return fmt.Errorf("table %s already exists", tableName)
 		}
 		// Creating a table that already exists is idempotent, but only for the
 		// same format. Handing a Lance client an Iceberg table's location, or the
@@ -2485,4 +2499,26 @@ func (h *S3TablesHandler) refuseClaimedNamespace(w http.ResponseWriter, r *http.
 		return err
 	}
 	return nil
+}
+
+// mayReadTable reports whether the caller may read (GetTable) the existing
+// table at tablePath, under its own and its bucket's policies and tags.
+func (h *S3TablesHandler) mayReadTable(r *http.Request, filerClient FilerClient, bucketName, namespaceName, tableName, tablePath, ownerAccountID string) (bool, error) {
+	tablePolicy, bucketPolicy, bucketTags, bucketMetadata, err := h.loadAuthContext(r, filerClient, tablePath, GetTableBucketPath(bucketName))
+	if err != nil {
+		return false, err
+	}
+	var tableTags map[string]string
+	err = filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
+		var err error
+		tableTags, err = h.readTags(r.Context(), client, tablePath)
+		return err
+	})
+	if err != nil {
+		return false, err
+	}
+	tableARN := h.generateTableARN(ownerAccountID, bucketName, namespaceName+"/"+tableName)
+	bucketARN := h.generateTableBucketARN(bucketMetadata.OwnerAccountID, bucketName)
+	return h.canReadEntry("GetTable", h.getAccountID(r), ownerAccountID, bucketMetadata.OwnerAccountID, tablePolicy, bucketPolicy,
+		tableARN, bucketARN, bucketName, namespaceName, tableName, bucketTags, tableTags, getIdentityActions(r), r), nil
 }

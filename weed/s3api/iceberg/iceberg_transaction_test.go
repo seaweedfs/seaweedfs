@@ -275,7 +275,7 @@ func TestCommitTransactionReadsMetadataFileOfOlderRegistration(t *testing.T) {
 	location, registered := seedRegistrableMetadata(t, fc, "events")
 
 	err := fc.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
-		return s.tablesManager.Execute(context.Background(), s3tables.NewManagerClient(client), "RegisterTable", &s3tables.RegisterTableRequest{
+		return s.tablesManager.Execute(s3tables.WithCatalogAssignedLocation(context.Background()), s3tables.NewManagerClient(client), "RegisterTable", &s3tables.RegisterTableRequest{
 			TableBucketARN:   buildTableBucketARN(registerTestBucket),
 			Namespace:        []string{"finance"},
 			Name:             "events",
@@ -354,7 +354,7 @@ func TestCommitTransactionRefreshesNameMapping(t *testing.T) {
 	location := seedMetadataFile(fc, "events", "00001-7c1e2f4a.metadata.json", raw)
 
 	err = fc.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
-		return s.tablesManager.Execute(context.Background(), s3tables.NewManagerClient(client), "RegisterTable", &s3tables.RegisterTableRequest{
+		return s.tablesManager.Execute(s3tables.WithCatalogAssignedLocation(context.Background()), s3tables.NewManagerClient(client), "RegisterTable", &s3tables.RegisterTableRequest{
 			TableBucketARN:   buildTableBucketARN(registerTestBucket),
 			Namespace:        []string{"finance"},
 			Name:             "events",
@@ -415,7 +415,7 @@ func TestCommitTransactionRollbackRestoresOlderRegistration(t *testing.T) {
 	location, registered := seedRegistrableMetadata(t, fc.memFiler, "events")
 
 	err := fc.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
-		return s.tablesManager.Execute(context.Background(), s3tables.NewManagerClient(client), "RegisterTable", &s3tables.RegisterTableRequest{
+		return s.tablesManager.Execute(s3tables.WithCatalogAssignedLocation(context.Background()), s3tables.NewManagerClient(client), "RegisterTable", &s3tables.RegisterTableRequest{
 			TableBucketARN:   buildTableBucketARN(registerTestBucket),
 			Namespace:        []string{"finance"},
 			Name:             "events",
@@ -467,7 +467,7 @@ func TestCommitTransactionOnOversizedRegistration(t *testing.T) {
 	location, registered := seedOversizedMetadata(t, fc, "events")
 
 	err := fc.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
-		return s.tablesManager.Execute(context.Background(), s3tables.NewManagerClient(client), "RegisterTable", &s3tables.RegisterTableRequest{
+		return s.tablesManager.Execute(s3tables.WithCatalogAssignedLocation(context.Background()), s3tables.NewManagerClient(client), "RegisterTable", &s3tables.RegisterTableRequest{
 			TableBucketARN:   buildTableBucketARN(registerTestBucket),
 			Namespace:        []string{"finance"},
 			Name:             "events",

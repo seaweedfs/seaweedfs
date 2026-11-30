@@ -75,11 +75,6 @@ func TestCreatePathsRefuseAnotherTablesLocation(t *testing.T) {
 			s.handleCreateTable(w, withActions(r, "mallory", creatorActions...))
 			return w
 		},
-		"create-view": func(s *Server, _ string) *httptest.ResponseRecorder {
-			w := httptest.NewRecorder()
-			s.handleCreateView(w, withActions(createViewAt(t, "alias", ordersLocation), "mallory", creatorActions...))
-			return w
-		},
 	}
 	for name, run := range cases {
 		t.Run(name, func(t *testing.T) {

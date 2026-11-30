@@ -111,16 +111,17 @@ func (s *Server) handleUpdateTable(w http.ResponseWriter, r *http.Request) {
 		})
 		if err != nil {
 			if isS3TablesNotFound(err) {
-				location := fmt.Sprintf("s3://%s/%s", bucketName, path.Join(flattenNamespacePath(namespace), tableName))
+				location := placeNewEntry(bucketName, path.Join(flattenNamespacePath(namespace), tableName+"-"+uuid.New().String()))
 				tableUUID := generatedLegacyUUID
 				baseMetadataVersion := 0
 				baseMetadataLocation := ""
 				var baseMetadata table.Metadata
 
 				var latestMarker *stageCreateMarker
-				if stageCreateEnabled {
+				// only the caller's own stage, matched by its assign-uuid
+				if stagedUUID := assignedTableUUID(raw.Updates); stageCreateEnabled && stagedUUID != "" {
 					var markerErr error
-					latestMarker, markerErr = s.loadLatestStageCreateMarker(r.Context(), bucketName, namespace, tableName, assignedTableUUID(raw.Updates))
+					latestMarker, markerErr = s.loadLatestStageCreateMarker(r.Context(), bucketName, namespace, tableName, stagedUUID)
 					if markerErr != nil {
 						writeError(w, http.StatusInternalServerError, "InternalServerError", "Failed to load stage-create marker: "+markerErr.Error())
 						return
@@ -180,9 +181,18 @@ func (s *Server) handleUpdateTable(w http.ResponseWriter, r *http.Request) {
 					writeError(w, http.StatusNotFound, "NoSuchTableException", fmt.Sprintf("Table does not exist: %s", tableName))
 					return
 				}
+				var stagedAt time.Time
+				if latestMarker != nil {
+					stagedAt, _ = time.Parse(time.RFC3339Nano, latestMarker.CreatedAt)
+				}
+				authCtx := r.Context()
+				if !stagedAt.IsZero() {
+					authCtx = s3tables.WithTableStagedAt(authCtx, stagedAt)
+				}
 				// From here the commit creates the table, writing its metadata
-				// file before the create that authorizes it.
-				if authErr := s.authorizeCreateTable(r.Context(), bucketARN, namespace, tableName, identityName, location); authErr != nil {
+				// file before the create that authorizes it. The gate takes a
+				// metadata file's location, as that create passes it.
+				if authErr := s.authorizeCreateTable(authCtx, bucketARN, namespace, tableName, identityName, location+"/metadata/v1.metadata.json"); authErr != nil {
 					writeManagerError(w, authErr)
 					return
 				}
@@ -219,10 +229,6 @@ func (s *Server) handleUpdateTable(w http.ResponseWriter, r *http.Request) {
 
 				repairManifests(location)
 
-				var stagedAt time.Time
-				if latestMarker != nil {
-					stagedAt, _ = time.Parse(time.RFC3339Nano, latestMarker.CreatedAt)
-				}
 				result, reqErr := s.finalizeCreateOnCommit(r.Context(), createOnCommitInput{
 					bucketARN:         bucketARN,
 					markerBucket:      bucketName,
@@ -336,6 +342,10 @@ func (s *Server) handleUpdateTable(w http.ResponseWriter, r *http.Request) {
 		newMetadata, err := builder.Build()
 		if err != nil {
 			writeError(w, http.StatusBadRequest, "BadRequestException", "Failed to build new metadata: "+err.Error())
+			return
+		}
+		if reqErr := keepsLocation(currentMetadata, newMetadata); reqErr != nil {
+			writeError(w, reqErr.status, reqErr.errType, reqErr.message)
 			return
 		}
 

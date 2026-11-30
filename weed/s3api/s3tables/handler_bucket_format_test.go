@@ -1,7 +1,6 @@
 package s3tables
 
 import (
-	"context"
 	"encoding/json"
 	"testing"
 
@@ -40,7 +39,7 @@ func bucketWithFormat(t *testing.T, format string) (*s3tablestest.MemFiler, *Man
 
 func createTableOfFormat(t *testing.T, m *Manager, fs *s3tablestest.MemFiler, name, format string) error {
 	t.Helper()
-	return m.Execute(context.Background(), NewManagerClient(fs.Client), "CreateTable", &CreateTableRequest{
+	return m.Execute(assignedCtx(), NewManagerClient(fs.Client), "CreateTable", &CreateTableRequest{
 		TableBucketARN: "arn:aws:s3tables:::bucket/" + formatTestBucket,
 		Namespace:      []string{"ns"},
 		Name:           name,
@@ -81,7 +80,7 @@ func TestUndeclaredBucketAcceptsEitherFormat(t *testing.T) {
 func TestCreateViewRefusedInALanceBucket(t *testing.T) {
 	fs, m := bucketWithFormat(t, FormatLance)
 
-	err := m.Execute(context.Background(), NewManagerClient(fs.Client), "CreateView", &CreateViewRequest{
+	err := m.Execute(assignedCtx(), NewManagerClient(fs.Client), "CreateView", &CreateViewRequest{
 		TableBucketARN: "arn:aws:s3tables:::bucket/" + formatTestBucket,
 		Namespace:      []string{"ns"},
 		Name:           "v",
@@ -132,7 +131,7 @@ func TestCreateTableBucketNeedsSSES3ForADeclaredLanceBucket(t *testing.T) {
 	m := NewManager()
 	m.SetEncryptionChecker(func() bool { return false })
 	create := func(name, format string, cfg map[string]interface{}) error {
-		return m.Execute(context.Background(), NewManagerClient(fs.Client), "CreateTableBucket",
+		return m.Execute(assignedCtx(), NewManagerClient(fs.Client), "CreateTableBucket",
 			&CreateTableBucketRequest{Name: name, Format: format, EncryptionConfiguration: cfg}, nil, s3_constants.AccountAdminId)
 	}
 	aes := map[string]interface{}{"sseAlgorithm": "AES256"}

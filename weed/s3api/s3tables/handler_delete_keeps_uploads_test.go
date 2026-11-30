@@ -71,7 +71,7 @@ func TestDeleteKeepsFilesOlderThanTheRecord(t *testing.T) {
 		fs, m := startRenameManager(t)
 		stagedAt := time.Now().Add(-time.Minute)
 		upload(fs, "t2", stagedAt.Add(30*time.Second))
-		require.NoError(t, m.Execute(WithTableStagedAt(context.Background(), stagedAt), NewManagerClient(fs.Client), "CreateTable",
+		require.NoError(t, m.Execute(WithCatalogAssignedLocation(WithTableStagedAt(context.Background(), stagedAt)), NewManagerClient(fs.Client), "CreateTable",
 			&CreateTableRequest{TableBucketARN: mustBucketARN(t), Namespace: []string{"ns"}, Name: "t2", Format: FormatIceberg,
 				MetadataLocation: renameLocation("ns/t2/metadata/v1.metadata.json")}, nil, "admin"))
 

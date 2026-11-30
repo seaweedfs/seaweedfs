@@ -199,7 +199,7 @@ func TestUpdateViewRejectsLostUpdate(t *testing.T) {
 	assert.Equal(t, http.StatusConflict, code, "%+v", resp)
 	assert.Equal(t, ErrCodeConflict, resp.Type, "%+v", resp)
 	got := &GetViewResponse{}
-	require.NoError(t, m.Execute(context.Background(), NewManagerClient(fs.Client), "GetView", getViewRequest(t, "v"), got, ""))
+	require.NoError(t, m.Execute(assignedCtx(), NewManagerClient(fs.Client), "GetView", getViewRequest(t, "v"), got, ""))
 	assert.Equal(t, updateViewRequest(t, token, "v2-winner").MetadataLocation, got.MetadataLocation, "the first update must survive")
 }
 

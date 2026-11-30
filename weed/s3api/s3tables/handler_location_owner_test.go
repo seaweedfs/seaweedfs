@@ -393,6 +393,91 @@ func TestRecordGoneDropsItsMoveReservation(t *testing.T) {
 	})
 }
 
+// assignedCtx is the context of a catalog call this process makes: the
+// Iceberg REST catalog and the Lance namespace pass the locations they were
+// assigned (or, for a register, existing files), which a client's CreateTable
+// or CreateView may not (WithCatalogAssignedLocation). Tests that are about
+// another rule set up their tables through it.
+func assignedCtx() context.Context {
+	return WithCatalogAssignedLocation(context.Background())
+}
+
+// A client's CreateTable or CreateView names no location: the catalog
+// assigns one. Naming one is refused with 400 and nothing is created; only
+// this process's own callers, which pass the location they were assigned, may.
+func TestAClientCreateNamesNoLocation(t *testing.T) {
+	fs, m := startRenameManager(t)
+	bucketARN := mustBucketARN(t)
+	nsPath := GetNamespacePath(renameTestBucket, "ns")
+	client := func(op string, req interface{}) error {
+		return m.Execute(context.Background(), NewManagerClient(fs.Client), op, req, nil, "")
+	}
+	for name, c := range map[string]struct {
+		op  string
+		req interface{}
+	}{
+		"iceberg table": {"CreateTable", &CreateTableRequest{TableBucketARN: bucketARN, Namespace: []string{"ns"}, Name: "mine", Format: FormatIceberg,
+			MetadataLocation: renameLocation("ns/mine/metadata/v1.metadata.json")}},
+		"lance table": {"CreateTable", &CreateTableRequest{TableBucketARN: bucketARN, Namespace: []string{"ns"}, Name: "mine2", Format: FormatLance,
+			MetadataLocation: renameLocation("ns/mine2")}},
+		"view": {"CreateView", &CreateViewRequest{TableBucketARN: bucketARN, Namespace: []string{"ns"}, Name: "mine3",
+			MetadataLocation: renameLocation("ns/mine3/metadata/v1.metadata.json")}},
+	} {
+		var s3Err *S3TablesError
+		if assert.ErrorAs(t, client(c.op, c.req), &s3Err, name) {
+			assert.Equal(t, ErrCodeInvalidRequest, s3Err.Type, name)
+		}
+	}
+	for _, name := range []string{"mine", "mine2", "mine3"} {
+		assert.Nil(t, fs.Get(nsPath, name), name)
+	}
+	// positive controls: a client create without a location, and the catalog's own call with one
+	require.NoError(t, client("CreateTable", &CreateTableRequest{TableBucketARN: bucketARN, Namespace: []string{"ns"}, Name: "plain", Format: FormatIceberg}))
+	require.NoError(t, m.Execute(assignedCtx(), NewManagerClient(fs.Client), "CreateTable", &CreateTableRequest{TableBucketARN: bucketARN, Namespace: []string{"ns"}, Name: "mine", Format: FormatIceberg,
+		MetadataLocation: renameLocation("ns/mine/metadata/v1.metadata.json")}, nil, ""))
+}
+
+// A live Iceberg stage-create holds its location like the record it commits
+// to: a create over it is refused, while a create of the stage's name at
+// another location, and any create once the stage has expired, goes ahead.
+func TestALiveStageHoldsItsLocation(t *testing.T) {
+	fs, m := startRenameManager(t)
+	bucketARN := mustBucketARN(t)
+	stage := func(t *testing.T, table, location string, expiresAt time.Time) {
+		t.Helper()
+		content, err := json.Marshal(map[string]string{"location": renameLocation(location), "expires_at": expiresAt.UTC().Format(time.RFC3339Nano)})
+		require.NoError(t, err)
+		stagedDir := path.Join(GetTableBucketPath(renameTestBucket), StagedTablesDirName)
+		fs.Put(GetTableBucketPath(renameTestBucket), StagedTablesDirName, nil)
+		fs.Put(stagedDir, "ns", nil)
+		fs.Put(path.Join(stagedDir, "ns"), table, nil)
+		dir := path.Join(stagedDir, "ns", table)
+		_, err = fs.Client.CreateEntry(context.Background(), &filer_pb.CreateEntryRequest{Directory: dir, Entry: &filer_pb.Entry{Name: table + ".json", Content: content}})
+		require.NoError(t, err)
+	}
+	create := func(name string) (int, S3TablesError) {
+		return runHandler(t, m, fs.Client, "CreateTable", &CreateTableRequest{TableBucketARN: bucketARN, Namespace: []string{"ns"}, Name: name, Format: FormatLance})
+	}
+
+	stage(t, "staged", "ns/lance1/data", time.Now().Add(time.Hour))
+	status, resp := create("lance1")
+	assert.Equal(t, http.StatusConflict, status, "%+v", resp)
+	assert.Nil(t, fs.Get(GetNamespacePath(renameTestBucket, "ns"), "lance1"))
+
+	stage(t, "lance2", "ns/lance2/data", time.Now().Add(time.Hour))
+	status, resp = create("lance2")
+	assert.Equal(t, http.StatusConflict, status, "a stage of the same name: %+v", resp)
+	assert.Nil(t, fs.Get(GetNamespacePath(renameTestBucket, "ns"), "lance2"))
+
+	stage(t, "lance4", "ns/lance4-x", time.Now().Add(time.Hour))
+	status, resp = create("lance4")
+	assert.Equal(t, http.StatusOK, status, "a stage of the same name elsewhere: %+v", resp)
+
+	stage(t, "expired", "ns/lance3/data", time.Now().Add(-time.Hour))
+	status, resp = create("lance3")
+	assert.Equal(t, http.StatusOK, status, "%+v", resp)
+}
+
 // An update may not move a table's root: its older snapshots keep naming files
 // under the root it has, which a move would leave to no record. A table then
 // registered over that root would load them, and its drop would purge them.

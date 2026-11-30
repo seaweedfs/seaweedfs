@@ -128,11 +128,9 @@ func (s *Server) handleDeclareTable(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	location := strings.TrimSuffix(req.Location, "/")
-	if location == "" {
-		location = tableLocation(bucket, ns, name)
-	} else if err := confineLocation(bucket, location); err != nil {
-		writeError(w, r, http.StatusBadRequest, codeInvalidInput, err.Error())
+	location := tableLocation(bucket, ns, name)
+	if requested := strings.TrimSuffix(strings.TrimSpace(req.Location), "/"); requested != "" && requested != location {
+		writeError(w, r, http.StatusBadRequest, codeInvalidInput, s3tables.ErrClientTableLocation.Error())
 		return
 	}
 
@@ -680,6 +678,7 @@ func (s *Server) createTable(r *http.Request, bucket string, ns []string, name, 
 		// is the dataset root itself.
 		MetadataLocation: location,
 	}
+	r = r.WithContext(s3tables.WithCatalogAssignedLocation(r.Context()))
 	var resp s3tables.CreateTableResponse
 	if err := s.execute(r, "CreateTable", req, &resp); err != nil {
 		return "", err

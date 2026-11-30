@@ -42,7 +42,7 @@ func runHandler(t *testing.T, m *Manager, client filer_pb.SeaweedFilerClient, op
 	t.Helper()
 	body, err := json.Marshal(input)
 	require.NoError(t, err)
-	req, err := newManagerRequest(context.Background(), operation, body, "admin")
+	req, err := newManagerRequest(assignedCtx(), operation, body, "admin")
 	require.NoError(t, err)
 	recorder := httptest.NewRecorder()
 	m.handler.HandleRequest(recorder, req, NewManagerClient(client))

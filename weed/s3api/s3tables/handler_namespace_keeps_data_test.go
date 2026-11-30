@@ -49,7 +49,7 @@ func keptDataDir() string {
 func listedNamespaces(t *testing.T, m *Manager, fs *s3tablestest.MemFiler) []string {
 	t.Helper()
 	resp := &ListNamespacesResponse{}
-	require.NoError(t, m.Execute(context.Background(), NewManagerClient(fs.Client), "ListNamespaces",
+	require.NoError(t, m.Execute(assignedCtx(), NewManagerClient(fs.Client), "ListNamespaces",
 		&ListNamespacesRequest{TableBucketARN: mustBucketARN(t)}, resp, ""))
 	names := make([]string, 0, len(resp.Namespaces))
 	for _, namespace := range resp.Namespaces {
