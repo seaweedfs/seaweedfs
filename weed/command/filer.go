@@ -63,6 +63,10 @@ const s3PreStopSecondsUsage = "seconds to keep serving after SIGTERM, with /stat
 // allowBackslashInKeyUsage documents the S3 flag keeping '\' a literal
 // object-key character instead of normalizing it to '/'. Repeated '//' in a
 // key still collapses: a filer entry name cannot contain an empty segment.
+// noSuchBucketWhenDeniedUsage documents the S3 flag answering NoSuchBucket
+// to a signed caller denied on a missing bucket; shared by every command.
+const noSuchBucketWhenDeniedUsage = "answer 404 NoSuchBucket, as AWS S3 does, instead of 403 AccessDenied when a caller whose signature verified is denied on a bucket that does not exist. This tells every authenticated identity whether a bucket name exists; anonymous callers still get 403"
+
 const allowBackslashInKeyUsage = "treat backslash as a regular object-key character instead of converting it to '/' (aws-compatible; '//' still collapses)"
 
 // The S3 gateway's filer timeouts, shared by every command that runs it. They
@@ -220,6 +224,7 @@ func init() {
 	filerS3Options.readerCacheSizeMB = cmdFiler.Flag.Int64("s3.readerCacheSizeMB", 0, "memory budget in MiB for downloaded and in-flight reader buffers across all S3 GETs (0 means unlimited)")
 	filerS3Options.allowUntrustedRemoteEndpoints = cmdFiler.Flag.Bool("s3.allowUntrustedRemoteEndpoints", false, allowUntrustedRemoteEndpointsUsage)
 	filerS3Options.allowBackslashInKey = cmdFiler.Flag.Bool("s3.allowBackslashInKey", false, allowBackslashInKeyUsage)
+	filerS3Options.noSuchBucketWhenDenied = cmdFiler.Flag.Bool("s3.noSuchBucketWhenDenied", false, noSuchBucketWhenDeniedUsage)
 	filerS3Options.iamSelfServiceRequiresGrant = cmdFiler.Flag.Bool("s3.iam.selfServiceRequiresGrant", false, iamSelfServiceRequiresGrantUsage)
 	filerS3Options.routedLookupTimeout = cmdFiler.Flag.Duration("s3.routedLookupTimeout", defaultS3RoutedLookupTimeout, s3RoutedLookupTimeoutUsage)
 	filerS3Options.unreachableOwnerTTL = cmdFiler.Flag.Duration("s3.unreachableOwnerTTL", defaultS3UnreachableOwnerTTL, s3UnreachableOwnerTTLUsage)

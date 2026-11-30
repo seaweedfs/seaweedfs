@@ -94,6 +94,10 @@ type S3ApiServerOption struct {
 	// GetUser) need an explicit iam: grant instead of being allowed to every
 	// authenticated identity.
 	IamSelfServiceRequiresGrant bool
+	// NoSuchBucketWhenDenied answers 404 NoSuchBucket, as AWS S3 does, to a
+	// caller whose signature verified and who is denied on a bucket that
+	// does not exist. Off by default: every such request answers 403.
+	NoSuchBucketWhenDenied bool
 	// RoutedLookupTimeout bounds a route-by-key entry lookup at a key owner
 	// that is not the current filer; past it the read fails over to the next
 	// filer. 0 leaves the lookup unbounded.
@@ -439,6 +443,15 @@ func NewS3ApiServerWithStore(router *mux.Router, option *S3ApiServerOption, expl
 			return nil, false
 		}
 		return entry.Extended, true
+	}
+	// Through the bucket config cache (positive and negative entries), which
+	// the IAM path above has often just filled: a denied request costs no
+	// extra filer lookup when the answer is cached.
+	if option.NoSuchBucketWhenDenied {
+		iam.bucketMissing = func(bucket string) bool {
+			_, errCode := s3ApiServer.getBucketConfig(bucket)
+			return errCode == s3err.ErrNoSuchBucket
+		}
 	}
 
 	// Initialize advanced IAM system if config is provided or explicitly enabled

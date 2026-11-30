@@ -93,6 +93,12 @@ type IdentityAccessManagement struct {
 	// NewS3ApiServer; nil in tests.
 	objectEntryForPolicy func(r *http.Request, bucket, object string) (map[string][]byte, bool)
 
+	// bucketMissing reports whether a bucket is known NOT to exist; a failed
+	// lookup is not "missing". Used only by refineDenial. Set by
+	// NewS3ApiServer when NoSuchBucketWhenDenied is on; nil otherwise, which
+	// keeps every denial 403.
+	bucketMissing func(bucket string) bool
+
 	// Cached policy engine for IAM policy fallback evaluation.
 	// Keyed by policy name, kept in sync by PutPolicy/DeletePolicy.
 	iamPolicyEngine *policy_engine.PolicyEngine
@@ -1780,8 +1786,8 @@ func (iam *IdentityAccessManagement) Auth(f http.HandlerFunc, action Action) htt
 		// succeeds but authZ denies, so the denied request still audits its
 		// requester; a failed authN resolves no identity at all.
 		since := iam.inFlightGeneration()
-		identity, errCode, _ := iam.authRequestWithAuthType(r, action)
-		errCode = refineDenialForBucketName(r, identity, errCode)
+		identity, errCode, authType := iam.authRequestWithAuthType(r, action)
+		errCode = iam.refineDenial(r, identity, errCode, authType)
 		if errCode != s3err.ErrNone {
 			glog.V(3).Infof("auth error: %v", errCode)
 		}
@@ -1820,13 +1826,66 @@ func (iam *IdentityAccessManagement) AuthPostPolicy(f http.HandlerFunc, action A
 			}
 		}
 
-		errCode = refineDenialForBucketName(r, identity, errCode)
+		errCode = iam.refineDenial(r, identity, errCode, authType)
 		if errCode != s3err.ErrNone {
 			glog.V(3).Infof("auth error: %v", errCode)
 		}
 
 		iam.handleAuthResult(w, r, identity, errCode, f)
 	}
+}
+
+// refineDenial extends refineDenialForBucketName with the other answer AWS S3
+// gives a denied request: 404 NoSuchBucket when the bucket does not exist and
+// the caller's signature (or token) verified. AWS tells an authenticated
+// caller whether a bucket name exists; it tells an anonymous one nothing.
+// Only with NoSuchBucketWhenDenied (bucketMissing wired); otherwise unchanged.
+//   - the anonymous identity, under any auth type (a streaming-unsigned PUT
+//     without a signature resolves to it), keeps 403;
+//   - a bucket-level PUT (CreateBucket, or configuring a bucket) keeps 403,
+//     as AWS answers a refused create;
+//   - a lookup that fails, or no lookup wired, keeps 403: unknown is never
+//     "missing".
+//
+// at is the request's auth type; callers that verified a signature themselves
+// (the POST policy handler) pass authTypeSigned.
+func (iam *IdentityAccessManagement) refineDenial(r *http.Request, identity *Identity, errCode s3err.ErrorCode, at authType) s3err.ErrorCode {
+	errCode = refineDenialForBucketName(r, identity, errCode)
+	if errCode != s3err.ErrAccessDenied || identity == nil || iam.bucketMissing == nil {
+		return errCode
+	}
+	if !isSignedAuthType(at) || iam.isAnonymousIdentity(identity) {
+		return errCode
+	}
+	bucket, object := s3_constants.GetBucketAndObject(r)
+	if bucket == "" {
+		return errCode
+	}
+	if r.Method == http.MethodPut && (object == "" || object == "/") {
+		return errCode
+	}
+	if iam.bucketMissing(bucket) {
+		return s3err.ErrNoSuchBucket
+	}
+	return errCode
+}
+
+// isSignedAuthType reports whether requests of this type carry a signature or
+// a token that authentication verified. Streaming-unsigned names only the body
+// encoding (botocore sends it for a plain PUT, signed or not); an unsigned one
+// resolves to the anonymous identity, which isAnonymousIdentity refuses.
+func isSignedAuthType(at authType) bool {
+	switch at {
+	case authTypeSigned, authTypePresigned, authTypeStreamingSigned, authTypeStreamingUnsigned,
+		authTypeSignedV2, authTypePresignedV2, authTypeJWT:
+		return true
+	}
+	return false
+}
+
+func (iam *IdentityAccessManagement) isAnonymousIdentity(identity *Identity) bool {
+	return identity == iam.identityAnonymous || identity.Name == "" || identity.Name == s3_constants.AccountAnonymousId ||
+		(identity.Account != nil && identity.Account.Id == s3_constants.AccountAnonymousId)
 }
 
 // refineDenialForBucketName answers 400 InvalidBucketName, as AWS S3 does,
