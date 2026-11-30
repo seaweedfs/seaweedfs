@@ -191,6 +191,8 @@ func runFuse(cmd *Command, args []string) bool {
 			}
 		case "cacheDirWrite":
 			mountOptions.cacheDirForWrite = &parameter.value
+		case "cacheMinFreeSpace":
+			mountOptions.cacheMinFreeSpace = &parameter.value
 		case "writeBufferSizeMB":
 			if parsed, err := strconv.ParseInt(parameter.value, 0, 64); err == nil {
 				mountOptions.writeBufferSizeMB = &parsed

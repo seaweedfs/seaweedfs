@@ -198,6 +198,7 @@ type fileSystemParams struct {
 	chunkSizeLimitMB int
 	cacheDirForRead  string
 	cacheDirForWrite string
+	cacheMinFree     *util.MinFreeSpace // the parsed -cacheMinFreeSpace
 
 	// eagerFilerCreate persists a created file's entry at create time rather
 	// than at flush. A platform sets it when it cannot run the flush before
@@ -230,6 +231,7 @@ func buildSeaweedFileSystem(option *MountOptions, p fileSystemParams) *mount.WFS
 		ReaderCacheSizeMB:           readerCacheSizeMB,
 		CacheDirForRead:             p.cacheDirForRead,
 		CacheSizeMBForRead:          *option.cacheSizeMBForRead,
+		CacheMinFreeSpace:           p.cacheMinFree,
 		CacheDirForWrite:            p.cacheDirForWrite,
 		WriteBufferSizeMB:           *option.writeBufferSizeMB,
 		CacheMetaTTlSec:             *option.cacheMetaTtlSec,
@@ -363,6 +365,19 @@ func resolveMountRoot(filerMountRootPath string) string {
 }
 
 // resolveCacheDirs falls back to the read cache when no write cache is set.
+// parseCacheMinFreeSpace reads -cacheMinFreeSpace, written like the volume
+// server's -minFreeSpace.
+func parseCacheMinFreeSpace(option *MountOptions) (*util.MinFreeSpace, error) {
+	if option.cacheMinFreeSpace == nil {
+		return nil, nil
+	}
+	minFreeSpace, err := util.ParseMinFreeSpace(*option.cacheMinFreeSpace)
+	if err != nil {
+		return nil, fmt.Errorf("cacheMinFreeSpace %q: want a percentage like 1 or a size like 10GiB", *option.cacheMinFreeSpace)
+	}
+	return minFreeSpace, nil
+}
+
 func resolveCacheDirs(option *MountOptions) (string, string) {
 	cacheDirForRead := util.ResolvePath(*option.cacheDirForRead)
 	cacheDirForWrite := util.ResolvePath(*option.cacheDirForWrite)

@@ -471,3 +471,36 @@ func Test_ensureMountRootDirectory(t *testing.T) {
 		}
 	})
 }
+
+func Test_parseCacheMinFreeSpace(t *testing.T) {
+	for _, tc := range []struct {
+		value   string
+		want    string
+		wantErr bool
+	}{
+		{value: "1", want: "1.00%"},
+		{value: "0", want: "0.00%"},
+		{value: "10GiB", want: "10GiB"},
+		{value: "101", wantErr: true},
+		{value: "lots", wantErr: true},
+	} {
+		value := tc.value
+		got, err := parseCacheMinFreeSpace(&MountOptions{cacheMinFreeSpace: &value})
+		if tc.wantErr {
+			if err == nil {
+				t.Errorf("-cacheMinFreeSpace=%s: no error", tc.value)
+			}
+			continue
+		}
+		if err != nil {
+			t.Errorf("-cacheMinFreeSpace=%s: %v", tc.value, err)
+			continue
+		}
+		if got.String() != tc.want {
+			t.Errorf("-cacheMinFreeSpace=%s: %s, want %s", tc.value, got, tc.want)
+		}
+	}
+	if got, err := parseCacheMinFreeSpace(&MountOptions{}); got != nil || err != nil {
+		t.Errorf("unset -cacheMinFreeSpace: %v, %v; want no floor", got, err)
+	}
+}
