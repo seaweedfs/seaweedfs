@@ -1,8 +1,7 @@
-# Planned cleaning changes after v1.0.0
+# Cleaning changes in v1.0.1
 
-These changes are proposed for v1.0.1. They are not a claim about v1.0.0 or
-qualification of a published binary. The v1.0.0 release note's cleaning limits
-describe that release; this change replaces those limits when it is released.
+These changes are in v1.0.1. They replace the v1.0.0 release note's cleaning
+limits.
 
 - Cleaning removes unreferenced roots, then segments, then chunks. It no longer
   waits for volume deletion to reclaim abandoned roots and segments.
@@ -19,8 +18,7 @@ describe that release; this change replaces those limits when it is released.
   through the existing worker. Queued is not completed; an ended worker refuses.
 
 See [cleaning and the schedule command](../standalone-deployment.md#resuming-cleaning-passes).
-Linux/race qualification and the production-layout CLI verifier evidence remain
-separate gates. A live graph/count check is not a `verify`-clean result.
+A live graph/count check is not a `verify`-clean result.
 
 ### Last holder maintenance pass
 
