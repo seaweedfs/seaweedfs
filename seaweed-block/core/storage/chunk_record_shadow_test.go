@@ -451,3 +451,57 @@ func TestShadowBaseInstallCompletingChangesEveryChunk(t *testing.T) {
 		t.Fatalf("%d shell events refused", n)
 	}
 }
+
+// E6 at a delayed settlement: a cut whose CAS outcome is unknown leaves its
+// captured chunk HU; the settlement that later finds the proposal landed
+// commits it (HP). A write before the settlement keeps the chunk a
+// candidate: its old Commit is skipped, and the next cut publishes it.
+func TestShadowDelayedSettlementCommitsTheCapturedChunks(t *testing.T) {
+	for _, writeFirst := range []bool{false, true} {
+		s, l, f := filledFreshVolume(t)
+		if _, err := s.Write(ctChunkBlocks, makeBlock(ctBlockSize, 0x61)); err != nil { // chunk 1
+			t.Fatal(err)
+		}
+		f.mu.Lock()
+		f.casModes = []fakeCASMode{casDeferred}
+		f.mu.Unlock()
+		if _, err := l.Cut(ctTimeout(t)); !errors.Is(err, errChunkCASOutcomeUnknown) {
+			t.Fatalf("setup: cut with a retained CAS: %v", err)
+		}
+		if k := shadowKind(l, 1); k != chunkkernel.HashUnpublished {
+			t.Fatalf("captured, outcome unknown: %s, want HU", k)
+		}
+		if f.releaseDeferredCAS() != 1 {
+			t.Fatal("setup: the retained CAS did not apply")
+		}
+		local := makeBlock(ctBlockSize, 0x62)
+		if writeFirst {
+			if _, err := s.Write(ctChunkBlocks+1, local); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := l.resolvePending(ctTimeout(t)); err != nil {
+			t.Fatal(err)
+		}
+		want := chunkkernel.HashPublished
+		if writeFirst {
+			want = chunkkernel.Unknown
+		}
+		if k := shadowKind(l, 1); k != want {
+			t.Fatalf("writeFirst=%v: after the settlement %s, want %s", writeFirst, k, want)
+		}
+		r, err := l.Cut(ctTimeout(t))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if writeFirst && !bytes.Equal(blockOf(f.imageOf(t, r.Head), ctChunkBlocks+1), local) {
+			t.Fatal("the next cut lost the write made before the settlement")
+		}
+		if k := shadowKind(l, 1); k != chunkkernel.HashPublished {
+			t.Fatalf("writeFirst=%v: after the next cut %s, want HP", writeFirst, k)
+		}
+		if n := shadowDefects(l); n != 0 {
+			t.Fatalf("%d shell events refused", n)
+		}
+	}
+}

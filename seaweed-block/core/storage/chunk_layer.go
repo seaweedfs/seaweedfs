@@ -150,6 +150,10 @@ type chunkLayerImpl struct {
 	// pendingAborted says the unresolved detach in pending was settled
 	// by its caller (ForgetAbortedDetach): it is never proposed again.
 	pendingAborted bool
+	// pendingCaptured: the unresolved proposal's captured chunks (index,
+	// captured version and hash, no bytes): the record's Commit for them
+	// waits for the settlement that finds the proposal landed.
+	pendingCaptured []capturedChunk
 	pendingCut     chunkCutResult
 	// pendingBase is the version the unresolved CAS expected. While HEAD is
 	// still at it, that CAS may still land, so a read alone never settles it.
@@ -892,6 +896,9 @@ func (l *chunkLayerImpl) shadowExemptLocked(idx uint64) bool {
 	if l.own[idx] {
 		return true
 	}
+	if v, ok := l.shadow.settledAt(idx); ok && v == l.chunkVersion(idx) {
+		return true // committed at a delayed settlement, unchanged since
+	}
 	v, ok := l.shadow.recoverKilled(idx)
 	m, marked := l.filledClean[idx]
 	return ok && marked && v == l.chunkVersion(idx) && l.head.Chunks[idx] == m.ref
@@ -900,16 +907,34 @@ func (l *chunkLayerImpl) shadowExemptLocked(idx uint64) bool {
 // shadowCommit is the record's E6: the HEAD just installed names every
 // captured chunk's hash at its captured version.
 func (l *chunkLayerImpl) shadowCommit(captured []capturedChunk, versions map[uint64]uint64) {
+	l.shadowCommitCaptured(pendingCapture(captured, versions), false)
+}
+
+// shadowCommitCaptured is E6 for chunks whose captured versions are set: at
+// once after a commit, or at the settlement that finds a pending proposal
+// landed. A chunk written since its capture is skipped by the guard.
+func (l *chunkLayerImpl) shadowCommitCaptured(captured []capturedChunk, delayed bool) {
 	sh := l.shadow
 	if sh == nil {
 		return
 	}
 	for _, c := range captured {
-		if v, ok := versions[c.idx]; ok {
-			c.version = v
-			sh.commit(c, func() uint64 { return l.chunkVersion(c.idx) })
+		if sh.commit(c, func() uint64 { return l.chunkVersion(c.idx) }) && delayed {
+			sh.noteSettled(c.idx, c.version)
 		}
 	}
+}
+
+// pendingCapture keeps what the record's Commit needs of each captured
+// chunk (index, hash, captured version), without its bytes.
+func pendingCapture(captured []capturedChunk, versions map[uint64]uint64) []capturedChunk {
+	out := make([]capturedChunk, 0, len(captured))
+	for _, c := range captured {
+		if v, ok := versions[c.idx]; ok {
+			out = append(out, capturedChunk{idx: c.idx, version: v, sum: c.sum, zero: c.zero})
+		}
+	}
+	return out
 }
 
 func (l *chunkLayerImpl) recordCapturedEqualMarks(captured []capturedChunk, versions map[uint64]uint64, head chunkHead) {
@@ -1406,6 +1431,7 @@ func (l *chunkLayerImpl) captureLocked(ctx context.Context, detach bool) (res ch
 		p := copyHead(next)
 		l.pending = &p
 		l.pendingDetach, l.pendingCut, l.pendingBase, l.pendingAborted = detach, chunkCutResult{H: h, FullHash: all}, expected, false
+		l.pendingCaptured = pendingCapture(captured, capturedVersions)
 		l.stMu.Unlock()
 		// The session stays open: the commit may still land, and the
 		// settlement replays it in the same session (resolvePending).
@@ -1545,10 +1571,13 @@ func (l *chunkLayerImpl) SettleDetach(ctx context.Context) (settled detachSettle
 	cut := l.pendingCut
 	l.pending = nil
 	l.pendingDetach, l.pendingCut, l.pendingBase, l.pendingAborted = false, chunkCutResult{}, chunkHeadVersion{}, false
+	landed := l.pendingCaptured
+	l.pendingCaptured = nil
 	switch {
 	case sameProposal(cur, *pending):
 		l.noteSettled(l.head, cur)
 		l.head, l.remoteLSN = copyHead(cur), cur.RemoteLSN
+		l.shadowCommitCaptured(landed, true)
 		cut.Head = copyHead(cur)
 		l.detached = &cut
 		r := cut
@@ -1741,10 +1770,13 @@ func (l *chunkLayerImpl) resolvePending(ctx context.Context) (err error) {
 	l.pending = nil
 	wasDetach, cut := l.pendingDetach, l.pendingCut
 	l.pendingDetach, l.pendingCut, l.pendingBase, l.pendingAborted = false, chunkCutResult{}, chunkHeadVersion{}, false
+	landed := l.pendingCaptured
+	l.pendingCaptured = nil
 	switch {
 	case sameProposal(cur, *pending):
 		l.noteSettled(l.head, cur)
 		l.head, l.remoteLSN = copyHead(cur), cur.RemoteLSN
+		l.shadowCommitCaptured(landed, true)
 		if wasDetach {
 			cut.Head = copyHead(cur)
 			l.detached = &cut
@@ -2036,6 +2068,7 @@ func (l *chunkLayerImpl) finishCut(head chunkHead, h uint64, changed []uint64, n
 	defer l.stMu.Unlock()
 	l.noteSettled(l.head, head)
 	l.head, l.remoteLSN, l.pending = copyHead(head), h, nil
+	l.pendingCaptured = nil
 	l.reusable = nil
 	l.inflight = map[uint64]bool{}
 	l.hdr = chunkBitmapHeader{BaseLSN: h, HeadGen: head.Gen, Epoch: head.Epoch, Base: chunkBaseNone}

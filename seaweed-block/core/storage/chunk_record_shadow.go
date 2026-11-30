@@ -41,7 +41,28 @@ type chunkRecordShadow struct {
 	scratchP map[uint64]bool
 	// killed: chunks whose clean mark only Recover's version bump killed,
 	// with the version Recover left (an exemption the checker names).
-	killed map[uint64]uint64
+	killed  map[uint64]uint64
+	settled map[uint64]uint64
+}
+
+// settled: chunks a delayed settlement committed, with their captured
+// version. The engine returned them to its dirty set when the outcome was
+// unknown and compares them again; their bytes are the ones HEAD names
+// while the version holds (an exemption the checker names).
+func (s *chunkRecordShadow) noteSettled(chunk, version uint64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.settled == nil {
+		s.settled = map[uint64]uint64{}
+	}
+	s.settled[chunk] = version
+}
+
+func (s *chunkRecordShadow) settledAt(chunk uint64) (uint64, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	v, ok := s.settled[chunk]
+	return v, ok
 }
 
 func (s *chunkRecordShadow) noteRecoverKilled(chunk, version uint64) {
@@ -187,14 +208,16 @@ func (s *chunkRecordShadow) hashed(c capturedChunk, current func() uint64, head 
 
 // commit is E5 and E6: a HEAD names the chunk's captured hash. Skipped when
 // the chunk was written since its capture.
-func (s *chunkRecordShadow) commit(c capturedChunk, current func() uint64) {
+func (s *chunkRecordShadow) commit(c capturedChunk, current func() uint64) bool {
 	if c.idx >= s.rec.chunks {
-		return
+		return false
 	}
 	same := capturedAt(c.version, current)
-	if _, _, err := s.rec.ApplyIf(c.idx, chunkkernel.Commit, dash, &c.sum, same); err != nil {
+	_, ok, err := s.rec.ApplyIf(c.idx, chunkkernel.Commit, dash, &c.sum, same)
+	if err != nil {
 		s.defect(c.idx, chunkkernel.Commit, err)
 	}
+	return ok && err == nil
 }
 
 // capturedAt is E4-E6's guard: the chunk still has the version its cut
@@ -252,18 +275,25 @@ func (s *chunkRecordShadow) check(engine map[uint64]bool, skip func(uint64) bool
 			miss = append(miss, idx)
 		}
 	}
-	s.mu.Lock()
-	for idx, k := range s.rec.kinds {
-		if withExtra && isRecordCandidate(k) && !engine[uint64(idx)] && !(k == chunkkernel.Partial && s.scratchP[uint64(idx)]) {
-			extra = append(extra, uint64(idx))
+	if withExtra || shadowFindings != nil { // tests only: O(chunks), never at a production barrier
+		s.mu.Lock()
+		for idx, k := range s.rec.kinds {
+			if isRecordCandidate(k) && !engine[uint64(idx)] && !(k == chunkkernel.Partial && s.scratchP[uint64(idx)]) {
+				extra = append(extra, uint64(idx))
+			}
 		}
+		s.mu.Unlock()
 	}
-	s.mu.Unlock()
 	s.rec.mu.Unlock()
 	s.mu.Lock()
 	s.misses += uint64(len(miss))
 	s.extra += uint64(len(extra))
 	s.mu.Unlock()
+	if len(extra) > 0 && shadowFindings != nil {
+		msg := fmt.Sprintf("chunk record shadow: %d record candidates the engine does not name (first chunk %d, kind %s)", len(extra), extra[0], s.rec.Kind(extra[0]))
+		log.Printf("level=WARN %s", msg)
+		shadowFindings(msg)
+	}
 	if len(miss) > 0 {
 		msg := fmt.Sprintf("chunk record shadow: %d engine candidates are not record candidates (first chunk %d, kind %s): %v", len(miss), miss[0], s.rec.Kind(miss[0]), errShadowMiss)
 		log.Printf("level=WARN %s", msg)
