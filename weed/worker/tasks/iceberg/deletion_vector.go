@@ -124,7 +124,7 @@ func readDeletionVector(ctx context.Context, filerClient filer_pb.SeaweedFilerCl
 		cache[df.FilePath()] = data
 	}
 	offset, size := *df.ContentOffset(), *df.ContentSizeInBytes()
-	if offset < 0 || size <= 0 || offset+size > int64(len(data)) {
+	if offset < 0 || size <= 0 || offset > int64(len(data)) || size > int64(len(data))-offset {
 		return nil, fmt.Errorf("blob [%d, +%d) outside %s (%d bytes)", offset, size, df.FilePath(), len(data))
 	}
 	bitmap, err := dv.DeserializeDV(data[offset:offset+size], df.Count())

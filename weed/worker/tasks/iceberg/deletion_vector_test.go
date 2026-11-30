@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"math"
 	"path"
 	"strings"
 	"testing"
@@ -523,3 +524,16 @@ func writeV3Table(t *testing.T, fs *fakeFilerServer, setup tableSetup,
 }
 
 func ptrInt64(v int64) *int64 { return &v }
+
+func TestReadDeletionVectorBlobPastTheEnd(t *testing.T) {
+	dfb, err := iceberg.NewDataFileBuilder(*iceberg.UnpartitionedSpec, iceberg.EntryContentPosDeletes,
+		"data/dv.puffin", iceberg.PuffinFile, map[int]any{}, nil, nil, 1, 8)
+	if err != nil {
+		t.Fatalf("build dv file: %v", err)
+	}
+	dfb.ReferencedDataFile("data/f1.parquet").ContentOffset(math.MaxInt64).ContentSizeInBytes(2)
+	cache := map[string][]byte{"data/dv.puffin": make([]byte, 8)}
+	if _, err := readDeletionVector(context.Background(), nil, "test-bucket", "ns/tbl", dfb.Build(), cache); err == nil {
+		t.Fatal("blob past the end of the Puffin file was accepted")
+	}
+}
