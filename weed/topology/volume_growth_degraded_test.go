@@ -243,3 +243,36 @@ func findDataNode(t *testing.T, topo *Topology, id string) *DataNode {
 	t.Fatalf("data node %s not found", id)
 	return nil
 }
+
+func TestFindDegradedSlotsSkipsRefusedServers(t *testing.T) {
+	vg := NewDefaultVolumeGrowth()
+	down := setup(topologyLayoutOneDataCenterDown)
+	server11 := findDataNode(t, down, "server11")
+	option := &VolumeGrowOption{
+		ReplicaPlacement: mustPlacement(t, "200"),
+		refused:          map[*DataNode]bool{server11: true},
+	}
+	for i := 0; i < 20; i++ {
+		servers, reservation, _, ok := vg.findDegradedSlots(down, option)
+		if !ok {
+			t.Fatal("expected degraded slots on the servers that did not refuse")
+		}
+		reservation.releaseAllReservations()
+		for _, s := range servers {
+			if s == server11 {
+				t.Fatal("picked a server that refused the allocation while server12 fits")
+			}
+		}
+	}
+
+	server21 := findDataNode(t, down, "server21")
+	option.refused[server21] = true
+	servers, reservation, _, ok := vg.findDegradedSlots(down, option)
+	if !ok {
+		t.Fatal("refused servers must be retried when no other server fits")
+	}
+	reservation.releaseAllReservations()
+	if len(servers) != 2 {
+		t.Fatalf("got %d servers, want 2", len(servers))
+	}
+}
