@@ -30,6 +30,11 @@ func RunMount(option *MountOptions, umask os.FileMode) bool {
 		fmt.Println(err)
 		return false
 	}
+	cacheMinFree, parseErr := parseCacheMinFreeSpace(option)
+	if parseErr != nil {
+		fmt.Println(parseErr)
+		return false
+	}
 
 	// basic checks
 	chunkSizeLimitMB := *mountOptions.chunkSizeLimitMB
@@ -264,6 +269,7 @@ func RunMount(option *MountOptions, umask os.FileMode) bool {
 		chunkSizeLimitMB: chunkSizeLimitMB,
 		cacheDirForRead:  cacheDirForRead,
 		cacheDirForWrite: cacheDirForWrite,
+		cacheMinFree:     cacheMinFree,
 	})
 
 	if !createMountRoot(seaweedFileSystem, mountRoot, bucketRootPath, filerAddresses) {

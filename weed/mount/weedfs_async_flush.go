@@ -53,8 +53,8 @@ func (wfs *WFS) processAsyncFlushItem(item *asyncFlushItem) {
 // This enables close() to return immediately for small file workloads (e.g., rsync),
 // while the actual I/O happens concurrently in the background.
 func (wfs *WFS) completeAsyncFlush(fh *FileHandle) {
-	glog.V(4).Infof("completeAsyncFlush inode %d fh %d saved=%s/%s dirtyMetadata=%v isDeleted=%v isRenamed=%v",
-		fh.inode, fh.fh, fh.savedDir, fh.savedName, fh.dirtyMetadata, fh.isDeleted, fh.isRenamed)
+	glog.V(4).Infof("completeAsyncFlush inode %d fh %d saved=%s/%s dirtyMetadata=%v isRenamed=%v",
+		fh.inode, fh.fh, fh.savedDir, fh.savedName, fh.dirtyMetadata, fh.isRenamed)
 
 	// Phase 1: Flush dirty pages — seals writable chunks, uploads to volume servers, and waits.
 	// Writeback uploads retry transient errors until they succeed, so a failure here
@@ -70,8 +70,8 @@ func (wfs *WFS) completeAsyncFlush(fh *FileHandle) {
 		// handle.  In that case the filer entry is already gone and
 		// flushing would recreate it.  The uploaded chunks become orphans
 		// and are cleaned up by volume.fsck.
-		if fh.isDeleted || fh.isRenamed {
-			if fh.isDeleted {
+		if deleted := wfs.handleDeleted(fh); deleted || fh.isRenamed {
+			if deleted {
 				glog.V(3).Infof("completeAsyncFlush inode %d: file was unlinked, skipping metadata flush", fh.inode)
 			} else {
 				glog.V(3).Infof("completeAsyncFlush inode %d: file was renamed, skipping old-path metadata flush (Rename handles it)", fh.inode)

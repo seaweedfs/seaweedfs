@@ -46,6 +46,7 @@ type preparedTableCommit struct {
 	prevMetadataLoc     string
 	prevMetadataVersion int
 	prevMetadata        *s3tables.TableMetadata
+	flippedVersionToken string
 }
 
 // handleCommitTransaction commits changes to multiple tables in one request.
@@ -104,6 +105,14 @@ func (s *Server) handleCommitTransaction(w http.ResponseWriter, r *http.Request)
 		if err := s.flipTablePointer(r.Context(), bucketARN, identityName, pc); err != nil {
 			rolledBack := s.rollbackTablePointers(r.Context(), bucketARN, identityName, prepared[:i])
 			s.cleanupPreparedMetadata(r.Context(), prepared, cleanupSafeMetadata(prepared, i, rolledBack))
+			// 409 would have the client apply a change a table kept once more.
+			for _, restored := range rolledBack {
+				if !restored {
+					writeError(w, http.StatusInternalServerError, "CommitStateUnknownException",
+						"the transaction failed after some of its tables were committed, and not all of them could be rolled back: "+err.Error())
+					return
+				}
+			}
 			if isS3TablesConflict(err) {
 				writeError(w, http.StatusConflict, "CommitFailedException", "Version token mismatch")
 				return
@@ -143,6 +152,9 @@ func (s *Server) prepareTableCommit(ctx context.Context, bucketName, bucketARN, 
 		return nil, &icebergRequestError{http.StatusInternalServerError, "InternalServerError", err.Error()}
 	}
 	if reqErr := s.authorizeCommit(ctx, bucketARN, namespace, tableName, identityName); reqErr != nil {
+		return nil, reqErr
+	}
+	if reqErr := refuseCatalogOnlyCommit(getResp, tableName); reqErr != nil {
 		return nil, reqErr
 	}
 
@@ -186,6 +198,11 @@ func (s *Server) prepareTableCommit(ctx context.Context, bucketName, bucketARN, 
 			glog.Errorf("Iceberg: CommitTransaction placeholder metadata for %s: %v", tableName, err)
 			return nil, &icebergRequestError{http.StatusInternalServerError, "InternalServerError", "Failed to build current metadata"}
 		}
+	}
+	// the stored UUID follows the metadata the transaction builds on, not a
+	// record's that disagrees with it
+	if u := currentMetadata.TableUUID(); u != uuid.Nil {
+		tableUUID = u
 	}
 
 	for _, requirement := range requirements {
@@ -314,10 +331,15 @@ func (s *Server) flipTablePointer(ctx context.Context, bucketARN, identityName s
 		MetadataLocation: pc.newMetadataLoc,
 	}
 	fitUpdateTableRequest(updateReq)
-	return s.filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
+	var updateResp s3tables.UpdateTableResponse
+	err := s.filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
 		mgrClient := s3tables.NewManagerClient(client)
-		return s.tablesManager.Execute(ctx, mgrClient, "UpdateTable", updateReq, nil, identityName)
+		return s.tablesManager.Execute(ctx, mgrClient, "UpdateTable", updateReq, &updateResp, identityName)
 	})
+	if err == nil {
+		pc.flippedVersionToken = updateResp.VersionToken
+	}
+	return err
 }
 
 // rollbackTablePointers restores already-flipped tables to their full prior
@@ -330,6 +352,12 @@ func (s *Server) rollbackTablePointers(ctx context.Context, bucketARN, identityN
 	restored := make([]bool, len(flipped))
 	for i := range flipped {
 		pc := &flipped[i]
+		// An update cannot clear a metadata location, so such a table keeps
+		// the transaction's metadata and file.
+		if pc.prevMetadataLoc == "" || pc.flippedVersionToken == "" {
+			glog.Errorf("Iceberg: CommitTransaction cannot roll back %s: it had no metadata location before the transaction", pc.tableName)
+			continue
+		}
 		updateReq := buildTableRestoreRequest(bucketARN, pc)
 		fitUpdateTableRequest(updateReq)
 		err := s.filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
@@ -358,6 +386,7 @@ func buildTableRestoreRequest(bucketARN string, pc *preparedTableCommit) *s3tabl
 		Metadata:         cloneTableMetadata(pc.prevMetadata),
 		MetadataVersion:  pc.prevMetadataVersion,
 		MetadataLocation: pc.prevMetadataLoc,
+		VersionToken:     pc.flippedVersionToken,
 	}
 }
 
@@ -394,4 +423,13 @@ func (s *Server) cleanupPreparedMetadata(ctx context.Context, prepared []prepare
 			glog.V(1).Infof("Iceberg: failed to cleanup metadata file %s: %v", pc.newMetadataLoc, cleanupErr)
 		}
 	}
+}
+
+// refuseCatalogOnlyCommit refuses an Iceberg commit to a catalog-only table:
+// its record's location is the dataset root its own client owns.
+func refuseCatalogOnlyCommit(getResp s3tables.GetTableResponse, tableName string) *icebergRequestError {
+	if !s3tables.IsCatalogOnlyFormat(getResp.Format) {
+		return nil
+	}
+	return &icebergRequestError{http.StatusBadRequest, "BadRequestException", fmt.Sprintf("table %s is a %s table, not an Iceberg table", tableName, getResp.Format)}
 }

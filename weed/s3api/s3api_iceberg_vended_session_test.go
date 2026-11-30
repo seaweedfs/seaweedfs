@@ -3,6 +3,8 @@ package s3api
 import (
 	"context"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
@@ -51,7 +53,7 @@ func vend(t *testing.T, s3a *S3ApiServer, principal, accessKey, secret string) *
 	if secret != "" {
 		ctx = s3_constants.SetStoredAccessKeyIdInContext(ctx, accessKey, secret)
 	}
-	creds, err := s3a.VendTableCredentials(ctx, principal, "warehouse", "ns/t", false)
+	creds, err := s3a.VendTableCredentials(ctx, principal, "warehouse", "ns/t", false, 0)
 	require.NoError(t, err)
 	require.NotNil(t, creds)
 	return creds
@@ -231,4 +233,59 @@ func BenchmarkVendedSessionKeyLive(b *testing.B) {
 			b.Fatal("refused")
 		}
 	}
+}
+
+// A caller whose own credential expires (an STS session's key) gets a session
+// that ends no later than that credential, or none when less than the
+// shortest STS session remains.
+func TestVendedSessionEndsWithTheCallersCredential(t *testing.T) {
+	s3a := vendingServer(t)
+	vendExpiring := func(remaining time.Duration) (*VendedCredentials, time.Time) {
+		r := s3_constants.EnsureIdentityHolder(httptest.NewRequest(http.MethodGet, "/", nil))
+		ctx := s3_constants.SetAccessKeyIdInContext(r.Context(), "ASIATEMPORARYKEY0001")
+		expiresAt := time.Now().Add(remaining).Truncate(time.Second)
+		s3_constants.RecordCredentialExpiration(ctx, expiresAt.Unix())
+		creds, err := s3a.VendTableCredentials(ctx, "47ad4828c45b3f337bc3146081ba8f0f", "warehouse", "ns/t", false, 0)
+		require.NoError(t, err)
+		return creds, expiresAt
+	}
+
+	creds, expiresAt := vendExpiring(20 * time.Minute)
+	require.NotNil(t, creds)
+	assert.True(t, creds.Expiration.Equal(expiresAt), "session ends at %v, the caller's credential at %v", creds.Expiration, expiresAt)
+	assert.Equal(t, s3err.ErrNone, use(t, s3a, creds))
+
+	creds, expiresAt = vendExpiring(3 * time.Hour)
+	require.NotNil(t, creds)
+	assert.WithinDuration(t, time.Now().Add(time.Hour), creds.Expiration, 5*time.Second, "the configured duration applies when the caller outlives it")
+
+	creds, _ = vendExpiring(10 * time.Minute)
+	assert.Nil(t, creds, "less than the shortest STS session remains")
+}
+
+// A vend the caller shortened below 900 s needs only the catalog's floor of
+// the caller's credential to remain.
+func TestShortenedVendFitsTheCallersRemainingCredential(t *testing.T) {
+	s3a := vendingServer(t)
+	s3a.SetIcebergCredentialMinDuration(60)
+	vendExpiring := func(remaining time.Duration, requestedSeconds int64) *VendedCredentials {
+		r := s3_constants.EnsureIdentityHolder(httptest.NewRequest(http.MethodGet, "/", nil))
+		ctx := s3_constants.SetAccessKeyIdInContext(r.Context(), "ASIATEMPORARYKEY0001")
+		s3_constants.RecordCredentialExpiration(ctx, time.Now().Add(remaining).Unix())
+		creds, err := s3a.VendTableCredentials(ctx, "47ad4828c45b3f337bc3146081ba8f0f", "warehouse", "ns/t", false, requestedSeconds)
+		require.NoError(t, err)
+		return creds
+	}
+
+	creds := vendExpiring(10*time.Minute, 120)
+	require.NotNil(t, creds, "a 120 s session fits in the 10 minutes left")
+	assert.WithinDuration(t, time.Now().Add(120*time.Second), creds.Expiration, 5*time.Second)
+	assert.Equal(t, s3err.ErrNone, use(t, s3a, creds))
+
+	creds = vendExpiring(90*time.Second, 120)
+	require.NotNil(t, creds, "the floor of 60 s fits in the 90 s left")
+	assert.WithinDuration(t, time.Now().Add(90*time.Second), creds.Expiration, 5*time.Second, "capped at the caller's credential")
+
+	assert.Nil(t, vendExpiring(30*time.Second, 120), "less than the catalog's floor remains")
+	assert.Nil(t, vendExpiring(10*time.Minute, 0), "a vend at the configured duration keeps the 900 s threshold")
 }

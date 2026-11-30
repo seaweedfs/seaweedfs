@@ -94,4 +94,8 @@ func TestRowsPerRowGroupHonorsConfiguredLimit(t *testing.T) {
 	if got := rowsPerRowGroup(bin, Config{}); got != defaultRowGroupRowLimit {
 		t.Errorf("default: rowsPerRowGroup = %d, want %d", got, defaultRowGroupRowLimit)
 	}
+	// Rows larger than the byte size: zero would mean no limit to the writer.
+	if got := rowsPerRowGroup(bin, Config{RowGroupRowLimit: 10, RowGroupSizeBytes: 16}); got != 1 {
+		t.Errorf("rows larger than the byte size: rowsPerRowGroup = %d, want 1", got)
+	}
 }

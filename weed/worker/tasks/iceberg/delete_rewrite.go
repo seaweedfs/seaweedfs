@@ -107,7 +107,7 @@ func collectDeleteRewriteGroups(
 			}
 
 			allPositionEntries = append(allPositionEntries, entry)
-			if entry.DataFile().FileFormat() == iceberg.PuffinFile {
+			if isPuffin(entry.DataFile()) {
 				continue
 			}
 

@@ -86,7 +86,7 @@ func TestCredentialRoleIsSetForBothCatalogs(t *testing.T) {
 		t.Fatal("a role is configured but vending is reported off")
 	}
 	// With no role, vending is off and answers nil without checking anything.
-	if _, err := s3a.VendTableCredentials(context.Background(), "", "bkt", "vector/x", true); err == nil {
+	if _, err := s3a.VendTableCredentials(context.Background(), "", "bkt", "vector/x", true, 0); err == nil {
 		t.Fatal("vending is off: the credential role was not set")
 	}
 }
