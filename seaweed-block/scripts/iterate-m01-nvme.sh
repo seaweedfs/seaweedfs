@@ -24,7 +24,7 @@ SMB_STAGE_REMOTE="${SMB_STAGE_REMOTE:-/mnt/smb/work/share/t2-sanity/seaweed_bloc
 REMOTE_BUILD_DIR="${REMOTE_BUILD_DIR:-/tmp/t2m01_sb}"
 REMOTE_RUN_DIR="${REMOTE_RUN_DIR:-/tmp/t2m01}"
 SUBSYS_NQN="${SUBSYS_NQN:-nqn.2026-04.m01:v1-r1}"
-DURABLE_IMPL="${DURABLE_IMPL:-smartwal}"  # smartwal | walstore
+DURABLE_IMPL="${DURABLE_IMPL:-walstore}"
 MATRIX_A_CYCLES="${MATRIX_A_CYCLES:-10}"
 MATRIX_B_ITERATIONS="${MATRIX_B_ITERATIONS:-50}"
 ARTIFACT_DIR="${ARTIFACT_DIR:-${SRC_DIR%/*}/seaweedfs/sw-block/design/bugs/001-artifacts}"
@@ -273,7 +273,7 @@ log "  Matrix D all 5 cycles PASS"
 #   8. dd read pattern at raw LBA 0
 #   9. Verify bytes match pre-kill — byte-exact
 #
-# Variant matrix: DURABLE_IMPL env var selects walstore|smartwal.
+# DURABLE_IMPL selects the engine (walstore).
 
 log "Matrix E — real SIGKILL crash recovery (canonical G4 kill/restart)"
 $SSH "

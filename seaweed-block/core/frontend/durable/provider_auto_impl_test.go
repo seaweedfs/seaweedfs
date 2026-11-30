@@ -15,10 +15,10 @@ import (
 )
 
 // The empty selector (ImplAuto) creates new volumes as walstore and opens an
-// existing volume with the implementation its on-disk superblock names, so
-// volumes created under the old smartwal default keep opening. An explicit
-// selector still refuses a different on-disk format
-// (TestT3b_DurableProvider_Open_ImplKindMismatch_FailsFast).
+// existing volume with the implementation its on-disk superblock names. A
+// volume a removed experimental engine created (smartwal, parallel-walstore)
+// is refused typed under every selector, and never modified
+// (TestDurableProvider_RefusesRemovedEngineVolumes).
 
 func autoProvider(t *testing.T, root string, impl durable.ImplName) *durable.DurableProvider {
 	t.Helper()
@@ -118,7 +118,7 @@ func TestDurableProvider_AutoOpensV3FallbackSlot(t *testing.T) {
 }
 
 func TestDurableProvider_AutoOpensExistingVolumeByOnDiskFormat(t *testing.T) {
-	for _, impl := range []durable.ImplName{durable.ImplSmartWAL, durable.ImplWALStore, durable.ImplParallelWALStore} {
+	for _, impl := range []durable.ImplName{durable.ImplWALStore} {
 		t.Run(string(impl), func(t *testing.T) {
 			root := t.TempDir()
 			created := autoProvider(t, root, impl)

@@ -1,8 +1,8 @@
 // Package durable implements the T3a bridge between V3
 // `core/storage.LogicalStorage` and `core/frontend.Backend`.
 //
-// `StorageBackend` wraps any `LogicalStorage` (walstore, smartwal,
-// or any future impl) and exposes the `frontend.Backend` surface
+// `StorageBackend` wraps any `LogicalStorage` (walstore, the in-memory
+// stores, or any future impl) and exposes the `frontend.Backend` surface
 // iSCSI and NVMe consume. Responsibilities:
 //
 //  1. byte ↔ LBA translation (G-int.1).

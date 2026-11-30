@@ -66,7 +66,7 @@ func TestQD1BackendSyncCrashWriter(t *testing.T) {
 }
 
 func TestQD1BackendSyncCrashReopen(t *testing.T) {
-	for _, impl := range []durable.ImplName{durable.ImplSmartWAL} {
+	for _, impl := range []durable.ImplName{durable.ImplWALStore} {
 		t.Run(string(impl), func(t *testing.T) {
 			root := t.TempDir()
 			childCtx, cancelChild := context.WithTimeout(context.Background(), 30*time.Second)

@@ -9,6 +9,8 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"reflect"
 	"testing"
 	"time"
@@ -345,18 +347,17 @@ func TestWALStoreChunk_SelectorRules(t *testing.T) {
 	if _, err := plain.CaptureVolume(context.Background(), "v1"); !errors.Is(err, durable.ErrNotChunkVolume) {
 		t.Fatalf("CaptureVolume on a plain walstore volume: got %v", err)
 	}
-	// A smartwal file is not a chunk volume.
+	// A removed engine's volume is not a chunk volume: the chunk selector
+	// refuses it typed too.
 	root := t.TempDir()
-	sw, err := durable.NewDurableProvider(durable.ProviderConfig{Impl: durable.ImplSmartWAL, StorageRoot: root, NumBlocks: pcBlocks}, view)
-	if err != nil {
+	sw := make([]byte, 8192)
+	copy(sw, "SWAW")
+	if err := os.WriteFile(filepath.Join(root, "v1.bin"), sw, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := sw.EnsureStorage("v1"); err != nil {
-		t.Fatal(err)
-	}
-	_ = sw.Close()
 	p := layoutChunkProvider(t, root, testutil.NewLayoutFixture(t, "v1", pcBlocks, pcChunkBlocks), view, 0)
-	if _, err := p.EnsureStorage("v1"); !errors.Is(err, durable.ErrImplKindMismatch) {
-		t.Fatalf("walstore-chunk over a smartwal file: got %v, want ErrImplKindMismatch", err)
+	var removed *durable.RemovedEngineError
+	if _, err := p.EnsureStorage("v1"); !errors.As(err, &removed) || removed.Engine != "smartwal" {
+		t.Fatalf("walstore-chunk over a removed engine's volume: got %v, want the typed removed-engine refusal", err)
 	}
 }

@@ -16,7 +16,7 @@ import (
 )
 
 func BenchmarkQD1PairedBackendSync(b *testing.B) {
-	for _, impl := range []durable.ImplName{durable.ImplSmartWAL, durable.ImplWALStoreChunk} {
+	for _, impl := range []durable.ImplName{durable.ImplWALStore, durable.ImplWALStoreChunk} {
 		b.Run(string(impl), func(b *testing.B) {
 			id := frontend.Identity{VolumeID: "v1", ReplicaID: "r1", Epoch: 1, EndpointVersion: 1}
 			root := b.TempDir()

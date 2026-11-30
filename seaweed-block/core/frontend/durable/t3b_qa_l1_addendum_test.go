@@ -24,8 +24,6 @@ import (
 	"github.com/seaweedfs/seaweed-block/core/frontend"
 	"github.com/seaweedfs/seaweed-block/core/frontend/durable"
 	"github.com/seaweedfs/seaweed-block/core/storage"
-	"github.com/seaweedfs/seaweed-block/core/storage/parallelwal"
-	"github.com/seaweedfs/seaweed-block/core/storage/smartwal"
 )
 
 // --- L1-1: ConcurrentIO_SyncBarrier ---
@@ -128,21 +126,6 @@ func TestT3_Durable_RecoverThenServe(t *testing.T) {
 			name:   "walstore",
 			create: func(p string) (storage.LogicalStorage, error) { return storage.CreateWALStore(p, numBlocks, blockSize) },
 			reopen: func(p string) (storage.LogicalStorage, error) { return storage.OpenWALStore(p) },
-		},
-		{
-			name:   "smartwal",
-			create: func(p string) (storage.LogicalStorage, error) { return smartwal.CreateStore(p, numBlocks, blockSize) },
-			reopen: func(p string) (storage.LogicalStorage, error) { return smartwal.OpenStore(p) },
-		},
-		{
-			name: "parallelwal",
-			create: func(p string) (storage.LogicalStorage, error) {
-				return parallelwal.CreateStoreWithConfig(p, parallelwal.Config{
-					NumBlocks: numBlocks, BlockSize: blockSize, LaneCount: 4,
-					StripeBlocks: 1, SlotsPerLane: 128, QueueDepth: 64,
-				})
-			},
-			reopen: func(p string) (storage.LogicalStorage, error) { return parallelwal.OpenStore(p) },
 		},
 	}
 

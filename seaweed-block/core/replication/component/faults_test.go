@@ -126,7 +126,7 @@ func TestComponent_LiveShip_PrimaryWriteViaBackend_FansOut(t *testing.T) {
 // engine→adapter→executor recovery, this scenario gains real
 // coverage; today it exercises the API surface.
 func TestComponent_EngineDrivenRecovery_StubWarning(t *testing.T) {
-	component.RunSubstrate(t, "smartwal", component.Smartwal, func(t *testing.T, c *component.Cluster) {
+	component.RunSubstrate(t, "walstore", component.Walstore, func(t *testing.T, c *component.Cluster) {
 		c.WithReplicas(1).WithEngineDrivenRecovery().Start()
 		c.PrimaryWriteN(5)
 		c.PrimarySync()

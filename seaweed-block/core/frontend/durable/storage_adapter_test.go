@@ -1,6 +1,6 @@
 // T3a adapter tests — matrix-parameterized per Addendum A #1.
-// EVERY test runs against walstore, smartwal.Store, and parallelwal.Store so
-// variant skew is caught at L1 instead of prod.
+// EVERY test runs against every registered LogicalStorage (walstore, the one
+// durable engine) so variant skew is caught at L1 instead of prod.
 //
 // Acceptance-criteria mapping (mini plan §2):
 //   #1  TestT3a_StorageBackend_ImplementsBackend
@@ -27,8 +27,6 @@ import (
 	"github.com/seaweedfs/seaweed-block/core/frontend/durable"
 	"github.com/seaweedfs/seaweed-block/core/storage"
 	"github.com/seaweedfs/seaweed-block/core/storage/memorywal"
-	"github.com/seaweedfs/seaweed-block/core/storage/parallelwal"
-	"github.com/seaweedfs/seaweed-block/core/storage/smartwal"
 )
 
 type writeObserverFunc struct {
@@ -202,39 +200,6 @@ func logicalStorageFactories() []logicalStorageFactory {
 				s, err := storage.CreateWALStore(path, numBlocks, blockSize)
 				if err != nil {
 					t.Fatalf("CreateWALStore: %v", err)
-				}
-				t.Cleanup(func() { _ = s.Close() })
-				return s
-			},
-		},
-		{
-			name: "smartwal",
-			make: func(t *testing.T, numBlocks uint32, blockSize int) storage.LogicalStorage {
-				t.Helper()
-				path := filepath.Join(t.TempDir(), "smartwal.bin")
-				s, err := smartwal.CreateStore(path, numBlocks, blockSize)
-				if err != nil {
-					t.Fatalf("smartwal.CreateStore: %v", err)
-				}
-				t.Cleanup(func() { _ = s.Close() })
-				return s
-			},
-		},
-		{
-			name: "parallelwal",
-			make: func(t *testing.T, numBlocks uint32, blockSize int) storage.LogicalStorage {
-				t.Helper()
-				path := filepath.Join(t.TempDir(), "parallelwal.bin")
-				s, err := parallelwal.CreateStoreWithConfig(path, parallelwal.Config{
-					NumBlocks:    numBlocks,
-					BlockSize:    blockSize,
-					LaneCount:    4,
-					StripeBlocks: 1,
-					SlotsPerLane: 128,
-					QueueDepth:   64,
-				})
-				if err != nil {
-					t.Fatalf("parallelwal.CreateStoreWithConfig: %v", err)
 				}
 				t.Cleanup(func() { _ = s.Close() })
 				return s
@@ -837,7 +802,7 @@ func TestT3a_MatrixCoverage(t *testing.T) {
 		names = append(names, f.name)
 	}
 	got := fmt.Sprint(names)
-	want := "[walstore smartwal parallelwal]"
+	want := "[walstore]"
 	if got != want {
 		t.Fatalf("matrix drifted: got %s want %s", got, want)
 	}

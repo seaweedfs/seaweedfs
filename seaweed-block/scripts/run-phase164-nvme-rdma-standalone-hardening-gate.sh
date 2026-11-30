@@ -144,7 +144,7 @@ start_volume() {
     --heartbeat-interval 200ms \
     --t1-readiness \
     --durable-root "${storage_root}" \
-    --durable-impl smartwal \
+    --durable-impl walstore \
     --durable-blocks 8192 \
     --durable-blocksize 4096 \
     --nvme-listen "${TARGET_IP}:${rdma_port}" \
@@ -300,7 +300,7 @@ sudo "${BIN}/blockvolume" \
   --master "127.0.0.1:${MASTER_PORT}" --server-id s1 --volume-id v1 --replica-id r1 \
   --data-addr "127.0.0.1:${BAD_DATA_PORT}" --ctrl-addr "127.0.0.1:${BAD_CTRL_PORT}" \
   --status-addr "127.0.0.1:${BAD_STATUS_PORT}" --heartbeat-interval 200ms --t1-readiness \
-  --durable-root "${WORK}/bad-store" --durable-impl smartwal --durable-blocks 8192 --durable-blocksize 4096 \
+  --durable-root "${WORK}/bad-store" --durable-impl walstore --durable-blocks 8192 --durable-blocksize 4096 \
   --nvme-listen "${INVALID_TARGET_IP}:${RDMA_PORT_BAD}" --nvme-transport rdma --allow-external-nvme-bind \
   --nvme-subsysnqn "${NQN_BAD}" --nvme-ns 1 \
   >"${ARTIFACT_DIR}/startup-rollback.log" 2>&1 &

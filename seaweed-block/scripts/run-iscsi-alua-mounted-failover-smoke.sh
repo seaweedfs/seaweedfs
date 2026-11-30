@@ -158,7 +158,7 @@ start_blockvolume() {
     --heartbeat-interval 200ms \
     --t1-readiness \
     --durable-root "$store" \
-    --durable-impl smartwal \
+    --durable-impl walstore \
     --durable-blocks "$BLOCKS" \
     --durable-blocksize "$BLOCK_SIZE" \
     --iscsi-listen "127.0.0.1:${port}" \

@@ -407,7 +407,7 @@ volume or prove frontend readiness.
 | `SWB_HEARTBEAT_INTERVAL` | `--heartbeat-interval` | `2s` | Heartbeat interval |
 | `SWB_RECOVER_TIMEOUT` | `--recover-timeout` | `30s` | Time to become promotion-ready before reporting `recovery_timeout` |
 | `SWB_DURABLE_ROOT` | `--durable-root` | empty (in memory, not durable) | Storage directory; writable by the service user |
-| `SWB_DURABLE_IMPL` | `--durable-impl` | empty (auto) | Auto creates new volumes as `walstore`, opens existing ones with their on-disk format, and refuses a `walstore-chunk` root; so does every explicit value other than `walstore-chunk` (a chunk root holds data that may live only in the remote HEAD: open it with `--durable-impl=walstore-chunk` and its remote configuration). Explicit: `walstore`, `walstore-chunk` (workspace, proof of concept), `smartwal` (experimental). The examples set `walstore`. |
+| `SWB_DURABLE_IMPL` | `--durable-impl` | empty (auto) | Auto creates new volumes as `walstore`, opens existing ones with their on-disk format, and refuses a `walstore-chunk` root; so does every explicit value other than `walstore-chunk` (a chunk root holds data that may live only in the remote HEAD: open it with `--durable-impl=walstore-chunk` and its remote configuration). Explicit: `walstore`, `walstore-chunk` (workspace, proof of concept). The removed experimental engines (`smartwal`, `parallel-walstore`) are refused. The examples set `walstore`. |
 | `SWB_DURABLE_BLOCKS` | `--durable-blocks` | `2048` | Blocks on first create |
 | `SWB_DURABLE_BLOCKSIZE` | `--durable-blocksize` | `4096` | Block size on first create |
 | `SWB_NVME_LISTEN` | `--nvme-listen` | empty (off) | NVMe/TCP target; loopback only, no authentication |
@@ -688,9 +688,8 @@ step stops it. In order, it:
   prints `PASS` and the artifact directory. An exit trap unmounts,
   disconnects and stops the processes.
 
-The script's default engine is `SW_BLOCK_DURABLE_IMPL=smartwal`; the command
-above sets `walstore`, the engine used by the Kubernetes chart and the
-workspace path. There is no equivalent script for ublk yet.
+The script's default engine is `SW_BLOCK_DURABLE_IMPL=walstore`, the engine
+used by the Kubernetes chart and the workspace path. There is no equivalent script for ublk yet.
 
 ## Planned workspace hand-over
 

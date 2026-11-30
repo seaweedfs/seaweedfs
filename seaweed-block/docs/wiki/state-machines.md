@@ -114,7 +114,7 @@ shape.
 
 ## Dirty-Failure Rule
 
-The SmartWAL corruption gate established the pattern:
+The corruption gate of the (since removed) SmartWAL engine established the pattern:
 
 ```text
 detect corruption

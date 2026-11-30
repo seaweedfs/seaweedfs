@@ -64,9 +64,11 @@ func RenderBlockVolumeDeployments(plan lifecycle.BlockVolumeWorkloadPlan, cfg K8
 		cfg.DurableImpl = "walstore"
 	}
 	switch cfg.DurableImpl {
-	case "walstore", "smartwal", "parallel-walstore":
+	case "walstore":
+	case "smartwal", "parallel-walstore":
+		return nil, fmt.Errorf("launcher: durable impl %q is a removed experimental engine; a volume it created by a removed experimental engine; copy the data to a walstore volume with v1.0.x first", cfg.DurableImpl)
 	default:
-		return nil, fmt.Errorf("launcher: durable impl %q invalid; want walstore, smartwal, or parallel-walstore", cfg.DurableImpl)
+		return nil, fmt.Errorf("launcher: durable impl %q invalid; want walstore", cfg.DurableImpl)
 	}
 	if cfg.StateHostPathBase != "" && path.Clean(cfg.DurableRootBase) != stateMountPath {
 		return nil, fmt.Errorf("launcher: state hostPath requires durable root base %q, got %q", stateMountPath, cfg.DurableRootBase)

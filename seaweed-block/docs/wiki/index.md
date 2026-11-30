@@ -55,7 +55,6 @@ right gate and diagnose a failed run.
 - [Operation Layer v0.5](deep-dives/operation-layer-v05.md)
 - [Status Writer Conformance](deep-dives/status-writer-conformance.md)
 - [ManagedVolume Readiness](deep-dives/managed-volume-readiness.md)
-- [SmartWAL Dirty Failure](deep-dives/smartwal-dirty-failure.md)
 - [WAL Frontier Recovery](deep-dives/wal-frontier-recovery.md)
 - [blockvolume Process Readiness](deep-dives/blockvolume-process-readiness.md)
 - [Authority And Promotion](deep-dives/authority-promotion.md)

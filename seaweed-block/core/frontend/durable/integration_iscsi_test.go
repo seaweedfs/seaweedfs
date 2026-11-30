@@ -1,5 +1,5 @@
 // T3b integration — iSCSI handler against DurableProvider-sourced
-// StorageBackend. Matrix-parameterized over walstore + smartwal per
+// StorageBackend. Matrix-parameterized over the durable engines per
 // Addendum A #1. Exercises Write / Read / SYNC_CACHE through the
 // real SCSI command path, not just the backend-dispatch boundary.
 //

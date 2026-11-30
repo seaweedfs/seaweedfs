@@ -9,8 +9,7 @@ import (
 )
 
 // --durable-impl defaults to empty (auto): new volumes are walstore, and an
-// existing volume opens with its on-disk format. smartwal is experimental
-// and only used when chosen explicitly or found on disk.
+// existing volume opens with its on-disk format.
 func TestBlockvolumeDurableImplDefaultIsAuto(t *testing.T) {
 	f, err := parseFlags(phase150RequiredBlockvolumeArgs())
 	if err != nil {
@@ -22,7 +21,7 @@ func TestBlockvolumeDurableImplDefaultIsAuto(t *testing.T) {
 }
 
 func TestBlockvolumeDurableImplExplicitValues(t *testing.T) {
-	for _, impl := range []string{"walstore", "smartwal", "parallel-walstore"} {
+	for _, impl := range []string{"walstore"} {
 		args := append(phase150RequiredBlockvolumeArgs(), "--durable-root=/tmp/sw-block", "--durable-impl="+impl)
 		f, err := parseFlags(args)
 		if err != nil {

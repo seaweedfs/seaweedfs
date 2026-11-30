@@ -6,7 +6,7 @@ package component_test
 // Authoring discipline (per design memo + framework guide):
 //   - Each scenario pins ≥1 invariant from catalogue §3.3
 //   - Use RunMatrix when invariant applies to both substrates
-//   - Use RunSubstrate(...,Smartwal/Walstore,...) when substrate-mode
+//   - Use RunSubstrate(...,Walstore/MemoryWAL,...) when substrate-mode
 //     specific (per memo §13.0a)
 //   - Don't reach into framework internals — surface a primitive gap
 //     to sw if missing
@@ -97,12 +97,12 @@ func TestT4c_QA_ProbeCrossFlowWithRebuild_NonMutating(t *testing.T) {
 // text drifts, engine's retry-loop escalation logic silently breaks.
 // This test is a regression fence on the cross-package contract.
 //
-// Smartwal-only because the recycled stub overrides ScanLBAs (same
+// One substrate because the recycled stub overrides ScanLBAs (same
 // pattern as `TestComponent_GapExceedsRetention_Recycled` in the
 // demo file); the substrate-specific scan semantic is not under test
 // here, only the sentinel propagation.
 func TestT4c_QA_RetryBudget_RecycledFailureSentinelStable(t *testing.T) {
-	component.RunSubstrate(t, "smartwal", component.Smartwal,
+	component.RunSubstrate(t, "walstore", component.Walstore,
 		func(t *testing.T, c *component.Cluster) {
 			c.WithReplicas(1).Start()
 			c.PrimaryWriteN(2) // make H>0 so probe doesn't reject

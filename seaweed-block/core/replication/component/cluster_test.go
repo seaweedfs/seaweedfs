@@ -17,7 +17,7 @@ import (
 //   (b) a copy-paste template for QA authoring more T4c / T4d
 //       scenarios. Aim: each new scenario takes ~20-30 lines.
 //
-// All tests run against the smartwal+walstore matrix unless the
+// All tests run against the substrate matrix (walstore) unless the
 // scenario specifically pins one substrate.
 
 // TestComponent_HappyCatchUp is the simplest possible scenario:
@@ -48,12 +48,10 @@ func TestComponent_HappyCatchUp(t *testing.T) {
 // We wrap the primary substrate with a stub that always returns
 // ErrWALRecycled to avoid the heavy walstore checkpoint dance.
 func TestComponent_GapExceedsRetention_Recycled(t *testing.T) {
-	// Smartwal-only because the stub overrides ScanLBAs and the
-	// substrate-specific behavior under test is the recycle path,
-	// not the substrate-level scan semantics. The wrap pattern
-	// applies to either substrate; running once is enough for the
-	// pin.
-	component.RunSubstrate(t, "smartwal", component.Smartwal, func(t *testing.T, c *component.Cluster) {
+	// One substrate because the stub overrides ScanLBAs and the
+	// behavior under test is the recycle path, not the substrate-level
+	// scan semantics; running once is enough for the pin.
+	component.RunSubstrate(t, "walstore", component.Walstore, func(t *testing.T, c *component.Cluster) {
 		c.WithReplicas(1).Start()
 		c.PrimaryWriteN(1) // make H>0 so probe doesn't reject
 
@@ -202,10 +200,14 @@ func TestComponent_RecoveryModeLabel_Walstore(t *testing.T) {
 	})
 }
 
-// TestComponent_RecoveryModeLabel_Smartwal — pins that smartwal +
-// in-memory substrates emit the state_convergence label.
-func TestComponent_RecoveryModeLabel_Smartwal(t *testing.T) {
-	component.RunSubstrate(t, "smartwal", component.Smartwal, func(t *testing.T, c *component.Cluster) {
+// TestComponent_RecoveryModeLabel_BlockStore — pins that the in-memory
+// BlockStore substrate emits the state_convergence label.
+func TestComponent_RecoveryModeLabel_BlockStore(t *testing.T) {
+	blockStore := func(t *testing.T, _, _ string, blocks uint32, blockSize int) (storage.LogicalStorage, func()) {
+		s := storage.NewBlockStore(blocks, blockSize)
+		return s, func() { _ = s.Close() }
+	}
+	component.RunSubstrate(t, "blockstore", blockStore, func(t *testing.T, c *component.Cluster) {
 		c.WithReplicas(1).Start()
 		c.PrimaryWriteN(3)
 		c.PrimarySync()

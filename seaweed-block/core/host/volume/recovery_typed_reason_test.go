@@ -1,11 +1,13 @@
 package volume
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"syscall"
 	"testing"
@@ -13,7 +15,6 @@ import (
 
 	"github.com/seaweedfs/seaweed-block/core/frontend/durable"
 	"github.com/seaweedfs/seaweed-block/core/storage"
-	"github.com/seaweedfs/seaweed-block/core/storage/smartwal"
 )
 
 // #133: a local durable recovery failure is classified into a typed
@@ -48,42 +49,53 @@ func TestLocalRecoveryHealthReason_Classifies(t *testing.T) {
 	}
 }
 
-// The actual caller chain: a corrupted smartwal store, durable.Recover
-// (what DurableProvider.RecoverVolume runs at startup), then the host's
+// The actual caller chain: a corrupted walstore (a committed WAL record
+// damaged after a crash with no checkpoint), durable.Recover (what
+// DurableProvider.RecoverVolume runs at startup), then the host's
 // ReportLocalRecoveryFailure; a primary-assigned replica reports
 // wal_corrupt at once, without waiting for the recover timeout.
 func TestLocalRecoveryFailure_CorruptWALReportsWALCorruptAtOnce(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "v.sw")
-	s, err := smartwal.CreateStore(path, 16, 4096)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for i := uint32(0); i < 3; i++ {
-		data := make([]byte, 4096)
-		data[0] = byte(0xA0 + i)
-		if _, err := s.Write(i, data); err != nil {
+	const childEnv = "SWBLOCK_HOST_CORRUPT_WAL_PATH"
+	if path := os.Getenv(childEnv); path != "" {
+		s, err := storage.CreateWALStoreWithOptions(path, 16, 4096, storage.WALStoreOptions{WMode: storage.WModeStrict})
+		if err != nil {
 			t.Fatal(err)
 		}
+		s.DisableAutoFlushForRecoveryTest()
+		for i := uint32(0); i < 4; i++ {
+			data := make([]byte, 4096)
+			data[0] = byte(0xA0 + i)
+			if _, err := s.Write(i, data); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if _, err := s.Sync(); err != nil {
+			t.Fatal(err)
+		}
+		os.Exit(0) // deliberately no Close/checkpoint: recovery must replay the WAL
 	}
-	if _, err := s.Sync(); err != nil {
-		t.Fatal(err)
-	}
-	if err := s.Close(); err != nil {
-		t.Fatal(err)
-	}
-	layout, rec, err := smartwal.LatestRecord(path)
-	if err != nil {
-		t.Fatal(err)
+	path := filepath.Join(t.TempDir(), "v.bin")
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestLocalRecoveryFailure_CorruptWALReportsWALCorruptAtOnce$")
+	cmd.Env = append(os.Environ(), childEnv+"="+path)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("crash fixture: %v\n%s", err, out)
 	}
 	f, err := os.OpenFile(path, os.O_RDWR, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := f.WriteAt([]byte{0x5A}, layout.ExtentStart+int64(rec.LBA)*int64(layout.BlockSize)); err != nil {
-		t.Fatal(err)
+	at := int64(8192 + (70 + 4096) + 62 + 100) // the second committed record's payload
+	one := make([]byte, 1)
+	_, re := f.ReadAt(one, at)
+	one[0] ^= 0xff
+	_, we := f.WriteAt(one, at)
+	ce := f.Close()
+	if re != nil || we != nil || ce != nil {
+		t.Fatal(re, we, ce)
 	}
-	_ = f.Close()
-	reopened, err := smartwal.OpenStore(path)
+	reopened, err := storage.OpenWALStore(path)
 	if err != nil {
 		t.Fatal(err)
 	}

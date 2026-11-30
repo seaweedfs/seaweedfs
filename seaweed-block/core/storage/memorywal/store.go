@@ -25,7 +25,6 @@
 //
 //   - core/storage (BlockStore): minimal in-memory current-state map.
 //   - core/storage (WALStore): on-disk WAL+extent.
-//   - core/storage/smartwal (Store): on-disk extent + ring metadata.
 //   - core/storage/memorywal (this package): in-memory append-only
 //     WAL log with V2-faithful per-LSN replay.
 package memorywal

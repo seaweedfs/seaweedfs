@@ -8,7 +8,7 @@ import (
 	"github.com/seaweedfs/seaweed-block/core/frontend"
 	"github.com/seaweedfs/seaweed-block/core/frontend/durable"
 	"github.com/seaweedfs/seaweed-block/core/frontend/iscsi"
-	"github.com/seaweedfs/seaweed-block/core/storage/smartwal"
+	"github.com/seaweedfs/seaweed-block/core/storage"
 )
 
 type p2ProjectionView struct {
@@ -17,11 +17,11 @@ type p2ProjectionView struct {
 
 func (v p2ProjectionView) Projection() frontend.Projection { return v.proj }
 
-// TestP2_ISCSI_SustainedWriteSyncCache_SurvivesSmartWALReopen pins the
+// TestP2_ISCSI_SustainedWriteSyncCache_SurvivesWALStoreReopen pins the
 // product-backed write/flush path that Linux filesystems depend on:
 // WRITE(10) reaches durable.StorageBackend, SYNCHRONIZE CACHE reaches
 // storage.Sync, and synced blocks survive a clean close/reopen.
-func TestP2_ISCSI_SustainedWriteSyncCache_SurvivesSmartWALReopen(t *testing.T) {
+func TestP2_ISCSI_SustainedWriteSyncCache_SurvivesWALStoreReopen(t *testing.T) {
 	const (
 		blockSize        = 4096
 		numBlocks        = 128
@@ -32,10 +32,10 @@ func TestP2_ISCSI_SustainedWriteSyncCache_SurvivesSmartWALReopen(t *testing.T) {
 		frontendByteSize = numBlocks * blockSize
 	)
 
-	path := filepath.Join(t.TempDir(), "smartwal.bin")
-	store, err := smartwal.CreateStore(path, numBlocks, blockSize)
+	path := filepath.Join(t.TempDir(), "walstore.bin")
+	store, err := storage.CreateWALStore(path, numBlocks, blockSize)
 	if err != nil {
-		t.Fatalf("smartwal.CreateStore: %v", err)
+		t.Fatalf("storage.CreateWALStore: %v", err)
 	}
 
 	id := frontend.Identity{VolumeID: "v1", ReplicaID: "r1", Epoch: 1, EndpointVersion: 1}
@@ -76,16 +76,16 @@ func TestP2_ISCSI_SustainedWriteSyncCache_SurvivesSmartWALReopen(t *testing.T) {
 		t.Fatalf("target Close: %v", err)
 	}
 	if err := store.Close(); err != nil {
-		t.Fatalf("smartwal close: %v", err)
+		t.Fatalf("walstore close: %v", err)
 	}
 
-	reopened, err := smartwal.OpenStore(path)
+	reopened, err := storage.OpenWALStore(path)
 	if err != nil {
-		t.Fatalf("smartwal.OpenStore: %v", err)
+		t.Fatalf("storage.OpenWALStore: %v", err)
 	}
 	defer reopened.Close()
 	if _, err := reopened.Recover(); err != nil {
-		t.Fatalf("smartwal Recover: %v", err)
+		t.Fatalf("walstore Recover: %v", err)
 	}
 
 	for _, lba := range []uint32{0, 7, 8, 23, 47} {

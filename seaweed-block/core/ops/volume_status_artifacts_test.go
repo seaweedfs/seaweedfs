@@ -230,7 +230,7 @@ func artifactTestCollector(masterErr error) VolumeStatusReportCollector {
 		Durable: func(context.Context) ([]durable.VolumeStatus, error) {
 			return []durable.VolumeStatus{{
 				VolumeID:        "v1",
-				Impl:            "smartwal",
+				Impl:            "walstore",
 				Path:            "/var/lib/sw-block/v1.blk",
 				ReplicaID:       "r1",
 				Epoch:           7,

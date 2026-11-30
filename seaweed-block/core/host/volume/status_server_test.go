@@ -1001,7 +1001,7 @@ func TestStatusServer_DurableStatusEndpoint_EnabledAfterStart_ReturnsLineage(t *
 	s.SetDurableStatusSource(stubDurableStatusSource{vols: []durable.VolumeStatus{{
 		VolumeID:              "v1",
 		Path:                  "/tmp/v1.bin",
-		Impl:                  "smartwal",
+		Impl:                  "walstore",
 		ReplicaID:             "r1",
 		Epoch:                 1,
 		EndpointVersion:       1,
@@ -1061,7 +1061,7 @@ func TestG9B_StatusProjection_ReturnedReplicaCanBeDurableReadyButFrontendNotRead
 	s.SetDurableStatusSource(stubDurableStatusSource{vols: []durable.VolumeStatus{{
 		VolumeID:        "v1",
 		Path:            "/tmp/v1.bin",
-		Impl:            "smartwal",
+		Impl:            "walstore",
 		ReplicaID:       "r1",
 		Epoch:           2,
 		EndpointVersion: 1,

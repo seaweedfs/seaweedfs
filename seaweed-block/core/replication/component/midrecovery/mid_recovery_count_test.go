@@ -74,7 +74,7 @@ func TestReplicaMidCatchUpNeverCompletesAWrite(t *testing.T) {
 	for _, store := range []struct {
 		name    string
 		factory component.SubstrateFactory
-	}{{"walstore", component.Walstore}, {"smartwal", component.Smartwal}} {
+	}{{"walstore", component.Walstore}} {
 		for _, mode := range []struct {
 			name     string
 			replicas int

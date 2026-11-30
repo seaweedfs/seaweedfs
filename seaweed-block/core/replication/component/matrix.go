@@ -2,8 +2,8 @@ package component
 
 import "testing"
 
-// RunMatrix runs the given scenario against each substrate factory.
-// Both rows are gating; smartwal is sign-bearing per round-22.
+// RunMatrix runs the given scenario against each gating on-disk substrate
+// factory (walstore, the one durable engine).
 //
 // Authoring shape:
 //
@@ -19,9 +19,6 @@ import "testing"
 // teardown automatically.
 func RunMatrix(t *testing.T, scenario func(t *testing.T, c *Cluster)) {
 	t.Helper()
-	t.Run("smartwal", func(t *testing.T) {
-		scenario(t, NewCluster(t, Smartwal))
-	})
 	t.Run("walstore", func(t *testing.T) {
 		scenario(t, NewCluster(t, Walstore))
 	})

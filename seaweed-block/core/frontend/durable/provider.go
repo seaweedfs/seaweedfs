@@ -41,8 +41,6 @@ import (
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/layout"
 	"github.com/seaweedfs/seaweed-block/core/geometry"
 	"github.com/seaweedfs/seaweed-block/core/storage"
-	"github.com/seaweedfs/seaweed-block/core/storage/parallelwal"
-	"github.com/seaweedfs/seaweed-block/core/storage/smartwal"
 )
 
 // ImplName is the user-facing selector for the LogicalStorage
@@ -54,16 +52,8 @@ const (
 	// ImplAuto (the zero value) opens an existing volume with the
 	// implementation its on-disk superblock names, and creates a new
 	// volume as ImplWALStore.
-	ImplAuto ImplName = ""
-	// ImplSmartWAL is experimental: in-place overwrites have no rollback
-	// on a torn write, blocks lose their per-block CRC once their ring
-	// records recycle, and it has no chunk-snapshot support. Selected only
-	// explicitly, or by auto for an existing smartwal volume.
-	ImplSmartWAL ImplName = "smartwal"
+	ImplAuto     ImplName = ""
 	ImplWALStore ImplName = "walstore"
-	// ImplParallelWALStore is the explicit Phase 167 candidate. It remains
-	// opt-in until the full recovery, replication, and mounted close gates pass.
-	ImplParallelWALStore ImplName = "parallel-walstore"
 	// ImplWALStoreChunk is a walstore volume with an attached chunk layer:
 	// an asynchronous remote copy of immutable chunks published by a HEAD
 	// compare-and-swap. On disk it is a walstore file. Requires
@@ -109,8 +99,13 @@ func (e *RemovedEngineError) Error() string {
 }
 
 // RemovedEngineName returns the typed refusal for a selector naming a removed
-// experimental engine, or nil. (Seam: nothing is refused yet.)
-func RemovedEngineName(name string) error { return nil }
+// experimental engine, or nil.
+func RemovedEngineName(name string) error {
+	if _, ok := removedEngines[ImplName(name)]; ok {
+		return &RemovedEngineError{Engine: ImplName(name)}
+	}
+	return nil
+}
 
 // ErrVolumeNotOpen is returned by RecoverVolume / Close when the
 // volumeID has not been Open'd.
@@ -171,9 +166,6 @@ type ProviderConfig struct {
 	//   - ImplWALStore (append-only): WAL retention is purely the
 	//     scan-time gate; non-zero value relaxes the gate to
 	//     fromLSN > checkpointLSN - WALRetentionLSNs.
-	//   - ImplSmartWAL (fixed-size ring): retention is implicit from
-	//     ring capacity (--durable-blocks). This flag is informational
-	//     for ImplSmartWAL; operators size retention via NumBlocks.
 	//
 	// Pinned by: INV-G6-RETENTION-POLICY-OPERATOR-VISIBLE.
 	WALRetentionLSNs uint64
@@ -401,7 +393,7 @@ type VolumeStatus struct {
 	HeadWrites            map[layout.HeadWriteCause]uint64     // acknowledged HEAD writes by cause since holder catalog start; unknown replies excluded
 	VolumeID              string                               // the volume
 	Path                  string                               // its store path under --durable-root
-	Impl                  string                               // the durable implementation (walstore, smartwal, walstore-chunk, ...)
+	Impl                  string                               // the durable implementation (walstore or walstore-chunk)
 	ReplicaID             string                               // the replica this store holds
 	StoreID               string                               `json:",omitempty"` // the store's superblock UUID (hex); empty when it carries none
 	Epoch                 uint64                               // the epoch the store is latched to; 0 before an assignment
@@ -456,9 +448,12 @@ func NewDurableProvider(cfg ProviderConfig, view frontend.ProjectionView) (*Dura
 	if cfg.StorageRoot == "" {
 		return nil, fmt.Errorf("durable: ProviderConfig.StorageRoot required")
 	}
-	if cfg.Impl != ImplAuto && cfg.Impl != ImplSmartWAL && cfg.Impl != ImplWALStore && cfg.Impl != ImplParallelWALStore && cfg.Impl != ImplWALStoreChunk {
-		return nil, fmt.Errorf("durable: unknown impl %q (want auto (empty), %q, %q, %q, or %q)",
-			cfg.Impl, ImplSmartWAL, ImplWALStore, ImplParallelWALStore, ImplWALStoreChunk)
+	if err := RemovedEngineName(string(cfg.Impl)); err != nil {
+		return nil, err
+	}
+	if cfg.Impl != ImplAuto && cfg.Impl != ImplWALStore && cfg.Impl != ImplWALStoreChunk {
+		return nil, fmt.Errorf("durable: unknown impl %q (want auto (empty), %q, or %q)",
+			cfg.Impl, ImplWALStore, ImplWALStoreChunk)
 	}
 	if (cfg.ChunkLayoutHeadFor == nil) != (cfg.ChunkLayoutRemoteFor == nil) {
 		return nil, errors.New("durable: both layout factories are required")
@@ -970,15 +965,24 @@ func (p *DurableProvider) verifyImplOnDisk(path string) (ImplName, error) {
 	if _, err := io.ReadFull(f, magic); err != nil {
 		return "", fmt.Errorf("durable: read magic: %w", err)
 	}
+	// A volume a removed experimental engine created is refused typed under
+	// every selector, before any selector comparison.
+	for engine, m := range removedEngines {
+		if string(magic) == m {
+			return "", &RemovedEngineError{Engine: engine, Path: path}
+		}
+	}
 	diskImpl, ok := magicToImpl(string(magic))
 	if !ok {
-		// parallelwal has two independently checksummed headers. Slot 0
-		// may be torn while slot 1 remains authoritative, so fall back to
-		// the format's real header selector instead of rejecting on byte 0.
-		if err := parallelwal.ProbeStore(path); err == nil {
-			diskImpl, ok = ImplParallelWALStore, true
-		} else if err := storage.ProbeWALStoreV3(path); err == nil {
+		if err := storage.ProbeWALStoreV3(path); err == nil {
 			diskImpl, ok = ImplWALStore, true
+		} else {
+			// a parallel-walstore volume whose first header is torn still
+			// carries its magic in the second
+			slot1 := make([]byte, 4)
+			if _, err := f.ReadAt(slot1, parallelHeaderSlot1); err == nil && string(slot1) == removedEngines["parallel-walstore"] {
+				return "", &RemovedEngineError{Engine: "parallel-walstore", Path: path}
+			}
 		}
 	}
 	if !ok {
@@ -998,17 +1002,12 @@ func (p *DurableProvider) verifyImplOnDisk(path string) (ImplName, error) {
 	return diskImpl, nil
 }
 
-// magicToImpl maps a 4-byte magic to ImplName. Hardcoded per
-// on-disk magic constants in core/storage and core/storage/smartwal.
-// Keep in sync when new impls land (caught at T3c matrix test time).
+// magicToImpl maps a 4-byte magic to ImplName, per the on-disk magic
+// constant in core/storage. The removed engines' magics are refused before it.
 func magicToImpl(magic string) (ImplName, bool) {
 	switch magic {
 	case "SWBK":
 		return ImplWALStore, true
-	case "SWAW":
-		return ImplSmartWAL, true
-	case "SWPW":
-		return ImplParallelWALStore, true
 	default:
 		return "", false
 	}
@@ -1051,18 +1050,6 @@ func (p *DurableProvider) openExisting(volumeID, path string, impl ImplName) (*v
 			ws.DisableAutoFlushForRecoveryTest()
 		}
 		s = ws
-	case ImplSmartWAL:
-		sw, err := smartwal.OpenStore(path)
-		if err != nil {
-			return nil, fmt.Errorf("durable: smartwal.OpenStore %s: %w", path, err)
-		}
-		s = sw
-	case ImplParallelWALStore:
-		pw, err := parallelwal.OpenStore(path)
-		if err != nil {
-			return nil, fmt.Errorf("durable: parallelwal.OpenStore %s: %w", path, err)
-		}
-		s = pw
 	default:
 		return nil, fmt.Errorf("durable: unknown impl %q", impl)
 	}
@@ -1114,18 +1101,6 @@ func (p *DurableProvider) createFresh(volumeID, path string, impl ImplName) (*vo
 			ws.DisableAutoFlushForRecoveryTest()
 		}
 		s = ws
-	case ImplSmartWAL:
-		sw, err := smartwal.CreateStore(path, p.cfg.NumBlocks, p.cfg.BlockSize)
-		if err != nil {
-			return nil, fmt.Errorf("durable: smartwal.CreateStore %s: %w", path, err)
-		}
-		s = sw
-	case ImplParallelWALStore:
-		pw, err := parallelwal.CreateStore(path, p.cfg.NumBlocks, p.cfg.BlockSize)
-		if err != nil {
-			return nil, fmt.Errorf("durable: parallelwal.CreateStore %s: %w", path, err)
-		}
-		s = pw
 	default:
 		return nil, fmt.Errorf("durable: unknown impl %q", impl)
 	}

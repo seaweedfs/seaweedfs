@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/seaweedfs/seaweed-block/core/storage"
-	"github.com/seaweedfs/seaweed-block/core/storage/smartwal"
 	"github.com/seaweedfs/seaweed-block/core/transport"
 )
 
@@ -80,13 +79,6 @@ func newNextLSNReplica(t *testing.T, kind string, gate bool) *nextLSNReplica {
 	switch kind {
 	case "walstore":
 		s, err := storage.CreateWALStore(filepath.Join(dir, "r.wal"), 64, blockSize)
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { _ = s.Close() })
-		base = s
-	case "smartwal":
-		s, err := smartwal.CreateStore(filepath.Join(dir, "r.smartwal"), 64, blockSize)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -204,7 +196,6 @@ var nextLSNRows = []struct {
 	gate bool
 }{
 	{"walstore", true},
-	{"smartwal", true},
 	{"walstore", false},
 }
 

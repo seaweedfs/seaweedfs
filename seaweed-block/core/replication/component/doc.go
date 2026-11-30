@@ -9,7 +9,7 @@
 //     real localhost TCP using the actual production code paths
 //     (BlockStore + ReplicaListener + BlockExecutor).
 //   - A substrate matrix runner — every scenario runs against
-//     smartwal AND walstore, both gating per round-22.
+//     walstore, the one durable engine, gating.
 //   - Network fault primitives: KillReplicaConnection / SeverTransport /
 //     RestoreTransport — for catch-up + degraded scenarios that L1
 //     unit tests can't reach.
@@ -44,8 +44,7 @@
 //     drive catch-up directly via executor.StartCatchUp until the
 //     engine→adapter→executor wiring lands (forward-carry to T4d).
 //
-// Substrate matrix: smartwal is sign-bearing; walstore is the
-// second matrix row. Both are gating in this harness — there is no
+// Substrate matrix: walstore is the gating row; there is no
 // "non-gating" demote; if walstore regresses, the test fails
 // honestly. See `core/replication/l2_integration_test.go` for the
 // QA round on this discipline.

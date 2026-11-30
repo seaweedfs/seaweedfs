@@ -4,7 +4,7 @@ import "errors"
 
 // T4c-2 recovery contract — unified `RecoveryEntry` + `ScanLBAs`
 // surface across substrate impls. Promoted from T4c-pre-A POC code
-// (`walstore_recovery_poc.go` + `smartwal/recovery_poc.go`); see
+// (`walstore_recovery_poc.go` + the removed smartwal POC); see
 // `feedback_g1_pre_code_review.md` for the discipline that produced
 // it. Each substrate emits entries under its own sub-mode semantic
 // (memo §13.0a, §5.1):
