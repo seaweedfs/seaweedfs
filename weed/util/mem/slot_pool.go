@@ -55,7 +55,7 @@ func Allocate(size int) []byte {
 }
 
 func Free(buf []byte) {
-	if pool, found := getSlotPool(cap(buf)); found {
+	if pool, found := getSlotPool(cap(buf)); found && cap(buf) == AllocationSize(cap(buf)) {
 		pool.Put(&buf)
 	}
 }

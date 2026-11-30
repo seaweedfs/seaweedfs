@@ -56,3 +56,14 @@ func TestAllocationSize(t *testing.T) {
 	}
 	assert.Equal(t, 257<<20, AllocationSize(257<<20))
 }
+
+func TestFreeKeepsOnlySlotSizedBuffers(t *testing.T) {
+	for _, buf := range [][]byte{nil, make([]byte, 1500), make([]byte, 3000)} {
+		Free(buf)
+		for _, size := range []int{1, 2048, 4096} {
+			got := Allocate(size)
+			assert.Equal(t, AllocationSize(size), cap(got))
+			Free(got)
+		}
+	}
+}
