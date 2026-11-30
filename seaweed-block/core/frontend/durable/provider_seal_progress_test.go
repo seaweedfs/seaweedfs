@@ -178,3 +178,7 @@ func TestPlainSealDeadlineRetryUploadsOnlyRemainingChunks(t *testing.T) {
 		}
 	}
 }
+
+func (r *sealProgressRemote) CheckCommitDelta(ctx context.Context, expected storage.ChunkHeadVersion, next storage.ChunkHead, changes map[uint64]*storage.ChunkRef) error {
+	return r.layoutRemote.CheckCommitDelta(ctx, expected, next, changes)
+}

@@ -10,6 +10,7 @@ import (
 
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/layout"
 	"github.com/seaweedfs/seaweed-block/core/frontend/durable"
+	"github.com/seaweedfs/seaweed-block/core/geometry"
 	"github.com/seaweedfs/seaweed-block/core/storage"
 )
 
@@ -17,6 +18,9 @@ import (
 // and its WAL (operator guide, Size a host; issue 484), and a refused create
 // leaves nothing behind: no store, no chunk fresh marker or other sidecar.
 func TestCreateRefusesWithoutLocalHeadroom(t *testing.T) {
+	if geometry.LabBigVolume {
+		t.Skip("a lab build only warns (TestLabBuildCreatesWithoutLocalHeadroom)")
+	}
 	defer durable.SetRootFreeForTest(8 << 20)()
 	for _, impl := range []durable.ImplName{durable.ImplWALStore, durable.ImplWALStoreChunk} {
 		t.Run(string(impl), func(t *testing.T) {

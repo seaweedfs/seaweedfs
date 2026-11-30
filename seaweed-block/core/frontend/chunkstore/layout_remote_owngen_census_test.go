@@ -54,7 +54,7 @@ func TestLayoutRemoteOwnWritesCensus(t *testing.T) {
 	want := []string{
 		// Own writes that change the image: the cut's commit and the
 		// snapshot commit of an unchanged (or the first, empty) image.
-		"CASHead seen=yes",
+		"casHead seen=yes", // CASHead and CASHeadDelta
 		"CommitPendingSnapshot seen=yes",
 		// Own writes that change only HEAD's activity, which imageOf
 		// ignores: begin and end of a cleaning, a session's begin, and the

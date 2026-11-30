@@ -125,3 +125,7 @@ func TestCutPublishesOnlyLocallyDurableLSN(t *testing.T) {
 		}
 	}
 }
+
+func (r *casObservedRemote) CheckCommitDelta(ctx context.Context, expected storage.ChunkHeadVersion, next storage.ChunkHead, changes map[uint64]*storage.ChunkRef) error {
+	return r.ChunkRemote.(storage.ChunkCommitChecker).CheckCommitDelta(ctx, expected, next, changes)
+}

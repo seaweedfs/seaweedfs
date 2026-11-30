@@ -234,11 +234,20 @@ func chunkHeadIsDetached(h chunkHead) bool { return h.State == chunkHeadDetached
 //     writes belongs to the session until CASHead commits it.
 //   - Abort is the notice that a cut ended without a commit. It never
 //     blocks: the remote rolls the session back at its next HEAD read.
+//
+// CASHeadDelta is CASHead by change (cost table K3): next carries HEAD's new
+// identity (epoch, holder, position, state; its Chunks are ignored), and
+// changes the chunks that differ from the HEAD expected names, by index
+// (nil: the index now reads as zeros). The remote reads, builds and checks
+// only what the change touches; the resulting HEAD is the one CASHead of the
+// whole new chunk map would install. Until the engine keeps no flat map
+// (V4-B), it still calls CASHead, which V4-B removes.
 type chunkRemote interface {
 	Put(ctx context.Context, key string, data []byte) error
 	Get(ctx context.Context, key string) ([]byte, error)
 	GetHead(ctx context.Context) (chunkHead, error)
 	CASHead(ctx context.Context, expected chunkHeadVersion, next chunkHead) (uint64, error)
+	CASHeadDelta(ctx context.Context, expected chunkHeadVersion, next chunkHead, changes map[uint64]*chunkRef) (uint64, error)
 	Delete(ctx context.Context, key string) error
 	Begin(ctx context.Context) (string, error)
 	Abort()
@@ -250,6 +259,9 @@ type chunkRemote interface {
 // the same next skips that check.
 type chunkCommitChecker interface {
 	CheckCommit(ctx context.Context, expected chunkHeadVersion, next chunkHead) error
+	// CheckCommitDelta is CheckCommit of the commit by change CASHeadDelta
+	// makes with the same arguments.
+	CheckCommitDelta(ctx context.Context, expected chunkHeadVersion, next chunkHead, changes map[uint64]*chunkRef) error
 }
 
 // chunkHeadStepBounder is a chunkRemote whose CASHead bounds its own HEAD

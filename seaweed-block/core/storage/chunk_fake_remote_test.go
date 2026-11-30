@@ -1137,3 +1137,14 @@ func crashOwnedMap(s *WALStore) {
 		_ = s.v3.ownedMap.fd.Close()
 	}
 }
+
+// CASHeadDelta is CASHead of the current chunk map with changes applied
+// (the engine calls CASHead until V4-B; this keeps the fake a whole seam).
+func (f *fakeChunkRemote) CASHeadDelta(ctx context.Context, expected chunkHeadVersion, next chunkHead, changes map[uint64]*chunkRef) (uint64, error) {
+	h, err := f.GetHead(ctx)
+	if err != nil {
+		return 0, err
+	}
+	next.Chunks = ApplyChunkChanges(h.Chunks, changes)
+	return f.CASHead(ctx, expected, next)
+}

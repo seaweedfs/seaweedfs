@@ -73,6 +73,8 @@ type LayoutRemote struct {
 		session  string
 		expected storage.ChunkHeadVersion
 		next     storage.ChunkHead
+		delta    bool
+		changes  map[uint64]*storage.ChunkRef // a commit by change's changes
 		req      layout.CommitRequest
 	}
 	pending *pendingSnapshot
@@ -136,6 +138,13 @@ var (
 
 // NewLayoutRemote returns the remote of volume v for the holder me (the
 // line its Start claimed).
+// The layout remote implements the whole seam, the commit by change
+// included (a required method, never an optional capability).
+var (
+	_ storage.ChunkRemote        = (*LayoutRemote)(nil)
+	_ storage.ChunkCommitChecker = (*LayoutRemote)(nil)
+)
+
 func NewLayoutRemote(cat *BCatalog, v VolumeRef, me layout.HolderID) (*LayoutRemote, error) {
 	if me.Epoch == 0 || me.Holder == "" || me.ClaimID == "" {
 		return nil, errors.New("chunkstore: layout remote needs the holder's epoch, holder and claim id")
@@ -472,7 +481,12 @@ func boundedManifest(ctx context.Context, r *layout.Reader, rn layout.RootName, 
 // a foreign claim or detached/deleted state remains a final refusal.
 // prepareCommitLocked reads HEAD and builds next's commit request in the
 // open session, its root and segments written (CASHead and CheckCommit).
-func (l *LayoutRemote) prepareCommitLocked(ctx context.Context, expected storage.ChunkHeadVersion, next storage.ChunkHead) (layout.Head, layout.CommitRequest, bool, error) {
+//
+// A commit by change (delta: CASHeadDelta, CheckCommitDelta) reads HEAD's
+// current root and the previous segment of each changed shard only, and
+// writes the changed shards' new segments and the root; its plan is built
+// here and carried in the request.
+func (l *LayoutRemote) prepareCommitLocked(ctx context.Context, expected storage.ChunkHeadVersion, next storage.ChunkHead, delta bool, changes map[uint64]*storage.ChunkRef) (layout.Head, layout.CommitRequest, bool, error) {
 	l.takeAbandonLocked()
 	if expected.Epoch != l.me.Epoch || next.Epoch != l.me.Epoch {
 		return layout.Head{}, layout.CommitRequest{}, false, storage.ErrChunkHeadPrecondition
@@ -488,12 +502,18 @@ func (l *LayoutRemote) prepareCommitLocked(ctx context.Context, expected storage
 	if expected.Gen != l.visible {
 		return layout.Head{}, layout.CommitRequest{}, false, storage.ErrChunkHeadPrecondition
 	}
-	if l.isCheckedLocked(expected, next) {
+	if l.isCheckedLocked(expected, next, delta, changes) {
 		// The checked commit, in its still open session: its manifests, root
 		// and segments are already prepared and its plan built.
 		return h, l.checked.req, true, nil
 	}
-	prev, nextM, err := l.manifests(ctx, h, next)
+	var prev, nextM map[uint64]layout.Ref
+	var d layout.CommitDelta
+	if delta {
+		d, err = l.deltaLocked(ctx, h, changes)
+	} else {
+		prev, nextM, err = l.manifests(ctx, h, next)
+	}
 	if err != nil {
 		return layout.Head{}, layout.CommitRequest{}, false, err
 	}
@@ -505,10 +525,19 @@ func (l *LayoutRemote) prepareCommitLocked(ctx context.Context, expected storage
 			return layout.Head{}, layout.CommitRequest{}, false, err
 		}
 	}
-	if err := l.writeRootLocked(ctx, nextM); err != nil {
+	req := layout.CommitRequest{Session: l.session, Prev: prev, Next: nextM, Position: next.RemoteLSN, State: layout.StateLive}
+	if delta {
+		plan, err := layout.PlanCommit(l.vol.Name, layout.CommitRequest{Delta: &d}, true)
+		if err != nil {
+			return layout.Head{}, layout.CommitRequest{}, false, layoutRemoteErr(err)
+		}
+		if err := l.writeDeltaRootLocked(ctx, plan); err != nil {
+			return layout.Head{}, layout.CommitRequest{}, false, err
+		}
+		req.Delta, req.Plan = &d, &plan
+	} else if err := l.writeRootLocked(ctx, nextM); err != nil {
 		return layout.Head{}, layout.CommitRequest{}, false, err
 	}
-	req := layout.CommitRequest{Session: l.session, Prev: prev, Next: nextM, Position: next.RemoteLSN, State: layout.StateLive}
 	if next.State == "detached" {
 		req.State = layout.StateDetached
 	}
@@ -522,25 +551,41 @@ func (l *LayoutRemote) prepareCommitLocked(ctx context.Context, expected storage
 // CASHead skips those lookups for this (session, root). A failed check
 // leaves the session open for a retry.
 func (l *LayoutRemote) CheckCommit(ctx context.Context, expected storage.ChunkHeadVersion, next storage.ChunkHead) error {
+	return l.checkCommit(ctx, expected, next, false, nil)
+}
+
+// CheckCommitDelta is CheckCommit of the commit by change CASHeadDelta
+// makes with the same arguments: it reads, writes and looks up only what
+// the change touches.
+func (l *LayoutRemote) CheckCommitDelta(ctx context.Context, expected storage.ChunkHeadVersion, next storage.ChunkHead, changes map[uint64]*storage.ChunkRef) error {
+	return l.checkCommit(ctx, expected, next, true, changes)
+}
+
+func (l *LayoutRemote) checkCommit(ctx context.Context, expected storage.ChunkHeadVersion, next storage.ChunkHead, delta bool, changes map[uint64]*storage.ChunkRef) error {
+	if delta {
+		next.Chunks, next.Segments = nil, nil // a commit by change names its identity only
+	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.takeAbandonLocked()
-	if l.isCheckedLocked(expected, next) {
+	if l.isCheckedLocked(expected, next, delta, changes) {
 		// Already checked in this open session (a re-proposal after an
 		// unknown outcome): the check holds for every attempt of the
 		// session, and redoing it would look up every object again.
 		return nil
 	}
 	l.clearCheckedLocked()
-	h, req, _, err := l.prepareCommitLocked(ctx, expected, next)
+	h, req, _, err := l.prepareCommitLocked(ctx, expected, next, delta, changes)
 	if err != nil {
 		return err
 	}
-	plan, err := layout.PlanCommit(l.vol.Name, req, true)
-	if err != nil {
-		return err
+	if req.Plan == nil {
+		plan, err := layout.PlanCommit(l.vol.Name, req, true)
+		if err != nil {
+			return err
+		}
+		req.Plan = &plan
 	}
-	req.Plan = &plan
 	if err := layout.CheckCommitObjects(ctx, h, l.st, l.vol.Name, l.me, req); err != nil {
 		if errors.Is(err, layout.ErrNotPrepared) {
 			l.forceView = true // as CASHead: the re-read drops what the ended session staged
@@ -549,7 +594,25 @@ func (l *LayoutRemote) CheckCommit(ctx context.Context, expected storage.ChunkHe
 		return layoutRemoteErr(err)
 	}
 	l.checked.session, l.checked.expected, l.checked.next, l.checked.req = req.Session, expected, cloneChunkHead(next), req
+	l.checked.delta, l.checked.changes = delta, cloneChanges(changes)
 	return nil
+}
+
+// cloneChanges copies a commit by change's changes, so a later change by
+// the caller cannot make another commit compare equal.
+func cloneChanges(c map[uint64]*storage.ChunkRef) map[uint64]*storage.ChunkRef {
+	if c == nil {
+		return nil
+	}
+	out := make(map[uint64]*storage.ChunkRef, len(c))
+	for i, r := range c {
+		if r != nil {
+			v := *r
+			r = &v
+		}
+		out[i] = r
+	}
+	return out
 }
 
 // cloneChunkHead copies h with its maps and pointer, so a later change by
@@ -587,14 +650,24 @@ func (l *LayoutRemote) commitStepLocked(ctx context.Context, req layout.CommitRe
 
 // isCheckedLocked reports whether expected and next are exactly the checked
 // commit, in its still open session.
-func (l *LayoutRemote) isCheckedLocked(expected storage.ChunkHeadVersion, next storage.ChunkHead) bool {
+func (l *LayoutRemote) isCheckedLocked(expected storage.ChunkHeadVersion, next storage.ChunkHead, delta bool, changes map[uint64]*storage.ChunkRef) bool {
 	c := &l.checked
-	return c.session != "" && c.session == l.session && c.expected == expected && reflect.DeepEqual(c.next, next)
+	if c.session == "" || c.session != l.session || c.expected != expected || c.delta != delta {
+		return false
+	}
+	if delta {
+		// A commit by change: its identity and changes, never the whole map.
+		n := next
+		n.Chunks, n.Segments = nil, nil
+		return reflect.DeepEqual(c.next, n) && reflect.DeepEqual(c.changes, changes)
+	}
+	return reflect.DeepEqual(c.next, next)
 }
 
 // clearCheckedLocked forgets the checked commit.
 func (l *LayoutRemote) clearCheckedLocked() {
 	l.checked.session, l.checked.expected, l.checked.next, l.checked.req = "", storage.ChunkHeadVersion{}, storage.ChunkHead{}, layout.CommitRequest{}
+	l.checked.delta, l.checked.changes = false, nil
 }
 
 // BoundsHeadStep: CASHead bounds its own HEAD step by
@@ -613,19 +686,32 @@ func headStep(ctx context.Context) (context.Context, context.CancelFunc) {
 }
 
 func (l *LayoutRemote) CASHead(ctx context.Context, expected storage.ChunkHeadVersion, next storage.ChunkHead) (uint64, error) {
+	return l.casHead(ctx, expected, next, false, nil)
+}
+
+// CASHeadDelta is CASHead by change (storage.ChunkRemote): it reads HEAD's
+// current root and the changed shards' previous segments, writes their new
+// segments and the root, and looks up the new chunks, the new segments and
+// the root. An unchanged segment is not read, written or looked up.
+func (l *LayoutRemote) CASHeadDelta(ctx context.Context, expected storage.ChunkHeadVersion, next storage.ChunkHead, changes map[uint64]*storage.ChunkRef) (uint64, error) {
+	next.Chunks, next.Segments = nil, nil // a commit by change names its identity only
+	return l.casHead(ctx, expected, next, true, changes)
+}
+
+func (l *LayoutRemote) casHead(ctx context.Context, expected storage.ChunkHeadVersion, next storage.ChunkHead, delta bool, changes map[uint64]*storage.ChunkRef) (uint64, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	// The checked commit's preparation is reused on every attempt of this
 	// session; any other commit is prepared and planned (with its lookups)
 	// here. Either way the preparation runs under ctx, the caller's budget:
 	// only each attempt's HEAD step is bounded by the step budget.
-	h, req, reused, err := l.prepareCommitLocked(ctx, expected, next)
+	h, req, reused, err := l.prepareCommitLocked(ctx, expected, next, delta, changes)
 	if err != nil {
 		return 0, err
 	}
 	if reused {
 		req.ObjectsChecked = true
-	} else {
+	} else if req.Plan == nil {
 		plan, err := layout.PlanCommit(l.vol.Name, req, true)
 		if err != nil {
 			return 0, layoutRemoteErr(err)
@@ -733,6 +819,61 @@ func (l *LayoutRemote) manifests(ctx context.Context, h layout.Head, next storag
 		nm[idx] = ref
 	}
 	return prev, nm, nil
+}
+
+// deltaLocked is a commit by change's base: HEAD's current root (read, not
+// its segments), the previous segment of each changed shard it names, and
+// the changes as layout references (a key the engine got from HEAD keeps its
+// reference; a chunk it uploaded is this volume's by name). It reads one
+// root and at most one segment per changed shard.
+func (l *LayoutRemote) deltaLocked(ctx context.Context, h layout.Head, changes map[uint64]*storage.ChunkRef) (layout.CommitDelta, error) {
+	defer storage.MeasureCutWork(ctx, storage.CutManifestRead)()
+	d := layout.CommitDelta{Changes: make(map[uint64]*layout.Ref, len(changes)), Prev: map[uint64]layout.Segment{}}
+	for idx, c := range changes {
+		if c == nil {
+			d.Changes[idx] = nil
+			continue
+		}
+		if c.Encoding != "full" {
+			return layout.CommitDelta{}, fmt.Errorf("%w: chunk %d encoding %q (only full: the stored bytes are the logical bytes)", ErrUnsupportedEncoding, idx, c.Encoding)
+		}
+		ref, err := ParseLayoutKey(c.Key)
+		if err != nil {
+			return layout.CommitDelta{}, err
+		}
+		if ref.Chunk.Index != idx || ref.Chunk.Hash != c.SHA256 {
+			return layout.CommitDelta{}, fmt.Errorf("%w: chunk %d key %q does not name its bytes", storage.ErrChunkKeyInvalid, idx, c.Key)
+		}
+		d.Changes[idx] = &ref
+	}
+	if h.Current == nil {
+		return d, nil
+	}
+	img, err := l.r.Open(ctx, *h.Current)
+	if err != nil {
+		return layout.CommitDelta{}, layoutRemoteErr(err)
+	}
+	base := *h.Current
+	d.Base, d.BaseRoot = &base, img.Root()
+	shards, _ := layout.ChangesByShard(d.Changes)
+	for _, sh := range shards {
+		seg, ok, err := img.Segment(ctx, sh)
+		if err != nil {
+			return layout.CommitDelta{}, layoutRemoteErr(err)
+		}
+		if ok {
+			d.Prev[sh] = seg
+		}
+	}
+	return d, nil
+}
+
+// writeDeltaRootLocked writes a commit by change's new segments and root in
+// this session, so the commit finds them prepared.
+func (l *LayoutRemote) writeDeltaRootLocked(ctx context.Context, plan layout.CommitPlan) error {
+	defer storage.MeasureCutWork(ctx, storage.CutSegmentWrites)()
+	_, err := layout.PrepareRootDelta(ctx, l.st, plan.RootObject(), plan.Segments(), l.session)
+	return layoutRemoteErr(err)
 }
 
 // writeRootLocked writes next's segments and root in this session, so the

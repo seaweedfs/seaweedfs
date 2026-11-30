@@ -142,3 +142,35 @@ func (m *MemChunkRemote) Puts() int {
 }
 
 var _ chunkRemote = (*MemChunkRemote)(nil)
+
+// CASHeadDelta is CASHead of HEAD's chunk map with changes applied (nil:
+// the index reads as zeros). The memory remote keeps a flat map, so this is
+// a convenience, not a cost bound. The map is built from the HEAD read here;
+// CASHead's own generation check refuses it if HEAD moved since.
+func (m *MemChunkRemote) CASHeadDelta(ctx context.Context, expected chunkHeadVersion, next chunkHead, changes map[uint64]*chunkRef) (uint64, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	m.mu.Lock()
+	next.Chunks = ApplyChunkChanges(m.head.Chunks, changes)
+	m.mu.Unlock()
+	return m.CASHead(ctx, expected, next)
+}
+
+// ApplyChunkChanges returns base with changes applied: a changed index set
+// to its new reference, or removed where the change is nil (zeros). base is
+// not modified.
+func ApplyChunkChanges(base map[uint64]chunkRef, changes map[uint64]*chunkRef) map[uint64]chunkRef {
+	out := make(map[uint64]chunkRef, len(base)+len(changes))
+	for i, r := range base {
+		out[i] = r
+	}
+	for i, r := range changes {
+		if r == nil {
+			delete(out, i)
+		} else {
+			out[i] = *r
+		}
+	}
+	return out
+}

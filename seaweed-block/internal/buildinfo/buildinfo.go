@@ -3,7 +3,14 @@ package buildinfo
 import (
 	"fmt"
 	"runtime/debug"
+
+	"github.com/seaweedfs/seaweed-block/core/geometry"
 )
+
+// LabMarker is in every revision of a lab build (geometry.LabBigVolume): a
+// published image refuses any binary that reports it
+// (scripts/refuse-lab-binary.sh, run in each image Dockerfile).
+const LabMarker = "LAB BUILD(swblock_lab_bigvol)"
 
 // Version returns a compact provenance string suitable for lab artifacts.
 func Version(component string) string {
@@ -27,6 +34,9 @@ func Revision() string {
 				modified = setting.Value
 			}
 		}
+	}
+	if geometry.LabBigVolume {
+		return fmt.Sprintf("%s modified=%s %s", revision, modified, LabMarker)
 	}
 	return fmt.Sprintf("%s modified=%s", revision, modified)
 }
