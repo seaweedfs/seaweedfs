@@ -419,13 +419,21 @@ func (l *LayoutRemote) manifest(ctx context.Context, rn layout.RootName) (map[ui
 		}
 		return m, nil
 	}
-	m := map[uint64]layout.Ref{}
-	err := l.r.EachRef(ctx, rn, layout.AllShards, func(idx uint64, ref layout.Ref) bool {
-		m[idx] = ref
-		return true
-	})
+	img, err := l.r.Open(ctx, rn)
 	if err != nil {
 		return nil, layoutRemoteErr(err)
+	}
+	storage.CountCutWork(ctx, storage.CountRootReads, 1)
+	m := map[uint64]layout.Ref{}
+	for _, sh := range img.Shards() {
+		seg, _, err := img.Segment(ctx, sh)
+		if err != nil {
+			return nil, layoutRemoteErr(err)
+		}
+		storage.CountCutWork(ctx, storage.CountSegmentReads, 1)
+		for idx, ref := range seg.Chunks {
+			m[idx] = ref
+		}
 	}
 	return m, nil
 }
@@ -456,6 +464,7 @@ func boundedManifest(ctx context.Context, r *layout.Reader, rn layout.RootName, 
 	if err != nil {
 		return nil, err
 	}
+	storage.CountCutWork(ctx, storage.CountRootReads, 1)
 	m := map[uint64]layout.Ref{}
 	for _, sh := range img.Shards() {
 		c, cancel := fetchCtx()
@@ -464,6 +473,7 @@ func boundedManifest(ctx context.Context, r *layout.Reader, rn layout.RootName, 
 		if err != nil {
 			return nil, err
 		}
+		storage.CountCutWork(ctx, storage.CountSegmentReads, 1)
 		for idx, ref := range seg.Chunks {
 			m[idx] = ref
 		}
@@ -853,6 +863,7 @@ func (l *LayoutRemote) deltaLocked(ctx context.Context, h layout.Head, changes m
 	if err != nil {
 		return layout.CommitDelta{}, layoutRemoteErr(err)
 	}
+	storage.CountCutWork(ctx, storage.CountRootReads, 1)
 	base := *h.Current
 	d.Base, d.BaseRoot = &base, img.Root()
 	shards, _ := layout.ChangesByShard(d.Changes)
@@ -862,6 +873,7 @@ func (l *LayoutRemote) deltaLocked(ctx context.Context, h layout.Head, changes m
 			return layout.CommitDelta{}, layoutRemoteErr(err)
 		}
 		if ok {
+			storage.CountCutWork(ctx, storage.CountSegmentReads, 1)
 			d.Prev[sh] = seg
 		}
 	}
@@ -872,7 +884,7 @@ func (l *LayoutRemote) deltaLocked(ctx context.Context, h layout.Head, changes m
 // this session, so the commit finds them prepared.
 func (l *LayoutRemote) writeDeltaRootLocked(ctx context.Context, plan layout.CommitPlan) error {
 	defer storage.MeasureCutWork(ctx, storage.CutSegmentWrites)()
-	_, err := layout.PrepareRootDelta(ctx, l.st, plan.RootObject(), plan.Segments(), l.session)
+	_, err := layout.PrepareRootDelta(ctx, manifestSends{l.st}, plan.RootObject(), plan.Segments(), l.session)
 	return layoutRemoteErr(err)
 }
 
@@ -884,8 +896,31 @@ func (l *LayoutRemote) writeRootLocked(ctx context.Context, next map[uint64]layo
 	if err != nil {
 		return err
 	}
-	_, err = layout.PrepareRoot(ctx, l.st, root, segs, l.session)
+	_, err = layout.PrepareRoot(ctx, manifestSends{l.st}, root, segs, l.session)
 	return layoutRemoteErr(err)
+}
+
+// manifestSends counts each root and segment object a commit actually sends
+// (an acknowledged Create, with its bytes) as it completes. An object already
+// present costs no Create and counts nothing; a Create whose answer is lost
+// is not counted (its outcome is unknown).
+type manifestSends struct{ layout.ObjectStore }
+
+func (m manifestSends) Create(ctx context.Context, rel string, data []byte, session string) error {
+	err := m.ObjectStore.Create(ctx, rel, data, session)
+	if err != nil {
+		return err
+	}
+	switch {
+	case strings.HasPrefix(rel, layout.SegDir+"/"):
+		storage.CountCutWork(ctx, storage.CountSegmentWrites, 1)
+	case strings.HasPrefix(rel, layout.RootDir+"/"):
+		storage.CountCutWork(ctx, storage.CountRootWrites, 1)
+	default:
+		return nil
+	}
+	storage.CountCutWork(ctx, storage.CountManifestBytesWritten, int64(len(data)))
+	return nil
 }
 
 // Begin opens the cut's session on HEAD (the kernel's Begin), or replays

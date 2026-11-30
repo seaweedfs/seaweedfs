@@ -847,6 +847,9 @@ func (l *chunkLayerImpl) captureLocked(ctx context.Context, detach bool) (res ch
 			st.CandidateNs += time.Since(scanStart).Nanoseconds()
 		}
 		st.TotalNs = time.Since(start).Nanoseconds()
+		st.ManifestRootReads, st.ManifestSegmentReads = work.counts[CountRootReads].Load(), work.counts[CountSegmentReads].Load()
+		st.ManifestRootWrites, st.ManifestSegmentWrites = work.counts[CountRootWrites].Load(), work.counts[CountSegmentWrites].Load()
+		st.ManifestBytesWritten = work.counts[CountManifestBytesWritten].Load()
 		if err == nil {
 			res.Stats = st
 			if !pauseStart.IsZero() {
@@ -873,9 +876,10 @@ func (l *chunkLayerImpl) captureLocked(ctx context.Context, detach bool) (res ch
 		if err == nil && res.Noop && !recoveredPublication && st.CandidateChunks == 0 && st.UploadedChunks == 0 && work.compared.Load() == 0 && work.staged.Load() == 0 && work.uploaded.Load() == 0 {
 			emit = logging.Debugf
 		}
-		emit("storage: cut phases phase_scope=publication work_scope=attempt volume=%q holder=%q epoch=%d h=%d noop=%t candidates=%d compared=%d staged=%d uploaded=%d manifest_read_ms=%.3f segment_writes_ms=%.3f commit_check_ms=%.3f candidates_ms=%.3f compare_prepare_ms=%.3f upload_ms=%.3f commit_ms=%.3f head_write_ms=%.3f settle_ms=%.3f total_ms=%.3f err=%q",
+		emit("storage: cut phases phase_scope=publication work_scope=attempt volume=%q holder=%q epoch=%d h=%d noop=%t candidates=%d compared=%d staged=%d uploaded=%d manifest_read_ms=%.3f segment_writes_ms=%.3f commit_check_ms=%.3f root_reads=%d segment_reads=%d root_writes=%d segment_writes=%d manifest_bytes_written=%d candidates_ms=%.3f compare_prepare_ms=%.3f upload_ms=%.3f commit_ms=%.3f head_write_ms=%.3f settle_ms=%.3f total_ms=%.3f err=%q",
 			l.cfg.VolumeID, l.cfg.Holder, l.cfg.Epoch, res.H, res.Noop, st.CandidateChunks, work.compared.Load(), work.staged.Load(), work.uploaded.Load(),
 			float64(work.spans[CutManifestRead].Load())/1e6, float64(work.spans[CutSegmentWrites].Load())/1e6, float64(work.spans[CutCommitCheck].Load())/1e6,
+			st.ManifestRootReads, st.ManifestSegmentReads, st.ManifestRootWrites, st.ManifestSegmentWrites, st.ManifestBytesWritten,
 			float64(st.CandidateNs)/1e6, float64(st.PublishPrepareNs)/1e6, float64(st.UploadNs)/1e6,
 			float64(st.CASNs)/1e6, float64(st.CASWriteNs)/1e6,
 			float64(st.HeadReadbackNs+st.CommitStateNs+st.MapPersistNs)/1e6, float64(st.TotalNs)/1e6, errorText)
@@ -1224,7 +1228,13 @@ func (l *chunkLayerImpl) captureLocked(ctx context.Context, detach bool) (res ch
 	expected := chunkHeadVersion{Gen: baseHead.Gen, Epoch: baseHead.Epoch}
 	// A lookup failure writes nothing and leaves the session open; the dirty
 	// set returns for the next cut.
-	if err := l.checkCommitFirst(ctx, expected, next); err != nil {
+	// ManifestNs is the manifest work of the commit check only: the check
+	// runs outside every other measured part, while a HEAD re-read (a
+	// settlement) reads the manifest inside HeadReadbackNs.
+	manifestBefore := work.spans[CutManifestRead].Load() + work.spans[CutSegmentWrites].Load()
+	checkErr := l.checkCommitFirst(ctx, expected, next)
+	st.ManifestNs += work.spans[CutManifestRead].Load() + work.spans[CutSegmentWrites].Load() - manifestBefore
+	if err := checkErr; err != nil {
 		l.requeueCut(all)
 		return chunkCutResult{}, fmt.Errorf("storage: commit check: %w: %w", errChunkRemoteUnavailable, err)
 	}

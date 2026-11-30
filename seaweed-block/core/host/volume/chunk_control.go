@@ -97,6 +97,16 @@ type ChunkCutStatsBody struct {
 	StagedChunksUsed   int    `json:"stagedChunksUsed"`
 	BarrierCopyChunks  int    `json:"barrierCopyChunks"`
 	BarrierOverBound   bool   `json:"barrierOverBound"` // always false in production: its bound is set only by legacy test fixtures
+
+	// The attempt's manifest work, counted as each piece completes: HEAD's
+	// roots and segments read (the commit check's and any HEAD re-read's), and
+	// the roots and segments sent (an object already present sends nothing)
+	// with their bytes. ManifestNs is the commit check's share of that time.
+	ManifestRootReads     int64 `json:"manifestRootReads"`
+	ManifestSegmentReads  int64 `json:"manifestSegmentReads"`
+	ManifestRootWrites    int64 `json:"manifestRootWrites"`
+	ManifestSegmentWrites int64 `json:"manifestSegmentWrites"`
+	ManifestBytesWritten  int64 `json:"manifestBytesWritten"`
 }
 
 func cutStatsBody(s storage.ChunkCutStats) ChunkCutStatsBody {
@@ -109,34 +119,39 @@ func cutStatsBody(s storage.ChunkCutStats) ChunkCutStatsBody {
 		CommitStateNs:    s.CommitStateNs,
 		NonPayloadCopyNs: s.NonPayloadCopyNs,
 
-		PayloadNs:          s.PayloadNs,
-		COWWALReadAttempts: s.COWWALReadAttempts,
-		COWLocalReadNs:     s.COWLocalReadNs,
-		BarrierPauseNs:     s.BarrierPauseNs,
-		LockWaitNs:         s.LockWaitNs,
-		DrainNs:            s.DrainNs,
-		CASWriteNs:         s.CASWriteNs,
-		MapPersistNs:       s.MapPersistNs,
-		HeadReadbackNs:     s.HeadReadbackNs,
-		SyncNs:             s.SyncNs,
-		CopyNs:             s.CopyNs,
-		COWSavedChunks:     s.COWSavedChunks,
-		COWSaveNs:          s.COWSaveNs,
-		COWWaitNs:          s.COWWaitNs,
-		CandidateChunks:    s.CandidateChunks,
-		UploadedChunks:     s.UploadedChunks,
-		UploadedBytes:      s.UploadedBytes,
-		ZeroedChunks:       s.ZeroedChunks,
-		UnchangedChunks:    s.UnchangedChunks,
-		UploadNs:           s.UploadNs,
-		CASNs:              s.CASNs,
-		CASResult:          s.CASResult,
-		TotalNs:            s.TotalNs,
-		StageRounds:        s.StageRounds,
-		StagedChunks:       s.StagedChunks,
-		StagedChunksUsed:   s.StagedChunksUsed,
-		BarrierCopyChunks:  s.BarrierCopyChunks,
-		BarrierOverBound:   s.BarrierOverBound,
+		PayloadNs:             s.PayloadNs,
+		COWWALReadAttempts:    s.COWWALReadAttempts,
+		COWLocalReadNs:        s.COWLocalReadNs,
+		BarrierPauseNs:        s.BarrierPauseNs,
+		LockWaitNs:            s.LockWaitNs,
+		DrainNs:               s.DrainNs,
+		CASWriteNs:            s.CASWriteNs,
+		MapPersistNs:          s.MapPersistNs,
+		HeadReadbackNs:        s.HeadReadbackNs,
+		SyncNs:                s.SyncNs,
+		CopyNs:                s.CopyNs,
+		COWSavedChunks:        s.COWSavedChunks,
+		COWSaveNs:             s.COWSaveNs,
+		COWWaitNs:             s.COWWaitNs,
+		CandidateChunks:       s.CandidateChunks,
+		UploadedChunks:        s.UploadedChunks,
+		UploadedBytes:         s.UploadedBytes,
+		ZeroedChunks:          s.ZeroedChunks,
+		ManifestRootReads:     s.ManifestRootReads,
+		ManifestSegmentReads:  s.ManifestSegmentReads,
+		ManifestRootWrites:    s.ManifestRootWrites,
+		ManifestSegmentWrites: s.ManifestSegmentWrites,
+		ManifestBytesWritten:  s.ManifestBytesWritten,
+		UnchangedChunks:       s.UnchangedChunks,
+		UploadNs:              s.UploadNs,
+		CASNs:                 s.CASNs,
+		CASResult:             s.CASResult,
+		TotalNs:               s.TotalNs,
+		StageRounds:           s.StageRounds,
+		StagedChunks:          s.StagedChunks,
+		StagedChunksUsed:      s.StagedChunksUsed,
+		BarrierCopyChunks:     s.BarrierCopyChunks,
+		BarrierOverBound:      s.BarrierOverBound,
 	}
 }
 

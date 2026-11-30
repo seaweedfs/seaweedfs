@@ -20,6 +20,7 @@ const (
 type cutAttemptObservation struct {
 	compared, staged, uploaded atomic.Int64
 	spans                      [cutWorkSpanCount]atomic.Int64
+	counts                     [cutWorkCountCount]atomic.Int64
 }
 type cutObservationKey struct{}
 
@@ -37,4 +38,41 @@ func MeasureCutWork(ctx context.Context, span CutWorkSpan) func() {
 	}
 	start := time.Now()
 	return func() { w.spans[span].Add(time.Since(start).Nanoseconds()) }
+}
+
+// CutWorkCount identifies a counted unit of a cut attempt's manifest work:
+// HEAD's roots and segments read (by the commit check and by any HEAD
+// re-read), and the roots and segments actually sent (an acknowledged
+// create; an object already present sends nothing) with their bytes. Each is
+// counted when it completes, so an attempt that fails keeps what it did.
+type CutWorkCount uint8
+
+const (
+	CountRootReads CutWorkCount = iota
+	CountSegmentReads
+	CountRootWrites
+	CountSegmentWrites
+	CountManifestBytesWritten
+	cutWorkCountCount
+)
+
+// CountCutWork adds n to a count of this cut attempt. Outside a cut attempt
+// it is a no-op.
+func CountCutWork(ctx context.Context, c CutWorkCount, n int64) {
+	if w := cutObservation(ctx); w != nil && c < cutWorkCountCount {
+		w.counts[c].Add(n)
+	}
+}
+
+// ObserveCutWork returns ctx carrying a fresh cut-attempt observation and a
+// reader of its counts, for a caller that drives a remote outside a cut (a
+// test of the remote's counting).
+func ObserveCutWork(ctx context.Context) (context.Context, func(CutWorkCount) int64) {
+	w := &cutAttemptObservation{}
+	return context.WithValue(ctx, cutObservationKey{}, w), func(c CutWorkCount) int64 {
+		if c >= cutWorkCountCount {
+			return 0
+		}
+		return w.counts[c].Load()
+	}
 }
