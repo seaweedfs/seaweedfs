@@ -323,8 +323,11 @@ func (wfs *WFS) Unlink(cancel <-chan struct{}, header *fuse.InHeader, name strin
 	}
 	resp, err := wfs.streamDeleteEntry(context.Background(), deleteReq)
 	if err != nil {
+		// The entry may still be stored: lift the mark so an open handle
+		// keeps publishing its writes, and report the failure.
 		glog.V(0).Infof("remove %s: %v", entryFullPath, err)
-		return fuse.OK
+		wfs.clearHandleDeleted(markedInode, deleteEpoch)
+		return fuse.EIO
 	}
 
 	var event *filer_pb.SubscribeMetadataResponse

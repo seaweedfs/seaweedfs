@@ -30,6 +30,8 @@ type hardLinkFiler struct {
 	failName    string
 	failLookups int
 	deleted     bool
+	// failDeletes refuses every delete, as a store that cannot write does.
+	failDeletes bool
 }
 
 func (s *hardLinkFiler) resolve(name string) *filer_pb.Entry {
@@ -133,6 +135,9 @@ func (s *hardLinkFiler) UpdateEntry(ctx context.Context, r *filer_pb.UpdateEntry
 func (s *hardLinkFiler) DeleteEntry(ctx context.Context, r *filer_pb.DeleteEntryRequest) (*filer_pb.DeleteEntryResponse, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.failDeletes {
+		return &filer_pb.DeleteEntryResponse{Error: "store write failed"}, nil
+	}
 	record := s.records[r.Name]
 	if record == nil {
 		return &filer_pb.DeleteEntryResponse{}, nil
@@ -492,6 +497,27 @@ func TestUnlinkLastLinkKeepsOpenHandleDeleted(t *testing.T) {
 			t.Fatalf("the flush recreated %s", name)
 		}
 	}
+}
+
+// An unlink the filer refuses must fail and leave the open handle publishing:
+// reporting success would drop the handle's later writes although the file
+// is still stored.
+func TestFailedUnlinkKeepsOpenHandlePublishing(t *testing.T) {
+	wfs, fake, fh, _ := openLinkTestFile(t)
+	fake.mu.Lock()
+	fake.failDeletes = true
+	fake.mu.Unlock()
+	header := &fuse.InHeader{NodeId: 1, Caller: fuse.Caller{Owner: fuse.Owner{Uid: 1000, Gid: 20}}}
+	if code := wfs.Unlink(make(chan struct{}), header, "tmp"); code == fuse.OK {
+		t.Fatal("an unlink the filer refused returned OK")
+	}
+	if fh.isDeleted {
+		t.Fatal("the handle of a file still stored is marked deleted")
+	}
+	if code := appendAndFlush(t, wfs, fh, 2); code != fuse.OK {
+		t.Fatalf("flush after the failed unlink: %v", code)
+	}
+	wantStored(t, fake, "tmp", 2, 0)
 }
 
 // adoptLinkChange must not paper over a peer's write: a stored entry that
