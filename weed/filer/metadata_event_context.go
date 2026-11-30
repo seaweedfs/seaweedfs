@@ -37,3 +37,20 @@ func recordCreatedParent(ctx context.Context, dirEntry *Entry) bool {
 	*created = append(*created, dirEntry)
 	return true
 }
+
+type peerLogFilesKey struct{}
+
+// WithPeerLogFiles makes persisted-log reads under ctx also list the log
+// files of followed peers that keep their own store. The aggregated stream
+// needs them: those files never reach this filer's store.
+func WithPeerLogFiles(ctx context.Context) context.Context {
+	return context.WithValue(ctx, peerLogFilesKey{}, true)
+}
+
+func readsPeerLogFiles(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	peers, _ := ctx.Value(peerLogFilesKey{}).(bool)
+	return peers
+}

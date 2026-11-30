@@ -473,7 +473,7 @@ func (f *Filer) ReadPersistedLogBuffer(ctx context.Context, startPosition log_bu
 		return 0, false, ctx.Err()
 	}
 
-	visitor, visitErr := f.collectPersistedLogBuffer(startPosition, stopTsNs)
+	visitor, visitErr := f.collectPersistedLogBuffer(ctx, startPosition, stopTsNs)
 	if visitErr != nil {
 		if visitErr == io.EOF {
 			return

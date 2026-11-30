@@ -84,6 +84,9 @@ type MetaAggregator struct {
 	// peerSubscribeLoop is replaceable so a test can observe the subscribe
 	// start without a live peer.
 	peerSubscribeLoop func(f *Filer, self, peer pb.ServerAddress, startFrom time.Time, stopChan chan struct{})
+	// peerLogDirLister is replaceable so a test can serve a peer's log files
+	// without a live peer.
+	peerLogDirLister func(ctx context.Context, peer pb.ServerAddress, dir util.FullPath, startFileName string, inclusive bool) ([]*Entry, error)
 	// stopped is set under peerChansLock by Shutdown; OnPeerUpdate then
 	// rejects adds so no subscription can outlive the shutdown wait and run
 	// against a store Filer.Shutdown has already closed.
@@ -107,6 +110,7 @@ func NewMetaAggregator(filer *Filer, self pb.ServerAddress, grpcDialOption grpc.
 		peerSharesStore:        make(map[pb.ServerAddress]bool),
 	}
 	t.peerSubscribeLoop = t.loopSubscribeToOneFiler
+	t.peerLogDirLister = t.readPeerLogDir
 	// nil notifyFn: aggregated subscribers wake through the buffer's
 	// subscriber channels, not a cond.
 	t.MetaLogBuffer = log_buffer.NewLogBuffer("aggr", LogFlushInterval, nil, nil, nil)
@@ -225,6 +229,52 @@ func (ma *MetaAggregator) SharesStore(peer pb.ServerAddress) bool {
 	ma.peerChansLock.Lock()
 	defer ma.peerChansLock.Unlock()
 	return ma.peerSharesStore[peer]
+}
+
+// peerLogListTimeout bounds one peer's log directory listing.
+const peerLogListTimeout = 30 * time.Second
+
+// listPeerLogDir lists a metadata log directory on every followed peer not
+// known to share this filer's store, from the bound the caller chose for its
+// own store. A failed listing fails the read: the files it hides would be
+// skipped for good. Peers marked removed, or refusing connections for
+// peerUnreachableRemovalAfter even after their mark expired, are left out, as
+// their unflushed events are once the settled horizon passes.
+func (ma *MetaAggregator) listPeerLogDir(ctx context.Context, dir util.FullPath, startFileName string, inclusive bool) (entries []*Entry, err error) {
+	nowNs := time.Now().UnixNano()
+	ma.peerChansLock.Lock()
+	ma.peerWatermarksLock.Lock()
+	var peers []pb.ServerAddress
+	for peer := range ma.peerChans {
+		_, removed := ma.peerRemovedAtNs[peer]
+		since, failing := ma.peerUnreachableSinceNs[peer]
+		retired := removed || failing && nowNs-since >= int64(peerUnreachableRemovalAfter)
+		if peer != ma.self && !ma.peerSharesStore[peer] && !retired {
+			peers = append(peers, peer)
+		}
+	}
+	ma.peerWatermarksLock.Unlock()
+	ma.peerChansLock.Unlock()
+	for _, peer := range peers {
+		listCtx, cancel := context.WithTimeout(ctx, peerLogListTimeout)
+		peerEntries, listErr := ma.peerLogDirLister(listCtx, peer, dir, startFileName, inclusive)
+		cancel()
+		if listErr != nil {
+			return nil, fmt.Errorf("list %s on peer %s: %w", dir, peer, listErr)
+		}
+		entries = append(entries, peerEntries...)
+	}
+	return entries, nil
+}
+
+func (ma *MetaAggregator) readPeerLogDir(ctx context.Context, peer pb.ServerAddress, dir util.FullPath, startFileName string, inclusive bool) (entries []*Entry, err error) {
+	err = pb.WithFilerClient(false, 0, peer, ma.grpcDialOption, func(client filer_pb.SeaweedFilerClient) error {
+		return filer_pb.SeaweedList(ma.filer.peerCallContext(ctx), client, string(dir), "", func(entry *filer_pb.Entry, isLast bool) error {
+			entries = append(entries, FromPbEntry(string(dir), entry))
+			return nil
+		}, startFileName, inclusive, math.MaxInt32)
+	})
+	return entries, err
 }
 
 // initPeerWatermark adds the peer with a zero (unknown) watermark; a re-added

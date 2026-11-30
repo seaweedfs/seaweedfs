@@ -33,3 +33,11 @@ func (ma *MetaAggregator) ReportPeerWatermarksForTesting(peer pb.ServerAddress, 
 	ma.advancePeerWatermark(peer, deliveredTsNs)
 	ma.advancePeerFlushWatermark(peer, flushedTsNs)
 }
+
+// NotePeerStoreForTesting records whether a tracked peer runs on this filer's
+// store, as its stream does once connected. Test support only.
+func (ma *MetaAggregator) NotePeerStoreForTesting(peer pb.ServerAddress, sharesStore bool) {
+	ma.peerChansLock.Lock()
+	defer ma.peerChansLock.Unlock()
+	ma.peerSharesStore[peer] = sharesStore
+}
