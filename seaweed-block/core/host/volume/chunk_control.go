@@ -334,11 +334,6 @@ func chunkErrorCode(err error) (int, string, bool) {
 		return http.StatusConflict, codeReconciling, true
 	case errors.Is(err, storage.ErrChunkHeadPrecondition):
 		return http.StatusConflict, codeHeadConflict, true
-	case errors.Is(err, layout.ErrPrecondition):
-		// A catalog transition (a snapshot delete) lost its conditional HEAD
-		// write to another writer (a cleaning's begin): nothing of it
-		// applied, and a retry reads HEAD again.
-		return http.StatusConflict, codeHeadConflict, true
 	case errors.Is(err, storage.ErrChunkLayerDetached):
 		return http.StatusConflict, codeClosing, false // stays closed until a new attach
 	case errors.Is(err, storage.ErrChunkLayerClosed):
@@ -366,6 +361,13 @@ func chunkErrorCode(err error) (int, string, bool) {
 		return http.StatusServiceUnavailable, codeHostSlotBusy, true
 	case errors.Is(err, storage.ErrChunkCaptureRefused):
 		return http.StatusServiceUnavailable, "capture_refused", true
+	case errors.Is(err, layout.ErrPrecondition):
+		// Last before default: a catalog transition (a snapshot delete) lost
+		// its conditional HEAD write to another writer (a cleaning's begin);
+		// nothing of it applied, and a retry reads HEAD again. Every other
+		// cause an error also carries (terminal, uncertain or retryable)
+		// decides first.
+		return http.StatusConflict, codeHeadConflict, true
 	default:
 		return http.StatusInternalServerError, codeInternal, false
 	}
