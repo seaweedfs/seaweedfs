@@ -43,6 +43,12 @@ func halfFence(t *testing.T, s *WALStore, epoch uint64) {
 	}
 }
 
+// syncedPos is the store's synced position, the one the loader compares.
+func syncedPos(s *WALStore) uint64 {
+	r, _, _ := s.Boundaries()
+	return r
+}
+
 func crashStore(t *testing.T, s *WALStore) {
 	t.Helper()
 	crashRecoveryHardeningStore(t, s)
@@ -86,7 +92,7 @@ func TestUnfinishedRecordPagesBehindTheStoreAreNotTrusted(t *testing.T) {
 	if !marked || epoch != 7 {
 		t.Fatalf("store marker %v/%d; the control needs the half-fenced marked slot", marked, epoch)
 	}
-	got, err := loadChunkRecord(dir, chunks, marked, epoch, next.NextLSN()-1)
+	got, err := loadChunkRecord(dir, chunks, marked, epoch, syncedPos(next))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -132,7 +138,7 @@ func TestUnfinishedRecordAfterAnOldCheckpointIsDiscarded(t *testing.T) {
 
 	next := reopenRecovered(t, path)
 	marked, epoch := next.ChunkStateMarker()
-	got, err := loadChunkRecord(dir, chunks, marked, epoch, next.NextLSN()-1)
+	got, err := loadChunkRecord(dir, chunks, marked, epoch, syncedPos(next))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -153,7 +159,7 @@ func TestCurrentPagesCompleteAfterTheFence(t *testing.T) {
 		t.Fatal(err)
 	}
 	marked, epoch := s.ChunkStateMarker()
-	got, err := loadChunkRecord(dir, chunks, marked, epoch, s.NextLSN()-1)
+	got, err := loadChunkRecord(dir, chunks, marked, epoch, syncedPos(s))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -306,7 +312,7 @@ func TestCompleteRecordPagePositions(t *testing.T) {
 		t.Fatal(err)
 	}
 	writeSynced(t, s, 3, 3)
-	got, err = loadChunkRecord(dir, chunks, true, 7, s.NextLSN()-1)
+	got, err = loadChunkRecord(dir, chunks, true, 7, syncedPos(s))
 	if err != nil || !got.Complete || len(got.Damaged) != 0 {
 		t.Fatalf("cold page behind G not taken: %+v %v", got, err)
 	}

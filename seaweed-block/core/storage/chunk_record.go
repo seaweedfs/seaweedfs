@@ -206,19 +206,25 @@ func readChunkRecordPages(dir string, chunks uint64) (map[uint64]*chunkRecordPag
 //
 //  1. the store's fence: both descriptor slots carry the chunk-state marker at
 //     epoch, synced and read back; from here no old version opens the store;
-//  2. the store's durable position P, read after the fence;
+//  2. the store's durable position P (its synced position), read after the
+//     fence; a write assigned but not yet synced refuses the completion, which
+//     therefore runs at open, after recovery and before guest I/O;
 //  3. every page present, passing its check, and valid through exactly P: a
 //     page behind P misses writes made before the fence (an old version's
 //     among them), a page ahead of P claims writes that are not durable;
 //  4. the header, with G = P.
 //
-// Writes after step 2 are this version's: a restart takes each chunk whose
-// store position is above its page's as changed.
+// Writes after step 2 are this version's (the fence keeps an old version
+// out): a restart takes each chunk whose store position is above its page's
+// as changed.
 func completeChunkRecord(s *WALStore, dir string, epoch, chunks uint64) error {
 	if err := s.FenceChunkStateUpgrade(epoch); err != nil {
 		return err
 	}
-	pos := s.NextLSN() - 1
+	pos, _, _ := s.Boundaries()
+	if assigned := s.NextLSN() - 1; assigned != pos {
+		return fmt.Errorf("%w: writes through %d assigned, synced through %d; complete the record at open, before guest I/O", errChunkRecordNotCurrent, assigned, pos)
+	}
 	pages, bad, err := readChunkRecordPages(dir, chunks)
 	if err != nil {
 		return err
@@ -250,8 +256,8 @@ type chunkRecordLoad struct {
 }
 
 // loadChunkRecord reads the record of a store. marked and epoch are the
-// store's descriptor marker; storePos is the store's last durable position
-// after recovery (its replayed log included).
+// store's descriptor marker; storePos is the store's synced position after
+// recovery (its replayed log included).
 //
 //   - A store without the marker discards any record: an old version
 //     published after the pages, and the upgrade starts again from the legacy
