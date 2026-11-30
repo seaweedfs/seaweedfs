@@ -9,12 +9,17 @@ import (
 )
 
 func TestCopyErrorKeepsCapturedEqualMarks(t *testing.T) {
-	for _, mode := range []string{"spill_cap", "context_end", "write_after_capture"} {
+	for _, mode := range []string{"spill_cap", "context_end", "write_after_capture", "different_staged"} {
 		t.Run(mode, func(t *testing.T) {
 			s, l, f := unknownFilledVolume(t)
 			l.cfg.UploadConcurrency = 1
 			l.cfg.COWSpillFree = func() (int64, error) { return 2 * (cowSpillFreeReserve + 2*ctChunkBytes), nil }
 			image := f.imageOf(t, f.stats().head)
+			if mode == "different_staged" {
+				if _, err := s.Write(2*ctChunkBlocks, makeBlock(ctBlockSize, 0xE9)); err != nil {
+					t.Fatal(err)
+				}
+			}
 			// Stage the image, then invalidate two staged copies before the barrier.
 			// The other six equal results are captured without another COW read.
 			l.testBeforeBarrierLockHook = func() {
@@ -66,10 +71,10 @@ func TestCopyErrorKeepsCapturedEqualMarks(t *testing.T) {
 			}
 			l.stMu.Unlock()
 			want := 6
-			if mode == "write_after_capture" {
+			if mode == "write_after_capture" || mode == "different_staged" {
 				want--
 			}
-			if len(marked) != want || (mode == "write_after_capture" && marked[2]) {
+			if len(marked) != want || ((mode == "write_after_capture" || mode == "different_staged") && marked[2]) {
 				t.Fatalf("kept equal marks %v, want %d captured versions (no later write)", marked, want)
 			}
 			l.testBeforeBarrierLockHook, l.testCOWRead = nil, nil
@@ -86,7 +91,7 @@ func TestCopyErrorKeepsCapturedEqualMarks(t *testing.T) {
 			if result.Stats.CandidateChunks != 8-want || repeated.Load() != 0 {
 				t.Fatalf("retry candidates=%d repeated=%d; want %d and 0", result.Stats.CandidateChunks, repeated.Load(), 8-want)
 			}
-			if mode == "write_after_capture" && !bytes.Equal(blockOf(f.imageOf(t, result.Head), 2*ctChunkBlocks), makeBlock(ctBlockSize, 0xE9)) {
+			if (mode == "write_after_capture" || mode == "different_staged") && !bytes.Equal(blockOf(f.imageOf(t, result.Head), 2*ctChunkBlocks), makeBlock(ctBlockSize, 0xE9)) {
 				t.Fatal("retry lost the write made after capture")
 			}
 		})

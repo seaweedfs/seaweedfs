@@ -784,6 +784,22 @@ func (l *chunkLayerImpl) latchIdentityMoved(err error) error {
 // an identity-moved signal; it returns err unchanged.
 func (l *chunkLayerImpl) ObserveRemoteError(err error) error { return l.latchIdentityMoved(err) }
 
+// recordCapturedEqualMarks shares the success and copy-abort proof rule.
+// A mark names the barrier-captured version and base HEAD ref, never bytes
+// uploaded but not committed or a version written after that barrier.
+func (l *chunkLayerImpl) recordCapturedEqualMarks(captured []capturedChunk, versions map[uint64]uint64, head chunkHead) {
+	l.stMu.Lock()
+	defer l.stMu.Unlock()
+	for _, c := range captured {
+		ref, had := head.Chunks[c.idx]
+		if c.zero && !had || unchangedFromHead(c, ref, had) {
+			if v, ok := versions[c.idx]; ok && l.chunkVersion(c.idx) == v {
+				l.filledClean[c.idx] = filledMark{version: v, ref: ref}
+			}
+		}
+	}
+}
+
 func (l *chunkLayerImpl) captureLocked(ctx context.Context, detach bool) (res chunkCutResult, err error) {
 	defer func() { err = l.latchIdentityMoved(err) }()
 	done, err := l.register()
@@ -1097,19 +1113,7 @@ func (l *chunkLayerImpl) captureLocked(ctx context.Context, detach bool) (res ch
 	}
 	st.UploadNs = st.CopyNs
 	if copyErr != nil {
-		// Staged captures already compared equal before the window failed.
-		// Keep that work only at the version captured by this barrier:
-		// a guest write after capture must remain a retry candidate.
-		l.stMu.Lock()
-		for _, c := range captured {
-			ref, had := baseHead.Chunks[c.idx]
-			if c.zero && !had || unchangedFromHead(c, ref, had) {
-				if v, ok := capturedVersions[c.idx]; ok && l.chunkVersion(c.idx) == v {
-					l.filledClean[c.idx] = filledMark{version: v, ref: ref}
-				}
-			}
-		}
-		l.stMu.Unlock()
+		l.recordCapturedEqualMarks(captured, capturedVersions, baseHead)
 		l.requeueCut(all)
 		return chunkCutResult{}, fmt.Errorf("storage: capture copy: %w", copyErr)
 	}
@@ -1133,16 +1137,11 @@ func (l *chunkLayerImpl) captureLocked(ctx context.Context, detach bool) (res ch
 		key string
 	}
 	var uploads []upload
-	// equal: the chunks this cut compared equal to HEAD, at the version it
-	// captured; recorded as clean marks below, so a rerun after this cut
-	// fails does not compare them again.
-	var equal []uint64
 	for _, c := range captured {
 		ref, had := baseHead.Chunks[c.idx]
 		switch {
 		case c.zero && !had, unchangedFromHead(c, ref, had):
 			st.UnchangedChunks++
-			equal = append(equal, c.idx)
 			continue
 		case c.zero:
 			delete(next.Chunks, c.idx)
@@ -1164,15 +1163,7 @@ func (l *chunkLayerImpl) captureLocked(ctx context.Context, detach bool) (res ch
 	if hook := l.testBeforeRecordMarksHook; hook != nil {
 		hook()
 	}
-	if len(equal) > 0 {
-		l.stMu.Lock()
-		for _, idx := range equal {
-			if v, ok := capturedVersions[idx]; ok && l.chunkVersion(idx) == v {
-				l.filledClean[idx] = filledMark{version: v, ref: baseHead.Chunks[idx]}
-			}
-		}
-		l.stMu.Unlock()
-	}
+	l.recordCapturedEqualMarks(captured, capturedVersions, baseHead)
 	// The holder's session is begun before the first upload: every object
 	// the cut writes belongs to it until the commit (CASHead) or Abort.
 	l.cutPhase("upload")
