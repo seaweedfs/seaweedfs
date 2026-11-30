@@ -182,8 +182,8 @@ func compactionPlanningConfigHash(config Config) string {
 	// file order), so a cached answer must not survive a change of any of them. A change of the table property
 	// seaweedfs.compaction.spatial-column is not seen here: the index is keyed on the snapshot, so that waits for the
 	// next write.
-	return fmt.Sprintf("target=%d|min=%d|strategy=%s|sortcap=%d|hold=%t|grace=%d|spatial=%t",
-		config.TargetFileSizeBytes, config.MinInputFiles,
+	return fmt.Sprintf("target=%d|min=%d|delratio=%d|applydeletes=%t|strategy=%s|sortcap=%d|hold=%t|grace=%d|spatial=%t",
+		config.TargetFileSizeBytes, config.MinInputFiles, config.DeleteRatioThresholdPercent, config.ApplyDeletes,
 		config.RewriteStrategy, config.SortMaxInputBytes,
 		config.SpatialHoldOpenPartitions, int64(config.SpatialOpenPartitionGrace/time.Second), config.SpatialClustering)
 }

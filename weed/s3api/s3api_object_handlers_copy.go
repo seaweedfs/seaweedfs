@@ -147,7 +147,7 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 		return
 	}
 	if err := s3a.validateTableBucketObjectPath(dstBucket, dstObject); err != nil {
-		s3err.WriteErrorResponse(w, r, s3err.ErrAccessDenied)
+		s3a.writeTableLayoutDenied(w, r, dstBucket, dstObject)
 		return
 	}
 	if srcBucket != "" && srcBucket != dstBucket {

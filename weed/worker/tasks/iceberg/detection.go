@@ -481,6 +481,10 @@ func compactionEligibility(
 	specIDs := make(map[int32]struct{})
 	for _, mf := range manifests {
 		if mf.ManifestContent() != iceberg.ManifestContentData {
+			if !config.ApplyDeletes {
+				// execution skips a table with deletes while apply_deletes is off
+				return false, time.Time{}, nil
+			}
 			continue
 		}
 		dataManifests = append(dataManifests, mf)
@@ -497,7 +501,7 @@ func compactionEligibility(
 	schema := meta.CurrentSchema()
 
 	var allEntries []iceberg.ManifestEntry
-	var dvPaths map[string]bool
+	var dvs *deletionVectorSet
 	for _, mf := range dataManifests {
 		manifestData, err := loadFileByIcebergPath(ctx, filerClient, bucketName, dataPath, mf.FilePath())
 		if err != nil {
@@ -527,15 +531,14 @@ func compactionEligibility(
 			}
 			deleteEntries = append(deleteEntries, entries...)
 		}
-		if dvPaths, err = deletionVectorPaths(deleteEntries, bucketName, dataPath); err != nil {
+		if dvs, err = indexDeletionVectors(deleteEntries, bucketName, dataPath); err != nil {
 			return false, time.Time{}, err
 		}
 	}
 
-	candidateEntries, err := excludeDeletionVectorFiles(allEntries, dvPaths, bucketName, dataPath)
-	if err != nil {
-		return false, time.Time{}, err
-	}
+	// Planning reads no vector: a vector's manifest record_count is its
+	// cardinality, which is all the delete ratio needs.
+	candidateEntries := allEntries
 	if predicate != nil {
 		filtered := make([]iceberg.ManifestEntry, 0, len(candidateEntries))
 		for _, entry := range candidateEntries {
@@ -559,8 +562,17 @@ func compactionEligibility(
 		return false, time.Time{}, fmt.Errorf("resolve rewrite strategy: %w", err)
 	}
 
+	heavyEntries, candidateEntries, err := splitDeleteHeavy(candidateEntries, dvs, config.DeleteRatioThresholdPercent, compactionTargetSizeForPlan(config, rewritePlan), bucketName, dataPath)
+	if err != nil {
+		return false, time.Time{}, err
+	}
 	targetSize := compactionTargetSizeForPlan(config, rewritePlan)
 	bins := buildPlannedCompactionBins(candidateEntries, targetSize, minInputFiles, meta, rewritePlan)
+	heavyBins, err := buildDeleteHeavyBins(heavyEntries, dvs, targetSize, compactionInputCapForPlan(config, rewritePlan), meta, bucketName, dataPath)
+	if err != nil {
+		return false, time.Time{}, err
+	}
+	bins = append(bins, heavyBins...)
 	bins = filterCompactionBinsByPlan(bins, config, rewritePlan)
 	bins, release := holdOpenTimePartitions(bins, specsByID, rewritePlan, config, time.Now())
 	return len(bins) > 0, release, nil

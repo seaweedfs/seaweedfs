@@ -187,6 +187,15 @@ func (h *Handler) Descriptor() *plugin_pb.JobTypeDescriptor {
 							Widget:      plugin_pb.ConfigWidget_CONFIG_WIDGET_TOGGLE,
 						},
 						{
+							Name:        "delete_ratio_threshold_percent",
+							Label:       "Delete Ratio Threshold (%)",
+							Description: "A data file whose deletion vector deletes at least this share of its rows is rewritten with its deletes applied, alone if need be, whatever Min Input Files says; a file with every row deleted is dropped without being read. 0 turns this off.",
+							FieldType:   plugin_pb.ConfigFieldType_CONFIG_FIELD_TYPE_INT64,
+							Widget:      plugin_pb.ConfigWidget_CONFIG_WIDGET_NUMBER,
+							MinValue:    &plugin_pb.ConfigValue{Kind: &plugin_pb.ConfigValue_Int64Value{Int64Value: 0}},
+							MaxValue:    &plugin_pb.ConfigValue{Kind: &plugin_pb.ConfigValue_Int64Value{Int64Value: 100}},
+						},
+						{
 							Name:        "rewrite_strategy",
 							Label:       "Rewrite Strategy",
 							Description: "binpack keeps the existing row order; sort rewrites each compaction bin using the Iceberg table sort order; auto sorts tables that declare one and bin-packs the rest.",
@@ -360,6 +369,7 @@ func (h *Handler) Descriptor() *plugin_pb.JobTypeDescriptor {
 			DefaultValues: map[string]*plugin_pb.ConfigValue{
 				"target_file_size_mb":                  {Kind: &plugin_pb.ConfigValue_Int64Value{Int64Value: defaultTargetFileSizeMB}},
 				"min_input_files":                      {Kind: &plugin_pb.ConfigValue_Int64Value{Int64Value: defaultMinInputFiles}},
+				"delete_ratio_threshold_percent":       {Kind: &plugin_pb.ConfigValue_Int64Value{Int64Value: defaultDeleteRatioThresholdPercent}},
 				"delete_target_file_size_mb":           {Kind: &plugin_pb.ConfigValue_Int64Value{Int64Value: defaultDeleteTargetFileSizeMB}},
 				"delete_min_input_files":               {Kind: &plugin_pb.ConfigValue_Int64Value{Int64Value: defaultDeleteMinInputFiles}},
 				"delete_max_file_group_size_mb":        {Kind: &plugin_pb.ConfigValue_Int64Value{Int64Value: defaultDeleteMaxGroupSizeMB}},
@@ -398,6 +408,7 @@ func (h *Handler) Descriptor() *plugin_pb.JobTypeDescriptor {
 		WorkerDefaultValues: map[string]*plugin_pb.ConfigValue{
 			"target_file_size_mb":                  {Kind: &plugin_pb.ConfigValue_Int64Value{Int64Value: defaultTargetFileSizeMB}},
 			"min_input_files":                      {Kind: &plugin_pb.ConfigValue_Int64Value{Int64Value: defaultMinInputFiles}},
+			"delete_ratio_threshold_percent":       {Kind: &plugin_pb.ConfigValue_Int64Value{Int64Value: defaultDeleteRatioThresholdPercent}},
 			"delete_target_file_size_mb":           {Kind: &plugin_pb.ConfigValue_Int64Value{Int64Value: defaultDeleteTargetFileSizeMB}},
 			"delete_min_input_files":               {Kind: &plugin_pb.ConfigValue_Int64Value{Int64Value: defaultDeleteMinInputFiles}},
 			"delete_max_file_group_size_mb":        {Kind: &plugin_pb.ConfigValue_Int64Value{Int64Value: defaultDeleteMaxGroupSizeMB}},
