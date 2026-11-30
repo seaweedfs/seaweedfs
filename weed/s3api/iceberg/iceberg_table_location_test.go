@@ -729,3 +729,36 @@ func TestAStageHoldsItsLocationWhileItsCredentialsLast(t *testing.T) {
 		t.Fatal("no stage marker")
 	}
 }
+
+func TestACreateDuringAStageLeavesItsClaim(t *testing.T) {
+	t.Setenv("ICEBERG_ENABLE_STAGE_CREATE", "true")
+	const bucket = "warehouse"
+	fc := &claimRaceFiler{memFiler: newMemFiler()}
+	seedNamespace(fc.memFiler, bucket, "finance", "alice")
+	s := NewServer(fc, nil)
+	create := func(body string) int {
+		w := httptest.NewRecorder()
+		s.handleCreateTable(w, newCreateTableRequest(t, bucket, "finance", body, "alice"))
+		return w.Code
+	}
+	raced := false
+	fc.onCreate = func(p string) bool {
+		if raced || path.Dir(p) != stageCreateMarkerDir(bucket, []string{"finance"}, "t") || !strings.HasSuffix(p, ".json") {
+			return false
+		}
+		raced = true
+		if code := create(`{"name":"t","location":"s3://warehouse/finance/y"}`); code != http.StatusOK {
+			t.Errorf("create of the staged name elsewhere: %d", code)
+		}
+		return true
+	}
+	if code := create(`{"name":"t","location":"s3://warehouse/finance/x","stage-create":true}`); code != http.StatusOK {
+		t.Fatalf("stage: %d", code)
+	}
+	if !raced {
+		t.Fatal("the race never ran")
+	}
+	if code := create(`{"name":"u","location":"s3://warehouse/finance/x","stage-create":true}`); code != http.StatusConflict {
+		t.Errorf("stage at the location of a live stage: %d, want 409", code)
+	}
+}
