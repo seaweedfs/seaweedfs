@@ -46,6 +46,10 @@ func RunMount(option *MountOptions, umask os.FileMode) bool {
 		fmt.Println(err)
 		return false
 	}
+	if err := checkFilerTokenFile(option); err != nil {
+		fmt.Println(err)
+		return false
+	}
 
 	filerAddresses, grpcDialOption, cipher, bucketRootPath, ok := connectToFiler(option)
 	if !ok {
@@ -74,7 +78,7 @@ func RunMount(option *MountOptions, umask os.FileMode) bool {
 			}
 		}
 		var err error
-		sseReader, err = mount.NewSSES3Reader(context.Background(), bucketPath, filerAddresses, grpcDialOption)
+		sseReader, err = mount.NewSSES3Reader(context.Background(), bucketPath, filerAddresses, grpcDialOption, mountFilerTokenSource(option))
 		if err != nil {
 			glog.Errorf("configure SSE-S3 reads: %v", err)
 			return false

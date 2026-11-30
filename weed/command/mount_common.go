@@ -149,7 +149,7 @@ func connectToFiler(option *MountOptions) (filerAddresses []pb.ServerAddress, gr
 	var err error
 	var digest string
 	for i := 0; i < 10; i++ {
-		err = pb.WithOneOfGrpcFilerClients(false, filerAddresses, grpcDialOption, nil, func(client filer_pb.SeaweedFilerClient) error {
+		err = pb.WithOneOfGrpcFilerClients(false, filerAddresses, grpcDialOption, mountFilerTokenSource(option), func(client filer_pb.SeaweedFilerClient) error {
 			resp, err := client.GetFilerConfiguration(context.Background(), &filer_pb.GetFilerConfigurationRequest{})
 			if err != nil {
 				return fmt.Errorf("get filer grpc address %v configuration: %w", filerAddresses, err)
@@ -178,6 +178,31 @@ func connectToFiler(option *MountOptions) (filerAddresses []pb.ServerAddress, gr
 		bucketRootPath = "/buckets"
 	}
 	return filerAddresses, grpcDialOption, cipher, bucketRootPath, true
+}
+
+// mountFilerTokenSource reads -filer.tokenFile for each filer call, or is nil
+// without it so the mount keeps its existing credentials.
+func mountFilerTokenSource(option *MountOptions) security.FilerTokenSource {
+	if option.filerTokenFile == nil || *option.filerTokenFile == "" {
+		return nil
+	}
+	return security.FilerTokenFile(util.ResolvePath(*option.filerTokenFile))
+}
+
+// checkFilerTokenFile refuses options a filer token cannot serve. A filer
+// refuses MountRegister, MountList and distributed locks to a scoped token,
+// so peer chunk sharing and -dlm would fail at run time instead of at start.
+func checkFilerTokenFile(option *MountOptions) error {
+	if option.filerTokenFile == nil || *option.filerTokenFile == "" {
+		return nil
+	}
+	if option.peerEnabled != nil && *option.peerEnabled {
+		return fmt.Errorf("-filer.tokenFile cannot be used with -peer.enable: the filer refuses MountRegister and MountList to scoped tokens")
+	}
+	if option.distributedLock != nil && *option.distributedLock {
+		return fmt.Errorf("-filer.tokenFile cannot be used with -dlm: the filer refuses distributed locks to scoped tokens")
+	}
+	return nil
 }
 
 // fileSystemParams are the pieces of a mount that each platform works out for
@@ -219,6 +244,7 @@ func buildSeaweedFileSystem(option *MountOptions, p fileSystemParams) *mount.WFS
 		GrpcDialOption:              p.grpcDialOption,
 		FilerSigningKey:             security.SigningKey(util.GetViper().GetString("jwt.filer_signing.key")),
 		FilerSigningExpiresAfterSec: util.GetViper().GetInt("jwt.filer_signing.expires_after_seconds"),
+		FilerTokenSource:            mountFilerTokenSource(option),
 		FilerMountRootPath:          p.mountRoot,
 		VolumeReadAuth:              option.volumeReadAuth != nil && *option.volumeReadAuth,
 		Collection:                  *option.collection,

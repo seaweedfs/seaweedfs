@@ -125,6 +125,8 @@ func runFuse(cmd *Command, args []string) bool {
 			mountOptions.filer = &parameter.value
 		case "filer.path":
 			mountOptions.filerMountRootPath = &parameter.value
+		case "filer.tokenFile":
+			mountOptions.filerTokenFile = &parameter.value
 		case "volumeName":
 			mountOptions.volumeName = &parameter.value
 		case "dirAutoCreate":

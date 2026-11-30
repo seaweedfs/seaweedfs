@@ -12,6 +12,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/mount/meta_cache"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/security"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
@@ -482,5 +483,59 @@ func TestServerSideCopySkipsFencedDestination(t *testing.T) {
 		Len:   8,
 	}, srcHandle, dstHandle); handled {
 		t.Fatal("fenced destination should fall back to the streaming copy")
+	}
+}
+
+func TestServerSideCopyNeedsASigningKeyWithAFilerTokenFile(t *testing.T) {
+	tokenSource := security.FilerTokenSource(func(context.Context) (security.EncodedJwt, error) { return "t", nil })
+	cases := []struct {
+		name        string
+		tokenSource security.FilerTokenSource
+		signingKey  security.SigningKey
+		wantTried   bool
+	}{
+		{name: "token file without signing key", tokenSource: tokenSource, wantTried: false},
+		{name: "token file with signing key", tokenSource: tokenSource, signingKey: security.SigningKey("k"), wantTried: true},
+		{name: "no token file, no signing key", wantTried: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			wfs := newCopyRangeTestWFS()
+			wfs.option.FilerTokenSource = tc.tokenSource
+			wfs.option.FilerSigningKey = tc.signingKey
+			srcInode := wfs.inodeToPath.Lookup(util.FullPath("/src.txt"), 1, false, false, 0, true)
+			dstInode := wfs.inodeToPath.Lookup(util.FullPath("/dst.txt"), 1, false, false, 0, true)
+			srcHandle, _, _, _ := wfs.fhMap.AcquireFileHandle(wfs, srcInode, &filer_pb.Entry{
+				Name:       "src.txt",
+				Attributes: &filer_pb.FuseAttributes{FileMode: 0100644, FileSize: 5, Inode: srcInode},
+				Content:    []byte("hello"),
+			}, 0, 0)
+			dstHandle, _, _, _ := wfs.fhMap.AcquireFileHandle(wfs, dstInode, &filer_pb.Entry{
+				Name:       "dst.txt",
+				Attributes: &filer_pb.FuseAttributes{FileMode: 0100644, Inode: dstInode},
+			}, 0, 0)
+			srcHandle.RememberPath("/src.txt")
+			dstHandle.RememberPath("/dst.txt")
+
+			tried := false
+			originalCopy := performServerSideWholeFileCopy
+			t.Cleanup(func() { performServerSideWholeFileCopy = originalCopy })
+			performServerSideWholeFileCopy = func(<-chan struct{}, *WFS, wholeFileServerCopyRequest) (*filer_pb.Entry, entryVersion, serverSideWholeFileCopyOutcome, error) {
+				tried = true
+				return nil, entryVersion{}, serverSideWholeFileCopyNotCommitted, errors.New("stub")
+			}
+
+			_, handled, status := wfs.tryServerSideWholeFileCopy(make(chan struct{}), &fuse.CopyFileRangeIn{
+				FhIn:  uint64(srcHandle.fh),
+				FhOut: uint64(dstHandle.fh),
+				Len:   8,
+			}, srcHandle, dstHandle)
+			if tried != tc.wantTried {
+				t.Fatalf("server-side copy tried=%v, want %v", tried, tc.wantTried)
+			}
+			if handled || status != fuse.OK {
+				t.Fatalf("handled=%v status=%v, want a fallback to the streaming copy", handled, status)
+			}
+		})
 	}
 }

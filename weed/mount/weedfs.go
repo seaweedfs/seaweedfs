@@ -44,7 +44,11 @@ type Option struct {
 	GrpcDialOption              grpc.DialOption
 	FilerSigningKey             security.SigningKey
 	FilerSigningExpiresAfterSec int
-	FilerMountRootPath          string
+	// FilerTokenSource, when set, authorizes every filer gRPC call, stream
+	// opening and subscription of this mount; nil keeps the connection's own
+	// credentials. It is never sent to master, volume or peer mount services.
+	FilerTokenSource   security.FilerTokenSource
+	FilerMountRootPath string
 	// VolumeReadAuth reads chunks with the exact-fid read tokens the filer
 	// returns from LookupDirectoryEntries instead of signing them locally.
 	VolumeReadAuth     bool
@@ -274,11 +278,9 @@ func NewSeaweedFileSystem(option *Option) *WFS {
 		// Create FilerClient for efficient volume location caching
 		// Pass all filer addresses for high availability with automatic failover
 		// Configure URL preference based on VolumeServerAccess option
-		var opts *wdclient.FilerClientOption
+		opts := &wdclient.FilerClientOption{FilerTokenSource: option.FilerTokenSource}
 		if option.VolumeServerAccess == "publicUrl" {
-			opts = &wdclient.FilerClientOption{
-				UrlPreference: wdclient.PreferPublicUrl,
-			}
+			opts.UrlPreference = wdclient.PreferPublicUrl
 		}
 
 		filerClient = wdclient.NewFilerClient(
@@ -336,6 +338,7 @@ func NewSeaweedFileSystem(option *Option) *WFS {
 
 	if option.EnableDistributedLock && !option.WritebackCache && len(option.FilerAddresses) > 0 {
 		wfs.lockClient = cluster.NewLockClient(option.GrpcDialOption, option.FilerAddresses[0])
+		wfs.lockClient.TokenSource = option.FilerTokenSource
 		glog.V(0).Infof("distributed lock manager enabled for mount")
 	} else if option.EnableDistributedLock && option.WritebackCache {
 		glog.V(0).Infof("distributed lock manager disabled: writeback cache implies single-writer mode")
@@ -442,7 +445,7 @@ func NewSeaweedFileSystem(option *Option) *WFS {
 			option.PeerEnabled = false
 		} else {
 			dial := func(ctx context.Context, addr pb.ServerAddress, fn func(client filer_pb.SeaweedFilerClient) error) error {
-				return pb.WithGrpcFilerClient(false, 0, addr, option.GrpcDialOption, nil, fn)
+				return pb.WithGrpcFilerClient(false, 0, addr, option.GrpcDialOption, option.FilerTokenSource, fn)
 			}
 			wfs.peerRegistrar = NewPeerRegistrar(option.FilerAddresses, dial, selfAddr, option.PeerDataCenter, option.PeerRack)
 			if err := wfs.peerRegistrar.Start(context.Background()); err != nil {
@@ -566,16 +569,26 @@ func (wfs *WFS) followMetadataUpdates(startTime time.Time, follower *meta_cache.
 
 	go func() {
 		defer wfs.metaFollowWg.Done()
-		meta_cache.SubscribeMetaEvents(ctx, wfs.metaCache, wfs.signature, wfs, wfs.metadataLogLookupFn(), wfs.option.FilerMountRootPath, startTime.UnixNano(), wfs.option.WritebackCache, func(lastTsNs int64, err error) {
+		meta_cache.SubscribeMetaEvents(ctx, wfs.metaCache, wfs.signature, wfs, wfs.metadataLogLookupFn(), wfs.option.FilerMountRootPath, startTime.UnixNano(), wfs.option.WritebackCache, wfs.subscriptionCredentials(), func(lastTsNs int64, err error) {
 			glog.Warningf("meta events follow retry from %v: %v", time.Unix(0, lastTsNs), err)
-			// A subscription gap may have dropped events, so distrust every cached
-			// listing. Reset the flags first (safe — it never deletes entries), then
-			// wipe the root's stale children through the apply loop so the delete
-			// cannot strand a concurrent rebuild cached-but-empty.
-			wfs.inodeToPath.InvalidateAllChildrenCache()
-			wfs.purgeDirectoryCache(util.FullPath(wfs.option.FilerMountRootPath))
+			// A subscription gap may have dropped events.
+			wfs.distrustCachedListings()
 		}, follower)
 	}()
+}
+
+// distrustCachedListings makes every cached listing be read again from the
+// filer. It resets the flags first (safe — it never deletes entries). Through
+// the apply loop it then discards the directory builds in flight and resets the
+// flags again, so no listing read before the distrust is published after it,
+// and wipes the root's stale children so the delete cannot strand a concurrent
+// rebuild cached-but-empty. Last, the kernel drops its copies too: the events
+// that would have dropped them one directory at a time may be missing.
+func (wfs *WFS) distrustCachedListings() {
+	wfs.inodeToPath.InvalidateAllChildrenCache()
+	wfs.metaCache.DiscardDirectoryBuilds(wfs.inodeToPath.InvalidateAllChildrenCache)
+	wfs.purgeDirectoryCache(util.FullPath(wfs.option.FilerMountRootPath))
+	wfs.invalidateKernelListings()
 }
 
 // metadataFollowStopWait bounds the unmount wait for the metadata follow to
@@ -1146,8 +1159,31 @@ func (wfs *WFS) invalidateKernelDirListing(path util.FullPath) {
 	}
 	// ENOENT is the kernel not holding the inode, ENOSYS a kernel without the
 	// notify; neither is worth a line.
-	if status := server.InodeNotify(dirInode, 0, -1); status != fuse.OK && status != fuse.ENOENT && status != fuse.ENOSYS {
+	if status := kernelInodeNotify(server, dirInode); status != fuse.OK && status != fuse.ENOENT && status != fuse.ENOSYS {
 		glog.V(4).Infof("invalidate kernel listing of %s: %v", dir, status)
+	}
+}
+
+// kernelInodeNotify drops the kernel's cached data and attributes of an
+// inode. Tests replace it.
+var kernelInodeNotify = func(server *fuse.Server, inode uint64) fuse.Status {
+	return server.InodeNotify(inode, 0, -1)
+}
+
+// invalidateKernelListings drops the listing the kernel keeps for every
+// directory it holds: OpenDir lets it keep listings in the page cache across
+// opens, so without a notify it serves them again without asking the mount.
+// Must not run on a thread serving a kernel request, for the reasons
+// invalidateKernelDirListing gives.
+func (wfs *WFS) invalidateKernelListings() {
+	server := wfs.fuseServer
+	if server == nil {
+		return
+	}
+	for _, inode := range wfs.inodeToPath.DirectoryInodes() {
+		if status := kernelInodeNotify(server, inode); status != fuse.OK && status != fuse.ENOENT && status != fuse.ENOSYS {
+			glog.V(4).Infof("invalidate kernel listing of inode %d: %v", inode, status)
+		}
 	}
 }
 

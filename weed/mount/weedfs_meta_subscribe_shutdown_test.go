@@ -180,7 +180,7 @@ func runMetaSubscriberAfterClose(t *testing.T) {
 		defer close(stopped)
 		// nil lookupFn: the filer streams decoded events, so the apply path is
 		// reached without any volume server.
-		meta_cache.SubscribeMetaEvents(context.Background(), wfs.metaCache, wfs.signature, wfs, nil, "/", 0, false, nil)
+		meta_cache.SubscribeMetaEvents(context.Background(), wfs.metaCache, wfs.signature, wfs, nil, "/", 0, false, nil, nil)
 	}()
 
 	select {
@@ -290,7 +290,7 @@ func TestMountMetaFollowCancelIsAStop(t *testing.T) {
 	var retries atomic.Int32
 	go func() {
 		defer close(joined)
-		stopped <- meta_cache.SubscribeMetaEvents(ctx, wfs.metaCache, wfs.signature, wfs, nil, "/", 0, false,
+		stopped <- meta_cache.SubscribeMetaEvents(ctx, wfs.metaCache, wfs.signature, wfs, nil, "/", 0, false, nil,
 			func(int64, error) { retries.Add(1) })
 	}()
 	t.Cleanup(func() {

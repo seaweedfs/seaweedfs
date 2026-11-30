@@ -96,6 +96,9 @@ type directoryBuildState struct {
 	// removals the rebuild wipe declined as being of another file than the
 	// one cached; the replay checks them again against what it finds
 	declinedRemovals map[*filer_pb.SubscribeMetadataResponse]struct{}
+	// discarded is set when the listing can no longer be trusted, for example
+	// after the mount's filer grant narrowed: the build must not publish it
+	discarded bool
 }
 
 const recentEventDedupWindow = 4096
@@ -108,6 +111,7 @@ const (
 	metadataCompleteBuild
 	metadataAbortBuild
 	metadataPurgeDir
+	metadataDiscardBuilds
 	metadataSectionRefresh
 	metadataShutdown
 )
@@ -370,6 +374,26 @@ func (mc *MetaCache) PurgeDirectoryChildren(dirPath util.FullPath, resetFn func(
 		buildPath: dirPath,
 		resetFn:   resetFn,
 		done:      make(chan error, 1),
+	})
+}
+
+// ErrDirectoryBuildDiscarded ends a directory build that DiscardDirectoryBuilds
+// marked: the build publishes nothing, and its caller wipes what it inserted and
+// lists the directory again.
+var ErrDirectoryBuildDiscarded = errors.New("directory build discarded")
+
+// DiscardDirectoryBuilds asynchronously makes every directory build in flight
+// end without publishing, then runs resetFn, so a listing read before a
+// distrust is never cached after it: a build that completed earlier is reset
+// by resetFn, and one still running is discarded. Both happen in the apply
+// loop, serialized with completeDirectoryBuildNow's markCachedFn. A build that
+// begins later is unaffected.
+func (mc *MetaCache) DiscardDirectoryBuilds(resetFn func()) {
+	_ = mc.enqueueApplyRequest(metadataApplyRequest{
+		ctx:     context.Background(),
+		kind:    metadataDiscardBuilds,
+		resetFn: resetFn,
+		done:    make(chan error, 1),
 	})
 }
 
@@ -1022,6 +1046,14 @@ func (mc *MetaCache) handleApplyRequest(req metadataApplyRequest) error {
 		return mc.abortDirectoryBuildNow(req.buildPath)
 	case metadataPurgeDir:
 		return mc.purgeDirectoryChildrenNow(req.ctx, req.buildPath, req.resetFn)
+	case metadataDiscardBuilds:
+		for _, state := range mc.buildingDirs {
+			state.discarded = true
+		}
+		if req.resetFn != nil {
+			req.resetFn()
+		}
+		return nil
 	case metadataSectionRefresh:
 		return mc.applySectionRefreshNow(req.ctx, req.buildPath, req.refresh)
 	case metadataShutdown:
@@ -1370,6 +1402,9 @@ func (mc *MetaCache) completeDirectoryBuildNow(ctx context.Context, dirPath util
 
 	if state == nil {
 		return nil
+	}
+	if state.discarded {
+		return ErrDirectoryBuildDiscarded
 	}
 
 	// The listing covered every child at its snapshot, so one directory floor
