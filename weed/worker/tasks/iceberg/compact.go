@@ -236,7 +236,8 @@ func (h *Handler) compactDataFiles(
 	var deletedManifestEntries []iceberg.ManifestEntry
 	var summary snapshotSummary
 	totalMerged := 0
-	spatialFallbackBins := 0 // bins the spatial order could not be laid over, bin-packed instead
+	// written bins of a spatial plan: in spatial order, and bin-packed because the order could not be laid over them
+	spatialBins, spatialFallbackBins := 0, 0
 
 	entrySeqNum := func(entry iceberg.ManifestEntry) *int64 {
 		seqNum := entry.SequenceNum()
@@ -290,6 +291,7 @@ func (h *Handler) compactDataFiles(
 
 		var mergedData []byte
 		var recordCount int64
+		fellBack := false
 		rowGroupRows := rowsPerRowGroupFor(bin, config, rewritePlan)
 		// Only the equality deletes of the bin's partition (or unpartitioned
 		// ones) apply to it. When that cannot be told, the bin is left as it
@@ -306,7 +308,7 @@ func (h *Handler) compactDataFiles(
 			// find) is bin-packed, in bin-pack row groups
 			if errors.Is(err, errSpatialOrderUnavailable) {
 				glog.V(1).Infof("iceberg compact: bin %d bin-packed: %v", binIdx, err)
-				spatialFallbackBins++
+				fellBack = true
 				mergedData, recordCount, err = mergeParquetFiles(ctx, filerClient, bucketName, dataPath, bin.Entries, positionDeletes, binEqDeleteGroups, schema, rowsPerRowGroup(bin, config), lineage)
 			}
 		} else {
@@ -405,6 +407,11 @@ func (h *Handler) compactDataFiles(
 			}
 
 			totalMerged += len(bin.Entries)
+			if fellBack {
+				spatialFallbackBins++
+			} else {
+				spatialBins++
+			}
 		}
 
 	binDone:
@@ -571,7 +578,7 @@ func (h *Handler) compactDataFiles(
 		}
 		if rewritePlan != nil && rewritePlan.spatial != nil {
 			// the summary says what was written: a run whose every bin fell back is a bin-pack
-			if spatialFallbackBins < len(bins) {
+			if spatialBins > 0 {
 				newSnapshot.Summary.Properties["spatial-column"] = rewritePlan.spatial.column
 			} else {
 				newSnapshot.Summary.Properties["rewrite-strategy"] = "binpack"
@@ -598,7 +605,7 @@ func (h *Handler) compactDataFiles(
 		MetricDurationMs:   time.Since(start).Milliseconds(),
 	}
 	result := fmt.Sprintf("compacted %d files into %d (across %d bins)", totalMerged, len(newManifestEntries), len(bins))
-	if rewritePlan.sorts() {
+	if rewritePlan.sorts() && (rewritePlan.spatial == nil || spatialBins > 0) {
 		result = fmt.Sprintf("%s using %s", result, rewritePlan.summaryLabel())
 	}
 	return result, metrics, nil

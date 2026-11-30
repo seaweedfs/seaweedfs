@@ -2,11 +2,14 @@ package iceberg
 
 import (
 	"bytes"
+	"path"
 	"strings"
 	"testing"
 
 	"github.com/apache/iceberg-go"
 	"github.com/parquet-go/parquet-go"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables"
 )
 
 // A bin the spatial order cannot be laid over is bin-packed.
@@ -74,5 +77,30 @@ func TestCompactSpatialFallsBackWhenTheGeometryColumnIsNotFound(t *testing.T) {
 		if _, ok := f.Schema().Lookup(spatialKeyColumn); ok {
 			t.Errorf("%s: a spatial key column was written", name)
 		}
+	}
+}
+
+// One bin falls back and the other cannot be read: nothing was written in spatial order, so the summary says bin-pack.
+func TestCompactSpatialSummaryCountsOnlyWrittenBins(t *testing.T) {
+	fs, client := startFakeFiler(t)
+	setup := tableSetup{BucketName: "tb", Namespace: "ns", TableName: "geo"}
+	files := scatteredGeoFiles(6, 50, 11)
+	for i := range files {
+		files[i].Day = 20000
+		if i < 3 {
+			files[i].Day = 20001
+			files[i].GeomName, files[i].NoFieldIDs = "shape", true
+		}
+	}
+	populateGeoTable(t, fs, setup, files, geoTableOptions{dayPartitioned: true})
+	dataDir := path.Join(s3tables.TablesPath, setup.BucketName, setup.tablePath(), "data")
+	fs.putEntry(dataDir, files[3].Name, &filer_pb.Entry{Name: files[3].Name, Content: []byte("not parquet")})
+	result := compactGeo(t, client, setup, Config{SpatialClustering: true})
+	if !strings.Contains(result, "compacted 3 files into 1 (across 2 bins)") || strings.Contains(result, "spatial") {
+		t.Fatalf("result %q", result)
+	}
+	props := currentTableMetadata(t, client, setup).CurrentSnapshot().Summary.Properties
+	if props["rewrite-strategy"] != "binpack" || props["spatial-column"] != "" || props["spatial-fallback-bins"] != "1" {
+		t.Errorf("snapshot summary %v", props)
 	}
 }
