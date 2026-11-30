@@ -29,12 +29,13 @@ import (
 type walStoreV3State struct {
 	// layoutFresh mirrors the descriptor's layout identity: set while the
 	// local root is fresh, when no guest write may be acknowledged.
-	layoutFresh atomic.Bool
-	pub         *descriptorPublisherV3
-	w           *walWriterV3
-	ownedMap    *chunkLSNMapV3
-	mapEntries  []chunkLSNEntryV3 // guarded by WALStore.mu; UNKNOWN is never cleared here
-	mapProof    *mapProofEpochV3
+	layoutFresh       atomic.Bool
+	pub               *descriptorPublisherV3
+	w                 *walWriterV3
+	ownedMap          *chunkLSNMapV3
+	coverageRecovered bool              // store.mu; derived from the last completed Recover
+	mapEntries        []chunkLSNEntryV3 // guarded by WALStore.mu; UNKNOWN is never cleared here
+	mapProof          *mapProofEpochV3
 
 	appended atomic.Uint64 // highest LSN pwritten to the WAL
 	wack     atomic.Uint64 // highest acknowledged LSN (Sync completed)
@@ -282,7 +283,7 @@ func createWALStoreV3Configured(path string, numBlocks, blockSize uint32, walSiz
 			shape, e := mapShapeForV3(d, chunkBlocks)
 			if e != nil {
 				err = e
-			} else if shape.chunks > uint64(int(^uint(0)>>1))/16 {
+			} else if shape.chunks > uint64(int(^uint(0)>>1))/chunkMapEntryMemoryBytes {
 				err = ErrMapInvalid
 			} else {
 				entries := make([]chunkLSNEntryV3, int(shape.chunks))
@@ -615,7 +616,7 @@ func (s *WALStore) recoverV3(ctx context.Context) (uint64, error) {
 		}
 		for i := uint64(0); i < count; i++ {
 			if e.LSN+i > d.CheckpointLSN {
-				s.recordMapWriteV3(e.LBA+i, e.LSN+i)
+				s.recordMapReplayV3(e.LBA+i, e.LSN+i)
 			}
 		}
 		progress.advance(1)

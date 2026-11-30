@@ -75,7 +75,7 @@ func sameMapTupleV3(d descriptorV3, c *chunkMapCandidateV3) bool {
 		return false
 	}
 	id := c.owner.identity
-	return d.UUID == id.UUID && sameGeometryV3(d, id) && d.MapLineage == id.MapLineage && d.MapFormatID == mapFormatIDV1 && d.MapGeneration == c.generation && d.MapCoveredCheckpoint == c.covered && d.MapRootLocator == c.rootOffset && d.MapRootHash == c.hash
+	return d.UUID == id.UUID && sameGeometryV3(d, id) && d.MapLineage == id.MapLineage && d.MapFormatID == c.formatID() && d.MapGeneration == c.generation && d.MapCoveredCheckpoint == c.covered && d.MapRootLocator == c.rootOffset && d.MapRootHash == c.hash
 }
 
 // bindMapV3 is used only while opening/quiesced. Snapshot both slots under

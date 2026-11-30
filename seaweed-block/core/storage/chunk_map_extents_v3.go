@@ -59,9 +59,11 @@ func (m *chunkLSNMapV3) registerRootV3(gen, rootOff, rootLen uint64, refs []mapP
 }
 
 func rootExtentsV3(rootOff, rootLen uint64, refs []mapPageRefV3) mapRootExtentsV3 {
-	x := mapRootExtentsV3{rootOff: rootOff, rootLen: rootLen, pages: make([]uint64, len(refs))}
-	for i, r := range refs {
-		x.pages[i] = r.Offset
+	x := mapRootExtentsV3{rootOff: rootOff, rootLen: rootLen, pages: make([]uint64, 0, len(refs))}
+	for _, r := range refs {
+		if !isCoverageZeroRef(r) {
+			x.pages = append(x.pages, r.Offset)
+		}
 	}
 	return x
 }

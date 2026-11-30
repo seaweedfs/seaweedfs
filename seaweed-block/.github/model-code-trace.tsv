@@ -123,3 +123,5 @@ core/transport/replica.go	FencingRound.Recv
 core/transport/replica.go	ReplicationPeer.CatchUp
 core/transport/replica.go	ReplicationPeer.Rebuild
 core/transport/replica.go	ReplicationPeer.Ship
+core/storage/chunk_coverage.go	MoveWide2.FinishAttach
+core/storage/chunk_coverage_map.go	MoveWide2.Write

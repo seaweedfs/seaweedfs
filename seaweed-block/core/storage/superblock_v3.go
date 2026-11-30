@@ -25,6 +25,7 @@ const (
 	superblockVersionV3  = 3
 	walStoreImplVersion3 = 3
 	mapFormatIDV1        = 1
+	mapFormatIDCoverage  = 2
 
 	// counterMaxV3 is the largest value any persisted counter may hold
 	// (DESIGN 2.4): an operation that would exceed it is refused, so
@@ -345,7 +346,7 @@ func (d *descriptorV3) validate(accept slotImplAcceptor) error {
 		return invalidV3("retained window %d exceeds WALSize %d", d.RetainedHead-d.RetainedTail, d.WALSize)
 	}
 	// Map fields named by the slot (2.1; 9.1 predicate 2, slot-local part).
-	if d.MapFormatID != mapFormatIDV1 {
+	if d.MapFormatID != mapFormatIDV1 && (d.MapFormatID != mapFormatIDCoverage || d.ChunkStateFormat != 1) {
 		return invalidV3("mapFormatID %d", d.MapFormatID)
 	}
 	if d.MapRootLocator%slotSizeV3 != 0 {
