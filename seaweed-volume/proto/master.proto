@@ -289,6 +289,9 @@ message LookupVolumeResponse {
     repeated Location locations = 2;
     string error = 3;
     string auth = 4;
+    // > 0 when the volume was grown degraded: a write needs this many
+    // writable copies instead of its replica placement's copy count.
+    uint32 min_writable_copies = 5;
   }
   repeated VolumeIdLocation volume_id_locations = 1;
 }
