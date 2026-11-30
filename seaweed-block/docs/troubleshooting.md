@@ -1,6 +1,6 @@
 # Troubleshooting
 
-**Coming in v1.0.1 (on `main`, not in v1.0.0).** `cluster.check` in `sw-block shell` runs the checks below in the order a start-up fails and prints
+`cluster.check` in `sw-block shell` runs the checks below in the order a start-up fails and prints
 one line per check: `ok`, `FAIL`, `not checked here` or `not applicable`. A `FAIL` line names its section on this page. Each section
 begins with the same one-sentence cure the command prints, then says what you see and how to fix it.
 

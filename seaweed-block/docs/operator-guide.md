@@ -357,7 +357,7 @@ default `--timeout` of 120 s covers up to about 84 GiB; above that, pass `--time
 request). At the 256 GiB maximum the first cut takes about 3 min. An `outcome_unknown` answer there means the volume
 has stopped I/O while its holder settles the outcome in the background; it resumes serving when that settles (the
 holder logs it), and nothing acknowledged is lost. Then retry the delete with `--timeout 5m`. A restore target's
-filled size must be at most about 4 min x your disk's read rate for its first cut to finish. On disks slower than NVMe the 256 GiB figure does not hold; see the v1.0.0 Known limits.
+filled size must be at most about 4 min x your disk's read rate for its first cut to finish. On disks slower than NVMe the 256 GiB figure does not hold; see the v1.0.1 Known limits.
 
 
 [Standalone deployment: snapshots, restore and space](standalone-deployment.md#snapshots-restore-and-space-walstore-chunk):
@@ -397,9 +397,10 @@ After `outcome_unknown`, the commit may have landed with the name.
 Rerun the snapshot with the same name and a larger `--timeout`: a name already in HEAD is answered with the
 snapshot it names, so a rerun never takes a second one. A rerun keeps what a timed-out request already
 uploaded: it finds those chunks and sends only the rest. More than about 150 GiB changed needs more than one 5-minute
-request: at the 256 GiB maximum a snapshot published on its second request, after about 9 minutes in all, so rerun
-until it answers. A scheduled snapshot retries by itself (after 1 minute, doubling to 1 hour). A longer or derived
-default is planned for a later release.
+request: at the 256 GiB maximum a snapshot published on its second request, after about 9 minutes in all. With a
+`--timeout` above 5 minutes (for example `--timeout 15m`), `sw-block ops chunk snapshot`, `cut` and `detach` repeat
+the 5-minute request with the same body until it answers or the timeout ends; with a shorter one, rerun until it
+answers. A scheduled snapshot retries by itself (after 1 minute, doubling to 1 hour).
 
 With `--host-limit-dir` set (it is off by default), uploads are paced at `--host-limit-upload-bytes-sec` (64 MiB/s by
 default) shared by the host's 4 slots, about 16 MiB/s per volume. Only the bytes a cut sends are paced: a chunk
