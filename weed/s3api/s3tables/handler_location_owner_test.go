@@ -432,8 +432,8 @@ func TestAClientCreateNamesNoLocation(t *testing.T) {
 }
 
 // A live Iceberg stage-create holds its location like the record it commits
-// to: another name's create over it is refused, while the stage's own name,
-// and any name once the stage has expired, may take it.
+// to: a create over it is refused, while a create of the stage's name at
+// another location, and any create once the stage has expired, goes ahead.
 func TestALiveStageHoldsItsLocation(t *testing.T) {
 	fs, m := startRenameManager(t)
 	bucketARN := mustBucketARN(t)
@@ -462,6 +462,10 @@ func TestALiveStageHoldsItsLocation(t *testing.T) {
 	status, resp = create("lance2")
 	assert.Equal(t, http.StatusConflict, status, "a stage of the same name: %+v", resp)
 	assert.Nil(t, fs.Get(GetNamespacePath(renameTestBucket, "ns"), "lance2"))
+
+	stage(t, "lance4", "ns/lance4-x", time.Now().Add(time.Hour))
+	status, resp = create("lance4")
+	assert.Equal(t, http.StatusOK, status, "a stage of the same name elsewhere: %+v", resp)
 
 	stage(t, "expired", "ns/lance3/data", time.Now().Add(-time.Hour))
 	status, resp = create("lance3")

@@ -1230,13 +1230,18 @@ func checkLocationUnclaimed(ctx context.Context, client filer_pb.SeaweedFilerCli
 	if err != nil {
 		return err
 	}
-	if _, ok := ctx.Value(tableStagedAtKey{}).(time.Time); ok {
-		// A staged create's commit takes the location its own stage holds.
-		stagedDir := path.Join(GetTableBucketPath(bucketName), StagedTablesDirName) + "/"
-		for key, held := range roots {
-			if strings.HasPrefix(key, stagedDir) && len(held) == 2 && held[0] == root && held[1] == recordPath {
-				delete(roots, key)
-			}
+	stagedDir := path.Join(GetTableBucketPath(bucketName), StagedTablesDirName) + "/"
+	_, staged := ctx.Value(tableStagedAtKey{}).(time.Time)
+	for key, held := range roots {
+		if !strings.HasPrefix(key, stagedDir) || len(held) != 2 || held[1] != recordPath {
+			continue
+		}
+		if staged && held[0] == root {
+			// A staged create's commit takes the location its own stage holds.
+			delete(roots, key)
+		} else {
+			// Another stage of this record holds only its location against it.
+			roots[key] = held[:1]
 		}
 	}
 	if RootClaimed(roots, recordPath, root) {

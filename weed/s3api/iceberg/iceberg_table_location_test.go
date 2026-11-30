@@ -801,3 +801,39 @@ func TestAStageBacksOutOfASameNameCreateOverItsLocation(t *testing.T) {
 		}
 	}
 }
+
+// commitStage commits the stage of table that handed out uuid.
+func commitStage(t *testing.T, s *Server, bucket, table, uuid string) *httptest.ResponseRecorder {
+	t.Helper()
+	body := `{"requirements":[{"type":"assert-create"}],"updates":[{"action":"assign-uuid","uuid":"` + uuid + `"}]}`
+	r := httptest.NewRequest(http.MethodPost, "/v1/"+bucket+"/namespaces/finance/tables/"+table, strings.NewReader(body))
+	r = mux.SetURLVars(r, map[string]string{"prefix": bucket, "namespace": "finance", "table": table})
+	r = r.WithContext(s3_constants.SetIdentityNameInContext(r.Context(), "alice"))
+	w := httptest.NewRecorder()
+	s.handleUpdateTable(w, r)
+	return w
+}
+
+// Another live stage of the same name holds its own location, not the record
+// path this commit writes.
+func TestAStageAtItsNamePathCommitsBesideASameNameStage(t *testing.T) {
+	t.Setenv("ICEBERG_ENABLE_STAGE_CREATE", "true")
+	const bucket = "warehouse"
+	fc := newMemFiler()
+	seedNamespace(fc, bucket, "finance", "alice")
+	s := NewServer(fc, nil)
+	stage := func(body string) createdResult {
+		w := httptest.NewRecorder()
+		s.handleCreateTable(w, newCreateTableRequest(t, bucket, "finance", body, "alice"))
+		return decodeCreated(t, w)
+	}
+	first := stage(`{"name":"t","location":"s3://warehouse/finance/t","stage-create":true}`)
+	second := stage(`{"name":"t","stage-create":true}`)
+	if second.Metadata.Location == first.Metadata.Location {
+		t.Fatalf("both stages at %s", first.Metadata.Location)
+	}
+	committed := decodeCreated(t, commitStage(t, s, bucket, "t", first.Metadata.TableUUID))
+	if committed.Metadata.Location != first.Metadata.Location {
+		t.Errorf("commit at %s, want %s", committed.Metadata.Location, first.Metadata.Location)
+	}
+}
