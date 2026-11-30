@@ -2,7 +2,8 @@
 # chunkstore-scope.sh BASE HEAD: decides whether a pull request runs the
 # real-filer integration tests. It prints one line:
 #   "run N FIRST"   at least one of the N changed files is under
-#                   core/frontend/chunkstore/ or core/storage/ (FIRST is one)
+#                   core/frontend/chunkstore/, core/storage/ or
+#                   core/frontend/durable/ (FIRST is one)
 #   "skip N"        none of the N changed files is
 # and exits 0. Any error (git fails, the list cannot be read) exits nonzero,
 # and the caller then runs the tests: an error never selects skip.
@@ -22,7 +23,7 @@ hit=""
 while IFS= read -r -d '' f; do
 	n=$((n + 1))
 	case $f in
-	core/frontend/chunkstore/* | core/storage/*) [ -n "$hit" ] || hit=$f ;;
+	core/frontend/chunkstore/* | core/storage/* | core/frontend/durable/*) [ -n "$hit" ] || hit=$f ;;
 	esac
 done <"$list"
 if [ -n "$hit" ]; then

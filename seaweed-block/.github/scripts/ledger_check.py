@@ -11,6 +11,8 @@ A symbol with no file in its cell is looked up in the whole tree. A file may
 be a glob (`volume_lock*.go`). A lower-case token with an underscore (a build
 tag, a JSON key, a reason string) is not a Go symbol and is not checked.
 Prints one line per missing anchor and a summary. It reads; it changes nothing.
+Exit: 0 when every anchor exists; 1 when one is missing; 2 when git fails or no
+row or anchor was found (an error is never read as a pass).
 """
 import re
 import subprocess
@@ -18,8 +20,15 @@ import sys
 
 
 def git(repo, *args):
-    return subprocess.run(["git", "-C", repo] + list(args), capture_output=True, text=True,
-                          encoding="utf-8", errors="replace").stdout
+    """git's output. A git failure ends the check with exit 2: an error must
+    never read as "no anchors". `git grep` finding nothing (exit 1) is not one."""
+    r = subprocess.run(["git", "-C", repo] + list(args), capture_output=True, text=True,
+                       encoding="utf-8", errors="replace")
+    if r.returncode != 0 and not (args and args[0] == "grep" and r.returncode == 1):
+        print("ledger_check: git %s failed (exit %d): %s" % (" ".join(args[:2]), r.returncode, r.stderr.strip()[:300]),
+              file=sys.stderr)
+        sys.exit(2)
+    return r.stdout
 
 
 def main():
@@ -43,7 +52,8 @@ def main():
             return [f for f in files if rx.match(f)]
         if "/" not in tok:
             return [f for f in files if f.endswith("/" + tok)]
-        return [f for f in files if f.endswith("/" + tok) or f.endswith(tok)]
+        # a path with a directory matches whole path components only
+        return [f for f in files if f.endswith("/" + tok)]
 
     ident = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)?(\(\))?$")
     go_all = None
@@ -100,6 +110,10 @@ def main():
                     where = ", ".join(scope) if scope else "the tree"
                     print("%s (line %d, %s, %s): %s not found in %s" % (inv, n, kind, status, t, where))
     print("%d rows, %d anchors, %d missing at %s" % (rows, anchors, missing, ref))
+    if rows == 0 or anchors == 0:
+        print("ledger_check: no ledger rows or anchors found: refusing to pass", file=sys.stderr)
+        sys.exit(2)
+    sys.exit(1 if missing else 0)
 
 
 if __name__ == "__main__":

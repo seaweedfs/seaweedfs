@@ -14,8 +14,9 @@ git init -q
 git config user.email t@example.invalid
 git config user.name t
 git config core.autocrlf false
-mkdir -p core/frontend/chunkstore core/storage core/other docs
+mkdir -p core/frontend/chunkstore core/frontend/durable core/storage core/other docs
 echo c >core/frontend/chunkstore/c.go
+echo p >core/frontend/durable/p.go
 echo s >core/storage/s.go
 echo o >core/other/o.go
 echo d >docs/d.md
@@ -30,6 +31,8 @@ case_of() { # name want: commit the current tree, classify against base, reset
 }
 echo c2 >core/frontend/chunkstore/c.go
 case_of "a chunkstore file" "run 1 core/frontend/chunkstore/c.go"
+echo p2 >core/frontend/durable/p.go
+case_of "a durable provider file only" "run 1 core/frontend/durable/p.go"
 echo s2 >core/storage/s.go; echo o2 >core/other/o.go
 case_of "storage and another package" "run 2 core/storage/s.go"
 echo o2 >core/other/o.go; echo d2 >docs/d.md

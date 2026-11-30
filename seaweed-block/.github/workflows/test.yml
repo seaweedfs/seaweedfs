@@ -165,8 +165,8 @@ jobs:
         # writes, cut uploads and object deletes of the chunk store, and the
         # layout sync crash cases of the durable provider. They fail, never
         # skip, without the binary. Pushes to main and train PRs always run
-        # them; another PR runs them when it touches core/frontend/chunkstore/
-        # or core/storage/.
+        # them; another PR runs them when it touches core/frontend/chunkstore/,
+        # core/storage/ or core/frontend/durable/.
         env:
           EVENT: ${{ github.event_name }}
           HEAD_REF: ${{ github.head_ref }}
