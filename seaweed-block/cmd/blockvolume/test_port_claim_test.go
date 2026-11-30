@@ -48,3 +48,31 @@ func TestHostPortClaimKeepsTwoProcessesApart(t *testing.T) {
 		t.Fatal("this process handed out the same port twice")
 	}
 }
+
+// A lock file left by another runner user, readable but not writable (0444),
+// is still claimable: flock needs no write access. Held, it still keeps a
+// second process out.
+func TestHostPortClaimOnAReadOnlyLockFile(t *testing.T) {
+	if os.Getenv("SWBLOCK_TEST_PORT_CLAIM_CHILD") != "" {
+		t.Skip("child mode belongs to TestHostPortClaimKeepsTwoProcessesApart")
+	}
+	dir := t.TempDir()
+	t.Setenv("SWBLOCK_TEST_PORT_CLAIMS", dir)
+	const p = 15252
+	if err := os.WriteFile(dir+"/"+strconv.Itoa(p)+".lock", nil, 0o444); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir+"/"+strconv.Itoa(p)+".lock", 0o444); err != nil {
+		t.Fatal(err)
+	}
+	if !claimHostPort(p) {
+		t.Fatal("a read-only lock file left by another user locks its port out")
+	}
+	cmd := exec.Command(os.Args[0], "-test.run", "^TestHostPortClaimKeepsTwoProcessesApart$")
+	cmd.Env = append(os.Environ(), "SWBLOCK_TEST_PORT_CLAIM_CHILD="+strconv.Itoa(p), "SWBLOCK_TEST_PORT_CLAIMS="+dir)
+	err := cmd.Run()
+	ee, ok := err.(*exec.ExitError)
+	if !ok || ee.ExitCode() != 3 {
+		t.Fatalf("a second process took a port held through a read-only lock file: %v", err)
+	}
+}

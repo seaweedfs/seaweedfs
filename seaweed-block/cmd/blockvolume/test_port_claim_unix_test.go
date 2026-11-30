@@ -3,6 +3,7 @@
 package main_test
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -17,7 +18,8 @@ import (
 // keeps jobs apart. The kernel drops a claim when its process exits.
 var hostPortClaims struct {
 	sync.Mutex
-	files map[int]*os.File
+	files    map[int]*os.File
+	reported bool // a claim error other than "held" was reported once
 }
 
 // testPortClaimDir is the host-wide directory of port claims:
@@ -30,8 +32,10 @@ func testPortClaimDir() string {
 	return "/tmp/swblock-test-port-claims"
 }
 
-// claimHostPort takes port p for this process, host-wide; false when
-// another process holds it (or the claim cannot be made).
+// claimHostPort takes port p for this process, host-wide; false when another
+// process holds it. Only "would block" means held: any other error (the
+// directory or file cannot be opened) is reported once, with its path, and
+// the port is left to the caller's listen probe, as without claims.
 func claimHostPort(p int) bool {
 	hostPortClaims.Lock()
 	defer hostPortClaims.Unlock()
@@ -42,23 +46,34 @@ func claimHostPort(p int) bool {
 		return false // already handed out by this process
 	}
 	f, err := flockPortFile(testPortClaimDir(), p)
-	if err != nil {
+	switch {
+	case err == nil:
+		hostPortClaims.files[p] = f
+		return true
+	case errors.Is(err, syscall.EWOULDBLOCK):
 		return false
+	default:
+		if !hostPortClaims.reported {
+			hostPortClaims.reported = true
+			fmt.Fprintf(os.Stderr, "test port claims off: %v\n", err)
+		}
+		return true
 	}
-	hostPortClaims.files[p] = f
-	return true
 }
 
-// flockPortFile opens dir/<p>.lock and takes an exclusive, non-blocking
-// flock on it; the open file holds the claim.
+// flockPortFile opens dir/<p>.lock read-only (creating it if needed) and
+// takes an exclusive, non-blocking flock on it; the open file holds the
+// claim. flock needs no write access, so a lock file another runner user
+// created stays claimable.
 func flockPortFile(dir string, p int) (*os.File, error) {
 	if err := os.MkdirAll(dir, 0o777); err != nil {
 		return nil, err
 	}
 	_ = os.Chmod(dir, 0o777) // shared by every runner user on the host
-	f, err := os.OpenFile(filepath.Join(dir, fmt.Sprintf("%d.lock", p)), os.O_RDWR|os.O_CREATE, 0o666)
+	name := filepath.Join(dir, fmt.Sprintf("%d.lock", p))
+	f, err := os.OpenFile(name, os.O_RDONLY|os.O_CREATE, 0o444)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%s: %w", name, err)
 	}
 	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		f.Close()
