@@ -1,0 +1,207 @@
+package storage
+
+import (
+	"errors"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/seaweedfs/seaweed-block/core/chunkkernel"
+)
+
+func newTestRuntime(t *testing.T, chunks uint64, pos *uint64) *chunkRecordRuntime {
+	t.Helper()
+	kinds := make([]chunkkernel.Kind, chunks)
+	for i := range kinds {
+		kinds[i] = chunkkernel.Absent
+	}
+	r, err := newChunkRecordRuntime(filepath.Join(t.TempDir(), "rec"), chunks, 7, func() uint64 { return *pos },
+		kinds, make([][32]byte, chunks), make([]uint64, chunkRecordSegments(chunks)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return r
+}
+
+// A chunk's state changes only through the kernel: the runtime's result is
+// the kernel's, and a refused edge changes nothing.
+func TestRecordRuntimeAppliesTheKernel(t *testing.T) {
+	pos := uint64(5)
+	r := newTestRuntime(t, 4, &pos)
+	steps := []struct {
+		ev  chunkkernel.Event
+		arg string
+	}{{chunkkernel.Write, "some"}, {chunkkernel.Write, "all"}, {chunkkernel.Hash, "-"}, {chunkkernel.Commit, "-"}}
+	for _, st := range steps {
+		before := r.Kind(0)
+		want, _, kerr := chunkkernel.Step(chunkkernel.State{Kind: before}, st.ev, chunkkernel.Arg{Value: st.arg})
+		_, err := r.Apply(0, st.ev, chunkkernel.Arg{Value: st.arg}, &[32]byte{9})
+		if (err == nil) != (kerr == nil) {
+			t.Fatalf("%s %s on %s: runtime %v, kernel %v", st.ev, st.arg, before, err, kerr)
+		}
+		if kerr != nil {
+			t.Fatalf("%s %s on %s: the control steps must be legal: %v", st.ev, st.arg, before, kerr)
+		}
+		if r.Kind(0) != want.State.Kind {
+			t.Fatalf("%s %s on %s: runtime %s, kernel %s", st.ev, st.arg, before, r.Kind(0), want.State.Kind)
+		}
+	}
+	r.Apply(1, chunkkernel.Write, chunkkernel.Arg{Value: "some"}, nil)
+	var defect *chunkkernel.CallerDefect
+	if _, err := r.Apply(1, chunkkernel.Hash, chunkkernel.Arg{Value: "-"}, nil); !errors.As(err, &defect) {
+		t.Fatalf("hash on a partial chunk answered %v, want the kernel's refusal", err)
+	}
+	if r.Kind(1) != chunkkernel.Partial {
+		t.Fatalf("a refused event changed the state to %s", r.Kind(1))
+	}
+}
+
+// An evict writes its chunk's page before Apply returns.
+func TestRecordRuntimeEvictWritesThePageFirst(t *testing.T) {
+	pos := uint64(3)
+	r := newTestRuntime(t, 4, &pos)
+	if _, err := r.Apply(2, chunkkernel.Fill, chunkkernel.Arg{Value: "-"}, &[32]byte{1}); err != nil {
+		t.Fatal(err)
+	}
+	if r.Kind(2) != chunkkernel.HashPublished {
+		t.Skipf("fill gives %s; the evict control needs a published hash", r.Kind(2))
+	}
+	eff, err := r.Apply(2, chunkkernel.Evict, chunkkernel.Arg{Value: "-"}, nil)
+	if err != nil || eff != chunkkernel.PageBeforeBytes {
+		t.Fatalf("evict: %s %v", eff, err)
+	}
+	b, err := os.ReadFile(filepath.Join(r.dir, chunkRecordPageName(0)))
+	if err != nil {
+		t.Fatalf("the evict returned before its page was written: %v", err)
+	}
+	p, err := decodeChunkRecordPage(b, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if k, _ := chunkRecordKind(p.Entries[2].State); k != chunkkernel.Absent {
+		t.Fatalf("page says %s after the evict, want A", k)
+	}
+}
+
+// The schedule: due after maxEntries changes, or maxAge after the first.
+func TestRecordRuntimeSchedule(t *testing.T) {
+	pos := uint64(1)
+	r := newTestRuntime(t, 8, &pos)
+	r.maxEntries, r.maxAge = 3, time.Hour
+	for c := uint64(0); c < 2; c++ {
+		r.Apply(c, chunkkernel.Write, chunkkernel.Arg{Value: "some"}, nil)
+	}
+	if r.Due(time.Now()) {
+		t.Fatal("due before maxEntries")
+	}
+	r.Apply(2, chunkkernel.Write, chunkkernel.Arg{Value: "some"}, nil)
+	if !r.Due(time.Now()) {
+		t.Fatal("not due at maxEntries")
+	}
+	if err := r.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if r.Due(time.Now()) {
+		t.Fatal("due after a clean flush")
+	}
+	r.Apply(3, chunkkernel.Write, chunkkernel.Arg{Value: "some"}, nil)
+	if !r.Due(time.Now().Add(2 * time.Hour)) {
+		t.Fatal("not due after maxAge")
+	}
+}
+
+// Flush writes the dirty pages, then the header at the applied position; a
+// restart loads the same states and hashes.
+func TestRecordRuntimeFlushIsLoadedBack(t *testing.T) {
+	pos := uint64(40)
+	r := newTestRuntime(t, 25000, &pos)
+	r.Apply(5, chunkkernel.Write, chunkkernel.Arg{Value: "all"}, nil)
+	r.Apply(5, chunkkernel.Hash, chunkkernel.Arg{Value: "-"}, &[32]byte{7})
+	r.Apply(15000, chunkkernel.Write, chunkkernel.Arg{Value: "some"}, nil)
+	if err := r.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	got, err := loadChunkRecord(r.dir, 25000, true, 7, pos)
+	if err != nil || !got.Complete || got.Header.G != pos {
+		t.Fatalf("flushed record: %+v %v", got, err)
+	}
+	if _, ok := got.Pages[2]; ok {
+		t.Fatal("a clean page was written")
+	}
+	k5, _ := chunkRecordKind(got.Pages[0].Entries[5].State)
+	k15, _ := chunkRecordKind(got.Pages[1].Entries[5000].State)
+	if k5 != r.Kind(5) || k15 != chunkkernel.Partial || got.Pages[0].Entries[5].Hash != [32]byte{7} {
+		t.Fatalf("loaded %s/%s hash %x", k5, k15, got.Pages[0].Entries[5].Hash[:1])
+	}
+}
+
+// WriteThrough writes only the dirty pages below end.
+func TestRecordRuntimeWriteThrough(t *testing.T) {
+	pos := uint64(2)
+	r := newTestRuntime(t, 25000, &pos)
+	r.Apply(5, chunkkernel.Write, chunkkernel.Arg{Value: "some"}, nil)
+	r.Apply(15000, chunkkernel.Write, chunkkernel.Arg{Value: "some"}, nil)
+	if err := r.WriteThrough(10); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(r.dir, chunkRecordPageName(0))); err != nil {
+		t.Fatalf("page 0 not written: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(r.dir, chunkRecordPageName(1))); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("page 1 written by a write-through below chunk 10: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(r.dir, chunkRecordHeaderName)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("a write-through wrote the header")
+	}
+}
+
+// A write that leaves the state as it was still moves the chunk's store
+// position: its page is written again, valid through the new position.
+func TestRecordRuntimeAnUnchangedStateStillDirtiesThePage(t *testing.T) {
+	pos := uint64(10)
+	r := newTestRuntime(t, 4, &pos)
+	r.Apply(1, chunkkernel.Write, chunkkernel.Arg{Value: "some"}, nil)
+	if err := r.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	pos = 20
+	r.Apply(1, chunkkernel.Write, chunkkernel.Arg{Value: "some"}, nil) // P stays P
+	if err := r.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	got, err := loadChunkRecord(r.dir, 4, true, 7, pos)
+	if err != nil || !got.Complete {
+		t.Fatalf("%+v %v", got, err)
+	}
+	if v := got.Pages[0].ValidThrough; v != 20 {
+		t.Fatalf("page valid through %d after a write at 20 that kept the state", v)
+	}
+}
+
+// A page dirtied while Flush writes the pages: no header is written over it.
+func TestRecordRuntimeNoHeaderOverAPageDirtiedDuringFlush(t *testing.T) {
+	pos := uint64(10)
+	r := newTestRuntime(t, 4, &pos)
+	r.Apply(1, chunkkernel.Write, chunkkernel.Arg{Value: "some"}, nil)
+	once := true
+	r.testBeforePageWrite = func(uint64) {
+		if once {
+			once = false
+			r.Apply(2, chunkkernel.Write, chunkkernel.Arg{Value: "some"}, nil)
+		}
+	}
+	if err := r.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(r.dir, chunkRecordHeaderName)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("a header was written over a page dirtied during the flush: %v", err)
+	}
+	r.testBeforePageWrite = nil
+	if err := r.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(r.dir, chunkRecordHeaderName)); err != nil {
+		t.Fatalf("no header after a clean flush: %v", err)
+	}
+}
