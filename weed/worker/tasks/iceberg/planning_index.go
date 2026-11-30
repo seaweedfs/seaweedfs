@@ -172,8 +172,8 @@ func (idx *planningIndex) rewriteManifestsEligible(config Config) (bool, bool) {
 }
 
 func compactionPlanningConfigHash(config Config) string {
-	return fmt.Sprintf("target=%d|min=%d|delratio=%d|strategy=%s|sortcap=%d",
-		config.TargetFileSizeBytes, config.MinInputFiles, config.DeleteRatioThresholdPercent,
+	return fmt.Sprintf("target=%d|min=%d|delratio=%d|applydeletes=%t|strategy=%s|sortcap=%d",
+		config.TargetFileSizeBytes, config.MinInputFiles, config.DeleteRatioThresholdPercent, config.ApplyDeletes,
 		config.RewriteStrategy, config.SortMaxInputBytes)
 }
 

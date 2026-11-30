@@ -537,3 +537,12 @@ func TestReadDeletionVectorBlobPastTheEnd(t *testing.T) {
 		t.Fatal("blob past the end of the Puffin file was accepted")
 	}
 }
+
+func TestCompactionPlanningConfigHashCoversApplyDeletes(t *testing.T) {
+	on := Config{ApplyDeletes: true, DeleteRatioThresholdPercent: 30}
+	off := on
+	off.ApplyDeletes = false
+	if compactionPlanningConfigHash(on) == compactionPlanningConfigHash(off) {
+		t.Fatal("apply_deletes on and off share a cached compaction plan")
+	}
+}
