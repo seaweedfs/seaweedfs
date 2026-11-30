@@ -54,6 +54,7 @@ type MessageQueueBroker struct {
 	option            *MessageQueueBrokerOption
 	grpcDialOption    grpc.DialOption
 	MasterClient      *wdclient.MasterClient
+	filersLock        sync.RWMutex
 	filers            map[pb.ServerAddress]struct{}
 	currentFiler      pb.ServerAddress
 	localTopicManager *topic.LocalTopicManager
@@ -137,14 +138,16 @@ func NewMessageBroker(option *MessageQueueBrokerOption, grpcDialOption grpc.Dial
 
 	// keep connecting to balancer
 	go func() {
-		for mqBroker.currentFiler == "" {
+		filer := mqBroker.GetFiler()
+		for filer == "" {
 			time.Sleep(time.Millisecond * 237)
+			filer = mqBroker.GetFiler()
 		}
 		self := option.BrokerAddress()
-		glog.V(0).Infof("broker %s found filer %s", self, mqBroker.currentFiler)
+		glog.V(0).Infof("broker %s found filer %s", self, filer)
 
 		newBrokerBalancerCh := make(chan string, 1)
-		lockClient := cluster.NewLockClient(grpcDialOption, mqBroker.currentFiler)
+		lockClient := cluster.NewLockClient(grpcDialOption, filer)
 		lockClient.TokenSource = security.FilerAdminToken
 		mqBroker.lockAsBalancer = lockClient.StartLongLivedLock(pub_balancer.LockBrokerBalancer, string(self), func(newLockOwner string) {
 			glog.V(0).Infof("broker %s found balanacer %s", self, newLockOwner)
@@ -162,20 +165,20 @@ func (b *MessageQueueBroker) OnBrokerUpdate(update *master_pb.ClusterNodeUpdate,
 	}
 
 	address := pb.ServerAddress(update.Address)
+	b.filersLock.Lock()
+	defer b.filersLock.Unlock()
 	if update.IsAdd {
 		b.filers[address] = struct{}{}
 		if b.currentFiler == "" {
 			b.currentFiler = address
-			// The offset manager will automatically use the updated filer through the filer accessor
-			glog.V(0).Infof("broker discovered filer %s (offset manager will automatically use it via filer accessor)", address)
+			glog.V(0).Infof("broker discovered filer %s", address)
 		}
 	} else {
 		delete(b.filers, address)
 		if b.currentFiler == address {
 			for filer := range b.filers {
 				b.currentFiler = filer
-				// The offset manager will automatically use the new filer through the filer accessor
-				glog.V(0).Infof("broker switched to filer %s (offset manager will automatically use it)", filer)
+				glog.V(0).Infof("broker switched to filer %s", filer)
 				break
 			}
 		}
@@ -188,6 +191,8 @@ func (b *MessageQueueBroker) GetGrpcDialOption() grpc.DialOption {
 }
 
 func (b *MessageQueueBroker) GetFiler() pb.ServerAddress {
+	b.filersLock.RLock()
+	defer b.filersLock.RUnlock()
 	return b.currentFiler
 }
 
