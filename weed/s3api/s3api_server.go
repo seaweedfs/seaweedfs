@@ -726,7 +726,7 @@ func (s3a *S3ApiServer) recheckPolicyWithObjectEntry(r *http.Request, bucket, ob
 		// Refined like writeAnonymousAwareNotFound's masked miss, so a denied
 		// existing key and a missing key answer alike on a malformed name.
 		identity, _ := GetIdentityFromContext(r).(*Identity)
-		return refineDenialForBucketName(r, identity, s3a.authorizeAnonymousObjectRead(r, bucket, object, objectEntry))
+		return s3a.iam.refineDenialForBucketName(r, identity, s3a.authorizeAnonymousObjectRead(r, bucket, object, objectEntry))
 	}
 	if s3a.isVersionFileKey(object, objectEntry) {
 		return s3err.ErrAccessDenied

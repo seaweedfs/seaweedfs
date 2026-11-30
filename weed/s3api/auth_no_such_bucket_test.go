@@ -208,14 +208,14 @@ func TestRefineDenialRules(t *testing.T) {
 		{"no bucket in the request", "", tenant, s3err.ErrAccessDenied, s3err.ErrAccessDenied},
 	}
 	for _, c := range cases {
-		assert.Equal(t, c.want, f.iam.refineDenial(req(c.bucket), c.identity, c.in), c.name)
+		assert.Equal(t, c.want, f.iam.refineDenialForBucketName(req(c.bucket), c.identity, c.in), c.name)
 	}
 	// a lookup that failed is "unknown", never "missing": the denial stays 403
 	f.iam.bucketMissing = func(string) bool { return false }
-	assert.Equal(t, s3err.ErrAccessDenied, f.iam.refineDenial(req(rdMissing), tenant, s3err.ErrAccessDenied))
+	assert.Equal(t, s3err.ErrAccessDenied, f.iam.refineDenialForBucketName(req(rdMissing), tenant, s3err.ErrAccessDenied))
 	// no lookup wired: every denial stays 403
 	f.iam.bucketMissing = nil
-	assert.Equal(t, s3err.ErrAccessDenied, f.iam.refineDenial(req(rdMissing), tenant, s3err.ErrAccessDenied))
+	assert.Equal(t, s3err.ErrAccessDenied, f.iam.refineDenialForBucketName(req(rdMissing), tenant, s3err.ErrAccessDenied))
 }
 
 // A browser POST upload verifies its signature in the handler; a verified form
