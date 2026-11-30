@@ -139,3 +139,51 @@ func TestUpgradeChunkRecordCrashAfterTheHeader(t *testing.T) {
 	}
 	checkUpgradedKinds(t, next)
 }
+
+// After the marker the presence file is not evidence: a completed upgrade
+// whose header is damaged, with a presence file that would say "nothing
+// absent" (here: one that does not even parse), upgrades again from the
+// store's bitmap; an absent chunk stays absent.
+func TestUpgradeChunkRecordAfterTheMarkerIgnoresThePresenceFile(t *testing.T) {
+	path := legacyVolume(t)
+	s := openForUpgrade(t, path)
+	if err := upgradeChunkRecord(context.Background(), s, 7); err != nil {
+		t.Fatal(err)
+	}
+	crashStore(t, s)
+	if err := os.WriteFile(chunkRecordDir(path)+"/"+chunkRecordHeaderName, []byte("damaged"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(chunkPresencePath(path), []byte("not a presence file\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	next := openForUpgrade(t, path)
+	if err := upgradeChunkRecord(context.Background(), next, 7); err != nil {
+		t.Fatalf("the upgrade read the presence file after the marker: %v", err)
+	}
+	checkUpgradedKinds(t, next)
+	if c, _, err := next.Coverage(5); err != nil || c != CoverageNone {
+		t.Fatalf("absent chunk 5 coverage %d %v: it would read local bytes, not the remote", c, err)
+	}
+}
+
+// A store marked at one epoch is not upgraded at another: refused, and its
+// bitmap unchanged.
+func TestUpgradeChunkRecordAtAnotherEpochIsRefused(t *testing.T) {
+	path := legacyVolume(t)
+	s := openForUpgrade(t, path)
+	if err := upgradeChunkRecord(context.Background(), s, 7); err != nil {
+		t.Fatal(err)
+	}
+	crashStore(t, s)
+	next := openForUpgrade(t, path)
+	if err := upgradeChunkRecord(context.Background(), next, 8); err == nil {
+		t.Fatal("an upgrade at another epoch was taken")
+	}
+	if c, _, err := next.Coverage(5); err != nil || c != CoverageNone {
+		t.Fatalf("absent chunk 5 coverage %d %v after a refused upgrade", c, err)
+	}
+	if marked, e := next.ChunkStateMarker(); !marked || e != 7 {
+		t.Fatalf("marker %v/%d after a refused upgrade", marked, e)
+	}
+}
