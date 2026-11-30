@@ -228,28 +228,34 @@ func TestTableLifecycle(t *testing.T) {
 	}
 }
 
-// Repointing a registered name at another dataset must not take the dataset it
-// used to name with it.
+// Repointing a registered name at another dataset (Overwrite) would move its
+// root: the dataset it named would be left to no catalog record, and the next
+// table placed there could take it. The catalog refuses the move (400) and keeps
+// the old dataset where it is; an Overwrite at the table's own location works.
 func TestRegisterOverwriteKeepsTheOldDataset(t *testing.T) {
 	h := newTestHarness(t)
 	h.createBucket(t, "analytics", s3tables.FormatLance)
 	h.mustDo(t, http.MethodPost, "/v1/namespace/analytics$sales/create", `{}`, http.StatusOK)
-	h.mustDo(t, http.MethodPost, "/v1/table/analytics$sales$orders/declare", `{}`, http.StatusOK)
-	h.mustDo(t, http.MethodPost, "/v1/table/analytics$sales$current/declare", `{}`, http.StatusOK)
+	declared := decode[DeclareTableResponse](t,
+		h.mustDo(t, http.MethodPost, "/v1/table/analytics$sales$orders/declare", `{}`, http.StatusOK))
+	current := decode[DeclareTableResponse](t,
+		h.mustDo(t, http.MethodPost, "/v1/table/analytics$sales$current/declare", `{}`, http.StatusOK))
 
 	h.mustDo(t, http.MethodPost, "/v1/table/analytics$sales$orders/register",
-		`{"location":"s3://analytics/sales/current","mode":"Overwrite"}`, http.StatusConflict)
+		`{"location":"`+current.Location+`","mode":"Overwrite"}`, http.StatusBadRequest)
 	h.mustDo(t, http.MethodPost, "/v1/table/analytics$sales$orders/register",
-		`{"location":"s3://analytics/sales/archive","mode":"Overwrite"}`, http.StatusOK)
+		`{"location":"s3://analytics/sales/archive","mode":"Overwrite"}`, http.StatusBadRequest)
 
 	described := decode[DescribeTableResponse](t,
 		h.mustDo(t, http.MethodPost, "/v1/table/analytics$sales$orders/describe", `{}`, http.StatusOK))
-	if described.Location != "s3://analytics/sales/archive" {
-		t.Fatalf("location after repointing = %q", described.Location)
+	if described.Location != declared.Location {
+		t.Fatalf("location after a refused repoint = %q, want %q", described.Location, declared.Location)
 	}
 	if h.filer.Get(s3tables.GetNamespacePath("analytics", "sales"), "orders") == nil {
-		t.Fatal("repointing deleted the dataset the name used to hold")
+		t.Fatal("a refused repoint deleted the dataset the name holds")
 	}
+	h.mustDo(t, http.MethodPost, "/v1/table/analytics$sales$orders/register",
+		`{"location":"`+declared.Location+`","mode":"Overwrite"}`, http.StatusOK)
 }
 
 // A required list field answers empty rather than null, which a generated

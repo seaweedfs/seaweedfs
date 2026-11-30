@@ -1764,10 +1764,17 @@ func (h *S3TablesHandler) renameCatalogEntry(w http.ResponseWriter, r *http.Requ
 	if err := h.refuseClaimedNamespace(w, r, filerClient, destNamespacePath, destNamespace, isDestNamespace); err != nil {
 		return err
 	}
-	if metadata.root(bucketName, srcPath) == srcPath {
-		if err := h.refuseClaimedLocation(w, r, filerClient, bucketName, destPath, destPath); err != nil {
-			return err
+	// a rename moves the record, not the files: a record rooted at its name path stays put
+	if metadata.root(bucketName, srcPath) != metadata.root(bucketName, destPath) {
+		for _, namespace := range [][]string{req.SourceNamespace, req.DestNamespace} {
+			if vectorErr := h.checkVectorNamespaceWrite(r.Context(), filerClient, bucketName, namespace); vectorErr != nil {
+				h.writeError(w, http.StatusForbidden, ErrCodeAccessDenied, vectorNamespaceReadOnly)
+				return vectorErr
+			}
 		}
+		message := fmt.Sprintf("a %s without a stored location cannot be renamed: its files stay at its name path", kind.noun)
+		h.writeError(w, http.StatusBadRequest, ErrCodeInvalidRequest, message)
+		return errors.New(message)
 	}
 
 	metadata.Name = destName
@@ -2206,9 +2213,8 @@ func (h *S3TablesHandler) handleUpdateTable(w http.ResponseWriter, r *http.Reque
 	newRoot := CatalogRecordRoot(target.bucketName, target.tablePath, req.MetadataLocation, metadata.WarehouseLocation)
 	movesRoot := req.MetadataLocation != "" && newRoot != metadata.root(target.bucketName, target.tablePath)
 	if movesRoot {
-		if err := h.refuseClaimedLocation(w, r, filerClient, target.bucketName, target.tablePath, newRoot); err != nil {
-			return err
-		}
+		h.writeError(w, http.StatusBadRequest, ErrCodeInvalidRequest, ErrLocationMove.Error())
+		return ErrLocationMove
 	}
 	if req.MetadataLocation != "" {
 		metadata.MetadataLocation = req.MetadataLocation
