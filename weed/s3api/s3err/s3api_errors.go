@@ -61,6 +61,7 @@ const (
 	ErrNoSuchKey
 	ErrNoSuchVersion
 	ErrNoSuchUpload
+	ErrNoSuchPart
 	ErrInvalidBucketName
 	ErrInvalidBucketState
 	ErrInvalidDigest
@@ -344,6 +345,11 @@ var errorCodeResponse = map[ErrorCode]APIError{
 	ErrNoSuchUpload: {
 		Code:           "NoSuchUpload",
 		Description:    "The specified multipart upload does not exist. The upload ID may be invalid, or the upload may have been aborted or completed.",
+		HTTPStatusCode: http.StatusNotFound,
+	},
+	ErrNoSuchPart: {
+		Code:           "NoSuchPart",
+		Description:    "The specified part does not exist. The part may not have been uploaded.",
 		HTTPStatusCode: http.StatusNotFound,
 	},
 	ErrInternalError: {

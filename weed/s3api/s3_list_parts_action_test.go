@@ -57,6 +57,20 @@ func TestListPartsActionMapping(t *testing.T) {
 			description:    "GET request with uploadId plus other multipart params should map to s3:ListMultipartUploadParts",
 		},
 		{
+			name:      "get_part",
+			method:    "GET",
+			bucket:    "test-bucket",
+			objectKey: "test-object.txt",
+			queryParams: map[string]string{
+				"part":       "",
+				"partNumber": "1",
+				"uploadId":   "test-upload-id",
+			},
+			fallbackAction: s3_constants.ACTION_READ,
+			expectedAction: "s3:GetObject",
+			description:    "GetPart reads part bytes, so a ListParts grant must not cover it",
+		},
+		{
 			name:           "get_object_with_versionId",
 			method:         "GET",
 			bucket:         "test-bucket",

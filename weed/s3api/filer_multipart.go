@@ -1260,7 +1260,7 @@ func (s3a *S3ApiServer) removeUploadDir(bucket, uploadId, object string) s3err.E
 		glog.Errorf("bucket %s remove upload %s completed check: %v", bucket, uploadId, err)
 		return s3err.ErrInternalError
 	}
-	if completed {
+	if completed != nil {
 		if err := s3a.uploadFiler(bucket, object).rm(context.Background(), s3a.genUploadsFolder(bucket), uploadId, false, true); err != nil {
 			glog.V(1).Infof("bucket %s remove upload %s: %v", bucket, uploadId, err)
 			return s3err.ErrInternalError
@@ -1343,12 +1343,12 @@ func (s3a *S3ApiServer) uploadCommitPath(bucket, object string) (string, error) 
 	return dirName + "/" + entryName, nil
 }
 
-// uploadCompleted reports whether the upload assembled into an object: the
-// object entry, or any version file under <key>.versions, still carries the
-// upload id completion stamps on it.
-func (s3a *S3ApiServer) uploadCompleted(bucket, uploadId, objectKey string) (bool, error) {
+// uploadCompleted returns the object the upload assembled into: the object
+// entry, or the version file under <key>.versions, that still carries the
+// upload id completion stamps on it; nil when there is none.
+func (s3a *S3ApiServer) uploadCompleted(bucket, uploadId, objectKey string) (*filer_pb.Entry, error) {
 	if objectKey == "" {
-		return false, nil
+		return nil, nil
 	}
 	bucketDir := s3a.bucketDir(bucket)
 	name := path.Base(objectKey)
@@ -1360,25 +1360,25 @@ func (s3a *S3ApiServer) uploadCompleted(bucket, uploadId, objectKey string) (boo
 
 	entry, err := s3a.getObjectEntryRoutedByKey(bucket, objectKey)
 	if err != nil && !isFilerNotFound(err) {
-		return false, err
+		return nil, err
 	}
 	if entry != nil && string(entry.Extended[s3_constants.SeaweedFSUploadId]) == uploadId {
-		return true, nil
+		return entry, nil
 	}
 
 	versions, _, err := s3a.listObjectScopedEntriesRoutedByKey(bucket, objectKey, objectDir+"/"+name+s3_constants.VersionsFolder, "", "", false, math.MaxInt32)
 	if err != nil {
 		if isFilerNotFound(err) {
-			return false, nil
+			return nil, nil
 		}
-		return false, err
+		return nil, err
 	}
 	for _, version := range versions {
 		if string(version.Extended[s3_constants.SeaweedFSUploadId]) == uploadId {
-			return true, nil
+			return version, nil
 		}
 	}
-	return false, nil
+	return nil, nil
 }
 
 type ListMultipartUploadsResult struct {

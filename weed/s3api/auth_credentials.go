@@ -2078,6 +2078,9 @@ func multipartListingAction(r *http.Request, action Action) Action {
 	query := r.URL.Query()
 	_, object := s3_constants.GetBucketAndObject(r)
 	if object != "" && object != "/" && query.Has("uploadId") {
+		if query.Has("part") {
+			return ""
+		}
 		return s3_constants.ACTION_LIST_PARTS
 	}
 	if query.Has("uploads") {
