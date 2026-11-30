@@ -788,14 +788,10 @@ func (l *chunkLayerImpl) ObserveRemoteError(err error) error { return l.latchIde
 // A mark names the barrier-captured version and base HEAD ref, never bytes
 // uploaded but not committed or a version written after that barrier.
 func (l *chunkLayerImpl) recordCapturedEqualMarks(captured []capturedChunk, versions map[uint64]uint64, head chunkHead) {
-	l.stMu.Lock()
-	defer l.stMu.Unlock()
 	for _, c := range captured {
-		ref, had := head.Chunks[c.idx]
-		if c.zero && !had || unchangedFromHead(c, ref, had) {
-			if v, ok := versions[c.idx]; ok && l.chunkVersion(c.idx) == v {
-				l.filledClean[c.idx] = filledMark{version: v, ref: ref}
-			}
+		if v, ok := versions[c.idx]; ok {
+			c.version = v
+			l.markEqualNow(c, head)
 		}
 	}
 }
