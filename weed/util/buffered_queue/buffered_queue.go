@@ -98,6 +98,9 @@ func (q *BufferedQueue[T]) Dequeue() (T, bool) {
 	q.maybeAdjustHeadIndex()
 
 	job := q.head.items[q.head.headIndex]
+	// Do not retain references in recycled chunks.
+	var zero T
+	q.head.items[q.head.headIndex] = zero
 	q.head.headIndex++
 	q.count--
 
