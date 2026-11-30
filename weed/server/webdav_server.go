@@ -405,6 +405,8 @@ type WebDavFile struct {
 	reader           *filer.ChunkReadAt
 	bufWriter        *buffered_writer.BufferedWriteCloser
 	ctx              context.Context
+	created          bool  // this open created or replaced the entry, so a failed upload removes it
+	createdTsNs      int64 // commit stamp of that entry; a version another writer stored is kept
 }
 
 func NewWebDavFileSystem(option *WebDavOption) (webdav.FileSystem, error) {
@@ -559,7 +561,7 @@ func (fs *WebDavFileSystem) OpenFile(ctx context.Context, fullFilePath string, f
 					Name:        name,
 					IsDirectory: perm&os.ModeDir > 0,
 					Attributes: &filer_pb.FuseAttributes{
-						Mtime:    0,
+						Mtime:    time.Now().Unix(),
 						Crtime:   time.Now().Unix(),
 						FileMode: uint32(perm),
 						Uid:      fs.option.Uid,
@@ -594,6 +596,8 @@ func (fs *WebDavFileSystem) OpenFile(ctx context.Context, fullFilePath string, f
 			isDirectory: false,
 			bufWriter:   buffered_writer.NewBufferedWriteCloser(fs.option.MaxMB * 1024 * 1024),
 			ctx:         ctx,
+			created:     true,
+			createdTsNs: resp.GetMetadataEvent().GetEventNotification().GetNewEntry().GetCommitTsNs(),
 		}, nil
 	}
 
@@ -858,9 +862,11 @@ func (f *WebDavFile) Write(buf []byte) (int, error) {
 			chunk, flushErr = f.saveDataAsChunk(util.NewBytesReader(data), f.name, offset, time.Now().UnixNano(), uint64(len(data)))
 
 			if flushErr != nil {
-				if f.entry.Attributes.Mtime == 0 {
-					if err := f.fs.removeAll(ctx, f.name, false); err != nil {
-						glog.Errorf("bufWriter.Flush remove file error: %+v", f.name)
+				if f.created {
+					if stored, _, _, _ := filer_pb.GetEntry(ctx, f.fs, fullPath); stored != nil && stored.CommitTsNs == f.createdTsNs {
+						if err := f.fs.removeAll(ctx, f.name, false); err != nil {
+							glog.Errorf("bufWriter.Flush remove file error: %+v", f.name)
+						}
 					}
 				}
 				return fmt.Errorf("%s upload result: %v", f.name, flushErr)
