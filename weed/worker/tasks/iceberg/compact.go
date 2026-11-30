@@ -137,7 +137,7 @@ func (h *Handler) compactDataFiles(
 		// predicate so out-of-scope deletes don't affect the merge.
 		var posDeleteEntries, eqDeleteEntries []iceberg.ManifestEntry
 		for _, entry := range allDeleteEntries {
-			if entry.DataFile().FileFormat() == iceberg.PuffinFile {
+			if isPuffin(entry.DataFile()) {
 				continue
 			}
 			inScope, err := deleteInPredicateScope(entry, predicate, specsByID, schema)
@@ -766,6 +766,14 @@ func partitionKey(partition map[int]any) string {
 	return strings.Join(parts, "\x00")
 }
 
+// isPuffin reports whether a delete file is a Puffin deletion vector. The
+// format is compared without case: some writers (DuckDB among them) record
+// it as "puffin", as they record "parquet", while iceberg-go's constant is
+// "PUFFIN".
+func isPuffin(df iceberg.DataFile) bool {
+	return strings.EqualFold(string(df.FileFormat()), string(iceberg.PuffinFile))
+}
+
 // deletionVectorPaths names the data files a Puffin deletion-vector entry
 // covers, normalized to merge-time keys. Merging a covered file needs a
 // Puffin reader to apply the vector; without one the merge would resurrect
@@ -774,7 +782,7 @@ func deletionVectorPaths(entries []iceberg.ManifestEntry, bucketName, dataPath s
 	paths := make(map[string]bool)
 	for _, entry := range entries {
 		df := entry.DataFile()
-		if df.ContentType() != iceberg.EntryContentPosDeletes || df.FileFormat() != iceberg.PuffinFile {
+		if df.ContentType() != iceberg.EntryContentPosDeletes || !isPuffin(df) {
 			continue
 		}
 		ref := df.ReferencedDataFile()
@@ -820,7 +828,7 @@ func collectPositionDeletes(
 	result := make(map[string][]int64)
 	for _, entry := range deleteEntries {
 		df := entry.DataFile()
-		if df.ContentType() != iceberg.EntryContentPosDeletes || df.FileFormat() == iceberg.PuffinFile {
+		if df.ContentType() != iceberg.EntryContentPosDeletes || isPuffin(df) {
 			continue // Puffin is a deletion vector, not a row-level delete file
 		}
 		fileDeletes, err := readPositionDeleteFile(ctx, filerClient, bucketName, dataPath, entry.DataFile().FilePath())

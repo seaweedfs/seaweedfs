@@ -58,6 +58,56 @@ func TestDeletionVectorPathMatching(t *testing.T) {
 	}
 }
 
+// NewDataFileBuilder only takes iceberg-go's uppercase constant; wrap the
+// entry so it carries the spelling other writers record.
+type lowercasePuffinEntry struct{ iceberg.ManifestEntry }
+
+func (e lowercasePuffinEntry) DataFile() iceberg.DataFile {
+	return lowercasePuffinFile{e.ManifestEntry.DataFile()}
+}
+
+type lowercasePuffinFile struct{ iceberg.DataFile }
+
+func (f lowercasePuffinFile) FileFormat() iceberg.FileFormat { return "puffin" }
+
+// DuckDB records a deletion vector's format as "puffin", in lowercase. Such a
+// vector must still keep its data file out of compaction, and must never reach
+// the Parquet position-delete reader, which cannot read a Puffin file.
+func TestLowercasePuffinDeletionVector(t *testing.T) {
+	fs, client := startFakeFiler(t)
+	spec := *iceberg.UnpartitionedSpec
+	snapID := int64(1)
+
+	fs.putEntry("/buckets/test-bucket/ns/tbl/data", "dv.puffin",
+		&filer_pb.Entry{Name: "dv.puffin", Content: []byte("PFA1 not parquet")})
+	dfb, err := iceberg.NewDataFileBuilder(spec, iceberg.EntryContentPosDeletes,
+		"s3://test-bucket/ns/tbl/data/dv.puffin", iceberg.PuffinFile, map[int]any{}, nil, nil, 1, 16)
+	if err != nil {
+		t.Fatalf("build dv file: %v", err)
+	}
+	dfb.ReferencedDataFile("s3://test-bucket/ns/tbl/data/f1.parquet")
+	entry := lowercasePuffinEntry{iceberg.NewManifestEntry(iceberg.EntryStatusADDED, &snapID, nil, nil, dfb.Build())}
+	if got := entry.DataFile().FileFormat(); got != "puffin" {
+		t.Fatalf("format = %q, want the lowercase spelling", got)
+	}
+
+	paths, err := deletionVectorPaths([]iceberg.ManifestEntry{entry}, "test-bucket", "ns/tbl")
+	if err != nil {
+		t.Fatalf("deletionVectorPaths: %v", err)
+	}
+	if !paths["ns/tbl/data/f1.parquet"] {
+		t.Fatalf("dv paths = %v, want f1 covered by the lowercase vector", paths)
+	}
+
+	deletes, err := collectPositionDeletes(context.Background(), client, "test-bucket", "ns/tbl", []iceberg.ManifestEntry{entry})
+	if err != nil {
+		t.Fatalf("collectPositionDeletes read the vector as a Parquet delete file: %v", err)
+	}
+	if len(deletes) != 0 {
+		t.Fatalf("position deletes = %v, want none from a deletion vector", deletes)
+	}
+}
+
 // A Puffin deletion vector is not a Parquet position-delete file: it must not
 // reach readPositionDeleteFile, and the data file it covers must stay
 // uncompacted until something applies the vector. Other files still merge and
