@@ -189,8 +189,9 @@ func (s *Server) handleUpdateTable(w http.ResponseWriter, r *http.Request) {
 					authCtx = s3tables.WithTableStagedAt(authCtx, stagedAt)
 				}
 				// From here the commit creates the table, writing its metadata
-				// file before the create that authorizes it.
-				if authErr := s.authorizeCreateTable(authCtx, bucketARN, namespace, tableName, identityName, location); authErr != nil {
+				// file before the create that authorizes it. The gate takes a
+				// metadata file's location, as that create passes it.
+				if authErr := s.authorizeCreateTable(authCtx, bucketARN, namespace, tableName, identityName, location+"/metadata/v1.metadata.json"); authErr != nil {
 					writeManagerError(w, authErr)
 					return
 				}

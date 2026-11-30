@@ -837,3 +837,19 @@ func TestAStageAtItsNamePathCommitsBesideASameNameStage(t *testing.T) {
 		t.Errorf("commit at %s, want %s", committed.Metadata.Location, first.Metadata.Location)
 	}
 }
+
+// A stage whose location has a metadata segment of its own commits there.
+func TestAStageUnderAMetadataDirectoryCommits(t *testing.T) {
+	t.Setenv("ICEBERG_ENABLE_STAGE_CREATE", "true")
+	const bucket = "warehouse"
+	fc := newMemFiler()
+	seedNamespace(fc, bucket, "finance", "alice")
+	s := NewServer(fc, nil)
+	w := httptest.NewRecorder()
+	s.handleCreateTable(w, newCreateTableRequest(t, bucket, "finance", `{"name":"t","location":"s3://warehouse/finance/metadata/t","stage-create":true}`, "alice"))
+	staged := decodeCreated(t, w)
+	committed := decodeCreated(t, commitStage(t, s, bucket, "t", staged.Metadata.TableUUID))
+	if committed.Metadata.Location != staged.Metadata.Location {
+		t.Errorf("commit at %s, want %s", committed.Metadata.Location, staged.Metadata.Location)
+	}
+}
