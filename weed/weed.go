@@ -221,7 +221,9 @@ func exit() {
 	for _, f := range atexitFuncs {
 		f()
 	}
-	// os.Exit below skips main's deferred flush.
+	// os.Exit below skips main's deferred flush, and glog only flushes its
+	// files every 30s, so a short command would lose its log lines.
+	glog.Flush()
 	sentry.Flush(2 * time.Second)
 	os.Exit(exitStatus)
 }
