@@ -113,6 +113,10 @@ func (s *Server) handleCommitTransaction(w http.ResponseWriter, r *http.Request)
 			return
 		}
 	}
+	// the versions these commits replaced will not be read again
+	for i := range prepared {
+		tableMetadataCache.forget(bucketName, prepared[i].prevMetadataLoc)
+	}
 
 	w.WriteHeader(http.StatusNoContent)
 }
@@ -165,10 +169,11 @@ func (s *Server) prepareTableCommit(ctx context.Context, bucketName, bucketARN, 
 	}
 	var currentMetadata table.Metadata
 	if len(currentBytes) > 0 {
-		currentMetadata, err = table.ParseMetadataBytes(currentBytes)
-		if err != nil {
+		cached, parseErr := tableMetadataCache.parse(bucketName, getResp.MetadataLocation, currentBytes)
+		if parseErr != nil {
 			return nil, &icebergRequestError{http.StatusInternalServerError, "InternalServerError", "Failed to parse current metadata"}
 		}
+		currentMetadata = cached.parsed
 		if tableUUID == uuid.Nil {
 			tableUUID = currentMetadata.TableUUID()
 		}

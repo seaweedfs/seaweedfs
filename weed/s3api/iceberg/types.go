@@ -3,6 +3,7 @@
 package iceberg
 
 import (
+	"bytes"
 	"encoding/json"
 
 	"github.com/apache/iceberg-go"
@@ -105,6 +106,11 @@ type LoadTableResult struct {
 	Metadata           table.Metadata      `json:"metadata"`
 	Config             iceberg.Properties  `json:"config"`
 	StorageCredentials []StorageCredential `json:"storage-credentials,omitempty"`
+
+	// cached is the cache entry Metadata was parsed into. MarshalJSON uses
+	// its rendering only while Metadata is still that entry's own parsed
+	// metadata, so a filtered or replaced Metadata is always marshalled.
+	cached *cachedMetadata
 }
 
 // StorageCredential is one set of credentials scoped to a location prefix, as
@@ -128,23 +134,60 @@ type loadTableResultAlias struct {
 // responses for empty tables with errors like
 // "Cannot parse missing long current-snapshot-id".
 func (r LoadTableResult) MarshalJSON() ([]byte, error) {
-	metaBytes, err := json.Marshal(r.Metadata)
+	var metaBytes []byte
+	if r.cached.renders(r.Metadata) {
+		if b, err := r.cached.render(); err == nil {
+			metaBytes = b
+		}
+	}
+	if metaBytes == nil {
+		var err error
+		if metaBytes, err = json.Marshal(r.Metadata); err != nil {
+			return nil, err
+		}
+		metaBytes = ensureMetadataSpecCompliance(metaBytes)
+	}
+
+	// Assembled by hand rather than through json.Marshal of a struct holding
+	// metaBytes as a json.RawMessage: that validates and compacts the whole
+	// metadata document again, and so does the encoder calling this method,
+	// costing more than the rest of a load under a commit load. metaBytes is
+	// json.Marshal's own output (or a splice of it), already compact and
+	// HTML-escaped, so the bytes are the same (TestLoadTableResultMarshalBytes).
+	var buf bytes.Buffer
+	buf.Grow(len(metaBytes) + 512)
+	buf.WriteByte('{')
+	if r.MetadataLocation != "" {
+		loc, err := json.Marshal(r.MetadataLocation)
+		if err != nil {
+			return nil, err
+		}
+		buf.WriteString(`"metadata-location":`)
+		buf.Write(loc)
+		buf.WriteByte(',')
+	}
+	buf.WriteString(`"metadata":`)
+	if len(metaBytes) == 0 {
+		buf.WriteString("null")
+	} else {
+		buf.Write(metaBytes)
+	}
+	config, err := json.Marshal(r.Config)
 	if err != nil {
 		return nil, err
 	}
-	metaBytes = ensureMetadataSpecCompliance(metaBytes)
-
-	return json.Marshal(struct {
-		MetadataLocation   string              `json:"metadata-location,omitempty"`
-		Metadata           json.RawMessage     `json:"metadata"`
-		Config             iceberg.Properties  `json:"config"`
-		StorageCredentials []StorageCredential `json:"storage-credentials,omitempty"`
-	}{
-		MetadataLocation:   r.MetadataLocation,
-		Metadata:           metaBytes,
-		Config:             r.Config,
-		StorageCredentials: r.StorageCredentials,
-	})
+	buf.WriteString(`,"config":`)
+	buf.Write(config)
+	if len(r.StorageCredentials) > 0 {
+		creds, err := json.Marshal(r.StorageCredentials)
+		if err != nil {
+			return nil, err
+		}
+		buf.WriteString(`,"storage-credentials":`)
+		buf.Write(creds)
+	}
+	buf.WriteByte('}')
+	return buf.Bytes(), nil
 }
 
 // UnmarshalJSON implements custom unmarshaling for LoadTableResult

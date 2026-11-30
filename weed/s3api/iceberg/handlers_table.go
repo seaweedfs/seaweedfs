@@ -567,8 +567,11 @@ func (s *Server) buildLoadTableResult(r *http.Request, getResp s3tables.GetTable
 		return LoadTableResult{}, fmt.Errorf("load metadata for %s: %w", tableName, err)
 	}
 	var metadata table.Metadata
+	var cached *cachedMetadata
 	if len(metadataBytes) > 0 {
-		metadata, err = table.ParseMetadataBytes(metadataBytes)
+		if cached, err = tableMetadataCache.parse(bucketName, getResp.MetadataLocation, metadataBytes); err == nil {
+			metadata = cached.parsed
+		}
 		if err != nil {
 			glog.Warningf("Iceberg: Failed to parse persisted metadata for %s: %v", tableName, err)
 			// Attempt to reconstruct from IcebergMetadata if available, otherwise synthetic
@@ -595,7 +598,13 @@ func (s *Server) buildLoadTableResult(r *http.Request, getResp s3tables.GetTable
 		Metadata:           metadata,
 		Config:             config,
 		StorageCredentials: storageCredentials,
+		cached:             cached,
 	}, nil
+}
+
+// wantsRefsOnly reports ?snapshots=refs (applySnapshotsParam).
+func wantsRefsOnly(r *http.Request) bool {
+	return strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("snapshots")), "refs")
 }
 
 // applySnapshotsParam honours ?snapshots=refs, which asks for only the
@@ -603,7 +612,7 @@ func (s *Server) buildLoadTableResult(r *http.Request, getResp s3tables.GetTable
 // long snapshot history they will not read. Anything else, including the
 // default, returns the metadata untouched.
 func applySnapshotsParam(r *http.Request, metadata table.Metadata) (table.Metadata, error) {
-	if !strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("snapshots")), "refs") {
+	if !wantsRefsOnly(r) {
 		return metadata, nil
 	}
 	if metadata == nil {

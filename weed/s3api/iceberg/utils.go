@@ -114,6 +114,19 @@ func wantsVendedCredentials(r *http.Request) bool {
 // us and the client must key on that header and not on the URL alone.
 func writeLoadResult(w http.ResponseWriter, status int, v interface{}) {
 	w.Header().Set("Vary", accessDelegationHeader)
+	if result, ok := v.(LoadTableResult); ok {
+		// json.Marshal would call MarshalJSON and then validate and compact
+		// its output, the whole metadata document, once more. Encoded before
+		// the status is sent, so a failure is a 500, not an empty 200.
+		data, err := result.MarshalJSON()
+		if err != nil {
+			glog.Errorf("Iceberg: failed to encode response: %v", err)
+			writeError(w, http.StatusInternalServerError, "InternalServerError", "Failed to encode table metadata")
+			return
+		}
+		writeJSONBytes(w, status, data)
+		return
+	}
 	writeJSON(w, status, v)
 }
 
@@ -129,6 +142,13 @@ func writeJSON(w http.ResponseWriter, status int, v interface{}) {
 		}
 		w.Write(data)
 	}
+}
+
+// writeJSONBytes writes an already encoded JSON response.
+func writeJSONBytes(w http.ResponseWriter, status int, data []byte) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	w.Write(data)
 }
 
 // writeError writes an Iceberg error response.
