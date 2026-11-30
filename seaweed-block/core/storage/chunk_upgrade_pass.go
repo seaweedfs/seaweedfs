@@ -1,0 +1,257 @@
+package storage
+
+import (
+	"context"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"hash/crc32"
+	"os"
+	"path/filepath"
+	"sync"
+	"time"
+)
+
+// The first compare after an upgrade, as a pass that survives restarts. After
+// the upgrade every local chunk's hash is unknown; the pass walks the chunks
+// in order with a cursor and compares each with HEAD. Its cursor is persisted
+// only after the pages of every chunk behind it, a restart continues at the
+// persisted cursor, and a page rebuilt after damage moves the cursor back to
+// its first chunk.
+
+// upgradePassOperation names the pass in a refusal and in status.
+const upgradePassOperation = "upgrade_compare"
+
+// ErrUpgradePassInProgress refuses a request that needs every chunk's hash
+// known (a snapshot, a backup, a cut, a clean detach) while the pass runs.
+// It is answered at once, with the pass's progress; nothing is lost and the
+// request is repeated later.
+type ErrUpgradePassInProgress struct {
+	Compared uint64 // chunks compared by this pass (completed units only)
+	Total    uint64 // chunks the pass walks
+	Cursor   uint64 // the persisted cursor
+}
+
+func (e *ErrUpgradePassInProgress) Error() string {
+	return fmt.Sprintf("in_progress: %s compared %d of %d chunks (cursor %d); kept: true", upgradePassOperation, e.Compared, e.Total, e.Cursor)
+}
+
+// upgradePassPages is the pass's view of the record pages: the pages of every
+// chunk below end are written durably before the call returns.
+type upgradePassPages interface {
+	WriteThrough(end uint64) error
+}
+
+// upgradePassCompare compares one chunk with HEAD and applies the result to
+// its state (equal: its hash is HEAD's; different: it stays a candidate). It
+// reports whether the chunk was unknown, so that only real work counts.
+type upgradePassCompare func(ctx context.Context, chunk uint64) (compared bool, err error)
+
+const upgradePassCursorName = "pass-cursor"
+
+var upgradePassCursorMagic = [8]byte{'S', 'W', 'U', 'P', 'C', 'U', 'R', '1'}
+
+type upgradePassCursor struct {
+	Epoch    uint64
+	Next     uint64 // every chunk below Next has been compared and its page written
+	Compared uint64
+}
+
+func encodeUpgradePassCursor(c upgradePassCursor) []byte {
+	le := binary.LittleEndian
+	b := append([]byte(nil), upgradePassCursorMagic[:]...)
+	b = le.AppendUint64(b, c.Epoch)
+	b = le.AppendUint64(b, c.Next)
+	b = le.AppendUint64(b, c.Compared)
+	return le.AppendUint32(b, crc32.Checksum(b, crc32cTable))
+}
+
+func decodeUpgradePassCursor(b []byte) (upgradePassCursor, error) {
+	le := binary.LittleEndian
+	if len(b) != 8+24+4 || [8]byte(b[:8]) != upgradePassCursorMagic ||
+		crc32.Checksum(b[:32], crc32cTable) != le.Uint32(b[32:]) {
+		return upgradePassCursor{}, errChunkRecordCheck
+	}
+	return upgradePassCursor{Epoch: le.Uint64(b[8:]), Next: le.Uint64(b[16:]), Compared: le.Uint64(b[24:])}, nil
+}
+
+// readUpgradePassCursor reads the persisted cursor for epoch. A missing or
+// damaged cursor, or one of another epoch, starts the pass at chunk 0: that
+// repeats work, never skips it.
+func readUpgradePassCursor(dir string, epoch uint64) (upgradePassCursor, error) {
+	b, err := os.ReadFile(filepath.Join(dir, upgradePassCursorName))
+	if errors.Is(err, os.ErrNotExist) {
+		return upgradePassCursor{Epoch: epoch}, nil
+	}
+	if err != nil {
+		return upgradePassCursor{}, fmt.Errorf("storage: upgrade pass: %w", err)
+	}
+	c, err := decodeUpgradePassCursor(b)
+	if err != nil || c.Epoch != epoch {
+		return upgradePassCursor{Epoch: epoch}, nil
+	}
+	return c, nil
+}
+
+// upgradePass runs the pass. Its fields after construction are guarded by mu.
+type upgradePass struct {
+	dir     string
+	chunks  uint64
+	pages   upgradePassPages
+	compare upgradePassCompare
+	// interval is the pause between two chunks (the rate limit); zero runs
+	// at full rate. persistEvery is how many chunks pass between two
+	// persisted cursors.
+	interval     time.Duration
+	persistEvery uint64
+
+	mu      sync.Mutex
+	cur     upgradePassCursor // the persisted cursor
+	next    uint64            // the next chunk to compare, in memory
+	done    bool
+	hurry   int // requests waiting: the pass runs at full rate
+	rewound bool
+}
+
+func newUpgradePass(dir string, epoch, chunks uint64, pages upgradePassPages, compare upgradePassCompare) (*upgradePass, error) {
+	c, err := readUpgradePassCursor(dir, epoch)
+	if err != nil {
+		return nil, err
+	}
+	if c.Next > chunks {
+		c = upgradePassCursor{Epoch: epoch}
+	}
+	return &upgradePass{dir: dir, chunks: chunks, pages: pages, compare: compare, persistEvery: 64,
+		cur: c, next: c.Next, done: c.Next == chunks}, nil
+}
+
+// Admit answers a request that needs every chunk's hash known: nil once the
+// pass has ended, else the typed refusal with its progress.
+func (p *upgradePass) Admit() error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.done {
+		return nil
+	}
+	return &ErrUpgradePassInProgress{Compared: p.cur.Compared, Total: p.chunks, Cursor: p.cur.Next}
+}
+
+// Hurry marks a request as waiting for the pass: it runs without its pause
+// until the returned function is called.
+func (p *upgradePass) Hurry() func() {
+	p.mu.Lock()
+	p.hurry++
+	p.mu.Unlock()
+	return func() {
+		p.mu.Lock()
+		p.hurry--
+		p.mu.Unlock()
+	}
+}
+
+// Rewind moves the cursor back to chunk (the first chunk of a page rebuilt
+// after damage) and persists it before returning: a rebuilt chunk is unknown
+// again, and a cursor past it would never compare it.
+func (p *upgradePass) Rewind(chunk uint64) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if chunk >= p.next && chunk >= p.cur.Next {
+		return nil
+	}
+	c := p.cur
+	if chunk < c.Next {
+		c.Next = chunk
+	}
+	if err := p.persistLocked(c); err != nil {
+		return err
+	}
+	p.next, p.done, p.rewound = c.Next, false, true
+	return nil
+}
+
+func (p *upgradePass) persistLocked(c upgradePassCursor) error {
+	if err := writeChunkRecordFile(p.dir, upgradePassCursorName, encodeUpgradePassCursor(c)); err != nil {
+		return err
+	}
+	p.cur = c
+	return nil
+}
+
+// advance persists the cursor at end: the pages of every chunk below end
+// first, then the cursor.
+func (p *upgradePass) advance(end, compared uint64) error {
+	if err := p.pages.WriteThrough(end); err != nil {
+		return err
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.rewound { // a rewind persisted a lower cursor meanwhile
+		return nil
+	}
+	c := p.cur
+	c.Next, c.Compared = end, c.Compared+compared
+	return p.persistLocked(c)
+}
+
+// Run walks the chunks from the cursor to the end. It returns when the pass
+// has ended, ctx ends, or a compare or a write fails; a later Run continues.
+func (p *upgradePass) Run(ctx context.Context) error {
+	var compared, since uint64
+	for {
+		p.mu.Lock()
+		if p.rewound {
+			p.rewound, compared, since = false, 0, 0
+		}
+		i, pause := p.next, p.interval
+		if p.hurry > 0 {
+			pause = 0
+		}
+		p.mu.Unlock()
+		if i >= p.chunks {
+			if err := p.advance(p.chunks, compared); err != nil {
+				return err
+			}
+			p.mu.Lock()
+			if !p.rewound {
+				p.done = true
+			}
+			again := p.rewound
+			p.mu.Unlock()
+			if again {
+				continue
+			}
+			return nil
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		did, err := p.compare(ctx, i)
+		if err != nil {
+			return err
+		}
+		if did {
+			compared++
+		}
+		since++
+		p.mu.Lock()
+		if !p.rewound {
+			p.next = i + 1
+		}
+		p.mu.Unlock()
+		if since >= p.persistEvery {
+			if err := p.advance(i+1, compared); err != nil {
+				return err
+			}
+			compared, since = 0, 0
+		}
+		if pause > 0 {
+			t := time.NewTimer(pause)
+			select {
+			case <-ctx.Done():
+				t.Stop()
+				return ctx.Err()
+			case <-t.C:
+			}
+		}
+	}
+}
