@@ -253,6 +253,10 @@ func (s *Server) handleUpdateTable(w http.ResponseWriter, r *http.Request) {
 			writeError(w, reqErr.status, reqErr.errType, reqErr.message)
 			return
 		}
+		if reqErr := refuseCatalogOnlyCommit(getResp, tableName); reqErr != nil {
+			writeError(w, reqErr.status, reqErr.errType, reqErr.message)
+			return
+		}
 
 		location := tableLocation(getResp, bucketName, namespace, tableName)
 		locBucket, locPath, locErr := parseS3Location(location)
