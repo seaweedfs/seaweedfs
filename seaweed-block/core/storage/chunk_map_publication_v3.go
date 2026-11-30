@@ -186,6 +186,12 @@ func openDescriptorMapV3(path string, selected descriptorV3, fallback *descripto
 }
 
 func openDescriptorMapV3Progress(path string, selected descriptorV3, fallback *descriptorV3, progress *recoveryReporter) (*chunkLSNMapV3, *chunkMapCandidateV3, error) {
+	return openDescriptorMapV3WithClose(path, selected, fallback, progress, (*chunkLSNMapV3).Close)
+}
+
+// The private closer seam permits cleanup faults without releasing a raw file
+// descriptor behind its owner's back. Production always uses the map's Close.
+func openDescriptorMapV3WithClose(path string, selected descriptorV3, fallback *descriptorV3, progress *recoveryReporter, closeMap func(*chunkLSNMapV3) error) (*chunkLSNMapV3, *chunkMapCandidateV3, error) {
 	if selected.MapRootLocator > math.MaxInt64-64 {
 		return nil, nil, ErrMapInvalid
 	}
@@ -216,7 +222,7 @@ func openDescriptorMapV3Progress(path string, selected descriptorV3, fallback *d
 			}
 		}
 		if err != nil {
-			return nil, nil, errors.Join(err, m.Close())
+			return nil, nil, errors.Join(err, closeMap(m))
 		}
 	}
 	return m, c, nil
