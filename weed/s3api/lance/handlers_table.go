@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables"
 )
 
@@ -127,11 +128,9 @@ func (s *Server) handleDeclareTable(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	location := strings.TrimSuffix(req.Location, "/")
-	if location == "" {
-		location = tableLocation(bucket, ns, name)
-	} else if err := confineLocation(bucket, location); err != nil {
-		writeError(w, r, http.StatusBadRequest, codeInvalidInput, err.Error())
+	location := tableLocation(bucket, ns, name)
+	if requested := strings.TrimSuffix(strings.TrimSpace(req.Location), "/"); requested != "" && requested != location {
+		writeError(w, r, http.StatusBadRequest, codeInvalidInput, s3tables.ErrClientTableLocation.Error())
 		return
 	}
 
@@ -419,6 +418,33 @@ func (s *Server) handleRegisterTable(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	default:
+		// an existing record, of any format and even one the caller cannot read, is left to createTable
+		recordErr := s.executeInternal(r, "GetTable", &s3tables.GetTableRequest{
+			TableBucketARN: bucketARN(bucket), Namespace: ns, Name: name,
+		}, &s3tables.GetTableResponse{})
+		if recordErr != nil && !isNotFound(recordErr) {
+			writeStorageError(w, r, recordErr)
+			return
+		}
+		if recordErr != nil {
+			// a register of a new name needs an existing dataset; authorize before probing the location
+			if authErr := s.manager(r).AuthorizeCreateTable(r.Context(), s.filerClient, &s3tables.CreateTableRequest{
+				TableBucketARN: bucketARN(bucket), Namespace: ns, Name: name, Format: s3tables.FormatLance,
+				MetadataLocation: location,
+			}, s3_constants.GetIdentityNameFromContext(r)); authErr != nil {
+				writeStorageError(w, r, authErr)
+				return
+			}
+			versions, lookupErr := s.lookupEntry(r, datasetDir(location), versionsDir)
+			if lookupErr != nil {
+				writeError(w, r, http.StatusInternalServerError, codeInternal, lookupErr.Error())
+				return
+			}
+			if versions == nil || !versions.IsDirectory {
+				writeError(w, r, http.StatusBadRequest, codeInvalidInput, "location holds no Lance dataset (no "+versionsDir+"/): register points a name at an existing dataset")
+				return
+			}
+		}
 		if location, err = s.createTable(r, bucket, ns, name, location); err != nil {
 			writeStorageError(w, r, err)
 			return
@@ -652,6 +678,7 @@ func (s *Server) createTable(r *http.Request, bucket string, ns []string, name, 
 		// is the dataset root itself.
 		MetadataLocation: location,
 	}
+	r = r.WithContext(s3tables.WithCatalogAssignedLocation(r.Context()))
 	var resp s3tables.CreateTableResponse
 	if err := s.execute(r, "CreateTable", req, &resp); err != nil {
 		return "", err

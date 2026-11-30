@@ -39,7 +39,7 @@ func seedView(t *testing.T, fs *s3tablestest.MemFiler, name string) {
 
 func runRenameView(t *testing.T, m *Manager, fs *s3tablestest.MemFiler, sourceName, destName string) error {
 	t.Helper()
-	return m.Execute(context.Background(), NewManagerClient(fs.Client), "RenameView", &RenameTableRequest{
+	return m.Execute(assignedCtx(), NewManagerClient(fs.Client), "RenameView", &RenameTableRequest{
 		TableBucketARN:  mustBucketARN(t),
 		SourceNamespace: []string{"ns"},
 		SourceName:      sourceName,
@@ -148,7 +148,7 @@ func TestRenameViewAuthorizesAgainstTheViewARN(t *testing.T) {
 	require.NotNil(t, namespace)
 	namespace.Extended[ExtendedKeyPolicy] = []byte(namespacePolicy)
 
-	err := m.Execute(context.Background(), NewManagerClient(fs.Client), "RenameView", &RenameTableRequest{
+	err := m.Execute(assignedCtx(), NewManagerClient(fs.Client), "RenameView", &RenameTableRequest{
 		TableBucketARN:  mustBucketARN(t),
 		SourceNamespace: []string{"ns"},
 		SourceName:      "v",

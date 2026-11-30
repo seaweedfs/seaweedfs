@@ -1,7 +1,6 @@
 package s3tables
 
 import (
-	"context"
 	"encoding/json"
 	"testing"
 
@@ -43,7 +42,7 @@ func TestUpdateTableRejectsLostUpdate(t *testing.T) {
 	}
 
 	loserLocation := "s3://" + renameTestBucket + "/ns/t/metadata/v4-loser.metadata.json"
-	err := m.Execute(context.Background(), NewManagerClient(fs.Client), "UpdateTable",
+	err := m.Execute(assignedCtx(), NewManagerClient(fs.Client), "UpdateTable",
 		updateTableRequest(t, loserLocation, 4), nil, "")
 
 	require.Error(t, err)
@@ -71,7 +70,7 @@ func TestUpdateTableRejectsWhenTheAuthorizingPolicyChanges(t *testing.T) {
 	}
 
 	location := "s3://" + renameTestBucket + "/ns/t/metadata/v4.metadata.json"
-	err := m.Execute(context.Background(), NewManagerClient(fs.Client), "UpdateTable",
+	err := m.Execute(assignedCtx(), NewManagerClient(fs.Client), "UpdateTable",
 		updateTableRequest(t, location, 4), nil, "")
 
 	require.Error(t, err)
@@ -88,7 +87,7 @@ func TestUpdateTableAppliesWithoutContention(t *testing.T) {
 	fs, m := startRenameManager(t)
 
 	location := "s3://" + renameTestBucket + "/ns/t/metadata/v4.metadata.json"
-	require.NoError(t, m.Execute(context.Background(), NewManagerClient(fs.Client), "UpdateTable",
+	require.NoError(t, m.Execute(assignedCtx(), NewManagerClient(fs.Client), "UpdateTable",
 		updateTableRequest(t, location, 4), nil, ""))
 
 	got, err := runGetTable(t, m, fs, "ns", "t")

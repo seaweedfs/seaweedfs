@@ -23,6 +23,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 )
 
 // memFiler is a minimal in-memory SeaweedFilerClient backing the view handlers
@@ -59,7 +60,7 @@ func (m *memFiler) LookupDirectoryEntry(_ context.Context, in *filer_pb.LookupDi
 	if !ok {
 		return nil, filer_pb.ErrNotFound
 	}
-	return &filer_pb.LookupDirectoryEntryResponse{Entry: entry}, nil
+	return &filer_pb.LookupDirectoryEntryResponse{Entry: proto.Clone(entry).(*filer_pb.Entry)}, nil
 }
 
 func (m *memFiler) CreateEntry(_ context.Context, in *filer_pb.CreateEntryRequest, _ ...grpc.CallOption) (*filer_pb.CreateEntryResponse, error) {
@@ -91,6 +92,13 @@ func (m *memFiler) DeleteEntry(_ context.Context, in *filer_pb.DeleteEntryReques
 }
 
 func (m *memFiler) UpdateEntry(_ context.Context, in *filer_pb.UpdateEntryRequest, _ ...grpc.CallOption) (*filer_pb.UpdateEntryResponse, error) {
+	if entry, ok := m.entries[path.Join(in.Directory, in.Entry.Name)]; ok {
+		for key, want := range in.ExpectedExtended {
+			if string(entry.Extended[key]) != string(want) {
+				return nil, status.Errorf(codes.FailedPrecondition, "%s: %s changed", path.Join(in.Directory, in.Entry.Name), key)
+			}
+		}
+	}
 	m.entries[path.Join(in.Directory, in.Entry.Name)] = in.Entry
 	return &filer_pb.UpdateEntryResponse{}, nil
 }

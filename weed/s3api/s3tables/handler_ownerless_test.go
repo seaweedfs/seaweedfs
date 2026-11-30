@@ -1,7 +1,6 @@
 package s3tables
 
 import (
-	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -32,7 +31,7 @@ func TestCreateNamespaceOnAnOwnerlessBucket(t *testing.T) {
 		body, err := json.Marshal(request)
 		require.NoError(t, err)
 		identity := &testIdentity{Name: "outsider", Account: &testIdentityAccount{Id: "outsider"}, Actions: []string{"Read"}}
-		req, err := newManagerRequest(s3_constants.SetIdentityInContext(context.Background(), identity), "CreateNamespace", body, "outsider")
+		req, err := newManagerRequest(s3_constants.SetIdentityInContext(assignedCtx(), identity), "CreateNamespace", body, "outsider")
 		require.NoError(t, err)
 
 		recorder := httptest.NewRecorder()
@@ -52,7 +51,7 @@ func TestCreateNamespaceOnAnOwnerlessBucket(t *testing.T) {
 		body, err := json.Marshal(request)
 		require.NoError(t, err)
 		identity := &testIdentity{Name: "svc", Account: &testIdentityAccount{Id: "svc"}, Actions: []string{"Read"}}
-		req, err := newManagerRequest(s3_constants.SetIdentityInContext(context.Background(), identity), "CreateNamespace", body, "svc")
+		req, err := newManagerRequest(s3_constants.SetIdentityInContext(assignedCtx(), identity), "CreateNamespace", body, "svc")
 		require.NoError(t, err)
 
 		recorder := httptest.NewRecorder()
@@ -73,7 +72,7 @@ func TestCreateNamespaceOnAnOwnerlessBucket(t *testing.T) {
 		body, err := json.Marshal(request)
 		require.NoError(t, err)
 		identity := &testIdentity{Name: "admin", Account: &testIdentityAccount{Id: s3_constants.AccountAdminId}, Actions: []string{"Admin"}}
-		req, err := newManagerRequest(s3_constants.SetIdentityInContext(context.Background(), identity), "CreateNamespace", body, "admin")
+		req, err := newManagerRequest(s3_constants.SetIdentityInContext(assignedCtx(), identity), "CreateNamespace", body, "admin")
 		require.NoError(t, err)
 
 		recorder := httptest.NewRecorder()

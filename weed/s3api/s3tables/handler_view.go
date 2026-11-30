@@ -29,6 +29,10 @@ func (h *S3TablesHandler) handleCreateView(w http.ResponseWriter, r *http.Reques
 		h.writeError(w, http.StatusBadRequest, ErrCodeInvalidRequest, "tableBucketARN is required")
 		return fmt.Errorf("tableBucketARN is required")
 	}
+	if req.MetadataLocation != "" && !catalogAssignedLocation(r.Context()) {
+		h.writeError(w, http.StatusBadRequest, ErrCodeInvalidRequest, ErrClientTableLocation.Error())
+		return ErrClientTableLocation
+	}
 
 	namespaceName, err := validateNamespace(req.Namespace)
 	if err != nil {
@@ -571,9 +575,8 @@ func (h *S3TablesHandler) handleUpdateView(w http.ResponseWriter, r *http.Reques
 	newRoot := CatalogRecordRoot(target.bucketName, viewPath, req.MetadataLocation, metadata.WarehouseLocation)
 	movesRoot := req.MetadataLocation != "" && newRoot != metadata.root(target.bucketName, viewPath)
 	if movesRoot {
-		if err := h.refuseClaimedLocation(w, r, filerClient, target.bucketName, viewPath, newRoot); err != nil {
-			return err
-		}
+		h.writeError(w, http.StatusBadRequest, ErrCodeInvalidRequest, ErrLocationMove.Error())
+		return ErrLocationMove
 	}
 	if req.MetadataLocation != "" {
 		metadata.MetadataLocation = req.MetadataLocation

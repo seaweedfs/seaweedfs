@@ -85,12 +85,14 @@ func TestUpdateAfterRenameAcrossNamespacesRefusesAnotherTablesDirectory(t *testi
 	require.Error(t, err)
 	require.Contains(t, s3TablesErrorText(err), "must be within namespace ns2")
 
-	// One the current namespace holds: inside the namespace, but claimed.
+	// One the current namespace holds: inside the namespace, but another root.
+	// The catalog refuses every update that moves a record's root, before it
+	// looks at who holds the new one (ErrLocationMove).
 	fs, m = renamedAcrossNamespaces(t)
 	seedRenameTable(t, fs, "ns2", "w")
 	err = updateTableAt(context.Background(), t, m, fs, "ns2", "s3://"+renameTestBucket+"/ns2/w/metadata/v9.metadata.json")
 	require.Error(t, err)
-	require.Contains(t, s3TablesErrorText(err), ErrCodeConflict+": location is in use")
+	require.Contains(t, s3TablesErrorText(err), ErrLocationMove.Error())
 }
 
 // A table created under the renamed table's old name has its entry on that
@@ -128,9 +130,15 @@ func TestUpdateRefusesADirectoryOutsideTheNamespaceThatAnotherTableShares(t *tes
 	require.Contains(t, s3TablesErrorText(err), "must be within namespace ns2")
 }
 
+// The catalog refuses every update that moves a record's root (ErrLocationMove):
+// a renamed table keeps committing under the directory it has
+// (TestUpdateAfterRenameAcrossNamespacesKeepsItsDirectory) and does not move
+// into its new namespace, where its older snapshots' files are not.
 func TestUpdateAfterRenameAcrossNamespacesMayMoveIntoItsNamespace(t *testing.T) {
 	fs, m := renamedAcrossNamespaces(t)
-	require.NoError(t, updateTableAt(context.Background(), t, m, fs, "ns2", "s3://"+renameTestBucket+"/ns2/t-moved/metadata/v4.metadata.json"))
+	err := updateTableAt(context.Background(), t, m, fs, "ns2", "s3://"+renameTestBucket+"/ns2/t-moved/metadata/v4.metadata.json")
+	require.Error(t, err)
+	require.Contains(t, s3TablesErrorText(err), ErrLocationMove.Error())
 }
 
 func TestUpdateStillConfinesAMoveToTheTablesNamespace(t *testing.T) {
@@ -146,7 +154,7 @@ func TestUpdateLocationIsCheckedAfterAuthorization(t *testing.T) {
 	m.SetTrusted(false)
 	m.SetDefaultAllow(false)
 	stranger := &testIdentity{Name: "stranger", Account: &testIdentityAccount{Id: "stranger"}}
-	ctx := s3_constants.SetIdentityInContext(context.Background(), stranger)
+	ctx := s3_constants.SetIdentityInContext(assignedCtx(), stranger)
 
 	err := updateTableAt(ctx, t, m, fs, "ns2", "s3://"+renameTestBucket+"/ns/elsewhere/metadata/v4.metadata.json")
 	require.Error(t, err)
@@ -159,14 +167,14 @@ func renameViewAcrossNamespaces(t *testing.T) (*s3tablestest.MemFiler, *Manager)
 	fs, m := startRenameManager(t)
 	seedView(t, fs, "v")
 	addRenameNamespace(t, fs, "ns2")
-	require.NoError(t, m.Execute(context.Background(), NewManagerClient(fs.Client), "RenameView", &RenameTableRequest{
+	require.NoError(t, m.Execute(assignedCtx(), NewManagerClient(fs.Client), "RenameView", &RenameTableRequest{
 		TableBucketARN: mustBucketARN(t), SourceNamespace: []string{"ns"}, SourceName: "v", DestNamespace: []string{"ns2"}, DestName: "v",
 	}, nil, ""))
 	return fs, m
 }
 
 func updateViewAt(t *testing.T, m *Manager, fs *s3tablestest.MemFiler, location string) error {
-	return m.Execute(context.Background(), NewManagerClient(fs.Client), "UpdateView", &UpdateViewRequest{TableBucketARN: mustBucketARN(t),
+	return m.Execute(assignedCtx(), NewManagerClient(fs.Client), "UpdateView", &UpdateViewRequest{TableBucketARN: mustBucketARN(t),
 		Namespace: []string{"ns2"}, Name: "v", MetadataVersion: 2, MetadataLocation: location}, nil, "")
 }
 

@@ -2,11 +2,13 @@ package leveldb
 
 import (
 	"context"
+	"errors"
 	"math"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
@@ -273,5 +275,31 @@ func TestUnavailableDatabaseFailsListAndDelete(t *testing.T) {
 	}
 	if err := store.DeleteFolderChildren(ctx, "/dir"); err == nil {
 		t.Fatal("delete children on a closed database succeeded")
+	}
+}
+
+// leveldb3 keeps each bucket in a database of its own and drops it whole when
+// the bucket is deleted. A non-recursive delete of a bucket that still holds
+// objects must be refused all the same, as on the other stores, and leave the
+// objects where they are.
+func TestNonRecursiveDeleteOfNonEmptyBucketIsRefused(t *testing.T) {
+	testFiler := filer.NewFiler(pb.ServerDiscovery{}, nil, "", "", "", "", "", 255, nil)
+	testFiler.DirBucketsPath = "/buckets"
+	store := &LevelDB3Store{}
+	store.initialize(t.TempDir())
+	testFiler.SetStore(store)
+	ctx := context.Background()
+
+	object := util.FullPath("/buckets/photos/2026/cat.jpg")
+	if err := testFiler.CreateEntry(ctx, &filer.Entry{FullPath: object, Attr: filer.Attr{Mode: 0644}}, nil, false, false, nil, false, testFiler.MaxFilenameLength); err != nil {
+		t.Fatalf("create %s: %v", object, err)
+	}
+
+	err := testFiler.DeleteEntryMetaAndData(ctx, "/buckets/photos", false, false, true, false, nil, time.Time{})
+	if !errors.Is(err, filer.ErrNonEmptyFolder) {
+		t.Fatalf("non-recursive delete of a non-empty bucket = %v, want ErrNonEmptyFolder", err)
+	}
+	if _, err := testFiler.FindEntry(ctx, object); err != nil {
+		t.Fatalf("%s after the refused delete: %v", object, err)
 	}
 }

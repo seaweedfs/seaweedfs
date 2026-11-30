@@ -20,7 +20,7 @@ func TestTagOperationsKeepToTheBoundBucket(t *testing.T) {
 	tableARN, err := BuildTableARN(DefaultRegion, DefaultAccountID, renameTestBucket, "ns", "t")
 	require.NoError(t, err)
 	var bucket GetTableBucketResponse
-	require.NoError(t, m.Execute(context.Background(), client, "GetTableBucket",
+	require.NoError(t, m.Execute(assignedCtx(), client, "GetTableBucket",
 		&GetTableBucketRequest{TableBucketARN: mustBucketARN(t)}, &bucket, ""))
 	bound := WithTableBucketCreatedAt(context.Background(), bucket.CreatedAt)
 	stale := WithTableBucketCreatedAt(context.Background(), bucket.CreatedAt.Add(-time.Hour))

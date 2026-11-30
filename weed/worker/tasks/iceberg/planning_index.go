@@ -30,6 +30,9 @@ type planningIndex struct {
 type planningIndexCompaction struct {
 	ConfigHash string `json:"configHash"`
 	Eligible   bool   `json:"eligible"`
+	// RecheckAfterMs: an open time partition was held back (spatial_open.go) and is released then; past it the cached answer
+	// is stale even when the table has not changed
+	RecheckAfterMs int64 `json:"recheckAfterMs,omitempty"`
 }
 
 type planningIndexRewriteManifests struct {
@@ -158,6 +161,9 @@ func (idx *planningIndex) compactionEligible(config Config) (bool, bool) {
 	if idx.Compaction.ConfigHash != compactionPlanningConfigHash(config) {
 		return false, false
 	}
+	if idx.Compaction.RecheckAfterMs > 0 && time.Now().UnixMilli() >= idx.Compaction.RecheckAfterMs {
+		return false, false
+	}
 	return idx.Compaction.Eligible, true
 }
 
@@ -172,9 +178,14 @@ func (idx *planningIndex) rewriteManifestsEligible(config Config) (bool, bool) {
 }
 
 func compactionPlanningConfigHash(config Config) string {
-	return fmt.Sprintf("target=%d|min=%d|delratio=%d|applydeletes=%t|strategy=%s|sortcap=%d",
+	// The open-partition hold and grace change which bins are eligible, and so does the spatial plan (its sort cap and
+	// file order), so a cached answer must not survive a change of any of them. A change of the table property
+	// seaweedfs.compaction.spatial-column is not seen here: the index is keyed on the snapshot, so that waits for the
+	// next write.
+	return fmt.Sprintf("target=%d|min=%d|delratio=%d|applydeletes=%t|strategy=%s|sortcap=%d|hold=%t|grace=%d|spatial=%t",
 		config.TargetFileSizeBytes, config.MinInputFiles, config.DeleteRatioThresholdPercent, config.ApplyDeletes,
-		config.RewriteStrategy, config.SortMaxInputBytes)
+		config.RewriteStrategy, config.SortMaxInputBytes,
+		config.SpatialHoldOpenPartitions, int64(config.SpatialOpenPartitionGrace/time.Second), config.SpatialClustering)
 }
 
 func operationRequested(ops []string, wanted string) bool {
@@ -226,13 +237,16 @@ func buildPlanningIndexFromManifests(
 	}
 
 	if operationRequested(ops, "compact") {
-		eligible, err := hasEligibleCompaction(ctx, filerClient, bucketName, dataPath, manifests, config, meta, nil)
+		eligible, release, err := compactionEligibility(ctx, filerClient, bucketName, dataPath, manifests, config, meta, nil)
 		if err != nil {
 			return nil, err
 		}
 		index.Compaction = &planningIndexCompaction{
 			ConfigHash: compactionPlanningConfigHash(config),
 			Eligible:   eligible,
+		}
+		if !release.IsZero() {
+			index.Compaction.RecheckAfterMs = release.UnixMilli()
 		}
 	}
 

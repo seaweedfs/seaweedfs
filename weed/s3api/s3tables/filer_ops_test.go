@@ -120,7 +120,7 @@ func TestDeleteTableBucketReportsRejectedDirectoryDelete(t *testing.T) {
 
 	m := NewManager()
 	m.SetTrusted(true)
-	err = m.Execute(context.Background(), NewManagerClient(fs.Client), "DeleteTableBucket",
+	err = m.Execute(assignedCtx(), NewManagerClient(fs.Client), "DeleteTableBucket",
 		&DeleteTableBucketRequest{TableBucketARN: mustBucketARN(t)}, nil, "")
 
 	require.Error(t, err, "a bucket the filer refused to delete must not be reported as deleted")

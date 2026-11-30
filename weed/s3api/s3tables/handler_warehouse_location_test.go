@@ -133,7 +133,7 @@ func TestBackedOutCreateRemovesItsDirectory(t *testing.T) {
 
 func getTable(t *testing.T, m *Manager, fs *s3tablestest.MemFiler, bucketARN, name string, out *GetTableResponse) {
 	t.Helper()
-	require.NoError(t, m.Execute(context.Background(), NewManagerClient(fs.Client), "GetTable", &GetTableRequest{TableBucketARN: bucketARN, Namespace: []string{"ns"}, Name: name}, out, ""))
+	require.NoError(t, m.Execute(assignedCtx(), NewManagerClient(fs.Client), "GetTable", &GetTableRequest{TableBucketARN: bucketARN, Namespace: []string{"ns"}, Name: name}, out, ""))
 }
 
 type noListClient struct {
