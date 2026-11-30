@@ -162,3 +162,19 @@ func TestShutdownWaitsForDrainedPartitions(t *testing.T) {
 		t.Fatal("Shutdown returned before a drained partition flushed")
 	}
 }
+
+// Shutdown leaves partitions registered, so a drain that arrives while the
+// broker flushes shuts the same partition down again.
+func TestRemoveAfterShutdownWithSubscriber(t *testing.T) {
+	manager := NewLocalTopicManager()
+	tp := NewTopic("test", "drained-while-stopping")
+	partition := Partition{RingSize: 2520, RangeStart: 0, RangeStop: 2520}
+	p := NewLocalPartition(partition, 3600, nil, nil)
+	manager.AddLocalPartition(tp, p)
+	p.Subscribers.AddSubscriber("subscriber", NewLocalSubscriber())
+
+	manager.Shutdown()
+	if !manager.RemoveLocalPartition(tp, partition) {
+		t.Fatal("partition not removed")
+	}
+}

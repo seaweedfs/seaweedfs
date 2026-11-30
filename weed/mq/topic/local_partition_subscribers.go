@@ -16,6 +16,7 @@ type LocalSubscriber struct {
 	lastReceivedOffset int64 // accessed atomically - offset of last message received
 	lastAckedOffset    int64 // accessed atomically - offset of last message acknowledged
 	stopCh             chan struct{}
+	stopOnce           sync.Once
 }
 
 func NewLocalSubscriber() *LocalSubscriber {
@@ -30,7 +31,7 @@ func NewLocalSubscriber() *LocalSubscriber {
 	return subscriber
 }
 func (p *LocalSubscriber) SignalShutdown() {
-	close(p.stopCh)
+	p.stopOnce.Do(func() { close(p.stopCh) })
 }
 
 // UpdateLastSeen updates the last activity time for this subscriber
