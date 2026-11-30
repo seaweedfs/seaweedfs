@@ -249,11 +249,22 @@ func compactionOrderFor(meta table.Metadata, entries []iceberg.ManifestEntry, pl
 	return resolveCompactionOrder(meta, entries)
 }
 
-// keyedSchema is schema with the spatial key appended as its last column (a required int64).
-func keyedSchema(schema *parquet.Schema) *parquet.Schema {
+// keyedSchema is schema with the spatial key appended as its last column (a required int64), and the key column's
+// name: spatialKeyColumn, suffixed until no column of schema has it.
+func keyedSchema(schema *parquet.Schema) (*parquet.Schema, string) {
+	name := spatialKeyColumn
+	for taken := true; taken; {
+		taken = false
+		for _, f := range schema.Fields() {
+			if f.Name() == name {
+				name, taken = name+"_", true
+				break
+			}
+		}
+	}
 	fields := append(append([]parquet.Field{}, schema.Fields()...),
-		lineageField{Node: parquet.Leaf(parquet.Int64Type), name: spatialKeyColumn})
-	return parquet.NewSchema(schema.Name(), &orderedGroup{Node: schema, fields: fields})
+		lineageField{Node: parquet.Leaf(parquet.Int64Type), name: name})
+	return parquet.NewSchema(schema.Name(), &orderedGroup{Node: schema, fields: fields}), name
 }
 
 // geometryLeafIndex is the leaf index of the top-level column with the field id (or the name) in schema, -1 if none.

@@ -1638,8 +1638,9 @@ func mergeParquetFilesSorted(
 		}
 		keyer = &spatialKeyer{column: col, extent: extent}
 		keyColumn = len(outputSchema.Columns())
-		sortSchema = keyedSchema(outputSchema)
-		sortingColumns = []parquet.SortingColumn{parquet.Ascending(spatialKeyColumn)}
+		var keyName string
+		sortSchema, keyName = keyedSchema(outputSchema)
+		sortingColumns = []parquet.SortingColumn{parquet.Ascending(keyName)}
 	} else {
 		sortingColumns, err = rewritePlan.parquetSortingColumns(outputSchema)
 		if err != nil {

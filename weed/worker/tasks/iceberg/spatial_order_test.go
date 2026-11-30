@@ -446,3 +446,58 @@ func TestRowsPerRowGroupForSpatial(t *testing.T) {
 		}
 	}
 }
+
+// A geometry column whose Parquet name is the spatial key's: the key takes another name, and the rows still come
+// out in spatial order.
+func TestCompactSpatialKeyNameAvoidsATableColumn(t *testing.T) {
+	fs, client := startFakeFiler(t)
+	setup := tableSetup{BucketName: "tb", Namespace: "ns", TableName: "geo"}
+	files := scatteredGeoFiles(4, 300, 7)
+	for i := range files {
+		files[i].GeomName = spatialKeyColumn
+	}
+	populateGeoTable(t, fs, setup, files, geoTableOptions{})
+	result := compactGeo(t, client, setup, Config{SpatialClustering: true, SortBufferRows: minSortBufferRows})
+	if !strings.Contains(result, "compacted 4 files into 1") || !strings.Contains(result, "spatial (geom)") {
+		t.Fatalf("result %q", result)
+	}
+	for name, data := range compactedFiles(t, fs, setup) {
+		f, err := parquet.OpenFile(bytes.NewReader(data), int64(len(data)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		col := -1
+		for _, n := range []string{"geom", spatialKeyColumn} {
+			if leaf, ok := f.Schema().Lookup(n); ok {
+				col = leaf.ColumnIndex
+			}
+		}
+		if _, keyWritten := f.Schema().Lookup(spatialKeyColumn + "_"); col < 0 || keyWritten {
+			t.Fatalf("%s: columns %v", name, f.Schema().Columns())
+		}
+		reader := parquet.NewReader(f)
+		rows := make([]parquet.Row, 1200)
+		n, _ := reader.ReadRows(rows)
+		if n != 1200 {
+			t.Fatalf("%s: %d rows, want 1200", name, n)
+		}
+		world := geoBox4{-180, -90, 180, 90}
+		prev, descending := int64(-1), 0
+		for _, row := range rows[:n] {
+			var geom []byte
+			for _, v := range row {
+				if v.Column() == col && !v.IsNull() {
+					geom = v.ByteArray()
+				}
+			}
+			k := keyOfWKB(t, geom, world)
+			if k < prev {
+				descending++
+			}
+			prev = k
+		}
+		if descending != 0 {
+			t.Errorf("%s: %d descending steps in the spatial key", name, descending)
+		}
+	}
+}
