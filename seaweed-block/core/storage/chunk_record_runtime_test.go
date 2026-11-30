@@ -11,17 +11,52 @@ import (
 	"github.com/seaweedfs/seaweed-block/core/chunkkernel"
 )
 
-// waitFor bounds a test's wait on a channel.
-func waitFor[T any](t *testing.T, ch <-chan T, what string) T {
-	t.Helper()
+// waitBudget is how long a test may wait on one event: at most 10 s, and
+// never past the test's own deadline less a reserve for the cleanup.
+func waitBudget(t *testing.T) time.Duration {
+	budget := 10 * time.Second
+	if dl, ok := t.Deadline(); ok {
+		if left := time.Until(dl) - 5*time.Second; left < budget {
+			budget = max(left, 100*time.Millisecond)
+		}
+	}
+	return budget
+}
+
+// tryJoin waits for one value within the budget; false on a timeout.
+func tryJoin[T any](t *testing.T, ch <-chan T) (T, bool) {
 	select {
 	case v := <-ch:
-		return v
-	case <-time.After(10 * time.Second):
-		t.Fatalf("timed out waiting for %s", what)
+		return v, true
+	case <-time.After(waitBudget(t)):
 	}
 	var zero T
-	return zero
+	return zero, false
+}
+
+// waitFor bounds a test's wait on a channel and fails the test on a timeout.
+func waitFor[T any](t *testing.T, ch <-chan T, what string) T {
+	t.Helper()
+	v, ok := tryJoin(t, ch)
+	if !ok {
+		t.Fatalf("timed out waiting for %s", what)
+	}
+	return v
+}
+
+// joinAll is a cleanup's join: it attempts every pending join, then reports
+// each that timed out.
+func joinAll(t *testing.T, joins map[string]func() bool) {
+	t.Helper()
+	var missed []string
+	for what, join := range joins {
+		if !join() {
+			missed = append(missed, what)
+		}
+	}
+	if len(missed) != 0 {
+		t.Errorf("cleanup: timed out joining %v", missed)
+	}
 }
 
 func newTestRuntime(t *testing.T, chunks uint64, pos *uint64) *chunkRecordRuntime {
@@ -257,14 +292,16 @@ func TestRecordRuntimeEvictDuringAFlushLandsLast(t *testing.T) {
 	flushed, evicted := make(chan error, 1), make(chan error, 1)
 	go func() { flushed <- r.Flush() }()
 	evictStarted, flushJoined, evictJoined := false, false, false
-	t.Cleanup(func() { // release and join every worker not yet joined
+	t.Cleanup(func() { // release, then attempt every pending join before reporting
 		release.Do(func() { close(resume) })
+		joins := map[string]func() bool{}
 		if !flushJoined {
-			waitFor(t, flushed, "the flush")
+			joins["the flush"] = func() bool { _, ok := tryJoin(t, flushed); return ok }
 		}
 		if evictStarted && !evictJoined {
-			waitFor(t, evicted, "the evict")
+			joins["the evict"] = func() bool { _, ok := tryJoin(t, evicted); return ok }
 		}
+		joinAll(t, joins)
 	})
 	waitFor(t, parked, "the flush's snapshot")
 	evictStarted = true
@@ -338,14 +375,16 @@ func TestRecordRuntimePageWritersPublishInOrder(t *testing.T) {
 	aDone, bDone := make(chan error, 1), make(chan error, 1)
 	go func() { aDone <- r.WriteThrough(4) }()
 	bStarted, aJoined, bJoined := false, false, false
-	t.Cleanup(func() { // release and join every worker not yet joined
+	t.Cleanup(func() { // release, then attempt every pending join before reporting
 		release.Do(func() { close(resume) })
+		joins := map[string]func() bool{}
 		if !aJoined {
-			waitFor(t, aDone, "the first writer")
+			joins["the first writer"] = func() bool { _, ok := tryJoin(t, aDone); return ok }
 		}
 		if bStarted && !bJoined {
-			waitFor(t, bDone, "the second writer")
+			joins["the second writer"] = func() bool { _, ok := tryJoin(t, bDone); return ok }
 		}
+		joinAll(t, joins)
 	})
 	waitFor(t, parked, "the first writer's snapshot")
 	r.Apply(2, chunkkernel.Write, chunkkernel.Arg{Value: "all"}, nil) // chunk 2 U, after the snapshot
