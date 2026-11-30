@@ -26,7 +26,7 @@ core/geometry/volume_size_release_test.go
 docs/design/invariants.md
 internal/buildinfo/buildinfo.go
 scripts/refuse-lab-binary.sh'
-fail() { echo "lab-tag: $*"; exit 1; }
+fail() { echo "lab-tag: $*" >&2; exit 1; }
 [ -d "$root" ] || fail "no repository at $root"
 set +e
 hits=$(git -C "$root" grep -l -- "$tag")
@@ -44,21 +44,34 @@ while IFS= read -r f; do
 done <<< "$hits"
 [ -z "$bad" ] || fail "$tag named outside the allowlist:$bad"
 
-dockerfiles=$(cd "$root" && find deploy -type f -name 'Dockerfile*' | sort) || fail "cannot list deploy/"
+# read FILE: its whole content, once; a read that fails is a failure, never
+# "no match".
+read_file() { local c; c=$(cat -- "$root/$1") || fail "cannot read $1"; printf '%s\n' "$c"; }
+dockerfiles=$(cd "$root" && find deploy \( -type f -o -type l \) -name 'Dockerfile*' | sort) || fail "cannot list deploy/"
 [ -n "$dockerfiles" ] || fail "no image Dockerfile under deploy/"
 for d in $dockerfiles; do
-  [ -r "$root/$d" ] || fail "cannot read $d"
-  last=$(grep -n 'go build' "$root/$d" | tail -1 | cut -d: -f1 || true)
-  [ -n "$last" ] || continue
-  refuse=$(grep -n 'refuse-lab-binary.sh' "$root/$d" | tail -1 | cut -d: -f1 || true)
-  [ -n "$refuse" ] && [ "$refuse" -gt "$last" ] || fail "$d builds a binary without refusing a lab build after it (scripts/refuse-lab-binary.sh)"
+  body=$(read_file "$d") || exit 1
+  # The binaries it builds (go build ... -o /out/NAME), and the line of its
+  # last build. A recipe that builds nothing needs no refusal.
+  built=$(printf '%s\n' "$body" | grep -oE 'go build[^&\]*-o /out/[A-Za-z0-9_.-]+' | grep -oE '/out/[A-Za-z0-9_.-]+$' | sort -u) || true
+  [ -n "$built" ] || continue
+  last=$(printf '%s\n' "$body" | grep -nE 'go build' | tail -1 | cut -d: -f1)
+  # The refusal must be an executed RUN line (not a comment) after the last
+  # build, naming every binary the recipe builds.
+  refuse=$(printf '%s\n' "$body" | grep -nE '^RUN bash scripts/refuse-lab-binary\.sh( |$)' | tail -1) || fail "$d builds ${built//$'\n'/ } without a RUN of scripts/refuse-lab-binary.sh"
+  at=${refuse%%:*}
+  [ "$at" -gt "$last" ] || fail "$d runs the refusal before its last build"
+  for b in $built; do
+    case " ${refuse#*:} " in *" $b "*) ;; *) fail "$d does not refuse $b, which it builds" ;; esac
+  done
 done
-pub="$root/.github/workflows/publish-alpha-images.yml"
-[ -r "$pub" ] || fail "cannot read the publish workflow"
-! grep -q 'go build' "$pub" || fail "the publish workflow runs its own go build"
-files=$(grep -E '^[[:space:]]*file:' "$pub" | sed -E 's/^[[:space:]]*file:[[:space:]]*//') || fail "the publish workflow names no Dockerfile"
+pub=.github/workflows/publish-alpha-images.yml
+pubbody=$(read_file "$pub") || exit 1
+case "$pubbody" in *"go build"*) fail "the publish workflow runs its own go build" ;; esac
+files=$(printf '%s\n' "$pubbody" | grep -E '^[[:space:]]*file:' | sed -E 's/^[[:space:]]*file:[[:space:]]*//') || fail "the publish workflow names no Dockerfile"
 for f in $files; do
   printf '%s\n' "$dockerfiles" | grep -qxF -- "$f" || fail "the publish workflow builds from $f, not an image Dockerfile under deploy/"
-  grep -q 'refuse-lab-binary.sh' "$root/$f" || fail "the publish workflow builds from $f, which does not refuse a lab build"
+  fbody=$(read_file "$f") || exit 1
+  printf '%s\n' "$fbody" | grep -qE '^RUN bash scripts/refuse-lab-binary\.sh ' || fail "the publish workflow builds from $f, which does not run the refusal"
 done
 echo "lab-tag: clean"
