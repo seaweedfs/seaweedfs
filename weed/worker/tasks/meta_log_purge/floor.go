@@ -33,6 +33,7 @@ const (
 var cursorDirs = []string{
 	filer.DirectoryEtcSeaweedFS + "/filer_ttl",
 	dailyrun.CursorDir,
+	filer.SyncCursorDir,
 }
 
 // RetentionFloor reports how long the metadata log of the store behind client

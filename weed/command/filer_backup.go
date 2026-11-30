@@ -572,7 +572,8 @@ func runInitialSnapshot(
 		// still gets seeded (only its children would be skipped by the parent
 		// check).
 		if parent == filer.SystemLogDir || strings.HasPrefix(parent, filer.SystemLogDir+"/") ||
-			source == filer.SystemLogDir || strings.HasPrefix(source, filer.SystemLogDir+"/") {
+			source == filer.SystemLogDir || strings.HasPrefix(source, filer.SystemLogDir+"/") ||
+			isSyncCursor(sourceKey) {
 			return nil
 		}
 		if matchesExcludePath(parent, excludePaths) || matchesExcludePath(source, excludePaths) {

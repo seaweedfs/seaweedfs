@@ -2,6 +2,7 @@ package meta_log_purge
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -115,6 +116,31 @@ func TestOldestLiveCursorIgnoresStaleFiles(t *testing.T) {
 		got, err := oldestLiveCursorNs(context.Background(), client, runNow, 0)
 		if err != nil || got != older {
 			t.Fatalf("oldestLiveCursorNs = %d, %v, want %d", got, err, older)
+		}
+	})
+}
+
+func TestOldestLiveCursorCountsSyncPositions(t *testing.T) {
+	runNow := time.Date(2026, 3, 20, 0, 0, 0, 0, time.UTC)
+	f := newFakeFiler(t)
+	synced := time.Date(2026, 3, 1, 0, 0, 0, 0, time.UTC).UnixNano()
+	cursor, err := json.Marshal(filer.SyncCursor{
+		TsNs:          synced,
+		SavedNs:       runNow.Add(-time.Hour).UnixNano(),
+		Checkpointed:  true,
+		ProcessedTsNs: synced + int64(time.Hour),
+		SourcePath:    "/buckets",
+		SyncStartedNs: runNow.Add(-2 * time.Hour).UnixNano(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.put(filer.SyncCursorDir, "0000000a-0000000000000001.json", runNow.Add(-time.Hour), string(cursor))
+	f.put(filer.SyncCursorDir, "0000000b-0000000000000001.json", runNow.Add(-8*day), `{"ts_ns":1}`)
+	f.withClient(t, func(client filer_pb.SeaweedFilerClient) {
+		got, err := oldestLiveCursorNs(context.Background(), client, runNow, 30*day)
+		if err != nil || got != synced {
+			t.Fatalf("oldestLiveCursorNs = %d, %v, want %d", got, err, synced)
 		}
 	})
 }

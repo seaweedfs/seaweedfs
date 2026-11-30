@@ -25,6 +25,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"github.com/seaweedfs/seaweedfs/weed/util/grace"
 	util_http_client "github.com/seaweedfs/seaweedfs/weed/util/http/client"
+	"github.com/seaweedfs/seaweedfs/weed/util/version"
 	"github.com/seaweedfs/seaweedfs/weed/util/wildcard"
 	"google.golang.org/grpc"
 )
@@ -142,6 +143,9 @@ var cmdFilerSynchronize = &Command{
 	
 	If restarted, the synchronization will resume from the previous checkpoints, persisted every minute.
 	A fresh sync will start from the earliest metadata logs.
+	The position is also saved hourly on the source filer under /etc/seaweedfs/filer_sync, so fs.log.purge
+	there keeps the logs the sync still needs, until the sync has been stopped for 7 days. That copy also
+	describes the sync (paths, target, host, progress) for display; the checkpoint on the target stays authoritative.
 
 `,
 }
@@ -420,6 +424,34 @@ func doSubscribeFilerMetaChanges(clientId int32, clientEpoch int32, sourceGrpcDi
 	processor := NewMetadataProcessor(processEventFn, concurrency, sourceFilerOffsetTsNs)
 	processor.SetMetrics(sourceFiler.String(), targetFiler.String(), clientName, sourcePath)
 
+	cursorName := syncCursorName(targetFilerSignature, signaturePrefix)
+	var storedOffsetTsNs, firstSeenTsNs atomic.Int64
+	storedOffsetTsNs.Store(sourceFilerOffsetTsNs)
+	host, _ := os.Hostname()
+	cursor := filer.SyncCursor{
+		SourceFiler:     string(sourceFiler),
+		SourcePath:      sourcePath,
+		ExcludePaths:    sourceExcludePaths,
+		TargetFiler:     string(targetFiler),
+		TargetPath:      targetPath,
+		TargetSignature: targetFilerSignature,
+		Host:            host,
+		Version:         strings.TrimSpace(version.Version()),
+		SyncStartedNs:   time.Now().UnixNano(),
+	}
+	stopCursorSaves := make(chan struct{})
+	defer close(stopCursorSaves)
+	firstSeen := make(chan struct{})
+	cursorTicker := time.NewTicker(time.Minute)
+	defer cursorTicker.Stop()
+	go keepSyncCursor(stopCursorSaves, firstSeen, cursorTicker.C, &storedOffsetTsNs, &firstSeenTsNs, func(tsNs int64, checkpointed bool) error {
+		cursor.TsNs = tsNs
+		cursor.Checkpointed = checkpointed
+		cursor.ProcessedTsNs = processor.processedTsWatermark.Load()
+		cursor.OldestFailedTsNs = processor.OldestFailedTsNs()
+		return saveSyncCursor(sourceGrpcDialOption, sourceFiler, sourceTokenSource, cursorName, cursor)
+	})
+
 	// update sync state for graceful shutdown checkpoint saving
 	if statePtr != nil {
 		statePtr.Store(&syncState{
@@ -466,6 +498,9 @@ func doSubscribeFilerMetaChanges(clientId int32, clientEpoch int32, sourceGrpcDi
 	var lastLogTsNs = time.Now().UnixNano()
 	var lastProgressedTsNs int64
 	processEventFnWithOffset := pb.AddOffsetFunc(func(resp *filer_pb.SubscribeMetadataResponse) error {
+		if resp.TsNs > 0 && firstSeenTsNs.CompareAndSwap(0, resp.TsNs) {
+			close(firstSeen)
+		}
 		processor.AddSyncJob(resp)
 		return nil
 	}, 3*time.Second, func(counter int64, lastTsNs int64) error {
@@ -491,7 +526,12 @@ func doSubscribeFilerMetaChanges(clientId int32, clientEpoch int32, sourceGrpcDi
 		lastProgressedTsNs = offsetTsNs
 		// collect synchronous offset
 		statsCollect.FilerSyncOffsetGauge.WithLabelValues(sourceFiler.String(), targetFiler.String(), clientName, sourcePath).Set(float64(offsetTsNs))
-		return setOffset(targetGrpcDialOption, targetFiler, sinkTokenSource, signaturePrefix, sourceFilerSignature, resumeTsNsFor(processor))
+		resumeTsNs := resumeTsNsFor(processor)
+		if err := setOffset(targetGrpcDialOption, targetFiler, sinkTokenSource, signaturePrefix, sourceFilerSignature, resumeTsNs); err != nil {
+			return err
+		}
+		storedOffsetTsNs.Store(resumeTsNs)
+		return nil
 	})
 
 	prefix := sourcePath
@@ -727,8 +767,8 @@ func genProcessFunction(sourcePath string, targetPath string, excludePaths []str
 		// Compute per-side exclusion so that rename events crossing an
 		// exclude boundary are handled as delete + create rather than
 		// being entirely skipped.
-		oldExcluded := oldDirExcluded || isEntryExcluded(resp.Directory, message.OldEntry, reExcludeFileName, excludeFileNames, excludePathPatterns)
-		newExcluded := newDirExcluded || isEntryExcluded(targetDir, message.NewEntry, reExcludeFileName, excludeFileNames, excludePathPatterns)
+		oldExcluded := oldDirExcluded || isSyncCursor(sourceOldKey) || isEntryExcluded(resp.Directory, message.OldEntry, reExcludeFileName, excludeFileNames, excludePathPatterns)
+		newExcluded := newDirExcluded || isSyncCursor(sourceNewKey) || isEntryExcluded(targetDir, message.NewEntry, reExcludeFileName, excludeFileNames, excludePathPatterns)
 
 		if oldExcluded && newExcluded {
 			return nil
@@ -895,6 +935,10 @@ func destKey(dataSink sink.ReplicationSink, targetPath, sourcePath string, sourc
 	}
 	dateKey := time.Unix(mTime, 0).Format("2006-01-02")
 	return util.Join(targetPath, dateKey, relative)
+}
+
+func isSyncCursor(key util.FullPath) bool {
+	return key != "" && util.IsEqualOrUnder(string(key), filer.SyncCursorDir)
 }
 
 // isEntryExcluded checks whether a single side (old or new) of an event is excluded
