@@ -151,7 +151,6 @@ Seaweed Block is block storage for AI agent workspaces: one local-speed disk per
   units.
 - **Next, planned for v1.0.1** (still single replica):
   - `sw-block mini`: one command that starts a single-host trial;
-  - volumes up to 1 TiB;
   - whole-job volume commands, each one command: `sw-block volume start`, `stop` (it publishes the volume's changes
     first), `backup` and `restore`;
   - `sw-block shell` for inspection: status, lists, and `cluster.check`, a fixed list of checks whose troubleshooting
@@ -160,7 +159,7 @@ Seaweed Block is block storage for AI agent workspaces: one local-speed disk per
   - a working `ops chunk verify`.
 
   The recovery point above does not change in v1.0.1.
-- **After that, planned:** replicated volumes beyond the preview; export of a snapshot to another object store, and
+- **After that, planned:** volumes up to 1 TiB (v1.1); replicated volumes beyond the preview; export of a snapshot to another object store, and
   import from it; `volume fork` and `volume move` commands.
 
 ## Agent workspace disks: chunk lifecycle

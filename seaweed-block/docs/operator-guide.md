@@ -466,7 +466,7 @@ acts. The limits, as they show on a running system:
 In the acknowledging modes, acknowledged writes were read back intact in every run that found these limits. What the
 release supports without these limits is the single-replica volume.
 
-**Planned for v1.1.0.** Supported replicated volumes are planned for v1.1.0; v1.0.1 keeps every replicated
+**Planned for a later release.** Supported replicated volumes are planned for a later release; v1.0.1 keeps every replicated
 configuration a preview. In every replicated configuration, an old primary cut off from blockmaster by a partition
 may keep serving reads of older data until its lease ends.
 
