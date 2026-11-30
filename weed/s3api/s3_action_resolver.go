@@ -155,6 +155,9 @@ func resolveFromQueryParameters(query url.Values, method string, hasObject bool)
 		case http.MethodDelete:
 			return s3_constants.S3_ACTION_ABORT_MULTIPART
 		case http.MethodGet:
+			if query.Has("part") {
+				return s3_constants.S3_ACTION_GET_OBJECT
+			}
 			return s3_constants.S3_ACTION_LIST_PARTS
 		}
 	}

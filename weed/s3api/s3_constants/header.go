@@ -69,6 +69,7 @@ const (
 	SeaweedFSExpiresS3               = "X-Seaweedfs-Expires-S3"
 	SeaweedFSVectorSearchMode        = "x-seaweedfs-vector-search-mode"
 	AmzMpPartsCount                  = "x-amz-mp-parts-count"
+	AmzMultipartUploadStatus         = "x-amz-multipart-upload-status"
 
 	// S3 ACL headers
 	AmzCannedAcl      = "X-Amz-Acl"
