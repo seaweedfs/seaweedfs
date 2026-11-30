@@ -70,34 +70,40 @@ func pickBrokers(brokers cmap.ConcurrentMap[string, *BrokerStats], count int32) 
 	return pickedBrokers
 }
 
-// reservoir sampling select N brokers from the active brokers, with exclusion of the excluded broker
+// pickBrokersExcluded reservoir-samples up to count brokers other than the excluded ones.
 func pickBrokersExcluded(brokers []string, count int, excludedLeadBroker string, excludedBroker string) []string {
+	isExcluded := func(broker string) bool {
+		for _, excluded := range []string{excludedLeadBroker, excludedBroker} {
+			if excluded != "" && pb.ServerAddress(broker).Equals(pb.ServerAddress(excluded)) {
+				return true
+			}
+		}
+		return false
+	}
 	pickedBrokers := make([]string, 0, count)
-	for i, broker := range brokers {
-		if broker == excludedBroker || broker == excludedLeadBroker {
+	seen := 0
+	for _, broker := range brokers {
+		if isExcluded(broker) {
 			continue
 		}
+		seen++
 		if len(pickedBrokers) < count {
 			pickedBrokers = append(pickedBrokers, broker)
-		} else {
-			j := rand.IntN(i + 1)
-			if j < count {
-				pickedBrokers[j] = broker
-			}
+		} else if j := rand.IntN(seen); j < count {
+			pickedBrokers[j] = broker
 		}
 	}
 
 	// shuffle the picked brokers
-	count = len(pickedBrokers)
-	for i := 0; i < count; i++ {
-		j := rand.IntN(count)
+	rand.Shuffle(len(pickedBrokers), func(i, j int) {
 		pickedBrokers[i], pickedBrokers[j] = pickedBrokers[j], pickedBrokers[i]
-	}
+	})
 
 	return pickedBrokers
 }
 
-// EnsureAssignmentsToActiveBrokers ensures the assignments are assigned to active brokers
+// EnsureAssignmentsToActiveBrokers moves leaders and followers off inactive brokers. A leader
+// moves only when a live replacement exists, and a follower is never its own leader.
 func EnsureAssignmentsToActiveBrokers(activeBrokers cmap.ConcurrentMap[string, *BrokerStats], followerCount int, assignments []*mq_pb.BrokerPartitionAssignment) (hasChanges bool) {
 	glog.V(4).Infof("EnsureAssignmentsToActiveBrokers: activeBrokers: %v, followerCount: %d, assignments: %v", activeBrokers.Count(), followerCount, assignments)
 
@@ -107,47 +113,32 @@ func EnsureAssignmentsToActiveBrokers(activeBrokers cmap.ConcurrentMap[string, *
 	}
 
 	for _, assignment := range assignments {
-		// count how many brokers are needed
-		count := 0
-		if assignment.LeaderBroker == "" {
-			count++
-		} else if canonical, found := findActiveBroker(activeBrokers, assignment.LeaderBroker); !found {
-			assignment.LeaderBroker = ""
-			count++
-		} else if canonical != assignment.LeaderBroker {
-			assignment.LeaderBroker = canonical
-			hasChanges = true
-		}
-		if assignment.FollowerBroker == "" {
-			count++
-		} else if canonical, found := findActiveBroker(activeBrokers, assignment.FollowerBroker); !found {
-			assignment.FollowerBroker = ""
-			count++
-			hasChanges = true
-		} else if canonical != assignment.FollowerBroker {
-			assignment.FollowerBroker = canonical
-			hasChanges = true
-		}
-
-		if count > 0 {
-			pickedBrokers := pickBrokersExcluded(candidates, count, assignment.LeaderBroker, assignment.FollowerBroker)
-			i := 0
-			if assignment.LeaderBroker == "" {
-				if i < len(pickedBrokers) {
-					assignment.LeaderBroker = pickedBrokers[i]
-					i++
-					hasChanges = true
-				}
+		leader, leaderActive := findActiveBroker(activeBrokers, assignment.LeaderBroker)
+		follower, followerActive := findActiveBroker(activeBrokers, assignment.FollowerBroker)
+		if !leaderActive {
+			picked := pickBrokersExcluded(candidates, 1, "", follower)
+			if len(picked) == 0 {
+				picked = pickBrokersExcluded(candidates, 1, "", "")
 			}
-			if assignment.FollowerBroker == "" {
-				if i < len(pickedBrokers) {
-					assignment.FollowerBroker = pickedBrokers[i]
-					i++
-					hasChanges = true
-				}
+			if len(picked) > 0 {
+				leader, leaderActive = picked[0], true
+			} else {
+				leader = assignment.LeaderBroker
 			}
 		}
-
+		if followerActive && leaderActive && pb.ServerAddress(follower).Equals(pb.ServerAddress(leader)) {
+			followerActive = false
+		}
+		if !followerActive {
+			follower = ""
+			if picked := pickBrokersExcluded(candidates, 1, leader, ""); len(picked) > 0 {
+				follower = picked[0]
+			}
+		}
+		if leader != assignment.LeaderBroker || follower != assignment.FollowerBroker {
+			assignment.LeaderBroker, assignment.FollowerBroker = leader, follower
+			hasChanges = true
+		}
 	}
 
 	glog.V(4).Infof("EnsureAssignmentsToActiveBrokers: activeBrokers: %v, followerCount: %d, assignments: %v hasChanges: %v", activeBrokers.Count(), followerCount, assignments, hasChanges)
