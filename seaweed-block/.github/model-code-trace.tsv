@@ -115,6 +115,8 @@ core/storage/chunk_layer.go	HolderInterface.StopCommit
 core/storage/chunk_layer.go	MoveAdmission.Detach
 core/storage/chunk_layer.go	MoveAdmission.Publish
 core/storage/chunk_layer.go	SnapshotRemoval.Write
+core/storage/chunk_state_upgrade.go	SlotFence.Publish
+core/storage/chunk_state_upgrade.go	SlotFence.Sync
 core/transport/catchup_sender.go	ReplicationPeer.CatchUp
 core/transport/rebuild_sender.go	ReplicationPeer.Rebuild
 core/transport/replica.go	FencingRound.Recv

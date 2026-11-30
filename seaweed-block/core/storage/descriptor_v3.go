@@ -43,6 +43,7 @@ var (
 // v3 publisher does it itself.
 type descriptorIOV3 struct {
 	writeSlot func(off int64, b []byte) error
+	readSlot  func(off int64, b []byte) error
 	fsync     func() error
 	syncFile  func(write, sync func() error) error
 	sticky    func() error
@@ -305,6 +306,9 @@ func checkCountersV3(d *descriptorV3) error {
 func mergeDescriptorV3(cur, next *descriptorV3) error { return mergeDescriptorV3Mode(cur, next, false) }
 
 func mergeDescriptorV3Mode(cur, next *descriptorV3, reset bool) error {
+	if next.ChunkStateFormat < cur.ChunkStateFormat || next.LocalWorkEpoch < cur.LocalWorkEpoch {
+		return fmt.Errorf("%w: chunk-state format or epoch moved backwards", errDescriptorTransition)
+	}
 	if next.ImplKind != cur.ImplKind || next.ImplVersion != cur.ImplVersion || next.UUID != cur.UUID ||
 		next.CreatedAt != cur.CreatedAt || !sameGeometryV3(*cur, *next) {
 		return errDescriptorIdentityChange
