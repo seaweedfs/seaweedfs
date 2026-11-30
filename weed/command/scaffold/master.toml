@@ -46,7 +46,7 @@ endpoint = ""
 storage_class = "STANDARD_IA"
 # optional HTTP client tuning for S3-compatible services:
 # disable_http2 = false                 # true keeps the client on HTTP/1.1, one connection per concurrent request,
-#                                       # with an idle pool of 100, a 30s response header timeout and 5 retries
+#                                       # with a 30s response header timeout and 5 retries
 # max_connections = 0                   # cap on connections to the endpoint, 0 = no cap
 # idle_connection_timeout_seconds = 0   # close idle connections sooner, 0 = Go default (90s)
 
