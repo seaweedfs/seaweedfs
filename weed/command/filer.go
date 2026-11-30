@@ -63,11 +63,9 @@ const s3PreStopSecondsUsage = "seconds to keep serving after SIGTERM, with /stat
 // allowBackslashInKeyUsage documents the S3 flag keeping '\' a literal
 // object-key character instead of normalizing it to '/'. Repeated '//' in a
 // key still collapses: a filer entry name cannot contain an empty segment.
-// noSuchBucketWhenDeniedUsage documents the S3 flag answering NoSuchBucket
-// to a signed caller denied on a missing bucket; shared by every command.
-const noSuchBucketWhenDeniedUsage = "answer 404 NoSuchBucket, as AWS S3 does, instead of 403 AccessDenied when a caller whose signature verified is denied on a bucket that does not exist. This tells every authenticated identity whether a bucket name exists; anonymous callers still get 403"
-
 const allowBackslashInKeyUsage = "treat backslash as a regular object-key character instead of converting it to '/' (aws-compatible; '//' still collapses)"
+
+const noSuchBucketWhenDeniedUsage = "answer 404 NoSuchBucket, as AWS S3 does, instead of 403 AccessDenied when a caller whose signature verified is denied on a bucket that does not exist. This tells every authenticated identity whether a bucket name exists; anonymous callers still get 403"
 
 // The S3 gateway's filer timeouts, shared by every command that runs it. They
 // decide how long a read waits on a filer it cannot reach, e.g. one across a
