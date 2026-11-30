@@ -20,7 +20,9 @@ func recoverTopologyIdFromState(fsmState []byte, topo *topology.Topology) {
 	if err := json.Unmarshal(fsmState, &cmd); err != nil {
 		return
 	}
-	topo.SetStartedAt(cmd.StartedAt)
+	if topo.GetStartedAt() == 0 {
+		topo.SetStartedAt(cmd.StartedAt)
+	}
 	if cmd.TopologyId != "" && topo.GetTopologyId() == "" {
 		topo.SetTopologyId(cmd.TopologyId)
 		glog.V(0).Infof("Recovered TopologyId from snapshot: %s", cmd.TopologyId)

@@ -8,17 +8,17 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 )
 
-func TestSetStartedAtKeepsFirstValue(t *testing.T) {
+func TestSetStartedAtFollowsLatestValue(t *testing.T) {
 	topo := NewTopology("topo", nil, 0, 5, false)
-	topo.SetStartedAt(0)
-	if got := topo.GetStartedAt(); got != 0 {
-		t.Fatalf("StartedAt = %d after zero, want 0", got)
-	}
 	first := time.Now().Unix()
 	topo.SetStartedAt(first)
-	topo.SetStartedAt(first - 3600)
+	topo.SetStartedAt(0)
 	if got := topo.GetStartedAt(); got != first {
-		t.Fatalf("StartedAt = %d, want the first value %d", got, first)
+		t.Fatalf("StartedAt = %d after zero, want %d", got, first)
+	}
+	topo.SetStartedAt(first + 60)
+	if got := topo.GetStartedAt(); got != first+60 {
+		t.Fatalf("StartedAt = %d, want the latest value %d", got, first+60)
 	}
 }
 

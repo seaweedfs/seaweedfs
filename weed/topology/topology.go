@@ -1619,10 +1619,10 @@ func (t *Topology) GetStartedAt() int64 {
 	return t.startedAt.Load()
 }
 
-// SetStartedAt records when the cluster started. Only the first non-zero
-// value is kept, so replayed or racing entries cannot move it.
+// SetStartedAt records when the cluster started. Zero is ignored; otherwise
+// the latest value applied wins, so every master follows the raft log.
 func (t *Topology) SetStartedAt(startedAt int64) {
-	if startedAt <= 0 || !t.startedAt.CompareAndSwap(0, startedAt) {
+	if startedAt <= 0 || t.startedAt.Swap(startedAt) == startedAt {
 		return
 	}
 	glog.V(0).Infof("cluster StartedAt: %s", time.Unix(startedAt, 0).UTC().Format(time.RFC3339))

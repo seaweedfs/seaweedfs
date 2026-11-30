@@ -27,8 +27,8 @@ type MaxVolumeIdCommand struct {
 	// written before the binding existed; -1 binds the ageless generation
 	// left by freeze entries written before instants existed.
 	GrowthUnfreezeFor int64 `json:"growthUnfreezeFor,omitempty"`
-	// StartedAt is when the cluster started, in unix seconds. The first
-	// value applied wins. Zero means no change.
+	// StartedAt is when the cluster started, in unix seconds. Zero means
+	// no change.
 	StartedAt int64 `json:"startedAt,omitempty"`
 }
 
