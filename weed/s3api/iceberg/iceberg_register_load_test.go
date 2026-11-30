@@ -1,6 +1,7 @@
 package iceberg
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -362,14 +363,14 @@ func TestRegisterRefusesOversizedRemoteFilesAndNestedLocations(t *testing.T) {
 }
 
 // failingFlipFiler fails the catalog update of one table: the pointer flip of
-// that table in a transaction.
+// that table in a transaction. Writes that leave a record's metadata as it is,
+// such as a storage marker on the record's own directory, pass.
 type failingFlipFiler struct {
 	*memFiler
 	failPath string
-	// failErr is what the failing flip answers (default: a plain error)
-	failErr error
-	// onFail runs as the failing flip is refused; beforeUpdate before every
-	// other update: each can land a concurrent write
+	failErr  error
+	// onFail runs as the failing flip is refused, beforeUpdate before every
+	// other record write: each can land a concurrent write
 	onFail       func()
 	beforeUpdate func(p string, conditional bool)
 }
@@ -379,7 +380,11 @@ func (m *failingFlipFiler) WithFilerClient(_ bool, fn func(client filer_pb.Seawe
 }
 
 func (m *failingFlipFiler) UpdateEntry(ctx context.Context, in *filer_pb.UpdateEntryRequest, opts ...grpc.CallOption) (*filer_pb.UpdateEntryResponse, error) {
-	if path.Join(in.Directory, in.Entry.Name) == m.failPath {
+	p := path.Join(in.Directory, in.Entry.Name)
+	if stored, ok := m.entries[p]; ok && bytes.Equal(stored.Extended[s3tables.ExtendedKeyMetadata], in.Entry.Extended[s3tables.ExtendedKeyMetadata]) {
+		return m.memFiler.UpdateEntry(ctx, in, opts...)
+	}
+	if p == m.failPath {
 		if m.onFail != nil {
 			m.onFail()
 		}
@@ -389,7 +394,7 @@ func (m *failingFlipFiler) UpdateEntry(ctx context.Context, in *filer_pb.UpdateE
 		return nil, errors.New("injected flip failure")
 	}
 	if m.beforeUpdate != nil {
-		m.beforeUpdate(path.Join(in.Directory, in.Entry.Name), len(in.ExpectedExtended) > 0)
+		m.beforeUpdate(p, len(in.ExpectedExtended) > 0)
 	}
 	return m.memFiler.UpdateEntry(ctx, in, opts...)
 }
