@@ -83,7 +83,7 @@ func entryLastChange(entry *filer_pb.Entry) time.Time {
 
 func isNotSynced(p string, excludePaths []string) bool {
 	return util.IsEqualOrUnder(p, filer.SystemLogDir) || strings.HasPrefix(filer.SystemLogDir, p+"/") ||
-		isMultipartUploadDir(p+"/") || matchesExcludePath(p, excludePaths)
+		isSyncCursor(util.FullPath(p)) || isMultipartUploadDir(p+"/") || matchesExcludePath(p, excludePaths)
 }
 
 // metadataLogGap describes what a sync starting at offsetTsNs cannot replay
