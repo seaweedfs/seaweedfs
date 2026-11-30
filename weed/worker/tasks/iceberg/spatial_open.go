@@ -68,6 +68,13 @@ func holdOpenTimePartitions(bins []compactionBin, specs map[int]iceberg.Partitio
 	var release time.Time
 	kept := make([]compactionBin, 0, len(bins))
 	for _, bin := range bins {
+		if plan.spatial != nil {
+			// a bin the order cannot be laid over is bin-packed, in write order: nothing to wait for
+			if _, ok := plan.spatial.extent(bin.Entries); !ok {
+				kept = append(kept, bin)
+				continue
+			}
+		}
 		spec, ok := specs[int(bin.SpecID)]
 		if ok {
 			if end, isTime := timePartitionEnd(spec, bin.Partition); isTime {

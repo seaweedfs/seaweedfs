@@ -108,6 +108,22 @@ func TestHoldOpenTimePartitions(t *testing.T) {
 	}
 }
 
+// A projected column whose files carry no bounds is bin-packed (compact.go), so its open partition is not held.
+func TestHoldOpenTimePartitionsSkipsBinsWithoutSpatialExtent(t *testing.T) {
+	specs := map[int]iceberg.PartitionSpec{1: daySpec()}
+	now := time.Date(2026, 10, 6, 1, 30, 0, 0, time.UTC)
+	bins := []compactionBin{{PartitionKey: "today", SpecID: 1, Partition: map[int]any{1000: iceberg.Date(20732)}}}
+	config := Config{SpatialHoldOpenPartitions: true, SpatialOpenPartitionGrace: 2 * time.Hour}
+	projected := &compactionRewritePlan{strategy: rewriteStrategySpatial, spatial: &spatialPlan{fieldID: 2, column: "geom"}}
+	if kept, release := holdOpenTimePartitions(bins, specs, projected, config, now); len(kept) != 1 || !release.IsZero() {
+		t.Errorf("projected without bounds: kept %d bins, release %v; want the bin kept", len(kept), release)
+	}
+	geographic := &compactionRewritePlan{strategy: rewriteStrategySpatial, spatial: &spatialPlan{fieldID: 2, column: "geom", geographic: true}}
+	if kept, _ := holdOpenTimePartitions(bins, specs, geographic, config, now); len(kept) != 0 {
+		t.Errorf("geographic: kept %d bins, want the open partition held", len(kept))
+	}
+}
+
 // A planning index that held an open partition back answers from its cache only until the partition is released:
 // past it, detection recomputes, so a table nobody writes to after midnight still has its last day ordered.
 func TestPlanningIndexCompactionRechecksAfterRelease(t *testing.T) {
