@@ -3,6 +3,7 @@ package broker
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/cluster"
 	"github.com/seaweedfs/seaweedfs/weed/mq/pub_balancer"
@@ -78,4 +79,15 @@ func TestLockRingResetBeforeClientAttaches(t *testing.T) {
 
 	ring.set([]pb.ServerAddress{"filer2:8888"}, 1)
 	assert.Equal(t, pb.ServerAddress("filer2:8888"), client.PrimaryForKey(pub_balancer.LockBrokerBalancer))
+}
+
+func TestSettleWindowRestartsWithANewLease(t *testing.T) {
+	b := newUnelectedBroker()
+	start := time.Now()
+	want := start.Add(balancerSettleTime).UnixNano()
+	assert.Equal(t, want, b.settleDeadline(1, start).UnixNano())
+	assert.Equal(t, want, b.settleDeadline(1, start.Add(time.Minute)).UnixNano(), "a renewal keeps the window")
+
+	regained := start.Add(2 * time.Minute)
+	assert.Equal(t, regained.Add(balancerSettleTime).UnixNano(), b.settleDeadline(2, regained).UnixNano())
 }

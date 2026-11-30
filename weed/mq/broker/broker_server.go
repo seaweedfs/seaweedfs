@@ -62,8 +62,9 @@ type MessageQueueBroker struct {
 	PubBalancer       *pub_balancer.PubBalancer
 	// nil until a filer is found to hold the balancer election on
 	lockAsBalancer atomic.Pointer[cluster.LiveLock]
-	balancerSince  atomic.Int64 // when this broker last became balancer
-	balancerRing   lockRing
+	// the balancer lease the settle window counts from
+	balancerSince, balancerGeneration atomic.Int64
+	balancerRing                      lockRing
 	// TODO: Add native offset management to broker
 	// ASSUMPTION: BrokerOffsetManager handles all partition offset assignment
 	offsetManager  *BrokerOffsetManager
@@ -183,9 +184,6 @@ func (b *MessageQueueBroker) joinBalancer() {
 	b.balancerRing.attach(lockClient)
 	lock := lockClient.StartLongLivedLock(pub_balancer.LockBrokerBalancer, string(self), func(newLockOwner string) {
 		glog.V(0).Infof("broker %s found balancer %s", self, newLockOwner)
-		if pb.ServerAddress(newLockOwner).Equals(self) {
-			b.balancerSince.Store(time.Now().UnixNano())
-		}
 		select {
 		case newBrokerBalancerCh <- newLockOwner:
 		case <-b.ctx.Done():

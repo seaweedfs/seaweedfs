@@ -16,8 +16,27 @@ import (
 const balancerSettleTime = 30 * time.Second
 
 func (b *MessageQueueBroker) balancerSettled() bool {
+	return time.Now().After(b.balancerSettleDeadline())
+}
+
+// balancerSettleDeadline counts from the first sight of the current lease. A
+// regained lease has a new generation; a renewal keeps it.
+func (b *MessageQueueBroker) balancerSettleDeadline() time.Time {
+	var generation int64
+	if lock := b.lockAsBalancer.Load(); lock != nil {
+		generation = lock.Generation()
+	}
+	return b.settleDeadline(generation, time.Now())
+}
+
+func (b *MessageQueueBroker) settleDeadline(generation int64, now time.Time) time.Time {
 	since := b.balancerSince.Load()
-	return since != 0 && time.Since(time.Unix(0, since)) > balancerSettleTime
+	if since == 0 || generation != b.balancerGeneration.Load() {
+		since = now.UnixNano()
+		b.balancerGeneration.Store(generation)
+		b.balancerSince.Store(since)
+	}
+	return time.Unix(0, since).Add(balancerSettleTime)
 }
 
 // isLockOwner reports whether this broker holds an unexpired balancer lease.
