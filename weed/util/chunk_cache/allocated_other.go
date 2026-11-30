@@ -9,3 +9,7 @@ import "os"
 func allocatedSize(f *os.File) int64 {
 	return 0
 }
+
+func allocatedSizeOf(info os.FileInfo) int64 {
+	return 0
+}

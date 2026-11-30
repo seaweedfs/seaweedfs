@@ -15,10 +15,6 @@ import (
 // so a test can stand in for a disk that is full or near its floor.
 var diskStatusOf = stats.DiskUsage
 
-// diskSpaceCheckInterval is how long a chunk write trusts the last reading of
-// the disk's free space, less what the cache took since.
-var diskSpaceCheckInterval = time.Second
-
 // diskSpaceGuard keeps the disk cache from taking the disk that holds it
 // under a minimum free space, which the mount's metadata cache and write swap
 // files share with it. It sizes the cache to fit above that floor when the
@@ -29,14 +25,9 @@ type diskSpaceGuard struct {
 	dir          string
 	minFreeSpace util.MinFreeSpace
 
-	// The last reading of the disk and the new space the cache took since,
-	// guarded by the TieredChunkCache write lock. all is 0 until a reading.
-	checkedAt time.Time
-	all       uint64
-	free      uint64
-	taken     uint64
-	refusing  bool
-	warnedAt  time.Time
+	// Guarded by the TieredChunkCache write lock.
+	refusing bool
+	warnedAt time.Time
 }
 
 func newDiskSpaceGuard(dir string, minFreeSpace *util.MinFreeSpace) *diskSpaceGuard {
@@ -63,7 +54,9 @@ func (g *diskSpaceGuard) available() (uint64, error) {
 
 // capacity cuts a disk cache of size bytes to what fits above the floor: the
 // free space over it, plus what the cache's files in dir already hold, since
-// a cache reopened after an unclean exit reuses them.
+// a cache reopened after an unclean exit reuses them. A sixteenth of that is
+// left to the index files (.idx and the leveldb maps), which grow by a few
+// dozen bytes a chunk beside the data files the size counts.
 func (g *diskSpaceGuard) capacity(size int64) int64 {
 	if g == nil || size <= 0 {
 		return size
@@ -74,6 +67,7 @@ func (g *diskSpaceGuard) capacity(size int64) int64 {
 		return size
 	}
 	budget := available + cacheFilesSize(g.dir)
+	budget -= budget / 16
 	if uint64(size) <= budget {
 		return size
 	}
@@ -97,55 +91,33 @@ func (g *diskSpaceGuard) preallocation(want int64) int64 {
 }
 
 // take reports whether a chunk write may take n more bytes of the disk and
-// leave the floor free, and counts them if so. It reads the disk at most once
-// per diskSpaceCheckInterval, and in between takes off what the cache took,
-// so the cache cannot run past the floor between readings. The caller holds
-// the cache's write lock.
+// leave the floor free. It reads the disk each time, so it sees what other
+// mounts sharing the disk wrote, and what a rotation gave back. The caller
+// holds the cache's write lock.
 func (g *diskSpaceGuard) take(n int64) bool {
 	if g == nil || n <= 0 {
 		return true
 	}
-	now := time.Now()
-	if g.checkedAt.IsZero() || now.Sub(g.checkedAt) >= diskSpaceCheckInterval {
-		g.checkedAt = now
-		// A failed reading keeps the last good one.
-		if status, err := diskStatusOf(g.dir); err == nil && status.All > 0 {
-			g.all, g.free, g.taken = status.All, status.Free, 0
-		}
-	}
-	if g.all == 0 {
+	available, err := g.available()
+	if err != nil {
 		return true // the disk cannot be read: limit nothing
 	}
-	var free uint64
-	if g.taken < g.free {
-		free = g.free - g.taken
-	}
-	ok := g.minFreeSpace.AvailableSpace(free, g.all) >= uint64(n)
+	ok := available >= uint64(n)
 	if ok == g.refusing {
 		g.refusing = !ok
 		if ok {
-			glog.V(1).Infof("chunk cache %s: taking disk space again, %s free", g.dir, util.BytesToHumanReadable(free))
-		} else if now.Sub(g.warnedAt) >= time.Minute {
+			glog.V(1).Infof("chunk cache %s: taking disk space again", g.dir)
+		} else if now := time.Now(); now.Sub(g.warnedAt) >= time.Minute {
 			g.warnedAt = now
-			glog.Warningf("chunk cache %s: taking no more disk space, %s free and %s of the disk to keep free",
-				g.dir, util.BytesToHumanReadable(free), g.minFreeSpace.String())
+			glog.Warningf("chunk cache %s: taking no more disk space, %s left above the %s of the disk kept free",
+				g.dir, util.BytesToHumanReadable(available), g.minFreeSpace.String())
 		}
-	}
-	if ok {
-		g.taken += uint64(n)
 	}
 	return ok
 }
 
-// spaceFreed makes the next take read the disk again, once the cache has
-// given space back.
-func (g *diskSpaceGuard) spaceFreed() {
-	if g != nil {
-		g.checkedAt = time.Time{}
-	}
-}
-
-// cacheFilesSize adds up the files of the disk layers already in dir.
+// cacheFilesSize adds up the disk the files of the disk layers already in dir
+// hold, preallocated blocks past their ends included.
 func cacheFilesSize(dir string) (size uint64) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
@@ -156,7 +128,7 @@ func cacheFilesSize(dir string) (size uint64) {
 			continue
 		}
 		if info, err := entry.Info(); err == nil {
-			size += uint64(info.Size())
+			size += uint64(max(info.Size(), allocatedSizeOf(info)))
 		}
 	}
 	return size

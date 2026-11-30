@@ -14,6 +14,10 @@ func allocatedSize(f *os.File) int64 {
 	if err != nil {
 		return 0
 	}
+	return allocatedSizeOf(info)
+}
+
+func allocatedSizeOf(info os.FileInfo) int64 {
 	if st, ok := info.Sys().(*syscall.Stat_t); ok {
 		return int64(st.Blocks) * 512
 	}

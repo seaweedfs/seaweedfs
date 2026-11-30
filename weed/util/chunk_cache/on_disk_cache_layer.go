@@ -61,8 +61,6 @@ func (c *OnDiskCacheLayer) setChunk(needleId types.NeedleId, data []byte) {
 			c.diskCaches[i] = c.diskCaches[i-1]
 		}
 		c.diskCaches[0] = t
-		// the reset file gave its blocks back to the disk
-		c.diskSpace.spaceFreed()
 	}
 
 	// A chunk always lands where the file already holds the blocks; past

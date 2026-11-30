@@ -62,3 +62,22 @@ func TestNewCacheFilesReserveOnlyWhatIsAboveMinFreeSpace(t *testing.T) {
 		}
 	}
 }
+
+func TestOwnFilesCountTheBlocksTheyHold(t *testing.T) {
+	dir := t.TempDir()
+	f, err := os.Create(filepath.Join(dir, "c2_2_0.dat"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = unix.Fallocate(int(f.Fd()), unix.FALLOC_FL_KEEP_SIZE, 0, 1<<20)
+	f.Close()
+	if err != nil {
+		t.Skipf("fallocate not supported in %s: %v", dir, err)
+	}
+
+	// An empty cache file that preallocated 1 MiB, as one left behind by an
+	// unclean exit soon after it opened, holds that 1 MiB of the disk.
+	if got := cacheFilesSize(dir); got < 1<<20 {
+		t.Errorf("cache files hold %d bytes, want the 1 MiB preallocated", got)
+	}
+}

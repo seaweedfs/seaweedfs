@@ -16,17 +16,15 @@ import (
 
 // fakeDisk stands in for the disk holding a cache directory.
 type fakeDisk struct {
-	mu    sync.Mutex
-	all   uint64
-	free  uint64
-	err   error
-	reads int
+	mu   sync.Mutex
+	all  uint64
+	free uint64
+	err  error
 }
 
 func (d *fakeDisk) status(dir string) (*volume_server_pb.DiskStatus, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	d.reads++
 	if d.err != nil {
 		return nil, d.err
 	}
@@ -46,12 +44,6 @@ func (d *fakeDisk) setFree(free uint64) {
 	d.free = free
 }
 
-func (d *fakeDisk) readCount() int {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	return d.reads
-}
-
 func useFakeDisk(t *testing.T, all, free uint64) *fakeDisk {
 	t.Helper()
 	disk := &fakeDisk{all: all, free: free}
@@ -59,13 +51,6 @@ func useFakeDisk(t *testing.T, all, free uint64) *fakeDisk {
 	diskStatusOf = disk.status
 	t.Cleanup(func() { diskStatusOf = saved })
 	return disk
-}
-
-func useDiskSpaceCheckInterval(t *testing.T, interval time.Duration) {
-	t.Helper()
-	saved := diskSpaceCheckInterval
-	diskSpaceCheckInterval = interval
-	t.Cleanup(func() { diskSpaceCheckInterval = saved })
 }
 
 func minFreeSpace(t *testing.T, s string) *util.MinFreeSpace {
@@ -88,15 +73,17 @@ func diskCacheSize(c *TieredChunkCache) (size int64) {
 }
 
 func TestDiskCacheShrinksToFitAboveMinFreeSpace(t *testing.T) {
-	// 20 MiB free on a 100 MiB disk that must keep 10% free: 10 MiB for the cache.
+	// 20 MiB free on a 100 MiB disk that must keep 10% free: 10 MiB above
+	// the floor, of which the index files get a sixteenth, and the cache the
+	// whole 1 MiB units of the rest.
 	useFakeDisk(t, 100<<20, 20<<20)
 
 	cache := NewTieredChunkCache(2, t.TempDir(), 64, 1<<20, minFreeSpace(t, "10"))
 	defer cache.Shutdown()
-	if got, want := diskCacheSize(cache), int64(10<<20); got != want {
-		t.Errorf("disk cache takes %d bytes, want the %d above the floor", got, want)
+	if got, want := diskCacheSize(cache), int64(9<<20); got != want {
+		t.Errorf("disk cache takes %d bytes, want %d of the 10 MiB above the floor", got, want)
 	}
-	if got, want := cache.GetMaxFilePartSizeInCache(), uint64(10<<20)/4; got != want {
+	if got, want := cache.GetMaxFilePartSizeInCache(), uint64(9<<20)/4; got != want {
 		t.Errorf("max file part in cache %d, want a quarter of the shrunk cache %d", got, want)
 	}
 
@@ -134,8 +121,8 @@ func TestDiskCacheCountsItsOwnFilesAsRoom(t *testing.T) {
 	// 2 MiB above a 10 MiB floor.
 	useFakeDisk(t, 100<<20, 12<<20)
 	guard := newDiskSpaceGuard(dir, minFreeSpace(t, "10MiB"))
-	if got, want := guard.capacity(64<<20), int64(8<<20); got != want {
-		t.Errorf("capacity %d, want %d: 2 MiB free above the floor plus 6 MiB of the cache's own files", got, want)
+	if got, want := guard.capacity(64<<20), int64(8<<20-8<<20/16); got != want {
+		t.Errorf("capacity %d, want %d: 2 MiB free above the floor plus 6 MiB of the cache's own files, less a sixteenth for the index files", got, want)
 	}
 	if got, want := guard.capacity(4<<20), int64(4<<20); got != want {
 		t.Errorf("capacity %d, want the configured %d when it fits", got, want)
@@ -195,14 +182,6 @@ func testChunk(i int) (string, []byte) {
 
 func TestDiskCacheTakesNoNewSpaceUnderMinFreeSpace(t *testing.T) {
 	disk := useFakeDisk(t, 100<<20, 50<<20)
-	// One reading answers every write until the test lets the interval pass.
-	useDiskSpaceCheckInterval(t, time.Hour)
-	letIntervalPass := func(c *TieredChunkCache) {
-		c.Lock()
-		c.diskSpace.checkedAt = time.Now().Add(-2 * time.Hour)
-		c.Unlock()
-	}
-
 	cache := NewTieredChunkCache(2, t.TempDir(), 1024, 1024, minFreeSpace(t, "10"))
 	defer cache.Shutdown()
 	holdNoBlocks(cache)
@@ -213,57 +192,60 @@ func TestDiskCacheTakesNoNewSpaceUnderMinFreeSpace(t *testing.T) {
 		t.Fatalf("chunk 1 not cached with the disk above its floor")
 	}
 
-	// The disk drops under its floor; the next reading turns away writes
-	// that need new space.
+	// The disk drops under its floor: writes that need new space are
+	// turned away from the next one on.
 	disk.setFree(5 << 20)
-	letIntervalPass(cache)
 	fid, data = testChunk(2)
 	cache.SetChunk(fid, data)
 	if cachedChunk(cache, fid, data) {
 		t.Errorf("chunk 2 took new space on a disk under its floor")
 	}
 
-	// Space comes back, but within the interval the last reading stands
-	// and the disk is not read again.
 	disk.setFree(50 << 20)
-	reads := disk.readCount()
 	fid, data = testChunk(3)
 	cache.SetChunk(fid, data)
-	if cachedChunk(cache, fid, data) {
-		t.Errorf("chunk 3 cached before the free space was read again")
-	}
-	if got := disk.readCount(); got != reads {
-		t.Errorf("disk read %d times within the check interval", got-reads)
-	}
-
-	letIntervalPass(cache)
-	fid, data = testChunk(4)
-	cache.SetChunk(fid, data)
 	if !cachedChunk(cache, fid, data) {
-		t.Errorf("chunk 4 not cached once the disk is back above its floor")
+		t.Errorf("chunk 3 not cached once the disk is back above its floor")
 	}
 	if fid, data = testChunk(1); !cachedChunk(cache, fid, data) {
 		t.Errorf("chunk 1, cached before the disk ran low, is gone")
 	}
 }
 
+func TestDiskCacheSeesOtherWritersAtOnce(t *testing.T) {
+	disk := useFakeDisk(t, 100<<20, 50<<20)
+	cache := NewTieredChunkCache(2, t.TempDir(), 1024, 1024, minFreeSpace(t, "10MiB"))
+	defer cache.Shutdown()
+	holdNoBlocks(cache)
+
+	// Room above the floor for three chunks.
+	record := uint64(cacheHeaderSize + 4096)
+	disk.setFree(10<<20 + 3*record + 100)
+	fid, data := testChunk(1)
+	cache.SetChunk(fid, data)
+	if !cachedChunk(cache, fid, data) {
+		t.Fatalf("chunk 1 not cached with room above the floor")
+	}
+
+	// Another mount on the same disk takes the rest; the very next write
+	// that needs new space sees it.
+	disk.setFree(10 << 20)
+	fid, data = testChunk(2)
+	cache.SetChunk(fid, data)
+	if cachedChunk(cache, fid, data) {
+		t.Errorf("chunk 2 took the space another writer had taken")
+	}
+}
+
 func TestDiskCacheFillsTheSpaceItHoldsUnderMinFreeSpace(t *testing.T) {
 	disk := useFakeDisk(t, 100<<20, 50<<20)
-	useDiskSpaceCheckInterval(t, time.Hour)
 	cache := NewTieredChunkCache(2, t.TempDir(), 1024, 1024, minFreeSpace(t, "10"))
 	defer cache.Shutdown()
 	holdAllBlocks(cache)
 
-	// The disk sits just under its floor, as it does right after the cache
-	// preallocated everything above it and something else wrote a little,
-	// and the cache has read it so.
+	// The disk sits just under its floor, as it does when the cache
+	// preallocated everything above it and something else wrote a little.
 	disk.setFree(10<<20 - 4096)
-	cache.Lock()
-	took := cache.diskSpace.take(1)
-	cache.Unlock()
-	if took {
-		t.Fatalf("took new space on a disk under its floor")
-	}
 
 	// Chunks keep landing in the blocks the front file already holds.
 	front := cache.diskCaches[1].diskCaches[0]
@@ -276,38 +258,21 @@ func TestDiskCacheFillsTheSpaceItHoldsUnderMinFreeSpace(t *testing.T) {
 		}
 	}
 
-	// The next one rotates: the oldest file is emptied and its blocks go
-	// back to the disk, here enough to lift it over the floor. The write
-	// into the emptied file sees that at once, not a second later.
-	disk.setFree(50 << 20)
+	// The next one rotates, emptying the oldest file, and the write into
+	// it needs new space, which the disk under its floor does not give.
 	fid, data := testChunk(fits + 1)
 	cache.SetChunk(fid, data)
+	if cachedChunk(cache, fid, data) {
+		t.Errorf("chunk after the rotation took new space on a disk under its floor")
+	}
+
+	// The emptied file gave its blocks back; here they lift the disk over
+	// the floor, and the next chunk goes in.
+	disk.setFree(50 << 20)
+	fid, data = testChunk(fits + 2)
+	cache.SetChunk(fid, data)
 	if !cachedChunk(cache, fid, data) {
-		t.Errorf("chunk after the rotation not cached, though the rotation gave space back")
-	}
-}
-
-func TestDiskCacheCountsWhatItTakesBetweenReadings(t *testing.T) {
-	disk := useFakeDisk(t, 100<<20, 50<<20)
-	useDiskSpaceCheckInterval(t, time.Hour)
-
-	cache := NewTieredChunkCache(2, t.TempDir(), 1024, 1024, minFreeSpace(t, "10MiB"))
-	defer cache.Shutdown()
-	holdNoBlocks(cache)
-
-	// Room above the floor for three chunks at the next reading.
-	record := uint64(cacheHeaderSize + 4096)
-	disk.setFree(10<<20 + 3*record + 100)
-	reads := disk.readCount()
-	for i := 1; i <= 5; i++ {
-		fid, data := testChunk(i)
-		cache.SetChunk(fid, data)
-		if got, want := cachedChunk(cache, fid, data), i <= 3; got != want {
-			t.Errorf("chunk %d: cached %v, want %v with room for 3 above the floor", i, got, want)
-		}
-	}
-	if got := disk.readCount() - reads; got != 1 {
-		t.Errorf("disk read %d times, want once within the check interval", got)
+		t.Errorf("chunk not cached once the rotation gave space back")
 	}
 }
 
@@ -331,7 +296,6 @@ func TestDiskCacheIgnoresAnUnreadableDisk(t *testing.T) {
 // disk that keeps crossing its floor; run it with -race.
 func TestDiskCacheFloorUnderConcurrentUse(t *testing.T) {
 	disk := useFakeDisk(t, 100<<20, 50<<20)
-	useDiskSpaceCheckInterval(t, 0)
 
 	cache := NewTieredChunkCache(16, t.TempDir(), 2048, 1024, minFreeSpace(t, "10"))
 	defer cache.Shutdown()
