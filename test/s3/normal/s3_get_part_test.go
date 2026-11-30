@@ -191,6 +191,32 @@ func TestS3GetPart(t *testing.T) {
 		assert.Equal(t, string(part2), string(body))
 	})
 
+	t.Run("completed empty part", func(t *testing.T) {
+		emptyKey := "media/empty-tail.bin"
+		created, err := client.CreateMultipartUpload(&s3.CreateMultipartUploadInput{Bucket: aws.String(bucket), Key: aws.String(emptyKey)})
+		require.NoError(t, err)
+		var parts []*s3.CompletedPart
+		for n, data := range [][]byte{part1, nil} {
+			out, err := client.UploadPart(&s3.UploadPartInput{
+				Bucket: aws.String(bucket), Key: aws.String(emptyKey), UploadId: created.UploadId,
+				PartNumber: aws.Int64(int64(n + 1)), Body: bytes.NewReader(data),
+			})
+			require.NoError(t, err)
+			parts = append(parts, &s3.CompletedPart{PartNumber: aws.Int64(int64(n + 1)), ETag: out.ETag})
+		}
+		_, err = client.CompleteMultipartUpload(&s3.CompleteMultipartUploadInput{
+			Bucket: aws.String(bucket), Key: aws.String(emptyKey), UploadId: created.UploadId,
+			MultipartUpload: &s3.CompletedMultipartUpload{Parts: parts},
+		})
+		require.NoError(t, err)
+
+		resp, body := getPart(t, cluster, admin, bucket, emptyKey, aws.StringValue(created.UploadId), 2, nil)
+		require.Equal(t, http.StatusOK, resp.StatusCode, string(body))
+		assert.Equal(t, "COMPLETED", resp.Header.Get("x-amz-multipart-upload-status"))
+		assert.Equal(t, aws.StringValue(parts[1].ETag), resp.Header.Get("ETag"))
+		assert.Empty(t, body)
+	})
+
 	t.Run("aborted upload", func(t *testing.T) {
 		other, err := client.CreateMultipartUpload(&s3.CreateMultipartUploadInput{Bucket: aws.String(bucket), Key: aws.String(key)})
 		require.NoError(t, err)

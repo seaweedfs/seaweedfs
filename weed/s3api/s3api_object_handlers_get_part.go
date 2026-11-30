@@ -138,6 +138,20 @@ func (s3a *S3ApiServer) getCompletedUploadPart(w http.ResponseWriter, r *http.Re
 		s3err.WriteErrorResponse(w, r, s3err.ErrNoSuchPart)
 		return
 	}
+	if partInfo.EndChunk == partInfo.StartChunk && partInfo.EndOffset <= partInfo.StartOffset {
+		if r.Header.Get("Range") != "" {
+			s3err.WriteErrorResponse(w, r, s3err.ErrInvalidRange)
+			return
+		}
+		if versionId != "" {
+			w.Header().Set("x-amz-version-id", versionId)
+		}
+		w.Header().Set(s3_constants.AmzMultipartUploadStatus, multipartUploadStatusCompleted)
+		setEtag(w, partInfo.ETag)
+		w.Header().Set("Content-Length", "0")
+		w.WriteHeader(http.StatusOK)
+		return
+	}
 	partStart, partEnd, ok := partRange(partInfo, entry.Chunks)
 	if !ok {
 		glog.Errorf("GetPart %s/%s upload %s: part %d boundary out of range", bucket, object, uploadID, partNumber)
