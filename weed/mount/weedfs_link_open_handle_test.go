@@ -32,6 +32,9 @@ type hardLinkFiler struct {
 	deleted     bool
 	// failDeletes refuses every delete, as a store that cannot write does.
 	failDeletes bool
+	// deleteEntered, when set, is closed as a delete arrives, which then
+	// waits for deleteRelease.
+	deleteEntered, deleteRelease chan struct{}
 }
 
 func (s *hardLinkFiler) resolve(name string) *filer_pb.Entry {
@@ -133,6 +136,10 @@ func (s *hardLinkFiler) UpdateEntry(ctx context.Context, r *filer_pb.UpdateEntry
 }
 
 func (s *hardLinkFiler) DeleteEntry(ctx context.Context, r *filer_pb.DeleteEntryRequest) (*filer_pb.DeleteEntryResponse, error) {
+	if s.deleteEntered != nil {
+		close(s.deleteEntered)
+		<-s.deleteRelease
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.failDeletes {
@@ -598,4 +605,66 @@ func TestLinkCachesARemoteOnlyFileThroughItsOpenHandle(t *testing.T) {
 	}
 	wantStored(t, fake, "tmp", 2, 2)
 	wantStored(t, fake, "final", 2, 2)
+}
+
+// With writeback caching close only queues the flush. An unlink the filer
+// refuses must leave that flush publishing what close accepted.
+func TestFailedUnlinkPublishesQueuedClose(t *testing.T) {
+	wfs, fake, fh, inode := openLinkTestFile(t)
+	// A listed directory answers the unlink's lookup from the cache, which
+	// does not wait for the queued flush.
+	wfs.inodeToPath.MarkChildrenCached("/")
+	if err := wfs.metaCache.InsertEntry(context.Background(), filer.FromPbEntry("/", fh.GetEntry().GetEntry()), 0); err != nil {
+		t.Fatalf("cache the local entry: %v", err)
+	}
+	fake.mu.Lock()
+	fake.failDeletes = true
+	fake.mu.Unlock()
+	fh.UpdateEntry(func(e *filer_pb.Entry) {
+		e.Chunks = append(e.Chunks, linkHandleChunk(2, 100))
+		e.Attributes.FileSize = 200
+	})
+	fh.dirtyMetadata = true
+	queueClose(wfs, fh)
+	header := &fuse.InHeader{NodeId: 1, Caller: fuse.Caller{Owner: fuse.Owner{Uid: 1000, Gid: 20}}}
+	if code := wfs.Unlink(make(chan struct{}), header, "tmp"); code == fuse.OK {
+		t.Fatal("an unlink the filer refused returned OK")
+	}
+	wfs.waitForPendingAsyncFlush(context.Background(), inode)
+	wantStored(t, fake, "tmp", 2, 0)
+}
+
+// A close that lands while the filer is still deciding the delete must wait
+// for the answer: skipped as unlinked, its writes are gone when the delete
+// is refused.
+func TestCloseDuringFailedUnlinkPublishes(t *testing.T) {
+	wfs, fake, fh, _ := openLinkTestFile(t)
+	fake.failDeletes = true
+	fake.deleteEntered, fake.deleteRelease = make(chan struct{}), make(chan struct{})
+	fh.UpdateEntry(func(e *filer_pb.Entry) {
+		e.Chunks = append(e.Chunks, linkHandleChunk(2, 100))
+		e.Attributes.FileSize = 200
+	})
+	fh.dirtyMetadata = true
+	unlinked := make(chan fuse.Status, 1)
+	go func() {
+		header := &fuse.InHeader{NodeId: 1, Caller: fuse.Caller{Owner: fuse.Owner{Uid: 1000, Gid: 20}}}
+		unlinked <- wfs.Unlink(make(chan struct{}), header, "tmp")
+	}()
+	<-fake.deleteEntered
+	closed := make(chan fuse.Status, 1)
+	go func() {
+		code := wfs.doFlush(context.Background(), fh, 1000, 20, false, 0)
+		wfs.ReleaseHandle(fh.fh)
+		closed <- code
+	}()
+	time.Sleep(50 * time.Millisecond)
+	close(fake.deleteRelease)
+	if code := <-unlinked; code == fuse.OK {
+		t.Fatal("an unlink the filer refused returned OK")
+	}
+	if code := <-closed; code != fuse.OK {
+		t.Fatalf("close during the failed unlink: %v", code)
+	}
+	wantStored(t, fake, "tmp", 2, 0)
 }

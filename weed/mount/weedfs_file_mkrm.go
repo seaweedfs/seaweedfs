@@ -306,8 +306,6 @@ func (wfs *WFS) Unlink(cancel <-chan struct{}, header *fuse.InHeader, name strin
 			// Another link keeps the content, so a queued close publishes it.
 			wfs.waitForPendingAsyncFlush(context.Background(), markedInode)
 		}
-		deleteEpoch = wfs.markHandleDeleted(markedInode)
-		wfs.waitForPendingAsyncFlush(context.Background(), markedInode)
 	}
 
 	// first, ensure the filer store can correctly delete
@@ -321,14 +319,22 @@ func (wfs *WFS) Unlink(cancel <-chan struct{}, header *fuse.InHeader, name strin
 		IsDeleteData: true,
 		Signatures:   []int32{wfs.signature},
 	}
+	// The handle's flushes wait for the filer's answer under its flush lock
+	// and are marked only once the entry is gone: a flush skipped as unlinked
+	// before a delete the filer then refused loses its writes, and a close
+	// takes the handle with it.
+	markDeleted, unlockHandle := wfs.lockHandleForDelete(markedInode)
 	resp, err := wfs.streamDeleteEntry(context.Background(), deleteReq)
 	if err != nil {
-		// The entry may still be stored: lift the mark so an open handle
-		// keeps publishing its writes, and report the failure.
+		unlockHandle()
 		glog.V(0).Infof("remove %s: %v", entryFullPath, err)
-		wfs.clearHandleDeleted(markedInode, deleteEpoch)
 		return fuse.EIO
 	}
+	deleteEpoch = markDeleted()
+	unlockHandle()
+	// A queued close that was waiting for the answer sees the mark; let it
+	// finish before the name is given up.
+	wfs.waitForPendingAsyncFlush(context.Background(), markedInode)
 
 	var event *filer_pb.SubscribeMetadataResponse
 	if resp != nil && resp.MetadataEvent != nil {
@@ -530,6 +536,24 @@ func (wfs *WFS) markHandleDeleted(inode uint64) uint64 {
 	epoch := fh.deleteEpoch
 	wfs.fhLockTable.ReleaseLock(fh.fh, fhActiveLock)
 	return epoch
+}
+
+// lockHandleForDelete holds the flush lock of the inode's open handle over a
+// delete whose outcome is not known yet. mark flags the handle as
+// markHandleDeleted does, without taking the lock again.
+func (wfs *WFS) lockHandleForDelete(inode uint64) (mark func() uint64, unlock func()) {
+	fh, found := wfs.fhMap.FindFileHandle(inode)
+	if !found {
+		return func() uint64 { return 0 }, func() {}
+	}
+	fhActiveLock := wfs.fhLockTable.AcquireLock("Unlink", fh.fh, util.ExclusiveLock)
+	return func() uint64 {
+			fh.isDeleted = true
+			fh.deleteEpoch++
+			return fh.deleteEpoch
+		}, func() {
+			wfs.fhLockTable.ReleaseLock(fh.fh, fhActiveLock)
+		}
 }
 
 // markHandleReplaced marks the handle of a file another mount's rename
