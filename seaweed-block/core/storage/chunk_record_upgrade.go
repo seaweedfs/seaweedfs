@@ -85,6 +85,14 @@ func readLegacyPresence(path string) (legacyPresence, error) {
 
 func chunkPresencePath(storePath string) string { return storePath + ".chunkpresence" }
 
+// ErrChunkRecordOtherEpoch refuses an upgrade of a store already marked at
+// another local-work epoch: that store belongs to the attach after a move.
+var ErrChunkRecordOtherEpoch = errors.New("storage: chunk record: store marked at another local-work epoch")
+
+// errPresenceAfterMarker: the presence file is never a seed once the store is
+// marked; reaching the seed then is a defect.
+var errPresenceAfterMarker = errors.New("storage: chunk record: the presence file is not evidence after the marker")
+
 // upgradeChunkRecord is the one-way upgrade of a v1.0.x volume's per-chunk
 // state, at open: after Recover and Sync, with extent draining held, before
 // the chunk layer attaches. It reads no chunk data. In order:
@@ -101,8 +109,16 @@ func chunkPresencePath(storePath string) string { return storePath + ".chunkpres
 //     store, G its synced position);
 //  5. the presence file is removed.
 //
-// Each step can be repeated. A store whose record is already complete only
-// has its presence file removed.
+// Each step can be repeated.
+//
+// THE PRESENCE FILE IS EVIDENCE ONLY BEFORE THE MARKER. Once the store is
+// marked, its bitmap is the durable fact and a missing presence file would
+// read as "nothing absent": absent chunks would serve local bytes never
+// fetched. So: a store marked at this epoch is never seeded from the file; a
+// complete record only has the file removed, an incomplete one gets its pages
+// again from the store's bitmap (the same-epoch retry of the store's boundary,
+// which takes no seed). A store marked at another epoch is refused. Only an
+// unmarked store is seeded from the presence file.
 func upgradeChunkRecord(ctx context.Context, s *WALStore, epoch uint64) error {
 	cb := s.ChunkBlocks()
 	if cb == 0 {
@@ -110,15 +126,29 @@ func upgradeChunkRecord(ctx context.Context, s *WALStore, epoch uint64) error {
 	}
 	chunks := (uint64(s.NumBlocks()) + cb - 1) / cb
 	dir, presence := chunkRecordDir(s.path), chunkPresencePath(s.path)
-	if marked, e := s.ChunkStateMarker(); marked && e == epoch {
+	prepare := func(r ChunkCoverageReader) error {
+		pos, _, _ := s.Boundaries()
+		return writeChunkRecordPagesFrom(dir, chunks, pos, r)
+	}
+	if marked, e := s.ChunkStateMarker(); marked {
+		if e != epoch {
+			return fmt.Errorf("%w: marked %d, upgrade asked at %d", ErrChunkRecordOtherEpoch, e, epoch)
+		}
 		pos, _, _ := s.Boundaries()
 		got, err := loadChunkRecord(dir, chunks, marked, e, pos)
 		if err != nil {
 			return err
 		}
-		if got.Complete {
-			return removeLegacyPresence(presence)
+		if !got.Complete {
+			noSeed := func(uint64, uint64) (ChunkCoverageSeed, error) { return ChunkCoverageSeed{}, errPresenceAfterMarker }
+			if err := s.InitializeChunkCoverage(ctx, epoch, noSeed, prepare); err != nil {
+				return err
+			}
+			if err := completeChunkRecord(s, dir, epoch, chunks); err != nil {
+				return err
+			}
 		}
+		return removeLegacyPresence(presence)
 	}
 	legacy, err := readLegacyPresence(presence)
 	if err != nil {
@@ -143,10 +173,6 @@ func upgradeChunkRecord(ctx context.Context, s *WALStore, epoch uint64) error {
 			}
 		}
 		return ChunkCoverageSeed{Blocks: local}, nil
-	}
-	prepare := func(r ChunkCoverageReader) error {
-		pos, _, _ := s.Boundaries()
-		return writeChunkRecordPagesFrom(dir, chunks, pos, r)
 	}
 	if err := s.InitializeChunkCoverage(ctx, epoch, seed, prepare); err != nil {
 		return err
