@@ -1,0 +1,194 @@
+package storage
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+
+	"github.com/seaweedfs/seaweed-block/core/chunkkernel"
+)
+
+// Kernel states as page bytes. Zero is never a state: a zeroed page fails.
+var chunkRecordStateCodes = map[chunkkernel.Kind]uint8{
+	chunkkernel.Absent:          1,
+	chunkkernel.Partial:         2,
+	chunkkernel.Unknown:         3,
+	chunkkernel.HashUnpublished: 4,
+	chunkkernel.HashPublished:   5,
+}
+
+func chunkRecordStateCode(k chunkkernel.Kind) (uint8, error) {
+	c, ok := chunkRecordStateCodes[k]
+	if !ok {
+		return 0, fmt.Errorf("storage: chunk record: no code for kernel state %q", k)
+	}
+	return c, nil
+}
+
+func chunkRecordKind(code uint8) (chunkkernel.Kind, error) {
+	for k, c := range chunkRecordStateCodes {
+		if c == code {
+			return k, nil
+		}
+	}
+	return "", fmt.Errorf("%w: state code %d", errChunkRecordCheck, code)
+}
+
+// coverageArg is the kernel's argument for a coverage.
+func coverageArg(c LocalCoverage) chunkkernel.Arg {
+	switch c {
+	case CoverageAll:
+		return chunkkernel.Arg{Value: "all"}
+	case CoverageSome:
+		return chunkkernel.Arg{Value: "some"}
+	}
+	return chunkkernel.Arg{Value: "none"}
+}
+
+// legacyPresence is a v1.0.x presence file: the chunks it calls absent and
+// the blocks of absent chunks it calls local.
+type legacyPresence struct {
+	absent map[uint64]bool
+	local  map[uint64]bool
+}
+
+func readLegacyPresence(path string) (legacyPresence, error) {
+	p := legacyPresence{absent: map[uint64]bool{}, local: map[uint64]bool{}}
+	data, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return p, nil
+	}
+	if err != nil {
+		return p, fmt.Errorf("storage: chunk presence: %w", err)
+	}
+	sc := bufio.NewScanner(bytes.NewReader(data))
+	for sc.Scan() {
+		kind, num, ok := strings.Cut(sc.Text(), " ")
+		n, perr := strconv.ParseUint(num, 10, 64)
+		if !ok || perr != nil || (kind != "absent" && kind != "local") {
+			return p, fmt.Errorf("storage: chunk presence: bad line %q", sc.Text())
+		}
+		if kind == "absent" {
+			p.absent[n] = true
+		} else {
+			p.local[n] = true
+		}
+	}
+	return p, sc.Err()
+}
+
+func chunkPresencePath(storePath string) string { return storePath + ".chunkpresence" }
+
+// upgradeChunkRecord is the one-way upgrade of a v1.0.x volume's per-chunk
+// state, at open: after Recover and Sync, with extent draining held, before
+// the chunk layer attaches. It reads no chunk data. In order:
+//
+//  1. the seed: a chunk the presence file calls present is wholly local; an
+//     absent one has the blocks the file calls local plus those of log
+//     entries not yet applied to the extent (the legacy layer would mark them
+//     local when they are applied);
+//  2. the store persists the bitmap and hands back its prepared coverage; the
+//     pages are written from it, each chunk classified by the kernel's
+//     Rebuilt event (none: absent, some: partial, all: hash unknown);
+//  3. the store publishes the bitmap and fences both descriptor slots;
+//  4. the record's header (completeChunkRecord: pages current with the
+//     store, G its synced position);
+//  5. the presence file is removed.
+//
+// Each step can be repeated. A store whose record is already complete only
+// has its presence file removed.
+func upgradeChunkRecord(ctx context.Context, s *WALStore, epoch uint64) error {
+	cb := s.ChunkBlocks()
+	if cb == 0 {
+		return errors.New("storage: chunk record upgrade needs an owned chunk map")
+	}
+	chunks := (uint64(s.NumBlocks()) + cb - 1) / cb
+	dir, presence := chunkRecordDir(s.path), chunkPresencePath(s.path)
+	if marked, e := s.ChunkStateMarker(); marked && e == epoch {
+		pos, _, _ := s.Boundaries()
+		got, err := loadChunkRecord(dir, chunks, marked, e, pos)
+		if err != nil {
+			return err
+		}
+		if got.Complete {
+			return removeLegacyPresence(presence)
+		}
+	}
+	legacy, err := readLegacyPresence(presence)
+	if err != nil {
+		return err
+	}
+	if err := s.ScanLBAs(s.CheckpointLSN()+1, func(e RecoveryEntry) error {
+		if legacy.absent[uint64(e.LBA)/cb] {
+			legacy.local[uint64(e.LBA)] = true
+		}
+		return nil
+	}); err != nil {
+		return fmt.Errorf("storage: chunk record upgrade: log suffix: %w", err)
+	}
+	seed := func(chunk, blocks uint64) (ChunkCoverageSeed, error) {
+		if !legacy.absent[chunk] {
+			return ChunkCoverageSeed{All: true}, nil
+		}
+		var local []uint64
+		for b := uint64(0); b < blocks; b++ {
+			if legacy.local[chunk*cb+b] {
+				local = append(local, b)
+			}
+		}
+		return ChunkCoverageSeed{Blocks: local}, nil
+	}
+	prepare := func(r ChunkCoverageReader) error {
+		pos, _, _ := s.Boundaries()
+		return writeChunkRecordPagesFrom(dir, chunks, pos, r)
+	}
+	if err := s.InitializeChunkCoverage(ctx, epoch, seed, prepare); err != nil {
+		return err
+	}
+	if err := completeChunkRecord(s, dir, epoch, chunks); err != nil {
+		return err
+	}
+	return removeLegacyPresence(presence)
+}
+
+// writeChunkRecordPagesFrom writes every page, valid through pos, with each
+// chunk's state from its coverage by the kernel's Rebuilt event.
+func writeChunkRecordPagesFrom(dir string, chunks, pos uint64, r ChunkCoverageReader) error {
+	for seg := uint64(0); seg < chunkRecordSegments(chunks); seg++ {
+		p := &chunkRecordPage{Segment: seg, ValidThrough: pos, Entries: make([]chunkRecordEntry, chunkRecordSegmentLen(chunks, seg))}
+		for i := range p.Entries {
+			chunk := seg*chunkRecordSegment + uint64(i)
+			cov, _, err := r.Coverage(chunk)
+			if err != nil {
+				return err
+			}
+			res, _, err := chunkkernel.Step(chunkkernel.State{Kind: chunkkernel.Absent}, chunkkernel.Rebuilt, coverageArg(cov))
+			if err != nil {
+				return fmt.Errorf("storage: chunk record: chunk %d: %w", chunk, err)
+			}
+			if p.Entries[i].State, err = chunkRecordStateCode(res.State.Kind); err != nil {
+				return err
+			}
+		}
+		if err := writeChunkRecordPage(dir, p); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func removeLegacyPresence(path string) error {
+	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("storage: chunk presence: remove: %w", err)
+	}
+	if err := syncDir(filepath.Dir(path)); err != nil {
+		return fmt.Errorf("storage: chunk presence: fsync directory: %w", err)
+	}
+	return nil
+}
