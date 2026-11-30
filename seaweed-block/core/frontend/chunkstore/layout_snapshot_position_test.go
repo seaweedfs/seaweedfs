@@ -85,6 +85,12 @@ func TestASnapshotNameIsNotTakenByACutPastItsBarrier(t *testing.T) {
 	if second.H < from || h.Position < from {
 		t.Fatalf("the named image is at %d (HEAD %d); want at or past the request's %d", second.H, h.Position, from)
 	}
+	// The named snapshot is this image itself: its own root and position,
+	// not an older root kept under the name.
+	snap := h.Snapshots["daily"]
+	if h.Current == nil || snap.Root != *h.Current || snap.Position != h.Position || snap.Position < from {
+		t.Fatalf("snapshot daily: root %v position %d; want HEAD's root %v and position %d (>= %d)", snap.Root, snap.Position, h.Current, h.Position, from)
+	}
 	lh.readBack("reader", map[uint32][]byte{0: block(1), lrChunkBlocks: block(2)})
 }
 
