@@ -119,9 +119,7 @@ func TestACutOffCompareKeepsItsWorkAndTheRerunComparesOnlyTheRest(t *testing.T) 
 			t.Fatal(err)
 		}
 	}
-	l.stMu.Lock()
-	l.filledClean = map[uint64]filledMark{} // what a restart leaves: no clean-fill records
-	l.stMu.Unlock()
+	forgetMarksAsARestart(t, l) // what a restart leaves: no clean-fill records
 
 	// The first request runs out of time a third of the way through.
 	ctx, cancel := context.WithCancel(ctTimeout(t))
