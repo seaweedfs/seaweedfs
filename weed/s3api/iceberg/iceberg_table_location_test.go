@@ -83,14 +83,17 @@ func TestARESTCreateTakesOnlyAFreshLocation(t *testing.T) {
 	if staged == "" {
 		t.Fatal("stage-create returned no location")
 	}
-	for name, body := range map[string]string{
-		"location with files":    `{"name":"mine1","location":"s3://warehouse/finance/used"}`,
-		"another caller's stage": `{"name":"mine2","location":"` + staged + `"}`,
-		"stage over a stage":     `{"name":"mine3","location":"` + staged + `","stage-create":true}`,
+	for name, c := range map[string]struct {
+		body string
+		want int
+	}{
+		"location with files":    {`{"name":"mine1","location":"s3://warehouse/finance/used"}`, http.StatusBadRequest},
+		"another caller's stage": {`{"name":"mine2","location":"` + staged + `"}`, http.StatusConflict},
+		"stage over a stage":     {`{"name":"mine3","location":"` + staged + `","stage-create":true}`, http.StatusConflict},
 	} {
 		fc.created = nil
-		if code, _ := create(body); code != http.StatusBadRequest {
-			t.Errorf("%s: status = %d, want 400", name, code)
+		if code, _ := create(c.body); code != c.want {
+			t.Errorf("%s: status = %d, want %d", name, code, c.want)
 		}
 		if len(fc.created) != 0 {
 			t.Errorf("%s: a refused create wrote %v", name, fc.created)
@@ -427,7 +430,7 @@ func TestAFreshLocationCheckReadsEveryStage(t *testing.T) {
 	const bucket = "warehouse"
 	fc := &listingCapFiler{memFiler: newMemFiler()}
 	seedNamespace(fc.memFiler, bucket, "finance", "alice")
-	markers := path.Join(s3tables.TablesPath, bucket, stageCreateMarkerDirName, stageCreateMarkerNamespaceKey([]string{"finance"}))
+	markers := seedStageDirs(fc.memFiler, bucket, "finance")
 	for i := 0; i <= stageListPageSize; i++ {
 		name := fmt.Sprintf("t%05d", i)
 		fc.seed(path.Join(markers, name), &filer_pb.Entry{Name: name, IsDirectory: true})
@@ -440,9 +443,19 @@ func TestAFreshLocationCheckReadsEveryStage(t *testing.T) {
 
 	w := httptest.NewRecorder()
 	NewServer(fc, nil).handleCreateTable(w, newCreateTableRequest(t, bucket, "finance", `{"name":"mine","location":"s3://warehouse/finance/held"}`, "alice"))
-	if w.Code != http.StatusBadRequest {
-		t.Fatalf("create at a location a stage past the first page holds: %d %s, want 400", w.Code, w.Body.String())
+	if w.Code != http.StatusConflict {
+		t.Fatalf("create at a location a stage past the first page holds: %d %s, want 409", w.Code, w.Body.String())
 	}
+}
+
+// seedStageDirs adds the directories a stage-create marker of namespace sits
+// under and returns the namespace's marker directory.
+func seedStageDirs(fc *memFiler, bucket, namespace string) string {
+	staged := path.Join(s3tables.TablesPath, bucket, stageCreateMarkerDirName)
+	markers := path.Join(staged, stageCreateMarkerNamespaceKey([]string{namespace}))
+	fc.seed(staged, &filer_pb.Entry{Name: stageCreateMarkerDirName, IsDirectory: true})
+	fc.seed(markers, &filer_pb.Entry{Name: path.Base(markers), IsDirectory: true})
+	return markers
 }
 
 func TestAFreshLocationIsApartFromOtherTables(t *testing.T) {
@@ -468,15 +481,18 @@ func TestAFreshLocationIsApartFromOtherTables(t *testing.T) {
 		t.Fatalf("stage at a fresh nested location: %d", code)
 	}
 	tables := 0
-	for name, location := range map[string]string{
-		"under a stage":               "s3://warehouse/finance/shared/child",
-		"above a stage":               "s3://warehouse/finance/deep",
-		"under another table's files": "s3://warehouse/finance/pending/child",
+	for name, c := range map[string]struct {
+		location string
+		want     int
+	}{
+		"under a stage":               {"s3://warehouse/finance/shared/child", http.StatusConflict},
+		"above a stage":               {"s3://warehouse/finance/deep", http.StatusConflict},
+		"under another table's files": {"s3://warehouse/finance/pending/child", http.StatusBadRequest},
 	} {
 		for _, stage := range []string{"false", "true"} {
 			tables++
-			if code := create(fmt.Sprintf(`{"name":"t%d","location":%q,"stage-create":%s}`, tables, location, stage)); code != http.StatusBadRequest {
-				t.Errorf("%s (stage %s): status = %d, want 400", name, stage, code)
+			if code := create(fmt.Sprintf(`{"name":"t%d","location":%q,"stage-create":%s}`, tables, c.location, stage)); code != c.want {
+				t.Errorf("%s (stage %s): status = %d, want %d", name, stage, code, c.want)
 			}
 		}
 	}
@@ -513,19 +529,26 @@ func TestARacingCreateBacksOutOfAnOverlappingLocation(t *testing.T) {
 			Location:  location,
 			ExpiresAt: time.Now().UTC().Add(time.Hour).Format(time.RFC3339Nano),
 		})
+		seedStageDirs(fc.memFiler, bucket, "finance")
 		fc.seed(path.Join(markers, "other"), &filer_pb.Entry{Name: "other", IsDirectory: true})
 		fc.seed(path.Join(markers, "other", "o.json"), &filer_pb.Entry{Name: "o.json", Content: live})
 	}
 	cases := []struct {
 		name, body string
 		ownWrite   string
+		want       int
 		race       func(fc *claimRaceFiler)
 	}{
-		{"stage after a stage", `{"name":"a","location":"s3://warehouse/finance/shared","stage-create":true}`, path.Join(markers, "a"),
+		{"stage after a stage", `{"name":"a","location":"s3://warehouse/finance/shared","stage-create":true}`, path.Join(markers, "a"), http.StatusConflict,
 			func(fc *claimRaceFiler) { otherStage(fc, "s3://warehouse/finance/shared/child") }},
-		{"create after a stage", `{"name":"a","location":"s3://warehouse/finance/shared"}`, path.Join(s3tables.TablesPath, bucket, "finance/shared/metadata"),
+		{"create after a stage", `{"name":"a","location":"s3://warehouse/finance/shared"}`, path.Join(s3tables.TablesPath, bucket, "finance/shared/metadata"), http.StatusConflict,
 			func(fc *claimRaceFiler) { otherStage(fc, "s3://warehouse/finance/shared") }},
-		{"stage after a create", `{"name":"a","location":"s3://warehouse/finance/shared/child","stage-create":true}`, path.Join(markers, "a"),
+		{"stage after a native create", `{"name":"a","location":"s3://warehouse/finance/lance1/data","stage-create":true}`, path.Join(markers, "a"), http.StatusConflict,
+			func(fc *claimRaceFiler) {
+				fc.seed(path.Join(s3tables.TablesPath, bucket, "finance/lance1"), &filer_pb.Entry{Name: "lance1", IsDirectory: true,
+					Extended: map[string][]byte{s3tables.ExtendedKeyMetadata: []byte(`{"format":"LANCE"}`)}})
+			}},
+		{"stage after a create", `{"name":"a","location":"s3://warehouse/finance/shared/child","stage-create":true}`, path.Join(markers, "a"), http.StatusBadRequest,
 			func(fc *claimRaceFiler) {
 				dir := path.Join(s3tables.TablesPath, bucket, "finance/shared/metadata")
 				fc.seed(path.Dir(dir), &filer_pb.Entry{Name: "shared", IsDirectory: true})
@@ -548,8 +571,8 @@ func TestARacingCreateBacksOutOfAnOverlappingLocation(t *testing.T) {
 			}
 			w := httptest.NewRecorder()
 			NewServer(fc, nil).handleCreateTable(w, newCreateTableRequest(t, bucket, "finance", tc.body, "alice"))
-			if w.Code != http.StatusBadRequest {
-				t.Fatalf("status = %d %s, want 400", w.Code, w.Body.String())
+			if w.Code != tc.want {
+				t.Fatalf("status = %d %s, want %d", w.Code, w.Body.String(), tc.want)
 			}
 			if len(written) != 1 {
 				t.Fatalf("the race never ran")

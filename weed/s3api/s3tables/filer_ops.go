@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path"
 	"strings"
@@ -1075,7 +1076,8 @@ func (m *tableMetadataInternal) root(bucketName, recordPath string) string {
 // CatalogRecordRoots maps every table and view record of the bucket, in any
 // namespace, to the directories it keeps its files under: the one its metadata
 // gives it and, while an update moves it, the one it moves to. A renamed record
-// keeps the directory of its old name.
+// keeps the directory of its old name. A live stage-create counts as the record
+// it would commit to.
 func CatalogRecordRoots(ctx context.Context, client filer_pb.SeaweedFilerClient, bucketName string) (map[string][]string, error) {
 	var namespaces []string
 	if err := eachDirEntry(ctx, client, GetTableBucketPath(bucketName), func(entry *filer_pb.Entry) bool {
@@ -1111,7 +1113,71 @@ func CatalogRecordRoots(ctx context.Context, client filer_pb.SeaweedFilerClient,
 			return nil, err
 		}
 	}
+	if err := addStagedRoots(ctx, client, bucketName, roots); err != nil {
+		return nil, err
+	}
 	return roots, nil
+}
+
+// addStagedRoots adds the location of every live Iceberg stage-create to
+// roots, under the record its commit would write.
+func addStagedRoots(ctx context.Context, client filer_pb.SeaweedFilerClient, bucketName string, roots map[string][]string) error {
+	stagedDir := path.Join(GetTableBucketPath(bucketName), StagedTablesDirName)
+	var namespaceKeys []string
+	if err := eachDirEntry(ctx, client, stagedDir, func(entry *filer_pb.Entry) bool {
+		if entry.IsDirectory {
+			namespaceKeys = append(namespaceKeys, entry.Name)
+		}
+		return true
+	}); err != nil {
+		return err
+	}
+	bucketPath := GetTableBucketPath(bucketName) + "/"
+	now := time.Now().UTC()
+	for _, key := range namespaceKeys {
+		decoded, err := url.PathUnescape(key)
+		if err != nil {
+			continue
+		}
+		var parts []string
+		for _, part := range strings.Split(decoded, "\x1F") {
+			if part != "" {
+				parts = append(parts, part)
+			}
+		}
+		namespace := strings.Join(parts, ".")
+		var tableNames []string
+		if err := eachDirEntry(ctx, client, path.Join(stagedDir, key), func(entry *filer_pb.Entry) bool {
+			if entry.IsDirectory {
+				tableNames = append(tableNames, entry.Name)
+			}
+			return true
+		}); err != nil {
+			return err
+		}
+		for _, tableName := range tableNames {
+			recordPath := GetTablePath(bucketName, namespace, tableName)
+			if err := eachDirEntry(ctx, client, path.Join(stagedDir, key, tableName), func(entry *filer_pb.Entry) bool {
+				var marker struct {
+					Location  string `json:"location"`
+					ExpiresAt string `json:"expires_at"`
+				}
+				if entry.IsDirectory || json.Unmarshal(entry.Content, &marker) != nil {
+					return true
+				}
+				if expiresAt, err := time.Parse(time.RFC3339Nano, marker.ExpiresAt); err != nil || !expiresAt.After(now) {
+					return true
+				}
+				if root := warehouseDir(marker.Location); strings.HasPrefix(root, bucketPath) {
+					roots[recordPath] = append(roots[recordPath], root)
+				}
+				return true
+			}); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // PathsOverlap reports whether a and b are the same path or one holds the other.

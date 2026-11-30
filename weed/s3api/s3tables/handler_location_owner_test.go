@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"path"
 	"testing"
+	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables/s3tablestest"
@@ -428,4 +429,40 @@ func TestAClientCreateNamesNoLocation(t *testing.T) {
 	require.NoError(t, client("CreateTable", &CreateTableRequest{TableBucketARN: bucketARN, Namespace: []string{"ns"}, Name: "plain", Format: FormatIceberg}))
 	require.NoError(t, m.Execute(assignedCtx(), NewManagerClient(fs.Client), "CreateTable", &CreateTableRequest{TableBucketARN: bucketARN, Namespace: []string{"ns"}, Name: "mine", Format: FormatIceberg,
 		MetadataLocation: renameLocation("ns/mine/metadata/v1.metadata.json")}, nil, ""))
+}
+
+// A live Iceberg stage-create holds its location like the record it commits
+// to: another name's create over it is refused, while the stage's own name,
+// and any name once the stage has expired, may take it.
+func TestALiveStageHoldsItsLocation(t *testing.T) {
+	fs, m := startRenameManager(t)
+	bucketARN := mustBucketARN(t)
+	stage := func(t *testing.T, table, location string, expiresAt time.Time) {
+		t.Helper()
+		content, err := json.Marshal(map[string]string{"location": renameLocation(location), "expires_at": expiresAt.UTC().Format(time.RFC3339Nano)})
+		require.NoError(t, err)
+		stagedDir := path.Join(GetTableBucketPath(renameTestBucket), StagedTablesDirName)
+		fs.Put(GetTableBucketPath(renameTestBucket), StagedTablesDirName, nil)
+		fs.Put(stagedDir, "ns", nil)
+		fs.Put(path.Join(stagedDir, "ns"), table, nil)
+		dir := path.Join(stagedDir, "ns", table)
+		_, err = fs.Client.CreateEntry(context.Background(), &filer_pb.CreateEntryRequest{Directory: dir, Entry: &filer_pb.Entry{Name: table + ".json", Content: content}})
+		require.NoError(t, err)
+	}
+	create := func(name string) (int, S3TablesError) {
+		return runHandler(t, m, fs.Client, "CreateTable", &CreateTableRequest{TableBucketARN: bucketARN, Namespace: []string{"ns"}, Name: name, Format: FormatLance})
+	}
+
+	stage(t, "staged", "ns/lance1/data", time.Now().Add(time.Hour))
+	status, resp := create("lance1")
+	assert.Equal(t, http.StatusConflict, status, "%+v", resp)
+	assert.Nil(t, fs.Get(GetNamespacePath(renameTestBucket, "ns"), "lance1"))
+
+	stage(t, "lance2", "ns/lance2/data", time.Now().Add(time.Hour))
+	status, resp = create("lance2")
+	assert.Equal(t, http.StatusOK, status, "%+v", resp)
+
+	stage(t, "expired", "ns/lance3/data", time.Now().Add(-time.Hour))
+	status, resp = create("lance3")
+	assert.Equal(t, http.StatusOK, status, "%+v", resp)
 }

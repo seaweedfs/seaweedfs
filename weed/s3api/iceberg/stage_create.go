@@ -19,7 +19,7 @@ import (
 )
 
 const (
-	stageCreateMarkerDirName = ".iceberg_staged"
+	stageCreateMarkerDirName = s3tables.StagedTablesDirName
 	// Keep staged markers long enough to avoid deleting in-progress create transactions.
 	stageCreateMarkerTTL = 72 * time.Hour
 	stageListPageSize    = 1024
@@ -314,16 +314,18 @@ func assignedTableUUID(updates []json.RawMessage) string {
 	return ""
 }
 
-// checkFreshLocation accepts a client-named table location only when no live
-// stage but ownStage holds a location at, above or under it and, with files
-// set, nothing is stored under it and no table keeps its metadata above it.
-// A create checks again once its own stage marker or metadata file is written:
-// of two creates racing for overlapping locations, at least one sees the other.
-func (s *Server) checkFreshLocation(ctx context.Context, bucketName string, namespace []string, locationPath, location, ownStage string, files bool) *icebergRequestError {
+// checkFreshLocation accepts a client-named table location only when no record
+// and no live stage but ownStage holds a location at, above or under it and,
+// with files set, nothing is stored under it and no table keeps its metadata
+// above it. A create checks again once its own stage marker or metadata file
+// is written: of two creates racing for overlapping locations, at least one
+// sees the other.
+func (s *Server) checkFreshLocation(ctx context.Context, bucketName string, namespace []string, tableName, locationPath, location, ownStage string, files bool) *icebergRequestError {
 	opCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 
-	inUse := false
+	stored, held := false, false
+	root := path.Join(s3tables.TablesPath, bucketName, locationPath)
 	err := s.filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
 		list := func(dir string, fn func(*filer_pb.Entry) bool) error {
 			startFrom := ""
@@ -359,10 +361,10 @@ func (s *Server) checkFreshLocation(ctx context.Context, bucketName string, name
 			}
 		}
 		if files {
-			if err := list(path.Join(s3tables.TablesPath, bucketName, locationPath), func(*filer_pb.Entry) bool {
-				inUse = true
+			if err := list(root, func(*filer_pb.Entry) bool {
+				stored = true
 				return false
-			}); err != nil || inUse {
+			}); err != nil || stored {
 				return err
 			}
 			for dir := path.Dir(locationPath); strings.HasPrefix(dir, flattenNamespacePath(namespace)+"/"); dir = path.Dir(dir) {
@@ -370,49 +372,45 @@ func (s *Server) checkFreshLocation(ctx context.Context, bucketName string, name
 					Directory: path.Join(s3tables.TablesPath, bucketName, dir),
 					Name:      "metadata",
 				}); err == nil {
-					inUse = true
+					stored = true
 					return nil
 				} else if !errors.Is(err, filer_pb.ErrNotFound) {
 					return err
 				}
 			}
 		}
-		namespaceDir := path.Join(s3tables.TablesPath, bucketName, stageCreateMarkerDirName, stageCreateMarkerNamespaceKey(namespace))
-		var tableDirs []string
-		if err := list(namespaceDir, func(entry *filer_pb.Entry) bool {
-			if entry.IsDirectory {
-				tableDirs = append(tableDirs, entry.Name)
-			}
-			return true
-		}); err != nil {
+		roots, err := s3tables.CatalogRecordRoots(opCtx, client, bucketName)
+		if err != nil {
 			return err
 		}
-		now := time.Now().UTC()
-		for _, tableDir := range tableDirs {
-			if err := list(path.Join(namespaceDir, tableDir), func(entry *filer_pb.Entry) bool {
-				var marker stageCreateMarker
-				if entry.IsDirectory || json.Unmarshal(entry.Content, &marker) != nil || (ownStage != "" && marker.TableUUID == ownStage) {
-					return true
-				}
-				expiresAt, err := time.Parse(time.RFC3339Nano, marker.ExpiresAt)
-				if err != nil || !expiresAt.After(now) {
-					return true
-				}
-				if markerBucket, markerPath, err := parseS3Location(marker.Location); err == nil && markerBucket == bucketName &&
-					s3tables.PathsOverlap(path.Clean(markerPath), path.Clean(locationPath)) {
-					inUse = true
-				}
-				return !inUse
-			}); err != nil || inUse {
-				return err
-			}
+		if held = s3tables.RootClaimed(roots, s3tables.GetTablePath(bucketName, flattenNamespacePath(namespace), tableName), root); held {
+			return nil
 		}
-		return nil
+		// The roots skip the stages of this name; they may not overlap either.
+		now := time.Now().UTC()
+		return list(stageCreateMarkerDir(bucketName, namespace, tableName), func(entry *filer_pb.Entry) bool {
+			var marker stageCreateMarker
+			if entry.IsDirectory || json.Unmarshal(entry.Content, &marker) != nil || (ownStage != "" && marker.TableUUID == ownStage) {
+				return true
+			}
+			expiresAt, err := time.Parse(time.RFC3339Nano, marker.ExpiresAt)
+			if err != nil || !expiresAt.After(now) {
+				return true
+			}
+			if markerBucket, markerPath, err := parseS3Location(marker.Location); err == nil && markerBucket == bucketName &&
+				s3tables.PathsOverlap(path.Clean(markerPath), path.Clean(locationPath)) {
+				held = true
+			}
+			return !held
+		})
 	})
 	if err != nil {
 		return &icebergRequestError{http.StatusInternalServerError, "InternalServerError", "Failed to check table location: " + err.Error()}
 	}
-	if inUse {
+	if held {
+		return &icebergRequestError{http.StatusConflict, "CommitFailedException", s3tables.ErrLocationInUse.Error()}
+	}
+	if stored {
 		return &icebergRequestError{http.StatusBadRequest, "BadRequestException", fmt.Sprintf("table location %s is not empty", location)}
 	}
 	return nil

@@ -271,7 +271,7 @@ func (s *Server) handleCreateTable(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if clientLocation != "" {
-		if reqErr := s.checkFreshLocation(r.Context(), bucketName, namespace, metadataPath, location, "", true); reqErr != nil {
+		if reqErr := s.checkFreshLocation(r.Context(), bucketName, namespace, tableName, metadataPath, location, "", true); reqErr != nil {
 			writeError(w, reqErr.status, reqErr.errType, reqErr.message)
 			return
 		}
@@ -294,7 +294,7 @@ func (s *Server) handleCreateTable(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if clientLocation != "" {
-			if reqErr := s.checkFreshLocation(r.Context(), bucketName, namespace, metadataPath, location, tableUUID.String(), true); reqErr != nil {
+			if reqErr := s.checkFreshLocation(r.Context(), bucketName, namespace, tableName, metadataPath, location, tableUUID.String(), true); reqErr != nil {
 				if err := s.deleteStageCreate(r.Context(), bucketName, namespace, tableName, tableUUID); err != nil {
 					glog.V(1).Infof("Iceberg: failed to remove stage-create for %s.%s: %v", flattenNamespacePath(namespace), tableName, err)
 				}
@@ -325,7 +325,7 @@ func (s *Server) handleCreateTable(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if clientLocation != "" {
-		if reqErr := s.checkFreshLocation(r.Context(), bucketName, namespace, metadataPath, location, "", false); reqErr != nil {
+		if reqErr := s.checkFreshLocation(r.Context(), bucketName, namespace, tableName, metadataPath, location, "", false); reqErr != nil {
 			s.discardStagedMetadata(r.Context(), metadataBucket, metadataPath, metadataFileName, metadataLocation, stageToken)
 			writeError(w, reqErr.status, reqErr.errType, reqErr.message)
 			return
