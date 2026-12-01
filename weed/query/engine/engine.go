@@ -1385,7 +1385,7 @@ func (e *SQLEngine) collectLiveLogFileNames(filerClient filer_pb.FilerClient, pa
 			if entry != nil && !entry.IsDirectory {
 				// Check if this is a log file (not a parquet file)
 				fileName := entry.Name
-				if !strings.HasSuffix(fileName, ".parquet") && !strings.HasSuffix(fileName, ".metadata") {
+				if !strings.HasSuffix(fileName, ".parquet") && !strings.HasSuffix(fileName, ".metadata") && fileName != topic.PartitionFenceName {
 					liveLogFiles = append(liveLogFiles, fileName)
 				}
 			}
@@ -3881,7 +3881,7 @@ func (e *SQLEngine) computeLiveLogMinMax(partitionPath string, columnName string
 	// Process each live log file
 	err = filer_pb.ReadDirAllEntries(context.Background(), filerClient, util.FullPath(partitionPath), "", func(entry *filer_pb.Entry, isLast bool) error {
 		// Skip parquet files and directories
-		if entry.IsDirectory || strings.HasSuffix(entry.Name, ".parquet") {
+		if entry.IsDirectory || strings.HasSuffix(entry.Name, ".parquet") || entry.Name == topic.PartitionFenceName {
 			return nil
 		}
 		// Skip files that have been converted to parquet (deduplication)
@@ -4094,11 +4094,7 @@ func (e *SQLEngine) convertLogEntryToRecordValue(logEntry *filer_pb.LogEntry) (*
 // extractTimestampFromFilename extracts timestamp from parquet filename
 // Format: YYYY-MM-DD-HH-MM-SS.parquet
 func (e *SQLEngine) extractTimestampFromFilename(filename string) int64 {
-	// Remove .parquet extension
-	filename = strings.TrimSuffix(filename, ".parquet")
-
-	// Parse timestamp format: 2006-01-02-15-04-05
-	t, err := time.Parse("2006-01-02-15-04-05", filename)
+	t, err := topic.ParseLogFileTime(strings.TrimSuffix(filename, ".parquet"))
 	if err != nil {
 		return 0
 	}
@@ -4164,8 +4160,8 @@ func (e *SQLEngine) countLiveLogRowsExcludingParquetSources(ctx context.Context,
 
 	totalRows := int64(0)
 	err = filer_pb.ReadDirAllEntries(context.Background(), filerClient, util.FullPath(partitionPath), "", func(entry *filer_pb.Entry, isLast bool) error {
-		if entry.IsDirectory || strings.HasSuffix(entry.Name, ".parquet") {
-			return nil // Skip directories and parquet files
+		if entry.IsDirectory || strings.HasSuffix(entry.Name, ".parquet") || entry.Name == topic.PartitionFenceName {
+			return nil // Skip directories, parquet files, and the partition fence
 		}
 
 		// Skip files that have been converted to parquet

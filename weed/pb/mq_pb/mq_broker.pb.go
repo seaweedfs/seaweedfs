@@ -912,6 +912,7 @@ type BrokerPartitionAssignment struct {
 	Partition      *schema_pb.Partition   `protobuf:"bytes,1,opt,name=partition,proto3" json:"partition,omitempty"`
 	LeaderBroker   string                 `protobuf:"bytes,2,opt,name=leader_broker,json=leaderBroker,proto3" json:"leader_broker,omitempty"`
 	FollowerBroker string                 `protobuf:"bytes,3,opt,name=follower_broker,json=followerBroker,proto3" json:"follower_broker,omitempty"`
+	Epoch          int64                  `protobuf:"varint,4,opt,name=epoch,proto3" json:"epoch,omitempty"`
 	unknownFields  protoimpl.UnknownFields
 	sizeCache      protoimpl.SizeCache
 }
@@ -965,6 +966,13 @@ func (x *BrokerPartitionAssignment) GetFollowerBroker() string {
 		return x.FollowerBroker
 	}
 	return ""
+}
+
+func (x *BrokerPartitionAssignment) GetEpoch() int64 {
+	if x != nil {
+		return x.Epoch
+	}
+	return 0
 }
 
 type GetTopicConfigurationRequest struct {
@@ -4304,11 +4312,12 @@ const file_mq_broker_proto_rawDesc = "" +
 	"\x05topic\x18\x01 \x01(\v2\x10.schema_pb.TopicR\x05topic\"\xaf\x01\n" +
 	"\x1aLookupTopicBrokersResponse\x12&\n" +
 	"\x05topic\x18\x01 \x01(\v2\x10.schema_pb.TopicR\x05topic\x12i\n" +
-	"\x1cbroker_partition_assignments\x18\x02 \x03(\v2'.messaging_pb.BrokerPartitionAssignmentR\x1abrokerPartitionAssignments\"\x9d\x01\n" +
+	"\x1cbroker_partition_assignments\x18\x02 \x03(\v2'.messaging_pb.BrokerPartitionAssignmentR\x1abrokerPartitionAssignments\"\xb3\x01\n" +
 	"\x19BrokerPartitionAssignment\x122\n" +
 	"\tpartition\x18\x01 \x01(\v2\x14.schema_pb.PartitionR\tpartition\x12#\n" +
 	"\rleader_broker\x18\x02 \x01(\tR\fleaderBroker\x12'\n" +
-	"\x0ffollower_broker\x18\x03 \x01(\tR\x0efollowerBroker\"F\n" +
+	"\x0ffollower_broker\x18\x03 \x01(\tR\x0efollowerBroker\x12\x14\n" +
+	"\x05epoch\x18\x04 \x01(\x03R\x05epoch\"F\n" +
 	"\x1cGetTopicConfigurationRequest\x12&\n" +
 	"\x05topic\x18\x01 \x01(\v2\x10.schema_pb.TopicR\x05topic\"\xf0\x03\n" +
 	"\x1dGetTopicConfigurationResponse\x12&\n" +

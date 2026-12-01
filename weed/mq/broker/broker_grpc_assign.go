@@ -6,7 +6,6 @@ import (
 	"sync"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
-	"github.com/seaweedfs/seaweedfs/weed/mq/logstore"
 	"github.com/seaweedfs/seaweedfs/weed/mq/pub_balancer"
 	"github.com/seaweedfs/seaweedfs/weed/mq/topic"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
@@ -39,24 +38,25 @@ func (b *MessageQueueBroker) AssignTopicPartitions(c context.Context, request *m
 			// TODO drain existing topic partition subscriptions
 			b.localTopicManager.RemoveLocalPartition(t, localPartition)
 		} else {
+			for b.retireStaleLeader(t, localPartition, assignment.Epoch) {
+				localPartition = b.localTopicManager.GetLocalPartition(t, partition)
+			}
+			// checked after the reload, which can wait out a Shutdown that starts meanwhile
+			if b.localTopicManager.IsStopping() {
+				b.accessLock.Unlock()
+				return nil, status.Errorf(codes.Unavailable, "broker %s is stopping", b.option.BrokerAddress())
+			}
 			if localPartition == nil {
-				localPartition = topic.NewLocalPartition(partition, b.option.LogFlushInterval, b.genLogFlushFunc(t, partition), logstore.GenMergedReadFunc(b, t, partition))
-
-				// Initialize offset from existing data to ensure continuity on restart
-				if err := b.initializePartitionOffsetFromExistingData(localPartition, t, partition); err != nil {
-					localPartition.Shutdown()
+				localPartition, genErr := b.newLeaderPartition(t, partition, assignment.Epoch)
+				if genErr != nil {
 					b.accessLock.Unlock()
-					return nil, status.Errorf(codes.Unavailable, "%v", err)
+					return nil, status.Errorf(codes.Unavailable, "%v", genErr)
 				}
-
 				if !b.localTopicManager.AddLocalPartition(t, localPartition) {
 					localPartition.Shutdown()
 					b.accessLock.Unlock()
 					return nil, status.Errorf(codes.Unavailable, "broker %s is stopping", b.option.BrokerAddress())
 				}
-			} else if b.localTopicManager.IsStopping() {
-				b.accessLock.Unlock()
-				return nil, status.Errorf(codes.Unavailable, "broker %s is stopping", b.option.BrokerAddress())
 			}
 		}
 		b.accessLock.Unlock()
@@ -95,6 +95,7 @@ func (b *MessageQueueBroker) assignTopicPartitionsToBrokers(ctx context.Context,
 					BrokerPartitionAssignments: []*mq_pb.BrokerPartitionAssignment{
 						{
 							Partition: bpa.Partition,
+							Epoch:     bpa.Epoch,
 						},
 					},
 					IsLeader:   true,

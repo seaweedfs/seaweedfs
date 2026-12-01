@@ -104,6 +104,7 @@ func pickBrokersExcluded(brokers []string, count int, excludedLeadBroker string,
 
 // EnsureAssignmentsToActiveBrokers moves leaders and followers off inactive brokers. A leader
 // moves only when a live replacement exists, and a follower is never its own leader.
+// Every leader change, including the first, bumps the assignment's epoch.
 func EnsureAssignmentsToActiveBrokers(activeBrokers cmap.ConcurrentMap[string, *BrokerStats], followerCount int, assignments []*mq_pb.BrokerPartitionAssignment) (hasChanges bool) {
 	glog.V(4).Infof("EnsureAssignmentsToActiveBrokers: activeBrokers: %v, followerCount: %d, assignments: %v", activeBrokers.Count(), followerCount, assignments)
 
@@ -136,6 +137,10 @@ func EnsureAssignmentsToActiveBrokers(activeBrokers cmap.ConcurrentMap[string, *
 			}
 		}
 		if leader != assignment.LeaderBroker || follower != assignment.FollowerBroker {
+			// The epoch fences the old leader's flushes, so it moves only with the leader.
+			if leader != "" && (assignment.LeaderBroker == "" || !pb.ServerAddress(leader).Equals(pb.ServerAddress(assignment.LeaderBroker))) {
+				assignment.Epoch++
+			}
 			assignment.LeaderBroker, assignment.FollowerBroker = leader, follower
 			hasChanges = true
 		}
