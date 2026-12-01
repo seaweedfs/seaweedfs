@@ -1174,7 +1174,7 @@ func toBalancerTopology(ecNodes []*EcNode, collections []string, diskType types.
 	for _, en := range ecNodes {
 		rackKey := string(en.DC) + ":" + string(en.Rack)
 		node := topo.AddNode(en.Info.Id, string(en.DC), rackKey, en.FreeEcSlot)
-		if noReceiveTargets[en.Info.Id] {
+		if noReceiveTargets[en.Info.Id] || en.Info.GetMaintenance() {
 			node.SetNoReceive()
 		}
 		// Group by physical machine (host) so shards spread across machines, not just
