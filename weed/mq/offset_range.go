@@ -13,11 +13,12 @@ import (
 )
 
 // OffsetRange accumulates the offset ranges recorded on a partition's files,
-// and the newest start second a log file is named by.
+// the newest start second a log file is named by, and the newest message time.
 type OffsetRange struct {
 	earliest, latest       int64
 	hasEarliest, hasLatest bool
 	newestLogFileTime      time.Time
+	newestTsNs             int64
 	// data files that record no range, which may hold offsets below every recorded one
 	unrangedLog     bool
 	unrangedParquet [][]string
@@ -49,6 +50,9 @@ func (r *OffsetRange) Add(entry *filer_pb.Entry) {
 			r.latest, r.hasLatest = v, true
 		}
 	}
+	if b := extended[ExtendedAttrTimestampMax]; len(b) == 8 {
+		r.newestTsNs = max(r.newestTsNs, int64(binary.BigEndian.Uint64(b)))
+	}
 	// compacted files, the fence and other entries do not parse as log file names
 	if t, err := topic.ParseLogFileTime(entry.Name); err == nil && t.After(r.newestLogFileTime) {
 		r.newestLogFileTime = t
@@ -75,6 +79,11 @@ func (r *OffsetRange) Bounds() (earliestOffset, highWaterMark int64) {
 // NewestLogFileTime is the latest start second naming a log file, zero when there is none.
 func (r *OffsetRange) NewestLogFileTime() time.Time {
 	return r.newestLogFileTime
+}
+
+// NewestTsNs is the latest message time a log or parquet file records, zero when none does.
+func (r *OffsetRange) NewestTsNs() int64 {
+	return r.newestTsNs
 }
 
 func (r *OffsetRange) hasUnknownOffsets() bool {
