@@ -1,6 +1,7 @@
 package page_writer
 
 import (
+	"fmt"
 	"io"
 	"os"
 	"sync"
@@ -211,13 +212,35 @@ func (sc *SwapFileChunk) SaveContent(saveFn SaveToStorageFunc) {
 		}
 
 		data := mem.Allocate(int(stopOffset - startOffset))
-		n, _ := sc.swapfile.file.ReadAt(data, startOffset+int64(sc.actualChunkIndex)*sc.swapfile.chunkSize)
-		if n > 0 {
-			reader := util.NewBytesReader(data[:n])
-			saveFn(reader, int64(sc.logicChunkIndex)*sc.swapfile.chunkSize+startOffset, int64(n), tsNs, func() {
+		n, err := sc.swapfile.file.ReadAt(data, startOffset+int64(sc.actualChunkIndex)*sc.swapfile.chunkSize)
+		if n < len(data) {
+			// The bytes were acknowledged to the writer, so uploading less than
+			// the interval or skipping it would publish a hole. Hand the upload a
+			// reader that fails, which records the failure on the handle like a
+			// failed chunk upload, and stop: the handle cannot flush cleanly.
+			if err == nil || err == io.EOF {
+				err = io.ErrUnexpectedEOF
+			}
+			err = fmt.Errorf("read swap file in %s [%d,%d) of chunk %d: %w", sc.swapfile.dir, startOffset, stopOffset, sc.logicChunkIndex, err)
+			glog.Errorf("%v", err)
+			saveFn(&failedReader{err: err}, int64(sc.logicChunkIndex)*sc.swapfile.chunkSize+startOffset, int64(len(data)), tsNs, func() {
 			})
+			mem.Free(data)
+			return
 		}
+		reader := util.NewBytesReader(data)
+		saveFn(reader, int64(sc.logicChunkIndex)*sc.swapfile.chunkSize+startOffset, int64(len(data)), tsNs, func() {
+		})
 		mem.Free(data)
 	}
 
+}
+
+// failedReader fails every read with err.
+type failedReader struct {
+	err error
+}
+
+func (r *failedReader) Read([]byte) (int, error) {
+	return 0, r.err
 }
