@@ -2179,11 +2179,15 @@ func (l *chunkLayerImpl) EvictChunk(idx uint64) error {
 	}
 	l.presenceVer++
 	recorded, pageErr := true, error(nil)
-	if sh := l.shadow; sh != nil {
-		recorded, pageErr = sh.evict(idx) // on v1.1: the absent page is written before this returns
+	if sh := l.shadow; sh != nil && !v11 {
+		recorded, pageErr = sh.evict(idx)
 	}
 	l.stMu.Unlock()
 	if v11 {
+		// Outside stMu (the absent page may sync the WAL first, which takes
+		// the store's lock); the destructive barrier keeps writes and fills
+		// out, so no event falls between the clean check and this one.
+		recorded, pageErr = l.shadow.evict(idx)
 		// No durable absent page, no clear: the bytes stay, and the bits
 		// still say local (a failed or refused page write is the result).
 		if pageErr != nil {

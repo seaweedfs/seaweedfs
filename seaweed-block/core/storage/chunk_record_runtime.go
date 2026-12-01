@@ -100,12 +100,20 @@ type chunkRecordRuntime struct {
 	// noPages keeps the record in memory only: no page is written, an
 	// evict's included (the engine's shadow until pages are wired).
 	noPages bool
-	// holdFills: a fill's whole-local claim waits for the store. A chunk a
-	// fill makes HP is unmarked (its page shows the state before the fill)
-	// until the store's per-block bits durably say every block is local
-	// (Marked). A later change to the chunk ends the hold.
+	// holdFills: a fill's local claim waits for the store. Every fill (A to
+	// HP, P to U) puts the chunk on hold: its page shows the state before the
+	// fill (A, or P once any block is local) until the store's per-block bits
+	// durably say every block is local (Marked). A later write keeps the
+	// hold (the filled blocks are still not durable in the bits); an evict
+	// ends it.
 	holdFills bool
 	unmarked  map[uint64]chunkkernel.Kind
+	// syncThrough makes the WAL durable through a position (nil: nothing to
+	// do). A page's content is backed by the WAL before the page is written:
+	// the page is stamped with the position its snapshot includes, and the
+	// WAL is synced through it first, so a crash cannot drop a write a page
+	// already shows. Called with pubMu held, outside mu.
+	syncThrough func(pos uint64) error
 
 	testBeforePageWrite func(seg uint64)       // tests only: runs outside mu, under pubMu, before a page write
 	testPageWriteErr    func(seg uint64) error // tests only: a page write that fails
@@ -216,13 +224,13 @@ func (r *chunkRecordRuntime) applyLocked(chunk uint64, ev chunkkernel.Event, arg
 	}
 	seg := chunk / chunkRecordSegment
 	if r.holdFills {
-		if ev == chunkkernel.Fill && res.State.Kind == chunkkernel.HashPublished {
+		if _, held := r.unmarked[chunk]; ev == chunkkernel.Fill && !held {
 			if r.unmarked == nil {
 				r.unmarked = map[uint64]chunkkernel.Kind{}
 			}
-			r.unmarked[chunk] = r.kinds[chunk]
-		} else if _, held := r.unmarked[chunk]; held && res.State.Kind != chunkkernel.HashPublished {
-			delete(r.unmarked, chunk)
+			r.unmarked[chunk] = r.kinds[chunk] // A or P
+		} else if held && res.State.Kind == chunkkernel.Absent {
+			delete(r.unmarked, chunk) // an evict: nothing local is claimed
 		}
 	}
 	if res.State.Kind != r.kinds[chunk] || newHash != r.hashes[chunk] {
@@ -242,6 +250,19 @@ func (r *chunkRecordRuntime) applyLocked(chunk uint64, ev chunkkernel.Event, arg
 		}
 	}
 	return eff, nil
+}
+
+// PersistSegmentOf writes the page holding chunk if it is dirty (no-op if
+// its last written content is current): the durable receipt an evict needs
+// before the store's bits may clear, also when the in-memory state was
+// already absent (a retry after a failed page write).
+func (r *chunkRecordRuntime) PersistSegmentOf(chunk uint64) error {
+	if r.noPages {
+		return nil
+	}
+	r.pubMu.Lock()
+	defer r.pubMu.Unlock()
+	return r.writeSegmentLocked(chunk / chunkRecordSegment)
 }
 
 // Unmarked returns the chunks whose fill waits for the store's bits.
@@ -347,6 +368,11 @@ func (r *chunkRecordRuntime) writeHeaderLocked() error {
 		return nil
 	}
 	r.mu.Unlock()
+	if f := r.syncThrough; f != nil {
+		if err := f(g); err != nil {
+			return err
+		}
+	}
 	if err := writeChunkRecordFile(r.dir, chunkRecordHeaderName, encodeChunkRecordHeader(chunkRecordHeader{Epoch: r.epoch, Chunks: r.chunks, G: g})); err != nil {
 		return err
 	}
@@ -375,6 +401,9 @@ func (r *chunkRecordRuntime) writeSegmentLocked(seg uint64) error {
 		c := seg*chunkRecordSegment + uint64(i)
 		k, h := r.kinds[c], r.hashes[c]
 		if held, ok := r.unmarked[c]; ok { // a fill not yet durable in the store's bits
+			if held == chunkkernel.Absent && k != chunkkernel.HashPublished {
+				held = chunkkernel.Partial // written since the fill: some blocks are local
+			}
 			k, h = held, [32]byte{}
 		}
 		code, err := chunkRecordStateCode(k)
@@ -385,6 +414,11 @@ func (r *chunkRecordRuntime) writeSegmentLocked(seg uint64) error {
 		p.Entries[i] = chunkRecordEntry{State: code, Hash: h}
 	}
 	r.mu.Unlock()
+	if f := r.syncThrough; f != nil {
+		if err := f(pos); err != nil {
+			return err
+		}
+	}
 	if h := r.testBeforePageWrite; h != nil {
 		h(seg)
 	}

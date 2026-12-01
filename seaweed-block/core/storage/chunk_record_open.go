@@ -173,17 +173,26 @@ func (l *chunkLayerImpl) loadChunkRecordV11(dir string, epoch uint64) (*chunkRec
 	}
 	sh := &chunkRecordShadow{zeroSum: l.zeroChunkSum(), version: l.chunkVersion, v11: true}
 	sh.applied.Store(storePos)
-	// A page never claims a position above the durable WAL: a crash may drop
-	// an unsynced suffix and recovery hands its LSNs out again, so a page
-	// stamped above it could later be taken as current over reused writes.
-	// The applied position is clamped to the last completed sync (an atomic:
-	// this runs under the record's lock, which writes take under s.mu).
-	durable := func() uint64 { return min(sh.applied.Load(), s.v3.wack.Load()) }
-	rec, err := newChunkRecordRuntime(dir, l.numChunks, epoch, durable, kinds, hashes, valid, ld.Header.G, changedAtOpen)
+	rec, err := newChunkRecordRuntime(dir, l.numChunks, epoch, sh.applied.Load, kinds, hashes, valid, ld.Header.G, changedAtOpen)
 	if err != nil {
 		return nil, err
 	}
 	rec.holdFills = true
+	// A page is stamped with the position its content includes, and the WAL
+	// is made durable through it before the page is written: a crash cannot
+	// drop a write (or reuse its LSN) under a page that shows it.
+	rec.syncThrough = func(pos uint64) error {
+		if s.v3.wack.Load() >= pos {
+			return nil
+		}
+		if _, err := s.Sync(); err != nil {
+			return fmt.Errorf("storage: chunk record: sync the WAL before a page: %w", err)
+		}
+		if w := s.v3.wack.Load(); w < pos {
+			return fmt.Errorf("storage: chunk record: WAL durable through %d, a page needs %d", w, pos)
+		}
+		return nil
+	}
 	sh.rec = rec
 	return sh, nil
 }

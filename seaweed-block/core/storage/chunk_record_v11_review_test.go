@@ -3,6 +3,7 @@ package storage
 import (
 	"errors"
 	"os"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -10,21 +11,17 @@ import (
 	"github.com/seaweedfs/seaweed-block/core/chunkkernel"
 )
 
-// No page and no header claims a position above the durable WAL, and a
-// crash that reuses a lost suffix's LSNs is not hidden by a stale page:
-//  1. a write is appended without a sync and the pages are written: they are
-//     valid through the synced position, not the write's;
-//  2. a crash tears the unsynced record, and the reopen drops it;
-//  3. a write to the same chunk takes the reused LSN, is synced, and a crash
-//     comes before the page is rewritten;
-//  4. the reopen judges the chunk Changed (U), never clean.
-//
-// Mutant (a page stamped with the applied position): step 1 fails.
+// No page and no header claims a position the WAL could still lose: a page
+// is stamped with the position its content includes, and the WAL is synced
+// through that position before the page is written. A write appended
+// without a sync and then shown by a page is durable by the time the page
+// is; a crash can drop no LSN a page claims, so none is reused under it.
+// Mutant (no sync before the page): the page claims a position past the
+// durable WAL.
 func TestV11NoPageClaimsMoreThanTheDurableWAL(t *testing.T) {
 	withV11Format(t)
 	s, path := v11Store(t)
-	f := newFakeChunkRemote()
-	l := v11Attach(t, s, f)
+	l := v11Attach(t, s, newFakeChunkRemote())
 	if _, err := l.Cut(ctTimeout(t)); err != nil {
 		t.Fatal(err)
 	}
@@ -32,40 +29,29 @@ func TestV11NoPageClaimsMoreThanTheDurableWAL(t *testing.T) {
 		t.Fatal(err)
 	}
 	const idx = 2
-	durable := syncedPos(s)
-	lost, err := s.Write(idx*ctChunkBlocks, makeBlock(ctBlockSize, 0x71)) // appended, not synced
+	lsn, err := s.Write(idx*ctChunkBlocks, makeBlock(ctBlockSize, 0x71)) // appended, not synced
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := l.shadow.rec.Flush(); err != nil {
 		t.Fatal(err)
 	}
+	durable := syncedPos(s)
 	pages, _, err := readChunkRecordPages(chunkRecordDir(path), l.numChunks)
 	if err != nil {
 		t.Fatal(err)
 	}
+	seg := uint64(idx) / chunkRecordSegment
+	if p := pages[seg]; p.ValidThrough < lsn {
+		t.Fatalf("setup: the page showing write %d is valid only through %d", lsn, p.ValidThrough)
+	}
 	for seg, p := range pages {
 		if p.ValidThrough > durable {
-			t.Fatalf("page %d valid through %d, the WAL durable through %d (write %d not synced)", seg, p.ValidThrough, durable, lost)
+			t.Fatalf("page %d valid through %d, the WAL durable through %d", seg, p.ValidThrough, durable)
 		}
 	}
 	if h, err := readChunkRecordHeader(chunkRecordDir(path)); err != nil || h.G > durable {
 		t.Fatalf("header G %d (err %v), the WAL durable through %d", h.G, err, durable)
-	}
-	crashStore(t, s)
-	damageRecord(t, path, lost)
-	r := reopenRecovered(t, path)
-	r.HoldExtentDrainUntilChunkLayer()
-	v11Attach(t, r, f)
-	if _, err := r.Write(idx*ctChunkBlocks, makeBlock(ctBlockSize, 0x72)); err != nil { // the reused LSN
-		t.Fatal(err)
-	}
-	if _, err := r.Sync(); err != nil {
-		t.Fatal(err)
-	}
-	l2 := v11Reopen(t, r, path, f)
-	if k := shadowKind(l2, idx); k != chunkkernel.Unknown {
-		t.Fatalf("a chunk written at a reused LSN reopened %s, want U", k)
 	}
 }
 
@@ -77,19 +63,31 @@ func TestV11CloseDuringTheUpgradeRefusesTheAttach(t *testing.T) {
 	s, _ := v11Store(t)
 	parked, release := make(chan struct{}), make(chan struct{})
 	var first atomic.Bool
+	var releaseOnce sync.Once
+	letGo := func() { releaseOnce.Do(func() { close(release) }) }
 	testAfterChunkRecordUpgrade = func() {
 		if first.CompareAndSwap(false, true) {
 			close(parked)
 			<-release
 		}
 	}
-	t.Cleanup(func() { testAfterChunkRecordUpgrade = nil })
 	type result struct {
 		l   chunkLayer
 		err error
 	}
 	done := make(chan result, 1)
+	attached := make(chan struct{})
+	t.Cleanup(func() { // registered before launch: release, join, then restore the hook
+		letGo()
+		select {
+		case <-attached:
+		case <-time.After(ctLocalBound):
+			t.Error("the attach did not return")
+		}
+		testAfterChunkRecordUpgrade = nil
+	})
 	go func() {
+		defer close(attached)
 		cfg := ctConfig(1)
 		cfg.Bitmap = nil
 		l, err := attachChunkLayer(s, newFakeChunkRemote(), cfg)
@@ -107,10 +105,9 @@ func TestV11CloseDuringTheUpgradeRefusesTheAttach(t *testing.T) {
 	select {
 	case <-closed:
 	case <-time.After(ctLocalBound):
-		close(release)
 		t.Fatal("Close did not complete while the attach was parked")
 	}
-	close(release)
+	letGo()
 	var r result
 	select {
 	case r = <-done:
@@ -159,7 +156,8 @@ func TestV11EvictWithoutItsAbsentPageClearsNothing(t *testing.T) {
 
 // A batch of fill marks taken before an evict cannot land after the evict's
 // clear: the evict waits for the batch (markMu), then writes its absent
-// page and clears the bits; the chunk ends absent with no local bits.
+// page and clears the bits; the chunk ends absent with no local bits. Every
+// wait is bounded, and the workers are released and joined on every path.
 func TestV11ParkedFillBatchCannotOverwriteAnEvict(t *testing.T) {
 	s, path, l, _ := v11LazyVolume(t)
 	const idx = 2
@@ -167,25 +165,56 @@ func TestV11ParkedFillBatchCannotOverwriteAnEvict(t *testing.T) {
 		t.Fatal(err)
 	}
 	entered, release := make(chan struct{}), make(chan struct{})
+	var enterOnce, releaseOnce sync.Once
+	letGo := func() { releaseOnce.Do(func() { close(release) }) }
 	prev := markChunksLocal
-	markChunksLocal = func(s *WALStore, chunks []uint64) error { close(entered); <-release; return prev(s, chunks) }
-	t.Cleanup(func() { markChunksLocal = prev })
-	marked := make(chan error, 1)
-	go func() { marked <- l.markFills(l.shadow) }()
-	<-entered
-	evicted := make(chan error, 1)
-	go func() { evicted <- l.EvictChunk(idx) }()
+	markChunksLocal = func(s *WALStore, chunks []uint64) error {
+		enterOnce.Do(func() { close(entered) })
+		<-release
+		return prev(s, chunks)
+	}
+	marked, evicted := make(chan error, 1), make(chan error, 1)
+	var workers sync.WaitGroup
+	t.Cleanup(func() { // registered before launch: release, join, then restore the hook
+		letGo()
+		joined := make(chan struct{})
+		go func() { workers.Wait(); close(joined) }()
+		select {
+		case <-joined:
+		case <-time.After(ctLocalBound):
+			t.Error("the mark or evict worker did not return")
+		}
+		markChunksLocal = prev
+	})
+	recv := func(what string, ch <-chan error) error {
+		t.Helper()
+		select {
+		case err := <-ch:
+			return err
+		case <-time.After(ctLocalBound):
+			t.Fatalf("%s did not return", what)
+			return nil
+		}
+	}
+	workers.Add(1)
+	go func() { defer workers.Done(); marked <- l.markFills(l.shadow) }()
+	select {
+	case <-entered:
+	case <-time.After(ctLocalBound):
+		t.Fatal("setup: the fill batch never reached the store")
+	}
+	workers.Add(1)
+	go func() { defer workers.Done(); evicted <- l.EvictChunk(idx) }()
 	select {
 	case err := <-evicted:
-		close(release)
 		t.Fatalf("the evict ran inside a parked fill batch: %v", err)
 	case <-time.After(100 * time.Millisecond):
 	}
-	close(release)
-	if err := <-marked; err != nil {
+	letGo()
+	if err := recv("the fill batch", marked); err != nil {
 		t.Fatal(err)
 	}
-	if err := <-evicted; err != nil {
+	if err := recv("the evict", evicted); err != nil {
 		t.Fatal(err)
 	}
 	if cov, _, err := s.Coverage(idx); err != nil || cov != CoverageNone {

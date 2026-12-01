@@ -166,8 +166,12 @@ func (s *chunkRecordShadow) defect(chunk uint64, ev chunkkernel.Event, err error
 // cov (nil for none) is the store's coverage of the chunk after the write
 // (on the v1.1 format: the per-block bits the write just marked): all on
 // the last missing block of an absent chunk.
+//
+// The version bump and the applied position move in the write's own step,
+// under the record's lock: a page snapshot (under the same lock) never
+// includes a write's state without its position, nor its position without
+// its state.
 func (s *chunkRecordShadow) write(chunk, lsn uint64, bump func(), cov func() string) {
-	defer s.raiseApplied(lsn)
 	_, _, err := s.rec.ApplyIf(chunk, chunkkernel.Write, func(k chunkkernel.Kind) chunkkernel.Arg {
 		if k == chunkkernel.Absent || k == chunkkernel.Partial {
 			if cov != nil && cov() == "all" {
@@ -176,7 +180,7 @@ func (s *chunkRecordShadow) write(chunk, lsn uint64, bump func(), cov func() str
 			return chunkkernel.Arg{Value: "some"}
 		}
 		return chunkkernel.Arg{Value: "all"}
-	}, nil, func(chunkkernel.Kind) bool { bump(); return true })
+	}, nil, func(chunkkernel.Kind) bool { bump(); s.raiseApplied(lsn); return true })
 	if err != nil {
 		s.defect(chunk, chunkkernel.Write, err)
 	}
@@ -290,8 +294,15 @@ func (s *chunkRecordShadow) evict(chunk uint64) (bool, error) {
 		s.mu.Lock()
 		s.skippedEvicts++
 		s.mu.Unlock()
+		return false, nil
 	}
-	return ok, nil
+	// The receipt: the page holding the chunk is durable with A, whether this
+	// call changed it (HP to A, written before Apply returned) or a retry
+	// finds it already A in memory after a failed page write.
+	if err := s.rec.PersistSegmentOf(chunk); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // changedAll is a BASE install completing (before the checkpoint passes
