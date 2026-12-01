@@ -1002,17 +1002,21 @@ func processUpdateEvent(
 		if renamed {
 			// what the filer holds now goes up first: when it has become
 			// remote-only, the old key is what it is copied from
-			keepOld, err := uploadCurrentEntry(filerClient, filerSource, client, message.NewParentPath, message.NewEntry.Name, eventSource, dest, storageClass, sourceOf)
+			old, err := uploadCurrentEntry(filerClient, filerSource, client, message.NewParentPath, message.NewEntry.Name, eventSource, dest, storageClass, sourceOf)
 			if err != nil {
 				return err
 			}
-			if keepOld {
+			switch old {
+			case oldKeyKeep:
 				glog.Errorf("source data gone: keeping %s (renamed to %s)", remote_storage.FormatLocation(oldDest), remote_storage.FormatLocation(dest))
 				return nil
+			case oldKeyDelete:
+				if err := deleteOld(); err != nil {
+					return err
+				}
 			}
-			if err := deleteOld(); err != nil {
-				return err
-			}
+			// oldKeyHandled: the remote-only copy cleaned up its own source,
+			// only while it was still the object the stamp describes
 			return releaseRenamedSource(filerSource, client, mountedDir, remoteStorageMountLocation, message)
 		}
 		return nil
@@ -1203,44 +1207,56 @@ func openRemoteObject(client remote_storage.RemoteStorageClient, loc *remote_pb.
 // finishes a rename: its stamp can already describe the destination (a sync
 // plus remote.uncache in the meantime), and only then is it complete.
 //
-// keepOld reports that the current entry's data is gone (errSourceGone): the
-// caller then leaves the old key, which may hold the only copy. Otherwise the
-// old key may go once this returns without an error.
-func uploadCurrentEntry(filerClient filer_pb.FilerClient, filerSource filer_pb.FilerClient, client remote_storage.RemoteStorageClient, dir, name string, oldSource renameSource, dest *remote_pb.RemoteStorageLocation, storageClass string, sourceOf func(*filer_pb.Entry, renameSource) renameSource) (keepOld bool, err error) {
+// The result says what the caller does with the old key once this returns
+// without an error: oldKeyKeep when the current entry's data is gone
+// (errSourceGone) and the old key may hold the only copy; oldKeyHandled when
+// the remote-only copy already removed its source, and only if it was still
+// the object its stamp describes; oldKeyDelete otherwise.
+func uploadCurrentEntry(filerClient filer_pb.FilerClient, filerSource filer_pb.FilerClient, client remote_storage.RemoteStorageClient, dir, name string, oldSource renameSource, dest *remote_pb.RemoteStorageLocation, storageClass string, sourceOf func(*filer_pb.Entry, renameSource) renameSource) (oldKey, error) {
 	ctx, cancel := lookupContext()
 	defer cancel()
 	current, _, _, err := filer_pb.GetEntry(ctx, filerSource, util.NewFullPath(dir, name))
 	if errors.Is(err, filer_pb.ErrNotFound) {
-		return false, nil
+		return oldKeyDelete, nil
 	}
 	if err != nil {
-		return false, err
+		return oldKeyDelete, err
 	}
 	if current.IsDirectory {
-		return false, nil
+		return oldKeyDelete, nil
 	}
 	if isRemoteOnly(current) {
-		return false, completeRemoteOnlyRename(filerClient, client, dir, current, sourceOf(current, oldSource), dest, storageClass)
+		return oldKeyHandled, completeRemoteOnlyRename(filerClient, client, dir, current, sourceOf(current, oldSource), dest, storageClass)
 	}
 	if shouldSendToRemote(current) {
 		glog.V(0).Infof("leaving %s to the rewrite that superseded the rename", remote_storage.FormatLocation(dest))
-		return false, nil
+		return oldKeyDelete, nil
 	}
 	glog.V(0).Infof("uploading the current %s in place of the superseded rename", remote_storage.FormatLocation(dest))
 	remoteEntry, writeErr := retriedWriteFile(client, filerSource, dir, remoteWriteEntry(current, storageClass), dest)
 	if errors.Is(writeErr, errSuperseded) {
 		glog.Errorf("skipping %s: %v", remote_storage.FormatLocation(dest), writeErr)
-		return false, nil
+		return oldKeyDelete, nil
 	}
 	if errors.Is(writeErr, errSourceGone) {
 		// logged and counted by retriedWriteFile; nothing can upload it
-		return true, nil
+		return oldKeyKeep, nil
 	}
 	if writeErr != nil {
-		return false, writeErr
+		return oldKeyDelete, writeErr
 	}
-	return false, updateLocalEntry(filerClient, dir, current, remoteEntry)
+	return oldKeyDelete, updateLocalEntry(filerClient, dir, current, remoteEntry)
 }
+
+// oldKey is what a superseded rename does with its renamed-from key
+// (uploadCurrentEntry).
+type oldKey int
+
+const (
+	oldKeyDelete oldKey = iota
+	oldKeyKeep
+	oldKeyHandled
+)
 
 // recoverSupersededCreate finishes a create reshaped from a rename into the
 // mount when the filer has moved past the entry the event described. A plain
@@ -1534,11 +1550,14 @@ func retriedWriteFile(client remote_storage.RemoteStorageClient, filerSource fil
 			return attemptErr
 		}
 		fid := goneFid(sourceErr, newEntry)
-		if !sourceGone.observe(path, chunkSetKey(newEntry), grace, time.Now()) {
+		gone, isNew := sourceGone.observe(path, sightingKey(newEntry, grace), grace, time.Now())
+		if !gone {
 			return attemptErr
 		}
-		n := sourceGoneCount.Add(1)
-		glog.Errorf("source data gone: %s (fid %s): not written back to %s (%d in this process; %v)", path, fid, remote_storage.FormatLocation(dest), n, sourceErr)
+		if isNew {
+			n := sourceGoneCount.Add(1)
+			glog.Errorf("source data gone: %s (fid %s): not written back to %s (%d in this process; %v)", path, fid, remote_storage.FormatLocation(dest), n, sourceErr)
+		}
 		return fmt.Errorf("%s (fid %s): %w", path, fid, errSourceGone)
 	}
 	err = util.RetryOnError("writeFile", func(err error) bool {

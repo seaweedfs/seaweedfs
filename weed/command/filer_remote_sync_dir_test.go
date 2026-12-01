@@ -567,6 +567,22 @@ func (c *changingFilerClient) WithFilerClient(_ bool, fn func(filer_pb.SeaweedFi
 	return fn(c)
 }
 
+// replacingRemote puts another object at path once a write completes: a
+// replacement landing on a key while something else is being copied.
+type replacingRemote struct {
+	*recordingRemote
+	path string
+	with []byte
+}
+
+func (r replacingRemote) WriteFile(loc *remote_pb.RemoteStorageLocation, entry *filer_pb.Entry, reader io.Reader) (*filer_pb.RemoteEntry, error) {
+	e, err := r.recordingRemote.WriteFile(loc, entry, reader)
+	if err == nil {
+		r.objects[r.path] = r.with
+	}
+	return e, err
+}
+
 // blockingFilerClient answers a lookup only when its context ends.
 type blockingFilerClient struct {
 	stubFilerClient
@@ -1888,6 +1904,35 @@ func TestSupersededRenameUploadsCurrentEntry(t *testing.T) {
 		}
 		if _, ok := remote.objects["/b/dir/a.txt"]; ok {
 			t.Errorf("the old key is still there after the rename completed")
+		}
+	})
+
+	t.Run("uncached, and the old key replaced during the copy: the replacement stays", func(t *testing.T) {
+		// the copy cleans up its source only while it is the object the
+		// stamp describes; nothing after it may delete the old key blindly
+		stamp := &filer_pb.RemoteEntry{StorageName: "gcs", RemoteMtime: 1786096669, RemoteSize: 7}
+		synced := &filer_pb.SubscribeMetadataResponse{
+			Directory: "/buckets/b/dir",
+			EventNotification: &filer_pb.EventNotification{
+				OldEntry:      entryWith("a.txt", stamp, chunk("3,01", "e1")),
+				NewParentPath: "/buckets/b/dir",
+				NewEntry:      entryWith("b.txt", stamp, chunk("3,01", "e1")),
+			},
+		}
+		inner := &recordingRemote{objects: map[string][]byte{"/b/dir/a.txt": []byte("payload")}}
+		remote := replacingRemote{recordingRemote: inner, path: "/b/dir/a.txt", with: []byte("a newer object")}
+		filerClient := &changingFilerClient{seq: []*filer_pb.Entry{
+			entryWith("b.txt", stamp, chunk("3,01", "e1")),
+			entryWith("b.txt", stamp),
+		}}
+		if err := processUpdateEvent(filerClient, filerClient, "", remote, mountedDir, mountLoc, synced); err != nil {
+			t.Fatalf("err = %v", err)
+		}
+		if len(inner.writes) != 1 || string(inner.written[0]) != "payload" {
+			t.Fatalf("writes = %+v (%q), want the old object copied", inner.writes, inner.written)
+		}
+		if got := string(inner.objects["/b/dir/a.txt"]); got != "a newer object" {
+			t.Errorf("old key holds %q, want the replacement kept", got)
 		}
 	})
 

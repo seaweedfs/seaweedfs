@@ -152,45 +152,79 @@ func TestSourceGoneTrackerGrace(t *testing.T) {
 	const grace = 5 * time.Minute
 	t0 := time.Unix(1_800_000_000, 0)
 	tr := newSourceGoneTracker()
+	observe := func(path, key string, grace time.Duration, at time.Time) bool {
+		gone, _ := tr.observe(path, key, grace, at)
+		return gone
+	}
 
-	if tr.observe("/a", "1,01", grace, t0) || tr.observe("/a", "1,01", grace, t0.Add(time.Minute)) || tr.observe("/a", "1,01", grace, t0.Add(2*time.Minute)) {
+	if observe("/a", "1,01", grace, t0) || observe("/a", "1,01", grace, t0.Add(time.Minute)) || observe("/a", "1,01", grace, t0.Add(2*time.Minute)) {
 		t.Fatal("gone before the grace ended")
 	}
-	if !tr.observe("/a", "1,01", grace, t0.Add(5*time.Minute)) {
+	if !observe("/a", "1,01", grace, t0.Add(5*time.Minute)) {
 		t.Fatal("not gone after the grace and three answers")
 	}
 	// a later event of the same gone entry is skipped at once
-	if !tr.observe("/a", "1,01", grace, t0.Add(6*time.Minute)) {
+	if !observe("/a", "1,01", grace, t0.Add(6*time.Minute)) {
 		t.Fatal("a known-gone entry waits for another grace")
 	}
 	// written back or failed otherwise since: the grace starts again
 	tr.forget("/a")
-	if tr.observe("/a", "1,01", grace, t0.Add(7*time.Minute)) {
+	if observe("/a", "1,01", grace, t0.Add(7*time.Minute)) {
 		t.Fatal("gone on the first answer after forget")
 	}
 
 	// an unknown path never matches the empty fid of a chunkless entry
-	if tr.observe("/c", "", grace, t0) {
+	if observe("/c", "", grace, t0) {
 		t.Fatal("a first sighting with an empty fid counted as gone")
 	}
 
 	// many answers inside the grace are not enough
 	for i := 0; i < 10; i++ {
-		if tr.observe("/b", "1,02", grace, t0.Add(time.Duration(i)*time.Second)) {
+		if observe("/b", "1,02", grace, t0.Add(time.Duration(i)*time.Second)) {
 			t.Fatalf("answer %d: gone inside the grace", i)
 		}
 	}
 	tr.forget("/b")
-	if tr.observe("/b", "1,02", grace, t0.Add(6*time.Minute)) || tr.observe("/b", "1,02", grace, t0.Add(7*time.Minute)) || tr.observe("/b", "1,02", grace, t0.Add(8*time.Minute)) {
+	if observe("/b", "1,02", grace, t0.Add(6*time.Minute)) || observe("/b", "1,02", grace, t0.Add(7*time.Minute)) || observe("/b", "1,02", grace, t0.Add(8*time.Minute)) {
 		t.Fatal("gone without a full grace after forget")
 	}
 	// another chunk of the same path starts again too
-	if tr.observe("/b", "1,03", grace, t0.Add(20*time.Minute)) {
+	if observe("/b", "1,03", grace, t0.Add(20*time.Minute)) {
 		t.Fatal("gone on a new chunk's first answer")
 	}
 }
 
 // TestSourceGoneGraceFor: what counts as a sighting, and how long it must hold.
+// TestSourceGoneTrackerCountsOnceAndKeepsEvidenceApart: a path is new-gone
+// once (replayed events of it are skipped without another log line or
+// count), and a run of lookup misses never lends its start to a later 404.
+func TestSourceGoneTrackerCountsOnceAndKeepsEvidenceApart(t *testing.T) {
+	withSourceGone(t, 5*time.Minute, 3)
+	t0 := time.Unix(1_800_000_000, 0)
+	entry := entryWith("x.jpg", nil, chunk("79,01", "e1"))
+
+	tr := newSourceGoneTracker()
+	key := sightingKey(entry, sourceGoneGrace)
+	for i, at := range []time.Duration{0, time.Minute, 5 * time.Minute} {
+		gone, isNew := tr.observe("/x", key, sourceGoneGrace, t0.Add(at))
+		if want := i == 2; gone != want || isNew != want {
+			t.Fatalf("answer %d: gone=%v new=%v, want %v %v", i, gone, isNew, want, want)
+		}
+	}
+	if gone, isNew := tr.observe("/x", key, sourceGoneGrace, t0.Add(6*time.Minute)); !gone || isNew {
+		t.Errorf("a replay of a gone path: gone=%v new=%v, want gone and not new", gone, isNew)
+	}
+
+	lookup := 30 * time.Minute
+	tr = newSourceGoneTracker()
+	tr.observe("/y", sightingKey(entry, lookup), lookup, t0)
+	tr.observe("/y", sightingKey(entry, lookup), lookup, t0.Add(time.Minute))
+	// one 404 five minutes after the first lookup miss is a first 404
+	if gone, _ := tr.observe("/y", sightingKey(entry, sourceGoneGrace), sourceGoneGrace, t0.Add(5*time.Minute)); gone {
+		t.Error("one 404 after lookup misses counted as gone: the misses lent it their start and answers")
+	}
+}
+
 func TestSourceGoneGraceFor(t *testing.T) {
 	withSourceGone(t, 5*time.Minute, 3)
 	for _, tc := range []struct {

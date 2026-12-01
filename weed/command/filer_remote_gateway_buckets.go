@@ -531,15 +531,21 @@ func (option *RemoteGatewayOptions) makeBucketedEventProcessor(filerSource *sour
 				if writeErr != nil && !errors.Is(writeErr, errSuperseded) {
 					return writeErr
 				}
+				if errors.Is(writeErr, errSuperseded) {
+					// The event that superseded this one uploads the new key,
+					// unless its own data turns out to be gone: the old object
+					// stays, since nothing here proves the new key holds the
+					// content (it may be left behind once it does).
+					glog.Errorf("skipping %s: %v", remote_storage.FormatLocation(newDest), writeErr)
+					if deleteOldFile != nil {
+						glog.V(0).Infof("keep %s: the superseding event writes %s", remote_storage.FormatLocation(oldDest), remote_storage.FormatLocation(newDest))
+					}
+					return releaseGatewayRenamedSource(filerSource, option, message)
+				}
 				if deleteOldFile != nil {
 					if err := deleteOldFile(); err != nil {
 						return err
 					}
-				}
-				if errors.Is(writeErr, errSuperseded) {
-					// the event that superseded this one uploads the new key
-					glog.Errorf("skipping %s: %v", remote_storage.FormatLocation(newDest), writeErr)
-					return releaseGatewayRenamedSource(filerSource, option, message)
 				}
 				if err := updateLocalEntry(option, message.NewParentPath, message.NewEntry, remoteEntry); err != nil {
 					return err

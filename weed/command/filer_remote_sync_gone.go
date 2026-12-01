@@ -204,13 +204,22 @@ func newSourceGoneTracker() *sourceGoneTracker {
 
 var sourceGone = newSourceGoneTracker()
 
-// observe records a sighting for path's content (chunkSetKey) and reports
-// whether it has now held for grace over sourceGoneMinAnswers attempts.
-func (t *sourceGoneTracker) observe(path, key string, grace time.Duration, now time.Time) bool {
+// sightingKey is what sightings in a row must share: the entry's content
+// and the kind of evidence (its grace). A run of lookup misses and a run of
+// 404s are counted apart, so neither borrows the other's start or answers.
+func sightingKey(entry *filer_pb.Entry, grace time.Duration) string {
+	return chunkSetKey(entry) + "/" + grace.String()
+}
+
+// observe records a sighting for path under key (sightingKey) and reports
+// whether it has now held for grace over sourceGoneMinAnswers attempts, and
+// whether this call is the one that found it gone (a path already known gone
+// reports gone, not new).
+func (t *sourceGoneTracker) observe(path, key string, grace time.Duration, now time.Time) (gone, isNew bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if g, ok := t.gone[path]; ok && g == key {
-		return true
+		return true, false
 	}
 	s := t.seen[path]
 	if s == nil || s.key != key {
@@ -228,9 +237,9 @@ func (t *sourceGoneTracker) observe(path, key string, grace time.Duration, now t
 			t.gone = map[string]string{}
 		}
 		t.gone[path] = key
-		return true
+		return true, true
 	}
-	return false
+	return false, false
 }
 
 // pruneSeen drops sightings of paths no attempt has reached for longer than
