@@ -74,8 +74,13 @@ func TestLookupFenceNotAboveAConcurrentExpiryDelete(t *testing.T) {
 	if _, found := store.entries[path]; found {
 		t.Fatal("expired object still stored")
 	}
+	// The store hands the first lookup its copy before the hook expires the
+	// object, so it returns the live object.
+	if a.err != nil || a.resp.GetEntry() == nil {
+		t.Fatalf("first lookup: err=%v entry=%v, want the live object", a.err, a.resp.GetEntry())
+	}
 	deletePos := fs.filer.LocalMetaLogBuffer.LastTsNs.Load()
-	if a.err == nil && a.resp.Entry != nil && a.resp.LogTsNs >= deletePos {
+	if a.resp.LogTsNs >= deletePos {
 		t.Fatalf("first lookup returned the object under fence %d, at or above its delete at %d", a.resp.LogTsNs, deletePos)
 	}
 }
