@@ -3,6 +3,7 @@ package broker
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer_client"
@@ -54,11 +55,15 @@ type MessageQueueBroker struct {
 	option            *MessageQueueBrokerOption
 	grpcDialOption    grpc.DialOption
 	MasterClient      *wdclient.MasterClient
+	filersLock        sync.RWMutex
 	filers            map[pb.ServerAddress]struct{}
 	currentFiler      pb.ServerAddress
 	localTopicManager *topic.LocalTopicManager
 	PubBalancer       *pub_balancer.PubBalancer
-	lockAsBalancer    *cluster.LiveLock
+	// nil until a filer is found to hold the balancer election on
+	lockAsBalancer atomic.Pointer[cluster.LiveLock]
+	balancerSettle balancerSettle
+	balancerRing   lockRing
 	// TODO: Add native offset management to broker
 	// ASSUMPTION: BrokerOffsetManager handles all partition offset assignment
 	offsetManager  *BrokerOffsetManager
@@ -72,14 +77,27 @@ type MessageQueueBroker struct {
 	topicCache    map[string]*topicCacheEntry
 	topicCacheMu  sync.RWMutex
 	topicCacheTTL time.Duration
+
+	ctx      context.Context
+	cancel   context.CancelFunc
+	stopOnce sync.Once
+	// cancelled shutdownFlushBudget into Stop, ending every flush still retrying
+	flushCtx    context.Context
+	flushCancel context.CancelFunc
 }
 
 func NewMessageBroker(option *MessageQueueBrokerOption, grpcDialOption grpc.DialOption) (mqBroker *MessageQueueBroker, err error) {
 
 	pubBalancer := pub_balancer.NewPubBalancer()
 	subCoordinator := sub_coordinator.NewSubCoordinator()
+	ctx, cancel := context.WithCancel(context.Background())
+	flushCtx, flushCancel := context.WithCancel(context.Background())
 
 	mqBroker = &MessageQueueBroker{
+		ctx:               ctx,
+		cancel:            cancel,
+		flushCtx:          flushCtx,
+		flushCancel:       flushCancel,
 		option:            option,
 		grpcDialOption:    grpcDialOption,
 		MasterClient:      wdclient.NewMasterClient(grpcDialOption, option.FilerGroup, cluster.BrokerType, option.BrokerAddress(), option.DataCenter, option.Rack, *pb.NewServiceDiscoveryFromMap(option.Masters)),
@@ -107,53 +125,98 @@ func NewMessageBroker(option *MessageQueueBrokerOption, grpcDialOption grpc.Dial
 	subCoordinator.FilerClientAccessor = fca
 
 	mqBroker.MasterClient.SetOnPeerUpdateFn(mqBroker.OnBrokerUpdate)
+	// Subscribe before connecting: the master sends the full ring only on connect.
+	mqBroker.MasterClient.SetOnLockRingUpdateFn(func(update *master_pb.LockRingUpdate) {
+		servers := make([]pb.ServerAddress, 0, len(update.Servers))
+		for _, s := range update.Servers {
+			servers = append(servers, pb.ServerAddress(s))
+		}
+		mqBroker.balancerRing.set(servers, update.Version)
+	})
+	mqBroker.MasterClient.SetOnMasterChangeFn(func(previous, current pb.ServerAddress) {
+		mqBroker.balancerRing.reset()
+	})
 	pubBalancer.OnPartitionChange = mqBroker.SubCoordinator.OnPartitionChange
 
-	go mqBroker.MasterClient.KeepConnectedToMaster(context.Background())
+	go mqBroker.MasterClient.KeepConnectedToMaster(ctx)
 
 	// Initialize offset manager using the filer accessor
 	// The filer accessor will automatically use the current filer address as it gets discovered
 	// No hardcoded namespace/topic - offset storage now derives paths from actual topic information
 	mqBroker.offsetManager = NewBrokerOffsetManagerWithFilerAccessor(fca)
-	glog.V(0).Infof("broker initialized offset manager with filer accessor (current filer: %s)", mqBroker.GetFiler())
 
 	// Start idle partition cleanup task
 	// Cleans up partitions with no publishers/subscribers after 5 minutes of idle time
 	// Checks every 1 minute to avoid memory bloat from short-lived topics
 	mqBroker.localTopicManager.StartIdlePartitionCleanup(
-		context.Background(),
+		ctx,
 		1*time.Minute, // Check interval
 		5*time.Minute, // Idle timeout - clean up after 5 minutes of no activity
 	)
 	glog.V(0).Info("Started idle partition cleanup task (check: 1m, timeout: 5m)")
 
-	existingNodes, listErr := cluster.ListExistingPeerUpdates(context.Background(), mqBroker.MasterClient.GetMaster(context.Background()), grpcDialOption, option.FilerGroup, cluster.FilerType)
+	go mqBroker.joinBalancer()
+
+	return mqBroker, nil
+}
+
+// joinBalancer waits for a filer, then runs for balancer and keeps this
+// broker connected to whichever broker holds the role.
+func (b *MessageQueueBroker) joinBalancer() {
+	existingNodes, listErr := cluster.ListExistingPeerUpdates(b.ctx, b.MasterClient.GetMaster(b.ctx), b.grpcDialOption, b.option.FilerGroup, cluster.FilerType)
 	if listErr != nil {
 		glog.Warningf("broker failed to list existing peers: %v", listErr)
 	}
 	for _, newNode := range existingNodes {
-		mqBroker.OnBrokerUpdate(newNode, time.Now())
+		b.OnBrokerUpdate(newNode, time.Now())
 	}
 
-	// keep connecting to balancer
-	go func() {
-		for mqBroker.currentFiler == "" {
-			time.Sleep(time.Millisecond * 237)
+	filer := b.GetFiler()
+	for filer == "" {
+		select {
+		case <-b.ctx.Done():
+			return
+		case <-time.After(237 * time.Millisecond):
 		}
-		self := option.BrokerAddress()
-		glog.V(0).Infof("broker %s found filer %s", self, mqBroker.currentFiler)
+		filer = b.GetFiler()
+	}
+	self := b.option.BrokerAddress()
+	glog.V(0).Infof("broker %s found filer %s", self, filer)
 
-		newBrokerBalancerCh := make(chan string, 1)
-		lockClient := cluster.NewLockClient(grpcDialOption, mqBroker.currentFiler)
-		lockClient.TokenSource = security.FilerAdminToken
-		mqBroker.lockAsBalancer = lockClient.StartLongLivedLock(pub_balancer.LockBrokerBalancer, string(self), func(newLockOwner string) {
-			glog.V(0).Infof("broker %s found balanacer %s", self, newLockOwner)
-			newBrokerBalancerCh <- newLockOwner
-		}, lock_manager.LiveLockTTL)
-		mqBroker.KeepConnectedToBrokerBalancer(newBrokerBalancerCh)
-	}()
+	newBrokerBalancerCh := make(chan string, 1)
+	lockClient := cluster.NewLockClient(b.grpcDialOption, filer)
+	lockClient.TokenSource = security.FilerAdminToken
+	b.balancerRing.attach(lockClient)
+	lock := lockClient.StartLongLivedLock(pub_balancer.LockBrokerBalancer, string(self), func(newLockOwner string) {
+		glog.V(0).Infof("broker %s found balancer %s", self, newLockOwner)
+		select {
+		case newBrokerBalancerCh <- newLockOwner:
+		case <-b.ctx.Done():
+		}
+	}, lock_manager.LiveLockTTL)
+	b.lockAsBalancer.Store(lock)
+	if b.ctx.Err() != nil {
+		// Stop may have run before the lock was published
+		if lock := b.lockAsBalancer.Swap(nil); lock != nil {
+			lock.Stop()
+		}
+		return
+	}
+	b.KeepConnectedToBrokerBalancer(newBrokerBalancerCh)
+}
 
-	return mqBroker, nil
+// Stop releases the balancer role and flushes every partition this broker holds.
+func (b *MessageQueueBroker) Stop() {
+	b.stopOnce.Do(func() {
+		b.cancel()
+		time.AfterFunc(shutdownFlushBudget, b.flushCancel)
+		if lock := b.lockAsBalancer.Swap(nil); lock != nil {
+			if err := lock.Stop(); err != nil {
+				glog.Warningf("release broker balancer lock: %v", err)
+			}
+		}
+		b.localTopicManager.Shutdown()
+	})
 }
 
 func (b *MessageQueueBroker) OnBrokerUpdate(update *master_pb.ClusterNodeUpdate, startFrom time.Time) {
@@ -162,20 +225,20 @@ func (b *MessageQueueBroker) OnBrokerUpdate(update *master_pb.ClusterNodeUpdate,
 	}
 
 	address := pb.ServerAddress(update.Address)
+	b.filersLock.Lock()
+	defer b.filersLock.Unlock()
 	if update.IsAdd {
 		b.filers[address] = struct{}{}
 		if b.currentFiler == "" {
 			b.currentFiler = address
-			// The offset manager will automatically use the updated filer through the filer accessor
-			glog.V(0).Infof("broker discovered filer %s (offset manager will automatically use it via filer accessor)", address)
+			glog.V(0).Infof("broker discovered filer %s", address)
 		}
 	} else {
 		delete(b.filers, address)
 		if b.currentFiler == address {
 			for filer := range b.filers {
 				b.currentFiler = filer
-				// The offset manager will automatically use the new filer through the filer accessor
-				glog.V(0).Infof("broker switched to filer %s (offset manager will automatically use it)", filer)
+				glog.V(0).Infof("broker switched to filer %s", filer)
 				break
 			}
 		}
@@ -188,6 +251,8 @@ func (b *MessageQueueBroker) GetGrpcDialOption() grpc.DialOption {
 }
 
 func (b *MessageQueueBroker) GetFiler() pb.ServerAddress {
+	b.filersLock.RLock()
+	defer b.filersLock.RUnlock()
 	return b.currentFiler
 }
 

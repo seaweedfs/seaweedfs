@@ -111,15 +111,19 @@ func (mqBrokerOpt *MessageQueueBrokerOptions) startQueueServer() bool {
 	}
 
 	// Create main gRPC server
-	grpcS := pb.NewGrpcServer(security.LoadServerTLS(util.GetViper(), "grpc.msg_broker"))
+	tlsCreds, tlsVerify := security.LoadServerTLS(util.GetViper(), "grpc.msg_broker")
+	serverOptions := append([]grpc.ServerOption{tlsCreds, tlsVerify}, broker.GrpcServerOptions()...)
+	grpcS := pb.NewGrpcServer(serverOptions...)
 	mq_pb.RegisterSeaweedMessagingServer(grpcS, qs)
 	reflection.Register(grpcS)
+	grace.OnInterrupt(grpcS.Stop)
 
 	// Start localhost listener if available
 	if localL != nil {
-		localGrpcS := pb.NewGrpcServer(security.LoadServerTLS(util.GetViper(), "grpc.msg_broker"))
+		localGrpcS := pb.NewGrpcServer(serverOptions...)
 		mq_pb.RegisterSeaweedMessagingServer(localGrpcS, qs)
 		reflection.Register(localGrpcS)
+		grace.OnInterrupt(localGrpcS.Stop)
 		go func() {
 			glog.V(0).Infof("MQ Broker listening on localhost:%d", *mqBrokerOpt.port)
 			if err := localGrpcS.Serve(localL); err != nil && err != grpc.ErrServerStopped {
@@ -127,6 +131,8 @@ func (mqBrokerOpt *MessageQueueBrokerOptions) startQueueServer() bool {
 			}
 		}()
 	}
+	// Hooks run last-registered first: flush the partitions, then drop the connections.
+	grace.OnInterrupt(qs.Stop)
 
 	glog.V(0).Infof("MQ Broker listening on %s:%d", *mqBrokerOpt.ipBind, *mqBrokerOpt.port)
 	if err := grpcS.Serve(grpcL); err != nil && err != grpc.ErrServerStopped {

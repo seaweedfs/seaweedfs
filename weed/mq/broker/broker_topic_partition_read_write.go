@@ -1,6 +1,7 @@
 package broker
 
 import (
+	"context"
 	"fmt"
 	"time"
 
@@ -8,6 +9,10 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/mq/topic"
 	"github.com/seaweedfs/seaweedfs/weed/util/log_buffer"
 )
+
+// shutdownFlushBudget bounds how long Stop lets failing flushes retry, so an
+// unreachable filer cannot hold the process open.
+const shutdownFlushBudget = 15 * time.Second
 
 // LogBufferStart tracks the starting buffer offset for a live log file
 // Buffer offsets are monotonically increasing, count = number of chunks
@@ -31,12 +36,24 @@ func (b *MessageQueueBroker) genLogFlushFunc(t topic.Topic, p topic.Partition) l
 		// Get buffer offset (sequential: 0, 1, 2, 3...)
 		bufferOffset := logBuffer.GetOffset()
 
+		ctx := b.flushCtx
+		if ctx == nil {
+			ctx = context.Background()
+		}
 		for {
-			if err := b.appendToFileWithBufferIndex(targetFile, buf, bufferOffset, minOffset, maxOffset); err != nil {
-				glog.V(0).Infof("metadata log write failed %s: %v", targetFile, err)
-				time.Sleep(737 * time.Millisecond)
-			} else {
+			err := b.appendToFileWithBufferIndex(ctx, targetFile, buf, bufferOffset, minOffset, maxOffset)
+			if err == nil {
 				break
+			}
+			glog.V(0).Infof("metadata log write failed %s: %v", targetFile, err)
+			// Once cancelled, every later window drops too, so neither the watermark
+			// nor the follower's flush notice passes a dropped window.
+			select {
+			case <-ctx.Done():
+				logBuffer.NoteFlushDropped(len(buf))
+				glog.Warningf("flush to %s abandoned during shutdown, %d bytes dropped: %v", targetFile, len(buf), err)
+				return
+			case <-time.After(737 * time.Millisecond):
 			}
 		}
 

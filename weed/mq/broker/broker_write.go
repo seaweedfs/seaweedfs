@@ -14,10 +14,11 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
+	"github.com/seaweedfs/seaweedfs/weed/util/mem"
 )
 
 func (b *MessageQueueBroker) appendToFile(targetFile string, data []byte) error {
-	return b.appendToFileWithBufferIndex(targetFile, data, 0)
+	return b.appendToFileWithBufferIndex(context.Background(), targetFile, data, 0)
 }
 
 // offsetRange reads the optional (minOffset, maxOffset) of a flushed window.
@@ -30,10 +31,13 @@ func offsetRange(offsetArgs []int64) (minOffset, maxOffset int64, ok bool) {
 	return minOffset, maxOffset, minOffset >= 0 && maxOffset >= minOffset
 }
 
-func (b *MessageQueueBroker) appendToFileWithBufferIndex(targetFile string, data []byte, bufferOffset int64, offsetArgs ...int64) error {
+func (b *MessageQueueBroker) appendToFileWithBufferIndex(ctx context.Context, targetFile string, data []byte, bufferOffset int64, offsetArgs ...int64) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	minOffset, maxOffset, hasOffsetRange := offsetRange(offsetArgs)
 
-	fileId, uploadResult, err2 := b.assignAndUpload(targetFile, data)
+	fileId, uploadResult, err2 := b.assignAndUpload(ctx, targetFile, data)
 	if err2 != nil {
 		return err2
 	}
@@ -41,7 +45,7 @@ func (b *MessageQueueBroker) appendToFileWithBufferIndex(targetFile string, data
 	// find out existing entry
 	fullpath := util.FullPath(targetFile)
 	dir, name := fullpath.DirAndName()
-	entry, _, _, err := filer_pb.GetEntry(context.Background(), b, fullpath)
+	entry, _, _, err := filer_pb.GetEntry(ctx, b, fullpath)
 	var offset int64 = 0
 	if err == filer_pb.ErrNotFound {
 		entry = &filer_pb.Entry{
@@ -151,16 +155,16 @@ func (b *MessageQueueBroker) appendToFileWithBufferIndex(targetFile string, data
 
 	// update the entry
 	return b.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
-		return filer_pb.CreateEntry(context.Background(), client, &filer_pb.CreateEntryRequest{
+		return filer_pb.CreateEntry(ctx, client, &filer_pb.CreateEntryRequest{
 			Directory: dir,
 			Entry:     entry,
 		})
 	})
 }
 
-func (b *MessageQueueBroker) assignAndUpload(targetFile string, data []byte) (fileId string, uploadResult *operation.UploadResult, err error) {
-
-	reader := util.NewBytesReader(data)
+// assignAndUpload stops waiting once ctx ends. The abandoned upload works on its
+// own copy of data, because the caller frees data when it returns.
+func (b *MessageQueueBroker) assignAndUpload(ctx context.Context, targetFile string, data []byte) (fileId string, uploadResult *operation.UploadResult, err error) {
 
 	uploader, err := operation.NewUploader()
 	if err != nil {
@@ -171,23 +175,40 @@ func (b *MessageQueueBroker) assignAndUpload(targetFile string, data []byte) (fi
 		Cipher: b.option.Cipher,
 	}
 	if b.option.VolumeServerAccess == "filerProxy" {
-		// b.currentFiler can change on failover, so read it per attempt.
+		// The current filer can change on failover, so read it per attempt.
 		uploadOption.GenUploadUrl = func(host, fileId string) string {
-			return util_http.ProxyChunkUrl(string(b.currentFiler), fileId)
+			return util_http.ProxyChunkUrl(string(b.GetFiler()), fileId)
 		}
 	}
 
-	fileId, uploadResult, err, _ = uploader.UploadWithRetry(
-		b,
-		&filer_pb.AssignVolumeRequest{
-			Count:       1,
-			Replication: b.option.DefaultReplication,
-			Collection:  "topics",
-			DataCenter:  b.option.DataCenter,
-			Path:        targetFile,
-		},
-		uploadOption,
-		reader,
-	)
-	return
+	owned := mem.Allocate(len(data))
+	copy(owned, data)
+	type uploaded struct {
+		fileId string
+		result *operation.UploadResult
+		err    error
+	}
+	done := make(chan uploaded, 1)
+	go func() {
+		defer mem.Free(owned)
+		fileId, uploadResult, err, _ := uploader.UploadWithRetry(
+			b,
+			&filer_pb.AssignVolumeRequest{
+				Count:       1,
+				Replication: b.option.DefaultReplication,
+				Collection:  "topics",
+				DataCenter:  b.option.DataCenter,
+				Path:        targetFile,
+			},
+			uploadOption,
+			util.NewBytesReader(owned),
+		)
+		done <- uploaded{fileId, uploadResult, err}
+	}()
+	select {
+	case u := <-done:
+		return u.fileId, u.result, u.err
+	case <-ctx.Done():
+		return "", nil, ctx.Err()
+	}
 }

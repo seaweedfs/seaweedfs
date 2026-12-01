@@ -12,6 +12,8 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/mq_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/schema_pb"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // AssignTopicPartitions Runs on the assigned broker, to execute the topic partition assignment
@@ -34,8 +36,14 @@ func (b *MessageQueueBroker) AssignTopicPartitions(c context.Context, request *m
 				// Initialize offset from existing data to ensure continuity on restart
 				b.initializePartitionOffsetFromExistingData(localPartition, t, partition)
 
-				b.localTopicManager.AddLocalPartition(t, localPartition)
-			} else {
+				if !b.localTopicManager.AddLocalPartition(t, localPartition) {
+					localPartition.Shutdown()
+					b.accessLock.Unlock()
+					return nil, status.Errorf(codes.Unavailable, "broker %s is stopping", b.option.BrokerAddress())
+				}
+			} else if b.localTopicManager.IsStopping() {
+				b.accessLock.Unlock()
+				return nil, status.Errorf(codes.Unavailable, "broker %s is stopping", b.option.BrokerAddress())
 			}
 		}
 		b.accessLock.Unlock()
