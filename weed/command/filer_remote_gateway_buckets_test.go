@@ -575,3 +575,54 @@ func TestGatewayLockReleaseLooksUpTheKeptMarker(t *testing.T) {
 		})
 	}
 }
+
+// TestGatewaySupersededRenameSettlesTheOldObject: a rename the filer has moved
+// past removes the renamed-from object once it no longer holds the entry's
+// content (the entry was deleted or rewritten since), so a rename followed by
+// a delete or rewrite leaves nothing behind; an entry that has become
+// remote-only is copied from it instead.
+func TestGatewaySupersededRenameSettlesTheOldObject(t *testing.T) {
+	option, remote := gatewayTestOption("gatewaytest-superseded")
+	t.Cleanup(func() { delete(remote_storage.RemoteStorageClientMakers, "gatewaytest-superseded") })
+
+	const newPath = "/buckets/gold/dir/new.txt"
+	stamp := &filer_pb.RemoteEntry{StorageName: "gatewaytest-superseded", RemoteETag: `"abc"`, RemoteSize: 5, RemoteMtime: 100}
+	resp := &filer_pb.SubscribeMetadataResponse{
+		Directory: "/buckets/gold/dir",
+		EventNotification: &filer_pb.EventNotification{
+			OldEntry:      &filer_pb.Entry{Name: "old.txt", Attributes: &filer_pb.FuseAttributes{Mtime: 100, FileSize: 5}, RemoteEntry: stamp},
+			NewParentPath: "/buckets/gold/dir",
+			NewEntry:      entryWith("new.txt", stamp, chunk("3,01", "e1")),
+		},
+	}
+	remoteOnly := &filer_pb.Entry{Name: "new.txt", Attributes: &filer_pb.FuseAttributes{Mtime: 200, FileSize: 5}, RemoteEntry: stamp}
+
+	for _, tc := range []struct {
+		name       string
+		current    *filer_pb.Entry
+		wantDelete bool
+	}{
+		{"deleted since", nil, true},
+		{"rewritten since", entryWith("new.txt", nil, chunk("4,02", "e2")), true},
+		{"remote-only since", remoteOnly, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			*remote = recordingRemote{objects: map[string][]byte{"/dir/old.txt": []byte("hello")}, statETag: `"abc"`, statMtime: 100}
+			entries := map[string]*filer_pb.Entry{}
+			if tc.current != nil {
+				entries[newPath] = tc.current
+			}
+			filerClient := &stubFilerClient{entries: entries}
+			deleted := 0
+			if err := gatewaySupersededRename(filerClient, filerClient, option, resp, func() error { deleted++; return nil }); err != nil {
+				t.Fatal(err)
+			}
+			if got := deleted == 1; got != tc.wantDelete {
+				t.Errorf("deleted the old object %d times, want delete=%v", deleted, tc.wantDelete)
+			}
+			if !tc.wantDelete && (len(remote.writes) != 1 || remote.writes[0].Path != "/dir/new.txt") {
+				t.Errorf("writes = %+v, want the old object copied to /dir/new.txt", remote.writes)
+			}
+		})
+	}
+}

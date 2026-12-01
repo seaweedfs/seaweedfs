@@ -532,13 +532,11 @@ func (option *RemoteGatewayOptions) makeBucketedEventProcessor(filerSource *sour
 					return writeErr
 				}
 				if errors.Is(writeErr, errSuperseded) {
-					// The event that superseded this one uploads the new key,
-					// unless its own data turns out to be gone: the old object
-					// stays, since nothing here proves the new key holds the
-					// content (it may be left behind once it does).
 					glog.Errorf("skipping %s: %v", remote_storage.FormatLocation(newDest), writeErr)
 					if deleteOldFile != nil {
-						glog.V(0).Infof("keep %s: the superseding event writes %s", remote_storage.FormatLocation(oldDest), remote_storage.FormatLocation(newDest))
+						if err := gatewaySupersededRename(filerSource, option, option, resp, deleteOldFile); err != nil {
+							return err
+						}
 					}
 					return releaseGatewayRenamedSource(filerSource, option, message)
 				}
@@ -557,6 +555,23 @@ func (option *RemoteGatewayOptions) makeBucketedEventProcessor(filerSource *sour
 		return nil
 	}
 	return eachEntryFunc, nil
+}
+
+// gatewaySupersededRename settles the renamed-from object of a rename the
+// filer has moved past, as uploadCurrentEntry does for filer.remote.sync: a
+// remote-only entry is copied from it; otherwise it no longer holds the
+// entry's content (the entry is gone, or the superseding event writes its
+// new content to the new key), so it goes.
+func gatewaySupersededRename(filerSource, filerClient filer_pb.FilerClient, option *RemoteGatewayOptions, resp *filer_pb.SubscribeMetadataResponse, deleteOldFile func() error) error {
+	message := resp.EventNotification
+	current, err := currentEntry(filerSource, message.NewParentPath, message.NewEntry.Name)
+	if err != nil {
+		return err
+	}
+	if isRemoteOnly(current) {
+		return gatewayRemoteOnlyRename(filerClient, option, resp, current)
+	}
+	return deleteOldFile()
 }
 
 // gatewayRemoteOnlyRename completes a rename whose content exists only as
