@@ -269,7 +269,13 @@ filer:
 
 ### Message queue broker
 
-Every S3 gateway also runs a message queue broker, on gRPC port 17777 by default. `s3.mqBrokerPort`, `filer.s3.mqBrokerPort` and `allInOne.s3.mqBrokerPort` (which inherits `s3.mqBrokerPort` when null) set the port, and 0 turns the broker off.
+An S3 gateway can run a message queue broker beside it, on gRPC port 17777 by default. `s3.mqBroker`, `filer.s3.mqBroker` and `allInOne.s3.mqBroker` choose it:
+
+- `auto` (the default) runs it only with `global.seaweedfs.enableSecurity`, where the chart gives it mutual TLS through `[grpc.msg_broker]` in security.toml.
+- `true` runs it either way. Without `enableSecurity` it then accepts any client that can reach the port.
+- `false` never runs it.
+
+`s3.mqBrokerPort`, `filer.s3.mqBrokerPort` and `allInOne.s3.mqBrokerPort` set the port, and 0 also turns the broker off. The `allInOne.s3` values inherit the `s3` ones when null. The container port, Service port and NetworkPolicy entry appear only when the broker runs.
 
 Brokers register with the master, and clients and other brokers dial the address they find there, which is the pod IP, not a Service. With `networkPolicy.enabled` the chart admits the port from the release's own pods; publishers and subscribers elsewhere need an `extraIngress` rule for it.
 
