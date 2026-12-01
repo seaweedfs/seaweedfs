@@ -842,7 +842,7 @@ func (s3a *S3ApiServer) finalizeCopyDestination(dstBucket, dstObject, dstVersion
 			})
 		}
 		if err != nil {
-			s3a.deleteCopiedChunksIfNotLanded(dstBucket, normalizedObject, bucketDir+"/"+normalizedObject+s3_constants.VersionsFolder, versionFileName, copiedChunks)
+			s3a.deleteCopiedChunksIfNotLanded(dstBucket, normalizedObject, bucketDir+"/"+normalizedObject+s3_constants.VersionsFolder, versionFileName, copiedChunks, err)
 			return "", "", err
 		}
 
@@ -874,7 +874,7 @@ func (s3a *S3ApiServer) finalizeCopyDestination(dstBucket, dstObject, dstVersion
 		if err = s3a.writeMultipartObject(owner, s3a.objectRouteKey(dstBucket, normalizedObject), dstDir, dstName, dstEntry.Chunks, func(entry *filer_pb.Entry) {
 			copyEntryToTarget(entry, dstEntry)
 		}, nil, nil, ""); err != nil {
-			s3a.deleteCopiedChunksIfNotLanded(dstBucket, normalizedObject, dstDir, dstName, copiedChunks)
+			s3a.deleteCopiedChunksIfNotLanded(dstBucket, normalizedObject, dstDir, dstName, copiedChunks, err)
 			return "", "", err
 		}
 
@@ -895,7 +895,7 @@ func (s3a *S3ApiServer) finalizeCopyDestination(dstBucket, dstObject, dstVersion
 		if err = s3a.writeMultipartObject(s3a.objectWriteOwner(dstBucket, normalizedObject), s3a.objectRouteKey(dstBucket, normalizedObject), dstDir, dstName, dstEntry.Chunks, func(entry *filer_pb.Entry) {
 			copyEntryToTarget(entry, dstEntry)
 		}, nil, nil, ""); err != nil {
-			s3a.deleteCopiedChunksIfNotLanded(dstBucket, normalizedObject, dstDir, dstName, copiedChunks)
+			s3a.deleteCopiedChunksIfNotLanded(dstBucket, normalizedObject, dstDir, dstName, copiedChunks, err)
 			return "", "", err
 		}
 
@@ -1430,7 +1430,7 @@ func (s3a *S3ApiServer) CopyObjectPartHandler(w http.ResponseWriter, r *http.Req
 		entry.Attributes = dstEntry.Attributes
 		entry.Extended = dstEntry.Extended
 	}); err != nil {
-		s3a.deleteCopiedChunksIfNotLanded(dstBucket, dstObject, uploadDir, partName, dstEntry.Chunks)
+		s3a.deleteCopiedChunksIfNotLanded(dstBucket, dstObject, uploadDir, partName, dstEntry.Chunks, err)
 		keepAlive.writeError(s3err.ErrInternalError)
 		return
 	}

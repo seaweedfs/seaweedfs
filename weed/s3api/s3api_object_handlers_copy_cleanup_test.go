@@ -266,6 +266,24 @@ func TestCopyObjectWriteFailureOverExistingEntryKeepsCopiedChunks(t *testing.T) 
 	}
 }
 
+// A write that failed in transport may still commit after any lookup, so a
+// lookup that finds no entry proves nothing: the copied chunks stay.
+func TestCopyObjectWriteTransportFailureKeepsCopiedChunks(t *testing.T) {
+	volume := startFakeVolumeServer(t)
+	s3a, _, _ := copyLeakServer(t, &ambiguousPutFiler{
+		volume: volume, entries: map[string]*filer_pb.Entry{},
+		createErr: status.Error(codes.Unavailable, "connection reset"),
+	})
+	rr := httptest.NewRecorder()
+	s3a.CopyObjectHandler(rr, copyObjectRequest("/"+keepAliveSrc+"/"+keepAliveObject))
+	if rr.Code == http.StatusOK {
+		t.Fatalf("status = %d, want the write's error", rr.Code)
+	}
+	if got := volume.deleted(); len(got) != 0 {
+		t.Fatalf("deleted the copied chunks %v of a write whose outcome is unknown", got)
+	}
+}
+
 // A write that failed only in its answer has stored the entry: its chunks
 // must stay, or the object would read from deleted needles.
 func TestCopyObjectAmbiguousWriteKeepsCopiedChunks(t *testing.T) {
