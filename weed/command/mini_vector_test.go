@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/seaweedfs/seaweedfs/weed/util"
+	"github.com/spf13/viper"
 )
 
 func TestPrepareMiniVector(t *testing.T) {
@@ -64,5 +65,28 @@ func TestMiniVectorRejectsExplicitListenerConflict(t *testing.T) {
 	err := ensureAllPortsAvailableOnIP("127.0.0.1", false)
 	if err == nil || !strings.Contains(err.Error(), "shared by explicit flags vector.port and vector.metricsPort") {
 		t.Fatalf("listener conflict not rejected: %v", err)
+	}
+}
+
+func TestMiniWorkerTLSArgs(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		settings map[string]string
+		want     []string
+	}{
+		{"plaintext", nil, nil},
+		{"worker cert", map[string]string{"grpc.ca": "ca.crt", "grpc.worker.cert": "w.crt", "grpc.worker.key": "w.key"},
+			[]string{"--tls-ca=ca.crt", "--tls-cert=w.crt", "--tls-key=w.key"}},
+		{"client cert preferred", map[string]string{"grpc.ca": "ca.crt", "grpc.worker.cert": "w.crt", "grpc.worker.key": "w.key", "grpc.worker.client_cert": "c.crt", "grpc.worker.client_key": "c.key"},
+			[]string{"--tls-ca=ca.crt", "--tls-cert=c.crt", "--tls-key=c.key"}},
+		{"no CA", map[string]string{"grpc.worker.cert": "w.crt", "grpc.worker.key": "w.key"}, nil},
+	} {
+		v := viper.New()
+		for key, value := range tc.settings {
+			v.Set(key, value)
+		}
+		if got := miniWorkerTLSArgs(util.NewViperProxy(v)); strings.Join(got, " ") != strings.Join(tc.want, " ") {
+			t.Errorf("%s: got %v, want %v", tc.name, got, tc.want)
+		}
 	}
 }

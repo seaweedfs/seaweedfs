@@ -89,6 +89,21 @@ func prepareMiniVector() {
 
 // startMiniVectorWorker starts weed-worker against mini's admin, which names
 // the filers and the Lance Namespace with every job.
+// miniWorkerTLSArgs passes the [grpc.worker] certificates the Go workers dial
+// admin with, chosen as security.LoadClientTLS chooses them: weed-worker takes
+// its admin TLS only as flags, not from security.toml.
+func miniWorkerTLSArgs(config util.Configuration) []string {
+	cert, key := config.GetString("grpc.worker.client_cert"), config.GetString("grpc.worker.client_key")
+	if cert == "" || key == "" {
+		cert, key = config.GetString("grpc.worker.cert"), config.GetString("grpc.worker.key")
+	}
+	ca := config.GetString("grpc.ca")
+	if cert == "" || key == "" || ca == "" {
+		return nil
+	}
+	return []string{"--tls-ca=" + ca, "--tls-cert=" + cert, "--tls-key=" + key}
+}
+
 func startMiniVectorWorker() error {
 	if miniVectorWorkerPath == "" {
 		return nil
@@ -98,6 +113,7 @@ func startMiniVectorWorker() error {
 	if path := miniSecurityToml("WEED_WORKER_SECURITY_TOML"); path != "" {
 		args = append(args, "--security-toml="+path)
 	}
+	args = append(args, miniWorkerTLSArgs(util.GetViper())...)
 	command := exec.CommandContext(miniClientsCtx(), miniVectorWorkerPath, args...)
 	command.Stdout, command.Stderr = os.Stdout, os.Stderr
 	if key := miniS3Options.lanceWorkerKey; len(key) > 0 {
