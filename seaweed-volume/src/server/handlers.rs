@@ -760,13 +760,17 @@ pub(crate) async fn check_delete_replicas(
     if copy_count <= 1 {
         return Ok(());
     }
-    let (locations, _) = lookup_volume(
+    let (locations, min_writable_copies) = lookup_volume(
         state.outgoing_grpc_tls.as_ref(),
         &state.current_master().await,
         vid,
     )
     .await
     .map_err(|e| format!("replicating lookup failed for {}: {}", vid, e))?;
+    let copy_count = match min_writable_copies {
+        n if n > 0 && n < copy_count => n,
+        _ => copy_count,
+    };
     let deletable = locations
         .iter()
         .filter(|loc| !loc.read_only || loc.read_only_can_delete)

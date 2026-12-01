@@ -23,8 +23,9 @@ import (
 
 type replicaLookupMaster struct {
 	master_pb.UnimplementedSeaweedServer
-	mu        sync.Mutex
-	locations []*master_pb.Location
+	mu                sync.Mutex
+	locations         []*master_pb.Location
+	minWritableCopies uint32
 }
 
 func (m *replicaLookupMaster) LookupVolume(_ context.Context, req *master_pb.LookupVolumeRequest) (*master_pb.LookupVolumeResponse, error) {
@@ -33,8 +34,9 @@ func (m *replicaLookupMaster) LookupVolume(_ context.Context, req *master_pb.Loo
 	resp := &master_pb.LookupVolumeResponse{}
 	for _, vid := range req.VolumeOrFileIds {
 		resp.VolumeIdLocations = append(resp.VolumeIdLocations, &master_pb.LookupVolumeResponse_VolumeIdLocation{
-			VolumeOrFileId: vid,
-			Locations:      m.locations,
+			VolumeOrFileId:    vid,
+			Locations:         m.locations,
+			MinWritableCopies: m.minWritableCopies,
 		})
 	}
 	return resp, nil
@@ -105,5 +107,22 @@ func TestBatchDelete_WaitsForEveryReplica(t *testing.T) {
 	}
 	if got := resp.Results[0]; got.Status != http.StatusAccepted || got.Error != "" {
 		t.Fatalf("with every replica back: status %d error %q, want %d", got.Status, got.Error, http.StatusAccepted)
+	}
+
+	// a volume grown degraded is complete with the copies the master asks for
+	if _, err := store.WriteVolumeNeedle(vid, &needle.Needle{Id: 2, Cookie: types.Cookie(cookie), Data: data, Checksum: needle.NewCRC(data)}, true, false); err != nil {
+		t.Fatalf("write needle: %v", err)
+	}
+	master.setLocations(self)
+	master.mu.Lock()
+	master.minWritableCopies = 1
+	master.mu.Unlock()
+	req.FileIds = []string{needle.NewFileId(vid, 2, cookie).String()}
+	resp, err = vs.BatchDelete(ctx, req)
+	if err != nil {
+		t.Fatalf("BatchDelete: %v", err)
+	}
+	if got := resp.Results[0]; got.Status != http.StatusAccepted || got.Error != "" {
+		t.Fatalf("on a degraded volume: status %d error %q, want %d", got.Status, got.Error, http.StatusAccepted)
 	}
 }

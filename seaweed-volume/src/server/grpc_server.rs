@@ -15151,12 +15151,24 @@ mod tests {
             store
                 .write_volume_needle(VolumeId(2), &mut n, false)
                 .unwrap();
+            let mut n = Needle {
+                id: NeedleId(2),
+                cookie: Cookie(0x3344),
+                data: b"hello".to_vec(),
+                data_size: 5,
+                ..Needle::default()
+            };
+            store
+                .write_volume_needle(VolumeId(2), &mut n, false)
+                .unwrap();
         }
 
         let urls = Arc::new(std::sync::Mutex::new(vec!["127.0.0.1:1"]));
+        let min_writable_copies = Arc::new(std::sync::atomic::AtomicU32::new(0));
         *service.state.current_master_url.write().await =
             crate::server::handlers::tests::spawn_lookup_master({
                 let urls = urls.clone();
+                let min_writable_copies = min_writable_copies.clone();
                 move |vid| {
                     let locations = urls
                         .lock()
@@ -15167,18 +15179,21 @@ mod tests {
                             ..Default::default()
                         })
                         .collect();
-                    Ok(crate::server::handlers::tests::lookup_answer(
-                        vid, locations, "",
-                    ))
+                    let mut answer =
+                        crate::server::handlers::tests::lookup_answer(vid, locations, "");
+                    answer.volume_id_locations[0].min_writable_copies =
+                        min_writable_copies.load(std::sync::atomic::Ordering::SeqCst);
+                    Ok(answer)
                 }
             })
             .await;
 
-        let fid = needle::FileId::new(VolumeId(2), NeedleId(1), Cookie(0x3344)).to_string();
-        let delete = || async {
+        let service = &service;
+        let delete = |id: u64| async move {
+            let fid = needle::FileId::new(VolumeId(2), NeedleId(id), Cookie(0x3344)).to_string();
             let resp = service
                 .batch_delete(Request::new(volume_server_pb::BatchDeleteRequest {
-                    file_ids: vec![fid.clone()],
+                    file_ids: vec![fid],
                     skip_cookie_check: true,
                     fsync: false,
                 }))
@@ -15189,7 +15204,7 @@ mod tests {
             (resp.results[0].status, resp.results[0].error.clone())
         };
 
-        let (status, error) = delete().await;
+        let (status, error) = delete(1).await;
         assert_eq!(status, 503, "{error}");
         assert!(error.contains("replication copy count"), "{error}");
         {
@@ -15204,7 +15219,13 @@ mod tests {
         }
 
         urls.lock().unwrap().push("127.0.0.2:8080");
-        let (status, error) = delete().await;
+        let (status, error) = delete(1).await;
+        assert_eq!(status, 202, "{error}");
+
+        // a volume grown degraded is complete with the copies the master asks for
+        urls.lock().unwrap().pop();
+        min_writable_copies.store(1, std::sync::atomic::Ordering::SeqCst);
+        let (status, error) = delete(2).await;
         assert_eq!(status, 202, "{error}");
     }
 
