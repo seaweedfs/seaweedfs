@@ -173,6 +173,9 @@ func (s *WALStore) InitializeChunkCoverage(ctx context.Context, epoch uint64, se
 		defer v.syncMu.Unlock()
 		s.mu.Lock()
 		defer s.mu.Unlock()
+		if s.nextLSN-1 != position {
+			return mapCoverageRefusal("coverage_initialization_append_changed")
+		}
 		return s.finishCoverageFenceLocked(epoch)
 	}
 	entries := append([]chunkLSNEntryV3(nil), v.mapEntries...)
@@ -238,7 +241,7 @@ func (s *WALStore) InitializeChunkCoverage(ctx context.Context, epoch uint64, se
 	defer v.syncMu.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if v.pub.current() != current {
+	if v.pub.current() != current || s.nextLSN-1 != position {
 		prepared.abandonV3()
 		return mapCoverageRefusal("coverage_initialization_changed")
 	}
