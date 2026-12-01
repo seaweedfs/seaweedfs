@@ -45,8 +45,12 @@ type Dependent struct {
 // that named it (the cut LSN of its image), and the restore targets that
 // still name its chunks, ordered by target id.
 type Snapshot struct {
-	Root       RootName
-	Position   uint64
+	Root     RootName
+	Position uint64
+	// Gen identifies this incarnation of the name: its publishing HEAD
+	// generation, immutable after publication. Zero means legacy, not yet
+	// stamped by a v1.1 writer; it is never a valid delete target.
+	Gen        uint64
 	Meta       SnapshotMeta
 	Dependents []Dependent
 	// ManifestBytes is the size of the snapshot's manifest (its root and
@@ -205,6 +209,7 @@ type headDoc struct {
 type snapDoc struct {
 	Root          string            `json:"root"`
 	Position      uint64            `json:"position,omitempty"`
+	Gen           *uint64           `json:"gen,omitempty"`
 	CreatedNs     int64             `json:"created_ns,omitempty"`
 	Class         string            `json:"class,omitempty"`
 	ExpiresNs     int64             `json:"expires_ns,omitempty"`
@@ -309,6 +314,9 @@ func (h Head) check() error {
 		return fmt.Errorf("%w: %d dependents in HEAD, at most %d", ErrMalformed, n, MaxDependentsPerHead)
 	}
 	for n, s := range h.Snapshots {
+		if s.Gen != 0 && h.Version == 0 {
+			return fmt.Errorf("%w: v1.0 snapshot %q carries a publishing generation", ErrMalformed, n)
+		}
 		if n == "" {
 			return fmt.Errorf("%w: unnamed snapshot", ErrMalformed)
 		}
@@ -363,6 +371,10 @@ func (h Head) Encode() ([]byte, error) {
 		d.Snapshots = map[string]snapDoc{}
 		for n, s := range h.Snapshots {
 			sd := snapDoc{Root: s.Root.String(), Position: s.Position, CreatedNs: s.Meta.CreatedNs, Class: s.Meta.Class, ExpiresNs: s.Meta.ExpiresNs, ManifestBytes: s.ManifestBytes}
+			if s.Gen != 0 {
+				gen := s.Gen
+				sd.Gen = &gen
+			}
 			if len(s.Meta.Labels) > 0 {
 				sd.Labels = s.Meta.Labels
 			}
@@ -428,11 +440,17 @@ func DecodeHead(b []byte, gen uint64, volume VolumeID) (Head, error) {
 	if len(d.Snapshots) > 0 {
 		h.Snapshots = map[string]Snapshot{}
 		for n, s := range d.Snapshots {
+			if s.Gen != nil && *s.Gen == 0 {
+				return Head{}, fmt.Errorf("%w: snapshot %q explicitly carries generation zero", ErrMalformed, n)
+			}
 			rn, err := ParseRootName(s.Root)
 			if err != nil {
 				return Head{}, err
 			}
 			snap := Snapshot{Root: rn, Position: s.Position, Meta: SnapshotMeta{CreatedNs: s.CreatedNs, Class: s.Class, ExpiresNs: s.ExpiresNs, Labels: s.Labels}, ManifestBytes: s.ManifestBytes}
+			if s.Gen != nil {
+				snap.Gen = *s.Gen
+			}
 			for _, dep := range s.Dependents {
 				tid, err := ParseVolumeID(dep.TargetID)
 				if err != nil {
@@ -540,7 +558,7 @@ func (h Head) clone() Head {
 	if h.Snapshots != nil {
 		c.Snapshots = make(map[string]Snapshot, len(h.Snapshots))
 		for n, s := range h.Snapshots {
-			c.Snapshots[n] = Snapshot{Root: s.Root, Position: s.Position, Meta: s.Meta.clone(), Dependents: append([]Dependent(nil), s.Dependents...), ManifestBytes: cloneSize(s.ManifestBytes)}
+			c.Snapshots[n] = Snapshot{Root: s.Root, Position: s.Position, Gen: s.Gen, Meta: s.Meta.clone(), Dependents: append([]Dependent(nil), s.Dependents...), ManifestBytes: cloneSize(s.ManifestBytes)}
 		}
 	}
 	return c

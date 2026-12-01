@@ -1,0 +1,77 @@
+package layout
+
+import (
+	"context"
+	"errors"
+	"fmt"
+)
+
+// ErrSnapshotGenerationMissing refuses admission against an unstamped legacy
+// snapshot. Zero is not an incarnation and cannot be a delete target.
+var ErrSnapshotGenerationMissing = errors.New("layout: snapshot needs its v1.1 publishing generation: start a v1.1 holder to upgrade HEAD")
+
+// ErrHeadGenerationExhausted refuses publication instead of wrapping an
+// incarnation to zero.
+var ErrHeadGenerationExhausted = errors.New("layout: HEAD generation exhausted")
+
+// StampSnapshotGenerations prepares the first v1.1 write of legacy snapshots.
+// The caller must publish the returned HEAD conditional on h.Gen, under the
+// normal transition's authority checks. This pure step grants no authority
+// and writes nothing. A lost CAS must reread and recompute; a lost reply keeps
+// every identity already persisted by that CAS.
+func (h Head) StampSnapshotGenerations() (Head, bool, error) {
+	if err := h.check(); err != nil {
+		return Head{}, false, err
+	}
+	changed := h.Version == 0
+	for _, s := range h.Snapshots {
+		changed = changed || s.Gen == 0
+	}
+	if !changed {
+		return h, false, nil
+	}
+	if h.Gen == ^uint64(0) {
+		return Head{}, false, ErrHeadGenerationExhausted
+	}
+	next := h.clone()
+	next.Version = HeadVersion1
+	for name, s := range next.Snapshots {
+		if s.Gen == 0 {
+			s.Gen = h.Gen + 1
+			next.Snapshots[name] = s
+		}
+	}
+	return next, true, nil
+}
+
+// DeleteSnapshotAt removes only an already admitted incarnation. Admission
+// resolves initial absence separately; a retained target that has since gone
+// or been replaced succeeds without removing anything. Existing dependent
+// and volume-state checks still apply to an actual removal.
+func (h Head) DeleteSnapshotAt(name string, gen uint64) (Head, bool, error) {
+	if gen == 0 {
+		return Head{}, false, ErrSnapshotGenerationMissing
+	}
+	if h.State != StateLive && h.State != StateDetached {
+		return Head{}, false, fmt.Errorf("%w: HEAD is %s", ErrVolumeDeleting, h.State)
+	}
+	s, found := h.Snapshots[name]
+	if !found {
+		return h, false, nil
+	}
+	if s.Gen == 0 {
+		return Head{}, false, ErrSnapshotGenerationMissing
+	}
+	if s.Gen != gen {
+		return h, false, nil
+	}
+	return h.DeleteSnapshot(name)
+}
+
+// RunDeleteSnapshotAt preserves the captured target across the conditional
+// update; the caller never resolves the current name to a replacement target.
+func RunDeleteSnapshotAt(ctx context.Context, st HeadStore, name string, gen uint64) (Head, error) {
+	return runTransition(ctx, st, CauseSnapshotDelete, func(h Head) (Head, bool, error) {
+		return h.DeleteSnapshotAt(name, gen)
+	})
+}

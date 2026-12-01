@@ -1395,3 +1395,9 @@ same-process retries; a repeated or earlier frontier is not progress. Late
 progress cannot clear an already elapsed inactivity window. The existing
 same-epoch promotion-ready fact alone clears the timeout latch. C.L's start
 rows remain STUB until recovery and attach controls are qualified together.
+
+### Snapshot incarnation format integration
+
+| ID | Statement | Transition | Enforced in | Guard | Model | Status |
+|---|---|---|---|---|---|---|
+| `INV-SNAPSHOT-INCARNATION-001` | A snapshot identity is its name and immutable publishing HEAD generation within the volume ID. A resumed delete removes only its admitted incarnation; a recreated name is preserved. Zero requires legacy stamping. | M9 snapshot publication and target-qualified removal | `layout/head.go`, `layout/snapshot_generation.go`; producer integration pending | `TestSnapshotPublishingGenerationGolden`, `TestLegacySnapshotStampKeepsOneIdentityAcrossRetry`, `TestSnapshotDeleteTargetSparesAnUnchangedImageRecreation`, `TestSnapshotDeleteCASConflictKeepsCapturedIncarnation` | SnapDelete rows 241-245 | STUB until production stamping and receipt integration |
