@@ -912,8 +912,8 @@ func (f *Filer) manifestRetries() *DeletionRetryQueue {
 }
 
 // processManifestRetries resolves manifests that failed to resolve on delete.
-// One that never resolves within MaxRetryAttempts is deleted alone, leaving
-// its sub-chunks to volume.fsck. A pass stops after manifestRetryTimeout and
+// One that never resolves through the retries and both dead letter queues is
+// deleted alone, leaving its sub-chunks to volume.fsck. A pass stops after manifestRetryTimeout and
 // leaves the rest queued, so the shared retry loop gets its turn.
 func (f *Filer) processManifestRetries(ctx context.Context) {
 	q := f.manifestRetries()
