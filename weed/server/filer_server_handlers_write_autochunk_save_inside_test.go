@@ -3,7 +3,7 @@ package weed_server
 import (
 	"bytes"
 	"context"
-	"crypto/md5"
+	"crypto/fips140"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -23,16 +23,20 @@ func TestFilerSaveInsidePutStoresInlineContent(t *testing.T) {
 	f := newRenameTestFiler(t, newRenameTestStore())
 	fs, uploaded := newInlineAppendUploadServer(t, f, 0, 1)
 
+	// GODEBUG=fips140=only refuses MD5, so the server neither checks nor reports one.
+	md5Checked := !fips140.Enforced()
+	wantMD5 := util.Md5(content)
 	r := httptest.NewRequest(http.MethodPut, filePath, bytes.NewReader(content))
-	r.Header.Set("Content-Md5", util.Base64Encode(util.Md5(content)))
+	if md5Checked {
+		r.Header.Set("Content-Md5", util.Base64Encode(wantMD5))
+	}
 	recorder := httptest.NewRecorder()
 	fs.autoChunk(ctx, recorder, r, r.ContentLength, &operation.StorageOption{SaveInside: true})
 	if recorder.Code != http.StatusCreated {
 		t.Fatalf("PUT status = %d, body %s", recorder.Code, recorder.Body.String())
 	}
-	wantMD5 := md5.Sum(content)
-	if got := recorder.Header().Get("Content-MD5"); got != util.Base64Encode(wantMD5[:]) {
-		t.Fatalf("Content-MD5 = %q, want %q", got, util.Base64Encode(wantMD5[:]))
+	if got := recorder.Header().Get("Content-MD5"); md5Checked && got != util.Base64Encode(wantMD5) {
+		t.Fatalf("Content-MD5 = %q, want %q", got, util.Base64Encode(wantMD5))
 	}
 	if uploaded.count() != 0 {
 		t.Fatalf("saveInside PUT uploaded %d chunks", uploaded.count())
@@ -44,7 +48,7 @@ func TestFilerSaveInsidePutStoresInlineContent(t *testing.T) {
 	if !bytes.Equal(saved.Content, content) || len(saved.GetChunks()) != 0 || saved.FileSize != uint64(len(content)) {
 		t.Fatalf("saved entry: content=%q chunks=%d size=%d, want inline %q", saved.Content, len(saved.GetChunks()), saved.FileSize, content)
 	}
-	if !bytes.Equal(saved.Md5, wantMD5[:]) {
+	if md5Checked && !bytes.Equal(saved.Md5, wantMD5) {
 		t.Fatalf("saved MD5 = %x, want %x", saved.Md5, wantMD5)
 	}
 }
@@ -72,6 +76,9 @@ func TestFilerPutOutsideSaveInsideStillChunks(t *testing.T) {
 }
 
 func TestFilerSaveInsidePutRejectsBadDigest(t *testing.T) {
+	if fips140.Enforced() {
+		t.Skip("GODEBUG=fips140=only refuses MD5")
+	}
 	ctx := context.Background()
 	const filePath = "/etc/targets.json"
 	f := newRenameTestFiler(t, newRenameTestStore())
