@@ -172,9 +172,10 @@ type BrokerClient struct {
 	// Reference to shared filer client accessor
 	filerClientAccessor *filer_client.FilerClientAccessor
 
-	brokerAddress string
-	conn          *grpc.ClientConn
-	client        mq_pb.SeaweedMessagingClient
+	brokerAddress  string
+	grpcDialOption grpc.DialOption
+	conn           *grpc.ClientConn
+	client         mq_pb.SeaweedMessagingClient
 
 	// Publisher streams: topic-partition -> stream info
 	publishersLock sync.RWMutex

@@ -58,6 +58,7 @@ func NewBrokerClientWithFilerAccessor(brokerAddress string, filerClientAccessor 
 	return &BrokerClient{
 		filerClientAccessor:         filerClientAccessor,
 		brokerAddress:               brokerAddress,
+		grpcDialOption:              grpcDialOption,
 		conn:                        conn,
 		client:                      client,
 		publishers:                  make(map[string]*BrokerPublisherSession),
@@ -146,7 +147,7 @@ func (bc *BrokerClient) GetPartitionRangeInfo(topic string, partition int32) (*P
 	}
 
 	// Get the actual partition assignment for this Kafka partition
-	actualPartition, err := bc.getActualPartitionAssignment(topic, partition)
+	actualPartition, _, err := bc.getActualPartitionAssignment(topic, partition)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get actual partition assignment: %v", err)
 	}

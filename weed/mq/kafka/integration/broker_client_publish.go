@@ -8,6 +8,7 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/mq/pub_balancer"
+	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/mq_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/schema_pb"
 )
@@ -46,14 +47,6 @@ func (bc *BrokerClient) PublishRecord(ctx context.Context, topic string, partiti
 		return 0, err
 	}
 
-	// Handle structured broker errors
-	if kafkaErrorCode, errorMsg, handleErr := HandleBrokerResponse(resp); handleErr != nil {
-		return 0, handleErr
-	} else if kafkaErrorCode != 0 {
-		// Return error with Kafka error code information for better debugging
-		return 0, fmt.Errorf("broker error (Kafka code %d): %s", kafkaErrorCode, errorMsg)
-	}
-
 	// Use the assigned offset from SMQ, not the timestamp
 	glog.V(1).Infof("[PUBLISH_ACK] topic=%s partition=%d assignedOffset=%d", topic, partition, resp.AssignedOffset)
 	return resp.AssignedOffset, nil
@@ -76,15 +69,7 @@ func (bc *BrokerClient) PublishRecordValue(ctx context.Context, topic string, pa
 
 	resp, err := bc.publishData(ctx, topic, partition, dataMsg)
 	if err != nil {
-		return 0, err
-	}
-
-	// Handle structured broker errors
-	if kafkaErrorCode, errorMsg, handleErr := HandleBrokerResponse(resp); handleErr != nil {
-		return 0, handleErr
-	} else if kafkaErrorCode != 0 {
-		// Return error with Kafka error code information for better debugging
-		return 0, fmt.Errorf("RecordValue broker error (Kafka code %d): %s", kafkaErrorCode, errorMsg)
+		return 0, fmt.Errorf("RecordValue: %w", err)
 	}
 
 	// Use the assigned offset from SMQ, not the timestamp
@@ -143,17 +128,28 @@ func (bc *BrokerClient) publishData(ctx context.Context, topic string, partition
 	case r := <-done:
 		if r.err != nil {
 			bc.dropPublisher(session)
-			return nil, r.err
+			bc.invalidatePartitionAssignment(topic)
+			return nil, fmt.Errorf("%w: %v", ErrNotLeaderOrFollower, r.err)
 		}
-		if r.resp.Error != "" || r.resp.ErrorCode != 0 {
+		if kafkaErrorCode, errorMsg, _ := HandleBrokerResponse(r.resp); kafkaErrorCode != 0 {
 			// the broker ends the stream after an error response
 			bc.dropPublisher(session)
+			return nil, bc.brokerResponseError(topic, kafkaErrorCode, errorMsg)
 		}
 		return r.resp, nil
 	case <-ctx.Done():
 		bc.dropPublisher(session)
 		return nil, fmt.Errorf("context cancelled while publishing: %w", ctx.Err())
 	}
+}
+
+// brokerResponseError wraps ErrNotLeaderOrFollower when the code says the leader moved or is unreachable.
+func (bc *BrokerClient) brokerResponseError(topic string, kafkaErrorCode int16, errorMsg string) error {
+	if leaderUnavailable(kafkaErrorCode) {
+		bc.invalidatePartitionAssignment(topic)
+		return fmt.Errorf("%w: broker error (Kafka code %d): %s", ErrNotLeaderOrFollower, kafkaErrorCode, errorMsg)
+	}
+	return fmt.Errorf("broker error (Kafka code %d): %s", kafkaErrorCode, errorMsg)
 }
 
 // dropPublisher retires a session so the next publish to its partition opens a fresh stream.
@@ -223,18 +219,28 @@ func (bc *BrokerClient) getOrCreatePublisher(topic string, partition int32) (*Br
 	}
 	bc.publishersLock.RUnlock()
 
-	// Get the actual partition assignment from the broker
-	actualPartition, err := bc.getActualPartitionAssignment(topic, partition)
+	// The broker only takes publishes for partitions it leads
+	actualPartition, leader, err := bc.getActualPartitionAssignment(topic, partition)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get actual partition assignment: %v", err)
 	}
 
 	// Create the stream
 	streamCtx, cancel := context.WithCancel(bc.ctx)
-	stream, err := bc.client.PublishMessage(streamCtx)
+	var stream mq_pb.SeaweedMessaging_PublishMessageClient
+	if leader == "" || pb.ServerAddress(leader).Equals(pb.ServerAddress(bc.brokerAddress)) {
+		stream, err = bc.client.PublishMessage(streamCtx)
+	} else {
+		err = pb.WithBrokerGrpcClient(false, leader, bc.grpcDialOption, func(client mq_pb.SeaweedMessagingClient) error {
+			var streamErr error
+			stream, streamErr = client.PublishMessage(streamCtx)
+			return streamErr
+		})
+	}
 	if err != nil {
 		cancel()
-		return nil, fmt.Errorf("failed to create publish stream: %v", err)
+		bc.invalidatePartitionAssignment(topic)
+		return nil, fmt.Errorf("%w: failed to create publish stream to %s: %v", ErrNotLeaderOrFollower, leader, err)
 	}
 
 	// Send init message
@@ -252,18 +258,20 @@ func (bc *BrokerClient) getOrCreatePublisher(topic string, partition int32) (*Br
 		},
 	}); err != nil {
 		cancel()
-		return nil, fmt.Errorf("failed to send init message: %v", err)
+		bc.invalidatePartitionAssignment(topic)
+		return nil, fmt.Errorf("%w: failed to send init message: %v", ErrNotLeaderOrFollower, err)
 	}
 
 	// Consume the "hello" message sent by broker after init
 	helloResp, err := stream.Recv()
 	if err != nil {
 		cancel()
-		return nil, fmt.Errorf("failed to receive hello message: %v", err)
+		bc.invalidatePartitionAssignment(topic)
+		return nil, fmt.Errorf("%w: failed to receive hello message: %v", ErrNotLeaderOrFollower, err)
 	}
-	if helloResp.ErrorCode != 0 {
+	if kafkaErrorCode, errorMsg, _ := HandleBrokerResponse(helloResp); kafkaErrorCode != 0 {
 		cancel()
-		return nil, fmt.Errorf("broker init error (code %d): %s", helloResp.ErrorCode, helloResp.Error)
+		return nil, fmt.Errorf("broker init: %w", bc.brokerResponseError(topic, kafkaErrorCode, errorMsg))
 	}
 
 	session := &BrokerPublisherSession{
@@ -301,9 +309,9 @@ func (bc *BrokerClient) ClosePublisher(topic string, partition int32) error {
 	return nil
 }
 
-// getActualPartitionAssignment looks up the actual partition assignment from the broker configuration
+// getActualPartitionAssignment looks up the actual partition assignment and its leader broker
 // Uses cache to avoid expensive LookupTopicBrokers calls on every fetch (13.5% CPU overhead!)
-func (bc *BrokerClient) getActualPartitionAssignment(topic string, kafkaPartition int32) (*schema_pb.Partition, error) {
+func (bc *BrokerClient) getActualPartitionAssignment(topic string, kafkaPartition int32) (*schema_pb.Partition, string, error) {
 	// Check cache first
 	bc.partitionAssignmentCacheMu.RLock()
 	if entry, found := bc.partitionAssignmentCache[topic]; found {
@@ -326,11 +334,11 @@ func (bc *BrokerClient) getActualPartitionAssignment(topic string, kafkaPartitio
 		},
 	})
 	if err != nil {
-		return nil, fmt.Errorf("failed to lookup topic brokers: %v", err)
+		return nil, "", fmt.Errorf("failed to lookup topic brokers: %v", err)
 	}
 
 	if len(lookupResp.BrokerPartitionAssignments) == 0 {
-		return nil, fmt.Errorf("no partition assignments found for topic %s", topic)
+		return nil, "", fmt.Errorf("no partition assignments found for topic %s", topic)
 	}
 
 	// Cache the assignments
@@ -346,11 +354,17 @@ func (bc *BrokerClient) getActualPartitionAssignment(topic string, kafkaPartitio
 	return bc.findPartitionInAssignments(topic, kafkaPartition, lookupResp.BrokerPartitionAssignments)
 }
 
-// findPartitionInAssignments finds the SeaweedFS partition for a given Kafka partition ID
-func (bc *BrokerClient) findPartitionInAssignments(topic string, kafkaPartition int32, assignments []*mq_pb.BrokerPartitionAssignment) (*schema_pb.Partition, error) {
+func (bc *BrokerClient) invalidatePartitionAssignment(topic string) {
+	bc.partitionAssignmentCacheMu.Lock()
+	delete(bc.partitionAssignmentCache, topic)
+	bc.partitionAssignmentCacheMu.Unlock()
+}
+
+// findPartitionInAssignments finds the SeaweedFS partition and its leader for a given Kafka partition ID
+func (bc *BrokerClient) findPartitionInAssignments(topic string, kafkaPartition int32, assignments []*mq_pb.BrokerPartitionAssignment) (*schema_pb.Partition, string, error) {
 	totalPartitions := int32(len(assignments))
 	if kafkaPartition >= totalPartitions {
-		return nil, fmt.Errorf("kafka partition %d out of range, topic %s has %d partitions",
+		return nil, "", fmt.Errorf("kafka partition %d out of range, topic %s has %d partitions",
 			kafkaPartition, topic, totalPartitions)
 	}
 
@@ -381,7 +395,7 @@ func (bc *BrokerClient) findPartitionInAssignments(topic string, kafkaPartition 
 			glog.V(1).Infof("found matching partition assignment for %s[%d]: {RingSize: %d, RangeStart: %d, RangeStop: %d, UnixTimeNs: %d}",
 				topic, kafkaPartition, assignment.Partition.RingSize, assignment.Partition.RangeStart,
 				assignment.Partition.RangeStop, assignment.Partition.UnixTimeNs)
-			return assignment.Partition, nil
+			return assignment.Partition, assignment.LeaderBroker, nil
 		}
 	}
 
@@ -396,6 +410,6 @@ func (bc *BrokerClient) findPartitionInAssignments(topic string, kafkaPartition 
 		}
 	}
 
-	return nil, fmt.Errorf("no broker assignment found for Kafka partition %d with expected range [%d, %d]",
+	return nil, "", fmt.Errorf("no broker assignment found for Kafka partition %d with expected range [%d, %d]",
 		kafkaPartition, expectedRangeStart, expectedRangeStop)
 }

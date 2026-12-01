@@ -1,6 +1,7 @@
 package integration
 
 import (
+	"errors"
 	"strings"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/mq_pb"
@@ -22,6 +23,10 @@ const (
 	kafkaErrorCodeInvalidConfig           int16 = 40
 	kafkaErrorCodeInvalidRecord           int16 = 42
 )
+
+// ErrNotLeaderOrFollower marks a publish that lost its partition leader or could not reach it.
+// The Kafka client should refresh its metadata and retry.
+var ErrNotLeaderOrFollower = errors.New("not leader or follower")
 
 // MapBrokerErrorToKafka maps a broker error code to the corresponding Kafka protocol error code
 func MapBrokerErrorToKafka(brokerErrorCode int32) int16 {
@@ -84,6 +89,15 @@ func HandleBrokerResponse(resp *mq_pb.PublishMessageResponse) (int16, string, er
 	// This handles cases where older brokers might not set ErrorCode
 	kafkaErrorCode := parseStringErrorToKafkaCode(resp.Error)
 	return kafkaErrorCode, resp.Error, nil
+}
+
+// leaderUnavailable reports whether a Kafka error code means the partition needs a fresh leader.
+func leaderUnavailable(kafkaErrorCode int16) bool {
+	switch kafkaErrorCode {
+	case kafkaErrorCodeNotLeaderOrFollower, kafkaErrorCodeBrokerNotAvailable, kafkaErrorCodeNetworkException:
+		return true
+	}
+	return false
 }
 
 // parseStringErrorToKafkaCode provides backward compatibility for string-based error parsing

@@ -49,7 +49,7 @@ func (bc *BrokerClient) CreateFreshSubscriber(topic string, partition int32, sta
 	}
 
 	// Get the actual partition assignment from the broker
-	actualPartition, err := bc.getActualPartitionAssignment(topic, partition)
+	actualPartition, _, err := bc.getActualPartitionAssignment(topic, partition)
 	if err != nil {
 		subscriberCancel()
 		return nil, fmt.Errorf("failed to get actual partition assignment for subscribe: %v", err)
@@ -171,7 +171,7 @@ func (bc *BrokerClient) GetOrCreateSubscriber(topic string, partition int32, sta
 	}
 
 	// Get the actual partition assignment from the broker
-	actualPartition, err := bc.getActualPartitionAssignment(topic, partition)
+	actualPartition, _, err := bc.getActualPartitionAssignment(topic, partition)
 	if err != nil {
 		subscriberCancel()
 		return nil, fmt.Errorf("failed to get actual partition assignment for subscribe: %v", err)
@@ -240,7 +240,7 @@ func (bc *BrokerClient) createTemporarySubscriber(topic string, partition int32,
 	}
 
 	// Get the actual partition assignment from the broker
-	actualPartition, err := bc.getActualPartitionAssignment(topic, partition)
+	actualPartition, _, err := bc.getActualPartitionAssignment(topic, partition)
 	if err != nil {
 		cancel()
 		return nil, fmt.Errorf("failed to get actual partition assignment: %v", err)
@@ -299,7 +299,7 @@ func (bc *BrokerClient) createSubscriberSession(topic string, partition int32, s
 	}
 
 	// Get the actual partition assignment from the broker
-	actualPartition, err := bc.getActualPartitionAssignment(topic, partition)
+	actualPartition, _, err := bc.getActualPartitionAssignment(topic, partition)
 	if err != nil {
 		cancel()
 		return nil, fmt.Errorf("failed to get actual partition assignment: %v", err)
@@ -1077,7 +1077,7 @@ func (bc *BrokerClient) RestartSubscriber(session *BrokerSubscriberSession, newO
 	}
 
 	// Get the actual partition assignment
-	actualPartition, err := bc.getActualPartitionAssignment(session.Topic, session.Partition)
+	actualPartition, _, err := bc.getActualPartitionAssignment(session.Topic, session.Partition)
 	if err != nil {
 		cancel()
 		_ = stream.CloseSend()

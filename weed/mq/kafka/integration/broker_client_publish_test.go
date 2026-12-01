@@ -2,6 +2,7 @@ package integration
 
 import (
 	"context"
+	"errors"
 	"net"
 	"strconv"
 	"sync"
@@ -19,6 +20,8 @@ import (
 type publishBroker struct {
 	mq_pb.UnimplementedSeaweedMessagingServer
 	addr string
+	// notLeader makes the broker refuse every publish stream the way a non-leader does
+	notLeader bool
 
 	// first returns the response stream n sends for its first data message,
 	// nil to ack normally, or hold=true to never answer it
@@ -26,6 +29,13 @@ type publishBroker struct {
 
 	mu      sync.Mutex
 	streams int
+	leader  string // reported by lookups; defaults to addr
+}
+
+func (b *publishBroker) setLeader(leader string) {
+	b.mu.Lock()
+	b.leader = leader
+	b.mu.Unlock()
 }
 
 func startPublishBroker(t *testing.T, b *publishBroker) *publishBroker {
@@ -43,6 +53,12 @@ func startPublishBroker(t *testing.T, b *publishBroker) *publishBroker {
 }
 
 func (b *publishBroker) LookupTopicBrokers(ctx context.Context, req *mq_pb.LookupTopicBrokersRequest) (*mq_pb.LookupTopicBrokersResponse, error) {
+	b.mu.Lock()
+	leader := b.leader
+	b.mu.Unlock()
+	if leader == "" {
+		leader = b.addr
+	}
 	return &mq_pb.LookupTopicBrokersResponse{
 		Topic: req.Topic,
 		BrokerPartitionAssignments: []*mq_pb.BrokerPartitionAssignment{{
@@ -51,7 +67,7 @@ func (b *publishBroker) LookupTopicBrokers(ctx context.Context, req *mq_pb.Looku
 				RangeStart: 0,
 				RangeStop:  pub_balancer.MaxPartitionCount,
 			},
-			LeaderBroker: b.addr,
+			LeaderBroker: leader,
 		}},
 	}, nil
 }
@@ -64,6 +80,9 @@ func (b *publishBroker) PublishMessage(stream mq_pb.SeaweedMessaging_PublishMess
 	n := b.streams
 	b.streams++
 	b.mu.Unlock()
+	if b.notLeader {
+		return stream.Send(&mq_pb.PublishMessageResponse{ErrorCode: 6, Error: "not the leader for this partition"})
+	}
 	if err := stream.Send(&mq_pb.PublishMessageResponse{}); err != nil {
 		return err
 	}
@@ -109,6 +128,7 @@ func newPublishTestClient(t *testing.T, addr string) *BrokerClient {
 		subscribers:                 make(map[string]*BrokerSubscriberSession),
 		partitionAssignmentCache:    make(map[string]*partitionAssignmentCacheEntry),
 		partitionAssignmentCacheTTL: 30 * time.Second,
+		grpcDialOption:              grpc.WithTransportCredentials(insecure.NewCredentials()),
 		ctx:                         ctx,
 		cancel:                      cancel,
 	}
@@ -176,5 +196,31 @@ func TestPublishRecordDropsSessionOnNotLeader(t *testing.T) {
 	}
 	if offset != 7 {
 		t.Fatalf("got offset %d, want 7", offset)
+	}
+}
+
+func TestPublishRecordFollowsPartitionLeader(t *testing.T) {
+	leader := startPublishBroker(t, &publishBroker{})
+	// the gateway's own broker leads nothing once the partition moves
+	gatewayBroker := startPublishBroker(t, &publishBroker{notLeader: true})
+	bc := newPublishTestClient(t, gatewayBroker.addr)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, err := publishKey(t, bc, ctx, 1)
+	if !errors.Is(err, ErrNotLeaderOrFollower) {
+		t.Fatalf("publish to a non-leader should be retriable, got %v", err)
+	}
+
+	gatewayBroker.setLeader(leader.addr)
+	offset, err := publishKey(t, bc, ctx, 3)
+	if err != nil {
+		t.Fatalf("publish after the leader moved: %v", err)
+	}
+	if offset != 3 {
+		t.Fatalf("got offset %d, want 3", offset)
+	}
+	if got := leader.streamCount(); got != 1 {
+		t.Fatalf("leader saw %d publish streams, want 1", got)
 	}
 }

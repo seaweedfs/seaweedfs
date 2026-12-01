@@ -25,7 +25,7 @@ func (bc *BrokerClient) FetchMessagesStateless(ctx context.Context, topic string
 		topic, partition, startOffset, maxRecords)
 
 	// Get actual partition assignment from broker
-	actualPartition, err := bc.getActualPartitionAssignment(topic, partition)
+	actualPartition, _, err := bc.getActualPartitionAssignment(topic, partition)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get partition assignment: %v", err)
 	}
@@ -122,7 +122,7 @@ func (bc *BrokerClient) FetchMessagesStateless(ctx context.Context, topic string
 // This is useful for Kafka clients to track consumer lag
 func (bc *BrokerClient) GetPartitionHighWaterMark(ctx context.Context, topic string, partition int32) (int64, error) {
 	// Use FetchMessage with 0 maxRecords to just get metadata
-	actualPartition, err := bc.getActualPartitionAssignment(topic, partition)
+	actualPartition, _, err := bc.getActualPartitionAssignment(topic, partition)
 	if err != nil {
 		return 0, fmt.Errorf("failed to get partition assignment: %v", err)
 	}
@@ -156,7 +156,7 @@ func (bc *BrokerClient) GetPartitionHighWaterMark(ctx context.Context, topic str
 // GetPartitionLogStartOffset returns the earliest offset available in a partition
 // This is useful for Kafka clients to know the valid offset range
 func (bc *BrokerClient) GetPartitionLogStartOffset(ctx context.Context, topic string, partition int32) (int64, error) {
-	actualPartition, err := bc.getActualPartitionAssignment(topic, partition)
+	actualPartition, _, err := bc.getActualPartitionAssignment(topic, partition)
 	if err != nil {
 		return 0, fmt.Errorf("failed to get partition assignment: %v", err)
 	}
