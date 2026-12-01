@@ -195,6 +195,7 @@ func (wfs *WFS) CopyFileRange(cancel <-chan struct{}, in *fuse.CopyFileRangeIn) 
 			fhOut.pageWrites.Add(1)
 			totalCopied += buffered
 			fhOut.dirtyContent = true
+			fhOut.entry.Attributes.Md5 = nil
 		}
 		if err != nil {
 			glog.Errorf("AddPage error: %v", err)
