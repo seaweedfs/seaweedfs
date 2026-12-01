@@ -188,13 +188,9 @@ func (b *MessageQueueBroker) requeueReportedBrokers(ctx context.Context, lease i
 // handing it over. A leader already serving it takes it as a no-op, and a partition
 // loaded later reads topic.conf as it loads.
 func (b *MessageQueueBroker) requeueHeldGenerations(ctx context.Context, brokers map[string]*pub_balancer.BrokerStats) error {
-	resp, err := b.ListTopics(ctx, &mq_pb.ListTopicsRequest{})
-	if err != nil {
-		return err
-	}
-	var errs []error
-	for _, pbTopic := range resp.Topics {
-		t := topic.FromPbTopic(pbTopic)
+	topics, err := b.listStoredTopics(ctx)
+	errs := []error{err}
+	for _, t := range topics {
 		conf, err := b.fca.ReadTopicConfFromFiler(t)
 		if errors.Is(err, filer_pb.ErrNotFound) {
 			continue
@@ -383,15 +379,14 @@ func (b *MessageQueueBroker) sendGenerations(ctx context.Context, batch []*pendi
 	})
 }
 
+// repairAssignments repairs every stored topic; a topic it could not list or repair
+// fails it, so the join that called for it stays pending.
 func (b *MessageQueueBroker) repairAssignments(ctx context.Context) error {
-	resp, err := b.ListTopics(ctx, &mq_pb.ListTopicsRequest{})
-	if err != nil {
-		return err
-	}
-	var errs []error
-	for _, pbTopic := range resp.Topics {
-		if err := b.repairTopicAssignments(topic.FromPbTopic(pbTopic)); err != nil {
-			errs = append(errs, fmt.Errorf("topic %v: %w", pbTopic, err))
+	topics, err := b.listStoredTopics(ctx)
+	errs := []error{err}
+	for _, t := range topics {
+		if err := b.repairTopicAssignments(t); err != nil {
+			errs = append(errs, fmt.Errorf("topic %s: %w", t, err))
 		}
 	}
 	return errors.Join(errs...)

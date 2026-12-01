@@ -45,13 +45,12 @@ func (b *MessageQueueBroker) loopPurgeRetention() {
 // retention to its leader, whose load purges them under its fence, since the
 // periodic purge only visits partitions that happen to be loaded.
 func (b *MessageQueueBroker) loadPartitionsPastRetention(ctx context.Context) {
-	resp, err := b.ListTopics(ctx, &mq_pb.ListTopicsRequest{})
+	// what could not be listed is tried again on the next pass
+	topics, err := b.listStoredTopics(ctx)
 	if err != nil {
 		glog.Warningf("list topics to purge: %v", err)
-		return
 	}
-	for _, pbTopic := range resp.Topics {
-		t := topic.FromPbTopic(pbTopic)
+	for _, t := range topics {
 		conf, err := b.getTopicConfFromCache(t)
 		if err != nil {
 			continue
@@ -75,7 +74,7 @@ func (b *MessageQueueBroker) loadPartitionsPastRetention(ctx context.Context) {
 			}
 		}
 		if len(expired) > 0 {
-			b.assignTopicPartitionsToBrokers(ctx, pbTopic, expired, true)
+			b.assignTopicPartitionsToBrokers(ctx, t.ToPbTopic(), expired, true)
 		}
 	}
 }

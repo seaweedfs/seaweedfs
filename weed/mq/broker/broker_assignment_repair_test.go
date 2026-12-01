@@ -618,3 +618,41 @@ func TestReconnectIsScannedAsANewConnection(t *testing.T) {
 		t.Fatalf("handoff scan would scan %v after the reconnect, want the new connection", unscanned)
 	}
 }
+
+// A sweep that could not list the topics has not repaired them, so the join stays
+// pending until a sweep lists them all.
+func TestJoinStaysPendingWhenTopicsCannotBeListed(t *testing.T) {
+	f, balancer := newFencingFiler(t)
+	electBalancer(t, balancer)
+	_, leaderAddr := startBroker(t, balancer.currentFiler, nil)
+	followerAddr, _ := startFollower(t, &MessageQueueBroker{})
+	f.put("/topics/test", &filer_pb.Entry{Name: "test", IsDirectory: true})
+	f.put(fenceTestTopic.Dir(), &filer_pb.Entry{Name: fenceTestTopic.Name, IsDirectory: true})
+	if err := balancer.fca.SaveTopicConfToFiler(fenceTestTopic, &mq_pb.ConfigureTopicResponse{BrokerPartitionAssignments: []*mq_pb.BrokerPartitionAssignment{
+		{Partition: fenceTestPartition.ToPbPartition(), LeaderBroker: leaderAddr, Epoch: 1},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	balancer.PubBalancer.AddBroker(leaderAddr)
+	balancer.PubBalancer.AddBroker(followerAddr)
+	joins := balancer.PubBalancer.Joins()
+
+	f.mu.Lock()
+	f.failLists = 1
+	f.mu.Unlock()
+	ctx := context.Background()
+	if repaired := balancer.repairAssignmentsAfterJoins(ctx, 0); repaired == joins {
+		t.Fatal("the join was done by a sweep that could not list the topics")
+	}
+
+	if repaired := balancer.repairAssignmentsAfterJoins(ctx, 0); repaired != joins {
+		t.Fatalf("join still pending after a sweep that listed every topic")
+	}
+	conf, err := balancer.fca.ReadTopicConfFromFiler(fenceTestTopic)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := conf.BrokerPartitionAssignments[0]; got.FollowerBroker != followerAddr || got.Epoch != 2 {
+		t.Fatalf("stored assignment %v, want follower %s at epoch 2", got, followerAddr)
+	}
+}
