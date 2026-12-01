@@ -70,6 +70,11 @@ func NewLocalPartition(partition Partition, logFlushInterval int, logFlushFn log
 	return lp
 }
 
+// IsFenced reports that another broker took the partition's fence, so this one must stop serving it.
+func (p *LocalPartition) IsFenced() bool {
+	return p.Fence != nil && p.Fence.IsLost()
+}
+
 func (p *LocalPartition) Publish(message *mq_pb.DataMessage) error {
 	if err := p.LogBuffer.AddToBuffer(message); err != nil {
 		return fmt.Errorf("failed to add message to log buffer: %w", err)

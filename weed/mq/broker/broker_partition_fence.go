@@ -27,7 +27,7 @@ func (b *MessageQueueBroker) newLeaderPartition(t topic.Topic, partition topic.P
 	if err != nil {
 		return nil, fmt.Errorf("take fence of %s %s at epoch %d: %w", t, partition, epoch, err)
 	}
-	localPartition := topic.NewLocalPartition(partition, b.option.LogFlushInterval, b.genLogFlushFunc(t, partition), logstore.GenMergedReadFunc(b, t, partition))
+	localPartition := topic.NewLocalPartition(partition, b.option.LogFlushInterval, b.genLogFlushFunc(t, partition, fence), logstore.GenMergedReadFunc(b, t, partition))
 	localPartition.Fence = fence
 	b.initializePartitionOffsetFromExistingData(localPartition, t, partition)
 	return localPartition, nil

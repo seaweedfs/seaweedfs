@@ -2,6 +2,7 @@ package broker
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -21,7 +22,7 @@ type LogBufferStart struct {
 	StartIndex int64 // Starting buffer offset (count = len(chunks))
 }
 
-func (b *MessageQueueBroker) genLogFlushFunc(t topic.Topic, p topic.Partition) log_buffer.LogFlushFuncType {
+func (b *MessageQueueBroker) genLogFlushFunc(t topic.Topic, p topic.Partition, fence *topic.PartitionFence) log_buffer.LogFlushFuncType {
 	partitionDir := topic.PartitionDir(t, p)
 
 	return func(logBuffer *log_buffer.LogBuffer, startTime, stopTime time.Time, buf []byte, minOffset, maxOffset int64) {
@@ -31,30 +32,22 @@ func (b *MessageQueueBroker) genLogFlushFunc(t topic.Topic, p topic.Partition) l
 
 		startTime, stopTime = startTime.UTC(), stopTime.UTC()
 
-		targetFile := fmt.Sprintf("%s/%s", partitionDir, startTime.Format(topic.TIME_FORMAT))
-
-		// Get buffer offset (sequential: 0, 1, 2, 3...)
-		bufferOffset := logBuffer.GetOffset()
+		targetFile := fmt.Sprintf("%s/%s", partitionDir, topic.LogFileName(startTime, minOffset))
 
 		ctx := b.flushCtx
 		if ctx == nil {
 			ctx = context.Background()
 		}
-		for {
-			err := b.appendToFileWithBufferIndex(ctx, targetFile, buf, bufferOffset, minOffset, maxOffset)
-			if err == nil {
-				break
-			}
-			glog.V(0).Infof("metadata log write failed %s: %v", targetFile, err)
-			// Once cancelled, every later window drops too, so neither the watermark
-			// nor the follower's flush notice passes a dropped window.
-			select {
-			case <-ctx.Done():
-				logBuffer.NoteFlushDropped(len(buf))
+		if err := b.writeLogFile(ctx, fence, targetFile, buf, minOffset, maxOffset); err != nil {
+			// Once cancelled or fenced, every later window drops too, so neither the
+			// watermark nor the follower's flush notice passes a dropped window.
+			logBuffer.NoteFlushDropped(len(buf))
+			if errors.Is(err, errFenceLost) {
+				glog.Warningf("flush to %s refused, %d bytes dropped: %v", targetFile, len(buf), err)
+			} else {
 				glog.Warningf("flush to %s abandoned during shutdown, %d bytes dropped: %v", targetFile, len(buf), err)
-				return
-			case <-time.After(737 * time.Millisecond):
 			}
+			return
 		}
 
 		logBuffer.SetLastFlushTsNs(stopTime.UnixNano())
@@ -65,6 +58,6 @@ func (b *MessageQueueBroker) genLogFlushFunc(t topic.Topic, p topic.Partition) l
 			localPartition.NotifyLogFlushed(logBuffer.GetLastFlushTsNs())
 		}
 
-		glog.V(0).Infof("flushing at %d to %s size %d from buffer %s (offset %d)", logBuffer.GetLastFlushTsNs(), targetFile, len(buf), logBuffer.GetName(), bufferOffset)
+		glog.V(0).Infof("flushing at %d to %s size %d from buffer %s (offsets %d-%d)", logBuffer.GetLastFlushTsNs(), targetFile, len(buf), logBuffer.GetName(), minOffset, maxOffset)
 	}
 }
