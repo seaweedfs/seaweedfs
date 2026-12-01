@@ -201,3 +201,78 @@ func TestV11NoOpCutFencesAForeignRootAtItsOwnIdentity(t *testing.T) {
 		}
 	})
 }
+
+// unresolvedV11Detach is a v1.1 layer with chunk 0 published and a detach
+// (writing chunk 2) whose CAS by change was lost before it applied: HEAD
+// is still the detach's base, and the outcome is unresolved.
+func unresolvedV11Detach(t *testing.T) (*chunkLayerImpl, *deltaSpyRemote, chunkHead) {
+	t.Helper()
+	withV11Format(t)
+	s, l, spy := deltaSpyLayer(t)
+	w := newWriteLog()
+	w.write(t, s, 0, 0x10)
+	if _, err := l.Cut(ctTimeout(t)); err != nil {
+		t.Fatal(err)
+	}
+	base, err := spy.GetHead(ctTimeout(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.write(t, s, 2*ctChunkBlocks, 0x22)
+	spy.mu.Lock()
+	spy.lose = true
+	spy.mu.Unlock()
+	if _, err := l.Detach(ctTimeout(t)); !errors.Is(err, errChunkCASOutcomeUnknown) {
+		t.Fatalf("detach with a lost CAS: %v, want an unresolved outcome", err)
+	}
+	return l, spy, base
+}
+
+// On the v1.1 format a detach settlement whose detach did not land cancels
+// it with a commit by change carrying no change, at the detach's base: HEAD
+// keeps the base's chunks and returns to this holder's active identity. A
+// cancel that lands is installed in place (the layer stays unfenced and its
+// table is the remote's HEAD); a cancel whose reply is lost after it applied
+// is read back and adopted, as before.
+func TestV11DetachCancelGoesByChangeAndInstallsInPlace(t *testing.T) {
+	settleAndCheck := func(t *testing.T, l *chunkLayerImpl, spy *deltaSpyRemote, base chunkHead) {
+		t.Helper()
+		settled, _, err := l.SettleDetach(ctTimeout(t))
+		if err != nil || settled != detachNotPublished {
+			t.Fatalf("SettleDetach: %v %v, want the detach cancelled (not published)", settled, err)
+		}
+		spy.mu.Lock()
+		last, full := spy.deltas[len(spy.deltas)-1], spy.fullCAS
+		spy.mu.Unlock()
+		if len(last) != 0 || full != 0 {
+			t.Fatalf("the cancel carried %d changes and %d whole-image CASes; want one commit by change with none", len(last), full)
+		}
+		head, err := spy.GetHead(ctTimeout(t))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if head.Gen != base.Gen+1 || chunkHeadIsDetached(head) || head.Holder != base.Holder || !reflect.DeepEqual(head.Chunks, base.Chunks) {
+			t.Fatalf("HEAD after the cancel: gen %d detached %v holder %q, %d chunks; want gen %d active with the base's %d chunks", head.Gen, chunkHeadIsDetached(head), head.Holder, len(head.Chunks), base.Gen+1, len(base.Chunks))
+		}
+		l.stMu.Lock()
+		fenced, whole := l.fenced, l.wholeHeadLocked()
+		l.stMu.Unlock()
+		if fenced {
+			t.Fatal("a cancelled detach fenced the layer")
+		}
+		if whole.Gen != head.Gen || !reflect.DeepEqual(whole.Chunks, head.Chunks) {
+			t.Fatalf("the layer's HEAD after the cancel is gen %d with %d chunks; the remote's gen %d with %d", whole.Gen, len(whole.Chunks), head.Gen, len(head.Chunks))
+		}
+	}
+	t.Run("cancel lands", func(t *testing.T) {
+		l, spy, base := unresolvedV11Detach(t)
+		settleAndCheck(t, l, spy, base)
+	})
+	t.Run("cancel reply lost after it applied", func(t *testing.T) {
+		l, spy, base := unresolvedV11Detach(t)
+		spy.fakeChunkRemote.mu.Lock()
+		spy.fakeChunkRemote.casModes = []fakeCASMode{casAppliedLost}
+		spy.fakeChunkRemote.mu.Unlock()
+		settleAndCheck(t, l, spy, base)
+	})
+}

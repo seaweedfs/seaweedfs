@@ -1717,11 +1717,13 @@ func (l *chunkLayerImpl) SettleDetach(ctx context.Context) (settled detachSettle
 	l.stMu.Lock()
 	fenced, pending, isDetach, base := l.fenced, l.pending, l.pendingDetach, l.pendingBase
 	changes, marked := l.pendingChanges, l.pendingMarked
-	baseHead := l.wholeHeadLocked()
+	baseHead := l.cutBaseLocked(nil) // the cancel's base: identity only on the v1.1 format, whole before
 	l.stMu.Unlock()
 	if fenced {
 		return detachFenced, chunkCutResult{}, nil
 	}
+	// cancelled: this settlement's cancel CAS landed; cur is that cancel.
+	cancelled := false
 	if pending == nil || !isDetach {
 		// Nothing of this detach can land: it failed before its CAS or was
 		// definitely refused (an unresolved ordinary cut settles as usual).
@@ -1738,13 +1740,21 @@ func (l *chunkLayerImpl) SettleDetach(ctx context.Context) (settled detachSettle
 		cancel := copyHead(baseHead)
 		cancel.Epoch, cancel.Holder = l.cfg.Epoch, l.cfg.Holder
 		cancel.State, cancel.DetachedBy = chunkHeadActive, nil
-		if err := l.checkCommitFirst(ctx, base, cancel); err != nil {
+		// On the v1.1 format the cancel is a commit by change with no
+		// change: the base's chunks stay as HEAD has them; only the identity
+		// and the state move (nil changes: the whole base image, before).
+		var none map[uint64]*chunkRef
+		if changes != nil {
+			none = map[uint64]*chunkRef{}
+		}
+		if err := l.checkCommitFirstBy(ctx, base, proposalOf(cancel, none), none); err != nil {
 			return 0, chunkCutResult{}, fmt.Errorf("storage: detach outcome unresolved (%w); cancel check failed: %w", errChunkCASOutcomeUnknown, err)
 		}
-		gen, casErr := casAndConfirmChunkHead(ctx, l.remote, base, cancel)
+		gen, casErr := casAndConfirmChunkHeadBy(ctx, l.remote, base, proposalOf(cancel, none), none, nil)
 		if casErr == nil {
 			cancel.Gen = gen
 			cur = cancel
+			cancelled = none != nil
 		} else if errors.Is(casErr, errChunkLayerFenced) {
 			l.fencePublication(chunkHead{})
 			return detachFenced, chunkCutResult{}, nil
@@ -1782,6 +1792,12 @@ func (l *chunkLayerImpl) SettleDetach(ctx context.Context) (settled detachSettle
 		l.fenced = true
 		l.setHeadLocked(copyHead(cur))
 		return detachFenced, chunkCutResult{}, nil
+	case cancelled:
+		// The cancel by change landed: HEAD is the base's chunks at this
+		// holder's identity, active. Installed in place (identity only); its
+		// chunks are the table's already.
+		l.applyCommitLocked(cur, nil)
+		return detachNotPublished, chunkCutResult{}, nil
 	default:
 		if l.adoptHeadLocked(cur) != nil {
 			return detachFenced, chunkCutResult{}, nil
