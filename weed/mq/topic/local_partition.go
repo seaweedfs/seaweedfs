@@ -280,7 +280,7 @@ func isSystemTopic(topicName string) bool {
 func (p *LocalPartition) Shutdown() {
 	p.closePublishers()
 	p.closeSubscribers()
-	p.LogBuffer.StartShutdown()
+	p.LogBuffer.ShutdownLogBuffer()
 	glog.V(0).Infof("local partition %v shutting down", p.Partition)
 }
 

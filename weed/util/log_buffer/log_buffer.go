@@ -753,17 +753,11 @@ func (logBuffer *LogBuffer) beginWrite() bool {
 	return true
 }
 
-// ShutdownLogBuffer stops writes and queues all accepted windows for flushing.
+// ShutdownLogBuffer stops writes before returning and queues every accepted
+// window for flushing in the background, so a caller holding a lock a flush
+// callback needs cannot deadlock on a full queue. WaitForShutdown waits for
+// the flushes to land.
 func (logBuffer *LogBuffer) ShutdownLogBuffer() {
-	if logBuffer.stopWrites() {
-		logBuffer.queueFinalFlush()
-	}
-}
-
-// StartShutdown stops writes synchronously and queues the final flush in the
-// background. Use this while holding a lock a flush callback may need, and
-// WaitForShutdown after releasing the lock to wait for persistence.
-func (logBuffer *LogBuffer) StartShutdown() {
 	if logBuffer.stopWrites() {
 		go logBuffer.queueFinalFlush()
 	}
@@ -798,7 +792,7 @@ func (logBuffer *LogBuffer) queueFinalFlush() {
 }
 
 // WaitForShutdown waits for pending flushes and background loops to finish.
-// Call ShutdownLogBuffer or StartShutdown first.
+// Call ShutdownLogBuffer first.
 func (logBuffer *LogBuffer) WaitForShutdown() {
 	logBuffer.loopsDone.Wait()
 }
