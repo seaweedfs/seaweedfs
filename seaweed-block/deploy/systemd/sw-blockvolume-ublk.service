@@ -19,6 +19,9 @@ Conflicts=sw-blockvolume.service
 
 [Service]
 Type=simple
+# Per-volume cgroup ceiling, not a host-wide budget. The default Go soft
+# limit is 90%: 1843 MiB here. Size each holder and the host's total separately.
+MemoryMax=2G
 EnvironmentFile=/etc/sw-block/blockvolume.env
 EnvironmentFile=/etc/sw-block/blockvolume-ublk.env
 # Root-owned state, separate from every other unit's.

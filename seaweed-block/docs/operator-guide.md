@@ -259,6 +259,16 @@ are its only SeaweedFS flags. Run SeaweedFS on a trusted network; mTLS covers th
   flag and start it again (not run as a test in this release).
 - **Memory:** plan for about 32-36 MiB per running volume. This is a planning figure: with 150-200 volumes on one host
   the sampled peaks were 32.6-37.3 MiB per process.
+  These small-volume measurements do not size a large volume's cut. Each holder
+  derives its Go soft memory limit from 90% of its effective cgroup v2
+  `memory.max` (the smallest finite limit in its cgroup ancestry), rounded down
+  to MiB. The shipped systemd units set `MemoryMax=2G` **per volume replica**,
+  giving a 1,843 MiB Go soft limit; this ceiling is not reserved RAM or a host
+  admission budget. Set a per-instance drop-in for another size and budget the
+  host for all holders together. With no finite cgroup v2 limit the default is
+  256 MiB. An explicit `GOMEMLIMIT` is preserved; `--memory-limit-mib` takes
+  precedence over both it and cgroup detection (`0` preserves the runtime limit).
+  Inspect `Memory.SoftLimitBytes` on the holder's status for the value in force.
 - **Measured throughput on one host** (three runs; 16 cores, 23.2 GiB RAM, one consumer NVMe drive, fsync on every
   volume):
 
