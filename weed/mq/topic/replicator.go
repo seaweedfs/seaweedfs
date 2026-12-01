@@ -75,6 +75,7 @@ func StartReplicator(follower string, dialOption grpc.DialOption, init *mq_pb.Pu
 	r.lastHeard.Store(time.Now().UnixNano())
 	go r.sendLoop()
 	go r.recvLoop()
+	go r.watchSilence()
 	return r, nil
 }
 
@@ -152,10 +153,6 @@ func (r *Replicator) sendLoop() {
 			return
 		case req = <-r.sendCh:
 		case <-ticker.C:
-			if silent := time.Since(time.Unix(0, r.lastHeard.Load())); silent > replicaTimeout {
-				r.fail(fmt.Errorf("follower %s silent for %v", r.Follower, silent))
-				return
-			}
 			req = heartbeat
 		}
 		if err := r.stream.Send(req); err != nil {
@@ -164,6 +161,24 @@ func (r *Replicator) sendLoop() {
 		}
 		if req.GetClose() != nil {
 			r.stream.CloseSend()
+		}
+	}
+}
+
+// watchSilence runs apart from sendLoop, so a send blocked on a follower that
+// stopped reading still breaks the pair.
+func (r *Replicator) watchSilence() {
+	ticker := time.NewTicker(replicaHeartbeat)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-r.broken:
+			return
+		case <-ticker.C:
+			if silent := time.Since(time.Unix(0, r.lastHeard.Load())); silent > replicaTimeout {
+				r.fail(fmt.Errorf("follower %s silent for %v", r.Follower, silent))
+				return
+			}
 		}
 	}
 }

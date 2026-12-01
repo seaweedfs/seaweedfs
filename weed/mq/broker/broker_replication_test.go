@@ -113,6 +113,34 @@ func TestReplicaBreaksWhenTheFollowerFallsSilent(t *testing.T) {
 }
 
 // A leader that loses its follower stores what it holds under its fence and seals it.
+// stuckFollower takes the stream and stops reading, so the leader's sends block.
+type stuckFollower struct {
+	mq_pb.UnimplementedSeaweedMessagingServer
+}
+
+func (stuckFollower) PublishFollowMe(stream mq_pb.SeaweedMessaging_PublishFollowMeServer) error {
+	<-stream.Context().Done()
+	return nil
+}
+
+func TestReplicaBreaksWhenASendBlocks(t *testing.T) {
+	follower, _ := startFollower(t, stuckFollower{})
+	replica := startReplica(t, follower)
+	value := make([]byte, 64*1024)
+	go func() {
+		for offset := int64(0); ; offset++ {
+			if replica.Send(&filer_pb.LogEntry{Offset: offset, Data: value}) != nil {
+				return
+			}
+		}
+	}()
+	select {
+	case <-replica.Broken():
+	case <-time.After(15 * time.Second):
+		t.Fatal("pair not broken while sends to the follower were blocked")
+	}
+}
+
 func TestLeaderStoresAndSealsWhenItLosesItsFollower(t *testing.T) {
 	f, leader := newFencingFiler(t)
 	leader.localTopicManager = topic.NewLocalTopicManager()
