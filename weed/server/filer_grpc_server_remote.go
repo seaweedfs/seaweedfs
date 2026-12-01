@@ -326,8 +326,10 @@ func (fs *FilerServer) doCacheRemoteObjectToLocalCluster(ctx context.Context, re
 	commitLock := fs.entryLockTable.AcquireLock("CacheRemoteObjectToLocalCluster", lockPath, util.ExclusiveLock)
 	defer fs.entryLockTable.ReleaseLock(lockPath, commitLock)
 
-	commitLogTsNs := fs.filer.LogFenceTsNs()
 	current, err := fs.filer.FindEntry(ctx, lockPath)
+	// After the re-read, which can import the object from the remote and log
+	// that event itself.
+	commitLogTsNs := fs.filer.LogFenceTsNs()
 	if err != nil {
 		fs.filer.DeleteUncommittedChunks(ctx, chunks)
 		if err == filer_pb.ErrNotFound {
