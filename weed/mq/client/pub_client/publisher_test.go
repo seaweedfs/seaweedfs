@@ -7,6 +7,7 @@ import (
 	"net"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -16,6 +17,8 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/schema_pb"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials"
+	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 )
 
@@ -459,5 +462,39 @@ func TestShutdownIgnoresAnUnackedCloseMarker(t *testing.T) {
 	publisher.FinishPublish()
 	if err := publisher.Shutdown(); err != nil {
 		t.Fatalf("nothing was published, got %v", err)
+	}
+}
+
+type countedCredentials struct {
+	credentials.TransportCredentials
+	handshakes atomic.Int32
+}
+
+func (c *countedCredentials) ClientHandshake(ctx context.Context, authority string, conn net.Conn) (net.Conn, credentials.AuthInfo, error) {
+	c.handshakes.Add(1)
+	return c.TransportCredentials.ClientHandshake(ctx, authority, conn)
+}
+
+func TestBootstrapUsesPublisherCredentials(t *testing.T) {
+	for _, rpc := range []string{"configure", "lookup"} {
+		t.Run(rpc, func(t *testing.T) {
+			broker := startFakeBroker(t, &fakeBroker{})
+			for i := 0; i < 2; i++ {
+				creds := &countedCredentials{TransportCredentials: insecure.NewCredentials()}
+				p := &TopicPublisher{
+					config:         &PublisherConfiguration{Brokers: []string{broker.addr}, Topic: topic.NewTopic("test", rpc)},
+					grpcDialOption: grpc.WithTransportCredentials(creds),
+				}
+				var err error
+				if rpc == "configure" {
+					err = p.doConfigureTopic()
+				} else {
+					_, err = p.doLookupTopicPartitions(t.Context())
+				}
+				if err != nil || creds.handshakes.Load() == 0 {
+					t.Fatalf("publisher %d: handshake count %d, error %v", i, creds.handshakes.Load(), err)
+				}
+			}
+		})
 	}
 }

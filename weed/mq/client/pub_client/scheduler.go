@@ -387,7 +387,9 @@ func (p *TopicPublisher) doConfigureTopic() (err error) {
 	}
 	var lastErr error
 	for _, brokerAddress := range p.config.Brokers {
-		err = pb.WithBrokerGrpcClient(false,
+		// The configured dial option belongs to this publisher. A process-wide
+		// address cache can reuse a connection opened with different credentials.
+		err = pb.WithBrokerGrpcClient(true,
 			brokerAddress,
 			p.grpcDialOption,
 			func(client mq_pb.SeaweedMessagingClient) error {
@@ -418,7 +420,7 @@ func (p *TopicPublisher) doLookupTopicPartitions(ctx context.Context) (assignmen
 	}
 	var lastErr error
 	for _, brokerAddress := range p.config.Brokers {
-		err := pb.WithBrokerGrpcClient(false,
+		err := pb.WithBrokerGrpcClient(true,
 			brokerAddress,
 			p.grpcDialOption,
 			func(client mq_pb.SeaweedMessagingClient) error {
