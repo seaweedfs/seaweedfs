@@ -20,6 +20,8 @@ core/host/volume/status_heap_lab.go
 core/host/volume/status_heap_lab_test.go
 core/host/volume/status_heap_release.go
 core/host/volume/status_heap_release_test.go
+core/storage/chunk_v11_format_lab.go
+core/storage/chunk_v11_format_release.go
 core/frontend/durable/headroom.go
 core/frontend/durable/headroom_lab_test.go
 core/geometry/volume_size.go
