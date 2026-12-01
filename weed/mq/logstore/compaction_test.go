@@ -23,6 +23,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/mq_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
+	"github.com/seaweedfs/seaweedfs/weed/util/log_buffer"
 	"google.golang.org/grpc"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
@@ -180,6 +181,18 @@ func (f *compactionFiler) putLogFile(t *testing.T, start time.Time, minOffset in
 	}
 }
 
+// removeLogFiles leaves only the partition's parquet files, so reads come from them.
+func (f *compactionFiler) removeLogFiles() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	dir := topic.PartitionDir(compactionTopic, compactionPartition) + "/"
+	for path, entry := range f.entries {
+		if strings.HasPrefix(path, dir) && !strings.HasSuffix(entry.Name, ".parquet") {
+			delete(f.entries, path)
+		}
+	}
+}
+
 func (f *compactionFiler) parquetFiles() (files []*filer_pb.Entry) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -221,5 +234,54 @@ func TestCompactionRecordsTheTimestampRangeOfAllRows(t *testing.T) {
 	tsMax := int64(binary.BigEndian.Uint64(files[0].Extended[mq.ExtendedAttrTimestampMax]))
 	if tsMin != base.Add(time.Second).UnixNano() || tsMax != base.Add(9*time.Second).UnixNano() {
 		t.Errorf("timestamp range %v..%v, want %v..%v", time.Unix(0, tsMin).UTC(), time.Unix(0, tsMax).UTC(), base.Add(time.Second), base.Add(9*time.Second))
+	}
+}
+
+// readParquetAtOffsets fetches from offset 0 on through a partition whose older
+// offsets are only in its parquet files, as a Kafka fetch does.
+func readParquetAtOffsets(t *testing.T, client listingFilerClient, end int64) (got []*filer_pb.LogEntry) {
+	lb := log_buffer.NewLogBuffer("test", time.Hour, nil, GenParquetReadFunc(client, compactionTopic, compactionPartition), func() {})
+	t.Cleanup(lb.ShutdownLogBuffer)
+	if err := lb.InitializeOffsetFromExistingData(func() (int64, error) { return end - 1, nil }); err != nil {
+		t.Fatal(err)
+	}
+	for next := int64(0); next < end; {
+		messages, nextOffset, _, _, err := lb.ReadMessagesAtOffset(next, 3, 1<<20)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(messages) == 0 {
+			break
+		}
+		got = append(got, messages...)
+		next = nextOffset
+	}
+	return got
+}
+
+// putTenMessages stores offsets 0..9 in two flushed windows.
+func (f *compactionFiler) putTenMessages(t *testing.T) {
+	base := time.Date(2026, 11, 30, 10, 0, 0, 0, time.UTC).UnixNano()
+	f.putLogFile(t, time.Unix(0, base), 0, base+1, base+2, base+3, base+4, base+5)
+	f.putLogFile(t, time.Unix(0, base).Add(time.Second), 5, base+6, base+7, base+8, base+9, base+10)
+}
+
+// A schemaless topic's parquet rows keep their offsets, so a fetch by offset
+// returns every record at its own offset.
+func TestCompactedSchemalessRowsKeepTheirOffsets(t *testing.T) {
+	f, client := newCompactionFiler(t)
+	f.putTopicConf(t)
+	f.putTenMessages(t)
+	compactSchemaless(t, client)
+	f.removeLogFiles()
+
+	got := readParquetAtOffsets(t, client, 10)
+	if len(got) != 10 {
+		t.Fatalf("read %d records, want 10: %v", len(got), got)
+	}
+	for i, entry := range got {
+		if entry.Offset != int64(i) || string(entry.Key) != fmt.Sprintf("k%d", i) {
+			t.Errorf("record %d: offset %d key %q", i, entry.Offset, entry.Key)
+		}
 	}
 }

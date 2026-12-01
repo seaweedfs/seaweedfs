@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -115,6 +116,13 @@ func compactTopicPartitionDir(filerClient filer_pb.FilerClient, topicName, parti
 
 	// divide log files into groups of 128MB
 	logFileGroups := groupFilesBySize(logFiles, 128*1024*1024)
+
+	// readers place each row by its offset, so every file keeps the column
+	if !slices.ContainsFunc(recordType.Fields, func(field *schema_pb.Field) bool { return field.Name == SW_COLUMN_NAME_OFFSET }) {
+		recordType = schema.NewRecordTypeBuilder(proto.Clone(recordType).(*schema_pb.RecordType)).
+			WithField(SW_COLUMN_NAME_OFFSET, schema.TypeInt64).
+			RecordTypeEnd()
+	}
 
 	// write to parquet file
 	parquetLevels, err := schema.ToParquetLevels(recordType)
@@ -265,6 +273,7 @@ func writeLogFilesToParquet(filerClient filer_pb.FilerClient, partitionDir strin
 	rowBuilder := parquet.NewRowBuilder(parquetSchema)
 
 	var startTsNs, stopTsNs int64
+	minOffset, maxOffset, hasOffsets := sourcesOffsetRange(logFileGroups)
 	isSchemaless := isSchemalessRecordType(recordType)
 
 	for _, logFile := range logFileGroups {
@@ -305,9 +314,10 @@ func writeLogFilesToParquet(filerClient filer_pb.FilerClient, partitionDir strin
 				if record.Fields == nil {
 					record.Fields = make(map[string]*schema_pb.Value)
 				}
+			}
 
-				// Add offset field to parquet records for native offset support
-				// ASSUMPTION: LogEntry.Offset field is populated by broker during message publishing
+			// an entry's offset is only real when its file records a range; otherwise the column stays null
+			if hasOffsets {
 				record.Fields[SW_COLUMN_NAME_OFFSET] = &schema_pb.Value{
 					Kind: &schema_pb.Value_Int64Value{
 						Int64Value: entry.Offset,
@@ -385,7 +395,6 @@ func writeLogFilesToParquet(filerClient filer_pb.FilerClient, partitionDir strin
 		}
 	}
 
-	minOffset, maxOffset, hasOffsets := sourcesOffsetRange(logFileGroups)
 	if err := saveParquetFileToPartitionDir(filerClient, tempFile, partitionDir, parquetFileName, preference, startTsNs, stopTsNs, sourceLogFiles, earliestBufferStart, minOffset, maxOffset, hasOffsets); err != nil {
 		return fmt.Errorf("save parquet file %s: %v", parquetFileName, err)
 	}
