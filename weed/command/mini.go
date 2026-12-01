@@ -1037,18 +1037,21 @@ func ensureAllPortsAvailableOnIP(bindIp string, listenOnLocalhost bool) error {
 
 	// First, reserve all gRPC ports that will be calculated to prevent HTTP port allocation from using them
 	// This prevents collisions like: HTTP port moves to X, then gRPC port is calculated as Y where Y == X
-	reservedPorts := make(map[int]bool)
-	for _, config := range portConfigs {
-		if config.grpcPtr != nil && *config.grpcPtr == 0 {
-			// This gRPC port will be calculated as httpPort + GrpcPortOffset
-			calculatedGrpcPort := *config.port + GrpcPortOffset
-			reservedPorts[calculatedGrpcPort] = true
-		} else if config.grpcPtr != nil {
-			// A gRPC port given outright is reserved too, or a port without a
-			// gRPC companion (the broker's) could take it first.
-			reservedPorts[*config.grpcPtr] = true
+	reserveGrpcPorts := func() map[int]bool {
+		reserved := make(map[int]bool)
+		for _, config := range portConfigs {
+			if config.grpcPtr != nil && *config.grpcPtr == 0 {
+				// This gRPC port will be calculated as httpPort + GrpcPortOffset
+				reserved[*config.port+GrpcPortOffset] = true
+			} else if config.grpcPtr != nil {
+				// A gRPC port given outright is reserved too, or a port without a
+				// gRPC companion (the broker's) could take it first.
+				reserved[*config.grpcPtr] = true
+			}
 		}
+		return reserved
 	}
+	reservedPorts := reserveGrpcPorts()
 
 	chosenPorts := make(map[int]string)
 	for _, config := range portConfigs {
@@ -1089,10 +1092,10 @@ func ensureAllPortsAvailableOnIP(bindIp string, listenOnLocalhost bool) error {
 		if *config.port > 0 {
 			chosenPorts[*config.port] = config.flagName
 		}
-		// If port was changed, update the reserved gRPC ports mapping
+		// If port was changed, rebuild the reserved gRPC ports: the old derived
+		// port may also be another service's explicit gRPC port.
 		if *config.port != original && config.grpcPtr != nil && *config.grpcPtr == 0 {
-			delete(reservedPorts, original+GrpcPortOffset)
-			reservedPorts[*config.port+GrpcPortOffset] = true
+			reservedPorts = reserveGrpcPorts()
 		}
 	}
 

@@ -1,6 +1,7 @@
 package command
 
 import (
+	"net"
 	"strconv"
 	"strings"
 	"testing"
@@ -90,6 +91,51 @@ func TestMiniExplicitS3GrpcPortIsReservedFromBroker(t *testing.T) {
 	err := ensureAllPortsAvailableOnIP("127.0.0.1", false)
 	if err == nil || !strings.Contains(err.Error(), "mq.broker.port") {
 		t.Fatalf("explicit broker port on the explicit S3 gRPC port not rejected: %v", err)
+	}
+}
+
+// The filer's HTTP port is taken, so it moves; its old derived gRPC port is
+// also the explicit S3 gRPC port, which must stay reserved from the broker.
+func TestMiniMovedFilerKeepsExplicitS3GrpcPortReserved(t *testing.T) {
+	saved := []*int{miniMasterOptions.port, miniFilerOptions.port, miniFilerOptions.portGrpc, miniOptions.v.port, miniS3Options.port,
+		miniS3Options.portGrpc, miniS3Options.portIceberg, miniS3Options.portLance, miniMqBrokerOptions.port}
+	values := make([]int, len(saved))
+	for i, p := range saved {
+		values[i] = *p
+	}
+	oldS3, oldBroker, oldVector, oldWebDav, oldFlags := *miniEnableS3, *miniEnableMqBroker, *miniVector, *miniEnableWebDAV, explicitFlags
+	defer func() {
+		for i, p := range saved {
+			*p = values[i]
+		}
+		*miniEnableS3, *miniEnableMqBroker, *miniVector, *miniEnableWebDAV, explicitFlags = oldS3, oldBroker, oldVector, oldWebDav, oldFlags
+	}()
+	var held net.Listener
+	filerPort := 0
+	for p := 20000; p < 30000 && held == nil; p += 7 {
+		l, err := net.Listen("tcp", "127.0.0.1:"+strconv.Itoa(p))
+		if err != nil {
+			continue
+		}
+		if probe, err := net.Listen("tcp", "127.0.0.1:"+strconv.Itoa(p+GrpcPortOffset)); err == nil {
+			probe.Close()
+			held, filerPort = l, p
+		} else {
+			l.Close()
+		}
+	}
+	if held == nil {
+		t.Skip("no free port pair")
+	}
+	defer held.Close()
+	*miniEnableS3, *miniEnableMqBroker, *miniVector, *miniEnableWebDAV = true, true, false, false
+	*miniS3Options.portIceberg, *miniS3Options.portLance = 0, 0
+	*miniFilerOptions.port, *miniFilerOptions.portGrpc = filerPort, 0
+	*miniS3Options.portGrpc, *miniMqBrokerOptions.port = filerPort+GrpcPortOffset, filerPort+GrpcPortOffset
+	explicitFlags = map[string]bool{"s3.port.grpc": true, "mq.broker.port": true}
+	err := ensureAllPortsAvailableOnIP("127.0.0.1", false)
+	if err == nil || !strings.Contains(err.Error(), "mq.broker.port") {
+		t.Fatalf("explicit broker port on the explicit S3 gRPC port not rejected after the filer moved: %v", err)
 	}
 }
 
