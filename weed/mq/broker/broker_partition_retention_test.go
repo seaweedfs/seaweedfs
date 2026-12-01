@@ -427,7 +427,7 @@ func TestLoadingAPartitionPurgesItsExpiredFiles(t *testing.T) {
 func TestBalancerLoadsAPartitionPastRetention(t *testing.T) {
 	f, balancer := newFencingFiler(t)
 	electBalancer(t, balancer)
-	leader, leaderAddr := startBroker(t, balancer.currentFiler)
+	leader, leaderAddr := startBroker(t, balancer.currentFiler, nil)
 	f.put("/topics/test", &filer_pb.Entry{Name: "test", IsDirectory: true})
 	f.put(fenceTestTopic.Dir(), &filer_pb.Entry{Name: fenceTestTopic.Name, IsDirectory: true})
 	if err := balancer.fca.SaveTopicConfToFiler(fenceTestTopic, &mq_pb.ConfigureTopicResponse{

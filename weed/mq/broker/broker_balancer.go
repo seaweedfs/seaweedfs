@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 
@@ -13,6 +14,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/mq_pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/schema_pb"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -74,8 +76,9 @@ func cacheExpiry(now time.Time, ttl time.Duration, settleDeadline time.Time) tim
 var assignmentRepairInterval = 15 * time.Second
 
 // loopRepairAssignments repairs every topic's assignments after brokers join the
-// balancer, so a leader-only partition gains a follower. A lookup repairs only the
-// topic it reads, and clients that stay connected do not look up again.
+// balancer, so a leader-only partition gains a follower, and hands each new
+// generation to its leader. A lookup repairs only the topic it reads, and clients
+// that stay connected do not look up again.
 func (b *MessageQueueBroker) loopRepairAssignments() {
 	ticker := time.NewTicker(assignmentRepairInterval)
 	defer ticker.Stop()
@@ -85,17 +88,137 @@ func (b *MessageQueueBroker) loopRepairAssignments() {
 		case <-b.ctx.Done():
 			return
 		case <-ticker.C:
+		case <-b.generationsPending:
 		}
-		joins := b.PubBalancer.Joins()
-		if joins == repaired || !b.isLockOwner() || !b.balancerSettled() {
-			continue
-		}
-		if err := b.repairAssignments(b.ctx); err != nil {
-			glog.Warningf("repair topic assignments: %v", err)
-			continue
-		}
-		repaired = joins
+		repaired = b.repairAssignmentsAfterJoins(b.ctx, repaired)
 	}
+}
+
+// repairAssignmentsAfterJoins sends the pending generations that are due and, once
+// brokers have joined since the repaired count, repairs every topic. It returns the
+// join count fully repaired: a join is done only once every leader took its new generation.
+func (b *MessageQueueBroker) repairAssignmentsAfterJoins(ctx context.Context, repaired int64) int64 {
+	b.deliverPendingGenerations(ctx)
+	joins := b.PubBalancer.Joins()
+	if joins == repaired || !b.isLockOwner() || !b.balancerSettled() {
+		return repaired
+	}
+	if err := b.repairAssignments(ctx); err != nil {
+		glog.Warningf("repair topic assignments: %v", err)
+		return repaired
+	}
+	b.deliverPendingGenerations(ctx)
+	if b.pendingGenerations.count() > 0 {
+		return repaired
+	}
+	return joins
+}
+
+// generationRetryLimit caps the backoff between handing a refused generation to its leader again.
+const generationRetryLimit = 2 * time.Minute
+
+type pendingGenerations struct {
+	sync.Mutex
+	byPartition map[string]*pendingGeneration
+}
+
+type pendingGeneration struct {
+	topic      topic.Topic
+	assignment *mq_pb.BrokerPartitionAssignment
+	attempts   int
+	retryAt    time.Time
+}
+
+func pendingGenerationKey(t topic.Topic, p *schema_pb.Partition) string {
+	return fmt.Sprintf("%s %d-%d", t, p.GetRangeStart(), p.GetRangeStop())
+}
+
+// add records a saved generation, replacing an older one of the same partition.
+func (s *pendingGenerations) add(t topic.Topic, assignment *mq_pb.BrokerPartitionAssignment) {
+	s.Lock()
+	defer s.Unlock()
+	if s.byPartition == nil {
+		s.byPartition = make(map[string]*pendingGeneration)
+	}
+	key := pendingGenerationKey(t, assignment.Partition)
+	if existing, found := s.byPartition[key]; found && existing.assignment.Epoch >= assignment.Epoch {
+		return
+	}
+	s.byPartition[key] = &pendingGeneration{topic: t, assignment: assignment}
+}
+
+func (s *pendingGenerations) due(now time.Time) (due []*pendingGeneration) {
+	s.Lock()
+	defer s.Unlock()
+	for _, g := range s.byPartition {
+		if !now.Before(g.retryAt) {
+			due = append(due, g)
+		}
+	}
+	return due
+}
+
+// sent drops g once delivered or superseded, and otherwise backs off before the next try.
+func (s *pendingGenerations) sent(g *pendingGeneration, done bool) {
+	s.Lock()
+	defer s.Unlock()
+	key := pendingGenerationKey(g.topic, g.assignment.Partition)
+	if s.byPartition[key] != g {
+		return
+	}
+	if done {
+		delete(s.byPartition, key)
+		return
+	}
+	g.attempts++
+	g.retryAt = time.Now().Add(min(assignmentRepairInterval<<min(g.attempts, 10), generationRetryLimit))
+}
+
+func (s *pendingGenerations) count() int {
+	s.Lock()
+	defer s.Unlock()
+	return len(s.byPartition)
+}
+
+// deliverPendingGenerations hands each due generation to its leader, until the leader
+// takes it or topic.conf has moved past it.
+func (b *MessageQueueBroker) deliverPendingGenerations(ctx context.Context) {
+	for _, g := range b.pendingGenerations.due(time.Now()) {
+		err := b.deliverGeneration(ctx, g.topic, g.assignment)
+		if err != nil {
+			glog.Warningf("hand topic %s partition %v epoch %d to %s: %v", g.topic, g.assignment.Partition, g.assignment.Epoch, g.assignment.LeaderBroker, err)
+		}
+		b.pendingGenerations.sent(g, err == nil || errors.Is(err, errGenerationSuperseded))
+	}
+}
+
+var errGenerationSuperseded = errors.New("generation superseded")
+
+func (b *MessageQueueBroker) deliverGeneration(ctx context.Context, t topic.Topic, assignment *mq_pb.BrokerPartitionAssignment) error {
+	// another balancer, or a reported broken pair, may have saved a newer generation meanwhile
+	conf, err := b.fca.ReadTopicConfFromFiler(t)
+	if errors.Is(err, filer_pb.ErrNotFound) {
+		return errGenerationSuperseded
+	}
+	if err != nil {
+		return err
+	}
+	current := slices.IndexFunc(conf.BrokerPartitionAssignments, func(a *mq_pb.BrokerPartitionAssignment) bool {
+		return b.partitionsMatch(a.Partition, assignment.Partition)
+	})
+	if current < 0 || conf.BrokerPartitionAssignments[current].Epoch != assignment.Epoch {
+		return errGenerationSuperseded
+	}
+	ctx, cancel := context.WithTimeout(ctx, generationReportTimeout)
+	defer cancel()
+	return b.withBrokerClient(false, pb.ServerAddress(assignment.LeaderBroker), func(client mq_pb.SeaweedMessagingClient) error {
+		_, err := client.AssignTopicPartitions(ctx, &mq_pb.AssignTopicPartitionsRequest{
+			Topic:                      t.ToPbTopic(),
+			BrokerPartitionAssignments: []*mq_pb.BrokerPartitionAssignment{assignment},
+			IsLeader:                   true,
+		})
+		return err
+	})
 }
 
 func (b *MessageQueueBroker) repairAssignments(ctx context.Context) error {

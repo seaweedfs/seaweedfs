@@ -251,21 +251,16 @@ func assignmentEpochs(conf *mq_pb.ConfigureTopicResponse) []int64 {
 // epochs to the leader, so a loaded copy retires and reloads with the new follower
 // instead of serving the old generation until the leader's cached topic.conf expires.
 func (b *MessageQueueBroker) assignNewGenerations(t topic.Topic, conf *mq_pb.ConfigureTopicResponse, epochs []int64) {
-	var moved []*mq_pb.BrokerPartitionAssignment
 	for i, assignment := range conf.BrokerPartitionAssignments {
 		if i < len(epochs) && assignment.Epoch != epochs[i] && assignment.LeaderBroker != "" {
-			moved = append(moved, proto.Clone(assignment).(*mq_pb.BrokerPartitionAssignment))
+			b.pendingGenerations.add(t, proto.Clone(assignment).(*mq_pb.BrokerPartitionAssignment))
 		}
 	}
-	if len(moved) == 0 {
-		return
+	// the repair loop sends them, as the leader may wait out its old copy's last flush
+	select {
+	case b.generationsPending <- struct{}{}:
+	default:
 	}
-	// the leader may wait out its old copy's last flush, so the caller's topicConfLock is not held for it
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), generationReportTimeout)
-		defer cancel()
-		b.assignTopicPartitionsToBrokers(ctx, t.ToPbTopic(), moved, true)
-	}()
 }
 
 // initializePartitionOffsetFromExistingData continues the partition's offsets above

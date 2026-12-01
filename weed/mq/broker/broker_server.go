@@ -64,6 +64,11 @@ type MessageQueueBroker struct {
 	lockAsBalancer atomic.Pointer[cluster.LiveLock]
 	balancerSettle balancerSettle
 	balancerRing   lockRing
+
+	// new generations saved to topic.conf that their leaders have not taken yet
+	pendingGenerations pendingGenerations
+	generationsPending chan struct{}
+
 	// TODO: Add native offset management to broker
 	// ASSUMPTION: BrokerOffsetManager handles all partition offset assignment
 	offsetManager  *BrokerOffsetManager
@@ -139,6 +144,7 @@ func NewMessageBroker(option *MessageQueueBrokerOption, grpcDialOption grpc.Dial
 		mqBroker.balancerRing.reset()
 	})
 	pubBalancer.OnPartitionChange = mqBroker.SubCoordinator.OnPartitionChange
+	mqBroker.generationsPending = make(chan struct{}, 1)
 
 	go mqBroker.MasterClient.KeepConnectedToMaster(ctx)
 

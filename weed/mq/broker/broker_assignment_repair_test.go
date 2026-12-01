@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -16,7 +17,9 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/mq_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -55,8 +58,9 @@ func electBalancer(t *testing.T, b *MessageQueueBroker) {
 	}
 }
 
-// startBroker serves a broker on its own port, storing through filer.
-func startBroker(t *testing.T, filer pb.ServerAddress) (*MessageQueueBroker, string) {
+// startBroker serves a broker on its own port, storing through filer, behind serve
+// when it is set.
+func startBroker(t *testing.T, filer pb.ServerAddress, serve func(*MessageQueueBroker) mq_pb.SeaweedMessagingServer) (*MessageQueueBroker, string) {
 	t.Helper()
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -77,8 +81,12 @@ func startBroker(t *testing.T, filer pb.ServerAddress) (*MessageQueueBroker, str
 		GetGrpcDialOption: b.GetGrpcDialOption,
 		GetFilers:         func() []pb.ServerAddress { return []pb.ServerAddress{b.GetFiler()} },
 	}
+	var srv mq_pb.SeaweedMessagingServer = b
+	if serve != nil {
+		srv = serve(b)
+	}
 	server := grpc.NewServer()
-	mq_pb.RegisterSeaweedMessagingServer(server, b)
+	mq_pb.RegisterSeaweedMessagingServer(server, srv)
 	go server.Serve(listener)
 	t.Cleanup(server.Stop)
 	t.Cleanup(cancel)
@@ -108,7 +116,7 @@ func waitForGeneration(t *testing.T, b *MessageQueueBroker, epoch int64, followe
 func TestRepairedAssignmentReachesTheLeader(t *testing.T) {
 	f, balancer := newFencingFiler(t)
 	electBalancer(t, balancer)
-	leader, leaderAddr := startBroker(t, balancer.currentFiler)
+	leader, leaderAddr := startBroker(t, balancer.currentFiler, nil)
 	followerAddr, _ := startFollower(t, &MessageQueueBroker{})
 
 	assignment := &mq_pb.BrokerPartitionAssignment{Partition: fenceTestPartition.ToPbPartition(), LeaderBroker: leaderAddr, Epoch: 1}
@@ -139,6 +147,7 @@ func TestRepairedAssignmentReachesTheLeader(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	balancer.deliverPendingGenerations(context.Background())
 	stored, err := balancer.fca.ReadTopicConfFromFiler(fenceTestTopic)
 	if err != nil {
 		t.Fatal(err)
@@ -169,7 +178,7 @@ func TestRepairedAssignmentReachesTheLeader(t *testing.T) {
 func TestJoiningBrokerBecomesAFollower(t *testing.T) {
 	f, balancer := newFencingFiler(t)
 	electBalancer(t, balancer)
-	leader, leaderAddr := startBroker(t, balancer.currentFiler)
+	leader, leaderAddr := startBroker(t, balancer.currentFiler, nil)
 	followerAddr, _ := startFollower(t, &MessageQueueBroker{})
 	f.put("/topics/test", &filer_pb.Entry{Name: "test", IsDirectory: true})
 	f.put(fenceTestTopic.Dir(), &filer_pb.Entry{Name: fenceTestTopic.Name, IsDirectory: true})
@@ -234,5 +243,108 @@ func TestJoiningBrokerBecomesAFollower(t *testing.T) {
 	}
 	if current := leader.localTopicManager.GetLocalPartition(fenceTestTopic, fenceTestPartition); current != p {
 		t.Fatal("a reconnect reloaded the partition")
+	}
+}
+
+// refusingLeader refuses its first assignments, as a leader that is briefly unreachable does.
+type refusingLeader struct {
+	*MessageQueueBroker
+	refusals atomic.Int32
+}
+
+func (r *refusingLeader) AssignTopicPartitions(ctx context.Context, req *mq_pb.AssignTopicPartitionsRequest) (*mq_pb.AssignTopicPartitionsResponse, error) {
+	if r.refusals.Add(-1) >= 0 {
+		return nil, status.Error(codes.Unavailable, "refused")
+	}
+	return r.MessageQueueBroker.AssignTopicPartitions(ctx, req)
+}
+
+// A saved generation its leader refuses is handed to it again until it takes it,
+// and the join that caused it is not done until then, while the leader keeps
+// serving the old generation without a follower.
+func TestRefusedGenerationIsResent(t *testing.T) {
+	f, balancer := newFencingFiler(t)
+	electBalancer(t, balancer)
+	refusing := &refusingLeader{}
+	refusing.refusals.Store(3)
+	leader, leaderAddr := startBroker(t, balancer.currentFiler, func(b *MessageQueueBroker) mq_pb.SeaweedMessagingServer {
+		refusing.MessageQueueBroker = b
+		return refusing
+	})
+	followerAddr, _ := startFollower(t, &MessageQueueBroker{})
+	f.put("/topics/test", &filer_pb.Entry{Name: "test", IsDirectory: true})
+	f.put(fenceTestTopic.Dir(), &filer_pb.Entry{Name: fenceTestTopic.Name, IsDirectory: true})
+	assignment := &mq_pb.BrokerPartitionAssignment{Partition: fenceTestPartition.ToPbPartition(), LeaderBroker: leaderAddr, Epoch: 1}
+	if err := balancer.fca.SaveTopicConfToFiler(fenceTestTopic, &mq_pb.ConfigureTopicResponse{BrokerPartitionAssignments: []*mq_pb.BrokerPartitionAssignment{assignment}}); err != nil {
+		t.Fatal(err)
+	}
+	// loaded for a publisher whose stream keeps it
+	if _, err := leader.AssignTopicPartitions(context.Background(), &mq_pb.AssignTopicPartitionsRequest{
+		Topic:                      fenceTestTopic.ToPbTopic(),
+		BrokerPartitionAssignments: []*mq_pb.BrokerPartitionAssignment{assignment},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	old := leader.localTopicManager.GetLocalPartition(fenceTestTopic, fenceTestPartition)
+	for range 2 {
+		if _, err := old.PublishWithOffset(&mq_pb.DataMessage{Key: []byte("k"), Value: []byte("v"), TsNs: time.Now().UnixNano()}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	defer func(interval time.Duration) { assignmentRepairInterval = interval }(assignmentRepairInterval)
+	assignmentRepairInterval = 10 * time.Millisecond
+	balancer.PubBalancer.AddBroker(leaderAddr)
+	balancer.PubBalancer.AddBroker(followerAddr)
+	joins := balancer.PubBalancer.Joins()
+	ctx := context.Background()
+	repaired := balancer.repairAssignmentsAfterJoins(ctx, 0)
+	if repaired == joins {
+		t.Fatal("the join was done while its leader refused the new generation")
+	}
+	for deadline := time.Now().Add(10 * time.Second); repaired != joins; time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("the new generation was never handed over; %d refusals left", refusing.refusals.Load())
+		}
+		repaired = balancer.repairAssignmentsAfterJoins(ctx, repaired)
+	}
+	if left := refusing.refusals.Load(); left >= 0 {
+		t.Fatalf("done with %d refusals left", left)
+	}
+
+	current := waitForGeneration(t, leader, 2, followerAddr)
+	if ranges := storedRanges(f, topic.PartitionDir(fenceTestTopic, fenceTestPartition)); fmt.Sprint(ranges) != "[0-1]" {
+		t.Fatalf("stored ranges %v before the reload, want the old copy's 0-1", ranges)
+	}
+	offset, err := current.PublishWithOffset(&mq_pb.DataMessage{Key: []byte("k"), Value: []byte("v"), TsNs: time.Now().UnixNano()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := current.Replica.WaitAcked(offset); err != nil {
+		t.Fatal(err)
+	}
+	if n := balancer.pendingGenerations.count(); n != 0 {
+		t.Fatalf("%d generations still pending", n)
+	}
+}
+
+// A pending generation that topic.conf has moved past is dropped, not handed over.
+func TestSupersededGenerationIsDropped(t *testing.T) {
+	_, balancer := newFencingFiler(t)
+	electBalancer(t, balancer)
+	leader, leaderAddr := startBroker(t, balancer.currentFiler, nil)
+	if err := balancer.fca.SaveTopicConfToFiler(fenceTestTopic, &mq_pb.ConfigureTopicResponse{BrokerPartitionAssignments: []*mq_pb.BrokerPartitionAssignment{
+		{Partition: fenceTestPartition.ToPbPartition(), LeaderBroker: leaderAddr, Epoch: 3},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	balancer.pendingGenerations.add(fenceTestTopic, &mq_pb.BrokerPartitionAssignment{Partition: fenceTestPartition.ToPbPartition(), LeaderBroker: leaderAddr, Epoch: 2})
+
+	balancer.deliverPendingGenerations(context.Background())
+	if n := balancer.pendingGenerations.count(); n != 0 {
+		t.Fatalf("%d generations still pending", n)
+	}
+	if p := leader.localTopicManager.GetLocalPartition(fenceTestTopic, fenceTestPartition); p != nil {
+		t.Fatalf("leader loaded a superseded generation at epoch %d", p.Fence.Epoch)
 	}
 }
