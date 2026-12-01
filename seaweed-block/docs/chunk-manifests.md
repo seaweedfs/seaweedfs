@@ -45,3 +45,25 @@ counters after joining workers. The worker queue mutex guards admission and
 first error only, with no I/O under it. Failure cancels new admission and joins
 all owned calls before clean-abort intent cleanup. A remote ignoring
 cancellation can delay that join; it is never reported settled early.
+
+## HEAD record version and ext
+
+The HEAD record's own `version` field is separate from the manifest format
+above. Absent (version 0) is the v1.0 record, decoded strictly as before.
+Version 1 (v1.1) adds `current_bytes` (the size of the current manifest: its
+root and every segment it names) and `manifest_bytes` per snapshot (written
+once, by the commit that names it). An absent size is unknown, never 0. A
+commit by change keeps `current_bytes` without lookups: it subtracts the base
+root and the segments it replaces and adds the new ones; an unknown size stays
+unknown. Snapshot listings report `manifestBytes`, null when unknown.
+
+A binary refuses a HEAD with a version newer than it reads as a newer version,
+not as damage. Known top-level fields stay strict; a v1.0 record carrying a
+v1.1 field is malformed.
+
+The ext contract: a v1.1 HEAD may carry one `ext` object, which every writer
+keeps and re-emits byte for byte while it changes the known fields. Ext holds
+only additive facts that such a writer cannot make wrong. A fact an older
+writer could invalidate by changing a known field without updating it bumps
+the version instead. Ext counts toward the 64 KiB inline limit; the fullest
+v1.1 HEAD the bounds allow is about 28 KiB, leaving at least 16 KiB for ext.

@@ -545,8 +545,19 @@ func (l *LayoutRemote) prepareCommitLocked(ctx context.Context, expected storage
 			return layout.Head{}, layout.CommitRequest{}, false, err
 		}
 		req.Delta, req.Plan = &d, &plan
-	} else if err := l.writeRootLocked(ctx, nextM); err != nil {
-		return layout.Head{}, layout.CommitRequest{}, false, err
+		if manifestSizesV11() {
+			if req.ManifestBytes, err = deltaManifestSize(h.CurrentBytes, d, plan); err != nil {
+				return layout.Head{}, layout.CommitRequest{}, false, err
+			}
+		}
+	} else {
+		size, err := l.writeRootLocked(ctx, nextM)
+		if err != nil {
+			return layout.Head{}, layout.CommitRequest{}, false, err
+		}
+		if manifestSizesV11() {
+			req.ManifestBytes = &size
+		}
 	}
 	if next.State == "detached" {
 		req.State = layout.StateDetached
@@ -889,15 +900,71 @@ func (l *LayoutRemote) writeDeltaRootLocked(ctx context.Context, plan layout.Com
 }
 
 // writeRootLocked writes next's segments and root in this session, so the
-// commit finds them prepared.
-func (l *LayoutRemote) writeRootLocked(ctx context.Context, next map[uint64]layout.Ref) error {
+// commit finds them prepared, and returns the manifest's size (the root and
+// every segment it names).
+func (l *LayoutRemote) writeRootLocked(ctx context.Context, next map[uint64]layout.Ref) (uint64, error) {
 	defer storage.MeasureCutWork(ctx, storage.CutSegmentWrites)()
 	root, segs, err := layout.Build(next)
 	if err != nil {
-		return err
+		return 0, err
+	}
+	size, err := manifestSize(root, segs)
+	if err != nil {
+		return 0, err
 	}
 	_, err = layout.PrepareRoot(ctx, manifestSends{l.st}, root, segs, l.session)
-	return layoutRemoteErr(err)
+	return size, layoutRemoteErr(err)
+}
+
+// manifestSizesV11 says whether commits write the manifest sizes (v1.1 HEAD
+// fields): the build's draft v1.1 format. Tests of this package set it.
+var manifestSizesV11 = storage.ChunkV11Format
+
+// manifestSize is the size of a root and the segments given.
+func manifestSize(root layout.Root, segs map[layout.SegName][]byte) (uint64, error) {
+	rb, err := root.Encode()
+	if err != nil {
+		return 0, err
+	}
+	n := uint64(len(rb))
+	for _, b := range segs {
+		n += uint64(len(b))
+	}
+	return n, nil
+}
+
+// deltaManifestSize is a commit by change's manifest size, from the size
+// HEAD names for its base (prev) with no lookups: the base root and the
+// replaced segments it already read come out, the new root and the new
+// segments go in. With no base every object is new; with an unknown prev
+// the size stays unknown (nil) until a full commit.
+func deltaManifestSize(prev *uint64, d layout.CommitDelta, plan layout.CommitPlan) (*uint64, error) {
+	added, err := manifestSize(plan.RootObject(), plan.Segments())
+	if err != nil {
+		return nil, err
+	}
+	if d.Base == nil {
+		return &added, nil
+	}
+	if prev == nil {
+		return nil, nil
+	}
+	removed, err := manifestSize(d.BaseRoot, nil)
+	if err != nil {
+		return nil, err
+	}
+	for _, seg := range d.Prev {
+		b, err := seg.Encode()
+		if err != nil {
+			return nil, err
+		}
+		removed += uint64(len(b))
+	}
+	if removed > *prev {
+		return nil, nil // HEAD's size cannot have held these objects: unknown
+	}
+	size := *prev - removed + added
+	return &size, nil
 }
 
 // manifestSends counts each root and segment object a commit actually sends
@@ -1008,10 +1075,15 @@ func (l *LayoutRemote) CommitPendingSnapshot(ctx context.Context) error {
 			return err
 		}
 	}
-	if err := l.writeRootLocked(ctx, m); err != nil {
+	size, err := l.writeRootLocked(ctx, m)
+	if err != nil {
 		return err
 	}
-	got, err := layout.RunCommit(ctx, l.st, l.st, l.vol.Name, l.me, layout.CommitRequest{Session: l.session, Prev: m, Next: m, Position: h.Position, State: layout.StateLive, Snapshot: p.name, Meta: p.meta}, layout.CauseSnapshotUnchanged)
+	req := layout.CommitRequest{Session: l.session, Prev: m, Next: m, Position: h.Position, State: layout.StateLive, Snapshot: p.name, Meta: p.meta}
+	if manifestSizesV11() {
+		req.ManifestBytes = &size
+	}
+	got, err := layout.RunCommit(ctx, l.st, l.st, l.vol.Name, l.me, req, layout.CauseSnapshotUnchanged)
 	if err != nil {
 		if snapshotRefusal(err) {
 			l.pending = nil

@@ -184,14 +184,14 @@ const (
 var ErrHeadNewerVersion = errors.New("layout: HEAD written by a newer version")
 
 type headDoc struct {
-	Version   int                `json:"version,omitempty"`
-	VolumeID  string             `json:"volume_id"`
-	Epoch     uint64             `json:"epoch"`
-	Holder    string             `json:"holder"`
-	ClaimID   string             `json:"claim_id,omitempty"`
-	Activity  Activity           `json:"activity"`
-	Current   string             `json:"current,omitempty"`
-	Position  uint64             `json:"position"`
+	Version      int                `json:"version,omitempty"`
+	VolumeID     string             `json:"volume_id"`
+	Epoch        uint64             `json:"epoch"`
+	Holder       string             `json:"holder"`
+	ClaimID      string             `json:"claim_id,omitempty"`
+	Activity     Activity           `json:"activity"`
+	Current      string             `json:"current,omitempty"`
+	Position     uint64             `json:"position"`
 	Snapshots    map[string]snapDoc `json:"snapshots,omitempty"`
 	State        string             `json:"state,omitempty"`
 	CurrentBytes *uint64            `json:"current_bytes,omitempty"`
@@ -199,12 +199,12 @@ type headDoc struct {
 }
 
 type snapDoc struct {
-	Root       string            `json:"root"`
-	Position   uint64            `json:"position,omitempty"`
-	CreatedNs  int64             `json:"created_ns,omitempty"`
-	Class      string            `json:"class,omitempty"`
-	ExpiresNs  int64             `json:"expires_ns,omitempty"`
-	Labels     map[string]string `json:"labels,omitempty"`
+	Root          string            `json:"root"`
+	Position      uint64            `json:"position,omitempty"`
+	CreatedNs     int64             `json:"created_ns,omitempty"`
+	Class         string            `json:"class,omitempty"`
+	ExpiresNs     int64             `json:"expires_ns,omitempty"`
+	Labels        map[string]string `json:"labels,omitempty"`
 	Dependents    []depDoc          `json:"dependents,omitempty"`
 	ManifestBytes *uint64           `json:"manifest_bytes,omitempty"`
 }
