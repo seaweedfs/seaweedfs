@@ -82,8 +82,9 @@ func TestSnapshotOperationStallReadmissionFencesOldOwner(t *testing.T) {
 }
 
 // This deterministic seam witness pauses publication after its receipt guard.
-// Advancing the receipt's owner must invalidate that already-checked HEAD CAS.
-func TestSnapshotOperationReadmissionInvalidatesCheckedPublication(t *testing.T) {
+// A nonterminal owner change need not invalidate the CAS: the successor must
+// settle that one binding, never publish a second binding for the instance.
+func TestSnapshotOperationSplitPublishReadmissionSettlesOneBinding(t *testing.T) {
 	for _, readmit := range []bool{false, true} {
 		t.Run(map[bool]string{false: "unchanged-owner-control", true: "readmitted-owner"}[readmit], func(t *testing.T) {
 			ctx := context.Background()
@@ -115,6 +116,7 @@ func TestSnapshotOperationReadmissionInvalidatesCheckedPublication(t *testing.T)
 			if err := st.GuardSnapshotOperations(ctx, h, next); err != nil {
 				t.Fatal(err)
 			}
+			current := op
 			if readmit {
 				stalled, err := st.AdvanceSnapshotOperation(ctx, op, "stalled", nil, "")
 				if err != nil {
@@ -127,13 +129,46 @@ func TestSnapshotOperationReadmissionInvalidatesCheckedPublication(t *testing.T)
 				if fresh.Owner == op.Owner {
 					t.Fatal("fixture failed to change owner")
 				}
+				current = fresh
 			}
 			err = st.UpdateHead(ctx, h.Gen, next, layout.CauseCommit)
-			if !readmit && err != nil {
-				t.Fatalf("unchanged owner failed publication: %v", err)
+			if err != nil {
+				t.Fatalf("checked publication failed: %v", err)
 			}
-			if readmit && err == nil {
-				t.Fatal("revoked owner published after readmission acknowledged a new owner")
+			published, found, err := st.ReadHead(ctx)
+			if err != nil || !found || published.Gen != h.Gen+1 {
+				t.Fatalf("publication missing: %+v %v", published, err)
+			}
+			if readmit {
+				if _, err := st.SettleSnapshotOperationFromHead(ctx, published, "s", op.Owner); !errors.Is(err, ErrSnapshotOperationOwner) {
+					t.Fatalf("stale worker settled successor receipt: %v", err)
+				}
+			}
+			done, err := st.SettleSnapshotOperationFromHead(ctx, published, "s", current.Owner)
+			if err != nil || done.State != "succeeded" || done.Instance != op.Instance {
+				t.Fatalf("successor did not settle original instance: %+v %v", done, err)
+			}
+			var outcome SnapshotInfo
+			if err := json.Unmarshal(done.Result, &outcome); err != nil || outcome.HeadGen != h.Gen+1 {
+				t.Fatalf("original outcome changed: %+v %v", outcome, err)
+			}
+			proposed := next
+			proposed.Snapshots = map[string]layout.Snapshot{}
+			for name, sn := range published.Snapshots {
+				proposed.Snapshots[name] = sn
+			}
+			sn = proposed.Snapshots["s"]
+			b := *sn.Meta.Operation
+			b.Owner = current.Owner
+			b.Generation = published.Gen + 1
+			sn.Meta.Operation = &b
+			proposed.Snapshots["s"] = sn
+			if err := st.GuardSnapshotOperations(ctx, published, proposed); !errors.Is(err, ErrSnapshotOperationTerminal) {
+				t.Fatalf("second binding permitted: %v", err)
+			}
+			after, _, err := st.ReadHead(ctx)
+			if err != nil || !reflect.DeepEqual(published, after) {
+				t.Fatalf("second publication changed HEAD: %v", err)
 			}
 		})
 	}

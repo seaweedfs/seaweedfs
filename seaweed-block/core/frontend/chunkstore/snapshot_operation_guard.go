@@ -51,6 +51,9 @@ func (s *LayoutStore) SettleSnapshotOperationFromHead(ctx context.Context, h lay
 // GuardSnapshotOperations is shared by every kernel transition, including
 // direct catalog delete and retention. The HEAD read precedes the receipt
 // read and the subsequent HEAD CAS uses that observed generation.
+// A nonterminal receipt owner change need not revoke an already-checked CAS:
+// its single binding is settled by the successor before any second publish.
+// Terminal refusals must remain HEAD facts that also exclude that publication.
 func (s *LayoutStore) GuardSnapshotOperations(ctx context.Context, old, next layout.Head) error {
 	for name, sn := range old.Snapshots {
 		if sn.Meta.Operation == nil {
