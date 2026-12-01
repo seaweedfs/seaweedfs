@@ -55,8 +55,8 @@ func isControlEntry(logEntry *filer_pb.LogEntry) bool {
 	return false
 }
 
-// parquetReadFunc reads a partition's parquet files; an offset read takes the offsets
-// from startPosition up to, not including, endOffset.
+// parquetReadFunc reads a partition's parquet files, leaving out rows at or past
+// endOffset; an offset read also leaves out those below startPosition's offset.
 type parquetReadFunc func(startPosition log_buffer.MessagePosition, endOffset, stopTsNs int64, eachLogEntryFn log_buffer.EachLogEntryFuncType) (log_buffer.MessagePosition, bool, error)
 
 func GenParquetReadFunc(filerClient filer_pb.FilerClient, t topic.Topic, p topic.Partition) log_buffer.LogReadFromDiskFuncType {
@@ -164,7 +164,7 @@ func newParquetReader(filerClient filer_pb.FilerClient, t topic.Topic, p topic.P
 					offset = offsetValue.GetInt64Value()
 				}
 				// rows below the offset must not reach a callback that stops after so many it cannot use
-				if isOffsetBased && (offset < startOffset || offset >= endOffset) {
+				if (isOffsetBased && offset < startOffset) || offset >= endOffset {
 					continue
 				}
 
@@ -250,7 +250,11 @@ func newParquetReader(filerClient filer_pb.FilerClient, t topic.Topic, p topic.P
 				if maxTsNs < startTsNs {
 					return nil
 				}
-				if minOffset, maxOffset, ok := logFileOffsets(entry); isOffsetBased && (!ok || maxOffset < startOffset || minOffset >= endOffset) {
+				minOffset, maxOffset, ok := logFileOffsets(entry)
+				if isOffsetBased && (!ok || maxOffset < startOffset) {
+					return nil
+				}
+				if ok && minOffset >= endOffset {
 					return nil
 				}
 

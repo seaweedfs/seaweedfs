@@ -23,11 +23,12 @@ func mergeReadFuncs(logs logReader, readParquet parquetReadFunc) log_buffer.LogR
 			return startPosition, false, err
 		}
 
+		// compaction keeps the source logs until retention removes them, and drops some
+		// messages, so parquet serves only the offsets below every log file
+		end := earliestLogOffset(logFiles)
 		if startPosition.IsOffsetBased {
-			// compaction keeps the source logs until retention removes them, and drops some
-			// messages, so parquet serves only the offsets below every log file
 			var parquetPosition log_buffer.MessagePosition
-			if end := earliestLogOffset(logFiles); startPosition.Offset < end {
+			if startPosition.Offset < end {
 				parquetPosition, isDone, err = readParquet(startPosition, end, stopTsNs, eachLogEntryFn)
 				if err != nil || isDone {
 					return parquetPosition, isDone, err
@@ -40,19 +41,18 @@ func mergeReadFuncs(logs logReader, readParquet parquetReadFunc) log_buffer.LogR
 			return lastReadPosition, isDone, err
 		}
 
-		// Always try reading from live logs first (recent data)
-		lastReadPosition, isDone, err = logs.read(logFiles, startPosition, stopTsNs, eachLogEntryFn)
+		// both sources read from the start, so neither skips what the other holds earlier
+		parquetPosition, isDone, err := readParquet(startPosition, end, stopTsNs, eachLogEntryFn)
 		if err != nil || isDone {
-			return
+			// the log files are unread, and may hold messages before where parquet stopped
+			resumeTsNs := stoppedReadTsNs(startPosition.Time.UnixNano(), parquetPosition.Time.UnixNano(), logFiles)
+			return log_buffer.NewMessagePosition(resumeTsNs, -2), isDone, err
 		}
-
-		// If live logs returned data, update startPosition for parquet read
-		if lastReadPosition.Offset > startPosition.Offset || lastReadPosition.Time.After(startPosition.Time) {
-			startPosition = lastReadPosition
+		lastReadPosition, isDone, err = logs.read(logFiles, startPosition, stopTsNs, eachLogEntryFn)
+		if err == nil && !isDone && parquetPosition.Time.After(lastReadPosition.Time) {
+			lastReadPosition = parquetPosition
 		}
-
-		// Then try reading from Parquet files (historical data)
-		return readParquet(startPosition, math.MaxInt64, stopTsNs, eachLogEntryFn)
+		return lastReadPosition, isDone, err
 	}
 }
 

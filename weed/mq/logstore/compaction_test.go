@@ -700,3 +700,50 @@ func TestCompactionWritesRowsInOffsetOrder(t *testing.T) {
 		t.Errorf("rows in offset order %v, want %v", offsets, want)
 	}
 }
+
+// A timestamp read takes the compacted rows below newer log files too, each message
+// once, and a read stopped in either source resumes without skipping any.
+func TestMergedTimestampReadIncludesOlderParquetRows(t *testing.T) {
+	for _, sourcesKept := range []bool{false, true} {
+		f, client := newCompactionFiler(t)
+		f.putTopicConf(t)
+		f.putWindows(t, 0, 10, 5)
+		compactSchemaless(t, client)
+		if !sourcesKept {
+			f.removeLogFiles()
+		}
+		f.putWindows(t, 10, 10, 5)
+		read := GenMergedReadFunc(client, compactionTopic, compactionPartition)
+
+		var got []int64
+		if _, _, err := read(log_buffer.NewMessagePosition(1, -2), 0, func(entry *filer_pb.LogEntry) (bool, error) {
+			got = append(got, entry.Offset)
+			return false, nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if want := offsetsFrom(0, 20); !slices.Equal(got, want) {
+			t.Errorf("sources kept %v: read %v, want %v", sourcesKept, got, want)
+		}
+
+		for _, stopAfter := range []int{3, 13} {
+			delivered := map[int64]bool{}
+			position, isDone, err := read(log_buffer.NewMessagePosition(1, -2), 0, func(entry *filer_pb.LogEntry) (bool, error) {
+				delivered[entry.Offset] = true
+				return len(delivered) == stopAfter, nil
+			})
+			if err != nil || !isDone {
+				t.Fatalf("done %v err %v", isDone, err)
+			}
+			if _, _, err := read(position, 0, func(entry *filer_pb.LogEntry) (bool, error) {
+				delivered[entry.Offset] = true
+				return false, nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if len(delivered) != 20 {
+				t.Errorf("sources kept %v: stopped after %d and resumed, read %d of 20", sourcesKept, stopAfter, len(delivered))
+			}
+		}
+	}
+}
