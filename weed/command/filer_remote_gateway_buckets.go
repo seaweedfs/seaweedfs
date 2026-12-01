@@ -300,6 +300,10 @@ func (option *RemoteGatewayOptions) makeBucketedEventProcessor(filerSource *sour
 				glog.Errorf("skipping %s: %v", remote_storage.FormatLocation(dest), writeErr)
 				return nil
 			}
+			if errors.Is(writeErr, errSourceGone) {
+				// logged and counted by retriedWriteFile; nothing can upload it
+				return nil
+			}
 			if writeErr != nil {
 				return writeErr
 			}
@@ -437,6 +441,10 @@ func (option *RemoteGatewayOptions) makeBucketedEventProcessor(filerSource *sour
 						glog.Errorf("skipping %s: %v", remote_storage.FormatLocation(newDest), writeErr)
 						return nil
 					}
+					if errors.Is(writeErr, errSourceGone) {
+						// logged and counted by retriedWriteFile; nothing can upload it
+						return nil
+					}
 					if writeErr != nil {
 						return writeErr
 					}
@@ -474,6 +482,11 @@ func (option *RemoteGatewayOptions) makeBucketedEventProcessor(filerSource *sour
 					return nil
 				}
 			}
+			// deleteOldFile removes the renamed-from object. When the entry
+			// is written to a new key too, that runs first: the old key can
+			// hold the only remote copy, and a rename whose local data turns
+			// out to be gone (errSourceGone) leaves it where it is.
+			var deleteOldFile func() error
 			if oldOk {
 				client, err := remote_storage.GetRemoteStorage(oldRemoteStorage)
 				if err != nil {
@@ -486,9 +499,15 @@ func (option *RemoteGatewayOptions) makeBucketedEventProcessor(filerSource *sour
 					glog.V(0).Infof("keep %s: the renamed entry's only content", remote_storage.FormatLocation(oldDest))
 					return nil
 				}
-				glog.V(0).Infof("delete %s", remote_storage.FormatLocation(oldDest))
-				if err := deleteRemoteFileIfUnchanged(client, oldDest, message.OldEntry.GetRemoteEntry()); err != nil {
-					return err
+				deleteOldFile = func() error {
+					glog.V(0).Infof("delete %s", remote_storage.FormatLocation(oldDest))
+					return deleteRemoteFileIfUnchanged(client, oldDest, message.OldEntry.GetRemoteEntry())
+				}
+				if !newOk || message.NewEntry.IsDirectory {
+					if err := deleteOldFile(); err != nil {
+						return err
+					}
+					deleteOldFile = nil
 				}
 			}
 			if newOk {
@@ -501,12 +520,30 @@ func (option *RemoteGatewayOptions) makeBucketedEventProcessor(filerSource *sour
 					return client.WriteDirectory(newDest, message.NewEntry)
 				}
 				remoteEntry, writeErr := retriedWriteFile(client, filerSource, message.NewParentPath, message.NewEntry, newDest)
+				if errors.Is(writeErr, errSourceGone) {
+					// logged and counted by retriedWriteFile; nothing can
+					// upload it, and the old object stays
+					if deleteOldFile != nil {
+						glog.Errorf("source data gone: keeping %s (renamed to %s)", remote_storage.FormatLocation(oldDest), remote_storage.FormatLocation(newDest))
+					}
+					return nil
+				}
+				if writeErr != nil && !errors.Is(writeErr, errSuperseded) {
+					return writeErr
+				}
 				if errors.Is(writeErr, errSuperseded) {
 					glog.Errorf("skipping %s: %v", remote_storage.FormatLocation(newDest), writeErr)
+					if deleteOldFile != nil {
+						if err := gatewaySupersededRename(filerSource, option, option, resp, deleteOldFile); err != nil {
+							return err
+						}
+					}
 					return releaseGatewayRenamedSource(filerSource, option, message)
 				}
-				if writeErr != nil {
-					return writeErr
+				if deleteOldFile != nil {
+					if err := deleteOldFile(); err != nil {
+						return err
+					}
 				}
 				if err := updateLocalEntry(option, message.NewParentPath, message.NewEntry, remoteEntry); err != nil {
 					return err
@@ -518,6 +555,31 @@ func (option *RemoteGatewayOptions) makeBucketedEventProcessor(filerSource *sour
 		return nil
 	}
 	return eachEntryFunc, nil
+}
+
+// gatewaySupersededRename settles the renamed-from object of a rename the
+// filer has moved past, as uploadCurrentEntry does for filer.remote.sync: a
+// remote-only entry is copied from it; otherwise it no longer holds the
+// entry's content (the entry is gone, the superseding event writes its new
+// content to the new key, or a later rename's source holds it), so it goes.
+func gatewaySupersededRename(filerSource, filerClient filer_pb.FilerClient, option *RemoteGatewayOptions, resp *filer_pb.SubscribeMetadataResponse, deleteOldFile func() error) error {
+	message := resp.EventNotification
+	current, err := currentEntry(filerSource, message.NewParentPath, message.NewEntry.Name)
+	if err != nil {
+		return err
+	}
+	if isRemoteOnly(current) {
+		if err := gatewayRemoteOnlyRename(filerClient, option, resp, current); err != nil {
+			return err
+		}
+		src := util.FullPath(current.Extended[filer.ExtRemoteRenameSourceKey])
+		if src == "" || src == util.NewFullPath(resp.Directory, message.OldEntry.Name) {
+			return nil
+		}
+		// copied from an earlier rename's source: the entry no longer reads
+		// the old object
+	}
+	return deleteOldFile()
 }
 
 // gatewayRemoteOnlyRename completes a rename whose content exists only as

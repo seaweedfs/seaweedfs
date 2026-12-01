@@ -550,6 +550,39 @@ func entryWith(name string, remote *filer_pb.RemoteEntry, chunks ...*filer_pb.Fi
 	return &filer_pb.Entry{Name: name, Attributes: &filer_pb.FuseAttributes{Mtime: 1786096669}, RemoteEntry: remote, Chunks: chunks}
 }
 
+// changingFilerClient answers its i-th lookup with seq[i], and the last one
+// after that: the filer's entry changing while an event is processed.
+type changingFilerClient struct {
+	stubFilerClient
+	seq []*filer_pb.Entry
+}
+
+func (c *changingFilerClient) LookupDirectoryEntry(_ context.Context, _ *filer_pb.LookupDirectoryEntryRequest, _ ...grpc.CallOption) (*filer_pb.LookupDirectoryEntryResponse, error) {
+	i := min(c.lookups, len(c.seq)-1)
+	c.lookups++
+	return &filer_pb.LookupDirectoryEntryResponse{Entry: c.seq[i]}, nil
+}
+
+func (c *changingFilerClient) WithFilerClient(_ bool, fn func(filer_pb.SeaweedFilerClient) error) error {
+	return fn(c)
+}
+
+// replacingRemote puts another object at path once a write completes: a
+// replacement landing on a key while something else is being copied.
+type replacingRemote struct {
+	*recordingRemote
+	path string
+	with []byte
+}
+
+func (r replacingRemote) WriteFile(loc *remote_pb.RemoteStorageLocation, entry *filer_pb.Entry, reader io.Reader) (*filer_pb.RemoteEntry, error) {
+	e, err := r.recordingRemote.WriteFile(loc, entry, reader)
+	if err == nil {
+		r.objects[r.path] = r.with
+	}
+	return e, err
+}
+
 // blockingFilerClient answers a lookup only when its context ends.
 type blockingFilerClient struct {
 	stubFilerClient
@@ -1183,6 +1216,10 @@ func (r *recordingRemote) ReadFile(loc *remote_pb.RemoteStorageLocation, offset 
 
 func (r *recordingRemote) DeleteFile(loc *remote_pb.RemoteStorageLocation) error {
 	r.deletes = append(r.deletes, loc)
+	if r.deleteErr == nil && r.objects != nil {
+		// the object is gone for a later copy or read, as on a real remote
+		delete(r.objects, loc.Path)
+	}
 	return r.deleteErr
 }
 
@@ -1840,6 +1877,84 @@ func TestSupersededRenameUploadsCurrentEntry(t *testing.T) {
 		}
 	})
 
+	t.Run("uncached between the check and the upload: copied from the old key before it goes", func(t *testing.T) {
+		// remote.uncache drops the written-back entry's chunks after the
+		// remote-only check and before the upload's supersession lookup: the
+		// old key is where the content is copied from, so it must still be
+		// there when uploadCurrentEntry runs.
+		stamp := &filer_pb.RemoteEntry{StorageName: "gcs", RemoteMtime: 1786096669, RemoteSize: 7}
+		synced := &filer_pb.SubscribeMetadataResponse{
+			Directory: "/buckets/b/dir",
+			EventNotification: &filer_pb.EventNotification{
+				OldEntry:      entryWith("a.txt", stamp, chunk("3,01", "e1")),
+				NewParentPath: "/buckets/b/dir",
+				NewEntry:      entryWith("b.txt", stamp, chunk("3,01", "e1")),
+			},
+		}
+		remote := &recordingRemote{objects: map[string][]byte{"/b/dir/a.txt": []byte("payload")}}
+		filerClient := &changingFilerClient{seq: []*filer_pb.Entry{
+			entryWith("b.txt", stamp, chunk("3,01", "e1")), // the remote-only check
+			entryWith("b.txt", stamp),                      // uncached since
+		}}
+		if err := processUpdateEvent(filerClient, filerClient, "", remote, mountedDir, mountLoc, synced); err != nil {
+			t.Fatalf("err = %v, want nil: the content is copied from the old key", err)
+		}
+		if len(remote.writes) != 1 || !proto.Equal(remote.writes[0], wantWrite) || string(remote.written[0]) != "payload" {
+			t.Fatalf("writes = %+v (%q), want the old object's bytes at the new key", remote.writes, remote.written)
+		}
+		if _, ok := remote.objects["/b/dir/a.txt"]; ok {
+			t.Errorf("the old key is still there after the rename completed")
+		}
+	})
+
+	t.Run("uncached, and the old key replaced during the copy: the replacement stays", func(t *testing.T) {
+		// the copy cleans up its source only while it is the object the
+		// stamp describes; nothing after it may delete the old key blindly
+		stamp := &filer_pb.RemoteEntry{StorageName: "gcs", RemoteMtime: 1786096669, RemoteSize: 7}
+		synced := &filer_pb.SubscribeMetadataResponse{
+			Directory: "/buckets/b/dir",
+			EventNotification: &filer_pb.EventNotification{
+				OldEntry:      entryWith("a.txt", stamp, chunk("3,01", "e1")),
+				NewParentPath: "/buckets/b/dir",
+				NewEntry:      entryWith("b.txt", stamp, chunk("3,01", "e1")),
+			},
+		}
+		inner := &recordingRemote{objects: map[string][]byte{"/b/dir/a.txt": []byte("payload")}}
+		remote := replacingRemote{recordingRemote: inner, path: "/b/dir/a.txt", with: []byte("a newer object")}
+		filerClient := &changingFilerClient{seq: []*filer_pb.Entry{
+			entryWith("b.txt", stamp, chunk("3,01", "e1")),
+			entryWith("b.txt", stamp),
+		}}
+		if err := processUpdateEvent(filerClient, filerClient, "", remote, mountedDir, mountLoc, synced); err != nil {
+			t.Fatalf("err = %v", err)
+		}
+		if len(inner.writes) != 1 || string(inner.written[0]) != "payload" {
+			t.Fatalf("writes = %+v (%q), want the old object copied", inner.writes, inner.written)
+		}
+		if got := string(inner.objects["/b/dir/a.txt"]); got != "a newer object" {
+			t.Errorf("old key holds %q, want the replacement kept", got)
+		}
+	})
+
+	t.Run("current entry's chunks gone: the old key stays", func(t *testing.T) {
+		// the old entry carries no stamp (its upload's stamp was refused by
+		// a rename in between), yet the old key holds the only copy
+		withSourceGone(t, 0, 1)
+		current := entryWith("b.txt", &filer_pb.RemoteEntry{StorageName: "gcs", RemoteMtime: 1786096669, RemoteSize: 1024, LastLocalSyncTsNs: 1786096669*1e9 + 1}, chunk("3,02", "e2"))
+		filerClient, done := servingFilerClient(current, map[string][]byte{})
+		defer done()
+		remote := bodyReadingRemote{&recordingRemote{objects: map[string][]byte{"/b/dir/a.txt": []byte("payload")}}}
+		if err := processUpdateEvent(filerClient, filerClient, "", remote, mountedDir, mountLoc, resp); err != nil {
+			t.Fatalf("err = %v, want nil: the gone entry is acknowledged", err)
+		}
+		if len(remote.deletes) != 0 {
+			t.Errorf("deletes = %+v, want none: the old key holds the only copy", remote.deletes)
+		}
+		if got := sourceGoneCount.Load(); got != 1 {
+			t.Errorf("counted %d gone entries, want 1", got)
+		}
+	})
+
 	t.Run("snapshot already remote-only: completed the same way", func(t *testing.T) {
 		remoteOnly := &filer_pb.RemoteEntry{StorageName: "gcs", RemoteMtime: 1786096669, RemoteSize: 7}
 		snapshot := &filer_pb.SubscribeMetadataResponse{
@@ -1867,7 +1982,7 @@ func TestSupersededRenameUploadsCurrentEntry(t *testing.T) {
 		current := entryWith("b.txt", &filer_pb.RemoteEntry{StorageName: "gcs", RemoteMtime: 1786096669, RemoteSize: 1024})
 		remote := &recordingRemote{}
 		filerClient := &stubFilerClient{entry: current}
-		err := uploadCurrentEntry(filerClient, filerClient, remote, "/buckets/b/dir", "b.txt", renameSource{loc: wantDelete}, wantWrite, "", eventSource)
+		_, err := uploadCurrentEntry(filerClient, filerClient, remote, "/buckets/b/dir", "b.txt", renameSource{loc: wantDelete}, wantWrite, "", eventSource)
 		if err == nil || !strings.Contains(err.Error(), "neither") {
 			t.Errorf("err = %v, want the lost-content failure", err)
 		}
@@ -1876,11 +1991,28 @@ func TestSupersededRenameUploadsCurrentEntry(t *testing.T) {
 		}
 	})
 
+	t.Run("uncached with a later rename's source: copied from it, the old key deleted", func(t *testing.T) {
+		current := entryWith("b.txt", &filer_pb.RemoteEntry{StorageName: "gcs", RemoteMtime: 1786096669, RemoteSize: 7})
+		remote := &recordingRemote{objects: map[string][]byte{"/b/dir/c.txt": []byte("payload")}}
+		filerClient := &stubFilerClient{entry: current}
+		laterSource := renameSource{loc: &remote_pb.RemoteStorageLocation{Name: "gcs", Bucket: "bucket", Path: "/b/dir/c.txt"}}
+		old, err := uploadCurrentEntry(filerClient, filerClient, remote, "/buckets/b/dir", "b.txt", renameSource{loc: wantDelete}, wantWrite, "", func(*filer_pb.Entry, renameSource) renameSource { return laterSource })
+		if err != nil {
+			t.Fatalf("err = %v", err)
+		}
+		if len(remote.writes) != 1 || string(remote.written[0]) != "payload" {
+			t.Errorf("writes = %+v (%q), want the later source copied to the destination", remote.writes, remote.written)
+		}
+		if old != oldKeyDelete {
+			t.Errorf("old key = %v, want oldKeyDelete: the entry no longer reads it", old)
+		}
+	})
+
 	t.Run("uncached with the destination already synced: complete without a write", func(t *testing.T) {
 		current := entryWith("b.txt", &filer_pb.RemoteEntry{StorageName: "gcs", RemoteMtime: 1786096669, RemoteSize: 7})
 		remote := &recordingRemote{objects: map[string][]byte{"/b/dir/a.txt": []byte("payload"), "/b/dir/b.txt": []byte("payload")}}
 		filerClient := &stubFilerClient{entry: current}
-		if err := uploadCurrentEntry(filerClient, filerClient, remote, "/buckets/b/dir", "b.txt", renameSource{loc: wantDelete}, wantWrite, "", eventSource); err != nil {
+		if _, err := uploadCurrentEntry(filerClient, filerClient, remote, "/buckets/b/dir", "b.txt", renameSource{loc: wantDelete}, wantWrite, "", eventSource); err != nil {
 			t.Fatalf("err = %v, want nil: the destination object matches the entry's stamp", err)
 		}
 		if len(remote.writes) != 0 {
