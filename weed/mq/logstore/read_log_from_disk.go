@@ -209,7 +209,6 @@ func GenLogOnDiskReadFunc(filerClient filer_pb.FilerClient, t topic.Topic, p top
 					continue
 				}
 				if stopTsNs != 0 && logEntry.TsNs > stopTsNs {
-					println("stopTsNs", stopTsNs, "logEntry.TsNs", logEntry.TsNs)
 					return
 				}
 			}
