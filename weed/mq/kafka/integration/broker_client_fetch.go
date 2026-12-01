@@ -79,11 +79,20 @@ func (bc *BrokerClient) FetchMessagesStateless(ctx context.Context, topic string
 	// Convert protobuf messages to SeaweedRecord
 	records := make([]*SeaweedRecord, 0, len(resp.Messages))
 	for i, msg := range resp.Messages {
+		// brokers that predate DataMessage.Offset leave it unset
+		offset := startOffset + int64(i)
+		if msg.Offset != nil {
+			offset = *msg.Offset
+		}
+		if offset < 0 {
+			// the log could not place this entry, so it has no offset to be fetched at
+			continue
+		}
 		record := &SeaweedRecord{
 			Key:       msg.Key,
 			Value:     msg.Value,
 			Timestamp: msg.TsNs,
-			Offset:    startOffset + int64(i), // Sequential offset assignment
+			Offset:    offset,
 		}
 		records = append(records, record)
 

@@ -302,7 +302,7 @@ func (pr *partitionReader) readRecords(ctx context.Context, fromOffset int64, ma
 
 	if len(smqRecords) > 0 {
 		recordBatch := pr.handler.constructRecordBatchFromSMQ(pr.topicName, fromOffset, smqRecords)
-		nextOffset := fromOffset + int64(len(smqRecords))
+		nextOffset := smqRecords[len(smqRecords)-1].GetOffset() + 1
 		glog.V(3).Infof("[%s] Fallback succeeded: got %d records for %s[%d] offset %d -> %d (total: %v)",
 			pr.connCtx.ConnectionID, len(smqRecords), pr.topicName, pr.partitionID, fromOffset, nextOffset, time.Since(fetchStartTime))
 		return recordBatch, nextOffset, nil

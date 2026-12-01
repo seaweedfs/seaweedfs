@@ -3,13 +3,55 @@ package integration
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/mq_pb"
+	"google.golang.org/protobuf/proto"
 )
+
+// Records keep the offsets the broker read them at: a hole stays a hole, an entry the log
+// could not place is dropped, and a broker that sends no offsets is numbered from the start.
+func TestFetchMessagesStatelessUsesBrokerOffsets(t *testing.T) {
+	at := func(offset int64) *mq_pb.DataMessage {
+		return &mq_pb.DataMessage{Value: []byte{byte(offset)}, Offset: proto.Int64(offset)}
+	}
+	unnumbered := func(value byte) *mq_pb.DataMessage { return &mq_pb.DataMessage{Value: []byte{value}} }
+	for _, tc := range []struct {
+		name     string
+		messages []*mq_pb.DataMessage
+		want     []int64
+	}{
+		{"hole", []*mq_pb.DataMessage{at(10), at(11), at(13)}, []int64{10, 11, 13}},
+		{"unknown offset", []*mq_pb.DataMessage{at(10), at(-1), at(11)}, []int64{10, 11}},
+		{"older broker", []*mq_pb.DataMessage{unnumbered(10), unnumbered(11), unnumbered(12)}, []int64{10, 11, 12}},
+	} {
+		broker := startPublishBroker(t, &publishBroker{fetch: func(req *mq_pb.FetchMessageRequest) *mq_pb.FetchMessageResponse {
+			return &mq_pb.FetchMessageResponse{Messages: tc.messages, HighWaterMark: 14, NextOffset: 14}
+		}})
+		bc := newPublishTestClient(t, broker.addr)
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		records, err := bc.FetchMessagesStateless(ctx, "events", 0, 10, 10, "g", "c")
+		cancel()
+		if err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		var got []int64
+		for _, r := range records {
+			if int64(r.Value[0]) != r.Offset {
+				t.Errorf("%s: record %d returned at offset %d", tc.name, r.Value[0], r.Offset)
+			}
+			got = append(got, r.Offset)
+		}
+		if !slices.Equal(got, tc.want) {
+			t.Errorf("%s: offsets %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
 
 // A broker read error is retried at the same offset, never answered with records from another offset.
 func TestFetchMessagesStatelessReadErrorKeepsOffset(t *testing.T) {
