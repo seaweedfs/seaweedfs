@@ -103,20 +103,7 @@ func (fs *FilerServer) doPostAutoChunk(ctx context.Context, w http.ResponseWrite
 	}
 
 	if so.SaveInside {
-		buf := bufPool.Get().(*bytes.Buffer)
-		buf.Reset()
-		if _, err := buf.ReadFrom(part1); err != nil {
-			bufPool.Put(buf)
-			return nil, nil, fmt.Errorf("read input: %w", err)
-		}
-		md5bytes = util.Md5(buf.Bytes())
-		if contentMd5Mismatch(util.BodyMd5Of(md5bytes, buf.Bytes()), r.Header.Get("Content-Md5")) {
-			bufPool.Put(buf)
-			return nil, nil, errors.New(constants.ErrMsgBadDigest)
-		}
-		filerResult, replyerr, _ = fs.saveMetaData(ctx, r, fileName, contentType, so, chunkSize, md5bytes, nil, int64(buf.Len()), buf.Bytes())
-		bufPool.Put(buf)
-		return
+		return fs.saveInsideEntry(ctx, r, part1, fileName, contentType, so, chunkSize)
 	}
 
 	fileChunks, md5Hash, chunkOffset, err, smallContent := fs.uploadRequestToChunks(ctx, w, r, part1, chunkSize, fileName, contentType, contentLength, so)
@@ -150,6 +137,10 @@ func (fs *FilerServer) doPutAutoChunk(ctx context.Context, w http.ResponseWriter
 		return nil, nil, err
 	}
 
+	if so.SaveInside {
+		return fs.saveInsideEntry(ctx, r, r.Body, fileName, contentType, so, chunkSize)
+	}
+
 	fileChunks, md5Hash, chunkOffset, err, smallContent := fs.uploadRequestToChunks(ctx, w, r, r.Body, chunkSize, fileName, contentType, contentLength, so)
 
 	if err != nil {
@@ -167,6 +158,31 @@ func (fs *FilerServer) doPutAutoChunk(ctx context.Context, w http.ResponseWriter
 		fs.filer.DeleteUncommittedChunks(ctx, uncommittedChunks)
 	}
 
+	return
+}
+
+// saveInsideEntry stores the whole body as the entry's inline content, as
+// /etc files and saveInside=true uploads are kept, with no chunks.
+func (fs *FilerServer) saveInsideEntry(ctx context.Context, r *http.Request, body io.Reader, fileName, contentType string, so *operation.StorageOption, chunkSize int32) (filerResult *FilerPostResult, md5bytes []byte, replyerr error) {
+	// Inline content is always written whole, so an offset into it cannot be honoured.
+	if offset := r.URL.Query().Get("offset"); offset != "" {
+		if n, err := strconv.ParseInt(offset, 10, 64); err != nil || n < 0 {
+			return nil, nil, fmt.Errorf("invalid 'offset': '%s'", offset)
+		} else if n > 0 {
+			return nil, nil, errors.New(constants.ErrMsgOffsetWriteInline)
+		}
+	}
+	buf := bufPool.Get().(*bytes.Buffer)
+	buf.Reset()
+	defer bufPool.Put(buf)
+	if _, err := buf.ReadFrom(body); err != nil {
+		return nil, nil, fmt.Errorf("read input: %w", err)
+	}
+	md5bytes = util.Md5(buf.Bytes())
+	if contentMd5Mismatch(util.BodyMd5Of(md5bytes, buf.Bytes()), r.Header.Get("Content-Md5")) {
+		return nil, nil, errors.New(constants.ErrMsgBadDigest)
+	}
+	filerResult, replyerr, _ = fs.saveMetaData(ctx, r, fileName, contentType, so, chunkSize, md5bytes, nil, int64(buf.Len()), buf.Bytes())
 	return
 }
 

@@ -1,0 +1,123 @@
+package weed_server
+
+import (
+	"bytes"
+	"context"
+	"crypto/md5"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+	"time"
+
+	"github.com/seaweedfs/seaweedfs/weed/filer"
+	"github.com/seaweedfs/seaweedfs/weed/operation"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/util"
+)
+
+func TestFilerSaveInsidePutStoresInlineContent(t *testing.T) {
+	ctx := context.Background()
+	const filePath = "/etc/targets.json"
+	content := []byte(`{"targets":[]}`)
+	f := newRenameTestFiler(t, newRenameTestStore())
+	fs, uploaded := newInlineAppendUploadServer(t, f, 0, 1)
+
+	r := httptest.NewRequest(http.MethodPut, filePath, bytes.NewReader(content))
+	r.Header.Set("Content-Md5", util.Base64Encode(util.Md5(content)))
+	recorder := httptest.NewRecorder()
+	fs.autoChunk(ctx, recorder, r, r.ContentLength, &operation.StorageOption{SaveInside: true})
+	if recorder.Code != http.StatusCreated {
+		t.Fatalf("PUT status = %d, body %s", recorder.Code, recorder.Body.String())
+	}
+	wantMD5 := md5.Sum(content)
+	if got := recorder.Header().Get("Content-MD5"); got != util.Base64Encode(wantMD5[:]) {
+		t.Fatalf("Content-MD5 = %q, want %q", got, util.Base64Encode(wantMD5[:]))
+	}
+	if uploaded.count() != 0 {
+		t.Fatalf("saveInside PUT uploaded %d chunks", uploaded.count())
+	}
+	saved, err := f.FindEntry(ctx, filePath)
+	if err != nil {
+		t.Fatalf("find saved entry: %v", err)
+	}
+	if !bytes.Equal(saved.Content, content) || len(saved.GetChunks()) != 0 || saved.FileSize != uint64(len(content)) {
+		t.Fatalf("saved entry: content=%q chunks=%d size=%d, want inline %q", saved.Content, len(saved.GetChunks()), saved.FileSize, content)
+	}
+	if !bytes.Equal(saved.Md5, wantMD5[:]) {
+		t.Fatalf("saved MD5 = %x, want %x", saved.Md5, wantMD5)
+	}
+}
+
+func TestFilerPutOutsideSaveInsideStillChunks(t *testing.T) {
+	ctx := context.Background()
+	const filePath = "/data/targets.json"
+	content := []byte(`{"targets":[]}`)
+	f := newRenameTestFiler(t, newRenameTestStore())
+	fs, uploaded := newInlineAppendUploadServer(t, f, 0, 1)
+
+	r := httptest.NewRequest(http.MethodPut, filePath, bytes.NewReader(content))
+	recorder := httptest.NewRecorder()
+	fs.autoChunk(ctx, recorder, r, r.ContentLength, &operation.StorageOption{})
+	if recorder.Code != http.StatusCreated {
+		t.Fatalf("PUT status = %d, body %s", recorder.Code, recorder.Body.String())
+	}
+	saved, err := f.FindEntry(ctx, filePath)
+	if err != nil {
+		t.Fatalf("find saved entry: %v", err)
+	}
+	if len(saved.Content) != 0 || len(saved.GetChunks()) != 1 || uploaded.count() != 1 {
+		t.Fatalf("saved entry: content=%q chunks=%d uploaded=%d, want one chunk", saved.Content, len(saved.GetChunks()), uploaded.count())
+	}
+}
+
+func TestFilerSaveInsidePutRejectsBadDigest(t *testing.T) {
+	ctx := context.Background()
+	const filePath = "/etc/targets.json"
+	f := newRenameTestFiler(t, newRenameTestStore())
+	fs := &FilerServer{filer: f, option: &FilerOption{MaxMB: 1}}
+
+	r := httptest.NewRequest(http.MethodPut, filePath, bytes.NewReader([]byte(`{"targets":[]}`)))
+	r.Header.Set("Content-Md5", util.Base64Encode([]byte("not the digest")))
+	recorder := httptest.NewRecorder()
+	fs.autoChunk(ctx, recorder, r, r.ContentLength, &operation.StorageOption{SaveInside: true})
+	if recorder.Code != http.StatusBadRequest {
+		t.Fatalf("bad digest status = %d, want %d", recorder.Code, http.StatusBadRequest)
+	}
+	if _, err := f.FindEntry(ctx, filePath); !errors.Is(err, filer_pb.ErrNotFound) {
+		t.Fatalf("bad digest still saved the entry: %v", err)
+	}
+}
+
+// A saveInside PUT rejects what a saveInside POST rejects: appending to a
+// chunked file, and an offset into content that is always written whole.
+func TestFilerSaveInsidePutPartialWritesRejected(t *testing.T) {
+	ctx := context.Background()
+	const filePath = "/etc/chunked.json"
+	store := newRenameTestStore()
+	f := newRenameTestFiler(t, store)
+	if err := store.InsertEntry(ctx, &filer.Entry{
+		FullPath: util.FullPath(filePath),
+		Attr:     filer.Attr{Mtime: time.Unix(1, 0), Crtime: time.Unix(1, 0), FileSize: 4},
+		Chunks:   []*filer_pb.FileChunk{{FileId: "1,00000001", Offset: 0, Size: 4}},
+	}); err != nil {
+		t.Fatalf("insert chunk-backed entry: %v", err)
+	}
+	fs := &FilerServer{filer: f, option: &FilerOption{MaxMB: 1}}
+
+	for _, query := range []string{"?op=append", "?offset=2"} {
+		r := httptest.NewRequest(http.MethodPut, filePath+query, bytes.NewReader([]byte("new")))
+		recorder := httptest.NewRecorder()
+		fs.autoChunk(ctx, recorder, r, r.ContentLength, &operation.StorageOption{SaveInside: true})
+		if recorder.Code != http.StatusBadRequest {
+			t.Fatalf("%s status = %d, want %d: %s", query, recorder.Code, http.StatusBadRequest, recorder.Body.String())
+		}
+		unchanged, err := f.FindEntry(ctx, filePath)
+		if err != nil {
+			t.Fatalf("find entry: %v", err)
+		}
+		if unchanged.FileSize != 4 || len(unchanged.GetChunks()) != 1 || len(unchanged.Content) != 0 {
+			t.Fatalf("%s changed the entry: size=%d chunks=%d content=%q", query, unchanged.FileSize, len(unchanged.GetChunks()), unchanged.Content)
+		}
+	}
+}
