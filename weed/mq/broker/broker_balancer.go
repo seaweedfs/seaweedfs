@@ -250,8 +250,8 @@ var generationPassTimeout = generationReportTimeout
 const generationSenders = 8
 
 // deliverPendingGenerations hands each due generation to its leader, until the leader
-// takes it or topic.conf has moved past it. Each leader gets its partitions of a
-// topic in one request.
+// takes it or topic.conf has moved past it. Each leader takes one sender, however many
+// topics it has due, and gets its partitions of a topic in one request.
 func (b *MessageQueueBroker) deliverPendingGenerations(ctx context.Context) {
 	due := b.pendingGenerations.due(time.Now())
 	if len(due) == 0 {
@@ -263,7 +263,7 @@ func (b *MessageQueueBroker) deliverPendingGenerations(ctx context.Context) {
 	// another balancer, or a reported broken pair, may have saved a newer generation meanwhile
 	confs := make(map[string]*mq_pb.ConfigureTopicResponse)
 	confErrs := make(map[string]error)
-	batches := make(map[string][]*pendingGeneration)
+	byLeader := make(map[string]map[string][]*pendingGeneration)
 	for _, g := range due {
 		key := g.topic.String()
 		conf, read := confs[key]
@@ -281,34 +281,44 @@ func (b *MessageQueueBroker) deliverPendingGenerations(ctx context.Context) {
 			b.pendingGenerations.sent(g, true)
 			continue
 		}
-		batch := g.assignment.LeaderBroker + " " + key
-		batches[batch] = append(batches[batch], g)
+		leader := g.assignment.LeaderBroker
+		if byLeader[leader] == nil {
+			byLeader[leader] = make(map[string][]*pendingGeneration)
+		}
+		byLeader[leader][key] = append(byLeader[leader][key], g)
 	}
 
 	senders := make(chan struct{}, generationSenders)
 	var wg sync.WaitGroup
-	for _, batch := range batches {
+	for _, batches := range byLeader {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			var err error
 			select {
 			case senders <- struct{}{}:
-				err = b.sendGenerations(ctx, batch)
-				<-senders
+				defer func() { <-senders }()
 			case <-ctx.Done():
-				// never sent, so it stays pending
-				err = ctx.Err()
+				// never sent, so they stay pending
+				for _, batch := range batches {
+					b.recordHandover(batch, ctx.Err())
+				}
+				return
 			}
-			if err != nil {
-				glog.Warningf("hand topic %s epochs to %s: %v", batch[0].topic, batch[0].assignment.LeaderBroker, err)
-			}
-			for _, g := range batch {
-				b.pendingGenerations.sent(g, err == nil)
+			for _, batch := range batches {
+				b.recordHandover(batch, b.sendGenerations(ctx, batch))
 			}
 		}()
 	}
 	wg.Wait()
+}
+
+func (b *MessageQueueBroker) recordHandover(batch []*pendingGeneration, err error) {
+	if err != nil {
+		glog.Warningf("hand topic %s epochs to %s: %v", batch[0].topic, batch[0].assignment.LeaderBroker, err)
+	}
+	for _, g := range batch {
+		b.pendingGenerations.sent(g, err == nil)
+	}
 }
 
 func (b *MessageQueueBroker) isCurrentGeneration(conf *mq_pb.ConfigureTopicResponse, assignment *mq_pb.BrokerPartitionAssignment) bool {

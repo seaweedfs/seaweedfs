@@ -369,7 +369,11 @@ func TestStalledLeaderDelaysOnlyItsOwnGenerations(t *testing.T) {
 		return stalledLeader{b}
 	})
 	followerAddr, _ := startFollower(t, &MessageQueueBroker{})
-	stalledTopics := []topic.Topic{topic.NewTopic("test", "s1"), topic.NewTopic("test", "s2"), topic.NewTopic("test", "s3")}
+	// more due topics than senders, which must not crowd out the healthy leader
+	var stalledTopics []topic.Topic
+	for i := range 4 * generationSenders {
+		stalledTopics = append(stalledTopics, topic.NewTopic("test", fmt.Sprintf("s%d", i)))
+	}
 	for _, st := range stalledTopics {
 		stalled := &mq_pb.BrokerPartitionAssignment{Partition: fenceTestPartition.ToPbPartition(), LeaderBroker: stalledAddr, Epoch: 2}
 		if err := balancer.fca.SaveTopicConfToFiler(st, &mq_pb.ConfigureTopicResponse{BrokerPartitionAssignments: []*mq_pb.BrokerPartitionAssignment{stalled}}); err != nil {
