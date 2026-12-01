@@ -22,6 +22,7 @@ const (
 	kafkaErrorCodeInvalidPartitions       int16 = 37
 	kafkaErrorCodeInvalidConfig           int16 = 40
 	kafkaErrorCodeInvalidRecord           int16 = 42
+	kafkaErrorCodeKafkaStorageError       int16 = 56
 )
 
 // ErrNotLeaderOrFollower marks a publish that lost its partition leader or could not reach it.
@@ -59,6 +60,8 @@ func MapBrokerErrorToKafka(brokerErrorCode int32) int16 {
 		return kafkaErrorCodeInvalidPartitions
 	case 40: // BrokerErrorInvalidConfig
 		return kafkaErrorCodeInvalidConfig
+	case 56: // BrokerErrorStorageError
+		return kafkaErrorCodeKafkaStorageError
 	case 100: // BrokerErrorPublisherNotFound
 		return kafkaErrorCodeUnknownServerError
 	case 101: // BrokerErrorConnectionFailed

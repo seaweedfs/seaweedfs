@@ -120,24 +120,14 @@ func (b *MessageQueueBroker) FetchMessage(ctx context.Context, req *mq_pb.FetchM
 	}
 
 	if err != nil {
-		// Check if this is an "offset out of range" error
-		errMsg := err.Error()
-		if len(errMsg) > 0 && (len(errMsg) < 20 || errMsg[:20] != "offset") {
-			glog.Errorf("[FetchMessage] Read error: %v", err)
-		} else {
-			// Offset out of range - this is expected when consumer requests old data
-			glog.V(3).Infof("[FetchMessage] Offset out of range: %v", err)
-		}
-
-		// Return empty response with metadata - let client adjust offset
+		// Offsets below the buffer are on disk, so a failed read is never out of range; retry at the same offset.
+		glog.Errorf("[FetchMessage] %s/%s partition=%v read at offset %d: %v", t.Namespace, t.Name, partition, requestedOffset, err)
 		return &mq_pb.FetchMessageResponse{
-			Messages:       []*mq_pb.DataMessage{},
 			HighWaterMark:  highWaterMark,
 			LogStartOffset: localPartition.LogBuffer.GetLogStartOffset(),
-			EndOfPartition: false,
-			NextOffset:     localPartition.LogBuffer.GetLogStartOffset(), // Suggest starting from earliest available
-			Error:          errMsg,
-			ErrorCode:      2,
+			NextOffset:     requestedOffset,
+			Error:          err.Error(),
+			ErrorCode:      BrokerErrorStorageError,
 		}, nil
 	}
 
