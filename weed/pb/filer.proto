@@ -416,6 +416,9 @@ message ObjectTransactionResponse {
     string error = 1;
     FilerError error_code = 2;
     optional int32 failed_mutation = 3;  // index of the mutation that failed (its condition or its apply); unset when the request-level condition failed
+    // filer log position stamped under the lock after the last mutation
+    // committed; 0 when the transaction was refused or failed
+    int64 log_ts_ns = 4;
 }
 
 // PosixLockRange is one advisory byte-range lock. Owner identity is (sid, owner):
