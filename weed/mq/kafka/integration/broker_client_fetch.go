@@ -25,7 +25,7 @@ func (bc *BrokerClient) FetchMessagesStateless(ctx context.Context, topic string
 		topic, partition, startOffset, maxRecords)
 
 	// Get actual partition assignment from broker
-	actualPartition, err := bc.getActualPartitionAssignment(topic, partition)
+	actualPartition, leader, err := bc.getActualPartitionAssignment(ctx, topic, partition)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get partition assignment: %v", err)
 	}
@@ -51,7 +51,7 @@ func (bc *BrokerClient) FetchMessagesStateless(ctx context.Context, topic string
 	// Note: We use a default of 100ms above, but if context has shorter timeout, use that
 
 	// Call FetchMessage RPC (simple request/response)
-	resp, err := bc.client.FetchMessage(ctx, req)
+	resp, err := bc.fetchMessage(ctx, leader, req)
 	if err != nil {
 		return nil, fmt.Errorf("FetchMessage RPC failed: %v", err)
 	}
@@ -66,7 +66,7 @@ func (bc *BrokerClient) FetchMessagesStateless(ctx context.Context, topic string
 
 			// Retry with adjusted offset
 			req.StartOffset = resp.LogStartOffset
-			resp, err = bc.client.FetchMessage(ctx, req)
+			resp, err = bc.fetchMessage(ctx, leader, req)
 			if err != nil {
 				return nil, fmt.Errorf("FetchMessage RPC failed on retry: %v", err)
 			}
@@ -122,7 +122,7 @@ func (bc *BrokerClient) FetchMessagesStateless(ctx context.Context, topic string
 // This is useful for Kafka clients to track consumer lag
 func (bc *BrokerClient) GetPartitionHighWaterMark(ctx context.Context, topic string, partition int32) (int64, error) {
 	// Use FetchMessage with 0 maxRecords to just get metadata
-	actualPartition, err := bc.getActualPartitionAssignment(topic, partition)
+	actualPartition, leader, err := bc.getActualPartitionAssignment(ctx, topic, partition)
 	if err != nil {
 		return 0, fmt.Errorf("failed to get partition assignment: %v", err)
 	}
@@ -141,7 +141,7 @@ func (bc *BrokerClient) GetPartitionHighWaterMark(ctx context.Context, topic str
 		ConsumerId:    "hwm-check",
 	}
 
-	resp, err := bc.client.FetchMessage(ctx, req)
+	resp, err := bc.fetchMessage(ctx, leader, req)
 	if err != nil {
 		return 0, fmt.Errorf("FetchMessage RPC failed: %v", err)
 	}
@@ -156,7 +156,7 @@ func (bc *BrokerClient) GetPartitionHighWaterMark(ctx context.Context, topic str
 // GetPartitionLogStartOffset returns the earliest offset available in a partition
 // This is useful for Kafka clients to know the valid offset range
 func (bc *BrokerClient) GetPartitionLogStartOffset(ctx context.Context, topic string, partition int32) (int64, error) {
-	actualPartition, err := bc.getActualPartitionAssignment(topic, partition)
+	actualPartition, leader, err := bc.getActualPartitionAssignment(ctx, topic, partition)
 	if err != nil {
 		return 0, fmt.Errorf("failed to get partition assignment: %v", err)
 	}
@@ -175,7 +175,7 @@ func (bc *BrokerClient) GetPartitionLogStartOffset(ctx context.Context, topic st
 		ConsumerId:    "lso-check",
 	}
 
-	resp, err := bc.client.FetchMessage(ctx, req)
+	resp, err := bc.fetchMessage(ctx, leader, req)
 	if err != nil {
 		return 0, fmt.Errorf("FetchMessage RPC failed: %v", err)
 	}
@@ -185,4 +185,17 @@ func (bc *BrokerClient) GetPartitionLogStartOffset(ctx context.Context, topic st
 	}
 
 	return resp.LogStartOffset, nil
+}
+
+// fetchMessage reads from the partition's leader, which holds its unflushed messages.
+// A leader that is gone or no longer has the partition drops the cached assignment.
+func (bc *BrokerClient) fetchMessage(ctx context.Context, leader string, req *mq_pb.FetchMessageRequest) (resp *mq_pb.FetchMessageResponse, err error) {
+	err = bc.withLeaderClient(leader, func(client mq_pb.SeaweedMessagingClient) error {
+		resp, err = client.FetchMessage(ctx, req)
+		return err
+	})
+	if ctx.Err() == nil && (err != nil || resp.ErrorCode == 1) {
+		bc.invalidatePartitionAssignment(req.Topic.GetName())
+	}
+	return resp, err
 }
