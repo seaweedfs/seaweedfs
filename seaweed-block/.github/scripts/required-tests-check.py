@@ -16,8 +16,9 @@ then fails, panics or hangs on its way out is not a pass. Prints one line per na
 seconds, then the total.
 
 For every named test that did not pass, its own reported lines (the test's
-file:line messages, not the harness's log dumps) and its last lines follow the
-table, so a run's log carries its own reasons.
+file:line messages with the last lines of each one's continuation, not the
+harness's log dumps) and its last lines follow the table, so a run's log
+carries its own reasons.
 
 Exit 0: every named test passed. 1: at least one did not. 2: usage or an
 unreadable input.
@@ -32,6 +33,28 @@ OWN_LINE = re.compile(r'^    [^ \t]+\.go:\d+: ')   # the test's own t.Log/t.Erro
 # Not reasons: the harness's cleanup headers ("<process> log:", "---- <x> log
 # tail ----") and the echo of a command that succeeded ("...: exit 0").
 NOISE = re.compile(r' log:\s*$|---- .* ----\s*$|: exit 0\s*$')
+
+
+CONT = 20  # the last continuation lines shown of each own message
+CONT_LINE = re.compile(r'^        ')   # a message's next line, as go test indents it
+
+
+def own_messages(text):
+    """The test's own messages, each its file:line line and the last CONT of
+    the continuation lines after it (a reason, such as a process's log tail,
+    is often on those). A harness header's lines are not kept, nor its dump."""
+    msgs, cur = [], None
+    for line in text:
+        if OWN_LINE.match(line):
+            cur = None
+            if not NOISE.search(line):
+                cur = [line, []]
+                msgs.append(cur)
+        elif cur is not None and CONT_LINE.match(line):
+            cur[1].append(line)
+        else:
+            cur = None
+    return [[head] + cont[-CONT:] for head, cont in msgs]
 
 
 def names_of(path):
@@ -139,9 +162,9 @@ def main(argv):
         print('%-8s %-70s %7.1fs' % ('FAIL', name, secs) + '  ' + why)
     for name in failed:
         text = ''.join(output.get(name, [])).splitlines()
-        own = [l for l in text if OWN_LINE.match(l) and not NOISE.search(l)][-OWN:]
+        own = own_messages(text)[-OWN:]
         print('---- %s: its own messages (%d), then its last %d lines' % (name, len(own), min(TAIL, len(text))))
-        for line in own + ['    ...'] + text[-TAIL:]:
+        for line in [l for m in own for l in m] + ['    ...'] + text[-TAIL:]:
             print('    ' + line[:300])
     if pkg_fail:
         print('FAIL     the test binary reported %d package-level failure(s)' % pkg_fail)

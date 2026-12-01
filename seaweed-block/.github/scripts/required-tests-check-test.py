@@ -89,12 +89,28 @@ def main():
     if got != 1 or 'x_test.go:7: the reason' not in out:
         print('FAIL a failed test''s output is shown: %s' % out)
         fail = 1
+    # A message whose reason is on its continuation lines (a holder's log
+    # tail after "its log ends:"), followed by a harness dump: the message's
+    # last continuation lines are shown, the dump is not.
+    o = lambda s: json.dumps({'Action': 'output', 'Test': 'TestA', 'Output': s + '\n'})
+    got, out = run('TestA\n', [ev('run', 'TestA'),
+                               o('    f1_test.go:178: blockvolume-v5r2 exited (exit status 1) before logging "adopted"; its log ends:')]
+                   + [o('        holder line %d' % i) for i in range(40)]
+                   + [o('        holder: fatal: the reason it exited')]
+                   + [o('    w_test.go:128: ---- master log tail ----')]
+                   + [o('        I1201 harness log line %d' % i) for i in range(60)] + [ev('fail', 'TestA', 1)])
+    if got != 1 or 'holder: fatal: the reason it exited' not in out or 'holder line 39' not in out:
+        print('FAIL a failed message\'s continuation lines are shown: %s' % out)
+        fail = 1
+    if 'holder line 0\n' in out or 'harness log line 0\n' in out:
+        print('FAIL continuation lines are bounded and a dump\'s are not kept: %s' % out)
+        fail = 1
     got, out = run('TestA\n', ran('TestA', secs=2.25))
     if got != 0 or '2.2s' not in out and '2.3s' not in out:
         print('FAIL the elapsed time is reported: %s' % out)
         fail = 1
     if not fail:
-        print('required-tests-check: %d cases ok' % (len(CASES) + len(STATUS) + 2))
+        print('required-tests-check: %d cases ok' % (len(CASES) + len(STATUS) + 3))
     return fail
 
 
