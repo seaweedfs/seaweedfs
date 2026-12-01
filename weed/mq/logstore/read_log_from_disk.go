@@ -158,6 +158,21 @@ func sortByOffset(files []*filer_pb.Entry) {
 	}
 }
 
+// stoppedReadTsNs is where a timestamp read that stopped after delivering a message at
+// lastTsNs resumes without skipping anything: a file's messages only grow in time, but
+// a later file can hold earlier ones, so it stays below every unread file's first message.
+func stoppedReadTsNs(startTsNs, lastTsNs int64, unread []*filer_pb.Entry) int64 {
+	resumeTsNs := lastTsNs
+	for _, file := range unread {
+		firstTsNs, ok := logFileTsNs(file, mq.ExtendedAttrTimestampMin)
+		if !ok {
+			return startTsNs
+		}
+		resumeTsNs = min(resumeTsNs, firstTsNs-1)
+	}
+	return max(resumeTsNs, startTsNs)
+}
+
 // logFileTsNs is the message time a log file records under key, if it records one.
 func logFileTsNs(entry *filer_pb.Entry, key string) (int64, bool) {
 	if b := entry.Extended[key]; len(b) == 8 {
@@ -454,12 +469,12 @@ func newLogReader(filerClient filer_pb.FilerClient, t topic.Topic, p topic.Parti
 		// This prevents multiple ReadFromDiskFn calls with 1.127s overhead each
 		var filesProcessed int
 		var lastProcessedOffset int64
-		var lastDeliveredOffset int64
+		var lastDeliveredOffset, lastDeliveredTsNs int64
 		deliver := func(logEntry *filer_pb.LogEntry) (bool, error) {
-			lastDeliveredOffset = logEntry.Offset
+			lastDeliveredOffset, lastDeliveredTsNs = logEntry.Offset, logEntry.TsNs
 			return eachLogEntryFn(logEntry)
 		}
-		for _, entry := range candidateFiles {
+		for i, entry := range candidateFiles {
 			var fileTsNs int64
 			if fileTsNs, isDone, err = eachFileFn(entry, deliver, startTsNs, stopTsNs, startOffset, isOffsetBased); err != nil {
 				return lastReadPosition, isDone, err
@@ -473,7 +488,7 @@ func newLogReader(filerClient filer_pb.FilerClient, t topic.Topic, p topic.Parti
 				if isOffsetBased {
 					return log_buffer.NewMessagePositionFromOffset(lastDeliveredOffset + 1), true, nil
 				}
-				return log_buffer.NewMessagePosition(processedTsNs, -2), true, nil
+				return log_buffer.NewMessagePosition(stoppedReadTsNs(startTsNs, lastDeliveredTsNs, candidateFiles[i+1:]), -2), true, nil
 			}
 
 			// For offset-based reads, track the last processed offset

@@ -321,6 +321,50 @@ func TestReadFromDiskReturnsTheLatestDeliveredTime(t *testing.T) {
 	}
 }
 
+// A read stopped early resumes without skipping what it did not deliver, though a
+// later file holds messages earlier than those already delivered.
+func TestReadFromDiskStoppedEarlySkipsNothing(t *testing.T) {
+	second := time.Date(2026, 11, 30, 10, 0, 0, 0, time.UTC)
+	at := func(ms int) int64 { return second.Add(time.Duration(ms) * time.Millisecond).UnixNano() }
+	timeAttrs := func(minTs, maxTs int64) map[string][]byte {
+		return map[string][]byte{
+			mq.ExtendedAttrTimestampMin: binary.BigEndian.AppendUint64(nil, uint64(minTs)),
+			mq.ExtendedAttrTimestampMax: binary.BigEndian.AppendUint64(nil, uint64(maxTs)),
+		}
+	}
+	volume := serveChunks(t, map[string][]byte{
+		"/3,01": logChunk(t, at(100)),
+		"/3,02": logChunk(t, at(50), at(60)),
+	})
+	a := volume.file(topic.LogFileName(second, 0), "3,01")
+	a.Extended = timeAttrs(at(100), at(100))
+	b := volume.file(topic.LogFileName(second.Add(time.Second), 1), "3,02")
+	b.Extended = timeAttrs(at(50), at(60))
+	_, client := serveFiler(t, volume, a, b)
+	read := testPartitionReader(client)
+
+	for _, stopAfter := range []int{1, 2} {
+		delivered := map[int64]bool{}
+		var taken int
+		position, isDone, err := read(log_buffer.NewMessagePosition(1, -2), 0, func(logEntry *filer_pb.LogEntry) (bool, error) {
+			delivered[logEntry.TsNs] = true
+			taken++
+			return taken == stopAfter, nil
+		})
+		if err != nil || !isDone {
+			t.Fatalf("stop after %d: done %v err %v", stopAfter, isDone, err)
+		}
+		for _, ts := range readTimestamps(t, read, position, 0) {
+			delivered[ts] = true
+		}
+		for _, ts := range []int64{at(50), at(60), at(100)} {
+			if !delivered[ts] {
+				t.Errorf("stopped after %d and resumed at %v, never read %v", stopAfter, position.Time, time.Unix(0, ts).UTC())
+			}
+		}
+	}
+}
+
 // Resuming inside a window must read the rest of the file that started before the
 // resume second, and nothing from files that ended before it.
 func TestReadFromDiskResumesInsideAnEarlierFile(t *testing.T) {
@@ -576,7 +620,8 @@ func TestReadFromDiskStopsWhenTheCallbackIsDone(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(got) != 3 || !isDone || position.Time.UnixNano() != got[2] {
+	// the unread files record no first message, so only the start is known to skip nothing
+	if len(got) != 3 || !isDone || position.Time.UnixNano() != 1 {
 		t.Errorf("by time read %v done %v, position %d", got, isDone, position.Time.UnixNano())
 	}
 }
