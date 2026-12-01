@@ -72,7 +72,7 @@ func TestStoppingBrokerAbandonsAFailingFlush(t *testing.T) {
 				currentFiler:   pb.NewServerAddressWithGrpcPort(listener.Addr().String(), listener.Addr().(*net.TCPAddr).Port),
 				flushCtx:       flushCtx,
 			}
-			fence := &topic.PartitionFence{Path: topic.PartitionFencePath(fenceTestTopic, fenceTestPartition), Token: "token"}
+			fence := topic.NewPartitionFence(topic.PartitionFencePath(fenceTestTopic, fenceTestPartition), 0, "token")
 			flush := b.genLogFlushFunc(fenceTestTopic, fenceTestPartition, fence)
 			logBuffer := log_buffer.NewLogBuffer("test", time.Hour, flush, nil, nil)
 			defer logBuffer.ShutdownLogBuffer()
@@ -136,7 +136,7 @@ func TestFlushWritesOneFencedFilePerWindow(t *testing.T) {
 	if txn.LockKey != fence.Path || txn.ConditionKey != fence.Path || txn.RouteKey != s3_constants.ObjectWriteRouteKeyPrefix+fence.Path {
 		t.Errorf("transaction keys lock=%q condition=%q route=%q", txn.LockKey, txn.ConditionKey, txn.RouteKey)
 	}
-	if clauses := txn.Condition.GetClauses(); len(clauses) != 1 || clauses[0].Kind != filer_pb.WriteCondition_IF_ETAG_MATCH || len(clauses[0].Etags) != 1 || clauses[0].Etags[0] != fence.Token {
+	if clauses := txn.Condition.GetClauses(); len(clauses) != 1 || clauses[0].Kind != filer_pb.WriteCondition_IF_ETAG_MATCH || len(clauses[0].Etags) != 1 || clauses[0].Etags[0] != fence.Token() {
 		t.Errorf("condition %v, want the held fence's token", txn.Condition)
 	}
 
