@@ -138,7 +138,7 @@ func (fs *FilerServer) PostHandler(w http.ResponseWriter, r *http.Request, conte
 		so.DiskType = fs.option.DiskType
 	}
 
-	if strings.HasPrefix(r.URL.Path, "/etc") {
+	if strings.HasPrefix(r.URL.Path, filer.DirectoryEtcRoot) {
 		so.SaveInside = true
 	}
 

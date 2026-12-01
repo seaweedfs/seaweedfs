@@ -162,7 +162,7 @@ func (fs *FilerServer) uploadCharge(r *http.Request) int64 {
 		chunk = filerDefaultChunkSizeMB << 20
 	}
 	chunk = min(chunk, filerMaxChunkSizeMB<<20)
-	if limit > 0 && (r.Method == http.MethodPost || r.Method == http.MethodPut) && (query.Get("saveInside") == "true" || strings.HasPrefix(r.URL.Path, "/etc")) {
+	if limit > 0 && (r.Method == http.MethodPost || r.Method == http.MethodPut) && (query.Get("saveInside") == "true" || strings.HasPrefix(r.URL.Path, filer.DirectoryEtcRoot)) {
 		if r.ContentLength >= 0 {
 			return min(r.ContentLength, limit)
 		}
