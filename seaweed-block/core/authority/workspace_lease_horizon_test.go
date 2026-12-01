@@ -115,9 +115,9 @@ func forcedMove(volume, id string) (WorkspaceMoveRequest, WorkspaceHead) {
 }
 
 // The view equals derive(published) after every writer kind: bind, first
-// grant, extension, endpoint refresh, revocation, ACK, clean move issue, a
-// move reservation whose issue write fails (uncertain via apply), a failed
-// extension (uncertain via persistWorkspaceLocked), reload and close.
+// grant, renewal, endpoint refresh, revocation, ACK, clean move issue, a
+// move reservation whose issue write fails (uncertain via apply), reload and
+// close.
 func TestWorkspaceLeaseViewMatchesDeriveAfterEveryWriter(t *testing.T) {
 	disk, _ := newTempStore(t)
 	hs := &hookStore{AuthorityStore: disk}
@@ -147,10 +147,10 @@ func TestWorkspaceLeaseViewMatchesDeriveAfterEveryWriter(t *testing.T) {
 	if _, err := p.RenewWorkspaceLease(ctx, "v", "r", 1); err != nil {
 		t.Fatal(err)
 	}
-	if got := p.WorkspaceState("v").Lease.ExpiresAtNS; got != c.sec(55).UnixNano() || got <= firstH {
-		t.Fatalf("extension did not publish trigger+1.5*TTL: %d", got)
+	if got := p.WorkspaceState("v").Lease.ExpiresAtNS; got != firstH {
+		t.Fatalf("a renewal changed the persisted lease: %d, was %d", got, firstH)
 	}
-	check("extension")
+	check("renewal")
 	if err := p.apply(AssignmentAsk{VolumeID: "v", ReplicaID: "r", DataAddr: "d2", CtrlAddr: "c", Intent: IntentRefreshEndpoint}); err != nil {
 		t.Fatal(err)
 	}
@@ -174,7 +174,7 @@ func TestWorkspaceLeaseViewMatchesDeriveAfterEveryWriter(t *testing.T) {
 		t.Fatalf("move issue deadline %s; want the new holder's issue+TTL %s", got, c.sec(40))
 	}
 	// w: forced move whose issue write fails after the reservation persisted.
-	c.at(30 + 15 + 20 + 1) // past w's horizon (45) + skew (20)
+	c.at(30 + 20 + 1) // past w's deadline (30) + skew (20)
 	hs.setBefore(func(r DurableRecord) error {
 		if r.VolumeID == "w" && r.Workspace != nil && len(r.Workspace.Moves) > 0 && r.Workspace.Moves[len(r.Workspace.Moves)-1].Issued {
 			return errors.New("injected issue write failure")

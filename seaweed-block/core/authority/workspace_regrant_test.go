@@ -216,14 +216,14 @@ func TestWorkspaceLeaseRegrantWaitsForFullSkew(t *testing.T) {
 	p := NewPublisher(nil, WithStore(store), WithWorkspaceLeaseConfig(10*time.Second, clock.now), WithWorkspaceMaxClockSkew(4*time.Second))
 	grant := bindAndGrant(t, p, "v", "r")
 	if grant.ExpiresAtNS != clock.sec(10).UnixNano() || p.WorkspaceState("v").Lease.ExpiresAtNS != clock.sec(15).UnixNano() {
-		t.Fatal("fixture did not create the declared grant/horizon", grant)
+		t.Fatal("fixture did not create the declared grant and record", grant)
 	}
 	writes := 0
 	store.setBefore(func(DurableRecord) error { writes++; return nil })
-	// The deadline+skew boundary is 14 s; horizon+skew is 19 s.
-	// Re-grant uses the same MAX barrier as a forced move, including the
-	// interval after the shorter deadline has passed and its final ns.
-	for _, now := range []time.Time{clock.sec(13), clock.sec(14), clock.sec(19).Add(-time.Nanosecond)} {
+	// The barrier is deadline+skew, 14 s; the persisted record's 15 s is
+	// not a term. Re-grant uses the same barrier as a forced move, including
+	// the interval after the deadline has passed and its final ns.
+	for _, now := range []time.Time{clock.sec(10), clock.sec(13), clock.sec(14).Add(-time.Nanosecond)} {
 		clock.ns.Store(now.UnixNano())
 		if got, err := p.RenewWorkspaceLease(context.Background(), "v", "r", 1); err == nil {
 			t.Fatal("re-grant crossed the later expiry/skew boundary early", now, got)
@@ -235,7 +235,7 @@ func TestWorkspaceLeaseRegrantWaitsForFullSkew(t *testing.T) {
 			t.Fatal("unsafe early re-grant attempted persistence", writes)
 		}
 	}
-	clock.at(19)
+	clock.at(14)
 	if err := p.WorkspaceForcedMoveAdmitted(context.Background(), "v", "force", "r", 1); err != nil {
 		t.Fatal("fixture did not reach the shared forced-move barrier", err)
 	}

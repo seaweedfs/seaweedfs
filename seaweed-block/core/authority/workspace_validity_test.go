@@ -16,9 +16,9 @@ func TestWorkspaceAckUsesGrantedHalfSkewBoundary(t *testing.T) {
 		{"before", 28*time.Second - time.Nanosecond, true, false},
 		{"at", 28 * time.Second, false, false},
 		{"after", 29 * time.Second, false, false},
-		{"horizon-before", 43*time.Second - time.Nanosecond, true, true},
-		{"horizon-at", 43 * time.Second, false, true},
-		{"horizon-after", 44 * time.Second, false, true},
+		{"restart-before", 48*time.Second - time.Nanosecond, true, true},
+		{"restart-at", 48 * time.Second, false, true},
+		{"restart-after", 49 * time.Second, false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			disk, _ := newTempStore(t)
@@ -36,8 +36,9 @@ func TestWorkspaceAckUsesGrantedHalfSkewBoundary(t *testing.T) {
 				t.Fatal(err)
 			}
 			if tc.restart {
-				// Reopening at +20s gives a restart deadline of +50s, beyond
-				// the persisted +45s horizon. ACK must stop at +43s.
+				// Reopening at +20s gives a restart floor of +50s, beyond the
+				// persisted record's +45s: the ACK follows the floor and stops
+				// at +48s (the floor minus half the skew).
 				now = start.Add(20 * time.Second)
 				p = NewPublisher(nil, WithStore(disk), WithWorkspaceLeaseConfig(30*time.Second, func() time.Time { return now }), WithWorkspaceMaxClockSkew(4*time.Second))
 				p.mu.Lock()

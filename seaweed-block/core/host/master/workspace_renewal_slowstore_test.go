@@ -172,7 +172,8 @@ func TestWorkspaceLeaseGuardSurvivesSlowAuthorityStore(t *testing.T) {
 
 	// Every lease write is now held until a renewal succeeded during its hold,
 	// so a renewal that waited for the store would deadlock this test. The
-	// sampler records any fence while armed; three held writes must complete.
+	// sampler records any fence while armed; four renewals must succeed (about
+	// 5 s), and none of them may write the lease (a renewal writes nothing).
 	var fenced atomic.Bool
 	var sinceOKAtFence atomic.Int64 // time since the latest successful renewal when the fence was first seen
 	sampled := make(chan struct{})
@@ -188,14 +189,20 @@ func TestWorkspaceLeaseGuardSurvivesSlowAuthorityStore(t *testing.T) {
 			time.Sleep(20 * time.Millisecond)
 		}
 	}()
-	for slow.held.Load() < 3 {
-		if fenced.Load() {
+	base := slow.renewals.Load()
+	for wait := time.Now().Add(30 * time.Second); slow.renewals.Load() < base+4 && !fenced.Load(); time.Sleep(20 * time.Millisecond) {
+		if time.Now().After(wait) {
 			break
 		}
-		time.Sleep(20 * time.Millisecond)
 	}
 	slow.armed.Store(false)
 	<-sampled
+	if n := slow.renewals.Load() - base; n < 4 && !fenced.Load() {
+		t.Fatalf("only %d renewals succeeded in 30 s while armed", n)
+	}
+	if n := slow.gen.Load(); n != 0 {
+		t.Fatalf("renewals wrote the lease %d times while armed; a renewal writes nothing", n)
+	}
 	if fenced.Load() || !g.Projection().Healthy || stops.Load() != 0 {
 		// The gaps tell a starved runner (a gap near the 4 s validity) from a
 		// guard that fenced although renewals kept succeeding in time.

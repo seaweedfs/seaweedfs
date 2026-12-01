@@ -15,7 +15,7 @@ func TestWorkspaceForcedMoveAdmittedMatchesMoveAdmission(t *testing.T) {
 	disk, _ := newTempStore(t)
 	now := time.Unix(1000, 0)
 	p, issued := cleanMoveToGrantee(t, disk, &now)
-	barrier := issued.Add(grantTTL + grantTTL/2 + p.workspaceSkew(p.WorkspaceState("v").Lease))
+	barrier := issued.Add(grantTTL + p.workspaceSkew(p.WorkspaceState("v").Lease))
 	now = barrier.Add(-time.Nanosecond)
 	if err := p.WorkspaceForcedMoveAdmitted(ctx, "v", "forced", "r", 2); err == nil || !strings.Contains(err.Error(), "expiry plus clock-skew margin has not elapsed") {
 		t.Fatalf("admitted before expiry+skew: %v", err)

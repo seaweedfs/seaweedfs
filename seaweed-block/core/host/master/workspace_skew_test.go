@@ -50,7 +50,7 @@ func TestWorkspaceSkewSeparatesOldServingFromForcedGrant(t *testing.T) {
 			if err := g.Refresh(context.Background()); err != nil {
 				t.Fatal(err)
 			}
-			lease := p.WorkspaceState("v").Lease
+			lease, _ := p.WorkspaceLeaseReply("v") // this process's deadline for the grant
 			q := authority.WorkspaceMoveRequest{RequestID: "forced", VolumeID: "v", ExpectedReplicaID: "r", TargetReplicaID: "r", ExpectedHost: "old", TargetHost: "new", ExpectedEpoch: 1, TargetDataAddr: "nd", TargetCtrlAddr: "nc", Kind: "forced", Force: true}
 			head := authority.WorkspaceHead{Gen: 7, Epoch: 1, Holder: "old/r", RemoteLSN: 42}
 			if check == "host-early-fence" {

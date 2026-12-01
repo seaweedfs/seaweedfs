@@ -22,8 +22,8 @@ func TestDeletionReservationGuardSites(t *testing.T) {
 		"publishIssuedLeaseLocked": true, "setLeaseDeadlineLocked": true,
 		"RenewWorkspaceLease": true, "regrantWorkspaceLease": true,
 		// Reply-only copies never increase published validity.
-		"WorkspaceLeaseReply": true, "AckWorkspaceRevocation": true,
-		// Copies the published horizon into the leaf view under mu -> leaseMu.
+		"WorkspaceLeaseReply": true,
+		// Copies the persisted lease into the leaf view under mu -> leaseMu.
 		"deriveLeaseLocked": true,
 		// Positive lease construction and publication, or a plain clone.
 		"newWorkspaceLease": true, "firstWorkspaceGrant": true,

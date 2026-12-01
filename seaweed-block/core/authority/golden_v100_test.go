@@ -112,7 +112,12 @@ func goldenWorkspace(t *testing.T, dir string) {
 	if r, err := p.MoveWorkspace(ctx, goldenCleanMove("wm"), predecessorHead); err != nil || !r.Issued {
 		t.Fatalf("clean move of wm: %+v %v", r, err)
 	}
-	now = now.Add(grantTTL + grantTTL/2 + goldenWorkspaceSkew)
+	// The master restarts half a lease after the issue, so the forced move's
+	// barrier is the same instant on v1.0.0 (the persisted issue+1.5*TTL) and
+	// today (the restart floor, restart+TTL): wm's lost range is the same file.
+	now = now.Add(grantTTL / 2)
+	p = goldenWorkspacePublisher(store, &now)
+	now = now.Add(grantTTL + goldenWorkspaceSkew)
 	if r, err := p.MoveWorkspace(ctx, goldenForcedMove("wm"), predecessorHead); err != nil || !r.Issued {
 		t.Fatalf("forced move of wm: %+v %v", r, err)
 	}

@@ -27,7 +27,8 @@ func (s *slowLeaseStore) Put(r DurableRecord) error {
 
 // A renewal of a live lease must not wait for the authority store's fsync:
 // the host's renewal RPC times out after 2 s, so a slower store write on the
-// renewal path turns into a host fence and a volume shutdown (issue #205).
+// renewal path turns into a host fence and a volume shutdown (issue #205). A
+// renewal writes nothing, so it never reaches the stalled store.
 func TestWorkspaceRenewalDoesNotWaitForSlowStore(t *testing.T) {
 	disk, _ := newTempStore(t)
 	slow := &slowLeaseStore{AuthorityStore: disk}
@@ -57,8 +58,8 @@ func TestWorkspaceRenewalDoesNotWaitForSlowStore(t *testing.T) {
 		t.Fatalf("renewal of a live lease took %s behind a 2.5 s store write; the host's renewal RPC times out at 2 s", took.Round(time.Millisecond))
 	}
 	t.Logf("renewal took %s", took)
-	if slow.puts.Load() == 0 {
-		t.Fatal("no lease write went through the 2.5 s stall: the test did not exercise it")
+	if slow.puts.Load() != 0 {
+		t.Fatalf("a renewal of a live lease wrote %d lease records; it writes nothing", slow.puts.Load())
 	}
 }
 
@@ -113,8 +114,8 @@ func TestWorkspaceConcurrentRenewalsDoNotSerializeOnStore(t *testing.T) {
 		t.Fatalf("slowest of %d concurrent renewals took %s (all: %v); renewals serialize behind each other's store writes", n, slowest.Round(time.Millisecond), took)
 	}
 	t.Logf("slowest of %d concurrent renewals took %s", n, slowest)
-	if slow.puts.Load() == 0 {
-		t.Fatal("no lease write went through the 0.5 s stall: the test did not exercise it")
+	if slow.puts.Load() != 0 {
+		t.Fatalf("renewals of live leases wrote %d lease records; they write nothing", slow.puts.Load())
 	}
 }
 
