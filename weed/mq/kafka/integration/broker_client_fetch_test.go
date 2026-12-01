@@ -3,6 +3,7 @@ package integration
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -31,12 +32,15 @@ func TestFetchMessagesStatelessReadErrorKeepsOffset(t *testing.T) {
 		cancel()
 		if err == nil {
 			t.Errorf("code %d: fetch at 10 returned %d records from a failed read", code, len(records))
+		} else if !strings.Contains(err.Error(), "disk read failed") {
+			t.Errorf("code %d: error %v does not carry the broker's read failure", code, err)
+		}
+		if code == 56 && !errors.Is(err, ErrKafkaStorageError) {
+			t.Errorf("code %d: error %v is not a storage error", code, err)
 		}
 		mu.Lock()
-		for _, offset := range asked {
-			if offset != 10 {
-				t.Errorf("code %d: refetched at %d after a read error at 10", code, offset)
-			}
+		if len(asked) != 1 || asked[0] != 10 {
+			t.Errorf("code %d: broker was asked for %v, want one fetch at 10", code, asked)
 		}
 		mu.Unlock()
 	}
