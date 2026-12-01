@@ -68,14 +68,24 @@ func dropStored(held []*filer_pb.LogEntry, offset int64) []*filer_pb.LogEntry {
 // since the leader acks only what this follower holds.
 func (b *MessageQueueBroker) takeOverPartition(t topic.Topic, p topic.Partition, init *mq_pb.PublishFollowMeRequest_InitMessage, held []*filer_pb.LogEntry) {
 	ctx := context.Background()
-	fence, err := b.takeOverPartitionFence(ctx, t, p, init.Epoch, init.Leader)
-	if err != nil {
+	if b.ctx != nil {
+		ctx = b.ctx
+	}
+	// these entries may be the only copy left, so a filer error is retried until the fence moves on
+	var fence *topic.PartitionFence
+	if err := retryLogWrite(ctx, topic.PartitionFencePath(t, p), func() (err error) {
+		fence, err = b.takeOverPartitionFence(ctx, t, p, init.Epoch, init.Leader)
+		return err
+	}); err != nil {
 		glog.V(0).Infof("not taking over %v %v epoch %d: %v", t, p, init.Epoch, err)
 		return
 	}
 	// with the fence moved, nothing else adds to what is stored
-	_, highWaterMark, err := b.getOffsetRangeFromChunkMetadata(t, p)
-	if err != nil {
+	var highWaterMark int64
+	if err := retryLogWrite(ctx, topic.PartitionDir(t, p), func() (err error) {
+		_, highWaterMark, err = b.getOffsetRangeFromChunkMetadata(t, p)
+		return err
+	}); err != nil {
 		glog.Errorf("take over %v %v epoch %d: %v", t, p, init.Epoch, err)
 		return
 	}

@@ -46,6 +46,8 @@ type fencingFiler struct {
 	lagging map[string]*filer_pb.Entry
 	// lookups wait for their caller to give up, as a stalled filer does
 	stalled bool
+	// listings fail this many times, as a filer that is briefly unavailable does
+	failLists int
 	// runs under the lock before a transaction applies, to interleave another writer
 	beforeApply func()
 	volume      *httptest.Server
@@ -56,6 +58,11 @@ type fencingFiler struct {
 
 func (f *fencingFiler) ListEntries(req *filer_pb.ListEntriesRequest, stream filer_pb.SeaweedFiler_ListEntriesServer) error {
 	f.mu.Lock()
+	if f.failLists > 0 {
+		f.failLists--
+		f.mu.Unlock()
+		return status.Error(codes.Unavailable, "filer unavailable")
+	}
 	var names []string
 	children := map[string]*filer_pb.Entry{}
 	for path, entry := range f.entries {

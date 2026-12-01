@@ -335,3 +335,30 @@ func rangeExtended(min, max int64) map[string][]byte {
 		mq.ExtendedAttrOffsetMax: binary.BigEndian.AppendUint64(nil, uint64(max)),
 	}
 }
+
+// A follower whose filer briefly fails keeps the only copy of what the leader had
+// not stored and retries, rather than give up the takeover.
+func TestFollowerTakeoverRetriesAFilerError(t *testing.T) {
+	f, follower := newFencingFiler(t)
+	leaderAddr := "127.0.0.1:18888"
+	fencePath := topic.PartitionFencePath(fenceTestTopic, fenceTestPartition)
+	dir := topic.PartitionDir(fenceTestTopic, fenceTestPartition)
+	f.put(fencePath, fenceAt(leaderAddr, "1", time.Now().Unix(), false))
+	f.put(dir+"/"+topic.LogFileName(time.Now(), 0), &filer_pb.Entry{Name: topic.LogFileName(time.Now(), 0), Attributes: &filer_pb.FuseAttributes{}, Extended: rangeExtended(0, 4)})
+	f.mu.Lock()
+	f.failLists = 2
+	f.mu.Unlock()
+
+	var held []*filer_pb.LogEntry
+	for offset := int64(0); offset < 10; offset++ {
+		held = append(held, &filer_pb.LogEntry{TsNs: time.Now().UnixNano(), Key: []byte("k"), Data: []byte("v"), Offset: offset})
+	}
+	follower.takeOverPartition(fenceTestTopic, fenceTestPartition, &mq_pb.PublishFollowMeRequest_InitMessage{Epoch: 1, Leader: leaderAddr}, held)
+
+	if !fenceSealed(f.entry(fencePath)) {
+		t.Fatal("follower gave up the takeover")
+	}
+	if stored, want := storedRanges(f, dir), []string{"0-4", "5-9"}; fmt.Sprint(stored) != fmt.Sprint(want) {
+		t.Fatalf("stored ranges %v, want %v", stored, want)
+	}
+}
