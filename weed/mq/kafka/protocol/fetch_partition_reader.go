@@ -296,7 +296,8 @@ func (pr *partitionReader) readRecords(ctx context.Context, fromOffset int64, ma
 	if fallbackErr != nil {
 		glog.Errorf("[%s] CRITICAL: Both multi-batch AND fallback failed for %s[%d] offset=%d: %v",
 			pr.connCtx.ConnectionID, pr.topicName, pr.partitionID, fromOffset, fallbackErr)
-		return []byte{}, fromOffset, fallbackErr
+		// keep the first read's storage error, so a failed fallback cannot hide it
+		return []byte{}, fromOffset, errors.Join(err, fallbackErr)
 	}
 
 	if len(smqRecords) > 0 {

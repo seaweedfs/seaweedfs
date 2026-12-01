@@ -15,6 +15,8 @@ type storageErrorMQHandler struct {
 	FastMockHandler
 	mu    sync.Mutex
 	asked []int64
+	// answers reads after the first, as a fallback read that fails another way
+	laterErr error
 }
 
 func (h *storageErrorMQHandler) GetLatestOffset(topic string, partition int32) (int64, error) {
@@ -24,12 +26,23 @@ func (h *storageErrorMQHandler) GetLatestOffset(topic string, partition int32) (
 func (h *storageErrorMQHandler) GetStoredRecords(ctx context.Context, topic string, partition int32, fromOffset int64, maxRecords int) ([]integration.SMQRecord, error) {
 	h.mu.Lock()
 	h.asked = append(h.asked, fromOffset)
+	later := len(h.asked) > 1
 	h.mu.Unlock()
+	if later && h.laterErr != nil {
+		return nil, h.laterErr
+	}
 	return nil, fmt.Errorf("failed to fetch records: %w: disk read failed", integration.ErrKafkaStorageError)
 }
 
 func TestFetchReportsBrokerStorageError(t *testing.T) {
-	mq := &storageErrorMQHandler{FastMockHandler: FastMockHandler{topics: []string{"events"}}}
+	t.Run("every read", func(t *testing.T) { checkFetchReportsStorageError(t, nil) })
+	t.Run("fallback fails another way", func(t *testing.T) {
+		checkFetchReportsStorageError(t, fmt.Errorf("connection reset"))
+	})
+}
+
+func checkFetchReportsStorageError(t *testing.T, laterErr error) {
+	mq := &storageErrorMQHandler{FastMockHandler: FastMockHandler{topics: []string{"events"}}, laterErr: laterErr}
 	h := &Handler{seaweedMQHandler: mq}
 	connCtx := &ConnectionContext{ConnectionID: "test"}
 	ctx, cancel := context.WithCancel(context.WithValue(context.Background(), connContextKey, connCtx))
