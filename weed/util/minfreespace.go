@@ -46,28 +46,12 @@ func (s MinFreeSpace) IsLow(freeBytes uint64, freePercent float32) (yes bool, de
 }
 
 // MinFreeSpaceReleaseMarginPercent is how far above the limit, in percent of
-// the disk's capacity, free space must climb before a location that went low
-// is writable again. See IsLowFrom.
+// the disk, free space must climb before a low location is writable again.
 const MinFreeSpaceReleaseMarginPercent = 1
 
-// IsLowFrom is IsLow for a location that remembers its previous verdict.
-//
-// A location that is not low goes low exactly where IsLow says. A location
-// that is already low stays low until free space is at least
-// MinFreeSpaceReleaseMarginPercent of the disk above the limit, for a
-// percentage limit and a byte limit alike. Without the margin, a disk whose
-// free space hovers at the limit (writes use space, deletes and vacuum give a
-// little back) is flipped between read-only and writable by every check, and
-// each flip is a failed write for a client that was assigned a volume just
-// before it turned read-only.
-//
-// The margin is 1% of the disk. What moves free space across the limit within
-// one check interval (a minute) is a vacuum, a volume copy or a burst of
-// writes, each about one volume (30 GB by default) at most; 1% of a multi-TB
-// disk is about that much, so a swing of that size does not clear the state,
-// while an ordinary cleanup that frees a few volumes does. Taking it from the
-// disk rather than from the limit keeps it the same for percentage and byte
-// limits.
+// IsLowFrom is IsLow with memory: a location that was low stays low until free
+// space is MinFreeSpaceReleaseMarginPercent of the disk above the limit, so a
+// disk hovering at the limit does not flip read-only on every check.
 func (s MinFreeSpace) IsLowFrom(wasLow bool, freeBytes, totalBytes uint64, freePercent float32) (yes bool, desc string) {
 	yes, desc = s.IsLow(freeBytes, freePercent)
 	if !wasLow || yes {

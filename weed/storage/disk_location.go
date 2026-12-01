@@ -72,8 +72,7 @@ type DiskLocation struct {
 	loadGuard func(vid needle.VolumeId) (release func(), skip bool)
 
 	isDiskSpaceLow atomic.Bool
-	// lowVerdict is the last verdict a reading with space values gave; the
-	// hysteresis in updateDiskSpaceLow starts from it, not from isDiskSpaceLow.
+	// lowVerdict: last verdict from a reading with space values.
 	lowVerdict        atomic.Bool
 	isDiskUnavailable atomic.Bool
 	// readOnlyMount: dir or idxDir is on a read-only filesystem. Volumes load
@@ -810,19 +809,9 @@ func (l *DiskLocation) UnUsedSpace(volumeSizeLimit uint64) (unUsedSpace uint64) 
 	return
 }
 
-// updateDiskSpaceLow sets the low-disk flag from a disk reading and returns the
-// verdict with its description. A location that is low stays low until free
-// space is clear of the limit by a margin (MinFreeSpace.IsLowFrom), so a disk
-// hovering at the limit does not flip its volumes between read-only and
-// writable on every check. The disk check goroutine is the only writer of the
-// flag, so the previous verdict read here is the last one made; every other
-// goroutine only loads it.
-//
-// A reading without space values (All is 0: statfs failed or timed out before
-// any good reading was cached) is judged by IsLow alone, as it always was, and
-// does not touch the remembered verdict. Otherwise that verdict, which no real
-// reading showed, would keep a healthy disk read-only until its free space
-// cleared the margin.
+// updateDiskSpaceLow applies MinFreeSpace.IsLowFrom to a reading. Only the
+// disk check goroutine writes the flag. A reading without space values (All
+// is 0) is judged by IsLow alone and leaves the remembered verdict alone.
 func (l *DiskLocation) updateDiskSpaceLow(s *volume_server_pb.DiskStatus) (isLow bool, desc string) {
 	if s.All == 0 {
 		isLow, desc = l.MinFreeSpace.IsLow(s.Free, s.PercentFree)
