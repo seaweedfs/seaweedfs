@@ -3,11 +3,11 @@ package integration
 import (
 	"context"
 	"fmt"
-	"sync"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/mq/pub_balancer"
+	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/mq_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/schema_pb"
 )
@@ -18,25 +18,6 @@ func (bc *BrokerClient) PublishRecord(ctx context.Context, topic string, partiti
 	// Check context before starting
 	if err := ctx.Err(); err != nil {
 		return 0, fmt.Errorf("context cancelled before publish: %w", err)
-	}
-
-	session, err := bc.getOrCreatePublisher(topic, partition)
-	if err != nil {
-		return 0, err
-	}
-
-	if session.Stream == nil {
-		return 0, fmt.Errorf("publisher session stream cannot be nil")
-	}
-
-	// CRITICAL: Lock to prevent concurrent Send/Recv causing response mix-ups
-	// Without this, two concurrent publishes can steal each other's offsets
-	session.mu.Lock()
-	defer session.mu.Unlock()
-
-	// Check context after acquiring lock
-	if err := ctx.Err(); err != nil {
-		return 0, fmt.Errorf("context cancelled after lock: %w", err)
 	}
 
 	// Send data message using broker API format
@@ -60,55 +41,9 @@ func (bc *BrokerClient) PublishRecord(ctx context.Context, topic string, partiti
 	glog.V(1).Infof("[PUBLISH] topic=%s partition=%d key=%s valueLen=%d valuePreview=%q timestamp=%d",
 		topic, partition, string(key), len(value), valuePreview, timestamp)
 
-	// CRITICAL: Use a goroutine with context checking to enforce timeout
-	// gRPC streams may not respect context deadlines automatically
-	// We need to monitor the context and timeout the operation if needed
-	sendErrChan := make(chan error, 1)
-	go func() {
-		sendErrChan <- session.Stream.Send(&mq_pb.PublishMessageRequest{
-			Message: &mq_pb.PublishMessageRequest_Data{
-				Data: dataMsg,
-			},
-		})
-	}()
-
-	select {
-	case err := <-sendErrChan:
-		if err != nil {
-			return 0, fmt.Errorf("failed to send data: %v", err)
-		}
-	case <-ctx.Done():
-		return 0, fmt.Errorf("context cancelled while sending: %w", ctx.Err())
-	}
-
-	// Read acknowledgment with context timeout enforcement
-	recvErrChan := make(chan interface{}, 1)
-	go func() {
-		resp, err := session.Stream.Recv()
-		if err != nil {
-			recvErrChan <- err
-		} else {
-			recvErrChan <- resp
-		}
-	}()
-
-	var resp *mq_pb.PublishMessageResponse
-	select {
-	case result := <-recvErrChan:
-		if err, isErr := result.(error); isErr {
-			return 0, fmt.Errorf("failed to receive ack: %v", err)
-		}
-		resp = result.(*mq_pb.PublishMessageResponse)
-	case <-ctx.Done():
-		return 0, fmt.Errorf("context cancelled while receiving: %w", ctx.Err())
-	}
-
-	// Handle structured broker errors
-	if kafkaErrorCode, errorMsg, handleErr := HandleBrokerResponse(resp); handleErr != nil {
-		return 0, handleErr
-	} else if kafkaErrorCode != 0 {
-		// Return error with Kafka error code information for better debugging
-		return 0, fmt.Errorf("broker error (Kafka code %d): %s", kafkaErrorCode, errorMsg)
+	resp, err := bc.publishData(ctx, topic, partition, dataMsg)
+	if err != nil {
+		return 0, err
 	}
 
 	// Use the assigned offset from SMQ, not the timestamp
@@ -124,24 +59,6 @@ func (bc *BrokerClient) PublishRecordValue(ctx context.Context, topic string, pa
 		return 0, fmt.Errorf("context cancelled before publish: %w", err)
 	}
 
-	session, err := bc.getOrCreatePublisher(topic, partition)
-	if err != nil {
-		return 0, err
-	}
-
-	if session.Stream == nil {
-		return 0, fmt.Errorf("publisher session stream cannot be nil")
-	}
-
-	// CRITICAL: Lock to prevent concurrent Send/Recv causing response mix-ups
-	session.mu.Lock()
-	defer session.mu.Unlock()
-
-	// Check context after acquiring lock
-	if err := ctx.Err(); err != nil {
-		return 0, fmt.Errorf("context cancelled after lock: %w", err)
-	}
-
 	// Send data message with RecordValue in the Value field
 	dataMsg := &mq_pb.DataMessage{
 		Key:   key,
@@ -149,78 +66,114 @@ func (bc *BrokerClient) PublishRecordValue(ctx context.Context, topic string, pa
 		TsNs:  timestamp,
 	}
 
-	if err := session.Stream.Send(&mq_pb.PublishMessageRequest{
-		Message: &mq_pb.PublishMessageRequest_Data{
-			Data: dataMsg,
-		},
-	}); err != nil {
-		return 0, fmt.Errorf("failed to send RecordValue data: %v", err)
-	}
-
-	// Read acknowledgment
-	resp, err := session.Stream.Recv()
+	resp, err := bc.publishData(ctx, topic, partition, dataMsg)
 	if err != nil {
-		return 0, fmt.Errorf("failed to receive RecordValue ack: %v", err)
-	}
-
-	// Handle structured broker errors
-	if kafkaErrorCode, errorMsg, handleErr := HandleBrokerResponse(resp); handleErr != nil {
-		return 0, handleErr
-	} else if kafkaErrorCode != 0 {
-		// Return error with Kafka error code information for better debugging
-		return 0, fmt.Errorf("RecordValue broker error (Kafka code %d): %s", kafkaErrorCode, errorMsg)
+		return 0, fmt.Errorf("RecordValue: %w", err)
 	}
 
 	// Use the assigned offset from SMQ, not the timestamp
 	return resp.AssignedOffset, nil
 }
 
-// getOrCreatePublisher gets or creates a publisher stream for a topic-partition
-func (bc *BrokerClient) getOrCreatePublisher(topic string, partition int32) (*BrokerPublisherSession, error) {
+// publishData sends one message on the partition's publish stream and waits for its ack.
+// A call that fails or is cancelled drops the session, so a late ack never answers the next call.
+func (bc *BrokerClient) publishData(ctx context.Context, topic string, partition int32, dataMsg *mq_pb.DataMessage) (*mq_pb.PublishMessageResponse, error) {
 	key := fmt.Sprintf("%s-%d", topic, partition)
-
-	// Try to get existing publisher
-	bc.publishersLock.RLock()
-	if session, exists := bc.publishers[key]; exists {
-		bc.publishersLock.RUnlock()
-		return session, nil
+	bc.publishersLock.Lock()
+	if bc.publishGates == nil {
+		bc.publishGates = make(map[string]chan struct{})
 	}
-	bc.publishersLock.RUnlock()
+	gate := bc.publishGates[key]
+	if gate == nil {
+		gate = make(chan struct{}, 1)
+		bc.publishGates[key] = gate
+	}
+	bc.publishersLock.Unlock()
+	// Serialize both setup and Send/Recv. A caller waiting behind a stalled
+	// publish must be able to leave without cancelling the other caller.
+	select {
+	case gate <- struct{}{}:
+		defer func() { <-gate }()
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-bc.ctx.Done():
+		return nil, bc.ctx.Err()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	session, err := bc.getOrCreatePublisher(ctx, key, topic, partition)
+	if err != nil {
+		return nil, err
+	}
 
-	// CRITICAL FIX: Prevent multiple concurrent attempts to create the same publisher
-	// Use a creation lock that is specific to each topic-partition pair
-	// This ensures only ONE goroutine tries to create/initialize for each publisher
-	if bc.publisherCreationLocks == nil {
-		bc.publishersLock.Lock()
-		if bc.publisherCreationLocks == nil {
-			bc.publisherCreationLocks = make(map[string]*sync.Mutex)
+	// gRPC stream calls ignore ctx, so wait for them here and drop the stream on cancel
+	type result struct {
+		resp *mq_pb.PublishMessageResponse
+		err  error
+	}
+	done := make(chan result, 1)
+	go func() {
+		if err := session.Stream.Send(&mq_pb.PublishMessageRequest{
+			Message: &mq_pb.PublishMessageRequest_Data{
+				Data: dataMsg,
+			},
+		}); err != nil {
+			done <- result{err: fmt.Errorf("failed to send data: %w", err)}
+			return
 		}
-		bc.publishersLock.Unlock()
-	}
-
-	bc.publishersLock.RLock()
-	creationLock, exists := bc.publisherCreationLocks[key]
-	if !exists {
-		// Need to create a creation lock for this topic-partition
-		bc.publishersLock.RUnlock()
-		bc.publishersLock.Lock()
-		// Double-check if someone else created it
-		if lock, exists := bc.publisherCreationLocks[key]; exists {
-			creationLock = lock
-		} else {
-			creationLock = &sync.Mutex{}
-			bc.publisherCreationLocks[key] = creationLock
+		resp, err := session.Stream.Recv()
+		if err != nil {
+			err = fmt.Errorf("failed to receive ack: %w", err)
 		}
-		bc.publishersLock.Unlock()
-	} else {
-		bc.publishersLock.RUnlock()
+		done <- result{resp: resp, err: err}
+	}()
+
+	select {
+	case r := <-done:
+		if r.err != nil {
+			bc.dropPublisher(session)
+			bc.invalidatePartitionAssignment(topic)
+			return nil, fmt.Errorf("%w: %v", ErrNotLeaderOrFollower, r.err)
+		}
+		if kafkaErrorCode, errorMsg, _ := HandleBrokerResponse(r.resp); kafkaErrorCode != 0 {
+			// the broker ends the stream after an error response
+			bc.dropPublisher(session)
+			return nil, bc.brokerResponseError(topic, kafkaErrorCode, errorMsg)
+		}
+		return r.resp, nil
+	case <-ctx.Done():
+		bc.dropPublisher(session)
+		return nil, fmt.Errorf("context cancelled while publishing: %w", ctx.Err())
 	}
+}
 
-	// Acquire the creation lock - only ONE goroutine will proceed
-	creationLock.Lock()
-	defer creationLock.Unlock()
+// brokerResponseError wraps ErrNotLeaderOrFollower when the code says the leader moved or is unreachable.
+func (bc *BrokerClient) brokerResponseError(topic string, kafkaErrorCode int16, errorMsg string) error {
+	if leaderUnavailable(kafkaErrorCode) {
+		bc.invalidatePartitionAssignment(topic)
+		return fmt.Errorf("%w: broker error (Kafka code %d): %s", ErrNotLeaderOrFollower, kafkaErrorCode, errorMsg)
+	}
+	return fmt.Errorf("broker error (Kafka code %d): %s", kafkaErrorCode, errorMsg)
+}
 
-	// Double-check if publisher was created while we were waiting for the lock
+// dropPublisher retires a session so the next publish to its partition opens a fresh stream.
+func (bc *BrokerClient) dropPublisher(session *BrokerPublisherSession) {
+	if session.cancel != nil {
+		session.cancel()
+	}
+	key := fmt.Sprintf("%s-%d", session.Topic, session.Partition)
+	bc.publishersLock.Lock()
+	if bc.publishers[key] == session {
+		delete(bc.publishers, key)
+	}
+	bc.publishersLock.Unlock()
+}
+
+// getOrCreatePublisher gets or creates a publisher stream for a topic-partition
+// ctx bounds only opening the stream; the session outlives the call.
+func (bc *BrokerClient) getOrCreatePublisher(ctx context.Context, key, topic string, partition int32) (*BrokerPublisherSession, error) {
+	// The caller holds the publish gate for this partition.
 	bc.publishersLock.RLock()
 	if session, exists := bc.publishers[key]; exists {
 		bc.publishersLock.RUnlock()
@@ -229,15 +182,29 @@ func (bc *BrokerClient) getOrCreatePublisher(topic string, partition int32) (*Br
 	bc.publishersLock.RUnlock()
 
 	// Create the stream
-	stream, err := bc.client.PublishMessage(bc.ctx)
-	if err != nil {
-		return nil, fmt.Errorf("failed to create publish stream: %v", err)
+	streamCtx, cancel := context.WithCancel(bc.ctx)
+	stopSetupCancel := context.AfterFunc(ctx, cancel)
+	fail := func(err error) error {
+		stopSetupCancel()
+		cancel()
+		if ctx.Err() != nil {
+			return fmt.Errorf("context cancelled while opening publish stream: %w", ctx.Err())
+		}
+		bc.invalidatePartitionAssignment(topic)
+		return err
 	}
-
-	// Get the actual partition assignment from the broker
-	actualPartition, err := bc.getActualPartitionAssignment(topic, partition)
+	actualPartition, leader, err := bc.getActualPartitionAssignment(streamCtx, topic, partition)
 	if err != nil {
-		return nil, fmt.Errorf("failed to get actual partition assignment: %v", err)
+		return nil, fail(fmt.Errorf("failed to get actual partition assignment: %w", err))
+	}
+	var stream mq_pb.SeaweedMessaging_PublishMessageClient
+	err = bc.withLeaderClient(leader, func(client mq_pb.SeaweedMessagingClient) error {
+		var streamErr error
+		stream, streamErr = client.PublishMessage(streamCtx)
+		return streamErr
+	})
+	if err != nil {
+		return nil, fail(fmt.Errorf("%w: failed to create publish stream to %s: %v", ErrNotLeaderOrFollower, leader, err))
 	}
 
 	// Send init message
@@ -254,30 +221,49 @@ func (bc *BrokerClient) getOrCreatePublisher(topic string, partition int32) (*Br
 			},
 		},
 	}); err != nil {
-		return nil, fmt.Errorf("failed to send init message: %v", err)
+		return nil, fail(fmt.Errorf("%w: failed to send init message: %v", ErrNotLeaderOrFollower, err))
 	}
 
 	// Consume the "hello" message sent by broker after init
 	helloResp, err := stream.Recv()
 	if err != nil {
-		return nil, fmt.Errorf("failed to receive hello message: %v", err)
+		return nil, fail(fmt.Errorf("%w: failed to receive hello message: %v", ErrNotLeaderOrFollower, err))
 	}
-	if helloResp.ErrorCode != 0 {
-		return nil, fmt.Errorf("broker init error (code %d): %s", helloResp.ErrorCode, helloResp.Error)
+	if kafkaErrorCode, errorMsg, _ := HandleBrokerResponse(helloResp); kafkaErrorCode != 0 {
+		stopSetupCancel()
+		cancel()
+		return nil, fmt.Errorf("broker init: %w", bc.brokerResponseError(topic, kafkaErrorCode, errorMsg))
+	}
+	if !stopSetupCancel() {
+		return nil, fmt.Errorf("context cancelled while opening publish stream: %w", ctx.Err())
 	}
 
 	session := &BrokerPublisherSession{
 		Topic:     topic,
 		Partition: partition,
 		Stream:    stream,
+		cancel:    cancel,
 	}
 
 	// Store in the map under the publishersLock
 	bc.publishersLock.Lock()
+	if err := bc.ctx.Err(); err != nil {
+		bc.publishersLock.Unlock()
+		cancel()
+		return nil, err
+	}
 	bc.publishers[key] = session
 	bc.publishersLock.Unlock()
 
 	return session, nil
+}
+
+// withLeaderClient runs fn against the partition's leader, or the gateway's broker when the leader is unknown.
+func (bc *BrokerClient) withLeaderClient(leader string, fn func(mq_pb.SeaweedMessagingClient) error) error {
+	if leader == "" || pb.ServerAddress(leader).Equals(pb.ServerAddress(bc.brokerAddress)) {
+		return fn(bc.client)
+	}
+	return pb.WithBrokerGrpcClient(false, leader, bc.grpcDialOption, fn)
 }
 
 // ClosePublisher closes a specific publisher session
@@ -292,16 +278,16 @@ func (bc *BrokerClient) ClosePublisher(topic string, partition int32) error {
 		return nil // Already closed or never existed
 	}
 
-	if session.Stream != nil {
-		session.Stream.CloseSend()
+	if session.cancel != nil {
+		session.cancel()
 	}
 	delete(bc.publishers, key)
 	return nil
 }
 
-// getActualPartitionAssignment looks up the actual partition assignment from the broker configuration
+// getActualPartitionAssignment looks up the actual partition assignment and its leader broker
 // Uses cache to avoid expensive LookupTopicBrokers calls on every fetch (13.5% CPU overhead!)
-func (bc *BrokerClient) getActualPartitionAssignment(topic string, kafkaPartition int32) (*schema_pb.Partition, error) {
+func (bc *BrokerClient) getActualPartitionAssignment(ctx context.Context, topic string, kafkaPartition int32) (*schema_pb.Partition, string, error) {
 	// Check cache first
 	bc.partitionAssignmentCacheMu.RLock()
 	if entry, found := bc.partitionAssignmentCache[topic]; found {
@@ -317,18 +303,18 @@ func (bc *BrokerClient) getActualPartitionAssignment(topic string, kafkaPartitio
 
 	// Cache miss or expired - lookup from broker
 	glog.V(4).Infof("Partition assignment cache MISS for topic %s, calling LookupTopicBrokers", topic)
-	lookupResp, err := bc.client.LookupTopicBrokers(bc.ctx, &mq_pb.LookupTopicBrokersRequest{
+	lookupResp, err := bc.client.LookupTopicBrokers(ctx, &mq_pb.LookupTopicBrokersRequest{
 		Topic: &schema_pb.Topic{
 			Namespace: "kafka",
 			Name:      topic,
 		},
 	})
 	if err != nil {
-		return nil, fmt.Errorf("failed to lookup topic brokers: %v", err)
+		return nil, "", fmt.Errorf("failed to lookup topic brokers: %w", err)
 	}
 
 	if len(lookupResp.BrokerPartitionAssignments) == 0 {
-		return nil, fmt.Errorf("no partition assignments found for topic %s", topic)
+		return nil, "", fmt.Errorf("no partition assignments found for topic %s", topic)
 	}
 
 	// Cache the assignments
@@ -344,11 +330,17 @@ func (bc *BrokerClient) getActualPartitionAssignment(topic string, kafkaPartitio
 	return bc.findPartitionInAssignments(topic, kafkaPartition, lookupResp.BrokerPartitionAssignments)
 }
 
-// findPartitionInAssignments finds the SeaweedFS partition for a given Kafka partition ID
-func (bc *BrokerClient) findPartitionInAssignments(topic string, kafkaPartition int32, assignments []*mq_pb.BrokerPartitionAssignment) (*schema_pb.Partition, error) {
+func (bc *BrokerClient) invalidatePartitionAssignment(topic string) {
+	bc.partitionAssignmentCacheMu.Lock()
+	delete(bc.partitionAssignmentCache, topic)
+	bc.partitionAssignmentCacheMu.Unlock()
+}
+
+// findPartitionInAssignments finds the SeaweedFS partition and its leader for a given Kafka partition ID
+func (bc *BrokerClient) findPartitionInAssignments(topic string, kafkaPartition int32, assignments []*mq_pb.BrokerPartitionAssignment) (*schema_pb.Partition, string, error) {
 	totalPartitions := int32(len(assignments))
 	if kafkaPartition >= totalPartitions {
-		return nil, fmt.Errorf("kafka partition %d out of range, topic %s has %d partitions",
+		return nil, "", fmt.Errorf("kafka partition %d out of range, topic %s has %d partitions",
 			kafkaPartition, topic, totalPartitions)
 	}
 
@@ -379,7 +371,7 @@ func (bc *BrokerClient) findPartitionInAssignments(topic string, kafkaPartition 
 			glog.V(1).Infof("found matching partition assignment for %s[%d]: {RingSize: %d, RangeStart: %d, RangeStop: %d, UnixTimeNs: %d}",
 				topic, kafkaPartition, assignment.Partition.RingSize, assignment.Partition.RangeStart,
 				assignment.Partition.RangeStop, assignment.Partition.UnixTimeNs)
-			return assignment.Partition, nil
+			return assignment.Partition, assignment.LeaderBroker, nil
 		}
 	}
 
@@ -394,6 +386,6 @@ func (bc *BrokerClient) findPartitionInAssignments(topic string, kafkaPartition 
 		}
 	}
 
-	return nil, fmt.Errorf("no broker assignment found for Kafka partition %d with expected range [%d, %d]",
+	return nil, "", fmt.Errorf("no broker assignment found for Kafka partition %d with expected range [%d, %d]",
 		kafkaPartition, expectedRangeStart, expectedRangeStop)
 }
