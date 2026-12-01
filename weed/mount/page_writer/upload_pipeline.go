@@ -126,7 +126,7 @@ func (up *UploadPipeline) SaveDataAt(p []byte, off int64, isSequential bool, tsN
 
 	// A nil chunk means neither the swap file nor memory can take one: the
 	// write stores nothing.
-	if pageChunk := up.writableChunkLocked(logicChunkIndex, isSequential); pageChunk != nil {
+	for pageChunk := up.writableChunkLocked(logicChunkIndex, isSequential); pageChunk != nil; {
 		n = pageChunk.WriteDataAt(p, off, tsNs)
 		if swapChunk, swapped := pageChunk.(*SwapFileChunk); swapped && n < len(p) {
 			// The swap file refused the write: its disk is full or gone. Carry
@@ -136,8 +136,10 @@ func (up *UploadPipeline) SaveDataAt(p []byte, off int64, isSequential bool, tsN
 				pageChunk = memChunk
 				n = memChunk.WriteDataAt(p, off, tsNs)
 			} else if up.writableChunks[logicChunkIndex] != pageChunk {
-				// Sealed by another writer while a seal released the lock.
-				pageChunk = nil
+				// Sealed by another writer while a seal released the lock:
+				// write again into the chunk now at the index.
+				pageChunk = up.writableChunkLocked(logicChunkIndex, isSequential)
+				continue
 			} else if swapChunk.WrittenSize() == 0 {
 				// Created for this write, it holds nothing: drop it rather than
 				// leave an empty chunk counted against the file's bound, where
@@ -151,6 +153,7 @@ func (up *UploadPipeline) SaveDataAt(p []byte, off int64, isSequential bool, tsN
 		if pageChunk != nil {
 			up.maybeMoveToSealed(pageChunk, logicChunkIndex)
 		}
+		break
 	}
 	if n < len(p) {
 		err = fmt.Errorf("chunk %d stored %d of %d bytes: %w", logicChunkIndex, n, len(p), io.ErrShortWrite)
