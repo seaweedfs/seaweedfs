@@ -315,6 +315,17 @@ func VerifyAssignJwt(filerKey, previousFilerKey SigningKey, token EncodedJwt, fi
 		uint64(requested.Key-base.Key) < uint64(claims.Count)
 }
 
+// AssignProofClaims decodes an assignment proof's claims without verifying
+// it. A client holding a proof uses them to learn when the proof expires and
+// how many file ids it covers; only the filer verifies the proof.
+func AssignProofClaims(token EncodedJwt) (*SeaweedAssignClaims, bool) {
+	claims := &SeaweedAssignClaims{}
+	if _, _, err := jwt.NewParser().ParseUnverified(string(token), claims); err != nil {
+		return nil, false
+	}
+	return claims, true
+}
+
 // FilerJwtProvider signs the credential a filer's HTTP API expects. A nil
 // provider means the process-wide jwt.filer_signing configuration applies.
 type FilerJwtProvider func(isWrite bool) EncodedJwt

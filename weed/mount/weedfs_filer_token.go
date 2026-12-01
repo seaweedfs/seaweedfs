@@ -76,3 +76,15 @@ func filerTokenExpiry(token security.EncodedJwt) time.Time {
 	}
 	return time.Time{}
 }
+
+// filerTokenScoped reports whether the filer scopes the mount's current
+// token, as it does one with path grants or a method list. A token that
+// cannot be read or decoded counts as scoped.
+func (wfs *WFS) filerTokenScoped() bool {
+	token, err := wfs.option.FilerTokenSource(context.Background())
+	if err != nil {
+		return true
+	}
+	claims, ok := security.FilerTokenClaims(token)
+	return !ok || claims.IsScoped() || len(claims.AllowedMethods) > 0
+}

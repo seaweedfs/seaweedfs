@@ -102,14 +102,22 @@ func newStreamMutateMux(wfs *WFS) *streamMutateMux {
 }
 
 // CreateEntry sends a CreateEntryRequest over the stream and waits for the response.
+// The request carries the assignment proofs of the new chunks it stores,
+// released once the filer acknowledged it.
 func (m *streamMutateMux) CreateEntry(ctx context.Context, req *filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error) {
+	proofs := m.wfs.chunkProofs
+	held := proofs.attach(req.GetEntry().GetChunks(), &req.ChunkAuth)
 	resp, err := m.doUnary(ctx, &filer_pb.StreamMutateEntryRequest{
 		Request: &filer_pb.StreamMutateEntryRequest_CreateRequest{CreateRequest: req},
 	})
 	if err != nil {
 		return nil, err
 	}
-	return createEntryFromResponse(resp, req)
+	cr, err := createEntryFromResponse(resp, req)
+	if err == nil && held {
+		proofs.release(req.GetEntry().GetChunks())
+	}
+	return cr, err
 }
 
 // createEntryFromResponse unwraps a create's nested response, mapping its
@@ -146,7 +154,10 @@ func createEntryFromResponse(resp *filer_pb.StreamMutateEntryResponse, req *file
 }
 
 // UpdateEntry sends an UpdateEntryRequest over the stream and waits for the response.
+// Proofs are attached and released as for CreateEntry.
 func (m *streamMutateMux) UpdateEntry(ctx context.Context, req *filer_pb.UpdateEntryRequest) (*filer_pb.UpdateEntryResponse, error) {
+	proofs := m.wfs.chunkProofs
+	held := proofs.attach(req.GetEntry().GetChunks(), &req.ChunkAuth)
 	resp, err := m.doUnary(ctx, &filer_pb.StreamMutateEntryRequest{
 		Request: &filer_pb.StreamMutateEntryRequest_UpdateRequest{UpdateRequest: req},
 	})
@@ -154,6 +165,9 @@ func (m *streamMutateMux) UpdateEntry(ctx context.Context, req *filer_pb.UpdateE
 		return nil, err
 	}
 	if r, ok := resp.Response.(*filer_pb.StreamMutateEntryResponse_UpdateResponse); ok {
+		if held {
+			proofs.release(req.GetEntry().GetChunks())
+		}
 		return r.UpdateResponse, nil
 	}
 	return nil, fmt.Errorf("unexpected response type %T", resp.Response)

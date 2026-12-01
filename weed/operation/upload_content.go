@@ -90,6 +90,11 @@ type UploadResult struct {
 	Gzip       uint32 `json:"gzip,omitempty"`
 	ContentMd5 string `json:"contentMd5,omitempty"`
 	RetryCount int    `json:"-"`
+	// AssignAuth is the assignment proof a filer returned with the volume
+	// assignment UploadWithRetry stored the data under, empty when it sent
+	// none. A filer serving a scoped token stores the chunk in an entry only
+	// when the request presents this proof in chunk_auth.
+	AssignAuth string `json:"-"`
 }
 
 func (uploadResult *UploadResult) ToPbFileChunk(fileId string, offset int64, tsNs int64) *filer_pb.FileChunk {
@@ -368,7 +373,11 @@ func (uploader *Uploader) UploadWithRetry(filerClient filer_pb.FilerClient, assi
 		uploadOption.Md5 = base64.StdEncoding.EncodeToString(util.Md5For(uploadOption.Digest, data))
 	}
 
+	// Each attempt may assign a new file id; only the proof of the one the
+	// data was finally stored under is returned.
+	var assignAuth string
 	fileId, uploadResult, err = uploader.uploadWithRetryData(func() (fileId string, host string, auth security.EncodedJwt, fsync bool, err error) {
+		assignAuth = ""
 		// grpc assign volume
 		if grpcAssignErr := filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
 			assignCtx, assignCancel := context.WithTimeout(context.Background(), assignVolumeTimeout)
@@ -383,6 +392,7 @@ func (uploader *Uploader) UploadWithRetry(filerClient filer_pb.FilerClient, assi
 			}
 
 			fileId, auth = resp.FileId, security.EncodedJwt(resp.Auth)
+			assignAuth = resp.AssignAuth
 			fsync = resp.Fsync
 			loc := resp.Location
 			host = filerClient.AdjustedUrl(loc)
@@ -393,6 +403,9 @@ func (uploader *Uploader) UploadWithRetry(filerClient filer_pb.FilerClient, assi
 		}
 		return
 	}, uploadOption, data)
+	if err == nil && uploadResult != nil {
+		uploadResult.AssignAuth = assignAuth
+	}
 	return
 }
 

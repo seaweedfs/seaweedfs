@@ -377,7 +377,7 @@ func (wfs *WFS) flushMetadataToFiler(ctx context.Context, fh *FileHandle, dir, n
 
 	// no chunk deleter here: a failed fold reports the blobs it saved
 	unfolded := chunks
-	chunks, manifestErr := filer.MaybeManifestize(wfs.saveDataAsChunk(fileFullPath), nil, chunks)
+	chunks, manifestErr := wfs.maybeManifestize(fileFullPath, chunks)
 	if manifestErr != nil {
 		// not good, but should be ok
 		glog.V(0).Infof("MaybeManifestize: %v", manifestErr)

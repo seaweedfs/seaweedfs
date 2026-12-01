@@ -156,7 +156,7 @@ func (wfs *WFS) flushFileMetadata(fh *FileHandle) error {
 	// Try to create manifest chunks for large files
 	// no chunk deleter here: a failed fold reports the blobs it saved
 	unfolded := compactedChunks
-	compactedChunks, manifestErr := filer.MaybeManifestize(wfs.saveDataAsChunk(fileFullPath), nil, compactedChunks)
+	compactedChunks, manifestErr := wfs.maybeManifestize(fileFullPath, compactedChunks)
 	if manifestErr != nil {
 		glog.V(0).Infof("flushFileMetadata MaybeManifestize: %v", manifestErr)
 	}

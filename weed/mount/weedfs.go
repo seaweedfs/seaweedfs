@@ -164,6 +164,9 @@ type Option struct {
 
 type WFS struct {
 	readAuth *ReadAuth
+	// chunkProofs keeps the assignment proofs of uploaded chunks until their
+	// entries are stored; nil without a filer token, which gets none.
+	chunkProofs *chunkProofs
 	// Metadata-only refusal token, detached at final Forget; no live resources retained.
 	writebackContentErrors sync.Map
 	// https://dl.acm.org/doi/fullHtml/10.1145/3310148
@@ -322,6 +325,10 @@ func NewSeaweedFileSystem(option *Option) *WFS {
 		entryValidSec:     1,
 		attrValidSec:      1,
 		dirIdleEvict:      dirIdleEvict,
+	}
+
+	if option.FilerTokenSource != nil {
+		wfs.chunkProofs = newChunkProofs(chunkProofLimit)
 	}
 
 	// With writeback caching, this mount is the single writer. Increase kernel
