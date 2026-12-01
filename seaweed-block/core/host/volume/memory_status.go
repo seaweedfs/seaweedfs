@@ -16,9 +16,7 @@ type ProcessMemoryStatus struct {
 	HeapSysBytes      uint64 // Go heap bytes obtained from the OS (HeapSys)
 	HeapReleasedBytes uint64 // Go heap bytes returned to the OS (HeapReleased)
 	SoftLimitBytes    int64  // the Go soft memory limit in force (flag, GOMEMLIMIT or cgroup-derived default)
-	// SoftLimitFallback says why SoftLimitBytes is the default instead of a
-	// cgroup-derived limit (seam).
-	SoftLimitFallback string `json:",omitempty"`
+	SoftLimitFallback string `json:",omitempty"` // why SoftLimitBytes is the 256 MiB default instead of a cgroup-derived limit (the derivation's error)
 	RSSBytes          uint64 // resident set size from /proc/self/status (VmRSS); 0 off Linux
 	AnonymousRSSBytes uint64 // anonymous resident memory (RssAnon); 0 off Linux
 }
@@ -26,7 +24,7 @@ type ProcessMemoryStatus struct {
 func processMemoryStatus() ProcessMemoryStatus {
 	var m runtime.MemStats
 	runtime.ReadMemStats(&m)
-	out := ProcessMemoryStatus{HeapAllocBytes: m.HeapAlloc, HeapInuseBytes: m.HeapInuse, HeapSysBytes: m.HeapSys, HeapReleasedBytes: m.HeapReleased, SoftLimitBytes: debug.SetMemoryLimit(-1)}
+	out := ProcessMemoryStatus{HeapAllocBytes: m.HeapAlloc, HeapInuseBytes: m.HeapInuse, HeapSysBytes: m.HeapSys, HeapReleasedBytes: m.HeapReleased, SoftLimitBytes: debug.SetMemoryLimit(-1), SoftLimitFallback: SoftLimitFallback()}
 	b, err := os.ReadFile("/proc/self/status")
 	if err != nil {
 		return out
