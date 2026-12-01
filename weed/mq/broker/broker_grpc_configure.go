@@ -90,6 +90,11 @@ func (b *MessageQueueBroker) configureTopic(ctx context.Context, t topic.Topic, 
 			glog.V(0).Infof("existing topic partitions %d: %+v", len(resp.BrokerPartitionAssignments), resp.BrokerPartitionAssignments)
 			return resp, nil
 		}
+		if tableChanged && resp.Table != nil {
+			if err := b.releaseTopicTable(ctx, t, resp.Table); err != nil {
+				return nil, err
+			}
+		}
 		if table != nil && (tableChanged || schemaChanged) {
 			recordType := resp.MessageRecordType
 			if schemaChanged {
@@ -132,6 +137,11 @@ func (b *MessageQueueBroker) configureTopic(ctx context.Context, t topic.Topic, 
 		prevTable = resp.Table
 	}
 	table := requestedTopicTable(request.Table, prevTable)
+	if prevTable != nil && !proto.Equal(table, prevTable) {
+		if err := b.releaseTopicTable(ctx, t, prevTable); err != nil {
+			return nil, err
+		}
+	}
 	if table != nil {
 		if err := b.ensureTopicTable(ctx, t, table, request.MessageRecordType); err != nil {
 			return nil, err

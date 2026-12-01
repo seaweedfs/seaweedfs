@@ -90,6 +90,31 @@ func (b *MessageQueueBroker) ensureTopicTable(ctx context.Context, t topic.Topic
 	return nil
 }
 
+// releaseTopicTable lets topic t leave its table tt, for no table or another
+// one, only while tt holds no snapshot: its history would be stranded with no
+// topic to read or trim it. A table its owner has dropped holds nothing.
+func (b *MessageQueueBroker) releaseTopicTable(ctx context.Context, t topic.Topic, tt *mq_pb.TopicTable) error {
+	bucket, err := s3tables.ParseBucketNameFromARN(tt.TableBucketArn)
+	if err != nil {
+		return status.Errorf(codes.FailedPrecondition, "topic %s table: %v", t, err)
+	}
+	if b.topicTables == nil {
+		return status.Errorf(codes.Unavailable, "no table catalog")
+	}
+	_, metadata, err := b.topicTables.LoadTable(ctx, bucket, []string{tt.Namespace}, tt.Name, "")
+	var tableErr *s3tables.S3TablesError
+	if errors.As(err, &tableErr) && (tableErr.Type == s3tables.ErrCodeNoSuchTable || tableErr.Type == s3tables.ErrCodeNoSuchNamespace || tableErr.Type == s3tables.ErrCodeNoSuchBucket) {
+		return nil
+	}
+	if err != nil {
+		return status.Errorf(codes.FailedPrecondition, "check table %s.%s in table bucket %s before leaving it: %v", tt.Namespace, tt.Name, bucket, err)
+	}
+	if n := len(metadata.Snapshots()); n > 0 {
+		return status.Errorf(codes.FailedPrecondition, "table %s.%s in table bucket %s holds topic %s's history in %d snapshots, so the topic cannot leave it", tt.Namespace, tt.Name, bucket, t, n)
+	}
+	return nil
+}
+
 func isNoSuchTable(err error) bool {
 	var tableErr *s3tables.S3TablesError
 	return errors.As(err, &tableErr) && tableErr.Type == s3tables.ErrCodeNoSuchTable

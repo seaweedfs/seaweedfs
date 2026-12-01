@@ -2,8 +2,10 @@ package broker
 
 import (
 	"context"
+	"encoding/json"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/apache/iceberg-go"
 	"github.com/apache/iceberg-go/table"
@@ -26,22 +28,75 @@ const (
 
 var testRecordType = schema.RecordTypeBegin().WithField("id", schema.TypeInt64).WithField("body", schema.TypeString).RecordTypeEnd()
 
+// testTables is the catalog withTableBucket gives a broker.
+type testTables struct {
+	*icebergcatalog.Server
+	admin  *s3tables.Manager
+	client *s3tables.ManagerClient
+}
+
 // withTableBucket gives b a catalog over an in-memory filer holding table
-// bucket history with namespace mq, and returns that catalog.
-func withTableBucket(t *testing.T, b *MessageQueueBroker) *icebergcatalog.Server {
+// bucket history with namespace mq.
+func withTableBucket(t *testing.T, b *MessageQueueBroker) *testTables {
 	t.Helper()
 	filer := s3tablestest.Start(t)
-	admin := s3tables.NewManager()
-	admin.SetTrusted(true)
-	client := s3tables.NewManagerClient(filer.Client)
-	if err := admin.Execute(t.Context(), client, "CreateTableBucket", &s3tables.CreateTableBucketRequest{Name: testTableBucket, Format: s3tables.FormatIceberg}, nil, ""); err != nil {
+	tables := &testTables{admin: s3tables.NewManager(), client: s3tables.NewManagerClient(filer.Client)}
+	tables.admin.SetTrusted(true)
+	if err := tables.admin.Execute(t.Context(), tables.client, "CreateTableBucket", &s3tables.CreateTableBucketRequest{Name: testTableBucket, Format: s3tables.FormatIceberg}, nil, ""); err != nil {
 		t.Fatal(err)
 	}
-	if err := admin.Execute(t.Context(), client, "CreateNamespace", &s3tables.CreateNamespaceRequest{TableBucketARN: testTableBucketARN(t), Namespace: []string{testTableNamespace}}, nil, ""); err != nil {
+	if err := tables.admin.Execute(t.Context(), tables.client, "CreateNamespace", &s3tables.CreateNamespaceRequest{TableBucketARN: testTableBucketARN(t), Namespace: []string{testTableNamespace}}, nil, ""); err != nil {
 		t.Fatal(err)
 	}
-	b.topicTables = icebergcatalog.NewServer(client, nil)
-	return b.topicTables
+	tables.Server = icebergcatalog.NewServer(tables.client, nil)
+	b.topicTables = tables.Server
+	return tables
+}
+
+// appendSnapshot commits an empty append to table name, as the topic's writer would.
+func (tables *testTables) appendSnapshot(t *testing.T, name string) {
+	t.Helper()
+	location, metadata := loadTestTable(t, tables, name)
+	builder, err := table.MetadataBuilderFromBase(metadata, location)
+	if err != nil {
+		t.Fatal(err)
+	}
+	schemaID := metadata.CurrentSchema().ID
+	snapshot := &table.Snapshot{
+		SnapshotID:     1,
+		SequenceNumber: metadata.LastSequenceNumber() + 1,
+		TimestampMs:    time.Now().UnixMilli(),
+		ManifestList:   metadata.Location() + "/metadata/snap-1.avro",
+		Summary:        &table.Summary{Operation: table.OpAppend},
+		SchemaID:       &schemaID,
+	}
+	if err := builder.AddSnapshot(snapshot); err != nil {
+		t.Fatal(err)
+	}
+	if err := builder.SetSnapshotRef(table.MainBranch, snapshot.SnapshotID, table.BranchRef); err != nil {
+		t.Fatal(err)
+	}
+	updated, err := builder.Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	full, err := json.Marshal(updated)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var record s3tables.GetTableResponse
+	if err := tables.admin.Execute(t.Context(), tables.client, "GetTable", &s3tables.GetTableRequest{TableBucketARN: testTableBucketARN(t), Namespace: []string{testTableNamespace}, Name: name}, &record, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := tables.admin.Execute(t.Context(), tables.client, "UpdateTable", &s3tables.UpdateTableRequest{
+		TableBucketARN: testTableBucketARN(t), Namespace: []string{testTableNamespace}, Name: name,
+		VersionToken: record.VersionToken, Metadata: &s3tables.TableMetadata{FullMetadata: full},
+	}, nil, ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, reloaded := loadTestTable(t, tables, name); len(reloaded.Snapshots()) != 1 {
+		t.Fatalf("table %s has %d snapshots after the append", name, len(reloaded.Snapshots()))
+	}
 }
 
 func testTableBucketARN(t *testing.T) string {
@@ -56,7 +111,7 @@ func testTopicTable(t *testing.T, name string) *mq_pb.TopicTable {
 	return &mq_pb.TopicTable{TableBucketArn: testTableBucketARN(t), Namespace: testTableNamespace, Name: name}
 }
 
-func loadTestTable(t *testing.T, catalog *icebergcatalog.Server, name string) (string, table.Metadata) {
+func loadTestTable(t *testing.T, catalog *testTables, name string) (string, table.Metadata) {
 	t.Helper()
 	location, metadata, err := catalog.LoadTable(t.Context(), testTableBucket, []string{testTableNamespace}, name, "")
 	if err != nil {
@@ -75,7 +130,7 @@ func configureTopic(t *testing.T, b *MessageQueueBroker, request *mq_pb.Configur
 }
 
 // createForeignTable creates a table in the test namespace that ConfigureTopic did not.
-func createForeignTable(t *testing.T, catalog *icebergcatalog.Server, name string, recordType *schema_pb.RecordType, props iceberg.Properties) {
+func createForeignTable(t *testing.T, catalog *testTables, name string, recordType *schema_pb.RecordType, props iceberg.Properties) {
 	t.Helper()
 	s, err := topictable.Schema(recordType)
 	if err != nil {
@@ -238,5 +293,66 @@ func TestConfigureTopicNeedsTheTableNamespace(t *testing.T) {
 	}
 	if f.entry(topicConfPath) != nil {
 		t.Fatal("topic created without its table")
+	}
+}
+
+// A topic leaves a table that holds data neither for no table nor for another
+// one, and keeps it.
+func TestTopicCannotLeaveATableHoldingData(t *testing.T) {
+	f, b := newBalancer(t, "127.0.0.1:18888")
+	tables := withTableBucket(t, b)
+	events := testTopicTable(t, "events")
+	if _, err := configureTopic(t, b, &mq_pb.ConfigureTopicRequest{MessageRecordType: testRecordType, Table: events}); err != nil {
+		t.Fatal(err)
+	}
+	tables.appendSnapshot(t, "events")
+
+	for name, request := range map[string]*mq_pb.ConfigureTopicRequest{
+		"detach":                 {Table: &mq_pb.TopicTable{}},
+		"replace":                {Table: testTopicTable(t, "other")},
+		"replace on repartition": {PartitionCount: 2, Table: testTopicTable(t, "other")},
+		"detach on repartition":  {PartitionCount: 2, Table: &mq_pb.TopicTable{}},
+	} {
+		request.MessageRecordType = testRecordType
+		if _, err := configureTopic(t, b, request); status.Code(err) != codes.FailedPrecondition {
+			t.Fatalf("%s: got %v, want FailedPrecondition", name, err)
+		}
+		if stored := f.topicConf(t); !proto.Equal(stored.Table, events) || len(stored.BrokerPartitionAssignments) != 1 {
+			t.Fatalf("%s: stored table %v with %d partitions", name, stored.Table, len(stored.BrokerPartitionAssignments))
+		}
+	}
+	if _, _, err := tables.LoadTable(t.Context(), testTableBucket, []string{testTableNamespace}, "other", ""); !isNoSuchTable(err) {
+		t.Fatalf("a refused replacement created its table: %v", err)
+	}
+	// naming the same table again is no change
+	if _, err := configureTopic(t, b, &mq_pb.ConfigureTopicRequest{MessageRecordType: testRecordType, Table: events}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// While its table is empty a topic may move to another table or drop it.
+func TestTopicLeavesAnEmptyTable(t *testing.T) {
+	f, b := newBalancer(t, "127.0.0.1:18888")
+	tables := withTableBucket(t, b)
+	if _, err := configureTopic(t, b, &mq_pb.ConfigureTopicRequest{MessageRecordType: testRecordType, Table: testTopicTable(t, "events")}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := configureTopic(t, b, &mq_pb.ConfigureTopicRequest{MessageRecordType: testRecordType, Table: testTopicTable(t, "other")}); err != nil {
+		t.Fatal(err)
+	}
+	if !proto.Equal(f.topicConf(t).Table, testTopicTable(t, "other")) {
+		t.Fatalf("stored %v", f.topicConf(t).Table)
+	}
+	loadTestTable(t, tables, "other")
+	// the table left behind stays, still naming the topic
+	if _, old := loadTestTable(t, tables, "events"); old.Properties()[topictable.TopicProperty] != fenceTestTopic.String() {
+		t.Fatalf("left table properties %v", old.Properties())
+	}
+
+	if _, err := configureTopic(t, b, &mq_pb.ConfigureTopicRequest{MessageRecordType: testRecordType, Table: &mq_pb.TopicTable{}}); err != nil {
+		t.Fatal(err)
+	}
+	if stored := f.topicConf(t).Table; stored != nil {
+		t.Fatalf("detached topic still names %v", stored)
 	}
 }
