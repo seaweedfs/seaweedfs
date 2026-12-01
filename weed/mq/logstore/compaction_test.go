@@ -376,3 +376,24 @@ func TestCompactedSchemalessRowsKeepTheirOffsets(t *testing.T) {
 		}
 	}
 }
+
+// A callback that says it is done stops a read of compacted rows too.
+func TestParquetReadStopsWhenTheCallbackIsDone(t *testing.T) {
+	f, client := newCompactionFiler(t)
+	f.putTopicConf(t)
+	f.putTenMessages(t)
+	compactSchemaless(t, client)
+	f.removeLogFiles()
+
+	var keys []string
+	_, isDone, err := GenMergedReadFunc(client, compactionTopic, compactionPartition)(log_buffer.NewMessagePosition(1, -2), 0, func(entry *filer_pb.LogEntry) (bool, error) {
+		keys = append(keys, string(entry.Key))
+		return len(keys) == 3, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(keys) != 3 || !isDone {
+		t.Errorf("read %v done %v, want three rows and done", keys, isDone)
+	}
+}

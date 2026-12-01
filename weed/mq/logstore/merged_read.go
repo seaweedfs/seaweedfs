@@ -32,14 +32,6 @@ func mergeReadFuncs(readLogDirectFn, fromParquetFn log_buffer.LogReadFromDiskFun
 		}
 
 		// Then try reading from Parquet files (historical data)
-		lastReadPosition, isDone, err = fromParquetFn(startPosition, stopTsNs, eachLogEntryFn)
-
-		if isDone {
-			// For very early timestamps (like timestamp=1 for RESET_TO_EARLIEST),
-			// parquet files won't exist, but we want to continue to in-memory data reading
-			isDone = false
-		}
-
-		return
+		return fromParquetFn(startPosition, stopTsNs, eachLogEntryFn)
 	}
 }

@@ -67,7 +67,7 @@ func GenParquetReadFunc(filerClient filer_pb.FilerClient, t topic.Topic, p topic
 	}); err != nil {
 		// Return a no-op function for test environments or when topic config can't be read
 		return func(startPosition log_buffer.MessagePosition, stopTsNs int64, eachLogEntryFn log_buffer.EachLogEntryFuncType) (log_buffer.MessagePosition, bool, error) {
-			return startPosition, true, nil
+			return startPosition, false, nil
 		}
 	}
 	// Get schema - prefer flat schema if available
@@ -80,7 +80,7 @@ func GenParquetReadFunc(filerClient filer_pb.FilerClient, t topic.Topic, p topic
 	if recordType == nil || len(recordType.Fields) == 0 {
 		// Return a no-op function if no schema is available
 		return func(startPosition log_buffer.MessagePosition, stopTsNs int64, eachLogEntryFn log_buffer.EachLogEntryFuncType) (log_buffer.MessagePosition, bool, error) {
-			return startPosition, true, nil
+			return startPosition, false, nil
 		}
 	}
 	// files compacted before the _offset column existed lack it, and a row is read by column position
@@ -102,12 +102,12 @@ func GenParquetReadFunc(filerClient filer_pb.FilerClient, t topic.Topic, p topic
 	}
 
 	// eachFileFn reads a parquet file and calls eachLogEntryFn for each log entry
-	eachFileFn := func(entry *filer_pb.Entry, eachLogEntryFn log_buffer.EachLogEntryFuncType, starTsNs, stopTsNs int64) (processedTsNs int64, err error) {
+	eachFileFn := func(entry *filer_pb.Entry, eachLogEntryFn log_buffer.EachLogEntryFuncType, starTsNs, stopTsNs int64) (processedTsNs int64, isDone bool, err error) {
 		// create readerAt for the parquet file
 		fileSize := filer.FileSize(entry)
 		visibleIntervals, err := filer.NonOverlappingVisibleIntervals(context.Background(), lookupFileIdFn, entry.Chunks, 0, int64(fileSize))
 		if err != nil {
-			return 0, fmt.Errorf("resolve chunks of %s: %w", entry.Name, err)
+			return 0, false, fmt.Errorf("resolve chunks of %s: %w", entry.Name, err)
 		}
 		chunkViews := filer.ViewFromVisibleIntervals(visibleIntervals, 0, int64(fileSize))
 		readerCache := filer.NewReaderCache(32, chunkCache, lookupFileIdFn, nil)
@@ -132,19 +132,19 @@ func GenParquetReadFunc(filerClient filer_pb.FilerClient, t topic.Topic, p topic
 				// convert parquet row to schema_pb.RecordValue
 				recordValue, err := schema.ToRecordValue(fileRecordType, fileLevels, row)
 				if err != nil {
-					return processedTsNs, fmt.Errorf("ToRecordValue failed: %w", err)
+					return processedTsNs, false, fmt.Errorf("ToRecordValue failed: %w", err)
 				}
 				processedTsNs = recordValue.Fields[SW_COLUMN_NAME_TS].GetInt64Value()
 				if processedTsNs <= starTsNs {
 					continue
 				}
 				if stopTsNs != 0 && processedTsNs >= stopTsNs {
-					return processedTsNs, nil
+					return processedTsNs, false, nil
 				}
 
 				data, marshalErr := proto.Marshal(recordValue)
 				if marshalErr != nil {
-					return processedTsNs, fmt.Errorf("marshal record value: %w", marshalErr)
+					return processedTsNs, false, fmt.Errorf("marshal record value: %w", marshalErr)
 				}
 
 				offset := int64(-1)
@@ -166,20 +166,23 @@ func GenParquetReadFunc(filerClient filer_pb.FilerClient, t topic.Topic, p topic
 
 				// fmt.Printf(" parquet entry %s ts %v\n", string(logEntry.Key), time.Unix(0, logEntry.TsNs).UTC())
 
-				if _, err = eachLogEntryFn(logEntry); err != nil {
-					return processedTsNs, fmt.Errorf("process log entry %v: %w", logEntry, err)
+				if isDone, err = eachLogEntryFn(logEntry); err != nil {
+					return processedTsNs, false, fmt.Errorf("process log entry %v: %w", logEntry, err)
+				}
+				if isDone {
+					return processedTsNs, true, nil
 				}
 			}
 
 			// Check for end conditions after processing rows
 			if readErr != nil {
 				if readErr == io.EOF {
-					return processedTsNs, nil
+					return processedTsNs, false, nil
 				}
-				return processedTsNs, readErr
+				return processedTsNs, false, readErr
 			}
 			if rowCount == 0 {
-				return processedTsNs, nil
+				return processedTsNs, false, nil
 			}
 		}
 	}
@@ -188,6 +191,7 @@ func GenParquetReadFunc(filerClient filer_pb.FilerClient, t topic.Topic, p topic
 		startFileName := startPosition.Time.UTC().Format(topic.TIME_FORMAT)
 		startTsNs := startPosition.Time.UnixNano()
 		var processedTsNs int64
+		var candidateFiles []*filer_pb.Entry
 
 		err = filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
 
@@ -217,7 +221,6 @@ func GenParquetReadFunc(filerClient filer_pb.FilerClient, t topic.Topic, p topic
 				maxTsNs := int64(binary.BigEndian.Uint64(maxTsBytes))
 
 				if stopTsNs != 0 && stopTsNs <= minTsNs {
-					isDone = true
 					return nil
 				}
 
@@ -225,13 +228,19 @@ func GenParquetReadFunc(filerClient filer_pb.FilerClient, t topic.Topic, p topic
 					return nil
 				}
 
-				if processedTsNs, err = eachFileFn(entry, eachLogEntryFn, startTsNs, stopTsNs); err != nil {
-					return err
-				}
+				candidateFiles = append(candidateFiles, entry)
 				return nil
 
 			}, startFileName, true, math.MaxInt32)
 		})
+		if err != nil {
+			return startPosition, false, err
+		}
+		for _, entry := range candidateFiles {
+			if processedTsNs, isDone, err = eachFileFn(entry, eachLogEntryFn, startTsNs, stopTsNs); err != nil || isDone {
+				break
+			}
+		}
 		lastReadPosition = log_buffer.NewMessagePosition(processedTsNs, -2)
 		return
 	}
