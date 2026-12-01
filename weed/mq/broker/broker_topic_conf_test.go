@@ -11,8 +11,12 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/mq/pub_balancer"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/mq_pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/schema_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	jsonpb "google.golang.org/protobuf/encoding/protojson"
+	"google.golang.org/protobuf/proto"
 )
 
 // newBalancer is a fake-filer broker that holds the balancer lease and has
@@ -27,6 +31,7 @@ func newBalancer(t *testing.T, brokers ...string) (*fencingFiler, *MessageQueueB
 	b.lockAsBalancer.Store(lock)
 	b.settleDeadline(lock.Generation(), time.Now().Add(-balancerSettleTime))
 	b.PubBalancer = pub_balancer.NewPubBalancer()
+	b.PubBalancer.OnPartitionChange = func(*schema_pb.Topic, []*mq_pb.BrokerPartitionAssignment) {}
 	for _, broker := range brokers {
 		b.PubBalancer.Brokers.Set(broker, pub_balancer.NewBrokerStats())
 	}
@@ -130,5 +135,94 @@ func TestEndPartitionGenerationGivesUpOnAStalledFiler(t *testing.T) {
 	}
 	if epoch := f.topicConf(t).BrokerPartitionAssignments[0].Epoch; epoch != 2 {
 		t.Fatalf("epoch %d after the report, want 2", epoch)
+	}
+}
+
+// writeOnce stores conf as topic.conf just before the next write applies, as a
+// successor balancer does between this balancer's read and its save.
+func (f *fencingFiler) writeOnce(conf *mq_pb.ConfigureTopicResponse) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.beforeApply = func() {
+		f.beforeApply = nil
+		f.entries[topicConfPath] = topicConfEntry(conf)
+	}
+}
+
+// A balancer whose lease ran out mid-report must not save its pair over the one
+// a successor saved meanwhile; redone, its report finds the epoch moved on.
+func TestEndPartitionGenerationKeepsASuccessorsSave(t *testing.T) {
+	f, b := newBalancer(t, "127.0.0.1:18888", "127.0.0.1:19999", "127.0.0.1:20000")
+	f.put(topicConfPath, topicConfEntry(pairAt("127.0.0.1:18888", "127.0.0.1:19999", 1)))
+	f.writeOnce(pairAt("127.0.0.1:30000", "127.0.0.1:30001", 2))
+
+	if _, err := b.EndPartitionGeneration(context.Background(), endGenerationRequest(1)); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.topicConf(t).BrokerPartitionAssignments[0]; got.LeaderBroker != "127.0.0.1:30000" || got.FollowerBroker != "127.0.0.1:30001" || got.Epoch != 2 {
+		t.Fatalf("stored %s/%s at epoch %d, want the successor's pair", got.LeaderBroker, got.FollowerBroker, got.Epoch)
+	}
+}
+
+// Creating a topic another balancer created meanwhile keeps that topic.
+func TestConfigureTopicKeepsATopicCreatedMeanwhile(t *testing.T) {
+	f, b := newBalancer(t, "127.0.0.1:18888", "127.0.0.1:19999")
+	f.writeOnce(pairAt("127.0.0.1:18888", "127.0.0.1:19999", 1))
+
+	resp, err := b.ConfigureTopic(context.Background(), &mq_pb.ConfigureTopicRequest{Topic: fenceTestTopic.ToPbTopic(), PartitionCount: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stored := f.topicConf(t).BrokerPartitionAssignments
+	if len(stored) != 1 || !proto.Equal(stored[0].Partition, fenceTestPartition.ToPbPartition()) {
+		t.Fatalf("stored %v, want the topic created meanwhile", stored)
+	}
+	if len(resp.BrokerPartitionAssignments) != 1 || !proto.Equal(resp.BrokerPartitionAssignments[0], stored[0]) {
+		t.Fatalf("answered %v, stored %v", resp.BrokerPartitionAssignments, stored)
+	}
+}
+
+// A balancer that keeps losing the race gives up with Unavailable for its caller to retry.
+func TestTopicConfChangeGivesUpWhileItKeepsChanging(t *testing.T) {
+	f, b := newBalancer(t, "127.0.0.1:18888", "127.0.0.1:19999", "127.0.0.1:20000")
+	f.put(topicConfPath, topicConfEntry(pairAt("127.0.0.1:18888", "127.0.0.1:19999", 1)))
+	f.mu.Lock()
+	f.beforeApply = func() {
+		// another writer touches topic.conf without moving the epoch
+		touched := proto.Clone(f.entries[topicConfPath]).(*filer_pb.Entry)
+		touched.Attributes.Mtime++
+		f.entries[topicConfPath] = touched
+	}
+	f.mu.Unlock()
+
+	_, err := b.EndPartitionGeneration(context.Background(), endGenerationRequest(1))
+	if status.Code(err) != codes.Unavailable {
+		t.Fatalf("got %v, want Unavailable", err)
+	}
+	if epoch := f.topicConf(t).BrokerPartitionAssignments[0].Epoch; epoch != 1 {
+		t.Fatalf("saved epoch %d over a changed topic.conf", epoch)
+	}
+	if n := len(f.transactions()); n != topicConfSaveAttempts {
+		t.Fatalf("%d saves, want %d", n, topicConfSaveAttempts)
+	}
+}
+
+// A lookup's repair of a dead leader is redone on what a successor saved
+// meanwhile, rather than saved from the stale read.
+func TestLookupRepairIsRedoneOnASuccessorsSave(t *testing.T) {
+	f, b := newBalancer(t, "127.0.0.1:18888", "127.0.0.1:19999")
+	f.put(topicConfPath, topicConfEntry(pairAt("127.0.0.1:40000", "127.0.0.1:19999", 1)))
+	f.writeOnce(pairAt("127.0.0.1:40001", "127.0.0.1:19999", 5))
+
+	resp, err := b.LookupTopicBrokers(context.Background(), &mq_pb.LookupTopicBrokersRequest{Topic: fenceTestTopic.ToPbTopic()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := f.topicConf(t).BrokerPartitionAssignments[0]
+	if got.Epoch != 6 || got.LeaderBroker != "127.0.0.1:18888" {
+		t.Fatalf("stored %s at epoch %d, want the successor's epoch 5 repaired to 6", got.LeaderBroker, got.Epoch)
+	}
+	if !proto.Equal(resp.BrokerPartitionAssignments[0], got) {
+		t.Fatalf("answered %v, stored %v", resp.BrokerPartitionAssignments[0], got)
 	}
 }

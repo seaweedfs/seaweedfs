@@ -14,6 +14,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/mq_pb"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
 
@@ -52,6 +53,21 @@ func (b *MessageQueueBroker) lockTopicConf(ctx context.Context) (context.Context
 		cancel()
 		b.topicConfLock.unlock()
 	}, nil
+}
+
+// topicConfSaveAttempts bounds how often a read-modify-write of topic.conf is
+// redone after another writer changed topic.conf between its read and its save.
+const topicConfSaveAttempts = 3
+
+// retryTopicConfChange runs change, a read-modify-write of t's topic.conf, again
+// while its save finds topic.conf changed since its read.
+func retryTopicConfChange(t topic.Topic, change func() error) error {
+	for range topicConfSaveAttempts {
+		if err := change(); !errors.Is(err, topic.ErrConfChanged) {
+			return err
+		}
+	}
+	return status.Errorf(codes.Unavailable, "topic %s conf kept changing under this broker's update", t)
 }
 
 func (b *MessageQueueBroker) GetOrGenerateLocalPartition(t topic.Topic, partition topic.Partition) (localTopicPartition *topic.LocalPartition, getOrGenError error) {
@@ -115,7 +131,27 @@ func (b *MessageQueueBroker) getTopicConfFromCache(t topic.Topic) (*mq_pb.Config
 		return nil, err
 	}
 	defer unlock()
-	conf, readConfErr := b.fca.ReadTopicConfFromFiler(ctx, t)
+	var conf *mq_pb.ConfigureTopicResponse
+	var readConfErr error
+	var hasChanges bool
+	var validatedAt time.Time
+	saveErr := retryTopicConfChange(t, func() error {
+		var entry *filer_pb.Entry
+		if conf, entry, readConfErr = b.fca.ReadTopicConfFromFilerWithMetadata(ctx, t); readConfErr != nil {
+			return nil
+		}
+		// Validate broker assignments before caching (NOT holding cache lock)
+		// This ensures cached configs always have valid broker assignments
+		// Only done on cache miss (not on every lookup), saving 14% CPU
+		glog.V(4).Infof("Validating broker assignments for %s", topicKey)
+		validatedAt = time.Now()
+		if hasChanges = b.ensureTopicActiveAssignmentsUnsafe(t, conf); !hasChanges {
+			return nil
+		}
+		glog.V(0).Infof("topic %v partition assignments updated due to broker changes", t)
+		// Save updated assignments to filer immediately to ensure persistence
+		return b.fca.SaveTopicConfToFiler(ctx, t, conf, entry)
+	})
 
 	if readConfErr != nil {
 		// Only negative-cache when the filer definitively reports topic.conf is
@@ -134,19 +170,11 @@ func (b *MessageQueueBroker) getTopicConfFromCache(t topic.Topic) (*mq_pb.Config
 		return nil, fmt.Errorf("topic %v not found: %w", t, readConfErr)
 	}
 
-	// Validate broker assignments before caching (NOT holding cache lock)
-	// This ensures cached configs always have valid broker assignments
-	// Only done on cache miss (not on every lookup), saving 14% CPU
-	glog.V(4).Infof("Validating broker assignments for %s", topicKey)
-	validatedAt := time.Now()
-	hasChanges := b.ensureTopicActiveAssignmentsUnsafe(t, conf)
 	if hasChanges {
-		glog.V(0).Infof("topic %v partition assignments updated due to broker changes", t)
-		// Save updated assignments to filer immediately to ensure persistence
-		if err := b.fca.SaveTopicConfToFiler(ctx, t, conf); err != nil {
-			glog.Errorf("failed to save updated topic config for %s: %v", topicKey, err)
+		if saveErr != nil {
+			glog.Errorf("failed to save updated topic config for %s: %v", topicKey, saveErr)
 			// Don't cache on error - let next request retry
-			return conf, err
+			return conf, saveErr
 		}
 		// CRITICAL FIX: Invalidate cache while holding lock to prevent race condition
 		// Before the fix, between checking the cache and invalidating it, another goroutine
@@ -261,12 +289,14 @@ func (b *MessageQueueBroker) ensureTopicActiveAssignmentsUnsafe(t topic.Topic, c
 	return hasChanges
 }
 
-func (b *MessageQueueBroker) ensureTopicActiveAssignments(ctx context.Context, t topic.Topic, conf *mq_pb.ConfigureTopicResponse) (err error) {
+// ensureTopicActiveAssignments repairs conf, read from topic.conf as entry, and
+// saves the repair while topic.conf is still entry.
+func (b *MessageQueueBroker) ensureTopicActiveAssignments(ctx context.Context, t topic.Topic, conf *mq_pb.ConfigureTopicResponse, entry *filer_pb.Entry) (err error) {
 	// Validate and save if needed
 	hasChanges := b.ensureTopicActiveAssignmentsUnsafe(t, conf)
 	if hasChanges {
 		glog.V(0).Infof("topic %v partition updated assignments: %v", t, conf.BrokerPartitionAssignments)
-		if err = b.fca.SaveTopicConfToFiler(ctx, t, conf); err != nil {
+		if err = b.fca.SaveTopicConfToFiler(ctx, t, conf, entry); err != nil {
 			return err
 		}
 	}

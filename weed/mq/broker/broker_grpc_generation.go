@@ -36,28 +36,39 @@ func (b *MessageQueueBroker) EndPartitionGeneration(ctx context.Context, req *mq
 	}
 	defer unlock()
 	t := topic.FromPbTopic(req.Topic)
-	conf, err := b.fca.ReadTopicConfFromFiler(ctx, t)
+	if err = retryTopicConfChange(t, func() error {
+		return b.endPartitionGeneration(ctx, t, req)
+	}); err != nil {
+		return nil, err
+	}
+	return &mq_pb.EndPartitionGenerationResponse{}, nil
+}
+
+// endPartitionGeneration makes one read-modify-write of t's topic.conf for req;
+// a redo after a refused save finds the epoch moved on if another balancer ended it.
+func (b *MessageQueueBroker) endPartitionGeneration(ctx context.Context, t topic.Topic, req *mq_pb.EndPartitionGenerationRequest) error {
+	conf, entry, err := b.fca.ReadTopicConfFromFilerWithMetadata(ctx, t)
 	if err != nil {
-		return nil, fmt.Errorf("read topic %s: %w", t, err)
+		return fmt.Errorf("read topic %s: %w", t, err)
 	}
 	for _, assignment := range conf.BrokerPartitionAssignments {
 		if !b.partitionsMatch(assignment.Partition, req.Partition) {
 			continue
 		}
 		if assignment.Epoch != req.Epoch {
-			return &mq_pb.EndPartitionGenerationResponse{}, nil
+			return nil
 		}
 		previousLeader, previousFollower := assignment.LeaderBroker, assignment.FollowerBroker
 		pub_balancer.ReassignPartition(b.PubBalancer.Brokers, assignment)
-		if err := b.fca.SaveTopicConfToFiler(ctx, t, conf); err != nil {
-			return nil, fmt.Errorf("save topic %s: %w", t, err)
+		if err := b.fca.SaveTopicConfToFiler(ctx, t, conf, entry); err != nil {
+			return fmt.Errorf("save topic %s: %w", t, err)
 		}
 		b.invalidateTopicCache(t)
 		glog.V(0).Infof("topic %s partition %v epoch %d ended (reported by %s): %s/%s -> %s/%s at epoch %d", t, topic.FromPbPartition(req.Partition), req.Epoch, req.Broker,
 			previousLeader, previousFollower, assignment.LeaderBroker, assignment.FollowerBroker, assignment.Epoch)
-		return &mq_pb.EndPartitionGenerationResponse{}, nil
+		return nil
 	}
-	return nil, status.Errorf(codes.NotFound, "topic %s has no partition %v", t, topic.FromPbPartition(req.Partition))
+	return status.Errorf(codes.NotFound, "topic %s has no partition %v", t, topic.FromPbPartition(req.Partition))
 }
 
 // watchReplica ends this leader's generation when its follower is lost. It starts

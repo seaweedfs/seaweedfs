@@ -2,12 +2,14 @@ package broker
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/mq/pub_balancer"
 	"github.com/seaweedfs/seaweedfs/weed/mq/schema"
 	"github.com/seaweedfs/seaweedfs/weed/mq/topic"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/mq_pb"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -42,14 +44,30 @@ func (b *MessageQueueBroker) ConfigureTopic(ctx context.Context, request *mq_pb.
 	}
 	defer unlock()
 	t := topic.FromPbTopic(request.Topic)
+	if err = retryTopicConfChange(t, func() (err error) {
+		resp, err = b.configureTopic(ctx, t, request)
+		return err
+	}); err != nil {
+		return nil, err
+	}
+	return resp, nil
+}
+
+// configureTopic makes one read-modify-write of t's topic.conf for request.
+func (b *MessageQueueBroker) configureTopic(ctx context.Context, t topic.Topic, request *mq_pb.ConfigureTopicRequest) (resp *mq_pb.ConfigureTopicResponse, err error) {
 	var readErr, assignErr error
-	resp, readErr = b.fca.ReadTopicConfFromFiler(ctx, t)
+	// entry stays nil unless read, so a save then requires topic.conf still absent
+	var entry *filer_pb.Entry
+	resp, entry, readErr = b.fca.ReadTopicConfFromFilerWithMetadata(ctx, t)
 	if readErr != nil {
 		glog.V(0).Infof("read topic %s conf: %v", request.Topic, readErr)
 	}
 
 	if resp != nil {
-		assignErr = b.ensureTopicActiveAssignments(ctx, t, resp)
+		assignErr = b.ensureTopicActiveAssignments(ctx, t, resp, entry)
+		if errors.Is(assignErr, topic.ErrConfChanged) {
+			return nil, assignErr
+		}
 		// no need to assign directly.
 		// The added or updated assignees will read from filer directly.
 		// The gone assignees will die by themselves.
@@ -87,7 +105,7 @@ func (b *MessageQueueBroker) ConfigureTopic(ctx context.Context, request *mq_pb.
 			resp.Retention = request.Retention
 		}
 
-		if err := b.fca.SaveTopicConfToFiler(ctx, t, resp); err != nil {
+		if err := b.fca.SaveTopicConfToFiler(ctx, t, resp, entry); err != nil {
 			return nil, fmt.Errorf("update topic conf: %w", err)
 		}
 
@@ -128,7 +146,7 @@ func (b *MessageQueueBroker) ConfigureTopic(ctx context.Context, request *mq_pb.
 	}
 
 	// save the topic configuration on filer
-	if err := b.fca.SaveTopicConfToFiler(ctx, t, resp); err != nil {
+	if err := b.fca.SaveTopicConfToFiler(ctx, t, resp, entry); err != nil {
 		return nil, fmt.Errorf("configure topic: %w", err)
 	}
 
