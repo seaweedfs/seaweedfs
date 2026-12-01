@@ -1292,22 +1292,31 @@ fn section_header(trimmed: &str) -> Option<&str> {
 /// table and key names match regardless of case, and a value that is not a
 /// string reads as its TOML text.
 fn toml_setting(table: &toml::Table, setting: &str) -> Option<String> {
-    let (section, name) = setting.rsplit_once('.')?;
-    let section = section
-        .split('.')
-        .try_fold(table, |t, part| toml_entry(t, part)?.as_table())?;
-    match toml_entry(section, name)? {
+    let path: Vec<&str> = setting.split('.').collect();
+    match toml_entry(table, &path)? {
         toml::Value::String(text) => Some(text.clone()),
         other => Some(other.to_string()),
     }
 }
 
-fn toml_entry<'a>(table: &'a toml::Table, name: &str) -> Option<&'a toml::Value> {
-    table.get(name).or_else(|| {
-        table
-            .iter()
-            .find(|(key, _)| key.eq_ignore_ascii_case(name))
-            .map(|(_, value)| value)
+/// The value at `path` in `table`. As in viper, the longest run of leading
+/// parts that is itself a key wins (`"jwt.signing.key" = ...` over
+/// `[jwt.signing] key`), and a shorter run is tried when the rest of the path
+/// is not under it.
+fn toml_entry<'a>(table: &'a toml::Table, path: &[&str]) -> Option<&'a toml::Value> {
+    (1..=path.len()).rev().find_map(|n| {
+        let name = path[..n].join(".");
+        let value = table.get(&name).or_else(|| {
+            table
+                .iter()
+                .find(|(key, _)| key.eq_ignore_ascii_case(&name))
+                .map(|(_, value)| value)
+        })?;
+        match (&path[n..], value) {
+            ([], value) => Some(value),
+            (rest, toml::Value::Table(next)) => toml_entry(next, rest),
+            _ => None,
+        }
     })
 }
 
@@ -2546,6 +2555,35 @@ previous_key = "read-old"
             }
             assert_eq!(cfg.fips_mode.as_deref(), Some("on"), "{text}");
         }
+    }
+
+    /// The value Go's viper GetString reads for `jwt.filer_signing.key` from
+    /// security.toml `text`, as this server reads it.
+    fn filer_jwt_key(text: &str) -> Vec<u8> {
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(tmp.path(), text).unwrap();
+        assert!(text.parse::<toml::Table>().is_ok(), "TOML: {text}");
+        let cfg = parse_security_config_with_env(tmp.path().to_str().unwrap(), &fake_env(&[]));
+        cfg.jwt_keys()
+            .into_iter()
+            .find(|(s, _)| *s == "jwt.filer_signing.key")
+            .map(|(_, k)| k)
+            .unwrap()
+    }
+
+    #[test]
+    fn test_security_config_prefers_the_longest_literal_key_as_go_does() {
+        let nested = "[jwt.filer_signing]\nkey = \"0123456789abcdef\"\n";
+        for literal in [
+            "\"jwt.filer_signing.key\" = \"short\"\n",
+            "[jwt]\n\"filer_signing.key\" = \"short\"\n",
+        ] {
+            assert_eq!(filer_jwt_key(&format!("{literal}{nested}")), b"short");
+        }
+        assert_eq!(
+            filer_jwt_key(&format!("\"jwt.filer_signing\" = \"x\"\n{nested}")),
+            b"0123456789abcdef"
+        );
     }
 
     #[test]
