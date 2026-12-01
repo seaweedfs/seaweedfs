@@ -986,6 +986,10 @@ func TestBuildKeepsListedEntryNewerThanSnapshot(t *testing.T) {
 	if err := mc.CompleteDirectoryBuild(context.Background(), util.FullPath("/dir"), 2000, nil); err != nil {
 		t.Fatalf("complete build: %v", err)
 	}
+	// open handles compare invalidations against this version
+	if _, versionTsNs, err := mc.FindEntry(context.Background(), util.FullPath("/dir/file")); err != nil || versionTsNs != 3000 {
+		t.Fatalf("listed entry version = %d, %v; want its commit 3000", versionTsNs, err)
+	}
 
 	apply := func(tsNs int64, oldEntry, newEntry *filer_pb.Entry) {
 		t.Helper()
@@ -1014,6 +1018,8 @@ func TestBuildKeepsListedEntryNewerThanSnapshot(t *testing.T) {
 	wantSize(300, "the create below the listed commit is already reflected")
 	apply(2500, &filer_pb.Entry{Name: "file"}, nil)
 	wantSize(300, "a removal below the listed commit is already reflected")
+	apply(3000, &filer_pb.Entry{Name: "file"}, &filer_pb.Entry{Name: "file", CommitTsNs: 3000, Attributes: &filer_pb.FuseAttributes{FileSize: 300, FileMode: 0100644}})
+	wantSize(300, "the update that made the listed commit is already reflected")
 	apply(3500, &filer_pb.Entry{Name: "file"}, &filer_pb.Entry{Name: "file", CommitTsNs: 3500, Attributes: &filer_pb.FuseAttributes{FileSize: 500, FileMode: 0100644}})
 	wantSize(500, "a change past the listed commit applies")
 	mc.WaitForEntryInvalidations()
