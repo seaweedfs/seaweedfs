@@ -37,14 +37,18 @@ type logFileIndex struct {
 	// makes the partition unordered, as files written under clock skew can be
 	maxOffset int64
 	unordered bool
-	// a name later than its file's first message no longer bounds earlier files' messages
-	clamped bool
+	// lastTsNs bounds the messages of every file added; while open, the last file added
+	// records no last message time and is bounded only once the next file is seen
+	lastTsNs int64
+	open     bool
 }
 
 type logFileMark struct {
 	name       string
 	minOffset  int64
 	hasOffsets bool
+	// earlierTsNs bounds the messages of every file sorting before this one
+	earlierTsNs int64
 }
 
 // add records log files in listing order, as listed from a mark or from the start.
@@ -60,30 +64,36 @@ func (x *logFileIndex) add(entries []*filer_pb.Entry) {
 			x.unordered = x.unordered || minOffset < x.maxOffset
 			x.maxOffset = max(x.maxOffset, maxOffset)
 		}
-		if nameTime, err := topic.ParseLogFileTime(entry.Name); err == nil {
-			if firstTsNs, ok := logFileTsNs(entry, mq.ExtendedAttrTimestampMin); ok && nameTime.UnixNano() > firstTsNs {
-				x.clamped = true
+		if x.open {
+			// a file without its last message time was named by its first, before any name was
+			// moved later, and ended before the next file began
+			nameEndTsNs := int64(math.MaxInt64)
+			if nameTime, err := topic.ParseLogFileTime(entry.Name); err == nil {
+				nameEndTsNs = nameTime.Add(time.Second).UnixNano() - 1
 			}
+			x.lastTsNs, x.open = max(x.lastTsNs, nameEndTsNs), false
 		}
 		if len(x.marks) == 0 || x.unmarked >= logFileIndexStride-1 {
-			x.marks = append(x.marks, logFileMark{name: entry.Name, minOffset: minOffset, hasOffsets: hasOffsets})
+			x.marks = append(x.marks, logFileMark{name: entry.Name, minOffset: minOffset, hasOffsets: hasOffsets, earlierTsNs: x.lastTsNs})
 			x.unmarked = 0
 		} else {
 			x.unmarked++
+		}
+		if lastTsNs, ok := logFileTsNs(entry, mq.ExtendedAttrTimestampMax); ok {
+			x.lastTsNs = max(x.lastTsNs, lastTsNs)
+		} else {
+			x.open = true
 		}
 		x.lastName = entry.Name
 	}
 }
 
-// markBefore is the last marked name sorting before name, or "" for the start. Once a
-// name was moved later than its messages, a file before any mark may hold later ones.
-func (x *logFileIndex) markBefore(name string) string {
+// markBefore is the last mark before which every file ends before tsNs, or "" for the
+// start, so a listing from it skips nothing at or after tsNs whatever the names say.
+func (x *logFileIndex) markBefore(tsNs int64) string {
 	x.Lock()
 	defer x.Unlock()
-	if x.clamped {
-		return ""
-	}
-	if i := sort.Search(len(x.marks), func(i int) bool { return x.marks[i].name >= name }); i > 0 {
+	if i := sort.Search(len(x.marks), func(i int) bool { return x.marks[i].earlierTsNs >= tsNs }); i > 0 {
 		return x.marks[i-1].name
 	}
 	return ""
@@ -302,8 +312,8 @@ func GenLogOnDiskReadFunc(filerClient filer_pb.FilerClient, t topic.Topic, p top
 
 	return func(startPosition log_buffer.MessagePosition, stopTsNs int64, eachLogEntryFn log_buffer.EachLogEntryFuncType) (lastReadPosition log_buffer.MessagePosition, isDone bool, err error) {
 		resumeFileName := startPosition.Time.UTC().Format(topic.TIME_FORMAT)
-		startFileName := index.markBefore(resumeFileName)
 		startTsNs := startPosition.Time.UnixNano()
+		startFileName := index.markBefore(startTsNs)
 		stopTime := time.Unix(0, stopTsNs)
 		var processedTsNs int64
 

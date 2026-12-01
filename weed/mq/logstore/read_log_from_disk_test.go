@@ -225,36 +225,45 @@ func TestReadFromDiskResumesPastAClampedName(t *testing.T) {
 	}
 }
 
-// Many windows of a slow leader named in one clamped second push the index's marks
-// past an earlier file still holding later messages; a resume still reads it.
-func TestReadFromDiskResumesPastManyClampedNames(t *testing.T) {
+// Enough windows sorting after an earlier file push the index's marks past it, while
+// it still holds messages after the resume point; a resume still reads it.
+func TestReadFromDiskResumesPastManyLaterSortingFiles(t *testing.T) {
 	second := time.Date(2026, 11, 30, 10, 0, 0, 0, time.UTC)
-	slow := second.Add(-time.Minute)
-	timeAttrs := func(minTs, maxTs time.Time) map[string][]byte {
-		return map[string][]byte{
-			mq.ExtendedAttrTimestampMin: binary.BigEndian.AppendUint64(nil, uint64(minTs.UnixNano())),
-			mq.ExtendedAttrTimestampMax: binary.BigEndian.AppendUint64(nil, uint64(maxTs.UnixNano())),
-		}
-	}
-	volume := serveChunks(t, map[string][]byte{"/3,01": logChunk(t, second.UnixNano(), second.Add(4*time.Second).UnixNano())})
-	a := volume.file(topic.LogFileName(second, 0), "3,01")
-	a.Extended = timeAttrs(second, second.Add(4*time.Second))
-	files := []*filer_pb.Entry{a}
-	for i := range logFileIndexStride + 6 {
-		ts := slow.Add(time.Duration(i) * time.Millisecond)
-		fileId := fmt.Sprintf("3,1%03x", i)
-		volume.chunks["/"+fileId] = logChunk(t, ts.UnixNano())
-		file := volume.file(topic.LogFileName(second, int64(2+i)), fileId)
-		file.Extended = timeAttrs(ts, ts)
-		files = append(files, file)
-	}
-	_, client := serveFiler(t, volume, files...)
-	read := testPartitionReader(client)
-	readTimestamps(t, read, log_buffer.NewMessagePosition(slow.Add(-time.Hour).UnixNano(), -2), 0)
+	for _, tc := range []struct {
+		name  string
+		first time.Time
+	}{
+		{"names clamped to a slow leader's later second", second.Add(-time.Minute)},
+		{"messages overlapping in one second", second.Add(100 * time.Millisecond)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			timeAttrs := func(minTs, maxTs time.Time) map[string][]byte {
+				return map[string][]byte{
+					mq.ExtendedAttrTimestampMin: binary.BigEndian.AppendUint64(nil, uint64(minTs.UnixNano())),
+					mq.ExtendedAttrTimestampMax: binary.BigEndian.AppendUint64(nil, uint64(maxTs.UnixNano())),
+				}
+			}
+			volume := serveChunks(t, map[string][]byte{"/3,01": logChunk(t, second.UnixNano(), second.Add(4*time.Second).UnixNano())})
+			a := volume.file(topic.LogFileName(second, 0), "3,01")
+			a.Extended = timeAttrs(second, second.Add(4*time.Second))
+			files := []*filer_pb.Entry{a}
+			for i := range logFileIndexStride + 6 {
+				ts := tc.first.Add(time.Duration(i) * time.Millisecond)
+				fileId := fmt.Sprintf("3,1%03x", i)
+				volume.chunks["/"+fileId] = logChunk(t, ts.UnixNano())
+				file := volume.file(topic.LogFileName(second, int64(2+i)), fileId)
+				file.Extended = timeAttrs(ts, ts)
+				files = append(files, file)
+			}
+			_, client := serveFiler(t, volume, files...)
+			read := testPartitionReader(client)
+			readTimestamps(t, read, log_buffer.NewMessagePosition(second.Add(-time.Hour).UnixNano(), -2), 0)
 
-	got := readTimestamps(t, read, log_buffer.NewMessagePosition(second.Add(2*time.Second).UnixNano(), -2), 0)
-	if want := []int64{second.Add(4 * time.Second).UnixNano()}; !slices.Equal(got, want) {
-		t.Errorf("resumed at 10:00:02 with the partition indexed, read %v, want %v", got, want)
+			got := readTimestamps(t, read, log_buffer.NewMessagePosition(second.Add(2*time.Second).UnixNano(), -2), 0)
+			if want := []int64{second.Add(4 * time.Second).UnixNano()}; !slices.Equal(got, want) {
+				t.Errorf("resumed at 10:00:02 with the partition indexed, read %v, want %v", got, want)
+			}
+		})
 	}
 }
 
