@@ -1198,158 +1198,60 @@ fn parse_security_config_with_env(path: &str, env: EnvLookup<'_>) -> SecurityCon
         }
     };
 
-    let mut cfg = SecurityConfig::default();
+    let table = content
+        .parse::<toml::Table>()
+        .unwrap_or_else(|_| lenient_toml_table(&content));
+    let setting = |name: &str| toml_setting(&table, name);
+    let text = |name: &str| setting(name).unwrap_or_default();
+    let flag = |name: &str| text(name).parse().unwrap_or(false);
+    let expires =
+        |name: &str, default: i64| setting(name).map_or(0, |v| v.parse().unwrap_or(default));
 
-    #[derive(PartialEq)]
-    enum Section {
-        None,
-        JwtSigning,
-        JwtSigningRead,
-        JwtFilerSigning,
-        JwtFilerSigningRead,
-        JwtFilerSigningSubscribe,
-        HttpsClient,
-        Grpc,
-        HttpsVolume,
-        GrpcVolume,
-        Tls,
-        Guard,
-        Access,
-        Fips,
-    }
-
-    let mut section = Section::None;
-
-    for line in content.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with('#') || trimmed.is_empty() {
-            continue;
-        }
-        if let Some(header) = section_header(trimmed) {
-            section = match header {
-                "[jwt.signing.read]" => Section::JwtSigningRead,
-                "[jwt.signing]" => Section::JwtSigning,
-                "[jwt.filer_signing]" => Section::JwtFilerSigning,
-                "[jwt.filer_signing.read]" => Section::JwtFilerSigningRead,
-                "[jwt.filer_signing.subscribe]" => Section::JwtFilerSigningSubscribe,
-                "[https.client]" => Section::HttpsClient,
-                "[grpc]" => Section::Grpc,
-                "[https.volume]" => Section::HttpsVolume,
-                "[grpc.volume]" => Section::GrpcVolume,
-                "[tls]" => Section::Tls,
-                "[guard]" => Section::Guard,
-                "[access]" => Section::Access,
-                "[fips]" => Section::Fips,
-                _ => Section::None,
-            };
-            continue;
-        }
-
-        if let Some((key, value)) = trimmed.split_once('=') {
-            let key = key.trim();
-            let value: &str = &toml_value_text(value);
-            match section {
-                Section::JwtSigningRead => match key {
-                    "key" => cfg.jwt_read_signing_key = value.as_bytes().to_vec(),
-                    "previous_key" => cfg.jwt_previous_read_signing_key = value.as_bytes().to_vec(),
-                    "expires_after_seconds" => {
-                        cfg.jwt_read_signing_expires = value.parse().unwrap_or(60)
-                    }
-                    _ => {}
-                },
-                Section::JwtSigning => match key {
-                    "key" => cfg.jwt_signing_key = value.as_bytes().to_vec(),
-                    "previous_key" => cfg.jwt_previous_signing_key = value.as_bytes().to_vec(),
-                    "expires_after_seconds" => {
-                        cfg.jwt_signing_expires = value.parse().unwrap_or(10)
-                    }
-                    _ => {}
-                },
-                Section::HttpsClient => match key {
-                    "enabled" => cfg.https_client_enabled = value.parse().unwrap_or(false),
-                    "cert" => cfg.https_client_cert_file = value.to_string(),
-                    "key" => cfg.https_client_key_file = value.to_string(),
-                    "ca" => cfg.https_client_ca_file = value.to_string(),
-                    _ => {}
-                },
-                Section::Grpc => match key {
-                    "ca" => cfg.grpc_ca_file = value.to_string(),
-                    "allowed_wildcard_domain" => {
-                        cfg.grpc_allowed_wildcard_domain = value.to_string()
-                    }
-                    "health_check_commonNames" => {
-                        cfg.grpc_health_check_common_names = parse_common_names(value)
-                    }
-                    _ => {}
-                },
-                Section::HttpsVolume => match key {
-                    "cert" => cfg.https_cert_file = value.to_string(),
-                    "key" => cfg.https_key_file = value.to_string(),
-                    "ca" => cfg.https_ca_file = value.to_string(),
-                    _ => {}
-                },
-                Section::GrpcVolume => match key {
-                    "cert" => cfg.grpc_cert_file = value.to_string(),
-                    "key" => cfg.grpc_key_file = value.to_string(),
-                    "client_cert" => cfg.grpc_client_cert_file = value.to_string(),
-                    "client_key" => cfg.grpc_client_key_file = value.to_string(),
-                    // Go only reads CA from [grpc], not [grpc.volume]
-                    "allowed_commonNames" => {
-                        cfg.grpc_volume_allowed_common_names =
-                            value.split(',').map(|name| name.to_string()).collect();
-                    }
-                    _ => {}
-                },
-                Section::Tls => match key {
-                    "min_version" => cfg.tls_policy.min_version = value.to_string(),
-                    "max_version" => cfg.tls_policy.max_version = value.to_string(),
-                    "cipher_suites" => cfg.tls_policy.cipher_suites = value.to_string(),
-                    _ => {}
-                },
-                Section::Guard => {
-                    if key == "white_list" {
-                        cfg.guard_white_list = value
-                            .split(',')
-                            .map(|s| s.trim().to_string())
-                            .filter(|s| !s.is_empty())
-                            .collect();
-                    }
-                }
-                Section::Access => {
-                    if key == "ui" {
-                        cfg.access_ui = value.parse().unwrap_or(false)
-                    }
-                }
-                Section::Fips => {
-                    if key == "mode" {
-                        cfg.fips_mode = Some(value.to_string())
-                    }
-                }
-                Section::JwtFilerSigning => match key {
-                    "key" => cfg.set_filer_jwt_key("jwt.filer_signing.key", value),
-                    "previous_key" => {
-                        cfg.set_filer_jwt_key("jwt.filer_signing.previous_key", value)
-                    }
-                    "grpc_key" => cfg.set_filer_jwt_key("jwt.filer_signing.grpc_key", value),
-                    "grpc_previous_key" => {
-                        cfg.set_filer_jwt_key("jwt.filer_signing.grpc_previous_key", value)
-                    }
-                    _ => {}
-                },
-                Section::JwtFilerSigningRead => match key {
-                    "key" => cfg.set_filer_jwt_key("jwt.filer_signing.read.key", value),
-                    "previous_key" => {
-                        cfg.set_filer_jwt_key("jwt.filer_signing.read.previous_key", value)
-                    }
-                    _ => {}
-                },
-                Section::JwtFilerSigningSubscribe => {
-                    if key == "key" {
-                        cfg.set_filer_jwt_key("jwt.filer_signing.subscribe.key", value)
-                    }
-                }
-                Section::None => {}
-            }
+    let mut cfg = SecurityConfig {
+        jwt_signing_key: text("jwt.signing.key").into_bytes(),
+        jwt_previous_signing_key: text("jwt.signing.previous_key").into_bytes(),
+        jwt_signing_expires: expires("jwt.signing.expires_after_seconds", 10),
+        jwt_read_signing_key: text("jwt.signing.read.key").into_bytes(),
+        jwt_previous_read_signing_key: text("jwt.signing.read.previous_key").into_bytes(),
+        jwt_read_signing_expires: expires("jwt.signing.read.expires_after_seconds", 60),
+        https_client_enabled: flag("https.client.enabled"),
+        https_client_cert_file: text("https.client.cert"),
+        https_client_key_file: text("https.client.key"),
+        https_client_ca_file: text("https.client.ca"),
+        grpc_ca_file: text("grpc.ca"),
+        grpc_allowed_wildcard_domain: text("grpc.allowed_wildcard_domain"),
+        grpc_health_check_common_names: parse_common_names(&text("grpc.health_check_commonNames")),
+        https_cert_file: text("https.volume.cert"),
+        https_key_file: text("https.volume.key"),
+        https_ca_file: text("https.volume.ca"),
+        grpc_cert_file: text("grpc.volume.cert"),
+        grpc_key_file: text("grpc.volume.key"),
+        grpc_client_cert_file: text("grpc.volume.client_cert"),
+        grpc_client_key_file: text("grpc.volume.client_key"),
+        // Go only reads CA from [grpc], not [grpc.volume]
+        grpc_volume_allowed_common_names: setting("grpc.volume.allowed_commonNames")
+            .map(|names| names.split(',').map(String::from).collect())
+            .unwrap_or_default(),
+        tls_policy: TlsPolicy {
+            min_version: text("tls.min_version"),
+            max_version: text("tls.max_version"),
+            cipher_suites: text("tls.cipher_suites"),
+        },
+        guard_white_list: text("guard.white_list")
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect(),
+        access_ui: flag("access.ui"),
+        fips_mode: setting("fips.mode"),
+        ..SecurityConfig::default()
+    };
+    for name in seaweed_common::jwt_keys::JWT_KEY_SETTINGS
+        .iter()
+        .filter(|name| name.starts_with("jwt.filer_signing"))
+    {
+        if let Some(key) = setting(name) {
+            cfg.set_filer_jwt_key(name, &key);
         }
     }
 
@@ -1384,6 +1286,71 @@ fn section_header(trimmed: &str) -> Option<&str> {
         .split_once('#')
         .map_or(trimmed, |(header, _)| header);
     Some(header.trim_end())
+}
+
+/// The value of the dotted `setting` in `table`, found as Go's viper finds it:
+/// table and key names match regardless of case, and a value that is not a
+/// string reads as its TOML text.
+fn toml_setting(table: &toml::Table, setting: &str) -> Option<String> {
+    let (section, name) = setting.rsplit_once('.')?;
+    let section = section
+        .split('.')
+        .try_fold(table, |t, part| toml_entry(t, part)?.as_table())?;
+    match toml_entry(section, name)? {
+        toml::Value::String(text) => Some(text.clone()),
+        other => Some(other.to_string()),
+    }
+}
+
+fn toml_entry<'a>(table: &'a toml::Table, name: &str) -> Option<&'a toml::Value> {
+    table.get(name).or_else(|| {
+        table
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value)
+    })
+}
+
+/// The `key = value` lines of a file that is not valid TOML, under the
+/// `[section]` header before each. Go's viper skips such a file; this server
+/// keeps reading what it can from it, one line at a time.
+fn lenient_toml_table(content: &str) -> toml::Table {
+    let mut table = toml::Table::new();
+    let mut section: Vec<String> = Vec::new();
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('#') || trimmed.is_empty() {
+            continue;
+        }
+        if let Some(header) = section_header(trimmed) {
+            section = header
+                .trim_start_matches('[')
+                .trim_end_matches(']')
+                .split('.')
+                .map(|part| part.trim().to_string())
+                .collect();
+            continue;
+        }
+        if let Some((key, value)) = trimmed.split_once('=') {
+            let current = section.iter().fold(&mut table, |t, part| {
+                let entry = t
+                    .entry(part.clone())
+                    .or_insert(toml::Value::Table(toml::Table::new()));
+                if !entry.is_table() {
+                    *entry = toml::Value::Table(toml::Table::new());
+                }
+                match entry {
+                    toml::Value::Table(next) => next,
+                    _ => unreachable!("replaced by a table above"),
+                }
+            });
+            current.insert(
+                key.trim().to_string(),
+                toml::Value::String(toml_value_text(value)),
+            );
+        }
+    }
+    table
 }
 
 /// Reads the right-hand side of `key = value` the way TOML (and so Go) does:
@@ -2546,6 +2513,39 @@ previous_key = "read-old"
         assert_eq!(cfg.jwt_signing_key, b"secret");
         let setting = resolve_fips_setting_with_env(path, &fake_env(&[])).unwrap();
         assert_eq!(setting.mode, FipsMode::On);
+    }
+
+    #[test]
+    fn test_security_config_reads_the_toml_forms_go_reads() {
+        for text in [
+            "[jwt.signing]\n\"key\" = \"0123456789\"\n\
+             [jwt.filer_signing]\n'key' = \"0123456789\"\n[fips]\n\"mode\" = \"on\"\n",
+            "[jwt.signing]\nkey = \"\"\"\n0123456789\"\"\"\n\
+             [jwt.filer_signing]\nkey = '''\n0123456789'''\n[fips]\nmode = \"on\"\n",
+            "jwt.signing.key = \"0123456789\"\njwt.filer_signing.key = \"0123456789\"\n\
+             fips.mode = \"on\"\n",
+            "[jwt]\nsigning = { key = \"0123456789\" }\nfiler_signing = { key = \"0123456789\" }\n\
+             [fips]\nmode = \"on\"\n",
+            "[ \"jwt\" . signing ]\nKey = \"0123456789\"\n[jwt.\"filer_signing\"]\nKEY = \"0123456789\"\n\
+             [FIPS]\nMode = \"on\"\n",
+        ] {
+            let tmp = tempfile::NamedTempFile::new().unwrap();
+            std::fs::write(tmp.path(), text).unwrap();
+            assert!(
+                text.parse::<toml::Table>().is_ok(),
+                "TOML, as Go reads it: {text}"
+            );
+            let cfg = parse_security_config_with_env(tmp.path().to_str().unwrap(), &fake_env(&[]));
+            let keys = cfg.jwt_keys();
+            for setting in ["jwt.signing.key", "jwt.filer_signing.key"] {
+                let key = keys
+                    .iter()
+                    .find(|(s, _)| *s == setting)
+                    .map(|(_, k)| k.as_slice());
+                assert_eq!(key, Some(&b"0123456789"[..]), "{setting} in {text}");
+            }
+            assert_eq!(cfg.fips_mode.as_deref(), Some("on"), "{text}");
+        }
     }
 
     #[test]
