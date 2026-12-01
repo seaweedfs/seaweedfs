@@ -2,6 +2,7 @@ package pub_balancer
 
 import (
 	"fmt"
+	"sync/atomic"
 
 	cmap "github.com/orcaman/concurrent-map/v2"
 	"github.com/seaweedfs/seaweedfs/weed/mq/topic"
@@ -16,6 +17,8 @@ type BrokerStats struct {
 	CpuUsagePercent     int32
 	TopicPartitionStats cmap.ConcurrentMap[string, *TopicPartitionStats] // key: topic_partition
 	Topics              []topic.Topic
+	// set once the broker's first stats arrive, so its loaded partitions are known
+	reported atomic.Bool
 }
 type TopicPartitionStats struct {
 	topic.TopicPartition
@@ -65,6 +68,7 @@ func (bs *BrokerStats) UpdateStats(stats *mq_pb.BrokerStats) {
 	}
 	bs.PublisherCount = publisherCount
 	bs.SubscriberCount = subscriberCount
+	bs.reported.Store(true)
 }
 
 func (bs *BrokerStats) RegisterAssignment(t *schema_pb.Topic, partition *schema_pb.Partition, isAdd bool) {

@@ -107,12 +107,13 @@ func (b *MessageQueueBroker) repairAssignmentsAfterJoins(ctx context.Context, re
 	if !b.isLockOwner() || !b.balancerSettled() {
 		return repaired
 	}
-	if lease := b.balancerLease(); b.pendingGenerations.needsRequeue(lease) {
-		if err := b.requeueHeldGenerations(ctx); err != nil {
+	lease := b.balancerLease()
+	if brokers := b.pendingGenerations.unscanned(lease, b.PubBalancer.ReportedBrokers()); len(brokers) > 0 {
+		if err := b.requeueHeldGenerations(ctx, brokers); err != nil {
 			glog.Warningf("requeue held generations: %v", err)
 			return repaired
 		}
-		b.pendingGenerations.requeued(lease)
+		b.pendingGenerations.scanned(lease, brokers)
 		b.deliverPendingGenerations(ctx)
 	}
 	joins := b.PubBalancer.Joins()
@@ -136,28 +137,43 @@ const generationRetryLimit = 2 * time.Minute
 type pendingGenerations struct {
 	sync.Mutex
 	byPartition map[string]*pendingGeneration
-	// the balancer lease whose loaded partitions were requeued
-	requeuedLease int64
-	requeuedOnce  bool
+	// the brokers whose loaded partitions were requeued under scannedLease
+	scannedLease   int64
+	scannedBrokers map[string]bool
 }
 
-func (s *pendingGenerations) needsRequeue(lease int64) bool {
+// unscanned lists the reported brokers whose loaded partitions are not requeued under lease yet.
+func (s *pendingGenerations) unscanned(lease int64, reported []string) (brokers []string) {
 	s.Lock()
 	defer s.Unlock()
-	return !s.requeuedOnce || s.requeuedLease != lease
+	if s.scannedBrokers == nil || s.scannedLease != lease {
+		s.scannedLease, s.scannedBrokers = lease, make(map[string]bool)
+	}
+	for _, broker := range reported {
+		if !s.scannedBrokers[broker] {
+			brokers = append(brokers, broker)
+		}
+	}
+	return brokers
 }
 
-func (s *pendingGenerations) requeued(lease int64) {
+func (s *pendingGenerations) scanned(lease int64, brokers []string) {
 	s.Lock()
 	defer s.Unlock()
-	s.requeuedLease, s.requeuedOnce = lease, true
+	if s.scannedLease != lease {
+		return
+	}
+	for _, broker := range brokers {
+		s.scannedBrokers[broker] = true
+	}
 }
 
-// requeueHeldGenerations queues the current generation of every partition its leader
-// reports loaded, once per balancer lease: the balancer before this one may have saved
-// a generation and stopped before handing it over. A leader already serving it takes
-// it as a no-op, and a partition loaded later reads topic.conf as it loads.
-func (b *MessageQueueBroker) requeueHeldGenerations(ctx context.Context) error {
+// requeueHeldGenerations queues the current generation of every partition one of
+// brokers reports loaded, once per broker and balancer lease, as its first stats
+// arrive: the balancer before this one may have saved a generation and stopped before
+// handing it over. A leader already serving it takes it as a no-op, and a partition
+// loaded later reads topic.conf as it loads.
+func (b *MessageQueueBroker) requeueHeldGenerations(ctx context.Context, brokers []string) error {
 	resp, err := b.ListTopics(ctx, &mq_pb.ListTopicsRequest{})
 	if err != nil {
 		return err
@@ -174,7 +190,10 @@ func (b *MessageQueueBroker) requeueHeldGenerations(ctx context.Context) error {
 			continue
 		}
 		for _, assignment := range conf.BrokerPartitionAssignments {
-			if assignment.LeaderBroker != "" && b.PubBalancer.HoldsPartition(assignment.LeaderBroker, t, topic.FromPbPartition(assignment.Partition)) {
+			scanned := slices.ContainsFunc(brokers, func(broker string) bool {
+				return assignment.LeaderBroker != "" && pb.ServerAddress(broker).Equals(pb.ServerAddress(assignment.LeaderBroker))
+			})
+			if scanned && b.PubBalancer.HoldsPartition(assignment.LeaderBroker, t, topic.FromPbPartition(assignment.Partition)) {
 				b.pendingGenerations.add(t, proto.Clone(assignment).(*mq_pb.BrokerPartitionAssignment))
 			}
 		}

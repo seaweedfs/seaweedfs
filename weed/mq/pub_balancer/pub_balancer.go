@@ -101,6 +101,16 @@ func (balancer *PubBalancer) onPubAddBroker(broker string, brokerStats *BrokerSt
 	balancer.joins.Add(1)
 }
 
+// ReportedBrokers lists the connected brokers whose stats have arrived.
+func (balancer *PubBalancer) ReportedBrokers() (brokers []string) {
+	for item := range balancer.Brokers.IterBuffered() {
+		if item.Val.reported.Load() {
+			brokers = append(brokers, item.Key)
+		}
+	}
+	return brokers
+}
+
 // HoldsPartition reports whether broker's last stats listed partition p of t as loaded.
 func (balancer *PubBalancer) HoldsPartition(broker string, t topic.Topic, p topic.Partition) bool {
 	key, found := findActiveBroker(balancer.Brokers, broker)
