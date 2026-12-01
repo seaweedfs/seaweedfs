@@ -7,8 +7,6 @@ import (
 	"io"
 	"math/rand/v2"
 	"net"
-	"sync/atomic"
-	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/mq/topic"
@@ -91,54 +89,10 @@ func (b *MessageQueueBroker) PublishMessage(stream mq_pb.SeaweedMessaging_Publis
 		return stream.Send(response)
 	}
 
-	// connect to follower brokers
-	if followerErr := localTopicPartition.MaybeConnectToFollowers(initMessage, b.grpcDialOption); followerErr != nil {
-		response.ErrorCode, response.Error = CreateBrokerError(BrokerErrorFollowerConnectionFailed, followerErr.Error())
-		glog.Errorf("MaybeConnectToFollowers: %v", followerErr)
-		return stream.Send(response)
-	}
-
 	// process each published messages
 	clientName := fmt.Sprintf("%v-%4d", findClientAddress(stream.Context()), rand.IntN(10000))
 	publisher := topic.NewLocalPublisher()
 	localTopicPartition.Publishers.AddPublisher(clientName, publisher)
-
-	// DISABLED: Periodic ack goroutine not needed with immediate per-message acks
-	// Immediate acks provide correct offset information for Kafka Gateway
-	var receivedSequence, acknowledgedSequence int64
-	var isClosed bool
-
-	if false {
-		ackInterval := int64(1)
-		if initMessage.AckInterval > 0 {
-			ackInterval = int64(initMessage.AckInterval)
-		}
-		go func() {
-			defer func() {
-				// println("stop sending ack to publisher", initMessage.PublisherName)
-			}()
-
-			lastAckTime := time.Now()
-			for !isClosed {
-				receivedSequence = atomic.LoadInt64(&localTopicPartition.AckTsNs)
-				if acknowledgedSequence < receivedSequence && (receivedSequence-acknowledgedSequence >= ackInterval || time.Since(lastAckTime) > 100*time.Millisecond) {
-					acknowledgedSequence = receivedSequence
-					response := &mq_pb.PublishMessageResponse{
-						AckTsNs: acknowledgedSequence,
-					}
-					if err := stream.Send(response); err != nil {
-						glog.Errorf("Error sending response %v: %v", response, err)
-					}
-					// Update acknowledged offset for this publisher
-					publisher.UpdateAckedOffset(acknowledgedSequence)
-					// println("sent ack", acknowledgedSequence, "=>", initMessage.PublisherName)
-					lastAckTime = time.Now()
-				} else {
-					time.Sleep(10 * time.Millisecond) // Reduced from 1s to 10ms for faster acknowledgments
-				}
-			}
-		}()
-	}
 
 	defer func() {
 		// remove the publisher
@@ -152,10 +106,6 @@ func (b *MessageQueueBroker) PublishMessage(stream mq_pb.SeaweedMessaging_Publis
 
 	// send a hello message
 	stream.Send(&mq_pb.PublishMessageResponse{})
-
-	defer func() {
-		isClosed = true
-	}()
 
 	// process each published messages
 	for {
@@ -199,6 +149,16 @@ func (b *MessageQueueBroker) PublishMessage(stream mq_pb.SeaweedMessaging_Publis
 		}
 
 		assignedOffset, err := localTopicPartition.PublishWithOffset(dataMessage)
+		if replica := localTopicPartition.Replica; replica != nil {
+			// acked only once the follower holds it too
+			if err == nil {
+				err = replica.WaitAcked(assignedOffset)
+			}
+			if replicaErr := replica.Err(); replicaErr != nil {
+				response.ErrorCode, response.Error = CreateBrokerError(BrokerErrorGenerationEnded, fmt.Sprintf("topic %v partition %v: %v", t, p, replicaErr))
+				return stream.Send(response)
+			}
+		}
 		if err != nil {
 			return fmt.Errorf("topic %v partition %v publish error: %w", initMessage.Topic, initMessage.Partition, err)
 		}

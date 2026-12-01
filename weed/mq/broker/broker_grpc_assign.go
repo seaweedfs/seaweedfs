@@ -47,7 +47,7 @@ func (b *MessageQueueBroker) AssignTopicPartitions(c context.Context, request *m
 				return nil, status.Errorf(codes.Unavailable, "broker %s is stopping", b.option.BrokerAddress())
 			}
 			if localPartition == nil {
-				localPartition, genErr := b.newLeaderPartition(t, partition, assignment.Epoch)
+				localPartition, genErr := b.newLeaderPartition(t, partition, assignment)
 				if genErr != nil {
 					b.accessLock.Unlock()
 					return nil, status.Errorf(codes.Unavailable, "%v", genErr)

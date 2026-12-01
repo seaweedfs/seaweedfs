@@ -1,7 +1,6 @@
 package topic
 
 import (
-	"context"
 	"fmt"
 	"strings"
 	"sync"
@@ -9,13 +8,8 @@ import (
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
-	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
-	"github.com/seaweedfs/seaweedfs/weed/pb/mq_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util/log_buffer"
-	"google.golang.org/grpc"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
 )
 
 type LocalPartition struct {
@@ -34,9 +28,10 @@ type LocalPartition struct {
 	// held while this broker leads the partition; nil on a follower
 	Fence *PartitionFence
 
-	publishFolloweMeStream mq_pb.SeaweedMessaging_PublishFollowMeClient
-	followerGrpcConnection *grpc.ClientConn
-	Follower               string
+	// replicates to the follower while this broker leads a replicated partition
+	Replica   *Replicator
+	Follower  string
+	publishMu sync.Mutex // keeps the follower's entries in offset order
 
 	// Track last activity for idle cleanup
 	lastActivityTime atomic.Int64 // Unix nano timestamp
@@ -73,29 +68,6 @@ func NewLocalPartition(partition Partition, logFlushInterval int, logFlushFn log
 // IsFenced reports that another broker took the partition's fence, so this one must stop serving it.
 func (p *LocalPartition) IsFenced() bool {
 	return p.Fence != nil && p.Fence.IsLost()
-}
-
-func (p *LocalPartition) Publish(message *mq_pb.DataMessage) error {
-	if err := p.LogBuffer.AddToBuffer(message); err != nil {
-		return fmt.Errorf("failed to add message to log buffer: %w", err)
-	}
-	p.UpdateActivity() // Track publish activity for idle cleanup
-
-	// maybe send to the follower
-	if p.publishFolloweMeStream != nil {
-		// println("recv", string(message.Key), message.TsNs)
-		if followErr := p.publishFolloweMeStream.Send(&mq_pb.PublishFollowMeRequest{
-			Message: &mq_pb.PublishFollowMeRequest_Data{
-				Data: message,
-			},
-		}); followErr != nil {
-			return fmt.Errorf("send to follower %s: %v", p.Follower, followErr)
-		}
-	} else {
-		atomic.StoreInt64(&p.AckTsNs, message.TsNs)
-	}
-
-	return nil
 }
 
 func (p *LocalPartition) Subscribe(clientName string, startPosition log_buffer.MessagePosition,
@@ -258,60 +230,6 @@ func (p *LocalPartition) WaitUntilNoPublishers() {
 	}
 }
 
-func (p *LocalPartition) MaybeConnectToFollowers(initMessage *mq_pb.PublishMessageRequest_InitMessage, grpcDialOption grpc.DialOption) (err error) {
-	if p.publishFolloweMeStream != nil {
-		return nil
-	}
-	if initMessage.FollowerBroker == "" {
-		return nil
-	}
-
-	p.Follower = initMessage.FollowerBroker
-	ctx := context.Background()
-	p.followerGrpcConnection, err = pb.GrpcDial(ctx, p.Follower, true, grpcDialOption)
-	if err != nil {
-		return fmt.Errorf("fail to dial %s: %v", p.Follower, err)
-	}
-	followerClient := mq_pb.NewSeaweedMessagingClient(p.followerGrpcConnection)
-	p.publishFolloweMeStream, err = followerClient.PublishFollowMe(ctx)
-	if err != nil {
-		return fmt.Errorf("fail to create publish client: %w", err)
-	}
-	if err = p.publishFolloweMeStream.Send(&mq_pb.PublishFollowMeRequest{
-		Message: &mq_pb.PublishFollowMeRequest_Init{
-			Init: &mq_pb.PublishFollowMeRequest_InitMessage{
-				Topic:     initMessage.Topic,
-				Partition: initMessage.Partition,
-			},
-		},
-	}); err != nil {
-		return err
-	}
-
-	// start receiving ack from follower
-	go func() {
-		defer func() {
-			// println("stop receiving ack from follower")
-		}()
-
-		for {
-			ack, err := p.publishFolloweMeStream.Recv()
-			if err != nil {
-				e, _ := status.FromError(err)
-				if e.Code() == codes.Canceled {
-					glog.V(0).Infof("local partition %v follower %v stopped", p.Partition, p.Follower)
-					return
-				}
-				glog.Errorf("Receiving local partition %v  follower %s ack: %v", p.Partition, p.Follower, err)
-				return
-			}
-			atomic.StoreInt64(&p.AckTsNs, ack.AckTsNs)
-			// println("recv ack", ack.AckTsNs)
-		}
-	}()
-	return nil
-}
-
 func (p *LocalPartition) MaybeShutdownLocalPartition() (hasShutdown bool) {
 
 	if p.Publishers.Size() == 0 && p.Subscribers.Size() == 0 {
@@ -319,19 +237,8 @@ func (p *LocalPartition) MaybeShutdownLocalPartition() (hasShutdown bool) {
 		for !p.LogBuffer.IsAllFlushed() {
 			time.Sleep(113 * time.Millisecond)
 		}
-		if p.publishFolloweMeStream != nil {
-			// send close to the follower
-			if followErr := p.publishFolloweMeStream.Send(&mq_pb.PublishFollowMeRequest{
-				Message: &mq_pb.PublishFollowMeRequest_Close{
-					Close: &mq_pb.PublishFollowMeRequest_CloseMessage{},
-				},
-			}); followErr != nil {
-				glog.Errorf("Error closing follower stream: %v", followErr)
-			}
-			glog.V(4).Infof("closing grpcConnection to follower")
-			p.followerGrpcConnection.Close()
-			p.publishFolloweMeStream = nil
-			p.Follower = ""
+		if p.Replica != nil {
+			p.Replica.Close()
 		}
 
 		hasShutdown = true
@@ -379,18 +286,10 @@ func (p *LocalPartition) Shutdown() {
 	glog.V(0).Infof("local partition %v shutting down", p.Partition)
 }
 
-func (p *LocalPartition) NotifyLogFlushed(flushTsNs int64) {
-	if p.publishFolloweMeStream != nil {
-		if followErr := p.publishFolloweMeStream.Send(&mq_pb.PublishFollowMeRequest{
-			Message: &mq_pb.PublishFollowMeRequest_Flush{
-				Flush: &mq_pb.PublishFollowMeRequest_FlushMessage{
-					TsNs: flushTsNs,
-				},
-			},
-		}); followErr != nil {
-			glog.Errorf("send follower %s flush message: %v", p.Follower, followErr)
-		}
-		// println("notifying", p.Follower, "flushed at", flushTsNs)
+// NotifyLogFlushed tells the follower every entry up to offset is stored.
+func (p *LocalPartition) NotifyLogFlushed(offset int64) {
+	if p.Replica != nil {
+		p.Replica.Flushed(offset)
 	}
 }
 

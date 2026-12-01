@@ -13,7 +13,9 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/mq"
 	"github.com/seaweedfs/seaweedfs/weed/mq/logstore"
 	"github.com/seaweedfs/seaweedfs/weed/mq/topic"
+	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/mq_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
@@ -27,9 +29,11 @@ var (
 // fenceTakeTimeout bounds the filer calls a fence take makes while holding accessLock.
 var fenceTakeTimeout = 10 * time.Second
 
-// newLeaderPartition takes the partition's fence for epoch before anything reads
-// the partition's files, so a previous leader can no longer add to them.
-func (b *MessageQueueBroker) newLeaderPartition(t topic.Topic, partition topic.Partition, epoch int64) (*topic.LocalPartition, error) {
+// newLeaderPartition takes the partition's fence for the assignment's epoch before
+// anything reads the partition's files, so a previous leader can no longer add to
+// them, then starts replicating to the assigned follower.
+func (b *MessageQueueBroker) newLeaderPartition(t topic.Topic, partition topic.Partition, assignment *mq_pb.BrokerPartitionAssignment) (*topic.LocalPartition, error) {
+	epoch := assignment.Epoch
 	ctx, cancel := context.WithTimeout(context.Background(), fenceTakeTimeout)
 	defer cancel()
 	fence, err := b.takePartitionFence(ctx, t, partition, epoch)
@@ -41,6 +45,19 @@ func (b *MessageQueueBroker) newLeaderPartition(t topic.Topic, partition topic.P
 	if err := b.initializePartitionOffsetFromExistingData(localPartition, t, partition); err != nil {
 		localPartition.Shutdown()
 		return nil, err
+	}
+	if follower := assignment.FollowerBroker; follower != "" && !pb.ServerAddress(follower).Equals(b.option.BrokerAddress()) {
+		replica, err := topic.StartReplicator(follower, b.grpcDialOption, &mq_pb.PublishFollowMeRequest_InitMessage{
+			Topic:     t.ToPbTopic(),
+			Partition: assignment.Partition,
+			Epoch:     epoch,
+			Leader:    string(b.option.BrokerAddress()),
+		})
+		if err != nil {
+			localPartition.Shutdown()
+			return nil, err
+		}
+		localPartition.Replica, localPartition.Follower = replica, follower
 	}
 	return localPartition, nil
 }

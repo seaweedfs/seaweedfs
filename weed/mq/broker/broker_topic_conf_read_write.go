@@ -183,7 +183,7 @@ func (b *MessageQueueBroker) genLocalPartitionFromFiler(t topic.Topic, partition
 		if pb.ServerAddress(assignment.LeaderBroker).Equals(self) && partition.LogicalEquals(assignmentPartition) {
 			partition = assignmentPartition
 			glog.V(4).Infof("Creating local partition for %s %s", t, partition)
-			if localPartition, err = b.newLeaderPartition(t, partition, assignment.Epoch); err != nil {
+			if localPartition, err = b.newLeaderPartition(t, partition, assignment); err != nil {
 				return nil, false, err
 			}
 

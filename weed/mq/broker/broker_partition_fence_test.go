@@ -329,7 +329,7 @@ func TestTakeFenceGivesUpOnAStalledFiler(t *testing.T) {
 
 	done := make(chan error, 1)
 	go func() {
-		_, err := b.newLeaderPartition(fenceTestTopic, fenceTestPartition, 1)
+		_, err := b.newLeaderPartition(fenceTestTopic, fenceTestPartition, &mq_pb.BrokerPartitionAssignment{Partition: fenceTestPartition.ToPbPartition(), Epoch: 1})
 		done <- err
 	}()
 	select {
@@ -378,7 +378,7 @@ func TestReassignedLeaderReplacesItsFencedPartition(t *testing.T) {
 func TestReassignmentReloadsAnOlderEpoch(t *testing.T) {
 	f, b := newFencingFiler(t)
 	old, _ := newFencedPartition(t, b)
-	if err := old.Publish(&mq_pb.DataMessage{Key: []byte("k"), Value: []byte("v"), TsNs: time.Now().UnixNano()}); err != nil {
+	if _, err := old.PublishWithOffset(&mq_pb.DataMessage{Key: []byte("k"), Value: []byte("v"), TsNs: time.Now().UnixNano()}); err != nil {
 		t.Fatal(err)
 	}
 	assign := func(epoch int64) *topic.LocalPartition {
@@ -427,7 +427,7 @@ func TestLookupReloadsAnOlderEpoch(t *testing.T) {
 func TestConcurrentReloadsWaitForTheLastFlush(t *testing.T) {
 	f, b := newFencingFiler(t)
 	old, _ := newFencedPartition(t, b)
-	if err := old.Publish(&mq_pb.DataMessage{Key: []byte("k"), Value: []byte("v"), TsNs: time.Now().UnixNano()}); err != nil {
+	if _, err := old.PublishWithOffset(&mq_pb.DataMessage{Key: []byte("k"), Value: []byte("v"), TsNs: time.Now().UnixNano()}); err != nil {
 		t.Fatal(err)
 	}
 	f.uploadGate = make(chan struct{})
