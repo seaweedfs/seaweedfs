@@ -69,6 +69,9 @@ func (f *Filer) maybeLazyFetchFromRemote(ctx context.Context, p util.FullPath) (
 	if !found {
 		return nil, nil
 	}
+	if ctx.Value(lookupWritesContextKey{}) != nil {
+		return nil, ErrLookupNeedsWrite
+	}
 
 	relPath := strings.TrimPrefix(string(p), string(mountDir))
 	if relPath != "" && !strings.HasPrefix(relPath, "/") {

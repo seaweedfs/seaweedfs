@@ -35,7 +35,14 @@ import (
 // Any read whose result a client versions must go through here.
 func (fs *FilerServer) fencedFindEntry(ctx context.Context, path util.FullPath) (entry *filer.Entry, logTsNs int64, err error) {
 	pathLock := fs.entryLockTable.AcquireLock("fencedFindEntry", path, util.SharedLock)
-	entry, err = fs.filer.FindEntry(ctx, path)
+	entry, err = fs.filer.FindEntry(filer.WithoutLookupWrites(ctx), path)
+	if errors.Is(err, filer.ErrLookupNeedsWrite) {
+		// A write under a shared lock could log its event between another
+		// reader's read and its fence; take the path to ourselves for it.
+		fs.entryLockTable.ReleaseLock(path, pathLock)
+		pathLock = fs.entryLockTable.AcquireLock("fencedFindEntry", path, util.ExclusiveLock)
+		entry, err = fs.filer.FindEntry(ctx, path)
+	}
 	// After the read: it may itself log an event (a remote import, an expiry
 	// delete) that the returned entry reflects.
 	logTsNs = fs.filer.LogFenceTsNs()
