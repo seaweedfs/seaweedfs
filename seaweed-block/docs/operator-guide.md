@@ -419,6 +419,10 @@ A snapshot delete can answer `head_conflict` (HTTP 409, retryable) too: another 
 holder's cleaning beginning, landed between the delete's read of HEAD and its write. Nothing of the delete applied;
 retry it (`TestSnapshotDeleteRacedByACleanBeginIsAHeadConflict`).
 
+On development builds with snapshot operations, the CLI prints an operation ID before admission. Keep that ID and pass `--request-id` on retries, including after interruption; `--no-wait` returns the typed handle without polling. After asynchronous admission, `--timeout` bounds individual calls, not total observation time. Interrupting observation does not cancel server-owned work. A retained operation answers its original outcome even after the snapshot name is removed or reused. The bounded-retirement contract and asynchronous delete remain under development; this is not a release-branch guarantee.
+
+The following request-timeout behavior describes released synchronous servers.
+
 A snapshot's time grows with the data changed since the volume's last cut. `sw-block ops chunk snapshot` waits 60 s by default, so pass `--timeout` above the expected time; the
 server bounds one request at 5 minutes whatever `--timeout` says. A request that runs
 out of time answers a retryable code: `remote_unavailable` or `deadline_exceeded` when it ran out before its commit,

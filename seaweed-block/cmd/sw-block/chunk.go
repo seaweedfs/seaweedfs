@@ -248,7 +248,7 @@ func chunkSnapshot(args []string, stdout, stderr io.Writer) int {
 	fs.BoolVar(&pin, "pin", false, "shorthand for --class pinned")
 	fs.BoolVar(&noWait, "no-wait", false, "return the durable snapshot operation handle without observing completion")
 	fs.Var(labels, "label", "key=value label (repeatable)")
-	fs.DurationVar(&timeout, "timeout", 60*time.Second, chunkTimeoutHelp)
+	fs.DurationVar(&timeout, "timeout", 60*time.Second, "admission and individual observation request bound; asynchronous observation has no overall deadline; interrupt or --no-wait preserves the operation ID for resume")
 	if err := fs.Parse(args); err != nil {
 		return chunkFail(chunkName(fs), stdout, stderr, ops.VolumeStatusExitInvalid, codeBadRequestCLI, err.Error(), false)
 	}

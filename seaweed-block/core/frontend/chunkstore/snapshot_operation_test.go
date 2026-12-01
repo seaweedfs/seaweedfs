@@ -81,6 +81,64 @@ func TestSnapshotOperationStallReadmissionFencesOldOwner(t *testing.T) {
 	}
 }
 
+// This deterministic seam witness pauses publication after its receipt guard.
+// Advancing the receipt's owner must invalidate that already-checked HEAD CAS.
+func TestSnapshotOperationReadmissionInvalidatesCheckedPublication(t *testing.T) {
+	for _, readmit := range []bool{false, true} {
+		t.Run(map[bool]string{false: "unchanged-owner-control", true: "readmitted-owner"}[readmit], func(t *testing.T) {
+			ctx := context.Background()
+			_, _, st, _ := cleanFixture(t)
+			op, _, err := st.CreateSnapshotOperation(ctx, "publication-race", "create", "s", strings.Repeat("a", 64))
+			if err != nil {
+				t.Fatal(err)
+			}
+			op, err = st.AdvanceSnapshotOperation(ctx, op, "running", nil, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			h, found, err := st.ReadHead(ctx)
+			if err != nil || !found {
+				t.Fatal(err)
+			}
+			raw, err := h.Encode()
+			if err != nil {
+				t.Fatal(err)
+			}
+			next, err := layout.DecodeHead(raw, h.Gen, h.VolumeID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			next.Version = 1
+			sn := next.Snapshots["s"]
+			sn.Meta.Operation = &layout.SnapshotOperationBinding{ID: op.ID, Instance: op.Instance, Owner: op.Owner, Generation: h.Gen + 1, Epoch: h.Epoch}
+			next.Snapshots["s"] = sn
+			if err := st.GuardSnapshotOperations(ctx, h, next); err != nil {
+				t.Fatal(err)
+			}
+			if readmit {
+				stalled, err := st.AdvanceSnapshotOperation(ctx, op, "stalled", nil, "")
+				if err != nil {
+					t.Fatal(err)
+				}
+				fresh, err := st.AdvanceSnapshotOperation(ctx, stalled, "running", nil, "")
+				if err != nil {
+					t.Fatal(err)
+				}
+				if fresh.Owner == op.Owner {
+					t.Fatal("fixture failed to change owner")
+				}
+			}
+			err = st.UpdateHead(ctx, h.Gen, next, layout.CauseCommit)
+			if !readmit && err != nil {
+				t.Fatalf("unchanged owner failed publication: %v", err)
+			}
+			if readmit && err == nil {
+				t.Fatal("revoked owner published after readmission acknowledged a new owner")
+			}
+		})
+	}
+}
+
 func TestSnapshotOperationBindingCanonicalRoundTrip(t *testing.T) {
 	ctx := context.Background()
 	_, _, s, _ := cleanFixture(t)

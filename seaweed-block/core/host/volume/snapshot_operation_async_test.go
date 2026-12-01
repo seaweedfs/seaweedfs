@@ -11,10 +11,42 @@ import (
 	"github.com/seaweedfs/seaweed-block/core/storage"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"sync/atomic"
 	"testing"
 	"time"
 )
+
+func TestSnapshotOperationChangedIntentHTTPConflictBeforeWrite(t *testing.T) {
+	ctx := context.Background()
+	dp, f, _, head := limitVolume(t)
+	ctl := NewChunkControl(dp, f.Catalog, f.Ref)
+	if _, err := ctl.Snapshot(ctx, "v1", ChunkSnapshotRequest{Name: "daily", RequestID: "http-conflict"}); err != nil {
+		t.Fatal(err)
+	}
+	server := chunkServer(t, ctl, true)
+	t.Cleanup(func() { _ = server.Close(context.Background()) })
+	before := head()
+	r := httptest.NewRequest(http.MethodPost, "/chunk/snapshot", bytes.NewBufferString(`{"volumeID":"v1","name":"other","requestID":"http-conflict"}`))
+	r.RemoteAddr = "127.0.0.1:4444"
+	r.Header.Set("Prefer", "respond-async")
+	w := httptest.NewRecorder()
+	server.chunkMux().ServeHTTP(w, r)
+	var answer struct {
+		Code      string `json:"code"`
+		Retryable bool   `json:"retryable"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &answer); err != nil {
+		t.Fatal(err)
+	}
+	if w.Code != http.StatusConflict || answer.Code != "operation_conflict" || answer.Retryable {
+		t.Fatalf("intent refusal: %d %s", w.Code, w.Body.String())
+	}
+	after := head()
+	if !reflect.DeepEqual(before, after) {
+		t.Fatal("changed intent wrote HEAD")
+	}
+}
 
 func TestSnapshotOperationAsyncAdmissionOwnsWorkerAndPollIsReadOnly(t *testing.T) {
 	ctx := context.Background()
@@ -275,19 +307,49 @@ func TestSnapshotOperationControlReplacementJoinsAndCannotReopenStoppedOwner(t *
 	}
 }
 
-func TestSnapshotOperationCloseAlsoJoinsLegacySynchronousRequest(t *testing.T){
- ctx:=context.Background();dp,f,s,_:=limitVolume(t)
- if _,err:=s.Write(0,bytes.Repeat([]byte{'A'},4096));err!=nil{t.Fatal(err)}
- entered:=make(chan struct{},1)
- f.Blobs.PutHook=func(ctx context.Context)error{entered<-struct{}{};<-ctx.Done();return ctx.Err()}
- ctl:=NewChunkControl(dp,f.Catalog,f.Ref).(*chunkControl)
- caller,cancel:=context.WithCancel(ctx)
- done:=make(chan error,1)
- go func(){_,err:=ctl.Snapshot(caller,"v1",ChunkSnapshotRequest{Name:"daily",RequestID:"legacy-borrow"});done<-err}()
- joined:=false
- defer func(){cancel();if !joined{select{case <-done:case <-time.After(3*time.Second):t.Error("legacy caller did not join")}}}()
- select{case <-entered:case <-time.After(time.Second):t.Fatal("legacy request never borrowed storage")}
- closing,stop:=context.WithTimeout(ctx,3*time.Second);defer stop()
- if err:=ctl.closeSnapshotOperations(closing);err!=nil{t.Fatal(err)}
- select{case err:=<-done:joined=true;if err==nil{t.Fatal("canceled legacy attempt answered success")};case <-time.After(time.Second):t.Fatal("close returned while a synchronous request still borrowed storage")}
+func TestSnapshotOperationCloseAlsoJoinsLegacySynchronousRequest(t *testing.T) {
+	ctx := context.Background()
+	dp, f, s, _ := limitVolume(t)
+	if _, err := s.Write(0, bytes.Repeat([]byte{'A'}, 4096)); err != nil {
+		t.Fatal(err)
+	}
+	entered := make(chan struct{}, 1)
+	f.Blobs.PutHook = func(ctx context.Context) error { entered <- struct{}{}; <-ctx.Done(); return ctx.Err() }
+	ctl := NewChunkControl(dp, f.Catalog, f.Ref).(*chunkControl)
+	caller, cancel := context.WithCancel(ctx)
+	done := make(chan error, 1)
+	go func() {
+		_, err := ctl.Snapshot(caller, "v1", ChunkSnapshotRequest{Name: "daily", RequestID: "legacy-borrow"})
+		done <- err
+	}()
+	joined := false
+	defer func() {
+		cancel()
+		if !joined {
+			select {
+			case <-done:
+			case <-time.After(3 * time.Second):
+				t.Error("legacy caller did not join")
+			}
+		}
+	}()
+	select {
+	case <-entered:
+	case <-time.After(time.Second):
+		t.Fatal("legacy request never borrowed storage")
+	}
+	closing, stop := context.WithTimeout(ctx, 3*time.Second)
+	defer stop()
+	if err := ctl.closeSnapshotOperations(closing); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-done:
+		joined = true
+		if err == nil {
+			t.Fatal("canceled legacy attempt answered success")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("close returned while a synchronous request still borrowed storage")
+	}
 }
