@@ -34,10 +34,11 @@ type logBundle struct {
 	Since     time.Time        `json:"since"`
 	Until     time.Time        `json:"until"`
 	Artifacts []bundleArtifact `json:"artifacts"`
-	// Redaction is "not_proven" when the collection's time budget ended
-	// before every declared source (-log-file, -unit, -pid) was read for
-	// credential discovery; the bundle then holds no artifact but this
-	// manifest. Skipped names them.
+	// Redaction is "not_proven" when a declared source (-log-file, -unit,
+	// -pid) was not read whole for credential discovery (cut by the time
+	// budget, unreadable, over its bound, truncated); the bundle then holds
+	// no artifact but this manifest, with fixed diagnostics only. Skipped
+	// names those sources.
 	Redaction string   `json:"redaction,omitempty"`
 	Skipped   []string `json:"skipped,omitempty"`
 	bytes     int
@@ -63,15 +64,18 @@ func (b *logBundle) add(name string, data []byte, err error) {
 	b.addSource(name, data, err, true)
 }
 
-// addDeclared adds a declared source the time budget bounds (a -unit's
-// command): one that fails once the budget has ended was cut before its
-// credentials could be discovered.
+// addDeclared adds a declared source (a -unit's command, a -pid): a failed
+// one (cut by the time budget, a failed or truncated command, unreadable
+// arguments) was not read whole, so its credentials are not all discovered.
 func (b *logBundle) addDeclared(name string, data []byte, err error) {
-	if err != nil && b.ctx != nil && b.ctx.Err() != nil {
-		b.Skipped = append(b.Skipped, name)
+	if err != nil {
+		b.unproven(name)
 	}
 	b.addSource(name, data, err, true)
 }
+
+// unproven records a declared source whose discovery did not complete.
+func (b *logBundle) unproven(name string) { b.Skipped = append(b.Skipped, name) }
 
 // addSource adds a source; discover says its bytes are still to be
 // discovered (a log file's were, whole, as it was read).
@@ -112,12 +116,15 @@ func (b *logBundle) write(dir string) error {
 	}
 	// A source cut by the time budget may hold a credential repeated in
 	// another artifact: no artifact is written whose redaction is not proven.
+	// Every free-form error goes too: only fixed diagnostics remain.
 	if len(b.Skipped) > 0 {
 		b.Redaction = "not_proven"
 		for i := range b.Artifacts {
-			if a := &b.Artifacts[i]; a.data != nil {
-				a.data, a.State, a.Error = nil, "withheld", "redaction not proven: the time budget ended before every source was read"
+			a := &b.Artifacts[i]
+			if a.data != nil {
+				a.State = "withheld"
 			}
+			a.data, a.Error = nil, "withheld: redaction not proven"
 		}
 	}
 	outputBytes := 0
@@ -193,8 +200,12 @@ func (s inspectionShell) collectLogs(args []string, stdout, stderr io.Writer) in
 	// never cuts their discovery. The status reads, not declared, come last.
 	b.collectLocal(ctx, units, pids)
 	for i, p := range files {
-		data, err := readBundleLog(p, b.Since, b.Until, b.discover)
-		b.addSource(fmt.Sprintf("file-%03d.log", i+1), data, err, false)
+		name, discovered := fmt.Sprintf("file-%03d.log", i+1), false
+		data, err := readBundleLog(p, b.Since, b.Until, func(raw []byte) { b.discover(raw); discovered = true })
+		if !discovered && !errors.Is(err, errBundleLogMissing) {
+			b.unproven(name) // refused before discovery: not a regular file, changed, over 4 MiB, not text, unreadable
+		}
+		b.addSource(name, data, err, false)
 	}
 	b.collectStatus(ctx, s)
 	if err := b.write(dir); err != nil {
@@ -202,12 +213,16 @@ func (s inspectionShell) collectLogs(args []string, stdout, stderr io.Writer) in
 		return 1
 	}
 	if b.Redaction == "not_proven" {
+		skipped := make([]string, len(b.Skipped)) // printed as sanitized as the manifest
+		for i, name := range b.Skipped {
+			skipped[i] = b.redactor.redactText(name)
+		}
 		if *format == "json" {
-			_ = json.NewEncoder(stdout).Encode(map[string]any{"bundle_written": true, "complete": false, "redaction": "not_proven", "skipped": b.Skipped, "manifest": "manifest.json"})
+			_ = json.NewEncoder(stdout).Encode(map[string]any{"bundle_written": true, "complete": false, "redaction": "not_proven", "skipped": skipped, "manifest": "manifest.json"})
 		} else {
-			named := b.Skipped
+			named := skipped
 			if len(named) > 8 {
-				named = append(append([]string(nil), named[:8]...), fmt.Sprintf("and %d more", len(b.Skipped)-8))
+				named = append(append([]string(nil), named[:8]...), fmt.Sprintf("and %d more", len(skipped)-8))
 			}
 			fmt.Fprintf(stdout, "bundle written; incomplete: redaction not proven (not read in time: %s); only manifest.json was written\n", strings.Join(named, ", "))
 		}
@@ -231,8 +246,16 @@ func (s inspectionShell) collectLogs(args []string, stdout, stderr io.Writer) in
 	}
 	return 0
 }
+
+// errBundleLogMissing: a declared log file that does not exist holds
+// nothing to discover; it is unavailable, not unproven.
+var errBundleLogMissing = errors.New("log file is unavailable")
+
 func readBundleLog(path string, since, until time.Time, discover ...func([]byte)) ([]byte, error) {
 	before, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, errBundleLogMissing
+	}
 	if err != nil {
 		return nil, errors.New("log file is unavailable")
 	}
