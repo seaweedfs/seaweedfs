@@ -24,8 +24,13 @@ func (b *MessageQueueBroker) AssignTopicPartitions(c context.Context, request *m
 	for _, assignment := range request.BrokerPartitionAssignments {
 		t := topic.FromPbTopic(request.Topic)
 		partition := topic.FromPbPartition(assignment.Partition)
-		b.localTopicManager.WaitRetired(t, partition)
 		b.accessLock.Lock()
+		for !request.IsDraining && b.localTopicManager.GetLocalPartition(t, partition) == nil && b.localTopicManager.RetiringPartition(t, partition) != nil {
+			// its flush takes accessLock, so wait without it
+			b.accessLock.Unlock()
+			b.localTopicManager.WaitRetired(t, partition)
+			b.accessLock.Lock()
+		}
 		if request.IsDraining {
 			// TODO drain existing topic partition subscriptions
 			b.localTopicManager.RemoveLocalPartition(t, partition)
