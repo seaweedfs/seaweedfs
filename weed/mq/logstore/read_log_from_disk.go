@@ -498,7 +498,7 @@ func newLogReader(filerClient filer_pb.FilerClient, t topic.Topic, p topic.Parti
 			}
 			if isDone {
 				if isOffsetBased {
-					return log_buffer.NewMessagePositionFromOffset(lastDeliveredOffset + 1), true, nil
+					return log_buffer.NewMessagePositionFromOffset(stoppedReadOffset(startOffset, lastDeliveredOffset, candidateFiles[i+1:])), true, nil
 				}
 				return log_buffer.NewMessagePosition(stoppedReadTsNs(startTsNs, lastDeliveredTsNs, candidateFiles[i+1:]), -2), true, nil
 			}

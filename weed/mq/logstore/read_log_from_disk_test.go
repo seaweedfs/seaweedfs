@@ -564,6 +564,38 @@ func TestFetchByOffsetOverFilesSortingOutOfOffsetOrder(t *testing.T) {
 	}
 }
 
+// In an unordered partition a later file can hold offsets below ones already delivered;
+// a stopped offset read resumes at or below them.
+func TestReadFromDiskByOffsetStoppedEarlySkipsNothing(t *testing.T) {
+	volume := serveChunks(t, map[string][]byte{
+		"/3,01": encodeLogEntries(t, &filer_pb.LogEntry{TsNs: 1, Offset: 0}, &filer_pb.LogEntry{TsNs: 2, Offset: 1}, &filer_pb.LogEntry{TsNs: 3, Offset: 4}, &filer_pb.LogEntry{TsNs: 4, Offset: 5}),
+		"/3,02": encodeLogEntries(t, &filer_pb.LogEntry{TsNs: 5, Offset: 2}, &filer_pb.LogEntry{TsNs: 6, Offset: 3}),
+	})
+	ranged := func(file *filer_pb.Entry, minOffset, maxOffset int64) *filer_pb.Entry {
+		file.Extended = map[string][]byte{
+			mq.ExtendedAttrOffsetMin: binary.BigEndian.AppendUint64(nil, uint64(minOffset)),
+			mq.ExtendedAttrOffsetMax: binary.BigEndian.AppendUint64(nil, uint64(maxOffset)),
+		}
+		return file
+	}
+	second := time.Date(2026, 11, 30, 10, 0, 0, 0, time.UTC)
+	_, client := serveFiler(t, volume,
+		ranged(volume.file(topic.LogFileName(second, 0), "3,01"), 0, 5),
+		ranged(volume.file(topic.LogFileName(second.Add(time.Second), 2), "3,02"), 2, 3))
+
+	var got []int64
+	position, isDone, err := testPartitionReader(client)(log_buffer.NewMessagePositionFromOffset(0), 0, func(logEntry *filer_pb.LogEntry) (bool, error) {
+		got = append(got, logEntry.Offset)
+		return logEntry.Offset == 4, nil
+	})
+	if err != nil || !isDone {
+		t.Fatalf("done %v err %v", isDone, err)
+	}
+	if !slices.Equal(got, []int64{0, 1, 4}) || position.Offset > 2 {
+		t.Errorf("stopped after %v, resuming at %d past the unread offsets 2 and 3", got, position.Offset)
+	}
+}
+
 // A callback that says it is done stops the read inside a chunk, before later chunks
 // and files are fetched, and the returned position follows the last entry delivered.
 func TestReadFromDiskStopsWhenTheCallbackIsDone(t *testing.T) {
