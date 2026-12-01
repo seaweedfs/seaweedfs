@@ -1557,7 +1557,7 @@ func (l *chunkLayerImpl) captureLocked(ctx context.Context, detach bool) (res ch
 		inPlace := byChange && fromBase              // cur is the cut's base: its candidates only
 		finishCapturedCut(cur, h, nil, nil, inPlace) // nothing new: no CAS
 		persistCapturedMap(capturedVersions)
-		return chunkCutResult{H: h, Head: cutResultHead(cur, inPlace), Noop: true, FullHash: all}, nil
+		return chunkCutResult{H: h, Head: resultHead(cur), Noop: true, FullHash: all}, nil
 	}
 	expected := chunkHeadVersion{Gen: baseHead.Gen, Epoch: baseHead.Epoch}
 	// On the v1.1 format the commit goes by change: one owned change set,
@@ -1605,7 +1605,7 @@ func (l *chunkLayerImpl) captureLocked(ctx context.Context, detach bool) (res ch
 		finishCapturedCut(next, h, changed, newKeys, changes != nil)
 		l.shadowCommit(captured, capturedVersions)
 		persistCapturedMap(capturedVersions)
-		return l.cutDone(chunkCutResult{H: h, Head: cutResultHead(next, changes != nil), FullHash: all}, detach), nil
+		return l.cutDone(chunkCutResult{H: h, Head: resultHead(next), FullHash: all}, detach), nil
 	}
 	// Precondition or unknown outcome: resolve by re-reading HEAD, never by
 	// a blind retry.
@@ -1649,7 +1649,7 @@ func (l *chunkLayerImpl) captureLocked(ctx context.Context, detach bool) (res ch
 		finishCapturedCut(cur, h, changed, newKeys, false) // cur is HEAD as read: whole
 		l.shadowCommit(captured, capturedVersions)
 		persistCapturedMap(capturedVersions)
-		return l.cutDone(chunkCutResult{H: h, Head: copyHead(cur), FullHash: all}, detach), nil
+		return l.cutDone(chunkCutResult{H: h, Head: resultHead(cur), FullHash: all}, detach), nil
 	}
 	// HEAD moved past the CAS's base without it: it can never land, and
 	// what it staged was compared against a HEAD that is gone.
@@ -1761,14 +1761,14 @@ func (l *chunkLayerImpl) SettleDetach(ctx context.Context) (settled detachSettle
 	l.pendingCaptured, l.pendingChanges, l.pendingMarked = nil, nil, nil
 	switch {
 	case proposalLanded(cur, *pending, base.Gen, changes, marked):
-		l.noteSettled(l.head, cur)
+		l.noteSettledFromHeadLocked(cur)
 		l.setHeadLocked(copyHead(cur))
 		l.remoteLSN = cur.RemoteLSN
 		l.shadowCommitCaptured(landed, true)
-		cut.Head = copyHead(cur)
+		cut.Head = resultHead(cur)
 		l.detached = &cut
 		r := cut
-		r.Head = copyHead(cur)
+		r.Head = resultHead(cur)
 		return detachApplied, r, nil
 	case l.supersededBy(cur):
 		l.fenced = true
@@ -2018,6 +2018,21 @@ func cutResultHead(h chunkHead, byChange bool) chunkHead {
 	return out
 }
 
+// resultHead is the HEAD every cut, settlement and detach outcome reports and
+// keeps: identity only on the v1.1 format, on every path (a whole read's,
+// a re-proposal's, a no-op's), so no result holds a chunk map; whole before.
+func resultHead(h chunkHead) chunkHead { return cutResultHead(h, chunkV11Format) }
+
+// noteSettledFromHeadLocked records the publication from the layer's HEAD,
+// whole (the ref table's image on the v1.1 format), to next, before next is
+// installed. Caller holds stMu.
+func (l *chunkLayerImpl) noteSettledFromHeadLocked(next chunkHead) {
+	if l.cfg.OnPublishSettled == nil || next.Gen == l.head.Gen {
+		return
+	}
+	l.noteSettled(l.wholeHeadLocked(), next)
+}
+
 // copyResultHead copies a cut's reported HEAD as it was reported: a result
 // that reports identity only (Chunks nil) stays so.
 func copyResultHead(h chunkHead) chunkHead {
@@ -2150,13 +2165,13 @@ func (l *chunkLayerImpl) resolvePending(ctx context.Context) (err error) {
 		if inPlace {
 			l.applyCommitLocked(cur, changedIndices(changes))
 		} else {
-			l.noteSettled(l.head, cur)
+			l.noteSettledFromHeadLocked(cur)
 			l.setHeadLocked(copyHead(cur))
 		}
 		l.remoteLSN = cur.RemoteLSN
 		l.shadowCommitCaptured(landed, true)
 		if wasDetach {
-			cut.Head = cutResultHead(cur, inPlace)
+			cut.Head = resultHead(cur)
 			l.detached = &cut
 			return errChunkLayerDetached
 		}
@@ -2498,7 +2513,7 @@ func (l *chunkLayerImpl) finishCut(head chunkHead, h uint64, changed []uint64, n
 	if inPlace {
 		l.applyCommitLocked(head, changed)
 	} else {
-		l.noteSettled(l.head, head)
+		l.noteSettledFromHeadLocked(head)
 		l.setHeadLocked(copyHead(head))
 	}
 	l.remoteLSN, l.pending = h, nil

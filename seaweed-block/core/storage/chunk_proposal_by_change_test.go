@@ -107,8 +107,18 @@ func TestV11LostCommitReplySettlesByChange(t *testing.T) {
 	if err != nil {
 		t.Fatalf("a landed commit by change whose reply was lost: %v", err)
 	}
-	if res.Head.Chunks[9] != res.Head.Chunks[2] {
+	cur, err := f.GetHead(ctTimeout(t)) // HEAD as read back (the hook changed it after the install)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Head.Gen != cur.Gen || cur.Chunks[9] != cur.Chunks[2] {
 		t.Fatal("the settled HEAD is not the one read back")
+	}
+	l.stMu.Lock()
+	got9 := l.headChunk(9)
+	l.stMu.Unlock()
+	if got9 != cur.Chunks[9] {
+		t.Fatal("the layer did not install the HEAD it read back")
 	}
 }
 
