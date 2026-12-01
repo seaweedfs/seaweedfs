@@ -1,0 +1,226 @@
+package volume
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"reflect"
+	"sync"
+	"testing"
+
+	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore"
+	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/filerpb"
+	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/layout"
+	"github.com/seaweedfs/seaweed-block/core/frontend/durable"
+	"github.com/seaweedfs/seaweed-block/core/frontend/durable/testutil"
+)
+
+func sameSnapshotOutcome(a, b chunkstore.SnapshotInfo) bool {
+	// A replay may decorate the answer, but cannot change the original facts.
+	a.Replayed, b.Replayed = false, false
+	return reflect.DeepEqual(a, b)
+}
+
+// The real control -> provider -> LayoutRemote -> conditional filer path must
+// remember the operation after every existing snapshot-removal door.
+func TestSnapshotOperationRetryAfterRemovalKeepsOriginalOutcome(t *testing.T) {
+	for _, door := range []string{"control", "catalog", "retention"} {
+		t.Run(door, func(t *testing.T) {
+			ctx := context.Background()
+			dp, f, s, head := limitVolume(t)
+			ctl := NewChunkControl(dp, f.Catalog, f.Ref)
+			req := ChunkSnapshotRequest{Name: "daily", RequestID: "original-operation", Class: layout.ClassSemantic}
+			if _, err := s.Write(0, bytes.Repeat([]byte{'A'}, 4096)); err != nil {
+				t.Fatal(err)
+			}
+			original, err := ctl.Snapshot(ctx, "v1", req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			switch door {
+			case "control":
+				_, err = ctl.DeleteSnapshot(ctx, "v1", req.Name)
+			case "catalog":
+				_, err = f.Catalog.DeleteSnapshot(ctx, f.Ref, req.Name)
+			case "retention":
+				st, openErr := f.Catalog.Store(f.Ref)
+				if openErr != nil {
+					t.Fatal(openErr)
+				}
+				_, err = layout.RunRetireSnapshot(ctx, st, req.Name, original.CreatedNs+1)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, ok := head().Snapshots[req.Name]; ok {
+				t.Fatal("removal fixture left the name present")
+			}
+			if _, err = s.Write(0, bytes.Repeat([]byte{'B'}, 4096)); err != nil {
+				t.Fatal(err)
+			}
+			before := head()
+			// Reconstruct the control over the same persisted catalog. No map in
+			// this test remembers the original answer for the production code.
+			ctl = NewChunkControl(dp, f.Catalog, f.Ref)
+			again, err := ctl.Snapshot(ctx, "v1", req)
+			after := head()
+			if err != nil || !sameSnapshotOutcome(original, again) || !reflect.DeepEqual(before, after) {
+				t.Fatalf("retained operation was executed again: err=%v original=%+v retry=%+v HEAD gen %d -> %d snapshots=%v", err, original, again, before.Gen, after.Gen, after.Snapshots)
+			}
+		})
+	}
+}
+
+func TestSnapshotOperationOldIDDoesNotAliasReusedName(t *testing.T) {
+	ctx := context.Background()
+	dp, f, s, head := limitVolume(t)
+	ctl := NewChunkControl(dp, f.Catalog, f.Ref)
+	old := ChunkSnapshotRequest{Name: "daily", RequestID: "old-operation"}
+	if _, err := s.Write(0, bytes.Repeat([]byte{'A'}, 4096)); err != nil {
+		t.Fatal(err)
+	}
+	original, err := ctl.Snapshot(ctx, "v1", old)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = f.Catalog.DeleteSnapshot(ctx, f.Ref, old.Name); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = s.Write(0, bytes.Repeat([]byte{'B'}, 4096)); err != nil {
+		t.Fatal(err)
+	}
+	newReq := old
+	newReq.RequestID = "new-operation"
+	newOutcome, err := ctl.Snapshot(ctx, "v1", newReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if newOutcome.Root == original.Root {
+		t.Fatal("fixture did not produce distinct snapshot instances")
+	}
+	before := head()
+	again, err := NewChunkControl(dp, f.Catalog, f.Ref).Snapshot(ctx, "v1", old)
+	if err != nil || !sameSnapshotOutcome(original, again) || !reflect.DeepEqual(before, head()) {
+		t.Fatalf("old request answered with a reused name: original=%+v new=%+v retry=%+v err=%v", original, newOutcome, again, err)
+	}
+}
+
+func TestSnapshotOperationSameIDChangedIntentRefusesBeforeWrite(t *testing.T) {
+	ctx := context.Background()
+	dp, f, _, head := limitVolume(t)
+	ctl := NewChunkControl(dp, f.Catalog, f.Ref)
+	req := ChunkSnapshotRequest{Name: "first", RequestID: "one-operation"}
+	if _, err := ctl.Snapshot(ctx, "v1", req); err != nil {
+		t.Fatal(err)
+	}
+	before := head()
+	req.Name = "different"
+	_, err := ctl.Snapshot(ctx, "v1", req)
+	if err == nil || !reflect.DeepEqual(before, head()) {
+		t.Fatalf("same ID with changed intent was not refused without writes: err=%v HEAD gen %d -> %d", err, before.Gen, head().Gen)
+	}
+}
+
+// This fault loses only the answer after a real conditional snapshot HEAD
+// publication. Subsequent reads on that canceled request cannot settle it.
+type snapshotLostAnswerFiler struct {
+	chunkstore.Filer
+	id        layout.VolumeID
+	mu        sync.Mutex
+	cancel    context.CancelFunc
+	published *layout.Head
+}
+
+func (f *snapshotLostAnswerFiler) LookupEntry(ctx context.Context, dir, name string) (*filerpb.Entry, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return f.Filer.LookupEntry(ctx, dir, name)
+}
+
+func (f *snapshotLostAnswerFiler) UpdateEntry(ctx context.Context, dir string, e *filerpb.Entry, expected map[string][]byte) error {
+	if err := f.Filer.UpdateEntry(ctx, dir, e, expected); err != nil {
+		return err
+	}
+	if e.Name != layout.HeadName {
+		return nil
+	}
+	h, err := chunkstore.DecodeLayoutHeadEntry(e, f.id)
+	if err != nil {
+		return err
+	}
+	f.mu.Lock()
+	cancel := f.cancel
+	if _, named := h.Snapshots["daily"]; !named || cancel == nil {
+		f.mu.Unlock()
+		return nil
+	}
+	f.cancel, f.published = nil, &h
+	f.mu.Unlock()
+	cancel()
+	return context.Canceled
+}
+
+func TestSnapshotOperationLostPublishAnswerReadmitDeleteCannotRepublish(t *testing.T) {
+	ctx := context.Background()
+	f := testutil.NewLayoutFixture(t, "v1", 256, 16)
+	fault := &snapshotLostAnswerFiler{Filer: f.Filer, id: f.Ref.ID}
+	cat, err := chunkstore.NewBCatalog(fault, f.Blobs, "/provider-test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.Catalog = cat
+	cfg := durable.ProviderConfig{Impl: durable.ImplWALStoreChunk, StorageRoot: t.TempDir(), BlockSize: 4096, NumBlocks: 256, ChunkBlocks: 16}
+	f.Configure(&cfg)
+	dp, err := durable.NewDurableProvider(cfg, healthyView{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = dp.Close() })
+	s, err := dp.EnsureStorage("v1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = dp.RecoverVolume(ctx, "v1"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = s.Write(0, bytes.Repeat([]byte{'A'}, 4096)); err != nil {
+		t.Fatal(err)
+	}
+	ctl := NewChunkControl(dp, cat, f.Ref)
+	req := ChunkSnapshotRequest{Name: "daily", RequestID: "lost-publish-operation"}
+	firstCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	fault.mu.Lock()
+	fault.cancel = cancel
+	fault.mu.Unlock()
+	_, firstErr := ctl.Snapshot(firstCtx, "v1", req)
+	fault.mu.Lock()
+	published := fault.published
+	fault.mu.Unlock()
+	if !errors.Is(firstErr, context.Canceled) || published == nil {
+		t.Fatalf("fault did not lose a published answer: published=%v err=%v", published != nil, firstErr)
+	}
+	original := chunkstore.SnapshotInfoFromHead("v1", "daily", *published)
+	// Re-admission finds the actual HEAD binding. Removal then eliminates the
+	// live name, so only the durable operation outcome can stop another cut.
+	resumed, err := NewChunkControl(dp, cat, f.Ref).Snapshot(ctx, "v1", req)
+	if err != nil || !sameSnapshotOutcome(original, resumed) {
+		t.Fatalf("readmit did not reconcile original publication: %+v %v", resumed, err)
+	}
+	if _, err = cat.DeleteSnapshot(ctx, f.Ref, "daily"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = s.Write(0, bytes.Repeat([]byte{'B'}, 4096)); err != nil {
+		t.Fatal(err)
+	}
+	before, found, err := cat.ReadHead(ctx, f.Ref)
+	if err != nil || !found {
+		t.Fatal(err)
+	}
+	again, err := NewChunkControl(dp, cat, f.Ref).Snapshot(ctx, "v1", req)
+	after, found, readErr := cat.ReadHead(ctx, f.Ref)
+	if err != nil || readErr != nil || !found || !sameSnapshotOutcome(original, again) || !reflect.DeepEqual(before, after) {
+		t.Fatalf("published/readmitted/removed operation ran another cut or lost its outcome: original=%+v retry=%+v err=%v readErr=%v HEAD gen %d -> %d", original, again, err, readErr, before.Gen, after.Gen)
+	}
+}
