@@ -148,13 +148,23 @@ func publishKey(t *testing.T, bc *BrokerClient, ctx context.Context, key int64) 
 }
 
 func TestPublishRecordReplacesCancelledSession(t *testing.T) {
+	held := make(chan struct{})
 	broker := startPublishBroker(t, &publishBroker{
-		first: func(n int) (*mq_pb.PublishMessageResponse, bool) { return nil, n == 0 },
+		first: func(n int) (*mq_pb.PublishMessageResponse, bool) {
+			if n == 0 {
+				close(held)
+			}
+			return nil, n == 0
+		},
 	})
 	bc := newPublishTestClient(t, broker.addr)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	go func() {
+		<-held
+		cancel()
+	}()
 	if _, err := publishKey(t, bc, ctx, 1); err == nil {
 		t.Fatal("publish whose ack never came should fail")
 	}
