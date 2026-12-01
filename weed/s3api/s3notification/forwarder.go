@@ -1,0 +1,622 @@
+package s3notification
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"reflect"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/seaweedfs/seaweedfs/weed/cluster"
+	"github.com/seaweedfs/seaweedfs/weed/cluster/lock_manager"
+	"github.com/seaweedfs/seaweedfs/weed/glog"
+	"github.com/seaweedfs/seaweedfs/weed/mq/broker"
+	"github.com/seaweedfs/seaweedfs/weed/mq/offset"
+	"github.com/seaweedfs/seaweedfs/weed/mq/topic"
+	"github.com/seaweedfs/seaweedfs/weed/pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/mq_pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/schema_pb"
+	"github.com/seaweedfs/seaweedfs/weed/stats"
+	"google.golang.org/grpc"
+	"google.golang.org/protobuf/proto"
+)
+
+const (
+	// ForwarderGroup is the consumer group forwarders store their offsets under.
+	ForwarderGroup = "forwarder"
+	// ForwarderLockPrefix and the target name make the lock that elects the
+	// gateway forwarding a target.
+	ForwarderLockPrefix = "s3.notify."
+
+	forwardBatchMessages = 100
+	forwardBatchBytes    = 1 << 20
+	forwardRPCTimeout    = 30 * time.Second
+
+	forwardLockCheckInterval = time.Second
+	forwardIdleWait          = time.Second
+	forwardMinBackoff        = time.Second
+	forwardMaxBackoff        = time.Minute
+	// A lock still held this long after a refused save was renewed after the
+	// refusal, so the generation that refused it no longer holds the lock.
+	forwardReclaimWait = 2 * lock_manager.LiveLockTTL
+)
+
+// errDeposed means a newer forwarder of the target stored a partition's offset.
+var errDeposed = errors.New("a newer forwarder holds the target")
+
+// forwarderLock is what a forwarder needs from cluster.LiveLock.
+type forwarderLock interface {
+	IsLocked() bool
+	Generation() int64
+	Stop() error
+}
+
+// positionStore is what a forwarder needs from offset.ConsumerGroupOffsetStorage.
+type positionStore interface {
+	LoadConsumerGroupPosition(t topic.Topic, p topic.Partition, consumerGroup string) (*offset.ConsumerGroupPosition, error)
+	SaveConsumerGroupPosition(t topic.Topic, p topic.Partition, consumerGroup string, position *offset.ConsumerGroupPosition) error
+}
+
+// Forwarder delivers each target's topic to the target's destination. Every
+// gateway runs one, and a lock per target elects the gateway that forwards
+// it, so targets spread across gateways. A topic target has no forwarder.
+type Forwarder struct {
+	brokers        func() []string
+	grpcDialOption grpc.DialOption
+	positions      positionStore
+	owner          string
+	startLock      func(key string) forwarderLock
+	newDestination func(t *Target) destination
+
+	lockCheckInterval time.Duration
+	idleWait          time.Duration
+	minBackoff        time.Duration
+	maxBackoff        time.Duration
+	reclaimWait       time.Duration
+
+	mu      sync.Mutex
+	targets map[string]*targetForwarder
+	closed  bool
+}
+
+// NewForwarder returns a forwarder that reads topics through the brokers listed
+// by brokers, stores offsets in positions, and elects itself per target through
+// lockClient as owner, which must be unique to this gateway process.
+func NewForwarder(brokers func() []string, grpcDialOption grpc.DialOption, positions positionStore, lockClient *cluster.LockClient, owner string) *Forwarder {
+	return &Forwarder{
+		brokers:        brokers,
+		grpcDialOption: grpcDialOption,
+		positions:      positions,
+		owner:          owner,
+		startLock: func(key string) forwarderLock {
+			return lockClient.StartLongLivedLock(key, owner, func(newOwner string) {
+				glog.V(1).Infof("notification forwarder lock %s is held by %s", key, newOwner)
+			}, lock_manager.LiveLockTTL)
+		},
+		newDestination:    newDestination,
+		lockCheckInterval: forwardLockCheckInterval,
+		idleWait:          forwardIdleWait,
+		minBackoff:        forwardMinBackoff,
+		maxBackoff:        forwardMaxBackoff,
+		reclaimWait:       forwardReclaimWait,
+		targets:           map[string]*targetForwarder{},
+	}
+}
+
+// newDestination is the destination of a target type that has a forwarder, or nil.
+func newDestination(t *Target) destination {
+	if t.Type == TargetTypeWebhook {
+		return newWebhook(t)
+	}
+	return nil
+}
+
+// Sync runs a forwarder for every enabled target in reg that has a destination,
+// stops the others, and hands a changed target's settings to its forwarder.
+func (f *Forwarder) Sync(reg *Registry) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.closed {
+		return
+	}
+	want := map[string]*Target{}
+	for _, name := range reg.Names() {
+		if t, ok := reg.Lookup(name); ok && t.Enabled && t.Type != TargetTypeTopic {
+			want[name] = t
+		}
+	}
+	for name, tf := range f.targets {
+		if t := want[name]; t == nil || t.Type != tf.settings().target.Type {
+			tf.cancel()
+			delete(f.targets, name)
+		}
+	}
+	for name, t := range want {
+		tf := f.targets[name]
+		if tf != nil && reflect.DeepEqual(tf.settings().target, t) {
+			continue
+		}
+		dest := f.newDestination(t)
+		if dest == nil {
+			glog.V(1).Infof("notification target %s: type %s has no forwarder yet", name, t.Type)
+			continue
+		}
+		if tf != nil {
+			tf.current.Store(&forwardSettings{target: t, dest: dest})
+			continue
+		}
+		f.targets[name] = f.start(t, dest)
+	}
+}
+
+// Close stops every forwarder and waits for each to release its lock.
+func (f *Forwarder) Close() {
+	f.mu.Lock()
+	f.closed = true
+	stopping := make([]*targetForwarder, 0, len(f.targets))
+	for name, tf := range f.targets {
+		tf.cancel()
+		stopping = append(stopping, tf)
+		delete(f.targets, name)
+	}
+	f.mu.Unlock()
+	for _, tf := range stopping {
+		<-tf.done
+	}
+}
+
+type forwardSettings struct {
+	target *Target
+	dest   destination
+}
+
+type targetForwarder struct {
+	f       *Forwarder
+	name    string
+	topic   topic.Topic
+	current atomic.Pointer[forwardSettings]
+	cancel  context.CancelFunc
+	done    chan struct{}
+
+	lagMu sync.Mutex
+	lags  map[topic.Partition]int64
+}
+
+func (f *Forwarder) start(t *Target, dest destination) *targetForwarder {
+	ctx, cancel := context.WithCancel(context.Background())
+	tf := &targetForwarder{
+		f:      f,
+		name:   t.Name,
+		topic:  topic.NewTopic(TopicNamespace, t.TopicName()),
+		cancel: cancel,
+		done:   make(chan struct{}),
+		lags:   map[topic.Partition]int64{},
+	}
+	tf.current.Store(&forwardSettings{target: t, dest: dest})
+	go tf.run(ctx)
+	return tf
+}
+
+func (tf *targetForwarder) settings() *forwardSettings {
+	return tf.current.Load()
+}
+
+// run forwards the target while this gateway holds its lock. A forwarder whose
+// offset save was refused stops, and leads again only once it has held the
+// lock through reclaimWait.
+func (tf *targetForwarder) run(ctx context.Context) {
+	defer close(tf.done)
+	lock := tf.f.startLock(ForwarderLockPrefix + tf.name)
+	defer func() {
+		if err := lock.Stop(); err != nil {
+			glog.V(1).Infof("notification target %s: release forwarder lock: %v", tf.name, err)
+		}
+	}()
+
+	var (
+		stopLead       context.CancelFunc
+		ended          chan error
+		leadGeneration int64
+		holdOffUntil   time.Time
+		reclaim        bool
+	)
+	endLead := func() {
+		if stopLead == nil {
+			return
+		}
+		stopLead()
+		if ended != nil {
+			<-ended
+		}
+		stopLead, ended = nil, nil
+		tf.clearLag()
+	}
+	defer endLead()
+
+	ticker := time.NewTicker(tf.f.lockCheckInterval)
+	defer ticker.Stop()
+	for {
+		held := lock.IsLocked()
+		if stopLead != nil && (!held || lock.Generation() != leadGeneration) {
+			glog.V(0).Infof("notification target %s: forwarder lock lost at generation %d", tf.name, leadGeneration)
+			endLead()
+		}
+		if held && stopLead == nil && !time.Now().Before(holdOffUntil) {
+			leadCtx, cancel := context.WithCancel(ctx)
+			stopLead, ended, leadGeneration = cancel, make(chan error, 1), lock.Generation()
+			glog.V(0).Infof("notification target %s: forwarding from this gateway at generation %d", tf.name, leadGeneration)
+			go func(ended chan<- error, generation int64, reclaim bool) {
+				ended <- tf.lead(leadCtx, lock, generation, reclaim)
+			}(ended, leadGeneration, reclaim)
+			reclaim = false
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case err := <-ended:
+			ended = nil
+			endLead()
+			if errors.Is(err, errDeposed) {
+				glog.Warningf("notification target %s: stopped forwarding: %v", tf.name, err)
+				holdOffUntil, reclaim = time.Now().Add(tf.f.reclaimWait), true
+			}
+		case <-ticker.C:
+		}
+	}
+}
+
+// forwardPartition is a partition of the target's topic and its leader, which
+// holds the partition's unflushed messages.
+type forwardPartition struct {
+	partition topic.Partition
+	leader    string
+}
+
+// lead forwards every partition until ctx ends or one finds itself deposed. A
+// reclaim lead may take over partitions whose stored generation is not older
+// than its own: the lock server's counter restarted or moved to another filer.
+func (tf *targetForwarder) lead(ctx context.Context, lock forwarderLock, generation int64, reclaim bool) error {
+	var partitions []*forwardPartition
+	b := tf.backoff()
+	for {
+		var err error
+		if partitions, err = tf.lookUp(ctx); err == nil {
+			break
+		}
+		if b.failed() {
+			glog.Warningf("notification target %s: look up topic %s: %v", tf.name, tf.topic, err)
+		}
+		if !b.wait(ctx) {
+			return nil
+		}
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	results := make(chan error, len(partitions))
+	for _, p := range partitions {
+		go func() {
+			err := tf.forward(ctx, lock, p, generation, reclaim)
+			if err != nil {
+				cancel()
+			}
+			results <- err
+		}()
+	}
+	var deposed error
+	for range partitions {
+		if err := <-results; err != nil && deposed == nil {
+			deposed = err
+		}
+	}
+	return deposed
+}
+
+// forward delivers one partition in offset order, one batch at a time, from
+// its stored offset, and stores the next offset after each delivered batch. It
+// returns errDeposed when a save is refused, and nil when ctx ends.
+func (tf *targetForwarder) forward(ctx context.Context, lock forwarderLock, p *forwardPartition, generation int64, reclaim bool) error {
+	next, fence, stored, err := tf.claim(ctx, p.partition, generation, reclaim)
+	if err != nil || ctx.Err() != nil {
+		return err
+	}
+	b := tf.backoff()
+	for ctx.Err() == nil && lock.IsLocked() {
+		resp, err := tf.fetch(ctx, p, next)
+		if err == nil && resp.ErrorCode == broker.BrokerErrorOffsetOutOfRange && resp.LogStartOffset > next {
+			if stored {
+				stats.S3NotificationRetentionGapCounter.WithLabelValues(tf.name).Add(float64(resp.LogStartOffset - next))
+				glog.Warningf("notification target %s partition %v: retention removed offsets %d to %d before they were delivered",
+					tf.name, p.partition, next, resp.LogStartOffset-1)
+			}
+			next, stored = resp.LogStartOffset, true
+			if err := tf.save(ctx, p.partition, next, fence); err != nil {
+				return err
+			}
+			continue
+		}
+		if err == nil && resp.ErrorCode != 0 {
+			err = fmt.Errorf("broker error %d: %s", resp.ErrorCode, resp.Error)
+		}
+		if err != nil {
+			if b.failed() {
+				glog.Warningf("notification target %s partition %v: fetch at offset %d from %s: %v", tf.name, p.partition, next, p.leader, err)
+			}
+			if !b.wait(ctx) {
+				return nil
+			}
+			tf.refreshLeader(ctx, p)
+			continue
+		}
+		b.reset()
+		stored = true
+		records, advance := fetchedBatch(tf.name, resp, next)
+		tf.setLag(p.partition, resp.HighWaterMark-next)
+		if len(records) == 0 {
+			if advance > next {
+				next = advance
+				if err := tf.save(ctx, p.partition, next, fence); err != nil {
+					return err
+				}
+				continue
+			}
+			// caught up; a short fetch at a segment boundary still advances above
+			select {
+			case <-ctx.Done():
+			case <-time.After(tf.f.idleWait):
+			}
+			continue
+		}
+		if !tf.deliver(ctx, lock, records) {
+			return nil
+		}
+		next = advance
+		if err := tf.save(ctx, p.partition, next, fence); err != nil {
+			return err
+		}
+		tf.setLag(p.partition, resp.HighWaterMark-next)
+	}
+	return nil
+}
+
+// fetchedBatch decodes the records of resp at or after next, in offset order,
+// and returns the offset after them. A message the log could not place has no
+// offset and is skipped; one that does not decode could never be delivered.
+func fetchedBatch(target string, resp *mq_pb.FetchMessageResponse, next int64) (records []*schema_pb.RecordValue, advance int64) {
+	advance = max(resp.NextOffset, next)
+	for i, m := range resp.Messages {
+		at := next + int64(i) // brokers that predate DataMessage.Offset leave it unset
+		if m.Offset != nil {
+			at = *m.Offset
+		}
+		if at < next {
+			continue
+		}
+		advance = max(advance, at+1)
+		record := &schema_pb.RecordValue{}
+		if err := proto.Unmarshal(m.Value, record); err != nil {
+			glog.Warningf("notification target %s: skipping offset %d: %v", target, at, err)
+			continue
+		}
+		records = append(records, record)
+	}
+	return records, advance
+}
+
+// claim reads the partition's stored offset and stores it back under this
+// forwarder's fence, the lock generation, so a forwarder of an older
+// generation can no longer store. A stored generation at or above ours, from
+// another forwarder, means this lock was lost unless this lead is a reclaim.
+func (tf *targetForwarder) claim(ctx context.Context, partition topic.Partition, generation int64, reclaim bool) (next, fence int64, stored bool, err error) {
+	b := tf.backoff()
+	for {
+		position, err := tf.f.positions.LoadConsumerGroupPosition(tf.topic, partition, ForwarderGroup)
+		if err == nil || errors.Is(err, filer_pb.ErrNotFound) {
+			next, fence, stored = 0, generation, err == nil
+			if stored {
+				next = position.Value
+				if position.Generation > generation || (position.Generation == generation && position.Writer != tf.f.owner) {
+					if !reclaim {
+						return 0, 0, false, fmt.Errorf("partition %v stored at generation %d by %s, ours is %d: %w",
+							partition, position.Generation, position.Writer, generation, errDeposed)
+					}
+					fence = position.Generation + 1
+				}
+			}
+			err = tf.save(ctx, partition, next, fence)
+			if err == nil || ctx.Err() != nil {
+				return next, fence, stored, err
+			}
+			if !reclaim {
+				return 0, 0, false, err
+			}
+			// another reclaim got there first; read its generation and go above it
+			continue
+		}
+		if b.failed() {
+			glog.Warningf("notification target %s partition %v: load offset: %v", tf.name, partition, err)
+		}
+		if !b.wait(ctx) {
+			return 0, 0, false, nil
+		}
+	}
+}
+
+// save stores next under fence, retrying until it is stored, refused, or ctx ends.
+func (tf *targetForwarder) save(ctx context.Context, partition topic.Partition, next, fence int64) error {
+	b := tf.backoff()
+	for {
+		err := tf.f.positions.SaveConsumerGroupPosition(tf.topic, partition, ForwarderGroup, &offset.ConsumerGroupPosition{
+			Type:        "offset",
+			Value:       next,
+			OffsetType:  schema_pb.OffsetType_EXACT_OFFSET.String(),
+			CommittedAt: time.Now().UnixMilli(),
+			Generation:  fence,
+			Writer:      tf.f.owner,
+		})
+		if err == nil {
+			return nil
+		}
+		if errors.Is(err, offset.ErrStaleGeneration) {
+			return fmt.Errorf("%v: %w", err, errDeposed)
+		}
+		if b.failed() {
+			glog.Warningf("notification target %s partition %v: store offset %d: %v", tf.name, partition, next, err)
+		}
+		if !b.wait(ctx) {
+			return nil
+		}
+	}
+}
+
+// deliver sends records until the destination takes them, retrying every
+// failure, a refusal included: a 401 is an operator fix away from succeeding.
+// It reports false when ctx ends or the lock is lost first.
+func (tf *targetForwarder) deliver(ctx context.Context, lock forwarderLock, records []*schema_pb.RecordValue) bool {
+	b := tf.backoff()
+	for {
+		err := tf.settings().dest.Send(ctx, records)
+		if err == nil {
+			stats.S3NotificationDeliveredCounter.WithLabelValues(tf.name).Add(float64(len(records)))
+			return true
+		}
+		if ctx.Err() != nil {
+			return false
+		}
+		stats.S3NotificationSendRetriesCounter.WithLabelValues(tf.name).Inc()
+		if b.failed() {
+			glog.Warningf("notification target %s: send %d records: %v", tf.name, len(records), err)
+		}
+		if !b.wait(ctx) || !lock.IsLocked() {
+			return false
+		}
+	}
+}
+
+func (tf *targetForwarder) fetch(ctx context.Context, p *forwardPartition, next int64) (resp *mq_pb.FetchMessageResponse, err error) {
+	if p.leader == "" {
+		return nil, errors.New("partition has no leader")
+	}
+	ctx, cancel := context.WithTimeout(ctx, forwardRPCTimeout)
+	defer cancel()
+	err = pb.WithBrokerGrpcClient(false, p.leader, tf.f.grpcDialOption, func(client mq_pb.SeaweedMessagingClient) error {
+		resp, err = client.FetchMessage(ctx, &mq_pb.FetchMessageRequest{
+			Topic:         tf.topic.ToPbTopic(),
+			Partition:     p.partition.ToPbPartition(),
+			StartOffset:   next,
+			MaxMessages:   forwardBatchMessages,
+			MaxBytes:      forwardBatchBytes,
+			ConsumerGroup: ForwarderGroup,
+			ConsumerId:    tf.f.owner,
+		})
+		return err
+	})
+	return resp, err
+}
+
+// lookUp asks the brokers for the topic's partitions and their leaders.
+func (tf *targetForwarder) lookUp(ctx context.Context) ([]*forwardPartition, error) {
+	brokers := tf.f.brokers()
+	if len(brokers) == 0 {
+		return nil, errors.New("no message queue broker found")
+	}
+	var lastErr error
+	for _, address := range brokers {
+		var resp *mq_pb.LookupTopicBrokersResponse
+		lastErr = pb.WithBrokerGrpcClient(false, address, tf.f.grpcDialOption, func(client mq_pb.SeaweedMessagingClient) (err error) {
+			lookupCtx, cancel := context.WithTimeout(ctx, forwardRPCTimeout)
+			defer cancel()
+			resp, err = client.LookupTopicBrokers(lookupCtx, &mq_pb.LookupTopicBrokersRequest{Topic: tf.topic.ToPbTopic()})
+			return err
+		})
+		if lastErr != nil {
+			lastErr = fmt.Errorf("%s: %w", address, lastErr)
+			continue
+		}
+		var partitions []*forwardPartition
+		for _, assignment := range resp.BrokerPartitionAssignments {
+			if assignment.Partition != nil {
+				partitions = append(partitions, &forwardPartition{
+					partition: topic.FromPbPartition(assignment.Partition),
+					leader:    assignment.LeaderBroker,
+				})
+			}
+		}
+		if len(partitions) == 0 {
+			lastErr = fmt.Errorf("%s: topic has no partitions", address)
+			continue
+		}
+		return partitions, nil
+	}
+	return nil, lastErr
+}
+
+// refreshLeader looks the partition's leader up again after a failed fetch.
+func (tf *targetForwarder) refreshLeader(ctx context.Context, p *forwardPartition) {
+	partitions, err := tf.lookUp(ctx)
+	if err != nil {
+		return
+	}
+	for _, found := range partitions {
+		if found.partition.RangeStart == p.partition.RangeStart && found.partition.RangeStop == p.partition.RangeStop {
+			p.leader = found.leader
+			return
+		}
+	}
+}
+
+// setLag records how far a partition's committed offset trails its high-water
+// mark; the target's gauge is the sum over its partitions.
+func (tf *targetForwarder) setLag(partition topic.Partition, lag int64) {
+	tf.lagMu.Lock()
+	defer tf.lagMu.Unlock()
+	tf.lags[partition] = max(lag, 0)
+	var total int64
+	for _, l := range tf.lags {
+		total += l
+	}
+	stats.S3NotificationLagGauge.WithLabelValues(tf.name).Set(float64(total))
+}
+
+// clearLag drops the gauge when this gateway stops forwarding the target, so
+// only the forwarding gateway reports it.
+func (tf *targetForwarder) clearLag() {
+	tf.lagMu.Lock()
+	defer tf.lagMu.Unlock()
+	clear(tf.lags)
+	stats.S3NotificationLagGauge.DeleteLabelValues(tf.name)
+}
+
+func (tf *targetForwarder) backoff() *backoff {
+	return &backoff{min: tf.f.minBackoff, max: tf.f.maxBackoff}
+}
+
+// backoff doubles a wait from min up to max.
+type backoff struct {
+	min, max, next time.Duration
+	failures       int
+}
+
+// failed counts a failure and reports whether it is worth logging: the first,
+// and each one once the wait is capped.
+func (b *backoff) failed() bool {
+	b.failures++
+	return b.failures == 1 || b.next >= b.max
+}
+
+func (b *backoff) reset() {
+	b.next, b.failures = 0, 0
+}
+
+// wait sleeps the current wait and doubles it; false means ctx ended first.
+func (b *backoff) wait(ctx context.Context) bool {
+	b.next = min(max(2*b.next, b.min), b.max)
+	select {
+	case <-ctx.Done():
+		return false
+	case <-time.After(b.next):
+		return true
+	}
+}

@@ -469,7 +469,8 @@ func TestStoppingATargetReleasesAPublisherBlockedOnAFullBuffer(t *testing.T) {
 }
 
 // fakeBroker is an in-process broker that refuses topic configuration while
-// it is "starting", then leads every partition and acks each message.
+// it is "starting", then leads every partition, acks each message, and serves
+// what it holds to FetchMessage.
 type fakeBroker struct {
 	mq_pb.UnimplementedSeaweedMessagingServer
 	addr        string
@@ -484,6 +485,11 @@ type fakeBroker struct {
 	recordType []*schema_pb.RecordType // every record type a ConfigureTopic carried
 	stored     map[string][]string
 	values     [][]byte
+	logs       map[int32]*fakeLog
+	// segment, when set, ends each fetch at the next multiple of it, as a
+	// flushed segment's boundary does
+	segment     int64
+	failFetches int
 }
 
 func (b *fakeBroker) ConfigureTopic(ctx context.Context, req *mq_pb.ConfigureTopicRequest) (*mq_pb.ConfigureTopicResponse, error) {
@@ -548,6 +554,7 @@ func (b *fakeBroker) PublishMessage(stream mq_pb.SeaweedMessaging_PublishMessage
 		b.mu.Lock()
 		b.stored[partition] = append(b.stored[partition], string(data.Key))
 		b.values = append(b.values, data.Value)
+		b.appendLocked(init.GetInit().GetPartition().GetRangeStart(), data.Value)
 		b.mu.Unlock()
 		if err := stream.Send(&mq_pb.PublishMessageResponse{AckTsNs: data.TsNs}); err != nil {
 			return err

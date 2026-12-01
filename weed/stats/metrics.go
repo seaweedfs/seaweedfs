@@ -930,6 +930,38 @@ var (
 			Buckets:   prometheus.ExponentialBuckets(0.001, 2, 12),
 		})
 
+	S3NotificationDeliveredCounter = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: Namespace,
+			Subsystem: subsystemS3,
+			Name:      "notification_delivered_records_total",
+			Help:      "Bucket event records a forwarder delivered to its target.",
+		}, []string{"target"})
+
+	S3NotificationSendRetriesCounter = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: Namespace,
+			Subsystem: subsystemS3,
+			Name:      "notification_send_retries_total",
+			Help:      "Sends to a target that failed and are retried.",
+		}, []string{"target"})
+
+	S3NotificationRetentionGapCounter = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: Namespace,
+			Subsystem: subsystemS3,
+			Name:      "notification_retention_gap_records_total",
+			Help:      "Bucket event records retention removed from a target's topic before they were delivered.",
+		}, []string{"target"})
+
+	S3NotificationLagGauge = prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Namespace: Namespace,
+			Subsystem: subsystemS3,
+			Name:      "notification_lag_records",
+			Help:      "Bucket event records in a target's topic not yet delivered, reported by the gateway forwarding it.",
+		}, []string{"target"})
+
 	S3BucketSizeBytesGauge = prometheus.NewGaugeVec(
 		prometheus.GaugeOpts{
 			Namespace: Namespace,
@@ -1296,6 +1328,10 @@ func init() {
 	Gather.MustRegister(S3NotificationRecordsLateCounter)
 	Gather.MustRegister(S3NotificationQueueDepthGauge)
 	Gather.MustRegister(S3NotificationPublishWaitHistogram)
+	Gather.MustRegister(S3NotificationDeliveredCounter)
+	Gather.MustRegister(S3NotificationSendRetriesCounter)
+	Gather.MustRegister(S3NotificationRetentionGapCounter)
+	Gather.MustRegister(S3NotificationLagGauge)
 	Gather.MustRegister(S3BucketSizeBytesGauge)
 	Gather.MustRegister(S3BucketPhysicalSizeBytesGauge)
 	Gather.MustRegister(S3BucketObjectCountGauge)
