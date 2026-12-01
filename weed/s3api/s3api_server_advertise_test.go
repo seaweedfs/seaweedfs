@@ -29,8 +29,8 @@ func TestAdvertisedHost(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			option := &S3ApiServerOption{Ip: tc.ip, BindIp: tc.bindIp}
-			if got := option.advertisedHost(); got != tc.want {
-				t.Errorf("advertisedHost() = %q, want %q", got, tc.want)
+			if got := option.AdvertisedHost(); got != tc.want {
+				t.Errorf("AdvertisedHost() = %q, want %q", got, tc.want)
 			}
 		})
 	}

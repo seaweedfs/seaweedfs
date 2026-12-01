@@ -55,6 +55,9 @@ var cmdServer = &Command{
 
   Optionally, a filer server can be started.
   Also optionally, a S3 gateway can be started.
+  When grpc.msg_broker has a cert and key in security.toml, a S3 gateway
+  brings a message queue broker on -mq.broker.port; use -mq.broker=false
+  to leave it out, or -mq.broker=true to run a broker without TLS.
 
   `,
 }
@@ -84,7 +87,7 @@ var (
 	isStartingSftp         = cmdServer.Flag.Bool("sftp", false, "whether to start Sftp server")
 	isStartingIam          = cmdServer.Flag.Bool("iam", false, "whether to start IAM service")
 	isStartingWebDav       = cmdServer.Flag.Bool("webdav", false, "whether to start WebDAV gateway")
-	isStartingMqBroker     = cmdServer.Flag.Bool("mq.broker", false, "whether to start message queue broker")
+	isStartingMqBroker     = cmdServer.Flag.Bool("mq.broker", false, "whether to start message queue broker; when not set, -s3 starts one beside the gateway if grpc.msg_broker has a cert and key in security.toml")
 	isStartingMqAgent      = cmdServer.Flag.Bool("mq.agent", false, "whether to start message queue agent")
 
 	False = false
@@ -249,12 +252,63 @@ func init() {
 	webdavOptions.filerRootPath = cmdServer.Flag.String("webdav.filer.path", "/", "use this remote path from filer server")
 	webdavOptions.idleTimeout = cmdServer.Flag.Int("webdav.idleTimeout", 10, "connection idle seconds")
 
-	mqBrokerOptions.port = cmdServer.Flag.Int("mq.broker.port", 17777, "message queue broker gRPC listen port")
-	mqBrokerOptions.logFlushInterval = cmdServer.Flag.Int("mq.broker.logFlushInterval", 5, "log buffer flush interval in seconds")
+	mqBrokerOptions.port = cmdServer.Flag.Int("mq.broker.port", defaultMqBrokerPort, "message queue broker gRPC listen port")
+	mqBrokerOptions.logFlushInterval = cmdServer.Flag.Int("mq.broker.logFlushInterval", defaultMqBrokerLogFlushInterval, "log buffer flush interval in seconds")
 
 	mqAgentServerOptions.brokersString = cmdServer.Flag.String("mq.agent.brokers", "localhost:17777", "comma-separated message queue brokers")
 	mqAgentServerOptions.port = cmdServer.Flag.Int("mq.agent.port", 16777, "message queue agent gRPC listen port")
 
+}
+
+// serverRunsMqBrokerBesideS3 reports whether the S3 gateway starts the broker.
+// -mq.broker (or -mq.agent) starts it on its own and a failure to start is
+// fatal; -s3 with -mq.broker unset brings it along when grpc.msg_broker TLS
+// is configured, and a failure is only logged, so a host that already runs a
+// broker on the port keeps its gateway.
+func serverRunsMqBrokerBesideS3(s3, broker, brokerFlagPassed bool) bool {
+	return s3 && !broker && wantsMqBrokerBesideS3("mq.broker", broker, brokerFlagPassed)
+}
+
+// withGrpc is a server's port and its gRPC port, derived when unset.
+func withGrpc(port, portGrpc *int) []int {
+	if *portGrpc != 0 {
+		return []int{*port, *portGrpc}
+	}
+	return []int{*port, 10000 + *port}
+}
+
+// serverPortsBesideS3 lists the ports of the other servers weed server
+// starts, derived gRPC ports included.
+func serverPortsBesideS3() []int {
+	ports := []int{*serverMetricsHttpPort}
+	if *serverOptions.debug {
+		ports = append(ports, *serverOptions.debugPort)
+	}
+	if *isStartingMasterServer {
+		ports = append(ports, withGrpc(masterOptions.port, masterOptions.portGrpc)...)
+	}
+	if *isStartingVolumeServer {
+		ports = append(ports, withGrpc(serverOptions.v.port, serverOptions.v.portGrpc)...)
+		if *serverOptions.v.publicPort != 0 {
+			ports = append(ports, *serverOptions.v.publicPort)
+		}
+	}
+	if *isStartingFiler {
+		ports = append(ports, withGrpc(filerOptions.port, filerOptions.portGrpc)...)
+		if *filerOptions.publicPort != 0 {
+			ports = append(ports, *filerOptions.publicPort)
+		}
+	}
+	if *isStartingWebDav {
+		ports = append(ports, *webdavOptions.port)
+	}
+	if *isStartingSftp {
+		ports = append(ports, *sftpOptions.port)
+	}
+	if *isStartingIam {
+		ports = append(ports, *iamOptions.port)
+	}
+	return ports
 }
 
 // isServerFlagPassed checks if a specific flag was passed on the command line
@@ -306,6 +360,12 @@ func runServer(cmd *Command, args []string) bool {
 	if *isStartingMqAgent {
 		*isStartingMqBroker = true
 		*isStartingFiler = true
+	}
+	if serverRunsMqBrokerBesideS3(*isStartingS3, *isStartingMqBroker, isServerFlagPassed("mq.broker")) {
+		s3Options.mqBroker = &mqBrokerOptions
+		if err := s3Options.checkMqBrokerPort("mq.broker.port", isServerFlagPassed("mq.broker.port"), serverPortsBesideS3()...); err != nil {
+			glog.Fatalf("%v", err)
+		}
 	}
 
 	var actualPeersForComponents string
@@ -420,6 +480,11 @@ func runServer(cmd *Command, args []string) bool {
 	iamOptions.filer = &filerAddress
 	webdavOptions.filer = &filerAddress
 	mqBrokerOptions.filerGroup = filerOptions.filerGroup
+	if s3Options.mqBroker != nil {
+		// The broker beside the gateway binds where -s3.ip.bind puts it.
+		s3Options.brokerBeside(s3Options.mqBroker)
+		mqBrokerOptions.dataCenter = serverDataCenter
+	}
 
 	go stats_collect.StartMetricsServer(*serverMetricsHttpIp, *serverMetricsHttpPort)
 
@@ -532,7 +597,9 @@ func runServer(cmd *Command, args []string) bool {
 	if *isStartingMqBroker {
 		go func() {
 			time.Sleep(2 * time.Second)
-			mqBrokerOptions.startQueueServer()
+			if err := mqBrokerOptions.startQueueServer(); err != nil {
+				glog.Fatalf("%v", err)
+			}
 		}()
 	}
 
