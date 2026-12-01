@@ -317,8 +317,8 @@ func (bc *BrokerClient) getOffsetRangeFromChunkMetadata(topic string, partition 
 
 	partitionPath := fmt.Sprintf("%s/%s", versionPath, partitionDir)
 	err = bc.filerClientAccessor.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
-		var scanErr error
-		earliestOffset, highWaterMark, scanErr = mq.ReadOffsetRange(context.Background(), client, partitionPath)
+		r, scanErr := mq.ReadOffsetRange(context.Background(), client, partitionPath)
+		earliestOffset, highWaterMark = r.Bounds()
 		return scanErr
 	})
 	if err != nil {

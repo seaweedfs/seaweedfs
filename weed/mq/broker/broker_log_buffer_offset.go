@@ -12,10 +12,11 @@ func (b *MessageQueueBroker) GetPartitionOffsetInfoInternal(t topic.Topic, p top
 		highWaterMark = localPartition.LogBuffer.GetOffset()
 		activeSubscriptions = int64(localPartition.Subscribers.Size())
 	} else {
-		var err error
-		if earliestOffset, highWaterMark, err = b.getOffsetRangeFromChunkMetadata(t, p); err != nil {
+		r, err := b.getOffsetRangeFromChunkMetadata(t, p)
+		if err != nil {
 			return nil, err
 		}
+		earliestOffset, highWaterMark = r.Bounds()
 	}
 	return &PartitionOffsetInfo{
 		Topic:               t,

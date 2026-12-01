@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"net"
 	"testing"
+	"time"
 
+	"github.com/seaweedfs/seaweedfs/weed/mq/topic"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
@@ -34,11 +36,31 @@ func TestOffsetRangeBounds(t *testing.T) {
 	} {
 		var r OffsetRange
 		for _, f := range tc.files {
-			r.Add(f)
+			r.Add(&filer_pb.Entry{Extended: f})
 		}
 		if earliest, hwm := r.Bounds(); earliest != tc.earliest || hwm != tc.hwm {
 			t.Errorf("%s: Bounds() = %d, %d; want %d, %d", tc.name, earliest, hwm, tc.earliest, tc.hwm)
 		}
+	}
+}
+
+// Log files count by their start second under either naming; compacted files,
+// the fence and directories do not count.
+func TestOffsetRangeNewestLogFileTime(t *testing.T) {
+	newest := time.Date(2026, 11, 30, 10, 0, 7, 0, time.UTC)
+	var r OffsetRange
+	for _, entry := range []*filer_pb.Entry{
+		{Name: topic.PartitionFenceName},
+		{Name: topic.LogFileName(newest.Add(-2*time.Second), 0)},
+		{Name: newest.Format(topic.TIME_FORMAT)},
+		{Name: topic.LogFileName(newest.Add(-time.Second), 9)},
+		{Name: topic.LogFileName(newest.Add(time.Hour), 20) + ".parquet"},
+		{Name: newest.Add(time.Hour).Format(topic.TIME_FORMAT), IsDirectory: true},
+	} {
+		r.Add(entry)
+	}
+	if got := r.NewestLogFileTime(); !got.Equal(newest) {
+		t.Errorf("NewestLogFileTime() = %v, want %v", got, newest)
 	}
 }
 
@@ -89,11 +111,11 @@ func TestReadOffsetRangeScansPastTheDefaultPage(t *testing.T) {
 	}
 	defer conn.Close()
 
-	earliest, hwm, err := ReadOffsetRange(context.Background(), filer_pb.NewSeaweedFilerClient(conn), "/topics/test/t/v1/0000-2520")
+	r, err := ReadOffsetRange(context.Background(), filer_pb.NewSeaweedFilerClient(conn), "/topics/test/t/v1/0000-2520")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if earliest != 0 || hwm != 25000 {
+	if earliest, hwm := r.Bounds(); earliest != 0 || hwm != 25000 {
 		t.Fatalf("ReadOffsetRange = %d, %d; want 0, 25000", earliest, hwm)
 	}
 }

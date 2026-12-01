@@ -52,6 +52,8 @@ type fencingFiler struct {
 	uploads     atomic.Int32
 	// uploads wait for it while set
 	uploadGate chan struct{}
+	// the volume server answers reads of these file ids
+	chunks map[string][]byte
 }
 
 func (f *fencingFiler) ListEntries(req *filer_pb.ListEntriesRequest, stream filer_pb.SeaweedFiler_ListEntriesServer) error {
@@ -154,6 +156,14 @@ func (f *fencingFiler) AssignVolume(context.Context, *filer_pb.AssignVolumeReque
 	return &filer_pb.AssignVolumeResponse{FileId: "3,01637037d6", Location: &filer_pb.Location{Url: strings.TrimPrefix(f.volume.URL, "http://")}}, nil
 }
 
+func (f *fencingFiler) LookupVolume(_ context.Context, req *filer_pb.LookupVolumeRequest) (*filer_pb.LookupVolumeResponse, error) {
+	resp := &filer_pb.LookupVolumeResponse{LocationsMap: map[string]*filer_pb.Locations{}}
+	for _, vid := range req.VolumeIds {
+		resp.LocationsMap[vid] = &filer_pb.Locations{Locations: []*filer_pb.Location{{Url: strings.TrimPrefix(f.volume.URL, "http://")}}}
+	}
+	return resp, nil
+}
+
 func (f *fencingFiler) transactions() []*filer_pb.ObjectTransactionRequest {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -173,8 +183,14 @@ func (f *fencingFiler) put(path string, entry *filer_pb.Entry) {
 }
 
 func newFencingFiler(t *testing.T) (*fencingFiler, *MessageQueueBroker) {
-	f := &fencingFiler{entries: map[string]*filer_pb.Entry{}, outcome: map[string]*filer_pb.ObjectTransactionResponse{}}
+	f := &fencingFiler{entries: map[string]*filer_pb.Entry{}, outcome: map[string]*filer_pb.ObjectTransactionResponse{}, chunks: map[string][]byte{}}
 	f.volume = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			_, _ = w.Write(f.chunks[strings.TrimPrefix(r.URL.Path, "/")])
+			return
+		}
 		f.uploads.Add(1)
 		if f.uploadGate != nil {
 			<-f.uploadGate

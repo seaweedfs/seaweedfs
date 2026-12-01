@@ -32,7 +32,7 @@ func (b *MessageQueueBroker) genLogFlushFunc(t topic.Topic, p topic.Partition, f
 
 		startTime, stopTime = startTime.UTC(), stopTime.UTC()
 
-		targetFile := fmt.Sprintf("%s/%s", partitionDir, topic.LogFileName(startTime, minOffset))
+		targetFile := fmt.Sprintf("%s/%s", partitionDir, topic.LogFileName(fence.LogFileTime(startTime), minOffset))
 
 		ctx := b.flushCtx
 		if ctx == nil {
