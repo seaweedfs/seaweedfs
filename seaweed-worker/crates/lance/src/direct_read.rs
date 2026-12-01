@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crate::digest::ContentDigest;
 use anyhow::{Context, bail};
 use base64::prelude::{BASE64_STANDARD, Engine};
 use bytes::Bytes;
@@ -21,7 +22,6 @@ use futures::StreamExt;
 use futures::future::BoxFuture;
 use futures::stream::BoxStream;
 use lance::io::WrappingObjectStore;
-use md5::{Digest, Md5};
 use object_store::path::Path;
 use object_store::{Attribute, Attributes, PutMode, UploadPart};
 use object_store::{
@@ -349,13 +349,9 @@ impl Source for Filers {
         data: Bytes,
     ) -> anyhow::Result<FileChunk> {
         let name = path.rsplit('/').next().unwrap_or(path).to_string();
-        let digest = BASE64_STANDARD.encode(Md5::digest(&data));
-        let mut chunk = self
-            .writer
+        self.writer
             .upload_assigned_chunk_bytes(assignment, &name, offset as i64, data)
-            .await?;
-        chunk.e_tag = digest;
-        Ok(chunk)
+            .await
     }
 
     async fn create(&self, dir: &str, entry: Entry, exclusive: bool) -> anyhow::Result<()> {
@@ -436,6 +432,9 @@ struct Shared {
     chunk_size: usize,
     /// Chunks are encrypted for the volume servers, as the cluster asks.
     cipher: bool,
+    /// The digest ETags and chunk digests are written in, as the filer reports
+    /// it.
+    digest: ContentDigest,
     /// The filer group, which prefixes a bucket's collection as the gateway
     /// names it.
     filer_group: String,
@@ -530,6 +529,11 @@ impl DirectReads {
                 Box::pin(async move { c.get_configuration().await })
             })
             .await?;
+        let digest = ContentDigest::for_filer(
+            &conn.filers.join(","),
+            &config.digest,
+            seaweed_common::fips::process_mode(),
+        )?;
         let kek_file = filers
             .lookup(KEK_PATH.0, KEK_PATH.1)
             .await
@@ -546,6 +550,7 @@ impl DirectReads {
             let shared = Arc::get_mut(&mut reads.shared).expect("just created");
             shared.chunk_size = chunk_size;
             shared.cipher = config.cipher;
+            shared.digest = digest;
             shared.filer_group = if conn.filer_group.is_empty() {
                 config.filer_group.clone()
             } else {
@@ -568,6 +573,7 @@ impl DirectReads {
                 keys,
                 chunk_size: DEFAULT_CHUNK_SIZE,
                 cipher: false,
+                digest: ContentDigest::default(),
                 filer_group: String::new(),
                 objects: moka::sync::Cache::builder()
                     .max_capacity(OBJECT_CACHE_ENTRIES)
@@ -779,8 +785,8 @@ fn bare_directory(entry: &Entry) -> bool {
 
 /// The object's ETag as the gateway reports it: its stored S3 ETag, else the
 /// remote ETag while the entry holds the remote bytes, else the entry's md5,
-/// else derived from the chunks', quoted.
-fn etag(entry: &Entry) -> Option<String> {
+/// else derived from the chunks' in the cluster's `digest`, quoted.
+fn etag(entry: &Entry, digest: ContentDigest) -> Option<String> {
     let quoted = |etag: String| {
         if etag.starts_with('"') {
             etag
@@ -828,7 +834,7 @@ fn etag(entry: &Entry) -> Option<String> {
         [] => None,
         [one] => Some(quoted(hex::encode(one))),
         many => {
-            let joined = Md5::digest(many.concat());
+            let joined = digest.sum(&many.concat());
             Some(quoted(format!("{}-{}", hex::encode(joined), many.len())))
         }
     }
@@ -968,7 +974,7 @@ impl DirectStore {
             .map_err(generic)?;
         Ok(Arc::new(Object {
             size: file_size(&entry, &chunks),
-            etag: etag(&entry),
+            etag: etag(&entry, self.reads.digest),
             entry,
             chunks,
             decoder,
@@ -1009,7 +1015,7 @@ impl DirectStore {
             )
             .unwrap_or_default(),
             size: entry_size(entry),
-            e_tag: etag(entry),
+            e_tag: etag(entry, self.reads.digest),
             version: None,
         }
     }
@@ -1107,7 +1113,7 @@ impl ObjectStore for DirectStore {
         };
         let upload = Upload::start(self.clone(), location.clone(), &opts.attributes)?;
         let data: Bytes = payload.into();
-        let md5 = Md5::digest(&data);
+        let md5 = self.reads.digest.sum(&data);
         if let Err(err) = upload.put(data).await {
             if let Err(discard) = upload.discard_all().await {
                 tracing::warn!("{location}: discarding after a failed upload: {discard:#}");
@@ -1322,6 +1328,7 @@ impl Upload {
                     .map_err(generic)?;
                 let size = piece.len() as u64;
                 let data = Bytes::from(encoded.data);
+                let e_tag = BASE64_STANDARD.encode(store.reads.digest.sum(&data));
                 let source = &store.reads.source;
                 let failed = |err: anyhow::Error, what: &str| {
                     store.reads.stats.failures.fetch_add(1, Ordering::Relaxed);
@@ -1345,6 +1352,7 @@ impl Upload {
                     }
                 };
                 chunk.size = size;
+                chunk.e_tag = e_tag;
                 chunk.cipher_key = encoded.cipher_key;
                 chunk.sse_type = encoded.sse_type;
                 chunk.sse_metadata = encoded.sse_metadata;
@@ -1405,7 +1413,7 @@ impl Upload {
         }
         let attributes = self.encoder.attributes().map_err(generic)?;
         entry.extended.extend(attributes);
-        let e_tag = etag(&entry);
+        let e_tag = etag(&entry, self.store.reads.digest);
         let created = self.store.reads.source.create(dir, entry, exclusive).await;
         if let Err(err) = created {
             // A create the filer took and never answered may still be applied,
@@ -1672,6 +1680,7 @@ impl VolumeTransport for JwtTransport {
 mod tests {
     use super::*;
     use futures::TryStreamExt;
+    use md5::{Digest, Md5};
     use object_store::ObjectStoreExt;
     use object_store::memory::InMemory;
     use std::collections::HashMap;
@@ -2665,6 +2674,64 @@ mod tests {
             .unwrap();
         let got = store.get(&path).await.unwrap().bytes().await.unwrap();
         assert_eq!(got, Bytes::from_static(b"again"));
+    }
+
+    /// A store writing through `fake` into a cluster whose digest is `digest`,
+    /// with 4096-byte chunks.
+    fn writing_store_in(fake: Arc<Fake>, digest: ContentDigest) -> Arc<dyn ObjectStore> {
+        let mut reads = DirectReads::new(fake, "", no_keys());
+        {
+            let shared = Arc::get_mut(&mut reads.shared).unwrap();
+            shared.chunk_size = 4096;
+            shared.digest = digest;
+        }
+        reads
+            .encrypting(false)
+            .wrap("s3$vb", Arc::new(InMemory::new()))
+    }
+
+    /// In a sha256 cluster the entry's digest, its chunks' ETags and a
+    /// multipart ETag are SHA-256 cut to 16 bytes, as Go's writers write them.
+    #[tokio::test]
+    async fn writes_follow_a_sha256_digest() {
+        let fake = Arc::new(Fake::default());
+        let store = writing_store_in(fake.clone(), ContentDigest::Sha256);
+        let sum = |data: &[u8]| ContentDigest::Sha256.sum(data);
+        let body = Bytes::from(vec![9u8; 5000]);
+        let path = Path::from("vector/idx/_versions/1.manifest");
+        let result = store
+            .put_opts(&path, body.clone().into(), PutMode::Create.into())
+            .await
+            .unwrap();
+        let whole = hex::encode(sum(&body));
+        assert_eq!(
+            result.e_tag.as_deref(),
+            Some(format!("\"{whole}\"").as_str())
+        );
+        let entry = entry_of(&fake, "vector/idx/_versions/1.manifest");
+        assert_eq!(hex::encode(&entry.attributes.as_ref().unwrap().md5), whole);
+        let tags: Vec<String> = entry.chunks.iter().map(|c| c.e_tag.clone()).collect();
+        let want: Vec<String> = [&body[..4096], &body[4096..]]
+            .iter()
+            .map(|piece| BASE64_STANDARD.encode(sum(piece)))
+            .collect();
+        assert_eq!(tags, want);
+
+        let mut upload = store
+            .put_multipart(&Path::from("vector/idx/data/ef.lance"))
+            .await
+            .unwrap();
+        let parts = [vec![1u8; 3000], vec![2u8; 1000]];
+        for part in &parts {
+            upload
+                .put_part(Bytes::from(part.clone()).into())
+                .await
+                .unwrap();
+        }
+        let result = upload.complete().await.unwrap();
+        let digests: Vec<u8> = parts.iter().flat_map(|p| sum(p)).collect();
+        let want = format!("\"{}-2\"", hex::encode(sum(&digests)));
+        assert_eq!(result.e_tag.as_deref(), Some(want.as_str()));
     }
 
     /// A multipart upload's parts become chunks in order, its ETag derives
