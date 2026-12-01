@@ -102,16 +102,23 @@ func TestTopicConfCachedNoLongerThanTheSettleWindow(t *testing.T) {
 
 // The balancer records an assignment the broker acknowledged, so a stopping
 // broker must refuse it rather than drop the partition and report success.
+// That holds for a partition it already hosts, which Shutdown leaves registered.
 func TestStoppingBrokerRefusesAssignment(t *testing.T) {
-	b := newUnelectedBroker()
-	b.localTopicManager = topic.NewLocalTopicManager()
-	b.localTopicManager.Shutdown()
+	for _, hosted := range []bool{false, true} {
+		b := newUnelectedBroker()
+		b.localTopicManager = topic.NewLocalTopicManager()
+		if hosted {
+			b.localTopicManager.AddLocalPartition(topic.NewTopic("test", "t"),
+				topic.NewLocalPartition(topic.Partition{RingSize: 2520, RangeStop: 2520}, 3600, nil, nil))
+		}
+		b.localTopicManager.Shutdown()
 
-	_, err := b.AssignTopicPartitions(context.Background(), &mq_pb.AssignTopicPartitionsRequest{
-		Topic: &schema_pb.Topic{Namespace: "test", Name: "t"},
-		BrokerPartitionAssignments: []*mq_pb.BrokerPartitionAssignment{
-			{Partition: &schema_pb.Partition{RingSize: 2520, RangeStop: 2520}},
-		},
-	})
-	assert.Equal(t, codes.Unavailable, status.Code(err))
+		_, err := b.AssignTopicPartitions(context.Background(), &mq_pb.AssignTopicPartitionsRequest{
+			Topic: &schema_pb.Topic{Namespace: "test", Name: "t"},
+			BrokerPartitionAssignments: []*mq_pb.BrokerPartitionAssignment{
+				{Partition: &schema_pb.Partition{RingSize: 2520, RangeStop: 2520}},
+			},
+		})
+		assert.Equal(t, codes.Unavailable, status.Code(err), "hosted=%v", hosted)
+	}
 }

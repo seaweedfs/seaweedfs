@@ -172,6 +172,13 @@ func (manager *LocalTopicManager) Shutdown() {
 	}
 }
 
+// IsStopping reports whether Shutdown has started.
+func (manager *LocalTopicManager) IsStopping() bool {
+	manager.stopMu.RLock()
+	defer manager.stopMu.RUnlock()
+	return manager.stopped
+}
+
 // AddLocalPartition adds a partition, or reports false once Shutdown has started.
 func (manager *LocalTopicManager) AddLocalPartition(topic Topic, localPartition *LocalPartition) bool {
 	manager.stopMu.RLock()
