@@ -29,9 +29,10 @@ func offsetRange(offsetArgs []int64) (minOffset, maxOffset int64, ok bool) {
 	return minOffset, maxOffset, minOffset >= 0 && maxOffset >= minOffset
 }
 
-// writeLogFile stores one window as a new file while fence is still the partition's fence.
+// writeLogFile stores one window, whose messages are from startTime to stopTime, as a
+// new file while fence is still the partition's fence.
 // It uploads once and retries only the transaction, under one request id.
-func (b *MessageQueueBroker) writeLogFile(ctx context.Context, fence *topic.PartitionFence, targetFile string, data []byte, offsetArgs ...int64) error {
+func (b *MessageQueueBroker) writeLogFile(ctx context.Context, fence *topic.PartitionFence, targetFile string, startTime, stopTime time.Time, data []byte, offsetArgs ...int64) error {
 	if fence == nil {
 		return fmt.Errorf("%s: this broker holds no fence: %w", targetFile, errFenceLost)
 	}
@@ -66,12 +67,15 @@ func (b *MessageQueueBroker) writeLogFile(ctx context.Context, fence *topic.Part
 			Gid:      uint32(os.Getgid()),
 		},
 	}
+	// the name may be later than the window's messages, so readers bound by time use these
+	entry.Extended = map[string][]byte{
+		mq.ExtendedAttrTimestampMin: binary.BigEndian.AppendUint64(nil, uint64(startTime.UnixNano())),
+		mq.ExtendedAttrTimestampMax: binary.BigEndian.AppendUint64(nil, uint64(stopTime.UnixNano())),
+	}
 	if minOffset, maxOffset, ok := offsetRange(offsetArgs); ok {
-		entry.Extended = map[string][]byte{
-			mq.ExtendedAttrOffsetMin:   binary.BigEndian.AppendUint64(nil, uint64(minOffset)),
-			mq.ExtendedAttrOffsetMax:   binary.BigEndian.AppendUint64(nil, uint64(maxOffset)),
-			mq.ExtendedAttrBufferStart: binary.BigEndian.AppendUint64(nil, uint64(minOffset)),
-		}
+		entry.Extended[mq.ExtendedAttrOffsetMin] = binary.BigEndian.AppendUint64(nil, uint64(minOffset))
+		entry.Extended[mq.ExtendedAttrOffsetMax] = binary.BigEndian.AppendUint64(nil, uint64(maxOffset))
+		entry.Extended[mq.ExtendedAttrBufferStart] = binary.BigEndian.AppendUint64(nil, uint64(minOffset))
 	}
 
 	condition := fenceTokenCondition(fence.Token())

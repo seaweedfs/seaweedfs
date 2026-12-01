@@ -132,8 +132,8 @@ func TestLogStartStaysBelowAnUnrangedParquetFile(t *testing.T) {
 		t.Errorf("log start %d after the purge, want 0: the parquet file still holds 50..99", lso)
 	}
 
-	earliest, _, err := b.getOffsetRangeFromChunkMetadata(fenceTestTopic, fenceTestPartition)
-	if err != nil || earliest != 0 {
+	stored, err := b.getOffsetRangeFromChunkMetadata(fenceTestTopic, fenceTestPartition)
+	if earliest, _ := stored.Bounds(); err != nil || earliest != 0 {
 		t.Errorf("stored earliest offset %d, %v; want 0", earliest, err)
 	}
 }

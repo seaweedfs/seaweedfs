@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
+	"github.com/seaweedfs/seaweedfs/weed/mq"
 	"github.com/seaweedfs/seaweedfs/weed/mq/topic"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/mq_pb"
@@ -83,17 +84,20 @@ func (b *MessageQueueBroker) takeOverPartition(t topic.Topic, p topic.Partition,
 	stopRenewing := b.keepFenceRenewed(fence)
 	defer stopRenewing()
 	// with the fence moved, nothing else adds to what is stored
-	var highWaterMark int64
+	var stored mq.OffsetRange
 	if err := retryLogWrite(ctx, topic.PartitionDir(t, p), func() (err error) {
-		_, highWaterMark, err = b.getOffsetRangeFromChunkMetadata(t, p)
+		stored, err = b.getOffsetRangeFromChunkMetadata(t, p)
 		return err
 	}); err != nil {
 		glog.Errorf("take over %v %v epoch %d: %v", t, p, init.Epoch, err)
 		return
 	}
+	fence.NoteLogFileTime(stored.NewestLogFileTime())
+	_, highWaterMark := stored.Bounds()
 	held = dropStored(held, highWaterMark-1)
 	if len(held) > 0 {
 		var data []byte
+		minTsNs, maxTsNs := held[0].TsNs, held[0].TsNs
 		for _, entry := range held {
 			encoded, err := entry.MarshalVT()
 			if err != nil {
@@ -102,10 +106,12 @@ func (b *MessageQueueBroker) takeOverPartition(t topic.Topic, p topic.Partition,
 			}
 			data = binary.BigEndian.AppendUint32(data, uint32(len(encoded)))
 			data = append(data, encoded...)
+			minTsNs, maxTsNs = min(minTsNs, entry.TsNs), max(maxTsNs, entry.TsNs)
 		}
 		first, last := held[0], held[len(held)-1]
-		targetFile := topic.PartitionDir(t, p) + "/" + topic.LogFileName(time.Unix(0, first.TsNs), first.Offset)
-		if err := b.writeLogFile(ctx, fence, targetFile, data, first.Offset, last.Offset); err != nil {
+		startTime, stopTime := time.Unix(0, minTsNs).UTC(), time.Unix(0, maxTsNs).UTC()
+		targetFile := topic.PartitionDir(t, p) + "/" + topic.LogFileName(fence.LogFileTime(startTime), first.Offset)
+		if err := b.writeLogFile(ctx, fence, targetFile, startTime, stopTime, data, first.Offset, last.Offset); err != nil {
 			glog.Errorf("take over %v %v epoch %d: store offsets %d-%d: %v", t, p, init.Epoch, first.Offset, last.Offset, err)
 			return
 		}
