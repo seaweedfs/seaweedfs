@@ -122,3 +122,123 @@ func TestCoveragePublicationRefusesWALSyncFailureBeforeMap(t *testing.T) {
 		t.Fatal("failed WAL sync did not latch or changed the descriptor")
 	}
 }
+
+func TestCoverageMutationEntrypointsSyncTheWholeSnapshot(t *testing.T) {
+	for _, operation := range []string{"clear", "mark", "batch"} {
+		t.Run(operation, func(t *testing.T) {
+			s, path := newMappedCheckpointStoreV3(t)
+			s.HoldExtentDrainUntilChunkLayer()
+			if _, err := s.Recover(); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.InitializeChunkCoverage(context.Background(), 1, func(uint64, uint64) (ChunkCoverageSeed, error) {
+				return ChunkCoverageSeed{All: operation == "clear"}, nil
+			}, coverageNoPages); err != nil {
+				t.Fatal(err)
+			}
+			// The target chunk is clean/zero and its extents already contain
+			// zero bytes. Another chunk has a WAL-only speculative append;
+			// even a mutation of the clean target publishes that entry too.
+			if _, err := s.Write(0, blk(0xD1)); err != nil {
+				t.Fatal(err)
+			}
+			synced := false
+			realSync := s.syncWALFile
+			s.syncWALFile = func() error {
+				if !s.mu.TryLock() {
+					t.Fatal("WAL leaf called under store lock")
+				}
+				s.mu.Unlock()
+				err := realSync()
+				synced = err == nil
+				return err
+			}
+			s.v3.ownedMap.testBeforeLiveSnapshot = func() {
+				if !synced {
+					t.Fatal("mutation reached map before WAL sync")
+				}
+			}
+			var err error
+			switch operation {
+			case "clear":
+				err = s.ClearChunkLocal(1)
+			case "mark":
+				err = s.MarkChunkLocal(1)
+			case "batch":
+				err = s.MarkChunksLocal([]uint64{1, 2})
+			}
+			s.v3.ownedMap.testBeforeLiveSnapshot = nil
+			s.syncWALFile = realSync
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !synced {
+				t.Fatal("mutation did not sync the speculative snapshot")
+			}
+			crashRecoveryHardeningStore(t, s)
+			s.mu.Lock()
+			s.closed = true
+			s.mu.Unlock()
+			r, err := openWALStoreV3ForTest(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			r.DisableAutoFlushForRecoveryTest()
+			r.HoldExtentDrainUntilChunkLayer()
+			t.Cleanup(func() { _ = r.Close() })
+			if _, err := r.Recover(); err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(readV3(t, r, 0), blk(0xD1)) {
+				t.Fatal("mutation lost another chunk's covered WAL")
+			}
+			want := CoverageAll
+			if operation == "clear" {
+				want = CoverageNone
+			}
+			if got, _, err := r.Coverage(1); err != nil || got != want {
+				t.Fatalf("target coverage %v, want %v: %v", got, want, err)
+			}
+		})
+	}
+}
+
+func TestCoverageInitializationRequiresAnAlreadyDurableSnapshot(t *testing.T) {
+	s, _ := newMappedCheckpointStoreV3(t)
+	s.HoldExtentDrainUntilChunkLayer()
+	if _, err := s.Recover(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Write(0, blk(0xD1)); err != nil {
+		t.Fatal(err)
+	}
+	synced := false
+	realSync := s.syncWALFile
+	s.syncWALFile = func() error {
+		err := realSync()
+		synced = err == nil
+		return err
+	}
+	mapStarted := false
+	s.v3.ownedMap.testBeforeLiveSnapshot = func() {
+		mapStarted = true
+		if !synced {
+			t.Fatal("initialization prepared map without durable WAL")
+		}
+	}
+	seed := func(uint64, uint64) (ChunkCoverageSeed, error) { return ChunkCoverageSeed{}, nil }
+	if err := s.InitializeChunkCoverage(context.Background(), 1, seed, coverageNoPages); err == nil || mapStarted {
+		t.Fatalf("unsynced initialization: err=%v mapStarted=%v", err, mapStarted)
+	}
+	if _, err := s.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.InitializeChunkCoverage(context.Background(), 1, seed, coverageNoPages); err != nil {
+		t.Fatal(err)
+	}
+	s.v3.ownedMap.testBeforeLiveSnapshot = nil
+	s.syncWALFile = realSync
+	if !mapStarted || !synced {
+		t.Fatal("initialization did not use a synced snapshot")
+	}
+}
