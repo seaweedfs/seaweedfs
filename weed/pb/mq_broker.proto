@@ -128,6 +128,12 @@ message TopicRetention {
     int64 retention_seconds = 1; // retention duration in seconds
     bool enabled = 2; // whether retention is enabled
 }
+// TopicTable names the Iceberg table in a table bucket that holds a topic's compacted history.
+message TopicTable {
+    string table_bucket_arn = 1;
+    string namespace = 2;
+    string name = 3;
+}
 
 message ConfigureTopicRequest {
     schema_pb.Topic topic = 1;
@@ -136,6 +142,7 @@ message ConfigureTopicRequest {
     schema_pb.RecordType message_record_type = 4;  // Complete flat schema for the message
     repeated string key_columns = 5;              // Names of columns that form the key
     string schema_format = 6;                      // Serialization format: "AVRO", "PROTOBUF", "JSON_SCHEMA", or empty for schemaless
+    TopicTable table = 7;                          // unset keeps the stored table; an empty table_bucket_arn detaches it
 }
 message ConfigureTopicResponse {
     repeated BrokerPartitionAssignment broker_partition_assignments = 2;
@@ -143,6 +150,7 @@ message ConfigureTopicResponse {
     schema_pb.RecordType message_record_type = 4;  // Complete flat schema for the message
     repeated string key_columns = 5;              // Names of columns that form the key
     string schema_format = 6;                      // Serialization format: "AVRO", "PROTOBUF", "JSON_SCHEMA", or empty for schemaless
+    TopicTable table = 7;
 }
 message ListTopicsRequest {
 }
@@ -181,6 +189,7 @@ message GetTopicConfigurationResponse {
     schema_pb.RecordType message_record_type = 7;  // Complete flat schema for the message
     repeated string key_columns = 8;              // Names of columns that form the key
     string schema_format = 9;                      // Serialization format: "AVRO", "PROTOBUF", "JSON_SCHEMA", or empty for schemaless
+    TopicTable table = 10;
 }
 
 message GetTopicPublishersRequest {
