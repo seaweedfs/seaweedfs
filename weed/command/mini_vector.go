@@ -31,7 +31,11 @@ func lookMiniBinary(binary, defaultName string, besides ...string) (string, erro
 			besides = append([]string{executable}, besides...)
 		}
 		for _, path := range besides {
-			if resolved, err := exec.LookPath(filepath.Join(filepath.Dir(path), binary)); err == nil {
+			directory, err := filepath.Abs(filepath.Dir(path))
+			if err != nil {
+				continue
+			}
+			if resolved, err := exec.LookPath(filepath.Join(directory, binary)); err == nil {
 				return resolved, nil
 			}
 		}

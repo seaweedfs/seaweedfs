@@ -25,6 +25,7 @@ func TestPrepareMiniVector(t *testing.T) {
 			}
 		}
 	}
+	t.Chdir(besideVector)
 	t.Setenv("WEED_JWT_FILER_SIGNING_KEY", "")
 	defer util.GetViper().Set("jwt.filer_signing.key", "")
 
@@ -42,6 +43,7 @@ func TestPrepareMiniVector(t *testing.T) {
 		{"weed-worker not installed after a run that started it", vectorOnly, true, "weed-vector", "", true, filepath.Join(vectorOnly, "weed-vector"), "", false},
 		{"cluster key configured", both, true, "weed-vector", "cluster-key", true, filepath.Join(both, "weed-vector"), filepath.Join(both, "weed-worker"), false},
 		{"weed-worker beside an explicit -vector.binary", empty, true, filepath.Join(besideVector, "weed-vector"), "", true, filepath.Join(besideVector, "weed-vector"), filepath.Join(besideVector, "weed-worker"), true},
+		{"weed-worker beside a relative -vector.binary", empty, true, "./weed-vector", "", true, "./weed-vector", filepath.Join(besideVector, "weed-worker"), true},
 		{"weed-vector not installed", empty, true, "weed-vector", "", false, "", "", false},
 		{"-vector=false", both, false, "weed-vector", "", false, "", "", false},
 	} {
