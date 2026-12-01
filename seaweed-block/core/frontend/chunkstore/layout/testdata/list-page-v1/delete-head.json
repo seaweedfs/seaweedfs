@@ -1,0 +1,1 @@
+{"version":1,"volume_id":"00000000000000000000000000000001","kind":"snapshot-delete-intent","producer":"delete-a","generation":44,"pages":2,"next":{"hash":"d30f6462321c2b060f6d3972bb01c8b70c978d3b46c1cd3752f393b429b0b548","pages":1},"target":{"name":"daily","gen":42},"entries":["pool/0/0-0000000000000000000000000000000000000000000000000000000000000000"]}
