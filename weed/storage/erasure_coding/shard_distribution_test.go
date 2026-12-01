@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -12,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/worker_pb"
 	"google.golang.org/grpc"
 )
@@ -424,5 +426,40 @@ func TestShardTransferKeyUsesDestNodeNotRack(t *testing.T) {
 	}
 	if fmt.Sprint(a) == noDisk {
 		t.Fatalf("disk 0 key should differ from destNode-only when hasDisk")
+	}
+}
+
+// receiveFileStream ends an upload the way a server that rejects it does: the
+// next Send sees io.EOF and the stream closes with the given result.
+type receiveFileStream struct {
+	volume_server_pb.VolumeServer_ReceiveFileClient
+	resp *volume_server_pb.ReceiveFileResponse
+	err  error
+}
+
+func (s receiveFileStream) CloseAndRecv() (*volume_server_pb.ReceiveFileResponse, error) {
+	return s.resp, s.err
+}
+
+// A server that rejects an upload may say why in the response's Error field
+// with an OK status, as the Rust volume server does; the sender must report
+// that instead of the bare EOF its Send saw.
+func TestReceiveFileSendErrorReportsTheServersReason(t *testing.T) {
+	rejected := receiveFileStream{resp: &volume_server_pb.ReceiveFileResponse{Error: "no space left on disk 1"}}
+	if err := ReceiveFileSendError(rejected, io.EOF); err == nil || !strings.Contains(err.Error(), "no space left on disk 1") {
+		t.Fatalf("got %v, want the server's reason", err)
+	}
+
+	failed := receiveFileStream{err: errors.New("rpc error: reservation conflict")}
+	if err := ReceiveFileSendError(failed, io.EOF); err == nil || !strings.Contains(err.Error(), "reservation conflict") {
+		t.Fatalf("got %v, want the stream's status", err)
+	}
+
+	clean := receiveFileStream{resp: &volume_server_pb.ReceiveFileResponse{}}
+	if err := ReceiveFileSendError(clean, io.EOF); !errors.Is(err, io.EOF) {
+		t.Fatalf("got %v, want the EOF when the server gives no reason", err)
+	}
+	if err := ReceiveFileSendError(clean, errors.New("connection reset")); err == nil || err.Error() != "connection reset" {
+		t.Fatalf("got %v, want a non-EOF send error unchanged", err)
 	}
 }
