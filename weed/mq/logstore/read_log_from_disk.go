@@ -37,6 +37,8 @@ type logFileIndex struct {
 	// makes the partition unordered, as files written under clock skew can be
 	maxOffset int64
 	unordered bool
+	// a name later than its file's first message no longer bounds earlier files' messages
+	clamped bool
 }
 
 type logFileMark struct {
@@ -58,6 +60,11 @@ func (x *logFileIndex) add(entries []*filer_pb.Entry) {
 			x.unordered = x.unordered || minOffset < x.maxOffset
 			x.maxOffset = max(x.maxOffset, maxOffset)
 		}
+		if nameTime, err := topic.ParseLogFileTime(entry.Name); err == nil {
+			if firstTsNs, ok := logFileTsNs(entry, mq.ExtendedAttrTimestampMin); ok && nameTime.UnixNano() > firstTsNs {
+				x.clamped = true
+			}
+		}
 		if len(x.marks) == 0 || x.unmarked >= logFileIndexStride-1 {
 			x.marks = append(x.marks, logFileMark{name: entry.Name, minOffset: minOffset, hasOffsets: hasOffsets})
 			x.unmarked = 0
@@ -68,10 +75,14 @@ func (x *logFileIndex) add(entries []*filer_pb.Entry) {
 	}
 }
 
-// markBefore is the last marked name sorting before name, or "" for the start.
+// markBefore is the last marked name sorting before name, or "" for the start. Once a
+// name was moved later than its messages, a file before any mark may hold later ones.
 func (x *logFileIndex) markBefore(name string) string {
 	x.Lock()
 	defer x.Unlock()
+	if x.clamped {
+		return ""
+	}
 	if i := sort.Search(len(x.marks), func(i int) bool { return x.marks[i].name >= name }); i > 0 {
 		return x.marks[i-1].name
 	}
