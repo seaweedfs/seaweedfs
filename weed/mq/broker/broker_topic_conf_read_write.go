@@ -10,7 +10,6 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/mq"
-	"github.com/seaweedfs/seaweedfs/weed/mq/logstore"
 	"github.com/seaweedfs/seaweedfs/weed/mq/pub_balancer"
 	"github.com/seaweedfs/seaweedfs/weed/mq/topic"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
@@ -161,10 +160,9 @@ func (b *MessageQueueBroker) genLocalPartitionFromFiler(t topic.Topic, partition
 		glog.V(4).Infof("assignmentPartition details: RangeStart=%d, RangeStop=%d, RingSize=%d, UnixTimeNs=%d", assignmentPartition.RangeStart, assignmentPartition.RangeStop, assignmentPartition.RingSize, assignmentPartition.UnixTimeNs)
 		if pb.ServerAddress(assignment.LeaderBroker).Equals(self) && partition.LogicalEquals(assignmentPartition) {
 			glog.V(4).Infof("Creating local partition for %s %s", t, partition)
-			localPartition = topic.NewLocalPartition(partition, b.option.LogFlushInterval, b.genLogFlushFunc(t, partition), logstore.GenMergedReadFunc(b, t, partition))
-
-			// Initialize offset from existing data to ensure continuity on restart
-			b.initializePartitionOffsetFromExistingData(localPartition, t, partition)
+			if localPartition, err = b.newLeaderPartition(t, partition, assignment.Epoch); err != nil {
+				return nil, false, err
+			}
 
 			if !b.localTopicManager.AddLocalPartition(t, localPartition) {
 				localPartition.Shutdown()

@@ -1,0 +1,238 @@
+package broker
+
+import (
+	"context"
+	"errors"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+
+	"github.com/seaweedfs/seaweedfs/weed/mq"
+	"github.com/seaweedfs/seaweedfs/weed/mq/topic"
+	"github.com/seaweedfs/seaweedfs/weed/pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
+	"github.com/seaweedfs/seaweedfs/weed/util"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
+)
+
+// fencingFiler keeps entries in memory and applies ObjectTransaction the way the
+// filer does: replay by request id, evaluate the condition, then PUT.
+type fencingFiler struct {
+	filer_pb.UnimplementedSeaweedFilerServer
+	mu      sync.Mutex
+	entries map[string]*filer_pb.Entry
+	txns    []*filer_pb.ObjectTransactionRequest
+	outcome map[string]*filer_pb.ObjectTransactionResponse
+	// applies the next transactions but answers with an error, like a lost response
+	dropResponses int
+	// runs under the lock before a transaction applies, to interleave another writer
+	beforeApply func()
+	volume      *httptest.Server
+	uploads     atomic.Int32
+}
+
+func (f *fencingFiler) LookupDirectoryEntry(_ context.Context, req *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	entry, found := f.entries[string(util.NewFullPath(req.Directory, req.Name))]
+	if !found {
+		return nil, status.Error(codes.NotFound, filer_pb.ErrNotFound.Error())
+	}
+	return &filer_pb.LookupDirectoryEntryResponse{Entry: proto.Clone(entry).(*filer_pb.Entry)}, nil
+}
+
+func (f *fencingFiler) ObjectTransaction(_ context.Context, req *filer_pb.ObjectTransactionRequest) (*filer_pb.ObjectTransactionResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.txns = append(f.txns, proto.Clone(req).(*filer_pb.ObjectTransactionRequest))
+	resp, replayed := f.outcome[req.RequestId]
+	if !replayed {
+		if f.beforeApply != nil {
+			f.beforeApply()
+		}
+		resp = f.apply(req)
+		f.outcome[req.RequestId] = resp
+	}
+	if f.dropResponses > 0 {
+		f.dropResponses--
+		return nil, status.Error(codes.Unavailable, "response lost")
+	}
+	return resp, nil
+}
+
+func (f *fencingFiler) apply(req *filer_pb.ObjectTransactionRequest) *filer_pb.ObjectTransactionResponse {
+	current := f.entries[req.ConditionKey]
+	for _, clause := range req.Condition.GetClauses() {
+		var holds bool
+		switch clause.Kind {
+		case filer_pb.WriteCondition_IF_NOT_EXISTS:
+			holds = current == nil
+		case filer_pb.WriteCondition_IF_ENTRY_EQUAL:
+			holds = current != nil && clause.ExpectedEntry != nil && proto.Equal(current, clause.ExpectedEntry)
+		}
+		if !holds {
+			return &filer_pb.ObjectTransactionResponse{Error: "precondition failed", ErrorCode: filer_pb.FilerError_PRECONDITION_FAILED}
+		}
+	}
+	for _, m := range req.Mutations {
+		stored := proto.Clone(m.Entry).(*filer_pb.Entry)
+		// the filer fills in attributes the writer did not send
+		stored.Attributes.Inode = 4242
+		f.entries[string(util.NewFullPath(m.Directory, stored.Name))] = stored
+	}
+	return &filer_pb.ObjectTransactionResponse{}
+}
+
+func (f *fencingFiler) AssignVolume(context.Context, *filer_pb.AssignVolumeRequest) (*filer_pb.AssignVolumeResponse, error) {
+	return &filer_pb.AssignVolumeResponse{FileId: "3,01637037d6", Location: &filer_pb.Location{Url: strings.TrimPrefix(f.volume.URL, "http://")}}, nil
+}
+
+func (f *fencingFiler) transactions() []*filer_pb.ObjectTransactionRequest {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]*filer_pb.ObjectTransactionRequest(nil), f.txns...)
+}
+
+func (f *fencingFiler) entry(path string) *filer_pb.Entry {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.entries[path]
+}
+
+func (f *fencingFiler) put(path string, entry *filer_pb.Entry) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.entries[path] = entry
+}
+
+func newFencingFiler(t *testing.T) (*fencingFiler, *MessageQueueBroker) {
+	f := &fencingFiler{entries: map[string]*filer_pb.Entry{}, outcome: map[string]*filer_pb.ObjectTransactionResponse{}}
+	f.volume = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		f.uploads.Add(1)
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.WriteHeader(http.StatusCreated)
+		_, _ = io.WriteString(w, `{"size":4}`)
+	}))
+	t.Cleanup(f.volume.Close)
+
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := grpc.NewServer()
+	filer_pb.RegisterSeaweedFilerServer(server, f)
+	go server.Serve(listener)
+	t.Cleanup(server.Stop)
+
+	flushCtx, flushCancel := context.WithCancel(context.Background())
+	t.Cleanup(flushCancel)
+	return f, &MessageQueueBroker{
+		option:         &MessageQueueBrokerOption{Ip: "127.0.0.1", Port: 17777},
+		grpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials()),
+		currentFiler:   pb.NewServerAddressWithGrpcPort(listener.Addr().String(), listener.Addr().(*net.TCPAddr).Port),
+		flushCtx:       flushCtx,
+	}
+}
+
+var (
+	fenceTestTopic     = topic.NewTopic("test", "t")
+	fenceTestPartition = topic.Partition{RingSize: 2520, RangeStop: 2520, UnixTimeNs: 1}
+)
+
+func TestTakeAbsentFenceRequiresItStillAbsent(t *testing.T) {
+	f, b := newFencingFiler(t)
+	fence, err := b.takePartitionFence(context.Background(), fenceTestTopic, fenceTestPartition, 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := topic.PartitionFencePath(fenceTestTopic, fenceTestPartition)
+	txns := f.transactions()
+	if len(txns) != 1 {
+		t.Fatalf("%d transactions, want 1", len(txns))
+	}
+	txn := txns[0]
+	if txn.LockKey != path || txn.ConditionKey != path || txn.RouteKey != s3_constants.ObjectWriteRouteKeyPrefix+path || txn.RequestId == "" {
+		t.Errorf("transaction keys lock=%q condition=%q route=%q request=%q", txn.LockKey, txn.ConditionKey, txn.RouteKey, txn.RequestId)
+	}
+	if clauses := txn.Condition.GetClauses(); len(clauses) != 1 || clauses[0].Kind != filer_pb.WriteCondition_IF_NOT_EXISTS || clauses[0].ExpectedEntry != nil {
+		t.Errorf("condition %v, want IF_NOT_EXISTS", txn.Condition)
+	}
+	put := txn.Mutations[0].Entry
+	if len(put.Chunks) != 0 || string(put.Extended[mq.ExtendedAttrFenceWriter]) != "127.0.0.1:17777" || string(put.Extended[mq.ExtendedAttrFenceEpoch]) != "3" {
+		t.Errorf("fence entry %v", put)
+	}
+	for _, key := range []string{mq.ExtendedAttrOffsetMin, mq.ExtendedAttrOffsetMax, mq.ExtendedAttrBufferStart} {
+		if _, found := put.Extended[key]; found {
+			t.Errorf("fence carries %s", key)
+		}
+	}
+	if fence.Path != path || !proto.Equal(fence.Entry, f.entry(path)) {
+		t.Errorf("held fence %v is not the stored %v", fence.Entry, f.entry(path))
+	}
+}
+
+func TestTakePresentFenceRequiresTheEntryAsRead(t *testing.T) {
+	f, b := newFencingFiler(t)
+	path := topic.PartitionFencePath(fenceTestTopic, fenceTestPartition)
+	previous := &filer_pb.Entry{
+		Name:       topic.PartitionFenceName,
+		Attributes: &filer_pb.FuseAttributes{Mtime: 1, Inode: 7},
+		Extended:   map[string][]byte{mq.ExtendedAttrFenceWriter: []byte("127.0.0.1:18888"), mq.ExtendedAttrFenceEpoch: []byte("2")},
+	}
+	f.put(path, previous)
+
+	fence, err := b.takePartitionFence(context.Background(), fenceTestTopic, fenceTestPartition, 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clauses := f.transactions()[0].Condition.GetClauses()
+	if len(clauses) != 1 || clauses[0].Kind != filer_pb.WriteCondition_IF_ENTRY_EQUAL || !proto.Equal(clauses[0].ExpectedEntry, previous) {
+		t.Errorf("condition %v, want IF_ENTRY_EQUAL on %v", clauses, previous)
+	}
+	if string(fence.Entry.Extended[mq.ExtendedAttrFenceEpoch]) != "3" || !proto.Equal(fence.Entry, f.entry(path)) {
+		t.Errorf("held fence %v", fence.Entry)
+	}
+
+	// the same epoch can be taken again, as a restarted leader does
+	if _, err := b.takePartitionFence(context.Background(), fenceTestTopic, fenceTestPartition, 3); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestTakeFenceRefusesAHigherEpoch(t *testing.T) {
+	f, b := newFencingFiler(t)
+	path := topic.PartitionFencePath(fenceTestTopic, fenceTestPartition)
+	f.put(path, &filer_pb.Entry{
+		Name:       topic.PartitionFenceName,
+		Attributes: &filer_pb.FuseAttributes{},
+		Extended:   map[string][]byte{mq.ExtendedAttrFenceWriter: []byte("127.0.0.1:18888"), mq.ExtendedAttrFenceEpoch: []byte("5")},
+	})
+	if _, err := b.takePartitionFence(context.Background(), fenceTestTopic, fenceTestPartition, 4); !errors.Is(err, errFenceLost) {
+		t.Fatalf("took a fence at a higher epoch: %v", err)
+	}
+	if txns := f.transactions(); len(txns) != 0 {
+		t.Errorf("sent %d transactions for a refused fence", len(txns))
+	}
+}
+
+func TestTakeFenceLosingTheRace(t *testing.T) {
+	f, b := newFencingFiler(t)
+	path := topic.PartitionFencePath(fenceTestTopic, fenceTestPartition)
+	f.beforeApply = func() {
+		f.entries[path] = &filer_pb.Entry{Name: topic.PartitionFenceName, Attributes: &filer_pb.FuseAttributes{},
+			Extended: map[string][]byte{mq.ExtendedAttrFenceWriter: []byte("127.0.0.1:18888"), mq.ExtendedAttrFenceEpoch: []byte("1")}}
+	}
+	if _, err := b.takePartitionFence(context.Background(), fenceTestTopic, fenceTestPartition, 1); !errors.Is(err, errFenceLost) {
+		t.Fatalf("took a fence another broker wrote first: %v", err)
+	}
+}
