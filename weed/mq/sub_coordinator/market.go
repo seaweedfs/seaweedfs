@@ -216,16 +216,25 @@ func (m *Market) loopBalanceLoad() {
 	for {
 		select {
 		case <-ticker.C:
+			// Expire inflight entries every tick, not only when a pass is
+			// pending. A confirmed adjustment can linger in inflight until its
+			// TTL and double-count load; when expiry frees capacity, ask for a
+			// pass so the freed or raised capacity is reconsidered.
+			inflightAdjustments := make([]*Adjustment, 0, len(m.inflightAdjustments))
+			expired := false
+			for _, adjustment := range m.inflightAdjustments {
+				if adjustment.ts.Add(m.inflightAdjustmentTTL).After(time.Now()) {
+					inflightAdjustments = append(inflightAdjustments, adjustment)
+				} else {
+					expired = true
+				}
+			}
+			m.inflightAdjustments = inflightAdjustments
+			if expired {
+				m.hasBalanceRequest = true
+			}
 			if m.hasBalanceRequest {
 				m.hasBalanceRequest = false
-				inflightAdjustments := make([]*Adjustment, 0, len(m.inflightAdjustments))
-				for _, adjustment := range m.inflightAdjustments {
-					if adjustment.ts.Add(m.inflightAdjustmentTTL).After(time.Now()) {
-						inflightAdjustments = append(inflightAdjustments, adjustment)
-					}
-				}
-				m.inflightAdjustments = inflightAdjustments
-
 				m.mu.Lock()
 				adjustments := m.doBalanceLoad()
 				m.mu.Unlock()
@@ -351,13 +360,13 @@ func (m *Market) ConfirmAdjustment(adjustment *Adjustment) {
 	if adjustment.isAssign {
 		m.confirmAssignPartition(adjustment.partition, adjustment.consumer)
 	} else {
-		m.unassignPartitionSlot(adjustment.partition)
+		m.unassignPartitionSlot(adjustment.partition, adjustment.consumer)
 	}
 	glog.V(1).Infof("ConfirmAdjustment %+v", adjustment)
 	m.Status()
 }
 
-func (m *Market) unassignPartitionSlot(partition topic.Partition) {
+func (m *Market) unassignPartitionSlot(partition topic.Partition, consumerId ConsumerGroupInstanceId) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -369,6 +378,14 @@ func (m *Market) unassignPartitionSlot(partition topic.Partition) {
 
 	if partitionSlot.AssignedTo == nil {
 		glog.V(0).Infof("partition %+v slot is not assigned to any consumer", partition)
+		return
+	}
+
+	// A late or duplicate unassign ack must not clear a different owner: the
+	// partition may have been reassigned since this ack was issued. Only the
+	// consumer the ack names may release it.
+	if partitionSlot.AssignedTo.InstanceId != consumerId {
+		glog.V(0).Infof("partition %+v unassign ack from %+v but owned by %+v", partition, consumerId, partitionSlot.AssignedTo.InstanceId)
 		return
 	}
 
