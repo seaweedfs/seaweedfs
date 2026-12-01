@@ -37,6 +37,7 @@ const (
 	SeaweedMessaging_SubscribeMessage_FullMethodName           = "/messaging_pb.SeaweedMessaging/SubscribeMessage"
 	SeaweedMessaging_PublishFollowMe_FullMethodName            = "/messaging_pb.SeaweedMessaging/PublishFollowMe"
 	SeaweedMessaging_SubscribeFollowMe_FullMethodName          = "/messaging_pb.SeaweedMessaging/SubscribeFollowMe"
+	SeaweedMessaging_EndPartitionGeneration_FullMethodName     = "/messaging_pb.SeaweedMessaging/EndPartitionGeneration"
 	SeaweedMessaging_FetchMessage_FullMethodName               = "/messaging_pb.SeaweedMessaging/FetchMessage"
 	SeaweedMessaging_GetUnflushedMessages_FullMethodName       = "/messaging_pb.SeaweedMessaging/GetUnflushedMessages"
 	SeaweedMessaging_GetPartitionRangeInfo_FullMethodName      = "/messaging_pb.SeaweedMessaging/GetPartitionRangeInfo"
@@ -71,6 +72,8 @@ type SeaweedMessagingClient interface {
 	// The lead broker asks a follower broker to follow itself
 	PublishFollowMe(ctx context.Context, opts ...grpc.CallOption) (grpc.BidiStreamingClient[PublishFollowMeRequest, PublishFollowMeResponse], error)
 	SubscribeFollowMe(ctx context.Context, opts ...grpc.CallOption) (grpc.ClientStreamingClient[SubscribeFollowMeRequest, SubscribeFollowMeResponse], error)
+	// A broker of a partition's pair reports that the pair broke; the balancer assigns a new pair
+	EndPartitionGeneration(ctx context.Context, in *EndPartitionGenerationRequest, opts ...grpc.CallOption) (*EndPartitionGenerationResponse, error)
 	// Stateless fetch API (Kafka-style) - request/response pattern
 	// This is the recommended API for Kafka gateway and other stateless clients
 	// No streaming, no session state - each request is completely independent
@@ -287,6 +290,16 @@ func (c *seaweedMessagingClient) SubscribeFollowMe(ctx context.Context, opts ...
 // This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
 type SeaweedMessaging_SubscribeFollowMeClient = grpc.ClientStreamingClient[SubscribeFollowMeRequest, SubscribeFollowMeResponse]
 
+func (c *seaweedMessagingClient) EndPartitionGeneration(ctx context.Context, in *EndPartitionGenerationRequest, opts ...grpc.CallOption) (*EndPartitionGenerationResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(EndPartitionGenerationResponse)
+	err := c.cc.Invoke(ctx, SeaweedMessaging_EndPartitionGeneration_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func (c *seaweedMessagingClient) FetchMessage(ctx context.Context, in *FetchMessageRequest, opts ...grpc.CallOption) (*FetchMessageResponse, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(FetchMessageResponse)
@@ -355,6 +368,8 @@ type SeaweedMessagingServer interface {
 	// The lead broker asks a follower broker to follow itself
 	PublishFollowMe(grpc.BidiStreamingServer[PublishFollowMeRequest, PublishFollowMeResponse]) error
 	SubscribeFollowMe(grpc.ClientStreamingServer[SubscribeFollowMeRequest, SubscribeFollowMeResponse]) error
+	// A broker of a partition's pair reports that the pair broke; the balancer assigns a new pair
+	EndPartitionGeneration(context.Context, *EndPartitionGenerationRequest) (*EndPartitionGenerationResponse, error)
 	// Stateless fetch API (Kafka-style) - request/response pattern
 	// This is the recommended API for Kafka gateway and other stateless clients
 	// No streaming, no session state - each request is completely independent
@@ -427,6 +442,9 @@ func (UnimplementedSeaweedMessagingServer) PublishFollowMe(grpc.BidiStreamingSer
 func (UnimplementedSeaweedMessagingServer) SubscribeFollowMe(grpc.ClientStreamingServer[SubscribeFollowMeRequest, SubscribeFollowMeResponse]) error {
 	return status.Errorf(codes.Unimplemented, "method SubscribeFollowMe not implemented")
 }
+func (UnimplementedSeaweedMessagingServer) EndPartitionGeneration(context.Context, *EndPartitionGenerationRequest) (*EndPartitionGenerationResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method EndPartitionGeneration not implemented")
+}
 func (UnimplementedSeaweedMessagingServer) FetchMessage(context.Context, *FetchMessageRequest) (*FetchMessageResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method FetchMessage not implemented")
 }
@@ -447,7 +465,7 @@ type UnsafeSeaweedMessagingServer interface {
 }
 
 func RegisterSeaweedMessagingServer(s grpc.ServiceRegistrar, srv SeaweedMessagingServer) {
-	// If the following call pancis, it indicates UnimplementedSeaweedMessagingServer was
+	// If the following call panics, it indicates UnimplementedSeaweedMessagingServer was
 	// embedded by pointer and is nil.  This will cause panics if an
 	// unimplemented method is ever invoked, so we test this at initialization
 	// time to prevent it from happening at runtime later due to I/O.
@@ -715,6 +733,24 @@ func _SeaweedMessaging_SubscribeFollowMe_Handler(srv interface{}, stream grpc.Se
 // This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
 type SeaweedMessaging_SubscribeFollowMeServer = grpc.ClientStreamingServer[SubscribeFollowMeRequest, SubscribeFollowMeResponse]
 
+func _SeaweedMessaging_EndPartitionGeneration_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(EndPartitionGenerationRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(SeaweedMessagingServer).EndPartitionGeneration(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: SeaweedMessaging_EndPartitionGeneration_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(SeaweedMessagingServer).EndPartitionGeneration(ctx, req.(*EndPartitionGenerationRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 func _SeaweedMessaging_FetchMessage_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
 	in := new(FetchMessageRequest)
 	if err := dec(in); err != nil {
@@ -816,6 +852,10 @@ var SeaweedMessaging_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "CloseSubscribers",
 			Handler:    _SeaweedMessaging_CloseSubscribers_Handler,
+		},
+		{
+			MethodName: "EndPartitionGeneration",
+			Handler:    _SeaweedMessaging_EndPartitionGeneration_Handler,
 		},
 		{
 			MethodName: "FetchMessage",

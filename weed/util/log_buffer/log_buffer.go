@@ -50,6 +50,8 @@ var (
 	ErrBufferCorrupted = fmt.Errorf("log buffer is corrupted")
 	// ErrBufferStopped indicates that shutdown has closed write admission.
 	ErrBufferStopped = fmt.Errorf("log buffer is stopping")
+	// ErrOffsetOutOfRange is a read below the earliest offset still stored.
+	ErrOffsetOutOfRange = fmt.Errorf("offset out of range")
 )
 
 type dataToFlush struct {
@@ -173,6 +175,7 @@ type LogBuffer struct {
 	curWindowMaxOriginalTsNs int64 // max pre-bump ts in the open window, under the write lock
 	offset                   int64
 	bufferStartOffset        int64
+	logStartOffset           int64 // earliest offset still stored, raised as old files are purged
 	minOffset                int64
 	maxOffset                int64
 	flushInterval            time.Duration
@@ -753,11 +756,19 @@ func (logBuffer *LogBuffer) beginWrite() bool {
 	return true
 }
 
-// ShutdownLogBuffer flushes the buffer and stops the log buffer
+// ShutdownLogBuffer stops writes before returning and queues every accepted
+// window for flushing in the background, so a caller holding a lock a flush
+// callback needs cannot deadlock on a full queue. WaitForShutdown waits for
+// the flushes to land.
 func (logBuffer *LogBuffer) ShutdownLogBuffer() {
-	isAlreadyStopped := logBuffer.isStopping.Swap(true)
-	if isAlreadyStopped {
-		return
+	if logBuffer.stopWrites() {
+		go logBuffer.queueFinalFlush()
+	}
+}
+
+func (logBuffer *LogBuffer) stopWrites() bool {
+	if logBuffer.isStopping.Swap(true) {
+		return false
 	}
 	// Wake any subscribers blocked in awaitNotificationOrTimeout so they can
 	// notice IsStopping() and exit promptly, even on an idle buffer where no
@@ -766,6 +777,10 @@ func (logBuffer *LogBuffer) ShutdownLogBuffer() {
 	// Wake oversized writers waiting for room; they will observe shutdown
 	// before appending. Already admitted writes must finish their handoff.
 	logBuffer.flushBudget.close()
+	return true
+}
+
+func (logBuffer *LogBuffer) queueFinalFlush() {
 	logBuffer.writeMu.Lock()
 	defer logBuffer.writeMu.Unlock()
 	logBuffer.Lock()
@@ -780,7 +795,7 @@ func (logBuffer *LogBuffer) ShutdownLogBuffer() {
 }
 
 // WaitForShutdown waits for pending flushes and background loops to finish.
-// Call ShutdownLogBuffer first, after stopping producers.
+// Call ShutdownLogBuffer first.
 func (logBuffer *LogBuffer) WaitForShutdown() {
 	logBuffer.loopsDone.Wait()
 }
@@ -791,6 +806,11 @@ func (logBuffer *LogBuffer) WaitForShutdown() {
 // reader is told the bytes were flushed when they were not.
 func (logBuffer *LogBuffer) NoteFlushDropped(n int) {
 	logBuffer.flushDroppedBytes.Add(int64(n))
+}
+
+// GetLastFlushedOffset returns the highest offset a landed flush stored, or -1.
+func (logBuffer *LogBuffer) GetLastFlushedOffset() int64 {
+	return logBuffer.lastFlushedOffset.Load()
 }
 
 // IsAllFlushed returns true if all data in the buffer has been flushed, after calling ShutdownLogBuffer().

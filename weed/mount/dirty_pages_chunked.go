@@ -102,7 +102,7 @@ func (pages *ChunkedDirtyPages) setLastError(err error) {
 	}
 }
 
-func (pages *ChunkedDirtyPages) ReadDirtyDataAt(data []byte, startOffset int64, tsNs int64) (maxStop int64) {
+func (pages *ChunkedDirtyPages) ReadDirtyDataAt(data []byte, startOffset int64, tsNs int64) (maxStop int64, err error) {
 	if !pages.hasWrites {
 		return
 	}

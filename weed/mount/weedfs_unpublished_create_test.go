@@ -52,8 +52,8 @@ func requireWritesKept(t *testing.T, fh *FileHandle, pages *PageWriter, data []b
 		t.Fatal("the handle's unflushed writes were discarded")
 	}
 	buf := make([]byte, len(data))
-	if maxStop := fh.dirtyPages.ReadDirtyDataAt(buf, 0, time.Now().UnixNano()); maxStop != int64(len(data)) || !bytes.Equal(buf, data) {
-		t.Fatalf("dirty data = %q (maxStop %d), want %q", buf, maxStop, data)
+	if maxStop, err := fh.dirtyPages.ReadDirtyDataAt(buf, 0, time.Now().UnixNano()); err != nil || maxStop != int64(len(data)) || !bytes.Equal(buf, data) {
+		t.Fatalf("dirty data = %q (maxStop %d, err %v), want %q", buf, maxStop, err, data)
 	}
 	if fh.baseEntry.Load() != nil {
 		t.Fatal("the handle took the peer's entry as its base")

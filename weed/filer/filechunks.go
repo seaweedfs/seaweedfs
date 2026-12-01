@@ -141,7 +141,18 @@ func FindGarbageChunks(visibles *IntervalList[*VisibleInterval], start int64, st
 	return
 }
 
+// MinusChunks returns the chunks as reads that bs does not: data chunks and
+// manifests, with manifests on both sides resolved to what they hold.
+//
+// A manifest both lists hold is the same needle on both sides, so all it holds
+// is held by both and none of it can be in the result. Such manifests are left
+// out of both lists and read only if something else as holds might be held by
+// bs through one of them. An update that keeps a file's manifests, such as an
+// attribute change or an append to a file whose older chunks are folded, then
+// reads none of them, where it used to read each one twice.
 func MinusChunks(ctx context.Context, lookupFileIdFn wdclient.LookupFileIdFunctionType, as, bs []*filer_pb.FileChunk, invalidator CacheInvalidator) (delta []*filer_pb.FileChunk, err error) {
+
+	as, bs, shared := splitSharedManifests(as, bs)
 
 	aData, aMeta, aErr := ResolveChunkManifest(ctx, lookupFileIdFn, as, 0, math.MaxInt64, invalidator, false)
 	if aErr != nil {
@@ -152,9 +163,64 @@ func MinusChunks(ctx context.Context, lookupFileIdFn wdclient.LookupFileIdFuncti
 		return nil, bErr
 	}
 
-	delta = append(delta, DoMinusChunks(aData, bData)...)
-	delta = append(delta, DoMinusChunks(aMeta, bMeta)...)
+	dataDelta := DoMinusChunks(aData, bData)
+	metaDelta := DoMinusChunks(aMeta, bMeta)
+	if len(shared) > 0 && (len(dataDelta) > 0 || len(metaDelta) > 0) {
+		// bs may still hold some of these through a manifest both sides keep
+		sData, sMeta, sErr := ResolveChunkManifest(ctx, lookupFileIdFn, shared, 0, math.MaxInt64, invalidator, false)
+		if sErr != nil {
+			return nil, sErr
+		}
+		dataDelta = DoMinusChunks(dataDelta, sData)
+		metaDelta = DoMinusChunks(metaDelta, sMeta)
+	}
+
+	delta = append(delta, dataDelta...)
+	delta = append(delta, metaDelta...)
 	return
+}
+
+// splitSharedManifests takes the manifests that both as and bs resolve out of
+// both lists and returns them apart, as bs lists them.
+func splitSharedManifests(as, bs []*filer_pb.FileChunk) (aRest, bRest, shared []*filer_pb.FileChunk) {
+	// what ResolveChunkManifest over a whole file visits: a chunk with an
+	// empty span is skipped, along with all it holds
+	resolved := func(chunk *filer_pb.FileChunk) bool {
+		return chunk.IsChunkManifest && max(chunk.Offset, 0) < min(chunk.Offset+int64(chunk.Size), math.MaxInt64)
+	}
+	inA := make(map[string]bool)
+	for _, chunk := range as {
+		if resolved(chunk) {
+			inA[ChunkIdentity(chunk.GetFileIdString())] = true
+		}
+	}
+	both := make(map[string]bool)
+	for _, chunk := range bs {
+		if resolved(chunk) {
+			if id := ChunkIdentity(chunk.GetFileIdString()); inA[id] {
+				both[id] = true
+			}
+		}
+	}
+	if len(both) == 0 {
+		return as, bs, nil
+	}
+	// a skipped listing of a shared manifest adds nothing on either side
+	keep := func(chunks []*filer_pb.FileChunk, collect bool) (rest []*filer_pb.FileChunk) {
+		for _, chunk := range chunks {
+			if chunk.IsChunkManifest && both[ChunkIdentity(chunk.GetFileIdString())] {
+				if collect && resolved(chunk) {
+					shared = append(shared, chunk)
+				}
+				continue
+			}
+			rest = append(rest, chunk)
+		}
+		return rest
+	}
+	aRest = keep(as, false)
+	bRest = keep(bs, true)
+	return aRest, bRest, shared
 }
 
 func DoMinusChunks(as, bs []*filer_pb.FileChunk) (delta []*filer_pb.FileChunk) {

@@ -135,6 +135,68 @@ func TestMetaLogInflightStampMonotonic(t *testing.T) {
 	inflight.done(ts2)
 }
 
+// A fence sits in the stamp sequence even after a wall-clock step backwards,
+// and does not hold back claims since no event adopts it.
+func TestMetaLogInflightFenceOrdersWithStamps(t *testing.T) {
+	var inflight metaLogInflight
+	ts1 := inflight.stamp()
+	inflight.Lock()
+	inflight.lastStampNs = ts1 + int64(time.Hour)
+	inflight.Unlock()
+	fence := inflight.fence()
+	if fence <= ts1+int64(time.Hour) {
+		t.Fatalf("fence %d not above stamp history %d", fence, ts1+int64(time.Hour))
+	}
+	ts2 := inflight.stamp()
+	if ts2 <= fence {
+		t.Fatalf("stamp %d not above the earlier fence %d", ts2, fence)
+	}
+	if inflight.inFlight(fence) {
+		t.Fatalf("fence %d registered as in flight", fence)
+	}
+	inflight.done(ts1)
+	inflight.done(ts2)
+	if got := inflight.minTsNs(); got != 0 {
+		t.Fatalf("registry not drained: floor=%d", got)
+	}
+}
+
+// Events appended out of stamp order are renumbered by the buffer past the
+// last stamp; a fence drawn afterwards must still sit above every delivered
+// position, also with the wall clock behind the log.
+func TestLogFenceAboveRenumberedPositions(t *testing.T) {
+	f, _ := newTestFilerWithStubStore(t)
+	f.LocalDeliveredThroughTsNs(time.Now().Add(time.Hour).UnixNano())
+
+	var entries []*Entry
+	var lastStamp int64
+	for _, name := range []string{"a", "b", "c"} {
+		entry := &Entry{FullPath: util.FullPath("/dir/" + name), Attr: Attr{Mode: 0o644}}
+		lastStamp = f.StampEntryCommitTsNs(entry)
+		entries = append(entries, entry)
+	}
+	var maxPosition int64
+	for i := len(entries) - 1; i >= 0; i-- {
+		ctx, sink := WithMetadataEventSink(context.Background())
+		f.NotifyUpdateEvent(ctx, nil, entries[i], false, false, nil)
+		if sink.Last() == nil {
+			t.Fatalf("no event for %s", entries[i].FullPath)
+		}
+		maxPosition = max(maxPosition, sink.Last().TsNs)
+	}
+	if maxPosition <= lastStamp {
+		t.Fatalf("appends were not renumbered: max position %d, last stamp %d", maxPosition, lastStamp)
+	}
+	if fence := f.LogFenceTsNs(); fence <= maxPosition {
+		t.Fatalf("fence %d not above delivered position %d", fence, maxPosition)
+	}
+	entry := &Entry{FullPath: "/dir/d", Attr: Attr{Mode: 0o644}}
+	if next := f.StampEntryCommitTsNs(entry); next <= maxPosition {
+		t.Fatalf("next stamp %d not above delivered position %d", next, maxPosition)
+	}
+	f.ReleaseEntryCommitTsNs(entry.CommitTsNs)
+}
+
 // TestSuppressedCreateReleasesParentDirectoryStamps pins the stamps of the
 // parent directories a rename creates or promotes on the way to its target:
 // the rename's covering event names the moved entry only, so a parent stamp

@@ -2,6 +2,7 @@ package credential
 
 import (
 	"context"
+	"slices"
 	"testing"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/iam_pb"
@@ -90,18 +91,11 @@ func TestCredentialManagerCreation(t *testing.T) {
 }
 
 func TestCredentialInterface(t *testing.T) {
-	// Skip if no stores are registered
-	if len(Stores) == 0 {
-		t.Skip("No credential stores registered - for full testing see test/ package")
+	if !slices.Contains(GetAvailableStores(), StoreTypeMemory) {
+		t.Skip("memory store not registered - for full testing see test/ package")
 	}
 
-	// Test the interface with the first available store
-	availableStores := GetAvailableStores()
-	if len(availableStores) == 0 {
-		t.Skip("No stores available for testing")
-	}
-
-	testCredentialInterfaceWithStore(t, availableStores[0])
+	testCredentialInterfaceWithStore(t, StoreTypeMemory)
 }
 
 func testCredentialInterfaceWithStore(t *testing.T, storeName CredentialStoreTypeName) {
@@ -173,18 +167,11 @@ func testCredentialInterfaceWithStore(t *testing.T, storeName CredentialStoreTyp
 }
 
 func TestCredentialManagerIntegration(t *testing.T) {
-	// Skip if no stores are registered
-	if len(Stores) == 0 {
-		t.Skip("No credential stores registered - for full testing see test/ package")
+	if !slices.Contains(GetAvailableStores(), StoreTypeMemory) {
+		t.Skip("memory store not registered - for full testing see test/ package")
 	}
 
-	// Test with the first available store
-	availableStores := GetAvailableStores()
-	if len(availableStores) == 0 {
-		t.Skip("No stores available for testing")
-	}
-
-	storeName := availableStores[0]
+	storeName := StoreTypeMemory
 	config := util.GetViper()
 	cm, err := NewCredentialManager(storeName, config, "test.")
 	if err != nil {

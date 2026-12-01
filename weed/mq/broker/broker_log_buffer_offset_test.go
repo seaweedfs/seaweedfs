@@ -2,6 +2,7 @@ package broker
 
 import (
 	"encoding/binary"
+	"errors"
 	"testing"
 	"time"
 
@@ -10,7 +11,69 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/mq_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/schema_pb"
+	"github.com/seaweedfs/seaweedfs/weed/util/log_buffer"
 )
+
+// A loaded partition starts its log at the earliest offset still stored, so a
+// read below it is out of range rather than answered from a later file.
+func TestLoadedPartitionStartsAtTheEarliestStoredOffset(t *testing.T) {
+	f, b := newFencingFiler(t)
+	b.localTopicManager = topic.NewLocalTopicManager()
+	start := time.Date(2026, 11, 30, 10, 0, 0, 0, time.UTC)
+	f.putLogFile(start, 100, 199, start)
+	f.putLogFile(start.Add(time.Minute), 200, 299, start.Add(time.Minute))
+
+	lp, err := b.newLeaderPartition(fenceTestTopic, fenceTestPartition, &mq_pb.BrokerPartitionAssignment{Partition: fenceTestPartition.ToPbPartition(), Epoch: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lp.LogBuffer.ShutdownLogBuffer()
+	b.localTopicManager.AddLocalPartition(fenceTestTopic, lp)
+
+	info, err := b.GetPartitionOffsetInfoInternal(fenceTestTopic, fenceTestPartition)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.EarliestOffset != 100 || info.HighWaterMark != 300 || info.RecordCount != 200 {
+		t.Fatalf("info = %+v, want earliest 100, hwm 300, count 200", info)
+	}
+	if _, _, _, _, err := lp.LogBuffer.ReadMessagesAtOffset(50, 10, 1<<20); !errors.Is(err, log_buffer.ErrOffsetOutOfRange) {
+		t.Fatalf("read below the earliest stored offset: %v", err)
+	}
+}
+
+// A leader whose clock is behind the stored messages stamps new ones after them, so
+// a timestamp resume from the last stored message still reads what it publishes.
+func TestLoadedPartitionStampsAfterTheNewestStoredMessage(t *testing.T) {
+	f, b := newFencingFiler(t)
+	stored := time.Now().Add(time.Hour)
+	name := f.putLogFile(stored.Truncate(time.Second), 0, 9, stored)
+	entry := f.entry(topic.PartitionDir(fenceTestTopic, fenceTestPartition) + "/" + name)
+	f.mu.Lock()
+	entry.Extended[mq.ExtendedAttrTimestampMin] = binary.BigEndian.AppendUint64(nil, uint64(stored.Truncate(time.Second).UnixNano()))
+	entry.Extended[mq.ExtendedAttrTimestampMax] = binary.BigEndian.AppendUint64(nil, uint64(stored.UnixNano()))
+	f.mu.Unlock()
+
+	lp, err := b.newLeaderPartition(fenceTestTopic, fenceTestPartition, &mq_pb.BrokerPartitionAssignment{Partition: fenceTestPartition.ToPbPartition(), Epoch: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lp.Shutdown()
+	if _, err := lp.PublishWithOffset(&mq_pb.DataMessage{Key: []byte("k"), Value: []byte("new"), TsNs: time.Now().UnixNano()}); err != nil {
+		t.Fatal(err)
+	}
+
+	var got []string
+	if _, _, err := lp.LogBuffer.LoopProcessLogData("test", log_buffer.NewMessagePosition(stored.UnixNano(), -2), 0, func() bool { return false }, func(logEntry *filer_pb.LogEntry) (bool, error) {
+		got = append(got, string(logEntry.Data))
+		return true, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0] != "new" {
+		t.Errorf("resumed after the stored messages, read %q, want the new message", got)
+	}
+}
 
 // A loaded partition's buffer assigns offsets, so it is the high water mark.
 func TestPartitionOffsetInfoFromLoadedBuffer(t *testing.T) {

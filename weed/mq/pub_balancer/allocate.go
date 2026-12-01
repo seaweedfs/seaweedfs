@@ -1,7 +1,9 @@
 package pub_balancer
 
 import (
+	"cmp"
 	"math/rand/v2"
+	"slices"
 	"time"
 
 	cmap "github.com/orcaman/concurrent-map/v2"
@@ -102,9 +104,10 @@ func pickBrokersExcluded(brokers []string, count int, excludedLeadBroker string,
 	return pickedBrokers
 }
 
-// EnsureAssignmentsToActiveBrokers moves leaders and followers off inactive brokers. A leader
-// moves only when a live replacement exists, and a follower is never its own leader.
-// Every leader change, including the first, bumps the assignment's epoch.
+// EnsureAssignmentsToActiveBrokers moves leaders and followers off inactive brokers and
+// gives a leader-only partition a follower once another broker is live. A leader moves
+// only when a live replacement exists, and a follower is never its own leader. Every
+// change of the pair, including the first, bumps the assignment's epoch.
 func EnsureAssignmentsToActiveBrokers(activeBrokers cmap.ConcurrentMap[string, *BrokerStats], followerCount int, assignments []*mq_pb.BrokerPartitionAssignment) (hasChanges bool) {
 	glog.V(4).Infof("EnsureAssignmentsToActiveBrokers: activeBrokers: %v, followerCount: %d, assignments: %v", activeBrokers.Count(), followerCount, assignments)
 
@@ -137,8 +140,8 @@ func EnsureAssignmentsToActiveBrokers(activeBrokers cmap.ConcurrentMap[string, *
 			}
 		}
 		if leader != assignment.LeaderBroker || follower != assignment.FollowerBroker {
-			// The epoch fences the old leader's flushes, so it moves only with the leader.
-			if leader != "" && (assignment.LeaderBroker == "" || !pb.ServerAddress(leader).Equals(pb.ServerAddress(assignment.LeaderBroker))) {
+			// a leader replicates only to the follower it took the fence with, so a new pair is a new generation
+			if leader != "" && (!sameBroker(leader, assignment.LeaderBroker) || !sameBroker(follower, assignment.FollowerBroker)) {
 				assignment.Epoch++
 			}
 			assignment.LeaderBroker, assignment.FollowerBroker = leader, follower
@@ -148,4 +151,34 @@ func EnsureAssignmentsToActiveBrokers(activeBrokers cmap.ConcurrentMap[string, *
 
 	glog.V(4).Infof("EnsureAssignmentsToActiveBrokers: activeBrokers: %v, followerCount: %d, assignments: %v hasChanges: %v", activeBrokers.Count(), followerCount, assignments, hasChanges)
 	return
+}
+
+func sameBroker(a, b string) bool {
+	return a == b || (a != "" && b != "" && pb.ServerAddress(a).Equals(pb.ServerAddress(b)))
+}
+
+// ReassignPartition gives a partition whose pair broke a new pair and the next epoch,
+// preferring brokers outside the old pair, which may hold the broken half.
+func ReassignPartition(activeBrokers cmap.ConcurrentMap[string, *BrokerStats], assignment *mq_pb.BrokerPartitionAssignment) {
+	candidates := make([]string, 0, activeBrokers.Count())
+	for brokerStatsItem := range activeBrokers.IterBuffered() {
+		candidates = append(candidates, brokerStatsItem.Key)
+	}
+	pick := func(excluded ...string) string {
+		var pool []string
+		for _, c := range candidates {
+			if !slices.ContainsFunc(excluded, func(e string) bool { return e != "" && pb.ServerAddress(c).Equals(pb.ServerAddress(e)) }) {
+				pool = append(pool, c)
+			}
+		}
+		if picked := pickBrokersExcluded(pool, 1, "", ""); len(picked) > 0 {
+			return picked[0]
+		}
+		return ""
+	}
+	oldLeader, oldFollower := assignment.LeaderBroker, assignment.FollowerBroker
+	leader := cmp.Or(pick(oldLeader, oldFollower), pick(oldLeader), pick(), oldLeader)
+	follower := cmp.Or(pick(leader, oldLeader, oldFollower), pick(leader, oldLeader), pick(leader))
+	assignment.LeaderBroker, assignment.FollowerBroker = leader, follower
+	assignment.Epoch++
 }

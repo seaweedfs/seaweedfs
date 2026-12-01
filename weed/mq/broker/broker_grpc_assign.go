@@ -2,11 +2,11 @@ package broker
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
-	"github.com/seaweedfs/seaweedfs/weed/mq/pub_balancer"
 	"github.com/seaweedfs/seaweedfs/weed/mq/topic"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/mq_pb"
@@ -46,8 +46,10 @@ func (b *MessageQueueBroker) AssignTopicPartitions(c context.Context, request *m
 				b.accessLock.Unlock()
 				return nil, status.Errorf(codes.Unavailable, "broker %s is stopping", b.option.BrokerAddress())
 			}
-			if localPartition == nil {
-				localPartition, genErr := b.newLeaderPartition(t, partition, assignment.Epoch)
+			// a follower learns of its partition from the leader's follow stream
+			isLeader := assignment.LeaderBroker == "" || pb.ServerAddress(assignment.LeaderBroker).Equals(b.option.BrokerAddress())
+			if isLeader && localPartition == nil {
+				localPartition, genErr := b.newLeaderPartition(t, partition, assignment)
 				if genErr != nil {
 					b.accessLock.Unlock()
 					return nil, status.Errorf(codes.Unavailable, "%v", genErr)
@@ -57,24 +59,11 @@ func (b *MessageQueueBroker) AssignTopicPartitions(c context.Context, request *m
 					b.accessLock.Unlock()
 					return nil, status.Errorf(codes.Unavailable, "broker %s is stopping", b.option.BrokerAddress())
 				}
+				go b.watchReplica(t, partition, localPartition, assignment.Epoch)
+				go b.purgeLoadedPartition(t, localPartition)
 			}
 		}
 		b.accessLock.Unlock()
-	}
-
-	// if is leader, notify the followers to drain existing topic partition subscriptions
-	if request.IsLeader {
-		for _, brokerPartition := range request.BrokerPartitionAssignments {
-			if follower := brokerPartition.FollowerBroker; follower != "" {
-				err := pb.WithBrokerGrpcClient(false, follower, b.grpcDialOption, func(client mq_pb.SeaweedMessagingClient) error {
-					_, err := client.AssignTopicPartitions(context.Background(), request)
-					return err
-				})
-				if err != nil {
-					return ret, err
-				}
-			}
-		}
 	}
 
 	return ret, nil
@@ -85,21 +74,18 @@ func (b *MessageQueueBroker) AssignTopicPartitions(c context.Context, request *m
 func (b *MessageQueueBroker) assignTopicPartitionsToBrokers(ctx context.Context, t *schema_pb.Topic, assignments []*mq_pb.BrokerPartitionAssignment, isAdd bool) error {
 	// notify the brokers to create the topic partitions in parallel
 	var wg sync.WaitGroup
+	var errsLock sync.Mutex
+	var errs []error
 	for _, bpa := range assignments {
 		wg.Add(1)
 		go func(bpa *mq_pb.BrokerPartitionAssignment) {
 			defer wg.Done()
 			if doCreateErr := b.withBrokerClient(false, pb.ServerAddress(bpa.LeaderBroker), func(client mq_pb.SeaweedMessagingClient) error {
 				_, doCreateErr := client.AssignTopicPartitions(ctx, &mq_pb.AssignTopicPartitionsRequest{
-					Topic: t,
-					BrokerPartitionAssignments: []*mq_pb.BrokerPartitionAssignment{
-						{
-							Partition: bpa.Partition,
-							Epoch:     bpa.Epoch,
-						},
-					},
-					IsLeader:   true,
-					IsDraining: !isAdd,
+					Topic:                      t,
+					BrokerPartitionAssignments: []*mq_pb.BrokerPartitionAssignment{bpa},
+					IsLeader:                   true,
+					IsDraining:                 !isAdd,
 				})
 				if doCreateErr != nil {
 					if !isAdd {
@@ -108,21 +94,20 @@ func (b *MessageQueueBroker) assignTopicPartitionsToBrokers(ctx context.Context,
 						return fmt.Errorf("create topic %s %v on %s: %v", t, bpa.LeaderBroker, bpa.Partition, doCreateErr)
 					}
 				}
-				brokerStats, found := b.PubBalancer.Brokers.Get(bpa.LeaderBroker)
-				if !found {
-					brokerStats = pub_balancer.NewBrokerStats()
-					if !b.PubBalancer.Brokers.SetIfAbsent(bpa.LeaderBroker, brokerStats) {
-						brokerStats, _ = b.PubBalancer.Brokers.Get(bpa.LeaderBroker)
-					}
+				// only a broker's own connection registers it, so one not connected is not made to look live
+				if brokerStats, found := b.PubBalancer.Brokers.Get(bpa.LeaderBroker); found {
+					brokerStats.RegisterAssignment(t, bpa.Partition, isAdd)
 				}
-				brokerStats.RegisterAssignment(t, bpa.Partition, isAdd)
 				return nil
 			}); doCreateErr != nil {
 				glog.Errorf("create topic %s partition %+v on %s: %v", t, bpa.Partition, bpa.LeaderBroker, doCreateErr)
+				errsLock.Lock()
+				errs = append(errs, doCreateErr)
+				errsLock.Unlock()
 			}
 		}(bpa)
 	}
 	wg.Wait()
 
-	return nil
+	return errors.Join(errs...)
 }

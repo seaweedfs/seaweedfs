@@ -472,6 +472,7 @@ func retriedStreamFetchChunkData(ctx context.Context, writer io.Writer, urlStrin
 
 		retriedCnt := 0
 		var failed bool
+		var otherErr error
 		for _, urlString := range util_http.ReachableFirst(urlStrings) {
 			// Check for context cancellation before each volume server request
 			select {
@@ -510,6 +511,9 @@ func retriedStreamFetchChunkData(ctx context.Context, writer io.Writer, urlStrin
 				err = writeErr
 				break
 			}
+			if err != nil && !errors.Is(err, util_http.ErrNotFound) {
+				otherErr = err
+			}
 			if !shouldRetry {
 				break
 			}
@@ -520,6 +524,7 @@ func retriedStreamFetchChunkData(ctx context.Context, writer io.Writer, urlStrin
 				break
 			}
 		}
+		err = util_http.NotFoundEverywhere(err, otherErr)
 		if err == nil && failed && refreshUrls != nil {
 			refreshUrls()
 		}

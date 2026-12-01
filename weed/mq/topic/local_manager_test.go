@@ -7,6 +7,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/util/log_buffer"
@@ -269,4 +270,53 @@ func TestRemovingAReplacedPartitionKeepsTheReplacement(t *testing.T) {
 	if manager.RetiringPartition(tp, partition) != nil {
 		t.Error("the replacement is pending retirement")
 	}
+}
+
+func TestRetirePartitionWithFullFlushQueue(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		manager := NewLocalTopicManager()
+		tp := NewTopic("test", "retire")
+		releaseFlush := make(chan struct{})
+		flushed := 0
+		p := NewLocalPartition(Partition{RingSize: 2520, RangeStop: 2520}, 3600,
+			func(_ *log_buffer.LogBuffer, _, _ time.Time, _ []byte, _, _ int64) {
+				<-releaseFlush
+				flushed++
+			}, nil)
+		manager.AddLocalPartition(tp, p)
+
+		// Each record starts a new window. Wait for the producer to block
+		// handing off a window behind the stalled flush.
+		writesDone := make(chan struct{})
+		accepted := 0
+		go func() {
+			defer close(writesDone)
+			for {
+				ts := time.Now().Add(time.Duration(accepted) * 2 * time.Hour)
+				err := p.LogBuffer.AddDataToBuffer(nil, []byte("v"), ts.UnixNano())
+				if errors.Is(err, log_buffer.ErrBufferStopped) {
+					return
+				}
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				accepted++
+			}
+		}()
+		synctest.Wait()
+
+		// A flush callback can need the caller's broker or topic lock, so
+		// removal must return before the callback is allowed to proceed.
+		manager.RemoveLocalPartition(tp, p)
+		if !p.LogBuffer.IsStopping() {
+			t.Error("retired partition still accepts writes")
+		}
+		close(releaseFlush)
+		<-writesDone
+		manager.Shutdown()
+		if flushed == 0 || flushed != accepted {
+			t.Errorf("flushed %d windows after accepting %d", flushed, accepted)
+		}
+	})
 }

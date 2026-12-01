@@ -25,6 +25,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3notification"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables"
 )
 
@@ -63,6 +64,10 @@ type BucketConfig struct {
 	KMSKeyCache                *BucketKMSCache                // Per-bucket KMS key cache for SSE-KMS operations
 	LastModified               time.Time
 	PublicAccessBlock          *PublicAccessBlockConfiguration
+	// NotificationXML is the stored notification configuration as served by
+	// GetBucketNotificationConfiguration; Notification is its parsed form.
+	NotificationXML []byte
+	Notification    *s3notification.Configuration
 }
 
 // BucketKMSCache represents per-bucket KMS key caching for SSE-KMS operations
@@ -457,6 +462,15 @@ func (s3a *S3ApiServer) newBucketConfigFromEntry(bucket string, entry *filer_pb.
 			config.LifecycleTransitionMinSize = string(entry.Extended[bucketLifecycleTransitionMinimumObjectSizeKey])
 		}
 
+		if notificationXML := entry.Extended[s3_constants.ExtNotificationConfigurationKey]; len(notificationXML) > 0 {
+			config.NotificationXML = notificationXML
+			if parsed, err := s3notification.ParseConfiguration(notificationXML); err == nil {
+				config.Notification = parsed
+			} else {
+				glog.V(1).Infof("newBucketConfigFromEntry: bucket %s notification xml parse: %v", bucket, err)
+			}
+		}
+
 		// The lifecycle TTL fast path is opt-in per bucket: a volume TTL
 		// stamped at write time can't honor a later policy change (rule
 		// removed or lengthened) the way worker-driven expiration does,
@@ -599,6 +613,7 @@ func applyBucketConfigToExtended(config *BucketConfig, ext map[string][]byte) er
 	setOrDelete(s3_constants.ExtAmzAclKey, config.ACL)
 	setOrDelete(s3_constants.ExtAmzOwnerKey, []byte(config.Owner))
 	setOrDelete(bucketLifecycleConfigurationXMLKey, config.LifecycleXML)
+	setOrDelete(s3_constants.ExtNotificationConfigurationKey, config.NotificationXML)
 	if len(config.LifecycleXML) > 0 && config.LifecycleTransitionMinSize != "" {
 		ext[bucketLifecycleTransitionMinimumObjectSizeKey] = []byte(config.LifecycleTransitionMinSize)
 	} else {

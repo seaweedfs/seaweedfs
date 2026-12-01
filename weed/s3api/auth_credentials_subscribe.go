@@ -39,6 +39,7 @@ func (s3a *S3ApiServer) subscribeMetaEvents(clientName string, lastTsNs int64, p
 		_ = s3a.onOIDCProviderChange(dir, message.OldEntry, message.NewEntry)
 		s3a.onRoleChange(dir)
 		_ = s3a.onCircuitBreakerConfigChange(dir, message.OldEntry, message.NewEntry)
+		s3a.onNotificationTargetsChange(dir, message.OldEntry, message.NewEntry)
 
 		// For moves across directories, replay a delete event for the source directory
 		if message.NewParentPath != "" && resp.Directory != message.NewParentPath {
@@ -47,6 +48,7 @@ func (s3a *S3ApiServer) subscribeMetaEvents(clientName string, lastTsNs int64, p
 			_ = s3a.onOIDCProviderChange(resp.Directory, message.OldEntry, nil)
 			s3a.onRoleChange(resp.Directory)
 			_ = s3a.onCircuitBreakerConfigChange(resp.Directory, message.OldEntry, nil)
+			s3a.onNotificationTargetsChange(resp.Directory, message.OldEntry, nil)
 		}
 
 		// For same-directory renames, replay a delete event for the old name
@@ -56,6 +58,7 @@ func (s3a *S3ApiServer) subscribeMetaEvents(clientName string, lastTsNs int64, p
 			message.OldEntry.Name != message.NewEntry.Name {
 			_ = s3a.onBucketMetadataChange(dir, message.OldEntry, nil)
 			_ = s3a.onCircuitBreakerConfigChange(dir, message.OldEntry, nil)
+			s3a.onNotificationTargetsChange(dir, message.OldEntry, nil)
 		}
 
 		return nil

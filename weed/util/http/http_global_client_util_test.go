@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -660,6 +661,74 @@ func TestReadErrorsDoNotWaitForAStalledBody(t *testing.T) {
 					t.Errorf("ReadUrlAsReaderCloser: got %v, want %q", err, want)
 				}
 			})
+		})
+	}
+}
+
+// TestGetAuthenticatedNotFound: the encrypted chunk read reports a volume
+// server's 404 as ErrNotFound, as the unencrypted reads do, with the same text.
+func TestGetAuthenticatedNotFound(t *testing.T) {
+	InitGlobalHttpClient()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/gone" {
+			http.Error(w, "not found", http.StatusNotFound)
+			return
+		}
+		http.Error(w, "boom", http.StatusInternalServerError)
+	}))
+	defer server.Close()
+
+	_, retryable, err := GetAuthenticated(context.Background(), server.URL+"/gone", "")
+	if !errors.Is(err, ErrNotFound) {
+		t.Fatalf("404: err = %v, want ErrNotFound", err)
+	}
+	if want := server.URL + "/gone: 404 Not Found: not found"; err.Error() != want {
+		t.Errorf("404: err = %q, want %q", err.Error(), want)
+	}
+	if retryable {
+		t.Errorf("404: retryable, want unchanged (false)")
+	}
+	if _, err := readEncryptedUrl(context.Background(), server.URL+"/gone", "", make([]byte, 32), false, true, 0, 0, func([]byte) {}, nil); !errors.Is(err, ErrNotFound) {
+		t.Errorf("readEncryptedUrl 404: err = %v, want ErrNotFound", err)
+	}
+	if _, _, err := GetAuthenticated(context.Background(), server.URL+"/x", ""); err == nil || errors.Is(err, ErrNotFound) {
+		t.Errorf("500: err = %v, want an error that is not ErrNotFound", err)
+	}
+}
+
+// TestRetriedFetchChunkDataNotFoundEverywhere: a chunk reads as ErrNotFound
+// only when every location answered 404; a 404 from one replica while another
+// answers 5xx is not "gone".
+func TestRetriedFetchChunkDataNotFoundEverywhere(t *testing.T) {
+	InitGlobalHttpClient()
+	prev := util.RetryWaitTime
+	util.RetryWaitTime = 1100 * time.Millisecond // one pass over the locations
+	t.Cleanup(func() { util.RetryWaitTime = prev })
+	notFound := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "not found", http.StatusNotFound)
+	}))
+	defer notFound.Close()
+	broken := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "boom", http.StatusServiceUnavailable)
+	}))
+	defer broken.Close()
+
+	for _, tc := range []struct {
+		name      string
+		cipherKey []byte
+		full      bool
+	}{{"plain direct", nil, true}, {"plain stream", nil, false}, {"encrypted", make([]byte, 32), true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := RetriedFetchChunkData(context.Background(), make([]byte, 4), []string{notFound.URL + "/3,01", notFound.URL + "/3,01"}, tc.cipherKey, false, tc.full, 0, "3,01", nil)
+			if !errors.Is(err, ErrNotFound) {
+				t.Errorf("every location 404: err = %v, want ErrNotFound", err)
+			}
+			for _, order := range [][]string{{notFound.URL, broken.URL}, {broken.URL, notFound.URL}} {
+				_, err = RetriedFetchChunkData(context.Background(), make([]byte, 4), []string{order[0] + "/3,01", order[1] + "/3,01"}, tc.cipherKey, false, tc.full, 0, "3,01", nil)
+				if err == nil || errors.Is(err, ErrNotFound) {
+					t.Errorf("one 404, one 503 (%v): err = %v, want an error that is not ErrNotFound", order, err)
+				}
+			}
 		})
 	}
 }

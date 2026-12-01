@@ -403,6 +403,107 @@ func TestChunkReadAtOversizedCompressedChunkFallsBackToRange(t *testing.T) {
 	}
 }
 
+// A whole chunk larger than the reader cache budget is range-fetched in a
+// sequential read too, as the budget can't hold it whole.
+func TestChunkReadAtOversizedFullChunkFallsBackToRange(t *testing.T) {
+	const chunkSize = 1 << 20
+	const sliceSize = 16 << 10
+
+	budget := NewReaderCacheBudget(64 << 10)
+	rc := NewReaderCache(64, (*chunk_cache.TieredChunkCache)(nil), func(context.Context, string) ([]string, error) {
+		return []string{"unused"}, nil
+	}, nil, budget)
+	defer rc.destroy()
+	fetches := fetchRecorder(rc)
+
+	views := NewIntervalList[*ChunkView]()
+	views.AppendInterval(&Interval[*ChunkView]{
+		StartOffset: 0,
+		StopOffset:  chunkSize,
+		Value:       &ChunkView{FileId: "chunk0", ViewSize: chunkSize, ChunkSize: chunkSize},
+	})
+
+	reader := NewChunkReaderAtFromClient(context.Background(), rc, views, chunkSize, 0)
+	defer reader.ReleaseStream()
+	if n, err := reader.ReadAt(make([]byte, sliceSize), 0); err != nil || n != sliceSize {
+		t.Fatalf("read: n=%d err=%v", n, err)
+	}
+
+	if len(*fetches) != 1 {
+		t.Fatalf("got %d fetches, want 1 range fetch: %+v", len(*fetches), *fetches)
+	}
+	if f := (*fetches)[0]; f.isFullChunk || f.offset != 0 || f.size != sliceSize {
+		t.Fatalf("fetch = %+v, want range fetch offset=0 size=%d", f, sliceSize)
+	}
+}
+
+// A read across chunks bigger than the budget range-fetches each of them, as
+// the parallel path can't download them whole either.
+func TestChunkReadAtOversizedFullChunksAcrossABoundaryFallBackToRange(t *testing.T) {
+	const chunkSize = 1 << 20
+	const sliceSize = 16 << 10
+
+	budget := NewReaderCacheBudget(64 << 10)
+	rc := NewReaderCache(64, (*chunk_cache.TieredChunkCache)(nil), func(context.Context, string) ([]string, error) {
+		return []string{"unused"}, nil
+	}, nil, budget)
+	defer rc.destroy()
+	fetches := fetchRecorder(rc)
+
+	views := NewIntervalList[*ChunkView]()
+	for i := int64(0); i < 2; i++ {
+		views.AppendInterval(&Interval[*ChunkView]{
+			StartOffset: i * chunkSize,
+			StopOffset:  (i + 1) * chunkSize,
+			Value:       &ChunkView{FileId: fmt.Sprintf("chunk%d", i), ViewOffset: i * chunkSize, ViewSize: chunkSize, ChunkSize: chunkSize},
+		})
+	}
+
+	reader := NewChunkReaderAtFromClient(context.Background(), rc, views, 2*chunkSize, 0)
+	defer reader.ReleaseStream()
+	if n, err := reader.ReadAt(make([]byte, sliceSize), chunkSize-sliceSize/2); err != nil || n != sliceSize {
+		t.Fatalf("read: n=%d err=%v", n, err)
+	}
+
+	if len(*fetches) != 2 {
+		t.Fatalf("got %d fetches, want 2 range fetches: %+v", len(*fetches), *fetches)
+	}
+	for _, f := range *fetches {
+		if f.isFullChunk || f.size != sliceSize/2 {
+			t.Fatalf("fetch = %+v, want a range fetch of size %d", f, sliceSize/2)
+		}
+	}
+}
+
+// Prefetch skips a chunk that cannot fit the reader budget: only a range
+// fetch can serve it, so a whole-chunk prefetch would take a download slot
+// the chunks after it could use, and then fail.
+func TestReaderCacheMaybeCacheSkipsOversizedChunk(t *testing.T) {
+	const oversized = 1 << 20
+	const small = 4 << 10
+
+	rc := NewReaderCache(1, (*chunk_cache.TieredChunkCache)(nil), func(context.Context, string) ([]string, error) {
+		return []string{"unused"}, nil
+	}, nil, NewReaderCacheBudget(64<<10))
+	defer rc.destroy()
+	fetchRecorder(rc)
+
+	views := NewIntervalList[*ChunkView]()
+	views.AppendInterval(&Interval[*ChunkView]{StartOffset: 0, StopOffset: oversized,
+		Value: &ChunkView{FileId: "chunk0", ViewSize: oversized, ChunkSize: oversized}})
+	views.AppendInterval(&Interval[*ChunkView]{StartOffset: oversized, StopOffset: oversized + small,
+		Value: &ChunkView{FileId: "chunk1", ViewOffset: oversized, ViewSize: small, ChunkSize: small}})
+
+	rc.MaybeCache(views.Front(), 2)
+
+	rc.Lock()
+	_, prefetched := rc.downloaders["chunk1"]
+	rc.Unlock()
+	if !prefetched {
+		t.Fatal("the chunk after one over the budget was not prefetched")
+	}
+}
+
 // A chunk a stream is positioned in must outlast downloader-limit eviction:
 // otherwise a busy cache drops the buffer mid-stream and forces a refetch.
 func TestChunkReadAtPinnedChunkSurvivesEviction(t *testing.T) {

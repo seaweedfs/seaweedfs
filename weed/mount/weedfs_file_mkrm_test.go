@@ -313,8 +313,8 @@ func TestTruncateEntryClearsDirtyPagesForOpenHandle(t *testing.T) {
 		t.Fatalf("file handle size = %d, want 0", got)
 	}
 	buf := make([]byte, 5)
-	if maxStop := fh.dirtyPages.ReadDirtyDataAt(buf, 0, time.Now().UnixNano()); maxStop != 0 {
-		t.Fatalf("dirty pages maxStop = %d, want 0 after truncate", maxStop)
+	if maxStop, err := fh.dirtyPages.ReadDirtyDataAt(buf, 0, time.Now().UnixNano()); err != nil || maxStop != 0 {
+		t.Fatalf("dirty pages maxStop = %d, err %v, want 0 after truncate", maxStop, err)
 	}
 }
 

@@ -46,12 +46,23 @@ func partitionedEvents(numDirs, filesPerDir int) (partitions [][]*filer_pb.Subsc
 
 // runSingleStream feeds all events through one MetadataProcessor with a per-event
 // stream delivery delay (simulating a single gRPC SubscribeMetadata stream).
-func runSingleStream(events []*filer_pb.SubscribeMetadataResponse, concurrency int, streamDelay, processDelay time.Duration) (processed int64, elapsed time.Duration) {
+// peakInFlight is the most jobs that ran at the same time.
+func runSingleStream(events []*filer_pb.SubscribeMetadataResponse, concurrency int, streamDelay, processDelay time.Duration) (processed int64, elapsed time.Duration, peakInFlight int64) {
 	var wg sync.WaitGroup
+	var inFlight atomic.Int64
+	var peak atomic.Int64
 
 	processFn := func(resp *filer_pb.SubscribeMetadataResponse) error {
 		defer wg.Done()
+		n := inFlight.Add(1)
+		for {
+			p := peak.Load()
+			if n <= p || peak.CompareAndSwap(p, n) {
+				break
+			}
+		}
 		time.Sleep(processDelay)
+		inFlight.Add(-1)
 		atomic.AddInt64(&processed, 1)
 		return nil
 	}
@@ -68,6 +79,7 @@ func runSingleStream(events []*filer_pb.SubscribeMetadataResponse, concurrency i
 	}
 	wg.Wait()
 	elapsed = time.Since(start)
+	peakInFlight = peak.Load()
 	return
 }
 
@@ -126,7 +138,7 @@ func TestStreamDeliveryBottleneck(t *testing.T) {
 
 	partitions, allEvents := partitionedEvents(numDirs, filesPerDir)
 
-	singleCount, singleElapsed := runSingleStream(allEvents, 256, streamDelay, processDelay)
+	singleCount, singleElapsed, _ := runSingleStream(allEvents, 256, streamDelay, processDelay)
 	singleRate := float64(singleCount) / singleElapsed.Seconds()
 	t.Logf("1 stream:    %4d events  %v  %6.0f events/sec",
 		singleCount, singleElapsed.Round(time.Millisecond), singleRate)
@@ -166,21 +178,20 @@ func TestConcurrencyIneffectiveOnStreamBottleneck(t *testing.T) {
 
 	_, allEvents := partitionedEvents(numDirs, filesPerDir)
 
-	var rates []float64
-	for _, concurrency := range []int{32, 128, 512} {
-		count, elapsed := runSingleStream(allEvents, concurrency, streamDelay, processDelay)
-		rate := float64(count) / elapsed.Seconds()
-		rates = append(rates, rate)
-		t.Logf("concurrency=%3d: %d events  %v  %.0f events/sec",
-			concurrency, count, elapsed.Round(time.Millisecond), rate)
-	}
-
-	if len(rates) >= 2 {
-		ratio := rates[len(rates)-1] / rates[0]
-		t.Logf("concurrency 512 vs 32: %.2fx (expected ~1.0x when stream-limited)", ratio)
-		// Should be within 50% — concurrency doesn't help a stream bottleneck
-		if ratio > 1.5 || ratio < 0.5 {
-			t.Errorf("unexpected ratio %.2f: concurrency should not affect stream-limited throughput", ratio)
+	concurrencies := []int{32, 128, 512}
+	for _, concurrency := range concurrencies {
+		count, elapsed, peak := runSingleStream(allEvents, concurrency, streamDelay, processDelay)
+		t.Logf("concurrency=%3d: %d events  %v  %.0f events/sec  peak in flight %d",
+			concurrency, count, elapsed.Round(time.Millisecond), float64(count)/elapsed.Seconds(), peak)
+		if count != int64(numDirs*filesPerDir) {
+			t.Errorf("concurrency=%d: expected %d events, got %d", concurrency, numDirs*filesPerDir, count)
+		}
+		// Wall-clock rates of separate runs vary with runner load, so check
+		// the cause instead: the stream never fills even the smallest limit,
+		// so the limit never holds back an event and raising it changes nothing.
+		if peak >= int64(concurrencies[0]) {
+			t.Errorf("concurrency=%d: %d jobs in flight reached the smallest limit %d, so the stream is not the bottleneck",
+				concurrency, peak, concurrencies[0])
 		}
 	}
 }

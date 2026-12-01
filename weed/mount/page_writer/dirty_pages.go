@@ -5,7 +5,7 @@ type DirtyPages interface {
 	FlushData() error
 	HasWrites() bool
 	HasPendingUploads() bool
-	ReadDirtyDataAt(data []byte, startOffset int64, tsNs int64) (maxStop int64)
+	ReadDirtyDataAt(data []byte, startOffset int64, tsNs int64) (maxStop int64, err error)
 	Destroy()
 	LockForRead(startOffset, stopOffset int64)
 	UnlockForRead(startOffset, stopOffset int64)

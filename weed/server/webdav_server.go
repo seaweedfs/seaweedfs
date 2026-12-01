@@ -4,11 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"os"
 	"path"
+	"strconv"
 	"strings"
 	"time"
 
@@ -120,6 +123,30 @@ type putOutcome struct {
 	replaced  bool
 	committed bool
 	etag      string
+	// mtime is the modification time the client sent in X-OC-Mtime (Unix
+	// seconds), 0 when it sent none; it replaces the upload time
+	mtime int64
+}
+
+// putMtime is the X-OC-Mtime of the PUT behind ctx, or now when there is none
+func putMtime(ctx context.Context) int64 {
+	if outcome, ok := ctx.Value(putOutcomeKey{}).(*putOutcome); ok && outcome.mtime > 0 {
+		return outcome.mtime
+	}
+	return time.Now().Unix()
+}
+
+// parseOCMtime reads X-OC-Mtime as ownCloud and Nextcloud clients send it:
+// Unix seconds, possibly with a fraction; anything else is ignored
+func parseOCMtime(v string) int64 {
+	if v == "" {
+		return 0
+	}
+	f, err := strconv.ParseFloat(strings.TrimSpace(v), 64)
+	if err != nil || !(f > 0 && f <= math.MaxInt32*4) {
+		return 0
+	}
+	return int64(f)
 }
 
 // putOutcomeWriter turns the 201 of a PUT that replaced a file into 204,
@@ -132,6 +159,11 @@ type putOutcomeWriter struct {
 }
 
 func (w *putOutcomeWriter) WriteHeader(code int) {
+	// the X-OC-Mtime was applied when the entry was created and again when
+	// its content was committed
+	if code == http.StatusCreated && w.outcome.mtime > 0 {
+		w.Header().Set("X-OC-Mtime", "accepted")
+	}
 	if code == http.StatusCreated && w.outcome.committed {
 		if w.outcome.etag != "" {
 			w.Header().Set("ETag", `"`+w.outcome.etag+`"`)
@@ -287,7 +319,7 @@ func (h copyMoveGuardHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 	// always answers 201, so OpenFile reports a replace on the request
 	// context and the writer rewrites the status it sends
 	if r.Method == "PUT" {
-		outcome := &putOutcome{}
+		outcome := &putOutcome{mtime: parseOCMtime(r.Header.Get("X-OC-Mtime"))}
 		w = &putOutcomeWriter{ResponseWriter: w, outcome: outcome}
 		r = r.WithContext(context.WithValue(r.Context(), putOutcomeKey{}, outcome))
 	}
@@ -377,6 +409,7 @@ type FileInfo struct {
 	mode         os.FileMode
 	modifiedTime time.Time
 	etag         string
+	md5          []byte // content MD5 when the filer has it
 	isDirectory  bool
 }
 
@@ -405,8 +438,14 @@ type WebDavFile struct {
 	reader           *filer.ChunkReadAt
 	bufWriter        *buffered_writer.BufferedWriteCloser
 	ctx              context.Context
-	created          bool  // this open created or replaced the entry, so a failed upload removes it
-	createdTsNs      int64 // commit stamp of that entry; a version another writer stored is kept
+	info             *FileInfo // what OpenFile found, for DeadProps; nil for created files
+	created          bool      // this open created or replaced the entry, so a failed upload removes it
+	createdTsNs      int64     // commit stamp of that entry; a version another writer stored is kept
+	// a created file written front to back is hashed as it is written, so
+	// its content MD5 can be stored; any other write leaves the MD5 unknown
+	hasher     hash.Hash
+	hashed     int64
+	hashBroken bool
 }
 
 func NewWebDavFileSystem(option *WebDavOption) (webdav.FileSystem, error) {
@@ -561,7 +600,7 @@ func (fs *WebDavFileSystem) OpenFile(ctx context.Context, fullFilePath string, f
 					Name:        name,
 					IsDirectory: perm&os.ModeDir > 0,
 					Attributes: &filer_pb.FuseAttributes{
-						Mtime:    time.Now().Unix(),
+						Mtime:    putMtime(ctx),
 						Crtime:   time.Now().Unix(),
 						FileMode: uint32(perm),
 						Uid:      fs.option.Uid,
@@ -612,12 +651,14 @@ func (fs *WebDavFileSystem) OpenFile(ctx context.Context, fullFilePath string, f
 		fullFilePath += "/"
 	}
 
+	info, _ := fi.(*FileInfo)
 	return &WebDavFile{
 		fs:          fs,
 		name:        fullFilePath,
 		isDirectory: false,
 		bufWriter:   buffered_writer.NewBufferedWriteCloser(fs.option.MaxMB * 1024 * 1024),
 		ctx:         ctx,
+		info:        info,
 	}, nil
 
 }
@@ -796,6 +837,7 @@ func toFileInfo(fullpath util.FullPath, entry *filer_pb.Entry) *FileInfo {
 		mode:         os.FileMode(entry.Attributes.FileMode),
 		modifiedTime: time.Unix(entry.Attributes.Mtime, 0),
 		etag:         contentETag(entry),
+		md5:          contentMd5(entry),
 		isDirectory:  entry.IsDirectory,
 	}
 
@@ -892,7 +934,8 @@ func (f *WebDavFile) Write(buf []byte) (int, error) {
 				return err
 			}
 			flushErr := f.fs.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
-				f.entry.Attributes.Mtime = time.Now().Unix()
+				f.entry.Attributes.Mtime = putMtime(f.requestContext())
+				f.entry.Attributes.Md5 = f.contentMd5()
 
 				request := &filer_pb.UpdateEntryRequest{
 					Directory:  dir,
@@ -910,7 +953,11 @@ func (f *WebDavFile) Write(buf []byte) (int, error) {
 		}
 	}
 
+	f.hashWrite(buf)
 	written, err := f.bufWriter.Write(buf)
+	if err != nil || written != len(buf) {
+		f.hashBroken = true
+	}
 
 	if err == nil {
 		f.entry.Attributes.FileSize = uint64(max(f.off+int64(written), int64(f.entry.Attributes.FileSize)))

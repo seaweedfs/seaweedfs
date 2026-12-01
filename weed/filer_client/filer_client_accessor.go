@@ -1,12 +1,15 @@
 package filer_client
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"math/rand"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/mq/topic"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
@@ -20,27 +23,25 @@ import (
 type filerHealth struct {
 	address      pb.ServerAddress
 	failureCount int32
-	lastFailure  time.Time
-	backoffUntil time.Time
+	// Unix nanoseconds; calls through one accessor run concurrently
+	backoffUntilNs atomic.Int64
 }
 
 // isHealthy returns true if the filer is not in backoff period
 func (fh *filerHealth) isHealthy() bool {
-	return time.Now().After(fh.backoffUntil)
+	return time.Now().UnixNano() > fh.backoffUntilNs.Load()
 }
 
 // recordFailure updates failure count and sets backoff time using exponential backoff
 func (fh *filerHealth) recordFailure() {
 	count := atomic.AddInt32(&fh.failureCount, 1)
-	fh.lastFailure = time.Now()
 
-	// Exponential backoff: 1s, 2s, 4s, 8s, 16s, 32s, max 30s
-	// Calculate 2^(count-1) but cap the result at 30 seconds
-	backoffSeconds := 1 << (count - 1)
-	if backoffSeconds > 30 {
-		backoffSeconds = 30
+	// Exponential backoff: 1s, 2s, 4s, 8s, 16s, then 30s; the shift would wrap past 63 failures
+	backoffSeconds := 30
+	if count <= 5 {
+		backoffSeconds = 1 << (count - 1)
 	}
-	fh.backoffUntil = time.Now().Add(time.Duration(backoffSeconds) * time.Second)
+	fh.backoffUntilNs.Store(time.Now().Add(time.Duration(backoffSeconds) * time.Second).UnixNano())
 
 	glog.V(1).Infof("Filer %v failed %d times, backing off for %ds", fh.address, count, backoffSeconds)
 }
@@ -48,7 +49,7 @@ func (fh *filerHealth) recordFailure() {
 // recordSuccess resets failure count and clears backoff
 func (fh *filerHealth) recordSuccess() {
 	atomic.StoreInt32(&fh.failureCount, 0)
-	fh.backoffUntil = time.Time{}
+	fh.backoffUntilNs.Store(0)
 }
 
 type FilerClientAccessor struct {
@@ -69,9 +70,7 @@ func (fca *FilerClientAccessor) getOrCreateFilerHealth(address pb.ServerAddress)
 	}
 
 	newHealth := &filerHealth{
-		address:      address,
-		failureCount: 0,
-		backoffUntil: time.Time{},
+		address: address,
 	}
 
 	actual, _ := fca.filerHealthMap.LoadOrStore(address, newHealth)
@@ -170,22 +169,35 @@ func (fca *FilerClientAccessor) withMultipleFilers(streamingMode bool, fn func(f
 	return fmt.Errorf("all filer connections failed, last error: %v", lastErr)
 }
 
-func (fca *FilerClientAccessor) SaveTopicConfToFiler(t topic.Topic, conf *mq_pb.ConfigureTopicResponse) error {
+// SaveTopicConfToFiler saves conf if topic.conf is still the entry previous was
+// read as by ReadTopicConfFromFilerWithMetadata, or still absent when previous
+// is nil, and fails with topic.ErrConfChanged otherwise.
+func (fca *FilerClientAccessor) SaveTopicConfToFiler(ctx context.Context, t topic.Topic, conf *mq_pb.ConfigureTopicResponse, previous *filer_pb.Entry) error {
 
 	glog.V(0).Infof("save conf for topic %v to filer", t)
 
-	// save the topic configuration on filer
-	return fca.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
-		return t.WriteConfFile(client, conf)
-	})
+	// one id across filers, so a failover replays a save whose answer was lost
+	requestId := uuid.NewString()
+	var saveErr error
+	if err := fca.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
+		saveErr = t.WriteConfFile(ctx, client, conf, previous, requestId)
+		if errors.Is(saveErr, topic.ErrConfChanged) {
+			// the filer answered, and any other would refuse it too
+			return nil
+		}
+		return saveErr
+	}); err != nil {
+		return err
+	}
+	return saveErr
 }
 
-func (fca *FilerClientAccessor) ReadTopicConfFromFiler(t topic.Topic) (conf *mq_pb.ConfigureTopicResponse, err error) {
+func (fca *FilerClientAccessor) ReadTopicConfFromFiler(ctx context.Context, t topic.Topic) (conf *mq_pb.ConfigureTopicResponse, err error) {
 
 	glog.V(1).Infof("load conf for topic %v from filer", t)
 
 	if err = fca.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
-		conf, err = t.ReadConfFile(client)
+		conf, _, err = t.ReadConfFileWithMetadata(ctx, client)
 		return err
 	}); err != nil {
 		return nil, err
@@ -194,19 +206,20 @@ func (fca *FilerClientAccessor) ReadTopicConfFromFiler(t topic.Topic) (conf *mq_
 	return conf, nil
 }
 
-// ReadTopicConfFromFilerWithMetadata reads topic configuration along with file creation and modification times
-func (fca *FilerClientAccessor) ReadTopicConfFromFilerWithMetadata(t topic.Topic) (conf *mq_pb.ConfigureTopicResponse, createdAtNs, modifiedAtNs int64, err error) {
+// ReadTopicConfFromFilerWithMetadata reads topic configuration along with its
+// entry, which carries its times and is what SaveTopicConfToFiler requires unchanged.
+func (fca *FilerClientAccessor) ReadTopicConfFromFilerWithMetadata(ctx context.Context, t topic.Topic) (conf *mq_pb.ConfigureTopicResponse, entry *filer_pb.Entry, err error) {
 
 	glog.V(1).Infof("load conf with metadata for topic %v from filer", t)
 
 	if err = fca.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
-		conf, createdAtNs, modifiedAtNs, err = t.ReadConfFileWithMetadata(client)
+		conf, entry, err = t.ReadConfFileWithMetadata(ctx, client)
 		return err
 	}); err != nil {
-		return nil, 0, 0, err
+		return nil, nil, err
 	}
 
-	return conf, createdAtNs, modifiedAtNs, nil
+	return conf, entry, nil
 }
 
 // NewFilerClientAccessor creates a FilerClientAccessor with one or more filers

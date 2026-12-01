@@ -13,6 +13,7 @@ pub mod admin_cluster;
 pub mod catalog;
 pub mod cluster;
 pub mod dataset;
+pub mod digest;
 pub mod direct_read;
 pub mod drop_guard;
 pub mod grpc_tls;

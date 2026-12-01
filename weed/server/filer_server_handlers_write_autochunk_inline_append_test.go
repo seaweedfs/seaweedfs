@@ -3,7 +3,7 @@ package weed_server
 import (
 	"bytes"
 	"context"
-	"crypto/md5"
+	"crypto/fips140"
 	"errors"
 	"fmt"
 	"io"
@@ -258,8 +258,8 @@ func TestFilerInlineAppendMultipartPostStaysInline(t *testing.T) {
 	if result == nil || result.Size != int64(len(oldContent)+len(appendContent)) {
 		t.Fatalf("result = %#v, want size %d", result, len(oldContent)+len(appendContent))
 	}
-	wantMD5 := md5.Sum(appendContent)
-	if !bytes.Equal(requestMD5, wantMD5[:]) {
+	wantMD5 := util.Md5(appendContent)
+	if !bytes.Equal(requestMD5, wantMD5) {
 		t.Fatalf("request MD5 = %x, want %x", requestMD5, wantMD5)
 	}
 	updated, err := f.FindEntry(ctx, util.FullPath(filePath))
@@ -300,8 +300,8 @@ func TestFilerSaveInsideMultipartPostRecordsSize(t *testing.T) {
 	if result == nil || result.Size != int64(len(content)) {
 		t.Fatalf("result = %#v, want size %d", result, len(content))
 	}
-	wantMD5 := md5.Sum(content)
-	if !bytes.Equal(requestMD5, wantMD5[:]) {
+	wantMD5 := util.Md5(content)
+	if !bytes.Equal(requestMD5, wantMD5) {
 		t.Fatalf("request MD5 = %x, want %x", requestMD5, wantMD5)
 	}
 	saved, err := f.FindEntry(ctx, "/identity.json")
@@ -311,7 +311,7 @@ func TestFilerSaveInsideMultipartPostRecordsSize(t *testing.T) {
 	if !bytes.Equal(saved.Content, content) || saved.FileSize != uint64(len(content)) {
 		t.Fatalf("saved entry: content=%q size=%d, want %q size %d", saved.Content, saved.FileSize, content, len(content))
 	}
-	if !bytes.Equal(saved.Md5, wantMD5[:]) {
+	if !bytes.Equal(saved.Md5, wantMD5) {
 		t.Fatalf("saved MD5 = %x, want %x", saved.Md5, wantMD5)
 	}
 }
@@ -336,6 +336,9 @@ func saveInsideMultipartRequest(t *testing.T, target, fileName string, content [
 }
 
 func TestFilerSaveInsideMultipartPostRejectsBadDigest(t *testing.T) {
+	if fips140.Enforced() {
+		t.Skip("GODEBUG=fips140=only refuses MD5")
+	}
 	ctx := context.Background()
 	content := []byte(`{"identities":[]}`)
 	store := newRenameTestStore()
@@ -559,6 +562,9 @@ func (r *inlineAppendReadError) Read(p []byte) (int, error) {
 }
 
 func TestFilerInlineAppendBadDigestKeepsOriginalEntry(t *testing.T) {
+	if fips140.Enforced() {
+		t.Skip("GODEBUG=fips140=only refuses MD5")
+	}
 	ctx := context.Background()
 	const filePath = "/append.txt"
 	oldContent := []byte("old-")
@@ -684,8 +690,8 @@ func TestFilerInlineAppendPromotesAtLimit(t *testing.T) {
 			if chunkOffset != int64(len(appendContent)) {
 				t.Fatalf("append size = %d, want %d", chunkOffset, len(appendContent))
 			}
-			wantAppendMD5 := md5.Sum(appendContent)
-			if got := md5Hash.Sum(nil); !bytes.Equal(got, wantAppendMD5[:]) {
+			wantAppendMD5 := util.Md5(appendContent)
+			if got := md5Hash.Sum(nil); !bytes.Equal(got, wantAppendMD5) {
 				t.Fatalf("append MD5 = %x, want %x", got, wantAppendMD5)
 			}
 
@@ -950,8 +956,8 @@ func TestFilerInlineAppendKeepsETag(t *testing.T) {
 		t.Fatalf("find updated entry: %v", err)
 	}
 	wantContent := append(append([]byte(nil), oldContent...), appendContent...)
-	wantMD5 := md5.Sum(wantContent)
-	if !bytes.Equal(updated.Md5, wantMD5[:]) {
+	wantMD5 := util.Md5(wantContent)
+	if !bytes.Equal(updated.Md5, wantMD5) {
 		t.Fatalf("entry MD5 = %x, want %x", updated.Md5, wantMD5)
 	}
 	if got, want := filer.ETagEntry(updated), fmt.Sprintf("%x", wantMD5); got != want {

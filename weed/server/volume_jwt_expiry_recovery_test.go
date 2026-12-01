@@ -3,7 +3,6 @@ package weed_server
 import (
 	"bytes"
 	"context"
-	"crypto/md5"
 	"encoding/base64"
 	"io"
 	"mime/multipart"
@@ -84,7 +83,7 @@ func TestExpiredVolumeJwtReassignmentHTTP(t *testing.T) {
 			key := security.SigningKey("disposable-volume-expiry-test")
 			vs := expiryVolume(t, key)
 			plain := bytes.Repeat([]byte("compressible lifecycle payload"), 4096)
-			sum := md5.Sum(plain)
+			sum := util.Md5(plain)
 			var mu sync.Mutex
 			var ids []string
 			var statuses []int
@@ -154,7 +153,7 @@ func TestExpiredVolumeJwtReassignmentHTTP(t *testing.T) {
 			require.Equal(t, 2, assigned)
 			require.Equal(t, plain, returned)
 			require.Equal(t, uint32(len(plain)), result.Size)
-			require.Equal(t, base64.StdEncoding.EncodeToString(sum[:]), result.ContentMd5)
+			require.Equal(t, base64.StdEncoding.EncodeToString(sum), result.ContentMd5)
 			mu.Lock()
 			gotIds := append([]string(nil), ids...)
 			gotStatuses := append([]int(nil), statuses...)

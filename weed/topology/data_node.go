@@ -449,6 +449,7 @@ func (dn *DataNode) ToDataNodeInfo(filter VolumeFilter) *master_pb.DataNodeInfo 
 		Address:   dn.Url(), // ip:port for connecting to the volume server
 	}
 	m.LastHeartbeatNs = dn.lastHeartbeatNs.Load()
+	m.Maintenance = dn.InMaintenanceMode()
 	if m.DiskInfos == nil {
 		m.DiskInfos = make(map[string]*master_pb.DiskInfo)
 	}

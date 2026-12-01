@@ -3,7 +3,7 @@ package pub_client
 import (
 	"context"
 	"fmt"
-	"log"
+	"io"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -12,220 +12,373 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/mq_pb"
-	"github.com/seaweedfs/seaweedfs/weed/util/buffered_queue"
-	"google.golang.org/grpc"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/credentials/insecure"
-	"google.golang.org/grpc/status"
 )
 
-type EachPartitionError struct {
-	*mq_pb.BrokerPartitionAssignment
-	Err        error
-	generation int
-}
+const (
+	maxBufferedMessages = 1024 // per partition, queued plus sent but not yet acked
+	lookupMinBackoff    = 100 * time.Millisecond
+	lookupMaxBackoff    = 5 * time.Second
+	lookupTimeout       = 10 * time.Second // per broker, so a stalled one does not hold up the next
+)
 
+// EachPartitionPublishJob owns one partition's queue and unacked messages across
+// the publish streams opened to whichever broker leads the partition.
 type EachPartitionPublishJob struct {
 	*mq_pb.BrokerPartitionAssignment
-	stopChan   chan bool
-	wg         sync.WaitGroup
-	generation int
-	inputQueue *buffered_queue.BufferedQueue[*mq_pb.DataMessage]
+	inputQueue  chan *mq_pb.DataMessage
+	slots       chan struct{}
+	enqueueLock sync.Mutex
+	accepted    atomic.Int64 // data messages enqueued and not yet acked
+
+	inflightLock sync.Mutex
+	inflight     []*mq_pb.DataMessage // sent but not acked, in send order
+	inputDrained bool
+
+	// guarded by TopicPublisher.Mutex
+	running bool
+	done    bool
+	cancel  context.CancelFunc
+	wg      sync.WaitGroup
 }
 
-func (p *TopicPublisher) startSchedulerThread(wg *sync.WaitGroup) error {
+func (p *TopicPublisher) startSchedulerThread(wg *sync.WaitGroup) {
+	defer close(p.schedulerDone)
 
-	if err := p.doConfigureTopic(); err != nil {
-		wg.Done()
-		return fmt.Errorf("configure topic %s: %v", p.config.Topic, err)
-	}
+	glog.V(0).Infof("start scheduler thread for topic %s", p.config.Topic)
 
-	log.Printf("start scheduler thread for topic %s", p.config.Topic)
-
-	generation := 0
-	var errChan chan EachPartitionError
-	for {
-		glog.V(0).Infof("lookup partitions gen %d topic %s", generation+1, p.config.Topic)
-		if assignments, err := p.doLookupTopicPartitions(); err == nil {
-			generation++
-			glog.V(0).Infof("start generation %d with %d assignments", generation, len(assignments))
-			if errChan == nil {
-				errChan = make(chan EachPartitionError, len(assignments))
-			}
-			p.onEachAssignments(generation, assignments, errChan)
-		} else {
-			glog.Errorf("lookup topic %s: %v", p.config.Topic, err)
-			time.Sleep(5 * time.Second)
-			continue
-		}
-
-		if generation == 1 {
-			wg.Done()
-		}
-
-		// wait for any error to happen. If so, consume all remaining errors, and retry
-		for {
-			select {
-			case eachErr := <-errChan:
-				glog.Errorf("gen %d publish to topic %s partition %v: %v", eachErr.generation, p.config.Topic, eachErr.Partition, eachErr.Err)
-				if eachErr.generation < generation {
-					continue
-				}
-				break
-			}
-		}
-	}
-}
-
-func (p *TopicPublisher) onEachAssignments(generation int, assignments []*mq_pb.BrokerPartitionAssignment, errChan chan EachPartitionError) {
-	// TODO assuming this is not re-configured so the partitions are fixed.
-	sort.Slice(assignments, func(i, j int) bool {
-		return assignments[i].Partition.RangeStart < assignments[j].Partition.RangeStart
-	})
-	var jobs []*EachPartitionPublishJob
-	hasExistingJob := len(p.jobs) == len(assignments)
-	for i, assignment := range assignments {
-		if assignment.LeaderBroker == "" {
-			continue
-		}
-		if hasExistingJob {
-			var existingJob *EachPartitionPublishJob
-			existingJob = p.jobs[i]
-			if pb.ServerAddress(existingJob.BrokerPartitionAssignment.LeaderBroker).Equals(pb.ServerAddress(assignment.LeaderBroker)) {
-				existingJob.generation = generation
-				jobs = append(jobs, existingJob)
-				continue
-			} else {
-				if existingJob.LeaderBroker != "" {
-					close(existingJob.stopChan)
-					existingJob.LeaderBroker = ""
-					existingJob.wg.Wait()
-				}
-			}
-		}
-
-		// start a go routine to publish to this partition
-		job := &EachPartitionPublishJob{
-			BrokerPartitionAssignment: assignment,
-			stopChan:                  make(chan bool, 1),
-			generation:                generation,
-			inputQueue:                buffered_queue.NewBufferedQueue[*mq_pb.DataMessage](1024),
-		}
-		job.wg.Add(1)
-		go func(job *EachPartitionPublishJob) {
-			defer job.wg.Done()
-			if err := p.doPublishToPartition(job); err != nil {
-				log.Printf("publish to %s partition %v: %v", p.config.Topic, job.Partition, err)
-				errChan <- EachPartitionError{assignment, err, generation}
-			}
-		}(job)
-		jobs = append(jobs, job)
-		// TODO assuming this is not re-configured so the partitions are fixed.
-		// better just reuse the existing job
-		p.partition2Buffer.Insert(assignment.Partition.RangeStart, assignment.Partition.RangeStop, job.inputQueue)
-	}
-	p.jobs = jobs
-}
-
-func (p *TopicPublisher) doPublishToPartition(job *EachPartitionPublishJob) error {
-
-	log.Printf("connecting to %v for topic partition %+v", job.LeaderBroker, job.Partition)
-
-	grpcConnection, err := grpc.NewClient(job.LeaderBroker, grpc.WithTransportCredentials(insecure.NewCredentials()), p.grpcDialOption)
-	if err != nil {
-		return fmt.Errorf("dial broker %s: %v", job.LeaderBroker, err)
-	}
-	brokerClient := mq_pb.NewSeaweedMessagingClient(grpcConnection)
-	stream, err := brokerClient.PublishMessage(context.Background())
-	if err != nil {
-		return fmt.Errorf("create publish client: %w", err)
-	}
-	publishClient := &PublishClient{
-		SeaweedMessaging_PublishMessageClient: stream,
-		Broker:                                job.LeaderBroker,
-	}
-	if err = publishClient.Send(&mq_pb.PublishMessageRequest{
-		Message: &mq_pb.PublishMessageRequest_Init{
-			Init: &mq_pb.PublishMessageRequest_InitMessage{
-				Topic:          p.config.Topic.ToPbTopic(),
-				Partition:      job.Partition,
-				AckInterval:    128,
-				FollowerBroker: job.FollowerBroker,
-				PublisherName:  p.config.PublisherName,
-			},
-		},
-	}); err != nil {
-		return fmt.Errorf("send init message: %w", err)
-	}
-	// process the hello message
-	resp, err := stream.Recv()
-	if err != nil {
-		return fmt.Errorf("recv init response: %w", err)
-	}
-	if resp.Error != "" {
-		return fmt.Errorf("init response error: %v", resp.Error)
-	}
-
-	var publishedTsNs int64
-	hasMoreData := int32(1)
-	var wg sync.WaitGroup
-	wg.Add(1)
+	lookupCtx, cancelLookups := context.WithCancel(context.Background())
+	defer cancelLookups()
 	go func() {
-		defer wg.Done()
-		for {
-			ackResp, err := publishClient.Recv()
-			if err != nil {
-				e, _ := status.FromError(err)
-				if e.Code() == codes.Unknown && e.Message() == "EOF" {
-					log.Printf("publish to %s EOF", publishClient.Broker)
-					return
-				}
-				publishClient.Err = err
-				log.Printf("publish1 to %s error: %v\n", publishClient.Broker, err)
-				return
-			}
-			if ackResp.Error != "" {
-				publishClient.Err = fmt.Errorf("ack error: %v", ackResp.Error)
-				log.Printf("publish2 to %s error: %v\n", publishClient.Broker, ackResp.Error)
-				return
-			}
-			if ackResp.AckTsNs > 0 {
-				log.Printf("ack %d published %d hasMoreData:%d", ackResp.AckTsNs, atomic.LoadInt64(&publishedTsNs), atomic.LoadInt32(&hasMoreData))
-			}
-			if atomic.LoadInt64(&publishedTsNs) <= ackResp.AckTsNs && atomic.LoadInt32(&hasMoreData) == 0 {
-				return
-			}
+		select {
+		case <-p.stopped:
+			cancelLookups()
+		case <-lookupCtx.Done():
 		}
 	}()
 
-	publishCounter := 0
-	for data, hasData := job.inputQueue.Dequeue(); hasData; data, hasData = job.inputQueue.Dequeue() {
-		if data.Ctrl != nil && data.Ctrl.IsClose {
-			// need to set this before sending to brokers, to avoid timing issue
-			atomic.StoreInt32(&hasMoreData, 0)
+	ready := false
+	var backoff time.Duration
+	for {
+		if backoff > 0 {
+			select {
+			case <-time.After(backoff):
+			case <-p.stopped:
+				p.stopJobs()
+				return
+			}
 		}
-		if err := publishClient.Send(&mq_pb.PublishMessageRequest{
-			Message: &mq_pb.PublishMessageRequest_Data{
-				Data: data,
+		backoff = min(max(2*backoff, lookupMinBackoff), lookupMaxBackoff)
+
+		assignments, err := p.doLookupTopicPartitions(lookupCtx)
+		if err != nil {
+			glog.Errorf("lookup topic %s: %v", p.config.Topic, err)
+			continue
+		}
+		p.onEachAssignments(assignments)
+		if !ready {
+			ready = true
+			wg.Done()
+		}
+
+		// wait until a partition needs a new leader
+		healthySince := time.Now()
+		for !p.hasIdleJob() {
+			if p.allJobsDone() {
+				return
+			}
+			select {
+			case <-p.jobEnded:
+			case <-p.stopped:
+				p.stopJobs()
+				return
+			}
+		}
+		if time.Since(healthySince) > lookupMaxBackoff {
+			backoff = lookupMinBackoff
+		}
+	}
+}
+
+func (p *TopicPublisher) onEachAssignments(assignments []*mq_pb.BrokerPartitionAssignment) {
+	sort.Slice(assignments, func(i, j int) bool {
+		return assignments[i].Partition.RangeStart < assignments[j].Partition.RangeStart
+	})
+	p.inputLock.RLock()
+	defer p.inputLock.RUnlock()
+	for _, assignment := range assignments {
+		if assignment.Partition == nil {
+			continue
+		}
+		p.Lock()
+		job, found := p.partition2Buffer.Find(assignment.Partition.RangeStart, assignment.Partition.RangeStop)
+		if !found {
+			job = &EachPartitionPublishJob{
+				inputQueue: make(chan *mq_pb.DataMessage, maxBufferedMessages+1),
+				slots:      make(chan struct{}, maxBufferedMessages),
+			}
+			if p.inputClosed {
+				close(job.inputQueue)
+			}
+			p.jobs = append(p.jobs, job)
+			p.partition2Buffer.Insert(assignment.Partition.RangeStart, assignment.Partition.RangeStop, job)
+		}
+		if job.done {
+			p.Unlock()
+			continue
+		}
+		if job.running {
+			if pb.ServerAddress(job.LeaderBroker).Equals(pb.ServerAddress(assignment.LeaderBroker)) {
+				p.Unlock()
+				continue
+			}
+			cancel := job.cancel
+			p.Unlock()
+			cancel()
+			job.wg.Wait()
+			p.Lock()
+			if job.done {
+				p.Unlock()
+				continue
+			}
+		}
+		job.BrokerPartitionAssignment = assignment
+		if assignment.LeaderBroker != "" {
+			p.startJob(job)
+		}
+		p.Unlock()
+	}
+}
+
+// startJob runs one publish stream for the job; the caller holds p.Mutex.
+func (p *TopicPublisher) startJob(job *EachPartitionPublishJob) {
+	ctx, cancel := context.WithCancel(context.Background())
+	job.running = true
+	job.cancel = cancel
+	job.wg.Add(1)
+	assignment := job.BrokerPartitionAssignment
+	go func() {
+		defer job.wg.Done()
+		err := p.doPublishToPartition(ctx, job, assignment)
+		cancel()
+		if err != nil {
+			glog.Warningf("publish to %s partition %v on %s: %v", p.config.Topic, assignment.Partition, assignment.LeaderBroker, err)
+		}
+		p.Lock()
+		job.running = false
+		job.done = err == nil
+		p.Unlock()
+		select {
+		case p.jobEnded <- struct{}{}:
+		default:
+		}
+	}()
+}
+
+func (p *TopicPublisher) hasIdleJob() bool {
+	p.Lock()
+	defer p.Unlock()
+	for _, job := range p.jobs {
+		if !job.running && !job.done {
+			return true
+		}
+	}
+	return false
+}
+
+func (p *TopicPublisher) allJobsDone() bool {
+	p.Lock()
+	defer p.Unlock()
+	for _, job := range p.jobs {
+		if !job.done {
+			return false
+		}
+	}
+	return true
+}
+
+func (p *TopicPublisher) stopJobs() {
+	p.Lock()
+	jobs := p.jobs
+	for _, job := range jobs {
+		if job.running {
+			job.cancel()
+		}
+	}
+	p.Unlock()
+	for _, job := range jobs {
+		job.wg.Wait()
+	}
+}
+
+// doPublishToPartition resends the job's unacked messages, then publishes its queue,
+// until the queue is closed and everything is acked or the stream fails.
+func (p *TopicPublisher) doPublishToPartition(ctx context.Context, job *EachPartitionPublishJob, assignment *mq_pb.BrokerPartitionAssignment) error {
+	glog.V(1).Infof("connecting to %v for topic %s partition %v", assignment.LeaderBroker, p.config.Topic, assignment.Partition)
+
+	return pb.WithBrokerGrpcClient(true, assignment.LeaderBroker, p.grpcDialOption, func(client mq_pb.SeaweedMessagingClient) error {
+		ctx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		stream, err := client.PublishMessage(ctx)
+		if err != nil {
+			return fmt.Errorf("create publish client: %w", err)
+		}
+		if err = stream.Send(&mq_pb.PublishMessageRequest{
+			Message: &mq_pb.PublishMessageRequest_Init{
+				Init: &mq_pb.PublishMessageRequest_InitMessage{
+					Topic:          p.config.Topic.ToPbTopic(),
+					Partition:      assignment.Partition,
+					AckInterval:    128,
+					FollowerBroker: assignment.FollowerBroker,
+					PublisherName:  p.config.PublisherName,
+				},
 			},
 		}); err != nil {
-			return fmt.Errorf("send publish data: %w", err)
+			return fmt.Errorf("send init message: %w", err)
 		}
-		publishCounter++
-		atomic.StoreInt64(&publishedTsNs, data.TsNs)
-	}
-	if publishCounter > 0 {
-		wg.Wait()
-	} else {
-		// CloseSend would cancel the context on the server side
-		if err := publishClient.CloseSend(); err != nil {
-			return fmt.Errorf("close send: %w", err)
+		resp, err := stream.Recv()
+		if err != nil {
+			return fmt.Errorf("recv init response: %w", err)
 		}
+		if err = responseError(resp); err != nil {
+			return fmt.Errorf("init: %w", err)
+		}
+
+		finished := make(chan struct{})
+		var finishOnce sync.Once
+		finish := func() { finishOnce.Do(func() { close(finished) }) }
+
+		ackErr := make(chan error, 1)
+		var acks sync.WaitGroup
+		acks.Add(1)
+		go func() {
+			defer acks.Done()
+			err := job.receiveAcks(stream, finish)
+			if err != nil {
+				// unblock a Send stuck on flow control
+				cancel()
+			}
+			ackErr <- err
+		}()
+		defer acks.Wait()
+		defer cancel()
+
+		send := func(data *mq_pb.DataMessage) error {
+			if err := stream.Send(&mq_pb.PublishMessageRequest{
+				Message: &mq_pb.PublishMessageRequest_Data{
+					Data: data,
+				},
+			}); err != nil {
+				return fmt.Errorf("send publish data: %w", err)
+			}
+			return nil
+		}
+
+		for _, data := range job.unacked() {
+			if err := send(data); err != nil {
+				return err
+			}
+		}
+		queue := job.inputQueue
+		for {
+			select {
+			case data, ok := <-queue:
+				if !ok {
+					queue = nil
+					if job.markDrained() {
+						finish()
+					}
+					continue
+				}
+				job.addInflight(data)
+				if err := send(data); err != nil {
+					return err
+				}
+			case <-finished:
+				// the broker answers the close with EOF, which receiveAcks takes as success
+				finished = nil
+				if err := stream.CloseSend(); err != nil {
+					return fmt.Errorf("close send: %w", err)
+				}
+			case err := <-ackErr:
+				return err
+			}
+		}
+	})
+}
+
+func responseError(resp *mq_pb.PublishMessageResponse) error {
+	if resp.Error != "" || resp.ErrorCode != 0 {
+		return fmt.Errorf("broker error %d: %s", resp.ErrorCode, resp.Error)
 	}
-
-	log.Printf("published %d messages to %v for topic partition %+v", publishCounter, job.LeaderBroker, job.Partition)
-
 	return nil
+}
+
+// receiveAcks calls finish once the input is drained and every message is acked,
+// and returns nil when the broker then ends the stream.
+func (job *EachPartitionPublishJob) receiveAcks(stream mq_pb.SeaweedMessaging_PublishMessageClient, finish func()) error {
+	for {
+		resp, err := stream.Recv()
+		if err == io.EOF && job.isFinished() {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("receive ack: %w", err)
+		}
+		if err = responseError(resp); err != nil {
+			return err
+		}
+		if resp.AckTsNs > 0 && job.ack(resp.AckTsNs) {
+			finish()
+		}
+	}
+}
+
+func (job *EachPartitionPublishJob) addInflight(data *mq_pb.DataMessage) {
+	job.inflightLock.Lock()
+	job.inflight = append(job.inflight, data)
+	job.inflightLock.Unlock()
+}
+
+func (job *EachPartitionPublishJob) unacked() []*mq_pb.DataMessage {
+	job.inflightLock.Lock()
+	defer job.inflightLock.Unlock()
+	return append([]*mq_pb.DataMessage(nil), job.inflight...)
+}
+
+// ack drops every in-flight message up to tsNs and reports whether the job is finished.
+func (job *EachPartitionPublishJob) ack(tsNs int64) bool {
+	job.inflightLock.Lock()
+	defer job.inflightLock.Unlock()
+	n := 0
+	for n < len(job.inflight) && job.inflight[n].TsNs <= tsNs {
+		if job.inflight[n].Ctrl == nil {
+			<-job.slots
+			job.accepted.Add(-1)
+		}
+		job.inflight[n] = nil
+		n++
+	}
+	job.inflight = job.inflight[n:]
+	return job.inputDrained && len(job.inflight) == 0
+}
+
+// markDrained records that the closed input is empty and reports whether nothing is left to ack.
+func (job *EachPartitionPublishJob) markDrained() bool {
+	job.inflightLock.Lock()
+	defer job.inflightLock.Unlock()
+	job.inputDrained = true
+	return len(job.inflight) == 0
+}
+
+func (job *EachPartitionPublishJob) isFinished() bool {
+	job.inflightLock.Lock()
+	defer job.inflightLock.Unlock()
+	return job.inputDrained && len(job.inflight) == 0
+}
+
+// unackedCount counts accepted data messages not yet acked, not a Publish still waiting to enqueue.
+func (job *EachPartitionPublishJob) unackedCount() int {
+	return int(job.accepted.Load())
 }
 
 func (p *TopicPublisher) doConfigureTopic() (err error) {
@@ -234,7 +387,9 @@ func (p *TopicPublisher) doConfigureTopic() (err error) {
 	}
 	var lastErr error
 	for _, brokerAddress := range p.config.Brokers {
-		err = pb.WithBrokerGrpcClient(false,
+		// The configured dial option belongs to this publisher. A process-wide
+		// address cache can reuse a connection opened with different credentials.
+		err = pb.WithBrokerGrpcClient(true,
 			brokerAddress,
 			p.grpcDialOption,
 			func(client mq_pb.SeaweedMessagingClient) error {
@@ -259,17 +414,19 @@ func (p *TopicPublisher) doConfigureTopic() (err error) {
 	return nil
 }
 
-func (p *TopicPublisher) doLookupTopicPartitions() (assignments []*mq_pb.BrokerPartitionAssignment, err error) {
+func (p *TopicPublisher) doLookupTopicPartitions(ctx context.Context) (assignments []*mq_pb.BrokerPartitionAssignment, err error) {
 	if len(p.config.Brokers) == 0 {
 		return nil, fmt.Errorf("lookup found no bootstrap brokers")
 	}
 	var lastErr error
 	for _, brokerAddress := range p.config.Brokers {
-		err := pb.WithBrokerGrpcClient(false,
+		err := pb.WithBrokerGrpcClient(true,
 			brokerAddress,
 			p.grpcDialOption,
 			func(client mq_pb.SeaweedMessagingClient) error {
-				lookupResp, err := client.LookupTopicBrokers(context.Background(),
+				ctx, cancel := context.WithTimeout(ctx, lookupTimeout)
+				defer cancel()
+				lookupResp, err := client.LookupTopicBrokers(ctx,
 					&mq_pb.LookupTopicBrokersRequest{
 						Topic: p.config.Topic.ToPbTopic(),
 					})

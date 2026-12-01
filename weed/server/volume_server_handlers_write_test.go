@@ -3,6 +3,7 @@ package weed_server
 import (
 	"bytes"
 	"context"
+	"crypto/fips140"
 	"crypto/md5"
 	"encoding/base64"
 	"errors"
@@ -232,6 +233,9 @@ func TestBatchDeleteCancelsAWriteInItsFsyncWindow(t *testing.T) {
 // A replica rejects a Content-MD5 or CRC32C that does not match the bytes it
 // is sent.
 func TestPostHandlerForwardsAContentMd5TheReplicaAccepts(t *testing.T) {
+	if fips140.Enforced() {
+		t.Skip("GODEBUG=fips140=only refuses MD5")
+	}
 	var encoded bytes.Buffer
 	require.NoError(t, jpeg.Encode(&encoded, image.NewRGBA(image.Rect(0, 0, 3, 2)), nil))
 	plain := encoded.Bytes()

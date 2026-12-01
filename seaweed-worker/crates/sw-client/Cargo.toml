@@ -11,7 +11,10 @@ name = "sw_client"
 [dependencies]
 anyhow.workspace = true
 async-trait.workspace = true
+base64 = "0.22"
 bytes = "1"
+# The checksum each upload carries for the volume server to check.
+crc32c = "0.6"
 log = "0.4"
 prost.workspace = true
 # System roots for volume servers behind public CAs, as Go's http client.

@@ -84,12 +84,14 @@ func (e *SQLEngine) getSystemColumnGlobalMin(columnName string, allFileStats map
 	switch lowerName {
 	case SW_COLUMN_NAME_TIMESTAMP:
 		// For timestamps, find the earliest timestamp across all files
-		// This should match what's in the Extended[mq.ExtendedAttrTimestampMin] metadata
 		var minTimestamp *int64
 		for _, fileStats := range allFileStats {
 			for _, fileStat := range fileStats {
-				// Extract timestamp from filename (format: YYYY-MM-DD-HH-MM-SS.parquet)
-				timestamp := e.extractTimestampFromFilename(fileStat.FileName)
+				// a name is only the start second of the file's first source log
+				timestamp := fileStat.MinTimestampNs
+				if timestamp == 0 {
+					timestamp = e.extractTimestampFromFilename(fileStat.FileName)
+				}
 				if timestamp != 0 {
 					if minTimestamp == nil || timestamp < *minTimestamp {
 						minTimestamp = &timestamp
@@ -121,12 +123,13 @@ func (e *SQLEngine) getSystemColumnGlobalMax(columnName string, allFileStats map
 	switch lowerName {
 	case SW_COLUMN_NAME_TIMESTAMP:
 		// For timestamps, find the latest timestamp across all files
-		// This should match what's in the Extended[mq.ExtendedAttrTimestampMax] metadata
 		var maxTimestamp *int64
 		for _, fileStats := range allFileStats {
 			for _, fileStat := range fileStats {
-				// Extract timestamp from filename (format: YYYY-MM-DD-HH-MM-SS.parquet)
-				timestamp := e.extractTimestampFromFilename(fileStat.FileName)
+				timestamp := fileStat.MaxTimestampNs
+				if timestamp == 0 {
+					timestamp = e.extractTimestampFromFilename(fileStat.FileName)
+				}
 				if timestamp != 0 {
 					if maxTimestamp == nil || timestamp > *maxTimestamp {
 						maxTimestamp = &timestamp

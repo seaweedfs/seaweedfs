@@ -1106,6 +1106,19 @@ var (
 	}
 )
 
+type lookupWritesContextKey struct{}
+
+// ErrLookupNeedsWrite is what a lookup made with WithoutLookupWrites returns
+// in place of a write it would make: deleting an expired S3 object, or
+// importing an object from a remote mount.
+var ErrLookupNeedsWrite = errors.New("lookup needs a write")
+
+// WithoutLookupWrites makes FindEntry report a write it would make instead of
+// making it, so a caller can redo the lookup under a lock that covers writes.
+func WithoutLookupWrites(ctx context.Context) context.Context {
+	return context.WithValue(ctx, lookupWritesContextKey{}, true)
+}
+
 // FindEntry looks up the entry at p, serving a path the store does not hold
 // from a remote mount when one covers it.
 func (f *Filer) FindEntry(ctx context.Context, p util.FullPath) (entry *Entry, err error) {
@@ -1134,6 +1147,9 @@ func (f *Filer) findEntry(ctx context.Context, p util.FullPath) (entry *Entry, f
 				// lookup outside a transaction removes it.
 				gone := false
 				if ctx.Value(storeTransactionKey{}) == nil {
+					if ctx.Value(lookupWritesContextKey{}) != nil {
+						return nil, false, ErrLookupNeedsWrite
+					}
 					if delErr := f.doDeleteEntryMetaAndData(ctx, entry, true, false, nil); delErr != nil {
 						glog.ErrorfCtx(ctx, "FindEntry doDeleteEntryMetaAndData %s failed: %v", entry.FullPath, delErr)
 					} else {
@@ -1154,7 +1170,9 @@ func (f *Filer) findEntry(ctx context.Context, p util.FullPath) (entry *Entry, f
 	}
 
 	if entry == nil && (err == nil || errors.Is(err, filer_pb.ErrNotFound)) {
-		if lazy, lazyErr := f.maybeLazyFetchFromRemote(ctx, p); lazyErr != nil {
+		if lazy, lazyErr := f.maybeLazyFetchFromRemote(ctx, p); errors.Is(lazyErr, ErrLookupNeedsWrite) {
+			return nil, false, lazyErr
+		} else if lazyErr != nil {
 			glog.V(1).InfofCtx(ctx, "FindEntry lazy fetch %s: %v", p, lazyErr)
 		} else if lazy != nil {
 			return lazy, false, nil

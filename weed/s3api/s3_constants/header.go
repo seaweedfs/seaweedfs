@@ -86,6 +86,8 @@ const (
 	AmzObjectLockLegalHold       = "X-Amz-Object-Lock-Legal-Hold"
 	AmzBypassGovernanceRetention = "X-Amz-Bypass-Governance-Retention"
 
+	AmzSkipDestinationValidation = "X-Amz-Skip-Destination-Validation"
+
 	// S3 checksum headers
 	AmzChecksumAlgorithm    = "X-Amz-Checksum-Algorithm"
 	AmzChecksumCRC32        = "X-Amz-Checksum-Crc32"

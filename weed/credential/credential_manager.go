@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/iam_pb"
@@ -14,7 +15,6 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"github.com/seaweedfs/seaweedfs/weed/wdclient"
 	"google.golang.org/grpc"
-	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -383,8 +383,7 @@ func (cm *CredentialManager) LoadS3ConfigFile(path string) error {
 		return fmt.Errorf("read %s: %w", path, err)
 	}
 	config := &iam_pb.S3ApiConfiguration{}
-	opts := protojson.UnmarshalOptions{DiscardUnknown: true, AllowPartial: true}
-	if err := opts.Unmarshal(content, config); err != nil {
+	if err := filer.ParseS3ConfigurationFromBytes(content, config); err != nil {
 		return fmt.Errorf("parse %s: %w", path, err)
 	}
 	for _, ident := range config.Identities {

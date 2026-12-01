@@ -61,6 +61,11 @@ type fakeVolumeServer struct {
 	// httpDeletedFids records the fids the gateway's own cleanup DELETEs over
 	// HTTP (a failed chunk write), as opposed to BatchDelete's orphan cleanup.
 	httpDeletedFids []string
+	// beforeRead and beforeStore run when a chunk GET arrives and after a
+	// chunk POST has read its body (before the chunk is stored), letting a
+	// test order or hold the legs of a concurrent copy. Set before use.
+	beforeRead  func(fid string)
+	beforeStore func(fid string)
 }
 
 func (f *fakeVolumeServer) BatchDelete(_ context.Context, req *volume_server_pb.BatchDeleteRequest) (*volume_server_pb.BatchDeleteResponse, error) {
@@ -100,6 +105,9 @@ func startFakeVolumeServer(t *testing.T) *fakeVolumeServer {
 			return
 		}
 		if r.Method == http.MethodGet {
+			if v.beforeRead != nil {
+				v.beforeRead(fid)
+			}
 			v.mu.Lock()
 			data, ok := v.stored[fid]
 			v.mu.Unlock()
@@ -162,6 +170,9 @@ func startFakeVolumeServer(t *testing.T) *fakeVolumeServer {
 			v.uploadsCancelled++
 			v.mu.Unlock()
 			return
+		}
+		if v.beforeStore != nil && r.Method == http.MethodPost {
+			v.beforeStore(fid)
 		}
 		v.mu.Lock()
 		v.stored[fid] = data

@@ -1141,6 +1141,8 @@ impl VolumeServer for VolumeGrpcService {
         self.state.check_maintenance()?;
         let req = request.into_inner();
         let mut results = Vec::new();
+        let mut replica_errs: std::collections::HashMap<u32, Result<(), String>> =
+            std::collections::HashMap::new();
 
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -1161,6 +1163,23 @@ impl VolumeServer for VolumeGrpcService {
                     continue;
                 }
             };
+
+            let vid = file_id.volume_id.0;
+            if !req.skip_replica_check && !replica_errs.contains_key(&vid) {
+                let checked =
+                    crate::server::handlers::check_delete_replicas(&self.state, vid).await;
+                replica_errs.insert(vid, checked);
+            }
+            if let Some(Err(e)) = replica_errs.get(&vid) {
+                results.push(volume_server_pb::DeleteResult {
+                    file_id: fid_str.clone(),
+                    status: 503,
+                    error: e.clone(),
+                    size: 0,
+                    version: 0,
+                });
+                continue;
+            }
 
             let mut n = Needle {
                 id: file_id.key,
@@ -15032,6 +15051,7 @@ mod tests {
                 file_ids: vec![fid.to_string()],
                 skip_cookie_check,
                 fsync: false,
+                skip_replica_check: false,
             }))
             .await
             .unwrap()
@@ -15051,6 +15071,7 @@ mod tests {
                 file_ids: vec![fid.to_string()],
                 skip_cookie_check: true,
                 fsync: false,
+                skip_replica_check: false,
             }))
             .await
             .expect_err("a server in maintenance mode must refuse a batch delete");
@@ -15102,6 +15123,120 @@ mod tests {
         );
     }
 
+    /// Go's TestBatchDelete_WaitsForEveryReplica: a replica the master no
+    /// longer lists would miss the delete, so the delete waits for it.
+    #[tokio::test]
+    async fn test_batch_delete_waits_for_every_replica() {
+        let (service, _tmp) = make_local_service_with_volume("", None);
+        {
+            let mut store = service.state.store.write().unwrap();
+            store
+                .add_volume(
+                    VolumeId(2),
+                    DiskType::HardDrive,
+                    &VolumeSpec {
+                        replica_placement: Some(
+                            crate::storage::super_block::ReplicaPlacement::from_string("001")
+                                .unwrap(),
+                        ),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            let mut n = Needle {
+                id: NeedleId(1),
+                cookie: Cookie(0x3344),
+                data: b"hello".to_vec(),
+                data_size: 5,
+                ..Needle::default()
+            };
+            store
+                .write_volume_needle(VolumeId(2), &mut n, false)
+                .unwrap();
+            for id in [2, 3] {
+                let mut n = Needle {
+                    id: NeedleId(id),
+                    cookie: Cookie(0x3344),
+                    data: b"hello".to_vec(),
+                    data_size: 5,
+                    ..Needle::default()
+                };
+                store
+                    .write_volume_needle(VolumeId(2), &mut n, false)
+                    .unwrap();
+            }
+        }
+
+        let urls = Arc::new(std::sync::Mutex::new(vec!["127.0.0.1:1"]));
+        let min_writable_copies = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        *service.state.current_master_url.write().await =
+            crate::server::handlers::tests::spawn_lookup_master({
+                let urls = urls.clone();
+                let min_writable_copies = min_writable_copies.clone();
+                move |vid| {
+                    let locations = urls
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .map(|url| master_pb::Location {
+                            url: url.to_string(),
+                            ..Default::default()
+                        })
+                        .collect();
+                    let mut answer =
+                        crate::server::handlers::tests::lookup_answer(vid, locations, "");
+                    answer.volume_id_locations[0].min_writable_copies =
+                        min_writable_copies.load(std::sync::atomic::Ordering::SeqCst);
+                    Ok(answer)
+                }
+            })
+            .await;
+
+        let service = &service;
+        let delete = |id: u64| async move {
+            let fid = needle::FileId::new(VolumeId(2), NeedleId(id), Cookie(0x3344)).to_string();
+            let resp = service
+                .batch_delete(Request::new(volume_server_pb::BatchDeleteRequest {
+                    file_ids: vec![fid],
+                    skip_cookie_check: true,
+                    fsync: false,
+                    skip_replica_check: id == 3,
+                }))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(resp.results.len(), 1, "{:?}", resp.results);
+            (resp.results[0].status, resp.results[0].error.clone())
+        };
+
+        let (status, error) = delete(1).await;
+        assert_eq!(status, 503, "{error}");
+        assert!(error.contains("replication copy count"), "{error}");
+        {
+            let store = service.state.store.read().unwrap();
+            let (_, v) = store.find_volume(VolumeId(2)).unwrap();
+            let mut n = Needle {
+                id: NeedleId(1),
+                ..Needle::default()
+            };
+            v.read_needle(&mut n)
+                .expect("needle deleted while a replica was offline");
+        }
+
+        let (status, error) = delete(3).await;
+        assert_eq!(status, 202, "a delete skipping the replica check: {error}");
+
+        urls.lock().unwrap().push("127.0.0.2:8080");
+        let (status, error) = delete(1).await;
+        assert_eq!(status, 202, "{error}");
+
+        // a volume grown degraded is complete with the copies the master asks for
+        urls.lock().unwrap().pop();
+        min_writable_copies.store(1, std::sync::atomic::Ordering::SeqCst);
+        let (status, error) = delete(2).await;
+        assert_eq!(status, 202, "{error}");
+    }
+
     /// Go's TestBatchDeleteFsyncsOnlyWhenAsked.
     #[tokio::test]
     async fn test_batch_delete_fsyncs_only_when_asked() {
@@ -15133,6 +15268,7 @@ mod tests {
                     file_ids: vec![fid.to_string()],
                     skip_cookie_check: true,
                     fsync,
+                    skip_replica_check: false,
                 }))
                 .await
                 .unwrap()
@@ -16320,6 +16456,7 @@ mod tests {
                 file_ids: vec![fid.to_string()],
                 skip_cookie_check: false,
                 fsync: false,
+                skip_replica_check: false,
             }))
             .await
             .unwrap()
@@ -16403,6 +16540,7 @@ mod tests {
                 file_ids: vec![fid.to_string()],
                 skip_cookie_check: false,
                 fsync: false,
+                skip_replica_check: false,
             }))
             .await
             .unwrap()
@@ -17525,6 +17663,7 @@ mod tests {
                 file_ids: vec!["1,b00003344".to_string()],
                 skip_cookie_check: false,
                 fsync: false,
+                skip_replica_check: false,
             })
         };
 
@@ -17575,6 +17714,7 @@ mod tests {
                     file_ids: vec!["2,b00003344".to_string()],
                     skip_cookie_check,
                     fsync: false,
+                    skip_replica_check: false,
                 }))
                 .await
                 .unwrap()

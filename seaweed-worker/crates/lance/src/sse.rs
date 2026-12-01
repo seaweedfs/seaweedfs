@@ -20,6 +20,8 @@ use hkdf::Hkdf;
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
 use sw_client::ChunkDecoder;
+
+use crate::digest::ContentDigest;
 use sw_client::filer_pb::{Entry, FileChunk};
 
 type Aes256Ctr = ctr::Ctr128BE<aes::Aes256>;
@@ -332,6 +334,9 @@ impl ObjectKey {
 /// records about them.
 pub struct EncodedChunk {
     pub data: Vec<u8>,
+    /// The chunk's ETag: the digest of its bytes before the volume encryption,
+    /// as Go's uploader records it under cipher.
+    pub e_tag: String,
     pub cipher_key: Vec<u8>,
     pub sse_type: i32,
     pub sse_metadata: Vec<u8>,
@@ -348,6 +353,7 @@ pub struct EntryEncoder {
     keys: Arc<SseS3Keys>,
     object: Option<(ObjectKey, String)>,
     cipher: bool,
+    digest: ContentDigest,
 }
 
 fn key_id() -> String {
@@ -355,7 +361,12 @@ fn key_id() -> String {
 }
 
 impl EntryEncoder {
-    pub fn new(keys: Arc<SseS3Keys>, sse_s3: bool, cipher: bool) -> Result<Self> {
+    pub fn new(
+        keys: Arc<SseS3Keys>,
+        sse_s3: bool,
+        cipher: bool,
+        digest: ContentDigest,
+    ) -> Result<Self> {
         let object = if sse_s3 {
             if !keys.configured() {
                 bail!(
@@ -370,6 +381,7 @@ impl EntryEncoder {
             keys,
             object,
             cipher,
+            digest,
         })
     }
 
@@ -390,6 +402,7 @@ impl EntryEncoder {
             }
             None => (0, Vec::new()),
         };
+        let e_tag = BASE64_STANDARD.encode(self.digest.sum(&data));
         let (data, cipher_key) = if self.cipher {
             encrypt_chunk(&data)
         } else {
@@ -397,6 +410,7 @@ impl EntryEncoder {
         };
         Ok(EncodedChunk {
             data,
+            e_tag,
             cipher_key,
             sse_type,
             sse_metadata,

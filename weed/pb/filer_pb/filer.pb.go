@@ -1992,8 +1992,11 @@ type ObjectTransactionResponse struct {
 	Error          string                 `protobuf:"bytes,1,opt,name=error,proto3" json:"error,omitempty"`
 	ErrorCode      FilerError             `protobuf:"varint,2,opt,name=error_code,json=errorCode,proto3,enum=filer_pb.FilerError" json:"error_code,omitempty"`
 	FailedMutation *int32                 `protobuf:"varint,3,opt,name=failed_mutation,json=failedMutation,proto3,oneof" json:"failed_mutation,omitempty"` // index of the mutation that failed (its condition or its apply); unset when the request-level condition failed
-	unknownFields  protoimpl.UnknownFields
-	sizeCache      protoimpl.SizeCache
+	// filer log position stamped under the lock after the last mutation
+	// committed; 0 when the transaction was refused or failed
+	LogTsNs       int64 `protobuf:"varint,4,opt,name=log_ts_ns,json=logTsNs,proto3" json:"log_ts_ns,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *ObjectTransactionResponse) Reset() {
@@ -2043,6 +2046,13 @@ func (x *ObjectTransactionResponse) GetErrorCode() FilerError {
 func (x *ObjectTransactionResponse) GetFailedMutation() int32 {
 	if x != nil && x.FailedMutation != nil {
 		return *x.FailedMutation
+	}
+	return 0
+}
+
+func (x *ObjectTransactionResponse) GetLogTsNs() int64 {
+	if x != nil {
+		return x.LogTsNs
 	}
 	return 0
 }
@@ -7691,12 +7701,13 @@ const file_filer_proto_rawDesc = "" +
 	"request_id\x18\t \x01(\tR\trequestId\x12*\n" +
 	"\x11condition_alt_key\x18\n" +
 	" \x01(\tR\x0fconditionAltKey\x120\n" +
-	"\x14condition_prefer_alt\x18\v \x01(\bR\x12conditionPreferAlt\"\xa8\x01\n" +
+	"\x14condition_prefer_alt\x18\v \x01(\bR\x12conditionPreferAlt\"\xc4\x01\n" +
 	"\x19ObjectTransactionResponse\x12\x14\n" +
 	"\x05error\x18\x01 \x01(\tR\x05error\x123\n" +
 	"\n" +
 	"error_code\x18\x02 \x01(\x0e2\x14.filer_pb.FilerErrorR\terrorCode\x12,\n" +
-	"\x0ffailed_mutation\x18\x03 \x01(\x05H\x00R\x0efailedMutation\x88\x01\x01B\x12\n" +
+	"\x0ffailed_mutation\x18\x03 \x01(\x05H\x00R\x0efailedMutation\x88\x01\x01\x12\x1a\n" +
+	"\tlog_ts_ns\x18\x04 \x01(\x03R\alogTsNsB\x12\n" +
 	"\x10_failed_mutation\"\xa1\x01\n" +
 	"\x0ePosixLockRange\x12\x14\n" +
 	"\x05start\x18\x01 \x01(\x04R\x05start\x12\x10\n" +

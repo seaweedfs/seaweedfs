@@ -64,13 +64,22 @@ type MessageQueueBroker struct {
 	lockAsBalancer atomic.Pointer[cluster.LiveLock]
 	balancerSettle balancerSettle
 	balancerRing   lockRing
+
+	// new generations saved to topic.conf that their leaders have not taken yet
+	pendingGenerations pendingGenerations
+	generationsPending chan struct{}
+
 	// TODO: Add native offset management to broker
 	// ASSUMPTION: BrokerOffsetManager handles all partition offset assignment
 	offsetManager  *BrokerOffsetManager
 	SubCoordinator *sub_coordinator.SubCoordinator
 	// Removed gatewayRegistry - no longer needed
 	accessLock sync.Mutex
-	fca        *filer_client.FilerClientAccessor
+	// stops the renewals of each stale copy's fence while its last flush lands; guarded by accessLock
+	retiringFences map[*topic.LocalPartition]func()
+	// orders read-modify-writes of topic.conf, all of which run on the balancer
+	topicConfLock topicConfMutex
+	fca           *filer_client.FilerClientAccessor
 	// Unified topic cache for both existence and configuration
 	// Caches topic config (positive: conf != nil) and non-existence (negative: conf == nil)
 	// Eliminates 60% CPU overhead from repeated filer reads and JSON unmarshaling
@@ -137,6 +146,7 @@ func NewMessageBroker(option *MessageQueueBrokerOption, grpcDialOption grpc.Dial
 		mqBroker.balancerRing.reset()
 	})
 	pubBalancer.OnPartitionChange = mqBroker.SubCoordinator.OnPartitionChange
+	mqBroker.generationsPending = make(chan struct{}, 1)
 
 	go mqBroker.MasterClient.KeepConnectedToMaster(ctx)
 
@@ -156,6 +166,8 @@ func NewMessageBroker(option *MessageQueueBrokerOption, grpcDialOption grpc.Dial
 	glog.V(0).Info("Started idle partition cleanup task (check: 1m, timeout: 5m)")
 
 	go mqBroker.joinBalancer()
+	go mqBroker.loopPurgeRetention()
+	go mqBroker.loopRepairAssignments()
 
 	return mqBroker, nil
 }
