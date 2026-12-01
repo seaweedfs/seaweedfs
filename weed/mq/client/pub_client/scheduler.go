@@ -17,6 +17,7 @@ const (
 	maxBufferedMessages = 1024 // per partition, queued plus sent but not yet acked
 	lookupMinBackoff    = 100 * time.Millisecond
 	lookupMaxBackoff    = 5 * time.Second
+	lookupTimeout       = 10 * time.Second // per broker, so a stalled one does not hold up the next
 )
 
 // EachPartitionPublishJob owns one partition's queue and unacked messages across
@@ -43,6 +44,16 @@ func (p *TopicPublisher) startSchedulerThread(wg *sync.WaitGroup) {
 
 	glog.V(0).Infof("start scheduler thread for topic %s", p.config.Topic)
 
+	lookupCtx, cancelLookups := context.WithCancel(context.Background())
+	defer cancelLookups()
+	go func() {
+		select {
+		case <-p.stopped:
+			cancelLookups()
+		case <-lookupCtx.Done():
+		}
+	}()
+
 	ready := false
 	var backoff time.Duration
 	for {
@@ -56,7 +67,7 @@ func (p *TopicPublisher) startSchedulerThread(wg *sync.WaitGroup) {
 		}
 		backoff = min(max(2*backoff, lookupMinBackoff), lookupMaxBackoff)
 
-		assignments, err := p.doLookupTopicPartitions()
+		assignments, err := p.doLookupTopicPartitions(lookupCtx)
 		if err != nil {
 			glog.Errorf("lookup topic %s: %v", p.config.Topic, err)
 			continue
@@ -395,7 +406,7 @@ func (p *TopicPublisher) doConfigureTopic() (err error) {
 	return nil
 }
 
-func (p *TopicPublisher) doLookupTopicPartitions() (assignments []*mq_pb.BrokerPartitionAssignment, err error) {
+func (p *TopicPublisher) doLookupTopicPartitions(ctx context.Context) (assignments []*mq_pb.BrokerPartitionAssignment, err error) {
 	if len(p.config.Brokers) == 0 {
 		return nil, fmt.Errorf("lookup found no bootstrap brokers")
 	}
@@ -405,7 +416,9 @@ func (p *TopicPublisher) doLookupTopicPartitions() (assignments []*mq_pb.BrokerP
 			brokerAddress,
 			p.grpcDialOption,
 			func(client mq_pb.SeaweedMessagingClient) error {
-				lookupResp, err := client.LookupTopicBrokers(context.Background(),
+				ctx, cancel := context.WithTimeout(ctx, lookupTimeout)
+				defer cancel()
+				lookupResp, err := client.LookupTopicBrokers(ctx,
 					&mq_pb.LookupTopicBrokersRequest{
 						Topic: p.config.Topic.ToPbTopic(),
 					})

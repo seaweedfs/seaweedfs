@@ -30,6 +30,8 @@ type fakeBroker struct {
 	breakStream func(n int) (receive, ack int, ok bool)
 	// ackGate, when set, holds every ack until it is closed.
 	ackGate chan struct{}
+	// stallLookup, when set, holds lookup n (0-based) until the caller gives up.
+	stallLookup func(n int) bool
 
 	mu        sync.Mutex
 	lookups   int
@@ -60,8 +62,13 @@ func (fb *fakeBroker) ConfigureTopic(ctx context.Context, req *mq_pb.ConfigureTo
 
 func (fb *fakeBroker) LookupTopicBrokers(ctx context.Context, req *mq_pb.LookupTopicBrokersRequest) (*mq_pb.LookupTopicBrokersResponse, error) {
 	fb.mu.Lock()
+	n := fb.lookups
 	fb.lookups++
 	fb.mu.Unlock()
+	if fb.stallLookup != nil && fb.stallLookup(n) {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
 	return &mq_pb.LookupTopicBrokersResponse{
 		Topic: req.Topic,
 		BrokerPartitionAssignments: []*mq_pb.BrokerPartitionAssignment{{
@@ -349,5 +356,34 @@ func TestShutdownGivesUpAfterFlushTimeout(t *testing.T) {
 		}
 	case <-time.After(10 * time.Second):
 		t.Fatal("shutdown did not give up after the flush timeout")
+	}
+}
+
+func TestShutdownCancelsAStalledLookup(t *testing.T) {
+	saved := flushTimeout
+	flushTimeout = 300 * time.Millisecond
+	defer func() { flushTimeout = saved }()
+
+	fb := startFakeBroker(t, &fakeBroker{
+		breakStream: func(n int) (int, int, bool) { return 1, 0, true },
+		stallLookup: func(n int) bool { return n > 0 },
+	})
+	publisher := newTestPublisher(t, fb)
+	if err := publisher.Publish([]byte(testKey(0)), []byte("v")); err != nil {
+		t.Fatalf("publish: %v", err)
+	}
+	waitFor(t, "a second lookup", func() bool {
+		lookups, _ := fb.counts()
+		return lookups >= 2
+	})
+	done := make(chan error, 1)
+	go func() { done <- publisher.Shutdown() }()
+	select {
+	case err := <-done:
+		if err == nil || !strings.Contains(err.Error(), "1 messages not acknowledged") {
+			t.Fatalf("shutdown should report 1 unacked message, got %v", err)
+		}
+	case <-time.After(lookupTimeout / 2):
+		t.Fatal("shutdown waited on a stalled lookup")
 	}
 }
