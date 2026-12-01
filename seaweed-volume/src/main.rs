@@ -57,7 +57,8 @@ fn main() {
         .init();
 
     let config = config::parse_cli();
-    install_crypto_provider_for_fips_mode(&config.security_file);
+    install_crypto_provider_for_fips_mode(&config);
+    check_jwt_keys_for_fips_mode(&config);
     seaweed_volume::server::server_stats::init_process_start();
     #[cfg(unix)]
     let cpu_profile = match CpuProfileSession::start(&config) {
@@ -105,8 +106,10 @@ fn main() {
 /// Resolves the FIPS mode from `fips.mode` or `WEED_FIPS_MODE`, logs it and
 /// installs the matching rustls provider before anything builds TLS; exits
 /// when the value is unknown.
-fn install_crypto_provider_for_fips_mode(security_file: &str) {
-    let installed = config::resolve_fips_setting(security_file)
+fn install_crypto_provider_for_fips_mode(config: &config::VolumeServerConfig) {
+    let installed = config
+        .fips_setting
+        .clone()
         .map_err(|e| e.to_string())
         .and_then(|setting| {
             seaweed_common::tls::install_process_provider(setting.mode)
@@ -123,6 +126,32 @@ fn install_crypto_provider_for_fips_mode(security_file: &str) {
             error!("{}", e);
             std::process::exit(1);
         }
+    }
+}
+
+/// Checks the JWT HMAC signing keys from security.toml and their WEED_
+/// variables for a length of at least 14 characters, as FIPS 140 requires.
+/// Under `fips.mode = strict`, if any of them is shorter, it logs an error
+/// naming each such setting and its length and exits the server with status 1.
+/// In any other mode the server starts, and each such key except a
+/// `previous_key` gets a warning that strict mode would refuse it.
+fn check_jwt_keys_for_fips_mode(config: &config::VolumeServerConfig) {
+    use seaweed_common::jwt_keys;
+    let mode = seaweed_common::fips::process_mode();
+    let file = &config.security_file_name;
+    for (setting, key) in &config.jwt_keys {
+        if let Some(warning) = jwt_keys::short_key_warning(mode, file, setting, key) {
+            warn!("{}", warning);
+        }
+    }
+    let keys: Vec<(&str, &[u8])> = config
+        .jwt_keys
+        .iter()
+        .map(|(setting, key)| (*setting, key.as_slice()))
+        .collect();
+    if let Some(short) = jwt_keys::short_keys(mode, &keys) {
+        error!("{}", jwt_keys::startup_refusal(file, &short));
+        std::process::exit(1);
     }
 }
 
