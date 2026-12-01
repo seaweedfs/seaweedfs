@@ -232,9 +232,12 @@ func TestReadFromDiskResumesPastManyLaterSortingFiles(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
 		first time.Time
+		// the earlier file predates recorded message times
+		older bool
 	}{
-		{"names clamped to a slow leader's later second", second.Add(-time.Minute)},
-		{"messages overlapping in one second", second.Add(100 * time.Millisecond)},
+		{"names clamped to a slow leader's later second", second.Add(-time.Minute), false},
+		{"messages overlapping in one second", second.Add(100 * time.Millisecond), false},
+		{"names clamped after a file without its message times", second.Add(-time.Minute), true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			timeAttrs := func(minTs, maxTs time.Time) map[string][]byte {
@@ -245,7 +248,11 @@ func TestReadFromDiskResumesPastManyLaterSortingFiles(t *testing.T) {
 			}
 			volume := serveChunks(t, map[string][]byte{"/3,01": logChunk(t, second.UnixNano(), second.Add(4*time.Second).UnixNano())})
 			a := volume.file(topic.LogFileName(second, 0), "3,01")
-			a.Extended = timeAttrs(second, second.Add(4*time.Second))
+			if tc.older {
+				a.Name = second.Format(topic.TIME_FORMAT)
+			} else {
+				a.Extended = timeAttrs(second, second.Add(4*time.Second))
+			}
 			files := []*filer_pb.Entry{a}
 			for i := range logFileIndexStride + 6 {
 				ts := tc.first.Add(time.Duration(i) * time.Millisecond)

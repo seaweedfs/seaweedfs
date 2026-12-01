@@ -65,11 +65,13 @@ func (x *logFileIndex) add(entries []*filer_pb.Entry) {
 			x.maxOffset = max(x.maxOffset, maxOffset)
 		}
 		if x.open {
-			// a file without its last message time was named by its first, before any name was
-			// moved later, and ended before the next file began
+			// a file without its last message time was named by its first and ended before the
+			// next file began, which only a next name not moved later than its messages tells
 			nameEndTsNs := int64(math.MaxInt64)
 			if nameTime, err := topic.ParseLogFileTime(entry.Name); err == nil {
-				nameEndTsNs = nameTime.Add(time.Second).UnixNano() - 1
+				if firstTsNs, ok := logFileTsNs(entry, mq.ExtendedAttrTimestampMin); !ok || firstTsNs >= nameTime.UnixNano() {
+					nameEndTsNs = nameTime.Add(time.Second).UnixNano() - 1
+				}
 			}
 			x.lastTsNs, x.open = max(x.lastTsNs, nameEndTsNs), false
 		}
