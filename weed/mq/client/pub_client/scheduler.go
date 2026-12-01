@@ -6,6 +6,7 @@ import (
 	"io"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
@@ -27,6 +28,7 @@ type EachPartitionPublishJob struct {
 	inputQueue  chan *mq_pb.DataMessage
 	slots       chan struct{}
 	enqueueLock sync.Mutex
+	accepted    atomic.Int64 // data messages enqueued and not yet acked
 
 	inflightLock sync.Mutex
 	inflight     []*mq_pb.DataMessage // sent but not acked, in send order
@@ -351,6 +353,7 @@ func (job *EachPartitionPublishJob) ack(tsNs int64) bool {
 	for n < len(job.inflight) && job.inflight[n].TsNs <= tsNs {
 		if job.inflight[n].Ctrl == nil {
 			<-job.slots
+			job.accepted.Add(-1)
 		}
 		job.inflight[n] = nil
 		n++
@@ -373,9 +376,9 @@ func (job *EachPartitionPublishJob) isFinished() bool {
 	return job.inputDrained && len(job.inflight) == 0
 }
 
-// unackedCount counts data messages queued or unacked; each holds a slot until acked.
+// unackedCount counts accepted data messages not yet acked, not a Publish still waiting to enqueue.
 func (job *EachPartitionPublishJob) unackedCount() int {
-	return len(job.slots)
+	return int(job.accepted.Load())
 }
 
 func (p *TopicPublisher) doConfigureTopic() (err error) {

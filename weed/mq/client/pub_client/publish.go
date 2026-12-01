@@ -49,6 +49,7 @@ func (p *TopicPublisher) doPublish(key, value []byte) error {
 	}
 	// the in-flight list matches acks by TsNs, so a partition's queue must be in TsNs order
 	job.enqueueLock.Lock()
+	job.accepted.Add(1)
 	job.inputQueue <- &mq_pb.DataMessage{
 		Key:   key,
 		Value: value,
