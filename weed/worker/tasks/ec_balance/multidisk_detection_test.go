@@ -402,44 +402,6 @@ func TestBuildBalancerTopologyKeepsSlotRemainder(t *testing.T) {
 	}
 }
 
-// A volume server in maintenance mode refuses shard copies, so balancing never
-// moves a shard to it however empty it is.
-func TestMaintenanceNodeIsNotATarget(t *testing.T) {
-	cfg := NewDefaultConfig()
-	cfg.ImbalanceThreshold = 0.0
-	specs := []nodeSpec{
-		{id: "n1", rack: "rack1", disks: map[uint32][]int{0: {0, 1, 2, 3, 4, 5, 6}, 1: {7, 8, 9, 10, 11, 12, 13}}},
-		{id: "n2", rack: "rack2", disks: map[uint32][]int{}},
-		{id: "n3", rack: "rack3", disks: map[uint32][]int{}},
-	}
-	topoInfo := buildMasterTopology("col1", 28, 50, specs)
-	for _, rack := range topoInfo.DataCenterInfos[0].RackInfos {
-		for _, dn := range rack.DataNodeInfos {
-			if dn.Id == "n2" {
-				dn.Maintenance = true
-			}
-		}
-	}
-	allowed, err := wildcard.CompileCollectionMatcher("col1")
-	if err != nil {
-		t.Fatalf("CompileCollectionMatcher: %v", err)
-	}
-	topo, _, _ := buildBalancerTopology(topoInfo, cfg, allowed)
-	moves := ecbalancer.Plan(topo, ecbalancer.Options{ImbalanceThreshold: 0.0})
-	toN3 := 0
-	for _, m := range moves {
-		if m.TargetNode == "n2" {
-			t.Fatalf("move of shard %d.%d targets n2, which is in maintenance mode", m.VolumeID, m.ShardID)
-		}
-		if m.TargetNode == "n3" {
-			toN3++
-		}
-	}
-	if toN3 == 0 {
-		t.Fatalf("expected shards to spread to n3, got moves %+v", moves)
-	}
-}
-
 // TestEmptyIndexVolumeIsNotMoved: a concentrated volume whose holders all
 // report an empty .ecx gets no moves, since every shard copy of it fails; one
 // holder with needles is enough to keep it balanced.
@@ -503,5 +465,43 @@ func TestVolumeWithPlainReplicaIsNotMoved(t *testing.T) {
 	}
 	if len(runDetection(t, withPlainReplica("other"), cfg)) == 0 {
 		t.Error("expected moves when the plain volume belongs to another collection")
+	}
+}
+
+// A volume server in maintenance mode refuses shard copies, so balancing never
+// moves a shard to it however empty it is.
+func TestMaintenanceNodeIsNotATarget(t *testing.T) {
+	cfg := NewDefaultConfig()
+	cfg.ImbalanceThreshold = 0.0
+	specs := []nodeSpec{
+		{id: "n1", rack: "rack1", disks: map[uint32][]int{0: {0, 1, 2, 3, 4, 5, 6}, 1: {7, 8, 9, 10, 11, 12, 13}}},
+		{id: "n2", rack: "rack2", disks: map[uint32][]int{}},
+		{id: "n3", rack: "rack3", disks: map[uint32][]int{}},
+	}
+	topoInfo := buildMasterTopology("col1", 28, 50, specs)
+	for _, rack := range topoInfo.DataCenterInfos[0].RackInfos {
+		for _, dn := range rack.DataNodeInfos {
+			if dn.Id == "n2" {
+				dn.Maintenance = true
+			}
+		}
+	}
+	allowed, err := wildcard.CompileCollectionMatcher("col1")
+	if err != nil {
+		t.Fatalf("CompileCollectionMatcher: %v", err)
+	}
+	topo, _, _ := buildBalancerTopology(topoInfo, cfg, allowed)
+	moves := ecbalancer.Plan(topo, ecbalancer.Options{ImbalanceThreshold: 0.0})
+	toN3 := 0
+	for _, m := range moves {
+		if m.TargetNode == "n2" {
+			t.Fatalf("move of shard %d.%d targets n2, which is in maintenance mode", m.VolumeID, m.ShardID)
+		}
+		if m.TargetNode == "n3" {
+			toN3++
+		}
+	}
+	if toN3 == 0 {
+		t.Fatalf("expected shards to spread to n3, got moves %+v", moves)
 	}
 }
