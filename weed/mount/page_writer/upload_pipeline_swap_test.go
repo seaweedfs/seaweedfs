@@ -871,3 +871,52 @@ func emptyWritableChunks(up *UploadPipeline) int {
 	}
 	return n
 }
+
+// At the shared ceiling, a file whose swap file refuses a write into its swap
+// chunk seals one of its own memory chunks and moves the swap chunk into
+// memory, as it does for a new chunk, instead of failing the write.
+func TestRefusedSwapChunkAtTheCeilingSealsAMemoryChunkOfItsFile(t *testing.T) {
+	const chunkSize = 1024
+	base := settledMemChunkCount(t)
+	limit := int(base/4) + 2
+	ceiling := int64(4 * limit)
+	var saved uploads
+	up := NewUploadPipeline(util.NewLimitedConcurrentExecutor(4), chunkSize, saved.save, limit, t.TempDir(), nil)
+	defer up.Shutdown()
+	if _, err := up.SaveDataAt([]byte("data"), 0, false, 1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := up.SaveDataAt([]byte("m"), chunkSize, true, 2); err != nil {
+		t.Fatal(err)
+	}
+	if !isMemChunk(up.writableChunks[1]) {
+		t.Fatalf("sequential chunk is %T, want a *MemChunk", up.writableChunks[1])
+	}
+	var others []*UploadPipeline
+	defer func() {
+		for _, other := range others {
+			other.Shutdown()
+		}
+	}()
+	for atomic.LoadInt64(&memChunkCounter) < ceiling {
+		other := NewUploadPipeline(util.NewLimitedConcurrentExecutor(1), chunkSize, nil, limit, unusableSwapDir(t), nil)
+		others = append(others, other)
+		if _, err := other.SaveDataAt([]byte("x"), 100, false, 1); err != nil {
+			t.Fatalf("other file %d: %v", len(others), err)
+		}
+	}
+
+	refuseSwapWrites(t, up)
+	if n, err := up.SaveDataAt([]byte("more"), 4, false, 3); err != nil || n != 4 {
+		t.Fatalf("write the swap file refuses at the ceiling = %d, %v; want 4, nil", n, err)
+	}
+	if !isMemChunk(up.writableChunks[0]) {
+		t.Errorf("chunk 0 is %T, want a *MemChunk", up.writableChunks[0])
+	}
+	up.FlushAll()
+	want := append([]byte("datamore"), make([]byte, chunkSize-8)...)
+	want = append(want, 'm')
+	if got := saved.image(chunkSize + 1); !bytes.Equal(got, want) {
+		t.Errorf("uploaded %q, want %q", got, want)
+	}
+}

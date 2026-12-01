@@ -135,6 +135,9 @@ func (up *UploadPipeline) SaveDataAt(p []byte, off int64, isSequential bool, tsN
 			if memChunk := up.swapChunkToMemoryLocked(swapChunk, logicChunkIndex); memChunk != nil {
 				pageChunk = memChunk
 				n = memChunk.WriteDataAt(p, off, tsNs)
+			} else if up.writableChunks[logicChunkIndex] != pageChunk {
+				// Sealed by another writer while a seal released the lock.
+				pageChunk = nil
 			} else if swapChunk.WrittenSize() == 0 {
 				// Created for this write, it holds nothing: drop it rather than
 				// leave an empty chunk counted against the file's bound, where
@@ -278,11 +281,19 @@ func (up *UploadPipeline) memChunksAtCeiling() bool {
 // memory chunk's upload for them, and a later seal at the index would hide its
 // bytes from readers until it had uploaded.
 //
-// It returns nil, leaving the swap chunk in place, when memory holds the shared
-// ceiling of chunks or the swap file cannot be read back either.
+// At the shared ceiling it first seals one of the file's memory chunks, as a
+// new chunk does, which releases the lock. It returns nil, leaving the swap
+// chunk in place, when the file has no memory chunk to seal or the swap file
+// cannot be read back either.
 func (up *UploadPipeline) swapChunkToMemoryLocked(swapChunk *SwapFileChunk, logicChunkIndex LogicChunkIndex) *MemChunk {
 	if up.memChunksAtCeiling() {
-		return nil
+		if !up.evictOneWritableChunkLocked(isMemChunk) {
+			return nil
+		}
+		if current := up.writableChunks[logicChunkIndex]; current != PageChunk(swapChunk) {
+			memChunk, _ := current.(*MemChunk)
+			return memChunk
+		}
 	}
 	memChunk := NewMemChunk(logicChunkIndex, up.ChunkSize)
 	if err := swapChunk.copyWrittenTo(memChunk); err != nil {
