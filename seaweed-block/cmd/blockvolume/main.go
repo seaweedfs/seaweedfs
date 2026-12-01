@@ -938,7 +938,11 @@ func runVolume(f flags, exits *processExit) int {
 				shutCancel()
 			}
 			_ = h.Close()
-			return 1
+			code, reason := durableOpenFatalExit(sErr)
+			if reason != "" {
+				return reportWorkspaceExit(workspaceExit{code: code, reason: reason, detail: "the local store was written by a newer version: run a newer binary"})
+			}
+			return code
 		case durableStartupFaulted:
 			fmt.Fprintln(os.Stderr, "blockvolume: durable recovery failed:", evidence)
 			return waitFaultedDurableRecovery(exits.done, h, status, durableProv, evidence)

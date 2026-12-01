@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/signal"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/seaweedfs/seaweed-block/core/frontend/durable"
 	"github.com/seaweedfs/seaweed-block/core/host/volume"
+	"github.com/seaweedfs/seaweed-block/core/storage"
 )
 
 const (
@@ -136,6 +138,16 @@ func reportWorkspaceExit(out workspaceExit) int {
 
 // INV-WS-STARTUP-RETRY-001: one decision combines a newer other-replica
 // authority fact and the provider's generation-bound foreign-HEAD proof.
+// durableOpenFatalExit is the exit of a fatal durable storage open: 78 with
+// reason store_format_newer for a store written by a newer format (no
+// restart can open it), else 1 as before.
+func durableOpenFatalExit(err error) (int, string) {
+	if errors.Is(err, storage.ErrStoreFormatNewer) {
+		return exitWorkspaceSuperseded, "store_format_newer"
+	}
+	return 1, ""
+}
+
 func workspaceRetryOutcome(reason string, h *volume.Host, claimSuperseded bool) workspaceExit {
 	if claimSuperseded || h.IsCurrentReplicaSuperseded() {
 		return workspaceExit{code: exitWorkspaceSuperseded, reason: "superseded"}
@@ -274,6 +286,11 @@ func chooseChunkStartupExit(e *processExit, f flags, h *volume.Host, p chunkStar
 				out.code = exitWorkspaceRevoked
 			}
 		}
+	}
+	// A HEAD written by a newer version is permanent for this binary: exit 78,
+	// never the restartable 75 (a restart reads the same HEAD again).
+	if nv, ok := p.(interface{ ChunkStartupNewerVersion(string, uint64) bool }); ok && nv.ChunkStartupNewerVersion(f.volumeID, gen) {
+		out = workspaceExit{code: exitWorkspaceSuperseded, reason: "head_newer_version", detail: "HEAD was written by a newer version: run a newer binary"}
 	}
 	if c, ok := p.(interface{ ChunkStartupCure(string, uint64) string }); ok {
 		if cure := c.ChunkStartupCure(f.volumeID, gen); cure != "" {

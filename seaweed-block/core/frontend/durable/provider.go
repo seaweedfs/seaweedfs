@@ -336,6 +336,9 @@ type volHandle struct {
 	// startupIdentityRefused is the definite full-id refusal for startupEnded.
 	// endChunkStartup is its decision writer, guarded by p.mu.
 	startupIdentityRefused bool
+	// startupNewerVersion: startupEnded's refusal was a HEAD written by a
+	// newer version (layout.ErrHeadNewerVersion). endChunkStartup writes it.
+	startupNewerVersion bool
 
 	// ImplWALStoreChunk. fresh: the local volume is new and starts from
 	// the remote HEAD. It mirrors the durable fresh marker beside the
@@ -1164,6 +1167,7 @@ func (p *DurableProvider) RecoverVolume(ctx context.Context, volumeID string) (R
 		h.startupEnded = 0
 		h.startupSuperseded = false
 		h.startupIdentityRefused = false
+		h.startupNewerVersion = false
 		p.mu.Unlock()
 	}
 	report := recoverContext(ctx, h.storage, volumeID)
