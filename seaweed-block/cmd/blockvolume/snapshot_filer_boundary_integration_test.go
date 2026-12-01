@@ -4,6 +4,7 @@ package main_test
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -37,7 +38,14 @@ type snapshotFilerBoundary struct {
 	kind, name string
 	reached    chan struct{}
 	release    chan struct{}
-	hit        bool
+	// left is closed when the held call returns, by the test's release or
+	// by its caller giving up (its context done; leftByCaller says which).
+	left         chan struct{}
+	leftByCaller bool
+	// heldCtx is the held call's own context: its caller giving up is read
+	// from it directly, not from the handler having run since.
+	heldCtx context.Context
+	hit     bool
 }
 
 func newSnapshotFilerBoundary(t *testing.T, cluster *w4WeedCluster) *snapshotFilerBoundary {
@@ -88,8 +96,33 @@ func (p *snapshotFilerBoundary) arm(kind, name string) <-chan struct{} {
 	p.kind, p.name = kind, name
 	p.reached = make(chan struct{})
 	p.release = make(chan struct{})
+	p.left = make(chan struct{})
+	p.leftByCaller = false
+	p.heldCtx = nil
 	p.hit = false
 	return p.reached
+}
+
+// stillHeld reports whether the held call is still waiting (its caller has
+// not given up), with why it left otherwise.
+func (p *snapshotFilerBoundary) stillHeld() (bool, string) {
+	p.mu.Lock()
+	left, ctx := p.left, p.heldCtx
+	p.mu.Unlock()
+	if left == nil || ctx == nil {
+		return false, "nothing was held"
+	}
+	// The call's own context first: its caller can give up before the
+	// handler is scheduled to notice, which would leave left open.
+	if err := ctx.Err(); err != nil {
+		return false, fmt.Sprintf("its caller gave up (%v)", err)
+	}
+	select {
+	case <-left:
+		return false, "it was released"
+	default:
+		return true, ""
+	}
 }
 func (p *snapshotFilerBoundary) unblock() {
 	p.mu.Lock()
@@ -118,13 +151,20 @@ func (p *snapshotFilerBoundary) after(ctx context.Context, dir string, entry *fi
 		return
 	}
 	p.hit = true
+	p.heldCtx = ctx
 	close(p.reached)
-	release := p.release
+	release, left := p.release, p.left
 	p.mu.Unlock()
+	byCaller := false
 	select {
 	case <-release:
 	case <-ctx.Done():
+		byCaller = true
 	}
+	p.mu.Lock()
+	p.leftByCaller = byCaller
+	p.mu.Unlock()
+	close(left)
 }
 func (p *snapshotFilerBoundary) head(t *testing.T) layout.Head {
 	t.Helper()
