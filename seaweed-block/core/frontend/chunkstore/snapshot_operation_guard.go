@@ -11,7 +11,7 @@ import (
 // SettleSnapshotOperationFromHead preserves the original publication facts.
 // It may run for a removal or a re-admission: the binding names the immutable
 // operation instance, while the receipt's current owner owns the CAS.
-func (s *LayoutStore) SettleSnapshotOperationFromHead(ctx context.Context, h layout.Head, name string) (SnapshotOperation, error) {
+func (s *LayoutStore) SettleSnapshotOperationFromHead(ctx context.Context, h layout.Head, name string, owner ...string) (SnapshotOperation, error) {
 	sn, ok := h.Snapshots[name]
 	if !ok || sn.Meta.Operation == nil {
 		return SnapshotOperation{}, ErrSnapshotOperationIntent
@@ -22,6 +22,9 @@ func (s *LayoutStore) SettleSnapshotOperationFromHead(ctx context.Context, h lay
 		return SnapshotOperation{}, err
 	}
 	if !found || op.Instance != b.Instance || op.Name != name {
+		return SnapshotOperation{}, ErrSnapshotOperationOwner
+	}
+	if len(owner) > 0 && op.Owner != owner[0] {
 		return SnapshotOperation{}, ErrSnapshotOperationOwner
 	}
 	if op.State == "succeeded" {

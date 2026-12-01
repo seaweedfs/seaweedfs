@@ -160,6 +160,9 @@ func chunkPostUntil(name, statusAddr, route string, timeout time.Duration, waitU
 		return chunkFail(name, stdout, stderr, ops.VolumeStatusExitInvalid, codeBadRequestCLI, err.Error(), false)
 	}
 	req.Header.Set("Content-Type", "application/json")
+	if len(admission) == 1 && admission[0] != nil {
+		req.Header.Set("Prefer", "respond-async")
+	}
 	resp, err := chunkHTTPClient.Do(req)
 	if err != nil {
 		return chunkFail(name, stdout, stderr, chunkExitFailed, codeUnavailableCLI, "blockvolume not reachable: "+err.Error(), true)

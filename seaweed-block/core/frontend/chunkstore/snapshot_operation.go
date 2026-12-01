@@ -138,7 +138,7 @@ func (s *LayoutStore) CreateSnapshotOperation(ctx context.Context, id, verb, nam
 		return op, true, nil
 	}
 	if !errors.Is(err, ErrExists) {
-		return SnapshotOperation{}, false, err
+		return SnapshotOperation{}, false, remoteErr(err,"snapshot operation metadata")
 	}
 	old, found, err := s.ReadSnapshotOperation(ctx, id, verb)
 	if err != nil {
@@ -163,7 +163,7 @@ func (s *LayoutStore) ReadSnapshotOperation(ctx context.Context, id, verb string
 		return SnapshotOperation{}, false, nil
 	}
 	if err != nil {
-		return SnapshotOperation{}, false, err
+		return SnapshotOperation{}, false, remoteErr(err,"snapshot operation metadata")
 	}
 	if e == nil || e.IsDirectory || len(e.Chunks) != 0 || len(e.Content) > maxSnapshotOperationBytes || string(e.Extended[layoutKind]) != "snapshot-operation" || string(e.Extended[layoutVolume]) != s.id.String() {
 		return SnapshotOperation{}, false, layout.ErrCorrupt
@@ -202,7 +202,7 @@ func (s *LayoutStore) AdvanceSnapshotOperation(ctx context.Context, expected Sna
 	if current.Revision == ^uint64(0) {
 		return SnapshotOperation{}, errors.New("chunkstore: operation revision exhausted")
 	}
-	allowed := state == "succeeded" || state == "refused" || state == "stalled" && current.State == "running" || state == "running" && (current.State == "accepted" || current.State == "stalled")
+	allowed := state == "succeeded" || state == "refused" || state == "stalled" && current.State == "running" || state == "running" && (current.State == "accepted" || current.State == "stalled" || current.State == "running")
 	if !allowed {
 		return SnapshotOperation{}, fmt.Errorf("chunkstore: invalid operation transition %s -> %s", current.State, state)
 	}
@@ -216,7 +216,7 @@ func (s *LayoutStore) AdvanceSnapshotOperation(ctx context.Context, expected Sna
 		}
 	}
 	next.Revision++
-	if current.State == "stalled" && state == "running" {
+	if (current.State == "stalled" || current.State == "running") && state == "running" {
 		owner, err := newSnapshotOperationToken()
 		if err != nil {
 			return SnapshotOperation{}, err
@@ -232,7 +232,7 @@ func (s *LayoutStore) AdvanceSnapshotOperation(ctx context.Context, expected Sna
 		return SnapshotOperation{}, ErrSnapshotOperationOwner
 	}
 	if err != nil {
-		return SnapshotOperation{}, err
+		return SnapshotOperation{}, remoteErr(err,"snapshot operation metadata")
 	}
 	return next, nil
 }

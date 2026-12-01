@@ -43,6 +43,7 @@ func snapshotOperationPost(ctx context.Context, addr, id string) snapshotOperati
 		return snapshotOperationAdmission{err: err}
 	}
 	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Prefer", "respond-async")
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		return snapshotOperationAdmission{err: err}

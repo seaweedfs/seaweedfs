@@ -132,3 +132,5 @@ core/frontend/chunkstore/snapshot_operation_guard.go	SnapOps.Publish
 core/frontend/chunkstore/snapshot_operation_guard.go	SnapOps.Delete
 core/host/volume/chunk_control.go	SnapOps.Start
 cmd/sw-block/snapshot_operation.go	SnapOps.Send
+core/host/volume/snapshot_operation.go	SnapOps.Start
+cmd/blockvolume/snapshot_operation_shutdown.go	SnapOps.Stall

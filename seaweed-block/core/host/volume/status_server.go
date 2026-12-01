@@ -54,7 +54,9 @@ import (
 // The server binds on a caller-supplied addr (":0" for tests);
 // the actual bound addr is available via Addr() after Start.
 type StatusServer struct {
-	view *AdapterProjectionView
+	chunkOwnerMu  sync.Mutex
+	chunkStopping bool
+	view          *AdapterProjectionView
 
 	mu              sync.Mutex
 	ln              net.Listener
@@ -431,6 +433,9 @@ func (s *StatusServer) externalAccessAllowed() bool {
 
 // Close gracefully shuts the server down. Idempotent.
 func (s *StatusServer) Close(ctx context.Context) error {
+	if err := s.StopSnapshotOperations(ctx); err != nil {
+		return err
+	}
 	s.mu.Lock()
 	srv := s.srv
 	s.srv = nil
@@ -995,3 +1000,22 @@ func isLoopbackRemote(remote string) bool {
 // frontend.Projection; existing clients can still decode /status into
 // frontend.Projection because json.Decoder ignores unknown fields.
 var _ = StatusProjection{Projection: frontend.Projection{}}
+
+// StopSnapshotOperations cancels and joins the workers before their provider
+// is closed, while leaving the status listener available during the drain.
+// A nil status owner has no borrowed workers.
+func (s *StatusServer) StopSnapshotOperations(ctx context.Context) error {
+	if s == nil {
+		return nil
+	}
+	s.chunkOwnerMu.Lock()
+	defer s.chunkOwnerMu.Unlock()
+	s.chunkStopping = true
+	s.mu.Lock()
+	ctl := s.chunkControl
+	s.mu.Unlock()
+	if executor, ok := ctl.(snapshotOperationExecutor); ok {
+		return executor.closeSnapshotOperations(ctx)
+	}
+	return nil
+}

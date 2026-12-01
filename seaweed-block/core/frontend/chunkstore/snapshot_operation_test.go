@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/filerpb"
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/layout"
 	"reflect"
 	"strings"
@@ -102,5 +103,59 @@ func TestSnapshotOperationBindingCanonicalRoundTrip(t *testing.T) {
 	h.Version = 0
 	if _, err := h.Encode(); err == nil {
 		t.Fatal("operation binding accepted under old HEAD format")
+	}
+}
+
+// These faults are at the filer boundary: one applied write loses its reply,
+// or a lookup fails operationally. Neither is evidence of a definitive refusal.
+type operationReplyFiler struct {
+	Filer
+	failLookup bool
+	loseCreate bool
+	fault      error
+}
+
+func (f *operationReplyFiler) LookupEntry(ctx context.Context, dir, name string) (*filerpb.Entry, error) {
+	if f.failLookup {
+		return nil, f.fault
+	}
+	return f.Filer.LookupEntry(ctx, dir, name)
+}
+func (f *operationReplyFiler) CreateEntry(ctx context.Context, dir string, e *filerpb.Entry, exclusive bool) error {
+	if err := f.Filer.CreateEntry(ctx, dir, e, exclusive); err != nil {
+		return err
+	}
+	if f.loseCreate && string(e.Extended[layoutKind]) == "snapshot-operation" {
+		f.loseCreate = false
+		return f.fault
+	}
+	return nil
+}
+
+func TestSnapshotOperationFilerFailuresAreRetryableWithoutNewIntent(t *testing.T) {
+	ctx := context.Background()
+	_, _, original, _ := cleanFixture(t)
+	f := &operationReplyFiler{Filer: original.f, fault: errors.New("lost filer response"), loseCreate: true}
+	s, err := NewLayoutStore(f, original.b, original.root, original.id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, created, err := s.CreateSnapshotOperation(ctx, "lost-admission", "create", "daily", strings.Repeat("a", 64))
+	var remote *CatalogError
+	if created || !errors.As(err, &remote) || !remote.Retryable || remote.Code != CodeRemoteUnavailable {
+		t.Fatalf("unknown admission was not retryable: created=%v err=%v", created, err)
+	}
+	stored, found, err := s.ReadSnapshotOperation(ctx, "lost-admission", "create")
+	if err != nil || !found {
+		t.Fatal(err)
+	}
+	replay, created, err := s.CreateSnapshotOperation(ctx, "lost-admission", "create", "daily", strings.Repeat("a", 64))
+	if err != nil || created || replay.Instance != stored.Instance || replay.Owner != stored.Owner {
+		t.Fatalf("lost-answer retry admitted another intent: created=%v replay=%+v err=%v", created, replay, err)
+	}
+	f.failLookup = true
+	_, _, err = s.ReadSnapshotOperation(ctx, "lost-admission", "create")
+	if !errors.As(err, &remote) || !remote.Retryable || remote.Code != CodeRemoteUnavailable {
+		t.Fatalf("operational lookup was not retryable: %v", err)
 	}
 }

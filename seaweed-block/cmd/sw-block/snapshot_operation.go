@@ -14,10 +14,11 @@ import (
 )
 
 type snapshotCLIAnswer struct {
-	ID     string          `json:"operation_id"`
-	State  string          `json:"state"`
-	Result json.RawMessage `json:"result,omitempty"`
-	Code   string          `json:"code,omitempty"`
+	ID      string          `json:"operation_id"`
+	State   string          `json:"state"`
+	Result  json.RawMessage `json:"result,omitempty"`
+	Message string          `json:"message,omitempty"`
+	Code    string          `json:"code,omitempty"`
 }
 
 type snapshotCLIAdmission struct {
@@ -98,7 +99,11 @@ func chunkObserveSnapshot(addr string, timeout time.Duration, body map[string]an
 			}
 			return 0
 		case "refused":
-			return chunkFail("snapshot", stdout, stderr, chunkExitFailed, current.Code, "snapshot operation refused", false)
+			message := current.Message
+			if message == "" {
+				message = "snapshot operation refused"
+			}
+			return chunkFail("snapshot", stdout, stderr, chunkExitFailed, current.Code, message, false)
 		case "stalled":
 			return chunkFail("snapshot", stdout, stderr, chunkExitFailed, "no_progress", "snapshot stalled; repeat with --request-id "+a.Answer.ID, true)
 		case "accepted", "running":
