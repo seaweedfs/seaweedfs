@@ -30,6 +30,8 @@ type fakeBroker struct {
 	breakStream func(n int) (receive, ack int, ok bool)
 	// ackGate, when set, holds every ack until it is closed.
 	ackGate chan struct{}
+	// receivedData observes each copy as it arrives, before any acknowledgment.
+	receivedData chan *mq_pb.DataMessage
 	// stallLookup, when set, holds lookup n (0-based) until the caller gives up.
 	stallLookup func(n int) bool
 
@@ -151,6 +153,9 @@ func (fb *fakeBroker) PublishMessage(stream mq_pb.SeaweedMessaging_PublishMessag
 		fb.mu.Lock()
 		fb.perStream[n] = append(fb.perStream[n], string(data.Key))
 		fb.mu.Unlock()
+		if fb.receivedData != nil {
+			fb.receivedData <- data
+		}
 		received++
 		if breaks && received > ackLimit {
 			if received >= receive {
@@ -230,6 +235,48 @@ func TestPublisherLooksUpAgainAfterStreamFailure(t *testing.T) {
 	waitFor(t, "the message to be stored", func() bool {
 		return fb.storedKeys()[testKey(0)] > 0
 	})
+}
+
+func TestPublisherResendsOriginalBytesAfterCallerReusesBuffers(t *testing.T) {
+	reconnect := make(chan struct{})
+	allowReconnect := sync.OnceFunc(func() { close(reconnect) })
+	received := make(chan *mq_pb.DataMessage, 2)
+	fb := startFakeBroker(t, &fakeBroker{
+		receivedData: received,
+		breakStream: func(n int) (int, int, bool) {
+			if n == 1 {
+				<-reconnect
+			}
+			return 1, 0, n == 0
+		},
+	})
+	publisher := newTestPublisher(t, fb)
+	defer allowReconnect()
+
+	key, value := []byte("key"), []byte("value")
+	if err := publisher.Publish(key, value); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-received:
+	case <-time.After(10 * time.Second):
+		t.Fatal("first stream did not receive the message")
+	}
+	copy(key, "new")
+	copy(value, "other")
+	allowReconnect()
+
+	if err := publisher.Shutdown(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case replay := <-received:
+		if string(replay.Key) != "key" || string(replay.Value) != "value" {
+			t.Fatalf("resend carried key %q, value %q", replay.Key, replay.Value)
+		}
+	default:
+		t.Fatal("no resend on replacement stream")
+	}
 }
 
 func TestPublisherResendsUnackedInOrder(t *testing.T) {

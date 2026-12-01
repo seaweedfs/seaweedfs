@@ -1,6 +1,7 @@
 package pub_client
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"sync/atomic"
@@ -51,8 +52,9 @@ func (p *TopicPublisher) doPublish(key, value []byte) error {
 	job.enqueueLock.Lock()
 	job.accepted.Add(1)
 	job.inputQueue <- &mq_pb.DataMessage{
-		Key:   key,
-		Value: value,
+		// The caller may reuse its buffers while this message awaits a retry.
+		Key:   bytes.Clone(key),
+		Value: bytes.Clone(value),
 		TsNs:  p.nextTsNs(),
 	}
 	job.enqueueLock.Unlock()
