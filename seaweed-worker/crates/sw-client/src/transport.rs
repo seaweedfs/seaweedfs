@@ -980,6 +980,37 @@ AAAA
         );
     }
 
+    /// Reads one HTTP request from `socket`, however TCP splits it: the head up
+    /// to its blank line, then as many body bytes as its Content-Length says.
+    /// Returns the head.
+    async fn read_request_head_and_body(socket: &mut tokio::net::TcpStream) -> String {
+        let mut request = Vec::new();
+        let mut buf = [0u8; 4096];
+        let head_end = loop {
+            if let Some(at) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                break at + 4;
+            }
+            let n = socket.read(&mut buf).await.unwrap();
+            assert!(n > 0, "connection closed inside the request head");
+            request.extend_from_slice(&buf[..n]);
+        };
+        let head = String::from_utf8_lossy(&request[..head_end]).to_string();
+        let body_len: usize = head
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("content-length")
+                    .then(|| value.trim().parse().ok())?
+            })
+            .unwrap_or(0);
+        while request.len() < head_end + body_len {
+            let n = socket.read(&mut buf).await.unwrap();
+            assert!(n > 0, "connection closed inside the request body");
+            request.extend_from_slice(&buf[..n]);
+        }
+        head
+    }
+
     /// An upload carries the CRC32C of its bytes for the volume server to
     /// check, in the form Go writes it.
     #[tokio::test]
@@ -988,20 +1019,18 @@ AAAA
         let address = listener.local_addr().unwrap().to_string();
         let server = tokio::spawn(async move {
             let (mut socket, _) = listener.accept().await.unwrap();
-            let mut request = vec![0; 4096];
-            let length = socket.read(&mut request).await.unwrap();
-            let request = String::from_utf8_lossy(&request[..length]).to_string();
+            let head = read_request_head_and_body(&mut socket).await;
             socket
                 .write_all(
                     b"HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
                 )
                 .await
                 .unwrap();
-            request
-                .lines()
+            head.lines()
                 .find_map(|line| {
-                    line.strip_prefix("x-seaweed-content-crc32c: ")
-                        .map(str::to_string)
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case(CONTENT_CRC32C_HEADER)
+                        .then(|| value.trim().to_string())
                 })
                 .unwrap_or_default()
         });
