@@ -55,6 +55,7 @@ func miniSecurityToml(env string) string {
 // signed with a key derived from jwt.filer_signing.key, so when the cluster
 // has none, the namespace and the worker share a key made for this run.
 func prepareMiniVector() {
+	miniVectorPath, miniVectorWorkerPath, miniS3Options.lanceWorkerKey = "", "", nil
 	if !*miniVector {
 		return
 	}

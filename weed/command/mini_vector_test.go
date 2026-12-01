@@ -37,14 +37,13 @@ func TestPrepareMiniVector(t *testing.T) {
 		wantKey                    bool
 	}{
 		{"both installed", true, true, "weed-vector", "weed-worker", "", true, vector, worker, true},
+		{"-vector.worker=false after a run that started it", true, false, "weed-vector", "weed-worker", "", true, vector, "", false},
 		{"cluster key configured", true, true, "weed-vector", "weed-worker", "cluster-key", true, vector, worker, false},
 		{"weed-worker not installed", true, true, "weed-vector", missing, "", true, vector, "", false},
 		{"weed-vector not installed", true, true, missing, "weed-worker", "", false, "", "", false},
-		{"-vector.worker=false", true, false, "weed-vector", "weed-worker", "", true, vector, "", false},
 		{"-vector=false", false, true, "weed-vector", "weed-worker", "", false, "", "", false},
 	} {
 		*miniVector, *miniVectorWorker, *miniVectorBinary, *miniVectorWorkerBinary = tc.vector, tc.startWorker, tc.vectorBinary, tc.workerBinary
-		miniVectorPath, miniVectorWorkerPath, miniS3Options.lanceWorkerKey = "", "", nil
 		util.GetViper().Set("jwt.filer_signing.key", tc.clusterKey)
 		prepareMiniVector()
 		if *miniVector != tc.wantVector || miniVectorPath != tc.wantVectorPath || miniVectorWorkerPath != tc.wantWorker || (len(miniS3Options.lanceWorkerKey) == 64) != tc.wantKey {
