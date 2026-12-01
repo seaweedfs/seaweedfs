@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"google.golang.org/grpc"
@@ -205,6 +206,8 @@ type BrokerPublisherSession struct {
 	Partition int32
 	Stream    mq_pb.SeaweedMessaging_PublishMessageClient
 	mu        sync.Mutex // Protects Send/Recv pairs from concurrent access
+	cancel    context.CancelFunc
+	dropped   atomic.Bool
 }
 
 // BrokerSubscriberSession tracks a subscription stream for offset management

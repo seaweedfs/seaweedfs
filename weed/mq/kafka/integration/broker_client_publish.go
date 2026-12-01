@@ -20,25 +20,6 @@ func (bc *BrokerClient) PublishRecord(ctx context.Context, topic string, partiti
 		return 0, fmt.Errorf("context cancelled before publish: %w", err)
 	}
 
-	session, err := bc.getOrCreatePublisher(topic, partition)
-	if err != nil {
-		return 0, err
-	}
-
-	if session.Stream == nil {
-		return 0, fmt.Errorf("publisher session stream cannot be nil")
-	}
-
-	// CRITICAL: Lock to prevent concurrent Send/Recv causing response mix-ups
-	// Without this, two concurrent publishes can steal each other's offsets
-	session.mu.Lock()
-	defer session.mu.Unlock()
-
-	// Check context after acquiring lock
-	if err := ctx.Err(); err != nil {
-		return 0, fmt.Errorf("context cancelled after lock: %w", err)
-	}
-
 	// Send data message using broker API format
 	dataMsg := &mq_pb.DataMessage{
 		Key:   key,
@@ -60,47 +41,9 @@ func (bc *BrokerClient) PublishRecord(ctx context.Context, topic string, partiti
 	glog.V(1).Infof("[PUBLISH] topic=%s partition=%d key=%s valueLen=%d valuePreview=%q timestamp=%d",
 		topic, partition, string(key), len(value), valuePreview, timestamp)
 
-	// CRITICAL: Use a goroutine with context checking to enforce timeout
-	// gRPC streams may not respect context deadlines automatically
-	// We need to monitor the context and timeout the operation if needed
-	sendErrChan := make(chan error, 1)
-	go func() {
-		sendErrChan <- session.Stream.Send(&mq_pb.PublishMessageRequest{
-			Message: &mq_pb.PublishMessageRequest_Data{
-				Data: dataMsg,
-			},
-		})
-	}()
-
-	select {
-	case err := <-sendErrChan:
-		if err != nil {
-			return 0, fmt.Errorf("failed to send data: %v", err)
-		}
-	case <-ctx.Done():
-		return 0, fmt.Errorf("context cancelled while sending: %w", ctx.Err())
-	}
-
-	// Read acknowledgment with context timeout enforcement
-	recvErrChan := make(chan interface{}, 1)
-	go func() {
-		resp, err := session.Stream.Recv()
-		if err != nil {
-			recvErrChan <- err
-		} else {
-			recvErrChan <- resp
-		}
-	}()
-
-	var resp *mq_pb.PublishMessageResponse
-	select {
-	case result := <-recvErrChan:
-		if err, isErr := result.(error); isErr {
-			return 0, fmt.Errorf("failed to receive ack: %v", err)
-		}
-		resp = result.(*mq_pb.PublishMessageResponse)
-	case <-ctx.Done():
-		return 0, fmt.Errorf("context cancelled while receiving: %w", ctx.Err())
+	resp, err := bc.publishData(ctx, topic, partition, dataMsg)
+	if err != nil {
+		return 0, err
 	}
 
 	// Handle structured broker errors
@@ -124,24 +67,6 @@ func (bc *BrokerClient) PublishRecordValue(ctx context.Context, topic string, pa
 		return 0, fmt.Errorf("context cancelled before publish: %w", err)
 	}
 
-	session, err := bc.getOrCreatePublisher(topic, partition)
-	if err != nil {
-		return 0, err
-	}
-
-	if session.Stream == nil {
-		return 0, fmt.Errorf("publisher session stream cannot be nil")
-	}
-
-	// CRITICAL: Lock to prevent concurrent Send/Recv causing response mix-ups
-	session.mu.Lock()
-	defer session.mu.Unlock()
-
-	// Check context after acquiring lock
-	if err := ctx.Err(); err != nil {
-		return 0, fmt.Errorf("context cancelled after lock: %w", err)
-	}
-
 	// Send data message with RecordValue in the Value field
 	dataMsg := &mq_pb.DataMessage{
 		Key:   key,
@@ -149,18 +74,9 @@ func (bc *BrokerClient) PublishRecordValue(ctx context.Context, topic string, pa
 		TsNs:  timestamp,
 	}
 
-	if err := session.Stream.Send(&mq_pb.PublishMessageRequest{
-		Message: &mq_pb.PublishMessageRequest_Data{
-			Data: dataMsg,
-		},
-	}); err != nil {
-		return 0, fmt.Errorf("failed to send RecordValue data: %v", err)
-	}
-
-	// Read acknowledgment
-	resp, err := session.Stream.Recv()
+	resp, err := bc.publishData(ctx, topic, partition, dataMsg)
 	if err != nil {
-		return 0, fmt.Errorf("failed to receive RecordValue ack: %v", err)
+		return 0, err
 	}
 
 	// Handle structured broker errors
@@ -173,6 +89,85 @@ func (bc *BrokerClient) PublishRecordValue(ctx context.Context, topic string, pa
 
 	// Use the assigned offset from SMQ, not the timestamp
 	return resp.AssignedOffset, nil
+}
+
+// publishData sends one message on the partition's publish stream and waits for its ack.
+// A call that fails or is cancelled drops the session, so a late ack never answers the next call.
+func (bc *BrokerClient) publishData(ctx context.Context, topic string, partition int32, dataMsg *mq_pb.DataMessage) (*mq_pb.PublishMessageResponse, error) {
+	var session *BrokerPublisherSession
+	for {
+		var err error
+		if session, err = bc.getOrCreatePublisher(topic, partition); err != nil {
+			return nil, err
+		}
+		if session.Stream == nil {
+			return nil, fmt.Errorf("publisher session stream cannot be nil")
+		}
+		// Lock to prevent concurrent Send/Recv causing response mix-ups
+		session.mu.Lock()
+		if !session.dropped.Load() {
+			break
+		}
+		session.mu.Unlock()
+	}
+	defer session.mu.Unlock()
+
+	// Check context after acquiring lock
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("context cancelled after lock: %w", err)
+	}
+
+	// gRPC stream calls ignore ctx, so wait for them here and drop the stream on cancel
+	type result struct {
+		resp *mq_pb.PublishMessageResponse
+		err  error
+	}
+	done := make(chan result, 1)
+	go func() {
+		if err := session.Stream.Send(&mq_pb.PublishMessageRequest{
+			Message: &mq_pb.PublishMessageRequest_Data{
+				Data: dataMsg,
+			},
+		}); err != nil {
+			done <- result{err: fmt.Errorf("failed to send data: %w", err)}
+			return
+		}
+		resp, err := session.Stream.Recv()
+		if err != nil {
+			err = fmt.Errorf("failed to receive ack: %w", err)
+		}
+		done <- result{resp: resp, err: err}
+	}()
+
+	select {
+	case r := <-done:
+		if r.err != nil {
+			bc.dropPublisher(session)
+			return nil, r.err
+		}
+		if r.resp.Error != "" || r.resp.ErrorCode != 0 {
+			// the broker ends the stream after an error response
+			bc.dropPublisher(session)
+		}
+		return r.resp, nil
+	case <-ctx.Done():
+		bc.dropPublisher(session)
+		return nil, fmt.Errorf("context cancelled while publishing: %w", ctx.Err())
+	}
+}
+
+// dropPublisher retires a session so the next publish to its partition opens a fresh stream.
+func (bc *BrokerClient) dropPublisher(session *BrokerPublisherSession) {
+	session.dropped.Store(true)
+	if session.cancel != nil {
+		session.cancel()
+	}
+	key := fmt.Sprintf("%s-%d", session.Topic, session.Partition)
+	bc.publishersLock.Lock()
+	if bc.publishers[key] == session {
+		delete(bc.publishers, key)
+	}
+	bc.publishersLock.Unlock()
 }
 
 // getOrCreatePublisher gets or creates a publisher stream for a topic-partition
@@ -228,16 +223,18 @@ func (bc *BrokerClient) getOrCreatePublisher(topic string, partition int32) (*Br
 	}
 	bc.publishersLock.RUnlock()
 
-	// Create the stream
-	stream, err := bc.client.PublishMessage(bc.ctx)
-	if err != nil {
-		return nil, fmt.Errorf("failed to create publish stream: %v", err)
-	}
-
 	// Get the actual partition assignment from the broker
 	actualPartition, err := bc.getActualPartitionAssignment(topic, partition)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get actual partition assignment: %v", err)
+	}
+
+	// Create the stream
+	streamCtx, cancel := context.WithCancel(bc.ctx)
+	stream, err := bc.client.PublishMessage(streamCtx)
+	if err != nil {
+		cancel()
+		return nil, fmt.Errorf("failed to create publish stream: %v", err)
 	}
 
 	// Send init message
@@ -254,15 +251,18 @@ func (bc *BrokerClient) getOrCreatePublisher(topic string, partition int32) (*Br
 			},
 		},
 	}); err != nil {
+		cancel()
 		return nil, fmt.Errorf("failed to send init message: %v", err)
 	}
 
 	// Consume the "hello" message sent by broker after init
 	helloResp, err := stream.Recv()
 	if err != nil {
+		cancel()
 		return nil, fmt.Errorf("failed to receive hello message: %v", err)
 	}
 	if helloResp.ErrorCode != 0 {
+		cancel()
 		return nil, fmt.Errorf("broker init error (code %d): %s", helloResp.ErrorCode, helloResp.Error)
 	}
 
@@ -270,6 +270,7 @@ func (bc *BrokerClient) getOrCreatePublisher(topic string, partition int32) (*Br
 		Topic:     topic,
 		Partition: partition,
 		Stream:    stream,
+		cancel:    cancel,
 	}
 
 	// Store in the map under the publishersLock
@@ -292,8 +293,9 @@ func (bc *BrokerClient) ClosePublisher(topic string, partition int32) error {
 		return nil // Already closed or never existed
 	}
 
-	if session.Stream != nil {
-		session.Stream.CloseSend()
+	session.dropped.Store(true)
+	if session.cancel != nil {
+		session.cancel()
 	}
 	delete(bc.publishers, key)
 	return nil

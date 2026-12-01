@@ -1,0 +1,180 @@
+package integration
+
+import (
+	"context"
+	"net"
+	"strconv"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/seaweedfs/seaweedfs/weed/mq/pub_balancer"
+	"github.com/seaweedfs/seaweedfs/weed/pb/mq_pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/schema_pb"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
+)
+
+// publishBroker acks each message with its key parsed as the offset.
+type publishBroker struct {
+	mq_pb.UnimplementedSeaweedMessagingServer
+	addr string
+
+	// first returns the response stream n sends for its first data message,
+	// nil to ack normally, or hold=true to never answer it
+	first func(n int) (resp *mq_pb.PublishMessageResponse, hold bool)
+
+	mu      sync.Mutex
+	streams int
+}
+
+func startPublishBroker(t *testing.T, b *publishBroker) *publishBroker {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	b.addr = listener.Addr().String()
+	server := grpc.NewServer()
+	mq_pb.RegisterSeaweedMessagingServer(server, b)
+	go server.Serve(listener)
+	t.Cleanup(server.Stop)
+	return b
+}
+
+func (b *publishBroker) LookupTopicBrokers(ctx context.Context, req *mq_pb.LookupTopicBrokersRequest) (*mq_pb.LookupTopicBrokersResponse, error) {
+	return &mq_pb.LookupTopicBrokersResponse{
+		Topic: req.Topic,
+		BrokerPartitionAssignments: []*mq_pb.BrokerPartitionAssignment{{
+			Partition: &schema_pb.Partition{
+				RingSize:   pub_balancer.MaxPartitionCount,
+				RangeStart: 0,
+				RangeStop:  pub_balancer.MaxPartitionCount,
+			},
+			LeaderBroker: b.addr,
+		}},
+	}, nil
+}
+
+func (b *publishBroker) PublishMessage(stream mq_pb.SeaweedMessaging_PublishMessageServer) error {
+	if _, err := stream.Recv(); err != nil {
+		return err
+	}
+	b.mu.Lock()
+	n := b.streams
+	b.streams++
+	b.mu.Unlock()
+	if err := stream.Send(&mq_pb.PublishMessageResponse{}); err != nil {
+		return err
+	}
+	for i := 0; ; i++ {
+		req, err := stream.Recv()
+		if err != nil {
+			return nil
+		}
+		data := req.GetData()
+		if i == 0 && b.first != nil {
+			if resp, hold := b.first(n); hold {
+				<-stream.Context().Done()
+				return nil
+			} else if resp != nil {
+				return stream.Send(resp)
+			}
+		}
+		offset, _ := strconv.ParseInt(string(data.Key), 10, 64)
+		if err := stream.Send(&mq_pb.PublishMessageResponse{AckTsNs: data.TsNs, AssignedOffset: offset}); err != nil {
+			return err
+		}
+	}
+}
+
+func (b *publishBroker) streamCount() int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.streams
+}
+
+func newPublishTestClient(t *testing.T, addr string) *BrokerClient {
+	t.Helper()
+	conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	bc := &BrokerClient{
+		brokerAddress:               addr,
+		conn:                        conn,
+		client:                      mq_pb.NewSeaweedMessagingClient(conn),
+		publishers:                  make(map[string]*BrokerPublisherSession),
+		subscribers:                 make(map[string]*BrokerSubscriberSession),
+		partitionAssignmentCache:    make(map[string]*partitionAssignmentCacheEntry),
+		partitionAssignmentCacheTTL: 30 * time.Second,
+		ctx:                         ctx,
+		cancel:                      cancel,
+	}
+	t.Cleanup(func() { bc.Close() })
+	return bc
+}
+
+func publishKey(t *testing.T, bc *BrokerClient, ctx context.Context, key int64) (int64, error) {
+	t.Helper()
+	return bc.PublishRecord(ctx, "events", 0, []byte(strconv.FormatInt(key, 10)), []byte("v"), time.Now().UnixNano())
+}
+
+func TestPublishRecordReplacesCancelledSession(t *testing.T) {
+	broker := startPublishBroker(t, &publishBroker{
+		first: func(n int) (*mq_pb.PublishMessageResponse, bool) { return nil, n == 0 },
+	})
+	bc := newPublishTestClient(t, broker.addr)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	if _, err := publishKey(t, bc, ctx, 1); err == nil {
+		t.Fatal("publish whose ack never came should fail")
+	}
+
+	ctx2, cancel2 := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel2()
+	offset, err := publishKey(t, bc, ctx2, 2)
+	if err != nil {
+		t.Fatalf("publish after a cancelled call: %v", err)
+	}
+	if offset != 2 {
+		t.Fatalf("got offset %d, want the ack of this call (2)", offset)
+	}
+	if got := broker.streamCount(); got != 2 {
+		t.Fatalf("expected a fresh stream after the cancelled call, broker saw %d streams", got)
+	}
+}
+
+func TestPublishRecordDropsSessionOnNotLeader(t *testing.T) {
+	broker := startPublishBroker(t, &publishBroker{
+		first: func(n int) (*mq_pb.PublishMessageResponse, bool) {
+			if n == 0 {
+				return &mq_pb.PublishMessageResponse{ErrorCode: 6, Error: "not the leader for this partition"}, false
+			}
+			return nil, false
+		},
+	})
+	bc := newPublishTestClient(t, broker.addr)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if _, err := publishKey(t, bc, ctx, 1); err == nil {
+		t.Fatal("publish answered with not-leader should fail")
+	}
+	bc.publishersLock.RLock()
+	remaining := len(bc.publishers)
+	bc.publishersLock.RUnlock()
+	if remaining != 0 {
+		t.Fatalf("not-leader session still cached")
+	}
+
+	offset, err := publishKey(t, bc, ctx, 7)
+	if err != nil {
+		t.Fatalf("publish after not-leader: %v", err)
+	}
+	if offset != 7 {
+		t.Fatalf("got offset %d, want 7", offset)
+	}
+}
