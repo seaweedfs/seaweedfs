@@ -1,0 +1,213 @@
+package broker
+
+import (
+	"context"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/seaweedfs/seaweedfs/weed/mq"
+	"github.com/seaweedfs/seaweedfs/weed/mq/topic"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/mq_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
+	"google.golang.org/protobuf/proto"
+)
+
+func (f *fencingFiler) putParquetFile(sourceName string, sources []string, newestMessage, compactedAt time.Time) string {
+	name := sourceName + ".parquet"
+	sourcesJson, _ := json.Marshal(sources)
+	f.put(topic.PartitionDir(fenceTestTopic, fenceTestPartition)+"/"+name, &filer_pb.Entry{
+		Name:       name,
+		Chunks:     []*filer_pb.FileChunk{{FileId: "3,01637037d6", Size: 4}},
+		Attributes: &filer_pb.FuseAttributes{FileSize: 4, Crtime: compactedAt.Unix(), Mtime: compactedAt.Unix()},
+		Extended: map[string][]byte{
+			mq.ExtendedAttrSources:      sourcesJson,
+			mq.ExtendedAttrTimestampMax: binary.BigEndian.AppendUint64(nil, uint64(newestMessage.UnixNano())),
+		},
+	})
+	return name
+}
+
+// partitionFiles lists the test partition's file names other than its fence.
+func (f *fencingFiler) partitionFiles() (names []string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	dir := topic.PartitionDir(fenceTestTopic, fenceTestPartition) + "/"
+	for path := range f.entries {
+		if name, found := strings.CutPrefix(path, dir); found && name != topic.PartitionFenceName {
+			names = append(names, name)
+		}
+	}
+	slices.Sort(names)
+	return names
+}
+
+func TestPurgeDeletesFilesPastRetentionAndKeepsTheNewest(t *testing.T) {
+	f, b := newFencingFiler(t)
+	p, _ := newFencedPartition(t, b)
+	now := time.Now()
+	start := time.Date(2026, 11, 30, 10, 0, 0, 0, time.UTC)
+	f.putLogFile(start, 0, 99, now.Add(-3*time.Hour))
+	f.putLogFile(start.Add(time.Minute), 100, 199, now.Add(-2*time.Hour))
+	f.putLogFile(start.Add(2*time.Minute), 200, 299, now.Add(-2*time.Hour))
+	// past retention too, but it holds the highest offset
+	newest := f.putLogFile(start.Add(3*time.Minute), 300, 399, now.Add(-2*time.Hour))
+	before := len(f.transactions())
+
+	if err := b.purgeExpiredLogFiles(context.Background(), fenceTestTopic, p, now.Add(-time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if files := f.partitionFiles(); !slices.Equal(files, []string{newest}) {
+		t.Fatalf("files left %v, want only %s", files, newest)
+	}
+	if lso := p.LogBuffer.GetLogStartOffset(); lso != 300 {
+		t.Errorf("log start %d, want 300", lso)
+	}
+	txns := f.transactions()[before:]
+	if len(txns) != 3 {
+		t.Fatalf("%d transactions, want one per file", len(txns))
+	}
+	for _, txn := range txns {
+		clauses := txn.Condition.GetClauses()
+		if len(clauses) != 1 || clauses[0].Kind != filer_pb.WriteCondition_IF_ETAG_MATCH || !slices.Equal(clauses[0].Etags, []string{p.Fence.Token}) {
+			t.Errorf("delete condition %v, want the fence token", clauses)
+		}
+		if m := txn.Mutations[0]; m.Type != filer_pb.ObjectMutation_DELETE || !m.IsDeleteData {
+			t.Errorf("mutation %v, want a delete of the data", m)
+		}
+	}
+	if f.entry(p.Fence.Path) == nil {
+		t.Error("purged the fence")
+	}
+}
+
+// Only the oldest run of expired files goes, so the retained offsets stay contiguous.
+func TestPurgeStopsAtTheFirstRetainedFile(t *testing.T) {
+	f, b := newFencingFiler(t)
+	p, _ := newFencedPartition(t, b)
+	now := time.Now()
+	start := time.Date(2026, 11, 30, 10, 0, 0, 0, time.UTC)
+	f.putLogFile(start, 0, 99, now.Add(-3*time.Hour))
+	second := f.putLogFile(start.Add(time.Minute), 100, 199, now.Add(-time.Minute))
+	third := f.putLogFile(start.Add(2*time.Minute), 200, 299, now.Add(-3*time.Hour))
+	fourth := f.putLogFile(start.Add(3*time.Minute), 300, 399, now)
+
+	if err := b.purgeExpiredLogFiles(context.Background(), fenceTestTopic, p, now.Add(-time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if files := f.partitionFiles(); !slices.Equal(files, []string{second, third, fourth}) {
+		t.Fatalf("files left %v", files)
+	}
+	if lso := p.LogBuffer.GetLogStartOffset(); lso != 100 {
+		t.Errorf("log start %d, want 100", lso)
+	}
+}
+
+// A compacted parquet file goes with its sources, and is judged by its newest row.
+func TestPurgeDeletesAParquetFileWithItsSources(t *testing.T) {
+	f, b := newFencingFiler(t)
+	p, _ := newFencedPartition(t, b)
+	now := time.Now()
+	start := time.Date(2026, 11, 30, 10, 0, 0, 0, time.UTC)
+	first := f.putLogFile(start, 0, 99, now.Add(-3*time.Hour))
+	// flushed after the cutoff, but every message in it is older
+	second := f.putLogFile(start.Add(time.Minute), 100, 199, now.Add(-30*time.Minute))
+	f.putParquetFile(first, []string{first, second}, now.Add(-2*time.Hour), now.Add(-10*time.Minute))
+	newest := f.putLogFile(start.Add(2*time.Minute), 200, 299, now)
+
+	if err := b.purgeExpiredLogFiles(context.Background(), fenceTestTopic, p, now.Add(-time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if files := f.partitionFiles(); !slices.Equal(files, []string{newest}) {
+		t.Fatalf("files left %v, want only %s", files, newest)
+	}
+
+	// a parquet file whose newest row is retained keeps it and what follows
+	f2, b2 := newFencingFiler(t)
+	p2, _ := newFencedPartition(t, b2)
+	first = f2.putLogFile(start, 0, 99, now.Add(-3*time.Hour))
+	second = f2.putLogFile(start.Add(time.Minute), 100, 199, now.Add(-3*time.Hour))
+	parquet := f2.putParquetFile(first, []string{first, second}, now.Add(-time.Minute), now)
+	newest = f2.putLogFile(start.Add(2*time.Minute), 200, 299, now)
+	if err := b2.purgeExpiredLogFiles(context.Background(), fenceTestTopic, p2, now.Add(-time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if files := f2.partitionFiles(); !slices.Equal(files, []string{parquet, second, newest}) {
+		t.Fatalf("files left %v", files)
+	}
+}
+
+func TestPurgeKeepsEverythingWithoutRetention(t *testing.T) {
+	for name, retention := range map[string]*mq_pb.TopicRetention{
+		"unset":    nil,
+		"disabled": {RetentionSeconds: 60, Enabled: false},
+		"zero":     {RetentionSeconds: 0, Enabled: true},
+		"one hour": {RetentionSeconds: 3600, Enabled: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f, b := newFencingFiler(t)
+			newFencedPartition(t, b)
+			b.topicCache = map[string]*topicCacheEntry{fenceTestTopic.String(): {
+				conf: &mq_pb.ConfigureTopicResponse{
+					BrokerPartitionAssignments: []*mq_pb.BrokerPartitionAssignment{{Partition: fenceTestPartition.ToPbPartition(), Epoch: 1}},
+					Retention:                  retention,
+				},
+				expiresAt: time.Now().Add(time.Hour),
+			}}
+			now := time.Now()
+			start := time.Date(2026, 11, 30, 10, 0, 0, 0, time.UTC)
+			old := f.putLogFile(start, 0, 99, now.Add(-30*24*time.Hour))
+			newest := f.putLogFile(start.Add(time.Minute), 100, 199, now)
+
+			b.purgeTopicsPastRetention(context.Background())
+
+			want := []string{old, newest}
+			if retention.GetEnabled() && retention.GetRetentionSeconds() > 0 {
+				want = []string{newest}
+			}
+			if files := f.partitionFiles(); !slices.Equal(files, want) {
+				t.Fatalf("files left %v, want %v", files, want)
+			}
+		})
+	}
+}
+
+// A leader whose fence another broker took deletes nothing.
+func TestDeposedLeaderPurgesNothing(t *testing.T) {
+	f, b := newFencingFiler(t)
+	p, _ := newFencedPartition(t, b)
+	now := time.Now()
+	start := time.Date(2026, 11, 30, 10, 0, 0, 0, time.UTC)
+	f.putLogFile(start, 0, 99, now.Add(-3*time.Hour))
+	f.putLogFile(start.Add(time.Minute), 100, 199, now.Add(-3*time.Hour))
+	f.putLogFile(start.Add(2*time.Minute), 200, 299, now)
+	taken := proto.Clone(f.entry(p.Fence.Path)).(*filer_pb.Entry)
+	taken.Extended[s3_constants.ExtETagKey] = []byte("another broker's token")
+	taken.Extended[mq.ExtendedAttrFenceEpoch] = []byte("2")
+	f.put(p.Fence.Path, taken)
+	files := f.partitionFiles()
+
+	if err := b.purgeExpiredLogFiles(context.Background(), fenceTestTopic, p, now.Add(-time.Hour)); !errors.Is(err, errFenceLost) {
+		t.Fatalf("purge under a taken fence: %v", err)
+	}
+	if left := f.partitionFiles(); !slices.Equal(left, files) {
+		t.Fatalf("files left %v, want %v", left, files)
+	}
+	if !p.IsFenced() {
+		t.Error("the refused purge did not mark the fence lost")
+	}
+
+	// once known lost, it does not try again
+	before := len(f.transactions())
+	if err := b.purgeExpiredLogFiles(context.Background(), fenceTestTopic, p, now.Add(-time.Hour)); !errors.Is(err, errFenceLost) {
+		t.Fatalf("purge under a lost fence: %v", err)
+	}
+	if len(f.transactions()) != before {
+		t.Error("sent a delete under a fence known lost")
+	}
+}

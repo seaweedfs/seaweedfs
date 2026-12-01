@@ -1,0 +1,184 @@
+package broker
+
+import (
+	"context"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/seaweedfs/seaweedfs/weed/glog"
+	"github.com/seaweedfs/seaweedfs/weed/mq"
+	"github.com/seaweedfs/seaweedfs/weed/mq/topic"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/mq_pb"
+)
+
+// retentionPurgeInterval is how often a leader purges its partitions' files past retention.
+const retentionPurgeInterval = 5 * time.Minute
+
+// loopPurgeRetention purges the partitions this broker leads past their topic's retention.
+func (b *MessageQueueBroker) loopPurgeRetention() {
+	ticker := time.NewTicker(retentionPurgeInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-b.ctx.Done():
+			return
+		case <-ticker.C:
+			b.purgeTopicsPastRetention(b.ctx)
+		}
+	}
+}
+
+func (b *MessageQueueBroker) purgeTopicsPastRetention(ctx context.Context) {
+	for _, t := range b.localTopicManager.ListTopicsInMemory() {
+		conf, err := b.getTopicConfFromCache(t)
+		if err != nil {
+			continue
+		}
+		retention := topicRetention(conf)
+		if retention <= 0 {
+			continue
+		}
+		for _, assignment := range conf.BrokerPartitionAssignments {
+			p := b.localTopicManager.GetLocalPartition(t, topic.FromPbPartition(assignment.Partition))
+			if p == nil || p.Fence == nil {
+				continue
+			}
+			if err := b.purgeExpiredLogFiles(ctx, t, p, time.Now().Add(-retention)); err != nil {
+				glog.Warningf("purge %s %s past retention %v: %v", t, p.Partition, retention, err)
+			}
+		}
+	}
+}
+
+// topicRetention is how long the topic keeps its messages; 0 keeps them forever.
+func topicRetention(conf *mq_pb.ConfigureTopicResponse) time.Duration {
+	if r := conf.GetRetention(); r.GetEnabled() && r.GetRetentionSeconds() > 0 {
+		return time.Duration(r.GetRetentionSeconds()) * time.Second
+	}
+	return 0
+}
+
+// purgeExpiredLogFiles deletes the oldest run of files whose newest message is older
+// than cutoff, keeping the file with the highest offset, which later loads continue
+// from. Each delete requires the fence, so a deposed leader deletes nothing.
+func (b *MessageQueueBroker) purgeExpiredLogFiles(ctx context.Context, t topic.Topic, p *topic.LocalPartition, cutoff time.Time) error {
+	fence := p.Fence
+	if fence == nil || fence.IsLost() {
+		return fmt.Errorf("%s %s: %w", t, p.Partition, errFenceLost)
+	}
+	partitionDir := topic.PartitionDir(t, p.Partition)
+
+	var files []*filer_pb.Entry
+	err := b.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
+		return filer_pb.SeaweedList(ctx, client, partitionDir, "", func(entry *filer_pb.Entry, isLast bool) error {
+			if !entry.IsDirectory {
+				files = append(files, entry)
+			}
+			return nil
+		}, "", false, math.MaxInt32)
+	})
+	if err != nil {
+		return err
+	}
+	sort.Slice(files, func(i, j int) bool { return files[i].Name < files[j].Name })
+
+	newest := ""
+	newestOffset := int64(-1)
+	present := make(map[string]bool, len(files))
+	for _, entry := range files {
+		if !isPartitionDataFile(entry.Name) {
+			continue
+		}
+		present[entry.Name] = true
+		if offset := extendedInt64(entry.Extended, mq.ExtendedAttrOffsetMax, -1); offset >= newestOffset {
+			newest, newestOffset = entry.Name, offset
+		}
+	}
+
+	var groups [][]string
+	purged := make(map[string]bool)
+	for _, entry := range files {
+		if !present[entry.Name] || purged[entry.Name] {
+			continue
+		}
+		if entry.Name == newest || !newestMessageTime(entry).Before(cutoff) {
+			break
+		}
+		group := []string{entry.Name}
+		purged[entry.Name] = true
+		var sources []string
+		if json.Unmarshal(entry.Extended[mq.ExtendedAttrSources], &sources) == nil {
+			for _, source := range sources {
+				// a source's messages are all in the expired parquet file
+				if present[source] && !purged[source] && source != newest {
+					group = append(group, source)
+					purged[source] = true
+				}
+			}
+		}
+		groups = append(groups, group)
+	}
+	if len(groups) == 0 {
+		return nil
+	}
+
+	// raised first, so no read is answered from a file purged under it
+	var retained mq.OffsetRange
+	for _, entry := range files {
+		if !purged[entry.Name] {
+			retained.Add(entry.Extended)
+		}
+	}
+	earliestOffset, _ := retained.Bounds()
+	p.LogBuffer.SetLogStartOffset(earliestOffset)
+
+	for _, group := range groups {
+		mutations := make([]*filer_pb.ObjectMutation, 0, len(group))
+		for _, name := range group {
+			mutations = append(mutations, &filer_pb.ObjectMutation{
+				Type:         filer_pb.ObjectMutation_DELETE,
+				Directory:    partitionDir,
+				Name:         name,
+				IsDeleteData: true,
+			})
+		}
+		if err := b.fencedTransaction(ctx, fence.Path, fenceTokenCondition(fence.Token), uuid.NewString(), mutations...); err != nil {
+			if errors.Is(err, errFenceLost) {
+				fence.MarkLost()
+			}
+			return fmt.Errorf("delete %s/%v: %w", partitionDir, group, err)
+		}
+		glog.V(1).Infof("purged %s/%v past retention", partitionDir, group)
+	}
+	return nil
+}
+
+// isPartitionDataFile reports a flushed log file or a parquet file compacted from them.
+func isPartitionDataFile(name string) bool {
+	_, err := topic.ParseLogFileTime(strings.TrimSuffix(name, ".parquet"))
+	return err == nil
+}
+
+// newestMessageTime bounds a file's newest message from above: a parquet file
+// records it, and a log file is written after its last message arrives.
+func newestMessageTime(entry *filer_pb.Entry) time.Time {
+	if tsNs := extendedInt64(entry.Extended, mq.ExtendedAttrTimestampMax, 0); tsNs > 0 {
+		return time.Unix(0, tsNs)
+	}
+	return time.Unix(entry.GetAttributes().GetMtime(), 0)
+}
+
+func extendedInt64(extended map[string][]byte, key string, missing int64) int64 {
+	if v := extended[key]; len(v) == 8 {
+		return int64(binary.BigEndian.Uint64(v))
+	}
+	return missing
+}

@@ -143,6 +143,10 @@ func (f *fencingFiler) apply(req *filer_pb.ObjectTransactionRequest) *filer_pb.O
 		}
 	}
 	for _, m := range req.Mutations {
+		if m.Type == filer_pb.ObjectMutation_DELETE {
+			delete(f.entries, string(util.NewFullPath(m.Directory, m.Name)))
+			continue
+		}
 		stored := proto.Clone(m.Entry).(*filer_pb.Entry)
 		// the filer fills in attributes the writer did not send
 		stored.Attributes.Inode = 4242
