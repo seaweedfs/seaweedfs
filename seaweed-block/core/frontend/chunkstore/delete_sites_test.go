@@ -27,8 +27,8 @@ var deleteSites = map[string]string{
 	"core/frontend/chunkstore/layout/verify.go verifier.orphans -> VolumeDir":                     "HEAD dependent target name and full id",
 	"core/frontend/chunkstore/layout/verify.go verifier.volumeID -> VolumeDir":                    "validation only: compare inspected VOLUME name/id with the already selected directory, never choose a different directory",
 
-	"cmd/blockvolume/main.go parseFlags -> VolumeDir":        "validated master layout id and volume name; TestBlockvolumeLayoutIdentitySelectsTheLocalRoot",
-	"core/launcher/k8s_renderer.go durableRoot -> VolumeDir": "persisted workload plan layout id and name; launcher layout identity controls",
+	"cmd/blockvolume/main.go parseFlagsWithCgroup -> VolumeDir": "validated master layout id and volume name; unchanged parser body behind parseFlags; TestBlockvolumeLayoutIdentitySelectsTheLocalRoot",
+	"core/launcher/k8s_renderer.go durableRoot -> VolumeDir":    "persisted workload plan layout id and name; launcher layout identity controls",
 
 	"core/frontend/chunkstore/swfs.go SWFS.DeleteEntry -> DeleteEntry":                 "the filer client itself",
 	"cmd/sw-block/chunk_b.go chunkSnapshots -> VolumeDir":                              "prints a dependent's directory from HEAD's dependent record (its name and id); nothing is read or written there",

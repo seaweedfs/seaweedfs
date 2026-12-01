@@ -182,10 +182,14 @@ func printVisibleUsage(fs *flag.FlagSet) {
 }
 
 func parseFlags(args []string) (flags, error) {
+	return parseFlagsWithCgroup(args, os.ReadFile)
+}
+
+func parseFlagsWithCgroup(args []string, readFile func(string) ([]byte, error)) (flags, error) {
 	var f flags
 	fs := flag.NewFlagSet("blockvolume", flag.ContinueOnError)
 	fs.StringVar(&f.logLevel, "log-level", "info", "log verbosity: info or debug; timestamps are UTC with microseconds")
-	fs.Int64Var(&f.memoryLimitMiB, "memory-limit-mib", 4*storage.DefaultCutPayloadMemoryBudget/(1<<20), "process Go soft memory limit in MiB (0 preserves GOMEMLIMIT); explicit GOMEMLIMIT is preserved unless this flag is set")
+	fs.Int64Var(&f.memoryLimitMiB, "memory-limit-mib", 4*storage.DefaultCutPayloadMemoryBudget/(1<<20), "process Go soft memory limit in MiB; unset: 90% of the effective cgroup v2 memory.max, or 256 MiB without a limit; 0 preserves GOMEMLIMIT; explicit GOMEMLIMIT is preserved unless this flag is set")
 	fs.StringVar(&f.masterAddr, "master", "", "master gRPC address (required)")
 	fs.StringVar(&f.serverID, "server-id", "", "this server identity (required)")
 	fs.StringVar(&f.masterTLS.Cert, "master-tls-cert", "", "this node's certificate (PEM) for mutual TLS to blockmaster; its CN must equal --server-id")
@@ -288,6 +292,14 @@ func parseFlags(args []string) (flags, error) {
 	})
 	if !memoryFlagSet && os.Getenv("GOMEMLIMIT") != "" {
 		f.memoryLimitMiB = 0
+	} else if !memoryFlagSet && !f.version {
+		limit, err := cgroupMemoryLimitMiB(readFile)
+		if err != nil {
+			return flags{}, fmt.Errorf("derive memory limit: %w", err)
+		}
+		if limit != 0 {
+			f.memoryLimitMiB = limit
+		}
 	}
 	if f.memoryLimitMiB < 0 || f.memoryLimitMiB > math.MaxInt64>>20 {
 		return flags{}, fmt.Errorf("--memory-limit-mib out of range")

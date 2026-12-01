@@ -15,7 +15,7 @@ type ProcessMemoryStatus struct {
 	HeapInuseBytes    uint64 // Go heap bytes in in-use spans (HeapInuse)
 	HeapSysBytes      uint64 // Go heap bytes obtained from the OS (HeapSys)
 	HeapReleasedBytes uint64 // Go heap bytes returned to the OS (HeapReleased)
-	SoftLimitBytes    int64  // the Go soft memory limit in force (--memory-limit-mib or GOMEMLIMIT)
+	SoftLimitBytes    int64  // the Go soft memory limit in force (flag, GOMEMLIMIT or cgroup-derived default)
 	RSSBytes          uint64 // resident set size from /proc/self/status (VmRSS); 0 off Linux
 	AnonymousRSSBytes uint64 // anonymous resident memory (RssAnon); 0 off Linux
 }

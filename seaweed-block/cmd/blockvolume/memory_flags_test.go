@@ -1,16 +1,20 @@
 package main
 
-import "testing"
+import (
+	"os"
+	"testing"
+)
 
 func TestMemoryLimitFlagAndEnvironment(t *testing.T) {
 	base := []string{"--master", "127.0.0.1:1", "--server-id", "h1", "--volume-id", "v1", "--replica-id", "r1", "--data-addr", "127.0.0.1:2", "--ctrl-addr", "127.0.0.1:3"}
 	t.Setenv("GOMEMLIMIT", "")
-	f, err := parseFlags(base)
+	noCgroup := func(string) ([]byte, error) { return nil, os.ErrNotExist }
+	f, err := parseFlagsWithCgroup(base, noCgroup)
 	if err != nil || f.memoryLimitMiB != 256 {
 		t.Fatalf("default memory limit: %d %v", f.memoryLimitMiB, err)
 	}
 	t.Setenv("GOMEMLIMIT", "128MiB")
-	f, err = parseFlags(base)
+	f, err = parseFlagsWithCgroup(base, noCgroup)
 	if err != nil || f.memoryLimitMiB != 0 {
 		t.Fatalf("explicit runtime limit overridden: %d %v", f.memoryLimitMiB, err)
 	}

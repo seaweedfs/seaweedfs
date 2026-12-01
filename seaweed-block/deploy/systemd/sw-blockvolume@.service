@@ -18,6 +18,9 @@ Wants=network-online.target sw-blockmaster.service
 
 [Service]
 Type=simple
+# Per-volume cgroup ceiling, not a host-wide budget. The default Go soft
+# limit is 90%: 1843 MiB here. Size each holder and the host's total separately.
+MemoryMax=2G
 User=sw-block
 Group=sw-block
 # per instance
