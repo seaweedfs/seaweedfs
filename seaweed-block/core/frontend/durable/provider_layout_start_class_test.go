@@ -28,6 +28,7 @@ func TestFinalLayoutStartRefusalTable(t *testing.T) {
 		{"foreign volume", layout.ErrIdentity, true},
 		{"corrupt store", layout.ErrCorrupt, true},
 		{"malformed store", layout.ErrMalformed, true},
+		{"HEAD of a newer version", layout.ErrHeadNewerVersion, true},
 		{"missing VOLUME", layout.ErrMissing, true},
 		{"oversized HEAD", layout.ErrHeadTooLarge, true},
 		{"legacy store", chunkstore.ErrLegacyStore, true},

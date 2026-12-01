@@ -143,6 +143,9 @@ func TestWorkspaceLayoutHEADRefusalsAndStates(t *testing.T) {
 		{name: "legacy content", alter: func(e *filerpb.Entry) {
 			e.Content = []byte(`{"format":1,"gen":9,"epoch":3,"holder":"node/r","remote_lsn":42}`)
 		}},
+		{name: "HEAD of a newer version", alter: func(e *filerpb.Entry) {
+			e.Content = append(append([]byte(`{"version":1,`), e.Content[1:len(e.Content)-1]...), []byte(`,"current_bytes":10,"ext":{"later":1}}`)...)
+		}, sentinel: layout.ErrHeadNewerVersion},
 		{name: "oversized inline HEAD", alter: func(e *filerpb.Entry) { e.Content = bytes.Repeat([]byte("x"), layout.MaxHeadBytes+1) }, sentinel: layout.ErrHeadTooLarge},
 		{name: "not found", absent: true, sentinel: layout.ErrHeadAbsent},
 		{name: "unavailable", down: true},
