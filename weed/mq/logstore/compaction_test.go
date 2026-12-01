@@ -266,6 +266,57 @@ func (f *compactionFiler) putTenMessages(t *testing.T) {
 	f.putLogFile(t, time.Unix(0, base).Add(time.Second), 5, base+6, base+7, base+8, base+9, base+10)
 }
 
+// A parquet file compacted before the _offset column existed is read by its own
+// columns, and its rows, which carry no offset, are not placed at any offset.
+func TestParquetRowsWithoutOffsetsAreNotPlacedByOffset(t *testing.T) {
+	f, client := newCompactionFiler(t)
+	f.putTopicConf(t)
+	f.putTenMessages(t)
+	recordType := schema.RecordTypeBegin().
+		WithField(SW_COLUMN_NAME_VALUE, schema.TypeBytes).
+		WithField(SW_COLUMN_NAME_TS, schema.TypeInt64).
+		WithField(SW_COLUMN_NAME_KEY, schema.TypeBytes).
+		RecordTypeEnd()
+	parquetSchema, err := schema.ToParquetSchema(compactionTopic.Name, recordType)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parquetLevels, err := schema.ToParquetLevels(recordType)
+	if err != nil {
+		t.Fatal(err)
+	}
+	partitionDir := topic.PartitionDir(compactionTopic, compactionPartition)
+	var logFiles []*filer_pb.Entry
+	if err := filer_pb.ReadDirAllEntries(context.Background(), client, util.FullPath(partitionDir), "", func(entry *filer_pb.Entry, isLast bool) error {
+		logFiles = append(logFiles, entry)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeLogFilesToParquet(client, partitionDir, recordType, logFiles, parquetSchema, parquetLevels, &operation.StoragePreference{}); err != nil {
+		t.Fatal(err)
+	}
+	f.removeLogFiles()
+
+	if got := readParquetAtOffsets(t, client, 10); len(got) != 0 {
+		t.Errorf("placed %d rows that record no offset: %v", len(got), got)
+	}
+	var keys []string
+	read := GenParquetReadFunc(client, compactionTopic, compactionPartition)
+	if _, _, err := read(log_buffer.NewMessagePosition(1, -2), 0, func(entry *filer_pb.LogEntry) (bool, error) {
+		if entry.Offset != -1 {
+			t.Errorf("row %q read with offset %d", entry.Key, entry.Offset)
+		}
+		keys = append(keys, string(entry.Key))
+		return false, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(keys) != 10 || keys[0] != "k0" || keys[9] != "k9" {
+		t.Errorf("read rows %v, want k0..k9", keys)
+	}
+}
+
 // A schemaless topic's parquet rows keep their offsets, so a fetch by offset
 // returns every record at its own offset.
 func TestCompactedSchemalessRowsKeepTheirOffsets(t *testing.T) {
