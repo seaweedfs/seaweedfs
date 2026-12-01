@@ -93,32 +93,38 @@ type lease struct {
 	payload, cow int64
 	abort        func(error)
 	timer        *time.Timer
-	lastProgress atomic.Int64 // unix nanoseconds of the work's last progress (or the admission)
+	lastProgress atomic.Int64 // time.Since(Limiter.base) at the work's last progress (or the admission)
 	releasing    bool
 	revoked      bool
 }
 type Limiter struct {
 	testBeforeConfigWrite func()         // test-only crash boundary; immutable before first admission
 	testBeforeConfigLock  func(*os.File) // test-only fault boundary; immutable before first admission
-	testExpireRace        func()         // tests: runs between a hold's expiry decision and its revocation
+	testExpireRace        func()         // tests: runs as a hold's expiry decides, under the limiter's lock
 	cfg                   Config
-	mu                    sync.Mutex
-	admitWG               sync.WaitGroup
-	next                  uint64
-	live                  map[uint64]*lease
-	stats                 Stats
-	closed                bool
-	wake                  chan struct{}
-	done                  chan struct{}
-	nextUpload            time.Time
-	fallback              bool
+	// base is the limiter's monotonic origin: a hold's progress stamp is
+	// time.Since(base), so the window never reads the wall clock.
+	base time.Time
+	// leases is the live set for Progress, which never takes mu (admission
+	// holds mu across file-system work): id -> *lease, kept with live.
+	leases     sync.Map
+	mu         sync.Mutex
+	admitWG    sync.WaitGroup
+	next       uint64
+	live       map[uint64]*lease
+	stats      Stats
+	closed     bool
+	wake       chan struct{}
+	done       chan struct{}
+	nextUpload time.Time
+	fallback   bool
 }
 
 func New(c Config) (*Limiter, error) {
 	if err := c.Validate(); err != nil {
 		return nil, err
 	}
-	l := &Limiter{cfg: c, live: map[uint64]*lease{}, wake: make(chan struct{}, 1), done: make(chan struct{})}
+	l := &Limiter{cfg: c, base: time.Now(), live: map[uint64]*lease{}, wake: make(chan struct{}, 1), done: make(chan struct{})}
 	go l.releaseLoop()
 	return l, nil
 }
@@ -349,7 +355,8 @@ func (l *Limiter) Admit(ctx context.Context, payload int64, abort func(error)) (
 		l.stats.Fallback++
 		l.stats.FallbackActive = true
 	}
-	x.lastProgress.Store(time.Now().UnixNano())
+	x.lastProgress.Store(int64(time.Since(l.base)))
+	l.leases.Store(id, x)
 	x.timer = time.AfterFunc(l.cfg.NoProgress, func() { l.expire(id) })
 	l.mu.Unlock()
 	if warnFallback {
@@ -359,20 +366,20 @@ func (l *Limiter) Admit(ctx context.Context, payload int64, abort func(error)) (
 }
 
 // Progress reports that the work holding id progressed (a chunk compared,
-// staged, uploaded or filled): its hold's no-progress window starts again. It
-// takes no OS call and never blocks on the pool; an unknown or released id is
-// ignored.
+// staged or uploaded): its hold's no-progress window starts again. It takes
+// no lock and no OS call, so it never waits behind an admission; an unknown
+// or released id is ignored.
 func (l *Limiter) Progress(id uint64) {
-	l.mu.Lock()
-	x := l.live[id]
-	l.mu.Unlock()
-	if x != nil {
-		x.lastProgress.Store(time.Now().UnixNano())
+	if v, ok := l.leases.Load(id); ok {
+		v.(*lease).lastProgress.Store(int64(time.Since(l.base)))
 	}
 }
 
 // expire runs when a hold's timer fires: a hold that progressed within its
-// window is armed again for the rest of it; one that did not is revoked.
+// window is armed again for the rest of it; one that did not is revoked. The
+// decision and the revocation are one step under the limiter's lock, reading
+// the last progress at that step, so a progress report that completed before
+// it is always honoured.
 func (l *Limiter) expire(id uint64) {
 	l.mu.Lock()
 	x := l.live[id]
@@ -380,16 +387,21 @@ func (l *Limiter) expire(id uint64) {
 		l.mu.Unlock()
 		return
 	}
-	if idle := time.Since(time.Unix(0, x.lastProgress.Load())); idle < l.cfg.NoProgress {
+	if h := l.testExpireRace; h != nil {
+		h()
+	}
+	if idle := time.Since(l.base) - time.Duration(x.lastProgress.Load()); idle < l.cfg.NoProgress {
 		x.timer.Reset(l.cfg.NoProgress - idle)
 		l.mu.Unlock()
 		return
 	}
+	x.revoked = true
+	abort := x.abort
+	l.stats.Revoked++
 	l.mu.Unlock()
-	if h := l.testExpireRace; h != nil {
-		h() // tests: a progress report racing the expiry's decision
+	if abort != nil {
+		abort(ErrRevoked)
 	}
-	l.revoke(id)
 }
 
 func (l *Limiter) revoke(id uint64) {
@@ -475,6 +487,7 @@ func (l *Limiter) releaseLoop() {
 			}
 			l.mu.Lock()
 			delete(l.live, id)
+			l.leases.Delete(id)
 			l.fallback = false
 			for _, held := range l.live {
 				l.fallback = l.fallback || held.fallback

@@ -50,7 +50,7 @@ func checkLaunch(c Config, tempRoots []string, remote func(string) (string, bool
 	}
 	expected, _ := json.Marshal(c)
 	if string(existing) != string(expected) {
-		return fmt.Errorf("hostlimit: --host-limit-dir %s is in use with other host-limit flags (%s); every process on the host must use identical flags (this one: %s)", dir, existing, expected)
+		return fmt.Errorf("hostlimit: --host-limit-dir %s holds %s written with other host-limit flags (%s; this process: %s): every process on the host must use identical flags. After an upgrade that changed them, stop every process using the directory, remove %s, then start them again", dir, filepath.Join(dir, "configuration.json"), existing, expected, filepath.Join(dir, "configuration.json"))
 	}
 	return nil
 }
