@@ -57,15 +57,28 @@ func WithChunkCASAccounting(ctx context.Context) (context.Context, func() uint64
 // that prepares. Either way no write of this CAS lands later than the bound
 // after it was issued, which the HEAD cooling window relies on.
 func casChunkHead(ctx context.Context, remote chunkRemote, expected chunkHeadVersion, next chunkHead) (uint64, error) {
+	return casChunkHeadBy(ctx, remote, expected, next, nil)
+}
+
+// casChunkHeadBy is casChunkHead by change when changes is not nil: the
+// remote's CASHeadDelta with next's identity and the chunks that changed
+// (the same changes map its commit check was given), under the same bound.
+func casChunkHeadBy(ctx context.Context, remote chunkRemote, expected chunkHeadVersion, next chunkHead, changes map[uint64]*chunkRef) (uint64, error) {
 	if counter, _ := ctx.Value(chunkCASCountKey{}).(*atomic.Uint64); counter != nil {
 		counter.Add(1)
 	}
+	cas := func(ctx context.Context) (uint64, error) {
+		if changes != nil {
+			return remote.CASHeadDelta(ctx, expected, next, changes)
+		}
+		return remote.CASHead(ctx, expected, next)
+	}
 	if b, ok := remote.(chunkHeadStepBounder); ok && b.BoundsHeadStep() {
-		return remote.CASHead(WithChunkHeadStepBudget(ctx, chunkHeadOperationTimeout), expected, next)
+		return cas(WithChunkHeadStepBudget(ctx, chunkHeadOperationTimeout))
 	}
 	ctx, cancel := context.WithTimeout(ctx, chunkHeadOperationTimeout)
 	defer cancel()
-	return remote.CASHead(ctx, expected, next)
+	return cas(ctx)
 }
 
 // readChunkHead reads HEAD with its whole manifest. A remote that bounds
@@ -128,8 +141,14 @@ func casAndConfirmChunkHead(ctx context.Context, remote chunkRemote, expected ch
 }
 
 func casAndConfirmChunkHeadMeasured(ctx context.Context, remote chunkRemote, expected chunkHeadVersion, next chunkHead, st *chunkCutStats) (uint64, error) {
+	return casAndConfirmChunkHeadBy(ctx, remote, expected, next, nil, st)
+}
+
+// casAndConfirmChunkHeadBy is casAndConfirmChunkHeadMeasured by change when
+// changes is not nil (casChunkHeadBy); the confirmation is the same.
+func casAndConfirmChunkHeadBy(ctx context.Context, remote chunkRemote, expected chunkHeadVersion, next chunkHead, changes map[uint64]*chunkRef, st *chunkCutStats) (uint64, error) {
 	start := time.Now()
-	gen, err := casChunkHead(ctx, remote, expected, next)
+	gen, err := casChunkHeadBy(ctx, remote, expected, next, changes)
 	if st != nil {
 		st.CASWriteNs += time.Since(start).Nanoseconds()
 	}

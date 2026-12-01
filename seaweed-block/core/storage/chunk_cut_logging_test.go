@@ -41,6 +41,15 @@ func TestCutPhaseTimingAtDefaultInfoKeepsTheMeasuredHeadTime(t *testing.T) {
 	if strings.Contains(out.String(), "cut phases") {
 		t.Fatalf("default INFO exposed a successful no-op: %s", out.String())
 	}
+	// A cut a publication rides on (a snapshot of an unchanged image) is a
+	// transition: its no-op record stays at INFO.
+	if r, err := layer.Cut(WithPublishingCut(ctTimeout(t))); err != nil || !r.Noop {
+		t.Fatalf("publishing no-op: %+v %v", r, err)
+	}
+	if line := out.String(); strings.Count(line, "cut phases") != 1 || !strings.Contains(line, "level=INFO") || !strings.Contains(line, "noop=true") || !strings.Contains(line, "candidates=0") {
+		t.Fatalf("a no-op cut a publication rides on left no INFO record: %q", line)
+	}
+	out.Reset()
 	_ = logging.Configure("debug")
 	if r, err := layer.Cut(ctTimeout(t)); err != nil || !r.Noop {
 		t.Fatalf("debug no-op control: %+v %v", r, err)
