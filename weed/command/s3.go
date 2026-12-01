@@ -40,7 +40,9 @@ import (
 )
 
 var (
-	s3StandaloneOptions S3Options
+	s3StandaloneOptions         S3Options
+	s3StandaloneMqBrokerOptions MessageQueueBrokerOptions
+	s3StandaloneStartMqBroker   *bool
 )
 
 // S3Options holds CLI flags for the S3 gateway.
@@ -117,6 +119,9 @@ type S3Options struct {
 	// lanceWorkerKey is set by mini for the weed-worker it starts when the
 	// cluster has no jwt.filer_signing.key; not a flag.
 	lanceWorkerKey security.SigningKey
+	// mqBroker, when set by the command, is the message queue broker started
+	// beside this gateway once the filer is reached; not a flag.
+	mqBroker *MessageQueueBrokerOptions
 }
 
 func init() {
@@ -169,7 +174,11 @@ func init() {
 	s3StandaloneOptions.routedLookupTimeout = cmdS3.Flag.Duration("routedLookupTimeout", defaultS3RoutedLookupTimeout, s3RoutedLookupTimeoutUsage)
 	s3StandaloneOptions.unreachableOwnerTTL = cmdS3.Flag.Duration("unreachableOwnerTTL", defaultS3UnreachableOwnerTTL, s3UnreachableOwnerTTLUsage)
 	s3StandaloneOptions.volumeLookupTimeout = cmdS3.Flag.Duration("volumeLookupTimeout", defaultS3VolumeLookupTimeout, s3VolumeLookupTimeoutUsage)
+	s3StandaloneStartMqBroker = cmdS3.Flag.Bool("mq.broker", true, mqBrokerBesideS3Usage)
+	s3StandaloneMqBrokerOptions.port = cmdS3.Flag.Int("mq.broker.port", defaultMqBrokerPort, "message queue broker gRPC listen port")
 }
+
+const mqBrokerBesideS3Usage = "start a message queue broker beside the S3 gateway, on its own gRPC port; it joins the cluster like any other broker"
 
 var cmdS3 = &Command{
 	UsageLine: "s3 [-port=8333] [-filer=<ip:port>[,<ip:port>]...] [-config=</path/to/config.json>]",
@@ -259,6 +268,12 @@ var cmdS3 = &Command{
 	and no configuration is available from the filer. This provides a simple way
 	to get started without requiring configuration files.
 
+	The gateway also runs a message queue broker on -mq.broker.port (17777),
+	a separate gRPC server that finds the masters through the filer and joins
+	the cluster like any other broker. If the broker cannot start, for example
+	because the port is taken, the gateway logs it and keeps serving.
+	Use -mq.broker=false to run the gateway alone.
+
 `,
 }
 
@@ -277,6 +292,10 @@ func runS3(cmd *Command, args []string) bool {
 		*s3StandaloneOptions.metricsHttpIp = *s3StandaloneOptions.bindIp
 	}
 	go stats_collect.StartMetricsServer(*s3StandaloneOptions.metricsHttpIp, *s3StandaloneOptions.metricsHttpPort)
+
+	if *s3StandaloneStartMqBroker {
+		s3StandaloneOptions.mqBroker = s3StandaloneOptions.brokerBeside(&s3StandaloneMqBrokerOptions)
+	}
 
 	return s3StandaloneOptions.startS3Server()
 
@@ -367,6 +386,7 @@ func (s3opt *S3Options) startS3Server() bool {
 		}
 	}
 	adoptFilerDigest(*s3opt.filer, filerDigest)
+	s3opt.startMqBroker(masterAddresses, filerGroup)
 
 	go stats_collect.LoopPushingMetric("s3", stats_collect.SourceName(uint32(*s3opt.port)), metricsAddress, metricsIntervalSec)
 
@@ -628,6 +648,55 @@ func (s3opt *S3Options) startS3Server() bool {
 
 	return true
 
+}
+
+// brokerBeside points b at the address this gateway binds and advertises.
+// Call it before startS3Server, which rewrites an empty -ip.bind.
+func (s3opt *S3Options) brokerBeside(b *MessageQueueBrokerOptions) *MessageQueueBrokerOptions {
+	advertised := (&s3api.S3ApiServerOption{Ip: *s3opt.ip, BindIp: *s3opt.bindIp}).AdvertisedHost()
+	bindIp := *s3opt.bindIp
+	listenOnLocalhost := bindIp == ""
+	if s3opt.listenOnLocalhost != nil {
+		listenOnLocalhost = *s3opt.listenOnLocalhost
+	}
+	b.ip = &advertised
+	b.ipBind = &bindIp
+	b.listenOnLocalhost = &listenOnLocalhost
+	b.dataCenter = s3opt.dataCenter
+	if b.rack == nil {
+		b.rack = new(string)
+	}
+	if b.logFlushInterval == nil {
+		flushInterval := defaultMqBrokerLogFlushInterval
+		b.logFlushInterval = &flushInterval
+	}
+	return b
+}
+
+// startMqBroker starts the gateway's broker on its own port and lifecycle. A
+// broker that cannot start is logged and the gateway keeps serving.
+func (s3opt *S3Options) startMqBroker(masters []pb.ServerAddress, filerGroup string) {
+	b := s3opt.mqBroker
+	if b == nil {
+		return
+	}
+	if len(masters) == 0 {
+		glog.Warningf("S3 gateway not starting its message queue broker: filers %s reported no masters", *s3opt.filer)
+		return
+	}
+	b.masters = make(map[string]pb.ServerAddress, len(masters))
+	for _, master := range masters {
+		b.masters[string(master)] = master
+	}
+	b.filerGroup = &filerGroup
+	b.shutdownCtx = s3opt.shutdownCtx
+	done := trackMiniClient()
+	go func() {
+		defer done()
+		if err := b.startQueueServer(); err != nil {
+			glog.Errorf("S3 gateway continues without its message queue broker: %v", err)
+		}
+	}()
 }
 
 func (s3opt *S3Options) newShutdown(stopGrpc func(), s3ApiServer *s3api.S3ApiServer, httpServers []*http.Server) func() {
