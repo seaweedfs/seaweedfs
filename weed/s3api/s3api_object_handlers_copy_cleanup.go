@@ -127,7 +127,7 @@ func copyOwnedChunks(srcChunks, dstChunks, entryChunks []*filer_pb.FileChunk) []
 		shared[chunkFidKey(chunk)] = struct{}{}
 	}
 	var owned []*filer_pb.FileChunk
-	seen := make(map[string]struct{}, len(dstChunks)+len(entryChunks))
+	seen := make(map[string]struct{}, len(dstChunks))
 	take := func(chunk *filer_pb.FileChunk) {
 		if chunk == nil {
 			return
