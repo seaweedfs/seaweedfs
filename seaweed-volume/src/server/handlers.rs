@@ -3509,10 +3509,19 @@ pub async fn post_handler(
             .is_some_and(|(_, v)| v.super_block().replica_placement.get_copy_count() > 1)
     };
 
+    // A local volume that already refuses writes is refused before the
+    // fan-out, so no replica keeps a needle nothing references.
+    let local_refusal = if needs_replication {
+        let vol = state.store.read().unwrap().writable_volume(vid);
+        vol.and_then(|v| v.check_writable()).err()
+    } else {
+        None
+    };
+
     // The fan-out runs concurrently with the local needle write, like Go's
     // ReplicatedWrite: replicas get the stored bytes with their compression
     // state, so they keep it instead of re-deriving it. The ack waits for both.
-    let replication = if needs_replication {
+    let replication = if needs_replication && local_refusal.is_none() {
         let state_clone = state.clone();
         let path_clone = path.clone();
         let query_clone = match replica_jwt {
@@ -3585,12 +3594,14 @@ pub async fn post_handler(
         None
     };
 
-    let (write_result, refused_before_append) =
-        match write_upload_needle(&state, vid, n, fsync).await {
+    let (write_result, refused_before_append) = match local_refusal {
+        Some(refused) => (Err(refused), true),
+        None => match write_upload_needle(&state, vid, n, fsync).await {
             Ok(Ok(written)) => (Ok(written), false),
             Ok(Err(refused)) => (Err(refused), true),
             Err(error) => (Err(error), false),
-        };
+        },
+    };
 
     // No leader-known gate: when the lookup cannot run, the write must fail
     // rather than be acknowledged on fewer copies than required. The local
@@ -9669,7 +9680,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn http_local_refusal_after_replica_append_is_not_marked() {
+    async fn http_replicated_write_refusal_is_not_marked() {
         for local_read_only in [true, false] {
             use crate::storage::super_block::ReplicaPlacement;
             use tower::ServiceExt;
@@ -9742,18 +9753,18 @@ mod tests {
                 }
             );
             assert!(response.headers().get("x-seaweed-write-outcome").is_none());
-            let (refused, written) = if local_read_only {
-                (&volume, &peer_volume)
-            } else {
-                (&peer_volume, &volume)
-            };
-            assert_eq!(refused.dat_file_size().unwrap(), before);
+            assert_eq!(peer_volume.dat_file_size().unwrap(), before);
+            if local_read_only {
+                assert_eq!(volume.dat_file_size().unwrap(), before);
+                peer_server.abort();
+                continue;
+            }
             let mut stored = Needle {
                 id: NeedleId(id),
                 cookie: Cookie(TEST_COOKIE),
                 ..Needle::default()
             };
-            written.read_needle(&mut stored).unwrap();
+            volume.read_needle(&mut stored).unwrap();
             assert_eq!(stored.data, payload);
             peer_server.abort();
         }
