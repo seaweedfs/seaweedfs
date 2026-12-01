@@ -47,7 +47,7 @@ func (h Head) StampSnapshotGenerations() (Head, bool, error) {
 // DeleteSnapshotAt removes only an already admitted incarnation. Admission
 // resolves initial absence separately; a retained target that has since gone
 // or been replaced succeeds without removing anything. Existing dependent
-// and volume-state checks still apply to an actual removal.
+// checks apply to actual removal; volume-state checks also apply to no-ops.
 func (h Head) DeleteSnapshotAt(name string, gen uint64) (Head, bool, error) {
 	if gen == 0 {
 		return Head{}, false, ErrSnapshotGenerationMissing
