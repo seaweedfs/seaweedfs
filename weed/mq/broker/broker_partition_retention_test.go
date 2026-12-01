@@ -108,6 +108,34 @@ func TestPurgeStopsAtTheFirstRetainedFile(t *testing.T) {
 	}
 }
 
+// A parquet file that records no range can still serve its purged source's offsets,
+// so neither a purge nor a reload starts the log above them.
+func TestLogStartStaysBelowAnUnrangedParquetFile(t *testing.T) {
+	f, b := newFencingFiler(t)
+	p, _ := newFencedPartition(t, b)
+	now := time.Now()
+	start := time.Date(2026, 11, 30, 10, 0, 0, 0, time.UTC)
+	first := f.putLogFile(start, 0, 99, now.Add(-3*time.Hour))
+	second := f.putLogFile(start.Add(time.Minute), 100, 199, now.Add(-time.Minute))
+	parquet := f.putParquetFile(first, []string{first, second}, now.Add(-time.Minute), now)
+	newest := f.putLogFile(start.Add(2*time.Minute), 200, 299, now)
+
+	if err := b.purgeExpiredLogFiles(context.Background(), fenceTestTopic, p, now.Add(-time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if files := f.partitionFiles(); !slices.Equal(files, []string{parquet, second, newest}) {
+		t.Fatalf("files left %v", files)
+	}
+	if lso := p.LogBuffer.GetLogStartOffset(); lso != 0 {
+		t.Errorf("log start %d after the purge, want 0: the parquet file still holds 0..99", lso)
+	}
+
+	earliest, _, err := b.getOffsetRangeFromChunkMetadata(fenceTestTopic, fenceTestPartition)
+	if err != nil || earliest != 0 {
+		t.Errorf("stored earliest offset %d, %v; want 0", earliest, err)
+	}
+}
+
 // A log file's Mtime is in whole seconds, so a file flushed in the cutoff's
 // second may hold messages after the cutoff and is kept.
 func TestPurgeKeepsAFileFlushedInTheCutoffSecond(t *testing.T) {

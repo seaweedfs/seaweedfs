@@ -401,7 +401,7 @@ func sourcesOffsetRange(logFiles []*filer_pb.Entry) (minOffset, maxOffset int64,
 		if len(logFile.Extended[mq.ExtendedAttrOffsetMin]) != 8 || len(logFile.Extended[mq.ExtendedAttrOffsetMax]) != 8 {
 			return 0, 0, false
 		}
-		r.Add(logFile.Extended)
+		r.Add(logFile)
 	}
 	minOffset, highWaterMark := r.Bounds()
 	return minOffset, highWaterMark - 1, len(logFiles) > 0

@@ -151,7 +151,7 @@ func (b *MessageQueueBroker) purgeExpiredLogFiles(ctx context.Context, t topic.T
 	var retained mq.OffsetRange
 	for _, entry := range files {
 		if !purged[entry.Name] {
-			retained.Add(entry.Extended)
+			retained.Add(entry)
 		}
 	}
 	earliestOffset, _ := retained.Bounds()
