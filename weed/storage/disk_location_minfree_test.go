@@ -65,6 +65,34 @@ func TestDiskSpaceLowStaysUntilFreeSpaceIsClearlyBack(t *testing.T) {
 	}
 }
 
+// A reading without space values (statfs failed before any good reading) is
+// low, as on a disk with no space, but that verdict is not remembered: the
+// next good reading above the limit releases the location at once.
+func TestDiskSpaceLowFromFailedReadingIsNotHeld(t *testing.T) {
+	location := newMinFreeTestLocation()
+
+	if isLow, _ := location.updateDiskSpaceLow(&volume_server_pb.DiskStatus{Error: "statfs timeout"}); !isLow {
+		t.Fatal("a reading without space values must still be low")
+	}
+	if !location.isDiskSpaceLow.Load() {
+		t.Fatal("flag not set by a reading without space values")
+	}
+	// 7.5% is above the 7% limit but inside the 1% margin.
+	if isLow, desc := location.updateDiskSpaceLow(readingAt(7.5)); isLow {
+		t.Fatalf("a good reading above the limit stayed low after a failed one: %s", desc)
+	}
+	if location.isDiskSpaceLow.Load() {
+		t.Fatal("flag still set after a good reading above the limit")
+	}
+
+	// A held verdict survives a failed reading in between.
+	location.updateDiskSpaceLow(readingAt(6.9))
+	location.updateDiskSpaceLow(&volume_server_pb.DiskStatus{Error: "statfs timeout"})
+	if isLow, desc := location.updateDiskSpaceLow(readingAt(7.5)); !isLow {
+		t.Fatalf("a failed reading between two good ones dropped the held verdict: %s", desc)
+	}
+}
+
 // A byte limit is held the same way.
 func TestDiskSpaceLowStaysUntilFreeSpaceIsClearlyBackForByteLimit(t *testing.T) {
 	const limit = uint64(70) << 30
