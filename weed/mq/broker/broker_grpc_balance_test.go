@@ -2,9 +2,11 @@ package broker
 
 import (
 	"context"
+	"errors"
 	"net"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -115,5 +117,79 @@ func TestBalanceMovesAPartitionThroughTopicConf(t *testing.T) {
 	})
 	if flushed < 0 || taken < flushed {
 		t.Fatalf("source flush at transaction %d, target fence at %d: the source's message must land first", flushed, taken)
+	}
+}
+
+// A source told of a move retires its copy, and a last flush that outlasts
+// fenceSealWait keeps the fence renewed: the target is refused until the window
+// lands and the fence is sealed, so no acked message is dropped.
+func TestSlowRetirementKeepsTheTargetWaiting(t *testing.T) {
+	f, b := newFencingFiler(t)
+	defer func(wait, interval time.Duration) { fenceSealWait, fenceRenewInterval = wait, interval }(fenceSealWait, fenceRenewInterval)
+	// fence mtimes are whole seconds, so the wait must span a few of them
+	fenceSealWait, fenceRenewInterval = 2*time.Second, 100*time.Millisecond
+	old, _ := newFencedPartition(t, b)
+	takenAt := time.Now()
+	if _, err := old.PublishWithOffset(&mq_pb.DataMessage{Key: []byte("k"), Value: []byte("v"), TsNs: time.Now().UnixNano()}); err != nil {
+		t.Fatal(err)
+	}
+	gate := make(chan struct{})
+	var release sync.Once
+	t.Cleanup(func() { release.Do(func() { close(gate) }) })
+	f.mu.Lock()
+	f.uploadGate = gate
+	f.mu.Unlock()
+
+	const tgt = "127.0.0.1:18888"
+	retired := make(chan error, 1)
+	go func() {
+		_, err := b.AssignTopicPartitions(context.Background(), &mq_pb.AssignTopicPartitionsRequest{
+			Topic:                      fenceTestTopic.ToPbTopic(),
+			BrokerPartitionAssignments: []*mq_pb.BrokerPartitionAssignment{{Partition: fenceTestPartition.ToPbPartition(), LeaderBroker: tgt, Epoch: 2}},
+		})
+		retired <- err
+	}()
+	for deadline := time.Now().Add(10 * time.Second); f.uploads.Load() == 0; time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the source's last flush never started")
+		}
+	}
+	time.Sleep(time.Until(takenAt.Add(fenceSealWait + 1500*time.Millisecond)))
+
+	_, target := newFencingFiler(t)
+	target.currentFiler, target.option = b.currentFiler, &MessageQueueBrokerOption{Ip: "127.0.0.1", Port: 18888}
+	if _, err := target.takePartitionFence(context.Background(), fenceTestTopic, fenceTestPartition, 2); !errors.Is(err, errFenceLost) {
+		t.Fatalf("the target took the fence during the source's last flush: %v", err)
+	}
+
+	release.Do(func() { close(gate) })
+	select {
+	case err := <-retired:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("retirement never finished")
+	}
+	path := topic.PartitionFencePath(fenceTestTopic, fenceTestPartition)
+	if stored := f.entry(path); !fenceSealed(stored) || string(stored.Extended[mq.ExtendedAttrFenceEpoch]) != "1" {
+		t.Fatalf("fence %v after retirement, want epoch 1 sealed", stored.Extended)
+	}
+	isWindow := func(txn *filer_pb.ObjectTransactionRequest) bool {
+		return strings.HasPrefix(txn.Mutations[0].Entry.Name, "20")
+	}
+	txns := f.transactions()
+	if !slices.ContainsFunc(txns, isWindow) {
+		t.Fatal("the source's last window never landed")
+	}
+	f.mu.Lock()
+	for _, txn := range txns {
+		if isWindow(txn) && f.outcome[txn.RequestId].GetErrorCode() == filer_pb.FilerError_PRECONDITION_FAILED {
+			t.Error("the source's last window was refused")
+		}
+	}
+	f.mu.Unlock()
+	if _, err := target.takePartitionFence(context.Background(), fenceTestTopic, fenceTestPartition, 2); err != nil {
+		t.Fatalf("the target could not take the sealed fence: %v", err)
 	}
 }

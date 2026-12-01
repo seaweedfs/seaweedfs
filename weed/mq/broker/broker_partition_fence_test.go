@@ -475,7 +475,7 @@ func TestReassignmentReloadsAnOlderEpoch(t *testing.T) {
 	if reloaded == old || reloaded.Fence.Epoch != 2 {
 		t.Fatalf("serving fence %+v after an assignment at epoch 2", reloaded.Fence)
 	}
-	txns := f.transactions()
+	txns := withoutRenewals(f.transactions())
 	if len(txns) != 4 || !strings.HasPrefix(txns[1].Mutations[0].Entry.Name, "20") || !fenceSealed(txns[2].Mutations[0].Entry) || txns[3].Mutations[0].Entry.Name != topic.PartitionFenceName {
 		t.Errorf("%d transactions, want the old copy's last window and seal before the new fence", len(txns))
 	}
@@ -539,10 +539,10 @@ func TestConcurrentReloadsWaitForTheLastFlush(t *testing.T) {
 		t.Fatalf("serving fence %+v", current.Fence)
 	}
 	var names []string
-	for _, txn := range f.transactions() {
+	txns := withoutRenewals(f.transactions())
+	for _, txn := range txns {
 		names = append(names, txn.Mutations[0].Entry.Name)
 	}
-	txns := f.transactions()
 	if len(names) != 4 || names[0] != topic.PartitionFenceName || !strings.HasPrefix(names[1], "20") || !fenceSealed(txns[2].Mutations[0].Entry) || names[3] != topic.PartitionFenceName {
 		t.Errorf("transactions %v, want the old copy's last window and one seal before one new fence", names)
 	}
@@ -551,6 +551,15 @@ func TestConcurrentReloadsWaitForTheLastFlush(t *testing.T) {
 			t.Errorf("%s was refused", txn.Mutations[0].Entry.Name)
 		}
 	}
+}
+
+// withoutRenewals drops fence renewals, the unsealed fence writes that keep the token they require.
+func withoutRenewals(txns []*filer_pb.ObjectTransactionRequest) []*filer_pb.ObjectTransactionRequest {
+	return slices.DeleteFunc(txns, func(txn *filer_pb.ObjectTransactionRequest) bool {
+		entry, clauses := txn.Mutations[0].Entry, txn.Condition.GetClauses()
+		return entry.Name == topic.PartitionFenceName && !fenceSealed(entry) && len(clauses) == 1 &&
+			clauses[0].Kind == filer_pb.WriteCondition_IF_ETAG_MATCH && slices.Equal(clauses[0].Etags, []string{string(entry.Extended[s3_constants.ExtETagKey])})
+	})
 }
 
 func fenceAt(writer string, epoch string, mtime int64, sealed bool) *filer_pb.Entry {
