@@ -234,9 +234,11 @@ func (keys mergedKeys) writeMergedNeedle(client volume_server_pb.VolumeServerCli
 	}
 	if n.Size == 0 && sourceHadKey {
 		fid := needle.NewFileId(volumeId, uint64(n.Id), 0).String()
+		// the source copies are read-only and get replaced by this copy
 		resp, err := client.BatchDelete(context.Background(), &volume_server_pb.BatchDeleteRequest{
-			FileIds:         []string{fid},
-			SkipCookieCheck: true,
+			FileIds:          []string{fid},
+			SkipCookieCheck:  true,
+			SkipReplicaCheck: true,
 		})
 		if err != nil {
 			return fmt.Errorf("delete merged needle %s: %w", fid, err)

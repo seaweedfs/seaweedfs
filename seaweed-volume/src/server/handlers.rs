@@ -722,6 +722,7 @@ async fn batch_delete_file_ids(
                 file_ids: batch.clone(),
                 skip_cookie_check: true,
                 fsync: false,
+                skip_replica_check: false,
             })
             .await
             .map_err(|e| format!("batch delete {}: {}", grpc_addr, e))?

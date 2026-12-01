@@ -60,13 +60,15 @@ func (vs *VolumeServer) BatchDelete(ctx context.Context, req *volume_server_pb.B
 			}
 		}
 
-		if err := vs.checkDeleteReplicas(volumeId, replicaErrs); err != nil {
-			resp.Results = append(resp.Results, &volume_server_pb.DeleteResult{
-				FileId: fid,
-				Status: http.StatusServiceUnavailable,
-				Error:  err.Error(),
-			})
-			continue
+		if !req.SkipReplicaCheck {
+			if err := vs.checkDeleteReplicas(volumeId, replicaErrs); err != nil {
+				resp.Results = append(resp.Results, &volume_server_pb.DeleteResult{
+					FileId: fid,
+					Status: http.StatusServiceUnavailable,
+					Error:  err.Error(),
+				})
+				continue
+			}
 		}
 		ecVolume, isEcVolume := vs.store.FindEcVolume(volumeId)
 		if !req.SkipCookieCheck {

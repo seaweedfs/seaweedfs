@@ -100,6 +100,22 @@ func TestBatchDelete_WaitsForEveryReplica(t *testing.T) {
 		t.Fatalf("needle deleted while a replica was offline: %v", err)
 	}
 
+	// volume.merge writes deletes into a copy that replaces the others
+	if _, err := store.WriteVolumeNeedle(vid, &needle.Needle{Id: 3, Cookie: types.Cookie(cookie), Data: data, Checksum: needle.NewCRC(data)}, true, false); err != nil {
+		t.Fatalf("write needle: %v", err)
+	}
+	resp, err = vs.BatchDelete(ctx, &volume_server_pb.BatchDeleteRequest{
+		FileIds:          []string{needle.NewFileId(vid, 3, cookie).String()},
+		SkipCookieCheck:  true,
+		SkipReplicaCheck: true,
+	})
+	if err != nil {
+		t.Fatalf("BatchDelete: %v", err)
+	}
+	if got := resp.Results[0]; got.Status != http.StatusAccepted || got.Error != "" {
+		t.Fatalf("skipping the replica check: status %d error %q, want %d", got.Status, got.Error, http.StatusAccepted)
+	}
+
 	master.setLocations(self, peerReplica)
 	resp, err = vs.BatchDelete(ctx, req)
 	if err != nil {

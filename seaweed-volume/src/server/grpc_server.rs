@@ -1165,7 +1165,7 @@ impl VolumeServer for VolumeGrpcService {
             };
 
             let vid = file_id.volume_id.0;
-            if !replica_errs.contains_key(&vid) {
+            if !req.skip_replica_check && !replica_errs.contains_key(&vid) {
                 let checked =
                     crate::server::handlers::check_delete_replicas(&self.state, vid).await;
                 replica_errs.insert(vid, checked);
@@ -15051,6 +15051,7 @@ mod tests {
                 file_ids: vec![fid.to_string()],
                 skip_cookie_check,
                 fsync: false,
+                skip_replica_check: false,
             }))
             .await
             .unwrap()
@@ -15070,6 +15071,7 @@ mod tests {
                 file_ids: vec![fid.to_string()],
                 skip_cookie_check: true,
                 fsync: false,
+                skip_replica_check: false,
             }))
             .await
             .expect_err("a server in maintenance mode must refuse a batch delete");
@@ -15151,16 +15153,18 @@ mod tests {
             store
                 .write_volume_needle(VolumeId(2), &mut n, false)
                 .unwrap();
-            let mut n = Needle {
-                id: NeedleId(2),
-                cookie: Cookie(0x3344),
-                data: b"hello".to_vec(),
-                data_size: 5,
-                ..Needle::default()
-            };
-            store
-                .write_volume_needle(VolumeId(2), &mut n, false)
-                .unwrap();
+            for id in [2, 3] {
+                let mut n = Needle {
+                    id: NeedleId(id),
+                    cookie: Cookie(0x3344),
+                    data: b"hello".to_vec(),
+                    data_size: 5,
+                    ..Needle::default()
+                };
+                store
+                    .write_volume_needle(VolumeId(2), &mut n, false)
+                    .unwrap();
+            }
         }
 
         let urls = Arc::new(std::sync::Mutex::new(vec!["127.0.0.1:1"]));
@@ -15196,6 +15200,7 @@ mod tests {
                     file_ids: vec![fid],
                     skip_cookie_check: true,
                     fsync: false,
+                    skip_replica_check: id == 3,
                 }))
                 .await
                 .unwrap()
@@ -15217,6 +15222,9 @@ mod tests {
             v.read_needle(&mut n)
                 .expect("needle deleted while a replica was offline");
         }
+
+        let (status, error) = delete(3).await;
+        assert_eq!(status, 202, "a delete skipping the replica check: {error}");
 
         urls.lock().unwrap().push("127.0.0.2:8080");
         let (status, error) = delete(1).await;
@@ -15260,6 +15268,7 @@ mod tests {
                     file_ids: vec![fid.to_string()],
                     skip_cookie_check: true,
                     fsync,
+                    skip_replica_check: false,
                 }))
                 .await
                 .unwrap()
@@ -16447,6 +16456,7 @@ mod tests {
                 file_ids: vec![fid.to_string()],
                 skip_cookie_check: false,
                 fsync: false,
+                skip_replica_check: false,
             }))
             .await
             .unwrap()
@@ -16530,6 +16540,7 @@ mod tests {
                 file_ids: vec![fid.to_string()],
                 skip_cookie_check: false,
                 fsync: false,
+                skip_replica_check: false,
             }))
             .await
             .unwrap()
@@ -17652,6 +17663,7 @@ mod tests {
                 file_ids: vec!["1,b00003344".to_string()],
                 skip_cookie_check: false,
                 fsync: false,
+                skip_replica_check: false,
             })
         };
 
@@ -17702,6 +17714,7 @@ mod tests {
                     file_ids: vec!["2,b00003344".to_string()],
                     skip_cookie_check,
                     fsync: false,
+                    skip_replica_check: false,
                 }))
                 .await
                 .unwrap()
