@@ -31,9 +31,10 @@ type NotificationConfiguration struct {
 }
 
 type commonConfiguration struct {
-	ID     string   `xml:"Id"`
-	Events []string `xml:"Event"`
-	Filter *Filter  `xml:"Filter"`
+	ID      string     `xml:"Id"`
+	Events  []string   `xml:"Event"`
+	Filter  *Filter    `xml:"Filter"`
+	Unknown []struct{} `xml:",any"`
 }
 
 type TopicConfiguration struct {
@@ -53,16 +54,19 @@ type CloudFunctionConfiguration struct {
 }
 
 type Filter struct {
-	S3Key *S3KeyFilter `xml:"S3Key"`
+	S3Key   *S3KeyFilter `xml:"S3Key"`
+	Unknown []struct{}   `xml:",any"`
 }
 
 type S3KeyFilter struct {
 	FilterRules []FilterRule `xml:"FilterRule"`
+	Unknown     []struct{}   `xml:",any"`
 }
 
 type FilterRule struct {
-	Name  string `xml:"Name"`
-	Value string `xml:"Value"`
+	Name    string     `xml:"Name"`
+	Value   string     `xml:"Value"`
+	Unknown []struct{} `xml:",any"`
 }
 
 // Rule is one topic, queue or cloud function configuration, resolved to the
@@ -182,7 +186,7 @@ func onlyMiscAfterRoot(dec *xml.Decoder) bool {
 
 func parseRule(c commonConfiguration, destination string) (Rule, error) {
 	rule := Rule{ID: strings.TrimSpace(c.ID), Destination: strings.TrimSpace(destination)}
-	if rule.Destination == "" || len(c.Events) == 0 {
+	if rule.Destination == "" || len(c.Events) == 0 || hasUnknownElements(c) {
 		return Rule{}, errMalformed
 	}
 	target, ok := targetFromARN(rule.Destination)
@@ -222,6 +226,32 @@ func parseRule(c commonConfiguration, destination string) (Rule, error) {
 		}
 	}
 	return rule, nil
+}
+
+// hasUnknownElements reports a misspelled or misplaced element anywhere in a
+// rule, which decoding would otherwise drop, widening the rule.
+func hasUnknownElements(c commonConfiguration) bool {
+	if len(c.Unknown) > 0 {
+		return true
+	}
+	if c.Filter == nil {
+		return false
+	}
+	if len(c.Filter.Unknown) > 0 {
+		return true
+	}
+	if c.Filter.S3Key == nil {
+		return false
+	}
+	if len(c.Filter.S3Key.Unknown) > 0 {
+		return true
+	}
+	for _, fr := range c.Filter.S3Key.FilterRules {
+		if len(fr.Unknown) > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // targetFromARN returns the last segment of arn:partition:service:region:account:resource;

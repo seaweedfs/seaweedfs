@@ -122,6 +122,11 @@ func TestParseConfigurationRejects(t *testing.T) {
 		{"trailing broken markup", queueDoc(`<Queue>arn:aws:sqs:::t</Queue><Event>s3:ObjectCreated:*</Event>`) + `<`, s3err.ErrMalformedXML},
 		{"unknown child", `<NotificationConfiguration><LambdaFunctionConfiguration/></NotificationConfiguration>`, s3err.ErrMalformedXML},
 		{"eventbridge", `<NotificationConfiguration><EventBridgeConfiguration/></NotificationConfiguration>`, s3err.ErrNotImplemented},
+		{"misspelled filter", queueDoc(`<Queue>arn:aws:sqs:::t</Queue><Event>s3:ObjectCreated:*</Event><Filtr><S3Key>` + filterRule("prefix", "a") + `</S3Key></Filtr>`), s3err.ErrMalformedXML},
+		{"misspelled s3key", queueDoc(`<Queue>arn:aws:sqs:::t</Queue><Event>s3:ObjectCreated:*</Event><Filter><S3Ky>` + filterRule("prefix", "a") + `</S3Ky></Filter>`), s3err.ErrMalformedXML},
+		{"misspelled filter rule", filterDoc(`<FiltrRule><Name>prefix</Name><Value>a</Value></FiltrRule>`), s3err.ErrMalformedXML},
+		{"misspelled value", filterDoc(`<FilterRule><Name>prefix</Name><Valu>private/</Valu></FilterRule>`), s3err.ErrMalformedXML},
+		{"topic in a queue rule", queueDoc(`<Queue>arn:aws:sqs:::t</Queue><Topic>arn:aws:sns:::u</Topic><Event>s3:ObjectCreated:*</Event>`), s3err.ErrMalformedXML},
 		{"no destination", queueDoc(`<Event>s3:ObjectCreated:*</Event>`), s3err.ErrMalformedXML},
 		{"no event", queueDoc(`<Queue>arn:aws:sqs:::t</Queue>`), s3err.ErrMalformedXML},
 		{"not an arn", queueDoc(`<Queue>t</Queue><Event>s3:ObjectCreated:*</Event>`), s3err.ErrInvalidArgument},
@@ -162,6 +167,10 @@ func TestParseConfigurationLimits(t *testing.T) {
 	config, err := ParseConfiguration([]byte(manyQueues(MaxConfigurations)))
 	require.NoError(t, err)
 	require.Len(t, config.Rules, MaxConfigurations)
+
+	config, err = ParseConfiguration([]byte(filterDoc(`<FilterRule><Name>suffix</Name><Value/></FilterRule>`)))
+	require.NoError(t, err)
+	require.Empty(t, config.Rules[0].Suffix)
 
 	config, err = ParseConfiguration([]byte(filterDoc(filterRule("prefix", strings.Repeat("a", 1024)), filterRule("suffix", ""))))
 	require.NoError(t, err)
