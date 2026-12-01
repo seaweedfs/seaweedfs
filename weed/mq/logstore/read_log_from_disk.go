@@ -28,26 +28,33 @@ const logFileIndexStride = 64
 // read can list from near its position instead of from the first file.
 type logFileIndex struct {
 	sync.Mutex
-	marks    []string
+	marks    []logFileMark
 	lastName string
 	unmarked int
 }
 
-// add records log file names in listing order, as listed from a mark or from the start.
-func (x *logFileIndex) add(names []string) {
+type logFileMark struct {
+	name       string
+	minOffset  int64
+	hasOffsets bool
+}
+
+// add records log files in listing order, as listed from a mark or from the start.
+func (x *logFileIndex) add(entries []*filer_pb.Entry) {
 	x.Lock()
 	defer x.Unlock()
-	for _, name := range names {
-		if name <= x.lastName {
+	for _, entry := range entries {
+		if entry.Name <= x.lastName {
 			continue
 		}
 		if len(x.marks) == 0 || x.unmarked >= logFileIndexStride-1 {
-			x.marks = append(x.marks, name)
+			minOffset, _, hasOffsets := logFileOffsets(entry)
+			x.marks = append(x.marks, logFileMark{name: entry.Name, minOffset: minOffset, hasOffsets: hasOffsets})
 			x.unmarked = 0
 		} else {
 			x.unmarked++
 		}
-		x.lastName = name
+		x.lastName = entry.Name
 	}
 }
 
@@ -55,8 +62,21 @@ func (x *logFileIndex) add(names []string) {
 func (x *logFileIndex) markBefore(name string) string {
 	x.Lock()
 	defer x.Unlock()
-	if i := sort.SearchStrings(x.marks, name); i > 0 {
-		return x.marks[i-1]
+	if i := sort.Search(len(x.marks), func(i int) bool { return x.marks[i].name >= name }); i > 0 {
+		return x.marks[i-1].name
+	}
+	return ""
+}
+
+// markAtOffset is the last marked file starting at or before offset, or "" for the start.
+// Offsets grow with names, so no earlier file can hold offset, including one with no offset range.
+func (x *logFileIndex) markAtOffset(offset int64) string {
+	x.Lock()
+	defer x.Unlock()
+	for i := len(x.marks) - 1; i >= 0; i-- {
+		if m := x.marks[i]; m.hasOffsets && m.minOffset <= offset {
+			return m.name
+		}
 	}
 	return ""
 }
@@ -222,9 +242,7 @@ func GenLogOnDiskReadFunc(filerClient filer_pb.FilerClient, t topic.Topic, p top
 		var startOffset int64
 		if isOffsetBased {
 			startOffset = startPosition.Offset
-			// CRITICAL FIX: For offset-based reads, ignore startFileName (which is based on Time)
-			// and list all files from the beginning to find the right offset
-			startFileName = ""
+			startFileName = index.markAtOffset(startOffset)
 			glog.V(1).Infof("disk read start: topic=%s partition=%s startOffset=%d",
 				t.Name, p, startOffset)
 		}
@@ -233,7 +251,7 @@ func GenLogOnDiskReadFunc(filerClient filer_pb.FilerClient, t topic.Topic, p top
 		// Then use binary search to find the right file, and skip files that don't contain the offset
 		var candidateFiles []*filer_pb.Entry
 		var foundStartFile bool
-		var listedNames []string
+		var listed []*filer_pb.Entry
 		var beforeResume *filer_pb.Entry
 
 		err = filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
@@ -250,7 +268,7 @@ func GenLogOnDiskReadFunc(filerClient filer_pb.FilerClient, t topic.Topic, p top
 				if strings.HasSuffix(entry.Name, ".offset") {
 					return nil
 				}
-				listedNames = append(listedNames, entry.Name)
+				listed = append(listed, entry)
 				if stopTsNs != 0 && topic.LogFileTimePrefix(entry.Name) > stopTime.UTC().Format(topic.TIME_FORMAT) {
 					return nil
 				}
@@ -295,7 +313,7 @@ func GenLogOnDiskReadFunc(filerClient filer_pb.FilerClient, t topic.Topic, p top
 		if beforeResume != nil {
 			candidateFiles = append(candidateFiles, beforeResume)
 		}
-		index.add(listedNames)
+		index.add(listed)
 
 		glog.V(2).Infof("found %d candidate files for topic=%s partition=%s offset=%d",
 			len(candidateFiles), t.Name, p, startOffset)

@@ -2,6 +2,8 @@ package logstore
 
 import (
 	"context"
+	"encoding/binary"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -12,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/seaweedfs/seaweedfs/weed/mq"
 	"github.com/seaweedfs/seaweedfs/weed/mq/topic"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
@@ -25,15 +28,38 @@ import (
 
 type listingFiler struct {
 	filer_pb.UnimplementedSeaweedFilerServer
+	sync.Mutex
 	entries   []*filer_pb.Entry
 	volumeUrl string
+	listed    int
+}
+
+func (f *listingFiler) add(entries ...*filer_pb.Entry) {
+	f.Lock()
+	defer f.Unlock()
+	f.entries = append(f.entries, entries...)
+	sort.Slice(f.entries, func(i, j int) bool { return f.entries[i].Name < f.entries[j].Name })
+}
+
+func (f *listingFiler) takeListed() int {
+	f.Lock()
+	defer f.Unlock()
+	listed := f.listed
+	f.listed = 0
+	return listed
 }
 
 func (f *listingFiler) ListEntries(req *filer_pb.ListEntriesRequest, stream grpc.ServerStreamingServer[filer_pb.ListEntriesResponse]) error {
-	for _, entry := range f.entries {
+	f.Lock()
+	entries := slices.Clone(f.entries)
+	f.Unlock()
+	for _, entry := range entries {
 		if entry.Name < req.StartFromFileName || (!req.InclusiveStartFrom && entry.Name == req.StartFromFileName) {
 			continue
 		}
+		f.Lock()
+		f.listed++
+		f.Unlock()
 		if err := stream.Send(&filer_pb.ListEntriesResponse{Entry: entry}); err != nil {
 			return err
 		}
@@ -60,9 +86,17 @@ func (c listingFilerClient) AdjustedUrl(location *filer_pb.Location) string { re
 func (c listingFilerClient) GetDataCenter() string                          { return "" }
 
 func logChunk(t *testing.T, tsNs ...int64) []byte {
-	var buf []byte
+	var entries []*filer_pb.LogEntry
 	for _, ts := range tsNs {
-		data, err := proto.Marshal(&filer_pb.LogEntry{TsNs: ts, Key: []byte("k")})
+		entries = append(entries, &filer_pb.LogEntry{TsNs: ts, Key: []byte("k")})
+	}
+	return encodeLogEntries(t, entries...)
+}
+
+func encodeLogEntries(t *testing.T, entries ...*filer_pb.LogEntry) []byte {
+	var buf []byte
+	for _, entry := range entries {
+		data, err := proto.Marshal(entry)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -104,8 +138,8 @@ func (c *chunkServer) file(name, fileId string) *filer_pb.Entry {
 }
 
 func serveFiler(t *testing.T, volume *chunkServer, entries ...*filer_pb.Entry) (*listingFiler, listingFilerClient) {
-	filer := &listingFiler{volumeUrl: strings.TrimPrefix(volume.URL, "http://"), entries: entries}
-	sort.Slice(filer.entries, func(i, j int) bool { return filer.entries[i].Name < filer.entries[j].Name })
+	filer := &listingFiler{volumeUrl: strings.TrimPrefix(volume.URL, "http://")}
+	filer.add(entries...)
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -195,5 +229,100 @@ func TestReadFromDiskResumesInsideAnEarlierFile(t *testing.T) {
 				t.Error("read a file that ended before the resume point")
 			}
 		})
+	}
+}
+
+// offsetLogFiles makes count log files of two offsets each, from file first on;
+// legacy files are named by their second alone and record no offset range.
+func offsetLogFiles(t *testing.T, volume *chunkServer, first, count int, legacy bool) (files []*filer_pb.Entry) {
+	base := time.Date(2026, 11, 30, 10, 0, 0, 0, time.UTC)
+	for i := first; i < first+count; i++ {
+		minOffset := int64(2 * i)
+		start := base.Add(time.Duration(i) * time.Second)
+		fileId := fmt.Sprintf("3,%04x", i)
+		volume.Lock()
+		volume.chunks["/"+fileId] = encodeLogEntries(t,
+			&filer_pb.LogEntry{TsNs: start.UnixNano(), Offset: minOffset},
+			&filer_pb.LogEntry{TsNs: start.Add(time.Millisecond).UnixNano(), Offset: minOffset + 1})
+		volume.Unlock()
+		if legacy {
+			files = append(files, volume.file(start.Format(topic.TIME_FORMAT), fileId))
+			continue
+		}
+		file := volume.file(topic.LogFileName(start, minOffset), fileId)
+		file.Extended = map[string][]byte{
+			mq.ExtendedAttrOffsetMin: binary.BigEndian.AppendUint64(nil, uint64(minOffset)),
+			mq.ExtendedAttrOffsetMax: binary.BigEndian.AppendUint64(nil, uint64(minOffset+1)),
+		}
+		files = append(files, file)
+	}
+	return files
+}
+
+func readOffsets(t *testing.T, read log_buffer.LogReadFromDiskFuncType, startOffset int64) (got []int64) {
+	t.Helper()
+	if _, _, err := read(log_buffer.NewMessagePositionFromOffset(startOffset), 0, func(logEntry *filer_pb.LogEntry) (bool, error) {
+		got = append(got, logEntry.Offset)
+		return false, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return got
+}
+
+func offsetsFrom(from, to int64) (offsets []int64) {
+	for o := from; o < to; o++ {
+		offsets = append(offsets, o)
+	}
+	return offsets
+}
+
+// After its first read lists the partition, a reader starts later offset reads
+// near the offset instead of listing every file again.
+func TestReadFromDiskByOffsetListsFromNearTheOffset(t *testing.T) {
+	const files = 10 * logFileIndexStride
+	volume := serveChunks(t, map[string][]byte{})
+	filer, client := serveFiler(t, volume, offsetLogFiles(t, volume, 0, files, false)...)
+	filer.add(&filer_pb.Entry{Name: topic.PartitionFenceName, Attributes: &filer_pb.FuseAttributes{}})
+	read := testPartitionReader(client)
+
+	if got := readOffsets(t, read, 2*files-4); !slices.Equal(got, offsetsFrom(2*files-4, 2*files)) {
+		t.Fatalf("cold read %v", got)
+	}
+	filer.takeListed()
+
+	if got := readOffsets(t, read, 2*files-3); !slices.Equal(got, offsetsFrom(2*files-3, 2*files)) {
+		t.Errorf("read %v", got)
+	}
+	if listed := filer.takeListed(); listed > 2*logFileIndexStride {
+		t.Errorf("listed %d entries to read the last file of %d", listed, files)
+	}
+
+	filer.add(offsetLogFiles(t, volume, files, 3, false)...)
+	if got := readOffsets(t, read, 2*files+1); !slices.Equal(got, offsetsFrom(2*files+1, 2*files+6)) {
+		t.Errorf("read after more flushes %v", got)
+	}
+	if listed := filer.takeListed(); listed > 2*logFileIndexStride {
+		t.Errorf("listed %d entries to read files flushed after the index was built", listed)
+	}
+
+	if got := readOffsets(t, read, 5); !slices.Equal(got, offsetsFrom(5, 2*files+6)) {
+		t.Errorf("read from an early offset returned %d offsets", len(got))
+	}
+}
+
+// Files that record no offset range are still read by offset.
+func TestReadFromDiskByOffsetReadsLegacyFiles(t *testing.T) {
+	volume := serveChunks(t, map[string][]byte{})
+	_, client := serveFiler(t, volume, append(offsetLogFiles(t, volume, 0, 3, true), offsetLogFiles(t, volume, 3, 2*logFileIndexStride, false)...)...)
+	read := testPartitionReader(client)
+	end := int64(2 * (3 + 2*logFileIndexStride))
+	for range 2 {
+		if got := readOffsets(t, read, 3); !slices.Equal(got, offsetsFrom(3, end)) {
+			t.Errorf("read %d offsets from 3, want %d", len(got), end-3)
+		}
+	}
+	if got := readOffsets(t, read, end-1); !slices.Equal(got, []int64{end - 1}) {
+		t.Errorf("read %v from the last offset", got)
 	}
 }
