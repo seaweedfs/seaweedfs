@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path"
 	"strconv"
 	"time"
 
@@ -94,6 +95,19 @@ func (s *LayoutStore) CreateVolumeRecord(ctx context.Context, v layout.Volume) e
 	e.Extended = map[string][]byte{layoutKind: []byte("volume"), layoutVolume: []byte(s.id.String())}
 	err = s.f.CreateEntry(ctx, s.root, e, true)
 	if errors.Is(err, ErrExists) {
+		// Classify only the rejected exclusive VOLUME create, before any
+		// HEAD write. An ordinary read keeps the full-identity refusal.
+		existing, readErr := s.f.LookupEntry(ctx, s.root, layout.VolumeName)
+		if readErr != nil {
+			return readErr
+		}
+		got, decodeErr := layout.DecodeVolume(existing.Content)
+		if decodeErr != nil {
+			return fmt.Errorf("%w: VOLUME: %v", layout.ErrCorrupt, decodeErr)
+		}
+		if got.ID != v.ID && got.Name == v.Name && layout.VolumeDir(got.Name, got.ID) == path.Base(s.root) {
+			return layout.ErrDirectoryCollision
+		}
 		return layout.ErrExists
 	}
 	return err

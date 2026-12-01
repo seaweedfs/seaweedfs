@@ -12,5 +12,6 @@ func SnapshotInfoFromHead(volumeID, name string, h layout.Head) SnapshotInfo {
 		VolumeID: volumeID, Name: name, Root: s.Root.String(), Dependents: s.Dependents,
 		HeadGen: h.Gen, HeadEpoch: h.Epoch, CutLSN: s.Position, State: SnapActive,
 		Class: s.Meta.Class, CreatedNs: s.Meta.CreatedNs, ExpiresAtNs: s.Meta.ExpiresNs, Labels: s.Meta.Labels,
+		ManifestBytes: s.ManifestBytes,
 	}
 }
