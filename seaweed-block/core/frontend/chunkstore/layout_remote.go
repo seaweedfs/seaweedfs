@@ -412,30 +412,94 @@ func (l *LayoutRemote) headIdentityLocked(ctx context.Context) (layout.Head, sto
 // no bound on the read as a whole (the segment count grows with the volume).
 func (l *LayoutRemote) manifest(ctx context.Context, rn layout.RootName) (map[uint64]layout.Ref, error) {
 	defer storage.MeasureCutWork(ctx, storage.CutManifestRead)()
-	if af, ok := storage.AttachFetchFrom(ctx); ok {
-		m, err := boundedManifest(ctx, l.r, rn, af)
-		if err != nil {
-			return nil, layoutRemoteErr(err)
+	m := map[uint64]layout.Ref{}
+	err := walkSegments(ctx, l.r, rn, func(_ uint64, seg map[uint64]layout.Ref) error {
+		for idx, ref := range seg {
+			m[idx] = ref
 		}
-		return m, nil
-	}
-	img, err := l.r.Open(ctx, rn)
+		return nil
+	})
 	if err != nil {
 		return nil, layoutRemoteErr(err)
 	}
+	return m, nil
+}
+
+// walkSegments reads root rn and then each segment it names, one at a time,
+// handing each to fn (its shard and its references by chunk index): the
+// root and every segment, each read counted; within an attach each fetch is
+// bounded by the attach's fetch bound and the completed references are
+// reported. Only one segment is held at a time.
+func walkSegments(ctx context.Context, r *layout.Reader, rn layout.RootName, fn func(shard uint64, seg map[uint64]layout.Ref) error) error {
+	af, attach := storage.AttachFetchFrom(ctx)
+	fetchCtx := func() (context.Context, context.CancelFunc) {
+		if attach && af.Bound > 0 {
+			return context.WithTimeout(ctx, af.Bound)
+		}
+		return context.WithCancel(ctx)
+	}
+	c, cancel := fetchCtx()
+	img, err := r.Open(c, rn)
+	cancel()
+	if err != nil {
+		return err
+	}
 	storage.CountCutWork(ctx, storage.CountRootReads, 1)
-	m := map[uint64]layout.Ref{}
 	for _, sh := range img.Shards() {
-		seg, _, err := img.Segment(ctx, sh)
+		c, cancel := fetchCtx()
+		seg, _, err := img.Segment(c, sh)
+		cancel()
 		if err != nil {
-			return nil, layoutRemoteErr(err)
+			return err
 		}
 		storage.CountCutWork(ctx, storage.CountSegmentReads, 1)
-		for idx, ref := range seg.Chunks {
-			m[idx] = ref
+		if err := fn(sh, seg.Chunks); err != nil {
+			return err
+		}
+		if attach && af.Done != nil {
+			af.Done(uint64(len(seg.Chunks)))
 		}
 	}
-	return m, nil
+	return nil
+}
+
+// boundedManifest is the whole manifest of rn read under an attach's fetch
+// bound af (walkSegments within that attach).
+func boundedManifest(ctx context.Context, r *layout.Reader, rn layout.RootName, af storage.AttachFetch) (map[uint64]layout.Ref, error) {
+	m := map[uint64]layout.Ref{}
+	err := walkSegments(storage.WithAttachFetch(ctx, af), r, rn, func(_ uint64, seg map[uint64]layout.Ref) error {
+		for idx, ref := range seg {
+			m[idx] = ref
+		}
+		return nil
+	})
+	return m, err
+}
+
+// EachSegment is GetHead one segment at a time (storage.ChunkSegmentReader):
+// HEAD's identity as GetHead returns it (no chunk listed), and fn called for
+// each segment HEAD's root names with its chunk range [first, end) (a
+// shard's range: the caller clamps it to its volume) and its references.
+// Only one segment is held at a time. A HEAD with no image calls fn never.
+func (l *LayoutRemote) EachSegment(ctx context.Context, fn func(first, end uint64, refs map[uint64]storage.ChunkRef) error) (storage.ChunkHead, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	h, out, err := l.headIdentityLocked(ctx)
+	out.Chunks = nil
+	if err != nil || h.Current == nil {
+		return out, err
+	}
+	err = walkSegments(ctx, l.r, *h.Current, func(shard uint64, seg map[uint64]layout.Ref) error {
+		refs := make(map[uint64]storage.ChunkRef, len(seg))
+		for idx, ref := range seg {
+			refs[idx] = storage.ChunkRef{Key: LayoutKey(ref), SHA256: ref.Chunk.Hash, Encoding: "full"}
+		}
+		return fn(shard*layout.ShardSize, (shard+1)*layout.ShardSize, refs)
+	})
+	if err != nil {
+		return storage.ChunkHead{}, layoutRemoteErr(err)
+	}
+	return out, nil
 }
 
 // attachFetchBound bounds one object call of an attach's manifest read by
@@ -445,43 +509,6 @@ func attachFetchBound(ctx context.Context) (context.Context, context.CancelFunc)
 		return context.WithTimeout(ctx, af.Bound)
 	}
 	return context.WithCancel(ctx)
-}
-
-// boundedManifest reads root rn's chunk map one fetch at a time: the root,
-// then each segment, every fetch under af.Bound on its own, reporting each
-// completed segment's entries to af.Done. A fetch that cannot finish within
-// its bound fails the read (never a partial map).
-func boundedManifest(ctx context.Context, r *layout.Reader, rn layout.RootName, af storage.AttachFetch) (map[uint64]layout.Ref, error) {
-	fetchCtx := func() (context.Context, context.CancelFunc) {
-		if af.Bound > 0 {
-			return context.WithTimeout(ctx, af.Bound)
-		}
-		return context.WithCancel(ctx)
-	}
-	c, cancel := fetchCtx()
-	img, err := r.Open(c, rn)
-	cancel()
-	if err != nil {
-		return nil, err
-	}
-	storage.CountCutWork(ctx, storage.CountRootReads, 1)
-	m := map[uint64]layout.Ref{}
-	for _, sh := range img.Shards() {
-		c, cancel := fetchCtx()
-		seg, _, err := img.Segment(c, sh)
-		cancel()
-		if err != nil {
-			return nil, err
-		}
-		storage.CountCutWork(ctx, storage.CountSegmentReads, 1)
-		for idx, ref := range seg.Chunks {
-			m[idx] = ref
-		}
-		if af.Done != nil {
-			af.Done(uint64(len(seg.Chunks)))
-		}
-	}
-	return m, nil
 }
 
 // CASHead commits next as this cut's session: the root of next's chunk
