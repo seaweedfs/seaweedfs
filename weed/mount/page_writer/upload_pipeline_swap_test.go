@@ -798,3 +798,76 @@ func TestSwapRefusedSealForTheCeilingRechecksThePerFileBound(t *testing.T) {
 		t.Errorf("the file holds %d writable chunks, want at most %d", n, swapRefusedWritableChunks)
 	}
 }
+
+// At the shared ceiling, a swap chunk created for a write that the swap file
+// then refuses cannot move into memory. It holds nothing, so it is dropped.
+// Otherwise empty chunks pile up against the file's bound, and a later write
+// finds nothing to seal.
+func TestRefusedEmptySwapChunksAreDroppedAtTheCeiling(t *testing.T) {
+	const chunkSize = 1024
+	saved := swapRefusalBackoff
+	swapRefusalBackoff = 0 // every write tries the swap file again
+	t.Cleanup(func() { swapRefusalBackoff = saved })
+	base := settledMemChunkCount(t)
+	limit := int(base/4) + 2
+	ceiling := int64(4 * limit)
+	var others []*UploadPipeline
+	shutdownOthers := func() {
+		for _, other := range others {
+			other.Shutdown()
+		}
+		others = nil
+	}
+	defer shutdownOthers()
+	for atomic.LoadInt64(&memChunkCounter) < ceiling {
+		other := NewUploadPipeline(util.NewLimitedConcurrentExecutor(1), chunkSize, nil, limit, unusableSwapDir(t), nil)
+		others = append(others, other)
+		if _, err := other.SaveDataAt([]byte("x"), 100, false, 1); err != nil {
+			t.Fatalf("other file %d: %v", len(others), err)
+		}
+	}
+
+	up := NewUploadPipeline(util.NewLimitedConcurrentExecutor(4), chunkSize, nil, limit, t.TempDir(), nil)
+	defer up.Shutdown()
+	if _, err := up.SaveDataAt([]byte("data"), 0, false, 1); err != nil {
+		t.Fatal(err)
+	}
+	refuseSwapWrites(t, up)
+	for i := 1; i <= swapRefusedWritableChunks; i++ {
+		if n, err := up.SaveDataAt([]byte("x"), int64(i)*chunkSize, false, int64(i+1)); err == nil || n != 0 {
+			t.Fatalf("refused write %d at the ceiling = %d, %v; want 0 and an error", i, n, err)
+		}
+	}
+	if n := emptyWritableChunks(up); n != 0 {
+		t.Fatalf("the refused writes left %d empty writable chunks, want none", n)
+	}
+
+	// Once memory frees up, the file writes again, within its bound.
+	shutdownOthers()
+	for i := 1; i <= 2*swapRefusedWritableChunks; i++ {
+		if n, err := up.SaveDataAt([]byte("x"), int64(100+i)*chunkSize, false, int64(100+i)); err != nil || n != 1 {
+			t.Fatalf("write %d after memory freed up = %d, %v", i, n, err)
+		}
+		if n := writableCount(up); n > swapRefusedWritableChunks {
+			t.Fatalf("the file holds %d writable chunks, want at most %d", n, swapRefusedWritableChunks)
+		}
+	}
+}
+
+func writableCount(up *UploadPipeline) int {
+	up.chunksLock.Lock()
+	defer up.chunksLock.Unlock()
+	return len(up.writableChunks)
+}
+
+func emptyWritableChunks(up *UploadPipeline) int {
+	up.chunksLock.Lock()
+	defer up.chunksLock.Unlock()
+	n := 0
+	for _, chunk := range up.writableChunks {
+		if chunk.WrittenSize() == 0 {
+			n++
+		}
+	}
+	return n
+}

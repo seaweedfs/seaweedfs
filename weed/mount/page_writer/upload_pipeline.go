@@ -135,9 +135,19 @@ func (up *UploadPipeline) SaveDataAt(p []byte, off int64, isSequential bool, tsN
 			if memChunk := up.swapChunkToMemoryLocked(swapChunk, logicChunkIndex); memChunk != nil {
 				pageChunk = memChunk
 				n = memChunk.WriteDataAt(p, off, tsNs)
+			} else if swapChunk.WrittenSize() == 0 {
+				// Created for this write, it holds nothing: drop it rather than
+				// leave an empty chunk counted against the file's bound, where
+				// nothing could seal it.
+				delete(up.writableChunks, logicChunkIndex)
+				swapChunk.FreeResource()
+				up.accountant.Release(up.ChunkSize)
+				pageChunk = nil
 			}
 		}
-		up.maybeMoveToSealed(pageChunk, logicChunkIndex)
+		if pageChunk != nil {
+			up.maybeMoveToSealed(pageChunk, logicChunkIndex)
+		}
 	}
 	if n < len(p) {
 		err = fmt.Errorf("chunk %d stored %d of %d bytes: %w", logicChunkIndex, n, len(p), io.ErrShortWrite)
@@ -230,7 +240,10 @@ func (up *UploadPipeline) writableChunkLocked(logicChunkIndex LogicChunkIndex, i
 				}
 				sealedMemory = true
 			} else if !up.evictOneWritableChunkLocked(nil) {
-				break
+				// Nothing of the file can be sealed: fail the write rather than
+				// go past the per-file bound.
+				up.accountant.Release(up.ChunkSize)
+				return nil
 			}
 			if existing, found := up.writableChunks[logicChunkIndex]; found {
 				up.accountant.Release(up.ChunkSize)
