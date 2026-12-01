@@ -400,3 +400,29 @@ func TestStalledLeaderDelaysOnlyItsOwnGenerations(t *testing.T) {
 		t.Fatalf("%d generations pending, want the stalled leader's %d", n, len(stalledTopics))
 	}
 }
+
+// A topic repartitioned back to the same range gets a new partition whose epochs
+// start over; a pending generation of the old partition must not hide it.
+func TestRecreatedPartitionGenerationIsQueued(t *testing.T) {
+	_, balancer := newFencingFiler(t)
+	electBalancer(t, balancer)
+	leader, leaderAddr := startBroker(t, balancer.currentFiler, nil)
+	oldPartition := fenceTestPartition.ToPbPartition()
+	balancer.pendingGenerations.add(fenceTestTopic, &mq_pb.BrokerPartitionAssignment{Partition: oldPartition, LeaderBroker: "127.0.0.1:1", Epoch: 5})
+
+	recreated := topic.Partition{RingSize: fenceTestPartition.RingSize, RangeStart: fenceTestPartition.RangeStart, RangeStop: fenceTestPartition.RangeStop, UnixTimeNs: 2}
+	assignment := &mq_pb.BrokerPartitionAssignment{Partition: recreated.ToPbPartition(), LeaderBroker: leaderAddr, Epoch: 2}
+	if err := balancer.fca.SaveTopicConfToFiler(fenceTestTopic, &mq_pb.ConfigureTopicResponse{BrokerPartitionAssignments: []*mq_pb.BrokerPartitionAssignment{assignment}}); err != nil {
+		t.Fatal(err)
+	}
+	balancer.pendingGenerations.add(fenceTestTopic, assignment)
+
+	balancer.deliverPendingGenerations(context.Background())
+	p := leader.localTopicManager.GetLocalPartition(fenceTestTopic, recreated)
+	if p == nil || p.Partition.UnixTimeNs != 2 || p.Fence.Epoch != 2 {
+		t.Fatalf("leader serves %+v, want the recreated partition at epoch 2", p)
+	}
+	if n := balancer.pendingGenerations.count(); n != 0 {
+		t.Fatalf("%d generations still pending", n)
+	}
+}

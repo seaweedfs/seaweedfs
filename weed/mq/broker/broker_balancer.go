@@ -129,8 +129,10 @@ type pendingGeneration struct {
 	retryAt    time.Time
 }
 
+// pendingGenerationKey names the partition in full: a topic repartitioned back to the
+// same range gets a new partition, whose epochs start over.
 func pendingGenerationKey(t topic.Topic, p *schema_pb.Partition) string {
-	return fmt.Sprintf("%s %d-%d", t, p.GetRangeStart(), p.GetRangeStop())
+	return fmt.Sprintf("%s %d/%d-%d@%d", t, p.GetRingSize(), p.GetRangeStart(), p.GetRangeStop(), p.GetUnixTimeNs())
 }
 
 // add records a saved generation, replacing an older one of the same partition.
