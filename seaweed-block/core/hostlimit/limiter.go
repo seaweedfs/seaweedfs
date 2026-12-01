@@ -100,6 +100,7 @@ type lease struct {
 type Limiter struct {
 	testBeforeConfigWrite func()         // test-only crash boundary; immutable before first admission
 	testBeforeConfigLock  func(*os.File) // test-only fault boundary; immutable before first admission
+	testExpireRace        func()         // tests: runs between a hold's expiry decision and its revocation
 	cfg                   Config
 	mu                    sync.Mutex
 	admitWG               sync.WaitGroup
@@ -385,6 +386,9 @@ func (l *Limiter) expire(id uint64) {
 		return
 	}
 	l.mu.Unlock()
+	if h := l.testExpireRace; h != nil {
+		h() // tests: a progress report racing the expiry's decision
+	}
 	l.revoke(id)
 }
 
