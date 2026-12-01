@@ -66,6 +66,7 @@ type Market struct {
 	inflightAdjustmentTTL time.Duration
 	lastBalancedTime      time.Time
 	stopChan              chan struct{}
+	loopDone              chan struct{}
 	balanceRequestChan    chan struct{}
 	hasBalanceRequest     bool
 }
@@ -83,7 +84,8 @@ func NewMarket(partitions []topic.Partition, inflightAdjustmentTTL time.Duration
 		AdjustmentChan:        make(chan *Adjustment, 100),
 		inflightAdjustmentTTL: inflightAdjustmentTTL,
 		stopChan:              make(chan struct{}),
-		balanceRequestChan:    make(chan struct{}),
+		loopDone:              make(chan struct{}),
+		balanceRequestChan:    make(chan struct{}, 1),
 	}
 	m.lastBalancedTime = time.Now()
 	go m.loopBalanceLoad()
@@ -93,7 +95,18 @@ func NewMarket(partitions []topic.Partition, inflightAdjustmentTTL time.Duration
 
 func (m *Market) ShutdownMarket() {
 	close(m.stopChan)
+	<-m.loopDone
 	close(m.AdjustmentChan)
+}
+
+// requestBalance coalesces balance requests into one pending signal. The send
+// must not block: callers hold m.mu, and the balance loop may need m.mu to
+// finish its current pass before it can receive.
+func (m *Market) requestBalance() {
+	select {
+	case m.balanceRequestChan <- struct{}{}:
+	default:
+	}
 }
 
 func (m *Market) AddConsumerInstance(consumer *ConsumerGroupInstance) error {
@@ -105,7 +118,7 @@ func (m *Market) AddConsumerInstance(consumer *ConsumerGroupInstance) error {
 	}
 
 	m.consumerInstances[consumer.InstanceId] = consumer
-	m.balanceRequestChan <- struct{}{}
+	m.requestBalance()
 
 	return nil
 }
@@ -125,7 +138,7 @@ func (m *Market) RemoveConsumerInstance(consumerId ConsumerGroupInstanceId) erro
 			partitionSlot.AssignedTo = nil
 		}
 	}
-	m.balanceRequestChan <- struct{}{}
+	m.requestBalance()
 
 	return nil
 }
@@ -172,6 +185,7 @@ func (m *Market) assignPartitionToConsumer(partition *PartitionSlot) {
 }
 
 func (m *Market) loopBalanceLoad() {
+	defer close(m.loopDone)
 	ticker := time.NewTicker(500 * time.Millisecond)
 	defer ticker.Stop()
 	for {
@@ -187,7 +201,9 @@ func (m *Market) loopBalanceLoad() {
 				}
 				m.inflightAdjustments = inflightAdjustments
 
+				m.mu.Lock()
 				m.doBalanceLoad()
+				m.mu.Unlock()
 				// println("Balance load completed.")
 				m.Status()
 			}
@@ -252,6 +268,11 @@ func (m *Market) adjustBusyConsumers(averageLoad float32) (hasAdjustments bool) 
 		if delta <= 0 {
 			continue
 		}
+		// consumerLoad includes inflight adjustments, so delta can exceed the
+		// partitions actually assigned to this consumer.
+		if delta > len(consumer.AssignedPartitions) {
+			delta = len(consumer.AssignedPartitions)
+		}
 		adjustTime := time.Now()
 		for i := 0; i < delta; i++ {
 			adjustment := &Adjustment{
@@ -263,8 +284,8 @@ func (m *Market) adjustBusyConsumers(averageLoad float32) (hasAdjustments bool) 
 			m.AdjustmentChan <- adjustment
 			m.inflightAdjustments = append(m.inflightAdjustments, adjustment)
 			m.lastBalancedTime = adjustment.ts
+			hasAdjustments = true
 		}
-		hasAdjustments = true
 	}
 	return
 }
@@ -315,7 +336,7 @@ func (m *Market) unassignPartitionSlot(partition topic.Partition) {
 		if p == partition {
 			consumer.AssignedPartitions = append(consumer.AssignedPartitions[:i], consumer.AssignedPartitions[i+1:]...)
 			partitionSlot.AssignedTo = nil
-			m.balanceRequestChan <- struct{}{}
+			m.requestBalance()
 			return
 		}
 	}
@@ -348,6 +369,15 @@ func (m *Market) confirmAssignPartition(partition topic.Partition, consumerInsta
 	partitionSlot.AssignedTo = consumerInstance
 	consumerInstance.AssignedPartitions = append(consumerInstance.AssignedPartitions, partition)
 
+}
+
+func (m *Market) SetMaxPartitionCount(consumerId ConsumerGroupInstanceId, maxPartitionCount int32) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if consumer, exists := m.consumerInstances[consumerId]; exists {
+		consumer.MaxPartitionCount = maxPartitionCount
+	}
 }
 
 func (m *Market) Status() {
