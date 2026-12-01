@@ -33,8 +33,9 @@ type leaseDerived struct {
 }
 
 // leaseView is one volume's renewal state. Guarded by Publisher.leaseMu.
-// deadline (the latest grant, or the restart rule's now+TTL+skew) is owned
-// by the view; d is derived.
+// deadline (the latest grant, or after a restart the restart floor
+// restart+TTL; a barrier adds the skew bound to it) is owned by the view; d
+// is derived.
 type leaseView struct {
 	d        leaseDerived
 	deadline time.Time
@@ -121,12 +122,23 @@ func (p *Publisher) setLeaseDeadlineLocked(volume string, t time.Time, raise boo
 }
 
 // replyExpiryNS is the expiry reported to a host: what was granted (the
-// deadline), never a persisted value.
+// deadline), never a persisted value. Without a deadline (a published lease
+// always has one) it reports 0, which gives the host no validity: fail
+// closed.
 func (lv *leaseView) replyExpiryNS() int64 {
 	if lv.deadline.IsZero() {
-		return lv.d.horizon // unreachable: a published lease always has a deadline
+		return 0
 	}
 	return lv.deadline.UnixNano()
+}
+
+// deadlineValidity is the host validity a grant expiring at deadline leaves
+// at now: deadline minus half the skew bound, capped at the TTL, never
+// negative. Both times are this process's, so the difference uses their
+// monotonic readings.
+func (p *Publisher) deadlineValidity(deadline time.Time, maxSkewNS int64, now time.Time) time.Duration {
+	skew := p.workspaceSkew(&WorkspaceLease{MaxClockSkewNS: maxSkewNS})
+	return max(0, min(deadline.Add(-skew/2).Sub(now), p.workspaceTTL))
 }
 
 // WorkspaceLeaseReply returns the published lease with its expiry set to
@@ -215,9 +227,9 @@ func (p *Publisher) PublishedAuthorityLines() map[string]PublishedLine {
 
 // RenewWorkspaceLease answers a live holder from memory: it takes only the
 // leaf leaseMu, does no I/O and never waits on p.mu or the store. The grant
-// is now+TTL; nothing is written. A restarted master does not trust any
-// earlier grant to have ended before its restart floor (restart + TTL +
-// skew, set at load), so no durable horizon is needed. A first grant and an
+// is now+TTL; nothing is written. A restarted master grants a different
+// holder only once its restart floor (deadline restart + TTL, set at load)
+// plus the skew bound has passed, so no durable horizon is needed. A first grant and an
 // expired re-grant after the shared move barrier write synchronously.
 func (p *Publisher) RenewWorkspaceLease(ctx context.Context, volume, holder string, epoch uint64) (WorkspaceLease, error) {
 	if err := ctx.Err(); err != nil {
@@ -264,18 +276,21 @@ func (p *Publisher) RenewWorkspaceLease(ctx context.Context, volume, holder stri
 		unlock()
 		return WorkspaceLease{}, fmt.Errorf("workspace durable store unavailable or uncertain")
 	}
-	grant := now.Add(p.workspaceTTL).UnixNano()
+	// The grant stays a time.Time with its monotonic reading: the deadline
+	// it raises is what admission compares (this process's own clock); only
+	// the reply carries wall nanoseconds.
+	grant := now.Add(p.workspaceTTL)
 	// A grant without positive host validity (expiry minus half the skew
 	// bound, leaseFact) would make the host fence on an invalid reply and lose
 	// its remaining validity; refuse with an error instead.
-	if p.workspaceLeaseValidityAt(WorkspaceLease{ExpiresAtNS: grant, MaxClockSkewNS: lv.d.maxSkewNS}, now) == 0 {
+	if p.deadlineValidity(grant, lv.d.maxSkewNS, now) == 0 {
 		unlock()
 		return WorkspaceLease{}, fmt.Errorf("workspace lease: a grant of %s leaves no host validity under skew bound %s", p.workspaceTTL, time.Duration(lv.d.maxSkewNS))
 	}
-	if g := time.Unix(0, grant); g.After(lv.deadline) {
-		lv.deadline = g
+	if grant.After(lv.deadline) {
+		lv.deadline = grant
 	}
-	l := WorkspaceLease{ReplicaID: holder, Epoch: epoch, ExpiresAtNS: grant, MaxClockSkewNS: lv.d.maxSkewNS}
+	l := WorkspaceLease{ReplicaID: holder, Epoch: epoch, ExpiresAtNS: grant.UnixNano(), MaxClockSkewNS: lv.d.maxSkewNS}
 	p.leaseMu.Unlock()
 	return l, nil
 }

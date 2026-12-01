@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 )
@@ -79,4 +80,26 @@ func TestARecordWrittenNowIsRefusedByAV100Master(t *testing.T) {
 	if _, err := decodeEnvelope(raw, "v"); err != nil {
 		t.Fatalf("today's decoder refuses today's record: %v", err)
 	}
+}
+
+// The deadline admission compares keeps its monotonic reading through a
+// first grant and through every renewal, so a wall-clock step inside one
+// master neither shortens nor extends a lease (Go prints a monotonic
+// reading as "m=").
+func TestLeaseDeadlineKeepsItsMonotonicReading(t *testing.T) {
+	ctx := context.Background()
+	p := NewPublisher(nil, WithStore(&deleteGrantStore{}), WithWorkspaceLeaseConfig(30*time.Second, nil)) // the real clock
+	bindAndGrant(t, p, "v", "r")
+	monotonic := func(what string) {
+		t.Helper()
+		if d := p.leaseDeadlineLockedForTest("v"); !strings.Contains(d.String(), "m=") {
+			t.Fatalf("%s: the deadline %v has no monotonic reading: admission would compare wall time", what, d)
+		}
+	}
+	monotonic("after the first grant")
+	time.Sleep(2 * time.Millisecond)
+	if _, err := p.RenewWorkspaceLease(ctx, "v", "r", 1); err != nil {
+		t.Fatal(err)
+	}
+	monotonic("after a renewal")
 }

@@ -336,9 +336,7 @@ func (p *Publisher) AckWorkspaceRevocation(ctx context.Context, volume string, a
 	if !ok || line.info.ReplicaID != ack.ReplicaID || line.info.Epoch != ack.Epoch || ack.Holder == "" || s == nil || s.Lease == nil || !s.Lease.Revoking {
 		return fmt.Errorf("workspace revoke ACK: stale or unsolicited")
 	}
-	lease := *s.Lease
-	lease.ExpiresAtNS = p.leaseDeadlineLocked(volume).UnixNano()
-	if p.WorkspaceLeaseValidity(lease) == 0 {
+	if p.deadlineValidity(p.leaseDeadlineLocked(volume), s.Lease.MaxClockSkewNS, p.workspaceNow()) == 0 {
 		return fmt.Errorf("workspace revoke ACK: lease expired; forced move required")
 	}
 	s.Ack = &ack
@@ -476,8 +474,9 @@ func (p *Publisher) forcedMoveAdmissionLocked(volume string, lease *WorkspaceLea
 // returns the barrier (the audit bound of the lost range: the granted or
 // restart deadline plus skew) whether or not it has passed, and an error
 // while it has not. The deadline is this process's own (the latest grant it
-// made, or after a restart the restart floor, restart + TTL + skew); no
-// value written by an earlier process is read. Caller holds p.mu.
+// made, or after a restart the restart floor, restart + TTL); the barrier is
+// that deadline plus the skew bound. No value written by an earlier process
+// is read. Caller holds p.mu.
 func (p *Publisher) forcedMoveBarrierLocked(volume string, lease *WorkspaceLease) (lostUntil int64, now time.Time, err error) {
 	now = p.workspaceNow()
 	skew := p.workspaceSkew(lease)
