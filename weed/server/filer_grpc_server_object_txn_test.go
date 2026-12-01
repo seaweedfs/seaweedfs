@@ -1283,3 +1283,32 @@ func TestObjectTransactionLogTsNs(t *testing.T) {
 		t.Fatalf("refused mutation: failed_mutation %v log_ts_ns %d, want set and 0", refused.FailedMutation, refused.LogTsNs)
 	}
 }
+
+// With the wall clock behind stamps already issued, each transaction's stamp
+// still follows its own event and the previous transaction's stamp.
+func TestObjectTransactionLogTsNsClockBehind(t *testing.T) {
+	now := time.Unix(1700000000, 0)
+	fs, store := newTxnTestServer(t, map[string]*filer.Entry{
+		"/buckets/b/obj": {Attr: filer.Attr{Inode: 1, Mtime: now, Crtime: now, Mode: 0644}},
+	})
+	prev := time.Now().Add(time.Hour).UnixNano()
+	fs.filer.LocalDeliveredThroughTsNs(prev)
+
+	for i := 0; i < 2; i++ {
+		resp, err := fs.ObjectTransaction(context.Background(), &filer_pb.ObjectTransactionRequest{
+			LockKey: "/buckets/b/obj",
+			Mutations: []*filer_pb.ObjectMutation{{
+				Type: filer_pb.ObjectMutation_PATCH_EXTENDED, Directory: "/buckets/b", Name: "obj",
+				SetExtended: map[string][]byte{"X-Amz-Meta-k": []byte(strconv.Itoa(i))},
+			}},
+		})
+		if err != nil || resp.Error != "" {
+			t.Fatalf("txn %d: err=%v resp=%q", i, err, resp.GetError())
+		}
+		event := store.entries["/buckets/b/obj"].CommitTsNs
+		if event <= prev || resp.LogTsNs <= event {
+			t.Fatalf("txn %d: previous %d, event %d, log_ts_ns %d; want increasing", i, prev, event, resp.LogTsNs)
+		}
+		prev = resp.LogTsNs
+	}
+}

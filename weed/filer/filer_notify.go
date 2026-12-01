@@ -256,6 +256,14 @@ func (f *Filer) ReleaseEntryCommitTsNs(tsNs int64) {
 	f.metaLogInflight.release(tsNs)
 }
 
+// LogFenceTsNs returns a stamp above every event stamped so far; every later
+// event stamps above it, even after the wall clock steps back.
+func (f *Filer) LogFenceTsNs() int64 {
+	tsNs := f.metaLogInflight.stamp()
+	f.metaLogInflight.release(tsNs)
+	return tsNs
+}
+
 // stampOf returns the event's timestamp: the entry's in-flight stamp, or a
 // fresh one for events with no newly stamped entry (deletes).
 func (f *Filer) stampOf(newEntry *Entry) int64 {
