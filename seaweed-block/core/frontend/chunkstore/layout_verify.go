@@ -51,13 +51,30 @@ func VerifyLayout(ctx context.Context, f Filer, base, vol string, opts layout.Ve
 	}
 	s := &LayoutStore{f: f, b: b, root: path.Join(base, vol)}
 	opts.List = s.List
+	opts.Stat = s.verifyStat
 	// Keep the generation from the same lookup as the HEAD bytes walked by
 	// Verify. A later lookup must confirm every observed HEAD, including live
 	// dependent targets, before publishing absence/reachability findings.
 	heads := map[string]layout.Head{}
+	// Immutable metadata may be shared by several roots. Keep it for this
+	// pass, but never retain chunk bodies or cache mutable HEAD observations.
+	type metadataObject struct {
+		data  []byte
+		found bool
+	}
+	metadata := map[string]metadataObject{}
 	fetch := func(ctx context.Context, p string) ([]byte, bool, error) {
 		if path.Base(p) != layout.HeadName {
-			return s.Fetch(ctx, p)
+			parts := strings.Split(strings.TrimPrefix(p, base+"/"), "/")
+			cacheable := len(parts) == 2 && parts[1] == layout.VolumeName || len(parts) == 3 && (parts[1] == layout.RootDir || parts[1] == layout.SegDir)
+			if cached, ok := metadata[p]; ok && cacheable {
+				return cached.data, cached.found, nil
+			}
+			data, found, err := s.Fetch(ctx, p)
+			if cacheable && err == nil {
+				metadata[p] = metadataObject{data, found}
+			}
+			return data, found, err
 		}
 		b, head, found, err := s.verifyHead(ctx, p)
 		heads[p] = head
@@ -101,6 +118,34 @@ func VerifyLayout(ctx context.Context, f Filer, base, vol string, opts layout.Ve
 		res.Findings = kept
 	}
 	return res, nil
+}
+
+// verifyStat checks the filer's binding and size, not the needle's bytes.
+// Reading and hashing those bytes belongs to data depth.
+func (s *LayoutStore) verifyStat(ctx context.Context, p string) (bool, error) {
+	if !path.IsAbs(p) || path.Clean(p) != p || !strings.HasPrefix(p, path.Dir(s.root)+"/") {
+		return false, errors.New("chunkstore: object path outside the store base")
+	}
+	e, err := s.f.LookupEntry(ctx, path.Dir(p), path.Base(p))
+	if errors.Is(err, ErrNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if e == nil || e.IsDirectory {
+		return false, fmt.Errorf("%w: %s is not a file", layout.ErrCorrupt, p)
+	}
+	if len(e.Chunks) == 0 {
+		if e.Attributes != nil && e.Attributes.FileSize != uint64(len(e.Content)) {
+			return false, fmt.Errorf("%w: inline size mismatch for %s", layout.ErrCorrupt, p)
+		}
+		return true, nil
+	}
+	if len(e.Content) != 0 || len(e.Chunks) != 1 || e.Chunks[0] == nil || e.Chunks[0].Offset != 0 || e.Chunks[0].FileId == "" || e.Attributes == nil || e.Attributes.FileSize != e.Chunks[0].Size {
+		return false, fmt.Errorf("%w: invalid file binding or size for %s", layout.ErrCorrupt, p)
+	}
+	return true, nil
 }
 
 // verifyHead preserves inline bytes for the kernel's malformed/identity

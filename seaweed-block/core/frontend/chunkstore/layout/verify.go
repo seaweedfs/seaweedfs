@@ -40,6 +40,9 @@ type VerifyOptions struct {
 	Depth      string   // DepthNames (default) or DepthFull
 	Orphans    bool     // also report unreachable own names (needs List)
 	List       List
+	// Stat checks a chunk's presence and size without reading its body.
+	// In-memory callers may omit it and supply those bytes through Fetch.
+	Stat func(ctx context.Context, p string) (found bool, err error)
 }
 
 // Finding is one problem found at Path (relative to <base>).
@@ -67,6 +70,7 @@ type verifier struct {
 	ownPool   map[string]bool // reachable own names, by path relative to the volume
 	ownMeta   map[string]bool
 	owners    map[string]ownerID // VOLUME id per chunk owner, read once
+	checked   map[string]bool    // chunk paths checked across all roots
 	ownID     VolumeID
 }
 
@@ -93,7 +97,7 @@ func Verify(ctx context.Context, base, vol string, fetch Fetch, opts VerifyOptio
 	if opts.Orphans && opts.List == nil {
 		return VerifyResult{}, errors.New("layout: verify orphans needs a list")
 	}
-	v := &verifier{base: base, vol: vol, fetch: fetch, opts: opts, ownPool: map[string]bool{}, ownMeta: map[string]bool{}, owners: map[string]ownerID{}}
+	v := &verifier{base: base, vol: vol, fetch: fetch, opts: opts, ownPool: map[string]bool{}, ownMeta: map[string]bool{}, owners: map[string]ownerID{}, checked: map[string]bool{}}
 	v.res.Complete = true
 	head, ok, err := v.head(ctx, vol)
 	if err != nil {
@@ -308,6 +312,10 @@ func (v *verifier) chunks(ctx context.Context, r *Reader, seg Segment, count boo
 		v.res.Chunks++
 		dir := VolumeDir(ref.Owner, ref.OwnerID)
 		p := path.Join(dir, ref.Chunk.Path())
+		if v.checked[p] {
+			continue
+		}
+		v.checked[p] = true
 		o, seen := v.owners[dir]
 		if !seen {
 			id, ok, err := v.volumeID(ctx, dir, false)
@@ -329,8 +337,18 @@ func (v *verifier) chunks(ctx context.Context, r *Reader, seg Segment, count boo
 			}
 			continue
 		}
-		_, ok, err := v.fetch(ctx, path.Join(v.base, p))
+		var ok bool
+		var err error
+		if v.opts.Stat != nil {
+			ok, err = v.opts.Stat(ctx, path.Join(v.base, p))
+		} else {
+			_, ok, err = v.fetch(ctx, path.Join(v.base, p))
+		}
 		if err != nil {
+			if errors.Is(err, ErrCorrupt) {
+				v.find(FindCorrupt, p, err.Error())
+				continue
+			}
 			return fmt.Errorf("layout: read %s: %w", p, err)
 		}
 		if !ok {

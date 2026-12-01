@@ -869,6 +869,12 @@ must also match VOLUME; the eight-character directory suffix is not an identity
 check. Source and restore-target chunks are checked in their owners' canonical
 directories using each reference's full owner id.
 
+The default `--depth bindings` (also named `meta`) checks each distinct chunk's
+filer entry and the consistency of its declared size without fetching the chunk
+body. It does not detect content damage or a missing backing needle behind a
+present entry; use `--depth data` for those checks. Roots and segments are still
+read and decoded, and shared immutable objects are checked once per pass.
+
 Verify is read-only: exit 0 means complete with no findings, 3 means complete
 with findings, 1 means incomplete, and 2 means invalid arguments. `--depth data`
 checks chunk hashes and requires an explicit timeout. `--orphans` only reports;
