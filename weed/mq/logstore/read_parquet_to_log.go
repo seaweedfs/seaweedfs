@@ -96,6 +96,8 @@ func newParquetReader(filerClient filer_pb.FilerClient, t topic.Topic, p topic.P
 			return startPosition, false, nil
 		}
 	}
+	// compaction keeps a schemaless message's bytes as they were in _value
+	isSchemaless := isSchemalessRecordType(recordType)
 	// files compacted before the _offset column existed lack it, and a row is read by column position
 	recordTypeWithoutOffset := schema.NewRecordTypeBuilder(proto.Clone(recordType).(*schema_pb.RecordType)).
 		WithField(SW_COLUMN_NAME_TS, schema.TypeInt64).
@@ -162,9 +164,11 @@ func newParquetReader(filerClient filer_pb.FilerClient, t topic.Topic, p topic.P
 					continue
 				}
 
-				data, marshalErr := proto.Marshal(recordValue)
-				if marshalErr != nil {
-					return processedTsNs, false, fmt.Errorf("marshal record value: %w", marshalErr)
+				var data []byte
+				if isSchemaless {
+					data = recordValue.Fields[SW_COLUMN_NAME_VALUE].GetBytesValue()
+				} else if data, err = proto.Marshal(recordValue); err != nil {
+					return processedTsNs, false, fmt.Errorf("marshal record value: %w", err)
 				}
 
 				logEntry := &filer_pb.LogEntry{

@@ -368,8 +368,8 @@ func TestCompactionKeepsOffsetsBesideALegacyLogFile(t *testing.T) {
 	}
 }
 
-// A schemaless topic's parquet rows keep their offsets, so a fetch by offset
-// returns every record at its own offset.
+// A schemaless topic's parquet rows keep their offsets and values, so a fetch by
+// offset returns every record at its own offset with the bytes it was published with.
 func TestCompactedSchemalessRowsKeepTheirOffsets(t *testing.T) {
 	f, client := newCompactionFiler(t)
 	f.putTopicConf(t)
@@ -382,8 +382,8 @@ func TestCompactedSchemalessRowsKeepTheirOffsets(t *testing.T) {
 		t.Fatalf("read %d records, want 10: %v", len(got), got)
 	}
 	for i, entry := range got {
-		if entry.Offset != int64(i) || string(entry.Key) != fmt.Sprintf("k%d", i) {
-			t.Errorf("record %d: offset %d key %q", i, entry.Offset, entry.Key)
+		if entry.Offset != int64(i) || string(entry.Key) != fmt.Sprintf("k%d", i) || string(entry.Data) != fmt.Sprintf("value-%d", i) {
+			t.Errorf("record %d: offset %d key %q data %q", i, entry.Offset, entry.Key, entry.Data)
 		}
 	}
 }
