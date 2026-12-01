@@ -280,7 +280,7 @@ func (fs *FilerServer) CreateEntry(ctx context.Context, req *filer_pb.CreateEntr
 
 	// Fence stamped under the lock: a no-op create returns no event, but the
 	// acknowledged state still reflects everything at or below this.
-	resp.LogTsNs = time.Now().UnixNano()
+	resp.LogTsNs = fs.filer.LogFenceTsNs()
 	resp.LogSignature = fs.filer.Signature
 
 	// Evaluate the optional precondition against the current entry while the
@@ -1033,7 +1033,7 @@ func (fs *FilerServer) updateEntry(ctx context.Context, req *filer_pb.UpdateEntr
 
 	// Fence stamped under the lock: the no-change path below returns no event,
 	// but the acknowledged state still reflects everything at or below this.
-	logTsNs := time.Now().UnixNano()
+	logTsNs := fs.filer.LogFenceTsNs()
 
 	transactional := fs.filer.RefusesConflictingCommits(lockPath)
 	var entry *filer.Entry
