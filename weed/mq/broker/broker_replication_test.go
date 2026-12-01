@@ -1,8 +1,12 @@
 package broker
 
 import (
+	"context"
+	"encoding/binary"
 	"errors"
+	"fmt"
 	"net"
+	"sort"
 	"testing"
 	"time"
 
@@ -162,5 +166,80 @@ func TestLeaderStoresAndSealsWhenItLosesItsFollower(t *testing.T) {
 	f.mu.Unlock()
 	if earliest, hwm := stored.Bounds(); earliest != 0 || hwm != 10 {
 		t.Fatalf("stored offsets %d..%d, want 0..9", earliest, hwm-1)
+	}
+}
+
+// A follower whose leader vanishes takes the fence and stores what the leader had
+// not, exactly once.
+func TestFollowerTakesOverALostLeader(t *testing.T) {
+	f, follower := newFencingFiler(t)
+	follower.fca = &filer_client.FilerClientAccessor{
+		GetGrpcDialOption: follower.GetGrpcDialOption,
+		GetFilers:         func() []pb.ServerAddress { return []pb.ServerAddress{follower.GetFiler()} },
+	}
+	followerAddr, _ := startFollower(t, follower)
+	leaderAddr := "127.0.0.1:18888"
+	fencePath := topic.PartitionFencePath(fenceTestTopic, fenceTestPartition)
+	dir := topic.PartitionDir(fenceTestTopic, fenceTestPartition)
+	f.put(fencePath, fenceAt(leaderAddr, "1", time.Now().Unix(), false))
+	// the leader had stored offsets 0..4 before it went
+	f.put(dir+"/"+topic.LogFileName(time.Now(), 0), &filer_pb.Entry{Name: topic.LogFileName(time.Now(), 0), Attributes: &filer_pb.FuseAttributes{}, Extended: rangeExtended(0, 4)})
+
+	conn, err := grpc.NewClient(followerAddr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	ctx, vanish := context.WithCancel(context.Background())
+	stream, err := mq_pb.NewSeaweedMessagingClient(conn).PublishFollowMe(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := stream.Send(&mq_pb.PublishFollowMeRequest{Message: &mq_pb.PublishFollowMeRequest_Init{Init: &mq_pb.PublishFollowMeRequest_InitMessage{
+		Topic: fenceTestTopic.ToPbTopic(), Partition: fenceTestPartition.ToPbPartition(), Epoch: 1, Leader: leaderAddr,
+	}}}); err != nil {
+		t.Fatal(err)
+	}
+	for offset := int64(0); offset < 10; offset++ {
+		if err := stream.Send(&mq_pb.PublishFollowMeRequest{Message: &mq_pb.PublishFollowMeRequest_Entry{Entry: &filer_pb.LogEntry{TsNs: time.Now().UnixNano(), Key: []byte("k"), Data: []byte("v"), Offset: offset}}}); err != nil {
+			t.Fatal(err)
+		}
+		if ack, err := stream.Recv(); err != nil || ack.AckOffset != offset {
+			t.Fatalf("ack %v, %v; want offset %d", ack, err, offset)
+		}
+	}
+	vanish()
+
+	deadline := time.Now().Add(20 * time.Second)
+	for !fenceSealed(f.entry(fencePath)) {
+		if time.Now().After(deadline) {
+			t.Fatal("follower did not take over and seal")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if writer := string(f.entry(fencePath).Extended[mq.ExtendedAttrFenceWriter]); writer != follower.option.BrokerAddress().String() {
+		t.Fatalf("fence held by %s", writer)
+	}
+	var stored []string
+	f.mu.Lock()
+	for path, entry := range f.entries {
+		if d, name := util.FullPath(path).DirAndName(); d == dir && name != topic.PartitionFenceName {
+			var r mq.OffsetRange
+			r.Add(entry.Extended)
+			earliest, hwm := r.Bounds()
+			stored = append(stored, fmt.Sprintf("%d-%d", earliest, hwm-1))
+		}
+	}
+	f.mu.Unlock()
+	sort.Strings(stored)
+	if want := []string{"0-4", "5-9"}; fmt.Sprint(stored) != fmt.Sprint(want) {
+		t.Fatalf("stored ranges %v, want %v", stored, want)
+	}
+}
+
+func rangeExtended(min, max int64) map[string][]byte {
+	return map[string][]byte{
+		mq.ExtendedAttrOffsetMin: binary.BigEndian.AppendUint64(nil, uint64(min)),
+		mq.ExtendedAttrOffsetMax: binary.BigEndian.AppendUint64(nil, uint64(max)),
 	}
 }

@@ -1,8 +1,11 @@
 package broker
 
 import (
+	"context"
+	"encoding/binary"
 	"fmt"
 	"sort"
+	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/mq/topic"
@@ -28,7 +31,9 @@ func (b *MessageQueueBroker) PublishFollowMe(stream mq_pb.SeaweedMessaging_Publi
 	for {
 		req, err := stream.Recv()
 		if err != nil {
-			glog.V(0).Infof("follow stream of %v %v from %s at epoch %d ended with %d unstored entries: %v", t, p, init.Leader, init.Epoch, len(held), err)
+			// the leader went without closing the stream, so it may not have stored these
+			glog.Warningf("follow stream of %v %v from %s at epoch %d broke with %d unstored entries: %v", t, p, init.Leader, init.Epoch, len(held), err)
+			b.takeOverPartition(t, p, init, held)
 			return nil
 		}
 		switch m := req.Message.(type) {
@@ -54,4 +59,43 @@ func (b *MessageQueueBroker) PublishFollowMe(stream mq_pb.SeaweedMessaging_Publi
 func dropStored(held []*filer_pb.LogEntry, offset int64) []*filer_pb.LogEntry {
 	i := sort.Search(len(held), func(i int) bool { return held[i].Offset > offset })
 	return append([]*filer_pb.LogEntry(nil), held[i:]...)
+}
+
+// takeOverPartition moves the fence from a lost leader to this follower, stores the
+// entries the leader had not, and ends the generation. Every acked entry is here,
+// since the leader acks only what this follower holds.
+func (b *MessageQueueBroker) takeOverPartition(t topic.Topic, p topic.Partition, init *mq_pb.PublishFollowMeRequest_InitMessage, held []*filer_pb.LogEntry) {
+	ctx := context.Background()
+	fence, err := b.takeOverPartitionFence(ctx, t, p, init.Epoch, init.Leader)
+	if err != nil {
+		glog.V(0).Infof("not taking over %v %v epoch %d: %v", t, p, init.Epoch, err)
+		return
+	}
+	// with the fence moved, nothing else adds to what is stored
+	_, highWaterMark, err := b.getOffsetRangeFromChunkMetadata(t, p)
+	if err != nil {
+		glog.Errorf("take over %v %v epoch %d: %v", t, p, init.Epoch, err)
+		return
+	}
+	held = dropStored(held, highWaterMark-1)
+	if len(held) > 0 {
+		var data []byte
+		for _, entry := range held {
+			encoded, err := entry.MarshalVT()
+			if err != nil {
+				glog.Errorf("take over %v %v epoch %d: %v", t, p, init.Epoch, err)
+				return
+			}
+			data = binary.BigEndian.AppendUint32(data, uint32(len(encoded)))
+			data = append(data, encoded...)
+		}
+		first, last := held[0], held[len(held)-1]
+		targetFile := topic.PartitionDir(t, p) + "/" + topic.LogFileName(time.Unix(0, first.TsNs), first.Offset)
+		if err := b.writeLogFile(ctx, fence, targetFile, data, first.Offset, last.Offset); err != nil {
+			glog.Errorf("take over %v %v epoch %d: store offsets %d-%d: %v", t, p, init.Epoch, first.Offset, last.Offset, err)
+			return
+		}
+	}
+	glog.V(0).Infof("took over %v %v epoch %d from %s, stored %d entries", t, p, init.Epoch, init.Leader, len(held))
+	b.sealAndReportGeneration(ctx, t, p, fence, init.Epoch)
 }
