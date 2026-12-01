@@ -198,7 +198,8 @@ func newestMessageTime(entry *filer_pb.Entry) time.Time {
 	if tsNs := extendedInt64(entry.Extended, mq.ExtendedAttrTimestampMax, 0); tsNs > 0 {
 		return time.Unix(0, tsNs)
 	}
-	return time.Unix(entry.GetAttributes().GetMtime(), 0)
+	// Mtime is truncated to the second the write landed in
+	return time.Unix(entry.GetAttributes().GetMtime()+1, 0)
 }
 
 func extendedInt64(extended map[string][]byte, key string, missing int64) int64 {

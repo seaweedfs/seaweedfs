@@ -108,6 +108,25 @@ func TestPurgeStopsAtTheFirstRetainedFile(t *testing.T) {
 	}
 }
 
+// A log file's Mtime is in whole seconds, so a file flushed in the cutoff's
+// second may hold messages after the cutoff and is kept.
+func TestPurgeKeepsAFileFlushedInTheCutoffSecond(t *testing.T) {
+	f, b := newFencingFiler(t)
+	p, _ := newFencedPartition(t, b)
+	flushed := time.Unix(time.Now().Add(-2*time.Hour).Unix(), 0)
+	start := time.Date(2026, 11, 30, 10, 0, 0, 0, time.UTC)
+	f.putLogFile(start, 0, 99, flushed.Add(-time.Minute))
+	kept := f.putLogFile(start.Add(time.Minute), 100, 199, flushed)
+	newest := f.putLogFile(start.Add(2*time.Minute), 200, 299, time.Now())
+
+	if err := b.purgeExpiredLogFiles(context.Background(), fenceTestTopic, p, flushed.Add(500*time.Millisecond)); err != nil {
+		t.Fatal(err)
+	}
+	if files := f.partitionFiles(); !slices.Equal(files, []string{kept, newest}) {
+		t.Fatalf("files left %v, want %s kept", files, kept)
+	}
+}
+
 // File names need not sort in offset order, as after a reload whose first window
 // carries an earlier timestamp; the purge still takes the lowest offsets first.
 func TestPurgeWalksFilesInOffsetOrder(t *testing.T) {
