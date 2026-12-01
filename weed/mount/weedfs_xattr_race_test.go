@@ -83,13 +83,14 @@ func TestXAttrReadsAgainstSetAndRemoveOnOpenFile(t *testing.T) {
 	wfs, fh := openXAttrRaceHandle(t, nil)
 	inode := fh.inode
 	runXAttrRace(func(i int) {
-		name := fmt.Sprintf("user.k%d", i%64)
+		// each name is set and then removed, so every removal deletes a key
+		name := fmt.Sprintf("user.k%d", (i/2)%64)
 		if i%2 == 0 {
 			if code := wfs.SetXAttr(nil, &fuse.SetXAttrIn{InHeader: fuse.InHeader{NodeId: inode}}, name, []byte("v")); code != fuse.OK {
 				t.Errorf("SetXAttr(%q) = %v", name, code)
 			}
-		} else {
-			wfs.RemoveXAttr(nil, &fuse.InHeader{NodeId: inode}, name)
+		} else if code := wfs.RemoveXAttr(nil, &fuse.InHeader{NodeId: inode}, name); code != fuse.OK {
+			t.Errorf("RemoveXAttr(%q) = %v", name, code)
 		}
 	}, getXAttrReader(t, wfs, inode, "user.a"), getXAttrReader(t, wfs, inode, "security.capability"), listXAttrReader(wfs, inode))
 }
