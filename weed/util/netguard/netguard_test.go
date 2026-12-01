@@ -20,6 +20,10 @@ func TestCheckIPByPolicy(t *testing.T) {
 		{"fe80::1", false, false, false},
 		{"0.0.0.0", false, false, false},
 		{"64:ff9b::a9fe:a9fe", false, false, false},
+		{"fd00:ec2::254", false, false, false},
+		{"fd00::1", false, true, true},
+		{"100.100.100.200", false, false, false},
+		{"64:ff9b::6464:64c8", false, false, false},
 	}
 	for _, c := range cases {
 		ip := net.ParseIP(c.ip)

@@ -46,10 +46,15 @@ func IsMetadataHost(host string) bool {
 	return ok
 }
 
-// imdsIPv4 is the AWS/Azure/GCP IPv4 IMDS address. It is link-local and is
-// already covered by IsLinkLocalUnicast, but is named explicitly so the
-// error message is unambiguous in logs.
-var imdsIPv4 = net.ParseIP("169.254.169.254")
+// metadataIPs are instance metadata service addresses. 169.254.169.254 is
+// link-local and already refused, but is named so the log is unambiguous.
+// AWS's IPv6 fd00:ec2::254 is unique-local and Alibaba's 100.100.100.200 is in
+// the CGNAT range, so the Private and Local policies would otherwise allow them.
+var metadataIPs = []net.IP{
+	net.ParseIP("169.254.169.254"),
+	net.ParseIP("fd00:ec2::254"),
+	net.ParseIP("100.100.100.200"),
+}
 
 // cgnatNet is the RFC 6598 carrier-grade NAT range (100.64.0.0/10). The
 // stdlib's IsPrivate covers RFC 1918 but not CGNAT, so check it explicitly.
@@ -60,8 +65,10 @@ func CheckIP(endpoint string, ip net.IP, policy Policy) error {
 	if ip == nil {
 		return nil
 	}
-	if ip.Equal(imdsIPv4) {
-		return fmt.Errorf("remote endpoint %q targets instance metadata service %s", endpoint, ip)
+	for _, metadataIP := range metadataIPs {
+		if ip.Equal(metadataIP) {
+			return fmt.Errorf("remote endpoint %q targets instance metadata service %s", endpoint, ip)
+		}
 	}
 	switch {
 	case ip.IsLoopback() && policy != Local:
