@@ -26,6 +26,7 @@ const fullConfiguration = `<?xml version="1.0" encoding="UTF-8"?>
     <Id>all</Id>
     <Queue>arn:aws:sqs:::raw</Queue>
     <Event>s3:ObjectCreated:Put</Event>
+    <Filter><S3Key><FilterRule><Name>prefix</Name><Value>raw/</Value></FilterRule></S3Key></Filter>
   </QueueConfiguration>
   <CloudFunctionConfiguration>
     <Id>fn</Id>
@@ -48,7 +49,7 @@ func TestParseConfiguration(t *testing.T) {
 			Prefix:      "images/",
 			Suffix:      ".jpg",
 		},
-		{ID: "all", Destination: "arn:aws:sqs:::raw", Target: "raw", Events: []string{"s3:ObjectCreated:Put"}},
+		{ID: "all", Destination: "arn:aws:sqs:::raw", Target: "raw", Events: []string{"s3:ObjectCreated:Put"}, Prefix: "raw/"},
 		{
 			ID:          "fn",
 			Destination: "arn:aws:lambda:us-east-1:123456789012:function:raw",
@@ -103,7 +104,8 @@ func manyQueues(n int) string {
 	var b strings.Builder
 	b.WriteString(`<NotificationConfiguration>`)
 	for i := 0; i < n; i++ {
-		fmt.Fprintf(&b, `<QueueConfiguration><Id>q%d</Id><Queue>arn:aws:sqs:::t</Queue><Event>s3:ObjectCreated:*</Event></QueueConfiguration>`, i)
+		fmt.Fprintf(&b, `<QueueConfiguration><Id>q%d</Id><Queue>arn:aws:sqs:::t</Queue><Event>s3:ObjectCreated:*</Event>`+
+			`<Filter><S3Key><FilterRule><Name>prefix</Name><Value>q%d/</Value></FilterRule></S3Key></Filter></QueueConfiguration>`, i, i)
 	}
 	b.WriteString(`</NotificationConfiguration>`)
 	return b.String()
@@ -176,22 +178,57 @@ func TestParseConfigurationLimits(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, config.Rules[0].Prefix, 1024)
 
-	// Overlapping rules are allowed; each one matches on its own.
-	overlap := `<NotificationConfiguration>` +
-		`<QueueConfiguration><Id>a</Id><Queue>arn:aws:sqs:::t</Queue><Event>s3:ObjectCreated:*</Event></QueueConfiguration>` +
-		`<QueueConfiguration><Id>b</Id><Queue>arn:aws:sqs:::t</Queue><Event>s3:ObjectCreated:Put</Event></QueueConfiguration>` +
-		`</NotificationConfiguration>`
-	config, err = ParseConfiguration([]byte(overlap))
-	require.NoError(t, err)
-	require.Len(t, config.Rules, 2)
+}
+
+func TestParseConfigurationOverlap(t *testing.T) {
+	rule := func(dest, events, prefix, suffix string) string {
+		var filter string
+		if prefix != "" || suffix != "" {
+			filter = `<Filter><S3Key>` + filterRule("prefix", prefix) + filterRule("suffix", suffix) + `</S3Key></Filter>`
+		}
+		return `<QueueConfiguration><Queue>arn:aws:sqs:::` + dest + `</Queue>` + events + filter + `</QueueConfiguration>`
+	}
+	doc := func(rules ...string) string {
+		return `<NotificationConfiguration>` + strings.Join(rules, "") + `</NotificationConfiguration>`
+	}
+	created, put, removed := `<Event>s3:ObjectCreated:*</Event>`, `<Event>s3:ObjectCreated:Put</Event>`, `<Event>s3:ObjectRemoved:*</Event>`
+	cases := []struct {
+		name    string
+		doc     string
+		overlap bool
+	}{
+		{"same event, no filters", doc(rule("a", created, "", ""), rule("b", created, "", "")), true},
+		{"wildcard covers the other", doc(rule("a", created, "", ""), rule("a", put, "", "")), true},
+		{"nested prefixes", doc(rule("a", put, "logs/", ""), rule("b", put, "logs/app/", "")), true},
+		{"nested suffixes", doc(rule("a", put, "", ".jpg"), rule("b", put, "", "a.jpg")), true},
+		{"prefix and suffix rules", doc(rule("a", put, "images/", ""), rule("b", put, "", ".jpg")), true},
+		{"shared event in a list", doc(rule("a", removed+put, "", ""), rule("b", created, "", "")), true},
+		{"different events", doc(rule("a", created, "", ""), rule("b", removed, "", "")), false},
+		{"disjoint prefixes", doc(rule("a", created, "images/", ""), rule("b", created, "logs/", "")), false},
+		{"disjoint suffixes", doc(rule("a", created, "", ".jpg"), rule("b", created, "", ".png")), false},
+		{"sibling events", doc(rule("a", put, "", ""), rule("b", `<Event>s3:ObjectCreated:Copy</Event>`, "", "")), false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := ParseConfiguration([]byte(tc.doc))
+			if !tc.overlap {
+				require.NoError(t, err)
+				return
+			}
+			var configErr *ConfigError
+			require.True(t, errors.As(err, &configErr), "err = %v", err)
+			require.Equal(t, s3err.ErrInvalidArgument, configErr.Code)
+			require.Contains(t, configErr.Message, "ambiguously defined")
+		})
+	}
 }
 
 func TestParseConfigurationGeneratesMissingIds(t *testing.T) {
 	doc := `<NotificationConfiguration>` +
-		`<QueueConfiguration><Queue>arn:aws:sqs:::t</Queue><Event>s3:ObjectCreated:*</Event></QueueConfiguration>` +
-		`<QueueConfiguration><Queue>arn:aws:sqs:::t</Queue><Event>s3:ObjectCreated:*</Event></QueueConfiguration>` +
+		`<QueueConfiguration><Queue>arn:aws:sqs:::t</Queue><Event>s3:ObjectCreated:Put</Event></QueueConfiguration>` +
+		`<QueueConfiguration><Queue>arn:aws:sqs:::t</Queue><Event>s3:ObjectCreated:Copy</Event></QueueConfiguration>` +
 		`<QueueConfiguration><Queue>arn:aws:sqs:::t</Queue><Event>s3:ObjectRemoved:*</Event></QueueConfiguration>` +
-		`<QueueConfiguration><Id>named</Id><Queue>arn:aws:sqs:::t</Queue><Event>s3:ObjectRemoved:*</Event></QueueConfiguration>` +
+		`<QueueConfiguration><Id>named</Id><Queue>arn:aws:sqs:::t</Queue><Event>s3:ObjectRestore:*</Event></QueueConfiguration>` +
 		`</NotificationConfiguration>`
 	first, err := ParseConfiguration([]byte(doc))
 	require.NoError(t, err)
@@ -222,8 +259,9 @@ func TestValidateDestinations(t *testing.T) {
 	doc := func(arns ...string) *Configuration {
 		var b strings.Builder
 		b.WriteString(`<NotificationConfiguration>`)
-		for _, arn := range arns {
-			fmt.Fprintf(&b, `<QueueConfiguration><Queue>%s</Queue><Event>s3:ObjectCreated:*</Event></QueueConfiguration>`, arn)
+		for i, arn := range arns {
+			fmt.Fprintf(&b, `<QueueConfiguration><Queue>%s</Queue><Event>s3:ObjectCreated:*</Event>`+
+				`<Filter><S3Key><FilterRule><Name>prefix</Name><Value>p%d/</Value></FilterRule></S3Key></Filter></QueueConfiguration>`, arn, i)
 		}
 		b.WriteString(`</NotificationConfiguration>`)
 		config, err := ParseConfiguration([]byte(b.String()))

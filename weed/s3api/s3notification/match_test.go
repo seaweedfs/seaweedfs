@@ -42,9 +42,8 @@ func TestMatch(t *testing.T) {
     </S3Key></Filter>
   </TopicConfiguration>
   <QueueConfiguration>
-    <Id>all-puts</Id>
+    <Id>all-removals</Id>
     <Queue>arn:aws:sqs:::audit</Queue>
-    <Event>s3:ObjectCreated:Put</Event>
     <Event>s3:ObjectRemoved:*</Event>
   </QueueConfiguration>
   <QueueConfiguration>
@@ -57,7 +56,10 @@ func TestMatch(t *testing.T) {
     <Id>csv</Id>
     <CloudFunction>arn:aws:lambda:us-east-1:1:function:etl</CloudFunction>
     <Event>s3:ObjectCreated:CompleteMultipartUpload</Event>
-    <Filter><S3Key><FilterRule><Name>suffix</Name><Value>.csv</Value></FilterRule></S3Key></Filter>
+    <Filter><S3Key>
+      <FilterRule><Name>prefix</Name><Value>exports/</Value></FilterRule>
+      <FilterRule><Name>suffix</Name><Value>.csv</Value></FilterRule>
+    </S3Key></Filter>
   </CloudFunctionConfiguration>
 </NotificationConfiguration>`
 	config, err := ParseConfiguration([]byte(doc))
@@ -68,18 +70,19 @@ func TestMatch(t *testing.T) {
 		want             []Match
 	}{
 		{"prefix and suffix", "s3:ObjectCreated:Put", "photos/a.jpg",
-			[]Match{{"jpg-created", "images"}, {"all-puts", "audit"}}},
+			[]Match{{"jpg-created", "images"}}},
 		{"wildcard covers copy", "s3:ObjectCreated:Copy", "photos/a.jpg",
 			[]Match{{"jpg-created", "images"}}},
 		{"suffix misses", "s3:ObjectCreated:Copy", "photos/a.png", nil},
 		{"prefix misses", "s3:ObjectCreated:Copy", "other/photos/a.jpg", nil},
 		{"prefix is case sensitive", "s3:ObjectCreated:Copy", "Photos/a.jpg", nil},
 		{"removal", "s3:ObjectRemoved:DeleteMarkerCreated", "photos/a.jpg",
-			[]Match{{"all-puts", "audit"}}},
-		{"two rules to one target", "s3:ObjectCreated:Put", "logs/app.log",
-			[]Match{{"all-puts", "audit"}, {"logs", "audit"}}},
-		{"multipart csv", "s3:ObjectCreated:CompleteMultipartUpload", "logs/x.csv",
-			[]Match{{"logs", "audit"}, {"csv", "etl"}}},
+			[]Match{{"all-removals", "audit"}}},
+		{"second rule to one target", "s3:ObjectCreated:Put", "logs/app.log",
+			[]Match{{"logs", "audit"}}},
+		{"multipart csv", "s3:ObjectCreated:CompleteMultipartUpload", "exports/x.csv",
+			[]Match{{"csv", "etl"}}},
+		{"csv put is not multipart", "s3:ObjectCreated:Put", "exports/x.csv", nil},
 		{"prefix equals key", "s3:ObjectCreated:Post", "logs/",
 			[]Match{{"logs", "audit"}}},
 		{"no rule for event", "s3:ObjectTagging:Put", "photos/a.jpg", nil},

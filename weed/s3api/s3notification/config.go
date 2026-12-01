@@ -154,6 +154,13 @@ func ParseConfiguration(data []byte) (*Configuration, error) {
 		config.Rules = append(config.Rules, rule)
 	}
 	for i := range config.Rules {
+		for j := i + 1; j < len(config.Rules); j++ {
+			if config.Rules[i].overlaps(&config.Rules[j]) {
+				return nil, invalidArgument("Configuration is ambiguously defined. Cannot have overlapping suffixes in two rules if the prefixes are overlapping for the same event type.")
+			}
+		}
+	}
+	for i := range config.Rules {
 		if config.Rules[i].ID == "" {
 			config.Rules[i].ID = generatedID(&config.Rules[i], ids)
 		}
