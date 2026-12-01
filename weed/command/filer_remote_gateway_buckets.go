@@ -482,6 +482,11 @@ func (option *RemoteGatewayOptions) makeBucketedEventProcessor(filerSource *sour
 					return nil
 				}
 			}
+			// deleteOldFile removes the renamed-from object. When the entry
+			// is written to a new key too, that runs first: the old key can
+			// hold the only remote copy, and a rename whose local data turns
+			// out to be gone (errSourceGone) leaves it where it is.
+			var deleteOldFile func() error
 			if oldOk {
 				client, err := remote_storage.GetRemoteStorage(oldRemoteStorage)
 				if err != nil {
@@ -494,9 +499,15 @@ func (option *RemoteGatewayOptions) makeBucketedEventProcessor(filerSource *sour
 					glog.V(0).Infof("keep %s: the renamed entry's only content", remote_storage.FormatLocation(oldDest))
 					return nil
 				}
-				glog.V(0).Infof("delete %s", remote_storage.FormatLocation(oldDest))
-				if err := deleteRemoteFileIfUnchanged(client, oldDest, message.OldEntry.GetRemoteEntry()); err != nil {
-					return err
+				deleteOldFile = func() error {
+					glog.V(0).Infof("delete %s", remote_storage.FormatLocation(oldDest))
+					return deleteRemoteFileIfUnchanged(client, oldDest, message.OldEntry.GetRemoteEntry())
+				}
+				if !newOk || message.NewEntry.IsDirectory {
+					if err := deleteOldFile(); err != nil {
+						return err
+					}
+					deleteOldFile = nil
 				}
 			}
 			if newOk {
@@ -509,15 +520,26 @@ func (option *RemoteGatewayOptions) makeBucketedEventProcessor(filerSource *sour
 					return client.WriteDirectory(newDest, message.NewEntry)
 				}
 				remoteEntry, writeErr := retriedWriteFile(client, filerSource, message.NewParentPath, message.NewEntry, newDest)
+				if errors.Is(writeErr, errSourceGone) {
+					// logged and counted by retriedWriteFile; nothing can
+					// upload it, and the old object stays
+					if deleteOldFile != nil {
+						glog.Errorf("source data gone: keeping %s (renamed to %s)", remote_storage.FormatLocation(oldDest), remote_storage.FormatLocation(newDest))
+					}
+					return nil
+				}
+				if writeErr != nil && !errors.Is(writeErr, errSuperseded) {
+					return writeErr
+				}
+				if deleteOldFile != nil {
+					if err := deleteOldFile(); err != nil {
+						return err
+					}
+				}
 				if errors.Is(writeErr, errSuperseded) {
+					// the event that superseded this one uploads the new key
 					glog.Errorf("skipping %s: %v", remote_storage.FormatLocation(newDest), writeErr)
 					return releaseGatewayRenamedSource(filerSource, option, message)
-				}
-				// errSourceGone is not acknowledged here: the old key was
-				// deleted above, so the event keeps failing where an operator
-				// sees it rather than ending with the content nowhere
-				if writeErr != nil {
-					return writeErr
 				}
 				if err := updateLocalEntry(option, message.NewParentPath, message.NewEntry, remoteEntry); err != nil {
 					return err

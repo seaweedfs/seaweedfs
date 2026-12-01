@@ -2,9 +2,11 @@ package command
 
 import (
 	"errors"
+	"fmt"
+	"hash/fnv"
 	"io"
 	"regexp"
-	"strings"
+	"sort"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -27,18 +29,22 @@ var errSourceGone = errors.New("source data gone")
 // A 404 can also come from a volume server that has not loaded the volume
 // yet, or from a stale location right after a move; neither lasts. Only a
 // 404 that persists this long, over this many attempts with nothing else in
-// between, counts as gone. A volume the master cannot locate at all ("failed
-// to locate") is also what a volume server that is away looks like, so that
-// sighting needs the longer sourceGoneLookupGrace (the filer's deletion retry
-// uses the same 30 minutes for "volume not found").
+// between, counts as gone.
+//
+// A volume the master cannot locate at all ("failed to locate") is also what
+// a volume server that is down, partitioned or in maintenance looks like, and
+// an entry written off is never retried. So that sighting counts only when
+// -sourceGoneVolumeMissing sets sourceGoneLookupGrace (0, the default: never).
+// It suits a deployment whose master and volume server are one process, where
+// a volume the master has not known for that long was lost with its disk.
 var (
 	sourceGoneGrace       = 5 * time.Minute
-	sourceGoneLookupGrace = 30 * time.Minute
+	sourceGoneLookupGrace time.Duration
 	sourceGoneMinAnswers  = 3
 )
 
-// sourceGoneRemembered bounds how many gone (path, fid) pairs a process keeps
-// to skip their later events at once.
+// sourceGoneRemembered bounds how many paths a process keeps, both those with
+// sightings in a row and those found gone.
 const sourceGoneRemembered = 10000
 
 // sourceGoneCount is how many entries this process left unwritten because
@@ -125,7 +131,7 @@ func sourceGoneGraceFor(sourceErr error) (time.Duration, bool) {
 	if errors.Is(sourceErr, util_http.ErrNotFound) {
 		return sourceGoneGrace, true
 	}
-	if lookupMiss.MatchString(sourceErr.Error()) {
+	if sourceGoneLookupGrace > 0 && lookupMiss.MatchString(sourceErr.Error()) {
 		return sourceGoneLookupGrace, true
 	}
 	return 0, false
@@ -136,8 +142,9 @@ var (
 	lookupMiss = regexp.MustCompile(`failed to locate (\d+,[0-9a-fA-F]+)`)
 )
 
-// goneFid names the chunk the sighting was for: the file id in the URL or
-// lookup the error carries, else every chunk file id of the entry.
+// goneFid names the chunk the sighting was for, for the log: the file id in
+// the URL or lookup the error carries, else the entry's first chunk and how
+// many more it has.
 func goneFid(sourceErr error, entry *filer_pb.Entry) string {
 	if m := fidInURL.FindStringSubmatch(sourceErr.Error()); m != nil {
 		return m[1]
@@ -145,25 +152,44 @@ func goneFid(sourceErr error, entry *filer_pb.Entry) string {
 	if m := lookupMiss.FindStringSubmatch(sourceErr.Error()); m != nil {
 		return m[1]
 	}
-	var fids []string
+	chunks := entry.GetChunks()
+	switch len(chunks) {
+	case 0:
+		return "unknown"
+	case 1:
+		return chunks[0].GetFileIdString()
+	}
+	return fmt.Sprintf("%s and %d more", chunks[0].GetFileIdString(), len(chunks)-1)
+}
+
+// chunkSetKey identifies the content a sighting is about: the entry's chunk
+// file ids, in any order. The chunk that fails first can differ from one
+// attempt to the next (an uploader reads parts in parallel), so sightings in
+// a row are counted per content, not per failing chunk.
+func chunkSetKey(entry *filer_pb.Entry) string {
+	fids := make([]string, 0, len(entry.GetChunks()))
 	for _, c := range entry.GetChunks() {
 		fids = append(fids, c.GetFileIdString())
 	}
-	if len(fids) == 0 {
-		return "unknown"
+	sort.Strings(fids)
+	h := fnv.New64a()
+	for _, f := range fids {
+		h.Write([]byte(f))
+		h.Write([]byte{0})
 	}
-	return strings.Join(fids, " ")
+	return fmt.Sprintf("%d:%016x", len(fids), h.Sum64())
 }
 
 type goneSighting struct {
-	fid     string
+	key     string
 	first   time.Time
+	last    time.Time
 	answers int
 }
 
 // sourceGoneTracker holds, per path, the sightings seen in a row. Any other
 // outcome for the path forgets them, so the grace starts again. A path found
-// gone is remembered with its fid: a later event of the same entry (a
+// gone is remembered with its content key: a later event of the same entry (a
 // metadata update, a replay) is skipped at once instead of holding the
 // directory's offset for another grace.
 type sourceGoneTracker struct {
@@ -178,29 +204,49 @@ func newSourceGoneTracker() *sourceGoneTracker {
 
 var sourceGone = newSourceGoneTracker()
 
-// observe records a sighting for path's chunk fid and reports whether it has
-// now held for grace over sourceGoneMinAnswers attempts.
-func (t *sourceGoneTracker) observe(path, fid string, grace time.Duration, now time.Time) bool {
+// observe records a sighting for path's content (chunkSetKey) and reports
+// whether it has now held for grace over sourceGoneMinAnswers attempts.
+func (t *sourceGoneTracker) observe(path, key string, grace time.Duration, now time.Time) bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if g, ok := t.gone[path]; ok && g == fid {
+	if g, ok := t.gone[path]; ok && g == key {
 		return true
 	}
 	s := t.seen[path]
-	if s == nil || s.fid != fid {
-		s = &goneSighting{fid: fid, first: now}
+	if s == nil || s.key != key {
+		if s == nil && len(t.seen) >= sourceGoneRemembered {
+			t.pruneSeen(now)
+		}
+		s = &goneSighting{key: key, first: now}
 		t.seen[path] = s
 	}
 	s.answers++
+	s.last = now
 	if s.answers >= sourceGoneMinAnswers && now.Sub(s.first) >= grace {
 		delete(t.seen, path)
 		if len(t.gone) >= sourceGoneRemembered {
 			t.gone = map[string]string{}
 		}
-		t.gone[path] = fid
+		t.gone[path] = key
 		return true
 	}
 	return false
+}
+
+// pruneSeen drops sightings of paths no attempt has reached for longer than
+// any grace (the entry was deleted, or the subscription moved past it), and
+// every sighting if the map is still full. Dropping one only restarts that
+// path's grace.
+func (t *sourceGoneTracker) pruneSeen(now time.Time) {
+	stale := 2 * max(sourceGoneGrace, sourceGoneLookupGrace)
+	for p, s := range t.seen {
+		if now.Sub(s.last) > stale {
+			delete(t.seen, p)
+		}
+	}
+	if len(t.seen) >= sourceGoneRemembered {
+		t.seen = map[string]*goneSighting{}
+	}
 }
 
 // forget drops path's sightings, and its gone mark: the entry was written

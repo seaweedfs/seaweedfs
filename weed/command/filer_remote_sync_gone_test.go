@@ -17,14 +17,14 @@ import (
 
 func withSourceGone(t *testing.T, grace time.Duration, minAnswers int) {
 	t.Helper()
-	prevGrace, prevMin, prevWait := sourceGoneGrace, sourceGoneMinAnswers, util.RetryWaitTime
+	prevGrace, prevMin, prevWait, prevLookup := sourceGoneGrace, sourceGoneMinAnswers, util.RetryWaitTime, sourceGoneLookupGrace
 	sourceGoneGrace, sourceGoneMinAnswers = grace, minAnswers
 	// one pass of the chunk fetch's and the upload's backoff loops
 	util.RetryWaitTime = 1100 * time.Millisecond
 	sourceGone = newSourceGoneTracker()
 	sourceGoneCount.Store(0)
 	t.Cleanup(func() {
-		sourceGoneGrace, sourceGoneMinAnswers, util.RetryWaitTime = prevGrace, prevMin, prevWait
+		sourceGoneGrace, sourceGoneMinAnswers, util.RetryWaitTime, sourceGoneLookupGrace = prevGrace, prevMin, prevWait, prevLookup
 		sourceGone = newSourceGoneTracker()
 		sourceGoneCount.Store(0)
 	})
@@ -78,6 +78,54 @@ func TestRetriedWriteFileSourceGone(t *testing.T) {
 // reads decide. A remote that answers 404 (or anything else) to the upload,
 // while the chunks read fine, is retried as before: skipping it would drop
 // data that exists.
+// TestRetriedWriteFileSourceGoneAcrossChunks: an uploader reads the parts of
+// a ReaderAt body in parallel, so which lost chunk fails first changes from
+// one attempt to the next. The sightings are of the same content and must
+// add up, or a large file missing several chunks holds the offset forever.
+func TestRetriedWriteFileSourceGoneAcrossChunks(t *testing.T) {
+	withSourceGone(t, 0, 3)
+	entry := entryWith("big.bin", nil,
+		&filer_pb.FileChunk{FileId: "7,01", ETag: "e1", Offset: 0, Size: 4},
+		&filer_pb.FileChunk{FileId: "8,02", ETag: "e2", Offset: 4, Size: 4})
+	entry.Attributes.FileSize = 8
+	filerClient, done := servingFilerClient(entry, map[string][]byte{}) // both chunks lost
+	defer done()
+	dest := &remote_pb.RemoteStorageLocation{Name: "bunny", Bucket: "cells", Path: "/big.bin"}
+	remote := &partReadingRemote{}
+	for call := 1; call <= 3; call++ {
+		_, err := retriedWriteFile(remote, filerClient, "/buckets/b", entry, dest)
+		if call < 3 && errors.Is(err, errSourceGone) {
+			t.Fatalf("call %d: gone before three sightings", call)
+		}
+		if call == 3 && !errors.Is(err, errSourceGone) {
+			t.Fatalf("call 3: err = %v, want errSourceGone after three sightings of the same entry", err)
+		}
+	}
+	if len(remote.offsets) < 2 || remote.offsets[0] == remote.offsets[1] {
+		t.Fatalf("precondition: the attempts read different parts, got offsets %v", remote.offsets)
+	}
+}
+
+// partReadingRemote reads one 4-byte part of the body per write, the next
+// part on each call, as parallel part readers do in no fixed order.
+type partReadingRemote struct {
+	recordingRemote
+	offsets []int64
+}
+
+func (r *partReadingRemote) WriteFile(loc *remote_pb.RemoteStorageLocation, entry *filer_pb.Entry, reader io.Reader) (*filer_pb.RemoteEntry, error) {
+	ra, ok := reader.(io.ReaderAt)
+	if !ok {
+		return nil, errors.New("body is not a ReaderAt")
+	}
+	off := int64(len(r.offsets)%2) * 4
+	r.offsets = append(r.offsets, off)
+	if _, err := ra.ReadAt(make([]byte, 4), off); err != nil {
+		return nil, fmt.Errorf("RequestError: send request failed\ncaused by: %v", err)
+	}
+	return r.recordingRemote.WriteFile(loc, entry, reader)
+}
+
 func TestRetriedWriteFileRemoteNotFoundIsNeverGone(t *testing.T) {
 	withSourceGone(t, 0, 1)
 	const dir = "/buckets/ingest"
@@ -151,7 +199,8 @@ func TestSourceGoneGraceFor(t *testing.T) {
 		ok    bool
 	}{
 		{fmt.Errorf("http://v:8080/79,2cb9: 404 Not Found: %w", util_http.ErrNotFound), 5 * time.Minute, true},
-		{errors.New("failed to locate 79,2cb9d2dd0ea2"), sourceGoneLookupGrace, true},
+		// a volume the master cannot locate: never gone unless asked for
+		{errors.New("failed to locate 79,2cb9d2dd0ea2"), 0, false},
 		// a 404 on one replica while another failed otherwise
 		{util_http.NotFoundEverywhere(fmt.Errorf("a: %w", util_http.ErrNotFound), errors.New("b: 503 Service Unavailable")), 0, false},
 		{errors.New("http://v:8080/79,2cb9: 500 Internal Server Error"), 0, false},
@@ -162,6 +211,10 @@ func TestSourceGoneGraceFor(t *testing.T) {
 		if ok != tc.ok || grace != tc.grace {
 			t.Errorf("sourceGoneGraceFor(%v) = %v, %v; want %v, %v", tc.err, grace, ok, tc.grace, tc.ok)
 		}
+	}
+	sourceGoneLookupGrace = 30 * time.Minute
+	if grace, ok := sourceGoneGraceFor(errors.New("failed to locate 79,2cb9d2dd0ea2")); !ok || grace != 30*time.Minute {
+		t.Errorf("with -sourceGoneVolumeMissing=30m, a lookup miss = %v, %v; want 30m, true", grace, ok)
 	}
 	if got := goneFid(errors.New("failed to locate 79,2cb9d2dd0ea2"), nil); got != "79,2cb9d2dd0ea2" {
 		t.Errorf("goneFid of a lookup miss = %q", got)
@@ -217,11 +270,14 @@ func TestRenameOfGoneEntryKeepsTheOldKey(t *testing.T) {
 	mountLoc := &remote_pb.RemoteStorageLocation{Name: "bunny", Bucket: "cells", Path: "/"}
 	oldKey := &remote_pb.RemoteStorageLocation{Name: "bunny", Bucket: "cells", Path: "/b/src/photo.jpg"}
 	newKey := &remote_pb.RemoteStorageLocation{Name: "bunny", Bucket: "cells", Path: "/b/dst/photo.jpg"}
-	event := func() (*filer_pb.Entry, *filer_pb.SubscribeMetadataResponse) {
+	event := func(stamped bool) (*filer_pb.Entry, *filer_pb.SubscribeMetadataResponse) {
 		newEntry := entryWith("photo.jpg", nil, &filer_pb.FileChunk{FileId: "79,2cb9d2dd0ea2", ETag: "e1", Size: 4})
 		newEntry.Attributes.FileSize = 4
-		oldEntry := entryWith("photo.jpg", &filer_pb.RemoteEntry{StorageName: "bunny", RemoteETag: "etag", RemoteSize: 4, RemoteMtime: 1786096669},
-			&filer_pb.FileChunk{FileId: "79,2cb9d2dd0ea2", ETag: "e1", Size: 4})
+		var stamp *filer_pb.RemoteEntry
+		if stamped {
+			stamp = &filer_pb.RemoteEntry{StorageName: "bunny", RemoteETag: "etag", RemoteSize: 4, RemoteMtime: 1786096669}
+		}
+		oldEntry := entryWith("photo.jpg", stamp, &filer_pb.FileChunk{FileId: "79,2cb9d2dd0ea2", ETag: "e1", Size: 4})
 		return newEntry, &filer_pb.SubscribeMetadataResponse{
 			Directory: "/buckets/b/src",
 			EventNotification: &filer_pb.EventNotification{
@@ -234,7 +290,7 @@ func TestRenameOfGoneEntryKeepsTheOldKey(t *testing.T) {
 
 	t.Run("chunks gone", func(t *testing.T) {
 		withSourceGone(t, 0, 1)
-		newEntry, resp := event()
+		newEntry, resp := event(true)
 		filerClient, done := servingFilerClient(newEntry, map[string][]byte{})
 		defer done()
 		remote := bodyReadingRemote{&recordingRemote{}}
@@ -252,9 +308,25 @@ func TestRenameOfGoneEntryKeepsTheOldKey(t *testing.T) {
 		}
 	})
 
+	t.Run("chunks gone, old entry unstamped", func(t *testing.T) {
+		// the upload's stamp was refused by the rename in between: the old
+		// key still holds the only copy
+		withSourceGone(t, 0, 1)
+		newEntry, resp := event(false)
+		filerClient, done := servingFilerClient(newEntry, map[string][]byte{})
+		defer done()
+		remote := bodyReadingRemote{&recordingRemote{}}
+		if err := processUpdateEvent(filerClient, filerClient, "", remote, mountedDir, mountLoc, resp); err != nil {
+			t.Fatalf("err = %v, want nil: the gone entry is acknowledged", err)
+		}
+		if len(remote.deletes) != 0 {
+			t.Errorf("deletes = %+v; the old key holds the only copy", remote.deletes)
+		}
+	})
+
 	t.Run("chunks present", func(t *testing.T) {
 		withSourceGone(t, 0, 1)
-		newEntry, resp := event()
+		newEntry, resp := event(true)
 		filerClient, done := servingFilerClient(newEntry, map[string][]byte{"79,2cb9d2dd0ea2": []byte("jpeg")})
 		defer done()
 		remote := bodyReadingRemote{&recordingRemote{}}
