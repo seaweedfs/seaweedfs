@@ -17,6 +17,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/schema_pb"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 )
 
 // balancerSettleTime outlasts a broker's lock retry (5 x LiveLockTTL/2) plus its
@@ -30,11 +31,15 @@ func (b *MessageQueueBroker) balancerSettled() bool {
 // balancerSettleDeadline counts from the first sight of the current lease. A
 // regained lease has a new generation; a renewal keeps it.
 func (b *MessageQueueBroker) balancerSettleDeadline() time.Time {
-	var generation int64
+	return b.settleDeadline(b.balancerLease(), time.Now())
+}
+
+// balancerLease is the generation of the balancer lease this broker last saw.
+func (b *MessageQueueBroker) balancerLease() (generation int64) {
 	if lock := b.lockAsBalancer.Load(); lock != nil {
 		generation = lock.Generation()
 	}
-	return b.settleDeadline(generation, time.Now())
+	return generation
 }
 
 // balancerSettle is the balancer lease the settle window counts from.
@@ -99,8 +104,19 @@ func (b *MessageQueueBroker) loopRepairAssignments() {
 // join count fully repaired: a join is done only once every leader took its new generation.
 func (b *MessageQueueBroker) repairAssignmentsAfterJoins(ctx context.Context, repaired int64) int64 {
 	b.deliverPendingGenerations(ctx)
+	if !b.isLockOwner() || !b.balancerSettled() {
+		return repaired
+	}
+	if lease := b.balancerLease(); b.pendingGenerations.needsRequeue(lease) {
+		if err := b.requeueHeldGenerations(ctx); err != nil {
+			glog.Warningf("requeue held generations: %v", err)
+			return repaired
+		}
+		b.pendingGenerations.requeued(lease)
+		b.deliverPendingGenerations(ctx)
+	}
 	joins := b.PubBalancer.Joins()
-	if joins == repaired || !b.isLockOwner() || !b.balancerSettled() {
+	if joins == repaired {
 		return repaired
 	}
 	if err := b.repairAssignments(ctx); err != nil {
@@ -120,6 +136,50 @@ const generationRetryLimit = 2 * time.Minute
 type pendingGenerations struct {
 	sync.Mutex
 	byPartition map[string]*pendingGeneration
+	// the balancer lease whose loaded partitions were requeued
+	requeuedLease int64
+	requeuedOnce  bool
+}
+
+func (s *pendingGenerations) needsRequeue(lease int64) bool {
+	s.Lock()
+	defer s.Unlock()
+	return !s.requeuedOnce || s.requeuedLease != lease
+}
+
+func (s *pendingGenerations) requeued(lease int64) {
+	s.Lock()
+	defer s.Unlock()
+	s.requeuedLease, s.requeuedOnce = lease, true
+}
+
+// requeueHeldGenerations queues the current generation of every partition its leader
+// reports loaded, once per balancer lease: the balancer before this one may have saved
+// a generation and stopped before handing it over. A leader already serving it takes
+// it as a no-op, and a partition loaded later reads topic.conf as it loads.
+func (b *MessageQueueBroker) requeueHeldGenerations(ctx context.Context) error {
+	resp, err := b.ListTopics(ctx, &mq_pb.ListTopicsRequest{})
+	if err != nil {
+		return err
+	}
+	var errs []error
+	for _, pbTopic := range resp.Topics {
+		t := topic.FromPbTopic(pbTopic)
+		conf, err := b.fca.ReadTopicConfFromFiler(t)
+		if errors.Is(err, filer_pb.ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			errs = append(errs, fmt.Errorf("topic %s: %w", t, err))
+			continue
+		}
+		for _, assignment := range conf.BrokerPartitionAssignments {
+			if assignment.LeaderBroker != "" && b.PubBalancer.HoldsPartition(assignment.LeaderBroker, t, topic.FromPbPartition(assignment.Partition)) {
+				b.pendingGenerations.add(t, proto.Clone(assignment).(*mq_pb.BrokerPartitionAssignment))
+			}
+		}
+	}
+	return errors.Join(errs...)
 }
 
 type pendingGeneration struct {

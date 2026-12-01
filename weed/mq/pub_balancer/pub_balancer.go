@@ -101,6 +101,20 @@ func (balancer *PubBalancer) onPubAddBroker(broker string, brokerStats *BrokerSt
 	balancer.joins.Add(1)
 }
 
+// HoldsPartition reports whether broker's last stats listed partition p of t as loaded.
+func (balancer *PubBalancer) HoldsPartition(broker string, t topic.Topic, p topic.Partition) bool {
+	key, found := findActiveBroker(balancer.Brokers, broker)
+	if !found {
+		return false
+	}
+	stats, found := balancer.Brokers.Get(key)
+	if !found {
+		return false
+	}
+	tp := topic.TopicPartition{Topic: t, Partition: p}
+	return stats.TopicPartitionStats.Has(tp.TopicPartitionId())
+}
+
 // Joins counts the brokers that have connected, reconnects included.
 func (balancer *PubBalancer) Joins() int64 {
 	return balancer.joins.Load()

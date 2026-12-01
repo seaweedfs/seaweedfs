@@ -426,3 +426,58 @@ func TestRecreatedPartitionGenerationIsQueued(t *testing.T) {
 		t.Fatalf("%d generations still pending", n)
 	}
 }
+
+// A balancer that saved a generation and stopped before handing it over leaves it to
+// the next balancer, which hands the leader every generation it serves once: the
+// stale copy reloads, and a copy already on its generation is left alone.
+func TestNewBalancerHandsOverAnUndeliveredGeneration(t *testing.T) {
+	f, balancer := newFencingFiler(t)
+	electBalancer(t, balancer)
+	leader, leaderAddr := startBroker(t, balancer.currentFiler, nil)
+	followerAddr, _ := startFollower(t, &MessageQueueBroker{})
+	current := topic.NewTopic("test", "current")
+	f.put("/topics/test", &filer_pb.Entry{Name: "test", IsDirectory: true})
+	for _, tp := range []topic.Topic{fenceTestTopic, current} {
+		f.put(tp.Dir(), &filer_pb.Entry{Name: tp.Name, IsDirectory: true})
+	}
+	load := func(tp topic.Topic, assignment *mq_pb.BrokerPartitionAssignment) *topic.LocalPartition {
+		t.Helper()
+		if _, err := leader.AssignTopicPartitions(context.Background(), &mq_pb.AssignTopicPartitionsRequest{
+			Topic:                      tp.ToPbTopic(),
+			BrokerPartitionAssignments: []*mq_pb.BrokerPartitionAssignment{assignment},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return leader.localTopicManager.GetLocalPartition(tp, fenceTestPartition)
+	}
+	// the earlier balancer saved epoch 2 with a follower, but the leader still serves epoch 1
+	load(fenceTestTopic, &mq_pb.BrokerPartitionAssignment{Partition: fenceTestPartition.ToPbPartition(), LeaderBroker: leaderAddr, Epoch: 1})
+	saved := &mq_pb.BrokerPartitionAssignment{Partition: fenceTestPartition.ToPbPartition(), LeaderBroker: leaderAddr, FollowerBroker: followerAddr, Epoch: 2}
+	if err := balancer.fca.SaveTopicConfToFiler(fenceTestTopic, &mq_pb.ConfigureTopicResponse{BrokerPartitionAssignments: []*mq_pb.BrokerPartitionAssignment{saved}}); err != nil {
+		t.Fatal(err)
+	}
+	// and the leader already serves this one's saved generation
+	held := &mq_pb.BrokerPartitionAssignment{Partition: fenceTestPartition.ToPbPartition(), LeaderBroker: leaderAddr, FollowerBroker: followerAddr, Epoch: 3}
+	heldCopy := load(current, held)
+	if err := balancer.fca.SaveTopicConfToFiler(current, &mq_pb.ConfigureTopicResponse{BrokerPartitionAssignments: []*mq_pb.BrokerPartitionAssignment{held}}); err != nil {
+		t.Fatal(err)
+	}
+
+	balancer.PubBalancer.OnBrokerStatsUpdated(leaderAddr, balancer.PubBalancer.AddBroker(leaderAddr), leader.localTopicManager.CollectStats(0))
+	balancer.PubBalancer.AddBroker(followerAddr)
+	joins := balancer.PubBalancer.Joins()
+	defer func(interval time.Duration) { assignmentRepairInterval = interval }(assignmentRepairInterval)
+	assignmentRepairInterval = 10 * time.Millisecond
+	var repaired int64
+	for deadline := time.Now().Add(10 * time.Second); repaired != joins; time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("join never repaired; %d generations pending", balancer.pendingGenerations.count())
+		}
+		repaired = balancer.repairAssignmentsAfterJoins(context.Background(), repaired)
+	}
+
+	waitForGeneration(t, leader, 2, followerAddr)
+	if got := leader.localTopicManager.GetLocalPartition(current, fenceTestPartition); got != heldCopy {
+		t.Fatal("a copy already on its generation was reloaded")
+	}
+}
