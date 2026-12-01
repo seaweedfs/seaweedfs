@@ -297,6 +297,16 @@ are its only SeaweedFS flags. Run SeaweedFS on a trusted network; mTLS covers th
   back only by the holder's cleaning and then a SeaweedFS vacuum (below). An upload interrupted before its filer entry is
   created can leave an unreferenced needle; include this crash-window overhead in space accounting.
   Do not run volume.fsck with real deletion on a block cluster.
+- **SeaweedFS capacity:** a volume server holds at most `-max` SeaweedFS volumes, each up to the master's
+  `-volumeSizeLimitMB`, so it stores at most `-max` x that size. Across the volume servers of the block collection,
+  provide room for each block volume's written data (up to its size), plus the chunks that retained snapshots still
+  reference after later writes replace them, times the collection's replication copies. Space freed by deleting snapshots returns only after cleaning and a vacuum (above).
+  When the store is full, cuts and snapshots keep failing and are retried. Dirty and staged chunks are kept and guest
+  writes are still acknowledged while local space lasts, but the recovery point stops advancing. This release reports a full store as the
+  same dependency failure as an unreachable one: a snapshot request ends with
+  `remote_unavailable (storage: capture upload: storage: chunk remote unavailable ...: chunkstore: assign: assign volume: ...)`,
+  and the durable status shows only `CutsFailed` and `CutsAborted` (`upload`) rising. Check SeaweedFS's free volume
+  count when you see this, and alert on SeaweedFS capacity rather than waiting for it.
 
 Each volume process reports its own heartbeat slot (server, volume and replica).
 The master orders each slot against that slot's previous report. In version 1.0,
