@@ -35,7 +35,7 @@ import (
 // Any read whose result a client versions must go through here.
 func (fs *FilerServer) fencedFindEntry(ctx context.Context, path util.FullPath) (entry *filer.Entry, logTsNs int64, err error) {
 	pathLock := fs.entryLockTable.AcquireLock("fencedFindEntry", path, util.SharedLock)
-	logTsNs = time.Now().UnixNano()
+	logTsNs = fs.filer.LogFenceTsNs()
 	entry, err = fs.filer.FindEntry(ctx, path)
 	fs.entryLockTable.ReleaseLock(path, pathLock)
 	return
