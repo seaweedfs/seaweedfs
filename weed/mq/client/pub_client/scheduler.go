@@ -46,7 +46,14 @@ func (p *TopicPublisher) startSchedulerThread(wg *sync.WaitGroup) {
 	ready := false
 	var backoff time.Duration
 	for {
-		time.Sleep(backoff)
+		if backoff > 0 {
+			select {
+			case <-time.After(backoff):
+			case <-p.stopped:
+				p.stopJobs()
+				return
+			}
+		}
 		backoff = min(max(2*backoff, lookupMinBackoff), lookupMaxBackoff)
 
 		assignments, err := p.doLookupTopicPartitions()
@@ -66,7 +73,12 @@ func (p *TopicPublisher) startSchedulerThread(wg *sync.WaitGroup) {
 			if p.allJobsDone() {
 				return
 			}
-			<-p.jobEnded
+			select {
+			case <-p.jobEnded:
+			case <-p.stopped:
+				p.stopJobs()
+				return
+			}
 		}
 		if time.Since(healthySince) > lookupMaxBackoff {
 			backoff = lookupMinBackoff
@@ -165,6 +177,20 @@ func (p *TopicPublisher) allJobsDone() bool {
 		}
 	}
 	return true
+}
+
+func (p *TopicPublisher) stopJobs() {
+	p.Lock()
+	jobs := p.jobs
+	for _, job := range jobs {
+		if job.running {
+			job.cancel()
+		}
+	}
+	p.Unlock()
+	for _, job := range jobs {
+		job.wg.Wait()
+	}
 }
 
 // doPublishToPartition resends the job's unacked messages, then publishes its queue,
@@ -330,6 +356,12 @@ func (job *EachPartitionPublishJob) isFinished() bool {
 	job.inflightLock.Lock()
 	defer job.inflightLock.Unlock()
 	return job.inputDrained && len(job.inflight) == 0
+}
+
+func (job *EachPartitionPublishJob) unackedCount() int {
+	job.inflightLock.Lock()
+	defer job.inflightLock.Unlock()
+	return len(job.inflight) + len(job.inputQueue)
 }
 
 func (p *TopicPublisher) doConfigureTopic() (err error) {

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -321,5 +322,32 @@ func TestShutdownFlushesQueuedMessages(t *testing.T) {
 
 	if err := publisher.Publish([]byte("late"), []byte("v")); err == nil {
 		t.Fatal("publish after Shutdown should fail")
+	}
+}
+
+func TestShutdownGivesUpAfterFlushTimeout(t *testing.T) {
+	saved := flushTimeout
+	flushTimeout = 300 * time.Millisecond
+	defer func() { flushTimeout = saved }()
+
+	gate := make(chan struct{})
+	defer close(gate)
+	fb := startFakeBroker(t, &fakeBroker{ackGate: gate})
+	publisher := newTestPublisher(t, fb)
+
+	for i := 0; i < 5; i++ {
+		if err := publisher.Publish([]byte(testKey(i)), []byte("v")); err != nil {
+			t.Fatalf("publish %d: %v", i, err)
+		}
+	}
+	done := make(chan error, 1)
+	go func() { done <- publisher.Shutdown() }()
+	select {
+	case err := <-done:
+		if err == nil || !strings.Contains(err.Error(), "5 messages not acknowledged") {
+			t.Fatalf("shutdown should report 5 unacked messages, got %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("shutdown did not give up after the flush timeout")
 	}
 }

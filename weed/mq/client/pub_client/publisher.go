@@ -3,6 +3,7 @@ package pub_client
 import (
 	"fmt"
 	"sync"
+	"time"
 
 	"github.com/rdleal/intervalst/interval"
 	"github.com/seaweedfs/seaweedfs/weed/mq/topic"
@@ -10,6 +11,9 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 )
+
+// how long FinishPublish or Shutdown keeps resending before giving up on unacked messages
+var flushTimeout = time.Minute
 
 type PublisherConfiguration struct {
 	Topic          topic.Topic
@@ -32,6 +36,8 @@ type TopicPublisher struct {
 	inputLock     sync.RWMutex // held shared while enqueueing, exclusively to close the input
 	inputClosed   bool
 	inputDone     chan struct{}
+	stopped       chan struct{}
+	stopOnce      sync.Once
 	schedulerDone chan struct{}
 }
 
@@ -48,6 +54,7 @@ func NewTopicPublisher(config *PublisherConfiguration) (tp *TopicPublisher, err 
 		config:         config,
 		jobEnded:       make(chan struct{}, 1),
 		inputDone:      make(chan struct{}),
+		stopped:        make(chan struct{}),
 		schedulerDone:  make(chan struct{}),
 	}
 
@@ -63,9 +70,25 @@ func NewTopicPublisher(config *PublisherConfiguration) (tp *TopicPublisher, err 
 	return
 }
 
-// Shutdown stops accepting messages and returns once every queued message is acked.
+// Shutdown stops accepting messages and returns once every queued message is acked,
+// or with an error once flushTimeout passes.
 func (p *TopicPublisher) Shutdown() error {
 	p.closeInput(nil)
 	<-p.schedulerDone
+
+	p.Lock()
+	jobs := p.jobs
+	p.Unlock()
+	unacked := 0
+	for _, job := range jobs {
+		unacked += job.unackedCount()
+	}
+	if unacked > 0 {
+		return fmt.Errorf("publish to %s: %d messages not acknowledged", p.config.Topic, unacked)
+	}
 	return nil
+}
+
+func (p *TopicPublisher) stop() {
+	p.stopOnce.Do(func() { close(p.stopped) })
 }

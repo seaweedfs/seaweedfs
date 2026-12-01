@@ -113,4 +113,5 @@ func (p *TopicPublisher) closeInput(ctrl *mq_pb.ControlMessage) {
 		}
 		close(job.inputQueue)
 	}
+	time.AfterFunc(flushTimeout, p.stop)
 }
