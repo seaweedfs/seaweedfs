@@ -15125,8 +15125,6 @@ mod tests {
     /// longer lists would miss the delete, so the delete waits for it.
     #[tokio::test]
     async fn test_batch_delete_waits_for_every_replica() {
-        use axum::routing::get;
-
         let (service, _tmp) = make_local_service_with_volume("", None);
         {
             let mut store = service.state.store.write().unwrap();
@@ -15156,30 +15154,25 @@ mod tests {
         }
 
         let urls = Arc::new(std::sync::Mutex::new(vec!["127.0.0.1:1"]));
-        let app = axum::Router::new().route(
-            "/dir/lookup",
-            get({
+        *service.state.current_master_url.write().await =
+            crate::server::handlers::tests::spawn_lookup_master({
                 let urls = urls.clone();
-                move || {
-                    let locations: Vec<_> = urls
+                move |vid| {
+                    let locations = urls
                         .lock()
                         .unwrap()
                         .iter()
-                        .map(|url| serde_json::json!({ "url": url }))
+                        .map(|url| master_pb::Location {
+                            url: url.to_string(),
+                            ..Default::default()
+                        })
                         .collect();
-                    async move {
-                        axum::Json(serde_json::json!({
-                            "volumeOrFileId": "2",
-                            "locations": locations
-                        }))
-                    }
+                    Ok(crate::server::handlers::tests::lookup_answer(
+                        vid, locations, "",
+                    ))
                 }
-            }),
-        );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        *service.state.current_master_url.write().await = format!("127.0.0.1:{port}");
+            })
+            .await;
 
         let fid = needle::FileId::new(VolumeId(2), NeedleId(1), Cookie(0x3344)).to_string();
         let delete = || async {

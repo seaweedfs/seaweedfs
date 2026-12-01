@@ -753,16 +753,15 @@ pub(crate) async fn check_delete_replicas(
     let copy_count = {
         let store = state.store.read().unwrap();
         match store.find_volume(VolumeId(vid)) {
-            Some((_, v)) => v.super_block().replica_placement.get_copy_count(),
+            Some((_, v)) => v.super_block().replica_placement.get_copy_count() as u32,
             None => return Ok(()),
         }
     };
     if copy_count <= 1 {
         return Ok(());
     }
-    let locations = lookup_volume(
-        &state.http_client,
-        &state.outgoing_http_scheme,
+    let (locations, _) = lookup_volume(
+        state.outgoing_grpc_tls.as_ref(),
         &state.current_master().await,
         vid,
     )
@@ -5485,7 +5484,7 @@ fn parse_content_disposition_filename(value: &str) -> Option<String> {
 // ============================================================================
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// A replica that reads the forward and never answers. Each request's
@@ -6470,7 +6469,7 @@ mod tests {
 
     /// Serve `answer` as the master's gRPC LookupVolume. The returned address
     /// carries an unused HTTP port, so a lookup over HTTP would fail.
-    async fn spawn_lookup_master(
+    pub(crate) async fn spawn_lookup_master(
         answer: impl Fn(&str) -> Result<master_pb::LookupVolumeResponse, tonic::Status>
         + Send
         + Sync
@@ -6486,7 +6485,7 @@ mod tests {
         format!("127.0.0.1:1.{}", port)
     }
 
-    fn lookup_answer(
+    pub(crate) fn lookup_answer(
         volume_id: &str,
         locations: Vec<master_pb::Location>,
         error: &str,
