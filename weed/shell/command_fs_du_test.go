@@ -28,21 +28,27 @@ import (
 type fsDuTestFilerServer struct {
 	filer_pb.UnimplementedSeaweedFilerServer
 
-	children  map[string][]*filer_pb.Entry
-	failing   map[string]bool
-	listDelay time.Duration
+	children map[string][]*filer_pb.Entry
+	// listings of these directories fail
+	failing map[string]bool
+	// listings of these directories fail after the first page
+	failingAfterFirstPage map[string]bool
+	listDelay             time.Duration
 
 	mu         sync.Mutex
 	listing    int
 	maxListing int
 	listed     map[string]int
+	// each listing as directory@startFrom, in order
+	requests []string
 }
 
 func newFsDuTestFilerServer() *fsDuTestFilerServer {
 	return &fsDuTestFilerServer{
-		children: make(map[string][]*filer_pb.Entry),
-		failing:  make(map[string]bool),
-		listed:   make(map[string]int),
+		children:              make(map[string][]*filer_pb.Entry),
+		failing:               make(map[string]bool),
+		failingAfterFirstPage: make(map[string]bool),
+		listed:                make(map[string]int),
 	}
 }
 
@@ -92,6 +98,7 @@ func (s *fsDuTestFilerServer) ListEntries(req *filer_pb.ListEntriesRequest, stre
 	s.listing++
 	s.maxListing = max(s.maxListing, s.listing)
 	s.listed[req.Directory]++
+	s.requests = append(s.requests, req.Directory+"@"+req.StartFromFileName)
 	s.mu.Unlock()
 	defer func() {
 		s.mu.Lock()
@@ -100,7 +107,7 @@ func (s *fsDuTestFilerServer) ListEntries(req *filer_pb.ListEntriesRequest, stre
 	}()
 
 	time.Sleep(s.listDelay)
-	if s.failing[req.Directory] {
+	if s.failing[req.Directory] || s.failingAfterFirstPage[req.Directory] && req.StartFromFileName != "" {
 		return status.Error(codes.Unavailable, "listing refused")
 	}
 	var sent uint32
@@ -127,6 +134,14 @@ func (s *fsDuTestFilerServer) resetCounts() {
 	defer s.mu.Unlock()
 	s.maxListing = 0
 	s.listed = make(map[string]int)
+	s.requests = nil
+}
+
+func setDuPageSize(t *testing.T, size uint32) {
+	t.Helper()
+	saved := duPageSize
+	duPageSize = size
+	t.Cleanup(func() { duPageSize = saved })
 }
 
 var fsDuTestPortCounter atomic.Int64
@@ -208,14 +223,49 @@ func TestFsDuPrintsTheTotalOfEachDirectoryDownToDepth(t *testing.T) {
 		"block:   1\tlogical size:         7\t/data/c",
 		"block:   5\tlogical size:        25\t/data",
 	)
-	for _, concurrency := range []int{1, 4} {
-		out, err := runFsDu(t, commandEnv, "-depth=2", fmt.Sprintf("-concurrency=%d", concurrency), "/data")
-		if err != nil {
-			t.Fatalf("concurrency %d: %v", concurrency, err)
+	for _, pageSize := range []uint32{duPageSize, 2} {
+		setDuPageSize(t, pageSize)
+		for _, concurrency := range []int{1, 4} {
+			out, err := runFsDu(t, commandEnv, "-depth=2", fmt.Sprintf("-concurrency=%d", concurrency), "/data")
+			if err != nil {
+				t.Fatalf("page size %d, concurrency %d: %v", pageSize, concurrency, err)
+			}
+			if out != want {
+				t.Fatalf("page size %d, concurrency %d printed\n%s\nwant\n%s", pageSize, concurrency, out, want)
+			}
 		}
-		if out != want {
-			t.Fatalf("concurrency %d printed\n%s\nwant\n%s", concurrency, out, want)
-		}
+	}
+}
+
+// A directory is listed a page at a time, and the subdirectories of a page
+// are walked before the next page is listed, so no more than a page of names
+// is held for it.
+func TestFsDuWalksAPageOfSubdirectoriesBeforeListingTheNext(t *testing.T) {
+	setDuPageSize(t, 2)
+	server := newFsDuTestFilerServer()
+	for i := 0; i < 6; i++ {
+		server.addFile(fmt.Sprintf("/w/d%02d/f", i), 1)
+	}
+	commandEnv := newFsDuTestCommandEnv(t, server)
+
+	out, err := runFsDu(t, commandEnv, "/w")
+	if err != nil {
+		t.Fatalf("fs.du /w: %v", err)
+	}
+	if want := duLines("block:   6\tlogical size:         6\t/w"); out != want {
+		t.Fatalf("fs.du /w printed\n%s\nwant\n%s", out, want)
+	}
+	want := []string{
+		"/w@", "/w/d00@", "/w/d01@",
+		"/w@d01", "/w/d02@", "/w/d03@",
+		"/w@d03", "/w/d04@", "/w/d05@",
+		"/w@d05",
+	}
+	server.mu.Lock()
+	requests := server.requests
+	server.mu.Unlock()
+	if strings.Join(requests, " ") != strings.Join(want, " ") {
+		t.Fatalf("listings %v, want %v", requests, want)
 	}
 }
 
@@ -265,7 +315,7 @@ func TestFsDuReportsADirectoryItCannotList(t *testing.T) {
 	commandEnv := newFsDuTestCommandEnv(t, server)
 
 	out, err := runFsDu(t, commandEnv, "-depth=1", "-concurrency=4", "/data")
-	if err == nil || !strings.Contains(err.Error(), "could not be listed and are left out of the totals: 1,") || !strings.Contains(err.Error(), "/data/c/y") {
+	if err == nil || !strings.Contains(err.Error(), "the totals are incomplete") || !strings.Contains(err.Error(), "/data/c/y") {
 		t.Fatalf("fs.du returned %v, want it to name /data/c/y", err)
 	}
 	want := duLines(
@@ -273,6 +323,31 @@ func TestFsDuReportsADirectoryItCannotList(t *testing.T) {
 		"block:   0\tlogical size:         0\t/data/b",
 		"block:   0\tlogical size:         0\t/data/c",
 		"block:   4\tlogical size:        18\t/data",
+	)
+	if out != want {
+		t.Fatalf("fs.du printed\n%s\nwant\n%s", out, want)
+	}
+}
+
+// When a later page of a listing fails, the pages before it still count.
+func TestFsDuCountsWhatWasListedBeforeAListingFailed(t *testing.T) {
+	setDuPageSize(t, 2)
+	server := newFsDuTestFilerServer()
+	server.addFile("/data/s/d/g", 16)
+	server.addFile("/data/s/f1", 1)
+	server.addFile("/data/s/f2", 2)
+	server.addFile("/data/s/f3", 4)
+	server.failingAfterFirstPage["/data/s"] = true
+	commandEnv := newFsDuTestCommandEnv(t, server)
+
+	out, err := runFsDu(t, commandEnv, "-depth=1", "/data")
+	if err == nil || !strings.Contains(err.Error(), "the totals are incomplete") || !strings.Contains(err.Error(), "/data/s") {
+		t.Fatalf("fs.du returned %v, want it to name /data/s", err)
+	}
+	// the first page of /data/s is d and f1
+	want := duLines(
+		"block:   2\tlogical size:        17\t/data/s",
+		"block:   2\tlogical size:        17\t/data",
 	)
 	if out != want {
 		t.Fatalf("fs.du printed\n%s\nwant\n%s", out, want)
