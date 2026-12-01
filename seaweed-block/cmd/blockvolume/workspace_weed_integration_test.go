@@ -163,6 +163,13 @@ func startWorkspaceWeedWith(t *testing.T, dir string, o w4WeedOpts) *w4WeedClust
 		}
 		c, err := startWorkspaceWeedOnce(t, at, weed, o)
 		if err == nil {
+			// Registered after the servers' own stop cleanups, so it runs
+			// first: a failed test names each server as it was at the end.
+			t.Cleanup(func() {
+				if t.Failed() {
+					t.Log(weedFailureReport(c.servers()))
+				}
+			})
 			return c
 		}
 		if attempt >= starts {
@@ -278,7 +285,7 @@ type w4WeedProc struct {
 	log  *os.File
 	cmd  *exec.Cmd
 	done chan struct{}
-	err  error // the exit status, set before done closes
+	exit *error // this start's exit status, set before done closes (a fresh one per start)
 }
 
 func (c *w4WeedCluster) startProc(t *testing.T, name string, args ...string) {
@@ -298,8 +305,8 @@ func (c *w4WeedCluster) startProc(t *testing.T, name string, args ...string) {
 	if err := cmd.Start(); err != nil {
 		t.Fatalf("start %s: %v", name, err)
 	}
-	p.cmd, p.done = cmd, make(chan struct{})
-	go func(done chan struct{}) { _ = cmd.Wait(); close(done) }(p.done)
+	p.cmd, p.done, p.exit = cmd, make(chan struct{}), new(error)
+	go func(done chan struct{}, exit *error) { *exit = cmd.Wait(); close(done) }(p.done, p.exit)
 }
 
 // servers is the cluster's servers for weedState and weedFailureReport.
@@ -309,7 +316,7 @@ func (c *w4WeedCluster) servers() []weedServer {
 		s := weedServer{name: name, log: p.log.Name()}
 		select {
 		case <-p.done:
-			s.exited, s.err = true, p.err
+			s.exited, s.err = true, *p.exit
 		default:
 		}
 		out = append(out, s)

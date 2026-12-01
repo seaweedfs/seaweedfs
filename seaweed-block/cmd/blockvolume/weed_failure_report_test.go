@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"testing"
 )
@@ -17,11 +18,64 @@ type weedServer struct {
 	err       error
 }
 
-// weedState names each server as running or exited with its status (seam).
-func weedState(servers []weedServer) string { return "" }
+// weedState names each server, by name, as running or exited with its status.
+func weedState(servers []weedServer) string {
+	s := append([]weedServer(nil), servers...)
+	sort.Slice(s, func(i, j int) bool { return s[i].name < s[j].name })
+	parts := make([]string, 0, len(s))
+	for _, x := range s {
+		switch {
+		case !x.exited:
+			parts = append(parts, x.name+" running")
+		case x.err != nil:
+			parts = append(parts, fmt.Sprintf("%s exited (%v)", x.name, x.err))
+		default:
+			parts = append(parts, x.name+" exited (status 0)")
+		}
+	}
+	return strings.Join(parts, ", ")
+}
 
-// weedFailureReport is a failed test's evidence of its cluster (seam).
-func weedFailureReport(servers []weedServer) string { return "" }
+// weedReportTails: the master's and the volume server's last lines a report
+// carries, the volume server last. With a header each they are the 20
+// continuation lines the CI summary keeps of one message.
+var weedReportTails = []struct {
+	name  string
+	lines int
+}{{"master", 8}, {"volume", 10}}
+
+// weedFailureReport is a failed test's evidence of its cluster: the state of
+// each server, then the master's and the volume server's last log lines.
+func weedFailureReport(servers []weedServer) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "weed cluster at the failure: %s\n", weedState(servers))
+	for _, tail := range weedReportTails {
+		for _, s := range servers {
+			if s.name != tail.name {
+				continue
+			}
+			fmt.Fprintf(&b, "%s, last %d lines:\n", s.name, tail.lines)
+			for _, l := range lastLogLines(s.log, tail.lines) {
+				b.WriteString(l + "\n")
+			}
+		}
+	}
+	return b.String()
+}
+
+// lastLogLines is the last n lines of the log at path (one line naming the
+// error when it cannot be read).
+func lastLogLines(path string, n int) []string {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return []string{fmt.Sprintf("(log not readable: %v)", err)}
+	}
+	lines := strings.Split(strings.TrimRight(string(data), "\n"), "\n")
+	if len(lines) > n {
+		lines = lines[len(lines)-n:]
+	}
+	return lines
+}
 
 // fakeWeedLog writes a log of n numbered lines for name.
 func fakeWeedLog(t *testing.T, dir, name string, n int) string {
