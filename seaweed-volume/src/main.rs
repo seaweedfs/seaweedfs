@@ -127,9 +127,12 @@ fn install_crypto_provider_for_fips_mode(security_file: &str) {
     }
 }
 
-/// Go's startup check of the JWT keys in `LoadSecurityConfiguration`: under
-/// `fips.mode = strict` it exits naming every key too short for FIPS 140, and
-/// otherwise warns about each such key but the previous ones.
+/// Checks the JWT HMAC signing keys from security.toml and their WEED_
+/// variables for a length of at least 14 characters, as FIPS 140 requires.
+/// Under `fips.mode = strict`, if any of them is shorter, it logs an error
+/// naming each such setting and its length and exits the server with status 1.
+/// In any other mode the server starts, and each such key except a
+/// `previous_key` gets a warning that strict mode would refuse it.
 fn check_jwt_keys_for_fips_mode(config: &config::VolumeServerConfig) {
     use seaweed_common::jwt_keys;
     let mode = seaweed_common::fips::process_mode();

@@ -32,15 +32,14 @@ pub const JWT_KEY_SETTINGS: [&str; 11] = [
     "jwt.filer_signing.subscribe.key",
 ];
 
-/// Whether `key` is set but too short for FIPS 140 while `mode` is strict.
+/// Whether `key` is shorter than the FIPS mode allows (14 characters when
+/// strict).
 pub fn is_short(mode: FipsMode, key: &[u8]) -> bool {
     mode == FipsMode::Strict && !key.is_empty() && key.len() < MIN_HMAC_KEY_BYTES
 }
 
-/// Go's `CheckFips140HmacKeys`: under strict mode, names every key in `keys`
-/// that is too short, so one startup shows them all ("jwt.signing.key (10
-/// characters) is shorter than the 14 characters FIPS 140 needs for HMAC
-/// keys"); `None` when all are long enough or the mode is not strict.
+/// Go's `CheckFips140HmacKeys`: under strict mode, one message naming each
+/// setting in `keys` whose key is too short, with its length; otherwise `None`.
 pub fn short_keys(mode: FipsMode, keys: &[(&str, &[u8])]) -> Option<String> {
     let short: Vec<String> = keys
         .iter()
@@ -62,8 +61,8 @@ pub fn short_keys(mode: FipsMode, keys: &[(&str, &[u8])]) -> Option<String> {
     }
 }
 
-/// The error a process logs before it exits at startup because `short`
-/// (from [`short_keys`]) names keys in `file` it cannot use.
+/// The error a server logs before it exits at startup over the short keys in
+/// `file`; `short` is the message from [`short_keys`].
 pub fn startup_refusal(file: &str, short: &str) -> String {
     format!(
         "{}: this process runs with fips.mode strict, and stops because {}; replace them on every server that uses them, with or without downtime, see {}",
@@ -71,10 +70,9 @@ pub fn startup_refusal(file: &str, short: &str) -> String {
     )
 }
 
-/// Go's `shortJwtKeyWarning`: outside strict mode, the warning for a key in
-/// `file` that works now but would stop the process under strict mode, asking
-/// for a switch while the short key still works. A `previous_key` gets none:
-/// it holds the old key during exactly that switch.
+/// Go's `shortJwtKeyWarning`: a warning that the key (other than a previous
+/// key) of `setting` in `file` is too short for strict mode, asking for a
+/// longer one while the short one still works.
 pub fn short_key_warning(mode: FipsMode, file: &str, setting: &str, key: &[u8]) -> Option<String> {
     if mode == FipsMode::Strict
         || key.is_empty()

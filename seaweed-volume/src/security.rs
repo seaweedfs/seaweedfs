@@ -186,9 +186,9 @@ pub struct Guard {
     is_write_active: bool,
 }
 
-/// Go's `usablePreviousKey`: under strict mode a previous key too short for
-/// FIPS 140 is dropped, with an error naming it, instead of refusing the
-/// reload; `name` says which one.
+/// Go's `usablePreviousKey`: under strict mode, a previous key shorter than 14
+/// characters is dropped with an error naming it (`name`), and the reload goes
+/// ahead without it.
 fn usable_previous_key(mode: FipsMode, name: &str, key: SigningKey) -> SigningKey {
     if jwt_keys::is_short(mode, &key.0) {
         tracing::error!(
@@ -255,9 +255,10 @@ impl Guard {
     /// Refresh the JWT signing keys and their expirations in place so operators
     /// can rotate keys via SIGHUP without restarting the process. Mirrors Go's
     /// `Guard::UpdateSigningKeys`: it swaps the fields and recomputes
-    /// `is_write_active`. Under `fips.mode = strict`, current keys too short for
-    /// FIPS 140 keep the keys in effect and it returns false; a short previous
-    /// key is dropped and the new keys take effect.
+    /// `is_write_active`. Under `fips.mode = strict`, a new write or read key
+    /// shorter than 14 characters keeps the keys as they were, logs an error and
+    /// returns false; a short previous key is dropped with an error and the
+    /// other keys take effect.
     pub fn update_signing_keys(
         &mut self,
         signing_key: SigningKey,
