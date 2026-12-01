@@ -1,7 +1,6 @@
 package master
 
 import (
-	"bytes"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -110,21 +109,27 @@ func decodeStoreAttestations(b []byte) (map[string]attestedStores, bool, error) 
 			if format != storeAttestationFormat {
 				return nil, false, fmt.Errorf("format %d, this master reads format %d", format, storeAttestationFormat)
 			}
-			// The volumes are an explicit object ({} when there are none): a
-			// missing or null one is refused, never read as no attestations.
-			if v, ok := probe["volumes"]; !ok || string(bytes.TrimSpace(v)) == "null" {
-				return nil, false, fmt.Errorf("format %d without a volumes object", format)
-			}
 			var env storeAttestationEnvelope
 			if err := json.Unmarshal(b, &env); err != nil {
 				return nil, false, err
 			}
+			// The volumes are an explicit object ({} when there are none):
+			// whatever left the decoded map nil (missing, null, a later key of
+			// another case) is refused, never read as no attestations.
+			if env.Volumes == nil {
+				return nil, false, fmt.Errorf("format %d without a volumes object", format)
+			}
 			return env.Volumes, true, nil
 		}
 	}
-	vols := map[string]attestedStores{}
+	var vols map[string]attestedStores
 	if err := json.Unmarshal(b, &vols); err != nil {
 		return nil, false, err
+	}
+	if vols == nil {
+		// v1.0.x read a null file as no attestations; so does this master,
+		// and the envelope it migrates to says {} explicitly.
+		vols = map[string]attestedStores{}
 	}
 	return vols, false, nil
 }

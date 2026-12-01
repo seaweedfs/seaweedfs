@@ -229,7 +229,7 @@ func TestAttestationEnvelopeNeedsItsVolumesObject(t *testing.T) {
 		}
 		return loadStoreAttestations(dir)
 	}
-	for _, body := range []string{`{"format":2}`, `{"format":2,"volumes":null}`, `{"format":2, "volumes" : null }`, `{"format":2,"volumes":[]}`, `{"format":2,"volumes":"x"}`} {
+	for _, body := range []string{`{"format":2}`, `{"format":2,"volumes":null}`, `{"format":2, "volumes" : null }`, `{"format":2,"volumes":[]}`, `{"format":2,"volumes":"x"}`, `{"format":2,"volumes":{},"Volumes":null}`} {
 		if _, err := load(body); err == nil {
 			t.Errorf("%s was read (as no attestations)", body)
 		}
@@ -317,5 +317,28 @@ func TestMasterNewRefusesWhenTheEnvelopeIsNotDurable(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "injected directory fsync failure") {
 		t.Fatalf("master.New failed for another reason: %v", err)
+	}
+}
+
+// A v1.0.x file that is null holds no attestations (as v1.0.x read it): it
+// migrates to an envelope with an explicit {} that the next start reads.
+func TestAV100NullAttestationFileMigrates(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, storeAttestationFile), []byte("null"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	s, err := loadStoreAttestations(dir)
+	if err != nil || len(s.vols) != 0 {
+		t.Fatalf("a null v1.0.x file: %v %+v", err, s)
+	}
+	if err := s.ensureEnvelope(); err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(filepath.Join(dir, storeAttestationFile))
+	if err != nil || string(b) != `{"format":2,"volumes":{}}` {
+		t.Fatalf("migrated to %s (%v)", b, err)
+	}
+	if _, err := loadStoreAttestations(dir); err != nil {
+		t.Fatalf("the next start refuses the migrated file: %v", err)
 	}
 }
