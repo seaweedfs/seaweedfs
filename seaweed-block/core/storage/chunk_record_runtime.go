@@ -107,7 +107,8 @@ type chunkRecordRuntime struct {
 	holdFills bool
 	unmarked  map[uint64]chunkkernel.Kind
 
-	testBeforePageWrite func(seg uint64) // tests only: runs outside mu, under pubMu, before a page write
+	testBeforePageWrite func(seg uint64)       // tests only: runs outside mu, under pubMu, before a page write
+	testPageWriteErr    func(seg uint64) error // tests only: a page write that fails
 
 	pubMu  sync.Mutex // see PAGES ARE PUBLISHED IN ORDER
 	mu     sync.Mutex
@@ -386,6 +387,11 @@ func (r *chunkRecordRuntime) writeSegmentLocked(seg uint64) error {
 	r.mu.Unlock()
 	if h := r.testBeforePageWrite; h != nil {
 		h(seg)
+	}
+	if f := r.testPageWriteErr; f != nil {
+		if err := f(seg); err != nil {
+			return err
+		}
 	}
 	if err := writeChunkRecordPage(r.dir, p); err != nil {
 		return err

@@ -1131,8 +1131,11 @@ func (s *WALStore) Close() (err error) {
 		s.testCloseSnapshot()
 	}
 	// No capture or store lock is held while callbacks drain actual I/O.
+	// The layer's final persistence is part of this close's result.
+	var closerErr error
+	defer func() { err = errors.Join(err, closerErr) }()
 	if h != nil {
-		_ = h.closer()
+		closerErr = h.closer()
 	}
 
 	s.lifecycleMu.Lock()

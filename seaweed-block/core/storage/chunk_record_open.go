@@ -6,8 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"os"
-	"path/filepath"
 	"time"
 
 	"github.com/seaweedfs/seaweed-block/core/chunkkernel"
@@ -15,20 +13,22 @@ import (
 
 // openChunkRecordV11 opens the layer's chunk record on the draft v1.1 store
 // format (chunkV11Format), at attach, after the engine's presence state is
-// built and before the hooks publish. attach holds s.captureMu; the upgrade
-// releases it around the store's coverage initialization (which takes it)
-// and checks again after that no BASE transition began meanwhile.
+// built and before the hooks publish. attach holds s.captureMu; the store's
+// upgrade steps take it themselves, so it is released around them and taken
+// again, and the BASE state is checked once more after.
 //
-//   - AN UNMARKED STORE IS UPGRADED ONCE: the store's per-block coverage is
-//     seeded from the legacy presence, the record's pages are written from
-//     the engine's state, the store fences both descriptor slots, the record
-//     header completes the record, and .chunkpresence is removed. A crash at
-//     any step repeats the upgrade (an unmarked store discards the pages; a
-//     marked one without a header completes them again).
-//   - A MARKED STORE OPENS FROM ITS RECORD: each chunk whose store position
-//     is above its page's is Changed with the store's coverage, a damaged
-//     page's chunks are Rebuilt from it, and the engine's absence and local
-//     blocks are taken from the record and the store's bits.
+//   - AN UNMARKED STORE IS UPGRADED ONCE, by the store's one-way upgrade
+//     (upgradeChunkRecord): its per-block coverage is seeded from the legacy
+//     presence file and the log's unapplied entries, the record's pages are
+//     written from that coverage, both descriptor slots are fenced, the
+//     record's header completes it, and .chunkpresence is removed. The
+//     engine's presence is saved to the file first: a fresh-from-HEAD attach
+//     holds its absence only in memory, and the upgrade reads the file.
+//   - A MARKED STORE OPENS FROM ITS RECORD: a record left incomplete is
+//     completed again from the store's bits (never the file); then each chunk
+//     whose store position is above its page's is Changed with the store's
+//     coverage, a damaged page's chunks are Rebuilt from it, and the engine's
+//     absence and local blocks are taken from the record and the store's bits.
 //
 // The returned shadow drives a record whose pages are written on their own
 // schedule (page I/O on).
@@ -38,136 +38,39 @@ func (l *chunkLayerImpl) openChunkRecordV11() (*chunkRecordShadow, error) {
 	marked, epoch := s.ChunkStateMarker()
 	if !marked {
 		epoch = l.cfg.Epoch
-	}
-	if _, err := readChunkRecordHeader(dir); !marked || err != nil {
-		if err := l.upgradeChunkRecordV11(dir, epoch); err != nil {
-			return nil, fmt.Errorf("storage: chunk record upgrade: %w", err)
+		if err := l.persistPresence(); err != nil {
+			return nil, err
 		}
 	}
-	// A crash after the record completed and before .chunkpresence was
-	// removed leaves it; a marked store never reads it again.
-	if err := os.Remove(l.presencePath()); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return nil, err
-	}
-	return l.loadChunkRecordV11(dir, epoch)
-}
-
-// upgradeChunkRecordV11 runs the one-way upgrade. Caller holds s.captureMu,
-// which is released around the store's initialization and taken again.
-func (l *chunkLayerImpl) upgradeChunkRecordV11(dir string, epoch uint64) error {
-	s := l.s
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return err
-	}
-	seed := func(chunk, blocks uint64) (ChunkCoverageSeed, error) {
-		l.stMu.Lock()
-		defer l.stMu.Unlock()
-		if !l.absent[chunk] {
-			return ChunkCoverageSeed{All: true}, nil
-		}
-		var local []uint64
-		for b := uint64(0); b < blocks; b++ {
-			if l.localBlocks[chunk*l.chunkBlocks+b] {
-				local = append(local, b)
-			}
-		}
-		return ChunkCoverageSeed{Blocks: local}, nil
-	}
-	prepare := func(view ChunkCoverageReader) error {
-		snap, ok := view.(chunkCoverageSnapshot)
-		if !ok {
-			return errors.New("storage: chunk record upgrade: unexpected coverage view")
-		}
-		kinds, hashes := l.engineRecordState()
-		return writeChunkRecordPages(dir, kinds, hashes, snap.position, l.attachProgress.add)
-	}
-	// The coverage initialization runs with extent draining held (a
-	// provider holds it from before recovery; attach releases it once the
-	// hooks publish). The store's bits are marked at WAL insert and replay,
-	// so a layer attached without the hold takes it here.
+	// The coverage initialization runs with extent draining held (a provider
+	// holds it from before recovery; attach releases it once the hooks
+	// publish). The store marks its bits at WAL insert and replay, so a layer
+	// attached without the hold takes it here.
 	s.drainHeld.Store(true)
-	// Both store steps take s.captureMu themselves (the coverage
-	// initialization and the fence the record's completion runs).
 	s.captureMu.Unlock()
 	// The upgrade is taken at a synced store position (the coverage view and
-	// the pages are valid through it): writes recovered or assigned before
-	// attach are synced first.
+	// the pages are valid through it).
 	_, err := s.Sync()
 	if err == nil {
-		err = s.InitializeChunkCoverage(l.ctx, epoch, seed, prepare)
+		err = upgradeChunkRecord(l.ctx, s, epoch)
 	}
-	if err == nil {
-		err = completeChunkRecord(s, dir, epoch, l.numChunks)
+	if h := testAfterChunkRecordUpgrade; h != nil {
+		h() // tests: the upgrade returned, the barrier is still released
 	}
 	s.captureMu.Lock()
 	if err != nil {
-		return err
+		return nil, fmt.Errorf("storage: chunk record upgrade: %w", err)
+	}
+	// While the barrier was released, the store may have begun to close (its
+	// Close takes this barrier and shuts attachment for good): nothing is
+	// published, no writer started.
+	if s.attachClosed {
+		return nil, errChunkLayerClosed
 	}
 	if s.v3.pub.current().BaseState == BaseInstalling {
-		return ErrBaseIncomplete
+		return nil, ErrBaseIncomplete
 	}
-	if err := os.Remove(l.presencePath()); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
-	}
-	return l.syncDirFn(filepath.Dir(l.presencePath()))
-}
-
-// engineRecordState is the record the engine's state implies (the shadow's
-// attach rule): an absent chunk is A, or P with a local block or as a
-// candidate; a present candidate is U; any other chunk holds HEAD's bytes.
-func (l *chunkLayerImpl) engineRecordState() ([]chunkkernel.Kind, [][32]byte) {
-	zero := l.zeroChunkSum()
-	cands := l.captureCandidates()
-	l.stMu.Lock()
-	defer l.stMu.Unlock()
-	for idx := range l.dirty {
-		cands[idx] = true
-	}
-	kinds := make([]chunkkernel.Kind, l.numChunks)
-	hashes := make([][32]byte, l.numChunks)
-	for i := uint64(0); i < l.numChunks; i++ {
-		switch {
-		case l.absent[i] && (l.chunkHasLocalLocked(i) || cands[i]):
-			kinds[i] = chunkkernel.Partial
-		case l.absent[i]:
-			kinds[i] = chunkkernel.Absent
-		case l.allDirty || cands[i]:
-			kinds[i] = chunkkernel.Unknown
-		default:
-			kinds[i] = chunkkernel.HashPublished
-			hashes[i] = zero
-			if ref, ok := l.head.Chunks[i]; ok {
-				hashes[i] = ref.SHA256
-			}
-		}
-	}
-	return kinds, hashes
-}
-
-// writeChunkRecordPages writes every page of kinds and hashes, valid
-// through pos, reporting each page's entries (attach progress: volume-sized
-// work reports as it completes, a page at a time).
-func writeChunkRecordPages(dir string, kinds []chunkkernel.Kind, hashes [][32]byte, pos uint64, progress func(uint64)) error {
-	chunks := uint64(len(kinds))
-	for seg := uint64(0); seg < chunkRecordSegments(chunks); seg++ {
-		p := &chunkRecordPage{Segment: seg, ValidThrough: pos, Entries: make([]chunkRecordEntry, chunkRecordSegmentLen(chunks, seg))}
-		for i := range p.Entries {
-			c := seg*chunkRecordSegment + uint64(i)
-			code, err := chunkRecordStateCode(kinds[c])
-			if err != nil {
-				return err
-			}
-			p.Entries[i] = chunkRecordEntry{State: code, Hash: hashes[c]}
-			if isRecordCandidate(kinds[c]) {
-				p.Candidates++
-			}
-		}
-		if err := writeChunkRecordPage(dir, p); err != nil {
-			return err
-		}
-		progress(uint64(len(p.Entries)))
-	}
-	return nil
+	return l.loadChunkRecordV11(dir, epoch)
 }
 
 // errChunkRecordUnusable: a marked store's record could not be used and is
@@ -233,7 +136,7 @@ func (l *chunkLayerImpl) loadChunkRecordV11(dir string, epoch uint64) (*chunkRec
 		default:
 			continue
 		}
-		res, _, err := chunkkernel.Step(chunkkernel.State{Kind: kinds[c]}, ev, chunkkernel.Arg{Value: coverageArg(e.Local)})
+		res, _, err := chunkkernel.Step(chunkkernel.State{Kind: kinds[c]}, ev, chunkkernel.Arg{Value: localBitsArg(e.Local)})
 		if err != nil {
 			s.mu.RUnlock()
 			return nil, err
@@ -270,7 +173,13 @@ func (l *chunkLayerImpl) loadChunkRecordV11(dir string, epoch uint64) (*chunkRec
 	}
 	sh := &chunkRecordShadow{zeroSum: l.zeroChunkSum(), version: l.chunkVersion, v11: true}
 	sh.applied.Store(storePos)
-	rec, err := newChunkRecordRuntime(dir, l.numChunks, epoch, sh.applied.Load, kinds, hashes, valid, ld.Header.G, changedAtOpen)
+	// A page never claims a position above the durable WAL: a crash may drop
+	// an unsynced suffix and recovery hands its LSNs out again, so a page
+	// stamped above it could later be taken as current over reused writes.
+	// The applied position is clamped to the last completed sync (an atomic:
+	// this runs under the record's lock, which writes take under s.mu).
+	durable := func() uint64 { return min(sh.applied.Load(), s.v3.wack.Load()) }
+	rec, err := newChunkRecordRuntime(dir, l.numChunks, epoch, durable, kinds, hashes, valid, ld.Header.G, changedAtOpen)
 	if err != nil {
 		return nil, err
 	}
@@ -279,6 +188,10 @@ func (l *chunkLayerImpl) loadChunkRecordV11(dir string, epoch uint64) (*chunkRec
 	return sh, nil
 }
 
+// testAfterChunkRecordUpgrade runs (tests only) after the upgrade returns
+// and before the attach takes its barrier back.
+var testAfterChunkRecordUpgrade func()
+
 // markChunksLocal is the store's batched mark (a test can count the calls).
 var markChunksLocal = (*WALStore).MarkChunksLocal
 
@@ -286,7 +199,16 @@ var markChunksLocal = (*WALStore).MarkChunksLocal
 // one publication for the batch, then lets their pages claim the filled
 // state. It runs before each page-write round, outside every engine and
 // record lock (the store call takes the store's own locks).
+//
+// It holds markMu from the snapshot of held fills through Marked: an evict
+// (which holds markMu across its absent page and its clear) cannot fall
+// between them, so a mark never lands on a chunk evicted after its
+// snapshot. A held fill's chunk is HP until a write or an evict ends the
+// hold; a refill needs an evict first. So under markMu Marked releases only
+// the holds this batch marked.
 func (l *chunkLayerImpl) markFills(sh *chunkRecordShadow) error {
+	l.markMu.Lock()
+	defer l.markMu.Unlock()
 	batch := sh.rec.Unmarked()
 	if len(batch) == 0 {
 		return nil
@@ -298,8 +220,8 @@ func (l *chunkLayerImpl) markFills(sh *chunkRecordShadow) error {
 	return nil
 }
 
-// coverageArg is a kernel coverage argument from a chunk's local bits.
-func coverageArg(b *chunkLocalBits) string {
+// localBitsArg is a kernel coverage argument from a chunk's local bits.
+func localBitsArg(b *chunkLocalBits) string {
 	switch {
 	case b == nil || b.count() == 0:
 		return "none"

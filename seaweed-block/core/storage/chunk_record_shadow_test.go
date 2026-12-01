@@ -301,7 +301,7 @@ func TestShadowEvictEdges(t *testing.T) {
 	// The record meets an evict after a write it saw and the engine's clean
 	// check did not: skipped and counted.
 	l.shadow.write(5, 0, func() {}, nil)
-	l.shadow.evict(5)
+	_, _ = l.shadow.evict(5)
 	l.shadow.mu.Lock()
 	skipped := l.shadow.skippedEvicts
 	l.shadow.mu.Unlock()

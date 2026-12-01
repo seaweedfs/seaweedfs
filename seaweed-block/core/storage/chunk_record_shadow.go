@@ -272,15 +272,26 @@ func capturedAt(version uint64, current func() uint64) func(chunkkernel.Kind) bo
 // evict is E7: the engine made a clean chunk absent, in the same stMu
 // section as its clean check. A write that landed between them left the
 // chunk U: the evict is skipped and the chunk stays a candidate.
-func (s *chunkRecordShadow) evict(chunk uint64) {
+//
+// It reports whether the record now holds the chunk absent, durably when
+// its pages are written (v1.1: the absent page is written before Apply
+// returns), and the page write's error. Only a true result with no error
+// lets the caller clear the store's local bits.
+func (s *chunkRecordShadow) evict(chunk uint64) (bool, error) {
 	clean := func(k chunkkernel.Kind) bool { return k == chunkkernel.HashPublished || k == chunkkernel.Absent }
-	if _, ok, err := s.rec.ApplyIf(chunk, chunkkernel.Evict, dash, nil, clean); err != nil {
-		s.defect(chunk, chunkkernel.Evict, err)
-	} else if !ok {
+	_, ok, err := s.rec.ApplyIf(chunk, chunkkernel.Evict, dash, nil, clean)
+	if err != nil {
+		if isShellDefect(err) {
+			s.defect(chunk, chunkkernel.Evict, err)
+		}
+		return false, err // a page write's I/O error is the evict's result, not a shell defect
+	}
+	if !ok {
 		s.mu.Lock()
 		s.skippedEvicts++
 		s.mu.Unlock()
 	}
+	return ok, nil
 }
 
 // changedAll is a BASE install completing (before the checkpoint passes
@@ -301,6 +312,13 @@ func (s *chunkRecordShadow) changed(chunk uint64, cov string) {
 }
 
 func dash(chunkkernel.Kind) chunkkernel.Arg { return chunkkernel.Arg{Value: "-"} }
+
+// isShellDefect: a kernel refusal or a refused hash evidence, a shell event
+// the record should never have been sent (as opposed to a page I/O error).
+func isShellDefect(err error) bool {
+	var cd *chunkkernel.CallerDefect
+	return errors.As(err, &cd) || errors.Is(err, ErrChunkRecordStaleCommit) || errors.Is(err, ErrChunkRecordNoHash)
+}
 
 // openedChangedLocked: on a record opened from its pages, a chunk the open
 // judged changed (U: its store position was above its page, for example a
