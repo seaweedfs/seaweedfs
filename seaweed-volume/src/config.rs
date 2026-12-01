@@ -1245,7 +1245,7 @@ fn parse_security_config_with_env(path: &str, env: EnvLookup<'_>) -> SecurityCon
             .filter(|s| !s.is_empty())
             .collect(),
         access_ui: flag("access.ui"),
-        fips_mode: setting("fips.mode"),
+        fips_mode: toml_entry(&table, &["fips", "mode"]).map(toml_text),
         ..SecurityConfig::default()
     };
     for name in seaweed_common::jwt_keys::JWT_KEY_SETTINGS
@@ -1291,14 +1291,21 @@ fn section_header(trimmed: &str) -> Option<&str> {
 }
 
 /// The value of the dotted `setting` in `table`, a table from
-/// `lowercase_keys`, found as Go's viper finds it: a value that is not a
-/// string reads as its TOML text.
+/// `lowercase_keys`, as Go's viper GetString reads it: a value that is not a
+/// string reads as its TOML text, and an array or a table as unset.
 fn toml_setting(table: &toml::Table, setting: &str) -> Option<String> {
     let setting = setting.to_lowercase();
     let path: Vec<&str> = setting.split('.').collect();
     match toml_entry(table, &path)? {
-        toml::Value::String(text) => Some(text.clone()),
-        other => Some(other.to_string()),
+        toml::Value::Array(_) | toml::Value::Table(_) => None,
+        value => Some(toml_text(value)),
+    }
+}
+
+fn toml_text(value: &toml::Value) -> String {
+    match value {
+        toml::Value::String(text) => text.clone(),
+        other => other.to_string(),
     }
 }
 
@@ -2614,6 +2621,13 @@ previous_key = "read-old"
             filer_jwt_key("[JWT.Filer_Signing]\nKey = \"0123456789abcdef\"\n"),
             b"0123456789abcdef"
         );
+    }
+
+    #[test]
+    fn test_security_config_reads_a_non_string_jwt_key_as_go_does() {
+        assert_eq!(filer_jwt_key("[jwt.filer_signing]\nkey = [\"x\"]\n"), b"");
+        assert_eq!(filer_jwt_key("[jwt.filer_signing.key]\nx = \"y\"\n"), b"");
+        assert_eq!(filer_jwt_key("[jwt.filer_signing]\nkey = 1234\n"), b"1234");
     }
 
     #[test]
