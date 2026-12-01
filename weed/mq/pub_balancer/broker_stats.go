@@ -71,6 +71,12 @@ func (bs *BrokerStats) UpdateStats(stats *mq_pb.BrokerStats) {
 	bs.reported.Store(true)
 }
 
+// HoldsPartition reports whether these stats last listed partition p of t as loaded.
+func (bs *BrokerStats) HoldsPartition(t topic.Topic, p topic.Partition) bool {
+	tp := topic.TopicPartition{Topic: t, Partition: p}
+	return bs.TopicPartitionStats.Has(tp.TopicPartitionId())
+}
+
 func (bs *BrokerStats) RegisterAssignment(t *schema_pb.Topic, partition *schema_pb.Partition, isAdd bool) {
 	tps := &TopicPartitionStats{
 		TopicPartition: topic.TopicPartition{

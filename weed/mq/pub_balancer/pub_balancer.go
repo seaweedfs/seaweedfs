@@ -101,28 +101,16 @@ func (balancer *PubBalancer) onPubAddBroker(broker string, brokerStats *BrokerSt
 	balancer.joins.Add(1)
 }
 
-// ReportedBrokers lists the connected brokers whose stats have arrived.
-func (balancer *PubBalancer) ReportedBrokers() (brokers []string) {
+// ReportedBrokers maps each connected broker whose stats have arrived to the stats
+// of its connection; a reconnect gets new stats.
+func (balancer *PubBalancer) ReportedBrokers() map[string]*BrokerStats {
+	brokers := make(map[string]*BrokerStats)
 	for item := range balancer.Brokers.IterBuffered() {
 		if item.Val.reported.Load() {
-			brokers = append(brokers, item.Key)
+			brokers[item.Key] = item.Val
 		}
 	}
 	return brokers
-}
-
-// HoldsPartition reports whether broker's last stats listed partition p of t as loaded.
-func (balancer *PubBalancer) HoldsPartition(broker string, t topic.Topic, p topic.Partition) bool {
-	key, found := findActiveBroker(balancer.Brokers, broker)
-	if !found {
-		return false
-	}
-	stats, found := balancer.Brokers.Get(key)
-	if !found {
-		return false
-	}
-	tp := topic.TopicPartition{Topic: t, Partition: p}
-	return stats.TopicPartitionStats.Has(tp.TopicPartitionId())
 }
 
 // Joins counts the brokers that have connected, reconnects included.

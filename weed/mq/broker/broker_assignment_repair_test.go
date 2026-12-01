@@ -544,3 +544,37 @@ func TestLateStatsStillHandOverAnUndeliveredGeneration(t *testing.T) {
 	balancer.repairAssignmentsAfterJoins(ctx, repaired)
 	waitForGeneration(t, leader, 2, followerAddr)
 }
+
+// A leader that disconnects while the balancer scans what it reported, then
+// reconnects and reports again, still gets its undelivered generation.
+func TestLeaderReconnectingDuringTheScanGetsItsGeneration(t *testing.T) {
+	f, balancer := newFencingFiler(t)
+	electBalancer(t, balancer)
+	leader, leaderAddr := startBroker(t, balancer.currentFiler, nil)
+	followerAddr, _ := startFollower(t, &MessageQueueBroker{})
+	f.put("/topics/test", &filer_pb.Entry{Name: "test", IsDirectory: true})
+	f.put(fenceTestTopic.Dir(), &filer_pb.Entry{Name: fenceTestTopic.Name, IsDirectory: true})
+	if _, err := leader.AssignTopicPartitions(context.Background(), &mq_pb.AssignTopicPartitionsRequest{
+		Topic:                      fenceTestTopic.ToPbTopic(),
+		BrokerPartitionAssignments: []*mq_pb.BrokerPartitionAssignment{{Partition: fenceTestPartition.ToPbPartition(), LeaderBroker: leaderAddr, Epoch: 1}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	saved := &mq_pb.BrokerPartitionAssignment{Partition: fenceTestPartition.ToPbPartition(), LeaderBroker: leaderAddr, FollowerBroker: followerAddr, Epoch: 2}
+	if err := balancer.fca.SaveTopicConfToFiler(fenceTestTopic, &mq_pb.ConfigureTopicResponse{BrokerPartitionAssignments: []*mq_pb.BrokerPartitionAssignment{saved}}); err != nil {
+		t.Fatal(err)
+	}
+	leaderStats := balancer.PubBalancer.AddBroker(leaderAddr)
+	balancer.PubBalancer.OnBrokerStatsUpdated(leaderAddr, leaderStats, leader.localTopicManager.CollectStats(0))
+	balancer.PubBalancer.OnBrokerStatsUpdated(followerAddr, balancer.PubBalancer.AddBroker(followerAddr), &mq_pb.BrokerStats{})
+
+	ctx := context.Background()
+	reported := balancer.PubBalancer.ReportedBrokers()
+	balancer.PubBalancer.RemoveBroker(leaderAddr, leaderStats)
+	if err := balancer.requeueReportedBrokers(ctx, balancer.balancerLease(), reported); err != nil {
+		t.Fatal(err)
+	}
+	balancer.PubBalancer.OnBrokerStatsUpdated(leaderAddr, balancer.PubBalancer.AddBroker(leaderAddr), leader.localTopicManager.CollectStats(0))
+	balancer.repairAssignmentsAfterJoins(ctx, 0)
+	waitForGeneration(t, leader, 2, followerAddr)
+}
