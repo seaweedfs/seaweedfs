@@ -1,6 +1,8 @@
 package pub_balancer
 
 import (
+	"sync/atomic"
+
 	cmap "github.com/orcaman/concurrent-map/v2"
 	"github.com/seaweedfs/seaweedfs/weed/mq/topic"
 	"github.com/seaweedfs/seaweedfs/weed/pb/mq_pb"
@@ -34,6 +36,7 @@ type PubBalancer struct {
 	// Collected from all brokers when they connect to the broker leader
 	TopicToBrokers    cmap.ConcurrentMap[string, *PartitionSlotToBrokerList] // key: topic name
 	OnPartitionChange func(topic *schema_pb.Topic, assignments []*mq_pb.BrokerPartitionAssignment)
+	joins             atomic.Int64
 }
 
 func NewPubBalancer() *PubBalancer {
@@ -43,21 +46,23 @@ func NewPubBalancer() *PubBalancer {
 	}
 }
 
+// AddBroker registers a new connection of broker under fresh stats, which replace
+// those of any earlier connection still ending.
 func (balancer *PubBalancer) AddBroker(broker string) (brokerStats *BrokerStats) {
-	var found bool
-	brokerStats, found = balancer.Brokers.Get(broker)
-	if !found {
-		brokerStats = NewBrokerStats()
-		if !balancer.Brokers.SetIfAbsent(broker, brokerStats) {
-			brokerStats, _ = balancer.Brokers.Get(broker)
-		}
-	}
+	brokerStats = NewBrokerStats()
+	balancer.Brokers.Set(broker, brokerStats)
 	balancer.onPubAddBroker(broker, brokerStats)
 	return brokerStats
 }
 
+// RemoveBroker ends the connection registered with stats, leaving a newer one of the same broker.
 func (balancer *PubBalancer) RemoveBroker(broker string, stats *BrokerStats) {
-	balancer.Brokers.Remove(broker)
+	removed := balancer.Brokers.RemoveCb(broker, func(_ string, current *BrokerStats, exists bool) bool {
+		return exists && current == stats
+	})
+	if !removed {
+		return
+	}
 
 	// update TopicToBrokers
 	for _, topic := range stats.Topics {
@@ -95,6 +100,24 @@ func (balancer *PubBalancer) OnBrokerStatsUpdated(broker string, brokerStats *Br
 
 // OnPubAddBroker is called when a broker is added for a publisher coordinator
 func (balancer *PubBalancer) onPubAddBroker(broker string, brokerStats *BrokerStats) {
+	balancer.joins.Add(1)
+}
+
+// ReportedBrokers maps each connected broker whose stats have arrived to the stats
+// of its connection; a reconnect gets new stats.
+func (balancer *PubBalancer) ReportedBrokers() map[string]*BrokerStats {
+	brokers := make(map[string]*BrokerStats)
+	for item := range balancer.Brokers.IterBuffered() {
+		if item.Val.reported.Load() {
+			brokers[item.Key] = item.Val
+		}
+	}
+	return brokers
+}
+
+// Joins counts the brokers that have connected, reconnects included.
+func (balancer *PubBalancer) Joins() int64 {
+	return balancer.joins.Load()
 }
 
 // OnPubRemoveBroker is called when a broker is removed for a publisher coordinator

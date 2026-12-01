@@ -16,6 +16,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/mq_pb"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 )
 
 // topicConfTimeout bounds the filer and broker calls made while holding topicConfLock.
@@ -139,6 +140,7 @@ func (b *MessageQueueBroker) getTopicConfFromCache(ctx context.Context, t topic.
 	var readConfErr error
 	var hasChanges bool
 	var validatedAt time.Time
+	var epochs []int64
 	saveErr := retryTopicConfChange(t, func() error {
 		var entry *filer_pb.Entry
 		if conf, entry, readConfErr = b.fca.ReadTopicConfFromFilerWithMetadata(ctx, t); readConfErr != nil {
@@ -149,6 +151,7 @@ func (b *MessageQueueBroker) getTopicConfFromCache(ctx context.Context, t topic.
 		// Only done on cache miss (not on every lookup), saving 14% CPU
 		glog.V(4).Infof("Validating broker assignments for %s", topicKey)
 		validatedAt = time.Now()
+		epochs = assignmentEpochs(conf)
 		if hasChanges = b.ensureTopicActiveAssignmentsUnsafe(t, conf); !hasChanges {
 			return nil
 		}
@@ -180,6 +183,7 @@ func (b *MessageQueueBroker) getTopicConfFromCache(ctx context.Context, t topic.
 			// Don't cache on error - let next request retry
 			return conf, saveErr
 		}
+		b.assignNewGenerations(t, conf, epochs)
 		// CRITICAL FIX: Invalidate cache while holding lock to prevent race condition
 		// Before the fix, between checking the cache and invalidating it, another goroutine
 		// could read stale data. Now we hold the lock throughout.
@@ -268,6 +272,7 @@ func (b *MessageQueueBroker) genLocalPartitionFromFiler(t topic.Topic, partition
 				return nil, false, fmt.Errorf("broker is stopping")
 			}
 			go b.watchReplica(t, partition, localPartition, assignment.Epoch)
+			go b.purgeLoadedPartition(t, localPartition)
 			isGenerated = true
 			glog.V(4).Infof("Successfully added local partition %s %s to localTopicManager", t, partition)
 			break
@@ -297,15 +302,42 @@ func (b *MessageQueueBroker) ensureTopicActiveAssignmentsUnsafe(t topic.Topic, c
 // saves the repair while topic.conf is still entry.
 func (b *MessageQueueBroker) ensureTopicActiveAssignments(ctx context.Context, t topic.Topic, conf *mq_pb.ConfigureTopicResponse, entry *filer_pb.Entry) (err error) {
 	// Validate and save if needed
+	epochs := assignmentEpochs(conf)
 	hasChanges := b.ensureTopicActiveAssignmentsUnsafe(t, conf)
 	if hasChanges {
 		glog.V(0).Infof("topic %v partition updated assignments: %v", t, conf.BrokerPartitionAssignments)
 		if err = b.fca.SaveTopicConfToFiler(ctx, t, conf, entry); err != nil {
 			return err
 		}
+		b.invalidateTopicCache(t)
+		b.assignNewGenerations(t, conf, epochs)
 	}
 
 	return err
+}
+
+func assignmentEpochs(conf *mq_pb.ConfigureTopicResponse) []int64 {
+	epochs := make([]int64, len(conf.BrokerPartitionAssignments))
+	for i, assignment := range conf.BrokerPartitionAssignments {
+		epochs[i] = assignment.Epoch
+	}
+	return epochs
+}
+
+// assignNewGenerations hands each assignment a saved repair moved past its epoch in
+// epochs to the leader, so a loaded copy retires and reloads with the new follower
+// instead of serving the old generation until the leader's cached topic.conf expires.
+func (b *MessageQueueBroker) assignNewGenerations(t topic.Topic, conf *mq_pb.ConfigureTopicResponse, epochs []int64) {
+	for i, assignment := range conf.BrokerPartitionAssignments {
+		if i < len(epochs) && assignment.Epoch != epochs[i] && assignment.LeaderBroker != "" {
+			b.pendingGenerations.add(t, proto.Clone(assignment).(*mq_pb.BrokerPartitionAssignment))
+		}
+	}
+	// the repair loop sends them, as the leader may wait out its old copy's last flush
+	select {
+	case b.generationsPending <- struct{}{}:
+	default:
+	}
 }
 
 // initializePartitionOffsetFromExistingData continues the partition's offsets above

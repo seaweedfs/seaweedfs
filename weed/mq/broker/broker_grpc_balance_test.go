@@ -35,6 +35,7 @@ func newPeer(t *testing.T, b *MessageQueueBroker) *MessageQueueBroker {
 		currentFiler:      b.currentFiler,
 		flushCtx:          flushCtx,
 		localTopicManager: topic.NewLocalTopicManager(),
+		topicCache:        map[string]*topicCacheEntry{},
 	}
 	p.fca = &filer_client.FilerClientAccessor{
 		GetGrpcDialOption: p.GetGrpcDialOption,

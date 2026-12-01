@@ -18,6 +18,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/mq/topic"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/mq_pb"
+	"google.golang.org/protobuf/proto"
 )
 
 // retentionPurgeInterval is how often a leader purges its partitions' files past retention.
@@ -33,6 +34,50 @@ func (b *MessageQueueBroker) loopPurgeRetention() {
 			return
 		case <-ticker.C:
 			b.purgeTopicsPastRetention(b.ctx)
+			if b.isLockOwner() {
+				b.loadPartitionsPastRetention(b.ctx)
+			}
+		}
+	}
+}
+
+// loadPartitionsPastRetention hands each partition holding files past its topic's
+// retention to its leader, whose load purges them under its fence, since the
+// periodic purge only visits partitions that happen to be loaded.
+func (b *MessageQueueBroker) loadPartitionsPastRetention(ctx context.Context) {
+	// what could not be listed is tried again on the next pass
+	topics, err := b.listStoredTopics(ctx)
+	if err != nil {
+		glog.Warningf("list topics to purge: %v", err)
+	}
+	for _, t := range topics {
+		conf, err := b.getTopicConfFromCache(ctx, t)
+		if err != nil {
+			continue
+		}
+		retention := topicRetention(conf)
+		if retention <= 0 {
+			continue
+		}
+		var expired []*mq_pb.BrokerPartitionAssignment
+		for _, assignment := range conf.BrokerPartitionAssignments {
+			if assignment.LeaderBroker == "" {
+				continue
+			}
+			groups, _, err := b.expiredLogFiles(ctx, t, topic.FromPbPartition(assignment.Partition), time.Now().Add(-retention))
+			if err != nil {
+				glog.Warningf("list %s %v past retention: %v", t, assignment.Partition, err)
+				continue
+			}
+			if len(groups) > 0 {
+				expired = append(expired, proto.Clone(assignment).(*mq_pb.BrokerPartitionAssignment))
+			}
+		}
+		if len(expired) > 0 {
+			// a leader that stops answering must not hold up the other topics or the next pass
+			assignCtx, cancel := context.WithTimeout(ctx, generationPassTimeout)
+			b.assignTopicPartitionsToBrokers(assignCtx, t.ToPbTopic(), expired, true)
+			cancel()
 		}
 	}
 }
@@ -43,19 +88,37 @@ func (b *MessageQueueBroker) purgeTopicsPastRetention(ctx context.Context) {
 		if err != nil {
 			continue
 		}
-		retention := topicRetention(conf)
-		if retention <= 0 {
+		if topicRetention(conf) <= 0 {
 			continue
 		}
 		for _, assignment := range conf.BrokerPartitionAssignments {
-			p := b.localTopicManager.GetLocalPartition(t, topic.FromPbPartition(assignment.Partition))
-			if p == nil || p.Fence == nil {
-				continue
-			}
-			if err := b.purgeExpiredLogFiles(ctx, t, p, time.Now().Add(-retention)); err != nil {
-				glog.Warningf("purge %s %s past retention %v: %v", t, p.Partition, retention, err)
-			}
+			b.purgePastRetention(ctx, t, conf, b.localTopicManager.GetLocalPartition(t, topic.FromPbPartition(assignment.Partition)))
 		}
+	}
+}
+
+// purgeLoadedPartition purges a partition its leader has just loaded, so a topic
+// too cold to stay loaded until the next purge still loses its expired files.
+func (b *MessageQueueBroker) purgeLoadedPartition(t topic.Topic, p *topic.LocalPartition) {
+	ctx := context.Background()
+	if b.ctx != nil {
+		ctx = b.ctx
+	}
+	conf, err := b.getTopicConfFromCache(ctx, t)
+	if err != nil {
+		return
+	}
+	b.purgePastRetention(ctx, t, conf, p)
+}
+
+// purgePastRetention purges p, a partition this broker leads, past its topic's retention.
+func (b *MessageQueueBroker) purgePastRetention(ctx context.Context, t topic.Topic, conf *mq_pb.ConfigureTopicResponse, p *topic.LocalPartition) {
+	retention := topicRetention(conf)
+	if retention <= 0 || p == nil || p.Fence == nil {
+		return
+	}
+	if err := b.purgeExpiredLogFiles(ctx, t, p, time.Now().Add(-retention)); err != nil {
+		glog.Warningf("purge %s %s past retention %v: %v", t, p.Partition, retention, err)
 	}
 }
 
@@ -75,10 +138,43 @@ func (b *MessageQueueBroker) purgeExpiredLogFiles(ctx context.Context, t topic.T
 	if fence == nil || fence.IsLost() {
 		return fmt.Errorf("%s %s: %w", t, p.Partition, errFenceLost)
 	}
+	groups, earliestOffset, err := b.expiredLogFiles(ctx, t, p.Partition, cutoff)
+	if err != nil || len(groups) == 0 {
+		return err
+	}
+
+	// raised first, so no read is answered from a file purged under it
+	p.LogBuffer.SetLogStartOffset(earliestOffset)
+
 	partitionDir := topic.PartitionDir(t, p.Partition)
+	for _, group := range groups {
+		mutations := make([]*filer_pb.ObjectMutation, 0, len(group))
+		for _, name := range group {
+			mutations = append(mutations, &filer_pb.ObjectMutation{
+				Type:         filer_pb.ObjectMutation_DELETE,
+				Directory:    partitionDir,
+				Name:         name,
+				IsDeleteData: true,
+			})
+		}
+		if err := b.fencedTransaction(ctx, fence.Path, fenceTokenCondition(fence.Token()), uuid.NewString(), mutations...); err != nil {
+			if errors.Is(err, errFenceLost) {
+				fence.MarkLost()
+			}
+			return fmt.Errorf("delete %s/%v: %w", partitionDir, group, err)
+		}
+		glog.V(1).Infof("purged %s/%v past retention", partitionDir, group)
+	}
+	return nil
+}
+
+// expiredLogFiles lists the groups of the partition's files a purge at cutoff deletes,
+// each deleted together, and the earliest offset the files left behind hold.
+func (b *MessageQueueBroker) expiredLogFiles(ctx context.Context, t topic.Topic, partition topic.Partition, cutoff time.Time) (groups [][]string, earliestOffset int64, err error) {
+	partitionDir := topic.PartitionDir(t, partition)
 
 	var files []*filer_pb.Entry
-	err := b.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
+	err = b.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
 		return filer_pb.SeaweedList(ctx, client, partitionDir, "", func(entry *filer_pb.Entry, isLast bool) error {
 			if !entry.IsDirectory {
 				files = append(files, entry)
@@ -87,7 +183,7 @@ func (b *MessageQueueBroker) purgeExpiredLogFiles(ctx context.Context, t topic.T
 		}, "", false, math.MaxInt32)
 	})
 	if err != nil {
-		return err
+		return nil, 0, err
 	}
 	sort.Slice(files, func(i, j int) bool { return files[i].Name < files[j].Name })
 
@@ -126,7 +222,7 @@ func (b *MessageQueueBroker) purgeExpiredLogFiles(ctx context.Context, t topic.T
 		if firstOffset[entry.Name] < 0 {
 			// without its offsets the oldest run cannot be told apart, so keep everything
 			glog.V(1).Infof("not purging %s: %s records no offsets", partitionDir, entry.Name)
-			return nil
+			return nil, 0, nil
 		}
 	}
 	sort.SliceStable(data, func(i, j int) bool { return firstOffset[data[i].Name] < firstOffset[data[j].Name] })
@@ -137,7 +233,6 @@ func (b *MessageQueueBroker) purgeExpiredLogFiles(ctx context.Context, t topic.T
 	}
 	expired := func(name string) bool { return newestMessageTime(byName[name]).Before(cutoff) }
 
-	var groups [][]string
 	purged := make(map[string]bool)
 	for _, entry := range data {
 		if purged[entry.Name] {
@@ -206,38 +301,17 @@ func (b *MessageQueueBroker) purgeExpiredLogFiles(ctx context.Context, t topic.T
 		groups = groups[:kept]
 	}
 	if len(groups) == 0 {
-		return nil
+		return nil, 0, nil
 	}
 
-	// raised first, so no read is answered from a file purged under it
 	var retained mq.OffsetRange
 	for _, entry := range files {
 		if !purged[entry.Name] {
 			retained.Add(entry)
 		}
 	}
-	earliestOffset, _ := retained.Bounds()
-	p.LogBuffer.SetLogStartOffset(earliestOffset)
-
-	for _, group := range groups {
-		mutations := make([]*filer_pb.ObjectMutation, 0, len(group))
-		for _, name := range group {
-			mutations = append(mutations, &filer_pb.ObjectMutation{
-				Type:         filer_pb.ObjectMutation_DELETE,
-				Directory:    partitionDir,
-				Name:         name,
-				IsDeleteData: true,
-			})
-		}
-		if err := b.fencedTransaction(ctx, fence.Path, fenceTokenCondition(fence.Token()), uuid.NewString(), mutations...); err != nil {
-			if errors.Is(err, errFenceLost) {
-				fence.MarkLost()
-			}
-			return fmt.Errorf("delete %s/%v: %w", partitionDir, group, err)
-		}
-		glog.V(1).Infof("purged %s/%v past retention", partitionDir, group)
-	}
-	return nil
+	earliestOffset, _ = retained.Bounds()
+	return groups, earliestOffset, nil
 }
 
 // isPartitionDataFile reports a flushed log file or a parquet file compacted from them.

@@ -371,3 +371,147 @@ func TestPurgeKeepsAParquetGroupWhoseEndIsUnknown(t *testing.T) {
 		t.Fatalf("files left %v; %s may hold offsets above the retained %s", files, parquet, second)
 	}
 }
+
+// A partition is purged as soon as its leader loads it, so a topic too cold to
+// stay loaded until the next periodic purge does not keep its expired files.
+func TestLoadingAPartitionPurgesItsExpiredFiles(t *testing.T) {
+	loads := map[string]func(b *MessageQueueBroker, conf *mq_pb.ConfigureTopicResponse) error{
+		"assignment": func(b *MessageQueueBroker, conf *mq_pb.ConfigureTopicResponse) error {
+			_, err := b.AssignTopicPartitions(context.Background(), &mq_pb.AssignTopicPartitionsRequest{
+				Topic:                      fenceTestTopic.ToPbTopic(),
+				BrokerPartitionAssignments: conf.BrokerPartitionAssignments,
+			})
+			return err
+		},
+		"lookup": func(b *MessageQueueBroker, conf *mq_pb.ConfigureTopicResponse) error {
+			_, err := b.GetOrGenerateLocalPartition(fenceTestTopic, fenceTestPartition)
+			return err
+		},
+	}
+	for name, load := range loads {
+		t.Run(name, func(t *testing.T) {
+			f, b := newFencingFiler(t)
+			b.localTopicManager = topic.NewLocalTopicManager()
+			t.Cleanup(b.localTopicManager.Shutdown)
+			conf := &mq_pb.ConfigureTopicResponse{
+				BrokerPartitionAssignments: []*mq_pb.BrokerPartitionAssignment{{Partition: fenceTestPartition.ToPbPartition(), LeaderBroker: "127.0.0.1:17777", Epoch: 1}},
+				Retention:                  &mq_pb.TopicRetention{RetentionSeconds: 3600, Enabled: true},
+			}
+			b.topicCache = map[string]*topicCacheEntry{fenceTestTopic.String(): {conf: conf, expiresAt: time.Now().Add(time.Hour)}}
+			now := time.Now()
+			start := time.Date(2026, 11, 30, 10, 0, 0, 0, time.UTC)
+			f.putLogFile(start, 0, 99, now.Add(-3*time.Hour))
+			f.putLogFile(start.Add(time.Minute), 100, 199, now.Add(-2*time.Hour))
+			newest := f.putLogFile(start.Add(2*time.Minute), 200, 299, now)
+
+			if err := load(b, conf); err != nil {
+				t.Fatal(err)
+			}
+			for deadline := time.Now().Add(10 * time.Second); !slices.Equal(f.partitionFiles(), []string{newest}); time.Sleep(10 * time.Millisecond) {
+				if time.Now().After(deadline) {
+					t.Fatalf("files left %v after the load, want %v", f.partitionFiles(), []string{newest})
+				}
+			}
+			p := b.localTopicManager.GetLocalPartition(fenceTestTopic, fenceTestPartition)
+			for deadline := time.Now().Add(10 * time.Second); p.LogBuffer.GetLogStartOffset() != 200; time.Sleep(10 * time.Millisecond) {
+				if time.Now().After(deadline) {
+					t.Fatalf("log starts at %d, want 200", p.LogBuffer.GetLogStartOffset())
+				}
+			}
+		})
+	}
+}
+
+// A partition nothing loads still loses its expired files: the balancer hands it
+// to its leader, whose load purges them. One with nothing to purge is left unloaded.
+func TestBalancerLoadsAPartitionPastRetention(t *testing.T) {
+	f, balancer := newFencingFiler(t)
+	electBalancer(t, balancer)
+	leader, leaderAddr := startBroker(t, balancer.currentFiler, nil)
+	f.put("/topics/test", &filer_pb.Entry{Name: "test", IsDirectory: true})
+	f.put(fenceTestTopic.Dir(), &filer_pb.Entry{Name: fenceTestTopic.Name, IsDirectory: true})
+	if err := balancer.fca.SaveTopicConfToFiler(context.Background(), fenceTestTopic, &mq_pb.ConfigureTopicResponse{
+		BrokerPartitionAssignments: []*mq_pb.BrokerPartitionAssignment{{Partition: fenceTestPartition.ToPbPartition(), LeaderBroker: leaderAddr, Epoch: 1}},
+		Retention:                  &mq_pb.TopicRetention{RetentionSeconds: 3600, Enabled: true},
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	start := time.Date(2026, 11, 30, 10, 0, 0, 0, time.UTC)
+	newest := f.putLogFile(start.Add(2*time.Minute), 200, 299, now.Add(-2*time.Hour))
+
+	balancer.loadPartitionsPastRetention(context.Background())
+	if p := leader.localTopicManager.GetLocalPartition(fenceTestTopic, fenceTestPartition); p != nil {
+		t.Fatal("loaded a partition whose only file is the newest")
+	}
+
+	f.putLogFile(start, 0, 99, now.Add(-3*time.Hour))
+	f.putLogFile(start.Add(time.Minute), 100, 199, now.Add(-2*time.Hour))
+	balancer.loadPartitionsPastRetention(context.Background())
+	for deadline := time.Now().Add(10 * time.Second); !slices.Equal(f.partitionFiles(), []string{newest}); time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("files left %v, want %v", f.partitionFiles(), []string{newest})
+		}
+	}
+}
+
+// A leader that takes the hand-over of a partition past retention and never answers
+// holds the balancer's retention pass only until the hand-over deadline.
+func TestStalledLeaderDoesNotHoldTheRetentionPass(t *testing.T) {
+	f, balancer := newFencingFiler(t)
+	electBalancer(t, balancer)
+	_, stalledAddr := startBroker(t, balancer.currentFiler, func(b *MessageQueueBroker) mq_pb.SeaweedMessagingServer {
+		return stalledLeader{b}
+	})
+	f.put("/topics/test", &filer_pb.Entry{Name: "test", IsDirectory: true})
+	f.put(fenceTestTopic.Dir(), &filer_pb.Entry{Name: fenceTestTopic.Name, IsDirectory: true})
+	if err := balancer.fca.SaveTopicConfToFiler(context.Background(), fenceTestTopic, &mq_pb.ConfigureTopicResponse{
+		BrokerPartitionAssignments: []*mq_pb.BrokerPartitionAssignment{{Partition: fenceTestPartition.ToPbPartition(), LeaderBroker: stalledAddr, Epoch: 1}},
+		Retention:                  &mq_pb.TopicRetention{RetentionSeconds: 3600, Enabled: true},
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	start := time.Date(2026, 11, 30, 10, 0, 0, 0, time.UTC)
+	f.putLogFile(start, 0, 99, now.Add(-3*time.Hour))
+	f.putLogFile(start.Add(time.Minute), 100, 199, now.Add(-2*time.Hour))
+	f.putLogFile(start.Add(2*time.Minute), 200, 299, now)
+
+	defer func(timeout time.Duration) { generationPassTimeout = timeout }(generationPassTimeout)
+	generationPassTimeout = 500 * time.Millisecond
+	done := make(chan struct{})
+	go func() {
+		balancer.loadPartitionsPastRetention(context.Background())
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("retention pass still waiting on a leader that never answers")
+	}
+}
+
+// A filer that accepts the topic listing and stops answering must not hold the
+// balancer's scans: the listing gives up and reports it.
+func TestStoredTopicsListingGivesUpOnAStalledFiler(t *testing.T) {
+	f, b := newFencingFiler(t)
+	defer func(timeout time.Duration) { storedTopicsListTimeout = timeout }(storedTopicsListTimeout)
+	storedTopicsListTimeout = 200 * time.Millisecond
+	f.mu.Lock()
+	f.stallLists = true
+	f.mu.Unlock()
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := b.listStoredTopics(context.Background())
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("a stalled listing reported success")
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the topic listing waited on a stalled filer")
+	}
+}

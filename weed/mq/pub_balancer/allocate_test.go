@@ -257,25 +257,42 @@ func TestAllocatedAssignmentsStartAtEpochOne(t *testing.T) {
 	}
 }
 
-func TestEnsureAssignmentsBumpsEpochOnlyWithTheLeader(t *testing.T) {
+func TestEnsureAssignmentsBumpsEpochWithThePair(t *testing.T) {
 	assignment := &mq_pb.BrokerPartitionAssignment{LeaderBroker: "localhost:1", FollowerBroker: "localhost:9", Epoch: 3}
 	assert.True(t, EnsureAssignmentsToActiveBrokers(brokerSet("localhost:1", "localhost:2"), 1, []*mq_pb.BrokerPartitionAssignment{assignment}))
 	assert.Equal(t, "localhost:2", assignment.FollowerBroker)
-	assert.Equal(t, int64(3), assignment.Epoch, "a follower change keeps the epoch")
+	assert.Equal(t, int64(4), assignment.Epoch, "a follower change starts a new generation")
 
 	assert.True(t, EnsureAssignmentsToActiveBrokers(brokerSet("localhost:2"), 1, []*mq_pb.BrokerPartitionAssignment{assignment}))
 	assert.Equal(t, "localhost:2", assignment.LeaderBroker)
-	assert.Equal(t, int64(4), assignment.Epoch)
+	assert.Equal(t, int64(5), assignment.Epoch)
 
-	sameBroker := &mq_pb.BrokerPartitionAssignment{LeaderBroker: "localhost:1", Epoch: 2}
-	EnsureAssignmentsToActiveBrokers(brokerSet("localhost:1.18001"), 1, []*mq_pb.BrokerPartitionAssignment{sameBroker})
-	assert.Equal(t, int64(2), sameBroker.Epoch, "re-spelling the same leader's address keeps the epoch")
+	sameBroker := &mq_pb.BrokerPartitionAssignment{LeaderBroker: "localhost:1", FollowerBroker: "localhost:2", Epoch: 2}
+	EnsureAssignmentsToActiveBrokers(brokerSet("localhost:1.18001", "localhost:2.18002"), 1, []*mq_pb.BrokerPartitionAssignment{sameBroker})
+	assert.Equal(t, int64(2), sameBroker.Epoch, "re-spelling the same pair's addresses keeps the epoch")
 
 	unassigned := &mq_pb.BrokerPartitionAssignment{}
 	EnsureAssignmentsToActiveBrokers(brokerSet(), 1, []*mq_pb.BrokerPartitionAssignment{unassigned})
 	assert.Equal(t, int64(0), unassigned.Epoch)
 	assert.True(t, EnsureAssignmentsToActiveBrokers(brokerSet("localhost:1"), 1, []*mq_pb.BrokerPartitionAssignment{unassigned}))
 	assert.Equal(t, int64(1), unassigned.Epoch)
+}
+
+// A partition placed while its leader was the only broker gains a follower, as a
+// new generation, once another broker is live, and is left alone after that.
+func TestLeaderOnlyPartitionGainsAFollower(t *testing.T) {
+	assignment := &mq_pb.BrokerPartitionAssignment{LeaderBroker: "localhost:1", Epoch: 1}
+	assert.False(t, EnsureAssignmentsToActiveBrokers(brokerSet("localhost:1"), 1, []*mq_pb.BrokerPartitionAssignment{assignment}))
+	assert.Equal(t, int64(1), assignment.Epoch)
+
+	brokers := brokerSet("localhost:1", "localhost:2")
+	assert.True(t, EnsureAssignmentsToActiveBrokers(brokers, 1, []*mq_pb.BrokerPartitionAssignment{assignment}))
+	assert.Equal(t, "localhost:1", assignment.LeaderBroker)
+	assert.Equal(t, "localhost:2", assignment.FollowerBroker)
+	assert.Equal(t, int64(2), assignment.Epoch)
+
+	assert.False(t, EnsureAssignmentsToActiveBrokers(brokers, 1, []*mq_pb.BrokerPartitionAssignment{assignment}))
+	assert.Equal(t, int64(2), assignment.Epoch)
 }
 
 func TestReassignPartitionPrefersBrokersOutsideTheOldPair(t *testing.T) {
