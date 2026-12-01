@@ -1,0 +1,160 @@
+package sftpd
+
+import (
+	"context"
+	"crypto/md5"
+	"crypto/sha1"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"hash"
+	"io"
+	"regexp"
+	"strings"
+
+	"github.com/seaweedfs/seaweedfs/weed/filer"
+	"github.com/seaweedfs/seaweedfs/weed/glog"
+	filer_pb "github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"golang.org/x/crypto/ssh"
+)
+
+// The SSH "exec" requests answered here are the few that rclone's sftp
+// backend (and similar clients) send to verify transfers and show free space.
+// There is no shell: each command is matched by name and its single path
+// argument is resolved inside the user's home, with the user's permissions.
+//
+//	echo <text>          prints text (clients use it to detect the shell type)
+//	md5sum [path]        "<hex>  <path>", or the empty-input hash without a path
+//	sha1sum [path]       likewise
+//	df [-k] [path]       one df -k style line for the filer's volume capacity
+
+// shellUnEscapeRegex undoes the backslash escaping clients apply to paths
+var shellUnEscapeRegex = regexp.MustCompile(`\\(.)`)
+
+func shellUnEscape(s string) string {
+	s = strings.ReplaceAll(s, "'\n'", "\n")
+	return shellUnEscapeRegex.ReplaceAllString(s, `$1`)
+}
+
+type execRequest struct {
+	Command string
+}
+
+type exitStatus struct {
+	Status uint32
+}
+
+// handleExec runs one exec request on channel and closes it, reporting the
+// exit status the way a shell would
+func (s *SFTPService) handleExec(channel ssh.Channel, fs *SftpServer, command string) {
+	defer channel.Close()
+	status := uint32(0)
+	if err := fs.execCommand(context.Background(), channel, command); err != nil {
+		status = 1
+		fmt.Fprintf(channel.Stderr(), "%v\n", err)
+		glog.V(1).Infof("sftp exec %q for %s: %v", command, fs.user.Username, err)
+	}
+	if _, err := channel.SendRequest("exit-status", false, ssh.Marshal(exitStatus{Status: status})); err != nil {
+		glog.V(1).Infof("sftp exec exit-status: %v", err)
+	}
+}
+
+func (fs *SftpServer) execCommand(ctx context.Context, out io.Writer, command string) error {
+	name, args, _ := strings.Cut(strings.TrimSpace(command), " ")
+	args = strings.TrimLeft(args, " ")
+	switch name {
+	case "echo":
+		_, err := fmt.Fprintf(out, "%s\n", args)
+		return err
+	case "md5sum":
+		return fs.hashsum(ctx, out, "md5", shellUnEscape(args))
+	case "sha1sum":
+		return fs.hashsum(ctx, out, "sha1", shellUnEscape(args))
+	case "df":
+		args = strings.TrimSpace(strings.TrimPrefix(args, "-k"))
+		return fs.df(ctx, out, shellUnEscape(args))
+	default:
+		return fmt.Errorf("%s: command not supported", name)
+	}
+}
+
+func newHash(kind string) hash.Hash {
+	if kind == "sha1" {
+		return sha1.New()
+	}
+	return md5.New()
+}
+
+// hashsum prints the hash of the file at userPath, or of empty input when
+// there is none, in the coreutils "<hex>  <name>" format
+func (fs *SftpServer) hashsum(ctx context.Context, out io.Writer, kind, userPath string) error {
+	if userPath == "" {
+		_, err := fmt.Fprintf(out, "%s  -\n", hex.EncodeToString(newHash(kind).Sum(nil)))
+		return err
+	}
+	sum, err := fs.fileHash(ctx, kind, userPath)
+	if err != nil {
+		return fmt.Errorf("%s: %s: %w", kind+"sum", userPath, err)
+	}
+	_, err = fmt.Fprintf(out, "%s  %s\n", sum, userPath)
+	return err
+}
+
+func (fs *SftpServer) fileHash(ctx context.Context, kind, userPath string) (string, error) {
+	absPath, err := fs.toAbsolutePath(userPath)
+	if err != nil {
+		return "", err
+	}
+	if err := fs.checkFilePermission(absPath, "read"); err != nil {
+		return "", err
+	}
+	entry, err := fs.getEntry(absPath)
+	if err != nil {
+		return "", err
+	}
+	if entry.IsDirectory {
+		return "", errors.New("is a directory")
+	}
+	// the filer keeps the MD5 of files uploaded in one piece
+	if kind == "md5" && entry.Attributes != nil && len(entry.Attributes.Md5) > 0 {
+		return hex.EncodeToString(entry.Attributes.Md5), nil
+	}
+	h := newHash(kind)
+	if len(entry.Content) > 0 {
+		h.Write(entry.Content)
+	} else if _, err := io.Copy(h, filer.NewFileReader(fs, entry)); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// df prints the filer's volume capacity in df -k format; the path only has
+// to be one the user can reach
+func (fs *SftpServer) df(ctx context.Context, out io.Writer, userPath string) error {
+	if userPath == "" {
+		userPath = "/"
+	}
+	if _, err := fs.toAbsolutePath(userPath); err != nil {
+		return fmt.Errorf("df: %s: %w", userPath, err)
+	}
+	var resp *filer_pb.StatisticsResponse
+	err := fs.callWithClient(false, func(ctx context.Context, client filer_pb.SeaweedFilerClient) error {
+		var err error
+		resp, err = client.Statistics(ctx, &filer_pb.StatisticsRequest{})
+		return err
+	})
+	if err != nil {
+		return fmt.Errorf("df: %w", err)
+	}
+	total, used := resp.TotalSize/1024, resp.UsedSize/1024
+	avail := uint64(0)
+	if total > used {
+		avail = total - used
+	}
+	percent := uint64(0)
+	if total > 0 {
+		percent = (100*used + total - 1) / total
+	}
+	_, err = fmt.Fprintf(out, "Filesystem     1K-blocks      Used Available Use%% Mounted on\nseaweedfs %d %d %d %d%% /\n", total, used, avail, percent)
+	return err
+}

@@ -291,6 +291,14 @@ func (s *SFTPService) handleChannel(newChannel ssh.NewChannel, fs *SftpServer) {
 				} else {
 					_ = req.Reply(false, nil)
 				}
+			case "exec":
+				var exec execRequest
+				if err := ssh.Unmarshal(req.Payload, &exec); err != nil {
+					_ = req.Reply(false, nil)
+					continue
+				}
+				_ = req.Reply(true, nil)
+				s.handleExec(channel, fs, exec.Command)
 			default:
 				_ = req.Reply(false, nil)
 			}
