@@ -837,11 +837,20 @@ func (c *chunkControl) snapshotOperationAttempt(ctx context.Context, volumeID st
 		if !present {
 			return chunkstore.SnapshotInfo{}, layout.ErrHeadAbsent
 		}
-		op, _, err = store.CreateSnapshotOperation(ctx, req.RequestID, "create", req.Name, fingerprint)
+		if expected == nil {
+			op, _, err = store.CreateSnapshotOperation(ctx, req.RequestID, "create", req.Name, fingerprint)
+		} else {
+			// A queued job owns an issued handle, not permission to admit its ID
+			// again after retirement. Missing receipt files remain retryable.
+			op, err = store.ReadSnapshotOperationHandle(ctx, expected.ID, expected.Verb, expected.Instance, expected.Sequence)
+		}
 		if err != nil {
 			return chunkstore.SnapshotInfo{}, err
 		}
-		if expected != nil && (op.Instance != expected.Instance || (op.State != "succeeded" && op.State != "refused" && (op.Owner != expected.Owner || op.Revision != expected.Revision))) {
+		if op.Name != req.Name || op.Fingerprint != fingerprint {
+			return chunkstore.SnapshotInfo{}, chunkstore.ErrSnapshotOperationIntent
+		}
+		if expected != nil && (op.Sequence != expected.Sequence || op.Instance != expected.Instance || (op.State != "succeeded" && op.State != "refused" && (op.Owner != expected.Owner || op.Revision != expected.Revision))) {
 			return chunkstore.SnapshotInfo{}, chunkstore.ErrSnapshotOperationOwner
 		}
 		if op.State != "succeeded" && op.State != "refused" {
@@ -907,11 +916,14 @@ func (c *chunkControl) snapshotOperationAttempt(ctx context.Context, volumeID st
 			// A provider failure is not proof that its HEAD publication did not
 			// apply. Only the pre-execution checks above may record refusal.
 			// First honor a terminal outcome another observer already settled.
-			if current, found, readErr := store.ReadSnapshotOperation(cleanup, op.ID, op.Verb); readErr == nil && found {
-				if result, terminalErr, terminal := snapshotOperationTerminalAnswer(current); terminal {
-					stop()
-					return result, terminalErr
-				}
+			current, readErr := store.ReadSnapshotOperationHandle(cleanup, op.ID, op.Verb, op.Instance, op.Sequence)
+			if readErr != nil {
+				stop()
+				return chunkstore.SnapshotInfo{}, errors.Join(err, readErr)
+			}
+			if result, terminalErr, terminal := snapshotOperationTerminalAnswer(current); terminal {
+				stop()
+				return result, terminalErr
 			}
 			_, code, _ := chunkErrorCode(err)
 			if code == codeFenced || code == codeEpochStale || code == codeNotPrimary {
@@ -921,15 +933,13 @@ func (c *chunkControl) snapshotOperationAttempt(ctx context.Context, volumeID st
 			}
 			_, writeErr := store.AdvanceSnapshotOperation(cleanup, op, "stalled", nil, "")
 			if errors.Is(writeErr, chunkstore.ErrSnapshotOperationOwner) || errors.Is(writeErr, chunkstore.ErrSnapshotOperationTerminal) {
-				current, found, readErr := store.ReadSnapshotOperation(cleanup, op.ID, op.Verb)
+				current, readErr := store.ReadSnapshotOperationHandle(cleanup, op.ID, op.Verb, op.Instance, op.Sequence)
 				stop()
 				if readErr != nil {
 					return chunkstore.SnapshotInfo{}, errors.Join(err, readErr)
 				}
-				if found {
-					if result, terminalErr, terminal := snapshotOperationTerminalAnswer(current); terminal {
-						return result, terminalErr
-					}
+				if result, terminalErr, terminal := snapshotOperationTerminalAnswer(current); terminal {
+					return result, terminalErr
 				}
 				return chunkstore.SnapshotInfo{}, chunkstore.ErrSnapshotOperationOwner
 			}
