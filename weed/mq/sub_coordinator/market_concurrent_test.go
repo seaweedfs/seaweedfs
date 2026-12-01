@@ -28,7 +28,7 @@ func TestMarketConcurrentConsumerChurn(t *testing.T) {
 				InstanceId:        id,
 				MaxPartitionCount: 4,
 			}
-			if err := market.AddConsumerInstance(consumer); err != nil {
+			if err := market.AddConsumerInstance(consumer, consumer.MaxPartitionCount); err != nil {
 				t.Errorf("add consumer %s: %v", id, err)
 				return
 			}
@@ -55,15 +55,15 @@ func TestMarketConcurrentConsumerChurn(t *testing.T) {
 // Run with -race.
 func TestMarketConcurrentConfirms(t *testing.T) {
 	market := NewMarket(partitions, 10*time.Second)
-	market.AddConsumerInstance(&ConsumerGroupInstance{InstanceId: "a", MaxPartitionCount: 4})
-	market.AddConsumerInstance(&ConsumerGroupInstance{InstanceId: "b", MaxPartitionCount: 4})
+	market.AddConsumerInstance(&ConsumerGroupInstance{InstanceId: "a"}, 4)
+	market.AddConsumerInstance(&ConsumerGroupInstance{InstanceId: "b"}, 4)
 
 	// First balance pass assigns the partitions to a and b.
 	time.Sleep(700 * time.Millisecond)
 
 	// Request another pass before confirming, so the loop's next read is
 	// ordered after this request but not after the confirms below.
-	market.AddConsumerInstance(&ConsumerGroupInstance{InstanceId: "c", MaxPartitionCount: 4})
+	market.AddConsumerInstance(&ConsumerGroupInstance{InstanceId: "c"}, 4)
 
 	// Confirm the first pass: writes a/b state under m.mu and sends no
 	// balance request, so the loop never synchronizes with these writes.
@@ -96,8 +96,8 @@ func TestMarketUnassignWithInflightAssigns(t *testing.T) {
 	}
 	market := NewMarket(sixPartitions, 10*time.Second)
 
-	market.AddConsumerInstance(&ConsumerGroupInstance{InstanceId: "big", MaxPartitionCount: 10})
-	market.AddConsumerInstance(&ConsumerGroupInstance{InstanceId: "small", MaxPartitionCount: 1})
+	market.AddConsumerInstance(&ConsumerGroupInstance{InstanceId: "big"}, 10)
+	market.AddConsumerInstance(&ConsumerGroupInstance{InstanceId: "small"}, 1)
 
 	// Receive the first pass's six assigns without confirming them, so they
 	// stay inflight: five to "big", one to "small", neither holds a confirmed
@@ -142,7 +142,7 @@ func TestMarketBalanceDoesNotHoldLockWhileSending(t *testing.T) {
 		}
 	}
 	market := NewMarket(manyPartitions, 10*time.Second)
-	market.AddConsumerInstance(&ConsumerGroupInstance{InstanceId: "c", MaxPartitionCount: 200})
+	market.AddConsumerInstance(&ConsumerGroupInstance{InstanceId: "c"}, 200)
 
 	// Let the balance pass fill AdjustmentChan and block on the next send.
 	time.Sleep(800 * time.Millisecond)

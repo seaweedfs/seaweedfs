@@ -109,33 +109,16 @@ func (m *Market) requestBalance() {
 	}
 }
 
-func (m *Market) AddConsumerInstance(consumer *ConsumerGroupInstance) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	if _, exists := m.consumerInstances[consumer.InstanceId]; exists {
-		return errors.New("consumer instance already exists")
-	}
-
-	m.consumerInstances[consumer.InstanceId] = consumer
-	m.requestBalance()
-
-	return nil
-}
-
-// AddConsumerInstanceWithLimit registers consumer and applies maxPartitionCount
-// in one operation under m.mu. If the id is already tracked, the tracked
-// instance's limit is updated instead, so overlapping joins that reuse an
-// instance id keep the latest requested limit on the instance the market uses.
-func (m *Market) AddConsumerInstanceWithLimit(consumer *ConsumerGroupInstance, maxPartitionCount int32) error {
+// AddConsumerInstance registers consumer with maxPartitionCount under m.mu. If
+// the id is already tracked, the tracked instance takes the new limit instead,
+// so an overlapping join that reuses the id keeps the latest limit.
+func (m *Market) AddConsumerInstance(consumer *ConsumerGroupInstance, maxPartitionCount int32) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
 	if existing, exists := m.consumerInstances[consumer.InstanceId]; exists {
 		existing.MaxPartitionCount = maxPartitionCount
-		// A rejoin that only raises the limit must still trigger a rebalance:
-		// the ticker acts on a pending request, and the previous one may have
-		// already drained, leaving the extra capacity idle otherwise.
+		// A raised limit needs a pass even if the last request already drained.
 		m.requestBalance()
 		return errors.New("consumer instance already exists")
 	}

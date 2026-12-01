@@ -37,7 +37,7 @@ func TestAddConsumerInstance(t *testing.T) {
 		InstanceId:        "first",
 		MaxPartitionCount: 2,
 	}
-	err := market.AddConsumerInstance(consumer)
+	err := market.AddConsumerInstance(consumer, consumer.MaxPartitionCount)
 
 	assert.Nil(t, err)
 	time.Sleep(1 * time.Second) // Allow time for background rebalancing
@@ -50,18 +50,9 @@ func TestAddConsumerInstance(t *testing.T) {
 func TestMultipleConsumerInstances(t *testing.T) {
 	market := NewMarket(partitions, 10*time.Second)
 
-	market.AddConsumerInstance(&ConsumerGroupInstance{
-		InstanceId:        "first",
-		MaxPartitionCount: 2,
-	})
-	market.AddConsumerInstance(&ConsumerGroupInstance{
-		InstanceId:        "second",
-		MaxPartitionCount: 2,
-	})
-	market.AddConsumerInstance(&ConsumerGroupInstance{
-		InstanceId:        "third",
-		MaxPartitionCount: 2,
-	})
+	market.AddConsumerInstance(&ConsumerGroupInstance{InstanceId: "first"}, 2)
+	market.AddConsumerInstance(&ConsumerGroupInstance{InstanceId: "second"}, 2)
+	market.AddConsumerInstance(&ConsumerGroupInstance{InstanceId: "third"}, 2)
 
 	time.Sleep(1 * time.Second) // Allow time for background rebalancing
 	market.ShutdownMarket()
@@ -73,18 +64,9 @@ func TestMultipleConsumerInstances(t *testing.T) {
 func TestConfirmAdjustment(t *testing.T) {
 	market := NewMarket(partitions, 1*time.Second)
 
-	market.AddConsumerInstance(&ConsumerGroupInstance{
-		InstanceId:        "first",
-		MaxPartitionCount: 2,
-	})
-	market.AddConsumerInstance(&ConsumerGroupInstance{
-		InstanceId:        "second",
-		MaxPartitionCount: 2,
-	})
-	market.AddConsumerInstance(&ConsumerGroupInstance{
-		InstanceId:        "third",
-		MaxPartitionCount: 2,
-	})
+	market.AddConsumerInstance(&ConsumerGroupInstance{InstanceId: "first"}, 2)
+	market.AddConsumerInstance(&ConsumerGroupInstance{InstanceId: "second"}, 2)
+	market.AddConsumerInstance(&ConsumerGroupInstance{InstanceId: "third"}, 2)
 
 	go func() {
 		time.Sleep(5 * time.Second) // Allow time for background rebalancing
