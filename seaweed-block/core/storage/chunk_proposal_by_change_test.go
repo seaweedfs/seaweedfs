@@ -3,6 +3,7 @@ package storage
 import (
 	"crypto/sha256"
 	"fmt"
+	"reflect"
 	"testing"
 )
 
@@ -108,5 +109,59 @@ func TestV11LostCommitReplySettlesByChange(t *testing.T) {
 	}
 	if res.Head.Chunks[9] != res.Head.Chunks[2] {
 		t.Fatal("the settled HEAD is not the one read back")
+	}
+}
+
+// On the v1.1 format a cut copies HEAD's chunks for its candidates only: its
+// base names those (at S and at S/16 chunks alike), and a landed commit
+// changes HEAD in place (the same map, the changed chunk replaced), where
+// the full form copied every chunk at the barrier, for the proposal and at
+// the install.
+func TestV11CutCopiesOnlyItsCandidates(t *testing.T) {
+	withV11Format(t)
+	s, _ := v11Store(t)
+	f := newFakeChunkRemote()
+	l := v11Attach(t, s, f)
+	w := newWriteLog()
+	for c := uint32(0); c < 4; c++ {
+		w.write(t, s, c*ctChunkBlocks, byte(0x40+c))
+	}
+	if _, err := l.Cut(ctTimeout(t)); err != nil {
+		t.Fatal(err)
+	}
+	l.stMu.Lock()
+	before := reflect.ValueOf(l.head.Chunks).Pointer()
+	l.stMu.Unlock()
+	w.write(t, s, 2*ctChunkBlocks, 0x77)
+	if _, err := l.Cut(ctTimeout(t)); err != nil {
+		t.Fatal(err)
+	}
+	l.stMu.Lock()
+	after, n, ref2 := reflect.ValueOf(l.head.Chunks).Pointer(), len(l.head.Chunks), l.head.Chunks[2]
+	l.stMu.Unlock()
+	if after != before {
+		t.Fatal("a landed commit by change copied HEAD's chunk map instead of changing it in place")
+	}
+	remote, err := f.GetHead(ctTimeout(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := remote.Chunks; n != len(got) || ref2 != got[2] {
+		t.Fatalf("HEAD changed in place is not the remote's: %d chunks, chunk 2 %+v; remote %d, %+v", n, ref2, len(got), got[2])
+	}
+	for _, s := range []uint64{16384, 16384 / 16} {
+		h := chunkHead{Gen: 5, Epoch: 1, Holder: "h", Chunks: make(map[uint64]chunkRef, s)}
+		for i := uint64(0); i < s; i++ {
+			h.Chunks[i] = chunkRef{Key: fmt.Sprintf("k%d", i), Encoding: "full"}
+		}
+		l.stMu.Lock()
+		saved := l.head
+		l.setHeadLocked(h)
+		base := l.cutBaseLocked(map[uint64]bool{3: true, 9: true, s + 1: true}) // s+1: a candidate HEAD names nothing at
+		l.setHeadLocked(saved)
+		l.stMu.Unlock()
+		if len(base.Chunks) != 2 || base.Chunks[3] != h.Chunks[3] || base.Chunks[9] != h.Chunks[9] || base.Gen != 5 || base.Holder != "h" {
+			t.Fatalf("S=%d: the cut's base holds %d chunks (want its 2 named candidates) and identity gen %d holder %q", s, len(base.Chunks), base.Gen, base.Holder)
+		}
 	}
 }

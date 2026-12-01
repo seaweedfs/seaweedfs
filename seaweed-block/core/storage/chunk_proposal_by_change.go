@@ -22,9 +22,12 @@ package storage
 // in whatever representation the caller has: a map, the ref table).
 func sameProposalByChange(cur, ident chunkHead, baseGen uint64, ref func(idx uint64) (chunkRef, bool),
 	changes, marked map[uint64]*chunkRef) bool {
-	if cur.Gen <= baseGen {
-		return false
-	}
+	return cur.Gen > baseGen && sameByChange(cur, ident, ref, changes, marked)
+}
+
+// sameByChange is sameProposalByChange without the generation (conditions
+// 2-4): a no-op cut, which commits nothing, compares HEAD with its base so.
+func sameByChange(cur, ident chunkHead, ref func(idx uint64) (chunkRef, bool), changes, marked map[uint64]*chunkRef) bool {
 	if cur.Epoch != ident.Epoch || cur.Holder != ident.Holder || cur.RemoteLSN != ident.RemoteLSN ||
 		cur.ChunkBytes != ident.ChunkBytes || cur.ManifestChunkCount != ident.ManifestChunkCount {
 		return false
