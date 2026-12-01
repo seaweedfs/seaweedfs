@@ -2134,6 +2134,14 @@ func isAllZero(b []byte) bool {
 func (l *chunkLayerImpl) EvictChunk(idx uint64) error {
 	l.capMu.Lock()
 	defer l.unlockCap()
+	v11 := l.shadow != nil && l.shadow.v11
+	if v11 {
+		// On the v1.1 format the evict clears the store's local bits: guest
+		// writes and fills are kept out from the clean check through the
+		// clear (the store's destructive barrier).
+		release := l.s.holdChunkDestructive(true)
+		defer release()
+	}
 	if idx >= l.numChunks {
 		return fmt.Errorf("%w: chunk %d out of range", errChunkEvictRefused, idx)
 	}
@@ -2158,9 +2166,15 @@ func (l *chunkLayerImpl) EvictChunk(idx uint64) error {
 	}
 	l.presenceVer++
 	if sh := l.shadow; sh != nil {
-		sh.evict(idx)
+		sh.evict(idx) // on v1.1: the absent page is written before this returns
 	}
 	l.stMu.Unlock()
+	if v11 {
+		// The page says A; only then do the store's bits clear (codex03's
+		// order: page, clear, then the bytes may go). A failed clear keeps
+		// the bytes: the page's A only costs a refetch.
+		return l.s.ClearChunkLocal(idx)
+	}
 	return l.persistPresence()
 }
 
@@ -2349,6 +2363,9 @@ func (l *chunkLayerImpl) Close() error {
 	// A clean stop writes the record's dirty pages and its header: work in
 	// the pages changed, never in the volume's size.
 	if sh := l.shadow; sh != nil && sh.v11 {
+		if err := l.markFills(sh); err != nil {
+			l.recordPageError(err)
+		}
 		if err := sh.rec.Flush(); err != nil {
 			l.recordPageError(err)
 		}

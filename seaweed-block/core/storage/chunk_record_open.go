@@ -274,8 +274,28 @@ func (l *chunkLayerImpl) loadChunkRecordV11(dir string, epoch uint64) (*chunkRec
 	if err != nil {
 		return nil, err
 	}
+	rec.holdFills = true
 	sh.rec = rec
 	return sh, nil
+}
+
+// markChunksLocal is the store's batched mark (a test can count the calls).
+var markChunksLocal = (*WALStore).MarkChunksLocal
+
+// markFills makes the record's held fills durable in the store's bits with
+// one publication for the batch, then lets their pages claim the filled
+// state. It runs before each page-write round, outside every engine and
+// record lock (the store call takes the store's own locks).
+func (l *chunkLayerImpl) markFills(sh *chunkRecordShadow) error {
+	batch := sh.rec.Unmarked()
+	if len(batch) == 0 {
+		return nil
+	}
+	if err := markChunksLocal(l.s, batch); err != nil {
+		return err
+	}
+	sh.rec.Marked(batch)
+	return nil
 }
 
 // coverageArg is a kernel coverage argument from a chunk's local bits.
@@ -302,6 +322,9 @@ func (l *chunkLayerImpl) writeDueLoop(ctx context.Context, sh *chunkRecordShadow
 		case <-ctx.Done():
 			return
 		case now := <-t.C:
+			if err := l.markFills(sh); err != nil {
+				l.recordPageError(err) // the fills stay held; their pages say the state before them
+			}
 			if err := sh.rec.WriteDue(now); err != nil {
 				l.recordPageError(err)
 			}

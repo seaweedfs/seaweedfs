@@ -100,6 +100,12 @@ type chunkRecordRuntime struct {
 	// noPages keeps the record in memory only: no page is written, an
 	// evict's included (the engine's shadow until pages are wired).
 	noPages bool
+	// holdFills: a fill's whole-local claim waits for the store. A chunk a
+	// fill makes HP is unmarked (its page shows the state before the fill)
+	// until the store's per-block bits durably say every block is local
+	// (Marked). A later change to the chunk ends the hold.
+	holdFills bool
+	unmarked  map[uint64]chunkkernel.Kind
 
 	testBeforePageWrite func(seg uint64) // tests only: runs outside mu, under pubMu, before a page write
 
@@ -208,6 +214,16 @@ func (r *chunkRecordRuntime) applyLocked(chunk uint64, ev chunkkernel.Event, arg
 		newHash = [32]byte{}
 	}
 	seg := chunk / chunkRecordSegment
+	if r.holdFills {
+		if ev == chunkkernel.Fill && res.State.Kind == chunkkernel.HashPublished {
+			if r.unmarked == nil {
+				r.unmarked = map[uint64]chunkkernel.Kind{}
+			}
+			r.unmarked[chunk] = r.kinds[chunk]
+		} else if _, held := r.unmarked[chunk]; held && res.State.Kind != chunkkernel.HashPublished {
+			delete(r.unmarked, chunk)
+		}
+	}
 	if res.State.Kind != r.kinds[chunk] || newHash != r.hashes[chunk] {
 		r.kinds[chunk], r.hashes[chunk] = res.State.Kind, newHash
 		if r.dirtyVer[seg] == r.writtenVer[seg] {
@@ -225,6 +241,36 @@ func (r *chunkRecordRuntime) applyLocked(chunk uint64, ev chunkkernel.Event, arg
 		}
 	}
 	return eff, nil
+}
+
+// Unmarked returns the chunks whose fill waits for the store's bits.
+func (r *chunkRecordRuntime) Unmarked() []uint64 {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := make([]uint64, 0, len(r.unmarked))
+	for c := range r.unmarked {
+		out = append(out, c)
+	}
+	return out
+}
+
+// Marked ends the hold of chunks the store has durably marked all-local:
+// their pages are dirty again, to be written with the filled state.
+func (r *chunkRecordRuntime) Marked(chunks []uint64) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, c := range chunks {
+		if _, ok := r.unmarked[c]; !ok {
+			continue
+		}
+		delete(r.unmarked, c)
+		seg := c / chunkRecordSegment
+		if r.dirtyVer[seg] == r.writtenVer[seg] {
+			r.since[seg], r.firstDirty[seg] = r.appliedPos(), time.Now()
+		}
+		r.dirtyVer[seg]++
+		r.changes[seg]++
+	}
 }
 
 // Due returns the pages whose own trigger has fired.
@@ -326,12 +372,16 @@ func (r *chunkRecordRuntime) writeSegmentLocked(seg uint64) error {
 	p := &chunkRecordPage{Segment: seg, ValidThrough: pos, Entries: make([]chunkRecordEntry, chunkRecordSegmentLen(r.chunks, seg))}
 	for i := range p.Entries {
 		c := seg*chunkRecordSegment + uint64(i)
-		code, err := chunkRecordStateCode(r.kinds[c])
+		k, h := r.kinds[c], r.hashes[c]
+		if held, ok := r.unmarked[c]; ok { // a fill not yet durable in the store's bits
+			k, h = held, [32]byte{}
+		}
+		code, err := chunkRecordStateCode(k)
 		if err != nil {
 			r.mu.Unlock()
 			return err
 		}
-		p.Entries[i] = chunkRecordEntry{State: code, Hash: r.hashes[c]}
+		p.Entries[i] = chunkRecordEntry{State: code, Hash: h}
 	}
 	r.mu.Unlock()
 	if h := r.testBeforePageWrite; h != nil {

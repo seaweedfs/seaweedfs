@@ -283,3 +283,127 @@ func TestV11DamagedPageIsRebuiltFromTheStoreBits(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// pageState reads a chunk's state from its page on disk.
+func pageState(t *testing.T, path string, chunks, c uint64) chunkkernel.Kind {
+	t.Helper()
+	pages, _, err := readChunkRecordPages(chunkRecordDir(path), chunks)
+	if err != nil {
+		t.Fatal(err)
+	}
+	k, err := chunkRecordKind(pages[c/chunkRecordSegment].Entries[c%chunkRecordSegment].State)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return k
+}
+
+// v11LazyVolume is a fresh-from-HEAD v1.1 volume no read has filled.
+func v11LazyVolume(t *testing.T) (*WALStore, string, *chunkLayerImpl, *fakeChunkRemote) {
+	t.Helper()
+	withV11Format(t)
+	s, path := v11Store(t)
+	src := make([]byte, int(s.NumBlocks())*ctBlockSize)
+	for lba := 0; lba < int(s.NumBlocks()); lba++ {
+		copy(src[lba*ctBlockSize:], makeBlock(ctBlockSize, byte(0x40+lba)))
+	}
+	f := newFakeChunkRemote()
+	f.seedHead(t, src, 10, 1)
+	if err := s.SeedChunkFrontier(10); err != nil {
+		t.Fatal(err)
+	}
+	cfg := ctConfig(2)
+	cfg.Bitmap, cfg.FreshFromHead = nil, true
+	return s, path, mustAttach(t, s, f, cfg).(*chunkLayerImpl), f
+}
+
+// A fill's whole-local claim waits for the store: its page keeps the state
+// before the fill (A) until the store's bits durably say every block is
+// local, and every fill of a round is marked with one publication. A crash
+// before the mark reopens the chunk A (a refetch), never HP over bits that
+// do not say local. Counting red: N fills, one MarkChunksLocal call.
+func TestV11FillsAreMarkedInOneBatchBeforeTheirPagesClaimThem(t *testing.T) {
+	s, path, l, f := v11LazyVolume(t)
+	var calls, marked int
+	prev := markChunksLocal
+	markChunksLocal = func(s *WALStore, chunks []uint64) error { calls++; marked += len(chunks); return prev(s, chunks) }
+	t.Cleanup(func() { markChunksLocal = prev })
+	const filled = 3
+	for c := uint64(0); c < filled; c++ {
+		if _, err := s.Read(uint32(c * ctChunkBlocks)); err != nil {
+			t.Fatal(err)
+		}
+		if k := shadowKind(l, c); k != chunkkernel.HashPublished {
+			t.Fatalf("filled chunk %d: %s, want HP", c, k)
+		}
+	}
+	if err := l.shadow.rec.Flush(); err != nil { // a page write before the mark
+		t.Fatal(err)
+	}
+	if k := pageState(t, path, l.numChunks, 0); k != chunkkernel.Absent {
+		t.Fatalf("page of an unmarked fill: %s, want A (the state before the fill)", k)
+	}
+	if err := l.markFills(l.shadow); err != nil {
+		t.Fatal(err)
+	}
+	if calls != 1 || marked != filled {
+		t.Fatalf("%d fills: %d publications marking %d chunks, want 1 and %d", filled, calls, marked, filled)
+	}
+	if err := l.shadow.rec.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if k := pageState(t, path, l.numChunks, 0); k != chunkkernel.HashPublished {
+		t.Fatalf("page after the mark: %s, want HP", k)
+	}
+	if cov, _, err := s.Coverage(0); err != nil || cov != CoverageAll {
+		t.Fatalf("store bits after the mark: %v %v, want all", cov, err)
+	}
+	// A fill the crash catches before its mark reopens A.
+	if _, err := s.Read(uint32(filled * ctChunkBlocks)); err != nil {
+		t.Fatal(err)
+	}
+	if err := l.shadow.rec.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	l2 := v11Reopen(t, s, path, f)
+	if k := shadowKind(l2, filled); k != chunkkernel.Absent {
+		t.Fatalf("a fill a crash caught before its mark reopened %s, want A", k)
+	}
+	if k := shadowKind(l2, 0); k != chunkkernel.HashPublished {
+		t.Fatalf("a marked fill reopened %s, want HP", k)
+	}
+}
+
+// On the v1.1 format an evict survives a restart: its absent page is
+// written, then the store's bits clear; the chunk reopens A and a read
+// fetches it again. (On v1.0, TestChunkLayer_C9_EvictionSurvivesRestart.)
+func TestV11EvictSurvivesARestart(t *testing.T) {
+	s, path, l, f := v11LazyVolume(t)
+	const idx = 2
+	if _, err := s.Read(uint32(idx * ctChunkBlocks)); err != nil {
+		t.Fatal(err)
+	}
+	if err := l.markFills(l.shadow); err != nil {
+		t.Fatal(err)
+	}
+	if err := l.EvictChunk(idx); err != nil {
+		t.Fatal(err)
+	}
+	if k := pageState(t, path, l.numChunks, idx); k != chunkkernel.Absent {
+		t.Fatalf("page after the evict: %s, want A", k)
+	}
+	if cov, _, err := s.Coverage(idx); err != nil || cov != CoverageNone {
+		t.Fatalf("store bits after the evict: %v %v, want none", cov, err)
+	}
+	gets := f.stats().gets
+	l2 := v11Reopen(t, s, path, f)
+	if k := shadowKind(l2, idx); k != chunkkernel.Absent {
+		t.Fatalf("evicted chunk reopened %s, want A", k)
+	}
+	if _, err := l2.s.Read(uint32(idx * ctChunkBlocks)); err != nil {
+		t.Fatal(err)
+	}
+	if f.stats().gets == gets {
+		t.Fatal("a read of the evicted chunk after the restart did not fetch it")
+	}
+}
