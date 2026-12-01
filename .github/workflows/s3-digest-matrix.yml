@@ -4,8 +4,11 @@ name: "S3 digest and FIPS matrix"
 # signing on, so the sha256 digest and GODEBUG=fips140=only stay working:
 #   md5          GODEBUG=fips140=off, the default digest
 #   sha256       GODEBUG=fips140=on with the filer's -digest=sha256
-#   fips140only  GODEBUG=fips140=only, built with GOFIPS140=v1.0.0
-# test/s3/digest_matrix/start_cluster.sh starts each cell's cluster.
+#   fips140only  GODEBUG=fips140=only and WEED_FIPS_MODE=strict, built with
+#                GOFIPS140=v1.0.0
+# test/s3/digest_matrix/start_cluster.sh starts each cell's cluster. The
+# negative-config job checks what strict mode refuses at startup and leaves
+# unchecked (test/s3/digest_matrix/negative_config.sh).
 
 on:
   push:
@@ -114,6 +117,38 @@ jobs:
           if-no-files-found: error
           retention-days: 1
           path: digest-matrix-binaries.tar
+
+  negative-config:
+    name: Strict FIPS mode refusals
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: digest-matrix-binaries
+
+      - name: Restore binaries
+        run: |
+          tar xf digest-matrix-binaries.tar
+          chmod +x weed/weed seaweed-volume/target/release/weed-volume
+
+      - name: Short keys refused, Content-MD5 unchecked
+        env:
+          WEED: ${{ github.workspace }}/weed/weed
+          WEED_VOLUME: ${{ github.workspace }}/seaweed-volume/target/release/weed-volume
+          WORK_DIR: /tmp/negative-config
+        run: bash test/s3/digest_matrix/negative_config.sh
+
+      - name: Upload logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: negative-config-logs
+          path: /tmp/negative-config/**/*.log
+          retention-days: 3
 
   suites:
     name: S3 suites (${{ matrix.digest }}, ${{ matrix.volume }} volume server)

@@ -4,7 +4,9 @@
 # $WORK_DIR/pids, so `xargs kill < "$WORK_DIR/pids"` stops the cell.
 #
 #   DIGEST_MODE    md5 (GODEBUG=fips140=off), sha256 (fips140=on with the
-#                  filer's -digest=sha256) or fips140only (GODEBUG=fips140=only)
+#                  filer's -digest=sha256) or fips140only (GODEBUG=fips140=only
+#                  and WEED_FIPS_MODE=strict, which the Rust volume server
+#                  takes its mode from and the Go processes check)
 #   VOLUME_SERVER  go (weed server's own volume server) or rust (weed-volume)
 #   WEED, WEED_VOLUME, WORK_DIR, S3_CONFIG  binaries, scratch dir, identities
 #
@@ -22,7 +24,7 @@ WORK_DIR=${WORK_DIR:-/tmp/seaweedfs-digest-matrix}
 case "$DIGEST_MODE" in
   md5)         export GODEBUG=fips140=off; digest_flag=() ;;
   sha256)      export GODEBUG=fips140=on;  digest_flag=(-filer.digest=sha256) ;;
-  fips140only) export GODEBUG=fips140=only; digest_flag=() ;;
+  fips140only) export GODEBUG=fips140=only WEED_FIPS_MODE=strict; digest_flag=() ;;
   *) echo "unknown DIGEST_MODE $DIGEST_MODE" >&2; exit 2 ;;
 esac
 case "$VOLUME_SERVER" in
