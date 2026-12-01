@@ -358,7 +358,7 @@ func CountShards(ecShardInfos []*master_pb.VolumeEcShardInformationMessage) (cou
 }
 
 func CountFreeShardSlots(dn *master_pb.DataNodeInfo, diskType types.DiskType) (count int) {
-	if dn.DiskInfos == nil {
+	if dn.DiskInfos == nil || dn.GetMaintenance() {
 		return 0
 	}
 	diskInfo := dn.DiskInfos[string(diskType)]
