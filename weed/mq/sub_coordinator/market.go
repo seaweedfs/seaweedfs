@@ -133,6 +133,10 @@ func (m *Market) AddConsumerInstanceWithLimit(consumer *ConsumerGroupInstance, m
 
 	if existing, exists := m.consumerInstances[consumer.InstanceId]; exists {
 		existing.MaxPartitionCount = maxPartitionCount
+		// A rejoin that only raises the limit must still trigger a rebalance:
+		// the ticker acts on a pending request, and the previous one may have
+		// already drained, leaving the extra capacity idle otherwise.
+		m.requestBalance()
 		return errors.New("consumer instance already exists")
 	}
 
