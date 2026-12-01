@@ -47,8 +47,8 @@ func TestVerifyBindingsNeverReadsChunkBodies(t *testing.T) {
 		t.Fatalf("data: %+v, %v, body reads=%d", res, err, full-after)
 	}
 	// Same-size damage is invisible to bindings, but must be caught by data depth.
-	e := fb.fakeFiler.entries[path.Join("/blocks", layout.VolumeDir("v", id), layout.NameChunk(0, []byte(strings.Repeat("a", 64))).Path())]
-	fb.fakeBlobs.data[e.Chunks[0].FileId] = []byte(strings.Repeat("z", 64))
+	e := fb.fakeFiler.entries[path.Join("/blocks", layout.VolumeDir("v", id), layout.NameChunk(0, []byte(strings.Repeat("a", 4*4096))).Path())]
+	fb.fakeBlobs.data[e.Chunks[0].FileId] = []byte(strings.Repeat("z", 4*4096))
 	res, err = VerifyLayout(context.Background(), fb, "/blocks", layout.VolumeDir("v", id), layout.VerifyOptions{Depth: layout.DepthFull})
 	if err != nil || len(res.Findings) != 1 || res.Findings[0].Class != layout.FindCorrupt {
 		t.Fatalf("damaged data: %+v, %v", res, err)
@@ -70,11 +70,22 @@ func TestVerifyBindingsChecksEachDistinctObjectOnce(t *testing.T) {
 	dir := path.Join("/blocks", layout.VolumeDir("v", id))
 	refs := map[uint64]layout.Ref{}
 	for _, i := range []uint64{0, 5} {
-		refs[i] = layout.Ref{Owner: "v", OwnerID: id, Chunk: layout.NameChunk(i, []byte(strings.Repeat(string(rune('a'+i)), 64)))}
+		refs[i] = layout.Ref{Owner: "v", OwnerID: id, Chunk: layout.NameChunk(i, []byte(strings.Repeat(string(rune('a'+i)), 4*4096)))}
+	}
+	// This snapshot deliberately reaches the next shard; its volume covers it.
+	vp := path.Join(dir, layout.VolumeName)
+	volume, err := layout.DecodeVolume(fb.fakeFiler.entries[vp].Content)
+	if err != nil {
+		t.Fatal(err)
+	}
+	volume.SizeBytes = uint64(layout.ShardSize+2) * volume.ChunkBytes
+	fb.fakeFiler.entries[vp].Content, err = volume.Encode()
+	if err != nil {
+		t.Fatal(err)
 	}
 	index := uint64(layout.ShardSize + 1)
-	n := layout.NameChunk(index, []byte("snapshot-only"))
-	putFile(t, fb.fakeFiler, path.Join(dir, n.Path()), []byte("snapshot-only"))
+	n := layout.NameChunk(index, []byte(strings.Repeat("s", 4*4096)))
+	putFile(t, fb.fakeFiler, path.Join(dir, n.Path()), []byte(strings.Repeat("s", 4*4096)))
 	refs[index] = layout.Ref{Owner: "v", OwnerID: id, Chunk: n}
 	root, segs, err := layout.Build(refs)
 	if err != nil {
@@ -126,7 +137,7 @@ func TestVerifyBindingsChecksDeclaredSizesAndRefusals(t *testing.T) {
 	for _, mode := range []string{"size", "no-attributes", "offset", "empty-fid", "nil-chunk", "multiple-chunks", "directory", "mixed-content", "inline-size", "missing"} {
 		t.Run(mode, func(t *testing.T) {
 			fb, id := verifyBlobFixture(t)
-			p := path.Join("/blocks", layout.VolumeDir("v", id), layout.NameChunk(0, []byte(strings.Repeat("a", 64))).Path())
+			p := path.Join("/blocks", layout.VolumeDir("v", id), layout.NameChunk(0, []byte(strings.Repeat("a", 4*4096))).Path())
 			e := fb.fakeFiler.entries[p]
 			switch mode {
 			case "size":
@@ -204,7 +215,7 @@ func (f *verifyPayloadCounter) Get(ctx context.Context, fid string) ([]byte, err
 }
 func TestVerifyBindingsProductionMetadataStillDecodes(t *testing.T) {
 	ctx := context.Background()
-	c, source, _, _ := cleanFixture(t)
+	c, source := verifyProductionFixture(t)
 	target := newRef(t, "restored")
 	if _, err := c.Restore(ctx, source, "s", target); err != nil {
 		t.Fatal(err)
@@ -234,5 +245,102 @@ func TestVerifyBindingsProductionMetadataStillDecodes(t *testing.T) {
 	res, err := VerifyLayout(ctx, f, c.base, target.Dir(), layout.VerifyOptions{Depth: layout.DepthFull})
 	if err != nil || !res.Complete || len(res.Findings) != 0 || f.payloadReads != 1 {
 		t.Fatalf("restore data: %+v, %v, payload reads=%d", res, err, f.payloadReads)
+	}
+}
+
+func TestVerifyBindingsRejectsSelfConsistentTruncationAgainstGeometry(t *testing.T) {
+	fb, id := verifyBlobFixture(t)
+	p := path.Join("/blocks", layout.VolumeDir("v", id), layout.NameChunk(0, []byte(strings.Repeat("a", 4*4096))).Path())
+	e := fb.fakeFiler.entries[p]
+	e.Attributes.FileSize = 32
+	e.Chunks[0].Size = 32
+	res, err := VerifyLayout(context.Background(), fb, "/blocks", layout.VolumeDir("v", id), layout.VerifyOptions{Depth: layout.DepthNames})
+	if err != nil || !res.Complete || len(res.Findings) != 1 || res.Findings[0].Class != layout.FindCorrupt || res.Findings[0].Path != strings.TrimPrefix(p, "/blocks/") {
+		t.Fatalf("self-consistent truncation: %+v, %v", res, err)
+	}
+}
+
+func TestVerifyBindingsUsesTailGeometryAndRejectsOutsideVolume(t *testing.T) {
+	for _, mode := range []string{"tail", "short-tail", "outside"} {
+		t.Run(mode, func(t *testing.T) {
+			fb, id := verifyBlobFixture(t)
+			dir := path.Join("/blocks", layout.VolumeDir("v", id))
+			vp := path.Join(dir, layout.VolumeName)
+			volume, err := layout.DecodeVolume(fb.fakeFiler.entries[vp].Content)
+			if err != nil {
+				t.Fatal(err)
+			}
+			volume.SizeBytes = 5*volume.ChunkBytes + 4096
+			if mode == "outside" {
+				volume.SizeBytes = 5 * volume.ChunkBytes
+			}
+			fb.fakeFiler.entries[vp].Content, err = volume.Encode()
+			if err != nil {
+				t.Fatal(err)
+			}
+			p := path.Join(dir, layout.NameChunk(5, []byte(strings.Repeat("f", 4*4096))).Path())
+			// Names depth observes declared metadata only; it must not read this body.
+			e := fb.fakeFiler.entries[p]
+			e.Attributes.FileSize, e.Chunks[0].Size = 4096, 4096
+			if mode == "short-tail" {
+				e.Attributes.FileSize, e.Chunks[0].Size = 2048, 2048
+			}
+			res, err := VerifyLayout(context.Background(), fb, "/blocks", layout.VolumeDir("v", id), layout.VerifyOptions{Depth: layout.DepthNames})
+			if err != nil || !res.Complete {
+				t.Fatalf("%s: %+v, %v", mode, res, err)
+			}
+			if mode == "tail" {
+				if len(res.Findings) != 0 {
+					t.Fatalf("valid tail: %+v", res.Findings)
+				}
+			} else if len(res.Findings) != 1 || res.Findings[0].Class != layout.FindCorrupt || res.Findings[0].Path != strings.TrimPrefix(p, "/blocks/") {
+				t.Fatalf("%s: %+v", mode, res.Findings)
+			}
+			_, gets, _ := fb.fakeBlobs.counts()
+			if gets != 0 {
+				t.Fatalf("bindings read %d bodies", gets)
+			}
+		})
+	}
+}
+
+func TestVerifyDeduplicationNeverSkipsFullOwnerIdentity(t *testing.T) {
+	for _, depth := range []string{layout.DepthNames, layout.DepthFull} {
+		t.Run(depth, func(t *testing.T) {
+			fb, id := verifyBlobFixture(t)
+			wrong := id
+			wrong[15] ^= 1
+			if layout.VolumeDir("v", wrong) != layout.VolumeDir("v", id) {
+				t.Fatal("fixture needs an id8 collision")
+			}
+			ref := layout.Ref{Owner: "v", OwnerID: wrong, Chunk: layout.NameChunk(0, []byte(strings.Repeat("a", 4*4096)))}
+			root, segs, err := layout.Build(map[uint64]layout.Ref{0: ref})
+			if err != nil {
+				t.Fatal(err)
+			}
+			dir := path.Join("/blocks", layout.VolumeDir("v", id))
+			for n, b := range segs {
+				putFile(t, fb.fakeFiler, path.Join(dir, n.Path()), b)
+			}
+			rn, raw, err := layout.NameRoot(root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			putFile(t, fb.fakeFiler, path.Join(dir, rn.Path()), raw)
+			e := fb.fakeFiler.entries[path.Join(dir, layout.HeadName)]
+			h, err := layout.DecodeHead(e.Content, 0, id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			h.Snapshots = map[string]layout.Snapshot{"different-owner": {Root: rn}}
+			e.Content, err = h.Encode()
+			if err != nil {
+				t.Fatal(err)
+			}
+			res, err := VerifyLayout(context.Background(), fb, "/blocks", layout.VolumeDir("v", id), layout.VerifyOptions{Depth: depth})
+			if err != nil || !res.Complete || len(res.Findings) != 1 || res.Findings[0].Class != layout.FindIdentity {
+				t.Fatalf("id8 collision after a valid reference: %+v, %v", res, err)
+			}
+		})
 	}
 }

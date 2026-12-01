@@ -870,7 +870,8 @@ check. Source and restore-target chunks are checked in their owners' canonical
 directories using each reference's full owner id.
 
 The default `--depth bindings` (also named `meta`) checks each distinct chunk's
-filer entry and the consistency of its declared size without fetching the chunk
+filer entry and its declared size against its owner's VOLUME geometry (including
+the final partial chunk) without fetching the chunk
 body. It does not detect content damage or a missing backing needle behind a
 present entry; use `--depth data` for those checks. Roots and segments are still
 read and decoded, and shared immutable objects are checked once per pass.

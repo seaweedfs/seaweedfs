@@ -87,6 +87,9 @@ func TestVolumeWriterRepositorySites(t *testing.T) {
 		"core/frontend/chunkstore/layout/verify.go volumeID VolumeName":             1,
 		"core/frontend/chunkstore/layout_create.go ReadVolumeRecord VolumeName":     1,
 		"core/frontend/chunkstore/layout_create.go CreateVolumeRecord VolumeName":   1,
+		// Read-only cache discriminator; the distinct-object verifier control
+		// proves VOLUME is observed once while HEAD is confirmed separately.
+		"core/frontend/chunkstore/layout_verify.go VerifyLayout VolumeName": 1,
 	}
 	got := map[string]int{}
 	root := filepath.Clean("../../../..")

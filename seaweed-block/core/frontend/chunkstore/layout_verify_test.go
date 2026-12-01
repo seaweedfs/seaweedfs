@@ -48,7 +48,7 @@ func verifyFixtureVolume(t *testing.T) (filerBlobs, layout.VolumeID) {
 	manifest := map[uint64]layout.Ref{}
 	putDir(t, f, path.Join("/blocks", layout.VolumeDir("v", id), "pool/0"))
 	for _, i := range []uint64{0, 5} {
-		d := []byte(strings.Repeat(string(rune('a'+i)), 64))
+		d := []byte(strings.Repeat(string(rune('a'+i)), 4*4096))
 		c := layout.NameChunk(i, d)
 		putFile(t, f, path.Join(path.Join("/blocks", layout.VolumeDir("v", id)), c.Path()), d)
 		manifest[i] = layout.Ref{Owner: "v", OwnerID: id, Chunk: c}
@@ -87,7 +87,7 @@ func TestVerifyLayoutThroughTheAdapter(t *testing.T) {
 	}
 	extra := layout.NameChunk(9, []byte("zz"))
 	putFile(t, fb.fakeFiler, path.Join(path.Join("/blocks", layout.VolumeDir("v", id)), extra.Path()), []byte("zz"))
-	c0 := layout.NameChunk(0, []byte(strings.Repeat("a", 64)))
+	c0 := layout.NameChunk(0, []byte(strings.Repeat("a", 4*4096)))
 	delete(fb.fakeFiler.entries, path.Join(path.Join("/blocks", layout.VolumeDir("v", id)), c0.Path()))
 	before = snapshotStore(fb)
 	r, err = VerifyLayout(ctx, fb, "/blocks", layout.VolumeDir("v", id), layout.VerifyOptions{Orphans: true})
@@ -190,7 +190,7 @@ func TestVerifyLayoutRequiresStableHeadForMissingAndOrphans(t *testing.T) {
 			fb, id := verifyFixtureVolume(t)
 			hp := path.Join("/blocks", layout.VolumeDir("v", id), layout.HeadName)
 			fb.fakeFiler.entries[hp].Extended = map[string][]byte{layoutKind: []byte("head"), layoutVolume: []byte(id.String()), layoutGen: []byte("1")}
-			c := layout.NameChunk(0, []byte(strings.Repeat("a", 64)))
+			c := layout.NameChunk(0, []byte(strings.Repeat("a", 4*4096)))
 			delete(fb.fakeFiler.entries, path.Join("/blocks", layout.VolumeDir("v", id), c.Path()))
 			extra := layout.NameChunk(9, []byte("orphan"))
 			putFile(t, fb.fakeFiler, path.Join("/blocks", layout.VolumeDir("v", id), extra.Path()), []byte("orphan"))
