@@ -20,6 +20,7 @@ func (a *MessageQueueAgent) StartPublishSession(ctx context.Context, req *mq_age
 			Brokers:        a.brokersList(),
 			PublisherName:  req.PublisherName,
 			RecordType:     req.RecordType,
+			GrpcDialOption: a.grpcDialOption,
 		})
 	if err != nil {
 		return nil, err

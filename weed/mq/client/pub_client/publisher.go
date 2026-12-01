@@ -20,6 +20,7 @@ type PublisherConfiguration struct {
 	Brokers        []string
 	PublisherName  string // for debugging
 	RecordType     *schema_pb.RecordType
+	GrpcDialOption grpc.DialOption // insecure when nil
 }
 
 type PublishClient struct {
@@ -36,11 +37,15 @@ type TopicPublisher struct {
 }
 
 func NewTopicPublisher(config *PublisherConfiguration) (tp *TopicPublisher, err error) {
+	grpcDialOption := config.GrpcDialOption
+	if grpcDialOption == nil {
+		grpcDialOption = grpc.WithTransportCredentials(insecure.NewCredentials())
+	}
 	tp = &TopicPublisher{
 		partition2Buffer: interval.NewSearchTree[*buffered_queue.BufferedQueue[*mq_pb.DataMessage]](func(a, b int32) int {
 			return int(a - b)
 		}),
-		grpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpcDialOption: grpcDialOption,
 		config:         config,
 	}
 
