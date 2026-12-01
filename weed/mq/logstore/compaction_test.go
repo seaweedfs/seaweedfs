@@ -613,3 +613,28 @@ func TestMergedReadFailsWhenParquetCannotBeSetUp(t *testing.T) {
 		t.Fatal("a read reaching parquet with an unusable schema returned no error")
 	}
 }
+
+// Log files named out of offset order, as under clock skew, compact into rows in offset
+// order, so an offset read delivers them in order and a stop returns the next offset.
+func TestCompactionWritesRowsInOffsetOrder(t *testing.T) {
+	f, client := newCompactionFiler(t)
+	f.putTopicConf(t)
+	base := time.Date(2026, 11, 30, 10, 0, 0, 0, time.UTC)
+	at := func(sec int) int64 { return base.Add(time.Duration(sec) * time.Second).UnixNano() }
+	f.putLogFile(t, base, 2, at(1), at(2))
+	f.putLogFile(t, base.Add(time.Second), 0, at(3), at(4))
+	compactSchemaless(t, client)
+	f.removeLogFiles()
+
+	var got []int64
+	position, isDone, err := GenParquetReadFunc(client, compactionTopic, compactionPartition)(log_buffer.NewMessagePositionFromOffset(0), 0, func(entry *filer_pb.LogEntry) (bool, error) {
+		got = append(got, entry.Offset)
+		return len(got) == 2, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(got, []int64{0, 1}) || !isDone || position.Offset != 2 {
+		t.Errorf("read %v done %v, next offset %d; want [0 1] done, next offset 2", got, isDone, position.Offset)
+	}
+}
