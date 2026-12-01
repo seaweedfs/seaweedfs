@@ -243,7 +243,7 @@ func (s *services) AckWorkspaceRevoked(ctx context.Context, q *control.Workspace
 		return nil, workspaceError(err)
 	}
 	recorded = time.Now()
-	if err := s.host.reconcileWorkspaceBindings(); err != nil {
+	if err := s.host.reconcileWorkspaceCall(id.GetVolumeId()); err != nil {
 		return nil, workspaceError(err)
 	}
 	return &control.WorkspaceEmpty{}, nil
@@ -388,7 +388,7 @@ func (s *services) MoveWorkspace(ctx context.Context, q *control.WorkspaceMove) 
 	// The move is issued from here on: record it for the audit log before
 	// anything else can fail.
 	issued = s.grantWithLostRange(r)
-	if err = s.host.reconcileWorkspaceBindings(); err != nil {
+	if err = s.host.reconcileWorkspaceCall(q.GetVolumeId()); err != nil {
 		postIssue = err
 		return nil, postIssueError(q, err)
 	}
