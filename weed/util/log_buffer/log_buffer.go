@@ -753,11 +753,25 @@ func (logBuffer *LogBuffer) beginWrite() bool {
 	return true
 }
 
-// ShutdownLogBuffer flushes the buffer and stops the log buffer
+// ShutdownLogBuffer stops writes and queues all accepted windows for flushing.
 func (logBuffer *LogBuffer) ShutdownLogBuffer() {
-	isAlreadyStopped := logBuffer.isStopping.Swap(true)
-	if isAlreadyStopped {
-		return
+	if logBuffer.stopWrites() {
+		logBuffer.queueFinalFlush()
+	}
+}
+
+// StartShutdown stops writes synchronously and queues the final flush in the
+// background. Use this while holding a lock a flush callback may need, and
+// WaitForShutdown after releasing the lock to wait for persistence.
+func (logBuffer *LogBuffer) StartShutdown() {
+	if logBuffer.stopWrites() {
+		go logBuffer.queueFinalFlush()
+	}
+}
+
+func (logBuffer *LogBuffer) stopWrites() bool {
+	if logBuffer.isStopping.Swap(true) {
+		return false
 	}
 	// Wake any subscribers blocked in awaitNotificationOrTimeout so they can
 	// notice IsStopping() and exit promptly, even on an idle buffer where no
@@ -766,6 +780,10 @@ func (logBuffer *LogBuffer) ShutdownLogBuffer() {
 	// Wake oversized writers waiting for room; they will observe shutdown
 	// before appending. Already admitted writes must finish their handoff.
 	logBuffer.flushBudget.close()
+	return true
+}
+
+func (logBuffer *LogBuffer) queueFinalFlush() {
 	logBuffer.writeMu.Lock()
 	defer logBuffer.writeMu.Unlock()
 	logBuffer.Lock()
@@ -780,7 +798,7 @@ func (logBuffer *LogBuffer) ShutdownLogBuffer() {
 }
 
 // WaitForShutdown waits for pending flushes and background loops to finish.
-// Call ShutdownLogBuffer first, after stopping producers.
+// Call ShutdownLogBuffer or StartShutdown first.
 func (logBuffer *LogBuffer) WaitForShutdown() {
 	logBuffer.loopsDone.Wait()
 }
