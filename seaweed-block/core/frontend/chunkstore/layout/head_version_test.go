@@ -1,0 +1,119 @@
+package layout
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"strings"
+	"testing"
+)
+
+func u64(v uint64) *uint64 { return &v }
+
+// A v1.1 HEAD (version 1) carries its sizes and an ext object kept as raw
+// bytes: it decodes, and encodes back to the same bytes (the canonical
+// check holds with ext re-emitted verbatim). A v1.0 HEAD's bytes are
+// unchanged: no version field is written when the version is 0.
+func TestHeadVersion1RoundTripsWithItsExtVerbatim(t *testing.T) {
+	root := RootName{Hash: Sum([]byte("image"))}
+	h := idleHead()
+	h.Current, h.Position = &root, 9
+	h.Version, h.CurrentBytes = HeadVersion1, u64(4096)
+	h.Ext = json.RawMessage(`{"later":{"a":1}}`)
+	h.Snapshots = map[string]Snapshot{"s1": {Root: root, Position: 9, ManifestBytes: u64(4096)}}
+	b, err := h.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.HasPrefix(b, []byte(`{"version":1,`)) {
+		t.Fatalf("a v1.1 HEAD does not start with its version: %s", b)
+	}
+	back, err := DecodeHead(b, h.Gen, h.VolumeID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if back.Version != HeadVersion1 || back.CurrentBytes == nil || *back.CurrentBytes != 4096 || string(back.Ext) != string(h.Ext) {
+		t.Fatalf("decoded %+v", back)
+	}
+	if s := back.Snapshots["s1"]; s.ManifestBytes == nil || *s.ManifestBytes != 4096 {
+		t.Fatalf("snapshot size lost: %+v", s)
+	}
+	again, err := back.Encode()
+	if err != nil || !bytes.Equal(again, b) {
+		t.Fatalf("v1.1 HEAD not canonical after a round trip: %s / %s (%v)", again, b, err)
+	}
+
+	v0 := idleHead()
+	b0, err := v0.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(b0, []byte(`"version"`)) || bytes.Contains(b0, []byte(`"ext"`)) || bytes.Contains(b0, []byte(`bytes"`)) {
+		t.Fatalf("a v1.0 HEAD's bytes changed: %s", b0)
+	}
+}
+
+// Decoding by version: a HEAD of a newer version is refused as newer
+// (ErrHeadNewerVersion), never as damage; a v1.0 HEAD (no version) that
+// carries a v1.1 field is malformed; a known version still refuses an
+// unknown top-level field (later fields go in ext).
+func TestHeadDecodeByVersion(t *testing.T) {
+	root := RootName{Hash: Sum([]byte("image"))}
+	h := idleHead()
+	h.Current, h.Position = &root, 9
+	h.Version, h.CurrentBytes = HeadVersion1, u64(10)
+	b, err := h.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	newer := bytes.Replace(b, []byte(`{"version":1,`), []byte(`{"version":2,`), 1)
+	if _, err := DecodeHead(newer, 1, h.VolumeID); !errors.Is(err, ErrHeadNewerVersion) || errors.Is(err, ErrMalformed) {
+		t.Fatalf("a newer HEAD: %v; want ErrHeadNewerVersion, not ErrMalformed", err)
+	}
+	v0WithSize := bytes.Replace(b, []byte(`{"version":1,`), []byte(`{`), 1)
+	if _, err := DecodeHead(v0WithSize, 1, h.VolumeID); !errors.Is(err, ErrMalformed) {
+		t.Fatalf("a v1.0 HEAD with a v1.1 field: %v; want ErrMalformed", err)
+	}
+	unknownTop := bytes.Replace(b, []byte(`{"version":1,`), []byte(`{"version":1,"surprise":1,`), 1)
+	if _, err := DecodeHead(unknownTop, 1, h.VolumeID); !errors.Is(err, ErrMalformed) {
+		t.Fatalf("an unknown top-level field in a v1.1 HEAD: %v; want ErrMalformed (later fields live in ext)", err)
+	}
+	if !strings.Contains(ErrHeadNewerVersion.Error(), "newer version") {
+		t.Fatal("the newer-version refusal does not say so")
+	}
+}
+
+// A commit that knows its manifest size writes it as HEAD's CurrentBytes and
+// as the size of the snapshot it names, and makes HEAD v1.1. A commit that
+// does not know it writes neither and leaves a v1.0 HEAD at v1.0. A replay
+// changes nothing.
+func TestCommitRecordsTheManifestSize(t *testing.T) {
+	root := RootName{Hash: Sum([]byte("image"))}
+	open := func() Head {
+		h := idleHead()
+		h.State = StateLive
+		h.Activity = Activity{Kind: ActSnap, Session: "s"}
+		return h
+	}
+	me := HolderID{Holder: "srv-a", Epoch: 3, ClaimID: "k-a"}
+	next, changed, err := open().Commit(me, "s", root, 9, "snap", SnapshotMeta{}, StateLive)
+	if err != nil || !changed {
+		t.Fatal(err)
+	}
+	sized := next.withManifestBytes("snap", u64(777))
+	if sized.Version != HeadVersion1 || sized.CurrentBytes == nil || *sized.CurrentBytes != 777 {
+		t.Fatalf("sized commit: %+v", sized)
+	}
+	if s := sized.Snapshots["snap"]; s.ManifestBytes == nil || *s.ManifestBytes != 777 {
+		t.Fatalf("the named snapshot's size: %+v", s)
+	}
+	unsized := next.withManifestBytes("snap", nil)
+	if unsized.Version != 0 || unsized.CurrentBytes != nil || unsized.Snapshots["snap"].ManifestBytes != nil {
+		t.Fatalf("a commit that does not know the size: %+v", unsized)
+	}
+	// Written once: a later size never rewrites a snapshot's.
+	again := sized.withManifestBytes("snap", u64(999))
+	if s := again.Snapshots["snap"]; *s.ManifestBytes != 777 {
+		t.Fatalf("a snapshot's size was rewritten: %d", *s.ManifestBytes)
+	}
+}

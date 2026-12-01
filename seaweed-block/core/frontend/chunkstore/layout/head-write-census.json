@@ -15,8 +15,11 @@
     "current": "Head.Current (including nil)",
     "position": "Head.Position",
     "state": "Head.State",
-    "snapshots": "Snapshot name membership and each entry Root, Position, Meta; excludes Dependents of retained entries",
-    "snapshots[].Dependents": "Dependents of retained snapshot entries, including target name, target id and root; excludes snapshot membership and other snapshot fields"
+    "snapshots": "Snapshot name membership and each entry Root, Position, Meta, ManifestBytes (written once, when the entry is named); excludes Dependents of retained entries",
+    "snapshots[].Dependents": "Dependents of retained snapshot entries, including target name, target id and root; excludes snapshot membership and other snapshot fields",
+    "version": "Head.Version (0 absent: the v1.0 format; 1: v1.1)",
+    "current_bytes": "Head.CurrentBytes, the manifest size of Current (including nil: unknown)",
+    "ext": "Head.Ext, the v1.1 extension object, written back verbatim by every writer that does not own an entry in it"
   },
   "notes": [
     "snapshots removal includes removal of its empty dependent list; snapshots with dependents cannot be removed.",
@@ -40,7 +43,10 @@
         "position",
         "state",
         "snapshots",
-        "snapshots[].Dependents"
+        "snapshots[].Dependents",
+        "version",
+        "current_bytes",
+        "ext"
       ]
     },
     {
@@ -90,7 +96,9 @@
         "position",
         "activity",
         "state",
-        "snapshots"
+        "snapshots",
+        "version",
+        "current_bytes"
       ]
     },
     {
@@ -99,7 +107,9 @@
       "may_change": [
         "current",
         "activity",
-        "snapshots"
+        "snapshots",
+        "version",
+        "current_bytes"
       ]
     },
     {
@@ -178,7 +188,10 @@
         "position",
         "state",
         "snapshots",
-        "snapshots[].Dependents"
+        "snapshots[].Dependents",
+        "version",
+        "current_bytes",
+        "ext"
       ]
     }
   ]

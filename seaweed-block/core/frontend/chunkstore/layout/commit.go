@@ -58,6 +58,10 @@ type CommitRequest struct {
 	// Delta, when set, is the commit by change: Prev and Next are unused,
 	// and the plan builds and checks only the changed shards and the root.
 	Delta *CommitDelta
+	// ManifestBytes, when set, is the size of the committed root's manifest
+	// (the root and every segment it names): HEAD's CurrentBytes after the
+	// commit, and the named snapshot's size. nil writes neither (unknown).
+	ManifestBytes *uint64
 }
 
 // CommitDelta is a commit by change (cost table K3): HEAD's current root,
@@ -447,7 +451,27 @@ func commitChecked(ctx context.Context, h Head, os ObjectStore, vol string, me H
 			return Head{}, false, err
 		}
 	}
-	return h.Commit(me, req.Session, plan.root, req.Position, req.Snapshot, req.Meta, req.State)
+	next, changed, err := h.Commit(me, req.Session, plan.root, req.Position, req.Snapshot, req.Meta, req.State)
+	if err == nil && changed {
+		next = next.withManifestBytes(req.Snapshot, req.ManifestBytes)
+	}
+	return next, changed, err
+}
+
+// withManifestBytes records the committed root's manifest size: HEAD's
+// CurrentBytes (nil: unknown, also when an earlier commit knew it), and the
+// size of the snapshot this commit named, written once.
+func (h Head) withManifestBytes(snapshot string, size *uint64) Head {
+	h = h.clone() // the snapshot map is shared with the HEAD it came from
+	if size != nil && h.Version < HeadVersion1 {
+		h.Version = HeadVersion1 // the sizes are v1.1 fields
+	}
+	h.CurrentBytes = cloneSize(size)
+	if s, ok := h.Snapshots[snapshot]; snapshot != "" && ok && s.ManifestBytes == nil {
+		s.ManifestBytes = cloneSize(size)
+		h.Snapshots[snapshot] = s
+	}
+	return h
 }
 
 // commitVerifyParallel bounds the object lookups one commit runs at once.

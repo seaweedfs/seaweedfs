@@ -49,6 +49,11 @@ type Snapshot struct {
 	Position   uint64
 	Meta       SnapshotMeta
 	Dependents []Dependent
+	// ManifestBytes is the size of the snapshot's manifest (its root and
+	// every segment the root names), written once by the commit that named
+	// it. nil: unknown (a snapshot named before the field, or by a commit
+	// that did not know the size); never reported as 0.
+	ManifestBytes *uint64
 }
 
 // The retention classes of a snapshot.
@@ -151,9 +156,35 @@ type Head struct {
 	Position  uint64
 	Snapshots map[string]Snapshot
 	State     string // StateLive, StateDetached, StateDeleting or StateDeleted
+	// CurrentBytes is the manifest size of Current (its root and every
+	// segment it names), kept by each commit (nil: unknown). A commit by
+	// change updates it from the objects it replaces, with no lookups.
+	CurrentBytes *uint64
+	// Version is HEAD's format version: 0 (absent in the bytes) is the v1.0
+	// format, decoded strictly; HeadVersion1 is v1.1, whose own fields are
+	// CurrentBytes and snapshots' ManifestBytes, and whose Ext carries every
+	// later field. A writer keeps the version and Ext it read.
+	Version int
+	// Ext is a v1.1 HEAD's extension object, kept as raw bytes and written
+	// back verbatim (the ext contract: only additive facts that a writer
+	// keeping them verbatim while it changes the known fields cannot make
+	// wrong; anything an older writer could break bumps Version instead).
+	Ext json.RawMessage
 }
 
+// HeadVersion1 is the v1.1 HEAD format; MaxHeadVersion the newest this
+// binary reads.
+const (
+	HeadVersion1   = 1
+	MaxHeadVersion = HeadVersion1
+)
+
+// ErrHeadNewerVersion refuses a HEAD written by a newer format version:
+// not damage, a binary too old to read it.
+var ErrHeadNewerVersion = errors.New("layout: HEAD written by a newer version")
+
 type headDoc struct {
+	Version   int                `json:"version,omitempty"`
 	VolumeID  string             `json:"volume_id"`
 	Epoch     uint64             `json:"epoch"`
 	Holder    string             `json:"holder"`
@@ -161,8 +192,10 @@ type headDoc struct {
 	Activity  Activity           `json:"activity"`
 	Current   string             `json:"current,omitempty"`
 	Position  uint64             `json:"position"`
-	Snapshots map[string]snapDoc `json:"snapshots,omitempty"`
-	State     string             `json:"state,omitempty"`
+	Snapshots    map[string]snapDoc `json:"snapshots,omitempty"`
+	State        string             `json:"state,omitempty"`
+	CurrentBytes *uint64            `json:"current_bytes,omitempty"`
+	Ext          json.RawMessage    `json:"ext,omitempty"`
 }
 
 type snapDoc struct {
@@ -172,7 +205,8 @@ type snapDoc struct {
 	Class      string            `json:"class,omitempty"`
 	ExpiresNs  int64             `json:"expires_ns,omitempty"`
 	Labels     map[string]string `json:"labels,omitempty"`
-	Dependents []depDoc          `json:"dependents,omitempty"`
+	Dependents    []depDoc          `json:"dependents,omitempty"`
+	ManifestBytes *uint64           `json:"manifest_bytes,omitempty"`
 }
 
 type depDoc struct {
@@ -294,14 +328,14 @@ func (h Head) Encode() ([]byte, error) {
 	if err := h.check(); err != nil {
 		return nil, err
 	}
-	d := headDoc{VolumeID: h.VolumeID.String(), Epoch: h.Epoch, Holder: h.Holder, ClaimID: h.ClaimID, Activity: h.Activity, Position: h.Position, State: h.State}
+	d := headDoc{Version: h.Version, VolumeID: h.VolumeID.String(), Epoch: h.Epoch, Holder: h.Holder, ClaimID: h.ClaimID, Activity: h.Activity, Position: h.Position, State: h.State, CurrentBytes: h.CurrentBytes, Ext: h.Ext}
 	if h.Current != nil {
 		d.Current = h.Current.String()
 	}
 	if len(h.Snapshots) > 0 {
 		d.Snapshots = map[string]snapDoc{}
 		for n, s := range h.Snapshots {
-			sd := snapDoc{Root: s.Root.String(), Position: s.Position, CreatedNs: s.Meta.CreatedNs, Class: s.Meta.Class, ExpiresNs: s.Meta.ExpiresNs}
+			sd := snapDoc{Root: s.Root.String(), Position: s.Position, CreatedNs: s.Meta.CreatedNs, Class: s.Meta.Class, ExpiresNs: s.Meta.ExpiresNs, ManifestBytes: s.ManifestBytes}
 			if len(s.Meta.Labels) > 0 {
 				sd.Labels = s.Meta.Labels
 			}
@@ -327,17 +361,36 @@ func DecodeHead(b []byte, gen uint64, volume VolumeID) (Head, error) {
 	if volume.IsZero() {
 		return Head{}, errors.New("layout: DecodeHead needs the volume's id from its VOLUME")
 	}
+	// The version first, read leniently: a newer version is refused as
+	// newer, never as malformed. Every known version is then decoded
+	// strictly (unknown top-level fields refused; v1.1's later fields live
+	// in ext, kept raw).
+	var probe struct {
+		Version int `json:"version"`
+	}
+	if err := json.Unmarshal(b, &probe); err != nil {
+		return Head{}, fmt.Errorf("%w: HEAD: %v", ErrMalformed, err)
+	}
+	if probe.Version > MaxHeadVersion {
+		return Head{}, fmt.Errorf("%w: version %d, this binary reads up to %d", ErrHeadNewerVersion, probe.Version, MaxHeadVersion)
+	}
+	if probe.Version < 0 {
+		return Head{}, fmt.Errorf("%w: HEAD version %d", ErrMalformed, probe.Version)
+	}
 	var d headDoc
 	dec := json.NewDecoder(bytes.NewReader(b))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&d); err != nil {
 		return Head{}, fmt.Errorf("%w: HEAD: %v", ErrMalformed, err)
 	}
+	if d.Version == 0 && (d.CurrentBytes != nil || d.Ext != nil || snapshotsSized(d.Snapshots)) {
+		return Head{}, fmt.Errorf("%w: HEAD of the v1.0 format carries v1.1 fields", ErrMalformed)
+	}
 	vid, err := ParseVolumeID(d.VolumeID)
 	if err != nil {
 		return Head{}, err
 	}
-	h := Head{Gen: gen, VolumeID: vid, Epoch: d.Epoch, Holder: d.Holder, ClaimID: d.ClaimID, Activity: d.Activity, Position: d.Position, State: d.State}
+	h := Head{Gen: gen, VolumeID: vid, Epoch: d.Epoch, Holder: d.Holder, ClaimID: d.ClaimID, Activity: d.Activity, Position: d.Position, State: d.State, CurrentBytes: d.CurrentBytes, Version: d.Version, Ext: d.Ext}
 	if d.Current != "" {
 		rn, err := ParseRootName(d.Current)
 		if err != nil {
@@ -352,7 +405,7 @@ func DecodeHead(b []byte, gen uint64, volume VolumeID) (Head, error) {
 			if err != nil {
 				return Head{}, err
 			}
-			snap := Snapshot{Root: rn, Position: s.Position, Meta: SnapshotMeta{CreatedNs: s.CreatedNs, Class: s.Class, ExpiresNs: s.ExpiresNs, Labels: s.Labels}}
+			snap := Snapshot{Root: rn, Position: s.Position, Meta: SnapshotMeta{CreatedNs: s.CreatedNs, Class: s.Class, ExpiresNs: s.ExpiresNs, Labels: s.Labels}, ManifestBytes: s.ManifestBytes}
 			for _, dep := range s.Dependents {
 				tid, err := ParseVolumeID(dep.TargetID)
 				if err != nil {
@@ -453,13 +506,34 @@ func (h Head) clone() Head {
 		rn := *h.Current
 		c.Current = &rn
 	}
+	c.CurrentBytes = cloneSize(h.CurrentBytes)
+	if h.Ext != nil {
+		c.Ext = append(json.RawMessage(nil), h.Ext...)
+	}
 	if h.Snapshots != nil {
 		c.Snapshots = make(map[string]Snapshot, len(h.Snapshots))
 		for n, s := range h.Snapshots {
-			c.Snapshots[n] = Snapshot{Root: s.Root, Position: s.Position, Meta: s.Meta.clone(), Dependents: append([]Dependent(nil), s.Dependents...)}
+			c.Snapshots[n] = Snapshot{Root: s.Root, Position: s.Position, Meta: s.Meta.clone(), Dependents: append([]Dependent(nil), s.Dependents...), ManifestBytes: cloneSize(s.ManifestBytes)}
 		}
 	}
 	return c
+}
+
+func snapshotsSized(snaps map[string]snapDoc) bool {
+	for _, s := range snaps {
+		if s.ManifestBytes != nil {
+			return true
+		}
+	}
+	return false
+}
+
+func cloneSize(p *uint64) *uint64 {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
 }
 
 // ErrPrecondition is returned by HeadStore.Update when HEAD is not at the
