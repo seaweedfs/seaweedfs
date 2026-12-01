@@ -22,16 +22,12 @@ func (p *TopicPublisher) Publish(key, value []byte) (acked <-chan struct{}, err 
 	if p.config.RecordType != nil {
 		return nil, fmt.Errorf("record type is set, use PublishRecord instead")
 	}
-	ch := make(chan struct{})
-	if err := p.doPublish(key, value, ch); err != nil {
-		return nil, err
-	}
-	return ch, nil
+	return p.doPublish(key, value)
 }
 
 // doPublish blocks while the partition already holds maxBufferedMessages queued or unacked messages.
-// acked, when not nil, is closed once the broker acks the message.
-func (p *TopicPublisher) doPublish(key, value []byte, acked chan struct{}) error {
+// The returned channel is closed once the broker acks the message.
+func (p *TopicPublisher) doPublish(key, value []byte) (<-chan struct{}, error) {
 	hashKey := util.HashToInt32(key) % pub_balancer.MaxPartitionCount
 	if hashKey < 0 {
 		hashKey = -hashKey
@@ -40,20 +36,20 @@ func (p *TopicPublisher) doPublish(key, value []byte, acked chan struct{}) error
 	job, found := p.partition2Buffer.Floor(hashKey+1, hashKey+1)
 	p.Unlock()
 	if !found {
-		return fmt.Errorf("no input buffer found for key %d", hashKey)
+		return nil, fmt.Errorf("no input buffer found for key %d", hashKey)
 	}
 
 	select {
 	case job.slots <- struct{}{}:
 	case <-p.inputDone:
-		return errPublisherClosed
+		return nil, errPublisherClosed
 	}
 
 	p.inputLock.RLock()
 	defer p.inputLock.RUnlock()
 	if p.inputClosed {
 		<-job.slots
-		return errPublisherClosed
+		return nil, errPublisherClosed
 	}
 	// the in-flight list matches acks by TsNs, so a partition's queue must be in TsNs order
 	job.enqueueLock.Lock()
@@ -64,12 +60,11 @@ func (p *TopicPublisher) doPublish(key, value []byte, acked chan struct{}) error
 		Value: bytes.Clone(value),
 		TsNs:  p.nextTsNs(),
 	}
-	if acked != nil {
-		job.addWaiter(data.TsNs, acked)
-	}
+	acked := make(chan struct{})
+	job.addWaiter(data.TsNs, acked)
 	job.inputQueue <- data
 	job.enqueueLock.Unlock()
-	return nil
+	return acked, nil
 }
 
 func (p *TopicPublisher) nextTsNs() int64 {
@@ -85,14 +80,13 @@ func (p *TopicPublisher) nextTsNs() int64 {
 	}
 }
 
-func (p *TopicPublisher) PublishRecord(key []byte, recordValue *schema_pb.RecordValue) error {
-	// serialize record value
+// PublishRecord is Publish for a topic with a record type.
+func (p *TopicPublisher) PublishRecord(key []byte, recordValue *schema_pb.RecordValue) (acked <-chan struct{}, err error) {
 	value, err := proto.Marshal(recordValue)
 	if err != nil {
-		return fmt.Errorf("failed to marshal record value: %w", err)
+		return nil, fmt.Errorf("failed to marshal record value: %w", err)
 	}
-
-	return p.doPublish(key, value, nil)
+	return p.doPublish(key, value)
 }
 
 // FinishPublish sends the close marker to every partition and stops accepting messages.

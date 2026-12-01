@@ -57,7 +57,8 @@ func (bc *BrokerClient) PublishSchematizedMessage(topicName string, key []byte, 
 	}
 
 	// Step 3: Publish the decoded RecordValue to mq.broker
-	return publisher.PublishRecord(key, decoded.RecordValue)
+	_, err = publisher.PublishRecord(key, decoded.RecordValue)
+	return err
 }
 
 // PublishRawMessage publishes a raw message (non-schematized) to mq.broker

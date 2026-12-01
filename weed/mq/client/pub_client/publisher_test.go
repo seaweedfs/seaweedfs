@@ -500,6 +500,45 @@ func TestBootstrapUsesPublisherCredentials(t *testing.T) {
 	}
 }
 
+func TestPublishRecordReportsItsAck(t *testing.T) {
+	gate := make(chan struct{})
+	fb := startFakeBroker(t, &fakeBroker{ackGate: gate})
+	recordType := &schema_pb.RecordType{Fields: []*schema_pb.Field{{Name: "name", Type: &schema_pb.Type{Kind: &schema_pb.Type_ScalarType{ScalarType: schema_pb.ScalarType_STRING}}}}}
+	publisher, err := NewTopicPublisher(&PublisherConfiguration{
+		Topic:          topic.NewTopic("test", t.Name()),
+		PartitionCount: 1,
+		Brokers:        []string{fb.addr},
+		PublisherName:  "test",
+		RecordType:     recordType,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		publisher.closeInput(nil)
+		publisher.stop()
+		<-publisher.schedulerDone
+	})
+
+	acked, err := publisher.PublishRecord([]byte("key"), &schema_pb.RecordValue{Fields: map[string]*schema_pb.Value{
+		"name": {Kind: &schema_pb.Value_StringValue{StringValue: "v"}},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-acked:
+		t.Fatal("ack reported before the broker acked")
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(gate)
+	select {
+	case <-acked:
+	case <-time.After(10 * time.Second):
+		t.Fatal("ack of the record not reported")
+	}
+}
+
 func TestPublishReportsTheAckOfEachMessage(t *testing.T) {
 	gate := make(chan struct{})
 	fb := startFakeBroker(t, &fakeBroker{

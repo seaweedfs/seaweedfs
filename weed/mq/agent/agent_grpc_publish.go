@@ -29,7 +29,7 @@ func (a *MessageQueueAgent) PublishRecord(stream mq_agent_pb.SeaweedMessagingAge
 	}()
 
 	if m.Value != nil {
-		if err := publisherEntry.entry.PublishRecord(m.Key, m.Value); err != nil {
+		if _, err := publisherEntry.entry.PublishRecord(m.Key, m.Value); err != nil {
 			return err
 		}
 	}
@@ -45,7 +45,7 @@ func (a *MessageQueueAgent) PublishRecord(stream mq_agent_pb.SeaweedMessagingAge
 		if m.Value == nil {
 			continue
 		}
-		if err := publisherEntry.entry.PublishRecord(m.Key, m.Value); err != nil {
+		if _, err := publisherEntry.entry.PublishRecord(m.Key, m.Value); err != nil {
 			return err
 		}
 	}
