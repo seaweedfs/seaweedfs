@@ -905,6 +905,15 @@ impl DiskLocation {
         unused
     }
 
+    /// Mirrors Go's DiskLocation.updateDiskSpaceLow for a reading with space
+    /// values.
+    fn update_disk_space_low(&self, free: u64, total: u64) -> bool {
+        let was_low = self.is_disk_space_low.load(Ordering::Relaxed);
+        let is_low = self.min_free_space.is_low_from(was_low, free, total);
+        self.is_disk_space_low.store(is_low, Ordering::Relaxed);
+        is_low
+    }
+
     /// Check disk space against min_free_space and update is_disk_space_low.
     pub fn check_disk_space(&self) {
         let (total, free) = get_disk_stats(&self.directory);
@@ -912,9 +921,7 @@ impl DiskLocation {
             return;
         }
         let used = total.saturating_sub(free);
-        let was_low = self.is_disk_space_low.load(Ordering::Relaxed);
-        let is_low = self.min_free_space.is_low_from(was_low, free, total);
-        self.is_disk_space_low.store(is_low, Ordering::Relaxed);
+        self.update_disk_space_low(free, total);
         // Go's DiskLocation.AvailableSpace counts only free space above the
         // -volume.minFreeSpace floor, so space checks stay above it too.
         self.available_space.store(
@@ -1702,40 +1709,38 @@ mod tests {
         assert_eq!(loc.available_space.load(Ordering::Relaxed), 0);
     }
 
-    // Mirrors Go's DiskLocation.updateDiskSpaceLow: a location that went low
-    // stays low until free space clears the floor by the release margin.
+    // Mirrors Go's TestDiskSpaceLowStaysUntilFreeSpaceIsClearlyBack: a
+    // location that went low stays low until free space clears the margin.
     #[test]
-    fn test_check_disk_space_holds_low_until_free_space_clears_margin() {
+    fn test_disk_space_low_stays_until_free_space_is_clearly_back() {
         let tmp = TempDir::new().unwrap();
         let dir = tmp.path().to_str().unwrap();
-        let (total, free) = get_disk_stats(dir);
-        assert!(total > 0 && free > total / 50, "test disk too full");
-        let new_loc = |floor: u64| {
-            DiskLocation::new(
-                dir,
-                dir,
-                0,
-                DiskType::HardDrive,
-                MinFreeSpace::Bytes(floor),
-                Vec::new(),
-            )
-            .unwrap()
-        };
-
-        let just_above = new_loc(free - total / 200);
-        just_above.check_disk_space();
-        assert!(!just_above.is_disk_space_low.load(Ordering::Relaxed));
-        just_above.is_disk_space_low.store(true, Ordering::Relaxed);
-        just_above.check_disk_space();
-        assert!(
-            just_above.is_disk_space_low.load(Ordering::Relaxed),
-            "a low location cleared within the release margin"
-        );
-
-        let clear = new_loc(free - total / 50);
-        clear.is_disk_space_low.store(true, Ordering::Relaxed);
-        clear.check_disk_space();
-        assert!(!clear.is_disk_space_low.load(Ordering::Relaxed));
+        let loc = DiskLocation::new(
+            dir,
+            dir,
+            0,
+            DiskType::HardDrive,
+            MinFreeSpace::Percent(7.0),
+            Vec::new(),
+        )
+        .unwrap();
+        let total = 10_000u64;
+        for (free, want) in [
+            (699, true),
+            (702, true),
+            (698, true),
+            (760, true),
+            (800, false),
+            (702, false),
+            (699, true),
+        ] {
+            assert_eq!(
+                loc.update_disk_space_low(free, total),
+                want,
+                "free {free} of {total}"
+            );
+            assert_eq!(loc.is_disk_space_low.load(Ordering::Relaxed), want);
+        }
     }
 
     // Mirrors Go's CheckDiskSpace pending subtraction: an in-flight copy's
