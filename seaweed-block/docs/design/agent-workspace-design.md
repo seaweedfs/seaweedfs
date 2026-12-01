@@ -86,7 +86,7 @@ Per volume, under the chunk base directory in the filer (`core/frontend/chunksto
 
 | Entry | Content | Written |
 |---|---|---|
-| `HEAD` | the published state as JSON; `{gen, epoch, holder}` mirrored in extended attributes (`swb.gen`, `swb.epoch`, `swb.holder`) | conditional update on `{gen, epoch}`; the first HEAD is an exclusive create |
+| `HEAD` | the published state as JSON; the entry's extended attributes carry its generation and volume identity (`swb.layout.gen`, `swb.layout.volume`) | conditional update on `{swb.layout.gen, swb.layout.volume}`; the first HEAD is an exclusive create |
 | `keys/<key>` | one entry per chunk key, naming the needle (fid) that holds the bytes | exclusive create; never rebound |
 | `intents/<id>` | the keys a holder is about to publish (GC roots); id `<gen>-<16 hex>` | created before the first upload, removed after the outcome is known |
 | `VOLUME` | identity, geometry (`NumBlocks`, `BlockSize`, `ChunkBlocks`), origin (create or fork) and parent | write-once |
@@ -149,10 +149,10 @@ Listings carry each snapshot's root and dependents. Usage reports snapshot/depen
 7. **Intent first:** write an intent naming every key, then upload in parallel (`UploadConcurrency`, `--chunk-upload-concurrency`, default 8, 1 to 64).
 8. **Manifest:** build segments; new segments are also covered by an intent before upload (`PrepareManifest`).
 9. **Re-admit** right before the CAS; fence if a superseding holder owns HEAD (`supersededBy`).
-10. **CAS** HEAD on `{gen, epoch}` with `RemoteLSN = H`. On success, drop the intents and settle unchanged owned-map versions, keeping post-cut dirt.
+10. **CAS** HEAD on `{swb.layout.gen, swb.layout.volume}` with `RemoteLSN = H`. On success, drop the intents and settle unchanged owned-map versions, keeping post-cut dirt.
 11. **Unknown outcome:** re-read HEAD; never retry blindly. If unresolved, keep the proposal pending and keep the intents.
 
-`ChunkRemote.CASHead` (`core/frontend/chunkstore/chunk_remote.go`) refuses a lower epoch, any move of a `deleting`, `purging` or `deleted` HEAD, a `{gen, epoch}` mismatch and a lower `RemoteLSN`, then issues the filer's conditional `UpdateEntry` with `expected_extended = {swb.gen, swb.epoch}`. Only a definite refusal is a precondition failure; any other error is an unknown outcome.
+`LayoutRemote.CASHead` (`core/frontend/chunkstore/layout_remote.go`) commits through the layout kernel; the HEAD write itself is `LayoutStore.UpdateHead` (`core/frontend/chunkstore/layout_store.go`), the filer's conditional `UpdateEntry` with `expected_extended = {swb.layout.gen, swb.layout.volume}`. On a refusal it reads HEAD again: a changed claim (epoch, holder or claim id) or a detached HEAD fences the holder, and a `deleting` or `deleted` HEAD ends the commit. Only a definite refusal is a precondition failure; any other error is an unknown outcome.
 
 **Reads after a move.** A block absent locally is fetched from the chunk named in HEAD, by a bounded per-chunk shared worker. Frontend callers share their arrival deadline across attach and all missing chunks; contextless internal readers retain `ReadMissTimeout` (default 30 s). Fetched bytes are installed only if they do not overwrite a newer local extent version; the dirty map is consulted again after the fetch, so a newer WAL-only write still wins on reads, and HEAD's value may sit beneath it as the backing value, which is correct if a crash loses that unsynced write (`OnReadMiss`; walstore `readFromExtent`).
 
@@ -437,7 +437,7 @@ Not done yet:
 ## 10. Tests
 
 - Contract tests C1–C11 for the chunk layer (`core/storage/chunk_layer_contract_test.go`, `chunk_layer_c11_test.go`), with a fake remote that can hold a CAS or create and complete it after the caller gave up.
-- Real SeaweedFS (build tag `chunkstore_integration`, real master, volume and filer processes): `TestIntegration_ChunkRemoteContract` (`core/frontend/chunkstore/chunk_remote_integration_test.go`), `TestIntegration_DeleteVolumeThenGC` (`core/frontend/chunkstore/volume_delete_integration_test.go`), `TestIntegration_RetainAndUsage` (`core/frontend/chunkstore/retention_integration_test.go`), `TestIntegration_OpsChunkGC_RealMasterAndStore` (`cmd/sw-block/chunk_gc_integration_test.go`), and `TestIntegration_ConcurrentHEADCASRealFiler` (`core/frontend/chunkstore/concurrent_cas_integration_test.go`), which holds concurrent HEAD updates until every client has read, then lets the real filer's `expected_extended` check decide.
+- Real SeaweedFS (build tag `chunkstore_integration`, real master, volume and filer processes): `TestIntegration_HeadConditionalWritesRefusedByAStockFiler` (`core/frontend/chunkstore/layout_head_cas_integration_test.go`), `TestIntegration_ObjectMarkAndConditionalDelete` and `TestIntegration_CatalogRestoreAndDelete` (`core/frontend/chunkstore/layout_objects_integration_test.go`), `TestCutoverWriteSnapshotKillRestartRestore` (`cmd/blockvolume/cutover_end_to_end_integration_test.go`), and `TestIntegration_ConcurrentConditionalWritesOneWinner` (`core/frontend/chunkstore/layout_concurrent_cas_integration_test.go`), which releases 16 writers with the same condition together and checks that the real filer's `expected_extended` check lets exactly one through.
 - Binary tests with real `blockvolume` and `blockmaster`, for example `TestBinaryWorkspaceLeaseOptInOwnsCLEANShutdown` (`cmd/blockvolume/workspace_lease_binary_test.go`).
 - Two-host lab lifecycle with Firecracker microVMs (§13).
 - Not covered: several filers sharing a store, a filer that predates `expected_extended`, and power loss on the local host (see [core §2.2](block-design.md#22-what-is-not-covered)).
