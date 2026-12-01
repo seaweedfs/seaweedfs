@@ -157,7 +157,10 @@ type Host struct {
 	lifecycle           *LifecycleStores
 	// RPC registration/place/move/ACK/delete and product ticks serialize here.
 	// Order: workspaceMu -> publisher or lifecycle store locks (not reversed).
-	workspaceMu     sync.Mutex
+	workspaceMu sync.Mutex
+	// bindingRetry: volumes whose binding reconcile failed, retried with the
+	// next call's own volume (workspaceMu held).
+	bindingRetry    map[string]bool
 	events          *eventRing
 	promotionMu     sync.RWMutex
 	promotionProber PromotionEvidenceProvider
