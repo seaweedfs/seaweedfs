@@ -38,16 +38,11 @@ func TestCutPhaseTimingAtDefaultInfoKeepsTheMeasuredHeadTime(t *testing.T) {
 	if r, err := layer.Cut(ctTimeout(t)); err != nil || !r.Noop {
 		t.Fatalf("no-op control: %+v %v", r, err)
 	}
-	if strings.Contains(out.String(), "cut phases") {
-		t.Fatalf("default INFO exposed a successful no-op: %s", out.String())
+	// Every attempt leaves its record at INFO, an idle no-op included.
+	if strings.Count(out.String(), "cut phases") != 1 || !strings.Contains(out.String(), "level=INFO") || !strings.Contains(out.String(), "noop=true") || !strings.Contains(out.String(), "candidates=0") || !strings.Contains(out.String(), `err=""`) {
+		t.Fatalf("default INFO omitted the successful no-op's record: %s", out.String())
 	}
 	_ = logging.Configure("debug")
-	if r, err := layer.Cut(ctTimeout(t)); err != nil || !r.Noop {
-		t.Fatalf("debug no-op control: %+v %v", r, err)
-	}
-	if strings.Count(out.String(), "cut phases") != 1 || !strings.Contains(out.String(), "level=DEBUG") || !strings.Contains(out.String(), "noop=true") || !strings.Contains(out.String(), `err=""`) {
-		t.Fatalf("debug omitted the successful no-op: %s", out.String())
-	}
 	out.Reset()
 	writes.write(t, s, 2, 0x41)
 	if err := logging.Configure("debug"); err != nil {
@@ -208,5 +203,29 @@ func TestAbortedStagingLogsCompletedWork(t *testing.T) {
 		if !strings.Contains(line, field) {
 			t.Fatalf("lost staged work %s: %s", field, line)
 		}
+	}
+}
+
+// A restored target's first cut (a volume fresh from HEAD, nothing written)
+// has no candidate and publishes nothing, and still leaves its publication
+// record at the default INFO: one "cut phases" line, noop=true,
+// candidates=0 (every cut attempt emits its event, an idle one included).
+func TestARestoredTargetsZeroCandidateCutLogsItsRecord(t *testing.T) {
+	old, flags := log.Writer(), log.Flags()
+	t.Cleanup(func() { _ = logging.Configure("info"); log.SetOutput(old); log.SetFlags(flags) })
+	var out bytes.Buffer
+	log.SetOutput(&out)
+	if err := logging.Configure("info"); err != nil {
+		t.Fatal(err)
+	}
+	_, l, _ := lazyFreshVolume(t)
+	out.Reset()
+	r, err := l.Cut(ctTimeout(t))
+	if err != nil || !r.Noop {
+		t.Fatalf("a 0-candidate cut: %+v %v", r, err)
+	}
+	line := out.String()
+	if strings.Count(line, "cut phases") != 1 || !strings.Contains(line, "level=INFO") || !strings.Contains(line, "noop=true") || !strings.Contains(line, "candidates=0") {
+		t.Fatalf("a restored target's 0-candidate cut left no INFO publication record: %q", line)
 	}
 }
