@@ -135,7 +135,11 @@ page bytes and the original target. Before publication, every page is
 conditionally adopted with a writer tag specific to its page hash and current
 CAS base, clearing old removal marks. This metadata update invalidates both a
 delayed Mark planned at an earlier base and a delayed DeleteMarked from that
-cleaning. Admission of a new request against an absent
+cleaning. The publishing transition then explicitly checks every page is
+present, belongs to the full volume ID, carries this attempt's writer tag and
+has no removal mark; a failed check refuses the HEAD write. The page hash in
+that tag binds its immutable producer/generation, and the CAS base makes it
+fresh for a refreshed attempt. Admission of a new request against an absent
 name and receipt ownership remain catalog responsibilities.
 
 The unlink and intent publication are one HEAD write. Losing its reply cannot
@@ -163,8 +167,10 @@ publication, page retirement uses current-chain reachability as before. Missing
 pages and unfinished effects never advance the intent. A same-name replacement
 is preserved both by the retained target and by current live-root checks.
 
-PageChain rows 246-253 cover publication and effect/cursor ordering; SnapDelete
-241-245 cover incarnation identity. The offline consumer refinement and its
+StaleClean rows 159-161 cover conditional adoption and stale removal (including
+the no-metadata-change Reuse mutant); PageChain rows 246-253 cover publication
+and effect/cursor ordering; SnapDelete 241-245 cover incarnation identity.
+The offline consumer refinement and its
 new authority branch require exact-head model/code review before activation.
 No product delete driver calls this seam yet. The one-slot admission capacity,
 remaining producer wiring and Linux/race qualification remain outstanding.

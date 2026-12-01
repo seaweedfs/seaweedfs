@@ -79,7 +79,7 @@ func adoptDeleteIntentPage(ctx context.Context, st ListChainStore, volume Volume
 	if err != nil {
 		return err
 	}
-	writer := fmt.Sprintf("delete-intent/%d/%s", base, ref.Hash)
+	writer := deleteIntentWriter(base, ref)
 	for round := 0; round < maxEnsureRounds; round++ {
 		meta, found, err := st.Stat(ctx, rel)
 		if err != nil {
@@ -116,6 +116,12 @@ func adoptDeleteIntentPage(ctx context.Context, st ListChainStore, volume Volume
 	return fmt.Errorf("%w: delete intent page kept moving during adoption", ErrPrecondition)
 }
 
+func deleteIntentWriter(base uint64, ref ListRef) string {
+	// The page hash binds its producer, generation and bytes. The CAS base
+	// makes the protection tag fresh when that stable page is re-adopted.
+	return fmt.Sprintf("delete-intent/%d/%s", base, ref.Hash)
+}
+
 // RunDeleteSnapshotWithIntent removes a retained incarnation and publishes
 // its independently resumable reclamation intent in ONE HEAD CAS. Receipt
 // retirement is not an input to this transition or to the intent consumer.
@@ -148,7 +154,18 @@ func RunDeleteSnapshotWithIntent(ctx context.Context, st ListChainStore, base ui
 			for _, rel := range p.Entries {
 				hasRoot = hasRoot || rel == root
 			}
-			return adoptDeleteIntentPage(ctx, st, h.VolumeID, base, ref)
+			if err := adoptDeleteIntentPage(ctx, st, h.VolumeID, base, ref); err != nil {
+				return err
+			}
+			rel, _ := ref.Path()
+			meta, found, err := st.Stat(ctx, rel)
+			if err != nil {
+				return err
+			}
+			if !found || meta.Volume != h.VolumeID || meta.Session != deleteIntentWriter(base, ref) || meta.Mark != "" {
+				return ErrPrecondition
+			}
+			return nil
 		}); err != nil {
 			return Head{}, false, err
 		}

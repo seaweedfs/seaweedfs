@@ -521,3 +521,39 @@ func TestDeleteIntentStagingNeverRevertsPublishedTags(t *testing.T) {
 		t.Fatal("restaging undid publication protection")
 	}
 }
+
+type changedAfterIntentAdoption struct {
+	*chainStore
+	change string
+}
+
+func (s *changedAfterIntentAdoption) Reuse(ctx context.Context, rel string, meta ObjectMeta, writer string) error {
+	if err := s.chainStore.Reuse(ctx, rel, meta, writer); err != nil {
+		return err
+	}
+	switch s.change {
+	case "missing":
+		delete(s.objs, s.full(rel))
+	case "writer":
+		s.objs[s.full(rel)].meta.Session = "other-attempt"
+	case "marked":
+		s.objs[s.full(rel)].meta.Mark = "interference"
+	}
+	return nil
+}
+
+func TestDeleteIntentPublicationChecksAdoptedPageMetadata(t *testing.T) {
+	for _, change := range []string{"missing", "writer", "marked"} {
+		t.Run(change, func(t *testing.T) {
+			s, c, p := deleteIntentFixture(t)
+			ctx := context.Background()
+			if _, err := StageSnapshotDeletePage(ctx, s, s.h.Gen, p); err != nil {
+				t.Fatal(err)
+			}
+			changed := &changedAfterIntentAdoption{chainStore: s, change: change}
+			if _, err := RunDeleteSnapshotWithIntent(ctx, changed, s.h.Gen, c); !errors.Is(err, ErrPrecondition) || s.updates != 0 || s.h.Snapshots["daily"].Gen != 4 {
+				t.Fatalf("published without this attempt's unmarked page: %v", err)
+			}
+		})
+	}
+}
