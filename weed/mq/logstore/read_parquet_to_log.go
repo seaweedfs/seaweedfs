@@ -58,9 +58,6 @@ type parquetReadFunc func(startPosition log_buffer.MessagePosition, endOffset, s
 
 func GenParquetReadFunc(filerClient filer_pb.FilerClient, t topic.Topic, p topic.Partition) log_buffer.LogReadFromDiskFuncType {
 	readParquet := newParquetReader(filerClient, t, p)
-	if readParquet == nil {
-		return nil
-	}
 	return func(startPosition log_buffer.MessagePosition, stopTsNs int64, eachLogEntryFn log_buffer.EachLogEntryFuncType) (log_buffer.MessagePosition, bool, error) {
 		return readParquet(startPosition, math.MaxInt64, stopTsNs, eachLogEntryFn)
 	}
@@ -108,12 +105,16 @@ func newParquetReader(filerClient filer_pb.FilerClient, t topic.Topic, p topic.P
 		RecordTypeEnd()
 
 	parquetLevels, err := schema.ToParquetLevels(recordType)
-	if err != nil {
-		return nil
+	var parquetLevelsWithoutOffset *schema.ParquetLevels
+	if err == nil {
+		parquetLevelsWithoutOffset, err = schema.ToParquetLevels(recordTypeWithoutOffset)
 	}
-	parquetLevelsWithoutOffset, err := schema.ToParquetLevels(recordTypeWithoutOffset)
 	if err != nil {
-		return nil
+		// a read that needs these rows fails rather than skipping them
+		setupErr := fmt.Errorf("parquet schema of %s: %w", t, err)
+		return func(startPosition log_buffer.MessagePosition, endOffset, stopTsNs int64, eachLogEntryFn log_buffer.EachLogEntryFuncType) (log_buffer.MessagePosition, bool, error) {
+			return startPosition, false, setupErr
+		}
 	}
 
 	// eachFileFn reads a parquet file and calls eachLogEntryFn for each log entry

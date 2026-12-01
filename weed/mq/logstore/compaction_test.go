@@ -24,6 +24,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/mq_pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/schema_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"github.com/seaweedfs/seaweedfs/weed/util/log_buffer"
 	"google.golang.org/grpc"
@@ -591,5 +592,24 @@ func TestMergedOffsetReadKeepsAMessageCompactionDropped(t *testing.T) {
 	}
 	if want := []string{"0:keyless", "1:value-1", "2:value-2"}; !slices.Equal(got, want) {
 		t.Errorf("read %v, want %v", got, want)
+	}
+}
+
+// A topic whose schema cannot be laid out as parquet fails a read that reaches
+// parquet, rather than calling a reader that was never built.
+func TestMergedReadFailsWhenParquetCannotBeSetUp(t *testing.T) {
+	f, client := newCompactionFiler(t)
+	conf, err := protojson.Marshal(&mq_pb.ConfigureTopicResponse{
+		MessageRecordType: &schema_pb.RecordType{Fields: []*schema_pb.Field{{Name: "v", Type: &schema_pb.Type{}}}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.entries[compactionTopic.Dir()+"/topic.conf"] = &filer_pb.Entry{Name: "topic.conf", Content: conf, Attributes: &filer_pb.FuseAttributes{}}
+
+	read := GenMergedReadFunc(client, compactionTopic, compactionPartition)
+	_, _, err = read(log_buffer.NewMessagePositionFromOffset(0), 0, func(*filer_pb.LogEntry) (bool, error) { return false, nil })
+	if err == nil {
+		t.Fatal("a read reaching parquet with an unusable schema returned no error")
 	}
 }
