@@ -21,7 +21,9 @@ import (
 // site fails here until it checks first and is listed. The holder's snapshot
 // of an unchanged image commits outside this package and outside the HEAD
 // step: it calls the commit directly under its caller's limit, so it is not
-// this path.
+// this path. A commit by change (the ...By forms, CASHeadDelta) must be
+// checked by change first (checkCommitFirstBy): a full check before a delta
+// commit checks another proposal.
 func TestEveryHeadCommitIsCheckedFirst(t *testing.T) {
 	sites := map[string]string{
 		"captureLocked":  "the cut's commit",
@@ -51,7 +53,7 @@ func TestEveryHeadCommitIsCheckedFirst(t *testing.T) {
 			if !ok || fn.Body == nil {
 				continue
 			}
-			var checks, commits []token.Pos
+			var checks, checksBy, commits, commitsBy []token.Pos
 			ast.Inspect(fn.Body, func(n ast.Node) bool {
 				call, ok := n.(*ast.CallExpr)
 				if !ok {
@@ -62,13 +64,22 @@ func TestEveryHeadCommitIsCheckedFirst(t *testing.T) {
 					switch callee.Name {
 					case "casChunkHead", "casAndConfirmChunkHead", "casAndConfirmChunkHeadMeasured":
 						commits = append(commits, call.Pos())
+					case "casChunkHeadBy", "casAndConfirmChunkHeadBy":
+						commits = append(commits, call.Pos())
+						commitsBy = append(commitsBy, call.Pos())
 					}
 				case *ast.SelectorExpr:
 					switch callee.Sel.Name {
 					case "checkCommitFirst":
 						checks = append(checks, call.Pos())
+					case "checkCommitFirstBy":
+						checks = append(checks, call.Pos())
+						checksBy = append(checksBy, call.Pos())
 					case "CASHead":
 						commits = append(commits, call.Pos())
+					case "CASHeadDelta":
+						commits = append(commits, call.Pos())
+						commitsBy = append(commitsBy, call.Pos())
 					}
 				}
 				return true
@@ -88,6 +99,17 @@ func TestEveryHeadCommitIsCheckedFirst(t *testing.T) {
 				}
 				if !first {
 					t.Errorf("%s: %s (%s) commits HEAD without checkCommitFirst before it", fset.Position(at), site, sites[site])
+				}
+			}
+			for _, at := range commitsBy {
+				first := false
+				for _, c := range checksBy {
+					if c < at {
+						first = true
+					}
+				}
+				if !first {
+					t.Errorf("%s: %s commits by change without checkCommitFirstBy before it", fset.Position(at), fn.Name.Name)
 				}
 			}
 		}

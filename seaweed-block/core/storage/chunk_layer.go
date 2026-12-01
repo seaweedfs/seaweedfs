@@ -154,7 +154,12 @@ type chunkLayerImpl struct {
 	// captured version and hash, no bytes): the record's Commit for them
 	// waits for the settlement that finds the proposal landed.
 	pendingCaptured []capturedChunk
-	pendingCut      chunkCutResult
+	// pendingChanges is the unresolved commit's change set when it was a
+	// commit by change (nil: a full commit): the settlement re-proposes the
+	// SAME changes at the same base, never a recomputed set. Owned: nothing
+	// writes it after the commit that made it.
+	pendingChanges map[uint64]*chunkRef
+	pendingCut     chunkCutResult
 	// pendingBase is the version the unresolved CAS expected. While HEAD is
 	// still at it, that CAS may still land, so a read alone never settles it.
 	pendingBase chunkHeadVersion
@@ -1428,13 +1433,17 @@ func (l *chunkLayerImpl) captureLocked(ctx context.Context, detach bool) (res ch
 		return chunkCutResult{H: h, Head: copyHead(cur), Noop: true, FullHash: all}, nil
 	}
 	expected := chunkHeadVersion{Gen: baseHead.Gen, Epoch: baseHead.Epoch}
+	// On the v1.1 format the commit goes by change: one owned change set,
+	// built once from the captured chunks, for the check, the CAS and an
+	// unresolved commit's settlement alike (nil: the full commit).
+	changes := l.commitChanges(next, changed)
 	// A lookup failure writes nothing and leaves the session open; the dirty
 	// set returns for the next cut.
 	// ManifestNs is the manifest work of the commit check only: the check
 	// runs outside every other measured part, while a HEAD re-read (a
 	// settlement) reads the manifest inside HeadReadbackNs.
 	manifestBefore := work.spans[CutManifestRead].Load() + work.spans[CutSegmentWrites].Load()
-	checkErr := l.checkCommitFirst(ctx, expected, next)
+	checkErr := l.checkCommitFirstBy(ctx, expected, next, changes)
 	st.ManifestNs += work.spans[CutManifestRead].Load() + work.spans[CutSegmentWrites].Load() - manifestBefore
 	if err := checkErr; err != nil {
 		l.requeueCut(all)
@@ -1454,7 +1463,7 @@ func (l *chunkLayerImpl) captureLocked(ctx context.Context, detach bool) (res ch
 	}
 	l.cutPhase("commit")
 	casStart := time.Now()
-	gen, casErr := casAndConfirmChunkHeadMeasured(ctx, l.remote, expected, next, &st)
+	gen, casErr := casAndConfirmChunkHeadBy(ctx, l.remote, expected, next, changes, &st)
 	st.CASNs = time.Since(casStart).Nanoseconds()
 	st.CASResult = "ok"
 	if errors.Is(casErr, errChunkHeadPrecondition) {
@@ -1478,6 +1487,7 @@ func (l *chunkLayerImpl) captureLocked(ctx context.Context, detach bool) (res ch
 		l.pending = &p
 		l.pendingDetach, l.pendingCut, l.pendingBase, l.pendingAborted = detach, chunkCutResult{H: h, FullHash: all}, expected, false
 		l.pendingCaptured = pendingCapture(captured, capturedVersions)
+		l.pendingChanges = changes
 		l.stMu.Unlock()
 		// The session stays open: the commit may still land, and the
 		// settlement replays it in the same session (resolvePending).
@@ -1618,7 +1628,7 @@ func (l *chunkLayerImpl) SettleDetach(ctx context.Context) (settled detachSettle
 	l.pending = nil
 	l.pendingDetach, l.pendingCut, l.pendingBase, l.pendingAborted = false, chunkCutResult{}, chunkHeadVersion{}, false
 	landed := l.pendingCaptured
-	l.pendingCaptured = nil
+	l.pendingCaptured, l.pendingChanges = nil, nil
 	switch {
 	case sameProposal(cur, *pending):
 		l.noteSettled(l.head, cur)
@@ -1747,15 +1757,52 @@ func sameProposal(cur, next chunkHead) bool {
 // passes. A precondition or fence goes on to the CAS, which answers it from
 // HEAD (before any lookup) and resolves it as without the check.
 func (l *chunkLayerImpl) checkCommitFirst(ctx context.Context, expected chunkHeadVersion, next chunkHead) error {
+	return l.checkCommitFirstBy(ctx, expected, next, nil)
+}
+
+// checkCommitFirstBy is checkCommitFirst by change when changes is not nil:
+// CheckCommitDelta with the change set the CAS will carry.
+func (l *chunkLayerImpl) checkCommitFirstBy(ctx context.Context, expected chunkHeadVersion, next chunkHead, changes map[uint64]*chunkRef) error {
 	defer MeasureCutWork(ctx, CutCommitCheck)()
 	c, ok := l.remote.(chunkCommitChecker)
 	if !ok {
 		return nil
 	}
-	if err := c.CheckCommit(ctx, expected, next); err != nil && !errors.Is(err, errChunkHeadPrecondition) && !errors.Is(err, errChunkLayerFenced) {
+	var err error
+	if changes != nil {
+		err = c.CheckCommitDelta(ctx, expected, next, changes)
+	} else {
+		err = c.CheckCommit(ctx, expected, next)
+	}
+	if err != nil && !errors.Is(err, errChunkHeadPrecondition) && !errors.Is(err, errChunkLayerFenced) {
 		return err
 	}
 	return nil
+}
+
+// commitByChange reports whether this layer's cuts commit by change: on the
+// draft v1.1 format (its chunk record is open there); release builds keep
+// the full commit until the format is declared.
+func (l *chunkLayerImpl) commitByChange() bool { return l.shadow != nil && l.shadow.v11 }
+
+// commitChanges is the change set of a cut's commit by change (nil when the
+// layer commits in full): each changed chunk's new reference, or nil for a
+// chunk now read as zeros, from next. Owned (each reference copied): the
+// check, the CAS and a later settlement read the same set.
+func (l *chunkLayerImpl) commitChanges(next chunkHead, changed []uint64) map[uint64]*chunkRef {
+	if !l.commitByChange() {
+		return nil
+	}
+	out := make(map[uint64]*chunkRef, len(changed))
+	for _, idx := range changed {
+		if ref, ok := next.Chunks[idx]; ok {
+			r := ref
+			out[idx] = &r
+		} else {
+			out[idx] = nil
+		}
+	}
+	return out
 }
 
 func (l *chunkLayerImpl) resolvePending(ctx context.Context) (err error) {
@@ -1766,7 +1813,7 @@ func (l *chunkLayerImpl) resolvePending(ctx context.Context) (err error) {
 		}
 	}()
 	l.stMu.Lock()
-	pending, base, aborted := l.pending, l.pendingBase, l.pendingAborted
+	pending, base, aborted, changes := l.pending, l.pendingBase, l.pendingAborted, l.pendingChanges
 	l.stMu.Unlock()
 	if pending == nil {
 		return nil
@@ -1786,10 +1833,10 @@ func (l *chunkLayerImpl) resolvePending(ctx context.Context) (err error) {
 		if err := l.admit(); err != nil {
 			return fmt.Errorf("storage: capture: earlier CAS outcome still unresolved (%w); re-proposal refused: %w", errChunkCASOutcomeUnknown, err)
 		}
-		if err := l.checkCommitFirst(ctx, base, *pending); err != nil {
+		if err := l.checkCommitFirstBy(ctx, base, *pending, changes); err != nil {
 			return fmt.Errorf("storage: capture: earlier CAS outcome still unresolved (%w); re-proposal check failed: %w", errChunkCASOutcomeUnknown, err)
 		}
-		gen, casErr := casAndConfirmChunkHead(ctx, l.remote, base, copyHead(*pending))
+		gen, casErr := casAndConfirmChunkHeadBy(ctx, l.remote, base, copyHead(*pending), changes, nil)
 		if casErr == nil {
 			cur = copyHead(*pending)
 			cur.Gen = gen
@@ -1817,7 +1864,7 @@ func (l *chunkLayerImpl) resolvePending(ctx context.Context) (err error) {
 	wasDetach, cut := l.pendingDetach, l.pendingCut
 	l.pendingDetach, l.pendingCut, l.pendingBase, l.pendingAborted = false, chunkCutResult{}, chunkHeadVersion{}, false
 	landed := l.pendingCaptured
-	l.pendingCaptured = nil
+	l.pendingCaptured, l.pendingChanges = nil, nil
 	switch {
 	case sameProposal(cur, *pending):
 		l.noteSettled(l.head, cur)
@@ -2161,7 +2208,7 @@ func (l *chunkLayerImpl) finishCut(head chunkHead, h uint64, changed []uint64, n
 	defer l.stMu.Unlock()
 	l.noteSettled(l.head, head)
 	l.head, l.remoteLSN, l.pending = copyHead(head), h, nil
-	l.pendingCaptured = nil
+	l.pendingCaptured, l.pendingChanges = nil, nil
 	l.reusable = nil
 	l.inflight = map[uint64]bool{}
 	l.hdr = chunkBitmapHeader{BaseLSN: h, HeadGen: head.Gen, Epoch: head.Epoch, Base: chunkBaseNone}
