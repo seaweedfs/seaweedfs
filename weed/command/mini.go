@@ -1043,6 +1043,10 @@ func ensureAllPortsAvailableOnIP(bindIp string, listenOnLocalhost bool) error {
 			// This gRPC port will be calculated as httpPort + GrpcPortOffset
 			calculatedGrpcPort := *config.port + GrpcPortOffset
 			reservedPorts[calculatedGrpcPort] = true
+		} else if config.grpcPtr != nil {
+			// A gRPC port given outright is reserved too, or a port without a
+			// gRPC companion (the broker's) could take it first.
+			reservedPorts[*config.grpcPtr] = true
 		}
 	}
 

@@ -68,6 +68,31 @@ func TestMiniMqBrokerPortJoinsPortLayout(t *testing.T) {
 	}
 }
 
+func TestMiniExplicitS3GrpcPortIsReservedFromBroker(t *testing.T) {
+	saved := []*int{miniMasterOptions.port, miniFilerOptions.port, miniOptions.v.port, miniS3Options.port,
+		miniS3Options.portGrpc, miniS3Options.portIceberg, miniS3Options.portLance, miniMqBrokerOptions.port}
+	values := make([]int, len(saved))
+	for i, p := range saved {
+		values[i] = *p
+	}
+	oldS3, oldBroker, oldVector, oldWebDav, oldFlags := *miniEnableS3, *miniEnableMqBroker, *miniVector, *miniEnableWebDAV, explicitFlags
+	defer func() {
+		for i, p := range saved {
+			*p = values[i]
+		}
+		*miniEnableS3, *miniEnableMqBroker, *miniVector, *miniEnableWebDAV, explicitFlags = oldS3, oldBroker, oldVector, oldWebDav, oldFlags
+	}()
+	*miniEnableS3, *miniEnableMqBroker, *miniVector, *miniEnableWebDAV = true, true, false, false
+	*miniS3Options.portIceberg, *miniS3Options.portLance = 0, 0
+	port := freePort(t)
+	*miniS3Options.portGrpc, *miniMqBrokerOptions.port = port, port
+	explicitFlags = map[string]bool{"s3.port.grpc": true, "mq.broker.port": true}
+	err := ensureAllPortsAvailableOnIP("127.0.0.1", false)
+	if err == nil || !strings.Contains(err.Error(), "mq.broker.port") {
+		t.Fatalf("explicit broker port on the explicit S3 gRPC port not rejected: %v", err)
+	}
+}
+
 func TestMiniListsMqBrokerOnlyWhenRunning(t *testing.T) {
 	oldS3, oldBroker, oldIp, oldPort := *miniEnableS3, *miniEnableMqBroker, *miniIp, *miniMqBrokerOptions.port
 	defer func() {
