@@ -326,3 +326,19 @@ func TestReadFromDiskByOffsetReadsLegacyFiles(t *testing.T) {
 		t.Errorf("read %v from the last offset", got)
 	}
 }
+
+// A directory written under clock skew holds a file sorting before files with
+// lower offsets; reading by offset still finds that file.
+func TestReadFromDiskByOffsetFindsAFileSortingBeforeLowerOffsets(t *testing.T) {
+	const files = 2 * logFileIndexStride
+	volume := serveChunks(t, map[string][]byte{})
+	skewed := offsetLogFiles(t, volume, files, 1, false)[0]
+	skewed.Name = topic.LogFileName(time.Date(2026, 11, 30, 9, 0, 0, 0, time.UTC), 2*files)
+	_, client := serveFiler(t, volume, append(offsetLogFiles(t, volume, 0, files, false), skewed)...)
+	read := testPartitionReader(client)
+
+	// read in name order, so the skewed file comes first
+	if got := readOffsets(t, read, 0); !slices.Equal(slices.Sorted(slices.Values(got)), offsetsFrom(0, 2*files+2)) {
+		t.Errorf("read %d offsets from 0, want %d", len(got), 2*files+2)
+	}
+}

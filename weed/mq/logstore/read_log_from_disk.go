@@ -256,8 +256,7 @@ func GenLogOnDiskReadFunc(filerClient filer_pb.FilerClient, t topic.Topic, p top
 				t.Name, p, startOffset)
 		}
 
-		// OPTIMIZATION: For offset-based reads, collect all files with their offset ranges first
-		// Then use binary search to find the right file, and skip files that don't contain the offset
+		// For offset-based reads, skip files whose offset range ends before the offset
 		var candidateFiles []*filer_pb.Entry
 		var foundStartFile bool
 		var listed []*filer_pb.Entry
@@ -330,38 +329,6 @@ func GenLogOnDiskReadFunc(filerClient filer_pb.FilerClient, t topic.Topic, p top
 		if len(candidateFiles) == 0 {
 			glog.V(2).Infof("no files found in %s", partitionDir)
 			return startPosition, isDone, nil
-		}
-
-		// OPTIMIZATION: For offset-based reads with many files, use binary search to find start file
-		if isOffsetBased && len(candidateFiles) > 10 {
-			// Binary search to find the first file that might contain our offset
-			left, right := 0, len(candidateFiles)-1
-			startIdx := 0
-
-			for left <= right {
-				mid := (left + right) / 2
-				entry := candidateFiles[mid]
-
-				fileMinOffset, fileMaxOffset, ok := logFileOffsets(entry)
-				if !ok {
-					break
-				}
-				if startOffset < fileMinOffset {
-					// Our offset is before this file, search left
-					right = mid - 1
-				} else if startOffset > fileMaxOffset {
-					// Our offset is after this file, search right
-					left = mid + 1
-					startIdx = left
-				} else {
-					// Found the file containing our offset
-					startIdx = mid
-					break
-				}
-			}
-
-			// Process files starting from the found index
-			candidateFiles = candidateFiles[startIdx:]
 		}
 
 		// Second pass: process the filtered files
