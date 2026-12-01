@@ -191,7 +191,7 @@ func TestLeaderStoresAndSealsWhenItLosesItsFollower(t *testing.T) {
 	f.mu.Lock()
 	for path, entry := range f.entries {
 		if d, name := util.FullPath(path).DirAndName(); d == dir && name != topic.PartitionFenceName {
-			stored.Add(entry.Extended)
+			stored.Add(entry)
 		}
 	}
 	f.mu.Unlock()
@@ -263,7 +263,7 @@ func storedRanges(f *fencingFiler, dir string) (stored []string) {
 	for path, entry := range f.entries {
 		if d, name := util.FullPath(path).DirAndName(); d == dir && name != topic.PartitionFenceName {
 			var r mq.OffsetRange
-			r.Add(entry.Extended)
+			r.Add(entry)
 			earliest, hwm := r.Bounds()
 			stored = append(stored, fmt.Sprintf("%d-%d", earliest, hwm-1))
 		}

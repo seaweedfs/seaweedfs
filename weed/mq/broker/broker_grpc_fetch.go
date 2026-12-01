@@ -2,11 +2,13 @@ package broker
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/mq/topic"
 	"github.com/seaweedfs/seaweedfs/weed/pb/mq_pb"
+	"github.com/seaweedfs/seaweedfs/weed/util/log_buffer"
 )
 
 // FetchMessage implements Kafka-style stateless message fetching
@@ -121,8 +123,18 @@ func (b *MessageQueueBroker) FetchMessage(ctx context.Context, req *mq_pb.FetchM
 			nextOffset, endOfPartition, localPartition.LogBuffer.GetLogStartOffset())
 	}
 
+	if errors.Is(err, log_buffer.ErrOffsetOutOfRange) {
+		glog.V(1).Infof("[FetchMessage] %s/%s partition=%v: %v", t.Namespace, t.Name, partition, err)
+		return &mq_pb.FetchMessageResponse{
+			HighWaterMark:  highWaterMark,
+			LogStartOffset: localPartition.LogBuffer.GetLogStartOffset(),
+			NextOffset:     requestedOffset,
+			Error:          err.Error(),
+			ErrorCode:      BrokerErrorOffsetOutOfRange,
+		}, nil
+	}
 	if err != nil {
-		// Offsets below the buffer are on disk, so a failed read is never out of range; retry at the same offset.
+		// Any other failed read is retried at the same offset.
 		glog.Errorf("[FetchMessage] %s/%s partition=%v read at offset %d: %v", t.Namespace, t.Name, partition, requestedOffset, err)
 		return &mq_pb.FetchMessageResponse{
 			HighWaterMark:  highWaterMark,

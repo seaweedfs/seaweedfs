@@ -2,6 +2,7 @@ package broker
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"io"
 	"net"
@@ -149,6 +150,10 @@ func (f *fencingFiler) apply(req *filer_pb.ObjectTransactionRequest) *filer_pb.O
 		}
 	}
 	for _, m := range req.Mutations {
+		if m.Type == filer_pb.ObjectMutation_DELETE {
+			delete(f.entries, string(util.NewFullPath(m.Directory, m.Name)))
+			continue
+		}
 		stored := proto.Clone(m.Entry).(*filer_pb.Entry)
 		// the filer fills in attributes the writer did not send
 		stored.Attributes.Inode = 4242
@@ -177,6 +182,21 @@ func (f *fencingFiler) put(path string, entry *filer_pb.Entry) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.entries[path] = entry
+}
+
+// putLogFile stores a flushed window of the test partition holding offsets minOffset..maxOffset.
+func (f *fencingFiler) putLogFile(start time.Time, minOffset, maxOffset int64, flushedAt time.Time) string {
+	name := topic.LogFileName(start, minOffset)
+	f.put(topic.PartitionDir(fenceTestTopic, fenceTestPartition)+"/"+name, &filer_pb.Entry{
+		Name:       name,
+		Chunks:     []*filer_pb.FileChunk{{FileId: "3,01637037d6", Size: 4}},
+		Attributes: &filer_pb.FuseAttributes{FileSize: 4, Crtime: flushedAt.Unix(), Mtime: flushedAt.Unix()},
+		Extended: map[string][]byte{
+			mq.ExtendedAttrOffsetMin: binary.BigEndian.AppendUint64(nil, uint64(minOffset)),
+			mq.ExtendedAttrOffsetMax: binary.BigEndian.AppendUint64(nil, uint64(maxOffset)),
+		},
+	})
+	return name
 }
 
 func newFencingFiler(t *testing.T) (*fencingFiler, *MessageQueueBroker) {

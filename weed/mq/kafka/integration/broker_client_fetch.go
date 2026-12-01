@@ -56,10 +56,13 @@ func (bc *BrokerClient) FetchMessagesStateless(ctx context.Context, topic string
 		return nil, fmt.Errorf("FetchMessage RPC failed: %v", err)
 	}
 
-	// The caller retries at startOffset; LogStartOffset is only the start of the broker's memory, not of the partition.
+	// The caller retries at startOffset, or resets the consumer when the offset is out of range.
 	if resp.Error != "" {
-		if MapBrokerErrorToKafka(resp.ErrorCode) == kafkaErrorCodeKafkaStorageError {
+		switch MapBrokerErrorToKafka(resp.ErrorCode) {
+		case kafkaErrorCodeKafkaStorageError:
 			return nil, fmt.Errorf("%w: broker error: %s (code=%d)", ErrKafkaStorageError, resp.Error, resp.ErrorCode)
+		case kafkaErrorCodeOffsetOutOfRange:
+			return nil, fmt.Errorf("%w: broker error: %s (code=%d, log start %d)", ErrOffsetOutOfRange, resp.Error, resp.ErrorCode, resp.LogStartOffset)
 		}
 		return nil, fmt.Errorf("broker error: %s (code=%d)", resp.Error, resp.ErrorCode)
 	}

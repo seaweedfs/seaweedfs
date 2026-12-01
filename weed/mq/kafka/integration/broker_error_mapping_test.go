@@ -13,7 +13,7 @@ func TestMapBrokerErrorToKafka(t *testing.T) {
 		expectedKafka   int16
 	}{
 		{"No error", 0, kafkaErrorCodeNone},
-		{"Unknown server error", 1, kafkaErrorCodeUnknownServerError},
+		{"Unknown server error", 1, -1},
 		{"Topic not found", 2, kafkaErrorCodeUnknownTopicOrPartition},
 		{"Partition not found", 3, kafkaErrorCodeUnknownTopicOrPartition},
 		{"Not leader or follower", 6, kafkaErrorCodeNotLeaderOrFollower},
@@ -27,11 +27,12 @@ func TestMapBrokerErrorToKafka(t *testing.T) {
 		{"Invalid partitions", 37, kafkaErrorCodeInvalidPartitions},
 		{"Invalid config", 40, kafkaErrorCodeInvalidConfig},
 		{"Storage error", 56, kafkaErrorCodeKafkaStorageError},
-		{"Publisher not found", 100, kafkaErrorCodeUnknownServerError},
+		{"Offset out of range", 104, 1},
+		{"Publisher not found", 100, -1},
 		{"Connection failed", 101, kafkaErrorCodeNetworkException},
 		{"Follower connection failed", 102, kafkaErrorCodeNetworkException},
 		{"Generation ended", 103, kafkaErrorCodeNotLeaderOrFollower},
-		{"Unknown error code", 999, kafkaErrorCodeUnknownServerError},
+		{"Unknown error code", 999, -1},
 	}
 
 	for _, tt := range tests {
@@ -157,7 +158,7 @@ func TestParseStringErrorToKafkaCode(t *testing.T) {
 		{"Connection error", "connection failed", kafkaErrorCodeNetworkException},
 		{"Message too large", "message too large", kafkaErrorCodeMessageTooLarge},
 		{"Size error", "size exceeds limit", kafkaErrorCodeMessageTooLarge},
-		{"Unknown error", "some random error", kafkaErrorCodeUnknownServerError},
+		{"Unknown error", "some random error", -1},
 	}
 
 	for _, tt := range tests {
