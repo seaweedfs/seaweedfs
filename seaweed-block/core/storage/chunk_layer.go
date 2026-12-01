@@ -466,7 +466,8 @@ func (l *chunkLayerImpl) OnExtentWrite(lba uint64, lsn uint64) {
 	if l.absent[idx] {
 		l.localBlocks[lba] = true
 		l.presenceVer++
-		if sh := l.shadow; sh != nil && l.chunkLocalLocked(idx) {
+		// On v1.1 the write's own event carries the store's bits (noteMutation).
+		if sh := l.shadow; sh != nil && !sh.v11 && l.chunkLocalLocked(idx) {
 			sh.landed(idx)
 		}
 	}
@@ -552,7 +553,11 @@ func (l *chunkLayerImpl) recoveredLocked(sh *chunkRecordShadow) {
 			continue
 		}
 		cov := "all"
-		if l.absent[idx] {
+		if l.absent[idx] && sh.v11 {
+			// The store's bits (durable, or WAL-backed), never the engine's
+			// view: a fill not yet marked is not local after a crash.
+			cov = localBitsArg(l.s.v3.mapEntries.at(int(idx)).Local)
+		} else if l.absent[idx] {
 			n, total := uint64(0), uint64(0)
 			for i := uint64(0); i < l.chunkBlocks; i++ {
 				b := idx*l.chunkBlocks + i
@@ -686,11 +691,6 @@ func (l *chunkLayerImpl) OnReadMiss(lba uint64) ([]byte, error) {
 // current absence (generation and HEAD ref unchanged). It reports whether
 // it resolved the absence.
 func (l *chunkLayerImpl) fillOnce(ctx context.Context, idx, gen uint64, ref chunkRef) (bool, error) {
-	// current reports whether this fill still belongs to the chunk's present
-	// absence: same generation, same HEAD ref. Caller holds stMu.
-	current := func() bool {
-		return l.absent[idx] && l.absentGen[idx] == gen && l.head.Chunks[idx] == ref
-	}
 	// Read with the end check's lock: a mutation bumps the version after its
 	// dirty-map insert, so one that lands during the fill changes it.
 	l.stMu.Lock()
@@ -702,6 +702,20 @@ func (l *chunkLayerImpl) fillOnce(ctx context.Context, idx, gen uint64, ref chun
 	}
 	if sha256.Sum256(data) != ref.SHA256 || len(data) != int(l.chunkBlocks)*l.blockSize {
 		return false, fmt.Errorf("storage: chunk %d fetch: %w", idx, errChunkContentMismatch)
+	}
+	return l.installFill(idx, gen, version, ref, data)
+}
+
+// installFill installs a fetched, verified chunk version: every block with
+// no newer local version, as long as the fill still belongs to the chunk's
+// current absence (generation and HEAD ref unchanged), and then resolves
+// the absence (the record's Fill). version is the chunk's mutation version
+// read before the fetch. It reports whether it resolved the absence.
+func (l *chunkLayerImpl) installFill(idx, gen, version uint64, ref chunkRef, data []byte) (bool, error) {
+	// current reports whether this fill still belongs to the chunk's present
+	// absence: same generation, same HEAD ref. Caller holds stMu.
+	current := func() bool {
+		return l.absent[idx] && l.absentGen[idx] == gen && l.head.Chunks[idx] == ref
 	}
 	first := idx * l.chunkBlocks
 	for i := uint64(0); i < l.chunkBlocks; i++ {

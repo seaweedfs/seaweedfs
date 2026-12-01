@@ -46,9 +46,11 @@ func shadowDefects(l *chunkLayerImpl) int {
 //     extent directly, and a flushed WAL write does not land that way on v3.
 //     Writing every block and flushing leaves P; a cut of it is a scratch cut
 //     (M1): no Hash, no Commit, no refusal.
-//   - Blocks landing directly (a BASE block) fill the bitmap: P while it is
-//     partial, U on the last block (never all from one block). Mutant (E1b
-//     removed): the chunk stays P.
+//   - Blocks landing directly (a BASE block) fill the bitmap: on v1.0, P
+//     while it is partial, U on the last block (never all from one block);
+//     mutant (E1b removed): the chunk stays P. On v1.1 the engine's bitmap
+//     is never an event's coverage (ChunkStateK3 write_engine_view): the
+//     chunk stays P until the BASE completion's Changed(all).
 func TestShadowWriteCoverageFollowsTheStoreBitmap(t *testing.T) {
 	s, l, _ := lazyFreshVolume(t)
 	const idx = 1
@@ -84,7 +86,7 @@ func TestShadowWriteCoverageFollowsTheStoreBitmap(t *testing.T) {
 	for i := uint64(0); i < ctChunkBlocks; i++ {
 		l.OnExtentWrite(base*ctChunkBlocks+i, 0) // a block landing directly
 		want := chunkkernel.Partial
-		if i == ctChunkBlocks-1 {
+		if i == ctChunkBlocks-1 && !l.shadow.v11 {
 			want = chunkkernel.Unknown
 		}
 		if k := shadowKind(l, base); k != want {
