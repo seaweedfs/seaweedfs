@@ -46,7 +46,9 @@ func (b *MessageQueueBroker) AssignTopicPartitions(c context.Context, request *m
 				b.accessLock.Unlock()
 				return nil, status.Errorf(codes.Unavailable, "broker %s is stopping", b.option.BrokerAddress())
 			}
-			if localPartition == nil {
+			// a follower learns of its partition from the leader's follow stream
+			isLeader := assignment.LeaderBroker == "" || pb.ServerAddress(assignment.LeaderBroker).Equals(b.option.BrokerAddress())
+			if isLeader && localPartition == nil {
 				localPartition, genErr := b.newLeaderPartition(t, partition, assignment)
 				if genErr != nil {
 					b.accessLock.Unlock()
@@ -60,21 +62,6 @@ func (b *MessageQueueBroker) AssignTopicPartitions(c context.Context, request *m
 			}
 		}
 		b.accessLock.Unlock()
-	}
-
-	// if is leader, notify the followers to drain existing topic partition subscriptions
-	if request.IsLeader {
-		for _, brokerPartition := range request.BrokerPartitionAssignments {
-			if follower := brokerPartition.FollowerBroker; follower != "" {
-				err := pb.WithBrokerGrpcClient(false, follower, b.grpcDialOption, func(client mq_pb.SeaweedMessagingClient) error {
-					_, err := client.AssignTopicPartitions(context.Background(), request)
-					return err
-				})
-				if err != nil {
-					return ret, err
-				}
-			}
-		}
 	}
 
 	return ret, nil
@@ -91,15 +78,10 @@ func (b *MessageQueueBroker) assignTopicPartitionsToBrokers(ctx context.Context,
 			defer wg.Done()
 			if doCreateErr := b.withBrokerClient(false, pb.ServerAddress(bpa.LeaderBroker), func(client mq_pb.SeaweedMessagingClient) error {
 				_, doCreateErr := client.AssignTopicPartitions(ctx, &mq_pb.AssignTopicPartitionsRequest{
-					Topic: t,
-					BrokerPartitionAssignments: []*mq_pb.BrokerPartitionAssignment{
-						{
-							Partition: bpa.Partition,
-							Epoch:     bpa.Epoch,
-						},
-					},
-					IsLeader:   true,
-					IsDraining: !isAdd,
+					Topic:                      t,
+					BrokerPartitionAssignments: []*mq_pb.BrokerPartitionAssignment{bpa},
+					IsLeader:                   true,
+					IsDraining:                 !isAdd,
 				})
 				if doCreateErr != nil {
 					if !isAdd {
