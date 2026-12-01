@@ -372,8 +372,10 @@ func openWALStoreV3File(path string, f *os.File, requireMap bool, opts WALStoreO
 		_ = f.Close()
 		return nil, err
 	}
-	// Side files are discarded only by an open that selected a slot: a store
-	// it refuses (a newer format, an invalid descriptor) is left as it was.
+	// Side files are discarded only by an open that selected a slot: an open
+	// refused at slot selection (a newer format, no valid descriptor) leaves
+	// the directory as it was. A later refusal (a corrupt map) may follow the
+	// discard, as before.
 	if !creating {
 		if err := discardCutCOWFiles(path); err != nil {
 			_ = f.Close()
