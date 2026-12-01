@@ -4,6 +4,7 @@ Seaweed Block release notes use narrow product claims. Each alpha version names
 what a user or reviewer can actually run, what QA evidence backs it, and what
 is still outside the supported boundary.
 
+- [v1.0.2](v1.0.2.md)
 - [v1.0.1](v1.0.1.md)
 - [v1.0.0](v1.0.0.md)
 - [Cleaning changes in v1.0.1](cleaning-convergence.md)
