@@ -216,6 +216,38 @@ func TestExportedHandlesRecordKeepsNewestRegistrations(t *testing.T) {
 	}
 }
 
+func TestExportedHandlesRegisterThePathARaceRenameMoved(t *testing.T) {
+	kv := &fakeKv{values: map[string][]byte{}}
+	h := newExportedHandlesForTest(kv, 1, time.Minute)
+	var mu sync.Mutex
+	current := util.FullPath("/buckets/new.txt")
+	h.currentPath = func(uint64) util.FullPath {
+		mu.Lock()
+		defer mu.Unlock()
+		return current
+	}
+
+	// The opener read the path before a rename moved it, and the rename found
+	// the handle before it was registered.
+	h.RememberPath(7, "/buckets/new.txt")
+	h.AcquireHandle(7, "/buckets/old.txt")
+	kv.waitFor(t, 7, "/buckets/new.txt")
+
+	// A later opener that read the old path cannot move the record back.
+	h.RememberPath(7, "/buckets/old.txt")
+	mu.Lock()
+	current = "/buckets/renamed.txt"
+	mu.Unlock()
+	h.RememberPath(7, "/buckets/renamed.txt")
+	kv.waitFor(t, 7, "/buckets/renamed.txt")
+
+	mu.Lock()
+	current = ""
+	mu.Unlock()
+	h.RememberPath(7, "/buckets/unlinked.txt")
+	kv.waitFor(t, 7, "/buckets/unlinked.txt")
+}
+
 func TestExportedHandlesGetPathSkipsRegistrationsOutsideTheRoot(t *testing.T) {
 	kv := &fakeKv{values: map[string][]byte{}}
 	newExportedHandlesForTest(kv, 1, time.Minute).AcquireHandle(7, "/a/x.txt")
