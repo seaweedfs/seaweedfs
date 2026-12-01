@@ -28,21 +28,22 @@ var (
 // Owner is an executor incarnation token, never a client credential. The
 // transport must project the public answer rather than marshal this record.
 type SnapshotOperation struct {
-	Version      int             `json:"version"`
-	Revision     uint64          `json:"revision"`
-	Sequence     uint64          `json:"sequence"`
-	VolumeID     layout.VolumeID `json:"volume_id"`
-	ID           string          `json:"id"`
-	Verb         string          `json:"verb"`
-	Name         string          `json:"name"`
-	Fingerprint  string          `json:"fingerprint"`
-	Instance     string          `json:"instance"`
-	Owner        string          `json:"owner"`
-	State        string          `json:"state"`
-	Result       json.RawMessage `json:"result,omitempty"`
-	ErrorStatus  int             `json:"error_status,omitempty"`
-	ErrorMessage string          `json:"error_message,omitempty"`
-	ErrorCode    string          `json:"error_code,omitempty"`
+	Version          int             `json:"version"`
+	Revision         uint64          `json:"revision"`
+	Sequence         uint64          `json:"sequence"`
+	VolumeID         layout.VolumeID `json:"volume_id"`
+	ID               string          `json:"id"`
+	Verb             string          `json:"verb"`
+	Name             string          `json:"name"`
+	Fingerprint      string          `json:"fingerprint"`
+	TargetGeneration *uint64         `json:"target_generation,omitempty"`
+	Instance         string          `json:"instance"`
+	Owner            string          `json:"owner"`
+	State            string          `json:"state"`
+	Result           json.RawMessage `json:"result,omitempty"`
+	ErrorStatus      int             `json:"error_status,omitempty"`
+	ErrorMessage     string          `json:"error_message,omitempty"`
+	ErrorCode        string          `json:"error_code,omitempty"`
 }
 
 const (
@@ -77,6 +78,13 @@ func (op SnapshotOperation) validate() error {
 	}
 	if err := layout.CheckSnapshot(op.Name, layout.SnapshotMeta{}); err != nil {
 		return err
+	}
+	if op.Verb == "delete" {
+		if op.TargetGeneration == nil || op.Fingerprint != snapshotDeleteFingerprint(op.Name, *op.TargetGeneration) {
+			return fmt.Errorf("%w: delete target does not match intent", layout.ErrCorrupt)
+		}
+	} else if op.TargetGeneration != nil {
+		return fmt.Errorf("%w: create receipt carries delete target", layout.ErrCorrupt)
 	}
 	if len(op.Result) > 4096 || len(op.ErrorCode) > 128 || len(op.ErrorMessage) > 512 {
 		return fmt.Errorf("%w: operation outcome exceeds bound", layout.ErrCorrupt)
@@ -125,7 +133,12 @@ func (s *LayoutStore) operationEntry(op SnapshotOperation) (*filerpb.Entry, erro
 // CreateSnapshotOperation writes intent before the caller may do snapshot work.
 // An exclusive create losing to the same intent returns that durable record;
 // it never resets a running worker or an original terminal answer.
+// Delete admission uses AdmitSnapshotDeleteOperation to bind its target.
 func (s *LayoutStore) CreateSnapshotOperation(ctx context.Context, id, verb, name, fingerprint string) (SnapshotOperation, bool, error) {
+	return s.createSnapshotOperation(ctx, id, verb, name, fingerprint)
+}
+
+func (s *LayoutStore) createSnapshotOperation(ctx context.Context, id, verb, name, fingerprint string, targetGeneration ...uint64) (SnapshotOperation, bool, error) {
 	key, err := operationKey(id, verb)
 	if err != nil {
 		return SnapshotOperation{}, false, err
@@ -136,7 +149,10 @@ func (s *LayoutStore) CreateSnapshotOperation(ctx context.Context, id, verb, nam
 	}
 	intent := operationIntent(name, fingerprint)
 	// Validate the entire intent before allocating durable capacity.
-	probe := s.newOperationReceipt(operationSlot{sequence: 1, key: key, intent: intent}, id, verb, name, fingerprint)
+	if len(targetGeneration) > 1 {
+		return SnapshotOperation{}, false, ErrSnapshotOperationIntent
+	}
+	probe := s.newOperationReceipt(operationSlot{sequence: 1, key: key, intent: intent}, id, verb, name, fingerprint, targetGeneration...)
 	if _, err := s.operationEntry(probe); err != nil {
 		return SnapshotOperation{}, false, err
 	}
@@ -176,7 +192,7 @@ func (s *LayoutStore) CreateSnapshotOperation(ctx context.Context, id, verb, nam
 			if err := s.cleanOperationOrphans(ctx, idx); err != nil {
 				return SnapshotOperation{}, false, err
 			}
-			op, err = s.createOperationReceipt(ctx, slot, id, verb, name, fingerprint)
+			op, err = s.createOperationReceipt(ctx, slot, id, verb, name, fingerprint, targetGeneration...)
 			return op, false, err
 		}
 		var retired uint64
@@ -228,7 +244,7 @@ func (s *LayoutStore) CreateSnapshotOperation(ctx context.Context, id, verb, nam
 				return SnapshotOperation{}, false, err
 			}
 		}
-		op, err := s.createOperationReceipt(ctx, slot, id, verb, name, fingerprint)
+		op, err := s.createOperationReceipt(ctx, slot, id, verb, name, fingerprint, targetGeneration...)
 		return op, err == nil, err
 	}
 }
@@ -308,16 +324,21 @@ func (s *LayoutStore) readOperationReceipt(ctx context.Context, slot operationSl
 	return op, true, nil
 }
 
-func (s *LayoutStore) newOperationReceipt(slot operationSlot, id, verb, name, fingerprint string) SnapshotOperation {
+func (s *LayoutStore) newOperationReceipt(slot operationSlot, id, verb, name, fingerprint string, targetGeneration ...uint64) SnapshotOperation {
 	instance := s.operationInstance(slot.sequence)
-	return SnapshotOperation{Version: 1, Revision: 1, Sequence: slot.sequence, VolumeID: s.id, ID: id, Verb: verb, Name: name, Fingerprint: fingerprint, Owner: instance, Instance: instance, State: "accepted"}
+	op := SnapshotOperation{Version: 1, Revision: 1, Sequence: slot.sequence, VolumeID: s.id, ID: id, Verb: verb, Name: name, Fingerprint: fingerprint, Owner: instance, Instance: instance, State: "accepted"}
+	if len(targetGeneration) == 1 {
+		generation := targetGeneration[0]
+		op.TargetGeneration = &generation
+	}
+	return op
 }
 
-func (s *LayoutStore) createOperationReceipt(ctx context.Context, slot operationSlot, id, verb, name, fingerprint string) (SnapshotOperation, error) {
+func (s *LayoutStore) createOperationReceipt(ctx context.Context, slot operationSlot, id, verb, name, fingerprint string, targetGeneration ...uint64) (SnapshotOperation, error) {
 	if operationIntent(name, fingerprint) != slot.intent {
 		return SnapshotOperation{}, ErrSnapshotOperationIntent
 	}
-	op := s.newOperationReceipt(slot, id, verb, name, fingerprint)
+	op := s.newOperationReceipt(slot, id, verb, name, fingerprint, targetGeneration...)
 	e, err := s.operationEntry(op)
 	if err != nil {
 		return SnapshotOperation{}, err

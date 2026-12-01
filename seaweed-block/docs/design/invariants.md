@@ -601,6 +601,13 @@ stateDiagram-v2
 
 ### M9 operation-receipt refinement (implementation in progress)
 
+Delete admission fixes the target's publishing generation in its durable
+receipt and canonical intent commitment (SnapDelete rows 241–245). A retained
+receipt is read before resolving the name; a torn admission may re-resolve only
+to verify the same committed target. The resolver must finish the legacy stamp
+before returning an entry generation. The catalog/kernel target-qualified
+removal and legacy-stamp callers are not wired yet; delete rows remain STUB.
+
 A request ID and canonical intent identify a durable receipt under the immutable
 volume directory. A compact CAS index admits at most 4096 sequences and binds
 each request key to its full intent commitment. Each 73-byte slot carries a
@@ -1310,6 +1317,8 @@ Notes:
 | `INV-SNAP-OP-TERMINAL-FLAG-001` | A receipt's terminal outcome persists before its index terminal flag; a lagging flag is recoverable, and a rejected receipt write cannot make the slot retirable. | M9 terminal eligibility | `AdvanceSnapshotOperation`, `flagTerminalOperation` | `TestSnapshotOperationTerminalFlagNeverLeadsReceipt` | SnapOps.TermFlag; flag_leads mutation, rows 231–240 | STUB |
 | `INV-SNAP-OP-ORPHAN-001` | A receipt without an indexed sequence never answers or supplies an incarnation; retrying a torn replacement collects the orphan without another admission. | M9 receipt recovery | `readOperationIndex`, `cleanOperationOrphans`, sequence-qualified receipt names | `TestSnapshotOperationOrphanIsNeverAnsweredOrAdopted` | SnapOps.GC/Poll; adopt_orphan/trust_orphan mutations, rows 231–240 | STUB |
 | `INV-SNAP-OP-ISSUED-HANDLE-001` | A queued worker or provider-error recovery answers only its captured instance and sequence; retirement never admits replacement work or returns a reused ID's outcome. | M9 receipt recovery | `chunkControl.snapshotOperationAttempt`, `ReadSnapshotOperationHandle` | `TestSnapshotOperationDelayedFailureCannotAnswerReusedID`, `TestSnapshotOperationRetiredQueuedJobCannotReadmit` | SnapOps.Poll/Start; index-first rows 231–240 | STUB |
+| `INV-SNAP-DELETE-INTENT-001` | A retained delete receipt supplies its original target generation across reopening and resend; admission does not resolve a replacement. A missing receipt may repair only the target committed by its index slot. | M9 delete admission | `LayoutStore.AdmitSnapshotDeleteOperation` (catalog/kernel wiring pending) | `TestSnapshotDeleteAdmissionResumeNeverResolvesReplacement`, `TestSnapshotDeleteTornAdmissionRejectsReplacementTarget` | SnapDelete.Send; rows 241–245 | STUB |
+| `INV-SNAP-DELETE-TARGET-001` | A delete receipt's full-width target generation matches its canonical intent fingerprint and the index commitment; changing either the field alone or the field and fingerprint refuses. | M9 delete intent encoding | `SnapshotOperation.validate`, `readOperationReceipt` | `TestSnapshotDeleteTargetIsFullWidthAndBoundByIntent` | SnapDelete.Admit; rows 241–245 | STUB |
 | `INV-SNAP-OP-REBUILD-001` | A missing indexed receipt with a matching HEAD binding reconstructs its original success without another cut; retirement of that settled receipt does not block snapshot removal. | M9 receipt settlement / removal | `SettleSnapshotOperationFromHead`, `GuardSnapshotOperations`, binding sequence/fingerprint | `TestSnapshotOperationBoundReceiptCanBeRebuiltAndRetiredBeforeRemoval` | SnapOps.Send/Settle/Delete; rows 231–240 | STUB |
 | `INV-SNAP-OP-ORIGINAL-001` | Within the retained operation window, retrying a snapshot create returns its original outcome after control, catalog or retention removal, and after name reuse; it performs no new cut or HEAD write. | M9 operation replay (planned) | `chunkControl.Snapshot`, shared HEAD/receipt guard, process-owned executor and compact index | `TestSnapshotOperationRetryAfterRemovalKeepsOriginalOutcome`, `TestSnapshotOperationOldIDDoesNotAliasReusedName` (`core/host/volume/snapshot_operation_red_test.go`) | SnapOps.Send/Publish/Delete; rows 211–219 (first red tranche only) | STUB |
 | `INV-SNAP-OP-FINGERPRINT-001` | A retained operation ID reused with changed snapshot intent refuses before any cut or HEAD write. | M9 operation admission (planned) | `CreateSnapshotOperation` canonical fingerprint; create executor wired; delete executor pending | `TestSnapshotOperationSameIDChangedIntentRefusesBeforeWrite` (`core/host/volume/snapshot_operation_red_test.go`) | SnapOps.Send; rows 211–219 | STUB |

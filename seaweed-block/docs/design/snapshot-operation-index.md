@@ -79,3 +79,29 @@ multiply those allocations and CAS conflicts may require another attempt. No
 native latency, peak-heap or whole-unit qualification is claimed by this design
 note. Receipt bytes are not copied en masse at each transition. Asynchronous
 catalog delete and native interruption qualification remain separate unit work.
+
+## Delete target admission (development, not activated)
+
+`AdmitSnapshotDeleteOperation` reads the indexed delete receipt before invoking
+its target resolver. A retained pending or terminal receipt preserves the
+original target and result, including across a new LayoutStore on another host.
+Changed names refuse before resolution. Only new admission or a torn indexed
+slot without its file resolves the entry again. The slot's existing full intent
+commitment rejects a different generation during torn-file repair.
+
+Delete receipts add `target_generation` as an explicit uint64 intent fact.
+Their canonical SHA-256 fingerprint covers a fixed kind, name and generation;
+the compact index's full intent commitment covers that name and fingerprint.
+Field-only changes fail receipt validation; changing the fingerprint too fails
+the index commitment. Create receipts omit the field and keep their bytes.
+The index remains a 48-byte header and 73-byte slots. Delete receipt bodies gain
+one bounded scalar; no history or root list is copied into the index.
+
+The resolver must return the entry's persisted publishing generation after the
+legacy stamping write; zero denotes initial absence and is retained as such.
+A later executor must record the initial-not-found refusal, while an admitted
+nonzero target that has since disappeared succeeds without removing anything.
+This low-level admission API does not execute a delete, start a daemon, stamp
+HEAD, or claim crash/legacy integration qualification. Catalog and CLI callers,
+V8's universal publishing-generation field, the target-qualified HEAD CAS and
+its legacy stamp controls remain owed. The corresponding ledger rows are STUB.

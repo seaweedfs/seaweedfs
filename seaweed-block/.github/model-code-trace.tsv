@@ -139,3 +139,4 @@ core/host/volume/chunk_control.go	SnapOps.Start
 cmd/sw-block/snapshot_operation.go	SnapOps.Send
 core/host/volume/snapshot_operation.go	SnapOps.Start
 cmd/blockvolume/snapshot_operation_shutdown.go	SnapOps.Stall
+core/frontend/chunkstore/snapshot_delete_operation.go	SnapDelete.Send
