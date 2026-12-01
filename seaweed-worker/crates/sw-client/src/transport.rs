@@ -524,6 +524,17 @@ impl VolumeTransport for HttpTransport {
     }
 }
 
+/// The header in which an upload carries the CRC32C of its bytes, which the
+/// volume server checks before storing them (Go's needle.ContentCrc32cHeader).
+pub const CONTENT_CRC32C_HEADER: &str = "X-Seaweed-Content-Crc32c";
+
+/// The [`CONTENT_CRC32C_HEADER`] value for `data`: the base64 of its CRC32C,
+/// big-endian, as Go's needle.ContentCrc32c writes it.
+pub fn content_crc32c(data: &[u8]) -> String {
+    use base64::Engine;
+    base64::engine::general_purpose::STANDARD.encode(crc32c::crc32c(data).to_be_bytes())
+}
+
 impl HttpTransport {
     async fn upload(
         &self,
@@ -539,6 +550,7 @@ impl HttpTransport {
             url.push_str("?fsync=true");
         }
         let size = data.len() as u64;
+        let crc32c = content_crc32c(&data);
         let part = reqwest::multipart::Part::stream_with_length(data, size)
             .file_name(filename.to_string());
         let form = reqwest::multipart::Form::new().part("file", part);
@@ -546,6 +558,7 @@ impl HttpTransport {
             .http
             .post(&url)
             .timeout(self.write_timeout)
+            .header(CONTENT_CRC32C_HEADER, crc32c)
             .multipart(form);
         if !auth.is_empty() {
             req = req.header(AUTHORIZATION, format!("BEARER {auth}"));
@@ -965,6 +978,39 @@ AAAA
             server.await.unwrap(),
             ["POST /7,abc?fsync=true HTTP/1.1", "POST /7,abc HTTP/1.1"]
         );
+    }
+
+    /// An upload carries the CRC32C of its bytes for the volume server to
+    /// check, in the form Go writes it.
+    #[tokio::test]
+    async fn upload_carries_the_crc32c_of_its_bytes() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = vec![0; 4096];
+            let length = socket.read(&mut request).await.unwrap();
+            let request = String::from_utf8_lossy(&request[..length]).to_string();
+            socket
+                .write_all(
+                    b"HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .unwrap();
+            request
+                .lines()
+                .find_map(|line| {
+                    line.strip_prefix("x-seaweed-content-crc32c: ")
+                        .map(str::to_string)
+                })
+                .unwrap_or_default()
+        });
+        HttpTransport::new()
+            .write(&address, "7,abc", "", "k", Bytes::from_static(b"hello"))
+            .await
+            .unwrap();
+        assert_eq!(server.await.unwrap(), content_crc32c(b"hello"));
+        assert_eq!(content_crc32c(b"hello"), "mnG7TA==");
     }
 
     /// A write that never reached the server (connection refused) is a plain
