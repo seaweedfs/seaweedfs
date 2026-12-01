@@ -188,10 +188,14 @@ func (bc *BrokerClient) GetPartitionLogStartOffset(ctx context.Context, topic st
 }
 
 // fetchMessage reads from the partition's leader, which holds its unflushed messages.
+// A leader that is gone or no longer has the partition drops the cached assignment.
 func (bc *BrokerClient) fetchMessage(ctx context.Context, leader string, req *mq_pb.FetchMessageRequest) (resp *mq_pb.FetchMessageResponse, err error) {
 	err = bc.withLeaderClient(leader, func(client mq_pb.SeaweedMessagingClient) error {
 		resp, err = client.FetchMessage(ctx, req)
 		return err
 	})
+	if ctx.Err() == nil && (err != nil || resp.ErrorCode == 1) {
+		bc.invalidatePartitionAssignment(req.Topic.GetName())
+	}
 	return resp, err
 }

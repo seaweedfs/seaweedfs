@@ -292,3 +292,22 @@ func TestFetchReadsFromPartitionLeader(t *testing.T) {
 		t.Fatalf("got high water mark %d, want the leader's 7", hwm)
 	}
 }
+
+func TestFetchLooksUpALeaderThatLostThePartition(t *testing.T) {
+	gatewayBroker := startPublishBroker(t, &publishBroker{})
+	oldLeader := startPublishBroker(t, &publishBroker{})
+	gatewayBroker.setLeader(oldLeader.addr)
+	bc := newPublishTestClient(t, gatewayBroker.addr)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if _, err := bc.GetPartitionHighWaterMark(ctx, "events", 0); err != nil {
+		t.Fatalf("read from the first leader: %v", err)
+	}
+	gatewayBroker.setLeader(gatewayBroker.addr)
+	oldLeader.setLeader(gatewayBroker.addr)
+	bc.GetPartitionHighWaterMark(ctx, "events", 0)
+	if hwm, err := bc.GetPartitionHighWaterMark(ctx, "events", 0); err != nil || hwm != 7 {
+		t.Fatalf("read after the leader moved: hwm %d, err %v", hwm, err)
+	}
+}
