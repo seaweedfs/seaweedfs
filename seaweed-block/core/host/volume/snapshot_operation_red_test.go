@@ -218,6 +218,14 @@ func testSnapshotLostPublicationRemoval(t *testing.T, door string, readmit bool)
 	if !errors.Is(firstErr, context.Canceled) || published == nil {
 		t.Fatalf("fault did not lose a published answer: published=%v err=%v", published != nil, firstErr)
 	}
+	receiptStore, storeErr := cat.Store(f.Ref)
+	if storeErr != nil {
+		t.Fatal(storeErr)
+	}
+	receipt, found, readErr := receiptStore.ReadSnapshotOperation(ctx, req.RequestID, "create")
+	if readErr != nil || !found || receipt.State != "stalled" {
+		t.Fatalf("lost-answer attempt did not persist a nonterminal stall: found=%v state=%q err=%v", found, receipt.State, readErr)
+	}
 	original := chunkstore.SnapshotInfoFromHead("v1", "daily", *published)
 	if readmit {
 		// This separate control settles via a successful re-admission first.
@@ -261,5 +269,75 @@ func testSnapshotLostPublicationRemoval(t *testing.T, door string, readmit bool)
 	after, found, readErr := cat.ReadHead(ctx, f.Ref)
 	if err != nil || readErr != nil || !found || !sameSnapshotOutcome(original, again) || !reflect.DeepEqual(before, after) {
 		t.Fatalf("published/readmitted/removed operation ran another cut or lost its outcome: original=%+v retry=%+v err=%v readErr=%v HEAD gen %d -> %d", original, again, err, readErr, before.Gen, after.Gen)
+	}
+}
+
+func TestSnapshotOperationMissingHeadRefusesBeforeIntent(t *testing.T) {
+	ctx := context.Background()
+	dp, f, _, _ := limitVolume(t)
+	if err := f.Filer.DeleteEntry(ctx, "/provider-test/"+f.Ref.Dir(), layout.HeadName, nil); err != nil {
+		t.Fatal(err)
+	}
+	_, err := NewChunkControl(dp, f.Catalog, f.Ref).Snapshot(ctx, "v1", ChunkSnapshotRequest{Name: "daily", RequestID: "missing-head"})
+	if !errors.Is(err, layout.ErrHeadAbsent) {
+		t.Fatalf("absent HEAD must refuse: %v", err)
+	}
+	st, err := f.Catalog.Store(f.Ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, found, err := st.ReadSnapshotOperation(ctx, "missing-head", "create"); err != nil || found {
+		t.Fatalf("absent HEAD admitted an intent: found=%v err=%v", found, err)
+	}
+}
+
+func TestSnapshotOperationEquivalentEmptyLabelsReplayOriginal(t *testing.T) {
+	ctx := context.Background()
+	dp, f, _, head := limitVolume(t)
+	ctl := NewChunkControl(dp, f.Catalog, f.Ref)
+	req := ChunkSnapshotRequest{Name: "daily", RequestID: "canonical-intent"}
+	original, err := ctl.Snapshot(ctx, "v1", req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := head()
+	req.Labels = map[string]string{}
+	req.Consistency = "crash"
+	again, err := ctl.Snapshot(ctx, "v1", req)
+	if err != nil || !sameSnapshotOutcome(original, again) || !reflect.DeepEqual(before, head()) {
+		t.Fatalf("equivalent default intent changed identity: err=%v original=%+v replay=%+v", err, original, again)
+	}
+}
+
+func TestSnapshotOperationNameConflictRemainsRefusedAfterRemoval(t *testing.T) {
+	ctx := context.Background()
+	dp, f, _, head := limitVolume(t)
+	ctl := NewChunkControl(dp, f.Catalog, f.Ref)
+	first := ChunkSnapshotRequest{Name: "daily", RequestID: "first-owner"}
+	if _, err := ctl.Snapshot(ctx, "v1", first); err != nil {
+		t.Fatal(err)
+	}
+	conflicting := first
+	conflicting.RequestID = "other-operation"
+	_, err := ctl.Snapshot(ctx, "v1", conflicting)
+	if err == nil {
+		t.Fatal("new operation was answered by another operation's live name")
+	}
+	status, code, _ := chunkErrorCode(err)
+	if code != "snapshot_exists" {
+		t.Fatalf("name conflict code=%s err=%v", code, err)
+	}
+	message := err.Error()
+	if _, err := ctl.DeleteSnapshot(ctx, "v1", "daily"); err != nil {
+		t.Fatal(err)
+	}
+	before := head()
+	_, err = NewChunkControl(dp, f.Catalog, f.Ref).Snapshot(ctx, "v1", conflicting)
+	if err == nil {
+		t.Fatal("terminal refusal became a new create after removal")
+	}
+	againStatus, againCode, _ := chunkErrorCode(err)
+	if againStatus != status || againCode != code || err.Error() != message || !reflect.DeepEqual(before, head()) {
+		t.Fatalf("refusal changed: status=%d/%d code=%s/%s err=%v", status, againStatus, code, againCode, err)
 	}
 }

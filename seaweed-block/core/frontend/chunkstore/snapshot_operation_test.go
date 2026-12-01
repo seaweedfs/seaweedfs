@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/layout"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -75,5 +77,30 @@ func TestSnapshotOperationStallReadmissionFencesOldOwner(t *testing.T) {
 	}
 	if _, err := s.AdvanceSnapshotOperation(ctx, resumed, "succeeded", json.RawMessage(`{"headGen":3}`), ""); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestSnapshotOperationBindingCanonicalRoundTrip(t *testing.T) {
+	ctx := context.Background()
+	_, _, s, _ := cleanFixture(t)
+	h, found, err := s.ReadHead(ctx)
+	if err != nil || !found {
+		t.Fatal(err)
+	}
+	sn := h.Snapshots["s"]
+	sn.Meta.Operation = &layout.SnapshotOperationBinding{ID: "original-op", Instance: strings.Repeat("a", 32), Owner: strings.Repeat("b", 32), Generation: h.Gen, Epoch: h.Epoch}
+	h.Snapshots["s"] = sn
+	h.Version = 1
+	raw, err := h.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	decoded, err := layout.DecodeHead(raw, h.Gen, h.VolumeID)
+	if err != nil || !reflect.DeepEqual(decoded, h) {
+		t.Fatalf("binding did not round-trip: err=%v got=%+v want=%+v", err, decoded, h)
+	}
+	h.Version = 0
+	if _, err := h.Encode(); err == nil {
+		t.Fatal("operation binding accepted under old HEAD format")
 	}
 }

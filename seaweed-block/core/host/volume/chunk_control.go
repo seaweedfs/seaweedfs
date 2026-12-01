@@ -9,6 +9,8 @@ package volume
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -301,6 +303,10 @@ func writeChunkFailure(w http.ResponseWriter, err error) {
 // attempt was also refused or the re-read failed on the remote; otherwise
 // a refused capture reports why it was refused.
 func chunkErrorCode(err error) (int, string, bool) {
+	var remembered *snapshotOperationRefusal
+	if errors.As(err, &remembered) {
+		return remembered.status, remembered.code, false
+	}
 	var ce *chunkstore.CatalogError
 	switch {
 	case errors.Is(err, durable.ErrPlainDetachBusy):
@@ -729,16 +735,139 @@ func (c *chunkControl) Snapshot(ctx context.Context, volumeID string, req ChunkS
 	if !ok {
 		return chunkstore.SnapshotInfo{}, errors.New("chunk snapshot data path is not configured")
 	}
-	// Sample once for this capture. The provider carries this value unchanged in
-	// CommitRequest.Meta; a replay returns the facts already recorded in HEAD.
+	var op chunkstore.SnapshotOperation
+	var store *chunkstore.LayoutStore
+	if req.RequestID != "" {
+		var err error
+		store, err = c.cat.Store(c.volume)
+		if err != nil {
+			return chunkstore.SnapshotInfo{}, err
+		}
+		intent := req
+		intent.RequestID = ""
+		if len(intent.Labels) == 0 {
+			intent.Labels = nil
+		}
+		if intent.Consistency == "" {
+			intent.Consistency = "crash"
+		}
+		raw, err := json.Marshal(intent)
+		if err != nil {
+			return chunkstore.SnapshotInfo{}, err
+		}
+		fingerprint := sha256.Sum256(raw)
+		_, present, headErr := c.cat.ReadHead(ctx, c.volume)
+		if headErr != nil {
+			return chunkstore.SnapshotInfo{}, headErr
+		}
+		if !present {
+			return chunkstore.SnapshotInfo{}, layout.ErrHeadAbsent
+		}
+		op, _, err = store.CreateSnapshotOperation(ctx, req.RequestID, "create", req.Name, hex.EncodeToString(fingerprint[:]))
+		if err != nil {
+			return chunkstore.SnapshotInfo{}, err
+		}
+		if op.State != "succeeded" && op.State != "refused" {
+			// Defence (c): resolve a previous publication before re-admitting work.
+			h, found, readErr := c.cat.ReadHead(ctx, c.volume)
+			if readErr != nil {
+				return chunkstore.SnapshotInfo{}, readErr
+			}
+			if found {
+				for name, sn := range h.Snapshots {
+					if sn.Meta.Operation != nil && sn.Meta.Operation.Instance == op.Instance {
+						op, err = store.SettleSnapshotOperationFromHead(ctx, h, name)
+						if err != nil {
+							return chunkstore.SnapshotInfo{}, err
+						}
+						break
+					}
+				}
+			}
+		}
+		if op.State != "succeeded" && op.State != "refused" {
+			h, found, readErr := c.cat.ReadHead(ctx, c.volume)
+			if readErr != nil {
+				return chunkstore.SnapshotInfo{}, readErr
+			}
+			if !found {
+				return chunkstore.SnapshotInfo{}, layout.ErrHeadAbsent
+			}
+			if sn, named := h.Snapshots[req.Name]; named && (sn.Meta.Operation == nil || sn.Meta.Operation.Instance != op.Instance) {
+				op, err = store.AdvanceSnapshotOperation(ctx, op, "refused", nil, "snapshot_exists", chunkstore.SnapshotOperationFailure{Status: http.StatusConflict, Message: "snapshot name already belongs to another operation"})
+				if err != nil {
+					return chunkstore.SnapshotInfo{}, err
+				}
+			}
+		}
+		if op.State == "succeeded" {
+			var result chunkstore.SnapshotInfo
+			if err := json.Unmarshal(op.Result, &result); err != nil {
+				return result, err
+			}
+			return result, nil
+		}
+		if op.State == "refused" {
+			return chunkstore.SnapshotInfo{}, &snapshotOperationRefusal{status: op.ErrorStatus, code: op.ErrorCode, message: op.ErrorMessage}
+		}
+		if op.State == "accepted" || op.State == "stalled" {
+			op, err = store.AdvanceSnapshotOperation(ctx, op, "running", nil, "")
+			if err != nil {
+				return chunkstore.SnapshotInfo{}, err
+			}
+		}
+	}
 	meta := layout.SnapshotMeta{CreatedNs: time.Now().UnixNano(), Class: req.Class, ExpiresNs: req.ExpiresAtNs, Labels: maps.Clone(req.Labels)}
+	if store != nil {
+		meta.Operation = &layout.SnapshotOperationBinding{ID: op.ID, Instance: op.Instance, Owner: op.Owner}
+	}
 	h, err := p.SnapshotVolume(hostlimit.WithClass(ctx, hostlimit.Urgent), volumeID, req.Name, meta)
 	if err != nil {
+		if store != nil {
+			// Request cancellation stops work, not the durable outcome record. This
+			// joined, bounded cleanup writes only its own receipt, never HEAD.
+			cleanup, stop := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+			status, code, retryable := chunkErrorCode(err)
+			state := "stalled"
+			var detail []chunkstore.SnapshotOperationFailure
+			if !retryable && ctx.Err() == nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+				state = "refused"
+				msg := err.Error()
+				var ce *chunkstore.CatalogError
+				if errors.As(err, &ce) {
+					msg = ce.Detail()
+				}
+				if len(msg) > 512 {
+					msg = "snapshot operation refused (detail exceeds receipt bound)"
+				}
+				detail = []chunkstore.SnapshotOperationFailure{{Status: status, Message: msg}}
+			} else {
+				code = ""
+			}
+			_, writeErr := store.AdvanceSnapshotOperation(cleanup, op, state, nil, code, detail...)
+			stop()
+			if writeErr != nil && !errors.Is(writeErr, chunkstore.ErrSnapshotOperationOwner) && !errors.Is(writeErr, chunkstore.ErrSnapshotOperationTerminal) {
+				return chunkstore.SnapshotInfo{}, errors.Join(err, writeErr)
+			}
+			if state == "refused" && writeErr == nil {
+				return chunkstore.SnapshotInfo{}, &snapshotOperationRefusal{status: status, code: code, message: detail[0].Message, cause: err}
+			}
+		}
 		return chunkstore.SnapshotInfo{}, err
+	}
+	if store != nil {
+		settled, err := store.SettleSnapshotOperationFromHead(ctx, h, req.Name)
+		if err != nil {
+			return chunkstore.SnapshotInfo{}, err
+		}
+		var result chunkstore.SnapshotInfo
+		if err = json.Unmarshal(settled.Result, &result); err != nil {
+			return result, err
+		}
+		return result, nil
 	}
 	return chunkstore.SnapshotInfoFromHead(volumeID, req.Name, h), nil
 }
-
 func (c *chunkControl) ListSnapshots(ctx context.Context, volumeID string, opts chunkstore.ListOptions) ([]chunkstore.SnapshotInfo, string, error) {
 	v, err := c.catalogVolume(volumeID)
 	if err != nil {
@@ -860,3 +989,12 @@ func chunkDetachResponse(volumeID string, r storage.ChunkCutResult, last uint64,
 	}
 	return response, nil
 }
+
+type snapshotOperationRefusal struct {
+	status        int
+	code, message string
+	cause         error
+}
+
+func (e *snapshotOperationRefusal) Error() string { return e.message }
+func (e *snapshotOperationRefusal) Unwrap() error { return e.cause }

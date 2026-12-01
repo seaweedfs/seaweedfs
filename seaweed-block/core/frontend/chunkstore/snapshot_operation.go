@@ -3,15 +3,16 @@ package chunkstore
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/filerpb"
 	"path"
 	"strconv"
 
+	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/filerpb"
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/layout"
 )
 
@@ -25,17 +26,20 @@ var (
 // Owner is an executor incarnation token, never a client credential. The
 // transport must project the public answer rather than marshal this record.
 type SnapshotOperation struct {
-	Version     int             `json:"version"`
-	Revision    uint64          `json:"revision"`
-	VolumeID    layout.VolumeID `json:"volume_id"`
-	ID          string          `json:"id"`
-	Verb        string          `json:"verb"`
-	Name        string          `json:"name"`
-	Fingerprint string          `json:"fingerprint"`
-	Owner       string          `json:"owner"`
-	State       string          `json:"state"`
-	Result      json.RawMessage `json:"result,omitempty"`
-	ErrorCode   string          `json:"error_code,omitempty"`
+	Version      int             `json:"version"`
+	Revision     uint64          `json:"revision"`
+	VolumeID     layout.VolumeID `json:"volume_id"`
+	ID           string          `json:"id"`
+	Verb         string          `json:"verb"`
+	Name         string          `json:"name"`
+	Fingerprint  string          `json:"fingerprint"`
+	Instance     string          `json:"instance"`
+	Owner        string          `json:"owner"`
+	State        string          `json:"state"`
+	Result       json.RawMessage `json:"result,omitempty"`
+	ErrorStatus  int             `json:"error_status,omitempty"`
+	ErrorMessage string          `json:"error_message,omitempty"`
+	ErrorCode    string          `json:"error_code,omitempty"`
 }
 
 const (
@@ -60,6 +64,10 @@ func (op SnapshotOperation) validate() error {
 	if err != nil || len(fingerprint) != sha256.Size {
 		return fmt.Errorf("%w: invalid fingerprint", ErrSnapshotOperationIntent)
 	}
+	instance, err := layout.ParseVolumeID(op.Instance)
+	if err != nil || instance.IsZero() {
+		return fmt.Errorf("%w: invalid operation instance", layout.ErrCorrupt)
+	}
 	owner, err := layout.ParseVolumeID(op.Owner)
 	if err != nil || owner.IsZero() || op.VolumeID.IsZero() || op.Revision == 0 || op.Version != 1 {
 		return fmt.Errorf("%w: invalid operation identity", layout.ErrCorrupt)
@@ -67,20 +75,20 @@ func (op SnapshotOperation) validate() error {
 	if err := layout.CheckSnapshot(op.Name, layout.SnapshotMeta{}); err != nil {
 		return err
 	}
-	if len(op.Result) > 4096 || len(op.ErrorCode) > 128 {
+	if len(op.Result) > 4096 || len(op.ErrorCode) > 128 || len(op.ErrorMessage) > 512 {
 		return fmt.Errorf("%w: operation outcome exceeds bound", layout.ErrCorrupt)
 	}
 	switch op.State {
 	case "accepted", "running", "stalled":
-		if len(op.Result) != 0 || op.ErrorCode != "" {
+		if len(op.Result) != 0 || op.ErrorCode != "" || op.ErrorStatus != 0 || op.ErrorMessage != "" {
 			return fmt.Errorf("%w: pending operation carries terminal outcome", layout.ErrCorrupt)
 		}
 	case "succeeded":
-		if len(op.Result) == 0 || !json.Valid(op.Result) || bytes.Equal(op.Result, []byte("null")) || op.ErrorCode != "" {
+		if len(op.Result) == 0 || !json.Valid(op.Result) || bytes.Equal(op.Result, []byte("null")) || op.ErrorCode != "" || op.ErrorStatus != 0 || op.ErrorMessage != "" {
 			return fmt.Errorf("%w: invalid success outcome", layout.ErrCorrupt)
 		}
 	case "refused":
-		if op.ErrorCode == "" || len(op.Result) != 0 {
+		if op.ErrorCode == "" || len(op.Result) != 0 || op.ErrorStatus < 400 || op.ErrorStatus > 599 {
 			return fmt.Errorf("%w: invalid refusal", layout.ErrCorrupt)
 		}
 	default:
@@ -116,11 +124,11 @@ func (s *LayoutStore) operationEntry(op SnapshotOperation) (*filerpb.Entry, erro
 // An exclusive create losing to the same intent returns that durable record;
 // it never resets a running worker or an original terminal answer.
 func (s *LayoutStore) CreateSnapshotOperation(ctx context.Context, id, verb, name, fingerprint string) (SnapshotOperation, bool, error) {
-	owner, err := layout.NewVolumeID()
+	owner, err := newSnapshotOperationToken()
 	if err != nil {
 		return SnapshotOperation{}, false, err
 	}
-	op := SnapshotOperation{Version: 1, Revision: 1, VolumeID: s.id, ID: id, Verb: verb, Name: name, Fingerprint: fingerprint, Owner: owner.String(), State: "accepted"}
+	op := SnapshotOperation{Version: 1, Revision: 1, VolumeID: s.id, ID: id, Verb: verb, Name: name, Fingerprint: fingerprint, Owner: owner, Instance: owner, State: "accepted"}
 	e, err := s.operationEntry(op)
 	if err != nil {
 		return SnapshotOperation{}, false, err
@@ -180,12 +188,12 @@ func (s *LayoutStore) ReadSnapshotOperation(ctx context.Context, id, verb string
 // revision cannot settle or stall a newer one. Re-admitting a stalled request
 // mints a new owner; only succeeded/refused are terminal. This does not grant
 // HEAD authority: the executor must still check the binding and its lease.
-func (s *LayoutStore) AdvanceSnapshotOperation(ctx context.Context, expected SnapshotOperation, state string, result json.RawMessage, code string) (SnapshotOperation, error) {
+func (s *LayoutStore) AdvanceSnapshotOperation(ctx context.Context, expected SnapshotOperation, state string, result json.RawMessage, code string, failure ...SnapshotOperationFailure) (SnapshotOperation, error) {
 	current, found, err := s.ReadSnapshotOperation(ctx, expected.ID, expected.Verb)
 	if err != nil {
 		return SnapshotOperation{}, err
 	}
-	if !found || current.Revision != expected.Revision || current.Owner != expected.Owner || current.Fingerprint != expected.Fingerprint {
+	if !found || expected.VolumeID != s.id || current.Instance != expected.Instance || current.Revision != expected.Revision || current.Owner != expected.Owner || current.Fingerprint != expected.Fingerprint {
 		return SnapshotOperation{}, ErrSnapshotOperationOwner
 	}
 	if current.State == "succeeded" || current.State == "refused" {
@@ -200,13 +208,20 @@ func (s *LayoutStore) AdvanceSnapshotOperation(ctx context.Context, expected Sna
 	}
 	next := current
 	next.State, next.Result, next.ErrorCode = state, append(json.RawMessage(nil), result...), code
+	next.ErrorStatus, next.ErrorMessage = 0, ""
+	if state == "refused" {
+		next.ErrorStatus, next.ErrorMessage = 409, "snapshot operation refused"
+		if len(failure) > 0 {
+			next.ErrorStatus, next.ErrorMessage = failure[0].Status, failure[0].Message
+		}
+	}
 	next.Revision++
 	if current.State == "stalled" && state == "running" {
-		owner, err := layout.NewVolumeID()
+		owner, err := newSnapshotOperationToken()
 		if err != nil {
 			return SnapshotOperation{}, err
 		}
-		next.Owner = owner.String()
+		next.Owner = owner
 	}
 	e, err := s.operationEntry(next)
 	if err != nil {
@@ -220,4 +235,17 @@ func (s *LayoutStore) AdvanceSnapshotOperation(ctx context.Context, expected Sna
 		return SnapshotOperation{}, err
 	}
 	return next, nil
+}
+
+func newSnapshotOperationToken() (string, error) {
+	var token [16]byte
+	if _, err := rand.Read(token[:]); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(token[:]), nil
+}
+
+type SnapshotOperationFailure struct {
+	Status  int
+	Message string
 }
