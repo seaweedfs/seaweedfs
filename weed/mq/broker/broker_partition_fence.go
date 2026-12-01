@@ -53,12 +53,15 @@ func fenceEpoch(entry *filer_pb.Entry) (int64, error) {
 	return strconv.ParseInt(string(value), 10, 64)
 }
 
+// fenceSealWait is how long a new leader leaves an unsealed fence of an earlier
+// generation to its holder, which may still be persisting what it holds.
+const fenceSealWait = 30 * time.Second
+
 func (b *MessageQueueBroker) takePartitionFence(ctx context.Context, t topic.Topic, partition topic.Partition, epoch int64) (*topic.PartitionFence, error) {
-	fencePath := util.FullPath(topic.PartitionFencePath(t, partition))
-	dir, name := fencePath.DirAndName()
+	fencePath := topic.PartitionFencePath(t, partition)
 	self := string(b.option.BrokerAddress())
 
-	current, _, _, err := filer_pb.GetEntry(ctx, b, fencePath)
+	current, _, _, err := filer_pb.GetEntry(ctx, b, util.FullPath(fencePath))
 	if err != nil && !errors.Is(err, filer_pb.ErrNotFound) {
 		return nil, err
 	}
@@ -68,23 +71,84 @@ func (b *MessageQueueBroker) takePartitionFence(ctx context.Context, t topic.Top
 		if parseErr != nil {
 			return nil, fmt.Errorf("fence %s epoch: %w", fencePath, parseErr)
 		}
-		if storedEpoch > epoch {
-			return nil, fmt.Errorf("fence %s is at epoch %d held by %s: %w", fencePath, storedEpoch, current.Extended[mq.ExtendedAttrFenceWriter], errFenceLost)
+		writer, sealed := string(current.Extended[mq.ExtendedAttrFenceWriter]), fenceSealed(current)
+		switch {
+		case storedEpoch > epoch:
+			return nil, fmt.Errorf("fence %s is at epoch %d held by %s: %w", fencePath, storedEpoch, writer, errFenceLost)
+		case storedEpoch == epoch && (sealed || writer != self):
+			// this generation ended, or its follower took it over
+			return nil, fmt.Errorf("fence %s epoch %d held by %s sealed %v: %w", fencePath, epoch, writer, sealed, errFenceLost)
+		case storedEpoch < epoch && !sealed && time.Since(time.Unix(current.GetAttributes().GetMtime(), 0)) < fenceSealWait:
+			return nil, fmt.Errorf("fence %s: epoch %d held by %s is still being sealed: %w", fencePath, storedEpoch, writer, errFenceLost)
 		}
-		if string(current.Extended[mq.ExtendedAttrFenceSealed]) == "true" {
-			return nil, fmt.Errorf("fence %s is sealed", fencePath)
-		}
-		condition = &filer_pb.WriteCondition_Clause{Kind: filer_pb.WriteCondition_IF_ENTRY_EQUAL, ExpectedEntry: current}
-		if token := current.Extended[s3_constants.ExtETagKey]; len(token) > 0 {
-			condition = fenceTokenCondition(string(token))
-		}
+		condition = currentFenceCondition(current)
 	}
+	fence, err := b.writePartitionFence(ctx, fencePath, condition, epoch, false)
+	if err != nil {
+		return nil, err
+	}
+	glog.V(0).Infof("broker %s took fence %s at epoch %d", self, fencePath, epoch)
+	return fence, nil
+}
 
-	// The token is the fence entry's etag, so writes can require it without reading
-	// the entry back through a filer that may not have caught up with the owner.
+// takeOverPartitionFence moves the fence from a lost leader to this follower within
+// the same generation, unless the leader sealed it or someone else moved it first.
+func (b *MessageQueueBroker) takeOverPartitionFence(ctx context.Context, t topic.Topic, partition topic.Partition, epoch int64, leader string) (*topic.PartitionFence, error) {
+	fencePath := topic.PartitionFencePath(t, partition)
+	current, _, _, err := filer_pb.GetEntry(ctx, b, util.FullPath(fencePath))
+	if err != nil {
+		return nil, err
+	}
+	storedEpoch, _ := fenceEpoch(current)
+	if writer := string(current.Extended[mq.ExtendedAttrFenceWriter]); writer != leader || storedEpoch != epoch || fenceSealed(current) {
+		return nil, fmt.Errorf("fence %s is held by %s at epoch %d sealed %v: %w", fencePath, writer, storedEpoch, fenceSealed(current), errFenceLost)
+	}
+	return b.writePartitionFence(ctx, fencePath, currentFenceCondition(current), epoch, false)
+}
+
+// currentFenceCondition holds while the fence is still current; a fence written
+// before tokens is matched as a whole entry.
+func currentFenceCondition(current *filer_pb.Entry) *filer_pb.WriteCondition_Clause {
+	if token := current.Extended[s3_constants.ExtETagKey]; len(token) > 0 {
+		return fenceTokenCondition(string(token))
+	}
+	return &filer_pb.WriteCondition_Clause{Kind: filer_pb.WriteCondition_IF_ENTRY_EQUAL, ExpectedEntry: current}
+}
+
+// writePartitionFence stores the fence for this broker under a fresh token. The
+// token is the entry's etag, so writes can require it without reading the entry
+// back through a filer that may not have caught up with the owner.
+func (b *MessageQueueBroker) writePartitionFence(ctx context.Context, fencePath string, condition *filer_pb.WriteCondition_Clause, epoch int64, sealed bool) (*topic.PartitionFence, error) {
 	token := uuid.NewString()
+	if err := b.putFence(ctx, fencePath, condition, epoch, token, sealed); err != nil {
+		return nil, err
+	}
+	return topic.NewPartitionFence(fencePath, epoch, token), nil
+}
+
+// renewPartitionFence refreshes the held fence's mtime, which tells a new leader
+// this holder is still persisting. Sealing also replaces the token, so a follower
+// that read the fence unsealed cannot take it over afterwards.
+func (b *MessageQueueBroker) renewPartitionFence(ctx context.Context, fence *topic.PartitionFence, seal bool) error {
+	held, token := fence.Token(), fence.Token()
+	if seal {
+		token = uuid.NewString()
+	}
+	err := b.putFence(ctx, fence.Path, fenceTokenCondition(held), fence.Epoch, token, seal)
+	if errors.Is(err, errFenceLost) {
+		fence.MarkLost()
+	}
+	if err != nil {
+		return err
+	}
+	fence.Hold(token)
+	return nil
+}
+
+func (b *MessageQueueBroker) putFence(ctx context.Context, fencePath string, condition *filer_pb.WriteCondition_Clause, epoch int64, token string, sealed bool) error {
+	dir, name := util.FullPath(fencePath).DirAndName()
 	now := time.Now().Unix()
-	fenceEntry := &filer_pb.Entry{
+	entry := &filer_pb.Entry{
 		Name: name,
 		Attributes: &filer_pb.FuseAttributes{
 			Crtime:   now,
@@ -92,20 +156,27 @@ func (b *MessageQueueBroker) takePartitionFence(ctx context.Context, t topic.Top
 			FileMode: uint32(os.FileMode(0644)),
 		},
 		Extended: map[string][]byte{
-			mq.ExtendedAttrFenceWriter: []byte(self),
+			mq.ExtendedAttrFenceWriter: []byte(b.option.BrokerAddress()),
 			mq.ExtendedAttrFenceEpoch:  []byte(strconv.FormatInt(epoch, 10)),
 			s3_constants.ExtETagKey:    []byte(token),
 		},
 	}
-	if err := b.fencedTransaction(ctx, string(fencePath), condition, uuid.NewString(), &filer_pb.ObjectMutation{
-		Type:      filer_pb.ObjectMutation_PUT,
-		Directory: dir,
-		Entry:     fenceEntry,
-	}); err != nil {
-		return nil, err
+	if sealed {
+		entry.Extended[mq.ExtendedAttrFenceSealed] = []byte("true")
 	}
-	glog.V(0).Infof("broker %s took fence %s at epoch %d", self, fencePath, epoch)
-	return &topic.PartitionFence{Path: string(fencePath), Epoch: epoch, Token: token}, nil
+	mutation := &filer_pb.ObjectMutation{Type: filer_pb.ObjectMutation_PUT, Directory: dir, Entry: entry}
+	requestId := uuid.NewString()
+	return retryLogWrite(ctx, fencePath, func() error {
+		err := b.fencedTransaction(ctx, fencePath, condition, requestId, mutation)
+		if errors.Is(err, errTransactionFailed) {
+			requestId = uuid.NewString()
+		}
+		return err
+	})
+}
+
+func fenceSealed(entry *filer_pb.Entry) bool {
+	return string(entry.Extended[mq.ExtendedAttrFenceSealed]) == "true"
 }
 
 // retireStaleLeader retires p if it lost its fence or holds it for an older
@@ -123,7 +194,16 @@ func (b *MessageQueueBroker) retireStaleLeader(t topic.Topic, p *topic.LocalPart
 	p.LogBuffer.WaitForShutdown()
 	b.accessLock.Lock()
 	// once the broker is stopping, its Shutdown retires p instead
-	return b.localTopicManager.RemoveLocalPartition(t, p) || b.localTopicManager.GetLocalPartition(t, p.Partition) != p
+	removed := b.localTopicManager.RemoveLocalPartition(t, p)
+	if removed && !p.Fence.IsLost() {
+		// its last flush landed, so the next leader need not wait out fenceSealWait
+		ctx, cancel := context.WithTimeout(context.Background(), fenceTakeTimeout)
+		if err := b.renewPartitionFence(ctx, p.Fence, true); err != nil {
+			glog.V(0).Infof("seal stale fence %s: %v", p.Fence.Path, err)
+		}
+		cancel()
+	}
+	return removed || b.localTopicManager.GetLocalPartition(t, p.Partition) != p
 }
 
 // fenceTokenCondition holds while the fence entry is still the one written with token.

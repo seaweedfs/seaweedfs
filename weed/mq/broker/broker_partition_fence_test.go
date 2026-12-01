@@ -241,8 +241,8 @@ func TestTakeAbsentFenceRequiresItStillAbsent(t *testing.T) {
 			t.Errorf("fence carries %s", key)
 		}
 	}
-	if fence.Path != path || fence.Token == "" || string(f.entry(path).Extended[s3_constants.ExtETagKey]) != fence.Token {
-		t.Errorf("held fence token %q is not the stored %v", fence.Token, f.entry(path))
+	if fence.Path != path || fence.Token() == "" || string(f.entry(path).Extended[s3_constants.ExtETagKey]) != fence.Token() {
+		t.Errorf("held fence token %q is not the stored %v", fence.Token(), f.entry(path))
 	}
 }
 
@@ -264,8 +264,8 @@ func TestTakePresentFenceRequiresTheEntryAsRead(t *testing.T) {
 	if len(clauses) != 1 || clauses[0].Kind != filer_pb.WriteCondition_IF_ENTRY_EQUAL || !proto.Equal(clauses[0].ExpectedEntry, previous) {
 		t.Errorf("condition %v, want IF_ENTRY_EQUAL on %v", clauses, previous)
 	}
-	if stored := f.entry(path); string(stored.Extended[mq.ExtendedAttrFenceEpoch]) != "3" || string(stored.Extended[s3_constants.ExtETagKey]) != fence.Token {
-		t.Errorf("stored fence %v, held token %q", stored, fence.Token)
+	if stored := f.entry(path); string(stored.Extended[mq.ExtendedAttrFenceEpoch]) != "3" || string(stored.Extended[s3_constants.ExtETagKey]) != fence.Token() {
+		t.Errorf("stored fence %v, held token %q", stored, fence.Token())
 	}
 
 	// the same epoch can be taken again, as a restarted leader does, requiring the token as read
@@ -273,10 +273,10 @@ func TestTakePresentFenceRequiresTheEntryAsRead(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if clauses := f.transactions()[1].Condition.GetClauses(); len(clauses) != 1 || clauses[0].Kind != filer_pb.WriteCondition_IF_ETAG_MATCH || !slices.Equal(clauses[0].Etags, []string{fence.Token}) {
-		t.Errorf("retake condition %v, want the token %q", clauses, fence.Token)
+	if clauses := f.transactions()[1].Condition.GetClauses(); len(clauses) != 1 || clauses[0].Kind != filer_pb.WriteCondition_IF_ETAG_MATCH || !slices.Equal(clauses[0].Etags, []string{fence.Token()}) {
+		t.Errorf("retake condition %v, want the token %q", clauses, fence.Token())
 	}
-	if again.Token == fence.Token {
+	if again.Token() == fence.Token() {
 		t.Error("a retaken fence kept its token")
 	}
 }
@@ -358,6 +358,8 @@ func TestReassignedLeaderReplacesItsFencedPartition(t *testing.T) {
 	}
 	assign(1)
 	old := b.localTopicManager.GetLocalPartition(fenceTestTopic, fenceTestPartition)
+	// another broker led epoch 2 and sealed it
+	f.put(topic.PartitionFencePath(fenceTestTopic, fenceTestPartition), fenceAt("127.0.0.1:18888", "2", 1, true))
 	old.Fence.MarkLost()
 
 	assign(3)
@@ -399,8 +401,8 @@ func TestReassignmentReloadsAnOlderEpoch(t *testing.T) {
 		t.Fatalf("serving fence %+v after an assignment at epoch 2", reloaded.Fence)
 	}
 	txns := f.transactions()
-	if len(txns) != 3 || !strings.HasPrefix(txns[1].Mutations[0].Entry.Name, "20") || txns[2].Mutations[0].Entry.Name != topic.PartitionFenceName {
-		t.Errorf("%d transactions, want the old copy's last window before the new fence", len(txns))
+	if len(txns) != 4 || !strings.HasPrefix(txns[1].Mutations[0].Entry.Name, "20") || !fenceSealed(txns[2].Mutations[0].Entry) || txns[3].Mutations[0].Entry.Name != topic.PartitionFenceName {
+		t.Errorf("%d transactions, want the old copy's last window and seal before the new fence", len(txns))
 	}
 }
 
@@ -465,12 +467,115 @@ func TestConcurrentReloadsWaitForTheLastFlush(t *testing.T) {
 	for _, txn := range f.transactions() {
 		names = append(names, txn.Mutations[0].Entry.Name)
 	}
-	if len(names) != 3 || names[0] != topic.PartitionFenceName || !strings.HasPrefix(names[1], "20") || names[2] != topic.PartitionFenceName {
-		t.Errorf("transactions %v, want the old copy's last window before one new fence", names)
+	txns := f.transactions()
+	if len(names) != 4 || names[0] != topic.PartitionFenceName || !strings.HasPrefix(names[1], "20") || !fenceSealed(txns[2].Mutations[0].Entry) || names[3] != topic.PartitionFenceName {
+		t.Errorf("transactions %v, want the old copy's last window and one seal before one new fence", names)
 	}
 	for _, txn := range f.transactions() {
 		if f.outcome[txn.RequestId].GetErrorCode() == filer_pb.FilerError_PRECONDITION_FAILED {
 			t.Errorf("%s was refused", txn.Mutations[0].Entry.Name)
 		}
+	}
+}
+
+func fenceAt(writer string, epoch string, mtime int64, sealed bool) *filer_pb.Entry {
+	e := &filer_pb.Entry{
+		Name:       topic.PartitionFenceName,
+		Attributes: &filer_pb.FuseAttributes{Mtime: mtime},
+		Extended: map[string][]byte{
+			mq.ExtendedAttrFenceWriter: []byte(writer),
+			mq.ExtendedAttrFenceEpoch:  []byte(epoch),
+			s3_constants.ExtETagKey:    []byte(writer + "/" + epoch),
+		},
+	}
+	if sealed {
+		e.Extended[mq.ExtendedAttrFenceSealed] = []byte("true")
+	}
+	return e
+}
+
+// A new leader leaves an unsealed fence of an earlier generation to its holder for
+// a while, since the holder may still be persisting what it holds.
+func TestTakeFenceWaitsForAnEarlierGenerationToSeal(t *testing.T) {
+	f, b := newFencingFiler(t)
+	path := topic.PartitionFencePath(fenceTestTopic, fenceTestPartition)
+	f.put(path, fenceAt("127.0.0.1:18888", "2", time.Now().Unix(), false))
+	if _, err := b.takePartitionFence(context.Background(), fenceTestTopic, fenceTestPartition, 3); !errors.Is(err, errFenceLost) {
+		t.Fatalf("took a fence its holder just renewed: %v", err)
+	}
+	f.put(path, fenceAt("127.0.0.1:18888", "2", time.Now().Unix(), true))
+	if _, err := b.takePartitionFence(context.Background(), fenceTestTopic, fenceTestPartition, 3); err != nil {
+		t.Fatalf("could not take a sealed fence: %v", err)
+	}
+}
+
+func TestTakeFenceRefusesItsGenerationHeldElsewhere(t *testing.T) {
+	f, b := newFencingFiler(t)
+	path := topic.PartitionFencePath(fenceTestTopic, fenceTestPartition)
+	f.put(path, fenceAt("127.0.0.1:18888", "3", 1, false))
+	if _, err := b.takePartitionFence(context.Background(), fenceTestTopic, fenceTestPartition, 3); !errors.Is(err, errFenceLost) {
+		t.Fatalf("took back a generation its follower took over: %v", err)
+	}
+	f.put(path, fenceAt("127.0.0.1:17777", "3", 1, true))
+	if _, err := b.takePartitionFence(context.Background(), fenceTestTopic, fenceTestPartition, 3); !errors.Is(err, errFenceLost) {
+		t.Fatalf("reopened a sealed generation: %v", err)
+	}
+}
+
+func TestFollowerTakesOverItsLeadersFence(t *testing.T) {
+	f, b := newFencingFiler(t)
+	path := topic.PartitionFencePath(fenceTestTopic, fenceTestPartition)
+	leader := "127.0.0.1:18888"
+
+	f.put(path, fenceAt(leader, "3", 1, true))
+	if _, err := b.takeOverPartitionFence(context.Background(), fenceTestTopic, fenceTestPartition, 3, leader); !errors.Is(err, errFenceLost) {
+		t.Fatalf("took over a fence the leader sealed: %v", err)
+	}
+	f.put(path, fenceAt("127.0.0.1:19999", "3", 1, false))
+	if _, err := b.takeOverPartitionFence(context.Background(), fenceTestTopic, fenceTestPartition, 3, leader); !errors.Is(err, errFenceLost) {
+		t.Fatalf("took over a fence another broker holds: %v", err)
+	}
+	f.put(path, fenceAt(leader, "3", 1, false))
+	fence, err := b.takeOverPartitionFence(context.Background(), fenceTestTopic, fenceTestPartition, 3, leader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stored := f.entry(path)
+	if string(stored.Extended[mq.ExtendedAttrFenceWriter]) != "127.0.0.1:17777" || string(stored.Extended[s3_constants.ExtETagKey]) != fence.Token() {
+		t.Fatalf("stored %v, held token %q", stored, fence.Token())
+	}
+}
+
+// A seal replaces the token, so a follower that read the fence before the seal
+// cannot take it over after.
+func TestSealingReplacesTheToken(t *testing.T) {
+	f, b := newFencingFiler(t)
+	path := topic.PartitionFencePath(fenceTestTopic, fenceTestPartition)
+	fence, err := b.takePartitionFence(context.Background(), fenceTestTopic, fenceTestPartition, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := fence.Token()
+	if err := b.renewPartitionFence(context.Background(), fence, false); err != nil {
+		t.Fatal(err)
+	}
+	if fence.Token() != before {
+		t.Fatal("a renewal replaced the token, failing flushes already under way")
+	}
+	if err := b.renewPartitionFence(context.Background(), fence, true); err != nil {
+		t.Fatal(err)
+	}
+	stored := f.entry(path)
+	if !fenceSealed(stored) || fence.Token() == before || string(stored.Extended[s3_constants.ExtETagKey]) != fence.Token() {
+		t.Fatalf("stored %v, held token %q", stored, fence.Token())
+	}
+	if err := b.fencedTransaction(context.Background(), path, fenceTokenCondition(before), "late-takeover", &filer_pb.ObjectMutation{Type: filer_pb.ObjectMutation_PUT, Directory: topic.PartitionDir(fenceTestTopic, fenceTestPartition), Entry: fenceAt("127.0.0.1:18888", "1", 1, false)}); !errors.Is(err, errFenceLost) {
+		t.Fatalf("a write holding the pre-seal token went through: %v", err)
+	}
+
+	// a holder whose fence moved on is told so, and marks it lost
+	f.put(path, fenceAt("127.0.0.1:18888", "2", 1, false))
+	if err := b.renewPartitionFence(context.Background(), fence, true); !errors.Is(err, errFenceLost) || !fence.IsLost() {
+		t.Fatalf("renewed a fence another broker holds: %v", err)
 	}
 }
