@@ -81,8 +81,9 @@ type MessageQueueBroker struct {
 	ctx      context.Context
 	cancel   context.CancelFunc
 	stopOnce sync.Once
-	// unix nanos after which a failing flush gives up; 0 until Stop
-	flushDeadline atomic.Int64
+	// cancelled shutdownFlushBudget into Stop, ending every flush still retrying
+	flushCtx    context.Context
+	flushCancel context.CancelFunc
 }
 
 func NewMessageBroker(option *MessageQueueBrokerOption, grpcDialOption grpc.DialOption) (mqBroker *MessageQueueBroker, err error) {
@@ -90,10 +91,13 @@ func NewMessageBroker(option *MessageQueueBrokerOption, grpcDialOption grpc.Dial
 	pubBalancer := pub_balancer.NewPubBalancer()
 	subCoordinator := sub_coordinator.NewSubCoordinator()
 	ctx, cancel := context.WithCancel(context.Background())
+	flushCtx, flushCancel := context.WithCancel(context.Background())
 
 	mqBroker = &MessageQueueBroker{
 		ctx:               ctx,
 		cancel:            cancel,
+		flushCtx:          flushCtx,
+		flushCancel:       flushCancel,
 		option:            option,
 		grpcDialOption:    grpcDialOption,
 		MasterClient:      wdclient.NewMasterClient(grpcDialOption, option.FilerGroup, cluster.BrokerType, option.BrokerAddress(), option.DataCenter, option.Rack, *pb.NewServiceDiscoveryFromMap(option.Masters)),
@@ -205,7 +209,7 @@ func (b *MessageQueueBroker) joinBalancer() {
 func (b *MessageQueueBroker) Stop() {
 	b.stopOnce.Do(func() {
 		b.cancel()
-		b.flushDeadline.Store(time.Now().Add(shutdownFlushBudget).UnixNano())
+		time.AfterFunc(shutdownFlushBudget, b.flushCancel)
 		if lock := b.lockAsBalancer.Swap(nil); lock != nil {
 			if err := lock.Stop(); err != nil {
 				glog.Warningf("release broker balancer lock: %v", err)

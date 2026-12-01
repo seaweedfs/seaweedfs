@@ -1,6 +1,7 @@
 package broker
 
 import (
+	"context"
 	"net"
 	"testing"
 	"time"
@@ -34,7 +35,8 @@ func TestOffsetRangeIncludesFirstWindow(t *testing.T) {
 }
 
 // A stopping broker gives up on a flush its filer refuses instead of retrying
-// forever and holding the process open.
+// forever and holding the process open, including a flush that was already
+// retrying when the budget ran out.
 func TestStoppingBrokerAbandonsAFailingFlush(t *testing.T) {
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -45,12 +47,13 @@ func TestStoppingBrokerAbandonsAFailingFlush(t *testing.T) {
 	go server.Serve(listener)
 	t.Cleanup(server.Stop)
 
+	flushCtx, flushCancel := context.WithCancel(context.Background())
 	b := &MessageQueueBroker{
 		option:         &MessageQueueBrokerOption{},
 		grpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials()),
 		currentFiler:   pb.NewServerAddressWithGrpcPort(listener.Addr().String(), listener.Addr().(*net.TCPAddr).Port),
+		flushCtx:       flushCtx,
 	}
-	b.flushDeadline.Store(time.Now().UnixNano())
 	flush := b.genLogFlushFunc(topic.NewTopic("test", "t"), topic.Partition{RingSize: 2520, RangeStop: 2520})
 	logBuffer := log_buffer.NewLogBuffer("test", time.Hour, flush, nil, nil)
 	defer logBuffer.ShutdownLogBuffer()
@@ -60,10 +63,11 @@ func TestStoppingBrokerAbandonsAFailingFlush(t *testing.T) {
 		defer close(done)
 		flush(logBuffer, time.Now(), time.Now(), []byte("data"), 0, 0)
 	}()
+	time.AfterFunc(50*time.Millisecond, flushCancel)
 	select {
 	case <-done:
 	case <-time.After(30 * time.Second):
-		t.Fatal("flush kept retrying past the shutdown deadline")
+		t.Fatal("flush kept retrying after the flush budget ran out")
 	}
 	if logBuffer.GetLastFlushTsNs() != 0 {
 		t.Error("an abandoned flush advanced the flush watermark")

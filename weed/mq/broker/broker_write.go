@@ -17,7 +17,7 @@ import (
 )
 
 func (b *MessageQueueBroker) appendToFile(targetFile string, data []byte) error {
-	return b.appendToFileWithBufferIndex(targetFile, data, 0)
+	return b.appendToFileWithBufferIndex(context.Background(), targetFile, data, 0)
 }
 
 // offsetRange reads the optional (minOffset, maxOffset) of a flushed window.
@@ -30,7 +30,10 @@ func offsetRange(offsetArgs []int64) (minOffset, maxOffset int64, ok bool) {
 	return minOffset, maxOffset, minOffset >= 0 && maxOffset >= minOffset
 }
 
-func (b *MessageQueueBroker) appendToFileWithBufferIndex(targetFile string, data []byte, bufferOffset int64, offsetArgs ...int64) error {
+func (b *MessageQueueBroker) appendToFileWithBufferIndex(ctx context.Context, targetFile string, data []byte, bufferOffset int64, offsetArgs ...int64) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	minOffset, maxOffset, hasOffsetRange := offsetRange(offsetArgs)
 
 	fileId, uploadResult, err2 := b.assignAndUpload(targetFile, data)
@@ -41,7 +44,7 @@ func (b *MessageQueueBroker) appendToFileWithBufferIndex(targetFile string, data
 	// find out existing entry
 	fullpath := util.FullPath(targetFile)
 	dir, name := fullpath.DirAndName()
-	entry, _, _, err := filer_pb.GetEntry(context.Background(), b, fullpath)
+	entry, _, _, err := filer_pb.GetEntry(ctx, b, fullpath)
 	var offset int64 = 0
 	if err == filer_pb.ErrNotFound {
 		entry = &filer_pb.Entry{
@@ -151,7 +154,7 @@ func (b *MessageQueueBroker) appendToFileWithBufferIndex(targetFile string, data
 
 	// update the entry
 	return b.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
-		return filer_pb.CreateEntry(context.Background(), client, &filer_pb.CreateEntryRequest{
+		return filer_pb.CreateEntry(ctx, client, &filer_pb.CreateEntryRequest{
 			Directory: dir,
 			Entry:     entry,
 		})

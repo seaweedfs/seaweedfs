@@ -1,6 +1,7 @@
 package broker
 
 import (
+	"context"
 	"fmt"
 	"time"
 
@@ -35,18 +36,25 @@ func (b *MessageQueueBroker) genLogFlushFunc(t topic.Topic, p topic.Partition) l
 		// Get buffer offset (sequential: 0, 1, 2, 3...)
 		bufferOffset := logBuffer.GetOffset()
 
+		ctx := b.flushCtx
+		if ctx == nil {
+			ctx = context.Background()
+		}
 		for {
-			err := b.appendToFileWithBufferIndex(targetFile, buf, bufferOffset, minOffset, maxOffset)
+			err := b.appendToFileWithBufferIndex(ctx, targetFile, buf, bufferOffset, minOffset, maxOffset)
 			if err == nil {
 				break
 			}
 			glog.V(0).Infof("metadata log write failed %s: %v", targetFile, err)
-			if deadline := b.flushDeadline.Load(); deadline != 0 && time.Now().UnixNano() >= deadline {
+			// Once cancelled, every later window drops too, so neither the watermark
+			// nor the follower's flush notice passes a dropped window.
+			select {
+			case <-ctx.Done():
 				logBuffer.NoteFlushDropped(len(buf))
 				glog.Warningf("flush to %s abandoned during shutdown, %d bytes dropped: %v", targetFile, len(buf), err)
 				return
+			case <-time.After(737 * time.Millisecond):
 			}
-			time.Sleep(737 * time.Millisecond)
 		}
 
 		logBuffer.SetLastFlushTsNs(stopTime.UnixNano())
