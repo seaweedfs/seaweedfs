@@ -177,3 +177,33 @@ func TestV11UnknownCommitByChangeReproposesTheSameChanges(t *testing.T) {
 		}
 	}
 }
+
+// A cut that changes several chunks commits every one of them by change:
+// the change set names each changed chunk, and HEAD ends with all of them.
+// The test remotes refuse a CAS by change whose set, applied to HEAD,
+// differs from the proposal (a dropped index would otherwise publish a
+// HEAD that silently lost the chunk: the confirmation checks identity only).
+func TestV11CutCommitsEveryChangedChunk(t *testing.T) {
+	withV11Format(t)
+	s, l, spy := deltaSpyLayer(t)
+	for _, c := range []uint32{1, 2, 6} {
+		if _, err := s.Write(c*ctChunkBlocks, makeBlock(ctBlockSize, byte(0xD0+c))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := l.Cut(ctTimeout(t)); err != nil {
+		t.Fatalf("a three-chunk cut by change: %v", err)
+	}
+	if len(spy.deltas) != 1 || len(spy.deltas[0]) != 3 {
+		t.Fatalf("change sets %v; want one naming chunks 1, 2 and 6", spy.deltas)
+	}
+	head, err := spy.GetHead(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []uint64{1, 2, 6} {
+		if _, ok := head.Chunks[c]; !ok || spy.deltas[0][c] == nil || *spy.deltas[0][c] != head.Chunks[c] {
+			t.Fatalf("chunk %d: HEAD %v, change %v", c, head.Chunks[c], spy.deltas[0][c])
+		}
+	}
+}

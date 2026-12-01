@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -1145,6 +1146,35 @@ func (f *fakeChunkRemote) CASHeadDelta(ctx context.Context, expected chunkHeadVe
 	if err != nil {
 		return 0, err
 	}
-	next.Chunks = ApplyChunkChanges(h.Chunks, changes)
+	applied, err := deltaMatchesNext(h, next, changes)
+	if err != nil {
+		return 0, err
+	}
+	next.Chunks = applied
 	return f.CASHead(ctx, expected, next)
+}
+
+// deltaMatchesNext is a test remote's check of a commit by change: HEAD's
+// chunks with the changes applied must be exactly the caller's next.Chunks
+// when the caller sent them (the engine does, with its in-memory proposal),
+// so a change set that drops or alters an index fails here instead of
+// installing a HEAD that silently lost the chunk (the publication
+// confirmation checks identity only). It returns the applied map.
+func deltaMatchesNext(h chunkHead, next chunkHead, changes map[uint64]*chunkRef) (map[uint64]chunkRef, error) {
+	applied := ApplyChunkChanges(h.Chunks, changes)
+	if next.Chunks != nil && !reflect.DeepEqual(applied, next.Chunks) {
+		var diff []uint64
+		for k := range next.Chunks {
+			if applied[k] != next.Chunks[k] {
+				diff = append(diff, k)
+			}
+		}
+		for k := range applied {
+			if _, ok := next.Chunks[k]; !ok {
+				diff = append(diff, k)
+			}
+		}
+		return nil, fmt.Errorf("test remote: HEAD + the change set differs from the proposal at chunks %v", diff)
+	}
+	return applied, nil
 }

@@ -15,7 +15,11 @@ func casDeltaVia(ctx context.Context, get func(context.Context) (chunkHead, erro
 	if err != nil {
 		return 0, err
 	}
-	next.Chunks = ApplyChunkChanges(h.Chunks, changes)
+	applied, err := deltaMatchesNext(h, next, changes)
+	if err != nil {
+		return 0, err
+	}
+	next.Chunks = applied
 	return cas(ctx, expected, next)
 }
 
