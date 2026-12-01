@@ -394,11 +394,13 @@ func TestMapCheckpointAndStopExposeTypedPhases(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	s.v3.testBeforeSlotWrite = func() error { time.Sleep(20 * time.Millisecond); return nil }
 	if _, err := s.v3.pub.publishMapV3(&s.mu, nil, prepared, nil); err != nil {
 		t.Fatal(err)
 	}
+	s.v3.testBeforeSlotWrite = nil
 	phases := s.ChunkMapStatsV3().LastCheckpoint
-	if phases == nil || phases.AtNs == 0 || phases.PrepareNs <= 0 || phases.CaptureNs < 0 || phases.PublishNs <= 0 || phases.TotalNs != phases.CaptureNs+phases.WALSyncNs+phases.ExtentSyncNs+phases.PrepareNs+phases.PublishNs || phases.Error != "" {
+	if phases == nil || phases.AtNs == 0 || phases.PrepareNs < 0 || phases.CaptureNs < 0 || phases.PublishNs < int64(10*time.Millisecond) || phases.ComparedEntryPages == 0 || phases.WrittenPages == 0 || phases.TotalNs != phases.CaptureNs+phases.WALSyncNs+phases.ExtentSyncNs+phases.PrepareNs+phases.PublishNs || phases.Error != "" {
 		t.Fatalf("checkpoint receipt missing or inconsistent: %+v", phases)
 	}
 	s.testCloseSnapshot = func() { time.Sleep(20 * time.Millisecond) }

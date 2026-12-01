@@ -126,7 +126,7 @@ func (l *chunkLayerImpl) loadChunkRecordV11(dir string, epoch uint64) (*chunkRec
 			l.attachProgress.add(chunkRecordSegment) // the chunks judged so far, a page at a time
 		}
 		seg := c / chunkRecordSegment
-		e := s.v3.mapEntries[c]
+		e := s.v3.mapEntries.at(int(c))
 		ev := chunkkernel.Event("")
 		switch {
 		case rebuilt[seg]:
@@ -159,7 +159,7 @@ func (l *chunkLayerImpl) loadChunkRecordV11(dir string, epoch uint64) (*chunkRec
 		l.absent[c] = true
 		l.absentGen[c]++
 		for b := uint64(0); b < l.chunkBlocks; b++ {
-			if s.v3.mapEntries[c].Local.has(b) {
+			if s.v3.mapEntries.at(int(c)).Local.has(b) {
 				l.localBlocks[c*l.chunkBlocks+b] = true
 			}
 		}

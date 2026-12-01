@@ -485,7 +485,7 @@ func (l *chunkLayerImpl) noteMutation(lba, lsn uint64) {
 			var cov func() string
 			if sh.v11 && lsn != 0 {
 				// Under s.mu (the write's insert): the bits it just marked.
-				cov = func() string { return localBitsArg(l.s.v3.mapEntries[idx].Local) }
+				cov = func() string { return localBitsArg(l.s.v3.mapEntries.at(int(idx)).Local) }
 			}
 			sh.write(idx, lsn, func() { l.chunkMut[idx].Add(1) }, cov)
 			return
