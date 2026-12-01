@@ -3,7 +3,6 @@ package weed_server
 import (
 	"bytes"
 	"context"
-	"crypto/md5"
 	"encoding/hex"
 	"fmt"
 	"io"
@@ -176,7 +175,7 @@ func TestWriteRecordsContentMd5(t *testing.T) {
 	f := newFile(true)
 	write(f, 0, "hel")
 	write(f, 3, "lo")
-	if got := hex.EncodeToString(f.contentMd5()); got != "5d41402abc4b2a76b9719d911017c592" {
+	if got, want := hex.EncodeToString(f.contentMd5()), hex.EncodeToString(util.Md5([]byte("hello"))); got != want {
 		t.Errorf("in-order write MD5 = %q", got)
 	}
 
@@ -260,8 +259,8 @@ func TestPutCommitsOCMtimeAndMd5(t *testing.T) {
 	if got := filer.updated.Attributes.Mtime; got != 1577836800 {
 		t.Errorf("committed mtime = %d, want 1577836800", got)
 	}
-	want := md5.Sum(body)
-	if got := filer.updated.Attributes.Md5; !bytes.Equal(got, want[:]) {
+	want := util.Md5(body)
+	if got := filer.updated.Attributes.Md5; !bytes.Equal(got, want) {
 		t.Errorf("committed MD5 = %x, want %x", got, want)
 	}
 }
