@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
@@ -64,11 +65,14 @@ func (b *logBundle) add(name string, data []byte, err error) {
 	b.addSource(name, data, err, true)
 }
 
-// addDeclared adds a declared source (a -unit's command, a -pid): a failed
-// one (cut by the time budget, a failed or truncated command, unreadable
-// arguments) was not read whole, so its credentials are not all discovered.
-func (b *logBundle) addDeclared(name string, data []byte, err error) {
-	if err != nil {
+// addCommand adds a declared -unit's command output. The command's own
+// failure (cut by the time budget, a nonzero exit, output truncated at its
+// bound) left it not read whole, so its credentials are not all discovered;
+// a command this host does not have read nothing, and is only unavailable.
+// err is the artifact's error (the command's, or the time filter's after a
+// whole read).
+func (b *logBundle) addCommand(name string, data []byte, cmdErr, err error) {
+	if cmdErr != nil && !errors.Is(cmdErr, exec.ErrNotFound) {
 		b.unproven(name)
 	}
 	b.addSource(name, data, err, true)
@@ -133,7 +137,11 @@ func (b *logBundle) write(dir string) error {
 		if a.data == nil {
 			continue
 		}
-		clean := r.redact(a.data)
+		clean, proven := r.redactChecked(a.data)
+		if !proven {
+			a.data, a.State, a.Error = nil, "withheld", "withheld: redaction not proven"
+			continue
+		}
 		if len(clean) > bundleSourceLimit || outputBytes+len(clean) > bundleTotalLimit {
 			a.data = nil
 			a.State = "unavailable"
@@ -147,8 +155,8 @@ func (b *logBundle) write(dir string) error {
 	if err != nil {
 		return err
 	}
-	meta = r.redact(meta)
-	if len(meta) > bundleSourceLimit {
+	meta, proven := r.redactChecked(meta)
+	if !proven || len(meta) > bundleSourceLimit {
 		return errors.New("manifest exceeds collection bound")
 	}
 	if err = os.Mkdir(dir, 0700); err != nil {

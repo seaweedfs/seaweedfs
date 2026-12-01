@@ -24,6 +24,9 @@ type bundleRedactor struct {
 	secrets  map[string]bool
 	overflow bool
 	replacer *strings.Replacer
+	// collided: two keys of one JSON object sanitized to the same key in
+	// the value being redacted; that value's redaction is not proven.
+	collided bool
 }
 
 func bundleSensitiveKey(k string) bool {
@@ -62,7 +65,8 @@ func (r *bundleRedactor) jsonValue(v any) any {
 	switch x := v.(type) {
 	case map[string]any:
 		// A key can carry a known credential too: keys are redacted like
-		// text, and a key that then collides with another gets a suffix.
+		// text. Two keys that then collide are not told apart (a suffix
+		// could itself be a credential): the value is refused.
 		out := make(map[string]any, len(x))
 		for k, value := range x {
 			if bundleSensitiveKey(k) {
@@ -71,11 +75,8 @@ func (r *bundleRedactor) jsonValue(v any) any {
 				value = r.jsonValue(value)
 			}
 			key := r.redactText(k)
-			for n := 2; ; n++ {
-				if _, taken := out[key]; !taken {
-					break
-				}
-				key = r.redactText(k) + "#" + strconv.Itoa(n)
+			if _, taken := out[key]; taken {
+				r.collided = true
 			}
 			out[key] = value
 		}
@@ -227,6 +228,15 @@ func (r *bundleRedactor) rememberValue(v any) {
 		}
 	}
 }
+
+// redactChecked is redact, and false when the redaction is not proven (two
+// JSON keys collided once sanitized): the caller then writes nothing of it.
+func (r *bundleRedactor) redactChecked(raw []byte) ([]byte, bool) {
+	r.collided = false
+	clean := r.redact(raw)
+	return clean, !r.collided
+}
+
 func (r *bundleRedactor) redact(raw []byte) []byte {
 	var v any
 	if bundleDecodeJSON(raw, &v) == nil {
