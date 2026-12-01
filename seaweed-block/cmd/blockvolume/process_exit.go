@@ -274,6 +274,12 @@ func chooseChunkStartupExit(e *processExit, f flags, h *volume.Host, p chunkStar
 	if identity, ok := p.(interface{ ChunkStartupIdentityRefused(string, uint64) bool }); ok && identity.ChunkStartupIdentityRefused(f.volumeID, gen) {
 		out = workspaceExit{code: exitWorkspaceSuperseded, reason: "layout_identity_mismatch", detail: "VOLUME/HEAD disagrees with --layout-id; retry with the layout id from the master's volume record"}
 	}
+	// A HEAD written by a newer version is permanent for this binary: exit 78,
+	// never the restartable 75 (a restart reads the same HEAD again). A master
+	// final reason below (moved, deleted, revoked) still names the exit.
+	if nv, ok := p.(interface{ ChunkStartupNewerVersion(string, uint64) bool }); ok && nv.ChunkStartupNewerVersion(f.volumeID, gen) {
+		out = workspaceExit{code: exitWorkspaceSuperseded, reason: "head_newer_version", detail: "HEAD was written by a newer version: run a newer binary"}
+	}
 	if h != nil {
 		// Typed MOVED/DELETED refusals exit 78 and a recorded revocation
 		// (FINAL) exits 79 at once; both are permanent,
@@ -286,11 +292,6 @@ func chooseChunkStartupExit(e *processExit, f flags, h *volume.Host, p chunkStar
 				out.code = exitWorkspaceRevoked
 			}
 		}
-	}
-	// A HEAD written by a newer version is permanent for this binary: exit 78,
-	// never the restartable 75 (a restart reads the same HEAD again).
-	if nv, ok := p.(interface{ ChunkStartupNewerVersion(string, uint64) bool }); ok && nv.ChunkStartupNewerVersion(f.volumeID, gen) {
-		out = workspaceExit{code: exitWorkspaceSuperseded, reason: "head_newer_version", detail: "HEAD was written by a newer version: run a newer binary"}
 	}
 	if c, ok := p.(interface{ ChunkStartupCure(string, uint64) string }); ok {
 		if cure := c.ChunkStartupCure(f.volumeID, gen); cure != "" {

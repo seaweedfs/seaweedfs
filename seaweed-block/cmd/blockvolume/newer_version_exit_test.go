@@ -5,7 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"testing"
+	"time"
 
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+
+	"github.com/seaweedfs/seaweed-block/core/rpc/control"
 	"github.com/seaweedfs/seaweed-block/core/storage"
 )
 
@@ -43,5 +48,46 @@ func TestAStoreOfANewerFormatExits78(t *testing.T) {
 	}
 	if code, reason := durableOpenFatalExit(errors.New("durable: OpenWALStore x: invalid superblock")); code != 1 || reason != "" {
 		t.Fatalf("other fatal open exit = %d %q, want 1", code, reason)
+	}
+}
+
+// A master's final refusal keeps its exit when the same startup also ended
+// on a newer HEAD version: MOVED stays 78 moved, FINAL stays 79 revoked.
+func TestAMasterFinalExitWinsOverANewerHeadVersion(t *testing.T) {
+	for _, tc := range []struct {
+		kind   control.WorkspaceLeaseRefusal_Kind
+		final  string
+		code   int
+		reason string
+	}{
+		{control.WorkspaceLeaseRefusal_MOVED, "moved", 78, "moved"},
+		{control.WorkspaceLeaseRefusal_FINAL, "revoked", 79, "revoked"},
+	} {
+		t.Run(tc.final, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			refusal, err := status.New(codes.FailedPrecondition, "final refusal").WithDetails(&control.WorkspaceLeaseRefusal{Kind: tc.kind})
+			if err != nil {
+				t.Fatal(err)
+			}
+			h, _ := exitAuthorityHost(t, func(s *exitAssignmentStream) { s.streamRefuse = refusal.Err() })
+			for {
+				if _, final := h.MasterWaitState(); final == tc.final {
+					break
+				}
+				select {
+				case <-ctx.Done():
+					t.Fatalf("the master's %s refusal never reached the host", tc.final)
+				case <-time.After(time.Millisecond):
+				}
+			}
+			e := newProcessExit(ctx)
+			if !chooseChunkStartupExit(e, flags{workspaceLease: true, durableImpl: "walstore-chunk", volumeID: "v"}, h, &exitNewerVersion{exitStartupOutcome{expired: true}}) {
+				t.Fatal("no startup decision")
+			}
+			if out := <-e.decision; out.code != tc.code || out.reason != tc.reason {
+				t.Fatalf("final %s with a newer HEAD version chose %+v; want %d %s", tc.final, out, tc.code, tc.reason)
+			}
+		})
 	}
 }
