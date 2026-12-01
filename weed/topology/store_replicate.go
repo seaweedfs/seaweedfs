@@ -419,6 +419,10 @@ func getRemoteReplications(s *storage.Store, grpcDialOption grpc.DialOption, vol
 	if v != nil {
 		// has one local and has remote replications
 		copyCount := v.ReplicaPlacement.GetCopyCount()
+		if n := lookupResult.MinWritableCopies; n > 0 && n < copyCount {
+			// a degraded volume, writable with fewer copies
+			copyCount = n
+		}
 		if writableLocations < copyCount {
 			operation.InvalidateVolumeIdLocationCache(volumeId.String())
 			label := "replication"

@@ -147,7 +147,9 @@ func (vg *VolumeGrowth) AutomaticGrowByType(option *VolumeGrowOption, grpcDialOp
 		targetCount = vg.findVolumeCount(option.ReplicaPlacement.GetCopyCount())
 	}
 	result, err = vg.GrowByCountAndType(grpcDialOption, targetCount, option, topo)
-	if len(result) > 0 && len(result)%option.ReplicaPlacement.GetCopyCount() == 0 {
+	// result only holds fully created volumes; degraded ones have fewer
+	// locations than the placement's copy count.
+	if len(result) > 0 {
 		return result, nil
 	}
 	return result, err
@@ -227,6 +229,12 @@ func (vg *VolumeGrowth) findAndGrow(grpcDialOption grpc.DialOption, topo *Topolo
 		retry.refused = nil
 		servers, reservation, e = vg.findEmptySlotsForOneVolume(topo, &retry, true)
 	}
+	var degraded *super_block.ReplicaPlacement
+	if e != nil {
+		if s, r, rp, ok := vg.findDegradedSlots(topo, option); ok {
+			servers, reservation, degraded, e = s, r, rp, nil
+		}
+	}
 	if e != nil {
 		return nil, e
 	}
@@ -239,6 +247,19 @@ func (vg *VolumeGrowth) findAndGrow(grpcDialOption grpc.DialOption, topo *Topolo
 	vid, raftErr := topo.NextVolumeId()
 	if raftErr != nil {
 		return nil, raftErr
+	}
+	if degraded != nil {
+		// Flag before grow registers the volume, so it turns writable with
+		// the copies it gets; the super block keeps the requested placement.
+		vl := topo.GetVolumeLayout(option.Collection, option.ReplicaPlacement, option.Ttl, option.DiskType)
+		vl.markDegraded(vid, servers)
+		topo.degradedGrown.Store(true)
+		defer func() {
+			if err != nil {
+				vl.unmarkDegraded(vid)
+			}
+		}()
+		glog.V(0).Infof("topology cannot hold replication %s: growing volume %d with %d copies (%s)", option.ReplicaPlacement, vid, len(servers), degraded)
 	}
 	if err = vg.grow(grpcDialOption, topo, vid, option, reservation, servers...); err == nil {
 		for _, server := range servers {

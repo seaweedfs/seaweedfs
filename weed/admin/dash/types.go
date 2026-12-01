@@ -29,6 +29,10 @@ type ClusterTopology struct {
 	// TierStats breaks volumes and EC shards down by storage tier: local
 	// disk types plus one entry per remote storage holding tiered volumes.
 	TierStats []TierStats `json:"tier_stats"`
+	// UnderReplicatedVolumes and MisplacedVolumes count the volumes
+	// volume.fix.replication would repair.
+	UnderReplicatedVolumes int `json:"under_replicated_volumes"`
+	MisplacedVolumes       int `json:"misplaced_volumes"`
 }
 
 type MasterNode struct {

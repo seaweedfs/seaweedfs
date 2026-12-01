@@ -251,6 +251,7 @@ func (s *AdminServer) getTopologyViaGRPC(topology *ClusterTopology) error {
 			topology.TotalChunks = totalCollectionFileCount(resp.TopologyInfo)
 
 			topology.TierStats = CollectTierStats(resp.TopologyInfo, volumeSizeLimitMb)
+			topology.UnderReplicatedVolumes, topology.MisplacedVolumes = countReplicaIssues(resp.TopologyInfo)
 		}
 
 		return nil

@@ -4956,8 +4956,11 @@ type LookupVolumeResponse_VolumeIdLocation struct {
 	Locations      []*Location            `protobuf:"bytes,2,rep,name=locations,proto3" json:"locations,omitempty"`
 	Error          string                 `protobuf:"bytes,3,opt,name=error,proto3" json:"error,omitempty"`
 	Auth           string                 `protobuf:"bytes,4,opt,name=auth,proto3" json:"auth,omitempty"`
-	unknownFields  protoimpl.UnknownFields
-	sizeCache      protoimpl.SizeCache
+	// > 0 when the volume was grown degraded: a write needs this many
+	// writable copies instead of its replica placement's copy count.
+	MinWritableCopies uint32 `protobuf:"varint,5,opt,name=min_writable_copies,json=minWritableCopies,proto3" json:"min_writable_copies,omitempty"`
+	unknownFields     protoimpl.UnknownFields
+	sizeCache         protoimpl.SizeCache
 }
 
 func (x *LookupVolumeResponse_VolumeIdLocation) Reset() {
@@ -5016,6 +5019,13 @@ func (x *LookupVolumeResponse_VolumeIdLocation) GetAuth() string {
 		return x.Auth
 	}
 	return ""
+}
+
+func (x *LookupVolumeResponse_VolumeIdLocation) GetMinWritableCopies() uint32 {
+	if x != nil {
+		return x.MinWritableCopies
+	}
+	return 0
 }
 
 type LookupEcVolumeResponse_EcShardIdLocation struct {
@@ -5420,14 +5430,15 @@ const file_master_proto_rawDesc = "" +
 	"\x12volume_or_file_ids\x18\x01 \x03(\tR\x0fvolumeOrFileIds\x12\x1e\n" +
 	"\n" +
 	"collection\x18\x02 \x01(\tR\n" +
-	"collection\"\x95\x02\n" +
+	"collection\"\xc5\x02\n" +
 	"\x14LookupVolumeResponse\x12`\n" +
-	"\x13volume_id_locations\x18\x01 \x03(\v20.master_pb.LookupVolumeResponse.VolumeIdLocationR\x11volumeIdLocations\x1a\x9a\x01\n" +
+	"\x13volume_id_locations\x18\x01 \x03(\v20.master_pb.LookupVolumeResponse.VolumeIdLocationR\x11volumeIdLocations\x1a\xca\x01\n" +
 	"\x10VolumeIdLocation\x12)\n" +
 	"\x11volume_or_file_id\x18\x01 \x01(\tR\x0evolumeOrFileId\x121\n" +
 	"\tlocations\x18\x02 \x03(\v2\x13.master_pb.LocationR\tlocations\x12\x14\n" +
 	"\x05error\x18\x03 \x01(\tR\x05error\x12\x12\n" +
-	"\x04auth\x18\x04 \x01(\tR\x04auth\"\xed\x01\n" +
+	"\x04auth\x18\x04 \x01(\tR\x04auth\x12.\n" +
+	"\x13min_writable_copies\x18\x05 \x01(\rR\x11minWritableCopies\"\xed\x01\n" +
 	"\bLocation\x12\x10\n" +
 	"\x03url\x18\x01 \x01(\tR\x03url\x12\x1d\n" +
 	"\n" +
