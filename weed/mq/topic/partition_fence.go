@@ -2,17 +2,15 @@ package topic
 
 import (
 	"sync/atomic"
-
-	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 )
 
 // PartitionFenceName is the partition directory entry naming the one broker allowed to write it.
 const PartitionFenceName = ".fence"
 
-// PartitionFence is the fence entry exactly as this broker stored it; every write presents it unchanged.
+// PartitionFence is the fence this broker stored; every write requires its token unchanged.
 type PartitionFence struct {
 	Path  string
-	Entry *filer_pb.Entry
+	Token string
 	lost  atomic.Bool
 }
 

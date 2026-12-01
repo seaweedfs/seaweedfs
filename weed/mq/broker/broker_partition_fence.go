@@ -67,8 +67,14 @@ func (b *MessageQueueBroker) takePartitionFence(ctx context.Context, t topic.Top
 			return nil, fmt.Errorf("fence %s is sealed", fencePath)
 		}
 		condition = &filer_pb.WriteCondition_Clause{Kind: filer_pb.WriteCondition_IF_ENTRY_EQUAL, ExpectedEntry: current}
+		if token := current.Extended[s3_constants.ExtETagKey]; len(token) > 0 {
+			condition = fenceTokenCondition(string(token))
+		}
 	}
 
+	// The token is the fence entry's etag, so writes can require it without reading
+	// the entry back through a filer that may not have caught up with the owner.
+	token := uuid.NewString()
 	now := time.Now().Unix()
 	fenceEntry := &filer_pb.Entry{
 		Name: name,
@@ -80,6 +86,7 @@ func (b *MessageQueueBroker) takePartitionFence(ctx context.Context, t topic.Top
 		Extended: map[string][]byte{
 			mq.ExtendedAttrFenceWriter: []byte(self),
 			mq.ExtendedAttrFenceEpoch:  []byte(strconv.FormatInt(epoch, 10)),
+			s3_constants.ExtETagKey:    []byte(token),
 		},
 	}
 	if err := b.fencedTransaction(ctx, string(fencePath), condition, uuid.NewString(), &filer_pb.ObjectMutation{
@@ -89,17 +96,13 @@ func (b *MessageQueueBroker) takePartitionFence(ctx context.Context, t topic.Top
 	}); err != nil {
 		return nil, err
 	}
-
-	// The filer fills in attributes, and later writes must present the entry as stored.
-	held, _, _, err := filer_pb.GetEntry(ctx, b, fencePath)
-	if err != nil {
-		return nil, fmt.Errorf("read back fence %s: %w", fencePath, err)
-	}
-	if heldEpoch, _ := fenceEpoch(held); string(held.Extended[mq.ExtendedAttrFenceWriter]) != self || heldEpoch != epoch {
-		return nil, fmt.Errorf("fence %s taken by %s at epoch %d: %w", fencePath, held.Extended[mq.ExtendedAttrFenceWriter], heldEpoch, errFenceLost)
-	}
 	glog.V(0).Infof("broker %s took fence %s at epoch %d", self, fencePath, epoch)
-	return &topic.PartitionFence{Path: string(fencePath), Entry: held}, nil
+	return &topic.PartitionFence{Path: string(fencePath), Token: token}, nil
+}
+
+// fenceTokenCondition holds while the fence entry is still the one written with token.
+func fenceTokenCondition(token string) *filer_pb.WriteCondition_Clause {
+	return &filer_pb.WriteCondition_Clause{Kind: filer_pb.WriteCondition_IF_ETAG_MATCH, Etags: []string{token}}
 }
 
 // fencedTransaction applies mutation on the filer owning the fence while condition

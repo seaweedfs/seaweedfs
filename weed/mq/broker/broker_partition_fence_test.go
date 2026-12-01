@@ -7,10 +7,12 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/mq"
 	"github.com/seaweedfs/seaweedfs/weed/mq/topic"
@@ -37,6 +39,8 @@ type fencingFiler struct {
 	dropResponses int
 	// records a mutation failure for the next transactions, as a store error does
 	failMutations int
+	// lookups answer from these entries, as a filer that has not caught up with the owner does
+	lagging map[string]*filer_pb.Entry
 	// runs under the lock before a transaction applies, to interleave another writer
 	beforeApply func()
 	volume      *httptest.Server
@@ -46,7 +50,11 @@ type fencingFiler struct {
 func (f *fencingFiler) LookupDirectoryEntry(_ context.Context, req *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	entry, found := f.entries[string(util.NewFullPath(req.Directory, req.Name))]
+	entries := f.entries
+	if f.lagging != nil {
+		entries = f.lagging
+	}
+	entry, found := entries[string(util.NewFullPath(req.Directory, req.Name))]
 	if !found {
 		return nil, status.Error(codes.NotFound, filer_pb.ErrNotFound.Error())
 	}
@@ -86,6 +94,8 @@ func (f *fencingFiler) apply(req *filer_pb.ObjectTransactionRequest) *filer_pb.O
 			holds = current == nil
 		case filer_pb.WriteCondition_IF_ENTRY_EQUAL:
 			holds = current != nil && clause.ExpectedEntry != nil && proto.Equal(current, clause.ExpectedEntry)
+		case filer_pb.WriteCondition_IF_ETAG_MATCH:
+			holds = current != nil && slices.Contains(clause.Etags, string(current.Extended[s3_constants.ExtETagKey]))
 		}
 		if !holds {
 			return &filer_pb.ObjectTransactionResponse{Error: "precondition failed", ErrorCode: filer_pb.FilerError_PRECONDITION_FAILED}
@@ -183,8 +193,8 @@ func TestTakeAbsentFenceRequiresItStillAbsent(t *testing.T) {
 			t.Errorf("fence carries %s", key)
 		}
 	}
-	if fence.Path != path || !proto.Equal(fence.Entry, f.entry(path)) {
-		t.Errorf("held fence %v is not the stored %v", fence.Entry, f.entry(path))
+	if fence.Path != path || fence.Token == "" || string(f.entry(path).Extended[s3_constants.ExtETagKey]) != fence.Token {
+		t.Errorf("held fence token %q is not the stored %v", fence.Token, f.entry(path))
 	}
 }
 
@@ -206,13 +216,32 @@ func TestTakePresentFenceRequiresTheEntryAsRead(t *testing.T) {
 	if len(clauses) != 1 || clauses[0].Kind != filer_pb.WriteCondition_IF_ENTRY_EQUAL || !proto.Equal(clauses[0].ExpectedEntry, previous) {
 		t.Errorf("condition %v, want IF_ENTRY_EQUAL on %v", clauses, previous)
 	}
-	if string(fence.Entry.Extended[mq.ExtendedAttrFenceEpoch]) != "3" || !proto.Equal(fence.Entry, f.entry(path)) {
-		t.Errorf("held fence %v", fence.Entry)
+	if stored := f.entry(path); string(stored.Extended[mq.ExtendedAttrFenceEpoch]) != "3" || string(stored.Extended[s3_constants.ExtETagKey]) != fence.Token {
+		t.Errorf("stored fence %v, held token %q", stored, fence.Token)
 	}
 
-	// the same epoch can be taken again, as a restarted leader does
-	if _, err := b.takePartitionFence(context.Background(), fenceTestTopic, fenceTestPartition, 3); err != nil {
+	// the same epoch can be taken again, as a restarted leader does, requiring the token as read
+	again, err := b.takePartitionFence(context.Background(), fenceTestTopic, fenceTestPartition, 3)
+	if err != nil {
 		t.Fatal(err)
+	}
+	if clauses := f.transactions()[1].Condition.GetClauses(); len(clauses) != 1 || clauses[0].Kind != filer_pb.WriteCondition_IF_ETAG_MATCH || !slices.Equal(clauses[0].Etags, []string{fence.Token}) {
+		t.Errorf("retake condition %v, want the token %q", clauses, fence.Token)
+	}
+	if again.Token == fence.Token {
+		t.Error("a retaken fence kept its token")
+	}
+}
+
+// The take is decided by the owner's transaction, so a filer whose reads lag
+// behind the owner does not turn a taken fence into a lost one.
+func TestTakeFenceThroughALaggingFiler(t *testing.T) {
+	f, b := newFencingFiler(t)
+	f.lagging = map[string]*filer_pb.Entry{}
+	localPartition, flush := newFencedPartition(t, b)
+	flush(localPartition.LogBuffer, time.Now(), time.Now(), []byte("data"), 0, 9)
+	if localPartition.IsFenced() || len(f.transactions()) != 2 {
+		t.Errorf("fenced=%v after %d transactions", localPartition.IsFenced(), len(f.transactions()))
 	}
 }
 

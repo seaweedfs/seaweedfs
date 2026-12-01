@@ -74,7 +74,7 @@ func (b *MessageQueueBroker) writeLogFile(ctx context.Context, fence *topic.Part
 		}
 	}
 
-	condition := &filer_pb.WriteCondition_Clause{Kind: filer_pb.WriteCondition_IF_ENTRY_EQUAL, ExpectedEntry: fence.Entry}
+	condition := fenceTokenCondition(fence.Token)
 	mutation := &filer_pb.ObjectMutation{Type: filer_pb.ObjectMutation_PUT, Directory: dir, Entry: entry}
 	requestId := uuid.NewString()
 	err := retryLogWrite(ctx, targetFile, func() error {
