@@ -135,6 +135,19 @@ func TestChunkUploadKeepsTheFullStoreAnswer(t *testing.T) {
 		t.Fatalf("an object whose first attempt found the store full answered %v", err)
 	}
 
+	// A final answer after a full one: the full answer is kept.
+	calls = 0
+	err = layer.putCapturedWith(context.Background(), "k2", []byte("x"), func(context.Context) error {
+		calls++
+		if calls == 1 {
+			return full
+		}
+		return fmt.Errorf("%w: refused", ErrChunkPutFinal)
+	})
+	if !errors.Is(err, ErrChunkRemoteFull) || !errors.Is(err, ErrChunkPutFinal) {
+		t.Fatalf("a final answer after a full store answered %v, want both", err)
+	}
+
 	// A batch: one upload fails plainly first, another finds the store full.
 	// Both are in flight before either answers.
 	started, plainDone := make(chan struct{}), make(chan struct{})
