@@ -663,3 +663,33 @@ func TestTakeFenceLosesToARenewalAfterItsCheck(t *testing.T) {
 		t.Fatalf("fence moved to %s", writer)
 	}
 }
+
+// A leader whose follower cannot be reached seals and reports under the access
+// lock, so a filer that keeps failing must not hold the load forever.
+func TestFailedReplicaStartDoesNotWaitOnAFailingFiler(t *testing.T) {
+	f, b := newFencingFiler(t)
+	defer func(timeout time.Duration) { fenceTakeTimeout = timeout }(fenceTakeTimeout)
+	fenceTakeTimeout = 500 * time.Millisecond
+	took := false
+	f.beforeApply = func() {
+		if took {
+			f.failMutations = 1 << 30
+		}
+		took = true
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := b.newLeaderPartition(fenceTestTopic, fenceTestPartition, &mq_pb.BrokerPartitionAssignment{
+			Partition: fenceTestPartition.ToPbPartition(), Epoch: 1, FollowerBroker: "127.0.0.1:1",
+		})
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if !errors.Is(err, errGenerationEnded) {
+			t.Fatalf("load with an unreachable follower returned %v", err)
+		}
+	case <-time.After(15 * time.Second):
+		t.Fatal("seal after a failed replica start never gave up")
+	}
+}

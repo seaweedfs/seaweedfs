@@ -57,7 +57,10 @@ func (b *MessageQueueBroker) newLeaderPartition(t topic.Topic, partition topic.P
 		})
 		if err != nil {
 			localPartition.Shutdown()
-			b.sealAndReportGeneration(context.Background(), t, partition, fence, epoch)
+			// callers hold accessLock, so the seal gives up and the report goes out regardless
+			sealCtx, cancelSeal := context.WithTimeout(context.Background(), fenceTakeTimeout)
+			b.sealAndReportGeneration(sealCtx, t, partition, fence, epoch)
+			cancelSeal()
 			return nil, fmt.Errorf("%v: %w", err, errGenerationEnded)
 		}
 		localPartition.Replica, localPartition.Follower = replica, follower
