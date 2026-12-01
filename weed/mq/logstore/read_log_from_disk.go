@@ -31,6 +31,10 @@ type logFileIndex struct {
 	marks    []logFileMark
 	lastName string
 	unmarked int
+	// maxOffset is the highest offset recorded so far; a later name starting below it
+	// makes the partition unordered, as files written under clock skew can be
+	maxOffset int64
+	unordered bool
 }
 
 type logFileMark struct {
@@ -47,8 +51,12 @@ func (x *logFileIndex) add(entries []*filer_pb.Entry) {
 		if entry.Name <= x.lastName {
 			continue
 		}
+		minOffset, maxOffset, hasOffsets := logFileOffsets(entry)
+		if hasOffsets {
+			x.unordered = x.unordered || minOffset < x.maxOffset
+			x.maxOffset = max(x.maxOffset, maxOffset)
+		}
 		if len(x.marks) == 0 || x.unmarked >= logFileIndexStride-1 {
-			minOffset, _, hasOffsets := logFileOffsets(entry)
 			x.marks = append(x.marks, logFileMark{name: entry.Name, minOffset: minOffset, hasOffsets: hasOffsets})
 			x.unmarked = 0
 		} else {
@@ -69,10 +77,14 @@ func (x *logFileIndex) markBefore(name string) string {
 }
 
 // markAtOffset is the last marked file starting at or before offset, or "" for the start.
-// Offsets grow with names, so no earlier file can hold offset, including one with no offset range.
+// Where offsets grow with names, no earlier file can hold offset, including one with no
+// offset range; an unordered partition is always read from the start.
 func (x *logFileIndex) markAtOffset(offset int64) string {
 	x.Lock()
 	defer x.Unlock()
+	if x.unordered {
+		return ""
+	}
 	for i := len(x.marks) - 1; i >= 0; i-- {
 		if m := x.marks[i]; m.hasOffsets && m.minOffset <= offset {
 			return m.name

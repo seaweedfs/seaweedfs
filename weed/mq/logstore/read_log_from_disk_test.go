@@ -341,4 +341,7 @@ func TestReadFromDiskByOffsetFindsAFileSortingBeforeLowerOffsets(t *testing.T) {
 	if got := readOffsets(t, read, 0); !slices.Equal(slices.Sorted(slices.Values(got)), offsetsFrom(0, 2*files+2)) {
 		t.Errorf("read %d offsets from 0, want %d", len(got), 2*files+2)
 	}
+	if got := readOffsets(t, read, 2*files); !slices.Equal(got, offsetsFrom(2*files, 2*files+2)) {
+		t.Errorf("read %v from the skewed file once the reader had listed the partition", got)
+	}
 }
