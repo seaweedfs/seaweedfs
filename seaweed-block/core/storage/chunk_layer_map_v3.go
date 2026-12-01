@@ -44,7 +44,7 @@ func (l *chunkLayerImpl) persistCapturedMapV3(versions map[uint64]uint64) {
 	cp := v.pub.cur.CheckpointLSN
 	need := false
 	for i, e := range v.mapEntries {
-		if e != v.pub.mapCurrent.entries[i] {
+		if e != v.pub.mapCurrent.entries.at(i) {
 			need = true
 			break
 		}

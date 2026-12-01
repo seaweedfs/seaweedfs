@@ -493,7 +493,7 @@ func TestCheckpointV3_SpeculativeMaximumAfterDroppedSuffix(t *testing.T) {
 		t.Fatal(err)
 	}
 	d := s.v3.pub.current()
-	e := prepared.candidate.entries[0]
+	e := prepared.candidate.entries.at(int(0))
 	if e.LSN != 3 || e.Unknown || d.CheckpointLSN != 1 || d.W != 1 {
 		t.Fatalf("speculative maximum: entry%+v cp%d W%d", e, d.CheckpointLSN, d.W)
 	}
@@ -524,7 +524,7 @@ func TestCheckpointV3_SpeculativeMaximumAfterDroppedSuffix(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if held.candidate.entries[0].Unknown {
+	if held.candidate.entries.at(int(0)).Unknown {
 		t.Fatal("setup: held candidate already UNKNOWN")
 	}
 	if lsn, err := r.Write(1, blk(0xB2)); err != nil || lsn != 2 {

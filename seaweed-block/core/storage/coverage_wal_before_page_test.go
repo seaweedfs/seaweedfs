@@ -57,7 +57,7 @@ func TestCoveragePublicationSyncsItsSpeculativeWALBeforeMap(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if !walSynced || prepared.candidate.entries[0].LSN != maxLSN {
+			if !walSynced || prepared.candidate.entries.at(int(0)).LSN != maxLSN {
 				t.Fatal("snapshot did not preserve and sync its speculative maximum")
 			}
 			if _, err := s.v3.pub.publishMapV3(&s.mu, nil, prepared, nil); err != nil {

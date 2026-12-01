@@ -485,7 +485,7 @@ func openWALStoreV3File(path string, f *os.File, requireMap bool, opts WALStoreO
 			}
 			openProgress.finish()
 			v.ownedMap = ownedMap
-			v.mapEntries, err = copyRecoveryMapPhase(progressCtx, RecoveryOpenCopy, nil, mapCurrent.entries)
+			v.mapEntries, err = copyRecoverySnapshotPhase(progressCtx, RecoveryOpenCopy, nil, mapCurrent.entries)
 			if err != nil {
 				return err
 			}
@@ -650,7 +650,8 @@ func (s *WALStore) recoverV3(ctx context.Context) (uint64, error) {
 	if v.ownedMap != nil {
 		v.pub.descMu.Lock()
 		if v.pub.mapCurrent.formatID() == mapFormatIDCoverage {
-			for index, entry := range v.pub.mapCurrent.entries {
+			for index := 0; index < v.pub.mapCurrent.entries.len(); index++ {
+				entry := v.pub.mapCurrent.entries.at(index)
 				if index%256 == 0 {
 					if err := ctx.Err(); err != nil {
 						v.pub.descMu.Unlock()
@@ -664,7 +665,7 @@ func (s *WALStore) recoverV3(ctx context.Context) (uint64, error) {
 			}
 		}
 		var err error
-		v.mapEntries, err = copyRecoveryMap(ctx, v.mapEntries, v.pub.mapCurrent.entries)
+		v.mapEntries, err = copyRecoverySnapshotPhase(ctx, RecoveryMap, v.mapEntries, v.pub.mapCurrent.entries)
 		v.pub.descMu.Unlock()
 		if err != nil {
 			return 0, err

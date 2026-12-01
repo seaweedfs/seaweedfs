@@ -321,7 +321,7 @@ func TestChunkCoverageBaselineCannotOutliveItsRetainedWAL(t *testing.T) {
 			if _, err := s.v3.pub.publishMapV3(&s.mu, nil, prepared, nil); err != nil {
 				t.Fatal(err)
 			}
-			if s.v3.pub.current().W != 0 || s.v3.pub.mapCurrent.entries[0].LSN != 1 {
+			if s.v3.pub.current().W != 0 || s.v3.pub.mapCurrent.entries.at(int(0)).LSN != 1 {
 				t.Fatal("control did not persist a bitmap ahead of W")
 			}
 			if damaged {
@@ -611,7 +611,7 @@ func TestChunkCoverageHalfFenceReusedMapOpensTheIntactLegacySlot(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	entries := append([]chunkLSNEntryV3(nil), prior.entries...)
+	entries := prior.entries.all()
 	entries[0].Unknown = !entries[0].Unknown
 	_, err = oldMap.Prepare(prior.generation+1, prior.covered, entries, prior)
 	if err != nil {

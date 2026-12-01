@@ -108,16 +108,24 @@ func copyRecoveryMap(ctx context.Context, dst, src []chunkLSNEntryV3) ([]chunkLS
 }
 
 func copyRecoveryMapPhase(ctx context.Context, phase RecoveryPhase, dst, src []chunkLSNEntryV3) ([]chunkLSNEntryV3, error) {
+	return copyRecoveryEntrySource(ctx, phase, dst, len(src), func(out []chunkLSNEntryV3, start int) { copy(out, src[start:]) })
+}
+
+func copyRecoverySnapshotPhase(ctx context.Context, phase RecoveryPhase, dst []chunkLSNEntryV3, src mapEntrySnapshot) ([]chunkLSNEntryV3, error) {
+	return copyRecoveryEntrySource(ctx, phase, dst, src.len(), src.copyInto)
+}
+
+func copyRecoveryEntrySource(ctx context.Context, phase RecoveryPhase, dst []chunkLSNEntryV3, count int, copyInto func([]chunkLSNEntryV3, int)) ([]chunkLSNEntryV3, error) {
 	// A canceled copy must not change the live map, including its backing
 	// array. Publish this private candidate only after every entry was copied.
-	candidate := make([]chunkLSNEntryV3, 0, len(src))
+	candidate := make([]chunkLSNEntryV3, count)
 	progress := newRecoveryReporter(ctx, phase)
-	for start := 0; start < len(src); start += 256 {
+	for start := 0; start < count; start += 256 {
 		if err := ctx.Err(); err != nil {
 			return dst, err
 		}
-		end := min(start+256, len(src))
-		candidate = append(candidate, src[start:end]...)
+		end := min(start+256, count)
+		copyInto(candidate[start:end], start)
 		progress.advance(uint64(end - start))
 	}
 	progress.finish()

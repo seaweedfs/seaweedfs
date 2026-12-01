@@ -122,8 +122,8 @@ func TestChunkMapExtentsV3CrashBeforePublicationOfAReusedExtent(t *testing.T) {
 		t.Fatalf("reopen of the selected slot after the crash: %v", err)
 	}
 	defer r.Close()
-	if rc.entries[0].LSN != 100+cur.generation {
-		t.Fatalf("selected slot reads LSN %d", rc.entries[0].LSN)
+	if rc.entries.at(int(0)).LSN != 100+cur.generation {
+		t.Fatalf("selected slot reads LSN %d", rc.entries.at(int(0)).LSN)
 	}
 	if _, _, err := readChunkLSNMapV3(r.fd, prev.descriptor(d), 1); err != nil {
 		t.Fatalf("fallback after the crash: %v", err)
@@ -335,8 +335,8 @@ func TestChunkMapExtentsV3TruncationFaultKeepsTheSlotRoots(t *testing.T) {
 		t.Fatalf("reopen after the truncation fault: %v", err)
 	}
 	defer r.Close()
-	if rc.entries[0].LSN != 100+next.generation {
-		t.Fatalf("selected root reads LSN %d", rc.entries[0].LSN)
+	if rc.entries.at(int(0)).LSN != 100+next.generation {
+		t.Fatalf("selected root reads LSN %d", rc.entries.at(int(0)).LSN)
 	}
 	if _, _, err := readChunkLSNMapV3(r.fd, low.descriptor(d), 1); err != nil {
 		t.Fatalf("fallback after the truncation fault: %v", err)

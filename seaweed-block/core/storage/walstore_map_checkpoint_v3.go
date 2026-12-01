@@ -39,7 +39,7 @@ func (s *WALStore) recordMapReplayV3(lba, lsn uint64) {
 	}
 	index := lba / v.ownedMap.chunkBlocks
 	prior := v.mapEntries[index].Local
-	baseline := v.pub.mapCurrent.entries[index].LSN
+	baseline := v.pub.mapCurrent.entries.at(int(index)).LSN
 	s.recordMapWriteV3(lba, lsn)
 	if lsn <= baseline {
 		v.mapEntries[index].Local = prior

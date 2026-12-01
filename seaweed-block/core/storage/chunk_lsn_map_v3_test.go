@@ -233,7 +233,7 @@ func TestChunkLSNMapV3_OrderOwnedOpenAndClippedPage(t *testing.T) {
 		t.Fatal(e)
 	}
 	defer reopened.Close()
-	if len(loaded.entries) != 251 || !loaded.entries[250].Unknown {
+	if loaded.entries.len() != 251 || !loaded.entries.at(int(250)).Unknown {
 		t.Fatal("clipped final chunk lost")
 	}
 	// The last page has precisely one entry even though the last chunk is clipped.

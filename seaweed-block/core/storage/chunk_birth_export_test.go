@@ -34,7 +34,7 @@ func DroppedSuffixBirthStoreForTest(t *testing.T, remote ChunkRemote) *WALStore 
 		t.Fatal(err)
 	}
 	d := s.v3.pub.current()
-	if e := prepared.candidate.entries[0]; e.LSN != 3 || d.CheckpointLSN != 1 || d.W != 1 {
+	if e := prepared.candidate.entries.at(int(0)); e.LSN != 3 || d.CheckpointLSN != 1 || d.W != 1 {
 		t.Fatalf("setup entry%+v cp%d W%d", e, d.CheckpointLSN, d.W)
 	}
 	if _, err := s.v3.pub.publishMapV3(&s.mu, nil, prepared, nil); err != nil {

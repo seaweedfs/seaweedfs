@@ -27,6 +27,18 @@ func coverageShapeAdmitted(shape mapShapeV3, cb uint64) bool {
 	if cb > counterMaxV3-63 || !take(shape.chunks, ((cb+63)/64)*8) || !take(shape.chunks, chunkMapEntryMemoryBytes) {
 		return false
 	}
+	// Candidate entry values have immutable leaf headers and bounded-fanout
+	// branch arrays in addition to the entry storage accounted above.
+	entryPages := (shape.chunks + mapEntryLeafSize - 1) / mapEntryLeafSize
+	if !take(entryPages, mapEntryNodeMemoryBytes) {
+		return false
+	}
+	for entryPages > 1 {
+		entryPages = (entryPages + mapEntryFanout - 1) / mapEntryFanout
+		if !take(entryPages, mapEntryNodeMemoryBytes+mapEntryBranchMemoryBytes) {
+			return false
+		}
+	}
 	for nodes := shape.pages; ; nodes = (nodes + coverageTreeFanout - 1) / coverageTreeFanout {
 		if !take(nodes, 40) {
 			return false
