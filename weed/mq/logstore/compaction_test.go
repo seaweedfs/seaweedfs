@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -36,8 +37,15 @@ type compactionFiler struct {
 	mu      sync.Mutex
 	entries map[string]*filer_pb.Entry
 	blobs   map[string][]byte
-	nextKey int
 	volume  *httptest.Server
+}
+
+// compactionFileKeys numbers file ids across fixtures, as the parquet reader's
+// chunk cache is package-wide and keyed by file id.
+var compactionFileKeys atomic.Int64
+
+func newCompactionFileId() string {
+	return fmt.Sprintf("3,%x12345678", compactionFileKeys.Add(1))
 }
 
 func (f *compactionFiler) volumeUrl() string { return strings.TrimPrefix(f.volume.URL, "http://") }
@@ -81,10 +89,7 @@ func (f *compactionFiler) CreateEntry(_ context.Context, req *filer_pb.CreateEnt
 }
 
 func (f *compactionFiler) AssignVolume(context.Context, *filer_pb.AssignVolumeRequest) (*filer_pb.AssignVolumeResponse, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.nextKey++
-	return &filer_pb.AssignVolumeResponse{FileId: fmt.Sprintf("3,%x12345678", 0x100+f.nextKey), Location: &filer_pb.Location{Url: f.volumeUrl()}}, nil
+	return &filer_pb.AssignVolumeResponse{FileId: newCompactionFileId(), Location: &filer_pb.Location{Url: f.volumeUrl()}}, nil
 }
 
 func (f *compactionFiler) LookupVolume(_ context.Context, req *filer_pb.LookupVolumeRequest) (*filer_pb.LookupVolumeResponse, error) {
@@ -164,10 +169,9 @@ func (f *compactionFiler) putLogFile(t *testing.T, start time.Time, minOffset in
 		buf = binary.BigEndian.AppendUint32(buf, uint32(len(data)))
 		buf = append(buf, data...)
 	}
+	fileId := newCompactionFileId()
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.nextKey++
-	fileId := fmt.Sprintf("3,%x12345678", f.nextKey)
 	f.blobs["/"+fileId] = buf
 	name := topic.LogFileName(start, minOffset)
 	f.entries[topic.PartitionDir(compactionTopic, compactionPartition)+"/"+name] = &filer_pb.Entry{
