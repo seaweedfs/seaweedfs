@@ -318,6 +318,12 @@ func (h Head) Encode() ([]byte, error) {
 	return b, err
 }
 
+// ErrHeadNewerVersion refuses a HEAD written by a newer format version: a
+// binary too old to read it, not damage. It wraps ErrMalformed, so every
+// caller that refuses a malformed HEAD for good (Start among them) refuses
+// this one the same way; its text names the cure.
+var ErrHeadNewerVersion = fmt.Errorf("%w: HEAD written by a newer version: use a newer binary", ErrMalformed)
+
 // DecodeHead parses canonical HEAD bytes for the volume whose VOLUME
 // record carries volume; unknown fields and non-canonical bytes are
 // refused, and so is a HEAD of another volume id (ErrIdentity): one left
@@ -326,6 +332,21 @@ func (h Head) Encode() ([]byte, error) {
 func DecodeHead(b []byte, gen uint64, volume VolumeID) (Head, error) {
 	if volume.IsZero() {
 		return Head{}, errors.New("layout: DecodeHead needs the volume's id from its VOLUME")
+	}
+	// A version field is a later format's (v1.1 writes version 1 first):
+	// read it leniently and refuse the HEAD as newer, never as damaged.
+	var probe struct {
+		Version json.RawMessage `json:"version"`
+	}
+	if err := json.Unmarshal(b, &probe); err != nil {
+		return Head{}, fmt.Errorf("%w: HEAD: %v", ErrMalformed, err)
+	}
+	if probe.Version != nil {
+		var v uint64
+		if err := json.Unmarshal(probe.Version, &v); err != nil || v == 0 {
+			return Head{}, fmt.Errorf("%w: HEAD version %s", ErrMalformed, probe.Version)
+		}
+		return Head{}, fmt.Errorf("%w (version %d; this binary reads only the v1.0 format)", ErrHeadNewerVersion, v)
 	}
 	var d headDoc
 	dec := json.NewDecoder(bytes.NewReader(b))

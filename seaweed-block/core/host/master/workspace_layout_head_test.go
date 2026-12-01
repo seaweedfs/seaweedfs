@@ -15,18 +15,39 @@ import (
 
 type workspaceHeadBlobs struct{}
 
+// workspaceHeadPuts counts blob uploads the HEAD reader attempts.
+var workspaceHeadPuts atomic.Int32
+
 func (workspaceHeadBlobs) Put(context.Context, []byte) (string, error) {
+	workspaceHeadPuts.Add(1)
 	return "", errors.New("HEAD reader must not upload")
 }
 func (workspaceHeadBlobs) Get(context.Context, string) ([]byte, error) {
 	return nil, errors.New("HEAD reader must not hydrate")
 }
 
-// headFiler counts HEAD lookups and can fail them (a filer that is down).
+// headFiler counts HEAD lookups and can fail them (a filer that is down),
+// and counts every create, update and delete attempted through it.
 type headFiler struct {
 	*chunkstore.MemFiler
 	lookups atomic.Int32
+	writes  atomic.Int32
 	fail    error
+}
+
+func (f *headFiler) CreateEntry(ctx context.Context, dir string, e *filerpb.Entry, oExcl bool) error {
+	f.writes.Add(1)
+	return f.MemFiler.CreateEntry(ctx, dir, e, oExcl)
+}
+
+func (f *headFiler) UpdateEntry(ctx context.Context, dir string, e *filerpb.Entry, expected map[string][]byte) error {
+	f.writes.Add(1)
+	return f.MemFiler.UpdateEntry(ctx, dir, e, expected)
+}
+
+func (f *headFiler) DeleteEntry(ctx context.Context, dir, name string, expected map[string][]byte) error {
+	f.writes.Add(1)
+	return f.MemFiler.DeleteEntry(ctx, dir, name, expected)
 }
 
 func (f *headFiler) LookupEntry(ctx context.Context, dir, name string) (*filerpb.Entry, error) {
@@ -143,6 +164,9 @@ func TestWorkspaceLayoutHEADRefusalsAndStates(t *testing.T) {
 		{name: "legacy content", alter: func(e *filerpb.Entry) {
 			e.Content = []byte(`{"format":1,"gen":9,"epoch":3,"holder":"node/r","remote_lsn":42}`)
 		}},
+		{name: "HEAD of a newer version", alter: func(e *filerpb.Entry) {
+			e.Content = append(append([]byte(`{"version":1,`), e.Content[1:len(e.Content)-1]...), []byte(`,"current_bytes":10,"ext":{"later":1}}`)...)
+		}, sentinel: layout.ErrHeadNewerVersion},
 		{name: "oversized inline HEAD", alter: func(e *filerpb.Entry) { e.Content = bytes.Repeat([]byte("x"), layout.MaxHeadBytes+1) }, sentinel: layout.ErrHeadTooLarge},
 		{name: "not found", absent: true, sentinel: layout.ErrHeadAbsent},
 		{name: "unavailable", down: true},
@@ -181,7 +205,13 @@ func TestWorkspaceLayoutHEADRefusalsAndStates(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			puts := workspaceHeadPuts.Load()
 			got, err := read(ctx, "v")
+			// The reader writes nothing, whatever it answers: no filer
+			// create, update or delete and no blob upload is attempted.
+			if n, p := f.writes.Load(), workspaceHeadPuts.Load()-puts; n != 0 || p != 0 {
+				t.Fatalf("the HEAD reader attempted %d filer writes and %d uploads; want none", n, p)
+			}
 			wantTime := int64(100e9)
 			if tc.name == "unknown mtime" || tc.name == "out-of-range mtime" {
 				wantTime = 0
