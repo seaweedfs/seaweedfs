@@ -9,12 +9,12 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"log"
 	"math"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime/debug"
 	"strconv"
 	"strings"
 	"time"
@@ -163,6 +163,10 @@ type flags struct {
 	// gating through the durable WriteObserver seam.
 	replicationAck string
 	version        bool
+
+	// memoryLimitFallback says why the default soft memory limit is in
+	// force instead of a cgroup-derived one (seam).
+	memoryLimitFallback string
 }
 
 // volumeLockDirTestOnlyFlag is hidden from --help (printVisibleUsage).
@@ -592,13 +596,11 @@ func main() {
 		fmt.Println(buildinfo.Version("blockvolume"))
 		return
 	}
-	if f.memoryLimitMiB > 0 {
-		debug.SetMemoryLimit(f.memoryLimitMiB << 20)
-	}
 	if err := logging.Configure(f.logLevel); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(2)
 	}
+	applyMemoryLimit(f, log.Printf)
 	os.Exit(run(f))
 }
 

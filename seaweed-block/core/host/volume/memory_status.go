@@ -16,6 +16,9 @@ type ProcessMemoryStatus struct {
 	HeapSysBytes      uint64 // Go heap bytes obtained from the OS (HeapSys)
 	HeapReleasedBytes uint64 // Go heap bytes returned to the OS (HeapReleased)
 	SoftLimitBytes    int64  // the Go soft memory limit in force (flag, GOMEMLIMIT or cgroup-derived default)
+	// SoftLimitFallback says why SoftLimitBytes is the default instead of a
+	// cgroup-derived limit (seam).
+	SoftLimitFallback string `json:",omitempty"`
 	RSSBytes          uint64 // resident set size from /proc/self/status (VmRSS); 0 off Linux
 	AnonymousRSSBytes uint64 // anonymous resident memory (RssAnon); 0 off Linux
 }
