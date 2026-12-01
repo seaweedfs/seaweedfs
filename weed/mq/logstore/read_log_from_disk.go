@@ -166,7 +166,25 @@ func logFileTsNs(entry *filer_pb.Entry, key string) (int64, bool) {
 	return 0, false
 }
 
+// logReader lists the log files a read needs before reading them, so a merged read
+// knows which offsets the log files hold before anything is delivered.
+type logReader struct {
+	list func(startPosition log_buffer.MessagePosition, stopTsNs int64) ([]*filer_pb.Entry, error)
+	read func(candidateFiles []*filer_pb.Entry, startPosition log_buffer.MessagePosition, stopTsNs int64, eachLogEntryFn log_buffer.EachLogEntryFuncType) (log_buffer.MessagePosition, bool, error)
+}
+
 func GenLogOnDiskReadFunc(filerClient filer_pb.FilerClient, t topic.Topic, p topic.Partition) log_buffer.LogReadFromDiskFuncType {
+	logs := newLogReader(filerClient, t, p)
+	return func(startPosition log_buffer.MessagePosition, stopTsNs int64, eachLogEntryFn log_buffer.EachLogEntryFuncType) (log_buffer.MessagePosition, bool, error) {
+		candidateFiles, err := logs.list(startPosition, stopTsNs)
+		if err != nil {
+			return log_buffer.MessagePosition{}, false, err
+		}
+		return logs.read(candidateFiles, startPosition, stopTsNs, eachLogEntryFn)
+	}
+}
+
+func newLogReader(filerClient filer_pb.FilerClient, t topic.Topic, p topic.Partition) logReader {
 	partitionDir := topic.PartitionDir(t, p)
 	index := &logFileIndex{}
 
@@ -320,12 +338,11 @@ func GenLogOnDiskReadFunc(filerClient filer_pb.FilerClient, t topic.Topic, p top
 		return
 	}
 
-	return func(startPosition log_buffer.MessagePosition, stopTsNs int64, eachLogEntryFn log_buffer.EachLogEntryFuncType) (lastReadPosition log_buffer.MessagePosition, isDone bool, err error) {
+	list := func(startPosition log_buffer.MessagePosition, stopTsNs int64) (candidateFiles []*filer_pb.Entry, err error) {
 		resumeFileName := startPosition.Time.UTC().Format(topic.TIME_FORMAT)
 		startTsNs := startPosition.Time.UnixNano()
 		startFileName := index.markBefore(startTsNs)
 		stopTime := time.Unix(0, stopTsNs)
-		var processedTsNs int64
 
 		// Check if this is an offset-based subscription
 		isOffsetBased := startPosition.IsOffsetBased
@@ -338,7 +355,6 @@ func GenLogOnDiskReadFunc(filerClient filer_pb.FilerClient, t topic.Topic, p top
 		}
 
 		// For offset-based reads, skip files whose offset range ends before the offset
-		var candidateFiles []*filer_pb.Entry
 		var foundStartFile bool
 		var listed []*filer_pb.Entry
 		var beforeResume *filer_pb.Entry
@@ -417,7 +433,17 @@ func GenLogOnDiskReadFunc(filerClient filer_pb.FilerClient, t topic.Topic, p top
 
 		glog.V(2).Infof("found %d candidate files for topic=%s partition=%s offset=%d",
 			len(candidateFiles), t.Name, p, startOffset)
+		return candidateFiles, nil
+	}
 
+	read := func(candidateFiles []*filer_pb.Entry, startPosition log_buffer.MessagePosition, stopTsNs int64, eachLogEntryFn log_buffer.EachLogEntryFuncType) (lastReadPosition log_buffer.MessagePosition, isDone bool, err error) {
+		startTsNs := startPosition.Time.UnixNano()
+		isOffsetBased := startPosition.IsOffsetBased
+		var startOffset int64
+		if isOffsetBased {
+			startOffset = startPosition.Offset
+		}
+		var processedTsNs int64
 		if len(candidateFiles) == 0 {
 			glog.V(2).Infof("no files found in %s", partitionDir)
 			return startPosition, isDone, nil
@@ -478,4 +504,5 @@ func GenLogOnDiskReadFunc(filerClient filer_pb.FilerClient, t topic.Topic, p top
 		}
 		return
 	}
+	return logReader{list: list, read: read}
 }

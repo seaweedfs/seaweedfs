@@ -533,16 +533,16 @@ func TestReadFromDiskStopsWhenTheCallbackIsDone(t *testing.T) {
 	files[0].Extended[mq.ExtendedAttrOffsetMax] = binary.BigEndian.AppendUint64(nil, 3)
 	files = []*filer_pb.Entry{files[0], files[2]}
 	_, client := serveFiler(t, volume, files...)
-	// an offset read takes parquet files first, a timestamp read takes them last
-	noParquet := func(start log_buffer.MessagePosition, _ int64, _ log_buffer.EachLogEntryFuncType) (log_buffer.MessagePosition, bool, error) {
-		if !start.IsOffsetBased {
-			t.Error("read parquet files after the log files were done")
-		}
+	noParquet := func(start log_buffer.MessagePosition, _, _ int64, _ log_buffer.EachLogEntryFuncType) (log_buffer.MessagePosition, bool, error) {
+		t.Error("read parquet files below or after log files that were done")
 		return start, false, nil
+	}
+	logs := func() logReader {
+		return newLogReader(client, topic.NewTopic("test", "t"), topic.Partition{RingSize: 2520, RangeStop: 2520, UnixTimeNs: 1})
 	}
 
 	for _, stopAt := range []int64{0, 2, 3} {
-		read := mergeReadFuncs(testPartitionReader(client), noParquet)
+		read := mergeReadFuncs(logs(), noParquet)
 		volume.Lock()
 		clear(volume.fetched)
 		volume.Unlock()
@@ -569,7 +569,7 @@ func TestReadFromDiskStopsWhenTheCallbackIsDone(t *testing.T) {
 	}
 
 	var got []int64
-	position, isDone, err := mergeReadFuncs(testPartitionReader(client), noParquet)(log_buffer.NewMessagePosition(1, -2), 0, func(logEntry *filer_pb.LogEntry) (bool, error) {
+	position, isDone, err := mergeReadFuncs(logs(), noParquet)(log_buffer.NewMessagePosition(1, -2), 0, func(logEntry *filer_pb.LogEntry) (bool, error) {
 		got = append(got, logEntry.TsNs)
 		return len(got) == 3, nil
 	})

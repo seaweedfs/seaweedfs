@@ -160,16 +160,26 @@ func (f *compactionFiler) putTopicConf(t *testing.T) {
 
 // putLogFile stores a flushed window holding one message per timestamp, numbered from minOffset.
 func (f *compactionFiler) putLogFile(t *testing.T, start time.Time, minOffset int64, tsNs ...int64) {
-	var buf []byte
+	var entries []*filer_pb.LogEntry
 	for i, ts := range tsNs {
 		offset := minOffset + int64(i)
-		data, err := proto.Marshal(&filer_pb.LogEntry{TsNs: ts, Key: []byte(fmt.Sprintf("k%d", offset)), Data: []byte(fmt.Sprintf("value-%d", offset)), Offset: offset})
+		entries = append(entries, &filer_pb.LogEntry{TsNs: ts, Key: []byte(fmt.Sprintf("k%d", offset)), Data: []byte(fmt.Sprintf("value-%d", offset)), Offset: offset})
+	}
+	f.putLogEntries(t, start, entries...)
+}
+
+// putLogEntries stores a flushed window holding entries, which are numbered in order.
+func (f *compactionFiler) putLogEntries(t *testing.T, start time.Time, entries ...*filer_pb.LogEntry) {
+	var buf []byte
+	for _, entry := range entries {
+		data, err := proto.Marshal(entry)
 		if err != nil {
 			t.Fatal(err)
 		}
 		buf = binary.BigEndian.AppendUint32(buf, uint32(len(data)))
 		buf = append(buf, data...)
 	}
+	minOffset, maxOffset := entries[0].Offset, entries[len(entries)-1].Offset
 	fileId := newCompactionFileId()
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -181,7 +191,7 @@ func (f *compactionFiler) putLogFile(t *testing.T, start time.Time, minOffset in
 		Attributes: &filer_pb.FuseAttributes{Crtime: 1, Mtime: 1, FileSize: uint64(len(buf))},
 		Extended: map[string][]byte{
 			mq.ExtendedAttrOffsetMin: binary.BigEndian.AppendUint64(nil, uint64(minOffset)),
-			mq.ExtendedAttrOffsetMax: binary.BigEndian.AppendUint64(nil, uint64(minOffset+int64(len(tsNs))-1)),
+			mq.ExtendedAttrOffsetMax: binary.BigEndian.AppendUint64(nil, uint64(maxOffset)),
 		},
 	}
 }
@@ -538,10 +548,48 @@ func TestMergedOffsetReadDeliversCompactedOffsetsOnce(t *testing.T) {
 			t.Errorf("read from %d delivered %d offsets, want %d once each in order", start, len(got), len(want))
 		}
 	}
+	// the source logs still hold these offsets, so they are read as written
+	var first *filer_pb.LogEntry
+	if _, _, err := GenMergedReadFunc(client, compactionTopic, compactionPartition)(log_buffer.NewMessagePositionFromOffset(0), 0, func(entry *filer_pb.LogEntry) (bool, error) {
+		first = entry
+		return true, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if first == nil || first.Offset != 0 || string(first.Data) != "value-0" {
+		t.Errorf("read %v at offset 0, want the logged value-0", first)
+	}
 	for _, start := range []int64{0, 500, 1000, 1999} {
 		want := offsetsFrom(start, min(start+3, 2000))
 		if got := fetchOffsets(t, client, 2000, start); !slices.Equal(got, want) {
 			t.Errorf("fetch at %d returned %v, want %v", start, got, want)
 		}
+	}
+}
+
+// Compaction drops a message with no key, so parquet lacks its offset; while its
+// source log is present the message is still read from it.
+func TestMergedOffsetReadKeepsAMessageCompactionDropped(t *testing.T) {
+	f, client := newCompactionFiler(t)
+	f.putTopicConf(t)
+	base := time.Date(2026, 11, 30, 10, 0, 0, 0, time.UTC).UnixNano()
+	f.putLogEntries(t, time.Unix(0, base),
+		&filer_pb.LogEntry{TsNs: base + 1, Data: []byte("keyless"), Offset: 0},
+		&filer_pb.LogEntry{TsNs: base + 2, Key: []byte("k1"), Data: []byte("value-1"), Offset: 1},
+		&filer_pb.LogEntry{TsNs: base + 3, Key: []byte("k2"), Data: []byte("value-2"), Offset: 2})
+	compactSchemaless(t, client)
+	if len(f.parquetFiles()) != 1 {
+		t.Fatalf("%d parquet files, want 1", len(f.parquetFiles()))
+	}
+
+	var got []string
+	if _, _, err := GenMergedReadFunc(client, compactionTopic, compactionPartition)(log_buffer.NewMessagePositionFromOffset(0), 0, func(entry *filer_pb.LogEntry) (bool, error) {
+		got = append(got, fmt.Sprintf("%d:%s", entry.Offset, entry.Data))
+		return false, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"0:keyless", "1:value-1", "2:value-2"}; !slices.Equal(got, want) {
+		t.Errorf("read %v, want %v", got, want)
 	}
 }

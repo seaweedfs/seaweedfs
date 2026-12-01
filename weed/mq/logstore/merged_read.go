@@ -1,41 +1,47 @@
 package logstore
 
 import (
+	"math"
+
 	"github.com/seaweedfs/seaweedfs/weed/mq/topic"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util/log_buffer"
 )
 
 func GenMergedReadFunc(filerClient filer_pb.FilerClient, t topic.Topic, p topic.Partition) log_buffer.LogReadFromDiskFuncType {
-	fromParquetFn := GenParquetReadFunc(filerClient, t, p)
-	readLogDirectFn := GenLogOnDiskReadFunc(filerClient, t, p)
-	// Reversed order: live logs first (recent), then Parquet files (historical)
-	// This provides better performance for real-time analytics queries
-	return mergeReadFuncs(readLogDirectFn, fromParquetFn)
+	return mergeReadFuncs(newLogReader(filerClient, t, p), newParquetReader(filerClient, t, p))
 }
 
-func mergeReadFuncs(readLogDirectFn, fromParquetFn log_buffer.LogReadFromDiskFuncType) log_buffer.LogReadFromDiskFuncType {
+func mergeReadFuncs(logs logReader, readParquet parquetReadFunc) log_buffer.LogReadFromDiskFuncType {
 	// CRITICAL FIX: Removed stateful closure variables (exhaustedLiveLogs, lastProcessedPosition)
 	// These caused the function to skip disk reads on subsequent calls, leading to
 	// Schema Registry timeout when data was flushed after the first read attempt.
 	// The function must be stateless and check for data on EVERY call.
 	return func(startPosition log_buffer.MessagePosition, stopTsNs int64, eachLogEntryFn log_buffer.EachLogEntryFuncType) (lastReadPosition log_buffer.MessagePosition, isDone bool, err error) {
+		logFiles, err := logs.list(startPosition, stopTsNs)
+		if err != nil {
+			return startPosition, false, err
+		}
+
 		if startPosition.IsOffsetBased {
-			// compaction turns the oldest windows into parquet, so reading it first meets
-			// the lower offsets before a caller bounding what it reads can stop
-			parquetPosition, isDone, err := fromParquetFn(startPosition, stopTsNs, eachLogEntryFn)
-			if err != nil || isDone {
-				return parquetPosition, isDone, err
+			// compaction keeps the source logs until retention removes them, and drops some
+			// messages, so parquet serves only the offsets below every log file
+			var parquetPosition log_buffer.MessagePosition
+			if end := earliestLogOffset(logFiles); startPosition.Offset < end {
+				parquetPosition, isDone, err = readParquet(startPosition, end, stopTsNs, eachLogEntryFn)
+				if err != nil || isDone {
+					return parquetPosition, isDone, err
+				}
 			}
-			// compacted sources stay until retention removes them; their offsets are delivered
-			if parquetPosition.IsOffsetBased && parquetPosition.Offset > startPosition.Offset {
-				startPosition = parquetPosition
+			lastReadPosition, isDone, err = logs.read(logFiles, startPosition, stopTsNs, eachLogEntryFn)
+			if err == nil && !isDone && parquetPosition.Offset > lastReadPosition.Offset {
+				lastReadPosition = parquetPosition
 			}
-			return readLogDirectFn(startPosition, stopTsNs, eachLogEntryFn)
+			return lastReadPosition, isDone, err
 		}
 
 		// Always try reading from live logs first (recent data)
-		lastReadPosition, isDone, err = readLogDirectFn(startPosition, stopTsNs, eachLogEntryFn)
+		lastReadPosition, isDone, err = logs.read(logFiles, startPosition, stopTsNs, eachLogEntryFn)
 		if err != nil || isDone {
 			return
 		}
@@ -46,6 +52,17 @@ func mergeReadFuncs(readLogDirectFn, fromParquetFn log_buffer.LogReadFromDiskFun
 		}
 
 		// Then try reading from Parquet files (historical data)
-		return fromParquetFn(startPosition, stopTsNs, eachLogEntryFn)
+		return readParquet(startPosition, math.MaxInt64, stopTsNs, eachLogEntryFn)
 	}
+}
+
+// earliestLogOffset is the lowest offset the log files record, or MaxInt64 when none records one.
+func earliestLogOffset(logFiles []*filer_pb.Entry) int64 {
+	earliest := int64(math.MaxInt64)
+	for _, file := range logFiles {
+		if minOffset, _, ok := logFileOffsets(file); ok {
+			earliest = min(earliest, minOffset)
+		}
+	}
+	return earliest
 }

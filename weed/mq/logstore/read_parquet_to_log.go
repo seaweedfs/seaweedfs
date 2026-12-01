@@ -52,7 +52,21 @@ func isControlEntry(logEntry *filer_pb.LogEntry) bool {
 	return false
 }
 
+// parquetReadFunc reads a partition's parquet files; an offset read takes the offsets
+// from startPosition up to, not including, endOffset.
+type parquetReadFunc func(startPosition log_buffer.MessagePosition, endOffset, stopTsNs int64, eachLogEntryFn log_buffer.EachLogEntryFuncType) (log_buffer.MessagePosition, bool, error)
+
 func GenParquetReadFunc(filerClient filer_pb.FilerClient, t topic.Topic, p topic.Partition) log_buffer.LogReadFromDiskFuncType {
+	readParquet := newParquetReader(filerClient, t, p)
+	if readParquet == nil {
+		return nil
+	}
+	return func(startPosition log_buffer.MessagePosition, stopTsNs int64, eachLogEntryFn log_buffer.EachLogEntryFuncType) (log_buffer.MessagePosition, bool, error) {
+		return readParquet(startPosition, math.MaxInt64, stopTsNs, eachLogEntryFn)
+	}
+}
+
+func newParquetReader(filerClient filer_pb.FilerClient, t topic.Topic, p topic.Partition) parquetReadFunc {
 	partitionDir := topic.PartitionDir(t, p)
 
 	lookupFileIdFn := filer.LookupFn(filerClient)
@@ -65,7 +79,7 @@ func GenParquetReadFunc(filerClient filer_pb.FilerClient, t topic.Topic, p topic
 		return err
 	}); err != nil {
 		// Return a no-op function for test environments or when topic config can't be read
-		return func(startPosition log_buffer.MessagePosition, stopTsNs int64, eachLogEntryFn log_buffer.EachLogEntryFuncType) (log_buffer.MessagePosition, bool, error) {
+		return func(startPosition log_buffer.MessagePosition, endOffset, stopTsNs int64, eachLogEntryFn log_buffer.EachLogEntryFuncType) (log_buffer.MessagePosition, bool, error) {
 			return startPosition, false, nil
 		}
 	}
@@ -78,7 +92,7 @@ func GenParquetReadFunc(filerClient filer_pb.FilerClient, t topic.Topic, p topic
 
 	if recordType == nil || len(recordType.Fields) == 0 {
 		// Return a no-op function if no schema is available
-		return func(startPosition log_buffer.MessagePosition, stopTsNs int64, eachLogEntryFn log_buffer.EachLogEntryFuncType) (log_buffer.MessagePosition, bool, error) {
+		return func(startPosition log_buffer.MessagePosition, endOffset, stopTsNs int64, eachLogEntryFn log_buffer.EachLogEntryFuncType) (log_buffer.MessagePosition, bool, error) {
 			return startPosition, false, nil
 		}
 	}
@@ -101,7 +115,7 @@ func GenParquetReadFunc(filerClient filer_pb.FilerClient, t topic.Topic, p topic
 	}
 
 	// eachFileFn reads a parquet file and calls eachLogEntryFn for each log entry
-	eachFileFn := func(entry *filer_pb.Entry, eachLogEntryFn log_buffer.EachLogEntryFuncType, starTsNs, stopTsNs int64, startOffset int64, isOffsetBased bool) (processedTsNs int64, isDone bool, err error) {
+	eachFileFn := func(entry *filer_pb.Entry, eachLogEntryFn log_buffer.EachLogEntryFuncType, starTsNs, stopTsNs int64, startOffset, endOffset int64, isOffsetBased bool) (processedTsNs int64, isDone bool, err error) {
 		// create readerAt for the parquet file
 		fileSize := filer.FileSize(entry)
 		visibleIntervals, err := filer.NonOverlappingVisibleIntervals(context.Background(), lookupFileIdFn, entry.Chunks, 0, int64(fileSize))
@@ -144,7 +158,7 @@ func GenParquetReadFunc(filerClient filer_pb.FilerClient, t topic.Topic, p topic
 					offset = offsetValue.GetInt64Value()
 				}
 				// rows below the offset must not reach a callback that stops after so many it cannot use
-				if isOffsetBased && offset < startOffset {
+				if isOffsetBased && (offset < startOffset || offset >= endOffset) {
 					continue
 				}
 
@@ -190,7 +204,7 @@ func GenParquetReadFunc(filerClient filer_pb.FilerClient, t topic.Topic, p topic
 	}
 
 	index := &logFileIndex{}
-	return func(startPosition log_buffer.MessagePosition, stopTsNs int64, eachLogEntryFn log_buffer.EachLogEntryFuncType) (lastReadPosition log_buffer.MessagePosition, isDone bool, err error) {
+	return func(startPosition log_buffer.MessagePosition, endOffset, stopTsNs int64, eachLogEntryFn log_buffer.EachLogEntryFuncType) (lastReadPosition log_buffer.MessagePosition, isDone bool, err error) {
 		startTsNs := startPosition.Time.UnixNano()
 		isOffsetBased, startOffset := startPosition.IsOffsetBased, startPosition.Offset
 		var processedTsNs int64
@@ -220,7 +234,7 @@ func GenParquetReadFunc(filerClient filer_pb.FilerClient, t topic.Topic, p topic
 				if maxTsNs < startTsNs {
 					return nil
 				}
-				if _, maxOffset, ok := logFileOffsets(entry); isOffsetBased && (!ok || maxOffset < startOffset) {
+				if minOffset, maxOffset, ok := logFileOffsets(entry); isOffsetBased && (!ok || maxOffset < startOffset || minOffset >= endOffset) {
 					return nil
 				}
 
@@ -243,7 +257,7 @@ func GenParquetReadFunc(filerClient filer_pb.FilerClient, t topic.Topic, p topic
 		}
 		for _, entry := range candidateFiles {
 			var fileTsNs int64
-			fileTsNs, isDone, err = eachFileFn(entry, deliver, startTsNs, stopTsNs, startOffset, isOffsetBased)
+			fileTsNs, isDone, err = eachFileFn(entry, deliver, startTsNs, stopTsNs, startOffset, endOffset, isOffsetBased)
 			processedTsNs = max(processedTsNs, fileTsNs)
 			if err != nil || isDone {
 				break
