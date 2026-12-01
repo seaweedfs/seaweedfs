@@ -1,6 +1,7 @@
 package master
 
 import (
+	"bytes"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -109,12 +110,14 @@ func decodeStoreAttestations(b []byte) (map[string]attestedStores, bool, error) 
 			if format != storeAttestationFormat {
 				return nil, false, fmt.Errorf("format %d, this master reads format %d", format, storeAttestationFormat)
 			}
+			// The volumes are an explicit object ({} when there are none): a
+			// missing or null one is refused, never read as no attestations.
+			if v, ok := probe["volumes"]; !ok || string(bytes.TrimSpace(v)) == "null" {
+				return nil, false, fmt.Errorf("format %d without a volumes object", format)
+			}
 			var env storeAttestationEnvelope
 			if err := json.Unmarshal(b, &env); err != nil {
 				return nil, false, err
-			}
-			if env.Volumes == nil {
-				env.Volumes = map[string]attestedStores{}
 			}
 			return env.Volumes, true, nil
 		}
@@ -126,20 +129,53 @@ func decodeStoreAttestations(b []byte) (map[string]attestedStores, bool, error) 
 	return vols, false, nil
 }
 
-// ensureEnvelope writes the file in this version's envelope, durably, when
-// it is absent or in v1.0.x's form: the master calls it before it serves
-// anything, so a v1.0.x master started on this store afterwards refuses its
-// whole start.
+// ensureEnvelope makes the file in this version's envelope durable before
+// the master serves anything, so a v1.0.x master started on this store
+// afterwards refuses its whole start: it writes the envelope when the file is
+// absent or in v1.0.x's form, and fsyncs an envelope already there (file and
+// directory) on every start, since an earlier start may have renamed it in
+// and then failed its directory fsync.
 func (s *storeAttestations) ensureEnvelope() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.path == "" || s.enveloped {
+	if s.path == "" {
 		return nil
 	}
-	if err := s.persist(s.vols); err != nil {
-		return err
+	if !s.enveloped {
+		if err := s.persist(s.vols); err != nil {
+			return err
+		}
+		s.enveloped = true
+		return nil
 	}
-	s.enveloped = true
+	f, err := os.OpenFile(s.path, os.O_RDWR, 0)
+	if err != nil {
+		return fmt.Errorf("store attestations: %w", err)
+	}
+	serr := f.Sync()
+	if cerr := f.Close(); serr == nil {
+		serr = cerr
+	}
+	if serr != nil {
+		return fmt.Errorf("store attestations: fsync: %w", serr)
+	}
+	return syncAttestationDir(filepath.Dir(s.path))
+}
+
+// syncAttestationDir fsyncs the attestation file's directory (the commit of
+// its rename). A variable so a test can fail it.
+var syncAttestationDir = func(dir string) error {
+	if runtime.GOOS == "windows" {
+		return nil // a directory cannot be fsynced there; the rename is the commit
+	}
+	d, err := os.Open(dir)
+	if err != nil {
+		return fmt.Errorf("store attestations: directory: %w", err)
+	}
+	defer d.Close()
+	if err := d.Sync(); err != nil {
+		return fmt.Errorf("store attestations: directory fsync: %w", err)
+	}
 	return nil
 }
 
@@ -419,18 +455,7 @@ func (s *storeAttestations) persist(vols map[string]attestedStores) error {
 		_ = os.Remove(temp)
 		return fmt.Errorf("store attestations: %w", werr)
 	}
-	if runtime.GOOS == "windows" {
-		return nil // a directory cannot be fsynced there; the rename is the commit
-	}
-	d, err := os.Open(filepath.Dir(s.path))
-	if err != nil {
-		return fmt.Errorf("store attestations: directory: %w", err)
-	}
-	defer d.Close()
-	if err := d.Sync(); err != nil {
-		return fmt.Errorf("store attestations: directory fsync: %w", err)
-	}
-	return nil
+	return syncAttestationDir(filepath.Dir(s.path))
 }
 
 // ingestStoreAttestation records a heartbeat's attestation when the

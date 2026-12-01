@@ -280,12 +280,14 @@ func New(cfg Config) (*Host, error) {
 	// An unknown identity (stat error, unsupported platform) never matches.
 	h.journal.setSelf(storeident.Of(cfg.AuthorityStoreDir))
 	if h.attest, err = loadStoreAttestations(cfg.AuthorityStoreDir); err != nil {
+		_ = boot.Close() // release the store lock: this master never serves
 		return nil, fmt.Errorf("master.New: %w", err)
 	}
 	// Under the authority store's lock and before anything is served: the
 	// attestation file in this version's envelope, which a v1.0.x master
 	// refuses at start (store_attestation.go).
 	if err := h.attest.ensureEnvelope(); err != nil {
+		_ = boot.Close()
 		return nil, fmt.Errorf("master.New: %w", err)
 	}
 
