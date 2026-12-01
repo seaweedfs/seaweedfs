@@ -1,0 +1,55 @@
+package storage
+
+// sameProposalByChange decides whether a commit by change landed in cur,
+// without comparing whole chunk maps (V4-B PR 4; the rule is SegCut's
+// "proposal landed" decision, the model's existing row): O(C) in the cut's
+// changed and equal-marked chunks. The proposal landed iff
+//
+//  1. cur's generation is past the base the CAS expected (baseGen);
+//  2. every identity field the full comparison has is equal: epoch, holder,
+//     position, the detached state and who detached, the chunk size and the
+//     manifest's chunk count;
+//  3. for every changed index cur names exactly the new reference (nothing,
+//     for a chunk the change made zeros);
+//  4. for every candidate the cut marked equal to its base reference, cur
+//     names that base reference (a mark assumes it; without the check an
+//     index another writer changed would be marked published under a hash
+//     HEAD does not name).
+//
+// Indices the cut neither changed nor marked carry marks set by earlier
+// landings and are not compared. cur's chunks are read through ref (a lookup
+// in whatever representation the caller has: a map, the ref table).
+func sameProposalByChange(cur, ident chunkHead, baseGen uint64, ref func(idx uint64) (chunkRef, bool),
+	changes map[uint64]*chunkRef, marked map[uint64]chunkRef) bool {
+	if cur.Gen <= baseGen {
+		return false
+	}
+	if cur.Epoch != ident.Epoch || cur.Holder != ident.Holder || cur.RemoteLSN != ident.RemoteLSN ||
+		cur.ChunkBytes != ident.ChunkBytes || cur.ManifestChunkCount != ident.ManifestChunkCount {
+		return false
+	}
+	if chunkHeadIsDetached(cur) != chunkHeadIsDetached(ident) || (cur.DetachedBy == nil) != (ident.DetachedBy == nil) ||
+		(cur.DetachedBy != nil && (cur.DetachedBy.Holder != ident.DetachedBy.Holder || cur.DetachedBy.Epoch != ident.DetachedBy.Epoch)) {
+		return false
+	}
+	same := func(a, b chunkRef) bool { return a.Key == b.Key && a.SHA256 == b.SHA256 && a.Encoding == b.Encoding }
+	for idx, want := range changes {
+		got, ok := ref(idx)
+		if want == nil {
+			if ok {
+				return false
+			}
+			continue
+		}
+		if !ok || !same(got, *want) {
+			return false
+		}
+	}
+	for idx, base := range marked {
+		got, ok := ref(idx)
+		if !ok || !same(got, base) {
+			return false
+		}
+	}
+	return true
+}
