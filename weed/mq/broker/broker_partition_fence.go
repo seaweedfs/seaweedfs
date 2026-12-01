@@ -272,9 +272,9 @@ func fenceTokenCondition(token string) *filer_pb.WriteCondition_Clause {
 	return &filer_pb.WriteCondition_Clause{Kind: filer_pb.WriteCondition_IF_ETAG_MATCH, Etags: []string{token}}
 }
 
-// fencedTransaction applies mutation on the filer owning the fence while condition
+// fencedTransaction applies mutations on the filer owning the fence while condition
 // holds on the fence entry; a failed condition is errFenceLost.
-func (b *MessageQueueBroker) fencedTransaction(ctx context.Context, fencePath string, condition *filer_pb.WriteCondition_Clause, requestId string, mutation *filer_pb.ObjectMutation) error {
+func (b *MessageQueueBroker) fencedTransaction(ctx context.Context, fencePath string, condition *filer_pb.WriteCondition_Clause, requestId string, mutations ...*filer_pb.ObjectMutation) error {
 	var resp *filer_pb.ObjectTransactionResponse
 	err := b.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) (err error) {
 		resp, err = client.ObjectTransaction(ctx, &filer_pb.ObjectTransactionRequest{
@@ -282,7 +282,7 @@ func (b *MessageQueueBroker) fencedTransaction(ctx context.Context, fencePath st
 			RouteKey:     s3_constants.ObjectWriteRouteKeyPrefix + fencePath,
 			ConditionKey: fencePath,
 			Condition:    &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{condition}},
-			Mutations:    []*filer_pb.ObjectMutation{mutation},
+			Mutations:    mutations,
 			RequestId:    requestId,
 		})
 		return err

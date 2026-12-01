@@ -3,6 +3,7 @@ package mq
 import (
 	"context"
 	"encoding/binary"
+	"encoding/json"
 	"fmt"
 	"net"
 	"testing"
@@ -37,6 +38,39 @@ func TestOffsetRangeBounds(t *testing.T) {
 		var r OffsetRange
 		for _, f := range tc.files {
 			r.Add(&filer_pb.Entry{Extended: f})
+		}
+		if earliest, hwm := r.Bounds(); earliest != tc.earliest || hwm != tc.hwm {
+			t.Errorf("%s: Bounds() = %d, %d; want %d, %d", tc.name, earliest, hwm, tc.earliest, tc.hwm)
+		}
+	}
+}
+
+// A data file that records no range may hold offsets below every recorded one,
+// so the earliest offset is not raised past it; a parquet file is covered by its
+// sources while they are all present.
+func TestOffsetRangeWithUnrangedFiles(t *testing.T) {
+	logFile := func(name string, min, max int64) *filer_pb.Entry {
+		return &filer_pb.Entry{Name: name, Extended: rangeAttrs(min, max)}
+	}
+	parquet := func(name string, sources ...string) *filer_pb.Entry {
+		listed, _ := json.Marshal(sources)
+		return &filer_pb.Entry{Name: name + ".parquet", Extended: map[string][]byte{ExtendedAttrSources: listed}}
+	}
+	first, second, third := "2026-11-30-10-00-00.00000000000000000000", "2026-11-30-10-01-00.00000000000000000100", "2026-11-30-10-02-00.00000000000000000200"
+	for _, tc := range []struct {
+		name          string
+		files         []*filer_pb.Entry
+		earliest, hwm int64
+	}{
+		{"parquet with its sources", []*filer_pb.Entry{logFile(second, 100, 199), logFile(third, 200, 299), parquet(second, second, third)}, 100, 300},
+		{"parquet past its purged source", []*filer_pb.Entry{logFile(second, 100, 199), parquet(first, first, second)}, 0, 200},
+		{"parquet listing no sources", []*filer_pb.Entry{logFile(second, 100, 199), parquet(first)}, 0, 200},
+		{"legacy log file", []*filer_pb.Entry{{Name: "2026-11-30-09-59-00"}, logFile(second, 100, 199)}, 0, 200},
+		{"other entries", []*filer_pb.Entry{{Name: ".fence"}, {Name: "group.offset"}, logFile(second, 100, 199)}, 100, 200},
+	} {
+		var r OffsetRange
+		for _, f := range tc.files {
+			r.Add(f)
 		}
 		if earliest, hwm := r.Bounds(); earliest != tc.earliest || hwm != tc.hwm {
 			t.Errorf("%s: Bounds() = %d, %d; want %d, %d", tc.name, earliest, hwm, tc.earliest, tc.hwm)

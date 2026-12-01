@@ -62,3 +62,36 @@ func TestGetStoredRecordsKeepsBrokerStorageError(t *testing.T) {
 		t.Errorf("got %v, want a storage error", err)
 	}
 }
+
+// A fetch below retention reaches the fetch path as out of range, and the
+// earliest offset a reset lands on is the retained start.
+func TestFetchBelowRetentionIsOutOfRange(t *testing.T) {
+	var mu sync.Mutex
+	var asked []int64
+	broker := startPublishBroker(t, &publishBroker{earliest: 30, fetch: func(req *mq_pb.FetchMessageRequest) *mq_pb.FetchMessageResponse {
+		mu.Lock()
+		asked = append(asked, req.StartOffset)
+		mu.Unlock()
+		return &mq_pb.FetchMessageResponse{Error: "offset 10 is before the log start offset 30", ErrorCode: 104, HighWaterMark: 43, LogStartOffset: 30, NextOffset: req.StartOffset}
+	}})
+	h := &SeaweedMQHandler{
+		brokerClient:     newPublishTestClient(t, broker.addr),
+		topicExistsCache: map[string]*topicExistsCacheEntry{"events": {exists: true, expiresAt: time.Now().Add(time.Hour)}},
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, err := h.GetStoredRecords(ctx, "events", 0, 10, 10)
+	if !errors.Is(err, ErrOffsetOutOfRange) || errors.Is(err, ErrKafkaStorageError) {
+		t.Errorf("got %v, want out of range", err)
+	}
+	mu.Lock()
+	if len(asked) != 1 || asked[0] != 10 {
+		t.Errorf("broker was asked for %v, want one fetch at 10", asked)
+	}
+	mu.Unlock()
+
+	if earliest, err := h.GetEarliestOffset("events", 0); err != nil || earliest != 30 {
+		t.Errorf("earliest offset %d, %v; want the retained start 30", earliest, err)
+	}
+}

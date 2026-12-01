@@ -10,7 +10,8 @@ import (
 // Kafka Protocol Error Codes (copied from protocol package to avoid import cycle)
 const (
 	kafkaErrorCodeNone                    int16 = 0
-	kafkaErrorCodeUnknownServerError      int16 = 1
+	kafkaErrorCodeOffsetOutOfRange        int16 = 1
+	kafkaErrorCodeUnknownServerError      int16 = -1
 	kafkaErrorCodeUnknownTopicOrPartition int16 = 3
 	kafkaErrorCodeNotLeaderOrFollower     int16 = 6
 	kafkaErrorCodeRequestTimedOut         int16 = 7
@@ -28,6 +29,10 @@ const (
 // ErrNotLeaderOrFollower marks a publish that lost its partition leader or could not reach it.
 // The Kafka client should refresh its metadata and retry.
 var ErrNotLeaderOrFollower = errors.New("not leader or follower")
+
+// ErrOffsetOutOfRange marks a fetch below the earliest offset the partition retains.
+// The Kafka client should reset its position by its auto.offset.reset policy.
+var ErrOffsetOutOfRange = errors.New("offset out of range")
 
 // ErrKafkaStorageError marks a fetch whose stored records the broker could not read.
 // The Kafka client should retry at the same offset.
@@ -66,6 +71,8 @@ func MapBrokerErrorToKafka(brokerErrorCode int32) int16 {
 		return kafkaErrorCodeInvalidConfig
 	case 56: // BrokerErrorStorageError
 		return kafkaErrorCodeKafkaStorageError
+	case 104: // BrokerErrorOffsetOutOfRange
+		return kafkaErrorCodeOffsetOutOfRange
 	case 100: // BrokerErrorPublisherNotFound
 		return kafkaErrorCodeUnknownServerError
 	case 101: // BrokerErrorConnectionFailed

@@ -233,18 +233,22 @@ func (b *MessageQueueBroker) ensureTopicActiveAssignments(t topic.Topic, conf *m
 }
 
 // initializePartitionOffsetFromExistingData continues the partition's offsets above
-// what is already stored, and names its windows no earlier than the newest stored
-// log file. A partition whose stored offsets cannot be read is not served.
+// what is already stored, starts its log at the earliest stored offset, and names
+// its windows no earlier than the newest stored log file. A partition whose stored
+// offsets cannot be read is not served.
 func (b *MessageQueueBroker) initializePartitionOffsetFromExistingData(localPartition *topic.LocalPartition, t topic.Topic, partition topic.Partition) error {
+	var earliestOffset int64
 	err := localPartition.LogBuffer.InitializeOffsetFromExistingData(func() (int64, error) {
 		r, err := b.getOffsetRangeFromChunkMetadata(t, partition)
 		localPartition.Fence.NoteLogFileTime(r.NewestLogFileTime())
-		_, highWaterMark := r.Bounds()
+		var highWaterMark int64
+		earliestOffset, highWaterMark = r.Bounds()
 		return highWaterMark - 1, err
 	})
 	if err != nil {
 		return fmt.Errorf("topic %s partition %s: %w", t, partition, err)
 	}
+	localPartition.LogBuffer.SetLogStartOffset(earliestOffset)
 	return nil
 }
 

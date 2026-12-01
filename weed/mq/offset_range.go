@@ -3,7 +3,9 @@ package mq
 import (
 	"context"
 	"encoding/binary"
+	"encoding/json"
 	"math"
+	"strings"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/mq/topic"
@@ -16,15 +18,30 @@ type OffsetRange struct {
 	earliest, latest       int64
 	hasEarliest, hasLatest bool
 	newestLogFileTime      time.Time
+	// data files that record no range, which may hold offsets below every recorded one
+	unrangedLog     bool
+	unrangedParquet [][]string
+	names           map[string]bool
 }
 
 func (r *OffsetRange) Add(entry *filer_pb.Entry) {
 	if entry.IsDirectory {
 		return
 	}
-	if b, ok := entry.Extended[ExtendedAttrOffsetMin]; ok && len(b) == 8 {
+	extended := entry.Extended
+	base, isParquet := strings.CutSuffix(entry.Name, ".parquet")
+	_, notDataErr := topic.ParseLogFileTime(base)
+	if b, ok := extended[ExtendedAttrOffsetMin]; ok && len(b) == 8 {
 		if v := int64(binary.BigEndian.Uint64(b)); !r.hasEarliest || v < r.earliest {
 			r.earliest, r.hasEarliest = v, true
+		}
+	} else if notDataErr == nil {
+		if isParquet {
+			var sources []string
+			_ = json.Unmarshal(extended[ExtendedAttrSources], &sources)
+			r.unrangedParquet = append(r.unrangedParquet, sources)
+		} else {
+			r.unrangedLog = true
 		}
 	}
 	if b, ok := entry.Extended[ExtendedAttrOffsetMax]; ok && len(b) == 8 {
@@ -36,12 +53,17 @@ func (r *OffsetRange) Add(entry *filer_pb.Entry) {
 	if t, err := topic.ParseLogFileTime(entry.Name); err == nil && t.After(r.newestLogFileTime) {
 		r.newestLogFileTime = t
 	}
+	if r.names == nil {
+		r.names = make(map[string]bool)
+	}
+	r.names[entry.Name] = true
 }
 
 // Bounds is the earliest recorded offset and the offset after the latest,
-// both 0 when no file records a range.
+// both 0 when no file records a range. The earliest is 0 while a data file
+// records no range, unless it is a parquet file whose sources are all present.
 func (r *OffsetRange) Bounds() (earliestOffset, highWaterMark int64) {
-	if r.hasEarliest {
+	if r.hasEarliest && !r.hasUnknownOffsets() {
 		earliestOffset = r.earliest
 	}
 	if r.hasLatest {
@@ -53,6 +75,23 @@ func (r *OffsetRange) Bounds() (earliestOffset, highWaterMark int64) {
 // NewestLogFileTime is the latest start second naming a log file, zero when there is none.
 func (r *OffsetRange) NewestLogFileTime() time.Time {
 	return r.newestLogFileTime
+}
+
+func (r *OffsetRange) hasUnknownOffsets() bool {
+	if r.unrangedLog {
+		return true
+	}
+	for _, sources := range r.unrangedParquet {
+		if len(sources) == 0 {
+			return true
+		}
+		for _, source := range sources {
+			if !r.names[source] {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // ReadOffsetRange scans every file of a partition directory, not just the

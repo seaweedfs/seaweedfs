@@ -158,6 +158,7 @@ func NewMessageBroker(option *MessageQueueBrokerOption, grpcDialOption grpc.Dial
 	glog.V(0).Info("Started idle partition cleanup task (check: 1m, timeout: 5m)")
 
 	go mqBroker.joinBalancer()
+	go mqBroker.loopPurgeRetention()
 
 	return mqBroker, nil
 }
