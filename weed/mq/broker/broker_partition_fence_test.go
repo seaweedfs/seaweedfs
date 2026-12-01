@@ -16,6 +16,7 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/filer_client"
 	"github.com/seaweedfs/seaweedfs/weed/mq"
+	"github.com/seaweedfs/seaweedfs/weed/mq/pub_balancer"
 	"github.com/seaweedfs/seaweedfs/weed/mq/topic"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
@@ -119,6 +120,16 @@ func (f *fencingFiler) apply(req *filer_pb.ObjectTransactionRequest) *filer_pb.O
 		f.entries[string(util.NewFullPath(m.Directory, stored.Name))] = stored
 	}
 	return &filer_pb.ObjectTransactionResponse{}
+}
+
+func (f *fencingFiler) CreateEntry(_ context.Context, req *filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error) {
+	f.put(string(util.NewFullPath(req.Directory, req.Entry.Name)), proto.Clone(req.Entry).(*filer_pb.Entry))
+	return &filer_pb.CreateEntryResponse{}, nil
+}
+
+func (f *fencingFiler) UpdateEntry(_ context.Context, req *filer_pb.UpdateEntryRequest) (*filer_pb.UpdateEntryResponse, error) {
+	f.put(string(util.NewFullPath(req.Directory, req.Entry.Name)), proto.Clone(req.Entry).(*filer_pb.Entry))
+	return &filer_pb.UpdateEntryResponse{}, nil
 }
 
 func (f *fencingFiler) AssignVolume(context.Context, *filer_pb.AssignVolumeRequest) (*filer_pb.AssignVolumeResponse, error) {
@@ -456,5 +467,39 @@ func TestDrainWaitsForTheLastFlush(t *testing.T) {
 	}
 	if txns := f.transactions(); len(txns) != 2 || len(txns[1].Mutations) != 1 || !strings.HasPrefix(txns[1].Mutations[0].Entry.Name, "20") {
 		t.Errorf("%d transactions when the drain returned, want the fence take and the last window", len(txns))
+	}
+}
+
+func TestSaveLeaderMoveBumpsTheEpoch(t *testing.T) {
+	_, b := newFencingFiler(t)
+	b.fca = &filer_client.FilerClientAccessor{
+		GetGrpcDialOption: func() grpc.DialOption { return b.grpcDialOption },
+		GetFilers:         func() []pb.ServerAddress { return []pb.ServerAddress{b.currentFiler} },
+	}
+	if err := b.fca.SaveTopicConfToFiler(fenceTestTopic, &mq_pb.ConfigureTopicResponse{BrokerPartitionAssignments: []*mq_pb.BrokerPartitionAssignment{
+		{Partition: fenceTestPartition.ToPbPartition(), LeaderBroker: "127.0.0.1:1", FollowerBroker: "127.0.0.1:2", Epoch: 3},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	move := &pub_balancer.BalanceActionMove{
+		TopicPartition: topic.TopicPartition{Topic: fenceTestTopic, Partition: fenceTestPartition},
+		SourceBroker:   "127.0.0.1:1",
+		TargetBroker:   "127.0.0.1:2",
+	}
+	if err := b.saveLeaderMove(move); err != nil {
+		t.Fatal(err)
+	}
+	conf, err := b.fca.ReadTopicConfFromFiler(fenceTestTopic)
+	if err != nil {
+		t.Fatal(err)
+	}
+	saved := conf.BrokerPartitionAssignments[0]
+	if saved.LeaderBroker != "127.0.0.1:2" || saved.FollowerBroker != "127.0.0.1:1" || saved.Epoch != 4 || move.Epoch != 4 {
+		t.Errorf("saved %v, move epoch %d", saved, move.Epoch)
+	}
+
+	// a move planned from stale stats does not take the partition from its leader
+	if err := b.saveLeaderMove(move); err == nil {
+		t.Error("moved a partition away from a broker that no longer leads it")
 	}
 }

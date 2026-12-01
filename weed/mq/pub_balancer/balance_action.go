@@ -20,24 +20,8 @@ func (balancer *PubBalancer) ExecuteBalanceActionMove(move *BalanceActionMove, g
 		return fmt.Errorf("target broker %s not found", move.TargetBroker)
 	}
 
-	err := pb.WithBrokerGrpcClient(false, move.TargetBroker, grpcDialOption, func(client mq_pb.SeaweedMessagingClient) error {
-		_, err := client.AssignTopicPartitions(context.Background(), &mq_pb.AssignTopicPartitionsRequest{
-			Topic: move.TopicPartition.Topic.ToPbTopic(),
-			BrokerPartitionAssignments: []*mq_pb.BrokerPartitionAssignment{
-				{
-					Partition: move.TopicPartition.ToPbPartition(),
-				},
-			},
-			IsLeader:   true,
-			IsDraining: false,
-		})
-		return err
-	})
-	if err != nil {
-		return fmt.Errorf("assign topic partition %v to %s: %v", move.TopicPartition, move.TargetBroker, err)
-	}
-
-	err = pb.WithBrokerGrpcClient(false, move.SourceBroker, grpcDialOption, func(client mq_pb.SeaweedMessagingClient) error {
+	// The source flushes what it holds before the target takes the fence from it.
+	err := pb.WithBrokerGrpcClient(false, move.SourceBroker, grpcDialOption, func(client mq_pb.SeaweedMessagingClient) error {
 		_, err := client.AssignTopicPartitions(context.Background(), &mq_pb.AssignTopicPartitionsRequest{
 			Topic: move.TopicPartition.Topic.ToPbTopic(),
 			BrokerPartitionAssignments: []*mq_pb.BrokerPartitionAssignment{
@@ -52,6 +36,24 @@ func (balancer *PubBalancer) ExecuteBalanceActionMove(move *BalanceActionMove, g
 	})
 	if err != nil {
 		return fmt.Errorf("assign topic partition %v to %s: %v", move.TopicPartition, move.SourceBroker, err)
+	}
+
+	err = pb.WithBrokerGrpcClient(false, move.TargetBroker, grpcDialOption, func(client mq_pb.SeaweedMessagingClient) error {
+		_, err := client.AssignTopicPartitions(context.Background(), &mq_pb.AssignTopicPartitionsRequest{
+			Topic: move.TopicPartition.Topic.ToPbTopic(),
+			BrokerPartitionAssignments: []*mq_pb.BrokerPartitionAssignment{
+				{
+					Partition: move.TopicPartition.ToPbPartition(),
+					Epoch:     move.Epoch,
+				},
+			},
+			IsLeader:   true,
+			IsDraining: false,
+		})
+		return err
+	})
+	if err != nil {
+		return fmt.Errorf("assign topic partition %v to %s: %v", move.TopicPartition, move.TargetBroker, err)
 	}
 
 	return nil
