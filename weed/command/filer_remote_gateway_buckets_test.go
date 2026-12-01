@@ -583,7 +583,10 @@ func TestGatewayLockReleaseLooksUpTheKeptMarker(t *testing.T) {
 // remote-only is copied from it instead.
 func TestGatewaySupersededRenameSettlesTheOldObject(t *testing.T) {
 	option, remote := gatewayTestOption("gatewaytest-superseded")
-	t.Cleanup(func() { delete(remote_storage.RemoteStorageClientMakers, "gatewaytest-superseded") })
+	t.Cleanup(func() {
+		delete(remote_storage.RemoteStorageClientMakers, "gatewaytest-superseded")
+		remote_storage.ResetRemoteStorageClients()
+	})
 
 	const newPath = "/buckets/gold/dir/new.txt"
 	stamp := &filer_pb.RemoteEntry{StorageName: "gatewaytest-superseded", RemoteETag: `"abc"`, RemoteSize: 5, RemoteMtime: 100}
