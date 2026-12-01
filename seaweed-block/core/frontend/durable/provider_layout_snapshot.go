@@ -6,6 +6,7 @@ import (
 	"sync"
 
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/layout"
+	"github.com/seaweedfs/seaweed-block/core/storage"
 )
 
 // layoutSnapshotter is the named-snapshot surface of the attached layout
@@ -69,7 +70,7 @@ func (p *DurableProvider) SnapshotVolume(ctx context.Context, volumeID, name str
 	sr.SetSnapshot(name, meta, h0.storage.NextLSN()-1)
 	// A request that fails withdraws its name: the cut may keep its session
 	// for a retry, and the name must not ride onto that later image.
-	if _, err := p.CutVolume(ctx, volumeID, 0); err != nil {
+	if _, err := p.CutVolume(storage.WithPublishingCut(ctx), volumeID, 0); err != nil {
 		sr.DropSnapshot()
 		return layout.Head{}, err
 	}

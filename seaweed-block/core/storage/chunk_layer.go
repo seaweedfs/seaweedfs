@@ -31,6 +31,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/seaweedfs/seaweed-block/internal/logging"
 )
 
 // chunkHooks is what the WALStore holds for an attached layer.
@@ -1001,6 +1003,7 @@ func (l *chunkLayerImpl) captureLocked(ctx context.Context, detach bool) (res ch
 	l.startCutStatus()
 	defer l.clearCutStatus()
 	start := time.Now()
+	recoveredPublication := l.pending != nil
 	var st chunkCutStats
 	work := &cutAttemptObservation{}
 	ctx = context.WithValue(ctx, cutObservationKey{}, work)
@@ -1065,10 +1068,14 @@ func (l *chunkLayerImpl) captureLocked(ctx context.Context, detach bool) (res ch
 		}
 		// Existing spans overlap (upload includes copy, commit includes its
 		// HEAD exchange); report observations, never add them into a new total.
-		// Every attempt leaves its publication record at INFO, an idle one
-		// with no candidate included (F10: every transition emits its event;
-		// a restored target's first cut is one).
+		// Pending recovery can write HEAD even when normal publication is a no-op,
+		// and a cut a publication rides on (a snapshot of an unchanged image:
+		// its HEAD write follows the cut) is a transition even with nothing
+		// to commit: both stay at INFO. Only an idle attempt goes to DEBUG.
 		emit := func(format string, args ...any) { log.Printf("level=INFO "+format, args...) }
+		if err == nil && res.Noop && !recoveredPublication && !publishingCut(ctx) && st.CandidateChunks == 0 && st.UploadedChunks == 0 && work.compared.Load() == 0 && work.staged.Load() == 0 && work.uploaded.Load() == 0 {
+			emit = logging.Debugf
+		}
 		emit("storage: cut phases phase_scope=publication work_scope=attempt volume=%q holder=%q epoch=%d h=%d noop=%t candidates=%d compared=%d staged=%d uploaded=%d manifest_read_ms=%.3f segment_writes_ms=%.3f commit_check_ms=%.3f root_reads=%d segment_reads=%d root_writes=%d segment_writes=%d manifest_bytes_written=%d candidates_ms=%.3f compare_prepare_ms=%.3f upload_ms=%.3f commit_ms=%.3f head_write_ms=%.3f settle_ms=%.3f total_ms=%.3f err=%q",
 			l.cfg.VolumeID, l.cfg.Holder, l.cfg.Epoch, res.H, res.Noop, st.CandidateChunks, work.compared.Load(), work.staged.Load(), work.uploaded.Load(),
 			float64(work.spans[CutManifestRead].Load())/1e6, float64(work.spans[CutSegmentWrites].Load())/1e6, float64(work.spans[CutCommitCheck].Load())/1e6,
