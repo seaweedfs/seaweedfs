@@ -313,6 +313,11 @@ func (c *w4WeedCluster) servers() []weedServer {
 	out := make([]weedServer, 0, len(c.procs))
 	for name, p := range c.procs {
 		s := weedServer{name: name, log: p.log.Name()}
+		if p.done == nil { // its launch failed: it never ran
+			s.exited, s.err = true, fmt.Errorf("not started")
+			out = append(out, s)
+			continue
+		}
 		select {
 		case <-p.done:
 			s.exited, s.err = true, *p.exit

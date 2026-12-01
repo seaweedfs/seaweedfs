@@ -1,46 +1,75 @@
 package main
 
 import (
-	"fmt"
 	"io"
+	"sync"
+	"sync/atomic"
+	"time"
 )
 
-// diagWriter writes a command's diagnostic lines best effort: one goroutine
-// owns the writes, a line that finds the queue full is dropped, and printf
-// never blocks. A slow stderr therefore never delays the work the lines
-// describe, nor the decision of its answer. close joins the goroutine, so the
-// command owns its writer to the end: nothing it queued is written beside the
-// caller's own later writes, and a writer need not be safe for concurrent use.
+// diagWriter is a command's stderr, best effort: Write never blocks. One
+// goroutine owns the writes to the real stderr, in order; a line that finds
+// the queue full is dropped. A slow or stuck stderr therefore delays neither
+// the work, nor its answer on stdout, nor the exit.
+//
+// close (after the answer is on stdout) waits at most diagDrain for the queued
+// lines; a writer still stuck then is abandoned, and nothing more is written
+// by the command: later lines and the rest of the queue are dropped. All of
+// the command's stderr goes through one diagWriter, so its writes never
+// overlap, and a stderr need not be safe for concurrent use.
 type diagWriter struct {
-	lines chan string
-	done  chan struct{}
+	mu        sync.Mutex // orders Write against close
+	closed    bool
+	lines     chan []byte
+	done      chan struct{}
+	abandoned atomic.Bool
 }
 
-// diagQueue bounds the lines waiting for a slow stderr, and so how long close
-// can take after the answer is decided (at most this many writes).
-const diagQueue = 4
+const diagQueue = 64
+
+var diagDrain = 200 * time.Millisecond
 
 func newDiagWriter(w io.Writer) *diagWriter {
-	d := &diagWriter{lines: make(chan string, diagQueue), done: make(chan struct{})}
+	d := &diagWriter{lines: make(chan []byte, diagQueue), done: make(chan struct{})}
 	go func() {
 		defer close(d.done)
 		for l := range d.lines {
-			_, _ = io.WriteString(w, l)
+			if !d.abandoned.Load() {
+				_, _ = w.Write(l)
+			}
 		}
 	}()
 	return d
 }
 
-// printf queues one line, or drops it when the queue is full.
-func (d *diagWriter) printf(format string, args ...any) {
-	select {
-	case d.lines <- fmt.Sprintf(format, args...):
-	default:
+// Write queues p, or drops it when the queue is full or the writer is closed;
+// it reports every byte written either way (a diagnostic is never an error).
+func (d *diagWriter) Write(p []byte) (int, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if !d.closed {
+		select {
+		case d.lines <- append([]byte(nil), p...):
+		default:
+		}
 	}
+	return len(p), nil
 }
 
-// close takes no more lines and waits until the queued ones are written.
+// close takes no more lines, waits at most diagDrain for the queued ones, and
+// then abandons a writer that is still stuck.
 func (d *diagWriter) close() {
-	close(d.lines)
-	<-d.done
+	d.mu.Lock()
+	if !d.closed {
+		d.closed = true
+		close(d.lines)
+	}
+	d.mu.Unlock()
+	t := time.NewTimer(diagDrain)
+	defer t.Stop()
+	select {
+	case <-d.done:
+	case <-t.C:
+		d.abandoned.Store(true)
+	}
 }

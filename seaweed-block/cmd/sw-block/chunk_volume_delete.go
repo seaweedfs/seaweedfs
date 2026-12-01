@@ -26,7 +26,12 @@ import (
 // update that marks HEAD deleting. A refused delete leaves the volume
 // reserved; rerun with the same --request-id once its cause is cleared. A
 // rerun on a deleted volume sweeps any object that landed late.
-func chunkVolumeDelete(args []string, stdout, stderr io.Writer) int {
+func chunkVolumeDelete(args []string, stdout, realStderr io.Writer) int {
+	// The command's whole stderr is best effort (diagWriter): its answer and
+	// exit never wait on a slow or stuck stderr. close runs after the answer
+	// is on stdout.
+	stderr := newDiagWriter(realStderr)
+	defer stderr.close()
 	c := newBCommand("volume-delete", 120*time.Second, stdout, stderr)
 	c.growing = true
 	c.fs.Lookup("timeout").Usage = "bound for one delete sweep and the no-progress window; progress permits further sweeps"
@@ -99,7 +104,8 @@ func authorityErr(err error) error {
 // deleteVolumeWithProgress repeats the existing resumable kernel operation.
 // There is no new durable cursor: each sweep lists what remains. A confirmed
 // removal extends the no-progress window; an expired sweep alone does not end
-// a growing delete. Errors and progress use stderr, leaving stdout one answer.
+// a growing delete. Errors and progress use stderr, leaving stdout one answer;
+// stderr must not block (the command passes its diagWriter).
 func deleteVolumeWithProgress(ctx context.Context, cat *chunkstore.BCatalog, ref chunkstore.VolumeRef, auth layout.DeleteAuthority, bound time.Duration, stderr io.Writer) ([]layout.RootName, error) {
 	done := map[string]bool{}
 	known := map[string]bool{}
@@ -111,10 +117,8 @@ func deleteVolumeWithProgress(ctx context.Context, cat *chunkstore.BCatalog, ref
 	stalled := func(err error) error {
 		return &chunkstore.CatalogError{Code: "unavailable", Retryable: true, Message: fmt.Sprintf("deleted %d of %d objects; no progress at %s; retry with the same --request-id", len(done), total, object), Err: err}
 	}
-	// Every progress line goes through diag, best effort: a slow stderr never
-	// delays a sweep, the retry window or the answer.
-	diag := newDiagWriter(stderr)
-	defer diag.close()
+	// stderr is the command's diagWriter: its writes never block, so a slow
+	// stderr delays neither a sweep, the retry window nor the answer.
 	// A sweep stuck inside the store says so while it waits (every quarter of
 	// the bound, at most every 5 s): a stalled store is told apart from a slow
 	// delete before the bound ends the command. mu guards the sweep's counters,
@@ -134,7 +138,7 @@ func deleteVolumeWithProgress(ctx context.Context, cat *chunkstore.BCatalog, ref
 			idle, n, of, at := time.Since(lastProgress), len(done), total, object
 			mu.Unlock()
 			if idle >= stallEvery {
-				diag.printf("volume-delete: no progress for %s, waiting on %s (deleted %d of %d objects)\n", idle.Round(time.Millisecond), at, n, of)
+				fmt.Fprintf(stderr, "volume-delete: no progress for %s, waiting on %s (deleted %d of %d objects)\n", idle.Round(time.Millisecond), at, n, of)
 			}
 		}
 	}
@@ -175,7 +179,7 @@ func deleteVolumeWithProgress(ctx context.Context, cat *chunkstore.BCatalog, ref
 		cancel()
 		close(stop)
 		<-reported // prompt: the reporter never blocks on stderr
-		diag.printf("volume-delete: deleted %d of %d objects\n", len(done), total)
+		fmt.Fprintf(stderr, "volume-delete: deleted %d of %d objects\n", len(done), total)
 		for _, rn := range skipped {
 			skippedSet[rn] = true
 		}
