@@ -1312,3 +1312,48 @@ func TestObjectTransactionLogTsNsClockBehind(t *testing.T) {
 		prev = resp.LogTsNs
 	}
 }
+
+// stepMetaLogClockBack leaves the wall clock d behind the filer's log history,
+// as after a backwards clock step: an issued claim ahead of now is a floor the
+// log's stamps must stay above.
+func stepMetaLogClockBack(f *filer.Filer, d time.Duration) int64 {
+	ahead := time.Now().Add(d).UnixNano()
+	f.LocalDeliveredThroughTsNs(ahead)
+	return ahead
+}
+
+// CreateEntry and UpdateEntry fence before their write: with the wall clock
+// behind the log, each fence is above the previous write's event on the key
+// and below its own.
+func TestCreateUpdateEntryLogTsNsAcrossClockStep(t *testing.T) {
+	fs, _ := newTxnTestServer(t, nil)
+	entry := func(mtime int64) *filer_pb.Entry {
+		return &filer_pb.Entry{Name: "obj", Attributes: &filer_pb.FuseAttributes{Mtime: mtime, FileMode: 0644, Inode: 1}}
+	}
+
+	floor := stepMetaLogClockBack(fs.filer, time.Hour)
+	created, err := fs.CreateEntry(context.Background(), &filer_pb.CreateEntryRequest{Directory: "/buckets/bkt", Entry: entry(1700000000)})
+	if err != nil || created.Error != "" {
+		t.Fatalf("CreateEntry: err=%v resp=%q", err, created.GetError())
+	}
+	createEv := created.MetadataEvent
+	if createEv == nil {
+		t.Fatal("CreateEntry logged no event")
+	}
+	if created.LogTsNs <= floor || created.LogTsNs >= createEv.TsNs {
+		t.Fatalf("CreateEntry log_ts_ns %d not between the log floor %d and its event %d", created.LogTsNs, floor, createEv.TsNs)
+	}
+
+	stepMetaLogClockBack(fs.filer, 2*time.Hour)
+	updated, err := fs.UpdateEntry(context.Background(), &filer_pb.UpdateEntryRequest{Directory: "/buckets/bkt", Entry: entry(1700000005)})
+	if err != nil {
+		t.Fatalf("UpdateEntry: %v", err)
+	}
+	updateEv := updated.MetadataEvent
+	if updateEv == nil {
+		t.Fatal("UpdateEntry logged no event")
+	}
+	if updated.LogTsNs <= createEv.TsNs || updated.LogTsNs >= updateEv.TsNs {
+		t.Fatalf("UpdateEntry log_ts_ns %d not between the create's event %d and its own %d", updated.LogTsNs, createEv.TsNs, updateEv.TsNs)
+	}
+}
