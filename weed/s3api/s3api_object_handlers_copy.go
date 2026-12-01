@@ -452,7 +452,7 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 				return s3err.ErrNone
 			}
 			var finErr error
-			dstVersionId, etag, finErr = s3a.finalizeCopyDestination(dstBucket, dstObject, dstVersioningState, updatedEntry)
+			dstVersionId, etag, finErr = s3a.finalizeCopyDestination(dstBucket, dstObject, dstVersioningState, updatedEntry, nil)
 			if finErr != nil {
 				return filerErrorToS3Error(finErr)
 			}
@@ -581,6 +581,7 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 	}
 
 	// Determine whether we can reuse the source MD5 (direct copy without encryption changes).
+	var copiedChunks []*filer_pb.FileChunk
 	canReuseSourceMd5 := false
 	var sourceMd5 []byte
 	if entry.Attributes != nil && len(entry.Attributes.Md5) > 0 {
@@ -656,6 +657,8 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 
 		// re-fold a large copied chunk list, mirroring the PutObject path
 		dstEntry.Chunks = s3a.manifestizeChunks(fmt.Sprintf("%s/%s", s3a.bucketDir(dstBucket), dstObject), dstBucket, 0, dstChunks)
+		// What this copy wrote, to delete if no entry ends up holding it.
+		copiedChunks = copyOwnedChunks(entry.GetChunks(), dstChunks, dstEntry.Chunks)
 
 		// Apply destination-specific metadata (e.g., SSE-C IV and headers)
 		if dstMetadata != nil {
@@ -674,20 +677,27 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 	var etag string
 	applyPutObjectACL(r, dstEntry)
 
+	finalizeStarted := false
 	finalizeCode := s3a.withObjectWriteLock(dstBucket, dstObject, func() s3err.ErrorCode {
 		if errCode := s3a.recheckTagConditionedPolicyWithLookup(dstPolicyReq, dstBucket, dstObject, "", string(s3_constants.ACTION_WRITE), "CopyObjectHandler"); errCode != s3err.ErrNone {
 			return errCode
 		}
 		return s3a.checkConditionalHeaders(r, dstBucket, dstObject)
 	}, func() s3err.ErrorCode {
+		finalizeStarted = true
 		var finalizeErr error
-		dstVersionId, etag, finalizeErr = s3a.finalizeCopyDestination(dstBucket, dstObject, dstVersioningState, dstEntry)
+		dstVersionId, etag, finalizeErr = s3a.finalizeCopyDestination(dstBucket, dstObject, dstVersioningState, dstEntry, copiedChunks)
 		if finalizeErr != nil {
 			return filerErrorToS3Error(finalizeErr)
 		}
 		return s3err.ErrNone
 	})
 	if finalizeCode != s3err.ErrNone {
+		// The lock or a precondition refused the write before any entry was
+		// attempted; a failed write reclaims the chunks inside finalize.
+		if !finalizeStarted {
+			s3a.deleteCopiedChunks(copiedChunks)
+		}
 		keepAlive.writeError(finalizeCode)
 		return
 	}
@@ -788,7 +798,12 @@ func copyEntryToTarget(dst, src *filer_pb.Entry) {
 	dst.WormEnforcedAtTsNs = src.WormEnforcedAtTsNs
 }
 
-func (s3a *S3ApiServer) finalizeCopyDestination(dstBucket, dstObject, dstVersioningState string, dstEntry *filer_pb.Entry) (versionId string, etag string, err error) {
+// finalizeCopyDestination writes dstEntry as the copy's destination for the
+// bucket's versioning state.
+//
+// copiedChunks are the chunks this copy wrote for dstEntry. When the write of
+// the entry fails and no entry is found holding them, they are deleted.
+func (s3a *S3ApiServer) finalizeCopyDestination(dstBucket, dstObject, dstVersioningState string, dstEntry *filer_pb.Entry, copiedChunks []*filer_pb.FileChunk) (versionId string, etag string, err error) {
 	normalizedObject := s3_constants.NormalizeObjectKey(dstObject)
 	dstPath := util.FullPath(fmt.Sprintf("%s/%s", s3a.bucketDir(dstBucket), normalizedObject))
 	dstDir, dstName := dstPath.DirAndName()
@@ -827,6 +842,7 @@ func (s3a *S3ApiServer) finalizeCopyDestination(dstBucket, dstObject, dstVersion
 			})
 		}
 		if err != nil {
+			s3a.deleteCopiedChunksIfNotLanded(dstBucket, normalizedObject, bucketDir+"/"+normalizedObject+s3_constants.VersionsFolder, versionFileName, copiedChunks)
 			return "", "", err
 		}
 
@@ -858,6 +874,7 @@ func (s3a *S3ApiServer) finalizeCopyDestination(dstBucket, dstObject, dstVersion
 		if err = s3a.writeMultipartObject(owner, s3a.objectRouteKey(dstBucket, normalizedObject), dstDir, dstName, dstEntry.Chunks, func(entry *filer_pb.Entry) {
 			copyEntryToTarget(entry, dstEntry)
 		}, nil, nil, ""); err != nil {
+			s3a.deleteCopiedChunksIfNotLanded(dstBucket, normalizedObject, dstDir, dstName, copiedChunks)
 			return "", "", err
 		}
 
@@ -878,6 +895,7 @@ func (s3a *S3ApiServer) finalizeCopyDestination(dstBucket, dstObject, dstVersion
 		if err = s3a.writeMultipartObject(s3a.objectWriteOwner(dstBucket, normalizedObject), s3a.objectRouteKey(dstBucket, normalizedObject), dstDir, dstName, dstEntry.Chunks, func(entry *filer_pb.Entry) {
 			copyEntryToTarget(entry, dstEntry)
 		}, nil, nil, ""); err != nil {
+			s3a.deleteCopiedChunksIfNotLanded(dstBucket, normalizedObject, dstDir, dstName, copiedChunks)
 			return "", "", err
 		}
 
@@ -1401,6 +1419,8 @@ func (s3a *S3ApiServer) CopyObjectPartHandler(w http.ResponseWriter, r *http.Req
 	upload := s3a.uploadFiler(dstBucket, dstObject)
 	if exists, _ := upload.exists(uploadDir, partName, false); exists {
 		if err := upload.rm(r.Context(), uploadDir, partName, false, false); err != nil {
+			// the part entry is untouched, so nothing holds the chunks just copied
+			s3a.deleteCopiedChunks(dstEntry.Chunks)
 			keepAlive.writeError(s3err.ErrInternalError)
 			return
 		}
@@ -1410,6 +1430,7 @@ func (s3a *S3ApiServer) CopyObjectPartHandler(w http.ResponseWriter, r *http.Req
 		entry.Attributes = dstEntry.Attributes
 		entry.Extended = dstEntry.Extended
 	}); err != nil {
+		s3a.deleteCopiedChunksIfNotLanded(dstBucket, dstObject, uploadDir, partName, dstEntry.Chunks)
 		keepAlive.writeError(s3err.ErrInternalError)
 		return
 	}
@@ -1626,32 +1647,10 @@ func processMetadataBytes(reqHeader http.Header, existing map[string][]byte, rep
 
 // copyChunks replicates chunks from source entry to destination entry
 func (s3a *S3ApiServer) copyChunks(entry *filer_pb.Entry, dstPath string) ([]*filer_pb.FileChunk, error) {
-	dstChunks := make([]*filer_pb.FileChunk, len(entry.GetChunks()))
-	const defaultChunkCopyConcurrency = 4
-	executor := util.NewLimitedConcurrentExecutor(defaultChunkCopyConcurrency) // Limit to configurable concurrent operations
-	errChan := make(chan error, len(entry.GetChunks()))
-
-	for i, chunk := range entry.GetChunks() {
-		chunkIndex := i
-		executor.Execute(func() {
-			dstChunk, err := s3a.copySingleChunk(chunk, dstPath)
-			if err != nil {
-				errChan <- fmt.Errorf("chunk %d: %w", chunkIndex, err)
-				return
-			}
-			dstChunks[chunkIndex] = dstChunk
-			errChan <- nil
-		})
-	}
-
-	// Wait for all operations to complete and check for errors
-	for i := 0; i < len(entry.GetChunks()); i++ {
-		if err := <-errChan; err != nil {
-			return nil, err
-		}
-	}
-
-	return dstChunks, nil
+	chunks := entry.GetChunks()
+	return s3a.copyChunksConcurrently(len(chunks), func(i int) (*filer_pb.FileChunk, error) {
+		return s3a.copySingleChunk(chunks[i], dstPath)
+	})
 }
 
 // copySingleChunk copies a single chunk from source to destination, preserving
@@ -1897,30 +1896,11 @@ func (s3a *S3ApiServer) copyChunksForRange(entry *filer_pb.Entry, startOffset, e
 	}
 
 	// Copy the relevant chunks using a specialized method for range copies
-	dstChunks := make([]*filer_pb.FileChunk, len(relevantChunks))
-	const defaultChunkCopyConcurrency = 4
-	executor := util.NewLimitedConcurrentExecutor(defaultChunkCopyConcurrency)
-	errChan := make(chan error, len(relevantChunks))
-
-	for i, chunk := range relevantChunks {
-		chunkIndex := i
-		originalChunk := originalChunks[i] // Get the corresponding original chunk
-		executor.Execute(func() {
-			dstChunk, err := s3a.copySingleChunkForRange(originalChunk, chunk, startOffset, endOffset, dstPath)
-			if err != nil {
-				errChan <- fmt.Errorf("chunk %d: %w", chunkIndex, err)
-				return
-			}
-			dstChunks[chunkIndex] = dstChunk
-			errChan <- nil
-		})
-	}
-
-	// Wait for all operations to complete and check for errors
-	for i := 0; i < len(relevantChunks); i++ {
-		if err := <-errChan; err != nil {
-			return nil, nil, err
-		}
+	dstChunks, err := s3a.copyChunksConcurrently(len(relevantChunks), func(i int) (*filer_pb.FileChunk, error) {
+		return s3a.copySingleChunkForRange(originalChunks[i], relevantChunks[i], startOffset, endOffset, dstPath)
+	})
+	if err != nil {
+		return nil, nil, err
 	}
 
 	// Reads resolve overlapping chunks by ModifiedTsNs, and the concurrent
@@ -1943,6 +1923,7 @@ func (s3a *S3ApiServer) copyChunksForRange(entry *filer_pb.Entry, startOffset, e
 
 	if partMd5Ch != nil {
 		if res := <-partMd5Ch; res.err != nil {
+			s3a.deleteCopiedChunks(dstChunks)
 			return nil, nil, fmt.Errorf("md5 of copied range: %w", res.err)
 		} else {
 			partMd5 = res.sum
@@ -1953,6 +1934,7 @@ func (s3a *S3ApiServer) copyChunksForRange(entry *filer_pb.Entry, startOffset, e
 			// copied range when the inherited digest is missing or malformed.
 			sum, err := s3a.copiedRangeMd5(md5Ctx, entry, startOffset, endOffset)
 			if err != nil {
+				s3a.deleteCopiedChunks(dstChunks)
 				return nil, nil, fmt.Errorf("md5 of copied range: %w", err)
 			}
 			partMd5 = sum
@@ -2363,6 +2345,10 @@ func (s3a *S3ApiServer) copyMultipartSSECChunks(entry *filer_pb.Entry, copySourc
 	var dstChunks []*filer_pb.FileChunk
 	var destIV []byte
 
+	// A failure part-way leaves the chunks already copied unreferenced.
+	rollback := s3a.newChunkCopyRollback()
+	defer rollback.release()
+
 	for _, chunk := range entry.GetChunks() {
 		if chunk.GetSseType() != filer_pb.SSEType_SSE_C {
 			// Non-SSE-C chunk, copy directly
@@ -2370,6 +2356,7 @@ func (s3a *S3ApiServer) copyMultipartSSECChunks(entry *filer_pb.Entry, copySourc
 			if err != nil {
 				return nil, nil, fmt.Errorf("failed to copy non-SSE-C chunk: %w", err)
 			}
+			rollback.add(copiedChunk)
 			dstChunks = append(dstChunks, copiedChunk)
 			continue
 		}
@@ -2380,6 +2367,7 @@ func (s3a *S3ApiServer) copyMultipartSSECChunks(entry *filer_pb.Entry, copySourc
 			return nil, nil, fmt.Errorf("failed to copy SSE-C chunk %s: %w", chunk.GetFileIdString(), err)
 		}
 
+		rollback.add(copiedChunk)
 		dstChunks = append(dstChunks, copiedChunk)
 
 		// Store the first chunk's IV as the object's IV (for single-part compatibility)
@@ -2398,6 +2386,7 @@ func (s3a *S3ApiServer) copyMultipartSSECChunks(entry *filer_pb.Entry, copySourc
 		glog.V(2).Infof("Prepared multipart SSE-C destination metadata: %s", dstPath)
 	}
 
+	rollback.commit()
 	return dstChunks, dstMetadata, nil
 }
 
@@ -2416,6 +2405,10 @@ func (s3a *S3ApiServer) copyMultipartSSEKMSChunks(entry *filer_pb.Entry, destKey
 
 	var dstChunks []*filer_pb.FileChunk
 
+	// A failure part-way leaves the chunks already copied unreferenced.
+	rollback := s3a.newChunkCopyRollback()
+	defer rollback.release()
+
 	for _, chunk := range entry.GetChunks() {
 		if chunk.GetSseType() != filer_pb.SSEType_SSE_KMS {
 			// Non-SSE-KMS chunk, copy directly
@@ -2423,6 +2416,7 @@ func (s3a *S3ApiServer) copyMultipartSSEKMSChunks(entry *filer_pb.Entry, destKey
 			if err != nil {
 				return nil, nil, fmt.Errorf("failed to copy non-SSE-KMS chunk: %w", err)
 			}
+			rollback.add(copiedChunk)
 			dstChunks = append(dstChunks, copiedChunk)
 			continue
 		}
@@ -2434,6 +2428,7 @@ func (s3a *S3ApiServer) copyMultipartSSEKMSChunks(entry *filer_pb.Entry, destKey
 			return nil, nil, fmt.Errorf("failed to copy SSE-KMS chunk %s: %w", chunk.GetFileIdString(), err)
 		}
 
+		rollback.add(copiedChunk)
 		dstChunks = append(dstChunks, copiedChunk)
 	}
 
@@ -2466,6 +2461,7 @@ func (s3a *S3ApiServer) copyMultipartSSEKMSChunks(entry *filer_pb.Entry, destKey
 		}
 	}
 
+	rollback.commit()
 	return dstChunks, dstMetadata, nil
 }
 
@@ -2725,6 +2721,11 @@ func (s3a *S3ApiServer) copyMultipartSSECChunk(chunk *filer_pb.FileChunk, copySo
 func (s3a *S3ApiServer) copyMultipartCrossEncryption(entry *filer_pb.Entry, r *http.Request, state *EncryptionState, dstBucket, dstPath string) ([]*filer_pb.FileChunk, map[string][]byte, error) {
 	var dstChunks []*filer_pb.FileChunk
 
+	// A failure part-way, or while building the destination metadata after the
+	// chunks are copied, leaves them unreferenced.
+	rollback := s3a.newChunkCopyRollback()
+	defer rollback.release()
+
 	// Parse destination encryption parameters
 	var destSSECKey *SSECustomerKey
 	var destKMSKeyID string
@@ -2787,6 +2788,7 @@ func (s3a *S3ApiServer) copyMultipartCrossEncryption(entry *filer_pb.Entry, r *h
 			return nil, nil, fmt.Errorf("failed to copy chunk %s: %w", chunk.GetFileIdString(), err)
 		}
 
+		rollback.add(copiedChunk)
 		dstChunks = append(dstChunks, copiedChunk)
 	}
 
@@ -2881,6 +2883,7 @@ func (s3a *S3ApiServer) copyMultipartCrossEncryption(entry *filer_pb.Entry, r *h
 	}
 	// For unencrypted destination, no metadata needed (dstMetadata remains empty)
 
+	rollback.commit()
 	return dstChunks, dstMetadata, nil
 }
 
@@ -3201,11 +3204,6 @@ func (s3a *S3ApiServer) copyChunksWithSSEC(entry *filer_pb.Entry, r *http.Reques
 // copyChunksWithReencryption handles the slow path: decrypt source and re-encrypt for destination
 // Returns the destination chunks and the IV used for encryption (if any)
 func (s3a *S3ApiServer) copyChunksWithReencryption(entry *filer_pb.Entry, copySourceKey *SSECustomerKey, destKey *SSECustomerKey, dstPath string) ([]*filer_pb.FileChunk, []byte, error) {
-	dstChunks := make([]*filer_pb.FileChunk, len(entry.GetChunks()))
-	const defaultChunkCopyConcurrency = 4
-	executor := util.NewLimitedConcurrentExecutor(defaultChunkCopyConcurrency) // Limit to configurable concurrent operations
-	errChan := make(chan error, len(entry.GetChunks()))
-
 	// Generate a single IV for the destination object (if destination is encrypted)
 	var destIV []byte
 	if destKey != nil {
@@ -3215,26 +3213,13 @@ func (s3a *S3ApiServer) copyChunksWithReencryption(entry *filer_pb.Entry, copySo
 		}
 	}
 
-	for i, chunk := range entry.GetChunks() {
-		chunkIndex := i
-		executor.Execute(func() {
-			dstChunk, err := s3a.copyChunkWithReencryption(chunk, copySourceKey, destKey, dstPath, entry.Extended, destIV)
-			if err != nil {
-				errChan <- fmt.Errorf("chunk %d: %w", chunkIndex, err)
-				return
-			}
-			dstChunks[chunkIndex] = dstChunk
-			errChan <- nil
-		})
+	chunks := entry.GetChunks()
+	dstChunks, err := s3a.copyChunksConcurrently(len(chunks), func(i int) (*filer_pb.FileChunk, error) {
+		return s3a.copyChunkWithReencryption(chunks[i], copySourceKey, destKey, dstPath, entry.Extended, destIV)
+	})
+	if err != nil {
+		return nil, nil, err
 	}
-
-	// Wait for all operations to complete and check for errors
-	for i := 0; i < len(entry.GetChunks()); i++ {
-		if err := <-errChan; err != nil {
-			return nil, nil, err
-		}
-	}
-
 	return dstChunks, destIV, nil
 }
 
@@ -3526,12 +3511,17 @@ func (s3a *S3ApiServer) copyChunksWithSSEKMSReencryption(entry *filer_pb.Entry, 
 		glog.V(3).Infof("Extracted source SSE-KMS key: keyID=%s, bucketKey=%t", sourceSSEKey.KeyID, sourceSSEKey.BucketKeyEnabled)
 	}
 
+	// A failure part-way leaves the chunks already copied unreferenced.
+	rollback := s3a.newChunkCopyRollback()
+	defer rollback.release()
+
 	// Process chunks
 	for _, chunk := range entry.GetChunks() {
 		dstChunk, err := s3a.copyChunkWithSSEKMSReencryption(chunk, sourceSSEKey, destKeyID, encryptionContext, bucketKeyEnabled, dstPath, bucket)
 		if err != nil {
 			return nil, nil, fmt.Errorf("copy chunk with SSE-KMS re-encryption: %w", err)
 		}
+		rollback.add(dstChunk)
 		dstChunks = append(dstChunks, dstChunk)
 	}
 
@@ -3575,6 +3565,7 @@ func (s3a *S3ApiServer) copyChunksWithSSEKMSReencryption(entry *filer_pb.Entry, 
 		}
 	}
 
+	rollback.commit()
 	return dstChunks, dstMetadata, nil
 }
 
