@@ -188,7 +188,7 @@ pub struct Cli {
     pub min_free_space_percent: String,
 
     /// Min free disk space (value<=100 as percentage like 1, other as human readable bytes, like 10GiB).
-    /// Low disk space will mark all volumes as ReadOnly.
+    /// Low disk space will mark all volumes as ReadOnly, until free space is 1% of the disk above the limit.
     #[arg(long = "minFreeSpace", default_value = "")]
     pub min_free_space: String,
 
@@ -371,6 +371,27 @@ impl MinFreeSpace {
         match self {
             MinFreeSpace::Percent(pct) => free_bytes as f64 / total_bytes as f64 * 100.0 < *pct,
             MinFreeSpace::Bytes(min) => free_bytes < *min,
+        }
+    }
+
+    /// Go's util.MinFreeSpaceReleaseMarginPercent.
+    pub const RELEASE_MARGIN_PERCENT: u64 = 1;
+
+    /// Mirrors Go's MinFreeSpace.IsLowFrom: a location that was low stays low
+    /// until free space is RELEASE_MARGIN_PERCENT of the disk above the limit.
+    pub fn is_low_from(&self, was_low: bool, free_bytes: u64, total_bytes: u64) -> bool {
+        let low = self.is_low(free_bytes, total_bytes);
+        if !was_low || low {
+            return low;
+        }
+        match self {
+            MinFreeSpace::Percent(pct) => {
+                free_bytes as f64 / total_bytes as f64 * 100.0
+                    < *pct + Self::RELEASE_MARGIN_PERCENT as f64
+            }
+            MinFreeSpace::Bytes(min) => {
+                free_bytes < min.saturating_add(total_bytes / 100 * Self::RELEASE_MARGIN_PERCENT)
+            }
         }
     }
 
@@ -1715,6 +1736,46 @@ mod tests {
                 result
             );
         }
+    }
+
+    #[test]
+    fn test_min_free_space_is_low_from_holds_until_margin() {
+        let pct = MinFreeSpace::Percent(7.0);
+        let total = 10_000u64;
+        for (was_low, free, want) in [
+            (false, 699, true),
+            (false, 702, false),
+            (true, 702, true),
+            (true, 799, true),
+            (true, 800, false),
+            (false, 799, false),
+        ] {
+            assert_eq!(
+                pct.is_low_from(was_low, free, total),
+                want,
+                "percent was_low={was_low} free={free}"
+            );
+        }
+
+        let gib = 1u64 << 30;
+        let bytes = MinFreeSpace::Bytes(70 * gib);
+        let total = 1000 * gib;
+        for (was_low, free, want) in [
+            (false, 70 * gib - 1, true),
+            (false, 70 * gib, false),
+            (true, 70 * gib + 1, true),
+            (true, 80 * gib - 1, true),
+            (true, 80 * gib, false),
+        ] {
+            assert_eq!(
+                bytes.is_low_from(was_low, free, total),
+                want,
+                "bytes was_low={was_low} free={free}"
+            );
+        }
+
+        let near_max = MinFreeSpace::Bytes(u64::MAX - 1);
+        assert!(near_max.is_low_from(true, u64::MAX - 1, u64::MAX));
     }
 
     #[test]

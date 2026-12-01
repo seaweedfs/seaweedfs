@@ -9,7 +9,6 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/mq/sub_coordinator"
 	"github.com/seaweedfs/seaweedfs/weed/mq/topic"
-	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/mq_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/schema_pb"
@@ -72,41 +71,6 @@ func (b *MessageQueueBroker) SubscribeMessage(stream mq_pb.SeaweedMessaging_Subs
 		}
 	}()
 
-	// connect to the follower
-	var subscribeFollowMeStream mq_pb.SeaweedMessaging_SubscribeFollowMeClient
-	glog.V(0).Infof("follower broker: %v", req.GetInit().FollowerBroker)
-	if req.GetInit().FollowerBroker != "" {
-		follower := req.GetInit().FollowerBroker
-		if followerGrpcConnection, err := pb.GrpcDial(ctx, follower, true, b.grpcDialOption); err != nil {
-			return fmt.Errorf("fail to dial %s: %v", follower, err)
-		} else {
-			defer func() {
-				println("closing SubscribeFollowMe connection", follower)
-				if subscribeFollowMeStream != nil {
-					subscribeFollowMeStream.CloseSend()
-				}
-				// followerGrpcConnection.Close()
-			}()
-			followerClient := mq_pb.NewSeaweedMessagingClient(followerGrpcConnection)
-			if subscribeFollowMeStream, err = followerClient.SubscribeFollowMe(ctx); err != nil {
-				return fmt.Errorf("fail to subscribe to %s: %v", follower, err)
-			} else {
-				if err := subscribeFollowMeStream.Send(&mq_pb.SubscribeFollowMeRequest{
-					Message: &mq_pb.SubscribeFollowMeRequest_Init{
-						Init: &mq_pb.SubscribeFollowMeRequest_InitMessage{
-							Topic:         req.GetInit().Topic,
-							Partition:     req.GetInit().GetPartitionOffset().Partition,
-							ConsumerGroup: req.GetInit().ConsumerGroup,
-						},
-					},
-				}); err != nil {
-					return fmt.Errorf("fail to send init to %s: %v", follower, err)
-				}
-			}
-		}
-		glog.V(0).Infof("follower %s connected", follower)
-	}
-
 	// Channel to handle seek requests - signals Subscribe loop to restart from new offset
 	seekChan := make(chan *mq_pb.SubscribeMessageRequest_SeekMessage, 1)
 
@@ -162,36 +126,14 @@ func (b *MessageQueueBroker) SubscribeMessage(stream mq_pb.SeaweedMessaging_Subs
 			// Update acknowledged offset and last seen time for this subscriber when it sends an ack
 			subscriber.UpdateAckedOffset(currentLastOffset)
 			// fmt.Printf("%+v recv (%s,%d), oldest %d\n", partition, string(ack.GetAck().Key), ack.GetAck().TsNs, currentLastOffset)
-			if subscribeFollowMeStream != nil && currentLastOffset > lastOffset {
-				if err := subscribeFollowMeStream.Send(&mq_pb.SubscribeFollowMeRequest{
-					Message: &mq_pb.SubscribeFollowMeRequest_Ack{
-						Ack: &mq_pb.SubscribeFollowMeRequest_AckMessage{
-							TsNs: currentLastOffset,
-						},
-					},
-				}); err != nil {
-					glog.Errorf("Error sending ack to follower: %v", err)
-					break
-				}
+			if currentLastOffset > lastOffset {
 				lastOffset = currentLastOffset
-				// fmt.Printf("%+v forwarding ack %d\n", partition, lastOffset)
 			}
 		}
 		if lastOffset > 0 {
 			glog.V(0).Infof("saveConsumerGroupOffset %v %v %v %v", t, partition, req.GetInit().ConsumerGroup, lastOffset)
 			if err := b.saveConsumerGroupOffset(t, partition, req.GetInit().ConsumerGroup, lastOffset); err != nil {
 				glog.Errorf("saveConsumerGroupOffset partition %v lastOffset %d: %v", partition, lastOffset, err)
-			}
-		}
-		if subscribeFollowMeStream != nil {
-			if err := subscribeFollowMeStream.Send(&mq_pb.SubscribeFollowMeRequest{
-				Message: &mq_pb.SubscribeFollowMeRequest_Close{
-					Close: &mq_pb.SubscribeFollowMeRequest_CloseMessage{},
-				},
-			}); err != nil {
-				if err != io.EOF {
-					glog.Errorf("Error sending close to follower: %v", err)
-				}
 			}
 		}
 	}()

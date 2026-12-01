@@ -117,6 +117,9 @@ func (f *MultiBatchFetcher) FetchMultipleBatches(ctx context.Context, topicName 
 		// Pass context to respect Kafka fetch request's MaxWaitTime
 		smqRecords, err := f.handler.seaweedMQHandler.GetStoredRecords(ctx, topicName, partitionID, currentOffset, int(recordsToFetch))
 
+		if err != nil && batchCount == 0 {
+			return nil, err
+		}
 		if err != nil || len(smqRecords) == 0 {
 			break
 		}

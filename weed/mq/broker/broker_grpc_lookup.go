@@ -289,6 +289,8 @@ func (b *MessageQueueBroker) GetTopicConfiguration(ctx context.Context, request 
 	var conf *mq_pb.ConfigureTopicResponse
 	var createdAtNs, modifiedAtNs int64
 
+	b.topicConfLock.Lock()
+	defer b.topicConfLock.Unlock()
 	if conf, createdAtNs, modifiedAtNs, err = b.fca.ReadTopicConfFromFilerWithMetadata(t); err != nil {
 		glog.V(0).Infof("get topic configuration %s: %v", request.Topic, err)
 		return nil, fmt.Errorf("failed to read topic configuration: %w", err)

@@ -55,7 +55,7 @@ func (b *MessageQueueBroker) genLogFlushFunc(t topic.Topic, p topic.Partition, f
 		b.accessLock.Lock()
 		defer b.accessLock.Unlock()
 		if localPartition := b.localTopicManager.GetLocalPartition(t, p); localPartition != nil {
-			localPartition.NotifyLogFlushed(logBuffer.GetLastFlushTsNs())
+			localPartition.NotifyLogFlushed(maxOffset)
 		}
 
 		glog.V(0).Infof("flushing at %d to %s size %d from buffer %s (offsets %d-%d)", logBuffer.GetLastFlushTsNs(), targetFile, len(buf), logBuffer.GetName(), minOffset, maxOffset)

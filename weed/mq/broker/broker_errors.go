@@ -20,11 +20,14 @@ const (
 	BrokerErrorTopicAlreadyExists   int32 = 36
 	BrokerErrorInvalidPartitions    int32 = 37
 	BrokerErrorInvalidConfig        int32 = 40
+	BrokerErrorStorageError         int32 = 56
 
 	// Publisher/connection errors
 	BrokerErrorPublisherNotFound        int32 = 100
 	BrokerErrorConnectionFailed         int32 = 101
 	BrokerErrorFollowerConnectionFailed int32 = 102
+	// the partition's leader/follower pair broke; publishers look it up again and resend
+	BrokerErrorGenerationEnded int32 = 103
 )
 
 // BrokerErrorInfo contains metadata about a broker error
@@ -93,6 +96,10 @@ var BrokerErrors = map[int32]BrokerErrorInfo{
 		Code: BrokerErrorInvalidConfig, Name: "INVALID_CONFIG",
 		Description: "Invalid configuration", KafkaCode: 40,
 	},
+	BrokerErrorStorageError: {
+		Code: BrokerErrorStorageError, Name: "KAFKA_STORAGE_ERROR",
+		Description: "Stored messages could not be read", KafkaCode: 56,
+	},
 	BrokerErrorPublisherNotFound: {
 		Code: BrokerErrorPublisherNotFound, Name: "PUBLISHER_NOT_FOUND",
 		Description: "Publisher not found", KafkaCode: 1, // UNKNOWN_SERVER_ERROR
@@ -100,6 +107,10 @@ var BrokerErrors = map[int32]BrokerErrorInfo{
 	BrokerErrorConnectionFailed: {
 		Code: BrokerErrorConnectionFailed, Name: "CONNECTION_FAILED",
 		Description: "Connection failed", KafkaCode: 13, // NETWORK_EXCEPTION
+	},
+	BrokerErrorGenerationEnded: {
+		Code: BrokerErrorGenerationEnded, Name: "GENERATION_ENDED",
+		Description: "Partition generation ended; look up its new leader", KafkaCode: 6,
 	},
 	BrokerErrorFollowerConnectionFailed: {
 		Code: BrokerErrorFollowerConnectionFailed, Name: "FOLLOWER_CONNECTION_FAILED",

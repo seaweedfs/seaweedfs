@@ -1,7 +1,9 @@
 package pub_balancer
 
 import (
+	"cmp"
 	"math/rand/v2"
+	"slices"
 	"time"
 
 	cmap "github.com/orcaman/concurrent-map/v2"
@@ -148,4 +150,30 @@ func EnsureAssignmentsToActiveBrokers(activeBrokers cmap.ConcurrentMap[string, *
 
 	glog.V(4).Infof("EnsureAssignmentsToActiveBrokers: activeBrokers: %v, followerCount: %d, assignments: %v hasChanges: %v", activeBrokers.Count(), followerCount, assignments, hasChanges)
 	return
+}
+
+// ReassignPartition gives a partition whose pair broke a new pair and the next epoch,
+// preferring brokers outside the old pair, which may hold the broken half.
+func ReassignPartition(activeBrokers cmap.ConcurrentMap[string, *BrokerStats], assignment *mq_pb.BrokerPartitionAssignment) {
+	candidates := make([]string, 0, activeBrokers.Count())
+	for brokerStatsItem := range activeBrokers.IterBuffered() {
+		candidates = append(candidates, brokerStatsItem.Key)
+	}
+	pick := func(excluded ...string) string {
+		var pool []string
+		for _, c := range candidates {
+			if !slices.ContainsFunc(excluded, func(e string) bool { return e != "" && pb.ServerAddress(c).Equals(pb.ServerAddress(e)) }) {
+				pool = append(pool, c)
+			}
+		}
+		if picked := pickBrokersExcluded(pool, 1, "", ""); len(picked) > 0 {
+			return picked[0]
+		}
+		return ""
+	}
+	oldLeader, oldFollower := assignment.LeaderBroker, assignment.FollowerBroker
+	leader := cmp.Or(pick(oldLeader, oldFollower), pick(oldLeader), pick(), oldLeader)
+	follower := cmp.Or(pick(leader, oldLeader, oldFollower), pick(leader, oldLeader), pick(leader))
+	assignment.LeaderBroker, assignment.FollowerBroker = leader, follower
+	assignment.Epoch++
 }

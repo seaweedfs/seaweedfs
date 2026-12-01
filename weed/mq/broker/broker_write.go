@@ -75,7 +75,7 @@ func (b *MessageQueueBroker) writeLogFile(ctx context.Context, fence *topic.Part
 		entry.Extended[mq.ExtendedAttrBufferStart] = binary.BigEndian.AppendUint64(nil, uint64(minOffset))
 	}
 
-	condition := fenceTokenCondition(fence.Token)
+	condition := fenceTokenCondition(fence.Token())
 	mutation := &filer_pb.ObjectMutation{Type: filer_pb.ObjectMutation_PUT, Directory: dir, Entry: entry}
 	requestId := uuid.NewString()
 	err := retryLogWrite(ctx, targetFile, func() error {

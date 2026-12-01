@@ -70,7 +70,9 @@ type MessageQueueBroker struct {
 	SubCoordinator *sub_coordinator.SubCoordinator
 	// Removed gatewayRegistry - no longer needed
 	accessLock sync.Mutex
-	fca        *filer_client.FilerClientAccessor
+	// orders read-modify-writes of topic.conf, all of which run on the balancer
+	topicConfLock sync.Mutex
+	fca           *filer_client.FilerClientAccessor
 	// Unified topic cache for both existence and configuration
 	// Caches topic config (positive: conf != nil) and non-existence (negative: conf == nil)
 	// Eliminates 60% CPU overhead from repeated filer reads and JSON unmarshaling

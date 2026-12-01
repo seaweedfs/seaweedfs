@@ -277,3 +277,24 @@ func TestEnsureAssignmentsBumpsEpochOnlyWithTheLeader(t *testing.T) {
 	assert.True(t, EnsureAssignmentsToActiveBrokers(brokerSet("localhost:1"), 1, []*mq_pb.BrokerPartitionAssignment{unassigned}))
 	assert.Equal(t, int64(1), unassigned.Epoch)
 }
+
+func TestReassignPartitionPrefersBrokersOutsideTheOldPair(t *testing.T) {
+	assignment := &mq_pb.BrokerPartitionAssignment{LeaderBroker: "localhost:1", FollowerBroker: "localhost:2", Epoch: 4}
+	ReassignPartition(brokerSet("localhost:1", "localhost:2", "localhost:3", "localhost:4"), assignment)
+	assert.Equal(t, int64(5), assignment.Epoch)
+	assert.NotContains(t, []string{"localhost:1", "localhost:2"}, assignment.LeaderBroker)
+	assert.NotContains(t, []string{"localhost:1", "localhost:2", assignment.LeaderBroker}, assignment.FollowerBroker)
+
+	// with only the survivor and one more broker, the pair is rebuilt from them
+	assignment = &mq_pb.BrokerPartitionAssignment{LeaderBroker: "localhost:1", FollowerBroker: "localhost:2", Epoch: 4}
+	ReassignPartition(brokerSet("localhost:2", "localhost:3"), assignment)
+	assert.Equal(t, "localhost:3", assignment.LeaderBroker)
+	assert.Equal(t, "localhost:2", assignment.FollowerBroker)
+	assert.Equal(t, int64(5), assignment.Epoch)
+
+	// a lone survivor leads without a follower
+	assignment = &mq_pb.BrokerPartitionAssignment{LeaderBroker: "localhost:1", FollowerBroker: "localhost:2", Epoch: 4}
+	ReassignPartition(brokerSet("localhost:2"), assignment)
+	assert.Equal(t, "localhost:2", assignment.LeaderBroker)
+	assert.Equal(t, "", assignment.FollowerBroker)
+}
