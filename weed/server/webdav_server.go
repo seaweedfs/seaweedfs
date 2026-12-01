@@ -143,7 +143,7 @@ func parseOCMtime(v string) int64 {
 		return 0
 	}
 	f, err := strconv.ParseFloat(strings.TrimSpace(v), 64)
-	if err != nil || f <= 0 || f > math.MaxInt32*4 {
+	if err != nil || !(f > 0 && f <= math.MaxInt32*4) {
 		return 0
 	}
 	return int64(f)

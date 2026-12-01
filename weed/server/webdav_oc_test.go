@@ -33,6 +33,8 @@ func TestParseOCMtime(t *testing.T) {
 		"0":               0,
 		"yesterday":       0,
 		"1e300":           0,
+		"NaN":             0,
+		"-Inf":            0,
 	} {
 		if got := parseOCMtime(in); got != want {
 			t.Errorf("parseOCMtime(%q) = %d, want %d", in, got, want)
