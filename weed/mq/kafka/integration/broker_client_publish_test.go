@@ -135,11 +135,10 @@ func (b *publishBroker) GetPartitionRangeInfo(ctx context.Context, req *mq_pb.Ge
 	b.mu.Lock()
 	leader := b.leader
 	b.mu.Unlock()
-	hwm := int64(7)
 	if b.notLeader || (leader != "" && leader != b.addr) {
-		hwm = 0
+		return &mq_pb.GetPartitionRangeInfoResponse{Error: "partition not found"}, nil
 	}
-	return &mq_pb.GetPartitionRangeInfoResponse{OffsetRange: &mq_pb.OffsetRangeInfo{HighWaterMark: hwm}}, nil
+	return &mq_pb.GetPartitionRangeInfoResponse{OffsetRange: &mq_pb.OffsetRangeInfo{HighWaterMark: 7}}, nil
 }
 
 func (b *publishBroker) streamCount() int {
@@ -335,6 +334,23 @@ func TestRangeInfoReadsFromPartitionLeader(t *testing.T) {
 	}
 	if hwm != 7 {
 		t.Fatalf("got high water mark %d, want the leader's 7", hwm)
+	}
+}
+
+func TestRangeInfoLooksUpALeaderThatLostThePartition(t *testing.T) {
+	gatewayBroker := startPublishBroker(t, &publishBroker{})
+	oldLeader := startPublishBroker(t, &publishBroker{})
+	gatewayBroker.setLeader(oldLeader.addr)
+	bc := newPublishTestClient(t, gatewayBroker.addr)
+
+	if _, err := bc.GetPartitionRangeInfo("events", 0); err != nil {
+		t.Fatalf("range from the first leader: %v", err)
+	}
+	gatewayBroker.setLeader(gatewayBroker.addr)
+	oldLeader.setLeader(gatewayBroker.addr)
+	bc.GetPartitionRangeInfo("events", 0)
+	if info, err := bc.GetPartitionRangeInfo("events", 0); err != nil || info.HighWaterMark != 7 {
+		t.Fatalf("range after the leader moved: %+v, err %v", info, err)
 	}
 }
 

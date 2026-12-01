@@ -272,6 +272,19 @@ func (b *MessageQueueBroker) GetPartitionRangeInfo(ctx context.Context, req *mq_
 	t := topic.FromPbTopic(req.Topic)
 	p := topic.FromPbPartition(req.Partition)
 
+	// A broker that no longer leads the partition would answer with its stale range.
+	localPartition, err := b.GetOrGenerateLocalPartition(t, p)
+	if err != nil {
+		return &mq_pb.GetPartitionRangeInfoResponse{
+			Error: fmt.Sprintf("partition not found: %v", err),
+		}, nil
+	}
+	if localPartition == nil {
+		return &mq_pb.GetPartitionRangeInfoResponse{
+			Error: "partition not found",
+		}, nil
+	}
+
 	// Get offset information from the broker's internal method
 	info, err := b.GetPartitionOffsetInfoInternal(t, p)
 	if err != nil {

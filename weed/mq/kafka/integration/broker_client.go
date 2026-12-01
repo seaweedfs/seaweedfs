@@ -166,6 +166,7 @@ func (bc *BrokerClient) GetPartitionRangeInfo(topic string, partition int32) (*P
 	}
 
 	if resp.Error != "" {
+		bc.invalidatePartitionAssignment(topic)
 		return nil, fmt.Errorf("broker error: %s", resp.Error)
 	}
 
