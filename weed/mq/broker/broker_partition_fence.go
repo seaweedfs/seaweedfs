@@ -102,6 +102,10 @@ func (b *MessageQueueBroker) takePartitionFence(ctx context.Context, t topic.Top
 			return nil, fmt.Errorf("fence %s: epoch %d held by %s is still being sealed: %w", fencePath, storedEpoch, writer, errFenceLost)
 		}
 		condition = currentFenceCondition(current)
+		if storedEpoch < epoch && !sealed {
+			// judged stale by its mtime, which a renewal changes but the token does not
+			condition = &filer_pb.WriteCondition_Clause{Kind: filer_pb.WriteCondition_IF_ENTRY_EQUAL, ExpectedEntry: current}
+		}
 	}
 	fence, err := b.writePartitionFence(ctx, fencePath, condition, epoch, false)
 	if err != nil {

@@ -644,3 +644,22 @@ func TestLateRenewalIsStampedWhenItLands(t *testing.T) {
 		t.Fatalf("renewal stamped %d, before it landed (started %d)", landed, start)
 	}
 }
+
+// A holder that renews between a new leader's staleness check and its write keeps
+// the fence: the renewal changes only the mtime, so the token alone would not tell.
+func TestTakeFenceLosesToARenewalAfterItsCheck(t *testing.T) {
+	f, b := newFencingFiler(t)
+	path := topic.PartitionFencePath(fenceTestTopic, fenceTestPartition)
+	f.put(path, fenceAt("127.0.0.1:18888", "2", time.Now().Add(-time.Hour).Unix(), false))
+	f.beforeApply = func() {
+		renewed := proto.Clone(f.entries[path]).(*filer_pb.Entry)
+		renewed.Attributes.Mtime = time.Now().Unix()
+		f.entries[path] = renewed
+	}
+	if _, err := b.takePartitionFence(context.Background(), fenceTestTopic, fenceTestPartition, 3); !errors.Is(err, errFenceLost) {
+		t.Fatalf("took a fence its holder renewed after the check: %v", err)
+	}
+	if writer := string(f.entry(path).Extended[mq.ExtendedAttrFenceWriter]); writer != "127.0.0.1:18888" {
+		t.Fatalf("fence moved to %s", writer)
+	}
+}
