@@ -134,6 +134,7 @@ func kernelCell(t *testing.T, state, entry string) string {
 
 	switch entry {
 	case "DeleteSnapshotWithIntent", "ConsumeSnapshotDeleteIntent":
+		o.volume = h.VolumeID
 		cs := &chainStore{memHead: nv.memHead, memObjects: o}
 		p := ListPage{VolumeID: h.VolumeID, Kind: ListSnapshotDeleteIntent, Producer: "delete-1", Generation: h.Gen + 1, Pages: 1, Target: &SnapshotTarget{Name: "daily", Gen: 4}, Entries: []string{h.Snapshots["daily"].Root.Path()}}
 		ref, _ := p.Ref()

@@ -293,8 +293,8 @@ func TestDeleteIntentRetryKeepsDurablePagesAcrossMetadataCAS(t *testing.T) {
 	if _, err := RunDeleteSnapshotWithIntent(ctx, s, s.h.Gen, c); err != nil {
 		t.Fatalf("retry reminted/rejected durable intent: %v", err)
 	}
-	if len(s.writes) != writes || !sameList(s.h.List, &c) {
-		t.Fatal("retry rewrote durable pages")
+	if len(s.writes) != writes+1 || s.writes[writes] != "reuse "+ListDir+"/"+c.Ref.Hash || !sameList(s.h.List, &c) {
+		t.Fatal("retry must adopt metadata without rewriting page bytes")
 	}
 }
 
@@ -367,5 +367,157 @@ func TestDeleteIntentPublicationIsFencedBeforeAnOrdinarySweep(t *testing.T) {
 	}
 	if s.h.Snapshots["daily"].Gen != 4 || s.h.List != nil {
 		t.Fatal("row removed after page sweep")
+	}
+}
+
+type delayedIntentMark struct {
+	*chainStore
+	pending func() error
+}
+
+type delayedIntentDelete struct {
+	*chainStore
+	pending func() error
+}
+
+func (s *delayedIntentDelete) DeleteMarked(ctx context.Context, rel, mark string) error {
+	s.pending = func() error { return s.chainStore.DeleteMarked(ctx, rel, mark) }
+	return errKilled
+}
+
+func TestDeleteIntentRefreshedBaseFencesDelayedCleanerDelete(t *testing.T) {
+	s, c, p := deleteIntentFixture(t)
+	ctx := context.Background()
+	if _, err := StageSnapshotDeletePage(ctx, s, s.h.Gen, p); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := RunBeginClean(ctx, s, me, "delayed-delete"); err != nil {
+		t.Fatal(err)
+	}
+	delayed := &delayedIntentDelete{chainStore: s}
+	if _, err := NewCleaner(delayed, nil, delayed, me, "delayed-delete").Page(ctx, ListDir, 0, []string{c.Ref.Hash}); !errors.Is(err, errKilled) || delayed.pending == nil {
+		t.Fatalf("capture delayed delete: %v", err)
+	}
+	if _, err := RunEndClean(ctx, s, me, "delayed-delete", CauseCleanEnd); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := RunDeleteSnapshotWithIntent(ctx, s, s.h.Gen, c); err != nil {
+		t.Fatal(err)
+	}
+	if err := delayed.pending(); !errors.Is(err, ErrPrecondition) {
+		t.Fatalf("old delete removed published page: %v", err)
+	}
+	if _, found, err := s.ReadListPage(ctx, c.Ref); err != nil || !found {
+		t.Fatalf("published page missing: %v", err)
+	}
+}
+
+func (s *delayedIntentMark) Mark(ctx context.Context, rel string, meta ObjectMeta, mark string) error {
+	// The caller loses its reply while the backend request remains pending.
+	// Ending the clean session cannot retract this conditional operation.
+	s.pending = func() error {
+		if err := s.chainStore.Mark(ctx, rel, meta, mark); err != nil {
+			return err
+		}
+		return s.chainStore.DeleteMarked(ctx, rel, mark)
+	}
+	return errKilled
+}
+
+func TestDeleteIntentRefreshedBaseFencesDelayedCleanerMark(t *testing.T) {
+	s, c, p := deleteIntentFixture(t)
+	ctx := context.Background()
+	if _, err := StageSnapshotDeletePage(ctx, s, s.h.Gen, p); err != nil {
+		t.Fatal(err)
+	}
+	// An earlier attempt adopted the page but did not publish. Merely using
+	// a fixed adoption tag would repeat that tag at the refreshed base.
+	if err := adoptDeleteIntentPage(ctx, s, s.volume, s.h.Gen, c.Ref); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := RunBeginClean(ctx, s, me, "delayed"); err != nil {
+		t.Fatal(err)
+	}
+	delayed := &delayedIntentMark{chainStore: s}
+	if _, err := NewCleaner(delayed, nil, delayed, me, "delayed").Page(ctx, ListDir, 0, []string{c.Ref.Hash}); !errors.Is(err, errKilled) || delayed.pending == nil {
+		t.Fatalf("did not capture delayed mark: %v", err)
+	}
+	if _, err := RunEndClean(ctx, s, me, "delayed", CauseCleanEnd); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := StageSnapshotDeletePage(ctx, s, s.h.Gen, p); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := RunDeleteSnapshotWithIntent(ctx, s, s.h.Gen, c); err != nil {
+		t.Fatal(err)
+	}
+	if err := delayed.pending(); !errors.Is(err, ErrPrecondition) {
+		t.Fatalf("old cleaner removed newly reachable intent: %v", err)
+	}
+	if _, found, err := s.ReadListPage(ctx, c.Ref); err != nil || !found || !sameList(s.h.List, &c) {
+		t.Fatalf("HEAD reaches missing intent: found%v %v", found, err)
+	}
+}
+
+func TestDeleteIntentAdoptionCannotRestoreStaleTags(t *testing.T) {
+	for _, absent := range []bool{false, true} {
+		t.Run(map[bool]string{false: "newer-base", true: "absent"}[absent], func(t *testing.T) {
+			s, c, p := deleteIntentFixture(t)
+			ctx := context.Background()
+			base := s.h.Gen
+			if _, err := StageSnapshotDeletePage(ctx, s, base, p); err != nil {
+				t.Fatal(err)
+			}
+			rel, _ := c.Ref.Path()
+			newWriter := "newer-adopter"
+			s.afterStat = func(got string) {
+				if got != rel {
+					return
+				}
+				s.afterStat = nil
+				// A newer HEAD lands while the old adopter is paused after Stat.
+				s.h.Gen++
+				meta, _, _ := s.Stat(ctx, rel)
+				if err := s.Reuse(ctx, rel, meta, newWriter); err != nil {
+					t.Fatal(err)
+				}
+				if absent {
+					s.memHead.h = nil
+				}
+			}
+			want := ErrPrecondition
+			if absent {
+				want = ErrHeadAbsent
+			}
+			if err := adoptDeleteIntentPage(ctx, s, s.volume, base, c.Ref); !errors.Is(err, want) {
+				t.Fatalf("stale adopter: %v", err)
+			}
+			meta, _, _ := s.Stat(ctx, rel)
+			if meta.Session != newWriter {
+				t.Fatal("stale adopter restored old tags")
+			}
+		})
+	}
+}
+
+func TestDeleteIntentStagingNeverRevertsPublishedTags(t *testing.T) {
+	s, c, p := deleteIntentFixture(t)
+	ctx := context.Background()
+	base := s.h.Gen
+	if _, err := StageSnapshotDeletePage(ctx, s, base, p); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := RunDeleteSnapshotWithIntent(ctx, s, base, c); err != nil {
+		t.Fatal(err)
+	}
+	rel, _ := c.Ref.Path()
+	before, _, _ := s.Stat(ctx, rel)
+	writes := len(s.writes)
+	if _, err := StageSnapshotDeletePage(ctx, s, s.h.Gen, p); err != nil {
+		t.Fatal(err)
+	}
+	after, _, _ := s.Stat(ctx, rel)
+	if before != after || len(s.writes) != writes {
+		t.Fatal("restaging undid publication protection")
 	}
 }

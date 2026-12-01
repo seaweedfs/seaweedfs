@@ -2,6 +2,7 @@ package layout
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"path"
 	"strings"
@@ -52,10 +53,67 @@ func StageSnapshotDeletePage(ctx context.Context, st ListChainStore, base uint64
 	}
 	ref, _ := p.Ref()
 	rel, _ := ref.Path()
-	if err := EnsureObject(ctx, st, rel, raw, p.Producer); err != nil {
+	// Staging never changes an existing entry's tags: a delayed staging call
+	// must not restore an older producer tag after a newer publication adopted
+	// this page. Authentication and CAS-base-specific adoption happen below.
+	meta, exists, err := st.Stat(ctx, rel)
+	if err != nil {
+		return ListRef{}, err
+	}
+	if exists {
+		if meta.Volume != h.VolumeID {
+			return ListRef{}, ErrIdentity
+		}
+	} else if err := st.Create(ctx, rel, raw, p.Producer); err != nil && !errors.Is(err, ErrExists) {
 		return ListRef{}, err
 	}
 	return ref, nil
+}
+
+// adoptDeleteIntentPage invalidates outstanding removals from an earlier CAS
+// base without changing page bytes or their stable attempt identity. Stat
+// precedes the HEAD check, which precedes conditional Reuse: a stale adopter
+// cannot read a newer tag and roll it back after that newer base is published.
+func adoptDeleteIntentPage(ctx context.Context, st ListChainStore, volume VolumeID, base uint64, ref ListRef) error {
+	rel, err := ref.Path()
+	if err != nil {
+		return err
+	}
+	writer := fmt.Sprintf("delete-intent/%d/%s", base, ref.Hash)
+	for round := 0; round < maxEnsureRounds; round++ {
+		meta, found, err := st.Stat(ctx, rel)
+		if err != nil {
+			return err
+		}
+		if !found {
+			return ErrListPageMissing
+		}
+		if meta.Volume != volume {
+			return ErrIdentity
+		}
+		h, exists, err := st.ReadHead(ctx)
+		if err != nil {
+			return err
+		}
+		if !exists {
+			return ErrHeadAbsent
+		}
+		if h.VolumeID != volume {
+			return ErrIdentity
+		}
+		if err := deleteIntentWindow(h, base); err != nil {
+			return err
+		}
+		if meta.Session == writer && meta.Mark == "" {
+			return nil
+		}
+		err = st.Reuse(ctx, rel, meta, writer)
+		if errors.Is(err, ErrPrecondition) {
+			continue
+		}
+		return err
+	}
+	return fmt.Errorf("%w: delete intent page kept moving during adoption", ErrPrecondition)
 }
 
 // RunDeleteSnapshotWithIntent removes a retained incarnation and publishes
@@ -86,11 +144,11 @@ func RunDeleteSnapshotWithIntent(ctx context.Context, st ListChainStore, base ui
 		// Its complete candidate plan is authenticated before publication.
 		root := h.Snapshots[c.Target.Name].Root.Path()
 		hasRoot := false
-		if err := ReadListChain(ctx, st, h.VolumeID, c, func(_ ListRef, p ListPage) error {
+		if err := ReadListChain(ctx, st, h.VolumeID, c, func(ref ListRef, p ListPage) error {
 			for _, rel := range p.Entries {
 				hasRoot = hasRoot || rel == root
 			}
-			return nil
+			return adoptDeleteIntentPage(ctx, st, h.VolumeID, base, ref)
 		}); err != nil {
 			return Head{}, false, err
 		}

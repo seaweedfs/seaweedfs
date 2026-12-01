@@ -131,7 +131,11 @@ The target is the retained `(name, publishing gen)` in this volume, never a
 new lookup by name. Its root must occur in the authenticated candidate chain.
 The chain's producer/generation is a stable attempt identity, independent of
 the HEAD CAS base: a retry after an unrelated metadata write reuses durable
-pages and the original target. Admission of a new request against an absent
+page bytes and the original target. Before publication, every page is
+conditionally adopted with a writer tag specific to its page hash and current
+CAS base, clearing old removal marks. This metadata update invalidates both a
+delayed Mark planned at an earlier base and a delayed DeleteMarked from that
+cleaning. Admission of a new request against an absent
 name and receipt ownership remain catalog responsibilities.
 
 The unlink and intent publication are one HEAD write. Losing its reply cannot
@@ -147,8 +151,14 @@ This is an explicit additional authority branch inside `Cleaner.removePlanned`,
 not a weakening of the holder's routine cleaning guard.
 
 Before publication, an ordinary cleaner must begin at a later HEAD generation;
-that fences an outstanding delete CAS before it can name swept pages. An
-unsettled upload finishing after the fence is merely an orphan. After
+that fences an outstanding delete CAS before it can name swept pages. A
+refreshed-base retry additionally adopts every page; a base fence alone cannot
+invalidate an earlier cleaner's outstanding conditional object operations.
+Adoption orders Stat -> validate current HEAD/base -> conditional Reuse, so an
+old adopter cannot read a new tag and then restore an old one. Staging only
+creates missing entries and never changes existing tags; a delayed staging
+request cannot undo adoption. An unsettled upload finishing after the fence
+is merely an orphan. After
 publication, page retirement uses current-chain reachability as before. Missing
 pages and unfinished effects never advance the intent. A same-name replacement
 is preserved both by the retained target and by current live-root checks.
