@@ -1354,18 +1354,23 @@ fn lowercase_keys(table: toml::Table) -> toml::Table {
 fn lenient_toml_table(content: &str) -> toml::Table {
     let mut table = toml::Table::new();
     let mut section = String::new();
+    let mut in_array_of_tables = false;
     for line in content.lines() {
         let trimmed = line.trim();
         if trimmed.starts_with('#') || trimmed.is_empty() {
             continue;
         }
         if let Some(header) = section_header(trimmed) {
+            in_array_of_tables = header.starts_with("[[");
             section = header
                 .trim_start_matches('[')
                 .trim_end_matches(']')
                 .split('.')
                 .map(|part| format!("{}.", part.trim()))
                 .collect();
+            continue;
+        }
+        if in_array_of_tables {
             continue;
         }
         if let Some((key, value)) = trimmed.split_once('=') {
@@ -2522,6 +2527,18 @@ previous_key = "read-old"
         assert!(text.parse::<toml::Table>().is_err(), "not TOML");
         let cfg = parse_security_config_with_env(tmp.path().to_str().unwrap(), &fake_env(&[]));
         assert_eq!(cfg.jwt_signing_key, b"0123456789abcdef");
+    }
+
+    #[test]
+    fn test_lenient_file_skips_array_of_tables_sections() {
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        let text = "[jwt.signing]\nkey = \"0123456789abcdef\"\n[[jwt.signing]]\nkey = \"\"\n\
+                    [fips]\nmode = \"on\"\n";
+        std::fs::write(tmp.path(), text).unwrap();
+        assert!(text.parse::<toml::Table>().is_err(), "not TOML");
+        let cfg = parse_security_config_with_env(tmp.path().to_str().unwrap(), &fake_env(&[]));
+        assert_eq!(cfg.jwt_signing_key, b"0123456789abcdef");
+        assert_eq!(cfg.fips_mode.as_deref(), Some("on"));
     }
 
     #[test]
