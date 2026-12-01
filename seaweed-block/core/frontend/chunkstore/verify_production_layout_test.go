@@ -16,6 +16,10 @@ type verifyProductionStore struct {
 	Blobs
 }
 
+func (f verifyProductionStore) HeadBlob(ctx context.Context, fid string) (uint64, error) {
+	return f.Blobs.(BlobHeaders).HeadBlob(ctx, fid)
+}
+
 // Use the production creators, not a hand-written name-only directory: a
 // restored image borrows the source's chunks while owning copied metadata.
 func TestVerifyProductionLayoutCurrentAndRestored(t *testing.T) {

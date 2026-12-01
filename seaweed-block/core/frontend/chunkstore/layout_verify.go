@@ -120,8 +120,8 @@ func VerifyLayout(ctx context.Context, f Filer, base, vol string, opts layout.Ve
 	return res, nil
 }
 
-// verifyStat checks the filer's binding and size, not the needle's bytes.
-// Reading and hashing those bytes belongs to data depth.
+// verifyStat checks the filer binding and the needle's existence and size by
+// HEAD. Reading and hashing the response body belongs to data depth.
 func (s *LayoutStore) verifyStat(ctx context.Context, p string, expectedSize uint64) (bool, error) {
 	if !path.IsAbs(p) || path.Clean(p) != p || !strings.HasPrefix(p, path.Dir(s.root)+"/") {
 		return false, errors.New("chunkstore: object path outside the store base")
@@ -147,6 +147,20 @@ func (s *LayoutStore) verifyStat(ctx context.Context, p string, expectedSize uin
 	}
 	if len(e.Content) != 0 || len(e.Chunks) != 1 || e.Chunks[0] == nil || e.Chunks[0].Offset != 0 || e.Chunks[0].FileId == "" || e.Attributes == nil || e.Attributes.FileSize != e.Chunks[0].Size || e.Attributes.FileSize != expectedSize {
 		return false, fmt.Errorf("%w: invalid file binding or size for %s", layout.ErrCorrupt, p)
+	}
+	head, ok := s.b.(BlobHeaders)
+	if !ok {
+		return false, errors.New("chunkstore: verify needs needle HEAD support")
+	}
+	size, err := head.HeadBlob(ctx, e.Chunks[0].FileId)
+	if errors.Is(err, ErrBlobNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if size != expectedSize {
+		return false, fmt.Errorf("%w: needle size differs from VOLUME geometry for %s", layout.ErrCorrupt, p)
 	}
 	return true, nil
 }

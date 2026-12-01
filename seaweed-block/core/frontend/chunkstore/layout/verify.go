@@ -69,8 +69,8 @@ type verifier struct {
 	res       VerifyResult
 	ownPool   map[string]bool // reachable own names, by path relative to the volume
 	ownMeta   map[string]bool
-	owners    map[string]ownerID // VOLUME id per chunk owner, read once
-	checked   map[string]bool    // chunk paths checked across all roots
+	owners    map[string]ownerID      // VOLUME id per chunk owner, read once
+	checked   map[verifyChunkKey]bool // exact immutable chunk identities across all roots
 	geometry  map[string]Geometry
 	ownID     VolumeID
 }
@@ -78,6 +78,12 @@ type verifier struct {
 type ownerID struct {
 	id VolumeID
 	ok bool
+}
+
+type verifyChunkKey struct {
+	owner VolumeID
+	index uint64
+	hash  Hash
 }
 
 // Verify checks the canonical store directory vol under base; callers resolve
@@ -98,7 +104,7 @@ func Verify(ctx context.Context, base, vol string, fetch Fetch, opts VerifyOptio
 	if opts.Orphans && opts.List == nil {
 		return VerifyResult{}, errors.New("layout: verify orphans needs a list")
 	}
-	v := &verifier{base: base, vol: vol, fetch: fetch, opts: opts, ownPool: map[string]bool{}, ownMeta: map[string]bool{}, owners: map[string]ownerID{}, checked: map[string]bool{}, geometry: map[string]Geometry{}}
+	v := &verifier{base: base, vol: vol, fetch: fetch, opts: opts, ownPool: map[string]bool{}, ownMeta: map[string]bool{}, owners: map[string]ownerID{}, checked: map[verifyChunkKey]bool{}, geometry: map[string]Geometry{}}
 	v.res.Complete = true
 	head, ok, err := v.head(ctx, vol)
 	if err != nil {
@@ -327,10 +333,11 @@ func (v *verifier) chunks(ctx context.Context, r *Reader, seg Segment, count boo
 			v.find(FindIdentity, p, fmt.Sprintf("names owner %s id %s; its VOLUME has %s", ref.Owner, ref.OwnerID, map[bool]string{true: o.id.String(), false: "none"}[o.ok]))
 			continue
 		}
-		if v.checked[p] {
+		key := verifyChunkKey{owner: ref.OwnerID, index: ref.Chunk.Index, hash: ref.Chunk.Hash}
+		if v.checked[key] {
 			continue
 		}
-		v.checked[p] = true
+		v.checked[key] = true
 		if v.opts.Depth == DepthFull {
 			if _, err := r.get(ctx, dir, ref.Chunk.Path(), ref.Chunk.Hash); err != nil {
 				if err := v.classify(p, err); err != nil {

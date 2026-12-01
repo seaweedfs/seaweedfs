@@ -871,9 +871,12 @@ directories using each reference's full owner id.
 
 The default `--depth bindings` (also named `meta`) checks each distinct chunk's
 filer entry and its declared size against its owner's VOLUME geometry (including
-the final partial chunk) without fetching the chunk
-body. It does not detect content damage or a missing backing needle behind a
-present entry; use `--depth data` for those checks. Roots and segments are still
+the final partial chunk), then checks the backing needle's existence and size
+using HTTP HEAD without downloading its body. A missing needle behind a present
+entry is MISSING; an unreachable server makes the pass incomplete. This does
+not detect same-size content damage; use `--depth data` for the hash check.
+SeaweedFS 4.53 reads only metadata for ordinary uncompressed 4 MiB needles on
+HEAD, but may read small needles internally. Roots and segments are still
 read and decoded, and shared immutable objects are checked once per pass.
 
 Verify is read-only: exit 0 means complete with no findings, 3 means complete

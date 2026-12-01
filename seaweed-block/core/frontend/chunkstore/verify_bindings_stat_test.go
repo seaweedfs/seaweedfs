@@ -55,6 +55,84 @@ func TestVerifyBindingsNeverReadsChunkBodies(t *testing.T) {
 	}
 }
 
+func TestVerifyBindingsReportsMissingNeedleBehindPresentEntry(t *testing.T) {
+	fb, id := verifyBlobFixture(t)
+	dir := layout.VolumeDir("v", id)
+	n := layout.NameChunk(0, []byte(strings.Repeat("a", 4*4096)))
+	e := fb.fakeFiler.entries[path.Join("/blocks", dir, n.Path())]
+	delete(fb.fakeBlobs.data, e.Chunks[0].FileId)
+	_, before, _ := fb.fakeBlobs.counts()
+	res, err := VerifyLayout(context.Background(), fb, "/blocks", dir, layout.VerifyOptions{Depth: layout.DepthNames})
+	_, after, _ := fb.fakeBlobs.counts()
+	if err != nil || !res.Complete || len(res.Findings) != 1 || res.Findings[0].Class != layout.FindMissing || after != before {
+		t.Fatalf("missing needle without body reads: %+v, %v, gets=%d", res, err, after-before)
+	}
+}
+
+type verifyNeedleFailure struct {
+	filerBlobs
+	err  error
+	size uint64
+}
+
+func (f verifyNeedleFailure) HeadBlob(context.Context, string) (uint64, error) {
+	return f.size, f.err
+}
+
+func TestVerifyBindingsNeedleFailureAndSize(t *testing.T) {
+	fb, id := verifyBlobFixture(t)
+	injected := errors.New("needle service unavailable")
+	res, err := VerifyLayout(context.Background(), verifyNeedleFailure{filerBlobs: fb, err: injected}, "/blocks", layout.VolumeDir("v", id), layout.VerifyOptions{Depth: layout.DepthNames})
+	if !errors.Is(err, injected) || res.Complete || len(res.Findings) != 0 {
+		t.Fatalf("unavailable needle: %+v, %v", res, err)
+	}
+	res, err = VerifyLayout(context.Background(), verifyNeedleFailure{filerBlobs: fb, size: 32}, "/blocks", layout.VolumeDir("v", id), layout.VerifyOptions{Depth: layout.DepthNames})
+	if err != nil || !res.Complete || len(res.Findings) != 2 {
+		t.Fatalf("wrong needle sizes: %+v, %v", res, err)
+	}
+	for _, f := range res.Findings {
+		if f.Class != layout.FindCorrupt {
+			t.Fatalf("wrong-size class: %+v", f)
+		}
+	}
+}
+
+func TestVerifyDistinctChunksRetainHashAcrossSnapshots(t *testing.T) {
+	for _, depth := range []string{layout.DepthNames, layout.DepthFull} {
+		t.Run(depth, func(t *testing.T) {
+			fb, id := verifyBlobFixture(t)
+			dir := path.Join("/blocks", layout.VolumeDir("v", id))
+			missing := layout.NameChunk(0, []byte(strings.Repeat("z", 4*4096)))
+			root, segs, err := layout.Build(map[uint64]layout.Ref{0: {Owner: "v", OwnerID: id, Chunk: missing}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			for n, b := range segs {
+				putFile(t, fb.fakeFiler, path.Join(dir, n.Path()), b)
+			}
+			rn, raw, err := layout.NameRoot(root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			putFile(t, fb.fakeFiler, path.Join(dir, rn.Path()), raw)
+			e := fb.fakeFiler.entries[path.Join(dir, layout.HeadName)]
+			h, err := layout.DecodeHead(e.Content, 0, id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			h.Snapshots = map[string]layout.Snapshot{"older": {Root: rn}}
+			e.Content, err = h.Encode()
+			if err != nil {
+				t.Fatal(err)
+			}
+			res, err := VerifyLayout(context.Background(), fb, "/blocks", layout.VolumeDir("v", id), layout.VerifyOptions{Depth: depth})
+			if err != nil || !res.Complete || len(res.Findings) != 1 || res.Findings[0].Class != layout.FindMissing || res.Findings[0].Path != path.Join(layout.VolumeDir("v", id), missing.Path()) {
+				t.Fatalf("different content at the same owner/index: %+v, %v", res, err)
+			}
+		})
+	}
+}
+
 type verifyLookupCounter struct {
 	filerBlobs
 	reads map[string]int
@@ -205,6 +283,10 @@ type verifyPayloadCounter struct {
 	payloadReads, metadataReads int
 }
 
+func (f *verifyPayloadCounter) HeadBlob(ctx context.Context, fid string) (uint64, error) {
+	return f.Blobs.(BlobHeaders).HeadBlob(ctx, fid)
+}
+
 func (f *verifyPayloadCounter) Get(ctx context.Context, fid string) ([]byte, error) {
 	if f.payloads[fid] {
 		f.payloadReads++
@@ -279,8 +361,9 @@ func TestVerifyBindingsUsesTailGeometryAndRejectsOutsideVolume(t *testing.T) {
 				t.Fatal(err)
 			}
 			p := path.Join(dir, layout.NameChunk(5, []byte(strings.Repeat("f", 4*4096))).Path())
-			// Names depth observes declared metadata only; it must not read this body.
+			// A valid tail has both a shortened needle and matching metadata.
 			e := fb.fakeFiler.entries[p]
+			fb.fakeBlobs.data[e.Chunks[0].FileId] = fb.fakeBlobs.data[e.Chunks[0].FileId][:4096]
 			e.Attributes.FileSize, e.Chunks[0].Size = 4096, 4096
 			if mode == "short-tail" {
 				e.Attributes.FileSize, e.Chunks[0].Size = 2048, 2048
