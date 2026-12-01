@@ -1281,9 +1281,14 @@ impl fmt::Debug for Upload {
 impl Upload {
     fn start(store: DirectStore, location: Path, attributes: &Attributes) -> Result<Self> {
         let path = store.filer_path(&location);
-        let encoder = EntryEncoder::new(store.reads.keys.clone(), store.sse_s3, store.reads.cipher)
-            .with_context(|| format!("encoding {path}"))
-            .map_err(generic)?;
+        let encoder = EntryEncoder::new(
+            store.reads.keys.clone(),
+            store.sse_s3,
+            store.reads.cipher,
+            store.reads.digest,
+        )
+        .with_context(|| format!("encoding {path}"))
+        .map_err(generic)?;
         let collection = match store.reads.filer_group.as_str() {
             "" => String::new(),
             group => format!("{group}_{}", store.bucket),
@@ -1328,7 +1333,6 @@ impl Upload {
                     .map_err(generic)?;
                 let size = piece.len() as u64;
                 let data = Bytes::from(encoded.data);
-                let e_tag = BASE64_STANDARD.encode(store.reads.digest.sum(&data));
                 let source = &store.reads.source;
                 let failed = |err: anyhow::Error, what: &str| {
                     store.reads.stats.failures.fetch_add(1, Ordering::Relaxed);
@@ -1352,7 +1356,7 @@ impl Upload {
                     }
                 };
                 chunk.size = size;
-                chunk.e_tag = e_tag;
+                chunk.e_tag = encoded.e_tag;
                 chunk.cipher_key = encoded.cipher_key;
                 chunk.sse_type = encoded.sse_type;
                 chunk.sse_metadata = encoded.sse_metadata;
@@ -2810,6 +2814,12 @@ mod tests {
                 let plain =
                     &body[chunk.offset as usize..chunk.offset as usize + chunk.size as usize];
                 assert_ne!(needle, plain, "cipher {cipher} sse {sse_s3}");
+                // The ETag digests the bytes before the volume encryption.
+                if !cipher {
+                    assert_eq!(chunk.e_tag, BASE64_STANDARD.encode(Md5::digest(needle)));
+                } else if !sse_s3 {
+                    assert_eq!(chunk.e_tag, BASE64_STANDARD.encode(Md5::digest(plain)));
+                }
                 assert_eq!(!chunk.cipher_key.is_empty(), cipher);
                 assert_eq!(chunk.sse_type == SSE_S3_TYPE, sse_s3);
             }
