@@ -412,6 +412,11 @@ spec:
             - containerPort: {{ $httpsPort }}
               name: swfs-s3-tls
               {{- end }}
+              {{- $mqBrokerPort := include "seaweedfs.allInOne.mqBrokerPort" . | int }}
+              {{- if gt $mqBrokerPort 0 }}
+            - containerPort: {{ $mqBrokerPort }}
+              name: swfs-mq-broker
+              {{- end }}
             {{- end }}
             {{- if .Values.allInOne.sftp.enabled }}
             - containerPort: {{ .Values.allInOne.sftp.port | default .Values.sftp.port }}

@@ -238,6 +238,10 @@ spec:
             - containerPort: {{ .Values.s3.lancePort }}
               name: swfs-lance
             {{- end }}
+            {{- if .Values.s3.mqBrokerPort }}
+            - containerPort: {{ .Values.s3.mqBrokerPort }}
+              name: swfs-mq-broker
+            {{- end }}
             {{- if .Values.s3.metricsPort }}
             - containerPort: {{ .Values.s3.metricsPort }}
               name: metrics

@@ -42,6 +42,12 @@ spec:
     targetPort: {{ .Values.filer.s3.httpsPort }}
     protocol: TCP
   {{- end }}
+  {{- if .Values.filer.s3.mqBrokerPort }}
+  - name: "swfs-mq-broker"
+    port: {{ .Values.filer.s3.mqBrokerPort }}
+    targetPort: {{ .Values.filer.s3.mqBrokerPort }}
+    protocol: TCP
+  {{- end }}
   {{- end }}
   {{- if .Values.filer.metricsPort }}
   - name: "metrics"

@@ -95,6 +95,13 @@ spec:
     {{- end }}
     protocol: TCP
   {{- end }}
+  {{- $mqBrokerPort := include "seaweedfs.allInOne.mqBrokerPort" . | int }}
+  {{- if gt $mqBrokerPort 0 }}
+  - name: "swfs-mq-broker"
+    port: {{ $mqBrokerPort }}
+    targetPort: {{ $mqBrokerPort }}
+    protocol: TCP
+  {{- end }}
   {{- end }}
 
   # SFTP ports (if enabled)

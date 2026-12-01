@@ -368,6 +368,10 @@ spec:
             - containerPort: {{ .Values.filer.s3.httpsPort }}
               name: swfs-s3-tls
             {{- end }}
+            {{- if .Values.filer.s3.mqBrokerPort }}
+            - containerPort: {{ .Values.filer.s3.mqBrokerPort }}
+              name: swfs-mq-broker
+            {{- end }}
             {{- end }}
           {{- $jwt := (.Values.global.seaweedfs.securityConfig).jwtSigning | default dict }}
           {{- $isJwtEnabled := or $jwt.filerWrite $jwt.filerRead }}
