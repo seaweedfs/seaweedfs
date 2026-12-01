@@ -64,12 +64,21 @@ func (s *WALStore) prepareOwnedMapCheckpointV3(cp uint64) (*preparedMapPublicati
 	// Entries may already contain LSNs above cp or W from earlier appends: max-LSN
 	// entries are monotone and idempotent under retained-suffix replay.
 	entries := append([]chunkLSNEntryV3(nil), v.mapEntries...)
+	walHead := s.walHead
 	v.pub.descMu.Unlock()
 	s.mu.RUnlock()
 	// Capture bitmap entries before the data sync. A fill or append may have
 	// arrived after the flusher's earlier sync; publishing that bit first could
 	// make an unwritten extent authoritative after a crash.
 	if prior.formatID() == mapFormatIDCoverage {
+		// Local bits can name speculative appends above W. Make the captured
+		// WAL prefix durable before any map page can name those bits. This is
+		// the WAL leaf, not Sync: preparation may run on the flusher itself.
+		if walHead > v.wack.Load() {
+			if err := s.syncFile(nil, s.syncWALFile); err != nil {
+				return nil, err
+			}
+		}
 		if err := s.syncFile(nil, s.fd.Sync); err != nil {
 			return nil, err
 		}
