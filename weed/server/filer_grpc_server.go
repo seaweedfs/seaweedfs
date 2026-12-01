@@ -552,6 +552,9 @@ func (fs *FilerServer) ObjectTransaction(ctx context.Context, req *filer_pb.Obje
 		}
 	}
 
+	// Still under the lock: after every event this transaction logged, before
+	// the next writer of lock_key stamps its own.
+	resp.LogTsNs = fs.filer.LogFenceTsNs()
 	return resp, nil
 }
 
