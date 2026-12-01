@@ -162,6 +162,23 @@ func (f *snapshotLostAnswerFiler) UpdateEntry(ctx context.Context, dir string, e
 }
 
 func TestSnapshotOperationLostPublishAnswerReadmitDeleteCannotRepublish(t *testing.T) {
+	testSnapshotLostPublicationRemoval(t, "catalog", true)
+}
+
+// No successful re-admission may settle the create before removal in this
+// case: the removal door itself must preserve the published original result.
+// This witnesses the unsettled-publication window, not a persisted stalled
+// receipt (that control also needs the operation executor).
+func TestSnapshotOperationRemovalBeforeReadmitKeepsPublishedOutcome(t *testing.T) {
+	for _, door := range []string{"control", "catalog", "retention"} {
+		t.Run(door, func(t *testing.T) {
+			testSnapshotLostPublicationRemoval(t, door, false)
+		})
+	}
+}
+
+func testSnapshotLostPublicationRemoval(t *testing.T, door string, readmit bool) {
+	t.Helper()
 	ctx := context.Background()
 	f := testutil.NewLayoutFixture(t, "v1", 256, 16)
 	fault := &snapshotLostAnswerFiler{Filer: f.Filer, id: f.Ref.ID}
@@ -188,7 +205,7 @@ func TestSnapshotOperationLostPublishAnswerReadmitDeleteCannotRepublish(t *testi
 		t.Fatal(err)
 	}
 	ctl := NewChunkControl(dp, cat, f.Ref)
-	req := ChunkSnapshotRequest{Name: "daily", RequestID: "lost-publish-operation"}
+	req := ChunkSnapshotRequest{Name: "daily", RequestID: "lost-publish-operation", Class: layout.ClassSemantic}
 	firstCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	fault.mu.Lock()
@@ -202,14 +219,36 @@ func TestSnapshotOperationLostPublishAnswerReadmitDeleteCannotRepublish(t *testi
 		t.Fatalf("fault did not lose a published answer: published=%v err=%v", published != nil, firstErr)
 	}
 	original := chunkstore.SnapshotInfoFromHead("v1", "daily", *published)
-	// Re-admission finds the actual HEAD binding. Removal then eliminates the
-	// live name, so only the durable operation outcome can stop another cut.
-	resumed, err := NewChunkControl(dp, cat, f.Ref).Snapshot(ctx, "v1", req)
-	if err != nil || !sameSnapshotOutcome(original, resumed) {
-		t.Fatalf("readmit did not reconcile original publication: %+v %v", resumed, err)
+	if readmit {
+		// This separate control settles via a successful re-admission first.
+		resumed, err := NewChunkControl(dp, cat, f.Ref).Snapshot(ctx, "v1", req)
+		if err != nil || !sameSnapshotOutcome(original, resumed) {
+			t.Fatalf("readmit did not reconcile original publication: %+v %v", resumed, err)
+		}
 	}
-	if _, err = cat.DeleteSnapshot(ctx, f.Ref, "daily"); err != nil {
+	switch door {
+	case "control":
+		_, err = NewChunkControl(dp, cat, f.Ref).DeleteSnapshot(ctx, "v1", req.Name)
+	case "catalog":
+		_, err = cat.DeleteSnapshot(ctx, f.Ref, req.Name)
+	case "retention":
+		st, openErr := cat.Store(f.Ref)
+		if openErr != nil {
+			t.Fatal(openErr)
+		}
+		_, err = layout.RunRetireSnapshot(ctx, st, req.Name, original.CreatedNs+1)
+	default:
+		t.Fatalf("unknown removal door %q", door)
+	}
+	if err != nil {
 		t.Fatal(err)
+	}
+	removed, found, err := cat.ReadHead(ctx, f.Ref)
+	if err != nil || !found {
+		t.Fatalf("read removed HEAD: found=%v err=%v", found, err)
+	}
+	if _, remains := removed.Snapshots[req.Name]; remains {
+		t.Fatal("removal fixture left the published name present")
 	}
 	if _, err = s.Write(0, bytes.Repeat([]byte{'B'}, 4096)); err != nil {
 		t.Fatal(err)
