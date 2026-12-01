@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"path"
 	"strconv"
 	"strings"
 	"testing"
@@ -187,6 +188,47 @@ func TestSnapshotOperationClosedVolumeRefusesReceipts(t *testing.T) {
 					}
 				}
 			})
+		}
+	}
+}
+
+// A GC pass has observed only this store's creation incarnation dead. A sibling
+// under the same volume's metadata parent is not authority to broaden its sweep.
+func TestSnapshotOperationDeadGCSparesUnobservedIncarnation(t *testing.T) {
+	ctx := context.Background()
+	catalog, filer, _, _, volume := rerunFixture(t)
+	store, err := catalog.Store(volume)
+	if err != nil {
+		t.Fatal(err)
+	}
+	op, _, err := store.CreateSnapshotOperation(ctx, "issued", "create", "daily", strings.Repeat("a", 64))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sibling := path.Join(store.root, "operations", volume.ID.String()+"-0000000000000002")
+	// Persist real, valid receipt/index bytes as an unobserved sibling. Neither
+	// a matching volume tag nor a familiar filename is proof it is dead.
+	for _, name := range []string{operationIndexName, operationReceiptName(op.Sequence)} {
+		entry, err := filer.LookupEntry(ctx, store.operationDirectory(), name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := filer.CreateEntry(ctx, sibling, entry, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := 0; i < 2; i++ {
+		if _, err := catalog.DeleteVolume(ctx, volume, okDeleteAuthority{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	entries, err := filer.ListEntries(ctx, store.operationDirectory(), "", "", 128)
+	if err != nil || len(entries) != 0 {
+		t.Fatalf("observed-dead incarnation not collected: %d %v", len(entries), err)
+	}
+	for _, name := range []string{operationIndexName, operationReceiptName(op.Sequence)} {
+		if _, err := filer.LookupEntry(ctx, sibling, name); err != nil {
+			t.Fatalf("GC swept unobserved incarnation %s: %v", name, err)
 		}
 	}
 }

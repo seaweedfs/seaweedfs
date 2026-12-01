@@ -139,9 +139,11 @@ GC without changing the replacement's receipt. The old flat-directory layout
 fails those same controls.
 
 This is a development-only receipt path change; the earlier flat-directory
-Draft data is not adopted or migrated. The per-incarnation SnapVolDel model
-rows are pending their exported numbers; the earlier bounded-drain rows do not
-prove this refinement. Whole-unit and native qualification remain separate.
+Draft data is not adopted or migrated. SnapVolDel rows 257-260 cover the per-incarnation refinement (safe, shared-path,
+missing-recheck and sweep-by-volume controls). Rows 254-256 are superseded;
+NoOrphanAfterEnd is not its target. GC visits only the incarnation whose own
+HEAD was observed deleted, never every child of the operations parent; a sibling
+without that death observation stays untouched. Whole-unit and native qualification remain separate.
 
 ## CLI-owned catalog attempt boundary
 
