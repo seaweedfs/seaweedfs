@@ -89,7 +89,10 @@ func TestRebuildDoneWithoutTheTableReplaceIsNotAcked(t *testing.T) {
 	_ = own.Replace([]EpochRow{{Epoch: 1, FirstLSN: 1}, {Epoch: 2, FirstLSN: 2}})
 
 	saved := floorFS
-	t.Cleanup(func() { floorFS = saved })
+	// On every path, a failing one included: the listener's connection
+	// goroutines read floorFS as they settle the session, so they are joined
+	// before it is restored (this cleanup runs before the setup's Stop).
+	t.Cleanup(func() { listener.StopHard(); floorFS = saved })
 	ops := osFloorOps
 	ops.rename = func(string, string) error { return errors.New("injected: crash before the table replace") }
 	floorFS = ops
@@ -109,6 +112,7 @@ func TestRebuildDoneWithoutTheTableReplaceIsNotAcked(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("timeout waiting for the rebuild")
 	}
+	listener.StopHard()
 	floorFS = saved
 	if rows := theirs.Rows(); len(rows) != 1 || rows[0] != (EpochRow{Epoch: 1, FirstLSN: 1}) {
 		t.Fatalf("replica rows %v; want the old rows kept", rows)
