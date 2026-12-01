@@ -3,6 +3,8 @@ package command
 import (
 	"context"
 	"fmt"
+	"os"
+	"os/user"
 	"runtime"
 	"time"
 
@@ -42,6 +44,7 @@ type SftpOptions struct {
 	metricsHttpPort       *int
 	metricsHttpIp         *string
 	localSocket           *string
+	stdio                 *bool
 }
 
 // cmdSftp defines the SFTP command similar to the S3 command.
@@ -78,6 +81,7 @@ func init() {
 	sftpOptionsStandalone.metricsHttpPort = cmdSftp.Flag.Int("metricsPort", 0, "Prometheus metrics listen port")
 	sftpOptionsStandalone.metricsHttpIp = cmdSftp.Flag.String("metricsIp", "", "metrics listen ip. If empty, default to same as -ip.bind option.")
 	sftpOptionsStandalone.localSocket = cmdSftp.Flag.String("localSocket", "", "default to /tmp/seaweedfs-sftp-<port>.sock")
+	sftpOptionsStandalone.stdio = cmdSftp.Flag.Bool("stdio", false, "serve one SFTP session on stdin/stdout for the current OS user, as an OpenSSH Subsystem: sshd authenticates, the SSH options are ignored. With -userStoreFile the user must be in it and its home and permissions apply; without, the session can reach the whole filer")
 }
 
 // runSftp is the command entry point.
@@ -93,7 +97,9 @@ func runSftp(cmd *Command, args []string) bool {
 	case *sftpOptionsStandalone.bindIp != "":
 		*sftpOptionsStandalone.metricsHttpIp = *sftpOptionsStandalone.bindIp
 	}
-	go stats_collect.StartMetricsServer(*sftpOptionsStandalone.metricsHttpIp, *sftpOptionsStandalone.metricsHttpPort)
+	if !*sftpOptionsStandalone.stdio {
+		go stats_collect.StartMetricsServer(*sftpOptionsStandalone.metricsHttpIp, *sftpOptionsStandalone.metricsHttpPort)
+	}
 
 	return sftpOptionsStandalone.startSftpServer()
 }
@@ -158,6 +164,18 @@ func (sftpOpt *SftpOptions) startSftpServer() bool {
 		}
 	}
 	adoptFilerDigest(*sftpOpt.filer, digest)
+
+	if sftpOpt.stdio != nil && *sftpOpt.stdio {
+		return sftpOpt.serveStdio(&sftpd.SFTPServiceOptions{
+			GrpcDialOption:           grpcDialOption,
+			DataCenter:               *sftpOpt.dataCenter,
+			FilerGroup:               filerGroup,
+			Filer:                    filerAddress,
+			FilerSigningKey:          []byte(filerSigningKey),
+			FilerSigningExpiresAfter: filerSigningExpiresAfter,
+			BucketsDir:               bucketsDir,
+		})
+	}
 
 	go stats_collect.LoopPushingMetric("sftp", stats_collect.SourceName(uint32(*sftpOpt.port)), metricsAddress, metricsIntervalSec)
 
@@ -230,5 +248,26 @@ func (sftpOpt *SftpOptions) startSftpServer() bool {
 		glog.Fatalf("SFTP Server failed to serve: %v", err)
 	}
 
+	return true
+}
+
+// serveStdio serves one SFTP session on stdin/stdout for the OS user running
+// the command, which sshd has already authenticated
+func (sftpOpt *SftpOptions) serveStdio(options *sftpd.SFTPServiceOptions) bool {
+	osUser, err := user.Current()
+	if err != nil {
+		glog.Errorf("sftp -stdio: current user: %v", err)
+		return false
+	}
+	u, err := sftpd.StdioUser(*sftpOpt.userStoreFile, osUser.Username, uint32(os.Getuid()), uint32(os.Getgid()))
+	if err != nil {
+		glog.Errorf("sftp -stdio: %v", err)
+		return false
+	}
+	glog.V(0).Infof("SFTP session on stdio for %s", u.Username)
+	if err := sftpd.ServeStdio(options, u, sftpd.Stdio{}); err != nil {
+		glog.Errorf("sftp -stdio: %v", err)
+		return false
+	}
 	return true
 }
