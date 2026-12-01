@@ -63,6 +63,11 @@ func weedFailureReport(servers []weedServer) string {
 	return b.String()
 }
 
+// weedStartFailure is the message of a failed start attempt (seam).
+func weedStartFailure(attempt, starts int, err error, servers []weedServer) string {
+	return fmt.Sprintf("weed start %d of %d did not start: %v", attempt, starts, err)
+}
+
 // lastLogLines is the last n lines of the log at path (one line naming the
 // error when it cannot be read).
 func lastLogLines(path string, n int) []string {
@@ -117,5 +122,22 @@ func TestWeedFailureReportNamesEachServerAndItsTail(t *testing.T) {
 	}
 	if strings.Contains(cont, "volume line 1\n") || strings.Contains(cont, "filer line") {
 		t.Fatalf("report holds a whole log or the filer's: %q", lines)
+	}
+}
+
+// A start that fails (a server never listened, or every attempt failed) is
+// reported with the same evidence, taken before its servers are stopped: the
+// state of each server and the master's and the volume server's last lines.
+func TestWeedStartFailureCarriesTheReport(t *testing.T) {
+	dir := t.TempDir()
+	servers := []weedServer{
+		{name: "master", log: fakeWeedLog(t, dir, "master", 30)},
+		{name: "volume", log: fakeWeedLog(t, dir, "volume", 30), exited: true, err: errors.New("exit status 1")},
+	}
+	msg := weedStartFailure(2, 3, errors.New("volume never listened"), servers)
+	for _, want := range []string{"start 2 of 3", "volume never listened", weedState(servers), "master line 30", "volume line 30"} {
+		if !strings.Contains(msg, want) {
+			t.Fatalf("start failure %q lacks %q", msg, want)
+		}
 	}
 }

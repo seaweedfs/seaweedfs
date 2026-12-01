@@ -1,8 +1,10 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -191,5 +193,51 @@ func TestVolumeDeleteReportsAStalledStoreWhileItWaits(t *testing.T) {
 	}
 	if stall == "" || !strings.Contains(stall, "waiting on") || !strings.Contains(stall, "deleted 0 of") {
 		t.Fatalf("no stall report while the sweep waited: %q (logs %s)", stall, logs)
+	}
+}
+
+// slowDiagnostics is a stderr whose writes of the delete's own diagnostic
+// lines ("volume-delete: ...") each take delay; it is safe for concurrent use.
+type slowDiagnostics struct {
+	mu    sync.Mutex
+	b     bytes.Buffer
+	delay time.Duration
+}
+
+func (w *slowDiagnostics) Write(p []byte) (int, error) {
+	if bytes.HasPrefix(p, []byte("volume-delete:")) {
+		time.Sleep(w.delay)
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.b.Write(p)
+}
+
+// Diagnostics are best effort: a stderr that takes far longer than the bound
+// to write the delete's progress lines changes neither its answer, nor its exit
+// status, nor the time it takes to give them (beyond a short drain).
+func TestVolumeDeleteAnswerDoesNotWaitOnASlowStderr(t *testing.T) {
+	store := newMemChunkStore()
+	useMemChunkStore(t, store)
+	v := cliVolume(t, store, "slow-stderr", "daily")
+	dialChunkFiler = func(string) (chunkstore.Filer, func() error, error) {
+		return &blockedDeleteFiler{memChunkStore: store}, func() error { return nil }, nil
+	}
+	addr := startFakeLifecycle(t, &fakeLifecycle{})
+	bound := 400 * time.Millisecond
+	args := append([]string{"ops", "chunk"}, cliArgs("volume-delete", volArgs("volume", v), []string{"--master", addr, "--request-id", "slow", "--timeout", bound.String()})...)
+	var fastOut, fastErr bytes.Buffer
+	fastCode := run(args, &fastOut, &fastErr)
+	var slowOut bytes.Buffer
+	slow := &slowDiagnostics{delay: 3 * time.Second}
+	started := time.Now()
+	slowCode := run(args, &slowOut, slow)
+	took := time.Since(started)
+	fast, got := chunkErrorOut(t, fastOut.String()), chunkErrorOut(t, slowOut.String())
+	if slowCode != fastCode || got.Code != fast.Code || got.Retryable != fast.Retryable || got.Code != "unavailable" {
+		t.Fatalf("slow stderr changed the answer: exit %d %+v, with a fast stderr exit %d %+v", slowCode, got, fastCode, fast)
+	}
+	if took > bound+1500*time.Millisecond {
+		t.Fatalf("the answer waited %s on stderr (bound %s)", took, bound)
 	}
 }
