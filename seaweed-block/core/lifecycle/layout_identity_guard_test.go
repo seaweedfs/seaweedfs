@@ -16,6 +16,7 @@ func TestLayoutIdentityWriterAndReaders(t *testing.T) {
 	// or a lifecycle record; its RPC containment is tested at catalog startup.
 	mintSites := map[string]string{
 		"core/lifecycle/store.go CreateVolume":                                "durable lifecycle volume identity",
+		"core/lifecycle/store.go RedrawPendingLayoutID":                       "only a rejected unplaced ordinary create; TestRedrawPendingLayoutID and TestCreateVolumeExclusiveCollisionRedraws",
 		"core/frontend/chunkstore/startup_head_probe.go checkConditionalHead": "disposable HEAD only, exclusive create in its random probe namespace; TestCatalogStartupRequiresWrongGenerationHeadRefusal",
 	}
 	seenMints := map[string]bool{}
@@ -24,6 +25,7 @@ func TestLayoutIdentityWriterAndReaders(t *testing.T) {
 		"core/lifecycle/store.go volumeSpecsCompatible":                   true,
 		"core/lifecycle/store.go validateSpec":                            true,
 		"core/lifecycle/store.go MarkStoreReady":                          true,
+		"core/lifecycle/store.go RedrawPendingLayoutID":                   true,
 		"core/lifecycle/workload_plan.go PlanBlockVolumeWorkloads":        true,
 		"core/host/master/services.go lifecycleVolumeResponse":            true,
 		"core/host/master/services.go CreateVolume":                       true,

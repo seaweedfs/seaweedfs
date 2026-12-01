@@ -16,6 +16,11 @@ type NewVolumeStore interface {
 	CreateVolumeRecord(ctx context.Context, v Volume) error
 }
 
+// ErrDirectoryCollision means an exclusive VOLUME create found a valid,
+// different full identity in the same name/id8 directory. Only a pending
+// ordinary create may redraw its identity; readers still refuse the mismatch.
+var ErrDirectoryCollision = fmt.Errorf("%w: volume directory collision", ErrIdentity)
+
 // Unclaimed is the first HEAD of a volume: its id, epoch 0, no holder, no
 // claim id, idle, live, position 0, and current (nil for a new volume, the
 // copied root for a restore target). The first Start claims it from a

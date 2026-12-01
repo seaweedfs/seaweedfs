@@ -205,6 +205,56 @@ func (s *FileStore) CreateVolume(spec VolumeSpec) (VolumeRecord, error) {
 	return rec, nil
 }
 
+// RedrawPendingLayoutID replaces only an unplaced ordinary create's rejected
+// identity. The caller must have proved an exclusive VOLUME directory collision.
+// A replacement whose directory-sync reply was lost is settled, never reminted.
+func (s *FileStore) RedrawPendingLayoutID(volumeID, rejectedID string) (VolumeRecord, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rec, ok := s.records[volumeID]
+	if !ok {
+		return VolumeRecord{}, ErrVolumeNotFound
+	}
+	if rec.Spec.LayoutID != rejectedID || rec.StoreReady || rec.AttachedTo != "" || rec.Spec.SourceVolume != "" {
+		return VolumeRecord{}, ErrVolumeConflict
+	}
+	raw, err := os.ReadFile(s.path(volumeID))
+	if err != nil {
+		return VolumeRecord{}, err
+	}
+	var disk VolumeRecord
+	if err := json.Unmarshal(raw, &disk); err != nil {
+		return VolumeRecord{}, err
+	}
+	// Apart from its identity, an uncertain replacement must be the exact
+	// same pending request. Never turn another record into this request.
+	oldID := disk.Spec.LayoutID
+	disk.Spec.LayoutID = rejectedID
+	if disk != rec {
+		return VolumeRecord{}, ErrVolumeConflict
+	}
+	disk.Spec.LayoutID = oldID
+	if _, err := layout.ParseVolumeID(oldID); err != nil {
+		return VolumeRecord{}, err
+	}
+	if oldID == rejectedID {
+		id, err := layout.NewVolumeID()
+		if err != nil {
+			return VolumeRecord{}, err
+		}
+		if id.String()[:8] == rejectedID[:8] {
+			return VolumeRecord{}, fmt.Errorf("lifecycle: replacement repeats the rejected directory; retry")
+		}
+		disk.Spec.LayoutID = id.String()
+	}
+	if err := s.putLocked(disk); err != nil {
+		return VolumeRecord{}, err
+	}
+	s.records[volumeID] = disk
+	s.publishLocked()
+	return disk, nil
+}
+
 // MarkStoreReady publishes the durable placement hint after the filer has
 // accepted both exclusive creates. A retry of the same create may repeat it;
 // another layout identity may not mark this record ready.
