@@ -27,7 +27,8 @@ type publishBroker struct {
 	// nil to ack normally, or hold=true to never answer it
 	first func(n int) (resp *mq_pb.PublishMessageResponse, hold bool)
 	// holdHello, when set, keeps stream n from answering its init
-	holdHello func(n int) bool
+	holdHello  func(n int) bool
+	holdLookup chan struct{}
 
 	mu      sync.Mutex
 	streams int
@@ -55,6 +56,11 @@ func startPublishBroker(t *testing.T, b *publishBroker) *publishBroker {
 }
 
 func (b *publishBroker) LookupTopicBrokers(ctx context.Context, req *mq_pb.LookupTopicBrokersRequest) (*mq_pb.LookupTopicBrokersResponse, error) {
+	if b.holdLookup != nil {
+		close(b.holdLookup)
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
 	b.mu.Lock()
 	leader := b.leader
 	b.mu.Unlock()
@@ -321,5 +327,48 @@ func TestFetchLooksUpALeaderThatLostThePartition(t *testing.T) {
 	bc.GetPartitionHighWaterMark(ctx, "events", 0)
 	if hwm, err := bc.GetPartitionHighWaterMark(ctx, "events", 0); err != nil || hwm != 7 {
 		t.Fatalf("read after the leader moved: hwm %d, err %v", hwm, err)
+	}
+}
+
+func TestPublishCancellationDuringLookupAndPartitionWait(t *testing.T) {
+	lookupStarted := make(chan struct{})
+	broker := startPublishBroker(t, &publishBroker{holdLookup: lookupStarted})
+	bc := newPublishTestClient(t, broker.addr)
+	firstCtx, cancelFirst := context.WithCancel(t.Context())
+	defer cancelFirst()
+	firstDone := make(chan error, 1)
+	go func() {
+		_, err := publishKey(t, bc, firstCtx, 1)
+		firstDone <- err
+	}()
+	select {
+	case <-lookupStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("broker did not receive the lookup")
+	}
+
+	secondCtx, cancelSecond := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancelSecond()
+	secondDone := make(chan error, 1)
+	go func() {
+		_, err := publishKey(t, bc, secondCtx, 2)
+		secondDone <- err
+	}()
+	select {
+	case err := <-secondDone:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("waiting publisher returned %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("waiting publisher outlived its deadline")
+	}
+	cancelFirst()
+	select {
+	case err := <-firstDone:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("publisher doing the lookup returned %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("cancelled publisher still waiting for its lookup")
 	}
 }

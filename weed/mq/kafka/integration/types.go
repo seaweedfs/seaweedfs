@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"google.golang.org/grpc"
@@ -181,8 +180,8 @@ type BrokerClient struct {
 	publishersLock sync.RWMutex
 	publishers     map[string]*BrokerPublisherSession
 
-	// Publisher creation locks to prevent concurrent creation attempts for the same topic-partition
-	publisherCreationLocks map[string]*sync.Mutex
+	// A gate serializes publisher setup and send/receive pairs for its partition.
+	publishGates map[string]chan struct{}
 
 	// Subscriber streams for offset tracking
 	subscribersLock sync.RWMutex
@@ -206,9 +205,7 @@ type BrokerPublisherSession struct {
 	Topic     string
 	Partition int32
 	Stream    mq_pb.SeaweedMessaging_PublishMessageClient
-	mu        sync.Mutex // Protects Send/Recv pairs from concurrent access
 	cancel    context.CancelFunc
-	dropped   atomic.Bool
 }
 
 // BrokerSubscriberSession tracks a subscription stream for offset management

@@ -77,12 +77,9 @@ func (bc *BrokerClient) Close() error {
 
 	// Close all publisher streams
 	bc.publishersLock.Lock()
-	for key, session := range bc.publishers {
-		if session.Stream != nil {
-			_ = session.Stream.CloseSend()
-		}
-		delete(bc.publishers, key)
-	}
+	// Cancelling bc.ctx above stops every publish stream, including remote
+	// leaders. CloseSend must not race a Send in progress.
+	clear(bc.publishers)
 	bc.publishersLock.Unlock()
 
 	// Close all subscriber streams
@@ -147,7 +144,7 @@ func (bc *BrokerClient) GetPartitionRangeInfo(topic string, partition int32) (*P
 	}
 
 	// Get the actual partition assignment for this Kafka partition
-	actualPartition, _, err := bc.getActualPartitionAssignment(topic, partition)
+	actualPartition, _, err := bc.getActualPartitionAssignment(bc.ctx, topic, partition)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get actual partition assignment: %v", err)
 	}
