@@ -146,6 +146,16 @@ func (s *pendingGenerations) unscanned(lease int64, reported map[string]*pub_bal
 	if s.scannedBrokers == nil || s.scannedLease != lease {
 		s.scannedLease, s.scannedBrokers = lease, make(map[*pub_balancer.BrokerStats]bool)
 	}
+	// a connection no longer reported has ended, and its reconnect brings new stats
+	current := make(map[*pub_balancer.BrokerStats]bool, len(reported))
+	for _, stats := range reported {
+		current[stats] = true
+	}
+	for stats := range s.scannedBrokers {
+		if !current[stats] {
+			delete(s.scannedBrokers, stats)
+		}
+	}
 	brokers := make(map[string]*pub_balancer.BrokerStats)
 	for broker, stats := range reported {
 		if !s.scannedBrokers[stats] {

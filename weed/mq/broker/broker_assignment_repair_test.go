@@ -680,3 +680,29 @@ func TestStoredTopicsAreListedPastOnePage(t *testing.T) {
 		t.Fatalf("listed %d topics, want %d", len(topics), page+1)
 	}
 }
+
+// The handoff scan forgets a connection once it has ended, so a long-running
+// balancer does not keep one record per reconnect.
+func TestEndedConnectionsAreForgottenByTheScan(t *testing.T) {
+	balancer := newUnelectedBroker()
+	scan := func() {
+		balancer.pendingGenerations.scanned(1, balancer.pendingGenerations.unscanned(1, balancer.PubBalancer.ReportedBrokers()))
+	}
+	old := balancer.PubBalancer.AddBroker("10.0.0.1:17777")
+	balancer.PubBalancer.OnBrokerStatsUpdated("10.0.0.1:17777", old, &mq_pb.BrokerStats{})
+	scan()
+
+	current := balancer.PubBalancer.AddBroker("10.0.0.1:17777")
+	balancer.PubBalancer.RemoveBroker("10.0.0.1:17777", old)
+	balancer.PubBalancer.OnBrokerStatsUpdated("10.0.0.1:17777", current, &mq_pb.BrokerStats{})
+	scan()
+
+	balancer.pendingGenerations.Lock()
+	defer balancer.pendingGenerations.Unlock()
+	if balancer.pendingGenerations.scannedBrokers[old] {
+		t.Error("still remembers the ended connection")
+	}
+	if !balancer.pendingGenerations.scannedBrokers[current] || len(balancer.pendingGenerations.scannedBrokers) != 1 {
+		t.Errorf("remembers %d connections, want only the current one", len(balancer.pendingGenerations.scannedBrokers))
+	}
+}
