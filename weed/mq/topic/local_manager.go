@@ -132,16 +132,20 @@ func (manager *LocalTopicManager) WaitForCleanupShutdown() {
 
 // retire shuts a partition down and makes Shutdown wait for its last flush.
 func (manager *LocalTopicManager) retire(t Topic, p *LocalPartition) {
+	manager.markRetiring(t, p)
 	p.Shutdown()
-	manager.retiringMu.Lock()
-	manager.retiring[p] = t
-	manager.retiringMu.Unlock()
 	go func() {
 		p.LogBuffer.WaitForShutdown()
 		manager.retiringMu.Lock()
 		delete(manager.retiring, p)
 		manager.retiringMu.Unlock()
 	}()
+}
+
+func (manager *LocalTopicManager) markRetiring(t Topic, p *LocalPartition) {
+	manager.retiringMu.Lock()
+	manager.retiring[p] = t
+	manager.retiringMu.Unlock()
 }
 
 // Shutdown closes every partition and waits until each has flushed what it holds.
@@ -215,27 +219,17 @@ func (manager *LocalTopicManager) RemoveTopic(topic Topic) {
 	manager.topics.Remove(topic.String())
 }
 
-// RemoveLocalPartition retires a partition, or reports false once Shutdown has
-// started, which then retires it from its own snapshot.
-func (manager *LocalTopicManager) RemoveLocalPartition(topic Topic, partition Partition) (removed bool) {
+// RemoveLocalPartition retires p if it is still listed, leaving a copy that has
+// replaced it. It reports false once Shutdown has started, which then retires p
+// from its own snapshot.
+func (manager *LocalTopicManager) RemoveLocalPartition(topic Topic, p *LocalPartition) (removed bool) {
 	manager.stopMu.RLock()
 	defer manager.stopMu.RUnlock()
-	if manager.stopped {
+	if manager.stopped || p == nil {
 		return false
 	}
 	localTopic, ok := manager.topics.Get(topic.String())
-	if !ok {
-		return false
-	}
-	p := localTopic.findPartition(partition)
-	if p == nil {
-		return false
-	}
-	// visible as retiring before it leaves the list, so a replacement waits for its last flush
-	manager.retiringMu.Lock()
-	manager.retiring[p] = topic
-	manager.retiringMu.Unlock()
-	if localTopic.removePartition(partition) == nil {
+	if !ok || !localTopic.removePartition(p, func() { manager.markRetiring(topic, p) }) {
 		return false
 	}
 	manager.retire(topic, p)

@@ -152,7 +152,7 @@ func TestShutdownWaitsForDrainedPartitions(t *testing.T) {
 	if err := p.LogBuffer.AddDataToBuffer([]byte("k"), []byte("v"), time.Now().UnixNano()); err != nil {
 		t.Fatal(err)
 	}
-	if !manager.RemoveLocalPartition(tp, partition) {
+	if !manager.RemoveLocalPartition(tp, p) {
 		t.Fatal("partition not removed")
 	}
 
@@ -175,7 +175,7 @@ func TestRemoveAfterShutdownStarts(t *testing.T) {
 	manager.AddLocalPartition(tp, NewLocalPartition(partition, 3600, nil, nil))
 
 	manager.Shutdown()
-	if manager.RemoveLocalPartition(tp, partition) {
+	if manager.RemoveLocalPartition(tp, manager.GetLocalPartition(tp, partition)) {
 		t.Fatal("removed a partition after Shutdown started")
 	}
 }
@@ -208,7 +208,7 @@ func TestWaitRetiredWaitsForTheLastFlush(t *testing.T) {
 	if err := p.LogBuffer.AddDataToBuffer([]byte("k"), []byte("v"), time.Now().UnixNano()); err != nil {
 		t.Fatal(err)
 	}
-	manager.RemoveLocalPartition(tp, partition)
+	manager.RemoveLocalPartition(tp, p)
 	if manager.RetiringPartition(tp, partition) == nil {
 		t.Fatal("a just retired partition should be pending")
 	}
@@ -221,5 +221,32 @@ func TestWaitRetiredWaitsForTheLastFlush(t *testing.T) {
 	}
 	if manager.RetiringPartition(tp, partition) != nil {
 		t.Fatal("still pending after WaitRetired")
+	}
+}
+
+// A client of a replaced copy removing it on its way out leaves the replacement
+// listed.
+func TestRemovingAReplacedPartitionKeepsTheReplacement(t *testing.T) {
+	manager := NewLocalTopicManager()
+	tp := NewTopic("test", "replaced")
+	partition := Partition{RingSize: 2520, RangeStart: 0, RangeStop: 2520}
+	old := NewLocalPartition(partition, 3600, nil, nil)
+	manager.AddLocalPartition(tp, old)
+	if !manager.RemoveLocalPartition(tp, old) {
+		t.Fatal("partition not removed")
+	}
+	manager.WaitRetired(tp, partition)
+	replacement := NewLocalPartition(partition, 3600, nil, nil)
+	defer replacement.Shutdown()
+	manager.AddLocalPartition(tp, replacement)
+
+	if manager.RemoveLocalPartition(tp, old) {
+		t.Error("removed the replaced copy twice")
+	}
+	if manager.GetLocalPartition(tp, partition) != replacement {
+		t.Error("the replaced copy's removal took its replacement")
+	}
+	if manager.RetiringPartition(tp, partition) != nil {
+		t.Error("the replacement is pending retirement")
 	}
 }
