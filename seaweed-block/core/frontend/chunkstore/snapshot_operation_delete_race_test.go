@@ -2,6 +2,7 @@ package chunkstore
 
 import (
 	"context"
+	"errors"
 	"path"
 	"strings"
 	"sync"
@@ -9,6 +10,7 @@ import (
 	"time"
 
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/filerpb"
+	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/layout"
 )
 
 type heldOperationCreate struct {
@@ -34,6 +36,16 @@ func (f *heldOperationCreate) CreateEntry(ctx context.Context, dir string, e *fi
 // Two independent catalogs share only the filer. A paused old request must
 // not publish new namespace authority or receipt bytes after delete returns.
 func TestSnapshotOperationDeleteFencesPausedPublications(t *testing.T) {
+	testSnapshotOperationPausedPublication(t, true)
+}
+
+// Refusal after the write is separate from draining remote writes. Both are
+// needed: this control alone deliberately does not assert namespace cleanup.
+func TestSnapshotOperationAdmissionRechecksHeadAfterPublication(t *testing.T) {
+	testSnapshotOperationPausedPublication(t, false)
+}
+
+func testSnapshotOperationPausedPublication(t *testing.T, requireEmpty bool) {
 	for _, kind := range []string{"snapshot-operation-index", "snapshot-operation"} {
 		t.Run(kind, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
@@ -87,7 +99,7 @@ func TestSnapshotOperationDeleteFencesPausedPublications(t *testing.T) {
 				t.Fatal("late admission did not return")
 			}
 			entries, listErr := filer.ListEntries(ctx, path.Join(store.root, "operations"), "", "", 128)
-			if admissionErr == nil || listErr != nil || len(entries) != 0 {
+			if !errors.Is(admissionErr, layout.ErrVolumeDeleting) || listErr != nil || requireEmpty && len(entries) != 0 {
 				t.Fatalf("completed deletion allowed late publication: admission=%v entries=%d list=%v", admissionErr, len(entries), listErr)
 			}
 		})

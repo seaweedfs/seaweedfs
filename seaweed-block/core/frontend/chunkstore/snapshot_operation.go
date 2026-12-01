@@ -191,6 +191,8 @@ func (s *LayoutStore) createSnapshotOperation(ctx context.Context, id, verb, nam
 					if err := s.flagTerminalOperation(ctx, op); err != nil {
 						return SnapshotOperation{}, false, err
 					}
+				} else if err := s.checkSnapshotOperationAdmission(ctx); err != nil {
+					return SnapshotOperation{}, false, err
 				}
 				return op, false, nil
 			}
@@ -358,6 +360,12 @@ func (s *LayoutStore) createOperationReceipt(ctx context.Context, slot operation
 	if err != nil && !errors.Is(err, ErrExists) {
 		return SnapshotOperation{}, remoteErr(err, "snapshot operation metadata")
 	}
+	// A write can race the volume's close and its namespace sweep. Refuse the
+	// admission after the write if HEAD has closed, even if INDEX was recreated.
+	// This check does not drain remote writes or claim the namespace is empty.
+	if err := s.checkSnapshotOperationAdmission(ctx); err != nil {
+		return SnapshotOperation{}, err
+	}
 	// Recheck index authority after a file reply; never answer from an orphan.
 	if _, err := s.issuedOperationSlot(ctx, id, verb, op.Instance, op.Sequence); err != nil {
 		return SnapshotOperation{}, err
@@ -370,6 +378,23 @@ func (s *LayoutStore) createOperationReceipt(ctx context.Context, slot operation
 		return SnapshotOperation{}, ErrSnapshotOperationIncomplete
 	}
 	return stored, nil
+}
+
+// checkSnapshotOperationAdmission refuses new work after the enclosing volume
+// closes. Detached volumes remain eligible for the offline catalog executor.
+// Terminal receipt replay keeps its original outcome.
+func (s *LayoutStore) checkSnapshotOperationAdmission(ctx context.Context) error {
+	h, found, err := s.ReadHead(ctx)
+	if err != nil {
+		return err
+	}
+	if !found {
+		return layout.ErrHeadAbsent
+	}
+	if h.State == layout.StateDeleting || h.State == layout.StateDeleted {
+		return layout.ErrVolumeDeleting
+	}
+	return nil
 }
 
 func (s *LayoutStore) ReadSnapshotOperationHandle(ctx context.Context, id, verb, instance string, sequence uint64) (SnapshotOperation, error) {

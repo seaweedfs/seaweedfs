@@ -119,7 +119,17 @@ authority. The immutable HEAD tombstone, VOLUME and directories remain. This is
 not receipt retirement during a live snapshot delete: it ends all operations
 only when their enclosing volume itself has been deleted. A late write is swept
 by a later rerun, as with late data objects; no concurrent-transport drain is
-claimed by the cleanup alone.
+claimed by the cleanup alone. Admission now rereads HEAD after the INDEX and
+receipt writes and refuses a deleting/deleted volume. A retained pending
+receipt also refuses readmission after close; a retained terminal answer stays
+immutable. Detached volumes remain eligible for offline catalog work.
+
+This post-write check prevents an accepted answer after an observed close;
+it does not stop a dispatched metadata mutation from landing after the sweep.
+The two-executor namespace-empty control therefore remains intentionally red.
+A final sweep needs an enforced admission/server-apply window or a durable
+publication fence. Caller cancellation alone is not proof of remote quiescence;
+no complete namespace-close guarantee is claimed until that premise is enforced.
 
 ## CLI-owned catalog attempt boundary
 

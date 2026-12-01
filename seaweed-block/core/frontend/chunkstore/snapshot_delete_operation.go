@@ -39,6 +39,11 @@ func (s *LayoutStore) AdmitSnapshotDeleteOperation(ctx context.Context, id, name
 		if op.Name != name {
 			return SnapshotOperation{}, ErrSnapshotOperationIntent
 		}
+		if op.State != "succeeded" && op.State != "refused" {
+			if err := s.checkSnapshotOperationAdmission(ctx); err != nil {
+				return SnapshotOperation{}, err
+			}
+		}
 		return s.refuseInitiallyAbsentDelete(ctx, op)
 	}
 	if resolve == nil {

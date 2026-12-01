@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"path"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -126,5 +127,57 @@ func TestSnapshotOperationVolumeDeleteSparesForeignReceipt(t *testing.T) {
 	}
 	if _, err := f.LookupEntry(ctx, dir, operationIndexName); err != nil {
 		t.Fatalf("authority removed after refused receipt: %v", err)
+	}
+}
+
+// Closing the namespace refuses retained pending work without changing an
+// already recorded terminal answer. An interrupted sweep leaves both on disk.
+func TestSnapshotOperationClosedVolumeRefusesPendingKeepsTerminal(t *testing.T) {
+	for _, verb := range []string{"create", "delete"} {
+		for _, terminal := range []bool{false, true} {
+			t.Run(verb+"/terminal="+strconv.FormatBool(terminal), func(t *testing.T) {
+				ctx := context.Background()
+				c, f, _, _, target := rerunFixture(t)
+				s, err := c.Store(target)
+				if err != nil {
+					t.Fatal(err)
+				}
+				admit := func() (SnapshotOperation, error) {
+					if verb == "delete" {
+						return s.AdmitSnapshotDeleteOperation(ctx, "retained", "daily", func(context.Context) (uint64, error) { return 7, nil })
+					}
+					op, _, err := s.CreateSnapshotOperation(ctx, "retained", verb, "daily", strings.Repeat("a", 64))
+					return op, err
+				}
+				op, err := admit()
+				if err != nil {
+					t.Fatal(err)
+				}
+				if terminal {
+					op, err = s.AdvanceSnapshotOperation(ctx, op, "succeeded", []byte(`{"original":true}`), "")
+					if err != nil {
+						t.Fatal(err)
+					}
+				}
+				interrupted := errors.New("sweep interrupted")
+				f.failDelete = func(p string) error {
+					if strings.Contains(p, "/operations/op-") {
+						return interrupted
+					}
+					return nil
+				}
+				if _, err := c.DeleteVolume(ctx, target, okDeleteAuthority{}); !errors.Is(err, interrupted) {
+					t.Fatalf("did not retain receipt after close: %v", err)
+				}
+				got, err := admit()
+				if terminal {
+					if err != nil || got.State != "succeeded" || string(got.Result) != string(op.Result) || got.Instance != op.Instance {
+						t.Fatalf("closed volume changed original outcome: %+v %v", got, err)
+					}
+				} else if !errors.Is(err, layout.ErrVolumeDeleting) {
+					t.Fatalf("closed volume re-admitted pending work: %+v %v", got, err)
+				}
+			})
+		}
 	}
 }
