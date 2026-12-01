@@ -151,9 +151,7 @@ func (manager *LocalTopicManager) markRetiring(t Topic, p *LocalPartition) {
 	manager.retiring[p] = r
 	go func() {
 		p.LogBuffer.WaitForShutdown()
-		if p.Replica != nil {
-			p.Replica.Close()
-		}
+		p.closeReplica()
 		manager.retiringMu.Lock()
 		delete(manager.retiring, p)
 		manager.retiringMu.Unlock()

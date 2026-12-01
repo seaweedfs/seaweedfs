@@ -19,6 +19,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/mq_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/schema_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
+	"github.com/seaweedfs/seaweedfs/weed/util/log_buffer"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 )
@@ -360,5 +361,67 @@ func TestFollowerTakeoverRetriesAFilerError(t *testing.T) {
 	}
 	if stored, want := storedRanges(f, dir), []string{"0-4", "5-9"}; fmt.Sprint(stored) != fmt.Sprint(want) {
 		t.Fatalf("stored ranges %v, want %v", stored, want)
+	}
+}
+
+// endingFollower acks every entry and reports how its stream ended.
+type endingFollower struct {
+	mq_pb.UnimplementedSeaweedMessagingServer
+	ended chan string
+}
+
+func (f endingFollower) PublishFollowMe(stream mq_pb.SeaweedMessaging_PublishFollowMeServer) error {
+	for {
+		req, err := stream.Recv()
+		if err != nil {
+			f.ended <- "broken"
+			return nil
+		}
+		if req.GetClose() != nil {
+			f.ended <- "closed"
+			return nil
+		}
+		if entry := req.GetEntry(); entry != nil {
+			if err := stream.Send(&mq_pb.PublishFollowMeResponse{AckOffset: entry.Offset}); err != nil {
+				f.ended <- "broken"
+				return nil
+			}
+		}
+	}
+}
+
+// A leader whose last flush was dropped leaves the follower to store its copy
+// instead of telling it everything is stored.
+func TestRetiredLeaderClosesItsFollowerOnlyWhenAllIsStored(t *testing.T) {
+	for _, tc := range []struct {
+		dropFlush bool
+		want      string
+	}{{false, "closed"}, {true, "broken"}} {
+		follower := endingFollower{ended: make(chan string, 1)}
+		addr, _ := startFollower(t, follower)
+		flush := func(logBuffer *log_buffer.LogBuffer, _, _ time.Time, buf []byte, _, _ int64) {
+			if tc.dropFlush {
+				logBuffer.NoteFlushDropped(len(buf))
+			}
+		}
+		manager := topic.NewLocalTopicManager()
+		lp := topic.NewLocalPartition(fenceTestPartition, 3600, flush, nil)
+		lp.Replica = startReplica(t, addr)
+		manager.AddLocalPartition(fenceTestTopic, lp)
+		if _, err := lp.PublishWithOffset(&mq_pb.DataMessage{Key: []byte("k"), Value: []byte("v"), TsNs: time.Now().UnixNano()}); err != nil {
+			t.Fatal(err)
+		}
+		manager.RemoveLocalPartition(fenceTestTopic, lp)
+		if err := manager.WaitRetired(context.Background(), fenceTestTopic, fenceTestPartition); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case got := <-follower.ended:
+			if got != tc.want {
+				t.Errorf("dropped flush %v: follow stream %s, want %s", tc.dropFlush, got, tc.want)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatalf("dropped flush %v: follow stream never ended", tc.dropFlush)
+		}
 	}
 }

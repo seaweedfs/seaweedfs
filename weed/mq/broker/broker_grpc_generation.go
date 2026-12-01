@@ -60,7 +60,7 @@ func (b *MessageQueueBroker) EndPartitionGeneration(ctx context.Context, req *mq
 // watchReplica ends this leader's generation when its follower is lost.
 func (b *MessageQueueBroker) watchReplica(t topic.Topic, p topic.Partition, lp *topic.LocalPartition, epoch int64) {
 	<-lp.Replica.Broken()
-	if errors.Is(lp.Replica.Err(), topic.ErrReplicaClosed) {
+	if err := lp.Replica.Err(); errors.Is(err, topic.ErrReplicaClosed) || errors.Is(err, topic.ErrReplicaAbandoned) {
 		return
 	}
 	glog.Warningf("topic %s partition %v epoch %d lost follower %s: %v", t, p, epoch, lp.Follower, lp.Replica.Err())

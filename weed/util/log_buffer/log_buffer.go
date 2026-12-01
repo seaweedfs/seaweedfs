@@ -793,6 +793,11 @@ func (logBuffer *LogBuffer) NoteFlushDropped(n int) {
 	logBuffer.flushDroppedBytes.Add(int64(n))
 }
 
+// GetLastFlushedOffset returns the highest offset a landed flush stored, or -1.
+func (logBuffer *LogBuffer) GetLastFlushedOffset() int64 {
+	return logBuffer.lastFlushedOffset.Load()
+}
+
 // IsAllFlushed returns true if all data in the buffer has been flushed, after calling ShutdownLogBuffer().
 func (logBuffer *LogBuffer) IsAllFlushed() bool {
 	return logBuffer.isAllFlushed

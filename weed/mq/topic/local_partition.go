@@ -237,9 +237,7 @@ func (p *LocalPartition) MaybeShutdownLocalPartition() (hasShutdown bool) {
 		for !p.LogBuffer.IsAllFlushed() {
 			time.Sleep(113 * time.Millisecond)
 		}
-		if p.Replica != nil {
-			p.Replica.Close()
-		}
+		p.closeReplica()
 
 		hasShutdown = true
 	}
@@ -284,6 +282,20 @@ func (p *LocalPartition) Shutdown() {
 	p.closeSubscribers()
 	p.LogBuffer.ShutdownLogBuffer()
 	glog.V(0).Infof("local partition %v shutting down", p.Partition)
+}
+
+// closeReplica tells the follower everything is stored, or, when a flush was
+// dropped, breaks the stream so the follower stores its copy instead.
+func (p *LocalPartition) closeReplica() {
+	if p.Replica == nil {
+		return
+	}
+	// a dropped window drops every later one, so the watermark stops below the end
+	if p.LogBuffer.GetLastFlushedOffset() >= p.LogBuffer.GetOffset()-1 {
+		p.Replica.Close()
+	} else {
+		p.Replica.Abandon()
+	}
 }
 
 // NotifyLogFlushed tells the follower every entry up to offset is stored.

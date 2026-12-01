@@ -23,8 +23,12 @@ const (
 	replicaQueue   = 4096
 )
 
-// ErrReplicaClosed is the error a replicator reports after a graceful close.
-var ErrReplicaClosed = errors.New("replica closed")
+var (
+	// ErrReplicaClosed is the error a replicator reports after a graceful close.
+	ErrReplicaClosed = errors.New("replica closed")
+	// ErrReplicaAbandoned is reported after Abandon, which leaves the follower to store its copy.
+	ErrReplicaAbandoned = errors.New("replica abandoned with unstored entries")
+)
 
 // Replicator streams a leader partition's entries to its follower, in offset
 // order, and tracks the highest offset the follower holds.
@@ -140,6 +144,12 @@ func (r *Replicator) Close() {
 	case <-time.After(replicaTimeout):
 		r.fail(ErrReplicaClosed)
 	}
+}
+
+// Abandon breaks the stream without closing it, so the follower takes the
+// partition over and stores what this leader could not.
+func (r *Replicator) Abandon() {
+	r.fail(ErrReplicaAbandoned)
 }
 
 func (r *Replicator) sendLoop() {
