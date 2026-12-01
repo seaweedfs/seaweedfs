@@ -43,35 +43,42 @@ func TestLoadedPartitionStartsAtTheEarliestStoredOffset(t *testing.T) {
 }
 
 // A leader whose clock is behind the stored messages stamps new ones after them, so
-// a timestamp resume from the last stored message still reads what it publishes.
+// a timestamp resume from the last stored message still reads what it publishes. An
+// older file recording no message times is bounded by when it was written.
 func TestLoadedPartitionStampsAfterTheNewestStoredMessage(t *testing.T) {
-	f, b := newFencingFiler(t)
-	stored := time.Now().Add(time.Hour)
-	name := f.putLogFile(stored.Truncate(time.Second), 0, 9, stored)
-	entry := f.entry(topic.PartitionDir(fenceTestTopic, fenceTestPartition) + "/" + name)
-	f.mu.Lock()
-	entry.Extended[mq.ExtendedAttrTimestampMin] = binary.BigEndian.AppendUint64(nil, uint64(stored.Truncate(time.Second).UnixNano()))
-	entry.Extended[mq.ExtendedAttrTimestampMax] = binary.BigEndian.AppendUint64(nil, uint64(stored.UnixNano()))
-	f.mu.Unlock()
+	for _, recordsTimes := range []bool{true, false} {
+		f, b := newFencingFiler(t)
+		// the flush on shutdown notifies the partition through the topic manager
+		b.localTopicManager = topic.NewLocalTopicManager()
+		stored := time.Now().Add(time.Hour)
+		name := f.putLogFile(stored.Truncate(time.Second), 0, 9, stored)
+		if recordsTimes {
+			entry := f.entry(topic.PartitionDir(fenceTestTopic, fenceTestPartition) + "/" + name)
+			f.mu.Lock()
+			entry.Extended[mq.ExtendedAttrTimestampMin] = binary.BigEndian.AppendUint64(nil, uint64(stored.Truncate(time.Second).UnixNano()))
+			entry.Extended[mq.ExtendedAttrTimestampMax] = binary.BigEndian.AppendUint64(nil, uint64(stored.UnixNano()))
+			f.mu.Unlock()
+		}
 
-	lp, err := b.newLeaderPartition(fenceTestTopic, fenceTestPartition, &mq_pb.BrokerPartitionAssignment{Partition: fenceTestPartition.ToPbPartition(), Epoch: 1})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer lp.Shutdown()
-	if _, err := lp.PublishWithOffset(&mq_pb.DataMessage{Key: []byte("k"), Value: []byte("new"), TsNs: time.Now().UnixNano()}); err != nil {
-		t.Fatal(err)
-	}
+		lp, err := b.newLeaderPartition(fenceTestTopic, fenceTestPartition, &mq_pb.BrokerPartitionAssignment{Partition: fenceTestPartition.ToPbPartition(), Epoch: 1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := lp.PublishWithOffset(&mq_pb.DataMessage{Key: []byte("k"), Value: []byte("new"), TsNs: time.Now().UnixNano()}); err != nil {
+			t.Fatal(err)
+		}
 
-	var got []string
-	if _, _, err := lp.LogBuffer.LoopProcessLogData("test", log_buffer.NewMessagePosition(stored.UnixNano(), -2), 0, func() bool { return false }, func(logEntry *filer_pb.LogEntry) (bool, error) {
-		got = append(got, string(logEntry.Data))
-		return true, nil
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if len(got) != 1 || got[0] != "new" {
-		t.Errorf("resumed after the stored messages, read %q, want the new message", got)
+		var got []string
+		if _, _, err := lp.LogBuffer.LoopProcessLogData("test", log_buffer.NewMessagePosition(stored.UnixNano(), -2), 0, func() bool { return false }, func(logEntry *filer_pb.LogEntry) (bool, error) {
+			got = append(got, string(logEntry.Data))
+			return true, nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		lp.Shutdown()
+		if len(got) != 1 || got[0] != "new" {
+			t.Errorf("file records message times %v: resumed after the stored messages, read %q, want the new message", recordsTimes, got)
+		}
 	}
 }
 

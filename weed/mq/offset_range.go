@@ -52,6 +52,9 @@ func (r *OffsetRange) Add(entry *filer_pb.Entry) {
 	}
 	if b := extended[ExtendedAttrTimestampMax]; len(b) == 8 {
 		r.newestTsNs = max(r.newestTsNs, int64(binary.BigEndian.Uint64(b)))
+	} else if mtime := entry.GetAttributes().GetMtime(); notDataErr == nil && mtime > 0 {
+		// an older file was written after its messages were stamped, within its mtime's second
+		r.newestTsNs = max(r.newestTsNs, time.Unix(mtime+1, 0).UnixNano())
 	}
 	// compacted files, the fence and other entries do not parse as log file names
 	if t, err := topic.ParseLogFileTime(entry.Name); err == nil && t.After(r.newestLogFileTime) {
@@ -81,7 +84,9 @@ func (r *OffsetRange) NewestLogFileTime() time.Time {
 	return r.newestLogFileTime
 }
 
-// NewestTsNs is the latest message time a log or parquet file records, zero when none does.
+// NewestTsNs bounds the stored messages' times: the latest a log or parquet file
+// records, or for a file recording none, the end of the second it was written in.
+// A message whose time a client set later than its file was written is not bounded.
 func (r *OffsetRange) NewestTsNs() int64 {
 	return r.newestTsNs
 }
