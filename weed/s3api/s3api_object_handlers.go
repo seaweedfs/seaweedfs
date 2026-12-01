@@ -2546,17 +2546,11 @@ func (s3a *S3ApiServer) setResponseHeaders(w http.ResponseWriter, r *http.Reques
 			if strings.HasPrefix(lowerKey, "xattr-") || strings.HasPrefix(lowerKey, extAmzPrefixLower) || strings.HasPrefix(lowerKey, taggingPrefixLower) || s3_constants.IsSeaweedFSInternalHeader(lowerKey) {
 				continue
 			}
-			// Support backward compatibility: migrate old non-canonical format to canonical format
-			// OLD: "x-amz-meta-foo" → NEW: "X-Amz-Meta-foo" (preserving suffix case)
+			// AWS sends user metadata all lowercase, and some SDKs match the
+			// x-amz-meta- prefix case-sensitively and drop anything else.
 			headerKey := k
-			if len(k) >= 11 && strings.EqualFold(k[:11], "x-amz-meta-") {
-				// Normalize to AWS S3 format: "X-Amz-Meta-" prefix with lowercase suffix
-				// AWS S3 returns user metadata with the suffix in lowercase
-				suffix := k[len("x-amz-meta-"):]
-				headerKey = s3_constants.AmzUserMetaPrefix + strings.ToLower(suffix)
-				if glog.V(4) && k != headerKey {
-					glog.Infof("Normalizing user metadata header %q to %q in response", k, headerKey)
-				}
+			if strings.HasPrefix(lowerKey, "x-amz-meta-") {
+				headerKey = lowerKey
 			}
 			w.Header()[headerKey] = []string{string(v)}
 		}

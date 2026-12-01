@@ -56,8 +56,9 @@ func TestSetResponseHeadersFiltersInternalExtendedKeys(t *testing.T) {
 		if got := w.Header().Get(s3_constants.AmzTagCount); got != "2" {
 			t.Errorf("%s: tag count = %q, want 2", method, got)
 		}
-		if got := w.Header()["X-Amz-Meta-foo"]; len(got) != 1 || got[0] != "bar" {
-			t.Errorf("%s: user metadata dropped, X-Amz-Meta-foo = %v", method, got)
+		// Raw map lookup: the wire name must be lowercase, as AWS sends it.
+		if got := w.Header()["x-amz-meta-foo"]; len(got) != 1 || got[0] != "bar" {
+			t.Errorf("%s: user metadata not sent as x-amz-meta-foo, headers = %v", method, w.Header())
 		}
 		if got := w.Header().Get("Cache-Control"); got != "no-cache" {
 			t.Errorf("%s: Cache-Control = %q", method, got)
