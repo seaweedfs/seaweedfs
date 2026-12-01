@@ -1,0 +1,175 @@
+package offset
+
+import (
+	"context"
+	"errors"
+	"net"
+	"sync"
+	"testing"
+
+	"github.com/seaweedfs/seaweedfs/weed/filer_client"
+	"github.com/seaweedfs/seaweedfs/weed/mq/topic"
+	"github.com/seaweedfs/seaweedfs/weed/pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
+)
+
+// conditionalFiler keeps entries in memory and evaluates the two write
+// conditions a fenced save uses.
+type conditionalFiler struct {
+	filer_pb.UnimplementedSeaweedFilerServer
+	mu      sync.Mutex
+	entries map[string]*filer_pb.Entry
+	// beforeWrite runs once, ahead of the next transaction, to model a
+	// concurrent writer landing between a save's read and its write.
+	beforeWrite func()
+}
+
+func (f *conditionalFiler) LookupDirectoryEntry(ctx context.Context, req *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	entry, ok := f.entries[req.Directory+"/"+req.Name]
+	if !ok {
+		return nil, status.Error(codes.NotFound, filer_pb.ErrNotFound.Error())
+	}
+	return &filer_pb.LookupDirectoryEntryResponse{Entry: proto.Clone(entry).(*filer_pb.Entry)}, nil
+}
+
+func (f *conditionalFiler) ObjectTransaction(ctx context.Context, req *filer_pb.ObjectTransactionRequest) (*filer_pb.ObjectTransactionResponse, error) {
+	f.mu.Lock()
+	hook := f.beforeWrite
+	f.beforeWrite = nil
+	f.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	current := f.entries[req.ConditionKey]
+	for _, clause := range req.Condition.GetClauses() {
+		held := true
+		switch clause.Kind {
+		case filer_pb.WriteCondition_IF_NOT_EXISTS:
+			held = current == nil
+		case filer_pb.WriteCondition_IF_ENTRY_EQUAL:
+			held = current != nil && proto.Equal(current, clause.ExpectedEntry)
+		}
+		if !held {
+			return &filer_pb.ObjectTransactionResponse{ErrorCode: filer_pb.FilerError_PRECONDITION_FAILED, Error: "precondition failed"}, nil
+		}
+	}
+	for _, m := range req.Mutations {
+		f.entries[m.Directory+"/"+m.Entry.Name] = proto.Clone(m.Entry).(*filer_pb.Entry)
+	}
+	return &filer_pb.ObjectTransactionResponse{}, nil
+}
+
+func (f *conditionalFiler) CreateEntry(ctx context.Context, req *filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.entries[req.Directory+"/"+req.Entry.Name] = proto.Clone(req.Entry).(*filer_pb.Entry)
+	return &filer_pb.CreateEntryResponse{}, nil
+}
+
+func (f *conditionalFiler) UpdateEntry(ctx context.Context, req *filer_pb.UpdateEntryRequest) (*filer_pb.UpdateEntryResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.entries[req.Directory+"/"+req.Entry.Name] = proto.Clone(req.Entry).(*filer_pb.Entry)
+	return &filer_pb.UpdateEntryResponse{}, nil
+}
+
+func newFencedStorage(t *testing.T) (*conditionalFiler, *FilerConsumerGroupOffsetStorage) {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := &conditionalFiler{entries: map[string]*filer_pb.Entry{}}
+	server := grpc.NewServer()
+	filer_pb.RegisterSeaweedFilerServer(server, f)
+	go server.Serve(listener)
+	t.Cleanup(server.Stop)
+	address := pb.NewServerAddressWithGrpcPort(listener.Addr().String(), listener.Addr().(*net.TCPAddr).Port)
+	accessor := filer_client.NewFilerClientAccessor([]pb.ServerAddress{address}, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	return f, NewFilerConsumerGroupOffsetStorageWithAccessor(accessor)
+}
+
+var (
+	fenceTopic     = topic.NewTopic("s3", "notify-orders")
+	fencePartition = topic.Partition{RingSize: 4096, RangeStart: 0, RangeStop: 1024, UnixTimeNs: 1}
+)
+
+func savePosition(s *FilerConsumerGroupOffsetStorage, value, generation int64, writer string) error {
+	return s.SaveConsumerGroupPosition(fenceTopic, fencePartition, "forwarder", &ConsumerGroupPosition{
+		Type: "offset", Value: value, Generation: generation, Writer: writer,
+	})
+}
+
+func TestFencedSaveRefusesAnOlderGeneration(t *testing.T) {
+	_, s := newFencedStorage(t)
+	if _, err := s.LoadConsumerGroupPosition(fenceTopic, fencePartition, "forwarder"); !errors.Is(err, filer_pb.ErrNotFound) {
+		t.Fatalf("load of a missing position: %v, want ErrNotFound", err)
+	}
+	if err := savePosition(s, 10, 5, "a"); err != nil {
+		t.Fatal(err)
+	}
+	if err := savePosition(s, 20, 6, "b"); err != nil {
+		t.Fatalf("newer generation refused: %v", err)
+	}
+	if err := savePosition(s, 30, 5, "a"); !errors.Is(err, ErrStaleGeneration) {
+		t.Fatalf("deposed writer's save: %v, want ErrStaleGeneration", err)
+	}
+	if err := savePosition(s, 30, 6, "c"); !errors.Is(err, ErrStaleGeneration) {
+		t.Fatalf("another writer at the same generation: %v, want ErrStaleGeneration", err)
+	}
+	if err := savePosition(s, 25, 6, "b"); err != nil {
+		t.Fatalf("holder's own save refused: %v", err)
+	}
+	got, err := s.LoadConsumerGroupPosition(fenceTopic, fencePartition, "forwarder")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Value != 25 || got.Generation != 6 || got.Writer != "b" {
+		t.Fatalf("stored %+v", got)
+	}
+}
+
+func TestFencedSaveRechecksWhenAWriterLandsBetweenReadAndWrite(t *testing.T) {
+	f, s := newFencedStorage(t)
+	if err := savePosition(s, 10, 5, "a"); err != nil {
+		t.Fatal(err)
+	}
+	// a newer generation lands after this save read generation 5
+	f.mu.Lock()
+	f.beforeWrite = func() {
+		if err := savePosition(s, 40, 7, "c"); err != nil {
+			t.Error(err)
+		}
+	}
+	f.mu.Unlock()
+	if err := savePosition(s, 20, 6, "b"); !errors.Is(err, ErrStaleGeneration) {
+		t.Fatalf("save racing a newer generation: %v, want ErrStaleGeneration", err)
+	}
+	got, _ := s.LoadConsumerGroupPosition(fenceTopic, fencePartition, "forwarder")
+	if got.Value != 40 || got.Generation != 7 {
+		t.Fatalf("stored %+v, want the newer generation's", got)
+	}
+}
+
+func TestUnfencedSaveStillOverwrites(t *testing.T) {
+	_, s := newFencedStorage(t)
+	if err := savePosition(s, 10, 5, "a"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SaveConsumerGroupOffset(fenceTopic, fencePartition, "forwarder", 3); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.LoadConsumerGroupOffset(fenceTopic, fencePartition, "forwarder")
+	if err != nil || got != 3 {
+		t.Fatalf("offset %d, %v", got, err)
+	}
+}

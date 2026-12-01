@@ -3,6 +3,7 @@ package offset
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"time"
@@ -12,7 +13,17 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/mq/topic"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/schema_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
+	"github.com/seaweedfs/seaweedfs/weed/util"
 )
+
+// ErrStaleGeneration refuses a save fenced by a generation that another
+// writer has superseded.
+var ErrStaleGeneration = errors.New("consumer group position is held by a newer generation")
+
+// fencedSaveAttempts bounds the retries of a fenced save whose stored position
+// changed between its read and its write.
+const fencedSaveAttempts = 5
 
 // ConsumerGroupPosition represents a consumer's position in a partition
 // This can be either a timestamp or an offset
@@ -22,6 +33,15 @@ type ConsumerGroupPosition struct {
 	OffsetType  string `json:"offset_type"`  // Optional: OffsetType enum name (e.g., "EXACT_OFFSET")
 	CommittedAt int64  `json:"committed_at"` // Unix timestamp in milliseconds when committed
 	Metadata    string `json:"metadata"`     // Optional: application-specific metadata
+	// Generation, when set, fences the save: it is refused when the stored
+	// position carries a newer generation, or the same one from another Writer.
+	Generation int64  `json:"generation,omitempty"`
+	Writer     string `json:"writer,omitempty"`
+}
+
+// supersedes reports whether a stored position fences out a save of p.
+func (stored *ConsumerGroupPosition) supersedes(p *ConsumerGroupPosition) bool {
+	return stored.Generation > p.Generation || (stored.Generation == p.Generation && stored.Writer != p.Writer)
 }
 
 // ConsumerGroupOffsetStorage handles consumer group offset persistence
@@ -31,7 +51,8 @@ type ConsumerGroupOffsetStorage interface {
 	// SaveConsumerGroupOffset saves the committed offset for a consumer group
 	SaveConsumerGroupOffset(t topic.Topic, p topic.Partition, consumerGroup string, offset int64) error
 
-	// SaveConsumerGroupPosition saves the committed position (offset or timestamp) for a consumer group
+	// SaveConsumerGroupPosition saves the committed position (offset or timestamp) for a consumer group;
+	// a position with a Generation is refused with ErrStaleGeneration when a newer one is stored
 	SaveConsumerGroupPosition(t topic.Topic, p topic.Partition, consumerGroup string, position *ConsumerGroupPosition) error
 
 	// LoadConsumerGroupOffset loads the committed offset for a consumer group (backward compatible)
@@ -85,9 +106,78 @@ func (f *FilerConsumerGroupOffsetStorage) SaveConsumerGroupPosition(t topic.Topi
 		return fmt.Errorf("failed to marshal position to JSON: %w", err)
 	}
 
-	return f.filerClientAccessor.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
-		return filer.SaveInsideFiler(context.Background(), client, consumersDir, offsetFileName, jsonBytes)
+	if position.Generation == 0 {
+		return f.filerClientAccessor.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
+			return filer.SaveInsideFiler(context.Background(), client, consumersDir, offsetFileName, jsonBytes)
+		})
+	}
+	return f.saveFencedPosition(consumersDir, offsetFileName, position, jsonBytes)
+}
+
+// saveFencedPosition writes the position only while no newer generation is
+// stored, as a conditional write on the stored entry routed to its owner filer.
+func (f *FilerConsumerGroupOffsetStorage) saveFencedPosition(dir, name string, position *ConsumerGroupPosition, content []byte) error {
+	path := dir + "/" + name
+	now := time.Now()
+	entry := &filer_pb.Entry{
+		Name: name,
+		Attributes: &filer_pb.FuseAttributes{
+			Mtime:    now.Unix(),
+			Crtime:   now.Unix(),
+			FileMode: uint32(0644),
+			FileSize: uint64(len(content)),
+			Md5:      util.Md5(content),
+		},
+		Content: content,
+	}
+	// a refusal is returned from outside the accessor, which would otherwise
+	// try the next filer and flatten the error
+	var stale *ConsumerGroupPosition
+	err := f.filerClientAccessor.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
+		ctx := context.Background()
+		for attempt := 1; ; attempt++ {
+			condition := &filer_pb.WriteCondition_Clause{Kind: filer_pb.WriteCondition_IF_NOT_EXISTS}
+			resp, err := filer_pb.LookupEntry(ctx, client, &filer_pb.LookupDirectoryEntryRequest{Directory: dir, Name: name})
+			switch {
+			case err == nil:
+				stored := &ConsumerGroupPosition{}
+				if json.Unmarshal(resp.Entry.Content, stored) == nil && stored.supersedes(position) {
+					stale = stored
+					return nil
+				}
+				condition = &filer_pb.WriteCondition_Clause{Kind: filer_pb.WriteCondition_IF_ENTRY_EQUAL, ExpectedEntry: resp.Entry}
+			case !errors.Is(err, filer_pb.ErrNotFound):
+				return err
+			}
+			txn, err := client.ObjectTransaction(ctx, &filer_pb.ObjectTransactionRequest{
+				LockKey:      path,
+				RouteKey:     s3_constants.ObjectWriteRouteKeyPrefix + path,
+				ConditionKey: path,
+				Condition:    &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{condition}},
+				Mutations:    []*filer_pb.ObjectMutation{{Type: filer_pb.ObjectMutation_PUT, Directory: dir, Entry: entry}},
+			})
+			if err != nil {
+				return err
+			}
+			if txn.ErrorCode == filer_pb.FilerError_PRECONDITION_FAILED && attempt < fencedSaveAttempts {
+				continue
+			}
+			if txn.ErrorCode == filer_pb.FilerError_PRECONDITION_FAILED {
+				return fmt.Errorf("save %s: changed by another writer %d times in a row", path, attempt)
+			}
+			if txn.Error != "" {
+				return fmt.Errorf("save %s: %s", path, txn.Error)
+			}
+			return nil
+		}
 	})
+	if err != nil {
+		return err
+	}
+	if stale != nil {
+		return fmt.Errorf("%s at generation %d by %s: %w", path, stale.Generation, stale.Writer, ErrStaleGeneration)
+	}
+	return nil
 }
 
 // LoadConsumerGroupOffset loads the committed offset for a consumer group
@@ -107,8 +197,14 @@ func (f *FilerConsumerGroupOffsetStorage) LoadConsumerGroupPosition(t topic.Topi
 	offsetFileName := fmt.Sprintf("%s.offset", consumerGroup)
 
 	var position *ConsumerGroupPosition
+	notFound := false
 	err := f.filerClientAccessor.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
 		data, err := filer.ReadInsideFiler(context.Background(), client, consumersDir, offsetFileName)
+		if errors.Is(err, filer_pb.ErrNotFound) {
+			// answered by a reachable filer, so no other filer is asked
+			notFound = true
+			return nil
+		}
 		if err != nil {
 			return err
 		}
@@ -124,6 +220,9 @@ func (f *FilerConsumerGroupOffsetStorage) LoadConsumerGroupPosition(t topic.Topi
 
 	if err != nil {
 		return nil, err
+	}
+	if notFound {
+		return nil, fmt.Errorf("%s/%s: %w", consumersDir, offsetFileName, filer_pb.ErrNotFound)
 	}
 
 	return position, nil
