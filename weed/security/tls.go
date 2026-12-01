@@ -70,14 +70,16 @@ func (s *SNIStrippingTransportCredentials) OverrideServerName(serverNameOverride
 }
 
 func LoadServerTLS(config *util.ViperProxy, component string) (grpc.ServerOption, grpc.ServerOption) {
-	creds, verify, err := loadServerTLS(config, component)
+	creds, verify, err := TryLoadServerTLS(config, component)
 	if err != nil {
 		glog.Fatalf("gRPC server TLS for %s: %v", component, err)
 	}
 	return creds, verify
 }
 
-func loadServerTLS(config *util.ViperProxy, component string) (grpc.ServerOption, grpc.ServerOption, error) {
+// TryLoadServerTLS is LoadServerTLS returning a bad config as an error, for a
+// server whose failure must not exit the process.
+func TryLoadServerTLS(config *util.ViperProxy, component string) (grpc.ServerOption, grpc.ServerOption, error) {
 	if config == nil {
 		return nil, nil, nil
 	}
@@ -176,7 +178,7 @@ func LoadClientTLSFromFile(configFile string, component string) (grpc.DialOption
 }
 
 func LoadClientTLS(config *util.ViperProxy, component string) grpc.DialOption {
-	option, err := loadClientTLS(config, component, component)
+	option, err := TryLoadClientTLS(config, component, component)
 	if err != nil {
 		glog.Fatalf("gRPC client TLS for %s: %v", component, err)
 	}
@@ -193,14 +195,16 @@ func LoadClientTLS(config *util.ViperProxy, component string) grpc.DialOption {
 // component because grpc.<component>.allowed_server_commonNames denotes that
 // component's own outbound allowlist.
 func LoadClientTLSForTarget(config *util.ViperProxy, clientComponent, targetComponent string) grpc.DialOption {
-	option, err := loadClientTLS(config, clientComponent, targetComponent)
+	option, err := TryLoadClientTLS(config, clientComponent, targetComponent)
 	if err != nil {
 		glog.Fatalf("gRPC client TLS for %s: %v", clientComponent, err)
 	}
 	return option
 }
 
-func loadClientTLS(config *util.ViperProxy, component, targetComponent string) (grpc.DialOption, error) {
+// TryLoadClientTLS is LoadClientTLSForTarget returning a bad config as an
+// error; pass the component twice for LoadClientTLS.
+func TryLoadClientTLS(config *util.ViperProxy, component, targetComponent string) (grpc.DialOption, error) {
 	if config == nil {
 		return grpc.WithTransportCredentials(insecure.NewCredentials()), nil
 	}

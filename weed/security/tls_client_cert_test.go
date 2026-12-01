@@ -233,7 +233,7 @@ func TestLoadClientTLSServerOnlyEkuRejected(t *testing.T) {
 
 func TestLoadServerTLSUnconfiguredIsPlaintext(t *testing.T) {
 	v := util.NewViperProxy(viper.New())
-	creds, _, err := loadServerTLS(v, "grpc.master")
+	creds, _, err := TryLoadServerTLS(v, "grpc.master")
 	if err != nil || creds != nil {
 		t.Fatalf("expected no TLS and no error, got creds=%v err=%v", creds, err)
 	}
@@ -248,7 +248,7 @@ func TestLoadServerTLSPartialCertKeyFails(t *testing.T) {
 	v.Set("grpc.ca", ca.file)
 	v.Set("grpc.master.cert", certFile)
 
-	if _, _, err := loadServerTLS(v, "grpc.master"); err == nil {
+	if _, _, err := TryLoadServerTLS(v, "grpc.master"); err == nil {
 		t.Fatal("expected error when only cert is set")
 	}
 }
@@ -264,14 +264,14 @@ func TestLoadServerTLSBadVersionNameFails(t *testing.T) {
 	v.Set("grpc.master.key", keyFile)
 	v.Set("tls.min_version", "bogus")
 
-	if _, _, err := loadServerTLS(v, "grpc.master"); err == nil {
+	if _, _, err := TryLoadServerTLS(v, "grpc.master"); err == nil {
 		t.Fatal("expected error for unparseable tls.min_version")
 	}
 }
 
 func TestLoadClientTLSUnconfiguredIsPlaintext(t *testing.T) {
 	v := util.NewViperProxy(viper.New())
-	if _, err := loadClientTLS(v, "grpc.client", "grpc.client"); err != nil {
+	if _, err := TryLoadClientTLS(v, "grpc.client", "grpc.client"); err != nil {
 		t.Fatalf("expected insecure dial option, got err=%v", err)
 	}
 }
@@ -290,7 +290,7 @@ func TestLoadClientTLSPartialClientPairFails(t *testing.T) {
 	v.Set("grpc.client.key", keyFile)
 	v.Set("grpc.client.client_cert", clientCert)
 
-	if _, err := loadClientTLS(v, "grpc.client", "grpc.client"); err == nil {
+	if _, err := TryLoadClientTLS(v, "grpc.client", "grpc.client"); err == nil {
 		t.Fatal("expected error for a partial client_cert/client_key pair with a valid fallback")
 	}
 }
@@ -304,7 +304,7 @@ func TestLoadClientTLSMissingCaFails(t *testing.T) {
 	v.Set("grpc.client.cert", certFile)
 	v.Set("grpc.client.key", keyFile)
 
-	if _, err := loadClientTLS(v, "grpc.client", "grpc.client"); err == nil {
+	if _, err := TryLoadClientTLS(v, "grpc.client", "grpc.client"); err == nil {
 		t.Fatal("expected error when cert and key are set without grpc.ca")
 	}
 }
@@ -319,7 +319,7 @@ func TestLoadClientTLSBadCaPathFails(t *testing.T) {
 	v.Set("grpc.client.cert", certFile)
 	v.Set("grpc.client.key", keyFile)
 
-	if _, err := loadClientTLS(v, "grpc.client", "grpc.client"); err == nil {
+	if _, err := TryLoadClientTLS(v, "grpc.client", "grpc.client"); err == nil {
 		t.Fatal("expected error for unreadable grpc.ca")
 	}
 }
@@ -581,12 +581,12 @@ func TestLoadClientTLSRejectsUnappliedTargetAllowlist(t *testing.T) {
 	v.Set("grpc.client.filer_allowed_server_commonNames", "seaweed-filer")
 	v.Set("grpc.client.master_allowed_server_wildcard_domain", ".master.example.com")
 
-	if _, err := loadClientTLS(v, "grpc.client", "grpc.client"); err == nil {
+	if _, err := TryLoadClientTLS(v, "grpc.client", "grpc.client"); err == nil {
 		t.Fatal("expected error when per-target allowlists are the only allowlist of a single-option client")
 	}
 
 	v.Set("grpc.client.allowed_server_commonNames", "seaweed-filer,seaweed-master")
-	if _, err := loadClientTLS(v, "grpc.client", "grpc.client"); err != nil {
+	if _, err := TryLoadClientTLS(v, "grpc.client", "grpc.client"); err != nil {
 		t.Fatalf("component allowlist must be enough: %v", err)
 	}
 }
@@ -606,14 +606,14 @@ func TestLoadClientTLSRejectsUnappliedTargetAllowlistFromEnv(t *testing.T) {
 	v.Set("grpc.client.key", keyFile)
 	t.Setenv("WEED_GRPC_CLIENT_FILER_ALLOWED_SERVER_COMMONNAMES", "seaweed-filer")
 
-	if _, err := loadClientTLS(v, "grpc.client", "grpc.client"); err == nil {
+	if _, err := TryLoadClientTLS(v, "grpc.client", "grpc.client"); err == nil {
 		t.Fatal("expected error when a per-target allowlist comes only from the environment")
 	}
 	fileOnly := util.NewViperProxy(viper.New())
 	fileOnly.Set("grpc.ca", ca.file)
 	fileOnly.Set("grpc.client.cert", certFile)
 	fileOnly.Set("grpc.client.key", keyFile)
-	if _, err := loadClientTLS(fileOnly, "grpc.client", "grpc.client"); err != nil {
+	if _, err := TryLoadClientTLS(fileOnly, "grpc.client", "grpc.client"); err != nil {
 		t.Fatalf("a config that does not read the environment must ignore it: %v", err)
 	}
 }
@@ -633,7 +633,7 @@ func TestLoadClientTLSFilerKeepsTargetAllowlists(t *testing.T) {
 	v.Set("grpc.filer.volume_allowed_server_commonNames", "seaweed-volume")
 	v.Set("grpc.filer.master_allowed_server_commonNames", "seaweed-master")
 
-	if _, err := loadClientTLS(v, "grpc.filer", "grpc.filer"); err != nil {
+	if _, err := TryLoadClientTLS(v, "grpc.filer", "grpc.filer"); err != nil {
 		t.Fatalf("the filer applies its per-target keys through LoadClientTLSForTarget: %v", err)
 	}
 	addr := startTestGrpcServer(t, v, "grpc.volume")

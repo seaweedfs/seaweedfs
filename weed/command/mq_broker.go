@@ -48,6 +48,9 @@ type MessageQueueBrokerOptions struct {
 	// bound records whether the gRPC port is bound, so weed mini lists the
 	// broker only when it runs; not a flag.
 	bound atomic.Bool
+	// TLS options listenQueueServer loads for serveQueueServer.
+	grpcDialOption    grpc.DialOption
+	grpcServerOptions []grpc.ServerOption
 }
 
 func init() {
@@ -107,11 +110,21 @@ func (mqBrokerOpt *MessageQueueBrokerOptions) startQueueServer() error {
 	return mqBrokerOpt.serveQueueServer(grpcL, localL)
 }
 
-// listenQueueServer binds the broker's gRPC port. Bind before creating the
-// broker: it registers with the master as soon as it exists, and a broker
-// that cannot serve must not.
+// listenQueueServer loads the broker's TLS config and binds its gRPC port.
+// Bind before creating the broker: it registers with the master as soon as
+// it exists, and a broker that cannot serve must not.
 func (mqBrokerOpt *MessageQueueBrokerOptions) listenQueueServer() (grpcL, localL net.Listener, err error) {
 	mqBrokerOpt.bound.Store(false)
+	// Returned, not fatal: a gateway's broker must not take the gateway down.
+	if mqBrokerOpt.grpcDialOption, err = security.TryLoadClientTLS(util.GetViper(), "grpc.msg_broker", "grpc.msg_broker"); err != nil {
+		return nil, nil, fmt.Errorf("message queue broker gRPC client TLS: %v", err)
+	}
+	tlsCreds, tlsVerify, err := security.TryLoadServerTLS(util.GetViper(), "grpc.msg_broker")
+	if err != nil {
+		return nil, nil, fmt.Errorf("message queue broker gRPC server TLS: %v", err)
+	}
+	mqBrokerOpt.grpcServerOptions = append([]grpc.ServerOption{tlsCreds, tlsVerify}, broker.GrpcServerOptions()...)
+
 	// The loopback companion listener is only kept while -ip.bind is unset.
 	// An explicit -ip.bind pins the port to exactly that address.
 	listenOnLocalhost := *mqBrokerOpt.ipBind == ""
@@ -127,8 +140,6 @@ func (mqBrokerOpt *MessageQueueBrokerOptions) listenQueueServer() (grpcL, localL
 }
 
 func (mqBrokerOpt *MessageQueueBrokerOptions) serveQueueServer(grpcL, localL net.Listener) error {
-	grpcDialOption := security.LoadClientTLS(util.GetViper(), "grpc.msg_broker")
-
 	qs, err := broker.NewMessageBroker(&broker.MessageQueueBrokerOption{
 		Masters:            mqBrokerOpt.masters,
 		FilerGroup:         *mqBrokerOpt.filerGroup,
@@ -139,7 +150,7 @@ func (mqBrokerOpt *MessageQueueBrokerOptions) serveQueueServer(grpcL, localL net
 		Ip:                 *mqBrokerOpt.ip,
 		Port:               *mqBrokerOpt.port,
 		LogFlushInterval:   *mqBrokerOpt.logFlushInterval,
-	}, grpcDialOption)
+	}, mqBrokerOpt.grpcDialOption)
 	if err != nil {
 		mqBrokerOpt.bound.Store(false)
 		grpcL.Close()
@@ -150,8 +161,7 @@ func (mqBrokerOpt *MessageQueueBrokerOptions) serveQueueServer(grpcL, localL net
 	}
 
 	// Create main gRPC server
-	tlsCreds, tlsVerify := security.LoadServerTLS(util.GetViper(), "grpc.msg_broker")
-	serverOptions := append([]grpc.ServerOption{tlsCreds, tlsVerify}, broker.GrpcServerOptions()...)
+	serverOptions := mqBrokerOpt.grpcServerOptions
 	grpcS := pb.NewGrpcServer(serverOptions...)
 	mq_pb.RegisterSeaweedMessagingServer(grpcS, qs)
 	reflection.Register(grpcS)

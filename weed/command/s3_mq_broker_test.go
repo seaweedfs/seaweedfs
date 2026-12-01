@@ -109,6 +109,28 @@ func TestS3GatewaySurvivesBrokerThatFailsToStart(t *testing.T) {
 	}
 }
 
+// A bad grpc.msg_broker TLS config used to exit the process from inside the
+// broker; the gateway must log it and keep serving.
+func TestS3GatewaySurvivesBrokerTLSConfigError(t *testing.T) {
+	v := util.GetViper()
+	v.Set("grpc.msg_broker.cert", "/nonexistent/broker.crt")
+	t.Cleanup(func() { v.Set("grpc.msg_broker.cert", "") })
+
+	port := freePort(t)
+	b := startTestGatewayBroker(t, port)
+	if b.bound.Load() {
+		t.Error("broker with a bad TLS config reported bound")
+	}
+	if !waitMiniClientsDrained(t, 5*time.Second) {
+		t.Fatal("broker with a bad TLS config did not return")
+	}
+	l, err := net.Listen("tcp", pb.NewServerAddress("127.0.0.1", port, 0).String())
+	if err != nil {
+		t.Fatalf("broker port %d left bound after the TLS error: %v", port, err)
+	}
+	l.Close()
+}
+
 func TestS3GatewayBrokerStopsWithGateway(t *testing.T) {
 	b := startTestGatewayBroker(t, freePort(t))
 	if !b.bound.Load() {
