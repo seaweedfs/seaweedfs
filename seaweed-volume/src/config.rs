@@ -1309,6 +1309,7 @@ fn toml_setting(table: &toml::Table, setting: &str) -> Option<String> {
 fn toml_text(value: &toml::Value) -> String {
     match value {
         toml::Value::String(text) => text.clone(),
+        toml::Value::Float(number) => number.to_string(),
         other => other.to_string(),
     }
 }
@@ -2642,6 +2643,14 @@ previous_key = "read-old"
         assert_eq!(filer_jwt_key("[jwt.filer_signing]\nkey = [\"x\"]\n"), b"");
         assert_eq!(filer_jwt_key("[jwt.filer_signing.key]\nx = \"y\"\n"), b"");
         assert_eq!(filer_jwt_key("[jwt.filer_signing]\nkey = 1234\n"), b"1234");
+    }
+
+    #[test]
+    fn test_security_config_reads_a_float_jwt_key_as_go_does() {
+        let key = filer_jwt_key("[jwt.filer_signing]\nkey = 1234567890123.0\n");
+        assert_eq!(key, b"1234567890123");
+        let key = filer_jwt_key("[jwt.filer_signing]\nkey = \"1234567890123.0\"\n");
+        assert_eq!(key, b"1234567890123.0");
     }
 
     #[test]
