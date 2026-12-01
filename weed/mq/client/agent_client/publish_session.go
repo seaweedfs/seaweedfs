@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"sync"
+	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/mq/schema"
 	"github.com/seaweedfs/seaweedfs/weed/pb/mq_agent_pb"
@@ -13,10 +14,16 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 )
 
+// The agent bounds its flush by a minute once it reads the close. It cannot read the
+// close while it waits for room on a partition whose broker stopped acknowledging.
+var closeTimeout = 2 * time.Minute
+
 type PublishSession struct {
 	closeOnce sync.Once
 	closeErr  error
 	conn      *grpc.ClientConn
+	ctx       context.Context
+	cancel    context.CancelCauseFunc
 	stream    grpc.BidiStreamingClient[mq_agent_pb.PublishRecordRequest, mq_agent_pb.PublishRecordResponse]
 }
 
@@ -27,8 +34,10 @@ func NewPublishSession(agentAddress string, topicSchema *schema.Schema, partitio
 	if err != nil {
 		return nil, fmt.Errorf("dial agent server %s: %v", agentAddress, err)
 	}
+	ctx, cancel := context.WithCancelCause(context.Background())
 	defer func() {
 		if err != nil {
+			cancel(nil)
 			clientConn.Close()
 		}
 	}()
@@ -50,7 +59,7 @@ func NewPublishSession(agentAddress string, topicSchema *schema.Schema, partitio
 		return nil, fmt.Errorf("start publish session: %v", resp.Error)
 	}
 
-	stream, err := agentClient.PublishRecord(context.Background())
+	stream, err := agentClient.PublishRecord(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("publish record: %w", err)
 	}
@@ -63,6 +72,8 @@ func NewPublishSession(agentAddress string, topicSchema *schema.Schema, partitio
 
 	return &PublishSession{
 		conn:   clientConn,
+		ctx:    ctx,
+		cancel: cancel,
 		stream: stream,
 	}, nil
 }
@@ -74,9 +85,15 @@ func (a *PublishSession) CloseSession() error {
 
 func (a *PublishSession) closeStream() error {
 	defer a.conn.Close()
+	defer a.cancel(nil)
 	if err := a.stream.CloseSend(); err != nil {
 		return fmt.Errorf("close send: %w", err)
 	}
+	// Cancelling the stream makes the agent stop accepting and flush what it holds.
+	timer := time.AfterFunc(closeTimeout, func() {
+		a.cancel(fmt.Errorf("agent did not finish within %v", closeTimeout))
+	})
+	defer timer.Stop()
 	// The agent closes the receive side after flushing all accepted records.
 	for {
 		resp, err := a.stream.Recv()
@@ -84,6 +101,9 @@ func (a *PublishSession) closeStream() error {
 			return nil
 		}
 		if err != nil {
+			if cause := context.Cause(a.ctx); cause != nil {
+				err = cause
+			}
 			return fmt.Errorf("finish publish: %w", err)
 		}
 		if resp.Error != "" {
