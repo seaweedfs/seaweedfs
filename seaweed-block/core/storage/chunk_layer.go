@@ -2170,7 +2170,7 @@ func (l *chunkLayerImpl) EvictChunk(idx uint64) error {
 	}
 	l.stMu.Unlock()
 	if v11 {
-		// The page says A; only then do the store's bits clear (codex03's
+		// The page says A; only then do the store's bits clear (the store's
 		// order: page, clear, then the bytes may go). A failed clear keeps
 		// the bytes: the page's A only costs a refetch.
 		return l.s.ClearChunkLocal(idx)
