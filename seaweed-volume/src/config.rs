@@ -1198,9 +1198,11 @@ fn parse_security_config_with_env(path: &str, env: EnvLookup<'_>) -> SecurityCon
         }
     };
 
-    let table = content
-        .parse::<toml::Table>()
-        .unwrap_or_else(|_| lenient_toml_table(&content));
+    let table = lowercase_keys(
+        content
+            .parse::<toml::Table>()
+            .unwrap_or_else(|_| lenient_toml_table(&content)),
+    );
     let setting = |name: &str| toml_setting(&table, name);
     let text = |name: &str| setting(name).unwrap_or_default();
     let flag = |name: &str| text(name).parse().unwrap_or(false);
@@ -1288,10 +1290,11 @@ fn section_header(trimmed: &str) -> Option<&str> {
     Some(header.trim_end())
 }
 
-/// The value of the dotted `setting` in `table`, found as Go's viper finds it:
-/// table and key names match regardless of case, and a value that is not a
+/// The value of the dotted `setting` in `table`, a table from
+/// `lowercase_keys`, found as Go's viper finds it: a value that is not a
 /// string reads as its TOML text.
 fn toml_setting(table: &toml::Table, setting: &str) -> Option<String> {
+    let setting = setting.to_lowercase();
     let path: Vec<&str> = setting.split('.').collect();
     match toml_entry(table, &path)? {
         toml::Value::String(text) => Some(text.clone()),
@@ -1305,19 +1308,31 @@ fn toml_setting(table: &toml::Table, setting: &str) -> Option<String> {
 /// is not under it.
 fn toml_entry<'a>(table: &'a toml::Table, path: &[&str]) -> Option<&'a toml::Value> {
     (1..=path.len()).rev().find_map(|n| {
-        let name = path[..n].join(".");
-        let value = table.get(&name).or_else(|| {
-            table
-                .iter()
-                .find(|(key, _)| key.eq_ignore_ascii_case(&name))
-                .map(|(_, value)| value)
-        })?;
+        let value = table.get(&path[..n].join("."))?;
         match (&path[n..], value) {
             ([], value) => Some(value),
             (rest, toml::Value::Table(next)) => toml_entry(next, rest),
             _ => None,
         }
     })
+}
+
+/// `table` with every key lowercased, as viper holds a config file. When two
+/// spellings of a key collide, the one that is not lowercase wins, as it does
+/// in viper.
+fn lowercase_keys(table: toml::Table) -> toml::Table {
+    let mut lowered = toml::Table::new();
+    for (key, value) in table {
+        let value = match value {
+            toml::Value::Table(nested) => toml::Value::Table(lowercase_keys(nested)),
+            other => other,
+        };
+        let lower = key.to_lowercase();
+        if key != lower || !lowered.contains_key(&lower) {
+            lowered.insert(lower, value);
+        }
+    }
+    lowered
 }
 
 /// The `key = value` lines of a file that is not valid TOML, under the
@@ -2582,6 +2597,21 @@ previous_key = "read-old"
         }
         assert_eq!(
             filer_jwt_key(&format!("\"jwt.filer_signing\" = \"x\"\n{nested}")),
+            b"0123456789abcdef"
+        );
+    }
+
+    #[test]
+    fn test_security_config_resolves_key_case_collisions_as_go_does() {
+        for text in [
+            "[jwt.filer_signing]\nkey = \"0123456789abcdef\"\nKEY = \"short\"\n",
+            "[jwt.filer_signing]\nKEY = \"short\"\nkey = \"0123456789abcdef\"\n",
+            "[jwt.filer_signing]\nkey = \"0123456789abcdef\"\n[JWT.filer_signing]\nkey = \"short\"\n",
+        ] {
+            assert_eq!(filer_jwt_key(text), b"short", "{text}");
+        }
+        assert_eq!(
+            filer_jwt_key("[JWT.Filer_Signing]\nKey = \"0123456789abcdef\"\n"),
             b"0123456789abcdef"
         );
     }
