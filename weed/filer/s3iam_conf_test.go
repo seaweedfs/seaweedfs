@@ -195,7 +195,7 @@ func TestParseErrorKeepsTheContentOut(t *testing.T) {
 		`{"identities": [{"name": "\ud800"}]}`:     "invalid configuration at line 1, column 26",
 		`{"identities": [{"name": 5, "actions": [`: "invalid configuration: unexpected end of input",
 		`{"identities": [{"name": "a"}]}"`:         "invalid configuration at line 1, column 32",
-		`{"é": tru#`:                               "invalid configuration at line 1, column 10",
+		`{"é": nul#`:                               "invalid configuration at line 1, column 10",
 		"{}\n  \"x":                                "invalid configuration at line 2, column 3",
 		"{\"a\": 1} \t\r\n\"x":                     "invalid configuration at line 2, column 1",
 		" \n":                                      "invalid configuration: unexpected end of input",
