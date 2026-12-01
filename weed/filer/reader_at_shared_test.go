@@ -475,6 +475,35 @@ func TestChunkReadAtOversizedFullChunksAcrossABoundaryFallBackToRange(t *testing
 	}
 }
 
+// Prefetch skips a chunk that cannot fit the reader budget: only a range
+// fetch can serve it, so a whole-chunk prefetch would take a download slot
+// the chunks after it could use, and then fail.
+func TestReaderCacheMaybeCacheSkipsOversizedChunk(t *testing.T) {
+	const oversized = 1 << 20
+	const small = 4 << 10
+
+	rc := NewReaderCache(1, (*chunk_cache.TieredChunkCache)(nil), func(context.Context, string) ([]string, error) {
+		return []string{"unused"}, nil
+	}, nil, NewReaderCacheBudget(64<<10))
+	defer rc.destroy()
+	fetchRecorder(rc)
+
+	views := NewIntervalList[*ChunkView]()
+	views.AppendInterval(&Interval[*ChunkView]{StartOffset: 0, StopOffset: oversized,
+		Value: &ChunkView{FileId: "chunk0", ViewSize: oversized, ChunkSize: oversized}})
+	views.AppendInterval(&Interval[*ChunkView]{StartOffset: oversized, StopOffset: oversized + small,
+		Value: &ChunkView{FileId: "chunk1", ViewOffset: oversized, ViewSize: small, ChunkSize: small}})
+
+	rc.MaybeCache(views.Front(), 2)
+
+	rc.Lock()
+	_, prefetched := rc.downloaders["chunk1"]
+	rc.Unlock()
+	if !prefetched {
+		t.Fatal("the chunk after one over the budget was not prefetched")
+	}
+}
+
 // A chunk a stream is positioned in must outlast downloader-limit eviction:
 // otherwise a busy cache drops the buffer mid-stream and forces a refetch.
 func TestChunkReadAtPinnedChunkSurvivesEviction(t *testing.T) {
