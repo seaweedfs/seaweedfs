@@ -421,3 +421,36 @@ func TestLoadingAPartitionPurgesItsExpiredFiles(t *testing.T) {
 		})
 	}
 }
+
+// A partition nothing loads still loses its expired files: the balancer hands it
+// to its leader, whose load purges them. One with nothing to purge is left unloaded.
+func TestBalancerLoadsAPartitionPastRetention(t *testing.T) {
+	f, balancer := newFencingFiler(t)
+	electBalancer(t, balancer)
+	leader, leaderAddr := startBroker(t, balancer.currentFiler)
+	f.put("/topics/test", &filer_pb.Entry{Name: "test", IsDirectory: true})
+	f.put(fenceTestTopic.Dir(), &filer_pb.Entry{Name: fenceTestTopic.Name, IsDirectory: true})
+	if err := balancer.fca.SaveTopicConfToFiler(fenceTestTopic, &mq_pb.ConfigureTopicResponse{
+		BrokerPartitionAssignments: []*mq_pb.BrokerPartitionAssignment{{Partition: fenceTestPartition.ToPbPartition(), LeaderBroker: leaderAddr, Epoch: 1}},
+		Retention:                  &mq_pb.TopicRetention{RetentionSeconds: 3600, Enabled: true},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	start := time.Date(2026, 11, 30, 10, 0, 0, 0, time.UTC)
+	newest := f.putLogFile(start.Add(2*time.Minute), 200, 299, now.Add(-2*time.Hour))
+
+	balancer.loadPartitionsPastRetention(context.Background())
+	if p := leader.localTopicManager.GetLocalPartition(fenceTestTopic, fenceTestPartition); p != nil {
+		t.Fatal("loaded a partition whose only file is the newest")
+	}
+
+	f.putLogFile(start, 0, 99, now.Add(-3*time.Hour))
+	f.putLogFile(start.Add(time.Minute), 100, 199, now.Add(-2*time.Hour))
+	balancer.loadPartitionsPastRetention(context.Background())
+	for deadline := time.Now().Add(10 * time.Second); !slices.Equal(f.partitionFiles(), []string{newest}); time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("files left %v, want %v", f.partitionFiles(), []string{newest})
+		}
+	}
+}
