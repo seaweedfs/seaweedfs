@@ -18,6 +18,7 @@ func TestCoverageOneTiBStoreStopsWithAnEmptyDirtyTail(t *testing.T) {
 		t.Fatal(err)
 	}
 	s.DisableAutoFlushForRecoveryTest()
+	s.HoldExtentDrainUntilChunkLayer()
 	t.Cleanup(func() { _ = s.Close() })
 	if _, err := s.Recover(); err != nil {
 		t.Fatal(err)
