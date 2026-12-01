@@ -348,3 +348,55 @@ func TestSupersededGenerationIsDropped(t *testing.T) {
 		t.Fatalf("leader loaded a superseded generation at epoch %d", p.Fence.Epoch)
 	}
 }
+
+// stalledLeader never answers an assignment, as a hung broker does.
+type stalledLeader struct {
+	*MessageQueueBroker
+}
+
+func (stalledLeader) AssignTopicPartitions(ctx context.Context, _ *mq_pb.AssignTopicPartitionsRequest) (*mq_pb.AssignTopicPartitionsResponse, error) {
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+// A leader that stops answering delays only its own generations: one pass still
+// hands a healthy leader its generation and returns within its deadline.
+func TestStalledLeaderDelaysOnlyItsOwnGenerations(t *testing.T) {
+	_, balancer := newFencingFiler(t)
+	electBalancer(t, balancer)
+	healthy, healthyAddr := startBroker(t, balancer.currentFiler, nil)
+	_, stalledAddr := startBroker(t, balancer.currentFiler, func(b *MessageQueueBroker) mq_pb.SeaweedMessagingServer {
+		return stalledLeader{b}
+	})
+	followerAddr, _ := startFollower(t, &MessageQueueBroker{})
+	stalledTopics := []topic.Topic{topic.NewTopic("test", "s1"), topic.NewTopic("test", "s2"), topic.NewTopic("test", "s3")}
+	for _, st := range stalledTopics {
+		stalled := &mq_pb.BrokerPartitionAssignment{Partition: fenceTestPartition.ToPbPartition(), LeaderBroker: stalledAddr, Epoch: 2}
+		if err := balancer.fca.SaveTopicConfToFiler(st, &mq_pb.ConfigureTopicResponse{BrokerPartitionAssignments: []*mq_pb.BrokerPartitionAssignment{stalled}}); err != nil {
+			t.Fatal(err)
+		}
+		balancer.pendingGenerations.add(st, stalled)
+	}
+	assignment := &mq_pb.BrokerPartitionAssignment{Partition: fenceTestPartition.ToPbPartition(), LeaderBroker: healthyAddr, FollowerBroker: followerAddr, Epoch: 2}
+	if err := balancer.fca.SaveTopicConfToFiler(fenceTestTopic, &mq_pb.ConfigureTopicResponse{BrokerPartitionAssignments: []*mq_pb.BrokerPartitionAssignment{assignment}}); err != nil {
+		t.Fatal(err)
+	}
+	balancer.pendingGenerations.add(fenceTestTopic, assignment)
+
+	defer func(timeout time.Duration) { generationPassTimeout = timeout }(generationPassTimeout)
+	generationPassTimeout = time.Second
+	started := time.Now()
+	balancer.deliverPendingGenerations(context.Background())
+	if took := time.Since(started); took > 3*time.Second {
+		t.Fatalf("one pass took %v", took)
+	}
+	healthy.accessLock.Lock()
+	p := healthy.localTopicManager.GetLocalPartition(fenceTestTopic, fenceTestPartition)
+	healthy.accessLock.Unlock()
+	if p == nil || p.Fence.Epoch != 2 || p.Follower != followerAddr {
+		t.Fatalf("healthy leader serves %+v after one pass", p)
+	}
+	if n := balancer.pendingGenerations.count(); n != len(stalledTopics) {
+		t.Fatalf("%d generations pending, want the stalled leader's %d", n, len(stalledTopics))
+	}
+}

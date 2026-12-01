@@ -180,41 +180,93 @@ func (s *pendingGenerations) count() int {
 	return len(s.byPartition)
 }
 
+// generationPassTimeout bounds one pass of handing generations to their leaders,
+// so a leader that stops answering holds up neither the others nor the repair loop.
+var generationPassTimeout = generationReportTimeout
+
+// generationSenders is how many leaders one pass hands generations to at once.
+const generationSenders = 8
+
 // deliverPendingGenerations hands each due generation to its leader, until the leader
-// takes it or topic.conf has moved past it.
+// takes it or topic.conf has moved past it. Each leader gets its partitions of a
+// topic in one request.
 func (b *MessageQueueBroker) deliverPendingGenerations(ctx context.Context) {
-	for _, g := range b.pendingGenerations.due(time.Now()) {
-		err := b.deliverGeneration(ctx, g.topic, g.assignment)
-		if err != nil {
-			glog.Warningf("hand topic %s partition %v epoch %d to %s: %v", g.topic, g.assignment.Partition, g.assignment.Epoch, g.assignment.LeaderBroker, err)
-		}
-		b.pendingGenerations.sent(g, err == nil || errors.Is(err, errGenerationSuperseded))
+	due := b.pendingGenerations.due(time.Now())
+	if len(due) == 0 {
+		return
 	}
+	ctx, cancel := context.WithTimeout(ctx, generationPassTimeout)
+	defer cancel()
+
+	// another balancer, or a reported broken pair, may have saved a newer generation meanwhile
+	confs := make(map[string]*mq_pb.ConfigureTopicResponse)
+	confErrs := make(map[string]error)
+	batches := make(map[string][]*pendingGeneration)
+	for _, g := range due {
+		key := g.topic.String()
+		conf, read := confs[key]
+		err := confErrs[key]
+		if !read && err == nil {
+			conf, err = b.fca.ReadTopicConfFromFiler(g.topic)
+			confs[key], confErrs[key] = conf, err
+		}
+		if err != nil && !errors.Is(err, filer_pb.ErrNotFound) {
+			glog.Warningf("read topic %s to hand over epoch %d: %v", g.topic, g.assignment.Epoch, err)
+			b.pendingGenerations.sent(g, false)
+			continue
+		}
+		if !b.isCurrentGeneration(conf, g.assignment) {
+			b.pendingGenerations.sent(g, true)
+			continue
+		}
+		batch := g.assignment.LeaderBroker + " " + key
+		batches[batch] = append(batches[batch], g)
+	}
+
+	senders := make(chan struct{}, generationSenders)
+	var wg sync.WaitGroup
+	for _, batch := range batches {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			err := ctx.Err()
+			select {
+			case senders <- struct{}{}:
+				err = b.sendGenerations(ctx, batch)
+				<-senders
+			case <-ctx.Done():
+			}
+			if err != nil {
+				glog.Warningf("hand topic %s epochs to %s: %v", batch[0].topic, batch[0].assignment.LeaderBroker, err)
+			}
+			for _, g := range batch {
+				b.pendingGenerations.sent(g, err == nil)
+			}
+		}()
+	}
+	wg.Wait()
 }
 
-var errGenerationSuperseded = errors.New("generation superseded")
-
-func (b *MessageQueueBroker) deliverGeneration(ctx context.Context, t topic.Topic, assignment *mq_pb.BrokerPartitionAssignment) error {
-	// another balancer, or a reported broken pair, may have saved a newer generation meanwhile
-	conf, err := b.fca.ReadTopicConfFromFiler(t)
-	if errors.Is(err, filer_pb.ErrNotFound) {
-		return errGenerationSuperseded
-	}
-	if err != nil {
-		return err
+func (b *MessageQueueBroker) isCurrentGeneration(conf *mq_pb.ConfigureTopicResponse, assignment *mq_pb.BrokerPartitionAssignment) bool {
+	if conf == nil {
+		return false
 	}
 	current := slices.IndexFunc(conf.BrokerPartitionAssignments, func(a *mq_pb.BrokerPartitionAssignment) bool {
 		return b.partitionsMatch(a.Partition, assignment.Partition)
 	})
-	if current < 0 || conf.BrokerPartitionAssignments[current].Epoch != assignment.Epoch {
-		return errGenerationSuperseded
+	return current >= 0 && conf.BrokerPartitionAssignments[current].Epoch == assignment.Epoch
+}
+
+// sendGenerations hands one leader its new generations of one topic.
+func (b *MessageQueueBroker) sendGenerations(ctx context.Context, batch []*pendingGeneration) error {
+	assignments := make([]*mq_pb.BrokerPartitionAssignment, 0, len(batch))
+	for _, g := range batch {
+		assignments = append(assignments, g.assignment)
 	}
-	ctx, cancel := context.WithTimeout(ctx, generationReportTimeout)
-	defer cancel()
-	return b.withBrokerClient(false, pb.ServerAddress(assignment.LeaderBroker), func(client mq_pb.SeaweedMessagingClient) error {
+	return b.withBrokerClient(false, pb.ServerAddress(batch[0].assignment.LeaderBroker), func(client mq_pb.SeaweedMessagingClient) error {
 		_, err := client.AssignTopicPartitions(ctx, &mq_pb.AssignTopicPartitionsRequest{
-			Topic:                      t.ToPbTopic(),
-			BrokerPartitionAssignments: []*mq_pb.BrokerPartitionAssignment{assignment},
+			Topic:                      batch[0].topic.ToPbTopic(),
+			BrokerPartitionAssignments: assignments,
 			IsLeader:                   true,
 		})
 		return err
