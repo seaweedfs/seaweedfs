@@ -10,7 +10,10 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/cluster"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3notification"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables"
 	"github.com/seaweedfs/seaweedfs/weed/security"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"github.com/seaweedfs/seaweedfs/weed/util/request_id"
@@ -99,6 +102,98 @@ func (s3a *S3ApiServer) sendNotificationTestEvents(r *http.Request, bucket strin
 	wg.Wait()
 	slices.Sort(failed)
 	return slices.Compact(failed)
+}
+
+// objectCommit is what a request committed to the filer, noted where the
+// commit happens, which can be far below the handler that publishes the event.
+type objectCommit struct {
+	mu      sync.Mutex
+	logTsNs int64
+	size    int64
+}
+
+type objectCommitKey struct{}
+
+// withObjectCommit gives r somewhere for noteObjectCommit to record into.
+func withObjectCommit(r *http.Request) (*http.Request, *objectCommit) {
+	commit := &objectCommit{}
+	return r.WithContext(context.WithValue(r.Context(), objectCommitKey{}, commit)), commit
+}
+
+// noteObjectCommit records a commit's filer stamp, 0 when the write path did
+// not return one, and the size of the object it committed.
+func noteObjectCommit(ctx context.Context, logTsNs, size int64) {
+	commit, _ := ctx.Value(objectCommitKey{}).(*objectCommit)
+	if commit == nil {
+		return
+	}
+	commit.mu.Lock()
+	defer commit.mu.Unlock()
+	commit.logTsNs = max(commit.logTsNs, logTsNs)
+	commit.size = size
+}
+
+func (c *objectCommit) noted() (logTsNs, size int64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.logTsNs, c.size
+}
+
+// publishObjectEvent publishes event once per rule of the bucket's
+// configuration that matches it, and waits for the acks within the
+// publisher's bound. It never fails the request: what is not acked stays
+// queued or is counted as dropped.
+func (s3a *S3ApiServer) publishObjectEvent(r *http.Request, event s3notification.Event) {
+	if s3a.notificationPublisher == nil {
+		return
+	}
+	config, errCode := s3a.getBucketConfig(event.Bucket)
+	if errCode != s3err.ErrNone || config.Notification == nil {
+		return
+	}
+	matches := config.Notification.Match(event.Name, event.Key)
+	if len(matches) == 0 {
+		return
+	}
+	event.Region = s3tables.DefaultRegion
+	event.BucketOwner = config.Owner
+	event.Principal = notificationPrincipal(r)
+	event.SourceIP = s3err.RemoteIP(r)
+	event.RequestID = request_id.GetFromRequest(r)
+	if event.LogTsNs == 0 {
+		// Write paths that do not return the filer's stamp take the gateway's
+		// clock, which orders one key's events only on this gateway.
+		event.LogTsNs = time.Now().UnixNano()
+	}
+	registry := s3a.notificationTargetRegistry()
+	messages := make([]s3notification.Message, 0, len(matches))
+	for _, match := range matches {
+		if _, ok := registry.Resolve(match.Target, event.Bucket); !ok {
+			glog.V(1).Infof("bucket %s notification rule %s: target %s no longer resolves", event.Bucket, match.ID, match.Target)
+			continue
+		}
+		value, err := event.Message(match.ID)
+		if err != nil {
+			glog.Errorf("bucket %s notification rule %s: %v", event.Bucket, match.ID, err)
+			continue
+		}
+		messages = append(messages, s3notification.Message{
+			Target: match.Target,
+			Key:    s3notification.MessageKey(event.Bucket, event.Key),
+			Value:  value,
+		})
+	}
+	s3a.notificationPublisher.Publish(r.Context(), messages)
+}
+
+func notificationPrincipal(r *http.Request) string {
+	if name := s3_constants.GetIdentityNameFromContext(r); name != "" {
+		return name
+	}
+	if account := r.Header.Get(s3_constants.AmzAccountId); account != "" {
+		return account
+	}
+	return s3_constants.AccountAnonymousId
 }
 
 // syncNotificationPublisher gives every target in reg a publisher worker.

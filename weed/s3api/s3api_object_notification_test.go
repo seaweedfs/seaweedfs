@@ -1,0 +1,298 @@
+package s3api
+
+import (
+	"bytes"
+	"context"
+	"crypto/md5"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"mime/multipart"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/gorilla/mux"
+	"github.com/seaweedfs/seaweedfs/weed/cluster"
+	"github.com/seaweedfs/seaweedfs/weed/pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/iam_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3notification"
+	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
+	"github.com/stretchr/testify/require"
+)
+
+// stampingFiler answers each commit with its log stamp, as a filer that
+// returns log_ts_ns does.
+type stampingFiler struct {
+	*ambiguousPutFiler
+	last atomic.Int64
+}
+
+func newStampingFiler(t *testing.T) *stampingFiler {
+	t.Helper()
+	return &stampingFiler{ambiguousPutFiler: &ambiguousPutFiler{
+		volume: startFakeVolumeServer(t),
+		apply:  true,
+		entries: map[string]*filer_pb.Entry{
+			"/buckets/b": {Name: "b", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}},
+		},
+	}}
+}
+
+func (f *stampingFiler) stamp() int64 {
+	return f.last.Add(1) + time.Date(2026, 11, 30, 0, 0, 0, 0, time.UTC).UnixNano()
+}
+
+func (f *stampingFiler) CreateEntry(ctx context.Context, req *filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error) {
+	resp, err := f.ambiguousPutFiler.CreateEntry(ctx, req)
+	if resp != nil && resp.Error == "" {
+		resp.LogTsNs = f.stamp()
+	}
+	return resp, err
+}
+
+func (f *stampingFiler) ObjectTransaction(ctx context.Context, req *filer_pb.ObjectTransactionRequest) (*filer_pb.ObjectTransactionResponse, error) {
+	resp, err := f.ambiguousPutFiler.ObjectTransaction(ctx, req)
+	if resp != nil && resp.Error == "" {
+		resp.LogTsNs = f.stamp()
+	}
+	return resp, err
+}
+
+func (f *stampingFiler) lastStamp() int64 {
+	return f.last.Load() + time.Date(2026, 11, 30, 0, 0, 0, 0, time.UTC).UnixNano()
+}
+
+const testObjectNotificationXML = `<NotificationConfiguration>
+  <QueueConfiguration><Id>created-in</Id><Queue>arn:aws:sqs:::raw</Queue><Event>s3:ObjectCreated:*</Event>
+    <Filter><S3Key><FilterRule><Name>prefix</Name><Value>in/</Value></FilterRule></S3Key></Filter></QueueConfiguration>
+  <QueueConfiguration><Id>puts</Id><Queue>arn:aws:sqs:::orders</Queue><Event>s3:ObjectCreated:Put</Event>
+    <Filter><S3Key><FilterRule><Name>prefix</Name><Value>out/</Value></FilterRule></S3Key></Filter></QueueConfiguration>
+  <QueueConfiguration><Id>removed</Id><Queue>arn:aws:sqs:::raw</Queue><Event>s3:ObjectRemoved:*</Event></QueueConfiguration>
+  <QueueConfiguration><Id>stale</Id><Queue>arn:aws:sqs:::removed-target</Queue><Event>s3:ObjectCreated:*</Event>
+    <Filter><S3Key><FilterRule><Name>prefix</Name><Value>stale/</Value></FilterRule></S3Key></Filter></QueueConfiguration>
+</NotificationConfiguration>`
+
+// withNotifications gives s3a bucket b with testObjectNotificationXML, the
+// test targets and a publisher that acks everything.
+func withNotifications(t *testing.T, s3a *S3ApiServer, config *BucketConfig) *fakeNotificationPublisher {
+	t.Helper()
+	parsed, err := s3notification.ParseConfiguration([]byte(testObjectNotificationXML))
+	require.NoError(t, err)
+	config.Name, config.Owner, config.Notification = "b", "owner-id", parsed
+	if s3a.bucketConfigCache == nil {
+		s3a.bucketConfigCache = NewBucketConfigCache(time.Minute)
+	}
+	s3a.bucketConfigCache.Set("b", config)
+	publisher := &fakeNotificationPublisher{}
+	s3a.notificationPublisher = publisher
+	require.NoError(t, s3a.loadNotificationTargetsFromBytes([]byte(testNotificationTargets)))
+	return publisher
+}
+
+// publishedRecords decodes each published message, keyed by configurationId.
+func publishedRecords(t *testing.T, publisher *fakeNotificationPublisher) map[string]s3notification.Record {
+	t.Helper()
+	records := map[string]s3notification.Record{}
+	for _, m := range publisher.published() {
+		var body s3notification.Records
+		require.NoError(t, json.Unmarshal(m.Value, &body))
+		require.Len(t, body.Records, 1)
+		record := body.Records[0]
+		key, err := url.QueryUnescape(record.S3.Object.Key)
+		require.NoError(t, err)
+		require.Equal(t, "b/"+key, string(m.Key), "message key")
+		records[record.S3.ConfigurationID] = record
+	}
+	return records
+}
+
+func TestPublishObjectEventToTheRuleItMatches(t *testing.T) {
+	s3a := &S3ApiServer{option: &S3ApiServerOption{}}
+	publisher := withNotifications(t, s3a, &BucketConfig{})
+
+	r := httptest.NewRequest(http.MethodPut, "/b/in/x", nil)
+	r.RemoteAddr = "10.0.3.17:5555"
+	r.Header.Set(s3_constants.AmzAccountId, "alice")
+	publish := func(name, key string, logTsNs int64) {
+		s3a.publishObjectEvent(r, s3notification.Event{Name: name, Bucket: "b", Key: key, Size: 5, ETag: "abc", LogTsNs: logTsNs})
+	}
+	publish(s3notification.EventObjectCreatedPut, "in/x", 42)
+	publish(s3notification.EventObjectCreatedPut, "out/x", 43)
+	publish(s3notification.EventObjectCreatedCopy, "out/y", 44)  // the out/ rule takes only Put
+	publish(s3notification.EventObjectCreatedPut, "stale/x", 45) // its target no longer resolves
+	publish(s3notification.EventObjectRemovedDelete, "out/x", 46)
+
+	targets := map[string]string{}
+	for _, m := range publisher.published() {
+		targets[string(m.Key)] += m.Target + " "
+	}
+	require.Equal(t, map[string]string{"b/in/x": "raw ", "b/out/x": "orders raw "}, targets)
+
+	records := publishedRecords(t, publisher)
+	require.Len(t, records, 3)
+	for id, want := range map[string]struct {
+		name, key string
+		sequencer int64
+	}{
+		"created-in": {"ObjectCreated:Put", "in/x", 42},
+		"puts":       {"ObjectCreated:Put", "out/x", 43},
+		"removed":    {"ObjectRemoved:Delete", "out/x", 46},
+	} {
+		record := records[id]
+		require.Equal(t, want.name, record.EventName, id)
+		require.Equal(t, want.key, record.S3.Object.Key, id)
+		require.Equal(t, s3notification.Sequencer(want.sequencer), record.S3.Object.Sequencer, id)
+		require.Equal(t, "us-east-1", record.AwsRegion)
+		require.Equal(t, "alice", record.UserIdentity.PrincipalID)
+		require.Equal(t, "10.0.3.17", record.RequestParameters["sourceIPAddress"])
+		require.Equal(t, "owner-id", record.S3.Bucket.OwnerIdentity.PrincipalID)
+	}
+}
+
+func TestPublishObjectEventWithoutAStampUsesTheGatewayClock(t *testing.T) {
+	s3a := &S3ApiServer{option: &S3ApiServerOption{}}
+	publisher := withNotifications(t, s3a, &BucketConfig{})
+	before := time.Now().UnixNano()
+	s3a.publishObjectEvent(httptest.NewRequest(http.MethodDelete, "/b/k", nil), s3notification.Event{
+		Name: s3notification.EventObjectRemovedDelete, Bucket: "b", Key: "k",
+	})
+	record := publishedRecords(t, publisher)["removed"]
+	require.GreaterOrEqual(t, record.S3.Object.Sequencer, s3notification.Sequencer(before))
+}
+
+func TestPublishObjectEventSkipsBucketsWithoutRules(t *testing.T) {
+	s3a := &S3ApiServer{option: &S3ApiServerOption{}, bucketConfigCache: NewBucketConfigCache(time.Minute)}
+	publisher := &fakeNotificationPublisher{}
+	s3a.notificationPublisher = publisher
+	s3a.bucketConfigCache.Set("plain", &BucketConfig{Name: "plain"})
+	s3a.publishObjectEvent(httptest.NewRequest(http.MethodPut, "/plain/k", nil), s3notification.Event{
+		Name: s3notification.EventObjectCreatedPut, Bucket: "plain", Key: "k",
+	})
+	require.Empty(t, publisher.published())
+}
+
+func TestNoteObjectCommitKeepsTheLatestStamp(t *testing.T) {
+	r, commit := withObjectCommit(httptest.NewRequest(http.MethodPut, "/b/k", nil))
+	noteObjectCommit(r.Context(), 20, 5)
+	noteObjectCommit(r.Context(), 10, 7)
+	logTsNs, size := commit.noted()
+	require.Equal(t, int64(20), logTsNs)
+	require.Equal(t, int64(7), size)
+
+	// A request that did not ask for it records nothing and does not panic.
+	noteObjectCommit(context.Background(), 1, 1)
+}
+
+func TestPutToFilerNotesTheCommitStamp(t *testing.T) {
+	util_http.InitGlobalHttpClient()
+	for _, routed := range []bool{false, true} {
+		filerImpl := newStampingFiler(t)
+		addr := startFakeFiler(t, filerImpl)
+		s3a := newPutTestServer(t, addr)
+		if routed {
+			s3a.objectWriteLockClient = cluster.NewLockClient(s3a.option.GrpcDialOption, addr)
+			s3a.objectWriteLockClient.SetRing([]pb.ServerAddress{addr}, 1)
+		}
+		r, commit := withObjectCommit(httptest.NewRequest(http.MethodPut, "/b/o", nil))
+		_, code, _ := s3a.putToFiler(r, "/buckets/b/o", strings.NewReader("hello world"), "b", "o", 1, 0, nil, false, "")
+		require.Equal(t, s3err.ErrNone, code)
+		logTsNs, size := commit.noted()
+		require.Equal(t, filerImpl.lastStamp(), logTsNs, "routed=%v", routed)
+		require.Equal(t, int64(len("hello world")), size)
+	}
+}
+
+func TestPutObjectHandlerPublishesObjectCreatedPut(t *testing.T) {
+	util_http.InitGlobalHttpClient()
+	filerImpl := newStampingFiler(t)
+	s3a := newPutTestServer(t, startFakeFiler(t, filerImpl))
+	s3a.iam = &IdentityAccessManagement{}
+	publisher := withNotifications(t, s3a, &BucketConfig{})
+
+	r := httptest.NewRequest(http.MethodPut, "/b/in/red%20flower.jpg", strings.NewReader("hello"))
+	r = mux.SetURLVars(r, map[string]string{"bucket": "b", "object": "in/red flower.jpg"})
+	w := httptest.NewRecorder()
+	s3a.PutObjectHandler(w, r)
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+
+	records := publishedRecords(t, publisher)
+	require.Len(t, records, 1)
+	sum := md5.Sum([]byte("hello"))
+	object := records["created-in"].S3.Object
+	require.Equal(t, "in/red+flower.jpg", object.Key)
+	require.Equal(t, int64(5), *object.Size)
+	require.Equal(t, hex.EncodeToString(sum[:]), object.ETag)
+	require.Equal(t, s3notification.Sequencer(filerImpl.lastStamp()), object.Sequencer)
+	require.Equal(t, "ObjectCreated:Put", records["created-in"].EventName)
+}
+
+func TestPutObjectHandlerDoesNotPublishAFailedWrite(t *testing.T) {
+	util_http.InitGlobalHttpClient()
+	filerImpl := newStampingFiler(t)
+	filerImpl.respError = "disk full"
+	s3a := newPutTestServer(t, startFakeFiler(t, filerImpl))
+	s3a.iam = &IdentityAccessManagement{}
+	publisher := withNotifications(t, s3a, &BucketConfig{})
+
+	r := httptest.NewRequest(http.MethodPut, "/b/in/x", strings.NewReader("hello"))
+	r = mux.SetURLVars(r, map[string]string{"bucket": "b", "object": "in/x"})
+	w := httptest.NewRecorder()
+	s3a.PutObjectHandler(w, r)
+	require.NotEqual(t, http.StatusOK, w.Code)
+	require.Empty(t, publisher.published())
+}
+
+func TestPostPolicyBucketHandlerPublishesObjectCreatedPost(t *testing.T) {
+	util_http.InitGlobalHttpClient()
+	filerImpl := newStampingFiler(t)
+	s3a := newPutTestServer(t, startFakeFiler(t, filerImpl))
+	s3a.iam = &IdentityAccessManagement{hashes: make(map[string]*sync.Pool), hashCounters: make(map[string]*int32)}
+	require.NoError(t, s3a.iam.loadS3ApiConfiguration(&iam_pb.S3ApiConfiguration{}))
+	s3a.bucketRegistry = NewBucketRegistry(s3a)
+	s3a.bucketRegistry.setMetadataCache(&BucketMetaData{Name: "b"})
+	publisher := withNotifications(t, s3a, &BucketConfig{})
+
+	now := time.Now().UTC()
+	policy := fmt.Sprintf(`{"expiration":"%s","conditions":[["eq","$key","in/post.txt"]]}`, now.Add(time.Hour).Format("2006-01-02T15:04:05.000Z"))
+	var buf bytes.Buffer
+	form := multipart.NewWriter(&buf)
+	for name, value := range map[string]string{
+		"key":              "in/post.txt",
+		"x-amz-credential": fmt.Sprintf("ANYKEY/%s/us-east-1/s3/aws4_request", now.Format(yyyymmdd)),
+		"x-amz-algorithm":  "AWS4-HMAC-SHA256",
+		"x-amz-date":       now.Format(iso8601Format),
+		"policy":           base64.StdEncoding.EncodeToString([]byte(policy)),
+		"x-amz-signature":  "00",
+	} {
+		require.NoError(t, form.WriteField(name, value))
+	}
+	file, err := form.CreateFormFile("file", "post.txt")
+	require.NoError(t, err)
+	_, err = file.Write([]byte("posted"))
+	require.NoError(t, err)
+	require.NoError(t, form.Close())
+
+	r := httptest.NewRequest(http.MethodPost, "/b", &buf)
+	r.Header.Set("Content-Type", form.FormDataContentType())
+	r = mux.SetURLVars(r, map[string]string{"bucket": "b"})
+	w := httptest.NewRecorder()
+	s3a.PostPolicyBucketHandler(w, r)
+	require.Equal(t, http.StatusNoContent, w.Code, w.Body.String())
+
+	records := publishedRecords(t, publisher)
+	require.Len(t, records, 1, "only the ObjectCreated:* rule matches a POST")
+	record := records["created-in"]
+	require.Equal(t, "ObjectCreated:Post", record.EventName)
+	require.Equal(t, int64(len("posted")), *record.S3.Object.Size)
+	require.Equal(t, s3notification.Sequencer(filerImpl.lastStamp()), record.S3.Object.Sequencer)
+}
