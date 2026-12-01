@@ -579,6 +579,29 @@ func TestLeaderReconnectingDuringTheScanGetsItsGeneration(t *testing.T) {
 	waitForGeneration(t, leader, 2, followerAddr)
 }
 
+// Handing a partition to a leader that is not connected to the balancer does not
+// make it look live, which would let assignments pick a broker the balancer cannot see.
+func TestAssigningToAnUnconnectedLeaderKeepsItOutOfTheLiveSet(t *testing.T) {
+	_, balancer := newFencingFiler(t)
+	electBalancer(t, balancer)
+	_, leaderAddr := startBroker(t, balancer.currentFiler, nil)
+
+	balancer.assignTopicPartitionsToBrokers(context.Background(), fenceTestTopic.ToPbTopic(), []*mq_pb.BrokerPartitionAssignment{
+		{Partition: fenceTestPartition.ToPbPartition(), LeaderBroker: leaderAddr, Epoch: 1},
+	}, true)
+	if balancer.PubBalancer.Brokers.Has(leaderAddr) {
+		t.Fatal("an assignment registered a broker that never connected")
+	}
+
+	stats := balancer.PubBalancer.AddBroker(leaderAddr)
+	balancer.assignTopicPartitionsToBrokers(context.Background(), fenceTestTopic.ToPbTopic(), []*mq_pb.BrokerPartitionAssignment{
+		{Partition: fenceTestPartition.ToPbPartition(), LeaderBroker: leaderAddr, Epoch: 1},
+	}, true)
+	if !stats.HoldsPartition(fenceTestTopic, fenceTestPartition) {
+		t.Fatal("a connected leader's assignment was not recorded")
+	}
+}
+
 // A broker that reconnects while its old stream is still ending is a new
 // connection to the handoff scan, which scans it again.
 func TestReconnectIsScannedAsANewConnection(t *testing.T) {

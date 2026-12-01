@@ -6,7 +6,6 @@ import (
 	"sync"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
-	"github.com/seaweedfs/seaweedfs/weed/mq/pub_balancer"
 	"github.com/seaweedfs/seaweedfs/weed/mq/topic"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/mq_pb"
@@ -92,14 +91,10 @@ func (b *MessageQueueBroker) assignTopicPartitionsToBrokers(ctx context.Context,
 						return fmt.Errorf("create topic %s %v on %s: %v", t, bpa.LeaderBroker, bpa.Partition, doCreateErr)
 					}
 				}
-				brokerStats, found := b.PubBalancer.Brokers.Get(bpa.LeaderBroker)
-				if !found {
-					brokerStats = pub_balancer.NewBrokerStats()
-					if !b.PubBalancer.Brokers.SetIfAbsent(bpa.LeaderBroker, brokerStats) {
-						brokerStats, _ = b.PubBalancer.Brokers.Get(bpa.LeaderBroker)
-					}
+				// only a broker's own connection registers it, so one not connected is not made to look live
+				if brokerStats, found := b.PubBalancer.Brokers.Get(bpa.LeaderBroker); found {
+					brokerStats.RegisterAssignment(t, bpa.Partition, isAdd)
 				}
-				brokerStats.RegisterAssignment(t, bpa.Partition, isAdd)
 				return nil
 			}); doCreateErr != nil {
 				glog.Errorf("create topic %s partition %+v on %s: %v", t, bpa.Partition, bpa.LeaderBroker, doCreateErr)
