@@ -64,18 +64,20 @@ const (
 )
 
 var (
-	miniOptions       MiniOptions
-	miniMasterOptions MasterOptions
-	miniFilerOptions  FilerOptions
-	miniS3Options     S3Options
-	miniWebDavOptions WebDavOption
-	miniAdminOptions  AdminOptions
+	miniOptions         MiniOptions
+	miniMasterOptions   MasterOptions
+	miniFilerOptions    FilerOptions
+	miniS3Options       S3Options
+	miniMqBrokerOptions MessageQueueBrokerOptions
+	miniWebDavOptions   WebDavOption
+	miniAdminOptions    AdminOptions
 	// Flags explicitly provided on the command line or via WEED_* env vars,
 	// captured before the saved options file is applied
 	explicitFlags                 map[string]bool
 	miniEnableWebDAV              *bool
 	miniWebDavAllowInsecureBind   *bool
 	miniEnableS3                  *bool
+	miniEnableMqBroker            *bool
 	miniEnableAdminUI             *bool
 	miniAdminWorkerBindIP         *string
 	miniS3IamReadOnly             *bool
@@ -348,7 +350,7 @@ var cmdMini = &Command{
 	Long: `start a complete SeaweedFS setup with all components optimized for small/dev use cases
 
 This command starts all components in one process (master, volume, filer,
-S3 gateway, WebDAV gateway, and Admin UI).
+S3 gateway with its message queue broker, WebDAV gateway, and Admin UI).
 
 All settings are optimized for small/dev use cases:
 - Volume size limit: auto configured based on disk space (64MB-1024MB)
@@ -378,6 +380,7 @@ After starting, you can access:
 - Iceberg Catalog: http://localhost:8181
 - WebDAV:          http://localhost:7333
 - Admin UI:        http://localhost:12535
+- MQ Broker:       localhost:17777 (gRPC; -mq.broker=false to turn off)
 
 S3 Access:
 The S3 endpoint is available at http://localhost:8333. For client
@@ -582,6 +585,13 @@ func initMiniS3Flags() {
 	// In mini mode, S3 uses the shared debug server started at line 681, not its own separate debug server
 	miniS3Options.debug = new(bool) // explicitly false
 	miniS3Options.debugPort = cmdMini.Flag.Int("s3.debug.port", 6060, "http port for debugging (unused in mini mode)")
+	miniEnableMqBroker = cmdMini.Flag.Bool("mq.broker", true, mqBrokerBesideS3Usage)
+	miniMqBrokerOptions.port = cmdMini.Flag.Int("mq.broker.port", defaultMqBrokerPort, "message queue broker gRPC listen port")
+}
+
+// miniRunsMqBroker reports whether mini starts the broker beside its S3 gateway.
+func miniRunsMqBroker() bool {
+	return *miniEnableS3 && *miniEnableMqBroker
 }
 
 // initMiniWebDAVFlags initializes WebDAV server flag options
@@ -967,6 +977,16 @@ func ensureAllPortsAvailableOnIP(bindIp string, listenOnLocalhost bool) error {
 			}{miniS3Options.portLance, "Lance", "s3.port.lance", nil, listenOnLocalhost})
 		}
 	}
+	if miniRunsMqBroker() {
+		// The broker port is itself gRPC; there is no derived port to reserve.
+		portConfigs = append(portConfigs, struct {
+			port      *int
+			name      string
+			flagName  string
+			grpcPtr   *int
+			localhost bool
+		}{miniMqBrokerOptions.port, "MQ Broker", "mq.broker.port", nil, listenOnLocalhost})
+	}
 	if *miniVector {
 		portConfigs = append(portConfigs, struct {
 			port      *int
@@ -1162,6 +1182,9 @@ func initializeGrpcPortsOnIP(bindIp string, listenOnLocalhost bool) map[int]bool
 		if miniS3Options.portLance != nil && *miniS3Options.portLance > 0 {
 			allocatedPorts[*miniS3Options.portLance] = true
 		}
+	}
+	if miniRunsMqBroker() {
+		allocatedPorts[*miniMqBrokerOptions.port] = true
 	}
 
 	if *miniVector {
@@ -1549,6 +1572,12 @@ func runMini(cmd *Command, args []string) bool {
 	miniS3Options.ip = miniIp
 	miniS3Options.bindIp = miniBindIp
 	miniS3Options.listenOnLocalhost = &listenOnLocalhost
+	miniS3Options.mqBroker = nil
+	if miniRunsMqBroker() {
+		miniS3Options.mqBroker = miniS3Options.brokerBeside(&miniMqBrokerOptions)
+		miniMqBrokerOptions.dataCenter = miniDataCenter
+		miniMqBrokerOptions.rack = miniRack
+	}
 	webDavBindIP := miniWebDavBindIP(*miniBindIp)
 	if *miniEnableWebDAV && webDavBindIP != *miniBindIp {
 		glog.Warningf("WebDAV has no authentication; binding it to %s instead of %s. Set [webdav.basic_auth] in security.toml, or use -webdav.allowInsecureBind to keep the network bind.", webDavBindIP, *miniBindIp)

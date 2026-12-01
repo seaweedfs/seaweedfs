@@ -1,0 +1,69 @@
+package command
+
+import (
+	"strconv"
+	"strings"
+	"testing"
+)
+
+func TestMqBrokerDefaultPortBelowEphemeralFloor(t *testing.T) {
+	if defaultMqBrokerPort >= linuxEphemeralPortFloor {
+		t.Fatalf("default broker port %d must stay below the ephemeral floor %d", defaultMqBrokerPort, linuxEphemeralPortFloor)
+	}
+	for _, c := range []struct {
+		name string
+		cmd  *Command
+		flag string
+	}{
+		{"mini", cmdMini, "mq.broker.port"},
+		{"s3", cmdS3, "mq.broker.port"},
+		{"server", cmdServer, "mq.broker.port"},
+		{"mq.broker", cmdMqBroker, "port"},
+	} {
+		flag := c.cmd.Flag.Lookup(c.flag)
+		if flag == nil {
+			t.Fatalf("%s: flag -%s not registered", c.name, c.flag)
+		}
+		if flag.DefValue != strconv.Itoa(defaultMqBrokerPort) {
+			t.Errorf("%s -%s default = %s, want %d", c.name, c.flag, flag.DefValue, defaultMqBrokerPort)
+		}
+	}
+	if flag := cmdMini.Flag.Lookup("mq.broker"); flag == nil || flag.DefValue != "true" {
+		t.Fatalf("mini -mq.broker should default to true, got %v", flag)
+	}
+}
+
+func TestMiniRunsMqBrokerOnlyBesideS3(t *testing.T) {
+	oldS3, oldBroker := *miniEnableS3, *miniEnableMqBroker
+	defer func() { *miniEnableS3, *miniEnableMqBroker = oldS3, oldBroker }()
+	for _, tc := range []struct {
+		s3, broker, want bool
+	}{
+		{true, true, true},
+		{true, false, false},
+		{false, true, false},
+		{false, false, false},
+	} {
+		*miniEnableS3, *miniEnableMqBroker = tc.s3, tc.broker
+		if got := miniRunsMqBroker(); got != tc.want {
+			t.Errorf("-s3=%v -mq.broker=%v: runs broker %v, want %v", tc.s3, tc.broker, got, tc.want)
+		}
+	}
+}
+
+// The broker port takes part in mini's port layout, so it cannot silently
+// share a port with another mini service.
+func TestMiniMqBrokerPortJoinsPortLayout(t *testing.T) {
+	oldS3, oldBroker, oldS3Port, oldBrokerPort, oldVector, oldFlags := *miniEnableS3, *miniEnableMqBroker, *miniS3Options.port, *miniMqBrokerOptions.port, *miniVector, explicitFlags
+	defer func() {
+		*miniEnableS3, *miniEnableMqBroker, *miniS3Options.port, *miniMqBrokerOptions.port, *miniVector, explicitFlags = oldS3, oldBroker, oldS3Port, oldBrokerPort, oldVector, oldFlags
+	}()
+	*miniEnableS3, *miniEnableMqBroker, *miniVector = true, true, false
+	*miniS3Options.port = 8333
+	*miniMqBrokerOptions.port = 8333
+	explicitFlags = map[string]bool{"s3.port": true, "mq.broker.port": true}
+	err := ensureAllPortsAvailableOnIP("127.0.0.1", false)
+	if err == nil || !strings.Contains(err.Error(), "shared by explicit flags s3.port and mq.broker.port") {
+		t.Fatalf("broker port conflict not rejected: %v", err)
+	}
+}
