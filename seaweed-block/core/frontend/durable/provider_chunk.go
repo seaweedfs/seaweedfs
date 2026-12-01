@@ -488,13 +488,14 @@ func (p *DurableProvider) newChunkLayer(ctx context.Context, volumeID string, h 
 	holder := p.chunkHolder(proj)
 	var inner storage.ChunkRemote
 	var layoutHead layout.Head
+	var cleanStop *storage.ChunkCleanStop
 	var err error
 	st, e := p.cfg.ChunkLayoutHeadFor(volumeID)
 	if e != nil {
 		return nil, e
 	}
 	sctx, scancel := context.WithTimeout(ctx, chunkAttachTimeout)
-	layoutHead, err = startLayoutRoot(sctx, ws, st, layout.HolderID{Epoch: proj.Epoch, Holder: holder})
+	layoutHead, cleanStop, err = startLayoutRoot(sctx, ws, st, layout.HolderID{Epoch: proj.Epoch, Holder: holder})
 	scancel()
 	if err != nil {
 		return nil, err
@@ -543,6 +544,7 @@ func (p *DurableProvider) newChunkLayer(ctx context.Context, volumeID string, h 
 		Epoch:               lin.epoch,
 		Holder:              holder,
 		FreshFromHead:       h.fresh,
+		CleanStop:           cleanStop,
 		CreatedThisStart:    h.fresh && h.createdThisStart,
 		ReadMissTimeout:     p.cfg.ChunkReadMissTimeout,
 		HydrationWorkers:    p.cfg.ChunkHydrationWorkers,

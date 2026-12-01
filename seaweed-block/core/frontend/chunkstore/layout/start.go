@@ -121,7 +121,30 @@ func Start(ctx context.Context, st StartStore, lease LeaseWait, line HolderID, l
 	// another lineage's claim or a higher published position after the
 	// read above refuses, never writes over the newer HEAD.
 	me := HolderID{Epoch: line.Epoch, Holder: line.Holder, ClaimID: local.ClaimID}
-	return RunClaim(ctx, st, lease, me, func(h Head) error { return startCheck(h, line, local) })
+	// The clean stop is judged on the very HEAD the claim's update is built
+	// on, never on the read above: each attempt reports its own, so the
+	// committing attempt's report is the last.
+	return RunClaim(ctx, st, lease, me, func(h Head) error {
+		if local.ReportCleanStop != nil {
+			local.ReportCleanStop(nil)
+		}
+		if err := startCheck(h, line, local); err != nil {
+			return err
+		}
+		if local.ReportCleanStop != nil {
+			local.ReportCleanStop(cleanStopOf(h, local.ClaimID))
+		}
+		return nil
+	})
+}
+
+// cleanStopOf is the clean stop h proves for the lineage claimID: h is a
+// committed, idle detach (DetachedBy) carrying claimID; nil otherwise.
+func cleanStopOf(h Head, claimID string) *CleanStop {
+	if !DetachedBy(h, HolderID{Epoch: h.Epoch, Holder: h.Holder, ClaimID: claimID}) {
+		return nil
+	}
+	return &CleanStop{Position: h.Position, ClaimID: h.ClaimID, Gen: h.Gen}
 }
 
 // startCheck refuses a local root that cannot start on h: an old copy of
