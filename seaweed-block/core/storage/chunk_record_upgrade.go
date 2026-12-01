@@ -163,6 +163,28 @@ func upgradeChunkRecordWith(ctx context.Context, s *WALStore, epoch uint64, prog
 	return removeLegacyPresence(presence)
 }
 
+// ChunkCleanStop is the proof of a clean stop that a start reads before its
+// claim: HEAD was a committed, idle detach of this root's lineage (ClaimID)
+// at Position. The claim makes HEAD live, so the proof is read before it.
+type ChunkCleanStop struct {
+	Position uint64
+	ClaimID  string
+}
+
+// upgradeSeed is what the clean-stop seed of the v1.0.x upgrade needs from
+// the attach: the proof (nil: none), the HEAD the layer attached to, and the
+// hash of a zero chunk (a chunk HEAD does not name).
+type upgradeSeed struct {
+	proof *ChunkCleanStop
+	head  chunkHead
+	zero  [32]byte
+}
+
+// upgradeChunkRecordSeeded is upgradeChunkRecordWith with a clean-stop seed.
+func upgradeChunkRecordSeeded(ctx context.Context, s *WALStore, epoch uint64, seed *upgradeSeed, progress func(uint64)) error {
+	return upgradeChunkRecordWith(ctx, s, epoch, progress)
+}
+
 // writeChunkRecordPagesFrom writes every page, valid through pos, with each
 // chunk's state from its coverage by the kernel's Rebuilt event.
 func writeChunkRecordPagesFrom(dir string, chunks, pos uint64, r ChunkCoverageReader, progress func(uint64)) error {
