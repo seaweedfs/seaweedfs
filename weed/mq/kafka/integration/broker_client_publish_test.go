@@ -26,6 +26,8 @@ type publishBroker struct {
 	// first returns the response stream n sends for its first data message,
 	// nil to ack normally, or hold=true to never answer it
 	first func(n int) (resp *mq_pb.PublishMessageResponse, hold bool)
+	// holdHello, when set, keeps stream n from answering its init
+	holdHello func(n int) bool
 
 	mu      sync.Mutex
 	streams int
@@ -80,6 +82,10 @@ func (b *publishBroker) PublishMessage(stream mq_pb.SeaweedMessaging_PublishMess
 	n := b.streams
 	b.streams++
 	b.mu.Unlock()
+	if b.holdHello != nil && b.holdHello(n) {
+		<-stream.Context().Done()
+		return nil
+	}
 	if b.notLeader {
 		return stream.Send(&mq_pb.PublishMessageResponse{ErrorCode: 6, Error: "not the leader for this partition"})
 	}
@@ -222,5 +228,29 @@ func TestPublishRecordFollowsPartitionLeader(t *testing.T) {
 	}
 	if got := leader.streamCount(); got != 1 {
 		t.Fatalf("leader saw %d publish streams, want 1", got)
+	}
+}
+
+func TestPublishRecordGivesUpOnASilentLeader(t *testing.T) {
+	broker := startPublishBroker(t, &publishBroker{holdHello: func(n int) bool { return n == 0 }})
+	bc := newPublishTestClient(t, broker.addr)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := publishKey(t, bc, ctx, 1)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("publish to a silent leader returned %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("publish outlived its deadline while the leader withheld its hello")
+	}
+	if offset, err := publishKey(t, bc, context.Background(), 2); err != nil || offset != 2 {
+		t.Fatalf("next publish: offset %d, err %v", offset, err)
 	}
 }

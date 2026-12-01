@@ -81,8 +81,11 @@ func (bc *BrokerClient) PublishRecordValue(ctx context.Context, topic string, pa
 func (bc *BrokerClient) publishData(ctx context.Context, topic string, partition int32, dataMsg *mq_pb.DataMessage) (*mq_pb.PublishMessageResponse, error) {
 	var session *BrokerPublisherSession
 	for {
+		if err := ctx.Err(); err != nil {
+			return nil, fmt.Errorf("context cancelled before publish: %w", err)
+		}
 		var err error
-		if session, err = bc.getOrCreatePublisher(topic, partition); err != nil {
+		if session, err = bc.getOrCreatePublisher(ctx, topic, partition); err != nil {
 			return nil, err
 		}
 		if session.Stream == nil {
@@ -167,7 +170,8 @@ func (bc *BrokerClient) dropPublisher(session *BrokerPublisherSession) {
 }
 
 // getOrCreatePublisher gets or creates a publisher stream for a topic-partition
-func (bc *BrokerClient) getOrCreatePublisher(topic string, partition int32) (*BrokerPublisherSession, error) {
+// ctx bounds only opening the stream; the session outlives the call.
+func (bc *BrokerClient) getOrCreatePublisher(ctx context.Context, topic string, partition int32) (*BrokerPublisherSession, error) {
 	key := fmt.Sprintf("%s-%d", topic, partition)
 
 	// Try to get existing publisher
@@ -227,6 +231,16 @@ func (bc *BrokerClient) getOrCreatePublisher(topic string, partition int32) (*Br
 
 	// Create the stream
 	streamCtx, cancel := context.WithCancel(bc.ctx)
+	stopSetupCancel := context.AfterFunc(ctx, cancel)
+	fail := func(err error) error {
+		stopSetupCancel()
+		cancel()
+		if ctx.Err() != nil {
+			return fmt.Errorf("context cancelled while opening publish stream: %w", ctx.Err())
+		}
+		bc.invalidatePartitionAssignment(topic)
+		return err
+	}
 	var stream mq_pb.SeaweedMessaging_PublishMessageClient
 	if leader == "" || pb.ServerAddress(leader).Equals(pb.ServerAddress(bc.brokerAddress)) {
 		stream, err = bc.client.PublishMessage(streamCtx)
@@ -238,9 +252,7 @@ func (bc *BrokerClient) getOrCreatePublisher(topic string, partition int32) (*Br
 		})
 	}
 	if err != nil {
-		cancel()
-		bc.invalidatePartitionAssignment(topic)
-		return nil, fmt.Errorf("%w: failed to create publish stream to %s: %v", ErrNotLeaderOrFollower, leader, err)
+		return nil, fail(fmt.Errorf("%w: failed to create publish stream to %s: %v", ErrNotLeaderOrFollower, leader, err))
 	}
 
 	// Send init message
@@ -257,21 +269,21 @@ func (bc *BrokerClient) getOrCreatePublisher(topic string, partition int32) (*Br
 			},
 		},
 	}); err != nil {
-		cancel()
-		bc.invalidatePartitionAssignment(topic)
-		return nil, fmt.Errorf("%w: failed to send init message: %v", ErrNotLeaderOrFollower, err)
+		return nil, fail(fmt.Errorf("%w: failed to send init message: %v", ErrNotLeaderOrFollower, err))
 	}
 
 	// Consume the "hello" message sent by broker after init
 	helloResp, err := stream.Recv()
 	if err != nil {
-		cancel()
-		bc.invalidatePartitionAssignment(topic)
-		return nil, fmt.Errorf("%w: failed to receive hello message: %v", ErrNotLeaderOrFollower, err)
+		return nil, fail(fmt.Errorf("%w: failed to receive hello message: %v", ErrNotLeaderOrFollower, err))
 	}
 	if kafkaErrorCode, errorMsg, _ := HandleBrokerResponse(helloResp); kafkaErrorCode != 0 {
+		stopSetupCancel()
 		cancel()
 		return nil, fmt.Errorf("broker init: %w", bc.brokerResponseError(topic, kafkaErrorCode, errorMsg))
+	}
+	if !stopSetupCancel() {
+		return nil, fmt.Errorf("context cancelled while opening publish stream: %w", ctx.Err())
 	}
 
 	session := &BrokerPublisherSession{
