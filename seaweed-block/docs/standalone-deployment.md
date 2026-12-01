@@ -869,6 +869,19 @@ must also match VOLUME; the eight-character directory suffix is not an identity
 check. Source and restore-target chunks are checked in their owners' canonical
 directories using each reference's full owner id.
 
+The default `--depth bindings` (also named `meta`) checks each distinct chunk's
+filer entry and its declared size against its owner's VOLUME geometry (including
+the final partial chunk), then checks the backing needle's existence and size
+using HTTP HEAD without downloading its body. A missing needle behind a present
+entry is MISSING. A successful replica is sufficient; when none succeeds,
+an operational failure makes the pass incomplete rather than proving absence. This does
+not detect same-size content damage; use `--depth data` for the hash check.
+SeaweedFS 4.53 reads only metadata for ordinary uncompressed 4 MiB needles on
+HEAD, but may read small needles internally. Roots and segments are still
+read and decoded, and shared immutable objects are checked once per pass.
+Inline filer entries are checked directly from the content returned by the
+lookup; they have no backing needle and require no needle HEAD.
+
 Verify is read-only: exit 0 means complete with no findings, 3 means complete
 with findings, 1 means incomplete, and 2 means invalid arguments. `--depth data`
 checks chunk hashes and requires an explicit timeout. `--orphans` only reports;

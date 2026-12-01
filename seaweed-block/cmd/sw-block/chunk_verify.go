@@ -37,7 +37,7 @@ func chunkVerify(args []string, stdout, stderr io.Writer) int {
 	fs.StringVar(&base, "chunk-path", defaultChunkPathCLI, "filer directory holding one directory per volume")
 	fs.StringVar(&snapshot, "snapshot", "", "unsupported: every snapshot HEAD names is always checked")
 	fs.BoolVar(&allSnapshots, "all-snapshots", false, "unsupported: every snapshot HEAD names is always checked")
-	fs.StringVar(&depth, "depth", "bindings", "meta or bindings: every named object exists; data: and every chunk's bytes hash to its name")
+	fs.StringVar(&depth, "depth", "bindings", "meta or bindings: named filer entries, sizes and needle HEAD; data: and every chunk's bytes hash to its name")
 	fs.BoolVar(&orphans, "orphans", false, "also report the volume's own names no reachable root names (report only)")
 	fs.IntVar(&concurrency, "concurrency", 1, "unsupported: chunks are read one at a time")
 	fs.Int64Var(&bytesPerSec, "bytes-per-sec", 0, "unsupported: chunk reads are not paced")

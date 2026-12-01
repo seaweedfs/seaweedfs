@@ -40,6 +40,9 @@ type VerifyOptions struct {
 	Depth      string   // DepthNames (default) or DepthFull
 	Orphans    bool     // also report unreachable own names (needs List)
 	List       List
+	// Stat checks a chunk's presence and size without reading its body.
+	// In-memory callers may omit it and supply those bytes through Fetch.
+	Stat func(ctx context.Context, p string, expectedSize uint64) (found bool, err error)
 }
 
 // Finding is one problem found at Path (relative to <base>).
@@ -66,13 +69,21 @@ type verifier struct {
 	res       VerifyResult
 	ownPool   map[string]bool // reachable own names, by path relative to the volume
 	ownMeta   map[string]bool
-	owners    map[string]ownerID // VOLUME id per chunk owner, read once
+	owners    map[string]ownerID      // VOLUME id per chunk owner, read once
+	checked   map[verifyChunkKey]bool // exact immutable chunk identities across all roots
+	geometry  map[string]Geometry
 	ownID     VolumeID
 }
 
 type ownerID struct {
 	id VolumeID
 	ok bool
+}
+
+type verifyChunkKey struct {
+	owner VolumeID
+	index uint64
+	hash  Hash
 }
 
 // Verify checks the canonical store directory vol under base; callers resolve
@@ -93,7 +104,7 @@ func Verify(ctx context.Context, base, vol string, fetch Fetch, opts VerifyOptio
 	if opts.Orphans && opts.List == nil {
 		return VerifyResult{}, errors.New("layout: verify orphans needs a list")
 	}
-	v := &verifier{base: base, vol: vol, fetch: fetch, opts: opts, ownPool: map[string]bool{}, ownMeta: map[string]bool{}, owners: map[string]ownerID{}}
+	v := &verifier{base: base, vol: vol, fetch: fetch, opts: opts, ownPool: map[string]bool{}, ownMeta: map[string]bool{}, owners: map[string]ownerID{}, checked: map[verifyChunkKey]bool{}, geometry: map[string]Geometry{}}
 	v.res.Complete = true
 	head, ok, err := v.head(ctx, vol)
 	if err != nil {
@@ -196,6 +207,7 @@ func (v *verifier) volumeID(ctx context.Context, vol string, report bool) (Volum
 		v.incomplete("VOLUME identity mismatch")
 		return VolumeID{}, false, nil
 	}
+	v.geometry[vol] = rec.Geometry
 	return rec.ID, true, nil
 }
 
@@ -321,6 +333,11 @@ func (v *verifier) chunks(ctx context.Context, r *Reader, seg Segment, count boo
 			v.find(FindIdentity, p, fmt.Sprintf("names owner %s id %s; its VOLUME has %s", ref.Owner, ref.OwnerID, map[bool]string{true: o.id.String(), false: "none"}[o.ok]))
 			continue
 		}
+		key := verifyChunkKey{owner: ref.OwnerID, index: ref.Chunk.Index, hash: ref.Chunk.Hash}
+		if v.checked[key] {
+			continue
+		}
+		v.checked[key] = true
 		if v.opts.Depth == DepthFull {
 			if _, err := r.get(ctx, dir, ref.Chunk.Path(), ref.Chunk.Hash); err != nil {
 				if err := v.classify(p, err); err != nil {
@@ -329,8 +346,27 @@ func (v *verifier) chunks(ctx context.Context, r *Reader, seg Segment, count boo
 			}
 			continue
 		}
-		_, ok, err := v.fetch(ctx, path.Join(v.base, p))
+		var expectedSize uint64
+		if v.opts.Stat != nil {
+			g := v.geometry[dir]
+			if ref.Chunk.Index > (g.SizeBytes-1)/g.ChunkBytes {
+				v.find(FindCorrupt, p, "chunk index is outside its owner's VOLUME geometry")
+				continue
+			}
+			expectedSize = min(g.ChunkBytes, g.SizeBytes-ref.Chunk.Index*g.ChunkBytes)
+		}
+		var ok bool
+		var err error
+		if v.opts.Stat != nil {
+			ok, err = v.opts.Stat(ctx, path.Join(v.base, p), expectedSize)
+		} else {
+			_, ok, err = v.fetch(ctx, path.Join(v.base, p))
+		}
 		if err != nil {
+			if errors.Is(err, ErrCorrupt) {
+				v.find(FindCorrupt, p, err.Error())
+				continue
+			}
 			return fmt.Errorf("layout: read %s: %w", p, err)
 		}
 		if !ok {
