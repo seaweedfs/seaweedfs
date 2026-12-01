@@ -172,7 +172,9 @@ func (f *Filer) DeleteEntryMetaAndData(ctx context.Context, p util.FullPath, isR
 			// the same, or a master that is down parks this handler indefinitely and
 			// every client retry behind it parks another
 			collectionCtx, cancelCollection := context.WithTimeout(context.WithoutCancel(ctx), collectionDeleteTimeout)
-			f.DoDeleteCollection(collectionCtx, collectionName)
+			if err := f.DoDeleteCollection(collectionCtx, collectionName); err != nil {
+				glog.Warningf("bucket %s is deleted but the deletion of its collection %s is not confirmed: %v", entry.Name(), collectionName, err)
+			}
 			cancelCollection()
 		}
 		// drop bucket-labeled series held by this process; the S3 gateway
@@ -198,7 +200,10 @@ func (f *Filer) doBatchDeleteFolderMetaAndData(ctx context.Context, entry *Entry
 	var chunksToDelete, fsyncChunksToDelete []*filer_pb.FileChunk
 	lastFileName := ""
 	includeLastFile := false
-	listedChildren := !isDeletingBucket || !f.Store.CanDropWholeBucket()
+	// A store that keeps each bucket apart drops a deleted bucket whole, so
+	// only a non-recursive delete lists it, to refuse one that has children.
+	dropsWholeBucket := isDeletingBucket && f.Store.CanDropWholeBucket()
+	listedChildren := !dropsWholeBucket || !isRecursive
 	if listedChildren {
 		for {
 			entries, _, err := f.ListDirectoryEntries(ctx, entry.FullPath, lastFileName, includeLastFile, PaginationSize, "", "", "")
@@ -263,9 +268,9 @@ func (f *Filer) doBatchDeleteFolderMetaAndData(ctx context.Context, entry *Entry
 
 	glog.V(3).InfofCtx(ctx, "deleting directory %v delete chunks: %v", entry.FullPath, shouldDeleteChunks)
 
-	// a non-recursive delete already proved the folder empty above, so sweeping the
-	// children now can only remove entries that raced in after that listing
-	if isRecursive || !listedChildren {
+	// a non-recursive delete proved the folder empty above and sweeps only to
+	// free an empty bucket the store keeps apart
+	if isRecursive || dropsWholeBucket {
 		if storeDeletionErr := f.Store.DeleteFolderChildren(ctx, entry.FullPath); storeDeletionErr != nil {
 			return fmt.Errorf("filer store delete: %w", storeDeletionErr)
 		}
@@ -336,11 +341,9 @@ func (f *Filer) bucketCollection(ctx context.Context, bucket string) (collection
 
 	// Rule-less writes outside buckets fall back to the filer's default
 	// collection, so a bucket resolving there shares it with them. The
-	// system metadata-log collection (when explicitly redirected via
-	// filer.options.metaLog.collection) is in the same boat: it backs internal
-	// log volumes, so a bucket that resolves there must never drop it
-	// either.
-	if collection == f.metaLogCollection {
+	// metadata-log collections back internal log volumes, and the default one
+	// can serve other filers even when this one logs elsewhere.
+	if collection == f.metaLogCollection || collection == defaultMetaLogCollection {
 		return ""
 	}
 	if f.metaLogTargetCollection != "" && collection == f.metaLogTargetCollection {

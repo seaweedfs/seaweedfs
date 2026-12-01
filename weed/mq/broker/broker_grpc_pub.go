@@ -2,15 +2,15 @@ package broker
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"math/rand/v2"
 	"net"
-	"sync/atomic"
-	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/mq/topic"
+	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/mq_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/schema_pb"
 	"google.golang.org/grpc/peer"
@@ -61,8 +61,7 @@ func (b *MessageQueueBroker) PublishMessage(stream mq_pb.SeaweedMessaging_Publis
 		return stream.Send(response)
 	}
 
-	currentBrokerAddress := fmt.Sprintf("%s:%d", b.option.Ip, b.option.Port)
-	if leaderBroker != currentBrokerAddress {
+	if !pb.ServerAddress(leaderBroker).Equals(b.option.BrokerAddress()) {
 		response.ErrorCode, response.Error = CreateBrokerError(BrokerErrorNotLeaderOrFollower, fmt.Sprintf("not the leader for this partition, leader is: %s", leaderBroker))
 		glog.V(1).Infof("rejecting publish request: not the leader for partition, leader is: %s", leaderBroker)
 		return stream.Send(response)
@@ -71,16 +70,35 @@ func (b *MessageQueueBroker) PublishMessage(stream mq_pb.SeaweedMessaging_Publis
 	// get or generate a local partition
 	t, p := topic.FromPbTopic(initMessage.Topic), topic.FromPbPartition(initMessage.Partition)
 	localTopicPartition, getOrGenErr := b.GetOrGenerateLocalPartition(t, p)
+	if localTopicPartition == nil && (getOrGenErr == nil || errors.Is(getOrGenErr, errFenceLost)) {
+		// the balancer named this broker from a newer topic.conf than the cached one
+		b.invalidateTopicCache(t)
+		localTopicPartition, getOrGenErr = b.GetOrGenerateLocalPartition(t, p)
+	}
+	if errors.Is(getOrGenErr, errFenceLost) {
+		response.ErrorCode, response.Error = CreateBrokerError(BrokerErrorNotLeaderOrFollower, getOrGenErr.Error())
+		return stream.Send(response)
+	}
+	if errors.Is(getOrGenErr, errGenerationEnded) {
+		response.ErrorCode, response.Error = CreateBrokerError(BrokerErrorGenerationEnded, getOrGenErr.Error())
+		return stream.Send(response)
+	}
 	if getOrGenErr != nil {
 		response.ErrorCode, response.Error = CreateBrokerError(BrokerErrorTopicNotFound, fmt.Sprintf("topic %v not found: %v", t, getOrGenErr))
 		glog.Errorf("topic %v not found: %v", t, getOrGenErr)
 		return stream.Send(response)
 	}
-
-	// connect to follower brokers
-	if followerErr := localTopicPartition.MaybeConnectToFollowers(initMessage, b.grpcDialOption); followerErr != nil {
-		response.ErrorCode, response.Error = CreateBrokerError(BrokerErrorFollowerConnectionFailed, followerErr.Error())
-		glog.Errorf("MaybeConnectToFollowers: %v", followerErr)
+	if localTopicPartition == nil {
+		// topic.conf does not name this broker, though the balancer just did
+		response.ErrorCode, response.Error = CreateBrokerError(BrokerErrorNotLeaderOrFollower, fmt.Sprintf("topic %v partition %v is not assigned to this broker", t, p))
+		return stream.Send(response)
+	}
+	if localTopicPartition.IsFenced() {
+		response.ErrorCode, response.Error = CreateBrokerError(BrokerErrorNotLeaderOrFollower, fmt.Sprintf("topic %v partition %v is fenced by another broker", t, p))
+		return stream.Send(response)
+	}
+	if replica := localTopicPartition.Replica; replica != nil && replica.Err() != nil {
+		response.ErrorCode, response.Error = CreateBrokerError(BrokerErrorGenerationEnded, fmt.Sprintf("topic %v partition %v: %v", t, p, replica.Err()))
 		return stream.Send(response)
 	}
 
@@ -89,59 +107,18 @@ func (b *MessageQueueBroker) PublishMessage(stream mq_pb.SeaweedMessaging_Publis
 	publisher := topic.NewLocalPublisher()
 	localTopicPartition.Publishers.AddPublisher(clientName, publisher)
 
-	// DISABLED: Periodic ack goroutine not needed with immediate per-message acks
-	// Immediate acks provide correct offset information for Kafka Gateway
-	var receivedSequence, acknowledgedSequence int64
-	var isClosed bool
-
-	if false {
-		ackInterval := int64(1)
-		if initMessage.AckInterval > 0 {
-			ackInterval = int64(initMessage.AckInterval)
-		}
-		go func() {
-			defer func() {
-				// println("stop sending ack to publisher", initMessage.PublisherName)
-			}()
-
-			lastAckTime := time.Now()
-			for !isClosed {
-				receivedSequence = atomic.LoadInt64(&localTopicPartition.AckTsNs)
-				if acknowledgedSequence < receivedSequence && (receivedSequence-acknowledgedSequence >= ackInterval || time.Since(lastAckTime) > 100*time.Millisecond) {
-					acknowledgedSequence = receivedSequence
-					response := &mq_pb.PublishMessageResponse{
-						AckTsNs: acknowledgedSequence,
-					}
-					if err := stream.Send(response); err != nil {
-						glog.Errorf("Error sending response %v: %v", response, err)
-					}
-					// Update acknowledged offset for this publisher
-					publisher.UpdateAckedOffset(acknowledgedSequence)
-					// println("sent ack", acknowledgedSequence, "=>", initMessage.PublisherName)
-					lastAckTime = time.Now()
-				} else {
-					time.Sleep(10 * time.Millisecond) // Reduced from 1s to 10ms for faster acknowledgments
-				}
-			}
-		}()
-	}
-
 	defer func() {
 		// remove the publisher
 		localTopicPartition.Publishers.RemovePublisher(clientName)
 		// Use topic-aware shutdown logic to prevent aggressive removal of system topics
 		if localTopicPartition.MaybeShutdownLocalPartitionForTopic(t.Name) {
-			b.localTopicManager.RemoveLocalPartition(t, p)
+			b.localTopicManager.RemoveLocalPartition(t, localTopicPartition)
 			glog.V(0).Infof("Removed local topic %v partition %v", initMessage.Topic, initMessage.Partition)
 		}
 	}()
 
 	// send a hello message
 	stream.Send(&mq_pb.PublishMessageResponse{})
-
-	defer func() {
-		isClosed = true
-	}()
 
 	// process each published messages
 	for {
@@ -179,16 +156,22 @@ func (b *MessageQueueBroker) PublishMessage(stream mq_pb.SeaweedMessaging_Publis
 		// The control message should still be sent to the follower
 		// to avoid timing issue when ack messages.
 
-		// Send to the local partition with offset assignment
-		t, p := topic.FromPbTopic(initMessage.Topic), topic.FromPbPartition(initMessage.Partition)
-
-		// Create offset assignment function for this partition
-		assignOffsetFn := func() (int64, error) {
-			return b.offsetManager.AssignOffset(t, p)
+		if localTopicPartition.IsFenced() {
+			response.ErrorCode, response.Error = CreateBrokerError(BrokerErrorNotLeaderOrFollower, fmt.Sprintf("topic %v partition %v is fenced by another broker", t, p))
+			return stream.Send(response)
 		}
 
-		// Use offset-aware publishing
-		assignedOffset, err := localTopicPartition.PublishWithOffset(dataMessage, assignOffsetFn)
+		assignedOffset, err := localTopicPartition.PublishWithOffset(dataMessage)
+		if replica := localTopicPartition.Replica; replica != nil {
+			// acked only once the follower holds it too
+			if err == nil {
+				err = replica.WaitAcked(assignedOffset)
+			}
+			if replicaErr := replica.Err(); replicaErr != nil {
+				response.ErrorCode, response.Error = CreateBrokerError(BrokerErrorGenerationEnded, fmt.Sprintf("topic %v partition %v: %v", t, p, replicaErr))
+				return stream.Send(response)
+			}
+		}
 		if err != nil {
 			return fmt.Errorf("topic %v partition %v publish error: %w", initMessage.Topic, initMessage.Partition, err)
 		}
@@ -266,6 +249,19 @@ func (b *MessageQueueBroker) GetPartitionRangeInfo(ctx context.Context, req *mq_
 
 	t := topic.FromPbTopic(req.Topic)
 	p := topic.FromPbPartition(req.Partition)
+
+	// A broker that no longer leads the partition would answer with its stale range.
+	localPartition, err := b.GetOrGenerateLocalPartition(t, p)
+	if err != nil {
+		return &mq_pb.GetPartitionRangeInfoResponse{
+			Error: fmt.Sprintf("partition not found: %v", err),
+		}, nil
+	}
+	if localPartition == nil {
+		return &mq_pb.GetPartitionRangeInfoResponse{
+			Error: "partition not found",
+		}, nil
+	}
 
 	// Get offset information from the broker's internal method
 	info, err := b.GetPartitionOffsetInfoInternal(t, p)

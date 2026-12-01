@@ -4,10 +4,13 @@ import (
 	"context"
 	"strconv"
 	"testing"
+	"time"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/metadata"
 
+	"github.com/seaweedfs/seaweedfs/weed/filer"
+	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 )
 
@@ -70,5 +73,31 @@ func TestListEntriesSnapshotBelowUnfinishedAndLaterStamps(t *testing.T) {
 	f.DoneMetaLogInflightForTest(laterTsNs)
 	if laterTsNs <= snapshotTsNs {
 		t.Fatalf("stamp %d issued after the listing is not above its snapshot %d", laterTsNs, snapshotTsNs)
+	}
+}
+
+// A peer on the same store commits writes this filer does not track in
+// flight. Until the peer's stream has delivered past a write's stamp, the
+// write may be missing from the store, so the snapshot must stay below the
+// peers' delivery watermark too, or the client drops the write's event.
+func TestListEntriesSnapshotBelowPeerWatermark(t *testing.T) {
+	store := newRenameTestStore()
+	store.entries["/dir"] = newDirectoryEntry("/dir", 100)
+	f := newRenameTestFiler(t, store)
+	fs := &FilerServer{filer: f, option: &FilerOption{DirListingLimit: 1000}}
+	ma := filer.NewMetaAggregator(f, "self:8888", nil)
+	f.MetaAggregator = ma
+	t.Cleanup(ma.Shutdown)
+	peer := pb.ServerAddress("peer:8888")
+	ma.TrackPeerForTesting(peer)
+	peerTsNs := time.Now().Add(-time.Second).UnixNano()
+	ma.ReportPeerWatermarksForTesting(peer, peerTsNs, peerTsNs)
+
+	stream := &captureListStream{}
+	if err := fs.ListEntries(&filer_pb.ListEntriesRequest{Directory: "/dir"}, stream); err != nil {
+		t.Fatalf("ListEntries: %v", err)
+	}
+	if snapshotTsNs := stream.snapshotTsNs(t); snapshotTsNs > peerTsNs {
+		t.Fatalf("snapshot %d is past the peer's delivery watermark %d", snapshotTsNs, peerTsNs)
 	}
 }

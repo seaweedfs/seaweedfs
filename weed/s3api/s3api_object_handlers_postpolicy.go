@@ -92,7 +92,7 @@ func (s3a *S3ApiServer) PostPolicyBucketHandler(w http.ResponseWriter, r *http.R
 	if s3a.iam.isEnabled() {
 		identity, errCode = s3a.iam.doesPolicySignatureMatch(r.Context(), formValues)
 		if errCode != s3err.ErrNone {
-			s3err.WriteErrorResponse(w, r, refineDenialForBucketName(r, identity, errCode))
+			s3err.WriteErrorResponse(w, r, s3a.iam.refineDenialForBucketName(r, identity, errCode))
 			return
 		}
 		if identity != nil {
@@ -170,14 +170,14 @@ func (s3a *S3ApiServer) PostPolicyBucketHandler(w http.ResponseWriter, r *http.R
 		return
 	}
 	if errCode := s3a.iam.AuthorizeObjectWrite(policyReq, identity, bucket, object); errCode != s3err.ErrNone {
-		s3err.WriteErrorResponse(w, r, refineDenialForBucketName(r, identity, errCode))
+		s3err.WriteErrorResponse(w, r, s3a.iam.refineDenialForBucketName(r, identity, errCode))
 		return
 	}
 	// An acl or x-amz-grant-* form field rides onto the upload as ACL headers,
 	// which the PUT path only applies under s3:PutObjectAcl.
 	if postRequestsAcl(r) {
 		if errCode := s3a.iam.AuthorizeObjectAclWrite(policyReq, identity, bucket, object); errCode != s3err.ErrNone {
-			s3err.WriteErrorResponse(w, r, refineDenialForBucketName(r, identity, errCode))
+			s3err.WriteErrorResponse(w, r, s3a.iam.refineDenialForBucketName(r, identity, errCode))
 			return
 		}
 	}

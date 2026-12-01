@@ -69,3 +69,17 @@ func encodeGeometryPoint(x, y float64) []byte {
 	binary.LittleEndian.PutUint64(b[8:], math.Float64bits(y))
 	return b
 }
+
+// decodeGeoPoint reads the (x, y) of a v3 geometry bound; false for anything
+// else.
+func decodeGeoPoint(b []byte) (x, y float64, ok bool) {
+	if len(b) < 16 {
+		return 0, 0, false
+	}
+	x = math.Float64frombits(binary.LittleEndian.Uint64(b))
+	y = math.Float64frombits(binary.LittleEndian.Uint64(b[8:]))
+	if math.IsNaN(x) || math.IsNaN(y) || math.IsInf(x, 0) || math.IsInf(y, 0) {
+		return 0, 0, false
+	}
+	return x, y, true
+}

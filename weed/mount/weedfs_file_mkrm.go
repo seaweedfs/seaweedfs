@@ -172,7 +172,7 @@ func (wfs *WFS) openExistingForCreate(ctx context.Context, in *fuse.CreateIn, en
 		return status
 	}
 	if in.Flags&syscall.O_TRUNC != 0 && in.Flags&fuse.O_ANYWRITE != 0 {
-		if code := wfs.truncateEntry(entryFullPath, entry); code != fuse.OK {
+		if code := wfs.truncateEntry(ctx, entryFullPath, entry); code != fuse.OK {
 			wfs.ReleaseHandle(openFh)
 			return code
 		}
@@ -290,13 +290,6 @@ func (wfs *WFS) Unlink(cancel <-chan struct{}, header *fuse.InHeader, name strin
 		}
 	}
 
-	// Before deleting from the filer, mark any draining async-flush handle
-	// as deleted and wait for it to complete.  Without this, the async flush
-	// can race with the filer delete and recreate the just-unlinked entry
-	// (the worker checks isDeleted, but it may have already passed that check
-	// before Unlink sets the flag).  By waiting here, any in-flight flush
-	// finishes first; even if it recreated the entry, the filer delete below
-	// will remove it again.
 	isHardLink := entry != nil && entry.Attributes != nil && len(entry.HardLinkId) > 0 && entry.HardLinkCounter > 1
 	var markedInode, deleteEpoch uint64
 	if inode, found := wfs.inodeToPath.GetInode(entryFullPath); found {
@@ -309,8 +302,6 @@ func (wfs *WFS) Unlink(cancel <-chan struct{}, header *fuse.InHeader, name strin
 			// Another link keeps the content, so a queued close publishes it.
 			wfs.waitForPendingAsyncFlush(context.Background(), markedInode)
 		}
-		deleteEpoch = wfs.markHandleDeleted(markedInode)
-		wfs.waitForPendingAsyncFlush(context.Background(), markedInode)
 	}
 
 	// first, ensure the filer store can correctly delete
@@ -324,11 +315,22 @@ func (wfs *WFS) Unlink(cancel <-chan struct{}, header *fuse.InHeader, name strin
 		IsDeleteData: true,
 		Signatures:   []int32{wfs.signature},
 	}
+	// The handle's flushes wait for the filer's answer under its flush lock
+	// and are marked only once the entry is gone: a flush skipped as unlinked
+	// before a delete the filer then refused loses its writes, and a close
+	// takes the handle with it.
+	markDeleted, unlockHandle := wfs.lockHandleForDelete(markedInode)
 	resp, err := wfs.streamDeleteEntry(context.Background(), deleteReq)
 	if err != nil {
+		unlockHandle()
 		glog.V(0).Infof("remove %s: %v", entryFullPath, err)
-		return fuse.OK
+		return fuse.EIO
 	}
+	deleteEpoch = markDeleted()
+	unlockHandle()
+	// A queued close that was waiting for the answer sees the mark; let it
+	// finish before the name is given up.
+	wfs.waitForPendingAsyncFlush(context.Background(), markedInode)
 
 	var event *filer_pb.SubscribeMetadataResponse
 	if resp != nil && resp.MetadataEvent != nil {
@@ -532,6 +534,32 @@ func (wfs *WFS) markHandleDeleted(inode uint64) uint64 {
 	return epoch
 }
 
+// handleDeleted reads the unlink mark under the handle's lock, which Unlink
+// sets it under while the delete is in flight.
+func (wfs *WFS) handleDeleted(fh *FileHandle) bool {
+	lock := wfs.fhLockTable.AcquireLock("handleDeleted", fh.fh, util.SharedLock)
+	defer wfs.fhLockTable.ReleaseLock(fh.fh, lock)
+	return fh.isDeleted
+}
+
+// lockHandleForDelete holds the flush lock of the inode's open handle over a
+// delete whose outcome is not known yet. mark flags the handle as
+// markHandleDeleted does, without taking the lock again.
+func (wfs *WFS) lockHandleForDelete(inode uint64) (mark func() uint64, unlock func()) {
+	fh, found := wfs.fhMap.FindFileHandle(inode)
+	if !found {
+		return func() uint64 { return 0 }, func() {}
+	}
+	fhActiveLock := wfs.fhLockTable.AcquireLock("Unlink", fh.fh, util.ExclusiveLock)
+	return func() uint64 {
+			fh.isDeleted = true
+			fh.deleteEpoch++
+			return fh.deleteEpoch
+		}, func() {
+			wfs.fhLockTable.ReleaseLock(fh.fh, fhActiveLock)
+		}
+}
+
 // markHandleReplaced marks the handle of a file another mount's rename
 // replaced, so its flush does not put the old content back over what took
 // the name. A file this mount created and has not published was never on the
@@ -617,24 +645,30 @@ func (wfs *WFS) asyncCreateEntry(dirFullPath util.FullPath, entry *filer_pb.Entr
 	}()
 }
 
-func (wfs *WFS) truncateEntry(entryFullPath util.FullPath, entry *filer_pb.Entry) fuse.Status {
+// truncateEntry empties the file as a conditional update: like an attribute
+// change it goes to the entry's write owner and, refused, is replayed on the
+// owner's entry. Written unconditionally to another filer, it dropped chunks
+// that a write already accepted by the owner put back.
+func (wfs *WFS) truncateEntry(ctx context.Context, entryFullPath util.FullPath, entry *filer_pb.Entry) fuse.Status {
 	if entry == nil {
 		return fuse.EIO
 	}
-	if entry.Attributes == nil {
-		entry.Attributes = &filer_pb.FuseAttributes{}
-	}
-
-	entry.Content = nil
-	entry.Chunks = nil
-	entry.Attributes.FileSize = 0
-	truncNow := time.Now()
-	entry.Attributes.Mtime = truncNow.Unix()
-	entry.Attributes.MtimeNs = int32(truncNow.Nanosecond())
-	entry.Attributes.Ctime = truncNow.Unix()
-	entry.Attributes.CtimeNs = int32(truncNow.Nanosecond())
-
-	if code := wfs.saveEntry(entryFullPath, entry); code != fuse.OK {
+	truncated, code := wfs.saveEntryAttributes(ctx, entryFullPath, entry, 0, func(next *filer_pb.Entry) fuse.Status {
+		if next.Attributes == nil {
+			next.Attributes = &filer_pb.FuseAttributes{}
+		}
+		next.Content = nil
+		next.Chunks = nil
+		next.Attributes.FileSize = 0
+		clearS3Encryption(next)
+		truncNow := time.Now()
+		next.Attributes.Mtime = truncNow.Unix()
+		next.Attributes.MtimeNs = int32(truncNow.Nanosecond())
+		next.Attributes.Ctime = truncNow.Unix()
+		next.Attributes.CtimeNs = int32(truncNow.Nanosecond())
+		return fuse.OK
+	}, func(live, acked *filer_pb.Entry) {})
+	if code != fuse.OK {
 		return code
 	}
 
@@ -643,8 +677,8 @@ func (wfs *WFS) truncateEntry(entryFullPath util.FullPath, entry *filer_pb.Entry
 		if fh, fhFound := wfs.fhMap.FindFileHandle(inode); fhFound {
 			fhActiveLock := fh.wfs.fhLockTable.AcquireLock("truncateEntry", fh.fh, util.ExclusiveLock)
 			fh.ResetDirtyPages()
-			fh.SetEntry(entry)
-			fh.setAuthoritativeBase(proto.Clone(entry).(*filer_pb.Entry))
+			fh.SetEntry(truncated)
+			fh.setAuthoritativeBase(proto.Clone(truncated).(*filer_pb.Entry))
 			fh.wfs.fhLockTable.ReleaseLock(fh.fh, fhActiveLock)
 		}
 	}

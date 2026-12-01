@@ -1,7 +1,6 @@
 package s3tables
 
 import (
-	"context"
 	"encoding/json"
 	"fmt"
 	"net/http/httptest"
@@ -24,7 +23,7 @@ func runUnauthorizedRequest(t *testing.T, m *Manager, fs *s3tablestest.MemFiler,
 	body, err := json.Marshal(input)
 	require.NoError(t, err)
 	identity := &testIdentity{Name: "attacker", Account: &testIdentityAccount{Id: "attacker"}, Actions: []string{"Read"}}
-	ctx := s3_constants.SetIdentityInContext(context.Background(), identity)
+	ctx := s3_constants.SetIdentityInContext(assignedCtx(), identity)
 	req, err := newManagerRequest(ctx, operation, body, "attacker")
 	require.NoError(t, err)
 
@@ -114,7 +113,7 @@ func TestTableAuthorizationDenialMatchesMissing(t *testing.T) {
 
 func TestDeleteTableAuthorizedVersionMismatchStillConflicts(t *testing.T) {
 	fs, manager := startRenameManager(t)
-	err := manager.Execute(context.Background(), NewManagerClient(fs.Client), "DeleteTable", &DeleteTableRequest{
+	err := manager.Execute(assignedCtx(), NewManagerClient(fs.Client), "DeleteTable", &DeleteTableRequest{
 		TableBucketARN: mustBucketARN(t),
 		Namespace:      []string{"ns"},
 		Name:           "t",
@@ -134,7 +133,7 @@ func runRequestAs(t *testing.T, m *Manager, fs *s3tablestest.MemFiler, operation
 	body, err := json.Marshal(input)
 	require.NoError(t, err)
 	identity := &testIdentity{Name: "reader", Account: &testIdentityAccount{Id: "reader"}, Actions: actions}
-	ctx := s3_constants.SetIdentityInContext(context.Background(), identity)
+	ctx := s3_constants.SetIdentityInContext(assignedCtx(), identity)
 	req, err := newManagerRequest(ctx, operation, body, "reader")
 	require.NoError(t, err)
 
@@ -405,4 +404,32 @@ func TestCreateTableDenialMatchesMissingNamespace(t *testing.T) {
 			assert.Equal(t, ErrCodeNoSuchNamespace, resp.Type)
 		})
 	}
+}
+
+// A CreateTable of a name that exists answers the existing table only to a
+// caller who may read it (create-if-not-exists); a caller who may only create
+// is told the name is taken, and nothing about the table (its location).
+func TestCreateExistingTableAnswersOnlyAReaderWithIt(t *testing.T) {
+	fs, manager := startRenameManager(t)
+	manager.SetTrusted(false)
+	manager.SetDefaultAllow(false)
+	request := &CreateTableRequest{TableBucketARN: mustBucketARN(t), Namespace: []string{"ns"}, Name: "t", Format: FormatIceberg}
+
+	got := runRequestAs(t, manager, fs, "CreateTable", request, []string{"s3tables:CreateTable"})
+	assert.Equal(t, 409, got.status)
+	assert.Equal(t, ErrCodeTableAlreadyExists, got.body.Type)
+	assert.NotContains(t, got.body.Message, "metadata", "the refusal names no location")
+
+	// positive control: a reader gets the existing table
+	body, err := json.Marshal(request)
+	require.NoError(t, err)
+	identity := &testIdentity{Name: "reader", Account: &testIdentityAccount{Id: "reader"}, Actions: []string{"s3tables:CreateTable", "s3tables:GetTable"}}
+	req, err := newManagerRequest(s3_constants.SetIdentityInContext(assignedCtx(), identity), "CreateTable", body, "reader")
+	require.NoError(t, err)
+	recorder := httptest.NewRecorder()
+	manager.handler.HandleRequest(recorder, req, NewManagerClient(fs.Client))
+	require.Equal(t, 200, recorder.Code, recorder.Body.String())
+	var created CreateTableResponse
+	require.NoError(t, json.NewDecoder(recorder.Body).Decode(&created))
+	assert.Equal(t, "s3://"+renameTestBucket+"/ns/t/metadata/v3.metadata.json", created.MetadataLocation)
 }

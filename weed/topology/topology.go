@@ -51,6 +51,7 @@ type Topology struct {
 	volumeSizeLimit          uint64
 	replicationAsMin         bool
 	maxWritableVolumes       int
+	degradedGrown            atomic.Bool // set once a volume was grown degraded, see volume_growth_degraded.go
 	vacuumDisabledByOperator atomic.Bool // true when operator manually disables vacuum
 	vacuumDisabledByPlugin   atomic.Bool // true when disabled by the vacuum plugin monitor
 	adminServerConnectedFunc func() bool // optional callback to check admin server presence
@@ -73,6 +74,7 @@ type Topology struct {
 
 	topologyId     string
 	topologyIdLock sync.RWMutex
+	startedAt      atomic.Int64
 
 	lastLeaderChangeTime     time.Time
 	hadVolumesAtLeaderChange bool
@@ -91,6 +93,7 @@ type Topology struct {
 	lastPersistedMaxVolumeId  atomic.Uint32
 	lastPersistedTopologyId   atomic.Value
 	lastPersistedGrowthFrozen atomic.Bool
+	lastPersistedStartedAt    atomic.Int64
 
 	// growthFrozenState packs the freeze flag and its generation into one
 	// value: 0 = unfrozen, -1 = frozen without a recorded instant (entries
@@ -707,6 +710,11 @@ const DefaultNeedleSizeEstimate uint64 = 1024 * 1024 // 1 MB
 func (t *Topology) PickForWrite(requestedCount uint64, option *VolumeGrowOption, volumeLayout *VolumeLayout, expectedDataSize uint64) (fileId string, count uint64, volumeLocationList *VolumeLocationList, shouldGrow bool, err error) {
 	var vid needle.VolumeId
 	vid, count, volumeLocationList, shouldGrow, err = volumeLayout.PickForWrite(requestedCount, option)
+	// Its volumes are about to be deleted: a write placed there is lost, and a
+	// grow queued for it would recreate the collection after the delete.
+	if c, found := t.FindCollection(option.Collection); found && c.isDeleting() {
+		return "", 0, nil, false, fmt.Errorf("collection %q is being deleted", option.Collection)
+	}
 	if err != nil {
 		return "", 0, nil, shouldGrow, fmt.Errorf("failed to find writable volumes for collection:%s replication:%s ttl:%s error: %v", option.Collection, option.ReplicaPlacement.String(), option.Ttl.String(), err)
 	}
@@ -814,7 +822,11 @@ func (t *Topology) ListCollections(includeNormalVolumes, includeEcVolumes bool) 
 
 	if includeNormalVolumes {
 		for _, c := range t.collectionMap.Items() {
-			found[c.(*Collection).Name] = true
+			// A grow request publishes its collection before its first volume
+			// registers, and one that fails leaves it empty.
+			if len(c.(*Collection).GetAllVolumeLayouts()) > 0 {
+				found[c.(*Collection).Name] = true
+			}
 		}
 	}
 
@@ -870,7 +882,7 @@ func (t *Topology) DeleteLayout(collectionName string, rp *super_block.ReplicaPl
 	}
 	collection.DeleteVolumeLayout(rp, ttl, diskType)
 	if len(collection.storageType2VolumeLayout.Items()) == 0 {
-		t.DeleteCollection(collectionName)
+		t.deleteEmptyCollection(collection)
 	}
 }
 
@@ -1314,6 +1326,21 @@ func (t *Topology) ListDCAndRacks() (dcs map[NodeId][]NodeId) {
 	return dcs
 }
 
+func (t *Topology) DefaultPlacementStandsOut(dcName, rackName string) bool {
+	if dcName != DefaultDataCenter && rackName != DefaultRack {
+		return false
+	}
+	dcRacks := make(map[string][]string)
+	for dc, racks := range t.ListDCAndRacks() {
+		names := make([]string, 0, len(racks))
+		for _, r := range racks {
+			names = append(names, string(r))
+		}
+		dcRacks[string(dc)] = names
+	}
+	return DefaultPlacementStandsOut(dcName, rackName, dcRacks)
+}
+
 func (t *Topology) SyncDataNodeRegistration(volumes []*master_pb.VolumeInformationMessage, dn *DataNode) (newVolumes, deletedVolumes, changedVolumes []storage.VolumeInfo) {
 	// convert into in memory struct storage.VolumeInfo
 	volumeInfos := make([]storage.VolumeInfo, 0, len(volumes))
@@ -1585,6 +1612,21 @@ func (t *Topology) SetTopologyId(topologyId string) {
 	if t.topologyId != topologyId {
 		glog.Fatalf("Split-brain detected! Current TopologyId is %s, but received %s. Stopping to prevent data corruption.", t.topologyId, topologyId)
 	}
+}
+
+// GetStartedAt returns when the cluster started, in unix seconds, or 0 if not
+// recorded yet.
+func (t *Topology) GetStartedAt() int64 {
+	return t.startedAt.Load()
+}
+
+// SetStartedAt records when the cluster started. Zero is ignored; otherwise
+// the latest value applied wins, so every master follows the raft log.
+func (t *Topology) SetStartedAt(startedAt int64) {
+	if startedAt <= 0 || t.startedAt.Swap(startedAt) == startedAt {
+		return
+	}
+	glog.V(0).Infof("cluster StartedAt: %s", time.Unix(startedAt, 0).UTC().Format(time.RFC3339))
 }
 
 func (t *Topology) SetGrowthFreezeConfig(freezeOnMismatch bool, recoveryWait time.Duration) {
@@ -1995,6 +2037,8 @@ func (t *Topology) SetMaxVolumeIdFile(file string) {
 		t.lastPersistedGrowthFrozen.Store(*cmd.GrowthFrozen)
 		t.SetGrowthFrozen(*cmd.GrowthFrozen, cmd.GrowthFrozenAt, 0)
 	}
+	t.lastPersistedStartedAt.Store(cmd.StartedAt)
+	t.SetStartedAt(cmd.StartedAt)
 }
 
 // PersistMaxVolumeId writes the bound to the mirror file. Called by the
@@ -2003,21 +2047,27 @@ func (t *Topology) SetMaxVolumeIdFile(file string) {
 func (t *Topology) PersistMaxVolumeId(vid needle.VolumeId) error {
 	topoId := t.GetTopologyId()
 	frozen, frozenAt := t.GrowthFreezeState()
+	startedAt := t.GetStartedAt()
 	mirrored := func() bool {
-		return t.lastPersistedMaxVolumeId.Load() >= uint32(vid) && t.lastPersistedTopologyId.Load() == topoId && t.lastPersistedGrowthFrozen.Load() == frozen
+		return t.lastPersistedMaxVolumeId.Load() >= uint32(vid) && t.lastPersistedTopologyId.Load() == topoId && t.lastPersistedGrowthFrozen.Load() == frozen && t.lastPersistedStartedAt.Load() == startedAt
 	}
 	if mirrored() {
 		return nil
 	}
 	t.maxVolumeIdFileLock.Lock()
 	defer t.maxVolumeIdFileLock.Unlock()
+	startedAt = t.GetStartedAt()
 	if mirrored() {
 		return nil
+	}
+	if persisted := needle.VolumeId(t.lastPersistedMaxVolumeId.Load()); persisted > vid {
+		vid = persisted
 	}
 	if t.maxVolumeIdFile == "" {
 		t.lastPersistedMaxVolumeId.Store(uint32(vid))
 		t.lastPersistedTopologyId.Store(topoId)
 		t.lastPersistedGrowthFrozen.Store(frozen)
+		t.lastPersistedStartedAt.Store(startedAt)
 		return nil
 	}
 	cmd := NewMaxVolumeIdCommand(vid, topoId)
@@ -2025,6 +2075,7 @@ func (t *Topology) PersistMaxVolumeId(vid needle.VolumeId) error {
 	if frozen {
 		cmd.GrowthFrozenAt = frozenAt
 	}
+	cmd.StartedAt = startedAt
 	b, err := json.Marshal(cmd)
 	if err != nil {
 		return err
@@ -2054,5 +2105,6 @@ func (t *Topology) PersistMaxVolumeId(vid needle.VolumeId) error {
 	t.lastPersistedMaxVolumeId.Store(uint32(vid))
 	t.lastPersistedTopologyId.Store(topoId)
 	t.lastPersistedGrowthFrozen.Store(frozen)
+	t.lastPersistedStartedAt.Store(startedAt)
 	return nil
 }

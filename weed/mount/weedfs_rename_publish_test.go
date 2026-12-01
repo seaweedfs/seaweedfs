@@ -34,6 +34,9 @@ type renameRaceFiler struct {
 
 	holdCreateName               string
 	createArrived, createRelease chan struct{}
+
+	// failRenames refuses every rename, as a store that cannot write does.
+	failRenames bool
 }
 
 type renameRaceWrite struct {
@@ -134,6 +137,10 @@ func (s *renameRaceFiler) StreamRenameEntry(r *filer_pb.StreamRenameEntryRequest
 
 	oldPath, newPath := util.NewFullPath(r.OldDirectory, r.OldName), util.NewFullPath(r.NewDirectory, r.NewName)
 	s.mu.Lock()
+	if s.failRenames {
+		s.mu.Unlock()
+		return status.Error(codes.Internal, "store write failed")
+	}
 	moved := s.entries[oldPath]
 	if moved == nil {
 		s.mu.Unlock()
@@ -410,6 +417,50 @@ func TestFlushDuringRenamePublishesUnderNewName(t *testing.T) {
 	}
 	if fake.stored("/checkpoints/.tmpB") != nil {
 		t.Fatal("the flush recreated the old name")
+	}
+}
+
+// A close of the destination that lands while the filer decides a rename over
+// it must wait for the answer: skipped as replaced, its writes are gone when
+// the rename is refused.
+func TestCloseOfTargetDuringRefusedRenamePublishes(t *testing.T) {
+	wfs, fake, dirInode, finalInode := newRenameRaceWFS(t)
+	src := createDeferredFile(t, wfs, dirInode, ".tmpR")
+	if st := flushHandle(wfs, src); st != fuse.OK {
+		t.Fatalf("Flush source = %v, want OK", st)
+	}
+	wfs.ReleaseHandle(FileHandleId(src.Fh))
+	dst := createDeferredFile(t, wfs, finalInode, "r.bin")
+	if st := flushHandle(wfs, dst); st != fuse.OK {
+		t.Fatalf("Flush destination = %v, want OK", st)
+	}
+	fake.mu.Lock()
+	fake.failRenames = true
+	fake.mu.Unlock()
+	renameArrived, releaseRename := fake.holdRename(t)
+
+	renamed := make(chan fuse.Status, 1)
+	go func() { renamed <- renameFile(wfs, dirInode, finalInode, ".tmpR", "r.bin") }()
+	waitFor(t, "the rename reaching the filer", renameArrived)
+
+	markWritten(wfs, dst, 4096)
+	closed := make(chan fuse.Status, 1)
+	go func() {
+		st := flushHandle(wfs, dst)
+		wfs.ReleaseHandle(FileHandleId(dst.Fh))
+		closed <- st
+	}()
+	waitForHandleLockWaiter(t, "doFlush")
+	releaseRename()
+
+	if st := waitStatus(t, "Rename", renamed); st == fuse.OK {
+		t.Fatal("a rename the filer refused returned OK")
+	}
+	if st := waitStatus(t, "Close", closed); st != fuse.OK {
+		t.Fatalf("Close = %v, want OK", st)
+	}
+	if stored := fake.stored("/final/r.bin"); stored == nil || stored.GetAttributes().GetFileSize() != 4096 {
+		t.Fatalf("/final/r.bin = %v, want the closed size 4096", stored)
 	}
 }
 

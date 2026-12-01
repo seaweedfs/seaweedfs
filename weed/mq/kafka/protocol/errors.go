@@ -65,6 +65,7 @@ const (
 	ErrorCodeInvalidProducerIDMapping  int16 = 48
 	ErrorCodeInvalidTransactionTimeout int16 = 49
 	ErrorCodeConcurrentTransactions    int16 = 50
+	ErrorCodeKafkaStorageError         int16 = 56
 
 	// Connection and timeout errors
 	ErrorCodeConnectionRefused int16 = 60 // Custom for connection issues
@@ -191,6 +192,10 @@ var KafkaErrors = map[int16]ErrorInfo{
 	ErrorCodeInvalidRecord: {
 		Code: ErrorCodeInvalidRecord, Name: "INVALID_RECORD",
 		Description: "Invalid record", Retriable: false,
+	},
+	ErrorCodeKafkaStorageError: {
+		Code: ErrorCodeKafkaStorageError, Name: "KAFKA_STORAGE_ERROR",
+		Description: "Disk error when trying to access log file", Retriable: true,
 	},
 	ErrorCodeConnectionRefused: {
 		Code: ErrorCodeConnectionRefused, Name: "CONNECTION_REFUSED",

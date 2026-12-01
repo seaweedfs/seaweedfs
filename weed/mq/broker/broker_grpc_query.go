@@ -280,8 +280,7 @@ func (b *MessageQueueBroker) findBrokerForTopicPartition(topic *schema_pb.Topic,
 
 	if !b.isLockOwner() {
 		// Redirect to balancer to get topic broker assignments
-		balancerAddress := pb.ServerAddress(b.lockAsBalancer.LockOwner())
-		err = b.withBrokerClient(false, balancerAddress, func(client mq_pb.SeaweedMessagingClient) error {
+		err = b.withBalancerClient(func(client mq_pb.SeaweedMessagingClient) error {
 			lookupResp, err = client.LookupTopicBrokers(ctx, lookupReq)
 			return err
 		})

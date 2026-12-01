@@ -473,8 +473,8 @@ func (s3a *S3ApiServer) prepareMultipartCompletionState(r *http.Request, input *
 				stats.S3HandlerCounter.WithLabelValues(stats.ErrorCompletedEtagMismatch).Inc()
 				continue
 			}
-			if len(entry.Chunks) == 0 && partNumber != maxPartNo {
-				glog.Warningf("completeMultipartUpload %s empty chunks", entry.Name)
+			if filer.FileSize(entry) == 0 && partNumber != maxPartNo {
+				glog.Warningf("completeMultipartUpload %s empty part", entry.Name)
 				stats.S3HandlerCounter.WithLabelValues(stats.ErrorCompletedPartEmpty).Inc()
 				continue
 			}
@@ -545,15 +545,24 @@ func (s3a *S3ApiServer) prepareMultipartCompletionState(r *http.Request, input *
 			partStartOffset := offset
 			partETag := getEtagFromEntry(entry)
 
+			partSize := filer.FileSize(entry)
+			if partSize > uint64(math.MaxInt64-offset) {
+				return nil, nil, s3err.ErrEntityTooLarge
+			}
 			for _, chunk := range entry.GetChunks() {
-				finalChunk, chunkErr := completedMultipartChunk(chunk, offset, sses3Info)
+				if chunk.Offset < 0 || uint64(chunk.Offset) > partSize || chunk.Size > partSize-uint64(chunk.Offset) {
+					return nil, nil, s3err.ErrInternalError
+				}
+				// Keep part-local offsets for encryption metadata derivation;
+				// only the destination chunk's position is translated.
+				finalChunk, chunkErr := completedMultipartChunk(chunk, partStartOffset+chunk.Offset, sses3Info)
 				if chunkErr != nil {
 					glog.Errorf("completeMultipartUpload %s %s SSE-S3 chunk metadata error: %v", *input.Bucket, *input.UploadId, chunkErr)
 					return nil, nil, s3err.ErrInternalError
 				}
 				finalParts = append(finalParts, finalChunk)
-				offset += int64(chunk.Size)
 			}
+			offset = partStartOffset + int64(partSize)
 
 			partEndChunk := len(finalParts)
 			partBoundaries = append(partBoundaries, multipartPartBoundary{
@@ -567,6 +576,13 @@ func (s3a *S3ApiServer) prepareMultipartCompletionState(r *http.Request, input *
 
 			found = true
 		}
+	}
+	// GET refuses a non-empty object with no chunks, so a layout of holes only
+	// must not commit.
+	if len(finalParts) == 0 && offset > 0 {
+		glog.Warningf("completeMultipartUpload %s %s parts hold %d bytes of holes and no data", *input.Bucket, *input.UploadId, offset)
+		stats.S3HandlerCounter.WithLabelValues(stats.ErrorCompletedPartEmpty).Inc()
+		return nil, nil, s3err.ErrInvalidPart
 	}
 
 	// Compute the object checksum from per-part checksums if the upload was
@@ -1260,7 +1276,7 @@ func (s3a *S3ApiServer) removeUploadDir(bucket, uploadId, object string) s3err.E
 		glog.Errorf("bucket %s remove upload %s completed check: %v", bucket, uploadId, err)
 		return s3err.ErrInternalError
 	}
-	if completed {
+	if completed != nil {
 		if err := s3a.uploadFiler(bucket, object).rm(context.Background(), s3a.genUploadsFolder(bucket), uploadId, false, true); err != nil {
 			glog.V(1).Infof("bucket %s remove upload %s: %v", bucket, uploadId, err)
 			return s3err.ErrInternalError
@@ -1343,12 +1359,12 @@ func (s3a *S3ApiServer) uploadCommitPath(bucket, object string) (string, error) 
 	return dirName + "/" + entryName, nil
 }
 
-// uploadCompleted reports whether the upload assembled into an object: the
-// object entry, or any version file under <key>.versions, still carries the
-// upload id completion stamps on it.
-func (s3a *S3ApiServer) uploadCompleted(bucket, uploadId, objectKey string) (bool, error) {
+// uploadCompleted returns the object the upload assembled into: the object
+// entry, or the version file under <key>.versions, that still carries the
+// upload id completion stamps on it; nil when there is none.
+func (s3a *S3ApiServer) uploadCompleted(bucket, uploadId, objectKey string) (*filer_pb.Entry, error) {
 	if objectKey == "" {
-		return false, nil
+		return nil, nil
 	}
 	bucketDir := s3a.bucketDir(bucket)
 	name := path.Base(objectKey)
@@ -1360,25 +1376,25 @@ func (s3a *S3ApiServer) uploadCompleted(bucket, uploadId, objectKey string) (boo
 
 	entry, err := s3a.getObjectEntryRoutedByKey(bucket, objectKey)
 	if err != nil && !isFilerNotFound(err) {
-		return false, err
+		return nil, err
 	}
 	if entry != nil && string(entry.Extended[s3_constants.SeaweedFSUploadId]) == uploadId {
-		return true, nil
+		return entry, nil
 	}
 
 	versions, _, err := s3a.listObjectScopedEntriesRoutedByKey(bucket, objectKey, objectDir+"/"+name+s3_constants.VersionsFolder, "", "", false, math.MaxInt32)
 	if err != nil {
 		if isFilerNotFound(err) {
-			return false, nil
+			return nil, nil
 		}
-		return false, err
+		return nil, err
 	}
 	for _, version := range versions {
 		if string(version.Extended[s3_constants.SeaweedFSUploadId]) == uploadId {
-			return true, nil
+			return version, nil
 		}
 	}
-	return false, nil
+	return nil, nil
 }
 
 type ListMultipartUploadsResult struct {
@@ -1614,15 +1630,25 @@ type ListPartsResult struct {
 	XMLName xml.Name `xml:"http://s3.amazonaws.com/doc/2006-03-01/ ListPartsResult"`
 
 	// copied from s3.ListPartsOutput, the Parts is not converting to <Part></Part>
-	Bucket               *string    `type:"string"`
-	IsTruncated          *bool      `type:"boolean"`
-	Key                  *string    `min:"1" type:"string"`
-	MaxParts             *int64     `type:"integer"`
-	NextPartNumberMarker *int64     `type:"integer"`
-	PartNumberMarker     *int64     `type:"integer"`
-	Part                 []*s3.Part `locationName:"Part" type:"list" flattened:"true"`
-	StorageClass         *string    `type:"string" enum:"StorageClass"`
-	UploadId             *string    `type:"string"`
+	Bucket               *string          `type:"string"`
+	IsTruncated          *bool            `type:"boolean"`
+	Key                  *string          `min:"1" type:"string"`
+	MaxParts             *int64           `type:"integer"`
+	NextPartNumberMarker *int64           `type:"integer"`
+	PartNumberMarker     *int64           `type:"integer"`
+	Part                 []*ListPartsPart `locationName:"Part" type:"list" flattened:"true"`
+	StorageClass         *string          `type:"string" enum:"StorageClass"`
+	UploadId             *string          `type:"string"`
+	ChecksumAlgorithm    string           `xml:"ChecksumAlgorithm,omitempty"`
+	ChecksumType         string           `xml:"ChecksumType,omitempty"`
+}
+
+type ListPartsPart struct {
+	ChecksumResult
+	ETag         *string
+	LastModified *time.Time
+	PartNumber   *int64
+	Size         *int64
 }
 
 func (s3a *S3ApiServer) listObjectParts(input *s3.ListPartsInput) (output *ListPartsResult, code s3err.ErrorCode) {
@@ -1655,6 +1681,12 @@ func (s3a *S3ApiServer) listObjectParts(input *s3.ListPartsInput) (output *ListP
 		PartNumberMarker: input.PartNumberMarker, // the part number starts after this, exclusive
 		StorageClass:     aws.String("STANDARD"),
 	}
+	if pentry.Extended != nil {
+		output.ChecksumAlgorithm = checksumAlgorithmNameFromHeaderName(string(pentry.Extended[s3_constants.ExtChecksumAlgorithm]))
+		if output.ChecksumAlgorithm != "" {
+			output.ChecksumType = string(pentry.Extended[s3_constants.ExtChecksumType])
+		}
+	}
 
 	// part files are "%04d_<uuid>.part" (legacy "%04d.part"). '_' sorts after
 	// '.', so an exclusive start at "%04d.part" still returns the marker part
@@ -1683,11 +1715,14 @@ func (s3a *S3ApiServer) listObjectParts(input *s3.ListPartsInput) (output *ListP
 	for _, partNumber := range numbers {
 		entry := latest[partNumber]
 		partETag := getEtagFromEntry(entry)
-		part := &s3.Part{
+		part := &ListPartsPart{
 			PartNumber:   aws.Int64(int64(partNumber)),
 			LastModified: aws.Time(time.Unix(entry.Attributes.Mtime, 0).UTC()),
 			Size:         aws.Int64(int64(filer.FileSize(entry))),
 			ETag:         aws.String(partETag),
+		}
+		if entry.Extended != nil {
+			part.SetChecksum(string(entry.Extended[s3_constants.ExtChecksumAlgorithm]), string(entry.Extended[s3_constants.ExtChecksumValue]))
 		}
 		output.Part = append(output.Part, part)
 		glog.V(3).Infof("listObjectParts: Added part %d, size=%d, etag=%s",

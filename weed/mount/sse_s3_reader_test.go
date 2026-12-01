@@ -14,7 +14,7 @@ import (
 
 func gatewayReader(t *testing.T, bucketPath string, endpoints ...string) *SSES3Reader {
 	t.Helper()
-	reader, err := NewSSES3Reader(context.Background(), bucketPath, nil, nil)
+	reader, err := NewSSES3Reader(context.Background(), bucketPath, nil, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -38,6 +38,11 @@ func (store *LevelDB2Store) KvGet(ctx context.Context, key []byte) (value []byte
 	return
 }
 
+// KvBatchGet reads the keys one at a time: the reads are local.
+func (store *LevelDB2Store) KvBatchGet(ctx context.Context, keys [][]byte) (map[string][]byte, error) {
+	return filer.KvGetEach(ctx, store.KvGet, keys, 1)
+}
+
 func (store *LevelDB2Store) KvDelete(ctx context.Context, key []byte) (err error) {
 
 	partitionId := bucketKvKey(key, store.dbCount)

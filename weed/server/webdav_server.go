@@ -405,6 +405,8 @@ type WebDavFile struct {
 	reader           *filer.ChunkReadAt
 	bufWriter        *buffered_writer.BufferedWriteCloser
 	ctx              context.Context
+	created          bool  // this open created or replaced the entry, so a failed upload removes it
+	createdTsNs      int64 // commit stamp of that entry; a version another writer stored is kept
 }
 
 func NewWebDavFileSystem(option *WebDavOption) (webdav.FileSystem, error) {
@@ -413,7 +415,7 @@ func NewWebDavFileSystem(option *WebDavOption) (webdav.FileSystem, error) {
 	cacheDir := path.Join(option.CacheDir, cacheUniqueId)
 
 	os.MkdirAll(cacheDir, os.FileMode(0755))
-	chunkCache := chunk_cache.NewTieredChunkCache(256, cacheDir, option.CacheSizeMB, 1024*1024)
+	chunkCache := chunk_cache.NewTieredChunkCache(256, cacheDir, option.CacheSizeMB, 1024*1024, nil)
 	t := &WebDavFileSystem{
 		option:     option,
 		chunkCache: chunkCache,
@@ -424,7 +426,9 @@ func NewWebDavFileSystem(option *WebDavOption) (webdav.FileSystem, error) {
 	// a volume's locations, so a read that failed against every cached location
 	// looks the volume up again instead of retrying a server that has moved or
 	// died.
-	t.filerClient = wdclient.NewFilerClient([]pb.ServerAddress{option.Filer}, option.GrpcDialOption, "")
+	t.filerClient = wdclient.NewFilerClient([]pb.ServerAddress{option.Filer}, option.GrpcDialOption, "", &wdclient.FilerClientOption{
+		FilerTokenSource: security.FilerAdminToken,
+	})
 	t.readerCache = filer.NewReaderCache(32, chunkCache, t.filerClient.GetLookupFileIdFunction(), t.filerClient)
 	return t, nil
 }
@@ -434,7 +438,7 @@ var _ = filer_pb.FilerClient(&WebDavFileSystem{})
 func (fs *WebDavFileSystem) WithFilerClient(streamingMode bool, fn func(filer_pb.SeaweedFilerClient) error) error {
 
 	return pb.WithGrpcClient(context.Background(), streamingMode, fs.signature, func(grpcConnection *grpc.ClientConn) error {
-		client := filer_pb.NewSeaweedFilerClient(grpcConnection)
+		client := filer_pb.NewSeaweedFilerClient(security.WithFilerClientAuth(grpcConnection, security.FilerAdminToken))
 		return fn(client)
 	}, fs.option.Filer.ToGrpcAddress(), false, fs.option.GrpcDialOption)
 
@@ -557,7 +561,7 @@ func (fs *WebDavFileSystem) OpenFile(ctx context.Context, fullFilePath string, f
 					Name:        name,
 					IsDirectory: perm&os.ModeDir > 0,
 					Attributes: &filer_pb.FuseAttributes{
-						Mtime:    0,
+						Mtime:    time.Now().Unix(),
 						Crtime:   time.Now().Unix(),
 						FileMode: uint32(perm),
 						Uid:      fs.option.Uid,
@@ -592,6 +596,8 @@ func (fs *WebDavFileSystem) OpenFile(ctx context.Context, fullFilePath string, f
 			isDirectory: false,
 			bufWriter:   buffered_writer.NewBufferedWriteCloser(fs.option.MaxMB * 1024 * 1024),
 			ctx:         ctx,
+			created:     true,
+			createdTsNs: resp.GetMetadataEvent().GetEventNotification().GetNewEntry().GetCommitTsNs(),
 		}, nil
 	}
 
@@ -856,9 +862,11 @@ func (f *WebDavFile) Write(buf []byte) (int, error) {
 			chunk, flushErr = f.saveDataAsChunk(util.NewBytesReader(data), f.name, offset, time.Now().UnixNano(), uint64(len(data)))
 
 			if flushErr != nil {
-				if f.entry.Attributes.Mtime == 0 {
-					if err := f.fs.removeAll(ctx, f.name, false); err != nil {
-						glog.Errorf("bufWriter.Flush remove file error: %+v", f.name)
+				if f.created {
+					if stored, _, _, _ := filer_pb.GetEntry(ctx, f.fs, fullPath); stored != nil && stored.CommitTsNs == f.createdTsNs {
+						if err := f.fs.removeAll(ctx, f.name, false); err != nil {
+							glog.Errorf("bufWriter.Flush remove file error: %+v", f.name)
+						}
 					}
 				}
 				return fmt.Errorf("%s upload result: %v", f.name, flushErr)

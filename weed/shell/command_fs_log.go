@@ -13,6 +13,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
+	"github.com/seaweedfs/seaweedfs/weed/wdclient"
 )
 
 func init() {
@@ -25,6 +26,11 @@ type commandFsLogPurge struct {
 // filerDiscoveryTimeout bounds the master round trip used to list the filers.
 const filerDiscoveryTimeout = 30 * time.Second
 
+// LogPurgeKeepFrom is the start of the oldest metadata log day the store
+// behind a filer must keep for its TTLs, lifecycle rules and replay jobs, and
+// what holds it there.
+var LogPurgeKeepFrom func(ctx context.Context, client filer_pb.FilerClient, lookup wdclient.HasLookupFileIdFunction, runNow time.Time) (time.Time, string, error)
+
 func (c *commandFsLogPurge) Name() string {
 	return "fs.log.purge"
 }
@@ -32,11 +38,16 @@ func (c *commandFsLogPurge) Name() string {
 func (c *commandFsLogPurge) Help() string {
 	return `purge filer logs
 
-	fs.log.purge [-v] [-daysAgo 365] [-filer=<host:port>,...]
+	fs.log.purge [-v] [-daysAgo 365] [-force] [-filer=<host:port>,...]
 
 	Each filer keeps its own metadata logs, so the purge runs on every filer
 	registered with the master by default. Use -filer to restrict it to a
 	subset of the cluster.
+
+	Logs still needed by a filer.conf TTL, an S3 lifecycle rule, a running
+	replay job or a filer.sync reading from the filer (until it has been
+	stopped for 7 days) are kept even when older than -daysAgo, and a filer whose
+	needs cannot be read is not purged. Pass -force to purge them anyway.
 `
 }
 
@@ -48,6 +59,7 @@ func (c *commandFsLogPurge) Do(args []string, commandEnv *CommandEnv, writer io.
 	fsLogPurgeCommand := flag.NewFlagSet(c.Name(), flag.ContinueOnError)
 	daysAgo := fsLogPurgeCommand.Uint("daysAgo", 365, "purge logs older than N days")
 	verbose := fsLogPurgeCommand.Bool("v", false, "verbose mode")
+	force := fsLogPurgeCommand.Bool("force", false, "purge logs that TTLs, lifecycle rules or replay jobs still need")
 	filerList := fsLogPurgeCommand.String("filer", "", "comma separated filer addresses to purge (default: all filers in the cluster)")
 
 	if err = fsLogPurgeCommand.Parse(args); err != nil {
@@ -66,7 +78,7 @@ func (c *commandFsLogPurge) Do(args []string, commandEnv *CommandEnv, writer io.
 		if *verbose {
 			fmt.Fprintf(writer, "purging filer %s\n", filerAddress)
 		}
-		if purgeErr := purgeFilerLogs(commandEnv, filerAddress, modificationTimeAgo, *verbose, writer); purgeErr != nil {
+		if purgeErr := purgeFilerLogs(commandEnv, filerAddress, modificationTimeAgo, *force, *verbose, writer); purgeErr != nil {
 			// one unreachable filer must not stop the purge of the others
 			fmt.Fprintf(writer, "purge filer %s: %v\n", filerAddress, purgeErr)
 			failed = append(failed, fmt.Sprintf("%s: %v", filerAddress, purgeErr))
@@ -136,7 +148,7 @@ func resolveLogPurgeFilers(filerList string, commandEnv *CommandEnv, verbose boo
 
 // purgeFilerLogs purges the logs of a single filer, leaving the caller's
 // command environment untouched.
-func purgeFilerLogs(commandEnv *CommandEnv, filerAddress pb.ServerAddress, modificationTimeAgo int64, verbose bool, writer io.Writer) error {
+func purgeFilerLogs(commandEnv *CommandEnv, filerAddress pb.ServerAddress, modificationTimeAgo int64, force, verbose bool, writer io.Writer) error {
 	options := *commandEnv.option
 	options.FilerAddress = filerAddress
 	filerEnv := &CommandEnv{
@@ -147,6 +159,22 @@ func purgeFilerLogs(commandEnv *CommandEnv, filerAddress pb.ServerAddress, modif
 		noLock:       commandEnv.noLock,
 		forceNoLock:  commandEnv.forceNoLock,
 		verbose:      commandEnv.verbose,
+	}
+
+	if LogPurgeKeepFrom != nil {
+		keep, reason, err := LogPurgeKeepFrom(context.Background(), filerEnv, commandEnv.MasterClient, time.Now())
+		switch {
+		case err != nil && !force:
+			return fmt.Errorf("read the logs still needed (use -force to purge anyway): %w", err)
+		case err != nil:
+			fmt.Fprintf(writer, "warning: filer %s: -force purging without knowing the logs still needed: %v\n", filerAddress, err)
+		case modificationTimeAgo < keep.Unix():
+		case force:
+			fmt.Fprintf(writer, "warning: filer %s: -force purging logs from %s on that %s still needs\n", filerAddress, keep.Format("2006-01-02"), reason)
+		default:
+			fmt.Fprintf(writer, "filer %s: keeping logs from %s on for %s (use -force to purge them)\n", filerAddress, keep.Format("2006-01-02"), reason)
+			modificationTimeAgo = keep.Unix() - 1
+		}
 	}
 
 	return filer_pb.ReadDirAllEntries(context.Background(), filerEnv, filer.SystemLogDir, "", func(entry *filer_pb.Entry, isLast bool) error {

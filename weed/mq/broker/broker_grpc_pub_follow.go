@@ -1,152 +1,122 @@
 package broker
 
 import (
+	"context"
+	"encoding/binary"
 	"fmt"
-	"io"
+	"sort"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
+	"github.com/seaweedfs/seaweedfs/weed/mq"
 	"github.com/seaweedfs/seaweedfs/weed/mq/topic"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/mq_pb"
-	"github.com/seaweedfs/seaweedfs/weed/util/buffered_queue"
-	"github.com/seaweedfs/seaweedfs/weed/util/log_buffer"
 )
 
-type memBuffer struct {
-	buf       []byte
-	startTime time.Time
-	stopTime  time.Time
-}
-
-func (b *MessageQueueBroker) PublishFollowMe(stream mq_pb.SeaweedMessaging_PublishFollowMeServer) (err error) {
-	var req *mq_pb.PublishFollowMeRequest
-	req, err = stream.Recv()
+// PublishFollowMe holds a leader's entries that are not stored yet, acking each,
+// until the leader closes the stream after storing everything.
+func (b *MessageQueueBroker) PublishFollowMe(stream mq_pb.SeaweedMessaging_PublishFollowMeServer) error {
+	req, err := stream.Recv()
 	if err != nil {
 		return err
 	}
-	initMessage := req.GetInit()
-	if initMessage == nil {
+	init := req.GetInit()
+	if init == nil {
 		return fmt.Errorf("missing init message")
 	}
+	t, p := topic.FromPbTopic(init.Topic), topic.FromPbPartition(init.Partition)
 
-	// create an in-memory queue of buffered messages
-	inMemoryBuffers := buffered_queue.NewBufferedQueue[memBuffer](4)
-	logBuffer := b.buildFollowerLogBuffer(inMemoryBuffers)
-
-	lastFlushTsNs := time.Now().UnixNano()
-
-	// follow each published messages
+	var held []*filer_pb.LogEntry
+	acked := int64(-1)
 	for {
-		// receive a message
-		req, err = stream.Recv()
+		req, err := stream.Recv()
 		if err != nil {
-			if err == io.EOF {
-				err = nil
-				break
-			}
-			glog.V(0).Infof("topic %v partition %v publish stream error: %v", initMessage.Topic, initMessage.Partition, err)
-			break
+			// the leader went without closing the stream, so it may not have stored these
+			glog.Warningf("follow stream of %v %v from %s at epoch %d broke with %d unstored entries: %v", t, p, init.Leader, init.Epoch, len(held), err)
+			b.takeOverPartition(t, p, init, held)
+			return nil
 		}
-
-		// Process the received message
-		if dataMessage := req.GetData(); dataMessage != nil {
-
-			// TODO: change this to DataMessage
-			// log the message
-			if addErr := logBuffer.AddToBuffer(dataMessage); addErr != nil {
-				err = fmt.Errorf("failed to add message to log buffer: %w", addErr)
-				glog.Errorf("Failed to add message to log buffer: %v", addErr)
-				break
-			}
-
-			// send back the ack
-			if err := stream.Send(&mq_pb.PublishFollowMeResponse{
-				AckTsNs: dataMessage.TsNs,
-			}); err != nil {
-				glog.Errorf("Error sending response %v: %v", dataMessage, err)
-			}
-			// println("ack", string(dataMessage.Key), dataMessage.TsNs)
-		} else if closeMessage := req.GetClose(); closeMessage != nil {
-			glog.V(0).Infof("topic %v partition %v publish stream closed: %v", initMessage.Topic, initMessage.Partition, closeMessage)
-			break
-		} else if flushMessage := req.GetFlush(); flushMessage != nil {
-			glog.V(0).Infof("topic %v partition %v publish stream flushed: %v", initMessage.Topic, initMessage.Partition, flushMessage)
-
-			lastFlushTsNs = flushMessage.TsNs
-
-			// drop already flushed messages
-			for mem, found := inMemoryBuffers.PeekHead(); found; mem, found = inMemoryBuffers.PeekHead() {
-				if mem.stopTime.UnixNano() <= flushMessage.TsNs {
-					inMemoryBuffers.Dequeue()
-					// println("dropping flushed messages: ", mem.startTime.UnixNano(), mem.stopTime.UnixNano(), len(mem.buf))
-				} else {
-					break
-				}
-			}
-
-		} else {
-			glog.Errorf("unknown message: %v", req)
-		}
-	}
-
-	t, p := topic.FromPbTopic(initMessage.Topic), topic.FromPbPartition(initMessage.Partition)
-
-	logBuffer.ShutdownLogBuffer()
-	// wait until all messages are sent to inMemoryBuffers
-	for !logBuffer.IsAllFlushed() {
-		time.Sleep(113 * time.Millisecond)
-	}
-
-	partitionDir := topic.PartitionDir(t, p)
-
-	// flush the remaining messages
-	inMemoryBuffers.CloseInput()
-	for mem, found := inMemoryBuffers.Dequeue(); found; mem, found = inMemoryBuffers.Dequeue() {
-		if len(mem.buf) == 0 {
+		switch m := req.Message.(type) {
+		case *mq_pb.PublishFollowMeRequest_Entry:
+			held = append(held, m.Entry)
+			acked = m.Entry.Offset
+		case *mq_pb.PublishFollowMeRequest_Heartbeat:
+		case *mq_pb.PublishFollowMeRequest_Flush:
+			held = dropStored(held, m.Flush.Offset)
+			continue
+		case *mq_pb.PublishFollowMeRequest_Close:
+			return nil
+		default:
 			continue
 		}
-
-		startTime, stopTime := mem.startTime.UTC(), mem.stopTime.UTC()
-
-		if stopTime.UnixNano() <= lastFlushTsNs {
-			glog.V(0).Infof("dropping remaining data at %v %v", t, p)
-			continue
+		if err := stream.Send(&mq_pb.PublishFollowMeResponse{AckOffset: acked}); err != nil {
+			glog.Warningf("follow stream of %v %v from %s at epoch %d failed to ack with %d unstored entries: %v", t, p, init.Leader, init.Epoch, len(held), err)
+			b.takeOverPartition(t, p, init, held)
+			return nil
 		}
-
-		// TODO trim data earlier than lastFlushTsNs
-
-		targetFile := fmt.Sprintf("%s/%s", partitionDir, startTime.Format(topic.TIME_FORMAT))
-
-		for {
-			if err := b.appendToFile(targetFile, mem.buf); err != nil {
-				glog.V(0).Infof("metadata log write failed %s: %v", targetFile, err)
-				time.Sleep(737 * time.Millisecond)
-			} else {
-				break
-			}
-		}
-
-		glog.V(0).Infof("flushed remaining data at %v to %s size %d", mem.stopTime.UnixNano(), targetFile, len(mem.buf))
 	}
-
-	glog.V(0).Infof("shut down follower for %v %v", t, p)
-
-	return err
 }
 
-func (b *MessageQueueBroker) buildFollowerLogBuffer(inMemoryBuffers *buffered_queue.BufferedQueue[memBuffer]) *log_buffer.LogBuffer {
-	lb := log_buffer.NewLogBuffer("follower",
-		5*time.Second, func(logBuffer *log_buffer.LogBuffer, startTime, stopTime time.Time, buf []byte, minOffset, maxOffset int64) {
-			if len(buf) == 0 {
+// dropStored keeps the entries above offset; held is in offset order.
+func dropStored(held []*filer_pb.LogEntry, offset int64) []*filer_pb.LogEntry {
+	i := sort.Search(len(held), func(i int) bool { return held[i].Offset > offset })
+	return append([]*filer_pb.LogEntry(nil), held[i:]...)
+}
+
+// takeOverPartition moves the fence from a lost leader to this follower, stores the
+// entries the leader had not, and ends the generation. Every acked entry is here,
+// since the leader acks only what this follower holds.
+func (b *MessageQueueBroker) takeOverPartition(t topic.Topic, p topic.Partition, init *mq_pb.PublishFollowMeRequest_InitMessage, held []*filer_pb.LogEntry) {
+	ctx := context.Background()
+	if b.ctx != nil {
+		ctx = b.ctx
+	}
+	// these entries may be the only copy left, so a filer error is retried until the fence moves on
+	var fence *topic.PartitionFence
+	if err := retryLogWrite(ctx, topic.PartitionFencePath(t, p), func() (err error) {
+		fence, err = b.takeOverPartitionFence(ctx, t, p, init.Epoch, init.Leader)
+		return err
+	}); err != nil {
+		glog.V(0).Infof("not taking over %v %v epoch %d: %v", t, p, init.Epoch, err)
+		return
+	}
+	stopRenewing := b.keepFenceRenewed(fence)
+	defer stopRenewing()
+	// with the fence moved, nothing else adds to what is stored
+	var stored mq.OffsetRange
+	if err := retryLogWrite(ctx, topic.PartitionDir(t, p), func() (err error) {
+		stored, err = b.getOffsetRangeFromChunkMetadata(t, p)
+		return err
+	}); err != nil {
+		glog.Errorf("take over %v %v epoch %d: %v", t, p, init.Epoch, err)
+		return
+	}
+	fence.NoteLogFileTime(stored.NewestLogFileTime())
+	_, highWaterMark := stored.Bounds()
+	held = dropStored(held, highWaterMark-1)
+	if len(held) > 0 {
+		var data []byte
+		minTsNs, maxTsNs := held[0].TsNs, held[0].TsNs
+		for _, entry := range held {
+			encoded, err := entry.MarshalVT()
+			if err != nil {
+				glog.Errorf("take over %v %v epoch %d: %v", t, p, init.Epoch, err)
 				return
 			}
-			inMemoryBuffers.Enqueue(memBuffer{
-				buf:       buf,
-				startTime: startTime,
-				stopTime:  stopTime,
-			})
-			glog.V(0).Infof("queue up %d~%d size %d", startTime.UnixNano(), stopTime.UnixNano(), len(buf))
-		}, nil, func() {
-		})
-	return lb
+			data = binary.BigEndian.AppendUint32(data, uint32(len(encoded)))
+			data = append(data, encoded...)
+			minTsNs, maxTsNs = min(minTsNs, entry.TsNs), max(maxTsNs, entry.TsNs)
+		}
+		first, last := held[0], held[len(held)-1]
+		startTime, stopTime := time.Unix(0, minTsNs).UTC(), time.Unix(0, maxTsNs).UTC()
+		targetFile := topic.PartitionDir(t, p) + "/" + topic.LogFileName(fence.LogFileTime(startTime), first.Offset)
+		if err := b.writeLogFile(ctx, fence, targetFile, startTime, stopTime, data, first.Offset, last.Offset); err != nil {
+			glog.Errorf("take over %v %v epoch %d: store offsets %d-%d: %v", t, p, init.Epoch, first.Offset, last.Offset, err)
+			return
+		}
+	}
+	glog.V(0).Infof("took over %v %v epoch %d from %s, stored %d entries", t, p, init.Epoch, init.Leader, len(held))
+	stopRenewing()
+	b.sealAndReportGeneration(ctx, t, p, fence, init.Epoch)
 }

@@ -1,9 +1,57 @@
 package buffered_queue
 
 import (
+	"bytes"
 	"sync"
 	"testing"
 )
+
+func TestDequeueReleasesBufferReferences(t *testing.T) {
+	type bufferedItem struct {
+		id   int
+		data []byte
+	}
+	for _, tc := range []struct {
+		name      string
+		chunkSize int
+	}{
+		{"single", 1},
+		{"two", 2},
+		{"four", 4},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			queue := NewBufferedQueue[bufferedItem](tc.chunkSize)
+			defer queue.CloseInput()
+			for round, count := range []int{7, 1, 9} {
+				want := make([]bufferedItem, count)
+				for i := range want {
+					want[i] = bufferedItem{id: i + 1, data: []byte{byte(round), byte(i), 0xff}}
+					if err := queue.Enqueue(want[i]); err != nil {
+						t.Fatal(err)
+					}
+				}
+				for i, expected := range want {
+					got, ok := queue.Dequeue()
+					if !ok || got.id != expected.id || !bytes.Equal(got.data, []byte{byte(round), byte(i), 0xff}) {
+						t.Fatalf("round %d item %d: got %+v, %v; want %+v", round, i, got, ok, expected)
+					}
+					// Retained chunks must not keep buffers that have already
+					// been returned, even while other items remain queued.
+					for chunk := queue.head; chunk != nil; chunk = chunk.next {
+						for _, item := range chunk.items {
+							if item.data != nil && item.id <= expected.id {
+								t.Fatalf("round %d: queue retains dequeued item %d", round, item.id)
+							}
+						}
+					}
+				}
+				if !queue.IsEmpty() {
+					t.Fatal("queue is not empty after draining")
+				}
+			}
+		})
+	}
+}
 
 func TestJobQueue(t *testing.T) {
 	type Job[T any] struct {

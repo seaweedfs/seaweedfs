@@ -2,13 +2,20 @@ package weed_server
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
+	"slices"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer/posixlock"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 const (
@@ -65,6 +72,9 @@ func (fs *FilerServer) PosixLock(ctx context.Context, req *filer_pb.PosixLockReq
 
 	if fs.filer.Dlm != nil {
 		if owner := fs.filer.Dlm.LockRing.GetPrimary(req.Key); owner != "" && owner != fs.option.Host {
+			if !req.IsMoved && scopeKeepOnly(ctx) {
+				return &filer_pb.PosixLockResponse{}, status.Error(codes.PermissionDenied, "scoped PosixLock cannot be forwarded")
+			}
 			if err := fs.checkMovedMarker(ctx, req.IsMoved, owner); err != nil {
 				return &filer_pb.PosixLockResponse{}, err
 			}
@@ -80,7 +90,7 @@ func (fs *FilerServer) PosixLock(ctx context.Context, req *filer_pb.PosixLockReq
 				var resp *filer_pb.PosixLockResponse
 				err := pb.WithFilerClient(false, 0, owner, fs.grpcDialOption, func(client filer_pb.SeaweedFilerClient) error {
 					var e error
-					resp, e = client.PosixLock(ctx, forwarded)
+					resp, e = client.PosixLock(withCallerAuthContext(ctx), forwarded)
 					return e
 				})
 				if err != nil {
@@ -91,15 +101,15 @@ func (fs *FilerServer) PosixLock(ctx context.Context, req *filer_pb.PosixLockReq
 		}
 	}
 
-	lk := posixlock.Range{
-		Start:   req.Lock.GetStart(),
-		End:     req.Lock.GetEnd(),
-		Type:    req.Lock.GetType(),
-		Sid:     req.Lock.GetSid(),
-		Owner:   req.Lock.GetOwner(),
-		Pid:     req.Lock.GetPid(),
-		IsFlock: req.Lock.GetIsFlock(),
+	principal, lease := posixLockAuthority(ctx)
+	if principal != "" {
+		if err := checkScopedPosixLockRanges(req); err != nil {
+			return &filer_pb.PosixLockResponse{}, err
+		}
 	}
+	lk := posixRangeFromPb(req.Lock)
+	lk.Principal = principal
+	session := lk.Session()
 
 	resp := &filer_pb.PosixLockResponse{}
 	switch req.Op {
@@ -118,7 +128,10 @@ func (fs *FilerServer) PosixLock(ctx context.Context, req *filer_pb.PosixLockReq
 				break
 			}
 		}
-		if c, granted := fs.posixLocks.TryLock(req.Key, lk); granted {
+		if c, granted, err := fs.posixLocks.TryLock(req.Key, lk, lease); err != nil {
+			// The token expired while the request waited: a grant would end at once.
+			return &filer_pb.PosixLockResponse{}, status.Error(codes.Unauthenticated, err.Error())
+		} else if granted {
 			resp.Granted = true
 		} else {
 			resp.HasConflict = true
@@ -140,28 +153,84 @@ func (fs *FilerServer) PosixLock(ctx context.Context, req *filer_pb.PosixLockReq
 			resp.Conflict = posixRangeToPb(c)
 		}
 	case filer_pb.PosixLockOp_RELEASE_POSIX_OWNER:
-		fs.posixLocks.ReleasePosixOwner(req.Key, lk.Sid, lk.Owner)
+		fs.posixLocks.ReleasePosixOwner(req.Key, session, lk.Owner)
 	case filer_pb.PosixLockOp_RELEASE_FLOCK_OWNER:
-		fs.posixLocks.ReleaseFlockOwner(req.Key, lk.Sid, lk.Owner)
+		fs.posixLocks.ReleaseFlockOwner(req.Key, session, lk.Owner)
 	case filer_pb.PosixLockOp_KEEP_ALIVE:
 		// A re-assertion carries the mount's held locks on this key so the owner
 		// can rebuild its in-memory state after an ownership change or restart; a
-		// bare keepalive just renews the lease.
+		// bare keepalive just renews the lease. A lock another session now holds
+		// is reported back as a conflict, so the mount learns it lost it.
 		if len(req.Locks) > 0 {
 			held := make([]posixlock.Range, 0, len(req.Locks))
 			for _, l := range req.Locks {
 				held = append(held, posixRangeFromPb(l))
 			}
-			if conflicts := fs.posixLocks.Reassert(req.Key, lk.Sid, held); len(conflicts) > 0 {
-				glog.Warningf("posix reassert %s sid %d: %d lock(s) lost to another session: %+v", req.Key, lk.Sid, len(conflicts), conflicts)
+			if conflicts := fs.posixLocks.Reassert(req.Key, session, held, lease); len(conflicts) > 0 {
+				glog.Warningf("posix reassert %s sid %d: %d lock(s) lost to another session", req.Key, lk.Sid, len(conflicts))
+				resp.HasConflict = true
+				resp.Conflict = posixRangeToPb(conflicts[0])
 			}
 		} else {
-			fs.posixLocks.Renew(lk.Sid)
+			fs.posixLocks.Renew(req.Key, session, lease)
 		}
 	default:
 		return &filer_pb.PosixLockResponse{}, fmt.Errorf("unknown posix lock op %v", req.Op)
 	}
 	return resp, nil
+}
+
+// posixLockAuthority derives who a PosixLock request acts for. A request the
+// scope interceptor admitted for a scoped token acts for that token's verified
+// id (jti): it controls only the locks it took, whatever sid or owner it names,
+// and each of its leases ends no later than the token's expiry plus the
+// verifier's clock leeway. Its leases are held under a fingerprint of its
+// grants, so one keepalive renews every lock the session took under the same
+// grants, but not those a token reusing the id took under other grants. Any other
+// request, tokenless or carrying an unscoped token, acts in the unscoped
+// namespace, which never matches a scoped lock.
+func posixLockAuthority(ctx context.Context) (principal string, lease posixlock.Lease) {
+	authority, _ := ctx.Value(scopeWriteAuthorityKey{}).(*scopeWriteAuthority)
+	if authority == nil || authority.sc == nil {
+		return "", posixlock.Lease{}
+	}
+	sc := authority.sc
+	return sc.id, posixlock.Lease{TTL: posixLockSessionTTL, NotAfter: sc.exp.Add(sc.leeway), Grant: scopeGrantFingerprint(sc.grants)}
+}
+
+// scopeGrantFingerprint digests a token's verified grants, independent of
+// their order or repetition. Tokens with equal fingerprints may lock exactly
+// the same keys, which is what lets a keepalive under one renew the locks
+// taken under the other.
+func scopeGrantFingerprint(grants []scopeGrant) string {
+	entries := make([]string, 0, len(grants))
+	for _, g := range grants {
+		// Quoting keeps every entry on one line, so the joined list is unambiguous.
+		entries = append(entries, strconv.FormatBool(g.readWrite)+" "+strconv.Quote(g.path))
+	}
+	slices.Sort(entries)
+	sum := sha256.Sum256([]byte(strings.Join(slices.Compact(entries), "\n")))
+	return hex.EncodeToString(sum[:])
+}
+
+// checkScopedPosixLockRanges refuses a scoped request whose lock, or any
+// re-asserted lock, is not a well-formed read or write range, before any state
+// changes.
+func checkScopedPosixLockRanges(req *filer_pb.PosixLockRequest) error {
+	valid := func(l *filer_pb.PosixLockRange) bool {
+		return (l.GetType() == posixlock.Read || l.GetType() == posixlock.Write) && l.GetStart() <= l.GetEnd()
+	}
+	if req.Op == filer_pb.PosixLockOp_TRY_LOCK && !valid(req.Lock) {
+		return status.Error(codes.InvalidArgument, "malformed lock range")
+	}
+	if req.Op == filer_pb.PosixLockOp_KEEP_ALIVE {
+		for _, l := range req.Locks {
+			if !valid(l) {
+				return status.Error(codes.InvalidArgument, "malformed re-asserted lock range")
+			}
+		}
+	}
+	return nil
 }
 
 // posixWarmingUp reports whether this filer is still within posixLockWarmup of
@@ -207,7 +276,7 @@ func (fs *FilerServer) posixCoolingOrWarmup(ctx context.Context, key string, lk 
 	var resp *filer_pb.PosixLockResponse
 	err := pb.WithFilerClient(false, 0, prior, fs.grpcDialOption, func(client filer_pb.SeaweedFilerClient) error {
 		var e error
-		resp, e = client.PosixLock(probeCtx, &filer_pb.PosixLockRequest{
+		resp, e = client.PosixLock(fs.peerContext(probeCtx), &filer_pb.PosixLockRequest{
 			Key:          key,
 			IsMoved:      true,
 			CoolingProbe: true,

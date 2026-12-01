@@ -65,3 +65,28 @@ func TestRunFuseSetsVolumeName(t *testing.T) {
 		"volumeName=MyDisk,concurrentReaders=bad",
 	})
 }
+
+func TestRunFuseSetsFilerTokenFile(t *testing.T) {
+	oldTokenFile := mountOptions.filerTokenFile
+	oldConcurrentReaders := mountOptions.concurrentReaders
+	oldDir := mountOptions.dir
+	defer func() {
+		got := mountOptions.filerTokenFile
+		mountOptions.filerTokenFile = oldTokenFile
+		mountOptions.concurrentReaders = oldConcurrentReaders
+		mountOptions.dir = oldDir
+
+		if recover() == nil {
+			t.Fatal("expected invalid concurrentReaders option to be parsed")
+		}
+		if got == nil || *got != "/run/seaweedfs/token" {
+			t.Fatalf("-o filer.tokenFile did not set mountOptions.filerTokenFile, got %v", got)
+		}
+	}()
+
+	runFuse(cmdMount, []string{
+		"/mnt",
+		"-o",
+		"filer.tokenFile=/run/seaweedfs/token,concurrentReaders=bad",
+	})
+}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"sort"
+	"sync"
 	"testing"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
@@ -69,6 +70,7 @@ func (c *lookupEntrySeaweedClient) ListEntries(_ context.Context, in *filer_pb.L
 }
 
 type recordSink struct {
+	mu      sync.Mutex
 	created map[string]*filer_pb.Entry
 	deleted []string
 }
@@ -78,10 +80,14 @@ func (s *recordSink) Initialize(configuration util.Configuration, prefix string)
 	return nil
 }
 func (s *recordSink) DeleteEntry(key string, isDirectory, deleteIncludeChunks bool, signatures []int32) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.deleted = append(s.deleted, key)
 	return nil
 }
 func (s *recordSink) CreateEntry(key string, entry *filer_pb.Entry, signatures []int32) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.created[key] = entry
 	return nil
 }

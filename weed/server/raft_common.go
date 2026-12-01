@@ -13,14 +13,17 @@ import (
 // state bytes (JSON-encoded MaxVolumeIdCommand). Both raft implementations
 // call this after reading their snapshot in their own format.
 func recoverTopologyIdFromState(fsmState []byte, topo *topology.Topology) {
-	if topo.GetTopologyId() != "" {
+	if topo.GetTopologyId() != "" && topo.GetStartedAt() != 0 {
 		return
 	}
 	var cmd topology.MaxVolumeIdCommand
 	if err := json.Unmarshal(fsmState, &cmd); err != nil {
 		return
 	}
-	if cmd.TopologyId != "" {
+	if topo.GetStartedAt() == 0 {
+		topo.SetStartedAt(cmd.StartedAt)
+	}
+	if cmd.TopologyId != "" && topo.GetTopologyId() == "" {
 		topo.SetTopologyId(cmd.TopologyId)
 		glog.V(0).Infof("Recovered TopologyId from snapshot: %s", cmd.TopologyId)
 	}
@@ -72,5 +75,21 @@ func EnsureTopologyId(topo *topology.Topology, checkLeaderFn func() bool, persis
 		}
 		topo.DeferAllocation(topo.AllocationDeferralDuration())
 		break
+	}
+}
+
+// EnsureStartedAt records when the cluster started, once. A cluster that
+// predates the record gets the time its first upgraded leader runs this.
+func EnsureStartedAt(topo *topology.Topology, checkLeaderFn func() bool, persistFn func(*topology.MaxVolumeIdCommand) error) {
+	for topo.GetStartedAt() == 0 {
+		if !checkLeaderFn() {
+			return
+		}
+		command := topology.NewMaxVolumeIdCommand(topo.GetMaxVolumeId(), topo.GetTopologyId())
+		command.StartedAt = time.Now().Unix()
+		if err := persistFn(command); err != nil {
+			glog.Errorf("failed to record cluster StartedAt, will retry: %v", err)
+			time.Sleep(time.Second)
+		}
 	}
 }

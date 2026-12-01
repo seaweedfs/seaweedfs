@@ -8,11 +8,11 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"sync"
 	"time"
 
-	"github.com/seaweedfs/seaweedfs/weed/cluster"
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/operation"
@@ -62,6 +62,19 @@ func (fs *FilerServer) LookupDirectoryEntry(ctx context.Context, req *filer_pb.L
 	}, nil
 }
 
+// listSnapshotTsNs is the position a listing claims to be complete through.
+// The local claim only accounts for this filer's in-flight writes; a peer on
+// the same store may have stamped a write below it that is not committed yet.
+// Capping at the aggregated subscription's hold keeps such a write above the
+// snapshot, so the client applies its event instead of dropping it as listed.
+func (fs *FilerServer) listSnapshotTsNs(nowNs int64) int64 {
+	snapshotTsNs := fs.filer.LocalDeliveredThroughTsNs(nowNs)
+	if ma := fs.filer.MetaAggregator; ma != nil {
+		snapshotTsNs = min(snapshotTsNs, resolveAggReadHoldTsNs(ma.PeerLowWatermarkTsNs(), nowNs, metadataGapSettledHorizon))
+	}
+	return snapshotTsNs
+}
+
 func (fs *FilerServer) ListEntries(req *filer_pb.ListEntriesRequest, stream filer_pb.SeaweedFiler_ListEntriesServer) (err error) {
 
 	glog.V(4).Infof("ListEntries %v", req)
@@ -80,14 +93,15 @@ func (fs *FilerServer) ListEntries(req *filer_pb.ListEntriesRequest, stream file
 	includeLastFile := req.InclusiveStartFrom
 	snapshotTsNs := req.SnapshotTsNs
 	if snapshotTsNs == 0 {
-		snapshotTsNs = fs.filer.LocalDeliveredThroughTsNs(time.Now().UnixNano())
+		snapshotTsNs = fs.listSnapshotTsNs(time.Now().UnixNano())
 	}
 	sentSnapshot := false
 	var listErr error
 	for limit > 0 {
-		var hasEntries bool
+		// entries this page handed over, the hidden ones included
+		var seen int
 		lastFileName, listErr = fs.filer.StreamListDirectoryEntries(stream.Context(), util.FullPath(req.Directory), lastFileName, includeLastFile, int64(paginationLimit), req.Prefix, "", "", func(entry *filer.Entry) (bool, error) {
-			hasEntries = true
+			seen++
 			if scopeHideListEntry(stream.Context(), req.Directory, entry.Name()) {
 				return true, nil
 			}
@@ -128,7 +142,8 @@ func (fs *FilerServer) ListEntries(req *filer_pb.ListEntriesRequest, stream file
 		if err != nil {
 			return err
 		}
-		if !hasEntries {
+		// a store hands over a full page while the directory has names left
+		if seen < paginationLimit {
 			break
 		}
 
@@ -224,7 +239,7 @@ func (fs *FilerServer) CreateEntry(ctx context.Context, req *filer_pb.CreateEntr
 			glog.V(2).InfofCtx(ctx, "CreateEntry %s: forwarding to owner %s", fullpath, owner)
 			req.IsMoved = true
 			return pb.WithFilerClient(false, 0, owner, fs.grpcDialOption, func(client filer_pb.SeaweedFilerClient) error {
-				forwarded, e := client.CreateEntry(ctx, req)
+				forwarded, e := client.CreateEntry(withCallerAuthContext(ctx), req)
 				if e != nil {
 					return e
 				}
@@ -244,13 +259,7 @@ func (fs *FilerServer) CreateEntry(ctx context.Context, req *filer_pb.CreateEntr
 		}
 	}
 
-	chunks, garbage, err2 := fs.cleanupChunks(ctx, util.Join(req.Directory, req.Entry.Name), nil, req.Entry)
-	if err2 != nil {
-		return &filer_pb.CreateEntryResponse{}, fmt.Errorf("CreateEntry cleanupChunks %s %s: %v", req.Directory, req.Entry.Name, err2)
-	}
-
 	newEntry := filer.FromPbEntry(req.Directory, req.Entry)
-	newEntry.Chunks = chunks
 	so, err := fs.applyStorageDefaultsToEntry(ctx, newEntry)
 	if err != nil {
 		if errors.Is(err, ErrReadOnly) {
@@ -287,6 +296,16 @@ func (fs *FilerServer) CreateEntry(ctx context.Context, req *filer_pb.CreateEntr
 		if findErr == filer_pb.ErrNotFound {
 			current = nil
 		}
+		var currentExtended map[string][]byte
+		if current != nil {
+			currentExtended = current.Extended
+		}
+		if refusal := scopeEntryEqualRefusal(ctx, req.Condition, currentExtended); refusal != nil {
+			return &filer_pb.CreateEntryResponse{
+				Error:     status.Convert(refusal).Message(),
+				ErrorCode: filer_pb.FilerError_PRECONDITION_FAILED,
+			}, nil
+		}
 		if conditionIsSet(req.Condition) && !writeConditionSatisfied(req.Condition, current) {
 			glog.V(3).InfofCtx(ctx, "CreateEntry %s: precondition failed: %v", fullpath, req.Condition)
 			return &filer_pb.CreateEntryResponse{
@@ -305,6 +324,21 @@ func (fs *FilerServer) CreateEntry(ctx context.Context, req *filer_pb.CreateEntr
 	if err := checkScopeRetainedData(ctx, string(fullpath), existing, req.Entry, req.GetChunkAuth(), false); err != nil {
 		return &filer_pb.CreateEntryResponse{}, err
 	}
+
+	// The chunks are prepared under the path lock, which keeps the entry this
+	// create replaces from changing first: the new list may keep that entry's
+	// manifests, and filer.CreateEntry deletes the chunks the list drops.
+	replaced := existing
+	if replaced == nil && len(req.Entry.GetChunks()) >= filer.SmallChunkManifestBatch {
+		if current, findErr := fs.filer.FindEntryWithoutRemoteFetch(ctx, fullpath); findErr == nil {
+			replaced = current
+		}
+	}
+	chunks, garbage, err2 := fs.cleanupChunks(ctx, string(fullpath), nil, replaced, req.Entry)
+	if err2 != nil {
+		return &filer_pb.CreateEntryResponse{}, fmt.Errorf("CreateEntry cleanupChunks %s %s: %v", req.Directory, req.Entry.Name, err2)
+	}
+	newEntry.Chunks = chunks
 
 	if req.Fsync {
 		ctx = filer.WithSyncWrite(ctx)
@@ -394,7 +428,7 @@ func (fs *FilerServer) ObjectTransaction(ctx context.Context, req *filer_pb.Obje
 			glog.V(2).InfofCtx(ctx, "ObjectTransaction %s: forwarding to owner %s", req.LockKey, owner)
 			return pb.WithFilerClient(false, 0, owner, fs.grpcDialOption, func(client filer_pb.SeaweedFilerClient) error {
 				var e error
-				resp, e = client.ObjectTransaction(ctx, forwarded)
+				resp, e = client.ObjectTransaction(withCallerAuthContext(ctx), forwarded)
 				return e
 			})
 		})
@@ -961,7 +995,7 @@ func (fs *FilerServer) UpdateEntry(ctx context.Context, req *filer_pb.UpdateEntr
 			glog.V(2).InfofCtx(ctx, "UpdateEntry %s: forwarding to owner %s", fullpath, owner)
 			req.IsMoved = true
 			return pb.WithFilerClient(false, 0, owner, fs.grpcDialOption, func(client filer_pb.SeaweedFilerClient) error {
-				forwarded, e := client.UpdateEntry(ctx, req)
+				forwarded, e := client.UpdateEntry(withCallerAuthContext(ctx), req)
 				if e != nil {
 					return e
 				}
@@ -981,7 +1015,9 @@ func (fs *FilerServer) UpdateEntry(ctx context.Context, req *filer_pb.UpdateEntr
 		}
 	}
 
-	return fs.updateEntry(ctx, req, fullpath, fs.cleanupChunks)
+	return fs.updateEntry(ctx, req, fullpath, func(ctx context.Context, fullpath string, existing *filer.Entry, entry *filer_pb.Entry) (chunks, garbage []*filer_pb.FileChunk, err error) {
+		return fs.cleanupChunks(ctx, fullpath, existing, existing, entry)
+	})
 }
 
 func (fs *FilerServer) updateEntry(ctx context.Context, req *filer_pb.UpdateEntryRequest, fullpath string,
@@ -1017,6 +1053,9 @@ func (fs *FilerServer) updateEntry(ctx context.Context, req *filer_pb.UpdateEntr
 			return fmt.Errorf("not found %s: %w", fullpath, err)
 		}
 		if refusal = validateUpdateEntryPreconditions(entry, req.ExpectedExtended); refusal != nil {
+			return nil
+		}
+		if refusal = scopeEntryEqualRefusal(ctx, req.Condition, entry.Extended); refusal != nil {
 			return nil
 		}
 		if conditionIsSet(req.Condition) && !writeConditionSatisfied(req.Condition, entry) {
@@ -1060,7 +1099,8 @@ func (fs *FilerServer) updateEntry(ctx context.Context, req *filer_pb.UpdateEntr
 		return &filer_pb.UpdateEntryResponse{}, err
 	}
 
-	chunks, garbage, err := prepareChunks(ctx, fullpath, entry, req.Entry)
+	prepared := entry
+	chunks, garbage, err := prepareChunks(ctx, fullpath, prepared, req.Entry)
 	if err != nil {
 		return &filer_pb.UpdateEntryResponse{}, fmt.Errorf("UpdateEntry cleanupChunks %s: %w", fullpath, err)
 	}
@@ -1101,8 +1141,9 @@ func (fs *FilerServer) updateEntry(ctx context.Context, req *filer_pb.UpdateEntr
 	}
 	if err != nil {
 		// A commit with unknown outcome may already reference these manifests.
+		// Those kept from the stored entry are still its own.
 		if !uncertain || stamp == 0 {
-			fs.filer.DeleteChunksNotRecursive(filer.DoMinusChunks(chunks, req.Entry.GetChunks()))
+			fs.filer.DeleteChunksNotRecursive(filer.DoMinusChunks(chunks, slices.Concat(req.Entry.GetChunks(), prepared.GetChunks())))
 		}
 		fs.filer.ReleaseEntryCommitTsNs(stamp)
 		glog.V(3).InfofCtx(ctx, "UpdateEntry %s: %v", fullpath, err)
@@ -1215,15 +1256,13 @@ func validateUpdateEntryPreconditions(entry *filer.Entry, expectedExtended map[s
 	return nil
 }
 
-func (fs *FilerServer) cleanupChunks(ctx context.Context, fullpath string, existingEntry *filer.Entry, newEntry *filer_pb.Entry) (chunks, garbage []*filer_pb.FileChunk, err error) {
-
-	// remove old chunks if not included in the new ones
-	if existingEntry != nil {
-		garbage, err = filer.MinusChunks(ctx, fs.lookupFileId, existingEntry.GetChunks(), newEntry.GetChunks(), fs.filer.MasterClient)
-		if err != nil {
-			return newEntry.GetChunks(), nil, fmt.Errorf("MinusChunks: %w", err)
-		}
-	}
+// cleanupChunks compacts newEntry's chunks and folds them into
+// manifests. garbage holds the chunks it drops and those of existingEntry the
+// new list no longer holds. replaced is the entry the commit replaces, read
+// under the path lock: the new list keeps its manifests whose chunks it lists
+// flat (filer.ReuseStoredManifests). A create passes it with no existingEntry,
+// since filer.CreateEntry deletes the replaced entry's chunks itself.
+func (fs *FilerServer) cleanupChunks(ctx context.Context, fullpath string, existingEntry, replaced *filer.Entry, newEntry *filer_pb.Entry) (chunks, garbage []*filer_pb.FileChunk, err error) {
 
 	// files with manifest chunks are usually large and append only, skip calculating covered chunks
 	manifestChunks, nonManifestChunks := filer.SeparateManifestChunks(newEntry.GetChunks())
@@ -1231,6 +1270,20 @@ func (fs *FilerServer) cleanupChunks(ctx context.Context, fullpath string, exist
 	chunks, coveredChunks, err := filer.CompactFileChunks(ctx, fs.lookupFileId, nonManifestChunks)
 	if err != nil {
 		return newEntry.GetChunks(), nil, fmt.Errorf("CompactFileChunks: %w", err)
+	}
+
+	var reused []*filer_pb.FileChunk
+	if mayReuseManifests(ctx, replaced, newEntry) {
+		reused, chunks = filer.ReuseStoredManifests(ctx, fs.lookupFileId, replaced.GetChunks(), manifestChunks, chunks)
+		manifestChunks = append(manifestChunks, reused...)
+	}
+
+	// remove old chunks if not included in the new ones
+	if existingEntry != nil {
+		garbage, err = filer.MinusChunks(ctx, fs.lookupFileId, existingEntry.GetChunks(), slices.Concat(reused, newEntry.GetChunks()), fs.filer.MasterClient)
+		if err != nil {
+			return newEntry.GetChunks(), nil, fmt.Errorf("MinusChunks: %w", err)
+		}
 	}
 	garbage = append(garbage, coveredChunks...)
 
@@ -1258,12 +1311,21 @@ func (fs *FilerServer) cleanupChunks(ctx context.Context, fullpath string, exist
 	return
 }
 
+// mayReuseManifests reports whether a commit may keep replaced's manifests. A
+// keep-only scope does not fold, and a hard link's chunks belong to all of its
+// names.
+func mayReuseManifests(ctx context.Context, replaced *filer.Entry, newEntry *filer_pb.Entry) bool {
+	return replaced != nil && !scopeKeepOnly(ctx) &&
+		len(replaced.HardLinkId) == 0 && len(newEntry.GetHardLinkId()) == 0 &&
+		filer.HasChunkManifest(replaced.GetChunks())
+}
+
 func (fs *FilerServer) AppendToEntry(ctx context.Context, req *filer_pb.AppendToEntryRequest) (*filer_pb.AppendToEntryResponse, error) {
 
 	glog.V(4).InfofCtx(ctx, "AppendToEntry %s/%s", req.GetDirectory(), req.GetEntryName())
 	fullpath := util.NewFullPath(req.Directory, req.EntryName)
 
-	lockClient := cluster.NewLockClient(fs.grpcDialOption, fs.option.Host)
+	lockClient := fs.newLockClient()
 	lock := lockClient.NewBlockingLongLivedLock(string(fullpath), string(fs.option.Host), 0)
 	if lock == nil {
 		return nil, fmt.Errorf("failed to acquire lock for %s", fullpath)
@@ -1306,8 +1368,10 @@ func (fs *FilerServer) AppendToEntry(ctx context.Context, req *filer_pb.AppendTo
 		if err := scopeCheckAppendState(entry.ToProtoEntry(), req.GetChunks()); err != nil {
 			return &filer_pb.AppendToEntryResponse{}, status.Errorf(codes.PermissionDenied, "filer: scoped append refused: %v", err)
 		}
+	} else if err := checkAppendStoredRepresentation(entry, req.GetChunks()); err != nil {
+		return &filer_pb.AppendToEntryResponse{}, err
 	}
-	offset = int64(filer.TotalSize(entry.GetChunks()))
+	offset = int64(entry.Size())
 
 	for _, chunk := range req.Chunks {
 		chunk.Offset = offset
@@ -1353,6 +1417,23 @@ func scopeAppendChunkTotalFits(offset int64, chunks []*filer_pb.FileChunk) error
 			return fmt.Errorf("chunk %s exceeds int64 file range", chunk.GetFileIdString())
 		}
 		end += chunk.Size
+	}
+	return nil
+}
+
+// AppendToEntry only accepts chunk references. It cannot safely combine them
+// with inline bytes or a remote-only object: the reader would prefer the
+// inline bytes or place the new chunk at offset zero and hide the remote
+// object. Callers can promote or cache those representations first.
+func checkAppendStoredRepresentation(entry *filer.Entry, chunks []*filer_pb.FileChunk) error {
+	if len(chunks) == 0 {
+		return nil
+	}
+	if len(entry.Content) > 0 {
+		return status.Error(codes.FailedPrecondition, "filer: cannot append chunks to an inline entry")
+	}
+	if entry.IsInRemoteOnly() {
+		return status.Error(codes.FailedPrecondition, "filer: cannot append chunks to a remote-only entry")
 	}
 	return nil
 }

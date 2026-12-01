@@ -15,7 +15,7 @@ import (
 )
 
 // These caller controls measure published bytes; none imports #12608 internals.
-func masterAssertPeerMergeOutcome(t *testing.T, periodic bool) {
+func masterAssertPeerMergeOutcome(t *testing.T, periodic, merge bool) {
 	for _, scenario := range []string{"peer-append", "peer-replaced-file", "peer-truncate"} {
 		t.Run(scenario, func(t *testing.T) {
 			base := attributeAppendEntry(1)
@@ -46,6 +46,7 @@ func masterAssertPeerMergeOutcome(t *testing.T, periodic bool) {
 			original := proto.Clone(stored).(*filer_pb.Entry)
 			peer := &g6ConditionalPeer{entry: proto.Clone(stored).(*filer_pb.Entry), blobs: blobs}
 			w := newInvalidateTestWFS(t)
+			w.option.ConcurrentWriteMerge = merge
 			startFakeFiler(t, w, peer)
 			w.mapPbIdFromFilerToLocal(base)
 			w.mapPbIdFromFilerToLocal(pending)
@@ -67,6 +68,12 @@ func masterAssertPeerMergeOutcome(t *testing.T, periodic bool) {
 			defer peer.mu.Unlock()
 			actual := g6StoredBytes(t, peer)
 			t.Logf("scenario=%s status=%v size=%d rejected=%d gap[256,512)-zero=%v", scenario, code, len(actual), peer.rejected, len(actual) >= 512 && bytes.Equal(actual[256:512], make([]byte, 256)))
+			if !merge {
+				if code != fuse.EIO || !g6EntryEqual(peer.entry, original) {
+					t.Fatal("a peer's chunk change must fail the flush without merging")
+				}
+				return
+			}
 			if scenario == "peer-replaced-file" {
 				if code != fuse.EIO || !g6EntryEqual(peer.entry, original) || !bytes.Equal(actual, bytes.Repeat([]byte{'R'}, 256)) {
 					t.Fatal("replacement must be refused without publishing stale content")
@@ -208,5 +215,9 @@ func TestMasterConflictThenAppendCannotPublishGap(t *testing.T) {
 	}
 }
 
-func TestContentGapPeerMerge(t *testing.T)         { masterAssertPeerMergeOutcome(t, false) }
-func TestContentGapPeriodicPeerMerge(t *testing.T) { masterAssertPeerMergeOutcome(t, true) }
+func TestContentGapPeerMerge(t *testing.T)         { masterAssertPeerMergeOutcome(t, false, true) }
+func TestContentGapPeriodicPeerMerge(t *testing.T) { masterAssertPeerMergeOutcome(t, true, true) }
+func TestContentGapPeerConflict(t *testing.T)      { masterAssertPeerMergeOutcome(t, false, false) }
+func TestContentGapPeriodicPeerConflict(t *testing.T) {
+	masterAssertPeerMergeOutcome(t, true, false)
+}

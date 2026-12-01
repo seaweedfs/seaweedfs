@@ -56,6 +56,9 @@ type AdminData struct {
 	// VersionSummary reports whether all cluster nodes run the same binary
 	// version, so the dashboard can warn about partially upgraded clusters.
 	VersionSummary ClusterVersionSummary `json:"version_summary"`
+
+	UnderReplicatedVolumes int `json:"under_replicated_volumes"`
+	MisplacedVolumes       int `json:"misplaced_volumes"`
 }
 
 // Object Store Users management structures
@@ -261,6 +264,9 @@ func (s *AdminServer) GetAdminData(username string) (AdminData, error) {
 		Trends:            s.GetDashboardTrends(),
 		TierStats:         topology.TierStats,
 		VersionSummary:    buildClusterVersionSummary(volumeServersData.VolumeServers, filerNodes, s3Nodes, messageBrokers),
+
+		UnderReplicatedVolumes: topology.UnderReplicatedVolumes,
+		MisplacedVolumes:       topology.MisplacedVolumes,
 	}
 
 	return adminData, nil

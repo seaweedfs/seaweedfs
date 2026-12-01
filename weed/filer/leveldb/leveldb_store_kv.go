@@ -50,6 +50,11 @@ func (store *LevelDBStore) VisitKvPrefix(ctx context.Context, prefix []byte, vis
 	return iter.Error()
 }
 
+// KvBatchGet reads the keys one at a time: the reads are local.
+func (store *LevelDBStore) KvBatchGet(ctx context.Context, keys [][]byte) (map[string][]byte, error) {
+	return filer.KvGetEach(ctx, store.KvGet, keys, 1)
+}
+
 func (store *LevelDBStore) KvDelete(ctx context.Context, key []byte) (err error) {
 
 	err = store.db.Delete(key, nil)

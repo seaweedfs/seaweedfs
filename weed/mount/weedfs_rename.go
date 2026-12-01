@@ -412,7 +412,7 @@ func (wfs *WFS) Rename(cancel <-chan struct{}, in *fuse.RenameIn, oldName string
 	// makes it. Windows is where this bites: the close carrying the flush runs
 	// after the application's CloseHandle returned, so the flush can land on
 	// top of what the rename just put there.
-	var restoreTarget func()
+	var markTarget func()
 	if in.Flags == RenameEmptyFlag {
 		targetInode, targetMapped := wfs.inodeToPath.GetInode(newPath)
 		if !targetMapped && newEntry != nil && newEntry.Attributes != nil {
@@ -421,13 +421,12 @@ func (wfs *WFS) Rename(cancel <-chan struct{}, in *fuse.RenameIn, oldName string
 			targetInode = newEntry.Attributes.Inode
 		}
 		if targetInode != 0 && targetInode != sourceInode {
-			// Drained before the mark, not after: a flush already queued
-			// belongs to the destination as it stands, and one that runs
-			// marked is skipped and takes its handle with it, past the reach
-			// of the restore below.
+			// A flush already queued belongs to the destination as it stands.
+			// The mark waits for the rename to go through: a flush skipped as
+			// replaced before a rename the filer then refused loses its
+			// writes, and a close takes the handle with it.
 			wfs.waitForPendingAsyncFlush(context.Background(), targetInode)
-			epoch := wfs.markHandleDeleted(targetInode)
-			restoreTarget = func() { wfs.clearHandleDeleted(targetInode, epoch) }
+			markTarget = func() { wfs.markHandleDeleted(targetInode) }
 		}
 	}
 
@@ -448,11 +447,11 @@ func (wfs *WFS) Rename(cancel <-chan struct{}, in *fuse.RenameIn, oldName string
 	err := func() error {
 		defer wfs.lockRenamePublication(oldPath, newPath)()
 		err := wfs.doRename(context.Background(), request, oldPath, newPath, &newPathLock)
-		if err != nil && restoreTarget != nil {
-			// A rename that does not happen leaves the destination where it
-			// was, so its handle has to go back to writing that name, before
-			// a flush that waited for the rename looks at it.
-			restoreTarget()
+		if err == nil && markTarget != nil {
+			// Under the publication locks: a flush of the destination that
+			// waited for the rename sees the mark and leaves the new content
+			// alone; after a refused rename it publishes.
+			markTarget()
 		}
 		return err
 	}()
@@ -462,7 +461,7 @@ func (wfs *WFS) Rename(cancel <-chan struct{}, in *fuse.RenameIn, oldName string
 		// instead of raw errno to stay portable across platforms (errno
 		// numeric values differ between Linux and macOS).
 		msg := err.Error()
-		if strings.Contains(msg, "not found") {
+		if strings.Contains(msg, "not found") || strings.Contains(msg, filer_pb.ErrNotFound.Error()) {
 			return fuse.Status(syscall.ENOENT)
 		} else if strings.Contains(msg, "not empty") {
 			return fuse.Status(syscall.ENOTEMPTY)

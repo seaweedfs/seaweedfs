@@ -16,4 +16,9 @@ const (
 
 	// Source file tracking for parquet deduplication
 	ExtendedAttrSources = "sources" // JSON-encoded list of source log files
+
+	// Partition fence metadata
+	ExtendedAttrFenceWriter = "writer" // address of the broker holding the partition's fence
+	ExtendedAttrFenceEpoch  = "epoch"  // decimal assignment epoch the fence was taken for
+	ExtendedAttrFenceSealed = "sealed" // "true" once the partition takes no more writes
 )

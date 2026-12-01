@@ -95,7 +95,7 @@ func TestPersistedLogScanListsFromScanStart(t *testing.T) {
 	f.persistedLogCache = newPersistedLogCache(1 << 20)
 	fillLogDay(store.stubFilerStore, "2026-10-25", 12*60+30, false)
 
-	v, err := f.collectPersistedLogBuffer(log_buffer.NewMessagePosition(listingTestCursor.UnixNano(), -2), 0)
+	v, err := f.collectPersistedLogBuffer(context.Background(), log_buffer.NewMessagePosition(listingTestCursor.UnixNano(), -2), 0)
 	if err != nil {
 		t.Fatalf("collectPersistedLogBuffer: %v", err)
 	}
@@ -166,7 +166,7 @@ func TestLogListingsOnUnorderedStoreListWholeDay(t *testing.T) {
 	})
 	t.Run("persisted log scan", func(t *testing.T) {
 		store, f := newStore(false)
-		v, err := f.collectPersistedLogBuffer(log_buffer.NewMessagePosition(listingTestCursor.UnixNano(), -2), 0)
+		v, err := f.collectPersistedLogBuffer(context.Background(), log_buffer.NewMessagePosition(listingTestCursor.UnixNano(), -2), 0)
 		if err != nil {
 			t.Fatalf("collectPersistedLogBuffer: %v", err)
 		}

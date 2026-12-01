@@ -49,19 +49,22 @@ type walkCheckpointFile struct {
 	SavedNs   int64             `json:"saved_ns,omitempty"`
 }
 
+// WalkCheckpointPrefix starts the name of every walk checkpoint in CursorDir.
+const WalkCheckpointPrefix = "walk-"
+
 func walkCheckpointFileName(shards []int) string {
 	contiguous := len(shards) > 1
 	for i := 1; i < len(shards); i++ {
 		contiguous = contiguous && shards[i] == shards[i-1]+1
 	}
 	if contiguous {
-		return fmt.Sprintf("walk-%02d-%02d.json", shards[0], shards[len(shards)-1])
+		return fmt.Sprintf(WalkCheckpointPrefix+"%02d-%02d.json", shards[0], shards[len(shards)-1])
 	}
 	parts := make([]string, len(shards))
 	for i, sh := range shards {
 		parts[i] = fmt.Sprintf("%02d", sh)
 	}
-	return "walk-" + strings.Join(parts, "_") + ".json"
+	return WalkCheckpointPrefix + strings.Join(parts, "_") + ".json"
 }
 
 func (p *FilerCursorPersister) LoadWalk(ctx context.Context, shards []int) (WalkCheckpoint, bool, error) {
@@ -143,11 +146,12 @@ func loadWalkProgress(ctx context.Context, store WalkCheckpointPersister, view *
 	sorted := slices.Clone(shards)
 	slices.Sort(sorted)
 	now := time.Now()
+	// A fresh walk saves at its first progress: until then no record holds
+	// the metadata log its completion will replay.
 	w := &walkProgress{
-		store:   store,
-		cp:      WalkCheckpoint{ViewHash: engine.WalkContentHash(view), Shards: sorted, Resume: map[string]string{}, StartedAt: now},
-		done:    map[string]bool{},
-		savedAt: now,
+		store: store,
+		cp:    WalkCheckpoint{ViewHash: engine.WalkContentHash(view), Shards: sorted, Resume: map[string]string{}, StartedAt: now},
+		done:  map[string]bool{},
 	}
 	if store == nil {
 		return w
@@ -182,6 +186,7 @@ func loadWalkProgress(ctx context.Context, store WalkCheckpointPersister, view *
 	w.cp.SavedAt = saved.SavedAt
 	w.resumed = len(w.done) > 0 || len(w.cp.Resume) > 0
 	if w.resumed {
+		w.savedAt = now
 		w.cp.StartedAt = saved.StartedAt
 		glog.V(0).Infof("walker: shards %v resume with %d bucket(s) done and %d partly walked", sorted, len(w.done), len(w.cp.Resume))
 	}

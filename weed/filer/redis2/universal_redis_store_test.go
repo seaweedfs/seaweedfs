@@ -318,6 +318,42 @@ func TestListDirectoryEntriesAcrossFetchBatches(t *testing.T) {
 	}
 }
 
+// Members dropped as missing or expired do not shorten the page: the listing
+// reads on past them until it has handed over limit entries.
+func TestListDirectoryEntriesFillsThePagePastDroppedMembers(t *testing.T) {
+	store, dir := newTestStore(t, "")
+	ctx := context.Background()
+
+	var want []string
+	for i := 0; i < 10; i++ {
+		name := fmt.Sprintf("f%02d", i)
+		switch {
+		case i == 1:
+			insertLogicallyExpiredTestEntry(t, store, dir.Child(name))
+		case i == 2 || i == 3:
+			insertTestEntry(t, store, dir.Child(name), 0)
+			if err := store.Client.Del(ctx, store.getKey(string(dir.Child(name)))).Err(); err != nil {
+				t.Fatalf("drop value key: %v", err)
+			}
+		default:
+			insertTestEntry(t, store, dir.Child(name), 0)
+			want = append(want, name)
+		}
+	}
+
+	var names []string
+	lastFileName, err := store.ListDirectoryEntries(ctx, dir, "", false, 5, func(entry *filer.Entry) (bool, error) {
+		names = append(names, entry.Name())
+		return true, nil
+	})
+	if err != nil {
+		t.Fatalf("ListDirectoryEntries %s: %v", dir, err)
+	}
+	if fmt.Sprint(names) != fmt.Sprint(want[:5]) || lastFileName != want[4] {
+		t.Fatalf("listed %v up to %q, want %v up to %q", names, lastFileName, want[:5], want[4])
+	}
+}
+
 func TestListDirectoryEntriesStopsAtUnreadableMember(t *testing.T) {
 	store, dir := newTestStore(t, "")
 	ctx := context.Background()

@@ -108,6 +108,38 @@ func TestListDirectoryEntriesRemovesOrphanedIndexMembers(t *testing.T) {
 	}
 }
 
+// Orphaned members do not shorten the page: the listing reads on past them
+// until it has handed over limit entries.
+func TestListDirectoryEntriesFillsThePagePastOrphanedMembers(t *testing.T) {
+	store, dir := newTestStore(t)
+	ctx := context.Background()
+
+	var want []string
+	for i := 0; i < 10; i++ {
+		name := fmt.Sprintf("f%02d", i)
+		insertTestEntry(t, store, dir.Child(name))
+		if i == 1 || i == 2 {
+			if err := store.Client.Del(ctx, string(dir.Child(name))).Err(); err != nil {
+				t.Fatalf("drop value key: %v", err)
+			}
+			continue
+		}
+		want = append(want, name)
+	}
+
+	var names []string
+	lastFileName, err := store.ListDirectoryEntries(ctx, dir, "", false, 5, func(entry *filer.Entry) (bool, error) {
+		names = append(names, entry.Name())
+		return true, nil
+	})
+	if err != nil {
+		t.Fatalf("ListDirectoryEntries %s: %v", dir, err)
+	}
+	if fmt.Sprint(names) != fmt.Sprint(want[:5]) || lastFileName != want[4] {
+		t.Fatalf("listed %v up to %q, want %v up to %q", names, lastFileName, want[:5], want[4])
+	}
+}
+
 func TestRemoveOrphanedDirectoryListMemberKeepsRecreatedEntry(t *testing.T) {
 	store, dir := newTestStore(t)
 

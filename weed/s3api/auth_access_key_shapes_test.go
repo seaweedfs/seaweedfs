@@ -139,3 +139,30 @@ func TestRecordedKeyForAnSTSSession(t *testing.T) {
 	iam.handleAuthResult(httptest.NewRecorder(), outer, identity, s3err.ErrNone, func(http.ResponseWriter, *http.Request) {})
 	assert.Equal(t, sessionInfo.Credentials.AccessKeyId, s3err.GetAccessLog(outer, http.StatusOK, s3err.ErrNone).AccessKeyId)
 }
+
+// An STS session's request records when the session expires; a stored key
+// without an expiry records none.
+func TestRecordedCredentialExpiration(t *testing.T) {
+	stsService, config := setupTestSTSService(t)
+	iam := NewIdentityAccessManagementWithStore(&S3ApiServerOption{}, nil, "memory")
+	iam.SetIAMIntegration(&S3IAMIntegration{stsService: stsService, enabled: true})
+	sessionInfo, sessionToken := issueTestSession(t, stsService, config)
+
+	r, err := newTestRequest(http.MethodGet, "https://example.com/reports/data.csv", 0, nil)
+	require.NoError(t, err)
+	r.Header.Set("X-Amz-Security-Token", sessionToken)
+	require.NoError(t, signRequestV4(r, sessionInfo.Credentials.AccessKeyId, sessionInfo.Credentials.SecretAccessKey))
+	r = s3_constants.EnsureIdentityHolder(r)
+	_, errCode := iam.reqSignatureV4Verify(r)
+	require.Equal(t, s3err.ErrNone, errCode)
+	assert.Equal(t, sessionInfo.ExpiresAt.Unix(), s3_constants.CredentialExpirationFromContext(r.Context()))
+
+	stored := newSharedIdentityIAM()
+	r, err = newTestRequest(http.MethodGet, "https://example.com/bucket/f.parquet", 0, nil)
+	require.NoError(t, err)
+	require.NoError(t, signRequestV4(r, sharedKeyA, sharedSecretA))
+	r = s3_constants.EnsureIdentityHolder(r)
+	_, errCode = stored.reqSignatureV4Verify(r)
+	require.Equal(t, s3err.ErrNone, errCode)
+	assert.Zero(t, s3_constants.CredentialExpirationFromContext(r.Context()))
+}

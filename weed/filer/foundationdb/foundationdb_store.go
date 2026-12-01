@@ -592,9 +592,7 @@ func (store *FoundationDBStore) ListDirectoryEntries(ctx context.Context, dirPat
 }
 
 func (store *FoundationDBStore) ListDirectoryPrefixedEntries(ctx context.Context, dirPath util.FullPath, startFileName string, includeStartFile bool, limit int64, prefix string, eachEntryFunc filer.ListEachEntryFunc) (lastFileName string, err error) {
-	// Cap limit for optimal FoundationDB performance
-	// Large batches can cause transaction timeouts and increase memory pressure
-	if limit > MAX_DIRECTORY_LIST_LIMIT || limit <= 0 {
+	if limit <= 0 {
 		limit = MAX_DIRECTORY_LIST_LIMIT
 	}
 
@@ -651,63 +649,68 @@ func (store *FoundationDBStore) ListDirectoryPrefixedEntries(ctx context.Context
 	// End selector is the end of our calculated range
 	endSelector := fdb.FirstGreaterOrEqual(endKey)
 
-	var kvs []fdb.KeyValue
-	var rangeErr error
-	// Check if there's a transaction in context
-	if tx, exists := store.getTransactionFromContext(ctx); exists {
-		sr := fdb.SelectorRange{Begin: beginSelector, End: endSelector}
-		kvs, rangeErr = tx.GetRange(sr, fdb.RangeOptions{Limit: int(limit)}).GetSliceWithError()
+	// Read in batches: large ranges can cause transaction timeouts and increase memory pressure
+	var count int64
+	for count < limit {
+		batchLimit := min(limit-count, MAX_DIRECTORY_LIST_LIMIT)
+		kvs, rangeErr := store.getRange(ctx, fdb.SelectorRange{Begin: beginSelector, End: endSelector}, int(batchLimit))
 		if rangeErr != nil {
-			return "", fmt.Errorf("scanning %s: %w", dirPath, rangeErr)
+			return lastFileName, fmt.Errorf("scanning %s: %w", dirPath, rangeErr)
 		}
-	} else {
-		result, err := store.database.ReadTransact(func(rtr fdb.ReadTransaction) (interface{}, error) {
-			sr := fdb.SelectorRange{Begin: beginSelector, End: endSelector}
-			kvSlice, err := rtr.GetRange(sr, fdb.RangeOptions{Limit: int(limit)}).GetSliceWithError()
-			if err != nil {
-				return nil, err
+
+		for _, kv := range kvs {
+			fileName, extractErr := store.extractFileName(kv.Key)
+			if extractErr != nil {
+				glog.Warningf("list %s: failed to extract fileName from key %v: %v", dirPath, kv.Key, extractErr)
+				continue
 			}
-			return kvSlice, nil
-		})
-		if err != nil {
-			return "", fmt.Errorf("scanning %s: %w", dirPath, err)
-		}
-		var ok bool
-		kvs, ok = result.([]fdb.KeyValue)
-		if !ok {
-			return "", fmt.Errorf("unexpected type from ReadTransact: %T, expected []fdb.KeyValue", result)
-		}
-	}
 
-	for _, kv := range kvs {
-		fileName, extractErr := store.extractFileName(kv.Key)
-		if extractErr != nil {
-			glog.Warningf("list %s: failed to extract fileName from key %v: %v", dirPath, kv.Key, extractErr)
-			continue
-		}
+			entry := &filer.Entry{
+				FullPath: util.NewFullPath(string(dirPath), fileName),
+			}
 
-		entry := &filer.Entry{
-			FullPath: util.NewFullPath(string(dirPath), fileName),
-		}
+			if decodeErr := entry.DecodeAttributesAndChunks(util.MaybeDecompressData(kv.Value)); decodeErr != nil {
+				glog.V(0).Infof("list %s : %v", entry.FullPath, decodeErr)
+				continue
+			}
 
-		if decodeErr := entry.DecodeAttributesAndChunks(util.MaybeDecompressData(kv.Value)); decodeErr != nil {
-			glog.V(0).Infof("list %s : %v", entry.FullPath, decodeErr)
-			continue
+			resEachEntryFunc, resEachEntryFuncErr := eachEntryFunc(entry)
+			if resEachEntryFuncErr != nil {
+				glog.ErrorfCtx(ctx, "failed to process eachEntryFunc for entry %q: %v", fileName, resEachEntryFuncErr)
+				return lastFileName, fmt.Errorf("failed to process eachEntryFunc for entry %q: %w", fileName, resEachEntryFuncErr)
+			}
+			if !resEachEntryFunc {
+				return lastFileName, nil
+			}
+
+			lastFileName = fileName
+			count++
 		}
 
-		resEachEntryFunc, resEachEntryFuncErr := eachEntryFunc(entry)
-		if resEachEntryFuncErr != nil {
-			glog.ErrorfCtx(ctx, "failed to process eachEntryFunc for entry %q: %v", fileName, resEachEntryFuncErr)
-			return lastFileName, fmt.Errorf("failed to process eachEntryFunc for entry %q: %w", fileName, resEachEntryFuncErr)
-		}
-		if !resEachEntryFunc {
+		if int64(len(kvs)) < batchLimit {
 			break
 		}
-
-		lastFileName = fileName
+		beginSelector = fdb.FirstGreaterThan(kvs[len(kvs)-1].Key)
 	}
 
 	return lastFileName, nil
+}
+
+func (store *FoundationDBStore) getRange(ctx context.Context, sr fdb.SelectorRange, limit int) ([]fdb.KeyValue, error) {
+	if tx, exists := store.getTransactionFromContext(ctx); exists {
+		return tx.GetRange(sr, fdb.RangeOptions{Limit: limit}).GetSliceWithError()
+	}
+	result, err := store.database.ReadTransact(func(rtr fdb.ReadTransaction) (interface{}, error) {
+		return rtr.GetRange(sr, fdb.RangeOptions{Limit: limit}).GetSliceWithError()
+	})
+	if err != nil {
+		return nil, err
+	}
+	kvs, ok := result.([]fdb.KeyValue)
+	if !ok {
+		return nil, fmt.Errorf("unexpected type from ReadTransact: %T, expected []fdb.KeyValue", result)
+	}
+	return kvs, nil
 }
 
 // KV operations
@@ -761,6 +764,39 @@ func (store *FoundationDBStore) KvGet(ctx context.Context, key []byte) ([]byte, 
 	}
 
 	return data, nil
+}
+
+// KvBatchGet issues every read of one transaction before it waits for any.
+func (store *FoundationDBStore) KvBatchGet(ctx context.Context, keys [][]byte) (map[string][]byte, error) {
+	read := func(rtr fdb.ReadTransaction) (interface{}, error) {
+		futures := make([]fdb.FutureByteSlice, len(keys))
+		for i, key := range keys {
+			futures[i] = rtr.Get(store.kvDir.Pack(tuple.Tuple{key}))
+		}
+		values := make(map[string][]byte, len(keys))
+		for i, future := range futures {
+			data, err := future.Get()
+			if err != nil {
+				return nil, err
+			}
+			if data != nil {
+				values[string(keys[i])] = data
+			}
+		}
+		return values, nil
+	}
+
+	var result interface{}
+	var err error
+	if tx, exists := store.getTransactionFromContext(ctx); exists {
+		result, err = read(tx)
+	} else {
+		result, err = store.database.ReadTransact(read)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("kv batch get: %w", err)
+	}
+	return result.(map[string][]byte), nil
 }
 
 func (store *FoundationDBStore) KvDelete(ctx context.Context, key []byte) error {

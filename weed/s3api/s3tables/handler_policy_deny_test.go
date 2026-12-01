@@ -1,7 +1,6 @@
 package s3tables
 
 import (
-	"context"
 	"encoding/json"
 	"fmt"
 	"path"
@@ -71,7 +70,7 @@ func startPolicyDenyManager(t *testing.T) (*s3tablestest.MemFiler, *Manager) {
 
 func runPolicyOp(t *testing.T, m *Manager, fs *s3tablestest.MemFiler, op string, req interface{}, identity string) error {
 	t.Helper()
-	return m.Execute(context.Background(), NewManagerClient(fs.Client), op, req, nil, identity)
+	return m.Execute(assignedCtx(), NewManagerClient(fs.Client), op, req, nil, identity)
 }
 
 func deniedTableReq(t *testing.T) (string, string, string) {

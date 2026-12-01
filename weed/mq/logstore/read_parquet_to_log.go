@@ -83,13 +83,20 @@ func GenParquetReadFunc(filerClient filer_pb.FilerClient, t topic.Topic, p topic
 			return startPosition, true, nil
 		}
 	}
-	recordType = schema.NewRecordTypeBuilder(recordType).
+	// files compacted before the _offset column existed lack it, and a row is read by column position
+	recordTypeWithoutOffset := schema.NewRecordTypeBuilder(proto.Clone(recordType).(*schema_pb.RecordType)).
 		WithField(SW_COLUMN_NAME_TS, schema.TypeInt64).
 		WithField(SW_COLUMN_NAME_KEY, schema.TypeBytes).
+		RecordTypeEnd()
+	recordType = schema.NewRecordTypeBuilder(proto.Clone(recordTypeWithoutOffset).(*schema_pb.RecordType)).
 		WithField(SW_COLUMN_NAME_OFFSET, schema.TypeInt64).
 		RecordTypeEnd()
 
 	parquetLevels, err := schema.ToParquetLevels(recordType)
+	if err != nil {
+		return nil
+	}
+	parquetLevelsWithoutOffset, err := schema.ToParquetLevels(recordTypeWithoutOffset)
 	if err != nil {
 		return nil
 	}
@@ -108,6 +115,13 @@ func GenParquetReadFunc(filerClient filer_pb.FilerClient, t topic.Topic, p topic
 
 		// create parquet reader
 		parquetReader := parquet.NewReader(readerAt)
+		fileRecordType, fileLevels := recordTypeWithoutOffset, parquetLevelsWithoutOffset
+		_, hasOffsetColumn := parquetReader.Schema().Lookup(SW_COLUMN_NAME_OFFSET)
+		if hasOffsetColumn {
+			fileRecordType, fileLevels = recordType, parquetLevels
+		}
+		// a row's offset is real only where the file records its range; -1 keeps it out of offset reads
+		hasOffsets := hasOffsetColumn && len(entry.Extended[mq.ExtendedAttrOffsetMin]) == 8
 		rows := make([]parquet.Row, 128)
 		for {
 			rowCount, readErr := parquetReader.ReadRows(rows)
@@ -116,7 +130,7 @@ func GenParquetReadFunc(filerClient filer_pb.FilerClient, t topic.Topic, p topic
 			for i := 0; i < rowCount; i++ {
 				row := rows[i]
 				// convert parquet row to schema_pb.RecordValue
-				recordValue, err := schema.ToRecordValue(recordType, parquetLevels, row)
+				recordValue, err := schema.ToRecordValue(fileRecordType, fileLevels, row)
 				if err != nil {
 					return processedTsNs, fmt.Errorf("ToRecordValue failed: %w", err)
 				}
@@ -133,9 +147,8 @@ func GenParquetReadFunc(filerClient filer_pb.FilerClient, t topic.Topic, p topic
 					return processedTsNs, fmt.Errorf("marshal record value: %w", marshalErr)
 				}
 
-				// Get offset from parquet, default to 0 if not present (backward compatibility)
-				var offset int64 = 0
-				if offsetValue, exists := recordValue.Fields[SW_COLUMN_NAME_OFFSET]; exists {
+				offset := int64(-1)
+				if offsetValue := recordValue.Fields[SW_COLUMN_NAME_OFFSET]; hasOffsets && offsetValue != nil {
 					offset = offsetValue.GetInt64Value()
 				}
 

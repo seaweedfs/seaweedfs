@@ -23,6 +23,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/storage/super_block"
 	"github.com/seaweedfs/seaweedfs/weed/storage/types"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/peer"
 	"google.golang.org/grpc/status"
 )
 
@@ -251,7 +252,9 @@ func (ms *MasterServer) LookupVolume(ctx context.Context, req *master_pb.LookupV
 		}
 		if result, found := volumeLocations[vid]; found {
 			var locations []*master_pb.Location
+			var urls []string
 			for _, loc := range result.Locations {
+				urls = append(urls, loc.Url)
 				locations = append(locations, &master_pb.Location{
 					Url:               loc.Url,
 					PublicUrl:         loc.PublicUrl,
@@ -269,11 +272,16 @@ func (ms *MasterServer) LookupVolume(ctx context.Context, req *master_pb.LookupV
 			if result.NotFound {
 				notFoundCount++
 			}
+			var minWritableCopies int
+			if volumeId, err := needle.NewVolumeId(vid); err == nil {
+				minWritableCopies = ms.Topo.DegradedMinCopies(req.Collection, volumeId, urls)
+			}
 			resp.VolumeIdLocations = append(resp.VolumeIdLocations, &master_pb.LookupVolumeResponse_VolumeIdLocation{
-				VolumeOrFileId: result.VolumeOrFileId,
-				Locations:      locations,
-				Error:          result.Error,
-				Auth:           auth,
+				VolumeOrFileId:    result.VolumeOrFileId,
+				Locations:         locations,
+				Error:             result.Error,
+				Auth:              auth,
+				MinWritableCopies: uint32(minWritableCopies),
 			})
 		}
 	}
@@ -473,6 +481,9 @@ func (ms *MasterServer) VacuumVolume(ctx context.Context, req *master_pb.VacuumV
 }
 
 func (ms *MasterServer) DisableVacuum(ctx context.Context, req *master_pb.DisableVacuumRequest) (*master_pb.DisableVacuumResponse, error) {
+	if err := ms.checkGrpcAdminAuth(ctx); err != nil {
+		return nil, err
+	}
 	// The caller explicitly indicates whether this disable request comes
 	// from the vacuum plugin monitor. Track ownership so the safety net
 	// in the vacuum loop won't override an operator's intentional disable.
@@ -486,6 +497,9 @@ func (ms *MasterServer) DisableVacuum(ctx context.Context, req *master_pb.Disabl
 }
 
 func (ms *MasterServer) EnableVacuum(ctx context.Context, req *master_pb.EnableVacuumRequest) (*master_pb.EnableVacuumResponse, error) {
+	if err := ms.checkGrpcAdminAuth(ctx); err != nil {
+		return nil, err
+	}
 	if req.GetByPlugin() {
 		ms.Topo.EnableVacuumByPlugin()
 	} else {
@@ -540,6 +554,9 @@ func (ms *MasterServer) VolumeMarkReadonly(ctx context.Context, req *master_pb.V
 }
 
 func (ms *MasterServer) ResumeVolumeGrowth(ctx context.Context, req *master_pb.ResumeVolumeGrowthRequest) (*master_pb.ResumeVolumeGrowthResponse, error) {
+	if err := ms.checkGrpcAdminAuth(ctx); err != nil {
+		return nil, err
+	}
 	if !ms.Topo.IsLeader() {
 		return nil, raft.NotLeaderError
 	}
@@ -547,6 +564,12 @@ func (ms *MasterServer) ResumeVolumeGrowth(ctx context.Context, req *master_pb.R
 }
 
 func (ms *MasterServer) VolumeGrow(ctx context.Context, req *master_pb.VolumeGrowRequest) (*master_pb.VolumeGrowResponse, error) {
+	// The growth loop calls this in-process, without a gRPC peer.
+	if _, fromPeer := peer.FromContext(ctx); fromPeer {
+		if err := ms.checkGrpcAdminAuth(ctx); err != nil {
+			return nil, err
+		}
+	}
 	if !ms.Topo.IsLeader() {
 		return nil, raft.NotLeaderError
 	}

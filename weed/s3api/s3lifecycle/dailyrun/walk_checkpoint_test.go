@@ -328,6 +328,21 @@ func TestWalkBuckets_ResumesFromPeriodicSave(t *testing.T) {
 	assert.Zero(t, left)
 }
 
+func TestWalkProgress_FreshWalkSavesAtFirstProgress(t *testing.T) {
+	h := newCheckpointHarness(t)
+	view := checkpointTestView(t, "")
+	w := loadWalkProgress(context.Background(), h.p, view, allShards(), []string{"a", "b"})
+	w.bucketDone(context.Background(), "a")
+	require.Len(t, h.store.saves, 1, "a walk that stalls after its first bucket must already hold the log")
+	w.bucketDone(context.Background(), "b")
+	assert.Len(t, h.store.saves, 1, "later saves wait for the interval")
+
+	resumed := loadWalkProgress(context.Background(), h.p, view, allShards(), []string{"a", "b", "c"})
+	require.True(t, resumed.resumed)
+	resumed.bucketDone(context.Background(), "c")
+	assert.Len(t, h.store.saves, 1, "a resumed walk already has its record on disk")
+}
+
 func TestWalkProgress_FailedPeriodicSaveWaitsForTheInterval(t *testing.T) {
 	h := newCheckpointHarness(t)
 	h.store.failAll = true

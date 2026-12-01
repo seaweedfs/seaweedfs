@@ -88,6 +88,7 @@ func TestContentFlushPreservesPeerChunks(t *testing.T) {
 	for _, name := range []string{"single-writer", "peer-append", "replaced", "deleted", "deferred-create", "deferred-create-race"} {
 		t.Run(name, func(t *testing.T) {
 			wfs := newInvalidateTestWFS(t)
+			wfs.option.ConcurrentWriteMerge = true
 			observed := flushConditionEntry(1)
 			live := flushConditionEntry(1, 3)
 			live.Chunks[1].Offset = 2
@@ -252,6 +253,7 @@ func chunkFileKeys(e *filer_pb.Entry) (keys []uint64) {
 // overwrite a peer's append either.
 func TestPeriodicMetadataFlushPreservesPeerChunks(t *testing.T) {
 	wfs := newInvalidateTestWFS(t)
+	wfs.option.ConcurrentWriteMerge = true
 	current := flushConditionEntry(1, 2)
 	fake := &contentFlushConditionFiler{entry: proto.Clone(current).(*filer_pb.Entry)}
 	startFakeFiler(t, wfs, fake)
@@ -285,6 +287,7 @@ func TestPeriodicMetadataFlushPreservesPeerChunks(t *testing.T) {
 // the peer's chunk is not dropped by the next publication from this handle.
 func TestContentFlushMergeThenRepeat(t *testing.T) {
 	wfs := newInvalidateTestWFS(t)
+	wfs.option.ConcurrentWriteMerge = true
 	fake := &contentFlushConditionFiler{entry: flushConditionEntry(1, 2)}
 	startFakeFiler(t, wfs, fake)
 	observed := flushConditionEntry(1)
@@ -318,8 +321,8 @@ func TestContentFlushMergeThenRepeat(t *testing.T) {
 }
 
 // The merge keeps a peer's attribute and extended changes the handle did not
-// make, applies the ones it did, and lets a local truncation clip the peer's
-// chunks past the new end.
+// make, applies the ones it did, and lets a local truncation clip the base's
+// chunks past the new end, but not the chunks a peer wrote since.
 func TestMergeContentEntry(t *testing.T) {
 	base := flushConditionEntry(1, 2)
 	base.Extended = map[string][]byte{"user.a": []byte("1"), "user.b": []byte("1")}
@@ -352,24 +355,53 @@ func TestMergeContentEntry(t *testing.T) {
 	truncated := proto.Clone(base).(*filer_pb.Entry)
 	truncated.Chunks = truncated.Chunks[:1]
 	truncated.Attributes.FileSize = 1
-	merged, ok = mergeContentEntry(stored, base, truncated, truncated, -1, false)
+	if _, ok := mergeContentEntry(stored, base, truncated, truncated, -1, false); ok {
+		t.Fatal("a stale truncate dropped the chunk a peer wrote")
+	}
+	peerChmod := proto.Clone(base).(*filer_pb.Entry)
+	peerChmod.Attributes.FileMode = 0600
+	merged, ok = mergeContentEntry(peerChmod, base, truncated, truncated, -1, false)
 	if !ok {
 		t.Fatal("truncation not merged")
 	}
-	if got := chunkFileKeys(merged); !slices.Equal(got, []uint64{1}) || merged.Attributes.FileSize != 1 {
-		t.Fatalf("truncated merge kept %v, size %d", got, merged.Attributes.FileSize)
+	if got := chunkFileKeys(merged); !slices.Equal(got, []uint64{1}) || merged.Attributes.FileSize != 1 || merged.Attributes.FileMode != 0600 {
+		t.Fatalf("truncated merge kept %v, size %d, mode %o", got, merged.Attributes.FileSize, merged.Attributes.FileMode)
 	}
 
-	// Truncated to 1, then written at 7: the peer chunk at 2 stays cut.
+	// Truncated to 1, then written at 7: the base chunk at 1 stays cut, and a
+	// peer chunk inside the truncated size stays.
 	regrown := proto.Clone(truncated).(*filer_pb.Entry)
 	regrown.Chunks = append(regrown.Chunks, &filer_pb.FileChunk{Fid: &filer_pb.FileId{VolumeId: 1, FileKey: 7, Cookie: 1}, Offset: 7, Size: 1, ModifiedTsNs: 7})
 	regrown.Attributes.FileSize = 8
-	merged, ok = mergeContentEntry(stored, base, regrown, regrown, 1, false)
+	peerInside := proto.Clone(base).(*filer_pb.Entry)
+	peerInside.Chunks = append(peerInside.Chunks, &filer_pb.FileChunk{Fid: &filer_pb.FileId{VolumeId: 1, FileKey: 9, Cookie: 1}, Offset: 0, Size: 1, ModifiedTsNs: 9})
+	merged, ok = mergeContentEntry(peerInside, base, regrown, regrown, 1, false)
 	if !ok {
 		t.Fatal("truncate then write not merged")
 	}
-	if got := chunkFileKeys(merged); !slices.Equal(got, []uint64{1, 7}) || merged.Attributes.FileSize != 8 {
+	if got := chunkFileKeys(merged); !slices.Equal(got, []uint64{1, 9, 7}) || merged.Attributes.FileSize != 8 {
 		t.Fatalf("truncate then write kept %v, size %d", got, merged.Attributes.FileSize)
+	}
+	if _, ok := mergeContentEntry(stored, base, regrown, regrown, 1, false); ok {
+		t.Fatal("a stale truncate cut the chunk a peer wrote")
+	}
+	// The handle's own commit whose answer was lost is no peer write.
+	committed := proto.Clone(base).(*filer_pb.Entry)
+	committed.Chunks = append(committed.Chunks, regrown.Chunks[1])
+	merged, ok = mergeContentEntry(committed, base, regrown, regrown, 1, false)
+	if !ok {
+		t.Fatal("refused the handle's own committed chunk")
+	}
+	if got := chunkFileKeys(merged); !slices.Equal(got, []uint64{1, 7}) || merged.Attributes.FileSize != 8 {
+		t.Fatalf("replayed commit kept %v, size %d", got, merged.Attributes.FileSize)
+	}
+	grown := proto.Clone(base).(*filer_pb.Entry)
+	grown.Chunks = append(grown.Chunks, regrown.Chunks[1])
+	grown.Attributes.FileSize = 8
+	committed.Attributes.FileSize = 8
+	merged, ok = mergeContentEntry(committed, base, grown, grown, -1, false)
+	if got := chunkFileKeys(merged); !ok || !slices.Equal(got, []uint64{1, 2, 7}) {
+		t.Fatalf("replayed commit without a truncate kept %v", got)
 	}
 
 	// Shortening a manifest reference leaves its members whole.
@@ -413,10 +445,18 @@ func TestMergeContentEntry(t *testing.T) {
 	unstamped.Chunks[0].Size, unstamped.Chunks[0].ModifiedTsNs = 3, 0
 	shortened := proto.Clone(unstamped).(*filer_pb.Entry)
 	shortened.Chunks[0].Size, shortened.Attributes.FileSize = 2, 2
-	peerAppend := proto.Clone(unstamped).(*filer_pb.Entry)
-	peerAppend.Chunks = append(peerAppend.Chunks, &filer_pb.FileChunk{Fid: &filer_pb.FileId{VolumeId: 1, FileKey: 9, Cookie: 1}, Offset: 3, Size: 1, ModifiedTsNs: 9})
-	if _, ok := mergeContentEntry(peerAppend, unstamped, shortened, shortened, 2, false); !ok {
+	peerWrite := proto.Clone(unstamped).(*filer_pb.Entry)
+	peerWrite.Chunks = append(peerWrite.Chunks, &filer_pb.FileChunk{Fid: &filer_pb.FileId{VolumeId: 1, FileKey: 9, Cookie: 1}, Offset: 1, Size: 1, ModifiedTsNs: 9})
+	if _, ok := mergeContentEntry(peerWrite, unstamped, shortened, shortened, 2, false); !ok {
 		t.Fatal("refused a truncate that shortened an unstamped base chunk")
+	}
+	// A base chunk the peer shortened holds no peer data: the truncate cuts it.
+	peerShortened := proto.Clone(unstamped).(*filer_pb.Entry)
+	peerShortened.Chunks[0].Size, peerShortened.Attributes.FileSize = 2, 2
+	cut := proto.Clone(unstamped).(*filer_pb.Entry)
+	cut.Chunks[0].Size, cut.Attributes.FileSize = 1, 1
+	if merged, ok := mergeContentEntry(peerShortened, unstamped, cut, cut, 1, false); !ok || merged.Attributes.FileSize != 1 {
+		t.Fatal("refused a truncate over a base chunk the peer shortened")
 	}
 
 	noInode := proto.Clone(base).(*filer_pb.Entry)
@@ -441,6 +481,41 @@ func TestMergeContentEntry(t *testing.T) {
 	}
 	if _, ok := mergeContentEntry(appended, empty, inline, inline, -1, false); ok {
 		t.Fatal("merged inline content next to chunks")
+	}
+}
+
+// A delayed flush keeps the later of two moved times, and a time only the
+// handle moved, even back.
+func TestMergeContentEntryKeepsLaterTime(t *testing.T) {
+	base := flushConditionEntry(1)
+	base.Attributes.Mtime, base.Attributes.Ctime = 100, 100
+	stored := proto.Clone(base).(*filer_pb.Entry)
+	stored.Chunks = append(stored.Chunks, &filer_pb.FileChunk{Fid: &filer_pb.FileId{VolumeId: 1, FileKey: 9, Cookie: 1}, Offset: 1, Size: 1, ModifiedTsNs: 9})
+	stored.Attributes.Mtime, stored.Attributes.MtimeNs = 300, 5
+	stored.Attributes.Ctime, stored.Attributes.CtimeNs = 300, 5
+	local := proto.Clone(base).(*filer_pb.Entry)
+	local.Chunks = append(local.Chunks, &filer_pb.FileChunk{Fid: &filer_pb.FileId{VolumeId: 1, FileKey: 7, Cookie: 1}, Offset: 2, Size: 1, ModifiedTsNs: 7})
+	local.Attributes.Mtime, local.Attributes.MtimeNs = 300, 1
+	local.Attributes.Ctime, local.Attributes.CtimeNs = 200, 0
+
+	merged, ok := mergeContentEntry(stored, base, local, local, -1, false)
+	if !ok {
+		t.Fatal("not merged")
+	}
+	if a := merged.Attributes; a.Mtime != 300 || a.MtimeNs != 5 || a.Ctime != 300 || a.CtimeNs != 5 {
+		t.Fatalf("delayed flush moved times back: mtime %d.%d ctime %d.%d", a.Mtime, a.MtimeNs, a.Ctime, a.CtimeNs)
+	}
+
+	local.Attributes.Mtime, local.Attributes.MtimeNs = 400, 0
+	if merged, _ = mergeContentEntry(stored, base, local, local, -1, false); merged.Attributes.Mtime != 400 || merged.Attributes.MtimeNs != 0 {
+		t.Fatalf("later local mtime not kept: %d.%d", merged.Attributes.Mtime, merged.Attributes.MtimeNs)
+	}
+
+	peerChmod := proto.Clone(base).(*filer_pb.Entry)
+	peerChmod.Attributes.FileMode = 0600
+	local.Attributes.Mtime, local.Attributes.MtimeNs = 50, 0
+	if merged, _ = mergeContentEntry(peerChmod, base, local, local, -1, false); merged.Attributes.Mtime != 50 {
+		t.Fatalf("mtime only the handle set: %d", merged.Attributes.Mtime)
 	}
 }
 

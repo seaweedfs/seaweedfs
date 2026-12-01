@@ -45,7 +45,8 @@ func ResolveS3Action(r *http.Request, baseAction string, bucket string, object s
 		s3_constants.ACTION_GET_OBJECT_LEGAL_HOLD,
 		s3_constants.ACTION_PUT_OBJECT_LEGAL_HOLD,
 		s3_constants.ACTION_GET_BUCKET_OBJECT_LOCK_CONFIG,
-		s3_constants.ACTION_PUT_BUCKET_OBJECT_LOCK_CONFIG:
+		s3_constants.ACTION_PUT_BUCKET_OBJECT_LOCK_CONFIG,
+		s3_constants.ACTION_GET_INCOMPLETE_UPLOAD:
 		return mapBaseActionToS3Format(baseAction)
 	}
 
@@ -155,6 +156,9 @@ func resolveFromQueryParameters(query url.Values, method string, hasObject bool)
 		case http.MethodDelete:
 			return s3_constants.S3_ACTION_ABORT_MULTIPART
 		case http.MethodGet:
+			if query.Has("part") {
+				return s3_constants.S3_ACTION_GET_OBJECT
+			}
 			return s3_constants.S3_ACTION_LIST_PARTS
 		}
 	}
@@ -417,6 +421,8 @@ func mapBaseActionToS3Format(baseAction string) string {
 		return s3_constants.S3_ACTION_BYPASS_GOVERNANCE
 	case s3_constants.ACTION_GET_OBJECT_RETENTION:
 		return s3_constants.S3_ACTION_GET_OBJECT_RETENTION
+	case s3_constants.ACTION_GET_INCOMPLETE_UPLOAD:
+		return s3_constants.S3_ACTION_GET_INCOMPLETE_UPLOAD
 	case s3_constants.ACTION_PUT_OBJECT_RETENTION:
 		return s3_constants.S3_ACTION_PUT_OBJECT_RETENTION
 	case s3_constants.ACTION_GET_OBJECT_LEGAL_HOLD:

@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"io"
+	"sync"
 
 	"github.com/seaweedfs/seaweedfs/weed/util"
+	"golang.org/x/sync/errgroup"
 )
 
 const CountEntryChunksForGzip = 50
@@ -44,9 +46,53 @@ type FilerStore interface {
 
 	KvPut(ctx context.Context, key []byte, value []byte) (err error)
 	KvGet(ctx context.Context, key []byte) (value []byte, err error)
+	// KvBatchGet returns the values of the keys the store holds, by key. A
+	// key it does not hold is left out.
+	KvBatchGet(ctx context.Context, keys [][]byte) (values map[string][]byte, err error)
 	KvDelete(ctx context.Context, key []byte) (err error)
 
 	Shutdown()
+}
+
+// KvGetEach reads the keys with kvGet, up to concurrency of them at a time,
+// for a store without a batch read of its own. A key not found is left out.
+func KvGetEach(ctx context.Context, kvGet func(context.Context, []byte) ([]byte, error), keys [][]byte, concurrency int) (map[string][]byte, error) {
+	values := make(map[string][]byte, len(keys))
+	if concurrency <= 1 {
+		for _, key := range keys {
+			value, err := kvGet(ctx, key)
+			if errors.Is(err, ErrKvNotFound) {
+				continue
+			}
+			if err != nil {
+				return nil, err
+			}
+			values[string(key)] = value
+		}
+		return values, nil
+	}
+	var mu sync.Mutex
+	g, gCtx := errgroup.WithContext(ctx)
+	g.SetLimit(concurrency)
+	for _, key := range keys {
+		g.Go(func() error {
+			value, err := kvGet(gCtx, key)
+			if errors.Is(err, ErrKvNotFound) {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+			mu.Lock()
+			values[string(key)] = value
+			mu.Unlock()
+			return nil
+		})
+	}
+	if err := g.Wait(); err != nil {
+		return nil, err
+	}
+	return values, nil
 }
 
 // ErrUnsupportedEntryScan is returned by EntryScanner.ScanEntries, before

@@ -60,6 +60,47 @@ func TestValidateConditionalHeadersForReadsMissingObject(t *testing.T) {
 	}
 }
 
+// If-None-Match uses the weak comparison and If-Match the strong one (RFC 9110
+// 13.1.1, 13.1.2): a W/ tag revalidates to 304 but never satisfies If-Match.
+func TestValidateConditionalHeadersForReadsWeakETags(t *testing.T) {
+	s3a := &S3ApiServer{}
+
+	entry := &filer_pb.Entry{
+		Attributes: &filer_pb.FuseAttributes{Mtime: time.Now().Unix()},
+		Extended:   map[string][]byte{s3_constants.ExtETagKey: []byte("d41d8cd98f00b204e9800998ecf8427e")},
+	}
+
+	testCases := []struct {
+		name   string
+		header string
+		value  string
+		entry  *filer_pb.Entry
+		want   s3err.ErrorCode
+	}{
+		{"if-none-match weak hit", s3_constants.IfNoneMatch, `W/"d41d8cd98f00b204e9800998ecf8427e"`, entry, s3err.ErrNotModified},
+		{"if-none-match weak hit in list", s3_constants.IfNoneMatch, `"0000", W/"d41d8cd98f00b204e9800998ecf8427e"`, entry, s3err.ErrNotModified},
+		{"if-none-match weak miss", s3_constants.IfNoneMatch, `W/"0000"`, entry, s3err.ErrNone},
+		{"if-none-match strong hit", s3_constants.IfNoneMatch, `"d41d8cd98f00b204e9800998ecf8427e"`, entry, s3err.ErrNotModified},
+		{"if-match weak tag", s3_constants.IfMatch, `W/"d41d8cd98f00b204e9800998ecf8427e"`, entry, s3err.ErrPreconditionFailed},
+		{"if-match strong hit after weak tag", s3_constants.IfMatch, `W/"0000", "d41d8cd98f00b204e9800998ecf8427e"`, entry, s3err.ErrNone},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := httptest.NewRequest(http.MethodGet, "/bucket/object", nil)
+			r.Header.Set(tc.header, tc.value)
+			headers, errCode := parseConditionalHeaders(r)
+			if errCode != s3err.ErrNone {
+				t.Fatalf("parseConditionalHeaders: %v", errCode)
+			}
+			result := s3a.validateConditionalHeadersForReads(r, headers, tc.entry, "bucket", "object")
+			if result.ErrorCode != tc.want {
+				t.Errorf("got %v, want %v", result.ErrorCode, tc.want)
+			}
+		})
+	}
+}
+
 func TestRemoteObjectETagAcrossCacheFill(t *testing.T) {
 	s3a := &S3ApiServer{}
 	entry := &filer_pb.Entry{
@@ -263,5 +304,30 @@ func TestSetResponseHeadersIgnoresOverridesForAnonymous(t *testing.T) {
 		} else if got := w.Header().Get("Content-Type"); got != "text/html" {
 			t.Errorf("%s request should apply response overrides, got Content-Type %q", name, got)
 		}
+	}
+}
+
+// A file written through a mount stores no MD5. When it also has no chunks
+// (it is empty, or small and kept inline) S3 answers with the MD5 of its
+// bytes, as AWS does for an empty object, not with an empty ETag.
+func TestObjectETagOfAnEntryWithoutChunks(t *testing.T) {
+	s3a := &S3ApiServer{}
+	tests := []struct {
+		name  string
+		entry *filer_pb.Entry
+		want  string
+	}{
+		{"empty file", &filer_pb.Entry{Attributes: &filer_pb.FuseAttributes{}}, `"d41d8cd98f00b204e9800998ecf8427e"`},
+		{"inline content", &filer_pb.Entry{Content: []byte("hello"), Attributes: &filer_pb.FuseAttributes{FileSize: 5}}, `"5d41402abc4b2a76b9719d911017c592"`},
+		{"a stored MD5 wins", &filer_pb.Entry{Attributes: &filer_pb.FuseAttributes{Md5: []byte{0xab, 0xcd}}}, `"abcd"`},
+		// a hole no chunk covers is not inline content: no hash to give
+		{"a hole only", &filer_pb.Entry{Attributes: &filer_pb.FuseAttributes{FileSize: 4096}}, `""`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := s3a.getObjectETag(tt.entry); got != tt.want {
+				t.Errorf("getObjectETag() = %s, want %s", got, tt.want)
+			}
+		})
 	}
 }

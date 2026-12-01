@@ -18,6 +18,24 @@ import (
 	"google.golang.org/grpc"
 )
 
+// ReceiveFileSendError turns a Send failure into the error the server
+// reported. A server that ends the stream leaves Send with only io.EOF; the
+// reason comes from CloseAndRecv, either as its status or, when the stream
+// ends OK, in the response's Error field (the Rust volume server does this).
+func ReceiveFileSendError(stream volume_server_pb.VolumeServer_ReceiveFileClient, sendErr error) error {
+	if !errors.Is(sendErr, io.EOF) {
+		return sendErr
+	}
+	resp, recvErr := stream.CloseAndRecv()
+	if recvErr != nil {
+		return recvErr
+	}
+	if resp.GetError() != "" {
+		return fmt.Errorf("server ended the upload: %s", resp.GetError())
+	}
+	return sendErr
+}
+
 // ShardDistributionOptions controls DistributeEcShards concurrency.
 // MaxShardTransfers:
 //   - nil / unset: no global cap; one in-flight per (destNode, disk_id), or
@@ -558,7 +576,7 @@ func sendShardFileToDestination(ctx context.Context, volumeID uint32, collection
 				},
 			})
 			if err != nil {
-				return fmt.Errorf("failed to send file info: %v", err)
+				return fmt.Errorf("failed to send file info: %v", ReceiveFileSendError(stream, err))
 			}
 
 			buffer := make([]byte, 64*1024)
@@ -571,7 +589,7 @@ func sendShardFileToDestination(ctx context.Context, volumeID uint32, collection
 						},
 					})
 					if err != nil {
-						return fmt.Errorf("failed to send file content: %v", err)
+						return fmt.Errorf("failed to send file content: %v", ReceiveFileSendError(stream, err))
 					}
 				}
 				if readErr == io.EOF {

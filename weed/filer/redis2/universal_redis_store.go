@@ -209,53 +209,58 @@ func (store *UniversalRedis2Store) ListDirectoryEntries(ctx context.Context, dir
 		}
 	}
 
-	members, err := store.Client.ZRangeByLex(ctx, dirListKey, &redis.ZRangeBy{
-		Min:    min,
-		Max:    "+",
-		Offset: 0,
-		Count:  limit,
-	}).Result()
-	if err != nil {
-		return lastFileName, fmt.Errorf("list %s : %v", dirPath, err)
-	}
-
-	// fetch entry meta
-	var entry *filer.Entry
-	var gets []*redis.StringCmd
-	for i, fileName := range members {
-		if i%listFetchBatchSize == 0 {
-			gets = store.getEntries(ctx, dirPath, members[i:])
-		}
-		path := util.NewFullPath(string(dirPath), fileName)
-		entry, err = decodeEntry(path, gets[i%listFetchBatchSize])
-		lastFileName = fileName
+	var count int64
+	for count < limit {
+		pageLimit := limit - count
+		members, err := store.Client.ZRangeByLex(ctx, dirListKey, &redis.ZRangeBy{
+			Min:    min,
+			Max:    "+",
+			Offset: 0,
+			Count:  pageLimit,
+		}).Result()
 		if err != nil {
-			glog.V(0).InfofCtx(ctx, "list %s : %v", path, err)
-			if err == filer_pb.ErrNotFound {
-				store.removeOrphanedDirectoryListMember(ctx, dirPath, fileName)
-				err = nil
-				continue
+			return lastFileName, fmt.Errorf("list %s : %v", dirPath, err)
+		}
+
+		// fetch entry meta
+		var gets []*redis.StringCmd
+		for i, fileName := range members {
+			if i%listFetchBatchSize == 0 {
+				gets = store.getEntries(ctx, dirPath, members[i:])
 			}
-			break
-		} else {
+			path := util.NewFullPath(string(dirPath), fileName)
+			entry, err := decodeEntry(path, gets[i%listFetchBatchSize])
+			lastFileName = fileName
+			if err != nil {
+				glog.V(0).InfofCtx(ctx, "list %s : %v", path, err)
+				if err == filer_pb.ErrNotFound {
+					store.removeOrphanedDirectoryListMember(ctx, dirPath, fileName)
+					continue
+				}
+				return lastFileName, err
+			}
 			if isLogicallyExpired(entry) {
 				store.deleteExpiredEntry(ctx, dirPath, path, fileName)
 				continue
 			}
 
+			count++
 			resEachEntryFunc, resEachEntryFuncErr := eachEntryFunc(entry)
 			if resEachEntryFuncErr != nil {
-				err = fmt.Errorf("failed to process eachEntryFunc: %w", resEachEntryFuncErr)
-				break
+				return lastFileName, fmt.Errorf("failed to process eachEntryFunc: %w", resEachEntryFuncErr)
 			}
-
 			if !resEachEntryFunc {
-				break
+				return lastFileName, nil
 			}
 		}
+
+		if int64(len(members)) < pageLimit {
+			break
+		}
+		min = "(" + lastFileName
 	}
 
-	return lastFileName, err
+	return lastFileName, nil
 }
 
 // getEntries pipelines the GETs for up to listFetchBatchSize of members. Each

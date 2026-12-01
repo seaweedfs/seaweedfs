@@ -213,12 +213,13 @@ func (n *NodeImpl) PickNodesByWeight(numberOfNodes int, option *VolumeGrowOption
 	candidatesWeights := make([]int64, 0, len(n.children))
 	//pick nodes which has enough free volumes as candidates, and use free volumes number as node weight.
 	for _, node := range n.children {
-		if node.AvailableSpaceFor(option) <= 0 {
+		weight := node.AvailableSpaceFor(option)
+		if weight <= 0 {
 			continue
 		}
-		totalWeights += node.AvailableSpaceFor(option)
+		totalWeights += weight
 		candidates = append(candidates, node)
-		candidatesWeights = append(candidatesWeights, node.AvailableSpaceFor(option))
+		candidatesWeights = append(candidatesWeights, weight)
 	}
 	n.RUnlock()
 	if len(candidates) < numberOfNodes {
@@ -244,6 +245,9 @@ func (n *NodeImpl) PickNodesByWeight(numberOfNodes int, option *VolumeGrowOption
 			}
 			lastWeights += weights
 		}
+	}
+	if len(sortedCandidates) < numberOfNodes {
+		return nil, nil, errors.New("not enough weighted data nodes found")
 	}
 	// Servers holding fewer writable volumes of the layout come first; the
 	// weighted order above only breaks ties among them.

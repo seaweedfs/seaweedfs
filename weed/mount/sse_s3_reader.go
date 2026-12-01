@@ -26,6 +26,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
+	"github.com/seaweedfs/seaweedfs/weed/security"
 )
 
 var (
@@ -48,7 +49,7 @@ type SSES3Reader struct {
 
 // NewSSES3Reader reads through the S3 gateways the filer's masters list for
 // its filer group.
-func NewSSES3Reader(ctx context.Context, bucketPath string, filers []pb.ServerAddress, grpcDialOption grpc.DialOption) (*SSES3Reader, error) {
+func NewSSES3Reader(ctx context.Context, bucketPath string, filers []pb.ServerAddress, grpcDialOption grpc.DialOption, filerTokenSource security.FilerTokenSource) (*SSES3Reader, error) {
 	cfg, err := config.LoadDefaultConfig(ctx, config.WithDefaultRegion("us-east-1"))
 	if err != nil {
 		return nil, err
@@ -56,17 +57,19 @@ func NewSSES3Reader(ctx context.Context, bucketPath string, filers []pb.ServerAd
 	return &SSES3Reader{
 		cfg: cfg,
 		endpoints: func(ctx context.Context) ([]string, error) {
-			return listS3Endpoints(ctx, filers, grpcDialOption)
+			return listS3Endpoints(ctx, filers, grpcDialOption, filerTokenSource)
 		},
 		root:   bucketPath + "/",
 		bucket: path.Base(bucketPath),
 	}, nil
 }
 
-func listS3Endpoints(ctx context.Context, filers []pb.ServerAddress, grpcDialOption grpc.DialOption) ([]string, error) {
+// listS3Endpoints asks a filer for its masters with the mount's filer token,
+// then the masters for the gateways; the master calls carry no filer token.
+func listS3Endpoints(ctx context.Context, filers []pb.ServerAddress, grpcDialOption grpc.DialOption, filerTokenSource security.FilerTokenSource) ([]string, error) {
 	var masters []string
 	var filerGroup string
-	if err := pb.WithOneOfGrpcFilerClients(false, filers, grpcDialOption, func(client filer_pb.SeaweedFilerClient) error {
+	if err := pb.WithOneOfGrpcFilerClients(false, filers, grpcDialOption, filerTokenSource, func(client filer_pb.SeaweedFilerClient) error {
 		resp, err := client.GetFilerConfiguration(ctx, &filer_pb.GetFilerConfigurationRequest{})
 		if err != nil {
 			return err
@@ -176,7 +179,7 @@ func sseObjectETag(entry *filer_pb.Entry) string {
 func (r *SSES3Reader) readAt(ctx context.Context, fullPath, etag, version string, size int64, buf []byte, offset int64) (int64, error) {
 	key, ok := strings.CutPrefix(fullPath, r.root)
 	if !ok || key == "" || key == "." || key == ".." || path.IsAbs(key) || path.Clean(key) != key || strings.HasPrefix(key, "../") {
-		return 0, errNativeSSES3Read
+		return 0, errNativeSSERead
 	}
 	versionFile := false
 	if dir, name := path.Split(key); version != "" && name == "v_"+version {

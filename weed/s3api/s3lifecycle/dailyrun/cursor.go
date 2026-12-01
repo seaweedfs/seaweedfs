@@ -72,6 +72,9 @@ type cursorFile struct {
 	RuleSetHash  []byte `json:"rule_set_hash"`
 	PromotedHash []byte `json:"promoted_hash"`
 	LastWalkedNs int64  `json:"last_walked_ns,omitempty"`
+	// SavedNs changes on every save, so the file's mtime shows the shard
+	// is live even while its position stays put.
+	SavedNs int64 `json:"saved_ns,omitempty"`
 }
 
 // CursorPersister loads and saves daily-replay cursors. The Phase 2
@@ -150,6 +153,7 @@ func (p *FilerCursorPersister) Save(ctx context.Context, shardID int, c Cursor) 
 		RuleSetHash:  c.RuleSetHash[:],
 		PromotedHash: c.PromotedHash[:],
 		LastWalkedNs: c.LastWalkedNs,
+		SavedNs:      time.Now().UnixNano(),
 	}
 	var buf bytes.Buffer
 	enc := json.NewEncoder(&buf)

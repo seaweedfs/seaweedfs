@@ -113,11 +113,12 @@ func (c *commandMqTopicTruncate) clearPartitionData(commandEnv *CommandEnv, part
 
 		fileName := entry.Name
 
-		// Preserve configuration files
+		// Preserve configuration files and the partition fence
 		if strings.HasSuffix(fileName, ".conf") ||
 			strings.HasSuffix(fileName, ".config") ||
 			fileName == "topic.conf" ||
-			fileName == "partition.conf" {
+			fileName == "partition.conf" ||
+			fileName == topic.PartitionFenceName {
 			fmt.Fprintf(writer, "  Preserving config file: %s\n", fileName)
 			return nil
 		}

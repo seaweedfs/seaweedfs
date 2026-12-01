@@ -252,6 +252,27 @@ func TestDeleteBucketNamedAfterSharedCollection(t *testing.T) {
 	}
 }
 
+// A filer logging elsewhere still keeps the default meta log collection:
+// other filers may write their logs there.
+func TestDeleteBucketKeepsDefaultMetaLogCollection(t *testing.T) {
+	f, store, master := newFilerWithFakeMaster(t)
+	f.FilerConf.SetLocationConf(&filer_pb.FilerConf_PathConf{
+		LocationPrefix: "/buckets/a",
+		Collection:     defaultMetaLogCollection,
+	})
+	seedBucket(t, store, util.FullPath("/buckets/a"))
+
+	if err := f.DeleteEntryMetaAndData(context.Background(), "/buckets/a", true, false, true, false, nil, time.Time{}); err != nil {
+		t.Fatalf("DeleteEntryMetaAndData: %v", err)
+	}
+
+	select {
+	case call := <-master.calls:
+		t.Fatalf("default meta log collection was deleted: %q", call.name)
+	default:
+	}
+}
+
 // A rule pointing a non-bucket path at the same collection keeps it: the
 // collection serves files the bucket delete must not orphan.
 func TestDeleteBucketKeepsCollectionUsedByNonBucketPath(t *testing.T) {

@@ -128,3 +128,55 @@ func TestStageCreateCannotReachVectorIndex(t *testing.T) {
 		})
 	}
 }
+
+// A Lance dataset outside the vector namespace loads as an empty Iceberg
+// table, but neither commit path may write Iceberg metadata over it: the
+// record's location is the Lance client's dataset root.
+func TestCatalogOnlyTableRefusesIcebergCommits(t *testing.T) {
+	filer := s3tablestest.Start(t)
+	s := NewServer(s3tables.NewManagerClient(filer.Client), openAuthenticator{})
+	router := mux.NewRouter().SkipClean(true)
+	s.RegisterRoutes(router)
+
+	admin := s3tables.NewManager()
+	admin.SetTrusted(true)
+	client := s3tables.NewManagerClient(filer.Client)
+	arn, err := s3tables.BuildBucketARN(s3tables.DefaultRegion, s3tables.DefaultAccountID, "lbk")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const datasetRoot = "s3://lbk/ds/t.lance"
+	for _, op := range []struct {
+		name string
+		req  interface{}
+	}{
+		{"CreateTableBucket", &s3tables.CreateTableBucketRequest{Name: "lbk", Format: s3tables.FormatLance}},
+		{"CreateNamespace", &s3tables.CreateNamespaceRequest{TableBucketARN: arn, Namespace: []string{"ds"}}},
+		{"CreateTable", &s3tables.CreateTableRequest{TableBucketARN: arn, Namespace: []string{"ds"},
+			Name: "t", Format: s3tables.FormatLance, MetadataLocation: datasetRoot}},
+	} {
+		if err := admin.Execute(s3tables.WithCatalogAssignedLocation(t.Context()), client, op.name, op.req, nil, ""); err != nil {
+			t.Fatalf("%s: %v", op.name, err)
+		}
+	}
+
+	for name, tc := range map[string]struct{ path, body string }{
+		"commit table":       {"/v1/lbk/namespaces/ds/tables/t", `{"requirements":[],"updates":[]}`},
+		"commit transaction": {"/v1/lbk/transactions/commit", `{"table-changes":[{"identifier":{"namespace":["ds"],"name":"t"},"requirements":[],"updates":[]}]}`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(tc.body)))
+			if rec.Code != http.StatusBadRequest {
+				t.Errorf("commit = %d (%s), want 400", rec.Code, rec.Body.String())
+			}
+			var got s3tables.GetTableResponse
+			if err := admin.Execute(t.Context(), client, "GetTable", &s3tables.GetTableRequest{TableBucketARN: arn, Namespace: []string{"ds"}, Name: "t"}, &got, ""); err != nil {
+				t.Fatal(err)
+			}
+			if got.MetadataLocation != datasetRoot {
+				t.Errorf("metadata location = %q, want %q", got.MetadataLocation, datasetRoot)
+			}
+		})
+	}
+}

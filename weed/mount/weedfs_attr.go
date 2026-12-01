@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"runtime"
+	"sync"
 	"syscall"
 	"time"
 
@@ -108,6 +109,16 @@ func (wfs *WFS) SetAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse
 		}
 	}
 	if fh != nil {
+		if _, ok := input.GetSize(); ok && path != "" && (!wfs.option.WritebackCache || wfs.option.NfsExport) {
+			// A size change is stored before the reply, as it is without an
+			// open handle. Deferred ahead of the unlocks below so it runs
+			// after them: the flush takes these locks itself.
+			defer func() {
+				if code == fuse.OK {
+					code = wfs.doFlush(context.Background(), fh, input.Uid, input.Gid, false, metadataFlushTimeout)
+				}
+			}()
+		}
 		active := wfs.fhLockTable.AcquireLock("SetAttr", fh.fh, util.ExclusiveLock)
 		defer wfs.fhLockTable.ReleaseLock(fh.fh, active)
 		fh.entryLock.Lock()
@@ -130,6 +141,10 @@ func (wfs *WFS) SetAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse
 
 	if size, ok := input.GetSize(); ok {
 		glog.V(4).Infof("%v setattr set size=%v chunks=%d", path, size, len(entry.GetChunks()))
+		// Refused before anything changes: the flush would refuse it after.
+		if current := filer.FileSize(entry); size > current && wfs.isOverQuotaAfter(size-current) {
+			return fuse.Status(syscall.ENOSPC)
+		}
 		// Invalidate the open-mtime cache so the next Open does not set
 		// FOPEN_KEEP_CACHE with stale kernel page cache data.
 		wfs.invalidateOpenMtimeCache(input.NodeId)
@@ -144,13 +159,29 @@ func (wfs *WFS) SetAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse
 		}
 		oldFileSize := filer.FileSize(entry)
 		if size < oldFileSize {
+			// A manifest the cut goes through is cut as the chunks it holds.
+			cut, expanded, err := wfs.cutThroughManifests(ctx, path, entry.GetChunks(), int64(size))
+			if err != nil {
+				if ctx.Err() != nil {
+					return fuse.EINTR
+				}
+				glog.Warningf("%v truncate to %d: %v", path, size, err)
+				return fuse.EIO
+			}
 			if fh != nil {
 				fh.noteTruncate(size)
+				if expanded {
+					// Its chunks are not in the handle's base: a merge would take
+					// them for writes of this handle and put back the ones a
+					// peer's truncate dropped. Like a rewrite, they cannot go over
+					// a peer's chunk change.
+					fh.noteRewrite()
+				}
 			}
 			// fmt.Printf("truncate %v \n", fullPath)
 			var chunks []*filer_pb.FileChunk
 			var truncatedChunks []*filer_pb.FileChunk
-			for _, chunk := range entry.GetChunks() {
+			for _, chunk := range cut {
 				int64Size := int64(chunk.Size)
 				if chunk.Offset+int64Size > int64(size) {
 					// this chunk is truncated
@@ -178,6 +209,12 @@ func (wfs *WFS) SetAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse
 		entry.Attributes.Mtime = truncNow.Unix()
 		entry.Attributes.MtimeNs = int32(truncNow.Nanosecond())
 		entry.Attributes.FileSize = size
+		if size == 0 {
+			clearS3Encryption(entry)
+			if fh != nil {
+				fh.entry.sseCheck = sync.Once{}
+			}
+		}
 		if size > oldFileSize {
 			// The writes that fill the range will not grow the file, so they
 			// charge nothing; the growth is counted here or the quota never

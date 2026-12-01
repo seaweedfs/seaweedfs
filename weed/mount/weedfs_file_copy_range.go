@@ -93,23 +93,18 @@ func (wfs *WFS) CopyFileRange(cancel <-chan struct{}, in *fuse.CopyFileRangeIn) 
 	}
 
 	// lock source and target file handles
-	fhOutActiveLock := fhOut.wfs.fhLockTable.AcquireLock("CopyFileRange", fhOut.fh, util.ExclusiveLock)
-	defer fhOut.wfs.fhLockTable.ReleaseLock(fhOut.fh, fhOutActiveLock)
+	unlockHandles := lockCopyFileRangeHandles(fhIn, fhOut)
+	defer unlockHandles()
 
 	if fhOut.entry == nil {
 		return 0, fuse.ENOENT
-	}
-
-	if fhIn.fh != fhOut.fh {
-		fhInActiveLock := fhIn.wfs.fhLockTable.AcquireLock("CopyFileRange", fhIn.fh, util.SharedLock)
-		defer fhIn.wfs.fhLockTable.ReleaseLock(fhIn.fh, fhInActiveLock)
 	}
 
 	// directories are not supported
 	if fhIn.entry.IsDirectory || fhOut.entry.IsDirectory {
 		return 0, fuse.EISDIR
 	}
-	if fhIn.entry.hasSSES3Data() {
+	if fhIn.entry.sseType() != filer_pb.SSEType_NONE {
 		return 0, fuse.ENOTSUP
 	}
 
@@ -167,7 +162,7 @@ func (wfs *WFS) CopyFileRange(cancel <-chan struct{}, in *fuse.CopyFileRangeIn) 
 		numBytesRead, err := readDataByFileHandle(
 			buff[:readLen], fhIn, offsetIn)
 		if err != nil {
-			if err == errNativeSSES3Read {
+			if err == errNativeSSERead {
 				return 0, fuse.ENOTSUP
 			}
 			glog.Warningf("file handle read %s %d (total %d): %v",
@@ -224,7 +219,34 @@ func (wfs *WFS) CopyFileRange(cancel <-chan struct{}, in *fuse.CopyFileRangeIn) 
 	return written, fuse.OK
 }
 
+// lockCopyFileRangeHandles takes the destination handle's lock exclusively and
+// the source handle's lock shared, in ascending FileHandleId order whichever of
+// the two is the destination. Two copies in opposite directions between the
+// same pair of files would otherwise each hold their destination and wait for
+// their source. It returns the function that releases both.
+func lockCopyFileRangeHandles(fhIn, fhOut *FileHandle) (unlock func()) {
+	lockTable := fhOut.wfs.fhLockTable
+	if fhIn.fh == fhOut.fh {
+		lock := lockTable.AcquireLock("CopyFileRange", fhOut.fh, util.ExclusiveLock)
+		return func() { lockTable.ReleaseLock(fhOut.fh, lock) }
+	}
+	first, firstType, second, secondType := fhOut, util.ExclusiveLock, fhIn, util.SharedLock
+	if fhIn.fh < fhOut.fh {
+		first, firstType, second, secondType = fhIn, util.SharedLock, fhOut, util.ExclusiveLock
+	}
+	firstLock := lockTable.AcquireLock("CopyFileRange", first.fh, firstType)
+	secondLock := lockTable.AcquireLock("CopyFileRange", second.fh, secondType)
+	return func() {
+		lockTable.ReleaseLock(second.fh, secondLock)
+		lockTable.ReleaseLock(first.fh, firstLock)
+	}
+}
+
 func (wfs *WFS) tryServerSideWholeFileCopy(cancel <-chan struct{}, in *fuse.CopyFileRangeIn, fhIn, fhOut *FileHandle) (written uint32, handled bool, code fuse.Status) {
+	if !wfs.canSignFilerCopy() {
+		glog.V(4).Infof("server-side copy: skipped (filer token file without a filer signing key)")
+		return 0, false, fuse.OK
+	}
 	if err := wfs.checkContentPublication(fhOut, nil); err != nil {
 		glog.V(4).Infof("server-side copy: skipped (%v)", err)
 		return 0, false, fuse.OK
@@ -527,6 +549,18 @@ func entryMatchesServerSideWholeFileCopy(copyRequest wholeFileServerCopyRequest,
 	return true
 }
 
+// canSignFilerCopy reports whether a server-side copy may be tried. A mount
+// with a filer token file but no filer signing key would send the filer HTTP
+// request unsigned: its token is a gRPC credential. That request is skipped, so
+// the copy streams through the chunk path instead of failing as ambiguous. A
+// mount without a token file keeps its behaviour, signed or not.
+func (wfs *WFS) canSignFilerCopy() bool {
+	return wfs.option == nil || wfs.option.FilerTokenSource == nil || len(wfs.option.FilerSigningKey) > 0
+}
+
+// filerCopyJWT signs the filer HTTP request of a server-side copy with the
+// filer HTTP key. A mount with only a filer token file holds no such key, so
+// it never tries a server-side copy; see canSignFilerCopy.
 func (wfs *WFS) filerCopyJWT() security.EncodedJwt {
 	if wfs.option == nil || len(wfs.option.FilerSigningKey) == 0 {
 		return ""

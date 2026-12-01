@@ -25,7 +25,7 @@ func (bc *BrokerClient) FetchMessagesStateless(ctx context.Context, topic string
 		topic, partition, startOffset, maxRecords)
 
 	// Get actual partition assignment from broker
-	actualPartition, err := bc.getActualPartitionAssignment(topic, partition)
+	actualPartition, leader, err := bc.getActualPartitionAssignment(ctx, topic, partition)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get partition assignment: %v", err)
 	}
@@ -51,33 +51,20 @@ func (bc *BrokerClient) FetchMessagesStateless(ctx context.Context, topic string
 	// Note: We use a default of 100ms above, but if context has shorter timeout, use that
 
 	// Call FetchMessage RPC (simple request/response)
-	resp, err := bc.client.FetchMessage(ctx, req)
+	resp, err := bc.fetchMessage(ctx, leader, req)
 	if err != nil {
 		return nil, fmt.Errorf("FetchMessage RPC failed: %v", err)
 	}
 
-	// Check for errors in response
+	// The caller retries at startOffset, or resets the consumer when the offset is out of range.
 	if resp.Error != "" {
-		// Check if this is an "offset out of range" error
-		if resp.ErrorCode == 2 && resp.LogStartOffset > 0 && startOffset < resp.LogStartOffset {
-			// Offset too old - broker suggests starting from LogStartOffset
-			glog.V(3).Infof("[FETCH-STATELESS-CLIENT] Requested offset %d too old, adjusting to log start %d",
-				startOffset, resp.LogStartOffset)
-
-			// Retry with adjusted offset
-			req.StartOffset = resp.LogStartOffset
-			resp, err = bc.client.FetchMessage(ctx, req)
-			if err != nil {
-				return nil, fmt.Errorf("FetchMessage RPC failed on retry: %v", err)
-			}
-			if resp.Error != "" {
-				return nil, fmt.Errorf("broker error on retry: %s (code=%d)", resp.Error, resp.ErrorCode)
-			}
-			// Continue with adjusted offset response
-			startOffset = resp.LogStartOffset
-		} else {
-			return nil, fmt.Errorf("broker error: %s (code=%d)", resp.Error, resp.ErrorCode)
+		switch MapBrokerErrorToKafka(resp.ErrorCode) {
+		case kafkaErrorCodeKafkaStorageError:
+			return nil, fmt.Errorf("%w: broker error: %s (code=%d)", ErrKafkaStorageError, resp.Error, resp.ErrorCode)
+		case kafkaErrorCodeOffsetOutOfRange:
+			return nil, fmt.Errorf("%w: broker error: %s (code=%d, log start %d)", ErrOffsetOutOfRange, resp.Error, resp.ErrorCode, resp.LogStartOffset)
 		}
+		return nil, fmt.Errorf("broker error: %s (code=%d)", resp.Error, resp.ErrorCode)
 	}
 
 	// CRITICAL: If broker returns 0 messages but hwm > startOffset, something is wrong
@@ -122,7 +109,7 @@ func (bc *BrokerClient) FetchMessagesStateless(ctx context.Context, topic string
 // This is useful for Kafka clients to track consumer lag
 func (bc *BrokerClient) GetPartitionHighWaterMark(ctx context.Context, topic string, partition int32) (int64, error) {
 	// Use FetchMessage with 0 maxRecords to just get metadata
-	actualPartition, err := bc.getActualPartitionAssignment(topic, partition)
+	actualPartition, leader, err := bc.getActualPartitionAssignment(ctx, topic, partition)
 	if err != nil {
 		return 0, fmt.Errorf("failed to get partition assignment: %v", err)
 	}
@@ -141,7 +128,7 @@ func (bc *BrokerClient) GetPartitionHighWaterMark(ctx context.Context, topic str
 		ConsumerId:    "hwm-check",
 	}
 
-	resp, err := bc.client.FetchMessage(ctx, req)
+	resp, err := bc.fetchMessage(ctx, leader, req)
 	if err != nil {
 		return 0, fmt.Errorf("FetchMessage RPC failed: %v", err)
 	}
@@ -156,7 +143,7 @@ func (bc *BrokerClient) GetPartitionHighWaterMark(ctx context.Context, topic str
 // GetPartitionLogStartOffset returns the earliest offset available in a partition
 // This is useful for Kafka clients to know the valid offset range
 func (bc *BrokerClient) GetPartitionLogStartOffset(ctx context.Context, topic string, partition int32) (int64, error) {
-	actualPartition, err := bc.getActualPartitionAssignment(topic, partition)
+	actualPartition, leader, err := bc.getActualPartitionAssignment(ctx, topic, partition)
 	if err != nil {
 		return 0, fmt.Errorf("failed to get partition assignment: %v", err)
 	}
@@ -175,7 +162,7 @@ func (bc *BrokerClient) GetPartitionLogStartOffset(ctx context.Context, topic st
 		ConsumerId:    "lso-check",
 	}
 
-	resp, err := bc.client.FetchMessage(ctx, req)
+	resp, err := bc.fetchMessage(ctx, leader, req)
 	if err != nil {
 		return 0, fmt.Errorf("FetchMessage RPC failed: %v", err)
 	}
@@ -185,4 +172,17 @@ func (bc *BrokerClient) GetPartitionLogStartOffset(ctx context.Context, topic st
 	}
 
 	return resp.LogStartOffset, nil
+}
+
+// fetchMessage reads from the partition's leader, which holds its unflushed messages.
+// A leader that is gone or no longer has the partition drops the cached assignment.
+func (bc *BrokerClient) fetchMessage(ctx context.Context, leader string, req *mq_pb.FetchMessageRequest) (resp *mq_pb.FetchMessageResponse, err error) {
+	err = bc.withLeaderClient(leader, func(client mq_pb.SeaweedMessagingClient) error {
+		resp, err = client.FetchMessage(ctx, req)
+		return err
+	})
+	if ctx.Err() == nil && (err != nil || resp.ErrorCode == 1) {
+		bc.invalidatePartitionAssignment(req.Topic.GetName())
+	}
+	return resp, err
 }

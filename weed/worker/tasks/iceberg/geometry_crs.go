@@ -14,17 +14,16 @@ import (
 
 // A GEOMETRY column whose Iceberg type has the default CRS (OGC:CRS84) is
 // written with no CRS in the Parquet logical type, as the input files from
-// most writers declare it. parquet-go spells the default out when it writes
-// such a column, even when the column it read declared none. Both mean the
-// same, but a reader may then see the file column as a different type from
-// the table column (DuckDB casts it and no longer prunes row groups by their
-// statistics). An explicit CRS is left as it is.
+// most writers declare it. parquet-go writes the CRS as the schema it is given
+// declares it, so an output whose schema came from an input that spells the
+// default out spells it out too. Both mean the same, but a reader may then see
+// the file column as a different type from the table column (DuckDB casts it
+// and no longer prunes row groups by their statistics). An explicit CRS is
+// left as it is.
 //
-// The footer is changed after the file is written rather than by giving the
-// writer another column type: parquet-go refuses to convert between two
-// GEOMETRY types that both mean the default, and its sorting writer
-// converts. Only the footer's schema elements change; the data, the page
-// indexes and every offset into the file stay byte for byte.
+// The footer is changed after the file is written: only the footer's schema
+// elements change; the data, the page indexes and every offset into the file
+// stay byte for byte.
 
 var parquetMagic = []byte("PAR1")
 

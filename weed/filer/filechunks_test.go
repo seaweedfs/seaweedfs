@@ -626,3 +626,44 @@ func TestViewFromChunksPropagatesError(t *testing.T) {
 		t.Fatalf("expected nil views on error, got %v", views)
 	}
 }
+
+// An entry without a stored MD5 and without chunks has its bytes inline,
+// possibly none: a mount writes one for an empty file. Its ETag is the MD5 of
+// those bytes, the same as when the filer stored the content itself, and not
+// the chunk form for zero chunks ("...-0").
+func TestETagOfAnEntryWithoutChunks(t *testing.T) {
+	const md5OfNothing = "d41d8cd98f00b204e9800998ecf8427e"
+	const md5OfHello = "5d41402abc4b2a76b9719d911017c592"
+	oneChunk := []*filer_pb.FileChunk{{FileId: "1,1", Size: 5, ETag: "XUFAKrxLKna5cZ2REBfFkg=="}}
+
+	tests := []struct {
+		name  string
+		entry *filer_pb.Entry
+		want  string
+	}{
+		{"empty file", &filer_pb.Entry{Attributes: &filer_pb.FuseAttributes{}}, md5OfNothing},
+		{"empty file, no attributes", &filer_pb.Entry{}, md5OfNothing},
+		{"inline content", &filer_pb.Entry{Content: []byte("hello"), Attributes: &filer_pb.FuseAttributes{FileSize: 5}}, md5OfHello},
+		{"inline content, size not set", &filer_pb.Entry{Content: []byte("hello"), Attributes: &filer_pb.FuseAttributes{}}, md5OfHello},
+		{"a stored MD5 wins", &filer_pb.Entry{Content: []byte("hello"), Attributes: &filer_pb.FuseAttributes{Md5: []byte{0xab, 0xcd}}}, "abcd"},
+		{"one chunk", &filer_pb.Entry{Chunks: oneChunk, Attributes: &filer_pb.FuseAttributes{FileSize: 5}}, md5OfHello},
+		// a hole no chunk covers is not inline content: the chunk form stays
+		{"a hole only", &filer_pb.Entry{Attributes: &filer_pb.FuseAttributes{FileSize: 4096}}, md5OfNothing + "-0"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := ETag(tt.entry); got != tt.want {
+				t.Errorf("ETag() = %q, want %q", got, tt.want)
+			}
+			// the filer's own entry gives the same
+			fsEntry := &Entry{Content: tt.entry.Content, Chunks: tt.entry.Chunks}
+			if tt.entry.Attributes != nil {
+				fsEntry.Attr.Md5 = tt.entry.Attributes.Md5
+				fsEntry.Attr.FileSize = tt.entry.Attributes.FileSize
+			}
+			if got := ETagEntry(fsEntry); got != tt.want {
+				t.Errorf("ETagEntry() = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}

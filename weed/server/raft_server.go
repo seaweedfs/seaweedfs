@@ -59,6 +59,7 @@ func (s StateMachine) Save() ([]byte, error) {
 	state := topology.MaxVolumeIdCommand{
 		MaxVolumeId: s.topo.GetMaxVolumeId(),
 		TopologyId:  s.topo.GetTopologyId(),
+		StartedAt:   s.topo.GetStartedAt(),
 	}
 	if frozen, frozenAt := s.topo.GrowthFreezeState(); frozen {
 		state.GrowthFrozen = new(bool)
@@ -84,6 +85,7 @@ func (s StateMachine) Recovery(data []byte) error {
 	if state.GrowthFrozen != nil {
 		s.topo.SetGrowthFrozen(*state.GrowthFrozen, state.GrowthFrozenAt, state.GrowthUnfreezeFor)
 	}
+	s.topo.SetStartedAt(state.StartedAt)
 	if err := s.topo.PersistMaxVolumeId(state.MaxVolumeId); err != nil {
 		glog.Warningf("persist max volume id %d: %v", state.MaxVolumeId, err)
 	}
@@ -109,6 +111,7 @@ func (s *StateMachine) Apply(l *hashicorpRaft.Log) interface{} {
 	if state.GrowthFrozen != nil {
 		s.topo.SetGrowthFrozen(*state.GrowthFrozen, state.GrowthFrozenAt, state.GrowthUnfreezeFor)
 	}
+	s.topo.SetStartedAt(state.StartedAt)
 	if err := s.topo.PersistMaxVolumeId(state.MaxVolumeId); err != nil {
 		glog.Warningf("persist max volume id %d: %v", state.MaxVolumeId, err)
 	}
@@ -124,6 +127,7 @@ func (s *StateMachine) Snapshot() (hashicorpRaft.FSMSnapshot, error) {
 		TopologyId:     s.topo.GetTopologyId(),
 		GrowthFrozen:   &frozen,
 		GrowthFrozenAt: frozenAt,
+		StartedAt:      s.topo.GetStartedAt(),
 	}
 	return state, nil
 }

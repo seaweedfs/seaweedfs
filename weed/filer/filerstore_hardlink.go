@@ -16,23 +16,51 @@ import (
 // about to store, and returns the hard link of the name at entry's path when
 // the write replaces that name with another file. The caller drops that link
 // once the write has gone through (dropLink), not before. The name is looked
-// up with findCtx. names is for the caller to record before it stores entry
+// up with findCtx, unless existingKnown says a caller already read it and hands
+// it down as existing. names is for the caller to record before it stores entry
 // (recordLinkNames).
-func (fsw *FilerStoreWrapper) handleUpdateToHardLinks(ctx, findCtx context.Context, entry *Entry) (replaced HardLinkId, names *linkNames, err error) {
+//
+// The caller's read is trusted only where the write has nothing to work out
+// from it: an entry with no hard link replacing a row with no hard link drops
+// no link and joins no record. A link another filer stores at the name after
+// the caller's read stays counted, as it did when the path was read just before
+// a write it is not atomic with. Where a link is at stake the path is read
+// again, and for two reasons:
+//
+//   - entry has a hard link: changeLinkRecord may run its change again after
+//     the store refused a commit, and each run must judge the name as the store
+//     holds it by then;
+//   - the row read by the caller has one: it is about to be dropped, and a
+//     caller's read reaches further back than the write. Another filer that
+//     replaced the same name in between already dropped that link, and dropping
+//     it twice deletes the record under the file's remaining names.
+func (fsw *FilerStoreWrapper) handleUpdateToHardLinks(ctx, findCtx context.Context, entry *Entry, existing *Entry, existingKnown bool) (replaced HardLinkId, names *linkNames, err error) {
 
 	if entry.IsDirectory() {
 		return nil, nil, nil
 	}
 
-	// check what is existing entry
-	// glog.V(4).Infof("handleUpdateToHardLinks FindEntry %s", entry.FullPath)
-	actualStore := fsw.getActualStore(entry.FullPath)
-	existingEntry, err := actualStore.FindEntry(findCtx, entry.FullPath)
-	if err != nil && err != filer_pb.ErrNotFound {
-		return nil, nil, fmt.Errorf("update existing entry %s: %v", entry.FullPath, err)
+	var existingEntry *Entry
+	var found bool
+	if existingKnown && len(entry.HardLinkId) == 0 &&
+		(existing == nil || len(existing.HardLinkId) == 0) {
+		existingEntry, found = existing, existing != nil
+	} else {
+		// check what is existing entry
+		// glog.V(4).Infof("handleUpdateToHardLinks FindEntry %s", entry.FullPath)
+		actualStore := fsw.getActualStore(entry.FullPath)
+		var findErr error
+		if existingEntry, findErr = actualStore.FindEntry(findCtx, entry.FullPath); findErr != nil {
+			if findErr != filer_pb.ErrNotFound {
+				return nil, nil, fmt.Errorf("update existing entry %s: %v", entry.FullPath, findErr)
+			}
+			existingEntry = nil
+		} else {
+			found = existingEntry != nil
+		}
 	}
 	// the name at entry's path is one of the file's names already
-	held := err == nil && bytes.Equal(existingEntry.HardLinkId, entry.HardLinkId)
+	held := found && bytes.Equal(existingEntry.HardLinkId, entry.HardLinkId)
 
 	if len(entry.HardLinkId) > 0 {
 		// handle hard links
@@ -45,7 +73,7 @@ func (fsw *FilerStoreWrapper) handleUpdateToHardLinks(ctx, findCtx context.Conte
 	}
 
 	// the old hard link, dropped after the write
-	if err == nil && len(existingEntry.HardLinkId) != 0 && !held {
+	if found && len(existingEntry.HardLinkId) != 0 && !held {
 		return existingEntry.HardLinkId, names, nil
 	}
 	return nil, names, nil
@@ -58,8 +86,9 @@ func (fsw *FilerStoreWrapper) handleUpdateToHardLinks(ctx, findCtx context.Conte
 // A filer's own store looks the name up, counts it, saves the record, records
 // the name and stores it as one change of the record (changeLinkRecord):
 // another filer that deletes the name in between would otherwise leave it
-// stored and not counted.
-func (fsw *FilerStoreWrapper) writeWithHardLink(ctx context.Context, entry *Entry, write func(context.Context, *Entry) error) (replaced HardLinkId, err error) {
+// stored and not counted. A caller that has read the path itself hands the
+// entry it found down, and the write keeps to that one read.
+func (fsw *FilerStoreWrapper) writeWithHardLink(ctx context.Context, entry *Entry, existing *Entry, existingKnown bool, write func(context.Context, *Entry) error) (replaced HardLinkId, err error) {
 	// A name in a path-specific store is outside the record's transaction: a
 	// change run again would find the name its first run stored and count it
 	// as one the file already had. It is stored once the count is settled.
@@ -83,7 +112,7 @@ func (fsw *FilerStoreWrapper) writeWithHardLink(ctx context.Context, entry *Entr
 			findCtx = ctx
 		}
 		var err error
-		if replaced, names, err = fsw.handleUpdateToHardLinks(txCtx, findCtx, entry); err != nil {
+		if replaced, names, err = fsw.handleUpdateToHardLinks(txCtx, findCtx, entry, existing, existingKnown); err != nil {
 			return err
 		}
 		if err = fsw.recordLinkNames(txCtx, names); err != nil || !together {
@@ -425,6 +454,127 @@ func (fsw *FilerStoreWrapper) maybeReadHardLink(ctx context.Context, entry *Entr
 		entry.FullPath, entry.HardLinkId, entry.HardLinkCounter, len(entry.GetChunks()))
 
 	return nil
+}
+
+// hardLinkBatchSize is how many entries of a listing wait for their hard link
+// records at most, and so how many records are read together at most. The
+// entries that wait are held in memory, chunk lists and all.
+const hardLinkBatchSize = 256
+
+// hardLinkListing hands the entries of one store listing on to the listing's
+// caller, each with its hard link read as maybeReadHardLink reads it.
+//
+// Read as each entry arrives, that is a round trip to the store for every
+// hard-linked name, made one after the other while the store iterates: a
+// directory of hard-linked files lists many times slower than one of plain
+// files. Instead the entries from the first hard-linked one on wait, up to
+// hardLinkBatchSize of them, and their records are read together with
+// KvBatchGet. Every store's listing hands over an *Entry of its own for each
+// name, so the entries can wait. The caller gets them in the order the store
+// lists them.
+type hardLinkListing struct {
+	fsw    *FilerStoreWrapper
+	ctx    context.Context
+	each   ListEachEntryFunc
+	held   []*Entry // waiting for their records; the first has a hard link
+	last   string   // the name of the last entry handed on
+	ended  bool     // each ended the listing or failed
+	passed bool     // each ended it at an entry with others waiting behind
+}
+
+func (fsw *FilerStoreWrapper) newHardLinkListing(ctx context.Context, eachEntryFunc ListEachEntryFunc) *hardLinkListing {
+	return &hardLinkListing{fsw: fsw, ctx: ctx, each: eachEntryFunc}
+}
+
+// add takes the next entry of the store's listing.
+func (l *hardLinkListing) add(entry *Entry) (bool, error) {
+	if len(l.held) == 0 && len(entry.HardLinkId) == 0 {
+		return l.handOn(entry)
+	}
+	l.held = append(l.held, entry)
+	if len(l.held) < hardLinkBatchSize {
+		return true, nil
+	}
+	return l.release()
+}
+
+// release reads the records of the entries that wait and hands the entries on.
+func (l *hardLinkListing) release() (bool, error) {
+	held := l.held
+	l.held = nil
+	keys := make([][]byte, 0, len(held))
+	asked := make(map[string]struct{}, len(held))
+	for _, entry := range held {
+		if len(entry.HardLinkId) == 0 {
+			continue
+		}
+		// a directory may hold several names of one file
+		if _, found := asked[string(entry.HardLinkId)]; !found {
+			asked[string(entry.HardLinkId)] = struct{}{}
+			keys = append(keys, entry.HardLinkId)
+		}
+	}
+	records, batchErr := l.fsw.KvBatchGet(l.ctx, keys)
+	if batchErr != nil {
+		glog.ErrorfCtx(l.ctx, "read %d hard link records together: %v", len(keys), batchErr)
+	}
+	for i, entry := range held {
+		if len(entry.HardLinkId) != 0 {
+			if batchErr != nil {
+				// one at a time
+				l.fsw.maybeReadHardLink(l.ctx, entry)
+			} else if record, found := records[string(entry.HardLinkId)]; found {
+				if err := entry.DecodeAttributesAndChunks(record); err != nil {
+					glog.ErrorfCtx(l.ctx, "decode %s HardLinkId %x: %v", entry.FullPath, entry.HardLinkId, err)
+				}
+			}
+		}
+		if more, err := l.handOn(entry); err != nil || !more {
+			l.passed = err == nil && i < len(held)-1
+			return more, err
+		}
+	}
+	return true, nil
+}
+
+func (l *hardLinkListing) handOn(entry *Entry) (bool, error) {
+	filer_pb.AfterEntryDeserialization(entry.GetChunks())
+	more, err := l.each(entry)
+	if err != nil {
+		l.ended = true
+		return more, err
+	}
+	l.last = entry.Name()
+	l.ended = !more
+	return more, nil
+}
+
+// finish takes what the store's listing returned, hands on the entries that
+// still wait, and returns what the listing returns to its caller.
+//
+// The store may have gone past the entry its caller ended the listing at,
+// with entries that waited behind it. The last name listed is then the one
+// the caller ended at, and a listing that continues from there has them. An
+// error the store ran into past that entry is not the caller's either: handed
+// each entry as it arrived, the caller would have stopped the store before.
+func (l *hardLinkListing) finish(lastFileName string, err error) (string, error) {
+	if !l.ended && len(l.held) > 0 {
+		// The store handed these over and went on, to the end of its listing
+		// or to an error. Where the caller ends the listing among them, or
+		// fails, that is how the listing ends.
+		more, eachErr := l.release()
+		if eachErr != nil {
+			return lastFileName, eachErr
+		}
+		if !more {
+			return l.last, nil
+		}
+		return lastFileName, err
+	}
+	if l.ended && (err == nil || l.passed) {
+		return l.last, nil
+	}
+	return lastFileName, err
 }
 
 func (fsw *FilerStoreWrapper) DeleteHardLink(ctx context.Context, hardLinkId HardLinkId) error {

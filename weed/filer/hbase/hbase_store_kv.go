@@ -20,6 +20,14 @@ func (store *HbaseStore) KvGet(ctx context.Context, key []byte) (value []byte, e
 	return store.doGet(ctx, store.cfKv, key)
 }
 
+// KvBatchGet runs the reads concurrently; the client sends the ones bound for
+// one region server together.
+func (store *HbaseStore) KvBatchGet(ctx context.Context, keys [][]byte) (map[string][]byte, error) {
+	return filer.KvGetEach(ctx, store.KvGet, keys, kvBatchGetConcurrency)
+}
+
+const kvBatchGetConcurrency = 16
+
 func (store *HbaseStore) KvDelete(ctx context.Context, key []byte) (err error) {
 	return store.doDelete(ctx, store.cfKv, key)
 }

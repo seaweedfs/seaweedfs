@@ -24,6 +24,12 @@ func clusterHealthIssues(data dash.AdminData) []string {
 			issues = append(issues, fmt.Sprintf("disks %d%% full", p))
 		}
 	}
+	if data.UnderReplicatedVolumes > 0 {
+		issues = append(issues, countNoun(data.UnderReplicatedVolumes, "volume")+" under-replicated")
+	}
+	if data.MisplacedVolumes > 0 {
+		issues = append(issues, countNoun(data.MisplacedVolumes, "volume")+" misplaced")
+	}
 	if data.VersionSummary.Mixed() {
 		issues = append(issues, "mixed server versions")
 	}

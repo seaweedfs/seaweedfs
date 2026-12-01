@@ -671,6 +671,10 @@ func (s *versionedStore) KvGet(ctx context.Context, key []byte) ([]byte, error) 
 	return value, err
 }
 
+func (s *versionedStore) KvBatchGet(ctx context.Context, keys [][]byte) (map[string][]byte, error) {
+	return KvGetEach(ctx, s.KvGet, keys, 1)
+}
+
 func (s *versionedStore) KvPut(ctx context.Context, key []byte, value []byte) error {
 	if txn := s.txn(ctx); txn != nil {
 		txn.keys[string(key)] = append([]byte{}, value...)

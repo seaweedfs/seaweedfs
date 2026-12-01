@@ -332,6 +332,81 @@ func TestWebDavFileSystem_MissingParent(t *testing.T) {
 	assert.NoError(t, fs.Mkdir(context.Background(), "/top/", 0755), "a folder at the root needs no parent")
 }
 
+// An empty PUT never calls Write, so the entry keeps the time it was created with.
+func TestWebDavFileSystem_CreateSetsMtime(t *testing.T) {
+	filer := &createRecordingFiler{}
+	filerAddr := startFakeWebDavFiler(t, filer)
+	fs := &WebDavFileSystem{option: &WebDavOption{
+		Filer:          filerAddr,
+		GrpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials()),
+	}}
+
+	f, err := fs.OpenFile(context.Background(), "/empty.txt", os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	assert.NotZero(t, filer.req.Entry.Attributes.Mtime)
+}
+
+type stampedEntryFiler struct {
+	filer_pb.UnimplementedSeaweedFilerServer
+	storedTsNs int64
+	deleted    bool
+}
+
+func (f *stampedEntryFiler) LookupDirectoryEntry(_ context.Context, req *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
+	if req.Name == "" {
+		return &filer_pb.LookupDirectoryEntryResponse{Entry: &filer_pb.Entry{IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}}}, nil
+	}
+	return &filer_pb.LookupDirectoryEntryResponse{Entry: &filer_pb.Entry{
+		Name:       req.Name,
+		Attributes: &filer_pb.FuseAttributes{FileMode: 0644},
+		CommitTsNs: f.storedTsNs,
+	}}, nil
+}
+
+func (f *stampedEntryFiler) CreateEntry(_ context.Context, req *filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error) {
+	return &filer_pb.CreateEntryResponse{MetadataEvent: &filer_pb.SubscribeMetadataResponse{
+		EventNotification: &filer_pb.EventNotification{NewEntry: &filer_pb.Entry{Name: req.Entry.Name, CommitTsNs: 100}},
+	}}, nil
+}
+
+func (f *stampedEntryFiler) DeleteEntry(_ context.Context, _ *filer_pb.DeleteEntryRequest) (*filer_pb.DeleteEntryResponse, error) {
+	f.deleted = true
+	return &filer_pb.DeleteEntryResponse{}, nil
+}
+
+// A failed upload removes the entry its open created, but not a version
+// another writer stored over it before the first write.
+func TestWebDavFile_FailedUploadRemovesOnlyItsOwnEntry(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		storedTsNs int64
+		wantDelete bool
+	}{
+		{"own entry", 100, true},
+		{"replaced by another writer", 200, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			filer := &stampedEntryFiler{storedTsNs: tc.storedTsNs}
+			fs := &WebDavFileSystem{option: &WebDavOption{
+				Filer:          startFakeWebDavFiler(t, filer),
+				GrpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials()),
+			}}
+			f, err := fs.OpenFile(context.Background(), "/f.txt", os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0644)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = f.Write([]byte("data"))
+			assert.Error(t, err, "the fake filer assigns no volume")
+			assert.Equal(t, tc.wantDelete, filer.deleted)
+		})
+	}
+}
+
 // A PUT overwrite checks the parent before deleting the file it replaces:
 // a failed check must leave the old file in place.
 func TestWebDavFileSystem_OverwriteKeepsTargetOnParentFailure(t *testing.T) {

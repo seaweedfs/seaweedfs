@@ -147,7 +147,7 @@ func PersistedLogScanStartTsNs(t time.Time) int64 {
 	return persistedLogScanStart(t).Truncate(time.Minute).UnixNano()
 }
 
-func (f *Filer) collectPersistedLogBuffer(startPosition log_buffer.MessagePosition, stopTsNs int64) (v *OrderedLogVisitor, err error) {
+func (f *Filer) collectPersistedLogBuffer(ctx context.Context, startPosition log_buffer.MessagePosition, stopTsNs int64) (v *OrderedLogVisitor, err error) {
 
 	if stopTsNs != 0 && startPosition.Time.UnixNano() > stopTsNs {
 		return nil, io.EOF
@@ -156,12 +156,12 @@ func (f *Filer) collectPersistedLogBuffer(startPosition log_buffer.MessagePositi
 	scanFrom := persistedLogScanStart(startPosition.Time)
 	startDate := fmt.Sprintf("%04d-%02d-%02d", scanFrom.Year(), scanFrom.Month(), scanFrom.Day())
 
-	dayEntries, _, listDayErr := f.ListDirectoryEntries(context.Background(), SystemLogDir, startDate, true, math.MaxInt32, "", "", "")
+	dayEntries, listDayErr := f.listLogDir(ctx, SystemLogDir, startDate, true)
 	if listDayErr != nil {
 		return nil, fmt.Errorf("fail to list log by day: %w", listDayErr)
 	}
 
-	return NewOrderedLogVisitor(f, startPosition, stopTsNs, dayEntries)
+	return NewOrderedLogVisitor(ctx, f, startPosition, stopTsNs, dayEntries)
 
 }
 
@@ -183,7 +183,7 @@ func (f *Filer) CollectLogFileRefs(ctx context.Context, startPosition log_buffer
 		stopHourMinute = fmt.Sprintf("%02d-%02d", stopTime.Hour(), stopTime.Minute())
 	}
 
-	dayEntries, _, listDayErr := f.ListDirectoryEntries(ctx, SystemLogDir, startDate, true, math.MaxInt32, "", "", "")
+	dayEntries, listDayErr := f.listLogDir(ctx, SystemLogDir, startDate, true)
 	if listDayErr != nil {
 		return nil, 0, fmt.Errorf("fail to list log by day: %w", listDayErr)
 	}
@@ -194,7 +194,7 @@ func (f *Filer) CollectLogFileRefs(ctx context.Context, startPosition log_buffer
 		}
 
 		listFrom, inclusive := f.logDayListStart(dayEntry.Name(), startDate, startHourMinute)
-		hourMinuteEntries, _, listErr := f.ListDirectoryEntries(ctx, util.NewFullPath(SystemLogDir, dayEntry.Name()), listFrom, inclusive, math.MaxInt32, "", "", "")
+		hourMinuteEntries, listErr := f.listLogDir(ctx, util.NewFullPath(SystemLogDir, dayEntry.Name()), listFrom, inclusive)
 		if listErr != nil {
 			return nil, 0, fmt.Errorf("fail to list log %s: %w", dayEntry.Name(), listErr)
 		}
@@ -250,6 +250,38 @@ func clampLogRefsCursor(lastTsNs, startTsNs int64) int64 {
 	return lastTsNs
 }
 
+// listLogDir lists a metadata log directory from startFileName. Under
+// WithPeerLogFiles the files of peers with their own store are merged in by
+// name, as one shared store lists the same file on every filer using it.
+func (f *Filer) listLogDir(ctx context.Context, dir util.FullPath, startFileName string, inclusive bool) ([]*Entry, error) {
+	entries, _, err := f.ListDirectoryEntries(ctx, dir, startFileName, inclusive, math.MaxInt32, "", "", "")
+	if err != nil || !readsPeerLogFiles(ctx) || f.MetaAggregator == nil {
+		return entries, err
+	}
+	names := make(map[string]bool, len(entries))
+	for _, entry := range entries {
+		names[entry.Name()] = true
+	}
+	peerEntries, err := f.MetaAggregator.listPeerLogDir(ctx, dir, startFileName, inclusive)
+	if err != nil {
+		return nil, err
+	}
+	merged := false
+	for _, entry := range peerEntries {
+		name := entry.Name()
+		if names[name] || name < startFileName || (name == startFileName && !inclusive) {
+			continue
+		}
+		names[name] = true
+		entries = append(entries, entry)
+		merged = true
+	}
+	if merged {
+		sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
+	}
+	return entries, nil
+}
+
 func (f *Filer) HasPersistedLogFiles(startPosition log_buffer.MessagePosition) (bool, error) {
 	startDate := fmt.Sprintf("%04d-%02d-%02d", startPosition.Time.Year(), startPosition.Time.Month(), startPosition.Time.Day())
 	dayEntries, _, listDayErr := f.ListDirectoryEntries(context.Background(), SystemLogDir, startDate, true, 1, "", "", "")
@@ -296,7 +328,7 @@ type OrderedLogVisitor struct {
 	logFileEntryCollector *LogFileEntryCollector
 }
 
-func NewOrderedLogVisitor(f *Filer, startPosition log_buffer.MessagePosition, stopTsNs int64, dayEntries []*Entry) (*OrderedLogVisitor, error) {
+func NewOrderedLogVisitor(ctx context.Context, f *Filer, startPosition log_buffer.MessagePosition, stopTsNs int64, dayEntries []*Entry) (*OrderedLogVisitor, error) {
 
 	perFilerQueueMap := make(map[string]*LogFileQueueIterator)
 	// initialize the priority queue
@@ -306,7 +338,7 @@ func NewOrderedLogVisitor(f *Filer, startPosition log_buffer.MessagePosition, st
 	t := &OrderedLogVisitor{
 		perFilerIteratorMap:   perFilerQueueMap,
 		pq:                    pq,
-		logFileEntryCollector: NewLogFileEntryCollector(f, startPosition, stopTsNs, dayEntries),
+		logFileEntryCollector: NewLogFileEntryCollector(ctx, f, startPosition, stopTsNs, dayEntries),
 	}
 	if err := t.logFileEntryCollector.collectMore(t); err != nil && err != io.EOF {
 		return nil, err
@@ -374,6 +406,7 @@ func (f *Filer) logDayListStart(day, startDate, startHourMinute string) (startFi
 // ----------
 
 type LogFileEntryCollector struct {
+	ctx             context.Context
 	f               *Filer
 	startTsNs       int64
 	stopTsNs        int64
@@ -384,7 +417,7 @@ type LogFileEntryCollector struct {
 	stopHourMinute  string
 }
 
-func NewLogFileEntryCollector(f *Filer, startPosition log_buffer.MessagePosition, stopTsNs int64, dayEntries []*Entry) *LogFileEntryCollector {
+func NewLogFileEntryCollector(ctx context.Context, f *Filer, startPosition log_buffer.MessagePosition, stopTsNs int64, dayEntries []*Entry) *LogFileEntryCollector {
 	dayEntryQueue := util.NewQueue[*Entry]()
 	for _, dayEntry := range dayEntries {
 		dayEntryQueue.Enqueue(dayEntry)
@@ -402,6 +435,7 @@ func NewLogFileEntryCollector(f *Filer, startPosition log_buffer.MessagePosition
 	}
 
 	return &LogFileEntryCollector{
+		ctx:             ctx,
 		f:               f,
 		startTsNs:       startPosition.Time.UnixNano(),
 		stopTsNs:        stopTsNs,
@@ -426,7 +460,7 @@ func (c *LogFileEntryCollector) collectMore(v *OrderedLogVisitor) (err error) {
 	}
 
 	listFrom, inclusive := c.f.logDayListStart(dayEntry.Name(), c.startDate, c.startHourMinute)
-	hourMinuteEntries, _, listHourMinuteErr := c.f.ListDirectoryEntries(context.Background(), util.NewFullPath(SystemLogDir, dayEntry.Name()), listFrom, inclusive, math.MaxInt32, "", "", "")
+	hourMinuteEntries, listHourMinuteErr := c.f.listLogDir(c.ctx, util.NewFullPath(SystemLogDir, dayEntry.Name()), listFrom, inclusive)
 	if listHourMinuteErr != nil {
 		return fmt.Errorf("fail to list log %s by day: %v", dayEntry.Name(), listHourMinuteErr)
 	}

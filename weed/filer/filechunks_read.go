@@ -1,6 +1,7 @@
 package filer
 
 import (
+	"cmp"
 	"container/list"
 	"slices"
 
@@ -37,10 +38,10 @@ func readResolvedChunks(chunks []*filer_pb.FileChunk, startOffset int64, stopOff
 	}
 	slices.SortFunc(points, func(a, b *Point) int {
 		if a.x != b.x {
-			return int(a.x - b.x)
+			return cmp.Compare(a.x, b.x)
 		}
 		if a.ts != b.ts {
-			return int(a.ts - b.ts)
+			return cmp.Compare(a.ts, b.ts)
 		}
 		if a.order != b.order {
 			return a.order - b.order

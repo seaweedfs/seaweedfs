@@ -34,6 +34,11 @@ func RunMount(option *MountOptions, umask os.FileMode) bool {
 		fmt.Println(err)
 		return false
 	}
+	cacheMinFree, parseErr := parseCacheMinFreeSpace(option)
+	if parseErr != nil {
+		fmt.Println(parseErr)
+		return false
+	}
 
 	chunkSizeLimitMB := *mountOptions.chunkSizeLimitMB
 	if chunkSizeLimitMB <= 0 {
@@ -42,6 +47,10 @@ func RunMount(option *MountOptions, umask os.FileMode) bool {
 	}
 	if *option.idmap {
 		fmt.Println("-idmap is only supported on Linux")
+		return false
+	}
+	if err := checkFilerTokenFile(option); err != nil {
+		fmt.Println(err)
 		return false
 	}
 
@@ -105,6 +114,7 @@ func RunMount(option *MountOptions, umask os.FileMode) bool {
 		chunkSizeLimitMB: chunkSizeLimitMB,
 		cacheDirForRead:  cacheDirForRead,
 		cacheDirForWrite: cacheDirForWrite,
+		cacheMinFree:     cacheMinFree,
 		// WinFsp posts the cleanup and close that carry the flush after
 		// CloseHandle has already returned, so entry creation cannot wait
 		// for the flush the way it does when close(2) runs it synchronously.

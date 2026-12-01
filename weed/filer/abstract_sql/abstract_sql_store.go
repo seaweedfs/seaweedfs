@@ -19,6 +19,9 @@ type SqlGenerator interface {
 	GetSqlInsert(tableName string) string
 	GetSqlUpdate(tableName string) string
 	GetSqlFind(tableName string) string
+	// GetSqlFindBatch selects dirhash, name, directory and meta of the rows
+	// matching count (dirhash, name, directory) triples, as GetSqlFind does one.
+	GetSqlFindBatch(tableName string, count int) string
 	GetSqlDelete(tableName string) string
 	GetSqlDeleteFolderChildren(tableName string) string
 	GetSqlListExclusive(tableName string) string

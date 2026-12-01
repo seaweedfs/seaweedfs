@@ -28,6 +28,8 @@ const (
 	// these names must not widen into a general Read grant.
 	ACTION_LIST_MULTIPART_UPLOADS = "ListBucketMultipartUploads"
 	ACTION_LIST_PARTS             = "ListMultipartUploadParts"
+	// Checked on top of Read before a part of an open upload is served.
+	ACTION_GET_INCOMPLETE_UPLOAD = "GetIncompleteUpload"
 
 	SeaweedStorageDestinationHeader = "x-seaweedfs-destination"
 	MultipartUploadsFolder          = ".uploads"

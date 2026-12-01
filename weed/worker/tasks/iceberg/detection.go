@@ -453,44 +453,63 @@ func hasEligibleCompaction(
 	meta table.Metadata,
 	predicate *partitionPredicate,
 ) (bool, error) {
+	eligible, _, err := compactionEligibility(ctx, filerClient, bucketName, dataPath, manifests, config, meta, predicate)
+	return eligible, err
+}
+
+// compactionEligibility is hasEligibleCompaction plus when the first open time partition it held back
+// (spatial_open.go) is released: the planning index caches the answer only until then.
+func compactionEligibility(
+	ctx context.Context,
+	filerClient filer_pb.SeaweedFilerClient,
+	bucketName, dataPath string,
+	manifests []iceberg.ManifestFile,
+	config Config,
+	meta table.Metadata,
+	predicate *partitionPredicate,
+) (bool, time.Time, error) {
 	if len(manifests) == 0 {
-		return false, nil
+		return false, time.Time{}, nil
 	}
 
 	minInputFiles, err := compactionMinInputFiles(config.MinInputFiles)
 	if err != nil {
-		return false, err
+		return false, time.Time{}, err
 	}
 
 	var dataManifests []iceberg.ManifestFile
 	specIDs := make(map[int32]struct{})
 	for _, mf := range manifests {
 		if mf.ManifestContent() != iceberg.ManifestContentData {
+			if !config.ApplyDeletes {
+				// execution skips a table with deletes while apply_deletes is off
+				return false, time.Time{}, nil
+			}
 			continue
 		}
 		dataManifests = append(dataManifests, mf)
 		specIDs[mf.PartitionSpecID()] = struct{}{}
 	}
 	if len(dataManifests) == 0 {
-		return false, nil
+		return false, time.Time{}, nil
 	}
 	if len(specIDs) > 1 {
-		return false, nil
+		return false, time.Time{}, nil
 	}
 
 	specsByID := specByID(meta)
 	schema := meta.CurrentSchema()
 
 	var allEntries []iceberg.ManifestEntry
-	var dvPaths map[string]bool
+	var dvs *deletionVectorSet
 	for _, mf := range dataManifests {
 		manifestData, err := loadFileByIcebergPath(ctx, filerClient, bucketName, dataPath, mf.FilePath())
 		if err != nil {
-			return false, fmt.Errorf("read manifest %s: %w", mf.FilePath(), err)
+			return false, time.Time{}, fmt.Errorf("read manifest %s: %w", mf.FilePath(), err)
 		}
 		entries, err := s3tables.ReadManifest(mf, manifestData, true, specsByID, schema)
 		if err != nil {
-			return false, fmt.Errorf("parse manifest %s: %w", mf.FilePath(), err)
+			return false, time.Time{}, fmt.Errorf("parse manifest %s: %w", mf.FilePath(), err)
 		}
 		allEntries = append(allEntries, entries...)
 	}
@@ -504,23 +523,22 @@ func hasEligibleCompaction(
 			}
 			manifestData, err := loadFileByIcebergPath(ctx, filerClient, bucketName, dataPath, mf.FilePath())
 			if err != nil {
-				return false, fmt.Errorf("read delete manifest %s: %w", mf.FilePath(), err)
+				return false, time.Time{}, fmt.Errorf("read delete manifest %s: %w", mf.FilePath(), err)
 			}
 			entries, err := s3tables.ReadManifest(mf, manifestData, true, specsByID, schema)
 			if err != nil {
-				return false, fmt.Errorf("parse delete manifest %s: %w", mf.FilePath(), err)
+				return false, time.Time{}, fmt.Errorf("parse delete manifest %s: %w", mf.FilePath(), err)
 			}
 			deleteEntries = append(deleteEntries, entries...)
 		}
-		if dvPaths, err = deletionVectorPaths(deleteEntries, bucketName, dataPath); err != nil {
-			return false, err
+		if dvs, err = indexDeletionVectors(deleteEntries, bucketName, dataPath); err != nil {
+			return false, time.Time{}, err
 		}
 	}
 
-	candidateEntries, err := excludeDeletionVectorFiles(allEntries, dvPaths, bucketName, dataPath)
-	if err != nil {
-		return false, err
-	}
+	// Planning reads no vector: a vector's manifest record_count is its
+	// cardinality, which is all the delete ratio needs.
+	candidateEntries := allEntries
 	if predicate != nil {
 		filtered := make([]iceberg.ManifestEntry, 0, len(candidateEntries))
 		for _, entry := range candidateEntries {
@@ -530,7 +548,7 @@ func hasEligibleCompaction(
 			}
 			match, err := predicate.Matches(spec, entry.DataFile().Partition())
 			if err != nil {
-				return false, err
+				return false, time.Time{}, err
 			}
 			if match {
 				filtered = append(filtered, entry)
@@ -541,13 +559,23 @@ func hasEligibleCompaction(
 
 	rewritePlan, err := resolveCompactionRewritePlan(config, meta)
 	if err != nil {
-		return false, fmt.Errorf("resolve rewrite strategy: %w", err)
+		return false, time.Time{}, fmt.Errorf("resolve rewrite strategy: %w", err)
 	}
 
+	heavyEntries, candidateEntries, err := splitDeleteHeavy(candidateEntries, dvs, config.DeleteRatioThresholdPercent, compactionTargetSizeForPlan(config, rewritePlan), bucketName, dataPath)
+	if err != nil {
+		return false, time.Time{}, err
+	}
 	targetSize := compactionTargetSizeForPlan(config, rewritePlan)
-	bins := buildCompactionBins(candidateEntries, targetSize, minInputFiles, meta)
+	bins := buildPlannedCompactionBins(candidateEntries, targetSize, minInputFiles, meta, rewritePlan)
+	heavyBins, err := buildDeleteHeavyBins(heavyEntries, dvs, targetSize, compactionInputCapForPlan(config, rewritePlan), meta, rewritePlan, bucketName, dataPath)
+	if err != nil {
+		return false, time.Time{}, err
+	}
+	bins = append(bins, heavyBins...)
 	bins = filterCompactionBinsByPlan(bins, config, rewritePlan)
-	return len(bins) > 0, nil
+	bins, release := holdOpenTimePartitions(bins, specsByID, rewritePlan, config, time.Now())
+	return len(bins) > 0, release, nil
 }
 
 func compactionMinInputFiles(minInputFiles int64) (int, error) {

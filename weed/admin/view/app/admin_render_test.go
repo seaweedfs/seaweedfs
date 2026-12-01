@@ -75,7 +75,9 @@ func TestClusterHealthSummary(t *testing.T) {
 	degraded := healthy
 	degraded.MasterNodes = []dash.MasterNode{{Address: "m1:9333"}}
 	degraded.DiskUsage = 95
-	want := "Needs attention: no master leader, disks 95% full. 2 volume servers and 1 filer reporting, 1 master configured."
+	degraded.UnderReplicatedVolumes = 3
+	degraded.MisplacedVolumes = 1
+	want := "Needs attention: no master leader, disks 95% full, 3 volumes under-replicated, 1 volume misplaced. 2 volume servers and 1 filer reporting, 1 master configured."
 	if got := clusterHealthSummary(degraded); got != want {
 		t.Errorf("degraded summary = %q, want %q", got, want)
 	}

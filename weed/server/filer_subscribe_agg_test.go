@@ -34,10 +34,17 @@ const (
 func (h *subscribeHarness) startAggregator() *filer.MetaAggregator {
 	ma := filer.NewMetaAggregator(h.f, testSelfAddress, nil)
 	ma.TrackPeerForTesting(testSelfAddress)
-	ma.TrackPeerForTesting(testPeerAddress)
+	trackPeerOnStore(ma, testPeerAddress)
 	h.f.MetaAggregator = ma
 	h.t.Cleanup(ma.MetaLogBuffer.ShutdownLogBuffer)
 	return ma
+}
+
+// trackPeerOnStore tracks a peer on the harness's store: no peer server runs
+// to list log files from, so the peer must not count as keeping its own.
+func trackPeerOnStore(ma *filer.MetaAggregator, peer pb.ServerAddress) {
+	ma.TrackPeerForTesting(peer)
+	ma.NotePeerStoreForTesting(peer, true)
 }
 
 // reportPeers stands in for both peers' streams reporting through tsNs.
@@ -369,6 +376,7 @@ func TestSubscribeLoop_AggregatedNewPeerHistoryReadFromDisk(t *testing.T) {
 	ma := h.startAggregator()
 	newPeer := pb.ServerAddress("new-peer:8888")
 	ma.StartPeerForTesting(newPeer, now.Add(-15*time.Second))
+	ma.NotePeerStoreForTesting(newPeer, true)
 	h.appendAggregated(now.Add(-30 * time.Second).UnixNano())
 	live := now.Add(-10 * time.Second).UnixNano()
 	h.appendAggregated(live)
