@@ -3,6 +3,7 @@ package durable
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -126,5 +127,69 @@ func TestChunkLoop_NoTicketNoCut(t *testing.T) {
 	time.Sleep(300 * time.Millisecond)
 	if n := layer.cuts.Load(); n != 0 {
 		t.Fatalf("the loop cut %d times without a ticket", n)
+	}
+}
+
+// scriptLayer: its first cut is admitted (consuming the ticket) and fails
+// after staging; its second is refused as a wait (not the head) and then the
+// layer reconciles briefly, which drops the held ticket; every later cut is
+// admitted and succeeds.
+type scriptLayer struct {
+	storage.ChunkLayer // unused methods panic
+	budget             storage.Budget
+	cuts               atomic.Int32
+	staged             atomic.Uint64
+	mu                 sync.Mutex
+	reconcileUntil     time.Time
+}
+
+func (l *scriptLayer) Fenced() bool { return false }
+func (l *scriptLayer) Stats() storage.ChunkLayerStats {
+	l.mu.Lock()
+	rec := time.Now().Before(l.reconcileUntil)
+	l.mu.Unlock()
+	return storage.ChunkLayerStats{StagedChunks: l.staged.Load(), Reconciling: rec}
+}
+func (l *scriptLayer) Cut(ctx context.Context) (storage.ChunkCutResult, error) {
+	switch l.cuts.Add(1) {
+	case 1:
+		id, err := l.budget.Admit(ctx, 1, nil)
+		if err != nil {
+			return storage.ChunkCutResult{}, err
+		}
+		l.budget.Release(id)
+		l.staged.Add(1)
+		return storage.ChunkCutResult{}, errors.New("test: the cut failed after staging")
+	case 2:
+		l.mu.Lock()
+		l.reconcileUntil = time.Now().Add(300 * time.Millisecond)
+		l.mu.Unlock()
+		return storage.ChunkCutResult{}, fmt.Errorf("%w: budget admission: %w", storage.ErrChunkCaptureRefused, hostlimit.ErrNotHead)
+	}
+	id, err := l.budget.Admit(ctx, 1, nil)
+	if err != nil {
+		return storage.ChunkCutResult{}, err
+	}
+	l.budget.Release(id)
+	return storage.ChunkCutResult{}, nil
+}
+
+// Once a cut was admitted and failed, every later ticket of that turn is at
+// the back: a wait that keeps the ticket, then a drop (here a reconcile) and
+// a new ticket, never brings back the schedule's old due time, which would
+// pass every cut that queued meanwhile.
+func TestChunkLoop_ARequeuedTurnStaysAtTheBackAcrossAWaitAndADrop(t *testing.T) {
+	b := newRecordingBudget(t)
+	layer := &scriptLayer{budget: b}
+	p := &DurableProvider{cfg: ProviderConfig{ChunkCaptureInterval: time.Millisecond, ChunkBudget: b}}
+	startLoop(t, p, layer)
+	for deadline := time.Now().Add(5 * time.Second); len(b.taken()) < 3; time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("the loop took %d tickets, want 3 (first, the retry's, and one after the drop)", len(b.taken()))
+		}
+	}
+	dues := b.taken()
+	if dues[1] <= dues[0] || dues[2] < dues[1] {
+		t.Fatalf("ticket dues %d, %d, %d: after the first admission each new ticket must be at the back", dues[0], dues[1], dues[2])
 	}
 }
