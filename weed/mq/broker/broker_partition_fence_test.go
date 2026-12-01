@@ -438,3 +438,23 @@ func TestConcurrentReloadsWaitForTheLastFlush(t *testing.T) {
 		}
 	}
 }
+
+// A drained copy's last window is stored before the drain returns, so a leader
+// assigned next does not take the fence while that flush is pending.
+func TestDrainWaitsForTheLastFlush(t *testing.T) {
+	f, b := newFencingFiler(t)
+	localPartition, _ := newFencedPartition(t, b)
+	if err := localPartition.Publish(&mq_pb.DataMessage{Key: []byte("k"), Value: []byte("v"), TsNs: time.Now().UnixNano()}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.AssignTopicPartitions(context.Background(), &mq_pb.AssignTopicPartitionsRequest{
+		Topic:                      fenceTestTopic.ToPbTopic(),
+		BrokerPartitionAssignments: []*mq_pb.BrokerPartitionAssignment{{Partition: fenceTestPartition.ToPbPartition()}},
+		IsDraining:                 true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if txns := f.transactions(); len(txns) != 2 || len(txns[1].Mutations) != 1 || !strings.HasPrefix(txns[1].Mutations[0].Entry.Name, "20") {
+		t.Errorf("%d transactions when the drain returned, want the fence take and the last window", len(txns))
+	}
+}

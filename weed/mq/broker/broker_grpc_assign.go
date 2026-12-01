@@ -23,10 +23,14 @@ func (b *MessageQueueBroker) AssignTopicPartitions(c context.Context, request *m
 	for _, assignment := range request.BrokerPartitionAssignments {
 		t := topic.FromPbTopic(request.Topic)
 		partition := topic.FromPbPartition(assignment.Partition)
+		var retired *topic.LocalPartition
 		b.accessLock.Lock()
 		if request.IsDraining {
 			// TODO drain existing topic partition subscriptions
-			b.localTopicManager.RemoveLocalPartition(t, b.localTopicManager.GetLocalPartition(t, partition))
+			retired = b.localTopicManager.GetLocalPartition(t, partition)
+			b.localTopicManager.RemoveLocalPartition(t, retired)
+			// a publisher arriving later must not reload it from a conf naming this broker
+			b.invalidateTopicCache(t)
 		} else {
 			if b.localTopicManager.IsStopping() {
 				b.accessLock.Unlock()
@@ -50,6 +54,10 @@ func (b *MessageQueueBroker) AssignTopicPartitions(c context.Context, request *m
 			}
 		}
 		b.accessLock.Unlock()
+		if retired != nil {
+			// the next leader's fence would refuse a flush still pending here
+			retired.LogBuffer.WaitForShutdown()
+		}
 	}
 
 	// if is leader, notify the followers to drain existing topic partition subscriptions
