@@ -106,7 +106,14 @@ func (fb *fakeBroker) PublishMessage(stream mq_pb.SeaweedMessaging_PublishMessag
 		var offset int64
 		for data := range toAck {
 			if fb.ackGate != nil {
-				<-fb.ackGate
+				select {
+				case <-fb.ackGate:
+				case <-stream.Context().Done():
+					ackDone <- stream.Context().Err()
+					for range toAck {
+					}
+					return
+				}
 			}
 			fb.mu.Lock()
 			if data.Ctrl != nil {
@@ -184,6 +191,11 @@ func newTestPublisher(t *testing.T, fb *fakeBroker) *TopicPublisher {
 	if err != nil {
 		t.Fatalf("new publisher: %v", err)
 	}
+	t.Cleanup(func() {
+		publisher.closeInput(nil)
+		publisher.stop()
+		<-publisher.schedulerDone
+	})
 	return publisher
 }
 
