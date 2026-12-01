@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/parquet-go/parquet-go"
 	"github.com/seaweedfs/seaweedfs/weed/mq"
 	"github.com/seaweedfs/seaweedfs/weed/mq/schema"
 	"github.com/seaweedfs/seaweedfs/weed/mq/topic"
@@ -655,5 +656,47 @@ func TestParquetOffsetReadStoppedEarlySkipsNothing(t *testing.T) {
 	}
 	if !slices.Equal(got, []int64{0, 1}) || position.Offset != 2 {
 		t.Errorf("stopped after %v, resuming at %d", got, position.Offset)
+	}
+}
+
+// Compaction writes a file's rows in offset order though a source holding later
+// offsets sorts first by name, as a window flushed under clock skew does.
+func TestCompactionWritesRowsInOffsetOrder(t *testing.T) {
+	f, client := newCompactionFiler(t)
+	f.putTopicConf(t)
+	base := time.Date(2026, 11, 30, 10, 0, 0, 0, time.UTC)
+	f.putLogFile(t, base.Add(-time.Hour), 3, base.UnixNano()+4, base.UnixNano()+5)
+	f.putLogFile(t, base, 0, base.UnixNano()+1, base.UnixNano()+2, base.UnixNano()+3)
+	compactSchemaless(t, client)
+
+	files := f.parquetFiles()
+	if len(files) != 1 {
+		t.Fatalf("%d parquet files, want 1", len(files))
+	}
+	f.mu.Lock()
+	blob := f.blobs["/"+files[0].Chunks[0].FileId]
+	f.mu.Unlock()
+	reader := parquet.NewReader(bytes.NewReader(blob))
+	column, ok := reader.Schema().Lookup(SW_COLUMN_NAME_OFFSET)
+	if !ok {
+		t.Fatal("no offset column")
+	}
+	var offsets []int64
+	rows := make([]parquet.Row, 16)
+	for {
+		n, err := reader.ReadRows(rows)
+		for _, row := range rows[:n] {
+			for _, value := range row {
+				if value.Column() == column.ColumnIndex {
+					offsets = append(offsets, value.Int64())
+				}
+			}
+		}
+		if err != nil || n == 0 {
+			break
+		}
+	}
+	if want := offsetsFrom(0, 5); !slices.Equal(offsets, want) {
+		t.Errorf("rows in offset order %v, want %v", offsets, want)
 	}
 }

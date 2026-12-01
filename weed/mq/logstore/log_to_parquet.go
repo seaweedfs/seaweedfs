@@ -278,7 +278,10 @@ func writeLogFilesToParquet(filerClient filer_pb.FilerClient, partitionDir strin
 	minOffset, maxOffset, hasOffsets := sourcesOffsetRange(logFileGroups)
 	isSchemaless := isSchemalessRecordType(recordType)
 
-	for _, logFile := range logFileGroups {
+	// rows go in offset order; source names follow offsets except under clock skew
+	inOffsetOrder := slices.Clone(logFileGroups)
+	sortByOffset(inOffsetOrder)
+	for _, logFile := range inOffsetOrder {
 		var rows []parquet.Row
 		if err := iterateLogEntries(filerClient, logFile, func(entry *filer_pb.LogEntry) error {
 
