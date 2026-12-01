@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -130,23 +131,33 @@ func (b *MessageQueueBroker) purgeExpiredLogFiles(ctx context.Context, t topic.T
 	}
 	sort.SliceStable(data, func(i, j int) bool { return firstOffset[data[i].Name] < firstOffset[data[j].Name] })
 
+	byName := make(map[string]*filer_pb.Entry, len(data))
+	for _, entry := range data {
+		byName[entry.Name] = entry
+	}
+	expired := func(name string) bool { return newestMessageTime(byName[name]).Before(cutoff) }
+
 	var groups [][]string
 	purged := make(map[string]bool)
 	for _, entry := range data {
 		if purged[entry.Name] {
 			continue
 		}
-		if entry.Name == newest || !newestMessageTime(entry).Before(cutoff) {
+		if entry.Name == newest || !expired(entry.Name) {
 			break
 		}
 		group := []string{entry.Name}
-		purged[entry.Name] = true
 		for _, source := range parquetSources(entry) {
-			// a source's messages are all in the expired parquet file
-			if present[source] && !purged[source] && source != newest {
+			if present[source] && !purged[source] && source != newest && !slices.Contains(group, source) {
 				group = append(group, source)
-				purged[source] = true
 			}
+		}
+		// timestamps are not ordered across reloads, so each source must be past retention too
+		if slices.ContainsFunc(group, func(name string) bool { return !expired(name) }) {
+			break
+		}
+		for _, name := range group {
+			purged[name] = true
 		}
 		groups = append(groups, group)
 	}

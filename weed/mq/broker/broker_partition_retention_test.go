@@ -196,8 +196,7 @@ func TestPurgeDeletesAParquetFileWithItsSources(t *testing.T) {
 	now := time.Now()
 	start := time.Date(2026, 11, 30, 10, 0, 0, 0, time.UTC)
 	first := f.putLogFile(start, 0, 99, now.Add(-3*time.Hour))
-	// flushed after the cutoff, but every message in it is older
-	second := f.putLogFile(start.Add(time.Minute), 100, 199, now.Add(-30*time.Minute))
+	second := f.putLogFile(start.Add(time.Minute), 100, 199, now.Add(-2*time.Hour))
 	f.putParquetFile(first, []string{first, second}, now.Add(-2*time.Hour), now.Add(-10*time.Minute))
 	newest := f.putLogFile(start.Add(2*time.Minute), 200, 299, now)
 
@@ -208,12 +207,27 @@ func TestPurgeDeletesAParquetFileWithItsSources(t *testing.T) {
 		t.Fatalf("files left %v, want only %s", files, newest)
 	}
 
+	// a source still retained keeps its expired parquet file, as timestamps are not ordered across reloads
+	f3, b3 := newFencingFiler(t)
+	p3, _ := newFencedPartition(t, b3)
+	first = f3.putLogFile(start, 0, 99, now.Add(-3*time.Hour))
+	second = f3.putLogFile(start.Add(time.Minute), 100, 199, now.Add(-time.Minute))
+	third := f3.putLogFile(start.Add(2*time.Minute), 200, 299, now.Add(-3*time.Hour))
+	parquet := f3.putParquetFile(first, []string{first, second, third}, now.Add(-2*time.Hour), now.Add(-10*time.Minute))
+	newest = f3.putLogFile(start.Add(3*time.Minute), 300, 399, now)
+	if err := b3.purgeExpiredLogFiles(context.Background(), fenceTestTopic, p3, now.Add(-time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if files := f3.partitionFiles(); !slices.Equal(files, []string{parquet, second, third, newest}) {
+		t.Fatalf("files left %v; the retained source %s must stay", files, second)
+	}
+
 	// a parquet file whose newest row is retained keeps it and what follows
 	f2, b2 := newFencingFiler(t)
 	p2, _ := newFencedPartition(t, b2)
 	first = f2.putLogFile(start, 0, 99, now.Add(-3*time.Hour))
 	second = f2.putLogFile(start.Add(time.Minute), 100, 199, now.Add(-3*time.Hour))
-	parquet := f2.putParquetFile(first, []string{first, second}, now.Add(-time.Minute), now)
+	parquet = f2.putParquetFile(first, []string{first, second}, now.Add(-time.Minute), now)
 	newest = f2.putLogFile(start.Add(2*time.Minute), 200, 299, now)
 	if err := b2.purgeExpiredLogFiles(context.Background(), fenceTestTopic, p2, now.Add(-time.Hour)); err != nil {
 		t.Fatal(err)
