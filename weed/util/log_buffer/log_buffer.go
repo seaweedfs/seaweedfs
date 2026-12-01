@@ -50,6 +50,8 @@ var (
 	ErrBufferCorrupted = fmt.Errorf("log buffer is corrupted")
 	// ErrBufferStopped indicates that shutdown has closed write admission.
 	ErrBufferStopped = fmt.Errorf("log buffer is stopping")
+	// ErrOffsetOutOfRange is a read below the earliest offset still stored.
+	ErrOffsetOutOfRange = fmt.Errorf("offset out of range")
 )
 
 type dataToFlush struct {
@@ -173,6 +175,7 @@ type LogBuffer struct {
 	curWindowMaxOriginalTsNs int64 // max pre-bump ts in the open window, under the write lock
 	offset                   int64
 	bufferStartOffset        int64
+	logStartOffset           int64 // earliest offset still stored, raised as old files are purged
 	minOffset                int64
 	maxOffset                int64
 	flushInterval            time.Duration

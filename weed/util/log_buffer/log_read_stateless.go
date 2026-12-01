@@ -52,6 +52,11 @@ func (logBuffer *LogBuffer) ReadMessagesAtOffset(startOffset int64, maxMessages 
 	bufferStartOffset := logBuffer.bufferStartOffset
 	highWaterMark = currentBufferEnd
 
+	if logStartOffset := logBuffer.logStartOffset; startOffset < logStartOffset {
+		logBuffer.RUnlock()
+		return messages, startOffset, highWaterMark, false, fmt.Errorf("offset %d is before the log start offset %d: %w", startOffset, logStartOffset, ErrOffsetOutOfRange)
+	}
+
 	// Special case: empty buffer (no data written yet)
 	if currentBufferEnd == 0 && bufferStartOffset == 0 && logBuffer.pos == 0 {
 		logBuffer.RUnlock()
@@ -434,21 +439,18 @@ func (logBuffer *LogBuffer) GetHighWaterMark() int64 {
 	return logBuffer.offset
 }
 
-// GetLogStartOffset returns the earliest offset available (either in memory or on disk)
-// This is useful for clients to know the valid offset range
+// GetLogStartOffset returns the earliest offset still stored, in memory or on disk.
 func (logBuffer *LogBuffer) GetLogStartOffset() int64 {
 	logBuffer.RLock()
 	defer logBuffer.RUnlock()
+	return logBuffer.logStartOffset
+}
 
-	// Check if we have offset information
-	if !logBuffer.hasOffsets {
-		return 0
-	}
-
-	// Return the current buffer start offset - this is the earliest offset in memory RIGHT NOW
-	// For stateless fetch, we only return what's currently available in memory
-	// We don't check prevBuffers because they may be stale or getting flushed
-	return logBuffer.bufferStartOffset
+// SetLogStartOffset raises the earliest offset still stored; reads below it are out of range.
+func (logBuffer *LogBuffer) SetLogStartOffset(offset int64) {
+	logBuffer.Lock()
+	defer logBuffer.Unlock()
+	logBuffer.logStartOffset = max(logBuffer.logStartOffset, offset)
 }
 
 // WaitForDataWithTimeout waits up to maxWaitMs for data to be available at startOffset

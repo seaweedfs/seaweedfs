@@ -230,15 +230,20 @@ func (b *MessageQueueBroker) ensureTopicActiveAssignments(t topic.Topic, conf *m
 }
 
 // initializePartitionOffsetFromExistingData continues the partition's offsets above
-// what is already stored. A partition whose stored offsets cannot be read is not served.
+// what is already stored, and starts its log at the earliest stored offset. A
+// partition whose stored offsets cannot be read is not served.
 func (b *MessageQueueBroker) initializePartitionOffsetFromExistingData(localPartition *topic.LocalPartition, t topic.Topic, partition topic.Partition) error {
+	var earliestOffset int64
 	err := localPartition.LogBuffer.InitializeOffsetFromExistingData(func() (int64, error) {
-		_, highWaterMark, err := b.getOffsetRangeFromChunkMetadata(t, partition)
+		var highWaterMark int64
+		var err error
+		earliestOffset, highWaterMark, err = b.getOffsetRangeFromChunkMetadata(t, partition)
 		return highWaterMark - 1, err
 	})
 	if err != nil {
 		return fmt.Errorf("topic %s partition %s: %w", t, partition, err)
 	}
+	localPartition.LogBuffer.SetLogStartOffset(earliestOffset)
 	return nil
 }
 

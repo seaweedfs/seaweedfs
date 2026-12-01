@@ -2,6 +2,7 @@ package broker
 
 import (
 	"encoding/binary"
+	"errors"
 	"testing"
 	"time"
 
@@ -10,7 +11,36 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/mq_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/schema_pb"
+	"github.com/seaweedfs/seaweedfs/weed/util/log_buffer"
 )
+
+// A loaded partition starts its log at the earliest offset still stored, so a
+// read below it is out of range rather than answered from a later file.
+func TestLoadedPartitionStartsAtTheEarliestStoredOffset(t *testing.T) {
+	f, b := newFencingFiler(t)
+	b.localTopicManager = topic.NewLocalTopicManager()
+	start := time.Date(2026, 11, 30, 10, 0, 0, 0, time.UTC)
+	f.putLogFile(start, 100, 199, start)
+	f.putLogFile(start.Add(time.Minute), 200, 299, start.Add(time.Minute))
+
+	lp, err := b.newLeaderPartition(fenceTestTopic, fenceTestPartition, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lp.LogBuffer.ShutdownLogBuffer()
+	b.localTopicManager.AddLocalPartition(fenceTestTopic, lp)
+
+	info, err := b.GetPartitionOffsetInfoInternal(fenceTestTopic, fenceTestPartition)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.EarliestOffset != 100 || info.HighWaterMark != 300 || info.RecordCount != 200 {
+		t.Fatalf("info = %+v, want earliest 100, hwm 300, count 200", info)
+	}
+	if _, _, _, _, err := lp.LogBuffer.ReadMessagesAtOffset(50, 10, 1<<20); !errors.Is(err, log_buffer.ErrOffsetOutOfRange) {
+		t.Fatalf("read below the earliest stored offset: %v", err)
+	}
+}
 
 // A loaded partition's buffer assigns offsets, so it is the high water mark.
 func TestPartitionOffsetInfoFromLoadedBuffer(t *testing.T) {

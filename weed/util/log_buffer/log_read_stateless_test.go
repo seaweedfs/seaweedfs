@@ -1,6 +1,7 @@
 package log_buffer
 
 import (
+	"errors"
 	"testing"
 	"time"
 
@@ -382,10 +383,20 @@ func TestGetLogStartOffset(t *testing.T) {
 	lb := NewLogBuffer("test", time.Hour, nil, nil, func() {})
 	lb.hasOffsets = true
 	lb.bufferStartOffset = 10
+	lb.offset = 20
 
-	lso := lb.GetLogStartOffset()
-	if lso != 10 {
-		t.Errorf("Expected LSO=10, got %d", lso)
+	// offsets below the in-memory window are still on disk
+	if lso := lb.GetLogStartOffset(); lso != 0 {
+		t.Errorf("Expected LSO=0, got %d", lso)
+	}
+
+	lb.SetLogStartOffset(7)
+	lb.SetLogStartOffset(3)
+	if lso := lb.GetLogStartOffset(); lso != 7 {
+		t.Errorf("Expected LSO=7 after it was raised to 7, got %d", lso)
+	}
+	if _, _, _, _, err := lb.ReadMessagesAtOffset(6, 10, 1024); !errors.Is(err, ErrOffsetOutOfRange) {
+		t.Errorf("read below the log start: %v, want ErrOffsetOutOfRange", err)
 	}
 }
 
