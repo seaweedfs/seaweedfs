@@ -114,6 +114,23 @@ type metaLogInflight struct {
 func (t *metaLogInflight) stamp() int64 {
 	t.Lock()
 	defer t.Unlock()
+	tsNs := t.nextLocked()
+	if t.stamped == nil {
+		t.stamped = make(map[int64]int)
+	}
+	t.stamped[tsNs]++
+	return tsNs
+}
+
+// fence draws from the same increasing sequence as stamp without registering
+// an event: everything stamped before it is below it, everything after above.
+func (t *metaLogInflight) fence() int64 {
+	t.Lock()
+	defer t.Unlock()
+	return t.nextLocked()
+}
+
+func (t *metaLogInflight) nextLocked() int64 {
 	floor := t.lastStampNs
 	if t.lastClaimNs > floor {
 		floor = t.lastClaimNs
@@ -123,11 +140,18 @@ func (t *metaLogInflight) stamp() int64 {
 		tsNs = floor + 1
 	}
 	t.lastStampNs = tsNs
-	if t.stamped == nil {
-		t.stamped = make(map[int64]int)
-	}
-	t.stamped[tsNs]++
 	return tsNs
+}
+
+// delivered keeps later stamps and fences above a position the buffer
+// assigned: it renumbers an event appended out of stamp order past the
+// last position, which can be past every stamp issued so far.
+func (t *metaLogInflight) delivered(positionNs int64) {
+	t.Lock()
+	defer t.Unlock()
+	if positionNs > t.lastStampNs {
+		t.lastStampNs = positionNs
+	}
 }
 
 // done removes a stamp once the event has been appended to the buffer.
@@ -257,11 +281,10 @@ func (f *Filer) ReleaseEntryCommitTsNs(tsNs int64) {
 }
 
 // LogFenceTsNs returns a stamp above every event stamped so far; every later
-// event stamps above it, even after the wall clock steps back.
+// event stamps above it, even after the wall clock steps back. It registers
+// nothing in flight, so it never holds back a claim.
 func (f *Filer) LogFenceTsNs() int64 {
-	tsNs := f.metaLogInflight.stamp()
-	f.metaLogInflight.release(tsNs)
-	return tsNs
+	return f.metaLogInflight.fence()
 }
 
 // stampOf returns the event's timestamp: the entry's in-flight stamp, or a
@@ -325,6 +348,9 @@ func (f *Filer) logMetaEvent(ctx context.Context, event *filer_pb.SubscribeMetad
 		glog.Errorf("failed to add data to log buffer for %s: %v", event.Directory, err)
 		return
 	}
+	// Before a locked writer releases its path, so a fenced read of that path
+	// lands above the position its event was delivered at.
+	f.metaLogInflight.delivered(tsNs)
 	notifyRenameTarget(f.LocalMetaLogBuffer, event)
 	// The in-memory copy now carries the position the stream assigns it, the
 	// same value subscribers will see delivered.

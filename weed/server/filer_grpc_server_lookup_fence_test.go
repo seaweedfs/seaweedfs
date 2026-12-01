@@ -1,0 +1,153 @@
+package weed_server
+
+import (
+	"context"
+	"errors"
+	"runtime"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/remote_pb"
+	"github.com/seaweedfs/seaweedfs/weed/remote_storage"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
+	"github.com/seaweedfs/seaweedfs/weed/util"
+)
+
+// One lookup reads an object just before it expires; a second finds it
+// expired and deletes it. The first must not return the object under a fence
+// above that delete, or a client skips the delete as already reflected.
+func TestLookupFenceNotAboveAConcurrentExpiryDelete(t *testing.T) {
+	fs, store := newTxnTestServer(t, nil)
+	const path = "/buckets/bkt/obj"
+	live := newFileEntry(path, 1)
+	live.TtlSec = 3600
+	live.Mtime = time.Now()
+	live.Extended = map[string][]byte{s3_constants.SeaweedFSExpiresS3: []byte("true")}
+	store.entries[path] = live
+
+	var first atomic.Bool
+	firstRead := make(chan struct{})
+	release := make(chan struct{})
+	store.afterFind = func(p util.FullPath) {
+		if p != path || !first.CompareAndSwap(false, true) {
+			return
+		}
+		// the object expires right after this read
+		store.mu.Lock()
+		expired := live.ShallowClone()
+		expired.Mtime = time.Now().Add(-2 * time.Hour)
+		store.entries[path] = expired
+		store.mu.Unlock()
+		close(firstRead)
+		select {
+		case <-release:
+		case <-time.After(time.Second):
+		}
+	}
+
+	lookup := func() (*filer_pb.LookupDirectoryEntryResponse, error) {
+		return fs.LookupDirectoryEntry(context.Background(), &filer_pb.LookupDirectoryEntryRequest{Directory: "/buckets/bkt", Name: "obj"})
+	}
+	type result struct {
+		resp *filer_pb.LookupDirectoryEntryResponse
+		err  error
+	}
+	firstDone := make(chan result, 1)
+	go func() {
+		resp, err := lookup()
+		firstDone <- result{resp, err}
+	}()
+	<-firstRead
+	secondDone := make(chan result, 1)
+	go func() {
+		resp, err := lookup()
+		close(release)
+		secondDone <- result{resp, err}
+	}()
+	a, b := <-firstDone, <-secondDone
+
+	if !errors.Is(b.err, filer_pb.ErrNotFound) {
+		t.Fatalf("second lookup: %v, want the expired object deleted", b.err)
+	}
+	if _, found := store.entries[path]; found {
+		t.Fatal("expired object still stored")
+	}
+	// The store hands the first lookup its copy before the hook expires the
+	// object, so it returns the live object.
+	if a.err != nil || a.resp.GetEntry() == nil {
+		t.Fatalf("first lookup: err=%v entry=%v, want the live object", a.err, a.resp.GetEntry())
+	}
+	deletePos := fs.filer.LocalMetaLogBuffer.LastTsNs.Load()
+	if a.resp.LogTsNs >= deletePos {
+		t.Fatalf("first lookup returned the object under fence %d, at or above its delete at %d", a.resp.LogTsNs, deletePos)
+	}
+}
+
+// gatedMissingRemoteClient holds every stat until release closes, then
+// answers not found.
+type gatedMissingRemoteClient struct {
+	remote_storage.RemoteStorageClient
+	stats   atomic.Int32
+	release chan struct{}
+}
+
+func (c *gatedMissingRemoteClient) StatFile(*remote_pb.RemoteStorageLocation) (*filer_pb.RemoteEntry, error) {
+	c.stats.Add(1)
+	<-c.release
+	return nil, remote_storage.ErrRemoteObjectNotFound
+}
+
+// Concurrent lookups of a key missing both locally and on the remote mount
+// share one remote stat: nothing is imported, so none needs the path to itself.
+func TestLookupsOfRemoteMissShareOneStat(t *testing.T) {
+	fs, _, _ := newRemoteMountTestServer(t)
+	client := &gatedMissingRemoteClient{release: make(chan struct{})}
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(client.release) }) }
+	defer release()
+	fs.filer.BuildGuardedRemoteClient = func(context.Context, *remote_pb.RemoteConf, bool) (remote_storage.RemoteStorageClient, error) {
+		return client, nil
+	}
+	const lookups = 8
+	errs := make(chan error, lookups)
+	for i := 0; i < lookups; i++ {
+		go func() {
+			_, err := fs.LookupDirectoryEntry(context.Background(), &filer_pb.LookupDirectoryEntryRequest{Directory: "/buckets/b", Name: "missing.bin"})
+			errs <- err
+		}()
+	}
+	waitForLazyFetchJoiners(t, lookups-1)
+	release()
+	for i := 0; i < lookups; i++ {
+		if err := <-errs; err == nil || !strings.Contains(err.Error(), filer_pb.ErrNotFound.Error()) {
+			t.Fatalf("lookup: %v, want not found", err)
+		}
+	}
+	if got := client.stats.Load(); got != 1 {
+		t.Fatalf("%d remote stats for %d concurrent lookups of one missing key, want 1", got, lookups)
+	}
+}
+
+// waitForLazyFetchJoiners returns once n goroutines wait on a remote fetch
+// another goroutine has in flight.
+func waitForLazyFetchJoiners(t *testing.T, n int) {
+	t.Helper()
+	buf := make([]byte, 4<<20)
+	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
+		joined := 0
+		for _, g := range strings.Split(string(buf[:runtime.Stack(buf, true)]), "\n\n") {
+			header, _, _ := strings.Cut(g, "\n")
+			if strings.Contains(header, "[sync.WaitGroup.Wait") && strings.Contains(g, "(*Filer).maybeLazyFetchFromRemote(") {
+				joined++
+			}
+		}
+		if joined >= n {
+			return
+		}
+	}
+	t.Fatalf("fewer than %d lookups joined the in-flight remote stat", n)
+}

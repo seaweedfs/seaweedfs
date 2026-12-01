@@ -35,8 +35,17 @@ import (
 // Any read whose result a client versions must go through here.
 func (fs *FilerServer) fencedFindEntry(ctx context.Context, path util.FullPath) (entry *filer.Entry, logTsNs int64, err error) {
 	pathLock := fs.entryLockTable.AcquireLock("fencedFindEntry", path, util.SharedLock)
-	logTsNs = time.Now().UnixNano()
-	entry, err = fs.filer.FindEntry(ctx, path)
+	entry, err = fs.filer.FindEntry(filer.WithoutLookupWrites(ctx), path)
+	if errors.Is(err, filer.ErrLookupNeedsWrite) {
+		// A write under a shared lock could log its event between another
+		// reader's read and its fence; take the path to ourselves for it.
+		fs.entryLockTable.ReleaseLock(path, pathLock)
+		pathLock = fs.entryLockTable.AcquireLock("fencedFindEntry", path, util.ExclusiveLock)
+		entry, err = fs.filer.FindEntry(ctx, path)
+	}
+	// After the read: it may itself log an event (a remote import, an expiry
+	// delete) that the returned entry reflects.
+	logTsNs = fs.filer.LogFenceTsNs()
 	fs.entryLockTable.ReleaseLock(path, pathLock)
 	return
 }
@@ -280,7 +289,7 @@ func (fs *FilerServer) CreateEntry(ctx context.Context, req *filer_pb.CreateEntr
 
 	// Fence stamped under the lock: a no-op create returns no event, but the
 	// acknowledged state still reflects everything at or below this.
-	resp.LogTsNs = time.Now().UnixNano()
+	resp.LogTsNs = fs.filer.LogFenceTsNs()
 	resp.LogSignature = fs.filer.Signature
 
 	// Evaluate the optional precondition against the current entry while the
@@ -1033,7 +1042,7 @@ func (fs *FilerServer) updateEntry(ctx context.Context, req *filer_pb.UpdateEntr
 
 	// Fence stamped under the lock: the no-change path below returns no event,
 	// but the acknowledged state still reflects everything at or below this.
-	logTsNs := time.Now().UnixNano()
+	logTsNs := fs.filer.LogFenceTsNs()
 
 	transactional := fs.filer.RefusesConflictingCommits(lockPath)
 	var entry *filer.Entry
