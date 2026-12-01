@@ -92,6 +92,8 @@ func (b *MessageQueueBroker) sealAndReportGeneration(ctx context.Context, t topi
 	go b.reportGenerationEnded(t, p, epoch)
 }
 
+const generationReportTimeout = 30 * time.Second
+
 // reportGenerationEnded retries until a balancer takes the report: the lost broker
 // may have been the balancer, and the partition stays unserved until one does.
 func (b *MessageQueueBroker) reportGenerationEnded(t topic.Topic, p topic.Partition, epoch int64) {
@@ -101,18 +103,22 @@ func (b *MessageQueueBroker) reportGenerationEnded(t topic.Topic, p topic.Partit
 		Epoch:     epoch,
 		Broker:    string(b.option.BrokerAddress()),
 	}
-	stop := context.Background().Done()
+	parent := context.Background()
 	if b.ctx != nil {
-		stop = b.ctx.Done()
+		parent = b.ctx
 	}
 	for wait := time.Second; ; wait = min(2*wait, 10*time.Second) {
-		_, err := b.EndPartitionGeneration(context.Background(), req)
+		// a balancer that stops answering must not hold the retries; a repeat after a
+		// save that landed finds the epoch moved on and returns without writing
+		ctx, cancel := context.WithTimeout(parent, generationReportTimeout)
+		_, err := b.EndPartitionGeneration(ctx, req)
+		cancel()
 		if err == nil {
 			return
 		}
 		glog.Warningf("report topic %s partition %v epoch %d ended: %v", t, p, epoch, err)
 		select {
-		case <-stop:
+		case <-parent.Done():
 			return
 		case <-time.After(wait):
 		}
