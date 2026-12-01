@@ -3,6 +3,8 @@ package agent_client
 import (
 	"context"
 	"fmt"
+	"io"
+	"sync"
 
 	"github.com/seaweedfs/seaweedfs/weed/mq/schema"
 	"github.com/seaweedfs/seaweedfs/weed/pb/mq_agent_pb"
@@ -12,19 +14,24 @@ import (
 )
 
 type PublishSession struct {
-	schema         *schema.Schema
-	partitionCount int
-	publisherName  string
-	stream         grpc.BidiStreamingClient[mq_agent_pb.PublishRecordRequest, mq_agent_pb.PublishRecordResponse]
+	closeOnce sync.Once
+	closeErr  error
+	conn      *grpc.ClientConn
+	stream    grpc.BidiStreamingClient[mq_agent_pb.PublishRecordRequest, mq_agent_pb.PublishRecordResponse]
 }
 
-func NewPublishSession(agentAddress string, topicSchema *schema.Schema, partitionCount int, publisherName string) (*PublishSession, error) {
+func NewPublishSession(agentAddress string, topicSchema *schema.Schema, partitionCount int, publisherName string) (_ *PublishSession, err error) {
 
 	// call local agent grpc server to create a new session
 	clientConn, err := grpc.NewClient(agentAddress, grpc.WithTransportCredentials(insecure.NewCredentials()))
 	if err != nil {
 		return nil, fmt.Errorf("dial agent server %s: %v", agentAddress, err)
 	}
+	defer func() {
+		if err != nil {
+			clientConn.Close()
+		}
+	}()
 	agentClient := mq_agent_pb.NewSeaweedMessagingAgentClient(clientConn)
 
 	resp, err := agentClient.StartPublishSession(context.Background(), &mq_agent_pb.StartPublishSessionRequest{
@@ -55,23 +62,34 @@ func NewPublishSession(agentAddress string, topicSchema *schema.Schema, partitio
 	}
 
 	return &PublishSession{
-		schema:         topicSchema,
-		partitionCount: partitionCount,
-		publisherName:  publisherName,
-		stream:         stream,
+		conn:   clientConn,
+		stream: stream,
 	}, nil
 }
 
 func (a *PublishSession) CloseSession() error {
-	if a.schema == nil {
-		return nil
-	}
-	err := a.stream.CloseSend()
-	if err != nil {
+	a.closeOnce.Do(func() { a.closeErr = a.closeStream() })
+	return a.closeErr
+}
+
+func (a *PublishSession) closeStream() error {
+	defer a.conn.Close()
+	if err := a.stream.CloseSend(); err != nil {
 		return fmt.Errorf("close send: %w", err)
 	}
-	a.schema = nil
-	return err
+	// The agent closes the receive side after flushing all accepted records.
+	for {
+		resp, err := a.stream.Recv()
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("finish publish: %w", err)
+		}
+		if resp.Error != "" {
+			return fmt.Errorf("finish publish: %s", resp.Error)
+		}
+	}
 }
 
 func (a *PublishSession) PublishMessageRecord(key []byte, record *schema_pb.RecordValue) error {
