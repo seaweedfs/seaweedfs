@@ -99,13 +99,13 @@ func compactTopicPartition(filerClient filer_pb.FilerClient, t topic.Topic, time
 
 func compactTopicPartitionDir(filerClient filer_pb.FilerClient, topicName, partitionDir string, timeAgo time.Duration, recordType *schema_pb.RecordType, preference *operation.StoragePreference) error {
 	// read all existing parquet files
-	minTsNs, maxTsNs, err := readAllParquetFiles(filerClient, partitionDir)
+	maxTsNs, compacted, err := readAllParquetFiles(filerClient, partitionDir)
 	if err != nil {
 		return err
 	}
 
 	// read all log files
-	logFiles, err := readAllLogFiles(filerClient, partitionDir, timeAgo, minTsNs, maxTsNs)
+	logFiles, err := readAllLogFiles(filerClient, partitionDir, timeAgo, maxTsNs, compacted)
 	if err != nil {
 		return err
 	}
@@ -156,7 +156,10 @@ func groupFilesBySize(logFiles []*filer_pb.Entry, maxGroupSize int64) (logFileGr
 	return
 }
 
-func readAllLogFiles(filerClient filer_pb.FilerClient, partitionDir string, timeAgo time.Duration, minTsNs, maxTsNs int64) (logFiles []*filer_pb.Entry, err error) {
+// readAllLogFiles lists the log files no parquet file holds yet. A compacted file is
+// known by name from the parquet sources; a log file named by its start second only
+// is also taken as compacted when that second is not after the newest parquet row.
+func readAllLogFiles(filerClient filer_pb.FilerClient, partitionDir string, timeAgo time.Duration, maxTsNs int64, compacted map[string]bool) (logFiles []*filer_pb.Entry, err error) {
 	err = filer_pb.ReadDirAllEntries(context.Background(), filerClient, util.FullPath(partitionDir), "", func(entry *filer_pb.Entry, isLast bool) error {
 		if strings.HasSuffix(entry.Name, ".parquet") {
 			return nil
@@ -169,7 +172,10 @@ func readAllLogFiles(filerClient filer_pb.FilerClient, partitionDir string, time
 			// glog.Warningf("parse log time %s: %v", entry.Name, err)
 			return nil
 		}
-		if maxTsNs > 0 && logTime.UnixNano() <= maxTsNs {
+		if compacted[entry.Name] {
+			return nil
+		}
+		if entry.Name == topic.LogFileTimePrefix(entry.Name) && maxTsNs > 0 && logTime.UnixNano() <= maxTsNs {
 			return nil
 		}
 		logFiles = append(logFiles, entry)
@@ -178,7 +184,10 @@ func readAllLogFiles(filerClient filer_pb.FilerClient, partitionDir string, time
 	return
 }
 
-func readAllParquetFiles(filerClient filer_pb.FilerClient, partitionDir string) (minTsNs, maxTsNs int64, err error) {
+// readAllParquetFiles reports the newest row any parquet file holds and the log
+// files the parquet files were made from.
+func readAllParquetFiles(filerClient filer_pb.FilerClient, partitionDir string) (maxTsNs int64, compacted map[string]bool, err error) {
+	compacted = make(map[string]bool)
 	err = filer_pb.ReadDirAllEntries(context.Background(), filerClient, util.FullPath(partitionDir), "", func(entry *filer_pb.Entry, isLast bool) error {
 		if !strings.HasSuffix(entry.Name, ".parquet") {
 			return nil
@@ -186,15 +195,11 @@ func readAllParquetFiles(filerClient filer_pb.FilerClient, partitionDir string) 
 		if len(entry.Extended) == 0 {
 			return nil
 		}
-
-		// read min ts
-		minTsBytes := entry.Extended[mq.ExtendedAttrTimestampMin]
-		if len(minTsBytes) != 8 {
-			return nil
-		}
-		minTs := int64(binary.BigEndian.Uint64(minTsBytes))
-		if minTsNs == 0 || minTs < minTsNs {
-			minTsNs = minTs
+		var sources []string
+		if json.Unmarshal(entry.Extended[mq.ExtendedAttrSources], &sources) == nil {
+			for _, source := range sources {
+				compacted[source] = true
+			}
 		}
 
 		// read max ts
@@ -380,7 +385,8 @@ func writeLogFilesToParquet(filerClient filer_pb.FilerClient, partitionDir strin
 	}
 
 	// write to parquet file to partitionDir
-	parquetFileName := fmt.Sprintf("%s.parquet", time.Unix(0, startTsNs).UTC().Format("2006-01-02-15-04-05"))
+	// log file names are unique, so groups that start in one second keep apart
+	parquetFileName := logFileGroups[0].Name + ".parquet"
 
 	// Collect source log file names and buffer_start metadata for deduplication
 	var sourceLogFiles []string

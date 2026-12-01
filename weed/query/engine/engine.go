@@ -4094,11 +4094,7 @@ func (e *SQLEngine) convertLogEntryToRecordValue(logEntry *filer_pb.LogEntry) (*
 // extractTimestampFromFilename extracts timestamp from parquet filename
 // Format: YYYY-MM-DD-HH-MM-SS.parquet
 func (e *SQLEngine) extractTimestampFromFilename(filename string) int64 {
-	// Remove .parquet extension
-	filename = strings.TrimSuffix(filename, ".parquet")
-
-	// Parse timestamp format: 2006-01-02-15-04-05
-	t, err := time.Parse("2006-01-02-15-04-05", filename)
+	t, err := topic.ParseLogFileTime(strings.TrimSuffix(filename, ".parquet"))
 	if err != nil {
 		return 0
 	}
