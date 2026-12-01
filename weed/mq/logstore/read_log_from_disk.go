@@ -176,7 +176,7 @@ func GenLogOnDiskReadFunc(filerClient filer_pb.FilerClient, t topic.Topic, p top
 
 	lookupFileIdFn := filer.LookupFn(filerClient)
 
-	eachChunkFn := func(buf []byte, eachLogEntryFn log_buffer.EachLogEntryFuncType, starTsNs, stopTsNs int64, startOffset int64, isOffsetBased bool) (processedTsNs int64, err error) {
+	eachChunkFn := func(buf []byte, eachLogEntryFn log_buffer.EachLogEntryFuncType, starTsNs, stopTsNs int64, startOffset int64, isOffsetBased bool) (processedTsNs int64, isDone bool, err error) {
 		entriesSkipped := 0
 		entriesProcessed := 0
 		for pos := 0; pos+4 < len(buf); {
@@ -215,13 +215,16 @@ func GenLogOnDiskReadFunc(filerClient filer_pb.FilerClient, t topic.Topic, p top
 			}
 
 			// fmt.Printf(" read logEntry: %v, ts %v\n", string(logEntry.Key), time.Unix(0, logEntry.TsNs).UTC())
-			if _, err = eachLogEntryFn(logEntry); err != nil {
+			if isDone, err = eachLogEntryFn(logEntry); err != nil {
 				err = fmt.Errorf("process log entry %v: %w", logEntry, err)
 				return
 			}
 
 			processedTsNs = logEntry.TsNs
 			entriesProcessed++
+			if isDone {
+				return
+			}
 
 			pos += 4 + int(size)
 
@@ -230,7 +233,7 @@ func GenLogOnDiskReadFunc(filerClient filer_pb.FilerClient, t topic.Topic, p top
 		return
 	}
 
-	eachFileFn := func(entry *filer_pb.Entry, eachLogEntryFn log_buffer.EachLogEntryFuncType, starTsNs, stopTsNs int64, startOffset int64, isOffsetBased bool) (processedTsNs int64, err error) {
+	eachFileFn := func(entry *filer_pb.Entry, eachLogEntryFn log_buffer.EachLogEntryFuncType, starTsNs, stopTsNs int64, startOffset int64, isOffsetBased bool) (processedTsNs int64, isDone bool, err error) {
 		if len(entry.Content) > 0 {
 			// skip .offset files
 			return
@@ -266,10 +269,13 @@ func GenLogOnDiskReadFunc(filerClient filer_pb.FilerClient, t topic.Topic, p top
 				}
 				// Positive cache hit - data exists
 				var chunkTsNs int64
-				chunkTsNs, err = eachChunkFn(cachedData, eachLogEntryFn, starTsNs, stopTsNs, startOffset, isOffsetBased)
+				chunkTsNs, isDone, err = eachChunkFn(cachedData, eachLogEntryFn, starTsNs, stopTsNs, startOffset, isOffsetBased)
 				processedTsNs = max(processedTsNs, chunkTsNs)
 				if err != nil {
 					glog.V(1).Infof("eachChunkFn failed on cached data: %v", err)
+					return
+				}
+				if isDone {
 					return
 				}
 				continue
@@ -289,10 +295,13 @@ func GenLogOnDiskReadFunc(filerClient filer_pb.FilerClient, t topic.Topic, p top
 					fileCache.Put(cacheKey, data, startOffset)
 
 					var chunkTsNs int64
-					chunkTsNs, err = eachChunkFn(data, eachLogEntryFn, starTsNs, stopTsNs, startOffset, isOffsetBased)
+					chunkTsNs, isDone, err = eachChunkFn(data, eachLogEntryFn, starTsNs, stopTsNs, startOffset, isOffsetBased)
 					processedTsNs = max(processedTsNs, chunkTsNs)
 					if err != nil {
 						glog.V(1).Infof("eachChunkFn failed: %v", err)
+						return
+					}
+					if isDone {
 						return
 					}
 					break
@@ -420,15 +429,26 @@ func GenLogOnDiskReadFunc(filerClient filer_pb.FilerClient, t topic.Topic, p top
 		// This prevents multiple ReadFromDiskFn calls with 1.127s overhead each
 		var filesProcessed int
 		var lastProcessedOffset int64
+		var lastDeliveredOffset int64
+		deliver := func(logEntry *filer_pb.LogEntry) (bool, error) {
+			lastDeliveredOffset = logEntry.Offset
+			return eachLogEntryFn(logEntry)
+		}
 		for _, entry := range candidateFiles {
 			var fileTsNs int64
-			if fileTsNs, err = eachFileFn(entry, eachLogEntryFn, startTsNs, stopTsNs, startOffset, isOffsetBased); err != nil {
+			if fileTsNs, isDone, err = eachFileFn(entry, deliver, startTsNs, stopTsNs, startOffset, isOffsetBased); err != nil {
 				return lastReadPosition, isDone, err
 			}
 			if fileTsNs > 0 {
 				// files sort by name, which a slow leader's window can hold out of time order
 				processedTsNs = max(processedTsNs, fileTsNs)
 				filesProcessed++
+			}
+			if isDone {
+				if isOffsetBased {
+					return log_buffer.NewMessagePositionFromOffset(lastDeliveredOffset + 1), true, nil
+				}
+				return log_buffer.NewMessagePosition(processedTsNs, -2), true, nil
 			}
 
 			// For offset-based reads, track the last processed offset

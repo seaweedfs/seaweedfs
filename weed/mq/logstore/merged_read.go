@@ -22,12 +22,7 @@ func mergeReadFuncs(readLogDirectFn, fromParquetFn log_buffer.LogReadFromDiskFun
 	return func(startPosition log_buffer.MessagePosition, stopTsNs int64, eachLogEntryFn log_buffer.EachLogEntryFuncType) (lastReadPosition log_buffer.MessagePosition, isDone bool, err error) {
 		// Always try reading from live logs first (recent data)
 		lastReadPosition, isDone, err = readLogDirectFn(startPosition, stopTsNs, eachLogEntryFn)
-		if isDone {
-			// For very early timestamps (like timestamp=1 for RESET_TO_EARLIEST),
-			// we want to continue to read from in-memory data
-			isDone = false
-		}
-		if err != nil {
+		if err != nil || isDone {
 			return
 		}
 

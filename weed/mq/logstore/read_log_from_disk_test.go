@@ -519,3 +519,60 @@ func TestFetchByOffsetOverFilesSortingOutOfOffsetOrder(t *testing.T) {
 		}
 	}
 }
+
+// A callback that says it is done stops the read inside a chunk, before later chunks
+// and files are fetched, and the returned position follows the last entry delivered.
+func TestReadFromDiskStopsWhenTheCallbackIsDone(t *testing.T) {
+	volume := serveChunks(t, map[string][]byte{})
+	files := offsetLogFiles(t, volume, 0, 3, false)
+	// the first file holds offsets 0..3 in two chunks; the next file holds 4 and 5
+	volume.Lock()
+	volume.chunks["/3,00ff"] = volume.chunks["/3,0001"]
+	volume.Unlock()
+	files[0].Chunks = append(files[0].Chunks, &filer_pb.FileChunk{FileId: "3,00ff", Size: files[1].Chunks[0].Size})
+	files[0].Extended[mq.ExtendedAttrOffsetMax] = binary.BigEndian.AppendUint64(nil, 3)
+	files = []*filer_pb.Entry{files[0], files[2]}
+	_, client := serveFiler(t, volume, files...)
+
+	for _, stopAt := range []int64{0, 2, 3} {
+		read := mergeReadFuncs(testPartitionReader(client), func(log_buffer.MessagePosition, int64, log_buffer.EachLogEntryFuncType) (log_buffer.MessagePosition, bool, error) {
+			t.Errorf("stopped at %d, then read parquet files", stopAt)
+			return log_buffer.MessagePosition{}, false, nil
+		})
+		volume.Lock()
+		clear(volume.fetched)
+		volume.Unlock()
+		var got []int64
+		position, isDone, err := read(log_buffer.NewMessagePositionFromOffset(0), 0, func(logEntry *filer_pb.LogEntry) (bool, error) {
+			got = append(got, logEntry.Offset)
+			return logEntry.Offset == stopAt, nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := offsetsFrom(0, stopAt+1); !slices.Equal(got, want) || !isDone {
+			t.Errorf("stopping at %d read %v done %v, want %v done", stopAt, got, isDone, want)
+		}
+		if position.Offset != stopAt+1 {
+			t.Errorf("stopping at %d returned offset %d", stopAt, position.Offset)
+		}
+		if stopAt < 2 && volume.fetchCount("3,00ff") != 0 {
+			t.Errorf("stopping at %d fetched the next chunk", stopAt)
+		}
+		if volume.fetchCount("3,0002") != 0 {
+			t.Errorf("stopping at %d fetched the next file", stopAt)
+		}
+	}
+
+	var got []int64
+	position, isDone, err := testPartitionReader(client)(log_buffer.NewMessagePosition(1, -2), 0, func(logEntry *filer_pb.LogEntry) (bool, error) {
+		got = append(got, logEntry.TsNs)
+		return len(got) == 3, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 3 || !isDone || position.Time.UnixNano() != got[2] {
+		t.Errorf("by time read %v done %v, position %d", got, isDone, position.Time.UnixNano())
+	}
+}
