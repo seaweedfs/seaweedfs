@@ -31,8 +31,12 @@ fn parse_common_names(value: &str) -> Vec<String> {
         .collect()
 }
 
+/// The value of the WEED_ variable `key`, or `None` when it is unset or empty:
+/// Go's viper ignores an empty variable, so the setting keeps its file value.
 fn env_string(env: EnvLookup<'_>, key: &str) -> Option<String> {
-    env(key).and_then(|value| value.into_string().ok())
+    env(key)
+        .and_then(|value| value.into_string().ok())
+        .filter(|value| !value.is_empty())
 }
 
 /// SeaweedFS Volume Server (Rust implementation)
@@ -2410,6 +2414,39 @@ cipher_suites = "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256"
         let env = fake_env(&[("WEED_JWT_SIGNING_KEY", "env-secret")]);
         let cfg = parse_security_config_with_env("", &env);
         assert_eq!(cfg.jwt_signing_key, b"env-secret");
+    }
+
+    #[test]
+    fn test_empty_env_override_keeps_the_file_value() {
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(
+            tmp.path(),
+            r#"
+[jwt.signing]
+key = "file-write"
+
+[jwt.filer_signing]
+key = "file-filer"
+
+[grpc]
+ca = "/file/ca.pem"
+"#,
+        )
+        .unwrap();
+        let env = fake_env(&[
+            ("WEED_JWT_SIGNING_KEY", ""),
+            ("WEED_JWT_FILER_SIGNING_KEY", ""),
+            ("WEED_GRPC_CA", ""),
+        ]);
+        let cfg = parse_security_config_with_env(tmp.path().to_str().unwrap(), &env);
+        assert_eq!(cfg.jwt_signing_key, b"file-write");
+        assert_eq!(cfg.grpc_ca_file, "/file/ca.pem");
+        let filer_key = cfg
+            .jwt_keys()
+            .into_iter()
+            .find(|(setting, _)| *setting == "jwt.filer_signing.key")
+            .map(|(_, key)| key);
+        assert_eq!(filer_key.as_deref(), Some(&b"file-filer"[..]));
     }
 
     #[test]
