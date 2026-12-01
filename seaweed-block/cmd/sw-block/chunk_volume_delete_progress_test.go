@@ -5,6 +5,7 @@ import (
 	"context"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -162,11 +163,24 @@ func TestVolumeDeleteRefreshesAnExpiredSweepAndWaitsFromLastRemoval(t *testing.T
 
 // blockedDeleteFiler holds every object delete until the call's deadline: a
 // store that accepts the call and never answers (its only volume server gone).
-type blockedDeleteFiler struct{ *memChunkStore }
+type blockedDeleteFiler struct {
+	*memChunkStore
+	mu   sync.Mutex
+	last time.Time // when the last delete call began
+}
 
 func (f *blockedDeleteFiler) DeleteEntry(ctx context.Context, dir, name string, expected map[string][]byte) error {
+	f.mu.Lock()
+	f.last = time.Now()
+	f.mu.Unlock()
 	<-ctx.Done()
 	return ctx.Err()
+}
+
+func (f *blockedDeleteFiler) lastCall() time.Time {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.last
 }
 
 // A sweep stuck inside the store says so on stderr while it waits, naming
@@ -196,32 +210,40 @@ func TestVolumeDeleteReportsAStalledStoreWhileItWaits(t *testing.T) {
 	}
 }
 
-// slowDiagnostics is a stderr whose writes of the delete's own diagnostic
-// lines ("volume-delete: ...") each take delay; it is safe for concurrent use.
-type slowDiagnostics struct {
-	mu    sync.Mutex
-	b     bytes.Buffer
-	delay time.Duration
+// overlapStderr is a stderr that is NOT safe for concurrent use, as a writer
+// handed to a command need not be: it flags any two overlapping Write calls.
+// Each of the delete's own progress lines ("volume-delete: ...") takes delay.
+type overlapStderr struct {
+	inFlight   atomic.Int32
+	overlapped atomic.Bool
+	b          bytes.Buffer
+	delay      time.Duration
 }
 
-func (w *slowDiagnostics) Write(p []byte) (int, error) {
+func (w *overlapStderr) Write(p []byte) (int, error) {
+	if w.inFlight.Add(1) > 1 {
+		w.overlapped.Store(true)
+	}
+	defer w.inFlight.Add(-1)
 	if bytes.HasPrefix(p, []byte("volume-delete:")) {
 		time.Sleep(w.delay)
 	}
-	w.mu.Lock()
-	defer w.mu.Unlock()
 	return w.b.Write(p)
 }
 
-// Diagnostics are best effort: a stderr that takes far longer than the bound
-// to write the delete's progress lines changes neither its answer, nor its exit
-// status, nor the time it takes to give them (beyond a short drain).
+// Diagnostics never gate the delete and the command owns its writer: with a
+// stderr that takes far longer than the bound for each progress line, the
+// delete decides at the same time (its last store call within the bound), the
+// answer and exit status are a fast stderr's, and no two writes overlap (the
+// caller's final line comes after the last progress line, not beside it).
 func TestVolumeDeleteAnswerDoesNotWaitOnASlowStderr(t *testing.T) {
 	store := newMemChunkStore()
 	useMemChunkStore(t, store)
 	v := cliVolume(t, store, "slow-stderr", "daily")
+	var f *blockedDeleteFiler
 	dialChunkFiler = func(string) (chunkstore.Filer, func() error, error) {
-		return &blockedDeleteFiler{memChunkStore: store}, func() error { return nil }, nil
+		f = &blockedDeleteFiler{memChunkStore: store}
+		return f, func() error { return nil }, nil
 	}
 	addr := startFakeLifecycle(t, &fakeLifecycle{})
 	bound := 400 * time.Millisecond
@@ -229,15 +251,17 @@ func TestVolumeDeleteAnswerDoesNotWaitOnASlowStderr(t *testing.T) {
 	var fastOut, fastErr bytes.Buffer
 	fastCode := run(args, &fastOut, &fastErr)
 	var slowOut bytes.Buffer
-	slow := &slowDiagnostics{delay: 3 * time.Second}
+	slow := &overlapStderr{delay: time.Second}
 	started := time.Now()
 	slowCode := run(args, &slowOut, slow)
-	took := time.Since(started)
 	fast, got := chunkErrorOut(t, fastOut.String()), chunkErrorOut(t, slowOut.String())
 	if slowCode != fastCode || got.Code != fast.Code || got.Retryable != fast.Retryable || got.Code != "unavailable" {
 		t.Fatalf("slow stderr changed the answer: exit %d %+v, with a fast stderr exit %d %+v", slowCode, got, fastCode, fast)
 	}
-	if took > bound+1500*time.Millisecond {
-		t.Fatalf("the answer waited %s on stderr (bound %s)", took, bound)
+	if decided := f.lastCall().Sub(started); decided > bound+500*time.Millisecond {
+		t.Fatalf("the delete's last store call came %s after its start (bound %s): stderr gated the sweeps", decided, bound)
+	}
+	if slow.overlapped.Load() {
+		t.Fatal("two writes to stderr overlapped: the command did not own its writer to the end")
 	}
 }

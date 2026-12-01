@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -62,6 +63,16 @@ func weedFailureReport(servers []weedServer) string {
 	}
 	return b.String()
 }
+
+// weedCleanupT is what registerWeedReport needs of a test.
+type weedCleanupT interface {
+	Cleanup(func())
+	Failed() bool
+	Log(args ...any)
+}
+
+// registerWeedReport registers the cluster's failure report (seam).
+func registerWeedReport(t weedCleanupT, once *sync.Once, skip func() bool, servers func() []weedServer) {}
 
 // weedStartFailure is the message of a failed start attempt, with the
 // cluster's evidence taken before its servers are stopped.
@@ -140,5 +151,51 @@ func TestWeedStartFailureCarriesTheReport(t *testing.T) {
 		if !strings.Contains(msg, want) {
 			t.Fatalf("start failure %q lacks %q", msg, want)
 		}
+	}
+}
+
+// fakeCleanupT records cleanups and runs them last-in first-out, as testing.T.
+type fakeCleanupT struct {
+	cleanups []func()
+	failed   bool
+	logs     []string
+}
+
+func (f *fakeCleanupT) Cleanup(fn func()) { f.cleanups = append(f.cleanups, fn) }
+func (f *fakeCleanupT) Failed() bool      { return f.failed }
+func (f *fakeCleanupT) Log(args ...any)   { f.logs = append(f.logs, fmt.Sprint(args...)) }
+func (f *fakeCleanupT) finish() {
+	for i := len(f.cleanups) - 1; i >= 0; i-- {
+		f.cleanups[i]()
+	}
+}
+
+// A test that fails while its cluster is still starting (a t.Fatal after the
+// servers are up but before the start returns) gets one report, taken before
+// any server is stopped: the report is registered after each server's own
+// stop cleanup, once per cluster.
+func TestWeedReportCoversAFailureDuringTheStart(t *testing.T) {
+	dir := t.TempDir()
+	ft := &fakeCleanupT{}
+	alive := map[string]bool{}
+	var once sync.Once
+	servers := func() []weedServer {
+		var out []weedServer
+		for _, n := range []string{"master", "volume", "filer"} {
+			if _, started := alive[n]; started {
+				out = append(out, weedServer{name: n, log: fakeWeedLog(t, dir, n, 3), exited: !alive[n], err: errors.New("signal: killed")})
+			}
+		}
+		return out
+	}
+	for _, n := range []string{"master", "volume", "filer"} {
+		alive[n] = true
+		ft.Cleanup(func() { alive[n] = false }) // the server's own stop cleanup
+		registerWeedReport(ft, &once, func() bool { return false }, servers)
+	}
+	ft.failed = true // e.g. the filer front's listener fails before the start returns
+	ft.finish()
+	if len(ft.logs) != 1 || !strings.Contains(ft.logs[0], "filer running, master running, volume running") {
+		t.Fatalf("reports %q: want one, with every server still running", ft.logs)
 	}
 }
