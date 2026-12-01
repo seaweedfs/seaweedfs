@@ -17,6 +17,7 @@ type deltaSpyRemote struct {
 	mu                  sync.Mutex
 	fullChecks, fullCAS int
 	checks, deltas      []map[uint64]*chunkRef
+	deltaBases          []chunkHeadVersion // the expected version of each CAS by change
 	lose                bool
 }
 
@@ -44,6 +45,7 @@ func (r *deltaSpyRemote) CASHead(ctx context.Context, e chunkHeadVersion, n chun
 func (r *deltaSpyRemote) CASHeadDelta(ctx context.Context, e chunkHeadVersion, n chunkHead, changes map[uint64]*chunkRef) (uint64, error) {
 	r.mu.Lock()
 	r.deltas = append(r.deltas, changes)
+	r.deltaBases = append(r.deltaBases, e)
 	lose := r.lose
 	r.lose = false
 	r.mu.Unlock()
@@ -140,6 +142,9 @@ func TestV11UnknownCommitByChangeReproposesTheSameChanges(t *testing.T) {
 		t.Fatalf("%d CAS by change; want 1", len(spy.deltas))
 	}
 	lost := spy.deltas[0]
+	// The lost set's values and base as sent, copied now: an in-place change
+	// of the map afterwards would show in both later observations of it.
+	lostRefs, lostBase := refsOf(lost), spy.deltaBases[0]
 	// A later write to another chunk: the settlement must not fold it in.
 	if _, err := s.Write(5*ctChunkBlocks, makeBlock(ctBlockSize, 0xC3)); err != nil {
 		t.Fatal(err)
@@ -150,8 +155,14 @@ func TestV11UnknownCommitByChangeReproposesTheSameChanges(t *testing.T) {
 	if len(spy.deltas) < 2 || fmt.Sprintf("%p", spy.deltas[1]) != fmt.Sprintf("%p", lost) {
 		t.Fatalf("the settlement did not re-propose the lost change set (%d CAS by change)", len(spy.deltas))
 	}
-	if !reflect.DeepEqual(refsOf(spy.deltas[1]), refsOf(lost)) {
-		t.Fatal("the re-proposed change set differs from the lost one")
+	if got := refsOf(spy.deltas[1]); !reflect.DeepEqual(got, lostRefs) {
+		t.Fatalf("the re-proposed change set %v differs from the lost one as sent %v", got, lostRefs)
+	}
+	if got := refsOf(spy.checks[1]); !reflect.DeepEqual(got, lostRefs) {
+		t.Fatalf("the re-proposal's check carried %v, the lost set as sent was %v", got, lostRefs)
+	}
+	if spy.deltaBases[1] != lostBase {
+		t.Fatalf("the re-proposal expected %+v; the lost CAS expected %+v (the same base)", spy.deltaBases[1], lostBase)
 	}
 	if len(spy.checks) < 2 || fmt.Sprintf("%p", spy.checks[1]) != fmt.Sprintf("%p", lost) {
 		t.Fatal("the re-proposal was not checked by change first with the same set")
