@@ -18,6 +18,16 @@ func TestMain(m *testing.M) {
 		found = append(found, msg)
 		mu.Unlock()
 	}
+	// While the flat map and the ref table both exist (V4-B PR 4), every
+	// ref-table read is checked against the map: a difference is a finding.
+	if os.Getenv("REF_TABLE_MIRROR_CHILD") == "1" {
+		refTableMirror = true
+	}
+	refTableCheck = func(msg string) {
+		mu.Lock()
+		found = append(found, "ref table: "+msg)
+		mu.Unlock()
+	}
 	// CHUNK_RECORD_V11=1 runs the whole package on the draft v1.1 store
 	// format (the lab build's mode); it selects a format, it turns no check
 	// off.

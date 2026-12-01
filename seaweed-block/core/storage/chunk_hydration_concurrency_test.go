@@ -327,7 +327,7 @@ func TestChunkHydration_NewGenerationDoesNotJoinStaleGet(t *testing.T) {
 		t.Fatal("old Get not entered")
 	}
 	layer.stMu.Lock()
-	layer.head.Chunks[2] = newRef
+	setHeadChunkForTest(layer, 2, newRef)
 	layer.absentGen[2]++
 	layer.stMu.Unlock()
 	newer := startHydrationRead(t, s, ctx, 8)
@@ -368,7 +368,7 @@ func TestChunkHydration_StaleCompletionKeepsReplacement(t *testing.T) {
 		t.Fatal("old Get not entered")
 	}
 	layer.stMu.Lock()
-	layer.head.Chunks[2] = newRef
+	setHeadChunkForTest(layer, 2, newRef)
 	layer.absentGen[2]++
 	layer.stMu.Unlock()
 	newer := startHydrationRead(t, s, ctx, 8)

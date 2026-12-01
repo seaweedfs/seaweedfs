@@ -155,6 +155,20 @@ func (t *refTable) FillSegment(first, end uint64, refs map[uint64]chunkRef) erro
 	return nil
 }
 
+// fillAll makes the table exactly m (a whole HEAD's references): O(S).
+// References beyond the volume are dropped here; the attach refuses them
+// before (a malformed HEAD).
+func (t *refTable) fillAll(m map[uint64]chunkRef) {
+	for i := range t.prefix {
+		if t.prefix[i] != 0 {
+			t.Delete(uint64(i))
+		}
+	}
+	for i, r := range m {
+		_ = t.Set(i, r)
+	}
+}
+
 // each calls f for every named chunk, in index order: O(S), the whole
 // volume (for the paths that need the whole set, never for a lookup).
 func (t *refTable) each(f func(i uint64, ref chunkRef)) {

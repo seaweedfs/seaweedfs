@@ -140,9 +140,12 @@ type chunkLayerImpl struct {
 	stMu       sync.Mutex
 	closed     bool
 	head       chunkHead
-	pending    *chunkHead // a proposal whose CAS outcome is unresolved
-	fenced     bool
-	detached   *chunkCutResult // set by a successful Detach
+	// refs is the ref table of head on the v1.1 format (nil on v1.0): headRef
+	// reads it; setHeadLocked and setHeadChangedLocked keep it head's.
+	refs     *refTable
+	pending  *chunkHead // a proposal whose CAS outcome is unresolved
+	fenced   bool
+	detached *chunkCutResult // set by a successful Detach
 	// pendingDetach says the unresolved proposal in pending is a Detach;
 	// pendingCut is its cut result, installed as the detach result if the
 	// re-read shows it applied.
@@ -333,7 +336,7 @@ func attachChunkLayerImpl(s *WALStore, remote chunkRemote, cfg chunkLayerConfig)
 		l.cancel()
 		return nil, fmt.Errorf("storage: chunk layer attach: read HEAD: %w", err)
 	}
-	l.head = copyHeadEach(head, l.attachProgress.add) // reports as it copies
+	l.setHeadLocked(copyHeadEach(head, l.attachProgress.add)) // reports as it copies
 	l.remoteLSN = head.RemoteLSN
 	// A HEAD that already belongs to a newer epoch or a competing holder is
 	// never used as this holder's publication guard.
@@ -445,8 +448,59 @@ func (l *chunkLayerImpl) chunkOf(lba uint64) uint64 { return lba / l.chunkBlocks
 // every single-chunk reader of HEAD goes through it (and headChunk), so the
 // flat map behind it can be replaced (V4-B PR 4). Caller holds stMu.
 func (l *chunkLayerImpl) headRef(idx uint64) (chunkRef, bool) {
+	if l.refs != nil {
+		r, ok := l.refs.Get(idx)
+		if check := refTableCheck; check != nil {
+			if m, mok := l.head.Chunks[idx]; mok != ok || m != r {
+				check(fmt.Sprintf("chunk %d: the ref table names %+v (%v), the flat map %+v (%v)", idx, r, ok, m, mok))
+			}
+		}
+		return r, ok
+	}
 	r, ok := l.head.Chunks[idx]
 	return r, ok
+}
+
+// refTableCheck, set by tests only, compares every ref-table read with the
+// flat map while both exist (a finding fails the package's tests).
+var refTableCheck func(string)
+
+// refTableMirror keeps the ref table beside the flat map on the v1.1 format.
+// Off until the flat map goes (V4-B PR 4 commit 4): both at once only add
+// memory. Tests turn it on to check the table against the map through the
+// layer's every HEAD install (TestRefTableMirrorsHeadThroughTheLayer).
+var refTableMirror = false
+
+// setHeadLocked installs h as the layer's HEAD and, on the v1.1 format,
+// refills the ref table from it whole (attach, settlement, adoption: the
+// rare paths). Caller holds stMu or owns the layer.
+func (l *chunkLayerImpl) setHeadLocked(h chunkHead) {
+	l.head = h
+	if !chunkV11Format || !refTableMirror {
+		l.refs = nil
+		return
+	}
+	if l.refs == nil || uint64(len(l.refs.prefix)) != l.numChunks {
+		l.refs = newRefTable(l.numChunks)
+	}
+	l.refs.fillAll(h.Chunks)
+}
+
+// setHeadChangedLocked installs h after a commit whose changed chunks are
+// changed: the ref table takes only those (O(C)), the rest is unchanged.
+func (l *chunkLayerImpl) setHeadChangedLocked(h chunkHead, changed []uint64) {
+	if l.refs == nil {
+		l.setHeadLocked(h)
+		return
+	}
+	l.head = h
+	for _, idx := range changed {
+		if r, ok := h.Chunks[idx]; ok {
+			_ = l.refs.Set(idx, r)
+		} else {
+			l.refs.Delete(idx)
+		}
+	}
 }
 
 // headChunk is headRef's reference alone: the zero reference when HEAD names
@@ -1548,7 +1602,7 @@ func (l *chunkLayerImpl) captureLocked(ctx context.Context, detach bool) (res ch
 	if l.supersededBy(cur) {
 		l.stMu.Lock()
 		l.fenced = true
-		l.head = copyHead(cur)
+		l.setHeadLocked(copyHead(cur))
 		l.stMu.Unlock()
 		l.abortCOW(errChunkLayerFenced)
 		return chunkCutResult{}, errors.Join(errChunkLayerFenced, casErr)
@@ -1651,7 +1705,8 @@ func (l *chunkLayerImpl) SettleDetach(ctx context.Context) (settled detachSettle
 	switch {
 	case sameProposal(cur, *pending):
 		l.noteSettled(l.head, cur)
-		l.head, l.remoteLSN = copyHead(cur), cur.RemoteLSN
+		l.setHeadLocked(copyHead(cur))
+		l.remoteLSN = cur.RemoteLSN
 		l.shadowCommitCaptured(landed, true)
 		cut.Head = copyHead(cur)
 		l.detached = &cut
@@ -1660,7 +1715,7 @@ func (l *chunkLayerImpl) SettleDetach(ctx context.Context) (settled detachSettle
 		return detachApplied, r, nil
 	case l.supersededBy(cur):
 		l.fenced = true
-		l.head = copyHead(cur)
+		l.setHeadLocked(copyHead(cur))
 		return detachFenced, chunkCutResult{}, nil
 	default:
 		if l.adoptHeadLocked(cur) != nil {
@@ -1887,7 +1942,8 @@ func (l *chunkLayerImpl) resolvePending(ctx context.Context) (err error) {
 	switch {
 	case sameProposal(cur, *pending):
 		l.noteSettled(l.head, cur)
-		l.head, l.remoteLSN = copyHead(cur), cur.RemoteLSN
+		l.setHeadLocked(copyHead(cur))
+		l.remoteLSN = cur.RemoteLSN
 		l.shadowCommitCaptured(landed, true)
 		if wasDetach {
 			cut.Head = copyHead(cur)
@@ -1896,7 +1952,7 @@ func (l *chunkLayerImpl) resolvePending(ctx context.Context) (err error) {
 		}
 	case l.supersededBy(cur):
 		l.fenced = true
-		l.head = copyHead(cur)
+		l.setHeadLocked(copyHead(cur))
 		return errChunkLayerFenced
 	default:
 		// HEAD moved past the unresolved CAS's base without it: that CAS
@@ -1921,7 +1977,7 @@ var errChunkForeignRoot = fmt.Errorf("%w: HEAD moved to a chunk root this holder
 // (errChunkForeignRoot). Caller holds stMu.
 func (l *chunkLayerImpl) adoptHeadLocked(cur chunkHead) error {
 	same := sameChunkRoot(l.head.Chunks, cur.Chunks)
-	l.head = copyHead(cur)
+	l.setHeadLocked(copyHead(cur))
 	if !same {
 		l.fenced = true
 		log.Printf("level=WARN storage: chunk layer fenced: HEAD gen %d moved the chunk root without superseding holder %q epoch %d", cur.Gen, l.cfg.Holder, l.cfg.Epoch)
@@ -2226,7 +2282,8 @@ func (l *chunkLayerImpl) finishCut(head chunkHead, h uint64, changed []uint64, n
 	l.stMu.Lock()
 	defer l.stMu.Unlock()
 	l.noteSettled(l.head, head)
-	l.head, l.remoteLSN, l.pending = copyHead(head), h, nil
+	l.setHeadChangedLocked(copyHead(head), changed)
+	l.remoteLSN, l.pending = h, nil
 	l.pendingCaptured, l.pendingChanges = nil, nil
 	l.reusable = nil
 	l.inflight = map[uint64]bool{}
