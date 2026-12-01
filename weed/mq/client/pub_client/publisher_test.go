@@ -399,3 +399,18 @@ func TestShutdownCancelsAStalledLookup(t *testing.T) {
 		t.Fatal("shutdown waited on a stalled lookup")
 	}
 }
+
+func TestShutdownIgnoresAnUnackedCloseMarker(t *testing.T) {
+	saved := flushTimeout
+	flushTimeout = 300 * time.Millisecond
+	defer func() { flushTimeout = saved }()
+
+	gate := make(chan struct{})
+	defer close(gate)
+	fb := startFakeBroker(t, &fakeBroker{ackGate: gate})
+	publisher := newTestPublisher(t, fb)
+	publisher.FinishPublish()
+	if err := publisher.Shutdown(); err != nil {
+		t.Fatalf("nothing was published, got %v", err)
+	}
+}

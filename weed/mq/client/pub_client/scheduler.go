@@ -373,10 +373,9 @@ func (job *EachPartitionPublishJob) isFinished() bool {
 	return job.inputDrained && len(job.inflight) == 0
 }
 
+// unackedCount counts data messages queued or unacked; each holds a slot until acked.
 func (job *EachPartitionPublishJob) unackedCount() int {
-	job.inflightLock.Lock()
-	defer job.inflightLock.Unlock()
-	return len(job.inflight) + len(job.inputQueue)
+	return len(job.slots)
 }
 
 func (p *TopicPublisher) doConfigureTopic() (err error) {
