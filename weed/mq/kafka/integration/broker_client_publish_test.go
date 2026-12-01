@@ -253,11 +253,21 @@ func TestPublishRecordFollowsPartitionLeader(t *testing.T) {
 }
 
 func TestPublishRecordGivesUpOnASilentLeader(t *testing.T) {
-	broker := startPublishBroker(t, &publishBroker{holdHello: func(n int) bool { return n == 0 }})
+	held := make(chan struct{})
+	broker := startPublishBroker(t, &publishBroker{holdHello: func(n int) bool {
+		if n == 0 {
+			close(held)
+		}
+		return n == 0
+	}})
 	bc := newPublishTestClient(t, broker.addr)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	go func() {
+		<-held
+		cancel()
+	}()
 	done := make(chan error, 1)
 	go func() {
 		_, err := publishKey(t, bc, ctx, 1)
@@ -265,13 +275,15 @@ func TestPublishRecordGivesUpOnASilentLeader(t *testing.T) {
 	}()
 	select {
 	case err := <-done:
-		if !errors.Is(err, context.DeadlineExceeded) {
+		if !errors.Is(err, context.Canceled) {
 			t.Fatalf("publish to a silent leader returned %v", err)
 		}
 	case <-time.After(5 * time.Second):
-		t.Fatal("publish outlived its deadline while the leader withheld its hello")
+		t.Fatal("publish outlived its context while the leader withheld its hello")
 	}
-	if offset, err := publishKey(t, bc, context.Background(), 2); err != nil || offset != 2 {
+	ctx2, cancel2 := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel2()
+	if offset, err := publishKey(t, bc, ctx2, 2); err != nil || offset != 2 {
 		t.Fatalf("next publish: offset %d, err %v", offset, err)
 	}
 }
