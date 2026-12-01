@@ -45,14 +45,3 @@ counters after joining workers. The worker queue mutex guards admission and
 first error only, with no I/O under it. Failure cancels new admission and joins
 all owned calls before clean-abort intent cleanup. A remote ignoring
 cancellation can delay that join; it is never reported settled early.
-
-## Reproducible proxy measurements
-
-`go test -tags=manifest_perf ./core/frontend/chunkstore -run '^TestManifestPerf_' -count=1 -timeout=600s -v`
-
-This materializes and fsyncs immutable files, including all 10 GiB of the large
-volume. Metadata uses the deterministic filer model. It compares 64 dirty
-4 MiB chunks at concurrency 1/8 in alternating order (three samples each), and
-flat versus segmented snapshot/fork operations (three samples each). Reported
-root bytes exclude segment bytes, which are reported separately. It excludes
-network latency, the block frontend, guest fsync and power-loss behavior.
