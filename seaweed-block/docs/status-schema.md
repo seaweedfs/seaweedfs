@@ -79,7 +79,7 @@ Durable store state of the served volume. Go type `volume.durableStatusBody`.
 | `Volumes[].HeadWrites{}` | uint64 | acknowledged HEAD writes by cause since holder catalog start; unknown replies excluded |
 | `Volumes[].VolumeID` | string | the volume |
 | `Volumes[].Path` | string | its store path under --durable-root |
-| `Volumes[].Impl` | string | the durable implementation (walstore, smartwal, walstore-chunk, ...) |
+| `Volumes[].Impl` | string | the durable implementation (walstore or walstore-chunk) |
 | `Volumes[].ReplicaID` | string | the replica this store holds |
 | `Volumes[].StoreID` | string | the store's superblock UUID (hex); empty when it carries none (omitted when empty) |
 | `Volumes[].Epoch` | uint64 | the epoch the store is latched to; 0 before an assignment |

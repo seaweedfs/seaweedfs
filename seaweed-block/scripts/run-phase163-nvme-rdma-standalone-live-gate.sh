@@ -112,7 +112,7 @@ sudo "${BIN}/blockvolume" \
   --heartbeat-interval 200ms \
   --t1-readiness \
   --durable-root "${WORK}/volume-store" \
-  --durable-impl smartwal \
+  --durable-impl walstore \
   --durable-blocks 8192 \
   --durable-blocksize 4096 \
   --nvme-listen "${TARGET_IP}:${TARGET_PORT}" \

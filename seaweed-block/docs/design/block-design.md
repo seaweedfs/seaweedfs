@@ -6,7 +6,7 @@ The design is split into three documents: this shared core and one document per 
 
 | Document | Covers |
 |---|---|
-| Core design (this document) | **Part 1**, the core block service: frontends and the Backend contract, walstore, smartwal (experimental), durability and `Sync`, the authority model, the replication engine, recovery. **Part 2**, verification, lessons and known issues across the codebase. |
+| Core design (this document) | **Part 1**, the core block service: frontends and the Backend contract, walstore, the removed experimental engines, durability and `Sync`, the authority model, the replication engine, recovery. **Part 2**, verification, lessons and known issues across the codebase. |
 | [Agent workspace design](agent-workspace-design.md) | Agent workspace disks (proof of concept): a frontend, local walstore and a SeaweedFS chunk backend; one replica per workspace with durability from snapshots; the cut, the two-level manifest, snapshots, forks, GC, leases and host moves; the security model. |
 | [Kubernetes block design](kubernetes-block-design.md) | Kubernetes block volumes (alpha): the CSI driver, Helm and the operator controllers, RF=2/3 replication and failover from the product view, iSCSI ALUA, multipath and NVMe/TCP ANA, authority promotion, readiness, the operation layer. |
 
@@ -19,7 +19,7 @@ The state machines and the invariant ledger of all three documents, with the rul
 - [Part 1. Core block service](#part-1-core-block-service)
   - [1.1 Frontends and the Backend contract](#11-frontends-and-the-backend-contract)
   - [1.2 walstore: WAL plus extent](#12-walstore-wal-plus-extent)
-  - [1.3 smartwal: in-place writes plus a metadata ring](#13-smartwal-in-place-writes-plus-a-metadata-ring)
+  - [1.3 Removed experimental engines](#13-removed-experimental-engines)
   - [1.4 Durability and Sync](#14-durability-and-sync)
   - [1.5 Authority: blockmaster, assignments, epochs, leases](#15-authority-blockmaster-assignments-epochs-leases)
   - [1.6 Replication and failover](#16-replication-and-failover)
@@ -40,7 +40,7 @@ flowchart TD
   subgraph BV["blockvolume (one process per volume replica)"]
     FE["frontend: NVMe/TCP, iSCSI, ublk"] --> BE["frontend.Backend: Read / Write / Sync / Close"]
     BE --> SA["durable.StorageBackend: per-I/O lineage gate"]
-    SA --> LS["storage.LogicalStorage: walstore or smartwal"]
+    SA --> LS["storage.LogicalStorage: walstore"]
     SA --> RV["replication.ReplicationVolume (RF > 1)"]
     RV -->|"ship by LSN, barrier"| R1["replica blockvolume"]
   end
@@ -185,50 +185,9 @@ stateDiagram-v2
 - Torn-wrap loss: the in-memory tail moved before the superblock tail was persisted, so a wrapped write could overwrite bytes the disk still declared retained; a torn record there hid later synced records. Found by model checking, reproduced in code, fixed by #159; `TestWALStoreAppendDuringFlushThenTornWrapKeepsSyncedRecords`.
 - Physical-order replay: after a wrap, an older version of an LBA could be replayed over a newer one. Fixed by #156; `TestWALStoreRecoverLastWriterWinsAcrossScanOrder`.
 
-## 1.3 smartwal: in-place writes plus a metadata ring
+## 1.3 Removed experimental engines
 
-**Status: experimental.** It shows that `LogicalStorage` admits more than one implementation. It is not a default: `blockvolume --durable-impl` defaults to auto, which creates new volumes as walstore and opens an existing volume with its on-disk format, so smartwal is used only when chosen explicitly or found on disk. Auto refuses a root that carries chunk metadata (a `walstore-chunk` volume) instead of opening it as plain walstore; such a volume needs `--durable-impl=walstore-chunk` with its remote configuration (`core/frontend/durable/provider.go` `openOrCreate`). Open issues:
-
-- in-place overwrites have no rollback on a torn write (see the crash window in Open items);
-- a block loses its per-block CRC once its ring record recycles;
-- the handling of a corrupted committed record is still open;
-- it does not support the chunk layer, so it has no snapshots, forks or host moves.
-
-**Layout.** A 4 KB header, a ring of 32-byte records, and the extent (`core/storage/smartwal/store.go`). A record holds magic, flags, LBA, LSN, the CRC32 of the 4 KB data block, and a record CRC (`core/storage/smartwal/record.go`). Slot = LSN mod capacity (`ring.go` `appendAt`).
-
-<p align="center">
-  <img src="../assets/smartwal-layout.svg" alt="smartwal file: a 4 KiB header, a ring of 32-byte records and the extent; the byte layout of one record; the write order read old block, write in place, append record, Sync; the crash window between the in-place write and the append; recovery" width="100%">
-</p>
-
-Numbers in the figure: the header is 4096 bytes (`smartwal/superblock.go` `headerSize`); a record is 32 bytes with the byte offsets of `record.go` `encode` (magic 0xAC; flags write 0x01, trim 0x02, barrier 0x04); the default ring has 65,536 slots, 2 MiB (`store.go` `defaultWALSlots`). On a data CRC mismatch, recovery fails closed (`recovery.go` `runRecoveryCounting`); the comment on the `Store` type still says such a record is skipped, which the code no longer does.
-
-**Write, read, Sync.** `Store.writeAt` reads the old block (kept for rollback), writes the new data in place, then appends the record; if the append fails, the old block is written back. Reads always come from the extent. `Sync` is one `fsync` of the file.
-
-**Recovery.** `runRecoveryCounting` (`core/storage/smartwal/recovery.go`): scan slots (record-CRC failures are skipped and counted as a warning), keep the highest-LSN record per LBA, check the extent block against its data CRC, and fail closed with a WAL integrity failure (`NewWALIntegrityFailure`) on a mismatch. The frontier is the highest verified LSN.
-
-```mermaid
-stateDiagram-v2
-  [*] --> OldData: block holds the previous version
-  OldData --> DataWritten: pwrite new data in place
-  DataWritten --> Recorded: append 32-byte record
-  DataWritten --> OldData: append failed, rollback
-  Recorded --> Durable: Sync (one fsync)
-  DataWritten --> Unopenable: crash here, extent newer than ring (known issue)
-```
-
-**Invariants and known gaps.**
-
-| Item | Where | Test |
-|---|---|---|
-| Recovery picks the highest LSN per LBA and verifies the extent CRC | `recovery.go` `runRecoveryCounting` | `TestStorageRecoveryFailureKind_Smartwal_CRCMismatchWrappedAsWALIntegrity` (`core/storage/smartwal/smartwal_typed_failure_test.go`) |
-| A failed append does not consume an LSN | `store.go` `writeAt` | `TestSmartWAL_FailedAppendDoesNotConsumeLSN` (`core/storage/smartwal/store_test.go`) |
-| Known gap: a crash after the in-place write and before the ring append (or a power cut that writes back the data page but not the ring page) leaves the volume unopenable; an unacknowledged write makes acknowledged data unavailable | `store.go` `writeAt` order; `recovery.go` CRC check | not covered; in progress |
-| Known gap: no per-block CRC once a slot is recycled, so later extent corruption is undetected | design | — |
-| Known gap: writes to the same LBA from different goroutines are not ordered at this layer | `store.go` type comment | — |
-
-**Review directions.** Any fix must define the order between the record and the data and say how a torn pair is classified (torn and unsynced, versus corrupted and synced). A synced watermark persisted outside the ring is the planned way to tell them apart.
-
-**Lessons.** #51 (open): a CRC-failed committed record is skipped and the volume reports ready. #155 made this visible as a warning; the fix needs the format change described in Part 2.
+v1.1 removes the two experimental engines, smartwal (in-place writes plus a metadata ring) and parallel-walstore. Their selector names are refused by blockvolume (`--durable-impl`), the provider and the Kubernetes launcher, and a volume either one created is refused at open under every selector, before any selector comparison, read-only and never modified, with the typed answer "created by a removed experimental engine; copy the data to a walstore volume with v1.0.x first" (`core/frontend/durable/provider.go` `verifyImplOnDisk`, `RemovedEngineName`; ledger `INV-OPEN-REMOVED-ENGINE-REFUSED-001`, `INV-OPEN-REMOVED-ENGINE-NAME-REFUSED-001`). Only their on-disk magics remain in the code: `SWAW`, and `SWPW` in either of parallel-walstore's two header slots. `blockvolume --durable-impl` defaults to auto, which creates new volumes as walstore and opens an existing walstore volume; auto refuses a root that carries chunk metadata (a `walstore-chunk` volume) instead of opening it as plain walstore; such a volume needs `--durable-impl=walstore-chunk` with its remote configuration (`core/frontend/durable/provider.go` `openOrCreate`).
 
 ## 1.4 Durability and Sync
 
@@ -355,7 +314,7 @@ While invalid the volume reports no last data epoch: it reconciles as diverged, 
 ## 1.7 Recovery and typed fail-closed reasons
 
 When local recovery fails, blockvolume reports a typed reason at once instead of waiting for a timeout (`cmd/blockvolume/durable_startup.go` `openAndRecoverDurable`; `core/host/volume/recovery_watchdog.go` `LocalRecoveryHealthReason`):
-- `wal_corrupt`: a WAL integrity failure (bad bounds, a CRC mismatch in smartwal);
+- `wal_corrupt`: a WAL integrity failure (bad bounds, a damaged committed record);
 - `io_error`: an I/O error from the substrate;
 - `recovery_timeout`: anything unclassified, from the watchdog.
 
@@ -418,7 +377,6 @@ These are tracked for fixes. Most were raised by an independent review of this r
 - **NVMe/TCP H2CData offset overflow.** The `DATAO + length` bound check is done in 32-bit arithmetic and can wrap, so one malformed PDU can panic the process (`core/frontend/nvme/session.go` `recvH2CData`). Reachable from loopback by default. **Planned fix:** 64-bit arithmetic, offset and R2T consistency checks, and bounds on wire-supplied allocations.
 - **Process notes in source comments.** #162 removed reviewer names and decision timestamps from code comments. A few comments still cite internal review labels (for example "ruling F1") where a neutral design rationale would be clearer.
 - **fsync latency.** #173 removed the idle group-commit wait: a lone `Sync` no longer waits out the collection delay, and guest `fsync` fell from about 5.5 ms to a median of 3.23 ms against 2.74 ms local (ublk; see [workspace measurements](../workspace-measurements.md)). Remaining lead: the checkpoint superblock `fsync` runs under the exclusive store lock, stalling reads and writes each flush cycle.
-- **smartwal crash window.** A crash between the in-place write and the ring append can leave the volume unopenable (§1.3). smartwal is experimental and not a default: standalone `blockvolume` creates new volumes as walstore (auto), and Kubernetes and workspaces use walstore. **Planned:** fix the ordering.
 - **Forged records in user data.** WAL records are not bound to a store incarnation or lap, so bytes inside user data that happen to decode as a valid record could be replayed by the defensive scan. **Planned:** an incarnation nonce and lap in the next format, plus a clean-shutdown marker in the meantime.
 - **Mid-history WAL corruption only warns** (§1.2 step 2). Fixing it needs the synced watermark in the next format.
 - **No authentication** on the control plane, the replication channel or the filer client. Frontends bind to loopback by default. **Planned:** mTLS and role checks for destructive operations.

@@ -14,7 +14,6 @@ import (
 	"github.com/seaweedfs/seaweed-block/core/frontend/durable"
 	"github.com/seaweedfs/seaweed-block/core/host/volume"
 	"github.com/seaweedfs/seaweed-block/core/storage"
-	"github.com/seaweedfs/seaweed-block/core/storage/smartwal"
 )
 
 // #133 (review of #139): blockvolume's startup open-and-replay step
@@ -113,7 +112,7 @@ func TestDurableStartup_RealProviderOpenFailureIsIOError(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(root, "v1.bin"), []byte{0x53, 0x57}, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	dp, err := durable.NewDurableProvider(durable.ProviderConfig{Impl: durable.ImplSmartWAL, StorageRoot: root}, healthyView{})
+	dp, err := durable.NewDurableProvider(durable.ProviderConfig{Impl: durable.ImplWALStore, StorageRoot: root}, healthyView{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -122,58 +121,5 @@ func TestDurableStartup_RealProviderOpenFailureIsIOError(t *testing.T) {
 	outcome, _, oErr := openAndRecoverDurable(dp, h, "v1", 5*time.Second)
 	if outcome != durableStartupFaulted || len(h.reported) != 1 || h.reported[0] != volume.UnhealthyIOError {
 		t.Fatalf("truncated volume file: outcome=%v err=%v reported=%v; want faulted with io_error", outcome, oErr, h.reported)
-	}
-}
-
-// Real provider, replay path: a smartwal volume written through the
-// provider, then an extent corrupted on disk; the next start's replay
-// fails with wal_corrupt.
-func TestDurableStartup_RealProviderCorruptReplayIsWALCorrupt(t *testing.T) {
-	root := t.TempDir()
-	cfg := durable.ProviderConfig{Impl: durable.ImplSmartWAL, StorageRoot: root, BlockSize: 4096, NumBlocks: 16}
-	dp, err := durable.NewDurableProvider(cfg, healthyView{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	st, err := dp.EnsureStorage("v1")
-	if err != nil {
-		t.Fatal(err)
-	}
-	for i := uint32(0); i < 3; i++ {
-		data := make([]byte, 4096)
-		data[0] = byte(0xA0 + i)
-		if _, err := st.Write(i, data); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if _, err := st.Sync(); err != nil {
-		t.Fatal(err)
-	}
-	if err := dp.Close(); err != nil {
-		t.Fatal(err)
-	}
-	path := filepath.Join(root, "v1.bin")
-	layout, rec, err := smartwal.LatestRecord(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	f, err := os.OpenFile(path, os.O_RDWR, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := f.WriteAt([]byte{0x5A}, layout.ExtentStart+int64(rec.LBA)*int64(layout.BlockSize)); err != nil {
-		t.Fatal(err)
-	}
-	_ = f.Close()
-
-	dp2, err := durable.NewDurableProvider(cfg, healthyView{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer dp2.Close()
-	h := &spyHost{}
-	outcome, evidence, _ := openAndRecoverDurable(dp2, h, "v1", 5*time.Second)
-	if outcome != durableStartupFaulted || len(h.reported) != 1 || h.reported[0] != volume.UnhealthyWALCorrupt {
-		t.Fatalf("corrupt replay: outcome=%v evidence=%q reported=%v; want faulted with wal_corrupt", outcome, evidence, h.reported)
 	}
 }

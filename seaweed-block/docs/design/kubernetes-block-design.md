@@ -8,7 +8,7 @@ The three design documents:
 
 | Document | Covers |
 |---|---|
-| [Core design](block-design.md) | The shared core: frontends and the Backend contract, walstore, smartwal (experimental), durability and `Sync`, authority and epochs, the replication engine, recovery; verification, lessons and known issues across the codebase |
+| [Core design](block-design.md) | The shared core: frontends and the Backend contract, walstore, the removed experimental engines, durability and `Sync`, authority and epochs, the replication engine, recovery; verification, lessons and known issues across the codebase |
 | [Agent workspace design](agent-workspace-design.md) | Agent workspace disks (proof of concept): one local replica per workspace, cuts to SeaweedFS, snapshots, forks, GC, host moves |
 | Kubernetes block design (this document) | The product view of Kubernetes volumes: CSI, Helm and the operator controllers, replication and failover, multipath, promotion, readiness, the operation layer |
 

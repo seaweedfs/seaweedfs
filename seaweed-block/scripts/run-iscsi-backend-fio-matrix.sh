@@ -6,7 +6,7 @@ RUN_ID="${RUN_ID:-$(date -u +%Y%m%dT%H%M%SZ)}"
 WORK_DIR="${SW_BLOCK_BACKEND_MATRIX_WORK_DIR:-/tmp/sw-block-backend-matrix}"
 ARTIFACT_ROOT="${SW_BLOCK_ARTIFACT_DIR:-${WORK_DIR}/runs/${RUN_ID}}"
 BIN_DIR="${SW_BLOCK_BIN_DIR:-${WORK_DIR}/bin}"
-BACKENDS="${SW_BLOCK_BACKEND_MATRIX:-walstore smartwal}"
+BACKENDS="${SW_BLOCK_BACKEND_MATRIX:-walstore}"
 FIO_RUNTIME="${SW_BLOCK_BACKEND_FIO_RUNTIME:-60}"
 FIO_SIZE="${SW_BLOCK_BACKEND_FIO_SIZE:-128m}"
 BASE_ISCSI_PORT="${SW_BLOCK_BACKEND_BASE_ISCSI_PORT:-3290}"
@@ -57,10 +57,10 @@ idx=0
 overall=0
 for backend in $BACKENDS; do
   case "$backend" in
-    walstore|smartwal)
+    walstore)
       ;;
     *)
-      echo "unsupported backend ${backend}; want walstore or smartwal" >&2
+      echo "unsupported backend ${backend}; want walstore" >&2
       exit 2
       ;;
   esac

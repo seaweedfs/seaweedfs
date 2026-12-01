@@ -45,7 +45,6 @@ nav:
           - Operation Layer v0.5: wiki/deep-dives/operation-layer-v05.md
           - Status Writer Conformance: wiki/deep-dives/status-writer-conformance.md
           - ManagedVolume Readiness: wiki/deep-dives/managed-volume-readiness.md
-          - SmartWAL Dirty Failure: wiki/deep-dives/smartwal-dirty-failure.md
           - WAL Frontier Recovery: wiki/deep-dives/wal-frontier-recovery.md
           - blockvolume Process Readiness: wiki/deep-dives/blockvolume-process-readiness.md
           - Authority And Promotion: wiki/deep-dives/authority-promotion.md

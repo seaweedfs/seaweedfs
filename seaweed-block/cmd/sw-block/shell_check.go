@@ -386,7 +386,7 @@ func (o *inspectionObservation) chunkstore() checkFinding {
 					return checkElsewhere("chunk store status unavailable")
 				}
 				return checkOK("chunk store configured; snapshot observations follow")
-			case "walstore", "smartwal", "parallel-walstore":
+			case "walstore":
 				return checkOK("local engine only: no snapshots; not the supported configuration (start with a filer, see sw-block mini --weed)")
 			default:
 				return checkElsewhere("chunk store implementation unavailable")
@@ -407,7 +407,7 @@ func (o *inspectionObservation) cut() checkFinding {
 			if d.VolumeID != v.evidence.VolumeID {
 				continue
 			}
-			if d.Impl == "walstore" || d.Impl == "smartwal" || d.Impl == "parallel-walstore" {
+			if d.Impl == "walstore" {
 				return checkFinding{"not applicable", "no chunk store"}
 			}
 			if d.Chunk == nil || d.Chunk.Stats == nil {
@@ -455,7 +455,7 @@ func (o *inspectionObservation) cleaning() checkFinding {
 			if d.VolumeID != v.evidence.VolumeID {
 				continue
 			}
-			if d.Impl == "walstore" || d.Impl == "smartwal" || d.Impl == "parallel-walstore" {
+			if d.Impl == "walstore" {
 				return checkFinding{"not applicable", "no chunk store"}
 			}
 			if d.Chunk == nil || d.Chunk.Maintenance == nil {

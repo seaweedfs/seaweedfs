@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/layout"
+	"github.com/seaweedfs/seaweed-block/core/frontend/durable"
 	"github.com/seaweedfs/seaweed-block/core/lifecycle"
 	"gopkg.in/yaml.v3"
 )
@@ -63,10 +64,14 @@ func RenderBlockVolumeDeployments(plan lifecycle.BlockVolumeWorkloadPlan, cfg K8
 	if cfg.DurableImpl == "" {
 		cfg.DurableImpl = "walstore"
 	}
+	// the removed experimental engines are refused typed, exactly as the provider and blockvolume refuse them
+	if err := durable.RemovedEngineName(cfg.DurableImpl); err != nil {
+		return nil, fmt.Errorf("launcher: %w", err)
+	}
 	switch cfg.DurableImpl {
-	case "walstore", "smartwal", "parallel-walstore":
+	case "walstore":
 	default:
-		return nil, fmt.Errorf("launcher: durable impl %q invalid; want walstore, smartwal, or parallel-walstore", cfg.DurableImpl)
+		return nil, fmt.Errorf("launcher: durable impl %q invalid; want walstore", cfg.DurableImpl)
 	}
 	if cfg.StateHostPathBase != "" && path.Clean(cfg.DurableRootBase) != stateMountPath {
 		return nil, fmt.Errorf("launcher: state hostPath requires durable root base %q, got %q", stateMountPath, cfg.DurableRootBase)

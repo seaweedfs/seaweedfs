@@ -246,7 +246,7 @@ func anyError(fn func() error) error {
 //
 // Bounded by short deadlines on every wait; CI flake guard in place.
 func TestG5_5C_RestartCatchUp_Convergence(t *testing.T) {
-	c := NewCluster(t, Smartwal).
+	c := NewCluster(t, Walstore).
 		WithReplicas(1).
 		WithBlockGeometry(64, 4096).
 		WithLiveShip().
@@ -309,7 +309,7 @@ func TestG5_5C_RestartCatchUp_Convergence(t *testing.T) {
 // pass trivially via a different reconvergence pathway (e.g., next
 // natural ship retry on a write).
 func TestG5_5C_RestartCatchUp_NoConvergence_WithoutProbeLoop(t *testing.T) {
-	c := NewCluster(t, Smartwal).
+	c := NewCluster(t, Walstore).
 		WithReplicas(1).
 		WithBlockGeometry(64, 4096).
 		WithLiveShip().

@@ -29,7 +29,6 @@ developers; it is not a complete API reference.
 | `core/frontend/durable` | durable provider and the per-I/O lineage gate |
 | `core/frontend/chunkstore` | SeaweedFS chunk backend: HEAD CAS, catalog, snapshots, GC |
 | `core/storage` | walstore (WAL plus extent), chunk layer, recovery |
-| `core/storage/smartwal` | experimental in-place engine |
 | `core/replication`, `core/recovery`, `core/transport` | RF>1 shipping, catch-up and rebuild, replica fencing |
 | `testops` | scenario descriptions and release gates |
 
@@ -66,7 +65,7 @@ mutation and prevents lifecycle ownership from becoming a broad operator.
 | Enrich live node/CSI evidence | `cmd/sw-block/main.go`, `core/ops/kubernetes_node_evidence.go` |
 | Replay support bundles | `core/ops/observation_bundle.go`, `scripts/collect-helm-support-bundle.sh` |
 | Render report/dashboard/snapshot | `core/ops/observation_report.go`, `core/ops/observation_dashboard.go`, `core/ops/operator_snapshot.go` |
-| SmartWAL and recovery frontier handling | `core/storage/smartwal/`, `core/recovery/`, `core/transport/` |
+| Recovery frontier handling | `core/recovery/`, `core/transport/` |
 | CRD/RBAC status conformance | `core/ops/kubernetes_status_writer.go`, `core/ops/kubernetes_status_conformance_test.go`, `charts/seaweed-block/crds/` |
 | blockvolume process readiness | `cmd/blockvolume/main.go`, `core/host/volume/host.go`, `core/frontend/durable/` |
 | Release image/chart compatibility | `charts/seaweed-block/templates/`, `charts/seaweed-block/values.yaml`, `docs/releases/`, `docs/quickstart-kubernetes.md` |

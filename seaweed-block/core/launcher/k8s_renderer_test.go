@@ -1,9 +1,11 @@
 package launcher
 
 import (
+	"errors"
 	"strings"
 	"testing"
 
+	"github.com/seaweedfs/seaweed-block/core/frontend/durable"
 	"github.com/seaweedfs/seaweed-block/core/lifecycle"
 )
 
@@ -91,17 +93,21 @@ func TestPhase152_K8sRenderer_RendersWALRecoveryTestDisableFlusherOptIn(t *testi
 	}
 }
 
-func TestPhase34_K8sRendererCanRenderSmartWALDurableImpl(t *testing.T) {
-	manifests, err := RenderBlockVolumeDeployments(sampleWorkloadPlan(), K8sRenderConfig{
-		MasterAddr:  "m:9333",
-		DurableImpl: "smartwal",
-	})
-	if err != nil {
-		t.Fatalf("RenderBlockVolumeDeployments: %v", err)
-	}
-	raw := string(manifests[0].YAML)
-	if !strings.Contains(raw, "--durable-impl=smartwal") {
-		t.Fatalf("manifest missing smartwal durable impl:\n%s", raw)
+// The removed experimental engines are refused with the advice an operator
+// acts on; no manifest selects them.
+func TestK8sRendererRefusesRemovedEngines(t *testing.T) {
+	for _, impl := range []string{"smartwal", "parallel-walstore"} {
+		manifests, err := RenderBlockVolumeDeployments(sampleWorkloadPlan(), K8sRenderConfig{
+			MasterAddr:  "m:9333",
+			DurableImpl: impl,
+		})
+		var removed *durable.RemovedEngineError
+		if !errors.As(err, &removed) || string(removed.Engine) != impl || removed.Path != "" || !strings.Contains(err.Error(), durable.RemovedEngineAdvice) {
+			t.Fatalf("DurableImpl %q: err=%v, want the typed removed-engine refusal", impl, err)
+		}
+		if manifests != nil {
+			t.Fatalf("DurableImpl %q: %d manifests rendered with the refusal; want none", impl, len(manifests))
+		}
 	}
 }
 
@@ -115,19 +121,6 @@ func TestPhase34_K8sRendererRejectsUnknownDurableImpl(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "durable impl") {
 		t.Fatalf("error=%v", err)
-	}
-}
-
-func TestPhase167_K8sRendererAllowsParallelWALStoreOptIn(t *testing.T) {
-	manifests, err := RenderBlockVolumeDeployments(sampleWorkloadPlan(), K8sRenderConfig{
-		MasterAddr:  "blockmaster.kube-system.svc.cluster.local:9333",
-		DurableImpl: "parallel-walstore",
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got := string(manifests[0].YAML); !strings.Contains(got, "--durable-impl=parallel-walstore") {
-		t.Fatalf("manifest missing parallel-walstore opt-in:\n%s", got)
 	}
 }
 

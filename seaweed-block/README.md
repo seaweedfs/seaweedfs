@@ -248,9 +248,9 @@ Secrets first ([quickstart](docs/quickstart-kubernetes.md)).
   control broker, which is not done.
 - Crash-restart recovery of a ublk server. A crashed server fails closed.
 - Multi-replica workspaces combined with chunk snapshots.
-- The `smartwal` engine, which is experimental: no rollback for a torn
-  in-place overwrite, no per-block CRC once its ring record recycles, open
-  handling of a corrupted committed record, and no chunk snapshots.
+- The experimental engines `smartwal` and `parallel-walstore`: removed in
+  v1.1; their volumes are refused (copy the data to a walstore volume with
+  v1.0.x first).
 - Kubernetes: backup and restore, a production operator, automatic failback
   or cleanup, upgrade execution, broad compatibility, and more: see
   [what you should not expect yet](docs/kubernetes-status.md#what-you-should-not-expect-yet).

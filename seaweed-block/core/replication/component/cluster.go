@@ -21,7 +21,6 @@ import (
 	"github.com/seaweedfs/seaweed-block/core/replication"
 	"github.com/seaweedfs/seaweed-block/core/storage"
 	"github.com/seaweedfs/seaweed-block/core/storage/memorywal"
-	"github.com/seaweedfs/seaweed-block/core/storage/smartwal"
 	"github.com/seaweedfs/seaweed-block/core/transport"
 )
 
@@ -35,21 +34,7 @@ func setDefaultLogWriter(w io.Writer) { log.SetOutput(w) }
 // Returns the store + a cleanup func.
 type SubstrateFactory func(t *testing.T, dir, label string, blocks uint32, blockSize int) (storage.LogicalStorage, func())
 
-// Smartwal is the sign-bearing substrate factory.
-func Smartwal(t *testing.T, dir, label string, blocks uint32, blockSize int) (storage.LogicalStorage, func()) {
-	t.Helper()
-	path := filepath.Join(dir, label+".smartwal")
-	s, err := smartwal.CreateStore(path, blocks, blockSize)
-	if err != nil {
-		t.Fatalf("%s: smartwal.CreateStore: %v", label, err)
-	}
-	return s, func() {
-		_ = s.Close()
-		_ = os.Remove(path)
-	}
-}
-
-// Walstore is the second matrix row.
+// Walstore is the gating on-disk substrate factory.
 func Walstore(t *testing.T, dir, label string, blocks uint32, blockSize int) (storage.LogicalStorage, func()) {
 	t.Helper()
 	path := filepath.Join(dir, label+".walstore")

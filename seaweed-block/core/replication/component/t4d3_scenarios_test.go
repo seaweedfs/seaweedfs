@@ -12,7 +12,6 @@ import (
 // T4d-3 component scenarios per G-1 §7 test parity matrix:
 //
 //   - TestT4d3_CatchUp_NonEmptyReplica_ShortGap_BandwidthBounded_Walstore
-//   - TestT4d3_CatchUp_NonEmptyReplica_ShortGap_BandwidthBounded_Smartwal
 //   - TestT4d3_RetryAfterReplicaAdvanced_OverScansHandledByApplyGate
 //     (round-46 ADDITION 1 — pins §6.2 Option A safety claim)
 //   - TestT4d3_RecoveryTargetLSN1_RoutesByConnectionContext
@@ -82,40 +81,6 @@ func TestT4d3_CatchUp_NonEmptyReplica_ShortGap_BandwidthBounded_Walstore(t *test
 			t.Fatal("walstore ScanLBAs emitted 0 entries — wrap broken or substrate misbehaving")
 		}
 		t.Logf("walstore catch-up emitted %d entries (genesis scan from LSN=1; bounded scan from LSN=6 would be lower)", emitted)
-	})
-}
-
-// TestT4d3_CatchUp_NonEmptyReplica_ShortGap_BandwidthBounded_Smartwal
-// mirror on smartwal substrate.
-func TestT4d3_CatchUp_NonEmptyReplica_ShortGap_BandwidthBounded_Smartwal(t *testing.T) {
-	component.RunSubstrate(t, "smartwal", component.Smartwal, func(t *testing.T, c *component.Cluster) {
-		count := new(atomic.Int32)
-		c.WithReplicas(1).
-			WithPrimaryStorageWrap(func(inner storage.LogicalStorage) storage.LogicalStorage {
-				return &observingScanWrap{LogicalStorage: inner, count: count}
-			}).
-			Start()
-
-		for i := 0; i < 5; i++ {
-			data := make([]byte, component.DefaultBlockSize)
-			data[0] = byte(i + 1)
-			lsn := c.PrimaryWrite(uint32(i), data)
-			c.ReplicaApply(0, uint32(i), data, lsn)
-		}
-		for i := 5; i < 10; i++ {
-			data := make([]byte, component.DefaultBlockSize)
-			data[0] = byte(i + 1)
-			c.PrimaryWrite(uint32(i), data)
-		}
-		c.PrimarySync()
-
-		c.CatchUpReplica(0)
-
-		emitted := count.Load()
-		if emitted == 0 {
-			t.Fatal("smartwal ScanLBAs emitted 0 entries")
-		}
-		t.Logf("smartwal catch-up emitted %d entries", emitted)
 	})
 }
 

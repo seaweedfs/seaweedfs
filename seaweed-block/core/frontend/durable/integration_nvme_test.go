@@ -1,5 +1,5 @@
 // T3b integration — NVMe handler against DurableProvider-sourced
-// StorageBackend. Matrix-parameterized over walstore + smartwal.
+// StorageBackend. Matrix-parameterized over the durable engines.
 // Complements TestT3b_NVMe_Flush_DispatchesToBackend with real
 // round-trip via LogicalStorage.
 
@@ -15,7 +15,7 @@ import (
 
 // TestT3b_Integration_NVMe_WriteReadFlush_Matrix exercises a full
 // NVMe Write → Flush → Read round-trip through the NVMe IOHandler
-// against both walstore and smartwal impls.
+// against every durable engine.
 func TestT3b_Integration_NVMe_WriteReadFlush_Matrix(t *testing.T) {
 	for _, impl := range implMatrix() {
 		impl := impl

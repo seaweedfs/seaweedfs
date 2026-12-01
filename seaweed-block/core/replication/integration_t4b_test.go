@@ -18,9 +18,8 @@ package replication
 // 32B lineage + 8B AchievedLSN). Catches any future refactor that
 // silently weakens to epoch-only or short form.
 //
-// Matrix discipline: smartwal is product-signing substrate; walstore
-// is also gating in this harness (T4a-6 follow-up removed the
-// 'non-gating' fiction). Both impls expected to pass at L2.
+// Matrix discipline: walstore, the one durable engine, gates in this
+// harness.
 
 import (
 	"bytes"

@@ -13,7 +13,7 @@ import (
 )
 
 // partialFaultStore commits the first block of a batch and returns that prefix
-// together with a physical error (the shape parallelwal and smartwal return),
+// together with a physical error (the shape a storage engine may return),
 // after the command's deadline has passed.
 type partialFaultStore struct {
 	storage.LogicalStorage

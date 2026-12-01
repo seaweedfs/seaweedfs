@@ -8,7 +8,7 @@ import (
 )
 
 func TestG9A_BestEffortWriteStillFeedsLaggingReplicaRecovery(t *testing.T) {
-	c := NewCluster(t, Smartwal).
+	c := NewCluster(t, Walstore).
 		WithReplicas(1).
 		WithBlockGeometry(64, 4096).
 		WithLiveShip().

@@ -29,7 +29,7 @@ import (
 // eventually-consistent and can't drain faster than this
 // benchmark writes). For real sustained numbers, run m01 fio.
 // This benchmark exists to publish first-light relative
-// per-op cost between walstore and smartwal; it does NOT claim
+// per-op cost between durable engines; it does NOT claim
 // to saturate either impl.
 func BenchmarkT3c_DurablePerf(b *testing.B) {
 	for _, impl := range implMatrix() {

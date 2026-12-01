@@ -21,7 +21,7 @@
   "scenario_default_params": {
     "SW_BLOCK_BACKEND_FIO_RUNTIME": "60",
     "SW_BLOCK_BACKEND_FIO_SIZE": "128m",
-    "SW_BLOCK_BACKEND_MATRIX": "walstore smartwal"
+    "SW_BLOCK_BACKEND_MATRIX": "walstore"
   },
   "qa_instruction": "internal/docs/qa-assignments/iscsi-p7-backend-fio-matrix-validation.md",
   "known_green_commit": "",
@@ -33,13 +33,7 @@
     "walstore/blockvolume.log",
     "walstore/fio.iter*.log",
     "walstore/iscsi-sessions.final.txt",
-    "walstore/cleanup.log",
-    "smartwal/run.log",
-    "smartwal/blockmaster.log",
-    "smartwal/blockvolume.log",
-    "smartwal/fio.iter*.log",
-    "smartwal/iscsi-sessions.final.txt",
-    "smartwal/cleanup.log"
+    "walstore/cleanup.log"
   ],
   "non_claims": [
     "Experimental comparison harness only.",

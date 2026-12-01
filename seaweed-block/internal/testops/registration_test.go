@@ -377,13 +377,13 @@ func TestISCSIP7BackendFioMatrixRegistrationBuildsShellDriver(t *testing.T) {
 	if _, err := os.Stat(shell.Path); err != nil {
 		t.Fatalf("shell driver path missing: %v", err)
 	}
-	for _, want := range []string{"summary.md", "walstore/fio.iter*.log", "smartwal/fio.iter*.log"} {
+	for _, want := range []string{"summary.md", "walstore/fio.iter*.log"} {
 		if !containsString(registration.Artifacts, want) {
 			t.Fatalf("registration artifacts missing %q: %v", want, registration.Artifacts)
 		}
 	}
-	if got := registration.ScenarioDefaultParams["SW_BLOCK_BACKEND_MATRIX"]; got != "walstore smartwal" {
-		t.Fatalf("backend matrix default=%q want walstore smartwal", got)
+	if got := registration.ScenarioDefaultParams["SW_BLOCK_BACKEND_MATRIX"]; got != "walstore" {
+		t.Fatalf("backend matrix default=%q want walstore", got)
 	}
 	if !containsString(registration.NonClaims, "No product performance claim.") {
 		t.Fatalf("registration must keep performance non-claim: %v", registration.NonClaims)

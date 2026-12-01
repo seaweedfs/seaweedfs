@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/seaweedfs/seaweed-block/core/frontend"
@@ -14,10 +15,10 @@ import (
 )
 
 // The empty selector (ImplAuto) creates new volumes as walstore and opens an
-// existing volume with the implementation its on-disk superblock names, so
-// volumes created under the old smartwal default keep opening. An explicit
-// selector still refuses a different on-disk format
-// (TestT3b_DurableProvider_Open_ImplKindMismatch_FailsFast).
+// existing volume with the implementation its on-disk superblock names. A
+// volume a removed experimental engine created (smartwal, parallel-walstore)
+// is refused typed under every selector, and never modified
+// (TestDurableProvider_RefusesRemovedEngineVolumes).
 
 func autoProvider(t *testing.T, root string, impl durable.ImplName) *durable.DurableProvider {
 	t.Helper()
@@ -117,7 +118,7 @@ func TestDurableProvider_AutoOpensV3FallbackSlot(t *testing.T) {
 }
 
 func TestDurableProvider_AutoOpensExistingVolumeByOnDiskFormat(t *testing.T) {
-	for _, impl := range []durable.ImplName{durable.ImplSmartWAL, durable.ImplWALStore, durable.ImplParallelWALStore} {
+	for _, impl := range []durable.ImplName{durable.ImplWALStore} {
 		t.Run(string(impl), func(t *testing.T) {
 			root := t.TempDir()
 			created := autoProvider(t, root, impl)
@@ -152,5 +153,65 @@ func TestDurableProvider_AutoRefusesUnknownOnDiskFormat(t *testing.T) {
 	defer p.Close()
 	if _, err := p.Open(context.Background(), "v1"); !errors.Is(err, durable.ErrImplKindMismatch) {
 		t.Fatalf("auto Open of an unrecognized file: %v, want ErrImplKindMismatch", err)
+	}
+}
+
+// removedEngineFile writes a volume file carrying a removed engine's magic:
+// at offset 0, or (a parallel-walstore volume whose first header is torn)
+// only in its second header at 4096.
+func removedEngineFile(t *testing.T, root string, magic0, magic4096 string) []byte {
+	t.Helper()
+	buf := bytes.Repeat([]byte{0xA5}, 8192)
+	copy(buf[0:4], magic0)
+	copy(buf[4096:4100], magic4096)
+	if err := os.WriteFile(filepath.Join(root, "v1.bin"), buf, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return buf
+}
+
+// A volume created by a removed experimental engine is refused typed, with
+// the advice an operator acts on, under the auto and the walstore selector
+// alike (no selector coerces it), and the refusal never writes the file.
+func TestDurableProvider_RefusesRemovedEngineVolumes(t *testing.T) {
+	for _, c := range []struct {
+		name, magic0, magic4096 string
+		engine                  durable.ImplName
+	}{
+		{"smartwal", "SWAW", "", "smartwal"},
+		{"parallel-walstore", "SWPW", "SWPW", "parallel-walstore"},
+		{"parallel-walstore torn first header", "BAD!", "SWPW", "parallel-walstore"},
+	} {
+		for _, sel := range []durable.ImplName{durable.ImplAuto, durable.ImplWALStore} {
+			t.Run(c.name+"/selector="+string(sel), func(t *testing.T) {
+				root := t.TempDir()
+				before := removedEngineFile(t, root, c.magic0, c.magic4096)
+				p := autoProvider(t, root, sel)
+				_, err := p.Open(context.Background(), "v1")
+				var removed *durable.RemovedEngineError
+				if !errors.As(err, &removed) || removed.Engine != c.engine || removed.Path == "" || !strings.Contains(err.Error(), durable.RemovedEngineAdvice) {
+					t.Fatalf("Open: err=%v, want the typed removed-engine refusal for %s", err, c.engine)
+				}
+				if err := p.Close(); err != nil {
+					t.Fatal(err)
+				}
+				after, rerr := os.ReadFile(filepath.Join(root, "v1.bin"))
+				if rerr != nil || !bytes.Equal(before, after) {
+					t.Fatalf("the refused volume file changed (err %v)", rerr)
+				}
+			})
+		}
+	}
+}
+
+// The removed engines' selector names are refused typed when a provider is
+// built, before any volume is touched.
+func TestDurableProvider_RefusesRemovedEngineNames(t *testing.T) {
+	for _, name := range []durable.ImplName{"smartwal", "parallel-walstore"} {
+		_, err := durable.NewDurableProvider(durable.ProviderConfig{Impl: name, StorageRoot: t.TempDir(), BlockSize: 4096, NumBlocks: 16}, newStubView(healthyProj(frontend.Identity{VolumeID: "v1", ReplicaID: "r1", Epoch: 1, EndpointVersion: 1})))
+		var removed *durable.RemovedEngineError
+		if !errors.As(err, &removed) || removed.Engine != name || removed.Path != "" || !strings.Contains(err.Error(), durable.RemovedEngineAdvice) {
+			t.Fatalf("Impl %q: err=%v, want the typed removed-engine refusal", name, err)
+		}
 	}
 }

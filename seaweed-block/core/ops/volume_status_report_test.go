@@ -65,7 +65,7 @@ func TestBuildVolumeStatusReport_ComposesExistingStatusSurfaces(t *testing.T) {
 			{
 				VolumeID:        "v1",
 				Path:            "/var/lib/sw-block/v1.bin",
-				Impl:            "smartwal",
+				Impl:            "walstore",
 				ReplicaID:       "r1",
 				Epoch:           2,
 				EndpointVersion: 3,
@@ -211,7 +211,7 @@ func TestBuildVolumeStatusReport_JSONSchemaShapeIsStable(t *testing.T) {
 			{ReplicaID: "r2", State: "healthy", DataAddr: "127.0.0.1:10001", CtrlAddr: "127.0.0.1:10002", SessionID: 10},
 		},
 		Durable: []durable.VolumeStatus{
-			{VolumeID: "v1", Impl: "smartwal", Path: "/var/lib/sw-block/v1.blk", ReplicaID: "r1", Epoch: 3, EndpointVersion: 4, Latched: true, Operational: true, FrontierKnown: true, DurableLSN: 9, RetainedLSN: 1, HeadLSN: 10},
+			{VolumeID: "v1", Impl: "walstore", Path: "/var/lib/sw-block/v1.blk", ReplicaID: "r1", Epoch: 3, EndpointVersion: 4, Latched: true, Operational: true, FrontierKnown: true, DurableLSN: 9, RetainedLSN: 1, HeadLSN: 10},
 		},
 		Residue: ResidueReport{
 			HostInitiator: HostInitiatorResidue{ISCSISessions: []string{}, NVMESubsystems: []string{}},
@@ -417,7 +417,7 @@ func TestBuildVolumeStatusReport_WritesSampleReportArtifact(t *testing.T) {
 		Durable: []durable.VolumeStatus{
 			{
 				VolumeID:        "v1",
-				Impl:            "smartwal",
+				Impl:            "walstore",
 				Path:            "/var/lib/sw-block/v1.blk",
 				ReplicaID:       "r1",
 				Epoch:           7,

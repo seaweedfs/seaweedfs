@@ -6,10 +6,6 @@ lba-width-census/1	walstore-v3	disk	map root chunks/chunkBlocks/pages	64	core/st
 lba-width-census/1	walstore-v3	disk	presence absent/local index	64	core/storage/chunk_layer.go:2003	Canonical decimal parsed with bitSize 64; new bitmap replaces this in the single upgrade
 lba-width-census/1	chunk-record	disk-proposed	page segment / header chunks	64	core/storage/chunk_record.go (#816)	page Segment and header Chunks already uint64; chunk within segment implicit; candidates uint32 is bounded count not LBA
 lba-width-census/1	remote-layout	disk	segment shard/chunk index/root shard	64	core/frontend/chunkstore/layout/layout.go:181	uint64 uvarint; no new remote format needed for address width
-lba-width-census/1	smartwal	disk	record.LBA	32	core/storage/smartwal/record.go:79	LE uint32 bytes 4:8; do not widen; production reachability audit decides removal in a separate change
-lba-width-census/1	smartwal	disk	header.NumBlocks	32	core/storage/smartwal/superblock.go:90	LE uint32 bytes 28:32; do not widen; keep paired with its record codec pending removal audit
-lba-width-census/1	parallelwal	disk	walRecord.LBA	32	core/storage/parallelwal/record.go:43	LE uint32 bytes 16:20; do not widen; production reachability audit decides removal in a separate change
-lba-width-census/1	parallelwal	disk	fileHeader.NumBlocks	32	core/storage/parallelwal/header.go:95	LE uint32 bytes 28:32; do not widen; keep paired with its record codec pending removal audit
 lba-width-census/1	storage-contract	memory	LogicalStorage addresses and NumBlocks	32	core/storage/logical_storage.go:63	Must widen for serving high addresses; current geometry refuses above uint32
 lba-width-census/1	storage-contract	memory	RecoveryEntry.LBA	32	core/storage/recovery_contract.go:80	Scan/restore narrow existing 64-bit WAL addresses; update every adapter
 lba-width-census/1	storage-contract	memory	BlockMetadata hooks and NumBlocks	32	core/storage/block_metadata.go:15	Enterprise metadata seam must be widened or explicitly refused; no OSS persisted index here

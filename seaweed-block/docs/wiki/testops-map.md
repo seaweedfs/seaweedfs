@@ -22,7 +22,7 @@ injection.
 | Day-1 install | `helm-first-volume-via-sw-block-cli-chain.yaml` | Helm + first PVC |
 | Multi-volume RF=3 | `helm-multi-volume-rf3-*.yaml` | identity isolation and HA gates |
 | Restart persistence | `helm-*-restart-*.yaml` | authority and data persistence |
-| Failure evidence | `status-endpoint-unreachable-*`, `helm-smartwal-corrupt-restart-chain.yaml` | no false Ready |
+| Failure evidence | `status-endpoint-unreachable-*` | no false Ready |
 | Lifecycle owner | `lifecycle-owner-*.yaml` | admission/action/finalizer boundary |
 | Cleanup | `cleanup-residue-chain.yaml` and cleanup verifier | zero-residue contract |
 | Protocol | `iscsi-*`, `nvme-*` | frontend-specific gates |
@@ -43,7 +43,6 @@ implementation detail, not a product capability.
 
 | Gate | Why it matters |
 |---|---|
-| SmartWAL corruption restart | proves dirty evidence cannot become false Ready |
 | live node/CSI evidence | prevents node and CSI blockers from being masked |
 | status API conformance | catches CRD schema/RBAC bugs missed by mocks |
 | lifecycle-owner admission | proves mutation boundary on a real Kubernetes API |

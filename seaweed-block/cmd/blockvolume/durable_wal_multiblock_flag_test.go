@@ -1,6 +1,9 @@
 package main
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func phase150RequiredBlockvolumeArgs() []string {
 	return []string{
@@ -26,11 +29,10 @@ func TestPhase150_BlockvolumeDurableWALMultiBlockFlagDefaultFalse(t *testing.T) 
 func TestPhase150_BlockvolumeDurableWALMultiBlockFlagRequiresWalstore(t *testing.T) {
 	args := append(phase150RequiredBlockvolumeArgs(),
 		"--durable-root=/tmp/sw-block",
-		"--durable-impl=smartwal",
 		"--durable-wal-multiblock-records",
 	)
-	if _, err := parseFlags(args); err == nil {
-		t.Fatal("parseFlags succeeded; want walstore requirement error")
+	if _, err := parseFlags(args); err == nil || !strings.Contains(err.Error(), "requires --durable-impl=walstore") {
+		t.Fatalf("parseFlags: err=%v; want the walstore requirement error", err)
 	}
 }
 
@@ -67,25 +69,10 @@ func TestPhase152_BlockvolumeDurableWALRecoveryTestDisableFlusherFlag(t *testing
 func TestPhase152_BlockvolumeDurableWALRecoveryTestDisableFlusherRequiresWalstore(t *testing.T) {
 	args := append(phase150RequiredBlockvolumeArgs(),
 		"--durable-root=/tmp/sw-block",
-		"--durable-impl=smartwal",
 		"--durable-wal-recovery-test-disable-flusher",
 	)
-	if _, err := parseFlags(args); err == nil {
-		t.Fatal("parseFlags succeeded; want walstore requirement error")
-	}
-}
-
-func TestPhase167_BlockvolumeParallelWALStoreIsExplicitOptIn(t *testing.T) {
-	args := append(phase150RequiredBlockvolumeArgs(),
-		"--durable-root=/tmp/sw-block",
-		"--durable-impl=parallel-walstore",
-	)
-	f, err := parseFlags(args)
-	if err != nil {
-		t.Fatalf("parseFlags: %v", err)
-	}
-	if f.durableImpl != "parallel-walstore" {
-		t.Fatalf("durableImpl=%q want parallel-walstore", f.durableImpl)
+	if _, err := parseFlags(args); err == nil || !strings.Contains(err.Error(), "requires --durable-impl=walstore") {
+		t.Fatalf("parseFlags: err=%v; want the walstore requirement error", err)
 	}
 }
 

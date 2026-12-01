@@ -173,7 +173,7 @@ func TestVolumeStatusReportCollector_ReturnedReplicaDurableReadyButFrontendFence
 		Durable: func(context.Context) ([]durable.VolumeStatus, error) {
 			return []durable.VolumeStatus{{
 				VolumeID:        "v1",
-				Impl:            "smartwal",
+				Impl:            "walstore",
 				Path:            "/var/lib/sw-block/v1.blk",
 				ReplicaID:       "r2",
 				Epoch:           12,

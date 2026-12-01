@@ -7,7 +7,7 @@ belong under `internal/docs/`, not here.
 
 | File | Purpose |
 |---|---|
-| `design/block-design.md` | Core design: frontends, walstore and smartwal, durability, authority, replication engine, recovery; verification and known issues |
+| `design/block-design.md` | Core design: frontends, walstore (and the removed experimental engines), durability, authority, replication engine, recovery; verification and known issues |
 | `design/agent-workspace-design.md` | Agent workspace disks: chunk backend, cuts, snapshots, forks, GC, host moves, security model |
 | `design/kubernetes-block-design.md` | Kubernetes block volumes: CSI, Helm and operator, replication and failover, multipath, readiness |
 | `spec/` | TLA+ specifications of the protocols where a bug would lose data |

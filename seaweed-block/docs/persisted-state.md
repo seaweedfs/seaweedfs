@@ -64,9 +64,8 @@ All under `--durable-root` unless the row says otherwise.
 | Host limit configuration | `<--host-limit-dir>/configuration.json`, shared by the host's holders | blockvolume | JSON, compared byte for byte; a different configuration is refused | **no** | no |
 | Lock files | `<volume>.lock`; the host limit directory's lock and slot files | blockvolume | empty lock files | not needed | no |
 
-The experimental stores (`--durable-impl smartwal`, `parallel-walstore`) have their own magic and version in
-`<volume>.bin`, refuse other versions, and are not pinned. They are experimental; smartwal does not support the
-chunk layer.
+The experimental stores of v1.0.x (`--durable-impl smartwal`, `parallel-walstore`) are removed in v1.1. A
+`<volume>.bin` carrying their magic is refused at open, typed and unmodified: created by a removed experimental engine; copy the data to a walstore volume with v1.0.x first.
 
 ## Files the sw-block commands write
 

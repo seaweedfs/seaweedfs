@@ -15,13 +15,7 @@ package replication
 // together cover the T4a landing; see 2ed72bd for the honest
 // separation.
 //
-// Matrix: smartwal is the sign-bearing substrate. walstore is a
-// second row that also gates in this harness (QA finding #4
-// follow-up removed the earlier "non-gating" fiction; Go's testing
-// framework has no clean demote-subtest-failure API, so pretending
-// walstore could fail without failing the test was incorrect). If
-// walstore ever regresses under BUG-007 the test fails honestly
-// and we invest in a real demotion harness.
+// Matrix: walstore, the one durable engine, gating.
 //
 // Frontend is approximated via direct StorageBackend.Write calls.
 // The full iSCSI/NVMe PDU layer is NOT exercised (iSCSI and NVMe
@@ -41,7 +35,6 @@ import (
 	"github.com/seaweedfs/seaweed-block/core/frontend"
 	"github.com/seaweedfs/seaweed-block/core/frontend/durable"
 	"github.com/seaweedfs/seaweed-block/core/storage"
-	"github.com/seaweedfs/seaweed-block/core/storage/smartwal"
 	"github.com/seaweedfs/seaweed-block/core/transport"
 )
 
@@ -51,28 +44,7 @@ import (
 // exclusive to this test. Returns the store + a cleanup func.
 type storageFactory func(t *testing.T, dir, label string, blocks uint32, blockSize int) (storage.LogicalStorage, func())
 
-// smartwalFactory is the sign-bearing substrate.
-func smartwalFactory(t *testing.T, dir, label string, blocks uint32, blockSize int) (storage.LogicalStorage, func()) {
-	t.Helper()
-	path := filepath.Join(dir, label+".smartwal")
-	s, err := smartwal.CreateStore(path, blocks, blockSize)
-	if err != nil {
-		t.Fatalf("%s: CreateStore: %v", label, err)
-	}
-	cleanup := func() {
-		_ = s.Close()
-		_ = os.Remove(path)
-	}
-	return s, cleanup
-}
-
-// walstoreFactory is the second matrix row. Both rows are currently
-// gating — T4a-6 follow-up (QA finding #4) removed the earlier
-// "non-gating" fiction since Go's testing framework has no clean
-// demote-subtest-failure API and the previous defer-based harness
-// didn't actually demote. Both backends pass today; if walstore
-// regresses under BUG-007 the test fails honestly and we invest in
-// a real demotion harness then.
+// walstoreFactory is the gating matrix row.
 func walstoreFactory(t *testing.T, dir, label string, blocks uint32, blockSize int) (storage.LogicalStorage, func()) {
 	t.Helper()
 	path := filepath.Join(dir, label+".walstore")
@@ -87,18 +59,10 @@ func walstoreFactory(t *testing.T, dir, label string, blocks uint32, blockSize i
 	return s, cleanup
 }
 
-// runMatrix runs the given scenario against each storage backend.
-// Both rows are gating in the current harness — see walstoreFactory
-// comment for the QA-review history on the earlier non-gating
-// fiction. T4a close requires smartwal to pass; walstore is
-// expected to pass today (BUG-007 doesn't affect the best-effort
-// write path T4a-6 exercises) but any regression will fail the
-// test honestly.
+// runMatrix runs the given scenario against each storage backend
+// (walstore); any regression fails the test honestly.
 func runMatrix(t *testing.T, scenario func(t *testing.T, newStorage storageFactory)) {
 	t.Helper()
-	t.Run("smartwal", func(t *testing.T) {
-		scenario(t, smartwalFactory)
-	})
 	t.Run("walstore", func(t *testing.T) {
 		scenario(t, walstoreFactory)
 	})

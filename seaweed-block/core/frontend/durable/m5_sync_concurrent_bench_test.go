@@ -16,7 +16,7 @@ import (
 )
 
 func BenchmarkConcurrentBackendSync(b *testing.B) {
-	for _, impl := range []durable.ImplName{durable.ImplSmartWAL, durable.ImplWALStoreChunk} {
+	for _, impl := range []durable.ImplName{durable.ImplWALStore, durable.ImplWALStoreChunk} {
 		for _, qd := range []int{8, 32} {
 			b.Run(fmt.Sprintf("%s/QD%d", impl, qd), func(b *testing.B) {
 				id := frontend.Identity{VolumeID: "v1", ReplicaID: "r1", Epoch: 1, EndpointVersion: 1}

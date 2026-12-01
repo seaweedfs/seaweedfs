@@ -15,7 +15,7 @@ class BackendProofTest(unittest.TestCase):
                        'address': '127.0.0.1:16334', 'status': {'Volumes': [{
                            'VolumeID': 'v1', 'ReplicaID': 'r1', 'Epoch': 4, 'EndpointVersion': 2,
                            'Latched': True, 'Operational': True, 'Closed': False,
-                           'Path': '/tmp/run/store/v1', 'Impl': 'smartwal',
+                           'Path': '/tmp/run/store/v1', 'Impl': 'walstore',
                            'WriteProfile': {'BackendWriteOps': 7, 'BackendWriteBytes': 28672,
                                             'BackendStorageWriteCalls': 7}}]}}
         self.after = copy.deepcopy(self.before)

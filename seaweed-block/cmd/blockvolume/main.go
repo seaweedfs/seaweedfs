@@ -115,13 +115,13 @@ type flags struct {
 
 	// Durable-backend flags. When --durable-root is set, the iSCSI
 	// and NVMe providers use DurableProvider instead of memback.
-	// --durable-impl selects walstore, smartwal (experimental), or the
-	// explicit parallel-walstore candidate. Empty (default) = auto: an
-	// existing volume opens with its on-disk format, a new one is walstore.
+	// --durable-impl selects walstore or walstore-chunk. Empty (default) =
+	// auto: an existing volume opens with its on-disk format, a new one is
+	// walstore. The removed experimental engines' names are refused typed.
 	// --durable-blocks + --durable-blocksize are used on first-time
 	// storage create.
 	durableRoot string
-	durableImpl string // "" (auto) | "walstore" | "smartwal" | "parallel-walstore" | "walstore-chunk"
+	durableImpl string // "" (auto) | "walstore" | "walstore-chunk"
 	// --chunk-*: the SeaweedFS remote of --durable-impl=walstore-chunk.
 	chunk                                chunkFlags
 	durableBlocks                        uint
@@ -224,7 +224,7 @@ func parseFlags(args []string) (flags, error) {
 	fs.IntVar(&f.ublkQueues, "ublk-queues", 0, "ublk hardware queues (one server thread each); 0 = default 1. Requires --ublk-device")
 	fs.IntVar(&f.ublkQueueDepth, "ublk-queue-depth", 0, "ublk in-flight requests per queue; 0 = default 64. Requires --ublk-device")
 	fs.StringVar(&f.durableRoot, "durable-root", "", "directory for persistent storage files; empty = memback (non-durable)")
-	fs.StringVar(&f.durableImpl, "durable-impl", "", "LogicalStorage impl: empty (default) = auto: an existing volume opens with its on-disk format (a walstore-chunk root needs the explicit walstore-chunk selector), a new volume is created as walstore; or walstore, smartwal (experimental), opt-in parallel-walstore, or opt-in walstore-chunk (walstore published to SeaweedFS; proof of concept); ignored unless --durable-root is set")
+	fs.StringVar(&f.durableImpl, "durable-impl", "", "LogicalStorage impl: empty (default) = auto: an existing volume opens with its on-disk format (a walstore-chunk root needs the explicit walstore-chunk selector), a new volume is created as walstore; or walstore, or opt-in walstore-chunk (walstore published to SeaweedFS; proof of concept); ignored unless --durable-root is set")
 	registerHostLimitFlags(fs, &f.chunk.hostLimit)
 	chunkstore.RegisterSWFSFlags(fs, &f.chunk.filer, &f.chunk.path, &f.chunk.collection, &f.chunk.replication)
 	fs.Bool("chunk-detach-plain-supported", false, "capability: supports idle plain=true on /chunk/detach (no-op flag)")
@@ -248,9 +248,7 @@ func parseFlags(args []string) (flags, error) {
 			"Non-zero relaxes the recovery-scan recycle gate so a replica lagging "+
 			"within the configured envelope still has a catch-up scan path; once a "+
 			"replica falls past this window the engine escalates to rebuild. "+
-			"Substrate semantics: walstore (append-only) honors this directly; "+
-			"smartwal (fixed-size ring) bounds retention via --durable-blocks instead "+
-			"and ignores this flag. Recommended starting value for sustained-write "+
+			"Recommended starting value for sustained-write "+
 			"workloads on walstore: 10000 LSNs (sized to expected replica lag).")
 	fs.DurationVar(&f.degradedProbeInterval, "degraded-probe-interval", 5*time.Second,
 		"primary-side degraded-peer probe loop interval; 0 = OFF. "+
@@ -317,10 +315,13 @@ func parseFlags(args []string) (flags, error) {
 	if _, _, err := parseReplicationAckProfile(f.replicationAck); err != nil {
 		return flags{}, err
 	}
+	if err := durable.RemovedEngineName(f.durableImpl); err != nil {
+		return flags{}, fmt.Errorf("--durable-impl: %w", err)
+	}
 	switch f.durableImpl {
-	case "", "walstore", "smartwal", "parallel-walstore", "walstore-chunk":
+	case "", "walstore", "walstore-chunk":
 	default:
-		return flags{}, fmt.Errorf("--durable-impl=%q invalid; want empty (auto), walstore, smartwal, parallel-walstore, or walstore-chunk", f.durableImpl)
+		return flags{}, fmt.Errorf("--durable-impl=%q invalid; want empty (auto), walstore, or walstore-chunk", f.durableImpl)
 	}
 	if f.workspaceLease && (f.durableRoot == "" || f.durableImpl != "walstore-chunk") {
 		return flags{}, fmt.Errorf("--workspace-lease requires --durable-root and --durable-impl=walstore-chunk")

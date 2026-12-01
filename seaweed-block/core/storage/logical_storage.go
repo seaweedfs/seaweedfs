@@ -26,7 +26,6 @@ type ContextReader interface {
 // Implementations expected behind this seam:
 //   - in-memory (BlockStore) — fast, no persistence
 //   - WAL+extent (WALStore) — single-file crash-safe backend
-//   - smartwal.Store — experimental backend in core/storage/smartwal/
 //
 // What the contract guarantees (single-node):
 //
