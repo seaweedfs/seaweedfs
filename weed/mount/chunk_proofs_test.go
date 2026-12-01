@@ -547,6 +547,32 @@ func TestScopedMountKeepsChunkListsFlat(t *testing.T) {
 	}
 }
 
+// A mount whose token the filer does not scope folds chunk lists as a mount
+// without a token does.
+func TestUnscopedTokenMountFoldsChunkLists(t *testing.T) {
+	cluster := newProofCluster()
+	fake, addr := newProofFiler(t, cluster, newVolumeStub(t))
+	wfs := newProofMount(t, security.GenJwtForFilerAdmin(proofTestKey, 3600), addr)
+	stored := storedSmallChunks(filer.SmallChunkManifestBatch - 1)
+	fh := openDirtyFile(t, wfs, cluster, stored...)
+
+	if status := flushFile(wfs, fh); status != fuse.OK {
+		t.Fatalf("Flush = %v, want OK", status)
+	}
+	if got := fake.assigns.Load(); got != 2 {
+		t.Fatalf("AssignVolume calls = %d, want the data chunk and its manifest", got)
+	}
+	manifests := 0
+	for _, chunk := range cluster.entry("/dir/file").GetChunks() {
+		if chunk.GetIsChunkManifest() {
+			manifests++
+		}
+	}
+	if manifests != 1 {
+		t.Fatalf("stored %d manifests, want the %d small chunks folded into one", manifests, filer.SmallChunkManifestBatch)
+	}
+}
+
 // Without a scoped token the filer issues no proofs, and a flush sends the
 // same chunks and no chunk_auth, whether or not the mount has a token.
 func TestUnscopedMountRequestsCarryNoProofs(t *testing.T) {
