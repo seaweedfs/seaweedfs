@@ -470,7 +470,8 @@ func (logBuffer *LogBuffer) AddToBuffer(message *mq_pb.DataMessage) error {
 	return logBuffer.AddDataToBuffer(message.Key, message.Value, message.TsNs)
 }
 
-// AddLogEntryToBuffer directly adds a LogEntry to the buffer, preserving offset information
+// AddLogEntryToBuffer appends an entry. An entry with a negative Offset is given the
+// next offset; an assigned one is kept and moves the next offset past it.
 func (logBuffer *LogBuffer) AddLogEntryToBuffer(logEntry *filer_pb.LogEntry) error {
 	if len(logEntry.Data) > BufferSize {
 		logBuffer.flushBudget.waitForRoom(len(logEntry.Data))
@@ -510,6 +511,11 @@ func (logBuffer *LogBuffer) AddLogEntryToBuffer(logEntry *filer_pb.LogEntry) err
 		logEntry.TsNs = processingTsNs
 	} else {
 		logBuffer.LastTsNs.Store(processingTsNs)
+	}
+
+	// A negative offset asks the buffer to assign the next one, in append order.
+	if logEntry.Offset < 0 {
+		logEntry.Offset = logBuffer.offset
 	}
 
 	// Size is computed without allocating; the entry is marshaled straight into
@@ -579,7 +585,9 @@ func (logBuffer *LogBuffer) AddLogEntryToBuffer(logEntry *filer_pb.LogEntry) err
 		logBuffer.curWindowMaxOriginalTsNs = originalTsNs
 	}
 
-	logBuffer.offset++
+	if logEntry.Offset >= logBuffer.offset {
+		logBuffer.offset = logEntry.Offset + 1
+	}
 	return nil
 }
 

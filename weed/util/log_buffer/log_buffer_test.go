@@ -12,6 +12,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/mq_pb"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
 func TestNewLogBufferFirstBuffer(t *testing.T) {
@@ -595,5 +596,57 @@ func TestShutdownStopsGoroutinesPromptly(t *testing.T) {
 	case <-done:
 	case <-time.After(5 * time.Second):
 		t.Fatal("log buffer goroutines still running 5s after shutdown")
+	}
+}
+
+// Offsets are assigned under the buffer lock, so concurrent appends land in offset order.
+func TestAddLogEntryAssignsOffsetsInAppendOrder(t *testing.T) {
+	lb := NewLogBuffer("test", time.Hour, nil, nil, func() {})
+	defer lb.ShutdownLogBuffer()
+	lb.offset = 100
+
+	var wg sync.WaitGroup
+	for w := 0; w < 8; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 100; i++ {
+				if err := lb.AddLogEntryToBuffer(&filer_pb.LogEntry{TsNs: time.Now().UnixNano(), Key: []byte("k"), Offset: -1}); err != nil {
+					t.Error(err)
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+
+	lb.RLock()
+	defer lb.RUnlock()
+	want := int64(100)
+	for _, pos := range lb.idx {
+		size := int(util.BytesToUint32(lb.buf[pos : pos+4]))
+		entry := &filer_pb.LogEntry{}
+		if err := entry.UnmarshalVT(lb.buf[pos+4 : pos+4+size]); err != nil {
+			t.Fatal(err)
+		}
+		if entry.Offset != want {
+			t.Fatalf("entry at %d has offset %d, want %d", pos, entry.Offset, want)
+		}
+		want++
+	}
+	if want != 900 || lb.offset != 900 {
+		t.Fatalf("appended up to %d, next offset %d; want 900", want, lb.offset)
+	}
+}
+
+func TestAddLogEntryKeepsAssignedOffset(t *testing.T) {
+	lb := NewLogBuffer("test", time.Hour, nil, nil, func() {})
+	defer lb.ShutdownLogBuffer()
+	entry := &filer_pb.LogEntry{TsNs: time.Now().UnixNano(), Key: []byte("k"), Offset: 500}
+	if err := lb.AddLogEntryToBuffer(entry); err != nil {
+		t.Fatal(err)
+	}
+	if entry.Offset != 500 || lb.offset != 501 {
+		t.Fatalf("offset %d, next %d; want 500, 501", entry.Offset, lb.offset)
 	}
 }
