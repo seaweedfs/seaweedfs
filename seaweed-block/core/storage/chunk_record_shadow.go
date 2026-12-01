@@ -346,7 +346,7 @@ func (s *chunkRecordShadow) openedChangedLocked(chunk uint64, k chunkkernel.Kind
 // again; the record remembers it (an exemption the checker names). The
 // caller (the barrier check's skip) holds the record's lock.
 func (s *chunkRecordShadow) openedCleanRecLocked(chunk uint64) bool {
-	return s.v11 && s.version != nil && s.version(chunk) == 0 && s.rec.kinds[chunk] == chunkkernel.HashPublished
+	return s.v11 && s.version != nil && s.version(chunk) == 0 && kindByCode[s.rec.kinds[chunk]] == chunkkernel.HashPublished
 }
 
 // scratchHoldsLocked reports whether a P chunk's scratch-cut exemption
@@ -367,14 +367,15 @@ var errShadowMiss = errors.New("storage: chunk record shadow: an engine candidat
 func (s *chunkRecordShadow) check(engine map[uint64]bool, skip func(uint64) bool, withExtra, proceeds bool) (miss, extra []uint64) {
 	s.rec.mu.Lock()
 	for idx := range engine {
-		if !isRecordCandidate(s.rec.kinds[idx]) && !skip(idx) {
+		if !isRecordCandidate(kindByCode[s.rec.kinds[idx]]) && !skip(idx) {
 			miss = append(miss, idx)
 		}
 	}
 	if withExtra || (shadowFindings != nil && proceeds) { // tests only: O(chunks), never at a production barrier
 		s.mu.Lock()
 		s.fullScans++
-		for idx, k := range s.rec.kinds {
+		for idx, code := range s.rec.kinds {
+			k := kindByCode[code]
 			if isRecordCandidate(k) && !engine[uint64(idx)] && !s.scratchHoldsLocked(uint64(idx), k) && !s.openedChangedLocked(uint64(idx), k) {
 				extra = append(extra, uint64(idx))
 			}

@@ -426,7 +426,7 @@ func TestShadowRecoverChangesOnlyTheRecoveredChunks(t *testing.T) {
 	// Forget the write in the record only, as if its event were lost: only
 	// Recover's event can bring the chunk back.
 	l.shadow.rec.mu.Lock()
-	l.shadow.rec.kinds[1] = chunkkernel.HashPublished
+	l.shadow.rec.kinds[1] = 5 // HP
 	l.shadow.rec.mu.Unlock()
 	if _, err := s.Recover(); err != nil {
 		t.Fatal(err)
