@@ -7,8 +7,8 @@ name: "S3 digest and FIPS matrix"
 #   fips140only  GODEBUG=fips140=only and WEED_FIPS_MODE=strict, built with
 #                GOFIPS140=v1.0.0
 # test/s3/digest_matrix/start_cluster.sh starts each cell's cluster. The
-# negative-config job checks what strict mode refuses at startup and leaves
-# unchecked (test/s3/digest_matrix/negative_config.sh).
+# negative-config job checks what strict mode refuses at startup
+# (test/s3/digest_matrix/negative_config.sh).
 
 on:
   push:
@@ -135,7 +135,7 @@ jobs:
           tar xf digest-matrix-binaries.tar
           chmod +x weed/weed seaweed-volume/target/release/weed-volume
 
-      - name: Short keys refused, Content-MD5 unchecked
+      - name: Short keys refused
         env:
           WEED: ${{ github.workspace }}/weed/weed
           WEED_VOLUME: ${{ github.workspace }}/seaweed-volume/target/release/weed-volume

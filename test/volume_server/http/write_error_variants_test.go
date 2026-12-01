@@ -79,6 +79,53 @@ func TestWriteMalformedMultipartAndMD5Mismatch(t *testing.T) {
 	}
 }
 
+// TestWriteMD5MismatchKeptUncheckedUnderStrictFIPS checks that in strict FIPS
+// mode (GODEBUG=fips140=only for Go, fips.mode strict for Rust), where no MD5
+// may be computed, an upload whose Content-MD5 does not match its body is
+// stored with the client's value instead of refused. The master and volume
+// server inherit the environment set here; this test process keeps the mode it
+// started with.
+func TestWriteMD5MismatchKeptUncheckedUnderStrictFIPS(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping integration test in short mode")
+	}
+	t.Setenv("GODEBUG", "fips140=only")
+	t.Setenv("WEED_FIPS_MODE", "strict")
+
+	clusterHarness := framework.StartVolumeCluster(t, matrix.P1())
+	conn, grpcClient := framework.DialVolumeServer(t, clusterHarness.VolumeGRPCAddress())
+	defer conn.Close()
+
+	const volumeID = uint32(97)
+	framework.AllocateVolume(t, grpcClient, volumeID, "")
+
+	client := framework.NewHTTPClient()
+	url := clusterHarness.VolumeAdminURL() + "/" + framework.NewFileID(volumeID, 772101, 0x1A2B3C4D)
+	payload := []byte("content-md5-unchecked-body")
+	const wrongMD5 = "AAAAAAAAAAAAAAAAAAAAAA=="
+
+	uploadReq := newUploadRequest(t, url, payload)
+	uploadReq.Header.Set("Content-MD5", wrongMD5)
+	uploadResp := framework.DoRequest(t, client, uploadReq)
+	uploadBody := framework.ReadAllAndClose(t, uploadResp)
+	if uploadResp.StatusCode != http.StatusCreated {
+		t.Fatalf("content-md5 mismatch write under strict FIPS mode expected 201, got %d: %s", uploadResp.StatusCode, uploadBody)
+	}
+	if !strings.Contains(string(uploadBody), `"contentMd5":"`+wrongMD5+`"`) {
+		t.Fatalf("upload result should carry the client's Content-MD5 %s, got %s", wrongMD5, uploadBody)
+	}
+
+	readReq, err := http.NewRequest(http.MethodGet, url, nil)
+	if err != nil {
+		t.Fatalf("create read request: %v", err)
+	}
+	readResp := framework.DoRequest(t, client, readReq)
+	readBody := framework.ReadAllAndClose(t, readResp)
+	if readResp.StatusCode != http.StatusOK || !bytes.Equal(readBody, payload) {
+		t.Fatalf("read back expected 200 with the payload, got %d: %q", readResp.StatusCode, readBody)
+	}
+}
+
 func TestWriteReadOnlyReportsConflictAndSafeRefusal(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping integration test in short mode")
