@@ -532,6 +532,7 @@ func TestOneForwarderPerTarget(t *testing.T) {
 	reg := s.registry(t, "elected")
 	first, second := s.forwarder(t, "gw1"), s.forwarder(t, "gw2")
 	first.Sync(reg)
+	waitUntil(t, "gw1 to take the lock", func() bool { return s.locks.holder(ForwarderLockPrefix+"elected") != nil })
 	second.Sync(reg)
 	s.broker.appendRecords(sequence(0, 20)...)
 	waitForRecords(t, s.hook, sequence(0, 20))
