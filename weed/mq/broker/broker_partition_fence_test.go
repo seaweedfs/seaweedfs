@@ -413,14 +413,19 @@ func TestConcurrentReloadsWaitForTheLastFlush(t *testing.T) {
 			}
 		}()
 	}
-	for f.uploads.Load() == 0 {
-		time.Sleep(time.Millisecond)
+	for deadline := time.Now().Add(10 * time.Second); f.uploads.Load() == 0; time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the stale copy's last flush never started")
+		}
 	}
 	time.Sleep(50 * time.Millisecond)
 	close(f.uploadGate)
 	wg.Wait()
 
 	current := b.localTopicManager.GetLocalPartition(fenceTestTopic, fenceTestPartition)
+	if current == nil {
+		t.Fatal("no partition after the reloads")
+	}
 	t.Cleanup(current.LogBuffer.ShutdownLogBuffer)
 	if current == old || current.Fence.Epoch != 2 {
 		t.Fatalf("serving fence %+v", current.Fence)
