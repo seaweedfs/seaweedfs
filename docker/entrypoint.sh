@@ -49,6 +49,10 @@ if [ "$(id -u)" = "0" ]; then
   exec su-exec seaweed "$0" "$@"
 fi
 
+if [ -f /etc/resolv.conf ] && [ ! -r /etc/resolv.conf ]; then
+  echo "Warning: /etc/resolv.conf is not readable by uid $(id -u); host name lookups will go to localhost:53 and fail. Make it world-readable (0644)." >&2
+fi
+
 isArgPassed() {
   # Match both `-flag` and `--flag` (and their `=value` forms): the Go fla9
   # library accepts both, and users may pick either form on the CLI.
