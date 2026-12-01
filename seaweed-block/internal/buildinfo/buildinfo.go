@@ -7,10 +7,15 @@ import (
 	"github.com/seaweedfs/seaweed-block/core/geometry"
 )
 
-// LabMarker is in every revision of a lab build (geometry.LabBigVolume): a
-// published image refuses any binary that reports it
-// (scripts/refuse-lab-binary.sh, run in each image Dockerfile).
-const LabMarker = "LAB BUILD(swblock_lab_bigvol)"
+// LabMarker is in every revision of a lab build (geometry.LabBigVolume), and
+// V11FormatMarker in every revision of a build with the draft v1.1 store
+// format (V11FormatDraft): a published image refuses any binary that reports
+// either (scripts/refuse-lab-binary.sh, run in each image Dockerfile, refuses
+// "LAB BUILD").
+const (
+	LabMarker       = "LAB BUILD(swblock_lab_bigvol)"
+	V11FormatMarker = "LAB BUILD(swblock_v11_format)"
+)
 
 // Version returns a compact provenance string suitable for lab artifacts.
 func Version(component string) string {
@@ -35,8 +40,12 @@ func Revision() string {
 			}
 		}
 	}
+	out := fmt.Sprintf("%s modified=%s", revision, modified)
 	if geometry.LabBigVolume {
-		return fmt.Sprintf("%s modified=%s %s", revision, modified, LabMarker)
+		out += " " + LabMarker
 	}
-	return fmt.Sprintf("%s modified=%s", revision, modified)
+	if V11FormatDraft {
+		out += " " + V11FormatMarker
+	}
+	return out
 }

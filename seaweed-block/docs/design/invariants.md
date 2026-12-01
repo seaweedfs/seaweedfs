@@ -22,7 +22,7 @@ The design is described in three documents, and this one collects their machines
   - `INV-WAL-V3-W-MODE-A-001`, `INV-WAL-V3-W-SETWMODE-001`: no production code sets mode A or calls `SetWMode`.
   - `INV-WAL-V3-RESET-001`, `INV-WAL-V3-RESET-TWO-SLOT-001`, `INV-WAL-V3-RESET-HALF-001`, `INV-WAL-V3-RESET-INVARIANT-001`: no production code starts a reset; an open only detects a half reset.
   - `INV-PUBLISH-SETTLED-001`: no binary sets `ChunkOnPublishSettled`, so the hook is nil.
-  - `INV-CHUNK-RECORD-V11-001`: the draft v1.1 store format runs only in lab builds and tests (`chunkV11Format`); the row waits for the change that declares the format.
+  - `INV-CHUNK-RECORD-V11-001`: the draft v1.1 store format runs only in builds with the `swblock_v11_format` tag and in tests (`chunkV11Format`), independently of the cap tag `swblock_lab_bigvol` (`TestV11FormatFollowsItsOwnTagAlone`); the row waits for the change that declares the format.
   - `INV-WAL-V3-BASE-RETIRE-GATE-001`, and the chunk layer's attach over a completed BASE: a BASE is installed only by the replica side of replication, and a chunk volume refuses every replica role, so no production path puts a BASE on a chunk store.
 
 ## Contents

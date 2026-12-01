@@ -1,4 +1,4 @@
-//go:build !swblock_lab_bigvol
+//go:build !swblock_v11_format
 
 package storage
 

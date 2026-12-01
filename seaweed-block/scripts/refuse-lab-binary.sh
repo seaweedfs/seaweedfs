@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # refuse-lab-binary.sh BIN...: refuse to publish a lab build. Each BIN must
 # answer -version, and its answer must not carry the lab marker
-# (internal/buildinfo LabMarker, set by the swblock_lab_bigvol tag). A binary
+# (internal/buildinfo LabMarker or V11FormatMarker, set by the
+# swblock_lab_bigvol or swblock_v11_format tag; both say "LAB BUILD"). A binary
 # that cannot answer is refused too (fail closed). Run by every image
 # Dockerfile right after its go build, so no image holding a lab binary is
 # built, and so none is pushed.
