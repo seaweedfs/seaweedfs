@@ -98,6 +98,31 @@ func TestOffsetRangeNewestLogFileTime(t *testing.T) {
 	}
 }
 
+// A log file written before files recorded message times still bounds the newest
+// message by the second it is named by.
+func TestOffsetRangeNewestTsNs(t *testing.T) {
+	named := time.Date(2026, 11, 30, 10, 0, 7, 0, time.UTC)
+	tsMax := func(tsNs int64) map[string][]byte {
+		return map[string][]byte{ExtendedAttrTimestampMax: binary.BigEndian.AppendUint64(nil, uint64(tsNs))}
+	}
+	var r OffsetRange
+	for _, entry := range []*filer_pb.Entry{
+		{Name: topic.LogFileName(named.Add(-time.Minute), 0), Extended: tsMax(named.Add(-time.Second).UnixNano())},
+		{Name: named.Format(topic.TIME_FORMAT)},
+		{Name: topic.LogFileName(named.Add(-time.Hour), 0) + ".parquet"},
+	} {
+		r.Add(entry)
+	}
+	if got := r.NewestTsNs(); got != named.UnixNano() {
+		t.Errorf("NewestTsNs() = %v, want the legacy file's name %v", time.Unix(0, got).UTC(), named)
+	}
+
+	r.Add(&filer_pb.Entry{Name: topic.LogFileName(named, 5), Extended: tsMax(named.Add(time.Hour).UnixNano())})
+	if got := r.NewestTsNs(); got != named.Add(time.Hour).UnixNano() {
+		t.Errorf("NewestTsNs() = %v, want the recorded %v", time.Unix(0, got).UTC(), named.Add(time.Hour))
+	}
+}
+
 // listingFiler lists a directory the way the filer does: an unset limit means its
 // default page of 1000.
 type listingFiler struct {

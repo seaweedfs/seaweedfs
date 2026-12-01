@@ -42,6 +42,39 @@ func TestLoadedPartitionStartsAtTheEarliestStoredOffset(t *testing.T) {
 	}
 }
 
+// A leader whose clock is behind the stored messages stamps new ones after them, so
+// a timestamp resume from the last stored message still reads what it publishes.
+func TestLoadedPartitionStampsAfterTheNewestStoredMessage(t *testing.T) {
+	f, b := newFencingFiler(t)
+	stored := time.Now().Add(time.Hour)
+	name := f.putLogFile(stored.Truncate(time.Second), 0, 9, stored)
+	entry := f.entry(topic.PartitionDir(fenceTestTopic, fenceTestPartition) + "/" + name)
+	f.mu.Lock()
+	entry.Extended[mq.ExtendedAttrTimestampMin] = binary.BigEndian.AppendUint64(nil, uint64(stored.Truncate(time.Second).UnixNano()))
+	entry.Extended[mq.ExtendedAttrTimestampMax] = binary.BigEndian.AppendUint64(nil, uint64(stored.UnixNano()))
+	f.mu.Unlock()
+
+	lp, err := b.newLeaderPartition(fenceTestTopic, fenceTestPartition, &mq_pb.BrokerPartitionAssignment{Partition: fenceTestPartition.ToPbPartition(), Epoch: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lp.Shutdown()
+	if _, err := lp.PublishWithOffset(&mq_pb.DataMessage{Key: []byte("k"), Value: []byte("new"), TsNs: time.Now().UnixNano()}); err != nil {
+		t.Fatal(err)
+	}
+
+	var got []string
+	if _, _, err := lp.LogBuffer.LoopProcessLogData("test", log_buffer.NewMessagePosition(stored.UnixNano(), -2), 0, func() bool { return false }, func(logEntry *filer_pb.LogEntry) (bool, error) {
+		got = append(got, string(logEntry.Data))
+		return true, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0] != "new" {
+		t.Errorf("resumed after the stored messages, read %q, want the new message", got)
+	}
+}
+
 // A loaded partition's buffer assigns offsets, so it is the high water mark.
 func TestPartitionOffsetInfoFromLoadedBuffer(t *testing.T) {
 	b := newUnelectedBroker()

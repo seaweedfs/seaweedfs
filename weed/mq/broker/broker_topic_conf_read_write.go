@@ -309,14 +309,16 @@ func (b *MessageQueueBroker) ensureTopicActiveAssignments(ctx context.Context, t
 }
 
 // initializePartitionOffsetFromExistingData continues the partition's offsets above
-// what is already stored, starts its log at the earliest stored offset, and names
-// its windows no earlier than the newest stored log file. A partition whose stored
-// offsets cannot be read is not served.
+// what is already stored, starts its log at the earliest stored offset, names its
+// windows no earlier than the newest stored log file, and stamps new messages after
+// the newest time the stored files record, which a leader with a slower clock would
+// otherwise stamp earlier. A partition whose stored offsets cannot be read is not served.
 func (b *MessageQueueBroker) initializePartitionOffsetFromExistingData(localPartition *topic.LocalPartition, t topic.Topic, partition topic.Partition) error {
 	var earliestOffset int64
 	err := localPartition.LogBuffer.InitializeOffsetFromExistingData(func() (int64, error) {
 		r, err := b.getOffsetRangeFromChunkMetadata(t, partition)
 		localPartition.Fence.NoteLogFileTime(r.NewestLogFileTime())
+		localPartition.LogBuffer.LastTsNs.Store(r.NewestTsNs())
 		var highWaterMark int64
 		earliestOffset, highWaterMark = r.Bounds()
 		return highWaterMark - 1, err

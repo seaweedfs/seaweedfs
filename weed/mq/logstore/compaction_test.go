@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -23,6 +24,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/mq_pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/schema_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"github.com/seaweedfs/seaweedfs/weed/util/log_buffer"
 	"google.golang.org/grpc"
@@ -159,16 +161,26 @@ func (f *compactionFiler) putTopicConf(t *testing.T) {
 
 // putLogFile stores a flushed window holding one message per timestamp, numbered from minOffset.
 func (f *compactionFiler) putLogFile(t *testing.T, start time.Time, minOffset int64, tsNs ...int64) {
-	var buf []byte
+	var entries []*filer_pb.LogEntry
 	for i, ts := range tsNs {
 		offset := minOffset + int64(i)
-		data, err := proto.Marshal(&filer_pb.LogEntry{TsNs: ts, Key: []byte(fmt.Sprintf("k%d", offset)), Data: []byte(fmt.Sprintf("value-%d", offset)), Offset: offset})
+		entries = append(entries, &filer_pb.LogEntry{TsNs: ts, Key: []byte(fmt.Sprintf("k%d", offset)), Data: []byte(fmt.Sprintf("value-%d", offset)), Offset: offset})
+	}
+	f.putLogEntries(t, start, entries...)
+}
+
+// putLogEntries stores a flushed window holding entries, which are numbered in order.
+func (f *compactionFiler) putLogEntries(t *testing.T, start time.Time, entries ...*filer_pb.LogEntry) {
+	var buf []byte
+	for _, entry := range entries {
+		data, err := proto.Marshal(entry)
 		if err != nil {
 			t.Fatal(err)
 		}
 		buf = binary.BigEndian.AppendUint32(buf, uint32(len(data)))
 		buf = append(buf, data...)
 	}
+	minOffset, maxOffset := entries[0].Offset, entries[len(entries)-1].Offset
 	fileId := newCompactionFileId()
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -180,7 +192,7 @@ func (f *compactionFiler) putLogFile(t *testing.T, start time.Time, minOffset in
 		Attributes: &filer_pb.FuseAttributes{Crtime: 1, Mtime: 1, FileSize: uint64(len(buf))},
 		Extended: map[string][]byte{
 			mq.ExtendedAttrOffsetMin: binary.BigEndian.AppendUint64(nil, uint64(minOffset)),
-			mq.ExtendedAttrOffsetMax: binary.BigEndian.AppendUint64(nil, uint64(minOffset+int64(len(tsNs))-1)),
+			mq.ExtendedAttrOffsetMax: binary.BigEndian.AppendUint64(nil, uint64(maxOffset)),
 		},
 	}
 }
@@ -357,8 +369,8 @@ func TestCompactionKeepsOffsetsBesideALegacyLogFile(t *testing.T) {
 	}
 }
 
-// A schemaless topic's parquet rows keep their offsets, so a fetch by offset
-// returns every record at its own offset.
+// A schemaless topic's parquet rows keep their offsets and values, so a fetch by
+// offset returns every record at its own offset with the bytes it was published with.
 func TestCompactedSchemalessRowsKeepTheirOffsets(t *testing.T) {
 	f, client := newCompactionFiler(t)
 	f.putTopicConf(t)
@@ -371,8 +383,258 @@ func TestCompactedSchemalessRowsKeepTheirOffsets(t *testing.T) {
 		t.Fatalf("read %d records, want 10: %v", len(got), got)
 	}
 	for i, entry := range got {
-		if entry.Offset != int64(i) || string(entry.Key) != fmt.Sprintf("k%d", i) {
-			t.Errorf("record %d: offset %d key %q", i, entry.Offset, entry.Key)
+		if entry.Offset != int64(i) || string(entry.Key) != fmt.Sprintf("k%d", i) || string(entry.Data) != fmt.Sprintf("value-%d", i) {
+			t.Errorf("record %d: offset %d key %q data %q", i, entry.Offset, entry.Key, entry.Data)
 		}
+	}
+}
+
+// A callback that says it is done stops a read of compacted rows too.
+func TestParquetReadStopsWhenTheCallbackIsDone(t *testing.T) {
+	f, client := newCompactionFiler(t)
+	f.putTopicConf(t)
+	f.putTenMessages(t)
+	compactSchemaless(t, client)
+	f.removeLogFiles()
+
+	var keys []string
+	_, isDone, err := GenMergedReadFunc(client, compactionTopic, compactionPartition)(log_buffer.NewMessagePosition(1, -2), 0, func(entry *filer_pb.LogEntry) (bool, error) {
+		keys = append(keys, string(entry.Key))
+		return len(keys) == 3, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(keys) != 3 || !isDone {
+		t.Errorf("read %v done %v, want three rows and done", keys, isDone)
+	}
+}
+
+func readParquetTimestamps(t *testing.T, read log_buffer.LogReadFromDiskFuncType, startTsNs, stopTsNs int64) (got []int64) {
+	t.Helper()
+	if _, _, err := read(log_buffer.NewMessagePosition(startTsNs, -2), stopTsNs, func(entry *filer_pb.LogEntry) (bool, error) {
+		got = append(got, entry.TsNs)
+		return false, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return got
+}
+
+// A parquet file is named after its first source log, which can start seconds before
+// rows it holds; a timestamp resume after its name still reads those rows, and rows
+// out of time order are each kept or dropped by the stop time.
+func TestParquetReadResumesInsideAnEarlierFile(t *testing.T) {
+	f, client := newCompactionFiler(t)
+	f.putTopicConf(t)
+	base := time.Date(2026, 11, 30, 10, 0, 0, 0, time.UTC)
+	at := func(sec int) int64 { return base.Add(time.Duration(sec) * time.Second).UnixNano() }
+	f.putLogFile(t, base, 0, at(5), at(9))
+	f.putLogFile(t, base.Add(time.Second), 2, at(1), at(7))
+	compactSchemaless(t, client)
+	f.removeLogFiles()
+	read := GenParquetReadFunc(client, compactionTopic, compactionPartition)
+
+	// once from cold and once with the reader having listed the partition before
+	for range 2 {
+		if got, want := readParquetTimestamps(t, read, at(6), 0), []int64{at(9), at(7)}; !slices.Equal(got, want) {
+			t.Errorf("resumed at 6s, read %v, want %v", got, want)
+		}
+	}
+	if got, want := readParquetTimestamps(t, read, 1, at(8)), []int64{at(5), at(1), at(7)}; !slices.Equal(got, want) {
+		t.Errorf("stopping at 8s read %v, want %v", got, want)
+	}
+}
+
+// The stop time is inclusive, as for log files: a row at it is read, and so is a
+// file whose first row is at it.
+func TestParquetReadIncludesARowAtTheStopTime(t *testing.T) {
+	f, client := newCompactionFiler(t)
+	f.putTopicConf(t)
+	base := time.Date(2026, 11, 30, 10, 0, 0, 0, time.UTC)
+	at := func(sec int) int64 { return base.Add(time.Duration(sec) * time.Second).UnixNano() }
+	f.putLogFile(t, base, 0, at(1), at(5), at(9))
+	compactSchemaless(t, client)
+	f.removeLogFiles()
+	read := GenParquetReadFunc(client, compactionTopic, compactionPartition)
+
+	if got, want := readParquetTimestamps(t, read, 1, at(5)), []int64{at(1), at(5)}; !slices.Equal(got, want) {
+		t.Errorf("stopping at 5s read %v, want %v", got, want)
+	}
+	if got, want := readParquetTimestamps(t, read, 1, at(1)), []int64{at(1)}; !slices.Equal(got, want) {
+		t.Errorf("stopping at the file's first row read %v, want %v", got, want)
+	}
+}
+
+// putWindows stores count offsets from first in windows of size, one second apart.
+func (f *compactionFiler) putWindows(t *testing.T, first, count, size int) {
+	base := time.Date(2026, 11, 30, 10, 0, 0, 0, time.UTC)
+	for start := first; start < first+count; start += size {
+		var tsNs []int64
+		for o := start; o < start+size; o++ {
+			tsNs = append(tsNs, base.UnixNano()+int64(o))
+		}
+		f.putLogFile(t, base.Add(time.Duration(start/size)*time.Second), int64(start), tsNs...)
+	}
+}
+
+// fetchOffsets fetches through the broker's merged reader as a Kafka fetch does.
+func fetchOffsets(t *testing.T, client listingFilerClient, end, start int64) (got []int64) {
+	t.Helper()
+	lb := log_buffer.NewLogBuffer("test", time.Hour, nil, GenMergedReadFunc(client, compactionTopic, compactionPartition), func() {})
+	t.Cleanup(lb.ShutdownLogBuffer)
+	if err := lb.InitializeOffsetFromExistingData(func() (int64, error) { return end - 1, nil }); err != nil {
+		t.Fatal(err)
+	}
+	messages, _, _, _, err := lb.ReadMessagesAtOffset(start, 3, 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range messages {
+		got = append(got, m.Offset)
+	}
+	return got
+}
+
+// A fetch fills a whole disk chunk around its offset and stops after as many entries
+// outside it; rows of compacted files below the offset must not count toward that.
+func TestFetchFromCompactedFilesPastTheirFirstChunk(t *testing.T) {
+	f, client := newCompactionFiler(t)
+	f.putTopicConf(t)
+	f.putWindows(t, 0, 2000, 500)
+	compactSchemaless(t, client)
+	f.removeLogFiles()
+
+	if got := fetchOffsets(t, client, 2000, 1000); !slices.Equal(got, []int64{1000, 1001, 1002}) {
+		t.Errorf("fetch at 1000 returned %v", got)
+	}
+}
+
+// Compaction turns the oldest windows into parquet, so a fetch of them must reach the
+// parquet files before later log files fill up the chunk's allowance of other offsets.
+func TestFetchFromCompactedFilesBelowTheLogFiles(t *testing.T) {
+	f, client := newCompactionFiler(t)
+	f.putTopicConf(t)
+	f.putWindows(t, 0, 1000, 500)
+	compactSchemaless(t, client)
+	f.removeLogFiles()
+	f.putWindows(t, 1000, 1000, 500)
+
+	for _, start := range []int64{0, 500, 1000, 1999} {
+		want := offsetsFrom(start, min(start+3, 2000))
+		if got := fetchOffsets(t, client, 2000, start); !slices.Equal(got, want) {
+			t.Errorf("fetch at %d returned %v, want %v", start, got, want)
+		}
+	}
+}
+
+// Compaction leaves a parquet file's source logs in place until retention removes
+// them, so a merged offset read must not deliver their offsets a second time.
+func TestMergedOffsetReadDeliversCompactedOffsetsOnce(t *testing.T) {
+	f, client := newCompactionFiler(t)
+	f.putTopicConf(t)
+	f.putWindows(t, 0, 1000, 500)
+	compactSchemaless(t, client)
+	f.putWindows(t, 1000, 1000, 500)
+
+	for _, start := range []int64{0, 700} {
+		var got []int64
+		if _, _, err := GenMergedReadFunc(client, compactionTopic, compactionPartition)(log_buffer.NewMessagePositionFromOffset(start), 0, func(entry *filer_pb.LogEntry) (bool, error) {
+			got = append(got, entry.Offset)
+			return false, nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if want := offsetsFrom(start, 2000); !slices.Equal(got, want) {
+			t.Errorf("read from %d delivered %d offsets, want %d once each in order", start, len(got), len(want))
+		}
+	}
+	// the source logs still hold these offsets, so they are read as written
+	var first *filer_pb.LogEntry
+	if _, _, err := GenMergedReadFunc(client, compactionTopic, compactionPartition)(log_buffer.NewMessagePositionFromOffset(0), 0, func(entry *filer_pb.LogEntry) (bool, error) {
+		first = entry
+		return true, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if first == nil || first.Offset != 0 || string(first.Data) != "value-0" {
+		t.Errorf("read %v at offset 0, want the logged value-0", first)
+	}
+	for _, start := range []int64{0, 500, 1000, 1999} {
+		want := offsetsFrom(start, min(start+3, 2000))
+		if got := fetchOffsets(t, client, 2000, start); !slices.Equal(got, want) {
+			t.Errorf("fetch at %d returned %v, want %v", start, got, want)
+		}
+	}
+}
+
+// Compaction drops a message with no key, so parquet lacks its offset; while its
+// source log is present the message is still read from it.
+func TestMergedOffsetReadKeepsAMessageCompactionDropped(t *testing.T) {
+	f, client := newCompactionFiler(t)
+	f.putTopicConf(t)
+	base := time.Date(2026, 11, 30, 10, 0, 0, 0, time.UTC).UnixNano()
+	f.putLogEntries(t, time.Unix(0, base),
+		&filer_pb.LogEntry{TsNs: base + 1, Data: []byte("keyless"), Offset: 0},
+		&filer_pb.LogEntry{TsNs: base + 2, Key: []byte("k1"), Data: []byte("value-1"), Offset: 1},
+		&filer_pb.LogEntry{TsNs: base + 3, Key: []byte("k2"), Data: []byte("value-2"), Offset: 2})
+	compactSchemaless(t, client)
+	if len(f.parquetFiles()) != 1 {
+		t.Fatalf("%d parquet files, want 1", len(f.parquetFiles()))
+	}
+
+	var got []string
+	if _, _, err := GenMergedReadFunc(client, compactionTopic, compactionPartition)(log_buffer.NewMessagePositionFromOffset(0), 0, func(entry *filer_pb.LogEntry) (bool, error) {
+		got = append(got, fmt.Sprintf("%d:%s", entry.Offset, entry.Data))
+		return false, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"0:keyless", "1:value-1", "2:value-2"}; !slices.Equal(got, want) {
+		t.Errorf("read %v, want %v", got, want)
+	}
+}
+
+// A topic whose schema cannot be laid out as parquet fails a read that reaches
+// parquet, rather than calling a reader that was never built.
+func TestMergedReadFailsWhenParquetCannotBeSetUp(t *testing.T) {
+	f, client := newCompactionFiler(t)
+	conf, err := protojson.Marshal(&mq_pb.ConfigureTopicResponse{
+		MessageRecordType: &schema_pb.RecordType{Fields: []*schema_pb.Field{{Name: "v", Type: &schema_pb.Type{}}}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.entries[compactionTopic.Dir()+"/topic.conf"] = &filer_pb.Entry{Name: "topic.conf", Content: conf, Attributes: &filer_pb.FuseAttributes{}}
+
+	read := GenMergedReadFunc(client, compactionTopic, compactionPartition)
+	_, _, err = read(log_buffer.NewMessagePositionFromOffset(0), 0, func(*filer_pb.LogEntry) (bool, error) { return false, nil })
+	if err == nil {
+		t.Fatal("a read reaching parquet with an unusable schema returned no error")
+	}
+}
+
+// Log files named out of offset order, as under clock skew, compact into rows in offset
+// order, so an offset read delivers them in order and a stop returns the next offset.
+func TestCompactionWritesRowsInOffsetOrder(t *testing.T) {
+	f, client := newCompactionFiler(t)
+	f.putTopicConf(t)
+	base := time.Date(2026, 11, 30, 10, 0, 0, 0, time.UTC)
+	at := func(sec int) int64 { return base.Add(time.Duration(sec) * time.Second).UnixNano() }
+	f.putLogFile(t, base, 2, at(1), at(2))
+	f.putLogFile(t, base.Add(time.Second), 0, at(3), at(4))
+	compactSchemaless(t, client)
+	f.removeLogFiles()
+
+	var got []int64
+	position, isDone, err := GenParquetReadFunc(client, compactionTopic, compactionPartition)(log_buffer.NewMessagePositionFromOffset(0), 0, func(entry *filer_pb.LogEntry) (bool, error) {
+		got = append(got, entry.Offset)
+		return len(got) == 2, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(got, []int64{0, 1}) || !isDone || position.Offset != 2 {
+		t.Errorf("read %v done %v, next offset %d; want [0 1] done, next offset 2", got, isDone, position.Offset)
 	}
 }
