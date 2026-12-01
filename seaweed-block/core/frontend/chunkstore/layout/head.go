@@ -169,7 +169,9 @@ type Head struct {
 	// back verbatim (the ext contract: only additive facts that a writer
 	// keeping them verbatim while it changes the known fields cannot make
 	// wrong; anything an older writer could break bumps Version instead).
-	Ext json.RawMessage
+	// Omitted when empty in Head's own JSON (status and CLI output), so a
+	// HEAD without ext reads back without one, never as the bytes null.
+	Ext json.RawMessage `json:",omitempty"`
 }
 
 // HeadVersion1 is the v1.1 HEAD format; MaxHeadVersion the newest this

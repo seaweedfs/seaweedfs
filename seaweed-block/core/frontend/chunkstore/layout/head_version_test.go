@@ -148,3 +148,31 @@ func TestHeadExtIsACanonicalObject(t *testing.T) {
 		}
 	}
 }
+
+// Head's own JSON (status and CLI output, not the HEAD codec) round-trips
+// to a HEAD that still encodes: a v1.0 HEAD has no ext there, never the
+// bytes null, and a v1.1 HEAD keeps its ext.
+func TestHeadJSONRoundTripKeepsTheExt(t *testing.T) {
+	root := RootName{Hash: Sum([]byte("image"))}
+	v1 := idleHead()
+	v1.Current, v1.Position = &root, 9
+	v1.Version, v1.CurrentBytes, v1.Ext = HeadVersion1, u64(10), json.RawMessage(`{"a":1}`)
+	for name, h := range map[string]Head{"v1.0": idleHead(), "v1.1": v1} {
+		raw, err := json.Marshal(h)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var back Head
+		if err := json.Unmarshal(raw, &back); err != nil {
+			t.Fatal(err)
+		}
+		want, err := h.Encode()
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := back.Encode()
+		if err != nil || !bytes.Equal(got, want) {
+			t.Fatalf("%s: Head JSON %s encodes to %s, %v; want %s", name, raw, got, err, want)
+		}
+	}
+}
