@@ -442,7 +442,7 @@ type CutScheduleStatus struct {
 	TicketDueHostNs     int64  `json:",omitempty"` // the waiting cut's host ticket: its due time on the host monotonic clock; absent when not waiting
 	TicketsSkipped      uint64 `json:",omitempty"` // earlier tickets the waiting cut passed by the skip rule
 	TicketDropReason    string `json:",omitempty"` // why the last ticket was given up before admission, when it was a refusal that waiting cannot fix
-	CutYields           uint64 `json:",omitempty"` // automatic cut attempts that yielded their host slot to a waiting cut (seam)
+	CutYields           uint64 `json:",omitempty"` // automatic cut attempts that yielded their host slot to a waiting cut (not failures)
 }
 
 // NewDurableProvider constructs a provider. view is the ONLY

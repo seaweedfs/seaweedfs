@@ -66,8 +66,9 @@ type Config struct {
 	// FetchSlots caps the chunk fetches in flight on the host, across its
 	// processes (HoldFetch): a guest read waits for a slot, never refused.
 	FetchSlots int
-	// YieldAfter is S: a Normal hold this old yields its slot at its next
-	// staging batch when another cut waits (seam).
+	// YieldAfter is S: a Normal hold at least this old yields its slot at
+	// its cut's next staging batch when another cut on the host waits (a
+	// live ticket). A lone hold never yields; an urgent one never does.
 	YieldAfter time.Duration
 }
 
@@ -503,8 +504,48 @@ func (l *Limiter) Progress(id uint64) {
 	}
 }
 
-// ShouldYield reports whether the hold id should yield its slot now (seam).
-func (l *Limiter) ShouldYield(id uint64) bool { return false }
+// ShouldYield reports whether the hold id should yield its slot now: it is
+// a Normal hold at least YieldAfter old and another cut on the host waits.
+// It takes no lock of the limiter; the waiter probe (the tickets directory)
+// runs only once the hold is old enough.
+func (l *Limiter) ShouldYield(id uint64) bool {
+	v, ok := l.leases.Load(id)
+	if !ok {
+		return false
+	}
+	x := v.(*lease)
+	if x.class != Normal || time.Since(x.started) < l.cfg.YieldAfter {
+		return false
+	}
+	return l.waiterLive()
+}
+
+// waiterLive reports whether another cut waits on the host: a live ticket in
+// the pool (its holder's lock held) that this process has not judged stalled.
+// A dead ticket found on the way is reaped, as a waiter's head check does.
+func (l *Limiter) waiterLive() bool {
+	dir := filepath.Join(l.cfg.Directory, ticketsDir)
+	ents, err := os.ReadDir(dir)
+	if err != nil {
+		return false
+	}
+	present := make(map[string]bool, len(ents))
+	for _, e := range ents {
+		present[e.Name()] = true
+	}
+	stalled := l.stalledTickets(present)
+	for _, e := range ents {
+		n := e.Name()
+		if _, ok := ticketDue(n); !ok || stalled[n] {
+			continue
+		}
+		if reap(filepath.Join(dir, n)) {
+			continue // its holder exited
+		}
+		return true
+	}
+	return false
+}
 
 // expire runs when a hold's timer fires: a hold that progressed within its
 // window is armed again for the rest of it; one that did not is revoked. The

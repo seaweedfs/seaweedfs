@@ -1122,6 +1122,7 @@ func (l *chunkLayerImpl) captureLocked(ctx context.Context, detach bool) (res ch
 		}
 		budget = &cutBudgetReservation{budget: host, ticket: ticket, ctx: ctx}
 		work.progress = budgetProgress(host, ticket)
+		work.yield = budgetYield(host, ticket)
 		defer func() {
 			if err != nil {
 				err = errors.Join(err, context.Cause(budgetCtx))
@@ -1987,6 +1988,8 @@ func (l *chunkLayerImpl) recordCut(r chunkCutResult, st chunkCutStats, err error
 		reason = "fenced"
 	case errors.Is(err, errChunkLayerDetached):
 		reason = "detached"
+	case errors.Is(err, ErrCutYielded):
+		l.stats.CutsYielded++ // its own outcome: never a failed cut
 	default:
 		l.stats.CutsFailed++
 		l.noteCutFailureLocked(err, abortReason)
@@ -2183,6 +2186,11 @@ func (l *chunkLayerImpl) stage(ctx context.Context, st *chunkCutStats, spillCap 
 		st.StagedChunks += len(batch)
 		if hook := l.testAfterStageHook; hook != nil {
 			hook(round)
+		}
+		// A batch boundary: a long hold gives its slot to a waiting cut here,
+		// keeping what it staged (its next attempt stages only the rest).
+		if cutObservation(ctx).shouldYield() {
+			return nil, ErrCutYielded
 		}
 	}
 	return staged, nil

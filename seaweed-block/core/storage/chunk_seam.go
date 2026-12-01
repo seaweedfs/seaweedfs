@@ -510,7 +510,7 @@ type chunkLayerStats struct {
 	CutsNoop          uint64              // cuts with nothing new (no CAS)
 	CutsFailed        uint64              // every other cut failure
 	CutsRefused       map[string]uint64   // refusals by reason: admission, fenced, detached
-	CutsYielded       uint64              // attempts that gave their host slot to a waiting cut (seam)
+	CutsYielded       uint64              // attempts that gave their host slot to a waiting cut at a staging batch boundary
 	CutsAborted       map[string]uint64   // saver_capacity, cow_capacity, no_room_to_cut, free_space_unreadable, budget_revoked, upload
 	CASConflicts      uint64              // HEAD CAS precondition failures
 	CASUnknown        uint64              // HEAD CAS results still unresolved after the re-read

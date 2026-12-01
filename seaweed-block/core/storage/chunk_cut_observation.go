@@ -22,10 +22,19 @@ type cutAttemptObservation struct {
 	// progress renews the attempt's host hold (set at its admission, before
 	// any worker starts; nil without a budget).
 	progress func()
-	spans    [cutWorkSpanCount]atomic.Int64
-	counts   [cutWorkCountCount]atomic.Int64
+	// yield asks the attempt's host hold whether to give its slot to a
+	// waiting cut (set at its admission; nil without a yielding budget).
+	yield  func() bool
+	spans  [cutWorkSpanCount]atomic.Int64
+	counts [cutWorkCountCount]atomic.Int64
 }
 type cutObservationKey struct{}
+
+// shouldYield asks, at a staging batch boundary, whether the attempt gives
+// its host slot to a waiting cut.
+func (w *cutAttemptObservation) shouldYield() bool {
+	return w != nil && w.yield != nil && w.yield()
+}
 
 // progressed reports one unit of the attempt's work to its host hold.
 func (w *cutAttemptObservation) progressed() {
