@@ -149,8 +149,8 @@ func (b *MessageQueueBroker) configureTopic(ctx context.Context, t topic.Topic, 
 
 	// Actually assign the new partitions to brokers and add to localTopicManager
 	if assignErr := b.assignTopicPartitionsToBrokers(ctx, request.Topic, resp.BrokerPartitionAssignments, true); assignErr != nil {
+		// the topic is saved, and a broker that missed its assignment loads it on first use
 		glog.Errorf("assign topic %s partitions to brokers: %v", request.Topic, assignErr)
-		return nil, fmt.Errorf("assign topic partitions: %w", assignErr)
 	}
 
 	glog.V(0).Infof("ConfigureTopic: topic %s partition assignments: %v", request.Topic, resp.BrokerPartitionAssignments)

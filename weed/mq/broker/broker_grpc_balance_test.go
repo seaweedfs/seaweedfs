@@ -48,12 +48,11 @@ func newPeer(t *testing.T, b *MessageQueueBroker) *MessageQueueBroker {
 	return p
 }
 
-// mq.balance moves a partition through topic.conf: the target leads it at the
-// next epoch, the source's unflushed messages land under its own fence first,
-// and the target then holds the fence.
-func TestBalanceMovesAPartitionThroughTopicConf(t *testing.T) {
-	f, b := newBalancer(t)
-	source, target := newPeer(t, b), newPeer(t, b)
+// newMove sets up a balancer whose next mq.balance moves one of two partitions,
+// each led by source at epoch 1 and holding an unflushed message, to target.
+func newMove(t *testing.T) (f *fencingFiler, b, source, target *MessageQueueBroker) {
+	f, b = newBalancer(t)
+	source, target = newPeer(t, b), newPeer(t, b)
 	src, tgt := string(source.option.BrokerAddress()), string(target.option.BrokerAddress())
 	b.PubBalancer.Brokers.Set(src, pub_balancer.NewBrokerStats())
 	b.PubBalancer.Brokers.Set(tgt, pub_balancer.NewBrokerStats())
@@ -80,11 +79,14 @@ func TestBalanceMovesAPartitionThroughTopicConf(t *testing.T) {
 	f.put(topicConfPath, topicConfEntry(conf))
 	sourceStats, _ := b.PubBalancer.Brokers.Get(src)
 	sourceStats.UpdateStats(stats)
+	return f, b, source, target
+}
 
-	if _, err := b.BalanceTopics(context.Background(), &mq_pb.BalanceTopicsRequest{}); err != nil {
-		t.Fatal(err)
-	}
-
+// movedAssignment is the stored assignment of the partition the move gave target,
+// failing unless the other partition is still the source's at epoch 1.
+func movedAssignment(t *testing.T, f *fencingFiler, source, target *MessageQueueBroker) *mq_pb.BrokerPartitionAssignment {
+	t.Helper()
+	src, tgt := string(source.option.BrokerAddress()), string(target.option.BrokerAddress())
 	var moved *mq_pb.BrokerPartitionAssignment
 	for _, assignment := range f.topicConf(t).BrokerPartitionAssignments {
 		if assignment.LeaderBroker == tgt {
@@ -96,7 +98,20 @@ func TestBalanceMovesAPartitionThroughTopicConf(t *testing.T) {
 	if moved == nil || moved.Epoch != 2 {
 		t.Fatalf("topic.conf move %v, want one partition led by %s at epoch 2", moved, tgt)
 	}
-	p := topic.FromPbPartition(moved.Partition)
+	return moved
+}
+
+// mq.balance moves a partition through topic.conf: the target leads it at the
+// next epoch, the source's unflushed messages land under its own fence first,
+// and the target then holds the fence.
+func TestBalanceMovesAPartitionThroughTopicConf(t *testing.T) {
+	f, b, source, target := newMove(t)
+	tgt := string(target.option.BrokerAddress())
+	if _, err := b.BalanceTopics(context.Background(), &mq_pb.BalanceTopicsRequest{}); err != nil {
+		t.Fatal(err)
+	}
+
+	p := topic.FromPbPartition(movedAssignment(t, f, source, target).Partition)
 	if source.localTopicManager.GetLocalPartition(fenceTestTopic, p) != nil {
 		t.Error("the source still serves the moved partition")
 	}
@@ -118,6 +133,18 @@ func TestBalanceMovesAPartitionThroughTopicConf(t *testing.T) {
 	if flushed < 0 || taken < flushed {
 		t.Fatalf("source flush at transaction %d, target fence at %d: the source's message must land first", flushed, taken)
 	}
+}
+
+// A target that refuses the move fails mq.balance, while the move stays saved
+// for a retry or for the target to load on first use.
+func TestBalanceReportsATargetThatRefuses(t *testing.T) {
+	f, b, source, target := newMove(t)
+	target.localTopicManager.Shutdown()
+
+	if _, err := b.BalanceTopics(context.Background(), &mq_pb.BalanceTopicsRequest{}); err == nil {
+		t.Fatal("a move the target refused reported success")
+	}
+	movedAssignment(t, f, source, target)
 }
 
 // A source told of a move retires its copy, and a last flush that outlasts

@@ -2,6 +2,7 @@ package broker
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 
@@ -73,6 +74,8 @@ func (b *MessageQueueBroker) AssignTopicPartitions(c context.Context, request *m
 func (b *MessageQueueBroker) assignTopicPartitionsToBrokers(ctx context.Context, t *schema_pb.Topic, assignments []*mq_pb.BrokerPartitionAssignment, isAdd bool) error {
 	// notify the brokers to create the topic partitions in parallel
 	var wg sync.WaitGroup
+	var errsLock sync.Mutex
+	var errs []error
 	for _, bpa := range assignments {
 		wg.Add(1)
 		go func(bpa *mq_pb.BrokerPartitionAssignment) {
@@ -102,10 +105,13 @@ func (b *MessageQueueBroker) assignTopicPartitionsToBrokers(ctx context.Context,
 				return nil
 			}); doCreateErr != nil {
 				glog.Errorf("create topic %s partition %+v on %s: %v", t, bpa.Partition, bpa.LeaderBroker, doCreateErr)
+				errsLock.Lock()
+				errs = append(errs, doCreateErr)
+				errsLock.Unlock()
 			}
 		}(bpa)
 	}
 	wg.Wait()
 
-	return nil
+	return errors.Join(errs...)
 }
