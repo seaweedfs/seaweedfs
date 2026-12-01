@@ -135,6 +135,32 @@ func TestMetaLogInflightStampMonotonic(t *testing.T) {
 	inflight.done(ts2)
 }
 
+// A fence sits in the stamp sequence even after a wall-clock step backwards,
+// and does not hold back claims since no event adopts it.
+func TestMetaLogInflightFenceOrdersWithStamps(t *testing.T) {
+	var inflight metaLogInflight
+	ts1 := inflight.stamp()
+	inflight.Lock()
+	inflight.lastStampNs = ts1 + int64(time.Hour)
+	inflight.Unlock()
+	fence := inflight.fence()
+	if fence <= ts1+int64(time.Hour) {
+		t.Fatalf("fence %d not above stamp history %d", fence, ts1+int64(time.Hour))
+	}
+	ts2 := inflight.stamp()
+	if ts2 <= fence {
+		t.Fatalf("stamp %d not above the earlier fence %d", ts2, fence)
+	}
+	if inflight.inFlight(fence) {
+		t.Fatalf("fence %d registered as in flight", fence)
+	}
+	inflight.done(ts1)
+	inflight.done(ts2)
+	if got := inflight.minTsNs(); got != 0 {
+		t.Fatalf("registry not drained: floor=%d", got)
+	}
+}
+
 // TestSuppressedCreateReleasesParentDirectoryStamps pins the stamps of the
 // parent directories a rename creates or promotes on the way to its target:
 // the rename's covering event names the moved entry only, so a parent stamp
