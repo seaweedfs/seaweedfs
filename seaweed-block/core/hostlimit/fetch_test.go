@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"testing"
 	"time"
 )
@@ -34,14 +35,37 @@ type held struct {
 }
 
 // holdAsync runs HoldFetch in the background; its result arrives on the
-// channel. The test's cleanup releases a slot it got.
+// channel. The test's cleanup ends the wait, joins it (bounded) and releases
+// a slot it got, whether or not the test read the result.
 func holdAsync(t *testing.T, l *Limiter, ctx context.Context, key string) <-chan held {
 	t.Helper()
+	ctx, cancel := context.WithCancel(ctx)
 	got := make(chan held, 1)
+	done := make(chan struct{})
+	var mu sync.Mutex
+	var release func()
 	go func() {
+		defer close(done)
 		r, err := l.HoldFetch(ctx, key)
+		mu.Lock()
+		release = r
+		mu.Unlock()
 		got <- held{r, err}
 	}()
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Error("a background fetch did not return after its context ended")
+			return
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if release != nil {
+			release() // releases are idempotent
+		}
+	})
 	return got
 }
 
@@ -68,9 +92,10 @@ func TestHoldFetchTakesAFreeSlotAtOnce(t *testing.T) {
 	}
 }
 
-// The cap holds across processes: with every slot held by others, a fetch
-// waits until one is released, and then takes it.
-func TestHoldFetchCapHoldsAcrossProcesses(t *testing.T) {
+// The cap holds across limiters on one pool (separate processes: see
+// TestHoldFetchSlotDiesWithItsProcess): with every slot held by others, a
+// fetch waits until one is released, and then takes it.
+func TestHoldFetchCapHoldsAcrossLimiters(t *testing.T) {
 	c := fetchConfig(t, 2)
 	a, b, w := newTest(t, c), newTest(t, c), newTest(t, c)
 	r1 := mustHold(t, a, keyOnSlot(t, 0, 2))

@@ -124,6 +124,7 @@ type Limiter struct {
 	testExpireRace        func()         // tests: runs as a hold's expiry decides, under the limiter's lock
 	testAfterTicketCreate func(string)   // test-only: between a ticket's create and its lock
 	testSkipAfter         time.Duration  // test-only TicketSkipAfter override
+	testFetchLocked       func()         // test-only: a fetch slot was just locked, before HoldFetch hands it over
 	cfg                   Config
 	// base is the limiter's monotonic origin: a hold's progress stamp is
 	// time.Since(base), so the window never reads the wall clock.
