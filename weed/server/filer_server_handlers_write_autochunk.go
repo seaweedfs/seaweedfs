@@ -60,6 +60,8 @@ func (fs *FilerServer) autoChunk(ctx context.Context, w http.ResponseWriter, r *
 			writeJsonError(w, r, util.HttpStatusCancelled, err)
 		case strings.HasSuffix(errStr, "is a file") || strings.HasSuffix(errStr, "already exists"):
 			writeJsonError(w, r, http.StatusConflict, err)
+		case strings.HasPrefix(errStr, constants.ErrMsgSaveInsideTooLarge):
+			writeJsonError(w, r, http.StatusRequestEntityTooLarge, err)
 		case strings.HasPrefix(errStr, constants.ErrMsgInvalidOffset),
 			errStr == constants.ErrMsgBadDigest,
 			errStr == constants.ErrMsgAppendSaveInsideChunked,
@@ -162,6 +164,10 @@ func (fs *FilerServer) doPutAutoChunk(ctx context.Context, w http.ResponseWriter
 	return
 }
 
+// saveInsideMaxBytes bounds a body stored as inline content, which is held in
+// memory whole; config files are far smaller.
+const saveInsideMaxBytes = 16 << 20
+
 // saveInsideEntry stores the whole body as the entry's inline content, as
 // /etc files and saveInside=true uploads are kept, with no chunks.
 func (fs *FilerServer) saveInsideEntry(ctx context.Context, r *http.Request, body io.Reader, fileName, contentType string, so *operation.StorageOption, chunkSize int32) (filerResult *FilerPostResult, md5bytes []byte, replyerr error) {
@@ -174,8 +180,11 @@ func (fs *FilerServer) saveInsideEntry(ctx context.Context, r *http.Request, bod
 	buf := bufPool.Get().(*bytes.Buffer)
 	buf.Reset()
 	defer bufPool.Put(buf)
-	if _, err := buf.ReadFrom(body); err != nil {
+	if _, err := buf.ReadFrom(io.LimitReader(body, saveInsideMaxBytes+1)); err != nil {
 		return nil, nil, fmt.Errorf("read input: %w", err)
+	}
+	if buf.Len() > saveInsideMaxBytes {
+		return nil, nil, fmt.Errorf("%s: over %d bytes", constants.ErrMsgSaveInsideTooLarge, saveInsideMaxBytes)
 	}
 	md5bytes = util.Md5(buf.Bytes())
 	if contentMd5Mismatch(util.BodyMd5Of(md5bytes, buf.Bytes()), r.Header.Get("Content-Md5")) {

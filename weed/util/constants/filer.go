@@ -14,6 +14,8 @@ const (
 	ErrMsgPartialWriteRemoteOnly  = "append or offset write to a remote-only entry is not supported; cache it first"
 	// Prefix of the error for a malformed or disallowed ?offset.
 	ErrMsgInvalidOffset = "invalid 'offset'"
+	// Prefix of the error for a saveInside body over the inline size bound.
+	ErrMsgSaveInsideTooLarge = "content saved inside the entry is too large"
 	// Suffix appended to a path, e.g. "/buckets/b/foo/bar is a file"
 	ErrMsgIsAFile = " is a file"
 	// Prefix + suffix, e.g. "existing /buckets/b/foo is a directory"

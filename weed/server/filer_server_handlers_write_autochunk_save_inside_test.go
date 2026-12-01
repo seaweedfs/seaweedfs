@@ -171,3 +171,51 @@ func TestFilerPutInvalidOffsetIsBadRequest(t *testing.T) {
 		t.Fatalf("offset=0 entry = %v, %v; want inline content", saved, err)
 	}
 }
+
+// A body stored inline is held in memory whole, so it is bounded: at the bound
+// it is stored, one byte over it is refused with 413 whether or not its length
+// was declared, and nothing is stored.
+func TestFilerSaveInsideBodyIsBounded(t *testing.T) {
+	ctx := context.Background()
+	f := newRenameTestFiler(t, newRenameTestStore())
+	fs := &FilerServer{filer: f, option: &FilerOption{MaxMB: 1}}
+	atLimit := bytes.Repeat([]byte("a"), saveInsideMaxBytes)
+	overLimit := append(atLimit, 'b')
+
+	r := httptest.NewRequest(http.MethodPut, "/etc/at-limit.json", bytes.NewReader(atLimit))
+	recorder := httptest.NewRecorder()
+	fs.autoChunk(ctx, recorder, r, r.ContentLength, &operation.StorageOption{SaveInside: true})
+	if recorder.Code != http.StatusCreated {
+		t.Fatalf("PUT at the bound: status %d, want 201", recorder.Code)
+	}
+	if saved, err := f.FindEntry(ctx, "/etc/at-limit.json"); err != nil || len(saved.Content) != saveInsideMaxBytes || len(saved.GetChunks()) != 0 {
+		t.Fatalf("PUT at the bound was not stored inline: %v", err)
+	}
+
+	for _, tc := range []struct {
+		name    string
+		request func() *http.Request
+	}{
+		{"declared length", func() *http.Request {
+			return httptest.NewRequest(http.MethodPut, "/etc/over.json", bytes.NewReader(overLimit))
+		}},
+		{"unknown length", func() *http.Request {
+			r := httptest.NewRequest(http.MethodPut, "/etc/over.json", bytes.NewReader(overLimit))
+			r.ContentLength = -1
+			return r
+		}},
+		{"multipart POST", func() *http.Request {
+			return saveInsideMultipartRequest(t, "/etc/", "over.json", overLimit)
+		}},
+	} {
+		r := tc.request()
+		recorder := httptest.NewRecorder()
+		fs.autoChunk(ctx, recorder, r, r.ContentLength, &operation.StorageOption{SaveInside: true})
+		if recorder.Code != http.StatusRequestEntityTooLarge || !strings.Contains(recorder.Body.String(), constants.ErrMsgSaveInsideTooLarge) {
+			t.Fatalf("%s over the bound: status %d body %.200s, want 413", tc.name, recorder.Code, recorder.Body.String())
+		}
+		if _, err := f.FindEntry(ctx, "/etc/over.json"); !errors.Is(err, filer_pb.ErrNotFound) {
+			t.Fatalf("%s over the bound stored an entry: %v", tc.name, err)
+		}
+	}
+}
