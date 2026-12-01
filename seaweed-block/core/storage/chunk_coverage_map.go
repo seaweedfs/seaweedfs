@@ -24,10 +24,11 @@ func coverageShapeAdmitted(shape mapShapeV3, cb uint64) bool {
 		remaining -= count * width
 		return true
 	}
-	if cb > counterMaxV3-63 || !take(shape.chunks, ((cb+63)/64)*8) || !take(shape.chunks, chunkMapEntryMemoryBytes) {
+	if cb > counterMaxV3-63 || !take(shape.chunks, ((cb+63)/64)*8) || !take(shape.chunks, chunkMapEntryMemoryBytes) || !take(shape.chunks, chunkMapEntryMemoryBytes) {
 		return false
 	}
-	// Candidate entry values have immutable leaf headers and bounded-fanout
+	// The flat live vector and COW leaf backing entries are both charged above.
+	// Candidate entry values also have immutable leaf headers and bounded-fanout
 	// branch arrays in addition to the entry storage accounted above.
 	entryPages := (shape.chunks + mapEntryLeafSize - 1) / mapEntryLeafSize
 	if !take(entryPages, mapEntryNodeMemoryBytes) {

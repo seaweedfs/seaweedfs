@@ -351,7 +351,7 @@ func openChunkLSNMapV3Progress(path string, d descriptorV3, cb uint64, progress 
 	}
 	if info, e := f.Stat(); e == nil && info.Size() > 0 {
 		m.live.fileBytes.Store(uint64(info.Size()))
-		m.live.pins.initialize(uint64(info.Size()))
+		m.live.pins.syncFileSize(uint64(info.Size()))
 	}
 	m.syncFile = f.Sync
 	m.syncDirectory = func() error { return syncDir(filepath.Dir(path)) }
@@ -498,6 +498,10 @@ func (m *chunkLSNMapV3) prepareEntriesLockedV3(g, C uint64, entries mapEntrySour
 			fileBytes = keep
 			if reservation != nil {
 				reservation.truncated(keep)
+			} else {
+				m.liveMu.Lock()
+				m.live.pins.syncFileSize(keep)
+				m.liveMu.Unlock()
 			}
 			m.live.fileBytes.Store(keep) // the file is shorter even if the fsync fails
 			m.live.truncations.Add(1)
@@ -631,7 +635,13 @@ func (m *chunkLSNMapV3) prepareEntriesLockedV3(g, C uint64, entries mapEntrySour
 	m.live.inflight[k] = true
 	m.liveMu.Unlock()
 	if alloc != nil {
-		m.live.fileBytes.Store(max(alloc.end*4096, fileBytes))
+		finalBytes := max(alloc.end*4096, fileBytes)
+		m.live.fileBytes.Store(finalBytes)
+		// A later coverage upgrade uses the same file and incremental allocator.
+		// Legacy growth and tail truncation cannot leave its append frontier stale.
+		m.liveMu.Lock()
+		m.live.pins.syncFileSize(finalBytes)
+		m.liveMu.Unlock()
 	}
 	return out, nil
 }

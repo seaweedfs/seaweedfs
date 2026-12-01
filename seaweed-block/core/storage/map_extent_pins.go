@@ -119,8 +119,19 @@ func (p *mapExtentPins) root(x mapRootExtentsV3, add bool) {
 	}
 	p.node(x.refs.root, add)
 }
-func (p *mapExtentPins) initialize(fileBytes uint64) {
+func (p *mapExtentPins) syncFileSize(fileBytes uint64) {
 	if p.initialized {
+		end := (fileBytes + 4095) / 4096
+		for page := p.end; page < end; page++ {
+			if p.pages[page] == 0 {
+				p.free.put(page)
+			}
+		}
+		// Truncated free indexes stay outside the eligible [0,end) range.
+		// Keeping their unique heap entries avoids an O(S) sweep at truncation;
+		// extension can reuse them, and pinning removes one by its index.
+
+		p.end = end
 		return
 	}
 	p.end = (fileBytes + 4095) / 4096
@@ -145,12 +156,16 @@ func (p *mapExtentPins) highest() uint64 {
 }
 func (p *mapExtentPins) reserve() uint64 {
 	var page uint64
-	for p.free.Len() > 0 {
+	for p.free.Len() > 0 && p.free.pages[0] < p.end {
 		page = heap.Pop(&p.free).(uint64)
 		if page < p.end && p.pages[page] == 0 {
 			p.page(page, true)
 			return page * 4096
 		}
+	}
+	// Even a stale high-water observation must never return a pinned page.
+	for p.pages[p.end] != 0 {
+		p.end++
 	}
 	page = p.end
 	p.end++
@@ -177,7 +192,7 @@ func (m *chunkLSNMapV3) reserveCoverageV3(prior *chunkMapCandidateV3, fileBytes 
 		r.prior, r.hasPrior = x, true
 		m.live.pins.root(x, true)
 	}
-	m.live.pins.initialize(fileBytes)
+	m.live.pins.syncFileSize(fileBytes)
 	return r, uint64(len(m.live.pins.pages)) * 4096, m.live.pins.highest() * 4096, true
 }
 func (r *coverageExtentReservation) alloc(bytes uint64) uint64 {
@@ -192,7 +207,7 @@ func (r *coverageExtentReservation) alloc(bytes uint64) uint64 {
 }
 func (r *coverageExtentReservation) truncated(bytes uint64) {
 	r.m.liveMu.Lock()
-	r.m.live.pins.end = bytes / 4096
+	r.m.live.pins.syncFileSize(bytes)
 	r.m.liveMu.Unlock()
 }
 func (r *coverageExtentReservation) release() {
