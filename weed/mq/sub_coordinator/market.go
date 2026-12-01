@@ -143,7 +143,7 @@ func (m *Market) RemoveConsumerInstance(consumerId ConsumerGroupInstanceId) erro
 	return nil
 }
 
-func (m *Market) assignPartitionToConsumer(partition *PartitionSlot) {
+func (m *Market) assignPartitionToConsumer(partition *PartitionSlot) *Adjustment {
 	var bestConsumer *ConsumerGroupInstance
 	var minLoad = int(^uint(0) >> 1) // Max int value
 
@@ -178,10 +178,11 @@ func (m *Market) assignPartitionToConsumer(partition *PartitionSlot) {
 			consumer:  bestConsumer.InstanceId,
 			ts:        time.Now(),
 		}
-		m.AdjustmentChan <- adjustment
 		m.inflightAdjustments = append(m.inflightAdjustments, adjustment)
 		m.lastBalancedTime = adjustment.ts
+		return adjustment
 	}
+	return nil
 }
 
 func (m *Market) loopBalanceLoad() {
@@ -202,9 +203,19 @@ func (m *Market) loopBalanceLoad() {
 				m.inflightAdjustments = inflightAdjustments
 
 				m.mu.Lock()
-				m.doBalanceLoad()
+				adjustments := m.doBalanceLoad()
 				m.mu.Unlock()
-				// println("Balance load completed.")
+
+				// Send after releasing m.mu: a blocking send must not hold the lock,
+				// or a stalled subscriber would freeze Add/Remove/Confirm. stopChan
+				// lets shutdown interrupt a send blocked on a full AdjustmentChan.
+				for _, adjustment := range adjustments {
+					select {
+					case m.AdjustmentChan <- adjustment:
+					case <-m.stopChan:
+						return
+					}
+				}
 				m.Status()
 			}
 		case <-m.balanceRequestChan:
@@ -218,21 +229,21 @@ func (m *Market) loopBalanceLoad() {
 // doBalanceLoad will balance the load of the partitions among the consumer group instances.
 // It will try to unassign partitions from the consumer group instances that have more partitions than the average.
 // It will try to assign partitions to the consumer group instances that have less partitions than the average.
-func (m *Market) doBalanceLoad() {
+func (m *Market) doBalanceLoad() []*Adjustment {
 	if len(m.consumerInstances) == 0 {
-		return
+		return nil
 	}
 
 	// find the average load for all consumers
 	averageLoad := m.findAverageLoad()
 
 	// find the consumers with the higher load than average
-	if m.adjustBusyConsumers(averageLoad) {
-		return
+	if adjustments := m.adjustBusyConsumers(averageLoad); len(adjustments) > 0 {
+		return adjustments
 	}
 
 	// find partitions with no consumer assigned
-	m.adjustUnassignedPartitions()
+	return m.adjustUnassignedPartitions()
 }
 func (m *Market) findAverageLoad() (averageLoad float32) {
 	var totalLoad int
@@ -250,7 +261,7 @@ func (m *Market) findAverageLoad() (averageLoad float32) {
 	return
 }
 
-func (m *Market) adjustBusyConsumers(averageLoad float32) (hasAdjustments bool) {
+func (m *Market) adjustBusyConsumers(averageLoad float32) (adjustments []*Adjustment) {
 	inflightConsumerAdjustments := make(map[ConsumerGroupInstanceId]int)
 	for _, adjustment := range m.inflightAdjustments {
 		if adjustment.isAssign {
@@ -281,16 +292,15 @@ func (m *Market) adjustBusyConsumers(averageLoad float32) (hasAdjustments bool) 
 				consumer:  consumer.InstanceId,
 				ts:        adjustTime,
 			}
-			m.AdjustmentChan <- adjustment
 			m.inflightAdjustments = append(m.inflightAdjustments, adjustment)
 			m.lastBalancedTime = adjustment.ts
-			hasAdjustments = true
+			adjustments = append(adjustments, adjustment)
 		}
 	}
 	return
 }
 
-func (m *Market) adjustUnassignedPartitions() {
+func (m *Market) adjustUnassignedPartitions() (adjustments []*Adjustment) {
 	inflightPartitionAdjustments := make(map[topic.Partition]bool)
 	for _, adjustment := range m.inflightAdjustments {
 		inflightPartitionAdjustments[adjustment.partition] = true
@@ -301,9 +311,12 @@ func (m *Market) adjustUnassignedPartitions() {
 				continue
 			}
 			// fmt.Printf("Assigning partition %+v to consumer\n", partitionSlot.Partition)
-			m.assignPartitionToConsumer(partitionSlot)
+			if adjustment := m.assignPartitionToConsumer(partitionSlot); adjustment != nil {
+				adjustments = append(adjustments, adjustment)
+			}
 		}
 	}
+	return
 }
 
 func (m *Market) ConfirmAdjustment(adjustment *Adjustment) {

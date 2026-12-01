@@ -110,3 +110,37 @@ func TestMarketUnassignWithInflightAssigns(t *testing.T) {
 
 	market.ShutdownMarket()
 }
+
+// TestMarketBalanceDoesNotHoldLockWhileSending guards the balance loop against
+// holding m.mu across a blocking send to AdjustmentChan. With nobody draining
+// the channel, a pass that produces more adjustments than the buffer (100)
+// blocks the loop on send; Add/Remove/Confirm must still acquire m.mu and
+// complete, and shutdown must interrupt the blocked send. Run with -race.
+func TestMarketBalanceDoesNotHoldLockWhileSending(t *testing.T) {
+	manyPartitions := make([]topic.Partition, 150)
+	for i := range manyPartitions {
+		manyPartitions[i] = topic.Partition{
+			RangeStart: int32(i),
+			RangeStop:  int32(i + 1),
+			RingSize:   150,
+		}
+	}
+	market := NewMarket(manyPartitions, 10*time.Second)
+	market.AddConsumerInstance(&ConsumerGroupInstance{InstanceId: "c", MaxPartitionCount: 200})
+
+	// Let the balance pass fill AdjustmentChan and block on the next send.
+	time.Sleep(800 * time.Millisecond)
+
+	done := make(chan struct{})
+	go func() {
+		market.RemoveConsumerInstance("c")
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("RemoveConsumerInstance blocked while the balance loop sends")
+	}
+
+	market.ShutdownMarket()
+}
