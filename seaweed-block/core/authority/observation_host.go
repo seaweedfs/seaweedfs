@@ -3,7 +3,6 @@ package authority
 import (
 	"context"
 	"sync"
-	"sync/atomic"
 	"time"
 )
 
@@ -60,11 +59,12 @@ type ObservationHost struct {
 
 	mu        sync.Mutex
 	lastBuild *BuildResult
-	// builds counts completed rebuilds and building is set while one runs
-	// (BuildsForTest).
-	builds     atomic.Uint64
-	building   atomic.Bool
-	sinkErrors []error
+	// buildsStarted counts rebuilds the loop took (in the step that takes
+	// their wake), buildsDone the rebuilds finished, timerAt when the armed deadline
+	// timer fires (zero: none); all under mu (BuildsForTest).
+	buildsStarted, buildsDone uint64
+	timerAt                   time.Time
+	sinkErrors                []error
 
 	wake     chan struct{}
 	stop     chan struct{}
@@ -123,11 +123,22 @@ func NewObservationHost(cfg ObservationHostConfig) *ObservationHost {
 	return h
 }
 
-// BuildsForTest reports the rebuilds completed and whether the host is
-// settled (no wake buffered, no rebuild running), so a test can order a
-// change after every earlier build. Production code MUST NOT call this.
-func (h *ObservationHost) BuildsForTest() (builds uint64, settled bool) {
-	return h.builds.Load(), len(h.wake) == 0 && !h.building.Load()
+// BuildsForTest reports, under one lock, the rebuilds the loop took and
+// finished, whether a wake is buffered, and when the armed deadline timer
+// fires (zero: none), so a test can order a change after every earlier
+// build. Production code MUST NOT call this.
+func (h *ObservationHost) BuildsForTest() (started, done uint64, wakeBuffered bool, timerAt time.Time) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.buildsStarted, h.buildsDone, len(h.wake) > 0, h.timerAt
+}
+
+// takeBuild counts a rebuild the loop takes, in the step that takes it.
+func (h *ObservationHost) takeBuild() {
+	h.mu.Lock()
+	h.buildsStarted++
+	h.timerAt = time.Time{}
+	h.mu.Unlock()
 }
 
 // Wake asks for a rebuild: a change a build reads that no heartbeat
@@ -237,6 +248,7 @@ func (h *ObservationHost) run(ctx context.Context) {
 
 	// First build on start — so consumers see an initial empty
 	// snapshot rather than waiting for the first ingest.
+	h.takeBuild()
 	h.rebuildOnce()
 
 	for {
@@ -252,6 +264,9 @@ func (h *ObservationHost) run(ctx context.Context) {
 			}
 			timer = time.NewTimer(d)
 			deadlineC = timer.C
+			h.mu.Lock()
+			h.timerAt = time.Now().Add(d)
+			h.mu.Unlock()
 		}
 		stopTimer := func() {
 			if timer != nil {
@@ -267,10 +282,16 @@ func (h *ObservationHost) run(ctx context.Context) {
 			return
 		case <-h.wake:
 			stopTimer()
+			h.takeBuild()
 			h.rebuildOnce()
 		case <-deadlineC:
 			if h.store.ExpireDue() {
+				h.takeBuild()
 				h.rebuildOnce()
+			} else {
+				h.mu.Lock()
+				h.timerAt = time.Time{}
+				h.mu.Unlock()
 			}
 		case <-gcC:
 			stopTimer()
@@ -293,10 +314,10 @@ func (h *ObservationHost) run(ctx context.Context) {
 // AND no report entries is a genuine no-op (e.g. start-up
 // before any ingest) and is skipped.
 func (h *ObservationHost) rebuildOnce() {
-	h.building.Store(true)
 	defer func() {
-		h.builds.Add(1)
-		h.building.Store(false)
+		h.mu.Lock()
+		h.buildsDone++
+		h.mu.Unlock()
 	}()
 	snap := h.store.Snapshot()
 	result := BuildSnapshot(snap, h.topology, h.reader)

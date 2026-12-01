@@ -38,47 +38,57 @@ func TestMasterRebuildsObservationOnAPublishedLine(t *testing.T) {
 	}
 	h.Start()
 	defer closeTestMaster(t, h)
-	// settle waits until no wake is buffered and no rebuild runs, twice in a
-	// row with the same count (a deadline timer could fire in between), and
-	// returns the count.
+	// settle waits until every build the loop took has finished, no wake is
+	// buffered and no deadline timer fires within the test (the one-hour
+	// expiry timer stays armed), all read under the host's lock; it returns
+	// the builds done.
 	settle := func(what string) uint64 {
 		t.Helper()
 		deadline := time.Now().Add(5 * time.Second)
 		for time.Now().Before(deadline) {
-			n1, ok1 := h.obs.BuildsForTest()
-			time.Sleep(50 * time.Millisecond)
-			n2, ok2 := h.obs.BuildsForTest()
-			if ok1 && ok2 && n1 == n2 && n1 > 0 {
-				return n2
+			started, done, buffered, timerAt := h.obs.BuildsForTest()
+			if started == done && done > 0 && !buffered && (timerAt.IsZero() || timerAt.After(time.Now().Add(time.Minute))) {
+				return done
 			}
+			time.Sleep(10 * time.Millisecond)
 		}
 		t.Fatalf("%s: the observation host did not settle", what)
 		return 0
 	}
-	waitAfter := func(what string, after uint64, ok func(authority.BuildResult) bool) uint64 {
+	waitDone := func(what string, n uint64, ok func(authority.BuildResult) bool) {
 		t.Helper()
 		deadline := time.Now().Add(5 * time.Second)
 		for time.Now().Before(deadline) {
-			n, _ := h.obs.BuildsForTest()
-			if b, have := h.obs.LastBuild(); have && n > after && ok(b) {
-				return n
+			_, done, _, _ := h.obs.BuildsForTest()
+			if b, have := h.obs.LastBuild(); have && done >= n && ok(b) {
+				return
 			}
 			time.Sleep(10 * time.Millisecond)
 		}
 		b, _ := h.obs.LastBuild()
-		t.Fatalf("%s: no build after #%d satisfied it; last build %+v", what, after, b.Snapshot.Volumes)
-		return 0
+		t.Fatalf("%s: no build #%d satisfied it; last build %+v", what, n, b.Snapshot.Volumes)
 	}
-	// The initial build and the 1 ms grace's rebuild, drained.
-	before := settle("startup")
+	carriesLine := func(epoch uint64) func(authority.BuildResult) bool {
+		return func(b authority.BuildResult) bool {
+			for _, v := range b.Snapshot.Volumes {
+				if v.VolumeID == "v1" && v.Authority.Assigned && v.Authority.Epoch == epoch {
+					return true
+				}
+			}
+			return false
+		}
+	}
+	// The initial build and the 1 ms grace's rebuild, finished.
+	n := settle("startup")
 	if err := h.obs.IngestHeartbeat(authority.HeartbeatMessage{
 		ServerID: "node-a", SentAt: time.Now().UTC(), Reachable: true, Eligible: true,
 		Slots: []authority.HeartbeatSlot{{VolumeID: "v1", ReplicaID: "r1", DataAddr: "127.0.0.1:9201", CtrlAddr: "127.0.0.1:9101", Reachable: true, ReadyForPrimary: true, Eligible: true}},
 	}); err != nil {
 		t.Fatal(err)
 	}
-	// The heartbeat's build: a new build, v1 supported.
-	waitAfter("the heartbeat's build", before, func(b authority.BuildResult) bool {
+	// The heartbeat's one build (#n+1) shows v1 supported and unbound: the
+	// controller binds only after it.
+	waitDone("the heartbeat's build", n+1, func(b authority.BuildResult) bool {
 		for _, v := range b.Snapshot.Volumes {
 			if v.VolumeID == "v1" {
 				return true
@@ -86,7 +96,6 @@ func TestMasterRebuildsObservationOnAPublishedLine(t *testing.T) {
 		}
 		return false
 	})
-	// The controller binds v1; its publication is the only wake left.
 	for wait := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {
 		if line, ok := h.Publisher().VolumeAuthorityLine("v1"); ok && line.Assigned {
 			break
@@ -96,24 +105,7 @@ func TestMasterRebuildsObservationOnAPublishedLine(t *testing.T) {
 		}
 	}
 	line, _ := h.Publisher().VolumeAuthorityLine("v1")
-	// Settled again: any build the heartbeat's wake caused has run. If the
-	// last build already carries the line, it came after the publication,
-	// so from the hook (the heartbeat's single wake was consumed by a build
-	// that saw no line); otherwise a later build must bring it.
-	settled := settle("after the publication")
-	if b, have := h.obs.LastBuild(); have {
-		for _, v := range b.Snapshot.Volumes {
-			if v.VolumeID == "v1" && v.Authority.Assigned && v.Authority.Epoch == line.Epoch {
-				return
-			}
-		}
-	}
-	waitAfter("the build after the publication", settled, func(b authority.BuildResult) bool {
-		for _, v := range b.Snapshot.Volumes {
-			if v.VolumeID == "v1" && v.Authority.Assigned && v.Authority.Epoch == line.Epoch {
-				return true
-			}
-		}
-		return false
-	})
+	// Every build after the heartbeat's was taken after the publication (no
+	// other wake was left): the hook's. One must come and carry the line.
+	waitDone("the hook's build", n+2, carriesLine(line.Epoch))
 }
