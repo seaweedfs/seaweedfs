@@ -218,7 +218,10 @@ func GenLogOnDiskReadFunc(filerClient filer_pb.FilerClient, t topic.Topic, p top
 					continue
 				}
 				// Positive cache hit - data exists
-				if processedTsNs, err = eachChunkFn(cachedData, eachLogEntryFn, starTsNs, stopTsNs, startOffset, isOffsetBased); err != nil {
+				var chunkTsNs int64
+				chunkTsNs, err = eachChunkFn(cachedData, eachLogEntryFn, starTsNs, stopTsNs, startOffset, isOffsetBased)
+				processedTsNs = max(processedTsNs, chunkTsNs)
+				if err != nil {
 					glog.V(1).Infof("eachChunkFn failed on cached data: %v", err)
 					return
 				}
@@ -238,7 +241,10 @@ func GenLogOnDiskReadFunc(filerClient filer_pb.FilerClient, t topic.Topic, p top
 					// Store in cache for future reads
 					fileCache.Put(cacheKey, data, startOffset)
 
-					if processedTsNs, err = eachChunkFn(data, eachLogEntryFn, starTsNs, stopTsNs, startOffset, isOffsetBased); err != nil {
+					var chunkTsNs int64
+					chunkTsNs, err = eachChunkFn(data, eachLogEntryFn, starTsNs, stopTsNs, startOffset, isOffsetBased)
+					processedTsNs = max(processedTsNs, chunkTsNs)
+					if err != nil {
 						glog.V(1).Infof("eachChunkFn failed: %v", err)
 						return
 					}
@@ -370,7 +376,8 @@ func GenLogOnDiskReadFunc(filerClient filer_pb.FilerClient, t topic.Topic, p top
 				return lastReadPosition, isDone, err
 			}
 			if fileTsNs > 0 {
-				processedTsNs = fileTsNs
+				// files sort by name, which a slow leader's window can hold out of time order
+				processedTsNs = max(processedTsNs, fileTsNs)
 				filesProcessed++
 			}
 
