@@ -68,7 +68,8 @@ func (bc *BrokerClient) PublishRawMessage(topicName string, key []byte, value []
 		return fmt.Errorf("failed to get publisher for topic %s: %w", topicName, err)
 	}
 
-	return publisher.Publish(key, value)
+	_, err = publisher.Publish(key, value)
+	return err
 }
 
 // getOrCreatePublisher gets or creates a TopicPublisher for the given topic

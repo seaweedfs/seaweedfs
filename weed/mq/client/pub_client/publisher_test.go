@@ -228,7 +228,7 @@ func TestPublisherLooksUpAgainAfterStreamFailure(t *testing.T) {
 	})
 	publisher := newTestPublisher(t, fb)
 
-	if err := publisher.Publish([]byte(testKey(0)), []byte("v")); err != nil {
+	if _, err := publisher.Publish([]byte(testKey(0)), []byte("v")); err != nil {
 		t.Fatalf("publish: %v", err)
 	}
 	waitFor(t, "a second lookup and stream", func() bool {
@@ -257,7 +257,7 @@ func TestPublisherResendsOriginalBytesAfterCallerReusesBuffers(t *testing.T) {
 	defer allowReconnect()
 
 	key, value := []byte("key"), []byte("value")
-	if err := publisher.Publish(key, value); err != nil {
+	if _, err := publisher.Publish(key, value); err != nil {
 		t.Fatal(err)
 	}
 	select {
@@ -291,7 +291,7 @@ func TestPublisherResendsUnackedInOrder(t *testing.T) {
 	publisher := newTestPublisher(t, fb)
 
 	for i := 0; i < total; i++ {
-		if err := publisher.Publish([]byte(testKey(i)), []byte("v")); err != nil {
+		if _, err := publisher.Publish([]byte(testKey(i)), []byte("v")); err != nil {
 			t.Fatalf("publish %d: %v", i, err)
 		}
 	}
@@ -326,13 +326,14 @@ func TestPublishBlocksWhenBufferIsFull(t *testing.T) {
 	publisher := newTestPublisher(t, fb)
 
 	for i := 0; i < maxBufferedMessages; i++ {
-		if err := publisher.Publish([]byte(testKey(i)), []byte("v")); err != nil {
+		if _, err := publisher.Publish([]byte(testKey(i)), []byte("v")); err != nil {
 			t.Fatalf("publish %d: %v", i, err)
 		}
 	}
 	published := make(chan error, 1)
 	go func() {
-		published <- publisher.Publish([]byte(testKey(maxBufferedMessages)), []byte("v"))
+		_, err := publisher.Publish([]byte(testKey(maxBufferedMessages)), []byte("v"))
+		published <- err
 	}()
 	select {
 	case err := <-published:
@@ -365,7 +366,7 @@ func TestShutdownFlushesQueuedMessages(t *testing.T) {
 	publisher := newTestPublisher(t, fb)
 
 	for i := 0; i < total; i++ {
-		if err := publisher.Publish([]byte(testKey(i)), []byte("v")); err != nil {
+		if _, err := publisher.Publish([]byte(testKey(i)), []byte("v")); err != nil {
 			t.Fatalf("publish %d: %v", i, err)
 		}
 	}
@@ -389,7 +390,7 @@ func TestShutdownFlushesQueuedMessages(t *testing.T) {
 		t.Fatal("close marker was not delivered")
 	}
 
-	if err := publisher.Publish([]byte("late"), []byte("v")); err == nil {
+	if _, err := publisher.Publish([]byte("late"), []byte("v")); err == nil {
 		t.Fatal("publish after Shutdown should fail")
 	}
 }
@@ -405,7 +406,7 @@ func TestShutdownGivesUpAfterFlushTimeout(t *testing.T) {
 	publisher := newTestPublisher(t, fb)
 
 	for i := 0; i < 5; i++ {
-		if err := publisher.Publish([]byte(testKey(i)), []byte("v")); err != nil {
+		if _, err := publisher.Publish([]byte(testKey(i)), []byte("v")); err != nil {
 			t.Fatalf("publish %d: %v", i, err)
 		}
 	}
@@ -431,7 +432,7 @@ func TestShutdownCancelsAStalledLookup(t *testing.T) {
 		stallLookup: func(n int) bool { return n > 0 },
 	})
 	publisher := newTestPublisher(t, fb)
-	if err := publisher.Publish([]byte(testKey(0)), []byte("v")); err != nil {
+	if _, err := publisher.Publish([]byte(testKey(0)), []byte("v")); err != nil {
 		t.Fatalf("publish: %v", err)
 	}
 	waitFor(t, "a second lookup", func() bool {
@@ -496,5 +497,35 @@ func TestBootstrapUsesPublisherCredentials(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestPublishReportsTheAckOfEachMessage(t *testing.T) {
+	gate := make(chan struct{})
+	fb := startFakeBroker(t, &fakeBroker{
+		ackGate: gate,
+		// the first stream takes the message without acking it, then dies
+		breakStream: func(n int) (int, int, bool) { return 1, 0, n == 0 },
+	})
+	publisher := newTestPublisher(t, fb)
+
+	acked, err := publisher.Publish([]byte("key"), []byte("v"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "a second stream", func() bool { _, streams := fb.counts(); return streams >= 2 })
+	select {
+	case <-acked:
+		t.Fatal("ack reported before the broker acked")
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(gate)
+	select {
+	case <-acked:
+	case <-time.After(10 * time.Second):
+		t.Fatal("ack of the resent message not reported")
+	}
+	if got := fb.storedKeys()["key"]; got != 1 {
+		t.Fatalf("stored %d copies, want 1", got)
 	}
 }

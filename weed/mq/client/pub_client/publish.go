@@ -16,15 +16,22 @@ import (
 
 var errPublisherClosed = errors.New("publisher is closed")
 
-func (p *TopicPublisher) Publish(key, value []byte) error {
+// Publish queues the message and returns a channel closed once the broker acks
+// it. A message still unacked when the publisher shuts down never closes it.
+func (p *TopicPublisher) Publish(key, value []byte) (acked <-chan struct{}, err error) {
 	if p.config.RecordType != nil {
-		return fmt.Errorf("record type is set, use PublishRecord instead")
+		return nil, fmt.Errorf("record type is set, use PublishRecord instead")
 	}
-	return p.doPublish(key, value)
+	ch := make(chan struct{})
+	if err := p.doPublish(key, value, ch); err != nil {
+		return nil, err
+	}
+	return ch, nil
 }
 
 // doPublish blocks while the partition already holds maxBufferedMessages queued or unacked messages.
-func (p *TopicPublisher) doPublish(key, value []byte) error {
+// acked, when not nil, is closed once the broker acks the message.
+func (p *TopicPublisher) doPublish(key, value []byte, acked chan struct{}) error {
 	hashKey := util.HashToInt32(key) % pub_balancer.MaxPartitionCount
 	if hashKey < 0 {
 		hashKey = -hashKey
@@ -51,12 +58,16 @@ func (p *TopicPublisher) doPublish(key, value []byte) error {
 	// the in-flight list matches acks by TsNs, so a partition's queue must be in TsNs order
 	job.enqueueLock.Lock()
 	job.accepted.Add(1)
-	job.inputQueue <- &mq_pb.DataMessage{
+	data := &mq_pb.DataMessage{
 		// The caller may reuse its buffers while this message awaits a retry.
 		Key:   bytes.Clone(key),
 		Value: bytes.Clone(value),
 		TsNs:  p.nextTsNs(),
 	}
+	if acked != nil {
+		job.addWaiter(data.TsNs, acked)
+	}
+	job.inputQueue <- data
 	job.enqueueLock.Unlock()
 	return nil
 }
@@ -81,7 +92,7 @@ func (p *TopicPublisher) PublishRecord(key []byte, recordValue *schema_pb.Record
 		return fmt.Errorf("failed to marshal record value: %w", err)
 	}
 
-	return p.doPublish(key, value)
+	return p.doPublish(key, value, nil)
 }
 
 // FinishPublish sends the close marker to every partition and stops accepting messages.

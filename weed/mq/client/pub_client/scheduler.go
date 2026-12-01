@@ -31,7 +31,8 @@ type EachPartitionPublishJob struct {
 	accepted    atomic.Int64 // data messages enqueued and not yet acked
 
 	inflightLock sync.Mutex
-	inflight     []*mq_pb.DataMessage // sent but not acked, in send order
+	inflight     []*mq_pb.DataMessage    // sent but not acked, in send order
+	waiters      map[int64]chan struct{} // by TsNs, closed on ack
 	inputDrained bool
 
 	// guarded by TopicPublisher.Mutex
@@ -339,6 +340,15 @@ func (job *EachPartitionPublishJob) addInflight(data *mq_pb.DataMessage) {
 	job.inflightLock.Unlock()
 }
 
+func (job *EachPartitionPublishJob) addWaiter(tsNs int64, acked chan struct{}) {
+	job.inflightLock.Lock()
+	if job.waiters == nil {
+		job.waiters = make(map[int64]chan struct{})
+	}
+	job.waiters[tsNs] = acked
+	job.inflightLock.Unlock()
+}
+
 func (job *EachPartitionPublishJob) unacked() []*mq_pb.DataMessage {
 	job.inflightLock.Lock()
 	defer job.inflightLock.Unlock()
@@ -354,6 +364,10 @@ func (job *EachPartitionPublishJob) ack(tsNs int64) bool {
 		if job.inflight[n].Ctrl == nil {
 			<-job.slots
 			job.accepted.Add(-1)
+			if waiter, ok := job.waiters[job.inflight[n].TsNs]; ok {
+				close(waiter)
+				delete(job.waiters, job.inflight[n].TsNs)
+			}
 		}
 		job.inflight[n] = nil
 		n++
