@@ -130,6 +130,10 @@ The two-executor namespace-empty control therefore remains intentionally red.
 A final sweep needs an enforced admission/server-apply window or a durable
 publication fence. Caller cancellation alone is not proof of remote quiescence;
 no complete namespace-close guarantee is claimed until that premise is enforced.
+SnapVolDel rows 254-256 cover the safe rule and the missing-check/drain controls;
+the model assumes an admission writes nothing after its request/HEAD-step bound.
+The production adapter must establish that premise, including remote application
+of an already dispatched write, before the final sweep can close the namespace.
 
 ## CLI-owned catalog attempt boundary
 
