@@ -35,9 +35,6 @@ func (c *commandFsDu) Help() string {
 	# also print the total of every directory down to 2 levels below /dir, like du -d 2
 	fs.du -depth=2 /dir
 
-	# list up to 16 directories at a time instead of one
-	fs.du -concurrency=16 /dir
-
 	Flags go before the path. A directory is printed after the directories
 	below it, and the total of /dir comes last. If listing a directory fails,
 	what was listed of it before the failure still counts, and the command
@@ -57,15 +54,11 @@ func (c *commandFsDu) Do(args []string, commandEnv *CommandEnv, writer io.Writer
 
 	duCommand := flag.NewFlagSet(c.Name(), flag.ContinueOnError)
 	depth := duCommand.Int("depth", 0, "also print the total of each directory down to this many levels below the given one")
-	concurrency := duCommand.Int("concurrency", 1, "number of directories to list at the same time")
 	if err = duCommand.Parse(args); err != nil {
 		return err
 	}
 	if *depth < 0 {
 		return fmt.Errorf("-depth %d: must not be negative", *depth)
-	}
-	if *concurrency < 1 {
-		return fmt.Errorf("-concurrency %d: must be at least 1", *concurrency)
 	}
 	// flag parsing stops at the path, so a flag after it would be taken as a
 	// second path and the walk would silently start at the current directory
@@ -83,7 +76,7 @@ func (c *commandFsDu) Do(args []string, commandEnv *CommandEnv, writer io.Writer
 	}
 
 	dir, name := util.FullPath(path).DirAndName()
-	walker := newDuWalker(commandEnv, *depth, *concurrency)
+	walker := newDuWalker(commandEnv, *depth, duConcurrency)
 	total, err := walker.walkTop(context.Background(), util.FullPath(dir), name, writer)
 	if err != nil {
 		return err
@@ -115,6 +108,9 @@ func fileDuUsage(entry *filer_pb.Entry) duUsage {
 // duPageSize is how many entries fs.du takes from a listing before it walks
 // the subdirectories among them.
 var duPageSize uint32 = 1024
+
+// duConcurrency is how many directories fs.du lists at the same time.
+var duConcurrency = DefaultMaxParallelization
 
 // duWalker adds up directory trees depth first, listing up to concurrency
 // directories at a time. A subdirectory gets a goroutine of its own while the

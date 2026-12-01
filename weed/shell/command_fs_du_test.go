@@ -144,6 +144,13 @@ func setDuPageSize(t *testing.T, size uint32) {
 	t.Cleanup(func() { duPageSize = saved })
 }
 
+func setDuConcurrency(t *testing.T, concurrency int) {
+	t.Helper()
+	saved := duConcurrency
+	duConcurrency = concurrency
+	t.Cleanup(func() { duConcurrency = saved })
+}
+
 var fsDuTestPortCounter atomic.Int64
 
 // newFsDuTestCommandEnv serves filerServer on a unix socket of its own. Each
@@ -226,7 +233,8 @@ func TestFsDuPrintsTheTotalOfEachDirectoryDownToDepth(t *testing.T) {
 	for _, pageSize := range []uint32{duPageSize, 2} {
 		setDuPageSize(t, pageSize)
 		for _, concurrency := range []int{1, 4} {
-			out, err := runFsDu(t, commandEnv, "-depth=2", fmt.Sprintf("-concurrency=%d", concurrency), "/data")
+			setDuConcurrency(t, concurrency)
+			out, err := runFsDu(t, commandEnv, "-depth=2", "/data")
 			if err != nil {
 				t.Fatalf("page size %d, concurrency %d: %v", pageSize, concurrency, err)
 			}
@@ -242,6 +250,8 @@ func TestFsDuPrintsTheTotalOfEachDirectoryDownToDepth(t *testing.T) {
 // is held for it.
 func TestFsDuWalksAPageOfSubdirectoriesBeforeListingTheNext(t *testing.T) {
 	setDuPageSize(t, 2)
+	setDuConcurrency(t, 1)
+	setDuConcurrency(t, 1)
 	server := newFsDuTestFilerServer()
 	for i := 0; i < 6; i++ {
 		server.addFile(fmt.Sprintf("/w/d%02d/f", i), 1)
@@ -279,9 +289,10 @@ func TestFsDuListsUpToConcurrencyDirectoriesAtOnce(t *testing.T) {
 	server.listDelay = 20 * time.Millisecond
 	commandEnv := newFsDuTestCommandEnv(t, server)
 
-	for _, concurrency := range []int{1, 4} {
+	for _, concurrency := range []int{1, 4, duConcurrency} {
+		setDuConcurrency(t, concurrency)
 		server.resetCounts()
-		out, err := runFsDu(t, commandEnv, fmt.Sprintf("-concurrency=%d", concurrency), "/data")
+		out, err := runFsDu(t, commandEnv, "/data")
 		if err != nil {
 			t.Fatalf("concurrency %d: %v", concurrency, err)
 		}
@@ -314,7 +325,7 @@ func TestFsDuReportsADirectoryItCannotList(t *testing.T) {
 	server.failing["/data/c/y"] = true
 	commandEnv := newFsDuTestCommandEnv(t, server)
 
-	out, err := runFsDu(t, commandEnv, "-depth=1", "-concurrency=4", "/data")
+	out, err := runFsDu(t, commandEnv, "-depth=1", "/data")
 	if err == nil || !strings.Contains(err.Error(), "the totals are incomplete") || !strings.Contains(err.Error(), "/data/c/y") {
 		t.Fatalf("fs.du returned %v, want it to name /data/c/y", err)
 	}
@@ -393,7 +404,6 @@ func TestFsDuRefusesBadArguments(t *testing.T) {
 	for _, args := range [][]string{
 		{"/data", "-depth=1"},
 		{"-depth=-1", "/data"},
-		{"-concurrency=0", "/data"},
 	} {
 		server.resetCounts()
 		if _, err := runFsDu(t, commandEnv, args...); err == nil {
