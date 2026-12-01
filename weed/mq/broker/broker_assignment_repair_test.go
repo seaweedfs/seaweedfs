@@ -401,6 +401,32 @@ func TestStalledLeaderDelaysOnlyItsOwnGenerations(t *testing.T) {
 	}
 }
 
+// Generations still waiting for a sender when the pass runs out were never sent, so
+// they stay pending.
+func TestUnsentGenerationsStayPending(t *testing.T) {
+	_, balancer := newFencingFiler(t)
+	electBalancer(t, balancer)
+	leaders := generationSenders + 1
+	for i := range leaders {
+		_, stalledAddr := startBroker(t, balancer.currentFiler, func(b *MessageQueueBroker) mq_pb.SeaweedMessagingServer {
+			return stalledLeader{b}
+		})
+		st := topic.NewTopic("test", fmt.Sprintf("s%d", i))
+		stalled := &mq_pb.BrokerPartitionAssignment{Partition: fenceTestPartition.ToPbPartition(), LeaderBroker: stalledAddr, Epoch: 2}
+		if err := balancer.fca.SaveTopicConfToFiler(st, &mq_pb.ConfigureTopicResponse{BrokerPartitionAssignments: []*mq_pb.BrokerPartitionAssignment{stalled}}); err != nil {
+			t.Fatal(err)
+		}
+		balancer.pendingGenerations.add(st, stalled)
+	}
+
+	defer func(timeout time.Duration) { generationPassTimeout = timeout }(generationPassTimeout)
+	generationPassTimeout = 500 * time.Millisecond
+	balancer.deliverPendingGenerations(context.Background())
+	if n := balancer.pendingGenerations.count(); n != leaders {
+		t.Fatalf("%d generations pending after a pass that delivered none, want %d", n, leaders)
+	}
+}
+
 // A topic repartitioned back to the same range gets a new partition whose epochs
 // start over; a pending generation of the old partition must not hide it.
 func TestRecreatedPartitionGenerationIsQueued(t *testing.T) {

@@ -291,12 +291,14 @@ func (b *MessageQueueBroker) deliverPendingGenerations(ctx context.Context) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			err := ctx.Err()
+			var err error
 			select {
 			case senders <- struct{}{}:
 				err = b.sendGenerations(ctx, batch)
 				<-senders
 			case <-ctx.Done():
+				// never sent, so it stays pending
+				err = ctx.Err()
 			}
 			if err != nil {
 				glog.Warningf("hand topic %s epochs to %s: %v", batch[0].topic, batch[0].assignment.LeaderBroker, err)
