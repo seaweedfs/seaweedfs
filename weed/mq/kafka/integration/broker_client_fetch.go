@@ -56,28 +56,9 @@ func (bc *BrokerClient) FetchMessagesStateless(ctx context.Context, topic string
 		return nil, fmt.Errorf("FetchMessage RPC failed: %v", err)
 	}
 
-	// Check for errors in response
+	// The caller retries at startOffset; LogStartOffset is only the start of the broker's memory, not of the partition.
 	if resp.Error != "" {
-		// Check if this is an "offset out of range" error
-		if resp.ErrorCode == 2 && resp.LogStartOffset > 0 && startOffset < resp.LogStartOffset {
-			// Offset too old - broker suggests starting from LogStartOffset
-			glog.V(3).Infof("[FETCH-STATELESS-CLIENT] Requested offset %d too old, adjusting to log start %d",
-				startOffset, resp.LogStartOffset)
-
-			// Retry with adjusted offset
-			req.StartOffset = resp.LogStartOffset
-			resp, err = bc.fetchMessage(ctx, leader, req)
-			if err != nil {
-				return nil, fmt.Errorf("FetchMessage RPC failed on retry: %v", err)
-			}
-			if resp.Error != "" {
-				return nil, fmt.Errorf("broker error on retry: %s (code=%d)", resp.Error, resp.ErrorCode)
-			}
-			// Continue with adjusted offset response
-			startOffset = resp.LogStartOffset
-		} else {
-			return nil, fmt.Errorf("broker error: %s (code=%d)", resp.Error, resp.ErrorCode)
-		}
+		return nil, fmt.Errorf("broker error: %s (code=%d)", resp.Error, resp.ErrorCode)
 	}
 
 	// CRITICAL: If broker returns 0 messages but hwm > startOffset, something is wrong

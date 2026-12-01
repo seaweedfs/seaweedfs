@@ -1,0 +1,42 @@
+package integration
+
+import (
+	"context"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/seaweedfs/seaweedfs/weed/pb/mq_pb"
+)
+
+// A broker read error is retried at the same offset, never answered with records from another offset.
+func TestFetchMessagesStatelessReadErrorKeepsOffset(t *testing.T) {
+	for _, code := range []int32{2, 56} {
+		var mu sync.Mutex
+		var asked []int64
+		broker := startPublishBroker(t, &publishBroker{fetch: func(req *mq_pb.FetchMessageRequest) *mq_pb.FetchMessageResponse {
+			mu.Lock()
+			asked = append(asked, req.StartOffset)
+			mu.Unlock()
+			if req.StartOffset < 42 {
+				return &mq_pb.FetchMessageResponse{Error: "disk read failed", ErrorCode: code, HighWaterMark: 43, LogStartOffset: 42, NextOffset: 42}
+			}
+			return &mq_pb.FetchMessageResponse{Messages: []*mq_pb.DataMessage{{Value: []byte("v")}}, HighWaterMark: 43, LogStartOffset: 42, NextOffset: 43}
+		}})
+		bc := newPublishTestClient(t, broker.addr)
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		records, err := bc.FetchMessagesStateless(ctx, "events", 0, 10, 10, "g", "c")
+		cancel()
+		if err == nil {
+			t.Errorf("code %d: fetch at 10 returned %d records from a failed read", code, len(records))
+		}
+		mu.Lock()
+		for _, offset := range asked {
+			if offset != 10 {
+				t.Errorf("code %d: refetched at %d after a read error at 10", code, offset)
+			}
+		}
+		mu.Unlock()
+	}
+}
