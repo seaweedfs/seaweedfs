@@ -77,17 +77,17 @@ func defaultBundleUnits(ctx context.Context) (bundleStrings, error) {
 
 func (b *logBundle) collectLocal(ctx context.Context, units, pids []string) {
 	if len(units) == 0 && len(pids) == 0 {
-		b.add("startup-flags.json", nil, errors.New("no service unit or local process selected"))
+		b.addSource("startup-flags.json", nil, errors.New("no service unit or local process selected"), true)
 	}
 	for i, u := range units {
 		flags, err := bundleCommand(ctx, "systemctl", "show", "--property=ExecStart", "--value", "--", u)
-		b.add(fmt.Sprintf("unit-%03d-flags.txt", i+1), flags, err)
+		b.addDeclared(fmt.Sprintf("unit-%03d-flags.txt", i+1), flags, err)
 		raw, err := bundleCommand(ctx, "journalctl", "--no-pager", "--utc", "--output=short-iso-precise", "--since="+b.Since.UTC().Format("2006-01-02 15:04:05.000000 UTC"), "--until="+b.Until.UTC().Format("2006-01-02 15:04:05.000000 UTC"), "--unit="+u)
 		b.discover(raw)
 		if err == nil {
 			raw, err = recentBundleLog(raw, b.Since, b.Until)
 		}
-		b.add(fmt.Sprintf("unit-%03d.log", i+1), raw, err)
+		b.addDeclared(fmt.Sprintf("unit-%03d.log", i+1), raw, err)
 	}
 	for i, pid := range pids {
 		var raw []byte
@@ -116,6 +116,6 @@ func (b *logBundle) collectLocal(ctx context.Context, units, pids []string) {
 		if err != nil {
 			err = errors.New("process startup arguments unavailable")
 		}
-		b.add(fmt.Sprintf("process-%03d-flags.json", i+1), data, err)
+		b.addSource(fmt.Sprintf("process-%03d-flags.json", i+1), data, err, true)
 	}
 }

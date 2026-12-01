@@ -531,3 +531,97 @@ func TestLogCollectUsesOneInventoryForChecksAndVolumeArtifacts(t *testing.T) {
 		}
 	}
 }
+
+// A time budget spent before the declared log files are read never cuts
+// their credential discovery: a credential one file names (a flag) is
+// redacted where another file repeats it.
+func TestLogCollectSpentBudgetStillDiscoversEveryLogFile(t *testing.T) {
+	addr, closeMaster := startInspectionMaster(t)
+	defer closeMaster()
+	dir := t.TempDir()
+	bundle := filepath.Join(dir, "bundle")
+	stamp := time.Now().UTC().Format("2006/01/02 15:04:05.000000")
+	const secret = "spent-budget-planted-55120"
+	opaque := filepath.Join(dir, "opaque.log")
+	flags := filepath.Join(dir, "flags.log")
+	if err := os.WriteFile(opaque, []byte(stamp+" opaque "+secret+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(flags, []byte(stamp+" --password="+secret+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	command := fmt.Sprintf("log.collect -out '%s' -log-file '%s' -log-file '%s'", filepath.ToSlash(bundle), filepath.ToSlash(opaque), filepath.ToSlash(flags))
+	var out, errout bytes.Buffer
+	code := run([]string{"shell", "-master", addr, "-timeout", "1ns", "-c", command}, &out, &errout)
+	if code != 3 {
+		t.Fatalf("exit %d %s %s", code, &out, &errout)
+	}
+	raw, err := os.ReadFile(filepath.Join(bundle, "file-001.log"))
+	if err != nil || !bytes.Contains(raw, []byte("opaque")) {
+		t.Fatalf("the first log file was not collected: %v %q", err, raw)
+	}
+	if n := bundleOccurrences(t, bundle, secret); n != 0 {
+		t.Fatalf("%d unredacted occurrences of the credential in the bundle", n)
+	}
+}
+
+// A declared source the time budget cut (a -unit's commands) may hold a
+// credential another artifact repeats: the bundle then holds only its
+// manifest, says the redaction is not proven, names the cut sources, and
+// no byte of the bundle carries the credential.
+func TestLogCollectCutDeclaredSourceWithholdsEveryArtifact(t *testing.T) {
+	addr, closeMaster := startInspectionMaster(t)
+	defer closeMaster()
+	dir := t.TempDir()
+	bundle := filepath.Join(dir, "bundle")
+	stamp := time.Now().UTC().Format("2006/01/02 15:04:05.000000")
+	const secret = "cut-source-planted-77031"
+	file := filepath.Join(dir, "daemon.log")
+	if err := os.WriteFile(file, []byte(stamp+" opaque "+secret+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	command := fmt.Sprintf("log.collect -out '%s' -unit 'sw-blockvolume@v1.service' -log-file '%s'", filepath.ToSlash(bundle), filepath.ToSlash(file))
+	var out, errout bytes.Buffer
+	code := run([]string{"shell", "-master", addr, "-timeout", "1ns", "-c", command}, &out, &errout)
+	if code != 3 || !strings.Contains(out.String(), "incomplete: redaction not proven") || !strings.Contains(out.String(), "unit-001.log") {
+		t.Fatalf("exit %d %q %s", code, &out, &errout)
+	}
+	entries, err := os.ReadDir(bundle)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if e.Name() != "manifest.json" {
+			t.Errorf("artifact %s written although redaction is not proven", e.Name())
+		}
+	}
+	var m struct {
+		Redaction string
+		Skipped   []string
+	}
+	raw, err := os.ReadFile(filepath.Join(bundle, "manifest.json"))
+	if err != nil || json.Unmarshal(raw, &m) != nil || m.Redaction != "not_proven" || len(m.Skipped) == 0 {
+		t.Fatalf("manifest %v %s", err, raw)
+	}
+	if n := bundleOccurrences(t, bundle, secret); n != 0 {
+		t.Fatalf("%d unredacted occurrences of the credential in the bundle", n)
+	}
+}
+
+// bundleOccurrences counts secret over every byte of every file in the bundle.
+func bundleOccurrences(t *testing.T, bundle, secret string) int {
+	t.Helper()
+	n := 0
+	err := filepath.WalkDir(bundle, func(p string, d os.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return err
+		}
+		raw, err := os.ReadFile(p)
+		n += bytes.Count(raw, []byte(secret))
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return n
+}

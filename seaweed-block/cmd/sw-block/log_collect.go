@@ -34,8 +34,15 @@ type logBundle struct {
 	Since     time.Time        `json:"since"`
 	Until     time.Time        `json:"until"`
 	Artifacts []bundleArtifact `json:"artifacts"`
+	// Redaction is "not_proven" when the collection's time budget ended
+	// before every declared source (-log-file, -unit, -pid) was read for
+	// credential discovery; the bundle then holds no artifact but this
+	// manifest. Skipped names them.
+	Redaction string   `json:"redaction,omitempty"`
+	Skipped   []string `json:"skipped,omitempty"`
 	bytes     int
 	redactor  *bundleRedactor
+	ctx       context.Context // the collection's time budget
 }
 
 func (b *logBundle) discover(data []byte) {
@@ -48,10 +55,32 @@ func (b *logBundle) discover(data []byte) {
 	}
 	b.redactor.discover(data)
 }
+
+// add adds a source the bundle collects on its own (the master's and the
+// holders' status): one the time budget cut adds no bytes, and none of its
+// own reach the bundle.
 func (b *logBundle) add(name string, data []byte, err error) {
+	b.addSource(name, data, err, true)
+}
+
+// addDeclared adds a declared source the time budget bounds (a -unit's
+// command): one that fails once the budget has ended was cut before its
+// credentials could be discovered.
+func (b *logBundle) addDeclared(name string, data []byte, err error) {
+	if err != nil && b.ctx != nil && b.ctx.Err() != nil {
+		b.Skipped = append(b.Skipped, name)
+	}
+	b.addSource(name, data, err, true)
+}
+
+// addSource adds a source; discover says its bytes are still to be
+// discovered (a log file's were, whole, as it was read).
+func (b *logBundle) addSource(name string, data []byte, err error, discover bool) {
 	// Even a source omitted by the aggregate artifact budget can identify a
 	// credential repeated in a retained artifact. Keep only its bounded secrets.
-	b.discover(data)
+	if discover {
+		b.discover(data)
+	}
 	if err != nil {
 		b.discover([]byte(err.Error()))
 	}
@@ -80,6 +109,16 @@ func (b *logBundle) write(dir string) error {
 	r := b.redactor
 	if r.overflow {
 		return errors.New("redaction discovery bound exceeded")
+	}
+	// A source cut by the time budget may hold a credential repeated in
+	// another artifact: no artifact is written whose redaction is not proven.
+	if len(b.Skipped) > 0 {
+		b.Redaction = "not_proven"
+		for i := range b.Artifacts {
+			if a := &b.Artifacts[i]; a.data != nil {
+				a.data, a.State, a.Error = nil, "withheld", "redaction not proven: the time budget ended before every source was read"
+			}
+		}
 	}
 	outputBytes := 0
 	for i := range b.Artifacts {
@@ -142,24 +181,37 @@ func (s inspectionShell) collectLogs(args []string, stdout, stderr io.Writer) in
 	b := logBundle{Version: 1, Since: now.Add(-*since), Until: now}
 	ctx, cancel := context.WithTimeout(context.Background(), s.timeout)
 	defer cancel()
+	b.ctx = ctx
 	if len(files) == 0 && len(units) == 0 {
 		discovered, err := defaultBundleUnits(ctx)
 		units = discovered
 		b.addJSON("unit-discovery.json", map[string]any{"units": discovered}, err)
 	}
-	for i, p := range files {
-		if ctx.Err() != nil {
-			b.add(fmt.Sprintf("file-%03d.log", i+1), nil, ctx.Err())
-			continue
-		}
-		data, err := readBundleLog(p, b.Since, b.Until, b.discover)
-		b.add(fmt.Sprintf("file-%03d.log", i+1), data, err)
-	}
+	// The declared sources first: the commands the time budget bounds (-unit,
+	// -pid), then the log files, each read whole for discovery whatever time
+	// is left (each is bounded at 4 MiB, at most 32 sources), so the budget
+	// never cuts their discovery. The status reads, not declared, come last.
 	b.collectLocal(ctx, units, pids)
+	for i, p := range files {
+		data, err := readBundleLog(p, b.Since, b.Until, b.discover)
+		b.addSource(fmt.Sprintf("file-%03d.log", i+1), data, err, false)
+	}
 	b.collectStatus(ctx, s)
 	if err := b.write(dir); err != nil {
 		fmt.Fprintln(stderr, "cannot write bundle")
 		return 1
+	}
+	if b.Redaction == "not_proven" {
+		if *format == "json" {
+			_ = json.NewEncoder(stdout).Encode(map[string]any{"bundle_written": true, "complete": false, "redaction": "not_proven", "skipped": b.Skipped, "manifest": "manifest.json"})
+		} else {
+			named := b.Skipped
+			if len(named) > 8 {
+				named = append(append([]string(nil), named[:8]...), fmt.Sprintf("and %d more", len(b.Skipped)-8))
+			}
+			fmt.Fprintf(stdout, "bundle written; incomplete: redaction not proven (not read in time: %s); only manifest.json was written\n", strings.Join(named, ", "))
+		}
+		return 3
 	}
 	complete := true
 	for _, a := range b.Artifacts {
