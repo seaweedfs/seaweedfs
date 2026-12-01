@@ -87,16 +87,6 @@ func (s *LayoutStore) readOperationIndex(ctx context.Context) (operationIndex, e
 			return operationIndex{}, remoteErr(listErr, "snapshot operation index evidence")
 		}
 		if len(files) == 0 {
-			h, found, headErr := s.ReadHead(ctx)
-			if headErr != nil {
-				return operationIndex{}, headErr
-			}
-			if !found {
-				return operationIndex{}, layout.ErrHeadAbsent
-			}
-			if h.State == layout.StateDeleting || h.State == layout.StateDeleted {
-				return operationIndex{}, layout.ErrVolumeDeleting
-			}
 			return operationIndex{next: 1}, nil
 		}
 		// Another executor may have created the index and its receipt after
@@ -142,6 +132,18 @@ func (s *LayoutStore) readOperationIndex(ctx context.Context) (operationIndex, e
 // false means a concurrent index CAS won. Operational uncertainty is never
 // treated as a failed publication: the caller retries its same operation ID.
 func (s *LayoutStore) writeOperationIndex(ctx context.Context, previous uint64, idx operationIndex) (bool, error) {
+	if previous == 0 {
+		h, found, err := s.ReadHead(ctx)
+		if err != nil {
+			return false, err
+		}
+		if !found {
+			return false, layout.ErrHeadAbsent
+		}
+		if h.State == layout.StateDeleting || h.State == layout.StateDeleted {
+			return false, layout.ErrVolumeDeleting
+		}
+	}
 	if previous == ^uint64(0) {
 		return false, errors.New("chunkstore: operation index revision exhausted")
 	}

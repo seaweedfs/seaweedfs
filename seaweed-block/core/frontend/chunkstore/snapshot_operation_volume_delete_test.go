@@ -29,7 +29,7 @@ func TestSnapshotOperationVolumeDeleteEndsNamespace(t *testing.T) {
 	if err != nil || len(entries) != 0 {
 		t.Fatalf("operation namespace survived volume deletion: entries=%v err=%v", entries, err)
 	}
-	if _, err := s.ReadSnapshotOperationHandle(ctx, op.ID, op.Verb, op.Instance, op.Sequence); !errors.Is(err, layout.ErrVolumeDeleting) && !errors.Is(err, ErrSnapshotOperationRetired) {
+	if _, err := s.ReadSnapshotOperationHandle(ctx, op.ID, op.Verb, op.Instance, op.Sequence); !errors.Is(err, ErrSnapshotOperationIntent) {
 		t.Fatalf("deleted volume answered old operation: %v", err)
 	}
 	if _, _, err := s.CreateSnapshotOperation(ctx, "new", "create", "new", strings.Repeat("b", 64)); !errors.Is(err, layout.ErrVolumeDeleting) {
