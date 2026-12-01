@@ -26,6 +26,10 @@
 {{-     if and $https (gt (int $https) 0) }}
 {{-       $ports = append $ports $https }}
 {{-     end }}
+{{-     $mqBrokerPort := include "seaweedfs.allInOne.mqBrokerPort" . | int }}
+{{-     if gt $mqBrokerPort 0 }}
+{{-       $ports = append $ports $mqBrokerPort }}
+{{-     end }}
 {{-   end }}
 {{-   if .Values.allInOne.sftp.enabled }}
 {{-     $ports = append $ports (.Values.allInOne.sftp.port | default .Values.sftp.port) }}
@@ -62,6 +66,9 @@
 {{-     if and .Values.filer.s3.httpsPort (gt (int .Values.filer.s3.httpsPort) 0) }}
 {{-       $ports = append $ports .Values.filer.s3.httpsPort }}
 {{-     end }}
+{{-     if .Values.filer.s3.mqBrokerPort }}
+{{-       $ports = append $ports .Values.filer.s3.mqBrokerPort }}
+{{-     end }}
 {{-   end }}
 {{-   $targets = append $targets (dict "component" "filer" "ports" $ports) }}
 {{- end }}
@@ -75,6 +82,9 @@
 {{-   end }}
 {{-   if .Values.s3.lancePort }}
 {{-     $ports = append $ports .Values.s3.lancePort }}
+{{-   end }}
+{{-   if .Values.s3.mqBrokerPort }}
+{{-     $ports = append $ports .Values.s3.mqBrokerPort }}
 {{-   end }}
 {{-   if .Values.s3.metricsPort }}
 {{-     $ports = append $ports .Values.s3.metricsPort }}
