@@ -192,6 +192,39 @@ func TestReadFromDiskKeepsAFileStartingInTheStopSecond(t *testing.T) {
 	}
 }
 
+// A window from a leader with a slower clock is named no earlier than the file before
+// it, so it can sort after that file within the resume second's predecessors while
+// holding older messages; the earlier file's later messages are still read.
+func TestReadFromDiskResumesPastAClampedName(t *testing.T) {
+	second := time.Date(2026, 11, 30, 10, 0, 0, 0, time.UTC)
+	timeAttrs := func(minTs, maxTs time.Time, minOffset, maxOffset int64) map[string][]byte {
+		return map[string][]byte{
+			mq.ExtendedAttrTimestampMin: binary.BigEndian.AppendUint64(nil, uint64(minTs.UnixNano())),
+			mq.ExtendedAttrTimestampMax: binary.BigEndian.AppendUint64(nil, uint64(maxTs.UnixNano())),
+			mq.ExtendedAttrOffsetMin:    binary.BigEndian.AppendUint64(nil, uint64(minOffset)),
+			mq.ExtendedAttrOffsetMax:    binary.BigEndian.AppendUint64(nil, uint64(maxOffset)),
+		}
+	}
+	slow := second.Add(-time.Minute)
+	volume := serveChunks(t, map[string][]byte{
+		"/3,01": logChunk(t, second.UnixNano(), second.Add(4*time.Second).UnixNano()),
+		"/3,02": logChunk(t, slow.UnixNano()),
+	})
+	a := volume.file(topic.LogFileName(second, 0), "3,01")
+	a.Extended = timeAttrs(second, second.Add(4*time.Second), 0, 1)
+	b := volume.file(topic.LogFileName(second, 2), "3,02")
+	b.Extended = timeAttrs(slow, slow, 2, 2)
+	_, client := serveFiler(t, volume, a, b)
+
+	got := readTimestamps(t, testPartitionReader(client), log_buffer.NewMessagePosition(second.Add(2*time.Second).UnixNano(), -2), 0)
+	if want := []int64{second.Add(4 * time.Second).UnixNano()}; !slices.Equal(got, want) {
+		t.Errorf("resumed at 10:00:02, read %v, want %v", got, want)
+	}
+	if volume.fetchCount("3,02") != 0 {
+		t.Error("read a file whose messages all precede the resume point")
+	}
+}
+
 // Resuming inside a window must read the rest of the file that started before the
 // resume second, and nothing from files that ended before it.
 func TestReadFromDiskResumesInsideAnEarlierFile(t *testing.T) {

@@ -105,10 +105,18 @@ func logFileOffsets(entry *filer_pb.Entry) (minOffset, maxOffset int64, ok bool)
 // logFileStartsAfter reports whether a log file's first message is after stopTime. A name
 // can be later than that message; files recording no first message time were named by it.
 func logFileStartsAfter(entry *filer_pb.Entry, stopTime time.Time) bool {
-	if b := entry.Extended[mq.ExtendedAttrTimestampMin]; len(b) == 8 {
-		return int64(binary.BigEndian.Uint64(b)) > stopTime.UnixNano()
+	if firstTsNs, ok := logFileTsNs(entry, mq.ExtendedAttrTimestampMin); ok {
+		return firstTsNs > stopTime.UnixNano()
 	}
 	return topic.LogFileTimePrefix(entry.Name) > stopTime.UTC().Format(topic.TIME_FORMAT)
+}
+
+// logFileTsNs is the message time a log file records under key, if it records one.
+func logFileTsNs(entry *filer_pb.Entry, key string) (int64, bool) {
+	if b := entry.Extended[key]; len(b) == 8 {
+		return int64(binary.BigEndian.Uint64(b)), true
+	}
+	return 0, false
 }
 
 func GenLogOnDiskReadFunc(filerClient filer_pb.FilerClient, t topic.Topic, p topic.Partition) log_buffer.LogReadFromDiskFuncType {
@@ -310,10 +318,18 @@ func GenLogOnDiskReadFunc(filerClient filer_pb.FilerClient, t topic.Topic, p top
 					}
 					// If file doesn't have offset metadata, include it (might be old format)
 				} else if entry.Name < resumeFileName {
-					// of the files started before the resume second, only the last can still hold it
-					beforeResume = entry
-					return nil
-				} else if beforeResume != nil {
+					lastTsNs, recorded := logFileTsNs(entry, mq.ExtendedAttrTimestampMax)
+					if !recorded {
+						// such a file is named by its first message, so of these only the last can still hold the resume point
+						beforeResume = entry
+						return nil
+					}
+					// a name moved later bounds nothing, so its file's own last message decides
+					if lastTsNs < startTsNs {
+						return nil
+					}
+				}
+				if beforeResume != nil {
 					candidateFiles = append(candidateFiles, beforeResume)
 					beforeResume = nil
 				}

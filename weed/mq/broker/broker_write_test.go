@@ -152,7 +152,7 @@ func TestFlushWritesOneFencedFilePerWindow(t *testing.T) {
 	if len(written.Chunks) != 1 || written.Attributes.FileSize != written.Chunks[0].Size || written.Attributes.FileMode != 0644 {
 		t.Errorf("written entry %v", written)
 	}
-	for key, want := range map[string]uint64{mq.ExtendedAttrOffsetMin: 200, mq.ExtendedAttrOffsetMax: 399, mq.ExtendedAttrBufferStart: 200, mq.ExtendedAttrTimestampMin: uint64(start.UnixNano())} {
+	for key, want := range map[string]uint64{mq.ExtendedAttrOffsetMin: 200, mq.ExtendedAttrOffsetMax: 399, mq.ExtendedAttrBufferStart: 200, mq.ExtendedAttrTimestampMin: uint64(start.UnixNano()), mq.ExtendedAttrTimestampMax: uint64(start.Add(time.Second).UnixNano())} {
 		if got := written.Extended[key]; len(got) != 8 || binary.BigEndian.Uint64(got) != want {
 			t.Errorf("%s = %v, want %d", key, got, want)
 		}
@@ -234,7 +234,7 @@ func TestFlushStopsWhenTheFenceIsTaken(t *testing.T) {
 
 func TestFollowerCannotWriteWithoutAFence(t *testing.T) {
 	f, b := newFencingFiler(t)
-	err := b.writeLogFile(context.Background(), nil, topic.PartitionDir(fenceTestTopic, fenceTestPartition)+"/x", time.Now(), []byte("data"))
+	err := b.writeLogFile(context.Background(), nil, topic.PartitionDir(fenceTestTopic, fenceTestPartition)+"/x", time.Now(), time.Now(), []byte("data"))
 	if !errors.Is(err, errFenceLost) {
 		t.Fatalf("wrote without a fence: %v", err)
 	}

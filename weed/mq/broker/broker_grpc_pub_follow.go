@@ -97,6 +97,7 @@ func (b *MessageQueueBroker) takeOverPartition(t topic.Topic, p topic.Partition,
 	held = dropStored(held, highWaterMark-1)
 	if len(held) > 0 {
 		var data []byte
+		minTsNs, maxTsNs := held[0].TsNs, held[0].TsNs
 		for _, entry := range held {
 			encoded, err := entry.MarshalVT()
 			if err != nil {
@@ -105,11 +106,12 @@ func (b *MessageQueueBroker) takeOverPartition(t topic.Topic, p topic.Partition,
 			}
 			data = binary.BigEndian.AppendUint32(data, uint32(len(encoded)))
 			data = append(data, encoded...)
+			minTsNs, maxTsNs = min(minTsNs, entry.TsNs), max(maxTsNs, entry.TsNs)
 		}
 		first, last := held[0], held[len(held)-1]
-		startTime := time.Unix(0, first.TsNs).UTC()
+		startTime, stopTime := time.Unix(0, minTsNs).UTC(), time.Unix(0, maxTsNs).UTC()
 		targetFile := topic.PartitionDir(t, p) + "/" + topic.LogFileName(fence.LogFileTime(startTime), first.Offset)
-		if err := b.writeLogFile(ctx, fence, targetFile, startTime, data, first.Offset, last.Offset); err != nil {
+		if err := b.writeLogFile(ctx, fence, targetFile, startTime, stopTime, data, first.Offset, last.Offset); err != nil {
 			glog.Errorf("take over %v %v epoch %d: store offsets %d-%d: %v", t, p, init.Epoch, first.Offset, last.Offset, err)
 			return
 		}
