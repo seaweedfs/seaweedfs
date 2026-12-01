@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/hex"
 	"errors"
+	"math"
 	"os"
 	"sync"
 	"sync/atomic"
@@ -926,6 +927,35 @@ func (mc *MetaCache) ListDirectoryEntries(ctx context.Context, dirPath util.Full
 		mc.mapIdFromFilerToLocal(entry)
 		return eachEntryFunc(entry)
 	})
+}
+
+// LocalOnlyChildren returns, in name order, the children of dirPath that the
+// local store holds and a rebuild keeps (see SetPinnedChildFn): files this
+// mount created that are not on the filer yet. It covers the names after
+// startFileName and, unless stopFileName is empty, up to it. A listing read
+// through from the filer leaves them out; whether the directory is cached does
+// not matter.
+func (mc *MetaCache) LocalOnlyChildren(ctx context.Context, dirPath util.FullPath, startFileName, stopFileName string) ([]*filer.Entry, error) {
+	if mc.pinnedChildFn == nil {
+		return nil, nil
+	}
+	mc.RLock()
+	defer mc.RUnlock()
+	var children []*filer.Entry
+	_, err := mc.localStore.ListDirectoryEntries(ctx, dirPath, startFileName, false, math.MaxInt64, func(entry *filer.Entry) (bool, error) {
+		if stopFileName != "" && entry.Name() > stopFileName {
+			return false, nil
+		}
+		if entry.TtlSec > 0 && entry.Crtime.Add(time.Duration(entry.TtlSec)*time.Second).Before(time.Now()) {
+			return true, nil
+		}
+		if mc.pinnedChildFn(entry) {
+			mc.mapIdFromFilerToLocal(entry)
+			children = append(children, entry)
+		}
+		return true, nil
+	})
+	return children, err
 }
 
 func (mc *MetaCache) markOversized(dirPath util.FullPath) {

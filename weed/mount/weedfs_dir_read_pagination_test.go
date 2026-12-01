@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
+	"sort"
 	"testing"
 	"time"
 
@@ -424,4 +426,205 @@ func TestReadDirHandOverToTheFilerMidWalkSendsEachNameOnce(t *testing.T) {
 	if len(seen) != total {
 		t.Fatalf("listed %d distinct names (%d in all), want %d", len(seen), len(listed), total)
 	}
+}
+
+// listWholeDirectory lists dir through one handle in replies of at most
+// sinkLimit entries, calling afterReply after each, and returns the names in
+// listing order without "." and "..".
+func listWholeDirectory(t *testing.T, wfs *WFS, dir util.FullPath, sinkLimit int, afterReply func(reply int)) []string {
+	t.Helper()
+	dirInode, found := wfs.inodeToPath.GetInode(dir)
+	if !found {
+		t.Fatalf("no inode for %s", dir)
+	}
+	dhid, _ := wfs.AcquireDirectoryHandle()
+	defer wfs.ReleaseDirectoryHandle(dhid)
+
+	sink := &pagingSink{limit: sinkLimit}
+	var offset uint64
+	for reply := 0; reply < 100000; reply++ {
+		sink.round = 0
+		before := len(sink.names)
+		status := wfs.doReadDirectory(context.Background(), &fuse.ReadIn{
+			InHeader: fuse.InHeader{NodeId: dirInode},
+			Fh:       uint64(dhid),
+			Offset:   offset,
+			Size:     1 << 20,
+		}, sink, false)
+		if status != fuse.OK {
+			t.Fatalf("readdir: %v", status)
+		}
+		if afterReply != nil {
+			afterReply(reply)
+		}
+		if len(sink.names) == before || sink.lastOff <= offset {
+			break
+		}
+		offset = sink.lastOff
+	}
+	var names []string
+	for _, name := range sink.names {
+		if name != "." && name != ".." {
+			names = append(names, name)
+		}
+	}
+	return names
+}
+
+// requireListing fails unless got is want: every name once, in order.
+func requireListing(t *testing.T, got, want []string) {
+	t.Helper()
+	if slices.Equal(got, want) {
+		return
+	}
+	seen := map[string]int{}
+	for _, name := range got {
+		seen[name]++
+	}
+	var twice, missing []string
+	for name, count := range seen {
+		if count > 1 {
+			twice = append(twice, name)
+		}
+	}
+	for _, name := range want {
+		if seen[name] == 0 {
+			missing = append(missing, name)
+		}
+	}
+	sort.Strings(twice)
+	first := func(names []string) []string {
+		if len(names) > 5 {
+			return names[:5]
+		}
+		return names
+	}
+	t.Fatalf("listed %d names, want %d; listed more than once: %d %v; missing: %d %v", len(got), len(want), len(twice), first(twice), len(missing), first(missing))
+}
+
+// createUnflushed leaves dir/name as Create leaves a file before its first
+// flush: a placeholder in the local store, and an open handle with dirty
+// metadata.
+func createUnflushed(t *testing.T, wfs *WFS, dir util.FullPath, name string) {
+	t.Helper()
+	path := dir.Child(name)
+	now := time.Now()
+	inode := wfs.inodeToPath.Lookup(path, now.Unix(), false, false, 0, true)
+	entry := &filer_pb.Entry{
+		Name:       name,
+		Attributes: &filer_pb.FuseAttributes{FileMode: 0o644, Mtime: now.Unix(), Crtime: now.Unix(), Inode: inode},
+	}
+	if err := wfs.metaCache.InsertEntry(context.Background(), filer.FromPbEntry(string(dir), entry), 0); err != nil {
+		t.Fatalf("insert placeholder %s: %v", path, err)
+	}
+	fh, _, _, _ := wfs.fhMap.AcquireFileHandle(wfs, inode, entry, 0, 0)
+	fh.dirtyMetadata = true
+	t.Cleanup(fh.dirtyPages.Destroy)
+}
+
+// A directory read through from the filer lists the files this mount created
+// and has not flushed, as a cached listing does, though the filer has none of
+// them yet: each once and in name order, wherever it falls among the filer's
+// pages. One the filer has by now is listed once.
+func TestReadDirReadThroughListsUnflushedCreates(t *testing.T) {
+	dir := util.FullPath("/d")
+	var filerNames []string
+	for i := 0; i < 2500; i++ {
+		filerNames = append(filerNames, fmt.Sprintf("f%05d", i))
+	}
+	// Before the first page, right after a page's last name, inside a page, a
+	// name the filer has by now, and past the last page.
+	unflushed := []string{"a-new", "f00999x", "f01500x", "f02000", "z-new"}
+	want := append(append([]string{}, filerNames...), "a-new", "f00999x", "f01500x", "z-new")
+	sort.Strings(want)
+
+	for _, sinkLimit := range []int{64, 5000} {
+		t.Run(fmt.Sprintf("replies of %d", sinkLimit), func(t *testing.T) {
+			wfs := newPagingWFS(t, dir, nil, 0)
+			wfs.metaCache.SetPinnedChildFn(wfs.isLocalOnlyEntry)
+			startFakeFiler(t, wfs, &listingFilerServer{names: filerNames})
+			for _, name := range unflushed {
+				createUnflushed(t, wfs, dir, name)
+			}
+			// Too large to cache: listings read it through.
+			wfs.inodeToPath.MarkDirectoryReadThrough(dir, time.Now())
+			requireListing(t, listWholeDirectory(t, wfs, dir, sinkLimit, nil), want)
+		})
+	}
+}
+
+// The mount's root read through from the filer. The loader leaves out the
+// hidden system entries, etc and topics, so a full page from the filer that
+// held one came back short and was taken for the end of the directory.
+func TestReadDirReadThroughRootPastHiddenEntries(t *testing.T) {
+	root := util.FullPath("/")
+	var visible []string
+	for _, prefix := range []string{"d", "s", "u"} {
+		for i := 0; i < 500; i++ {
+			visible = append(visible, fmt.Sprintf("%s%04d", prefix, i))
+		}
+	}
+	// etc falls inside the first page of 1000, topics inside the second.
+	filerNames := append([]string{"etc", "topics"}, visible...)
+	sort.Strings(filerNames)
+
+	wfs := newPagingWFS(t, "/x", nil, 0)
+	startFakeFiler(t, wfs, &listingFilerServer{names: filerNames})
+	wfs.inodeToPath.MarkDirectoryReadThrough(root, time.Now())
+	requireListing(t, listWholeDirectory(t, wfs, root, 5000, nil), visible)
+}
+
+// A listing walking the cache hands over to the filer when a section of the
+// directory changed so much that refreshing it would list more than a
+// refresh may (ErrRefreshRangeTooLarge). That hand-over, too, resumed at the
+// request's offset and sent again the entries the cached walk had just put in
+// the reply.
+func TestReadDirHandOverOnOvergrownSectionSendsEachNameOnce(t *testing.T) {
+	ctx := context.Background()
+	dir := util.FullPath("/d")
+	var cached, filerNames, burst []string
+	for i := 0; i < 2000; i++ {
+		cached = append(cached, fmt.Sprintf("f%05d", i))
+	}
+	// Far more than one refresh may list.
+	for i := 0; i < 6000; i++ {
+		filerNames = append(filerNames, fmt.Sprintf("f%05d", i))
+	}
+	// Enough changes in one go to make a section stale.
+	for i := 0; i < 64; i++ {
+		burst = append(burst, fmt.Sprintf("g-%03d", i))
+	}
+	filerNames = append(filerNames, burst...)
+
+	wfs := newPagingWFS(t, dir, cached, 0)
+	startFakeFiler(t, wfs, &listingFilerServer{names: filerNames})
+	// One section over the directory, as a build of it leaves.
+	if err := wfs.metaCache.BeginDirectoryBuild(ctx, dir); err != nil {
+		t.Fatalf("begin build: %v", err)
+	}
+	if err := wfs.metaCache.CompleteDirectoryBuild(ctx, dir, 1000, nil); err != nil {
+		t.Fatalf("complete build: %v", err)
+	}
+
+	got := listWholeDirectory(t, wfs, dir, 64, func(reply int) {
+		if reply != 0 {
+			return
+		}
+		// After the first reply other clients create a burst of files: the
+		// section goes stale, and refreshing it would list too much.
+		for i, name := range burst {
+			resp := &filer_pb.SubscribeMetadataResponse{
+				Directory: string(dir),
+				EventNotification: &filer_pb.EventNotification{NewEntry: &filer_pb.Entry{
+					Name:       name,
+					Attributes: &filer_pb.FuseAttributes{Crtime: 1, Mtime: 1, FileMode: 0o100644, FileSize: 1},
+				}},
+				TsNs: 2000 + int64(i),
+			}
+			if err := wfs.metaCache.ApplyMetadataResponse(ctx, resp, meta_cache.SubscriberMetadataResponseApplyOptions); err != nil {
+				t.Fatalf("apply %s: %v", name, err)
+			}
+		}
+	})
+	requireListing(t, got, filerNames)
 }
