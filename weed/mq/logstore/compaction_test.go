@@ -437,12 +437,26 @@ func TestParquetReadResumesInsideAnEarlierFile(t *testing.T) {
 
 	// once from cold and once with the reader having listed the partition before
 	for range 2 {
-		if got, want := readParquetTimestamps(t, read, at(6), 0), []int64{at(9), at(7)}; !slices.Equal(got, want) {
+		if got, want := readParquetTimestamps(t, read, at(6), 0), []int64{at(7), at(9)}; !slices.Equal(got, want) {
 			t.Errorf("resumed at 6s, read %v, want %v", got, want)
 		}
 	}
-	if got, want := readParquetTimestamps(t, read, 1, at(8)), []int64{at(5), at(1), at(7)}; !slices.Equal(got, want) {
+	if got, want := readParquetTimestamps(t, read, 1, at(8)), []int64{at(1), at(5), at(7)}; !slices.Equal(got, want) {
 		t.Errorf("stopping at 8s read %v, want %v", got, want)
+	}
+
+	// a read stopped after one row resumes without skipping the other
+	var got []int64
+	position, isDone, err := read(log_buffer.NewMessagePosition(at(6), -2), 0, func(entry *filer_pb.LogEntry) (bool, error) {
+		got = append(got, entry.TsNs)
+		return true, nil
+	})
+	if err != nil || !isDone {
+		t.Fatalf("stopped read: done %v err %v", isDone, err)
+	}
+	got = append(got, readParquetTimestamps(t, read, position.Time.UnixNano(), 0)...)
+	if want := []int64{at(7), at(9)}; !slices.Equal(got, want) {
+		t.Errorf("stopped after one row and resumed, read %v, want %v", got, want)
 	}
 }
 

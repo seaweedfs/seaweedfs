@@ -1,10 +1,13 @@
 package logstore
 
 import (
+	"bytes"
+	"cmp"
 	"context"
 	"fmt"
 	"io"
 	"math"
+	"slices"
 	"strings"
 
 	"github.com/parquet-go/parquet-go"
@@ -138,6 +141,7 @@ func newParquetReader(filerClient filer_pb.FilerClient, t topic.Topic, p topic.P
 		}
 		// a row's offset is real only where the file records its range; -1 keeps it out of offset reads
 		hasOffsets := hasOffsetColumn && len(entry.Extended[mq.ExtendedAttrOffsetMin]) == 8
+		var eligible []*filer_pb.LogEntry
 		rows := make([]parquet.Row, 128)
 		for {
 			rowCount, readErr := parquetReader.ReadRows(rows)
@@ -150,7 +154,6 @@ func newParquetReader(filerClient filer_pb.FilerClient, t topic.Topic, p topic.P
 				if err != nil {
 					return processedTsNs, false, fmt.Errorf("ToRecordValue failed: %w", err)
 				}
-				// rows of windows flushed across a reload are not in time order
 				tsNs := recordValue.Fields[SW_COLUMN_NAME_TS].GetInt64Value()
 				if tsNs <= starTsNs || (stopTsNs != 0 && tsNs > stopTsNs) {
 					continue
@@ -165,15 +168,16 @@ func newParquetReader(filerClient filer_pb.FilerClient, t topic.Topic, p topic.P
 					continue
 				}
 
+				// rows are kept past the next ReadRows, which may reuse the bytes they point into
 				var data []byte
 				if isSchemaless {
-					data = recordValue.Fields[SW_COLUMN_NAME_VALUE].GetBytesValue()
+					data = bytes.Clone(recordValue.Fields[SW_COLUMN_NAME_VALUE].GetBytesValue())
 				} else if data, err = proto.Marshal(recordValue); err != nil {
 					return processedTsNs, false, fmt.Errorf("marshal record value: %w", err)
 				}
 
 				logEntry := &filer_pb.LogEntry{
-					Key:    recordValue.Fields[SW_COLUMN_NAME_KEY].GetBytesValue(),
+					Key:    bytes.Clone(recordValue.Fields[SW_COLUMN_NAME_KEY].GetBytesValue()),
 					TsNs:   tsNs,
 					Data:   data,
 					Offset: offset,
@@ -184,28 +188,32 @@ func newParquetReader(filerClient filer_pb.FilerClient, t topic.Topic, p topic.P
 					continue
 				}
 
-				// fmt.Printf(" parquet entry %s ts %v\n", string(logEntry.Key), time.Unix(0, logEntry.TsNs).UTC())
-
-				if isDone, err = eachLogEntryFn(logEntry); err != nil {
-					return processedTsNs, false, fmt.Errorf("process log entry %v: %w", logEntry, err)
-				}
-				processedTsNs = max(processedTsNs, tsNs)
-				if isDone {
-					return processedTsNs, true, nil
-				}
+				eligible = append(eligible, logEntry)
 			}
 
-			// Check for end conditions after processing rows
+			if readErr == io.EOF || (readErr == nil && rowCount == 0) {
+				break
+			}
 			if readErr != nil {
-				if readErr == io.EOF {
-					return processedTsNs, false, nil
-				}
-				return processedTsNs, false, readErr
-			}
-			if rowCount == 0 {
-				return processedTsNs, false, nil
+				return 0, false, readErr
 			}
 		}
+
+		// rows of windows flushed across a reload are not in time order; delivered in
+		// order, what a stopped read delivered is all of the file up to where it stopped
+		if !isOffsetBased {
+			slices.SortStableFunc(eligible, func(a, b *filer_pb.LogEntry) int { return cmp.Compare(a.TsNs, b.TsNs) })
+		}
+		for _, logEntry := range eligible {
+			if isDone, err = eachLogEntryFn(logEntry); err != nil {
+				return processedTsNs, false, fmt.Errorf("process log entry %v: %w", logEntry, err)
+			}
+			processedTsNs = max(processedTsNs, logEntry.TsNs)
+			if isDone {
+				return processedTsNs, true, nil
+			}
+		}
+		return processedTsNs, false, nil
 	}
 
 	index := &logFileIndex{}
@@ -256,14 +264,24 @@ func newParquetReader(filerClient filer_pb.FilerClient, t topic.Topic, p topic.P
 			sortByOffset(candidateFiles)
 		}
 		nextOffset := int64(-1)
+		lastDeliveredTsNs := startTsNs
 		deliver := func(logEntry *filer_pb.LogEntry) (bool, error) {
 			nextOffset = max(nextOffset, logEntry.Offset+1)
+			lastDeliveredTsNs = logEntry.TsNs
 			return eachLogEntryFn(logEntry)
 		}
-		for _, entry := range candidateFiles {
+		for i, entry := range candidateFiles {
 			var fileTsNs int64
 			fileTsNs, isDone, err = eachFileFn(entry, deliver, startTsNs, stopTsNs, startOffset, endOffset, isOffsetBased)
 			processedTsNs = max(processedTsNs, fileTsNs)
+			if !isOffsetBased && (err != nil || isDone) {
+				// a failed file may have delivered none of its rows
+				unread := candidateFiles[i+1:]
+				if err != nil {
+					unread = candidateFiles[i:]
+				}
+				return log_buffer.NewMessagePosition(stoppedReadTsNs(startTsNs, lastDeliveredTsNs, unread), -2), isDone, err
+			}
 			if err != nil || isDone {
 				break
 			}
