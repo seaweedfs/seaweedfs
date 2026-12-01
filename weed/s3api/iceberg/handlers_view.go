@@ -5,12 +5,13 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"os"
 	"path"
 	"strings"
+	"time"
 
 	"github.com/apache/iceberg-go"
 	"github.com/apache/iceberg-go/view"
+	"github.com/google/uuid"
 	"github.com/gorilla/mux"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
@@ -99,32 +100,9 @@ func (s *Server) handleCreateView(w http.ResponseWriter, r *http.Request) {
 	bucketARN := buildTableBucketARN(bucketName)
 	identityName := s3_constants.GetIdentityNameFromContext(r)
 
-	viewPath := path.Join(flattenNamespacePath(namespace), req.Name)
-	location := strings.TrimSuffix(req.Location, "/")
-	if location == "" {
-		if req.Properties != nil {
-			if warehouse := strings.TrimSuffix(req.Properties["warehouse"], "/"); warehouse != "" {
-				location = fmt.Sprintf("%s/%s", warehouse, viewPath)
-			}
-		}
-		if location == "" {
-			if warehouse := strings.TrimSuffix(os.Getenv("ICEBERG_WAREHOUSE"), "/"); warehouse != "" {
-				location = fmt.Sprintf("%s/%s", warehouse, viewPath)
-			}
-		}
-		if location == "" {
-			location = fmt.Sprintf("s3://%s/%s", bucketName, viewPath)
-		}
-	} else {
-		parsedBucket, parsedPath, err := parseS3Location(location)
-		if err != nil {
-			writeError(w, http.StatusBadRequest, "BadRequestException", "Invalid view location: "+err.Error())
-			return
-		}
-		if parsedPath == "" {
-			location = fmt.Sprintf("s3://%s/%s", parsedBucket, viewPath)
-		}
-	}
+	viewPath := path.Join(flattenNamespacePath(namespace), req.Name+"-"+uuid.NewString())
+	// a view holds only metadata files, so a client-named location is not used
+	location := placeNewEntry(bucketName, viewPath)
 
 	metadataBucket, metadataPath, err := parseS3Location(location)
 	if err != nil {
@@ -185,7 +163,7 @@ func (s *Server) handleCreateView(w http.ResponseWriter, r *http.Request) {
 	var createResp s3tables.CreateViewResponse
 	err = s.filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
 		mgrClient := s3tables.NewManagerClient(client)
-		return s.tablesManager.Execute(r.Context(), mgrClient, "CreateView", createReq, &createResp, identityName)
+		return s.tablesManager.Execute(s3tables.WithCatalogAssignedLocation(r.Context()), mgrClient, "CreateView", createReq, &createResp, identityName)
 	})
 	if err != nil {
 		if isViewAlreadyExists(err) {
@@ -202,27 +180,39 @@ func (s *Server) handleCreateView(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if createResp.MetadataLocation != metadataLocation {
+		// Another create registered the name first; answer with its view.
+		existsResp, existsErr := s.getView(r, namespace, req.Name)
+		if existsErr != nil {
+			writeError(w, http.StatusConflict, "AlreadyExistsException", fmt.Sprintf("View already exists: %s", req.Name))
+			return
+		}
+		result, buildErr := s.buildViewResponse(r, existsResp, bucketName, namespace, req.Name)
+		if buildErr != nil {
+			writeError(w, http.StatusInternalServerError, "InternalServerError", buildErr.Error())
+			return
+		}
+		writeLoadResult(w, http.StatusOK, result)
+		return
+	}
+
 	// Persist the metadata file only after the catalog registers the view, so a
 	// missing namespace or name collision fails before any bytes hit storage.
 	if err := s.saveMetadataFile(r.Context(), metadataBucket, metadataPath, metadataFileName, metadataBytes, false); err != nil {
 		// Roll back the registered view so it doesn't linger pointing at metadata
 		// that was never written.
-		if dropErr := s.dropView(r, namespace, req.Name); dropErr != nil {
+		if dropErr := s.dropView(r, namespace, req.Name, ""); dropErr != nil {
 			glog.V(1).Infof("Iceberg: failed to roll back view %s.%s after metadata write error: %v", flattenNamespacePath(namespace), req.Name, dropErr)
 		}
 		writeError(w, http.StatusInternalServerError, "InternalServerError", "Failed to save view metadata file: "+err.Error())
 		return
 	}
 
-	finalLocation := createResp.MetadataLocation
-	if finalLocation == "" {
-		finalLocation = metadataLocation
-	}
 	config, _ := s.buildFileIOConfig(r, location, func() bool {
 		return s.mayUpdateView(r, bucketName, namespace, req.Name)
 	})
 	writeLoadResult(w, http.StatusOK, ViewResponse{
-		MetadataLocation: finalLocation,
+		MetadataLocation: metadataLocation,
 		Metadata:         metadata,
 		Config:           config,
 	})
@@ -283,12 +273,15 @@ func (s *Server) handleDropView(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var storedMetadataLocation string
+	var storedMetadataLocation, storedVersionToken string
+	var storedCreatedAt time.Time
 	if getResp, err := s.getView(r, namespace, viewName); err == nil {
 		storedMetadataLocation = getResp.MetadataLocation
+		storedCreatedAt = getResp.CreatedAt
+		storedVersionToken = getResp.VersionToken
 	}
 
-	err := s.dropView(r, namespace, viewName)
+	err := s.dropView(r, namespace, viewName, storedVersionToken)
 	if err != nil {
 		if isViewNotFound(err) {
 			writeError(w, http.StatusNotFound, "NoSuchViewException", fmt.Sprintf("View does not exist: %s", viewName))
@@ -302,7 +295,10 @@ func (s *Server) handleDropView(w http.ResponseWriter, r *http.Request) {
 	if storedMetadataLocation != "" {
 		if viewLoc := tableLocationFromMetadataLocation(storedMetadataLocation); viewLoc != "" {
 			if dataBucket, dataPath, parseErr := parseS3Location(viewLoc); parseErr == nil {
-				if cleanupErr := s.cleanupStaleTableLocation(r.Context(), dataBucket, dataPath); cleanupErr != nil {
+				holdsFiles := func(client filer_pb.SeaweedFilerClient, dir string) (bool, error) {
+					return s3tables.ViewHoldsFiles(r.Context(), client, dir, storedCreatedAt)
+				}
+				if cleanupErr := s.cleanupStaleTableLocation(r.Context(), dataBucket, dataPath, holdsFiles); cleanupErr != nil {
 					glog.V(1).Infof("Iceberg: failed to purge dropped view location s3://%s/%s: %v", dataBucket, dataPath, cleanupErr)
 				}
 			}
@@ -313,11 +309,12 @@ func (s *Server) handleDropView(w http.ResponseWriter, r *http.Request) {
 }
 
 // dropView removes a view registration from the catalog.
-func (s *Server) dropView(r *http.Request, namespace []string, viewName string) error {
+func (s *Server) dropView(r *http.Request, namespace []string, viewName, versionToken string) error {
 	deleteReq := &s3tables.DeleteViewRequest{
 		TableBucketARN: buildTableBucketARN(getBucketFromPrefix(r)),
 		Namespace:      namespace,
 		Name:           viewName,
+		VersionToken:   versionToken,
 	}
 	identityName := s3_constants.GetIdentityNameFromContext(r)
 	return s.filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {

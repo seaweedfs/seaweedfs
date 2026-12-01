@@ -15,6 +15,9 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 )
 
 // Bucket policy metadata key for storing policies in filer.
@@ -112,10 +115,15 @@ func (s3a *S3ApiServer) PutBucketPolicyHandler(w http.ResponseWriter, r *http.Re
 		return
 	}
 
+	if !s3a.iam.untrackInFlight(r) {
+		return
+	}
 	// Store bucket policy
 	if err := s3a.setBucketPolicy(bucket, &policyDoc); err != nil {
 		if errors.Is(err, ErrBucketNotFound) {
 			s3err.WriteErrorResponse(w, r, s3err.ErrNoSuchBucket)
+		} else if errors.Is(err, errPublicPolicyBlocked) {
+			s3err.WriteErrorResponse(w, r, s3err.ErrAccessDenied)
 		} else {
 			glog.Errorf("Failed to store bucket policy for %s: %v", bucket, err)
 			s3err.WriteErrorResponse(w, r, s3err.ErrInternalError)
@@ -173,6 +181,9 @@ func (s3a *S3ApiServer) DeleteBucketPolicyHandler(w http.ResponseWriter, r *http
 		return
 	}
 
+	if !s3a.iam.untrackInFlight(r) {
+		return
+	}
 	// Delete bucket policy
 	if err := s3a.deleteBucketPolicy(bucket); err != nil {
 		if errors.Is(err, ErrBucketNotFound) {
@@ -250,37 +261,52 @@ func (s3a *S3ApiServer) setBucketPolicy(bucket string, policyDoc *policy_engine.
 	}
 
 	return s3a.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
-		// First, get the current entry to preserve other attributes
-		resp, err := filer_pb.LookupEntry(context.Background(), client, &filer_pb.LookupDirectoryEntryRequest{
-			Directory: s3a.bucketRoot(bucket),
-			Name:      bucket,
-		})
-		if err != nil {
-			if errors.Is(err, filer_pb.ErrNotFound) {
+		for attempt := 1; ; attempt++ {
+			// First, get the current entry to preserve other attributes
+			resp, err := filer_pb.LookupEntry(context.Background(), client, &filer_pb.LookupDirectoryEntryRequest{
+				Directory: s3a.bucketRoot(bucket),
+				Name:      bucket,
+			})
+			if err != nil {
+				if errors.Is(err, filer_pb.ErrNotFound) {
+					return fmt.Errorf("%w: %v", ErrBucketNotFound, err)
+				}
+				return err
+			}
+
+			entry := resp.Entry
+			if storedPublicAccessBlock(bucket, entry.Extended).blocksPublicPolicy() && isPublicPolicy(policyDoc) {
+				return errPublicPolicyBlocked
+			}
+			// The write lands only over the entry checked above, so neither a public
+			// access block nor any other bucket setting written since is lost.
+			expected := proto.Clone(entry).(*filer_pb.Entry)
+			if entry.Extended == nil {
+				entry.Extended = make(map[string][]byte)
+			}
+
+			// Set the bucket policy metadata
+			entry.Extended[BUCKET_POLICY_METADATA_KEY] = policyJSON
+
+			// Update the entry with new metadata; a bucket deleted between the
+			// lookup above and this write surfaces as a filer NotFound.
+			_, err = client.UpdateEntry(context.Background(), &filer_pb.UpdateEntryRequest{
+				Directory: s3a.bucketRoot(bucket),
+				Entry:     entry,
+				Condition: &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{{
+					Kind:          filer_pb.WriteCondition_IF_ENTRY_EQUAL,
+					ExpectedEntry: expected,
+				}}},
+			})
+			if status.Code(err) == codes.FailedPrecondition && attempt < 3 {
+				continue
+			}
+			if err != nil && isBucketNotFoundErr(err) {
 				return fmt.Errorf("%w: %v", ErrBucketNotFound, err)
 			}
+
 			return err
 		}
-
-		entry := resp.Entry
-		if entry.Extended == nil {
-			entry.Extended = make(map[string][]byte)
-		}
-
-		// Set the bucket policy metadata
-		entry.Extended[BUCKET_POLICY_METADATA_KEY] = policyJSON
-
-		// Update the entry with new metadata; a bucket deleted between the
-		// lookup above and this write surfaces as a filer NotFound.
-		_, err = client.UpdateEntry(context.Background(), &filer_pb.UpdateEntryRequest{
-			Directory: s3a.bucketRoot(bucket),
-			Entry:     entry,
-		})
-		if err != nil && isBucketNotFoundErr(err) {
-			return fmt.Errorf("%w: %v", ErrBucketNotFound, err)
-		}
-
-		return err
 	})
 }
 
@@ -479,13 +505,61 @@ func bucketPolicyMirrorOps(oldEntry, newEntry *filer_pb.Entry) (removeName, upda
 // GetPublicAccessBlockHandler Retrieves the PublicAccessBlock configuration for an S3 bucket
 // https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetPublicAccessBlock.html
 func (s3a *S3ApiServer) GetPublicAccessBlockHandler(w http.ResponseWriter, r *http.Request) {
-	s3err.WriteErrorResponse(w, r, s3err.ErrNotImplemented)
+	bucket, _ := s3_constants.GetBucketAndObject(r)
+	config, errCode := s3a.getBucketConfig(bucket)
+	if errCode != s3err.ErrNone {
+		s3err.WriteErrorResponse(w, r, errCode)
+		return
+	}
+	if config.PublicAccessBlock == nil {
+		s3err.WriteErrorResponse(w, r, s3err.ErrNoSuchPublicAccessBlockConfiguration)
+		return
+	}
+	response := *config.PublicAccessBlock
+	response.XMLNS = s3_constants.S3Namespace
+	writeSuccessResponseXML(w, r, response)
 }
 
+// PutPublicAccessBlockHandler https://docs.aws.amazon.com/AmazonS3/latest/API/API_PutPublicAccessBlock.html
 func (s3a *S3ApiServer) PutPublicAccessBlockHandler(w http.ResponseWriter, r *http.Request) {
-	s3err.WriteErrorResponse(w, r, s3err.ErrNotImplemented)
+	bucket, _ := s3_constants.GetBucketAndObject(r)
+	if err := s3a.checkBucket(r, bucket); err != s3err.ErrNone {
+		s3err.WriteErrorResponse(w, r, err)
+		return
+	}
+	body, err := readRequestBody(r, maxPublicAccessBlockConfigurationSize)
+	if err != nil {
+		if errors.Is(err, errRequestBodyTooLarge) {
+			s3err.WriteErrorResponse(w, r, s3err.ErrEntityTooLarge)
+			return
+		}
+		s3err.WriteErrorResponse(w, r, s3err.ErrInvalidRequest)
+		return
+	}
+	config, err := parsePublicAccessBlock(body)
+	if err != nil {
+		s3err.WriteErrorResponse(w, r, s3err.ErrMalformedXML)
+		return
+	}
+	if errCode := s3a.updateBucketConfig(bucket, func(bucketConfig *BucketConfig) error {
+		bucketConfig.PublicAccessBlock = config
+		return nil
+	}); errCode != s3err.ErrNone {
+		s3err.WriteErrorResponse(w, r, errCode)
+		return
+	}
+	writeSuccessResponseEmpty(w, r)
 }
 
+// DeletePublicAccessBlockHandler https://docs.aws.amazon.com/AmazonS3/latest/API/API_DeletePublicAccessBlock.html
 func (s3a *S3ApiServer) DeletePublicAccessBlockHandler(w http.ResponseWriter, r *http.Request) {
-	s3err.WriteErrorResponse(w, r, s3err.ErrNotImplemented)
+	bucket, _ := s3_constants.GetBucketAndObject(r)
+	if errCode := s3a.updateBucketConfig(bucket, func(bucketConfig *BucketConfig) error {
+		bucketConfig.PublicAccessBlock = nil
+		return nil
+	}); errCode != s3err.ErrNone {
+		s3err.WriteErrorResponse(w, r, errCode)
+		return
+	}
+	s3err.WriteEmptyResponse(w, r, http.StatusNoContent)
 }

@@ -42,6 +42,23 @@ type stubFilerStore struct {
 	kvDeleteErr     error
 	kvGetHook       func(key []byte)
 	deleteErrByPath map[string]error
+	updateErr       error
+	deleteFolderErr error
+	finds           int // FindEntry calls, for tests counting what a write reads
+}
+
+// findCount is how many times the store was read, since the last reset.
+func (s *stubFilerStore) findCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.finds
+}
+
+// resetFindCount starts the count of reads over.
+func (s *stubFilerStore) resetFindCount() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.finds = 0
 }
 
 func newStubFilerStore() *stubFilerStore {
@@ -90,6 +107,10 @@ func (s *stubFilerStore) KvGet(_ context.Context, key []byte) ([]byte, error) {
 	}
 	return append([]byte(nil), value...), nil
 }
+
+func (s *stubFilerStore) KvBatchGet(ctx context.Context, keys [][]byte) (map[string][]byte, error) {
+	return KvGetEach(ctx, s.KvGet, keys, 1)
+}
 func (s *stubFilerStore) KvDelete(_ context.Context, key []byte) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -102,6 +123,9 @@ func (s *stubFilerStore) KvDelete(_ context.Context, key []byte) error {
 func (s *stubFilerStore) DeleteFolderChildren(_ context.Context, dirPath util.FullPath) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.deleteFolderErr != nil {
+		return s.deleteFolderErr
+	}
 	prefix := string(dirPath) + "/"
 	for k := range s.entries {
 		if strings.HasPrefix(k, prefix) {
@@ -113,7 +137,7 @@ func (s *stubFilerStore) DeleteFolderChildren(_ context.Context, dirPath util.Fu
 func (s *stubFilerStore) listDirectoryChildNames(dirPath util.FullPath, startFileName string, includeStartFile bool, namePrefix string) []string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	dirPrefix := string(dirPath) + "/"
+	dirPrefix := strings.TrimSuffix(string(dirPath), "/") + "/"
 	var names []string
 	for k := range s.entries {
 		if !strings.HasPrefix(k, dirPrefix) {
@@ -140,7 +164,7 @@ func (s *stubFilerStore) getEntry(path string) *Entry {
 }
 func (s *stubFilerStore) ListDirectoryEntries(_ context.Context, dirPath util.FullPath, startFileName string, includeStartFile bool, limit int64, eachEntryFunc ListEachEntryFunc) (string, error) {
 	names := s.listDirectoryChildNames(dirPath, startFileName, includeStartFile, "")
-	dirPrefix := string(dirPath) + "/"
+	dirPrefix := strings.TrimSuffix(string(dirPath), "/") + "/"
 	lastFileName := ""
 	for i, name := range names {
 		if int64(i) >= limit {
@@ -160,7 +184,7 @@ func (s *stubFilerStore) ListDirectoryEntries(_ context.Context, dirPath util.Fu
 }
 func (s *stubFilerStore) ListDirectoryPrefixedEntries(_ context.Context, dirPath util.FullPath, startFileName string, includeStartFile bool, limit int64, prefix string, eachEntryFunc ListEachEntryFunc) (string, error) {
 	names := s.listDirectoryChildNames(dirPath, startFileName, includeStartFile, prefix)
-	dirPrefix := string(dirPath) + "/"
+	dirPrefix := strings.TrimSuffix(string(dirPath), "/") + "/"
 	lastFileName := ""
 	for i, name := range names {
 		if int64(i) >= limit {
@@ -185,20 +209,24 @@ func (s *stubFilerStore) InsertEntry(_ context.Context, entry *Entry) error {
 	if s.insertErr != nil {
 		return s.insertErr
 	}
-	s.entries[string(entry.FullPath)] = entry
+	s.entries[string(entry.FullPath)] = entry.ShallowClone()
 	return nil
 }
 
 func (s *stubFilerStore) UpdateEntry(_ context.Context, entry *Entry) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.entries[string(entry.FullPath)] = entry
+	if s.updateErr != nil {
+		return s.updateErr
+	}
+	s.entries[string(entry.FullPath)] = entry.ShallowClone()
 	return nil
 }
 
 func (s *stubFilerStore) FindEntry(_ context.Context, p util.FullPath) (*Entry, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.finds++
 	if s.findErr != nil {
 		return nil, s.findErr
 	}
@@ -206,7 +234,7 @@ func (s *stubFilerStore) FindEntry(_ context.Context, p util.FullPath) (*Entry, 
 		return nil, err
 	}
 	if e, ok := s.entries[string(p)]; ok {
-		return e, nil
+		return e.ShallowClone(), nil
 	}
 	return nil, filer_pb.ErrNotFound
 }
@@ -340,8 +368,11 @@ func newTestFiler(t *testing.T, store *stubFilerStore, rs *FilerRemoteStorage) *
 
 // registerStubMaker registers a stub RemoteStorageClientMaker for the given
 // type string and returns a cleanup function that restores the previous maker.
+// Both empty the client cache, so a rerun with the same configuration builds
+// a client from this stub instead of reusing the previous run's.
 func registerStubMaker(t *testing.T, storageType string, client remote_storage.RemoteStorageClient) func() {
 	t.Helper()
+	remote_storage.ResetRemoteStorageClients()
 	prev := remote_storage.RemoteStorageClientMakers[storageType]
 	remote_storage.RemoteStorageClientMakers[storageType] = &stubClientMaker{client: client}
 	return func() {
@@ -350,6 +381,7 @@ func registerStubMaker(t *testing.T, storageType string, client remote_storage.R
 		} else {
 			delete(remote_storage.RemoteStorageClientMakers, storageType)
 		}
+		remote_storage.ResetRemoteStorageClients()
 	}
 }
 
@@ -732,6 +764,48 @@ func TestMaybeLazyFetchFromRemote_ContextGuardPreventsRecursion(t *testing.T) {
 	require.NoError(t, err)
 	assert.Nil(t, entry)
 	assert.Equal(t, 0, countingStub.statCalls, "guard should prevent StatFile from being called")
+}
+
+func TestCreateEntry_SkipsTheLazyFetchInsideAStoreTransaction(t *testing.T) {
+	const storageType = "stub_lazy_tx"
+	countingStub := &countingRemoteClient{
+		stubRemoteClient: stubRemoteClient{
+			statResult: &filer_pb.RemoteEntry{RemoteMtime: 1, RemoteSize: 1},
+		},
+	}
+	f, store := newMountedTestFiler(t, storageType, countingStub, 0)
+	putDirEntry(store, "/buckets/mybucket/dir")
+	// the stub opens no transaction of its own; the filer marks it anyway
+	txCtx, err := f.BeginTransaction(context.Background())
+	require.NoError(t, err)
+
+	// a create inside the transaction: its lookup does not consult the
+	// remote, the entry is inserted as given
+	created := &Entry{FullPath: "/buckets/mybucket/dir/a.txt", Attr: Attr{Mode: 0644, Mtime: time.Now(), Crtime: time.Now()}}
+	require.NoError(t, f.CreateEntry(txCtx, created, nil, false, false, nil, false, f.MaxFilenameLength))
+	assert.Equal(t, 0, countingStub.statCalls, "a create inside a transaction must not consult the remote")
+	got, err := f.FindEntry(txCtx, "/buckets/mybucket/dir/a.txt")
+	require.NoError(t, err)
+	assert.False(t, got.IsInRemoteOnly())
+
+	// a read inside the transaction keeps the fetch: a target the filer only
+	// holds on the remote is still seen by a rename's target check
+	entry, err := f.FindEntry(txCtx, "/buckets/mybucket/dir/b.txt")
+	require.NoError(t, err)
+	require.NotNil(t, entry)
+	assert.True(t, entry.IsInRemoteOnly())
+	assert.NotZero(t, countingStub.statCalls)
+
+	// an exclusive create inside the transaction still sees the remote object
+	excl := &Entry{FullPath: "/buckets/mybucket/dir/c.txt", Attr: Attr{Mode: 0644, Mtime: time.Now(), Crtime: time.Now()}}
+	err = f.CreateEntry(txCtx, excl, nil, true, false, nil, false, f.MaxFilenameLength)
+	assert.ErrorIs(t, err, filer_pb.ErrEntryAlreadyExists)
+
+	// outside a transaction a create still consults the remote
+	statCalls := countingStub.statCalls
+	plain := &Entry{FullPath: "/buckets/mybucket/dir/d.txt", Attr: Attr{Mode: 0644, Mtime: time.Now(), Crtime: time.Now()}}
+	require.NoError(t, f.CreateEntry(context.Background(), plain, nil, false, false, nil, false, f.MaxFilenameLength))
+	assert.Greater(t, countingStub.statCalls, statCalls)
 }
 
 func TestMaybeLazyFetchFromRemote_GuardedClientRejectsEndpoint(t *testing.T) {

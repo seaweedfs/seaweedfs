@@ -50,6 +50,8 @@ var (
 	ErrBufferCorrupted = fmt.Errorf("log buffer is corrupted")
 	// ErrBufferStopped indicates that shutdown has closed write admission.
 	ErrBufferStopped = fmt.Errorf("log buffer is stopping")
+	// ErrOffsetOutOfRange is a read below the earliest offset still stored.
+	ErrOffsetOutOfRange = fmt.Errorf("offset out of range")
 )
 
 type dataToFlush struct {
@@ -173,6 +175,7 @@ type LogBuffer struct {
 	curWindowMaxOriginalTsNs int64 // max pre-bump ts in the open window, under the write lock
 	offset                   int64
 	bufferStartOffset        int64
+	logStartOffset           int64 // earliest offset still stored, raised as old files are purged
 	minOffset                int64
 	maxOffset                int64
 	flushInterval            time.Duration
@@ -194,8 +197,11 @@ type LogBuffer struct {
 	subscribers   map[string]*subscription // subscriberID -> shared notification channel
 	// Notified only when a flush lands, for readers that cannot act on an append
 	flushSubscribers map[string]*subscription
-	isStopping       *atomic.Bool
-	shutdownCh       chan struct{} // closed by ShutdownLogBuffer to wake blocked subscribers
+	// wakeFilters skip a subscriber's append wake-up when the entry's partition
+	// key cannot interest it; it still reads the entry on its next poll.
+	wakeFilters map[string]func(key []byte) bool
+	isStopping  *atomic.Bool
+	shutdownCh  chan struct{} // closed by ShutdownLogBuffer to wake blocked subscribers
 	// flushDroppedBytes counts bytes the flushFn gave up on during shutdown.
 	// loopFlush reads it after each window so an abandoned flush does not
 	// advance the flushed watermark or wake subscribers as if it had landed.
@@ -232,6 +238,7 @@ func NewLogBuffer(name string, flushInterval time.Duration, flushFn LogFlushFunc
 		notifyFn:         notifyFn,
 		subscribers:      make(map[string]*subscription),
 		flushSubscribers: make(map[string]*subscription),
+		wakeFilters:      make(map[string]func(key []byte) bool),
 		flushChan:        make(chan *dataToFlush, flushQueueDepth),
 		isStopping:       new(atomic.Bool),
 		shutdownCh:       make(chan struct{}),
@@ -259,6 +266,7 @@ func NewLogBuffer(name string, flushInterval time.Duration, flushFn LogFlushFunc
 type subscription struct {
 	notifyChan chan struct{}
 	refCount   int
+	wants      func(key []byte) bool
 }
 
 func registerSubscription(subscriptions map[string]*subscription, subscriberID string) chan struct{} {
@@ -292,7 +300,9 @@ func (logBuffer *LogBuffer) RegisterSubscriber(subscriberID string) chan struct{
 	logBuffer.subscribersMu.Lock()
 	defer logBuffer.subscribersMu.Unlock()
 
-	return registerSubscription(logBuffer.subscribers, subscriberID)
+	notifyChan := registerSubscription(logBuffer.subscribers, subscriberID)
+	logBuffer.subscribers[subscriberID].wants = logBuffer.wakeFilters[subscriberID]
+	return notifyChan
 }
 
 // UnregisterSubscriber removes a subscriber and closes its notification channel
@@ -374,23 +384,42 @@ func (logBuffer *LogBuffer) IsOffsetInMemory(offset int64) bool {
 	return false
 }
 
-// notifySubscribers sends notifications to all registered subscribers
-// Non-blocking: uses select with default to avoid blocking on full channels
-func (logBuffer *LogBuffer) notifySubscribers() {
+// SetSubscriberWakeFilter limits append wake-ups of the subscriber registered
+// as subscriberID to entries whose partition key satisfies wants; a nil wants
+// removes the filter. Flushes and keyless appends still wake every subscriber.
+func (logBuffer *LogBuffer) SetSubscriberWakeFilter(subscriberID string, wants func(key []byte) bool) {
+	logBuffer.subscribersMu.Lock()
+	defer logBuffer.subscribersMu.Unlock()
+
+	if wants == nil {
+		delete(logBuffer.wakeFilters, subscriberID)
+	} else {
+		logBuffer.wakeFilters[subscriberID] = wants
+	}
+	if sub, ok := logBuffer.subscribers[subscriberID]; ok {
+		sub.wants = wants
+	}
+}
+
+// NotifySubscribers wakes the subscribers interested in key, for entries that
+// also concern a key other than the partition key they were appended under.
+func (logBuffer *LogBuffer) NotifySubscribers(key []byte) {
+	logBuffer.notifySubscribers(key)
+}
+
+// notifySubscribers wakes the subscribers interested in key, or all of them
+// for an empty key. Non-blocking: a full channel already holds a wake-up.
+func (logBuffer *LogBuffer) notifySubscribers(key []byte) {
 	logBuffer.subscribersMu.RLock()
 	defer logBuffer.subscribersMu.RUnlock()
 
-	if len(logBuffer.subscribers) == 0 {
-		return // No subscribers, skip notification
-	}
-
 	for _, sub := range logBuffer.subscribers {
+		if len(key) > 0 && sub.wants != nil && !sub.wants(key) {
+			continue
+		}
 		select {
 		case sub.notifyChan <- struct{}{}:
-			// Notification sent successfully
 		default:
-			// Channel full - subscriber hasn't consumed previous notification yet
-			// This is OK because one notification is sufficient to wake the subscriber
 		}
 	}
 }
@@ -417,7 +446,7 @@ func (logBuffer *LogBuffer) InitializeOffsetFromExistingData(getHighestOffsetFn 
 
 	highestOffset, err := getHighestOffsetFn()
 	if err != nil {
-		return nil // Continue with offset 0 if we can't read existing data
+		return fmt.Errorf("read the highest stored offset: %w", err)
 	}
 
 	if highestOffset >= 0 {
@@ -444,7 +473,8 @@ func (logBuffer *LogBuffer) AddToBuffer(message *mq_pb.DataMessage) error {
 	return logBuffer.AddDataToBuffer(message.Key, message.Value, message.TsNs)
 }
 
-// AddLogEntryToBuffer directly adds a LogEntry to the buffer, preserving offset information
+// AddLogEntryToBuffer appends an entry. An entry with a negative Offset is given the
+// next offset; an assigned one is kept and moves the next offset past it.
 func (logBuffer *LogBuffer) AddLogEntryToBuffer(logEntry *filer_pb.LogEntry) error {
 	if len(logEntry.Data) > BufferSize {
 		logBuffer.flushBudget.waitForRoom(len(logEntry.Data))
@@ -468,7 +498,7 @@ func (logBuffer *LogBuffer) AddLogEntryToBuffer(logEntry *filer_pb.LogEntry) err
 				logBuffer.notifyFn()
 			}
 			// Notify all registered subscribers instantly (<1ms latency)
-			logBuffer.notifySubscribers()
+			logBuffer.notifySubscribers(logEntry.Key)
 		}
 	}()
 
@@ -486,6 +516,11 @@ func (logBuffer *LogBuffer) AddLogEntryToBuffer(logEntry *filer_pb.LogEntry) err
 		logBuffer.LastTsNs.Store(processingTsNs)
 	}
 
+	// A negative offset asks the buffer to assign the next one, in append order.
+	if logEntry.Offset < 0 {
+		logEntry.Offset = logBuffer.offset
+	}
+
 	// Size is computed without allocating; the entry is marshaled straight into
 	// the buffer below via MarshalToSizedBufferVT.
 	size := logEntry.SizeVT()
@@ -494,23 +529,6 @@ func (logBuffer *LogBuffer) AddLogEntryToBuffer(logEntry *filer_pb.LogEntry) err
 		logBuffer.startTime = ts
 		// Reset offset tracking for new buffer
 		logBuffer.hasOffsets = false
-	}
-
-	// Track offset ranges for Kafka integration
-	// Use >= 0 to include offset 0 (first message in a topic)
-	if logEntry.Offset >= 0 {
-		if !logBuffer.hasOffsets {
-			logBuffer.minOffset = logEntry.Offset
-			logBuffer.maxOffset = logEntry.Offset
-			logBuffer.hasOffsets = true
-		} else {
-			if logEntry.Offset < logBuffer.minOffset {
-				logBuffer.minOffset = logEntry.Offset
-			}
-			if logEntry.Offset > logBuffer.maxOffset {
-				logBuffer.maxOffset = logEntry.Offset
-			}
-		}
 	}
 
 	if logBuffer.startTime.Add(logBuffer.flushInterval).Before(ts) || len(logBuffer.buf)-logBuffer.pos < size+4 {
@@ -553,8 +571,25 @@ func (logBuffer *LogBuffer) AddLogEntryToBuffer(logEntry *filer_pb.LogEntry) err
 		logBuffer.curWindowMaxOriginalTsNs = originalTsNs
 	}
 
-	logBuffer.offset++
+	logBuffer.trackWindowOffset(logEntry.Offset)
+	if logEntry.Offset >= logBuffer.offset {
+		logBuffer.offset = logEntry.Offset + 1
+	}
 	return nil
+}
+
+// trackWindowOffset widens the current window's offset range. It runs after a
+// rollover has sealed the previous window, so each window claims only its own entries.
+func (logBuffer *LogBuffer) trackWindowOffset(offset int64) {
+	if offset < 0 {
+		return
+	}
+	if !logBuffer.hasOffsets {
+		logBuffer.minOffset, logBuffer.maxOffset, logBuffer.hasOffsets = offset, offset, true
+		return
+	}
+	logBuffer.minOffset = min(logBuffer.minOffset, offset)
+	logBuffer.maxOffset = max(logBuffer.maxOffset, offset)
 }
 
 func (logBuffer *LogBuffer) AddDataToBuffer(partitionKey, data []byte, processingTsNs int64) error {
@@ -607,7 +642,7 @@ func (logBuffer *LogBuffer) AddDataToBufferAndGetTs(partitionKey, data []byte, p
 				logBuffer.notifyFn()
 			}
 			// Notify all registered subscribers instantly (<1ms latency)
-			logBuffer.notifySubscribers()
+			logBuffer.notifySubscribers(partitionKey)
 		}
 	}()
 
@@ -634,21 +669,6 @@ func (logBuffer *LogBuffer) AddDataToBufferAndGetTs(partitionKey, data []byte, p
 		logBuffer.startTime = ts
 		// Reset offset tracking for new buffer
 		logBuffer.hasOffsets = false
-	}
-
-	// Track offset ranges for Kafka integration
-	// Track the current offset being written
-	if !logBuffer.hasOffsets {
-		logBuffer.minOffset = logBuffer.offset
-		logBuffer.maxOffset = logBuffer.offset
-		logBuffer.hasOffsets = true
-	} else {
-		if logBuffer.offset < logBuffer.minOffset {
-			logBuffer.minOffset = logBuffer.offset
-		}
-		if logBuffer.offset > logBuffer.maxOffset {
-			logBuffer.maxOffset = logBuffer.offset
-		}
 	}
 
 	if logBuffer.startTime.Add(logBuffer.flushInterval).Before(ts) || len(logBuffer.buf)-logBuffer.pos < size+4 {
@@ -691,6 +711,7 @@ func (logBuffer *LogBuffer) AddDataToBufferAndGetTs(partitionKey, data []byte, p
 		logBuffer.curWindowMaxOriginalTsNs = originalTsNs
 	}
 
+	logBuffer.trackWindowOffset(logEntry.Offset)
 	logBuffer.offset++
 	return logEntry.TsNs, nil
 }
@@ -775,6 +796,11 @@ func (logBuffer *LogBuffer) NoteFlushDropped(n int) {
 	logBuffer.flushDroppedBytes.Add(int64(n))
 }
 
+// GetLastFlushedOffset returns the highest offset a landed flush stored, or -1.
+func (logBuffer *LogBuffer) GetLastFlushedOffset() int64 {
+	return logBuffer.lastFlushedOffset.Load()
+}
+
 // IsAllFlushed returns true if all data in the buffer has been flushed, after calling ShutdownLogBuffer().
 func (logBuffer *LogBuffer) IsAllFlushed() bool {
 	return logBuffer.isAllFlushed
@@ -823,7 +849,7 @@ func (logBuffer *LogBuffer) loopFlush() {
 		if logBuffer.notifyFn != nil {
 			logBuffer.notifyFn()
 		}
-		logBuffer.notifySubscribers()
+		logBuffer.notifySubscribers(nil)
 		logBuffer.notifyFlushSubscribers()
 
 		// Signal completion if there's a callback channel
@@ -1051,9 +1077,7 @@ func (logBuffer *LogBuffer) SetLastFlushTsNs(ts int64) {
 }
 
 func (d *dataToFlush) releaseMemory() {
-	// Guard nil: mem.Free(nil) would put a zero-cap slice into the smallest slot
-	// pool, so a later Allocate could hand back nil and panic. Also makes a double
-	// release harmless.
+	// Clearing data makes a double release harmless.
 	if d.data != nil {
 		mem.Free(d.data)
 		d.data = nil

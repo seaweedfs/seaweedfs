@@ -262,6 +262,8 @@ message CreateEntryRequest {
     // Set on a create a filer forwarded to the entry's ring owner, so the owner
     // applies it locally instead of forwarding again. Clients leave it unset.
     bool is_moved = 8;
+    // The store write must be durable before the reply, as for ?fsync=true.
+    bool fsync = 9;
 }
 
 // WriteCondition is the precondition the filer evaluates against the existing
@@ -286,6 +288,7 @@ message WriteCondition {
         IF_EXTENDED_TIME_ELAPSED = 8; // fail if present and extended[ext_key] (unix seconds) is in the future
         IF_CHUNKS_EQUAL       = 9; // fail unless the stored chunk fid multiset equals fids (absent entry = no chunks)
         IF_ENTRY_EQUAL        = 10; // fail unless the stored entry equals expected_entry
+        IF_OBJECT_EXISTS      = 11; // fail if absent or a plain directory, one holding no object of its own (If-Match: * on a null version)
     }
     // Clause is one primitive comparison. IF_ETAG_MATCH holds when the current
     // entry's ETag equals any value in etags; IF_ETAG_NOT_MATCH holds when it
@@ -553,9 +556,15 @@ message AtomicRenameEntryRequest {
     // already exists. Lets a caller that authorized the rename without delete
     // access on an absent target stay safe if one is created concurrently.
     bool fail_if_target_exists = 6;
+    // Set on a rename forwarded to the source's write owner, so it is not
+    // forwarded again.
+    bool is_moved = 7;
 }
 
 message AtomicRenameEntryResponse {
+    // Set for a forwarded rename: the owner's metadata log position of
+    // the rename's last event.
+    int64 ts_ns = 1;
 }
 
 message StreamRenameEntryRequest {
@@ -564,6 +573,9 @@ message StreamRenameEntryRequest {
     string new_directory = 3;
     string new_name = 4;
     repeated int32 signatures = 5;
+    // Set on a rename forwarded to the source's write owner, so it is not
+    // forwarded again.
+    bool is_moved = 6;
 }
 message StreamRenameEntryResponse {
     string directory = 1;
@@ -678,6 +690,7 @@ message GetFilerConfigurationResponse {
     string filer_group = 13;
     int32 major_version = 14;
     int32 minor_version = 15;
+    string digest = 16; // "md5" or "sha256": the hash behind ETags and chunk digests
 }
 
 message SubscribeMetadataRequest {

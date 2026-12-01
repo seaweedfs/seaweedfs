@@ -2,7 +2,6 @@ package topic
 
 import (
 	"fmt"
-	"sync/atomic"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
@@ -10,66 +9,45 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
-// OffsetAssignmentFunc is a function type for assigning offsets to messages
-type OffsetAssignmentFunc func() (int64, error)
-
-// PublishWithOffset publishes a message with offset assignment
-// This method is used by the Kafka gateway integration for sequential offset assignment
-func (p *LocalPartition) PublishWithOffset(message *mq_pb.DataMessage, assignOffsetFn OffsetAssignmentFunc) (int64, error) {
-	// Assign offset for this message
-	offset, err := assignOffsetFn()
-	if err != nil {
-		return 0, fmt.Errorf("failed to assign offset: %w", err)
+// PublishWithOffset appends the message and returns the offset the buffer gave it.
+// On a replicated partition the entry is queued for the follower in offset order.
+func (p *LocalPartition) PublishWithOffset(message *mq_pb.DataMessage) (int64, error) {
+	p.publishMu.Lock()
+	if p.Replica != nil && p.Replica.Err() != nil {
+		// a broken pair stores nothing new; the publisher resends to the next pair
+		p.publishMu.Unlock()
+		return 0, p.Replica.Err()
 	}
-
-	// Add message to buffer with offset
-	err = p.addToBufferWithOffset(message, offset)
-	if err != nil {
-		return 0, fmt.Errorf("failed to add message to buffer: %w", err)
+	entry, err := p.addToBuffer(message)
+	if err == nil && p.Replica != nil {
+		err = p.Replica.Send(entry)
 	}
-
-	// Track publish activity for idle cleanup (consistent with Publish method)
+	p.publishMu.Unlock()
+	if err != nil {
+		return 0, err
+	}
 	p.UpdateActivity()
-
-	// Send to follower if needed (same logic as original Publish)
-	if p.publishFolloweMeStream != nil {
-		if followErr := p.publishFolloweMeStream.Send(&mq_pb.PublishFollowMeRequest{
-			Message: &mq_pb.PublishFollowMeRequest_Data{
-				Data: message,
-			},
-		}); followErr != nil {
-			return 0, fmt.Errorf("send to follower %s: %v", p.Follower, followErr)
-		}
-	} else {
-		atomic.StoreInt64(&p.AckTsNs, message.TsNs)
-	}
-
-	return offset, nil
+	return entry.Offset, nil
 }
 
-// addToBufferWithOffset adds a message to the log buffer with a pre-assigned offset
-func (p *LocalPartition) addToBufferWithOffset(message *mq_pb.DataMessage, offset int64) error {
-	// Ensure we have a timestamp
+// addToBuffer has the buffer assign the offset under its own lock, so offsets
+// stay in append order across publishers.
+func (p *LocalPartition) addToBuffer(message *mq_pb.DataMessage) (*filer_pb.LogEntry, error) {
 	processingTsNs := message.TsNs
 	if processingTsNs == 0 {
 		processingTsNs = time.Now().UnixNano()
 	}
-
-	// Build a LogEntry that preserves the assigned sequential offset
 	logEntry := &filer_pb.LogEntry{
 		TsNs:             processingTsNs,
 		PartitionKeyHash: util.HashToInt32(message.Key),
 		Data:             message.Value,
 		Key:              message.Key,
-		Offset:           offset,
+		Offset:           -1,
 	}
-
-	// Add the entry to the buffer in a way that preserves offset on disk and in-memory
 	if err := p.LogBuffer.AddLogEntryToBuffer(logEntry); err != nil {
-		return fmt.Errorf("failed to add log entry to buffer: %w", err)
+		return nil, fmt.Errorf("failed to add log entry to buffer: %w", err)
 	}
-
-	return nil
+	return logEntry, nil
 }
 
 // GetOffsetInfo returns offset information for this partition
@@ -83,10 +61,4 @@ func (p *LocalPartition) GetOffsetInfo() map[string]interface{} {
 		"buffer_name":           p.LogBuffer.GetName(),
 		"buffer_offset":         p.LogBuffer.GetOffset(),
 	}
-}
-
-// OffsetAwarePublisher wraps a LocalPartition with offset assignment capability
-type OffsetAwarePublisher struct {
-	partition      *LocalPartition
-	assignOffsetFn OffsetAssignmentFunc
 }

@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/gorilla/mux"
+	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -24,6 +25,7 @@ func TestAmbiguousSubresource(t *testing.T) {
 		"tagging=&versionId=abc",
 		"retention=&versionId=abc",
 		"uploadId=xyz&partNumber=3",
+		"part=&partNumber=3&uploadId=xyz",
 		"attributes=&partNumber=3&versionId=abc",
 		"versions=&prefix=a&delimiter=/",
 		"uploads=&prefix=a&x-id=CreateMultipartUpload",
@@ -47,6 +49,7 @@ func TestAmbiguousSubresource(t *testing.T) {
 		"policy=&cors=",
 		"delete=&policy=",
 		"uploads=&uploadId=xyz",
+		"part=&uploadId=xyz&tagging=",
 		"policy=&tagging=&cors=",
 		"list-type=2&ownershipControls=",
 		"list-type=2&tagging=",
@@ -114,10 +117,10 @@ func TestListTypeOwnershipControlsRejectedBeforeHandler(t *testing.T) {
 // authorizes as one operation while the router serves another.
 func TestRouteQueryKeysAreClassified(t *testing.T) {
 	// Action selects STS routes on the root router, id narrows a config
-	// subresource, partNumber accompanies uploadId; none select an S3
+	// subresource, part and partNumber accompany uploadId; none select an S3
 	// operation on their own.
 	modifiers := map[string]bool{
-		"Action": true, "id": true, "partNumber": true,
+		"Action": true, "id": true, "part": true, "partNumber": true,
 	}
 
 	router := mux.NewRouter()
@@ -139,4 +142,33 @@ func TestRouteQueryKeysAreClassified(t *testing.T) {
 		return nil
 	})
 	require.NoError(t, err)
+}
+
+// mux matches Queries() on the raw query, splitting pairs on ';', before any
+// router middleware runs, while handlers and the IAM resolver read the escaped
+// query. The server escapes ahead of the router so both see one operation.
+func TestSemicolonQueryRoutesAsAuthorized(t *testing.T) {
+	router := mux.NewRouter().SkipClean(true)
+	setupRoutingTestServer(t).registerRouter(router)
+	match := func(r *http.Request) *mux.Route {
+		var m mux.RouteMatch
+		require.True(t, router.Match(r, &m))
+		return m.Route
+	}
+	raw := func(query string) *mux.Route {
+		return match(httptest.NewRequest(http.MethodGet, "/bucket?"+query, nil))
+	}
+	escaped := func(query string) (route *mux.Route) {
+		util_http.EscapeSemicolonsInQuery(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			assert.False(t, r.URL.Query().Has("uploads"))
+			route = match(r)
+		})).ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/bucket?"+query, nil))
+		return route
+	}
+
+	uploads, listing := raw("uploads"), raw("x=1")
+	require.NotSame(t, uploads, listing)
+	assert.Same(t, uploads, raw("uploads;x=1"), "unescaped, mux reads the ';' pair as uploads")
+	assert.Same(t, listing, escaped("uploads;x=1"))
+	assert.Same(t, listing, escaped("x=1;uploads"))
 }

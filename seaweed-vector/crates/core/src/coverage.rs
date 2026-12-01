@@ -13,6 +13,8 @@ pub struct IndexCoverage {
     pub index_name: String,
     /// Physical index segments: the IndexMetadata deltas sharing the name.
     pub segments: usize,
+    /// IVF partitions of the largest segment.
+    pub partitions: usize,
     /// False when any delta of this index lacks a fragment bitmap: the index
     /// exists but which fragments it covers is unknown.
     pub coverage_known: bool,
@@ -28,6 +30,7 @@ pub async fn coverage(dataset: &Dataset, vector_column: &str) -> Result<Vec<Inde
         .field(vector_column)
         .with_context(|| format!("no such column {vector_column}"))?;
     let mut by_name: BTreeMap<String, Vec<Option<RoaringBitmap>>> = BTreeMap::new();
+    let mut partitions: BTreeMap<String, usize> = BTreeMap::new();
     for index in dataset.load_indices().await?.iter() {
         if index.fields != [field.id] {
             continue;
@@ -36,6 +39,9 @@ pub async fn coverage(dataset: &Dataset, vector_column: &str) -> Result<Vec<Inde
             .entry(index.name.clone())
             .or_default()
             .push(index.fragment_bitmap.clone());
+        let count = crate::index::segment_partitions(dataset, vector_column, &index.uuid).await?;
+        let most = partitions.entry(index.name.clone()).or_default();
+        *most = count.max(*most);
     }
     let all: RoaringBitmap = dataset.fragments().iter().map(|f| f.id as u32).collect();
     let mut out = Vec::new();
@@ -58,6 +64,7 @@ pub async fn coverage(dataset: &Dataset, vector_column: &str) -> Result<Vec<Inde
             }
         }
         out.push(IndexCoverage {
+            partitions: partitions.get(&name).copied().unwrap_or(0),
             index_name: name,
             segments: bitmaps.len(),
             coverage_known,
@@ -132,6 +139,7 @@ mod tests {
                 nprobes: Some(4),
                 index_segments: None,
                 fragments: None,
+                exact_match_limit: None,
             },
         )
         .await
@@ -139,6 +147,52 @@ mod tests {
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].key, "k64");
         assert!(hits[0].distance < 1e-6);
+    }
+
+    #[tokio::test]
+    async fn indexed_only_skips_new_rows_until_indexed_and_honors_deletes() {
+        let dir = TempDir::new().unwrap();
+        let mut dataset = indexed_dataset(&dir, &["a"; 64]).await;
+        append_dataset(&mut dataset, &[vec![9.0; DIM]], &["b"]).await;
+        let table = VectorTable::resolve(&dataset, None, None).unwrap();
+        let query = Query {
+            vector: vec![9.0; DIM],
+            k: 100,
+            filter: None,
+            postfilter: false,
+            distance: DistanceType::L2,
+            nprobes: Some(4),
+            index_segments: None,
+            fragments: None,
+            exact_match_limit: None,
+        };
+        let (hits, excluded) = crate::query::indexed_only(&dataset, &table, &query)
+            .await
+            .unwrap();
+        assert_eq!(excluded, 1);
+        assert_eq!(hits.len(), 64);
+        assert!(hits.iter().all(|h| h.key != "k64"));
+        dataset
+            .optimize_indices(&lance_index::optimize::OptimizeOptions::append())
+            .await
+            .unwrap();
+        let (hits, excluded) = crate::query::indexed_only(&dataset, &table, &query)
+            .await
+            .unwrap();
+        assert_eq!(excluded, 0);
+        assert_eq!(hits[0].key, "k64");
+        dataset.delete("key = 'k64'").await.unwrap();
+        let (hits, _) = crate::query::indexed_only(&dataset, &table, &query)
+            .await
+            .unwrap();
+        assert!(hits.iter().all(|h| h.key != "k64"));
+        let missing = write_dataset(&TempDir::new().unwrap(), &vectors(4, DIM), &["a"; 4]).await;
+        assert!(
+            crate::query::indexed_only(&missing, &table, &query)
+                .await
+                .unwrap_err()
+                .is::<crate::query::IndexedOnlyError>()
+        );
     }
 
     #[tokio::test]
@@ -160,6 +214,7 @@ mod tests {
             nprobes: Some(4),
             index_segments: None,
             fragments: None,
+            exact_match_limit: None,
         };
         let filtered = ann(&dataset, &table, &query).await.unwrap();
         let exact = flat(&dataset, &table, &query).await.unwrap();
@@ -197,6 +252,7 @@ mod tests {
                 nprobes: None,
                 index_segments: None,
                 fragments: None,
+                exact_match_limit: None,
             },
         )
         .await

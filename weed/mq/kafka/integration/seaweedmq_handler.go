@@ -88,7 +88,7 @@ func (h *SeaweedMQHandler) GetStoredRecords(ctx context.Context, topic string, p
 	seaweedRecords, err := brokerClient.FetchMessagesStateless(ctx, topic, partition, fromOffset, maxRecords, consumerGroup, consumerID)
 	if err != nil {
 		glog.Errorf("[FETCH-STATELESS] Failed to fetch records: %v", err)
-		return nil, fmt.Errorf("failed to fetch records: %v", err)
+		return nil, fmt.Errorf("failed to fetch records: %w", err)
 	}
 
 	glog.V(4).Infof("[FETCH-STATELESS] Fetched %d records", len(seaweedRecords))
@@ -247,7 +247,7 @@ func (h *SeaweedMQHandler) ProduceRecord(ctx context.Context, topic string, part
 	}
 
 	if publishErr != nil {
-		return 0, fmt.Errorf("failed to publish to SeaweedMQ: %v", publishErr)
+		return 0, fmt.Errorf("failed to publish to SeaweedMQ: %w", publishErr)
 	}
 
 	// SMQ should have generated and returned the offset - use it directly as the Kafka offset
@@ -284,7 +284,7 @@ func (h *SeaweedMQHandler) ProduceRecordValue(ctx context.Context, topic string,
 	}
 
 	if publishErr != nil {
-		return 0, fmt.Errorf("failed to publish RecordValue to SeaweedMQ: %v", publishErr)
+		return 0, fmt.Errorf("failed to publish RecordValue to SeaweedMQ: %w", publishErr)
 	}
 
 	// SMQ broker has assigned the offset - use it directly as the Kafka offset

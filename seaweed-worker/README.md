@@ -37,6 +37,9 @@ binary for the runner's platform, resolved from the version in `Cargo.lock`.
 
     cargo run -p weed-lance-worker -- --admin 127.0.0.1:12535
 
+Admin is all it needs, as with `weed worker`: every request admin sends names
+the filers, and the Lance Namespaces the S3 gateways serve.
+
 The admin's *HTTP* address is what an operator has; the gRPC port is derived
 from it the way the Go side does. Dialling the HTTP port fails as "frame with
 invalid size", which reads like a protocol bug rather than a wrong port.
@@ -89,16 +92,21 @@ running but is not going to do anything.
 
 ## Credentials
 
-The worker holds none. It asks the namespace to describe a table with
-`vend_credentials` and hands the `storage_options` that come back to lance. A
-gateway without STS configured vends no credentials at all, so `--access-key`
-and `--secret-key` supply a fallback; anything the namespace does vend wins over
-them.
+The worker holds no S3 credentials. The namespace tells it where a table is;
+its files are read and written on the cluster's filers, which admin names, and
+volume servers. What that takes comes from the same security.toml the weed processes use:
+`grpc.client` for the filers, `https.client` for volume servers under HTTPS,
+`jwt.signing.read.key` where volume reads are signed, and `s3.sse.kek` or
+`s3.sse.key` where a bucket encrypts with SSE-S3. Chunks are encrypted for the
+volume servers when the filer is (`weed filer -encryptVolumeData`), as the S3
+gateway's are.
 
-In a vector bucket's `vector` namespace the gateway vends write credentials only
-to a caller that proves it holds `jwt.filer_signing.key`. Pass that key with
-`--filer-signing-key` so compaction, cleanup and index builds can rewrite
-vector indexes.
+The namespace authenticates the worker by the cluster token it derives from
+`jwt.filer_signing.key`; the same key signs the admin stream when admin requires
+it. The worker reads it from where `weed worker` does: `WEED_JWT_FILER_SIGNING_KEY`,
+or `[jwt.filer_signing]` in the security.toml found in the working directory,
+`~/.seaweedfs`, `/usr/local/etc/seaweedfs` or `/etc/seaweedfs`.
+`--filer-signing-key` overrides both.
 
 ## State
 
@@ -110,7 +118,10 @@ All three jobs are implemented and tested end to end against a live gateway:
 
 `cargo test -p weed-lance-worker` runs them when `WEED_LANCE_NAMESPACE` names a
 live namespace and skips otherwise, the way the Go integration tests skip
-without Docker. Each test seeds the table it needs, including building a vector
+without Docker. A live namespace needs `WEED_FILER` naming its cluster's
+filer as the master lists it (`host:port.grpc`), and `WEED_JWT_FILER_SIGNING_KEY` (or security.toml) where the
+namespace authenticates cluster processes; the tests fail without the first
+and are refused without the second. Each test seeds the table it needs, including building a vector
 index and then appending rows outside it, so a run does not depend on what the
 previous one left behind — the first version of these did, and quietly stopped
 testing anything once it had done its job.

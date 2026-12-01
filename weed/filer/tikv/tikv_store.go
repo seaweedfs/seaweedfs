@@ -8,6 +8,7 @@ import (
 	"crypto/sha1"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"strings"
 	"time"
 
@@ -16,6 +17,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"github.com/tikv/client-go/v2/config"
+	tikverr "github.com/tikv/client-go/v2/error"
 	"github.com/tikv/client-go/v2/txnkv"
 )
 
@@ -87,11 +89,7 @@ func (store *TikvStore) InsertEntry(ctx context.Context, entry *filer.Entry) err
 	if err != nil {
 		return fmt.Errorf("encoding %s %+v: %v", entry.FullPath, entry.Attr, err)
 	}
-	txn, err := store.getTxn(ctx)
-	if err != nil {
-		return err
-	}
-	err = txn.RunInTxn(ctx, func(txn *txnkv.KVTxn) error {
+	err = store.runTxn(ctx, func(txn *txnkv.KVTxn) error {
 		return txn.Set(key, value)
 	})
 	if err != nil {
@@ -113,8 +111,8 @@ func (store *TikvStore) FindEntry(ctx context.Context, path util.FullPath) (*fil
 		return nil, err
 	}
 	var value []byte = nil
-	err = txn.RunInTxn(ctx, func(txn *txnkv.KVTxn) error {
-		val, err := txn.Get(ctx, key)
+	err = txn.RunInTxn(ctx, func(*txnkv.KVTxn) error {
+		val, err := txn.get(ctx, key)
 		if err == nil {
 			value = val
 		}
@@ -143,18 +141,41 @@ func (store *TikvStore) DeleteEntry(ctx context.Context, path util.FullPath) err
 	dir, name := path.DirAndName()
 	key := store.generateKey(dir, name)
 
-	txn, err := store.getTxn(ctx)
-	if err != nil {
-		return err
-	}
-
-	err = txn.RunInTxn(ctx, func(txn *txnkv.KVTxn) error {
+	err := store.runTxn(ctx, func(txn *txnkv.KVTxn) error {
 		return txn.Delete(key)
 	})
 	if err != nil {
 		return fmt.Errorf("delete %s : %v", path, err)
 	}
 	return nil
+}
+
+// deleteExpiredEntry reads the entry again in the deleting transaction, so a
+// replacement written since the listing read it is kept.
+func (store *TikvStore) deleteExpiredEntry(ctx context.Context, path util.FullPath) error {
+	dir, name := path.DirAndName()
+	key := store.generateKey(dir, name)
+	return store.runTxn(ctx, func(txn *txnkv.KVTxn) error {
+		value, err := txn.Get(ctx, key)
+		if isNotExists(err) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		entry := &filer.Entry{FullPath: path}
+		if err := entry.DecodeAttributesAndChunks(util.MaybeDecompressData(value)); err != nil {
+			return err
+		}
+		if !isLogicallyExpired(entry) {
+			return nil
+		}
+		return txn.Delete(key)
+	})
+}
+
+func isLogicallyExpired(entry *filer.Entry) bool {
+	return entry.TtlSec > 0 && entry.Crtime.Add(time.Duration(entry.TtlSec)*time.Second).Before(time.Now())
 }
 
 // ~ Entry APIs
@@ -216,26 +237,14 @@ func (store *TikvStore) DeleteFolderChildren(ctx context.Context, path util.Full
 }
 
 func (store *TikvStore) deleteBatch(ctx context.Context, keys [][]byte) error {
-	deleteTxn, err := store.getTxn(ctx)
-	if err != nil {
-		return err
-	}
-
-	if !deleteTxn.inContext {
-		defer func() { _ = deleteTxn.Rollback() }()
-	}
-
-	for _, key := range keys {
-		if err := deleteTxn.Delete(key); err != nil {
-			return err
+	return store.runTxn(ctx, func(txn *txnkv.KVTxn) error {
+		for _, key := range keys {
+			if err := txn.Delete(key); err != nil {
+				return err
+			}
 		}
-	}
-
-	if !deleteTxn.inContext {
-		return deleteTxn.Commit(ctx)
-	}
-
-	return nil
+		return nil
+	})
 }
 
 func (store *TikvStore) ListDirectoryEntries(ctx context.Context, dirPath util.FullPath, startFileName string, includeStartFile bool, limit int64, eachEntryFunc filer.ListEachEntryFunc) (string, error) {
@@ -269,13 +278,15 @@ func (store *TikvStore) ListDirectoryPrefixedEntries(ctx context.Context, dirPat
 			}
 			fileName := store.getNameFromKey(key)
 			if fileName == "" {
-				if err := iter.Next(); err != nil {
+				if nextErr := iter.Next(); nextErr != nil {
+					err = nextErr
 					break
 				}
 				continue
 			}
 			if fileName == startFileName && !includeStartFile {
-				if err := iter.Next(); err != nil {
+				if nextErr := iter.Next(); nextErr != nil {
+					err = nextErr
 					break
 				}
 				continue
@@ -299,17 +310,16 @@ func (store *TikvStore) ListDirectoryPrefixedEntries(ctx context.Context, dirPat
 			}
 
 			// Check TTL expiration before calling eachEntryFunc (similar to Redis stores)
-			if entry.TtlSec > 0 {
-				if entry.Crtime.Add(time.Duration(entry.TtlSec) * time.Second).Before(time.Now()) {
-					// Entry is expired, delete it and continue without counting toward limit
-					if deleteErr := store.DeleteEntry(ctx, entry.FullPath); deleteErr != nil {
-						glog.V(0).InfofCtx(ctx, "failed to delete expired entry %s: %v", entry.FullPath, deleteErr)
-					}
-					if err := iter.Next(); err != nil {
-						break
-					}
-					continue
+			if isLogicallyExpired(entry) {
+				// Entry is expired, delete it and continue without counting toward limit
+				if deleteErr := store.deleteExpiredEntry(ctx, entry.FullPath); deleteErr != nil {
+					glog.V(0).InfofCtx(ctx, "failed to delete expired entry %s: %v", entry.FullPath, deleteErr)
 				}
+				if nextErr := iter.Next(); nextErr != nil {
+					err = nextErr
+					break
+				}
+				continue
 			}
 
 			// Only increment counter for non-expired entries
@@ -364,9 +374,37 @@ func (store *TikvStore) BeginTransaction(ctx context.Context) (context.Context, 
 
 func (store *TikvStore) CommitTransaction(ctx context.Context) error {
 	if tx, ok := ctx.Value("tx").(*txnkv.KVTxn); ok {
-		return tx.Commit(context.Background())
+		return commitError(tx.Commit(context.Background()))
 	}
 	return nil
+}
+
+// IsolatesTransactions: every entry and KV call takes the transaction its
+// context carries (getTxn), and TiKV keeps a transaction's writes to itself
+// until its commit.
+func (store *TikvStore) IsolatesTransactions() bool {
+	return true
+}
+
+var _ filer.IsolatingTransactionStore = (*TikvStore)(nil)
+
+// RefusesConflictingCommits: the transactions are optimistic, and a commit
+// meets a write conflict (commitError) on a key another writer committed
+// after the transaction began.
+func (store *TikvStore) RefusesConflictingCommits() bool {
+	return true
+}
+
+var _ filer.ConflictRefusingStore = (*TikvStore)(nil)
+
+// commitError marks a write conflict as a transaction conflict: another writer
+// committed a key this optimistic transaction wrote after it began, so the
+// transaction can succeed when run again.
+func commitError(err error) error {
+	if tikverr.IsErrWriteConflict(err) {
+		return fmt.Errorf("%w: %w", filer.ErrTransactionConflict, err)
+	}
+	return err
 }
 
 func (store *TikvStore) RollbackTransaction(ctx context.Context) error {
@@ -396,6 +434,24 @@ func (w *TxnWrapper) RunInTxn(ctx context.Context, f func(txn *txnkv.KVTxn) erro
 	return err
 }
 
+// get reads key in the transaction. In a caller's transaction it reads a batch
+// of one: the client keeps batch-get answers, misses included, with the
+// transaction's snapshot, so a later read of the key does not ask TiKV again.
+func (w *TxnWrapper) get(ctx context.Context, key []byte) ([]byte, error) {
+	if !w.inContext {
+		return w.KVTxn.Get(ctx, key)
+	}
+	values, err := w.KVTxn.BatchGet(ctx, [][]byte{key})
+	if err != nil {
+		return nil, err
+	}
+	value, found := values[string(key)]
+	if !found {
+		return nil, tikverr.ErrNotExist
+	}
+	return value, nil
+}
+
 func (store *TikvStore) getTxn(ctx context.Context) (*TxnWrapper, error) {
 	if tx, ok := ctx.Value("tx").(*txnkv.KVTxn); ok {
 		return &TxnWrapper{tx, true}, nil
@@ -410,11 +466,56 @@ func (store *TikvStore) getTxn(ctx context.Context) (*TxnWrapper, error) {
 	return &TxnWrapper{txn, false}, nil
 }
 
+// writeConflictRetries bounds how many times a write that the store commits
+// itself is run again after a write conflict.
+const writeConflictRetries = 5
+
+// runTxn runs f in the transaction ctx carries, or in a new one that it
+// commits.
+//
+// TiKV transactions are optimistic: a commit fails with a write conflict when
+// another transaction committed one of its keys after it began, as when two
+// requests save or delete the same entry at the same moment. A transaction
+// the store began for this one write has stored nothing when that happens, so
+// the write is run again in a new transaction, which lands after the other
+// writer. A transaction carried by ctx is left alone: its owner commits it,
+// and only the owner can run all of it again.
+func (store *TikvStore) runTxn(ctx context.Context, f func(txn *txnkv.KVTxn) error) error {
+	return runOwnTxn(ctx, func() (bool, error) {
+		txn, err := store.getTxn(ctx)
+		if err != nil {
+			return false, err
+		}
+		return txn.inContext, txn.RunInTxn(ctx, f)
+	})
+}
+
+// runOwnTxn calls run until it succeeds, fails with anything other than a
+// write conflict, ran in the caller's transaction, or has been retried
+// writeConflictRetries times. The wait between runs doubles and is jittered
+// so that writers that collided do not collide again.
+func runOwnTxn(ctx context.Context, run func() (inContext bool, err error)) error {
+	for attempt := 0; ; attempt++ {
+		inContext, err := run()
+		if err == nil || inContext || attempt == writeConflictRetries || !tikverr.IsErrWriteConflict(err) {
+			return err
+		}
+		wait := time.Duration(1<<attempt) * time.Millisecond
+		select {
+		case <-ctx.Done():
+		case <-time.After(wait + rand.N(wait)):
+		}
+		if ctx.Err() != nil {
+			return err
+		}
+	}
+}
+
 // ~ Transaction Wrapper
 
 // Encoding Functions
 func hashToBytes(dir string) []byte {
-	h := sha1.New()
+	h := util.NewSha1()
 	io.WriteString(h, dir)
 	b := h.Sum(nil)
 	return b

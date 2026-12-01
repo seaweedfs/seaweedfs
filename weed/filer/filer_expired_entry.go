@@ -1,0 +1,83 @@
+package filer
+
+import (
+	"context"
+	"errors"
+	"time"
+
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/util"
+)
+
+// deleteExpiredEntry removes an entry a listing found expired. The row is
+// re-read under the lock writers take, so a replacement written after the
+// listing read the row is kept; a contended path is left to a later listing.
+func (f *Filer) deleteExpiredEntry(ctx context.Context, p util.FullPath) error {
+	if lt := f.EntryLockTable; lt != nil {
+		lock, acquired := lt.TryAcquireLock("deleteExpiredEntry", p, util.ExclusiveLock)
+		if !acquired {
+			return nil
+		}
+		defer lt.ReleaseLock(p, lock)
+	}
+	current, err := f.Store.FindEntry(ctx, p)
+	if err != nil {
+		if errors.Is(err, filer_pb.ErrNotFound) {
+			return nil
+		}
+		return err
+	}
+	if !current.IsExpireS3Enabled() {
+		_, err = f.deleteIfExpired(ctx, p)
+		return err
+	}
+	// Its remote delete and event would outlive a refused commit, so it is
+	// removed outside a transaction.
+	if ctx.Value(storeTransactionKey{}) != nil || current.IsDirectory() || current.TtlSec <= 0 ||
+		current.IsS3Versioning() || !current.GetS3ExpireTime().Before(time.Now()) {
+		return nil
+	}
+	return f.doDeleteEntryMetaAndData(ctx, current, true, false, nil)
+}
+
+// deleteIfExpired removes p's row if its TTL has passed, and reports whether
+// the store then holds nothing at p. On a store that refuses conflicting
+// commits the re-read and the delete share a transaction, so a replacement
+// written through another filer is kept.
+func (f *Filer) deleteIfExpired(ctx context.Context, p util.FullPath) (gone bool, err error) {
+	if !f.RefusesConflictingCommits(p) || ctx.Value(storeTransactionKey{}) != nil {
+		return f.deleteRowIfExpired(ctx, p)
+	}
+	txCtx, err := f.BeginTransaction(ctx)
+	if err != nil {
+		return false, err
+	}
+	if gone, err = f.deleteRowIfExpired(txCtx, p); err == nil {
+		err = f.CommitTransaction(txCtx)
+	}
+	if err != nil {
+		f.RollbackTransaction(txCtx)
+		if errors.Is(err, ErrTransactionConflict) {
+			return false, nil
+		}
+		return false, err
+	}
+	return gone, nil
+}
+
+func (f *Filer) deleteRowIfExpired(ctx context.Context, p util.FullPath) (gone bool, err error) {
+	current, err := f.Store.FindEntry(ctx, p)
+	if err != nil {
+		if errors.Is(err, filer_pb.ErrNotFound) {
+			return true, nil
+		}
+		return false, err
+	}
+	if current.IsDirectory() || current.TtlSec <= 0 || current.IsExpireS3Enabled() || !current.Crtime.Add(time.Duration(current.TtlSec)*time.Second).Before(time.Now()) {
+		return false, nil
+	}
+	if err := f.Store.DeleteOneEntry(ctx, current); err != nil {
+		return false, err
+	}
+	return true, nil
+}

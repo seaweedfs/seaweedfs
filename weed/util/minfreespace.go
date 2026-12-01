@@ -3,6 +3,7 @@ package util
 import (
 	"errors"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 
@@ -42,6 +43,38 @@ func (s MinFreeSpace) IsLow(freeBytes uint64, freePercent float32) (yes bool, de
 	}
 
 	return false, ""
+}
+
+// MinFreeSpaceReleaseMarginPercent is how far above the limit, in percent of
+// the disk, free space must climb before a low location is writable again.
+const MinFreeSpaceReleaseMarginPercent = 1
+
+// IsLowFrom is IsLow with memory: a location that was low stays low until free
+// space is MinFreeSpaceReleaseMarginPercent of the disk above the limit, so a
+// disk hovering at the limit does not flip read-only on every check.
+func (s MinFreeSpace) IsLowFrom(wasLow bool, freeBytes, totalBytes uint64, freePercent float32) (yes bool, desc string) {
+	yes, desc = s.IsLow(freeBytes, freePercent)
+	if !wasLow || yes {
+		return yes, desc
+	}
+	switch s.Type {
+	case AsPercent:
+		release := s.Percent + MinFreeSpaceReleaseMarginPercent
+		if freePercent < release {
+			return true, fmt.Sprintf("disk free %.2f%% >= required %.2f%% but still below %.2f%% needed to leave the low-disk state",
+				freePercent, s.Percent, release)
+		}
+	case AsBytes:
+		release := s.Bytes + totalBytes/100*MinFreeSpaceReleaseMarginPercent
+		if release < s.Bytes { // overflow
+			release = math.MaxUint64
+		}
+		if freeBytes < release {
+			return true, fmt.Sprintf("disk free %s >= required %s but still below %s needed to leave the low-disk state",
+				BytesToHumanReadable(freeBytes), BytesToHumanReadable(s.Bytes), BytesToHumanReadable(release))
+		}
+	}
+	return false, desc
 }
 
 func (s MinFreeSpace) AvailableSpace(freeBytes uint64, totalBytes uint64) uint64 {
@@ -89,7 +122,7 @@ var ErrMinFreeSpaceBadValue = errors.New("minFreeSpace is invalid")
 func ParseMinFreeSpace(s string) (*MinFreeSpace, error) {
 	s = strings.TrimSpace(s)
 	if percent, e := strconv.ParseFloat(s, 32); e == nil {
-		if percent < 0 || percent > 100 {
+		if math.IsNaN(percent) || percent < 0 || percent > 100 {
 			return nil, ErrMinFreeSpaceBadValue
 		}
 		return &MinFreeSpace{Type: AsPercent, Percent: float32(percent), Raw: s}, nil

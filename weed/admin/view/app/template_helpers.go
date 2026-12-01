@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // formatBytes converts bytes to human readable format
@@ -44,6 +45,15 @@ func formatNumber(num int64) string {
 	}
 
 	return result
+}
+
+// calculatePercent64 is calculatePercent for byte counts, which overflow
+// integer arithmetic once multiplied by 100.
+func calculatePercent64(current, max int64) int {
+	if max <= 0 {
+		return 0
+	}
+	return int(min(float64(current)/float64(max)*100, 100))
 }
 
 // calculatePercent calculates percentage for progress bars
@@ -88,4 +98,11 @@ func pluginLaneDescription(lane string) string {
 	default:
 		return "Default workers, scheduler state, queue, and execution flows."
 	}
+}
+
+func formatLastHeartbeat(t time.Time) string {
+	if t.IsZero() {
+		return "unknown"
+	}
+	return t.Format("2006-01-02 15:04:05")
 }

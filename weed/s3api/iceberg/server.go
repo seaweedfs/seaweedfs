@@ -47,9 +47,10 @@ type VendedCredentials struct {
 // CredentialVendor mints credentials limited to a single table's prefix for a
 // caller the catalog has already authenticated and authorized, read-only when
 // readOnly is set. A nil result with no error means the deployment has vending
-// switched off.
+// switched off. requestedSeconds > 0 asks for a session shorter than the
+// configured one (never longer); 0 keeps the configured lifetime.
 type CredentialVendor interface {
-	VendTableCredentials(ctx context.Context, principal, bucket, prefix string, readOnly bool) (*VendedCredentials, error)
+	VendTableCredentials(ctx context.Context, principal, bucket, prefix string, readOnly bool, requestedSeconds int64) (*VendedCredentials, error)
 }
 
 // Server implements the Iceberg REST Catalog API.
@@ -72,6 +73,14 @@ func NewServer(filerClient FilerClient, authenticator S3Authenticator) *Server {
 	// it — even if the full identity struct ever fails to reach the handler.
 	if authenticator != nil {
 		manager.SetDefaultAllow(authenticator.DefaultAllow())
+	}
+	if checker, ok := authenticator.(interface{ IsConfiguredAccountID(string) bool }); ok {
+		manager.SetLocalAccountChecker(checker.IsConfiguredAccountID)
+	}
+	if source, ok := authenticator.(interface {
+		TrustedOIDCIssuers(context.Context) []string
+	}); ok {
+		manager.SetTrustedIssuerSource(source.TrustedOIDCIssuers)
 	}
 	return &Server{
 		filerClient:   filerClient,

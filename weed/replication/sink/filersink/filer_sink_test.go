@@ -1,11 +1,36 @@
 package filersink
 
 import (
+	"context"
 	"errors"
 	"testing"
 
+	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 )
+
+func TestRespelledSourceChunkIsNeitherCopiedNorLeftBehind(t *testing.T) {
+	suffix := &filer_pb.FileChunk{FileId: "3,0c00000003_1", Offset: 0, Size: 4}
+	structured := &filer_pb.FileChunk{Fid: &filer_pb.FileId{VolumeId: 3, FileKey: 13, Cookie: 3}, Offset: 0, Size: 4}
+
+	deleted, added, err := compareChunks(context.Background(), nil, nil,
+		&filer_pb.Entry{Chunks: []*filer_pb.FileChunk{suffix}},
+		&filer_pb.Entry{Chunks: []*filer_pb.FileChunk{structured}})
+	if err != nil {
+		t.Fatalf("compareChunks: %v", err)
+	}
+	if len(deleted) != 0 || len(added) != 0 {
+		t.Fatalf("respelling: deleted %v, added %v; want neither", deleted, added)
+	}
+
+	replica := &filer_pb.FileChunk{FileId: "7,0100000001", SourceFileId: suffix.GetFileIdString(), Offset: 0, Size: 4}
+	if kept := filer.DoMinusChunksBySourceFileId([]*filer_pb.FileChunk{replica}, []*filer_pb.FileChunk{structured}); len(kept) != 0 {
+		t.Fatalf("replica copied under %q kept after the source dropped %q", replica.SourceFileId, structured.GetFileIdString())
+	}
+	if hasStaleBackupChunk(&filer_pb.Entry{Chunks: []*filer_pb.FileChunk{replica}}, &filer_pb.Entry{Chunks: []*filer_pb.FileChunk{structured}}) {
+		t.Fatalf("replica copied under %q reported stale against %q", replica.SourceFileId, structured.GetFileIdString())
+	}
+}
 
 // entry builds a file entry with the given mtime and size for the update-action
 // decision, which only looks at those two attributes.
@@ -108,7 +133,7 @@ func TestGetEntryMtimeNs(t *testing.T) {
 // onCorruptChunk must surface the error, not skip, when it can't confirm
 // supersession (no source filer here) — otherwise it could drop a live file.
 func TestOnCorruptChunkRefusesWhenSupersessionUnconfirmed(t *testing.T) {
-	fs := &FilerSink{} // filerSource nil => hasSourceNewerVersion is always false
+	fs := &FilerSink{} // filerSource nil => sourceMovedOn is always false
 	sentinel := errors.New("corrupt chunk: read 0 bytes, source says 107")
 
 	got := fs.onCorruptChunk("/buckets/x/config",
@@ -123,14 +148,14 @@ func TestOnCorruptChunkRefusesWhenSupersessionUnconfirmed(t *testing.T) {
 // onReplicateChunkError must NOT swallow a transient/partial replicate failure
 // (a volume-id lookup race or unretried manifest-chunk resolve during a write
 // burst) when it cannot confirm the source has moved on. Here filerSource is
-// nil, so hasSourceNewerVersion is always false — the "supersession unconfirmed"
+// nil, so sourceMovedOn is always false — the "supersession unconfirmed"
 // case. Returning nil would let the metadata subscription advance its offset
 // past an event whose file was never written, silently dropping it (the
 // filer.backup partial-landing bug). It must propagate so the offset stays put
-// and the event is reprocessed. Genuine source-404 (gone/superseded) skipping is
-// covered by TestSourceSupersedes, which gates the return-nil branch.
+// and the event is reprocessed. The gone or superseded skip is covered by
+// TestOnReplicateChunkErrorSkipsSupersededVersion.
 func TestOnReplicateChunkErrorPropagatesWhenSupersessionUnconfirmed(t *testing.T) {
-	fs := &FilerSink{} // filerSource nil => hasSourceNewerVersion always false
+	fs := &FilerSink{} // filerSource nil => sourceMovedOn always false
 	sentinel := errors.New("replicate manifest data chunks 7,02def: volume id 7 not found")
 
 	got := fs.onReplicateChunkError("/buckets/x/model.pt",

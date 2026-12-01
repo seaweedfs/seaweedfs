@@ -1,47 +1,65 @@
+use std::path::PathBuf;
+
 use anyhow::{Context, Result};
 use clap::Parser;
+use tokio_stream::wrappers::TcpListenerStream;
 use tonic::transport::Server;
-use tonic::transport::server::TcpIncoming;
-use weed_lance_worker::catalog::{NamespaceClient, SigningKey};
-use weed_lance_worker::dataset::FallbackOptions;
+use weed_lance_worker::cluster::Cluster;
+use weed_vector_server::memory::CacheSizes;
 use weed_vector_server::pb::vector::vector_service_server::VectorServiceServer;
 use weed_vector_server::read_cache::ReadCache;
+use weed_vector_server::security::Security;
 use weed_vector_server::service::VectorServer;
+use weed_vector_server::tls::{self, ServerTls};
+use weed_vector_server::{
+    master_client,
+    metrics::{self, Metrics},
+    observed::ObservedService,
+};
 
 /// The VectorService the S3 gateway fans vector calls out to.
 #[derive(Parser)]
 struct Args {
-    /// Lance Namespace base URL: the S3 gateway's Lance port (-s3.port.lance).
-    #[arg(
-        long,
-        env = "WEED_VECTOR_NAMESPACE",
-        default_value = "http://localhost:9101"
-    )]
-    namespace: String,
     /// gRPC listen address.
     #[arg(long, env = "WEED_VECTOR_LISTEN", default_value = "127.0.0.1:8090")]
     listen: String,
-    /// object_store option fallback for deployments that vend no credentials:
-    /// key=value, repeatable.
-    #[arg(long = "storage-option", alias = "storage.option", value_parser = parse_option)]
-    storage_options: Vec<(String, String)>,
-    /// Comma-separated master addresses to register this server with; the
-    /// gateway discovers it via ListClusterNodes(client_type=vector).
+    /// Address to register when it differs from the listen address.
+    #[arg(long, env = "WEED_VECTOR_ADVERTISE")]
+    advertise: Option<String>,
+    /// Comma-separated master addresses. The engine registers with them, so
+    /// the gateway finds it, and asks them for the filers it keeps tables
+    /// through.
     #[arg(long, alias = "master", env = "WEED_VECTOR_MASTERS")]
-    masters: Option<String>,
-    /// Memory for caching reads of write-once table files, in MiB; 0 disables.
-    #[arg(long, env = "WEED_VECTOR_READ_CACHE_MB", default_value_t = 512)]
-    read_cache_mb: u64,
-    /// The `jwt.filer_signing.key` of the cluster. The Lance namespace vends
-    /// credentials that write index data only to a caller holding it.
-    #[arg(long, env = "WEED_FILER_SIGNING_KEY")]
-    filer_signing_key: Option<String>,
-}
-
-fn parse_option(s: &str) -> Result<(String, String), String> {
-    s.split_once('=')
-        .map(|(k, v)| (k.to_string(), v.to_string()))
-        .ok_or_else(|| "expected key=value".to_string())
+    masters: String,
+    /// The filer group whose filers the engine keeps tables through.
+    #[arg(
+        long,
+        alias = "filer.group",
+        env = "WEED_VECTOR_FILER_GROUP",
+        default_value = ""
+    )]
+    filer_group: String,
+    /// The cluster's security.toml: [grpc.vector] for this server,
+    /// [grpc.client] for the masters and filers, https.client for volume
+    /// servers under HTTPS, jwt.signing.read.key for signed volume reads,
+    /// s3.sse.kek or s3.sse.key for SSE-S3 buckets. By default the file weed
+    /// processes find in ., ~/.seaweedfs and /etc/seaweedfs.
+    #[arg(long, env = "WEED_VECTOR_SECURITY_TOML")]
+    security_toml: Option<PathBuf>,
+    #[arg(
+        long,
+        alias = "metricsPort",
+        env = "WEED_VECTOR_METRICS_PORT",
+        default_value_t = 0
+    )]
+    metrics_port: u16,
+    #[arg(
+        long,
+        alias = "metricsIp",
+        env = "WEED_VECTOR_METRICS_IP",
+        default_value = "127.0.0.1"
+    )]
+    metrics_ip: String,
 }
 
 // weed tools take Go-style single-dash long flags; normalize_args converts
@@ -71,7 +89,13 @@ fn normalize_args(args: Vec<String>) -> Vec<String> {
 
 /// A wildcard listen address is not reachable for peers; derive the outbound
 /// IP toward the first master instead — the address the master sees anyway.
-fn advertised_addr(listen: &str, masters: &[String]) -> String {
+fn advertised_addr(listen: &str, masters: &[String], advertise: Option<&str>) -> String {
+    if let Some(address) = advertise
+        .map(str::trim)
+        .filter(|address| !address.is_empty())
+    {
+        return address.to_string();
+    }
     let Some((host, _)) = listen.rsplit_once(':') else {
         return listen.to_string();
     };
@@ -105,40 +129,135 @@ fn advertised_addr(listen: &str, masters: &[String]) -> String {
 async fn main() -> Result<()> {
     tracing_subscriber::fmt::init();
     let args = Args::parse_from(normalize_args(std::env::args().collect()));
+    let security = Security::load(args.security_toml.as_deref())?;
+    weed_lance_worker::tls::install_for_fips_mode(&security)?;
+    if let Some(path) = security.path() {
+        tracing::info!("security settings from {}", path.display());
+    }
+    let server_tls = security
+        .grpc_server_tls("grpc.vector")?
+        .map(ServerTls::load)
+        .transpose()?;
     // Bind before registering, so the master never lists an engine that is
     // about to exit because its port is taken.
-    let incoming = TcpIncoming::bind(args.listen.parse()?)
-        .with_context(|| format!("listen on {}", args.listen))?
-        .with_nodelay(Some(true));
-    if let Some(masters) = &args.masters {
-        let masters: Vec<String> = masters.split(',').map(|s| s.trim().to_string()).collect();
-        for master in &masters {
-            weed_vector_server::master_client::grpc_addr(master)?;
-        }
-        let advertise = advertised_addr(&args.listen, &masters);
-        tokio::spawn(weed_vector_server::master_client::keep_connected(
-            masters, advertise,
-        ));
+    let listener = tokio::net::TcpListener::bind(&args.listen)
+        .await
+        .with_context(|| format!("listen on {}", args.listen))?;
+    let cluster = Cluster::new(&args.masters, &args.filer_group, &security)?;
+    let reads = cluster.storage(&security).await?;
+    let (health, health_service) = tonic_health::server::health_reporter();
+    let metrics = Metrics::new()?.with_health(health);
+    metrics.set_connected(false).await;
+    let sizes = CacheSizes::detect();
+    tracing::info!(
+        "caching {} MiB of file reads, {} MiB of indexes, {} MiB of table metadata",
+        sizes.read >> 20,
+        sizes.index >> 20,
+        sizes.metadata >> 20
+    );
+    let cache = ReadCache::new(sizes.read).with_metrics(metrics.clone());
+    let service = VectorServer::new()
+        .with_lance_caches(sizes.index as usize, sizes.metadata as usize)
+        .with_storage(reads)
+        .with_read_cache(cache.clone());
+    if args.metrics_port > 0 {
+        let ip = args
+            .metrics_ip
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .parse::<std::net::IpAddr>()?;
+        let listener =
+            tokio::net::TcpListener::bind(std::net::SocketAddr::new(ip, args.metrics_port)).await?;
+        let metrics = metrics.clone();
+        tokio::spawn(async move {
+            if let Err(error) = metrics::serve_listener(metrics, listener, Some(cache)).await {
+                tracing::error!(%error, "vector metrics server stopped");
+            }
+        });
     }
-    let fallback: FallbackOptions = args.storage_options.into_iter().collect();
-    let signing_key = SigningKey::new(args.filer_signing_key);
-    let client = NamespaceClient::new(args.namespace.clone())
-        .with_fallback(&fallback)
-        .with_signing_key(signing_key.as_ref());
-    let mut service = VectorServer::new(client, fallback);
-    if args.read_cache_mb > 0 {
-        service = service.with_read_cache(ReadCache::new(args.read_cache_mb << 20));
-    }
-    tracing::info!(namespace = %args.namespace, listen = %args.listen, "weed-vector");
-    Server::builder()
+    tracing::info!(
+        listen = %args.listen,
+        "weed-vector; serving gRPC {}, dialing masters {}",
+        match &server_tls {
+            Some(tls) if tls.files().allowed_common_names.is_empty()
+                && tls.files().allowed_wildcard_domain.is_empty() =>
+                "over TLS with client certificates required",
+            Some(_) => "over TLS with allowed client certificates required",
+            None => "in plaintext",
+        },
+        if cluster.master_tls.is_some() { "over TLS" } else { "in plaintext" },
+    );
+    // Registered only now, with storage connected and the listener bound,
+    // so the gateway never finds an engine that cannot serve yet.
+    let advertise = advertised_addr(&args.listen, &cluster.masters, args.advertise.as_deref());
+    tokio::spawn(master_client::keep_connected(
+        cluster.masters.clone(),
+        advertise,
+        args.filer_group.clone(),
+        args.metrics_port,
+        cluster.master_tls.clone(),
+        metrics.clone(),
+    ));
+    let router = Server::builder()
+        .add_service(health_service)
         // Match the gateway's 1 GiB cap — put batches over the tonic 4 MiB
         // default otherwise get rejected before they reach the handler.
         .add_service(
-            VectorServiceServer::new(service)
-                .max_decoding_message_size(1 << 30)
-                .max_encoding_message_size(1 << 30),
-        )
-        .serve_with_incoming(incoming)
-        .await?;
+            VectorServiceServer::new(ObservedService {
+                inner: service,
+                metrics,
+            })
+            .max_decoding_message_size(1 << 30)
+            .max_encoding_message_size(1 << 30),
+        );
+    match server_tls {
+        Some(tls) => {
+            tokio::spawn(tls.clone().refresh(tls::refresh_interval()));
+            router.serve_with_incoming(tls.incoming(listener)).await?;
+        }
+        None => {
+            router
+                .serve_with_incoming(TcpListenerStream::new(listener))
+                .await?
+        }
+    }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_empty_advertise_uses_the_listen_address() {
+        for value in [None, Some(""), Some("  ")] {
+            assert_eq!(
+                advertised_addr("127.0.0.1:8090", &[], value),
+                "127.0.0.1:8090"
+            );
+        }
+        assert_eq!(
+            advertised_addr("127.0.0.1:8090", &[], Some("vector.example:8090")),
+            "vector.example:8090"
+        );
+    }
+
+    #[test]
+    fn the_catalog_flags_are_gone() {
+        let parse = |extra: &[&str]| {
+            let mut argv = vec!["weed-vector", "-master", "m:9333"];
+            argv.extend_from_slice(extra);
+            Args::try_parse_from(normalize_args(argv.into_iter().map(String::from).collect()))
+        };
+        assert_eq!(parse(&[]).unwrap().masters, "m:9333");
+        // The gateway resolves every table it sends; the engine has no
+        // catalog to name or authenticate to.
+        assert!(parse(&["--namespace", "http://localhost:9101"]).is_err());
+        assert!(parse(&["-filer-signing-key", "k"]).is_err());
+    }
+
+    #[test]
+    fn the_masters_are_required() {
+        assert!(Args::try_parse_from(["weed-vector"]).is_err());
+    }
 }

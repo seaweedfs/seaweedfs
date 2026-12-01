@@ -45,7 +45,8 @@ func ResolveS3Action(r *http.Request, baseAction string, bucket string, object s
 		s3_constants.ACTION_GET_OBJECT_LEGAL_HOLD,
 		s3_constants.ACTION_PUT_OBJECT_LEGAL_HOLD,
 		s3_constants.ACTION_GET_BUCKET_OBJECT_LOCK_CONFIG,
-		s3_constants.ACTION_PUT_BUCKET_OBJECT_LOCK_CONFIG:
+		s3_constants.ACTION_PUT_BUCKET_OBJECT_LOCK_CONFIG,
+		s3_constants.ACTION_GET_INCOMPLETE_UPLOAD:
 		return mapBaseActionToS3Format(baseAction)
 	}
 
@@ -109,6 +110,10 @@ var bucketQueryActions = map[string]map[string]string{
 		http.MethodGet: s3_constants.S3_ACTION_GET_BUCKET_NOTIFICATION,
 		http.MethodPut: s3_constants.S3_ACTION_PUT_BUCKET_NOTIFICATION,
 	},
+	"accelerate": {
+		http.MethodGet: s3_constants.S3_ACTION_GET_BUCKET_ACCELERATE,
+		http.MethodPut: s3_constants.S3_ACTION_PUT_BUCKET_ACCELERATE,
+	},
 	"object-lock": {
 		http.MethodGet: s3_constants.S3_ACTION_GET_BUCKET_OBJECT_LOCK,
 		http.MethodPut: s3_constants.S3_ACTION_PUT_BUCKET_OBJECT_LOCK,
@@ -151,6 +156,9 @@ func resolveFromQueryParameters(query url.Values, method string, hasObject bool)
 		case http.MethodDelete:
 			return s3_constants.S3_ACTION_ABORT_MULTIPART
 		case http.MethodGet:
+			if query.Has("part") {
+				return s3_constants.S3_ACTION_GET_OBJECT
+			}
 			return s3_constants.S3_ACTION_LIST_PARTS
 		}
 	}
@@ -238,7 +246,7 @@ func resolveFromQueryParameters(query url.Values, method string, hasObject bool)
 
 	// Versioning operations - distinguish between versionId (specific version) and versions (list versions)
 	// versionId: Used to access/delete a specific version of an object (e.g., GET /bucket/key?versionId=xyz)
-	if query.Has("versionId") {
+	if query.Get("versionId") != "" {
 		if hasObject {
 			switch method {
 			case http.MethodGet, http.MethodHead:
@@ -413,6 +421,8 @@ func mapBaseActionToS3Format(baseAction string) string {
 		return s3_constants.S3_ACTION_BYPASS_GOVERNANCE
 	case s3_constants.ACTION_GET_OBJECT_RETENTION:
 		return s3_constants.S3_ACTION_GET_OBJECT_RETENTION
+	case s3_constants.ACTION_GET_INCOMPLETE_UPLOAD:
+		return s3_constants.S3_ACTION_GET_INCOMPLETE_UPLOAD
 	case s3_constants.ACTION_PUT_OBJECT_RETENTION:
 		return s3_constants.S3_ACTION_PUT_OBJECT_RETENTION
 	case s3_constants.ACTION_GET_OBJECT_LEGAL_HOLD:
@@ -427,6 +437,12 @@ func mapBaseActionToS3Format(baseAction string) string {
 		return s3_constants.S3_ACTION_PUT_BUCKET_POLICY
 	case s3_constants.ACTION_DELETE_BUCKET_POLICY:
 		return s3_constants.S3_ACTION_DELETE_BUCKET_POLICY
+	case s3_constants.ACTION_PUT_BUCKET_CORS:
+		return s3_constants.S3_ACTION_PUT_BUCKET_CORS
+	case s3_constants.ACTION_DELETE_BUCKET_CORS:
+		return s3_constants.S3_ACTION_DELETE_BUCKET_CORS
+	case s3_constants.ACTION_PUT_BUCKET_VERSIONING:
+		return s3_constants.S3_ACTION_PUT_BUCKET_VERSIONING
 	case s3_constants.ACTION_PUT_BUCKET_QUOTA:
 		return s3_constants.S3_ACTION_PUT_BUCKET_QUOTA
 	case s3_constants.ACTION_GET_BUCKET_QUOTA:

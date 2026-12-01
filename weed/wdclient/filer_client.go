@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"math/rand"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -18,6 +19,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
+	"github.com/seaweedfs/seaweedfs/weed/security"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
@@ -49,6 +51,7 @@ type FilerClient struct {
 	peerUpdates        uint64                        // pushed filer updates applied; protected by filerAddressesMu
 	deferredLeaves     map[pb.ServerAddress]struct{} // leaves suppressed while the filer was the last known; protected by filerAddressesMu
 	grpcDialOption     grpc.DialOption
+	tokenSource        security.FilerTokenSource
 	urlPreference      UrlPreference
 	grpcTimeout        time.Duration
 	cacheSize          int           // Number of historical vidMap snapshots to keep
@@ -65,7 +68,22 @@ type FilerClient struct {
 	discoveryInterval  time.Duration // How often to refresh filer list from master
 	stopDiscovery      chan struct{} // Signal to stop discovery goroutine
 	closeDiscoveryOnce sync.Once     // Ensures discovery channel is closed at most once
+
+	// Home filer: the filer this client returns to whenever it is healthy,
+	// e.g. the local filer of an embedded S3 gateway. Empty means no home.
+	homeFiler pb.ServerAddress
+	now       func() time.Time // clock; nil means time.Now
+
+	homeMu         sync.Mutex    // serializes current-filer switches with the fields below
+	homeBackoff    time.Duration // wait after leaving home before returning to it
+	homeEligibleAt time.Time     // home is not returned to before this time
+	lastReturnHome time.Time     // when the client last returned home
 }
+
+const (
+	homeBackoffCap = 5 * time.Minute  // ceiling of the return-to-home backoff
+	homeHoldReset  = 10 * time.Minute // a return that holds this long resets the backoff
+)
 
 // filerVolumeProvider implements VolumeLocationProvider by querying filer
 // Supports multiple filer addresses with automatic failover
@@ -88,6 +106,14 @@ type FilerClientOption struct {
 	MasterClient      *MasterClient // Optional: enables filer discovery from master
 	FilerGroup        string        // Optional: filer group name for discovery (required if MasterClient is set)
 	DiscoveryInterval time.Duration // Optional: how often to refresh filer list (0 = use default of 5 minutes)
+
+	// HomeFiler, when set, is preferred whenever it is healthy: after a failover
+	// the client returns to it once its circuit breaker resets, backing off if it
+	// keeps failing. Embedded S3 gateways set it to their local filer.
+	HomeFiler pb.ServerAddress
+	// FilerTokenSource supplies per-call authorization for filer RPCs. A nil
+	// value preserves the existing anonymous behavior.
+	FilerTokenSource security.FilerTokenSource
 }
 
 // NewFilerClient creates a new client that queries filer(s) for volume locations
@@ -109,6 +135,8 @@ func NewFilerClient(filerAddresses []pb.ServerAddress, grpcDialOption grpc.DialO
 	retryBackoffFactor := 1.5        // Default: 1.5x backoff multiplier
 	var masterClient *MasterClient
 	var filerGroup string
+	var homeFiler pb.ServerAddress
+	var tokenSource security.FilerTokenSource
 	discoveryInterval := 5 * time.Minute // Default: refresh every 5 minutes
 
 	// Override with provided options
@@ -138,6 +166,10 @@ func NewFilerClient(filerAddresses []pb.ServerAddress, grpcDialOption grpc.DialO
 		if opt.RetryBackoffFactor > 0 {
 			retryBackoffFactor = opt.RetryBackoffFactor
 		}
+		homeFiler = opt.HomeFiler
+		if opt.FilerTokenSource != nil {
+			tokenSource = opt.FilerTokenSource
+		}
 		if opt.MasterClient != nil {
 			masterClient = opt.MasterClient
 			filerGroup = opt.FilerGroup
@@ -158,6 +190,7 @@ func NewFilerClient(filerAddresses []pb.ServerAddress, grpcDialOption grpc.DialO
 		filerIndex:         0,
 		filerHealth:        health,
 		grpcDialOption:     grpcDialOption,
+		tokenSource:        tokenSource,
 		urlPreference:      urlPref,
 		grpcTimeout:        grpcTimeout,
 		cacheSize:          cacheSize,
@@ -170,6 +203,9 @@ func NewFilerClient(filerAddresses []pb.ServerAddress, grpcDialOption grpc.DialO
 		masterClient:       masterClient,
 		filerGroup:         filerGroup,
 		discoveryInterval:  discoveryInterval,
+		homeFiler:          homeFiler,
+		now:                time.Now,
+		homeBackoff:        resetTimeout,
 	}
 
 	// Start filer discovery if master client is configured
@@ -201,13 +237,66 @@ func (fc *FilerClient) GetCurrentFiler() pb.ServerAddress {
 		return ""
 	}
 
-	// Get current index (atomically updated on successful operations)
-	index := atomic.LoadInt32(&fc.filerIndex)
-	if index >= int32(len(fc.filerAddresses)) {
-		index = 0
-	}
+	return fc.filerAddresses[fc.currentIndexPreferHomeLocked()]
+}
 
-	return fc.filerAddresses[index]
+// currentIndexPreferHomeLocked returns the index to use next: the home filer
+// when the current one is not home and home is eligible again (switching to
+// it), else the current filer. The caller holds filerAddressesMu.
+func (fc *FilerClient) currentIndexPreferHomeLocked() int32 {
+	index := fc.loadIndexLocked()
+	if index < 0 {
+		return 0
+	}
+	home := fc.homeIndexLocked()
+	if home < 0 || home == index {
+		return index
+	}
+	fc.homeMu.Lock()
+	defer fc.homeMu.Unlock()
+	if index = fc.loadIndexLocked(); index < 0 {
+		return 0
+	}
+	if index != home && fc.homeEligibleLocked(home) {
+		fc.moveCurrentIndexLocked(fc.filerAddresses[index], home, switchReturnHome)
+		return home
+	}
+	return index
+}
+
+// homeIndexLocked returns the position of the home filer in the list, or -1
+// when there is no home or it is not listed. The caller holds filerAddressesMu.
+func (fc *FilerClient) homeIndexLocked() int32 {
+	if fc.homeFiler == "" {
+		return -1
+	}
+	for i, f := range fc.filerAddresses {
+		if sameFiler(f, fc.homeFiler) {
+			return int32(i)
+		}
+	}
+	return -1
+}
+
+// homeEligibleLocked reports whether the client may return to the home filer
+// at index home: it is listed, its circuit breaker is closed or due for a
+// re-check, and the return backoff has passed. The caller holds
+// filerAddressesMu and homeMu.
+func (fc *FilerClient) homeEligibleLocked(home int32) bool {
+	if home < 0 || int(home) >= len(fc.filerHealth) {
+		return false
+	}
+	if fc.shouldSkipUnhealthyFilerWithHealth(fc.filerHealth[home]) {
+		return false
+	}
+	return !fc.clock().Before(fc.homeEligibleAt)
+}
+
+func (fc *FilerClient) clock() time.Time {
+	if fc.now == nil {
+		return time.Now()
+	}
+	return fc.now()
 }
 
 // GetAllFilers returns a snapshot of all filer addresses
@@ -228,14 +317,45 @@ func (fc *FilerClient) SetCurrentFiler(addr pb.ServerAddress) {
 	fc.filerAddressesMu.RLock()
 	defer fc.filerAddressesMu.RUnlock()
 
-	// Find the index of the specified filer address
-	for i, filer := range fc.filerAddresses {
-		if filer == addr {
-			atomic.StoreInt32(&fc.filerIndex, int32(i))
+	if cur := fc.loadIndexLocked(); cur >= 0 {
+		fc.switchCurrentFilerLocked(fc.filerAddresses[cur], addr, switchFailover)
+	}
+}
+
+// SwitchCurrentFiler moves the client from `from` to `to` after a failover, but
+// only while `from` is still the current filer. A caller that picked `from`
+// before another request switched the client (for example back to its home
+// filer) holds a stale view, and acting on it would undo that switch.
+func (fc *FilerClient) SwitchCurrentFiler(from, to pb.ServerAddress) {
+	fc.filerAddressesMu.RLock()
+	defer fc.filerAddressesMu.RUnlock()
+	fc.switchCurrentFilerLocked(from, to, switchFailover)
+}
+
+// switchCurrentFilerLocked switches from `from` to `to` if `from` is current.
+// The caller holds filerAddressesMu (read or write).
+func (fc *FilerClient) switchCurrentFilerLocked(from, to pb.ServerAddress, reason string) {
+	fc.homeMu.Lock()
+	defer fc.homeMu.Unlock()
+	cur := fc.loadIndexLocked()
+	if cur < 0 || !sameFiler(fc.filerAddresses[cur], from) {
+		return
+	}
+	for i, f := range fc.filerAddresses {
+		if sameFiler(f, to) {
+			fc.moveCurrentIndexLocked(fc.filerAddresses[cur], int32(i), reason)
 			return
 		}
 	}
-	// If address not found, leave index unchanged
+}
+
+// loadIndexLocked returns the current index, or -1 when it is out of range.
+func (fc *FilerClient) loadIndexLocked() int32 {
+	i := atomic.LoadInt32(&fc.filerIndex)
+	if i < 0 || i >= int32(len(fc.filerAddresses)) {
+		return -1
+	}
+	return i
 }
 
 // ShouldSkipUnhealthyFiler checks if a filer address should be skipped based on health tracking
@@ -246,7 +366,7 @@ func (fc *FilerClient) ShouldSkipUnhealthyFiler(addr pb.ServerAddress) bool {
 
 	// Find the health for this filer address
 	for i, filer := range fc.filerAddresses {
-		if filer == addr {
+		if filerKey(filer) == filerKey(addr) {
 			if i < len(fc.filerHealth) {
 				return fc.shouldSkipUnhealthyFilerWithHealth(fc.filerHealth[i])
 			}
@@ -264,7 +384,7 @@ func (fc *FilerClient) RecordFilerSuccess(addr pb.ServerAddress) {
 
 	// Find the health for this filer address
 	for i, filer := range fc.filerAddresses {
-		if filer == addr {
+		if filerKey(filer) == filerKey(addr) {
 			if i < len(fc.filerHealth) {
 				fc.recordFilerSuccessWithHealth(fc.filerHealth[i])
 			}
@@ -280,7 +400,7 @@ func (fc *FilerClient) RecordFilerFailure(addr pb.ServerAddress) {
 
 	// Find the health for this filer address
 	for i, filer := range fc.filerAddresses {
-		if filer == addr {
+		if filerKey(filer) == filerKey(addr) {
 			if i < len(fc.filerHealth) {
 				fc.recordFilerFailureWithHealth(fc.filerHealth[i])
 			}
@@ -413,12 +533,16 @@ func (fc *FilerClient) OnPeerUpdate(update *master_pb.ClusterNodeUpdate, _ time.
 	fc.filerAddressesMu.Lock()
 	defer fc.filerAddressesMu.Unlock()
 
+	changed := false
 	filers := make(map[pb.ServerAddress]struct{}, len(fc.filerAddresses)+1)
 	for _, f := range fc.filerAddresses {
+		if f != addr && filerKey(f) == filerKey(addr) {
+			f = addr
+			changed = true
+		}
 		filers[f] = struct{}{}
 	}
 
-	changed := false
 	if update.IsAdd {
 		// A rejoin cancels its deferred leave; bumping the generation keeps an
 		// in-flight snapshot that lacks the rejoined filer from pruning it.
@@ -461,29 +585,59 @@ func (fc *FilerClient) OnPeerUpdate(update *master_pb.ClusterNodeUpdate, _ time.
 	fc.applyDiscoveredFilersLocked(filers)
 }
 
+// filerKey identifies a filer regardless of whether its address carries the
+// gRPC port explicitly (host:port.grpcPort) or implies it (host:port).
+func filerKey(addr pb.ServerAddress) string {
+	return addr.ToGrpcAddress()
+}
+
 func (fc *FilerClient) applyDiscoveredFilersLocked(discoveredFilers map[pb.ServerAddress]struct{}) {
-	existingFilers := make(map[pb.ServerAddress]struct{}, len(fc.filerAddresses))
-	for _, f := range fc.filerAddresses {
-		existingFilers[f] = struct{}{}
+	discovered := make(map[string]pb.ServerAddress, len(discoveredFilers))
+	for addr := range discoveredFilers {
+		k := filerKey(addr)
+		if prev, dup := discovered[k]; !dup || addr > prev {
+			discovered[k] = addr
+		}
+	}
+
+	// Survivors take the discovered address form and keep their health counters.
+	changed := false
+	kept := make(map[string]struct{}, len(fc.filerAddresses))
+	var removedFilers []pb.ServerAddress
+	newAddresses := make([]pb.ServerAddress, 0, len(discovered))
+	newHealth := make([]*filerHealth, 0, len(discovered))
+	for i, f := range fc.filerAddresses {
+		k := filerKey(f)
+		addr, found := discovered[k]
+		if !found {
+			removedFilers = append(removedFilers, f)
+			continue
+		}
+		if _, dup := kept[k]; dup {
+			changed = true
+			continue
+		}
+		kept[k] = struct{}{}
+		if addr != f {
+			changed = true
+		}
+		newAddresses = append(newAddresses, addr)
+		newHealth = append(newHealth, fc.filerHealth[i])
 	}
 
 	var newFilers []pb.ServerAddress
-	for addr := range discoveredFilers {
-		if _, found := existingFilers[addr]; !found {
+	for k, addr := range discovered {
+		if _, found := kept[k]; !found {
 			newFilers = append(newFilers, addr)
 		}
 	}
 
-	var removedFilers []pb.ServerAddress
-	for _, f := range fc.filerAddresses {
-		if _, found := discoveredFilers[f]; !found {
-			removedFilers = append(removedFilers, f)
-		}
-	}
-
-	if len(newFilers) == 0 && len(removedFilers) == 0 {
+	if !changed && len(newFilers) == 0 && len(removedFilers) == 0 {
 		return
 	}
+
+	// Map iteration order is random; sort so every rebuild lands the same way.
+	slices.Sort(newFilers)
 
 	// Remember the active filer so the round-robin pointer can follow it across the rebuild.
 	currentIndex := atomic.LoadInt32(&fc.filerIndex)
@@ -492,14 +646,6 @@ func (fc *FilerClient) applyDiscoveredFilersLocked(discoveredFilers map[pb.Serve
 		currentFiler = fc.filerAddresses[currentIndex]
 	}
 
-	newAddresses := make([]pb.ServerAddress, 0, len(fc.filerAddresses)-len(removedFilers)+len(newFilers))
-	newHealth := make([]*filerHealth, 0, cap(newAddresses))
-	for i, f := range fc.filerAddresses {
-		if _, found := discoveredFilers[f]; found {
-			newAddresses = append(newAddresses, f)
-			newHealth = append(newHealth, fc.filerHealth[i])
-		}
-	}
 	for _, f := range newFilers {
 		newAddresses = append(newAddresses, f)
 		newHealth = append(newHealth, &filerHealth{})
@@ -508,16 +654,26 @@ func (fc *FilerClient) applyDiscoveredFilersLocked(discoveredFilers map[pb.Serve
 	fc.filerAddresses = newAddresses
 	fc.filerHealth = newHealth
 
-	var newIndex int32
+	newIndex := int32(-1)
 	if currentFiler != "" {
 		for i, f := range newAddresses {
-			if f == currentFiler {
+			if sameFiler(f, currentFiler) {
 				newIndex = int32(i)
 				break
 			}
 		}
 	}
-	atomic.StoreInt32(&fc.filerIndex, newIndex)
+	fc.homeMu.Lock()
+	if newIndex < 0 {
+		newIndex = 0
+		if home := fc.homeIndexLocked(); home >= 0 && fc.homeEligibleLocked(home) {
+			newIndex = home
+		} else if home == 0 && len(newAddresses) > 1 {
+			newIndex = 1 // home is still backing off; take the next filer
+		}
+	}
+	fc.moveCurrentIndexLocked(currentFiler, newIndex, switchDiscovery)
+	fc.homeMu.Unlock()
 
 	if len(removedFilers) > 0 {
 		glog.V(0).Infof("FilerClient: removed %d filer(s) no longer in group '%s': %v", len(removedFilers), fc.filerGroup, removedFilers)
@@ -527,9 +683,79 @@ func (fc *FilerClient) applyDiscoveredFilersLocked(discoveredFilers map[pb.Serve
 	}
 }
 
+// Reasons a FilerClient changes its current filer, as logged on each switch.
+const (
+	switchFailover   = "failover"
+	switchReturnHome = "return_home"
+	switchDiscovery  = "discovery"
+)
+
+// sameFiler reports whether two addresses name the same filer, whether or not
+// either spells out its gRPC port.
+func sameFiler(a, b pb.ServerAddress) bool {
+	return filerKey(a) == filerKey(b)
+}
+
+// moveCurrentIndexLocked makes newIndex current and, when that changes which
+// filer is current, logs the switch and feeds the home-filer bookkeeping. The
+// caller holds filerAddressesMu and homeMu, so the check that chose newIndex,
+// the move and the bookkeeping form one step: a request that sees the new
+// index also sees the return backoff it started, and concurrent failovers
+// from one filer count once.
+func (fc *FilerClient) moveCurrentIndexLocked(from pb.ServerAddress, newIndex int32, reason string) {
+	atomic.StoreInt32(&fc.filerIndex, newIndex)
+	if newIndex < 0 || newIndex >= int32(len(fc.filerAddresses)) {
+		return
+	}
+	to := fc.filerAddresses[newIndex]
+	if from == "" || sameFiler(from, to) {
+		return
+	}
+	backoff := fc.noteSwitchLocked(from, to, reason)
+	glog.V(0).Infof("FilerClient: current filer %s -> %s (%s), return backoff %v", from, to, reason, backoff)
+}
+
+// noteSwitchLocked records a change of the current filer for the home-filer
+// return logic and reports the return backoff now in effect. Leaving home on a
+// failover starts the backoff; leaving it again soon after a return doubles it,
+// up to homeBackoffCap; a return that held for homeHoldReset resets it. The
+// caller holds homeMu.
+func (fc *FilerClient) noteSwitchLocked(from, to pb.ServerAddress, reason string) time.Duration {
+	if fc.homeBackoff <= 0 {
+		fc.homeBackoff = fc.resetTimeout
+	}
+	if fc.homeFiler == "" {
+		return fc.homeBackoff
+	}
+	now := fc.clock()
+	switch {
+	case sameFiler(to, fc.homeFiler):
+		fc.lastReturnHome = now
+	case reason == switchFailover && sameFiler(from, fc.homeFiler) && !sameFiler(to, fc.homeFiler):
+		if !fc.lastReturnHome.IsZero() {
+			sinceReturn := now.Sub(fc.lastReturnHome)
+			if sinceReturn >= homeHoldReset {
+				fc.homeBackoff = fc.resetTimeout
+			} else if sinceReturn < 2*fc.homeBackoff {
+				fc.homeBackoff = min(2*fc.homeBackoff, homeBackoffCap)
+			}
+		}
+		fc.homeEligibleAt = now.Add(fc.homeBackoff)
+	}
+	return fc.homeBackoff
+}
+
 // OnVolumeLocationChange applies master-pushed changes to the lookup-fed cache,
-// so a retired server stops being tried before a read against it fails. Adds
-// only lift the removal fence; locations are still learned by lookup.
+// so a retired server stops being tried before a read against it fails. An
+// add lifts the removal fence and caches the volume where the master client
+// now knows it to be, replacing what a lookup cached for it.
+//
+// The replacement matters after a leader change. The reconnect clears this
+// cache, and lookups refill it from the filer, whose own master client can
+// still answer from the previous leader's view until the new leader has heard
+// from the volume servers. A server lost with the old leader is then cached
+// again, and the new leader, which never knew it, never pushes its removal.
+// Its adds for the volumes that server held are what correct the refill.
 func (fc *FilerClient) OnVolumeLocationChange(loc Location, addedVids, deletedVids []uint32) {
 	for _, vid := range deletedVids {
 		fc.tombstone(vid, loc)
@@ -537,6 +763,12 @@ func (fc *FilerClient) OnVolumeLocationChange(loc Location, addedVids, deletedVi
 	}
 	for _, vid := range addedVids {
 		fc.untombstone(vid, loc)
+		if fc.masterClient == nil {
+			continue
+		}
+		if locations, found := fc.masterClient.vidMap.currentLocations(vid); found {
+			fc.confirmLocations(vid, locations)
+		}
 	}
 }
 
@@ -684,11 +916,44 @@ func (fc *FilerClient) shouldSkipUnhealthyFilerWithHealth(health *filerHealth) b
 		return false // Never failed, shouldn't skip
 	}
 	lastFailureTime := time.Unix(0, lastFailureNs)
-	if time.Since(lastFailureTime) > fc.resetTimeout {
+	if fc.clock().Sub(lastFailureTime) > fc.resetTimeout {
 		return false // Time to re-check
 	}
 
 	return true // Skip this unhealthy filer
+}
+
+// allFilersUnhealthy reports whether the circuit breaker would skip every
+// known filer.
+func (fc *FilerClient) allFilersUnhealthy() bool {
+	fc.filerAddressesMu.RLock()
+	defer fc.filerAddressesMu.RUnlock()
+	if len(fc.filerHealth) == 0 {
+		return false
+	}
+	for _, health := range fc.filerHealth {
+		if !fc.shouldSkipUnhealthyFilerWithHealth(health) {
+			return false
+		}
+	}
+	return true
+}
+
+// filerUnreachable reports whether a failed lookup means the filer could not
+// be reached or could not serve the call, which is what the circuit breaker
+// counts. An error the filer sent back as its answer, such as a volume the
+// master does not know, says nothing about the filer's health.
+func filerUnreachable(err error) bool {
+	st, ok := util.ServerStatus(err)
+	if !ok {
+		// No status from a server: the call never got an answer.
+		return true
+	}
+	switch st.Code() {
+	case codes.Unavailable, codes.DeadlineExceeded, codes.ResourceExhausted, codes.Aborted:
+		return true
+	}
+	return false
 }
 
 // recordFilerSuccessWithHealth resets failure tracking for a successful filer
@@ -699,7 +964,7 @@ func (fc *FilerClient) recordFilerSuccessWithHealth(health *filerHealth) {
 // recordFilerFailureWithHealth increments failure count for an unhealthy filer
 func (fc *FilerClient) recordFilerFailureWithHealth(health *filerHealth) {
 	atomic.AddInt32(&health.failureCount, 1)
-	atomic.StoreInt64(&health.lastFailureTimeNs, time.Now().UnixNano())
+	atomic.StoreInt64(&health.lastFailureTimeNs, fc.clock().UnixNano())
 }
 
 // LookupVolumeIds queries the filer for volume locations with automatic failover
@@ -720,12 +985,21 @@ func (p *filerVolumeProvider) LookupVolumeIds(ctx context.Context, volumeIds []s
 	for retry := 0; retry < maxRetries; retry++ {
 		// Try all filer addresses with round-robin starting from current index
 		// Skip known-unhealthy filers (circuit breaker pattern)
-		i := atomic.LoadInt32(&fc.filerIndex)
-
-		// Get filer count with read lock
+		// Get start index and filer count with read lock
 		fc.filerAddressesMu.RLock()
+		i := int32(0)
+		var startFiler pb.ServerAddress
+		if len(fc.filerAddresses) > 0 {
+			i = fc.currentIndexPreferHomeLocked()
+			startFiler = fc.filerAddresses[i]
+		}
 		n := int32(len(fc.filerAddresses))
 		fc.filerAddressesMu.RUnlock()
+
+		// The breaker steers lookups away from a failing filer towards the
+		// others. With every filer in its cool-down there is nowhere to steer,
+		// and skipping them all would fail the lookup without asking anyone.
+		skipUnhealthy := !fc.allFilersUnhealthy()
 
 		for x := int32(0); x < n; x++ {
 			// Get current filer address and health with read lock
@@ -746,7 +1020,7 @@ func (p *filerVolumeProvider) LookupVolumeIds(ctx context.Context, volumeIds []s
 			fc.filerAddressesMu.RUnlock()
 
 			// Circuit breaker: skip unhealthy filers (no lock needed - uses atomics)
-			if fc.shouldSkipUnhealthyFilerWithHealth(health) {
+			if skipUnhealthy && fc.shouldSkipUnhealthyFilerWithHealth(health) {
 				glog.V(2).Infof("FilerClient: skipping unhealthy filer %s (consecutive failures: %d)",
 					filerAddress, atomic.LoadInt32(&health.failureCount))
 				i++
@@ -763,7 +1037,7 @@ func (p *filerVolumeProvider) LookupVolumeIds(ctx context.Context, volumeIds []s
 				timeoutCtx, cancel := context.WithTimeout(ctx, fc.grpcTimeout)
 				defer cancel() // Always clean up context, even on panic or early return
 
-				return pb.WithGrpcFilerClient(false, fc.clientId, filerAddress, fc.grpcDialOption, func(client filer_pb.SeaweedFilerClient) error {
+				return pb.WithGrpcFilerClient(false, fc.clientId, filerAddress, fc.grpcDialOption, fc.tokenSource, func(client filer_pb.SeaweedFilerClient) error {
 					resp, err := client.LookupVolume(timeoutCtx, &filer_pb.LookupVolumeRequest{
 						VolumeIds: volumeIds,
 					})
@@ -823,7 +1097,14 @@ func (p *filerVolumeProvider) LookupVolumeIds(ctx context.Context, volumeIds []s
 					return nil, ctxErr
 				}
 				glog.V(1).Infof("FilerClient: filer %s lookup failed (attempt %d/%d, retry %d/%d): %v", filerAddress, x+1, n, retry+1, maxRetries, err)
-				fc.recordFilerFailureWithHealth(health)
+				if filerUnreachable(err) {
+					fc.recordFilerFailureWithHealth(health)
+				} else {
+					// The filer answered, for example that a volume has no
+					// location. Counting that against it would open the
+					// breaker on a healthy filer and fail every other lookup.
+					fc.recordFilerSuccessWithHealth(health)
+				}
 				lastErr = err
 				i++
 				if i >= n {
@@ -833,10 +1114,21 @@ func (p *filerVolumeProvider) LookupVolumeIds(ctx context.Context, volumeIds []s
 			}
 
 			// Success - update the preferred filer index and reset health tracking
-			atomic.StoreInt32(&fc.filerIndex, i)
+			// Move only if the lookup had to leave the filer it started on, and
+			// only while that filer is still current: a lookup in flight when the
+			// client returned home must not count as leaving home.
+			if filerAddress != startFiler {
+				fc.SwitchCurrentFiler(startFiler, filerAddress)
+			}
 			fc.recordFilerSuccessWithHealth(health)
 			glog.V(3).Infof("FilerClient: looked up %d volumes on %s, found %d", len(volumeIds), filerAddress, len(result))
 			return result, nil
+		}
+
+		if lastErr == nil {
+			// Every filer was skipped: one tripped after the pass chose to skip
+			// unhealthy filers. The next pass asks them anyway.
+			lastErr = status.Error(codes.Unavailable, "no filer was asked")
 		}
 
 		// All filers failed on this attempt

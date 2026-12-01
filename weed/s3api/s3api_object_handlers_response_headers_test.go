@@ -23,17 +23,17 @@ func TestSetResponseHeadersFiltersInternalExtendedKeys(t *testing.T) {
 		Extended: map[string][]byte{
 			s3_constants.AmzObjectTaggingPrefix + "project": []byte("alpha"),
 			s3_constants.AmzObjectTaggingPrefix + "owner":   []byte("y"),
-			"x-amz-tagging-sneaky":                        []byte("z"),
-			"seaweed-x-amz-acl":                           []byte("z"),
+			"x-amz-tagging-sneaky":                          []byte("z"),
+			"seaweed-x-amz-acl":                             []byte("z"),
 			s3_constants.ExtAmzAclKey:                       []byte(`[{"Permission":"FULL_CONTROL"}]`),
 			s3_constants.ExtAmzOwnerKey:                     []byte("admin"),
 			s3_constants.ExtVersionIdKey:                    []byte("version-1"),
 			s3_constants.ExtObjectLockModeKey:               []byte("COMPLIANCE"),
 			s3_constants.ExtETagKey:                         []byte("d41d8cd98f00b204e9800998ecf8427e"),
 			s3_constants.SeaweedFSWriteId:                   []byte("write-id"),
-			"X-Amz-Meta-Foo":                               []byte("bar"),
-			"Cache-Control":                                []byte("no-cache"),
-			"xattr-user.note":                              []byte("n"),
+			"X-Amz-Meta-Foo":                                []byte("bar"),
+			"Cache-Control":                                 []byte("no-cache"),
+			"xattr-user.note":                               []byte("n"),
 		},
 	}
 
@@ -56,8 +56,9 @@ func TestSetResponseHeadersFiltersInternalExtendedKeys(t *testing.T) {
 		if got := w.Header().Get(s3_constants.AmzTagCount); got != "2" {
 			t.Errorf("%s: tag count = %q, want 2", method, got)
 		}
-		if got := w.Header()["X-Amz-Meta-foo"]; len(got) != 1 || got[0] != "bar" {
-			t.Errorf("%s: user metadata dropped, X-Amz-Meta-foo = %v", method, got)
+		// Raw map lookup: the wire name must be lowercase, as AWS sends it.
+		if got := w.Header()["x-amz-meta-foo"]; len(got) != 1 || got[0] != "bar" {
+			t.Errorf("%s: user metadata not sent as x-amz-meta-foo, headers = %v", method, w.Header())
 		}
 		if got := w.Header().Get("Cache-Control"); got != "no-cache" {
 			t.Errorf("%s: Cache-Control = %q", method, got)

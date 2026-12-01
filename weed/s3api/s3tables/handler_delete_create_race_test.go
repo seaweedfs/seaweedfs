@@ -470,7 +470,7 @@ func TestListingsSkipAnUnfinishedCreate(t *testing.T) {
 			var names []string
 			if op.operation == "CreateView" {
 				list := &ListViewsResponse{}
-				require.NoError(t, m.Execute(context.Background(), NewManagerClient(fs.Client), "ListViews", &ListViewsRequest{
+				require.NoError(t, m.Execute(assignedCtx(), NewManagerClient(fs.Client), "ListViews", &ListViewsRequest{
 					TableBucketARN: mustBucketARN(t),
 					Namespace:      []string{"ns"},
 				}, list, ""))
@@ -479,7 +479,7 @@ func TestListingsSkipAnUnfinishedCreate(t *testing.T) {
 				}
 			} else {
 				list := &ListTablesResponse{}
-				require.NoError(t, m.Execute(context.Background(), NewManagerClient(fs.Client), "ListTables", &ListTablesRequest{
+				require.NoError(t, m.Execute(assignedCtx(), NewManagerClient(fs.Client), "ListTables", &ListTablesRequest{
 					TableBucketARN: mustBucketARN(t),
 					Namespace:      []string{"ns"},
 				}, list, ""))

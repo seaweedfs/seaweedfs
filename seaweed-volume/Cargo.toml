@@ -19,9 +19,6 @@ path = "src/main.rs"
 # Disable with --no-default-features for 4-byte offsets (32GB max volume size).
 default = ["5bytes"]
 5bytes = []
-# Unstable redb cursor bulk-load for full_rebuild. Off in production.
-# Pulls redb's experimental_cursor (and therefore experimental-api-5).
-redb-experimental-cursor = ["redb/experimental_cursor"]
 
 [lints.clippy]
 # Protobuf message literals keep `..Default::default()` on purpose: it is
@@ -45,6 +42,7 @@ tokio-io-timeout = "1"
 tonic = { version = "0.14", features = ["tls-aws-lc"] }
 tonic-prost = "0.14"
 tonic-reflection = "0.14"
+tonic-health = "0.14"
 prost = "0.14"
 prost-types = "0.14"
 
@@ -70,6 +68,7 @@ jsonwebtoken = { version = "10", features = ["rust_crypto"] }
 rustls = "0.23"
 tokio-rustls = "0.26"
 rustls-pemfile = "2"
+webpki-roots = "1"
 
 # LevelDB (via RocksDB for better Rust support)
 # Using rusty-leveldb for pure Rust LevelDB
@@ -130,6 +129,7 @@ chrono = "0.4"
 hex = "0.4"
 parking_lot = "0.12"
 dashmap = "6"
+lru = "0.16"
 thiserror = "1"
 anyhow = "1"
 async-trait = "0.1"

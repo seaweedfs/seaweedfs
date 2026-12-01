@@ -2,8 +2,11 @@ package filer
 
 import (
 	"container/heap"
+	"net/http"
 	"testing"
 	"time"
+
+	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
 )
 
 func TestDeletionRetryQueue_AddAndRetrieve(t *testing.T) {
@@ -187,6 +190,7 @@ func TestIsRetryableError(t *testing.T) {
 		{"replication locations [1] is less than volume 9 replication copy count [2]", true, "replica offline"},
 		{"write /data/9.dat: no space left on device", true, "disk full"},
 		{"No space left on device (os error 28)", true, "disk full (rust)"},
+		{"rpc error: code = Unknown desc = volume server 10.0.0.2:8080 is in maintenance mode", true, "maintenance mode"},
 		{"not found", false, "not found (not retryable)"},
 		{"invalid file id", false, "invalid input (not retryable)"},
 		{"", false, "empty error"},
@@ -198,6 +202,22 @@ func TestIsRetryableError(t *testing.T) {
 			t.Errorf("%s: expected retryable=%v, got %v for error: %q",
 				tc.description, tc.retryable, result, tc.error)
 		}
+	}
+}
+
+// One replica took the delete and the other is in maintenance mode: the delete
+// must be retried, or the second replica keeps the needle live for good.
+func TestClassifyDeletionOutcome_ReplicaInMaintenanceMode(t *testing.T) {
+	fid := "3,01637037d6"
+	results := map[string][]*volume_server_pb.DeleteResult{
+		fid: {
+			{FileId: fid, Status: http.StatusAccepted, Size: 1024},
+			{FileId: fid, Status: http.StatusInternalServerError,
+				Error: "rpc error: code = Unknown desc = volume server 10.0.0.2:8080 is in maintenance mode"},
+		},
+	}
+	if got := classifyDeletionOutcome(fid, results, false); got.status != deletionOutcomeRetryable {
+		t.Errorf("expected %s, got %s (%s)", deletionOutcomeRetryable, got.status, got.errorMsg)
 	}
 }
 

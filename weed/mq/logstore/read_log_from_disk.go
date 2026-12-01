@@ -1,15 +1,20 @@
 package logstore
 
 import (
+	"cmp"
 	"context"
 	"encoding/binary"
 	"fmt"
 	"math"
+	"slices"
+	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
+	"github.com/seaweedfs/seaweedfs/weed/mq"
 	"github.com/seaweedfs/seaweedfs/weed/mq/topic"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
@@ -18,8 +23,152 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
+// logFileIndexStride is how many log files one logFileIndex mark stands for.
+const logFileIndexStride = 64
+
+// logFileIndex marks every logFileIndexStride-th log file name of a partition, so a
+// read can list from near its position instead of from the first file.
+type logFileIndex struct {
+	sync.Mutex
+	marks    []logFileMark
+	lastName string
+	unmarked int
+	// maxOffset is the highest offset recorded so far; a later name starting below it
+	// makes the partition unordered, as files written under clock skew can be
+	maxOffset int64
+	unordered bool
+	// lastTsNs bounds the messages of every file added; while open, the last file added
+	// records no last message time and is bounded only once the next file is seen
+	lastTsNs int64
+	open     bool
+}
+
+type logFileMark struct {
+	name       string
+	minOffset  int64
+	hasOffsets bool
+	// earlierTsNs bounds the messages of every file sorting before this one
+	earlierTsNs int64
+}
+
+// add records log files in listing order, as listed from a mark or from the start.
+func (x *logFileIndex) add(entries []*filer_pb.Entry) {
+	x.Lock()
+	defer x.Unlock()
+	for _, entry := range entries {
+		if entry.Name <= x.lastName {
+			continue
+		}
+		minOffset, maxOffset, hasOffsets := logFileOffsets(entry)
+		if hasOffsets {
+			x.unordered = x.unordered || minOffset < x.maxOffset
+			x.maxOffset = max(x.maxOffset, maxOffset)
+		}
+		if x.open {
+			// a file without its last message time was named by its first and ended before the
+			// next file began, which only a next name not moved later than its messages tells
+			nameEndTsNs := int64(math.MaxInt64)
+			if nameTime, err := topic.ParseLogFileTime(entry.Name); err == nil {
+				if firstTsNs, ok := logFileTsNs(entry, mq.ExtendedAttrTimestampMin); !ok || firstTsNs >= nameTime.UnixNano() {
+					nameEndTsNs = nameTime.Add(time.Second).UnixNano() - 1
+				}
+			}
+			x.lastTsNs, x.open = max(x.lastTsNs, nameEndTsNs), false
+		}
+		if len(x.marks) == 0 || x.unmarked >= logFileIndexStride-1 {
+			x.marks = append(x.marks, logFileMark{name: entry.Name, minOffset: minOffset, hasOffsets: hasOffsets, earlierTsNs: x.lastTsNs})
+			x.unmarked = 0
+		} else {
+			x.unmarked++
+		}
+		if lastTsNs, ok := logFileTsNs(entry, mq.ExtendedAttrTimestampMax); ok {
+			x.lastTsNs = max(x.lastTsNs, lastTsNs)
+		} else {
+			x.open = true
+		}
+		x.lastName = entry.Name
+	}
+}
+
+// markBefore is the last mark before which every file ends before tsNs, or "" for the
+// start, so a listing from it skips nothing at or after tsNs whatever the names say.
+func (x *logFileIndex) markBefore(tsNs int64) string {
+	x.Lock()
+	defer x.Unlock()
+	if i := sort.Search(len(x.marks), func(i int) bool { return x.marks[i].earlierTsNs >= tsNs }); i > 0 {
+		return x.marks[i-1].name
+	}
+	return ""
+}
+
+// markAtOffset is the last marked file starting at or before offset, or "" for the start.
+// Where offsets grow with names, no earlier file can hold offset, including one with no
+// offset range; an unordered partition is always read from the start.
+func (x *logFileIndex) markAtOffset(offset int64) string {
+	x.Lock()
+	defer x.Unlock()
+	if x.unordered {
+		return ""
+	}
+	for i := len(x.marks) - 1; i >= 0; i-- {
+		if m := x.marks[i]; m.hasOffsets && m.minOffset <= offset {
+			return m.name
+		}
+	}
+	return ""
+}
+
+// logFileOffsets is the offset range a log file records, if it records one.
+func logFileOffsets(entry *filer_pb.Entry) (minOffset, maxOffset int64, ok bool) {
+	minBytes, maxBytes := entry.Extended[mq.ExtendedAttrOffsetMin], entry.Extended[mq.ExtendedAttrOffsetMax]
+	if len(minBytes) != 8 || len(maxBytes) != 8 {
+		return 0, 0, false
+	}
+	return int64(binary.BigEndian.Uint64(minBytes)), int64(binary.BigEndian.Uint64(maxBytes)), true
+}
+
+// logFileStartsAfter reports whether a log file's first message is after stopTime. A name
+// can be later than that message; files recording no first message time were named by it.
+func logFileStartsAfter(entry *filer_pb.Entry, stopTime time.Time) bool {
+	if firstTsNs, ok := logFileTsNs(entry, mq.ExtendedAttrTimestampMin); ok {
+		return firstTsNs > stopTime.UnixNano()
+	}
+	return topic.LogFileTimePrefix(entry.Name) > stopTime.UTC().Format(topic.TIME_FORMAT)
+}
+
+// sortByOffset orders the files recording an offset range by their first offset within
+// the places they hold, so files without a range stay where they are. Names follow
+// offsets except where files were written under clock skew.
+func sortByOffset(files []*filer_pb.Entry) {
+	var places []int
+	var ranged []*filer_pb.Entry
+	for i, file := range files {
+		if _, _, ok := logFileOffsets(file); ok {
+			places = append(places, i)
+			ranged = append(ranged, file)
+		}
+	}
+	slices.SortStableFunc(ranged, func(a, b *filer_pb.Entry) int {
+		aMin, _, _ := logFileOffsets(a)
+		bMin, _, _ := logFileOffsets(b)
+		return cmp.Compare(aMin, bMin)
+	})
+	for i, place := range places {
+		files[place] = ranged[i]
+	}
+}
+
+// logFileTsNs is the message time a log file records under key, if it records one.
+func logFileTsNs(entry *filer_pb.Entry, key string) (int64, bool) {
+	if b := entry.Extended[key]; len(b) == 8 {
+		return int64(binary.BigEndian.Uint64(b)), true
+	}
+	return 0, false
+}
+
 func GenLogOnDiskReadFunc(filerClient filer_pb.FilerClient, t topic.Topic, p topic.Partition) log_buffer.LogReadFromDiskFuncType {
 	partitionDir := topic.PartitionDir(t, p)
+	index := &logFileIndex{}
 
 	// Create a small cache for recently-read file chunks (3 files, 60s TTL)
 	// This significantly reduces Filer load when multiple consumers are catching up
@@ -116,7 +265,10 @@ func GenLogOnDiskReadFunc(filerClient filer_pb.FilerClient, t topic.Topic, p top
 					continue
 				}
 				// Positive cache hit - data exists
-				if processedTsNs, err = eachChunkFn(cachedData, eachLogEntryFn, starTsNs, stopTsNs, startOffset, isOffsetBased); err != nil {
+				var chunkTsNs int64
+				chunkTsNs, err = eachChunkFn(cachedData, eachLogEntryFn, starTsNs, stopTsNs, startOffset, isOffsetBased)
+				processedTsNs = max(processedTsNs, chunkTsNs)
+				if err != nil {
 					glog.V(1).Infof("eachChunkFn failed on cached data: %v", err)
 					return
 				}
@@ -136,7 +288,10 @@ func GenLogOnDiskReadFunc(filerClient filer_pb.FilerClient, t topic.Topic, p top
 					// Store in cache for future reads
 					fileCache.Put(cacheKey, data, startOffset)
 
-					if processedTsNs, err = eachChunkFn(data, eachLogEntryFn, starTsNs, stopTsNs, startOffset, isOffsetBased); err != nil {
+					var chunkTsNs int64
+					chunkTsNs, err = eachChunkFn(data, eachLogEntryFn, starTsNs, stopTsNs, startOffset, isOffsetBased)
+					processedTsNs = max(processedTsNs, chunkTsNs)
+					if err != nil {
 						glog.V(1).Infof("eachChunkFn failed: %v", err)
 						return
 					}
@@ -158,8 +313,9 @@ func GenLogOnDiskReadFunc(filerClient filer_pb.FilerClient, t topic.Topic, p top
 	}
 
 	return func(startPosition log_buffer.MessagePosition, stopTsNs int64, eachLogEntryFn log_buffer.EachLogEntryFuncType) (lastReadPosition log_buffer.MessagePosition, isDone bool, err error) {
-		startFileName := startPosition.Time.UTC().Format(topic.TIME_FORMAT)
+		resumeFileName := startPosition.Time.UTC().Format(topic.TIME_FORMAT)
 		startTsNs := startPosition.Time.UnixNano()
+		startFileName := index.markBefore(startTsNs)
 		stopTime := time.Unix(0, stopTsNs)
 		var processedTsNs int64
 
@@ -168,24 +324,23 @@ func GenLogOnDiskReadFunc(filerClient filer_pb.FilerClient, t topic.Topic, p top
 		var startOffset int64
 		if isOffsetBased {
 			startOffset = startPosition.Offset
-			// CRITICAL FIX: For offset-based reads, ignore startFileName (which is based on Time)
-			// and list all files from the beginning to find the right offset
-			startFileName = ""
+			startFileName = index.markAtOffset(startOffset)
 			glog.V(1).Infof("disk read start: topic=%s partition=%s startOffset=%d",
 				t.Name, p, startOffset)
 		}
 
-		// OPTIMIZATION: For offset-based reads, collect all files with their offset ranges first
-		// Then use binary search to find the right file, and skip files that don't contain the offset
+		// For offset-based reads, skip files whose offset range ends before the offset
 		var candidateFiles []*filer_pb.Entry
 		var foundStartFile bool
+		var listed []*filer_pb.Entry
+		var beforeResume *filer_pb.Entry
 
 		err = filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
 			// First pass: collect all relevant files with their metadata
 			glog.V(2).Infof("listing directory %s for offset %d startFileName=%q", partitionDir, startOffset, startFileName)
 			return filer_pb.SeaweedList(context.Background(), client, partitionDir, "", func(entry *filer_pb.Entry, isLast bool) error {
 
-				if entry.IsDirectory {
+				if entry.IsDirectory || entry.Name == topic.PartitionFenceName {
 					return nil
 				}
 				if strings.HasSuffix(entry.Name, ".parquet") {
@@ -194,7 +349,8 @@ func GenLogOnDiskReadFunc(filerClient filer_pb.FilerClient, t topic.Topic, p top
 				if strings.HasSuffix(entry.Name, ".offset") {
 					return nil
 				}
-				if stopTsNs != 0 && entry.Name > stopTime.UTC().Format(topic.TIME_FORMAT) {
+				listed = append(listed, entry)
+				if stopTsNs != 0 && logFileStartsAfter(entry, stopTime) {
 					return nil
 				}
 
@@ -202,33 +358,33 @@ func GenLogOnDiskReadFunc(filerClient filer_pb.FilerClient, t topic.Topic, p top
 				if isOffsetBased {
 					glog.V(3).Infof("found file %s", entry.Name)
 					// Check if file has offset range metadata
-					if minOffsetBytes, hasMin := entry.Extended["offset_min"]; hasMin && len(minOffsetBytes) == 8 {
-						if maxOffsetBytes, hasMax := entry.Extended["offset_max"]; hasMax && len(maxOffsetBytes) == 8 {
-							fileMinOffset := int64(binary.BigEndian.Uint64(minOffsetBytes))
-							fileMaxOffset := int64(binary.BigEndian.Uint64(maxOffsetBytes))
+					if fileMinOffset, fileMaxOffset, ok := logFileOffsets(entry); ok {
+						// Skip files that don't contain our offset range
+						if startOffset > fileMaxOffset {
+							return nil
+						}
 
-							// Skip files that don't contain our offset range
-							if startOffset > fileMaxOffset {
-								return nil
-							}
-
-							// If we haven't found the start file yet, check if this file contains it
-							if !foundStartFile && startOffset >= fileMinOffset && startOffset <= fileMaxOffset {
-								foundStartFile = true
-							}
+						// If we haven't found the start file yet, check if this file contains it
+						if !foundStartFile && startOffset >= fileMinOffset && startOffset <= fileMaxOffset {
+							foundStartFile = true
 						}
 					}
 					// If file doesn't have offset metadata, include it (might be old format)
-				} else {
-					// Timestamp-based filtering
-					topicName := t.Name
-					if dotIndex := strings.LastIndex(topicName, "."); dotIndex != -1 {
-						topicName = topicName[dotIndex+1:]
-					}
-					isSystemTopic := strings.HasPrefix(topicName, "_")
-					if !isSystemTopic && startPosition.Time.Unix() > 86400 && entry.Name < startPosition.Time.UTC().Format(topic.TIME_FORMAT) {
+				} else if entry.Name < resumeFileName {
+					lastTsNs, recorded := logFileTsNs(entry, mq.ExtendedAttrTimestampMax)
+					if !recorded {
+						// such a file is named by its first message, so of these only the last can still hold the resume point
+						beforeResume = entry
 						return nil
 					}
+					// a name moved later bounds nothing, so its file's own last message decides
+					if lastTsNs < startTsNs {
+						return nil
+					}
+				}
+				if beforeResume != nil {
+					candidateFiles = append(candidateFiles, beforeResume)
+					beforeResume = nil
 				}
 
 				// Add file to candidates for processing
@@ -243,6 +399,13 @@ func GenLogOnDiskReadFunc(filerClient filer_pb.FilerClient, t topic.Topic, p top
 			glog.Errorf("failed to list directory %s: %v", partitionDir, err)
 			return
 		}
+		if beforeResume != nil {
+			candidateFiles = append(candidateFiles, beforeResume)
+		}
+		index.add(listed)
+		if isOffsetBased {
+			sortByOffset(candidateFiles)
+		}
 
 		glog.V(2).Infof("found %d candidate files for topic=%s partition=%s offset=%d",
 			len(candidateFiles), t.Name, p, startOffset)
@@ -250,45 +413,6 @@ func GenLogOnDiskReadFunc(filerClient filer_pb.FilerClient, t topic.Topic, p top
 		if len(candidateFiles) == 0 {
 			glog.V(2).Infof("no files found in %s", partitionDir)
 			return startPosition, isDone, nil
-		}
-
-		// OPTIMIZATION: For offset-based reads with many files, use binary search to find start file
-		if isOffsetBased && len(candidateFiles) > 10 {
-			// Binary search to find the first file that might contain our offset
-			left, right := 0, len(candidateFiles)-1
-			startIdx := 0
-
-			for left <= right {
-				mid := (left + right) / 2
-				entry := candidateFiles[mid]
-
-				if minOffsetBytes, hasMin := entry.Extended["offset_min"]; hasMin && len(minOffsetBytes) == 8 {
-					if maxOffsetBytes, hasMax := entry.Extended["offset_max"]; hasMax && len(maxOffsetBytes) == 8 {
-						fileMinOffset := int64(binary.BigEndian.Uint64(minOffsetBytes))
-						fileMaxOffset := int64(binary.BigEndian.Uint64(maxOffsetBytes))
-
-						if startOffset < fileMinOffset {
-							// Our offset is before this file, search left
-							right = mid - 1
-						} else if startOffset > fileMaxOffset {
-							// Our offset is after this file, search right
-							left = mid + 1
-							startIdx = left
-						} else {
-							// Found the file containing our offset
-							startIdx = mid
-							break
-						}
-					} else {
-						break
-					}
-				} else {
-					break
-				}
-			}
-
-			// Process files starting from the found index
-			candidateFiles = candidateFiles[startIdx:]
 		}
 
 		// Second pass: process the filtered files
@@ -302,7 +426,8 @@ func GenLogOnDiskReadFunc(filerClient filer_pb.FilerClient, t topic.Topic, p top
 				return lastReadPosition, isDone, err
 			}
 			if fileTsNs > 0 {
-				processedTsNs = fileTsNs
+				// files sort by name, which a slow leader's window can hold out of time order
+				processedTsNs = max(processedTsNs, fileTsNs)
 				filesProcessed++
 			}
 
@@ -310,11 +435,8 @@ func GenLogOnDiskReadFunc(filerClient filer_pb.FilerClient, t topic.Topic, p top
 			// We need to continue reading ALL files to avoid multiple disk read calls
 			if isOffsetBased {
 				// Extract the last offset from the file's extended attributes
-				if maxOffsetBytes, hasMax := entry.Extended["offset_max"]; hasMax && len(maxOffsetBytes) == 8 {
-					fileMaxOffset := int64(binary.BigEndian.Uint64(maxOffsetBytes))
-					if fileMaxOffset > lastProcessedOffset {
-						lastProcessedOffset = fileMaxOffset
-					}
+				if _, fileMaxOffset, ok := logFileOffsets(entry); ok && fileMaxOffset > lastProcessedOffset {
+					lastProcessedOffset = fileMaxOffset
 				}
 			}
 		}

@@ -54,6 +54,10 @@ type DialOptions struct {
 	Volume grpc.DialOption
 }
 
+// No bucket maps to this collection: bucket names cannot contain "_", and a
+// filer group's buckets map to "<group>_<bucket>", with a "_" after the group.
+const defaultMetaLogCollection = "_meta"
+
 type Filer struct {
 	UniqueFilerId       int32
 	UniqueFilerEpoch    int32
@@ -61,17 +65,25 @@ type Filer struct {
 	MasterClient        *wdclient.MasterClient
 	FileIdDeletionQueue *util.UnboundedQueue
 	GrpcDialOption      grpc.DialOption
-	dialOptions         *DialOptions
-	DirBucketsPath      string
-	Cipher              bool
-	LocalMetaLogBuffer  *log_buffer.LogBuffer
-	metaLogCollection   string
-	metaLogReplication  string
-	// Override where system metadata-log chunks are assigned, keeping the
-	// internal log out of the default collection; empty keeps today's
-	// behaviour. Set via viper: filer.options.metaLog.collection / .replication.
+	// PeerContext supplies fresh per-call authentication for filer-owned RPCs.
+	// Set it before bootstrap or peer aggregation starts.
+	PeerContext func(context.Context) context.Context
+	// PeerSubscriptionContext authenticates peer metadata subscriptions; when
+	// nil, PeerContext is used.
+	PeerSubscriptionContext func(context.Context) context.Context
+	dialOptions             *DialOptions
+	DirBucketsPath          string
+	Cipher                  bool
+	LocalMetaLogBuffer      *log_buffer.LogBuffer
+	metaLogCollection       string
+	metaLogReplication      string
+	// Where system metadata-log chunks are assigned, keeping the internal log
+	// out of the default collection; empty follows the filer's collection.
+	// Set via viper: filer.options.metaLog.collection / .replication.
 	metaLogTargetCollection       string
 	metaLogTargetReplication      string
+	metaLogVolumeGrowthCount      uint32
+	metaLogOwnAssignPausedUntil   atomic.Int64
 	DefaultDiskType               string
 	MetaAggregator                *MetaAggregator
 	Signature                     int32
@@ -80,6 +92,7 @@ type Filer struct {
 	RemoteStorage                 *FilerRemoteStorage
 	BuildGuardedRemoteClient      RemoteStorageClientBuilder
 	AllowUntrustedRemoteEndpoints bool
+	webhooks                      managedWebhooks
 	lazyFetchGroup                singleflight.Group
 	lazyListGroup                 singleflight.Group
 	Dlm                           *lock_manager.DistributedLockManager
@@ -88,6 +101,8 @@ type Filer struct {
 	DeletionRetryQueue            *DeletionRetryQueue
 	EmptyFolderCleaner            *empty_folder_cleanup.EmptyFolderCleaner
 	EmptyFolderCleanupDelay       time.Duration
+	manifestRetryOnce             sync.Once
+	manifestRetryQueue            *DeletionRetryQueue
 	persistedLogCache             *persistedLogCache
 	metaLogInflight               metaLogInflight
 	remoteTombstones              *remoteDeletionTombstones
@@ -96,6 +111,10 @@ type Filer struct {
 	// aggregator across a replayed peer change's check-and-apply, so the two
 	// cannot interleave on the same path.
 	EntryLockTable *util.LockTable[util.FullPath]
+	// directoryCreateLock covers a directory row's re-check and insert, so a
+	// missing parent filled in by a nested create cannot replace a directory
+	// created at the same time.
+	directoryCreateLock *util.LockTable[util.FullPath]
 	// remoteTombstonesDone, when non-nil, is closed once the startup tombstone
 	// rebuild finishes; lazy remote reads wait on it so a pending delete
 	// cannot resurrect in the gap.
@@ -106,9 +125,11 @@ type Filer struct {
 	// to the store so a restart does not leak chunks. Guarded by
 	// deletionLedgerLock; nil-safe for Filer literals in tests.
 	// pendingDeletions maps each id to its enqueue epoch so an expiry-forget
-	// cannot erase a re-queued id.
+	// cannot erase a re-queued id. fsyncDeletions marks pending ids whose
+	// volume deletes must be durable.
 	deletionLedgerLock  sync.Mutex
 	pendingDeletions    map[string]uint64
+	fsyncDeletions      map[string]struct{}
 	deletionSeq         uint64
 	deletionLedgerDirty bool
 	deletionLedgerParts int
@@ -149,6 +170,7 @@ func NewFiler(masters pb.ServerDiscovery, dialOptions *DialOptions, filerHost pb
 		persistedLogCache:   newPersistedLogCache(persistedLogCacheMaxBytes),
 		remoteTombstones:    newRemoteDeletionTombstones(),
 		EntryLockTable:      util.NewLockTable[util.FullPath](),
+		directoryCreateLock: util.NewLockTable[util.FullPath](),
 	}
 	f.flushCtx, f.flushCancel = context.WithCancel(context.Background())
 	if f.UniqueFilerId < 0 {
@@ -165,15 +187,13 @@ func NewFiler(masters pb.ServerDiscovery, dialOptions *DialOptions, filerHost pb
 	f.metaLogCollection = collection
 	f.metaLogReplication = replication
 
-	// Optional override for where the system metadata-log chunks land, so
-	// operators can keep internal log volumes out of the default collection.
-	// Unset (""), this changes nothing: meta logs keep following the filer
-	// default exactly as before.
 	v := util.GetViper()
-	v.SetDefault("filer.options.metaLog.collection", "")
+	v.SetDefault("filer.options.metaLog.collection", defaultMetaLogCollection)
 	v.SetDefault("filer.options.metaLog.replication", "")
+	v.SetDefault("filer.options.metaLog.volumeGrowthCount", 2)
 	f.metaLogTargetCollection = v.GetString("filer.options.metaLog.collection")
 	f.metaLogTargetReplication = v.GetString("filer.options.metaLog.replication")
+	f.metaLogVolumeGrowthCount = v.GetUint32("filer.options.metaLog.volumeGrowthCount")
 	if f.metaLogTargetCollection != "" {
 		glog.V(0).Infof("system metadata logs will be stored in collection %q", f.metaLogTargetCollection)
 	}
@@ -235,6 +255,52 @@ func (f *Filer) buildRemoteStorageClient(ctx context.Context, remoteConf *remote
 	return remote_storage.GetRemoteStorage(remoteConf)
 }
 
+// CheckPeerDigests compares the digests of the cluster's other filers with
+// this filer's, on every start and before the fresh-store bootstrap. Checking
+// only at bootstrap is not enough: the store signature is written when the
+// store opens, so a fresh filer refused at bootstrap would restart as an
+// initialized store, skip the bootstrap and serve without its peers' files.
+// A peer that cannot be reached, or does not answer within
+// peerDigestReadTimeout, is skipped; checkPeerDigest decides the rest.
+func (f *Filer) CheckPeerDigests(ctx context.Context, self pb.ServerAddress, nodes []*master_pb.ClusterNodeUpdate) error {
+	for _, node := range nodes {
+		peer := pb.ServerAddress(node.Address)
+		if peer.Equals(self) {
+			continue
+		}
+		signature, digest, err := f.readPeerDigest(ctx, peer)
+		if err != nil {
+			glog.Warningf("check digest of peer filer %s: %v", peer, err)
+			continue
+		}
+		if err := checkPeerDigest(peer, digest, signature == f.Signature); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// peerDigestReadTimeout bounds each peer's configuration read at startup, so a
+// peer that accepts the connection but never answers is skipped rather than
+// holding the filer's startup. A variable so tests can shorten it.
+var peerDigestReadTimeout = 10 * time.Second
+
+// readPeerDigest reads a peer filer's store signature and digest within
+// peerDigestReadTimeout.
+func (f *Filer) readPeerDigest(ctx context.Context, peer pb.ServerAddress) (signature int32, digest string, err error) {
+	ctx, cancel := context.WithTimeout(ctx, peerDigestReadTimeout)
+	defer cancel()
+	err = pb.WithFilerClient(false, f.UniqueFilerId, peer, f.GrpcDialOption, func(client filer_pb.SeaweedFilerClient) error {
+		resp, err := client.GetFilerConfiguration(f.peerCallContext(ctx), &filer_pb.GetFilerConfigurationRequest{})
+		if err != nil {
+			return err
+		}
+		signature, digest = resp.Signature, resp.Digest
+		return nil
+	})
+	return
+}
+
 func (f *Filer) MaybeBootstrapFromOnePeer(ctx context.Context, self pb.ServerAddress, existingNodes []*master_pb.ClusterNodeUpdate, snapshotTime time.Time) (err error) {
 	if len(existingNodes) == 0 {
 		return
@@ -250,7 +316,14 @@ func (f *Filer) MaybeBootstrapFromOnePeer(ctx context.Context, self pb.ServerAdd
 	glog.V(0).Infof("bootstrap from %v clientId:%d", earliestNode.Address, f.UniqueFilerId)
 
 	return pb.WithFilerClient(false, f.UniqueFilerId, pb.ServerAddress(earliestNode.Address), f.GrpcDialOption, func(client filer_pb.SeaweedFilerClient) error {
-		return filer_pb.StreamBfs(ctx, client, "/", snapshotTime.UnixNano(), func(parentPath util.FullPath, pbEntry *filer_pb.Entry, entryTsNs int64) error {
+		resp, err := client.GetFilerConfiguration(f.peerCallContext(ctx), &filer_pb.GetFilerConfigurationRequest{})
+		if err != nil {
+			return fmt.Errorf("read configuration of %s: %w", earliestNode.Address, err)
+		}
+		if err := checkPeerDigest(pb.ServerAddress(earliestNode.Address), resp.Digest, false); err != nil {
+			return err
+		}
+		return filer_pb.StreamBfs(f.peerCallContext(ctx), client, "/", snapshotTime.UnixNano(), func(parentPath util.FullPath, pbEntry *filer_pb.Entry, entryTsNs int64) error {
 			entry := FromPbEntry(string(parentPath), pbEntry)
 			peerTsNs := entryTsNs
 			if peerTsNs == 0 {
@@ -409,7 +482,10 @@ func (f *Filer) ListExistingPeerUpdates(ctx context.Context) (existingNodes []*m
 }
 
 func (f *Filer) SetStore(store FilerStore) (isFresh bool) {
-	f.Store = NewFilerStoreWrapper(store)
+	wrapper := NewFilerStoreWrapper(store)
+	// this store holds every name of a hard-linked file: it counts them
+	wrapper.countsLinks = true
+	f.Store = wrapper
 
 	isFresh = f.setOrLoadFilerStoreSignature(store)
 
@@ -451,8 +527,45 @@ func (fs *Filer) GetMaster(ctx context.Context) pb.ServerAddress {
 	return fs.MasterClient.GetMaster(ctx)
 }
 
+// storeTransactionKey marks a context inside BeginTransaction, whatever key
+// the store keeps its own transaction under.
+type storeTransactionKey struct{}
+
 func (f *Filer) BeginTransaction(ctx context.Context) (context.Context, error) {
-	return f.Store.BeginTransaction(ctx)
+	txCtx, err := f.Store.BeginTransaction(ctx)
+	if err != nil {
+		return txCtx, err
+	}
+	return context.WithValue(txCtx, storeTransactionKey{}, true), nil
+}
+
+// TransactionCovers reports whether ctx is inside a store transaction that
+// covers the writes to the entries at paths: the default store isolates its
+// transactions and holds those entries. Such writes show to no other reader
+// before the commit, and a refused commit leaves none of them behind.
+func (f *Filer) TransactionCovers(ctx context.Context, paths ...util.FullPath) bool {
+	if ctx.Value(storeTransactionKey{}) == nil {
+		return false
+	}
+	fsw, ok := f.Store.(*FilerStoreWrapper)
+	return ok && fsw.transactionCovers(paths...)
+}
+
+// RefusesConflictingCommits reports whether a store transaction that reads the
+// entry at path and writes it is refused when another writer commits that
+// entry meanwhile: the default store says that its commits are, and it holds
+// the entry.
+func (f *Filer) RefusesConflictingCommits(path util.FullPath) bool {
+	fsw, ok := f.Store.(*FilerStoreWrapper)
+	return ok && fsw.refusesConflictingCommits(path)
+}
+
+// OverwritesAtOnce reports whether an entry inserted at path replaces what is
+// stored there at once and whole: the default store says that its inserts do,
+// and it holds the entry.
+func (f *Filer) OverwritesAtOnce(path util.FullPath) bool {
+	fsw, ok := f.Store.(*FilerStoreWrapper)
+	return ok && fsw.overwritesAtOnce(path)
 }
 
 func (f *Filer) CommitTransaction(ctx context.Context) error {
@@ -513,14 +626,34 @@ func (f *Filer) CreateEntry(ctx context.Context, entry *Entry, existing *Entry, 
 		entry.Attr.Atime = entryInitialAtime(entry.Attr)
 	}
 
+	unlockDirectory := func() {}
 	oldEntry := existing
+	// Whether oldEntry is what the store holds at the path, so that the write
+	// below can take its word for the hard link the name leaves behind instead
+	// of reading the path a second time. An entry a caller fetched is not that:
+	// this cannot tell how its lookup read.
+	oldFromStore := false
 	if oldEntry == nil {
 		var findErr error
-		oldEntry, findErr = f.FindEntry(ctx, entry.FullPath)
+		// A lazy fetch here would persist outside the transaction and wait on
+		// the lock it holds for a target it just deleted; a non-exclusive
+		// create writes the path either way.
+		findCtx := ctx
+		if ctx.Value(storeTransactionKey{}) != nil && !o_excl {
+			findCtx = context.WithValue(ctx, lazyFetchContextKey{}, true)
+		}
+		oldEntry, oldFromStore, findErr = f.findEntry(findCtx, entry.FullPath)
 		if findErr != nil && !errors.Is(findErr, filer_pb.ErrNotFound) {
 			// A create cannot decide whether the path exists when the lookup
 			// itself failed; proceeding would upsert over it.
 			return fmt.Errorf("find entry %s: %w", entry.FullPath, findErr)
+		}
+		if oldEntry == nil && entry.IsDirectory() {
+			unlockDirectory = f.lockDirectoryCreate(ctx, entry.FullPath)
+			defer unlockDirectory()
+			if oldEntry, oldFromStore, findErr = f.findEntry(context.WithValue(ctx, lazyFetchContextKey{}, true), entry.FullPath); findErr != nil && !errors.Is(findErr, filer_pb.ErrNotFound) {
+				return fmt.Errorf("find entry %s: %w", entry.FullPath, findErr)
+			}
 		}
 	}
 
@@ -548,10 +681,20 @@ func (f *Filer) CreateEntry(ctx context.Context, entry *Entry, existing *Entry, 
 		stamped = true
 
 		glog.V(4).InfofCtx(ctx, "InsertEntry %s: new entry: %v", entry.FullPath, entry.Name())
-		if err := f.Store.InsertEntry(ctx, entry); err != nil {
+		// A lookup that read the store and found the path empty answers what the
+		// write otherwise reads it for: the hard link the name leaves behind. An
+		// entry that carries a link keeps the write's own read, which runs inside
+		// the change of its record: another filer storing the same name between
+		// this lookup and the write would otherwise have it counted twice.
+		insert := f.Store.InsertEntry
+		if oldFromStore && len(entry.HardLinkId) == 0 {
+			insert = f.Store.InsertEntryKnownAbsent
+		}
+		if err := insert(ctx, entry); err != nil {
 			glog.ErrorfCtx(ctx, "insert entry %s: %v", entry.FullPath, err)
 			return fmt.Errorf("insert entry %s: %v", entry.FullPath, err)
 		}
+		unlockDirectory()
 
 		// Parents go after the entry: one checked first can be taken by the
 		// empty-folder cleaner before the entry lands, and nothing would look again.
@@ -573,6 +716,7 @@ func (f *Filer) CreateEntry(ctx context.Context, entry *Entry, existing *Entry, 
 			stats.FilerObjectSizeBytesHistogram.Observe(float64(entry.Size()))
 		}
 	} else {
+		unlockDirectory()
 		if o_excl {
 			glog.V(3).InfofCtx(ctx, "EEXIST: entry %s already exists", entry.FullPath)
 			return fmt.Errorf("%s: %w", entry.FullPath, filer_pb.ErrEntryAlreadyExists)
@@ -599,7 +743,7 @@ func (f *Filer) CreateEntry(ctx context.Context, entry *Entry, existing *Entry, 
 		glog.V(4).InfofCtx(ctx, "UpdateEntry %s: old entry: %v", entry.FullPath, oldEntry.Name())
 		f.stampEntryCommitTsNs(entry)
 		stamped = true
-		if err := f.UpdateEntry(ctx, oldEntry, entry, isFromOtherCluster); err != nil {
+		if err := f.updateEntry(ctx, oldEntry, entry, isFromOtherCluster, oldFromStore); err != nil {
 			if errors.Is(err, filer_pb.ErrExistingIsDirectory) || errors.Is(err, filer_pb.ErrExistingIsFile) {
 				glog.V(2).InfofCtx(ctx, "update entry %s: %v", entry.FullPath, err)
 			} else {
@@ -617,6 +761,79 @@ func (f *Filer) CreateEntry(ctx context.Context, entry *Entry, existing *Entry, 
 	glog.V(4).InfofCtx(ctx, "CreateEntry %s: created", entry.FullPath)
 
 	return nil
+}
+
+// ReplaceFileForRename stores a file renamed over an existing file at the
+// target's path with one store write, on a store whose insert replaces an
+// entry at once and whole (OverwritesAtOnce). Deleting the target first would
+// leave the path empty there for anyone reading it until the new entry lands.
+// Apart from that it does what CreateEntry does for a new entry: it refuses a
+// name the filer would not create, and it creates missing parents after the
+// write. The store drops the replaced entry's hard link, if it had one, after
+// the write.
+//
+// The target was a file when the rename looked it up. Another filer may have
+// turned it into a directory since, by creating a child under it, and writing
+// over that would strand its children; or it may have deleted the target's
+// directory. So the target is read again right before the write and a
+// directory is refused, as the lookup would have refused it. Such a store has
+// no conditional write: this leaves the window that a delete-first rename has
+// between its own read of the target and its delete.
+func (f *Filer) ReplaceFileForRename(ctx context.Context, entry *Entry, maxFilenameLength uint32) error {
+	ctx = f.syncWriteContext(ctx, entry.FullPath)
+	if entry.FullPath.IsLongerFileName(maxFilenameLength) {
+		return filer_pb.ErrEntryNameTooLong
+	}
+	if entry.FullPath.HasDotSegment() {
+		return fmt.Errorf("invalid path %s", entry.FullPath)
+	}
+	current, currentFromStore, findErr := f.findEntry(context.WithValue(ctx, lazyFetchContextKey{}, true), entry.FullPath)
+	if findErr != nil && !errors.Is(findErr, filer_pb.ErrNotFound) {
+		return fmt.Errorf("find entry %s: %w", entry.FullPath, findErr)
+	}
+	if current != nil && current.IsDirectory() {
+		return fmt.Errorf("%s: %w", entry.FullPath, filer_pb.ErrExistingIsDirectory)
+	}
+	if entry.Attr.Atime.IsZero() {
+		entry.Attr.Atime = entryInitialAtime(entry.Attr)
+	}
+	f.ensureEntryInode(entry)
+	// What this lookup found is what the write otherwise reads the path for
+	// again: the hard link the replaced name had. An entry that carries a link
+	// keeps the write's own read, as in CreateEntry.
+	insert := f.Store.InsertEntry
+	switch {
+	case current == nil && currentFromStore && len(entry.HardLinkId) == 0:
+		insert = f.Store.InsertEntryKnownAbsent
+	case current != nil:
+		insert = func(ctx context.Context, e *Entry) error {
+			return f.Store.InsertEntryReplaces(ctx, e, current)
+		}
+	}
+	if err := insert(ctx, entry); err != nil {
+		glog.ErrorfCtx(ctx, "replace entry %s: %v", entry.FullPath, err)
+		return fmt.Errorf("replace entry %s: %w", entry.FullPath, err)
+	}
+	// as in CreateEntry, parents go after the entry
+	dirParts := strings.Split(string(entry.FullPath), "/")
+	if err := f.ensureParentDirectoryEntry(ctx, entry, dirParts, len(dirParts)-1, false); err != nil {
+		glog.ErrorfCtx(ctx, "create parent directories of %s: %v", entry.FullPath, err)
+		return err
+	}
+	stats.FilerObjectSizeBytesHistogram.Observe(float64(entry.Size()))
+	return nil
+}
+
+// lockDirectoryCreate holds the path's directoryCreateLock; the returned
+// unlock may be called more than once. A store transaction keeps its
+// connection until it commits, and a holder may need that connection, so
+// writes inside one do not take the lock.
+func (f *Filer) lockDirectoryCreate(ctx context.Context, p util.FullPath) (unlock func()) {
+	if f.directoryCreateLock == nil || ctx.Value(storeTransactionKey{}) != nil {
+		return func() {}
+	}
+	lock := f.directoryCreateLock.AcquireLock("createDirectory", p, util.ExclusiveLock)
+	return sync.OnceFunc(func() { f.directoryCreateLock.ReleaseLock(p, lock) })
 }
 
 func (f *Filer) ensureParentDirectoryEntry(ctx context.Context, entry *Entry, dirParts []string, level int, isFromOtherCluster bool) (err error) {
@@ -675,17 +892,29 @@ func (f *Filer) ensureParentDirectoryEntry(ctx context.Context, entry *Entry, di
 		}
 
 		glog.V(2).InfofCtx(ctx, "create directory: %s %v", dirPath, dirEntry.Mode)
+		unlock := f.lockDirectoryCreate(ctx, dirEntry.FullPath)
+		if current, findErr := f.FindEntry(context.WithValue(ctx, lazyFetchContextKey{}, true), dirEntry.FullPath); current != nil || (findErr != nil && !errors.Is(findErr, filer_pb.ErrNotFound)) {
+			unlock()
+			if current == nil {
+				return findErr
+			}
+			// Created since the lookup above: take it as found.
+			return f.ensureParentDirectoryEntry(ctx, entry, dirParts, level, isFromOtherCluster)
+		}
 		f.stampEntryCommitTsNs(dirEntry)
 		mkdirErr := f.Store.InsertEntry(ctx, dirEntry)
+		unlock()
 		if mkdirErr != nil {
 			f.releaseEntryCommitTsNs(dirEntry.CommitTsNs)
 			if fEntry, err := f.FindEntry(ctx, util.FullPath(dirPath)); err == filer_pb.ErrNotFound || fEntry == nil {
 				glog.V(3).InfofCtx(ctx, "mkdir %s: %v", dirPath, mkdirErr)
 				return fmt.Errorf("mkdir %s: %v", dirPath, mkdirErr)
 			}
-		} else if !strings.HasPrefix("/"+util.Join(dirParts[:]...), SystemLogDir) {
+		} else if !metadataEventsSuppressed(ctx) && !strings.HasPrefix("/"+util.Join(dirParts[:]...), SystemLogDir) {
 			f.NotifyUpdateEvent(ctx, nil, dirEntry, false, isFromOtherCluster, nil)
-		} else {
+		} else if !recordCreatedParent(ctx, dirEntry) {
+			// No event adopts this stamp: a suppressing caller covers only its
+			// own entry, unless it collects the parents created on the way.
 			f.releaseEntryCommitTsNs(dirEntry.CommitTsNs)
 		}
 
@@ -711,7 +940,13 @@ func (f *Filer) ensureParentDirectoryEntry(ctx context.Context, entry *Entry, di
 			f.releaseEntryCommitTsNs(dirEntry.CommitTsNs)
 			return fmt.Errorf("promote %s to directory: %v", dirPath, updateErr)
 		}
-		f.NotifyUpdateEvent(ctx, nil, dirEntry, false, isFromOtherCluster, nil)
+		if metadataEventsSuppressed(ctx) {
+			if !recordCreatedParent(ctx, dirEntry) {
+				f.releaseEntryCommitTsNs(dirEntry.CommitTsNs)
+			}
+		} else {
+			f.NotifyUpdateEvent(ctx, nil, dirEntry, false, isFromOtherCluster, nil)
+		}
 	}
 
 	return nil
@@ -797,7 +1032,16 @@ func (f *Filer) EnsureDirectoryEntry(ctx context.Context, dirPath util.FullPath,
 	return nil
 }
 
+// UpdateEntry replaces the entry a caller read as oldEntry at entry's path.
 func (f *Filer) UpdateEntry(ctx context.Context, oldEntry, entry *Entry, isFromOtherCluster bool) (err error) {
+	return f.updateEntry(ctx, oldEntry, entry, isFromOtherCluster, false)
+}
+
+// updateEntry writes entry over oldEntry, which is what the store holds at its
+// path when oldFromStore: the write can then take the hard link it replaces
+// from oldEntry instead of reading the path again. See CreateEntry for the
+// lookup that sets it.
+func (f *Filer) updateEntry(ctx context.Context, oldEntry, entry *Entry, isFromOtherCluster bool, oldFromStore bool) (err error) {
 	if entry.FullPath.HasDotSegment() {
 		return fmt.Errorf("invalid path %s", entry.FullPath)
 	}
@@ -836,6 +1080,9 @@ func (f *Filer) UpdateEntry(ctx context.Context, oldEntry, entry *Entry, isFromO
 	if entry.Attr.Atime.IsZero() {
 		entry.Attr.Atime = entryInitialAtime(entry.Attr)
 	}
+	if oldFromStore {
+		return f.Store.UpdateEntryReplaces(ctx, entry, oldEntry)
+	}
 	return f.Store.UpdateEntry(ctx, entry)
 }
 
@@ -859,25 +1106,50 @@ var (
 	}
 )
 
+// FindEntry looks up the entry at p, serving a path the store does not hold
+// from a remote mount when one covers it.
 func (f *Filer) FindEntry(ctx context.Context, p util.FullPath) (entry *Entry, err error) {
+	entry, _, err = f.findEntry(ctx, p)
+	return
+}
+
+// findEntry also reports whether the entry it returns is what the store holds
+// at p. A write needs that to know it may skip reading the path itself: an
+// entry fetched from remote describes an object the store does not hold, and a
+// lookup inside a transaction lets an expired entry live until the commit, so
+// neither answer says what is stored there.
+func (f *Filer) findEntry(ctx context.Context, p util.FullPath) (entry *Entry, fromStore bool, err error) {
 
 	if string(p) == "/" {
-		return Root, nil
+		return Root, false, nil
 	}
 	entry, err = f.Store.FindEntry(ctx, p)
+	fromStore = true
 	// A directory is deleted here one row at a time, which would strand whatever is
 	// under it, so a TTL an older build left on one is not acted on.
 	if entry != nil && entry.TtlSec > 0 && !entry.IsDirectory() {
 		if entry.IsExpireS3Enabled() {
 			if entry.GetS3ExpireTime().Before(time.Now()) && !entry.IsS3Versioning() {
-				if delErr := f.doDeleteEntryMetaAndData(ctx, entry, true, false, nil); delErr != nil {
-					glog.ErrorfCtx(ctx, "FindEntry doDeleteEntryMetaAndData %s failed: %v", entry.FullPath, delErr)
+				// Its remote delete and event would outlive a refused commit, so a
+				// lookup outside a transaction removes it.
+				gone := false
+				if ctx.Value(storeTransactionKey{}) == nil {
+					if delErr := f.doDeleteEntryMetaAndData(ctx, entry, true, false, nil); delErr != nil {
+						glog.ErrorfCtx(ctx, "FindEntry doDeleteEntryMetaAndData %s failed: %v", entry.FullPath, delErr)
+					} else {
+						gone = true
+					}
 				}
-				return nil, filer_pb.ErrNotFound
+				// The row still stands where the transaction keeps it or the delete
+				// failed, and a write replacing it owes that entry its hard link.
+				return nil, gone, filer_pb.ErrNotFound
 			}
 		} else if entry.Crtime.Add(time.Duration(entry.TtlSec) * time.Second).Before(time.Now()) {
-			f.Store.DeleteOneEntry(ctx, entry)
-			return nil, filer_pb.ErrNotFound
+			gone, delErr := f.deleteIfExpired(ctx, p)
+			if delErr != nil {
+				return nil, false, fmt.Errorf("delete expired %s: %w", p, delErr)
+			}
+			return nil, gone, filer_pb.ErrNotFound
 		}
 	}
 
@@ -885,10 +1157,29 @@ func (f *Filer) FindEntry(ctx context.Context, p util.FullPath) (entry *Entry, e
 		if lazy, lazyErr := f.maybeLazyFetchFromRemote(ctx, p); lazyErr != nil {
 			glog.V(1).InfofCtx(ctx, "FindEntry lazy fetch %s: %v", p, lazyErr)
 		} else if lazy != nil {
-			return lazy, nil
+			return lazy, false, nil
 		}
 	}
 
+	return entry, fromStore, err
+}
+
+// FindEntryWithoutRemoteFetch applies the usual expiry checks but leaves a
+// missing filer entry absent, even when its remote object still exists.
+func (f *Filer) FindEntryWithoutRemoteFetch(ctx context.Context, p util.FullPath) (*Entry, error) {
+	return f.FindEntry(context.WithValue(ctx, lazyFetchContextKey{}, true), p)
+}
+
+// FindEntryForOverwrite also returns an expired S3 entry retained inside a
+// transaction. A replacement must account for its chunks and hard links and
+// publish its deletion after commit: once overwritten, no later lookup can
+// discover it for expiry cleanup. Ordinary lookups still see it as absent.
+// A miss the store itself answered is not read again.
+func (f *Filer) FindEntryForOverwrite(ctx context.Context, p util.FullPath) (*Entry, error) {
+	entry, fromStore, err := f.findEntry(ctx, p)
+	if errors.Is(err, filer_pb.ErrNotFound) && !fromStore && ctx.Value(storeTransactionKey{}) != nil {
+		return f.Store.FindEntry(ctx, p)
+	}
 	return entry, err
 }
 
@@ -897,7 +1188,6 @@ func (f *Filer) doListDirectoryEntries(ctx context.Context, p util.FullPath, sta
 
 	// Collect expired entries during iteration to avoid deadlock with DB connection pool
 	var expiredEntries []*Entry
-	var s3ExpiredEntries []*Entry
 	var hasValidEntries bool
 
 	lastFileName, err = f.Store.ListDirectoryPrefixedEntries(ctx, p, startFileName, inclusive, limit, prefix, func(entry *Entry) (bool, error) {
@@ -910,7 +1200,7 @@ func (f *Filer) doListDirectoryEntries(ctx context.Context, p util.FullPath, sta
 				if entry.IsExpireS3Enabled() {
 					if entry.GetS3ExpireTime().Before(time.Now()) && !entry.IsS3Versioning() {
 						// Collect for deletion after iteration completes to avoid DB deadlock
-						s3ExpiredEntries = append(s3ExpiredEntries, entry)
+						expiredEntries = append(expiredEntries, entry)
 						expiredCount++
 						return true, nil
 					}
@@ -931,15 +1221,10 @@ func (f *Filer) doListDirectoryEntries(ctx context.Context, p util.FullPath, sta
 	}
 
 	// Delete expired entries after iteration completes to avoid DB connection deadlock
-	if len(s3ExpiredEntries) > 0 || len(expiredEntries) > 0 {
-		for _, entry := range s3ExpiredEntries {
-			if delErr := f.doDeleteEntryMetaAndData(ctx, entry, true, false, nil); delErr != nil {
-				glog.ErrorfCtx(ctx, "doListDirectoryEntries doDeleteEntryMetaAndData %s failed: %v", entry.FullPath, delErr)
-			}
-		}
+	if len(expiredEntries) > 0 {
 		for _, entry := range expiredEntries {
-			if delErr := f.Store.DeleteOneEntry(ctx, entry); delErr != nil {
-				glog.ErrorfCtx(ctx, "doListDirectoryEntries DeleteOneEntry %s failed: %v", entry.FullPath, delErr)
+			if delErr := f.deleteExpiredEntry(ctx, entry.FullPath); delErr != nil {
+				glog.ErrorfCtx(ctx, "doListDirectoryEntries delete expired %s failed: %v", entry.FullPath, delErr)
 			}
 		}
 

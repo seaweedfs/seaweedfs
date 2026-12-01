@@ -312,7 +312,7 @@ func OneServerCopyAndMountEcShardsFromSource(grpcDialOption grpc.DialOption,
 	fmt.Printf("allocate %d.%v %s => %s\n", volumeId, shardIdsToCopy, existingLocation, targetServer.Info.Id)
 
 	targetAddress := pb.NewServerAddressFromDataNode(targetServer.Info)
-	err = volume_move.NewMover(grpcDialOption).CopyAndMountEcShards(context.Background(), volumeId, collection, shardIdsToCopy, existingLocation, targetAddress, destDiskId, 0, os.Stdout)
+	err = volume_move.NewMover(grpcDialOption).CopyAndMountEcShards(context.Background(), volumeId, collection, shardIdsToCopy, existingLocation, targetAddress, destDiskId, "", 0, os.Stdout)
 	if err != nil {
 		return
 	}
@@ -358,7 +358,7 @@ func CountShards(ecShardInfos []*master_pb.VolumeEcShardInformationMessage) (cou
 }
 
 func CountFreeShardSlots(dn *master_pb.DataNodeInfo, diskType types.DiskType) (count int) {
-	if dn.DiskInfos == nil {
+	if dn.DiskInfos == nil || dn.GetMaintenance() {
 		return 0
 	}
 	diskInfo := dn.DiskInfos[string(diskType)]
@@ -488,11 +488,10 @@ var ErrFullTeardownNotAcked = erasure_coding.ErrFullTeardownNotAcked
 
 // PingVolumeServer probes node liveness with an empty-target Ping, which is never
 // maintenance-gated, and returns the raw Ping error (nil on success). It lets the
-// orphan sweep disambiguate a delete codes.Unavailable: a Rust volume server in
-// maintenance mode fails the maintenance-gated delete with Unavailable yet answers
-// Ping, whereas a genuinely-down node fails Ping with a transport Unavailable too.
-// A Go server returns Unknown for maintenance, which IsNodeUnreachable already
-// treats as fatal. The caller classifies the result with ClassifyNodeLiveness:
+// orphan sweep disambiguate a delete codes.Unavailable: a server that refuses the
+// delete with Unavailable yet answers Ping is up, whereas a genuinely-down node
+// fails Ping with a transport Unavailable too. A server in maintenance mode
+// returns Unknown, which IsNodeUnreachable already treats as fatal. The caller classifies the result with ClassifyNodeLiveness:
 // only a Ping that itself transport-failed (codes.Unavailable) confirms the node
 // is down; a nil error (reachable) or any other Ping error (inconclusive — e.g. a
 // pre-Ping server returning Unimplemented, which means the node is up) is fatal.
@@ -521,8 +520,8 @@ func IsNodeUnreachable(err error) bool {
 type NodeLiveness int
 
 const (
-	// NodeUp: Ping succeeded — the node is reachable (e.g. a Rust volume server
-	// in maintenance mode that fails the delete but answers Ping).
+	// NodeUp: Ping succeeded — the node is reachable (e.g. a server that refuses
+	// the delete but answers Ping).
 	NodeUp NodeLiveness = iota
 	// NodeDown: Ping itself transport-failed with codes.Unavailable — the node is
 	// confirmed unreachable. The only state the orphan sweep may skip.
@@ -1175,7 +1174,7 @@ func toBalancerTopology(ecNodes []*EcNode, collections []string, diskType types.
 	for _, en := range ecNodes {
 		rackKey := string(en.DC) + ":" + string(en.Rack)
 		node := topo.AddNode(en.Info.Id, string(en.DC), rackKey, en.FreeEcSlot)
-		if noReceiveTargets[en.Info.Id] {
+		if noReceiveTargets[en.Info.Id] || en.Info.GetMaintenance() {
 			node.SetNoReceive()
 		}
 		// Group by physical machine (host) so shards spread across machines, not just
@@ -1207,6 +1206,7 @@ func toBalancerTopology(ecNodes []*EcNode, collections []string, diskType types.
 				}
 				selected[eci.Id] = true
 				node.AddShards(eci.Id, eci.Collection, eci.DiskId, erasure_coding.ShardBits(eci.EcIndexBits))
+				node.SetEncodeTs(eci.Id, eci.Collection, eci.DiskId, eci.EncodeTsNs)
 				if d, p := ecbalancer.VolumeShardRatio(eci); d > 0 || p > 0 {
 					volRatios[volRatioKey{eci.Collection, eci.Id}] = [2]int{d, p}
 				}
@@ -1439,12 +1439,13 @@ func (ecb *ecBalancer) applyShardMoveRPC(src, dst *EcNode, collection string, vi
 		return nil
 	}
 	return volume_move.NewMover(ecb.env.GrpcDialOption).MoveEcShards(context.Background(), volume_move.EcShardMove{
-		VolumeId:   vid,
-		Collection: collection,
-		ShardIds:   []erasure_coding.ShardId{shardId},
-		Source:     srcAddr,
-		Target:     dstAddr,
-		TargetDisk: destDiskId,
+		VolumeId:       vid,
+		Collection:     collection,
+		ShardIds:       []erasure_coding.ShardId{shardId},
+		Source:         srcAddr,
+		Target:         dstAddr,
+		TargetDisk:     destDiskId,
+		TargetDiskType: ecb.diskType.String(),
 	}, volume_move.EcMoveOptions{IoBytePerSecond: ecb.ioBytePerSecond, Writer: os.Stdout})
 }
 

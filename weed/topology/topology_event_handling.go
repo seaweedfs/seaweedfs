@@ -22,6 +22,7 @@ func (t *Topology) StartRefreshWritableVolumes(grpcDialOption grpc.DialOption, g
 				freshThreshHold := time.Now().Unix() - 3*t.pulse //3 times of sleep interval
 				t.CollectDeadNodeAndFullVolumes(freshThreshHold, t.volumeSizeLimit, growThreshold)
 				t.DecayQuietVolumeSizes()
+				t.ReleaseDegradedVolumes()
 				t.retryPendingQuarantineReleases()
 			}
 			time.Sleep(time.Duration(float32(t.pulse*1e3)*(1+rand.Float32())) * time.Millisecond)
@@ -76,7 +77,7 @@ func (t *Topology) SetVolumeCapacityFull(volumeInfo storage.VolumeInfo) bool {
 	for _, dn := range vidLocations.list {
 		if !volumeInfo.ReadOnly {
 
-			disk := dn.getOrCreateDisk(volumeInfo.DiskType)
+			disk := dn.getOrCreateDiskWithLock(volumeInfo.DiskType)
 			disk.UpAdjustDiskUsageDelta(types.ToDiskType(volumeInfo.DiskType), &DiskUsageCounts{
 				activeVolumeCount: -1,
 			})

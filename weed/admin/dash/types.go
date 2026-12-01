@@ -18,12 +18,21 @@ type ClusterTopology struct {
 	TotalVolumes  int            `json:"total_volumes"`
 	// TotalChunks counts chunks stored in volumes, not filer entries: a file
 	// is split into one or more chunks.
-	TotalChunks int64     `json:"total_chunks"`
-	TotalSize   int64     `json:"total_size"`
-	UpdatedAt   time.Time `json:"updated_at"`
+	TotalChunks int64 `json:"total_chunks"`
+	TotalSize   int64 `json:"total_size"`
+	// DiskUsage and DiskCapacity sum the volume servers' DiskUsage and
+	// DiskCapacity: the bytes in use on their disks, parity, deleted needles
+	// and retained EC generations included, and the disks' size.
+	DiskUsage    int64     `json:"disk_usage"`
+	DiskCapacity int64     `json:"disk_capacity"`
+	UpdatedAt    time.Time `json:"updated_at"`
 	// TierStats breaks volumes and EC shards down by storage tier: local
 	// disk types plus one entry per remote storage holding tiered volumes.
 	TierStats []TierStats `json:"tier_stats"`
+	// UnderReplicatedVolumes and MisplacedVolumes count the volumes
+	// volume.fix.replication would repair.
+	UnderReplicatedVolumes int `json:"under_replicated_volumes"`
+	MisplacedVolumes       int `json:"misplaced_volumes"`
 }
 
 type MasterNode struct {
@@ -507,6 +516,9 @@ type ClusterVolumeServersData struct {
 	TotalVolumes       int            `json:"total_volumes"`
 	TotalCapacity      int64          `json:"total_capacity"`
 	LastUpdated        time.Time      `json:"last_updated"`
+	// DefaultPlacementServers sit in DefaultDataCenter or DefaultRack while
+	// other servers name theirs.
+	DefaultPlacementServers []VolumeServer `json:"default_placement_servers,omitempty"`
 }
 
 // Type aliases for maintenance package types to support existing code

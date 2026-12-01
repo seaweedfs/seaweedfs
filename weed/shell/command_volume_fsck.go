@@ -14,6 +14,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -68,6 +69,7 @@ type commandVolumeFsck struct {
 	verifyNeedle              *bool
 	filerSigningKey           string
 	unresolvedManifestEntries atomic.Int64
+	pastSpanChunks            sync.Map // pastSpanChunk -> struct{}
 	purgedDirsLock            sync.Mutex
 	purgedDirs                map[util.FullPath]struct{}
 }
@@ -100,10 +102,10 @@ func (c *commandVolumeFsck) Help() string {
 		The default 5h cutoff provides sufficient buffer for metadata commits.
 
 	Step 2 reads the filer from one consistent snapshot when its store supports
-	that (the SQL stores do), so a file renamed while the filer is being read is
-	still counted and its chunks are not mistaken for orphans. Other stores are
-	walked directory by directory; there, avoid running with -reallyDeleteFromVolume
-	while files are being renamed or moved.
+	that (the SQL stores and etcd do), so a file renamed while the filer is being
+	read is still counted and its chunks are not mistaken for orphans. Other
+	stores are walked directory by directory; there, avoid running with
+	-reallyDeleteFromVolume while files are being renamed or moved.
 
 	With -findMissingChunksInFiler, -volumeId may name a volume the master no
 	longer lists, to find the filer entries that still reference it. A volume is
@@ -141,7 +143,7 @@ func (c *commandVolumeFsck) Do(args []string, commandEnv *CommandEnv, writer io.
 	c.verifyNeedle = fsckCommand.Bool("verifyNeedles", false, "check needles status from volume server")
 
 	if err = fsckCommand.Parse(args); err != nil {
-		return nil
+		return err
 	}
 
 	// The command struct is a singleton registered in init(), so any state
@@ -149,6 +151,7 @@ func (c *commandVolumeFsck) Do(args []string, commandEnv *CommandEnv, writer io.
 	// unresolved-manifest counter so a previous failed run can't permanently
 	// suppress -reallyDeleteFromVolume in this session.
 	c.unresolvedManifestEntries.Store(0)
+	c.pastSpanChunks.Clear()
 	c.purgedDirs = make(map[util.FullPath]struct{})
 
 	if err = commandEnv.confirmIsLocked(args); err != nil {
@@ -323,12 +326,23 @@ func (c *commandVolumeFsck) Do(args []string, commandEnv *CommandEnv, writer io.
 	return nil
 }
 
-func (c *commandVolumeFsck) collectFilerFileIdAndPaths(dataNodeVolumeIdToVInfo map[string]map[uint32]VInfo, purgeAbsent bool, queuePurge func(purgeItem), collectModifyFromAtNs int64, cutoffFromAtNs int64) error {
+func (c *commandVolumeFsck) collectFilerFileIdAndPaths(dataNodeVolumeIdToVInfo map[string]map[uint32]VInfo, purgeAbsent bool, queuePurge func(purgeItem), collectModifyFromAtNs int64, cutoffFromAtNs int64) (err error) {
 	if *c.verbose {
 		fmt.Fprintf(c.writer, "checking each file from filer path /...\n")
 	}
 
 	files := make(map[uint32]*os.File)
+	writers := make(map[uint32]*bufio.Writer)
+	defer func() {
+		for vid, f := range files {
+			if flushErr := writers[vid].Flush(); flushErr != nil && err == nil {
+				err = fmt.Errorf("failed to write file %s: %w", f.Name(), flushErr)
+			}
+			if closeErr := f.Close(); closeErr != nil && err == nil {
+				err = fmt.Errorf("failed to close file %s: %w", f.Name(), closeErr)
+			}
+		}
+	}()
 	for _, volumeIdToServer := range dataNodeVolumeIdToVInfo {
 		for vid := range volumeIdToServer {
 			if _, ok := files[vid]; ok {
@@ -339,20 +353,17 @@ func (c *commandVolumeFsck) collectFilerFileIdAndPaths(dataNodeVolumeIdToVInfo m
 				return fmt.Errorf("failed to create file %s: %v", getFilerFileIdFile(c.tempFolder, vid), openErr)
 			}
 			files[vid] = dst
+			writers[vid] = bufio.NewWriterSize(dst, 64*1024)
 		}
 	}
-	defer func() {
-		for _, f := range files {
-			f.Close()
-		}
-	}()
 
 	return doTraverseAndSaving(c.env, c.writer, "/", false, false,
 		func(ctx context.Context, entry *filer_pb.FullEntry, outputChan chan interface{}) (err error) {
 			if *c.verbose && entry.Entry.IsDirectory {
 				fmt.Fprintf(c.writer, "checking directory %s\n", util.NewFullPath(entry.Dir, entry.Entry.Name))
 			}
-			dataChunks, manifestChunks, resolveErr := filer.ResolveChunkManifest(ctx, filer.LookupFn(c.env), entry.Entry.GetChunks(), 0, math.MaxInt64, nil)
+			lookupFn := filer.LookupFn(c.env)
+			dataChunks, manifestChunks, resolveErr := filer.ResolveChunkManifest(ctx, lookupFn, entry.Entry.GetChunks(), 0, math.MaxInt64, nil, false)
 			if resolveErr != nil {
 				// Cancellation/deadline isn't manifest corruption; surface it
 				// so the BFS bails out cleanly without polluting the
@@ -375,6 +386,31 @@ func (c *commandVolumeFsck) collectFilerFileIdAndPaths(dataNodeVolumeIdToVInfo m
 				dataChunks = entry.Entry.GetChunks()
 				manifestChunks = nil
 			}
+			// Chunks past a shortened manifest's span are referenced but never
+			// read, so they neither trigger nor claim the purge. If the cut view
+			// cannot be resolved, every resolved chunk counts as past the span.
+			var pastSpan map[string]bool
+			if queuePurge != nil && len(manifestChunks) > 0 {
+				visibleData, visibleManifests, visibleErr := filer.ResolveChunkManifest(ctx, lookupFn, entry.Entry.GetChunks(), 0, math.MaxInt64, nil, true)
+				if errors.Is(visibleErr, context.Canceled) || errors.Is(visibleErr, context.DeadlineExceeded) {
+					return visibleErr
+				}
+				visible := make(map[string]bool)
+				if visibleErr != nil {
+					fmt.Fprintf(c.writer, "WARNING: ResolveChunkManifest failed for %s: %v — not purging for its manifest chunks\n",
+						util.NewFullPath(entry.Dir, entry.Entry.Name), visibleErr)
+				} else {
+					for _, chunk := range slices.Concat(visibleData, visibleManifests) {
+						visible[chunk.GetFileIdString()] = true
+					}
+				}
+				pastSpan = make(map[string]bool)
+				for _, chunk := range slices.Concat(dataChunks, manifestChunks) {
+					if fid := chunk.GetFileIdString(); !visible[fid] {
+						pastSpan[fid] = true
+					}
+				}
+			}
 			dataChunks = append(dataChunks, manifestChunks...)
 			// One Filer entry can have many missing chunks; delete the path only once.
 			purgePathQueued := false
@@ -389,10 +425,15 @@ func (c *commandVolumeFsck) collectFilerFileIdAndPaths(dataNodeVolumeIdToVInfo m
 				if len(c.volumeIds) > 0 {
 					_, selectedVolume = c.volumeIds[chunk.Fid.VolumeId]
 				}
+				chunkPastSpan := pastSpan[chunk.GetFileIdString()]
+				if chunkPastSpan {
+					c.pastSpanChunks.Store(pastSpanChunk{path: util.NewFullPath(entry.Dir, entry.Entry.Name), volumeId: chunk.Fid.VolumeId, needleId: types.NeedleId(chunk.Fid.FileKey)}, struct{}{})
+				}
 				purgePath := purgeAbsent &&
 					selectedVolume &&
 					!c.knownVolumeIds[chunk.Fid.VolumeId] &&
-					!purgePathQueued && c.collectionMatcher == nil
+					!purgePathQueued && c.collectionMatcher == nil &&
+					!chunkPastSpan
 				if purgePath {
 					purgePathQueued = true
 				}
@@ -415,21 +456,21 @@ func (c *commandVolumeFsck) collectFilerFileIdAndPaths(dataNodeVolumeIdToVInfo m
 			buffer := make([]byte, readbufferSize)
 			for item := range outputChan {
 				i := item.(*Item)
-				if f, ok := files[i.vid]; ok {
+				if w, ok := writers[i.vid]; ok {
 					util.Uint64toBytes(buffer, i.fileKey)
 					util.Uint32toBytes(buffer[8:], i.cookie)
 					util.Uint32toBytes(buffer[12:], uint32(len(i.path)))
-					if _, err := f.Write(buffer); err != nil {
+					if _, err := w.Write(buffer); err != nil {
 						return err
 					}
-					if _, err := f.Write([]byte(i.path)); err != nil {
+					if _, err := w.Write([]byte(i.path)); err != nil {
 						return err
 					}
 					util.Uint32toBytes(buffer[:4], uint32(len(i.hardLinkId)))
-					if _, err := f.Write(buffer[:4]); err != nil {
+					if _, err := w.Write(buffer[:4]); err != nil {
 						return err
 					}
-					if _, err := f.Write(i.hardLinkId); err != nil {
+					if _, err := w.Write(i.hardLinkId); err != nil {
 						return err
 					}
 				} else if *c.findMissingChunksInFiler {
@@ -690,8 +731,9 @@ func (c *commandVolumeFsck) readFilerFileIdFile(volumeId uint32, fn func(needleI
 	}
 	defer fp.Close()
 
-	br := bufio.NewReader(fp)
+	br := bufio.NewReaderSize(fp, 64*1024)
 	buffer := make([]byte, readbufferSize)
+	pathBuf := make([]byte, 512)
 	var readSize int
 	var readErr error
 	item := &Item{vid: volumeId}
@@ -709,15 +751,17 @@ func (c *commandVolumeFsck) readFilerFileIdFile(volumeId uint32, fn func(needleI
 		item.fileKey = util.BytesToUint64(buffer[:8])
 		item.cookie = util.BytesToUint32(buffer[8:12])
 		pathSize := util.BytesToUint32(buffer[12:16])
-		pathBytes := make([]byte, int(pathSize))
-		n, err := io.ReadFull(br, pathBytes)
+		if int(pathSize) > len(pathBuf) {
+			pathBuf = make([]byte, pathSize)
+		}
+		n, err := io.ReadFull(br, pathBuf[:pathSize])
 		if err != nil {
 			return fmt.Errorf("read fid path for volume %d,%x%08x: %w", volumeId, item.fileKey, item.cookie, err)
 		}
 		if n != int(pathSize) {
 			return fmt.Errorf("read fid path size mismatch for volume %d,%x%08x: got %d want %d", volumeId, item.fileKey, item.cookie, n, pathSize)
 		}
-		item.path = util.FullPath(pathBytes)
+		item.path = util.FullPath(string(pathBuf[:pathSize]))
 		item.hardLinkId = nil
 		if _, err := io.ReadFull(br, buffer[:4]); err != nil {
 			return fmt.Errorf("read fid hard link id size for volume %d,%x%08x: %w", volumeId, item.fileKey, item.cookie, err)
@@ -745,12 +789,21 @@ func (c *commandVolumeFsck) oneVolumeFileIdsCheckOneVolume(dataNodeId string, vo
 	if err = db.LoadFromIdx(getVolumeFileIdFile(c.tempFolder, dataNodeId, volumeId)); err != nil {
 		return
 	}
+	// path -> whether its purge is queued
+	seenPaths := make(map[util.FullPath]bool)
 	if err = c.readFilerFileIdFile(volumeId, func(needleId types.NeedleId, itemPath util.FullPath, hardLinkId []byte) {
-		if _, found := db.Get(needleId); !found {
+		if _, found := db.Get(needleId); found {
+			return
+		}
+		queued, seen := seenPaths[itemPath]
+		if !seen {
 			fmt.Fprintf(c.writer, "%s\n", itemPath)
-			if queuePurge != nil {
-				queuePurge(purgeItem{path: itemPath, hardLinkId: hardLinkId})
-			}
+		}
+		_, pastSpan := c.pastSpanChunks.Load(pastSpanChunk{path: itemPath, volumeId: volumeId, needleId: needleId})
+		purge := !queued && queuePurge != nil && !pastSpan
+		seenPaths[itemPath] = queued || purge
+		if purge {
+			queuePurge(purgeItem{path: itemPath, hardLinkId: hardLinkId})
 		}
 	}); err != nil {
 		return
@@ -763,25 +816,50 @@ type purgeItem struct {
 	hardLinkId []byte
 }
 
-// startPurgeWorkers fans deletes across at least one worker and returns a
-// queue function plus a finish function that closes the channels and waits
-// for in-flight deletes. Paths that share a hard link id always land on the
-// same worker, so their shared hard-link counter updates stay serialized —
-// concurrent deletes of the same id could both read count N and write N-1,
-// leaving the shared record behind after every path is gone.
-func startPurgeWorkers(workers int, deleteFn func(util.FullPath)) (queue func(purgeItem), finish func()) {
+type pastSpanChunk struct {
+	path     util.FullPath
+	volumeId uint32
+	needleId types.NeedleId
+}
+
+const (
+	purgeBatchSize         = 64
+	purgeChannelBufferSize = 4096
+)
+
+// startPurgeWorkers fans deletes across at least one worker, handing each
+// one batches of the paths already queued for it, and returns a queue
+// function plus a finish function that closes the channels and waits for
+// in-flight deletes. Paths that share a hard link id always land on the
+// same worker, so their shared hard-link counter updates stay serialized.
+func startPurgeWorkers(workers int, deleteFn func([]purgeItem)) (queue func(purgeItem), finish func()) {
 	if workers < 1 {
 		workers = 1
 	}
 	chans := make([]chan purgeItem, workers)
 	var wg sync.WaitGroup
 	for w := range chans {
-		chans[w] = make(chan purgeItem, 128)
+		chans[w] = make(chan purgeItem, purgeChannelBufferSize)
 		wg.Add(1)
 		go func(ch <-chan purgeItem) {
 			defer wg.Done()
+			batch := make([]purgeItem, 0, purgeBatchSize)
 			for it := range ch {
-				deleteFn(it.path)
+				batch = append(batch, it)
+			drain:
+				for len(batch) < purgeBatchSize {
+					select {
+					case next, ok := <-ch:
+						if !ok {
+							break drain
+						}
+						batch = append(batch, next)
+					default:
+						break drain
+					}
+				}
+				deleteFn(batch)
+				batch = batch[:0]
 			}
 		}(chans[w])
 	}
@@ -799,11 +877,38 @@ func startPurgeWorkers(workers int, deleteFn func(util.FullPath)) (queue func(pu
 		}
 }
 
-func (c *commandVolumeFsck) httpDelete(path util.FullPath) {
+func (c *commandVolumeFsck) httpDelete(items []purgeItem) {
+	if len(items) == 0 {
+		return
+	}
+	deleted := make(map[util.FullPath]struct{}, len(items))
+	localPurgedDirs := make(map[util.FullPath]struct{})
+
+	for _, it := range items {
+		if _, ok := deleted[it.path]; ok {
+			continue
+		}
+		if c.doHttpDelete(it.path) {
+			deleted[it.path] = struct{}{}
+			dir, _ := it.path.DirAndName()
+			localPurgedDirs[util.FullPath(dir)] = struct{}{}
+		}
+	}
+
+	if len(localPurgedDirs) > 0 {
+		c.purgedDirsLock.Lock()
+		for dir := range localPurgedDirs {
+			c.purgedDirs[dir] = struct{}{}
+		}
+		c.purgedDirsLock.Unlock()
+	}
+}
+
+func (c *commandVolumeFsck) doHttpDelete(path util.FullPath) bool {
 	req, err := http.NewRequest(http.MethodDelete, "", nil)
 	if err != nil {
 		fmt.Fprintf(c.writer, "HTTP delete request error: %v\n", err)
-		return
+		return false
 	}
 
 	req.URL = &url.URL{
@@ -824,28 +929,29 @@ func (c *commandVolumeFsck) httpDelete(path util.FullPath) {
 	resp, err := util_http.GetGlobalHttpClient().Do(req)
 	if err != nil {
 		fmt.Fprintf(c.writer, "DELETE fetch error: %v\n", err)
-		return
+		return false
 	}
 	defer resp.Body.Close()
 
-	_, err = io.ReadAll(resp.Body)
-	if err != nil {
-		fmt.Fprintf(c.writer, "DELETE response error: %v\n", err)
-	}
-
 	if *c.verbose {
+		body, err := io.ReadAll(resp.Body)
+		if err != nil {
+			fmt.Fprintf(c.writer, "DELETE response error: %v\n", err)
+		}
 		fmt.Fprintln(c.writer, "delete response Status : ", resp.Status)
 		fmt.Fprintln(c.writer, "delete response Headers : ", resp.Header)
+		if len(body) > 0 {
+			fmt.Fprintln(c.writer, "delete response Body : ", string(body))
+		}
+	} else if _, err := io.Copy(io.Discard, resp.Body); err != nil {
+		fmt.Fprintf(c.writer, "DELETE response error: %v\n", err)
 	}
 
 	if resp.StatusCode >= http.StatusMultipleChoices {
 		fmt.Fprintf(c.writer, "DELETE %s failed: %s\n", path, resp.Status)
-	} else {
-		dir, _ := path.DirAndName()
-		c.purgedDirsLock.Lock()
-		c.purgedDirs[util.FullPath(dir)] = struct{}{}
-		c.purgedDirsLock.Unlock()
+		return false
 	}
+	return true
 }
 
 // purgeEmptyDirectories removes the directories emptied by the purged entries, walking up while each parent is empty too.
@@ -1080,7 +1186,7 @@ func (c *commandVolumeFsck) purgeFileIdsForOneVolume(volumeId uint32, fileIds []
 		go func(server pb.ServerAddress, fidList []string) {
 			defer wg.Done()
 
-			deleteResults := operation.DeleteFileIdsAtOneVolumeServer(context.Background(), server, c.env.option.GrpcDialOption, fidList, false)
+			deleteResults := operation.DeleteFileIdsAtOneVolumeServer(context.Background(), server, c.env.option.GrpcDialOption, fidList, false, false)
 			if deleteResults != nil {
 				resultChan <- deleteResults
 			}

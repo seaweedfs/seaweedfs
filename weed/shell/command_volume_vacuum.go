@@ -38,6 +38,10 @@ func (c *commandVacuum) Help() string {
 	Without -volumeId this runs the same sweep as the automatic vacuum, which skips
 	read-only volumes. Name a read-only volume with -volumeId to vacuum it anyway.
 
+	The master runs one vacuum at a time. While the automatic vacuum or another
+	request is running, this command fails instead of waiting for its turn. Run it
+	again later, or pause the automatic vacuum first with volume.vacuum.disable.
+
 `
 }
 
@@ -45,14 +49,29 @@ func (c *commandVacuum) HasTag(CommandTag) bool {
 	return false
 }
 
+func newVolumeVacuumFlagSet(name string) (fs *flag.FlagSet, garbageThreshold *float64, collection, volumeIds *string) {
+	fs = flag.NewFlagSet(name, flag.ContinueOnError)
+	garbageThreshold = fs.Float64("garbageThreshold", 0.3, "vacuum when garbage is more than this limit")
+	collection = fs.String("collection", "", "comma-separated collection names, wildcards, or regex patterns; empty or \"*\" matches all, \""+CollectionDefault+"\" the collection with no name")
+	volumeIds = fs.String("volumeId", "", "comma-separated list of volume IDs")
+	return
+}
+
+func (c *commandVacuum) argsApply(args []string) bool {
+	fs, _, collection, _ := newVolumeVacuumFlagSet(c.Name())
+	fs.SetOutput(io.Discard)
+	if fs.Parse(args) != nil {
+		return false
+	}
+	_, err := wildcard.CompileCollectionMatcher(*collection)
+	return err == nil
+}
+
 func (c *commandVacuum) Do(args []string, commandEnv *CommandEnv, writer io.Writer) (err error) {
 
-	volumeVacuumCommand := flag.NewFlagSet(c.Name(), flag.ContinueOnError)
-	garbageThreshold := volumeVacuumCommand.Float64("garbageThreshold", 0.3, "vacuum when garbage is more than this limit")
-	collection := volumeVacuumCommand.String("collection", "", "comma-separated collection names, wildcards, or regex patterns; empty or \"*\" matches all, \""+CollectionDefault+"\" the collection with no name")
-	volumeIds := volumeVacuumCommand.String("volumeId", "", "comma-separated list of volume IDs")
+	volumeVacuumCommand, garbageThreshold, collection, volumeIds := newVolumeVacuumFlagSet(c.Name())
 	if err = volumeVacuumCommand.Parse(args); err != nil {
-		return nil
+		return err
 	}
 
 	collectionMatcher, err := wildcard.CompileCollectionMatcher(*collection)
@@ -157,11 +176,25 @@ func (c *commandVacuum) Do(args []string, commandEnv *CommandEnv, writer io.Writ
 			return err
 		})
 		if err != nil {
-			return err
+			// A list of volumes or collections is several requests, and a vacuum
+			// that starts in between only fails the ones after it.
+			return fmt.Errorf("vacuum %s: %w", describeVacuumRequest(req), err)
 		}
 	}
 
 	return nil
+}
+
+func describeVacuumRequest(req *master_pb.VacuumVolumeRequest) string {
+	switch {
+	case req.VolumeId != 0 && req.Collection != "":
+		return fmt.Sprintf("volume %d in collection %s", req.VolumeId, req.Collection)
+	case req.VolumeId != 0:
+		return fmt.Sprintf("volume %d", req.VolumeId)
+	case req.Collection != "":
+		return "collection " + req.Collection
+	}
+	return "all volumes"
 }
 
 // vidReplica pairs a volume replica's read-only state with the server that

@@ -100,8 +100,9 @@ func TestRefineDenialForBucketName(t *testing.T) {
 		{"authentication failed", "Bad_Bucket", nil, s3err.ErrAccessDenied, s3err.ErrAccessDenied},
 		{"bad signature", "Bad_Bucket", nil, s3err.ErrSignatureDoesNotMatch, s3err.ErrSignatureDoesNotMatch},
 	}
+	iam := &IdentityAccessManagement{}
 	for _, c := range cases {
-		assert.Equal(t, c.want, refineDenialForBucketName(req(c.bucket), c.identity, c.in), c.name)
+		assert.Equal(t, c.want, iam.refineDenialForBucketName(req(c.bucket), c.identity, c.in), c.name)
 	}
 }
 

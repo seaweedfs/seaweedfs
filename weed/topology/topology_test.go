@@ -288,6 +288,25 @@ func TestDataNodeToDataNodeInfo_IncludeEmptyDiskFromUsage(t *testing.T) {
 	}
 }
 
+func TestDataNodeToDataNodeInfoLastHeartbeat(t *testing.T) {
+	dn := NewDataNode("node-1")
+	if got := dn.ToDataNodeInfo(VolumeFilter{}).LastHeartbeatNs; got != 0 {
+		t.Fatalf("LastHeartbeatNs before any heartbeat = %d, want 0", got)
+	}
+	if !dn.LastHeartbeat().IsZero() {
+		t.Fatalf("LastHeartbeat before any heartbeat = %v, want zero", dn.LastHeartbeat())
+	}
+
+	beat := time.Unix(1700000000, 123456789)
+	dn.SetLastHeartbeat(beat)
+	if got := dn.ToDataNodeInfo(VolumeFilter{}).LastHeartbeatNs; got != beat.UnixNano() {
+		t.Fatalf("LastHeartbeatNs = %d, want %d", got, beat.UnixNano())
+	}
+	if !dn.LastHeartbeat().Equal(beat) {
+		t.Fatalf("LastHeartbeat = %v, want %v", dn.LastHeartbeat(), beat)
+	}
+}
+
 func assert(t *testing.T, message string, actual, expected int) {
 	if actual != expected {
 		t.Fatalf("unexpected %s: %d, expected: %d", message, actual, expected)
@@ -638,6 +657,40 @@ func TestListCollections(t *testing.T) {
 				t.Errorf("got %v, want %v", got, tc.want)
 			}
 		})
+	}
+}
+
+// A collection delete that queues for the write lock while ListCollections
+// reads the collections must not wedge both.
+func TestListCollectionsWithConcurrentCollectionDelete(t *testing.T) {
+	rp, _ := super_block.NewReplicaPlacementFromString("000")
+	topo := NewTopology("weedfs", sequence.NewMemorySequencer(), 32*1024, 5, false)
+
+	stop := make(chan struct{})
+	defer close(stop)
+	go func() {
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			topo.GetVolumeLayout("churn", rp, needle.EMPTY_TTL, types.HardDriveType)
+			topo.DeleteCollection("churn")
+		}
+	}()
+
+	listed := make(chan struct{})
+	go func() {
+		defer close(listed)
+		for i := 0; i < 100000; i++ {
+			topo.ListCollections(true, false)
+		}
+	}()
+	select {
+	case <-listed:
+	case <-time.After(10 * time.Second):
+		t.Fatal("ListCollections deadlocked with a concurrent DeleteCollection")
 	}
 }
 

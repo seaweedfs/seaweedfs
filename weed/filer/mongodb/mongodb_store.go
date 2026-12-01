@@ -334,6 +334,9 @@ func (store *MongodbStore) ListDirectoryPrefixedEntries(ctx context.Context, dir
 			break
 		}
 	}
+	if err == nil {
+		err = cur.Err()
+	}
 
 	if errClose := cur.Close(ctx); errClose != nil {
 		glog.V(0).InfofCtx(ctx, "list iterator close: %v", errClose)

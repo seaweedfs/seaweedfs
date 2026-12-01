@@ -2,6 +2,7 @@ package topology
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math/rand/v2"
 	"reflect"
@@ -69,6 +70,16 @@ var (
 )
 
 type VolumeGrowOption struct {
+	// layoutLoad is set only during one grow request: the writable
+	// volumes of the layout being grown on each data node. See lessLoaded.
+	layoutLoad map[*DataNode]int
+	// refused holds the data nodes that refused an allocation earlier in the
+	// same grow request; they offer no free slots for the rest of it.
+	refused map[*DataNode]bool
+	// collection is the collection the grow request started in, so a delete
+	// of it stops the request instead of the request recreating it.
+	collection *Collection
+
 	Collection         string                        `json:"collection,omitempty"`
 	ReplicaPlacement   *super_block.ReplicaPlacement `json:"replication,omitempty"`
 	Ttl                *needle.TTL                   `json:"ttl,omitempty"`
@@ -136,27 +147,65 @@ func (vg *VolumeGrowth) AutomaticGrowByType(option *VolumeGrowOption, grpcDialOp
 		targetCount = vg.findVolumeCount(option.ReplicaPlacement.GetCopyCount())
 	}
 	result, err = vg.GrowByCountAndType(grpcDialOption, targetCount, option, topo)
-	if len(result) > 0 && len(result)%option.ReplicaPlacement.GetCopyCount() == 0 {
+	// result only holds fully created volumes; degraded ones have fewer
+	// locations than the placement's copy count.
+	if len(result) > 0 {
 		return result, nil
 	}
 	return result, err
 }
 func (vg *VolumeGrowth) GrowByCountAndType(grpcDialOption grpc.DialOption, targetCount uint32, option *VolumeGrowOption, topo *Topology) (result []*master_pb.VolumeLocation, err error) {
+	// Taken before waiting for the lock: a delete that lands while this request
+	// waits behind another grow stops it as well.
+	collection := topo.getOrCreateCollection(option.Collection)
 	vg.accessLock.Lock()
 	defer vg.accessLock.Unlock()
 
+	// findAndGrow scans the layout for its load once per request, after
+	// warmup, and adds each volume it creates, so the scan does not hold the
+	// layout's lock, which assigns need, once per volume. The copy keeps that
+	// load out of the caller's option.
+	placed := *option
+	placed.layoutLoad = nil
+	placed.refused = nil
+	placed.collection = collection
+	option = &placed
+	retries := 0
 	for i := uint32(0); i < targetCount; i++ {
-		if res, e := vg.findAndGrow(grpcDialOption, topo, option); e == nil {
+		res, e := vg.findAndGrow(grpcDialOption, topo, option)
+		if e == nil {
 			result = append(result, res...)
 			stats.MasterVolumeCreationCounter.WithLabelValues("success").Inc()
-		} else {
-			glog.V(0).Infof("create %d volume, created %d: %v", targetCount, len(result), e)
-			stats.MasterVolumeCreationCounter.WithLabelValues("failure").Inc()
-			return result, e
+			continue
 		}
+		stats.MasterVolumeCreationCounter.WithLabelValues("failure").Inc()
+		// A server that refused the allocation is left out of the next
+		// attempt, so it places the volume elsewhere if it can.
+		var refused *allocateError
+		if errors.As(e, &refused) && retries < maxAllocateRetries {
+			retries++
+			i--
+			continue
+		}
+		glog.V(0).Infof("create %d volume, created %d: %v", targetCount, len(result), e)
+		return result, e
 	}
 	return
 }
+
+// maxAllocateRetries bounds how many refused allocations one grow request
+// retries on other servers.
+const maxAllocateRetries = 3
+
+// allocateError is a volume allocation that one server refused.
+type allocateError struct {
+	server *DataNode
+	err    error
+}
+
+func (e *allocateError) Error() string { return e.err.Error() }
+
+func (e *allocateError) Unwrap() error { return e.err }
 
 func (vg *VolumeGrowth) findAndGrow(grpcDialOption grpc.DialOption, topo *Topology, option *VolumeGrowOption) (result []*master_pb.VolumeLocation, err error) {
 	// Wait for warmup to complete before searching for slots so the
@@ -165,8 +214,27 @@ func (vg *VolumeGrowth) findAndGrow(grpcDialOption grpc.DialOption, topo *Topolo
 		glog.V(0).Infof("wait for volume servers to join back")
 		time.Sleep(topo.WarmupDuration() / WarmupPulseMultiplier / 2)
 	}
+	if !topo.lockForGrowth(option) {
+		return nil, fmt.Errorf("collection %q is being deleted", option.Collection)
+	}
+	defer option.collection.unlockForGrowth()
+	if option.layoutLoad == nil {
+		option.layoutLoad = option.withLayoutLoad(topo).layoutLoad
+	}
 
 	servers, reservation, e := vg.findEmptySlotsForOneVolume(topo, option, true) // use reservations
+	if e != nil && len(option.refused) > 0 {
+		// Only servers that refused are left, so try them again.
+		retry := *option
+		retry.refused = nil
+		servers, reservation, e = vg.findEmptySlotsForOneVolume(topo, &retry, true)
+	}
+	var degraded *super_block.ReplicaPlacement
+	if e != nil {
+		if s, r, rp, ok := vg.findDegradedSlots(topo, option); ok {
+			servers, reservation, degraded, e = s, r, rp, nil
+		}
+	}
 	if e != nil {
 		return nil, e
 	}
@@ -180,8 +248,24 @@ func (vg *VolumeGrowth) findAndGrow(grpcDialOption grpc.DialOption, topo *Topolo
 	if raftErr != nil {
 		return nil, raftErr
 	}
+	if degraded != nil {
+		// Flag before grow registers the volume, so it turns writable with
+		// the copies it gets; the super block keeps the requested placement.
+		vl := topo.GetVolumeLayout(option.Collection, option.ReplicaPlacement, option.Ttl, option.DiskType)
+		vl.markDegraded(vid, servers)
+		topo.degradedGrown.Store(true)
+		defer func() {
+			if err != nil {
+				vl.unmarkDegraded(vid)
+			}
+		}()
+		glog.V(0).Infof("topology cannot hold replication %s: growing volume %d with %d copies (%s)", option.ReplicaPlacement, vid, len(servers), degraded)
+	}
 	if err = vg.grow(grpcDialOption, topo, vid, option, reservation, servers...); err == nil {
 		for _, server := range servers {
+			if option.layoutLoad != nil {
+				option.layoutLoad[server]++
+			}
 			result = append(result, &master_pb.VolumeLocation{
 				Url:        server.Url(),
 				PublicUrl:  server.PublicUrl,
@@ -190,6 +274,11 @@ func (vg *VolumeGrowth) findAndGrow(grpcDialOption grpc.DialOption, topo *Topolo
 				NewVids:    []uint32{uint32(vid)},
 			})
 		}
+	} else if refused := (*allocateError)(nil); errors.As(err, &refused) {
+		if option.refused == nil {
+			option.refused = make(map[*DataNode]bool)
+		}
+		option.refused[refused.server] = true
 	}
 	return
 }
@@ -201,6 +290,10 @@ func (vg *VolumeGrowth) findAndGrow(grpcDialOption grpc.DialOption, topo *Topolo
 // 2. find rest data nodes
 // If useReservations is true, reserves capacity on each server and returns reservation info
 func (vg *VolumeGrowth) findEmptySlotsForOneVolume(topo *Topology, option *VolumeGrowOption, useReservations bool) (servers []*DataNode, reservation *VolumeGrowReservation, err error) {
+	if option.layoutLoad == nil {
+		option = option.withLayoutLoad(topo)
+	}
+
 	//find main datacenter and other data centers
 	rp := option.ReplicaPlacement
 
@@ -251,7 +344,7 @@ func (vg *VolumeGrowth) findEmptySlotsForOneVolume(topo *Topology, option *Volum
 		if availableSpaceFunc(node, option) < int64(rp.DiffRackCount+rp.SameRackCount+1) {
 			return fmt.Errorf("Free:%d < Expected:%d", availableSpaceFunc(node, option), rp.DiffRackCount+rp.SameRackCount+1)
 		}
-		possibleRacksCount := 0
+		possibleRacksCount, possibleMainRacksCount := 0, 0
 		for _, rack := range node.Children() {
 			possibleDataNodesCount := 0
 			for _, n := range rack.Children() {
@@ -259,12 +352,18 @@ func (vg *VolumeGrowth) findEmptySlotsForOneVolume(topo *Topology, option *Volum
 					possibleDataNodesCount++
 				}
 			}
-			if possibleDataNodesCount >= rp.SameRackCount+1 {
+			if possibleDataNodesCount >= 1 {
 				possibleRacksCount++
 			}
+			if possibleDataNodesCount >= rp.SameRackCount+1 {
+				possibleMainRacksCount++
+			}
+		}
+		if possibleMainRacksCount == 0 {
+			return fmt.Errorf("No rack has %d free data nodes.", rp.SameRackCount+1)
 		}
 		if possibleRacksCount < rp.DiffRackCount+1 {
-			return fmt.Errorf("Only has %d racks with more than %d free data nodes, not enough for %d.", possibleRacksCount, rp.SameRackCount+1, rp.DiffRackCount+1)
+			return fmt.Errorf("Only has %d racks with a free data node, not enough for %d.", possibleRacksCount, rp.DiffRackCount+1)
 		}
 		return nil
 	})
@@ -332,7 +431,11 @@ func (vg *VolumeGrowth) findEmptySlotsForOneVolume(topo *Topology, option *Volum
 		servers = append(servers, server.(*DataNode))
 	}
 	for _, rack := range otherRacks {
-		r := rand.Int64N(availableSpaceFunc(rack, option))
+		available := availableSpaceFunc(rack, option)
+		if available <= 0 {
+			return servers, nil, fmt.Errorf("no available capacity in rack %s", rack.Id())
+		}
+		r := rand.Int64N(available)
 		if server, e := reserveOneVolumeFunc(rack, r, option); e == nil {
 			servers = append(servers, server)
 
@@ -350,7 +453,11 @@ func (vg *VolumeGrowth) findEmptySlotsForOneVolume(topo *Topology, option *Volum
 		}
 	}
 	for _, datacenter := range otherDataCenters {
-		r := rand.Int64N(availableSpaceFunc(datacenter, option))
+		available := availableSpaceFunc(datacenter, option)
+		if available <= 0 {
+			return servers, nil, fmt.Errorf("no available capacity in data center %s", datacenter.Id())
+		}
+		r := rand.Int64N(available)
 		if server, e := reserveOneVolumeFunc(datacenter, r, option); e == nil {
 			servers = append(servers, server)
 
@@ -395,7 +502,7 @@ func (vg *VolumeGrowth) grow(grpcDialOption grpc.DialOption, topo *Topology, vid
 			glog.V(0).Infof("Created Volume %d on %s", vid, server.NodeImpl.String())
 		} else {
 			glog.Warningf("Failed to assign volume %d on %s: %v", vid, server.NodeImpl.String(), err)
-			growErr = fmt.Errorf("failed to assign volume %d on %s: %v", vid, server.NodeImpl.String(), err)
+			growErr = &allocateError{server: server, err: fmt.Errorf("failed to assign volume %d on %s: %v", vid, server.NodeImpl.String(), err)}
 			break
 		}
 	}

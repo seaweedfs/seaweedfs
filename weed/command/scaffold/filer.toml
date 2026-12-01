@@ -17,12 +17,18 @@ recursive_delete = false
 # increase this if using tools like Spark that create temporary directories.
 #s3.empty_folder_cleanup_delay = "2m"
 # where the filer's internal system metadata log chunks are stored.
-# By default the log follows the filer's -collection flag; set this to keep
-# the internal log in its own collection, out of the default one.
+# By default the log has its own collection, so purging old log days frees
+# whole volumes. Set it to "" to keep the log in the filer's -collection.
+# Avoid a name a bucket maps to: deleting that bucket drops the collection.
 # Keep the target stable: log chunks written under an older value are not
 # moved, and old log entries keep referencing that collection's volumes.
-#metaLog.collection = "filer-meta"
+#metaLog.collection = "_meta"
 #metaLog.replication = ""
+# volumes added each time the metadata log collection needs to grow.
+# Keep this many free volume slots for it beside the master's volume_growth
+# count; 0 uses the master's count. When the collection cannot grow, log
+# chunks go to the filer's -collection until it can.
+#metaLog.volumeGrowthCount = 2
 
 ####################################################
 # The following are filer store options
@@ -365,7 +371,16 @@ servers = "localhost:2379"
 username = ""
 password = ""
 key_prefix = "seaweedfs."
+# how long connecting to etcd may take
 timeout = "3s"
+# how long an etcd lookup or delete may take, unless the filer already set a deadline for it;
+# "0s" sets none. Writes have no such deadline, since a timed-out write may still be saved,
+# and neither have directory listings, which take longer the bigger the directory.
+request_timeout = "3s"
+# drop the connection to an etcd member that leaves sent data unacknowledged (Linux only),
+# or a keepalive ping unanswered, for this long, so requests go to the other members.
+# The ping goes out after 10s without traffic from the member. "0s" turns keepalive off.
+keepalive_timeout = "3s"
 # Set the CA certificate path
 tls_ca_file=""
 # Set the client certificate path

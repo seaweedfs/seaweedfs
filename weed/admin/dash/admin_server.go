@@ -113,14 +113,15 @@ func getCollectionName(filerGroup, bucketName string) string {
 }
 
 type AdminServer struct {
-	masterClient    *wdclient.MasterClient
-	templateFS      http.FileSystem
-	dataDir         string
-	filerGroup      string
-	grpcDialOption  grpc.DialOption
-	cacheExpiration time.Duration
-	lastCacheUpdate time.Time
-	cachedTopology  *ClusterTopology
+	masterClient     *wdclient.MasterClient
+	templateFS       http.FileSystem
+	dataDir          string
+	filerGroup       string
+	grpcDialOption   grpc.DialOption
+	filerTokenSource security.FilerTokenSource
+	cacheExpiration  time.Duration
+	lastCacheUpdate  time.Time
+	cachedTopology   *ClusterTopology
 
 	// dashSamples is a bounded in-memory ring of recent cluster snapshots that
 	// powers the dashboard's at-a-glance sparklines (see dashboard_metrics.go),
@@ -215,6 +216,7 @@ func NewAdminServer(masters string, filerGroup string, templateFS http.FileSyste
 		dataDir:                       dataDir,
 		filerGroup:                    filerGroup,
 		grpcDialOption:                grpcDialOption,
+		filerTokenSource:              security.FilerAdminToken,
 		cacheExpiration:               defaultCacheTimeout,
 		filerCacheExpiration:          defaultFilerCacheTimeout,
 		configPersistence:             NewConfigPersistence(dataDir),
@@ -380,29 +382,29 @@ func (m *masterVacuumToggler) enableVacuum() error {
 	})
 }
 
-// syncVacuumState performs a single sync step: checks if a vacuum-capable worker
-// is present and calls disable/enable accordingly. Returns the updated state
-// and whether the call failed (for log dedup on retries).
+// syncVacuumState tells the master to disable its automatic vacuum while a
+// vacuum-capable worker is present and to re-enable it otherwise. It re-sends
+// on every tick because the master keeps the flag in memory only, so a leader
+// change or master restart drops it. Only transitions are logged. Returns the
+// state the master was last set to and whether this call failed.
 func syncVacuumState(hasWorker bool, previouslyActive bool, toggler vacuumToggler, retrying bool) (active bool, failed bool) {
-	if hasWorker == previouslyActive {
-		return previouslyActive, false
-	}
+	changed := hasWorker != previouslyActive
 	if hasWorker {
-		if !retrying {
+		if changed && !retrying {
 			glog.V(0).Infof("Vacuum plugin worker connected, disabling master automatic vacuum")
 		}
 		if err := toggler.disableVacuum(); err != nil {
 			glog.Warningf("Failed to disable vacuum on master: %v", err)
-			return false, true // retry next tick
+			return previouslyActive, true // retry next tick
 		}
 		return true, false
 	}
-	if !retrying {
+	if changed && !retrying {
 		glog.V(0).Infof("Vacuum plugin worker disconnected, re-enabling master automatic vacuum")
 	}
 	if err := toggler.enableVacuum(); err != nil {
 		glog.Warningf("Failed to enable vacuum on master: %v", err)
-		return true, true // retry next tick
+		return previouslyActive, true // retry next tick
 	}
 	return false, false
 }
@@ -443,6 +445,7 @@ func (s *AdminServer) publishMaintenanceMetrics(ctx context.Context) {
 	// Seed one sample so the dashboard has something to draw before the first tick.
 	s.recordDashboardSample()
 
+	var maintenanceOverlap string
 	for {
 		select {
 		case <-ctx.Done():
@@ -450,6 +453,7 @@ func (s *AdminServer) publishMaintenanceMetrics(ctx context.Context) {
 		case <-ticker.C:
 			s.collectMaintenanceMetrics()
 			s.recordDashboardSample()
+			maintenanceOverlap = s.warnOnMaintenanceOverlap(maintenanceOverlap)
 		}
 	}
 }
@@ -1371,8 +1375,7 @@ func (s *AdminServer) GetClusterMasters() (*ClusterMastersData, error) {
 
 		// Process each raft server
 		for _, server := range resp.ClusterServers {
-			// Raft stores gRPC addresses, convert to HTTP address
-			httpAddress := pb.GrpcAddressToServerAddress(server.Address)
+			httpAddress := raftMasterHttpAddress(server)
 			if httpAddress == "" {
 				continue
 			}
@@ -1706,6 +1709,15 @@ func (s *AdminServer) GetWorkerGrpcPort() int {
 // GetPlugin returns the plugin instance when enabled.
 func (s *AdminServer) GetPlugin() *adminplugin.Plugin {
 	return s.plugin
+}
+
+// SetAdminLockFairnessWindow sets the cluster admin lock's fairness window
+// (see AdminLockManager.SetFairnessWindow).
+func (s *AdminServer) SetAdminLockFairnessWindow(window time.Duration) {
+	if s == nil || s.pluginLock == nil {
+		return
+	}
+	s.pluginLock.SetFairnessWindow(window)
 }
 
 func (s *AdminServer) acquirePluginLock(reason string) (func(), error) {

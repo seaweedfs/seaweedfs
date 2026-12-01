@@ -282,3 +282,58 @@ func TestGetClusterVolumeServersDiskAccounting(t *testing.T) {
 		})
 	}
 }
+
+// The dashboard totals sum each server's disk usage and capacity, statfs or
+// fallback, while TotalSize stays the logical data size.
+func TestClusterTopologyDiskTotals(t *testing.T) {
+	admin := newVolumeServersTestAdmin(t, volumeAccessTestTopology(
+		&master_pb.DataNodeInfo{
+			Id: "node-a",
+			DiskInfos: map[string]*master_pb.DiskInfo{"hdd": {
+				MaxVolumeCount: 100,
+				DiskTotalBytes: 1_000_000_000_000,
+				DiskFreeBytes:  400_000_000_000,
+				VolumeInfos:    []*master_pb.VolumeInformationMessage{{Id: 1, Size: 590_000_000_000}},
+			}},
+		},
+		&master_pb.DataNodeInfo{
+			Id: "node-b",
+			DiskInfos: map[string]*master_pb.DiskInfo{"hdd": {
+				MaxVolumeCount: 10,
+				VolumeInfos: []*master_pb.VolumeInformationMessage{
+					{Id: 2, Size: 30_000_000_000},
+					{Id: 3, Size: 5_000_000_000, RemoteStorageName: "s3"},
+				},
+			}},
+		},
+	))
+
+	topology, err := admin.GetClusterTopology()
+	require.NoError(t, err)
+	require.Equal(t, int64(600_000_000_000+30_000_000_000), topology.DiskUsage)
+	require.Equal(t, int64(1_000_000_000_000+10*30000*1024*1024), topology.DiskCapacity)
+	require.Equal(t, int64(590_000_000_000+30_000_000_000+5_000_000_000), topology.TotalSize)
+}
+
+func TestVolumeServerLastHeartbeat(t *testing.T) {
+	reported := time.Date(2026, 11, 27, 12, 0, 5, 0, time.UTC)
+	topology := volumeAccessTestTopology(
+		&master_pb.DataNodeInfo{Id: "node-a", LastHeartbeatNs: reported.UnixNano()},
+		&master_pb.DataNodeInfo{Id: "node-b"},
+	)
+	want := map[string]time.Time{"node-a": reported, "node-b": {}}
+
+	servers, err := newVolumeServersTestAdmin(t, topology).GetClusterVolumeServers()
+	require.NoError(t, err)
+	require.Len(t, servers.VolumeServers, 2)
+	for _, vs := range servers.VolumeServers {
+		require.True(t, want[vs.Address].Equal(vs.LastHeartbeat), "volume servers page %s: %v", vs.Address, vs.LastHeartbeat)
+	}
+
+	clusterTopology, err := newVolumeServersTestAdmin(t, topology).GetClusterTopology()
+	require.NoError(t, err)
+	require.Len(t, clusterTopology.VolumeServers, 2)
+	for _, vs := range clusterTopology.VolumeServers {
+		require.True(t, want[vs.Address].Equal(vs.LastHeartbeat), "topology %s: %v", vs.Address, vs.LastHeartbeat)
+	}
+}

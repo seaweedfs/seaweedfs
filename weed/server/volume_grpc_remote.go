@@ -29,6 +29,7 @@ import (
 	azureremote "github.com/seaweedfs/seaweedfs/weed/remote_storage/azure"
 	gcsremote "github.com/seaweedfs/seaweedfs/weed/remote_storage/gcs"
 	s3remote "github.com/seaweedfs/seaweedfs/weed/remote_storage/s3"
+	yandexremote "github.com/seaweedfs/seaweedfs/weed/remote_storage/yandex"
 	"github.com/seaweedfs/seaweedfs/weed/security"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	"github.com/seaweedfs/seaweedfs/weed/storage/types"
@@ -373,9 +374,9 @@ func guardedMaxConnsPerHost() int {
 // it is built that its configuration does not hold, so that a change of them
 // builds a new client: the gcs credentials sources of CredentialsVersion, or,
 // for an s3-compatible remote, the resolved keys (which a type's environment
-// fallback may supply), plus — with a key or secret still missing (the SDK's
-// default chain) — the shared credentials and config files and the AWS_*
-// variables the chain reads. "" for a remote of another kind.
+// fallback may supply) and WEED_REMOTE_S3_CREDENTIALS, plus — with a key or
+// secret still missing (the SDK's default chain) — the shared credentials and
+// config files and every AWS_* variable. "" for a remote of another kind.
 func guardedCredentialsVersion(conf *remote_pb.RemoteConf) string {
 	if conf.GetType() == "gcs" {
 		return remote_storage.CredentialsVersion(conf)
@@ -388,6 +389,8 @@ func guardedCredentialsVersion(conf *remote_pb.RemoteConf) string {
 	h.Write([]byte(accessKey))
 	h.Write([]byte{0})
 	h.Write([]byte(secretKey))
+	h.Write([]byte{0})
+	h.Write([]byte(os.Getenv("WEED_REMOTE_S3_CREDENTIALS")))
 	if s3remote.UsesDefaultCredentialChain(conf) {
 		shared := awsSharedFile("AWS_SHARED_CREDENTIALS_FILE", "credentials")
 		config := awsSharedFile("AWS_CONFIG_FILE", "config")
@@ -395,9 +398,18 @@ func guardedCredentialsVersion(conf *remote_pb.RemoteConf) string {
 		h.Write([]byte(remote_storage.FileVersion(shared)))
 		h.Write([]byte{0})
 		h.Write([]byte(remote_storage.FileVersion(config)))
-		for _, k := range []string{"AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "AWS_PROFILE", "AWS_DEFAULT_PROFILE"} {
+		// the SDK takes its keys, profile, web identity, container, IMDS, STS
+		// and endpoint settings from AWS_* variables when it builds the session
+		var vars []string
+		for _, kv := range os.Environ() {
+			if strings.HasPrefix(kv, "AWS_") {
+				vars = append(vars, kv)
+			}
+		}
+		slices.Sort(vars)
+		for _, kv := range vars {
 			h.Write([]byte{0})
-			h.Write([]byte(os.Getenv(k)))
+			h.Write([]byte(kv))
 		}
 	}
 	return hex.EncodeToString(h.Sum(nil)[:16])
@@ -472,6 +484,14 @@ func guardedRemoteClient(remoteConf *remote_pb.RemoteConf) (endpoint string, mak
 	if remoteConf.Type == "azure" && remoteConf.AzureEndpoint != "" {
 		return remoteConf.AzureEndpoint, func(httpClient *http.Client) (remote_storage.RemoteStorageClient, error) {
 			return azureremote.MakeWithHTTPClient(remoteConf, httpClient)
+		}, true
+	}
+	// the yandex endpoint is fixed by default; a configuration that names its
+	// own (a proxy, a test service) is caller-influenced and is guarded like
+	// the s3 and azure endpoints
+	if remoteConf.Type == "yandex" && remoteConf.YandexEndpoint != "" {
+		return remoteConf.YandexEndpoint, func(httpClient *http.Client) (remote_storage.RemoteStorageClient, error) {
+			return yandexremote.MakeWithHTTPClient(remoteConf, httpClient)
 		}, true
 	}
 	// gcs reaches a fixed object host, but the token exchange goes wherever the
@@ -760,7 +780,7 @@ func (vs *VolumeServer) FetchAndWriteNeedle(ctx context.Context, req *volume_ser
 					uploader = operation.NewUploaderWithHttpClient(newGuardedPeerHTTPClient(targetVolumeServer))
 				}
 
-				if _, replicaWriteErr := uploader.UploadData(ctx, data, uploadOption); replicaWriteErr != nil {
+				if replicaWriteErr := fetchAndWriteReplica(ctx, uploader, data, uploadOption); replicaWriteErr != nil {
 					replicaErrs[idx] = fmt.Errorf("remote write needle %d size %d: %v", req.NeedleId, req.Size, replicaWriteErr)
 				}
 			}(i, replica.Url)
@@ -778,6 +798,27 @@ func (vs *VolumeServer) FetchAndWriteNeedle(ctx context.Context, req *volume_ser
 	}
 
 	return resp, err
+}
+
+// fetchAndWriteReplicaTimeout is the base bound on one FetchAndWriteNeedle
+// replica write, retries included, so a peer that stops answering cannot hold
+// the request.
+var fetchAndWriteReplicaTimeout = 30 * time.Second
+
+// replicaMinBytesPerSec is the slowest link a replica write's chunk may cross
+// within its bound. The bound includes sending the body, and a remote-cache
+// chunk can be a thousandth of a very large object.
+const replicaMinBytesPerSec = 1 << 20
+
+func fetchAndWriteReplicaBound(size int) time.Duration {
+	return fetchAndWriteReplicaTimeout + time.Duration(int64(size)*1000/replicaMinBytesPerSec)*time.Millisecond
+}
+
+func fetchAndWriteReplica(ctx context.Context, uploader *operation.Uploader, data []byte, option *operation.UploadOption) error {
+	ctx, cancel := context.WithTimeout(ctx, fetchAndWriteReplicaBound(len(data)))
+	defer cancel()
+	_, err := uploader.UploadData(ctx, data, option)
+	return err
 }
 
 // volumeRemoteReadError keeps a confirmed missing object distinguishable across

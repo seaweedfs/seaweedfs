@@ -2,6 +2,7 @@ package s3_lifecycle
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"strconv"
@@ -19,6 +20,8 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3lifecycle/dispatcher"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3lifecycle/engine"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3lifecycle/scheduler"
+	"github.com/seaweedfs/seaweedfs/weed/security"
+	"github.com/seaweedfs/seaweedfs/weed/stats"
 	"golang.org/x/time/rate"
 	"google.golang.org/grpc"
 )
@@ -109,6 +112,14 @@ func (h *Handler) Descriptor() *plugin_pb.JobTypeDescriptor {
 							Widget:      plugin_pb.ConfigWidget_CONFIG_WIDGET_NUMBER,
 							MinValue:    &plugin_pb.ConfigValue{Kind: &plugin_pb.ConfigValue_Int64Value{Int64Value: 0}},
 						},
+						{
+							Name:        DeleteTimeoutSecondsAdminKey,
+							Label:       "Delete RPC Timeout (seconds)",
+							Description: "Deadline for each lifecycle delete RPC to an S3 server, counted after the rate-limit wait. Replay and walker deletes get up to 3 attempts. After that a replay shard stops at that event and resumes there on the next run, and a walk fails and runs again from the start on the next run. 0 = 60 seconds.",
+							FieldType:   plugin_pb.ConfigFieldType_CONFIG_FIELD_TYPE_INT64,
+							Widget:      plugin_pb.ConfigWidget_CONFIG_WIDGET_NUMBER,
+							MinValue:    &plugin_pb.ConfigValue{Kind: &plugin_pb.ConfigValue_Int64Value{Int64Value: 0}},
+						},
 					},
 				},
 			},
@@ -117,6 +128,7 @@ func (h *Handler) Descriptor() *plugin_pb.JobTypeDescriptor {
 				ClusterDeletesBurstAdminKey:     {Kind: &plugin_pb.ConfigValue_Int64Value{Int64Value: 0}},
 				MetaLogRetentionDaysAdminKey:    {Kind: &plugin_pb.ConfigValue_Int64Value{Int64Value: 0}},
 				WalkerIntervalMinutesAdminKey:   {Kind: &plugin_pb.ConfigValue_Int64Value{Int64Value: 0}},
+				DeleteTimeoutSecondsAdminKey:    {Kind: &plugin_pb.ConfigValue_Int64Value{Int64Value: 0}},
 			},
 		},
 		// WorkerConfigForm intentionally absent — the prior
@@ -235,62 +247,91 @@ func (h *Handler) Execute(ctx context.Context, request *plugin_pb.ExecuteJobRequ
 	})
 
 	dialCtx, dialCancel := context.WithTimeout(runCtx, 30*time.Second)
-	filerConn, err := pb.GrpcDial(dialCtx, filerAddress, false, h.grpcDialOption)
-	dialCancel()
+	filerConn, filerClient, err := h.dialFiler(dialCtx, filerAddress)
 	if err != nil {
+		dialCancel()
 		return fmt.Errorf("dial filer %s: %w", filerAddress, err)
 	}
+	dialCancel()
 	defer filerConn.Close()
-	filerClient := filer_pb.NewSeaweedFilerClient(filerConn)
 
 	bucketsPath, err := lookupBucketsPath(runCtx, filerClient)
 	if err != nil {
 		return fmt.Errorf("buckets path: %w", err)
 	}
 
-	dialCtx, dialCancel = context.WithTimeout(runCtx, 30*time.Second)
-	s3Conn, err := pb.GrpcDial(dialCtx, s3Endpoints[0], false, h.grpcDialOption)
-	dialCancel()
-	if err != nil {
-		return fmt.Errorf("dial s3 %s: %w", s3Endpoints[0], err)
+	s3Conn, s3Endpoint, skipped := h.selectS3Front(runCtx, s3Endpoints)
+	if s3Conn == nil {
+		return noReadyS3Error(skipped)
 	}
-	defer s3Conn.Close()
-	rpc := s3_lifecycle_pb.NewSeaweedS3LifecycleInternalClient(s3Conn)
+	client := h.newFailoverClient(runCtx, s3Conn, s3Endpoint, s3Endpoints, func(msg string) {
+		_ = sender.SendProgress(&plugin_pb.JobProgressUpdate{
+			JobId: request.Job.JobId, JobType: jobType,
+			State: plugin_pb.JobState_JOB_STATE_RUNNING, Stage: "running",
+			Message: msg,
+		})
+	})
+	defer client.Close()
+	if len(skipped) > 0 {
+		skippedErr := errors.Join(skipped...)
+		glog.Warningf("s3 lifecycle: using s3 %s, skipped: %v", s3Endpoint, skippedErr)
+		_ = sender.SendProgress(&plugin_pb.JobProgressUpdate{
+			JobId: request.Job.JobId, JobType: jobType,
+			State: plugin_pb.JobState_JOB_STATE_RUNNING, Stage: "starting",
+			Message: fmt.Sprintf("using s3 %s, skipped: %v", s3Endpoint, skippedErr),
+		})
+	}
 
-	if err := h.executeDailyReplay(runCtx, request, bucketsPath, filerClient, rpc, cfg, sender); err != nil {
+	report, err := h.executeDailyReplay(runCtx, request, bucketsPath, filerClient, client, cfg, sender)
+	if err != nil {
 		return err
 	}
 
-	return sendSuccessCompletion(request, sender)
+	return sendCompletion(request, sender, report)
 }
-
-const dailyReplaySuccessSummary = "s3 lifecycle daily replay completed"
 
 // JobCompleted must set JobType to the handler's jobType constant;
 // routed requests may leave request.Job.JobType empty, and the admin
-// ignores completions with empty JobType.
-func sendSuccessCompletion(request *plugin_pb.ExecuteJobRequest, sender pluginworker.ExecutionSender) error {
+// ignores completions with empty JobType. Failed passes carry their
+// result too, so every bucket failure stays in the job record.
+func sendCompletion(request *plugin_pb.ExecuteJobRequest, sender pluginworker.ExecutionSender, report *runReport) error {
 	return sender.SendCompleted(&plugin_pb.JobCompleted{
-		JobId:   request.Job.JobId,
-		JobType: jobType,
-		Success: true,
+		JobId:        request.Job.JobId,
+		JobType:      jobType,
+		Success:      report.err == nil,
+		ErrorMessage: report.errorMessage(),
 		Result: &plugin_pb.JobResult{
-			Summary: dailyReplaySuccessSummary,
+			Summary:      report.summaryLine(),
+			OutputValues: report.outputValues(),
 		},
 	})
+}
+
+// dialFiler connects a lifecycle worker to a filer and attaches the current
+// admin token per filer RPC. The connection is returned separately so callers
+// can close it after the lifecycle pass completes.
+func (h *Handler) dialFiler(ctx context.Context, filerAddress string) (*grpc.ClientConn, filer_pb.SeaweedFilerClient, error) {
+	conn, err := pb.GrpcDial(ctx, filerAddress, false, h.grpcDialOption)
+	if err != nil {
+		return nil, nil, err
+	}
+	return conn, filer_pb.NewSeaweedFilerClient(security.WithFilerClientAuth(conn, security.FilerAdminToken)), nil
 }
 
 // executeDailyReplay runs one bounded daily-replay pass via
 // dailyrun.Run. The walker fires inside runShard on rule-content edits
 // and against the steady-state walk view; all rule kinds are serviced.
-func (h *Handler) executeDailyReplay(ctx context.Context, request *plugin_pb.ExecuteJobRequest, bucketsPath string, filerClient filer_pb.SeaweedFilerClient, rpc s3_lifecycle_pb.SeaweedS3LifecycleInternalClient, cfg Config, sender pluginworker.ExecutionSender) error {
+// The returned error covers setup only; the pass's own error is in the
+// report.
+func (h *Handler) executeDailyReplay(ctx context.Context, request *plugin_pb.ExecuteJobRequest, bucketsPath string, filerClient filer_pb.SeaweedFilerClient, client dailyrun.LifecycleClient, cfg Config, sender pluginworker.ExecutionSender) (*runReport, error) {
+	startedAt := time.Now()
 	eng := engine.New()
 	inputs, parseErrors, err := scheduler.LoadCompileInputs(ctx, filerClient, bucketsPath)
 	if err != nil {
-		return fmt.Errorf("daily_replay: load lifecycle inputs: %w", err)
+		return nil, fmt.Errorf("daily_replay: load lifecycle inputs: %w", err)
 	}
 	for _, pe := range parseErrors {
-		glog.V(1).Infof("daily_replay: %s: %v", pe.Bucket, pe.Err)
+		glog.Warningf("daily_replay: invalid lifecycle policy on bucket %s: %v", pe.Bucket, pe.Err)
 	}
 	eng.Compile(inputs, engine.CompileOptions{PriorStates: scheduler.AllActivePriorStates(inputs)})
 
@@ -301,10 +342,6 @@ func (h *Handler) executeDailyReplay(ctx context.Context, request *plugin_pb.Exe
 
 	limiter, limiterDesc := buildLimiterFromClusterContext(request.GetClusterContext())
 
-	// Reuse one LifecycleClient across the replay drain and the
-	// walker's per-entry dispatch.
-	client := lifecycleRPCAdapter{c: rpc}
-
 	// Bucket list for the walker — derived from inputs so it matches
 	// the snapshot the engine compiled.
 	buckets := make([]string, 0, len(inputs))
@@ -313,41 +350,87 @@ func (h *Handler) executeDailyReplay(ctx context.Context, request *plugin_pb.Exe
 			buckets = append(buckets, in.Bucket)
 		}
 	}
+	persister := &dailyrun.FilerCursorPersister{Store: dispatcher.NewFilerStoreClient(filerClient)}
+	report := &runReport{bucketsTotal: len(buckets) + len(parseErrors), invalidPolicies: parseErrors}
+	loadLastFullPass(ctx, persister, report)
+
+	runStats := &dailyrun.RunStats{}
 	// Share the limiter with processMatches so walker + replay can't
 	// combine to burst past the cluster cap.
-	walkerDispatch := &dailyrun.WalkerDispatcher{Client: client, Limiter: limiter}
-	walker := dailyrun.WalkerFunc(func(walkCtx context.Context, view *engine.Snapshot, shards []int) error {
+	walkerDispatch := &dailyrun.WalkerDispatcher{Client: client, Limiter: limiter, DeleteTimeout: cfg.DeleteTimeout, Stats: runStats}
+	walker := dailyrun.WalkerFunc(func(walkCtx context.Context, view *engine.Snapshot, shards []int) (time.Time, error) {
 		return dailyrun.WalkBuckets(walkCtx, view, shards, buckets,
-			dailyrun.FilerListFunc(filerClient, bucketsPath, view), walkerDispatch)
+			dailyrun.FilerListFunc(runStats.CountListed(filerClient), bucketsPath, view), walkerDispatch, runStats, persister)
 	})
 
 	_ = sender.SendProgress(&plugin_pb.JobProgressUpdate{
 		JobId: request.Job.JobId, JobType: jobType,
 		State: plugin_pb.JobState_JOB_STATE_RUNNING, Stage: "starting",
-		Message: fmt.Sprintf("daily_replay shards=%d workers=%d rate=%s buckets=%d walker=on",
-			len(shards), cfg.Workers, limiterDesc, len(buckets)),
+		Message: fmt.Sprintf("daily_replay shards=%d workers=%d rate=%s buckets=%d invalid_policies=%d walker=on",
+			len(shards), cfg.Workers, limiterDesc, len(buckets), len(parseErrors)),
 	})
 
-	runErr := dailyrun.Run(ctx, dailyrun.Config{
+	stopProgress := startProgressReporter(request, sender, runStats.Summary, progressInterval)
+	report.err = dailyrun.Run(ctx, dailyrun.Config{
 		Shards:          shards,
 		BucketsPath:     bucketsPath,
 		Engine:          eng,
 		FilerClient:     filerClient,
 		Client:          client,
-		Persister:       &dailyrun.FilerCursorPersister{Store: dispatcher.NewFilerStoreClient(filerClient)},
+		Persister:       persister,
 		Lister:          dispatcher.NewFilerSiblingLister(filerClient, bucketsPath),
 		Workers:         cfg.Workers,
 		Limiter:         limiter,
+		DeleteTimeout:   cfg.DeleteTimeout,
 		RetentionWindow: cfg.MetaLogRetention,
 		Walker:          walker,
 		WalkerInterval:  cfg.WalkerInterval,
 		ClientName:      "worker-s3-lifecycle-daily",
+		Stats:           runStats,
 	})
-	if runErr != nil {
-		glog.Warningf("daily_replay: %v", runErr)
-		return runErr
+	stopProgress()
+	report.canceled = ctx.Err() != nil
+	report.elapsed = time.Since(startedAt)
+	report.summary = runStats.Summary()
+	if report.err != nil {
+		glog.Warningf("daily_replay: %v", report.err)
 	}
-	return nil
+	recordFullPass(ctx, persister, report, startedAt)
+	return report, nil
+}
+
+func loadLastFullPass(ctx context.Context, persister *dailyrun.FilerCursorPersister, report *runReport) {
+	fp, found, err := persister.LoadFullPass(ctx)
+	if err != nil {
+		glog.Warningf("daily_replay: %v", err)
+		return
+	}
+	if found {
+		report.lastFullPass = fp.CompletedAt
+		publishFullPass(fp)
+	}
+}
+
+// recordFullPass advances the full-pass record only when the pass
+// covered every shard and every policy.
+func recordFullPass(ctx context.Context, persister *dailyrun.FilerCursorPersister, report *runReport, startedAt time.Time) {
+	if !report.fullPass() {
+		return
+	}
+	fp := dailyrun.FullPass{StartedAt: startedAt.UTC(), CompletedAt: time.Now().UTC()}
+	saveCtx, saveCancel := context.WithTimeout(ctx, 10*time.Second)
+	defer saveCancel()
+	if err := persister.SaveFullPass(saveCtx, fp); err != nil {
+		glog.Warningf("daily_replay: %v", err)
+		report.fullPassSaveErr = err
+		return
+	}
+	report.lastFullPass = fp.CompletedAt
+	publishFullPass(fp)
+}
+
+func publishFullPass(fp dailyrun.FullPass) {
+	stats.S3LifecycleDailyRunLastFullPassTimestampSeconds.Set(float64(fp.CompletedAt.UnixNano()) / 1e9)
 }
 
 // buildLimiterFromClusterContext parses the per-worker share the admin
@@ -404,8 +487,9 @@ func parsePositiveInt(s string) (int, bool) {
 }
 
 // clusterS3Endpoints returns the master-discovered S3 gRPC addresses for the
-// cluster. The handler dials the first reachable one; the master refreshes
-// the list on KeepConnected so a stale entry self-heals on the next run.
+// cluster. The handler uses the first one that passes checkLifecycleReady and
+// moves to the next ready one if it becomes unavailable during the pass; the
+// master refreshes the list on KeepConnected.
 func clusterS3Endpoints(cc *plugin_pb.ClusterContext) []string {
 	if cc == nil {
 		return nil

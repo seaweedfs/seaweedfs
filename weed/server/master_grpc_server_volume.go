@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"math/rand/v2"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -22,6 +23,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/storage/super_block"
 	"github.com/seaweedfs/seaweedfs/weed/storage/types"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/peer"
 	"google.golang.org/grpc/status"
 )
 
@@ -62,9 +64,60 @@ func periodicGrowCount(lastGrowCount uint32, writable, crowded int) (count uint3
 	return 0, false
 }
 
+// writableDiskSeries keeps the label values of the per-disk series last set
+// for each layout, so disks that stop holding its writable volumes drop out.
+type writableDiskSeries map[*topology.VolumeLayout]map[string][]string
+
+func (s writableDiskSeries) update(vl *topology.VolumeLayout, layout ...string) {
+	writable, crowded := vl.WritableVolumesPerDisk()
+	current := make(map[string][]string, 2*len(writable))
+	for disk, count := range writable {
+		for _, state := range []struct {
+			name  string
+			count int
+		}{{"writable", count}, {"crowded", crowded[disk]}} {
+			labels := append(append(make([]string, 0, len(layout)+5), layout...),
+				disk.DataCenter, disk.Rack, disk.Node, strconv.FormatUint(uint64(disk.DiskId), 10), state.name)
+			stats.MasterWritableVolumesPerDisk.WithLabelValues(labels...).Set(float64(state.count))
+			current[strings.Join(labels, "\x00")] = labels
+		}
+	}
+	for key, labels := range s[vl] {
+		if _, ok := current[key]; !ok {
+			stats.MasterWritableVolumesPerDisk.DeleteLabelValues(labels...)
+		}
+	}
+	s[vl] = current
+}
+
+func (s writableDiskSeries) retain(layouts []*topology.VolumeLayoutCollection) {
+	listed := make(map[*topology.VolumeLayout]bool, len(layouts))
+	for _, vlc := range layouts {
+		listed[vlc.VolumeLayout] = true
+	}
+	for vl, series := range s {
+		if listed[vl] {
+			continue
+		}
+		for _, labels := range series {
+			stats.MasterWritableVolumesPerDisk.DeleteLabelValues(labels...)
+		}
+		delete(s, vl)
+	}
+}
+
+func resetLeaderLayoutGauges(diskSeries writableDiskSeries) {
+	stats.MasterVolumeLayoutWritable.Reset()
+	stats.MasterVolumeLayoutCrowded.Reset()
+	stats.MasterUnderReplicatedVolumes.Reset()
+	stats.MasterWritableVolumesPerDisk.Reset()
+	clear(diskSeries)
+}
+
 func (ms *MasterServer) ProcessGrowRequest() {
 	go func() {
 		ctx := context.Background()
+		diskSeries := make(writableDiskSeries)
 		firstRun := true
 		for {
 			if firstRun {
@@ -73,10 +126,13 @@ func (ms *MasterServer) ProcessGrowRequest() {
 				time.Sleep(5*time.Minute + time.Duration(30*rand.Float32())*time.Second)
 			}
 			if !ms.Topo.IsLeader() {
+				resetLeaderLayoutGauges(diskSeries)
 				continue
 			}
 			dcs := ms.Topo.ListDCAndRacks()
-			for _, vlc := range ms.Topo.ListVolumeLayoutCollections() {
+			layouts := ms.Topo.ListVolumeLayoutCollections()
+			diskSeries.retain(layouts)
+			for _, vlc := range layouts {
 				var err error
 				vl := vlc.VolumeLayout
 				lastGrowCount := vl.GetLastGrowCount()
@@ -86,6 +142,7 @@ func (ms *MasterServer) ProcessGrowRequest() {
 				writable, crowded := vl.GetWritableVolumeCount()
 				vgr := vlc.ToVolumeGrowRequest()
 				underReplicated := vl.CountUnderReplicatedVolumes()
+				diskSeries.update(vl, vlc.Collection, vgr.DiskType, vgr.Replication, vgr.Ttl)
 				stats.MasterVolumeLayoutWritable.WithLabelValues(vlc.Collection, vgr.DiskType, vgr.Replication, vgr.Ttl).Set(float64(writable))
 				stats.MasterVolumeLayoutCrowded.WithLabelValues(vlc.Collection, vgr.DiskType, vgr.Replication, vgr.Ttl).Set(float64(crowded))
 				stats.MasterUnderReplicatedVolumes.WithLabelValues(vlc.Collection, vgr.DiskType, vgr.Replication, vgr.Ttl).Set(float64(underReplicated))
@@ -195,7 +252,9 @@ func (ms *MasterServer) LookupVolume(ctx context.Context, req *master_pb.LookupV
 		}
 		if result, found := volumeLocations[vid]; found {
 			var locations []*master_pb.Location
+			var urls []string
 			for _, loc := range result.Locations {
+				urls = append(urls, loc.Url)
 				locations = append(locations, &master_pb.Location{
 					Url:               loc.Url,
 					PublicUrl:         loc.PublicUrl,
@@ -213,11 +272,16 @@ func (ms *MasterServer) LookupVolume(ctx context.Context, req *master_pb.LookupV
 			if result.NotFound {
 				notFoundCount++
 			}
+			var minWritableCopies int
+			if volumeId, err := needle.NewVolumeId(vid); err == nil {
+				minWritableCopies = ms.Topo.DegradedMinCopies(req.Collection, volumeId, urls)
+			}
 			resp.VolumeIdLocations = append(resp.VolumeIdLocations, &master_pb.LookupVolumeResponse_VolumeIdLocation{
-				VolumeOrFileId: result.VolumeOrFileId,
-				Locations:      locations,
-				Error:          result.Error,
-				Auth:           auth,
+				VolumeOrFileId:    result.VolumeOrFileId,
+				Locations:         locations,
+				Error:             result.Error,
+				Auth:              auth,
+				MinWritableCopies: uint32(minWritableCopies),
 			})
 		}
 	}
@@ -228,7 +292,7 @@ func (ms *MasterServer) LookupVolume(ctx context.Context, req *master_pb.LookupV
 	// missing volume as gone.
 	if notFoundCount > 0 && ms.Topo.IsLeader() && ms.Topo.IsWarmingUp() {
 		glog.V(0).Infof("lookup volume warming up: topology is still loading (%d of %d not found)", notFoundCount, len(req.VolumeOrFileIds))
-		return nil, status.Errorf(codes.Unavailable, "master is warming up, topology is still loading")
+		return nil, warmingUpError(ms.Topo.RemainingWarmupDuration())
 	}
 
 	return resp, nil
@@ -407,12 +471,19 @@ func (ms *MasterServer) VacuumVolume(ctx context.Context, req *master_pb.VacuumV
 
 	resp := &master_pb.VacuumVolumeResponse{}
 
-	ms.Topo.Vacuum(ms.grpcDialOption, float64(req.GarbageThreshold), ms.option.MaxParallelVacuumPerServer, ms.option.MaxParallelVacuumPerRack, req.VolumeId, req.Collection, ms.preallocateSize, false, 0)
+	// A request that lost the vacuum guard to the automatic vacuum or to another
+	// request did nothing. Returning success would tell the caller it ran.
+	if err := ms.Topo.Vacuum(ms.grpcDialOption, float64(req.GarbageThreshold), ms.option.MaxParallelVacuumPerServer, ms.option.MaxParallelVacuumPerRack, req.VolumeId, req.Collection, ms.preallocateSize, false, 0); err != nil {
+		return nil, err
+	}
 
 	return resp, nil
 }
 
 func (ms *MasterServer) DisableVacuum(ctx context.Context, req *master_pb.DisableVacuumRequest) (*master_pb.DisableVacuumResponse, error) {
+	if err := ms.checkGrpcAdminAuth(ctx); err != nil {
+		return nil, err
+	}
 	// The caller explicitly indicates whether this disable request comes
 	// from the vacuum plugin monitor. Track ownership so the safety net
 	// in the vacuum loop won't override an operator's intentional disable.
@@ -426,6 +497,9 @@ func (ms *MasterServer) DisableVacuum(ctx context.Context, req *master_pb.Disabl
 }
 
 func (ms *MasterServer) EnableVacuum(ctx context.Context, req *master_pb.EnableVacuumRequest) (*master_pb.EnableVacuumResponse, error) {
+	if err := ms.checkGrpcAdminAuth(ctx); err != nil {
+		return nil, err
+	}
 	if req.GetByPlugin() {
 		ms.Topo.EnableVacuumByPlugin()
 	} else {
@@ -480,6 +554,9 @@ func (ms *MasterServer) VolumeMarkReadonly(ctx context.Context, req *master_pb.V
 }
 
 func (ms *MasterServer) ResumeVolumeGrowth(ctx context.Context, req *master_pb.ResumeVolumeGrowthRequest) (*master_pb.ResumeVolumeGrowthResponse, error) {
+	if err := ms.checkGrpcAdminAuth(ctx); err != nil {
+		return nil, err
+	}
 	if !ms.Topo.IsLeader() {
 		return nil, raft.NotLeaderError
 	}
@@ -487,6 +564,12 @@ func (ms *MasterServer) ResumeVolumeGrowth(ctx context.Context, req *master_pb.R
 }
 
 func (ms *MasterServer) VolumeGrow(ctx context.Context, req *master_pb.VolumeGrowRequest) (*master_pb.VolumeGrowResponse, error) {
+	// The growth loop calls this in-process, without a gRPC peer.
+	if _, fromPeer := peer.FromContext(ctx); fromPeer {
+		if err := ms.checkGrpcAdminAuth(ctx); err != nil {
+			return nil, err
+		}
+	}
 	if !ms.Topo.IsLeader() {
 		return nil, raft.NotLeaderError
 	}

@@ -230,6 +230,14 @@ message KeepConnectedRequest {
   // A draining filer leaves the lock ring but stays a cluster member, so peers
   // keep following its metadata until the stream closes.
   bool leave_lock_ring = 8;
+  // Port of this node's Prometheus /metrics listener (-metricsPort), or 0 when
+  // it is not enabled. Advertised so the admin server can scrape it without
+  // exposing metrics on the client-facing service port.
+  uint32 metrics_port = 9;
+  // Port an S3 gateway serves its Lance Namespace on, or 0 when it serves none.
+  uint32 lance_port = 10;
+  // URL an S3 gateway serves the S3 API on, or empty when it advertises none.
+  string s3_endpoint = 11;
 }
 
 message VolumeLocation {
@@ -281,6 +289,9 @@ message LookupVolumeResponse {
     repeated Location locations = 2;
     string error = 3;
     string auth = 4;
+    // > 0 when the volume was grown degraded: a write needs this many
+    // writable copies instead of its replica placement's copy count.
+    uint32 min_writable_copies = 5;
   }
   repeated VolumeIdLocation volume_id_locations = 1;
 }
@@ -428,7 +439,9 @@ message DataNodeInfo {
   string id = 1;
   map<string, DiskInfo> diskInfos = 2;
   uint32 grpc_port = 3;
+  int64 last_heartbeat_ns = 5;
   string address = 4; // ip:port for connecting to the volume server
+  bool maintenance = 6; // the volume server refuses new data while set
 }
 message RackInfo {
   string id = 1;
@@ -444,6 +457,8 @@ message TopologyInfo {
   string id = 1;
   repeated DataCenterInfo data_center_infos = 2;
   map<string, DiskInfo> diskInfos = 3;
+  // The cluster's persisted UUID, the same value as topology_id in heartbeats.
+  string topology_id = 4;
 }
 message VolumeListRequest {
   // Empty and zero take everything. Only the volumes and ec shards listed
@@ -555,6 +570,8 @@ message ListClusterNodesResponse {
     string address = 1;
     string version = 2;
     int64 created_at_ns = 4;
+    uint32 lance_port = 7;
+    string s3_endpoint = 8;
     string data_center = 5;
     string rack = 6;
   }

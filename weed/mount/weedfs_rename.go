@@ -9,6 +9,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"github.com/seaweedfs/go-fuse/v2/fuse"
 	"github.com/seaweedfs/seaweedfs/weed/cluster"
@@ -191,9 +192,9 @@ renameat2()
 */
 const (
 	RenameEmptyFlag = 0
-	RenameNoReplace = 1
-	RenameExchange  = 2
-	RenameWhiteout  = 3
+	RenameNoReplace = 1 << 0
+	RenameExchange  = 1 << 1
+	RenameWhiteout  = 1 << 2
 )
 
 func (wfs *WFS) Rename(cancel <-chan struct{}, in *fuse.RenameIn, oldName string, newName string) (code fuse.Status) {
@@ -201,21 +202,18 @@ func (wfs *WFS) Rename(cancel <-chan struct{}, in *fuse.RenameIn, oldName string
 		return fuse.Status(syscall.ENOSPC)
 	}
 
-	// Both names end up in StreamRenameEntryRequest (proto string fields), so
-	// sanitize both. checkName handles newName's length check; oldName may
-	// legitimately be a pre-existing entry whose bytes were not validated.
-	oldName = sanitizeFuseName(oldName)
+	if !utf8.ValidString(oldName) {
+		return fuse.ENOENT
+	}
 	var s fuse.Status
 	if newName, s = checkName(newName); s != fuse.OK {
 		return s
 	}
 
+	// The filer moves one entry: it can neither swap two nor leave a whiteout.
 	switch in.Flags {
 	case RenameEmptyFlag:
 	case RenameNoReplace:
-	case RenameExchange:
-	case RenameWhiteout:
-		return fuse.ENOTSUP
 	default:
 		return fuse.EINVAL
 	}
@@ -388,8 +386,9 @@ func (wfs *WFS) Rename(cancel <-chan struct{}, in *fuse.RenameIn, oldName string
 		// BEFORE any async flush interference.
 		if fh, ok := wfs.fhMap.FindFileHandle(sourceInode); ok && fh.dirtyMetadata {
 			glog.V(4).Infof("dir Rename %s: flushing deferred metadata before rename", oldPath)
-			// Prerequisite for the rename, so it must complete: non-cancellable context.
-			if flushStatus := wfs.doFlush(context.Background(), fh, oldEntry.Attributes.Uid, oldEntry.Attributes.Gid, false); flushStatus != fuse.OK {
+			// Prerequisite for the rename, so it must complete: non-cancellable
+			// context and no commit deadline.
+			if flushStatus := wfs.doFlush(context.Background(), fh, oldEntry.Attributes.Uid, oldEntry.Attributes.Gid, false, 0); flushStatus != fuse.OK {
 				glog.Warningf("dir Rename %s: flush before rename failed: %v", oldPath, flushStatus)
 				return flushStatus
 			}
@@ -413,6 +412,7 @@ func (wfs *WFS) Rename(cancel <-chan struct{}, in *fuse.RenameIn, oldName string
 	// makes it. Windows is where this bites: the close carrying the flush runs
 	// after the application's CloseHandle returned, so the flush can land on
 	// top of what the rename just put there.
+	var markTarget func()
 	if in.Flags == RenameEmptyFlag {
 		targetInode, targetMapped := wfs.inodeToPath.GetInode(newPath)
 		if !targetMapped && newEntry != nil && newEntry.Attributes != nil {
@@ -421,19 +421,12 @@ func (wfs *WFS) Rename(cancel <-chan struct{}, in *fuse.RenameIn, oldName string
 			targetInode = newEntry.Attributes.Inode
 		}
 		if targetInode != 0 && targetInode != sourceInode {
-			// Drained before the mark, not after: a flush already queued
-			// belongs to the destination as it stands, and one that runs
-			// marked is skipped and takes its handle with it, past the reach
-			// of the restore below.
+			// A flush already queued belongs to the destination as it stands.
+			// The mark waits for the rename to go through: a flush skipped as
+			// replaced before a rename the filer then refused loses its
+			// writes, and a close takes the handle with it.
 			wfs.waitForPendingAsyncFlush(context.Background(), targetInode)
-			epoch := wfs.markHandleDeleted(targetInode)
-			// A rename that does not happen leaves the destination where it
-			// was, so its handle has to go back to writing that name.
-			defer func() {
-				if code != fuse.OK {
-					wfs.clearHandleDeleted(targetInode, epoch)
-				}
-			}()
+			markTarget = func() { wfs.markHandleDeleted(targetInode) }
 		}
 	}
 
@@ -446,14 +439,29 @@ func (wfs *WFS) Rename(cancel <-chan struct{}, in *fuse.RenameIn, oldName string
 		Signatures:   []int32{wfs.signature},
 	}
 
-	err := wfs.doRename(context.Background(), request, oldPath, newPath, &newPathLock)
+	// This mount's own flushes and attribute changes of either name wait for
+	// the rename: written while the filer moves the entry, one of the two
+	// fails (TiKV refuses the later commit). The locks cover the local move
+	// too, so a waiter then publishes under the name the rename left. Taken
+	// after the drains above, which wait for flushes that take them.
+	err := func() error {
+		defer wfs.lockRenamePublication(oldPath, newPath)()
+		err := wfs.doRename(context.Background(), request, oldPath, newPath, &newPathLock)
+		if err == nil && markTarget != nil {
+			// Under the publication locks: a flush of the destination that
+			// waited for the rename sees the mark and leaves the new content
+			// alone; after a refused rename it publishes.
+			markTarget()
+		}
+		return err
+	}()
 	if err != nil {
 		glog.V(0).Infof("Rename %s => %s: %v", oldPath, newPath, err)
 		// Map error strings to FUSE status codes. String matching is used
 		// instead of raw errno to stay portable across platforms (errno
 		// numeric values differ between Linux and macOS).
 		msg := err.Error()
-		if strings.Contains(msg, "not found") {
+		if strings.Contains(msg, "not found") || strings.Contains(msg, filer_pb.ErrNotFound.Error()) {
 			return fuse.Status(syscall.ENOENT)
 		} else if strings.Contains(msg, "not empty") {
 			return fuse.Status(syscall.ENOTEMPTY)
@@ -476,6 +484,25 @@ func (wfs *WFS) Rename(cancel <-chan struct{}, in *fuse.RenameIn, oldName string
 
 	return fuse.OK
 
+}
+
+// lockRenamePublication takes the publication locks of both names in path
+// order, so two renames between the same names cannot deadlock, and returns
+// the func that releases them.
+func (wfs *WFS) lockRenamePublication(oldPath, newPath util.FullPath) func() {
+	first, second := oldPath, newPath
+	if second < first {
+		first, second = second, first
+	}
+	unlockFirst := wfs.lockMetadataPublication(first)
+	if second == first {
+		return unlockFirst
+	}
+	unlockSecond := wfs.lockMetadataPublication(second)
+	return func() {
+		unlockSecond()
+		unlockFirst()
+	}
 }
 
 func (wfs *WFS) handleRenameResponse(ctx context.Context, resp *filer_pb.StreamRenameEntryResponse, renameNewPath util.FullPath, renameNewPathLock **cluster.LiveLock) error {
@@ -508,6 +535,9 @@ func (wfs *WFS) handleRenameResponse(ctx context.Context, resp *filer_pb.StreamR
 				// Keep the saved handle path current so any flush fallback
 				// after Forget uses the post-rename location, not the old one.
 				fh.RememberPath(newPath)
+				// Writeback mounts skip their own rename event, so the
+				// subscriber never re-tracks this handle.
+				wfs.readAuth.TrackHandle(newPath, fh)
 
 				// Migrate the DLM lock from old path to new path so the
 				// lock key matches the current file location. Hold the

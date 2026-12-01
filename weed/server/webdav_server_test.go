@@ -11,14 +11,18 @@ import (
 	"path"
 	"strings"
 	"testing"
+	"time"
 
 	"golang.org/x/net/webdav"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 
+	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/security"
 	"github.com/seaweedfs/seaweedfs/weed/util"
+	"github.com/seaweedfs/seaweedfs/weed/util/buffered_writer"
 	"github.com/seaweedfs/seaweedfs/weed/wdclient"
 	"github.com/stretchr/testify/assert"
 )
@@ -51,14 +55,90 @@ func TestToFileInfoRootIsDirectory(t *testing.T) {
 	}
 }
 
+func TestToFileInfoETag(t *testing.T) {
+	file := func(etags ...string) *filer_pb.Entry {
+		entry := &filer_pb.Entry{Name: "f", Attributes: &filer_pb.FuseAttributes{}}
+		for i, etag := range etags {
+			entry.Chunks = append(entry.Chunks, &filer_pb.FileChunk{FileId: fmt.Sprintf("1,%x", i+1), ETag: etag})
+		}
+		return entry
+	}
+
+	digestless := toFileInfo("/f", file("", "")).etag
+	if digestless == "" || digestless == filer.ETagChunks(file("", "").Chunks) {
+		t.Errorf("chunks without digests got etag %q; every 2-chunk file would share it", digestless)
+	}
+	moved := file("", "")
+	moved.Chunks[1].FileId = "2,03"
+	if etag := toFileInfo("/f", moved).etag; etag == digestless {
+		t.Errorf("chunks without digests in other needles got the same etag %q", etag)
+	}
+	if etag := toFileInfo("/f", file("XUFAKrxLKna5cZ2REBfFkg==", "XUFAKrxLKna5cZ2REBfFkg==")).etag; etag == "" {
+		t.Error("chunks with digests got no etag")
+	}
+	inline := func(content string) string {
+		entry := file()
+		entry.Content = []byte(content)
+		entry.Attributes.Mtime = 1700000000
+		return toFileInfo("/f", entry).etag
+	}
+	if hello, world := inline("hello"), inline("world"); hello == "" || hello == world {
+		t.Errorf("inline contents of one size and mtime got etags %q and %q; a replace would answer 304", hello, world)
+	}
+	withMd5 := file("")
+	withMd5.Attributes.Md5 = []byte{0xab}
+	if etag := toFileInfo("/f", withMd5).etag; etag != "ab" {
+		t.Errorf("entry md5 etag = %q, want ab", etag)
+	}
+}
+
+func TestPutAnswersCommittedETag(t *testing.T) {
+	outcome := &putOutcome{}
+	f := &WebDavFile{
+		bufWriter: buffered_writer.NewBufferedWriteCloser(1024),
+		entry:     &filer_pb.Entry{Name: "f", Attributes: &filer_pb.FuseAttributes{}},
+		ctx:       context.WithValue(context.Background(), putOutcomeKey{}, outcome),
+	}
+	// the last chunk is only uploaded by Close
+	f.bufWriter.FlushFunc = func(data []byte, offset int64) error {
+		f.entry.Chunks = append(f.entry.Chunks, &filer_pb.FileChunk{FileId: "1,01", ETag: "XUFAKrxLKna5cZ2REBfFkg=="})
+		return nil
+	}
+	if _, err := f.bufWriter.Write([]byte("hello")); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	rec := httptest.NewRecorder()
+	// webdav.Handler sets the ETag from a Stat made before Close committed
+	rec.Header().Set("ETag", `"d41d8cd98f00b204e9800998ecf8427e-0"`)
+	(&putOutcomeWriter{ResponseWriter: rec, outcome: outcome}).WriteHeader(http.StatusCreated)
+	if got, want := rec.Header().Get("ETag"), `"5d41402abc4b2a76b9719d911017c592"`; got != want {
+		t.Errorf("PUT ETag = %s, want the committed %s", got, want)
+	}
+}
+
 func TestFileInfoETag(t *testing.T) {
 	ctx := context.Background()
 
 	if _, err := (&FileInfo{}).ETag(ctx); err != webdav.ErrNotImplemented {
 		t.Errorf("empty etag returned %v, want ErrNotImplemented so webdav derives one", err)
 	}
-	if etag, err := (&FileInfo{etag: "abc"}).ETag(ctx); err != nil || etag != "abc" {
-		t.Errorf("ETag() = %q, %v, want \"abc\", nil", etag, err)
+	etag, err := (&FileInfo{etag: "abc"}).ETag(ctx)
+	if err != nil || etag != `"abc"` {
+		t.Fatalf("ETag() = %q, %v, want %q, nil", etag, err, `"abc"`)
+	}
+
+	// webdav hands the tag to http.ServeContent, which only matches quoted tags.
+	req := httptest.NewRequest(http.MethodGet, "/f", nil)
+	req.Header.Set("If-None-Match", etag)
+	rec := httptest.NewRecorder()
+	rec.Header().Set("ETag", etag)
+	http.ServeContent(rec, req, "f", time.Time{}, strings.NewReader("hello"))
+	if rec.Code != http.StatusNotModified {
+		t.Errorf("If-None-Match with the served ETag got %d, want 304", rec.Code)
 	}
 }
 
@@ -252,6 +332,81 @@ func TestWebDavFileSystem_MissingParent(t *testing.T) {
 	assert.NoError(t, fs.Mkdir(context.Background(), "/top/", 0755), "a folder at the root needs no parent")
 }
 
+// An empty PUT never calls Write, so the entry keeps the time it was created with.
+func TestWebDavFileSystem_CreateSetsMtime(t *testing.T) {
+	filer := &createRecordingFiler{}
+	filerAddr := startFakeWebDavFiler(t, filer)
+	fs := &WebDavFileSystem{option: &WebDavOption{
+		Filer:          filerAddr,
+		GrpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials()),
+	}}
+
+	f, err := fs.OpenFile(context.Background(), "/empty.txt", os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	assert.NotZero(t, filer.req.Entry.Attributes.Mtime)
+}
+
+type stampedEntryFiler struct {
+	filer_pb.UnimplementedSeaweedFilerServer
+	storedTsNs int64
+	deleted    bool
+}
+
+func (f *stampedEntryFiler) LookupDirectoryEntry(_ context.Context, req *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
+	if req.Name == "" {
+		return &filer_pb.LookupDirectoryEntryResponse{Entry: &filer_pb.Entry{IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}}}, nil
+	}
+	return &filer_pb.LookupDirectoryEntryResponse{Entry: &filer_pb.Entry{
+		Name:       req.Name,
+		Attributes: &filer_pb.FuseAttributes{FileMode: 0644},
+		CommitTsNs: f.storedTsNs,
+	}}, nil
+}
+
+func (f *stampedEntryFiler) CreateEntry(_ context.Context, req *filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error) {
+	return &filer_pb.CreateEntryResponse{MetadataEvent: &filer_pb.SubscribeMetadataResponse{
+		EventNotification: &filer_pb.EventNotification{NewEntry: &filer_pb.Entry{Name: req.Entry.Name, CommitTsNs: 100}},
+	}}, nil
+}
+
+func (f *stampedEntryFiler) DeleteEntry(_ context.Context, _ *filer_pb.DeleteEntryRequest) (*filer_pb.DeleteEntryResponse, error) {
+	f.deleted = true
+	return &filer_pb.DeleteEntryResponse{}, nil
+}
+
+// A failed upload removes the entry its open created, but not a version
+// another writer stored over it before the first write.
+func TestWebDavFile_FailedUploadRemovesOnlyItsOwnEntry(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		storedTsNs int64
+		wantDelete bool
+	}{
+		{"own entry", 100, true},
+		{"replaced by another writer", 200, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			filer := &stampedEntryFiler{storedTsNs: tc.storedTsNs}
+			fs := &WebDavFileSystem{option: &WebDavOption{
+				Filer:          startFakeWebDavFiler(t, filer),
+				GrpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials()),
+			}}
+			f, err := fs.OpenFile(context.Background(), "/f.txt", os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0644)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = f.Write([]byte("data"))
+			assert.Error(t, err, "the fake filer assigns no volume")
+			assert.Equal(t, tc.wantDelete, filer.deleted)
+		})
+	}
+}
+
 // A PUT overwrite checks the parent before deleting the file it replaces:
 // a failed check must leave the old file in place.
 func TestWebDavFileSystem_OverwriteKeepsTargetOnParentFailure(t *testing.T) {
@@ -270,33 +425,28 @@ func TestWebDavFileSystem_OverwriteKeepsTargetOnParentFailure(t *testing.T) {
 
 // DELETE, and MOVE or COPY with Overwrite: T, remove a collection through RemoveAll, which must take its contents too.
 func TestWebDavFileSystem_RemoveAll_Recursive(t *testing.T) {
-	filer := &deleteRecordingFiler{}
-	filerAddr := startFakeWebDavFiler(t, filer)
-	fs := &WebDavFileSystem{option: &WebDavOption{
-		Filer:          filerAddr,
-		GrpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials()),
-	}}
+	fs, filer := newWebDavLockFS(t, map[string]*filer_pb.Entry{"/dir/sub": {Name: "sub", IsDirectory: true}})
 
 	assert.NoError(t, fs.RemoveAll(context.Background(), "/dir/sub"))
-	if assert.NotNil(t, filer.req) {
-		assert.Equal(t, "/dir", filer.req.Directory)
-		assert.Equal(t, "sub", filer.req.Name)
-		assert.True(t, filer.req.IsRecursive)
+	if assert.Len(t, filer.deletes, 1) {
+		assert.Equal(t, "/dir", filer.deletes[0].Directory)
+		assert.Equal(t, "sub", filer.deletes[0].Name)
+		assert.True(t, filer.deletes[0].IsRecursive)
 	}
 
-	filer.req = nil
+	filer.deletes = nil
 	assert.NoError(t, fs.RemoveAll(context.Background(), "/dir/sub/"))
-	if assert.NotNil(t, filer.req) {
-		assert.Equal(t, "/dir", filer.req.Directory)
-		assert.Equal(t, "sub", filer.req.Name)
+	if assert.Len(t, filer.deletes, 1) {
+		assert.Equal(t, "/dir", filer.deletes[0].Directory)
+		assert.Equal(t, "sub", filer.deletes[0].Name)
 	}
 
-	filer.req = nil
+	filer.deletes = nil
 	wrapped := NewWrappedFs(fs, "/served")
 	assert.Equal(t, os.ErrInvalid, fs.RemoveAll(context.Background(), "/"))
 	assert.Equal(t, os.ErrInvalid, wrapped.RemoveAll(context.Background(), "/../"))
 	assert.Equal(t, os.ErrInvalid, wrapped.Rename(context.Background(), "/", "/x"))
-	assert.Nil(t, filer.req)
+	assert.Empty(t, filer.deletes)
 }
 
 // MOVE or COPY into an ancestor destination is refused before the
@@ -884,8 +1034,8 @@ type putOutcomeFS struct {
 func (f putOutcomeFS) OpenFile(ctx context.Context, name string, flag int, perm os.FileMode) (webdav.File, error) {
 	if flag&os.O_CREATE != 0 {
 		if _, err := f.FileSystem.Stat(ctx, name); err == nil {
-			if replaced, ok := ctx.Value(putOutcomeKey{}).(*bool); ok {
-				*replaced = true
+			if outcome, ok := ctx.Value(putOutcomeKey{}).(*putOutcome); ok {
+				outcome.replaced = true
 			}
 		}
 	}
@@ -921,14 +1071,14 @@ func TestWebDavFileSystem_OpenFile_PutOutcomeFlag(t *testing.T) {
 	}}
 
 	open := func(name string) bool {
-		replaced := new(bool)
-		ctx := context.WithValue(context.Background(), putOutcomeKey{}, replaced)
+		outcome := &putOutcome{}
+		ctx := context.WithValue(context.Background(), putOutcomeKey{}, outcome)
 		f, err := fs.OpenFile(ctx, name, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0644)
 		assert.NoError(t, err)
 		if f != nil {
 			assert.NoError(t, f.Close())
 		}
-		return *replaced
+		return outcome.replaced
 	}
 
 	assert.True(t, open("/old.txt"))
@@ -993,4 +1143,47 @@ func TestWebDavFileSystem_Rename_MissingDestParent(t *testing.T) {
 
 	assert.NoError(t, fs.Rename(context.Background(), "/dir/file.txt", "/dir/moved.txt"))
 	assert.NotNil(t, filer.req)
+}
+
+func TestWebDavBasicAuth(t *testing.T) {
+	ws, err := NewWebDavServer(&WebDavOption{Filer: "127.0.0.1:1", CacheDir: t.TempDir(), BasicAuth: security.NewBasicAuth("alice", "secret")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	auth, ok := ws.Handler.(basicAuthHandler)
+	if !ok {
+		t.Fatalf("handler %T does not check Basic Auth", ws.Handler)
+	}
+	reached := 0
+	auth.next = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { reached++ })
+
+	for _, creds := range [][2]string{{}, {"alice", "wrong"}, {"bob", "secret"}} {
+		req := httptest.NewRequest("PROPFIND", "/buckets/", nil)
+		if creds[0] != "" {
+			req.SetBasicAuth(creds[0], creds[1])
+		}
+		rec := httptest.NewRecorder()
+		auth.ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnauthorized || rec.Header().Get("WWW-Authenticate") == "" {
+			t.Fatalf("credentials %q: got %d %q, want 401 with a Basic challenge", creds, rec.Code, rec.Header().Get("WWW-Authenticate"))
+		}
+	}
+	if reached != 0 {
+		t.Fatalf("an unauthenticated request reached WebDAV")
+	}
+
+	req := httptest.NewRequest("PROPFIND", "/buckets/", nil)
+	req.SetBasicAuth("alice", "secret")
+	auth.ServeHTTP(httptest.NewRecorder(), req)
+	if reached != 1 {
+		t.Fatalf("valid credentials did not reach WebDAV")
+	}
+
+	open, err := NewWebDavServer(&WebDavOption{Filer: "127.0.0.1:1", CacheDir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := open.Handler.(basicAuthHandler); ok {
+		t.Fatalf("Basic Auth is on without a password")
+	}
 }

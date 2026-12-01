@@ -5,9 +5,10 @@ use tracing::{error, info, warn};
 use seaweed_volume::config::{self, VolumeServerConfig};
 use seaweed_volume::metrics;
 use seaweed_volume::pb::volume_server_pb::volume_server_server::VolumeServerServer;
+use seaweed_volume::security::health_check_access::HealthCheckOnlyLayer;
 use seaweed_volume::security::tls::{
     GrpcClientAuthPolicy, TlsPolicy, build_rustls_server_config,
-    build_rustls_server_config_with_grpc_client_auth, install_default_crypto_provider,
+    build_rustls_server_config_with_grpc_client_auth,
 };
 use seaweed_volume::security::{Guard, SigningKey};
 #[cfg(unix)]
@@ -47,8 +48,6 @@ fn main() {
     // returns. See seaweed_volume::malloc_tuning for the measurements.
     let malloc_tuning = seaweed_volume::malloc_tuning::pin_mmap_threshold();
 
-    install_default_crypto_provider();
-
     // Initialize tracing
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -58,6 +57,7 @@ fn main() {
         .init();
 
     let config = config::parse_cli();
+    install_crypto_provider_for_fips_mode(&config.security_file);
     seaweed_volume::server::server_stats::init_process_start();
     #[cfg(unix)]
     let cpu_profile = match CpuProfileSession::start(&config) {
@@ -102,6 +102,30 @@ fn main() {
     }
 }
 
+/// Resolves the FIPS mode from `fips.mode` or `WEED_FIPS_MODE`, logs it and
+/// installs the matching rustls provider before anything builds TLS; exits
+/// when the value is unknown.
+fn install_crypto_provider_for_fips_mode(security_file: &str) {
+    let installed = config::resolve_fips_setting(security_file)
+        .map_err(|e| e.to_string())
+        .and_then(|setting| {
+            seaweed_common::tls::install_process_provider(setting.mode)
+                .map(|()| setting)
+                .map_err(|e| e.to_string())
+        });
+    match installed {
+        Ok(setting) if setting.mode.is_fips() => info!(
+            "{}: TLS limited to the FIPS 140-3 versions, suites, groups and signature schemes Go allows; the cryptographic module is not validated",
+            setting
+        ),
+        Ok(setting) => info!("{}", setting),
+        Err(e) => {
+            error!("{}", e);
+            std::process::exit(1);
+        }
+    }
+}
+
 /// Mirrors Go's rejectHttpsDowngrade: a redirect must not downgrade a request
 /// carrying data and auth headers from https to plaintext.
 fn redirect_is_https_downgrade(previous: &[reqwest::Url], next: &reqwest::Url) -> bool {
@@ -118,6 +142,17 @@ fn reject_https_downgrade(attempt: reqwest::redirect::Attempt) -> reqwest::redir
     }
 }
 
+/// A peer that never answers a SYN (silent partition) must not stall new
+/// outgoing connections; requests set their own overall bounds as needed.
+const OUTGOING_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Base of every outgoing HTTP client: redirect policy and connect bound.
+fn outgoing_client_builder(redirect_policy: reqwest::redirect::Policy) -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        .redirect(redirect_policy)
+        .connect_timeout(OUTGOING_CONNECT_TIMEOUT)
+}
+
 fn build_outgoing_http_client(
     config: &VolumeServerConfig,
 ) -> Result<(reqwest::Client, String), Box<dyn std::error::Error>> {
@@ -129,35 +164,27 @@ fn build_outgoing_http_client(
     let redirect_policy = reqwest::redirect::Policy::custom(reject_https_downgrade);
     if !config.https_client_enabled {
         return Ok((
-            reqwest::Client::builder()
-                .redirect(redirect_policy)
-                .build()?,
+            outgoing_client_builder(redirect_policy).build()?,
             scheme.to_string(),
         ));
     }
 
-    let mut builder = reqwest::Client::builder().redirect(redirect_policy);
-    if !config.https_client_ca_file.is_empty() {
-        let ca_pem = std::fs::read(&config.https_client_ca_file).map_err(|e| {
+    let ca_pem = if config.https_client_ca_file.is_empty() {
+        None
+    } else {
+        Some(std::fs::read(&config.https_client_ca_file).map_err(|e| {
             format!(
                 "Failed to read HTTPS client CA file '{}': {}",
                 config.https_client_ca_file, e
             )
-        })?;
-        let cert = reqwest::Certificate::from_pem(&ca_pem).map_err(|e| {
-            format!(
-                "Failed to parse HTTPS client CA PEM '{}': {}",
-                config.https_client_ca_file, e
-            )
-        })?;
-        builder = builder.add_root_certificate(cert);
-    }
+        })?)
+    };
 
-    match (
+    let identity = match (
         config.https_client_cert_file.is_empty(),
         config.https_client_key_file.is_empty(),
     ) {
-        (true, true) => {}
+        (true, true) => None,
         (false, false) => {
             let cert_pem = std::fs::read(&config.https_client_cert_file).map_err(|e| {
                 format!(
@@ -171,6 +198,45 @@ fn build_outgoing_http_client(
                     config.https_client_key_file, e
                 )
             })?;
+            Some((cert_pem, key_pem))
+        }
+        _ => {
+            return Err(format!(
+                "HTTPS client requires both cert and key, got cert='{}' key='{}'",
+                config.https_client_cert_file, config.https_client_key_file
+            )
+            .into());
+        }
+    };
+
+    let mut builder = outgoing_client_builder(redirect_policy);
+    if seaweed_common::fips::process_mode().is_fips() {
+        let tls = fips_outgoing_tls_config(
+            ca_pem.as_deref(),
+            identity.as_ref().map(|(cert, key)| (cert.as_slice(), key.as_slice())),
+            Arc::new(seaweed_common::tls::crypto_provider()),
+        )
+        .map_err(|e| {
+            format!(
+                "Failed to build the HTTPS client TLS configuration (ca '{}', cert '{}', key '{}'): {}",
+                config.https_client_ca_file,
+                config.https_client_cert_file,
+                config.https_client_key_file,
+                e
+            )
+        })?;
+        builder = builder.use_preconfigured_tls(tls);
+    } else {
+        if let Some(ca_pem) = &ca_pem {
+            let cert = reqwest::Certificate::from_pem(ca_pem).map_err(|e| {
+                format!(
+                    "Failed to parse HTTPS client CA PEM '{}': {}",
+                    config.https_client_ca_file, e
+                )
+            })?;
+            builder = builder.add_root_certificate(cert);
+        }
+        if let Some((cert_pem, key_pem)) = identity {
             let mut identity_pem = cert_pem;
             if !identity_pem.ends_with(b"\n") {
                 identity_pem.push(b'\n');
@@ -184,16 +250,43 @@ fn build_outgoing_http_client(
             })?;
             builder = builder.identity(identity);
         }
-        _ => {
-            return Err(format!(
-                "HTTPS client requires both cert and key, got cert='{}' key='{}'",
-                config.https_client_cert_file, config.https_client_key_file
-            )
-            .into());
-        }
     }
 
     Ok((builder.build()?, scheme.to_string()))
+}
+
+/// The outgoing HTTPS client configuration in FIPS mode: the roots, CA and
+/// identity reqwest would use, with the Extended Master Secret required on
+/// TLS 1.2 as Go requires it. reqwest leaves `require_ems` at rustls's
+/// default, which is off for a provider that is not FIPS-validated.
+fn fips_outgoing_tls_config(
+    ca_pem: Option<&[u8]>,
+    identity: Option<(&[u8], &[u8])>,
+    provider: Arc<rustls::crypto::CryptoProvider>,
+) -> Result<rustls::ClientConfig, Box<dyn std::error::Error>> {
+    use rustls::pki_types::pem::PemObject;
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+
+    let mut roots = rustls::RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    if let Some(ca) = ca_pem {
+        for cert in CertificateDer::pem_slice_iter(ca) {
+            roots.add(cert?)?;
+        }
+    }
+    let builder = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()?
+        .with_root_certificates(roots);
+    let mut tls = match identity {
+        Some((cert, key)) => {
+            let chain = CertificateDer::pem_slice_iter(cert).collect::<Result<Vec<_>, _>>()?;
+            builder.with_client_auth_cert(chain, PrivateKeyDer::from_pem_slice(key)?)?
+        }
+        None => builder.with_no_client_auth(),
+    };
+    tls.alpn_protocols = vec![b"http/1.1".to_vec()];
+    tls.require_ems = true;
+    Ok(tls)
 }
 
 fn tls_policy_is_configured(policy: &TlsPolicy) -> bool {
@@ -217,6 +310,7 @@ fn build_grpc_server_tls_acceptor(
     tls_policy: &TlsPolicy,
     allowed_wildcard_domain: &str,
     allowed_common_names: &[String],
+    health_check_common_names: &[String],
 ) -> Result<Option<TlsAcceptor>, Box<dyn std::error::Error>> {
     if cert_path.is_empty() && key_path.is_empty() {
         return Ok(None);
@@ -230,6 +324,7 @@ fn build_grpc_server_tls_acceptor(
     let client_auth_policy = GrpcClientAuthPolicy {
         allowed_common_names: allowed_common_names.to_vec(),
         allowed_wildcard_domain: allowed_wildcard_domain.to_string(),
+        health_check_common_names: health_check_common_names.to_vec(),
     };
     let mut server_config = build_rustls_server_config_with_grpc_client_auth(
         cert_path,
@@ -258,7 +353,9 @@ fn build_http_server_tls_acceptor(
     ) {
         Ok(tls_config) => tls_config,
         Err(e)
-            if !config.https_ca_file.is_empty() && tls_policy_is_configured(&config.tls_policy) =>
+            if !config.https_ca_file.is_empty()
+                && tls_policy_is_configured(&config.tls_policy)
+                && !seaweed_common::fips::process_mode().is_fips() =>
         {
             warn!(
                 "Failed to apply HTTP TLS policy '{}', falling back to default rustls policy",
@@ -293,6 +390,32 @@ fn build_volume_grpc_service(
     VolumeServerServer::new(grpc_service)
         .max_decoding_message_size(GRPC_MAX_MESSAGE_SIZE)
         .max_encoding_message_size(GRPC_MAX_MESSAGE_SIZE)
+}
+
+const GRPC_HEALTH_SERVICES: [&str; 3] = [
+    "",
+    <VolumeServerServer<VolumeGrpcService> as tonic::server::NamedService>::NAME,
+    <tonic_health::pb::health_server::HealthServer<tonic_health::server::HealthService> as tonic::server::NamedService>::NAME,
+];
+
+async fn build_grpc_health_service() -> (
+    tonic_health::server::HealthReporter,
+    tonic_health::pb::health_server::HealthServer<impl tonic_health::pb::health_server::Health>,
+) {
+    let (reporter, service) = tonic_health::server::health_reporter();
+    for name in GRPC_HEALTH_SERVICES {
+        reporter
+            .set_service_status(name, tonic_health::ServingStatus::Serving)
+            .await;
+    }
+    (reporter, service)
+}
+
+/// Ends open Watch streams, which graceful shutdown would otherwise wait on.
+async fn end_grpc_health_watches(mut reporter: tonic_health::server::HealthReporter) {
+    for name in GRPC_HEALTH_SERVICES {
+        reporter.clear_service_status(name).await;
+    }
 }
 
 fn apply_idle_timeout<S>(
@@ -331,7 +454,7 @@ async fn run(
     store.set_volume_load_guard(volume_copies_in_flight.clone());
 
     // Build shared state
-    let guard = Guard::new(
+    let mut guard = Guard::new(
         &config.white_list,
         SigningKey(config.jwt_signing_key.clone()),
         config.jwt_signing_expires_seconds,
@@ -349,6 +472,8 @@ async fn run(
 
     let security_file = config.security_file.clone();
     let cli_white_list = config.white_list.clone();
+    guard.previous_signing_key = SigningKey(config.jwt_previous_signing_key.clone());
+    guard.previous_read_signing_key = SigningKey(config.jwt_previous_read_signing_key.clone());
 
     let state = Arc::new(VolumeServerState {
         store: RwLock::new(store),
@@ -407,6 +532,7 @@ async fn run(
                 .to_string_lossy()
                 .into_owned()
         },
+        ec_lifecycle_locks: std::sync::Mutex::new(std::collections::HashMap::new()),
         ec_decodes_in_flight: std::sync::Mutex::new(std::collections::HashSet::new()),
         volume_copies_in_flight,
         ec_decode_tail: std::sync::Mutex::new(std::collections::HashSet::new()),
@@ -441,6 +567,7 @@ async fn run(
 
     {
         let mut store = state.store.write().unwrap();
+        store.store_dirs = config.folders.clone();
         for (i, dir) in config.folders.iter().enumerate() {
             let idx_dir = if config.idx_folder.is_empty() {
                 dir.as_str()
@@ -540,6 +667,7 @@ async fn run(
         &config.tls_policy,
         &config.grpc_allowed_wildcard_domain,
         &config.grpc_volume_allowed_common_names,
+        &config.grpc_health_check_common_names,
     )?;
 
     info!("Starting HTTP server on {}", admin_addr);
@@ -600,6 +728,9 @@ async fn run(
                 sighup.recv().await;
                 info!("Received SIGHUP, reloading...");
 
+                // 0. Re-read TLS server certificates (Go's certreload.ReloadAll)
+                seaweed_volume::security::tls::reload_all();
+
                 // 1. Load new volumes from disk (Go's LoadNewVolumes)
                 {
                     info!("Loading new volume ids...");
@@ -608,9 +739,13 @@ async fn run(
                 }
 
                 // 2. Reload security config (Go's Reload)
-                {
+                'security: {
                     info!("Reloading security config...");
                     let sec = config::parse_security_config(&state_reload.security_file);
+                    if !sec.file_read {
+                        warn!("SIGHUP: security config cannot be read, keeping the keys in effect");
+                        break 'security;
+                    }
                     let mut whitelist = state_reload.cli_white_list.clone();
                     whitelist.extend(sec.guard_white_list.iter().cloned());
                     let mut guard = state_reload.guard.write().unwrap();
@@ -620,6 +755,8 @@ async fn run(
                         sec.jwt_signing_expires,
                         SigningKey(sec.jwt_read_signing_key),
                         sec.jwt_read_signing_expires,
+                        SigningKey(sec.jwt_previous_signing_key),
+                        SigningKey(sec.jwt_previous_read_signing_key),
                     );
                 }
 
@@ -693,6 +830,7 @@ async fn run(
     let grpc_handle = {
         let grpc_state = state.clone();
         let grpc_tls_acceptor = grpc_tls_acceptor.clone();
+        let health_check_only = HealthCheckOnlyLayer::new(&config.grpc_health_check_common_names);
         let mut shutdown_rx = shutdown_tx.subscribe();
         let shutdown_tx_grpc = shutdown_tx.clone();
         tokio::spawn(async move {
@@ -707,16 +845,21 @@ async fn run(
                 .register_encoded_file_descriptor_set(seaweed_volume::pb::FILE_DESCRIPTOR_SET)
                 .build_v1alpha()
                 .expect("Failed to build gRPC reflection v1alpha service");
+            let (health_reporter, health_service) = build_grpc_health_service().await;
             let result = if let Some(tls_acceptor) = grpc_tls_acceptor {
-                let incoming = grpc_tls_incoming(grpc_listener, tls_acceptor);
+                let incoming =
+                    grpc_tls_incoming(grpc_listener, tls_acceptor, GRPC_TLS_HANDSHAKE_TIMEOUT);
                 info!("gRPC server listening on {} (TLS enabled)", grpc_local_addr);
                 build_grpc_server_builder()
+                    .layer(health_check_only)
                     .layer(GrpcRequestIdLayer)
                     .add_service(reflection_v1)
                     .add_service(reflection_v1alpha)
+                    .add_service(health_service)
                     .add_service(build_volume_grpc_service(grpc_service))
                     .serve_with_incoming_shutdown(incoming, async move {
                         let _ = shutdown_rx.recv().await;
+                        end_grpc_health_watches(health_reporter).await;
                     })
                     .await
             } else {
@@ -726,9 +869,11 @@ async fn run(
                     .layer(GrpcRequestIdLayer)
                     .add_service(reflection_v1)
                     .add_service(reflection_v1alpha)
+                    .add_service(health_service)
                     .add_service(build_volume_grpc_service(grpc_service))
                     .serve_with_incoming_shutdown(incoming, async move {
                         let _ = shutdown_rx.recv().await;
+                        end_grpc_health_watches(health_reporter).await;
                     })
                     .await
             };
@@ -845,40 +990,39 @@ async fn run(
         }))
     };
 
-    // Wait for servers. Use select! with &mut so the losing handle is not
-    // dropped, then await it explicitly afterward.
+    // Whichever server stops first takes the other down, as a serve failure
+    // is fatal for the Go volume server.
     let mut server_err: Option<String> = None;
-    let mut http_handle = http_handle;
     let mut grpc_handle = grpc_handle;
-    let grpc_finished_first = tokio::select! {
-        _ = &mut http_handle => false,
-        _ = &mut grpc_handle => true,
+    let mut http_handle = http_handle;
+    let (http_result, grpc_result) = tokio::select! {
+        r = &mut grpc_handle => {
+            let _ = shutdown_tx.send(());
+            (http_handle.await, r)
+        }
+        r = &mut http_handle => {
+            let _ = shutdown_tx.send(());
+            (r, grpc_handle.await)
+        }
     };
-    // Inspect the gRPC result (already resolved if it finished first,
-    // otherwise await it now).
-    let grpc_result = if grpc_finished_first {
-        grpc_handle.await
-    } else {
-        // HTTP finished first; gRPC is still running. Await it.
-        grpc_handle.await
-    };
+    if let Err(e) = http_result {
+        let msg = format!("HTTP task panicked: {}", e);
+        error!("{}", msg);
+        server_err = Some(msg);
+    }
     match grpc_result {
         Ok(Ok(())) => {}
         Ok(Err(e)) => {
             let msg = format!("gRPC server exited with error: {}", e);
             error!("{}", msg);
             server_err = Some(msg);
-            // serve error already sent shutdown inside the task
         }
         Err(e) => {
             let msg = format!("gRPC task panicked: {}", e);
             error!("{}", msg);
             server_err = Some(msg);
-            let _ = shutdown_tx.send(());
         }
     }
-    // Ensure the HTTP handle completes too.
-    let _ = http_handle.await;
     if let Some(h) = public_handle {
         let _ = h.await;
     }
@@ -946,28 +1090,64 @@ async fn run_metrics_push_loop(
     }
 }
 
+/// grpc-go's default ConnectionTimeout, which bounds a Go server's handshake.
+const GRPC_TLS_HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// Each handshake runs on its own task, so a peer that connects and stays
+/// silent holds up no other connection, as with a Go gRPC server.
 fn grpc_tls_incoming(
     listener: tokio::net::TcpListener,
     tls_acceptor: TlsAcceptor,
+    handshake_timeout: std::time::Duration,
 ) -> impl tokio_stream::Stream<
     Item = Result<tokio_rustls::server::TlsStream<tokio::net::TcpStream>, std::io::Error>,
 > {
-    async_stream::stream! {
+    let (tx, rx) = tokio::sync::mpsc::channel(64);
+    tokio::spawn(async move {
+        let mut retry_delay = std::time::Duration::ZERO;
         loop {
-            match listener.accept().await {
-                Ok((tcp_stream, remote_addr)) => match tls_acceptor.accept(tcp_stream).await {
-                    Ok(tls_stream) => yield Ok(tls_stream),
-                    Err(e) => {
+            let accepted = tokio::select! {
+                _ = tx.closed() => return,
+                accepted = listener.accept() => accepted,
+            };
+            let (tcp_stream, remote_addr) = match accepted {
+                Ok(accepted) => {
+                    retry_delay = std::time::Duration::ZERO;
+                    accepted
+                }
+                Err(e) => {
+                    // Back off and retry like grpc-go, so running out of file
+                    // descriptors does not close the gRPC port for good.
+                    retry_delay = (retry_delay * 2).clamp(
+                        std::time::Duration::from_millis(5),
+                        std::time::Duration::from_secs(1),
+                    );
+                    tracing::warn!("gRPC accept error: {}; retrying in {:?}", e, retry_delay);
+                    tokio::select! {
+                        _ = tx.closed() => return,
+                        _ = tokio::time::sleep(retry_delay) => continue,
+                    }
+                }
+            };
+            let tls_acceptor = tls_acceptor.clone();
+            let tx = tx.clone();
+            tokio::spawn(async move {
+                match tokio::time::timeout(handshake_timeout, tls_acceptor.accept(tcp_stream)).await
+                {
+                    Ok(Ok(tls_stream)) => {
+                        let _ = tx.send(Ok(tls_stream)).await;
+                    }
+                    Ok(Err(e)) => {
                         tracing::debug!("gRPC TLS handshake failed from {}: {}", remote_addr, e);
                     }
-                },
-                Err(e) => {
-                    yield Err(e);
-                    break;
+                    Err(_) => {
+                        tracing::debug!("gRPC TLS handshake from {} timed out", remote_addr);
+                    }
                 }
-            }
+            });
         }
-    }
+    });
+    tokio_stream::wrappers::ReceiverStream::new(rx)
 }
 
 /// Serve an axum Router over TLS using tokio-rustls.
@@ -1074,14 +1254,192 @@ async fn serve_https<F>(
 #[cfg(test)]
 mod tests {
     use super::{
-        build_grpc_server_tls_acceptor, effective_http_tls_policy, tls_policy_is_configured,
+        GRPC_TLS_HANDSHAKE_TIMEOUT, build_grpc_server_tls_acceptor, effective_http_tls_policy,
+        grpc_tls_incoming, tls_policy_is_configured,
     };
     use seaweed_volume::security::tls::TlsPolicy;
+
+    /// A connect that never finishes fails at the 5 s bound. It stalls in the
+    /// resolver, which the connect bound also covers, because that needs no
+    /// routing: a real unanswered SYN depends on the host's network.
+    #[tokio::test]
+    async fn grpc_health_answers_for_the_volume_server() {
+        use tonic_health::pb::{HealthCheckRequest, health_client::HealthClient};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (health_reporter, health_service) = super::build_grpc_health_service().await;
+        tokio::spawn(
+            tonic::transport::Server::builder()
+                .add_service(health_service)
+                .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
+        );
+        let channel = tonic::transport::Endpoint::from_shared(format!("http://{}", addr))
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+        let mut client = HealthClient::new(channel);
+        for service in ["", "volume_server_pb.VolumeServer", "grpc.health.v1.Health"] {
+            let response = client
+                .check(HealthCheckRequest {
+                    service: service.to_string(),
+                })
+                .await
+                .unwrap_or_else(|e| panic!("Check({:?}): {}", service, e));
+            assert_eq!(
+                response.into_inner().status,
+                tonic_health::pb::health_check_response::ServingStatus::Serving as i32,
+                "Check({:?})",
+                service
+            );
+        }
+        let err = client
+            .check(HealthCheckRequest {
+                service: "master_pb.Seaweed".to_string(),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::NotFound);
+
+        let mut watch = client
+            .watch(HealthCheckRequest {
+                service: String::new(),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(watch.message().await.unwrap().is_some());
+        super::end_grpc_health_watches(health_reporter).await;
+        let ended = tokio::time::timeout(std::time::Duration::from_secs(5), watch.message())
+            .await
+            .expect("Watch still open after end_grpc_health_watches");
+        assert!(matches!(ended, Ok(None)), "{:?}", ended);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn outgoing_client_bounds_a_stalled_connect() {
+        struct Stalled;
+        impl reqwest::dns::Resolve for Stalled {
+            fn resolve(&self, _: reqwest::dns::Name) -> reqwest::dns::Resolving {
+                Box::pin(std::future::pending())
+            }
+        }
+        let client = super::outgoing_client_builder(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .dns_resolver(std::sync::Arc::new(Stalled))
+            .build()
+            .unwrap();
+        let started = tokio::time::Instant::now();
+        let sent = tokio::time::timeout(
+            std::time::Duration::from_secs(600),
+            client.get("http://silent-peer.invalid:8080/status").send(),
+        )
+        .await
+        .expect("a stalled connect must not outlive its bound");
+        assert!(sent.is_err(), "a stalled connect cannot answer");
+        assert_eq!(started.elapsed(), super::OUTGOING_CONNECT_TIMEOUT);
+    }
+
+    #[test]
+    fn fips_outgoing_tls_requires_ems() {
+        let provider = std::sync::Arc::new(seaweed_common::tls::provider_for(
+            seaweed_common::fips::FipsMode::On,
+        ));
+        let tls = super::fips_outgoing_tls_config(
+            Some(TEST_CA_PEM.as_bytes()),
+            Some((TEST_LEAF_PEM.as_bytes(), TEST_LEAF_KEY_PEM.as_bytes())),
+            provider.clone(),
+        )
+        .unwrap();
+        assert!(tls.require_ems);
+        assert_eq!(tls.alpn_protocols, vec![b"http/1.1".to_vec()]);
+
+        let malformed_ca = b"-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n";
+        assert!(super::fips_outgoing_tls_config(Some(malformed_ca), None, provider).is_err());
+    }
 
     fn write_pem(dir: &tempfile::TempDir, name: &str, body: &str) -> String {
         let path = dir.path().join(name);
         std::fs::write(&path, body).unwrap();
         path.to_string_lossy().into_owned()
+    }
+
+    // A CA and a leaf it signed for localhost, usable on either side.
+    const TEST_CA_PEM: &str = "-----BEGIN CERTIFICATE-----\nMIIBhzCCAS2gAwIBAgIUWQMpep+B+ShfbwEfk20OGMkBgpAwCgYIKoZIzj0EAwIw\nGTEXMBUGA1UEAwwOdm9sdW1lLXRlc3QtY2EwHhcNMjYxMTAzMTgzOTI2WhcNMzYx\nMDMxMTgzOTI2WjAZMRcwFQYDVQQDDA52b2x1bWUtdGVzdC1jYTBZMBMGByqGSM49\nAgEGCCqGSM49AwEHA0IABD8L549bGTiFShKDcA2UFhz2MH9wxVuFCWCfJ7OVYM2x\nweY/5uCLjBRAnFx5FuWnaNtdTWkImXBSguHe861foCajUzBRMB0GA1UdDgQWBBQH\nOSZ93m5jmlLJpS5cFzH2hicEdjAfBgNVHSMEGDAWgBQHOSZ93m5jmlLJpS5cFzH2\nhicEdjAPBgNVHRMBAf8EBTADAQH/MAoGCCqGSM49BAMCA0gAMEUCIEetcimwxiDU\n8RS0b5uaev3c/kbnOT1nOV6n2wdtplZ4AiEAlWDH77I9ssy+yqXArkdiEadePIl5\nUyXg6crXqITwUeE=\n-----END CERTIFICATE-----\n";
+    const TEST_LEAF_PEM: &str = "-----BEGIN CERTIFICATE-----\nMIIBuTCCAV+gAwIBAgIUC4xhlzsyNZi0XHzyCwV/xquGQLkwCgYIKoZIzj0EAwIw\nGTEXMBUGA1UEAwwOdm9sdW1lLXRlc3QtY2EwHhcNMjYxMTAzMTgzOTI2WhcNMzYx\nMDMxMTgzOTI2WjAUMRIwEAYDVQQDDAlsb2NhbGhvc3QwWTATBgcqhkjOPQIBBggq\nhkjOPQMBBwNCAASKt0T/i1pt7Aw3DloYFRoaX8+w/reR3tIEaMo911/fIvQhqkg4\nLPCXKocq0KNw3Na3HnZeU9Ls+FLoSHynBsyIo4GJMIGGMBoGA1UdEQQTMBGCCWxv\nY2FsaG9zdIcEfwAAATAdBgNVHSUEFjAUBggrBgEFBQcDAQYIKwYBBQUHAwIwCQYD\nVR0TBAIwADAdBgNVHQ4EFgQUp8jNqBiE0UeYRkCny2In6SyKEKkwHwYDVR0jBBgw\nFoAUBzkmfd5uY5pSyaUuXBcx9oYnBHYwCgYIKoZIzj0EAwIDSAAwRQIhAIzNfGpS\n+rIxr3eGInfD+0DzQxSuqfcQZTkV2eGkebcuAiAIV73Y7wKg7D08qfmmrH/TaAZB\nm2wr/1assOVDaw8dMg==\n-----END CERTIFICATE-----\n";
+    const TEST_LEAF_KEY_PEM: &str = "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgmMs2vKPN5ymhYOXl\nztUUiSWAcmKVVWxveajzfxIwqBehRANCAASKt0T/i1pt7Aw3DloYFRoaX8+w/reR\n3tIEaMo911/fIvQhqkg4LPCXKocq0KNw3Na3HnZeU9Ls+FLoSHynBsyI\n-----END PRIVATE KEY-----\n";
+
+    fn test_grpc_tls_acceptor(dir: &tempfile::TempDir) -> tokio_rustls::TlsAcceptor {
+        seaweed_volume::security::tls::install_default_crypto_provider();
+        let ca = write_pem(dir, "ca.pem", TEST_CA_PEM);
+        let cert = write_pem(dir, "leaf.pem", TEST_LEAF_PEM);
+        let key = write_pem(dir, "leaf.key", TEST_LEAF_KEY_PEM);
+        build_grpc_server_tls_acceptor(&cert, &key, &ca, &TlsPolicy::default(), "", &[], &[])
+            .unwrap()
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_grpc_tls_incoming_serves_past_a_silent_peer() {
+        use tokio_stream::StreamExt;
+        let dir = tempfile::tempdir().unwrap();
+        let acceptor = test_grpc_tls_acceptor(&dir);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut incoming = Box::pin(grpc_tls_incoming(
+            listener,
+            acceptor,
+            GRPC_TLS_HANDSHAKE_TIMEOUT,
+        ));
+        let _silent = tokio::net::TcpStream::connect(addr).await.unwrap();
+
+        let mut roots = rustls::RootCertStore::empty();
+        for c in rustls_pemfile::certs(&mut TEST_CA_PEM.as_bytes()) {
+            roots.add(c.unwrap()).unwrap();
+        }
+        let config = rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_client_auth_cert(
+                rustls_pemfile::certs(&mut TEST_LEAF_PEM.as_bytes())
+                    .map(|c| c.unwrap())
+                    .collect(),
+                rustls_pemfile::private_key(&mut TEST_LEAF_KEY_PEM.as_bytes())
+                    .unwrap()
+                    .unwrap(),
+            )
+            .unwrap();
+        let client = tokio::spawn(async move {
+            let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+            tokio_rustls::TlsConnector::from(std::sync::Arc::new(config))
+                .connect("localhost".try_into().unwrap(), tcp)
+                .await
+        });
+        let served = tokio::time::timeout(std::time::Duration::from_secs(5), incoming.next()).await;
+        assert!(
+            matches!(served, Ok(Some(Ok(_)))),
+            "the handshake waited behind a silent peer"
+        );
+        client.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_grpc_tls_incoming_closes_a_silent_peer_after_the_handshake_timeout() {
+        use tokio::io::AsyncReadExt;
+        let dir = tempfile::tempdir().unwrap();
+        let acceptor = test_grpc_tls_acceptor(&dir);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _incoming =
+            grpc_tls_incoming(listener, acceptor, std::time::Duration::from_millis(100));
+        let mut silent = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let mut buf = [0u8; 1];
+        let read =
+            tokio::time::timeout(std::time::Duration::from_secs(5), silent.read(&mut buf)).await;
+        assert!(
+            matches!(read, Ok(Ok(0)) | Ok(Err(_))),
+            "the silent peer stayed connected past the handshake timeout"
+        );
     }
 
     #[test]
@@ -1099,9 +1457,76 @@ mod tests {
         );
 
         assert!(
-            build_grpc_server_tls_acceptor(&cert, &key, "", &TlsPolicy::default(), "", &[])
+            build_grpc_server_tls_acceptor(&cert, &key, "", &TlsPolicy::default(), "", &[], &[])
                 .is_err()
         );
+    }
+
+    /// A certificate on grpc.health_check_commonNames passes the handshake even
+    /// with allowed_commonNames set, and reaches only the health service.
+    #[tokio::test]
+    async fn test_grpc_health_check_common_name_reaches_only_health() {
+        use seaweed_volume::pb::volume_server_pb::{
+            VolumeServerStatusRequest, volume_server_client::VolumeServerClient,
+        };
+        use seaweed_volume::security::health_check_access::HealthCheckOnlyLayer;
+        use tonic::transport::{Certificate, ClientTlsConfig, Endpoint, Identity};
+        use tonic_health::pb::{HealthCheckRequest, health_client::HealthClient};
+
+        seaweed_volume::security::tls::install_default_crypto_provider();
+        let dir = tempfile::tempdir().unwrap();
+        let cert = write_pem(&dir, "leaf.pem", TEST_LEAF_PEM);
+        let key = write_pem(&dir, "leaf.key", TEST_LEAF_KEY_PEM);
+        let ca = write_pem(&dir, "ca.pem", TEST_CA_PEM);
+        let health_names = vec!["localhost".to_string()];
+        let acceptor = build_grpc_server_tls_acceptor(
+            &cert,
+            &key,
+            &ca,
+            &TlsPolicy::default(),
+            "",
+            &["volume".to_string()],
+            &health_names,
+        )
+        .unwrap()
+        .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let incoming = grpc_tls_incoming(listener, acceptor, GRPC_TLS_HANDSHAKE_TIMEOUT);
+        let (_health_reporter, health_service) = super::build_grpc_health_service().await;
+        tokio::spawn(
+            tonic::transport::Server::builder()
+                .layer(HealthCheckOnlyLayer::new(&health_names))
+                .add_service(health_service)
+                .serve_with_incoming(incoming),
+        );
+
+        let tls = ClientTlsConfig::new()
+            .ca_certificate(Certificate::from_pem(TEST_CA_PEM))
+            .identity(Identity::from_pem(TEST_LEAF_PEM, TEST_LEAF_KEY_PEM))
+            .domain_name("localhost");
+        let channel = Endpoint::from_shared(format!("https://{}", addr))
+            .unwrap()
+            .tls_config(tls)
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+        let response = HealthClient::new(channel.clone())
+            .check(HealthCheckRequest {
+                service: String::new(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            response.into_inner().status,
+            tonic_health::pb::health_check_response::ServingStatus::Serving as i32
+        );
+        let err = VolumeServerClient::new(channel)
+            .volume_server_status(VolumeServerStatusRequest {})
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::PermissionDenied, "{}", err);
     }
 
     #[test]
@@ -1113,6 +1538,7 @@ mod tests {
                 "/missing/ca.crt",
                 &TlsPolicy::default(),
                 "",
+                &[],
                 &[],
             )
             .is_err()
@@ -1149,6 +1575,7 @@ mod tests {
                     cipher_suites: String::new(),
                 },
                 "",
+                &[],
                 &[],
             )
             .is_err()

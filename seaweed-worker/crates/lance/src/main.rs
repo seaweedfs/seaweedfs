@@ -6,6 +6,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
 use seaweed_worker_core::{Metrics, Registry, TlsOptions, WorkerOptions};
+use weed_lance_worker::admin_cluster::AdminCluster;
 use weed_lance_worker::handlers;
 use weed_lance_worker::metrics::LanceMetrics;
 
@@ -22,27 +23,16 @@ struct Args {
     #[arg(long, default_value = "lance-worker", env = "WEED_WORKER_ID")]
     id: String,
 
-    /// Lance namespace the worker lists tables from.
-    #[arg(
-        long,
-        default_value = "http://localhost:9101",
-        env = "WEED_LANCE_NAMESPACE"
-    )]
-    namespace: String,
-
     #[arg(long, default_value = "10", env = "WEED_HEARTBEAT_SECONDS")]
     heartbeat_seconds: u64,
 
     #[arg(long, default_value = "1")]
     max_concurrency: i32,
 
-    /// Storage credentials to use where the namespace vends none. A gateway
-    /// with STS configured vends its own and these are ignored.
-    #[arg(long, env = "WEED_S3_ACCESS_KEY")]
-    access_key: Option<String>,
-
-    #[arg(long, env = "WEED_S3_SECRET_KEY")]
-    secret_key: Option<String>,
+    /// The cluster's security.toml; by default the file weed processes find
+    /// in ., ~/.seaweedfs and /etc/seaweedfs.
+    #[arg(long, env = "WEED_WORKER_SECURITY_TOML")]
+    security_toml: Option<std::path::PathBuf>,
 
     /// mTLS for the admin stream, the same certificates the Go worker reads
     /// from the [grpc.worker] section of security.toml. All three together, or
@@ -61,18 +51,20 @@ struct Args {
     #[arg(long)]
     tls_server_name: Option<String>,
 
-    /// Shared secret for the admin control stream, the `jwt.filer_signing.key`
-    /// value the Go worker reads from its config file. Required by admins that
-    /// authenticate the worker stream with a signing key. The Lance namespace
-    /// takes it too: only a holder gets write credentials to vector indexes.
+    /// The cluster's `jwt.filer_signing.key`. The Lance namespace knows the
+    /// worker by a token derived from it, and admins that authenticate the
+    /// worker stream with a signing key require it. When not given, read from
+    /// where the Go worker reads it: WEED_JWT_FILER_SIGNING_KEY, then
+    /// security.toml.
     #[arg(long, env = "WEED_FILER_SIGNING_KEY")]
     filer_signing_key: Option<String>,
 
     /// Lifetime of the token minted from the signing key, mirroring
     /// `jwt.filer_signing.expires_after_seconds`. Zero mints a token with no
-    /// expiry.
-    #[arg(long, default_value = "0")]
-    filer_signing_key_expires_after_seconds: u64,
+    /// expiry. When not given, the expiry configured beside a discovered key,
+    /// else zero.
+    #[arg(long)]
+    filer_signing_key_expires_after_seconds: Option<u64>,
 
     /// Serve /health, /ready and /metrics on this port, the way
     /// `weed worker -metricsPort` does. Zero, the default, serves nothing.
@@ -126,8 +118,6 @@ fn metrics_address(ip: &str, port: u16) -> Result<SocketAddr> {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    weed_lance_worker::tls::install_default_crypto_provider();
-
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -137,7 +127,28 @@ async fn main() -> Result<()> {
 
     let args = Args::parse();
     let tls = args.tls()?;
-    let signing_key = weed_lance_worker::catalog::SigningKey::new(args.filer_signing_key.clone());
+    // One security.toml for everything: the admin stream's and the catalog's
+    // signing key, and the cluster connection.
+    let security = weed_lance_worker::security::Security::load(args.security_toml.as_deref())?;
+    weed_lance_worker::tls::install_for_fips_mode(&security)?;
+    let filer_signing = match args.filer_signing_key.filter(|key| !key.is_empty()) {
+        Some(key) => Some((key, 0)),
+        None => security
+            .get("jwt.filer_signing.key")
+            .filter(|key| !key.is_empty())
+            .map(|key| {
+                if let Some(path) = security.path() {
+                    tracing::info!(source = %path.display(), "using jwt.filer_signing.key");
+                }
+                let expires = security
+                    .get("jwt.filer_signing.expires_after_seconds")
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(0);
+                (key, expires)
+            }),
+    };
+    let (filer_signing_key, configured_expiry) = filer_signing.unzip();
+    let signing_key = weed_lance_worker::catalog::SigningKey::new(filer_signing_key.clone());
     let options = WorkerOptions {
         admin_address: args.admin,
         worker_id: args.id,
@@ -145,16 +156,18 @@ async fn main() -> Result<()> {
         max_detection_concurrency: args.max_concurrency,
         max_execution_concurrency: args.max_concurrency,
         tls,
-        signing_key: args.filer_signing_key,
-        signing_key_expires_after_seconds: args.filer_signing_key_expires_after_seconds,
+        signing_key: filer_signing_key,
+        signing_key_expires_after_seconds: args
+            .filer_signing_key_expires_after_seconds
+            .or(configured_expiry)
+            .unwrap_or(0),
         ..Default::default()
     };
 
-    let mut fallback = weed_lance_worker::dataset::FallbackOptions::new();
-    if let (Some(access), Some(secret)) = (args.access_key, args.secret_key) {
-        fallback.insert("aws_access_key_id".to_string(), access);
-        fallback.insert("aws_secret_access_key".to_string(), secret);
-    }
+    let cluster = Arc::new(AdminCluster::new(
+        weed_lance_worker::cluster::connection(&security, String::new())?,
+        signing_key,
+    ));
 
     let metrics = Metrics::new(&options.worker_id, &options.worker_version)?;
     let lance_metrics = LanceMetrics::new(&metrics)?;
@@ -165,11 +178,12 @@ async fn main() -> Result<()> {
         );
     }
 
-    let mut registry = Registry::new().with_preview(Arc::new(
-        weed_lance_worker::preview::LancePreview::new(args.namespace.clone(), fallback.clone())
-            .with_signing_key(signing_key.clone()),
-    ));
-    for handler in handlers(args.namespace, fallback, signing_key, Some(lance_metrics)) {
+    let mut registry = Registry::new()
+        .with_cluster_observer(cluster.clone())
+        .with_preview(Arc::new(weed_lance_worker::preview::LancePreview::new(
+            cluster.clone(),
+        )));
+    for handler in handlers(cluster, Some(lance_metrics)) {
         registry = registry.register(handler);
     }
 

@@ -267,7 +267,11 @@ func (c *ChunkReadAt) doReadAt(ctx context.Context, p []byte, offset int64) (n i
 			copied, readErr := c.readChunkSliceAt(ctx, p[task.bufferStart:task.bufferEnd], task.chunk, nil, task.chunkOffset)
 			ts = max(ts, task.chunk.ModifiedTsNs)
 			if readErr != nil {
-				glog.Errorf("fetching chunk %+v: %v\n", task.chunk, readErr)
+				if ctx.Err() == context.Canceled {
+					glog.V(3).Infof("fetching chunk %+v: %v", task.chunk, readErr)
+				} else {
+					glog.Errorf("fetching chunk %+v: %v", task.chunk, readErr)
+				}
 				return n + copied, ts, readErr
 			}
 			n += copied
@@ -347,19 +351,26 @@ func (c *ChunkReadAt) doReadAt(ctx context.Context, p []byte, offset int64) (n i
 	return
 }
 
-func (c *ChunkReadAt) readChunkSliceAt(ctx context.Context, buffer []byte, chunkView *ChunkView, nextChunkViews *Interval[*ChunkView], offset uint64) (n int, err error) {
+// readsRange reports whether chunkView is fetched as a range rather than
+// through the shared whole-chunk download.
+//
+// A view clipped to part of its chunk (e.g. the edge of a ranged GET,
+// whose views ViewFromVisibleIntervals clips to the request) only ever
+// needs that part: fetch it as a range no matter the detected pattern.
+// Fetching the chunk whole would multiply volume-server reads. Ciphered
+// and compressed chunks are the exception: the volume server reads the
+// whole blob to serve a range, so they take the shared whole-chunk path
+// where one download serves every buffer. A chunk that cannot fit the
+// reader budget is always fetched as a range, as nothing else can serve it.
+func (c *ChunkReadAt) readsRange(chunkView *ChunkView) bool {
+	if !c.readerCache.budget.canFit(int(chunkView.ChunkSize)) {
+		return true
+	}
+	return chunkView.CanRangeFetch() && (!chunkView.IsFullChunk() || c.readerPattern.IsRandomMode())
+}
 
-	// A view clipped to part of its chunk (e.g. the edge of a ranged GET,
-	// whose views ViewFromVisibleIntervals clips to the request) only ever
-	// needs that part: fetch it as a range no matter the detected pattern.
-	// Fetching the chunk whole would multiply volume-server reads. Ciphered
-	// and compressed chunks are the exception: the volume server reads the
-	// whole blob to serve a range, so they take the shared whole-chunk path
-	// where one download serves every buffer — unless the whole chunk cannot
-	// even fit the reader budget, in which case a range fetch is the only
-	// way to serve the request.
-	rangeFetch := chunkView.CanRangeFetch() || !c.readerCache.budget.canFit(int(chunkView.ChunkSize))
-	if rangeFetch && (!chunkView.IsFullChunk() || c.readerPattern.IsRandomMode()) {
+func (c *ChunkReadAt) readChunkSliceAt(ctx context.Context, buffer []byte, chunkView *ChunkView, nextChunkViews *Interval[*ChunkView], offset uint64) (n int, err error) {
+	if c.readsRange(chunkView) {
 		c.readerCache.releaseStream(&c.stream)
 		n, err := c.readerCache.chunkCache.ReadChunkAt(buffer, chunkView.FileId, offset)
 		if n > 0 {
@@ -389,7 +400,7 @@ func (c *ChunkReadAt) readChunkSliceAt(ctx context.Context, buffer []byte, chunk
 // readChunkSliceAtForParallel is a simplified version for parallel chunk fetching
 // It doesn't update lastChunkFid or trigger prefetch (handled by the caller)
 func (c *ChunkReadAt) readChunkSliceAtForParallel(ctx context.Context, buffer []byte, chunkView *ChunkView, offset uint64) (n int, err error) {
-	if (chunkView.CanRangeFetch() || !c.readerCache.budget.canFit(int(chunkView.ChunkSize))) && !chunkView.IsFullChunk() {
+	if c.readsRange(chunkView) {
 		n, err = c.readerCache.chunkCache.ReadChunkAt(buffer, chunkView.FileId, offset)
 		if n > 0 {
 			return n, err

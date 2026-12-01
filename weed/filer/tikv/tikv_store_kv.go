@@ -10,11 +10,7 @@ import (
 )
 
 func (store *TikvStore) KvPut(ctx context.Context, key []byte, value []byte) error {
-	tw, err := store.getTxn(ctx)
-	if err != nil {
-		return err
-	}
-	return tw.RunInTxn(ctx, func(txn *txnkv.KVTxn) error {
+	return store.runTxn(ctx, func(txn *txnkv.KVTxn) error {
 		return txn.Set(key, value)
 	})
 }
@@ -25,8 +21,8 @@ func (store *TikvStore) KvGet(ctx context.Context, key []byte) ([]byte, error) {
 		return nil, err
 	}
 	var data []byte = nil
-	err = tw.RunInTxn(ctx, func(txn *txnkv.KVTxn) error {
-		val, err := txn.Get(ctx, key)
+	err = tw.RunInTxn(ctx, func(*txnkv.KVTxn) error {
+		val, err := tw.get(ctx, key)
 		if err == nil {
 			data = val
 		}
@@ -38,12 +34,23 @@ func (store *TikvStore) KvGet(ctx context.Context, key []byte) ([]byte, error) {
 	return data, err
 }
 
-func (store *TikvStore) KvDelete(ctx context.Context, key []byte) error {
+// KvBatchGet reads the keys with one request for each region they are in.
+func (store *TikvStore) KvBatchGet(ctx context.Context, keys [][]byte) (map[string][]byte, error) {
 	tw, err := store.getTxn(ctx)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	return tw.RunInTxn(ctx, func(txn *txnkv.KVTxn) error {
+	var values map[string][]byte
+	err = tw.RunInTxn(ctx, func(txn *txnkv.KVTxn) error {
+		var err error
+		values, err = txn.BatchGet(ctx, keys)
+		return err
+	})
+	return values, err
+}
+
+func (store *TikvStore) KvDelete(ctx context.Context, key []byte) error {
+	return store.runTxn(ctx, func(txn *txnkv.KVTxn) error {
 		return txn.Delete(key)
 	})
 }

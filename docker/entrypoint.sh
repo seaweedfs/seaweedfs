@@ -2,7 +2,12 @@
 
 # Enable FIPS 140-3 mode by default (Go 1.24+)
 # To disable: docker run -e GODEBUG=fips140=off ...
-export GODEBUG="${GODEBUG:+$GODEBUG,}fips140=on"
+# For strict mode: docker run -e GODEBUG=fips140=only ...
+# The default goes first: Go applies the last of repeated GODEBUG settings, so
+# the caller's fips140 value wins.
+# Transparent huge pages are a host-wide setting this image cannot change; to
+# turn them off for this process only, append GODEBUG=disablethp=1.
+export GODEBUG="fips140=on${GODEBUG:+,$GODEBUG}"
 
 # Fix permissions for mounted volumes
 # If /data is mounted from host, it might have different ownership
@@ -32,9 +37,23 @@ if [ "$(id -u)" = "0" ]; then
     fi
   fi
   
+  # A restrictive Docker daemon umask can leave these 0600, and the resolver
+  # then falls back to a nameserver on localhost once privileges are dropped.
+  for f in /etc/resolv.conf /etc/hosts; do
+    if [ -f "$f" ] && ! su-exec seaweed test -r "$f"; then
+      chmod a+r "$f" 2>/dev/null
+    fi
+  done
+
   # Use su-exec to drop privileges and run as seaweed user
   exec su-exec seaweed "$0" "$@"
 fi
+
+for f in /etc/resolv.conf /etc/hosts; do
+  if [ -f "$f" ] && [ ! -r "$f" ]; then
+    echo "Warning: $f is not readable by uid $(id -u), so host name lookups may fail. Make it world-readable (0644)." >&2
+  fi
+done
 
 isArgPassed() {
   # Match both `-flag` and `--flag` (and their `=value` forms): the Go fla9
@@ -64,7 +83,7 @@ case "$1" in
   'master')
   	ARGS="-mdir=/data -volumeSizeLimitMB=1024"
   	shift
-  	exec /usr/bin/weed -logtostderr=true master $ARGS $@
+  	exec /usr/bin/weed -logtostderr=true master $ARGS "$@"
 	;;
 
   'volume')
@@ -73,7 +92,7 @@ case "$1" in
   	  ARGS="-dir=/data"
   	fi
   	shift
-  	exec /usr/bin/weed -logtostderr=true volume $ARGS $@
+  	exec /usr/bin/weed -logtostderr=true volume $ARGS "$@"
 	;;
 
   'volume-rust')
@@ -87,7 +106,7 @@ case "$1" in
   	  echo "Use 'volume' for the Go volume server instead." >&2
   	  exit 1
   	fi
-  	exec /usr/bin/weed-volume $ARGS $@
+  	exec /usr/bin/weed-volume $ARGS "$@"
 	;;
 
   'worker-rust')
@@ -119,7 +138,7 @@ case "$1" in
   	  ARGS="-dir=/data -master.volumeSizeLimitMB=1024"
   	fi
  	shift
-  	exec /usr/bin/weed -logtostderr=true server $ARGS $@
+  	exec /usr/bin/weed -logtostderr=true server $ARGS "$@"
   	;;
 
   'mini')
@@ -128,19 +147,19 @@ case "$1" in
   	  ARGS=""
   	fi
   	shift
-  	exec /usr/bin/weed -logtostderr=true mini $ARGS $@
+  	exec /usr/bin/weed -logtostderr=true mini $ARGS "$@"
   	;;
 
   'filer')
   	ARGS=""
   	shift
-  	exec /usr/bin/weed -logtostderr=true filer $ARGS $@
+  	exec /usr/bin/weed -logtostderr=true filer $ARGS "$@"
 	;;
 
   's3')
   	ARGS="-domainName=$S3_DOMAIN_NAME -key.file=$S3_KEY_FILE -cert.file=$S3_CERT_FILE"
   	shift
-  	exec /usr/bin/weed -logtostderr=true s3 $ARGS $@
+  	exec /usr/bin/weed -logtostderr=true s3 $ARGS "$@"
 	;;
 
   'shell')
@@ -150,6 +169,6 @@ case "$1" in
   ;;
 
   *)
-  	exec /usr/bin/weed $@
+  	exec /usr/bin/weed "$@"
 	;;
 esac

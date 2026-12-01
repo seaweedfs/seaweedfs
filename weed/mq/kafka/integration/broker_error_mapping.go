@@ -1,6 +1,7 @@
 package integration
 
 import (
+	"errors"
 	"strings"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/mq_pb"
@@ -9,7 +10,8 @@ import (
 // Kafka Protocol Error Codes (copied from protocol package to avoid import cycle)
 const (
 	kafkaErrorCodeNone                    int16 = 0
-	kafkaErrorCodeUnknownServerError      int16 = 1
+	kafkaErrorCodeOffsetOutOfRange        int16 = 1
+	kafkaErrorCodeUnknownServerError      int16 = -1
 	kafkaErrorCodeUnknownTopicOrPartition int16 = 3
 	kafkaErrorCodeNotLeaderOrFollower     int16 = 6
 	kafkaErrorCodeRequestTimedOut         int16 = 7
@@ -21,7 +23,20 @@ const (
 	kafkaErrorCodeInvalidPartitions       int16 = 37
 	kafkaErrorCodeInvalidConfig           int16 = 40
 	kafkaErrorCodeInvalidRecord           int16 = 42
+	kafkaErrorCodeKafkaStorageError       int16 = 56
 )
+
+// ErrNotLeaderOrFollower marks a publish that lost its partition leader or could not reach it.
+// The Kafka client should refresh its metadata and retry.
+var ErrNotLeaderOrFollower = errors.New("not leader or follower")
+
+// ErrOffsetOutOfRange marks a fetch below the earliest offset the partition retains.
+// The Kafka client should reset its position by its auto.offset.reset policy.
+var ErrOffsetOutOfRange = errors.New("offset out of range")
+
+// ErrKafkaStorageError marks a fetch whose stored records the broker could not read.
+// The Kafka client should retry at the same offset.
+var ErrKafkaStorageError = errors.New("kafka storage error")
 
 // MapBrokerErrorToKafka maps a broker error code to the corresponding Kafka protocol error code
 func MapBrokerErrorToKafka(brokerErrorCode int32) int16 {
@@ -54,12 +69,18 @@ func MapBrokerErrorToKafka(brokerErrorCode int32) int16 {
 		return kafkaErrorCodeInvalidPartitions
 	case 40: // BrokerErrorInvalidConfig
 		return kafkaErrorCodeInvalidConfig
+	case 56: // BrokerErrorStorageError
+		return kafkaErrorCodeKafkaStorageError
+	case 104: // BrokerErrorOffsetOutOfRange
+		return kafkaErrorCodeOffsetOutOfRange
 	case 100: // BrokerErrorPublisherNotFound
 		return kafkaErrorCodeUnknownServerError
 	case 101: // BrokerErrorConnectionFailed
 		return kafkaErrorCodeNetworkException
 	case 102: // BrokerErrorFollowerConnectionFailed
 		return kafkaErrorCodeNetworkException
+	case 103: // BrokerErrorGenerationEnded: the partition moves to a new pair
+		return kafkaErrorCodeNotLeaderOrFollower
 	default:
 		// Unknown broker error code, default to unknown server error
 		return kafkaErrorCodeUnknownServerError
@@ -84,6 +105,15 @@ func HandleBrokerResponse(resp *mq_pb.PublishMessageResponse) (int16, string, er
 	// This handles cases where older brokers might not set ErrorCode
 	kafkaErrorCode := parseStringErrorToKafkaCode(resp.Error)
 	return kafkaErrorCode, resp.Error, nil
+}
+
+// leaderUnavailable reports whether a Kafka error code means the partition needs a fresh leader.
+func leaderUnavailable(kafkaErrorCode int16) bool {
+	switch kafkaErrorCode {
+	case kafkaErrorCodeNotLeaderOrFollower, kafkaErrorCodeBrokerNotAvailable, kafkaErrorCodeNetworkException:
+		return true
+	}
+	return false
 }
 
 // parseStringErrorToKafkaCode provides backward compatibility for string-based error parsing

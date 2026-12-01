@@ -3,6 +3,7 @@ package topology
 import (
 	"fmt"
 	"sync/atomic"
+	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
@@ -31,6 +32,9 @@ type DataNode struct {
 	// lookupDigest covers the volumes reachable through this node in the volume
 	// layouts, for comparison against what its disks actually hold.
 	lookupDigest atomic.Uint64
+	// lastHeartbeatNs is when the master last processed a heartbeat from the
+	// node, unlike LastSeen which only moves when the node registers.
+	lastHeartbeatNs atomic.Int64
 	// duplicateVolumeIds records that the node last reported one volume id more
 	// than once, which the master cannot represent.
 	duplicateVolumeIds atomic.Bool
@@ -100,6 +104,15 @@ func (dn *DataNode) getOrCreateDisk(diskType string) *Disk {
 	}
 	disk := c.(*Disk)
 	return disk
+}
+
+// getOrCreateDiskWithLock is getOrCreateDisk for callers that do not hold
+// dn.Lock: linking a new disk writes dn.children, which readers range under
+// dn.RLock.
+func (dn *DataNode) getOrCreateDiskWithLock(diskType string) *Disk {
+	dn.Lock()
+	defer dn.Unlock()
+	return dn.getOrCreateDisk(diskType)
 }
 
 func (dn *DataNode) doAddOrUpdateVolume(v storage.VolumeInfo) (isNew, isChanged, tierTransition bool) {
@@ -223,7 +236,7 @@ func (dn *DataNode) AdjustMaxVolumeCounts(maxVolumeCounts map[string]uint32) {
 		if currentDiskUsageMaxVolumeCount == int64(maxVolumeCount) {
 			continue
 		}
-		disk := dn.getOrCreateDisk(dt.String())
+		disk := dn.getOrCreateDiskWithLock(dt.String())
 		disk.UpAdjustDiskUsageDelta(dt, &DiskUsageCounts{
 			maxVolumeCount: int64(maxVolumeCount) - currentDiskUsageMaxVolumeCount,
 		})
@@ -249,7 +262,7 @@ func (dn *DataNode) AdjustDiskUsageBytes(diskTotalBytes, diskFreeBytes map[strin
 		if currentTotal == newTotal && currentFree == newFree {
 			continue
 		}
-		disk := dn.getOrCreateDisk(dt.String())
+		disk := dn.getOrCreateDiskWithLock(dt.String())
 		disk.UpAdjustDiskUsageDelta(dt, &DiskUsageCounts{
 			diskTotalBytes: newTotal - currentTotal,
 			diskFreeBytes:  newFree - currentFree,
@@ -414,6 +427,18 @@ func (dn *DataNode) ToInfo() (info DataNodeInfo) {
 	return
 }
 
+func (dn *DataNode) SetLastHeartbeat(t time.Time) {
+	dn.lastHeartbeatNs.Store(t.UnixNano())
+}
+
+func (dn *DataNode) LastHeartbeat() time.Time {
+	ns := dn.lastHeartbeatNs.Load()
+	if ns == 0 {
+		return time.Time{}
+	}
+	return time.Unix(0, ns)
+}
+
 func (dn *DataNode) ToDataNodeInfo(filter VolumeFilter) *master_pb.DataNodeInfo {
 	m := &master_pb.DataNodeInfo{
 		Id: string(dn.Id()),
@@ -423,6 +448,8 @@ func (dn *DataNode) ToDataNodeInfo(filter VolumeFilter) *master_pb.DataNodeInfo 
 		GrpcPort:  uint32(dn.GrpcPort),
 		Address:   dn.Url(), // ip:port for connecting to the volume server
 	}
+	m.LastHeartbeatNs = dn.lastHeartbeatNs.Load()
+	m.Maintenance = dn.InMaintenanceMode()
 	if m.DiskInfos == nil {
 		m.DiskInfos = make(map[string]*master_pb.DiskInfo)
 	}

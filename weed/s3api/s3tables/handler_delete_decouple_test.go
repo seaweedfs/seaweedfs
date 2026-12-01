@@ -1,7 +1,6 @@
 package s3tables
 
 import (
-	"context"
 	"encoding/json"
 	"net/http"
 	"path"
@@ -15,7 +14,7 @@ import (
 
 func runDeleteTable(t *testing.T, m *Manager, fs *s3tablestest.MemFiler, namespace, name string) error {
 	t.Helper()
-	return m.Execute(context.Background(), NewManagerClient(fs.Client), "DeleteTable", &DeleteTableRequest{
+	return m.Execute(assignedCtx(), NewManagerClient(fs.Client), "DeleteTable", &DeleteTableRequest{
 		TableBucketARN: mustBucketARN(t),
 		Namespace:      []string{namespace},
 		Name:           name,

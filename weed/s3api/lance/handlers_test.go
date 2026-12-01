@@ -2,13 +2,16 @@ package lance
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
+	"path"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/gorilla/mux"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables/s3tablestest"
@@ -226,26 +229,34 @@ func TestTableLifecycle(t *testing.T) {
 	}
 }
 
-// Repointing a registered name at another dataset must not take the dataset it
-// used to name with it.
+// Repointing a registered name at another dataset (Overwrite) would move its
+// root: the dataset it named would be left to no catalog record, and the next
+// table placed there could take it. The catalog refuses the move (400) and keeps
+// the old dataset where it is; an Overwrite at the table's own location works.
 func TestRegisterOverwriteKeepsTheOldDataset(t *testing.T) {
 	h := newTestHarness(t)
 	h.createBucket(t, "analytics", s3tables.FormatLance)
 	h.mustDo(t, http.MethodPost, "/v1/namespace/analytics$sales/create", `{}`, http.StatusOK)
-	h.mustDo(t, http.MethodPost, "/v1/table/analytics$sales$orders/declare", `{}`, http.StatusOK)
-	h.mustDo(t, http.MethodPost, "/v1/table/analytics$sales$archive/declare", `{}`, http.StatusOK)
+	declared := decode[DeclareTableResponse](t,
+		h.mustDo(t, http.MethodPost, "/v1/table/analytics$sales$orders/declare", `{}`, http.StatusOK))
+	current := decode[DeclareTableResponse](t,
+		h.mustDo(t, http.MethodPost, "/v1/table/analytics$sales$current/declare", `{}`, http.StatusOK))
 
 	h.mustDo(t, http.MethodPost, "/v1/table/analytics$sales$orders/register",
-		`{"location":"s3://analytics/sales/archive","mode":"Overwrite"}`, http.StatusOK)
+		`{"location":"`+current.Location+`","mode":"Overwrite"}`, http.StatusBadRequest)
+	h.mustDo(t, http.MethodPost, "/v1/table/analytics$sales$orders/register",
+		`{"location":"s3://analytics/sales/archive","mode":"Overwrite"}`, http.StatusBadRequest)
 
 	described := decode[DescribeTableResponse](t,
 		h.mustDo(t, http.MethodPost, "/v1/table/analytics$sales$orders/describe", `{}`, http.StatusOK))
-	if described.Location != "s3://analytics/sales/archive" {
-		t.Fatalf("location after repointing = %q", described.Location)
+	if described.Location != declared.Location {
+		t.Fatalf("location after a refused repoint = %q, want %q", described.Location, declared.Location)
 	}
 	if h.filer.Get(s3tables.GetNamespacePath("analytics", "sales"), "orders") == nil {
-		t.Fatal("repointing deleted the dataset the name used to hold")
+		t.Fatal("a refused repoint deleted the dataset the name holds")
 	}
+	h.mustDo(t, http.MethodPost, "/v1/table/analytics$sales$orders/register",
+		`{"location":"`+declared.Location+`","mode":"Overwrite"}`, http.StatusOK)
 }
 
 // A required list field answers empty rather than null, which a generated
@@ -337,7 +348,7 @@ func TestIcebergTablesAreInvisible(t *testing.T) {
 
 	manager := h.admin
 	var created s3tables.CreateTableResponse
-	err := manager.Execute(t.Context(), s3tables.NewManagerClient(h.filer.Client), "CreateTable", &s3tables.CreateTableRequest{
+	err := manager.Execute(s3tables.WithCatalogAssignedLocation(t.Context()), s3tables.NewManagerClient(h.filer.Client), "CreateTable", &s3tables.CreateTableRequest{
 		TableBucketARN:   h.bucketARN(t, "analytics"),
 		Namespace:        []string{"sales"},
 		Name:             "ledger",
@@ -447,14 +458,18 @@ func TestDataPlaneIsUnsupported(t *testing.T) {
 }
 
 // createOnlyAuthenticator signs in an identity that may create and read tables
-// but not update them.
-type createOnlyAuthenticator struct{}
+// but not update them; noRead also takes away reading.
+type createOnlyAuthenticator struct{ noRead bool }
 
-func (createOnlyAuthenticator) AuthenticateRequest(*http.Request) (string, interface{}, s3err.ErrorCode) {
+func (a createOnlyAuthenticator) AuthenticateRequest(*http.Request) (string, interface{}, s3err.ErrorCode) {
+	actions := []string{"s3tables:CreateTable", "s3tables:GetTable"}
+	if a.noRead {
+		actions = actions[:1]
+	}
 	return "creator", &struct {
 		Name    string
 		Actions []string
-	}{Name: "creator", Actions: []string{"s3tables:CreateTable", "s3tables:GetTable"}}, s3err.ErrNone
+	}{Name: "creator", Actions: actions}, s3err.ErrNone
 }
 
 func (createOnlyAuthenticator) DefaultAllow() bool { return false }
@@ -489,4 +504,230 @@ func TestDeclareVendsWriteOnlyForATableItCreates(t *testing.T) {
 	if h.filer.Get("/buckets/lnc/ns/theirs", deregisteredMarker) == nil {
 		t.Error("a declare that may not write the table brought it back")
 	}
+}
+
+// Deregistering hides a table and registering over one brings it back, so
+// both change its catalog state and need UpdateTable, not just GetTable.
+func TestDeregisterAndReregisterNeedUpdateTable(t *testing.T) {
+	h := newTestHarness(t)
+	h.createBucket(t, "lnc", s3tables.FormatLance)
+	h.mustDo(t, http.MethodPost, "/v1/namespace/lnc$ns/create", `{}`, http.StatusOK)
+	h.mustDo(t, http.MethodPost, "/v1/table/lnc$ns$theirs/declare", `{}`, http.StatusOK)
+
+	server := NewServer(s3tables.NewManagerClient(h.filer.Client), createOnlyAuthenticator{})
+	router := mux.NewRouter().SkipClean(true)
+	server.RegisterRoutes(router)
+	reader := &testHarness{router: router, filer: h.filer, admin: h.admin, server: server}
+
+	reader.mustDo(t, http.MethodPost, "/v1/table/lnc$ns$theirs/describe", `{}`, http.StatusOK)
+	reader.mustDo(t, http.MethodPost, "/v1/table/lnc$ns$theirs/deregister", `{}`, http.StatusForbidden)
+	if h.filer.Get("/buckets/lnc/ns/theirs", deregisteredMarker) != nil {
+		t.Fatal("a refused deregister left its marker")
+	}
+
+	h.mustDo(t, http.MethodPost, "/v1/table/lnc$ns$theirs/deregister", `{}`, http.StatusOK)
+	reader.mustDo(t, http.MethodPost, "/v1/table/lnc$ns$theirs/register", `{"location":"s3://lnc/ns/theirs"}`, http.StatusForbidden)
+	if h.filer.Get("/buckets/lnc/ns/theirs", deregisteredMarker) == nil {
+		t.Fatal("a refused register brought the table back")
+	}
+
+	// Without GetTable the table looks absent; CreateTable of a name that exists
+	// answers 409 to a caller who may not read it (it returns nothing about the
+	// table), so the register stops there and the table stays deregistered.
+	blindServer := NewServer(s3tables.NewManagerClient(h.filer.Client), createOnlyAuthenticator{noRead: true})
+	blindServer.SetCredentialVendor(recordingVendor{})
+	blindRouter := mux.NewRouter().SkipClean(true)
+	blindServer.RegisterRoutes(blindRouter)
+	blind := &testHarness{router: blindRouter, filer: h.filer, admin: h.admin, server: blindServer}
+
+	blind.mustDo(t, http.MethodPost, "/v1/table/lnc$ns$theirs/register", `{"location":"s3://lnc/ns/theirs"}`, http.StatusConflict)
+	// a declare that finds an unreadable table vends nothing: 409, no credentials
+	blind.mustDo(t, http.MethodPost, "/v1/table/lnc$ns$theirs/declare", `{}`, http.StatusConflict)
+	if h.filer.Get("/buckets/lnc/ns/theirs", deregisteredMarker) == nil {
+		t.Fatal("a caller without GetTable brought the table back")
+	}
+}
+
+// An in-process describe for a trusted caller resolves the table without the
+// caller's catalog grants, and still refuses a deregistered one.
+func TestDescribeTableInternalIgnoresCatalogGrants(t *testing.T) {
+	h := newTestHarness(t)
+	h.createBucket(t, "lnc", s3tables.FormatLance)
+	h.mustDo(t, http.MethodPost, "/v1/namespace/lnc$ns/create", `{}`, http.StatusOK)
+	h.mustDo(t, http.MethodPost, "/v1/table/lnc$ns$t/declare", `{}`, http.StatusOK)
+
+	server := NewServer(s3tables.NewManagerClient(h.filer.Client), createOnlyAuthenticator{})
+	server.SetS3Endpoint("http://127.0.0.1:8333")
+	anonymous := httptest.NewRequest(http.MethodPost, "/", nil)
+	anonymous = anonymous.WithContext(s3_constants.SetIdentityNameInContext(anonymous.Context(), "stranger"))
+	if _, _, err := server.DescribeTable(anonymous, []string{"lnc", "ns", "t"}); err == nil {
+		t.Fatal("DescribeTable without grants resolved the table")
+	}
+	location, options, err := server.DescribeTableInternal(anonymous, []string{"lnc", "ns", "t"})
+	if err != nil {
+		t.Fatalf("DescribeTableInternal: %v", err)
+	}
+	if location != "s3://lnc/ns/t" || options["aws_endpoint"] != "http://127.0.0.1:8333" {
+		t.Fatalf("resolved %q %v", location, options)
+	}
+
+	h.mustDo(t, http.MethodPost, "/v1/table/lnc$ns$t/deregister", `{}`, http.StatusOK)
+	_, _, err = server.DescribeTableInternal(anonymous, []string{"lnc", "ns", "t"})
+	var apiErr *s3tables.S3TablesError
+	if !errors.As(err, &apiErr) || apiErr.Type != s3tables.ErrCodeNoSuchTable {
+		t.Fatalf("a deregistered table resolved: %v, want %s", err, s3tables.ErrCodeNoSuchTable)
+	}
+}
+
+// The options an internal describe vends may write a vector index, whose
+// writer is the engine, but not a table whose writes s3tables grants gate.
+func TestDescribeTableInternalVendsWriteForTheVectorNamespace(t *testing.T) {
+	h := newTestHarness(t)
+	h.seedVectorIndex(t, "vec", s3tables.FormatLance)
+	h.createBucket(t, "lnc", s3tables.FormatLance)
+	h.mustDo(t, http.MethodPost, "/v1/namespace/lnc$ns/create", `{}`, http.StatusOK)
+	h.mustDo(t, http.MethodPost, "/v1/table/lnc$ns$t/declare", `{}`, http.StatusOK)
+
+	server := NewServer(s3tables.NewManagerClient(h.filer.Client), createOnlyAuthenticator{})
+	server.SetCredentialVendor(recordingVendor{})
+	stranger := httptest.NewRequest(http.MethodPost, "/", nil)
+	stranger = stranger.WithContext(s3_constants.SetIdentityNameInContext(stranger.Context(), "stranger"))
+	for _, tc := range []struct {
+		id   []string
+		want string
+	}{
+		{[]string{"vec", "vector", "idx"}, "read-write"},
+		{[]string{"lnc", "ns", "t"}, "read-only"},
+	} {
+		_, options, err := server.DescribeTableInternal(stranger, tc.id)
+		if err != nil {
+			t.Fatalf("%v: %v", tc.id, err)
+		}
+		if got := options["aws_access_key_id"]; got != tc.want {
+			t.Errorf("%v: vended %q, want %q", tc.id, got, tc.want)
+		}
+	}
+}
+
+// A declare may restate the dataset's own name path; any other location is refused.
+func TestDeclareTakesOnlyItsNamePath(t *testing.T) {
+	h := newTestHarness(t)
+	h.createBucket(t, "analytics", s3tables.FormatLance)
+	h.mustDo(t, http.MethodPost, "/v1/namespace/analytics$sales/create", `{}`, http.StatusOK)
+	h.mustDo(t, http.MethodPost, "/v1/table/analytics$sales$other/declare", `{"location":"s3://analytics/sales/elsewhere"}`, http.StatusBadRequest)
+	declared := decode[DeclareTableResponse](t,
+		h.mustDo(t, http.MethodPost, "/v1/table/analytics$sales$orders/declare", `{"location":"s3://analytics/sales/orders/"}`, http.StatusOK))
+	if declared.Location != "s3://analytics/sales/orders" {
+		t.Fatalf("declared location = %q", declared.Location)
+	}
+}
+
+// actionsAuthenticator authenticates every request as name, holding actions.
+type actionsAuthenticator struct {
+	name    string
+	actions []string
+}
+
+func (a actionsAuthenticator) AuthenticateRequest(*http.Request) (string, interface{}, s3err.ErrorCode) {
+	return a.name, &struct {
+		Name    string
+		Actions []string
+	}{Name: a.name, Actions: a.actions}, s3err.ErrNone
+}
+
+func (actionsAuthenticator) DefaultAllow() bool { return false }
+
+func (actionsAuthenticator) AuthEnabled() bool { return true }
+
+// A register points a name at a dataset that exists: a location holding no
+// Lance dataset (nothing there, or a dropped table's root, which its drop
+// emptied) is refused, so a register never claims a location in the
+// catalog's stead; a location holding one (_versions/) registers.
+func TestRegisterNeedsALanceDataset(t *testing.T) {
+	h := newTestHarness(t)
+	h.createBucket(t, "analytics", s3tables.FormatLance)
+	h.mustDo(t, http.MethodPost, "/v1/namespace/analytics$sales/create", `{}`, http.StatusOK)
+
+	h.mustDo(t, http.MethodPost, "/v1/table/analytics$sales$empty/register", `{"location":"s3://analytics/sales/a"}`, http.StatusBadRequest)
+	// a caller who may not create there learns nothing about the location
+	server := NewServer(s3tables.NewManagerClient(h.filer.Client), actionsAuthenticator{name: "nobody", actions: []string{"s3tables:GetTable"}})
+	router := mux.NewRouter().SkipClean(true)
+	server.RegisterRoutes(router)
+	nobody := &testHarness{router: router, filer: h.filer, admin: h.admin, server: server}
+	if r := nobody.do(t, http.MethodPost, "/v1/table/analytics$sales$empty/register", `{"location":"s3://analytics/sales/a"}`); r.Code != http.StatusForbidden {
+		t.Errorf("register by a caller who may not create: %d (%s), want 403", r.Code, r.Body.String())
+	}
+
+	declared := decode[DeclareTableResponse](t,
+		h.mustDo(t, http.MethodPost, "/v1/table/analytics$sales$orders/declare", `{}`, http.StatusOK))
+	dir := "/buckets/" + strings.TrimPrefix(declared.Location, "s3://")
+	if h.filer.Get(path.Dir(dir), path.Base(dir)) == nil { // a declare at the name path made it already
+		h.filer.Put(path.Dir(dir), path.Base(dir), nil)
+	}
+	h.filer.Put(dir, versionsDir, nil)
+	h.filer.PutFile(dir+"/"+versionsDir, "1.manifest", time.Now())
+	h.mustDo(t, http.MethodPost, "/v1/table/analytics$sales$orders/drop", `{}`, http.StatusOK)
+	h.mustDo(t, http.MethodPost, "/v1/table/analytics$sales$dropped/register", `{"location":"`+declared.Location+`"}`, http.StatusBadRequest)
+
+	// a location in another namespace is refused alike whether a dataset is
+	// there or not: the register is no probe of other namespaces
+	h.mustDo(t, http.MethodPost, "/v1/namespace/analytics$secret/create", `{}`, http.StatusOK)
+	h.filer.Put("/buckets/analytics/secret", "ledger", nil)
+	h.filer.Put("/buckets/analytics/secret/ledger", versionsDir, nil)
+	h.filer.PutFile("/buckets/analytics/secret/ledger/"+versionsDir, "1.manifest", time.Now())
+	existing := h.do(t, http.MethodPost, "/v1/table/analytics$sales$probe/register", `{"location":"s3://analytics/secret/ledger"}`)
+	absent := h.do(t, http.MethodPost, "/v1/table/analytics$sales$probe/register", `{"location":"s3://analytics/secret/nothing"}`)
+	if existing.Code < 400 || existing.Code != absent.Code || existing.Body.String() != absent.Body.String() {
+		t.Errorf("register at another namespace's dataset: %d %s; at an absent path there: %d %s; want one refusal",
+			existing.Code, existing.Body.String(), absent.Code, absent.Body.String())
+	}
+
+	// a file named _versions is no dataset
+	h.filer.Put("/buckets/analytics/sales", "flat", nil)
+	h.filer.PutFile("/buckets/analytics/sales/flat", versionsDir, time.Now())
+	h.mustDo(t, http.MethodPost, "/v1/table/analytics$sales$flat/register", `{"location":"s3://analytics/sales/flat"}`, http.StatusBadRequest)
+
+	// positive control: a dataset written there registers
+	h.filer.Put("/buckets/analytics/sales", "imported", nil)
+	h.filer.Put("/buckets/analytics/sales/imported", versionsDir, nil)
+	h.filer.PutFile("/buckets/analytics/sales/imported/"+versionsDir, "1.manifest", time.Now())
+	h.mustDo(t, http.MethodPost, "/v1/table/analytics$sales$imported/register", `{"location":"s3://analytics/sales/imported"}`, http.StatusOK)
+}
+
+// A register of a name that already has a record answers for that record,
+// whatever the location it names holds.
+func TestRegisterOfAnExistingName(t *testing.T) {
+	h := newTestHarness(t)
+	h.createBucket(t, "analytics", "")
+	h.mustDo(t, http.MethodPost, "/v1/namespace/analytics$sales/create", `{}`, http.StatusOK)
+	if err := h.admin.Execute(s3tables.WithCatalogAssignedLocation(t.Context()), s3tables.NewManagerClient(h.filer.Client), "CreateTable", &s3tables.CreateTableRequest{
+		TableBucketARN:   h.bucketARN(t, "analytics"),
+		Namespace:        []string{"sales"},
+		Name:             "ledger",
+		Format:           s3tables.FormatIceberg,
+		MetadataLocation: "s3://analytics/sales/ledger/metadata/v1.metadata.json",
+	}, &s3tables.CreateTableResponse{}, ""); err != nil {
+		t.Fatalf("create iceberg table: %v", err)
+	}
+	declared := decode[DeclareTableResponse](t,
+		h.mustDo(t, http.MethodPost, "/v1/table/analytics$sales$orders/declare", `{}`, http.StatusOK))
+
+	t.Run("another format", func(t *testing.T) {
+		recorder := h.mustDo(t, http.MethodPost, "/v1/table/analytics$sales$ledger/register", `{"location":"s3://analytics/sales/nothing"}`, http.StatusConflict)
+		if got := decode[errorResponse](t, recorder); got.Code != codeTableAlreadyExists {
+			t.Fatalf("error code = %d, want %d", got.Code, codeTableAlreadyExists)
+		}
+	})
+	t.Run("a caller who may only create", func(t *testing.T) {
+		server := NewServer(s3tables.NewManagerClient(h.filer.Client), actionsAuthenticator{name: "creator", actions: []string{"s3tables:CreateTable"}})
+		router := mux.NewRouter().SkipClean(true)
+		server.RegisterRoutes(router)
+		creator := &testHarness{router: router, filer: h.filer, admin: h.admin, server: server}
+		for _, location := range []string{"s3://analytics/sales/ledger", "s3://analytics/sales/nothing", declared.Location} {
+			recorder := creator.mustDo(t, http.MethodPost, "/v1/table/analytics$sales$orders/register", `{"location":"`+location+`"}`, http.StatusConflict)
+			if got := decode[errorResponse](t, recorder); got.Code != codeTableAlreadyExists {
+				t.Fatalf("%s: error code = %d, want %d", location, got.Code, codeTableAlreadyExists)
+			}
+		}
+	})
 }

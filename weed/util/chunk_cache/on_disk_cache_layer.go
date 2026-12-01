@@ -12,19 +12,25 @@ import (
 
 type OnDiskCacheLayer struct {
 	diskCaches []*ChunkCacheVolume
+	diskSpace  *diskSpaceGuard
 }
 
-func NewOnDiskCacheLayer(dir, namePrefix string, diskSize int64, segmentCount int) *OnDiskCacheLayer {
+func NewOnDiskCacheLayer(dir, namePrefix string, diskSize int64, segmentCount int, diskSpace *diskSpaceGuard) *OnDiskCacheLayer {
+
+	c := &OnDiskCacheLayer{diskSpace: diskSpace}
+	if diskSize <= 0 {
+		// no room for this layer: it keeps no files and caches nothing
+		return c
+	}
 
 	volumeCount, volumeSize := int(diskSize/(30000*1024*1024)), int64(30000*1024*1024)
 	if volumeCount < segmentCount {
 		volumeCount, volumeSize = segmentCount, diskSize/int64(segmentCount)
 	}
 
-	c := &OnDiskCacheLayer{}
 	for i := 0; i < volumeCount; i++ {
 		fileName := path.Join(dir, fmt.Sprintf("%s_%d", namePrefix, i))
-		diskCache, err := LoadOrCreateChunkCacheVolume(fileName, volumeSize)
+		diskCache, err := LoadOrCreateChunkCacheVolume(fileName, volumeSize, diskSpace.preallocation(volumeSize))
 		if err != nil {
 			glog.Errorf("failed to add cache %s : %v", fileName, err)
 		} else {
@@ -55,6 +61,12 @@ func (c *OnDiskCacheLayer) setChunk(needleId types.NeedleId, data []byte) {
 			c.diskCaches[i] = c.diskCaches[i-1]
 		}
 		c.diskCaches[0] = t
+	}
+
+	// A chunk always lands where the file already holds the blocks; past
+	// them it takes new disk space, which must leave the disk's floor free.
+	if !c.diskSpace.take(c.diskCaches[0].newSpaceFor(len(data))) {
+		return
 	}
 
 	if err := c.diskCaches[0].WriteNeedle(needleId, data); err != nil {

@@ -262,6 +262,13 @@ message CreateEntryRequest {
     // Set on a create a filer forwarded to the entry's ring owner, so the owner
     // applies it locally instead of forwarding again. Clients leave it unset.
     bool is_moved = 8;
+    // chunk_auth maps a chunk's file id to the assignment token AssignVolume
+    // returned with it (assign_auth). A scoped filer token may store a chunk
+    // only with its assignment token, or when the chunk is already stored at
+    // the target path. Unscoped clients leave it empty.
+    map<string, string> chunk_auth = 10;
+    // The store write must be durable before the reply, as for ?fsync=true.
+    bool fsync = 9;
 }
 
 // WriteCondition is the precondition the filer evaluates against the existing
@@ -286,6 +293,7 @@ message WriteCondition {
         IF_EXTENDED_TIME_ELAPSED = 8; // fail if present and extended[ext_key] (unix seconds) is in the future
         IF_CHUNKS_EQUAL       = 9; // fail unless the stored chunk fid multiset equals fids (absent entry = no chunks)
         IF_ENTRY_EQUAL        = 10; // fail unless the stored entry equals expected_entry
+        IF_OBJECT_EXISTS      = 11; // fail if absent or a plain directory, one holding no object of its own (If-Match: * on a null version)
     }
     // Clause is one primitive comparison. IF_ETAG_MATCH holds when the current
     // entry's ETag equals any value in etags; IF_ETAG_NOT_MATCH holds when it
@@ -493,6 +501,7 @@ message UpdateEntryRequest {
     // key's writes to this entry's owner filer for the check to be authoritative.
     WriteCondition condition = 6;
     bool is_moved = 7;             // set on a forwarded request so the owner applies it locally
+    map<string, string> chunk_auth = 8; // see CreateEntryRequest.chunk_auth
 }
 message UpdateEntryResponse {
     SubscribeMetadataResponse metadata_event = 1;
@@ -516,6 +525,7 @@ message AppendToEntryRequest {
     string directory = 1;
     string entry_name = 2;
     repeated FileChunk chunks = 3;
+    map<string, string> chunk_auth = 4; // see CreateEntryRequest.chunk_auth
 }
 message AppendToEntryResponse {
 }
@@ -554,9 +564,15 @@ message AtomicRenameEntryRequest {
     // already exists. Lets a caller that authorized the rename without delete
     // access on an absent target stay safe if one is created concurrently.
     bool fail_if_target_exists = 6;
+    // Set on a rename forwarded to the source's write owner, so it is not
+    // forwarded again.
+    bool is_moved = 7;
 }
 
 message AtomicRenameEntryResponse {
+    // Set for a forwarded rename: the owner's metadata log position of
+    // the rename's last event.
+    int64 ts_ns = 1;
 }
 
 message StreamRenameEntryRequest {
@@ -565,6 +581,9 @@ message StreamRenameEntryRequest {
     string new_directory = 3;
     string new_name = 4;
     repeated int32 signatures = 5;
+    // Set on a rename forwarded to the source's write owner, so it is not
+    // forwarded again.
+    bool is_moved = 6;
 }
 message StreamRenameEntryResponse {
     string directory = 1;
@@ -599,6 +618,11 @@ message AssignVolumeResponse {
     // error_code classifies error for callers that must branch on it; error
     // keeps the human-readable text for clients that predate the field.
     FilerError error_code = 12;
+    // assign_auth is returned to a scoped filer token: a token signed by the
+    // filer that proves file_id was assigned to this token's holder. The
+    // client sends it back in chunk_auth when it stores the chunk. Any filer
+    // sharing the signing key verifies it; none remembers it.
+    string assign_auth = 13;
 }
 
 message LookupVolumeRequest {
@@ -679,6 +703,7 @@ message GetFilerConfigurationResponse {
     string filer_group = 13;
     int32 major_version = 14;
     int32 minor_version = 15;
+    string digest = 16; // "md5" or "sha256": the hash behind ETags and chunk digests
 }
 
 message SubscribeMetadataRequest {

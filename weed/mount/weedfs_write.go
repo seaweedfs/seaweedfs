@@ -12,6 +12,31 @@ import (
 	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
 )
 
+// shouldCacheUploadedChunk decides whether a just-uploaded chunk's bytes are
+// put in the local chunk cache. The first chunk (small files) is always cached.
+// Peer sharing needs every chunk cached so it can be served back on FetchChunk.
+// A read-auth mount needs every chunk cached too: it holds no volume read key
+// and reads a chunk with a filer-issued per-fid token the filer can mint only
+// after the chunk's entry is published, so a chunk this handle just uploaded
+// has no token until the next metadata flush; caching it lets a read-after-write
+// of that chunk be served locally instead of failing on a token-less volume
+// fetch. Gated on chunkCache != nil (-cacheCapacityMB=0 disables the cache).
+func (wfs *WFS) shouldCacheUploadedChunk(offset int64) bool {
+	return wfs.chunkCache != nil && (offset == 0 || wfs.peerAnnouncer != nil || wfs.readAuth != nil)
+}
+
+// maybeManifestize folds a file's chunks into manifests as
+// filer.MaybeManifestize does, except on a mount with a scoped filer token: a
+// filer serving a scoped token stores no new chunk in an entry that holds
+// manifests, so every later write to a folded file would be refused. Such a
+// mount keeps chunk lists flat.
+func (wfs *WFS) maybeManifestize(fullPath util.FullPath, chunks []*filer_pb.FileChunk) ([]*filer_pb.FileChunk, error) {
+	if wfs.chunkProofs != nil && wfs.filerTokenScoped() {
+		return chunks, nil
+	}
+	return filer.MaybeManifestize(wfs.saveDataAsChunk(fullPath), nil, chunks)
+}
+
 func (wfs *WFS) saveDataAsChunk(fullPath util.FullPath) filer.SaveDataAsChunkFunctionType {
 
 	// Backstop: FUSE entry points sanitize names before they reach
@@ -43,6 +68,12 @@ func (wfs *WFS) saveDataAsChunk(fullPath util.FullPath) filer.SaveDataAsChunkFun
 			}
 		}
 
+		// A filer serving a scoped token stores the chunk only with the
+		// assignment proof it returns, so make room to keep it first.
+		if err = wfs.chunkProofs.reserve(1); err != nil {
+			glog.V(0).Infof("upload data %v: %v", filename, err)
+			return nil, fmt.Errorf("upload data: %w", err)
+		}
 		fileId, uploadResult, err, data := uploader.UploadWithRetry(
 			wfs,
 			&filer_pb.AssignVolumeRequest{
@@ -58,24 +89,20 @@ func (wfs *WFS) saveDataAsChunk(fullPath util.FullPath) filer.SaveDataAsChunkFun
 		)
 
 		if err != nil {
+			wfs.chunkProofs.unreserve(1)
 			glog.V(0).Infof("upload data %v: %v", filename, err)
 			return nil, fmt.Errorf("upload data: %w", err)
 		}
 		if uploadResult.Error != "" {
+			wfs.chunkProofs.unreserve(1)
 			glog.V(0).Infof("upload failure %v: %v", filename, err)
 			return nil, fmt.Errorf("upload result: %v", uploadResult.Error)
 		}
+		wfs.chunkProofs.keep(fileId, uploadResult.AssignAuth, 1)
 
-		// When peer sharing is enabled we need EVERY chunk in the
-		// local cache so we can actually serve it back to peers on
-		// FetchChunk — otherwise the directory would advertise us as
-		// a holder and the fetcher would get NOT_FOUND from our
-		// chunk cache. When peer sharing is off we preserve the
-		// original behavior of caching only the first chunk (small
-		// files) to avoid blowing the cache on large uploads. Both
-		// paths gate on chunkCache != nil: -cacheCapacityMB=0 disables
-		// the cache entirely, in which case SetChunk would panic.
-		shouldCache := wfs.chunkCache != nil && (offset == 0 || wfs.peerAnnouncer != nil)
+		// shouldCacheUploadedChunk explains when and why every uploaded
+		// chunk is cached (peer sharing, and read-auth read-after-write).
+		shouldCache := wfs.shouldCacheUploadedChunk(offset)
 		if shouldCache {
 			wfs.chunkCache.SetChunk(fileId, data)
 		}

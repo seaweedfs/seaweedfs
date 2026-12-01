@@ -111,6 +111,11 @@ func getRemoteIP(r *http.Request) string {
 	return r.RemoteAddr
 }
 
+// RemoteIP is the client IP the audit log records for r.
+func RemoteIP(r *http.Request) string {
+	return getRemoteIP(r)
+}
+
 func getREST(httpMetod string, resourceType string) string {
 	return fmt.Sprintf("REST.%s.%s", httpMetod, resourceType)
 }
@@ -145,7 +150,16 @@ func getResourceType(object string, query_key string, method string) (string, bo
 	}
 }
 
+type accessLogOperationKey struct{}
+
+func WithAccessLogOperation(r *http.Request, operation string) *http.Request {
+	return r.WithContext(context.WithValue(r.Context(), accessLogOperationKey{}, operation))
+}
+
 func getOperation(object string, r *http.Request) string {
+	if operation, ok := r.Context().Value(accessLogOperationKey{}).(string); ok {
+		return operation
+	}
 	queries := r.URL.Query()
 	var operation string
 	var queryFound bool
@@ -210,7 +224,7 @@ func PostLog(r *http.Request, HTTPStatusCode int, errorCode ErrorCode) {
 }
 
 func PostAccessLog(log AccessLog) {
-	if Logger == nil || len(log.Key) == 0 {
+	if Logger == nil {
 		return
 	}
 	if err := Logger.Post(tag, log); err != nil {

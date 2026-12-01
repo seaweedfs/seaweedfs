@@ -16,8 +16,10 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/admin/plugin"
 	"github.com/seaweedfs/seaweedfs/weed/cluster"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
+	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/plugin_pb"
+	"github.com/seaweedfs/seaweedfs/weed/util"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -62,6 +64,47 @@ func filterActivitiesByLane(activities []plugin.JobActivity, laneFilter string) 
 	filtered := make([]plugin.JobActivity, 0, len(activities))
 	for _, activity := range activities {
 		if matchesPluginLane(activity.JobType, laneFilter) {
+			filtered = append(filtered, activity)
+		}
+	}
+	return filtered
+}
+
+func parseVolumeIDFilter(raw string) (uint32, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return 0, nil
+	}
+	value, err := strconv.ParseUint(raw, 10, 32)
+	if err != nil || value == 0 {
+		return 0, fmt.Errorf("invalid volume_id %q", raw)
+	}
+	return uint32(value), nil
+}
+
+func filterTrackedJobsByVolume(jobs []plugin.TrackedJob, volumeID uint32) []plugin.TrackedJob {
+	if volumeID == 0 {
+		return jobs
+	}
+
+	filtered := make([]plugin.TrackedJob, 0, len(jobs))
+	for _, job := range jobs {
+		if job.VolumeID == volumeID {
+			filtered = append(filtered, job)
+		}
+	}
+	return filtered
+}
+
+func filterActivitiesByJobs(activities []plugin.JobActivity, jobs []plugin.TrackedJob) []plugin.JobActivity {
+	jobIDs := make(map[string]struct{}, len(jobs))
+	for _, job := range jobs {
+		jobIDs[job.JobID] = struct{}{}
+	}
+
+	filtered := make([]plugin.JobActivity, 0, len(activities))
+	for _, activity := range activities {
+		if _, ok := jobIDs[activity.JobID]; ok {
 			filtered = append(filtered, activity)
 		}
 	}
@@ -151,10 +194,15 @@ func (s *AdminServer) GetPluginJobsAPI(w http.ResponseWriter, r *http.Request) {
 	jobType := strings.TrimSpace(query.Get("job_type"))
 	state := strings.TrimSpace(query.Get("state"))
 	laneFilter := strings.TrimSpace(query.Get("lane"))
+	volumeID, err := parseVolumeIDFilter(query.Get("volume_id"))
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	limit := parsePositiveInt(query.Get("limit"), 200)
-	// Apply the lane before the limit, or a busy lane's newest rows crowd out a quiet lane.
+	// Apply the filters before the limit, or a busy lane's newest rows crowd out a quiet lane.
 	listLimit := limit
-	if laneFilter != "" {
+	if laneFilter != "" || volumeID != 0 {
 		listLimit = 0
 	}
 	jobs := s.ListPluginJobs(jobType, state, listLimit)
@@ -163,6 +211,7 @@ func (s *AdminServer) GetPluginJobsAPI(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	jobs = filterTrackedJobsByLane(jobs, laneFilter)
+	jobs = filterTrackedJobsByVolume(jobs, volumeID)
 	if len(jobs) > limit {
 		jobs = jobs[:limit]
 	}
@@ -205,6 +254,9 @@ func (s *AdminServer) GetPluginJobDetailAPI(w http.ResponseWriter, r *http.Reque
 	if !found || detail == nil {
 		writeJSONError(w, http.StatusNotFound, "job detail not found")
 		return
+	}
+	if IsReadOnlyRole(RoleFromContext(r.Context())) {
+		plugin.StripJobDetailFields(detail)
 	}
 
 	writeJSON(w, http.StatusOK, detail)
@@ -256,9 +308,14 @@ func (s *AdminServer) GetPluginActivitiesAPI(w http.ResponseWriter, r *http.Requ
 	query := r.URL.Query()
 	jobType := strings.TrimSpace(query.Get("job_type"))
 	laneFilter := strings.TrimSpace(query.Get("lane"))
+	volumeID, err := parseVolumeIDFilter(query.Get("volume_id"))
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	limit := parsePositiveInt(query.Get("limit"), 500)
 	listLimit := limit
-	if laneFilter != "" {
+	if laneFilter != "" || volumeID != 0 {
 		listLimit = 0
 	}
 	activities := s.ListPluginActivities(jobType, listLimit)
@@ -267,6 +324,9 @@ func (s *AdminServer) GetPluginActivitiesAPI(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	activities = filterActivitiesByLane(activities, laneFilter)
+	if volumeID != 0 {
+		activities = filterActivitiesByJobs(activities, filterTrackedJobsByVolume(s.ListPluginJobs(jobType, "", 0), volumeID))
+	}
 	if len(activities) > limit {
 		activities = activities[:limit]
 	}
@@ -344,8 +404,9 @@ func (s *AdminServer) GetPluginSchedulerStatusAPI(w http.ResponseWriter, r *http
 	if laneFilter != "" {
 		lane := plugin.SchedulerLane(laneFilter)
 		response := map[string]interface{}{
-			"enabled":   true,
-			"scheduler": pluginSvc.GetLaneSchedulerStatus(lane),
+			"enabled":              true,
+			"scheduler":            pluginSvc.GetLaneSchedulerStatus(lane),
+			"maintenance_overlaps": s.MaintenanceOverlaps(),
 		}
 		if s.pluginLock != nil {
 			response["lock"] = lockStatus
@@ -355,8 +416,9 @@ func (s *AdminServer) GetPluginSchedulerStatusAPI(w http.ResponseWriter, r *http
 	}
 
 	response := map[string]interface{}{
-		"enabled":   true,
-		"scheduler": pluginSvc.GetSchedulerStatus(),
+		"enabled":              true,
+		"scheduler":            pluginSvc.GetSchedulerStatus(),
+		"maintenance_overlaps": s.MaintenanceOverlaps(),
 	}
 	if s.pluginLock != nil {
 		response["lock"] = lockStatus
@@ -781,6 +843,9 @@ func (s *AdminServer) parseOrBuildClusterContext(raw json.RawMessage) (*plugin_p
 	if len(contextMessage.S3GrpcAddresses) == 0 {
 		contextMessage.S3GrpcAddresses = append(contextMessage.S3GrpcAddresses, fallback.S3GrpcAddresses...)
 	}
+	if len(contextMessage.LanceNamespaceUrls) == 0 {
+		contextMessage.LanceNamespaceUrls = append(contextMessage.LanceNamespaceUrls, fallback.LanceNamespaceUrls...)
+	}
 	if contextMessage.Metadata == nil {
 		contextMessage.Metadata = map[string]string{}
 	}
@@ -857,6 +922,9 @@ func (s *AdminServer) buildDefaultPluginClusterContext() *plugin_pb.ClusterConte
 			}
 			s3Seen[address] = struct{}{}
 			clusterContext.S3GrpcAddresses = append(clusterContext.S3GrpcAddresses, address)
+			if url := lanceNamespaceURL(address, node.GetLancePort()); url != "" {
+				clusterContext.LanceNamespaceUrls = append(clusterContext.LanceNamespaceUrls, url)
+			}
 		}
 		return nil
 	}); err != nil {
@@ -867,8 +935,19 @@ func (s *AdminServer) buildDefaultPluginClusterContext() *plugin_pb.ClusterConte
 	sort.Strings(clusterContext.FilerAddresses)
 	sort.Strings(clusterContext.VolumeGrpcAddresses)
 	sort.Strings(clusterContext.S3GrpcAddresses)
+	sort.Strings(clusterContext.LanceNamespaceUrls)
 
 	return clusterContext
+}
+
+// lanceNamespaceURL is where the S3 gateway registered as gatewayAddress serves
+// its Lance Namespace, or "" when it serves none. The catalog listens on the
+// gateway's bind address, which is the host it registered under.
+func lanceNamespaceURL(gatewayAddress string, lancePort uint32) string {
+	if lancePort == 0 {
+		return ""
+	}
+	return "http://" + util.JoinHostPort(pb.ServerAddress(gatewayAddress).ToHost(), int(lancePort))
 }
 
 const parseProtoJSONBodyMaxBytes = 1 << 20 // 1 MB

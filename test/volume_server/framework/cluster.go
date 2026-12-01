@@ -186,8 +186,8 @@ func (c *Cluster) Stop() {
 		return
 	}
 	c.cleanupOnce.Do(func() {
-		stopProcess(c.volumeCmd)
-		stopProcess(c.masterCmd)
+		stopProcess(c.testingTB, "volume server", c.volumeCmd)
+		stopProcess(c.testingTB, "master", c.masterCmd)
 		if !c.keepLogs && !c.testingTB.Failed() {
 			_ = os.RemoveAll(c.baseDir)
 		} else if c.baseDir != "" {
@@ -202,7 +202,7 @@ func (c *Cluster) Stop() {
 // a second-run startup failure.
 func (c *Cluster) RestartVolumeServer() {
 	c.testingTB.Helper()
-	stopProcess(c.volumeCmd)
+	stopProcess(c.testingTB, "volume server", c.volumeCmd)
 	c.volumeCmd = nil
 	// Rotate the log; absent on the first call after a clean start, which
 	// is fine — startVolume will create it. Any real filesystem failure
@@ -224,7 +224,7 @@ func (c *Cluster) RestartVolumeServer() {
 // dirs alone. Pair with RestartVolumeServer or Stop.
 func (c *Cluster) StopVolumeServer() {
 	c.testingTB.Helper()
-	stopProcess(c.volumeCmd)
+	stopProcess(c.testingTB, "volume server", c.volumeCmd)
 	c.volumeCmd = nil
 }
 
@@ -267,6 +267,7 @@ func (c *Cluster) startVolume(dataDirs []string) error {
 		"-config_dir=" + c.configDir,
 		"volume",
 		"-ip=127.0.0.1",
+		"-preStopSeconds=0",
 		"-port=" + strconv.Itoa(c.volumePort),
 		"-port.grpc=" + strconv.Itoa(c.volumeGrpcPort),
 		"-port.public=" + strconv.Itoa(c.volumePubPort),
@@ -325,7 +326,18 @@ func (c *Cluster) waitForTCP(addr string) error {
 	return fmt.Errorf("timed out waiting for tcp %s", addr)
 }
 
-func stopProcess(cmd *exec.Cmd) {
+// stopTimeout bounds a server's exit after SIGINT; stopDiskTimeout replaces it
+// once a thread of the server has been seen in an uninterruptible wait, such
+// as the close fsync on a slow CI disk.
+var (
+	stopTimeout     = 10 * time.Second
+	stopDiskTimeout = time.Minute
+)
+
+// stopProcess interrupts cmd and waits for it to exit, killing it after
+// stopTimeout. A server that does not exit cleanly on SIGINT fails the test: a
+// panic or a hang on shutdown is a bug the tests would otherwise never see.
+func stopProcess(tb testing.TB, name string, cmd *exec.Cmd) {
 	if cmd == nil || cmd.Process == nil {
 		return
 	}
@@ -336,12 +348,70 @@ func stopProcess(cmd *exec.Cmd) {
 		done <- cmd.Wait()
 	}()
 
-	select {
-	case <-time.After(10 * time.Second):
+	start := time.Now()
+	tick := time.NewTicker(100 * time.Millisecond)
+	defer tick.Stop()
+	diskWait := false
+	for {
+		select {
+		case err := <-done:
+			if err != nil {
+				tb.Errorf("%s did not exit cleanly on SIGINT: %v", name, err)
+			}
+			return
+		case <-tick.C:
+		}
+		threads, inDiskWait := processThreads(cmd.Process.Pid)
+		diskWait = diskWait || inDiskWait
+		limit := stopTimeout
+		if diskWait {
+			limit = stopDiskTimeout
+		}
+		if time.Since(start) < limit {
+			continue
+		}
 		_ = cmd.Process.Kill()
 		<-done
-	case <-done:
+		tb.Errorf("%s did not exit within %v of SIGINT, threads: %s", name, limit, threads)
+		return
 	}
+}
+
+// processThreads summarizes pid's threads from /proc as "name state wchan"
+// with counts, and reports whether any is in uninterruptible sleep (D).
+func processThreads(pid int) (string, bool) {
+	dir := fmt.Sprintf("/proc/%d/task", pid)
+	tasks, err := os.ReadDir(dir)
+	if err != nil {
+		return "unavailable", false
+	}
+	counts := map[string]int{}
+	var order []string
+	inDiskWait := false
+	for _, task := range tasks {
+		stat, err := os.ReadFile(filepath.Join(dir, task.Name(), "stat"))
+		if err != nil {
+			continue
+		}
+		s := string(stat)
+		open, end := strings.IndexByte(s, '('), strings.LastIndexByte(s, ')')
+		if open < 0 || end < open || end+2 >= len(s) {
+			continue
+		}
+		state := s[end+2]
+		inDiskWait = inDiskWait || state == 'D'
+		wchan, _ := os.ReadFile(filepath.Join(dir, task.Name(), "wchan"))
+		key := fmt.Sprintf("%s %c %s", s[open+1:end], state, wchan)
+		if counts[key] == 0 {
+			order = append(order, key)
+		}
+		counts[key]++
+	}
+	parts := make([]string, 0, len(order))
+	for _, key := range order {
+		parts = append(parts, fmt.Sprintf("%dx[%s]", counts[key], key))
+	}
+	return strings.Join(parts, " "), inDiskWait
 }
 
 func newWorkDir() (dir string, keepLogs bool, err error) {

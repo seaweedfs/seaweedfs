@@ -61,6 +61,9 @@ service SeaweedMessaging {
     }
     rpc SubscribeFollowMe (stream SubscribeFollowMeRequest) returns (SubscribeFollowMeResponse) {
     }
+    // A broker of a partition's pair reports that the pair broke; the balancer assigns a new pair
+    rpc EndPartitionGeneration (EndPartitionGenerationRequest) returns (EndPartitionGenerationResponse) {
+    }
     
     // Stateless fetch API (Kafka-style) - request/response pattern
     // This is the recommended API for Kafka gateway and other stateless clients
@@ -163,6 +166,7 @@ message BrokerPartitionAssignment {
     schema_pb.Partition partition = 1;
     string leader_broker = 2;
     string follower_broker = 3;
+    int64 epoch = 4;
 }
 message GetTopicConfigurationRequest {
     schema_pb.Topic topic = 1;
@@ -278,6 +282,8 @@ message DataMessage {
     bytes value = 2;
     int64 ts_ns = 3;
     ControlMessage ctrl = 4;
+    // log offset, set by FetchMessage; unset from older brokers, -1 when the log has no offset for it
+    optional int64 offset = 5;
 }
 message PublishMessageRequest {
     message InitMessage {
@@ -303,21 +309,37 @@ message PublishFollowMeRequest {
     message InitMessage {
         schema_pb.Topic topic = 1;
         schema_pb.Partition partition = 2;
+        int64 epoch = 3;
+        string leader = 4;
     }
     message FlushMessage {
         int64 ts_ns = 1;
+        int64 offset = 2; // every entry up to this offset is stored
     }
     message CloseMessage {
+    }
+    message HeartbeatMessage {
     }
     oneof message {
         InitMessage init = 1;
         DataMessage data = 2;
         FlushMessage flush = 3;
         CloseMessage close = 4;
+        filer_pb.LogEntry entry = 5;
+        HeartbeatMessage heartbeat = 6;
     }
 }
 message PublishFollowMeResponse {
     int64 ack_ts_ns = 1;
+    int64 ack_offset = 2; // the follower holds every entry up to this offset
+}
+message EndPartitionGenerationRequest {
+    schema_pb.Topic topic = 1;
+    schema_pb.Partition partition = 2;
+    int64 epoch = 3;
+    string broker = 4;
+}
+message EndPartitionGenerationResponse {
 }
 message SubscribeMessageRequest {
     message InitMessage {

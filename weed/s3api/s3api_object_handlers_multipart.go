@@ -1,7 +1,6 @@
 package s3api
 
 import (
-	"crypto/sha1"
 	"encoding/base64"
 	"encoding/json"
 	"encoding/xml"
@@ -23,6 +22,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
 	stats_collect "github.com/seaweedfs/seaweedfs/weed/stats"
+	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
 const (
@@ -58,7 +58,11 @@ func (s3a *S3ApiServer) NewMultipartUploadHandler(w http.ResponseWriter, r *http
 		return
 	}
 	if err := s3a.validateTableBucketObjectPath(bucket, object); err != nil {
-		s3err.WriteErrorResponse(w, r, s3err.ErrAccessDenied)
+		s3a.writeTableLayoutDenied(w, r, bucket, object)
+		return
+	}
+	if errCode := s3a.checkVersionFileWrite(bucket, object, "NewMultipartUploadHandler"); errCode != s3err.ErrNone {
+		s3err.WriteErrorResponse(w, r, errCode)
 		return
 	}
 
@@ -161,10 +165,14 @@ func (s3a *S3ApiServer) CompleteMultipartUploadHandler(w http.ResponseWriter, r 
 		s3err.WriteErrorResponse(w, r, s3err.ErrAccessDenied)
 		return
 	}
+	if errCode := s3a.checkVersionFileWrite(bucket, object, "CompleteMultipartUploadHandler"); errCode != s3err.ErrNone {
+		s3err.WriteErrorResponse(w, r, errCode)
+		return
+	}
 
 	parts := &CompleteMultipartUpload{}
 	if err := xmlDecoder(r.Body, parts, r.ContentLength); err != nil {
-		s3err.WriteErrorResponse(w, r, s3err.ErrMalformedXML)
+		s3err.WriteErrorResponse(w, r, requestBodyErrorCode(err, s3err.ErrMalformedXML))
 		return
 	}
 
@@ -405,7 +413,7 @@ func (s3a *S3ApiServer) PutObjectPartHandler(w http.ResponseWriter, r *http.Requ
 	glog.V(2).Infof("PutObjectPartHandler %s %s %04d", bucket, uploadID, partID)
 
 	// Verify the multipart upload exists (rejects parts after abort)
-	uploadEntry, err := s3a.getEntry(s3a.genUploadsFolder(bucket), uploadID)
+	uploadEntry, err := s3a.uploadFiler(bucket, object).getEntry(s3a.genUploadsFolder(bucket), uploadID)
 	if errors.Is(err, filer_pb.ErrNotFound) {
 		s3err.WriteErrorResponse(w, r, s3err.ErrNoSuchUpload)
 		return
@@ -506,7 +514,7 @@ func (s3a *S3ApiServer) PutObjectPartHandler(w http.ResponseWriter, r *http.Requ
 	// start the TTL clock before CompleteMultipartUpload ever assembled
 	// the object. filer.conf storage rules are the opposite case: they
 	// place the bytes the part becomes, so they resolve against the object.
-	etag, errCode, sseMetadata := s3a.putToFiler(withMultipartPart(r), filePath, dataReader, bucket, "", partID, 0, nil, false, s3a.toFilerPath(bucket, object))
+	etag, errCode, sseMetadata := s3a.putToFiler(withMultipartPart(r, s3a.uploadFiler(bucket, object)), filePath, dataReader, bucket, "", partID, 0, nil, false, s3a.toFilerPath(bucket, object))
 	if errCode != s3err.ErrNone {
 		glog.Errorf("PutObjectPart: putToFiler failed with error code %v for bucket=%s, object=%s, partNumber=%d",
 			errCode, bucket, object, partID)
@@ -546,14 +554,23 @@ func isMultipartUploadEntry(entry *filer_pb.Entry) bool {
 // part along with the directory it resurrected when an abort was answered while
 // the part was in flight. It reports whether the caller may answer success.
 func (s3a *S3ApiServer) checkUploadStillOpen(w http.ResponseWriter, r *http.Request, bucket, object, uploadID string) bool {
-	entry, err := s3a.getEntry(s3a.genUploadsFolder(bucket), uploadID)
-	if err != nil && !errors.Is(err, filer_pb.ErrNotFound) {
-		glog.Errorf("checkUploadStillOpen %s/%s: %v", bucket, uploadID, err)
-		s3err.WriteErrorResponse(w, r, s3err.ErrInternalError)
+	if code := s3a.uploadStillOpen(bucket, object, uploadID); code != s3err.ErrNone {
+		s3err.WriteErrorResponse(w, r, code)
 		return false
 	}
+	return true
+}
+
+// uploadStillOpen is checkUploadStillOpen for a caller that writes its own
+// answer: ErrNone, or the error the client must hear.
+func (s3a *S3ApiServer) uploadStillOpen(bucket, object, uploadID string) s3err.ErrorCode {
+	entry, err := s3a.uploadFiler(bucket, object).getEntry(s3a.genUploadsFolder(bucket), uploadID)
+	if err != nil && !errors.Is(err, filer_pb.ErrNotFound) {
+		glog.Errorf("checkUploadStillOpen %s/%s: %v", bucket, uploadID, err)
+		return s3err.ErrInternalError
+	}
 	if isMultipartUploadEntry(entry) {
-		return true
+		return s3err.ErrNone
 	}
 	// the upload is gone either way, so the client still hears NoSuchUpload
 	if _, code := s3a.abortMultipartUpload(&s3.AbortMultipartUploadInput{
@@ -563,8 +580,7 @@ func (s3a *S3ApiServer) checkUploadStillOpen(w http.ResponseWriter, r *http.Requ
 	}); code != s3err.ErrNone && code != s3err.ErrNoSuchUpload {
 		glog.Warningf("checkUploadStillOpen %s/%s: part left behind, cleanup failed", bucket, uploadID)
 	}
-	s3err.WriteErrorResponse(w, r, s3err.ErrNoSuchUpload)
-	return false
+	return s3err.ErrNoSuchUpload
 }
 
 // getMultipartSSEAlgorithm returns the canonical SSE algorithm ("AES256" or
@@ -572,8 +588,8 @@ func (s3a *S3ApiServer) checkUploadStillOpen(w http.ResponseWriter, r *http.Requ
 // if the upload entry is not found or had no SSE. It is used by the bucket
 // policy engine to evaluate s3:x-amz-server-side-encryption conditions for
 // UploadPart and UploadPartCopy, which do not re-send the SSE header.
-func (s3a *S3ApiServer) getMultipartSSEAlgorithm(bucket, uploadID string) string {
-	entry, err := s3a.getEntry(s3a.genUploadsFolder(bucket), uploadID)
+func (s3a *S3ApiServer) getMultipartSSEAlgorithm(bucket, object, uploadID string) string {
+	entry, err := s3a.uploadFiler(bucket, object).getEntry(s3a.genUploadsFolder(bucket), uploadID)
 	if err != nil || entry == nil || entry.Extended == nil {
 		return ""
 	}
@@ -597,7 +613,7 @@ func (s3a *S3ApiServer) genPartUploadPath(bucket, uploadID string, partID int) s
 func (s3a *S3ApiServer) generateUploadID(object string) string {
 
 	object = strings.TrimPrefix(object, "/")
-	h := sha1.New()
+	h := util.NewSha1()
 	h.Write([]byte(object))
 	return fmt.Sprintf("%x", h.Sum(nil))
 }
@@ -649,6 +665,9 @@ func getBucketMultipartResources(values url.Values) (prefix, keyMarker, uploadID
 		maxUploads = maxUploadsList
 	}
 	encodingType = values.Get("encoding-type")
+	if _, encodingErr := parseEncodingType(values); encodingErr != s3err.ErrNone && errCode == s3err.ErrNone {
+		errCode = encodingErr
+	}
 	return
 }
 
@@ -672,6 +691,9 @@ func getObjectResources(values url.Values) (uploadID string, partNumberMarker, m
 		maxParts = maxPartsList
 	}
 	encodingType = values.Get("encoding-type")
+	if _, encodingErr := parseEncodingType(values); encodingErr != s3err.ErrNone && errCode == s3err.ErrNone {
+		errCode = encodingErr
+	}
 	return
 }
 

@@ -12,9 +12,9 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
 )
 
-// putBucketRequestPaymentMaxBodyBytes caps the request body for PutBucketRequestPayment
-// to prevent DoS via large payloads. The valid payload is a few hundred bytes.
-const putBucketRequestPaymentMaxBodyBytes = 64 * 1024
+// putBucketMiscConfigMaxBodyBytes caps the request body of the configuration
+// PUTs in this file; a valid payload is a few hundred bytes.
+const putBucketMiscConfigMaxBodyBytes = 64 * 1024
 
 type policyStatusResponse struct {
 	XMLName  xml.Name `xml:"http://s3.amazonaws.com/doc/2006-03-01/ PolicyStatus"`
@@ -32,6 +32,20 @@ type bucketLoggingStatusResponse struct {
 
 type notificationConfigurationResponse struct {
 	XMLName xml.Name `xml:"http://s3.amazonaws.com/doc/2006-03-01/ NotificationConfiguration"`
+}
+
+type accelerateConfigurationRequest struct {
+	XMLName xml.Name `xml:"AccelerateConfiguration"`
+	Status  string   `xml:"Status"`
+}
+
+type notificationConfigurationRequest struct {
+	XMLName     xml.Name   `xml:"NotificationConfiguration"`
+	Topics      []struct{} `xml:"TopicConfiguration"`
+	Queues      []struct{} `xml:"QueueConfiguration"`
+	Functions   []struct{} `xml:"CloudFunctionConfiguration"`
+	EventBridge []struct{} `xml:"EventBridgeConfiguration"`
+	Unknown     []struct{} `xml:",any"`
 }
 
 // GetBucketPolicyStatusHandler reports whether the bucket policy grants public access.
@@ -92,7 +106,7 @@ func (s3a *S3ApiServer) PutBucketRequestPaymentHandler(w http.ResponseWriter, r 
 	}
 
 	defer r.Body.Close()
-	body, err := readRequestBody(r, putBucketRequestPaymentMaxBodyBytes)
+	body, err := readRequestBody(r, putBucketMiscConfigMaxBodyBytes)
 	if err != nil {
 		s3err.WriteErrorResponse(w, r, s3err.ErrMalformedXML)
 		return
@@ -121,6 +135,67 @@ func (s3a *S3ApiServer) GetBucketAccelerateConfigurationHandler(w http.ResponseW
 		return
 	}
 	writeSuccessResponseXML(w, r, accelerateConfigurationResponse{Status: "Suspended"})
+}
+
+// PutBucketAccelerateConfigurationHandler accepts Status=Suspended, the state
+// GetBucketAccelerateConfigurationHandler always reports; Enabled is not implemented.
+// https://docs.aws.amazon.com/AmazonS3/latest/API/API_PutBucketAccelerateConfiguration.html
+func (s3a *S3ApiServer) PutBucketAccelerateConfigurationHandler(w http.ResponseWriter, r *http.Request) {
+	bucket, _ := s3_constants.GetBucketAndObject(r)
+	if err := s3a.checkBucket(r, bucket); err != s3err.ErrNone {
+		s3err.WriteErrorResponse(w, r, err)
+		return
+	}
+
+	defer r.Body.Close()
+	body, err := readRequestBody(r, putBucketMiscConfigMaxBodyBytes)
+	if err != nil {
+		s3err.WriteErrorResponse(w, r, s3err.ErrMalformedXML)
+		return
+	}
+	var cfg accelerateConfigurationRequest
+	if err := xml.Unmarshal(body, &cfg); err != nil {
+		s3err.WriteErrorResponse(w, r, s3err.ErrMalformedXML)
+		return
+	}
+
+	switch cfg.Status {
+	case "Suspended":
+		writeSuccessResponseEmpty(w, r)
+	case "Enabled":
+		s3err.WriteErrorResponse(w, r, s3err.ErrNotImplemented)
+	default:
+		s3err.WriteErrorResponse(w, r, s3err.ErrMalformedXML)
+	}
+}
+
+// PutBucketNotificationConfigurationHandler accepts an empty configuration, the
+// one GetBucketNotificationConfigurationHandler always reports; any destination
+// is not implemented.
+// https://docs.aws.amazon.com/AmazonS3/latest/API/API_PutBucketNotificationConfiguration.html
+func (s3a *S3ApiServer) PutBucketNotificationConfigurationHandler(w http.ResponseWriter, r *http.Request) {
+	bucket, _ := s3_constants.GetBucketAndObject(r)
+	if err := s3a.checkBucket(r, bucket); err != s3err.ErrNone {
+		s3err.WriteErrorResponse(w, r, err)
+		return
+	}
+
+	defer r.Body.Close()
+	body, err := readRequestBody(r, putBucketMiscConfigMaxBodyBytes)
+	if err != nil {
+		s3err.WriteErrorResponse(w, r, s3err.ErrMalformedXML)
+		return
+	}
+	var cfg notificationConfigurationRequest
+	if err := xml.Unmarshal(body, &cfg); err != nil || len(cfg.Unknown) > 0 {
+		s3err.WriteErrorResponse(w, r, s3err.ErrMalformedXML)
+		return
+	}
+	if len(cfg.Topics)+len(cfg.Queues)+len(cfg.Functions)+len(cfg.EventBridge) > 0 {
+		s3err.WriteErrorResponse(w, r, s3err.ErrNotImplemented)
+		return
+	}
+	writeSuccessResponseEmpty(w, r)
 }
 
 // GetBucketLoggingHandler returns an empty BucketLoggingStatus (logging disabled).
@@ -169,13 +244,12 @@ func (s3a *S3ApiServer) GetBucketWebsiteHandler(w http.ResponseWriter, r *http.R
 }
 
 // listObjectsQueryParams are the query keys a ListObjects/ListObjectsV2 request may
-// carry. x-id is stamped by the AWS SDKs and carries no meaning for the server; the
-// rest of the non-listing keys are what a presigned URL signs into the query string.
+// carry. The non-listing keys are what a presigned URL signs into the query string.
 var listObjectsQueryParams = map[string]bool{
 	"prefix": true, "delimiter": true, "marker": true, "max-keys": true,
 	"encoding-type": true, "list-type": true, "continuation-token": true,
 	"start-after": true, "fetch-owner": true, "expected-bucket-owner": true,
-	"allow-unordered": true, "x-id": true,
+	"allow-unordered": true,
 	// SigV2 presigned URLs.
 	"AWSAccessKeyId": true, "Signature": true, "Expires": true,
 }
@@ -189,13 +263,14 @@ func unroutedBucketSubresource(r *http.Request) (string, bool) {
 }
 
 // unroutedSubresource names a query key that no route claimed, outside the
-// request's own parameters, SigV2 presign keys, and SigV4 presign keys
-// (all "X-Amz-" prefixed).
+// request's own parameters, SigV2 presign keys, and "x-" keys in any case:
+// SigV4 presign keys and the custom parameters S3 ignores (x-id from the AWS
+// SDKs, x-purpose from Elasticsearch).
 func unroutedSubresource(r *http.Request, allowed map[string]bool) (string, bool) {
 	for key := range r.URL.Query() {
 		switch {
-		case allowed[key], strings.HasPrefix(key, "X-Amz-"):
-		case key == "x-id", key == "AWSAccessKeyId", key == "Signature", key == "Expires":
+		case allowed[key], len(key) >= 2 && strings.EqualFold(key[:2], "x-"):
+		case key == "AWSAccessKeyId", key == "Signature", key == "Expires":
 		default:
 			return key, true
 		}

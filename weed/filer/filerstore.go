@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"io"
+	"sync"
 
 	"github.com/seaweedfs/seaweedfs/weed/util"
+	"golang.org/x/sync/errgroup"
 )
 
 const CountEntryChunksForGzip = 50
@@ -15,6 +17,11 @@ var (
 	ErrUnsupportedSuperLargeDirectoryListing = errors.New("unsupported super large directory listing")
 	ErrKvNotImplemented                      = errors.New("kv not implemented yet")
 	ErrKvNotFound                            = errors.New("kv: not found")
+	// ErrTransactionConflict marks a commit the store refused because another
+	// writer changed a key the transaction read or wrote. No writes from the
+	// refused transaction were committed; an unknown commit result must not
+	// carry this sentinel. Running the transaction again reads the other write.
+	ErrTransactionConflict = errors.New("transaction conflict")
 )
 
 type ListEachEntryFunc func(entry *Entry) (bool, error)
@@ -39,14 +46,65 @@ type FilerStore interface {
 
 	KvPut(ctx context.Context, key []byte, value []byte) (err error)
 	KvGet(ctx context.Context, key []byte) (value []byte, err error)
+	// KvBatchGet returns the values of the keys the store holds, by key. A
+	// key it does not hold is left out.
+	KvBatchGet(ctx context.Context, keys [][]byte) (values map[string][]byte, err error)
 	KvDelete(ctx context.Context, key []byte) (err error)
 
 	Shutdown()
 }
 
+// KvGetEach reads the keys with kvGet, up to concurrency of them at a time,
+// for a store without a batch read of its own. A key not found is left out.
+func KvGetEach(ctx context.Context, kvGet func(context.Context, []byte) ([]byte, error), keys [][]byte, concurrency int) (map[string][]byte, error) {
+	values := make(map[string][]byte, len(keys))
+	if concurrency <= 1 {
+		for _, key := range keys {
+			value, err := kvGet(ctx, key)
+			if errors.Is(err, ErrKvNotFound) {
+				continue
+			}
+			if err != nil {
+				return nil, err
+			}
+			values[string(key)] = value
+		}
+		return values, nil
+	}
+	var mu sync.Mutex
+	g, gCtx := errgroup.WithContext(ctx)
+	g.SetLimit(concurrency)
+	for _, key := range keys {
+		g.Go(func() error {
+			value, err := kvGet(gCtx, key)
+			if errors.Is(err, ErrKvNotFound) {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+			mu.Lock()
+			values[string(key)] = value
+			mu.Unlock()
+			return nil
+		})
+	}
+	if err := g.Wait(); err != nil {
+		return nil, err
+	}
+	return values, nil
+}
+
 // ErrUnsupportedEntryScan is returned by EntryScanner.ScanEntries, before
 // any entry is visited, when the store cannot serve the scan.
 var ErrUnsupportedEntryScan = errors.New("entry scan not supported by this filer store")
+
+// UnorderedListingStore is implemented by a store whose directory listings do
+// not come in file name order (Elasticsearch pages by a hash of the entry
+// path), so a listing there cannot start at a name the store did not return.
+type UnorderedListingStore interface {
+	ListsUnordered() bool
+}
 
 // EntryScanner is an optional FilerStore capability: visit every entry at and
 // below dirPath, in any order, from one consistent snapshot of the store.
@@ -68,4 +126,40 @@ type BucketAware interface {
 
 type Debuggable interface {
 	Debug(writer io.Writer)
+}
+
+// IsolatingTransactionStore is implemented by a store whose transactions are
+// real: the entry and KV writes made under the context BeginTransaction
+// returns go through that transaction, stay invisible to other readers until
+// CommitTransaction, and are undone by RollbackTransaction. A store says so
+// itself, once that has been checked for it: the SQL stores and TiKV do. It
+// cannot be told from the context a store hands back, which may carry a
+// transaction that its writes do not use.
+type IsolatingTransactionStore interface {
+	IsolatesTransactions() bool
+}
+
+// ConflictRefusingStore protects a read-modify-write of one entry and its
+// shared KV records. Entry and KV operations must use the context's transaction,
+// keep its writes invisible until commit, and leave none behind on rollback.
+// If another writer changes a key this transaction both reads and writes after
+// its read version, CommitTransaction must refuse with ErrTransactionConflict.
+// Read/write conflicts suffice; blind writes need not conflict with each other.
+//
+// TiKV and FoundationDB implement this capability. It does not promise that
+// bulk operations such as DeleteFolderChildren stay inside the transaction.
+// Other stores must opt in only after their entry and KV paths, isolation and
+// conflict errors have been checked; having BeginTransaction alone is not enough.
+type ConflictRefusingStore interface {
+	RefusesConflictingCommits() bool
+}
+
+// OverwritingStore is implemented by a store without transactions whose
+// InsertEntry over an existing entry replaces it at once and whole: the stored
+// entry, its expiry, and its listing in the directory. A rename can then write
+// a file over its target instead of deleting the target first. A store says so
+// itself, once its insert has been checked: an upsert may leave part of the
+// old row in place. The Redis stores do.
+type OverwritingStore interface {
+	OverwritesAtOnce() bool
 }

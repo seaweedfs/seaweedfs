@@ -43,6 +43,8 @@ func clauseSatisfied(c *filer_pb.WriteCondition_Clause, current *filer.Entry) bo
 		return !exists
 	case filer_pb.WriteCondition_IF_EXISTS:
 		return exists
+	case filer_pb.WriteCondition_IF_OBJECT_EXISTS:
+		return exists && (!current.IsDirectory() || current.ToProtoEntry().IsDirectoryKeyObject())
 	case filer_pb.WriteCondition_IF_ETAG_MATCH:
 		return exists && etagInSet(storedEntryETag(current), c.Etags, c.AllowWeak)
 	case filer_pb.WriteCondition_IF_ETAG_NOT_MATCH:
@@ -88,14 +90,16 @@ func clauseSatisfied(c *filer_pb.WriteCondition_Clause, current *filer.Entry) bo
 		if !exists || c.ExpectedEntry == nil {
 			return !exists && c.ExpectedEntry == nil
 		}
-		// Compare both sides in serialized form on clones: chunks are matched
-		// by their fid only — the stored entry may carry the restored file_id
-		// while an expected one built from a metadata event does not.
+		// Compare both sides in serialized, normalized form on clones: chunks
+		// are matched by their fid only — the stored entry may carry the
+		// restored file_id while an expected one built from a metadata event
+		// does not — and a store that does not decode through FromPbEntry
+		// keeps the FileSize it was given.
 		expected := proto.Clone(c.ExpectedEntry).(*filer_pb.Entry)
 		filer_pb.BeforeEntrySerialization(expected.Chunks)
 		actual := proto.Clone(current.ToProtoEntry()).(*filer_pb.Entry)
 		filer_pb.BeforeEntrySerialization(actual.Chunks)
-		return proto.Equal(actual, filer.FromPbEntry("", expected).ToProtoEntry())
+		return proto.Equal(filer.FromPbEntry("", actual).ToProtoEntry(), filer.FromPbEntry("", expected).ToProtoEntry())
 	default:
 		// An unrecognized clause kind (e.g. from a newer client) must not be
 		// treated as satisfied, which would silently bypass the guard. Fail
@@ -162,8 +166,8 @@ func canonicalETag(etag string) (value string, weak bool) {
 
 // storedEntryETag mirrors the S3 gateway's ETag precedence — the stored
 // Seaweed ETag extended attribute, then the remote ETag while the entry still
-// holds the remote bytes, then Md5, then the chunk hash (an empty object has
-// no ETag) — so conditional comparisons match what the gateway computes,
+// holds the remote bytes, then Md5, then the MD5 of inline content, then the
+// chunk hash — so conditional comparisons match what the gateway computes,
 // without coupling the filer to S3 request handling.
 func storedEntryETag(entry *filer.Entry) string {
 	if v, ok := entry.Extended[s3_constants.ExtETagKey]; ok && len(v) > 0 {
@@ -178,7 +182,8 @@ func storedEntryETag(entry *filer.Entry) string {
 		return fmt.Sprintf("%x", entry.Md5)
 	}
 	if len(entry.GetChunks()) == 0 {
-		return ""
+		etag, _ := filer.ETagOfInlineContent(entry.ToProtoEntry())
+		return etag
 	}
 	return normalizeETag(filer.ETagChunks(entry.GetChunks()))
 }

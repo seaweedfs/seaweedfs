@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/aws/aws-sdk-go/service/s3"
+	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
@@ -156,8 +157,12 @@ func (s3a *S3ApiServer) preparePutObjectACL(r *http.Request, bucket string) (*ht
 		// Setting an ACL during upload or copy also requires s3:PutObjectAcl. Use the
 		// unified authorization path so bucket-policy allows and explicit denies
 		// retain the same semantics as standalone ACL requests.
-		identity, authCode := s3a.iam.authRequest(r.Clone(r.Context()), s3_constants.ACTION_WRITE_ACP)
+		identity, authCode, _ := s3a.iam.authRequestWithAuthType(r.Clone(r.Context()), s3_constants.ACTION_WRITE_ACP)
 		if authCode != s3err.ErrNone {
+			if authCode == s3err.ErrAccessDenied && identity != nil && identity.Name != s3_constants.AccountAnonymousId {
+				_, object := s3_constants.GetBucketAndObject(r)
+				glog.Infof("denied %s %q for %q: the request sets an ACL and failed the %s (s3:PutObjectAcl) check", r.Method, bucket+"/"+object, identity.Name, s3_constants.ACTION_WRITE_ACP)
+			}
 			return r, authCode
 		}
 		if identity == nil || identity.Account == nil {
@@ -171,12 +176,45 @@ func (s3a *S3ApiServer) preparePutObjectACL(r *http.Request, bucket string) (*ht
 		if policyCode != s3err.ErrNone {
 			return r, policyCode
 		}
-		for _, action := range []Action{s3_constants.ACTION_WRITE, s3_constants.ACTION_WRITE_ACP} {
-			if policyCode, _ := s3a.checkPolicyWithEntry(policyRequest, bucket, object, string(action), "", nil); policyCode != s3err.ErrNone {
-				return r, policyCode
-			}
+		if policyCode = s3a.checkPutObjectACLPolicy(policyRequest, bucket, object); policyCode != s3err.ErrNone {
+			return r, policyCode
 		}
 	}
+	return s3a.attachPutObjectACL(r, aclRequest, metadata, accountID, canned, custom)
+}
+
+// checkPutObjectACLPolicy applies bucket policies to an upload ACL when
+// authentication is off and no IAM check covered it.
+func (s3a *S3ApiServer) checkPutObjectACLPolicy(policyRequest *http.Request, bucket, object string) s3err.ErrorCode {
+	for _, action := range []Action{s3_constants.ACTION_WRITE, s3_constants.ACTION_WRITE_ACP} {
+		if code, _ := s3a.checkPolicyWithEntry(policyRequest, bucket, object, string(action), "", nil); code != s3err.ErrNone {
+			return code
+		}
+	}
+	return s3err.ErrNone
+}
+
+// preparePostObjectACL builds the upload ACL from the acl and x-amz-grant-*
+// form fields promoted onto the request. PostPolicyBucketHandler has already
+// authorized them for the policy signer.
+func (s3a *S3ApiServer) preparePostObjectACL(r *http.Request, bucket string) (*http.Request, s3err.ErrorCode) {
+	metadata, code := s3a.getBucketConfig(bucket)
+	if code != s3err.ErrNone {
+		return r, code
+	}
+	if metadata == nil || s3a.iam == nil {
+		return r, s3err.ErrInternalError
+	}
+	custom := false
+	for _, header := range []string{s3_constants.AmzAclFullControl, s3_constants.AmzAclRead, s3_constants.AmzAclReadAcp, s3_constants.AmzAclWrite, s3_constants.AmzAclWriteAcp} {
+		if r.Header.Get(header) != "" {
+			custom = true
+		}
+	}
+	return s3a.attachPutObjectACL(r, r.Clone(r.Context()), metadata, s3a.requestAccountId(r), r.Header.Get(s3_constants.AmzCannedAcl), custom)
+}
+
+func (s3a *S3ApiServer) attachPutObjectACL(r, aclRequest *http.Request, metadata *BucketConfig, accountID, canned string, custom bool) (*http.Request, s3err.ErrorCode) {
 	if accountID == "" {
 		return r, s3err.ErrAccessDenied
 	}
@@ -212,6 +250,9 @@ func (s3a *S3ApiServer) preparePutObjectACL(r *http.Request, bucket string) (*ht
 	if code == s3err.ErrNone && custom {
 		grants, code = ValidateAndTransferGrants(s3a.iam, grants)
 	}
+	if code == s3err.ErrNone {
+		code = rejectPublicGrants(metadata, grants)
+	}
 	if code != s3err.ErrNone {
 		return r, code
 	}
@@ -245,7 +286,7 @@ func (s3a *S3ApiServer) preparePutObjectACL(r *http.Request, bucket string) (*ht
 }
 
 // applyPutObjectACL adds prevalidated ownership and grants before CreateEntry.
-// Multipart parts and POST form uploads do not carry this PutObject context.
+// Multipart parts do not carry this PutObject context.
 func applyPutObjectACL(r *http.Request, entry *filer_pb.Entry) {
 	metadata, _ := r.Context().Value(putObjectACLContextKey{}).(putObjectACLMetadata)
 	for key, value := range metadata.extended {

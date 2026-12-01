@@ -30,12 +30,13 @@ var ErrorWriteRefused = errors.New("write refused before append")
 // ReplicatedWrite writes a needle to the local volume and fans it out to all
 // remote replica locations. When type=replicate is set, the request is itself
 // a forwarded replication and no further remote lookups are performed.
+// replicaJwt supplies the write JWT of each replica forward and is called right
+// before that forward, after the master lookup; nil sends no JWT.
+// contentMd5 and contentCrc32c are the checked client digests replicas verify
+// again; empty sends none.
 // Returns isUnchanged=true when the local write determined the needle content
 // was already present.
-func ReplicatedWrite(ctx context.Context, masterFn operation.GetMasterFn, grpcDialOption grpc.DialOption, s *storage.Store, volumeId needle.VolumeId, n *needle.Needle, r *http.Request, contentMd5 string) (isUnchanged bool, err error) {
-
-	//check JWT
-	jwt := security.GetJwt(r)
+func ReplicatedWrite(ctx context.Context, masterFn operation.GetMasterFn, grpcDialOption grpc.DialOption, s *storage.Store, volumeId needle.VolumeId, n *needle.Needle, r *http.Request, replicaJwt func() security.EncodedJwt, contentMd5, contentCrc32c string) (isUnchanged bool, err error) {
 
 	// check whether this is a replicated write request
 	var remoteLocations []operation.Location
@@ -60,6 +61,32 @@ func ReplicatedWrite(ctx context.Context, masterFn operation.GetMasterFn, grpcDi
 	fsync := false
 	if r.FormValue("fsync") == "true" {
 		fsync = true
+	}
+
+	// localWriteFailure is the error of a refused or failed local write. A
+	// read-only refusal with no replica and no fsync is proof nothing was appended.
+	localWriteFailure := func(localErr error) error {
+		if errors.Is(localErr, storage.ErrorReadOnly) && len(remoteLocations) == 0 && !fsync && r.FormValue("type") != "replicate" {
+			localErr = fmt.Errorf("%w: %w", ErrorWriteRefused, localErr)
+		}
+		return localErr
+	}
+
+	// A local volume that already refuses writes would fail the local leg while
+	// the replicas, running concurrently, kept a needle nothing references. Refuse
+	// before the fan-out starts. A replicate request is the primary's forward and
+	// goes on to the write, which refuses the same way.
+	if vol != nil && r.FormValue("type") != "replicate" {
+		start := time.Now()
+		if refusal := vol.CheckWritable(); refusal != nil {
+			// Counted like the local write it replaces, which observed the
+			// refusal in the request histogram and the error counter.
+			stats.VolumeServerRequestHistogram.WithLabelValues(stats.WriteToLocalDisk).Observe(time.Since(start).Seconds())
+			stats.VolumeServerHandlerCounter.WithLabelValues(stats.ErrorWriteToLocalDisk).Inc()
+			refusal = fmt.Errorf("failed to write to local disk: %w", refusal)
+			glog.V(0).Infoln(refusal)
+			return false, localWriteFailure(refusal)
+		}
 	}
 
 	replicaCount := len(remoteLocations)
@@ -157,6 +184,11 @@ func ReplicatedWrite(ctx context.Context, masterFn operation.GetMasterFn, grpcDi
 				bytesBuffer := buffer_pool.SyncPoolGetBuffer()
 				defer buffer_pool.SyncPoolPutBuffer(bytesBuffer)
 
+				var jwt security.EncodedJwt
+				if replicaJwt != nil {
+					jwt = replicaJwt()
+				}
+
 				// volume server do not know about encryption
 				uploadOption := &operation.UploadOption{
 					UploadUrl:         u.String(),
@@ -168,6 +200,7 @@ func ReplicatedWrite(ctx context.Context, masterFn operation.GetMasterFn, grpcDi
 					PairMap:           replicaPairMap,
 					Jwt:               jwt,
 					Md5:               contentMd5,
+					ContentCrc32c:     contentCrc32c,
 					BytesBuffer:       bytesBuffer,
 					MaxAttempts:       1, // fail fast on a dead replica; the client write retries
 				}
@@ -177,7 +210,7 @@ func ReplicatedWrite(ctx context.Context, masterFn operation.GetMasterFn, grpcDi
 					glog.Errorf("replication-UploadData, err:%v, url:%s", uploaderErr, u.String())
 					return uploaderErr
 				}
-				_, uploadErr := uploader.UploadData(ctx, replicaData, uploadOption)
+				uploadErr := replicateTo(ctx, uploader, replicaData, uploadOption)
 				if uploadErr != nil {
 					glog.Errorf("replication-UploadData, err:%v, url:%s", uploadErr, u.String())
 				}
@@ -200,10 +233,7 @@ func ReplicatedWrite(ctx context.Context, masterFn operation.GetMasterFn, grpcDi
 	wg.Wait()
 
 	if localErr != nil {
-		if errors.Is(localErr, storage.ErrorReadOnly) && replicaCount == 0 && !fsync && r.FormValue("type") != "replicate" {
-			localErr = fmt.Errorf("%w: %w", ErrorWriteRefused, localErr)
-		}
-		return false, localErr
+		return false, localWriteFailure(localErr)
 	}
 	if remoteErr != nil {
 		return false, remoteErr
@@ -211,11 +241,36 @@ func ReplicatedWrite(ctx context.Context, masterFn operation.GetMasterFn, grpcDi
 	return localIsUnchanged, nil
 }
 
+// replicaRequestTimeout bounds one replica forward with no body, from connect
+// to the end of the response, so a silently partitioned peer cannot hold the
+// write. Mirrors the Rust volume server's REPLICA_REQUEST_TIMEOUT.
+var replicaRequestTimeout = 10 * time.Second
+
+// replicaMinBytesPerSec is the slowest link a forward's body may cross within
+// its bound, so a large write is not cut off on a link slower than a LAN.
+const replicaMinBytesPerSec = 1 << 20
+
+func replicaRequestBound(size int) time.Duration {
+	return replicaRequestTimeout + time.Duration(int64(size)*1000/replicaMinBytesPerSec)*time.Millisecond
+}
+
+func replicateTo(ctx context.Context, uploader *operation.Uploader, data []byte, option *operation.UploadOption) error {
+	bound := replicaRequestBound(len(data))
+	ctx, cancel := context.WithTimeout(ctx, bound)
+	defer cancel()
+	_, err := uploader.UploadData(ctx, data, option)
+	if err != nil && errors.Is(ctx.Err(), context.DeadlineExceeded) && !errors.Is(err, context.DeadlineExceeded) {
+		return fmt.Errorf("%w after %v: %v", context.DeadlineExceeded, bound, err)
+	}
+	return err
+}
+
 // ReplicatedDelete deletes a needle from the local volume and sends delete
-// requests to all remote replica locations. Replica deletes use
+// requests to all remote replica locations; with alreadyDeleted the needle is
+// already gone here and only the replicas are asked. Replica deletes use
 // context.Background() so that a client disconnect does not orphan replica
 // deletes.
-func ReplicatedDelete(masterFn operation.GetMasterFn, grpcDialOption grpc.DialOption, store *storage.Store, volumeId needle.VolumeId, n *needle.Needle, r *http.Request) (size types.Size, err error) {
+func ReplicatedDelete(masterFn operation.GetMasterFn, grpcDialOption grpc.DialOption, store *storage.Store, volumeId needle.VolumeId, n *needle.Needle, r *http.Request, alreadyDeleted bool) (size types.Size, err error) {
 
 	//check JWT
 	jwt := security.GetJwt(r)
@@ -243,10 +298,13 @@ func ReplicatedDelete(masterFn operation.GetMasterFn, grpcDialOption grpc.DialOp
 		}(time.Now())
 	}
 
-	size, err = store.DeleteVolumeNeedle(volumeId, n)
-	if err != nil {
-		glog.V(0).Infoln("delete error:", err)
-		return
+	fsync := r.FormValue("fsync") == "true"
+	if !alreadyDeleted {
+		size, err = store.DeleteVolumeNeedle(volumeId, n, fsync)
+		if err != nil {
+			glog.V(0).Infoln("delete error:", err)
+			return
+		}
 	}
 
 	// Observe replication targets histogram for all operations (including zero)
@@ -255,7 +313,11 @@ func ReplicatedDelete(masterFn operation.GetMasterFn, grpcDialOption grpc.DialOp
 	if replicaCount > 0 { //send to other replica locations
 		// background, not r.Context(): a client disconnect must not orphan replica deletes
 		if err = DistributedOperation(context.Background(), remoteLocations, func(ctx context.Context, location operation.Location) error {
-			url, normalizeErr := util_http.GetGlobalHttpClient().NormalizeHttpScheme(location.Url + r.URL.Path + "?type=replicate")
+			query := "?type=replicate"
+			if fsync {
+				query += "&fsync=true"
+			}
+			url, normalizeErr := util_http.GetGlobalHttpClient().NormalizeHttpScheme(location.Url + r.URL.Path + query)
 			if normalizeErr != nil {
 				return normalizeErr
 			}
@@ -275,17 +337,29 @@ func ReplicatedDelete(masterFn operation.GetMasterFn, grpcDialOption grpc.DialOp
 type DistributedOperationResult map[string]error
 
 func (dr DistributedOperationResult) Error() error {
-	var errs []string
+	var msgs []string
+	var errs []error
 	for k, v := range dr {
 		if v != nil {
-			errs = append(errs, fmt.Sprintf("[%s]: %v", k, v))
+			msgs = append(msgs, fmt.Sprintf("[%s]: %v", k, v))
+			errs = append(errs, v)
 		}
 	}
 	if len(errs) == 0 {
 		return nil
 	}
-	return errors.New(strings.Join(errs, "\n"))
+	return &distributedOperationError{msg: strings.Join(msgs, "\n"), errs: errs}
 }
+
+// distributedOperationError keeps each replica's error reachable through
+// errors.Is, so a forward that hit its bound is classified as a timeout.
+type distributedOperationError struct {
+	msg  string
+	errs []error
+}
+
+func (e *distributedOperationError) Error() string   { return e.msg }
+func (e *distributedOperationError) Unwrap() []error { return e.errs }
 
 type RemoteResult struct {
 	Host  string
@@ -368,6 +442,10 @@ func getRemoteReplications(s *storage.Store, grpcDialOption grpc.DialOption, vol
 	if v != nil {
 		// has one local and has remote replications
 		copyCount := v.ReplicaPlacement.GetCopyCount()
+		if n := lookupResult.MinWritableCopies; n > 0 && n < copyCount {
+			// a degraded volume, writable with fewer copies
+			copyCount = n
+		}
 		if writableLocations < copyCount {
 			operation.InvalidateVolumeIdLocationCache(volumeId.String())
 			label := "replication"

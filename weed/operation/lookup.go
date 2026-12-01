@@ -34,6 +34,9 @@ type LookupResult struct {
 	Jwt            string     `json:"jwt,omitempty"`
 	Error          string     `json:"error,omitempty"`
 	NotFound       bool       `json:"-"`
+	// MinWritableCopies is set for a degraded volume, see
+	// topology.DegradedMinCopies.
+	MinWritableCopies int `json:"minWritableCopies,omitempty"`
 }
 
 func (lr *LookupResult) String() string {
@@ -164,6 +167,8 @@ func LookupVolumeIdsWithContext(ctx context.Context, masterFn GetMasterFn, grpcD
 				Locations:      locations,
 				Jwt:            vidLocations.Auth,
 				Error:          vidLocations.Error,
+
+				MinWritableCopies: int(vidLocations.MinWritableCopies),
 			}
 		}
 

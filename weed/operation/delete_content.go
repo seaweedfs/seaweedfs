@@ -45,11 +45,12 @@ func DeleteFileIds(masterFn GetMasterFn, usePublicUrl bool, grpcDialOption grpc.
 		return
 	}
 
-	return DeleteFileIdsWithLookupVolumeId(context.Background(), grpcDialOption, fileIds, lookupFunc)
+	return DeleteFileIdsWithLookupVolumeId(context.Background(), grpcDialOption, fileIds, false, lookupFunc)
 
 }
 
-func DeleteFileIdsWithLookupVolumeId(ctx context.Context, grpcDialOption grpc.DialOption, fileIds []string, lookupFunc func(vid []string) (map[string]*LookupResult, error)) []*volume_server_pb.DeleteResult {
+// fsync asks each volume server to make the deletes durable before answering.
+func DeleteFileIdsWithLookupVolumeId(ctx context.Context, grpcDialOption grpc.DialOption, fileIds []string, fsync bool, lookupFunc func(vid []string) (map[string]*LookupResult, error)) []*volume_server_pb.DeleteResult {
 
 	var ret []*volume_server_pb.DeleteResult
 
@@ -88,15 +89,36 @@ func DeleteFileIdsWithLookupVolumeId(ctx context.Context, grpcDialOption grpc.Di
 	}
 
 	server_to_fileIds := make(map[pb.ServerAddress][]string)
-	for vid, result := range lookupResults {
+	for vid, fids := range vid_to_fileIds {
+		result, ok := lookupResults[vid]
+		if !ok || result == nil {
+			for _, fileId := range fids {
+				ret = append(ret, &volume_server_pb.DeleteResult{
+					FileId: fileId,
+					Status: http.StatusNotFound,
+					Error:  fmt.Sprintf("lookup error: volume %s not found", vid),
+				})
+			}
+			continue
+		}
 		if result.Error != "" {
 			// Lookup error for this volume - mark all its files as failed
-			for _, fileId := range vid_to_fileIds[vid] {
+			for _, fileId := range fids {
 				ret = append(ret, &volume_server_pb.DeleteResult{
 					FileId: fileId,
 					Status: http.StatusBadRequest,
-					Error:  result.Error},
-				)
+					Error:  result.Error,
+				})
+			}
+			continue
+		}
+		if len(result.Locations) == 0 {
+			for _, fileId := range fids {
+				ret = append(ret, &volume_server_pb.DeleteResult{
+					FileId: fileId,
+					Status: http.StatusNotFound,
+					Error:  fmt.Sprintf("lookup error: volume %s has no active locations", vid),
+				})
 			}
 			continue
 		}
@@ -106,7 +128,7 @@ func DeleteFileIdsWithLookupVolumeId(ctx context.Context, grpcDialOption grpc.Di
 				server_to_fileIds[serverAddress] = make([]string, 0)
 			}
 			server_to_fileIds[serverAddress] = append(
-				server_to_fileIds[serverAddress], vid_to_fileIds[vid]...)
+				server_to_fileIds[serverAddress], fids...)
 		}
 	}
 
@@ -117,7 +139,7 @@ func DeleteFileIdsWithLookupVolumeId(ctx context.Context, grpcDialOption grpc.Di
 		go func(server pb.ServerAddress, fidList []string) {
 			defer wg.Done()
 
-			resultChan <- DeleteFileIdsAtOneVolumeServer(ctx, server, grpcDialOption, fidList, false)
+			resultChan <- DeleteFileIdsAtOneVolumeServer(ctx, server, grpcDialOption, fidList, false, fsync)
 
 		}(server, fidList)
 	}
@@ -133,7 +155,7 @@ func DeleteFileIdsWithLookupVolumeId(ctx context.Context, grpcDialOption grpc.Di
 
 // DeleteFileIdsAtOneVolumeServer deletes a list of files that is on one volume server via gRpc
 // Returns individual results for each file ID. Check result.Error for per-file failures.
-func DeleteFileIdsAtOneVolumeServer(ctx context.Context, volumeServer pb.ServerAddress, grpcDialOption grpc.DialOption, fileIds []string, includeCookie bool) []*volume_server_pb.DeleteResult {
+func DeleteFileIdsAtOneVolumeServer(ctx context.Context, volumeServer pb.ServerAddress, grpcDialOption grpc.DialOption, fileIds []string, includeCookie bool, fsync bool) []*volume_server_pb.DeleteResult {
 
 	var ret []*volume_server_pb.DeleteResult
 
@@ -142,6 +164,7 @@ func DeleteFileIdsAtOneVolumeServer(ctx context.Context, volumeServer pb.ServerA
 		req := &volume_server_pb.BatchDeleteRequest{
 			FileIds:         fileIds,
 			SkipCookieCheck: !includeCookie,
+			Fsync:           fsync,
 		}
 
 		resp, err := volumeServerClient.BatchDelete(ctx, req)

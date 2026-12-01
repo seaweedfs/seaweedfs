@@ -45,7 +45,7 @@ func TestManagerCreateTableBucketAuthorization(t *testing.T) {
 		{
 			name:         "authenticated identity struct is enforced",
 			defaultAllow: true,
-			ctx:          s3_constants.SetIdentityInContext(context.Background(), lowPriv),
+			ctx:          s3_constants.SetIdentityInContext(assignedCtx(), lowPriv),
 			identity:     "alice",
 			wantFiler:    false,
 		},
@@ -120,7 +120,7 @@ func TestManagerCreateTableBucketRejectsCustomerKeys(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			m := NewManager()
 			fc := &recordingFilerClient{}
-			err := m.Execute(context.Background(), fc, "CreateTableBucket", &CreateTableBucketRequest{
+			err := m.Execute(assignedCtx(), fc, "CreateTableBucket", &CreateTableBucketRequest{
 				Name:                    "testbucket",
 				EncryptionConfiguration: tc.cfg,
 			}, nil, s3_constants.AccountAdminId)

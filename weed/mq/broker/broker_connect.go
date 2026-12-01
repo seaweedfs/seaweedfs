@@ -71,6 +71,11 @@ func (b *MessageQueueBroker) KeepConnectedToBrokerBalancer(newBrokerBalancerCh c
 	var stopPrevRunChan chan struct{}
 	for {
 		select {
+		case <-b.ctx.Done():
+			if stopPrevRunChan != nil {
+				close(stopPrevRunChan)
+			}
+			return
 		case newBrokerBalancer := <-newBrokerBalancerCh:
 			if stopPrevRunChan != nil {
 				close(stopPrevRunChan)
@@ -82,17 +87,14 @@ func (b *MessageQueueBroker) KeepConnectedToBrokerBalancer(newBrokerBalancerCh c
 				go func() {
 					for {
 						err := b.BrokerConnectToBalancer(newBrokerBalancer, thisRunStopChan)
-						if err != nil {
-							glog.V(0).Infof("connect to balancer %s: %v", newBrokerBalancer, err)
-							time.Sleep(time.Second)
-						} else {
+						if err == nil {
 							break
 						}
-
+						glog.V(0).Infof("connect to balancer %s: %v", newBrokerBalancer, err)
 						select {
 						case <-thisRunStopChan:
 							return
-						default:
+						case <-time.After(time.Second):
 						}
 
 					}

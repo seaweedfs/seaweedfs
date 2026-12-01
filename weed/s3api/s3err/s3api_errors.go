@@ -61,6 +61,7 @@ const (
 	ErrNoSuchKey
 	ErrNoSuchVersion
 	ErrNoSuchUpload
+	ErrNoSuchPart
 	ErrInvalidBucketName
 	ErrInvalidBucketState
 	ErrInvalidDigest
@@ -68,6 +69,7 @@ const (
 	ErrInvalidMaxKeys
 	ErrInvalidMaxBuckets
 	ErrInvalidContinuationToken
+	ErrInvalidEncodingMethod
 	ErrInvalidMaxUploads
 	ErrInvalidMaxParts
 	ErrInvalidMaxDeleteObjects
@@ -178,6 +180,10 @@ const (
 	ErrAccessControlListNotSupported
 	// The request's snapshot changed during a conditional write; clients can retry.
 	ErrConditionalRequestConflict
+	ErrNoSuchPublicAccessBlockConfiguration
+	// An AccessControlPolicy body that does not validate against the S3
+	// schema, such as a grant whose Permission is missing or unknown.
+	ErrMalformedACL
 )
 
 // Error message constants for checksum validation
@@ -254,6 +260,11 @@ var errorCodeResponse = map[ErrorCode]APIError{
 	ErrInvalidContinuationToken: {
 		Code:           "InvalidArgument",
 		Description:    "The continuation token provided is incorrect",
+		HTTPStatusCode: http.StatusBadRequest,
+	},
+	ErrInvalidEncodingMethod: {
+		Code:           "InvalidArgument",
+		Description:    "Invalid Encoding Method specified in Request",
 		HTTPStatusCode: http.StatusBadRequest,
 	},
 	ErrInvalidMaxParts: {
@@ -334,6 +345,11 @@ var errorCodeResponse = map[ErrorCode]APIError{
 	ErrNoSuchUpload: {
 		Code:           "NoSuchUpload",
 		Description:    "The specified multipart upload does not exist. The upload ID may be invalid, or the upload may have been aborted or completed.",
+		HTTPStatusCode: http.StatusNotFound,
+	},
+	ErrNoSuchPart: {
+		Code:           "NoSuchPart",
+		Description:    "The specified part does not exist. The part may not have been uploaded.",
 		HTTPStatusCode: http.StatusNotFound,
 	},
 	ErrInternalError: {
@@ -764,6 +780,18 @@ var errorCodeResponse = map[ErrorCode]APIError{
 		Code:           "NoSuchConfiguration",
 		Description:    "The specified configuration does not exist.",
 		HTTPStatusCode: http.StatusNotFound,
+	},
+
+	ErrNoSuchPublicAccessBlockConfiguration: {
+		Code:           "NoSuchPublicAccessBlockConfiguration",
+		Description:    "The public access block configuration was not found",
+		HTTPStatusCode: http.StatusNotFound,
+	},
+
+	ErrMalformedACL: {
+		Code:           "MalformedACLError",
+		Description:    "The XML you provided was not well-formed or did not validate against our published schema.",
+		HTTPStatusCode: http.StatusBadRequest,
 	},
 }
 

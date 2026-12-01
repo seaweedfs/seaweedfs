@@ -20,7 +20,7 @@ import (
 // read and a nil pointer dereference in filer.TotalSize. Run under -race.
 func TestAttrChunkRace(t *testing.T) {
 	wfs := &WFS{
-		option:         &Option{},
+		option:         &Option{WritebackCache: true},
 		inodeToPath:    NewInodeToPath(util.FullPath("/"), 0),
 		fhMap:          NewFileHandleToInode(),
 		fhLockTable:    util.NewLockTable[FileHandleId](),
@@ -45,6 +45,9 @@ func TestAttrChunkRace(t *testing.T) {
 		wfs:             wfs,
 		entry:           &LockedEntry{Entry: entry},
 		entryChunkGroup: chunkGroup,
+		// The upload worker below represents pending local content writes,
+		// so metadata remains on the handle until their normal flush.
+		dirtyMetadata: true,
 	}
 	fh.dirtyPages = newPageWriter(fh, 1<<20)
 	wfs.fhMap.inode2fh[inode] = fh

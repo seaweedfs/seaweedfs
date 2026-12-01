@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"net/url"
 	"os"
 	"path"
@@ -18,9 +19,10 @@ import (
 )
 
 const (
-	stageCreateMarkerDirName = ".iceberg_staged"
+	stageCreateMarkerDirName = s3tables.StagedTablesDirName
 	// Keep staged markers long enough to avoid deleting in-progress create transactions.
 	stageCreateMarkerTTL = 72 * time.Hour
+	stageListPageSize    = 1024
 )
 
 type stageCreateMarker struct {
@@ -83,14 +85,19 @@ func (s *Server) pruneExpiredStageCreateMarkers(ctx context.Context, bucketName 
 				continue
 			}
 
-			if err := filer_pb.DoRemove(opCtx, client, markerDir, resp.Entry.Name, true, false, true, false, nil); err != nil && !errors.Is(err, filer_pb.ErrNotFound) {
-				return err
+			for _, name := range []string{resp.Entry.Name, strings.TrimSuffix(resp.Entry.Name, ".json")} {
+				if err := filer_pb.DoRemove(opCtx, client, markerDir, name, true, true, true, false, nil); err != nil && !errors.Is(err, filer_pb.ErrNotFound) {
+					return err
+				}
 			}
 		}
 	})
 }
 
-func (s *Server) loadLatestStageCreateMarker(ctx context.Context, bucketName string, namespace []string, tableName string) (*stageCreateMarker, error) {
+// loadLatestStageCreateMarker returns the newest live marker for the table.
+// Each stage has a location of its own, so given the table UUID a commit
+// assigns, only the marker staged with that UUID is returned.
+func (s *Server) loadLatestStageCreateMarker(ctx context.Context, bucketName string, namespace []string, tableName string, tableUUID string) (*stageCreateMarker, error) {
 	opCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 
@@ -137,6 +144,9 @@ func (s *Server) loadLatestStageCreateMarker(ctx context.Context, bucketName str
 			if err != nil {
 				createdAt = time.Time{}
 			}
+			if tableUUID != "" && !strings.EqualFold(marker.TableUUID, tableUUID) {
+				continue
+			}
 			if latestMarker == nil || createdAt.After(latestCreatedAt) {
 				candidate := marker
 				latestMarker = &candidate
@@ -150,16 +160,21 @@ func (s *Server) loadLatestStageCreateMarker(ctx context.Context, bucketName str
 	return latestMarker, nil
 }
 
-func (s *Server) writeStageCreateMarker(ctx context.Context, bucketName string, namespace []string, tableName string, tableUUID uuid.UUID, location string, stagedMetadataLocation string) error {
+func (s *Server) writeStageCreateMarker(ctx context.Context, bucketName string, namespace []string, tableName string, tableUUID uuid.UUID, location string, stagedMetadataLocation string, holdUntil time.Time) error {
 	opCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 
+	now := time.Now().UTC()
+	expiresAt := now.Add(stageCreateMarkerTTL)
+	if holdUntil.After(expiresAt) {
+		expiresAt = holdUntil.UTC()
+	}
 	marker := stageCreateMarker{
 		TableUUID:              tableUUID.String(),
 		Location:               location,
 		StagedMetadataLocation: stagedMetadataLocation,
-		CreatedAt:              time.Now().UTC().Format(time.RFC3339Nano),
-		ExpiresAt:              time.Now().UTC().Add(stageCreateMarkerTTL).Format(time.RFC3339Nano),
+		CreatedAt:              now.Format(time.RFC3339Nano),
+		ExpiresAt:              expiresAt.Format(time.RFC3339Nano),
 	}
 	content, err := json.Marshal(marker)
 	if err != nil {
@@ -185,6 +200,7 @@ func (s *Server) writeStageCreateMarker(ctx context.Context, bucketName string, 
 
 			resp, createErr := client.CreateEntry(opCtx, &filer_pb.CreateEntryRequest{
 				Directory: parent,
+				OExcl:     true,
 				Entry: &filer_pb.Entry{
 					Name:        name,
 					IsDirectory: true,
@@ -246,20 +262,86 @@ func (s *Server) writeStageCreateMarker(ctx context.Context, bucketName string, 
 	})
 }
 
-func (s *Server) deleteStageCreateMarkers(ctx context.Context, bucketName string, namespace []string, tableName string) error {
+// deleteStageCreate removes one stage: its marker and its staged metadata.
+func (s *Server) deleteStageCreate(ctx context.Context, bucketName string, namespace []string, tableName string, tableUUID uuid.UUID) error {
 	opCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 
-	parentDir := path.Dir(stageCreateMarkerDir(bucketName, namespace, tableName))
-	targetName := path.Base(stageCreateMarkerDir(bucketName, namespace, tableName))
-
+	markerDir := stageCreateMarkerDir(bucketName, namespace, tableName)
 	return s.filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
-		err := filer_pb.DoRemove(opCtx, client, parentDir, targetName, true, true, true, false, nil)
-		if errors.Is(err, filer_pb.ErrNotFound) {
-			return nil
+		for _, name := range []string{tableUUID.String() + ".json", tableUUID.String()} {
+			if err := filer_pb.DoRemove(opCtx, client, markerDir, name, true, true, true, false, nil); err != nil && !errors.Is(err, filer_pb.ErrNotFound) {
+				return err
+			}
 		}
-		return err
+		return nil
 	})
+}
+
+// deleteStageCreateMarkers removes the stages of the table that its record at
+// location now covers. Any other stage keeps its location until it expires:
+// its credentials are still live.
+func (s *Server) deleteStageCreateMarkers(ctx context.Context, bucketName string, namespace []string, tableName, location string) error {
+	_, locationPath, err := parseS3Location(location)
+	if err != nil {
+		return err
+	}
+	locationPath = path.Clean(locationPath)
+	opCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+
+	var covered []uuid.UUID
+	if err := s.filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
+		startFrom := ""
+		for {
+			stream, err := client.ListEntries(opCtx, &filer_pb.ListEntriesRequest{Directory: stageCreateMarkerDir(bucketName, namespace, tableName), Limit: stageListPageSize, StartFromFileName: startFrom})
+			if err != nil {
+				if errors.Is(err, filer_pb.ErrNotFound) || strings.Contains(strings.ToLower(err.Error()), "not found") {
+					return nil
+				}
+				return err
+			}
+			received := 0
+			for {
+				resp, recvErr := stream.Recv()
+				if recvErr == io.EOF {
+					break
+				}
+				if recvErr != nil {
+					return recvErr
+				}
+				if resp.Entry == nil {
+					continue
+				}
+				received++
+				startFrom = resp.Entry.Name
+				var marker stageCreateMarker
+				if resp.Entry.IsDirectory || json.Unmarshal(resp.Entry.Content, &marker) != nil {
+					continue
+				}
+				id, err := uuid.Parse(strings.TrimSuffix(resp.Entry.Name, ".json"))
+				if err != nil {
+					continue
+				}
+				if _, markerPath, err := parseS3Location(marker.Location); err == nil {
+					if markerPath = path.Clean(markerPath); markerPath == locationPath || strings.HasPrefix(markerPath, locationPath+"/") {
+						covered = append(covered, id)
+					}
+				}
+			}
+			if received < stageListPageSize {
+				return nil
+			}
+		}
+	}); err != nil {
+		return err
+	}
+	for _, id := range covered {
+		if err := s.deleteStageCreate(ctx, bucketName, namespace, tableName, id); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func isStageCreateEnabled() bool {
@@ -273,4 +355,106 @@ func isStageCreateEnabled() bool {
 	default:
 		return true
 	}
+}
+
+// assignedTableUUID returns the UUID a commit's assign-uuid update names.
+func assignedTableUUID(updates []json.RawMessage) string {
+	for _, raw := range updates {
+		var update struct {
+			Action string `json:"action"`
+			UUID   string `json:"uuid"`
+		}
+		if json.Unmarshal(raw, &update) == nil && update.Action == "assign-uuid" {
+			return update.UUID
+		}
+	}
+	return ""
+}
+
+// checkFreshLocation accepts a client-named table location only when no record
+// and no live stage but ownStage holds a location at, above or under it and,
+// with files set, nothing is stored under it and no table keeps its metadata
+// above it. A create checks again once its own stage marker or metadata file
+// is written: of two creates racing for overlapping locations, at least one
+// sees the other.
+func (s *Server) checkFreshLocation(ctx context.Context, bucketName string, namespace []string, tableName, locationPath, location, ownStage string, files bool) *icebergRequestError {
+	opCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+
+	stored, held := false, false
+	root := path.Join(s3tables.TablesPath, bucketName, locationPath)
+	err := s.filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
+		list := func(dir string, fn func(*filer_pb.Entry) bool) error {
+			startFrom := ""
+			for {
+				stream, err := client.ListEntries(opCtx, &filer_pb.ListEntriesRequest{Directory: dir, Limit: stageListPageSize, StartFromFileName: startFrom})
+				if err != nil {
+					if errors.Is(err, filer_pb.ErrNotFound) || strings.Contains(strings.ToLower(err.Error()), "not found") {
+						return nil
+					}
+					return err
+				}
+				received := 0
+				for {
+					resp, recvErr := stream.Recv()
+					if recvErr == io.EOF {
+						break
+					}
+					if recvErr != nil {
+						return recvErr
+					}
+					if resp.Entry == nil {
+						continue
+					}
+					received++
+					startFrom = resp.Entry.Name
+					if !fn(resp.Entry) {
+						return nil
+					}
+				}
+				if received < stageListPageSize {
+					return nil
+				}
+			}
+		}
+		if files {
+			if err := list(root, func(*filer_pb.Entry) bool {
+				stored = true
+				return false
+			}); err != nil || stored {
+				return err
+			}
+			for dir := path.Dir(locationPath); strings.HasPrefix(dir, flattenNamespacePath(namespace)+"/"); dir = path.Dir(dir) {
+				if _, err := filer_pb.LookupEntry(opCtx, client, &filer_pb.LookupDirectoryEntryRequest{
+					Directory: path.Join(s3tables.TablesPath, bucketName, dir),
+					Name:      "metadata",
+				}); err == nil {
+					stored = true
+					return nil
+				} else if !errors.Is(err, filer_pb.ErrNotFound) {
+					return err
+				}
+			}
+		}
+		roots, err := s3tables.CatalogRecordRoots(opCtx, client, bucketName)
+		if err != nil {
+			return err
+		}
+		self := ""
+		if ownStage != "" {
+			self = path.Join(stageCreateMarkerDir(bucketName, namespace, tableName), ownStage+".json")
+		}
+		held = s3tables.RootClaimed(roots, self, root)
+		return nil
+	})
+	if err != nil {
+		return &icebergRequestError{http.StatusInternalServerError, "InternalServerError", "Failed to check table location: " + err.Error()}
+	}
+	if held {
+		return &icebergRequestError{http.StatusConflict, "CommitFailedException", s3tables.ErrLocationInUse.Error()}
+	}
+	if stored {
+		return &icebergRequestError{http.StatusBadRequest, "BadRequestException", fmt.Sprintf("table location %s is not empty", location)}
+	}
+	return nil
 }

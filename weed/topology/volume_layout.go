@@ -84,6 +84,9 @@ type VolumeLayout struct {
 	deletingVolumes  map[needle.VolumeId]struct{}
 	volumeSizeLimit  uint64
 	replicationAsMin bool
+	// degradedVolumes holds the volumes grown with fewer copies than rp
+	// asks for, with the servers they were grown on.
+	degradedVolumes map[needle.VolumeId][]NodeId
 	// maxWritableVolumes caps how many writables PickForWrite spreads over;
 	// 0 means every writable volume is a candidate.
 	maxWritableVolumes int
@@ -116,6 +119,7 @@ func NewVolumeLayout(rp *super_block.ReplicaPlacement, ttl *needle.TTL, diskType
 		deletingVolumes:  make(map[needle.VolumeId]struct{}),
 		volumeSizeLimit:  volumeSizeLimit,
 		replicationAsMin: replicationAsMin,
+		degradedVolumes:  make(map[needle.VolumeId][]NodeId),
 		sizeTracking:     make(map[needle.VolumeId]*volumeSizeTracking),
 	}
 }
@@ -430,6 +434,7 @@ func (vl *VolumeLayout) UnRegisterVolume(v *storage.VolumeInfo, dn *DataNode) {
 		if location.Length() == 0 {
 			delete(vl.vid2location, v.Id)
 			delete(vl.sizeTracking, v.Id)
+			delete(vl.degradedVolumes, v.Id)
 			vl.removeFromCrowded(v.Id)
 		}
 
@@ -586,7 +591,7 @@ func (vl *VolumeLayout) adjustActiveVolumeCount(vid needle.VolumeId, delta int64
 
 	diskTypeStr := string(vl.diskType)
 	for _, dn := range nodes {
-		disk := dn.getOrCreateDisk(diskTypeStr)
+		disk := dn.getOrCreateDiskWithLock(diskTypeStr)
 		disk.UpAdjustDiskUsageDelta(vl.diskType, &DiskUsageCounts{
 			activeVolumeCount: delta,
 		})
@@ -1147,6 +1152,51 @@ func (vl *VolumeLayout) CountUnderReplicatedVolumes() int {
 	return count
 }
 
+type WritableDisk struct {
+	DataCenter string
+	Rack       string
+	Node       string
+	DiskId     uint32
+}
+
+// WritableVolumesPerDisk counts, per disk, the replicas of this layout's
+// writable volumes, and how many of those are crowded.
+func (vl *VolumeLayout) WritableVolumesPerDisk() (writable, crowded map[WritableDisk]int) {
+	type replicas struct {
+		vid     needle.VolumeId
+		nodes   []*DataNode
+		crowded bool
+	}
+	vl.accessLock.RLock()
+	snapshot := make([]replicas, 0, len(vl.writables))
+	for _, vid := range vl.writables {
+		if locations, ok := vl.vid2location[vid]; ok {
+			_, isCrowded := vl.crowded[vid]
+			snapshot = append(snapshot, replicas{vid, append([]*DataNode(nil), locations.list...), isCrowded})
+		}
+	}
+	vl.accessLock.RUnlock()
+
+	writable, crowded = make(map[WritableDisk]int), make(map[WritableDisk]int)
+	for _, r := range snapshot {
+		for _, dn := range r.nodes {
+			v, err := dn.GetVolumesById(r.vid)
+			if err != nil {
+				continue
+			}
+			disk := WritableDisk{DataCenter: dn.GetDataCenterId(), Node: string(dn.Id()), DiskId: v.DiskId}
+			if rack := dn.Parent(); rack != nil {
+				disk.Rack = string(rack.Id())
+			}
+			writable[disk]++
+			if r.crowded {
+				crowded[disk]++
+			}
+		}
+	}
+	return writable, crowded
+}
+
 func (vl *VolumeLayout) removeFromWritable(vid needle.VolumeId) bool {
 	if _, ok := vl.writableMembers[vid]; !ok {
 		return false
@@ -1247,7 +1297,7 @@ func (vl *VolumeLayout) SetVolumeUnavailable(dn *DataNode, vid needle.VolumeId) 
 		if removed := location.Remove(dn); removed != nil {
 			moveLookupOwnership(vid, removed, nil)
 			wasWritable := false
-			if location.Length() < vl.rp.GetCopyCount() {
+			if location.Length() < vl.rp.GetCopyCount() && !vl.degradedWritable(vid) {
 				glog.V(0).Infoln("Volume", vid, "has", location.Length(), "replica, less than required", vl.rp.GetCopyCount())
 				wasWritable = vl.removeFromWritable(vid)
 			}
@@ -1258,6 +1308,7 @@ func (vl *VolumeLayout) SetVolumeUnavailable(dn *DataNode, vid needle.VolumeId) 
 				// Mirrors UnRegisterVolume.
 				delete(vl.vid2location, vid)
 				delete(vl.sizeTracking, vid)
+				delete(vl.degradedVolumes, vid)
 				vl.removeFromCrowded(vid)
 			}
 			return wasWritable
@@ -1321,7 +1372,7 @@ func (vl *VolumeLayout) SetVolumeAvailable(dn *DataNode, vid needle.VolumeId, si
 func (vl *VolumeLayout) enoughCopies(vid needle.VolumeId) bool {
 	locations := vl.vid2location[vid].Length()
 	desired := vl.rp.GetCopyCount()
-	return locations == desired || (vl.replicationAsMin && locations > desired)
+	return locations == desired || (vl.replicationAsMin && locations > desired) || vl.degradedWritable(vid)
 }
 
 func (vl *VolumeLayout) SetVolumeCapacityFull(vid needle.VolumeId) bool {

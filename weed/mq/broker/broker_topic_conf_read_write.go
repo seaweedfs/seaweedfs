@@ -2,16 +2,12 @@ package broker
 
 import (
 	"context"
-	"encoding/binary"
 	"errors"
 	"fmt"
-	"io"
-	"strings"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/mq"
-	"github.com/seaweedfs/seaweedfs/weed/mq/logstore"
 	"github.com/seaweedfs/seaweedfs/weed/mq/pub_balancer"
 	"github.com/seaweedfs/seaweedfs/weed/mq/topic"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
@@ -75,6 +71,8 @@ func (b *MessageQueueBroker) getTopicConfFromCache(t topic.Topic) (*mq_pb.Config
 
 	// Cache miss or expired - read from filer
 	glog.V(4).Infof("Topic cache MISS for %s, reading from filer", topicKey)
+	b.topicConfLock.Lock()
+	defer b.topicConfLock.Unlock()
 	conf, readConfErr := b.fca.ReadTopicConfFromFiler(t)
 
 	if readConfErr != nil {
@@ -98,6 +96,7 @@ func (b *MessageQueueBroker) getTopicConfFromCache(t topic.Topic) (*mq_pb.Config
 	// This ensures cached configs always have valid broker assignments
 	// Only done on cache miss (not on every lookup), saving 14% CPU
 	glog.V(4).Infof("Validating broker assignments for %s", topicKey)
+	validatedAt := time.Now()
 	hasChanges := b.ensureTopicActiveAssignmentsUnsafe(t, conf)
 	if hasChanges {
 		glog.V(0).Infof("topic %v partition assignments updated due to broker changes", t)
@@ -115,7 +114,7 @@ func (b *MessageQueueBroker) getTopicConfFromCache(t topic.Topic) (*mq_pb.Config
 		// Cache the updated config with validated assignments
 		b.topicCache[topicKey] = &topicCacheEntry{
 			conf:      conf,
-			expiresAt: time.Now().Add(b.topicCacheTTL),
+			expiresAt: b.topicConfExpiry(validatedAt),
 		}
 		b.topicCacheMu.Unlock()
 		glog.V(4).Infof("Updated cache for %s after assignment update", topicKey)
@@ -126,7 +125,7 @@ func (b *MessageQueueBroker) getTopicConfFromCache(t topic.Topic) (*mq_pb.Config
 	b.topicCacheMu.Lock()
 	b.topicCache[topicKey] = &topicCacheEntry{
 		conf:      conf,
-		expiresAt: time.Now().Add(b.topicCacheTTL),
+		expiresAt: b.topicConfExpiry(validatedAt),
 	}
 	b.topicCacheMu.Unlock()
 	glog.V(4).Infof("Topic config cached for %s", topicKey)
@@ -135,16 +134,40 @@ func (b *MessageQueueBroker) getTopicConfFromCache(t topic.Topic) (*mq_pb.Config
 }
 
 func (b *MessageQueueBroker) doGetOrGenLocalPartition(t topic.Topic, partition topic.Partition, conf *mq_pb.ConfigureTopicResponse) (localPartition *topic.LocalPartition, isGenerated bool, err error) {
-	b.accessLock.Lock()
-	defer b.accessLock.Unlock()
-
-	if localPartition = b.localTopicManager.GetLocalPartition(t, partition); localPartition == nil {
+	for {
+		b.accessLock.Lock()
+		localPartition = b.localTopicManager.GetLocalPartition(t, partition)
+		for b.retireStaleLeader(t, localPartition, b.assignedLeaderEpoch(partition, conf)) {
+			localPartition = b.localTopicManager.GetLocalPartition(t, partition)
+		}
+		if localPartition != nil {
+			b.accessLock.Unlock()
+			return localPartition, false, nil
+		}
+		if b.localTopicManager.RetiringPartition(t, partition) != nil {
+			// its flush takes accessLock, so wait without it
+			b.accessLock.Unlock()
+			b.localTopicManager.WaitRetired(context.Background(), t, partition)
+			continue
+		}
 		localPartition, isGenerated, err = b.genLocalPartitionFromFiler(t, partition, conf)
+		b.accessLock.Unlock()
 		if err != nil {
 			return nil, false, err
 		}
+		return localPartition, isGenerated, nil
 	}
-	return localPartition, isGenerated, nil
+}
+
+// assignedLeaderEpoch is the epoch of conf's assignment making this broker the
+// partition's leader, or 0 if conf names another leader.
+func (b *MessageQueueBroker) assignedLeaderEpoch(partition topic.Partition, conf *mq_pb.ConfigureTopicResponse) int64 {
+	for _, assignment := range conf.BrokerPartitionAssignments {
+		if pb.ServerAddress(assignment.LeaderBroker).Equals(b.option.BrokerAddress()) && partition.LogicalEquals(topic.FromPbPartition(assignment.Partition)) {
+			return assignment.Epoch
+		}
+	}
+	return 0
 }
 
 func (b *MessageQueueBroker) genLocalPartitionFromFiler(t topic.Topic, partition topic.Partition, conf *mq_pb.ConfigureTopicResponse) (localPartition *topic.LocalPartition, isGenerated bool, err error) {
@@ -160,13 +183,17 @@ func (b *MessageQueueBroker) genLocalPartitionFromFiler(t topic.Topic, partition
 		glog.V(4).Infof("partition details: RangeStart=%d, RangeStop=%d, RingSize=%d, UnixTimeNs=%d", partition.RangeStart, partition.RangeStop, partition.RingSize, partition.UnixTimeNs)
 		glog.V(4).Infof("assignmentPartition details: RangeStart=%d, RangeStop=%d, RingSize=%d, UnixTimeNs=%d", assignmentPartition.RangeStart, assignmentPartition.RangeStop, assignmentPartition.RingSize, assignmentPartition.UnixTimeNs)
 		if pb.ServerAddress(assignment.LeaderBroker).Equals(self) && partition.LogicalEquals(assignmentPartition) {
+			partition = assignmentPartition
 			glog.V(4).Infof("Creating local partition for %s %s", t, partition)
-			localPartition = topic.NewLocalPartition(partition, b.option.LogFlushInterval, b.genLogFlushFunc(t, partition), logstore.GenMergedReadFunc(b, t, partition))
+			if localPartition, err = b.newLeaderPartition(t, partition, assignment); err != nil {
+				return nil, false, err
+			}
 
-			// Initialize offset from existing data to ensure continuity on restart
-			b.initializePartitionOffsetFromExistingData(localPartition, t, partition)
-
-			b.localTopicManager.AddLocalPartition(t, localPartition)
+			if !b.localTopicManager.AddLocalPartition(t, localPartition) {
+				localPartition.Shutdown()
+				return nil, false, fmt.Errorf("broker is stopping")
+			}
+			go b.watchReplica(t, partition, localPartition, assignment.Epoch)
 			isGenerated = true
 			glog.V(4).Infof("Successfully added local partition %s %s to localTopicManager", t, partition)
 			break
@@ -184,7 +211,10 @@ func (b *MessageQueueBroker) genLocalPartitionFromFiler(t topic.Topic, partition
 // Returns true if assignments were changed. Caller must save config to filer if hasChanges=true.
 // Note: Assumes caller holds topicCacheMu lock or is OK with concurrent access to conf
 func (b *MessageQueueBroker) ensureTopicActiveAssignmentsUnsafe(t topic.Topic, conf *mq_pb.ConfigureTopicResponse) (hasChanges bool) {
-	// also fix assignee broker if invalid
+	// Only the balancer knows which brokers are live, and only once they have reconnected to it.
+	if !b.isLockOwner() || !b.balancerSettled() {
+		return false
+	}
 	hasChanges = pub_balancer.EnsureAssignmentsToActiveBrokers(b.PubBalancer.Brokers, 1, conf.BrokerPartitionAssignments)
 	return hasChanges
 }
@@ -202,182 +232,35 @@ func (b *MessageQueueBroker) ensureTopicActiveAssignments(t topic.Topic, conf *m
 	return err
 }
 
-// initializePartitionOffsetFromExistingData initializes the LogBuffer offset from existing data on filer
-// This ensures offset continuity when SMQ restarts
-func (b *MessageQueueBroker) initializePartitionOffsetFromExistingData(localPartition *topic.LocalPartition, t topic.Topic, partition topic.Partition) {
-	// Create a function to get the highest existing offset from chunk metadata
-	getHighestOffsetFn := func() (int64, error) {
-		// Use the existing chunk metadata approach to find the highest offset
-		if b.fca == nil {
-			return -1, fmt.Errorf("no filer client accessor available")
-		}
-
-		// Use the same logic as getOffsetRangeFromChunkMetadata but only get the highest offset
-		_, highWaterMark, err := b.getOffsetRangeFromChunkMetadata(t, partition)
-		if err != nil {
-			return -1, err
-		}
-
-		// The high water mark is the next offset to be assigned, so the highest existing offset is hwm - 1
-		if highWaterMark > 0 {
-			return highWaterMark - 1, nil
-		}
-
-		return -1, nil // No existing data
+// initializePartitionOffsetFromExistingData continues the partition's offsets above
+// what is already stored, starts its log at the earliest stored offset, and names
+// its windows no earlier than the newest stored log file. A partition whose stored
+// offsets cannot be read is not served.
+func (b *MessageQueueBroker) initializePartitionOffsetFromExistingData(localPartition *topic.LocalPartition, t topic.Topic, partition topic.Partition) error {
+	var earliestOffset int64
+	err := localPartition.LogBuffer.InitializeOffsetFromExistingData(func() (int64, error) {
+		r, err := b.getOffsetRangeFromChunkMetadata(t, partition)
+		localPartition.Fence.NoteLogFileTime(r.NewestLogFileTime())
+		var highWaterMark int64
+		earliestOffset, highWaterMark = r.Bounds()
+		return highWaterMark - 1, err
+	})
+	if err != nil {
+		return fmt.Errorf("topic %s partition %s: %w", t, partition, err)
 	}
-
-	// Initialize the LogBuffer offset from existing data
-	if err := localPartition.LogBuffer.InitializeOffsetFromExistingData(getHighestOffsetFn); err != nil {
-		glog.V(0).Infof("Failed to initialize offset for partition %s %s: %v", t, partition, err)
-	}
+	localPartition.LogBuffer.SetLogStartOffset(earliestOffset)
+	return nil
 }
 
-// getOffsetRangeFromChunkMetadata reads chunk metadata to find both earliest and latest offsets
-func (b *MessageQueueBroker) getOffsetRangeFromChunkMetadata(t topic.Topic, partition topic.Partition) (earliestOffset int64, highWaterMark int64, err error) {
+// getOffsetRangeFromChunkMetadata reads the offset range recorded on the partition's files.
+func (b *MessageQueueBroker) getOffsetRangeFromChunkMetadata(t topic.Topic, partition topic.Partition) (r mq.OffsetRange, err error) {
 	if b.fca == nil {
-		return 0, 0, fmt.Errorf("filer client accessor not available")
+		return r, fmt.Errorf("filer client accessor not available")
 	}
-
-	// Get the topic path and find the latest version
-	topicPath := fmt.Sprintf("/topics/%s/%s", t.Namespace, t.Name)
-
-	// First, list the topic versions to find the latest
-	var latestVersion string
 	err = b.fca.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
-		stream, err := client.ListEntries(context.Background(), &filer_pb.ListEntriesRequest{
-			Directory: topicPath,
-		})
-		if err != nil {
-			return err
-		}
-
-		for {
-			resp, err := stream.Recv()
-			if err == io.EOF {
-				break
-			}
-			if err != nil {
-				return err
-			}
-			if resp.Entry != nil && resp.Entry.IsDirectory && strings.HasPrefix(resp.Entry.Name, "v") {
-				if latestVersion == "" || resp.Entry.Name > latestVersion {
-					latestVersion = resp.Entry.Name
-				}
-			}
-		}
-		return nil
+		var scanErr error
+		r, scanErr = mq.ReadOffsetRange(context.Background(), client, topic.PartitionDir(t, partition))
+		return scanErr
 	})
-	if err != nil {
-		return 0, 0, fmt.Errorf("failed to list topic versions: %v", err)
-	}
-
-	if latestVersion == "" {
-		glog.V(0).Infof("No version directory found for topic %s", t)
-		return 0, 0, nil
-	}
-
-	// Find the partition directory
-	versionPath := fmt.Sprintf("%s/%s", topicPath, latestVersion)
-	var partitionDir string
-	err = b.fca.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
-		stream, err := client.ListEntries(context.Background(), &filer_pb.ListEntriesRequest{
-			Directory: versionPath,
-		})
-		if err != nil {
-			return err
-		}
-
-		// Look for the partition directory that matches our partition range
-		targetPartitionName := fmt.Sprintf("%04d-%04d", partition.RangeStart, partition.RangeStop)
-		for {
-			resp, err := stream.Recv()
-			if err == io.EOF {
-				break
-			}
-			if err != nil {
-				return err
-			}
-			if resp.Entry != nil && resp.Entry.IsDirectory && resp.Entry.Name == targetPartitionName {
-				partitionDir = resp.Entry.Name
-				break
-			}
-		}
-		return nil
-	})
-	if err != nil {
-		return 0, 0, fmt.Errorf("failed to list partition directories: %v", err)
-	}
-
-	if partitionDir == "" {
-		glog.V(0).Infof("No partition directory found for topic %s partition %s", t, partition)
-		return 0, 0, nil
-	}
-
-	// Scan all message files to find the highest offset_max and lowest offset_min
-	partitionPath := fmt.Sprintf("%s/%s", versionPath, partitionDir)
-	highWaterMark = 0
-	earliestOffset = -1 // -1 indicates no data found yet
-
-	err = b.fca.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
-		stream, err := client.ListEntries(context.Background(), &filer_pb.ListEntriesRequest{
-			Directory: partitionPath,
-		})
-		if err != nil {
-			return err
-		}
-
-		for {
-			resp, err := stream.Recv()
-			if err == io.EOF {
-				break
-			}
-			if err != nil {
-				return err
-			}
-			if resp.Entry != nil && !resp.Entry.IsDirectory && resp.Entry.Name != "checkpoint.offset" {
-				// Check for offset ranges in Extended attributes (both log files and parquet files)
-				if resp.Entry.Extended != nil {
-					fileType := "log"
-					if strings.HasSuffix(resp.Entry.Name, ".parquet") {
-						fileType = "parquet"
-					}
-
-					// Track maximum offset for high water mark
-					if maxOffsetBytes, exists := resp.Entry.Extended[mq.ExtendedAttrOffsetMax]; exists && len(maxOffsetBytes) == 8 {
-						maxOffset := int64(binary.BigEndian.Uint64(maxOffsetBytes))
-						if maxOffset > highWaterMark {
-							highWaterMark = maxOffset
-						}
-						glog.V(2).Infof("%s file %s has offset_max=%d", fileType, resp.Entry.Name, maxOffset)
-					}
-
-					// Track minimum offset for earliest offset
-					if minOffsetBytes, exists := resp.Entry.Extended[mq.ExtendedAttrOffsetMin]; exists && len(minOffsetBytes) == 8 {
-						minOffset := int64(binary.BigEndian.Uint64(minOffsetBytes))
-						if earliestOffset == -1 || minOffset < earliestOffset {
-							earliestOffset = minOffset
-						}
-						glog.V(2).Infof("%s file %s has offset_min=%d", fileType, resp.Entry.Name, minOffset)
-					}
-				}
-			}
-		}
-		return nil
-	})
-	if err != nil {
-		return 0, 0, fmt.Errorf("failed to scan message files: %v", err)
-	}
-
-	// High water mark is the next offset after the highest written offset
-	if highWaterMark > 0 {
-		highWaterMark++
-	}
-
-	// If no data found, set earliest offset to 0
-	if earliestOffset == -1 {
-		earliestOffset = 0
-	}
-
-	glog.V(0).Infof("Offset range for topic %s partition %s: earliest=%d, highWaterMark=%d", t, partition, earliestOffset, highWaterMark)
-	return earliestOffset, highWaterMark, nil
+	return
 }

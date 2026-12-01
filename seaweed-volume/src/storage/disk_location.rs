@@ -58,6 +58,8 @@ pub struct DiskLocation {
     /// skips a claimed vid outright and claims any other through its load,
     /// so a VolumeCopy's .note sweep cannot unlink files it still writes.
     pub(crate) load_guard: Option<Arc<Mutex<HashSet<VolumeId>>>>,
+    /// The data directory of every disk on this server.
+    pub(crate) store_dirs: Vec<String>,
 }
 
 /// Keeps `vid` in the copy-claim set through one scan load so a VolumeCopy
@@ -123,6 +125,7 @@ impl DiskLocation {
             disk_free_bytes: AtomicU64::new(0),
             min_free_space,
             load_guard: None,
+            store_dirs: Vec::new(),
         })
     }
 
@@ -486,8 +489,20 @@ impl DiskLocation {
 
         // Custom ratio comes from the volume's own .vif; the server holds no
         // cluster EC config in memory.
-        let data_shards =
-            ec_data_shards_from_vif(&self.directory, &self.idx_directory, collection, vid);
+        let data_shards = ec_data_shards_from_vif(
+            &self.directory,
+            &self.idx_directory,
+            &self.store_dirs,
+            collection,
+            vid,
+        );
+        if data_shards == 0 {
+            warn!(
+                volume_id = vid.0,
+                "sibling .vif files disagree on the encode; keeping EC shards"
+            );
+            return true;
+        }
 
         // On-disk .dat: an empty <= superblock one is a stub; a transient stat
         // error keeps the shards rather than deleting.
@@ -814,6 +829,24 @@ impl DiskLocation {
         self.volumes.len()
     }
 
+    /// Number of local volumes of `collection` that still take writes: not
+    /// read-only and, when `volume_size_limit` is known (non zero), with a .dat
+    /// below it. The .dat size is what the master compares with the limit to
+    /// stop writes. Mirrors Go's WritableCollectionVolumesLen.
+    pub fn writable_collection_volumes_len(
+        &self,
+        collection: &str,
+        volume_size_limit: u64,
+    ) -> usize {
+        self.volumes
+            .values()
+            .filter(|v| v.collection == collection && !v.has_remote_file() && !v.is_read_only())
+            .filter(|v| {
+                volume_size_limit == 0 || v.dat_file_size().unwrap_or(0) < volume_size_limit
+            })
+            .count()
+    }
+
     /// Get all volume IDs, sorted.
     pub fn volume_ids(&self) -> Vec<VolumeId> {
         let mut ids: Vec<VolumeId> = self.volumes.keys().copied().collect();
@@ -872,6 +905,15 @@ impl DiskLocation {
         unused
     }
 
+    /// Mirrors Go's DiskLocation.updateDiskSpaceLow for a reading with space
+    /// values.
+    fn update_disk_space_low(&self, free: u64, total: u64) -> bool {
+        let was_low = self.is_disk_space_low.load(Ordering::Relaxed);
+        let is_low = self.min_free_space.is_low_from(was_low, free, total);
+        self.is_disk_space_low.store(is_low, Ordering::Relaxed);
+        is_low
+    }
+
     /// Check disk space against min_free_space and update is_disk_space_low.
     pub fn check_disk_space(&self) {
         let (total, free) = get_disk_stats(&self.directory);
@@ -879,8 +921,7 @@ impl DiskLocation {
             return;
         }
         let used = total.saturating_sub(free);
-        let is_low = self.min_free_space.is_low(free, total);
-        self.is_disk_space_low.store(is_low, Ordering::Relaxed);
+        self.update_disk_space_low(free, total);
         // Go's DiskLocation.AvailableSpace counts only free space above the
         // -volume.minFreeSpace floor, so space checks stay above it too.
         self.available_space.store(
@@ -1020,7 +1061,9 @@ impl DiskLocation {
         // propagate the error to the caller.
         let created = !self.ec_volumes.contains_key(&vid);
         if created {
-            let ec_vol = EcVolume::new(&dir, idx_dir, collection, vid).map_err(VolumeError::Io)?;
+            let ec_vol =
+                EcVolume::new_with_vif_dirs(&dir, idx_dir, &self.store_dirs, collection, vid)
+                    .map_err(VolumeError::Io)?;
             self.ec_volumes.insert(vid, ec_vol);
         }
         let ec_vol = self.ec_volumes.get_mut(&vid).expect("just inserted above");
@@ -1441,6 +1484,7 @@ fn rm_if_present(path: String) -> io::Result<()> {
 fn ec_data_shards_from_vif(
     directory: &str,
     idx_directory: &str,
+    store_dirs: &[String],
     collection: &str,
     vid: VolumeId,
 ) -> usize {
@@ -1458,6 +1502,23 @@ fn ec_data_shards_from_vif(
         if directory == idx_directory {
             break;
         }
+    }
+    match crate::storage::erasure_coding::ec_volume::sibling_ec_config_vif(
+        directory,
+        idx_directory,
+        store_dirs,
+        collection,
+        vid,
+    ) {
+        Err(()) => return 0,
+        Ok(Some(vi)) => {
+            if let Some(ds) = vi.ec_shard_config.map(|c| c.data_shards as usize)
+                && ds > 0
+            {
+                return ds;
+            }
+        }
+        Ok(None) => {}
     }
     DATA_SHARDS_COUNT
 }
@@ -1542,7 +1603,7 @@ pub(crate) fn vif_references_remote_file(vif_path: &str) -> bool {
 /// True when a `.vif` records an EC shard config, i.e. the volume was
 /// erasure-coded. Such a volume keeps no local `.dat`, so an empty `.dat`
 /// alongside it is a leftover stub safe to remove.
-fn vif_is_ec_volume(vif_path: &str) -> bool {
+pub(crate) fn vif_is_ec_volume(vif_path: &str) -> bool {
     fs::read_to_string(vif_path)
         .ok()
         .and_then(|s| serde_json::from_str::<VifVolumeInfo>(&s).ok())
@@ -1646,6 +1707,40 @@ mod tests {
         .unwrap();
         loc.check_disk_space();
         assert_eq!(loc.available_space.load(Ordering::Relaxed), 0);
+    }
+
+    // Mirrors Go's TestDiskSpaceLowStaysUntilFreeSpaceIsClearlyBack: a
+    // location that went low stays low until free space clears the margin.
+    #[test]
+    fn test_disk_space_low_stays_until_free_space_is_clearly_back() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().to_str().unwrap();
+        let loc = DiskLocation::new(
+            dir,
+            dir,
+            0,
+            DiskType::HardDrive,
+            MinFreeSpace::Percent(7.0),
+            Vec::new(),
+        )
+        .unwrap();
+        let total = 10_000u64;
+        for (free, want) in [
+            (699, true),
+            (702, true),
+            (698, true),
+            (760, true),
+            (800, false),
+            (702, false),
+            (699, true),
+        ] {
+            assert_eq!(
+                loc.update_disk_space_low(free, total),
+                want,
+                "free {free} of {total}"
+            );
+            assert_eq!(loc.is_disk_space_low.load(Ordering::Relaxed), want);
+        }
     }
 
     // Mirrors Go's CheckDiskSpace pending subtraction: an in-flight copy's

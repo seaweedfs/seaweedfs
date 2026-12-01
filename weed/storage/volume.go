@@ -59,6 +59,8 @@ type Volume struct {
 	asyncRequestsChan chan *needle.AsyncRequest
 	asyncWorkerClosed bool
 
+	pendingWrites pendingWrites
+
 	lastModifiedTsSeconds    uint64         // unix time in seconds
 	lastAppendAtNs           uint64         // unix time in nanoseconds
 	lastWriteAppendAtNs      uint64         // AppendAtNs of the newest write; tombstones don't move it
@@ -71,7 +73,8 @@ type Volume struct {
 	ldbTimeout             int64
 
 	isCompactionInProgress atomic.Bool
-	lastDiskCheckNs        atomic.Int64 // unix time in nanoseconds for phantom volume detection
+	loadGeneration         atomic.Uint64 // changes on every load, including a compaction commit
+	lastDiskCheckNs        atomic.Int64  // unix time in nanoseconds for phantom volume detection
 
 	volumeInfoRWLock sync.RWMutex
 	volumeInfo       *volume_server_pb.VolumeInfo
@@ -182,7 +185,7 @@ func (v *Volume) RelocateIndexTo(newIdxDir string) error {
 func (v *Volume) Version() needle.Version {
 	v.superBlockAccessLock.Lock()
 	defer v.superBlockAccessLock.Unlock()
-	if v.volumeInfo.Version != 0 {
+	if v.volumeInfo.Version != 0 && v.SuperBlock.Version != needle.Version(v.volumeInfo.Version) {
 		v.SuperBlock.Version = needle.Version(v.volumeInfo.Version)
 	}
 	return v.SuperBlock.Version
@@ -518,6 +521,7 @@ func (v *Volume) ToVolumeInformationMessage(into *master_pb.VolumeInformationMes
 	maxFileKey, volumeSize, modTime, fileCount, deletedCount, deletedSize, ok := v.collectStatus()
 
 	if !ok {
+		glog.Warningf("Volume %d: needle map or data file is closed - not reporting to master", v.Id)
 		return 0, nil
 	}
 
@@ -575,6 +579,19 @@ func (v *Volume) RemoteStorageNameKey() (storageName, storageKey string) {
 func (v *Volume) IsReadOnly() bool {
 	readOnly, _, _, _ := v.ReadOnlyReasons()
 	return readOnly
+}
+
+// CheckWritable is the up-front refusal WriteVolumeNeedle applies before it
+// touches the volume: it returns an error wrapping ErrorReadOnly when the volume
+// refuses writes (read-only flags, unavailable I/O or a low disk), nil otherwise.
+// Callers that act before the write, such as a replica fan-out, use it to refuse
+// a write the local volume is bound to reject. The volume can still turn
+// read-only after this returns, so the write itself re-checks.
+func (v *Volume) CheckWritable() error {
+	if v.IsReadOnly() {
+		return fmt.Errorf("volume %d is %w", v.Id, ErrorReadOnly)
+	}
+	return nil
 }
 
 // ReadOnlyReasons reports whether the volume refuses writes and why, reading the

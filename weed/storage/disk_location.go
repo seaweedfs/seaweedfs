@@ -14,6 +14,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
+	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
 	"github.com/seaweedfs/seaweedfs/weed/stats"
 	"github.com/seaweedfs/seaweedfs/weed/storage/erasure_coding"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
@@ -59,6 +60,8 @@ type DiskLocation struct {
 	ecVolumesDestroying map[needle.VolumeId]chan struct{}
 
 	ecShardNotifyHandler func(collection string, vid needle.VolumeId, shardId erasure_coding.ShardId, ecVolume *erasure_coding.EcVolume)
+	// storeDirs is the data directory of every disk on this server.
+	storeDirs []string
 
 	// loadGuard serializes a volume's load-and-register against an in-flight
 	// VolumeCopy of the same id on the server. When set, the hook runs before
@@ -68,7 +71,9 @@ type DiskLocation struct {
 	// the guard already serializes it, and consulting the hook would skip it.
 	loadGuard func(vid needle.VolumeId) (release func(), skip bool)
 
-	isDiskSpaceLow    atomic.Bool
+	isDiskSpaceLow atomic.Bool
+	// lowVerdict: last verdict from a reading with space values.
+	lowVerdict        atomic.Bool
 	isDiskUnavailable atomic.Bool
 	// readOnlyMount: dir or idxDir is on a read-only filesystem. Volumes load
 	// read-only and the location offers no free slots. Fixed at startup.
@@ -706,6 +711,29 @@ func (l *DiskLocation) LocalVolumesLen() int {
 	return count
 }
 
+// WritableCollectionVolumesLen counts the local volumes of collection that
+// still take writes: not read-only and, when volumeSizeLimit is known (non
+// zero), with a .dat below it. The .dat size is what the master compares with
+// the limit to stop writes.
+func (l *DiskLocation) WritableCollectionVolumesLen(collection string, volumeSizeLimit uint64) int {
+	l.volumesLock.RLock()
+	defer l.volumesLock.RUnlock()
+
+	count := 0
+	for _, v := range l.volumes {
+		if v.Collection != collection || v.HasRemoteFile() || v.IsReadOnly() {
+			continue
+		}
+		if volumeSizeLimit > 0 {
+			if datSize, _, _ := v.FileStat(); datSize >= volumeSizeLimit {
+				continue
+			}
+		}
+		count++
+	}
+	return count
+}
+
 func (l *DiskLocation) SetStopping() {
 	l.volumesLock.Lock()
 	for _, v := range l.volumes {
@@ -781,6 +809,21 @@ func (l *DiskLocation) UnUsedSpace(volumeSizeLimit uint64) (unUsedSpace uint64) 
 	return
 }
 
+// updateDiskSpaceLow applies MinFreeSpace.IsLowFrom to a reading. Only the
+// disk check goroutine writes the flag. A reading without space values (All
+// is 0) is judged by IsLow alone and leaves the remembered verdict alone.
+func (l *DiskLocation) updateDiskSpaceLow(s *volume_server_pb.DiskStatus) (isLow bool, desc string) {
+	if s.All == 0 {
+		isLow, desc = l.MinFreeSpace.IsLow(s.Free, s.PercentFree)
+		l.isDiskSpaceLow.Store(isLow)
+		return isLow, desc
+	}
+	isLow, desc = l.MinFreeSpace.IsLowFrom(l.lowVerdict.Load(), s.Free, s.All, s.PercentFree)
+	l.lowVerdict.Store(isLow)
+	l.isDiskSpaceLow.Store(isLow)
+	return isLow, desc
+}
+
 // newDiskStatus is a seam letting a test observe the config CheckDiskSpace probes with.
 var newDiskStatus = stats.NewDiskStatusOnStart
 
@@ -808,13 +851,10 @@ func (l *DiskLocation) CheckDiskSpace(config stats.DiskIOProbeConfig) {
 		}
 		l.diskTotalBytes.Store(s.All)
 		l.diskFreeBytes.Store(s.Free)
-		isLow, desc := l.MinFreeSpace.IsLow(s.Free, s.PercentFree)
-		if isLow != l.isDiskSpaceLow.Load() {
-			l.isDiskSpaceLow.Store(isLow)
-		}
+		isLow, desc := l.updateDiskSpaceLow(s)
 
 		logLevel := glog.Level(4)
-		if l.isDiskSpaceLow.Load() {
+		if isLow {
 			logLevel = glog.Level(0)
 		}
 

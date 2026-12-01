@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/apache/iceberg-go"
+	"github.com/seaweedfs/seaweedfs/weed/pb/plugin_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables"
 )
 
@@ -402,5 +403,26 @@ func TestResolveCompactionRewritePlanAuto(t *testing.T) {
 	cfg.RewriteStrategy = "sort"
 	if _, err := resolveCompactionRewritePlan(cfg, unsorted); err == nil {
 		t.Error("expected explicit sort to fail without a table sort order")
+	}
+}
+
+// The worker's row_group_size_mb sizes the row groups of compacted files for
+// tables that set no write.parquet.row-group-size-bytes; the table property
+// wins over it, and 0 (the default) leaves Iceberg's 128 MB to
+// rowsPerRowGroup.
+func TestRowGroupSizeWorkerSettingAndTableOverride(t *testing.T) {
+	if base := ParseConfig(nil); base.RowGroupSizeBytes != 0 {
+		t.Fatalf("default row group size %d, want 0 (Iceberg's default)", base.RowGroupSizeBytes)
+	}
+	worker := ParseConfig(map[string]*plugin_pb.ConfigValue{"row_group_size_mb": {Kind: &plugin_pb.ConfigValue_Int64Value{Int64Value: 64}}})
+	if worker.RowGroupSizeBytes != 64*bytesPerMB {
+		t.Fatalf("row_group_size_mb 64 gave %d, want 64 MB", worker.RowGroupSizeBytes)
+	}
+	if got := resolveTableConfig(worker, iceberg.Properties{}, s3tables.MaintenanceConfiguration{}); got.RowGroupSizeBytes != 64*bytesPerMB {
+		t.Fatalf("table without the property: %d, want the worker's 64 MB", got.RowGroupSizeBytes)
+	}
+	got := resolveTableConfig(worker, iceberg.Properties{"write.parquet.row-group-size-bytes": "8388608"}, s3tables.MaintenanceConfiguration{})
+	if got.RowGroupSizeBytes != 8<<20 {
+		t.Fatalf("table property ignored: %d", got.RowGroupSizeBytes)
 	}
 }

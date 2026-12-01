@@ -1,6 +1,7 @@
 package filer
 
 import (
+	"cmp"
 	"container/list"
 	"slices"
 
@@ -9,8 +10,10 @@ import (
 
 func readResolvedChunks(chunks []*filer_pb.FileChunk, startOffset int64, stopOffset int64) (visibles *IntervalList[*VisibleInterval]) {
 
-	var points []*Point
-	for _, chunk := range chunks {
+	// Allocate all points at once. pointStore is never grown, so the pointers stay valid.
+	pointStore := make([]Point, 0, 2*len(chunks))
+	points := make([]*Point, 0, 2*len(chunks))
+	for i, chunk := range chunks {
 		if chunk.IsChunkManifest {
 			println("This should not happen! A manifest chunk found:", chunk.GetFileIdString())
 		}
@@ -18,25 +21,30 @@ func readResolvedChunks(chunks []*filer_pb.FileChunk, startOffset int64, stopOff
 		if start >= stop {
 			continue
 		}
-		points = append(points, &Point{
+		pointStore = append(pointStore, Point{
 			x:       chunk.Offset,
 			ts:      chunk.ModifiedTsNs,
+			order:   i,
 			chunk:   chunk,
 			isStart: true,
-		})
-		points = append(points, &Point{
+		}, Point{
 			x:       chunk.Offset + int64(chunk.Size),
 			ts:      chunk.ModifiedTsNs,
+			order:   i,
 			chunk:   chunk,
 			isStart: false,
 		})
+		points = append(points, &pointStore[len(pointStore)-2], &pointStore[len(pointStore)-1])
 	}
 	slices.SortFunc(points, func(a, b *Point) int {
 		if a.x != b.x {
-			return int(a.x - b.x)
+			return cmp.Compare(a.x, b.x)
 		}
 		if a.ts != b.ts {
-			return int(a.ts - b.ts)
+			return cmp.Compare(a.ts, b.ts)
+		}
+		if a.order != b.order {
+			return a.order - b.order
 		}
 		if a.isStart {
 			return 1
@@ -59,18 +67,18 @@ func readResolvedChunks(chunks []*filer_pb.FileChunk, startOffset int64, stopOff
 		}
 		if point.isStart {
 			if prevPoint != nil {
-				if point.x != prevX && prevPoint.ts < point.ts {
+				if point.x != prevX && point.newerThan(prevPoint) {
 					addToVisibles(visibles, prevX, prevPoint, point)
 					prevX = point.x
 				}
 			}
 			// insert into queue
-			if prevPoint == nil || prevPoint.ts < point.ts {
+			if prevPoint == nil || point.newerThan(prevPoint) {
 				queue.PushBack(point)
 				prevX = point.x
 			} else {
 				for e := queue.Front(); e != nil; e = e.Next() {
-					if e.Value.(*Point).ts > point.ts {
+					if e.Value.(*Point).newerThan(point) {
 						queue.InsertBefore(point, e)
 						break
 					}
@@ -79,7 +87,7 @@ func readResolvedChunks(chunks []*filer_pb.FileChunk, startOffset int64, stopOff
 		} else {
 			isLast := true
 			for e := queue.Back(); e != nil; e = e.Prev() {
-				if e.Value.(*Point).ts == point.ts {
+				if e.Value.(*Point).order == point.order {
 					queue.Remove(e)
 					break
 				}
@@ -124,6 +132,16 @@ func appendVisibleInterfal(visibles *IntervalList[*VisibleInterval], visible *Vi
 type Point struct {
 	x       int64
 	ts      int64
+	order   int
 	chunk   *filer_pb.FileChunk
 	isStart bool
+}
+
+// newerThan breaks a ts tie by position in the chunk list, so the later chunk
+// wins, as it does in MergeIntoVisibles.
+func (p *Point) newerThan(o *Point) bool {
+	if p.ts != o.ts {
+		return p.ts > o.ts
+	}
+	return p.order > o.order
 }

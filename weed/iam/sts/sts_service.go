@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -624,6 +625,9 @@ func (s *STSService) AssumeRoleWithWebIdentity(ctx context.Context, request *Ass
 	// claim-mode the IDP is the sole authority for both authentication and
 	// authorization, so there is no role definition to consult.
 	if !claimMode {
+		if roleMappingRefuses(provider, request.RoleArn, externalIdentity) {
+			return nil, fmt.Errorf("role assumption denied: the provider's role mapping does not assign %s to this token", request.RoleArn)
+		}
 		if err := s.validateRoleAssumptionForWebIdentity(ctx, request.RoleArn, request.WebIdentityToken, request.DurationSeconds); err != nil {
 			return nil, fmt.Errorf("role assumption denied: %w", err)
 		}
@@ -699,6 +703,8 @@ func (s *STSService) AssumeRoleWithWebIdentity(ctx context.Context, request *Ass
 		// Surface as aws:userid so policies can reference it directly without
 		// caring about token-rotation churn.
 		requestContext["aws:userid"] = parentUser
+	} else {
+		delete(requestContext, "aws:userid")
 	}
 
 	// Surface principal session tags as aws:PrincipalTag/<key>. The OIDC
@@ -788,16 +794,25 @@ func (s *STSService) AssumeRoleWithCredentials(ctx context.Context, request *Ass
 
 	// 4-7. Mint the session
 	return s.issueSession(request.RoleArn, request.RoleId, request.RoleSessionName, sessionPolicy,
-		request.DurationSeconds, provider.Name(), externalIdentity.UserID)
+		request.DurationSeconds, time.Time{}, provider.Name(), externalIdentity.UserID)
 }
 
 // issueSession mints temporary credentials and the self-contained JWT that
-// carries the whole session, shared by every assume-role entry point.
+// carries the whole session, shared by every assume-role entry point. A
+// non-zero notAfter caps the session's expiry.
 func (s *STSService) issueSession(roleArn, roleId, roleSessionName, sessionPolicy string,
-	durationSeconds *int64, providerName, subject string, options ...func(*STSSessionClaims)) (*AssumeRoleResponse, error) {
+	durationSeconds *int64, notAfter time.Time, providerName, subject string, options ...func(*STSSessionClaims)) (*AssumeRoleResponse, error) {
 
 	sessionDuration := s.CalculateSessionDuration(durationSeconds)
-	expiresAt := time.Now().Add(sessionDuration)
+	now := time.Now()
+	expiresAt := now.Add(sessionDuration)
+	if !notAfter.IsZero() && expiresAt.After(notAfter) {
+		if !notAfter.After(now) {
+			return nil, fmt.Errorf("session would expire at %s, before it starts", notAfter.UTC().Format(time.RFC3339))
+		}
+		expiresAt = notAfter
+		sessionDuration = notAfter.Sub(now)
+	}
 
 	sessionId, err := GenerateSessionId()
 	if err != nil {
@@ -844,18 +859,33 @@ func (s *STSService) issueSession(roleArn, roleId, roleSessionName, sessionPolic
 // AWS STS does. Every assume-role entry point runs it, so a duration that came
 // from configuration is checked the same as one from a request.
 func (s *STSService) validateSessionDurationSeconds(durationSeconds *int64) error {
+	return s.validateSessionDurationSecondsAtLeast(durationSeconds, MinSessionDurationSeconds)
+}
+
+// MinSessionDurationSeconds is the shortest session any STS action grants, as
+// in AWS. Only a SeaweedFS service minting a session for a caller it has
+// already authorized (AssumeRoleForPrincipal) may ask for a lower floor.
+const MinSessionDurationSeconds int64 = 900
+
+// validateSessionDurationSecondsAtLeast is validateSessionDurationSeconds with
+// an explicit floor. A floor outside (0, MinSessionDurationSeconds] is the
+// default floor: it can only lower the bound, never raise it.
+func (s *STSService) validateSessionDurationSecondsAtLeast(durationSeconds *int64, minSeconds int64) error {
 	if durationSeconds == nil {
 		return nil
+	}
+	if minSeconds <= 0 || minSeconds > MinSessionDurationSeconds {
+		minSeconds = MinSessionDurationSeconds
 	}
 	maxSec := int64(DefaultMaxSessionLength)
 	if s.Config != nil && s.Config.MaxSessionLength.Duration > 0 {
 		configuredMax := int64(s.Config.MaxSessionLength.Duration / time.Second)
-		if configuredMax >= 900 {
+		if configuredMax >= MinSessionDurationSeconds {
 			maxSec = configuredMax
 		}
 	}
-	if *durationSeconds < 900 || *durationSeconds > maxSec {
-		return fmt.Errorf("DurationSeconds must be between 900 and %d seconds", maxSec)
+	if *durationSeconds < minSeconds || *durationSeconds > maxSec {
+		return fmt.Errorf("DurationSeconds must be between %d and %d seconds", minSeconds, maxSec)
 	}
 	return nil
 }
@@ -881,6 +911,12 @@ type AssumeRoleForPrincipalRequest struct {
 	// DurationSeconds requests a session lifetime.
 	DurationSeconds *int64
 
+	// MinDurationSeconds lowers the floor DurationSeconds is checked against
+	// for this request only (the Iceberg catalog's vend, whose floor is its
+	// own setting). Zero, negative, or above MinSessionDurationSeconds keeps
+	// the default floor; no other STS action has this field.
+	MinDurationSeconds int64
+
 	// SourceAccessKeyId optionally records the access key the caller
 	// authenticated with, so the session can be tied to that key.
 	SourceAccessKeyId string
@@ -892,6 +928,10 @@ type AssumeRoleForPrincipalRequest struct {
 
 	// BoundAccessKeyFingerprint identifies the bound credential instance.
 	BoundAccessKeyFingerprint string
+
+	// NotAfter, when set, is the latest the session may expire, such as when
+	// the caller's own credential does.
+	NotAfter time.Time
 }
 
 // AssumeRoleForPrincipal issues session credentials for a caller that a
@@ -912,7 +952,7 @@ func (s *STSService) AssumeRoleForPrincipal(ctx context.Context, request *Assume
 	if request.Principal == "" {
 		return nil, fmt.Errorf("principal cannot be empty")
 	}
-	if err := s.validateSessionDurationSeconds(request.DurationSeconds); err != nil {
+	if err := s.validateSessionDurationSecondsAtLeast(request.DurationSeconds, request.MinDurationSeconds); err != nil {
 		return nil, fmt.Errorf("invalid request: %w", err)
 	}
 
@@ -937,7 +977,7 @@ func (s *STSService) AssumeRoleForPrincipal(ctx context.Context, request *Assume
 	// Iceberg credential vending resolves no role definition, so its sessions
 	// carry no role ID and stay bound by name.
 	return s.issueSession(request.RoleArn, "", request.RoleSessionName, sessionPolicy,
-		request.DurationSeconds, request.ProviderName, request.Principal,
+		request.DurationSeconds, request.NotAfter, request.ProviderName, request.Principal,
 		func(c *STSSessionClaims) {
 			c.WithSourceAccessKeyId(request.SourceAccessKeyId)
 			c.WithBoundAccessKey(request.BoundAccessKeyId, request.BoundAccessKeyFingerprint)
@@ -1089,6 +1129,34 @@ func (s *STSService) extractIssuerFromJWT(token string) (string, error) {
 	}
 
 	return issuer, nil
+}
+
+// roleMappingRefuses reports whether the provider's role mapping names the
+// role and did not map this identity to it, the role set Bearer auth uses.
+// Roles the mapping does not name are left to the trust policy.
+func roleMappingRefuses(provider providers.IdentityProvider, roleArn string, identity *providers.ExternalIdentity) bool {
+	p, ok := provider.(interface{ GetRoleMapping() *providers.RoleMapping })
+	if !ok {
+		return false
+	}
+	mapping := p.GetRoleMapping()
+	roleName := utils.ExtractRoleNameFromArn(roleArn)
+	if mapping == nil || roleName == "" {
+		return false
+	}
+	named := utils.ExtractRoleNameFromArn(strings.TrimSpace(mapping.DefaultRole)) == roleName
+	for _, rule := range mapping.Rules {
+		named = named || utils.ExtractRoleNameFromArn(strings.TrimSpace(rule.Role)) == roleName
+	}
+	if !named {
+		return false
+	}
+	for _, mapped := range identity.MappedRoles {
+		if utils.ExtractRoleNameFromArn(strings.TrimSpace(mapped)) == roleName {
+			return false
+		}
+	}
+	return true
 }
 
 // validateRoleAssumptionForWebIdentity validates role assumption for web identity tokens

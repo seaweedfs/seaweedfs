@@ -2,7 +2,6 @@ package integration
 
 import (
 	"context"
-	"encoding/binary"
 	"fmt"
 	"io"
 	"strings"
@@ -59,6 +58,7 @@ func NewBrokerClientWithFilerAccessor(brokerAddress string, filerClientAccessor 
 	return &BrokerClient{
 		filerClientAccessor:         filerClientAccessor,
 		brokerAddress:               brokerAddress,
+		grpcDialOption:              grpcDialOption,
 		conn:                        conn,
 		client:                      client,
 		publishers:                  make(map[string]*BrokerPublisherSession),
@@ -77,12 +77,9 @@ func (bc *BrokerClient) Close() error {
 
 	// Close all publisher streams
 	bc.publishersLock.Lock()
-	for key, session := range bc.publishers {
-		if session.Stream != nil {
-			_ = session.Stream.CloseSend()
-		}
-		delete(bc.publishers, key)
-	}
+	// Cancelling bc.ctx above stops every publish stream, including remote
+	// leaders. CloseSend must not race a Send in progress.
+	clear(bc.publishers)
 	bc.publishersLock.Unlock()
 
 	// Close all subscriber streams
@@ -147,21 +144,29 @@ func (bc *BrokerClient) GetPartitionRangeInfo(topic string, partition int32) (*P
 	}
 
 	// Get the actual partition assignment for this Kafka partition
-	actualPartition, err := bc.getActualPartitionAssignment(topic, partition)
+	actualPartition, leader, err := bc.getActualPartitionAssignment(bc.ctx, topic, partition)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get actual partition assignment: %v", err)
 	}
 
-	// Call the broker's gRPC method
-	resp, err := bc.client.GetPartitionRangeInfo(context.Background(), &mq_pb.GetPartitionRangeInfoRequest{
-		Topic:     pbTopic,
-		Partition: actualPartition,
+	// Only the leader's log buffer holds the unflushed tail of the range.
+	var resp *mq_pb.GetPartitionRangeInfoResponse
+	err = bc.withLeaderClient(leader, func(client mq_pb.SeaweedMessagingClient) (rpcErr error) {
+		resp, rpcErr = client.GetPartitionRangeInfo(bc.ctx, &mq_pb.GetPartitionRangeInfoRequest{
+			Topic:     pbTopic,
+			Partition: actualPartition,
+		})
+		return rpcErr
 	})
 	if err != nil {
+		if bc.ctx.Err() == nil {
+			bc.invalidatePartitionAssignment(topic)
+		}
 		return nil, fmt.Errorf("failed to get partition range info from broker: %v", err)
 	}
 
 	if resp.Error != "" {
+		bc.invalidatePartitionAssignment(topic)
 		return nil, fmt.Errorf("broker error: %s", resp.Error)
 	}
 
@@ -310,64 +315,15 @@ func (bc *BrokerClient) getOffsetRangeFromChunkMetadata(topic string, partition 
 		return 0, 0, nil
 	}
 
-	// Scan all message files to find the highest offset_max and lowest offset_min
 	partitionPath := fmt.Sprintf("%s/%s", versionPath, partitionDir)
-	highWaterMark = 0
-	earliestOffset = -1 // -1 indicates no data found yet
-
 	err = bc.filerClientAccessor.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
-		stream, err := client.ListEntries(context.Background(), &filer_pb.ListEntriesRequest{
-			Directory: partitionPath,
-		})
-		if err != nil {
-			return err
-		}
-
-		for {
-			resp, err := stream.Recv()
-			if err == io.EOF {
-				break
-			}
-			if err != nil {
-				return err
-			}
-			if resp.Entry != nil && !resp.Entry.IsDirectory && resp.Entry.Name != "checkpoint.offset" {
-				// Check for offset ranges in Extended attributes (both log files and parquet files)
-				if resp.Entry.Extended != nil {
-					// Track maximum offset for high water mark
-					if maxOffsetBytes, exists := resp.Entry.Extended[mq.ExtendedAttrOffsetMax]; exists && len(maxOffsetBytes) == 8 {
-						maxOffset := int64(binary.BigEndian.Uint64(maxOffsetBytes))
-						if maxOffset > highWaterMark {
-							highWaterMark = maxOffset
-						}
-					}
-
-					// Track minimum offset for earliest offset
-					if minOffsetBytes, exists := resp.Entry.Extended[mq.ExtendedAttrOffsetMin]; exists && len(minOffsetBytes) == 8 {
-						minOffset := int64(binary.BigEndian.Uint64(minOffsetBytes))
-						if earliestOffset == -1 || minOffset < earliestOffset {
-							earliestOffset = minOffset
-						}
-					}
-				}
-			}
-		}
-		return nil
+		r, scanErr := mq.ReadOffsetRange(context.Background(), client, partitionPath)
+		earliestOffset, highWaterMark = r.Bounds()
+		return scanErr
 	})
 	if err != nil {
 		return 0, 0, fmt.Errorf("failed to scan message files: %v", err)
 	}
-
-	// High water mark is the next offset after the highest written offset
-	if highWaterMark > 0 {
-		highWaterMark++
-	}
-
-	// If no data found, set earliest offset to 0
-	if earliestOffset == -1 {
-		earliestOffset = 0
-	}
-
 	return earliestOffset, highWaterMark, nil
 }
 

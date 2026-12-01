@@ -76,7 +76,7 @@ func (c *commandRemoteMount) Do(args []string, commandEnv *CommandEnv, writer io
 	cacheWait := remoteMountCommand.Duration("cacheWait", -1, "how long a read of an uncached object waits for the local cache, ex. 0 or 500ms (default: by object size)")
 
 	if err = remoteMountCommand.Parse(args); err != nil {
-		return nil
+		return err
 	}
 
 	if *dir == "" {
@@ -85,7 +85,7 @@ func (c *commandRemoteMount) Do(args []string, commandEnv *CommandEnv, writer io
 	}
 
 	// find configuration for remote storage
-	remoteConf, err := filer.ReadRemoteStorageConf(commandEnv.option.GrpcDialOption, commandEnv.FilerAddress(), remote_storage.ParseLocationName(*remote))
+	remoteConf, err := filer.ReadRemoteStorageConf(commandEnv.option.GrpcDialOption, commandEnv.FilerAddress(), remote_storage.ParseLocationName(*remote), commandEnv.option.FilerTokenSource)
 	if err != nil {
 		return fmt.Errorf("find configuration for %s: %v", *remote, err)
 	}
@@ -127,13 +127,58 @@ func (c *commandRemoteMount) Do(args []string, commandEnv *CommandEnv, writer io
 		return fmt.Errorf("save mount mapping: %w", err)
 	}
 
+	saveMountSyncOffset(commandEnv, writer, *dir)
+
+	return nil
+}
+
+// saveMountSyncOffset saves the directory's creation time as its sync
+// offset, where filer.remote.sync starts a mount without one, so -allMounts
+// need not wait for it. An offset already saved, by remote.unmount for a
+// remount, is kept. A failure only warns: the mount is saved, and
+// filer.remote.sync starts it from the same creation time after its wait.
+func saveMountSyncOffset(commandEnv *CommandEnv, writer io.Writer, dir string) {
+	err := saveMountSyncOffsetWith(func() (int64, error) {
+		return remote_storage.GetSyncOffset(commandEnv.option.GrpcDialOption, commandEnv.FilerAddress(), dir, commandEnv.option.FilerTokenSource)
+	}, func() (int64, error) {
+		entry, _, _, err := filer_pb.GetEntry(context.Background(), commandEnv, util.FullPath(dir))
+		if err != nil {
+			return 0, err
+		}
+		return entry.GetAttributes().GetCrtime(), nil
+	}, func(ts int64) error {
+		return remote_storage.SetSyncOffset(commandEnv.option.GrpcDialOption, commandEnv.FilerAddress(), dir, ts, commandEnv.option.FilerTokenSource)
+	}, dir)
+	if err != nil {
+		fmt.Fprintf(writer, "warning: mounted %s, but %v\n", dir, err)
+	}
+}
+
+func saveMountSyncOffsetWith(read func() (int64, error), crtime func() (int64, error), write func(ts int64) error, dir string) error {
+	saved, err := read()
+	if err != nil {
+		return fmt.Errorf("read remote.sync offset for %s: %v", dir, err)
+	}
+	if saved > 0 {
+		return nil
+	}
+	created, err := crtime()
+	if err != nil {
+		return fmt.Errorf("look up %s: %v", dir, err)
+	}
+	if created <= 0 {
+		return nil
+	}
+	if err = write(time.Unix(created, 0).UnixNano()); err != nil {
+		return fmt.Errorf("save remote.sync offset for %s: %v", dir, err)
+	}
 	return nil
 }
 
 func listExistingRemoteStorageMounts(commandEnv *CommandEnv, writer io.Writer) (mappings *remote_pb.RemoteStorageMapping, err error) {
 
 	// read current mapping
-	mappings, err = filer.ReadMountMappings(commandEnv.option.GrpcDialOption, commandEnv.FilerAddress())
+	mappings, err = filer.ReadMountMappings(commandEnv.option.GrpcDialOption, commandEnv.FilerAddress(), commandEnv.option.FilerTokenSource)
 	if err != nil {
 		return mappings, err
 	}
@@ -157,7 +202,7 @@ func ensureMountDirectory(commandEnv *CommandEnv, dir string, nonEmpty bool, rem
 		})
 		if lookupErr != nil {
 			if errors.Is(lookupErr, filer_pb.ErrNotFound) {
-				_, createErr := client.CreateEntry(context.Background(), &filer_pb.CreateEntryRequest{
+				createErr := filer_pb.CreateEntry(context.Background(), client, &filer_pb.CreateEntryRequest{
 					Directory: parent,
 					Entry: &filer_pb.Entry{
 						Name:        name,
@@ -212,7 +257,11 @@ func ensureMountDirectory(commandEnv *CommandEnv, dir string, nonEmpty bool, rem
 // if an entry has synchronized metadata but has new updates
 //
 //	entry.Attributes.Mtime * 1,000,000,000    > entry.RemoteEntry.LastLocalSyncTsNs
-func doSaveRemoteEntry(client filer_pb.SeaweedFilerClient, localDir string, existingEntry *filer_pb.Entry, remoteEntry *filer_pb.RemoteEntry) error {
+//
+// The entry is written only while the filer still holds existingEntry; stale
+// reports that it changed since it was read and nothing was written.
+func doSaveRemoteEntry(client filer_pb.SeaweedFilerClient, localDir string, existingEntry *filer_pb.Entry, remoteEntry *filer_pb.RemoteEntry) (stale bool, err error) {
+	readEntry := proto.Clone(existingEntry).(*filer_pb.Entry)
 	existingEntry.RemoteEntry = remoteEntry
 	existingEntry.Attributes.FileSize = uint64(remoteEntry.RemoteSize)
 	existingEntry.Attributes.Mtime = remoteEntry.RemoteMtime
@@ -221,12 +270,5 @@ func doSaveRemoteEntry(client filer_pb.SeaweedFilerClient, localDir string, exis
 	existingEntry.Extended = filer.MergeRemoteContentEncoding(remoteEntry, existingEntry.Extended)
 	existingEntry.Chunks = nil
 	existingEntry.Content = nil
-	_, updateErr := client.UpdateEntry(context.Background(), &filer_pb.UpdateEntryRequest{
-		Directory: localDir,
-		Entry:     existingEntry,
-	})
-	if updateErr != nil {
-		return updateErr
-	}
-	return nil
+	return updateEntryIfUnchanged(context.Background(), client, localDir, existingEntry, readEntry)
 }

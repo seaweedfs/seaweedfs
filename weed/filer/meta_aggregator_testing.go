@@ -1,6 +1,8 @@
 package filer
 
 import (
+	"time"
+
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 )
 
@@ -17,10 +19,25 @@ func (ma *MetaAggregator) TrackPeerForTesting(peer pb.ServerAddress) {
 	ma.initPeerWatermark(peer)
 }
 
+// StartPeerForTesting is TrackPeerForTesting for a peer first followed from
+// startFrom, as OnPeerUpdate records it. Test support only.
+func (ma *MetaAggregator) StartPeerForTesting(peer pb.ServerAddress, startFrom time.Time) {
+	ma.TrackPeerForTesting(peer)
+	ma.peerResumeStartFrom(peer, startFrom)
+}
+
 // ReportPeerWatermarksForTesting stands in for what a peer's stream reports:
 // its delivery watermark (events and idle heartbeats) and its flush
 // watermark. Test support only.
 func (ma *MetaAggregator) ReportPeerWatermarksForTesting(peer pb.ServerAddress, deliveredTsNs, flushedTsNs int64) {
 	ma.advancePeerWatermark(peer, deliveredTsNs)
 	ma.advancePeerFlushWatermark(peer, flushedTsNs)
+}
+
+// NotePeerStoreForTesting records whether a tracked peer runs on this filer's
+// store, as its stream does once connected. Test support only.
+func (ma *MetaAggregator) NotePeerStoreForTesting(peer pb.ServerAddress, sharesStore bool) {
+	ma.peerChansLock.Lock()
+	defer ma.peerChansLock.Unlock()
+	ma.peerSharesStore[peer] = sharesStore
 }

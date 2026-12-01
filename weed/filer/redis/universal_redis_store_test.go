@@ -108,6 +108,38 @@ func TestListDirectoryEntriesRemovesOrphanedIndexMembers(t *testing.T) {
 	}
 }
 
+// Orphaned members do not shorten the page: the listing reads on past them
+// until it has handed over limit entries.
+func TestListDirectoryEntriesFillsThePagePastOrphanedMembers(t *testing.T) {
+	store, dir := newTestStore(t)
+	ctx := context.Background()
+
+	var want []string
+	for i := 0; i < 10; i++ {
+		name := fmt.Sprintf("f%02d", i)
+		insertTestEntry(t, store, dir.Child(name))
+		if i == 1 || i == 2 {
+			if err := store.Client.Del(ctx, string(dir.Child(name))).Err(); err != nil {
+				t.Fatalf("drop value key: %v", err)
+			}
+			continue
+		}
+		want = append(want, name)
+	}
+
+	var names []string
+	lastFileName, err := store.ListDirectoryEntries(ctx, dir, "", false, 5, func(entry *filer.Entry) (bool, error) {
+		names = append(names, entry.Name())
+		return true, nil
+	})
+	if err != nil {
+		t.Fatalf("ListDirectoryEntries %s: %v", dir, err)
+	}
+	if fmt.Sprint(names) != fmt.Sprint(want[:5]) || lastFileName != want[4] {
+		t.Fatalf("listed %v up to %q, want %v up to %q", names, lastFileName, want[:5], want[4])
+	}
+}
+
 func TestRemoveOrphanedDirectoryListMemberKeepsRecreatedEntry(t *testing.T) {
 	store, dir := newTestStore(t)
 
@@ -177,5 +209,45 @@ func TestDeleteFolderChildrenRemovesTheListing(t *testing.T) {
 		t.Fatalf("exists %s: %v", dir, err)
 	} else if n != 0 {
 		t.Errorf("listing key should be removed with the children, still present")
+	}
+}
+
+// What OverwritesAtOnce declares: an InsertEntry over an existing entry
+// replaces the stored entry together with its expiry, and leaves the name
+// listed once.
+func TestInsertEntryOverAnExistingEntryReplacesIt(t *testing.T) {
+	store, dir := newTestStore(t)
+	if !store.OverwritesAtOnce() {
+		t.Fatal("OverwritesAtOnce = false")
+	}
+	ctx := context.Background()
+	path := dir.Child("replaced")
+	now := time.Now()
+	if err := store.InsertEntry(ctx, &filer.Entry{
+		FullPath: path,
+		Attr:     filer.Attr{Crtime: now, Mtime: now, Mode: 0644, TtlSec: 3600},
+	}); err != nil {
+		t.Fatalf("InsertEntry %s: %v", path, err)
+	}
+
+	if err := store.InsertEntry(ctx, &filer.Entry{
+		FullPath: path,
+		Attr:     filer.Attr{Crtime: now, Mtime: now, Mode: 0600, Inode: 4242},
+	}); err != nil {
+		t.Fatalf("InsertEntry over %s: %v", path, err)
+	}
+
+	got, err := store.FindEntry(ctx, path)
+	if err != nil || got.Attr.Inode != 4242 || got.Attr.TtlSec != 0 {
+		t.Fatalf("FindEntry = %+v, %v; want the second entry", got, err)
+	}
+	if ttl, err := store.Client.TTL(ctx, string(path)).Result(); err != nil || ttl != -1 {
+		t.Fatalf("TTL of the stored entry = %v, %v; want none left from the first entry", ttl, err)
+	}
+	if members := indexMembers(t, store, dir); len(members) != 1 || members[0] != "replaced" {
+		t.Fatalf("directory index holds %v, want [replaced]", members)
+	}
+	if names := listNames(t, store, dir); len(names) != 1 || names[0] != "replaced" {
+		t.Fatalf("listed %v, want [replaced]", names)
 	}
 }

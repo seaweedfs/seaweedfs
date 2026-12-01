@@ -1,7 +1,7 @@
 use clap::Parser;
 use std::ffi::OsString;
 use std::net::UdpSocket;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use crate::security::tls::TlsPolicy;
 
@@ -22,6 +22,15 @@ fn process_env(key: &str) -> Option<OsString> {
 
 /// `std::env::var`'s view of an [`EnvLookup`]: unset and non-UTF-8 both read
 /// as absent, exactly as `std::env::var(key).ok()` does.
+fn parse_common_names(value: &str) -> Vec<String> {
+    value
+        .split(',')
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(String::from)
+        .collect()
+}
+
 fn env_string(env: EnvLookup<'_>, key: &str) -> Option<String> {
     env(key).and_then(|value| value.into_string().ok())
 }
@@ -138,7 +147,8 @@ pub struct Cli {
     #[arg(long = "concurrentUploadLimitMB", default_value_t = 0)]
     pub concurrent_upload_limit_mb: u32,
 
-    /// Limit total concurrent download size in MB, 0 means unlimited.
+    /// Limit total concurrent download size in MB, 0 means unlimited; reads over
+    /// the limit are sent to a replica unless readMode is local.
     #[arg(long = "concurrentDownloadLimitMB", default_value_t = 0)]
     pub concurrent_download_limit_mb: u32,
 
@@ -165,7 +175,7 @@ pub struct Cli {
 
     /// Maximum numbers of volumes, count[,count]...
     /// If set to zero, the limit will be auto configured as free disk space divided by volume size.
-    #[arg(long = "max", default_value = "8")]
+    #[arg(long = "max", default_value = "10")]
     pub max: String,
 
     /// Comma separated IP addresses having write permission. No limit if empty.
@@ -178,7 +188,7 @@ pub struct Cli {
     pub min_free_space_percent: String,
 
     /// Min free disk space (value<=100 as percentage like 1, other as human readable bytes, like 10GiB).
-    /// Low disk space will mark all volumes as ReadOnly.
+    /// Low disk space will mark all volumes as ReadOnly, until free space is 1% of the disk above the limit.
     #[arg(long = "minFreeSpace", default_value = "")]
     pub min_free_space: String,
 
@@ -305,6 +315,8 @@ pub struct VolumeServerConfig {
     pub ui_enabled: bool,
     pub jwt_signing_key: Vec<u8>,
     pub jwt_signing_expires_seconds: i64,
+    pub jwt_previous_signing_key: Vec<u8>,
+    pub jwt_previous_read_signing_key: Vec<u8>,
     pub jwt_read_signing_key: Vec<u8>,
     pub jwt_read_signing_expires_seconds: i64,
     pub https_cert_file: String,
@@ -321,6 +333,7 @@ pub struct VolumeServerConfig {
     pub grpc_ca_file: String,
     pub grpc_allowed_wildcard_domain: String,
     pub grpc_volume_allowed_common_names: Vec<String>,
+    pub grpc_health_check_common_names: Vec<String>,
     pub tls_policy: TlsPolicy,
     /// Path to security.toml — stored for SIGHUP reload.
     pub security_file: String,
@@ -358,6 +371,27 @@ impl MinFreeSpace {
         match self {
             MinFreeSpace::Percent(pct) => free_bytes as f64 / total_bytes as f64 * 100.0 < *pct,
             MinFreeSpace::Bytes(min) => free_bytes < *min,
+        }
+    }
+
+    /// Go's util.MinFreeSpaceReleaseMarginPercent.
+    pub const RELEASE_MARGIN_PERCENT: u64 = 1;
+
+    /// Mirrors Go's MinFreeSpace.IsLowFrom: a location that was low stays low
+    /// until free space is RELEASE_MARGIN_PERCENT of the disk above the limit.
+    pub fn is_low_from(&self, was_low: bool, free_bytes: u64, total_bytes: u64) -> bool {
+        let low = self.is_low(free_bytes, total_bytes);
+        if !was_low || low {
+            return low;
+        }
+        match self {
+            MinFreeSpace::Percent(pct) => {
+                free_bytes as f64 / total_bytes as f64 * 100.0
+                    < *pct + Self::RELEASE_MARGIN_PERCENT as f64
+            }
+            MinFreeSpace::Bytes(min) => {
+                free_bytes < min.saturating_add(total_bytes / 100 * Self::RELEASE_MARGIN_PERCENT)
+            }
         }
     }
 
@@ -998,6 +1032,8 @@ fn resolve_config_with_env(cli: Cli, env: EnvLookup<'_>) -> VolumeServerConfig {
         ui_enabled: sec.jwt_signing_key.is_empty() || sec.access_ui,
         jwt_signing_key: sec.jwt_signing_key,
         jwt_signing_expires_seconds: sec.jwt_signing_expires,
+        jwt_previous_signing_key: sec.jwt_previous_signing_key,
+        jwt_previous_read_signing_key: sec.jwt_previous_read_signing_key,
         jwt_read_signing_key: sec.jwt_read_signing_key,
         jwt_read_signing_expires_seconds: sec.jwt_read_signing_expires,
         https_cert_file: sec.https_cert_file,
@@ -1014,6 +1050,7 @@ fn resolve_config_with_env(cli: Cli, env: EnvLookup<'_>) -> VolumeServerConfig {
         grpc_ca_file: sec.grpc_ca_file,
         grpc_allowed_wildcard_domain: sec.grpc_allowed_wildcard_domain,
         grpc_volume_allowed_common_names: sec.grpc_volume_allowed_common_names,
+        grpc_health_check_common_names: sec.grpc_health_check_common_names,
         tls_policy: sec.tls_policy,
         security_file: cli.security_file,
         allow_untrusted_remote_endpoints: cli.allow_untrusted_remote_endpoints,
@@ -1029,6 +1066,8 @@ fn default_volume_dir() -> String {
 pub struct SecurityConfig {
     pub jwt_signing_key: Vec<u8>,
     pub jwt_signing_expires: i64,
+    pub jwt_previous_signing_key: Vec<u8>,
+    pub jwt_previous_read_signing_key: Vec<u8>,
     pub jwt_read_signing_key: Vec<u8>,
     pub jwt_read_signing_expires: i64,
     pub https_cert_file: String,
@@ -1045,13 +1084,17 @@ pub struct SecurityConfig {
     pub grpc_ca_file: String,
     pub grpc_allowed_wildcard_domain: String,
     pub grpc_volume_allowed_common_names: Vec<String>,
+    pub grpc_health_check_common_names: Vec<String>,
     pub tls_policy: TlsPolicy,
     pub access_ui: bool,
+    /// The file was read; otherwise only defaults and WEED_ overrides are set.
+    pub file_read: bool,
     /// IPs from [guard] white_list in security.toml
     pub guard_white_list: Vec<String>,
+    /// `[fips] mode` as the file sets it, read like every other key here;
+    /// `WEED_FIPS_MODE` is applied by `seaweed_common::fips::resolve`.
+    pub fips_mode: Option<String>,
 }
-
-const SECURITY_CONFIG_FILE_NAME: &str = "security.toml";
 
 /// Parse a security.toml file to extract JWT signing keys and TLS configuration.
 /// Format:
@@ -1125,6 +1168,7 @@ fn parse_security_config_with_env(path: &str, env: EnvLookup<'_>) -> SecurityCon
         Tls,
         Guard,
         Access,
+        Fips,
     }
 
     let mut section = Section::None;
@@ -1134,53 +1178,30 @@ fn parse_security_config_with_env(path: &str, env: EnvLookup<'_>) -> SecurityCon
         if trimmed.starts_with('#') || trimmed.is_empty() {
             continue;
         }
-        if trimmed == "[jwt.signing.read]" {
-            section = Section::JwtSigningRead;
-            continue;
-        }
-        if trimmed == "[jwt.signing]" {
-            section = Section::JwtSigning;
-            continue;
-        }
-        if trimmed == "[https.client]" {
-            section = Section::HttpsClient;
-            continue;
-        }
-        if trimmed == "[grpc]" {
-            section = Section::Grpc;
-            continue;
-        }
-        if trimmed == "[https.volume]" {
-            section = Section::HttpsVolume;
-            continue;
-        }
-        if trimmed == "[grpc.volume]" {
-            section = Section::GrpcVolume;
-            continue;
-        }
-        if trimmed == "[tls]" {
-            section = Section::Tls;
-            continue;
-        }
-        if trimmed == "[guard]" {
-            section = Section::Guard;
-            continue;
-        }
-        if trimmed == "[access]" {
-            section = Section::Access;
-            continue;
-        }
-        if trimmed.starts_with('[') {
-            section = Section::None;
+        if let Some(header) = section_header(trimmed) {
+            section = match header {
+                "[jwt.signing.read]" => Section::JwtSigningRead,
+                "[jwt.signing]" => Section::JwtSigning,
+                "[https.client]" => Section::HttpsClient,
+                "[grpc]" => Section::Grpc,
+                "[https.volume]" => Section::HttpsVolume,
+                "[grpc.volume]" => Section::GrpcVolume,
+                "[tls]" => Section::Tls,
+                "[guard]" => Section::Guard,
+                "[access]" => Section::Access,
+                "[fips]" => Section::Fips,
+                _ => Section::None,
+            };
             continue;
         }
 
         if let Some((key, value)) = trimmed.split_once('=') {
             let key = key.trim();
-            let value = value.trim().trim_matches('"');
+            let value: &str = &toml_value_text(value);
             match section {
                 Section::JwtSigningRead => match key {
                     "key" => cfg.jwt_read_signing_key = value.as_bytes().to_vec(),
+                    "previous_key" => cfg.jwt_previous_read_signing_key = value.as_bytes().to_vec(),
                     "expires_after_seconds" => {
                         cfg.jwt_read_signing_expires = value.parse().unwrap_or(60)
                     }
@@ -1188,6 +1209,7 @@ fn parse_security_config_with_env(path: &str, env: EnvLookup<'_>) -> SecurityCon
                 },
                 Section::JwtSigning => match key {
                     "key" => cfg.jwt_signing_key = value.as_bytes().to_vec(),
+                    "previous_key" => cfg.jwt_previous_signing_key = value.as_bytes().to_vec(),
                     "expires_after_seconds" => {
                         cfg.jwt_signing_expires = value.parse().unwrap_or(10)
                     }
@@ -1204,6 +1226,9 @@ fn parse_security_config_with_env(path: &str, env: EnvLookup<'_>) -> SecurityCon
                     "ca" => cfg.grpc_ca_file = value.to_string(),
                     "allowed_wildcard_domain" => {
                         cfg.grpc_allowed_wildcard_domain = value.to_string()
+                    }
+                    "health_check_commonNames" => {
+                        cfg.grpc_health_check_common_names = parse_common_names(value)
                     }
                     _ => {}
                 },
@@ -1245,6 +1270,11 @@ fn parse_security_config_with_env(path: &str, env: EnvLookup<'_>) -> SecurityCon
                         cfg.access_ui = value.parse().unwrap_or(false)
                     }
                 }
+                Section::Fips => {
+                    if key == "mode" {
+                        cfg.fips_mode = Some(value.to_string())
+                    }
+                }
                 Section::None => {}
             }
         }
@@ -1263,8 +1293,83 @@ fn parse_security_config_with_env(path: &str, env: EnvLookup<'_>) -> SecurityCon
     // prefix WEED_, uppercase, replace . with _).
     // e.g. WEED_JWT_SIGNING_KEY overrides [jwt.signing] key
     apply_env_overrides(&mut cfg, env);
+    cfg.file_read = true;
 
     cfg
+}
+
+/// The table header on a trimmed security.toml line, without the trailing
+/// comment TOML allows after it (`[fips] # policy` is `[fips]`), or `None`
+/// when the line is not a header. None of the sections read here has a `#`
+/// in its name.
+fn section_header(trimmed: &str) -> Option<&str> {
+    if !trimmed.starts_with('[') {
+        return None;
+    }
+    let header = trimmed
+        .split_once('#')
+        .map_or(trimmed, |(header, _)| header);
+    Some(header.trim_end())
+}
+
+/// Reads the right-hand side of `key = value` the way TOML (and so Go) does:
+/// escapes decoded, literal strings kept as written, a trailing comment
+/// dropped. Text TOML rejects keeps the plain quote trimming.
+fn toml_value_text(raw: &str) -> String {
+    match format!("v = {raw}").parse::<toml::Table>() {
+        Ok(mut table) => match table.remove("v") {
+            Some(toml::Value::String(text)) => text,
+            Some(other) => other.to_string(),
+            None => String::new(),
+        },
+        Err(_) => raw.trim().trim_matches('"').to_string(),
+    }
+}
+
+/// The FIPS mode this volume server runs in: `WEED_FIPS_MODE`, else
+/// `fips.mode` in the security.toml `--securityFile` names or the search
+/// finds, read by the same loader as the JWT keys, else off. A file that
+/// exists but cannot be read is an error, since it may set the mode.
+pub fn resolve_fips_setting(
+    security_file: &str,
+) -> Result<seaweed_common::fips::Setting, seaweed_common::fips::FipsModeError> {
+    resolve_fips_setting_with_env(security_file, &process_env)
+}
+
+fn resolve_fips_setting_with_env(
+    security_file: &str,
+    env: EnvLookup<'_>,
+) -> Result<seaweed_common::fips::Setting, seaweed_common::fips::FipsModeError> {
+    let path = resolve_security_config_path(security_file, env).filter(|p| p.exists());
+    let Some(path) = path else {
+        return seaweed_common::fips::resolve(None, None, env);
+    };
+    if let Err(e) = std::fs::read_to_string(&path) {
+        return Err(seaweed_common::fips::FipsModeError::File {
+            path,
+            reason: e.to_string(),
+        });
+    }
+    let parsed = parse_security_config_with_env(&path.to_string_lossy(), env);
+    fips_setting_from_parsed(path, &parsed, env)
+}
+
+/// The FIPS mode `parsed`, the security.toml at `path`, sets with `env`
+/// applied. A parse that could not read the file is an error like the first
+/// read, so a file that stops being readable between the two reads cannot
+/// leave the mode off.
+fn fips_setting_from_parsed(
+    path: PathBuf,
+    parsed: &SecurityConfig,
+    env: EnvLookup<'_>,
+) -> Result<seaweed_common::fips::Setting, seaweed_common::fips::FipsModeError> {
+    if !parsed.file_read {
+        return Err(seaweed_common::fips::FipsModeError::File {
+            path,
+            reason: "could not be read".to_string(),
+        });
+    }
+    seaweed_common::fips::resolve(Some(&path), parsed.fips_mode.as_deref(), env)
 }
 
 fn resolve_security_config_path(path: &str, env: EnvLookup<'_>) -> Option<PathBuf> {
@@ -1272,39 +1377,10 @@ fn resolve_security_config_path(path: &str, env: EnvLookup<'_>) -> Option<PathBu
         return Some(PathBuf::from(path));
     }
 
-    default_security_config_candidates(
+    seaweed_common::security_config::find(
         std::env::current_dir().ok().as_deref(),
-        home_dir_from_env(env).as_deref(),
+        seaweed_common::security_config::home_dir(env).as_deref(),
     )
-    .into_iter()
-    .find(|candidate| candidate.is_file())
-}
-
-fn default_security_config_candidates(
-    current_dir: Option<&Path>,
-    home_dir: Option<&Path>,
-) -> Vec<PathBuf> {
-    let mut candidates = Vec::new();
-    if let Some(dir) = current_dir {
-        candidates.push(dir.join(SECURITY_CONFIG_FILE_NAME));
-    }
-    if let Some(home) = home_dir {
-        candidates.push(home.join(".seaweedfs").join(SECURITY_CONFIG_FILE_NAME));
-    }
-    candidates.push(PathBuf::from("/usr/local/etc/seaweedfs").join(SECURITY_CONFIG_FILE_NAME));
-    candidates.push(PathBuf::from("/etc/seaweedfs").join(SECURITY_CONFIG_FILE_NAME));
-    candidates
-}
-
-fn home_dir_from_env(env: EnvLookup<'_>) -> Option<PathBuf> {
-    env("HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| {
-            env("USERPROFILE")
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from)
-        })
 }
 
 /// Apply WEED_ environment variable overrides to a SecurityConfig.
@@ -1315,6 +1391,12 @@ fn apply_env_overrides(cfg: &mut SecurityConfig, env: EnvLookup<'_>) {
     }
     if let Some(v) = env_string(env, "WEED_JWT_SIGNING_EXPIRES_AFTER_SECONDS") {
         cfg.jwt_signing_expires = v.parse().unwrap_or(cfg.jwt_signing_expires);
+    }
+    if let Some(v) = env_string(env, "WEED_JWT_SIGNING_PREVIOUS_KEY") {
+        cfg.jwt_previous_signing_key = v.into_bytes();
+    }
+    if let Some(v) = env_string(env, "WEED_JWT_SIGNING_READ_PREVIOUS_KEY") {
+        cfg.jwt_previous_read_signing_key = v.into_bytes();
     }
     if let Some(v) = env_string(env, "WEED_JWT_SIGNING_READ_KEY") {
         cfg.jwt_read_signing_key = v.into_bytes();
@@ -1366,6 +1448,9 @@ fn apply_env_overrides(cfg: &mut SecurityConfig, env: EnvLookup<'_>) {
     if let Some(v) = env_string(env, "WEED_GRPC_VOLUME_ALLOWED_COMMONNAMES") {
         cfg.grpc_volume_allowed_common_names = v.split(',').map(|name| name.to_string()).collect();
     }
+    if let Some(v) = env_string(env, "WEED_GRPC_HEALTH_CHECK_COMMONNAMES") {
+        cfg.grpc_health_check_common_names = parse_common_names(&v);
+    }
     if let Some(v) = env_string(env, "WEED_TLS_MIN_VERSION") {
         cfg.tls_policy.min_version = v;
     }
@@ -1403,7 +1488,9 @@ fn detect_host_address() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use seaweed_common::security_config::SECURITY_CONFIG_FILE_NAME;
     use std::collections::HashMap;
+    use std::path::Path;
     use std::sync::{Mutex, MutexGuard, OnceLock};
 
     /// Serialises the tests that move the process working directory against
@@ -1649,6 +1736,46 @@ mod tests {
                 result
             );
         }
+    }
+
+    #[test]
+    fn test_min_free_space_is_low_from_holds_until_margin() {
+        let pct = MinFreeSpace::Percent(7.0);
+        let total = 10_000u64;
+        for (was_low, free, want) in [
+            (false, 699, true),
+            (false, 702, false),
+            (true, 702, true),
+            (true, 799, true),
+            (true, 800, false),
+            (false, 799, false),
+        ] {
+            assert_eq!(
+                pct.is_low_from(was_low, free, total),
+                want,
+                "percent was_low={was_low} free={free}"
+            );
+        }
+
+        let gib = 1u64 << 30;
+        let bytes = MinFreeSpace::Bytes(70 * gib);
+        let total = 1000 * gib;
+        for (was_low, free, want) in [
+            (false, 70 * gib - 1, true),
+            (false, 70 * gib, false),
+            (true, 70 * gib + 1, true),
+            (true, 80 * gib - 1, true),
+            (true, 80 * gib, false),
+        ] {
+            assert_eq!(
+                bytes.is_low_from(was_low, free, total),
+                want,
+                "bytes was_low={was_low} free={free}"
+            );
+        }
+
+        let near_max = MinFreeSpace::Bytes(u64::MAX - 1);
+        assert!(near_max.is_low_from(true, u64::MAX - 1, u64::MAX));
     }
 
     #[test]
@@ -1898,6 +2025,34 @@ ui = true
     }
 
     #[test]
+    fn test_parse_security_config_reads_toml_strings() {
+        for (encoded, expected) in [
+            (r#""plain""#, "plain"),
+            (r#""key\n""#, "key\n"),
+            (r#""quote\"slash\\tab\t""#, "quote\"slash\\tab\t"),
+            (r#""key""#, "key"),
+            ("'literal\\key'", "literal\\key"),
+            (r#""key" # comment"#, "key"),
+            (r#""YWJj==""#, "YWJj=="),
+            ("unquoted", "unquoted"),
+        ] {
+            let tmp = tempfile::NamedTempFile::new().unwrap();
+            std::fs::write(
+                tmp.path(),
+                format!(
+                    "[jwt.signing]\nkey = {encoded}\n\n[jwt.signing.read]\nkey = {encoded}\n\
+                     expires_after_seconds = 30 # seconds\n"
+                ),
+            )
+            .unwrap();
+            let cfg = parse_security_config_with_env(tmp.path().to_str().unwrap(), &|_| None);
+            assert_eq!(cfg.jwt_signing_key, expected.as_bytes(), "{encoded}");
+            assert_eq!(cfg.jwt_read_signing_key, expected.as_bytes(), "{encoded}");
+            assert_eq!(cfg.jwt_read_signing_expires, 30, "{encoded}");
+        }
+    }
+
+    #[test]
     fn test_parse_security_config_discovers_current_directory_default() {
         let _guard = process_state_lock();
         let tmp = tempfile::TempDir::new().unwrap();
@@ -1995,6 +2150,7 @@ client_key = "/etc/seaweedfs/volume-client-key.pem"
             r#"
 [grpc]
 allowed_wildcard_domain = ".example.com"
+health_check_commonNames = "blackbox, ,probe"
 
 [grpc.volume]
 allowed_commonNames = "volume-a.internal,volume-b.internal"
@@ -2010,6 +2166,10 @@ allowed_commonNames = "volume-a.internal,volume-b.internal"
                 String::from("volume-a.internal"),
                 String::from("volume-b.internal")
             ]
+        );
+        assert_eq!(
+            cfg.grpc_health_check_common_names,
+            vec![String::from("blackbox"), String::from("probe")]
         );
     }
 
@@ -2161,6 +2321,142 @@ cipher_suites = "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256"
         let env = fake_env(&[("WEED_JWT_SIGNING_KEY", "env-secret")]);
         let cfg = parse_security_config_with_env("", &env);
         assert_eq!(cfg.jwt_signing_key, b"env-secret");
+    }
+
+    #[test]
+    fn test_previous_signing_keys_from_file_and_env() {
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(
+            tmp.path(),
+            r#"
+[jwt.signing]
+key = "write-new"
+previous_key = "write-old"
+[jwt.signing.read]
+key = "read-new"
+previous_key = "read-old"
+"#,
+        )
+        .unwrap();
+        let path = tmp.path().to_str().unwrap();
+
+        let cfg = parse_security_config_with_env(path, &fake_env(&[]));
+        assert_eq!(cfg.jwt_previous_signing_key, b"write-old");
+        assert_eq!(cfg.jwt_previous_read_signing_key, b"read-old");
+
+        let env = fake_env(&[
+            ("WEED_JWT_SIGNING_PREVIOUS_KEY", "env-write-old"),
+            ("WEED_JWT_SIGNING_READ_PREVIOUS_KEY", "env-read-old"),
+        ]);
+        let cfg = parse_security_config_with_env(path, &env);
+        assert_eq!(cfg.jwt_previous_signing_key, b"env-write-old");
+        assert_eq!(cfg.jwt_previous_read_signing_key, b"env-read-old");
+    }
+
+    #[test]
+    fn test_security_config_file_read() {
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(tmp.path(), "[jwt.signing]\nkey = \"secret\"\n").unwrap();
+        let path = tmp.path().to_str().unwrap().to_string();
+        assert!(parse_security_config_with_env(&path, &fake_env(&[])).file_read);
+
+        drop(tmp);
+        let env = fake_env(&[("WEED_JWT_SIGNING_KEY", "env-secret")]);
+        let cfg = parse_security_config_with_env(&path, &env);
+        assert!(!cfg.file_read);
+        assert_eq!(cfg.jwt_signing_key, b"env-secret");
+    }
+
+    #[test]
+    fn test_fips_mode_from_the_security_file_and_env() {
+        use seaweed_common::fips::FipsMode;
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(tmp.path(), "[fips]\nmode = \"on\"\n").unwrap();
+        let path = tmp.path().to_str().unwrap();
+
+        let setting = resolve_fips_setting_with_env(path, &fake_env(&[])).unwrap();
+        assert_eq!(setting.mode, FipsMode::On);
+        let env = fake_env(&[("WEED_FIPS_MODE", "strict")]);
+        let setting = resolve_fips_setting_with_env(path, &env).unwrap();
+        assert_eq!(setting.mode, FipsMode::Strict);
+        let env = fake_env(&[("WEED_FIPS_MODE", "only")]);
+        assert!(resolve_fips_setting_with_env(path, &env).is_err());
+
+        std::fs::write(tmp.path(), "[jwt.signing]\nkey = \"secret\"\n").unwrap();
+        let setting = resolve_fips_setting_with_env(path, &fake_env(&[])).unwrap();
+        assert_eq!(setting.mode, FipsMode::Off);
+    }
+
+    #[test]
+    fn test_fips_mode_is_read_with_the_jwt_keys_from_a_lenient_file() {
+        use seaweed_common::fips::FipsMode;
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        let text = "[fips]\nmode = \"on\"\n[jwt.signing]\nkey = unquoted-secret\n";
+        std::fs::write(tmp.path(), text).unwrap();
+        let path = tmp.path().to_str().unwrap();
+        assert!(text.parse::<toml::Table>().is_err(), "not TOML");
+        let cfg = parse_security_config_with_env(path, &fake_env(&[]));
+        assert_eq!(cfg.jwt_signing_key, b"unquoted-secret");
+        let setting = resolve_fips_setting_with_env(path, &fake_env(&[])).unwrap();
+        assert_eq!(setting.mode, FipsMode::On);
+
+        std::fs::write(tmp.path(), "[fips]\nmode = [\"strict\"]\n").unwrap();
+        assert!(resolve_fips_setting_with_env(path, &fake_env(&[])).is_err());
+    }
+
+    #[test]
+    fn test_section_headers_with_a_trailing_comment() {
+        use seaweed_common::fips::FipsMode;
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        let text = "[fips] # deployment policy\nmode = \"on\"\n\
+                    [jwt.signing]   # comment\nkey = \"secret\"\n\
+                    [other] # not read\nkey = \"ignored\"\n";
+        std::fs::write(tmp.path(), text).unwrap();
+        let path = tmp.path().to_str().unwrap();
+        assert!(text.parse::<toml::Table>().is_ok(), "TOML, as Go reads it");
+
+        let cfg = parse_security_config_with_env(path, &fake_env(&[]));
+        assert_eq!(cfg.fips_mode.as_deref(), Some("on"));
+        assert_eq!(cfg.jwt_signing_key, b"secret");
+        let setting = resolve_fips_setting_with_env(path, &fake_env(&[])).unwrap();
+        assert_eq!(setting.mode, FipsMode::On);
+    }
+
+    #[test]
+    fn test_fips_mode_refuses_a_security_file_it_cannot_read() {
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(tmp.path(), b"[fips]\nmode = \"on\"\n\xff\xfe\n").unwrap();
+        let path = tmp.path().to_str().unwrap();
+        let err = resolve_fips_setting_with_env(path, &fake_env(&[])).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("cannot tell whether it sets fips.mode"),
+            "{err}"
+        );
+        let missing = format!("{path}.missing");
+        let setting = resolve_fips_setting_with_env(&missing, &fake_env(&[])).unwrap();
+        assert_eq!(setting.mode, seaweed_common::fips::FipsMode::Off);
+    }
+
+    #[test]
+    fn test_fips_mode_refuses_a_parse_that_did_not_read_the_file() {
+        use seaweed_common::fips::FipsMode;
+        let path = PathBuf::from("/etc/seaweedfs/security.toml");
+        let unread = SecurityConfig::default();
+        let err = fips_setting_from_parsed(path.clone(), &unread, &fake_env(&[])).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("could not be read; cannot tell whether it sets fips.mode"),
+            "{err}"
+        );
+
+        let read = SecurityConfig {
+            file_read: true,
+            fips_mode: Some("on".to_string()),
+            ..SecurityConfig::default()
+        };
+        let setting = fips_setting_from_parsed(path, &read, &fake_env(&[])).unwrap();
+        assert_eq!(setting.mode, FipsMode::On);
     }
 
     #[test]

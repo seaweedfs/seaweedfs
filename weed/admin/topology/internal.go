@@ -64,6 +64,13 @@ func (at *ActiveTopology) assignTaskToDisk(task *taskState) {
 	}
 }
 
+// inMaintenanceUnsafe reports whether the disk's volume server is in
+// maintenance mode. Such a server refuses new data, so it is a source only.
+func (at *ActiveTopology) inMaintenanceUnsafe(disk *activeDisk) bool {
+	node := at.nodes[disk.NodeID]
+	return node != nil && node.nodeInfo.GetMaintenance()
+}
+
 // isDiskAvailable checks if a disk can accept new tasks. Per-volume safety is
 // enforced by HasAnyTask at detection time, so cross-type tasks on the same
 // disk are intentionally not considered conflicting (see #9147).

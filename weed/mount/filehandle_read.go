@@ -2,6 +2,7 @@ package mount
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 
@@ -10,7 +11,10 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 )
+
+var errNativeSSERead = errors.New("native mount cannot decrypt S3 server-side encrypted data")
 
 func (fh *FileHandle) lockForRead(startOffset int64, size int) {
 	fh.dirtyPages.LockForRead(startOffset, startOffset+int64(size))
@@ -19,9 +23,8 @@ func (fh *FileHandle) unlockForRead(startOffset int64, size int) {
 	fh.dirtyPages.UnlockForRead(startOffset, startOffset+int64(size))
 }
 
-func (fh *FileHandle) readFromDirtyPages(buff []byte, startOffset int64, tsNs int64) (maxStop int64) {
-	maxStop = fh.dirtyPages.ReadDirtyDataAt(buff, startOffset, tsNs)
-	return
+func (fh *FileHandle) readFromDirtyPages(buff []byte, startOffset int64, tsNs int64) (maxStop int64, err error) {
+	return fh.dirtyPages.ReadDirtyDataAt(buff, startOffset, tsNs)
 }
 
 func (fh *FileHandle) readFromChunks(buff []byte, offset int64) (int64, int64, error) {
@@ -62,6 +65,18 @@ func (fh *FileHandle) readFromChunksWithContext(ctx context.Context, buff []byte
 	if fileSize == 0 {
 		fileSize = int64(filer.FileSize(pbEntry))
 	}
+	if sse := entry.sseTypeLocked(); sse != filer_pb.SSEType_NONE {
+		reader := fh.wfs.option.SSES3Reader
+		if sse != filer_pb.SSEType_SSE_S3 || reader == nil {
+			entry.RUnlock()
+			return 0, 0, errNativeSSERead
+		}
+		etag := sseObjectETag(pbEntry)
+		version := string(pbEntry.GetExtended()[s3_constants.ExtVersionIdKey])
+		entry.RUnlock()
+		n, err := reader.readAt(ctx, string(fileFullPath), etag, version, fileSize, buff, offset)
+		return n, 0, err
+	}
 	content := pbEntry.Content
 	chunks := pbEntry.Chunks
 	entry.RUnlock()
@@ -100,9 +115,10 @@ func (fh *FileHandle) readFromChunksWithContext(ctx context.Context, buff []byte
 	}
 
 	// Fall back to normal chunk reading
+	fh.refreshChunkView()
 	totalRead, ts, err := fh.entryChunkGroup.ReadDataAt(ctx, fileSize, buff, offset)
 
-	if err != nil && err != io.EOF {
+	if err != nil && err != io.EOF && ctx.Err() == nil {
 		glog.Errorf("file handle read %s: %v", fileFullPath, err)
 	}
 

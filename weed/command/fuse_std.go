@@ -7,6 +7,7 @@ import (
 	"math"
 	"os"
 	"os/signal"
+	"runtime"
 	"strconv"
 	"strings"
 	"syscall"
@@ -124,6 +125,8 @@ func runFuse(cmd *Command, args []string) bool {
 			mountOptions.filer = &parameter.value
 		case "filer.path":
 			mountOptions.filerMountRootPath = &parameter.value
+		case "filer.tokenFile":
+			mountOptions.filerTokenFile = &parameter.value
 		case "volumeName":
 			mountOptions.volumeName = &parameter.value
 		case "dirAutoCreate":
@@ -190,6 +193,8 @@ func runFuse(cmd *Command, args []string) bool {
 			}
 		case "cacheDirWrite":
 			mountOptions.cacheDirForWrite = &parameter.value
+		case "cacheMinFreeSpace":
+			mountOptions.cacheMinFreeSpace = &parameter.value
 		case "writeBufferSizeMB":
 			if parsed, err := strconv.ParseInt(parameter.value, 0, 64); err == nil {
 				mountOptions.writeBufferSizeMB = &parsed
@@ -212,8 +217,26 @@ func runFuse(cmd *Command, args []string) bool {
 			} else {
 				panic(fmt.Errorf("nonempty: %s", err))
 			}
+		case "defaultPermissions":
+			if parsed, err := strconv.ParseBool(parameter.value); err == nil {
+				mountOptions.defaultPermissions = &parsed
+			} else {
+				panic(fmt.Errorf("defaultPermissions: %s", err))
+			}
+		case "idmap":
+			if parsed, err := strconv.ParseBool(parameter.value); err == nil {
+				mountOptions.idmap = &parsed
+			} else {
+				panic(fmt.Errorf("idmap: %s", err))
+			}
 		case "volumeServerAccess":
 			mountOptions.volumeServerAccess = &parameter.value
+		case "sseS3Read":
+			if parsed, err := strconv.ParseBool(parameter.value); err == nil {
+				mountOptions.sseS3Read = &parsed
+			} else {
+				panic(fmt.Errorf("sseS3Read: %s", err))
+			}
 		case "map.uid":
 			mountOptions.uidMap = &parameter.value
 		case "map.gid":
@@ -253,6 +276,13 @@ func runFuse(cmd *Command, args []string) bool {
 				mountOptions.writebackCache = &parsed
 			} else {
 				fmt.Fprintf(os.Stderr, "failed to parse 'writebackCache' value %q: %v\n", parameter.value, err)
+				return false
+			}
+		case "concurrentWriteMerge":
+			if parsed, err := strconv.ParseBool(parameter.value); err == nil {
+				mountOptions.concurrentWriteMerge = &parsed
+			} else {
+				fmt.Fprintf(os.Stderr, "failed to parse 'concurrentWriteMerge' value %q: %v\n", parameter.value, err)
 				return false
 			}
 		case "asyncDio":
@@ -297,6 +327,15 @@ func runFuse(cmd *Command, args []string) bool {
 			}
 			mountOptions.extraOptions = append(mountOptions.extraOptions, t)
 		}
+	}
+
+	if err := checkIdmap(runtime.GOOS, *mountOptions.idmap, *mountOptions.defaultPermissions); err != nil {
+		panic(err)
+	}
+	// The child checks it as well, but by then the parent only waits for
+	// its signal, so a bad value has to fail here.
+	if _, err := parseCacheMinFreeSpace(&mountOptions); err != nil {
+		panic(err)
 	}
 
 	util_http.InitGlobalHttpClient()
@@ -345,6 +384,8 @@ func runFuse(cmd *Command, args []string) bool {
 			panic(fmt.Errorf("setenv: %s", err))
 		}
 	}
+
+	util.LogTransparentHugePages()
 
 	// just call "weed mount" command
 	return runMount(cmdMount, []string{})

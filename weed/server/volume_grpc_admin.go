@@ -41,6 +41,9 @@ import (
 // allow-all branch in IsWhiteListed accepts them, with a whitelist they're
 // denied as expected.
 //
+// Callers on the local gRPC socket of weed server/mini are processes on this
+// host, such as the in-process master allocating volumes.
+//
 // Failed authorization attempts are logged so an operator running with a
 // configured whitelist can spot misconfigured callers and probe attempts.
 func (vs *VolumeServer) checkGrpcAdminAuth(ctx context.Context) error {
@@ -53,6 +56,9 @@ func (vs *VolumeServer) checkGrpcAdminAuth(ctx context.Context) error {
 		// who the caller is, deny.
 		glog.V(0).Infof("gRPC admin auth failed: no peer info")
 		return status.Error(codes.PermissionDenied, "no peer info")
+	}
+	if _, ok := pr.Addr.(*net.UnixAddr); ok {
+		return nil
 	}
 	addr := pr.Addr.String()
 	var host string
@@ -94,6 +100,9 @@ func (vs *VolumeServer) AllocateVolume(ctx context.Context, req *volume_server_p
 	resp := &volume_server_pb.AllocateVolumeResponse{}
 
 	if err := vs.checkGrpcAdminAuth(ctx); err != nil {
+		return resp, err
+	}
+	if err := checkVolumeCollection(req.Collection); err != nil {
 		return resp, err
 	}
 
@@ -138,6 +147,9 @@ func (vs *VolumeServer) VolumeMount(ctx context.Context, req *volume_server_pb.V
 	resp := &volume_server_pb.VolumeMountResponse{}
 
 	if err := vs.checkGrpcAdminAuth(ctx); err != nil {
+		return resp, err
+	}
+	if err := checkVolumeCollection(req.GetCollection()); err != nil {
 		return resp, err
 	}
 
@@ -236,6 +248,11 @@ func (vs *VolumeServer) VolumeDelete(ctx context.Context, req *volume_server_pb.
 	defer guard.Unlock()
 	if guard.copying {
 		return resp, status.Errorf(codes.Unavailable, "volume %d is being copied", req.VolumeId)
+	}
+	// Match the Rust server, which drops a cancelled RPC before it runs.
+	if err := ctx.Err(); err != nil {
+		glog.Warningf("volume delete %v not started: %v", req, err)
+		return resp, status.FromContextError(err).Err()
 	}
 
 	err := vs.store.DeleteVolume(needle.VolumeId(req.VolumeId), req.OnlyEmpty, req.OnlyGarbage, req.KeepRemoteData)

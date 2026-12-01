@@ -4,14 +4,19 @@ import (
 	"sync"
 	"time"
 
+	lru "github.com/hashicorp/golang-lru/v2"
 	"github.com/seaweedfs/go-fuse/v2/fuse"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
+const nfsExportForgottenInodes = 1 << 16
+
 type InodeToPath struct {
 	sync.RWMutex
 	nextInodeId     uint64
+	forgotten       *lru.Cache[uint64, util.FullPath]
+	forgottenInodes map[util.FullPath]uint64
 	cacheMetaTtlSec time.Duration
 	inode2path      map[uint64]*InodeEntry
 	path2inode      map[util.FullPath]uint64
@@ -170,6 +175,41 @@ func NewInodeToPath(root util.FullPath, ttlSec int) *InodeToPath {
 	return t
 }
 
+// RetainForgotten keeps the paths of the last n inodes the kernel forgot, so a
+// file handle it decodes after evicting the inode can still be resolved.
+func (i *InodeToPath) RetainForgotten(n int) {
+	i.forgottenInodes = make(map[util.FullPath]uint64)
+	i.forgotten, _ = lru.NewWithEvict(n, func(inode uint64, path util.FullPath) {
+		if i.forgottenInodes[path] == inode {
+			delete(i.forgottenInodes, path)
+		}
+	})
+}
+
+// moveForgotten keeps a forgotten inode's retained path current across a
+// rename, reporting whether it moved one. Requires the table lock.
+func (i *InodeToPath) moveForgotten(sourcePath, targetPath util.FullPath) bool {
+	inode, found := i.forgottenInodes[sourcePath]
+	if !found {
+		return false
+	}
+	delete(i.forgottenInodes, sourcePath)
+	if path, retained := i.forgotten.Peek(inode); !retained || path != sourcePath {
+		return false
+	}
+	i.forgotten.Add(inode, targetPath)
+	i.forgottenInodes[targetPath] = inode
+	return true
+}
+
+// GetForgottenPath returns the path of an inode the kernel forgot, if retained.
+func (i *InodeToPath) GetForgottenPath(inode uint64) (util.FullPath, bool) {
+	if i.forgotten == nil {
+		return "", false
+	}
+	return i.forgotten.Get(inode)
+}
+
 // EnsurePath make sure the full path is tracked, used by symlink.
 func (i *InodeToPath) EnsurePath(path util.FullPath, isDirectory bool) bool {
 	dir, _ := path.DirAndName()
@@ -201,9 +241,13 @@ func (i *InodeToPath) Lookup(path util.FullPath, unixTime int64, isDirectory boo
 	}
 	i.path2inode[path] = inode
 
-	if _, found := i.inode2path[inode]; found {
+	if ie, known := i.inode2path[inode]; known {
+		// Another name of a hard link the table already holds.
+		if !found {
+			ie.addPath(path)
+		}
 		if isLookup {
-			i.inode2path[inode].nlookup++
+			ie.nlookup++
 		}
 	} else {
 		nlookup := uint64(0)
@@ -217,9 +261,42 @@ func (i *InodeToPath) Lookup(path util.FullPath, unixTime int64, isDirectory boo
 		if isDirectory {
 			i.setDirState(inode, &dirState{path: path})
 		}
+		if i.forgotten != nil {
+			i.forgotten.Remove(inode)
+		}
 	}
 
 	return inode
+}
+
+// LookupHandle takes a lookup reference on inode, the node id of a file handle
+// being decoded, entering it at path when it was forgotten. It reports false,
+// changing nothing, when the inode is forgotten and path is no longer its
+// retained path or now names another inode.
+func (i *InodeToPath) LookupHandle(path util.FullPath, inode uint64, isDirectory bool) bool {
+	i.Lock()
+	defer i.Unlock()
+	if ie, known := i.inode2path[inode]; known {
+		ie.nlookup++
+		return true
+	}
+	if i.forgotten != nil {
+		if retained, found := i.forgotten.Peek(inode); !found || retained != path {
+			return false
+		}
+	}
+	if current, taken := i.path2inode[path]; taken && current != inode {
+		return false
+	}
+	i.path2inode[path] = inode
+	i.inode2path[inode] = &InodeEntry{path: path, nlookup: 1}
+	if isDirectory {
+		i.setDirState(inode, &dirState{path: path})
+	}
+	if i.forgotten != nil {
+		i.forgotten.Remove(inode)
+	}
+	return true
 }
 
 // IncrementNlookup takes one more reference on an inode already in the table,
@@ -259,7 +336,7 @@ func (i *InodeToPath) AllocateInode(path util.FullPath, unixTime int64) uint64 {
 	defer i.Unlock()
 	inode := path.AsInode(unixTime)
 	for _, found := i.inode2path[inode]; found; inode++ {
-		_, found = i.inode2path[inode]
+		_, found = i.inode2path[inode+1]
 	}
 	return inode
 }
@@ -462,6 +539,17 @@ func (i *InodeToPath) HasInode(inode uint64) bool {
 	return found
 }
 
+// DirectoryInodes returns the inodes of the directories the kernel holds.
+func (i *InodeToPath) DirectoryInodes() []uint64 {
+	i.RLock()
+	defer i.RUnlock()
+	inodes := make([]uint64, 0, len(i.dirStates))
+	for inode := range i.dirStates {
+		inodes = append(inodes, inode)
+	}
+	return inodes
+}
+
 func (i *InodeToPath) InvalidateAllChildrenCache() {
 	i.Lock()
 	defer i.Unlock()
@@ -603,6 +691,22 @@ func (i *InodeToPath) AddPath(inode uint64, path util.FullPath) {
 	}
 }
 
+// RemovePathOf takes path away from inode when the path is still the inode's,
+// and reports whether it was. Checked and removed under one lock: a rename on
+// this mount may have given the path to another inode since the caller looked,
+// and that mapping is not the caller's to drop.
+func (i *InodeToPath) RemovePathOf(inode uint64, path util.FullPath) bool {
+	i.Lock()
+	defer i.Unlock()
+	if current, found := i.path2inode[path]; !found || current != inode {
+		return false
+	}
+	delete(i.path2inode, path)
+	i.dropDirPath(inode)
+	i.removePathFromInode2Path(inode, path)
+	return true
+}
+
 // RemovePath drops the name. onStillReferenced, if given, runs under the
 // table's lock when the kernel still holds lookup references to the inode:
 // such an inode keeps receiving requests until the final forget, and holding
@@ -625,6 +729,48 @@ func (i *InodeToPath) RemovePath(path util.FullPath, onStillReferenced func(inod
 	delete(i.wasCachedDirs, path)
 }
 
+// RemoveAlias drops a name only while its inode keeps another one, returning
+// the inode's primary path afterwards. A sole name stays for a delayed rename
+// to move.
+func (i *InodeToPath) RemoveAlias(path util.FullPath) (util.FullPath, bool) {
+	i.Lock()
+	defer i.Unlock()
+	inode, found := i.path2inode[path]
+	if !found {
+		return "", false
+	}
+	return i.removeAlias(inode, path)
+}
+
+// RemoveAliasOf drops path only while it still names inode and the inode
+// keeps another name. Ownership is checked under the same lock as removal.
+func (i *InodeToPath) RemoveAliasOf(inode uint64, path util.FullPath) (util.FullPath, bool) {
+	i.Lock()
+	defer i.Unlock()
+	if current, found := i.path2inode[path]; !found || current != inode {
+		return "", false
+	}
+	return i.removeAlias(inode, path)
+}
+
+// removeAlias requires the table lock and a path that belongs to inode.
+func (i *InodeToPath) removeAlias(inode uint64, path util.FullPath) (util.FullPath, bool) {
+	ie := i.inode2path[inode]
+	if ie == nil {
+		return "", false
+	}
+	survives := false
+	for _, p := range ie.appendPaths(nil) {
+		survives = survives || p != path
+	}
+	if !survives {
+		return "", false
+	}
+	delete(i.path2inode, path)
+	ie.removeOnePath(path)
+	return ie.path, true
+}
+
 func (i *InodeToPath) removePathFromInode2Path(inode uint64, path util.FullPath) {
 	ie, found := i.inode2path[inode]
 	if !found {
@@ -639,7 +785,7 @@ func (i *InodeToPath) MovePath(sourcePath, targetPath util.FullPath) (sourceInod
 	i.Lock()
 	defer i.Unlock()
 	sourceInode, sourceFound := i.path2inode[sourcePath]
-	if !sourceFound {
+	if !sourceFound && !i.moveForgotten(sourcePath, targetPath) {
 		// Nothing of ours to move: the source was never visited here, or a
 		// redelivery already moved it. Whatever sits at the target is not ours
 		// to take apart on the strength of an absent source, and deciding that
@@ -651,6 +797,9 @@ func (i *InodeToPath) MovePath(sourcePath, targetPath util.FullPath) (sourceInod
 		i.removePathFromInode2Path(targetInode, targetPath)
 		delete(i.path2inode, targetPath)
 		i.dropDirPath(targetInode)
+	}
+	if !sourceFound {
+		return 0, targetInode
 	}
 	// The rebuild eligibility travels with the directory: the target keeps it
 	// when the source earned it, and an overwritten target loses its own.
@@ -697,6 +846,10 @@ func (i *InodeToPath) Forget(inode, nlookup uint64, onRelease func(inode uint64)
 		if path.nlookup == 0 {
 			if onRelease != nil {
 				onRelease(inode)
+			}
+			if i.forgotten != nil {
+				i.forgotten.Add(inode, path.path)
+				i.forgottenInodes[path.path] = inode
 			}
 			if _, isDir := i.dirStates[inode]; isDir && onForgetDir != nil {
 				dirPaths = path.appendPaths(nil)

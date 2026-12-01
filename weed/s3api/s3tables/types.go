@@ -2,6 +2,7 @@ package s3tables
 
 import (
 	"encoding/json"
+	"errors"
 	"strings"
 	"time"
 )
@@ -117,12 +118,27 @@ type UpdateNamespaceRequest struct {
 	TableBucketARN string            `json:"tableBucketARN"`
 	Namespace      []string          `json:"namespace"`
 	Properties     map[string]string `json:"properties,omitempty"`
+	// PropertyChanges, when set, is applied to the properties the namespace
+	// holds at the write, and Properties is ignored. A caller that read the
+	// properties, merged its change and sent the result back as Properties
+	// would write over any change that landed in between.
+	PropertyChanges *NamespacePropertyChanges `json:"propertyChanges,omitempty"`
+}
+
+// NamespacePropertyChanges sets Updates and removes Removals.
+type NamespacePropertyChanges struct {
+	Updates  map[string]string `json:"updates,omitempty"`
+	Removals []string          `json:"removals,omitempty"`
 }
 
 type UpdateNamespaceResponse struct {
 	Namespace      []string          `json:"namespace"`
 	TableBucketARN string            `json:"tableBucketARN"`
 	Properties     map[string]string `json:"properties,omitempty"`
+	// Removed and Missing report, for a request with PropertyChanges, the
+	// removals that found their key at the write and those that did not.
+	Removed []string `json:"removed,omitempty"`
+	Missing []string `json:"missing,omitempty"`
 }
 
 type GetNamespaceResponse struct {
@@ -242,6 +258,8 @@ type GetTableResponse struct {
 	VersionToken     string         `json:"versionToken"`
 	MetadataVersion  int            `json:"metadataVersion"`
 	Metadata         *TableMetadata `json:"metadata,omitempty"`
+	// WarehouseLocation is set on tables created without a location.
+	WarehouseLocation string `json:"warehouseLocation,omitempty"`
 }
 
 type ListTablesRequest struct {
@@ -301,6 +319,9 @@ type RenameTableRequest struct {
 	SourceName      string   `json:"sourceName"`
 	DestNamespace   []string `json:"destNamespace"`
 	DestName        string   `json:"destName"`
+	// VersionToken, when set, makes the rename conditional on the source still
+	// carrying this version token.
+	VersionToken string `json:"versionToken,omitempty"`
 }
 
 type RenameTableResponse struct {
@@ -584,6 +605,23 @@ type S3TablesError struct {
 
 func (e *S3TablesError) Error() string {
 	return e.Message
+}
+
+// PublishedTableChangedMessage is the message of the conflict a CreateTable
+// answers when the table it registered was already visible, and another
+// caller updated or renamed it before the create could back it out. The
+// record survives, under this name or another, so whatever the caller staged
+// for it may still be in use.
+const PublishedTableChangedMessage = "table was registered and then changed by another request before the create finished"
+
+// IsPublishedTableChanged reports whether err, as a CreateTable caller
+// receives it, is the conflict PublishedTableChangedMessage describes.
+func IsPublishedTableChanged(err error) bool {
+	if errors.Is(err, ErrPublishedRecordChanged) {
+		return true
+	}
+	var tableErr *S3TablesError
+	return errors.As(err, &tableErr) && tableErr.Type == ErrCodeConflict && tableErr.Message == PublishedTableChangedMessage
 }
 
 // Table formats a catalog entry may declare.

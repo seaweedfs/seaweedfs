@@ -29,14 +29,22 @@ func (up *UploadPipeline) UnlockForRead(startOffset, stopOffset int64) {
 	}
 	up.chunksLock.Lock()
 	defer up.chunksLock.Unlock()
+	released := false
 	for i := startLogicChunkIndex; i < stopLogicChunkIndex; i++ {
 		if count, found := up.activeReadChunks[i]; found {
 			if count == 1 {
 				delete(up.activeReadChunks, i)
+				released = true
 			} else {
 				up.activeReadChunks[i] = count - 1
 			}
 		}
+	}
+	// An upload that finished while a read held its chunk waits for the last
+	// read of that chunk to end, and this is where it ends. Every waiter is
+	// woken: a read across chunks can release several, and each checks its own.
+	if released {
+		up.readerCountCond.Broadcast()
 	}
 }
 

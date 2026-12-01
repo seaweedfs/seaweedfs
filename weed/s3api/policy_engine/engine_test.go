@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strings"
 	"testing"
 
@@ -416,6 +417,43 @@ func TestExtractConditionValuesFromRequest(t *testing.T) {
 	// Check that aws:RequestTime is still available for backward compatibility
 	if len(values["aws:RequestTime"]) != 1 {
 		t.Errorf("Expected aws:RequestTime to be set for backward compatibility, got %v", values["aws:RequestTime"])
+	}
+}
+
+func TestExtractConditionValuesFromRequestMaxKeys(t *testing.T) {
+	for _, tt := range []struct {
+		query string
+		want  []string
+	}{
+		{"list-type=2&max-keys=5", []string{"5"}},
+		{"versions&max-keys=5", []string{"5"}},
+		{"uploads&max-uploads=1000&max-keys=5", nil},
+	} {
+		req := &http.Request{Method: "GET", URL: &url.URL{Path: "/test-bucket", RawQuery: tt.query}, RemoteAddr: "10.0.0.5:54321"}
+		if got := NewPolicyEngine().ExtractConditionValuesFromRequest(req)["s3:max-keys"]; !slices.Equal(got, tt.want) {
+			t.Errorf("%s: s3:max-keys = %v, want %v", tt.query, got, tt.want)
+		}
+	}
+}
+
+func TestExtractConditionValuesFromRequestAuthType(t *testing.T) {
+	for _, tt := range []struct {
+		query  string
+		header string
+		want   []string
+	}{
+		{"X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=key%2F20261119%2Fus-east-1%2Fs3%2Faws4_request", "", []string{"REST-QUERY-STRING"}},
+		{"AWSAccessKeyId=key&Expires=1&Signature=sig", "", []string{"REST-QUERY-STRING"}},
+		{"", "AWS4-HMAC-SHA256 Credential=key/20261119/us-east-1/s3/aws4_request", []string{"REST-HEADER"}},
+		{"", "", nil},
+	} {
+		req := &http.Request{Method: "GET", URL: &url.URL{Path: "/test-bucket/key", RawQuery: tt.query}, Header: http.Header{}, RemoteAddr: "10.0.0.5:54321"}
+		if tt.header != "" {
+			req.Header.Set("Authorization", tt.header)
+		}
+		if got := NewPolicyEngine().ExtractConditionValuesFromRequest(req)["s3:authType"]; !slices.Equal(got, tt.want) {
+			t.Errorf("%q %q: s3:authType = %v, want %v", tt.query, tt.header, got, tt.want)
+		}
 	}
 }
 
@@ -1428,4 +1466,22 @@ func TestMultipartUploadInheritsPutObjectPermission(t *testing.T) {
 			t.Error("s3:PutObject should NOT implicitly allow s3:DeleteObject")
 		}
 	})
+}
+
+func TestRequestConditionValuesReportExistingObjectTags(t *testing.T) {
+	r := httptest.NewRequest(http.MethodGet, "/bucket/key", nil)
+	if _, found := RequestConditionValues(r)[ExistingObjectTagPrefix+"ScanStatus"]; found {
+		t.Fatal("existing object tag reported without an entry")
+	}
+	r = r.WithContext(WithExistingObjectTags(r.Context(), map[string][]byte{
+		s3_constants.AmzObjectTaggingPrefix + "ScanStatus": []byte("CLEAN"),
+		s3_constants.AmzUserMetaPrefix + "Other":           []byte("x"),
+	}))
+	values := RequestConditionValues(r)
+	if got := values[ExistingObjectTagPrefix+"ScanStatus"]; len(got) != 1 || got[0] != "CLEAN" {
+		t.Errorf("s3:ExistingObjectTag/ScanStatus = %v, want [CLEAN]", got)
+	}
+	if _, found := values[ExistingObjectTagPrefix+"Other"]; found {
+		t.Error("user metadata reported as an object tag")
+	}
 }

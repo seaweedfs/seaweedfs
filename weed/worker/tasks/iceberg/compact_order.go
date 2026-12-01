@@ -20,6 +20,9 @@ type compactionOrder struct {
 	// table's declared sort order; runs it cannot form may still merge by
 	// size since contiguous ranges are a preference, not a requirement.
 	bestEffort bool
+	// set: files are ordered by the Hilbert key of their geometry bound's
+	// centre (spatial_order.go)
+	spatial *spatialFileKey
 }
 
 func resolveCompactionOrder(meta table.Metadata, entries []iceberg.ManifestEntry) *compactionOrder {
@@ -92,6 +95,9 @@ func (o *compactionOrder) coversEntries(entries []iceberg.ManifestEntry) bool {
 // key is the bound a file is ordered by: its lower bound on the column for an
 // ascending order, its upper bound for a descending one.
 func (o *compactionOrder) key(entry iceberg.ManifestEntry) (iceberg.Literal, bool) {
+	if o.spatial != nil {
+		return o.spatial.of(entry)
+	}
 	df := entry.DataFile()
 	raw := df.LowerBoundValues()[o.fieldID]
 	if o.descending {

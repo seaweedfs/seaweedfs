@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
+	"strings"
 	"sync"
 	"time"
 
@@ -84,7 +86,7 @@ func (h *httpClient) sendMessageWithRetry(message *webhookMessage, depth int) er
 	}
 
 	req.Header.Set("Content-Type", "application/json")
-	if h.token != "" {
+	if h.token != "" && sameWebhookHost(h.endpoint, targetURL) {
 		req.Header.Set("Authorization", security.BearerPrefix+h.token)
 	}
 
@@ -162,6 +164,39 @@ func (h *httpClient) sendMessageWithRetry(message *webhookMessage, depth int) er
 	util_http.CloseResponse(resp)
 
 	return nil
+}
+
+// sameWebhookHost reports whether target may receive the endpoint's token:
+// same host and port, or the default-port upgrade from http to https.
+func sameWebhookHost(endpoint, target string) bool {
+	if target == endpoint {
+		return true
+	}
+	e, err := url.Parse(endpoint)
+	if err != nil {
+		return false
+	}
+	t, err := url.Parse(target)
+	if err != nil {
+		return false
+	}
+	if !strings.EqualFold(e.Hostname(), t.Hostname()) {
+		return false
+	}
+	if e.Scheme == t.Scheme {
+		return webhookPort(e) == webhookPort(t)
+	}
+	return e.Scheme == "http" && t.Scheme == "https" && webhookPort(e) == "80" && webhookPort(t) == "443"
+}
+
+func webhookPort(u *url.URL) string {
+	if p := u.Port(); p != "" {
+		return p
+	}
+	if u.Scheme == "https" {
+		return "443"
+	}
+	return "80"
 }
 
 func (h *httpClient) setFinalURL(url string) {

@@ -14,6 +14,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/cluster/maintenance"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb"
+	"github.com/seaweedfs/seaweedfs/weed/server/constants"
 	"github.com/seaweedfs/seaweedfs/weed/stats"
 	"github.com/seaweedfs/seaweedfs/weed/storage/backend"
 	"github.com/seaweedfs/seaweedfs/weed/util"
@@ -152,8 +153,54 @@ func reportsPriorClusterState(heartbeat *master_pb.Heartbeat, topologyId string,
 	return false
 }
 
+// volumeHeartbeatTimeout is how long SendHeartbeat waits for the next
+// heartbeat before it ends the stream and unregisters the volume server.
+var volumeHeartbeatTimeout = 3 * constants.VolumePulsePeriod
+
+// heartbeatReceiver returns a function that receives the next heartbeat from
+// stream, or fails with DeadlineExceeded once none has arrived for timeout,
+// and a function that releases the receiving goroutine. A volume server sends
+// a heartbeat every VolumePulsePeriod. One that goes silent without closing
+// its connection (a hung host, a network partition) leaves Recv blocked until
+// gRPC keepalive closes the connection, which takes 80 s or more, and until
+// then the master keeps assigning writes to its volumes.
+func heartbeatReceiver(stream master_pb.Seaweed_SendHeartbeatServer, timeout time.Duration) (recv func() (*master_pb.Heartbeat, error), stop func()) {
+	type received struct {
+		heartbeat *master_pb.Heartbeat
+		err       error
+	}
+	ch := make(chan received)
+	done := make(chan struct{})
+	go func() {
+		for {
+			heartbeat, err := stream.Recv()
+			select {
+			case ch <- received{heartbeat, err}:
+			case <-done:
+				return
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
+	recv = func() (*master_pb.Heartbeat, error) {
+		timer := time.NewTimer(timeout)
+		defer timer.Stop()
+		select {
+		case r := <-ch:
+			return r.heartbeat, r.err
+		case <-timer.C:
+			return nil, status.Errorf(codes.DeadlineExceeded, "no heartbeat for %v", timeout)
+		}
+	}
+	return recv, func() { close(done) }
+}
+
 func (ms *MasterServer) SendHeartbeat(stream master_pb.Seaweed_SendHeartbeatServer) error {
 	var dn *topology.DataNode
+	recv, stopRecv := heartbeatReceiver(stream, volumeHeartbeatTimeout)
+	defer stopRecv()
 
 	defer func() {
 		if dn != nil {
@@ -191,7 +238,7 @@ func (ms *MasterServer) SendHeartbeat(stream master_pb.Seaweed_SendHeartbeatServ
 	var echoedVid needle.VolumeId
 	var echoedTopoId string
 	for {
-		heartbeat, err := stream.Recv()
+		heartbeat, err := recv()
 		if err != nil {
 			// Graceful shutdown on either side cancels the stream; don't warn.
 			canceled := errors.Is(err, context.Canceled) || status.Code(err) == codes.Canceled
@@ -267,6 +314,9 @@ func (ms *MasterServer) SendHeartbeat(stream master_pb.Seaweed_SendHeartbeatServ
 			rack := dc.GetOrCreateRack(rackName)
 			dn = rack.GetOrCreateDataNode(heartbeat.Ip, int(heartbeat.Port), int(heartbeat.GrpcPort), heartbeat.PublicUrl, heartbeat.Id, heartbeat.MaxVolumeCounts)
 			glog.V(0).Infof("added volume server %d: %v (id=%s, ip=%v:%d) %v", dn.Counter, dn.Id(), heartbeat.Id, heartbeat.GetIp(), heartbeat.GetPort(), heartbeat.LocationUuids)
+			if ms.Topo.DefaultPlacementStandsOut(dcName, rackName) {
+				glog.Warningf("volume server %v registered in data center %q rack %q while other volume servers name theirs; set -dataCenter and -rack on it", dn.Id(), dcName, rackName)
+			}
 			uuidlist, err := ms.RegisterUuids(heartbeat)
 			if err != nil {
 				if stream_err := stream.Send(&master_pb.HeartbeatResponse{
@@ -295,6 +345,7 @@ func (ms *MasterServer) SendHeartbeat(stream master_pb.Seaweed_SendHeartbeatServ
 
 		glog.V(4).Infof("master received heartbeat %s", heartbeat.String())
 		stats.MasterReceivedHeartbeatCounter.WithLabelValues("total").Inc()
+		dn.SetLastHeartbeat(time.Now())
 
 		// Every heartbeat may carry the state, so a master that just took over
 		// learns about a server already in maintenance from the first one.
@@ -515,17 +566,27 @@ func (ms *MasterServer) KeepConnected(stream master_pb.Seaweed_KeepConnectedServ
 	}
 	peerAddress := pb.ServerAddress(clientAddress)
 
+	if req.ClientType == cluster.MasterType && !ms.isConfiguredMaster(peerAddress) {
+		if err := ms.checkGrpcAdminAuth(stream.Context()); err != nil {
+			return err
+		}
+	}
+
 	// buffer by 1 so we don't end up getting stuck writing to stopChan forever
 	stopChan := make(chan bool, 1)
 
+	ms.clusterNodeLock.Lock()
 	clientName, messageChan := ms.addClient(req.FilerGroup, req.ClientType, peerAddress)
 	for _, update := range ms.Cluster.AddClusterNode(req.FilerGroup, req.ClientType, cluster.DataCenter(req.DataCenter), cluster.Rack(req.Rack), peerAddress, req.Version) {
 		glog.V(1).Infof("Cluster: %s node %s added to group '%s'", req.ClientType, peerAddress, req.FilerGroup)
 		ms.broadcastToClients(update)
 	}
-	if req.ClientType == cluster.FilerType && !req.LeaveLockRing {
-		ms.LockRingManager.AddServer(cluster.FilerGroupName(req.FilerGroup), peerAddress)
+	if req.ClientType == cluster.S3Type {
+		ms.Cluster.SetLancePort(req.FilerGroup, peerAddress, req.LancePort)
+		ms.Cluster.SetS3Endpoint(req.FilerGroup, peerAddress, req.S3Endpoint)
 	}
+	ms.updateLockRing(req, peerAddress)
+	ms.clusterNodeLock.Unlock()
 	if req.ClientType == cluster.MasterType {
 		// Only the leader gets this far, and a master that starts with no raft
 		// state cannot campaign its way in, so this registration is where it
@@ -535,12 +596,7 @@ func (ms *MasterServer) KeepConnected(stream master_pb.Seaweed_KeepConnectedServ
 	}
 
 	defer func() {
-		for _, update := range ms.Cluster.RemoveClusterNode(req.FilerGroup, req.ClientType, peerAddress) {
-			ms.broadcastToClients(update)
-		}
-		if req.ClientType == cluster.FilerType {
-			ms.LockRingManager.RemoveServer(cluster.FilerGroupName(req.FilerGroup), peerAddress)
-		}
+		ms.removeClusterNode(req, peerAddress)
 		ms.deleteClient(clientName, messageChan)
 	}()
 
@@ -634,6 +690,33 @@ func (ms *MasterServer) KeepConnected(stream master_pb.Seaweed_KeepConnectedServ
 
 }
 
+// A filer that reconnects while leaving may overlap a stream that has not ended
+// yet, so its registration takes the address out of the ring itself.
+func (ms *MasterServer) updateLockRing(req *master_pb.KeepConnectedRequest, peerAddress pb.ServerAddress) {
+	if req.ClientType != cluster.FilerType {
+		return
+	}
+	if req.LeaveLockRing {
+		ms.LockRingManager.RemoveServer(cluster.FilerGroupName(req.FilerGroup), peerAddress)
+		return
+	}
+	ms.LockRingManager.AddServer(cluster.FilerGroupName(req.FilerGroup), peerAddress)
+}
+
+func (ms *MasterServer) removeClusterNode(req *master_pb.KeepConnectedRequest, peerAddress pb.ServerAddress) {
+	ms.clusterNodeLock.Lock()
+	defer ms.clusterNodeLock.Unlock()
+	removed := ms.Cluster.RemoveClusterNode(req.FilerGroup, req.ClientType, peerAddress)
+	for _, update := range removed {
+		ms.broadcastToClients(update)
+	}
+	// A replacement that registered before this stream ended still holds the
+	// address, so only its last registration leaves the ring.
+	if req.ClientType == cluster.FilerType && len(removed) > 0 {
+		ms.LockRingManager.RemoveServer(cluster.FilerGroupName(req.FilerGroup), peerAddress)
+	}
+}
+
 func (ms *MasterServer) onKeepConnectedMessage(registered *master_pb.KeepConnectedRequest, peerAddress pb.ServerAddress, message *master_pb.KeepConnectedRequest) {
 	if registered.ClientType == cluster.FilerType && message.LeaveLockRing {
 		glog.V(0).Infof("LockRing: filer %s leaving group '%s'", peerAddress, registered.FilerGroup)
@@ -645,10 +728,10 @@ func (ms *MasterServer) initialLockRingUpdate(clientType string, filerGroup stri
 	if ms.LockRingManager == nil {
 		return nil
 	}
-	// Filers are ring members; S3 gateways are lock clients that need the same
-	// view to dial a key's primary directly. Both get the initial snapshot;
-	// later membership changes already broadcast to every connected client.
-	if clientType != cluster.FilerType && clientType != cluster.S3Type {
+	// Filers are ring members; S3 gateways, mounts and MQ brokers are lock
+	// clients that need the same view to dial a key's primary directly. All get
+	// the initial snapshot; later membership changes already broadcast to every client.
+	if clientType != cluster.FilerType && clientType != cluster.S3Type && clientType != cluster.MountType && clientType != cluster.BrokerType {
 		return nil
 	}
 

@@ -3,7 +3,6 @@ package weed_server
 import (
 	"context"
 	"encoding/json"
-	"strings"
 
 	"github.com/seaweedfs/seaweedfs/weed/credential"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
@@ -12,7 +11,6 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
 	"github.com/seaweedfs/seaweedfs/weed/security"
 	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 )
 
@@ -25,18 +23,19 @@ import (
 type IamGrpcServer struct {
 	iam_pb.UnimplementedSeaweedIdentityAccessManagementServer
 	credentialManager *credential.CredentialManager
-	adminSigningKey   security.SigningKey
+	adminGuard        *security.Guard
 	oidcProviderStore integration.OIDCProviderStore
 	roleStore         integration.RoleStore
 }
 
-// NewIamGrpcServer creates a new IAM gRPC server. If adminSigningKey is empty
-// the service runs unauthenticated; otherwise every RPC requires a Bearer
-// token signed with the key.
-func NewIamGrpcServer(credentialManager *credential.CredentialManager, adminSigningKey security.SigningKey) *IamGrpcServer {
+// NewIamGrpcServer creates a new IAM gRPC server. If adminGuard has no write
+// signing key the service runs unauthenticated; otherwise every RPC requires a
+// Bearer token signed with that key or its previous key. The guard's keys
+// follow the filer's reloads.
+func NewIamGrpcServer(credentialManager *credential.CredentialManager, adminGuard *security.Guard) *IamGrpcServer {
 	return &IamGrpcServer{
 		credentialManager: credentialManager,
-		adminSigningKey:   adminSigningKey,
+		adminGuard:        adminGuard,
 	}
 }
 
@@ -45,33 +44,11 @@ func NewIamGrpcServer(credentialManager *credential.CredentialManager, adminSign
 // When no signing key is configured the service runs unauthenticated and this
 // check is a no-op.
 func (s *IamGrpcServer) checkAdminAuth(ctx context.Context) error {
-	if len(s.adminSigningKey) == 0 {
+	signingKey, previousSigningKey := s.adminGuard.VerificationKeys(true)
+	if len(signingKey) == 0 {
 		return nil
 	}
-	md, ok := metadata.FromIncomingContext(ctx)
-	if !ok {
-		return status.Error(codes.Unauthenticated, "missing metadata")
-	}
-	authHeaders := md.Get("authorization")
-	if len(authHeaders) == 0 {
-		return status.Error(codes.Unauthenticated, "missing authorization metadata")
-	}
-	// RFC 6750 §2.1: the "Bearer" auth-scheme name is case-insensitive.
-	// Tolerate surrounding whitespace and any spacing between scheme and token.
-	raw := strings.TrimSpace(authHeaders[0])
-	parts := strings.Fields(raw)
-	if len(parts) != 2 || !strings.EqualFold(parts[0], "Bearer") || parts[1] == "" {
-		return status.Error(codes.Unauthenticated, "authorization header must use Bearer scheme")
-	}
-	token := parts[1]
-	parsed, err := security.DecodeJwt(s.adminSigningKey, security.EncodedJwt(token), &security.SeaweedFilerAdminClaims{})
-	if err != nil || parsed == nil || !parsed.Valid {
-		return status.Error(codes.Unauthenticated, "invalid admin token")
-	}
-	if claims, ok := parsed.Claims.(*security.SeaweedFilerAdminClaims); !ok || claims.SessionId != "" {
-		return status.Error(codes.Unauthenticated, "invalid admin token")
-	}
-	return nil
+	return security.CheckGrpcAdminToken(ctx, signingKey, previousSigningKey)
 }
 
 //////////////////////////////////////////////////

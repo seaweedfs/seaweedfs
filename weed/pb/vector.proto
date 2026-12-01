@@ -17,6 +17,15 @@ service VectorService {
   rpc DeleteVectors(DeleteVectorsRequest) returns (DeleteVectorsResponse);
   rpc ListVectors(ListVectorsRequest) returns (ListVectorsResponse);
   rpc QueryVectors(QueryVectorsRequest) returns (QueryVectorsResponse);
+  rpc QueryIndexedVectors(QueryVectorsRequest) returns (QueryVectorsResponse);
+  // How this engine's queries of an index filtered on each metadata key
+  // over the last hour.
+  rpc FilterStats(FilterStatsRequest) returns (FilterStatsResponse);
+  // The index's indexed metadata keys, as its Lance table records them.
+  rpc MetadataKeys(MetadataKeysRequest) returns (MetadataKeysResponse);
+  // Ask for a metadata key to be indexed, or no longer: the table records
+  // the request and the maintenance worker carries it out.
+  rpc UpdateMetadataKey(UpdateMetadataKeyRequest) returns (MetadataKeysResponse);
 }
 
 enum DistanceMetric {
@@ -27,11 +36,19 @@ enum DistanceMetric {
 }
 
 // Table addresses a Lance table through the namespace: the id parts as the
-// namespace catalog joins them.
+// namespace catalog joins them. The gateway resolves the table before it
+// calls, so the engine opens it without a catalog round trip of its own.
 message Table {
   repeated string id = 1;
   // Dataset version to pin reads to; 0 means latest.
   uint64 version = 2;
+  // The table's Lance location, as the catalog describes it.
+  string location = 3;
+  reserved 4;
+  reserved "storage_options";
+  // The bucket encrypts its objects with SSE-S3; the engine writes the
+  // table's files that way.
+  bool sse_s3 = 5;
 }
 
 message CreateIndexRequest {
@@ -130,4 +147,60 @@ message QueryResult {
 
 message QueryVectorsResponse {
   repeated QueryResult vectors = 1;
+}
+
+message FilterStatsRequest {
+  // Only the id is read.
+  Table table = 1;
+}
+
+message FilterKeyStats {
+  string key = 1;
+  uint64 queries = 2;
+  // Their total latency.
+  double seconds = 3;
+  // The operand types the key was compared with.
+  bool string_operand = 4;
+  bool number_operand = 5;
+  bool bool_operand = 6;
+}
+
+message FilterStatsResponse {
+  repeated FilterKeyStats keys = 1;
+  // The stats cover at most this long, less when the engine started later.
+  uint32 window_seconds = 2;
+  // Keys of this index not counted because the engine tracks a bounded
+  // number of them.
+  bool truncated = 3;
+}
+
+message MetadataKeysRequest {
+  Table table = 1;
+}
+
+message MetadataKey {
+  string key = 1;
+  // requested, building, ready or off.
+  string state = 2;
+  // The hidden column holding the key; empty while requested.
+  string column = 3;
+  // Rows the key's scalar index covers, of the table's rows.
+  uint64 indexed_rows = 4;
+  uint64 rows = 5;
+  uint64 index_bytes = 6;
+  uint32 segments = 7;
+}
+
+message MetadataKeysResponse {
+  repeated MetadataKey keys = 1;
+  uint64 version = 2;
+  // The table's rows, and its vector index type (empty without one).
+  uint64 rows = 3;
+  string vector_index = 4;
+}
+
+message UpdateMetadataKeyRequest {
+  Table table = 1;
+  string key = 2;
+  bool remove = 3;
 }

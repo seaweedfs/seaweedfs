@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -20,10 +21,13 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
+	"github.com/seaweedfs/seaweedfs/weed/security"
 	"github.com/seaweedfs/seaweedfs/weed/util"
+	util_mem "github.com/seaweedfs/seaweedfs/weed/util/mem"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/experimental"
 	"google.golang.org/grpc/keepalive"
 	"google.golang.org/grpc/status"
 
@@ -163,18 +167,89 @@ func ServeGrpcOnLocalSocket(grpcServer *grpc.Server, grpcPort int) {
 	if socketPath == "" {
 		return
 	}
-	listener := ListenOnLocalSocket(socketPath)
+	listener := listenOnLocalGrpcSocket(socketPath)
 	if listener == nil {
 		return
 	}
-	listener = &localSocketListener{Listener: listener}
 	glog.V(0).Infof("gRPC also listening on Unix socket %s", socketPath)
-	go func() {
-		if err := grpcServer.Serve(listener); err != nil && err != grpc.ErrServerStopped {
-			glog.Errorf("gRPC Unix socket server error on %s: %v", socketPath, err)
+	go serveGrpcOnLocalListener(grpcServer, socketPath, listener)
+}
+
+// listenOnLocalGrpcSocket binds the socket for this process only: gRPC
+// servers trust their local socket callers as processes on this host. It is
+// bound inside a private directory and moved into place once restricted, so
+// other users can never connect to it.
+func listenOnLocalGrpcSocket(socketPath string) net.Listener {
+	dir, err := os.MkdirTemp(filepath.Dir(socketPath), ".sock")
+	if err != nil {
+		glog.Errorf("Failed to create a private directory for Unix socket %s: %v", socketPath, err)
+		return nil
+	}
+	defer os.RemoveAll(dir)
+	privatePath := filepath.Join(dir, "s")
+	listener := ListenOnLocalSocket(privatePath)
+	if listener == nil {
+		return nil
+	}
+	if err = os.Chmod(privatePath, 0600); err == nil {
+		err = os.Rename(privatePath, socketPath)
+	}
+	if err != nil {
+		glog.Errorf("Failed to restrict Unix socket %s: %v", socketPath, err)
+		listener.Close()
+		return nil
+	}
+	return listener
+}
+
+// localSocketCheckInterval is how often a served socket path is checked for
+// removal by something else, such as a temp cleaner aging /tmp.
+var localSocketCheckInterval = time.Minute
+
+// serveGrpcOnLocalListener serves the socket until the gRPC server stops,
+// rebinding it when the socket file is removed underneath the listener.
+func serveGrpcOnLocalListener(grpcServer *grpc.Server, socketPath string, listener net.Listener) {
+	served := make(chan error, 1)
+	serve := func(l net.Listener) {
+		// A replaced listener must not unlink the path its successor binds;
+		// every exit below removes the socket file itself.
+		if unixListener, ok := l.(*net.UnixListener); ok {
+			unixListener.SetUnlinkOnClose(false)
 		}
-		os.Remove(socketPath)
-	}()
+		go func() { served <- grpcServer.Serve(&localSocketListener{Listener: l}) }()
+	}
+	serve(listener)
+	ticker := time.NewTicker(localSocketCheckInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case err := <-served:
+			if err != nil && err != grpc.ErrServerStopped {
+				glog.Errorf("gRPC Unix socket server error on %s: %v", socketPath, err)
+			}
+			os.Remove(socketPath)
+			return
+		case <-ticker.C:
+			if _, err := os.Lstat(socketPath); !os.IsNotExist(err) {
+				continue
+			}
+			// Bind before closing the old listener, so a failed bind is
+			// retried on the next check and shutdown still ends this loop.
+			replacement := listenOnLocalGrpcSocket(socketPath)
+			if replacement == nil {
+				continue
+			}
+			glog.Warningf("gRPC Unix socket %s was removed and has been recreated", socketPath)
+			listener.Close()
+			if err := <-served; err == nil || err == grpc.ErrServerStopped {
+				replacement.Close()
+				os.Remove(socketPath)
+				return
+			}
+			listener = replacement
+			serve(listener)
+		}
+	}
 }
 
 // localSocketListener re-applies the buffer sizes to every accepted connection.
@@ -189,6 +264,15 @@ func (l *localSocketListener) Accept() (net.Conn, error) {
 	}
 	applyLocalSocketBuffers(c)
 	return c, nil
+}
+
+// gRPC's default tiers jump from 32 KB to 1 MB, and a pooled buffer is zeroed whole on every Get, so
+// a 40 KB message zeroed 1 MB. The slot pool rounds up to the next power of two and skips the
+// zeroing, since gRPC writes a pooled buffer before reading it. Dials read the default pool per
+// connection; servers copy gRPC's defaults, which captured the old pool before this init ran, so
+// NewGrpcServer passes it explicitly.
+func init() {
+	experimental.SetDefaultBufferPool(util_mem.SlotPool{})
 }
 
 func NewGrpcServer(opts ...grpc.ServerOption) *grpc.Server {
@@ -209,13 +293,16 @@ func NewGrpcServer(opts ...grpc.ServerOption) *grpc.Server {
 		grpc.InitialConnWindowSize(16*1024*1024), // 16MB connection window
 		grpc.MaxHeaderListSize(8*1024*1024),      // 8MB header list limit
 		grpc.UnaryInterceptor(requestIDUnaryInterceptor()),
+		experimental.BufferPool(util_mem.SlotPool{}),
 	)
 	for _, opt := range opts {
 		if opt != nil {
 			options = append(options, opt)
 		}
 	}
-	return grpc.NewServer(options...)
+	server := grpc.NewServer(options...)
+	registerHealthServer(server)
+	return server
 }
 
 // GrpcDial establishes a gRPC connection.
@@ -233,25 +320,25 @@ func NewGrpcServer(opts ...grpc.ServerOption) *grpc.Server {
 func GrpcDial(ctx context.Context, address string, waitForReady bool, opts ...grpc.DialOption) (*grpc.ClientConn, error) {
 	var options []grpc.DialOption
 
-	// Route through Unix socket if one is registered for this address's port
+	// Route through Unix socket if one is registered for this address's port.
+	// The socket file can vanish under a running server (temp cleaners age
+	// /tmp), so a failed socket dial falls back to TCP.
 	if socketPath := resolveLocalGrpcSocket(address); socketPath != "" {
-		options = append(options, grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) {
+		options = append(options, grpc.WithContextDialer(func(ctx context.Context, addr string) (net.Conn, error) {
 			d := net.Dialer{Control: setLocalSocketBuffers}
-			return d.DialContext(ctx, "unix", socketPath)
+			conn, err := d.DialContext(ctx, "unix", socketPath)
+			if err != nil && ctx.Err() == nil {
+				glog.V(1).Infof("dial unix %s: %v, dialing %s over TCP", socketPath, err, addr)
+				return dialGrpcTcp(ctx, addr)
+			}
+			return conn, err
 		}))
 	} else {
-		// Always install so a conn cached before SetOutboundLocalIP binds once set;
-		// the stock net.Dialer until then preserves gRPC's default dial behavior.
-		options = append(options, grpc.WithContextDialer(func(ctx context.Context, addr string) (net.Conn, error) {
-			if util.OutboundLocalAddr() == nil {
-				var d net.Dialer
-				return d.DialContext(ctx, "tcp", addr)
-			}
-			return util.OutboundDialContext(ctx, "tcp", addr)
-		}))
+		options = append(options, grpc.WithContextDialer(dialGrpcTcp))
 	}
 
 	options = append(options,
+		grpc.WithChainUnaryInterceptor(interceptClientUnary),
 		grpc.WithDefaultCallOptions(
 			grpc.MaxCallSendMsgSize(Max_Message_Size),
 			grpc.MaxCallRecvMsgSize(Max_Message_Size),
@@ -270,6 +357,17 @@ func GrpcDial(ctx context.Context, address string, waitForReady bool, opts ...gr
 		}
 	}
 	return grpc.DialContext(ctx, address, options...)
+}
+
+// dialGrpcTcp is installed even before SetOutboundLocalIP so a cached conn
+// binds once it is set; the stock net.Dialer until then preserves gRPC's
+// default dial behavior.
+func dialGrpcTcp(ctx context.Context, addr string) (net.Conn, error) {
+	if util.OutboundLocalAddr() == nil {
+		var d net.Dialer
+		return d.DialContext(ctx, "tcp", addr)
+	}
+	return util.OutboundDialContext(ctx, "tcp", addr)
 }
 
 func getOrCreateConnection(address string, waitForReady bool, opts ...grpc.DialOption) (*versionedGrpcClient, error) {
@@ -429,11 +527,30 @@ func shouldInvalidateConnection(ctx context.Context, err error) bool {
 		return false
 	}
 
+	// A filer verdict rebuilt from its response (a read-only path, an existing
+	// entry, a failed write condition) is the peer answering over a working
+	// channel. Its message names the path, which can contain "transport".
+	if filer_pb.IsFilerVerdict(err) {
+		return false
+	}
+
 	// Check gRPC status codes first (more reliable)
 	if s, ok := status.FromError(err); ok {
 		code := s.Code()
 		switch code {
-		case codes.Unavailable, codes.Aborted, codes.Internal:
+		case codes.Unknown:
+			// An older filer refuses a write to a read-only path with a
+			// status-less error, which arrives as Unknown. The rule it names
+			// can contain "transport" too.
+			if filer_pb.LegacyReadOnlyError(peerStatusMessage(err)) != nil {
+				return false
+			}
+		case codes.Unavailable:
+			// gRPC raises its own Unavailable without details, so one that
+			// carries details is the peer answering over a working channel,
+			// e.g. a master follower turning down an assign.
+			return len(s.Proto().GetDetails()) == 0
+		case codes.Aborted, codes.Internal:
 			return true
 		case codes.ResourceExhausted:
 			// Server-side backpressure on a healthy channel (e.g. the master's
@@ -441,6 +558,12 @@ func shouldInvalidateConnection(ctx context.Context, err error) bool {
 			// Invalidating would Close() the shared conn and cancel every other
 			// in-flight RPC with "the client connection is closing"; keep it and let
 			// the caller retry.
+			return false
+		case codes.InvalidArgument, codes.NotFound, codes.AlreadyExists,
+			codes.FailedPrecondition, codes.OutOfRange, codes.DataLoss:
+			// gRPC never raises these itself, so the peer answered. Its
+			// message can name a path such as /transport, which must not
+			// reach the string matching below.
 			return false
 		case codes.Canceled, codes.DeadlineExceeded:
 			// Ambiguous: a stale cached channel rejects RPCs this way (a peer
@@ -465,6 +588,19 @@ func shouldInvalidateConnection(ctx context.Context, err error) bool {
 		strings.Contains(errLower, "no route to host") ||
 		strings.Contains(errLower, "network is unreachable") ||
 		strings.Contains(errLower, "connection reset")
+}
+
+// peerStatusMessage returns the message of the gRPC status that err carries,
+// as the peer sent it. status.FromError reports a wrapped status with the text
+// of the whole chain instead.
+func peerStatusMessage(err error) string {
+	var carrier interface{ GRPCStatus() *status.Status }
+	if errors.As(err, &carrier) {
+		if st := carrier.GRPCStatus(); st != nil {
+			return st.Message()
+		}
+	}
+	return ""
 }
 
 // WithGrpcClient In streamingMode, always use a fresh connection. Otherwise, try to reuse an existing connection.
@@ -629,26 +765,26 @@ func WithBrokerGrpcClient(streamingMode bool, brokerGrpcAddress string, grpcDial
 
 func WithFilerClient(streamingMode bool, signature int32, filer ServerAddress, grpcDialOption grpc.DialOption, fn func(client filer_pb.SeaweedFilerClient) error) error {
 
-	return WithGrpcFilerClient(streamingMode, signature, filer, grpcDialOption, fn)
+	return WithGrpcFilerClient(streamingMode, signature, filer, grpcDialOption, nil, fn)
 
 }
 
-func WithGrpcFilerClient(streamingMode bool, signature int32, filerAddress ServerAddress, grpcDialOption grpc.DialOption, fn func(client filer_pb.SeaweedFilerClient) error) error {
+// WithGrpcFilerClient selects credentials for this logical client, not for
+// the shared pooled connection: source is called at each RPC invocation or
+// stream open inside fn. A nil source sends no token.
+func WithGrpcFilerClient(streamingMode bool, signature int32, filerAddress ServerAddress, grpcDialOption grpc.DialOption, source security.FilerTokenSource, fn func(client filer_pb.SeaweedFilerClient) error) error {
 
 	return WithGrpcClient(context.Background(), streamingMode, signature, func(grpcConnection *grpc.ClientConn) error {
-		client := filer_pb.NewSeaweedFilerClient(grpcConnection)
+		client := filer_pb.NewSeaweedFilerClient(security.WithFilerClientAuth(grpcConnection, source))
 		return fn(client)
 	}, filerAddress.ToGrpcAddress(), false, grpcDialOption)
 
 }
 
-func WithOneOfGrpcFilerClients(streamingMode bool, filerAddresses []ServerAddress, grpcDialOption grpc.DialOption, fn func(client filer_pb.SeaweedFilerClient) error) (err error) {
+func WithOneOfGrpcFilerClients(streamingMode bool, filerAddresses []ServerAddress, grpcDialOption grpc.DialOption, source security.FilerTokenSource, fn func(client filer_pb.SeaweedFilerClient) error) (err error) {
 
 	for _, filerAddress := range filerAddresses {
-		err = WithGrpcClient(context.Background(), streamingMode, 0, func(grpcConnection *grpc.ClientConn) error {
-			client := filer_pb.NewSeaweedFilerClient(grpcConnection)
-			return fn(client)
-		}, filerAddress.ToGrpcAddress(), false, grpcDialOption)
+		err = WithGrpcFilerClient(streamingMode, 0, filerAddress, grpcDialOption, source, fn)
 		if err == nil {
 			return nil
 		}

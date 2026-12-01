@@ -12,7 +12,9 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/stats"
 )
 
-const MergeChunkMinCount int = 1000
+// MergeChunkMinCount matches the small-chunk fold so a merge rewrites them
+// before MaybeManifestize hides them in a manifest.
+const MergeChunkMinCount int = filer.SmallChunkManifestBatch
 
 func (fs *FilerServer) maybeMergeChunks(ctx context.Context, so *operation.StorageOption, inputChunks []*filer_pb.FileChunk) (mergedChunks []*filer_pb.FileChunk, err error) {
 	// Don't merge SSE-encrypted chunks to preserve per-chunk metadata
@@ -41,6 +43,20 @@ func (fs *FilerServer) maybeMergeChunks(ctx context.Context, so *operation.Stora
 	}
 	if smallChunk < MergeChunkMinCount || smallChunk < sumChunk/2 {
 		return inputChunks, nil
+	}
+
+	// The merge reads to the end of the stream, which stops at a hole.
+	visibles, err := filer.NonOverlappingVisibleIntervals(ctx, fs.lookupFileId, inputChunks, 0, math.MaxInt64)
+	if err != nil {
+		return nil, err
+	}
+	var stop int64
+	for x := visibles.Front(); x != nil; x = x.Next {
+		if x.StartOffset != stop {
+			glog.V(3).InfofCtx(ctx, "Skipping chunk merge for a sparse file")
+			return inputChunks, nil
+		}
+		stop = x.StopOffset
 	}
 
 	return fs.mergeChunks(ctx, so, inputChunks, minOffset)

@@ -86,7 +86,7 @@ func TestVendTableCredentialsRecordsTheCallersKey(t *testing.T) {
 			s3_constants.RecordStoredAccessKeyId(r.Context(), k.id, k.secret)
 			ctx = r.Context()
 		}
-		creds, err := s3a.VendTableCredentials(ctx, "shared-user", "warehouse", "ns/t", false)
+		creds, err := s3a.VendTableCredentials(ctx, "shared-user", "warehouse", "ns/t", false, 0)
 		require.NoError(t, err)
 		require.NotNil(t, creds)
 		info, err := s3a.stsService().ValidateSessionToken(context.Background(), creds.SessionToken)

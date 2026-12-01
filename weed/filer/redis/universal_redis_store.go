@@ -23,6 +23,15 @@ type UniversalRedisStore struct {
 	Client redis.UniversalClient
 }
 
+// OverwritesAtOnce: Redis keeps no transaction here, the SET of an insert
+// replaces the stored entry together with its expiry, and the insert lists the
+// name whether or not it was listed before.
+func (store *UniversalRedisStore) OverwritesAtOnce() bool {
+	return true
+}
+
+var _ filer.OverwritingStore = (*UniversalRedisStore)(nil)
+
 func (store *UniversalRedisStore) BeginTransaction(ctx context.Context) (context.Context, error) {
 	return ctx, nil
 }
@@ -173,14 +182,13 @@ func (store *UniversalRedisStore) ListDirectoryEntries(ctx context.Context, dirP
 		return strings.Compare(a, b)
 	})
 
-	// limit
-	if limit < int64(len(members)) {
-		members = members[:limit]
-	}
-
 	var entry *filer.Entry
+	var count int64
 	// fetch entry meta
 	for _, fileName := range members {
+		if count >= limit {
+			break
+		}
 		path := util.NewFullPath(string(dirPath), fileName)
 		entry, err = store.FindEntry(ctx, path)
 		lastFileName = fileName
@@ -191,6 +199,7 @@ func (store *UniversalRedisStore) ListDirectoryEntries(ctx context.Context, dirP
 				err = nil
 				continue
 			}
+			break
 		} else {
 			if entry.TtlSec > 0 {
 				if entry.Attr.Crtime.Add(time.Duration(entry.TtlSec) * time.Second).Before(time.Now()) {
@@ -200,6 +209,7 @@ func (store *UniversalRedisStore) ListDirectoryEntries(ctx context.Context, dirP
 				}
 			}
 
+			count++
 			resEachEntryFunc, resEachEntryFuncErr := eachEntryFunc(entry)
 			if resEachEntryFuncErr != nil {
 				err = fmt.Errorf("failed to process eachEntryFunc: %w", resEachEntryFuncErr)

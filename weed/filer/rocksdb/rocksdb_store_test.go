@@ -16,7 +16,7 @@ import (
 )
 
 func TestCreateAndFind(t *testing.T) {
-	testFiler := filer.NewFiler(pb.ServerDiscovery{}, nil, "", 0, "", "", "", nil)
+	testFiler := filer.NewFiler(pb.ServerDiscovery{}, nil, "", "", "", "", "", 255, nil)
 	dir := t.TempDir()
 	store := &RocksDBStore{}
 	store.initialize(dir)
@@ -69,7 +69,7 @@ func TestCreateAndFind(t *testing.T) {
 }
 
 func TestEmptyRoot(t *testing.T) {
-	testFiler := filer.NewFiler(pb.ServerDiscovery{}, nil, "", 0, "", "", "", nil)
+	testFiler := filer.NewFiler(pb.ServerDiscovery{}, nil, "", "", "", "", "", 255, nil)
 	dir := t.TempDir()
 	store := &RocksDBStore{}
 	store.initialize(dir)
@@ -91,7 +91,7 @@ func TestEmptyRoot(t *testing.T) {
 }
 
 func BenchmarkInsertEntry(b *testing.B) {
-	testFiler := filer.NewFiler(pb.ServerDiscovery{}, nil, "", 0, "", "", "", nil)
+	testFiler := filer.NewFiler(pb.ServerDiscovery{}, nil, "", "", "", "", "", 255, nil)
 	dir := b.TempDir()
 	store := &RocksDBStore{}
 	store.initialize(dir)
@@ -181,5 +181,58 @@ func TestListDirectoryWithPrefix(t *testing.T) {
 		if string(entry.FullPath) != expected2[i] {
 			t.Errorf("Expected entry %s, got %s", expected2[i], entry.FullPath)
 		}
+	}
+}
+
+// A page that starts after a name it skips still holds limit entries.
+func TestListDirectoryEntriesFillsThePageAfterTheStartName(t *testing.T) {
+	store := &RocksDBStore{}
+	store.initialize(t.TempDir())
+	defer store.Shutdown()
+	ctx := context.Background()
+
+	for i := 0; i < 10; i++ {
+		entry := &filer.Entry{FullPath: util.FullPath(fmt.Sprintf("/dir/f%02d", i)), Attr: filer.Attr{Mode: 0644}}
+		if err := store.InsertEntry(ctx, entry); err != nil {
+			t.Fatalf("InsertEntry: %v", err)
+		}
+	}
+
+	var names []string
+	last, err := store.ListDirectoryEntries(ctx, "/dir", "f02", false, 5, func(entry *filer.Entry) (bool, error) {
+		names = append(names, entry.Name())
+		return true, nil
+	})
+	if err != nil {
+		t.Fatalf("ListDirectoryEntries: %v", err)
+	}
+	if fmt.Sprint(names) != "[f03 f04 f05 f06 f07]" || last != "f07" {
+		t.Fatalf("listed %v up to %q, want [f03 f04 f05 f06 f07] up to f07", names, last)
+	}
+}
+
+func TestListDirectoryEntriesFailsOnAnUndecodableEntry(t *testing.T) {
+	store := &RocksDBStore{}
+	store.initialize(t.TempDir())
+	defer store.Shutdown()
+	ctx := context.Background()
+
+	for i := 0; i < 4; i++ {
+		entry := &filer.Entry{FullPath: util.FullPath(fmt.Sprintf("/dir/f%02d", i)), Attr: filer.Attr{Mode: 0644}}
+		if err := store.InsertEntry(ctx, entry); err != nil {
+			t.Fatalf("InsertEntry: %v", err)
+		}
+	}
+	if err := store.db.Put(store.wo, genKey("/dir", "f01"), []byte{0xff, 0xff}); err != nil {
+		t.Fatalf("Put: %v", err)
+	}
+
+	var names []string
+	_, err := store.ListDirectoryEntries(ctx, "/dir", "", false, 10, func(entry *filer.Entry) (bool, error) {
+		names = append(names, entry.Name())
+		return true, nil
+	})
+	if err == nil {
+		t.Fatalf("listed %v without an error, want the decode error", names)
 	}
 }

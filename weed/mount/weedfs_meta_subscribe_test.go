@@ -3,17 +3,22 @@ package mount
 import (
 	"bytes"
 	"context"
+	"github.com/seaweedfs/seaweedfs/weed/security"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"path/filepath"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/seaweedfs/go-fuse/v2/fuse"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/seaweedfs/seaweedfs/weed/mount/meta_cache"
@@ -28,16 +33,22 @@ import (
 // server it is meant to reach only through -volumeServerAccess=filerProxy.
 type proxyFilerServer struct {
 	filer_pb.UnimplementedSeaweedFilerServer
-	chunk         *filer_pb.FileChunk
-	subscriptions atomic.Int32
-	volumeLookups atomic.Int32
-	stop          chan struct{}
+	chunk          *filer_pb.FileChunk
+	event          *filer_pb.SubscribeMetadataResponse
+	supportsChunks chan bool
+	subscriptions  atomic.Int32
+	volumeLookups  atomic.Int32
+	stop           chan struct{}
 }
 
 func (s *proxyFilerServer) SubscribeMetadata(req *filer_pb.SubscribeMetadataRequest, stream filer_pb.SeaweedFiler_SubscribeMetadataServer) error {
 	if s.subscriptions.Add(1) > 1 {
 		<-s.stop
 		return nil
+	}
+	s.supportsChunks <- req.ClientSupportsMetadataChunks
+	if !req.ClientSupportsMetadataChunks {
+		return stream.Send(s.event)
 	}
 	return stream.Send(&filer_pb.SubscribeMetadataResponse{
 		LogFileRefs: []*filer_pb.LogFileChunkRef{{
@@ -71,17 +82,34 @@ func buildLogFileData(events ...*filer_pb.SubscribeMetadataResponse) []byte {
 	return buf.Bytes()
 }
 
-// TestSubscribeMetaEventsReplaysThroughFilerProxy pins the replay to the lookup
-// the mount was given: resolving volume servers here fails every subscription
-// of a filerProxy mount, which then resubscribes a second later, forever.
-func TestSubscribeMetaEventsReplaysThroughFilerProxy(t *testing.T) {
-	logData := buildLogFileData(&filer_pb.SubscribeMetadataResponse{
+// TestMountMetadataReplayAuthorization checks the advertised replay capability
+// and the resulting cache entry. Ordinary proxy mounts fetch log chunks through
+// the filer; keyless mounts receive decoded events without reading log chunks.
+func TestMountMetadataReplayAuthorization(t *testing.T) {
+	for _, tc := range []struct {
+		name, access string
+		readAuth     bool
+	}{
+		{"ordinary filer proxy", "filerProxy", false},
+		{"keyless direct", "direct", true},
+		{"keyless filer proxy", "filerProxy", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testMountMetadataReplayAuthorization(t, tc.access, tc.readAuth)
+		})
+	}
+}
+
+func testMountMetadataReplayAuthorization(t *testing.T, access string, readAuth bool) {
+	t.Helper()
+	event := &filer_pb.SubscribeMetadataResponse{
 		Directory: "/dir",
 		TsNs:      time.Now().UnixNano(),
 		EventNotification: &filer_pb.EventNotification{
 			NewEntry: &filer_pb.Entry{Name: "file", Attributes: &filer_pb.FuseAttributes{FileSize: 7}},
 		},
-	})
+	}
+	logData := buildLogFileData(event)
 
 	var proxiedChunkIds atomic.Value
 	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -102,8 +130,10 @@ func TestSubscribeMetaEventsReplaysThroughFilerProxy(t *testing.T) {
 	t.Cleanup(func() { _ = listener.Close() })
 
 	testServer := &proxyFilerServer{
-		chunk: &filer_pb.FileChunk{FileId: "4471,ce598bfff8416e", Size: uint64(len(logData))},
-		stop:  make(chan struct{}),
+		event:          event,
+		supportsChunks: make(chan bool, 1),
+		chunk:          &filer_pb.FileChunk{FileId: "4471,ce598bfff8416e", Size: uint64(len(logData))},
+		stop:           make(chan struct{}),
 	}
 	server := pb.NewGrpcServer()
 	filer_pb.RegisterSeaweedFilerServer(server, testServer)
@@ -132,13 +162,18 @@ func TestSubscribeMetaEventsReplaysThroughFilerProxy(t *testing.T) {
 		option: &Option{
 			ChunkSizeLimit:     1024,
 			ConcurrentReaders:  1,
-			VolumeServerAccess: "filerProxy",
+			VolumeServerAccess: access,
+			VolumeReadAuth:     readAuth,
 			FilerMountRootPath: "/",
 			FilerAddresses: []pb.ServerAddress{
 				pb.NewServerAddressWithGrpcPort(proxyUrl.Host, listener.Addr().(*net.TCPAddr).Port),
 			},
 			GrpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials()),
 		},
+	}
+	if readAuth {
+		wfs.installReadAuth()
+		t.Cleanup(func() { security.SetVolumeReadTokenProvider(nil) })
 	}
 	wfs.metaCache = meta_cache.NewMetaCache(
 		filepath.Join(t.TempDir(), "meta"),
@@ -158,7 +193,7 @@ func TestSubscribeMetaEventsReplaysThroughFilerProxy(t *testing.T) {
 	followed := make(chan struct{})
 	go func() {
 		defer close(followed)
-		meta_cache.SubscribeMetaEvents(wfs.metaCache, wfs.signature, wfs, wfs.LookupFn(), wfs.option.FilerMountRootPath, 0, false, nil)
+		meta_cache.SubscribeMetaEvents(context.Background(), wfs.metaCache, wfs.signature, wfs, wfs.metadataLogLookupFn(), wfs.option.FilerMountRootPath, 0, false, nil, nil)
 	}()
 
 	select {
@@ -170,8 +205,15 @@ func TestSubscribeMetaEventsReplaysThroughFilerProxy(t *testing.T) {
 	if got := testServer.volumeLookups.Load(); got != 0 {
 		t.Errorf("filerProxy mount resolved %d volume locations, want 0", got)
 	}
-	if got, _ := proxiedChunkIds.Load().(string); got != testServer.chunk.FileId {
-		t.Errorf("filer proxy served chunk %q, want %q", got, testServer.chunk.FileId)
+	if got := <-testServer.supportsChunks; got == readAuth {
+		t.Errorf("metadata chunk capability = %v, want %v", got, !readAuth)
+	}
+	wantChunk := testServer.chunk.FileId
+	if readAuth {
+		wantChunk = ""
+	}
+	if got, _ := proxiedChunkIds.Load().(string); got != wantChunk {
+		t.Errorf("filer proxy served chunk %q, want %q", got, wantChunk)
 	}
 
 	entry, _, err := wfs.metaCache.FindEntry(context.Background(), util.FullPath("/dir/file"))
@@ -180,5 +222,63 @@ func TestSubscribeMetaEventsReplaysThroughFilerProxy(t *testing.T) {
 	}
 	if entry.Attr.FileSize != 7 {
 		t.Errorf("replayed file size %d, want 7", entry.Attr.FileSize)
+	}
+}
+
+// gapFilerServer breaks the first subscription, losing whatever it would have
+// sent, and holds every later one open.
+type gapFilerServer struct {
+	filer_pb.UnimplementedSeaweedFilerServer
+	attempts atomic.Int32
+	resumed  chan struct{}
+}
+
+func (s *gapFilerServer) SubscribeMetadata(req *filer_pb.SubscribeMetadataRequest, stream filer_pb.SeaweedFiler_SubscribeMetadataServer) error {
+	if s.attempts.Add(1) == 1 {
+		return status.Error(codes.Internal, "stream broken")
+	}
+	select {
+	case s.resumed <- struct{}{}:
+	default:
+	}
+	<-stream.Context().Done()
+	return stream.Context().Err()
+}
+
+// After a subscription gap the kernel's cached listings go along with the
+// mount's: the events that would have dropped them may be among those missed.
+func TestSubscriptionGapDropsKernelListings(t *testing.T) {
+	wfs, _ := newMetaSubscriberMount(t)
+	notifies := recordKernelNotifies(t)
+	wfs.fuseServer = &fuse.Server{}
+	fake := &gapFilerServer{resumed: make(chan struct{}, 1)}
+	wfs.option.FilerAddresses = []pb.ServerAddress{listenFiler(t, fake)}
+
+	root, dir := util.FullPath("/"), util.FullPath("/dir")
+	dirInode := wfs.inodeToPath.Lookup(dir, time.Now().Unix(), true, false, 0, false)
+	wfs.inodeToPath.MarkChildrenCached(dir)
+	rootInode, _ := wfs.inodeToPath.GetInode(root)
+
+	follower := &meta_cache.MetadataFollower{
+		PathPrefixToWatch: "/etc/seaweedfs/",
+		ProcessEventFn:    func(*filer_pb.SubscribeMetadataResponse) error { return nil },
+	}
+	wfs.followMetadataUpdates(time.Unix(0, 1), follower)
+	t.Cleanup(func() {
+		wfs.stopMetadataFollow()
+		wfs.metaCache.Shutdown()
+	})
+
+	select {
+	case <-fake.resumed:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the follow never resubscribed after the gap")
+	}
+	if wfs.inodeToPath.IsChildrenCached(dir) {
+		t.Fatal("cached listing survived the gap")
+	}
+	notified := notifies.since(0)
+	if !slices.Contains(notified, rootInode) || !slices.Contains(notified, dirInode) {
+		t.Fatalf("kernel listings dropped for inodes %v, want root %d and dir %d", notified, rootInode, dirInode)
 	}
 }

@@ -2,6 +2,7 @@ package weed_server
 
 import (
 	"context"
+	"os"
 	"strconv"
 	"testing"
 	"time"
@@ -31,6 +32,8 @@ func one(c *filer_pb.WriteCondition_Clause) *filer_pb.WriteCondition {
 func TestWriteConditionSatisfied(t *testing.T) {
 	base := time.Unix(1700000000, 0)
 	present := entryWithETag("abc", base)
+	plainDir := &filer.Entry{FullPath: "/test/obj", Attr: filer.Attr{Mode: os.ModeDir | 0755}}
+	objectDir := &filer.Entry{FullPath: "/test/obj", Attr: filer.Attr{Mode: os.ModeDir | 0755, Mime: "text/plain"}}
 
 	cases := []struct {
 		name string
@@ -43,6 +46,11 @@ func TestWriteConditionSatisfied(t *testing.T) {
 		{"ifnotexists-present", one(&filer_pb.WriteCondition_Clause{Kind: filer_pb.WriteCondition_IF_NOT_EXISTS}), present, false},
 		{"ifexists-absent", one(&filer_pb.WriteCondition_Clause{Kind: filer_pb.WriteCondition_IF_EXISTS}), nil, false},
 		{"ifexists-present", one(&filer_pb.WriteCondition_Clause{Kind: filer_pb.WriteCondition_IF_EXISTS}), present, true},
+		{"ifexists-plain-dir", one(&filer_pb.WriteCondition_Clause{Kind: filer_pb.WriteCondition_IF_EXISTS}), plainDir, true},
+		{"ifobjectexists-absent", one(&filer_pb.WriteCondition_Clause{Kind: filer_pb.WriteCondition_IF_OBJECT_EXISTS}), nil, false},
+		{"ifobjectexists-present", one(&filer_pb.WriteCondition_Clause{Kind: filer_pb.WriteCondition_IF_OBJECT_EXISTS}), present, true},
+		{"ifobjectexists-plain-dir", one(&filer_pb.WriteCondition_Clause{Kind: filer_pb.WriteCondition_IF_OBJECT_EXISTS}), plainDir, false},
+		{"ifobjectexists-object-dir", one(&filer_pb.WriteCondition_Clause{Kind: filer_pb.WriteCondition_IF_OBJECT_EXISTS}), objectDir, true},
 		{"etagmatch-hit", one(&filer_pb.WriteCondition_Clause{Kind: filer_pb.WriteCondition_IF_ETAG_MATCH, Etags: []string{`"abc"`}}), present, true},
 		{"etagmatch-miss", one(&filer_pb.WriteCondition_Clause{Kind: filer_pb.WriteCondition_IF_ETAG_MATCH, Etags: []string{`"zzz"`}}), present, false},
 		{"etagmatch-absent", one(&filer_pb.WriteCondition_Clause{Kind: filer_pb.WriteCondition_IF_ETAG_MATCH, Etags: []string{`"abc"`}}), nil, false},
@@ -222,6 +230,28 @@ func TestIfEntryEqualNormalizesExpected(t *testing.T) {
 	}
 }
 
+// A store that keeps the entry as given (JSON-backed stores) returns FileSize
+// zero beside chunks; an expected entry read from it must still match it.
+func TestIfEntryEqualUnnormalizedStored(t *testing.T) {
+	stored := &filer.Entry{
+		FullPath: "/d/f",
+		Attr:     filer.Attr{Mtime: time.Unix(42, 0)},
+		Chunks: []*filer_pb.FileChunk{
+			{Fid: &filer_pb.FileId{VolumeId: 3, FileKey: 1, Cookie: 2}, Size: 4},
+		},
+	}
+	cond := one(&filer_pb.WriteCondition_Clause{
+		Kind:          filer_pb.WriteCondition_IF_ENTRY_EQUAL,
+		ExpectedEntry: stored.ToProtoEntry(),
+	})
+	if !writeConditionSatisfied(cond, stored) {
+		t.Error("an entry read from the store must equal the stored entry")
+	}
+	if stored.FileSize != 0 {
+		t.Fatalf("the check changed the stored entry's FileSize to %d", stored.FileSize)
+	}
+}
+
 // A stamp built from the metadata-log event carries chunks in serialized
 // form (file_id moved into fid), while the stored entry came through
 // FindEntry which restores file_id. The comparison must still match.
@@ -271,8 +301,29 @@ func TestStoredEntryETag(t *testing.T) {
 	if got := storedEntryETag(remoteStale); got != "ab" {
 		t.Errorf("stale remote size falls to md5: got %q", got)
 	}
-	if got := storedEntryETag(&filer.Entry{}); got != "" {
+	if got := storedEntryETag(&filer.Entry{}); got != "d41d8cd98f00b204e9800998ecf8427e" {
 		t.Errorf("empty entry: got %q", got)
+	}
+	inline := &filer.Entry{Attr: filer.Attr{FileSize: 5}, Content: []byte("hello")}
+	if got := storedEntryETag(inline); got != "5d41402abc4b2a76b9719d911017c592" {
+		t.Errorf("inline content: got %q", got)
+	}
+	if got := storedEntryETag(&filer.Entry{Attr: filer.Attr{FileSize: 4096}}); got != "" {
+		t.Errorf("hole only: got %q", got)
+	}
+}
+
+// A mount writes an empty file with no MD5 and no chunks; If-Match with the
+// ETag the gateway answers for it (the MD5 of nothing) must hold.
+func TestETagMatchOnEntryWithoutChunks(t *testing.T) {
+	empty := &filer.Entry{FullPath: "/buckets/b/empty"}
+	match := one(&filer_pb.WriteCondition_Clause{Kind: filer_pb.WriteCondition_IF_ETAG_MATCH, Etags: []string{`"d41d8cd98f00b204e9800998ecf8427e"`}})
+	if !writeConditionSatisfied(match, empty) {
+		t.Error("If-Match with the MD5 of nothing must hold for an empty file")
+	}
+	noneMatch := one(&filer_pb.WriteCondition_Clause{Kind: filer_pb.WriteCondition_IF_ETAG_NOT_MATCH, Etags: []string{`"d41d8cd98f00b204e9800998ecf8427e"`}})
+	if writeConditionSatisfied(noneMatch, empty) {
+		t.Error("If-None-Match with the MD5 of nothing must fail for an empty file")
 	}
 }
 
@@ -318,9 +369,12 @@ func TestCreateEntryConditionEnforced(t *testing.T) {
 	}
 }
 
-// CreateEntry reuses a provided existing entry instead of reading the store
-// again; passing nil makes it look the path up itself.
-func TestCreateEntryReusesProvidedExisting(t *testing.T) {
+// One create reads the path once, whether the caller brought the entry it
+// fetched or CreateEntry looked it up itself: existing saves the create's
+// lookup, and the write no longer reads the path a second time for the
+// hard link the name leaves behind. Either read coming back makes its
+// run count two.
+func TestCreateEntryReadsThePathOnce(t *testing.T) {
 	existing := &filer.Entry{
 		FullPath: "/test/obj",
 		Attr:     filer.Attr{Inode: 1, Mtime: time.Unix(1700000000, 0), Crtime: time.Unix(1700000000, 0)},
@@ -333,9 +387,6 @@ func TestCreateEntryReusesProvidedExisting(t *testing.T) {
 		}
 	}
 
-	// Provided existing vs nil: the only difference is CreateEntry's own lookup,
-	// so providing it must save exactly one path read (other store-layer reads
-	// during the overwrite are the same in both runs).
 	store := newRenameTestStore()
 	store.entries["/test/obj"] = existing.ShallowClone()
 	f := newRenameTestFiler(t, store)
@@ -352,8 +403,25 @@ func TestCreateEntryReusesProvidedExisting(t *testing.T) {
 	}
 	withNil := store2.findEntryCallCount("/test/obj")
 
-	if withNil != withExisting+1 {
-		t.Fatalf("providing existing should save one path lookup: existing=%d nil=%d", withExisting, withNil)
+	if withExisting != 1 || withNil != 1 {
+		t.Fatalf("one create should read the path once: existing=%d nil=%d", withExisting, withNil)
+	}
+
+	// And the create has to use what it was given, not just count one read: over
+	// an empty store only the update branch carries crtime from the entry passed
+	// in, so a create that ignored it would look the path up, find nothing, and
+	// insert a row with no crtime.
+	store3 := newRenameTestStore()
+	f3 := newRenameTestFiler(t, store3)
+	if err := f3.CreateEntry(context.Background(), newEntry(), existing, false, false, nil, true, f3.MaxFilenameLength); err != nil {
+		t.Fatalf("create over an empty store: %v", err)
+	}
+	got, err := store3.FindEntry(context.Background(), "/test/obj")
+	if err != nil {
+		t.Fatalf("read back: %v", err)
+	}
+	if !got.Attr.Crtime.Equal(existing.Attr.Crtime) {
+		t.Fatalf("the create did not use the entry it was given: crtime %v, want %v", got.Attr.Crtime, existing.Attr.Crtime)
 	}
 }
 
@@ -432,5 +500,37 @@ func TestDeleteCutoff(t *testing.T) {
 	}
 	if !time.Unix(farSec+1, 0).After(farCutoff) {
 		t.Fatal("entry past the guarded far-future second must be treated as newer")
+	}
+}
+
+func TestDeleteEntryKeepsAnEntryModifiedAfterTheCutoff(t *testing.T) {
+	listed := time.Unix(1700000000, 500)
+	for _, tc := range []struct {
+		name  string
+		req   *filer_pb.DeleteEntryRequest
+		mtime time.Time
+		kept  bool
+	}{
+		{"ns cutoff, unchanged", &filer_pb.DeleteEntryRequest{IfNotModifiedAfterNs: listed.UnixNano()}, listed, false},
+		{"ns cutoff, modified since", &filer_pb.DeleteEntryRequest{IfNotModifiedAfterNs: listed.UnixNano()}, listed.Add(time.Nanosecond), true},
+		{"seconds cutoff, same second", &filer_pb.DeleteEntryRequest{IfNotModifiedAfter: listed.Unix()}, listed.Add(time.Millisecond), false},
+		{"seconds cutoff, modified since", &filer_pb.DeleteEntryRequest{IfNotModifiedAfter: listed.Unix()}, listed.Add(time.Second), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := newRenameTestStore()
+			store.entries["/test/obj"] = &filer.Entry{
+				FullPath: "/test/obj",
+				Attr:     filer.Attr{Inode: 1, Mtime: tc.mtime, Mode: 0644},
+			}
+			fs := &FilerServer{filer: newRenameTestFiler(t, store), option: &FilerOption{}, entryLockTable: util.NewLockTable[util.FullPath]()}
+			tc.req.Directory, tc.req.Name = "/test", "obj"
+			resp, err := fs.DeleteEntry(context.Background(), tc.req)
+			if err != nil || resp.Error != "" {
+				t.Fatalf("DeleteEntry: %v %q", err, resp.GetError())
+			}
+			if _, kept := store.entries["/test/obj"]; kept != tc.kept {
+				t.Fatalf("kept = %v, want %v", kept, tc.kept)
+			}
+		})
 	}
 }

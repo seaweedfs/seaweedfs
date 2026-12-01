@@ -254,6 +254,7 @@ spark = (SparkSession.builder
     .config("spark.hadoop.hive.metastore.schema.verification.record.version", "false")
     .config("spark.jars.ivy", ivy_dir)
     .config("spark.jars.packages", "org.apache.hadoop:hadoop-aws:3.3.2,com.amazonaws:aws-java-sdk-bundle:1.12.262")
+    .config("spark.jars.repositories", "https://maven-central.storage-download.googleapis.com/maven2/")
     .config("spark.hadoop.fs.s3a.access.key", "test")
     .config("spark.hadoop.fs.s3a.secret.key", "test")
     .config("spark.hadoop.fs.s3a.endpoint", "host.docker.internal:%d")

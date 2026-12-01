@@ -78,6 +78,12 @@ func (dn *DataNode) UpdateEcShards(actualShards []*erasure_coding.EcVolumeInfo) 
 				deletedShards = append(deletedShards, d)
 				deletedShardCount += d.ShardsInfo.Count()
 			}
+			// Counts move without any shard changing hands, and the
+			// rewrite below only runs on a membership change, so publish
+			// the new counts on their own.
+			if ecCountsChanged(ecShards, actualEcShards) {
+				disk.refreshEcShardCounts(key.vid, key.diskId, actualEcShards.FileCount, actualEcShards.DeleteCount)
+			}
 		}
 
 		if (newShardCount - deletedShardCount) != 0 {
@@ -111,6 +117,18 @@ func (dn *DataNode) UpdateEcShards(actualShards []*erasure_coding.EcVolumeInfo) 
 	}
 
 	return
+}
+
+// ecCountsChanged reports whether a heartbeat moves the stored FileCount or
+// DeleteCount. A message reporting 0/0 did not count (older volume servers omit
+// the fields), so it keeps the stored values and carries them onto the incoming
+// record in case the map is rewritten.
+func ecCountsChanged(stored, actual *erasure_coding.EcVolumeInfo) bool {
+	if actual.FileCount == 0 && actual.DeleteCount == 0 {
+		actual.FileCount, actual.DeleteCount = stored.FileCount, stored.DeleteCount
+		return false
+	}
+	return actual.FileCount != stored.FileCount || actual.DeleteCount != stored.DeleteCount
 }
 
 // getEcShardsLocked returns the flat list of per-physical-disk EC shard
@@ -198,12 +216,12 @@ func (dn *DataNode) DeltaUpdateEcShards(newShards, deletedShards []*erasure_codi
 }
 
 func (dn *DataNode) AddOrUpdateEcShard(s *erasure_coding.EcVolumeInfo) {
-	disk := dn.getOrCreateDisk(s.DiskType)
+	disk := dn.getOrCreateDiskWithLock(s.DiskType)
 	disk.AddOrUpdateEcShard(s)
 }
 
 func (dn *DataNode) DeleteEcShard(s *erasure_coding.EcVolumeInfo) {
-	disk := dn.getOrCreateDisk(s.DiskType)
+	disk := dn.getOrCreateDiskWithLock(s.DiskType)
 	disk.DeleteEcShard(s)
 }
 

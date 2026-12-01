@@ -360,9 +360,10 @@ type mockSMQRecord struct {
 	key       []byte
 	value     []byte
 	timestamp int64
+	offset    int64
 }
 
 func (m *mockSMQRecord) GetKey() []byte      { return m.key }
 func (m *mockSMQRecord) GetValue() []byte    { return m.value }
 func (m *mockSMQRecord) GetTimestamp() int64 { return m.timestamp }
-func (m *mockSMQRecord) GetOffset() int64    { return 0 }
+func (m *mockSMQRecord) GetOffset() int64    { return m.offset }

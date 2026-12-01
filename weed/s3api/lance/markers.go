@@ -23,9 +23,14 @@ func datasetDir(location string) string {
 }
 
 func (s *Server) entryExists(r *http.Request, dir, name string) (bool, error) {
-	found := false
+	entry, err := s.lookupEntry(r, dir, name)
+	return entry != nil, err
+}
+
+func (s *Server) lookupEntry(r *http.Request, dir, name string) (*filer_pb.Entry, error) {
+	var found *filer_pb.Entry
 	err := s.filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
-		_, lookupErr := filer_pb.LookupEntry(r.Context(), client, &filer_pb.LookupDirectoryEntryRequest{
+		resp, lookupErr := filer_pb.LookupEntry(r.Context(), client, &filer_pb.LookupDirectoryEntryRequest{
 			Directory: dir,
 			Name:      name,
 		})
@@ -35,7 +40,7 @@ func (s *Server) entryExists(r *http.Request, dir, name string) (bool, error) {
 		if lookupErr != nil {
 			return lookupErr
 		}
-		found = true
+		found = resp.Entry
 		return nil
 	})
 	return found, err

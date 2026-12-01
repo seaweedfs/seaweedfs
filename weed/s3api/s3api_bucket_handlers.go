@@ -31,6 +31,7 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/security"
 	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
 )
 
@@ -504,6 +505,9 @@ func (s3a *S3ApiServer) DeleteBucketHandler(w http.ResponseWriter, r *http.Reque
 		}
 	}
 
+	if !s3a.iam.untrackInFlight(r) {
+		return
+	}
 	// The filer resolves and drops the bucket's collection inside the delete;
 	// it keeps a shared one rather than risk another bucket's volumes.
 	err := s3a.rm(r.Context(), s3a.option.BucketsPath, bucket, false, true)
@@ -1005,7 +1009,7 @@ func (s3a *S3ApiServer) AuthWithPublicRead(handler http.HandlerFunc, action Acti
 			return
 		}
 		authType := getRequestAuthType(r)
-		isAnonymous := authType == authTypeAnonymous
+		isAnonymous := s3a.iam.isAnonymousRequest(r)
 
 		glog.V(4).Infof("AuthWithPublicRead: bucket=%s, object=%s, authType=%v, isAnonymous=%v", bucket, object, authType, isAnonymous)
 
@@ -1122,8 +1126,13 @@ func (s3a *S3ApiServer) PutBucketAclHandler(w http.ResponseWriter, r *http.Reque
 	// the bucket has one, else the request's account — an anonymous request
 	// resolves to the admin account, the registry's default bucket owner.
 	ownerId := aclAccountId
-	if config, errCode := s3a.getBucketConfig(bucket); errCode == s3err.ErrNone && config.Owner != "" {
-		ownerId = config.Owner
+	bucketConfig, errCode := s3a.getBucketConfig(bucket)
+	if errCode != s3err.ErrNone {
+		s3err.WriteErrorResponse(w, r, errCode)
+		return
+	}
+	if bucketConfig.Owner != "" {
+		ownerId = bucketConfig.Owner
 	}
 
 	// Get bucket ownership settings (these would be used for ownership validation in a full implementation)
@@ -1132,6 +1141,9 @@ func (s3a *S3ApiServer) PutBucketAclHandler(w http.ResponseWriter, r *http.Reque
 
 	// Use the existing ACL parsing logic to handle both canned ACLs and XML body
 	grants, errCode := ExtractAcl(r, s3a.iam, bucketOwnership, bucketOwnerId, ownerId, aclAccountId)
+	if errCode == s3err.ErrNone {
+		errCode = rejectPublicGrants(bucketConfig, grants)
+	}
 	if errCode != s3err.ErrNone {
 		s3err.WriteErrorResponse(w, r, errCode)
 		return
@@ -1199,7 +1211,7 @@ func (s3a *S3ApiServer) GetBucketLifecycleConfigurationHandler(w http.ResponseWr
 		return
 	}
 	// ReadFilerConfFromFilers provides multi-filer failover
-	fc, err := filer.ReadFilerConfFromFilers(s3a.option.Filers, s3a.option.GrpcDialOption, nil)
+	fc, err := filer.ReadFilerConfFromFilers(s3a.option.Filers, s3a.option.GrpcDialOption, nil, security.FilerAdminToken)
 	if err != nil {
 		glog.Errorf("GetBucketLifecycleConfigurationHandler: %s", err)
 		s3err.WriteErrorResponse(w, r, s3err.ErrInternalError)
@@ -1391,9 +1403,14 @@ func (s3a *S3ApiServer) GetBucketLocationHandler(w http.ResponseWriter, r *http.
 	writeSuccessResponseXML(w, r, CreateBucketConfiguration{})
 }
 
-// GetBucketRequestPaymentHandler Get bucket location
+// GetBucketRequestPaymentHandler Get bucket request payment
 // https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetBucketRequestPayment.html
 func (s3a *S3ApiServer) GetBucketRequestPaymentHandler(w http.ResponseWriter, r *http.Request) {
+	bucket, _ := s3_constants.GetBucketAndObject(r)
+	if err := s3a.checkBucket(r, bucket); err != s3err.ErrNone {
+		s3err.WriteErrorResponse(w, r, err)
+		return
+	}
 	writeSuccessResponseXML(w, r, RequestPaymentConfiguration{Payer: "BucketOwner"})
 }
 
@@ -1492,7 +1509,7 @@ func (s3a *S3ApiServer) GetBucketOwnershipControls(w http.ResponseWriter, r *htt
 // DeleteBucketOwnershipControls https://docs.aws.amazon.com/AmazonS3/latest/API/API_DeleteBucketOwnershipControls.html
 func (s3a *S3ApiServer) DeleteBucketOwnershipControls(w http.ResponseWriter, r *http.Request) {
 	bucket, _ := s3_constants.GetBucketAndObject(r)
-	glog.V(3).Infof("PutBucketOwnershipControls %s", bucket)
+	glog.V(3).Infof("DeleteBucketOwnershipControls %s", bucket)
 
 	errCode := s3a.checkAccessByOwnership(r, bucket)
 	if errCode != s3err.ErrNone {
@@ -1516,17 +1533,16 @@ func (s3a *S3ApiServer) DeleteBucketOwnershipControls(w http.ResponseWriter, r *
 		return
 	}
 
-	delete(bucketEntry.Extended, s3_constants.ExtOwnershipKey)
-	err = s3a.updateEntry(s3a.option.BucketsPath, bucketEntry)
-	if err != nil {
-		s3err.WriteErrorResponse(w, r, s3err.ErrInternalError)
+	if errCode := s3a.updateBucketConfig(bucket, func(config *BucketConfig) error {
+		config.Ownership = ""
+		config.OwnershipDeleted = true
+		return nil
+	}); errCode != s3err.ErrNone {
+		s3err.WriteErrorResponse(w, r, errCode)
 		return
 	}
 
-	emptyOwnershipControls := &s3.OwnershipControls{
-		Rules: []*s3.OwnershipControlsRule{},
-	}
-	s3err.WriteAwsXMLResponse(w, r, http.StatusOK, emptyOwnershipControls)
+	s3err.WriteEmptyResponse(w, r, http.StatusNoContent)
 }
 
 // GetBucketVersioningHandler Get Bucket Versioning status

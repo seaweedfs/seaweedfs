@@ -1,10 +1,9 @@
 WEED := ./weed
 VEC := ./weed-vector
-WORKER_MANIFEST := ../../rust/sw-vector-distributed/Cargo.toml
-ifneq ($(wildcard $(WORKER_MANIFEST)),)
-WORKER := ./weed-vector-worker
-endif
+CLI := ./weed-vector-cli
+ENGINE_MANIFEST := ../../rust/sw-vector-distributed/Cargo.toml
 VOLUME := ./weed-volume
+LANCE_WORKER := ./weed-worker
 CARGO_PROFILE ?= release
 CARGO_TARGET_DIR ?= $(abspath ../../seaweed-vector/target)
 override CARGO_TARGET_DIR := $(abspath $(CARGO_TARGET_DIR))
@@ -19,28 +18,37 @@ $(WEED): FORCE
 	go build -o $(WEED) ../../weed
 
 $(VEC): FORCE
+ifneq ($(wildcard $(ENGINE_MANIFEST)),)
+	cargo build --locked --profile $(CARGO_PROFILE) --manifest-path ../../rust/Cargo.toml -p sw-vector-distributed --bin weed-vector
+else
 	cd ../../seaweed-vector && cargo build --locked --profile $(CARGO_PROFILE) -p weed-vector-server
+endif
 	cp $(CARGO_OUTPUT)/weed-vector $(VEC)
 
-ifneq ($(WORKER),)
-$(WORKER): $(VEC) FORCE
-	cargo build --locked --profile $(CARGO_PROFILE) --manifest-path ../../rust/Cargo.toml -p sw-vector-distributed --bin weed-vector
-	cp $(CARGO_OUTPUT)/weed-vector $(WORKER)
-endif
+$(CLI): FORCE
+	cd ../../seaweed-vector && cargo build --locked --profile $(CARGO_PROFILE) -p weed-vector-core --bin weed-vector-cli
+	cp $(CARGO_OUTPUT)/weed-vector-cli $(CLI)
 
-$(VOLUME): $(VEC) $(WORKER) FORCE
+$(LANCE_WORKER): FORCE
+	cargo build --locked --profile $(CARGO_PROFILE) --manifest-path ../../seaweed-worker/Cargo.toml -p weed-lance-worker --bin weed-worker
+	cp $(CARGO_OUTPUT)/weed-worker $(LANCE_WORKER)
+
+$(VOLUME): $(VEC) FORCE
 	cargo build --locked --profile $(CARGO_PROFILE) --manifest-path ../../seaweed-volume/Cargo.toml --bin weed-volume
 	cp $(CARGO_OUTPUT)/weed-volume $(VOLUME)
 
 FORCE:
 
-build: $(WEED) $(VEC) $(WORKER) $(VOLUME)
+build: $(WEED) $(VEC) $(VOLUME)
+ifneq ($(VECTOR_WORKER),)
+build: $(CLI) $(LANCE_WORKER)
+endif
 
 test: build
 	./run_test.sh
 
-perf: build
+perf: build $(CLI)
 	./run_perf.sh
 
 clean:
-	rm -f $(WEED) $(VEC) ./weed-vector-worker $(VOLUME)
+	rm -f $(WEED) $(VEC) $(CLI) $(LANCE_WORKER) $(VOLUME)

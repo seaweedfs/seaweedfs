@@ -13,11 +13,19 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/security"
 	"google.golang.org/grpc"
 )
 
 type LockClient struct {
-	grpcDialOption  grpc.DialOption
+	grpcDialOption grpc.DialOption
+	// RequestContext, when set before using the client, supplies per-attempt
+	// metadata for lock, renewal and unlock RPCs. Generic clients retain their
+	// existing authority when it is nil.
+	RequestContext func(context.Context) context.Context
+	// TokenSource supplies per-call filer authorization. A nil source preserves
+	// the existing anonymous behavior.
+	TokenSource     security.FilerTokenSource
 	maxLockDuration time.Duration
 	sleepDuration   time.Duration
 	seedFiler       pb.ServerAddress
@@ -164,7 +172,7 @@ type LiveLock struct {
 	isLocked            int32 // 0 = unlocked, 1 = locked; use atomic operations
 	self                string
 	lc                  *LockClient
-	owner               string
+	owner               atomic.Pointer[string] // read by other goroutines through LockOwner
 	lockTTL             time.Duration
 	consecutiveFailures int // Track connection failures to trigger fallback
 }
@@ -182,7 +190,7 @@ func (lc *LockClient) NewShortLivedLock(key string, owner string) (lock *LiveLoc
 		self:           owner,
 		lc:             lc,
 	}
-	if err := lock.retryUntilLocked(5 * time.Second); err != nil {
+	if err := lock.retryUntilLocked(5*time.Second, 0); err != nil {
 		glog.Warningf("create lock %s: %v", key, err)
 		return nil
 	}
@@ -194,6 +202,17 @@ func (lc *LockClient) NewShortLivedLock(key string, owner string) (lock *LiveLoc
 // synchronous acquisition of NewShortLivedLock with the auto-renewal of
 // StartLongLivedLock. Release with Stop().
 func (lc *LockClient) NewBlockingLongLivedLock(key, owner string, lockTTL time.Duration) *LiveLock {
+	lock, err := lc.NewBlockingLongLivedLockWithin(key, owner, lockTTL, 0)
+	if err != nil {
+		glog.Warningf("create lock %s: %v", key, err)
+		return nil
+	}
+	return lock
+}
+
+// NewBlockingLongLivedLockWithin is NewBlockingLongLivedLock that gives up once
+// another owner has held the lock for maxWait. Zero waits without bound.
+func (lc *LockClient) NewBlockingLongLivedLockWithin(key, owner string, lockTTL, maxWait time.Duration) (*LiveLock, error) {
 	if lockTTL == 0 {
 		lockTTL = lock_manager.LiveLockTTL
 	}
@@ -207,10 +226,8 @@ func (lc *LockClient) NewBlockingLongLivedLock(key, owner string, lockTTL time.D
 		lc:             lc,
 		lockTTL:        lockTTL,
 	}
-	// Block until acquired
-	if err := lock.retryUntilLocked(lockTTL); err != nil {
-		glog.Warningf("create lock %s: %v", key, err)
-		return nil
+	if err := lock.retryUntilLocked(lockTTL, maxWait); err != nil {
+		return nil, err
 	}
 	// Start renewal goroutine using a ticker for interruptible sleep
 	lock.renewalDone = make(chan struct{})
@@ -231,7 +248,7 @@ func (lc *LockClient) NewBlockingLongLivedLock(key, owner string, lockTTL time.D
 			}
 		}
 	}()
-	return lock
+	return lock, nil
 }
 
 // StartLongLivedLock starts a goroutine to lock the key and returns immediately.
@@ -310,7 +327,8 @@ func (lc *LockClient) StartLongLivedLock(key string, owner string, onLockOwnerCh
 // several seconds): when a holder on another mount releases the lock, the
 // waiter must pick it up promptly, otherwise cross-mount write handoff stalls
 // long enough to time out clients.
-func (lock *LiveLock) retryUntilLocked(lockDuration time.Duration) error {
+func (lock *LiveLock) retryUntilLocked(lockDuration, maxWait time.Duration) error {
+	started := time.Now()
 	// The retry window bounds the attempts against one route: the clock
 	// starts before the first attempt and each attempt gets what is left
 	// of it. A spent window on a non-seed target falls back to the seed
@@ -356,7 +374,10 @@ func (lock *LiveLock) retryUntilLocked(lockDuration time.Duration) error {
 		glog.V(1).Infof("create lock %s: %v", lock.key, err)
 		if strings.Contains(err.Error(), "lock already owned") {
 			// Ordinary contention: a reachable server holds the lock, so
-			// waiting is the point and has no bound.
+			// waiting is the point and is bounded only by maxWait.
+			if maxWait > 0 && time.Since(started) >= maxWait {
+				return err
+			}
 			unavailableSince = time.Now()
 			continue
 		}
@@ -378,6 +399,7 @@ func (lock *LiveLock) AttemptToLock(lockDuration time.Duration) error {
 
 func (lock *LiveLock) attemptToLockWithin(lockDuration, attemptTimeout time.Duration) (granted bool, err error) {
 	glog.V(4).Infof("LOCK: AttemptToLock key=%s owner=%s", lock.key, lock.self)
+	sentAt := time.Now()
 	errorMessage, granted, err := lock.doLock(lockDuration, attemptTimeout)
 	if err != nil {
 		glog.V(1).Infof("LOCK: doLock failed for key=%s: %v", lock.key, err)
@@ -404,6 +426,9 @@ func (lock *LiveLock) attemptToLockWithin(lockDuration, attemptTimeout time.Dura
 		// Only log when transitioning from unlocked to locked
 		glog.V(1).Infof("LOCK: Successfully acquired key=%s owner=%s", lock.key, lock.self)
 	}
+	// The server counts the lease from when it got the request, so a lease
+	// counted from the send never outlives the one the server holds.
+	atomic.StoreInt64(&lock.expireAtNs, sentAt.Add(lockDuration.Truncate(time.Second)).UnixNano())
 	atomic.StoreInt32(&lock.isLocked, 1)
 	return true, nil
 }
@@ -415,9 +440,12 @@ func (lock *LiveLock) StopShortLivedLock() error {
 	defer func() {
 		atomic.StoreInt32(&lock.isLocked, 0)
 	}()
-	return pb.WithFilerClient(false, 0, lock.hostFiler, lock.grpcDialOption, func(client filer_pb.SeaweedFilerClient) error {
+	return pb.WithGrpcFilerClient(false, 0, lock.hostFiler, lock.grpcDialOption, lock.lc.TokenSource, func(client filer_pb.SeaweedFilerClient) error {
 		ctx, cancel := context.WithTimeout(context.Background(), lock.lc.lockRpcTimeout)
 		defer cancel()
+		if lock.lc.RequestContext != nil {
+			ctx = lock.lc.RequestContext(ctx)
+		}
 		_, err := client.DistributedUnlock(ctx, &filer_pb.UnlockRequest{
 			Name:       lock.key,
 			RenewToken: lock.renewToken,
@@ -469,13 +497,16 @@ func (lock *LiveLock) doLock(lockDuration, attemptTimeout time.Duration) (errorM
 		lock.key, lock.hostFiler, lock.self)
 
 	previousHostFiler := lock.hostFiler
-	previousOwner := lock.owner
+	previousOwner := lock.LockOwner()
 
-	err = pb.WithFilerClient(false, 0, lock.hostFiler, lock.grpcDialOption, func(client filer_pb.SeaweedFilerClient) error {
+	err = pb.WithGrpcFilerClient(false, 0, lock.hostFiler, lock.grpcDialOption, lock.lc.TokenSource, func(client filer_pb.SeaweedFilerClient) error {
 		// Bound each attempt: a ring member that is reachable from the masters
 		// but not from this filer would otherwise block on the connect timeout.
 		ctx, cancel := context.WithTimeout(context.Background(), attemptTimeout)
 		defer cancel()
+		if lock.lc.RequestContext != nil {
+			ctx = lock.lc.RequestContext(ctx)
+		}
 		resp, err := client.DistributedLock(ctx, &filer_pb.LockRequest{
 			Name:          lock.key,
 			SecondsToLock: int64(lockDuration.Seconds()),
@@ -518,12 +549,12 @@ func (lock *LiveLock) doLock(lockDuration, attemptTimeout time.Duration) (errorM
 			if resp.LockOwner != "" && resp.LockOwner != previousOwner {
 				// Only log if the owner actually changed
 				glog.V(2).Infof("LOCK: Owner changed from %s to %s for key=%s", previousOwner, resp.LockOwner, lock.key)
-				lock.owner = resp.LockOwner
+				lock.owner.Store(&resp.LockOwner)
 			} else if resp.LockOwner != "" {
-				lock.owner = resp.LockOwner
+				lock.owner.Store(&resp.LockOwner)
 			} else if previousOwner != "" {
 				glog.V(2).Infof("LOCK: Owner cleared for key=%s", lock.key)
-				lock.owner = ""
+				lock.owner.Store(nil)
 			}
 		}
 		return err
@@ -544,7 +575,10 @@ func (lock *LiveLock) doLock(lockDuration, attemptTimeout time.Duration) (errorM
 }
 
 func (lock *LiveLock) LockOwner() string {
-	return lock.owner
+	if owner := lock.owner.Load(); owner != nil {
+		return *owner
+	}
+	return ""
 }
 
 // Generation returns the fencing token for this lock.
@@ -553,7 +587,9 @@ func (lock *LiveLock) Generation() int64 {
 	return atomic.LoadInt64(&lock.generation)
 }
 
-// IsLocked returns true if this instance currently holds the lock
+// IsLocked returns true if this instance currently holds the lock and the
+// lease of its last grant or renewal has not run out, so a renewal that
+// stalled past the lease does not read as still holding it.
 func (lock *LiveLock) IsLocked() bool {
-	return atomic.LoadInt32(&lock.isLocked) == 1
+	return atomic.LoadInt32(&lock.isLocked) == 1 && time.Now().UnixNano() < atomic.LoadInt64(&lock.expireAtNs)
 }

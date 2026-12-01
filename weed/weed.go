@@ -2,9 +2,11 @@ package main
 
 import (
 	"embed"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
+	"math"
 	"os"
 	"strings"
 	"sync"
@@ -17,6 +19,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	flag "github.com/seaweedfs/seaweedfs/weed/util/fla9"
 
+	"github.com/KimMachineGun/automemlimit/memlimit"
 	"github.com/getsentry/sentry-go"
 	"github.com/seaweedfs/seaweedfs/weed/command"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
@@ -88,12 +91,17 @@ func main() {
 	if args[0] != command.GetFuseCommandName() {
 		util_http.InitGlobalHttpClient()
 	}
+	memoryLimit, memoryLimitErr := memlimit.Set()
 	for _, cmd := range commands {
 		if cmd.Name() == args[0] && cmd.Run != nil {
 			cmd.Flag.Usage = func() { cmd.Usage() }
 			cmd.Flag.Parse(args[1:])
 			args = cmd.Flag.Args()
 			IsDebug = cmd.IsDebug
+			if isLongRunningCommand(cmd.Name()) {
+				util.LogTransparentHugePages()
+				logMemoryLimit(memoryLimit, memoryLimitErr)
+			}
 			if !cmd.Run(cmd, args) {
 				fmt.Fprintf(os.Stderr, "\n")
 				cmd.Flag.Usage()
@@ -113,6 +121,34 @@ func main() {
 	fmt.Fprintf(os.Stderr, "weed: unknown subcommand %q\nRun 'weed help' for usage.\n", args[0])
 	setExitStatus(2)
 	exit()
+}
+
+// isLongRunningCommand reports whether the command keeps serving after
+// startup. Only those report the host THP policy, so one-shot tools stay quiet.
+// mini and fuse report it themselves: mini after quieting stderr, fuse only in
+// the child that serves the mount, not in the parent that starts it.
+func isLongRunningCommand(name string) bool {
+	switch name {
+	case "server", "master", "master.follower", "volume", "filer", "s3", "iam",
+		"admin", "worker", "webdav", "sftp", "mount",
+		"filer.sync", "filer.backup", "filer.meta.backup", "filer.replicate",
+		"filer.remote.sync", "filer.remote.gateway",
+		"mq.broker", "mq.agent", "mq.kafka.gateway":
+		return true
+	}
+	return false
+}
+
+// logMemoryLimit reports the Go soft memory limit memlimit.Set left in place:
+// 90% of the cgroup memory limit unless GOMEMLIMIT or AUTOMEMLIMIT overrides it.
+func logMemoryLimit(limit int64, err error) {
+	switch {
+	case errors.Is(err, memlimit.ErrCgroupsNotSupported):
+	case err != nil:
+		glog.Warning(err)
+	case limit != math.MaxInt64:
+		glog.V(0).Infof("Go memory limit: %d MiB; set GOMEMLIMIT, or AUTOMEMLIMIT to a ratio or off, to change it", limit>>20)
+	}
 }
 
 var usageTemplate = `
@@ -202,7 +238,9 @@ func exit() {
 	for _, f := range atexitFuncs {
 		f()
 	}
-	// os.Exit below skips main's deferred flush.
+	// os.Exit below skips main's deferred flush, and glog only flushes its
+	// files every 30s, so a short command would lose its log lines.
+	glog.Flush()
 	sentry.Flush(2 * time.Second)
 	os.Exit(exitStatus)
 }

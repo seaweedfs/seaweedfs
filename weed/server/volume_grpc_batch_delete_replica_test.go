@@ -71,7 +71,7 @@ func TestBatchDelete_WaitsForEveryReplica(t *testing.T) {
 
 	vs := &VolumeServer{
 		store:          store,
-		guard:          security.NewGuard(nil, "", 0, "", 0),
+		guard:          security.NewGuard(nil, "", 0, "", 0, "", ""),
 		grpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials()),
 	}
 	vs.setCurrentMaster(pb.NewServerAddress("127.0.0.1", masterGrpcPort-10000, masterGrpcPort))

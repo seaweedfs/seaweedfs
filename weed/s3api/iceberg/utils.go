@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"path"
 	"strconv"
 	"strings"
 
@@ -75,6 +76,19 @@ func tableLocationFromMetadataLocation(metadataLocation string) string {
 	return trimmed
 }
 
+// tableLocation is where the table GetTable answered for keeps its files: the
+// directory of its metadata, else the one assigned when it was created
+// without a location, else its name path.
+func tableLocation(getResp s3tables.GetTableResponse, bucketName string, namespace []string, tableName string) string {
+	if location := tableLocationFromMetadataLocation(getResp.MetadataLocation); location != "" {
+		return location
+	}
+	if location := strings.TrimSuffix(getResp.WarehouseLocation, "/"); location != "" {
+		return location
+	}
+	return fmt.Sprintf("s3://%s/%s", bucketName, path.Join(flattenNamespacePath(namespace), tableName))
+}
+
 // accessDelegationHeader is how a client asks the catalog to hand back storage
 // credentials along with the table metadata.
 const accessDelegationHeader = "X-Iceberg-Access-Delegation"
@@ -95,12 +109,97 @@ func wantsVendedCredentials(r *http.Request) bool {
 	return false
 }
 
+// credentialDurationHeader lets a client that asks for vended credentials ask
+// for a session shorter than the catalog's configured lifetime, as
+// DurationSeconds does for AWS STS and Lake Formation's temporary credentials.
+// The Iceberg REST spec has no parameter for it.
+const credentialDurationHeader = "X-SeaweedFS-Credential-Duration-Seconds"
+
+// maxCredentialDurationDigits bounds the header's length: anything longer is
+// far past any session lifetime and is ignored rather than parsed.
+const maxCredentialDurationDigits = 9
+
+// requestedCredentialDuration returns the session lifetime the client asked
+// for in credentialDurationHeader, or 0 when it asked for none: a missing,
+// malformed, zero, signed or overlong value is ignored (no error), so a client
+// that never sends the header sees no change. The vendor caps it at the
+// configured lifetime and raises it to its floor.
+func requestedCredentialDuration(r *http.Request) int64 {
+	if r == nil {
+		return 0
+	}
+	value := strings.TrimSpace(r.Header.Get(credentialDurationHeader))
+	if value == "" || len(value) > maxCredentialDurationDigits {
+		return 0
+	}
+	for _, c := range value {
+		if c < '0' || c > '9' {
+			return 0
+		}
+	}
+	// At most 9 digits: ParseInt cannot fail, and "0", "000" mean nothing.
+	seconds, _ := strconv.ParseInt(value, 10, 64)
+	return seconds
+}
+
 // writeLoadResult writes a table or view load response. The FileIO config it
-// carries depends on the delegation the client asked for, so a cache between
-// us and the client must key on that header and not on the URL alone.
+// carries depends on the delegation and the session lifetime the client asked
+// for, so a cache between us and the client must key on those headers and not
+// on the URL alone. A response that carries vended credentials must not be
+// stored by any cache at all (Cache-Control: no-store, as for the OAuth token
+// response).
 func writeLoadResult(w http.ResponseWriter, status int, v interface{}) {
-	w.Header().Set("Vary", accessDelegationHeader)
+	w.Header().Set("Vary", accessDelegationHeader+", "+credentialDurationHeader)
+	if carriesCredentials(v) {
+		w.Header().Set("Cache-Control", "no-store")
+	}
+	if result, ok := v.(LoadTableResult); ok {
+		// json.Marshal would compact MarshalJSON's output once more; encoding
+		// before the status is sent makes a failure a 500.
+		data, err := result.MarshalJSON()
+		if err != nil {
+			glog.Errorf("Iceberg: failed to encode response: %v", err)
+			writeError(w, http.StatusInternalServerError, "InternalServerError", "Failed to encode table metadata")
+			return
+		}
+		writeJSONBytes(w, status, data)
+		return
+	}
 	writeJSON(w, status, v)
+}
+
+// carriesCredentials reports whether a load response holds vended
+// credentials, in storage-credentials or in its FileIO config.
+func carriesCredentials(v interface{}) bool {
+	var config iceberg.Properties
+	switch result := v.(type) {
+	case LoadTableResult:
+		if len(result.StorageCredentials) > 0 {
+			return true
+		}
+		config = result.Config
+	case *LoadTableResult:
+		if result == nil {
+			return false
+		}
+		if len(result.StorageCredentials) > 0 {
+			return true
+		}
+		config = result.Config
+	case ViewResponse:
+		config = result.Config
+	case *ViewResponse:
+		if result == nil {
+			return false
+		}
+		config = result.Config
+	}
+	for _, key := range []string{"s3.access-key-id", "s3.secret-access-key", "s3.session-token"} {
+		if config[key] != "" {
+			return true
+		}
+	}
+	return false
 }
 
 // writeJSON writes a JSON response.
@@ -115,6 +214,13 @@ func writeJSON(w http.ResponseWriter, status int, v interface{}) {
 		}
 		w.Write(data)
 	}
+}
+
+// writeJSONBytes writes an already encoded JSON response.
+func writeJSONBytes(w http.ResponseWriter, status int, data []byte) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	w.Write(data)
 }
 
 // writeError writes an Iceberg error response.

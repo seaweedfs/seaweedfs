@@ -7,6 +7,7 @@ import (
 	"io"
 	"math"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
@@ -28,6 +29,8 @@ type VirtualFilerStore interface {
 	DeleteHardLink(ctx context.Context, hardLinkId HardLinkId) error
 	DeleteOneEntry(ctx context.Context, entry *Entry) error
 	InsertEntryKnownAbsent(ctx context.Context, entry *Entry) error
+	InsertEntryReplaces(ctx context.Context, entry *Entry, existing *Entry) error
+	UpdateEntryReplaces(ctx context.Context, entry *Entry, existing *Entry) error
 	AddPathSpecificStore(path string, storeId string, store FilerStore)
 	OnBucketCreation(bucket string)
 	OnBucketDeletion(bucket string)
@@ -40,6 +43,14 @@ type FilerStoreWrapper struct {
 	pathToStore          ptrie.Trie[string]
 	storeIdToStore       map[string]FilerStore
 	hasPathSpecificStore bool // fast check to skip MatchPrefix when no path-specific stores
+
+	// countsLinks is set on a filer's own store (Filer.SetStore): it holds
+	// every name of a hard-linked file, so it counts them itself and lets
+	// no write leave the file's link count below that (linkNames). A wrapper
+	// around a copy of some entries, such as a mount's metadata cache, stores
+	// the count it is given.
+	countsLinks bool
+	linkLocks   [64]sync.Mutex
 }
 
 func NewFilerStoreWrapper(store FilerStore) *FilerStoreWrapper {
@@ -110,6 +121,17 @@ func (fsw *FilerStoreWrapper) getActualStore(path util.FullPath) (store FilerSto
 	return
 }
 
+// listsInNameOrder reports whether a listing of dirPath can start at a file
+// name the store did not hand out itself.
+func (fsw *FilerStoreWrapper) listsInNameOrder(dirPath util.FullPath) bool {
+	store := fsw.getActualStore(dirPath + "/")
+	if t, ok := store.(*FilerStorePathTranslator); ok {
+		store = t.actualStore
+	}
+	u, ok := store.(UnorderedListingStore)
+	return !ok || !u.ListsUnordered()
+}
+
 // SameActualStore reports whether two paths resolve to the same underlying
 // store. When path-specific stores are configured, different subtrees may
 // be served by different backends.
@@ -130,6 +152,19 @@ func (fsw *FilerStoreWrapper) Initialize(configuration util.Configuration, prefi
 }
 
 func (fsw *FilerStoreWrapper) InsertEntry(ctx context.Context, entry *Entry) error {
+	return fsw.insertEntry(ctx, entry, nil, false)
+}
+
+// InsertEntryReplaces stores entry at a path the caller has read and found
+// holding existing. The write works out from that read what hard link the name
+// leaves behind, instead of reading the path a second time to learn it. Where
+// existing is nil the caller did not read the path, so this reads it like
+// InsertEntry; a caller that found it empty says so with InsertEntryKnownAbsent.
+func (fsw *FilerStoreWrapper) InsertEntryReplaces(ctx context.Context, entry *Entry, existing *Entry) error {
+	return fsw.insertEntry(ctx, entry, existing, existing != nil)
+}
+
+func (fsw *FilerStoreWrapper) insertEntry(ctx context.Context, entry *Entry, existing *Entry, existingKnown bool) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -150,15 +185,19 @@ func (fsw *FilerStoreWrapper) InsertEntry(ctx context.Context, entry *Entry) err
 			entry.FullPath, entry.HardLinkId, entry.HardLinkCounter)
 	}
 
-	if err := fsw.handleUpdateToHardLinks(ctx, entry); err != nil {
+	replacedLink, err := fsw.writeWithHardLink(ctx, entry, existing, existingKnown, actualStore.InsertEntry)
+	if err != nil {
 		return err
 	}
-
-	return actualStore.InsertEntry(ctx, entry)
+	fsw.dropLink(ctx, entry.FullPath, replacedLink)
+	return nil
 }
 
 // InsertEntryKnownAbsent skips the pre-insert FindEntry path when the caller has
-// already established that the target path does not exist.
+// already established that the target path does not exist. It skips it for an
+// entry with a hard link too, where InsertEntryReplaces reads the path again: a
+// name the store does not hold joins its file's names, and no name there leaves
+// a link to drop.
 func (fsw *FilerStoreWrapper) InsertEntryKnownAbsent(ctx context.Context, entry *Entry) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -178,15 +217,42 @@ func (fsw *FilerStoreWrapper) InsertEntryKnownAbsent(ctx context.Context, entry 
 	if len(entry.HardLinkId) > 0 {
 		glog.V(4).InfofCtx(ctx, "InsertEntryKnownAbsent %s has HardLinkId %x counter=%d",
 			entry.FullPath, entry.HardLinkId, entry.HardLinkCounter)
-		if err := fsw.setHardLink(ctx, entry); err != nil {
-			return fmt.Errorf("setHardLink %x: %v", entry.HardLinkId, err)
+		var names *linkNames
+		storeName := func(ctx context.Context) error { return actualStore.InsertEntry(ctx, entry) }
+		var store func(context.Context) error
+		if actualStore != fsw.defaultStore {
+			store = func(ctx context.Context) error {
+				return fsw.storeCountedName(ctx, entry, names, false, storeName)
+			}
 		}
+		return fsw.changeLinkRecord(ctx, entry, func(ctx context.Context) error {
+			var err error
+			if names, err = fsw.saveHardLink(ctx, entry, true); err != nil {
+				return fmt.Errorf("setHardLink %x: %v", entry.HardLinkId, err)
+			}
+			if err = fsw.recordLinkNames(ctx, names); err != nil || store != nil {
+				return err // outside the record's transaction: stored after it
+			}
+			return fsw.storeCountedName(ctx, entry, names, true, storeName)
+		}, store)
 	}
 
 	return actualStore.InsertEntry(ctx, entry)
 }
 
 func (fsw *FilerStoreWrapper) UpdateEntry(ctx context.Context, entry *Entry) error {
+	return fsw.updateEntry(ctx, entry, nil, false)
+}
+
+// UpdateEntryReplaces updates entry at a path the caller has read and found
+// holding existing, saving the read that would otherwise learn from the store
+// what hard link the name had before. As in InsertEntryReplaces, a nil existing
+// leaves the write to read the path itself.
+func (fsw *FilerStoreWrapper) UpdateEntryReplaces(ctx context.Context, entry *Entry, existing *Entry) error {
+	return fsw.updateEntry(ctx, entry, existing, existing != nil)
+}
+
+func (fsw *FilerStoreWrapper) updateEntry(ctx context.Context, entry *Entry, existing *Entry, existingKnown bool) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -207,11 +273,12 @@ func (fsw *FilerStoreWrapper) UpdateEntry(ctx context.Context, entry *Entry) err
 			entry.FullPath, entry.HardLinkId, entry.HardLinkCounter)
 	}
 
-	if err := fsw.handleUpdateToHardLinks(ctx, entry); err != nil {
+	replacedLink, err := fsw.writeWithHardLink(ctx, entry, existing, existingKnown, actualStore.UpdateEntry)
+	if err != nil {
 		return err
 	}
-
-	return actualStore.UpdateEntry(ctx, entry)
+	fsw.dropLink(ctx, entry.FullPath, replacedLink)
+	return nil
 }
 
 func normalizeEntryMimeForStore(entry *Entry) {
@@ -260,24 +327,20 @@ func (fsw *FilerStoreWrapper) DeleteEntry(ctx context.Context, fp util.FullPath)
 	}()
 
 	existingEntry, findErr := fsw.FindEntry(ctx, fp)
-	if findErr == filer_pb.ErrNotFound || existingEntry == nil {
+	if findErr != nil && !errors.Is(findErr, filer_pb.ErrNotFound) {
+		return findErr
+	}
+	if existingEntry == nil {
 		return nil
 	}
-	if len(existingEntry.HardLinkId) != 0 {
-		// remove hard link
-		op := ctx.Value("OP")
-		if op != "MV" {
-			glog.V(4).InfofCtx(ctx, "DeleteHardLink %s", existingEntry.FullPath)
-			if hlErr := fsw.DeleteHardLink(ctx, existingEntry.HardLinkId); hlErr != nil {
-				// Log but continue: the directory entry must be removed
-				// even if hard link counter cleanup fails, otherwise the
-				// parent directory cannot be removed (rmdir ENOTEMPTY).
-				glog.Warningf("DeleteHardLink %s (id %x): %v", existingEntry.FullPath, existingEntry.HardLinkId, hlErr)
-			}
-		}
+	if err := actualStore.DeleteEntry(ctx, fp); err != nil {
+		return err
 	}
-
-	return actualStore.DeleteEntry(ctx, fp)
+	if ctx.Value("OP") != "MV" {
+		// a rename takes the name, link and all, elsewhere
+		fsw.dropLink(ctx, fp, existingEntry.HardLinkId)
+	}
+	return nil
 }
 
 func (fsw *FilerStoreWrapper) DeleteOneEntry(ctx context.Context, existingEntry *Entry) (err error) {
@@ -292,22 +355,14 @@ func (fsw *FilerStoreWrapper) DeleteOneEntry(ctx context.Context, existingEntry 
 		stats.FilerStoreHistogram.WithLabelValues(actualStore.GetName(), "delete").Observe(time.Since(start).Seconds())
 	}()
 
-	if len(existingEntry.HardLinkId) != 0 {
-		// remove hard link
-		op := ctx.Value("OP")
-		if op != "MV" {
-			glog.V(4).InfofCtx(ctx, "DeleteHardLink %s", existingEntry.FullPath)
-			if hlErr := fsw.DeleteHardLink(ctx, existingEntry.HardLinkId); hlErr != nil {
-				// Log the hard link cleanup error but continue to delete
-				// the directory entry. If we return early here, the entry
-				// remains in the store and the parent directory cannot be
-				// removed (rmdir returns ENOTEMPTY).
-				glog.Warningf("DeleteHardLink %s (id %x): %v", existingEntry.FullPath, existingEntry.HardLinkId, hlErr)
-			}
-		}
+	if err := actualStore.DeleteEntry(ctx, existingEntry.FullPath); err != nil {
+		return err
 	}
-
-	return actualStore.DeleteEntry(ctx, existingEntry.FullPath)
+	if ctx.Value("OP") != "MV" {
+		// a rename takes the name, link and all, elsewhere
+		fsw.dropLink(ctx, existingEntry.FullPath, existingEntry.HardLinkId)
+	}
+	return nil
 }
 
 func (fsw *FilerStoreWrapper) DeleteFolderChildren(ctx context.Context, fp util.FullPath) (err error) {
@@ -325,7 +380,7 @@ func (fsw *FilerStoreWrapper) DeleteFolderChildren(ctx context.Context, fp util.
 	return actualStore.DeleteFolderChildren(ctx, fp)
 }
 
-func (fsw *FilerStoreWrapper) ListDirectoryEntries(ctx context.Context, dirPath util.FullPath, startFileName string, includeStartFile bool, limit int64, eachEntryFunc ListEachEntryFunc) (string, error) {
+func (fsw *FilerStoreWrapper) ListDirectoryEntries(ctx context.Context, dirPath util.FullPath, startFileName string, includeStartFile bool, limit int64, eachEntryFunc ListEachEntryFunc) (lastFileName string, err error) {
 	ctx = context.WithoutCancel(ctx)
 	actualStore := fsw.getActualStore(dirPath + "/")
 	stats.FilerStoreCounter.WithLabelValues(actualStore.GetName(), "list").Inc()
@@ -334,12 +389,15 @@ func (fsw *FilerStoreWrapper) ListDirectoryEntries(ctx context.Context, dirPath 
 		stats.FilerStoreHistogram.WithLabelValues(actualStore.GetName(), "list").Observe(time.Since(start).Seconds())
 	}()
 
+	listing := fsw.newHardLinkListing(ctx, eachEntryFunc)
+	defer func() {
+		lastFileName, err = listing.finish(lastFileName, err)
+	}()
 	// glog.V(4).Infof("ListDirectoryEntries %s from %s limit %d", dirPath, startFileName, limit)
-	return actualStore.ListDirectoryEntries(ctx, dirPath, startFileName, includeStartFile, limit, func(entry *Entry) (bool, error) {
-		fsw.maybeReadHardLink(ctx, entry)
-		filer_pb.AfterEntryDeserialization(entry.GetChunks())
-		return eachEntryFunc(entry)
-	})
+	adjustedEntryFunc := func(entry *Entry) (bool, error) {
+		return listing.add(entry)
+	}
+	return actualStore.ListDirectoryEntries(ctx, dirPath, startFileName, includeStartFile, limit, adjustedEntryFunc)
 }
 
 func (fsw *FilerStoreWrapper) ListDirectoryPrefixedEntries(ctx context.Context, dirPath util.FullPath, startFileName string, includeStartFile bool, limit int64, prefix string, eachEntryFunc ListEachEntryFunc) (lastFileName string, err error) {
@@ -353,11 +411,13 @@ func (fsw *FilerStoreWrapper) ListDirectoryPrefixedEntries(ctx context.Context, 
 	if limit > math.MaxInt32-1 {
 		limit = math.MaxInt32 - 1
 	}
+	listing := fsw.newHardLinkListing(ctx, eachEntryFunc)
+	defer func() {
+		lastFileName, err = listing.finish(lastFileName, err)
+	}()
 	// glog.V(4).Infof("ListDirectoryPrefixedEntries %s from %s prefix %s limit %d", dirPath, startFileName, prefix, limit)
 	adjustedEntryFunc := func(entry *Entry) (bool, error) {
-		fsw.maybeReadHardLink(ctx, entry)
-		filer_pb.AfterEntryDeserialization(entry.GetChunks())
-		return eachEntryFunc(entry)
+		return listing.add(entry)
 	}
 	lastFileName, err = actualStore.ListDirectoryPrefixedEntries(ctx, dirPath, startFileName, includeStartFile, limit, prefix, adjustedEntryFunc)
 	if err == ErrUnsupportedListDirectoryPrefixed {
@@ -438,6 +498,41 @@ func (fsw *FilerStoreWrapper) prefixFilterEntries(ctx context.Context, dirPath u
 	return
 }
 
+// transactionCovers reports whether a transaction of the default store covers
+// the writes to the entries at paths: the store's transactions are real
+// (IsolatingTransactionStore) and it holds those entries. The writes of a
+// path-specific store bypass the default store's transaction. An entry in the
+// default store has its parents there too.
+func (fsw *FilerStoreWrapper) transactionCovers(paths ...util.FullPath) bool {
+	isolating, ok := fsw.defaultStore.(IsolatingTransactionStore)
+	if !ok || !isolating.IsolatesTransactions() {
+		return false
+	}
+	for _, p := range paths {
+		if fsw.getActualStore(p) != fsw.defaultStore {
+			return false
+		}
+	}
+	return true
+}
+
+// refusesConflictingCommits reports whether a transaction of the default store
+// that read and wrote the entry at path is refused when another writer
+// committed that entry meanwhile: the store's commits are (ConflictRefusingStore)
+// and it holds the entry.
+func (fsw *FilerStoreWrapper) refusesConflictingCommits(path util.FullPath) bool {
+	refusing, ok := fsw.defaultStore.(ConflictRefusingStore)
+	return ok && refusing.RefusesConflictingCommits() && fsw.getActualStore(path) == fsw.defaultStore
+}
+
+// overwritesAtOnce reports whether an entry inserted at path replaces what is
+// stored there at once and whole: the default store says that its inserts do
+// (OverwritingStore), and it holds the entry.
+func (fsw *FilerStoreWrapper) overwritesAtOnce(path util.FullPath) bool {
+	overwriting, ok := fsw.defaultStore.(OverwritingStore)
+	return ok && overwriting.OverwritesAtOnce() && fsw.getActualStore(path) == fsw.defaultStore
+}
+
 func (fsw *FilerStoreWrapper) BeginTransaction(ctx context.Context) (context.Context, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -473,6 +568,10 @@ func (fsw *FilerStoreWrapper) KvPut(ctx context.Context, key []byte, value []byt
 func (fsw *FilerStoreWrapper) KvGet(ctx context.Context, key []byte) (value []byte, err error) {
 	ctx = context.WithoutCancel(ctx)
 	return fsw.getDefaultStore().KvGet(ctx, key)
+}
+func (fsw *FilerStoreWrapper) KvBatchGet(ctx context.Context, keys [][]byte) (values map[string][]byte, err error) {
+	ctx = context.WithoutCancel(ctx)
+	return fsw.getDefaultStore().KvBatchGet(ctx, keys)
 }
 func (fsw *FilerStoreWrapper) KvDelete(ctx context.Context, key []byte) (err error) {
 	if err := ctx.Err(); err != nil {
