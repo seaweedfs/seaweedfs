@@ -173,6 +173,18 @@ func stoppedReadTsNs(startTsNs, lastTsNs int64, unread []*filer_pb.Entry) int64 
 	return max(resumeTsNs, startTsNs)
 }
 
+// stoppedReadOffset is where an offset read that stopped after delivering lastOffset
+// resumes without skipping anything, given that each file delivers in offset order.
+func stoppedReadOffset(startOffset, lastOffset int64, unread []*filer_pb.Entry) int64 {
+	next := lastOffset + 1
+	for _, file := range unread {
+		if minOffset, _, ok := logFileOffsets(file); ok {
+			next = min(next, minOffset)
+		}
+	}
+	return max(next, startOffset)
+}
+
 // logFileTsNs is the message time a log file records under key, if it records one.
 func logFileTsNs(entry *filer_pb.Entry, key string) (int64, bool) {
 	if b := entry.Extended[key]; len(b) == 8 {

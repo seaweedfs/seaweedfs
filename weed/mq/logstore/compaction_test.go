@@ -169,7 +169,7 @@ func (f *compactionFiler) putLogFile(t *testing.T, start time.Time, minOffset in
 	f.putLogEntries(t, start, entries...)
 }
 
-// putLogEntries stores a flushed window holding entries, which are numbered in order.
+// putLogEntries stores a flushed window holding entries, named by the first one's offset.
 func (f *compactionFiler) putLogEntries(t *testing.T, start time.Time, entries ...*filer_pb.LogEntry) {
 	var buf []byte
 	for _, entry := range entries {
@@ -180,7 +180,10 @@ func (f *compactionFiler) putLogEntries(t *testing.T, start time.Time, entries .
 		buf = binary.BigEndian.AppendUint32(buf, uint32(len(data)))
 		buf = append(buf, data...)
 	}
-	minOffset, maxOffset := entries[0].Offset, entries[len(entries)-1].Offset
+	minOffset, maxOffset := entries[0].Offset, entries[0].Offset
+	for _, entry := range entries {
+		minOffset, maxOffset = min(minOffset, entry.Offset), max(maxOffset, entry.Offset)
+	}
 	fileId := newCompactionFileId()
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -625,5 +628,32 @@ func TestMergedReadFailsWhenParquetCannotBeSetUp(t *testing.T) {
 	_, _, err = read(log_buffer.NewMessagePositionFromOffset(0), 0, func(*filer_pb.LogEntry) (bool, error) { return false, nil })
 	if err == nil {
 		t.Fatal("a read reaching parquet with an unusable schema returned no error")
+	}
+}
+
+// Compaction writes rows in the order it reads its sources, which need not be offset
+// order; a stopped offset read must not resume past an offset it did not deliver.
+func TestParquetOffsetReadStoppedEarlySkipsNothing(t *testing.T) {
+	f, client := newCompactionFiler(t)
+	f.putTopicConf(t)
+	base := time.Date(2026, 11, 30, 10, 0, 0, 0, time.UTC).UnixNano()
+	var entries []*filer_pb.LogEntry
+	for i, offset := range append([]int64{1000, 1001}, offsetsFrom(0, 1000)...) {
+		entries = append(entries, &filer_pb.LogEntry{TsNs: base + int64(i), Key: []byte(fmt.Sprintf("k%d", offset)), Data: []byte("v"), Offset: offset})
+	}
+	f.putLogEntries(t, time.Unix(0, base), entries...)
+	compactSchemaless(t, client)
+	f.removeLogFiles()
+
+	var got []int64
+	position, isDone, err := GenParquetReadFunc(client, compactionTopic, compactionPartition)(log_buffer.NewMessagePositionFromOffset(0), 0, func(entry *filer_pb.LogEntry) (bool, error) {
+		got = append(got, entry.Offset)
+		return len(got) == 2, nil
+	})
+	if err != nil || !isDone {
+		t.Fatalf("done %v err %v", isDone, err)
+	}
+	if !slices.Equal(got, []int64{0, 1}) || position.Offset != 2 {
+		t.Errorf("stopped after %v, resuming at %d", got, position.Offset)
 	}
 }

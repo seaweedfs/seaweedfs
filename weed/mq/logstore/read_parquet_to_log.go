@@ -199,9 +199,12 @@ func newParquetReader(filerClient filer_pb.FilerClient, t topic.Topic, p topic.P
 			}
 		}
 
-		// rows of windows flushed across a reload are not in time order; delivered in
-		// order, what a stopped read delivered is all of the file up to where it stopped
-		if !isOffsetBased {
+		// rows of windows flushed across a reload are not in time order, and compaction
+		// wrote sources in name order; delivered in order, what a stopped read delivered
+		// is all of the file up to where it stopped
+		if isOffsetBased {
+			slices.SortStableFunc(eligible, func(a, b *filer_pb.LogEntry) int { return cmp.Compare(a.Offset, b.Offset) })
+		} else {
 			slices.SortStableFunc(eligible, func(a, b *filer_pb.LogEntry) int { return cmp.Compare(a.TsNs, b.TsNs) })
 		}
 		for _, logEntry := range eligible {
@@ -264,26 +267,26 @@ func newParquetReader(filerClient filer_pb.FilerClient, t topic.Topic, p topic.P
 			sortByOffset(candidateFiles)
 		}
 		nextOffset := int64(-1)
-		lastDeliveredTsNs := startTsNs
+		lastDeliveredTsNs, lastDeliveredOffset := startTsNs, startOffset-1
 		deliver := func(logEntry *filer_pb.LogEntry) (bool, error) {
 			nextOffset = max(nextOffset, logEntry.Offset+1)
-			lastDeliveredTsNs = logEntry.TsNs
+			lastDeliveredTsNs, lastDeliveredOffset = logEntry.TsNs, logEntry.Offset
 			return eachLogEntryFn(logEntry)
 		}
 		for i, entry := range candidateFiles {
 			var fileTsNs int64
 			fileTsNs, isDone, err = eachFileFn(entry, deliver, startTsNs, stopTsNs, startOffset, endOffset, isOffsetBased)
 			processedTsNs = max(processedTsNs, fileTsNs)
-			if !isOffsetBased && (err != nil || isDone) {
+			if err != nil || isDone {
 				// a failed file may have delivered none of its rows
 				unread := candidateFiles[i+1:]
 				if err != nil {
 					unread = candidateFiles[i:]
 				}
+				if isOffsetBased {
+					return log_buffer.NewMessagePositionFromOffset(stoppedReadOffset(startOffset, lastDeliveredOffset, unread)), isDone, err
+				}
 				return log_buffer.NewMessagePosition(stoppedReadTsNs(startTsNs, lastDeliveredTsNs, unread), -2), isDone, err
-			}
-			if err != nil || isDone {
-				break
 			}
 		}
 		if isOffsetBased {
