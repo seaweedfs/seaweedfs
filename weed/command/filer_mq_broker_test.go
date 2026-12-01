@@ -38,3 +38,32 @@ func TestFilerRunsMqBrokerOnlyBesideS3(t *testing.T) {
 		}
 	})
 }
+
+// weed filer -s3 -webdav -webdav.port=17777, and weed filer -port=7777 -s3
+// whose filer gRPC port is 17777.
+func TestFilerDefaultBrokerYieldsToFilerProcessPorts(t *testing.T) {
+	port, portGrpc, webdav, webdavPort := *f.port, *f.portGrpc, *filerStartWebDav, *filerWebDavOptions.port
+	t.Cleanup(func() {
+		*f.port, *f.portGrpc, *filerStartWebDav, *filerWebDavOptions.port = port, portGrpc, webdav, webdavPort
+	})
+	for _, tc := range []struct {
+		name                  string
+		filerPort, webdavPort int
+		webdav                bool
+	}{
+		{"-webdav.port on the broker port", 8888, 17777, true},
+		{"-port whose derived gRPC port is the broker's", 7777, 7333, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			*f.port, *f.portGrpc, *filerStartWebDav, *filerWebDavOptions.port = tc.filerPort, 0, tc.webdav, tc.webdavPort
+			s3opt := gatewayWithBroker(8333, 0, 17777)
+			if err := s3opt.checkMqBrokerPort("s3.mq.broker.port", false, filerPortsBesideS3()...); err != nil || s3opt.mqBroker != nil {
+				t.Fatalf("default broker on a filer process port: err %v, broker kept %v", err, s3opt.mqBroker != nil)
+			}
+			s3opt = gatewayWithBroker(8333, 0, 17777)
+			if err := s3opt.checkMqBrokerPort("s3.mq.broker.port", true, filerPortsBesideS3()...); err == nil {
+				t.Fatal("explicit -s3.mq.broker.port on a filer process port was accepted")
+			}
+		})
+	}
+}

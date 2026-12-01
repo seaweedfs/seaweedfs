@@ -55,6 +55,25 @@ func filerRunsMqBrokerBesideS3(brokerFlagPassed bool) bool {
 	return *filerStartS3 && wantsMqBrokerBesideS3("s3.mq.broker", *filerStartS3MqBroker, brokerFlagPassed)
 }
 
+// filerPortsBesideS3 lists the ports of the filer and the other servers weed
+// filer starts with its gateway, derived gRPC ports included.
+func filerPortsBesideS3() []int {
+	ports := append([]int{*f.metricsHttpPort}, withGrpc(f.port, f.portGrpc)...)
+	if *f.publicPort != 0 {
+		ports = append(ports, *f.publicPort)
+	}
+	if *filerStartWebDav {
+		ports = append(ports, *filerWebDavOptions.port)
+	}
+	if *filerStartIam {
+		ports = append(ports, *filerIamOptions.port)
+	}
+	if *filerStartSftp {
+		ports = append(ports, *filerSftpOptions.port)
+	}
+	return ports
+}
+
 // allowUntrustedRemoteEndpointsUsage documents the flag shared by the filer and
 // S3 gateway, whose remote-mount read paths dial the mounted endpoint directly.
 const allowUntrustedRemoteEndpointsUsage = "if true, a read of a remote-only entry accepts arbitrary remote S3 endpoints including loopback / link-local hosts. Default rejects internal / metadata endpoints."
@@ -363,7 +382,7 @@ func runFiler(cmd *Command, args []string) bool {
 		filerS3Options.mqBroker = nil
 		if filerRunsMqBrokerBesideS3(isFlagExplicitlySet(cmdFiler, "s3.mq.broker")) {
 			filerS3Options.mqBroker = &filerS3MqBrokerOptions
-			if err := filerS3Options.checkMqBrokerPort("s3.mq.broker.port", isFlagExplicitlySet(cmdFiler, "s3.mq.broker.port")); err != nil {
+			if err := filerS3Options.checkMqBrokerPort("s3.mq.broker.port", isFlagExplicitlySet(cmdFiler, "s3.mq.broker.port"), filerPortsBesideS3()...); err != nil {
 				glog.Fatalf("%v", err)
 			}
 		}

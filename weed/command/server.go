@@ -269,15 +269,17 @@ func serverRunsMqBrokerBesideS3(s3, broker, brokerFlagPassed bool) bool {
 	return s3 && !broker && wantsMqBrokerBesideS3("mq.broker", broker, brokerFlagPassed)
 }
 
+// withGrpc is a server's port and its gRPC port, derived when unset.
+func withGrpc(port, portGrpc *int) []int {
+	if *portGrpc != 0 {
+		return []int{*port, *portGrpc}
+	}
+	return []int{*port, 10000 + *port}
+}
+
 // serverPortsBesideS3 lists the ports of the other servers weed server
 // starts, derived gRPC ports included.
 func serverPortsBesideS3() []int {
-	withGrpc := func(port, portGrpc *int) []int {
-		if *portGrpc != 0 {
-			return []int{*port, *portGrpc}
-		}
-		return []int{*port, 10000 + *port}
-	}
 	ports := []int{*serverMetricsHttpPort}
 	if *isStartingMasterServer {
 		ports = append(ports, withGrpc(masterOptions.port, masterOptions.portGrpc)...)
