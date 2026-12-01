@@ -68,38 +68,42 @@ func webhookTarget(endpoint string) *Target {
 	return &Target{Name: "hook", Type: TargetTypeWebhook, Enabled: true, Endpoint: endpoint, BearerToken: "secret"}
 }
 
-// namedRecord carries only a name, which renderTestRecords puts in the body.
+// namedRecord is a PUT of the object name, or, for a name starting with
+// test-event, an s3:TestEvent with that request id.
 func namedRecord(name string) *schema_pb.RecordValue {
-	return &schema_pb.RecordValue{Fields: map[string]*schema_pb.Value{
-		"n": {Kind: &schema_pb.Value_StringValue{StringValue: name}},
-	}}
+	if strings.HasPrefix(name, "test-event") {
+		return TestEventRecord("photos", name, 1)
+	}
+	return (&Event{Name: EventObjectCreatedPut, Bucket: "photos", Key: name, LogTsNs: 1}).RecordValue("rule")
 }
 
-func renderTestRecords(records []*schema_pb.RecordValue) ([]byte, error) {
-	type named struct {
-		N string `json:"n"`
+// bodyNames is the object keys of a {"Records":[...]} body, or the request id
+// of a test event.
+func bodyNames(t *testing.T, body string) []string {
+	t.Helper()
+	var test TestEvent
+	if err := json.Unmarshal([]byte(body), &test); err == nil && test.Event == EventTest {
+		return []string{test.RequestID}
 	}
-	body := struct {
-		Records []named `json:"Records"`
-	}{Records: []named{}}
+	var batch Records
+	if err := json.Unmarshal([]byte(body), &batch); err != nil {
+		t.Fatalf("body %s: %v", body, err)
+	}
+	var names []string
+	for _, r := range batch.Records {
+		names = append(names, r.S3.Object.Key)
+	}
+	return names
+}
+
+// renderRefusing renders as Render does, but refuses a record named unrenderable.
+func renderRefusing(records ...*schema_pb.RecordValue) ([]byte, error) {
 	for _, r := range records {
-		name := r.Fields["n"].GetStringValue()
-		if name == "unrenderable" || (isTestRecord(r) && len(records) > 1) {
-			return nil, errors.New("unrenderable batch")
+		if r.Fields[ColumnObjectKey].GetStringValue() == "unrenderable" {
+			return nil, errors.New("unrenderable record")
 		}
-		body.Records = append(body.Records, named{N: name})
 	}
-	return json.Marshal(body)
-}
-
-// isTestRecord marks the records renderTestRecords renders only alone.
-func isTestRecord(r *schema_pb.RecordValue) bool {
-	return strings.HasPrefix(r.Fields["n"].GetStringValue(), "test-event")
-}
-
-func init() {
-	renderRecords = renderTestRecords
-	rendersAlone = isTestRecord
+	return Render(records...)
 }
 
 func TestWebhookPostsATestEventOnItsOwnInOrder(t *testing.T) {
@@ -111,14 +115,12 @@ func TestWebhookPostsATestEventOnItsOwnInOrder(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := []string{
-		`{"Records":[{"n":"a"}]}`,
-		`{"Records":[{"n":"test-event-1"}]}`,
-		`{"Records":[{"n":"test-event-2"}]}`,
-		`{"Records":[{"n":"b"},{"n":"c"}]}`,
+	var got []string
+	for _, body := range server.delivered() {
+		got = append(got, strings.Join(bodyNames(t, body), ","))
 	}
-	if got := server.delivered(); strings.Join(got, "|") != strings.Join(want, "|") {
-		t.Fatalf("posted %v, want %v", got, want)
+	if want := "a|test-event-1|test-event-2|b,c"; strings.Join(got, "|") != want {
+		t.Fatalf("posted %v, want %s", got, want)
 	}
 }
 
@@ -133,8 +135,8 @@ func TestWebhookPostsOneBodyPerBatch(t *testing.T) {
 	if len(bodies) != 1 {
 		t.Fatalf("%d posts, want 1", len(bodies))
 	}
-	if want := `{"Records":[{"n":"a"},{"n":"b"}]}`; bodies[0] != want {
-		t.Fatalf("body %s, want %s", bodies[0], want)
+	if got := strings.Join(bodyNames(t, bodies[0]), ","); got != "a,b" {
+		t.Fatalf("body %s carries %s, want a,b", bodies[0], got)
 	}
 	server.mu.Lock()
 	defer server.mu.Unlock()
@@ -145,7 +147,9 @@ func TestWebhookPostsOneBodyPerBatch(t *testing.T) {
 
 func TestWebhookNamesTheRecordsItCannotRenderAndPostsNothing(t *testing.T) {
 	server := newWebhookServer(t)
-	err := newWebhook(webhookTarget(server.URL)).Send(context.Background(), []*schema_pb.RecordValue{
+	hook := newWebhook(webhookTarget(server.URL))
+	hook.render = renderRefusing
+	err := hook.Send(context.Background(), []*schema_pb.RecordValue{
 		namedRecord("a"), namedRecord("test-event"), namedRecord("b"), namedRecord("unrenderable"), namedRecord("c"),
 	})
 	var unrenderable *unrenderableError

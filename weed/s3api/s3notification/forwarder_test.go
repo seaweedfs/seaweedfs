@@ -2,7 +2,6 @@ package s3notification
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"net/http"
 	"slices"
@@ -291,17 +290,7 @@ func (s *webhookServer) deliveredNames(t *testing.T) []string {
 	t.Helper()
 	var names []string
 	for _, body := range s.delivered() {
-		var batch struct {
-			Records []struct {
-				N string `json:"n"`
-			}
-		}
-		if err := json.Unmarshal([]byte(body), &batch); err != nil {
-			t.Fatalf("body %s: %v", body, err)
-		}
-		for _, r := range batch.Records {
-			names = append(names, r.N)
-		}
+		names = append(names, bodyNames(t, body)...)
 	}
 	return names
 }
@@ -407,7 +396,13 @@ func TestForwarderSkipsRecordsThatCanNeverBeDelivered(t *testing.T) {
 	}
 	unrenderableBefore, undecodableBefore := skipped("unrenderable"), skipped("undecodable")
 	retriesBefore := testutil.ToFloat64(stats.S3NotificationSendRetriesCounter.WithLabelValues("poison"))
-	s.forwarder(t, "gw1").Sync(s.registry(t, "poison"))
+	f := s.forwarder(t, "gw1")
+	f.newDestination = func(t *Target) destination {
+		hook := newWebhook(t)
+		hook.render = renderRefusing
+		return hook
+	}
+	f.Sync(s.registry(t, "poison"))
 
 	waitForRecords(t, s.hook, []string{"a", "b", "c"})
 	waitUntil(t, "offset 5 stored", func() bool { return s.positions.get(0).Value == 5 })

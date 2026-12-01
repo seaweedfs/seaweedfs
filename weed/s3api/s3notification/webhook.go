@@ -28,24 +28,12 @@ type destination interface {
 	Send(ctx context.Context, records []*schema_pb.RecordValue) error
 }
 
-// recordsBody renders records as the {"Records":[...]} body a destination sends.
-type recordsBody func(records []*schema_pb.RecordValue) ([]byte, error)
-
-// renderRecords stands in for the record renderer until it lands.
-var renderRecords recordsBody = func(records []*schema_pb.RecordValue) ([]byte, error) {
-	return nil, errors.New("no renderer for bucket event records")
-}
-
-// rendersAlone reports a record that must be the only one in its body, an
-// s3:TestEvent; it stands in for the renderer's test until it lands.
-var rendersAlone = func(r *schema_pb.RecordValue) bool { return false }
-
 // webhook POSTs a batch as one {"Records":[...]} body, a test event in its
 // own body, and takes any 2xx as delivered.
 type webhook struct {
 	endpoint string
 	token    string
-	render   recordsBody
+	render   func(records ...*schema_pb.RecordValue) ([]byte, error)
 	client   *http.Client
 }
 
@@ -53,7 +41,7 @@ func newWebhook(t *Target) *webhook {
 	return &webhook{
 		endpoint: t.Endpoint,
 		token:    t.BearerToken,
-		render:   renderRecords,
+		render:   Render,
 		client: &http.Client{
 			Timeout: webhookTimeout,
 			Transport: &http.Transport{
@@ -98,12 +86,12 @@ func (w *webhook) Send(ctx context.Context, records []*schema_pb.RecordValue) er
 		if start == end {
 			return
 		}
-		if body, err := w.render(records[start:end]); err == nil {
+		if body, err := w.render(records[start:end]...); err == nil {
 			bodies = append(bodies, body)
 			return
 		}
 		for i := start; i < end; i++ {
-			body, err := w.render(records[i : i+1])
+			body, err := w.render(records[i])
 			if err != nil {
 				unrenderable.indexes = append(unrenderable.indexes, i)
 				unrenderable.err = err
@@ -114,7 +102,7 @@ func (w *webhook) Send(ctx context.Context, records []*schema_pb.RecordValue) er
 	}
 	start := 0
 	for i, r := range records {
-		if rendersAlone(r) {
+		if IsTestEvent(r) {
 			renderRun(start, i)
 			renderRun(i, i+1)
 			start = i + 1
