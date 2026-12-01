@@ -1,10 +1,12 @@
 package logstore
 
 import (
+	"cmp"
 	"context"
 	"encoding/binary"
 	"fmt"
 	"math"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -109,6 +111,28 @@ func logFileStartsAfter(entry *filer_pb.Entry, stopTime time.Time) bool {
 		return firstTsNs > stopTime.UnixNano()
 	}
 	return topic.LogFileTimePrefix(entry.Name) > stopTime.UTC().Format(topic.TIME_FORMAT)
+}
+
+// sortByOffset orders the files recording an offset range by their first offset within
+// the places they hold, so files without a range stay where they are. Names follow
+// offsets except where files were written under clock skew.
+func sortByOffset(files []*filer_pb.Entry) {
+	var places []int
+	var ranged []*filer_pb.Entry
+	for i, file := range files {
+		if _, _, ok := logFileOffsets(file); ok {
+			places = append(places, i)
+			ranged = append(ranged, file)
+		}
+	}
+	slices.SortStableFunc(ranged, func(a, b *filer_pb.Entry) int {
+		aMin, _, _ := logFileOffsets(a)
+		bMin, _, _ := logFileOffsets(b)
+		return cmp.Compare(aMin, bMin)
+	})
+	for i, place := range places {
+		files[place] = ranged[i]
+	}
 }
 
 // logFileTsNs is the message time a log file records under key, if it records one.
@@ -356,6 +380,9 @@ func GenLogOnDiskReadFunc(filerClient filer_pb.FilerClient, t topic.Topic, p top
 			candidateFiles = append(candidateFiles, beforeResume)
 		}
 		index.add(listed)
+		if isOffsetBased {
+			sortByOffset(candidateFiles)
+		}
 
 		glog.V(2).Infof("found %d candidate files for topic=%s partition=%s offset=%d",
 			len(candidateFiles), t.Name, p, startOffset)

@@ -417,11 +417,25 @@ func TestReadFromDiskByOffsetFindsAFileSortingBeforeLowerOffsets(t *testing.T) {
 	_, client := serveFiler(t, volume, append(offsetLogFiles(t, volume, 0, files, false), skewed)...)
 	read := testPartitionReader(client)
 
-	// read in name order, so the skewed file comes first
-	if got := readOffsets(t, read, 0); !slices.Equal(slices.Sorted(slices.Values(got)), offsetsFrom(0, 2*files+2)) {
-		t.Errorf("read %d offsets from 0, want %d", len(got), 2*files+2)
+	if got := readOffsets(t, read, 0); !slices.Equal(got, offsetsFrom(0, 2*files+2)) {
+		t.Errorf("read %v from 0, want offsets 0 to %d in order", got[:min(len(got), 4)], 2*files+1)
 	}
 	if got := readOffsets(t, read, 2*files); !slices.Equal(got, offsetsFrom(2*files, 2*files+2)) {
 		t.Errorf("read %v from the skewed file once the reader had listed the partition", got)
+	}
+
+	// a reader taking only the first few entries, as a chunked read does
+	var got []int64
+	if _, _, err := read(log_buffer.NewMessagePositionFromOffset(0), 0, func(logEntry *filer_pb.LogEntry) (bool, error) {
+		if len(got) == 3 {
+			return true, nil
+		}
+		got = append(got, logEntry.Offset)
+		return false, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(got, []int64{0, 1, 2}) {
+		t.Errorf("first three entries from 0 were %v", got)
 	}
 }
