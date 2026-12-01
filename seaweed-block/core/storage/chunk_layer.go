@@ -1548,6 +1548,14 @@ func (l *chunkLayerImpl) captureLocked(ctx context.Context, detach bool) (res ch
 		same := sameProposal(cur, baseHead)
 		if byChange {
 			same = sameByChange(cur, baseHead, headLookup(cur), nil, commitMarks(baseHead, captured, capturedVersions, map[uint64]*chunkRef{}))
+			if same && !fromBase {
+				// HEAD read whole: its chunk root must be the one the layer
+				// holds (the ref table), as the full comparison required; a
+				// HEAD moved at this identity to another root is fenced.
+				l.stMu.Lock()
+				same = sameChunkRoot(l.headChunksLocked(), cur.Chunks)
+				l.stMu.Unlock()
+			}
 		}
 		if !same {
 			l.requeueCut(all)

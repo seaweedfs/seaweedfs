@@ -172,3 +172,32 @@ func TestV11OutcomesKeepNoChunkMap(t *testing.T) {
 		noMap(t, "the settled layer's kept result", kept)
 	})
 }
+
+// A no-op cut on the v1.1 format that reads HEAD whole and finds it moved,
+// at this holder's own identity, to another chunk root is fenced, as on the
+// v1.0 format: its captured chunks alone (none here) cannot tell that HEAD
+// no longer names what the layer holds. A HEAD moved with the same root
+// (only its generation) completes.
+func TestV11NoOpCutFencesAForeignRootAtItsOwnIdentity(t *testing.T) {
+	t.Run("foreign root", func(t *testing.T) {
+		_, f, l, _, _ := v11ReportLayer(t)
+		f.mu.Lock()
+		f.head = copyChunkHead(f.head)
+		f.head.Gen++
+		f.head.Chunks[0] = f.head.Chunks[1] // HEAD now names another chunk at 0
+		f.mu.Unlock()
+		if _, err := l.Cut(ctTimeout(t)); !errors.Is(err, errChunkLayerFenced) {
+			t.Fatalf("a no-op cut over a foreign root at its own identity: %v, want fenced", err)
+		}
+	})
+	t.Run("same root", func(t *testing.T) {
+		_, f, l, _, _ := v11ReportLayer(t)
+		f.mu.Lock()
+		f.head = copyChunkHead(f.head)
+		f.head.Gen++
+		f.mu.Unlock()
+		if r, err := l.Cut(ctTimeout(t)); err != nil || !r.Noop {
+			t.Fatalf("a no-op cut over the same root at a newer generation: %+v %v, want a no-op", r, err)
+		}
+	})
+}
