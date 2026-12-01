@@ -61,9 +61,20 @@ A binary refuses a HEAD with a version newer than it reads as a newer version,
 not as damage. Known top-level fields stay strict; a v1.0 record carrying a
 v1.1 field is malformed.
 
-The ext contract: a v1.1 HEAD may carry one `ext` object, which every writer
-keeps and re-emits byte for byte while it changes the known fields. Ext holds
+Upgrade order: every build from this version on reads a version-1 HEAD, but
+only a data plane on the draft v1.1 store format writes one; release builds
+keep writing version 0. A v1.0.x binary decodes HEAD strictly and refuses a
+version-1 record as malformed (it fails closed, it never rewrites it), so
+every reader of a volume, the control plane included, must run a
+version-aware build before any v1.1 writer touches that volume.
+
+The ext contract: a v1.1 HEAD may carry one `ext` object, in its canonical
+bytes (compact JSON, as HEAD is encoded), which every writer keeps and
+re-emits byte for byte while it changes the known fields. An ext that is not
+an object, or not canonical, makes the record malformed. Ext holds
 only additive facts that such a writer cannot make wrong. A fact an older
 writer could invalidate by changing a known field without updating it bumps
-the version instead. Ext counts toward the 64 KiB inline limit; the fullest
-v1.1 HEAD the bounds allow is about 28 KiB, leaving at least 16 KiB for ext.
+the version instead. Ext counts toward the 64 KiB inline limit, which Encode
+enforces. With the holder, claim, session and volume names at 64 bytes, the
+fullest v1.1 HEAD the other bounds allow is about 28 KiB; those names have no
+HEAD bound of their own, so this is a sizing check, not a proof.

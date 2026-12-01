@@ -117,3 +117,34 @@ func TestCommitRecordsTheManifestSize(t *testing.T) {
 		t.Fatalf("a snapshot's size was rewritten: %d", *s.ManifestBytes)
 	}
 }
+
+// Ext is a JSON object in its canonical bytes, so it round-trips byte for
+// byte: a HEAD whose ext is not an object, or not canonical (spacing, an
+// unescaped character Encode would escape), is refused on decode and on
+// encode, never rewritten into other bytes.
+func TestHeadExtIsACanonicalObject(t *testing.T) {
+	root := RootName{Hash: Sum([]byte("image"))}
+	h := idleHead()
+	h.Current, h.Position = &root, 9
+	h.Version, h.Ext = HeadVersion1, json.RawMessage(`{"a":1}`)
+	b, err := h.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, ext := range map[string]string{
+		"an array":    `[1]`,
+		"a string":    `"x"`,
+		"spaced":      `{ "a":1}`,
+		"not escaped": `{"a":"<"}`,
+	} {
+		bad := bytes.Replace(b, []byte(`"ext":{"a":1}`), []byte(`"ext":`+ext), 1)
+		if _, err := DecodeHead(bad, 1, h.VolumeID); !errors.Is(err, ErrMalformed) {
+			t.Fatalf("decode, ext %s: %v; want ErrMalformed", name, err)
+		}
+		e := h
+		e.Ext = json.RawMessage(ext)
+		if _, err := e.Encode(); !errors.Is(err, ErrMalformed) {
+			t.Fatalf("encode, ext %s: %v; want ErrMalformed", name, err)
+		}
+	}
+}

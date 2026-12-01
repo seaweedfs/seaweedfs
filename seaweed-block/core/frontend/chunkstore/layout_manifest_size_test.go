@@ -119,3 +119,30 @@ func TestACommitByChangeKeepsAnUnknownSizeUnknown(t *testing.T) {
 		t.Fatalf("a commit by change over an unknown size wrote %d", *h.CurrentBytes)
 	}
 }
+
+// A commit by change that touches a shard but leaves its segment unchanged
+// (a replacement equal to the ref it replaces) keeps that segment: the size
+// takes out only the segments the new root no longer names. Mixed witness:
+// shard 0 touched and unchanged, shard 1 changed.
+func TestACommitByChangeKeepsAnUnchangedTouchedSegmentInTheSize(t *testing.T) {
+	withManifestSizes(t, true)
+	ctx, _, r, h1 := threeShardVolume(t)
+	same, ok := h1.Chunks[7]
+	if !ok {
+		t.Fatal("setup: no chunk 7 in HEAD")
+	}
+	changed := putChunk(t, ctx, r, layout.ShardSize+9, "second")
+	changes := map[uint64]*storage.ChunkRef{7: &same, layout.ShardSize + 9: &changed}
+	exp := storage.ChunkHeadVersion{Gen: h1.Gen, Epoch: 1}
+	next := storage.ChunkHead{Epoch: 1, RemoteLSN: 2}
+	if err := r.CheckCommitDelta(ctx, exp, next, changes); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.CASHeadDelta(ctx, exp, next, changes); err != nil {
+		t.Fatal(err)
+	}
+	h, want := currentSize(t, ctx, r)
+	if h.CurrentBytes == nil || *h.CurrentBytes != want {
+		t.Fatalf("size %v, want %d (the sum of the manifest's objects)", h.CurrentBytes, want)
+	}
+}

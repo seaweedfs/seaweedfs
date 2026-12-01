@@ -953,7 +953,13 @@ func deltaManifestSize(prev *uint64, d layout.CommitDelta, plan layout.CommitPla
 	if err != nil {
 		return nil, err
 	}
-	for _, seg := range d.Prev {
+	for shard, seg := range d.Prev {
+		// A touched shard whose segment came out unchanged is still named
+		// by the new root: it stays in the size (and is not in the plan's
+		// new segments either).
+		if name, kept := plan.RootObject().Segments[shard]; kept && name == d.BaseRoot.Segments[shard] {
+			continue
+		}
 		b, err := seg.Encode()
 		if err != nil {
 			return nil, err

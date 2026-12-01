@@ -225,6 +225,26 @@ func validName(field, v string) error {
 	return nil
 }
 
+// checkExt refuses an ext that is not a JSON object in its canonical bytes
+// (what Encode writes: compact, HTML-escaped), or one on a v1.0 HEAD. Ext
+// is carried as raw bytes and written back unchanged, so only canonical
+// bytes round-trip byte for byte.
+func checkExt(version int, ext json.RawMessage) error {
+	if ext == nil {
+		return nil
+	}
+	if version == 0 {
+		return fmt.Errorf("%w: a v1.0 HEAD carries ext", ErrMalformed)
+	}
+	if len(ext) == 0 || ext[0] != '{' || !json.Valid(ext) {
+		return fmt.Errorf("%w: HEAD ext is not a JSON object", ErrMalformed)
+	}
+	if canon, err := json.Marshal(ext); err != nil || !bytes.Equal(canon, ext) {
+		return fmt.Errorf("%w: HEAD ext is not in its canonical bytes", ErrMalformed)
+	}
+	return nil
+}
+
 // ErrNoNextPosition: a HEAD position with no room for a next LSN. No
 // commit produces it (Commit refuses); a HEAD that already carries one (an
 // older or broken writer) is still read, written by every other
@@ -234,6 +254,9 @@ var ErrNoNextPosition = fmt.Errorf("%w: HEAD position leaves no room for a next 
 func (h Head) check() error {
 	if h.VolumeID.IsZero() {
 		return fmt.Errorf("%w: HEAD without a volume id", ErrMalformed)
+	}
+	if err := checkExt(h.Version, h.Ext); err != nil {
+		return err
 	}
 	switch h.State {
 	case StateLive, StateDetached, StateDeleting, StateDeleted:
