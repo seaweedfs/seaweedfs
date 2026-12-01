@@ -18,6 +18,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/aws/aws-sdk-go/aws"
+	"github.com/aws/aws-sdk-go/service/s3"
 	"github.com/gorilla/mux"
 	"github.com/seaweedfs/seaweedfs/weed/cluster"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
@@ -63,6 +65,14 @@ func (f *stampingFiler) CreateEntry(ctx context.Context, req *filer_pb.CreateEnt
 func (f *stampingFiler) ObjectTransaction(ctx context.Context, req *filer_pb.ObjectTransactionRequest) (*filer_pb.ObjectTransactionResponse, error) {
 	resp, err := f.ambiguousPutFiler.ObjectTransaction(ctx, req)
 	if resp != nil && resp.Error == "" {
+		resp.LogTsNs = f.stamp()
+	}
+	return resp, err
+}
+
+func (f *stampingFiler) UpdateEntry(ctx context.Context, req *filer_pb.UpdateEntryRequest) (*filer_pb.UpdateEntryResponse, error) {
+	resp, err := f.ambiguousPutFiler.UpdateEntry(ctx, req)
+	if resp != nil {
 		resp.LogTsNs = f.stamp()
 	}
 	return resp, err
@@ -250,6 +260,110 @@ func TestPutObjectHandlerDoesNotPublishAFailedWrite(t *testing.T) {
 	s3a.PutObjectHandler(w, r)
 	require.NotEqual(t, http.StatusOK, w.Code)
 	require.Empty(t, publisher.published())
+}
+
+// routedNotificationServer is a gateway whose writes to bucket b route to one
+// stamping owner filer, with the test notification rules on b.
+func routedNotificationServer(t *testing.T, versioning string) (*S3ApiServer, *stampingFiler, *fakeNotificationPublisher) {
+	t.Helper()
+	util_http.InitGlobalHttpClient()
+	filerImpl := newStampingFiler(t)
+	addr := startFakeFiler(t, filerImpl)
+	s3a := newPutTestServer(t, addr)
+	s3a.iam = &IdentityAccessManagement{}
+	s3a.objectWriteLockClient = cluster.NewLockClient(s3a.option.GrpcDialOption, addr)
+	s3a.objectWriteLockClient.SetRing([]pb.ServerAddress{addr}, 1)
+	publisher := withNotifications(t, s3a, &BucketConfig{Versioning: versioning, Ownership: s3_constants.OwnershipObjectWriter})
+	return s3a, filerImpl, publisher
+}
+
+func objectRequest(method, object, query, body string) *http.Request {
+	target := "/b/" + object
+	if query != "" {
+		target += "?" + query
+	}
+	r := httptest.NewRequest(method, target, strings.NewReader(body))
+	return mux.SetURLVars(r, map[string]string{"bucket": "b", "object": object})
+}
+
+func TestCopyObjectHandlerPublishesObjectCreatedCopy(t *testing.T) {
+	for _, versioning := range []string{"", s3_constants.VersioningEnabled, s3_constants.VersioningSuspended} {
+		t.Run("versioning="+versioning, func(t *testing.T) {
+			s3a, filerImpl, publisher := routedNotificationServer(t, versioning)
+			s3a.bucketConfigCache.Set("src", &BucketConfig{Name: "src", Ownership: s3_constants.OwnershipObjectWriter})
+			filerImpl.entries["/buckets/src/obj"] = &filer_pb.Entry{
+				Name: "obj", Content: []byte("copied"),
+				Attributes: &filer_pb.FuseAttributes{FileMode: defaultFileMode, FileSize: uint64(len("copied"))},
+			}
+
+			r := objectRequest(http.MethodPut, "in/dst", "", "")
+			r.Header.Set("X-Amz-Copy-Source", "/src/obj")
+			w := httptest.NewRecorder()
+			s3a.CopyObjectHandler(w, r)
+			require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+
+			record, ok := publishedRecords(t, publisher)["created-in"]
+			require.True(t, ok, "no record for the copy")
+			require.Equal(t, "ObjectCreated:Copy", record.EventName)
+			require.Equal(t, "in/dst", record.S3.Object.Key)
+			require.Equal(t, int64(len("copied")), *record.S3.Object.Size)
+			sum := md5.Sum([]byte("copied"))
+			require.Equal(t, hex.EncodeToString(sum[:]), record.S3.Object.ETag)
+			require.Equal(t, s3notification.Sequencer(filerImpl.lastStamp()), record.S3.Object.Sequencer)
+			require.Equal(t, w.Header().Get("x-amz-version-id"), record.S3.Object.VersionID)
+		})
+	}
+}
+
+func TestSelfCopyPublishesObjectCreatedCopy(t *testing.T) {
+	s3a, filerImpl, publisher := routedNotificationServer(t, "")
+	filerImpl.entries["/buckets/b/in/obj"] = &filer_pb.Entry{
+		Name: "obj", Content: []byte("same"),
+		Attributes: &filer_pb.FuseAttributes{FileMode: defaultFileMode, FileSize: 4},
+	}
+	r := objectRequest(http.MethodPut, "in/obj", "", "")
+	r.Header.Set("X-Amz-Copy-Source", "/b/in/obj")
+	r.Header.Set(s3_constants.AmzUserMetaDirective, DirectiveReplace)
+	r.Header.Set("X-Amz-Meta-Color", "red")
+	w := httptest.NewRecorder()
+	s3a.CopyObjectHandler(w, r)
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+
+	record, ok := publishedRecords(t, publisher)["created-in"]
+	require.True(t, ok, "no record for the self-copy")
+	require.Equal(t, "ObjectCreated:Copy", record.EventName)
+	require.Equal(t, int64(4), *record.S3.Object.Size)
+	require.Equal(t, s3notification.Sequencer(filerImpl.lastStamp()), record.S3.Object.Sequencer)
+}
+
+func TestCompleteMultipartUploadHandlerPublishesObjectCreated(t *testing.T) {
+	for _, versioning := range []string{"", s3_constants.VersioningEnabled, s3_constants.VersioningSuspended} {
+		t.Run("versioning="+versioning, func(t *testing.T) {
+			s3a, filerImpl, publisher := routedNotificationServer(t, versioning)
+			out, code := s3a.createMultipartUpload(objectRequest(http.MethodPost, "in/mp", "uploads", ""),
+				&s3.CreateMultipartUploadInput{Bucket: aws.String("b"), Key: aws.String("in/mp")})
+			require.Equal(t, s3err.ErrNone, code)
+			w := httptest.NewRecorder()
+			s3a.PutObjectPartHandler(w, objectRequest(http.MethodPut, "in/mp", "partNumber=1&uploadId="+*out.UploadId, "multipart body"))
+			require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+
+			require.Len(t, w.Header()["ETag"], 1)
+			body := `<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>` + w.Header()["ETag"][0] + `</ETag></Part></CompleteMultipartUpload>`
+			complete := objectRequest(http.MethodPost, "in/mp", "uploadId="+*out.UploadId, body)
+			w = httptest.NewRecorder()
+			s3a.CompleteMultipartUploadHandler(w, complete)
+			require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+
+			records := publishedRecords(t, publisher)
+			require.Len(t, records, 1, "only the ObjectCreated:* rule matches")
+			record := records["created-in"]
+			require.Equal(t, "ObjectCreated:CompleteMultipartUpload", record.EventName)
+			require.Equal(t, int64(len("multipart body")), *record.S3.Object.Size)
+			require.True(t, strings.HasSuffix(record.S3.Object.ETag, "-1"), record.S3.Object.ETag)
+			require.Equal(t, s3notification.Sequencer(filerImpl.lastStamp()), record.S3.Object.Sequencer)
+			require.Equal(t, w.Header().Get("x-amz-version-id"), record.S3.Object.VersionID)
+		})
+	}
 }
 
 func TestPostPolicyBucketHandlerPublishesObjectCreatedPost(t *testing.T) {

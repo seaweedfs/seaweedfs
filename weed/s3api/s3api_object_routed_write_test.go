@@ -599,7 +599,7 @@ func TestRoutedMultipartFinalize(t *testing.T) {
 	}
 
 	chunks := []*filer_pb.FileChunk{{FileId: "1,01637037d6"}}
-	code := s3a.routedMultipartFinalize(owner, "b", "obj", false, "/buckets/b/obj.versions", "v_1", chunks, func(entry *filer_pb.Entry) {
+	_, code := s3a.routedMultipartFinalize(owner, "b", "obj", false, "/buckets/b/obj.versions", "v_1", chunks, func(entry *filer_pb.Entry) {
 		entry.Extended = map[string][]byte{s3_constants.SeaweedFSUploadId: []byte("up1")}
 	}, "up1", clause(filer_pb.WriteCondition_IF_NOT_EXISTS))
 	if code != s3err.ErrNone {
@@ -676,7 +676,7 @@ func TestWriteMultipartObjectRemovesUploadDir(t *testing.T) {
 	if err != nil {
 		t.Fatalf("routedUploadRemoval: %v", err)
 	}
-	if err := s3a.writeMultipartObject(owner, "s3.object.write:/buckets/b/o", "/buckets/b", "o", nil, nil, removal, nil, ""); err != nil {
+	if _, err := s3a.writeMultipartObject(owner, "s3.object.write:/buckets/b/o", "/buckets/b", "o", nil, nil, removal, nil, ""); err != nil {
 		t.Fatalf("writeMultipartObject: %v", err)
 	}
 

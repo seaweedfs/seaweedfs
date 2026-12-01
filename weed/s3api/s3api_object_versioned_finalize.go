@@ -75,8 +75,9 @@ func (s3a *S3ApiServer) latestPointerRecompute(bucket, object string, useInverte
 // into .versions in the same transaction, so the recompute's scan sees it even
 // when the gateway's own filer is not the owner; otherwise the version file is
 // already written on the owner. latestGuard, when set, must hold on the
-// .versions directory entry under the same lock.
-func (s3a *S3ApiServer) routedVersionedFinalize(owner pb.ServerAddress, bucket, object string, useInvertedFormat bool, versionEntry *filer_pb.Entry, latestGuard *filer_pb.WriteCondition) s3err.ErrorCode {
+// .versions directory entry under the same lock. It returns the commit's
+// filer stamp.
+func (s3a *S3ApiServer) routedVersionedFinalize(owner pb.ServerAddress, bucket, object string, useInvertedFormat bool, versionEntry *filer_pb.Entry, latestGuard *filer_pb.WriteCondition) (int64, s3err.ErrorCode) {
 	mutations := []*filer_pb.ObjectMutation{s3a.latestPointerRecompute(bucket, object, useInvertedFormat, "", true)}
 	if versionEntry != nil {
 		mutations = append([]*filer_pb.ObjectMutation{{
@@ -98,14 +99,14 @@ func (s3a *S3ApiServer) routedVersionedFinalize(owner pb.ServerAddress, bucket, 
 	switch {
 	case err != nil:
 		glog.Errorf("routedVersionedFinalize: %s/%s on %s: %v", bucket, object, owner, err)
-		return s3err.ErrInternalError
+		return 0, s3err.ErrInternalError
 	case resp.ErrorCode == filer_pb.FilerError_PRECONDITION_FAILED:
-		return s3err.ErrPreconditionFailed
+		return 0, s3err.ErrPreconditionFailed
 	case resp.Error != "":
 		glog.Errorf("routedVersionedFinalize: %s/%s: %s", bucket, object, resp.Error)
-		return s3err.ErrInternalError
+		return 0, s3err.ErrInternalError
 	default:
-		return s3err.ErrNone
+		return resp.LogTsNs, s3err.ErrNone
 	}
 }
 
@@ -140,8 +141,9 @@ func uploadExistsCondition(uploadDirectory string) (string, *filer_pb.WriteCondi
 // coexists with a leftover .uploads directory that s3.clean.uploads would purge
 // with data. cond is the request's write condition, checked against the object
 // (its latest version when the slot at the object path is empty) under the same
-// lock; the upload directory rides the PUT as a mutation precondition.
-func (s3a *S3ApiServer) routedMultipartFinalize(owner pb.ServerAddress, bucket, object string, useInvertedFormat bool, versionDir, versionFileName string, chunks []*filer_pb.FileChunk, decorate func(*filer_pb.Entry), uploadID string, cond *filer_pb.WriteCondition) s3err.ErrorCode {
+// lock; the upload directory rides the PUT as a mutation precondition. It
+// returns the commit's filer stamp.
+func (s3a *S3ApiServer) routedMultipartFinalize(owner pb.ServerAddress, bucket, object string, useInvertedFormat bool, versionDir, versionFileName string, chunks []*filer_pb.FileChunk, decorate func(*filer_pb.Entry), uploadID string, cond *filer_pb.WriteCondition) (int64, s3err.ErrorCode) {
 	now := time.Now().Unix()
 	versionEntry := &filer_pb.Entry{
 		Name: versionFileName,
@@ -166,7 +168,7 @@ func (s3a *S3ApiServer) routedMultipartFinalize(owner pb.ServerAddress, bucket, 
 	// putCondition, so on upgrade the guard degrades to this gateway-side
 	// check — the same window the pre-transaction code had.
 	if exists, err := s3a.uploadFiler(bucket, object).exists(s3a.genUploadsFolder(bucket), uploadID, true); err == nil && !exists {
-		return s3err.ErrNoSuchUpload
+		return 0, s3err.ErrNoSuchUpload
 	}
 	putConditionKey, putCondition := uploadExistsCondition(s3a.genUploadsFolder(bucket) + "/" + uploadID)
 	resp, err := s3a.routedPut(owner, routeKey, s3a.toFilerPath(bucket, object), versionDir+"/"+versionFileName, versionEntry, cond, "", versionDir, true, putCondition, putConditionKey, []*filer_pb.ObjectMutation{
@@ -176,17 +178,17 @@ func (s3a *S3ApiServer) routedMultipartFinalize(owner pb.ServerAddress, bucket, 
 	switch {
 	case err != nil:
 		glog.Errorf("routedMultipartFinalize: %s/%s upload %s on %s: %v", bucket, object, uploadID, owner, err)
-		return s3err.ErrInternalError
+		return 0, s3err.ErrInternalError
 	case resp.ErrorCode == filer_pb.FilerError_PRECONDITION_FAILED:
 		if resp.FailedMutation == nil {
-			return s3err.ErrPreconditionFailed
+			return 0, s3err.ErrPreconditionFailed
 		}
-		return s3err.ErrNoSuchUpload
+		return 0, s3err.ErrNoSuchUpload
 	case resp.Error != "":
 		glog.Errorf("routedMultipartFinalize: %s/%s upload %s: %s", bucket, object, uploadID, resp.Error)
-		return s3err.ErrInternalError
+		return 0, s3err.ErrInternalError
 	default:
-		return s3err.ErrNone
+		return resp.LogTsNs, s3err.ErrNone
 	}
 }
 

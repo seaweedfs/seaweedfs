@@ -250,7 +250,7 @@ func (s3a *S3ApiServer) createDeleteMarkerIf(bucket, object string, latestGuard 
 			},
 			Extended: deleteMarkerExtended,
 		}
-		code := s3a.routedVersionedFinalize(owner, bucket, cleanObject, useInvertedFormat, deleteMarkerEntry, latestGuard)
+		_, code := s3a.routedVersionedFinalize(owner, bucket, cleanObject, useInvertedFormat, deleteMarkerEntry, latestGuard)
 		if code == s3err.ErrPreconditionFailed {
 			return "", errLatestVersionChanged
 		}
