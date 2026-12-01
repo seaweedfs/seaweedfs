@@ -99,7 +99,9 @@ one bounded scalar; no history or root list is copied into the index.
 
 The resolver must return the entry's persisted publishing generation after the
 legacy stamping write; zero denotes initial absence and is retained as such.
-A later executor must record the initial-not-found refusal, while an admitted
+Admission records an immutable initial-not-found refusal; an interrupted
+refusal resumes without resolution. A zero absence fact cannot enter running,
+stalled or succeeded and is never a valid snapshot incarnation. An admitted
 nonzero target that has since disappeared succeeds without removing anything.
 This low-level admission API does not execute a delete, start a daemon, stamp
 HEAD, or claim crash/legacy integration qualification. Catalog and CLI callers,

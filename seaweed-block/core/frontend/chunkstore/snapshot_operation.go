@@ -83,6 +83,17 @@ func (op SnapshotOperation) validate() error {
 		if op.TargetGeneration == nil || op.Fingerprint != snapshotDeleteFingerprint(op.Name, *op.TargetGeneration) {
 			return fmt.Errorf("%w: delete target does not match intent", layout.ErrCorrupt)
 		}
+		if *op.TargetGeneration == 0 {
+			switch op.State {
+			case "accepted": // interrupted persistence of the initial refusal
+			case "refused":
+				if op.ErrorCode != "not_found" || op.ErrorStatus != 404 {
+					return fmt.Errorf("%w: invalid initial-absence refusal", layout.ErrCorrupt)
+				}
+			default:
+				return fmt.Errorf("%w: initially absent delete cannot execute", layout.ErrCorrupt)
+			}
+		}
 	} else if op.TargetGeneration != nil {
 		return fmt.Errorf("%w: create receipt carries delete target", layout.ErrCorrupt)
 	}

@@ -86,6 +86,11 @@ func TestSnapshotOperationTerminalWriterEnumeration(t *testing.T) {
 					seen[key]++
 					switch key {
 					case "core/frontend/chunkstore/snapshot_operation_guard.go:SettleSnapshotOperationFromHead:succeeded":
+					case "core/frontend/chunkstore/snapshot_delete_operation.go:refuseInitiallyAbsentDelete:refused":
+						code, ok := call.Args[4].(*ast.BasicLit)
+						if !ok || code.Value != `"not_found"` {
+							t.Errorf("%s: initial-absence delete may only record not_found", fset.Position(call.Pos()))
+						}
 					case "core/host/volume/chunk_control.go:snapshotOperationAttempt:refused":
 						code, ok := call.Args[4].(*ast.BasicLit)
 						if !ok || code.Value != `"snapshot_exists"` || execution == token.NoPos || call.Pos() >= execution {
@@ -109,7 +114,7 @@ func TestSnapshotOperationTerminalWriterEnumeration(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	for _, key := range []string{"core/frontend/chunkstore/snapshot_operation_guard.go:SettleSnapshotOperationFromHead:succeeded", "core/host/volume/chunk_control.go:snapshotOperationAttempt:refused"} {
+	for _, key := range []string{"core/frontend/chunkstore/snapshot_operation_guard.go:SettleSnapshotOperationFromHead:succeeded", "core/host/volume/chunk_control.go:snapshotOperationAttempt:refused", "core/frontend/chunkstore/snapshot_delete_operation.go:refuseInitiallyAbsentDelete:refused"} {
 		if seen[key] != 1 {
 			t.Fatalf("terminal writer census changed: %s count=%d", key, seen[key])
 		}

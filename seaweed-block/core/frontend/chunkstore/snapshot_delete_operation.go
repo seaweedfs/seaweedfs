@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"net/http"
 
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/layout"
 )
@@ -38,7 +39,7 @@ func (s *LayoutStore) AdmitSnapshotDeleteOperation(ctx context.Context, id, name
 		if op.Name != name {
 			return SnapshotOperation{}, ErrSnapshotOperationIntent
 		}
-		return op, nil
+		return s.refuseInitiallyAbsentDelete(ctx, op)
 	}
 	if resolve == nil {
 		return SnapshotOperation{}, ErrSnapshotOperationIntent
@@ -48,5 +49,30 @@ func (s *LayoutStore) AdmitSnapshotDeleteOperation(ctx context.Context, id, name
 		return SnapshotOperation{}, err
 	}
 	op, _, err = s.createSnapshotOperation(ctx, id, "delete", name, snapshotDeleteFingerprint(name, generation), generation)
-	return op, err
+	if err != nil {
+		return SnapshotOperation{}, err
+	}
+	return s.refuseInitiallyAbsentDelete(ctx, op)
+}
+
+// Zero records the admission's absence fact, never an executable incarnation.
+// A crash before this terminal write resumes that same refusal, not resolution.
+func (s *LayoutStore) refuseInitiallyAbsentDelete(ctx context.Context, op SnapshotOperation) (SnapshotOperation, error) {
+	if op.TargetGeneration == nil {
+		return SnapshotOperation{}, layout.ErrCorrupt
+	}
+	if *op.TargetGeneration != 0 || op.State == "refused" {
+		return op, nil
+	}
+	next, err := s.AdvanceSnapshotOperation(ctx, op, "refused", nil, "not_found", SnapshotOperationFailure{Status: http.StatusNotFound, Message: "snapshot was absent at delete admission"})
+	if errors.Is(err, ErrSnapshotOperationOwner) || errors.Is(err, ErrSnapshotOperationTerminal) {
+		current, readErr := s.ReadSnapshotOperationHandle(ctx, op.ID, op.Verb, op.Instance, op.Sequence)
+		if readErr != nil {
+			return SnapshotOperation{}, readErr
+		}
+		if current.State == "refused" {
+			return current, nil
+		}
+	}
+	return next, err
 }

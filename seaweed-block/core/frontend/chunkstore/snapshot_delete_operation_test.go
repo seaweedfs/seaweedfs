@@ -109,3 +109,66 @@ func TestSnapshotDeleteTargetIsFullWidthAndBoundByIntent(t *testing.T) {
 		})
 	}
 }
+
+func TestSnapshotDeleteInitiallyAbsentIsImmutableRefusal(t *testing.T) {
+	ctx := context.Background()
+	_, _, st, _ := cleanFixture(t)
+	calls := 0
+	op, err := st.AdmitSnapshotDeleteOperation(ctx, "initially-missing", "daily", func(context.Context) (uint64, error) { calls++; return 0, nil })
+	if err != nil || op.State != "refused" || op.ErrorCode != "not_found" || op.ErrorStatus != 404 {
+		t.Fatalf("initial absence became executable target: %+v %v", op, err)
+	}
+	reopened, err := NewLayoutStore(st.f, st.b, st.root, st.id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	again, err := reopened.AdmitSnapshotDeleteOperation(ctx, op.ID, op.Name, func(context.Context) (uint64, error) { calls++; return 23, nil })
+	if err != nil || again.State != "refused" || again.Sequence != op.Sequence || again.Instance != op.Instance || calls != 1 {
+		t.Fatalf("initially missing request rebound to replacement: %+v calls=%d err=%v", again, calls, err)
+	}
+	if _, err := st.AdvanceSnapshotOperation(ctx, again, "running", nil, ""); !errors.Is(err, ErrSnapshotOperationTerminal) {
+		t.Fatalf("zero target became runnable: %v", err)
+	}
+}
+
+func TestSnapshotDeleteLegacyResolverRefusalDoesNotAdmit(t *testing.T) {
+	ctx := context.Background()
+	_, _, st, _ := cleanFixture(t)
+	upgrade := &CatalogError{Code: "upgrade_required", Message: "start the v1.1 holder to stamp snapshot identities"}
+	_, err := st.AdmitSnapshotDeleteOperation(ctx, "legacy-name", "daily", func(context.Context) (uint64, error) { return 0, upgrade })
+	if !errors.Is(err, upgrade) {
+		t.Fatalf("legacy unknown treated as missing: %v", err)
+	}
+	if _, err := st.f.LookupEntry(ctx, path.Join(st.root, "operations"), operationIndexName); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("legacy refusal allocated an index: %v", err)
+	}
+}
+
+func TestSnapshotDeleteInterruptedInitialRefusalCannotRebind(t *testing.T) {
+	ctx := context.Background()
+	_, _, original, _ := cleanFixture(t)
+	faults := &operationIndexFaultFiler{Filer: original.f, failKind: "snapshot-operation"}
+	st, err := NewLayoutStore(faults, original.b, original.root, original.id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.AdmitSnapshotDeleteOperation(ctx, "refusal-interrupted", "daily", func(context.Context) (uint64, error) { return 0, nil }); err == nil {
+		t.Fatal("terminal update interruption did not fail")
+	}
+	pending, found, err := st.ReadSnapshotOperation(ctx, "refusal-interrupted", "delete")
+	if err != nil || !found || pending.State != "accepted" || pending.TargetGeneration == nil || *pending.TargetGeneration != 0 {
+		t.Fatalf("missing recoverable absence intent: %+v %v", pending, err)
+	}
+	if _, err := st.AdvanceSnapshotOperation(ctx, pending, "running", nil, ""); !errors.Is(err, layout.ErrCorrupt) {
+		t.Fatalf("interrupted zero target could execute: %v", err)
+	}
+	reopened, err := NewLayoutStore(faults, original.b, original.root, original.id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	called := false
+	op, err := reopened.AdmitSnapshotDeleteOperation(ctx, pending.ID, pending.Name, func(context.Context) (uint64, error) { called = true; return 23, nil })
+	if err != nil || called || op.State != "refused" || op.ErrorStatus != 404 || op.Sequence != pending.Sequence {
+		t.Fatalf("refusal recovery rebound or lost its identity: %+v resolved=%v err=%v", op, called, err)
+	}
+}
