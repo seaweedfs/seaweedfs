@@ -64,7 +64,9 @@ func (s *WALStore) prepareOwnedMapCheckpointV3(cp uint64) (prepared *preparedMap
 			phases.WrittenPages = prepared.candidate.phases.WrittenPages
 			prepared.candidate.phases = phases
 		}
-		s.v3.ownedMap.recordCheckpointPhases(phases, err)
+		if s.v3.ownedMap != nil {
+			s.v3.ownedMap.recordCheckpointPhases(phases, err)
+		}
 	}()
 
 	v := s.v3

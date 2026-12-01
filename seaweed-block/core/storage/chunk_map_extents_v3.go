@@ -247,9 +247,11 @@ func (a *extentAllocatorV3) alloc(n uint64) uint64 {
 }
 
 // Stats reports the map file's size, live bytes and truncations. The live
-// bytes are computed on demand from a snapshot.
+// bytes include fresh reservations in an in-progress preparation.
 func (m *chunkLSNMapV3) Stats() ChunkMapStats {
-	_, live := usedPagesV3(m.liveSnapshotV3())
+	m.liveMu.Lock()
+	live := uint64(len(m.live.pins.pages)) * 4096
+	m.liveMu.Unlock()
 	return ChunkMapStats{FileBytes: m.live.fileBytes.Load(), LiveBytes: live, Truncations: m.live.truncations.Load(), PriorReleased: m.live.priorRefused.Load(), HalfFenceFallbacks: m.live.halfFenceFallbacks.Load()}
 }
 
