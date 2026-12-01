@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path"
 	"reflect"
 	"slices"
 	"strconv"
@@ -1088,13 +1089,11 @@ func buildCopyPartResult(etag string, lastModified time.Time, metadata SSERespon
 }
 
 // copyPartLocation returns the destination directory and filename for a
-// server-side copy part under the destination bucket's .uploads folder. Copy
-// parts carry a fixed "copy" suffix (rather than the random suffix
-// genPartUploadPath mints for client uploads) so re-copying a part replaces
-// its predecessor in place.
+// server-side copy part. Each copy is a new attempt of the part, named like an
+// UploadPart; completion and abort free the attempts they do not use.
 func (s3a *S3ApiServer) copyPartLocation(dstBucket, uploadID string, partID int) (uploadDir, partName string) {
 	uploadDir = s3a.genUploadsFolder(dstBucket) + "/" + uploadID
-	partName = fmt.Sprintf("%04d_%s.part", partID, "copy")
+	partName = path.Base(s3a.genPartUploadPath(dstBucket, uploadID, partID))
 	return
 }
 
@@ -1407,18 +1406,7 @@ func (s3a *S3ApiServer) CopyObjectPartHandler(w http.ResponseWriter, r *http.Req
 		dstEntry.Extended[s3_constants.ExtETagKey] = []byte(fmt.Sprintf("%x", dstEntry.Attributes.Md5))
 	}
 
-	// Save the part entry to the multipart uploads folder
-	// Check if part exists and remove it first (allow re-copying same part)
 	upload := s3a.uploadFiler(dstBucket, dstObject)
-	if exists, _ := upload.exists(uploadDir, partName, false); exists {
-		if err := upload.rm(r.Context(), uploadDir, partName, false, false); err != nil {
-			// the part entry is untouched, so nothing holds the chunks just copied
-			s3a.deleteCopiedChunks(dstEntry.Chunks)
-			keepAlive.writeError(s3err.ErrInternalError)
-			return
-		}
-	}
-
 	if err := upload.mkFile(uploadDir, partName, dstEntry.Chunks, func(entry *filer_pb.Entry) {
 		entry.Attributes = dstEntry.Attributes
 		entry.Extended = dstEntry.Extended
