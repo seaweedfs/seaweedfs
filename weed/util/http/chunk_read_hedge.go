@@ -217,6 +217,7 @@ func hedgedChunkPass(ctx context.Context, urls []string, buffer []byte, hedging 
 		stopAsking bool
 		finalErr   error
 		throttled  error // a hedge's server was too busy to serve it
+		otherErr   error // a location that failed other than with a 404
 	)
 
 	// destination is where a new request reads: the caller's buffer when no
@@ -445,6 +446,7 @@ func hedgedChunkPass(ctx context.Context, urls []string, buffer []byte, hedging 
 					if throttled == nil {
 						throttled = r.err
 					}
+					otherErr = r.err
 					askNext()
 					continue
 				}
@@ -456,6 +458,9 @@ func hedgedChunkPass(ctx context.Context, urls []string, buffer []byte, hedging 
 			}
 			failed = true
 			err, retryable = r.err, true
+			if !errors.Is(r.err, ErrNotFound) {
+				otherErr = r.err
+			}
 			glog.V(0).InfofCtx(ctx, "read %s failed, err: %v", a.url, r.err)
 			askNext()
 		}
@@ -467,5 +472,7 @@ func hedgedChunkPass(ctx context.Context, urls []string, buffer []byte, hedging 
 	if err == nil && throttled != nil {
 		return 0, failed, false, throttled
 	}
-	return 0, failed, retryable, err
+	// a 404 from one location while another failed differently does not
+	// mean the chunk is gone
+	return 0, failed, retryable, NotFoundEverywhere(err, otherErr)
 }

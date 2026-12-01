@@ -300,6 +300,10 @@ func (option *RemoteGatewayOptions) makeBucketedEventProcessor(filerSource *sour
 				glog.Errorf("skipping %s: %v", remote_storage.FormatLocation(dest), writeErr)
 				return nil
 			}
+			if errors.Is(writeErr, errSourceGone) {
+				// logged and counted by retriedWriteFile; nothing can upload it
+				return nil
+			}
 			if writeErr != nil {
 				return writeErr
 			}
@@ -437,6 +441,10 @@ func (option *RemoteGatewayOptions) makeBucketedEventProcessor(filerSource *sour
 						glog.Errorf("skipping %s: %v", remote_storage.FormatLocation(newDest), writeErr)
 						return nil
 					}
+					if errors.Is(writeErr, errSourceGone) {
+						// logged and counted by retriedWriteFile; nothing can upload it
+						return nil
+					}
 					if writeErr != nil {
 						return writeErr
 					}
@@ -505,6 +513,9 @@ func (option *RemoteGatewayOptions) makeBucketedEventProcessor(filerSource *sour
 					glog.Errorf("skipping %s: %v", remote_storage.FormatLocation(newDest), writeErr)
 					return releaseGatewayRenamedSource(filerSource, option, message)
 				}
+				// errSourceGone is not acknowledged here: the old key was
+				// deleted above, so the event keeps failing where an operator
+				// sees it rather than ending with the content nowhere
 				if writeErr != nil {
 					return writeErr
 				}
