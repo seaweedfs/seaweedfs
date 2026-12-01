@@ -158,7 +158,7 @@ func (s *WALStore) InitializeChunkCoverage(ctx context.Context, epoch uint64, se
 	position := v.wack.Load()
 	if s.nextLSN-1 != position {
 		s.mu.RUnlock()
-		return errors.New("storage: initialize coverage after recovery and Sync")
+		return fmt.Errorf("%w: initialize coverage after recovery and Sync", ErrMapCoverageStale)
 	}
 	if current.MapFormatID == mapFormatIDCoverage && current.LocalWorkEpoch == epoch {
 		view := chunkCoverageSnapshot{entries: append([]chunkLSNEntryV3(nil), v.mapEntries...), position: position}

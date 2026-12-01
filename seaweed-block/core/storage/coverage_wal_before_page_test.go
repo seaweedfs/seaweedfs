@@ -227,7 +227,7 @@ func TestCoverageInitializationRequiresAnAlreadyDurableSnapshot(t *testing.T) {
 		}
 	}
 	seed := func(uint64, uint64) (ChunkCoverageSeed, error) { return ChunkCoverageSeed{}, nil }
-	if err := s.InitializeChunkCoverage(context.Background(), 1, seed, coverageNoPages); err == nil || mapStarted {
+	if err := s.InitializeChunkCoverage(context.Background(), 1, seed, coverageNoPages); !errors.Is(err, ErrMapCoverageStale) || mapStarted {
 		t.Fatalf("unsynced initialization: err=%v mapStarted=%v", err, mapStarted)
 	}
 	if _, err := s.Sync(); err != nil {
