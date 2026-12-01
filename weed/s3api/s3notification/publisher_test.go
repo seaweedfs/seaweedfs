@@ -1,0 +1,407 @@
+package s3notification
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/prometheus/client_golang/prometheus/testutil"
+	"github.com/seaweedfs/seaweedfs/weed/mq/pub_balancer"
+	"github.com/seaweedfs/seaweedfs/weed/mq/topic"
+	"github.com/seaweedfs/seaweedfs/weed/pb/mq_pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/schema_pb"
+	"github.com/seaweedfs/seaweedfs/weed/stats"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
+)
+
+type fakeTopicPublisher struct {
+	mu        sync.Mutex
+	stall     bool
+	keys      []string
+	stalled   []chan struct{}
+	shutdowns int
+}
+
+func (f *fakeTopicPublisher) Publish(key, value []byte) (<-chan struct{}, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.keys = append(f.keys, string(key))
+	acked := make(chan struct{})
+	if f.stall {
+		f.stalled = append(f.stalled, acked)
+	} else {
+		close(acked)
+	}
+	return acked, nil
+}
+
+func (f *fakeTopicPublisher) Shutdown() error {
+	f.mu.Lock()
+	f.shutdowns++
+	f.mu.Unlock()
+	return nil
+}
+
+func (f *fakeTopicPublisher) ackStalled() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.stall = false
+	for _, acked := range f.stalled {
+		close(acked)
+	}
+	f.stalled = nil
+}
+
+func (f *fakeTopicPublisher) published() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.keys...)
+}
+
+// testPublisher has one fake MQ publisher per topic; setUp fails while failSetup is set.
+type testPublisher struct {
+	*Publisher
+	mu         sync.Mutex
+	topics     map[string]*fakeTopicPublisher
+	stall      bool
+	failSetup  atomic.Bool
+	setupCalls atomic.Int32
+}
+
+func newTestPublisher(t *testing.T, targets ...string) *testPublisher {
+	t.Helper()
+	tp := &testPublisher{topics: map[string]*fakeTopicPublisher{}}
+	tp.Publisher = NewPublisher(func() []string { return nil }, nil)
+	tp.ackWait = 100 * time.Millisecond
+	tp.configureTopic = func(ctx context.Context, tt topic.Topic) error {
+		tp.setupCalls.Add(1)
+		if tp.failSetup.Load() {
+			return errors.New("balancer not ready")
+		}
+		return nil
+	}
+	tp.newTopicPublisher = func(tt topic.Topic) (topicPublisher, error) {
+		tp.mu.Lock()
+		defer tp.mu.Unlock()
+		f := &fakeTopicPublisher{stall: tp.stall}
+		tp.topics[tt.Name] = f
+		return f, nil
+	}
+	t.Cleanup(tp.Close)
+	if len(targets) > 0 {
+		tp.Sync(registryOf(t, targets...))
+	}
+	return tp
+}
+
+func (tp *testPublisher) topic(name string) *fakeTopicPublisher {
+	tp.mu.Lock()
+	defer tp.mu.Unlock()
+	return tp.topics["notify-"+name]
+}
+
+func registryOf(t *testing.T, names ...string) *Registry {
+	t.Helper()
+	content := `{"targets":[`
+	for i, name := range names {
+		if i > 0 {
+			content += ","
+		}
+		content += fmt.Sprintf(`{"name":%q,"type":"topic","enabled":true,"allowed_buckets":["*"]}`, name)
+	}
+	reg, err := ParseTargets([]byte(content + `]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return reg
+}
+
+func waitUntil(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", what)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func dropped(target string) float64 {
+	return testutil.ToFloat64(stats.S3NotificationRecordsCounter.WithLabelValues(target, "dropped"))
+}
+
+func TestPublishFansOutToEachTargetAndWaitsForAcks(t *testing.T) {
+	tp := newTestPublisher(t, "orders", "audit")
+	acked := tp.Publish(context.Background(), []Message{
+		{Target: "orders", Key: []byte("b/k1"), Value: []byte("1")},
+		{Target: "audit", Key: []byte("b/k1"), Value: []byte("2")},
+		{Target: "orders", Key: []byte("b/k2"), Value: []byte("3")},
+	})
+	if !acked {
+		t.Fatal("records not acked")
+	}
+	if got := tp.topic("orders").published(); len(got) != 2 || got[0] != "b/k1" || got[1] != "b/k2" {
+		t.Fatalf("orders topic got %v", got)
+	}
+	if got := tp.topic("audit").published(); len(got) != 1 {
+		t.Fatalf("audit topic got %v", got)
+	}
+}
+
+func TestPublishGivesUpWaitingButKeepsTheRecord(t *testing.T) {
+	tp := newTestPublisher(t)
+	tp.stall = true
+	tp.Sync(registryOf(t, "slow"))
+
+	start := time.Now()
+	if tp.Publish(context.Background(), []Message{{Target: "slow", Key: []byte("b/k"), Value: []byte("v")}}) {
+		t.Fatal("a stalled record reported acked")
+	}
+	if waited := time.Since(start); waited < tp.ackWait || waited > tp.ackWait+time.Second {
+		t.Fatalf("waited %v, want about %v", waited, tp.ackWait)
+	}
+	waitUntil(t, "the record to reach the publisher", func() bool { return len(tp.topic("slow").published()) == 1 })
+	if d := dropped("slow"); d != 0 {
+		t.Fatalf("a late record was counted dropped %v times", d)
+	}
+}
+
+func TestPublishStopsWaitingWhenTheRequestEnds(t *testing.T) {
+	tp := newTestPublisher(t)
+	tp.stall = true
+	tp.ackWait = time.Minute
+	tp.Sync(registryOf(t, "slow"))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	time.AfterFunc(50*time.Millisecond, cancel)
+	done := make(chan bool)
+	go func() { done <- tp.Publish(ctx, []Message{{Target: "slow", Key: []byte("b/k")}}) }()
+	select {
+	case acked := <-done:
+		if acked {
+			t.Fatal("reported acked")
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("Publish kept waiting after the request ended")
+	}
+}
+
+func TestPublishQueuesThroughABrokerColdStart(t *testing.T) {
+	tp := newTestPublisher(t)
+	tp.failSetup.Store(true)
+	tp.Sync(registryOf(t, "orders"))
+
+	if tp.Publish(context.Background(), []Message{{Target: "orders", Key: []byte("b/early")}}) {
+		t.Fatal("acked before the topic exists")
+	}
+	waitUntil(t, "setup retries", func() bool { return tp.setupCalls.Load() >= 2 })
+	tp.failSetup.Store(false)
+	waitUntil(t, "the queued record to be published", func() bool {
+		f := tp.topic("orders")
+		return f != nil && len(f.published()) == 1
+	})
+	if !tp.Publish(context.Background(), []Message{{Target: "orders", Key: []byte("b/late")}}) {
+		t.Fatal("record after setup not acked")
+	}
+}
+
+func TestPublishDropsWhenTheQueueIsFull(t *testing.T) {
+	tp := newTestPublisher(t)
+	tp.queueSize = 2
+	tp.ackWait = 10 * time.Millisecond
+	tp.failSetup.Store(true)
+	tp.Sync(registryOf(t, "full"))
+
+	before := dropped("full")
+	messages := []Message{{Target: "full", Key: []byte("b/1")}, {Target: "full", Key: []byte("b/2")}, {Target: "full", Key: []byte("b/3")}}
+	if tp.Publish(context.Background(), messages) {
+		t.Fatal("acked with the broker down")
+	}
+	if got := dropped("full") - before; got != 1 {
+		t.Fatalf("dropped %v records, want 1", got)
+	}
+	tp.failSetup.Store(false)
+	waitUntil(t, "the queued records", func() bool {
+		f := tp.topic("full")
+		return f != nil && len(f.published()) == 2
+	})
+}
+
+func TestPublishDropsForATargetWithoutAWorker(t *testing.T) {
+	tp := newTestPublisher(t, "orders")
+	before := dropped("gone")
+	if tp.Publish(context.Background(), []Message{{Target: "gone", Key: []byte("b/k")}}) {
+		t.Fatal("acked a record for an unknown target")
+	}
+	if got := dropped("gone") - before; got != 1 {
+		t.Fatalf("dropped %v, want 1", got)
+	}
+}
+
+func TestSyncStopsRemovedAndDisabledTargets(t *testing.T) {
+	tp := newTestPublisher(t, "keep", "remove", "disable")
+	for _, name := range []string{"keep", "remove", "disable"} {
+		name := name
+		waitUntil(t, name+" set up", func() bool { return tp.topic(name) != nil })
+	}
+	reg, err := ParseTargets([]byte(`{"targets":[
+		{"name":"keep","type":"topic","enabled":true,"allowed_buckets":["*"]},
+		{"name":"disable","type":"topic","enabled":false,"allowed_buckets":["*"]}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tp.Sync(reg)
+	for _, name := range []string{"remove", "disable"} {
+		f := tp.topic(name)
+		waitUntil(t, name+" shut down", func() bool { f.mu.Lock(); defer f.mu.Unlock(); return f.shutdowns == 1 })
+	}
+	if f := tp.topic("keep"); f.shutdowns != 0 {
+		t.Fatal("a kept target was shut down")
+	}
+	if tp.Publish(context.Background(), []Message{{Target: "remove", Key: []byte("b/k")}}) {
+		t.Fatal("a removed target still takes records")
+	}
+}
+
+func TestStoppedTargetDropsItsQueue(t *testing.T) {
+	tp := newTestPublisher(t)
+	tp.ackWait = 10 * time.Millisecond
+	tp.failSetup.Store(true)
+	tp.Sync(registryOf(t, "stuck"))
+	before := dropped("stuck")
+	tp.Publish(context.Background(), []Message{{Target: "stuck", Key: []byte("b/k")}})
+	tp.Sync(registryOf(t))
+	waitUntil(t, "the queued record to be dropped", func() bool { return dropped("stuck")-before == 1 })
+}
+
+// fakeBroker is an in-process broker that refuses topic configuration while
+// it is "starting", then leads every partition and acks each message.
+type fakeBroker struct {
+	mq_pb.UnimplementedSeaweedMessagingServer
+	addr        string
+	refuseFirst int32
+
+	mu         sync.Mutex
+	configures int32
+	configured *mq_pb.ConfigureTopicRequest
+	stored     map[string][]string
+}
+
+func (b *fakeBroker) ConfigureTopic(ctx context.Context, req *mq_pb.ConfigureTopicRequest) (*mq_pb.ConfigureTopicResponse, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.configures++
+	if b.configures <= b.refuseFirst {
+		return nil, status.Error(codes.Unavailable, "no balancer")
+	}
+	if req.Retention != nil {
+		b.configured = req
+	}
+	return &mq_pb.ConfigureTopicResponse{}, nil
+}
+
+func (b *fakeBroker) LookupTopicBrokers(ctx context.Context, req *mq_pb.LookupTopicBrokersRequest) (*mq_pb.LookupTopicBrokersResponse, error) {
+	resp := &mq_pb.LookupTopicBrokersResponse{Topic: req.Topic}
+	width := int32(pub_balancer.MaxPartitionCount / TopicPartitionCount)
+	for i := int32(0); i < TopicPartitionCount; i++ {
+		stop := (i + 1) * width
+		if i == TopicPartitionCount-1 {
+			stop = pub_balancer.MaxPartitionCount
+		}
+		resp.BrokerPartitionAssignments = append(resp.BrokerPartitionAssignments, &mq_pb.BrokerPartitionAssignment{
+			Partition:    &schema_pb.Partition{RingSize: pub_balancer.MaxPartitionCount, RangeStart: i * width, RangeStop: stop},
+			LeaderBroker: b.addr,
+		})
+	}
+	return resp, nil
+}
+
+func (b *fakeBroker) PublishMessage(stream mq_pb.SeaweedMessaging_PublishMessageServer) error {
+	init, err := stream.Recv()
+	if err != nil {
+		return err
+	}
+	partition := fmt.Sprint(init.GetInit().GetPartition().GetRangeStart())
+	if err := stream.Send(&mq_pb.PublishMessageResponse{}); err != nil {
+		return err
+	}
+	for {
+		req, err := stream.Recv()
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		data := req.GetData()
+		if data == nil || data.Ctrl != nil {
+			continue
+		}
+		b.mu.Lock()
+		b.stored[partition] = append(b.stored[partition], string(data.Key))
+		b.mu.Unlock()
+		if err := stream.Send(&mq_pb.PublishMessageResponse{AckTsNs: data.TsNs}); err != nil {
+			return err
+		}
+	}
+}
+
+func TestPublisherCreatesTheTopicAndPublishesThroughABroker(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	broker := &fakeBroker{addr: listener.Addr().String(), refuseFirst: 2, stored: map[string][]string{}}
+	server := grpc.NewServer()
+	mq_pb.RegisterSeaweedMessagingServer(server, broker)
+	go server.Serve(listener)
+	t.Cleanup(server.Stop)
+
+	p := NewPublisher(func() []string { return []string{broker.addr} }, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	t.Cleanup(p.Close)
+	p.Sync(registryOf(t, "orders"))
+
+	var messages []Message
+	for i := 0; i < 20; i++ {
+		messages = append(messages, Message{Target: "orders", Key: MessageKey("photos", fmt.Sprintf("k%d", i)), Value: []byte("v")})
+	}
+	// The first attempts meet a broker still taking the balancer lock.
+	waitUntil(t, "records acked", func() bool { return p.Publish(context.Background(), messages[:1]) })
+	if !p.Publish(context.Background(), messages) {
+		t.Fatal("records not acked")
+	}
+
+	broker.mu.Lock()
+	defer broker.mu.Unlock()
+	if broker.configures <= broker.refuseFirst {
+		t.Fatalf("topic configured %d times, want retries past %d refusals", broker.configures, broker.refuseFirst)
+	}
+	req := broker.configured
+	if req == nil || req.Topic.Namespace != "s3" || req.Topic.Name != "notify-orders" || req.PartitionCount != 4 ||
+		!req.Retention.Enabled || req.Retention.RetentionSeconds != 7*24*3600 {
+		t.Fatalf("topic configured as %v", req)
+	}
+	// every copy of one key landed in one partition
+	partitionOf := map[string]string{}
+	for partition, keys := range broker.stored {
+		for _, key := range keys {
+			if other, ok := partitionOf[key]; ok && other != partition {
+				t.Fatalf("key %s in partitions %s and %s", key, other, partition)
+			}
+			partitionOf[key] = partition
+		}
+	}
+	if len(partitionOf) != 20 {
+		t.Fatalf("stored %d distinct keys, want 20", len(partitionOf))
+	}
+}

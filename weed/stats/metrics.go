@@ -897,6 +897,31 @@ var (
 			Help:      "Number of objects uploaded in each bucket.",
 		}, []string{"bucket"})
 
+	S3NotificationRecordsCounter = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: Namespace,
+			Subsystem: subsystemS3,
+			Name:      "notification_records_total",
+			Help:      "Bucket event records per target: acked within the wait, late (still queued when the request answered), or dropped.",
+		}, []string{"target", "result"})
+
+	S3NotificationQueueDepthGauge = prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Namespace: Namespace,
+			Subsystem: subsystemS3,
+			Name:      "notification_queue_depth",
+			Help:      "Bucket event records waiting to reach a target's topic.",
+		}, []string{"target"})
+
+	S3NotificationPublishWaitHistogram = prometheus.NewHistogram(
+		prometheus.HistogramOpts{
+			Namespace: Namespace,
+			Subsystem: subsystemS3,
+			Name:      "notification_publish_wait_seconds",
+			Help:      "Time a request waited for its bucket event records to be acked.",
+			Buckets:   prometheus.ExponentialBuckets(0.001, 2, 12),
+		})
+
 	S3BucketSizeBytesGauge = prometheus.NewGaugeVec(
 		prometheus.GaugeOpts{
 			Namespace: Namespace,
@@ -1259,6 +1284,9 @@ func init() {
 	Gather.MustRegister(S3BucketTrafficSentBytesCounter)
 	Gather.MustRegister(S3DeletedObjectsCounter)
 	Gather.MustRegister(S3UploadedObjectsCounter)
+	Gather.MustRegister(S3NotificationRecordsCounter)
+	Gather.MustRegister(S3NotificationQueueDepthGauge)
+	Gather.MustRegister(S3NotificationPublishWaitHistogram)
 	Gather.MustRegister(S3BucketSizeBytesGauge)
 	Gather.MustRegister(S3BucketPhysicalSizeBytesGauge)
 	Gather.MustRegister(S3BucketObjectCountGauge)
