@@ -485,7 +485,10 @@ type fakeBroker struct {
 	recordType []*schema_pb.RecordType // every record type a ConfigureTopic carried
 	stored     map[string][]string
 	values     [][]byte
-	logs       map[int32]*fakeLog
+	logs       map[fakeLogKey]*fakeLog
+	fetches    map[fakeLogKey]int
+	// version is the generation of the partitions lookups list; a repartition changes it
+	version int64
 	// segment, when set, ends each fetch at the next multiple of it, as a
 	// flushed segment's boundary does
 	segment     int64
@@ -515,6 +518,9 @@ func (b *fakeBroker) LookupTopicBrokers(ctx context.Context, req *mq_pb.LookupTo
 	if b.failLookups {
 		return nil, status.Error(codes.Unavailable, "no broker available")
 	}
+	b.mu.Lock()
+	version := b.version
+	b.mu.Unlock()
 	resp := &mq_pb.LookupTopicBrokersResponse{Topic: req.Topic}
 	width := int32(pub_balancer.MaxPartitionCount / TopicPartitionCount)
 	for i := int32(0); i < TopicPartitionCount; i++ {
@@ -523,7 +529,7 @@ func (b *fakeBroker) LookupTopicBrokers(ctx context.Context, req *mq_pb.LookupTo
 			stop = pub_balancer.MaxPartitionCount
 		}
 		resp.BrokerPartitionAssignments = append(resp.BrokerPartitionAssignments, &mq_pb.BrokerPartitionAssignment{
-			Partition:    &schema_pb.Partition{RingSize: pub_balancer.MaxPartitionCount, RangeStart: i * width, RangeStop: stop},
+			Partition:    &schema_pb.Partition{RingSize: pub_balancer.MaxPartitionCount, RangeStart: i * width, RangeStop: stop, UnixTimeNs: version},
 			LeaderBroker: b.addr,
 		})
 	}
@@ -554,7 +560,8 @@ func (b *fakeBroker) PublishMessage(stream mq_pb.SeaweedMessaging_PublishMessage
 		b.mu.Lock()
 		b.stored[partition] = append(b.stored[partition], string(data.Key))
 		b.values = append(b.values, data.Value)
-		b.appendLocked(init.GetInit().GetPartition().GetRangeStart(), data.Value)
+		p := init.GetInit().GetPartition()
+		b.appendLocked(fakeLogKey{p.GetUnixTimeNs(), p.GetRangeStart()}, data.Value)
 		b.mu.Unlock()
 		if err := stream.Send(&mq_pb.PublishMessageResponse{AckTsNs: data.TsNs}); err != nil {
 			return err

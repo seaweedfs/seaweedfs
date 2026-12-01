@@ -40,6 +40,7 @@ const (
 	forwardIdleWait          = time.Second
 	forwardMinBackoff        = time.Second
 	forwardMaxBackoff        = time.Minute
+	forwardPartitionRefresh  = 30 * time.Second
 	// A lock still held this long after a refused save was renewed after the
 	// refusal, so the generation that refused it no longer holds the lock.
 	forwardReclaimWait = 2 * lock_manager.LiveLockTTL
@@ -77,6 +78,7 @@ type Forwarder struct {
 	minBackoff        time.Duration
 	maxBackoff        time.Duration
 	reclaimWait       time.Duration
+	partitionRefresh  time.Duration
 
 	mu      sync.Mutex
 	targets map[string]*targetForwarder
@@ -103,6 +105,7 @@ func NewForwarder(brokers func() []string, grpcDialOption grpc.DialOption, posit
 		minBackoff:        forwardMinBackoff,
 		maxBackoff:        forwardMaxBackoff,
 		reclaimWait:       forwardReclaimWait,
+		partitionRefresh:  forwardPartitionRefresh,
 		targets:           map[string]*targetForwarder{},
 	}
 }
@@ -274,6 +277,9 @@ func (tf *targetForwarder) run(ctx context.Context) {
 type forwardPartition struct {
 	partition topic.Partition
 	leader    string
+	// retired is set once the topic no longer lists the partition: a
+	// repartition replaced it, so nothing more is written to it
+	retired atomic.Bool
 }
 
 // lead forwards every partition until ctx ends or one finds itself deposed. A
@@ -296,20 +302,55 @@ func (tf *targetForwarder) lead(ctx context.Context, lock forwarderLock, generat
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	results := make(chan error, len(partitions))
-	for _, p := range partitions {
-		go func() {
-			err := tf.forward(ctx, lock, p, generation, reclaim)
-			if err != nil {
-				cancel()
+	results := make(chan error)
+	loops := map[topic.Partition]*forwardPartition{}
+	running := 0
+	// adopt starts a loop for each listed partition without one, and retires
+	// the loops of partitions a repartition replaced
+	adopt := func(partitions []*forwardPartition) {
+		listed := map[topic.Partition]bool{}
+		for _, p := range partitions {
+			listed[p.partition] = true
+			if loops[p.partition] != nil {
+				continue
 			}
-			results <- err
-		}()
+			if len(loops) > 0 {
+				glog.V(0).Infof("notification target %s: forwarding new partition %v", tf.name, p.partition)
+			}
+			loops[p.partition] = p
+			running++
+			go func() {
+				err := tf.forward(ctx, lock, p, generation, reclaim)
+				if err != nil {
+					cancel()
+				}
+				results <- err
+			}()
+		}
+		for key, p := range loops {
+			if !listed[key] {
+				p.retired.Store(true)
+			}
+		}
 	}
+	adopt(partitions)
+	ticker := time.NewTicker(tf.f.partitionRefresh)
+	defer ticker.Stop()
 	var deposed error
-	for range partitions {
-		if err := <-results; err != nil && deposed == nil {
-			deposed = err
+	for running > 0 {
+		select {
+		case err := <-results:
+			running--
+			if err != nil && deposed == nil {
+				deposed = err
+			}
+		case <-ticker.C:
+			if ctx.Err() != nil {
+				continue
+			}
+			if found, err := tf.lookUp(ctx); err == nil {
+				adopt(found)
+			}
 		}
 	}
 	return deposed
@@ -362,6 +403,11 @@ func (tf *targetForwarder) forward(ctx context.Context, lock forwarderLock, p *f
 					return err
 				}
 				continue
+			}
+			if p.retired.Load() && next >= resp.HighWaterMark {
+				glog.V(0).Infof("notification target %s: partition %v replaced and fully delivered", tf.name, p.partition)
+				tf.setLag(p.partition, 0)
+				return nil
 			}
 			// caught up; a short fetch at a segment boundary still advances above
 			select {
@@ -585,7 +631,7 @@ func (tf *targetForwarder) refreshLeader(ctx context.Context, p *forwardPartitio
 		return
 	}
 	for _, found := range partitions {
-		if found.partition.RangeStart == p.partition.RangeStart && found.partition.RangeStop == p.partition.RangeStop {
+		if found.partition.Equals(p.partition) {
 			p.leader = found.leader
 			return
 		}

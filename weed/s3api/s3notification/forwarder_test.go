@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -31,19 +32,25 @@ type fakeLog struct {
 	values [][]byte
 }
 
-func (b *fakeBroker) appendLocked(rangeStart int32, value []byte) {
+// fakeLogKey is a partition by its generation and range start.
+type fakeLogKey struct {
+	version    int64
+	rangeStart int32
+}
+
+func (b *fakeBroker) appendLocked(key fakeLogKey, value []byte) {
 	if b.logs == nil {
-		b.logs = map[int32]*fakeLog{}
+		b.logs = map[fakeLogKey]*fakeLog{}
 	}
-	log := b.logs[rangeStart]
+	log := b.logs[key]
 	if log == nil {
 		log = &fakeLog{}
-		b.logs[rangeStart] = log
+		b.logs[key] = log
 	}
 	log.values = append(log.values, value)
 }
 
-// appendRecords adds one records envelope per name to the first partition.
+// appendRecords adds one record per name to the first partition of the current generation.
 func (b *fakeBroker) appendRecords(names ...string) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -52,14 +59,26 @@ func (b *fakeBroker) appendRecords(names ...string) {
 		if err != nil {
 			panic(err)
 		}
-		b.appendLocked(0, value)
+		b.appendLocked(fakeLogKey{b.version, 0}, value)
 	}
 }
 
 func (b *fakeBroker) purgeBefore(rangeStart int32, start int64) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	b.logs[rangeStart].start = start
+	b.logs[fakeLogKey{b.version, rangeStart}].start = start
+}
+
+func (b *fakeBroker) repartition(version int64) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.version = version
+}
+
+func (b *fakeBroker) fetchCount(key fakeLogKey) int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.fetches[key]
 }
 
 func (b *fakeBroker) FetchMessage(ctx context.Context, req *mq_pb.FetchMessageRequest) (*mq_pb.FetchMessageResponse, error) {
@@ -69,7 +88,12 @@ func (b *fakeBroker) FetchMessage(ctx context.Context, req *mq_pb.FetchMessageRe
 		b.failFetches--
 		return nil, status.Error(codes.Unavailable, "broker restarting")
 	}
-	log := b.logs[req.Partition.RangeStart]
+	key := fakeLogKey{req.Partition.UnixTimeNs, req.Partition.RangeStart}
+	if b.fetches == nil {
+		b.fetches = map[fakeLogKey]int{}
+	}
+	b.fetches[key]++
+	log := b.logs[key]
 	if log == nil {
 		log = &fakeLog{}
 	}
@@ -98,18 +122,18 @@ func (b *fakeBroker) FetchMessage(ctx context.Context, req *mq_pb.FetchMessageRe
 // memoryPositions stores positions with the same fencing rule as the filer storage.
 type memoryPositions struct {
 	mu        sync.Mutex
-	positions map[int32]offset.ConsumerGroupPosition
+	positions map[fakeLogKey]offset.ConsumerGroupPosition
 	refused   int
 }
 
 func newMemoryPositions() *memoryPositions {
-	return &memoryPositions{positions: map[int32]offset.ConsumerGroupPosition{}}
+	return &memoryPositions{positions: map[fakeLogKey]offset.ConsumerGroupPosition{}}
 }
 
 func (m *memoryPositions) LoadConsumerGroupPosition(t topic.Topic, p topic.Partition, group string) (*offset.ConsumerGroupPosition, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	position, ok := m.positions[p.RangeStart]
+	position, ok := m.positions[fakeLogKey{p.UnixTimeNs, p.RangeStart}]
 	if !ok {
 		return nil, filer_pb.ErrNotFound
 	}
@@ -122,25 +146,31 @@ func (m *memoryPositions) SaveConsumerGroupPosition(t topic.Topic, p topic.Parti
 	if group != ForwarderGroup || t.Namespace != TopicNamespace {
 		return fmt.Errorf("saved %s under %s", group, t)
 	}
-	if stored, ok := m.positions[p.RangeStart]; ok && position.Generation != 0 &&
+	key := fakeLogKey{p.UnixTimeNs, p.RangeStart}
+	if stored, ok := m.positions[key]; ok && position.Generation != 0 &&
 		(stored.Generation > position.Generation || (stored.Generation == position.Generation && stored.Writer != position.Writer)) {
 		m.refused++
 		return fmt.Errorf("refused: %w", offset.ErrStaleGeneration)
 	}
-	m.positions[p.RangeStart] = *position
+	m.positions[key] = *position
 	return nil
 }
 
+// get is the position of the first generation's partition at rangeStart.
 func (m *memoryPositions) get(rangeStart int32) offset.ConsumerGroupPosition {
+	return m.getAt(fakeLogKey{0, rangeStart})
+}
+
+func (m *memoryPositions) getAt(key fakeLogKey) offset.ConsumerGroupPosition {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.positions[rangeStart]
+	return m.positions[key]
 }
 
 func (m *memoryPositions) set(rangeStart int32, position offset.ConsumerGroupPosition) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.positions[rangeStart] = position
+	m.positions[fakeLogKey{0, rangeStart}] = position
 }
 
 func (m *memoryPositions) refusals() int {
@@ -239,6 +269,7 @@ func (s *forwarderSetup) forwarder(t *testing.T, owner string) *Forwarder {
 	f.minBackoff = 10 * time.Millisecond
 	f.maxBackoff = 50 * time.Millisecond
 	f.reclaimWait = time.Hour
+	f.partitionRefresh = 20 * time.Millisecond
 	t.Cleanup(f.Close)
 	return f
 }
@@ -365,7 +396,7 @@ func TestForwarderSkipsRecordsThatCanNeverBeDelivered(t *testing.T) {
 	s := newForwarderSetup(t)
 	s.broker.appendRecords("a", "unrenderable", "b")
 	s.broker.mu.Lock()
-	s.broker.appendLocked(0, []byte(`{"Records":[]}`)) // not a RecordValue
+	s.broker.appendLocked(fakeLogKey{}, []byte(`{"Records":[]}`)) // not a RecordValue
 	s.broker.mu.Unlock()
 	s.broker.appendRecords("c")
 	skipped := func(reason string) float64 {
@@ -385,6 +416,40 @@ func TestForwarderSkipsRecordsThatCanNeverBeDelivered(t *testing.T) {
 	}
 	if got := testutil.ToFloat64(stats.S3NotificationSendRetriesCounter.WithLabelValues("poison")) - retriesBefore; got != 0 {
 		t.Fatalf("%v send retries for a record that cannot render", got)
+	}
+}
+
+func TestForwarderFollowsARepartitionAndDrainsTheReplacedPartitions(t *testing.T) {
+	s := newForwarderSetup(t)
+	s.hook.setStatus(http.StatusServiceUnavailable)
+	s.broker.appendRecords("a", "b")
+	s.forwarder(t, "gw1").Sync(s.registry(t, "split"))
+	waitUntil(t, "a send attempt", func() bool { return s.hook.attempts() > 0 })
+
+	// the topic is repartitioned while the old partition still holds a and b
+	s.broker.repartition(7)
+	s.broker.appendRecords("c")
+	s.hook.setStatus(http.StatusOK)
+	waitUntil(t, "a, b and c delivered", func() bool { return len(s.hook.deliveredNames(t)) >= 3 })
+	got := s.hook.deliveredNames(t)
+	slices.Sort(got)
+	if strings.Join(got, ",") != "a,b,c" {
+		t.Fatalf("delivered %v", got)
+	}
+	waitUntil(t, "the new partition's offset stored", func() bool { return s.positions.getAt(fakeLogKey{7, 0}).Value == 1 })
+	if old := s.positions.get(0).Value; old != 2 {
+		t.Fatalf("replaced partition stored offset %d, want 2", old)
+	}
+
+	// the replaced partitions, drained, stop fetching
+	replaced := fakeLogKey{0, 0}
+	waitUntil(t, "the replaced partition's loop to end", func() bool {
+		before := s.broker.fetchCount(replaced)
+		time.Sleep(100 * time.Millisecond)
+		return s.broker.fetchCount(replaced) == before
+	})
+	if s.broker.fetchCount(fakeLogKey{7, 0}) == 0 {
+		t.Fatal("the new partition was never fetched")
 	}
 }
 
