@@ -294,7 +294,7 @@ func parseFlagsWithCgroup(args []string, readFile func(string) ([]byte, error)) 
 	})
 	if !memoryFlagSet && os.Getenv("GOMEMLIMIT") != "" {
 		f.memoryLimitMiB = 0
-	} else if !memoryFlagSet {
+	} else if !memoryFlagSet && !f.version {
 		limit, err := cgroupMemoryLimitMiB(readFile)
 		if err != nil {
 			return flags{}, fmt.Errorf("derive memory limit: %w", err)
