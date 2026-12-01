@@ -135,7 +135,7 @@ func GenParquetReadFunc(filerClient filer_pb.FilerClient, t topic.Topic, p topic
 				}
 				// rows of windows flushed across a reload are not in time order
 				tsNs := recordValue.Fields[SW_COLUMN_NAME_TS].GetInt64Value()
-				if tsNs <= starTsNs || (stopTsNs != 0 && tsNs >= stopTsNs) {
+				if tsNs <= starTsNs || (stopTsNs != 0 && tsNs > stopTsNs) {
 					continue
 				}
 
@@ -208,7 +208,7 @@ func GenParquetReadFunc(filerClient filer_pb.FilerClient, t topic.Topic, p topic
 					return nil
 				}
 
-				if stopTsNs != 0 && stopTsNs <= minTsNs {
+				if stopTsNs != 0 && stopTsNs < minTsNs {
 					return nil
 				}
 
