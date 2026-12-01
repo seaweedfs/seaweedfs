@@ -50,7 +50,9 @@ func (b *MessageQueueBroker) PublishFollowMe(stream mq_pb.SeaweedMessaging_Publi
 			continue
 		}
 		if err := stream.Send(&mq_pb.PublishFollowMeResponse{AckOffset: acked}); err != nil {
-			return err
+			glog.Warningf("follow stream of %v %v from %s at epoch %d failed to ack with %d unstored entries: %v", t, p, init.Leader, init.Epoch, len(held), err)
+			b.takeOverPartition(t, p, init, held)
+			return nil
 		}
 	}
 }
