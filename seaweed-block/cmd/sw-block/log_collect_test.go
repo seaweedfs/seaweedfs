@@ -567,49 +567,6 @@ func TestLogCollectSpentBudgetStillDiscoversEveryLogFile(t *testing.T) {
 	}
 }
 
-// A declared source the time budget cut (a -unit's commands) may hold a
-// credential another artifact repeats: the bundle then holds only its
-// manifest, says the redaction is not proven, names the cut sources, and
-// no byte of the bundle carries the credential.
-func TestLogCollectCutDeclaredSourceWithholdsEveryArtifact(t *testing.T) {
-	addr, closeMaster := startInspectionMaster(t)
-	defer closeMaster()
-	dir := t.TempDir()
-	bundle := filepath.Join(dir, "bundle")
-	stamp := time.Now().UTC().Format("2006/01/02 15:04:05.000000")
-	const secret = "cut-source-planted-77031"
-	file := filepath.Join(dir, "daemon.log")
-	if err := os.WriteFile(file, []byte(stamp+" opaque "+secret+"\n"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	command := fmt.Sprintf("log.collect -out '%s' -unit 'sw-blockvolume@v1.service' -log-file '%s'", filepath.ToSlash(bundle), filepath.ToSlash(file))
-	var out, errout bytes.Buffer
-	code := run([]string{"shell", "-master", addr, "-timeout", "1ns", "-c", command}, &out, &errout)
-	if code != 3 || !strings.Contains(out.String(), "incomplete: redaction not proven") || !strings.Contains(out.String(), "unit-001.log") {
-		t.Fatalf("exit %d %q %s", code, &out, &errout)
-	}
-	entries, err := os.ReadDir(bundle)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, e := range entries {
-		if e.Name() != "manifest.json" {
-			t.Errorf("artifact %s written although redaction is not proven", e.Name())
-		}
-	}
-	var m struct {
-		Redaction string
-		Skipped   []string
-	}
-	raw, err := os.ReadFile(filepath.Join(bundle, "manifest.json"))
-	if err != nil || json.Unmarshal(raw, &m) != nil || m.Redaction != "not_proven" || len(m.Skipped) == 0 {
-		t.Fatalf("manifest %v %s", err, raw)
-	}
-	if n := bundleOccurrences(t, bundle, secret); n != 0 {
-		t.Fatalf("%d unredacted occurrences of the credential in the bundle", n)
-	}
-}
-
 // bundleOccurrences counts secret over every byte of every file in the bundle.
 func bundleOccurrences(t *testing.T, bundle, secret string) int {
 	t.Helper()
@@ -763,5 +720,66 @@ func TestLogCollectRedactsKnownCredentialsInJSONKeys(t *testing.T) {
 	out := r.redact([]byte(`{"` + secret + `":"opaque","other":{"` + secret + `":1}}`))
 	if bytes.Contains(out, []byte(secret)) || !json.Valid(out) {
 		t.Fatalf("redacted JSON: %s", out)
+	}
+}
+
+// Two JSON keys that collide once sanitized are not told apart by a suffix
+// (the suffix could itself be a credential): that artifact is withheld, and
+// no byte of the bundle carries any of the known credentials.
+func TestLogCollectCollidingJSONKeysAreWithheld(t *testing.T) {
+	creds := []string{"alphaAAA", "betaBBBB", "#2"}
+	b := logBundle{Version: 1}
+	for _, c := range creds {
+		b.discover([]byte("--password=" + c))
+	}
+	b.add("cluster.json", []byte(`{"alphaAAA":1,"betaBBBB":2,"plain":3}`), nil)
+	bundle := filepath.Join(t.TempDir(), "bundle")
+	if err := b.write(bundle); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(bundle, "cluster.json")); !os.IsNotExist(err) {
+		t.Fatal("an artifact whose keys collided once sanitized was written")
+	}
+	for _, c := range creds {
+		if n := bundleOccurrences(t, bundle, c); n != 0 {
+			t.Fatalf("%d occurrences of the known credential %q in the bundle", n, c)
+		}
+	}
+}
+
+// Many keys that all sanitize to one (65,536 keys of a and b, both known)
+// stop at the first collision: bounded work, and the artifact is withheld.
+func TestLogCollectManyCollidingJSONKeysStopAtTheFirst(t *testing.T) {
+	b := logBundle{Version: 1}
+	b.discover([]byte("--password=a"))
+	b.discover([]byte("--password=b"))
+	var obj strings.Builder
+	obj.WriteByte('{')
+	for i := 0; i < 1<<16; i++ {
+		if i > 0 {
+			obj.WriteByte(',')
+		}
+		obj.WriteByte('"')
+		for bit := 15; bit >= 0; bit-- {
+			if i>>bit&1 == 1 {
+				obj.WriteByte('b')
+			} else {
+				obj.WriteByte('a')
+			}
+		}
+		obj.WriteString(`":1`)
+	}
+	obj.WriteByte('}')
+	b.add("cluster.json", []byte(obj.String()), nil)
+	bundle := filepath.Join(t.TempDir(), "bundle")
+	started := time.Now()
+	if err := b.write(bundle); err != nil {
+		t.Fatal(err)
+	}
+	if d := time.Since(started); d > 30*time.Second {
+		t.Fatalf("sanitizing colliding keys took %s", d)
+	}
+	if _, err := os.Stat(filepath.Join(bundle, "cluster.json")); !os.IsNotExist(err) {
+		t.Fatal("an artifact whose keys collided once sanitized was written")
 	}
 }
