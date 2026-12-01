@@ -586,3 +586,37 @@ func TestSealingReplacesTheToken(t *testing.T) {
 		t.Fatalf("renewed a fence another broker holds: %v", err)
 	}
 }
+
+// A holder persisting what it holds keeps its fence fresh, so a new leader keeps
+// waiting however long that takes, and takes the fence once the holder stops.
+func TestPersistingHolderKeepsItsFenceRenewed(t *testing.T) {
+	f, b := newFencingFiler(t)
+	defer func(interval time.Duration) { fenceRenewInterval = interval }(fenceRenewInterval)
+	fenceRenewInterval = 20 * time.Millisecond
+	path := topic.PartitionFencePath(fenceTestTopic, fenceTestPartition)
+	fence, err := b.takePartitionFence(context.Background(), fenceTestTopic, fenceTestPartition, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// taken long ago, as a leader's fence is when its generation ends
+	stale := proto.Clone(f.entry(path)).(*filer_pb.Entry)
+	stale.Attributes.Mtime = time.Now().Add(-time.Hour).Unix()
+	f.put(path, stale)
+
+	stop := b.keepFenceRenewed(fence)
+	for deadline := time.Now().Add(5 * time.Second); f.entry(path).Attributes.Mtime < time.Now().Add(-fenceSealWait).Unix(); time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("fence not renewed")
+		}
+	}
+	_, other := newFencingFiler(t)
+	other.currentFiler, other.option = b.currentFiler, &MessageQueueBrokerOption{Ip: "127.0.0.1", Port: 18888}
+	if _, err := other.takePartitionFence(context.Background(), fenceTestTopic, fenceTestPartition, 2); !errors.Is(err, errFenceLost) {
+		t.Fatalf("a new leader took a fence its holder is renewing: %v", err)
+	}
+	stop()
+	stop()
+	if string(f.entry(path).Extended[s3_constants.ExtETagKey]) != fence.Token() || fence.IsLost() {
+		t.Fatal("renewals changed the token")
+	}
+}

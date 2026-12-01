@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -163,6 +164,37 @@ func (b *MessageQueueBroker) renewPartitionFence(ctx context.Context, fence *top
 	}
 	fence.Hold(token)
 	return nil
+}
+
+// fenceRenewInterval keeps a persisting holder's fence well inside fenceSealWait.
+var fenceRenewInterval = fenceSealWait / 3
+
+// keepFenceRenewed renews fence now and then periodically until stop, so a new
+// leader keeps waiting while this broker persists what it holds.
+func (b *MessageQueueBroker) keepFenceRenewed(fence *topic.PartitionFence) (stop func()) {
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			if err := b.renewPartitionFence(ctx, fence, false); errors.Is(err, errFenceLost) {
+				glog.Warningf("fence %s moved on while persisting: %v", fence.Path, err)
+				return
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(fenceRenewInterval):
+			}
+		}
+	}()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			cancel()
+			<-done
+		})
+	}
 }
 
 func (b *MessageQueueBroker) putFence(ctx context.Context, fencePath string, condition *filer_pb.WriteCondition_Clause, epoch int64, token string, sealed bool) error {

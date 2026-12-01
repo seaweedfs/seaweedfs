@@ -68,15 +68,14 @@ func (b *MessageQueueBroker) watchReplica(t topic.Topic, p topic.Partition, lp *
 }
 
 // endLeaderGeneration stores what this leader holds, seals its fence and reports
-// the generation ended. Renewing the fence first makes a new leader wait for that.
+// the generation ended. The fence is kept renewed meanwhile, so a new leader waits.
 func (b *MessageQueueBroker) endLeaderGeneration(t topic.Topic, lp *topic.LocalPartition, epoch int64) {
 	ctx := context.Background()
 	p, fence := lp.Partition, lp.Fence
-	if err := b.renewPartitionFence(ctx, fence, false); err != nil {
-		glog.Warningf("topic %s partition %v epoch %d: %v", t, p, epoch, err)
-	}
+	stopRenewing := b.keepFenceRenewed(fence)
 	b.localTopicManager.RemoveLocalPartition(t, lp)
 	b.localTopicManager.WaitRetired(ctx, t, p)
+	stopRenewing()
 	b.sealAndReportGeneration(ctx, t, p, fence, epoch)
 }
 

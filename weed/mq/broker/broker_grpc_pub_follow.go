@@ -80,6 +80,8 @@ func (b *MessageQueueBroker) takeOverPartition(t topic.Topic, p topic.Partition,
 		glog.V(0).Infof("not taking over %v %v epoch %d: %v", t, p, init.Epoch, err)
 		return
 	}
+	stopRenewing := b.keepFenceRenewed(fence)
+	defer stopRenewing()
 	// with the fence moved, nothing else adds to what is stored
 	var highWaterMark int64
 	if err := retryLogWrite(ctx, topic.PartitionDir(t, p), func() (err error) {
@@ -109,5 +111,6 @@ func (b *MessageQueueBroker) takeOverPartition(t topic.Topic, p topic.Partition,
 		}
 	}
 	glog.V(0).Infof("took over %v %v epoch %d from %s, stored %d entries", t, p, init.Epoch, init.Leader, len(held))
+	stopRenewing()
 	b.sealAndReportGeneration(ctx, t, p, fence, init.Epoch)
 }
