@@ -2389,14 +2389,11 @@ func (l *chunkLayerImpl) Close() error {
 	unresolved := l.pending != nil
 	l.stMu.Unlock()
 	// A clean stop writes the record's dirty pages and its header: work in
-	// the pages changed, never in the volume's size. The WAL is synced first,
-	// so the final pages carry the final position (a page never claims more
-	// than the durable WAL). A failure is the stop's result, not a log line.
+	// the pages changed, never in the volume's size. Each page syncs the WAL
+	// through what it shows before it is written; the header claims no more
+	// than the WAL's last sync. A failure is the stop's result, not a log line.
 	var finalErr error
 	if sh := l.shadow; sh != nil && sh.v11 {
-		if _, err := l.s.Sync(); err != nil {
-			finalErr = errors.Join(finalErr, fmt.Errorf("storage: chunk record: sync before the final pages: %w", err))
-		}
 		if err := l.markFills(sh); err != nil {
 			finalErr = errors.Join(finalErr, fmt.Errorf("storage: chunk record: final fill marks: %w", err))
 		}

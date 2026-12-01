@@ -114,6 +114,10 @@ type chunkRecordRuntime struct {
 	// WAL is synced through it first, so a crash cannot drop a write a page
 	// already shows. Called with pubMu held, outside mu.
 	syncThrough func(pos uint64) error
+	// durable is the WAL's last completed sync (nil: no bound). The header's
+	// G claims no more than it: G carries no content to back, so it is
+	// lowered rather than synced for.
+	durable func() uint64
 
 	testBeforePageWrite func(seg uint64)       // tests only: runs outside mu, under pubMu, before a page write
 	testPageWriteErr    func(seg uint64) error // tests only: a page write that fails
@@ -363,16 +367,14 @@ func (r *chunkRecordRuntime) writeHeaderLocked() error {
 			g = min(g, r.since[seg])
 		}
 	}
+	if d := r.durable; d != nil {
+		g = min(g, d())
+	}
 	if g <= r.headerG {
 		r.mu.Unlock()
 		return nil
 	}
 	r.mu.Unlock()
-	if f := r.syncThrough; f != nil {
-		if err := f(g); err != nil {
-			return err
-		}
-	}
 	if err := writeChunkRecordFile(r.dir, chunkRecordHeaderName, encodeChunkRecordHeader(chunkRecordHeader{Epoch: r.epoch, Chunks: r.chunks, G: g})); err != nil {
 		return err
 	}
