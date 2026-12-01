@@ -37,6 +37,14 @@ if [ "$(id -u)" = "0" ]; then
     fi
   fi
   
+  # A restrictive Docker daemon umask can leave these 0600, and the resolver
+  # then falls back to a nameserver on localhost once privileges are dropped.
+  for f in /etc/resolv.conf /etc/hosts; do
+    if [ -f "$f" ] && ! su-exec seaweed test -r "$f"; then
+      chmod a+r "$f" 2>/dev/null
+    fi
+  done
+
   # Use su-exec to drop privileges and run as seaweed user
   exec su-exec seaweed "$0" "$@"
 fi
