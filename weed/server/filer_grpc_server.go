@@ -35,8 +35,10 @@ import (
 // Any read whose result a client versions must go through here.
 func (fs *FilerServer) fencedFindEntry(ctx context.Context, path util.FullPath) (entry *filer.Entry, logTsNs int64, err error) {
 	pathLock := fs.entryLockTable.AcquireLock("fencedFindEntry", path, util.SharedLock)
-	logTsNs = fs.filer.LogFenceTsNs()
 	entry, err = fs.filer.FindEntry(ctx, path)
+	// After the read: it may itself log an event (a remote import, an expiry
+	// delete) that the returned entry reflects.
+	logTsNs = fs.filer.LogFenceTsNs()
 	fs.entryLockTable.ReleaseLock(path, pathLock)
 	return
 }

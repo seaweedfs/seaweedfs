@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"os"
 	"testing"
 	"time"
 
@@ -11,7 +12,9 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/remote_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
+	"github.com/seaweedfs/seaweedfs/weed/remote_storage"
 	"github.com/seaweedfs/seaweedfs/weed/wdclient"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
@@ -82,4 +85,36 @@ func TestCacheRemoteObjectLogTsNsAcrossClockStep(t *testing.T) {
 	require.NotNil(t, resp.MetadataEvent, "cache commit logged no event")
 	require.Greater(t, resp.LogTsNs, floor, "fence below the log floor")
 	require.Less(t, resp.LogTsNs, resp.MetadataEvent.TsNs, "fence not below the commit's event")
+}
+
+// remoteStatClient reports every object as present on the remote.
+type remoteStatClient struct {
+	remote_storage.RemoteStorageClient
+}
+
+func (remoteStatClient) StatFile(*remote_pb.RemoteStorageLocation) (*filer_pb.RemoteEntry, error) {
+	return &filer_pb.RemoteEntry{RemoteSize: 10, RemoteMtime: 1700000000}, nil
+}
+
+// A lookup that imports a remote object returns an entry whose create event
+// it logged itself; the lookup's fence must cover that event.
+func TestLookupFenceCoversRemoteImport(t *testing.T) {
+	fs, store, _ := newRemoteMountTestServer(t)
+	fs.filer.BuildGuardedRemoteClient = func(context.Context, *remote_pb.RemoteConf, bool) (remote_storage.RemoteStorageClient, error) {
+		return remoteStatClient{}, nil
+	}
+	for _, dir := range []string{"/buckets", "/buckets/b"} {
+		entry := newFileEntry(dir, 1)
+		entry.Attr.Mode = os.ModeDir | 0o755
+		store.entries[dir] = entry
+	}
+	before := fs.filer.LocalMetaLogBuffer.LastTsNs.Load()
+
+	resp, err := fs.LookupDirectoryEntry(context.Background(), &filer_pb.LookupDirectoryEntryRequest{Directory: "/buckets/b", Name: "imported.bin"})
+	require.NoError(t, err)
+	require.NotNil(t, resp.Entry.GetRemoteEntry(), "lookup did not import the remote object")
+	require.NotNil(t, store.entries["/buckets/b/imported.bin"], "import was not persisted")
+	delivered := fs.filer.LocalMetaLogBuffer.LastTsNs.Load()
+	require.Greater(t, delivered, before, "import logged no event")
+	require.GreaterOrEqual(t, resp.LogTsNs, delivered, "lookup fence below the import event it reflects")
 }
