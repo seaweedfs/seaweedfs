@@ -3275,12 +3275,14 @@ pub async fn post_handler(
     let original_data_size = uncompressed_data.len() as u32;
 
     // Only compute and validate Content-MD5 when the client provided one
-    // (Go only computes MD5 when Content-MD5 header/field is present)
+    // (Go only computes MD5 when Content-MD5 header/field is present).
+    // Under fips.mode strict no MD5 is computed: the client's value is kept
+    // unchecked, as Go does under GODEBUG=fips140=only.
     let content_md5 = content_md5.or(parsed_content_md5);
-    let original_content_md5 = if content_md5.is_some() {
-        Some(compute_md5_base64(&uncompressed_data))
-    } else {
-        None
+    let original_content_md5 = match &content_md5 {
+        Some(expected) if strict_fips_mode() => Some(expected.clone()),
+        Some(_) => Some(compute_md5_base64(&uncompressed_data)),
+        None => None,
     };
     if let (Some(expected_md5), Some(actual_md5)) = (&content_md5, &original_content_md5)
         && expected_md5 != actual_md5
@@ -5322,6 +5324,12 @@ fn check_content_crc32c(expected: &str, data: &[u8]) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+/// Whether this process runs under `fips.mode = strict`, where it computes no
+/// MD5.
+fn strict_fips_mode() -> bool {
+    seaweed_common::fips::process_mode() == seaweed_common::fips::FipsMode::Strict
 }
 
 fn compute_md5_base64(data: &[u8]) -> String {

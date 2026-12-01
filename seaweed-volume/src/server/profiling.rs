@@ -177,6 +177,8 @@ mod tests {
             grpc_health_check_common_names: vec![],
             tls_policy: TlsPolicy::default(),
             security_file: String::new(),
+            security_file_name: String::new(),
+            jwt_keys: Vec::new(),
         }
     }
 

@@ -12,6 +12,8 @@ use std::net::IpAddr;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, Validation, decode, encode};
+use seaweed_common::fips::FipsMode;
+use seaweed_common::jwt_keys;
 use serde::{Deserialize, Serialize};
 
 // ============================================================================
@@ -184,6 +186,21 @@ pub struct Guard {
     is_write_active: bool,
 }
 
+/// Go's `usablePreviousKey`: under strict mode a previous key too short for
+/// FIPS 140 is dropped, with an error naming it, instead of refusing the
+/// reload; `name` says which one.
+fn usable_previous_key(mode: FipsMode, name: &str, key: SigningKey) -> SigningKey {
+    if jwt_keys::is_short(mode, &key.0) {
+        tracing::error!(
+            "JWT reload: ignoring the {}, which is shorter than the {} characters FIPS 140 needs for HMAC keys; the new keys are in effect",
+            name,
+            jwt_keys::MIN_HMAC_KEY_BYTES
+        );
+        return SigningKey(vec![]);
+    }
+    key
+}
+
 impl Guard {
     pub fn new(
         whitelist: &[String],
@@ -238,7 +255,9 @@ impl Guard {
     /// Refresh the JWT signing keys and their expirations in place so operators
     /// can rotate keys via SIGHUP without restarting the process. Mirrors Go's
     /// `Guard::UpdateSigningKeys`: it swaps the fields and recomputes
-    /// `is_write_active`.
+    /// `is_write_active`. Under `fips.mode = strict`, current keys too short for
+    /// FIPS 140 keep the keys in effect and it returns false; a short previous
+    /// key is dropped and the new keys take effect.
     pub fn update_signing_keys(
         &mut self,
         signing_key: SigningKey,
@@ -247,7 +266,42 @@ impl Guard {
         read_expires_after_sec: i64,
         previous_signing_key: SigningKey,
         previous_read_signing_key: SigningKey,
-    ) {
+    ) -> bool {
+        self.update_signing_keys_in_mode(
+            seaweed_common::fips::process_mode(),
+            signing_key,
+            expires_after_sec,
+            read_signing_key,
+            read_expires_after_sec,
+            previous_signing_key,
+            previous_read_signing_key,
+        )
+    }
+
+    /// [`Guard::update_signing_keys`] for the FIPS mode `mode`.
+    #[allow(clippy::too_many_arguments)]
+    fn update_signing_keys_in_mode(
+        &mut self,
+        mode: FipsMode,
+        signing_key: SigningKey,
+        expires_after_sec: i64,
+        read_signing_key: SigningKey,
+        read_expires_after_sec: i64,
+        previous_signing_key: SigningKey,
+        previous_read_signing_key: SigningKey,
+    ) -> bool {
+        let current: [(&str, &[u8]); 2] = [
+            ("signing key", &signing_key.0),
+            ("read signing key", &read_signing_key.0),
+        ];
+        if let Some(short) = jwt_keys::short_keys(mode, &current) {
+            tracing::error!("JWT reload: keeping the keys in effect, because {}", short);
+            return false;
+        }
+        let previous_signing_key =
+            usable_previous_key(mode, "previous signing key", previous_signing_key);
+        let previous_read_signing_key =
+            usable_previous_key(mode, "previous read signing key", previous_read_signing_key);
         self.signing_key = signing_key;
         self.expires_after_sec = expires_after_sec;
         self.read_signing_key = read_signing_key;
@@ -257,6 +311,7 @@ impl Guard {
 
         let is_empty_whitelist = self.whitelist_ips.is_empty() && self.whitelist_cidrs.is_empty();
         self.is_write_active = !is_empty_whitelist || !self.signing_key.is_empty();
+        true
     }
 
     /// Whether any write-side control is configured: a non-empty whitelist or a
@@ -686,6 +741,64 @@ mod tests {
         );
         assert!(!accepts(&guard, "write-old", true));
         assert!(!accepts(&guard, "read-old", false));
+    }
+
+    #[test]
+    fn test_strict_reload_keeps_keys_when_a_current_key_is_short() {
+        let mut guard = Guard::new(
+            &[],
+            SigningKey::from_string("write-key-long-enough"),
+            10,
+            SigningKey::from_string("read-key-long-enough"),
+            60,
+        );
+        for (write, read) in [
+            ("0123456789", "read-key-replaced-ok"),
+            ("write-key-replaced-ok", "short"),
+        ] {
+            assert!(!guard.update_signing_keys_in_mode(
+                FipsMode::Strict,
+                SigningKey::from_string(write),
+                11,
+                SigningKey::from_string(read),
+                61,
+                SigningKey(vec![]),
+                SigningKey(vec![]),
+            ));
+            assert_eq!(guard.signing_key.0, b"write-key-long-enough");
+            assert_eq!(guard.read_signing_key.0, b"read-key-long-enough");
+            assert_eq!(guard.expires_after_sec, 10);
+        }
+        assert!(guard.update_signing_keys_in_mode(
+            FipsMode::On,
+            SigningKey::from_string("0123456789"),
+            11,
+            SigningKey(vec![]),
+            61,
+            SigningKey(vec![]),
+            SigningKey(vec![]),
+        ));
+        assert_eq!(guard.signing_key.0, b"0123456789");
+    }
+
+    #[test]
+    fn test_strict_reload_drops_a_short_previous_key() {
+        let mut guard = Guard::new(&[], SigningKey(vec![]), 0, SigningKey(vec![]), 0);
+        assert!(guard.update_signing_keys_in_mode(
+            FipsMode::Strict,
+            SigningKey::from_string("write-key-long-enough"),
+            10,
+            SigningKey::from_string("read-key-long-enough"),
+            60,
+            SigningKey::from_string("old-short"),
+            SigningKey::from_string("old-read-key-long-enough"),
+        ));
+        assert_eq!(guard.signing_key.0, b"write-key-long-enough");
+        assert!(guard.previous_signing_key.is_empty());
+        assert_eq!(
+            guard.previous_read_signing_key.0,
+            b"old-read-key-long-enough"
+        );
     }
 
     #[test]

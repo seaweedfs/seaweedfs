@@ -337,6 +337,11 @@ pub struct VolumeServerConfig {
     pub tls_policy: TlsPolicy,
     /// Path to security.toml — stored for SIGHUP reload.
     pub security_file: String,
+    /// The security.toml the settings came from, for messages that name it.
+    pub security_file_name: String,
+    /// Every JWT key setting, from `SecurityConfig::jwt_keys`, for the strict
+    /// mode check at startup.
+    pub jwt_keys: Vec<(&'static str, Vec<u8>)>,
     /// If true, FetchAndWriteNeedle skips remote S3 endpoint validation
     /// (allows loopback / link-local / metadata hosts).
     pub allow_untrusted_remote_endpoints: bool,
@@ -1009,6 +1014,8 @@ fn resolve_config_with_env(cli: Cli, env: EnvLookup<'_>) -> VolumeServerConfig {
         debug: cli.debug,
         debug_port: cli.debug_port,
         ui_enabled: sec.jwt_signing_key.is_empty() || sec.access_ui,
+        security_file_name: sec.file_name(),
+        jwt_keys: sec.jwt_keys(),
         jwt_signing_key: sec.jwt_signing_key,
         jwt_signing_expires_seconds: sec.jwt_signing_expires,
         jwt_previous_signing_key: sec.jwt_previous_signing_key,
@@ -1040,6 +1047,12 @@ fn default_volume_dir() -> String {
     std::env::temp_dir().to_string_lossy().into_owned()
 }
 
+/// The WEED_ variable that overrides `setting`, as Go's viper names it:
+/// `jwt.filer_signing.key` is `WEED_JWT_FILER_SIGNING_KEY`.
+fn env_name(setting: &str) -> String {
+    format!("WEED_{}", setting.to_uppercase().replace('.', "_"))
+}
+
 /// Parsed security configuration from security.toml.
 #[derive(Debug, Default)]
 pub struct SecurityConfig {
@@ -1068,11 +1081,59 @@ pub struct SecurityConfig {
     pub access_ui: bool,
     /// The file was read; otherwise only defaults and WEED_ overrides are set.
     pub file_read: bool,
+    /// The file the settings came from, for messages that name it.
+    pub file_used: Option<PathBuf>,
+    /// The `jwt.filer_signing*` keys, by setting. The volume server does not
+    /// use them; they are read so strict mode refuses a short one, as every Go
+    /// process that reads the same security.toml does.
+    pub filer_jwt_keys: Vec<(&'static str, Vec<u8>)>,
     /// IPs from [guard] white_list in security.toml
     pub guard_white_list: Vec<String>,
     /// `[fips] mode` as the file sets it, read like every other key here;
     /// `WEED_FIPS_MODE` is applied by `seaweed_common::fips::resolve`.
     pub fips_mode: Option<String>,
+}
+
+impl SecurityConfig {
+    /// Sets the `jwt.filer_signing*` key `setting` to `value`, replacing an
+    /// earlier value as a later line or a WEED_ variable does in Go.
+    fn set_filer_jwt_key(&mut self, setting: &'static str, value: &str) {
+        self.filer_jwt_keys.retain(|(s, _)| *s != setting);
+        self.filer_jwt_keys
+            .push((setting, value.as_bytes().to_vec()));
+    }
+
+    /// Every JWT key setting the file and the WEED_ variables set, in the
+    /// order of `seaweed_common::jwt_keys::JWT_KEY_SETTINGS`; an unset key is
+    /// empty.
+    pub fn jwt_keys(&self) -> Vec<(&'static str, Vec<u8>)> {
+        seaweed_common::jwt_keys::JWT_KEY_SETTINGS
+            .iter()
+            .map(|&setting| {
+                let key = match setting {
+                    "jwt.signing.key" => self.jwt_signing_key.clone(),
+                    "jwt.signing.previous_key" => self.jwt_previous_signing_key.clone(),
+                    "jwt.signing.read.key" => self.jwt_read_signing_key.clone(),
+                    "jwt.signing.read.previous_key" => self.jwt_previous_read_signing_key.clone(),
+                    _ => self
+                        .filer_jwt_keys
+                        .iter()
+                        .find(|(s, _)| *s == setting)
+                        .map(|(_, key)| key.clone())
+                        .unwrap_or_default(),
+                };
+                (setting, key)
+            })
+            .collect()
+    }
+
+    /// The name messages give the file: its path, or "security.toml" when no
+    /// file was read, as Go does.
+    pub fn file_name(&self) -> String {
+        self.file_used
+            .as_ref()
+            .map_or_else(|| "security.toml".to_string(), |p| p.display().to_string())
+    }
 }
 
 /// Parse a security.toml file to extract JWT signing keys and TLS configuration.
@@ -1140,6 +1201,9 @@ fn parse_security_config_with_env(path: &str, env: EnvLookup<'_>) -> SecurityCon
         None,
         JwtSigning,
         JwtSigningRead,
+        JwtFilerSigning,
+        JwtFilerSigningRead,
+        JwtFilerSigningSubscribe,
         HttpsClient,
         Grpc,
         HttpsVolume,
@@ -1161,6 +1225,9 @@ fn parse_security_config_with_env(path: &str, env: EnvLookup<'_>) -> SecurityCon
             section = match header {
                 "[jwt.signing.read]" => Section::JwtSigningRead,
                 "[jwt.signing]" => Section::JwtSigning,
+                "[jwt.filer_signing]" => Section::JwtFilerSigning,
+                "[jwt.filer_signing.read]" => Section::JwtFilerSigningRead,
+                "[jwt.filer_signing.subscribe]" => Section::JwtFilerSigningSubscribe,
                 "[https.client]" => Section::HttpsClient,
                 "[grpc]" => Section::Grpc,
                 "[https.volume]" => Section::HttpsVolume,
@@ -1254,6 +1321,29 @@ fn parse_security_config_with_env(path: &str, env: EnvLookup<'_>) -> SecurityCon
                         cfg.fips_mode = Some(value.to_string())
                     }
                 }
+                Section::JwtFilerSigning => match key {
+                    "key" => cfg.set_filer_jwt_key("jwt.filer_signing.key", value),
+                    "previous_key" => {
+                        cfg.set_filer_jwt_key("jwt.filer_signing.previous_key", value)
+                    }
+                    "grpc_key" => cfg.set_filer_jwt_key("jwt.filer_signing.grpc_key", value),
+                    "grpc_previous_key" => {
+                        cfg.set_filer_jwt_key("jwt.filer_signing.grpc_previous_key", value)
+                    }
+                    _ => {}
+                },
+                Section::JwtFilerSigningRead => match key {
+                    "key" => cfg.set_filer_jwt_key("jwt.filer_signing.read.key", value),
+                    "previous_key" => {
+                        cfg.set_filer_jwt_key("jwt.filer_signing.read.previous_key", value)
+                    }
+                    _ => {}
+                },
+                Section::JwtFilerSigningSubscribe => {
+                    if key == "key" {
+                        cfg.set_filer_jwt_key("jwt.filer_signing.subscribe.key", value)
+                    }
+                }
                 Section::None => {}
             }
         }
@@ -1273,6 +1363,7 @@ fn parse_security_config_with_env(path: &str, env: EnvLookup<'_>) -> SecurityCon
     // e.g. WEED_JWT_SIGNING_KEY overrides [jwt.signing] key
     apply_env_overrides(&mut cfg, env);
     cfg.file_read = true;
+    cfg.file_used = Some(config_path);
 
     cfg
 }
@@ -1365,6 +1456,13 @@ fn resolve_security_config_path(path: &str, env: EnvLookup<'_>) -> Option<PathBu
 /// Apply WEED_ environment variable overrides to a SecurityConfig.
 /// Matches Go's Viper convention: WEED_ prefix, uppercase, dots replaced with underscores.
 fn apply_env_overrides(cfg: &mut SecurityConfig, env: EnvLookup<'_>) {
+    for setting in seaweed_common::jwt_keys::JWT_KEY_SETTINGS {
+        if setting.starts_with("jwt.filer_signing") {
+            if let Some(v) = env_string(env, &env_name(setting)) {
+                cfg.set_filer_jwt_key(setting, &v);
+            }
+        }
+    }
     if let Some(v) = env_string(env, "WEED_JWT_SIGNING_KEY") {
         cfg.jwt_signing_key = v.into_bytes();
     }
@@ -1941,6 +2039,58 @@ mod tests {
                 resolve_config_with_env(Cli::parse_from(["bin", "--index", input]), &|_| None);
             assert_eq!(cfg.index_type, expected, "input={}", input);
         }
+    }
+
+    #[test]
+    fn test_jwt_keys_include_the_filer_keys_and_their_env_overrides() {
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(
+            tmp.path(),
+            r#"
+[jwt.signing]
+key = "volume-write"
+previous_key = "volume-write-old"
+
+[jwt.signing.read]
+key = "volume-read"
+
+[jwt.filer_signing]
+key = "filer-write"
+grpc_key = "filer-grpc"
+
+[jwt.filer_signing.read]
+previous_key = "filer-read-old"
+
+[jwt.filer_signing.subscribe]
+key = "filer-subscribe"
+"#,
+        )
+        .unwrap();
+        let path = tmp.path().to_str().unwrap();
+        let env = fake_env(&[("WEED_JWT_FILER_SIGNING_KEY", "filer-write-env")]);
+        let cfg = parse_security_config_with_env(path, &env);
+        let keys: Vec<(&str, String)> = cfg
+            .jwt_keys()
+            .into_iter()
+            .map(|(setting, key)| (setting, String::from_utf8(key).unwrap()))
+            .collect();
+        let want = [
+            ("jwt.signing.key", "volume-write"),
+            ("jwt.signing.previous_key", "volume-write-old"),
+            ("jwt.signing.read.key", "volume-read"),
+            ("jwt.signing.read.previous_key", ""),
+            ("jwt.filer_signing.key", "filer-write-env"),
+            ("jwt.filer_signing.previous_key", ""),
+            ("jwt.filer_signing.read.key", ""),
+            ("jwt.filer_signing.read.previous_key", "filer-read-old"),
+            ("jwt.filer_signing.grpc_key", "filer-grpc"),
+            ("jwt.filer_signing.grpc_previous_key", ""),
+            ("jwt.filer_signing.subscribe.key", "filer-subscribe"),
+        ];
+        let want: Vec<(&str, String)> = want.iter().map(|(s, k)| (*s, k.to_string())).collect();
+        assert_eq!(keys, want);
+        assert_eq!(cfg.file_name(), path);
+        assert_eq!(SecurityConfig::default().file_name(), "security.toml");
     }
 
     #[test]
