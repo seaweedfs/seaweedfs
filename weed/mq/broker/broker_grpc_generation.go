@@ -30,8 +30,8 @@ func (b *MessageQueueBroker) EndPartitionGeneration(ctx context.Context, req *mq
 		// a new pair is picked from the brokers it has heard from, so wait until all have reconnected
 		return nil, status.Error(codes.Unavailable, "broker balancer is still settling")
 	}
-	b.generationLock.Lock()
-	defer b.generationLock.Unlock()
+	b.topicConfLock.Lock()
+	defer b.topicConfLock.Unlock()
 	t := topic.FromPbTopic(req.Topic)
 	conf, err := b.fca.ReadTopicConfFromFiler(t)
 	if err != nil {
