@@ -174,3 +174,10 @@ The offline consumer refinement and its
 new authority branch require exact-head model/code review before activation.
 No product delete driver calls this seam yet. The one-slot admission capacity,
 remaining producer wiring and Linux/race qualification remain outstanding.
+
+The generic `StageListPage` rejects snapshot-delete intent before any HEAD or
+object I/O, just as generic publication and consumption reject that kind. Its
+ordinary EnsureObject adoption must never restore a snapshot-intent producer
+tag after dedicated publication protected it. The held-generic-staging control
+crosses snap end, cleaner planning and refreshed publication and proves this
+door cannot recreate an earlier cleaner's removal authority.

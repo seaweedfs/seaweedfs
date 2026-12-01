@@ -557,3 +557,56 @@ func TestDeleteIntentPublicationChecksAdoptedPageMetadata(t *testing.T) {
 		})
 	}
 }
+
+type heldGenericIntentStage struct {
+	*chainStore
+	beforeStat func()
+}
+
+func (s *heldGenericIntentStage) Stat(ctx context.Context, rel string) (ObjectMeta, bool, error) {
+	if s.beforeStat != nil {
+		f := s.beforeStat
+		s.beforeStat = nil
+		f()
+	}
+	return s.chainStore.Stat(ctx, rel)
+}
+
+func TestGenericIntentStagingCannotUndoRefreshedPublication(t *testing.T) {
+	s, c, p := deleteIntentFixture(t)
+	ctx := context.Background()
+	s.h.Activity = Activity{Kind: ActSnap, Session: p.Producer}
+	if _, err := StageSnapshotDeletePage(ctx, s, s.h.Gen, p); err != nil {
+		t.Fatal(err)
+	}
+	var pending func() error
+	held := &heldGenericIntentStage{chainStore: s}
+	held.beforeStat = func() {
+		if _, err := RunAbort(ctx, s, me, p.Producer, CauseSessionRollback); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := RunBeginClean(ctx, s, me, "old-clean"); err != nil {
+			t.Fatal(err)
+		}
+		delayed := &delayedIntentMark{chainStore: s}
+		if _, err := NewCleaner(delayed, nil, delayed, me, "old-clean").Page(ctx, ListDir, 0, []string{c.Ref.Hash}); !errors.Is(err, errKilled) {
+			t.Fatal(err)
+		}
+		pending = delayed.pending
+		if _, err := RunEndClean(ctx, s, me, "old-clean", CauseCleanEnd); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := RunDeleteSnapshotWithIntent(ctx, s, s.h.Gen, c); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_, err := StageListPage(ctx, held, me, p.Producer, p)
+	if pending != nil {
+		if removal := pending(); !errors.Is(removal, ErrPrecondition) {
+			t.Fatalf("generic staging restored old cleaner authority: %v", removal)
+		}
+	}
+	if !errors.Is(err, ErrIdentity) || pending != nil {
+		t.Fatalf("generic intent staging reached object I/O: %v", err)
+	}
+}

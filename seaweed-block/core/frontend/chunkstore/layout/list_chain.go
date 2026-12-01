@@ -114,6 +114,9 @@ func listSession(h Head, me HolderID, session, kind string) error {
 // Ending the session during I/O may leave an orphan, but cannot authorize
 // its later publication: that CAS checks the original generation/session.
 func StageListPage(ctx context.Context, st ListChainStore, me HolderID, session string, p ListPage) (ListRef, error) {
+	if p.Kind == ListSnapshotDeleteIntent {
+		return ListRef{}, fmt.Errorf("%w: use non-retagging snapshot-delete staging", ErrIdentity)
+	}
 	h, found, err := st.ReadHead(ctx)
 	if err != nil {
 		return ListRef{}, err
