@@ -144,8 +144,14 @@ func TestMarketBalanceDoesNotHoldLockWhileSending(t *testing.T) {
 	market := NewMarket(manyPartitions, 10*time.Second)
 	market.AddConsumerInstance(&ConsumerGroupInstance{InstanceId: "c"}, 200)
 
-	// Let the balance pass fill AdjustmentChan and block on the next send.
-	time.Sleep(800 * time.Millisecond)
+	// Wait for the balance pass to fill AdjustmentChan and block on the next send.
+	deadline := time.Now().Add(5 * time.Second)
+	for len(market.AdjustmentChan) < cap(market.AdjustmentChan) {
+		if time.Now().After(deadline) {
+			t.Fatalf("balance pass filled %d of %d adjustment slots", len(market.AdjustmentChan), cap(market.AdjustmentChan))
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 
 	done := make(chan struct{})
 	go func() {
