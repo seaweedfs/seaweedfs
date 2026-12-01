@@ -172,7 +172,11 @@ func (up *UploadPipeline) SaveDataAt(p []byte, off int64, isSequential bool, tsN
 	return
 }
 
-func (up *UploadPipeline) MaybeReadDataAt(p []byte, off int64, tsNs int64) (maxStop int64) {
+// MaybeReadDataAt copies the dirty bytes of [off, off+len(p)) the pipeline
+// holds into p and returns the furthest offset it filled. It fails when dirty
+// bytes in the range cannot be read back, since the caller would otherwise
+// serve the range from stored chunks or zeros.
+func (up *UploadPipeline) MaybeReadDataAt(p []byte, off int64, tsNs int64) (maxStop int64, err error) {
 	logicChunkIndex := LogicChunkIndex(off / up.ChunkSize)
 
 	up.chunksLock.Lock()
@@ -181,7 +185,10 @@ func (up *UploadPipeline) MaybeReadDataAt(p []byte, off int64, tsNs int64) (maxS
 	// read from sealed chunks first
 	sealedChunk, found := up.sealedChunks[logicChunkIndex]
 	if found {
-		maxStop = sealedChunk.chunk.ReadDataAt(p, off, tsNs)
+		maxStop, err = sealedChunk.chunk.ReadDataAt(p, off, tsNs)
+		if err != nil {
+			return maxStop, err
+		}
 		glog.V(4).Infof("%s read sealed memchunk [%d,%d)", up.filepath, off, maxStop)
 	}
 
@@ -190,7 +197,10 @@ func (up *UploadPipeline) MaybeReadDataAt(p []byte, off int64, tsNs int64) (maxS
 	if !found {
 		return
 	}
-	writableMaxStop := writableChunk.ReadDataAt(p, off, tsNs)
+	writableMaxStop, err := writableChunk.ReadDataAt(p, off, tsNs)
+	if err != nil {
+		return maxStop, err
+	}
 	glog.V(4).Infof("%s read writable memchunk [%d,%d)", up.filepath, off, writableMaxStop)
 	maxStop = max(maxStop, writableMaxStop)
 
