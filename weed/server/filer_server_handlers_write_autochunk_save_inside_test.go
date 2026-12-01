@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -14,6 +15,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/operation"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
+	"github.com/seaweedfs/seaweedfs/weed/util/constants"
 )
 
 func TestFilerSaveInsidePutStoresInlineContent(t *testing.T) {
@@ -126,5 +128,46 @@ func TestFilerSaveInsidePutPartialWritesRejected(t *testing.T) {
 		if unchanged.FileSize != 4 || len(unchanged.GetChunks()) != 1 || len(unchanged.Content) != 0 {
 			t.Fatalf("%s changed the entry: size=%d chunks=%d content=%q", query, unchanged.FileSize, len(unchanged.GetChunks()), unchanged.Content)
 		}
+	}
+}
+
+// A malformed ?offset is the client's mistake on both the inline and the chunk
+// path, answered 400 before anything is read or stored.
+func TestFilerPutInvalidOffsetIsBadRequest(t *testing.T) {
+	ctx := context.Background()
+	f := newRenameTestFiler(t, newRenameTestStore())
+	fs := &FilerServer{filer: f, option: &FilerOption{MaxMB: 1}}
+
+	cases := []struct {
+		target     string
+		saveInside bool
+	}{
+		{"/etc/a.json?offset=-1", true},
+		{"/etc/a.json?offset=abc", true},
+		{"/etc/a.json?offset=99999999999999999999", true},
+		{"/etc/a.json?offset=", true},
+		{"/data/a.bin?offset=-1", false},
+		{"/data/a.bin?offset=abc", false},
+		{"/data/a.bin?offset=99999999999999999999", false},
+		{"/data/a.bin?op=append&offset=5", false},
+	}
+	for _, tc := range cases {
+		r := httptest.NewRequest(http.MethodPut, tc.target, bytes.NewReader([]byte("x")))
+		recorder := httptest.NewRecorder()
+		fs.autoChunk(ctx, recorder, r, r.ContentLength, &operation.StorageOption{SaveInside: tc.saveInside})
+		if recorder.Code != http.StatusBadRequest || !strings.Contains(recorder.Body.String(), constants.ErrMsgInvalidOffset) {
+			t.Fatalf("%s: status %d body %s, want 400 invalid offset", tc.target, recorder.Code, recorder.Body.String())
+		}
+	}
+
+	r := httptest.NewRequest(http.MethodPut, "/etc/a.json?offset=0", bytes.NewReader([]byte("x")))
+	recorder := httptest.NewRecorder()
+	fs.autoChunk(ctx, recorder, r, r.ContentLength, &operation.StorageOption{SaveInside: true})
+	if recorder.Code != http.StatusCreated {
+		t.Fatalf("offset=0: status %d body %s, want 201", recorder.Code, recorder.Body.String())
+	}
+	saved, err := f.FindEntry(ctx, "/etc/a.json")
+	if err != nil || !bytes.Equal(saved.Content, []byte("x")) {
+		t.Fatalf("offset=0 entry = %v, %v; want inline content", saved, err)
 	}
 }

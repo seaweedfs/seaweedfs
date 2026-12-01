@@ -12,6 +12,8 @@ const (
 	ErrMsgAppendInlineMode        = "append to inline content with this storage mode is not supported"
 	ErrMsgOffsetWriteInline       = "offset write to inline small file is not supported yet"
 	ErrMsgPartialWriteRemoteOnly  = "append or offset write to a remote-only entry is not supported; cache it first"
+	// Prefix of the error for a malformed or disallowed ?offset.
+	ErrMsgInvalidOffset = "invalid 'offset'"
 	// Suffix appended to a path, e.g. "/buckets/b/foo/bar is a file"
 	ErrMsgIsAFile = " is a file"
 	// Prefix + suffix, e.g. "existing /buckets/b/foo is a directory"
