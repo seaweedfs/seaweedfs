@@ -161,6 +161,44 @@ func (b *MessageQueueBroker) purgeExpiredLogFiles(ctx context.Context, t topic.T
 		}
 		groups = append(groups, group)
 	}
+
+	// a parquet file's sources can straddle a retained file, so a group goes only
+	// when all it covers lies below the first offset left behind
+	lastOffset := func(name string) int64 {
+		if offset := extendedInt64(byName[name].Extended, mq.ExtendedAttrOffsetMax, -1); offset >= 0 {
+			return offset
+		}
+		last := int64(-1)
+		for _, source := range parquetSources(byName[name]) {
+			if present[source] {
+				last = max(last, extendedInt64(byName[source].Extended, mq.ExtendedAttrOffsetMax, -1))
+			}
+		}
+		if last < 0 {
+			return math.MaxInt64
+		}
+		return last
+	}
+	for {
+		firstRetained := int64(math.MaxInt64)
+		for _, entry := range data {
+			if !purged[entry.Name] {
+				firstRetained = min(firstRetained, firstOffset[entry.Name])
+			}
+		}
+		kept := slices.IndexFunc(groups, func(group []string) bool {
+			return slices.ContainsFunc(group, func(name string) bool { return lastOffset(name) >= firstRetained })
+		})
+		if kept < 0 {
+			break
+		}
+		for _, group := range groups[kept:] {
+			for _, name := range group {
+				delete(purged, name)
+			}
+		}
+		groups = groups[:kept]
+	}
 	if len(groups) == 0 {
 		return nil
 	}

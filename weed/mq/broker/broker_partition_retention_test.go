@@ -115,7 +115,9 @@ func TestLogStartStaysBelowAnUnrangedParquetFile(t *testing.T) {
 	p, _ := newFencedPartition(t, b)
 	now := time.Now()
 	start := time.Date(2026, 11, 30, 10, 0, 0, 0, time.UTC)
-	first := f.putLogFile(start, 0, 99, now.Add(-3*time.Hour))
+	f.putLogFile(start.Add(-time.Minute), 0, 49, now.Add(-3*time.Hour))
+	// the parquet file's first source, 50..99, is already gone
+	first := topic.LogFileName(start, 50)
 	second := f.putLogFile(start.Add(time.Minute), 100, 199, now.Add(-time.Minute))
 	parquet := f.putParquetFile(first, []string{first, second}, now.Add(-time.Minute), now)
 	newest := f.putLogFile(start.Add(2*time.Minute), 200, 299, now)
@@ -127,7 +129,7 @@ func TestLogStartStaysBelowAnUnrangedParquetFile(t *testing.T) {
 		t.Fatalf("files left %v", files)
 	}
 	if lso := p.LogBuffer.GetLogStartOffset(); lso != 0 {
-		t.Errorf("log start %d after the purge, want 0: the parquet file still holds 0..99", lso)
+		t.Errorf("log start %d after the purge, want 0: the parquet file still holds 50..99", lso)
 	}
 
 	earliest, _, err := b.getOffsetRangeFromChunkMetadata(fenceTestTopic, fenceTestPartition)
@@ -218,7 +220,8 @@ func TestPurgeDeletesAParquetFileWithItsSources(t *testing.T) {
 	if err := b3.purgeExpiredLogFiles(context.Background(), fenceTestTopic, p3, now.Add(-time.Hour)); err != nil {
 		t.Fatal(err)
 	}
-	if files := f3.partitionFiles(); !slices.Equal(files, []string{parquet, second, third, newest}) {
+	// the first source stays too, as the retained parquet file starts at its offsets
+	if files := f3.partitionFiles(); !slices.Equal(files, []string{first, parquet, second, third, newest}) {
 		t.Fatalf("files left %v; the retained source %s must stay", files, second)
 	}
 
@@ -232,8 +235,29 @@ func TestPurgeDeletesAParquetFileWithItsSources(t *testing.T) {
 	if err := b2.purgeExpiredLogFiles(context.Background(), fenceTestTopic, p2, now.Add(-time.Hour)); err != nil {
 		t.Fatal(err)
 	}
-	if files := f2.partitionFiles(); !slices.Equal(files, []string{parquet, second, newest}) {
+	if files := f2.partitionFiles(); !slices.Equal(files, []string{first, parquet, second, newest}) {
 		t.Fatalf("files left %v", files)
+	}
+}
+
+// An expired parquet file whose sources straddle a retained file stays, or its
+// upper source would go and leave a hole above the retained one.
+func TestPurgeKeepsAParquetGroupStraddlingARetainedFile(t *testing.T) {
+	f, b := newFencingFiler(t)
+	p, _ := newFencedPartition(t, b)
+	now := time.Now()
+	start := time.Date(2026, 11, 30, 10, 0, 0, 0, time.UTC)
+	first := f.putLogFile(start, 0, 99, now.Add(-3*time.Hour))
+	second := f.putLogFile(start.Add(time.Minute), 100, 199, now.Add(-time.Minute))
+	third := f.putLogFile(start.Add(2*time.Minute), 200, 299, now.Add(-3*time.Hour))
+	parquet := f.putParquetFile(first, []string{first, third}, now.Add(-2*time.Hour), now.Add(-2*time.Hour))
+	newest := f.putLogFile(start.Add(3*time.Minute), 300, 399, now)
+
+	if err := b.purgeExpiredLogFiles(context.Background(), fenceTestTopic, p, now.Add(-time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if files := f.partitionFiles(); !slices.Equal(files, []string{first, parquet, second, third, newest}) {
+		t.Fatalf("files left %v; %s above the retained %s must stay", files, third, second)
 	}
 }
 
