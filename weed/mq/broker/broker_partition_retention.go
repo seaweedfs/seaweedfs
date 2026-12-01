@@ -93,20 +93,40 @@ func (b *MessageQueueBroker) purgeExpiredLogFiles(ctx context.Context, t topic.T
 	newest := ""
 	newestOffset := int64(-1)
 	present := make(map[string]bool, len(files))
+	var data []*filer_pb.Entry
 	for _, entry := range files {
 		if !isPartitionDataFile(entry.Name) {
 			continue
 		}
 		present[entry.Name] = true
+		data = append(data, entry)
 		if offset := extendedInt64(entry.Extended, mq.ExtendedAttrOffsetMax, -1); offset >= newestOffset {
 			newest, newestOffset = entry.Name, offset
 		}
 	}
 
+	// names need not sort in offset order, so walk the files by their first offset
+	firstOffset := make(map[string]int64, len(data))
+	for _, entry := range data {
+		firstOffset[entry.Name] = extendedInt64(entry.Extended, mq.ExtendedAttrOffsetMin, -1)
+	}
+	for _, entry := range data {
+		if firstOffset[entry.Name] >= 0 {
+			continue
+		}
+		// a parquet file that records no range starts where its first source does
+		for _, source := range parquetSources(entry) {
+			if offset, found := firstOffset[source]; found && offset >= 0 && (firstOffset[entry.Name] < 0 || offset < firstOffset[entry.Name]) {
+				firstOffset[entry.Name] = offset
+			}
+		}
+	}
+	sort.SliceStable(data, func(i, j int) bool { return firstOffset[data[i].Name] < firstOffset[data[j].Name] })
+
 	var groups [][]string
 	purged := make(map[string]bool)
-	for _, entry := range files {
-		if !present[entry.Name] || purged[entry.Name] {
+	for _, entry := range data {
+		if purged[entry.Name] {
 			continue
 		}
 		if entry.Name == newest || !newestMessageTime(entry).Before(cutoff) {
@@ -114,14 +134,11 @@ func (b *MessageQueueBroker) purgeExpiredLogFiles(ctx context.Context, t topic.T
 		}
 		group := []string{entry.Name}
 		purged[entry.Name] = true
-		var sources []string
-		if json.Unmarshal(entry.Extended[mq.ExtendedAttrSources], &sources) == nil {
-			for _, source := range sources {
-				// a source's messages are all in the expired parquet file
-				if present[source] && !purged[source] && source != newest {
-					group = append(group, source)
-					purged[source] = true
-				}
+		for _, source := range parquetSources(entry) {
+			// a source's messages are all in the expired parquet file
+			if present[source] && !purged[source] && source != newest {
+				group = append(group, source)
+				purged[source] = true
 			}
 		}
 		groups = append(groups, group)
@@ -165,6 +182,14 @@ func (b *MessageQueueBroker) purgeExpiredLogFiles(ctx context.Context, t topic.T
 func isPartitionDataFile(name string) bool {
 	_, err := topic.ParseLogFileTime(strings.TrimSuffix(name, ".parquet"))
 	return err == nil
+}
+
+// parquetSources lists the log files a compacted parquet file was made from.
+func parquetSources(entry *filer_pb.Entry) (sources []string) {
+	if json.Unmarshal(entry.Extended[mq.ExtendedAttrSources], &sources) != nil {
+		return nil
+	}
+	return sources
 }
 
 // newestMessageTime bounds a file's newest message from above: a parquet file

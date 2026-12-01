@@ -108,6 +108,40 @@ func TestPurgeStopsAtTheFirstRetainedFile(t *testing.T) {
 	}
 }
 
+// File names need not sort in offset order, as after a reload whose first window
+// carries an earlier timestamp; the purge still takes the lowest offsets first.
+func TestPurgeWalksFilesInOffsetOrder(t *testing.T) {
+	now := time.Now()
+	start := time.Date(2026, 11, 30, 10, 0, 0, 0, time.UTC)
+
+	f, b := newFencingFiler(t)
+	p, _ := newFencedPartition(t, b)
+	retained := f.putLogFile(start.Add(5*time.Minute), 0, 99, now.Add(-time.Minute))
+	expired := f.putLogFile(start, 100, 199, now.Add(-3*time.Hour))
+	newest := f.putLogFile(start.Add(10*time.Minute), 200, 299, now)
+	if err := b.purgeExpiredLogFiles(context.Background(), fenceTestTopic, p, now.Add(-time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if files := f.partitionFiles(); !slices.Equal(files, []string{expired, retained, newest}) {
+		t.Fatalf("files left %v; a later file went before a retained earlier one", files)
+	}
+
+	f, b = newFencingFiler(t)
+	p, _ = newFencedPartition(t, b)
+	f.putLogFile(start.Add(5*time.Minute), 0, 99, now.Add(-3*time.Hour))
+	f.putLogFile(start, 100, 199, now.Add(-2*time.Hour))
+	newest = f.putLogFile(start.Add(time.Minute), 200, 299, now.Add(-2*time.Hour))
+	if err := b.purgeExpiredLogFiles(context.Background(), fenceTestTopic, p, now.Add(-time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if files := f.partitionFiles(); !slices.Equal(files, []string{newest}) {
+		t.Fatalf("files left %v, want only %s", files, newest)
+	}
+	if lso := p.LogBuffer.GetLogStartOffset(); lso != 200 {
+		t.Errorf("log start %d, want 200", lso)
+	}
+}
+
 // A compacted parquet file goes with its sources, and is judged by its newest row.
 func TestPurgeDeletesAParquetFileWithItsSources(t *testing.T) {
 	f, b := newFencingFiler(t)
