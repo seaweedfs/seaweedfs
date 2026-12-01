@@ -3,6 +3,8 @@ package agent
 import (
 	"context"
 	"net"
+	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -111,12 +113,13 @@ func TestPublishStreamCloseWaitsForAcknowledgment(t *testing.T) {
 		resp, _ := agent.ClosePublishSession(t.Context(), &mq_agent_pb.ClosePublishSessionRequest{SessionId: int64(id)})
 		duplicate <- resp
 	}()
+	waitForFinishers(t, 2)
 	select {
 	case <-closed:
 		t.Fatal("stream close returned before acknowledgment")
 	case <-duplicate:
 		t.Fatal("duplicate close returned before acknowledgment")
-	case <-time.After(100 * time.Millisecond):
+	default:
 	}
 	close(broker.allowAck)
 	select {
@@ -134,5 +137,22 @@ func TestPublishStreamCloseWaitsForAcknowledgment(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("duplicate close did not finish")
+	}
+}
+
+// waitForFinishers waits until n goroutines are flushing a publisher in finishPublisher.
+func waitForFinishers(t *testing.T, n int) {
+	t.Helper()
+	buf := make([]byte, 1<<20)
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		stacks := string(buf[:runtime.Stack(buf, true)])
+		if strings.Count(stacks, "(*MessageQueueAgent).finishPublisher(") >= n {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("fewer than %d goroutines reached finishPublisher", n)
+		}
+		time.Sleep(time.Millisecond)
 	}
 }
