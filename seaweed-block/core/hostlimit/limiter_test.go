@@ -121,7 +121,7 @@ func TestCOWAbortHoldsSlotUntilWorkerSettlement(t *testing.T) {
 }
 func TestHoldExpiryAndCloseDoNotSteal(t *testing.T) {
 	c := testConfig(t)
-	c.MaxHold = 30 * time.Millisecond
+	c.NoProgress = 30 * time.Millisecond
 	a, b := newTest(t, c), newTest(t, c)
 	revoked := make(chan struct{}, 4)
 	x, e := a.Admit(context.Background(), 1, func(error) { revoked <- struct{}{} })

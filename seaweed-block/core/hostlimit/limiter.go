@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -58,16 +59,17 @@ type Config struct {
 	PayloadBytes, COWBytes   int64
 	BytesPerSecond           int64
 	FallbackVolumes          int
-	MaxHold                  time.Duration
-	// NoProgress is the hold's no-progress window (seam).
+	// NoProgress is a hold's no-progress window: a held slot is revoked
+	// only after this long with no progress of its work (Progress). Work
+	// that keeps progressing is never revoked, however long it holds.
 	NoProgress time.Duration
 }
 
 func DefaultConfig(dir string) Config {
-	return Config{Directory: dir, NormalSlots: 3, UrgentSlots: 1, FillSlots: 2, IdleSlots: 1, PayloadBytes: 64 << 20, COWBytes: 1 << 30, BytesPerSecond: 64 << 20, FallbackVolumes: 200, MaxHold: 5 * time.Minute, NoProgress: 60 * time.Second}
+	return Config{Directory: dir, NormalSlots: 3, UrgentSlots: 1, FillSlots: 2, IdleSlots: 1, PayloadBytes: 64 << 20, COWBytes: 1 << 30, BytesPerSecond: 64 << 20, FallbackVolumes: 200, NoProgress: 60 * time.Second}
 }
 func (c Config) Validate() error {
-	if !filepath.IsAbs(c.Directory) || c.NormalSlots < 1 || c.NormalSlots > 256 || c.UrgentSlots < 1 || c.UrgentSlots > 256 || c.FillSlots < 0 || c.FillSlots > 256 || c.IdleSlots < 0 || c.IdleSlots > 256 || c.NormalSlots+c.UrgentSlots+c.FillSlots+c.IdleSlots > 256 || c.PayloadBytes <= 0 || c.COWBytes <= 0 || c.BytesPerSecond <= 0 || c.FallbackVolumes < 1 || c.FallbackVolumes > 65536 || c.MaxHold <= 0 {
+	if !filepath.IsAbs(c.Directory) || c.NormalSlots < 1 || c.NormalSlots > 256 || c.UrgentSlots < 1 || c.UrgentSlots > 256 || c.FillSlots < 0 || c.FillSlots > 256 || c.IdleSlots < 0 || c.IdleSlots > 256 || c.NormalSlots+c.UrgentSlots+c.FillSlots+c.IdleSlots > 256 || c.PayloadBytes <= 0 || c.COWBytes <= 0 || c.BytesPerSecond <= 0 || c.FallbackVolumes < 1 || c.FallbackVolumes > 65536 || c.NoProgress <= 0 {
 		return errors.New("hostlimit: invalid configuration")
 	}
 	return nil
@@ -91,6 +93,7 @@ type lease struct {
 	payload, cow int64
 	abort        func(error)
 	timer        *time.Timer
+	lastProgress atomic.Int64 // unix nanoseconds of the work's last progress (or the admission)
 	releasing    bool
 	revoked      bool
 }
@@ -345,7 +348,8 @@ func (l *Limiter) Admit(ctx context.Context, payload int64, abort func(error)) (
 		l.stats.Fallback++
 		l.stats.FallbackActive = true
 	}
-	x.timer = time.AfterFunc(l.cfg.MaxHold, func() { l.revoke(id) })
+	x.lastProgress.Store(time.Now().UnixNano())
+	x.timer = time.AfterFunc(l.cfg.NoProgress, func() { l.expire(id) })
 	l.mu.Unlock()
 	if warnFallback {
 		log.Printf("hostlimit: shared cut pool unavailable (%v); using static fallback, shared memory/spill cap NOT enforced", err)
@@ -353,8 +357,36 @@ func (l *Limiter) Admit(ctx context.Context, payload int64, abort func(error)) (
 	return id, nil
 }
 
-// Progress reports that the work holding id progressed (seam).
-func (l *Limiter) Progress(id uint64) {}
+// Progress reports that the work holding id progressed (a chunk compared,
+// staged, uploaded or filled): its hold's no-progress window starts again. It
+// takes no OS call and never blocks on the pool; an unknown or released id is
+// ignored.
+func (l *Limiter) Progress(id uint64) {
+	l.mu.Lock()
+	x := l.live[id]
+	l.mu.Unlock()
+	if x != nil {
+		x.lastProgress.Store(time.Now().UnixNano())
+	}
+}
+
+// expire runs when a hold's timer fires: a hold that progressed within its
+// window is armed again for the rest of it; one that did not is revoked.
+func (l *Limiter) expire(id uint64) {
+	l.mu.Lock()
+	x := l.live[id]
+	if x == nil || x.releasing || x.revoked {
+		l.mu.Unlock()
+		return
+	}
+	if idle := time.Since(time.Unix(0, x.lastProgress.Load())); idle < l.cfg.NoProgress {
+		x.timer.Reset(l.cfg.NoProgress - idle)
+		l.mu.Unlock()
+		return
+	}
+	l.mu.Unlock()
+	l.revoke(id)
+}
 
 func (l *Limiter) revoke(id uint64) {
 	l.mu.Lock()
