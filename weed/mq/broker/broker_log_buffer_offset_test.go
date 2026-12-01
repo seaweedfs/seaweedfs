@@ -23,7 +23,7 @@ func TestLoadedPartitionStartsAtTheEarliestStoredOffset(t *testing.T) {
 	f.putLogFile(start, 100, 199, start)
 	f.putLogFile(start.Add(time.Minute), 200, 299, start.Add(time.Minute))
 
-	lp, err := b.newLeaderPartition(fenceTestTopic, fenceTestPartition, 1)
+	lp, err := b.newLeaderPartition(fenceTestTopic, fenceTestPartition, &mq_pb.BrokerPartitionAssignment{Partition: fenceTestPartition.ToPbPartition(), Epoch: 1})
 	if err != nil {
 		t.Fatal(err)
 	}

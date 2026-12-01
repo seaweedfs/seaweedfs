@@ -36,6 +36,8 @@ func (b *MessageQueueBroker) ConfigureTopic(ctx context.Context, request *mq_pb.
 		}
 	}
 
+	b.topicConfLock.Lock()
+	defer b.topicConfLock.Unlock()
 	t := topic.FromPbTopic(request.Topic)
 	var readErr, assignErr error
 	resp, readErr = b.fca.ReadTopicConfFromFiler(t)

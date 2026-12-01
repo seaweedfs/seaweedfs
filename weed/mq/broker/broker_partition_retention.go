@@ -150,7 +150,7 @@ func (b *MessageQueueBroker) purgeExpiredLogFiles(ctx context.Context, t topic.T
 				IsDeleteData: true,
 			})
 		}
-		if err := b.fencedTransaction(ctx, fence.Path, fenceTokenCondition(fence.Token), uuid.NewString(), mutations...); err != nil {
+		if err := b.fencedTransaction(ctx, fence.Path, fenceTokenCondition(fence.Token()), uuid.NewString(), mutations...); err != nil {
 			if errors.Is(err, errFenceLost) {
 				fence.MarkLost()
 			}

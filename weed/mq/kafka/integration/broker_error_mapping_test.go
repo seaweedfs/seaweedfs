@@ -31,6 +31,7 @@ func TestMapBrokerErrorToKafka(t *testing.T) {
 		{"Publisher not found", 100, -1},
 		{"Connection failed", 101, kafkaErrorCodeNetworkException},
 		{"Follower connection failed", 102, kafkaErrorCodeNetworkException},
+		{"Generation ended", 103, kafkaErrorCodeNotLeaderOrFollower},
 		{"Unknown error code", 999, -1},
 	}
 

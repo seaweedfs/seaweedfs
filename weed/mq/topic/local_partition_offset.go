@@ -2,7 +2,6 @@ package topic
 
 import (
 	"fmt"
-	"sync/atomic"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
@@ -11,34 +10,29 @@ import (
 )
 
 // PublishWithOffset appends the message and returns the offset the buffer gave it.
+// On a replicated partition the entry is queued for the follower in offset order.
 func (p *LocalPartition) PublishWithOffset(message *mq_pb.DataMessage) (int64, error) {
-	offset, err := p.addToBuffer(message)
+	p.publishMu.Lock()
+	if p.Replica != nil && p.Replica.Err() != nil {
+		// a broken pair stores nothing new; the publisher resends to the next pair
+		p.publishMu.Unlock()
+		return 0, p.Replica.Err()
+	}
+	entry, err := p.addToBuffer(message)
+	if err == nil && p.Replica != nil {
+		err = p.Replica.Send(entry)
+	}
+	p.publishMu.Unlock()
 	if err != nil {
-		return 0, fmt.Errorf("failed to add message to buffer: %w", err)
+		return 0, err
 	}
-
-	// Track publish activity for idle cleanup (consistent with Publish method)
 	p.UpdateActivity()
-
-	// Send to follower if needed (same logic as original Publish)
-	if p.publishFolloweMeStream != nil {
-		if followErr := p.publishFolloweMeStream.Send(&mq_pb.PublishFollowMeRequest{
-			Message: &mq_pb.PublishFollowMeRequest_Data{
-				Data: message,
-			},
-		}); followErr != nil {
-			return 0, fmt.Errorf("send to follower %s: %v", p.Follower, followErr)
-		}
-	} else {
-		atomic.StoreInt64(&p.AckTsNs, message.TsNs)
-	}
-
-	return offset, nil
+	return entry.Offset, nil
 }
 
 // addToBuffer has the buffer assign the offset under its own lock, so offsets
 // stay in append order across publishers.
-func (p *LocalPartition) addToBuffer(message *mq_pb.DataMessage) (int64, error) {
+func (p *LocalPartition) addToBuffer(message *mq_pb.DataMessage) (*filer_pb.LogEntry, error) {
 	processingTsNs := message.TsNs
 	if processingTsNs == 0 {
 		processingTsNs = time.Now().UnixNano()
@@ -51,9 +45,9 @@ func (p *LocalPartition) addToBuffer(message *mq_pb.DataMessage) (int64, error) 
 		Offset:           -1,
 	}
 	if err := p.LogBuffer.AddLogEntryToBuffer(logEntry); err != nil {
-		return 0, fmt.Errorf("failed to add log entry to buffer: %w", err)
+		return nil, fmt.Errorf("failed to add log entry to buffer: %w", err)
 	}
-	return logEntry.Offset, nil
+	return logEntry, nil
 }
 
 // GetOffsetInfo returns offset information for this partition

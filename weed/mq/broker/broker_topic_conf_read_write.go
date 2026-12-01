@@ -71,6 +71,8 @@ func (b *MessageQueueBroker) getTopicConfFromCache(t topic.Topic) (*mq_pb.Config
 
 	// Cache miss or expired - read from filer
 	glog.V(4).Infof("Topic cache MISS for %s, reading from filer", topicKey)
+	b.topicConfLock.Lock()
+	defer b.topicConfLock.Unlock()
 	conf, readConfErr := b.fca.ReadTopicConfFromFiler(t)
 
 	if readConfErr != nil {
@@ -183,7 +185,7 @@ func (b *MessageQueueBroker) genLocalPartitionFromFiler(t topic.Topic, partition
 		if pb.ServerAddress(assignment.LeaderBroker).Equals(self) && partition.LogicalEquals(assignmentPartition) {
 			partition = assignmentPartition
 			glog.V(4).Infof("Creating local partition for %s %s", t, partition)
-			if localPartition, err = b.newLeaderPartition(t, partition, assignment.Epoch); err != nil {
+			if localPartition, err = b.newLeaderPartition(t, partition, assignment); err != nil {
 				return nil, false, err
 			}
 
@@ -191,6 +193,7 @@ func (b *MessageQueueBroker) genLocalPartitionFromFiler(t topic.Topic, partition
 				localPartition.Shutdown()
 				return nil, false, fmt.Errorf("broker is stopping")
 			}
+			go b.watchReplica(t, partition, localPartition, assignment.Epoch)
 			isGenerated = true
 			glog.V(4).Infof("Successfully added local partition %s %s to localTopicManager", t, partition)
 			break

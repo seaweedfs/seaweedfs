@@ -74,7 +74,7 @@ func TestPurgeDeletesFilesPastRetentionAndKeepsTheNewest(t *testing.T) {
 	}
 	for _, txn := range txns {
 		clauses := txn.Condition.GetClauses()
-		if len(clauses) != 1 || clauses[0].Kind != filer_pb.WriteCondition_IF_ETAG_MATCH || !slices.Equal(clauses[0].Etags, []string{p.Fence.Token}) {
+		if len(clauses) != 1 || clauses[0].Kind != filer_pb.WriteCondition_IF_ETAG_MATCH || !slices.Equal(clauses[0].Etags, []string{p.Fence.Token()}) {
 			t.Errorf("delete condition %v, want the fence token", clauses)
 		}
 		if m := txn.Mutations[0]; m.Type != filer_pb.ObjectMutation_DELETE || !m.IsDeleteData {
