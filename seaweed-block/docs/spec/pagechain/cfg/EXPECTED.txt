@@ -1,0 +1,12 @@
+safe_chain OK
+mut_head_before_durable NoDangling
+mut_sweep_ignores_session NoDangling
+mut_abandon_unsettled NoDangling
+mut_retire_by_membership NoDangling
+mut_retire_before_cursor NoDangling
+mut_cursor_before_effects NoLostWork
+mut_absent_is_end NoLostWork
+wit_WitConsumed reachable
+wit_WitRefusedLanded reachable
+wit_WitSecondAttempt reachable
+wit_WitOrphanSwept reachable

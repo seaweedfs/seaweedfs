@@ -1,0 +1,9 @@
+row	model	transition	code	control
+246	PageChain	WritePage Send Deliver CApply CAdvance Sweep	layout/list_chain.go; layout_store.go; layout/remove.go	TestLayoutStoreListPublishConsumeAndRetire
+247	PageChain	Send	layout/list_chain.go RunPublishList	TestPublishList_Closure
+248	PageChain	Sweep	layout/remove.go Cleaner.removePlanned	TestListSweepSpareSessionAndReachableTail
+249	PageChain	TimeOut Resend Abandon	layout/list_chain.go RunPublishList	TestRunPublishList_InterruptAtEveryStep
+250	PageChain	Abandon Sweep	layout/remove.go Cleaner.removePlanned	TestListSharedTailSurvivesAbandonedChainAndResumes
+251	PageChain	CAdvance CResolve CRetire	layout/list_chain.go RunAdvanceList; layout/remove.go	TestRunAdvanceList_InterruptAtEveryStep
+252	PageChain	CApply CAdvance	layout/list_chain.go RunAdvanceList	TestAdvanceList_Closure
+253	PageChain	CRead	layout/list_chain.go readListPage	TestListMissingConsumerPageNeverCompletes

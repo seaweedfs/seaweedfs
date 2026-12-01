@@ -85,32 +85,8 @@ func (p ListPage) check() error {
 	if p.VolumeID.IsZero() || p.Generation == 0 || p.Pages == 0 || p.Pages > MaxListPages {
 		return fmt.Errorf("%w: list page identity or page count", ErrMalformed)
 	}
-	if p.Producer == "" || len(p.Producer) > MaxListProducerBytes {
-		return fmt.Errorf("%w: list page producer", ErrMalformed)
-	}
-	if err := validName("list producer", p.Producer); err != nil {
+	if err := checkListContext(p.Kind, p.Producer, p.Generation, p.Target); err != nil {
 		return err
-	}
-	switch p.Kind {
-	case ListDrop:
-	case ListUploadIntent:
-		if p.Target != nil {
-			return fmt.Errorf("%w: upload intent has a snapshot target", ErrMalformed)
-		}
-	case ListSnapshotDeleteIntent:
-		if p.Target == nil {
-			return fmt.Errorf("%w: snapshot-delete intent needs its captured target", ErrMalformed)
-		}
-	default:
-		return fmt.Errorf("%w: unknown list kind %q", ErrMalformed, p.Kind)
-	}
-	if p.Target != nil {
-		if p.Target.Gen == 0 {
-			return fmt.Errorf("%w: list snapshot target generation zero", ErrMalformed)
-		}
-		if err := CheckSnapshot(p.Target.Name, SnapshotMeta{}); err != nil {
-			return err
-		}
 	}
 	if p.Next == nil {
 		if p.Pages != 1 {
@@ -240,4 +216,38 @@ func DecodeListPage(raw []byte, ref ListRef, volume VolumeID) (ListPage, error) 
 		return ListPage{}, fmt.Errorf("%w: list page is not canonical", ErrMalformed)
 	}
 	return p, nil
+}
+
+func checkListContext(kind ListKind, producer string, generation uint64, target *SnapshotTarget) error {
+	if generation == 0 {
+		return fmt.Errorf("%w: list generation zero", ErrMalformed)
+	}
+	if producer == "" || len(producer) > MaxListProducerBytes {
+		return fmt.Errorf("%w: list page producer", ErrMalformed)
+	}
+	if err := validName("list producer", producer); err != nil {
+		return err
+	}
+	switch kind {
+	case ListDrop:
+	case ListUploadIntent:
+		if target != nil {
+			return fmt.Errorf("%w: upload intent has a snapshot target", ErrMalformed)
+		}
+	case ListSnapshotDeleteIntent:
+		if target == nil {
+			return fmt.Errorf("%w: snapshot-delete intent needs its captured target", ErrMalformed)
+		}
+	default:
+		return fmt.Errorf("%w: unknown list kind %q", ErrMalformed, kind)
+	}
+	if target != nil {
+		if target.Gen == 0 {
+			return fmt.Errorf("%w: list snapshot target generation zero", ErrMalformed)
+		}
+		if err := CheckSnapshot(target.Name, SnapshotMeta{}); err != nil {
+			return err
+		}
+	}
+	return nil
 }

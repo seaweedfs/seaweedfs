@@ -24,6 +24,9 @@ import (
 // pins it. "GAP" marks a reader that takes an absent HEAD for an empty
 // one; a change that treats an absent HEAD as unknown flips those probes.
 var headReaders = map[string]string{
+	"core/frontend/chunkstore/layout/list_chain.go StageListPage -> ReadHead":                    "refuses ErrHeadAbsent before any object write (probe TestLayoutListAbsentHEAD)",
+	"core/frontend/chunkstore/layout/list_chain.go RunPublishList -> ReadHead":                   "settlement absence preserves original error, never abandons pages (probe TestLayoutListAbsentHEAD and TestRunPublishList_InterruptAtEveryStep)",
+	"core/frontend/chunkstore/layout/list_chain.go RunAdvanceList -> ReadHead":                   "settlement absence never confirms progress (probe TestLayoutListAbsentHEAD and TestRunAdvanceList_InterruptAtEveryStep)",
 	"core/frontend/chunkstore/layout_verify.go verifyHead -> LookupEntry":                        "absent or unknown generation makes verify incomplete and suppresses MISSING/ORPHAN (TestVerifyLayoutRequiresStableHeadForMissingAndOrphans)",
 	"core/frontend/chunkstore/layout_verify.go verifyHead -> DecodeLayoutHeadEntry":              "invalid inline envelope supplies no generation and cannot confirm findings (TestVerifyLayoutRequiresStableHeadForMissingAndOrphans)",
 	"core/frontend/chunkstore/startup_head_probe.go checkConditionalHead -> ReadHead":            "absent/unreadable/changed disposable HEAD refuses startup; no volume HEAD is read (TestCatalogStartupRequiresWrongGenerationHeadRefusal)",

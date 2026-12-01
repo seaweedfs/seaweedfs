@@ -66,6 +66,12 @@ func (c *Cleaner) Page(ctx context.Context, kind string, shard uint64, names []s
 				return RemovalResult{}, ErrMalformed
 			}
 			rel = n.Path()
+		case ListDir:
+			p, err := (ListRef{Hash: name, Pages: 1}).Path()
+			if err != nil {
+				return RemovalResult{}, err
+			}
+			rel = p
 		default:
 			return RemovalResult{}, ErrMalformed
 		}
@@ -78,7 +84,7 @@ func (c *Cleaner) Page(ctx context.Context, kind string, shard uint64, names []s
 // tags -> HEAD + holder/clean validation -> reachability -> conditional mark ->
 // conditional delete. A reuse after planning or marking defeats the late write.
 func (c *Cleaner) removePlanned(ctx context.Context, rels []string, kind string, shard uint64) (out RemovalResult, err error) {
-	if c.os == nil || c.r == nil {
+	if c.os == nil || kind != ListDir && c.r == nil {
 		return out, errors.New("layout: removal needs a reader and an object store")
 	}
 	type tag struct {
@@ -145,7 +151,21 @@ func (c *Cleaner) removePlanned(ctx context.Context, rels []string, kind string,
 		}
 	}
 	live := map[string]bool{}
-	if kind == PoolDir {
+	if kind == ListDir {
+		r, ok := c.os.(ListPageReader)
+		if !ok {
+			return out, errors.New("layout: list removal needs a bounded page reader")
+		}
+		if h.List != nil {
+			if err := ReadListChain(ctx, r, h.VolumeID, *h.List, func(ref ListRef, _ ListPage) error {
+				p, _ := ref.Path()
+				live[p] = true
+				return nil
+			}); err != nil {
+				return out, err
+			}
+		}
+	} else if kind == PoolDir {
 		if c.chunks == nil || c.shard != shard {
 			c.chunks, err = reachable(ctx, c.r, c.roots, shard)
 			c.shard = shard

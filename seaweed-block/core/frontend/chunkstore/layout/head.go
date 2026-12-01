@@ -150,6 +150,10 @@ func (m SnapshotMeta) check(name string) error {
 // with the epoch identifies the holder's local data (the holder's name
 // repeats across restarts and same-host moves).
 type Head struct {
+	// List is the single admitted list continuation. A producer must finish
+	// or settle it before publishing another; HEAD stays bounded.
+	List *ListCursor `json:",omitempty"`
+
 	Gen       uint64
 	VolumeID  VolumeID
 	Epoch     uint64
@@ -166,8 +170,7 @@ type Head struct {
 	CurrentBytes *uint64
 	// Version is HEAD's format version: 0 (absent in the bytes) is the v1.0
 	// format, decoded strictly; HeadVersion1 is v1.1, whose own fields are
-	// CurrentBytes and snapshots' ManifestBytes, and whose Ext carries every
-	// later field. A writer keeps the version and Ext it read.
+	// all v1.1 fields explicitly. Ext carries only later additive facts. A writer keeps the version and Ext it read.
 	Version int
 	// Ext is a v1.1 HEAD's extension object, kept as raw bytes and written
 	// back verbatim (the ext contract: only additive facts that a writer
@@ -203,6 +206,7 @@ type headDoc struct {
 	Snapshots    map[string]snapDoc `json:"snapshots,omitempty"`
 	State        string             `json:"state,omitempty"`
 	CurrentBytes *uint64            `json:"current_bytes,omitempty"`
+	List         *ListCursor        `json:"list,omitempty"`
 	Ext          json.RawMessage    `json:"ext,omitempty"`
 }
 
@@ -261,6 +265,15 @@ func checkExt(version int, ext json.RawMessage) error {
 var ErrNoNextPosition = fmt.Errorf("%w: HEAD position leaves no room for a next LSN", ErrMalformed)
 
 func (h Head) check() error {
+	if h.List != nil {
+		if h.Version != HeadVersion1 {
+			return fmt.Errorf("%w: legacy HEAD carries a list", ErrMalformed)
+		}
+		if err := h.List.check(); err != nil {
+			return err
+		}
+	}
+
 	if h.VolumeID.IsZero() {
 		return fmt.Errorf("%w: HEAD without a volume id", ErrMalformed)
 	}
@@ -363,7 +376,7 @@ func (h Head) Encode() ([]byte, error) {
 	if err := h.check(); err != nil {
 		return nil, err
 	}
-	d := headDoc{Version: h.Version, VolumeID: h.VolumeID.String(), Epoch: h.Epoch, Holder: h.Holder, ClaimID: h.ClaimID, Activity: h.Activity, Position: h.Position, State: h.State, CurrentBytes: h.CurrentBytes, Ext: h.Ext}
+	d := headDoc{List: h.List, Version: h.Version, VolumeID: h.VolumeID.String(), Epoch: h.Epoch, Holder: h.Holder, ClaimID: h.ClaimID, Activity: h.Activity, Position: h.Position, State: h.State, CurrentBytes: h.CurrentBytes, Ext: h.Ext}
 	if h.Current != nil {
 		d.Current = h.Current.String()
 	}
@@ -422,14 +435,14 @@ func DecodeHead(b []byte, gen uint64, volume VolumeID) (Head, error) {
 	if err := dec.Decode(&d); err != nil {
 		return Head{}, fmt.Errorf("%w: HEAD: %v", ErrMalformed, err)
 	}
-	if d.Version == 0 && (d.CurrentBytes != nil || d.Ext != nil || snapshotsSized(d.Snapshots)) {
+	if d.Version == 0 && (d.List != nil || d.CurrentBytes != nil || d.Ext != nil || snapshotsSized(d.Snapshots)) {
 		return Head{}, fmt.Errorf("%w: HEAD of the v1.0 format carries v1.1 fields", ErrMalformed)
 	}
 	vid, err := ParseVolumeID(d.VolumeID)
 	if err != nil {
 		return Head{}, err
 	}
-	h := Head{Gen: gen, VolumeID: vid, Epoch: d.Epoch, Holder: d.Holder, ClaimID: d.ClaimID, Activity: d.Activity, Position: d.Position, State: d.State, CurrentBytes: d.CurrentBytes, Version: d.Version, Ext: d.Ext}
+	h := Head{List: d.List, Gen: gen, VolumeID: vid, Epoch: d.Epoch, Holder: d.Holder, ClaimID: d.ClaimID, Activity: d.Activity, Position: d.Position, State: d.State, CurrentBytes: d.CurrentBytes, Version: d.Version, Ext: d.Ext}
 	if d.Current != "" {
 		rn, err := ParseRootName(d.Current)
 		if err != nil {
@@ -547,6 +560,9 @@ func (h Head) Begin(me HolderID, session string) (next Head, changed bool, err e
 
 func (h Head) clone() Head {
 	c := h
+	if h.List != nil {
+		c.List = h.List.clone()
+	}
 	if h.Current != nil {
 		rn := *h.Current
 		c.Current = &rn

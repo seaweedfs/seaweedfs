@@ -19,7 +19,8 @@
     "snapshots[].Dependents": "Dependents of retained snapshot entries, including target name, target id and root; excludes snapshot membership and other snapshot fields",
     "version": "Head.Version (0 absent: the v1.0 format; 1: v1.1)",
     "current_bytes": "Head.CurrentBytes, the manifest size of Current (including nil: unknown)",
-    "ext": "Head.Ext, the v1.1 extension object, written back verbatim by every writer that does not own an entry in it"
+    "ext": "Head.Ext, the v1.1 extension object, written back verbatim by every writer that does not own an entry in it",
+    "list": "Head.List: admitted immutable chain context and current continuation; nil only after all page effects complete"
   },
   "notes": [
     "snapshots removal includes removal of its empty dependent list; snapshots with dependents cannot be removed.",
@@ -192,6 +193,21 @@
         "version",
         "current_bytes",
         "ext"
+      ]
+    },
+    {
+      "cause": "list-publish",
+      "kind": "update",
+      "may_change": [
+        "version",
+        "list"
+      ]
+    },
+    {
+      "cause": "list-advance",
+      "kind": "update",
+      "may_change": [
+        "list"
       ]
     }
   ]

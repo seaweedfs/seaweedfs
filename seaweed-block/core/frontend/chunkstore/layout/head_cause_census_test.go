@@ -193,6 +193,7 @@ func causeRebound(body *ast.BlockStmt) string {
 
 // causeByName maps each census constant's name to its value.
 var causeByName = map[string]HeadWriteCause{
+	"CauseListPublish": CauseListPublish, "CauseListAdvance": CauseListAdvance,
 	"CauseCreate": CauseCreate, "CauseClaim": CauseClaim, "CauseStartRollbackSnap": CauseStartRollbackSnap,
 	"CauseStartRollbackClean": CauseStartRollbackClean, "CauseSessionBegin": CauseSessionBegin,
 	"CauseSessionRollback": CauseSessionRollback, "CauseCommit": CauseCommit,

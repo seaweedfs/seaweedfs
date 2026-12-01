@@ -692,3 +692,22 @@ The provider dispatch control `TestPlainSealReplayDuringDeferredAuthorityStartup
 sets Healthy=false before RecoverVolume, witnesses the no-layer authority wait,
 and checks fresh proof replay without CAS or enabling cuts. This is native
 integration coverage of the existing RemoteProof transition; the model is unchanged.
+
+
+### Immutable list publication and continuation
+
+[PageChain](pagechain/PageChain.tla) refines an immutable two-page list behind
+a conditional HEAD cursor. Model source SHA-256:
+`1c8d9ad20ae1f27b90b2d3f759229e64501f6fdb4321ef5cbe340841e00feca8`.
+The recorded Linux run of this exact model passed safe_chain (150,260
+states), seven must-violate mutations and four reachability witnesses;
+coverage exit 0. This records the model owner's run, not a rerun by this PR.
+Configurations and expected results are committed in `pagechain/cfg`.
+Trace: [model to code](pagechain/model-code-trace.tsv), rows 246-253.
+
+The model abstracts effect execution as idempotent completion and relies on
+conditional HEAD and object writes. The Go adapter/consumer controls are a
+separate refinement obligation: full volume identity, hash/context checking,
+read bounds, session exclusion, and the original mark/delete guards remain.
+Producer driver activation and final queue layout are not claimed by this
+integration; its new protocol rows remain dormant.

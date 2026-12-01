@@ -9,6 +9,8 @@ type HeadWriteCause string
 // The census rows. A new HEAD writer needs a new row here, in the census
 // test and in the design's table.
 const (
+	CauseListPublish HeadWriteCause = "list-publish"
+	CauseListAdvance HeadWriteCause = "list-advance"
 	// CauseCreate: a new volume's or restore target's first HEAD.
 	CauseCreate HeadWriteCause = "create"
 	// CauseClaim: a holder's claim at attach (layout.Start).
@@ -52,6 +54,7 @@ const (
 
 // HeadWriteCauses is the census: every cause, in table order.
 var HeadWriteCauses = []HeadWriteCause{
+	CauseListPublish, CauseListAdvance,
 	CauseCreate, CauseClaim, CauseStartRollbackSnap, CauseStartRollbackClean,
 	CauseSessionBegin, CauseSessionRollback, CauseCommit, CauseSnapshotUnchanged,
 	CauseStopAbort, CauseCleanBegin, CauseCleanEnd, CauseSnapshotRetire,

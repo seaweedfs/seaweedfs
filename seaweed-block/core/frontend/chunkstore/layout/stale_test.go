@@ -116,7 +116,25 @@ func TestHolderFunctions_RefuseAStaleHolder(t *testing.T) {
 			t.Errorf("Cleaner by %s: %v writes=%v", who, err, o.writes)
 		}
 	}
-	covered := map[string]bool{"NewCleaner": true, "RemoveUnreachable": true, "Start": true, "startCheck": true, "DetachedBy": true, "CheckCommitObjects": true, "commitChecked": true}
+	for _, caller := range callers {
+		s, c, p := chainFixture(t)
+		if err := listSession(*s.h, caller, "s1", ActSnap); !errors.Is(err, ErrNotHolder) {
+			t.Fatal(err)
+		}
+		if _, err := StageListPage(context.Background(), s, caller, "s1", p); !errors.Is(err, ErrNotHolder) {
+			t.Fatal(err)
+		}
+		if _, err := RunPublishList(context.Background(), s, caller, "s1", s.h.Gen, c); !errors.Is(err, ErrNotHolder) {
+			t.Fatal(err)
+		}
+		if _, err := ConsumeListPage(context.Background(), s, caller, "clean", func(context.Context, ListPage) error { t.Fatal("stale executor called"); return nil }); !errors.Is(err, ErrNotHolder) {
+			t.Fatal(err)
+		}
+		if len(s.writes) != 0 || s.updates != 0 {
+			t.Fatal("stale list caller wrote")
+		}
+	}
+	covered := map[string]bool{"listSession": true, "StageListPage": true, "ConsumeListPage": true, "NewCleaner": true, "RemoveUnreachable": true, "Start": true, "startCheck": true, "DetachedBy": true, "CheckCommitObjects": true, "commitChecked": true}
 	var missing []string
 	for fname, src := range packageSources(t, false) {
 		file, err := parser.ParseFile(token.NewFileSet(), fname, src, 0)

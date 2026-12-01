@@ -2,6 +2,7 @@ package chunkstore
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -176,6 +177,9 @@ func (s *LayoutStore) object(rel string) (string, string, error) {
 	case len(parts) == 2 && parts[0] == layout.RootDir:
 		n, err := layout.ParseRootName(parts[1])
 		valid = err == nil && n.Path() == rel
+	case len(parts) == 2 && parts[0] == layout.ListDir:
+		p, err := (layout.ListRef{Hash: parts[1], Pages: 1}).Path()
+		valid = err == nil && p == rel
 	}
 	if !valid {
 		return "", "", layout.ErrMalformed
@@ -253,7 +257,20 @@ func (s *LayoutStore) Create(ctx context.Context, rel string, raw []byte, sessio
 	}
 	// All object names end in their bytes' SHA-256; do not create a name
 	// for bytes it does not identify.
-	if !strings.HasSuffix(name, layout.Sum(raw).String()) {
+	if strings.HasPrefix(rel, layout.ListDir+"/") {
+		if len(raw) > layout.MaxListPageBytes {
+			return layout.ErrMalformed
+		}
+		var count struct {
+			Pages uint32 `json:"pages"`
+		}
+		if err := json.Unmarshal(raw, &count); err != nil {
+			return layout.ErrMalformed
+		}
+		if _, err := layout.DecodeListPage(raw, layout.ListRef{Hash: name, Pages: count.Pages}, s.id); err != nil {
+			return err
+		}
+	} else if !strings.HasSuffix(name, layout.Sum(raw).String()) {
 		return layout.ErrCorrupt
 	}
 	fid, err := s.b.Put(ctx, raw)
@@ -279,6 +296,46 @@ func (s *LayoutStore) Create(ctx context.Context, rel string, raw []byte, sessio
 		return layout.ErrExists
 	}
 	return err
+}
+
+// ReadListPage checks the declared bound and identity before fetching a blob.
+// The codec checks the returned bytes/hash/count before any consumer effect.
+func (s *LayoutStore) ReadListPage(ctx context.Context, ref layout.ListRef) ([]byte, bool, error) {
+	rel, err := ref.Path()
+	if err != nil {
+		return nil, false, err
+	}
+	dir, name, err := s.object(rel)
+	if err != nil {
+		return nil, false, err
+	}
+	e, err := s.f.LookupEntry(ctx, dir, name)
+	if errors.Is(err, ErrNotFound) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	if e.IsDirectory || string(e.Extended[layoutVolume]) != s.id.String() || string(e.Extended[layoutKind]) != "object" || len(e.Extended[layoutSession]) == 0 {
+		return nil, false, layout.ErrCorrupt
+	}
+	if len(e.Content) > layout.MaxListPageBytes || e.GetAttributes().GetFileSize() > layout.MaxListPageBytes {
+		return nil, false, layout.ErrMalformed
+	}
+	if len(e.Chunks) == 0 {
+		return append([]byte(nil), e.Content...), true, nil
+	}
+	if len(e.Content) != 0 || len(e.Chunks) != 1 || e.Chunks[0].Offset != 0 || e.Chunks[0].FileId == "" || e.Chunks[0].Size > layout.MaxListPageBytes || e.GetAttributes().GetFileSize() != e.Chunks[0].Size {
+		return nil, false, layout.ErrCorrupt
+	}
+	raw, err := s.b.Get(ctx, e.Chunks[0].FileId)
+	if err != nil {
+		return nil, false, err
+	}
+	if uint64(len(raw)) != e.Chunks[0].Size {
+		return nil, false, layout.ErrCorrupt
+	}
+	return raw, true, nil
 }
 
 func objectExpected(meta layout.ObjectMeta) map[string][]byte {
