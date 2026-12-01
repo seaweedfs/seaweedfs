@@ -441,6 +441,22 @@ func copyHeadEach(h chunkHead, each func(uint64)) chunkHead {
 
 func (l *chunkLayerImpl) chunkOf(lba uint64) uint64 { return lba / l.chunkBlocks }
 
+// headRef is the reference HEAD names at chunk idx, and whether it names one:
+// every single-chunk reader of HEAD goes through it (and headChunk), so the
+// flat map behind it can be replaced (V4-B PR 4). Caller holds stMu.
+func (l *chunkLayerImpl) headRef(idx uint64) (chunkRef, bool) {
+	r, ok := l.head.Chunks[idx]
+	return r, ok
+}
+
+// headChunk is headRef's reference alone: the zero reference when HEAD names
+// none (a comparison with a named reference then fails, as a map read's
+// zero value did). Caller holds stMu.
+func (l *chunkLayerImpl) headChunk(idx uint64) chunkRef {
+	r, _ := l.headRef(idx)
+	return r
+}
+
 // chunkHasLocalLocked reports whether any block of an absent chunk was
 // written locally since it became absent. Caller holds stMu.
 func (l *chunkLayerImpl) chunkHasLocalLocked(idx uint64) bool {
@@ -646,7 +662,7 @@ type filledMark struct {
 // Caller holds stMu.
 func (l *chunkLayerImpl) knownEqualToHeadLocked(idx uint64) bool {
 	m, ok := l.filledClean[idx]
-	return ok && !l.own[idx] && l.chunkVersion(idx) == m.version && l.head.Chunks[idx] == m.ref
+	return ok && !l.own[idx] && l.chunkVersion(idx) == m.version && l.headChunk(idx) == m.ref
 }
 
 // chunkVersion is chunk idx's mutation count.
@@ -720,7 +736,7 @@ func (l *chunkLayerImpl) installFill(idx, gen, version uint64, ref chunkRef, dat
 	// current reports whether this fill still belongs to the chunk's present
 	// absence: same generation, same HEAD ref. Caller holds stMu.
 	current := func() bool {
-		return l.absent[idx] && l.absentGen[idx] == gen && l.head.Chunks[idx] == ref
+		return l.absent[idx] && l.absentGen[idx] == gen && l.headChunk(idx) == ref
 	}
 	first := idx * l.chunkBlocks
 	for i := uint64(0); i < l.chunkBlocks; i++ {
@@ -948,7 +964,7 @@ func (l *chunkLayerImpl) shadowExemptLocked(idx uint64) bool {
 	}
 	v, ok := l.shadow.recoverKilled(idx)
 	m, marked := l.filledClean[idx]
-	return ok && marked && v == l.chunkVersion(idx) && l.head.Chunks[idx] == m.ref
+	return ok && marked && v == l.chunkVersion(idx) && l.headChunk(idx) == m.ref
 }
 
 // shadowCommit is the record's E6: the HEAD just installed names every
@@ -2280,7 +2296,7 @@ func (l *chunkLayerImpl) EvictChunk(idx uint64) error {
 		l.stMu.Unlock()
 		return fmt.Errorf("%w: chunk %d is dirty since HEAD or HEAD is unknown", errChunkEvictRefused, idx)
 	}
-	if _, inHead := l.head.Chunks[idx]; !inHead {
+	if _, inHead := l.headRef(idx); !inHead {
 		l.stMu.Unlock()
 		return nil // ZERO in HEAD: nothing to make absent
 	}

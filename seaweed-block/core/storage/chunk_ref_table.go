@@ -36,6 +36,20 @@ type refTable struct {
 
 const prefixOther = ^uint16(0)
 
+// chunkRefs is the narrow interface the layer reads HEAD's references
+// through (r2.777): a paged form can replace refTable behind it without
+// touching a reader. Get, Set and Delete are O(1); FillSegment is O(its
+// range); Len is O(1).
+type chunkRefs interface {
+	Get(i uint64) (chunkRef, bool)
+	Set(i uint64, ref chunkRef) error
+	Delete(i uint64)
+	FillSegment(first, end uint64, refs map[uint64]chunkRef) error
+	Len() int
+}
+
+var _ chunkRefs = (*refTable)(nil)
+
 func newRefTable(chunks uint64) *refTable {
 	return &refTable{sums: make([][32]byte, chunks), prefix: make([]uint16, chunks), byPrefix: map[string]uint16{}}
 }

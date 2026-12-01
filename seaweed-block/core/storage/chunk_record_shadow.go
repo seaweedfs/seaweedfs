@@ -127,7 +127,7 @@ func newChunkRecordShadow(l *chunkLayerImpl) (*chunkRecordShadow, error) {
 		default:
 			kinds[i] = chunkkernel.HashPublished
 			hashes[i] = zero
-			if ref, ok := l.head.Chunks[i]; ok {
+			if ref, ok := l.headRef(i); ok {
 				hashes[i] = ref.SHA256
 			}
 		}
