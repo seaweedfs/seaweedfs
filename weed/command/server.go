@@ -467,6 +467,11 @@ func runServer(cmd *Command, args []string) bool {
 	iamOptions.filer = &filerAddress
 	webdavOptions.filer = &filerAddress
 	mqBrokerOptions.filerGroup = filerOptions.filerGroup
+	if s3Options.mqBroker != nil {
+		// The broker beside the gateway binds where -s3.ip.bind puts it.
+		s3Options.brokerBeside(s3Options.mqBroker)
+		mqBrokerOptions.dataCenter = serverDataCenter
+	}
 
 	go stats_collect.StartMetricsServer(*serverMetricsHttpIp, *serverMetricsHttpPort)
 
