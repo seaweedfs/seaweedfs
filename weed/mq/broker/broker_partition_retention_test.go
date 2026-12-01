@@ -350,3 +350,24 @@ func TestPurgeKeepsAPartitionWithAFileOfUnknownOffsets(t *testing.T) {
 		t.Fatalf("files left %v, want all three kept", files)
 	}
 }
+
+// An unranged parquet file whose source is gone may still hold that source's
+// offsets past a retained file, so its group stays.
+func TestPurgeKeepsAParquetGroupWhoseEndIsUnknown(t *testing.T) {
+	f, b := newFencingFiler(t)
+	p, _ := newFencedPartition(t, b)
+	now := time.Now()
+	start := time.Date(2026, 11, 30, 10, 0, 0, 0, time.UTC)
+	first := f.putLogFile(start, 0, 99, now.Add(-3*time.Hour))
+	second := f.putLogFile(start.Add(time.Minute), 100, 199, now.Add(-time.Minute))
+	gone := topic.LogFileName(start.Add(2*time.Minute), 200)
+	parquet := f.putParquetFile(first, []string{first, gone}, now.Add(-2*time.Hour), now.Add(-2*time.Hour))
+	newest := f.putLogFile(start.Add(3*time.Minute), 300, 399, now)
+
+	if err := b.purgeExpiredLogFiles(context.Background(), fenceTestTopic, p, now.Add(-time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if files := f.partitionFiles(); !slices.Equal(files, []string{first, parquet, second, newest}) {
+		t.Fatalf("files left %v; %s may hold offsets above the retained %s", files, parquet, second)
+	}
+}

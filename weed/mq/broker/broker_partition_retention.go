@@ -168,11 +168,17 @@ func (b *MessageQueueBroker) purgeExpiredLogFiles(ctx context.Context, t topic.T
 		if offset := extendedInt64(byName[name].Extended, mq.ExtendedAttrOffsetMax, -1); offset >= 0 {
 			return offset
 		}
+		// a gone or unranged source leaves the parquet file's end unknown
 		last := int64(-1)
 		for _, source := range parquetSources(byName[name]) {
+			sourceLast := int64(-1)
 			if present[source] {
-				last = max(last, extendedInt64(byName[source].Extended, mq.ExtendedAttrOffsetMax, -1))
+				sourceLast = extendedInt64(byName[source].Extended, mq.ExtendedAttrOffsetMax, -1)
 			}
+			if sourceLast < 0 {
+				return math.MaxInt64
+			}
+			last = max(last, sourceLast)
 		}
 		if last < 0 {
 			return math.MaxInt64
