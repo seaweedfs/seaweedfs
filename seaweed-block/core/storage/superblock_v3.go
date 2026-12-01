@@ -65,6 +65,10 @@ var (
 	// ErrMigrationIncomplete: no selectable slot exists but a prepared
 	// migration slot does (DESIGN 2.3, 10.1). The volume must not serve.
 	ErrMigrationIncomplete = errors.New("storage: v3 migration not committed (only a prepared descriptor slot exists)")
+	// ErrStoreFormatNewer: an intact descriptor slot names a store format
+	// newer than this binary knows (its chunk-state format). The store is
+	// refused as written by a newer version, never read or changed.
+	ErrStoreFormatNewer = errors.New("storage: store written by a newer format: use a newer binary")
 	// ErrCounterExhausted: a persisted counter would exceed 2^64-2
 	// (DESIGN 2.4). Nothing is written.
 	ErrCounterExhausted = errors.New("storage: v3 counter exhausted")
@@ -126,6 +130,9 @@ const (
 )
 
 var crc32cTable = crc32.MakeTable(crc32.Castagnoli)
+
+// chunkStateFormatKnownV3 is the newest chunk-state format this binary reads.
+const chunkStateFormatKnownV3 = 1
 
 // reservedRangesV3 are the [start, end) byte ranges that must be zero.
 var reservedRangesV3 = [][2]int{
@@ -211,6 +218,11 @@ func decodeSlotV3(b []byte, accept slotImplAcceptor) (descriptorV3, error) {
 	}
 	if f := le.Uint16(b[6:]); f != 0 {
 		return descriptorV3{}, fmt.Errorf("%w: slot flags %#x", errSuperblockInvalid, f)
+	}
+	// A newer store format is told apart before any check of its bytes: an
+	// intact slot of a newer version is not an invalid one.
+	if f := le.Uint16(b[306:]); f > chunkStateFormatKnownV3 {
+		return descriptorV3{}, fmt.Errorf("%w: chunk-state format %d, this binary knows %d", ErrStoreFormatNewer, f, chunkStateFormatKnownV3)
 	}
 	for _, r := range reservedRangesV3 {
 		if i := firstNonZero(b[r[0]:r[1]]); i >= 0 {
@@ -430,6 +442,9 @@ func selectSlotV3(a, b []byte, accept slotImplAcceptor) (descriptorV3, slotIDV3,
 	da, errA := decodeSlotV3(a, accept)
 	db, errB := decodeSlotV3(b, accept)
 	if errA != nil && errB != nil {
+		if errors.Is(errA, ErrStoreFormatNewer) || errors.Is(errB, ErrStoreFormatNewer) {
+			return descriptorV3{}, 0, fmt.Errorf("%w (A: %v; B: %v)", ErrStoreFormatNewer, errA, errB)
+		}
 		return descriptorV3{}, 0, fmt.Errorf("%w: neither descriptor slot is valid (A: %v; B: %v)",
 			errSuperblockInvalid, errA, errB)
 	}
