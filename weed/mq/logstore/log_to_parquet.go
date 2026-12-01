@@ -276,10 +276,11 @@ func writeLogFilesToParquet(filerClient filer_pb.FilerClient, partitionDir strin
 				return nil
 			}
 
-			if startTsNs == 0 {
+			// timestamps are not ordered across reloads, so take the extremes, not the ends
+			if startTsNs == 0 || entry.TsNs < startTsNs {
 				startTsNs = entry.TsNs
 			}
-			stopTsNs = entry.TsNs
+			stopTsNs = max(stopTsNs, entry.TsNs)
 
 			// write to parquet file
 			rowBuilder.Reset()

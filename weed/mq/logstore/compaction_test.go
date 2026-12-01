@@ -1,0 +1,225 @@
+package logstore
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"sort"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/seaweedfs/seaweedfs/weed/mq"
+	"github.com/seaweedfs/seaweedfs/weed/mq/schema"
+	"github.com/seaweedfs/seaweedfs/weed/mq/topic"
+	"github.com/seaweedfs/seaweedfs/weed/operation"
+	"github.com/seaweedfs/seaweedfs/weed/pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/mq_pb"
+	"github.com/seaweedfs/seaweedfs/weed/util"
+	"google.golang.org/grpc"
+	"google.golang.org/protobuf/encoding/protojson"
+	"google.golang.org/protobuf/proto"
+)
+
+// compactionFiler keeps a filer's entries and a volume server's blobs in memory,
+// enough to compact a partition and read the result back.
+type compactionFiler struct {
+	filer_pb.UnimplementedSeaweedFilerServer
+	mu      sync.Mutex
+	entries map[string]*filer_pb.Entry
+	blobs   map[string][]byte
+	nextKey int
+	volume  *httptest.Server
+}
+
+func (f *compactionFiler) volumeUrl() string { return strings.TrimPrefix(f.volume.URL, "http://") }
+
+func (f *compactionFiler) ListEntries(req *filer_pb.ListEntriesRequest, stream grpc.ServerStreamingServer[filer_pb.ListEntriesResponse]) error {
+	f.mu.Lock()
+	var children []*filer_pb.Entry
+	for path, entry := range f.entries {
+		if dir, _ := util.FullPath(path).DirAndName(); dir == req.Directory {
+			children = append(children, proto.Clone(entry).(*filer_pb.Entry))
+		}
+	}
+	f.mu.Unlock()
+	sort.Slice(children, func(i, j int) bool { return children[i].Name < children[j].Name })
+	for _, entry := range children {
+		if entry.Name < req.StartFromFileName || (!req.InclusiveStartFrom && entry.Name == req.StartFromFileName) {
+			continue
+		}
+		if err := stream.Send(&filer_pb.ListEntriesResponse{Entry: entry}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (f *compactionFiler) LookupDirectoryEntry(_ context.Context, req *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	entry, found := f.entries[string(util.NewFullPath(req.Directory, req.Name))]
+	if !found {
+		return nil, fmt.Errorf("%s/%s: %w", req.Directory, req.Name, filer_pb.ErrNotFound)
+	}
+	return &filer_pb.LookupDirectoryEntryResponse{Entry: proto.Clone(entry).(*filer_pb.Entry)}, nil
+}
+
+func (f *compactionFiler) CreateEntry(_ context.Context, req *filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.entries[string(util.NewFullPath(req.Directory, req.Entry.Name))] = proto.Clone(req.Entry).(*filer_pb.Entry)
+	return &filer_pb.CreateEntryResponse{}, nil
+}
+
+func (f *compactionFiler) AssignVolume(context.Context, *filer_pb.AssignVolumeRequest) (*filer_pb.AssignVolumeResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.nextKey++
+	return &filer_pb.AssignVolumeResponse{FileId: fmt.Sprintf("3,%x12345678", 0x100+f.nextKey), Location: &filer_pb.Location{Url: f.volumeUrl()}}, nil
+}
+
+func (f *compactionFiler) LookupVolume(_ context.Context, req *filer_pb.LookupVolumeRequest) (*filer_pb.LookupVolumeResponse, error) {
+	resp := &filer_pb.LookupVolumeResponse{LocationsMap: map[string]*filer_pb.Locations{}}
+	for _, vid := range req.VolumeIds {
+		resp.LocationsMap[vid] = &filer_pb.Locations{Locations: []*filer_pb.Location{{Url: f.volumeUrl()}}}
+	}
+	return resp, nil
+}
+
+func (f *compactionFiler) serveVolume(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodGet {
+		f.mu.Lock()
+		blob, found := f.blobs[r.URL.Path]
+		f.mu.Unlock()
+		if !found {
+			http.NotFound(w, r)
+			return
+		}
+		http.ServeContent(w, r, "", time.Time{}, bytes.NewReader(blob))
+		return
+	}
+	file, _, err := r.FormFile("file")
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	defer file.Close()
+	blob, _ := io.ReadAll(file)
+	f.mu.Lock()
+	f.blobs[r.URL.Path] = blob
+	f.mu.Unlock()
+	w.WriteHeader(http.StatusCreated)
+	fmt.Fprintf(w, `{"size":%d}`, len(blob))
+}
+
+func newCompactionFiler(t *testing.T) (*compactionFiler, listingFilerClient) {
+	f := &compactionFiler{entries: map[string]*filer_pb.Entry{}, blobs: map[string][]byte{}}
+	f.volume = httptest.NewServer(http.HandlerFunc(f.serveVolume))
+	t.Cleanup(f.volume.Close)
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := grpc.NewServer()
+	filer_pb.RegisterSeaweedFilerServer(server, f)
+	go server.Serve(listener)
+	t.Cleanup(server.Stop)
+	return f, listingFilerClient{address: pb.NewServerAddressWithGrpcPort(listener.Addr().String(), listener.Addr().(*net.TCPAddr).Port)}
+}
+
+var (
+	compactionTopic     = topic.NewTopic("test", "events")
+	compactionPartition = topic.Partition{RingSize: 2520, RangeStop: 2520, UnixTimeNs: 1}
+)
+
+// putTopicConf stores a schemaless topic's configuration.
+func (f *compactionFiler) putTopicConf(t *testing.T) {
+	conf, err := protojson.Marshal(&mq_pb.ConfigureTopicResponse{
+		MessageRecordType: schema.RecordTypeBegin().WithField(SW_COLUMN_NAME_VALUE, schema.TypeBytes).RecordTypeEnd(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.entries[compactionTopic.Dir()+"/topic.conf"] = &filer_pb.Entry{Name: "topic.conf", Content: conf, Attributes: &filer_pb.FuseAttributes{}}
+}
+
+// putLogFile stores a flushed window holding one message per timestamp, numbered from minOffset.
+func (f *compactionFiler) putLogFile(t *testing.T, start time.Time, minOffset int64, tsNs ...int64) {
+	var buf []byte
+	for i, ts := range tsNs {
+		offset := minOffset + int64(i)
+		data, err := proto.Marshal(&filer_pb.LogEntry{TsNs: ts, Key: []byte(fmt.Sprintf("k%d", offset)), Data: []byte(fmt.Sprintf("value-%d", offset)), Offset: offset})
+		if err != nil {
+			t.Fatal(err)
+		}
+		buf = binary.BigEndian.AppendUint32(buf, uint32(len(data)))
+		buf = append(buf, data...)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.nextKey++
+	fileId := fmt.Sprintf("3,%x12345678", f.nextKey)
+	f.blobs["/"+fileId] = buf
+	name := topic.LogFileName(start, minOffset)
+	f.entries[topic.PartitionDir(compactionTopic, compactionPartition)+"/"+name] = &filer_pb.Entry{
+		Name:       name,
+		Chunks:     []*filer_pb.FileChunk{{FileId: fileId, Size: uint64(len(buf))}},
+		Attributes: &filer_pb.FuseAttributes{Crtime: 1, Mtime: 1, FileSize: uint64(len(buf))},
+		Extended: map[string][]byte{
+			mq.ExtendedAttrOffsetMin: binary.BigEndian.AppendUint64(nil, uint64(minOffset)),
+			mq.ExtendedAttrOffsetMax: binary.BigEndian.AppendUint64(nil, uint64(minOffset+int64(len(tsNs))-1)),
+		},
+	}
+}
+
+func (f *compactionFiler) parquetFiles() (files []*filer_pb.Entry) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, entry := range f.entries {
+		if strings.HasSuffix(entry.Name, ".parquet") {
+			files = append(files, entry)
+		}
+	}
+	return files
+}
+
+// compactSchemaless compacts the test partition the way mq.topic.compact does for a schemaless topic.
+func compactSchemaless(t *testing.T, client listingFilerClient) {
+	recordType := schema.RecordTypeBegin().WithField(SW_COLUMN_NAME_VALUE, schema.TypeBytes).RecordTypeEnd()
+	recordType = schema.NewRecordTypeBuilder(recordType).
+		WithField(SW_COLUMN_NAME_TS, schema.TypeInt64).
+		WithField(SW_COLUMN_NAME_KEY, schema.TypeBytes).
+		RecordTypeEnd()
+	if err := compactTopicPartitionDir(client, compactionTopic.Name, topic.PartitionDir(compactionTopic, compactionPartition), 0, recordType, &operation.StoragePreference{}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Timestamps are not ordered across reloads, so a parquet file records the
+// lowest and highest of its rows, not its first and last.
+func TestCompactionRecordsTheTimestampRangeOfAllRows(t *testing.T) {
+	f, client := newCompactionFiler(t)
+	f.putTopicConf(t)
+	base := time.Date(2026, 11, 30, 10, 0, 0, 0, time.UTC)
+	f.putLogFile(t, base, 0, base.Add(5*time.Second).UnixNano(), base.Add(9*time.Second).UnixNano())
+	f.putLogFile(t, base.Add(time.Second), 2, base.Add(time.Second).UnixNano(), base.Add(7*time.Second).UnixNano())
+	compactSchemaless(t, client)
+
+	files := f.parquetFiles()
+	if len(files) != 1 {
+		t.Fatalf("%d parquet files, want 1", len(files))
+	}
+	tsMin := int64(binary.BigEndian.Uint64(files[0].Extended[mq.ExtendedAttrTimestampMin]))
+	tsMax := int64(binary.BigEndian.Uint64(files[0].Extended[mq.ExtendedAttrTimestampMax]))
+	if tsMin != base.Add(time.Second).UnixNano() || tsMax != base.Add(9*time.Second).UnixNano() {
+		t.Errorf("timestamp range %v..%v, want %v..%v", time.Unix(0, tsMin).UTC(), time.Unix(0, tsMax).UTC(), base.Add(time.Second), base.Add(9*time.Second))
+	}
+}
