@@ -77,26 +77,31 @@ func defaultBundleUnits(ctx context.Context) (bundleStrings, error) {
 
 func (b *logBundle) collectLocal(ctx context.Context, units, pids []string) {
 	if len(units) == 0 && len(pids) == 0 {
-		b.add("startup-flags.json", nil, errors.New("no service unit or local process selected"))
+		b.addSource("startup-flags.json", nil, errors.New("no service unit or local process selected"), true)
 	}
 	for i, u := range units {
 		flags, err := bundleCommand(ctx, "systemctl", "show", "--property=ExecStart", "--value", "--", u)
-		b.add(fmt.Sprintf("unit-%03d-flags.txt", i+1), flags, err)
-		raw, err := bundleCommand(ctx, "journalctl", "--no-pager", "--utc", "--output=short-iso-precise", "--since="+b.Since.UTC().Format("2006-01-02 15:04:05.000000 UTC"), "--until="+b.Until.UTC().Format("2006-01-02 15:04:05.000000 UTC"), "--unit="+u)
+		b.addCommand(fmt.Sprintf("unit-%03d-flags.txt", i+1), flags, err, err)
+		raw, cmdErr := bundleCommand(ctx, "journalctl", "--no-pager", "--utc", "--output=short-iso-precise", "--since="+b.Since.UTC().Format("2006-01-02 15:04:05.000000 UTC"), "--until="+b.Until.UTC().Format("2006-01-02 15:04:05.000000 UTC"), "--unit="+u)
 		b.discover(raw)
+		err = cmdErr
 		if err == nil {
+			// The whole output was discovered: a window with no records is
+			// only unavailable, not unproven.
 			raw, err = recentBundleLog(raw, b.Since, b.Until)
 		}
-		b.add(fmt.Sprintf("unit-%03d.log", i+1), raw, err)
+		b.addCommand(fmt.Sprintf("unit-%03d.log", i+1), raw, cmdErr, err)
 	}
 	for i, pid := range pids {
 		var raw []byte
 		var err error
+		gone := false // the process does not exist: nothing to discover
 		if runtime.GOOS != "linux" {
 			err = errors.New("process startup arguments require this Linux host")
 		} else {
 			f, e := os.Open("/proc/" + pid + "/cmdline")
 			err = e
+			gone = errors.Is(e, os.ErrNotExist)
 			if err == nil {
 				raw, err = io.ReadAll(io.LimitReader(f, bundleSourceLimit+1))
 				f.Close()
@@ -113,9 +118,16 @@ func (b *logBundle) collectLocal(ctx context.Context, units, pids []string) {
 		if err == nil {
 			data, err = json.Marshal(strings.Split(strings.TrimRight(string(raw), "\x00"), "\x00"))
 		}
+		name := fmt.Sprintf("process-%03d-flags.json", i+1)
+		// A process that is gone, or an empty command line (a kernel thread),
+		// holds nothing to discover; any other failure left the arguments
+		// unread (over the bound, unreadable, not this Linux host).
+		if err != nil && !gone && !(len(raw) == 0 && err.Error() == "process has no startup arguments") {
+			b.unproven(name)
+		}
 		if err != nil {
 			err = errors.New("process startup arguments unavailable")
 		}
-		b.add(fmt.Sprintf("process-%03d-flags.json", i+1), data, err)
+		b.addSource(name, data, err, true)
 	}
 }

@@ -87,6 +87,8 @@ Local file acquisition is supported on Linux and Windows; other platforms mark
 selected files unavailable. Structured JSON keeps exact integer values.
 The shell timeout bounds status and journal collection; the reused store command's
 name resolution and reads share the same deadline. No unbounded subprocess output is buffered.
+Each `-log-file` is read whole for credential discovery whatever the timeout has left
+(each is bounded at 4 MiB, at most 32 sources); a missing file is only unavailable.
 
 ## Credential handling
 
@@ -94,6 +96,11 @@ All retained source data stays in bounded memory until credential discovery
 finishes. Bounded log inputs are scanned before the time filter; credentials in
 sources omitted by the aggregate artifact budget still teach redaction of their
 repeats. A discovery scan that exhausts its match bound refuses all output.
+**Redaction not proven:** when a declared source (`-log-file`, `-unit`, `-pid`) was not
+read whole for discovery (cut by the timeout, over its bound, not text, a link or pipe,
+unreadable, a failed or truncated command), the bundle holds only `manifest.json`
+(`"redaction": "not_proven"`, the sources named in `skipped`, fixed diagnostics only),
+and the command prints `incomplete: redaction not proven` and exits 3.
 Only sanitized artifacts are written; raw sources are never staged in the bundle.
 The same boundary sanitizes structured status, startup arguments, logs and
 manifest errors. Sensitive key/value and flag names include password, token,
