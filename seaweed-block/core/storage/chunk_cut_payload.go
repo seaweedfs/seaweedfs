@@ -61,6 +61,7 @@ func (l *chunkLayerImpl) streamCutPayloads(ctx context.Context, batch []uint64, 
 		work := cutObservation(ctx)
 		if work != nil {
 			work.compared.Add(1)
+			work.progressed()
 		}
 		ref, had := head.Chunks[c.idx]
 		if !c.zero && !(had && ref.SHA256 == c.sum && !l.owning(c.idx)) {
@@ -79,6 +80,9 @@ func (l *chunkLayerImpl) streamCutPayloads(ctx context.Context, batch []uint64, 
 			}
 			if staging {
 				work.staged.Add(1)
+			}
+			if c.key != "" || staging {
+				work.progressed()
 			}
 		}
 		l.rememberPayload(c, head.Gen, staging)

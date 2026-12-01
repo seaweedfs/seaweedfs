@@ -99,7 +99,7 @@ func (p *Publisher) VolumeAuthorityLine(volumeID string) (AuthorityBasis, bool) 
 func (p *Publisher) volumeLineLocked(volumeID string) (AuthorityBasis, bool) {
 	var best AuthorityBasis
 	any := false
-	for k, st := range p.state {
+	for k, st := range p.volumeStateLocked(volumeID) {
 		if !st.present || k.volumeID != volumeID {
 			continue
 		}

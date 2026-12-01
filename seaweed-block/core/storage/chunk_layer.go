@@ -817,7 +817,19 @@ func (l *chunkLayerImpl) fillOnce(ctx context.Context, idx, gen uint64, ref chun
 	l.stMu.Lock()
 	version := l.chunkVersion(idx)
 	l.stMu.Unlock()
+	// The host's fetch cap: one slot held across the remote read only, not
+	// the install. Its wait is bounded by ctx, a context error that the
+	// hydration path answers as pending.
+	release := func() {}
+	if fb, ok := l.cfg.Budget.(BudgetFetch); ok {
+		r, err := fb.HoldFetch(ctx, fmt.Sprintf("%s/%d", l.cfg.VolumeID, idx))
+		if err != nil {
+			return false, fmt.Errorf("storage: chunk %d fetch slot: %w", idx, err)
+		}
+		release = r
+	}
 	data, err := l.remote.Get(ctx, ref.Key)
+	release()
 	if err != nil {
 		return false, fmt.Errorf("storage: chunk %d fetch: %w", idx, err)
 	}
@@ -1225,6 +1237,8 @@ func (l *chunkLayerImpl) captureLocked(ctx context.Context, detach bool) (res ch
 			return chunkCutResult{}, fmt.Errorf("%w: budget admission: %w", errChunkCaptureRefused, admitErr)
 		}
 		budget = &cutBudgetReservation{budget: host, ticket: ticket, ctx: ctx}
+		work.progress = budgetProgress(host, ticket)
+		work.yield = budgetYield(host, ticket)
 		defer func() {
 			if err != nil {
 				err = errors.Join(err, context.Cause(budgetCtx))
@@ -1511,6 +1525,7 @@ func (l *chunkLayerImpl) captureLocked(ctx context.Context, detach bool) (res ch
 		err := l.putCapturedWith(ctx, u.key, u.c.data, func(ctx context.Context) error { return put(ctx, i, u.key, u.c.data) })
 		if err == nil {
 			work.uploaded.Add(1)
+			work.progressed()
 		}
 		return err
 	}); err != nil {
@@ -2294,6 +2309,8 @@ func (l *chunkLayerImpl) recordCut(r chunkCutResult, st chunkCutStats, err error
 		reason = "fenced"
 	case errors.Is(err, errChunkLayerDetached):
 		reason = "detached"
+	case errors.Is(err, ErrCutYielded):
+		l.stats.CutsYielded++ // its own outcome: never a failed cut
 	default:
 		l.stats.CutsFailed++
 		l.noteCutFailureLocked(err, abortReason)
@@ -2494,6 +2511,11 @@ func (l *chunkLayerImpl) stage(ctx context.Context, st *chunkCutStats, spillCap 
 		st.StagedChunks += len(batch)
 		if hook := l.testAfterStageHook; hook != nil {
 			hook(round)
+		}
+		// A batch boundary: a long hold gives its slot to a waiting cut here,
+		// keeping what it staged (its next attempt stages only the rest).
+		if cutObservation(ctx).shouldYield() {
+			return nil, ErrCutYielded
 		}
 	}
 	return staged, nil

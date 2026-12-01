@@ -7,7 +7,7 @@ import (
 )
 
 // revokingBudget admits every cut and keeps its abort, so the test can
-// revoke the cut's host budget the way the limiter does at MaxHold.
+// revoke the cut's host budget the way the limiter does when its no-progress window passes.
 type revokingBudget struct{ abort func(error) }
 
 func (b *revokingBudget) Admit(_ context.Context, _ int64, abort func(error)) (uint64, error) {
@@ -33,7 +33,7 @@ type revokeAfterRemote struct {
 
 func (r *revokeAfterRemote) Put(ctx context.Context, key string, b []byte) error {
 	if r.after >= 0 && r.completed == r.after {
-		r.budget.abort(errors.New("test: cut held its host slot past MaxHold"))
+		r.budget.abort(errors.New("test: cut held its host slot past its no-progress window"))
 		<-ctx.Done()
 		return context.Cause(ctx)
 	}
@@ -49,7 +49,7 @@ func (r *revokeAfterRemote) Put(ctx context.Context, key string, b []byte) error
 	return nil
 }
 
-// A cut whose host budget is revoked mid-upload (MaxHold) keeps the
+// A cut whose host budget is revoked mid-upload (no progress within its window) keeps the
 // chunks it already uploaded: the next cut uploads only the rest, fewer
 // bytes than the whole dirty set, and retransmits nothing.
 func TestCutRevokedMidUploadKeepsItsUploads(t *testing.T) {

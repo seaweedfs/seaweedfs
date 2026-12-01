@@ -15,6 +15,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 )
@@ -24,6 +25,8 @@ type w4WeedCluster struct {
 	dir                          string
 	weed                         string
 	procs                        map[string]*w4WeedProc
+	reported                     sync.Once // its one failure report (registerWeedReport)
+	discarded                    bool      // a failed start attempt, already reported
 }
 
 // testListenHost is the address the test harness binds and advertises for
@@ -165,10 +168,11 @@ func startWorkspaceWeedWith(t *testing.T, dir string, o w4WeedOpts) *w4WeedClust
 		if err == nil {
 			return c
 		}
+		// The evidence is taken now, before the servers are stopped.
 		if attempt >= starts {
-			t.Fatalf("cluster did not start (start %d of %d): %v", attempt, starts, err)
+			t.Fatal(weedStartFailure(attempt, starts, err, c.servers()))
 		}
-		t.Logf("weed start %d did not start (%v): master %s, filer %s; starting again on fresh ports", attempt, err, c.master, c.filerGRPC)
+		t.Logf("master %s, filer %s; starting again on fresh ports: %s", c.master, c.filerGRPC, weedStartFailure(attempt, starts, err, c.servers()))
 		c.discard(t)
 	}
 }
@@ -177,6 +181,7 @@ func startWorkspaceWeedWith(t *testing.T, dir string, o w4WeedOpts) *w4WeedClust
 // log tail; its own cleanups then find the processes already gone.
 func (c *w4WeedCluster) discard(t *testing.T) {
 	t.Helper()
+	c.discarded = true
 	for name, p := range c.procs {
 		if !c.stopProcWithin(name, 5*time.Second) {
 			t.Errorf("weed %s did not exit after kill", name)
@@ -224,6 +229,7 @@ func startWorkspaceWeedOnce(t *testing.T, dir, weed string, o w4WeedOpts) (*w4We
 				t.Logf("---- %s log tail ----\n%s", name, b)
 			}
 		})
+		registerWeedReport(t, &c.reported, func() bool { return c.discarded }, c.servers)
 	}
 	for _, d := range []string{"m", "v", "f"} {
 		if err := os.MkdirAll(filepath.Join(dir, d), 0o755); err != nil {
@@ -278,6 +284,7 @@ type w4WeedProc struct {
 	log  *os.File
 	cmd  *exec.Cmd
 	done chan struct{}
+	exit *error // this start's exit status, set before done closes (a fresh one per start)
 }
 
 func (c *w4WeedCluster) startProc(t *testing.T, name string, args ...string) {
@@ -297,8 +304,28 @@ func (c *w4WeedCluster) startProc(t *testing.T, name string, args ...string) {
 	if err := cmd.Start(); err != nil {
 		t.Fatalf("start %s: %v", name, err)
 	}
-	p.cmd, p.done = cmd, make(chan struct{})
-	go func(done chan struct{}) { _ = cmd.Wait(); close(done) }(p.done)
+	p.cmd, p.done, p.exit = cmd, make(chan struct{}), new(error)
+	go func(done chan struct{}, exit *error) { *exit = cmd.Wait(); close(done) }(p.done, p.exit)
+}
+
+// servers is the cluster's servers for weedState and weedFailureReport.
+func (c *w4WeedCluster) servers() []weedServer {
+	out := make([]weedServer, 0, len(c.procs))
+	for name, p := range c.procs {
+		s := weedServer{name: name, log: p.log.Name()}
+		if p.done == nil { // its launch failed: it never ran
+			s.exited, s.err = true, fmt.Errorf("not started")
+			out = append(out, s)
+			continue
+		}
+		select {
+		case <-p.done:
+			s.exited, s.err = true, *p.exit
+		default:
+		}
+		out = append(out, s)
+	}
+	return out
 }
 
 // stopProcWithin kills name's current process and reports whether it exited.

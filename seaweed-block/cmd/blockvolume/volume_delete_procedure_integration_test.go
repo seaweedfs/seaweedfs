@@ -35,7 +35,8 @@ func (env *handoffEnv) deletePastPrintedHorizon(t *testing.T, volume, request st
 			"--chunk-filer", env.cluster.filerGRPC, "--chunk-path", env.chunkPath,
 			"--master", env.h.masterAddr, "--request-id", request)
 		if err != nil {
-			t.Fatalf("volume-delete %s: %v", volume, err)
+			// a kill by the deadline below: name the store the delete waits on
+			t.Fatalf("volume-delete %s: %v (its object store: weed %s)", volume, err, weedState(env.cluster.servers()))
 		}
 		return out, errOut, code
 	}
@@ -59,7 +60,7 @@ func (env *handoffEnv) deletePastPrintedHorizon(t *testing.T, volume, request st
 	for {
 		select {
 		case <-ctx.Done():
-			t.Fatalf("delete did not resolve by original horizon + 5s: %s %s", out, errOut)
+			t.Fatalf("delete did not resolve by original horizon + 5s (its object store: weed %s): %s %s", weedState(env.cluster.servers()), out, errOut)
 		case <-timer.C:
 		}
 		out, errOut, code = call(ctx)
