@@ -361,6 +361,33 @@ func TestForwarderResumesFromTheStoredOffset(t *testing.T) {
 	waitForRecords(t, s.hook, sequence(6, 13))
 }
 
+func TestForwarderSkipsRecordsThatCanNeverBeDelivered(t *testing.T) {
+	s := newForwarderSetup(t)
+	s.broker.appendRecords("a", "unrenderable", "b")
+	s.broker.mu.Lock()
+	s.broker.appendLocked(0, []byte(`{"Records":[]}`)) // not a RecordValue
+	s.broker.mu.Unlock()
+	s.broker.appendRecords("c")
+	skipped := func(reason string) float64 {
+		return testutil.ToFloat64(stats.S3NotificationSkippedCounter.WithLabelValues("poison", reason))
+	}
+	unrenderableBefore, undecodableBefore := skipped("unrenderable"), skipped("undecodable")
+	retriesBefore := testutil.ToFloat64(stats.S3NotificationSendRetriesCounter.WithLabelValues("poison"))
+	s.forwarder(t, "gw1").Sync(s.registry(t, "poison"))
+
+	waitForRecords(t, s.hook, []string{"a", "b", "c"})
+	waitUntil(t, "offset 5 stored", func() bool { return s.positions.get(0).Value == 5 })
+	if got := skipped("unrenderable") - unrenderableBefore; got != 1 {
+		t.Fatalf("skipped %v unrenderable records, want 1", got)
+	}
+	if got := skipped("undecodable") - undecodableBefore; got != 1 {
+		t.Fatalf("skipped %v undecodable records, want 1", got)
+	}
+	if got := testutil.ToFloat64(stats.S3NotificationSendRetriesCounter.WithLabelValues("poison")) - retriesBefore; got != 0 {
+		t.Fatalf("%v send retries for a record that cannot render", got)
+	}
+}
+
 func TestForwarderRetriesFailedFetches(t *testing.T) {
 	s := newForwarderSetup(t)
 	s.broker.appendRecords("a")

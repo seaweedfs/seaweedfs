@@ -954,6 +954,14 @@ var (
 			Help:      "Bucket event records retention removed from a target's topic before they were delivered.",
 		}, []string{"target"})
 
+	S3NotificationSkippedCounter = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: Namespace,
+			Subsystem: subsystemS3,
+			Name:      "notification_skipped_records_total",
+			Help:      "Bucket event records a forwarder skipped because they cannot be decoded or rendered.",
+		}, []string{"target", "reason"})
+
 	S3NotificationLagGauge = prometheus.NewGaugeVec(
 		prometheus.GaugeOpts{
 			Namespace: Namespace,
@@ -1331,6 +1339,7 @@ func init() {
 	Gather.MustRegister(S3NotificationDeliveredCounter)
 	Gather.MustRegister(S3NotificationSendRetriesCounter)
 	Gather.MustRegister(S3NotificationRetentionGapCounter)
+	Gather.MustRegister(S3NotificationSkippedCounter)
 	Gather.MustRegister(S3NotificationLagGauge)
 	Gather.MustRegister(S3BucketSizeBytesGauge)
 	Gather.MustRegister(S3BucketPhysicalSizeBytesGauge)

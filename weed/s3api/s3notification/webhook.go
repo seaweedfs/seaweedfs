@@ -22,7 +22,8 @@ const (
 )
 
 // destination delivers a batch of records in order; nil means the
-// destination took all of them.
+// destination took all of them, and an *unrenderableError names records it
+// never will.
 type destination interface {
 	Send(ctx context.Context, records []*schema_pb.RecordValue) error
 }
@@ -89,32 +90,60 @@ func (w *webhook) Send(ctx context.Context, records []*schema_pb.RecordValue) er
 	} else if netguard.IsMetadataHost(u.Hostname()) {
 		return fmt.Errorf("endpoint %s targets the instance metadata service", u.Hostname())
 	}
+	// render everything before posting anything, so dropping an unrenderable
+	// record and sending the rest again does not repeat a body
+	var bodies [][]byte
+	unrenderable := &unrenderableError{}
+	renderRun := func(start, end int) {
+		if start == end {
+			return
+		}
+		if body, err := w.render(records[start:end]); err == nil {
+			bodies = append(bodies, body)
+			return
+		}
+		for i := start; i < end; i++ {
+			body, err := w.render(records[i : i+1])
+			if err != nil {
+				unrenderable.indexes = append(unrenderable.indexes, i)
+				unrenderable.err = err
+				continue
+			}
+			bodies = append(bodies, body)
+		}
+	}
 	start := 0
 	for i, r := range records {
-		if !rendersAlone(r) {
-			continue
+		if rendersAlone(r) {
+			renderRun(start, i)
+			renderRun(i, i+1)
+			start = i + 1
 		}
-		if err := w.postRecords(ctx, records[start:i]); err != nil {
-			return err
-		}
-		if err := w.postRecords(ctx, records[i:i+1]); err != nil {
-			return err
-		}
-		start = i + 1
 	}
-	return w.postRecords(ctx, records[start:])
+	renderRun(start, len(records))
+	if len(unrenderable.indexes) > 0 {
+		return unrenderable
+	}
+	for _, body := range bodies {
+		if err := w.post(ctx, body); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
-func (w *webhook) postRecords(ctx context.Context, records []*schema_pb.RecordValue) error {
-	if len(records) == 0 {
-		return nil
-	}
-	body, err := w.render(records)
-	if err != nil {
-		return fmt.Errorf("render %d records: %w", len(records), err)
-	}
-	return w.post(ctx, body)
+// unrenderableError names the records of a batch that cannot be rendered, so
+// sending them again cannot succeed.
+type unrenderableError struct {
+	indexes []int // into the batch given to Send
+	err     error
 }
+
+func (e *unrenderableError) Error() string {
+	return fmt.Sprintf("%d records cannot be rendered: %v", len(e.indexes), e.err)
+}
+
+func (e *unrenderableError) Unwrap() error { return e.err }
 
 func (w *webhook) post(ctx context.Context, body []byte) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, w.endpoint, bytes.NewReader(body))

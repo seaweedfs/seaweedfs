@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -142,11 +143,17 @@ func TestWebhookPostsOneBodyPerBatch(t *testing.T) {
 	}
 }
 
-func TestWebhookDoesNotPostWhatItCannotRender(t *testing.T) {
+func TestWebhookNamesTheRecordsItCannotRenderAndPostsNothing(t *testing.T) {
 	server := newWebhookServer(t)
-	err := newWebhook(webhookTarget(server.URL)).Send(context.Background(), []*schema_pb.RecordValue{namedRecord("unrenderable")})
-	if err == nil || server.attempts() != 0 {
-		t.Fatalf("send of an unrenderable record: %v after %d posts", err, server.attempts())
+	err := newWebhook(webhookTarget(server.URL)).Send(context.Background(), []*schema_pb.RecordValue{
+		namedRecord("a"), namedRecord("test-event"), namedRecord("b"), namedRecord("unrenderable"), namedRecord("c"),
+	})
+	var unrenderable *unrenderableError
+	if !errors.As(err, &unrenderable) || fmt.Sprint(unrenderable.indexes) != "[3]" {
+		t.Fatalf("send with an unrenderable record: %v", err)
+	}
+	if n := server.attempts(); n != 0 {
+		t.Fatalf("%d posts before the batch was known to render", n)
 	}
 }
 

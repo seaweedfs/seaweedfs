@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -352,7 +353,7 @@ func (tf *targetForwarder) forward(ctx context.Context, lock forwarderLock, p *f
 		}
 		b.reset()
 		stored = true
-		records, advance := fetchedBatch(tf.name, resp, next)
+		records, offsets, advance := tf.fetchedBatch(resp, next)
 		tf.setLag(p.partition, resp.HighWaterMark-next)
 		if len(records) == 0 {
 			if advance > next {
@@ -369,7 +370,7 @@ func (tf *targetForwarder) forward(ctx context.Context, lock forwarderLock, p *f
 			}
 			continue
 		}
-		if !tf.deliver(ctx, lock, records) {
+		if !tf.deliver(ctx, lock, records, offsets) {
 			return nil
 		}
 		next = advance
@@ -382,9 +383,10 @@ func (tf *targetForwarder) forward(ctx context.Context, lock forwarderLock, p *f
 }
 
 // fetchedBatch decodes the records of resp at or after next, in offset order,
-// and returns the offset after them. A message the log could not place has no
-// offset and is skipped; one that does not decode could never be delivered.
-func fetchedBatch(target string, resp *mq_pb.FetchMessageResponse, next int64) (records []*schema_pb.RecordValue, advance int64) {
+// with their offsets, and returns the offset after them. A message the log
+// could not place has no offset and is skipped; one that does not decode
+// could never be delivered.
+func (tf *targetForwarder) fetchedBatch(resp *mq_pb.FetchMessageResponse, next int64) (records []*schema_pb.RecordValue, offsets []int64, advance int64) {
 	advance = max(resp.NextOffset, next)
 	for i, m := range resp.Messages {
 		at := next + int64(i) // brokers that predate DataMessage.Offset leave it unset
@@ -397,12 +399,20 @@ func fetchedBatch(target string, resp *mq_pb.FetchMessageResponse, next int64) (
 		advance = max(advance, at+1)
 		record := &schema_pb.RecordValue{}
 		if err := proto.Unmarshal(m.Value, record); err != nil {
-			glog.Warningf("notification target %s: skipping offset %d: %v", target, at, err)
+			tf.skip(at, "undecodable", err)
 			continue
 		}
 		records = append(records, record)
+		offsets = append(offsets, at)
 	}
-	return records, advance
+	return records, offsets, advance
+}
+
+// skip counts a record that can never be delivered; it is seen once, as the
+// offset moves past it.
+func (tf *targetForwarder) skip(at int64, reason string, err error) {
+	stats.S3NotificationSkippedCounter.WithLabelValues(tf.name, reason).Inc()
+	glog.Warningf("notification target %s: skipping %s record at offset %d: %v", tf.name, reason, at, err)
 }
 
 // claim reads the partition's stored offset and stores it back under this
@@ -471,13 +481,27 @@ func (tf *targetForwarder) save(ctx context.Context, partition topic.Partition, 
 	}
 }
 
-// deliver sends records until the destination takes them, retrying every
-// failure, a refusal included: a 401 is an operator fix away from succeeding.
+// deliver sends records, found at offsets, until the destination takes them,
+// retrying every failed send, a refusal included: a 401 is an operator fix
+// away from succeeding. A record that cannot be rendered is skipped instead.
 // It reports false when ctx ends or the lock is lost first.
-func (tf *targetForwarder) deliver(ctx context.Context, lock forwarderLock, records []*schema_pb.RecordValue) bool {
+func (tf *targetForwarder) deliver(ctx context.Context, lock forwarderLock, records []*schema_pb.RecordValue, offsets []int64) bool {
 	b := tf.backoff()
-	for {
+	for len(records) > 0 {
 		err := tf.settings().dest.Send(ctx, records)
+		var unrenderable *unrenderableError
+		if errors.As(err, &unrenderable) {
+			keptRecords, keptOffsets := records[:0:0], offsets[:0:0]
+			for i := range records {
+				if slices.Contains(unrenderable.indexes, i) {
+					tf.skip(offsets[i], "unrenderable", unrenderable.err)
+					continue
+				}
+				keptRecords, keptOffsets = append(keptRecords, records[i]), append(keptOffsets, offsets[i])
+			}
+			records, offsets = keptRecords, keptOffsets
+			continue
+		}
 		if err == nil {
 			stats.S3NotificationDeliveredCounter.WithLabelValues(tf.name).Add(float64(len(records)))
 			return true
@@ -493,6 +517,7 @@ func (tf *targetForwarder) deliver(ctx context.Context, lock forwarderLock, reco
 			return false
 		}
 	}
+	return true
 }
 
 func (tf *targetForwarder) fetch(ctx context.Context, p *forwardPartition, next int64) (resp *mq_pb.FetchMessageResponse, err error) {
