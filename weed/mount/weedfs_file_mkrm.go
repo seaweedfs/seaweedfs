@@ -660,6 +660,7 @@ func (wfs *WFS) truncateEntry(ctx context.Context, entryFullPath util.FullPath, 
 		next.Content = nil
 		next.Chunks = nil
 		next.Attributes.FileSize = 0
+		next.Attributes.Md5 = nil
 		clearS3Encryption(next)
 		truncNow := time.Now()
 		next.Attributes.Mtime = truncNow.Unix()

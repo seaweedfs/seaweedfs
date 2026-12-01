@@ -213,6 +213,7 @@ func (wfs *WFS) CopyFileRange(cancel <-chan struct{}, in *fuse.CopyFileRangeIn) 
 		totalCopied+int64(in.OffOut),
 		int64(fhOut.entry.Attributes.FileSize),
 	))
+	fhOut.entry.Attributes.Md5 = nil
 	fhOut.dirtyMetadata = true
 
 	written = uint32(totalCopied)
