@@ -912,7 +912,8 @@ impl DiskLocation {
             return;
         }
         let used = total.saturating_sub(free);
-        let is_low = self.min_free_space.is_low(free, total);
+        let was_low = self.is_disk_space_low.load(Ordering::Relaxed);
+        let is_low = self.min_free_space.is_low_from(was_low, free, total);
         self.is_disk_space_low.store(is_low, Ordering::Relaxed);
         // Go's DiskLocation.AvailableSpace counts only free space above the
         // -volume.minFreeSpace floor, so space checks stay above it too.
@@ -1699,6 +1700,42 @@ mod tests {
         .unwrap();
         loc.check_disk_space();
         assert_eq!(loc.available_space.load(Ordering::Relaxed), 0);
+    }
+
+    // Mirrors Go's DiskLocation.updateDiskSpaceLow: a location that went low
+    // stays low until free space clears the floor by the release margin.
+    #[test]
+    fn test_check_disk_space_holds_low_until_free_space_clears_margin() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().to_str().unwrap();
+        let (total, free) = get_disk_stats(dir);
+        assert!(total > 0 && free > total / 50, "test disk too full");
+        let new_loc = |floor: u64| {
+            DiskLocation::new(
+                dir,
+                dir,
+                0,
+                DiskType::HardDrive,
+                MinFreeSpace::Bytes(floor),
+                Vec::new(),
+            )
+            .unwrap()
+        };
+
+        let just_above = new_loc(free - total / 200);
+        just_above.check_disk_space();
+        assert!(!just_above.is_disk_space_low.load(Ordering::Relaxed));
+        just_above.is_disk_space_low.store(true, Ordering::Relaxed);
+        just_above.check_disk_space();
+        assert!(
+            just_above.is_disk_space_low.load(Ordering::Relaxed),
+            "a low location cleared within the release margin"
+        );
+
+        let clear = new_loc(free - total / 50);
+        clear.is_disk_space_low.store(true, Ordering::Relaxed);
+        clear.check_disk_space();
+        assert!(!clear.is_disk_space_low.load(Ordering::Relaxed));
     }
 
     // Mirrors Go's CheckDiskSpace pending subtraction: an in-flight copy's
