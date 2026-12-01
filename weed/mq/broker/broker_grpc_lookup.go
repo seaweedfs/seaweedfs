@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"time"
 
@@ -107,9 +108,6 @@ func (b *MessageQueueBroker) ListTopics(ctx context.Context, request *mq_pb.List
 	return ret, nil
 }
 
-// topicListLimit is how many entries one listing of the topics directory returns.
-const topicListLimit = 1000
-
 // listStoredTopics lists the topics that have a topic.conf. It lists all it can and
 // reports every listing or lookup that failed, so a sweep over it knows whether it
 // saw every topic.
@@ -151,7 +149,7 @@ func listSubdirectories(ctx context.Context, client filer_pb.SeaweedFilerClient,
 			names = append(names, entry.Name)
 		}
 		return nil
-	}, "", false, topicListLimit)
+	}, "", false, math.MaxInt32) // the filer pages through the directory itself
 	if err != nil {
 		return nil, fmt.Errorf("list %s: %w", dir, err)
 	}

@@ -656,3 +656,27 @@ func TestJoinStaysPendingWhenTopicsCannotBeListed(t *testing.T) {
 		t.Fatalf("stored assignment %v, want follower %s at epoch 2", got, followerAddr)
 	}
 }
+
+// Namespaces and topics past the first page of a listing are swept too.
+func TestStoredTopicsAreListedPastOnePage(t *testing.T) {
+	f, balancer := newFencingFiler(t)
+	const page = 1000
+	for i := range page + 1 {
+		name := fmt.Sprintf("n%04d", i)
+		f.put("/topics/"+name, &filer_pb.Entry{Name: name, IsDirectory: true})
+	}
+	f.put("/topics/zz", &filer_pb.Entry{Name: "zz", IsDirectory: true})
+	for i := range page + 1 {
+		st := topic.NewTopic("zz", fmt.Sprintf("t%04d", i))
+		f.put(st.Dir(), &filer_pb.Entry{Name: st.Name, IsDirectory: true})
+		f.put(st.Dir()+"/topic.conf", &filer_pb.Entry{Name: "topic.conf", Attributes: &filer_pb.FuseAttributes{}})
+	}
+
+	topics, err := balancer.listStoredTopics(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(topics) != page+1 {
+		t.Fatalf("listed %d topics, want %d", len(topics), page+1)
+	}
+}
