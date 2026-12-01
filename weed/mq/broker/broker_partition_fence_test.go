@@ -41,14 +41,21 @@ type fencingFiler struct {
 	failMutations int
 	// lookups answer from these entries, as a filer that has not caught up with the owner does
 	lagging map[string]*filer_pb.Entry
+	// lookups wait for their caller to give up, as a stalled filer does
+	stalled bool
 	// runs under the lock before a transaction applies, to interleave another writer
 	beforeApply func()
 	volume      *httptest.Server
 	uploads     atomic.Int32
 }
 
-func (f *fencingFiler) LookupDirectoryEntry(_ context.Context, req *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
+func (f *fencingFiler) LookupDirectoryEntry(ctx context.Context, req *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
 	f.mu.Lock()
+	if f.stalled {
+		f.mu.Unlock()
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
 	defer f.mu.Unlock()
 	entries := f.entries
 	if f.lagging != nil {
@@ -270,5 +277,26 @@ func TestTakeFenceLosingTheRace(t *testing.T) {
 	}
 	if _, err := b.takePartitionFence(context.Background(), fenceTestTopic, fenceTestPartition, 1); !errors.Is(err, errFenceLost) {
 		t.Fatalf("took a fence another broker wrote first: %v", err)
+	}
+}
+
+func TestTakeFenceGivesUpOnAStalledFiler(t *testing.T) {
+	f, b := newFencingFiler(t)
+	f.stalled = true
+	defer func(timeout time.Duration) { fenceTakeTimeout = timeout }(fenceTakeTimeout)
+	fenceTakeTimeout = 100 * time.Millisecond
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := b.newLeaderPartition(fenceTestTopic, fenceTestPartition, 1)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("took a fence through a stalled filer")
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("fence take waited on a stalled filer")
 	}
 }

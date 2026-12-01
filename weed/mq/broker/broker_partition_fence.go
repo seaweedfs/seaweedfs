@@ -24,10 +24,15 @@ var (
 	errTransactionFailed = errors.New("transaction failed")
 )
 
+// fenceTakeTimeout bounds the filer calls a fence take makes while holding accessLock.
+var fenceTakeTimeout = 10 * time.Second
+
 // newLeaderPartition takes the partition's fence for epoch before anything reads
 // the partition's files, so a previous leader can no longer add to them.
 func (b *MessageQueueBroker) newLeaderPartition(t topic.Topic, partition topic.Partition, epoch int64) (*topic.LocalPartition, error) {
-	fence, err := b.takePartitionFence(context.Background(), t, partition, epoch)
+	ctx, cancel := context.WithTimeout(context.Background(), fenceTakeTimeout)
+	defer cancel()
+	fence, err := b.takePartitionFence(ctx, t, partition, epoch)
 	if err != nil {
 		return nil, fmt.Errorf("take fence of %s %s at epoch %d: %w", t, partition, epoch, err)
 	}
