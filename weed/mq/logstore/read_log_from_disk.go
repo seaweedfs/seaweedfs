@@ -454,9 +454,9 @@ func newLogReader(filerClient filer_pb.FilerClient, t topic.Topic, p topic.Parti
 		// This prevents multiple ReadFromDiskFn calls with 1.127s overhead each
 		var filesProcessed int
 		var lastProcessedOffset int64
-		var lastDeliveredOffset int64
+		var lastDeliveredOffset, lastDeliveredTsNs int64
 		deliver := func(logEntry *filer_pb.LogEntry) (bool, error) {
-			lastDeliveredOffset = logEntry.Offset
+			lastDeliveredOffset, lastDeliveredTsNs = logEntry.Offset, logEntry.TsNs
 			return eachLogEntryFn(logEntry)
 		}
 		for _, entry := range candidateFiles {
@@ -473,7 +473,7 @@ func newLogReader(filerClient filer_pb.FilerClient, t topic.Topic, p topic.Parti
 				if isOffsetBased {
 					return log_buffer.NewMessagePositionFromOffset(lastDeliveredOffset + 1), true, nil
 				}
-				return log_buffer.NewMessagePosition(processedTsNs, -2), true, nil
+				return log_buffer.NewMessagePosition(lastDeliveredTsNs, -2), true, nil
 			}
 
 			// For offset-based reads, track the last processed offset

@@ -321,6 +321,47 @@ func TestReadFromDiskReturnsTheLatestDeliveredTime(t *testing.T) {
 	}
 }
 
+// A read stopped by its callback returns the time of the last entry delivered, not the
+// latest one: a later-named file can hold earlier messages that are still unread.
+func TestReadFromDiskStoppedReturnsTheLastDeliveredTime(t *testing.T) {
+	second := time.Date(2026, 11, 30, 10, 0, 0, 0, time.UTC)
+	at := func(ms int) int64 { return second.Add(time.Duration(ms) * time.Millisecond).UnixNano() }
+	volume := serveChunks(t, map[string][]byte{
+		"/3,01": logChunk(t, at(0), at(4000)),
+		"/3,02": logChunk(t, at(3000), at(3500)),
+	})
+	timeAttrs := func(minTs, maxTs int64) map[string][]byte {
+		return map[string][]byte{
+			mq.ExtendedAttrTimestampMin: binary.BigEndian.AppendUint64(nil, uint64(minTs)),
+			mq.ExtendedAttrTimestampMax: binary.BigEndian.AppendUint64(nil, uint64(maxTs)),
+		}
+	}
+	a := volume.file(topic.LogFileName(second, 0), "3,01")
+	a.Extended = timeAttrs(at(0), at(4000))
+	b := volume.file(topic.LogFileName(second, 2), "3,02")
+	b.Extended = timeAttrs(at(3000), at(3500))
+	_, client := serveFiler(t, volume, a, b)
+	read := testPartitionReader(client)
+
+	var got []int64
+	position, isDone, err := read(log_buffer.NewMessagePosition(at(2000), -2), 0, func(logEntry *filer_pb.LogEntry) (bool, error) {
+		got = append(got, logEntry.TsNs)
+		return logEntry.TsNs == at(3000), nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []int64{at(4000), at(3000)}; !slices.Equal(got, want) || !isDone {
+		t.Fatalf("read %v done %v, want %v done", got, isDone, want)
+	}
+	if position.Time.UnixNano() != at(3000) {
+		t.Errorf("returned position %v, want the last delivered %v", position.Time, time.Unix(0, at(3000)).UTC())
+	}
+	if got := readTimestamps(t, read, position, 0); !slices.Contains(got, at(3500)) {
+		t.Errorf("resumed from the returned position, read %v, missing %v", got, time.Unix(0, at(3500)).UTC())
+	}
+}
+
 // Resuming inside a window must read the rest of the file that started before the
 // resume second, and nothing from files that ended before it.
 func TestReadFromDiskResumesInsideAnEarlierFile(t *testing.T) {
