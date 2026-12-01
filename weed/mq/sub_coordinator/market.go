@@ -216,46 +216,34 @@ func (m *Market) loopBalanceLoad() {
 	for {
 		select {
 		case <-ticker.C:
-			m.mu.Lock()
-			// Confirmed adjustments are removed on ack, so anything still here is
-			// a genuinely unconfirmed assign/unassign whose ack may have been
-			// lost. When such an entry expires, ask for a pass to retry it.
-			inflightAdjustments := make([]*Adjustment, 0, len(m.inflightAdjustments))
-			expired := false
-			for _, adjustment := range m.inflightAdjustments {
-				if adjustment.ts.Add(m.inflightAdjustmentTTL).After(time.Now()) {
-					inflightAdjustments = append(inflightAdjustments, adjustment)
-				} else {
-					expired = true
+			if m.hasBalanceRequest {
+				m.hasBalanceRequest = false
+				inflightAdjustments := make([]*Adjustment, 0, len(m.inflightAdjustments))
+				for _, adjustment := range m.inflightAdjustments {
+					if adjustment.ts.Add(m.inflightAdjustmentTTL).After(time.Now()) {
+						inflightAdjustments = append(inflightAdjustments, adjustment)
+					}
 				}
-			}
-			m.inflightAdjustments = inflightAdjustments
-			if expired {
-				m.hasBalanceRequest = true
-			}
-			run := m.hasBalanceRequest
-			m.hasBalanceRequest = false
-			var adjustments []*Adjustment
-			if run {
-				adjustments = m.doBalanceLoad()
-			}
-			m.mu.Unlock()
+				m.inflightAdjustments = inflightAdjustments
 
-			// Send after releasing m.mu: a blocking send must not hold the lock,
-			// or a stalled subscriber would freeze Add/Remove/Confirm. stopChan
-			// lets shutdown interrupt a send blocked on a full AdjustmentChan.
-			for _, adjustment := range adjustments {
-				// Stamp at publication, not creation: time spent blocked on
-				// earlier sends must not age the unsent tail past the TTL, or
-				// the next pass would expire it and reassign its partition.
-				adjustment.ts = time.Now()
-				select {
-				case m.AdjustmentChan <- adjustment:
-				case <-m.stopChan:
-					return
+				m.mu.Lock()
+				adjustments := m.doBalanceLoad()
+				m.mu.Unlock()
+
+				// Send after releasing m.mu: a blocking send must not hold the lock,
+				// or a stalled subscriber would freeze Add/Remove/Confirm. stopChan
+				// lets shutdown interrupt a send blocked on a full AdjustmentChan.
+				for _, adjustment := range adjustments {
+					// Stamp at publication, not creation: time spent blocked on
+					// earlier sends must not age the unsent tail past the TTL, or
+					// the next pass would expire it and reassign its partition.
+					adjustment.ts = time.Now()
+					select {
+					case m.AdjustmentChan <- adjustment:
+					case <-m.stopChan:
+						return
+					}
 				}
-			}
-			if run {
 				m.Status()
 			}
 		case <-m.balanceRequestChan:
@@ -310,32 +298,13 @@ func (m *Market) adjustBusyConsumers(averageLoad float32) (adjustments []*Adjust
 			inflightConsumerAdjustments[adjustment.consumer]--
 		}
 	}
-	loads := make(map[ConsumerGroupInstanceId]int)
 	for _, consumer := range m.consumerInstances {
-		load := len(consumer.AssignedPartitions)
+		consumerLoad := len(consumer.AssignedPartitions)
 		if inflightAdjustment, exists := inflightConsumerAdjustments[consumer.InstanceId]; exists {
-			load += inflightAdjustment
+			consumerLoad += inflightAdjustment
 		}
-		loads[consumer.InstanceId] = load
-	}
-	for _, consumer := range m.consumerInstances {
-		consumerLoad := loads[consumer.InstanceId]
 		delta := int(float32(consumerLoad) - averageLoad)
 		if delta <= 0 {
-			continue
-		}
-		// Only rebalance away from this consumer when some other consumer has
-		// room to accept the freed partition. Otherwise a confirmed split that
-		// nobody can improve (e.g. 3/1 with caps 3 and 1) would be unassigned and
-		// reassigned on every expiry-triggered pass, restarting healthy subscribers.
-		otherHasRoom := false
-		for _, other := range m.consumerInstances {
-			if other.InstanceId != consumer.InstanceId && loads[other.InstanceId] < int(other.MaxPartitionCount) {
-				otherHasRoom = true
-				break
-			}
-		}
-		if !otherHasRoom {
 			continue
 		}
 		// consumerLoad includes inflight adjustments, so delta can exceed the
@@ -379,34 +348,19 @@ func (m *Market) adjustUnassignedPartitions() (adjustments []*Adjustment) {
 }
 
 func (m *Market) ConfirmAdjustment(adjustment *Adjustment) {
-	m.mu.Lock()
 	if adjustment.isAssign {
 		m.confirmAssignPartition(adjustment.partition, adjustment.consumer)
 	} else {
-		m.unassignPartitionSlot(adjustment.partition, adjustment.consumer)
+		m.unassignPartitionSlot(adjustment.partition)
 	}
-	// The ack means this adjustment is no longer inflight: its effect is now in
-	// AssignedPartitions, or it was rejected as stale. Drop it so load accounting
-	// never counts a confirmed partition twice, which would make a later pass
-	// unassign healthy partitions.
-	m.removeInflightAdjustment(adjustment)
-	m.mu.Unlock()
 	glog.V(1).Infof("ConfirmAdjustment %+v", adjustment)
 	m.Status()
 }
 
-// removeInflightAdjustment drops a confirmed adjustment by identity. Caller holds m.mu.
-func (m *Market) removeInflightAdjustment(adjustment *Adjustment) {
-	for i, a := range m.inflightAdjustments {
-		if a == adjustment {
-			m.inflightAdjustments = append(m.inflightAdjustments[:i], m.inflightAdjustments[i+1:]...)
-			return
-		}
-	}
-}
+func (m *Market) unassignPartitionSlot(partition topic.Partition) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 
-// unassignPartitionSlot releases a partition. Caller holds m.mu.
-func (m *Market) unassignPartitionSlot(partition topic.Partition, consumerId ConsumerGroupInstanceId) {
 	partitionSlot, exists := m.partitions[partition]
 	if !exists {
 		glog.V(0).Infof("partition %+v slot is not tracked", partition)
@@ -415,14 +369,6 @@ func (m *Market) unassignPartitionSlot(partition topic.Partition, consumerId Con
 
 	if partitionSlot.AssignedTo == nil {
 		glog.V(0).Infof("partition %+v slot is not assigned to any consumer", partition)
-		return
-	}
-
-	// A late or duplicate unassign ack must not clear a different owner: the
-	// partition may have been reassigned since this ack was issued. Only the
-	// consumer the ack names may release it.
-	if partitionSlot.AssignedTo.InstanceId != consumerId {
-		glog.V(0).Infof("partition %+v unassign ack from %+v but owned by %+v", partition, consumerId, partitionSlot.AssignedTo.InstanceId)
 		return
 	}
 
@@ -440,8 +386,10 @@ func (m *Market) unassignPartitionSlot(partition topic.Partition, consumerId Con
 
 }
 
-// confirmAssignPartition assigns a partition to a consumer. Caller holds m.mu.
 func (m *Market) confirmAssignPartition(partition topic.Partition, consumerInstanceId ConsumerGroupInstanceId) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
 	partitionSlot, exists := m.partitions[partition]
 	if !exists {
 		glog.V(0).Infof("partition %+v slot is not tracked", partition)
