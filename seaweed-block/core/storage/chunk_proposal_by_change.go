@@ -12,15 +12,16 @@ package storage
 //  3. for every changed index cur names exactly the new reference (nothing,
 //     for a chunk the change made zeros);
 //  4. for every candidate the cut marked equal to its base reference, cur
-//     names that base reference (a mark assumes it; without the check an
-//     index another writer changed would be marked published under a hash
-//     HEAD does not name).
+//     names that base reference, or nothing when the base named nothing (a
+//     zero chunk marked equal to an absent base); a mark assumes it, and
+//     without the check an index another writer changed would be marked
+//     published under a hash HEAD does not name.
 //
 // Indices the cut neither changed nor marked carry marks set by earlier
 // landings and are not compared. cur's chunks are read through ref (a lookup
 // in whatever representation the caller has: a map, the ref table).
 func sameProposalByChange(cur, ident chunkHead, baseGen uint64, ref func(idx uint64) (chunkRef, bool),
-	changes map[uint64]*chunkRef, marked map[uint64]chunkRef) bool {
+	changes, marked map[uint64]*chunkRef) bool {
 	if cur.Gen <= baseGen {
 		return false
 	}
@@ -33,21 +34,21 @@ func sameProposalByChange(cur, ident chunkHead, baseGen uint64, ref func(idx uin
 		return false
 	}
 	same := func(a, b chunkRef) bool { return a.Key == b.Key && a.SHA256 == b.SHA256 && a.Encoding == b.Encoding }
-	for idx, want := range changes {
+	// names reports whether cur names exactly want at idx (nil: nothing).
+	names := func(idx uint64, want *chunkRef) bool {
 		got, ok := ref(idx)
 		if want == nil {
-			if ok {
-				return false
-			}
-			continue
+			return !ok
 		}
-		if !ok || !same(got, *want) {
+		return ok && same(got, *want)
+	}
+	for idx, want := range changes {
+		if !names(idx, want) {
 			return false
 		}
 	}
 	for idx, base := range marked {
-		got, ok := ref(idx)
-		if !ok || !same(got, base) {
+		if !names(idx, base) {
 			return false
 		}
 	}

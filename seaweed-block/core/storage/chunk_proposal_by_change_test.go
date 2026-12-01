@@ -20,7 +20,7 @@ func TestSameProposalByChange(t *testing.T) {
 	newRef, base5, other := r("new"), r("base5"), r("other")
 	ident := chunkHead{Epoch: 3, Holder: "a", RemoteLSN: 90, ChunkBytes: 4096, ManifestChunkCount: 64, State: chunkHeadActive}
 	changes := map[uint64]*chunkRef{2: &newRef, 4: nil} // chunk 2 rewritten, chunk 4 zeroed
-	marked := map[uint64]chunkRef{5: base5}             // chunk 5 compared equal to its base ref
+	marked := map[uint64]*chunkRef{5: &base5, 6: nil}   // chunk 5 equal to its base ref; chunk 6 a zero chunk equal to an absent base
 	landedHead := func() (chunkHead, map[uint64]chunkRef) {
 		h := ident
 		h.Gen = 8
@@ -65,5 +65,15 @@ func TestSameProposalByChange(t *testing.T) {
 	h1.Gen = 9 // the re-proposal landed one generation later
 	if !check(h1, m1) {
 		t.Fatal("a replay of the identical proposal is not found landed")
+	}
+	// A zero chunk marked equal to an absent base: cur naming nothing there
+	// is landed; cur naming a reference there is not.
+	h2, m2 := landedHead()
+	if _, named := m2[6]; named || !check(h2, m2) {
+		t.Fatal("a zero chunk marked equal to an absent base: cur absent is not found landed")
+	}
+	m2[6] = other
+	if check(h2, m2) {
+		t.Fatal("a zero chunk marked equal to an absent base: cur naming a reference is found landed")
 	}
 }
