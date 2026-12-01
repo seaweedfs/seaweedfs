@@ -93,16 +93,11 @@ func (wfs *WFS) CopyFileRange(cancel <-chan struct{}, in *fuse.CopyFileRangeIn) 
 	}
 
 	// lock source and target file handles
-	fhOutActiveLock := fhOut.wfs.fhLockTable.AcquireLock("CopyFileRange", fhOut.fh, util.ExclusiveLock)
-	defer fhOut.wfs.fhLockTable.ReleaseLock(fhOut.fh, fhOutActiveLock)
+	unlockHandles := lockCopyFileRangeHandles(fhIn, fhOut)
+	defer unlockHandles()
 
 	if fhOut.entry == nil {
 		return 0, fuse.ENOENT
-	}
-
-	if fhIn.fh != fhOut.fh {
-		fhInActiveLock := fhIn.wfs.fhLockTable.AcquireLock("CopyFileRange", fhIn.fh, util.SharedLock)
-		defer fhIn.wfs.fhLockTable.ReleaseLock(fhIn.fh, fhInActiveLock)
 	}
 
 	// directories are not supported
@@ -222,6 +217,29 @@ func (wfs *WFS) CopyFileRange(cancel <-chan struct{}, in *fuse.CopyFileRangeIn) 
 
 	written = uint32(totalCopied)
 	return written, fuse.OK
+}
+
+// lockCopyFileRangeHandles takes the destination handle's lock exclusively and
+// the source handle's lock shared, in ascending FileHandleId order whichever of
+// the two is the destination. Two copies in opposite directions between the
+// same pair of files would otherwise each hold their destination and wait for
+// their source. It returns the function that releases both.
+func lockCopyFileRangeHandles(fhIn, fhOut *FileHandle) (unlock func()) {
+	lockTable := fhOut.wfs.fhLockTable
+	if fhIn.fh == fhOut.fh {
+		lock := lockTable.AcquireLock("CopyFileRange", fhOut.fh, util.ExclusiveLock)
+		return func() { lockTable.ReleaseLock(fhOut.fh, lock) }
+	}
+	first, firstType, second, secondType := fhOut, util.ExclusiveLock, fhIn, util.SharedLock
+	if fhIn.fh < fhOut.fh {
+		first, firstType, second, secondType = fhIn, util.SharedLock, fhOut, util.ExclusiveLock
+	}
+	firstLock := lockTable.AcquireLock("CopyFileRange", first.fh, firstType)
+	secondLock := lockTable.AcquireLock("CopyFileRange", second.fh, secondType)
+	return func() {
+		lockTable.ReleaseLock(second.fh, secondLock)
+		lockTable.ReleaseLock(first.fh, firstLock)
+	}
 }
 
 func (wfs *WFS) tryServerSideWholeFileCopy(cancel <-chan struct{}, in *fuse.CopyFileRangeIn, fhIn, fhOut *FileHandle) (written uint32, handled bool, code fuse.Status) {

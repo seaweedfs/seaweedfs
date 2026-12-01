@@ -28,6 +28,8 @@ type FileHandle struct {
 	// Nested handle lock order: wfs.fhLockTable[fh.fh] -> entryLock ->
 	// LockedEntry.RWMutex. Paths may use a subset, but must never acquire an
 	// earlier lock while holding a later one. Release in reverse order.
+	// Only CopyFileRange holds the fhLockTable locks of two handles at once; it
+	// takes them in ascending FileHandleId order.
 	entryLock       sync.RWMutex
 	entryChunkGroup *filer.ChunkGroup
 	inode           uint64
