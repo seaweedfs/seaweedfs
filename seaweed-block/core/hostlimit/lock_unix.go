@@ -24,14 +24,3 @@ func tryLockShared(f *os.File) error {
 	}
 	return err
 }
-
-// lockBlocking takes an exclusive lock on f, waiting until it is free. It
-// cannot be cancelled: a caller that stops waiting closes f once it returns.
-func lockBlocking(f *os.File) error {
-	for {
-		err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX)
-		if !errors.Is(err, syscall.EINTR) {
-			return err
-		}
-	}
-}

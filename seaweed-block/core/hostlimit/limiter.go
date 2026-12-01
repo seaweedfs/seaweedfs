@@ -151,6 +151,12 @@ type Limiter struct {
 	// by the skip rule. It is never taken with mu held, nor mu under it.
 	skipMu  sync.Mutex
 	stalled map[string]bool
+
+	// fetchChecked is set once a fetch has checked the host's configuration;
+	// fetchTurn (capacity 1) is held by the one fetch of this process that
+	// polls for a slot while every slot is held.
+	fetchChecked atomic.Bool
+	fetchTurn    chan struct{}
 }
 
 func (l *Limiter) skipAfter() time.Duration {
@@ -164,7 +170,7 @@ func New(c Config) (*Limiter, error) {
 	if err := c.Validate(); err != nil {
 		return nil, err
 	}
-	l := &Limiter{cfg: c, base: time.Now(), live: map[uint64]*lease{}, wake: make(chan struct{}, 1), done: make(chan struct{})}
+	l := &Limiter{cfg: c, base: time.Now(), live: map[uint64]*lease{}, wake: make(chan struct{}, 1), done: make(chan struct{}), fetchTurn: make(chan struct{}, 1)}
 	go l.releaseLoop()
 	return l, nil
 }
@@ -182,20 +188,10 @@ func Phase(volume string, period time.Duration) time.Duration {
 // pool checks the immutable configuration under a separate OS lock. Slot files
 // are never unlinked: replacing them could create a second set of live permits.
 func (l *Limiter) pool(c Class, t *Ticket) (*os.File, error) {
-	info, err := os.Lstat(l.cfg.Directory)
-	if err != nil {
+	if err := l.checkPoolDir(); err != nil {
 		return nil, err
 	}
-	if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
-		return nil, errors.New("hostlimit: pool must be a local directory")
-	}
-	open := func(name string) (*os.File, error) {
-		path := filepath.Join(l.cfg.Directory, name)
-		if i, e := os.Lstat(path); e == nil && !i.Mode().IsRegular() {
-			return nil, errors.New("hostlimit: nonregular pool file")
-		}
-		return os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0600)
-	}
+	open := l.poolFile
 	// A ticketed Normal admission first checks its place in the queue. The
 	// ticket files synchronise through their own locks, so this runs outside
 	// the configuration lock and does not lengthen it.
@@ -204,30 +200,11 @@ func (l *Limiter) pool(c Class, t *Ticket) (*os.File, error) {
 			return nil, err
 		}
 	}
-	guard, err := open("configuration.lock")
+	guard, err := l.configGuard()
 	if err != nil {
 		return nil, err
 	}
 	defer guard.Close()
-	if l.testBeforeConfigLock != nil {
-		l.testBeforeConfigLock(guard)
-	}
-	if err = lockGuard(guard); err != nil {
-		return nil, err
-	}
-	expected, _ := json.Marshal(l.cfg)
-	path := filepath.Join(l.cfg.Directory, "configuration.json")
-	existing, err := os.ReadFile(path)
-	if errors.Is(err, os.ErrNotExist) {
-		err = l.publishConfig(path, expected)
-		existing = expected
-	}
-	if err != nil {
-		return nil, err
-	}
-	if string(existing) != string(expected) {
-		return nil, ErrConfig
-	}
 	if c == Normal {
 		// The probe is held until the slot try-lock below has been made, so
 		// no Normal admission completes after urgent work became pending.
@@ -278,6 +255,60 @@ func (l *Limiter) pool(c Class, t *Ticket) (*os.File, error) {
 		}
 	}
 	return nil, ErrSlotsHeld
+}
+
+// checkPoolDir refuses a pool that is not a local directory.
+func (l *Limiter) checkPoolDir() error {
+	info, err := os.Lstat(l.cfg.Directory)
+	if err != nil {
+		return err
+	}
+	if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+		return errors.New("hostlimit: pool must be a local directory")
+	}
+	return nil
+}
+
+// poolFile opens (creating) a regular file of the pool.
+func (l *Limiter) poolFile(name string) (*os.File, error) {
+	path := filepath.Join(l.cfg.Directory, name)
+	if i, e := os.Lstat(path); e == nil && !i.Mode().IsRegular() {
+		return nil, errors.New("hostlimit: nonregular pool file")
+	}
+	return os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0600)
+}
+
+// configGuard takes configuration.lock and, under it, checks the host's
+// immutable configuration, publishing it when absent: ErrConfig when another
+// process published other flags. The caller closes the guard, which releases
+// the lock.
+func (l *Limiter) configGuard() (*os.File, error) {
+	guard, err := l.poolFile("configuration.lock")
+	if err != nil {
+		return nil, err
+	}
+	if l.testBeforeConfigLock != nil {
+		l.testBeforeConfigLock(guard)
+	}
+	if err = lockGuard(guard); err != nil {
+		_ = guard.Close()
+		return nil, err
+	}
+	expected, _ := json.Marshal(l.cfg)
+	path := filepath.Join(l.cfg.Directory, "configuration.json")
+	existing, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		err = l.publishConfig(path, expected)
+		existing = expected
+	}
+	if err == nil && string(existing) != string(expected) {
+		err = ErrConfig
+	}
+	if err != nil {
+		_ = guard.Close()
+		return nil, err
+	}
+	return guard, nil
 }
 
 // guardWait bounds how long an admission waits for configuration.lock.
