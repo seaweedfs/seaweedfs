@@ -1,9 +1,11 @@
 package launcher
 
 import (
+	"errors"
 	"strings"
 	"testing"
 
+	"github.com/seaweedfs/seaweed-block/core/frontend/durable"
 	"github.com/seaweedfs/seaweed-block/core/lifecycle"
 )
 
@@ -95,12 +97,16 @@ func TestPhase152_K8sRenderer_RendersWALRecoveryTestDisableFlusherOptIn(t *testi
 // acts on; no manifest selects them.
 func TestK8sRendererRefusesRemovedEngines(t *testing.T) {
 	for _, impl := range []string{"smartwal", "parallel-walstore"} {
-		_, err := RenderBlockVolumeDeployments(sampleWorkloadPlan(), K8sRenderConfig{
+		manifests, err := RenderBlockVolumeDeployments(sampleWorkloadPlan(), K8sRenderConfig{
 			MasterAddr:  "m:9333",
 			DurableImpl: impl,
 		})
-		if err == nil || !strings.Contains(err.Error(), "removed experimental engine") || !strings.Contains(err.Error(), "copy the data to a walstore volume with v1.0.x first") {
-			t.Fatalf("DurableImpl %q: err=%v, want the removed-engine refusal", impl, err)
+		var removed *durable.RemovedEngineError
+		if !errors.As(err, &removed) || string(removed.Engine) != impl || removed.Path != "" || !strings.Contains(err.Error(), durable.RemovedEngineAdvice) {
+			t.Fatalf("DurableImpl %q: err=%v, want the typed removed-engine refusal", impl, err)
+		}
+		if manifests != nil {
+			t.Fatalf("DurableImpl %q: %d manifests rendered with the refusal; want none", impl, len(manifests))
 		}
 	}
 }
