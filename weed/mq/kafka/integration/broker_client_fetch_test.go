@@ -2,6 +2,7 @@ package integration
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"testing"
 	"time"
@@ -38,5 +39,22 @@ func TestFetchMessagesStatelessReadErrorKeepsOffset(t *testing.T) {
 			}
 		}
 		mu.Unlock()
+	}
+}
+
+// The fetch path tells a broker storage error apart from an empty fetch.
+func TestGetStoredRecordsKeepsBrokerStorageError(t *testing.T) {
+	broker := startPublishBroker(t, &publishBroker{fetch: func(req *mq_pb.FetchMessageRequest) *mq_pb.FetchMessageResponse {
+		return &mq_pb.FetchMessageResponse{Error: "disk read failed", ErrorCode: 56, HighWaterMark: 43, NextOffset: req.StartOffset}
+	}})
+	h := &SeaweedMQHandler{
+		brokerClient:     newPublishTestClient(t, broker.addr),
+		topicExistsCache: map[string]*topicExistsCacheEntry{"events": {exists: true, expiresAt: time.Now().Add(time.Hour)}},
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if _, err := h.GetStoredRecords(ctx, "events", 0, 10, 10); !errors.Is(err, ErrKafkaStorageError) {
+		t.Errorf("got %v, want a storage error", err)
 	}
 }

@@ -29,6 +29,10 @@ const (
 // The Kafka client should refresh its metadata and retry.
 var ErrNotLeaderOrFollower = errors.New("not leader or follower")
 
+// ErrKafkaStorageError marks a fetch whose stored records the broker could not read.
+// The Kafka client should retry at the same offset.
+var ErrKafkaStorageError = errors.New("kafka storage error")
+
 // MapBrokerErrorToKafka maps a broker error code to the corresponding Kafka protocol error code
 func MapBrokerErrorToKafka(brokerErrorCode int32) int16 {
 	switch brokerErrorCode {

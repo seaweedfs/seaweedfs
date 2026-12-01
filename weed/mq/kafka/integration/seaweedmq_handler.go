@@ -88,7 +88,7 @@ func (h *SeaweedMQHandler) GetStoredRecords(ctx context.Context, topic string, p
 	seaweedRecords, err := brokerClient.FetchMessagesStateless(ctx, topic, partition, fromOffset, maxRecords, consumerGroup, consumerID)
 	if err != nil {
 		glog.Errorf("[FETCH-STATELESS] Failed to fetch records: %v", err)
-		return nil, fmt.Errorf("failed to fetch records: %v", err)
+		return nil, fmt.Errorf("failed to fetch records: %w", err)
 	}
 
 	glog.V(4).Infof("[FETCH-STATELESS] Fetched %d records", len(seaweedRecords))
