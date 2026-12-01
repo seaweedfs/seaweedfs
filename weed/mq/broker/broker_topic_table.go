@@ -1,7 +1,21 @@
 package broker
 
 import (
+	"context"
+	"errors"
+	"strings"
+
+	"github.com/apache/iceberg-go"
+	"github.com/apache/iceberg-go/table"
+	"github.com/seaweedfs/seaweedfs/weed/glog"
+	"github.com/seaweedfs/seaweedfs/weed/mq/topic"
+	"github.com/seaweedfs/seaweedfs/weed/mq/topictable"
 	"github.com/seaweedfs/seaweedfs/weed/pb/mq_pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/schema_pb"
+	icebergcatalog "github.com/seaweedfs/seaweedfs/weed/s3api/iceberg"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // requestedTopicTable is the table a configure leaves the topic with: an unset
@@ -14,4 +28,69 @@ func requestedTopicTable(requested, stored *mq_pb.TopicTable) *mq_pb.TopicTable 
 		return nil
 	}
 	return requested
+}
+
+// ensureTopicTable makes tt the table of topic t with record type recordType:
+// it creates the table with the topic's layout if it is missing, and accepts
+// an existing one only if it names t as its topic and can hold t's rows. The
+// broker creates it as the cluster, with no caller identity, so the table is
+// owned by its namespace's owner like any other table there.
+func (b *MessageQueueBroker) ensureTopicTable(ctx context.Context, t topic.Topic, tt *mq_pb.TopicTable, recordType *schema_pb.RecordType) error {
+	bucket, err := s3tables.ParseBucketNameFromARN(tt.TableBucketArn)
+	if err != nil {
+		return status.Errorf(codes.InvalidArgument, "topic table: %v", err)
+	}
+	if tt.Namespace == "" || tt.Name == "" {
+		return status.Errorf(codes.InvalidArgument, "topic table needs a namespace and a name")
+	}
+	schema, err := topictable.Schema(recordType)
+	if err != nil {
+		return status.Errorf(codes.InvalidArgument, "topic %s record type has no table layout: %v", t, err)
+	}
+	if b.topicTables == nil {
+		return status.Errorf(codes.Unavailable, "no table catalog")
+	}
+	namespace := []string{tt.Namespace}
+	_, metadata, err := b.topicTables.LoadTable(ctx, bucket, namespace, tt.Name, "")
+	if isNoSuchTable(err) {
+		var spec iceberg.PartitionSpec
+		var order table.SortOrder
+		if spec, err = topictable.PartitionSpec(schema); err != nil {
+			return err
+		}
+		if order, err = topictable.SortOrder(schema); err != nil {
+			return err
+		}
+		_, _, err = b.topicTables.CreateTable(ctx, bucket, namespace, icebergcatalog.CreateTableRequest{
+			Name:          tt.Name,
+			Schema:        schema,
+			PartitionSpec: &iceberg.UnboundPartitionSpec{PartitionSpec: spec},
+			WriteOrder:    &table.UnboundSortOrder{SortOrder: order},
+			Properties:    iceberg.Properties{topictable.TopicProperty: topictable.TopicPropertyValue(t)},
+		}, "")
+		if err != nil {
+			return status.Errorf(codes.FailedPrecondition, "create table %s.%s in table bucket %s for topic %s: %v", tt.Namespace, tt.Name, bucket, t, err)
+		}
+		glog.V(0).Infof("created table %s.%s in table bucket %s for topic %s", tt.Namespace, tt.Name, bucket, t)
+		return nil
+	}
+	if err != nil {
+		return status.Errorf(codes.FailedPrecondition, "load table %s.%s in table bucket %s: %v", tt.Namespace, tt.Name, bucket, err)
+	}
+	if owner := metadata.Properties()[topictable.TopicProperty]; owner != topictable.TopicPropertyValue(t) {
+		return status.Errorf(codes.FailedPrecondition, "table %s.%s in table bucket %s is not topic %s's: its %s is %q", tt.Namespace, tt.Name, bucket, t, topictable.TopicProperty, owner)
+	}
+	// the table bucket's tree, never /topics, so retention there cannot reach the table
+	if !strings.HasPrefix(metadata.Location()+"/", "s3://"+bucket+"/") {
+		return status.Errorf(codes.FailedPrecondition, "table %s.%s is located at %s, outside table bucket %s", tt.Namespace, tt.Name, metadata.Location(), bucket)
+	}
+	if err := topictable.CheckSchema(metadata.CurrentSchema(), schema); err != nil {
+		return status.Errorf(codes.FailedPrecondition, "table %s.%s cannot hold topic %s: %v", tt.Namespace, tt.Name, t, err)
+	}
+	return nil
+}
+
+func isNoSuchTable(err error) bool {
+	var tableErr *s3tables.S3TablesError
+	return errors.As(err, &tableErr) && tableErr.Type == s3tables.ErrCodeNoSuchTable
 }

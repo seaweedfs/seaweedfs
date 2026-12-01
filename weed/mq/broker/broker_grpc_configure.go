@@ -90,6 +90,15 @@ func (b *MessageQueueBroker) configureTopic(ctx context.Context, t topic.Topic, 
 			glog.V(0).Infof("existing topic partitions %d: %+v", len(resp.BrokerPartitionAssignments), resp.BrokerPartitionAssignments)
 			return resp, nil
 		}
+		if table != nil && (tableChanged || schemaChanged) {
+			recordType := resp.MessageRecordType
+			if schemaChanged {
+				recordType = request.MessageRecordType
+			}
+			if err := b.ensureTopicTable(ctx, t, table, recordType); err != nil {
+				return nil, err
+			}
+		}
 
 		if schemaChanged {
 			resp.MessageRecordType = request.MessageRecordType
@@ -122,6 +131,12 @@ func (b *MessageQueueBroker) configureTopic(ctx context.Context, t topic.Topic, 
 		prevRetention = resp.Retention
 		prevTable = resp.Table
 	}
+	table := requestedTopicTable(request.Table, prevTable)
+	if table != nil {
+		if err := b.ensureTopicTable(ctx, t, table, request.MessageRecordType); err != nil {
+			return nil, err
+		}
+	}
 
 	if resp != nil && len(resp.BrokerPartitionAssignments) > 0 {
 		if cancelErr := b.assignTopicPartitionsToBrokers(ctx, request.Topic, resp.BrokerPartitionAssignments, false); cancelErr != nil {
@@ -142,7 +157,7 @@ func (b *MessageQueueBroker) configureTopic(ctx context.Context, t topic.Topic, 
 	} else {
 		resp.Retention = prevRetention
 	}
-	resp.Table = requestedTopicTable(request.Table, prevTable)
+	resp.Table = table
 
 	// save the topic configuration on filer
 	if err := b.fca.SaveTopicConfToFiler(ctx, t, resp, entry); err != nil {
