@@ -100,6 +100,16 @@ func cgroupMemoryDirectory(group string, readFile func(string) ([]byte, error)) 
 		if !path.IsAbs(root) || !path.IsAbs(point) {
 			return "", "", fmt.Errorf("invalid cgroup2 mount paths")
 		}
+		unresolved := false
+		for _, part := range strings.Split(root+"/"+point, "/") {
+			if part == ".." {
+				unresolved = true
+				break
+			}
+		}
+		if unresolved {
+			continue
+		} // do not clean an out-of-namespace root into a different view
 		root, point = path.Clean(root), path.Clean(point)
 		if group != root && root != "/" && !strings.HasPrefix(group, root+"/") {
 			continue

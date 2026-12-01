@@ -32,12 +32,14 @@ func TestLayoutIdentityWriterAndReaders(t *testing.T) {
 		"core/launcher/k8s_renderer.go blockVolumeArgs":                   true,
 		"core/launcher/k8s_renderer.go durableRoot":                       true,
 		"cmd/blockvolume/main.go runVolume":                               true,
-		"cmd/blockvolume/main.go parseFlags":                              true,
-		"cmd/blockmaster/layout_create.go layoutVolumeCreator":            true,
-		"cmd/blockmaster/layout_create.go layoutVolumeReader":             true,
-		"cmd/blockmaster/layout_create.go layoutHeadReader":               true,
-		"cmd/blockmaster/layout_create.go layoutTargetCreator":            true,
-		"cmd/sw-block/chunk_b.go chunkRestore":                            true,
+		// Same validated identity and local-root selection, now in the parser behind parseFlags.
+		// TestBlockvolumeLayoutIdentitySelectsTheLocalRoot still exercises it through parseFlags.
+		"cmd/blockvolume/main.go parseFlagsWithCgroup":         true,
+		"cmd/blockmaster/layout_create.go layoutVolumeCreator": true,
+		"cmd/blockmaster/layout_create.go layoutVolumeReader":  true,
+		"cmd/blockmaster/layout_create.go layoutHeadReader":    true,
+		"cmd/blockmaster/layout_create.go layoutTargetCreator": true,
+		"cmd/sw-block/chunk_b.go chunkRestore":                 true,
 		// TestOpsVolumeCreateRefusesUnreadyOrMismatchedAnswers probes malformed identity replies before binding or placement.
 		"cmd/sw-block/volume_create.go runOpsVolumeCreate":   true,
 		"core/rpc/lifecycleclient/identity.go ResolveVolume": true,

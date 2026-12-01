@@ -87,6 +87,8 @@ func TestCgroupMemoryLimitMountViews(t *testing.T) {
 		{"memory controller absent", "/holder", "29 23 0:26 / /cg rw - cgroup2 cgroup rw", nil, 0, false},
 		{"wider ancestry", "/slice/holder", "29 23 0:26 / /cg rw - cgroup2 cgroup rw\n30 23 0:26 /slice /nested rw - cgroup2 cgroup rw", map[string]string{"/cg/slice/holder/memory.max": "2147483648", "/cg/slice/memory.max": "1073741824", "/cg/memory.max": "max", "/nested/holder/memory.max": "2147483648", "/nested/memory.max": "max"}, 921, false},
 		{"unresolved view", "/holder", "29 23 0:26 /other /cg rw - cgroup2 cgroup rw", nil, 0, true},
+		{"parent-relative mount root", "/holder", "29 23 0:26 /.. /cg rw - cgroup2 cgroup rw", nil, 0, true},
+		{"valid alternative to parent-relative root", "/holder", "29 23 0:26 /.. /hidden rw - cgroup2 cgroup rw\n30 23 0:26 / /cg rw - cgroup2 cgroup rw", map[string]string{"/cg/holder/memory.max": "2147483648", "/cg/memory.max": "max"}, 1843, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			read := func(name string) ([]byte, error) {
