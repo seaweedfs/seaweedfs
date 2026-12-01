@@ -1210,8 +1210,8 @@ func openRemoteObject(client remote_storage.RemoteStorageClient, loc *remote_pb.
 // The result says what the caller does with the old key once this returns
 // without an error: oldKeyKeep when the current entry's data is gone
 // (errSourceGone) and the old key may hold the only copy; oldKeyHandled when
-// the remote-only copy already removed its source, and only if it was still
-// the object its stamp describes; oldKeyDelete otherwise.
+// the remote-only copy came from the old key and already removed it, and only
+// if it was still the object its stamp describes; oldKeyDelete otherwise.
 func uploadCurrentEntry(filerClient filer_pb.FilerClient, filerSource filer_pb.FilerClient, client remote_storage.RemoteStorageClient, dir, name string, oldSource renameSource, dest *remote_pb.RemoteStorageLocation, storageClass string, sourceOf func(*filer_pb.Entry, renameSource) renameSource) (oldKey, error) {
 	ctx, cancel := lookupContext()
 	defer cancel()
@@ -1226,7 +1226,16 @@ func uploadCurrentEntry(filerClient filer_pb.FilerClient, filerSource filer_pb.F
 		return oldKeyDelete, nil
 	}
 	if isRemoteOnly(current) {
-		return oldKeyHandled, completeRemoteOnlyRename(filerClient, client, dir, current, sourceOf(current, oldSource), dest, storageClass)
+		source := sourceOf(current, oldSource)
+		if err := completeRemoteOnlyRename(filerClient, client, dir, current, source, dest, storageClass); err != nil {
+			return oldKeyHandled, err
+		}
+		if !proto.Equal(source.loc, oldSource.loc) {
+			// copied from an earlier rename's source: the entry no longer
+			// reads the old key
+			return oldKeyDelete, nil
+		}
+		return oldKeyHandled, nil
 	}
 	if shouldSendToRemote(current) {
 		glog.V(0).Infof("leaving %s to the rewrite that superseded the rename", remote_storage.FormatLocation(dest))

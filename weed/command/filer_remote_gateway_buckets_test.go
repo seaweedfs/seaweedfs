@@ -596,6 +596,12 @@ func TestGatewaySupersededRenameSettlesTheOldObject(t *testing.T) {
 		},
 	}
 	remoteOnly := &filer_pb.Entry{Name: "new.txt", Attributes: &filer_pb.FuseAttributes{Mtime: 200, FileSize: 5}, RemoteEntry: stamp}
+	fromLaterRename := &filer_pb.Entry{
+		Name:        "new.txt",
+		Attributes:  &filer_pb.FuseAttributes{Mtime: 200, FileSize: 5},
+		RemoteEntry: stamp,
+		Extended:    map[string][]byte{filer.ExtRemoteRenameSourceKey: []byte("/buckets/gold/dir/other.txt")},
+	}
 
 	for _, tc := range []struct {
 		name       string
@@ -605,9 +611,12 @@ func TestGatewaySupersededRenameSettlesTheOldObject(t *testing.T) {
 		{"deleted since", nil, true},
 		{"rewritten since", entryWith("new.txt", nil, chunk("4,02", "e2")), true},
 		{"remote-only since", remoteOnly, false},
+		// renamed over by another remote-only entry: copied from that one's
+		// source, and the old object is no longer read
+		{"remote-only from a later rename", fromLaterRename, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			*remote = recordingRemote{objects: map[string][]byte{"/dir/old.txt": []byte("hello")}, statETag: `"abc"`, statMtime: 100}
+			*remote = recordingRemote{objects: map[string][]byte{"/dir/old.txt": []byte("hello"), "/dir/other.txt": []byte("hello")}, statETag: `"abc"`, statMtime: 100}
 			entries := map[string]*filer_pb.Entry{}
 			if tc.current != nil {
 				entries[newPath] = tc.current
@@ -620,8 +629,8 @@ func TestGatewaySupersededRenameSettlesTheOldObject(t *testing.T) {
 			if got := deleted == 1; got != tc.wantDelete {
 				t.Errorf("deleted the old object %d times, want delete=%v", deleted, tc.wantDelete)
 			}
-			if !tc.wantDelete && (len(remote.writes) != 1 || remote.writes[0].Path != "/dir/new.txt") {
-				t.Errorf("writes = %+v, want the old object copied to /dir/new.txt", remote.writes)
+			if isRemoteOnly(tc.current) && (len(remote.writes) != 1 || remote.writes[0].Path != "/dir/new.txt") {
+				t.Errorf("writes = %+v, want the source object copied to /dir/new.txt", remote.writes)
 			}
 		})
 	}

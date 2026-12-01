@@ -1991,6 +1991,23 @@ func TestSupersededRenameUploadsCurrentEntry(t *testing.T) {
 		}
 	})
 
+	t.Run("uncached with a later rename's source: copied from it, the old key deleted", func(t *testing.T) {
+		current := entryWith("b.txt", &filer_pb.RemoteEntry{StorageName: "gcs", RemoteMtime: 1786096669, RemoteSize: 7})
+		remote := &recordingRemote{objects: map[string][]byte{"/b/dir/c.txt": []byte("payload")}}
+		filerClient := &stubFilerClient{entry: current}
+		laterSource := renameSource{loc: &remote_pb.RemoteStorageLocation{Name: "gcs", Bucket: "bucket", Path: "/b/dir/c.txt"}}
+		old, err := uploadCurrentEntry(filerClient, filerClient, remote, "/buckets/b/dir", "b.txt", renameSource{loc: wantDelete}, wantWrite, "", func(*filer_pb.Entry, renameSource) renameSource { return laterSource })
+		if err != nil {
+			t.Fatalf("err = %v", err)
+		}
+		if len(remote.writes) != 1 || string(remote.written[0]) != "payload" {
+			t.Errorf("writes = %+v (%q), want the later source copied to the destination", remote.writes, remote.written)
+		}
+		if old != oldKeyDelete {
+			t.Errorf("old key = %v, want oldKeyDelete: the entry no longer reads it", old)
+		}
+	})
+
 	t.Run("uncached with the destination already synced: complete without a write", func(t *testing.T) {
 		current := entryWith("b.txt", &filer_pb.RemoteEntry{StorageName: "gcs", RemoteMtime: 1786096669, RemoteSize: 7})
 		remote := &recordingRemote{objects: map[string][]byte{"/b/dir/a.txt": []byte("payload"), "/b/dir/b.txt": []byte("payload")}}

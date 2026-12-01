@@ -560,8 +560,8 @@ func (option *RemoteGatewayOptions) makeBucketedEventProcessor(filerSource *sour
 // gatewaySupersededRename settles the renamed-from object of a rename the
 // filer has moved past, as uploadCurrentEntry does for filer.remote.sync: a
 // remote-only entry is copied from it; otherwise it no longer holds the
-// entry's content (the entry is gone, or the superseding event writes its
-// new content to the new key), so it goes.
+// entry's content (the entry is gone, the superseding event writes its new
+// content to the new key, or a later rename's source holds it), so it goes.
 func gatewaySupersededRename(filerSource, filerClient filer_pb.FilerClient, option *RemoteGatewayOptions, resp *filer_pb.SubscribeMetadataResponse, deleteOldFile func() error) error {
 	message := resp.EventNotification
 	current, err := currentEntry(filerSource, message.NewParentPath, message.NewEntry.Name)
@@ -569,7 +569,15 @@ func gatewaySupersededRename(filerSource, filerClient filer_pb.FilerClient, opti
 		return err
 	}
 	if isRemoteOnly(current) {
-		return gatewayRemoteOnlyRename(filerClient, option, resp, current)
+		if err := gatewayRemoteOnlyRename(filerClient, option, resp, current); err != nil {
+			return err
+		}
+		src := util.FullPath(current.Extended[filer.ExtRemoteRenameSourceKey])
+		if src == "" || src == util.NewFullPath(resp.Directory, message.OldEntry.Name) {
+			return nil
+		}
+		// copied from an earlier rename's source: the entry no longer reads
+		// the old object
 	}
 	return deleteOldFile()
 }
