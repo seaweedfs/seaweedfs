@@ -1,6 +1,9 @@
 package command
 
 import (
+	"context"
+	"fmt"
+
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/reflection"
 
@@ -32,6 +35,9 @@ type MessageQueueBrokerOptions struct {
 	logFlushInterval  *int
 	debug             *bool
 	debugPort         *int
+	// shutdownCtx, when non-nil, stops the broker once cancelled, in addition
+	// to on interrupt. Set by commands that embed the broker; not a flag.
+	shutdownCtx context.Context
 }
 
 func init() {
@@ -68,17 +74,36 @@ func runMqBroker(cmd *Command, args []string) bool {
 
 	util.LoadSecurityConfiguration()
 
-	mqBrokerStandaloneOptions.masters = pb.ServerAddresses(*mqBrokerStandaloneOptions.mastersString).ToAddressMap()
-
-	return mqBrokerStandaloneOptions.startQueueServer()
-
-}
-
-func (mqBrokerOpt *MessageQueueBrokerOptions) startQueueServer() bool {
-
 	*mqBrokerStandaloneOptions.cpuprofile = util.ResolvePath(*mqBrokerStandaloneOptions.cpuprofile)
 	*mqBrokerStandaloneOptions.memprofile = util.ResolvePath(*mqBrokerStandaloneOptions.memprofile)
 	grace.SetupProfiling(*mqBrokerStandaloneOptions.cpuprofile, *mqBrokerStandaloneOptions.memprofile)
+
+	mqBrokerStandaloneOptions.masters = pb.ServerAddresses(*mqBrokerStandaloneOptions.mastersString).ToAddressMap()
+
+	if err := mqBrokerStandaloneOptions.startQueueServer(); err != nil {
+		glog.Fatalf("%v", err)
+	}
+	return true
+
+}
+
+// startQueueServer serves the broker until it is interrupted or shutdownCtx is
+// cancelled. It returns an error only when the broker could not start.
+func (mqBrokerOpt *MessageQueueBrokerOptions) startQueueServer() error {
+
+	// The loopback companion listener is only kept while -ip.bind is unset.
+	// An explicit -ip.bind pins the port to exactly that address.
+	listenOnLocalhost := *mqBrokerOpt.ipBind == ""
+	if mqBrokerOpt.listenOnLocalhost != nil {
+		listenOnLocalhost = *mqBrokerOpt.listenOnLocalhost
+	}
+
+	// Bind before creating the broker: the broker registers with the master
+	// as soon as it exists, and a broker that cannot serve must not.
+	grpcL, localL, err := util.NewIpAndLocalListeners(*mqBrokerOpt.ipBind, *mqBrokerOpt.port, 0, listenOnLocalhost)
+	if err != nil {
+		return fmt.Errorf("message queue broker failed to listen on grpc port %d: %v", *mqBrokerOpt.port, err)
+	}
 
 	grpcDialOption := security.LoadClientTLS(util.GetViper(), "grpc.msg_broker")
 
@@ -94,20 +119,11 @@ func (mqBrokerOpt *MessageQueueBrokerOptions) startQueueServer() bool {
 		LogFlushInterval:   *mqBrokerOpt.logFlushInterval,
 	}, grpcDialOption)
 	if err != nil {
-		glog.Fatalf("failed to create new message broker for queue server: %v", err)
-	}
-
-	// The loopback companion listener is only kept while -ip.bind is unset.
-	// An explicit -ip.bind pins the port to exactly that address.
-	listenOnLocalhost := *mqBrokerOpt.ipBind == ""
-	if mqBrokerOpt.listenOnLocalhost != nil {
-		listenOnLocalhost = *mqBrokerOpt.listenOnLocalhost
-	}
-
-	// start grpc listener
-	grpcL, localL, err := util.NewIpAndLocalListeners(*mqBrokerOpt.ipBind, *mqBrokerOpt.port, 0, listenOnLocalhost)
-	if err != nil {
-		glog.Fatalf("failed to listen on grpc port %d: %v", *mqBrokerOpt.port, err)
+		grpcL.Close()
+		if localL != nil {
+			localL.Close()
+		}
+		return fmt.Errorf("failed to create new message broker for queue server: %v", err)
 	}
 
 	// Create main gRPC server
@@ -119,8 +135,9 @@ func (mqBrokerOpt *MessageQueueBrokerOptions) startQueueServer() bool {
 	grace.OnInterrupt(grpcS.Stop)
 
 	// Start localhost listener if available
+	var localGrpcS *grpc.Server
 	if localL != nil {
-		localGrpcS := pb.NewGrpcServer(serverOptions...)
+		localGrpcS = pb.NewGrpcServer(serverOptions...)
 		mq_pb.RegisterSeaweedMessagingServer(localGrpcS, qs)
 		reflection.Register(localGrpcS)
 		grace.OnInterrupt(localGrpcS.Stop)
@@ -133,12 +150,22 @@ func (mqBrokerOpt *MessageQueueBrokerOptions) startQueueServer() bool {
 	}
 	// Hooks run last-registered first: flush the partitions, then drop the connections.
 	grace.OnInterrupt(qs.Stop)
+	if mqBrokerOpt.shutdownCtx != nil {
+		go func() {
+			<-mqBrokerOpt.shutdownCtx.Done()
+			qs.Stop()
+			if localGrpcS != nil {
+				localGrpcS.Stop()
+			}
+			grpcS.Stop()
+		}()
+	}
 
 	glog.V(0).Infof("MQ Broker listening on %s:%d", *mqBrokerOpt.ipBind, *mqBrokerOpt.port)
 	if err := grpcS.Serve(grpcL); err != nil && err != grpc.ErrServerStopped {
 		glog.Errorf("Failed to serve MQ Broker: %v", err)
 	}
 
-	return true
+	return nil
 
 }

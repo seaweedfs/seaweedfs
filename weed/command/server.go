@@ -532,7 +532,9 @@ func runServer(cmd *Command, args []string) bool {
 	if *isStartingMqBroker {
 		go func() {
 			time.Sleep(2 * time.Second)
-			mqBrokerOptions.startQueueServer()
+			if err := mqBrokerOptions.startQueueServer(); err != nil {
+				glog.Fatalf("%v", err)
+			}
 		}()
 	}
 
