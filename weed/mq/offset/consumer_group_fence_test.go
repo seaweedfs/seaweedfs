@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"strings"
 	"sync"
 	"testing"
 
@@ -11,6 +12,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/mq/topic"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
@@ -82,7 +84,7 @@ func (f *conditionalFiler) UpdateEntry(ctx context.Context, req *filer_pb.Update
 	return &filer_pb.UpdateEntryResponse{}, nil
 }
 
-func newFencedStorage(t *testing.T) (*conditionalFiler, *FilerConsumerGroupOffsetStorage) {
+func startConditionalFiler(t *testing.T) (*conditionalFiler, pb.ServerAddress) {
 	t.Helper()
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -93,9 +95,47 @@ func newFencedStorage(t *testing.T) (*conditionalFiler, *FilerConsumerGroupOffse
 	filer_pb.RegisterSeaweedFilerServer(server, f)
 	go server.Serve(listener)
 	t.Cleanup(server.Stop)
-	address := pb.NewServerAddressWithGrpcPort(listener.Addr().String(), listener.Addr().(*net.TCPAddr).Port)
+	return f, pb.NewServerAddressWithGrpcPort(listener.Addr().String(), listener.Addr().(*net.TCPAddr).Port)
+}
+
+func newFencedStorage(t *testing.T) (*conditionalFiler, *FilerConsumerGroupOffsetStorage) {
+	t.Helper()
+	f, address := startConditionalFiler(t)
 	accessor := filer_client.NewFilerClientAccessor([]pb.ServerAddress{address}, grpc.WithTransportCredentials(insecure.NewCredentials()))
 	return f, NewFilerConsumerGroupOffsetStorageWithAccessor(accessor)
+}
+
+func TestFencedSaveReadsAndWritesAtTheOwnerFiler(t *testing.T) {
+	// the accessor's filer holds an older copy than the key's owner
+	replica, s := newFencedStorage(t)
+	owner, ownerAddress := startConditionalFiler(t)
+	if err := savePosition(s, 10, 5, "a"); err != nil {
+		t.Fatal(err)
+	}
+	var routed []string
+	s.WriteOwner = func(routeKey string) pb.ServerAddress {
+		routed = append(routed, routeKey)
+		return ownerAddress
+	}
+	if err := savePosition(s, 20, 7, "c"); err != nil {
+		t.Fatal(err)
+	}
+	if err := savePosition(s, 30, 6, "b"); !errors.Is(err, ErrStaleGeneration) {
+		t.Fatalf("save below the owner's generation: %v, want ErrStaleGeneration", err)
+	}
+	path := topic.PartitionDir(fenceTopic, fencePartition) + "/consumers/forwarder.offset"
+	if len(routed) != 2 || routed[0] != s3_constants.ObjectWriteRouteKeyPrefix+path {
+		t.Fatalf("routed %v", routed)
+	}
+	owner.mu.Lock()
+	stored := string(owner.entries[path].GetContent())
+	owner.mu.Unlock()
+	replica.mu.Lock()
+	stale := string(replica.entries[path].GetContent())
+	replica.mu.Unlock()
+	if !strings.Contains(stored, `"generation":7`) || !strings.Contains(stale, `"generation":5`) {
+		t.Fatalf("owner holds %s, replica %s", stored, stale)
+	}
 }
 
 var (

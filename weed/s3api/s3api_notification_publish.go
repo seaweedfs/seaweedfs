@@ -69,9 +69,11 @@ func (s3a *S3ApiServer) newNotificationForwarder() notificationForwarder {
 		},
 		TokenSource: security.FilerAdminToken,
 	}
+	positions := offset.NewFilerConsumerGroupOffsetStorageWithAccessor(accessor)
+	positions.WriteOwner = s3a.objectWriteLockClient.PrimaryForKey
 	owner := fmt.Sprintf("s3-%s-%d", util.JoinHostPort(s3a.option.AdvertisedHost(), s3a.option.Port), s3a.randomClientId)
 	return s3notification.NewForwarder(s3a.notificationBrokers, security.LoadClientTLS(util.GetViper(), "grpc.msg_broker"),
-		offset.NewFilerConsumerGroupOffsetStorageWithAccessor(accessor), s3a.objectWriteLockClient, owner)
+		positions, s3a.objectWriteLockClient, owner)
 }
 
 // notificationBrokers lists the brokers a publisher bootstraps from: the one

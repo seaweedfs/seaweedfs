@@ -11,6 +11,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/filer_client"
 	"github.com/seaweedfs/seaweedfs/weed/mq/topic"
+	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/schema_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
@@ -71,6 +72,10 @@ type ConsumerGroupOffsetStorage interface {
 // FilerConsumerGroupOffsetStorage implements ConsumerGroupOffsetStorage using SeaweedFS filer
 type FilerConsumerGroupOffsetStorage struct {
 	filerClientAccessor *filer_client.FilerClientAccessor
+	// WriteOwner, when set, names the filer owning a route key. A fenced save
+	// then reads and writes there, so its condition is checked against what
+	// it read rather than against another filer's copy.
+	WriteOwner func(routeKey string) pb.ServerAddress
 }
 
 // NewFilerConsumerGroupOffsetStorageWithAccessor creates storage using a shared filer client accessor
@@ -118,6 +123,7 @@ func (f *FilerConsumerGroupOffsetStorage) SaveConsumerGroupPosition(t topic.Topi
 // stored, as a conditional write on the stored entry routed to its owner filer.
 func (f *FilerConsumerGroupOffsetStorage) saveFencedPosition(dir, name string, position *ConsumerGroupPosition, content []byte) error {
 	path := dir + "/" + name
+	routeKey := s3_constants.ObjectWriteRouteKeyPrefix + path
 	now := time.Now()
 	entry := &filer_pb.Entry{
 		Name: name,
@@ -133,7 +139,15 @@ func (f *FilerConsumerGroupOffsetStorage) saveFencedPosition(dir, name string, p
 	// a refusal is returned from outside the accessor, which would otherwise
 	// try the next filer and flatten the error
 	var stale *ConsumerGroupPosition
-	err := f.filerClientAccessor.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
+	withClient := f.filerClientAccessor.WithFilerClient
+	if f.WriteOwner != nil {
+		if owner := f.WriteOwner(routeKey); owner != "" {
+			withClient = func(streamingMode bool, fn func(filer_pb.SeaweedFilerClient) error) error {
+				return pb.WithGrpcFilerClient(streamingMode, 0, owner, f.filerClientAccessor.GetGrpcDialOption(), f.filerClientAccessor.TokenSource, fn)
+			}
+		}
+	}
+	err := withClient(false, func(client filer_pb.SeaweedFilerClient) error {
 		ctx := context.Background()
 		for attempt := 1; ; attempt++ {
 			condition := &filer_pb.WriteCondition_Clause{Kind: filer_pb.WriteCondition_IF_NOT_EXISTS}
@@ -151,7 +165,7 @@ func (f *FilerConsumerGroupOffsetStorage) saveFencedPosition(dir, name string, p
 			}
 			txn, err := client.ObjectTransaction(ctx, &filer_pb.ObjectTransactionRequest{
 				LockKey:      path,
-				RouteKey:     s3_constants.ObjectWriteRouteKeyPrefix + path,
+				RouteKey:     routeKey,
 				ConditionKey: path,
 				Condition:    &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{condition}},
 				Mutations:    []*filer_pb.ObjectMutation{{Type: filer_pb.ObjectMutation_PUT, Directory: dir, Entry: entry}},
