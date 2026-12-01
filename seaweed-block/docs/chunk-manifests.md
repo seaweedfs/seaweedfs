@@ -45,3 +45,38 @@ counters after joining workers. The worker queue mutex guards admission and
 first error only, with no I/O under it. Failure cancels new admission and joins
 all owned calls before clean-abort intent cleanup. A remote ignoring
 cancellation can delay that join; it is never reported settled early.
+
+## HEAD record version and ext
+
+The HEAD record's own `version` field is separate from the manifest format
+above. Absent (version 0) is the v1.0 record, decoded strictly as before.
+Version 1 (v1.1) adds `current_bytes` (the size of the current manifest: its
+root and every segment it names) and `manifest_bytes` per snapshot (written
+once, by the commit that names it). An absent size is unknown, never 0. A
+commit by change keeps `current_bytes` without lookups: it subtracts the base
+root and the segments it replaces and adds the new ones; an unknown size stays
+unknown. Snapshot listings report `manifestBytes`, null when unknown.
+
+A binary refuses a HEAD with a version newer than it reads with "HEAD written
+by a newer version: use a newer binary". That refusal is a kind of malformed
+HEAD, so every final refusal of a malformed HEAD (a holder's Start among them)
+stays final for it, with no retry loop. Known top-level fields stay strict; a v1.0 record carrying a
+v1.1 field is malformed.
+
+Upgrade order: every build from this version on reads a version-1 HEAD, but
+only a data plane on the draft v1.1 store format writes one; release builds
+keep writing version 0. A v1.0.x binary decodes HEAD strictly and refuses a
+version-1 record as malformed (it fails closed, it never rewrites it), so
+every reader of a volume, the control plane included, must run a
+version-aware build before any v1.1 writer touches that volume.
+
+The ext contract: a v1.1 HEAD may carry one `ext` object, in its canonical
+bytes (compact JSON, as HEAD is encoded), which every writer keeps and
+re-emits byte for byte while it changes the known fields. An ext that is not
+an object, or not canonical, makes the record malformed. Ext holds
+only additive facts that such a writer cannot make wrong. A fact an older
+writer could invalidate by changing a known field without updating it bumps
+the version instead. Ext counts toward the 64 KiB inline limit, which Encode
+enforces. With the holder, claim, session and volume names at 64 bytes, the
+fullest v1.1 HEAD the other bounds allow is about 28 KiB; those names have no
+HEAD bound of their own, so this is a sizing check, not a proof.

@@ -520,10 +520,25 @@ func (l *chunkLayerImpl) readLocalBlock(lba uint64, w *cutCOWWindow, dst []byte)
 // fillMissing completes a COW capture: the blocks listed missing get the cut's
 // base HEAD bytes. It runs after the local entry is released, bounded by
 // ReadMissTimeout and the owning cut's cancellation.
+//
+// On the v1.1 format the fetched HEAD bytes also fill the chunk (M1): they
+// are installed beneath every block with a local version, the absence is
+// resolved and the record gets its Fill (P to U, held until the store's
+// batched mark), so the cut's Hash meets U and a later cut finds the chunk
+// local and clean once committed. A fill that no longer belongs to the
+// absence installs nothing and leaves the chunk P (the scratch exemption).
 func (l *chunkLayerImpl) fillMissing(ctx context.Context, base map[uint64]chunkRef, idx uint64, data []byte, missing []uint64) ([]byte, error) {
 	ref, ok := base[idx]
 	if !ok {
 		return nil, fmt.Errorf("storage: cut chunk %d: lazily absent blocks but HEAD has no chunk", idx)
+	}
+	fill := l.shadow != nil && l.shadow.v11
+	var gen, version uint64
+	if fill {
+		l.stMu.Lock()
+		fill = l.absent[idx] && l.head.Chunks[idx] == ref
+		gen, version = l.absentGen[idx], l.chunkVersion(idx)
+		l.stMu.Unlock()
 	}
 	ctx, cancel := context.WithTimeout(ctx, l.cfg.ReadMissTimeout)
 	defer cancel()
@@ -537,6 +552,11 @@ func (l *chunkLayerImpl) fillMissing(ctx context.Context, base map[uint64]chunkR
 	out := append([]byte(nil), data...)
 	for _, i := range missing {
 		copy(out[int(i)*l.blockSize:int(i+1)*l.blockSize], head[int(i)*l.blockSize:int(i+1)*l.blockSize])
+	}
+	if fill {
+		if _, err := l.installFill(idx, gen, version, ref, head); err != nil {
+			return nil, fmt.Errorf("storage: cut chunk %d fill: %w", idx, err)
+		}
 	}
 	return out, nil
 }

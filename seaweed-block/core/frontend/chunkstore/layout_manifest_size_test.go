@@ -1,0 +1,148 @@
+package chunkstore
+
+import (
+	"context"
+	"testing"
+
+	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/layout"
+	"github.com/seaweedfs/seaweed-block/core/storage"
+)
+
+// withManifestSizes turns the v1.1 manifest sizes on for one test.
+func withManifestSizes(t *testing.T, on bool) {
+	t.Helper()
+	prev := manifestSizesV11
+	manifestSizesV11 = func() bool { return on }
+	t.Cleanup(func() { manifestSizesV11 = prev })
+}
+
+// currentSize recomputes the size HEAD's current manifest has, from all of
+// its objects: what the commits must have kept without lookups.
+func currentSize(t *testing.T, ctx context.Context, r *LayoutRemote) (layout.Head, uint64) {
+	t.Helper()
+	h, _, err := r.st.ReadHead(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, err := r.manifest(ctx, *h.Current)
+	if err != nil {
+		t.Fatal(err)
+	}
+	root, segs, err := layout.Build(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n, err := manifestSize(root, segs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return h, n
+}
+
+// On the v1.1 format every commit keeps HEAD's CurrentBytes equal to the
+// manifest's real size: the full commit sums every object; a commit by change
+// takes the replaced objects out and the new ones in, with no lookups, and
+// stays exact (a change in shard 1, then one that empties shard 2). HEAD is
+// version 1. On the v1.0 format no size is written and HEAD stays version 0.
+func TestCommitsKeepTheManifestSizeExact(t *testing.T) {
+	t.Run("v1.1", func(t *testing.T) {
+		withManifestSizes(t, true)
+		ctx, _, r, h1 := threeShardVolume(t)
+		h, want := currentSize(t, ctx, r)
+		if h.Version != layout.HeadVersion1 || h.CurrentBytes == nil || *h.CurrentBytes != want {
+			t.Fatalf("after the full commit: version %d, size %v, want %d", h.Version, h.CurrentBytes, want)
+		}
+		gen, lsn := h1.Gen, uint64(2)
+		for _, step := range []struct {
+			name    string
+			changes func() map[uint64]*storage.ChunkRef
+		}{
+			{"a change in shard 1", func() map[uint64]*storage.ChunkRef {
+				ref := putChunk(t, ctx, r, layout.ShardSize+9, "second")
+				return map[uint64]*storage.ChunkRef{layout.ShardSize + 9: &ref}
+			}},
+			{"shard 2 emptied", func() map[uint64]*storage.ChunkRef {
+				return map[uint64]*storage.ChunkRef{2*layout.ShardSize + 7: nil}
+			}},
+		} {
+			changes := step.changes()
+			exp := storage.ChunkHeadVersion{Gen: gen, Epoch: 1}
+			next := storage.ChunkHead{Epoch: 1, RemoteLSN: lsn}
+			if err := r.CheckCommitDelta(ctx, exp, next, changes); err != nil {
+				t.Fatal(err)
+			}
+			g, err := r.CASHeadDelta(ctx, exp, next, changes)
+			if err != nil {
+				t.Fatal(err)
+			}
+			gen, lsn = g, lsn+1
+			h, want := currentSize(t, ctx, r)
+			if h.CurrentBytes == nil || *h.CurrentBytes != want {
+				t.Fatalf("%s: size %v, want %d (the sum of the manifest's objects)", step.name, h.CurrentBytes, want)
+			}
+		}
+	})
+	t.Run("v1.0", func(t *testing.T) {
+		withManifestSizes(t, false)
+		ctx, _, r, _ := threeShardVolume(t)
+		h, _, err := r.st.ReadHead(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if h.Version != 0 || h.CurrentBytes != nil {
+			t.Fatalf("a v1.0-format commit wrote v1.1 fields: version %d, size %v", h.Version, h.CurrentBytes)
+		}
+	})
+}
+
+// A HEAD with no recorded size (a v1.0 HEAD) stays unknown through commits
+// by change: they cannot know the objects they did not replace.
+func TestACommitByChangeKeepsAnUnknownSizeUnknown(t *testing.T) {
+	withManifestSizes(t, false)
+	ctx, _, r, h1 := threeShardVolume(t) // a v1.0 HEAD: no size
+	withManifestSizes(t, true)
+	ref := putChunk(t, ctx, r, layout.ShardSize+9, "second")
+	changes := map[uint64]*storage.ChunkRef{layout.ShardSize + 9: &ref}
+	exp := storage.ChunkHeadVersion{Gen: h1.Gen, Epoch: 1}
+	next := storage.ChunkHead{Epoch: 1, RemoteLSN: 2}
+	if err := r.CheckCommitDelta(ctx, exp, next, changes); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.CASHeadDelta(ctx, exp, next, changes); err != nil {
+		t.Fatal(err)
+	}
+	h, _, err := r.st.ReadHead(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if h.CurrentBytes != nil {
+		t.Fatalf("a commit by change over an unknown size wrote %d", *h.CurrentBytes)
+	}
+}
+
+// A commit by change that touches a shard but leaves its segment unchanged
+// (a replacement equal to the ref it replaces) keeps that segment: the size
+// takes out only the segments the new root no longer names. Mixed witness:
+// shard 0 touched and unchanged, shard 1 changed.
+func TestACommitByChangeKeepsAnUnchangedTouchedSegmentInTheSize(t *testing.T) {
+	withManifestSizes(t, true)
+	ctx, _, r, h1 := threeShardVolume(t)
+	same, ok := h1.Chunks[7]
+	if !ok {
+		t.Fatal("setup: no chunk 7 in HEAD")
+	}
+	changed := putChunk(t, ctx, r, layout.ShardSize+9, "second")
+	changes := map[uint64]*storage.ChunkRef{7: &same, layout.ShardSize + 9: &changed}
+	exp := storage.ChunkHeadVersion{Gen: h1.Gen, Epoch: 1}
+	next := storage.ChunkHead{Epoch: 1, RemoteLSN: 2}
+	if err := r.CheckCommitDelta(ctx, exp, next, changes); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.CASHeadDelta(ctx, exp, next, changes); err != nil {
+		t.Fatal(err)
+	}
+	h, want := currentSize(t, ctx, r)
+	if h.CurrentBytes == nil || *h.CurrentBytes != want {
+		t.Fatalf("size %v, want %d (the sum of the manifest's objects)", h.CurrentBytes, want)
+	}
+}

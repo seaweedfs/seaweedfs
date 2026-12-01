@@ -185,7 +185,7 @@ type snapshotBody struct {
 	CutLSN        uint64            `json:"cutLSN"`
 	CreatedNs     int64             `json:"createdNs"`
 	ChunkCount    int               `json:"chunkCount"`
-	ManifestBytes int               `json:"manifestBytes"`
+	ManifestBytes *uint64           `json:"manifestBytes"` // null: unknown
 	Consistency   string            `json:"consistency"`
 	Labels        map[string]string `json:"labels"`
 	Replayed      bool              `json:"replayed"`
@@ -766,7 +766,7 @@ func (c *chunkControl) ListSnapshots(ctx context.Context, volumeID string, opts 
 	out := make([]chunkstore.SnapshotInfo, 0, len(names))
 	for _, name := range names {
 		sn := h.Snapshots[name]
-		out = append(out, chunkstore.SnapshotInfo{VolumeID: volumeID, Name: name, Root: sn.Root.String(), Dependents: sn.Dependents, CreatedNs: sn.Meta.CreatedNs, Class: sn.Meta.Class, ExpiresAtNs: sn.Meta.ExpiresNs, Labels: maps.Clone(sn.Meta.Labels)})
+		out = append(out, chunkstore.SnapshotInfo{VolumeID: volumeID, Name: name, Root: sn.Root.String(), Dependents: sn.Dependents, CreatedNs: sn.Meta.CreatedNs, Class: sn.Meta.Class, ExpiresAtNs: sn.Meta.ExpiresNs, Labels: maps.Clone(sn.Meta.Labels), ManifestBytes: sn.ManifestBytes})
 	}
 	return out, next, nil
 }
