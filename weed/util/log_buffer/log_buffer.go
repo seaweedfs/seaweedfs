@@ -528,23 +528,6 @@ func (logBuffer *LogBuffer) AddLogEntryToBuffer(logEntry *filer_pb.LogEntry) err
 		logBuffer.hasOffsets = false
 	}
 
-	// Track offset ranges for Kafka integration
-	// Use >= 0 to include offset 0 (first message in a topic)
-	if logEntry.Offset >= 0 {
-		if !logBuffer.hasOffsets {
-			logBuffer.minOffset = logEntry.Offset
-			logBuffer.maxOffset = logEntry.Offset
-			logBuffer.hasOffsets = true
-		} else {
-			if logEntry.Offset < logBuffer.minOffset {
-				logBuffer.minOffset = logEntry.Offset
-			}
-			if logEntry.Offset > logBuffer.maxOffset {
-				logBuffer.maxOffset = logEntry.Offset
-			}
-		}
-	}
-
 	if logBuffer.startTime.Add(logBuffer.flushInterval).Before(ts) || len(logBuffer.buf)-logBuffer.pos < size+4 {
 		toFlush = logBuffer.copyToFlush()
 		logBuffer.startTime = ts
@@ -585,10 +568,25 @@ func (logBuffer *LogBuffer) AddLogEntryToBuffer(logEntry *filer_pb.LogEntry) err
 		logBuffer.curWindowMaxOriginalTsNs = originalTsNs
 	}
 
+	logBuffer.trackWindowOffset(logEntry.Offset)
 	if logEntry.Offset >= logBuffer.offset {
 		logBuffer.offset = logEntry.Offset + 1
 	}
 	return nil
+}
+
+// trackWindowOffset widens the current window's offset range. It runs after a
+// rollover has sealed the previous window, so each window claims only its own entries.
+func (logBuffer *LogBuffer) trackWindowOffset(offset int64) {
+	if offset < 0 {
+		return
+	}
+	if !logBuffer.hasOffsets {
+		logBuffer.minOffset, logBuffer.maxOffset, logBuffer.hasOffsets = offset, offset, true
+		return
+	}
+	logBuffer.minOffset = min(logBuffer.minOffset, offset)
+	logBuffer.maxOffset = max(logBuffer.maxOffset, offset)
 }
 
 func (logBuffer *LogBuffer) AddDataToBuffer(partitionKey, data []byte, processingTsNs int64) error {
@@ -670,21 +668,6 @@ func (logBuffer *LogBuffer) AddDataToBufferAndGetTs(partitionKey, data []byte, p
 		logBuffer.hasOffsets = false
 	}
 
-	// Track offset ranges for Kafka integration
-	// Track the current offset being written
-	if !logBuffer.hasOffsets {
-		logBuffer.minOffset = logBuffer.offset
-		logBuffer.maxOffset = logBuffer.offset
-		logBuffer.hasOffsets = true
-	} else {
-		if logBuffer.offset < logBuffer.minOffset {
-			logBuffer.minOffset = logBuffer.offset
-		}
-		if logBuffer.offset > logBuffer.maxOffset {
-			logBuffer.maxOffset = logBuffer.offset
-		}
-	}
-
 	if logBuffer.startTime.Add(logBuffer.flushInterval).Before(ts) || len(logBuffer.buf)-logBuffer.pos < size+4 {
 		toFlush = logBuffer.copyToFlush()
 		logBuffer.startTime = ts
@@ -725,6 +708,7 @@ func (logBuffer *LogBuffer) AddDataToBufferAndGetTs(partitionKey, data []byte, p
 		logBuffer.curWindowMaxOriginalTsNs = originalTsNs
 	}
 
+	logBuffer.trackWindowOffset(logEntry.Offset)
 	logBuffer.offset++
 	return logEntry.TsNs, nil
 }

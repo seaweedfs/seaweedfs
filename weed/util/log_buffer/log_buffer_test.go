@@ -650,3 +650,31 @@ func TestAddLogEntryKeepsAssignedOffset(t *testing.T) {
 		t.Fatalf("offset %d, next %d; want 500, 501", entry.Offset, lb.offset)
 	}
 }
+
+// The entry that rolls the window over belongs to the new window, not the sealed one.
+func TestWindowOffsetRangeAcrossRollover(t *testing.T) {
+	type window struct{ min, max int64 }
+	flushed := make(chan window, 4)
+	lb := NewLogBuffer("test", time.Second, func(_ *LogBuffer, _, _ time.Time, _ []byte, minOffset, maxOffset int64) {
+		flushed <- window{minOffset, maxOffset}
+	}, nil, func() {})
+
+	start := time.Now().UnixNano()
+	for i, ts := range []int64{start, start + int64(time.Millisecond), start + int64(2*time.Second)} {
+		if err := lb.AddLogEntryToBuffer(&filer_pb.LogEntry{TsNs: ts, Key: []byte("k"), Offset: -1}); err != nil {
+			t.Fatalf("append %d: %v", i, err)
+		}
+	}
+	lb.ShutdownLogBuffer()
+	lb.WaitForShutdown()
+	close(flushed)
+
+	var got []window
+	for w := range flushed {
+		got = append(got, w)
+	}
+	want := []window{{0, 1}, {2, 2}}
+	if len(got) != len(want) || got[0] != want[0] || got[1] != want[1] {
+		t.Fatalf("flushed windows %v, want %v", got, want)
+	}
+}
