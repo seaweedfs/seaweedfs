@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/filerpb"
 )
 
 // The durable bound includes accepted, running and stalled records. Reopening
@@ -110,5 +112,60 @@ func TestSnapshotOperationRetirementConcurrentAdmissionsShareLastSlot(t *testing
 	}
 	if admitted != 1 {
 		t.Fatalf("4095 pending receipts leave one shared slot, but %d of %d independent admissions succeeded", admitted, contenders)
+	}
+}
+
+// A transport failure before the receipt file's create applies leaves only the
+// admission authority. That durable intent must still exclude changed retries.
+type snapshotOperationMissingReceiptFiler struct {
+	Filer
+	failNext bool
+}
+
+func (f *snapshotOperationMissingReceiptFiler) CreateEntry(ctx context.Context, dir string, entry *filerpb.Entry, exclusive bool) error {
+	if f.failNext && string(entry.Extended[layoutKind]) == "snapshot-operation" {
+		f.failNext = false
+		return errors.New("receipt create interrupted before persistence")
+	}
+	return f.Filer.CreateEntry(ctx, dir, entry, exclusive)
+}
+
+func TestSnapshotOperationTornAdmissionKeepsOriginalIntent(t *testing.T) {
+	for _, change := range []string{"name", "fingerprint"} {
+		t.Run(change, func(t *testing.T) {
+			ctx := context.Background()
+			_, _, original, _ := cleanFixture(t)
+			faults := &snapshotOperationMissingReceiptFiler{Filer: original.f, failNext: true}
+			store, err := NewLayoutStore(faults, original.b, original.root, original.id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			fingerprint := strings.Repeat("a", 64)
+			_, created, err := store.CreateSnapshotOperation(ctx, "torn-admission", "create", "daily", fingerprint)
+			var remote *CatalogError
+			if created || !errors.As(err, &remote) || !remote.Retryable {
+				t.Fatalf("interrupted admission must remain retryable: created=%v err=%v", created, err)
+			}
+			reopened, err := NewLayoutStore(original.f, original.b, original.root, original.id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			name, changedFingerprint := "daily", fingerprint
+			if change == "name" {
+				name = "other"
+			} else {
+				changedFingerprint = strings.Repeat("b", 64)
+			}
+			if _, created, err := reopened.CreateSnapshotOperation(ctx, "torn-admission", "create", name, changedFingerprint); created || !errors.Is(err, ErrSnapshotOperationIntent) {
+				t.Fatalf("torn admission forgot original %s: created=%v err=%v", change, created, err)
+			}
+			if _, _, err := reopened.CreateSnapshotOperation(ctx, "torn-admission", "create", "daily", fingerprint); err != nil {
+				t.Fatalf("same-intent retry could not repair its missing receipt: %v", err)
+			}
+			op, found, err := reopened.ReadSnapshotOperation(ctx, "torn-admission", "create")
+			if err != nil || !found || op.Name != "daily" || op.Fingerprint != fingerprint || op.State != "accepted" {
+				t.Fatalf("repaired receipt changed intent or executed work: found=%v receipt=%+v err=%v", found, op, err)
+			}
+		})
 	}
 }
