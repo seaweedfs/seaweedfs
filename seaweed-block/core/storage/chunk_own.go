@@ -30,7 +30,7 @@ func (l *chunkLayerImpl) OwnBatch(ctx context.Context, n int, foreign func(key s
 	defer l.capMu.Unlock()
 	l.stMu.Lock()
 	var picked []uint64
-	for _, idx := range sortedForeign(l.head.Chunks, foreign) {
+	for _, idx := range sortedForeign(l.headChunksLocked(), foreign) {
 		if len(picked) < n && l.chunkLocalLocked(idx) {
 			picked = append(picked, idx)
 		}
@@ -73,8 +73,8 @@ type ownCount struct {
 
 // ownProgressLocked counts HEAD's foreign chunks. Caller holds stMu.
 func (l *chunkLayerImpl) ownProgressLocked(foreign func(string) bool) ownCount {
-	c := ownCount{head: l.head.Chunks}
-	for _, idx := range sortedForeign(l.head.Chunks, foreign) {
+	c := ownCount{head: l.headChunksLocked()}
+	for _, idx := range sortedForeign(c.head, foreign) {
 		c.Remaining++
 		if !l.chunkLocalLocked(idx) {
 			c.NotLocal++

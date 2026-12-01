@@ -476,6 +476,9 @@ func boundedManifest(ctx context.Context, r *layout.Reader, rn layout.RootName, 
 	return m, err
 }
 
+// The layer's v1.1 attach reads HEAD through it segment by segment.
+var _ storage.ChunkSegmentReader = (*LayoutRemote)(nil)
+
 // EachSegment is GetHead one segment at a time (storage.ChunkSegmentReader):
 // HEAD's identity as GetHead returns it (no chunk listed), and fn called for
 // each segment HEAD's root names with its chunk range [first, end) (a

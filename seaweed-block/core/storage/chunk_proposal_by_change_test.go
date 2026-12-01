@@ -114,9 +114,9 @@ func TestV11LostCommitReplySettlesByChange(t *testing.T) {
 
 // On the v1.1 format a cut copies HEAD's chunks for its candidates only: its
 // base names those (at S and at S/16 chunks alike), and a landed commit
-// changes HEAD in place (the same map, the changed chunk replaced), where
-// the full form copied every chunk at the barrier, for the proposal and at
-// the install.
+// changes HEAD in place, its changed chunks only (a mark planted at an
+// unchanged index survives it, where a whole install would replace it), with
+// no flat map: the ref table is HEAD's chunks and equals the remote's.
 func TestV11CutCopiesOnlyItsCandidates(t *testing.T) {
 	withV11Format(t)
 	s, _ := v11Store(t)
@@ -129,25 +129,32 @@ func TestV11CutCopiesOnlyItsCandidates(t *testing.T) {
 	if _, err := l.Cut(ctTimeout(t)); err != nil {
 		t.Fatal(err)
 	}
+	planted := chunkRef{Key: "planted", Encoding: "full"}
 	l.stMu.Lock()
-	before := reflect.ValueOf(l.head.Chunks).Pointer()
+	real3, _ := l.headRef(3)
+	setHeadChunkForTest(l, 3, planted) // chunk 3 is not in the next cut
 	l.stMu.Unlock()
 	w.write(t, s, 2*ctChunkBlocks, 0x77)
 	if _, err := l.Cut(ctTimeout(t)); err != nil {
 		t.Fatal(err)
 	}
 	l.stMu.Lock()
-	after, n, ref2 := reflect.ValueOf(l.head.Chunks).Pointer(), len(l.head.Chunks), l.head.Chunks[2]
+	got3, _ := l.headRef(3)
+	setHeadChunkForTest(l, 3, real3)
+	whole, flat := l.wholeHeadLocked(), l.head.Chunks
 	l.stMu.Unlock()
-	if after != before {
-		t.Fatal("a landed commit by change copied HEAD's chunk map instead of changing it in place")
+	if got3 != planted {
+		t.Fatal("a landed commit by change reinstalled HEAD whole instead of changing its changed chunks")
+	}
+	if flat != nil {
+		t.Fatalf("the layer keeps a flat map of %d chunks beside the ref table", len(flat))
 	}
 	remote, err := f.GetHead(ctTimeout(t))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := remote.Chunks; n != len(got) || ref2 != got[2] {
-		t.Fatalf("HEAD changed in place is not the remote's: %d chunks, chunk 2 %+v; remote %d, %+v", n, ref2, len(got), got[2])
+	if !reflect.DeepEqual(whole.Chunks, remote.Chunks) {
+		t.Fatalf("HEAD changed in place is not the remote's: %d chunks, remote %d", len(whole.Chunks), len(remote.Chunks))
 	}
 	for _, s := range []uint64{16384, 16384 / 16} {
 		h := chunkHead{Gen: 5, Epoch: 1, Holder: "h", Chunks: make(map[uint64]chunkRef, s)}

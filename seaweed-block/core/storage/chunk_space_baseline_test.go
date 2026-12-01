@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"fmt"
-	"os"
 	"runtime"
 	"strings"
 	"testing"
@@ -130,7 +129,13 @@ func TestSpaceMeasurementControls(t *testing.T) {
 	long := strings.Repeat("v", 101) // a 100-byte longer owner name
 	longer := heldPerChunk(t, chunks, 1, long)
 	t.Logf("held per chunk with keys 100 B longer: %.0f B (+%.0f)", longer, longer-geo[1])
-	if longer-geo[1] < 60 || longer-geo[1] > 160 {
+	if chunkV11Format {
+		// The ref table derives canonical keys from an interned owner prefix:
+		// a longer owner name costs once, not per chunk.
+		if d := longer - geo[1]; d > 10 || d < -10 {
+			t.Fatalf("keys 100 B longer moved the ref table's held heap by %.0f B/chunk, want about 0 (owner prefix interned)", d)
+		}
+	} else if longer-geo[1] < 60 || longer-geo[1] > 160 {
 		t.Fatalf("keys 100 B longer moved the held heap by %.0f B/chunk, want about 100", longer-geo[1])
 	}
 }
@@ -139,9 +144,10 @@ func TestSpaceMeasurementControls(t *testing.T) {
 // chunk for a 1 TiB volume's chunk count (262,144; one-block chunks, which
 // TestSpaceMeasurementControls shows stand for 4 MiB ones), every chunk
 // named by HEAD with canonical keys owned by the layer, after GC once the
-// layer is attached. With CHUNK_SPACE_RED=1 it asserts the target, at most
-// 200 B per chunk, which fails until PR 4 drops the flat map.
+// layer is attached, on the v1.1 format (the layer keeps HEAD's chunks in
+// the ref table, no flat map): at most 200 B per chunk.
 func TestSpacePerChunkAt1TiBShape(t *testing.T) {
+	withV11Format(t)
 	const chunks = 262144
 	m0 := heapNow()
 	oneMap := fullHead(chunks, "v1")
@@ -151,8 +157,8 @@ func TestSpacePerChunkAt1TiBShape(t *testing.T) {
 	per := heldPerChunk(t, chunks, 1, "v1")
 	t.Logf("SPACE at 1 TiB's chunk count (%d chunks, v1.1 format %v, canonical %d-byte keys): %.0f B/chunk held after attach; one flat map with its keys is %.0f B/chunk",
 		chunks, chunkV11Format, len(canonicalKey("v1", "309016fbc5b31531e1e7c44585851c7d", chunks-1, [32]byte{})), per, flat)
-	if os.Getenv("CHUNK_SPACE_RED") == "1" && per > 200 {
-		t.Fatalf("SPACE red: %.0f B/chunk, want at most 200", per)
+	if per > 200 {
+		t.Fatalf("SPACE: %.0f B/chunk held, want at most 200", per)
 	}
 }
 

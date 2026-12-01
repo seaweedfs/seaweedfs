@@ -195,7 +195,10 @@ type ChunkCleanStop struct {
 type upgradeSeed struct {
 	proof *ChunkCleanStop
 	head  chunkHead
-	zero  [32]byte
+	// ref reads HEAD's chunks (the layer's ref table on the v1.1 format,
+	// where head lists none); nil: head.Chunks.
+	ref  func(idx uint64) (chunkRef, bool)
+	zero [32]byte
 }
 
 // seedsLineage is the seed's lineage condition (the model's SameEpoch, by
@@ -232,9 +235,12 @@ func cleanStopHashes(seed *upgradeSeed, pos uint64) func(uint64) [32]byte {
 		return nil
 	}
 	log.Printf("level=INFO storage: chunk record upgrade: clean-stop seed at %d: whole local chunks take HEAD's hash", pos)
-	head, zero := seed.head, seed.zero
+	ref, zero := seed.ref, seed.zero
+	if ref == nil {
+		ref = headLookup(seed.head)
+	}
 	return func(chunk uint64) [32]byte {
-		if ref, ok := head.Chunks[chunk]; ok {
+		if ref, ok := ref(chunk); ok {
 			return ref.SHA256
 		}
 		return zero

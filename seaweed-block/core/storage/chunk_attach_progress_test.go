@@ -56,9 +56,13 @@ func TestAttachReportsItsVolumeSizedLocalWork(t *testing.T) {
 		// On the v1.1 format the presence save feeds the store's upgrade,
 		// then the record's pages (one entry per chunk of the volume) are
 		// written by the upgrade and judged at the open.
+		// The ref table holds the volume's chunks only: this HEAD names more
+		// than the store's, which the absent marking and the presence save
+		// then count per volume chunk.
 		want := uint64(4 * n)
 		if chunkV11Format {
-			want = 4*n + 2*uint64(s.NumBlocks())
+			vol := uint64(s.NumBlocks())
+			want = n + 3*min(n, vol) + 2*vol
 		}
 		if c.total != want {
 			t.Fatalf("reported %d entries, want %d (the HEAD copy, the absent marking, then the presence save's keys and lines, or the record's pages written and judged)", c.total, want)

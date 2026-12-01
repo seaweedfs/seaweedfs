@@ -89,7 +89,7 @@ func TestTheConfirmationAfterAHeadWriteReadsNoManifest(t *testing.T) {
 // already holds, it reads HEAD only and keeps its chunk list: no root and no
 // segment.
 func TestANoOpCutReadsNoManifestWhileHeadIsUnchanged(t *testing.T) {
-	_, _, l, counting, reads := manifestReads(t)
+	_, remote, l, counting, reads := manifestReads(t)
 	if _, err := l.Cut(context.Background()); err != nil { // publish the written chunks
 		t.Fatal(err)
 	}
@@ -104,7 +104,19 @@ func TestANoOpCutReadsNoManifestWhileHeadIsUnchanged(t *testing.T) {
 	if n := reads.Load(); n != 0 {
 		t.Fatalf("a no-op cut over an unchanged HEAD read %d roots or segments; want 0", n)
 	}
-	if len(res.Head.Chunks) != lrBlocks/lrChunkBlocks {
+	if res.Head.Chunks == nil {
+		// The v1.1 format: a cut's result reports HEAD's identity only. HEAD
+		// itself, read once the cut's reads are counted, still names every
+		// chunk at the result's generation.
+		counting.Store(false)
+		h, err := remote.GetHead(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if h.Gen != res.Head.Gen || len(h.Chunks) != lrBlocks/lrChunkBlocks {
+			t.Fatalf("after the no-op cut HEAD is gen %d with %d chunks; want the result's gen %d with the %d it already held", h.Gen, len(h.Chunks), res.Head.Gen, lrBlocks/lrChunkBlocks)
+		}
+	} else if len(res.Head.Chunks) != lrBlocks/lrChunkBlocks {
 		t.Fatalf("the no-op cut's HEAD names %d chunks; want the %d it already held", len(res.Head.Chunks), lrBlocks/lrChunkBlocks)
 	}
 }

@@ -158,7 +158,7 @@ func TestShadowFillRacedByAWriteEndsUnknown(t *testing.T) {
 		t.Fatalf("an unraced fill: %s, want HP", k)
 	}
 	l.stMu.Lock()
-	want := l.head.Chunks[3].SHA256
+	want := l.headChunk(3).SHA256
 	l.stMu.Unlock()
 	l.shadow.rec.mu.Lock()
 	got := l.shadow.rec.hashes[3]

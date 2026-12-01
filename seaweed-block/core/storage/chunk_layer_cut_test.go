@@ -6,7 +6,13 @@ import (
 	"testing"
 )
 
+// A cut's result on the v1.1 format reports HEAD's identity only (Chunks
+// nil): it is the same HEAD when that identity is b's.
 func sameHead(a, b chunkHead) bool {
+	if a.Chunks == nil && a.Gen != 0 {
+		return a.Gen == b.Gen && a.Epoch == b.Epoch && a.Holder == b.Holder && a.RemoteLSN == b.RemoteLSN &&
+			a.State == b.State && (a.DetachedBy == nil) == (b.DetachedBy == nil) && (a.DetachedBy == nil || *a.DetachedBy == *b.DetachedBy)
+	}
 	if a.Gen != b.Gen || a.Epoch != b.Epoch || a.Holder != b.Holder || a.RemoteLSN != b.RemoteLSN || len(a.Chunks) != len(b.Chunks) {
 		return false
 	}

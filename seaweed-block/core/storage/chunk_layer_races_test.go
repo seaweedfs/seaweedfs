@@ -134,7 +134,7 @@ func TestChunkLayer_StaleFillCannotInstallAfterReEviction(t *testing.T) {
 	// share one flight, so two guest reads cannot create this overlap.
 	impl := layer.(*chunkLayerImpl)
 	impl.stMu.Lock()
-	oldGen, oldRef := impl.absentGen[2], impl.head.Chunks[2]
+	oldGen, oldRef := impl.absentGen[2], impl.headChunk(2)
 	impl.stMu.Unlock()
 	readA := make(chan error, 1)
 	joinedA := make(chan struct{})

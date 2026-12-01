@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"math"
 	"math/rand/v2"
 	"strings"
 	"sync"
@@ -726,6 +727,28 @@ func (r *closeBoundRemote) GetHead(ctx context.Context) (storage.ChunkHead, erro
 	c, end := r.bindManifest(ctx)
 	defer end()
 	return r.ChunkRemote.GetHead(c)
+}
+
+// EachSegment forwards HEAD's read one segment at a time
+// (storage.ChunkSegmentReader) with GetHead's binding. A remote without it
+// is read whole and handed over as one segment.
+func (r *closeBoundRemote) EachSegment(ctx context.Context, fn func(first, end uint64, refs map[uint64]storage.ChunkRef) error) (storage.ChunkHead, error) {
+	c, end := r.bindManifest(ctx)
+	defer end()
+	if sr, ok := r.ChunkRemote.(storage.ChunkSegmentReader); ok {
+		return sr.EachSegment(c, fn)
+	}
+	h, err := r.ChunkRemote.GetHead(c)
+	if err != nil {
+		return storage.ChunkHead{}, err
+	}
+	if len(h.Chunks) > 0 {
+		if err := fn(0, math.MaxUint64, h.Chunks); err != nil {
+			return storage.ChunkHead{}, err
+		}
+	}
+	h.Chunks = nil
+	return h, nil
 }
 
 func (r *closeBoundRemote) GetHeadRoot(ctx context.Context) (storage.ChunkHead, error) {
