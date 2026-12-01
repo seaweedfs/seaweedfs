@@ -145,7 +145,7 @@ func (b *MessageQueueBroker) PublishMessage(stream mq_pb.SeaweedMessaging_Publis
 		localTopicPartition.Publishers.RemovePublisher(clientName)
 		// Use topic-aware shutdown logic to prevent aggressive removal of system topics
 		if localTopicPartition.MaybeShutdownLocalPartitionForTopic(t.Name) {
-			b.localTopicManager.RemoveLocalPartition(t, p)
+			b.localTopicManager.RemoveLocalPartition(t, localTopicPartition)
 			glog.V(0).Infof("Removed local topic %v partition %v", initMessage.Topic, initMessage.Partition)
 		}
 	}()

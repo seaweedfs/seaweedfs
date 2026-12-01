@@ -113,7 +113,7 @@ func (b *MessageQueueBroker) retireStaleLeader(t topic.Topic, p *topic.LocalPart
 	if p == nil || p.Fence == nil || (!p.Fence.IsLost() && p.Fence.Epoch >= epoch) {
 		return false
 	}
-	if !b.localTopicManager.RemoveLocalPartition(t, p.Partition) {
+	if !b.localTopicManager.RemoveLocalPartition(t, p) {
 		return false
 	}
 	b.accessLock.Unlock()

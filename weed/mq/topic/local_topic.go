@@ -34,23 +34,17 @@ func (localTopic *LocalTopic) findPartition(partition Partition) *LocalPartition
 	glog.V(4).Infof("No matching partition found for %s", partition.String())
 	return nil
 }
-func (localTopic *LocalTopic) removePartition(partition Partition) *LocalPartition {
+func (localTopic *LocalTopic) removePartition(p *LocalPartition) bool {
 	localTopic.partitionLock.Lock()
 	defer localTopic.partitionLock.Unlock()
 
-	foundPartitionIndex := -1
 	for i, localPartition := range localTopic.Partitions {
-		if localPartition.Partition.LogicalEquals(partition) {
-			foundPartitionIndex = i
-			break
+		if localPartition == p {
+			localTopic.Partitions = append(localTopic.Partitions[:i], localTopic.Partitions[i+1:]...)
+			return true
 		}
 	}
-	if foundPartitionIndex == -1 {
-		return nil
-	}
-	removed := localTopic.Partitions[foundPartitionIndex]
-	localTopic.Partitions = append(localTopic.Partitions[:foundPartitionIndex], localTopic.Partitions[foundPartitionIndex+1:]...)
-	return removed
+	return false
 }
 func (localTopic *LocalTopic) addPartition(localPartition *LocalPartition) {
 	localTopic.partitionLock.Lock()
