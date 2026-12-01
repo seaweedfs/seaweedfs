@@ -379,7 +379,7 @@ func (p *Publisher) WorkspaceSourceMoved(volume, replica, server string) (Publis
 func (p *Publisher) workspaceLineLocked(volume string) (subKey, assignmentState, bool) {
 	var key subKey
 	var line assignmentState
-	for k, s := range p.state {
+	for k, s := range p.volumeStateLocked(volume) {
 		if k.volumeID == volume && s.present && s.info.Epoch > line.info.Epoch {
 			key, line = k, s
 		}
@@ -550,7 +550,7 @@ func (p *Publisher) prepareWorkspaceMoveLocked(ask AssignmentAsk, g workspaceGra
 			return nil, 0, time.Time{}, fmt.Errorf("workspace clean move needs detached HEAD and matching revocation ACK")
 		}
 	}
-	max := maxPublishedEpochForVolume(p.state, q.VolumeID)
+	max := maxPublishedEpochForVolume(p.volumeStateLocked(q.VolumeID), q.VolumeID)
 	for _, r := range s.Moves {
 		if r.NewEpoch > max {
 			max = r.NewEpoch
