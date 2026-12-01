@@ -55,8 +55,9 @@ var cmdServer = &Command{
 
   Optionally, a filer server can be started.
   Also optionally, a S3 gateway can be started.
-  A S3 gateway brings a message queue broker on -mq.broker.port; use
-  -mq.broker=false to leave it out.
+  When grpc.msg_broker has a cert and key in security.toml, a S3 gateway
+  brings a message queue broker on -mq.broker.port; use -mq.broker=false
+  to leave it out, or -mq.broker=true to run a broker without TLS.
 
   `,
 }
@@ -86,7 +87,7 @@ var (
 	isStartingSftp         = cmdServer.Flag.Bool("sftp", false, "whether to start Sftp server")
 	isStartingIam          = cmdServer.Flag.Bool("iam", false, "whether to start IAM service")
 	isStartingWebDav       = cmdServer.Flag.Bool("webdav", false, "whether to start WebDAV gateway")
-	isStartingMqBroker     = cmdServer.Flag.Bool("mq.broker", false, "whether to start message queue broker; with -s3 it starts unless set to false")
+	isStartingMqBroker     = cmdServer.Flag.Bool("mq.broker", false, "whether to start message queue broker; when not set, -s3 starts one beside the gateway if grpc.msg_broker has a cert and key in security.toml")
 	isStartingMqAgent      = cmdServer.Flag.Bool("mq.agent", false, "whether to start message queue agent")
 
 	False = false
@@ -261,10 +262,11 @@ func init() {
 
 // serverRunsMqBrokerBesideS3 reports whether the S3 gateway starts the broker.
 // -mq.broker (or -mq.agent) starts it on its own and a failure to start is
-// fatal; -s3 alone brings it along and a failure is only logged, so a host
-// that already runs a broker on the port keeps its gateway.
+// fatal; -s3 with -mq.broker unset brings it along when grpc.msg_broker TLS
+// is configured, and a failure is only logged, so a host that already runs a
+// broker on the port keeps its gateway.
 func serverRunsMqBrokerBesideS3(s3, broker, brokerFlagPassed bool) bool {
-	return s3 && !broker && !brokerFlagPassed
+	return s3 && !broker && wantsMqBrokerBesideS3("mq.broker", broker, brokerFlagPassed)
 }
 
 // serverPortsBesideS3 lists the ports of the other servers weed server

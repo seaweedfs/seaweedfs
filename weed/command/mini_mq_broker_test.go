@@ -35,6 +35,8 @@ func TestMqBrokerDefaultPortBelowEphemeralFloor(t *testing.T) {
 }
 
 func TestMiniRunsMqBrokerOnlyBesideS3(t *testing.T) {
+	// Mini keeps its broker on by default without grpc.msg_broker TLS.
+	withMqBrokerTLS(t, false)
 	oldS3, oldBroker := *miniEnableS3, *miniEnableMqBroker
 	defer func() { *miniEnableS3, *miniEnableMqBroker = oldS3, oldBroker }()
 	for _, tc := range []struct {

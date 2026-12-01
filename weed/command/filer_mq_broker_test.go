@@ -5,7 +5,7 @@ import "testing"
 func TestFilerS3MqBrokerFlagDefaults(t *testing.T) {
 	for name, want := range map[string]string{
 		"s3":                "false",
-		"s3.mq.broker":      "true",
+		"s3.mq.broker":      "false",
 		"s3.mq.broker.port": "17777",
 	} {
 		flag := cmdFiler.Flag.Lookup(name)
@@ -21,18 +21,20 @@ func TestFilerS3MqBrokerFlagDefaults(t *testing.T) {
 func TestFilerRunsMqBrokerOnlyBesideS3(t *testing.T) {
 	oldS3, oldBroker := *filerStartS3, *filerStartS3MqBroker
 	defer func() { *filerStartS3, *filerStartS3MqBroker = oldS3, oldBroker }()
-	for _, tc := range []struct {
-		name       string
-		s3, broker bool
-		want       bool
-	}{
-		{"-s3", true, true, true},
-		{"-s3 -s3.mq.broker=false", true, false, false},
-		{"no -s3", false, true, false},
-	} {
-		*filerStartS3, *filerStartS3MqBroker = tc.s3, tc.broker
-		if got := filerRunsMqBrokerBesideS3(); got != tc.want {
-			t.Errorf("%s: runs broker %v, want %v", tc.name, got, tc.want)
-		}
+	for _, tc := range mqBrokerDefaultCases {
+		t.Run("-s3 "+tc.name, func(t *testing.T) {
+			withMqBrokerTLS(t, tc.tls)
+			*filerStartS3, *filerStartS3MqBroker = true, tc.value
+			if got := filerRunsMqBrokerBesideS3(tc.passed); got != tc.want {
+				t.Errorf("runs broker %v, want %v", got, tc.want)
+			}
+		})
 	}
+	t.Run("no -s3", func(t *testing.T) {
+		withMqBrokerTLS(t, true)
+		*filerStartS3, *filerStartS3MqBroker = false, true
+		if filerRunsMqBrokerBesideS3(true) {
+			t.Error("broker started without the S3 gateway")
+		}
+	})
 }

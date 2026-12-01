@@ -588,7 +588,7 @@ func initMiniS3Flags() {
 	// In mini mode, S3 uses the shared debug server started at line 681, not its own separate debug server
 	miniS3Options.debug = new(bool) // explicitly false
 	miniS3Options.debugPort = cmdMini.Flag.Int("s3.debug.port", 6060, "http port for debugging (unused in mini mode)")
-	miniEnableMqBroker = cmdMini.Flag.Bool("mq.broker", true, mqBrokerBesideS3Usage)
+	miniEnableMqBroker = cmdMini.Flag.Bool("mq.broker", true, "start a message queue broker beside the S3 gateway, on its own gRPC port, with or without grpc.msg_broker TLS")
 	miniMqBrokerOptions.port = cmdMini.Flag.Int("mq.broker.port", defaultMqBrokerPort, "message queue broker gRPC listen port")
 }
 

@@ -174,11 +174,31 @@ func init() {
 	s3StandaloneOptions.routedLookupTimeout = cmdS3.Flag.Duration("routedLookupTimeout", defaultS3RoutedLookupTimeout, s3RoutedLookupTimeoutUsage)
 	s3StandaloneOptions.unreachableOwnerTTL = cmdS3.Flag.Duration("unreachableOwnerTTL", defaultS3UnreachableOwnerTTL, s3UnreachableOwnerTTLUsage)
 	s3StandaloneOptions.volumeLookupTimeout = cmdS3.Flag.Duration("volumeLookupTimeout", defaultS3VolumeLookupTimeout, s3VolumeLookupTimeoutUsage)
-	s3StandaloneStartMqBroker = cmdS3.Flag.Bool("mq.broker", true, mqBrokerBesideS3Usage)
+	s3StandaloneStartMqBroker = cmdS3.Flag.Bool("mq.broker", false, mqBrokerBesideS3Usage)
 	s3StandaloneMqBrokerOptions.port = cmdS3.Flag.Int("mq.broker.port", defaultMqBrokerPort, "message queue broker gRPC listen port")
 }
 
-const mqBrokerBesideS3Usage = "start a message queue broker beside the S3 gateway, on its own gRPC port; it joins the cluster like any other broker"
+const mqBrokerBesideS3Usage = "start a message queue broker beside the S3 gateway, on its own gRPC port; it joins the cluster like any other broker. When not set, it starts only if grpc.msg_broker has a cert and key in security.toml"
+
+// mqBrokerTLSConfigured reports whether security.toml gives the broker a
+// server cert and key. Without them the broker serves any peer.
+func mqBrokerTLSConfigured() bool {
+	v := util.GetViper()
+	return v.GetString("grpc.msg_broker.cert") != "" && v.GetString("grpc.msg_broker.key") != ""
+}
+
+// wantsMqBrokerBesideS3 decides the broker beside a gateway: a flag given on
+// the command line wins, and an unset one starts it only with TLS.
+func wantsMqBrokerBesideS3(flagName string, value, passed bool) bool {
+	if passed {
+		return value
+	}
+	if mqBrokerTLSConfigured() {
+		return true
+	}
+	glog.V(0).Infof("message queue broker beside the S3 gateway is off: grpc.msg_broker TLS is not configured; -%s=true runs it without TLS", flagName)
+	return false
+}
 
 var cmdS3 = &Command{
 	UsageLine: "s3 [-port=8333] [-filer=<ip:port>[,<ip:port>]...] [-config=</path/to/config.json>]",
@@ -268,11 +288,12 @@ var cmdS3 = &Command{
 	and no configuration is available from the filer. This provides a simple way
 	to get started without requiring configuration files.
 
-	The gateway also runs a message queue broker on -mq.broker.port (17777),
-	a separate gRPC server that finds the masters through the filer and joins
-	the cluster like any other broker. If the broker cannot start, for example
-	because the port is taken, the gateway logs it and keeps serving.
-	Use -mq.broker=false to run the gateway alone.
+	When grpc.msg_broker has a cert and key in security.toml, the gateway
+	also runs a message queue broker on -mq.broker.port (17777), a separate
+	gRPC server that finds the masters through the filer and joins the
+	cluster like any other broker. -mq.broker=true runs it without TLS too,
+	and -mq.broker=false never runs it. If the broker cannot start, for
+	example because the port is taken, the gateway logs it and keeps serving.
 
 `,
 }
@@ -293,7 +314,7 @@ func runS3(cmd *Command, args []string) bool {
 	}
 	go stats_collect.StartMetricsServer(*s3StandaloneOptions.metricsHttpIp, *s3StandaloneOptions.metricsHttpPort)
 
-	if *s3StandaloneStartMqBroker {
+	if wantsMqBrokerBesideS3("mq.broker", *s3StandaloneStartMqBroker, isFlagExplicitlySet(cmdS3, "mq.broker")) {
 		s3StandaloneOptions.mqBroker = s3StandaloneOptions.brokerBeside(&s3StandaloneMqBrokerOptions)
 		if err := s3StandaloneOptions.checkMqBrokerPort("mq.broker.port", isFlagExplicitlySet(cmdS3, "mq.broker.port")); err != nil {
 			glog.Fatalf("%v", err)

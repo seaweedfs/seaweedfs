@@ -31,20 +31,22 @@ func TestServerGatewayDataCenterFlags(t *testing.T) {
 
 func TestServerStartsAtMostOneMqBroker(t *testing.T) {
 	for _, tc := range []struct {
-		name                         string
-		s3, broker, passed, agent    bool
-		wantStandalone, wantBesideS3 bool
+		name                           string
+		s3, broker, passed, agent, tls bool
+		wantStandalone, wantBesideS3   bool
 	}{
-		{name: "nothing"},
-		{name: "-s3", s3: true, wantBesideS3: true},
-		{name: "-s3 -mq.broker=false", s3: true, passed: true},
-		{name: "-s3 -mq.broker", s3: true, broker: true, passed: true, wantStandalone: true},
+		{name: "nothing", tls: true},
+		{name: "-s3 with TLS", s3: true, tls: true, wantBesideS3: true},
+		{name: "-s3 without TLS", s3: true},
+		{name: "-s3 -mq.broker=false with TLS", s3: true, passed: true, tls: true},
+		{name: "-s3 -mq.broker without TLS", s3: true, broker: true, passed: true, wantStandalone: true},
 		{name: "-mq.broker", broker: true, passed: true, wantStandalone: true},
-		{name: "-mq.broker=false", passed: true},
-		{name: "-s3 -mq.agent", s3: true, agent: true, wantStandalone: true},
-		{name: "-s3 -mq.agent -mq.broker=false", s3: true, passed: true, agent: true, wantStandalone: true},
+		{name: "-mq.broker=false", passed: true, tls: true},
+		{name: "-s3 -mq.agent", s3: true, agent: true, tls: true, wantStandalone: true},
+		{name: "-s3 -mq.agent -mq.broker=false", s3: true, passed: true, agent: true, tls: true, wantStandalone: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			withMqBrokerTLS(t, tc.tls)
 			// runServer turns -mq.agent into -mq.broker before deciding.
 			broker := tc.broker || tc.agent
 			besideS3 := serverRunsMqBrokerBesideS3(tc.s3, broker, tc.passed)

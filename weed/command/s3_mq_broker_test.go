@@ -12,7 +12,7 @@ import (
 
 func TestS3MqBrokerFlagDefaults(t *testing.T) {
 	for name, want := range map[string]string{
-		"mq.broker":      "true",
+		"mq.broker":      "false",
 		"mq.broker.port": "17777",
 	} {
 		flag := cmdS3.Flag.Lookup(name)
@@ -22,6 +22,45 @@ func TestS3MqBrokerFlagDefaults(t *testing.T) {
 		if flag.DefValue != want {
 			t.Errorf("-%s default = %q, want %q", name, flag.DefValue, want)
 		}
+	}
+}
+
+// withMqBrokerTLS sets or clears grpc.msg_broker cert and key for the test.
+func withMqBrokerTLS(t *testing.T, on bool) {
+	t.Helper()
+	v := util.GetViper()
+	cert, key := "", ""
+	if on {
+		cert, key = "/etc/seaweedfs/broker.crt", "/etc/seaweedfs/broker.key"
+	}
+	v.Set("grpc.msg_broker.cert", cert)
+	v.Set("grpc.msg_broker.key", key)
+	t.Cleanup(func() {
+		v.Set("grpc.msg_broker.cert", "")
+		v.Set("grpc.msg_broker.key", "")
+	})
+}
+
+// The cases the flag of weed s3, weed server and weed filer share.
+var mqBrokerDefaultCases = []struct {
+	name               string
+	tls, value, passed bool
+	want               bool
+}{
+	{"unset with TLS", true, false, false, true},
+	{"unset without TLS", false, false, false, false},
+	{"explicit true without TLS", false, true, true, true},
+	{"explicit false with TLS", true, false, true, false},
+}
+
+func TestS3MqBrokerStartsByDefaultOnlyWithTLS(t *testing.T) {
+	for _, tc := range mqBrokerDefaultCases {
+		t.Run(tc.name, func(t *testing.T) {
+			withMqBrokerTLS(t, tc.tls)
+			if got := wantsMqBrokerBesideS3("mq.broker", tc.value, tc.passed); got != tc.want {
+				t.Errorf("weed s3 runs broker %v, want %v", got, tc.want)
+			}
+		})
 	}
 }
 
