@@ -59,6 +59,9 @@ func filerRunsMqBrokerBesideS3(brokerFlagPassed bool) bool {
 // filer starts with its gateway, derived gRPC ports included.
 func filerPortsBesideS3() []int {
 	ports := append([]int{*f.metricsHttpPort}, withGrpc(f.port, f.portGrpc)...)
+	if *f.debug {
+		ports = append(ports, *f.debugPort)
+	}
 	if *f.publicPort != 0 {
 		ports = append(ports, *f.publicPort)
 	}
