@@ -20,19 +20,18 @@ import (
 type filerHealth struct {
 	address      pb.ServerAddress
 	failureCount int32
-	lastFailure  time.Time
-	backoffUntil time.Time
+	// Unix nanoseconds; calls through one accessor run concurrently
+	backoffUntilNs atomic.Int64
 }
 
 // isHealthy returns true if the filer is not in backoff period
 func (fh *filerHealth) isHealthy() bool {
-	return time.Now().After(fh.backoffUntil)
+	return time.Now().UnixNano() > fh.backoffUntilNs.Load()
 }
 
 // recordFailure updates failure count and sets backoff time using exponential backoff
 func (fh *filerHealth) recordFailure() {
 	count := atomic.AddInt32(&fh.failureCount, 1)
-	fh.lastFailure = time.Now()
 
 	// Exponential backoff: 1s, 2s, 4s, 8s, 16s, 32s, max 30s
 	// Calculate 2^(count-1) but cap the result at 30 seconds
@@ -40,7 +39,7 @@ func (fh *filerHealth) recordFailure() {
 	if backoffSeconds > 30 {
 		backoffSeconds = 30
 	}
-	fh.backoffUntil = time.Now().Add(time.Duration(backoffSeconds) * time.Second)
+	fh.backoffUntilNs.Store(time.Now().Add(time.Duration(backoffSeconds) * time.Second).UnixNano())
 
 	glog.V(1).Infof("Filer %v failed %d times, backing off for %ds", fh.address, count, backoffSeconds)
 }
@@ -48,7 +47,7 @@ func (fh *filerHealth) recordFailure() {
 // recordSuccess resets failure count and clears backoff
 func (fh *filerHealth) recordSuccess() {
 	atomic.StoreInt32(&fh.failureCount, 0)
-	fh.backoffUntil = time.Time{}
+	fh.backoffUntilNs.Store(0)
 }
 
 type FilerClientAccessor struct {
@@ -69,9 +68,7 @@ func (fca *FilerClientAccessor) getOrCreateFilerHealth(address pb.ServerAddress)
 	}
 
 	newHealth := &filerHealth{
-		address:      address,
-		failureCount: 0,
-		backoffUntil: time.Time{},
+		address: address,
 	}
 
 	actual, _ := fca.filerHealthMap.LoadOrStore(address, newHealth)
