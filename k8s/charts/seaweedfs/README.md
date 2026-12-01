@@ -267,6 +267,12 @@ filer:
     enabled: true
 ```
 
+### Message queue broker
+
+Every S3 gateway also runs a message queue broker, on gRPC port 17777 by default. `s3.mqBrokerPort`, `filer.s3.mqBrokerPort` and `allInOne.s3.mqBrokerPort` (which inherits `s3.mqBrokerPort` when null) set the port, and 0 turns the broker off.
+
+Brokers register with the master, and clients and other brokers dial the address they find there, which is the pod IP, not a Service. With `networkPolicy.enabled` the chart admits the port from the release's own pods; publishers and subscribers elsewhere need an `extraIngress` rule for it.
+
 ### Enabling Authentication to S3
 
 To enable authentication for S3, you have two options:
