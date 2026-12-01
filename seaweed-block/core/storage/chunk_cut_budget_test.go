@@ -16,7 +16,11 @@ type testCutBudget struct {
 	payload, saved             int64
 	abort                      func(error)
 	probe                      func()
+	progressed                 int
 }
+
+// Progress counts the cut's progress reports (BudgetProgress).
+func (b *testCutBudget) Progress(uint64) { b.mu.Lock(); b.progressed++; b.mu.Unlock() }
 
 func (b *testCutBudget) Admit(_ context.Context, payload int64, abort func(error)) (uint64, error) {
 	b.mu.Lock()

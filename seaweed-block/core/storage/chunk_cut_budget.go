@@ -16,6 +16,12 @@ type Budget interface {
 	Release(ticket uint64)
 }
 
+// BudgetProgress is a Budget that renews a hold while its work progresses
+// (seam).
+type BudgetProgress interface {
+	Progress(ticket uint64)
+}
+
 type cutBudgetReservation struct {
 	budget Budget
 	ticket uint64

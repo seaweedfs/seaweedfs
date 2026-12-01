@@ -59,10 +59,12 @@ type Config struct {
 	BytesPerSecond           int64
 	FallbackVolumes          int
 	MaxHold                  time.Duration
+	// NoProgress is the hold's no-progress window (seam).
+	NoProgress time.Duration
 }
 
 func DefaultConfig(dir string) Config {
-	return Config{Directory: dir, NormalSlots: 3, UrgentSlots: 1, FillSlots: 2, IdleSlots: 1, PayloadBytes: 64 << 20, COWBytes: 1 << 30, BytesPerSecond: 64 << 20, FallbackVolumes: 200, MaxHold: 5 * time.Minute}
+	return Config{Directory: dir, NormalSlots: 3, UrgentSlots: 1, FillSlots: 2, IdleSlots: 1, PayloadBytes: 64 << 20, COWBytes: 1 << 30, BytesPerSecond: 64 << 20, FallbackVolumes: 200, MaxHold: 5 * time.Minute, NoProgress: 60 * time.Second}
 }
 func (c Config) Validate() error {
 	if !filepath.IsAbs(c.Directory) || c.NormalSlots < 1 || c.NormalSlots > 256 || c.UrgentSlots < 1 || c.UrgentSlots > 256 || c.FillSlots < 0 || c.FillSlots > 256 || c.IdleSlots < 0 || c.IdleSlots > 256 || c.NormalSlots+c.UrgentSlots+c.FillSlots+c.IdleSlots > 256 || c.PayloadBytes <= 0 || c.COWBytes <= 0 || c.BytesPerSecond <= 0 || c.FallbackVolumes < 1 || c.FallbackVolumes > 65536 || c.MaxHold <= 0 {
@@ -350,6 +352,10 @@ func (l *Limiter) Admit(ctx context.Context, payload int64, abort func(error)) (
 	}
 	return id, nil
 }
+
+// Progress reports that the work holding id progressed (seam).
+func (l *Limiter) Progress(id uint64) {}
+
 func (l *Limiter) revoke(id uint64) {
 	l.mu.Lock()
 	x := l.live[id]
