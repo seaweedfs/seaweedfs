@@ -968,9 +968,11 @@ func (p *DurableProvider) chunkLoop(ctx context.Context, volumeID string, layer 
 		TakeTicket(dueHostNs int64) (*hostlimit.Ticket, error)
 	})
 	var ticket *hostlimit.Ticket
-	// requeue: the last attempt was admitted on its ticket and then failed,
-	// so its next ticket goes to the back of the queue (the host's now),
-	// never back to the schedule's due time ahead of the cuts that waited.
+	// requeue: an attempt of this turn was admitted on its ticket and then
+	// failed, so every later ticket of the turn goes to the back of the queue
+	// (the host's now), never back to the schedule's due time ahead of the
+	// cuts that waited. Only a success ends the turn; a wait, a refusal or a
+	// dropped ticket leaves it set.
 	requeue := false
 	dropTicket := func(reason string) {
 		if ticket != nil {
@@ -1062,7 +1064,12 @@ func (p *DurableProvider) chunkLoop(ctx context.Context, volumeID string, layer 
 		if consumed {
 			ticket = nil // admitted: the limiter consumed it, whatever the cut did after
 		}
-		requeue = consumed && err != nil
+		switch {
+		case err == nil:
+			requeue = false
+		case consumed:
+			requeue = true
+		}
 		switch {
 		case err == nil:
 			dropTicket("") // admitted: the limiter consumed it
