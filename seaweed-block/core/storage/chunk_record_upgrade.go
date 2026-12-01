@@ -94,6 +94,12 @@ var errPresenceAfterMarker = errors.New("storage: chunk record: the presence fil
 // which takes no seed). A store marked at another epoch is refused. Only an
 // unmarked store is seeded from the presence file.
 func upgradeChunkRecord(ctx context.Context, s *WALStore, epoch uint64) error {
+	return upgradeChunkRecordWith(ctx, s, epoch, nil)
+}
+
+// upgradeChunkRecordWith is upgradeChunkRecord reporting each page's entries
+// as it is written to progress (an attach's volume-sized work; nil for none).
+func upgradeChunkRecordWith(ctx context.Context, s *WALStore, epoch uint64, progress func(uint64)) error {
 	cb := s.ChunkBlocks()
 	if cb == 0 {
 		return errors.New("storage: chunk record upgrade needs an owned chunk map")
@@ -102,7 +108,7 @@ func upgradeChunkRecord(ctx context.Context, s *WALStore, epoch uint64) error {
 	dir, presence := chunkRecordDir(s.path), chunkPresencePath(s.path)
 	prepare := func(r ChunkCoverageReader) error {
 		pos, _, _ := s.Boundaries()
-		return writeChunkRecordPagesFrom(dir, chunks, pos, r)
+		return writeChunkRecordPagesFrom(dir, chunks, pos, r, progress)
 	}
 	if marked, e := s.ChunkStateMarker(); marked {
 		if e != epoch {
@@ -159,7 +165,7 @@ func upgradeChunkRecord(ctx context.Context, s *WALStore, epoch uint64) error {
 
 // writeChunkRecordPagesFrom writes every page, valid through pos, with each
 // chunk's state from its coverage by the kernel's Rebuilt event.
-func writeChunkRecordPagesFrom(dir string, chunks, pos uint64, r ChunkCoverageReader) error {
+func writeChunkRecordPagesFrom(dir string, chunks, pos uint64, r ChunkCoverageReader, progress func(uint64)) error {
 	for seg := uint64(0); seg < chunkRecordSegments(chunks); seg++ {
 		p := &chunkRecordPage{Segment: seg, ValidThrough: pos, Entries: make([]chunkRecordEntry, chunkRecordSegmentLen(chunks, seg))}
 		for i := range p.Entries {
@@ -178,6 +184,9 @@ func writeChunkRecordPagesFrom(dir string, chunks, pos uint64, r ChunkCoverageRe
 		}
 		if err := writeChunkRecordPage(dir, p); err != nil {
 			return err
+		}
+		if progress != nil {
+			progress(uint64(len(p.Entries)))
 		}
 	}
 	return nil

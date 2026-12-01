@@ -38,7 +38,7 @@ func (l *chunkLayerImpl) openChunkRecordV11() (*chunkRecordShadow, error) {
 	marked, epoch := s.ChunkStateMarker()
 	if !marked {
 		epoch = l.cfg.Epoch
-		if err := l.persistPresence(); err != nil {
+		if err := l.persistPresenceEach(l.attachProgress.add); err != nil {
 			return nil, err
 		}
 	}
@@ -52,7 +52,7 @@ func (l *chunkLayerImpl) openChunkRecordV11() (*chunkRecordShadow, error) {
 	// the pages are valid through it).
 	_, err := s.Sync()
 	if err == nil {
-		err = upgradeChunkRecord(l.ctx, s, epoch)
+		err = upgradeChunkRecordWith(l.ctx, s, epoch, l.attachProgress.add)
 	}
 	if h := testAfterChunkRecordUpgrade; h != nil {
 		h() // tests: the upgrade returned, the barrier is still released

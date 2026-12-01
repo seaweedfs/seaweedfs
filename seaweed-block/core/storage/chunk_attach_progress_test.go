@@ -53,12 +53,12 @@ func TestAttachReportsItsVolumeSizedLocalWork(t *testing.T) {
 		t.Cleanup(func() { _ = layer.Close() })
 		// The HEAD copy, the absent marking and the presence save (its key
 		// preparation, then each serialized line): every entry, as it completes.
-		// On the v1.1 format the presence save is gone; the record's pages
-		// (one entry per chunk of the volume) are written at the upgrade and
-		// judged at the open.
+		// On the v1.1 format the presence save feeds the store's upgrade,
+		// then the record's pages (one entry per chunk of the volume) are
+		// written by the upgrade and judged at the open.
 		want := uint64(4 * n)
 		if chunkV11Format {
-			want = 2*n + 2*uint64(s.NumBlocks())
+			want = 4*n + 2*uint64(s.NumBlocks())
 		}
 		if c.total != want {
 			t.Fatalf("reported %d entries, want %d (the HEAD copy, the absent marking, then the presence save's keys and lines, or the record's pages written and judged)", c.total, want)
