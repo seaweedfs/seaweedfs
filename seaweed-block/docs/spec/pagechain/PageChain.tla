@@ -1,6 +1,6 @@
 ------------------------------ MODULE PageChain ------------------------------
 (***************************************************************************)
-(* V8 page-chain crash rows (claude06, 2026-12-01; #894's list pages).     *)
+(* V8 page-chain crash rows (2026-12-01; #894's list pages).     *)
 (* CleanList kept a list inside HEAD; here it is a chain of immutable      *)
 (* content-named page objects that HEAD names by its head page.            *)
 (*                                                                         *)

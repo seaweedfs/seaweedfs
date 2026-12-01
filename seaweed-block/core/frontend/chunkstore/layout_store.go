@@ -255,8 +255,8 @@ func (s *LayoutStore) Create(ctx context.Context, rel string, raw []byte, sessio
 	if session == "" {
 		return errors.New("chunkstore: object needs a writer session")
 	}
-	// All object names end in their bytes' SHA-256; do not create a name
-	// for bytes it does not identify.
+	// Data names bind their bytes' SHA-256; list names additionally bind
+	// the page domain. Refuse bytes not authenticated by their typed name.
 	if strings.HasPrefix(rel, layout.ListDir+"/") {
 		if len(raw) > layout.MaxListPageBytes {
 			return layout.ErrMalformed
