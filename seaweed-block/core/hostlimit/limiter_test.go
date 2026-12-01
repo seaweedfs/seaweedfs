@@ -677,7 +677,10 @@ func TestFallbackDoesNotUnpaceAHealthyLease(t *testing.T) {
 		t.Fatalf("healthy normal admission after the pool came back: %v", err)
 	}
 	defer l.Release(normal)
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	// Paced at the budget over the one held coded slot (the fallback lease
+	// holds none): a second 16 MiB upload waits about a second, which does
+	// not fit in this deadline; an unpaced one would return at once.
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
 	defer cancel()
 	if err := l.WaitUpload(ctx, 16<<20); err != nil {
 		t.Fatal(err)
