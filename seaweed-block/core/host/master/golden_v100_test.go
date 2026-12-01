@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/sha1"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -76,16 +77,71 @@ func TestAttestationGoldenFileIsTheV100File(t *testing.T) {
 	}
 }
 
-// Today's store writes the v1.0.0 file for the same steps.
-func TestAttestationsWriteTheV100File(t *testing.T) {
+// Today's store writes the v1.0.0 file's volumes for the same steps, inside
+// this version's envelope: {"format":2,"volumes":<the v1.0.0 bytes>}. The
+// one change since v1.0.0, by the format path: a v1.0.x master refuses the
+// envelope at start (TestAV100MasterRefusesTheAttestationEnvelope).
+func TestAttestationsWriteTheV100FileInTheEnvelope(t *testing.T) {
 	dir := t.TempDir()
 	goldenAttestations(t, dir)
 	got, err := os.ReadFile(filepath.Join(dir, storeAttestationFile))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := readGoldenAttestations(t); !bytes.Equal(got, want) {
+	want := append(append([]byte(`{"format":2,"volumes":`), readGoldenAttestations(t)...), '}')
+	if !bytes.Equal(got, want) {
 		t.Fatalf("%s\n got  %s\n want %s", goldenAttestationFix, got, want)
+	}
+}
+
+// A v1.0.x master decodes store-attestations.json as a bare map of volume
+// records (json.Unmarshal into map[string]attestedStores, its
+// loadStoreAttestations), and its New returns that error before it listens
+// or publishes. The envelope fails that decode; today's master reads both
+// forms, and a master started on a v1.0.x store rewrites it as the envelope
+// before it serves.
+func TestAV100MasterRefusesTheAttestationEnvelope(t *testing.T) {
+	dir := t.TempDir()
+	goldenAttestations(t, dir)
+	b, err := os.ReadFile(filepath.Join(dir, storeAttestationFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var v100 map[string]attestedStores // v1.0.x's decode, verbatim
+	if err := json.Unmarshal(b, &v100); err == nil {
+		t.Fatalf("a v1.0.x master's decode accepted the file written now: %v", v100)
+	}
+	if bad := readAttestations(dir); len(bad) != 0 {
+		t.Fatalf("today's master does not read its own envelope: %v", bad)
+	}
+	// A v1.0.x store (the bare map) is read, and ensureEnvelope rewrites it.
+	old := t.TempDir()
+	if err := os.WriteFile(filepath.Join(old, storeAttestationFile), readGoldenAttestations(t), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	s, err := loadStoreAttestations(old)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bad := readAttestations(old); len(bad) != 0 {
+		t.Fatalf("today's master does not read the v1.0.x form: %v", bad)
+	}
+	if err := s.ensureEnvelope(); err != nil {
+		t.Fatal(err)
+	}
+	b, err = os.ReadFile(filepath.Join(old, storeAttestationFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(b, &v100); err == nil {
+		t.Fatal("after ensureEnvelope, a v1.0.x master's decode still accepts the store")
+	}
+	// An envelope of a later format is refused by this master too.
+	if err := os.WriteFile(filepath.Join(old, storeAttestationFile), []byte(`{"format":3,"volumes":{}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loadStoreAttestations(old); err == nil {
+		t.Fatal("this master accepted attestation format 3")
 	}
 }
 

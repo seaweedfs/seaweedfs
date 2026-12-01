@@ -58,10 +58,12 @@ func TestForcedAdmissionIgnoresAPersistedHorizon(t *testing.T) {
 	}
 }
 
-// The authority record's envelope is version 2: a v1.0.x master, which
-// trusts the persisted horizon a v1.1 master no longer keeps current,
-// refuses every envelope version but 1. Today's decoder reads both.
-func TestARecordWrittenNowIsRefusedByAV100Master(t *testing.T) {
+// The authority record's envelope is version 2: v1.0.x's decoder refuses
+// every envelope version but 1 (its loader then skips the record, so this
+// alone does not stop a v1.0.x master: the store's attestation envelope
+// fails its whole start, TestAV100MasterRefusesTheAttestationEnvelope in
+// core/host/master). Today's decoder reads both.
+func TestARecordWrittenNowFailsTheV100Decoder(t *testing.T) {
 	r := DurableRecord{VolumeID: "v", ReplicaID: "r", Epoch: 1}
 	raw, err := encodeEnvelope(r)
 	if err != nil {
@@ -75,7 +77,7 @@ func TestARecordWrittenNowIsRefusedByAV100Master(t *testing.T) {
 	}
 	// v1.0.x's decodeEnvelope: "if env.Version != 1 { ErrCorruptRecord }".
 	if env.Version == storeEnvelopeVersionV100 {
-		t.Fatalf("a record written now carries envelope version %d, which a v1.0.x master accepts", env.Version)
+		t.Fatalf("a record written now carries envelope version %d, which v1.0.x's decoder accepts", env.Version)
 	}
 	if _, err := decodeEnvelope(raw, "v"); err != nil {
 		t.Fatalf("today's decoder refuses today's record: %v", err)

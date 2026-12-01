@@ -282,6 +282,12 @@ func New(cfg Config) (*Host, error) {
 	if h.attest, err = loadStoreAttestations(cfg.AuthorityStoreDir); err != nil {
 		return nil, fmt.Errorf("master.New: %w", err)
 	}
+	// Under the authority store's lock and before anything is served: the
+	// attestation file in this version's envelope, which a v1.0.x master
+	// refuses at start (store_attestation.go).
+	if err := h.attest.ensureEnvelope(); err != nil {
+		return nil, fmt.Errorf("master.New: %w", err)
+	}
 
 	var sink authority.ControllerSink = ctrl
 	if len(cfg.Topology.Volumes) == 0 {
