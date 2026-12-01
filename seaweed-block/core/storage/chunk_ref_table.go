@@ -2,8 +2,14 @@ package storage
 
 import (
 	"encoding/hex"
+	"errors"
+	"fmt"
 	"strconv"
 )
+
+// errRefBeyondVolume refuses a reference at an index the volume does not
+// have: a malformed HEAD, which the attach refuses, never trims.
+var errRefBeyondVolume = errors.New("storage: chunk reference beyond the volume")
 
 // refTable is the holder's copy of the references HEAD names, one entry a
 // chunk, in fixed width (r2.777): what the flat chunk map held, without a
@@ -67,10 +73,10 @@ func canonicalSplit(i uint64, ref chunkRef) (string, bool) {
 	return ref.Key[:len(ref.Key)-len(suffix)], true
 }
 
-// Set names ref at chunk index i.
-func (t *refTable) Set(i uint64, ref chunkRef) {
+// Set names ref at chunk index i; an index beyond the volume is refused.
+func (t *refTable) Set(i uint64, ref chunkRef) error {
 	if i >= uint64(len(t.prefix)) {
-		return
+		return fmt.Errorf("%w: index %d, the volume has %d chunks", errRefBeyondVolume, i, len(t.prefix))
 	}
 	if t.prefix[i] == 0 {
 		t.n++
@@ -86,13 +92,14 @@ func (t *refTable) Set(i uint64, ref chunkRef) {
 			delete(t.other, i)
 		}
 		t.prefix[i], t.sums[i] = id, ref.SHA256
-		return
+		return nil
 	}
 	if t.other == nil {
 		t.other = map[uint64]chunkRef{}
 	}
 	t.prefix[i], t.sums[i] = prefixOther, [32]byte{}
 	t.other[i] = ref
+	return nil
 }
 
 // Delete makes chunk index i named by nothing (HEAD reads it as zeros).
@@ -107,15 +114,35 @@ func (t *refTable) Delete(i uint64) {
 	t.n--
 }
 
-// FillSegment names every reference one segment of HEAD holds (the attach's
-// fill, one segment at a time).
-func (t *refTable) FillSegment(refs map[uint64]chunkRef) {
-	for i, r := range refs {
-		t.Set(i, r)
+// FillSegment makes the chunk range [first, end) of one segment of HEAD
+// exactly refs (the attach's fill, one segment at a time): an index of the
+// range refs does not name reads as zeros afterwards, even if an earlier fill
+// named it (a re-fill never keeps a reference HEAD dropped). A reference
+// outside the range, or a range beyond the volume, is refused and changes
+// nothing. O(end - first).
+func (t *refTable) FillSegment(first, end uint64, refs map[uint64]chunkRef) error {
+	if first > end || end > uint64(len(t.prefix)) {
+		return fmt.Errorf("%w: segment range [%d, %d), the volume has %d chunks", errRefBeyondVolume, first, end, len(t.prefix))
 	}
+	for i := range refs {
+		if i < first || i >= end {
+			return fmt.Errorf("%w: index %d is outside its segment's range [%d, %d)", errRefBeyondVolume, i, first, end)
+		}
+	}
+	for i := first; i < end; i++ {
+		if r, ok := refs[i]; ok {
+			if err := t.Set(i, r); err != nil {
+				return err
+			}
+		} else {
+			t.Delete(i)
+		}
+	}
+	return nil
 }
 
-// each calls f for every named chunk, in index order.
+// each calls f for every named chunk, in index order: O(S), the whole
+// volume (for the paths that need the whole set, never for a lookup).
 func (t *refTable) each(f func(i uint64, ref chunkRef)) {
 	for i := range t.prefix {
 		if t.prefix[i] != 0 {
