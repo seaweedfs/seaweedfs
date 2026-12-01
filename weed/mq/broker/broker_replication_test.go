@@ -162,6 +162,7 @@ func TestLeaderStoresAndSealsWhenItLosesItsFollower(t *testing.T) {
 		t.Fatal(err)
 	}
 	leader.localTopicManager.AddLocalPartition(fenceTestTopic, lp)
+	go leader.watchReplica(fenceTestTopic, fenceTestPartition, lp, 1)
 	for i := 0; i < 10; i++ {
 		offset, err := lp.PublishWithOffset(&mq_pb.DataMessage{Key: []byte("k"), Value: []byte("v"), TsNs: time.Now().UnixNano()})
 		if err != nil {
@@ -423,5 +424,55 @@ func TestRetiredLeaderClosesItsFollowerOnlyWhenAllIsStored(t *testing.T) {
 		case <-time.After(10 * time.Second):
 			t.Fatalf("dropped flush %v: follow stream never ended", tc.dropFlush)
 		}
+	}
+}
+
+// refusingFollower takes the init and then drops the stream.
+type refusingFollower struct {
+	mq_pb.UnimplementedSeaweedMessagingServer
+}
+
+func (refusingFollower) PublishFollowMe(stream mq_pb.SeaweedMessaging_PublishFollowMeServer) error {
+	if _, err := stream.Recv(); err != nil {
+		return err
+	}
+	return io.ErrUnexpectedEOF
+}
+
+// A pair that breaks before its partition is registered ends the generation
+// only once it is, so the generation never ends under a partition still to be served.
+func TestPairBrokenBeforeRegistrationEndsOnceRegistered(t *testing.T) {
+	f, leader := newFencingFiler(t)
+	leader.localTopicManager = topic.NewLocalTopicManager()
+	followerAddr, _ := startFollower(t, refusingFollower{})
+	lp, err := leader.newLeaderPartition(fenceTestTopic, fenceTestPartition, &mq_pb.BrokerPartitionAssignment{
+		Partition:      fenceTestPartition.ToPbPartition(),
+		LeaderBroker:   "127.0.0.1:17777",
+		FollowerBroker: followerAddr,
+		Epoch:          1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-lp.Replica.Broken():
+	case <-time.After(10 * time.Second):
+		t.Fatal("pair did not break")
+	}
+	fencePath := topic.PartitionFencePath(fenceTestTopic, fenceTestPartition)
+	time.Sleep(200 * time.Millisecond)
+	if fenceSealed(f.entry(fencePath)) {
+		t.Fatal("generation ended before its partition was registered")
+	}
+
+	leader.localTopicManager.AddLocalPartition(fenceTestTopic, lp)
+	go leader.watchReplica(fenceTestTopic, fenceTestPartition, lp, 1)
+	for deadline := time.Now().Add(10 * time.Second); !fenceSealed(f.entry(fencePath)); time.Sleep(20 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("generation not ended once registered")
+		}
+	}
+	if leader.localTopicManager.GetLocalPartition(fenceTestTopic, fenceTestPartition) == lp {
+		t.Fatal("ended generation still registered")
 	}
 }

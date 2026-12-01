@@ -61,7 +61,6 @@ func (b *MessageQueueBroker) newLeaderPartition(t topic.Topic, partition topic.P
 			return nil, fmt.Errorf("%v: %w", err, errGenerationEnded)
 		}
 		localPartition.Replica, localPartition.Follower = replica, follower
-		go b.watchReplica(t, partition, localPartition, epoch)
 	}
 	return localPartition, nil
 }

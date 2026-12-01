@@ -57,8 +57,12 @@ func (b *MessageQueueBroker) EndPartitionGeneration(ctx context.Context, req *mq
 	return nil, status.Errorf(codes.NotFound, "topic %s has no partition %v", t, topic.FromPbPartition(req.Partition))
 }
 
-// watchReplica ends this leader's generation when its follower is lost.
+// watchReplica ends this leader's generation when its follower is lost. It starts
+// once lp is registered, so the generation never ends under an unlisted partition.
 func (b *MessageQueueBroker) watchReplica(t topic.Topic, p topic.Partition, lp *topic.LocalPartition, epoch int64) {
+	if lp.Replica == nil {
+		return
+	}
 	<-lp.Replica.Broken()
 	if err := lp.Replica.Err(); errors.Is(err, topic.ErrReplicaClosed) || errors.Is(err, topic.ErrReplicaAbandoned) {
 		return
