@@ -388,3 +388,31 @@ func TestGetLogStartOffset(t *testing.T) {
 		t.Errorf("Expected LSO=10, got %d", lso)
 	}
 }
+
+// Once older files are purged, a disk chunk starts above its aligned start, so
+// a read must find its offset by value rather than by position in the chunk.
+func TestReadMessagesAtOffset_DiskChunkStartingAboveItsAlignedStart(t *testing.T) {
+	const earliest, end = 1500, 3000
+	lb := NewLogBuffer("test", time.Hour, nil, nil, func() {})
+	lb.hasOffsets = true
+	lb.bufferStartOffset = end
+	lb.offset = end
+	lb.ReadFromDiskFn = func(start MessagePosition, stopTsNs int64, eachLogEntryFn EachLogEntryFuncType) (MessagePosition, bool, error) {
+		for offset := max(start.Offset, earliest); offset < end; offset++ {
+			if done, err := eachLogEntryFn(&filer_pb.LogEntry{Offset: offset, Data: []byte("v")}); done || err != nil {
+				return start, false, err
+			}
+		}
+		return start, false, nil
+	}
+
+	for _, startOffset := range []int64{1600, 1501, 2400} {
+		messages, nextOffset, _, _, err := lb.ReadMessagesAtOffset(startOffset, 5, 1<<20)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(messages) != 5 || messages[0].Offset != startOffset || messages[4].Offset != startOffset+4 || nextOffset != startOffset+5 {
+			t.Fatalf("read at %d: %d messages from %v, next %d", startOffset, len(messages), messages, nextOffset)
+		}
+	}
+}

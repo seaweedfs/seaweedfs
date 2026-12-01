@@ -2,6 +2,7 @@ package log_buffer
 
 import (
 	"fmt"
+	"sort"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
@@ -230,25 +231,7 @@ func readHistoricalDataFromDisk(
 	cachedMessages, cacheHit := getCachedDiskChunk(logBuffer, chunkStartOffset)
 
 	if cacheHit {
-		// Found in cache - extract requested messages
-		result, nextOff, err := extractMessagesFromCache(cachedMessages, startOffset, maxMessages, maxBytes)
-
-		if err != nil {
-			// CRITICAL: Cache extraction failed because requested offset is BEYOND cached chunk
-			// This means disk files only contain partial data (e.g., 1000-1763) and the
-			// requested offset (e.g., 1764) is in a gap between disk and memory.
-			//
-			// SOLUTION: Return empty result with NO ERROR to let ReadMessagesAtOffset
-			// continue to check memory buffers. The data might be in memory even though
-			// it's not on disk.
-			glog.Errorf("[DiskCache] Offset %d is beyond cached chunk (start=%d, size=%d)",
-				startOffset, chunkStartOffset, len(cachedMessages))
-
-			// Return empty but NO ERROR - this signals "not on disk, try memory"
-			return nil, startOffset, nil
-		}
-
-		// Success - return cached data
+		result, nextOff := extractMessagesFromCache(cachedMessages, startOffset, maxMessages, maxBytes)
 		return result, nextOff, nil
 	}
 
@@ -292,8 +275,8 @@ func readHistoricalDataFromDisk(
 	}
 
 	// Extract requested messages from the chunk
-	result, resNextOffset, resErr := extractMessagesFromCache(chunkMessages, startOffset, maxMessages, maxBytes)
-	return result, resNextOffset, resErr
+	result, resNextOffset := extractMessagesFromCache(chunkMessages, startOffset, maxMessages, maxBytes)
+	return result, resNextOffset, nil
 }
 
 // getCachedDiskChunk retrieves a cached disk chunk if available
@@ -344,55 +327,37 @@ func cacheDiskChunk(logBuffer *LogBuffer, startOffset, endOffset int64, messages
 	}
 }
 
-// extractMessagesFromCache extracts requested messages from a cached chunk
-// chunkMessages contains messages starting from the chunk's aligned start offset
-// We need to skip to the requested startOffset within the chunk
-func extractMessagesFromCache(chunkMessages []*filer_pb.LogEntry, startOffset int64, maxMessages, maxBytes int) ([]*filer_pb.LogEntry, int64, error) {
-	const chunkSize = 1000
-	chunkStartOffset := (startOffset / chunkSize) * chunkSize
-
-	// Calculate position within chunk
-	positionInChunk := int(startOffset - chunkStartOffset)
-
-	// Check if requested offset is within the chunk
-	if positionInChunk < 0 {
-		glog.Errorf("[DiskCache] CRITICAL: Requested offset %d is BEFORE chunk start %d (positionInChunk=%d < 0)",
-			startOffset, chunkStartOffset, positionInChunk)
-		return nil, startOffset, fmt.Errorf("offset %d before chunk start %d", startOffset, chunkStartOffset)
+// extractMessagesFromCache returns the chunk's messages from startOffset on. They are
+// found by offset, because a chunk starts at its first stored offset, not at its aligned start.
+func extractMessagesFromCache(chunkMessages []*filer_pb.LogEntry, startOffset int64, maxMessages, maxBytes int) ([]*filer_pb.LogEntry, int64) {
+	first := sort.Search(len(chunkMessages), func(i int) bool { return chunkMessages[i].Offset >= startOffset })
+	if first == len(chunkMessages) {
+		// not on disk; the caller checks the memory buffers
+		return nil, startOffset
 	}
 
-	if positionInChunk >= len(chunkMessages) {
-		// Requested offset is beyond the cached chunk
-		// This happens when disk files only contain partial data
-		// The requested offset might be in the gap between disk and memory
-
-		// Return empty (data not on disk) - caller will check memory buffers
-		return nil, startOffset, nil
-	}
-
-	// Extract messages starting from the requested position
 	messages := make([]*filer_pb.LogEntry, 0, maxMessages)
 	nextOffset := startOffset
 	totalBytes := 0
 
-	for i := positionInChunk; i < len(chunkMessages) && len(messages) < maxMessages; i++ {
-		entry := chunkMessages[i]
+	for _, entry := range chunkMessages[first:] {
+		if len(messages) >= maxMessages {
+			break
+		}
 		entrySize := proto.Size(entry)
-
-		// Check byte limit
 		if totalBytes > 0 && totalBytes+entrySize > maxBytes {
 			break
 		}
 
 		messages = append(messages, entry)
 		totalBytes += entrySize
-		nextOffset++
+		nextOffset = entry.Offset + 1
 	}
 
 	glog.V(4).Infof("[DiskCache] Extracted %d messages from cache (offset %d-%d, bytes=%d)",
 		len(messages), startOffset, nextOffset-1, totalBytes)
 
-	return messages, nextOffset, nil
+	return messages, nextOffset
 }
 
 // parseMessagesFromBuffer parses messages from a buffer byte slice
