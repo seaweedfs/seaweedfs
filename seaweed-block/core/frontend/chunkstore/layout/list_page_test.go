@@ -2,6 +2,7 @@ package layout
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -93,9 +94,6 @@ func TestListPageRefusesMalformedDocuments(t *testing.T) {
 		"whitespace":       dropPageGolden + "\n",
 		"unknown kind":     strings.Replace(dropPageGolden, `"kind":"drop"`, `"kind":"other"`, 1),
 		"zero generation":  strings.Replace(dropPageGolden, `"generation":42`, `"generation":0`, 1),
-		"zero pages":       strings.Replace(dropPageGolden, `"pages":1`, `"pages":0`, 1),
-		"too many pages":   strings.Replace(dropPageGolden, `"pages":1`, `"pages":4097`, 1),
-		"early tail":       strings.Replace(dropPageGolden, `"pages":1`, `"pages":2`, 1),
 		"bad next count":   strings.Replace(dropPageGolden, `"entries":`, `"next":{"hash":"`+z+`","pages":1},"entries":`, 1),
 		"unbound delete":   strings.Replace(dropPageGolden, `"kind":"drop"`, `"kind":"snapshot-delete-intent"`, 1),
 		"HEAD candidate":   strings.Replace(dropPageGolden, "root/"+z, "HEAD", 1),
@@ -129,9 +127,6 @@ func TestListPageLimitsAndKinds(t *testing.T) {
 	p.Entries = append(p.Entries, "root/"+strings.Repeat("0", 64))
 	if _, err := p.Encode(); err == nil {
 		t.Fatal("entry ceiling bypassed")
-	}
-	if _, err := DecodeListPage(bytes.Repeat([]byte("x"), MaxListPageBytes+1), ListRef{}, id); err == nil {
-		t.Fatal("oversized input accepted")
 	}
 	newer := bytes.Replace([]byte(dropPageGolden), []byte(`"version":1`), []byte(`"version":2`), 1)
 	r := ListRef{Hash: Sum(append([]byte("swblock:list-page:v1\x00"), newer...)).String(), Pages: 1}
@@ -167,5 +162,102 @@ func TestListReferenceCannotEscapeItsDirectory(t *testing.T) {
 	r.Pages = 2
 	if _, err := DecodeListPage(raw, r, id); err == nil {
 		t.Fatal("HEAD page-count binding ignored")
+	}
+}
+
+func decodeListControl(raw []byte, pages uint32) error {
+	id, _ := ParseVolumeID("00000000000000000000000000000001")
+	ref := ListRef{Hash: Sum(append([]byte("swblock:list-page:v1\x00"), raw...)).String(), Pages: pages}
+	_, err := DecodeListPage(raw, ref, id)
+	return err
+}
+
+func TestListPageTailAndDecrementChecksAreIndependent(t *testing.T) {
+	early := []byte(strings.Replace(dropPageGolden, `"pages":1`, `"pages":2`, 1))
+	// Ref pages2 matches the document. Its missing Next is the sole fault.
+	if err := decodeListControl(early, 2); err == nil || !strings.Contains(err.Error(), "chain ends before its declared count") {
+		t.Fatalf("early tail reached wrong check: %v", err)
+	}
+	bad := strings.Replace(dropPageGolden, `"pages":1`, `"pages":3`, 1)
+	bad = strings.Replace(bad, `"entries":`, `"next":{"hash":"`+strings.Repeat("0", 64)+`","pages":1},"entries":`, 1)
+	if err := decodeListControl([]byte(bad), 3); err == nil || !strings.Contains(err.Error(), "does not decrease by one") {
+		t.Fatalf("decrement reached wrong check: %v", err)
+	}
+	id, _ := ParseVolumeID("00000000000000000000000000000001")
+	for _, pages := range []uint32{2, 4096} {
+		p := ListPage{VolumeID: id, Kind: ListDrop, Producer: "cut-a", Generation: 42, Pages: pages, Next: &ListRef{Hash: strings.Repeat("0", 64), Pages: pages - 1}, Entries: []string{"root/" + strings.Repeat("0", 64)}}
+		raw, err := p.Encode()
+		if err != nil {
+			t.Fatalf("valid decrement%d: %v", pages, err)
+		}
+		if err := decodeListControl(raw, pages); err != nil {
+			t.Fatalf("valid page boundary%d: %v", pages, err)
+		}
+	}
+}
+
+func TestListReferencePageCeilingsAreIndependent(t *testing.T) {
+	for _, pages := range []uint32{0, 4097} {
+		r := ListRef{Hash: "c63e99b5835669e4e46b4efb780e0a4fd4f55a088d78f9fb871d4caa0ed49294", Pages: pages}
+		// No decoded-page mismatch can mask the reference's own bound here.
+		if _, err := r.Path(); err == nil {
+			t.Fatalf("invalid reference pages%d accepted", pages)
+		}
+	}
+	for _, pages := range []uint32{1, 4096} {
+		r := ListRef{Hash: "c63e99b5835669e4e46b4efb780e0a4fd4f55a088d78f9fb871d4caa0ed49294", Pages: pages}
+		if _, err := r.Path(); err != nil {
+			t.Fatalf("valid reference pages%d: %v", pages, err)
+		}
+	}
+}
+
+func TestListPageDecodeProducerAndEntryCeilings(t *testing.T) {
+	for _, n := range []int{256, 257} {
+		raw := []byte(strings.Replace(dropPageGolden, `"cut-a"`, `"`+strings.Repeat("a", n)+`"`, 1))
+		err := decodeListControl(raw, 1)
+		if n == 256 && err != nil {
+			t.Fatalf("producer256 refused: %v", err)
+		}
+		if n == 257 && (err == nil || !strings.Contains(err.Error(), "list page producer")) {
+			t.Fatalf("producer257 reached wrong check: %v", err)
+		}
+	}
+	var entries []string
+	for i := 0; i < 4097; i++ {
+		entries = append(entries, fmt.Sprintf("pool/0/%d-%s", i, strings.Repeat("0", 64)))
+	}
+	sort.Strings(entries)
+	for _, n := range []int{4096, 4097} {
+		encoded, err := json.Marshal(entries[:n])
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw := []byte(dropPageGolden[:strings.Index(dropPageGolden, `"entries":`)] + `"entries":` + string(encoded) + `}`)
+		err = decodeListControl(raw, 1)
+		if n == 4096 && err != nil {
+			t.Fatalf("decode entries4096 refused: %v", err)
+		}
+		if n == 4097 && (err == nil || !strings.Contains(err.Error(), "list page entry count")) {
+			t.Fatalf("decode entries4097 reached wrong check: %v", err)
+		}
+	}
+}
+
+func TestListPageRawByteLimitPrecedesParsingAndSchema(t *testing.T) {
+	for _, size := range []int{1 << 20, (1 << 20) + 1} {
+		producer := strings.Repeat("a", size-len(dropPageGolden)+len("cut-a"))
+		raw := []byte(strings.Replace(dropPageGolden, `"cut-a"`, `"`+producer+`"`, 1))
+		if len(raw) != size || !json.Valid(raw) {
+			t.Fatal("control is not the exact-sized valid JSON document")
+		}
+		err := decodeListControl(raw, 1)
+		want := "list page producer" // At the byte ceiling the later producer guard runs.
+		if size > (1 << 20) {
+			want = "list page exceeds byte limit"
+		}
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Fatalf("bytes%d: %v; want early check %q", size, err, want)
+		}
 	}
 }
