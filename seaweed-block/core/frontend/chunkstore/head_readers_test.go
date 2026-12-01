@@ -70,6 +70,8 @@ var headReaders = map[string]string{
 	"core/frontend/chunkstore/layout_remote.go rollBackLocked -> ReadHead":                       "refuses ErrHeadAbsent before any Begin or upload (probe LayoutRemote)",
 	"core/frontend/chunkstore/layout/create.go createVolume -> ReadHead":                         "reads HEAD only after its exclusive create found one; absent then refuses ErrIdentity, writes nothing more (probe LayoutCreate)",
 	"core/frontend/chunkstore/layout/head.go runTransition -> ReadHead":                          "refuses ErrHeadAbsent and writes nothing; no layout transition creates a HEAD (probe LayoutTransition)",
+	"core/frontend/chunkstore/snapshot_operation_cleanup.go deleteSnapshotOperations -> ReadHead": "absent or not-deleted HEAD refuses cleanup without deleting operation authority (TestSnapshotOperationCleanupRequiresDeletedHead)",
+	"core/frontend/chunkstore/snapshot_operation_index.go readOperationIndex -> ReadHead":         "absent HEAD refuses empty-index admission; deleting/deleted refuses sequence reset after namespace cleanup (TestSnapshotOperationCleanupRequiresDeletedHead, TestSnapshotOperationVolumeDeleteEndsNamespace)",
 	// above the chunk store: they read through the layout remote's GetHead, so an
 	// absent HEAD reaches them as ErrHeadAbsent, never as a zero HEAD (probe LayoutRemote)
 	"cmd/sw-block/chunk_b.go chunkShowContext -> ReadHead":               "found=false: prints a null head, including via the chunkShow wrapper (probe TestOpsChunk_AbsentVolume)",

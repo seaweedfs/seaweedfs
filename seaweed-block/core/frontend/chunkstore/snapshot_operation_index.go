@@ -87,6 +87,16 @@ func (s *LayoutStore) readOperationIndex(ctx context.Context) (operationIndex, e
 			return operationIndex{}, remoteErr(listErr, "snapshot operation index evidence")
 		}
 		if len(files) == 0 {
+			h, found, headErr := s.ReadHead(ctx)
+			if headErr != nil {
+				return operationIndex{}, headErr
+			}
+			if !found {
+				return operationIndex{}, layout.ErrHeadAbsent
+			}
+			if h.State == layout.StateDeleting || h.State == layout.StateDeleted {
+				return operationIndex{}, layout.ErrVolumeDeleting
+			}
 			return operationIndex{next: 1}, nil
 		}
 		// Another executor may have created the index and its receipt after

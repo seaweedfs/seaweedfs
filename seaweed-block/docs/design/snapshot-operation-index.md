@@ -107,3 +107,16 @@ This low-level admission API does not execute a delete, start a daemon, stamp
 HEAD, or claim crash/legacy integration qualification. Catalog and CLI callers,
 V8's universal publishing-generation field, the target-qualified HEAD CAS and
 its legacy stamp controls remain owed. The corresponding ledger rows are STUB.
+
+## End of the operation namespace
+
+After the existing ordered volume delete reaches HEAD deleted, catalog deletion
+removes receipt files conditional on full volume ID and sequence, then removes
+INDEX conditional on full volume ID and kind. A partial failure leaves INDEX
+until the remaining receipts are removed; rerunning volume delete repeats this
+cleanup. Missing INDEX on a deleting/deleted volume cannot start a new sequence
+authority. The immutable HEAD tombstone, VOLUME and directories remain. This is
+not receipt retirement during a live snapshot delete: it ends all operations
+only when their enclosing volume itself has been deleted. A late write is swept
+by a later rerun, as with late data objects; no concurrent-transport drain is
+claimed by the cleanup alone.
