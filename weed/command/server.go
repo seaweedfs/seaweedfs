@@ -281,6 +281,9 @@ func withGrpc(port, portGrpc *int) []int {
 // starts, derived gRPC ports included.
 func serverPortsBesideS3() []int {
 	ports := []int{*serverMetricsHttpPort}
+	if *serverOptions.debug {
+		ports = append(ports, *serverOptions.debugPort)
+	}
 	if *isStartingMasterServer {
 		ports = append(ports, withGrpc(masterOptions.port, masterOptions.portGrpc)...)
 	}
@@ -292,6 +295,9 @@ func serverPortsBesideS3() []int {
 	}
 	if *isStartingFiler {
 		ports = append(ports, withGrpc(filerOptions.port, filerOptions.portGrpc)...)
+		if *filerOptions.publicPort != 0 {
+			ports = append(ports, *filerOptions.publicPort)
+		}
 	}
 	if *isStartingWebDav {
 		ports = append(ports, *webdavOptions.port)

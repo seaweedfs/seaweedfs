@@ -60,6 +60,22 @@ func TestServerStartsAtMostOneMqBroker(t *testing.T) {
 	}
 }
 
+// weed server -s3 -filer.port.public=17777, which -s3 turns the filer on for.
+func TestServerDefaultBrokerYieldsToFilerPublicPort(t *testing.T) {
+	startFiler, publicPort := *isStartingFiler, *filerOptions.publicPort
+	t.Cleanup(func() { *isStartingFiler, *filerOptions.publicPort = startFiler, publicPort })
+	*isStartingFiler, *filerOptions.publicPort = true, 17777
+
+	s3opt := gatewayWithBroker(8333, 0, 17777)
+	if err := s3opt.checkMqBrokerPort("mq.broker.port", false, serverPortsBesideS3()...); err != nil || s3opt.mqBroker != nil {
+		t.Fatalf("default broker on the filer public port: err %v, broker kept %v", err, s3opt.mqBroker != nil)
+	}
+	s3opt = gatewayWithBroker(8333, 0, 17777)
+	if err := s3opt.checkMqBrokerPort("mq.broker.port", true, serverPortsBesideS3()...); err == nil {
+		t.Fatal("explicit -mq.broker.port on the filer public port was accepted")
+	}
+}
+
 func TestServerDefaultBrokerYieldsToVolumeGrpcPort(t *testing.T) {
 	volumePort, volumeGrpcPort, startVolume := *serverOptions.v.port, *serverOptions.v.portGrpc, *isStartingVolumeServer
 	t.Cleanup(func() {
