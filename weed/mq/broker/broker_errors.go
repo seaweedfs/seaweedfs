@@ -44,7 +44,7 @@ var BrokerErrors = map[int32]BrokerErrorInfo{
 	},
 	BrokerErrorUnknownServerError: {
 		Code: BrokerErrorUnknownServerError, Name: "UNKNOWN_SERVER_ERROR",
-		Description: "Unknown server error", KafkaCode: 1,
+		Description: "Unknown server error", KafkaCode: -1,
 	},
 	BrokerErrorTopicNotFound: {
 		Code: BrokerErrorTopicNotFound, Name: "TOPIC_NOT_FOUND",
@@ -100,7 +100,7 @@ var BrokerErrors = map[int32]BrokerErrorInfo{
 	},
 	BrokerErrorPublisherNotFound: {
 		Code: BrokerErrorPublisherNotFound, Name: "PUBLISHER_NOT_FOUND",
-		Description: "Publisher not found", KafkaCode: 1, // UNKNOWN_SERVER_ERROR
+		Description: "Publisher not found", KafkaCode: -1, // UNKNOWN_SERVER_ERROR
 	},
 	BrokerErrorConnectionFailed: {
 		Code: BrokerErrorConnectionFailed, Name: "CONNECTION_FAILED",
@@ -118,7 +118,7 @@ func GetBrokerErrorInfo(code int32) BrokerErrorInfo {
 		return info
 	}
 	return BrokerErrorInfo{
-		Code: code, Name: "UNKNOWN", Description: "Unknown broker error code", KafkaCode: 1,
+		Code: code, Name: "UNKNOWN", Description: "Unknown broker error code", KafkaCode: -1,
 	}
 }
 

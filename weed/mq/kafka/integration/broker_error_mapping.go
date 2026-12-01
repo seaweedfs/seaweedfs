@@ -10,7 +10,7 @@ import (
 // Kafka Protocol Error Codes (copied from protocol package to avoid import cycle)
 const (
 	kafkaErrorCodeNone                    int16 = 0
-	kafkaErrorCodeUnknownServerError      int16 = 1
+	kafkaErrorCodeUnknownServerError      int16 = -1
 	kafkaErrorCodeUnknownTopicOrPartition int16 = 3
 	kafkaErrorCodeNotLeaderOrFollower     int16 = 6
 	kafkaErrorCodeRequestTimedOut         int16 = 7
