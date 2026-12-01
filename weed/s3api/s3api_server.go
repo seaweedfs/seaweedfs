@@ -37,6 +37,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
 	. "github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3notification"
 	"github.com/seaweedfs/seaweedfs/weed/security"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"github.com/seaweedfs/seaweedfs/weed/util/chunk_cache"
@@ -164,6 +165,8 @@ type S3ApiServer struct {
 
 	versionsHealQueue      *versionsHealQueue
 	versionsReconcilerStop func()
+
+	notificationTargets atomic.Pointer[s3notification.Registry]
 }
 
 type objectWriteLock interface {
@@ -580,6 +583,7 @@ func NewS3ApiServerWithStore(router *mux.Router, option *S3ApiServerOption, expl
 	if dir := s3ApiServer.roleStoreDir(); !slices.Contains(watched, dir) {
 		watched = append(watched, dir)
 	}
+	s3ApiServer.loadNotificationTargets()
 	go s3ApiServer.subscribeMetaEvents("s3", startTsNs, filer.DirectoryEtcRoot, watched)
 
 	// Start bucket size metrics collection in background

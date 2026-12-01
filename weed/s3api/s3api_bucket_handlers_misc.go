@@ -10,6 +10,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3notification"
 )
 
 // putBucketMiscConfigMaxBodyBytes caps the request body of the configuration
@@ -37,15 +38,6 @@ type notificationConfigurationResponse struct {
 type accelerateConfigurationRequest struct {
 	XMLName xml.Name `xml:"AccelerateConfiguration"`
 	Status  string   `xml:"Status"`
-}
-
-type notificationConfigurationRequest struct {
-	XMLName     xml.Name   `xml:"NotificationConfiguration"`
-	Topics      []struct{} `xml:"TopicConfiguration"`
-	Queues      []struct{} `xml:"QueueConfiguration"`
-	Functions   []struct{} `xml:"CloudFunctionConfiguration"`
-	EventBridge []struct{} `xml:"EventBridgeConfiguration"`
-	Unknown     []struct{} `xml:",any"`
 }
 
 // GetBucketPolicyStatusHandler reports whether the bucket policy grants public access.
@@ -169,9 +161,9 @@ func (s3a *S3ApiServer) PutBucketAccelerateConfigurationHandler(w http.ResponseW
 	}
 }
 
-// PutBucketNotificationConfigurationHandler accepts an empty configuration, the
-// one GetBucketNotificationConfigurationHandler always reports; any destination
-// is not implemented.
+// PutBucketNotificationConfigurationHandler stores the bucket's notification
+// configuration. Every destination must resolve to an operator-defined target
+// that allows this bucket; an empty configuration removes the stored one.
 // https://docs.aws.amazon.com/AmazonS3/latest/API/API_PutBucketNotificationConfiguration.html
 func (s3a *S3ApiServer) PutBucketNotificationConfigurationHandler(w http.ResponseWriter, r *http.Request) {
 	bucket, _ := s3_constants.GetBucketAndObject(r)
@@ -181,21 +173,62 @@ func (s3a *S3ApiServer) PutBucketNotificationConfigurationHandler(w http.Respons
 	}
 
 	defer r.Body.Close()
-	body, err := readRequestBody(r, putBucketMiscConfigMaxBodyBytes)
+	body, err := readRequestBody(r, s3notification.MaxConfigurationSize)
 	if err != nil {
-		s3err.WriteErrorResponse(w, r, s3err.ErrMalformedXML)
+		if errors.Is(err, errRequestBodyTooLarge) {
+			s3err.WriteErrorResponse(w, r, s3err.ErrEntityTooLarge)
+		} else {
+			s3err.WriteErrorResponse(w, r, s3err.ErrMalformedXML)
+		}
 		return
 	}
-	var cfg notificationConfigurationRequest
-	if err := xml.Unmarshal(body, &cfg); err != nil || len(cfg.Unknown) > 0 {
-		s3err.WriteErrorResponse(w, r, s3err.ErrMalformedXML)
+	// The header only skips the test event, which the publishing path sends;
+	// registry checks below always run.
+	if _, ok := parseSkipDestinationValidation(r); !ok {
+		s3err.WriteErrorResponseWithMessage(w, r, s3err.ErrInvalidArgument, "Invalid value for header "+s3_constants.AmzSkipDestinationValidation)
 		return
 	}
-	if len(cfg.Topics)+len(cfg.Queues)+len(cfg.Functions)+len(cfg.EventBridge) > 0 {
-		s3err.WriteErrorResponse(w, r, s3err.ErrNotImplemented)
+
+	config, err := s3notification.ParseConfiguration(body)
+	if err == nil {
+		err = config.ValidateDestinations(s3a.notificationTargetRegistry(), bucket)
+	}
+	if err != nil {
+		var configErr *s3notification.ConfigError
+		if errors.As(err, &configErr) {
+			s3err.WriteErrorResponseWithMessage(w, r, configErr.Code, configErr.Message)
+		} else {
+			s3err.WriteErrorResponse(w, r, s3err.ErrMalformedXML)
+		}
+		return
+	}
+
+	var stored []byte
+	if len(config.Rules) > 0 {
+		stored = body
+	}
+	if errCode := s3a.updateBucketConfig(bucket, func(c *BucketConfig) error {
+		c.NotificationXML = stored
+		return nil
+	}); errCode != s3err.ErrNone {
+		s3err.WriteErrorResponse(w, r, errCode)
 		return
 	}
 	writeSuccessResponseEmpty(w, r)
+}
+
+// parseSkipDestinationValidation reads x-amz-skip-destination-validation; ok is
+// false for a value other than true or false.
+func parseSkipDestinationValidation(r *http.Request) (skip bool, ok bool) {
+	switch v := r.Header.Get(s3_constants.AmzSkipDestinationValidation); {
+	case v == "":
+		return false, true
+	case strings.EqualFold(v, "true"):
+		return true, true
+	case strings.EqualFold(v, "false"):
+		return false, true
+	}
+	return false, false
 }
 
 // GetBucketLoggingHandler returns an empty BucketLoggingStatus (logging disabled).
@@ -209,13 +242,22 @@ func (s3a *S3ApiServer) GetBucketLoggingHandler(w http.ResponseWriter, r *http.R
 	writeSuccessResponseXML(w, r, bucketLoggingStatusResponse{})
 }
 
-// GetBucketNotificationConfigurationHandler returns an empty configuration; SeaweedFS
-// has no bucket event notifications, and AWS answers an unconfigured bucket the same way.
+// GetBucketNotificationConfigurationHandler returns the stored configuration
+// exactly as it was PUT, or an empty one, as AWS answers an unconfigured bucket.
 // https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetBucketNotificationConfiguration.html
 func (s3a *S3ApiServer) GetBucketNotificationConfigurationHandler(w http.ResponseWriter, r *http.Request) {
 	bucket, _ := s3_constants.GetBucketAndObject(r)
 	if err := s3a.checkBucket(r, bucket); err != s3err.ErrNone {
 		s3err.WriteErrorResponse(w, r, err)
+		return
+	}
+	config, errCode := s3a.getBucketConfig(bucket)
+	if errCode != s3err.ErrNone {
+		s3err.WriteErrorResponse(w, r, errCode)
+		return
+	}
+	if len(config.NotificationXML) > 0 {
+		writeSuccessResponseXMLBytes(w, r, config.NotificationXML)
 		return
 	}
 	writeSuccessResponseXML(w, r, notificationConfigurationResponse{})

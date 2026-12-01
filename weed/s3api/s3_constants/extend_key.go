@@ -43,6 +43,9 @@ const (
 	// removed or lengthened) the way worker-driven expiration does.
 	ExtLifecycleTtlFastPathKey = "Seaweed-X-Amz-Lifecycle-Ttl-Fast-Path"
 
+	// The bucket's notification configuration, the XML exactly as it was PUT.
+	ExtNotificationConfigurationKey = "Seaweed-X-Amz-Notification-Configuration"
+
 	// S3 checksum storage keys (use x-seaweedfs- prefix to avoid leaking in generic header loop)
 	ExtChecksumAlgorithm = "x-seaweedfs-checksum-algorithm"
 	ExtChecksumValue     = "x-seaweedfs-checksum-value"
