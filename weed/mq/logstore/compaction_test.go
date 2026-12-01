@@ -454,3 +454,47 @@ func TestParquetReadIncludesARowAtTheStopTime(t *testing.T) {
 		t.Errorf("stopping at the file's first row read %v, want %v", got, want)
 	}
 }
+
+// putWindows stores count offsets from first in windows of size, one second apart.
+func (f *compactionFiler) putWindows(t *testing.T, first, count, size int) {
+	base := time.Date(2026, 11, 30, 10, 0, 0, 0, time.UTC)
+	for start := first; start < first+count; start += size {
+		var tsNs []int64
+		for o := start; o < start+size; o++ {
+			tsNs = append(tsNs, base.UnixNano()+int64(o))
+		}
+		f.putLogFile(t, base.Add(time.Duration(start/size)*time.Second), int64(start), tsNs...)
+	}
+}
+
+// fetchOffsets fetches through the broker's merged reader as a Kafka fetch does.
+func fetchOffsets(t *testing.T, client listingFilerClient, end, start int64) (got []int64) {
+	t.Helper()
+	lb := log_buffer.NewLogBuffer("test", time.Hour, nil, GenMergedReadFunc(client, compactionTopic, compactionPartition), func() {})
+	t.Cleanup(lb.ShutdownLogBuffer)
+	if err := lb.InitializeOffsetFromExistingData(func() (int64, error) { return end - 1, nil }); err != nil {
+		t.Fatal(err)
+	}
+	messages, _, _, _, err := lb.ReadMessagesAtOffset(start, 3, 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range messages {
+		got = append(got, m.Offset)
+	}
+	return got
+}
+
+// A fetch fills a whole disk chunk around its offset and stops after as many entries
+// outside it; rows of compacted files below the offset must not count toward that.
+func TestFetchFromCompactedFilesPastTheirFirstChunk(t *testing.T) {
+	f, client := newCompactionFiler(t)
+	f.putTopicConf(t)
+	f.putWindows(t, 0, 2000, 500)
+	compactSchemaless(t, client)
+	f.removeLogFiles()
+
+	if got := fetchOffsets(t, client, 2000, 1000); !slices.Equal(got, []int64{1000, 1001, 1002}) {
+		t.Errorf("fetch at 1000 returned %v", got)
+	}
+}
