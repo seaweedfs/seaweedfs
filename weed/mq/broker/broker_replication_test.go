@@ -191,7 +191,7 @@ func TestLeaderStoresAndSealsWhenItLosesItsFollower(t *testing.T) {
 	f.mu.Lock()
 	for path, entry := range f.entries {
 		if d, name := util.FullPath(path).DirAndName(); d == dir && name != topic.PartitionFenceName {
-			stored.Add(entry.Extended)
+			stored.Add(entry)
 		}
 	}
 	f.mu.Unlock()
@@ -263,7 +263,7 @@ func storedRanges(f *fencingFiler, dir string) (stored []string) {
 	for path, entry := range f.entries {
 		if d, name := util.FullPath(path).DirAndName(); d == dir && name != topic.PartitionFenceName {
 			var r mq.OffsetRange
-			r.Add(entry.Extended)
+			r.Add(entry)
 			earliest, hwm := r.Bounds()
 			stored = append(stored, fmt.Sprintf("%d-%d", earliest, hwm-1))
 		}
@@ -474,5 +474,36 @@ func TestPairBrokenBeforeRegistrationEndsOnceRegistered(t *testing.T) {
 	}
 	if leader.localTopicManager.GetLocalPartition(fenceTestTopic, fenceTestPartition) == lp {
 		t.Fatal("ended generation still registered")
+	}
+}
+
+// A follower taking over names its file no earlier than the newest one stored, so
+// names keep offset order when its clock is behind its lost leader's.
+func TestTakeoverNamesSortAfterTheNewestStoredLogFile(t *testing.T) {
+	f, follower := newFencingFiler(t)
+	leaderAddr := "127.0.0.1:18888"
+	fencePath := topic.PartitionFencePath(fenceTestTopic, fenceTestPartition)
+	dir := topic.PartitionDir(fenceTestTopic, fenceTestPartition)
+	f.put(fencePath, fenceAt(leaderAddr, "1", time.Now().Unix(), false))
+	ahead := topic.LogFileName(time.Now().Add(time.Hour), 0)
+	f.put(dir+"/"+ahead, &filer_pb.Entry{Name: ahead, Attributes: &filer_pb.FuseAttributes{}, Extended: rangeExtended(0, 4)})
+
+	var held []*filer_pb.LogEntry
+	for offset := int64(0); offset < 10; offset++ {
+		held = append(held, &filer_pb.LogEntry{TsNs: time.Now().UnixNano(), Key: []byte("k"), Data: []byte("v"), Offset: offset})
+	}
+	follower.takeOverPartition(fenceTestTopic, fenceTestPartition, &mq_pb.PublishFollowMeRequest_InitMessage{Epoch: 1, Leader: leaderAddr}, held)
+
+	var names []string
+	f.mu.Lock()
+	for path := range f.entries {
+		if d, name := util.FullPath(path).DirAndName(); d == dir && name != topic.PartitionFenceName {
+			names = append(names, name)
+		}
+	}
+	f.mu.Unlock()
+	sort.Strings(names)
+	if len(names) != 2 || names[0] != ahead {
+		t.Fatalf("stored %v, want the takeover's file after %s", names, ahead)
 	}
 }

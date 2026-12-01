@@ -13,6 +13,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/mount/meta_cache"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
+	"golang.org/x/sync/semaphore"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -305,6 +306,10 @@ func (wfs *WFS) doReadDirectory(ctx context.Context, input *fuse.ReadIn, out Dir
 				if errors.As(err, &tooLarge) {
 					return wfs.readDirectoryDirect(ctx, input, out, dh, dirPath, processEachEntryFn)
 				}
+				var refused *meta_cache.LocalStoreError
+				if errors.As(err, &refused) {
+					return wfs.readDirectoryDirectStoreRefused(ctx, input, out, dh, dirPath, processEachEntryFn)
+				}
 				return dirReadStatus(ctx, err, "dir ReadDirAll %s: %v", dirPath, err)
 			}
 
@@ -354,13 +359,22 @@ func (wfs *WFS) doReadDirectory(ctx context.Context, input *fuse.ReadIn, out Dir
 			}
 		}
 
+		// A hand-over to the direct path below keeps the pagination state on
+		// dh, so it carries on from wherever the cached walk reached -- within
+		// this request too: the entries the walk just put in the reply are not
+		// to be sent again.
+		resumed := *input
+		resumed.Offset = dh.entryStreamOffset + uint64(entryCurrentIndex)
+
 		// Cache exhausted, load next batch
 		if err := wfs.ensureDirectoryVisited(ctx, dirPath); err != nil {
 			var tooLarge *meta_cache.DirectoryTooLargeError
 			if errors.As(err, &tooLarge) {
-				// The direct path keeps the same pagination state on dh, so it
-				// carries on from wherever the cached walk reached.
-				return wfs.readDirectoryDirect(ctx, input, out, dh, dirPath, processEachEntryFn)
+				return wfs.readDirectoryDirect(ctx, &resumed, out, dh, dirPath, processEachEntryFn)
+			}
+			var refused *meta_cache.LocalStoreError
+			if errors.As(err, &refused) {
+				return wfs.readDirectoryDirectStoreRefused(ctx, &resumed, out, dh, dirPath, processEachEntryFn)
 			}
 			return dirReadStatus(ctx, err, "dir ReadDirAll %s: %v", dirPath, err)
 		}
@@ -378,7 +392,7 @@ func (wfs *WFS) doReadDirectory(ctx context.Context, input *fuse.ReadIn, out Dir
 			if errors.Is(err, meta_cache.ErrRefreshRangeTooLarge) {
 				// re-tile with a full rebuild; serve this request direct
 				wfs.purgeDirectoryCache(dirPath)
-				return wfs.readDirectoryDirect(ctx, input, out, dh, dirPath, processEachEntryFn)
+				return wfs.readDirectoryDirect(ctx, &resumed, out, dh, dirPath, processEachEntryFn)
 			}
 			glog.V(1).Infof("refresh %s sections: %v", dirPath, err)
 		}
@@ -430,7 +444,9 @@ func dirReadStatus(ctx context.Context, err error, format string, args ...any) f
 
 // ensureDirectoryVisited pulls the directory into the local cache, unless it is
 // too large to cache: then the directory is marked read-through, so later
-// listings go straight to the filer without re-asking.
+// listings go straight to the filer without re-asking. A directory the local
+// store refused (cache disk full) is not marked: the store's own backoff
+// decides when a listing tries to cache again.
 func (wfs *WFS) ensureDirectoryVisited(ctx context.Context, dirPath util.FullPath) error {
 	err := meta_cache.EnsureVisited(ctx, wfs.metaCache, wfs, dirPath, wfs.option.CacheDirMaxEntries)
 	var tooLarge *meta_cache.DirectoryTooLargeError
@@ -440,6 +456,31 @@ func (wfs *WFS) ensureDirectoryVisited(ctx context.Context, dirPath util.FullPat
 	return err
 }
 
+// storeRefusedListingLimit caps the directory listings one mount reads through
+// at once while its local store refuses writes. Every listing of the mount
+// then goes to the filer instead of the cache; the cap spreads a burst out
+// rather than sending it all at once.
+const storeRefusedListingLimit = 4
+
+// readDirectoryDirectStoreRefused serves a listing from the filer because the
+// local store could not cache the directory, at most storeRefusedListingLimit
+// of them at a time per mount.
+func (wfs *WFS) readDirectoryDirectStoreRefused(ctx context.Context, input *fuse.ReadIn, out DirEntrySink, dh *DirectoryHandle, dirPath util.FullPath, processEachEntryFn func(entry *filer.Entry, index int64) bool) fuse.Status {
+	slots := wfs.storeRefusedListingSlots()
+	if err := slots.Acquire(ctx, 1); err != nil {
+		return fuse.EINTR
+	}
+	defer slots.Release(1)
+	return wfs.readDirectoryDirect(ctx, input, out, dh, dirPath, processEachEntryFn)
+}
+
+func (wfs *WFS) storeRefusedListingSlots() *semaphore.Weighted {
+	wfs.storeRefusedListingsOnce.Do(func() {
+		wfs.storeRefusedListings = semaphore.NewWeighted(storeRefusedListingLimit)
+	})
+	return wfs.storeRefusedListings
+}
+
 func (wfs *WFS) readDirectoryDirect(ctx context.Context, input *fuse.ReadIn, out DirEntrySink, dh *DirectoryHandle, dirPath util.FullPath, processEachEntryFn func(entry *filer.Entry, index int64) bool) fuse.Status {
 	listingCtx := filer_pb.WithChunksOmitted(ctx)
 	var lastEntryName string
@@ -447,11 +488,11 @@ func (wfs *WFS) readDirectoryDirect(ctx context.Context, input *fuse.ReadIn, out
 	if input.Offset >= dh.entryStreamOffset {
 		if len(dh.entryStream) == 0 && input.Offset > dh.entryStreamOffset {
 			skipCount := uint32(input.Offset-dh.entryStreamOffset) + batchSize
-			entries, snapshotTs, err := loadDirectoryEntriesDirect(listingCtx, wfs, wfs.option.UidGidMapper, dirPath, "", false, skipCount, dh.snapshotTsNs, wfs.option.IncludeSystemEntries)
+			entries, listed, snapshotTs, err := loadDirectoryEntriesDirect(listingCtx, wfs, wfs.option.UidGidMapper, dirPath, "", false, skipCount, dh.snapshotTsNs, wfs.option.IncludeSystemEntries)
 			if err != nil {
 				return dirReadStatus(ctx, err, "list filer directory: %v", err)
 			}
-			dh.entryStream = append(dh.entryStream, entries...)
+			dh.entryStream = append(dh.entryStream, wfs.withLocalOnly(listingCtx, dirPath, entries, "", listed < int(skipCount))...)
 			if dh.snapshotTsNs == 0 {
 				dh.snapshotTsNs = snapshotTs
 			}
@@ -480,24 +521,31 @@ func (wfs *WFS) readDirectoryDirect(ctx context.Context, input *fuse.ReadIn, out
 			}
 		}
 
-		entries, snapshotTs, err := loadDirectoryEntriesDirect(listingCtx, wfs, wfs.option.UidGidMapper, dirPath, lastEntryName, false, batchSize, dh.snapshotTsNs, wfs.option.IncludeSystemEntries)
+		entries, listed, snapshotTs, err := loadDirectoryEntriesDirect(listingCtx, wfs, wfs.option.UidGidMapper, dirPath, lastEntryName, false, batchSize, dh.snapshotTsNs, wfs.option.IncludeSystemEntries)
 		if err != nil {
 			return dirReadStatus(ctx, err, "list filer directory: %v", err)
 		}
 		if dh.snapshotTsNs == 0 {
 			dh.snapshotTsNs = snapshotTs
 		}
+		// Only a short page from the filer ends the directory: the hidden
+		// system entries the loader leaves out shorten a full one.
+		lastPage := listed < int(batchSize)
+		entries = wfs.withLocalOnly(listingCtx, dirPath, entries, lastEntryName, lastPage)
 
+		// The whole page goes on the handle, and the next requests take what
+		// this reply has no room for from there, as from the cache, rather
+		// than listing the filer again and merging the unflushed creates again
+		// for every reply.
 		bufferFull := false
 		for _, entry := range entries {
 			currentIndex := int64(len(dh.entryStream))
 			dh.entryStream = append(dh.entryStream, entry)
-			if !processEachEntryFn(entry, currentIndex) {
+			if !bufferFull && !processEachEntryFn(entry, currentIndex) {
 				bufferFull = true
-				break
 			}
 		}
-		if !bufferFull && len(entries) < int(batchSize) {
+		if !bufferFull && lastPage {
 			dh.isFinished = true
 			// After a full successful read-through listing, exit direct mode
 			// so subsequent reads can use the cache instead of hitting the filer.
@@ -508,7 +556,53 @@ func (wfs *WFS) readDirectoryDirect(ctx context.Context, input *fuse.ReadIn, out
 	return fuse.OK
 }
 
-func loadDirectoryEntriesDirect(ctx context.Context, client filer_pb.FilerClient, uidGidMapper *meta_cache.UidGidMapper, dirPath util.FullPath, startFileName string, includeStart bool, limit uint32, snapshotTsNs int64, includeSystemEntries bool) ([]*filer.Entry, int64, error) {
+// withLocalOnly merges into a page listed from the filer the children this
+// mount holds that are not on the filer yet (MetaCache.LocalOnlyChildren),
+// such as a file created and not flushed, so a listing read through shows them
+// as a cached one does. It takes those named after `after` and up to the
+// page's last name, or every one past `after` on the directory's last page;
+// later ones come with later pages. The page stays in name order, and a name
+// the filer has by now is listed once, as the filer has it.
+func (wfs *WFS) withLocalOnly(ctx context.Context, dirPath util.FullPath, page []*filer.Entry, after string, lastPage bool) []*filer.Entry {
+	upTo := ""
+	if !lastPage {
+		if len(page) == 0 {
+			return page
+		}
+		upTo = page[len(page)-1].Name()
+	}
+	local, err := wfs.metaCache.LocalOnlyChildren(ctx, dirPath, after, upTo)
+	if err != nil {
+		glog.V(1).Infof("list unflushed children of %s: %v", dirPath, err)
+		return page
+	}
+	if len(local) == 0 {
+		return page
+	}
+	merged := make([]*filer.Entry, 0, len(page)+len(local))
+	i, j := 0, 0
+	for i < len(page) && j < len(local) {
+		switch a, b := page[i].Name(), local[j].Name(); {
+		case a < b:
+			merged = append(merged, page[i])
+			i++
+		case b < a:
+			merged = append(merged, local[j])
+			j++
+		default:
+			merged = append(merged, page[i])
+			i++
+			j++
+		}
+	}
+	merged = append(merged, page[i:]...)
+	return append(merged, local[j:]...)
+}
+
+// loadDirectoryEntriesDirect lists up to limit entries from the filer. listed
+// counts every entry the filer sent, the hidden system entries left out of
+// entries included, so a caller can tell a full page from the last one.
+func loadDirectoryEntriesDirect(ctx context.Context, client filer_pb.FilerClient, uidGidMapper *meta_cache.UidGidMapper, dirPath util.FullPath, startFileName string, includeStart bool, limit uint32, snapshotTsNs int64, includeSystemEntries bool) (entries []*filer.Entry, listed int, actualSnapshotTsNs int64, err error) {
 	// limit can be a client-supplied resume offset rather than a batch size, so
 	// preallocating for it would size the slice from where the caller happened to
 	// seek. Reserve a batch and let append find the rest.
@@ -516,11 +610,13 @@ func loadDirectoryEntriesDirect(ctx context.Context, client filer_pb.FilerClient
 	if prealloc > batchSize {
 		prealloc = batchSize
 	}
-	entries := make([]*filer.Entry, 0, prealloc)
-	var actualSnapshotTsNs int64
-	err := client.WithFilerClient(false, func(sc filer_pb.SeaweedFilerClient) error {
+	entries = make([]*filer.Entry, 0, prealloc)
+	err = client.WithFilerClient(false, func(sc filer_pb.SeaweedFilerClient) error {
+		// reset in case a failover retry re-runs a partly streamed page
+		entries, listed = entries[:0], 0
 		var innerErr error
 		actualSnapshotTsNs, innerErr = filer_pb.DoSeaweedListWithSnapshot(ctx, sc, dirPath, "", func(entry *filer_pb.Entry, isLast bool) error {
+			listed++
 			if !includeSystemEntries && meta_cache.IsHiddenSystemEntry(string(dirPath), entry.Name) {
 				return nil
 			}
@@ -533,7 +629,7 @@ func loadDirectoryEntriesDirect(ctx context.Context, client filer_pb.FilerClient
 		return innerErr
 	})
 	if err != nil {
-		return nil, actualSnapshotTsNs, err
+		return nil, 0, actualSnapshotTsNs, err
 	}
-	return entries, actualSnapshotTsNs, nil
+	return entries, listed, actualSnapshotTsNs, nil
 }

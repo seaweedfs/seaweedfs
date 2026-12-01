@@ -233,26 +233,33 @@ func (b *MessageQueueBroker) ensureTopicActiveAssignments(t topic.Topic, conf *m
 }
 
 // initializePartitionOffsetFromExistingData continues the partition's offsets above
-// what is already stored. A partition whose stored offsets cannot be read is not served.
+// what is already stored, starts its log at the earliest stored offset, and names
+// its windows no earlier than the newest stored log file. A partition whose stored
+// offsets cannot be read is not served.
 func (b *MessageQueueBroker) initializePartitionOffsetFromExistingData(localPartition *topic.LocalPartition, t topic.Topic, partition topic.Partition) error {
+	var earliestOffset int64
 	err := localPartition.LogBuffer.InitializeOffsetFromExistingData(func() (int64, error) {
-		_, highWaterMark, err := b.getOffsetRangeFromChunkMetadata(t, partition)
+		r, err := b.getOffsetRangeFromChunkMetadata(t, partition)
+		localPartition.Fence.NoteLogFileTime(r.NewestLogFileTime())
+		var highWaterMark int64
+		earliestOffset, highWaterMark = r.Bounds()
 		return highWaterMark - 1, err
 	})
 	if err != nil {
 		return fmt.Errorf("topic %s partition %s: %w", t, partition, err)
 	}
+	localPartition.LogBuffer.SetLogStartOffset(earliestOffset)
 	return nil
 }
 
 // getOffsetRangeFromChunkMetadata reads the offset range recorded on the partition's files.
-func (b *MessageQueueBroker) getOffsetRangeFromChunkMetadata(t topic.Topic, partition topic.Partition) (earliestOffset int64, highWaterMark int64, err error) {
+func (b *MessageQueueBroker) getOffsetRangeFromChunkMetadata(t topic.Topic, partition topic.Partition) (r mq.OffsetRange, err error) {
 	if b.fca == nil {
-		return 0, 0, fmt.Errorf("filer client accessor not available")
+		return r, fmt.Errorf("filer client accessor not available")
 	}
 	err = b.fca.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
 		var scanErr error
-		earliestOffset, highWaterMark, scanErr = mq.ReadOffsetRange(context.Background(), client, topic.PartitionDir(t, partition))
+		r, scanErr = mq.ReadOffsetRange(context.Background(), client, topic.PartitionDir(t, partition))
 		return scanErr
 	})
 	return

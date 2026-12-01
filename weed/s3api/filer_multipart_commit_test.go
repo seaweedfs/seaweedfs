@@ -3,6 +3,8 @@ package s3api
 import (
 	"context"
 	"net/http/httptest"
+	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -44,13 +46,25 @@ func (f *memCompleteFiler) LookupDirectoryEntry(ctx context.Context, req *filer_
 	return nil, status.Error(codes.NotFound, filer_pb.ErrNotFound.Error())
 }
 
+// ListEntries pages like the filer: in name order, from StartFromFileName on,
+// at most Limit entries.
 func (f *memCompleteFiler) ListEntries(req *filer_pb.ListEntriesRequest, stream filer_pb.SeaweedFiler_ListEntriesServer) error {
 	f.mu.Lock()
 	var entries []*filer_pb.Entry
-	for _, entry := range f.entries[req.Directory] {
+	for name, entry := range f.entries[req.Directory] {
+		if !strings.HasPrefix(name, req.Prefix) {
+			continue
+		}
+		if req.StartFromFileName != "" && (name < req.StartFromFileName || name == req.StartFromFileName && !req.InclusiveStartFrom) {
+			continue
+		}
 		entries = append(entries, entry)
 	}
 	f.mu.Unlock()
+	slices.SortFunc(entries, func(a, b *filer_pb.Entry) int { return strings.Compare(a.Name, b.Name) })
+	if req.Limit > 0 && len(entries) > int(req.Limit) {
+		entries = entries[:req.Limit]
+	}
 	for _, entry := range entries {
 		if err := stream.Send(&filer_pb.ListEntriesResponse{Entry: entry}); err != nil {
 			return err

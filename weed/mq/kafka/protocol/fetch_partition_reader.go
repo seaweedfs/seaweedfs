@@ -302,7 +302,7 @@ func (pr *partitionReader) readRecords(ctx context.Context, fromOffset int64, ma
 
 	if len(smqRecords) > 0 {
 		recordBatch := pr.handler.constructRecordBatchFromSMQ(pr.topicName, fromOffset, smqRecords)
-		nextOffset := fromOffset + int64(len(smqRecords))
+		nextOffset := smqRecords[len(smqRecords)-1].GetOffset() + 1
 		glog.V(3).Infof("[%s] Fallback succeeded: got %d records for %s[%d] offset %d -> %d (total: %v)",
 			pr.connCtx.ConnectionID, len(smqRecords), pr.topicName, pr.partitionID, fromOffset, nextOffset, time.Since(fetchStartTime))
 		return recordBatch, nextOffset, nil
@@ -315,9 +315,13 @@ func (pr *partitionReader) readRecords(ctx context.Context, fromOffset int64, ma
 }
 
 // fetchErrorCode answers records the broker could not read with KAFKA_STORAGE_ERROR, so the client
-// retries at the same offset instead of taking an empty fetch for the end of the partition.
+// retries at the same offset instead of taking an empty fetch for the end of the partition, and an
+// offset below retention with OFFSET_OUT_OF_RANGE, so the client resets its position.
 func fetchErrorCode(err error) int16 {
-	if errors.Is(err, integration.ErrKafkaStorageError) {
+	switch {
+	case errors.Is(err, integration.ErrOffsetOutOfRange):
+		return ErrorCodeOffsetOutOfRange
+	case errors.Is(err, integration.ErrKafkaStorageError):
 		return ErrorCodeKafkaStorageError
 	}
 	return ErrorCodeNone

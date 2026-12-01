@@ -581,6 +581,19 @@ func (v *Volume) IsReadOnly() bool {
 	return readOnly
 }
 
+// CheckWritable is the up-front refusal WriteVolumeNeedle applies before it
+// touches the volume: it returns an error wrapping ErrorReadOnly when the volume
+// refuses writes (read-only flags, unavailable I/O or a low disk), nil otherwise.
+// Callers that act before the write, such as a replica fan-out, use it to refuse
+// a write the local volume is bound to reject. The volume can still turn
+// read-only after this returns, so the write itself re-checks.
+func (v *Volume) CheckWritable() error {
+	if v.IsReadOnly() {
+		return fmt.Errorf("volume %d is %w", v.Id, ErrorReadOnly)
+	}
+	return nil
+}
+
 // ReadOnlyReasons reports whether the volume refuses writes and why, reading the
 // flags once so the reasons cannot disagree with the verdict.
 func (v *Volume) ReadOnlyReasons() (readOnly, noWriteOrDelete, noWriteCanDelete, diskSpaceLow bool) {

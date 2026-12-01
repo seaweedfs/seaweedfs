@@ -282,6 +282,8 @@ message DataMessage {
     bytes value = 2;
     int64 ts_ns = 3;
     ControlMessage ctrl = 4;
+    // log offset, set by FetchMessage; unset from older brokers, -1 when the log has no offset for it
+    optional int64 offset = 5;
 }
 message PublishMessageRequest {
     message InitMessage {

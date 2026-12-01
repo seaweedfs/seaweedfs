@@ -11,10 +11,13 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
+	dto "github.com/prometheus/client_model/go"
 	"github.com/seaweedfs/seaweedfs/weed/operation"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
@@ -621,5 +624,130 @@ func TestReplicaRequestBoundGrowsWithTheBody(t *testing.T) {
 		if got := replicaRequestBound(tc.size); got != tc.want {
 			t.Errorf("replicaRequestBound(%d) = %v, want %v", tc.size, got, tc.want)
 		}
+	}
+}
+
+// TestReplicatedWriteRefusesBeforeFanOutWhenLocalVolumeIsReadOnly: a local
+// volume that already refuses writes must fail the request before any replica
+// is contacted. The fan-out runs concurrently with the local write, so without
+// the up-front check the replicas stored a needle that nothing references.
+func TestReplicatedWriteRefusesBeforeFanOutWhenLocalVolumeIsReadOnly(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		volumeId     needle.VolumeId
+		canDelete    bool
+		replicate    bool
+		withReplicas bool
+		fsync        bool
+		wantProof    bool
+	}{
+		{name: "no write or delete", volumeId: 21, withReplicas: true},
+		{name: "no write, can delete", volumeId: 22, canDelete: true, withReplicas: true},
+		{name: "fsync", volumeId: 23, withReplicas: true, fsync: true},
+		{name: "no replica keeps the refusal proof", volumeId: 24, wantProof: true},
+		{name: "replicate request is not pre-checked", volumeId: 25, replicate: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var replicaWrites atomic.Int32
+			replica := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				replicaWrites.Add(1)
+				w.WriteHeader(http.StatusCreated)
+				_, _ = w.Write([]byte(`{"size":1}`))
+			}))
+			defer replica.Close()
+
+			locations := []*master_pb.Location{{Url: "127.0.0.1:8080"}}
+			replication := "000"
+			if tc.withReplicas {
+				replication = "001"
+				locations = append(locations, &master_pb.Location{Url: strings.TrimPrefix(replica.URL, "http://")})
+			}
+			masterFn, dialOption := startMockMasterServer(t, &mockMasterServer{locations: locations})
+
+			store := newReplicateTestStore(t, t.TempDir())
+			operation.InvalidateVolumeIdLocationCache(tc.volumeId.String())
+			if err := store.AddVolume(tc.volumeId, "", storage.NeedleMapInMemory, replication, "", 0, needle.GetCurrentVersion(), 0, types.HardDriveType, 0); err != nil {
+				t.Fatal(err)
+			}
+			if err := store.MarkVolumeReadonly(tc.volumeId, tc.canDelete, false); err != nil {
+				t.Fatal(err)
+			}
+
+			data := []byte("write data")
+			n := &needle.Needle{Id: 1, Data: data, Checksum: needle.NewCRC(data), Ttl: needle.EMPTY_TTL}
+			query := ""
+			if tc.replicate {
+				query = "?type=replicate"
+			} else if tc.fsync {
+				query = "?fsync=true"
+			}
+			r := httptest.NewRequest(http.MethodPost, fmt.Sprintf("http://127.0.0.1:8080/%d,01637037d6%s", tc.volumeId, query), nil)
+			if err := r.ParseForm(); err != nil {
+				t.Fatal(err)
+			}
+
+			observed := localWriteObservations(t)
+			_, err := ReplicatedWrite(context.Background(), masterFn, dialOption, store, tc.volumeId, n, r, nil, "", "")
+			if !errors.Is(err, storage.ErrorReadOnly) {
+				t.Fatalf("ReplicatedWrite = %v, want a read-only error", err)
+			}
+			// Refused up front or by the write, a refusal is observed once.
+			if got := localWriteObservations(t) - observed; got != 1 {
+				t.Errorf("local write histogram observed %d writes, want 1", got)
+			}
+			if want := fmt.Sprintf("volume %d is read only", tc.volumeId); !strings.Contains(err.Error(), "failed to write to local disk: ") || !strings.Contains(err.Error(), want) {
+				t.Errorf("error = %q, want the local write failure for %q", err, want)
+			}
+			if got := errors.Is(err, ErrorWriteRefused); got != tc.wantProof {
+				t.Errorf("errors.Is(err, ErrorWriteRefused) = %v, want %v: %v", got, tc.wantProof, err)
+			}
+			if got := replicaWrites.Load(); got != 0 {
+				t.Errorf("replica received %d writes for a write the local volume refused", got)
+			}
+		})
+	}
+}
+
+// localWriteObservations is the number of local disk writes the request
+// histogram has observed.
+func localWriteObservations(t *testing.T) uint64 {
+	t.Helper()
+	var m dto.Metric
+	if err := stats.VolumeServerRequestHistogram.WithLabelValues(stats.WriteToLocalDisk).(prometheus.Histogram).Write(&m); err != nil {
+		t.Fatal(err)
+	}
+	return m.GetHistogram().GetSampleCount()
+}
+
+// TestReplicatedWriteStillFansOutToWritableLocalVolume pins the other side of
+// the up-front check: a writable volume is written and forwarded as before.
+func TestReplicatedWriteStillFansOutToWritableLocalVolume(t *testing.T) {
+	var replicaWrites atomic.Int32
+	replica := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		replicaWrites.Add(1)
+		w.WriteHeader(http.StatusCreated)
+		_, _ = w.Write([]byte(`{"size":1}`))
+	}))
+	defer replica.Close()
+	masterFn, dialOption := startMockMasterServer(t, &mockMasterServer{
+		locations: []*master_pb.Location{{Url: "127.0.0.1:8080"}, {Url: strings.TrimPrefix(replica.URL, "http://")}},
+	})
+	store := newReplicateTestStore(t, t.TempDir())
+	vid := needle.VolumeId(26)
+	operation.InvalidateVolumeIdLocationCache(vid.String())
+	if err := store.AddVolume(vid, "", storage.NeedleMapInMemory, "001", "", 0, needle.GetCurrentVersion(), 0, types.HardDriveType, 0); err != nil {
+		t.Fatal(err)
+	}
+	data := []byte("write data")
+	n := &needle.Needle{Id: 1, Data: data, Checksum: needle.NewCRC(data), Ttl: needle.EMPTY_TTL}
+	r := httptest.NewRequest(http.MethodPost, fmt.Sprintf("http://127.0.0.1:8080/%d,01637037d6", vid), nil)
+	if err := r.ParseForm(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReplicatedWrite(context.Background(), masterFn, dialOption, store, vid, n, r, nil, "", ""); err != nil {
+		t.Fatalf("ReplicatedWrite: %v", err)
+	}
+	if got := replicaWrites.Load(); got != 1 {
+		t.Errorf("replica received %d writes, want 1", got)
 	}
 }

@@ -56,10 +56,13 @@ func (bc *BrokerClient) FetchMessagesStateless(ctx context.Context, topic string
 		return nil, fmt.Errorf("FetchMessage RPC failed: %v", err)
 	}
 
-	// The caller retries at startOffset; LogStartOffset is only the start of the broker's memory, not of the partition.
+	// The caller retries at startOffset, or resets the consumer when the offset is out of range.
 	if resp.Error != "" {
-		if MapBrokerErrorToKafka(resp.ErrorCode) == kafkaErrorCodeKafkaStorageError {
+		switch MapBrokerErrorToKafka(resp.ErrorCode) {
+		case kafkaErrorCodeKafkaStorageError:
 			return nil, fmt.Errorf("%w: broker error: %s (code=%d)", ErrKafkaStorageError, resp.Error, resp.ErrorCode)
+		case kafkaErrorCodeOffsetOutOfRange:
+			return nil, fmt.Errorf("%w: broker error: %s (code=%d, log start %d)", ErrOffsetOutOfRange, resp.Error, resp.ErrorCode, resp.LogStartOffset)
 		}
 		return nil, fmt.Errorf("broker error: %s (code=%d)", resp.Error, resp.ErrorCode)
 	}
@@ -76,11 +79,20 @@ func (bc *BrokerClient) FetchMessagesStateless(ctx context.Context, topic string
 	// Convert protobuf messages to SeaweedRecord
 	records := make([]*SeaweedRecord, 0, len(resp.Messages))
 	for i, msg := range resp.Messages {
+		// brokers that predate DataMessage.Offset leave it unset
+		offset := startOffset + int64(i)
+		if msg.Offset != nil {
+			offset = *msg.Offset
+		}
+		if offset < 0 {
+			// the log could not place this entry, so it has no offset to be fetched at
+			continue
+		}
 		record := &SeaweedRecord{
 			Key:       msg.Key,
 			Value:     msg.Value,
 			Timestamp: msg.TsNs,
-			Offset:    startOffset + int64(i), // Sequential offset assignment
+			Offset:    offset,
 		}
 		records = append(records, record)
 

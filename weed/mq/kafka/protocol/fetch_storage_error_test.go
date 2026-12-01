@@ -17,6 +17,8 @@ type storageErrorMQHandler struct {
 	asked []int64
 	// answers reads after the first, as a fallback read that fails another way
 	laterErr error
+	// answers every read in place of a storage error when set
+	readErr error
 }
 
 func (h *storageErrorMQHandler) GetLatestOffset(topic string, partition int32) (int64, error) {
@@ -31,6 +33,9 @@ func (h *storageErrorMQHandler) GetStoredRecords(ctx context.Context, topic stri
 	if later && h.laterErr != nil {
 		return nil, h.laterErr
 	}
+	if h.readErr != nil {
+		return nil, h.readErr
+	}
 	return nil, fmt.Errorf("failed to fetch records: %w: disk read failed", integration.ErrKafkaStorageError)
 }
 
@@ -41,8 +46,21 @@ func TestFetchReportsBrokerStorageError(t *testing.T) {
 	})
 }
 
+// A fetch below the earliest retained offset is answered with OFFSET_OUT_OF_RANGE, so the
+// consumer applies auto.offset.reset instead of retrying the same offset forever.
+func TestFetchReportsOffsetOutOfRange(t *testing.T) {
+	mq := &storageErrorMQHandler{FastMockHandler: FastMockHandler{topics: []string{"events"}},
+		readErr: fmt.Errorf("failed to fetch records: %w: offset 10 is before the log start offset 30", integration.ErrOffsetOutOfRange)}
+	checkFetchPartitionError(t, mq, ErrorCodeOffsetOutOfRange)
+}
+
 func checkFetchReportsStorageError(t *testing.T, laterErr error) {
 	mq := &storageErrorMQHandler{FastMockHandler: FastMockHandler{topics: []string{"events"}}, laterErr: laterErr}
+	checkFetchPartitionError(t, mq, ErrorCodeKafkaStorageError)
+}
+
+// checkFetchPartitionError fetches partition 0 at offset 10 and wants the partition answered with want.
+func checkFetchPartitionError(t *testing.T, mq *storageErrorMQHandler, want int16) {
 	h := &Handler{seaweedMQHandler: mq}
 	connCtx := &ConnectionContext{ConnectionID: "test"}
 	ctx, cancel := context.WithCancel(context.WithValue(context.Background(), connContextKey, connCtx))
@@ -71,8 +89,8 @@ func checkFetchReportsStorageError(t *testing.T, laterErr error) {
 	if len(resp) < pos+2 {
 		t.Fatalf("short fetch response: %d bytes", len(resp))
 	}
-	if code := int16(binary.BigEndian.Uint16(resp[pos:])); code != ErrorCodeKafkaStorageError {
-		t.Errorf("partition error code %d, want KAFKA_STORAGE_ERROR %d", code, ErrorCodeKafkaStorageError)
+	if code := int16(binary.BigEndian.Uint16(resp[pos:])); code != want {
+		t.Errorf("partition error code %d, want %d", code, want)
 	}
 
 	mq.mu.Lock()
@@ -82,7 +100,7 @@ func checkFetchReportsStorageError(t *testing.T, laterErr error) {
 	}
 	for _, offset := range mq.asked {
 		if offset != 10 {
-			t.Errorf("read at %d after a storage error at 10", offset)
+			t.Errorf("read at %d after an error at 10", offset)
 		}
 	}
 }

@@ -2,6 +2,7 @@ package broker
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"io"
 	"net"
@@ -54,6 +55,8 @@ type fencingFiler struct {
 	uploads     atomic.Int32
 	// uploads wait for it while set
 	uploadGate chan struct{}
+	// the volume server answers reads of these file ids
+	chunks map[string][]byte
 }
 
 func (f *fencingFiler) ListEntries(req *filer_pb.ListEntriesRequest, stream filer_pb.SeaweedFiler_ListEntriesServer) error {
@@ -149,6 +152,10 @@ func (f *fencingFiler) apply(req *filer_pb.ObjectTransactionRequest) *filer_pb.O
 		}
 	}
 	for _, m := range req.Mutations {
+		if m.Type == filer_pb.ObjectMutation_DELETE {
+			delete(f.entries, string(util.NewFullPath(m.Directory, m.Name)))
+			continue
+		}
 		stored := proto.Clone(m.Entry).(*filer_pb.Entry)
 		// the filer fills in attributes the writer did not send
 		stored.Attributes.Inode = 4242
@@ -159,6 +166,14 @@ func (f *fencingFiler) apply(req *filer_pb.ObjectTransactionRequest) *filer_pb.O
 
 func (f *fencingFiler) AssignVolume(context.Context, *filer_pb.AssignVolumeRequest) (*filer_pb.AssignVolumeResponse, error) {
 	return &filer_pb.AssignVolumeResponse{FileId: "3,01637037d6", Location: &filer_pb.Location{Url: strings.TrimPrefix(f.volume.URL, "http://")}}, nil
+}
+
+func (f *fencingFiler) LookupVolume(_ context.Context, req *filer_pb.LookupVolumeRequest) (*filer_pb.LookupVolumeResponse, error) {
+	resp := &filer_pb.LookupVolumeResponse{LocationsMap: map[string]*filer_pb.Locations{}}
+	for _, vid := range req.VolumeIds {
+		resp.LocationsMap[vid] = &filer_pb.Locations{Locations: []*filer_pb.Location{{Url: strings.TrimPrefix(f.volume.URL, "http://")}}}
+	}
+	return resp, nil
 }
 
 func (f *fencingFiler) transactions() []*filer_pb.ObjectTransactionRequest {
@@ -179,9 +194,30 @@ func (f *fencingFiler) put(path string, entry *filer_pb.Entry) {
 	f.entries[path] = entry
 }
 
+// putLogFile stores a flushed window of the test partition holding offsets minOffset..maxOffset.
+func (f *fencingFiler) putLogFile(start time.Time, minOffset, maxOffset int64, flushedAt time.Time) string {
+	name := topic.LogFileName(start, minOffset)
+	f.put(topic.PartitionDir(fenceTestTopic, fenceTestPartition)+"/"+name, &filer_pb.Entry{
+		Name:       name,
+		Chunks:     []*filer_pb.FileChunk{{FileId: "3,01637037d6", Size: 4}},
+		Attributes: &filer_pb.FuseAttributes{FileSize: 4, Crtime: flushedAt.Unix(), Mtime: flushedAt.Unix()},
+		Extended: map[string][]byte{
+			mq.ExtendedAttrOffsetMin: binary.BigEndian.AppendUint64(nil, uint64(minOffset)),
+			mq.ExtendedAttrOffsetMax: binary.BigEndian.AppendUint64(nil, uint64(maxOffset)),
+		},
+	})
+	return name
+}
+
 func newFencingFiler(t *testing.T) (*fencingFiler, *MessageQueueBroker) {
-	f := &fencingFiler{entries: map[string]*filer_pb.Entry{}, outcome: map[string]*filer_pb.ObjectTransactionResponse{}}
+	f := &fencingFiler{entries: map[string]*filer_pb.Entry{}, outcome: map[string]*filer_pb.ObjectTransactionResponse{}, chunks: map[string][]byte{}}
 	f.volume = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			_, _ = w.Write(f.chunks[strings.TrimPrefix(r.URL.Path, "/")])
+			return
+		}
 		f.uploads.Add(1)
 		if f.uploadGate != nil {
 			<-f.uploadGate

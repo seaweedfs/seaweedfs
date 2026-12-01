@@ -1,0 +1,378 @@
+package logstore
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"sort"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/seaweedfs/seaweedfs/weed/mq"
+	"github.com/seaweedfs/seaweedfs/weed/mq/schema"
+	"github.com/seaweedfs/seaweedfs/weed/mq/topic"
+	"github.com/seaweedfs/seaweedfs/weed/operation"
+	"github.com/seaweedfs/seaweedfs/weed/pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/mq_pb"
+	"github.com/seaweedfs/seaweedfs/weed/util"
+	"github.com/seaweedfs/seaweedfs/weed/util/log_buffer"
+	"google.golang.org/grpc"
+	"google.golang.org/protobuf/encoding/protojson"
+	"google.golang.org/protobuf/proto"
+)
+
+// compactionFiler keeps a filer's entries and a volume server's blobs in memory,
+// enough to compact a partition and read the result back.
+type compactionFiler struct {
+	filer_pb.UnimplementedSeaweedFilerServer
+	mu      sync.Mutex
+	entries map[string]*filer_pb.Entry
+	blobs   map[string][]byte
+	volume  *httptest.Server
+}
+
+// compactionFileKeys numbers file ids across fixtures, as the parquet reader's
+// chunk cache is package-wide and keyed by file id.
+var compactionFileKeys atomic.Int64
+
+func newCompactionFileId() string {
+	return fmt.Sprintf("3,%x12345678", compactionFileKeys.Add(1))
+}
+
+func (f *compactionFiler) volumeUrl() string { return strings.TrimPrefix(f.volume.URL, "http://") }
+
+func (f *compactionFiler) ListEntries(req *filer_pb.ListEntriesRequest, stream grpc.ServerStreamingServer[filer_pb.ListEntriesResponse]) error {
+	f.mu.Lock()
+	var children []*filer_pb.Entry
+	for path, entry := range f.entries {
+		if dir, _ := util.FullPath(path).DirAndName(); dir == req.Directory {
+			children = append(children, proto.Clone(entry).(*filer_pb.Entry))
+		}
+	}
+	f.mu.Unlock()
+	sort.Slice(children, func(i, j int) bool { return children[i].Name < children[j].Name })
+	for _, entry := range children {
+		if entry.Name < req.StartFromFileName || (!req.InclusiveStartFrom && entry.Name == req.StartFromFileName) {
+			continue
+		}
+		if err := stream.Send(&filer_pb.ListEntriesResponse{Entry: entry}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (f *compactionFiler) LookupDirectoryEntry(_ context.Context, req *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	entry, found := f.entries[string(util.NewFullPath(req.Directory, req.Name))]
+	if !found {
+		return nil, fmt.Errorf("%s/%s: %w", req.Directory, req.Name, filer_pb.ErrNotFound)
+	}
+	return &filer_pb.LookupDirectoryEntryResponse{Entry: proto.Clone(entry).(*filer_pb.Entry)}, nil
+}
+
+func (f *compactionFiler) CreateEntry(_ context.Context, req *filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.entries[string(util.NewFullPath(req.Directory, req.Entry.Name))] = proto.Clone(req.Entry).(*filer_pb.Entry)
+	return &filer_pb.CreateEntryResponse{}, nil
+}
+
+func (f *compactionFiler) AssignVolume(context.Context, *filer_pb.AssignVolumeRequest) (*filer_pb.AssignVolumeResponse, error) {
+	return &filer_pb.AssignVolumeResponse{FileId: newCompactionFileId(), Location: &filer_pb.Location{Url: f.volumeUrl()}}, nil
+}
+
+func (f *compactionFiler) LookupVolume(_ context.Context, req *filer_pb.LookupVolumeRequest) (*filer_pb.LookupVolumeResponse, error) {
+	resp := &filer_pb.LookupVolumeResponse{LocationsMap: map[string]*filer_pb.Locations{}}
+	for _, vid := range req.VolumeIds {
+		resp.LocationsMap[vid] = &filer_pb.Locations{Locations: []*filer_pb.Location{{Url: f.volumeUrl()}}}
+	}
+	return resp, nil
+}
+
+func (f *compactionFiler) serveVolume(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodGet {
+		f.mu.Lock()
+		blob, found := f.blobs[r.URL.Path]
+		f.mu.Unlock()
+		if !found {
+			http.NotFound(w, r)
+			return
+		}
+		http.ServeContent(w, r, "", time.Time{}, bytes.NewReader(blob))
+		return
+	}
+	file, _, err := r.FormFile("file")
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	defer file.Close()
+	blob, _ := io.ReadAll(file)
+	f.mu.Lock()
+	f.blobs[r.URL.Path] = blob
+	f.mu.Unlock()
+	w.WriteHeader(http.StatusCreated)
+	fmt.Fprintf(w, `{"size":%d}`, len(blob))
+}
+
+func newCompactionFiler(t *testing.T) (*compactionFiler, listingFilerClient) {
+	f := &compactionFiler{entries: map[string]*filer_pb.Entry{}, blobs: map[string][]byte{}}
+	f.volume = httptest.NewServer(http.HandlerFunc(f.serveVolume))
+	t.Cleanup(f.volume.Close)
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := grpc.NewServer()
+	filer_pb.RegisterSeaweedFilerServer(server, f)
+	go server.Serve(listener)
+	t.Cleanup(server.Stop)
+	return f, listingFilerClient{address: pb.NewServerAddressWithGrpcPort(listener.Addr().String(), listener.Addr().(*net.TCPAddr).Port)}
+}
+
+var (
+	compactionTopic     = topic.NewTopic("test", "events")
+	compactionPartition = topic.Partition{RingSize: 2520, RangeStop: 2520, UnixTimeNs: 1}
+)
+
+// putTopicConf stores a schemaless topic's configuration.
+func (f *compactionFiler) putTopicConf(t *testing.T) {
+	conf, err := protojson.Marshal(&mq_pb.ConfigureTopicResponse{
+		MessageRecordType: schema.RecordTypeBegin().WithField(SW_COLUMN_NAME_VALUE, schema.TypeBytes).RecordTypeEnd(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.entries[compactionTopic.Dir()+"/topic.conf"] = &filer_pb.Entry{Name: "topic.conf", Content: conf, Attributes: &filer_pb.FuseAttributes{}}
+}
+
+// putLogFile stores a flushed window holding one message per timestamp, numbered from minOffset.
+func (f *compactionFiler) putLogFile(t *testing.T, start time.Time, minOffset int64, tsNs ...int64) {
+	var buf []byte
+	for i, ts := range tsNs {
+		offset := minOffset + int64(i)
+		data, err := proto.Marshal(&filer_pb.LogEntry{TsNs: ts, Key: []byte(fmt.Sprintf("k%d", offset)), Data: []byte(fmt.Sprintf("value-%d", offset)), Offset: offset})
+		if err != nil {
+			t.Fatal(err)
+		}
+		buf = binary.BigEndian.AppendUint32(buf, uint32(len(data)))
+		buf = append(buf, data...)
+	}
+	fileId := newCompactionFileId()
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.blobs["/"+fileId] = buf
+	name := topic.LogFileName(start, minOffset)
+	f.entries[topic.PartitionDir(compactionTopic, compactionPartition)+"/"+name] = &filer_pb.Entry{
+		Name:       name,
+		Chunks:     []*filer_pb.FileChunk{{FileId: fileId, Size: uint64(len(buf))}},
+		Attributes: &filer_pb.FuseAttributes{Crtime: 1, Mtime: 1, FileSize: uint64(len(buf))},
+		Extended: map[string][]byte{
+			mq.ExtendedAttrOffsetMin: binary.BigEndian.AppendUint64(nil, uint64(minOffset)),
+			mq.ExtendedAttrOffsetMax: binary.BigEndian.AppendUint64(nil, uint64(minOffset+int64(len(tsNs))-1)),
+		},
+	}
+}
+
+// putLegacyLogFile stores a window flushed before files recorded offsets: named by
+// its start second alone, with no offset range.
+func (f *compactionFiler) putLegacyLogFile(t *testing.T, start time.Time, firstKey int64, tsNs ...int64) {
+	f.putLogFile(t, start, firstKey, tsNs...)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	dir := topic.PartitionDir(compactionTopic, compactionPartition) + "/"
+	entry := f.entries[dir+topic.LogFileName(start, firstKey)]
+	delete(f.entries, dir+entry.Name)
+	entry.Name = start.UTC().Format(topic.TIME_FORMAT)
+	entry.Extended = nil
+	f.entries[dir+entry.Name] = entry
+}
+
+// removeLogFiles leaves only the partition's parquet files, so reads come from them.
+func (f *compactionFiler) removeLogFiles() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	dir := topic.PartitionDir(compactionTopic, compactionPartition) + "/"
+	for path, entry := range f.entries {
+		if strings.HasPrefix(path, dir) && !strings.HasSuffix(entry.Name, ".parquet") {
+			delete(f.entries, path)
+		}
+	}
+}
+
+func (f *compactionFiler) parquetFiles() (files []*filer_pb.Entry) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, entry := range f.entries {
+		if strings.HasSuffix(entry.Name, ".parquet") {
+			files = append(files, entry)
+		}
+	}
+	return files
+}
+
+// compactSchemaless compacts the test partition the way mq.topic.compact does for a schemaless topic.
+func compactSchemaless(t *testing.T, client listingFilerClient) {
+	recordType := schema.RecordTypeBegin().WithField(SW_COLUMN_NAME_VALUE, schema.TypeBytes).RecordTypeEnd()
+	recordType = schema.NewRecordTypeBuilder(recordType).
+		WithField(SW_COLUMN_NAME_TS, schema.TypeInt64).
+		WithField(SW_COLUMN_NAME_KEY, schema.TypeBytes).
+		RecordTypeEnd()
+	if err := compactTopicPartitionDir(client, compactionTopic.Name, topic.PartitionDir(compactionTopic, compactionPartition), 0, recordType, &operation.StoragePreference{}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Timestamps are not ordered across reloads, so a parquet file records the
+// lowest and highest of its rows, not its first and last.
+func TestCompactionRecordsTheTimestampRangeOfAllRows(t *testing.T) {
+	f, client := newCompactionFiler(t)
+	f.putTopicConf(t)
+	base := time.Date(2026, 11, 30, 10, 0, 0, 0, time.UTC)
+	f.putLogFile(t, base, 0, base.Add(5*time.Second).UnixNano(), base.Add(9*time.Second).UnixNano())
+	f.putLogFile(t, base.Add(time.Second), 2, base.Add(time.Second).UnixNano(), base.Add(7*time.Second).UnixNano())
+	compactSchemaless(t, client)
+
+	files := f.parquetFiles()
+	if len(files) != 1 {
+		t.Fatalf("%d parquet files, want 1", len(files))
+	}
+	tsMin := int64(binary.BigEndian.Uint64(files[0].Extended[mq.ExtendedAttrTimestampMin]))
+	tsMax := int64(binary.BigEndian.Uint64(files[0].Extended[mq.ExtendedAttrTimestampMax]))
+	if tsMin != base.Add(time.Second).UnixNano() || tsMax != base.Add(9*time.Second).UnixNano() {
+		t.Errorf("timestamp range %v..%v, want %v..%v", time.Unix(0, tsMin).UTC(), time.Unix(0, tsMax).UTC(), base.Add(time.Second), base.Add(9*time.Second))
+	}
+}
+
+// readParquetAtOffsets fetches from offset 0 on through a partition whose older
+// offsets are only in its parquet files, as a Kafka fetch does.
+func readParquetAtOffsets(t *testing.T, client listingFilerClient, end int64) (got []*filer_pb.LogEntry) {
+	lb := log_buffer.NewLogBuffer("test", time.Hour, nil, GenParquetReadFunc(client, compactionTopic, compactionPartition), func() {})
+	t.Cleanup(lb.ShutdownLogBuffer)
+	if err := lb.InitializeOffsetFromExistingData(func() (int64, error) { return end - 1, nil }); err != nil {
+		t.Fatal(err)
+	}
+	for next := int64(0); next < end; {
+		messages, nextOffset, _, _, err := lb.ReadMessagesAtOffset(next, 3, 1<<20)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(messages) == 0 {
+			break
+		}
+		got = append(got, messages...)
+		next = nextOffset
+	}
+	return got
+}
+
+// putTenMessages stores offsets 0..9 in two flushed windows.
+func (f *compactionFiler) putTenMessages(t *testing.T) {
+	base := time.Date(2026, 11, 30, 10, 0, 0, 0, time.UTC).UnixNano()
+	f.putLogFile(t, time.Unix(0, base), 0, base+1, base+2, base+3, base+4, base+5)
+	f.putLogFile(t, time.Unix(0, base).Add(time.Second), 5, base+6, base+7, base+8, base+9, base+10)
+}
+
+// A parquet file compacted before the _offset column existed is read by its own
+// columns, and its rows, which carry no offset, are not placed at any offset.
+func TestParquetRowsWithoutOffsetsAreNotPlacedByOffset(t *testing.T) {
+	f, client := newCompactionFiler(t)
+	f.putTopicConf(t)
+	f.putTenMessages(t)
+	recordType := schema.RecordTypeBegin().
+		WithField(SW_COLUMN_NAME_VALUE, schema.TypeBytes).
+		WithField(SW_COLUMN_NAME_TS, schema.TypeInt64).
+		WithField(SW_COLUMN_NAME_KEY, schema.TypeBytes).
+		RecordTypeEnd()
+	parquetSchema, err := schema.ToParquetSchema(compactionTopic.Name, recordType)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parquetLevels, err := schema.ToParquetLevels(recordType)
+	if err != nil {
+		t.Fatal(err)
+	}
+	partitionDir := topic.PartitionDir(compactionTopic, compactionPartition)
+	var logFiles []*filer_pb.Entry
+	if err := filer_pb.ReadDirAllEntries(context.Background(), client, util.FullPath(partitionDir), "", func(entry *filer_pb.Entry, isLast bool) error {
+		logFiles = append(logFiles, entry)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeLogFilesToParquet(client, partitionDir, recordType, logFiles, parquetSchema, parquetLevels, &operation.StoragePreference{}); err != nil {
+		t.Fatal(err)
+	}
+	f.removeLogFiles()
+
+	if got := readParquetAtOffsets(t, client, 10); len(got) != 0 {
+		t.Errorf("placed %d rows that record no offset: %v", len(got), got)
+	}
+	var keys []string
+	read := GenParquetReadFunc(client, compactionTopic, compactionPartition)
+	if _, _, err := read(log_buffer.NewMessagePosition(1, -2), 0, func(entry *filer_pb.LogEntry) (bool, error) {
+		if entry.Offset != -1 {
+			t.Errorf("row %q read with offset %d", entry.Key, entry.Offset)
+		}
+		keys = append(keys, string(entry.Key))
+		return false, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(keys) != 10 || keys[0] != "k0" || keys[9] != "k9" {
+		t.Errorf("read rows %v, want k0..k9", keys)
+	}
+}
+
+// A legacy log file without offsets is compacted apart from files that record
+// them, so their rows keep their offsets.
+func TestCompactionKeepsOffsetsBesideALegacyLogFile(t *testing.T) {
+	f, client := newCompactionFiler(t)
+	f.putTopicConf(t)
+	base := time.Date(2026, 11, 30, 10, 0, 0, 0, time.UTC)
+	f.putLegacyLogFile(t, base, 100, base.UnixNano()+1, base.UnixNano()+2)
+	f.putLogFile(t, base.Add(time.Second), 0, base.UnixNano()+3, base.UnixNano()+4, base.UnixNano()+5, base.UnixNano()+6, base.UnixNano()+7)
+	compactSchemaless(t, client)
+	f.removeLogFiles()
+
+	got := readParquetAtOffsets(t, client, 5)
+	if len(got) != 5 {
+		t.Fatalf("read %d records by offset, want 5: %v", len(got), got)
+	}
+	for i, entry := range got {
+		if entry.Offset != int64(i) || string(entry.Key) != fmt.Sprintf("k%d", i) {
+			t.Errorf("record %d: offset %d key %q", i, entry.Offset, entry.Key)
+		}
+	}
+}
+
+// A schemaless topic's parquet rows keep their offsets, so a fetch by offset
+// returns every record at its own offset.
+func TestCompactedSchemalessRowsKeepTheirOffsets(t *testing.T) {
+	f, client := newCompactionFiler(t)
+	f.putTopicConf(t)
+	f.putTenMessages(t)
+	compactSchemaless(t, client)
+	f.removeLogFiles()
+
+	got := readParquetAtOffsets(t, client, 10)
+	if len(got) != 10 {
+		t.Fatalf("read %d records, want 10: %v", len(got), got)
+	}
+	for i, entry := range got {
+		if entry.Offset != int64(i) || string(entry.Key) != fmt.Sprintf("k%d", i) {
+			t.Errorf("record %d: offset %d key %q", i, entry.Offset, entry.Key)
+		}
+	}
+}
