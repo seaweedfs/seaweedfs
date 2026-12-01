@@ -242,7 +242,7 @@ func readHistoricalDataFromDisk(
 
 	// Not in cache - read entire chunk from disk for caching
 	chunkMessages := make([]*filer_pb.LogEntry, 0, chunkSize)
-	chunkNextOffset := chunkStartOffset
+	chunkEndOffset := chunkStartOffset + chunkSize
 
 	// Create a position for the chunk start
 	chunkPosition := MessagePosition{
@@ -250,18 +250,16 @@ func readHistoricalDataFromDisk(
 		Offset:        chunkStartOffset,
 	}
 
-	// Define callback to collect the entire chunk
+	// Files whose names sort out of offset order deliver entries out of order, so
+	// keep the chunk's offsets wherever they come and stop a bounded way past it.
+	outside := 0
 	eachMessageFn := func(logEntry *filer_pb.LogEntry) (isDone bool, err error) {
-		// Read up to chunkSize messages for caching
-		if len(chunkMessages) >= chunkSize {
-			return true, nil
+		if logEntry.Offset < chunkStartOffset || logEntry.Offset >= chunkEndOffset {
+			outside++
+			return outside >= chunkSize, nil
 		}
-
 		chunkMessages = append(chunkMessages, logEntry)
-		chunkNextOffset++
-
-		// Continue reading the chunk
-		return false, nil
+		return len(chunkMessages) >= chunkSize, nil
 	}
 
 	// Read chunk from disk
@@ -273,8 +271,9 @@ func readHistoricalDataFromDisk(
 	}
 
 	// Cache the chunk for future reads
+	sort.Slice(chunkMessages, func(i, j int) bool { return chunkMessages[i].Offset < chunkMessages[j].Offset })
 	if len(chunkMessages) > 0 {
-		cacheDiskChunk(logBuffer, chunkStartOffset, chunkNextOffset-1, chunkMessages)
+		cacheDiskChunk(logBuffer, chunkStartOffset, chunkMessages[len(chunkMessages)-1].Offset, chunkMessages)
 	} else {
 		glog.Errorf("[DiskRead] WARNING: ReadFromDiskFn returned 0 messages for chunkStart=%d", chunkStartOffset)
 	}

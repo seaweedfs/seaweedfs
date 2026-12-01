@@ -427,3 +427,40 @@ func TestReadMessagesAtOffset_DiskChunkStartingAboveItsAlignedStart(t *testing.T
 		}
 	}
 }
+
+// Files whose names sort out of offset order hand a disk read its entries out of
+// order; each read must still return the messages at the offsets it asked for.
+func TestReadMessagesAtOffset_DiskEntriesOutOfOrder(t *testing.T) {
+	lb := NewLogBuffer("test", time.Hour, nil, nil, func() {})
+	lb.hasOffsets = true
+	lb.bufferStartOffset = 300
+	lb.offset = 300
+	order := append([]int64{256, 257}, make([]int64, 0, 256)...)
+	for offset := int64(0); offset < 256; offset++ {
+		order = append(order, offset)
+	}
+	for offset := int64(258); offset < 300; offset++ {
+		order = append(order, offset)
+	}
+	lb.ReadFromDiskFn = func(start MessagePosition, stopTsNs int64, eachLogEntryFn EachLogEntryFuncType) (MessagePosition, bool, error) {
+		for _, offset := range order {
+			if offset < start.Offset {
+				continue
+			}
+			if done, err := eachLogEntryFn(&filer_pb.LogEntry{Offset: offset, Data: []byte("v")}); done || err != nil {
+				return start, false, err
+			}
+		}
+		return start, false, nil
+	}
+
+	for _, startOffset := range []int64{0, 255, 256, 3} {
+		messages, nextOffset, _, _, err := lb.ReadMessagesAtOffset(startOffset, 3, 1<<20)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(messages) != 3 || messages[0].Offset != startOffset || messages[2].Offset != startOffset+2 || nextOffset != startOffset+3 {
+			t.Fatalf("read at %d: %v, next %d", startOffset, messages, nextOffset)
+		}
+	}
+}
