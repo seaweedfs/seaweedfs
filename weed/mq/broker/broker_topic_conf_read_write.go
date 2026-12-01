@@ -142,7 +142,7 @@ func (b *MessageQueueBroker) doGetOrGenLocalPartition(t topic.Topic, partition t
 		if b.localTopicManager.RetiringPartition(t, partition) != nil {
 			// its flush takes accessLock, so wait without it
 			b.accessLock.Unlock()
-			b.localTopicManager.WaitRetired(t, partition)
+			b.localTopicManager.WaitRetired(context.Background(), t, partition)
 			continue
 		}
 		localPartition, isGenerated, err = b.genLocalPartitionFromFiler(t, partition, conf)

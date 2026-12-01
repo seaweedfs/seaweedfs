@@ -249,14 +249,25 @@ func (manager *LocalTopicManager) RetiringPartition(topic Topic, partition Parti
 	return nil
 }
 
-// WaitRetired returns once no retired partition of this range has a flush pending.
-func (manager *LocalTopicManager) WaitRetired(topic Topic, partition Partition) {
+// WaitRetired returns once no retired partition of this range has a flush
+// pending, or with ctx's error once ctx is done.
+func (manager *LocalTopicManager) WaitRetired(ctx context.Context, topic Topic, partition Partition) error {
 	for p := manager.RetiringPartition(topic, partition); p != nil; p = manager.RetiringPartition(topic, partition) {
-		p.LogBuffer.WaitForShutdown()
+		flushed := make(chan struct{})
+		go func() {
+			p.LogBuffer.WaitForShutdown()
+			close(flushed)
+		}()
+		select {
+		case <-flushed:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
 		manager.retiringMu.Lock()
 		delete(manager.retiring, p)
 		manager.retiringMu.Unlock()
 	}
+	return nil
 }
 
 func (manager *LocalTopicManager) ClosePublishers(topic Topic, unixTsNs int64) (removed bool) {

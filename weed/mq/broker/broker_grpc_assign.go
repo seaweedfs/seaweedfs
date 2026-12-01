@@ -29,7 +29,9 @@ func (b *MessageQueueBroker) AssignTopicPartitions(c context.Context, request *m
 		for !request.IsDraining && localPartition == nil && b.localTopicManager.RetiringPartition(t, partition) != nil {
 			// its flush takes accessLock, so wait without it
 			b.accessLock.Unlock()
-			b.localTopicManager.WaitRetired(t, partition)
+			if err := b.localTopicManager.WaitRetired(c, t, partition); err != nil {
+				return nil, status.FromContextError(err).Err()
+			}
 			b.accessLock.Lock()
 			localPartition = b.localTopicManager.GetLocalPartition(t, partition)
 		}

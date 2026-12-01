@@ -1,6 +1,8 @@
 package topic
 
 import (
+	"context"
+	"errors"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -212,9 +214,19 @@ func TestWaitRetiredWaitsForTheLastFlush(t *testing.T) {
 	if manager.RetiringPartition(tp, partition) == nil {
 		t.Fatal("a just retired partition should be pending")
 	}
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := manager.WaitRetired(cancelled, tp, partition); !errors.Is(err, context.Canceled) {
+		t.Fatalf("WaitRetired with a cancelled context returned %v", err)
+	}
+	if manager.RetiringPartition(tp, partition) == nil {
+		t.Fatal("a cancelled wait dropped the pending retirement")
+	}
 
 	releaseOnce.Do(func() { close(release) })
-	manager.WaitRetired(tp, partition)
+	if err := manager.WaitRetired(context.Background(), tp, partition); err != nil {
+		t.Fatal(err)
+	}
 
 	if !flushed.Load() {
 		t.Fatal("WaitRetired returned before the last flush")
@@ -235,7 +247,7 @@ func TestRemovingAReplacedPartitionKeepsTheReplacement(t *testing.T) {
 	if !manager.RemoveLocalPartition(tp, old) {
 		t.Fatal("partition not removed")
 	}
-	manager.WaitRetired(tp, partition)
+	manager.WaitRetired(context.Background(), tp, partition)
 	replacement := NewLocalPartition(partition, 3600, nil, nil)
 	defer replacement.Shutdown()
 	manager.AddLocalPartition(tp, replacement)
