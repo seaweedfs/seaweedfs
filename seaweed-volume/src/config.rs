@@ -1342,12 +1342,13 @@ fn lowercase_keys(table: toml::Table) -> toml::Table {
     lowered
 }
 
-/// The `key = value` lines of a file that is not valid TOML, under the
-/// `[section]` header before each. Go's viper skips such a file; this server
-/// keeps reading what it can from it, one line at a time.
+/// The `key = value` lines of a file that is not valid TOML, each under its
+/// full dotted name (`jwt.signing.key`), so no line can replace the table
+/// another line's value is in. Go's viper skips such a file; this server keeps
+/// reading what it can from it, one line at a time.
 fn lenient_toml_table(content: &str) -> toml::Table {
     let mut table = toml::Table::new();
-    let mut section: Vec<String> = Vec::new();
+    let mut section = String::new();
     for line in content.lines() {
         let trimmed = line.trim();
         if trimmed.starts_with('#') || trimmed.is_empty() {
@@ -1358,25 +1359,13 @@ fn lenient_toml_table(content: &str) -> toml::Table {
                 .trim_start_matches('[')
                 .trim_end_matches(']')
                 .split('.')
-                .map(|part| part.trim().to_string())
+                .map(|part| format!("{}.", part.trim()))
                 .collect();
             continue;
         }
         if let Some((key, value)) = trimmed.split_once('=') {
-            let current = section.iter().fold(&mut table, |t, part| {
-                let entry = t
-                    .entry(part.clone())
-                    .or_insert(toml::Value::Table(toml::Table::new()));
-                if !entry.is_table() {
-                    *entry = toml::Value::Table(toml::Table::new());
-                }
-                match entry {
-                    toml::Value::Table(next) => next,
-                    _ => unreachable!("replaced by a table above"),
-                }
-            });
-            current.insert(
-                key.trim().to_string(),
+            table.insert(
+                format!("{section}{}", key.trim()),
                 toml::Value::String(toml_value_text(value)),
             );
         }
@@ -2526,6 +2515,17 @@ previous_key = "read-old"
 
         std::fs::write(tmp.path(), "[fips]\nmode = [\"strict\"]\n").unwrap();
         assert!(resolve_fips_setting_with_env(path, &fake_env(&[])).is_err());
+    }
+
+    #[test]
+    fn test_lenient_file_keeps_a_key_a_later_line_would_shadow() {
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        let text = "[jwt.signing]\nkey = \"0123456789abcdef\"\n[jwt]\nsigning = \"x\"\n\
+                    [jwt.signing.key]\nx = unquoted\n";
+        std::fs::write(tmp.path(), text).unwrap();
+        assert!(text.parse::<toml::Table>().is_err(), "not TOML");
+        let cfg = parse_security_config_with_env(tmp.path().to_str().unwrap(), &fake_env(&[]));
+        assert_eq!(cfg.jwt_signing_key, b"0123456789abcdef");
     }
 
     #[test]
