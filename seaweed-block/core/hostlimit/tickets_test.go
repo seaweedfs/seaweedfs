@@ -444,6 +444,20 @@ func TestOneStalledTicketCostsOneSkipNotEveryHandoff(t *testing.T) {
 	var log []admission
 	stop := make(chan struct{})
 	var wg sync.WaitGroup
+	var finishOnce sync.Once
+	finish := func() { // every path, a failing setup too: stop the workers, then a bounded join
+		finishOnce.Do(func() {
+			close(stop)
+			joined := make(chan struct{})
+			go func() { wg.Wait(); close(joined) }()
+			select {
+			case <-joined:
+			case <-time.After(5 * time.Second):
+				t.Error("the ticket workers did not end within 5 s")
+			}
+		})
+	}
+	t.Cleanup(finish)
 	for i := 0; i < 3; i++ {
 		l := newTest(t, c)
 		l.testSkipAfter = skip
@@ -492,8 +506,7 @@ func TestOneStalledTicketCostsOneSkipNotEveryHandoff(t *testing.T) {
 		}
 		time.Sleep(poll)
 	}
-	close(stop)
-	wg.Wait()
+	finish()
 	if len(log) < 6 {
 		t.Fatalf("only %d admissions in 10 s", len(log))
 	}

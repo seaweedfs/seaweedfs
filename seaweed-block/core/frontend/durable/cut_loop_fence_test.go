@@ -95,6 +95,15 @@ func TestChunkLoop_TicketKeptForAWaitDroppedOtherwise(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
 			done := make(chan struct{})
 			go p.chunkLoop(ctx, "v1", layer, done, wait, nil)
+			stop := func() {
+				cancel()
+				select {
+				case <-done:
+				case <-time.After(5 * time.Second):
+					t.Error("the cut loop did not end within 5 s of its cancel")
+				}
+			}
+			t.Cleanup(stop) // every path, a failing assertion too
 			for deadline := time.Now().Add(5 * time.Second); layer.cuts.Load() < 3; time.Sleep(5 * time.Millisecond) {
 				if time.Now().After(deadline) {
 					t.Fatal("the loop did not try")
@@ -107,8 +116,7 @@ func TestChunkLoop_TicketKeptForAWaitDroppedOtherwise(t *testing.T) {
 			if !tc.keep && (st.TicketDueHostNs != 0 || !strings.Contains(st.TicketDropReason, tc.dropText)) {
 				t.Fatalf("a refusal that waiting cannot fix must drop the ticket with its reason: %+v", st)
 			}
-			cancel()
-			<-done
+			stop()
 			if tickets() != 0 {
 				t.Fatalf("%d ticket files left after the loop ended", tickets())
 			}

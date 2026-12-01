@@ -968,6 +968,10 @@ func (p *DurableProvider) chunkLoop(ctx context.Context, volumeID string, layer 
 		TakeTicket(dueHostNs int64) (*hostlimit.Ticket, error)
 	})
 	var ticket *hostlimit.Ticket
+	// requeue: the last attempt was admitted on its ticket and then failed,
+	// so its next ticket goes to the back of the queue (the host's now),
+	// never back to the schedule's due time ahead of the cuts that waited.
+	requeue := false
 	dropTicket := func(reason string) {
 		if ticket != nil {
 			ticket.Close()
@@ -1008,13 +1012,20 @@ func (p *DurableProvider) chunkLoop(ctx context.Context, volumeID string, layer 
 			if !s.firstDue.IsZero() {
 				dueAt = s.firstDue
 			}
-			if tk, terr := taker.TakeTicket(hostlimit.HostTime(dueAt)); terr == nil {
-				ticket = tk
-			} else {
-				// The cut still tries, without a place in the queue; status
-				// says why it has none.
-				wait.dropped("no ticket: " + terr.Error())
+			due := hostlimit.HostTime(dueAt)
+			if requeue {
+				due = hostlimit.HostNow()
 			}
+			tk, terr := taker.TakeTicket(due)
+			if terr != nil {
+				// No place in the queue: no cut, which would pass every
+				// earlier ticket; status says why, and the next poll tries
+				// again.
+				wait.dropped("no ticket: " + terr.Error())
+				cancel()
+				continue
+			}
+			ticket = tk
 		}
 		if ticket != nil {
 			cutCtx = hostlimit.WithTicket(cutCtx, ticket)
@@ -1047,9 +1058,11 @@ func (p *DurableProvider) chunkLoop(ctx context.Context, volumeID string, layer 
 			}
 		}
 		cancel()
-		if ticket != nil && ticket.Consumed() {
+		consumed := ticket != nil && ticket.Consumed()
+		if consumed {
 			ticket = nil // admitted: the limiter consumed it, whatever the cut did after
 		}
+		requeue = consumed && err != nil
 		switch {
 		case err == nil:
 			dropTicket("") // admitted: the limiter consumed it

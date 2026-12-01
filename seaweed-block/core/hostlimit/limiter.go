@@ -415,6 +415,9 @@ func (l *Limiter) Admit(ctx context.Context, payload int64, abort func(error)) (
 		if f != nil {
 			_ = f.Close()
 		}
+		if pending != nil {
+			_ = pending.Close() // an urgent cut refused here holds no Normal admission back
+		}
 		switch {
 		case closed:
 			return 0, ErrRevoked
