@@ -108,10 +108,15 @@ func (b *MessageQueueBroker) ListTopics(ctx context.Context, request *mq_pb.List
 	return ret, nil
 }
 
+var storedTopicsListTimeout = 30 * time.Second
+
 // listStoredTopics lists the topics that have a topic.conf. It lists all it can and
 // reports every listing or lookup that failed, so a sweep over it knows whether it
 // saw every topic.
 func (b *MessageQueueBroker) listStoredTopics(ctx context.Context) (topics []topic.Topic, err error) {
+	// a filer that accepts the listing and stops answering must not hold the repair or retention loop
+	ctx, cancel := context.WithTimeout(ctx, storedTopicsListTimeout)
+	defer cancel()
 	err = b.fca.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
 		topics = topics[:0]
 		var errs []error

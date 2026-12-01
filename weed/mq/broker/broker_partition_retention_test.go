@@ -454,3 +454,28 @@ func TestBalancerLoadsAPartitionPastRetention(t *testing.T) {
 		}
 	}
 }
+
+// A filer that accepts the topic listing and stops answering must not hold the
+// balancer's scans: the listing gives up and reports it.
+func TestStoredTopicsListingGivesUpOnAStalledFiler(t *testing.T) {
+	f, b := newFencingFiler(t)
+	defer func(timeout time.Duration) { storedTopicsListTimeout = timeout }(storedTopicsListTimeout)
+	storedTopicsListTimeout = 200 * time.Millisecond
+	f.mu.Lock()
+	f.stallLists = true
+	f.mu.Unlock()
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := b.listStoredTopics(context.Background())
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("a stalled listing reported success")
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the topic listing waited on a stalled filer")
+	}
+}
