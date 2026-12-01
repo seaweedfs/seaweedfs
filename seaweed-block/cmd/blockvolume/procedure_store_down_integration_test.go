@@ -97,6 +97,17 @@ func storeDownDuringACut(t *testing.T, down string, cowBytes int64, cowWindow bo
 		}
 		return hd.Gen
 	}
+	// headImage is HEAD's committed image (its current root and position).
+	// A cut's session begin also writes HEAD (a new generation) before its
+	// first upload, so the generation alone does not tell a commit apart.
+	headImage := func() string {
+		out, _ := env.h.command(t, env.chunkShow()...)
+		hd, err := parseLayoutHead(out)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return fmt.Sprintf("%s@%d", hd.Current, hd.Position)
+	}
 	sideBytes := func() int64 {
 		files, _ := filepath.Glob(filepath.Join(env.hosts["s1"].root, "*.cut-cow-*"))
 		var n int64
@@ -121,7 +132,7 @@ func storeDownDuringACut(t *testing.T, down string, cowBytes int64, cowWindow bo
 
 	// A cut starts; the store goes down while the reply to its first applied
 	// chunk-object create is held, so before the cut can commit.
-	gen := headGen()
+	image := headImage()
 	reached := boundary.arm("OBJECT", "")
 	type cutAnswer struct {
 		rc  int
@@ -148,8 +159,8 @@ func storeDownDuringACut(t *testing.T, down string, cowBytes int64, cowWindow bo
 	case <-time.After(30 * time.Second):
 		t.Fatalf("%s: inconclusive: the cut applied no chunk-object create within 30s, so the store would not go down mid-cut", down)
 	}
-	if g := headGen(); g != gen {
-		t.Fatalf("%s: the cut committed (HEAD gen %d -> %d) while one of its uploads was unanswered", down, gen, g)
+	if got := headImage(); got != image {
+		t.Fatalf("%s: the cut committed (HEAD image %s -> %s) while one of its uploads was unanswered", down, image, got)
 	}
 	env.cluster.stopProc(t, down)
 	boundary.unblock()
@@ -282,7 +293,7 @@ func storeDownDuringACut(t *testing.T, down string, cowBytes int64, cowWindow bo
 	if stalled.rc == 0 {
 		t.Fatalf("%s: the cut the outage hit reported success: %s", down, firstLine(stalled.out))
 	}
-	gen = headGen()
+	gen := headGen()
 	var g uint64
 	for end := time.Now().Add(2 * time.Minute); ; time.Sleep(2 * time.Second) {
 		_, _, rc := env.h.run(t, cut...)
