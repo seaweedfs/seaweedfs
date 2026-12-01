@@ -22,11 +22,16 @@ const (
 	kafkaErrorCodeInvalidPartitions       int16 = 37
 	kafkaErrorCodeInvalidConfig           int16 = 40
 	kafkaErrorCodeInvalidRecord           int16 = 42
+	kafkaErrorCodeKafkaStorageError       int16 = 56
 )
 
 // ErrNotLeaderOrFollower marks a publish that lost its partition leader or could not reach it.
 // The Kafka client should refresh its metadata and retry.
 var ErrNotLeaderOrFollower = errors.New("not leader or follower")
+
+// ErrKafkaStorageError marks a fetch whose stored records the broker could not read.
+// The Kafka client should retry at the same offset.
+var ErrKafkaStorageError = errors.New("kafka storage error")
 
 // MapBrokerErrorToKafka maps a broker error code to the corresponding Kafka protocol error code
 func MapBrokerErrorToKafka(brokerErrorCode int32) int16 {
@@ -59,6 +64,8 @@ func MapBrokerErrorToKafka(brokerErrorCode int32) int16 {
 		return kafkaErrorCodeInvalidPartitions
 	case 40: // BrokerErrorInvalidConfig
 		return kafkaErrorCodeInvalidConfig
+	case 56: // BrokerErrorStorageError
+		return kafkaErrorCodeKafkaStorageError
 	case 100: // BrokerErrorPublisherNotFound
 		return kafkaErrorCodeUnknownServerError
 	case 101: // BrokerErrorConnectionFailed

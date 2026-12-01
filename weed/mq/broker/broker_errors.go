@@ -20,6 +20,7 @@ const (
 	BrokerErrorTopicAlreadyExists   int32 = 36
 	BrokerErrorInvalidPartitions    int32 = 37
 	BrokerErrorInvalidConfig        int32 = 40
+	BrokerErrorStorageError         int32 = 56
 
 	// Publisher/connection errors
 	BrokerErrorPublisherNotFound        int32 = 100
@@ -92,6 +93,10 @@ var BrokerErrors = map[int32]BrokerErrorInfo{
 	BrokerErrorInvalidConfig: {
 		Code: BrokerErrorInvalidConfig, Name: "INVALID_CONFIG",
 		Description: "Invalid configuration", KafkaCode: 40,
+	},
+	BrokerErrorStorageError: {
+		Code: BrokerErrorStorageError, Name: "KAFKA_STORAGE_ERROR",
+		Description: "Stored messages could not be read", KafkaCode: 56,
 	},
 	BrokerErrorPublisherNotFound: {
 		Code: BrokerErrorPublisherNotFound, Name: "PUBLISHER_NOT_FOUND",

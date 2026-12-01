@@ -29,6 +29,8 @@ type publishBroker struct {
 	// holdHello, when set, keeps stream n from answering its init
 	holdHello  func(n int) bool
 	holdLookup chan struct{}
+	// fetch, when set, answers FetchMessage on the leader
+	fetch func(req *mq_pb.FetchMessageRequest) *mq_pb.FetchMessageResponse
 
 	mu      sync.Mutex
 	streams int
@@ -126,6 +128,9 @@ func (b *publishBroker) FetchMessage(ctx context.Context, req *mq_pb.FetchMessag
 	b.mu.Unlock()
 	if b.notLeader || (leader != "" && leader != b.addr) {
 		return &mq_pb.FetchMessageResponse{Error: "partition not found", ErrorCode: 1}, nil
+	}
+	if b.fetch != nil {
+		return b.fetch(req), nil
 	}
 	return &mq_pb.FetchMessageResponse{HighWaterMark: 7}, nil
 }

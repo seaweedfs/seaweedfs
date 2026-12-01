@@ -26,6 +26,7 @@ func TestMapBrokerErrorToKafka(t *testing.T) {
 		{"Topic already exists", 36, kafkaErrorCodeTopicAlreadyExists},
 		{"Invalid partitions", 37, kafkaErrorCodeInvalidPartitions},
 		{"Invalid config", 40, kafkaErrorCodeInvalidConfig},
+		{"Storage error", 56, kafkaErrorCodeKafkaStorageError},
 		{"Publisher not found", 100, kafkaErrorCodeUnknownServerError},
 		{"Connection failed", 101, kafkaErrorCodeNetworkException},
 		{"Follower connection failed", 102, kafkaErrorCodeNetworkException},
