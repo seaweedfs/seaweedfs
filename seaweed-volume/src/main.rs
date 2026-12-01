@@ -57,7 +57,7 @@ fn main() {
         .init();
 
     let config = config::parse_cli();
-    install_crypto_provider_for_fips_mode(&config.security_file);
+    install_crypto_provider_for_fips_mode(&config);
     check_jwt_keys_for_fips_mode(&config);
     seaweed_volume::server::server_stats::init_process_start();
     #[cfg(unix)]
@@ -106,8 +106,10 @@ fn main() {
 /// Resolves the FIPS mode from `fips.mode` or `WEED_FIPS_MODE`, logs it and
 /// installs the matching rustls provider before anything builds TLS; exits
 /// when the value is unknown.
-fn install_crypto_provider_for_fips_mode(security_file: &str) {
-    let installed = config::resolve_fips_setting(security_file)
+fn install_crypto_provider_for_fips_mode(config: &config::VolumeServerConfig) {
+    let installed = config
+        .fips_setting
+        .clone()
         .map_err(|e| e.to_string())
         .and_then(|setting| {
             seaweed_common::tls::install_process_provider(setting.mode)

@@ -346,6 +346,8 @@ pub struct VolumeServerConfig {
     /// Every JWT key setting, from `SecurityConfig::jwt_keys`, for the strict
     /// mode check at startup.
     pub jwt_keys: Vec<(&'static str, Vec<u8>)>,
+    /// The FIPS mode, from the same read of security.toml as `jwt_keys`.
+    pub fips_setting: Result<seaweed_common::fips::Setting, seaweed_common::fips::FipsModeError>,
     /// If true, FetchAndWriteNeedle skips remote S3 endpoint validation
     /// (allows loopback / link-local / metadata hosts).
     pub allow_untrusted_remote_endpoints: bool,
@@ -962,6 +964,7 @@ fn resolve_config_with_env(cli: Cli, env: EnvLookup<'_>) -> VolumeServerConfig {
 
     // Parse security config from TOML file
     let sec = parse_security_config_with_env(&cli.security_file, env);
+    let fips_setting = resolve_fips_setting_with_env(&cli.security_file, &sec, env);
 
     // Parse whitelist: merge CLI --whiteList with guard.white_list from security.toml
     let mut white_list: Vec<String> = cli
@@ -1020,6 +1023,7 @@ fn resolve_config_with_env(cli: Cli, env: EnvLookup<'_>) -> VolumeServerConfig {
         ui_enabled: sec.jwt_signing_key.is_empty() || sec.access_ui,
         security_file_name: sec.file_name(),
         jwt_keys: sec.jwt_keys(),
+        fips_setting,
         jwt_signing_key: sec.jwt_signing_key,
         jwt_signing_expires_seconds: sec.jwt_signing_expires,
         jwt_previous_signing_key: sec.jwt_previous_signing_key,
@@ -1388,31 +1392,22 @@ fn toml_value_text(raw: &str) -> String {
 }
 
 /// The FIPS mode this volume server runs in: `WEED_FIPS_MODE`, else
-/// `fips.mode` in the security.toml `--securityFile` names or the search
-/// finds, read by the same loader as the JWT keys, else off. A file that
-/// exists but cannot be read is an error, since it may set the mode.
-pub fn resolve_fips_setting(
-    security_file: &str,
-) -> Result<seaweed_common::fips::Setting, seaweed_common::fips::FipsModeError> {
-    resolve_fips_setting_with_env(security_file, &process_env)
-}
-
+/// `fips.mode` in `parsed`, the security.toml `--securityFile` names or the
+/// search finds, else off. A file that exists but was not read is an error,
+/// since it may set the mode.
 fn resolve_fips_setting_with_env(
     security_file: &str,
+    parsed: &SecurityConfig,
     env: EnvLookup<'_>,
 ) -> Result<seaweed_common::fips::Setting, seaweed_common::fips::FipsModeError> {
-    let path = resolve_security_config_path(security_file, env).filter(|p| p.exists());
+    let path = parsed
+        .file_used
+        .clone()
+        .or_else(|| resolve_security_config_path(security_file, env).filter(|p| p.exists()));
     let Some(path) = path else {
         return seaweed_common::fips::resolve(None, None, env);
     };
-    if let Err(e) = std::fs::read_to_string(&path) {
-        return Err(seaweed_common::fips::FipsModeError::File {
-            path,
-            reason: e.to_string(),
-        });
-    }
-    let parsed = parse_security_config_with_env(&path.to_string_lossy(), env);
-    fips_setting_from_parsed(path, &parsed, env)
+    fips_setting_from_parsed(path, parsed, env)
 }
 
 /// The FIPS mode `parsed`, the security.toml at `path`, sets with `env`
@@ -2487,16 +2482,16 @@ previous_key = "read-old"
         std::fs::write(tmp.path(), "[fips]\nmode = \"on\"\n").unwrap();
         let path = tmp.path().to_str().unwrap();
 
-        let setting = resolve_fips_setting_with_env(path, &fake_env(&[])).unwrap();
+        let setting = fips_setting_of(path, &fake_env(&[])).unwrap();
         assert_eq!(setting.mode, FipsMode::On);
         let env = fake_env(&[("WEED_FIPS_MODE", "strict")]);
-        let setting = resolve_fips_setting_with_env(path, &env).unwrap();
+        let setting = fips_setting_of(path, &env).unwrap();
         assert_eq!(setting.mode, FipsMode::Strict);
         let env = fake_env(&[("WEED_FIPS_MODE", "only")]);
-        assert!(resolve_fips_setting_with_env(path, &env).is_err());
+        assert!(fips_setting_of(path, &env).is_err());
 
         std::fs::write(tmp.path(), "[jwt.signing]\nkey = \"secret\"\n").unwrap();
-        let setting = resolve_fips_setting_with_env(path, &fake_env(&[])).unwrap();
+        let setting = fips_setting_of(path, &fake_env(&[])).unwrap();
         assert_eq!(setting.mode, FipsMode::Off);
     }
 
@@ -2510,11 +2505,11 @@ previous_key = "read-old"
         assert!(text.parse::<toml::Table>().is_err(), "not TOML");
         let cfg = parse_security_config_with_env(path, &fake_env(&[]));
         assert_eq!(cfg.jwt_signing_key, b"unquoted-secret");
-        let setting = resolve_fips_setting_with_env(path, &fake_env(&[])).unwrap();
+        let setting = fips_setting_of(path, &fake_env(&[])).unwrap();
         assert_eq!(setting.mode, FipsMode::On);
 
         std::fs::write(tmp.path(), "[fips]\nmode = [\"strict\"]\n").unwrap();
-        assert!(resolve_fips_setting_with_env(path, &fake_env(&[])).is_err());
+        assert!(fips_setting_of(path, &fake_env(&[])).is_err());
     }
 
     #[test]
@@ -2542,7 +2537,7 @@ previous_key = "read-old"
         let cfg = parse_security_config_with_env(path, &fake_env(&[]));
         assert_eq!(cfg.fips_mode.as_deref(), Some("on"));
         assert_eq!(cfg.jwt_signing_key, b"secret");
-        let setting = resolve_fips_setting_with_env(path, &fake_env(&[])).unwrap();
+        let setting = fips_setting_of(path, &fake_env(&[])).unwrap();
         assert_eq!(setting.mode, FipsMode::On);
     }
 
@@ -2577,6 +2572,25 @@ previous_key = "read-old"
             }
             assert_eq!(cfg.fips_mode.as_deref(), Some("on"), "{text}");
         }
+    }
+
+    fn fips_setting_of(
+        path: &str,
+        env: EnvLookup<'_>,
+    ) -> Result<seaweed_common::fips::Setting, seaweed_common::fips::FipsModeError> {
+        resolve_fips_setting_with_env(path, &parse_security_config_with_env(path, env), env)
+    }
+
+    #[test]
+    fn test_fips_mode_comes_from_the_read_the_jwt_keys_come_from() {
+        use seaweed_common::fips::FipsMode;
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        let path = tmp.path().to_str().unwrap();
+        std::fs::write(tmp.path(), "[fips]\nmode = \"strict\"\n").unwrap();
+        let parsed = parse_security_config_with_env(path, &fake_env(&[]));
+        std::fs::write(tmp.path(), "[fips]\nmode = \"off\"\n").unwrap();
+        let setting = resolve_fips_setting_with_env(path, &parsed, &fake_env(&[])).unwrap();
+        assert_eq!(setting.mode, FipsMode::Strict);
     }
 
     /// The value Go's viper GetString reads for `jwt.filer_signing.key` from
@@ -2635,14 +2649,14 @@ previous_key = "read-old"
         let tmp = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(tmp.path(), b"[fips]\nmode = \"on\"\n\xff\xfe\n").unwrap();
         let path = tmp.path().to_str().unwrap();
-        let err = resolve_fips_setting_with_env(path, &fake_env(&[])).unwrap_err();
+        let err = fips_setting_of(path, &fake_env(&[])).unwrap_err();
         assert!(
             err.to_string()
                 .contains("cannot tell whether it sets fips.mode"),
             "{err}"
         );
         let missing = format!("{path}.missing");
-        let setting = resolve_fips_setting_with_env(&missing, &fake_env(&[])).unwrap();
+        let setting = fips_setting_of(&missing, &fake_env(&[])).unwrap();
         assert_eq!(setting.mode, seaweed_common::fips::FipsMode::Off);
     }
 
