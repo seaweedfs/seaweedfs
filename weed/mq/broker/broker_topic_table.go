@@ -7,9 +7,11 @@ import (
 
 	"github.com/apache/iceberg-go"
 	"github.com/apache/iceberg-go/table"
+	"github.com/seaweedfs/seaweedfs/weed/filer_client"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/mq/topic"
 	"github.com/seaweedfs/seaweedfs/weed/mq/topictable"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/mq_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/schema_pb"
 	icebergcatalog "github.com/seaweedfs/seaweedfs/weed/s3api/iceberg"
@@ -17,6 +19,29 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
+
+// topicTableFilers hands the table catalog the broker's filers. An answer the
+// catalog gave is returned as is: the accessor would wrap it out of reach of
+// errors.As, mark the filer failed, and ask every other filer, which would
+// answer the same.
+type topicTableFilers struct {
+	fca *filer_client.FilerClientAccessor
+}
+
+func (f topicTableFilers) WithFilerClient(streamingMode bool, fn func(filer_pb.SeaweedFilerClient) error) error {
+	var answer error
+	if err := f.fca.WithFilerClient(streamingMode, func(client filer_pb.SeaweedFilerClient) error {
+		answer = fn(client)
+		var tableErr *s3tables.S3TablesError
+		if errors.As(answer, &tableErr) {
+			return nil
+		}
+		return answer
+	}); err != nil {
+		return err
+	}
+	return answer
+}
 
 // requestedTopicTable is the table a configure leaves the topic with: an unset
 // request keeps stored, an empty table bucket ARN detaches it.

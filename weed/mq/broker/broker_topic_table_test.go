@@ -11,6 +11,7 @@ import (
 	"github.com/apache/iceberg-go/table"
 	"github.com/seaweedfs/seaweedfs/weed/mq/schema"
 	"github.com/seaweedfs/seaweedfs/weed/mq/topictable"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/mq_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/schema_pb"
 	icebergcatalog "github.com/seaweedfs/seaweedfs/weed/s3api/iceberg"
@@ -354,5 +355,24 @@ func TestTopicLeavesAnEmptyTable(t *testing.T) {
 	}
 	if stored := f.topicConf(t).Table; stored != nil {
 		t.Fatalf("detached topic still names %v", stored)
+	}
+}
+
+// The catalog sees its own answers through the broker's filers unwrapped,
+// while a failure to reach a filer still fails the call.
+func TestTopicTableFilersPassTheCatalogsAnswer(t *testing.T) {
+	_, b := newFencingFiler(t)
+	filers := topicTableFilers{b.fca}
+	calls := 0
+	err := filers.WithFilerClient(false, func(filer_pb.SeaweedFilerClient) error {
+		calls++
+		return &s3tables.S3TablesError{Type: s3tables.ErrCodeNoSuchTable, Message: "table events not found"}
+	})
+	if !isNoSuchTable(err) || calls != 1 {
+		t.Fatalf("got %v after %d calls, want the catalog's NoSuchTable from one", err, calls)
+	}
+	unreachable := status.Error(codes.Unavailable, "filer down")
+	if err := filers.WithFilerClient(false, func(filer_pb.SeaweedFilerClient) error { return unreachable }); err == nil || isNoSuchTable(err) {
+		t.Fatalf("got %v, want the filer failure", err)
 	}
 }
