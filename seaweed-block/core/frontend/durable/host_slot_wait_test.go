@@ -117,11 +117,8 @@ const slotGapLimit = 3 * time.Second
 
 func TestTimerCutRunsSoonAfterHostSlotFrees(t *testing.T) {
 	p, lim, c, release, baseGen := slotWaitProvider(t)
-	budget := 30 * time.Second
-	if dl, ok := t.Deadline(); ok && time.Until(dl)-10*time.Second < budget {
-		budget = max(time.Until(dl)-10*time.Second, 5*time.Second)
-	}
 	var refusals []time.Time
+	budget := eventBudget(t)
 	for deadline := time.Now().Add(budget); ; time.Sleep(10 * time.Millisecond) {
 		if refusals = refusedAt(lim.snapshot()); len(refusals) >= 8 {
 			break
@@ -149,6 +146,7 @@ func TestTimerCutRunsSoonAfterHostSlotFrees(t *testing.T) {
 	freed := time.Now()
 	release()
 	var admittedAt time.Time
+	budget = eventBudget(t)
 	for deadline := time.Now().Add(budget); admittedAt.IsZero(); time.Sleep(10 * time.Millisecond) {
 		for _, e := range lim.snapshot()[before:] {
 			if e.ok {
@@ -163,6 +161,7 @@ func TestTimerCutRunsSoonAfterHostSlotFrees(t *testing.T) {
 	if d := admittedAt.Sub(freed); d > slotGapLimit {
 		t.Fatalf("the first admission came %s after the slot freed; want the next poll, <= %s", d, slotGapLimit)
 	}
+	budget = eventBudget(t)
 	for deadline := time.Now().Add(budget); ; time.Sleep(10 * time.Millisecond) {
 		if h := c.head(t); h.Gen > baseGen {
 			break
@@ -171,6 +170,7 @@ func TestTimerCutRunsSoonAfterHostSlotFrees(t *testing.T) {
 			t.Fatalf("the admitted cut did not publish within %s", budget)
 		}
 	}
+	budget = eventBudget(t)
 	for deadline := time.Now().Add(budget); ; time.Sleep(10 * time.Millisecond) {
 		if cs := chunkStatus(t, p).CutSchedule; cs != nil && cs.HostSlotWaitSinceNs == 0 && cs.HostSlotWaits >= uint64(len(refusals)) {
 			break

@@ -32,17 +32,18 @@ func (l *lockedLog) String() string {
 	return l.buf.String()
 }
 
-// eventBudget is how long a test waits for an event it polls for: generous,
-// since a loaded runner (two test jobs on one host) can take seconds; never
-// past the test's own deadline less a reserve.
+// eventBudget is how long, from now, a test waits for an event it polls
+// for: generous (30 s), since a loaded runner (two test jobs on one host) can
+// take seconds, and never past the test's own deadline: at most the time left
+// less a reserve (5 s, or a tenth of what is left when that is smaller).
+// Each wait asks again, so a later wait never outlives the deadline.
 func eventBudget(t *testing.T) time.Duration {
 	budget := 30 * time.Second
 	if dl, ok := t.Deadline(); ok {
-		if left := time.Until(dl) - 5*time.Second; left < budget {
-			budget = max(left, time.Second)
-		}
+		left := time.Until(dl)
+		budget = min(budget, left-min(5*time.Second, left/10))
 	}
-	return budget
+	return max(budget, 0)
 }
 
 // waitLog waits until the log holds want, then returns the log.
