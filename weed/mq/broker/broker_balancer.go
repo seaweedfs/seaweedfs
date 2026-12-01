@@ -46,14 +46,14 @@ func (b *MessageQueueBroker) settleDeadline(generation int64, now time.Time) tim
 	return s.since.Add(balancerSettleTime)
 }
 
-// topicConfExpiry ends a config cached by a settling balancer at the settle
-// deadline, so the repair it skipped runs as soon as it may.
-func (b *MessageQueueBroker) topicConfExpiry() time.Time {
-	now := time.Now()
+// topicConfExpiry ends a config validated at validatedAt by a settling balancer
+// at the settle deadline, so the repair it skipped runs as soon as it may, even
+// when the deadline passed before the config was cached.
+func (b *MessageQueueBroker) topicConfExpiry(validatedAt time.Time) time.Time {
 	if b.isLockOwner() {
-		return cacheExpiry(now, b.topicCacheTTL, b.balancerSettleDeadline())
+		return cacheExpiry(validatedAt, b.topicCacheTTL, b.balancerSettleDeadline())
 	}
-	return now.Add(b.topicCacheTTL)
+	return validatedAt.Add(b.topicCacheTTL)
 }
 
 func cacheExpiry(now time.Time, ttl time.Duration, settleDeadline time.Time) time.Time {

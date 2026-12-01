@@ -98,6 +98,7 @@ func (b *MessageQueueBroker) getTopicConfFromCache(t topic.Topic) (*mq_pb.Config
 	// This ensures cached configs always have valid broker assignments
 	// Only done on cache miss (not on every lookup), saving 14% CPU
 	glog.V(4).Infof("Validating broker assignments for %s", topicKey)
+	validatedAt := time.Now()
 	hasChanges := b.ensureTopicActiveAssignmentsUnsafe(t, conf)
 	if hasChanges {
 		glog.V(0).Infof("topic %v partition assignments updated due to broker changes", t)
@@ -115,7 +116,7 @@ func (b *MessageQueueBroker) getTopicConfFromCache(t topic.Topic) (*mq_pb.Config
 		// Cache the updated config with validated assignments
 		b.topicCache[topicKey] = &topicCacheEntry{
 			conf:      conf,
-			expiresAt: b.topicConfExpiry(),
+			expiresAt: b.topicConfExpiry(validatedAt),
 		}
 		b.topicCacheMu.Unlock()
 		glog.V(4).Infof("Updated cache for %s after assignment update", topicKey)
@@ -126,7 +127,7 @@ func (b *MessageQueueBroker) getTopicConfFromCache(t topic.Topic) (*mq_pb.Config
 	b.topicCacheMu.Lock()
 	b.topicCache[topicKey] = &topicCacheEntry{
 		conf:      conf,
-		expiresAt: b.topicConfExpiry(),
+		expiresAt: b.topicConfExpiry(validatedAt),
 	}
 	b.topicCacheMu.Unlock()
 	glog.V(4).Infof("Topic config cached for %s", topicKey)
