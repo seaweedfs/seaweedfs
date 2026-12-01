@@ -309,39 +309,15 @@ func (bc *BrokerClient) getOffsetRangeFromChunkMetadata(topic string, partition 
 		return 0, 0, nil
 	}
 
-	// Scan all message files to find the highest offset_max and lowest offset_min
 	partitionPath := fmt.Sprintf("%s/%s", versionPath, partitionDir)
-	var offsetRange mq.OffsetRange
-
 	err = bc.filerClientAccessor.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
-		stream, err := client.ListEntries(context.Background(), &filer_pb.ListEntriesRequest{
-			Directory: partitionPath,
-		})
-		if err != nil {
-			return err
-		}
-
-		for {
-			resp, err := stream.Recv()
-			if err == io.EOF {
-				break
-			}
-			if err != nil {
-				return err
-			}
-			if resp.Entry != nil && !resp.Entry.IsDirectory && resp.Entry.Name != "checkpoint.offset" {
-				// Check for offset ranges in Extended attributes (both log files and parquet files)
-				offsetRange.Add(resp.Entry.Extended)
-			}
-		}
-		return nil
+		var scanErr error
+		earliestOffset, highWaterMark, scanErr = mq.ReadOffsetRange(context.Background(), client, partitionPath)
+		return scanErr
 	})
 	if err != nil {
 		return 0, 0, fmt.Errorf("failed to scan message files: %v", err)
 	}
-
-	earliestOffset, highWaterMark = offsetRange.Bounds()
-
 	return earliestOffset, highWaterMark, nil
 }
 

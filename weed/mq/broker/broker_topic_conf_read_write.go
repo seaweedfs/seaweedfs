@@ -4,8 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
-	"strings"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
@@ -164,7 +162,10 @@ func (b *MessageQueueBroker) genLocalPartitionFromFiler(t topic.Topic, partition
 			localPartition = topic.NewLocalPartition(partition, b.option.LogFlushInterval, b.genLogFlushFunc(t, partition), logstore.GenMergedReadFunc(b, t, partition))
 
 			// Initialize offset from existing data to ensure continuity on restart
-			b.initializePartitionOffsetFromExistingData(localPartition, t, partition)
+			if err := b.initializePartitionOffsetFromExistingData(localPartition, t, partition); err != nil {
+				localPartition.Shutdown()
+				return nil, false, err
+			}
 
 			if !b.localTopicManager.AddLocalPartition(t, localPartition) {
 				localPartition.Shutdown()
@@ -208,150 +209,28 @@ func (b *MessageQueueBroker) ensureTopicActiveAssignments(t topic.Topic, conf *m
 	return err
 }
 
-// initializePartitionOffsetFromExistingData initializes the LogBuffer offset from existing data on filer
-// This ensures offset continuity when SMQ restarts
-func (b *MessageQueueBroker) initializePartitionOffsetFromExistingData(localPartition *topic.LocalPartition, t topic.Topic, partition topic.Partition) {
-	// Create a function to get the highest existing offset from chunk metadata
-	getHighestOffsetFn := func() (int64, error) {
-		// Use the existing chunk metadata approach to find the highest offset
-		if b.fca == nil {
-			return -1, fmt.Errorf("no filer client accessor available")
-		}
-
-		// Use the same logic as getOffsetRangeFromChunkMetadata but only get the highest offset
+// initializePartitionOffsetFromExistingData continues the partition's offsets above
+// what is already stored. A partition whose stored offsets cannot be read is not served.
+func (b *MessageQueueBroker) initializePartitionOffsetFromExistingData(localPartition *topic.LocalPartition, t topic.Topic, partition topic.Partition) error {
+	err := localPartition.LogBuffer.InitializeOffsetFromExistingData(func() (int64, error) {
 		_, highWaterMark, err := b.getOffsetRangeFromChunkMetadata(t, partition)
-		if err != nil {
-			return -1, err
-		}
-
-		// The high water mark is the next offset to be assigned, so the highest existing offset is hwm - 1
-		if highWaterMark > 0 {
-			return highWaterMark - 1, nil
-		}
-
-		return -1, nil // No existing data
+		return highWaterMark - 1, err
+	})
+	if err != nil {
+		return fmt.Errorf("topic %s partition %s: %w", t, partition, err)
 	}
-
-	// Initialize the LogBuffer offset from existing data
-	if err := localPartition.LogBuffer.InitializeOffsetFromExistingData(getHighestOffsetFn); err != nil {
-		glog.V(0).Infof("Failed to initialize offset for partition %s %s: %v", t, partition, err)
-	}
+	return nil
 }
 
-// getOffsetRangeFromChunkMetadata reads chunk metadata to find both earliest and latest offsets
+// getOffsetRangeFromChunkMetadata reads the offset range recorded on the partition's files.
 func (b *MessageQueueBroker) getOffsetRangeFromChunkMetadata(t topic.Topic, partition topic.Partition) (earliestOffset int64, highWaterMark int64, err error) {
 	if b.fca == nil {
 		return 0, 0, fmt.Errorf("filer client accessor not available")
 	}
-
-	// Get the topic path and find the latest version
-	topicPath := fmt.Sprintf("/topics/%s/%s", t.Namespace, t.Name)
-
-	// First, list the topic versions to find the latest
-	var latestVersion string
 	err = b.fca.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
-		stream, err := client.ListEntries(context.Background(), &filer_pb.ListEntriesRequest{
-			Directory: topicPath,
-		})
-		if err != nil {
-			return err
-		}
-
-		for {
-			resp, err := stream.Recv()
-			if err == io.EOF {
-				break
-			}
-			if err != nil {
-				return err
-			}
-			if resp.Entry != nil && resp.Entry.IsDirectory && strings.HasPrefix(resp.Entry.Name, "v") {
-				if latestVersion == "" || resp.Entry.Name > latestVersion {
-					latestVersion = resp.Entry.Name
-				}
-			}
-		}
-		return nil
+		var scanErr error
+		earliestOffset, highWaterMark, scanErr = mq.ReadOffsetRange(context.Background(), client, topic.PartitionDir(t, partition))
+		return scanErr
 	})
-	if err != nil {
-		return 0, 0, fmt.Errorf("failed to list topic versions: %v", err)
-	}
-
-	if latestVersion == "" {
-		glog.V(0).Infof("No version directory found for topic %s", t)
-		return 0, 0, nil
-	}
-
-	// Find the partition directory
-	versionPath := fmt.Sprintf("%s/%s", topicPath, latestVersion)
-	var partitionDir string
-	err = b.fca.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
-		stream, err := client.ListEntries(context.Background(), &filer_pb.ListEntriesRequest{
-			Directory: versionPath,
-		})
-		if err != nil {
-			return err
-		}
-
-		// Look for the partition directory that matches our partition range
-		targetPartitionName := fmt.Sprintf("%04d-%04d", partition.RangeStart, partition.RangeStop)
-		for {
-			resp, err := stream.Recv()
-			if err == io.EOF {
-				break
-			}
-			if err != nil {
-				return err
-			}
-			if resp.Entry != nil && resp.Entry.IsDirectory && resp.Entry.Name == targetPartitionName {
-				partitionDir = resp.Entry.Name
-				break
-			}
-		}
-		return nil
-	})
-	if err != nil {
-		return 0, 0, fmt.Errorf("failed to list partition directories: %v", err)
-	}
-
-	if partitionDir == "" {
-		glog.V(0).Infof("No partition directory found for topic %s partition %s", t, partition)
-		return 0, 0, nil
-	}
-
-	// Scan all message files to find the highest offset_max and lowest offset_min
-	partitionPath := fmt.Sprintf("%s/%s", versionPath, partitionDir)
-	var offsetRange mq.OffsetRange
-
-	err = b.fca.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
-		stream, err := client.ListEntries(context.Background(), &filer_pb.ListEntriesRequest{
-			Directory: partitionPath,
-		})
-		if err != nil {
-			return err
-		}
-
-		for {
-			resp, err := stream.Recv()
-			if err == io.EOF {
-				break
-			}
-			if err != nil {
-				return err
-			}
-			if resp.Entry != nil && !resp.Entry.IsDirectory && resp.Entry.Name != "checkpoint.offset" {
-				// Check for offset ranges in Extended attributes (both log files and parquet files)
-				offsetRange.Add(resp.Entry.Extended)
-			}
-		}
-		return nil
-	})
-	if err != nil {
-		return 0, 0, fmt.Errorf("failed to scan message files: %v", err)
-	}
-
-	earliestOffset, highWaterMark = offsetRange.Bounds()
-
-	glog.V(0).Infof("Offset range for topic %s partition %s: earliest=%d, highWaterMark=%d", t, partition, earliestOffset, highWaterMark)
-	return earliestOffset, highWaterMark, nil
+	return
 }

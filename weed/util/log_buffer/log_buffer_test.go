@@ -678,3 +678,12 @@ func TestWindowOffsetRangeAcrossRollover(t *testing.T) {
 		t.Fatalf("flushed windows %v, want %v", got, want)
 	}
 }
+
+func TestInitializeOffsetReportsUnreadableStore(t *testing.T) {
+	lb := NewLogBuffer("test", time.Hour, nil, nil, func() {})
+	defer lb.ShutdownLogBuffer()
+	err := lb.InitializeOffsetFromExistingData(func() (int64, error) { return -1, fmt.Errorf("filer unavailable") })
+	if err == nil {
+		t.Fatal("an unreadable store must not seed offsets from 0")
+	}
+}

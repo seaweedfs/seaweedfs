@@ -34,7 +34,11 @@ func (b *MessageQueueBroker) AssignTopicPartitions(c context.Context, request *m
 				localPartition = topic.NewLocalPartition(partition, b.option.LogFlushInterval, b.genLogFlushFunc(t, partition), logstore.GenMergedReadFunc(b, t, partition))
 
 				// Initialize offset from existing data to ensure continuity on restart
-				b.initializePartitionOffsetFromExistingData(localPartition, t, partition)
+				if err := b.initializePartitionOffsetFromExistingData(localPartition, t, partition); err != nil {
+					localPartition.Shutdown()
+					b.accessLock.Unlock()
+					return nil, status.Errorf(codes.Unavailable, "%v", err)
+				}
 
 				if !b.localTopicManager.AddLocalPartition(t, localPartition) {
 					localPartition.Shutdown()

@@ -443,7 +443,7 @@ func (logBuffer *LogBuffer) InitializeOffsetFromExistingData(getHighestOffsetFn 
 
 	highestOffset, err := getHighestOffsetFn()
 	if err != nil {
-		return nil // Continue with offset 0 if we can't read existing data
+		return fmt.Errorf("read the highest stored offset: %w", err)
 	}
 
 	if highestOffset >= 0 {
