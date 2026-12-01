@@ -161,6 +161,42 @@ func TestMetaLogInflightFenceOrdersWithStamps(t *testing.T) {
 	}
 }
 
+// Events appended out of stamp order are renumbered by the buffer past the
+// last stamp; a fence drawn afterwards must still sit above every delivered
+// position, also with the wall clock behind the log.
+func TestLogFenceAboveRenumberedPositions(t *testing.T) {
+	f, _ := newTestFilerWithStubStore(t)
+	f.LocalDeliveredThroughTsNs(time.Now().Add(time.Hour).UnixNano())
+
+	var entries []*Entry
+	var lastStamp int64
+	for _, name := range []string{"a", "b", "c"} {
+		entry := &Entry{FullPath: util.FullPath("/dir/" + name), Attr: Attr{Mode: 0o644}}
+		lastStamp = f.StampEntryCommitTsNs(entry)
+		entries = append(entries, entry)
+	}
+	var maxPosition int64
+	for i := len(entries) - 1; i >= 0; i-- {
+		ctx, sink := WithMetadataEventSink(context.Background())
+		f.NotifyUpdateEvent(ctx, nil, entries[i], false, false, nil)
+		if sink.Last() == nil {
+			t.Fatalf("no event for %s", entries[i].FullPath)
+		}
+		maxPosition = max(maxPosition, sink.Last().TsNs)
+	}
+	if maxPosition <= lastStamp {
+		t.Fatalf("appends were not renumbered: max position %d, last stamp %d", maxPosition, lastStamp)
+	}
+	if fence := f.LogFenceTsNs(); fence <= maxPosition {
+		t.Fatalf("fence %d not above delivered position %d", fence, maxPosition)
+	}
+	entry := &Entry{FullPath: "/dir/d", Attr: Attr{Mode: 0o644}}
+	if next := f.StampEntryCommitTsNs(entry); next <= maxPosition {
+		t.Fatalf("next stamp %d not above delivered position %d", next, maxPosition)
+	}
+	f.ReleaseEntryCommitTsNs(entry.CommitTsNs)
+}
+
 // TestSuppressedCreateReleasesParentDirectoryStamps pins the stamps of the
 // parent directories a rename creates or promotes on the way to its target:
 // the rename's covering event names the moved entry only, so a parent stamp

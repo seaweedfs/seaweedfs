@@ -143,6 +143,17 @@ func (t *metaLogInflight) nextLocked() int64 {
 	return tsNs
 }
 
+// delivered keeps later stamps and fences above a position the buffer
+// assigned: it renumbers an event appended out of stamp order past the
+// last position, which can be past every stamp issued so far.
+func (t *metaLogInflight) delivered(positionNs int64) {
+	t.Lock()
+	defer t.Unlock()
+	if positionNs > t.lastStampNs {
+		t.lastStampNs = positionNs
+	}
+}
+
 // done removes a stamp once the event has been appended to the buffer.
 func (t *metaLogInflight) done(tsNs int64) {
 	t.Lock()
@@ -337,6 +348,9 @@ func (f *Filer) logMetaEvent(ctx context.Context, event *filer_pb.SubscribeMetad
 		glog.Errorf("failed to add data to log buffer for %s: %v", event.Directory, err)
 		return
 	}
+	// Before a locked writer releases its path, so a fenced read of that path
+	// lands above the position its event was delivered at.
+	f.metaLogInflight.delivered(tsNs)
 	notifyRenameTarget(f.LocalMetaLogBuffer, event)
 	// The in-memory copy now carries the position the stream assigns it, the
 	// same value subscribers will see delivered.
