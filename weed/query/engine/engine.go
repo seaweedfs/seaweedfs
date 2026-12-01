@@ -1385,7 +1385,7 @@ func (e *SQLEngine) collectLiveLogFileNames(filerClient filer_pb.FilerClient, pa
 			if entry != nil && !entry.IsDirectory {
 				// Check if this is a log file (not a parquet file)
 				fileName := entry.Name
-				if !strings.HasSuffix(fileName, ".parquet") && !strings.HasSuffix(fileName, ".metadata") {
+				if !strings.HasSuffix(fileName, ".parquet") && !strings.HasSuffix(fileName, ".metadata") && fileName != topic.PartitionFenceName {
 					liveLogFiles = append(liveLogFiles, fileName)
 				}
 			}
@@ -3881,7 +3881,7 @@ func (e *SQLEngine) computeLiveLogMinMax(partitionPath string, columnName string
 	// Process each live log file
 	err = filer_pb.ReadDirAllEntries(context.Background(), filerClient, util.FullPath(partitionPath), "", func(entry *filer_pb.Entry, isLast bool) error {
 		// Skip parquet files and directories
-		if entry.IsDirectory || strings.HasSuffix(entry.Name, ".parquet") {
+		if entry.IsDirectory || strings.HasSuffix(entry.Name, ".parquet") || entry.Name == topic.PartitionFenceName {
 			return nil
 		}
 		// Skip files that have been converted to parquet (deduplication)
@@ -4164,8 +4164,8 @@ func (e *SQLEngine) countLiveLogRowsExcludingParquetSources(ctx context.Context,
 
 	totalRows := int64(0)
 	err = filer_pb.ReadDirAllEntries(context.Background(), filerClient, util.FullPath(partitionPath), "", func(entry *filer_pb.Entry, isLast bool) error {
-		if entry.IsDirectory || strings.HasSuffix(entry.Name, ".parquet") {
-			return nil // Skip directories and parquet files
+		if entry.IsDirectory || strings.HasSuffix(entry.Name, ".parquet") || entry.Name == topic.PartitionFenceName {
+			return nil // Skip directories, parquet files, and the partition fence
 		}
 
 		// Skip files that have been converted to parquet

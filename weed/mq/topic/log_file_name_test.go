@@ -30,3 +30,21 @@ func TestLogFileNamesSortByTimeThenOffset(t *testing.T) {
 		}
 	}
 }
+
+func TestParseLogFileTimeAcceptsBothNamings(t *testing.T) {
+	second := time.Date(2026, 11, 30, 10, 0, 5, 0, time.UTC)
+	for _, name := range []string{"2026-11-30-10-00-05", LogFileName(second, 0), LogFileName(second, 123456)} {
+		got, err := ParseLogFileTime(name)
+		if err != nil || !got.Equal(second) {
+			t.Errorf("ParseLogFileTime(%q) = %v, %v", name, got, err)
+		}
+		if prefix := LogFileTimePrefix(name); prefix != "2026-11-30-10-00-05" {
+			t.Errorf("LogFileTimePrefix(%q) = %q", name, prefix)
+		}
+	}
+	for _, name := range []string{PartitionFenceName, "checkpoint.offset", "2026-11-30-10-00-05.parquet", "2026-11-30-10-00-05.", "2026-11-30-10-00-05x1", "2026-11-30-10-00"} {
+		if _, err := ParseLogFileTime(name); err == nil {
+			t.Errorf("ParseLogFileTime(%q) parsed a non-log file", name)
+		}
+	}
+}

@@ -164,7 +164,7 @@ func readAllLogFiles(filerClient filer_pb.FilerClient, partitionDir string, time
 		if entry.Attributes.Crtime > time.Now().Unix()-int64(timeAgo/time.Second) {
 			return nil
 		}
-		logTime, err := time.Parse(topic.TIME_FORMAT, entry.Name)
+		logTime, err := topic.ParseLogFileTime(entry.Name)
 		if err != nil {
 			// glog.Warningf("parse log time %s: %v", entry.Name, err)
 			return nil

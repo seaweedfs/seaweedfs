@@ -185,7 +185,7 @@ func GenLogOnDiskReadFunc(filerClient filer_pb.FilerClient, t topic.Topic, p top
 			glog.V(2).Infof("listing directory %s for offset %d startFileName=%q", partitionDir, startOffset, startFileName)
 			return filer_pb.SeaweedList(context.Background(), client, partitionDir, "", func(entry *filer_pb.Entry, isLast bool) error {
 
-				if entry.IsDirectory {
+				if entry.IsDirectory || entry.Name == topic.PartitionFenceName {
 					return nil
 				}
 				if strings.HasSuffix(entry.Name, ".parquet") {
@@ -194,7 +194,7 @@ func GenLogOnDiskReadFunc(filerClient filer_pb.FilerClient, t topic.Topic, p top
 				if strings.HasSuffix(entry.Name, ".offset") {
 					return nil
 				}
-				if stopTsNs != 0 && entry.Name > stopTime.UTC().Format(topic.TIME_FORMAT) {
+				if stopTsNs != 0 && topic.LogFileTimePrefix(entry.Name) > stopTime.UTC().Format(topic.TIME_FORMAT) {
 					return nil
 				}
 
