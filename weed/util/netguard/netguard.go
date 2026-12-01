@@ -27,6 +27,9 @@ const (
 	// Private also allows RFC 1918 and CGNAT addresses, where cluster peers
 	// legitimately sit.
 	Private
+	// Local also allows loopback, for endpoints an operator configured, which
+	// may be a sidecar on the same host.
+	Local
 )
 
 // blockedIMDSHosts lists hostnames that target cloud instance metadata
@@ -61,7 +64,7 @@ func CheckIP(endpoint string, ip net.IP, policy Policy) error {
 		return fmt.Errorf("remote endpoint %q targets instance metadata service %s", endpoint, ip)
 	}
 	switch {
-	case ip.IsLoopback():
+	case ip.IsLoopback() && policy != Local:
 		return fmt.Errorf("remote endpoint %q resolves to loopback address %s", endpoint, ip)
 	case ip.IsUnspecified():
 		return fmt.Errorf("remote endpoint %q resolves to unspecified address %s", endpoint, ip)
