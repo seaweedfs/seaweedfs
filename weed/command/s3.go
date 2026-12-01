@@ -114,6 +114,9 @@ type S3Options struct {
 	icebergBound atomic.Bool
 	lanceBound   atomic.Bool
 	lanceServer  *lance.Server
+	// lanceWorkerKey is set by mini for the weed-worker it starts when the
+	// cluster has no jwt.filer_signing.key; not a flag.
+	lanceWorkerKey security.SigningKey
 }
 
 func init() {
@@ -748,7 +751,16 @@ func (s3opt *S3Options) startIcebergServer(s3ApiServer *s3api.S3ApiServer, liste
 func (s3opt *S3Options) newLanceServer(s3ApiServer *s3api.S3ApiServer) *lance.Server {
 	lanceServer := lance.NewServer(s3ApiServer, s3ApiServer)
 	lanceServer.SetCredentialValidator(s3ApiServer)
-	lanceServer.SetSigningKey(s3ApiServer.FilerSigningKey)
+	signingKey := s3ApiServer.FilerSigningKey
+	if workerKey := s3opt.lanceWorkerKey; len(workerKey) > 0 {
+		signingKey = func() security.SigningKey {
+			if key := s3ApiServer.FilerSigningKey(); len(key) > 0 {
+				return key
+			}
+			return workerKey
+		}
+	}
+	lanceServer.SetSigningKey(signingKey)
 	if s3opt.vendsCredentials() {
 		lanceServer.SetCredentialVendor(lanceCredentialVendor{s3ApiServer})
 	}

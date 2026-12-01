@@ -422,6 +422,8 @@ var (
 	miniVectorBinary                = cmdMini.Flag.String("vector.binary", "weed-vector", "path to the vector engine binary")
 	miniVectorPort                  = cmdMini.Flag.Int("vector.port", 8090, "vector engine gRPC port")
 	miniVectorMetricsPort           = cmdMini.Flag.Int("vector.metricsPort", 0, "optional vector HTTP health and metrics port")
+	miniVectorWorker                = cmdMini.Flag.Bool("vector.worker", true, "with -vector, also start weed-worker, which builds the vector and metadata indexes, when it is installed")
+	miniVectorWorkerBinary          = cmdMini.Flag.String("vector.worker.binary", "weed-worker", "path to the weed-worker binary")
 	miniVectorBucket                = cmdMini.Flag.String("vectorBucket", "", "comma-separated vector buckets to create; falls back to S3_VECTOR_BUCKET")
 )
 
@@ -1490,6 +1492,7 @@ func runMini(cmd *Command, args []string) bool {
 	// plaintext-KEK warning and the IAM "no signing key" error don't fire.
 	// Does nothing for keys the operator has already configured.
 	ensureMiniDevSSES3Keys(*miniDataFolders)
+	prepareMiniVectorWorker()
 
 	*miniOptions.cpuprofile = util.ResolvePath(*miniOptions.cpuprofile)
 	*miniOptions.memprofile = util.ResolvePath(*miniOptions.memprofile)
@@ -1742,6 +1745,11 @@ func runMini(cmd *Command, args []string) bool {
 	if *miniVector {
 		if err := startMiniVector(); err != nil {
 			glog.Errorf("start vector engine: %v", err)
+			triggerMiniClientsShutdown(5 * time.Second)
+			return false
+		}
+		if err := startMiniVectorWorker(); err != nil {
+			glog.Errorf("start weed-worker: %v", err)
 			triggerMiniClientsShutdown(5 * time.Second)
 			return false
 		}

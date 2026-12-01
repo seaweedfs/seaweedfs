@@ -2,6 +2,8 @@ package command
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"fmt"
 	"net"
 	"os"
@@ -16,18 +18,97 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
-func startMiniVector() error {
-	binary := *miniVectorBinary
-	if binary == "weed-vector" {
+// miniVectorWorkerPath is weed-worker's resolved path, empty when mini does
+// not start it.
+var miniVectorWorkerPath string
+
+// lookMiniBinary finds a companion binary named by its default name next to
+// weed first, then on PATH; any other value is used as given.
+func lookMiniBinary(binary, defaultName string) (string, error) {
+	if binary == defaultName {
 		if executable, err := os.Executable(); err == nil {
-			candidate := filepath.Join(filepath.Dir(executable), binary)
-			if resolved, err := exec.LookPath(candidate); err == nil {
-				binary = resolved
+			if resolved, err := exec.LookPath(filepath.Join(filepath.Dir(executable), binary)); err == nil {
+				return resolved, nil
 			}
 		}
 	}
-	if _, err := exec.LookPath(binary); err != nil {
-		return fmt.Errorf("%s is unavailable: install the vector component or set -vector.binary: %w", binary, err)
+	return exec.LookPath(binary)
+}
+
+// miniSecurityToml is the security.toml in -config_dir for a child process,
+// unless its own environment variable already names one.
+func miniSecurityToml(env string) string {
+	directory := util.ConfigurationFileDirectory.String()
+	if directory == "" {
+		return ""
+	}
+	path := filepath.Join(util.ResolvePath(directory), "security.toml")
+	if _, explicit := os.LookupEnv(env); explicit || !util.FileExists(path) {
+		return ""
+	}
+	return path
+}
+
+// prepareMiniVectorWorker finds weed-worker before the S3 gateway starts. The
+// Lance Namespace trusts the worker only by a token signed with a key derived
+// from jwt.filer_signing.key, so when the cluster has none, the namespace and
+// the worker share a key made for this run.
+func prepareMiniVectorWorker() {
+	if !*miniVector || !*miniVectorWorker {
+		return
+	}
+	binary, err := lookMiniBinary(*miniVectorWorkerBinary, "weed-worker")
+	if err != nil {
+		glog.Warningf("%s is unavailable, so vector and metadata indexes will not be built: install weed-worker or set -vector.worker.binary: %v", *miniVectorWorkerBinary, err)
+		return
+	}
+	miniVectorWorkerPath = binary
+	if util.GetViper().GetString("jwt.filer_signing.key") != "" {
+		return
+	}
+	key := make([]byte, 32)
+	if _, err := rand.Read(key); err != nil {
+		glog.Warningf("weed-worker will not be started: generate its signing key: %v", err)
+		miniVectorWorkerPath = ""
+		return
+	}
+	miniS3Options.lanceWorkerKey = security.SigningKey(hex.EncodeToString(key))
+}
+
+// startMiniVectorWorker starts weed-worker against mini's admin, which names
+// the filers and the Lance Namespace with every job.
+func startMiniVectorWorker() error {
+	if miniVectorWorkerPath == "" {
+		return nil
+	}
+	admin := pb.NewServerAddress(miniAdminWorkerDialIP(miniAdminOptions.workerGrpcBindIp), *miniAdminOptions.port, *miniAdminOptions.grpcPort)
+	args := []string{"--admin=" + string(admin)}
+	if path := miniSecurityToml("WEED_WORKER_SECURITY_TOML"); path != "" {
+		args = append(args, "--security-toml="+path)
+	}
+	command := exec.CommandContext(miniClientsCtx(), miniVectorWorkerPath, args...)
+	command.Stdout, command.Stderr = os.Stdout, os.Stderr
+	if key := miniS3Options.lanceWorkerKey; len(key) > 0 {
+		command.Env = append(os.Environ(), "WEED_FILER_SIGNING_KEY="+string(key))
+	}
+	if err := command.Start(); err != nil {
+		return err
+	}
+	done := trackMiniClient()
+	go func() {
+		defer done()
+		if err := command.Wait(); err != nil && miniClientsCtx().Err() == nil {
+			glog.Errorf("weed-worker exited: %v", err)
+		}
+	}()
+	glog.V(0).Infof("weed-worker started against admin %s", admin)
+	return nil
+}
+
+func startMiniVector() error {
+	binary, err := lookMiniBinary(*miniVectorBinary, "weed-vector")
+	if err != nil {
+		return fmt.Errorf("%s is unavailable: install the vector component or set -vector.binary: %w", *miniVectorBinary, err)
 	}
 	address := util.JoinHostPort(*miniIp, *miniVectorPort)
 	bindIP := *miniBindIp
@@ -54,11 +135,8 @@ func startMiniVector() error {
 	if *miniVectorMetricsPort > 0 {
 		args = append(args, fmt.Sprintf("--metrics-port=%d", *miniVectorMetricsPort), "--metrics-ip="+bindIP)
 	}
-	if directory := util.ConfigurationFileDirectory.String(); directory != "" {
-		path := filepath.Join(util.ResolvePath(directory), "security.toml")
-		if _, explicit := os.LookupEnv("WEED_VECTOR_SECURITY_TOML"); !explicit && util.FileExists(path) {
-			args = append(args, "--security-toml="+path)
-		}
+	if path := miniSecurityToml("WEED_VECTOR_SECURITY_TOML"); path != "" {
+		args = append(args, "--security-toml="+path)
 	}
 	command := exec.CommandContext(miniClientsCtx(), binary, args...)
 	command.Stdout, command.Stderr = os.Stdout, os.Stderr

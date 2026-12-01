@@ -34,6 +34,7 @@ A native development setup can use `weed mini -vector -vectorBucket=embeddings`
 with `weed-vector` beside `weed` or on PATH. `-vector.binary` selects an explicit
 binary, and `-vector.metricsPort=9329` enables HTTP readiness and metrics on a
 compatible engine. The child inherits the cluster's configuration directory and
-stops with mini. Run `weed-worker` separately for ANN maintenance. `weed shell`
+stops with mini. Mini also starts the `weed-worker` maintenance worker, found the
+same way, unless `-vector.worker=false`. `weed shell`
 provides `s3vectors -operation <Operation> -file request.json` for the same API
 operations using trusted cluster credentials.
