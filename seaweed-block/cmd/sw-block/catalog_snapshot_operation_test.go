@@ -80,3 +80,54 @@ func TestSnapshotDeleteOfflineCLILeavesProgressInFiler(t *testing.T) {
 		t.Fatalf("resume result: code=%d out=%q", code, out.String())
 	}
 }
+
+func TestSnapshotDeleteOfflineCLIUsesAtomicLogicalStep(t *testing.T) {
+	ctx := context.Background()
+	mem := newMemChunkStore()
+	cat, err := chunkstore.NewBCatalog(mem, mem, "/blocks")
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, err := layout.ParseVolumeID("00000000000000000000000000000001")
+	if err != nil {
+		t.Fatal(err)
+	}
+	v := chunkstore.VolumeRef{Name: "v1", ID: id}
+	if _, err := cat.CreateVolume(ctx, v, layout.Geometry{SizeBytes: 64 * 4096, BlockSize: 4096, ChunkBytes: 4 * 4096}); err != nil {
+		t.Fatal(err)
+	}
+	st, err := cat.Store(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	root, segments, err := layout.Build(map[uint64]layout.Ref{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rn, err := layout.PrepareRoot(ctx, st, root, segments, "seed")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, _, err := st.ReadHead(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.Version = layout.HeadVersion1
+	h.Snapshots = map[string]layout.Snapshot{"daily": {Root: rn, Gen: 2}}
+	if err := st.UpdateHead(ctx, h.Gen, h, layout.CauseSnapshotUnchanged); err != nil {
+		t.Fatal(err)
+	}
+	op, err := st.AdmitSnapshotDeleteOperation(ctx, "cli-real", "daily", func(context.Context) (uint64, error) { return 2, nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out, logs bytes.Buffer
+	code := chunkRunCatalogSnapshotDelete(ctx, cat, v, op, nil, false, &out, &logs)
+	if code != 0 || out.String() != `{"volume_id":"00000000000000000000000000000001","name":"daily","gen":2}` {
+		t.Fatalf("real logical answer: code=%d out=%s logs=%s", code, &out, &logs)
+	}
+	h, _, err = st.ReadHead(ctx)
+	if err != nil || h.Gen != 3 || h.List == nil || len(h.Snapshots) != 0 {
+		t.Fatalf("CLI did not use atomic unlink/intent: %+v %v", h, err)
+	}
+}

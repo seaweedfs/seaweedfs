@@ -10,8 +10,9 @@ import (
 )
 
 // chunkRunCatalogSnapshotDelete is the CLI-owned execution/observation seam.
-// Admission and the V8 durable-work adapter must be supplied by the shared
-// writer integration. No background server or process-local progress is added.
+// Admission supplies the retained identity. A nil work override uses the
+// catalog's shared atomic unlink/intent adapter. No background server or
+// process-local progress is added.
 func chunkRunCatalogSnapshotDelete(ctx context.Context, cat *chunkstore.BCatalog, volume chunkstore.VolumeRef, op chunkstore.SnapshotOperation, work chunkstore.SnapshotDeleteWork, noWait bool, stdout, stderr io.Writer) int {
 	fmt.Fprintf(stderr, "snapshot-delete request id %s instance %s sequence %d; repeat with the same --request-id to resume\n", op.ID, op.Instance, op.Sequence)
 	if noWait {

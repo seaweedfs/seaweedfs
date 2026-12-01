@@ -24,6 +24,8 @@ import (
 // pins it. "GAP" marks a reader that takes an absent HEAD for an empty
 // one; a change that treats an absent HEAD as unknown flips those probes.
 var headReaders = map[string]string{
+	"core/frontend/chunkstore/catalog_snapshot_delete_intent.go snapshotDeleteLogicalStep -> ReadHead": "absent HEAD refuses without unlink, pages or terminal receipt (TestSnapshotDeleteLogicalCommitAbsentHeadRefuses)",
+
 	"core/frontend/chunkstore/snapshot_operation_index.go readOperationIndex -> ReadHead":         "missing HEAD gives an empty query only without INDEX; existing INDEX without HEAD refuses; deleting/deleted refuses before dead-incarnation lookup (TestSnapshotOperationDeleteFencesPausedPublications, TestSnapshotOperationCleanupRequiresDeletedHead)",
 	"core/frontend/chunkstore/snapshot_operation.go checkSnapshotOperationAdmission -> ReadHead":  "absent HEAD refuses admission; deleting/deleted refuses after INDEX and receipt publication (TestSnapshotOperationAdmissionRechecksHeadAfterPublication, TestSnapshotOperationCleanupRequiresDeletedHead)",
 	"core/frontend/chunkstore/snapshot_operation_index.go writeOperationIndex -> ReadHead":        "absent HEAD refuses first-index publication; deleting/deleted refuses sequence reset after namespace cleanup (TestSnapshotOperationCleanupRequiresDeletedHead, TestSnapshotOperationVolumeDeleteEndsNamespace)",

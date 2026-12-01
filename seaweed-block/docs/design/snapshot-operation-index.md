@@ -145,30 +145,43 @@ NoOrphanAfterEnd is not its target. GC visits only the incarnation whose own
 HEAD was observed deleted, never every child of the operations parent; a sibling
 without that death observation stays untouched. Whole-unit and native qualification remain separate.
 
-## CLI-owned catalog attempt boundary
+## CLI-owned catalog logical delete
 
 `BCatalog.RunSnapshotDeleteOperation` accepts an already admitted receipt. It
-reads that exact volume/instance/sequence, checks the intent and owner/revision,
-then takes the existing running transition. It never resolves a snapshot name
-or admits another request. A work error becomes a resumable stalled receipt;
-a lost cleanup CAS rereads only the captured incarnation. Terminal results
-come from the durable receipt, not from a callback return or process memory.
-A nil callback error without a durable terminal receipt remains nonterminal.
+reads that exact volume/instance/sequence, checks intent and owner/revision,
+then takes the existing running transition. It never resolves the name or
+admits a new request. An interrupted attempt persists stalled state; cleanup
+rereads only the captured incarnation, and another CLI host can resume it.
 
-The CLI execution seam returns an admitted handle without launching work for
-no-wait; default execution runs in the CLI process. A later catalog/CLI instance
-reads the same filer receipt and continues with its fixed target. No daemon is
-introduced. These are transport/ownership boundaries, not an implementation of
-V8 cleanup or a new terminal writer. The production work adapter and public
-snapshot-delete flag wiring remain inactive until the common producer and
-atomic logical-commit adapter are integrated. Callback controls do not qualify a real HEAD
-unlink, legacy stamp, physical list cleanup or power loss.
+Without a work override the catalog uses the shared snapshot-delete intent
+transition. It reads the retained `(name, gen)`, stages its root, segment and
+locally owned chunk candidates as immutable pages, then calls
+`RunDeleteSnapshotWithIntent`. That ONE HEAD CAS removes only the retained
+incarnation and publishes the durable intent. The catalog adds no HEAD writer
+and does not claim a holder or change its epoch. A currently absent/replaced
+target needs no HEAD write. The final fixed-target absence proof precedes the
+receipt's conditional terminal write. No provider error alone becomes refusal.
 
-The delete is its own operation and receipt. It targets the incarnation the
-create bound, never the display name alone; the create receipt/result stays
-immutable. Delete success follows the logical HEAD transition removing the
-entry and durably recording the V8 deleting identity and intent in that same
-step. Physical reclamation follows that intent independently; retirement of
-the delete receipt must neither strand nor control it. The work adapter must
-prove that logical commit before settling this request. A bare RunDeleteSnapshotAt
-that only removes a row is not that combined commit.
+The typed success result is `{volume_id, name, gen}`: the incarnation confirmed
+absent, not a count of reclaimed bytes. The create receipt/result never changes.
+Receipt retirement cannot strand physical reclamation: a later executor calls
+`RunConsumeSnapshotDeleteIntent` from HEAD/pages alone with the ordinary
+reachability, activity and conditional mark/delete guards. It does not require
+the delete receipt or the original process. Metadata reply loss settles by
+rereading the fixed target, and settlement failure leaves the same operation
+resumable without another unlink.
+
+Page identity uses the immutable operation instance and sequence, independent
+of a changing HEAD CAS base or owner token. Enumeration holds the decoded root
+and its shard order plus one segment and one at-most-4096-entry page; it does
+not accumulate a volume-wide candidate list. Each page is at most 1 MiB and the
+chain at most 4096 pages. Sorting is per segment/page. Total planning work still
+scales with the removed root's references; root-read progress windows remain
+unit-2 work. Foreign pool objects are not this volume's removal candidates.
+
+The CLI execution seam returns an admitted handle without work for no-wait and
+uses this catalog adapter for normal execution; a custom work callback cannot
+fabricate success merely by returning nil. Public snapshot-delete flag parsing
+and admission still need activation against the shared stamped-generation
+producer. Local controls qualify the logical HEAD/receipt coupling and offline
+intent resume, not the entire public procedure or native power-loss path.

@@ -39,7 +39,9 @@ func (c *BCatalog) RunSnapshotDeleteOperation(ctx context.Context, v VolumeRef, 
 		return op, nil
 	}
 	if work == nil {
-		return op, errors.New("chunkstore: snapshot delete needs its durable work executor")
+		work = func(ctx context.Context, st *LayoutStore, running SnapshotOperation) error {
+			return c.snapshotDeleteLogicalStep(ctx, v, st, running)
+		}
 	}
 	if op.Revision != expected.Revision || op.Owner != expected.Owner {
 		return SnapshotOperation{}, ErrSnapshotOperationOwner

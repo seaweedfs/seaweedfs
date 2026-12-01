@@ -43,13 +43,19 @@ func TestSnapshotOperationTerminalWriterEnumeration(t *testing.T) {
 				if !ok || fn.Body == nil {
 					continue
 				}
-				var execution token.Pos
+				var execution, deleteCommit, deleteProof token.Pos
 				ast.Inspect(fn.Body, func(n ast.Node) bool {
 					call, ok := n.(*ast.CallExpr)
 					if !ok {
 						return true
 					}
 					sel, ok := call.Fun.(*ast.SelectorExpr)
+					if ok && sel.Sel.Name == "RunDeleteSnapshotWithIntent" {
+						deleteCommit = call.Pos()
+					}
+					if ok && sel.Sel.Name == "DeleteSnapshotAt" {
+						deleteProof = call.Pos()
+					}
 					if ok && sel.Sel.Name == "SnapshotVolume" {
 						execution = call.Pos()
 					}
@@ -86,6 +92,14 @@ func TestSnapshotOperationTerminalWriterEnumeration(t *testing.T) {
 					seen[key]++
 					switch key {
 					case "core/frontend/chunkstore/snapshot_operation_guard.go:SettleSnapshotOperationFromHead:succeeded":
+					case "core/frontend/chunkstore/catalog_snapshot_delete_intent.go:snapshotDeleteLogicalStep:succeeded":
+						if deleteCommit == token.NoPos || deleteProof == token.NoPos || deleteCommit >= deleteProof || deleteProof >= call.Pos() {
+							t.Errorf("%s: delete success must follow shared logical commit and fixed-target absence proof", fset.Position(call.Pos()))
+						}
+						// Fixed-target absence is proved by the shared atomic
+						// unlink+intent CAS (or its already-absent HEAD fact).
+						// Real catalog controls cover lost publication/settle
+						// replies and spare a replacement incarnation.
 					case "core/frontend/chunkstore/snapshot_delete_operation.go:refuseInitiallyAbsentDelete:refused":
 						code, ok := call.Args[4].(*ast.BasicLit)
 						if !ok || code.Value != `"not_found"` {
@@ -114,7 +128,7 @@ func TestSnapshotOperationTerminalWriterEnumeration(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	for _, key := range []string{"core/frontend/chunkstore/snapshot_operation_guard.go:SettleSnapshotOperationFromHead:succeeded", "core/host/volume/chunk_control.go:snapshotOperationAttempt:refused", "core/frontend/chunkstore/snapshot_delete_operation.go:refuseInitiallyAbsentDelete:refused"} {
+	for _, key := range []string{"core/frontend/chunkstore/catalog_snapshot_delete_intent.go:snapshotDeleteLogicalStep:succeeded", "core/frontend/chunkstore/snapshot_operation_guard.go:SettleSnapshotOperationFromHead:succeeded", "core/host/volume/chunk_control.go:snapshotOperationAttempt:refused", "core/frontend/chunkstore/snapshot_delete_operation.go:refuseInitiallyAbsentDelete:refused"} {
 		if seen[key] != 1 {
 			t.Fatalf("terminal writer census changed: %s count=%d", key, seen[key])
 		}
