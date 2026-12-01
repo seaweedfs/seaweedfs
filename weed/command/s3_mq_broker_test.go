@@ -98,16 +98,21 @@ func waitMiniClientsDrained(t *testing.T, within time.Duration) bool {
 }
 
 func TestS3GatewaySurvivesBrokerThatFailsToStart(t *testing.T) {
-	startTestGatewayBroker(t, holdPort(t))
-	// The broker gives up on its own; nothing is cancelled and the process,
-	// gateway included, is still here to observe it.
+	b := startTestGatewayBroker(t, holdPort(t))
+	// startMqBroker returned and the process, gateway included, is still here.
+	if b.bound.Load() {
+		t.Error("broker on an occupied port reported bound")
+	}
 	if !waitMiniClientsDrained(t, 5*time.Second) {
 		t.Fatal("broker on an occupied port did not return")
 	}
 }
 
 func TestS3GatewayBrokerStopsWithGateway(t *testing.T) {
-	startTestGatewayBroker(t, freePort(t))
+	b := startTestGatewayBroker(t, freePort(t))
+	if !b.bound.Load() {
+		t.Fatal("broker not bound once startMqBroker returned")
+	}
 	if waitMiniClientsDrained(t, 300*time.Millisecond) {
 		t.Fatal("broker returned before the gateway shut down")
 	}

@@ -226,6 +226,9 @@ func miniStartupServices() []string {
 		if miniS3Options.portLance != nil && *miniS3Options.portLance > 0 {
 			services = append(services, "Lance")
 		}
+		if miniEnableMqBroker != nil && *miniEnableMqBroker {
+			services = append(services, "MQ Broker")
+		}
 	}
 	services = append(services, "Admin")
 	return services
@@ -592,6 +595,15 @@ func initMiniS3Flags() {
 // miniRunsMqBroker reports whether mini starts the broker beside its S3 gateway.
 func miniRunsMqBroker() bool {
 	return *miniEnableS3 && *miniEnableMqBroker
+}
+
+// miniMqBrokerAddress is the broker address for the welcome banner, or empty
+// when the broker is off or did not bind.
+func miniMqBrokerAddress() string {
+	if !miniRunsMqBroker() || !miniMqBrokerOptions.bound.Load() {
+		return ""
+	}
+	return util.JoinHostPort(*miniIp, *miniMqBrokerOptions.port)
 }
 
 // initMiniWebDAVFlags initializes WebDAV server flag options
@@ -1573,6 +1585,7 @@ func runMini(cmd *Command, args []string) bool {
 	miniS3Options.bindIp = miniBindIp
 	miniS3Options.listenOnLocalhost = &listenOnLocalhost
 	miniS3Options.mqBroker = nil
+	miniMqBrokerOptions.bound.Store(false)
 	if miniRunsMqBroker() {
 		miniS3Options.mqBroker = miniS3Options.brokerBeside(&miniMqBrokerOptions)
 		miniMqBrokerOptions.dataCenter = miniDataCenter
@@ -1851,6 +1864,9 @@ func startMiniServices(miniWhiteList []string, allServicesReady chan struct{}) {
 			if miniS3Options.portLance != nil && *miniS3Options.portLance > 0 {
 				defer reportMiniStopped("Lance")
 			}
+			if miniRunsMqBroker() {
+				defer reportMiniStopped("MQ Broker")
+			}
 			startMiniService("S3", startS3Service, *miniS3Options.port)
 		}()
 	}
@@ -1899,6 +1915,19 @@ func startMiniServices(miniWhiteList []string, allServicesReady chan struct{}) {
 					miniProgressBoard.failed("Lance")
 				}
 				glog.Warningf("Lance namespace server on port %d did not start; see S3 startup log", *miniS3Options.portLance)
+			}
+		}
+		if miniRunsMqBroker() {
+			// The S3 gateway binds the broker before it serves, so this is final.
+			if miniMqBrokerOptions.bound.Load() {
+				if miniProgressBoard != nil {
+					miniProgressBoard.ready("MQ Broker")
+				}
+			} else {
+				if miniProgressBoard != nil {
+					miniProgressBoard.failed("MQ Broker")
+				}
+				glog.Warningf("message queue broker on port %d did not start; see S3 startup log", *miniMqBrokerOptions.port)
 			}
 		}
 	}
@@ -2420,6 +2449,9 @@ func printWelcomeMessage() {
 		}
 		if miniS3Options.portLance != nil && *miniS3Options.portLance > 0 {
 			fmt.Fprintf(&sb, "    Lance Namespace: http://%s:%d\n", *miniIp, *miniS3Options.portLance)
+		}
+		if addr := miniMqBrokerAddress(); addr != "" {
+			fmt.Fprintf(&sb, "    MQ Broker:       %s (gRPC)\n", addr)
 		}
 	}
 	if *miniEnableAdminUI {

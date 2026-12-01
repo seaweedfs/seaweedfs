@@ -67,3 +67,40 @@ func TestMiniMqBrokerPortJoinsPortLayout(t *testing.T) {
 		t.Fatalf("broker port conflict not rejected: %v", err)
 	}
 }
+
+func TestMiniListsMqBrokerOnlyWhenRunning(t *testing.T) {
+	oldS3, oldBroker, oldIp, oldPort := *miniEnableS3, *miniEnableMqBroker, *miniIp, *miniMqBrokerOptions.port
+	defer func() {
+		*miniEnableS3, *miniEnableMqBroker, *miniIp, *miniMqBrokerOptions.port = oldS3, oldBroker, oldIp, oldPort
+		miniMqBrokerOptions.bound.Store(false)
+	}()
+	*miniIp, *miniMqBrokerOptions.port = "127.0.0.1", 17777
+	hasRow := func() bool {
+		for _, s := range miniStartupServices() {
+			if s == "MQ Broker" {
+				return true
+			}
+		}
+		return false
+	}
+	for _, tc := range []struct {
+		name              string
+		s3, broker, bound bool
+		wantRow           bool
+		wantAddr          string
+	}{
+		{"running", true, true, true, true, "127.0.0.1:17777"},
+		{"failed to bind", true, true, false, true, ""},
+		{"turned off", true, false, false, false, ""},
+		{"no S3", false, true, false, false, ""},
+	} {
+		*miniEnableS3, *miniEnableMqBroker = tc.s3, tc.broker
+		miniMqBrokerOptions.bound.Store(tc.bound)
+		if got := hasRow(); got != tc.wantRow {
+			t.Errorf("%s: progress row %v, want %v", tc.name, got, tc.wantRow)
+		}
+		if got := miniMqBrokerAddress(); got != tc.wantAddr {
+			t.Errorf("%s: banner address %q, want %q", tc.name, got, tc.wantAddr)
+		}
+	}
+}

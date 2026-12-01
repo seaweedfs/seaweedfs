@@ -690,10 +690,17 @@ func (s3opt *S3Options) startMqBroker(masters []pb.ServerAddress, filerGroup str
 	}
 	b.filerGroup = &filerGroup
 	b.shutdownCtx = s3opt.shutdownCtx
+	// Bind here, before the gateway serves, so once the S3 port answers
+	// b.bound is final, as for the auxiliary catalogs.
+	grpcL, localL, err := b.listenQueueServer()
+	if err != nil {
+		glog.Errorf("S3 gateway continues without its message queue broker: %v", err)
+		return
+	}
 	done := trackMiniClient()
 	go func() {
 		defer done()
-		if err := b.startQueueServer(); err != nil {
+		if err := b.serveQueueServer(grpcL, localL); err != nil {
 			glog.Errorf("S3 gateway continues without its message queue broker: %v", err)
 		}
 	}()

@@ -3,6 +3,8 @@ package command
 import (
 	"context"
 	"fmt"
+	"net"
+	"sync/atomic"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/reflection"
@@ -43,6 +45,9 @@ type MessageQueueBrokerOptions struct {
 	// shutdownCtx, when non-nil, stops the broker once cancelled, in addition
 	// to on interrupt. Set by commands that embed the broker; not a flag.
 	shutdownCtx context.Context
+	// bound records whether the gRPC port is bound, so weed mini lists the
+	// broker only when it runs; not a flag.
+	bound atomic.Bool
 }
 
 func init() {
@@ -95,21 +100,33 @@ func runMqBroker(cmd *Command, args []string) bool {
 // startQueueServer serves the broker until it is interrupted or shutdownCtx is
 // cancelled. It returns an error only when the broker could not start.
 func (mqBrokerOpt *MessageQueueBrokerOptions) startQueueServer() error {
+	grpcL, localL, err := mqBrokerOpt.listenQueueServer()
+	if err != nil {
+		return err
+	}
+	return mqBrokerOpt.serveQueueServer(grpcL, localL)
+}
 
+// listenQueueServer binds the broker's gRPC port. Bind before creating the
+// broker: it registers with the master as soon as it exists, and a broker
+// that cannot serve must not.
+func (mqBrokerOpt *MessageQueueBrokerOptions) listenQueueServer() (grpcL, localL net.Listener, err error) {
+	mqBrokerOpt.bound.Store(false)
 	// The loopback companion listener is only kept while -ip.bind is unset.
 	// An explicit -ip.bind pins the port to exactly that address.
 	listenOnLocalhost := *mqBrokerOpt.ipBind == ""
 	if mqBrokerOpt.listenOnLocalhost != nil {
 		listenOnLocalhost = *mqBrokerOpt.listenOnLocalhost
 	}
-
-	// Bind before creating the broker: the broker registers with the master
-	// as soon as it exists, and a broker that cannot serve must not.
-	grpcL, localL, err := util.NewIpAndLocalListeners(*mqBrokerOpt.ipBind, *mqBrokerOpt.port, 0, listenOnLocalhost)
+	grpcL, localL, err = util.NewIpAndLocalListeners(*mqBrokerOpt.ipBind, *mqBrokerOpt.port, 0, listenOnLocalhost)
 	if err != nil {
-		return fmt.Errorf("message queue broker failed to listen on grpc port %d: %v", *mqBrokerOpt.port, err)
+		return nil, nil, fmt.Errorf("message queue broker failed to listen on grpc port %d: %v", *mqBrokerOpt.port, err)
 	}
+	mqBrokerOpt.bound.Store(true)
+	return grpcL, localL, nil
+}
 
+func (mqBrokerOpt *MessageQueueBrokerOptions) serveQueueServer(grpcL, localL net.Listener) error {
 	grpcDialOption := security.LoadClientTLS(util.GetViper(), "grpc.msg_broker")
 
 	qs, err := broker.NewMessageBroker(&broker.MessageQueueBrokerOption{
@@ -124,6 +141,7 @@ func (mqBrokerOpt *MessageQueueBrokerOptions) startQueueServer() error {
 		LogFlushInterval:   *mqBrokerOpt.logFlushInterval,
 	}, grpcDialOption)
 	if err != nil {
+		mqBrokerOpt.bound.Store(false)
 		grpcL.Close()
 		if localL != nil {
 			localL.Close()
