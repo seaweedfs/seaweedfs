@@ -1,7 +1,9 @@
 package pub_client
 
 import (
+	"errors"
 	"fmt"
+	"sync/atomic"
 	"time"
 
 	"github.com/golang/protobuf/proto"
@@ -11,6 +13,8 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
+var errPublisherClosed = errors.New("publisher is closed")
+
 func (p *TopicPublisher) Publish(key, value []byte) error {
 	if p.config.RecordType != nil {
 		return fmt.Errorf("record type is set, use PublishRecord instead")
@@ -18,21 +22,53 @@ func (p *TopicPublisher) Publish(key, value []byte) error {
 	return p.doPublish(key, value)
 }
 
+// doPublish blocks while the partition already holds maxBufferedMessages queued or unacked messages.
 func (p *TopicPublisher) doPublish(key, value []byte) error {
 	hashKey := util.HashToInt32(key) % pub_balancer.MaxPartitionCount
 	if hashKey < 0 {
 		hashKey = -hashKey
 	}
-	inputBuffer, found := p.partition2Buffer.Floor(hashKey+1, hashKey+1)
+	p.Lock()
+	job, found := p.partition2Buffer.Floor(hashKey+1, hashKey+1)
+	p.Unlock()
 	if !found {
 		return fmt.Errorf("no input buffer found for key %d", hashKey)
 	}
 
-	return inputBuffer.Enqueue(&mq_pb.DataMessage{
+	select {
+	case job.slots <- struct{}{}:
+	case <-p.inputDone:
+		return errPublisherClosed
+	}
+
+	p.inputLock.RLock()
+	defer p.inputLock.RUnlock()
+	if p.inputClosed {
+		<-job.slots
+		return errPublisherClosed
+	}
+	// the in-flight list matches acks by TsNs, so a partition's queue must be in TsNs order
+	job.enqueueLock.Lock()
+	job.inputQueue <- &mq_pb.DataMessage{
 		Key:   key,
 		Value: value,
-		TsNs:  time.Now().UnixNano(),
-	})
+		TsNs:  p.nextTsNs(),
+	}
+	job.enqueueLock.Unlock()
+	return nil
+}
+
+func (p *TopicPublisher) nextTsNs() int64 {
+	for {
+		last := atomic.LoadInt64(&p.lastTsNs)
+		tsNs := time.Now().UnixNano()
+		if tsNs <= last {
+			tsNs = last + 1
+		}
+		if atomic.CompareAndSwapInt64(&p.lastTsNs, last, tsNs) {
+			return tsNs
+		}
+	}
 }
 
 func (p *TopicPublisher) PublishRecord(key []byte, recordValue *schema_pb.RecordValue) error {
@@ -45,18 +81,36 @@ func (p *TopicPublisher) PublishRecord(key []byte, recordValue *schema_pb.Record
 	return p.doPublish(key, value)
 }
 
+// FinishPublish sends the close marker to every partition and stops accepting messages.
+// Queued messages are still delivered in the background; Shutdown waits for them.
 func (p *TopicPublisher) FinishPublish() error {
-	if inputBuffers, found := p.partition2Buffer.AllIntersections(0, pub_balancer.MaxPartitionCount); found {
-		for _, inputBuffer := range inputBuffers {
-			inputBuffer.Enqueue(&mq_pb.DataMessage{
-				TsNs: time.Now().UnixNano(),
-				Ctrl: &mq_pb.ControlMessage{
-					IsClose:       true,
-					PublisherName: p.config.PublisherName,
-				},
-			})
-		}
-	}
-
+	p.closeInput(&mq_pb.ControlMessage{
+		IsClose:       true,
+		PublisherName: p.config.PublisherName,
+	})
 	return nil
+}
+
+func (p *TopicPublisher) closeInput(ctrl *mq_pb.ControlMessage) {
+	p.inputLock.Lock()
+	defer p.inputLock.Unlock()
+	if p.inputClosed {
+		return
+	}
+	p.inputClosed = true
+	close(p.inputDone)
+
+	p.Lock()
+	jobs := p.jobs
+	p.Unlock()
+	for _, job := range jobs {
+		if ctrl != nil {
+			// the queue keeps one spare slot for this marker
+			job.inputQueue <- &mq_pb.DataMessage{
+				TsNs: p.nextTsNs(),
+				Ctrl: ctrl,
+			}
+		}
+		close(job.inputQueue)
+	}
 }

@@ -1,15 +1,12 @@
 package pub_client
 
 import (
-	"log"
+	"fmt"
 	"sync"
 
 	"github.com/rdleal/intervalst/interval"
-	"github.com/seaweedfs/seaweedfs/weed/mq/pub_balancer"
 	"github.com/seaweedfs/seaweedfs/weed/mq/topic"
-	"github.com/seaweedfs/seaweedfs/weed/pb/mq_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/schema_pb"
-	"github.com/seaweedfs/seaweedfs/weed/util/buffered_queue"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 )
@@ -23,17 +20,19 @@ type PublisherConfiguration struct {
 	GrpcDialOption grpc.DialOption // insecure when nil
 }
 
-type PublishClient struct {
-	mq_pb.SeaweedMessaging_PublishMessageClient
-	Broker string
-	Err    error
-}
 type TopicPublisher struct {
-	partition2Buffer *interval.SearchTree[*buffered_queue.BufferedQueue[*mq_pb.DataMessage], int32]
+	partition2Buffer *interval.SearchTree[*EachPartitionPublishJob, int32]
 	grpcDialOption   grpc.DialOption
-	sync.Mutex       // protects grpc
+	sync.Mutex       // protects partition2Buffer, jobs, and each job's run state
 	config           *PublisherConfiguration
 	jobs             []*EachPartitionPublishJob
+	jobEnded         chan struct{}
+	lastTsNs         int64
+
+	inputLock     sync.RWMutex // held shared while enqueueing, exclusively to close the input
+	inputClosed   bool
+	inputDone     chan struct{}
+	schedulerDone chan struct{}
 }
 
 func NewTopicPublisher(config *PublisherConfiguration) (tp *TopicPublisher, err error) {
@@ -42,38 +41,31 @@ func NewTopicPublisher(config *PublisherConfiguration) (tp *TopicPublisher, err 
 		grpcDialOption = grpc.WithTransportCredentials(insecure.NewCredentials())
 	}
 	tp = &TopicPublisher{
-		partition2Buffer: interval.NewSearchTree[*buffered_queue.BufferedQueue[*mq_pb.DataMessage]](func(a, b int32) int {
+		partition2Buffer: interval.NewSearchTree[*EachPartitionPublishJob](func(a, b int32) int {
 			return int(a - b)
 		}),
 		grpcDialOption: grpcDialOption,
 		config:         config,
+		jobEnded:       make(chan struct{}, 1),
+		inputDone:      make(chan struct{}),
+		schedulerDone:  make(chan struct{}),
+	}
+
+	if err = tp.doConfigureTopic(); err != nil {
+		return nil, fmt.Errorf("configure topic %s: %w", config.Topic, err)
 	}
 
 	wg := sync.WaitGroup{}
 	wg.Add(1)
-	go func() {
-		if err = tp.startSchedulerThread(&wg); err != nil {
-			log.Println(err)
-			return
-		}
-	}()
-
+	go tp.startSchedulerThread(&wg)
 	wg.Wait()
 
 	return
 }
 
+// Shutdown stops accepting messages and returns once every queued message is acked.
 func (p *TopicPublisher) Shutdown() error {
-
-	if inputBuffers, found := p.partition2Buffer.AllIntersections(0, pub_balancer.MaxPartitionCount); found {
-		for _, inputBuffer := range inputBuffers {
-			inputBuffer.CloseInput()
-		}
-	}
-
-	for _, job := range p.jobs {
-		job.wg.Wait()
-	}
-
+	p.closeInput(nil)
+	<-p.schedulerDone
 	return nil
 }
