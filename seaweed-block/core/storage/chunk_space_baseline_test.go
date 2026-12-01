@@ -78,6 +78,7 @@ func heldPerChunk(t *testing.T, chunks uint64, chunkBlocks int, owner string) fl
 		t.Fatal(err)
 	}
 	s.DisableAutoFlushForRecoveryTest()
+	t.Cleanup(func() { s.Close() }) // also on an attach failure: no worker or lock outlives the test
 	cfg := ctConfig(1)
 	cfg.ChunkBlocks, cfg.Bitmap = uint32(chunkBlocks), nil
 	layer := mustAttach(t, s, ownedHeadRemote{f}, cfg)
@@ -85,9 +86,6 @@ func heldPerChunk(t *testing.T, chunks uint64, chunkBlocks int, owner string) fl
 	runtime.KeepAlive(layer)
 	runtime.KeepAlive(f)
 	if err := layer.Close(); err != nil {
-		t.Fatal(err)
-	}
-	if err := s.Close(); err != nil {
 		t.Fatal(err)
 	}
 	return per
@@ -98,9 +96,12 @@ func heldPerChunk(t *testing.T, chunks uint64, chunkBlocks int, owner string) fl
 // than a shallow one (copyHead shares them), so a layer charged by this
 // method for a shallow copy would be undercounted, which ownedHeadRemote
 // prevents. (2) The per-chunk heap depends on the chunk count, not on the
-// chunk's block count (1, 8 and 32 blocks a chunk agree within 10%), so a
-// store of one-block chunks stands for a 1 TiB volume of 4 MiB chunks with
-// the same count. (3) Key length moves it by about one byte a key byte.
+// chunk's block count (1, 8, 32 and the real 1024 blocks a chunk agree
+// within 10%; the 1024 store is a 64 GiB sparse file), so a store of
+// one-block chunks stands for a 1 TiB volume of 4 MiB chunks with the same
+// count. The map's coverage entry is wider at 1024 blocks (144 B against
+// 17), but it is the on-disk page format: the attached heap holds each
+// chunk's coverage as a pointer, not the entry. (3) Key length moves it by about one byte a key byte.
 func TestSpaceMeasurementControls(t *testing.T) {
 	const chunks = 16384
 	h := fullHead(chunks, "v1")
@@ -117,11 +118,11 @@ func TestSpaceMeasurementControls(t *testing.T) {
 		t.Fatalf("a deep copy costs %d B/chunk over a shallow one, want about the key's %d", (dp-sh)/chunks, keyLen)
 	}
 	geo := map[int]float64{}
-	for _, cb := range []int{1, 8, 32} {
+	for _, cb := range []int{1, 8, 32, 1024} {
 		geo[cb] = heldPerChunk(t, chunks, cb, "v1")
 	}
-	t.Logf("held per chunk at %d chunks: %.0f B (1 block/chunk), %.0f B (8), %.0f B (32)", chunks, geo[1], geo[8], geo[32])
-	for _, cb := range []int{8, 32} {
+	t.Logf("held per chunk at %d chunks: %.0f B (1 block/chunk), %.0f B (8), %.0f B (32), %.0f B (1024)", chunks, geo[1], geo[8], geo[32], geo[1024])
+	for _, cb := range []int{8, 32, 1024} {
 		if d := geo[cb]/geo[1] - 1; d > 0.10 || d < -0.10 {
 			t.Fatalf("held per chunk depends on the chunk's block count: %.0f B at 1 block, %.0f B at %d", geo[1], geo[cb], cb)
 		}
