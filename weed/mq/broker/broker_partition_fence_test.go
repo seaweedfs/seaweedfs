@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -51,6 +52,34 @@ type fencingFiler struct {
 	uploads     atomic.Int32
 	// uploads wait for it while set
 	uploadGate chan struct{}
+}
+
+func (f *fencingFiler) ListEntries(req *filer_pb.ListEntriesRequest, stream filer_pb.SeaweedFiler_ListEntriesServer) error {
+	f.mu.Lock()
+	var names []string
+	children := map[string]*filer_pb.Entry{}
+	for path, entry := range f.entries {
+		if dir, name := util.FullPath(path).DirAndName(); dir == req.Directory {
+			names = append(names, name)
+			children[name] = proto.Clone(entry).(*filer_pb.Entry)
+		}
+	}
+	f.mu.Unlock()
+	sort.Strings(names)
+	sent := uint32(0)
+	for _, name := range names {
+		if name < req.StartFromFileName || (name == req.StartFromFileName && !req.InclusiveStartFrom) {
+			continue
+		}
+		if req.Limit > 0 && sent >= req.Limit {
+			break
+		}
+		if err := stream.Send(&filer_pb.ListEntriesResponse{Entry: children[name]}); err != nil {
+			return err
+		}
+		sent++
+	}
+	return nil
 }
 
 func (f *fencingFiler) LookupDirectoryEntry(ctx context.Context, req *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
@@ -167,12 +196,17 @@ func newFencingFiler(t *testing.T) (*fencingFiler, *MessageQueueBroker) {
 
 	flushCtx, flushCancel := context.WithCancel(context.Background())
 	t.Cleanup(flushCancel)
-	return f, &MessageQueueBroker{
+	b := &MessageQueueBroker{
 		option:         &MessageQueueBrokerOption{Ip: "127.0.0.1", Port: 17777},
 		grpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials()),
 		currentFiler:   pb.NewServerAddressWithGrpcPort(listener.Addr().String(), listener.Addr().(*net.TCPAddr).Port),
 		flushCtx:       flushCtx,
 	}
+	b.fca = &filer_client.FilerClientAccessor{
+		GetGrpcDialOption: b.GetGrpcDialOption,
+		GetFilers:         func() []pb.ServerAddress { return []pb.ServerAddress{b.GetFiler()} },
+	}
+	return f, b
 }
 
 var (
@@ -313,10 +347,6 @@ func TestTakeFenceGivesUpOnAStalledFiler(t *testing.T) {
 func TestReassignedLeaderReplacesItsFencedPartition(t *testing.T) {
 	f, b := newFencingFiler(t)
 	b.localTopicManager = topic.NewLocalTopicManager()
-	b.fca = &filer_client.FilerClientAccessor{
-		GetGrpcDialOption: b.GetGrpcDialOption,
-		GetFilers:         func() []pb.ServerAddress { return []pb.ServerAddress{b.GetFiler()} },
-	}
 	assign := func(epoch int64) {
 		t.Helper()
 		if _, err := b.AssignTopicPartitions(context.Background(), &mq_pb.AssignTopicPartitionsRequest{

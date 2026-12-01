@@ -23,7 +23,12 @@ type LocalTopicManager struct {
 	stopped bool
 	// partitions shut down whose last flush is still pending
 	retiringMu sync.Mutex
-	retiring   map[*LocalPartition]struct{}
+	retiring   map[*LocalPartition]*retirement
+}
+
+type retirement struct {
+	topic   Topic
+	flushed chan struct{}
 }
 
 // NewLocalTopicManager creates a new LocalTopicManager
@@ -31,7 +36,7 @@ func NewLocalTopicManager() *LocalTopicManager {
 	return &LocalTopicManager{
 		topics:      cmap.New[*LocalTopic](),
 		cleanupDone: make(chan struct{}),
-		retiring:    make(map[*LocalPartition]struct{}),
+		retiring:    make(map[*LocalPartition]*retirement),
 	}
 }
 
@@ -84,7 +89,7 @@ func (manager *LocalTopicManager) cleanupIdlePartitions(idleTimeout time.Duratio
 					partition.Publishers.Size(),
 					partition.Subscribers.Size())
 
-				manager.retire(partition)
+				manager.retire(localTopic.Topic, partition)
 
 				// Remove from slice
 				localTopic.Partitions = append(localTopic.Partitions[:i], localTopic.Partitions[i+1:]...)
@@ -131,16 +136,25 @@ func (manager *LocalTopicManager) WaitForCleanupShutdown() {
 }
 
 // retire shuts a partition down and makes Shutdown wait for its last flush.
-func (manager *LocalTopicManager) retire(p *LocalPartition) {
+func (manager *LocalTopicManager) retire(t Topic, p *LocalPartition) {
+	manager.markRetiring(t, p)
 	p.Shutdown()
+}
+
+func (manager *LocalTopicManager) markRetiring(t Topic, p *LocalPartition) {
 	manager.retiringMu.Lock()
-	manager.retiring[p] = struct{}{}
-	manager.retiringMu.Unlock()
+	defer manager.retiringMu.Unlock()
+	if _, ok := manager.retiring[p]; ok {
+		return
+	}
+	r := &retirement{topic: t, flushed: make(chan struct{})}
+	manager.retiring[p] = r
 	go func() {
 		p.LogBuffer.WaitForShutdown()
 		manager.retiringMu.Lock()
 		delete(manager.retiring, p)
 		manager.retiringMu.Unlock()
+		close(r.flushed)
 	}()
 }
 
@@ -151,18 +165,21 @@ func (manager *LocalTopicManager) Shutdown() {
 	manager.stopped = true
 	manager.stopMu.Unlock()
 
-	var partitions []*LocalPartition
+	var topics []*LocalTopic
 	manager.topics.IterCb(func(_ string, localTopic *LocalTopic) {
-		localTopic.partitionLock.RLock()
-		partitions = append(partitions, localTopic.Partitions...)
-		localTopic.partitionLock.RUnlock()
+		topics = append(topics, localTopic)
 	})
-	for _, p := range partitions {
-		manager.retire(p)
+	for _, localTopic := range topics {
+		localTopic.partitionLock.RLock()
+		held := append([]*LocalPartition(nil), localTopic.Partitions...)
+		localTopic.partitionLock.RUnlock()
+		for _, p := range held {
+			manager.retire(localTopic.Topic, p)
+		}
 	}
 	// Anything removed before the snapshot was retired before it, so it is here too.
 	manager.retiringMu.Lock()
-	partitions = partitions[:0]
+	var partitions []*LocalPartition
 	for p := range manager.retiring {
 		partitions = append(partitions, p)
 	}
@@ -212,9 +229,9 @@ func (manager *LocalTopicManager) RemoveTopic(topic Topic) {
 	manager.topics.Remove(topic.String())
 }
 
-// RemoveLocalPartition retires p if it is still registered, so a copy that has
-// replaced it stays. It reports false once Shutdown has started, which then
-// retires p from its own snapshot.
+// RemoveLocalPartition retires p if it is still listed, leaving a copy that has
+// replaced it. It reports false once Shutdown has started, which then retires p
+// from its own snapshot.
 func (manager *LocalTopicManager) RemoveLocalPartition(topic Topic, p *LocalPartition) (removed bool) {
 	manager.stopMu.RLock()
 	defer manager.stopMu.RUnlock()
@@ -222,11 +239,42 @@ func (manager *LocalTopicManager) RemoveLocalPartition(topic Topic, p *LocalPart
 		return false
 	}
 	localTopic, ok := manager.topics.Get(topic.String())
-	if !ok || !localTopic.removePartition(p) {
+	if !ok || !localTopic.removePartition(p, func() { manager.markRetiring(topic, p) }) {
 		return false
 	}
-	manager.retire(p)
+	manager.retire(topic, p)
 	return true
+}
+
+// RetiringPartition is a retired partition of this range whose last flush is
+// still pending; a replacement must not read the stored offsets before it lands.
+func (manager *LocalTopicManager) RetiringPartition(topic Topic, partition Partition) *LocalPartition {
+	p, _ := manager.findRetiring(topic, partition)
+	return p
+}
+
+func (manager *LocalTopicManager) findRetiring(topic Topic, partition Partition) (*LocalPartition, *retirement) {
+	manager.retiringMu.Lock()
+	defer manager.retiringMu.Unlock()
+	for p, r := range manager.retiring {
+		if r.topic.String() == topic.String() && p.Partition.LogicalEquals(partition) {
+			return p, r
+		}
+	}
+	return nil, nil
+}
+
+// WaitRetired returns once no retired partition of this range has a flush
+// pending, or with ctx's error once ctx is done.
+func (manager *LocalTopicManager) WaitRetired(ctx context.Context, topic Topic, partition Partition) error {
+	for _, r := manager.findRetiring(topic, partition); r != nil; _, r = manager.findRetiring(topic, partition) {
+		select {
+		case <-r.flushed:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return nil
 }
 
 func (manager *LocalTopicManager) ClosePublishers(topic Topic, unixTsNs int64) (removed bool) {

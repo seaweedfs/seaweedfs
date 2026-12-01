@@ -1,8 +1,15 @@
 package mq
 
 import (
+	"context"
 	"encoding/binary"
+	"fmt"
+	"net"
 	"testing"
+
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
 )
 
 func rangeAttrs(min, max int64) map[string][]byte {
@@ -32,5 +39,61 @@ func TestOffsetRangeBounds(t *testing.T) {
 		if earliest, hwm := r.Bounds(); earliest != tc.earliest || hwm != tc.hwm {
 			t.Errorf("%s: Bounds() = %d, %d; want %d, %d", tc.name, earliest, hwm, tc.earliest, tc.hwm)
 		}
+	}
+}
+
+// listingFiler lists a directory the way the filer does: an unset limit means its
+// default page of 1000.
+type listingFiler struct {
+	filer_pb.UnimplementedSeaweedFilerServer
+	entries []*filer_pb.Entry
+}
+
+func (f *listingFiler) ListEntries(req *filer_pb.ListEntriesRequest, stream filer_pb.SeaweedFiler_ListEntriesServer) error {
+	limit := int(req.Limit)
+	if limit == 0 {
+		limit = 1000
+	}
+	sent := 0
+	for _, e := range f.entries {
+		if e.Name < req.StartFromFileName || (e.Name == req.StartFromFileName && !req.InclusiveStartFrom) {
+			continue
+		}
+		if sent == limit {
+			break
+		}
+		if err := stream.Send(&filer_pb.ListEntriesResponse{Entry: e}); err != nil {
+			return err
+		}
+		sent++
+	}
+	return nil
+}
+
+func TestReadOffsetRangeScansPastTheDefaultPage(t *testing.T) {
+	filer := &listingFiler{}
+	for i := int64(0); i < 2500; i++ {
+		filer.entries = append(filer.entries, &filer_pb.Entry{Name: fmt.Sprintf("2026-11-30-00-00-%06d", i), Extended: rangeAttrs(i*10, i*10+9)})
+	}
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := grpc.NewServer()
+	filer_pb.RegisterSeaweedFilerServer(server, filer)
+	go server.Serve(listener)
+	defer server.Stop()
+	conn, err := grpc.NewClient(listener.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	earliest, hwm, err := ReadOffsetRange(context.Background(), filer_pb.NewSeaweedFilerClient(conn), "/topics/test/t/v1/0000-2520")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if earliest != 0 || hwm != 25000 {
+		t.Fatalf("ReadOffsetRange = %d, %d; want 0, 25000", earliest, hwm)
 	}
 }

@@ -24,24 +24,33 @@ func (b *MessageQueueBroker) AssignTopicPartitions(c context.Context, request *m
 		t := topic.FromPbTopic(request.Topic)
 		partition := topic.FromPbPartition(assignment.Partition)
 		b.accessLock.Lock()
+		localPartition := b.localTopicManager.GetLocalPartition(t, partition)
+		for !request.IsDraining && localPartition == nil && b.localTopicManager.RetiringPartition(t, partition) != nil {
+			// its flush takes accessLock, so wait without it
+			b.accessLock.Unlock()
+			if err := b.localTopicManager.WaitRetired(c, t, partition); err != nil {
+				return nil, status.FromContextError(err).Err()
+			}
+			b.accessLock.Lock()
+			localPartition = b.localTopicManager.GetLocalPartition(t, partition)
+		}
 		if request.IsDraining {
 			// TODO drain existing topic partition subscriptions
-			b.localTopicManager.RemoveLocalPartition(t, b.localTopicManager.GetLocalPartition(t, partition))
+			b.localTopicManager.RemoveLocalPartition(t, localPartition)
 		} else {
-			existing := b.localTopicManager.GetLocalPartition(t, partition)
-			for b.retireStaleLeader(t, existing, assignment.Epoch) {
-				existing = b.localTopicManager.GetLocalPartition(t, partition)
+			for b.retireStaleLeader(t, localPartition, assignment.Epoch) {
+				localPartition = b.localTopicManager.GetLocalPartition(t, partition)
 			}
 			// checked after the reload, which can wait out a Shutdown that starts meanwhile
 			if b.localTopicManager.IsStopping() {
 				b.accessLock.Unlock()
 				return nil, status.Errorf(codes.Unavailable, "broker %s is stopping", b.option.BrokerAddress())
 			}
-			if existing == nil {
+			if localPartition == nil {
 				localPartition, genErr := b.newLeaderPartition(t, partition, assignment.Epoch)
 				if genErr != nil {
 					b.accessLock.Unlock()
-					return nil, genErr
+					return nil, status.Errorf(codes.Unavailable, "%v", genErr)
 				}
 				if !b.localTopicManager.AddLocalPartition(t, localPartition) {
 					localPartition.Shutdown()

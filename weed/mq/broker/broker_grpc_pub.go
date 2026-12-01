@@ -198,16 +198,7 @@ func (b *MessageQueueBroker) PublishMessage(stream mq_pb.SeaweedMessaging_Publis
 			return stream.Send(response)
 		}
 
-		// Send to the local partition with offset assignment
-		t, p := topic.FromPbTopic(initMessage.Topic), topic.FromPbPartition(initMessage.Partition)
-
-		// Create offset assignment function for this partition
-		assignOffsetFn := func() (int64, error) {
-			return b.offsetManager.AssignOffset(t, p)
-		}
-
-		// Use offset-aware publishing
-		assignedOffset, err := localTopicPartition.PublishWithOffset(dataMessage, assignOffsetFn)
+		assignedOffset, err := localTopicPartition.PublishWithOffset(dataMessage)
 		if err != nil {
 			return fmt.Errorf("topic %v partition %v publish error: %w", initMessage.Topic, initMessage.Partition, err)
 		}

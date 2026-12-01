@@ -60,8 +60,9 @@ func TestBufferQueryability(t *testing.T) {
 		t.Fatal("ReadFromBuffer returned nil buffer - data should be queryable immediately")
 	}
 
-	if batchIndex != 1 {
-		t.Errorf("Expected batchIndex=1, got %d", batchIndex)
+	// batchIndex is the next offset, one past the entry's
+	if batchIndex != 2 {
+		t.Errorf("Expected batchIndex=2, got %d", batchIndex)
 	}
 
 	// Verify we can read the data back
@@ -141,8 +142,8 @@ func TestMultipleEntriesQueryability(t *testing.T) {
 		t.Fatal("ReadFromBuffer returned nil buffer")
 	}
 
-	if batchIndex != 3 {
-		t.Errorf("Expected batchIndex=3, got %d", batchIndex)
+	if batchIndex != 4 {
+		t.Errorf("Expected batchIndex=4, got %d", batchIndex)
 	}
 
 	// Count entries in buffer

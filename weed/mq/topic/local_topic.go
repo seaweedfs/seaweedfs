@@ -34,12 +34,16 @@ func (localTopic *LocalTopic) findPartition(partition Partition) *LocalPartition
 	glog.V(4).Infof("No matching partition found for %s", partition.String())
 	return nil
 }
-func (localTopic *LocalTopic) removePartition(p *LocalPartition) bool {
+
+// removePartition takes p itself out of the list, not a copy that replaced it.
+// markRetiring runs first under the same lock, so a lookup finds p either listed
+// or retiring.
+func (localTopic *LocalTopic) removePartition(p *LocalPartition, markRetiring func()) bool {
 	localTopic.partitionLock.Lock()
 	defer localTopic.partitionLock.Unlock()
-
 	for i, localPartition := range localTopic.Partitions {
 		if localPartition == p {
+			markRetiring()
 			localTopic.Partitions = append(localTopic.Partitions[:i], localTopic.Partitions[i+1:]...)
 			return true
 		}

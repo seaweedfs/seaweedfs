@@ -1,6 +1,11 @@
 package topic
 
 import (
+	"context"
+	"errors"
+	"runtime"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -187,8 +192,60 @@ func TestPartitionShutdownTwiceWithSubscriber(t *testing.T) {
 	p.Shutdown()
 }
 
-// A client of a replaced copy removing that copy on its way out leaves the
-// replacement registered.
+// A replacement partition seeds its offsets from disk, so it must wait for the
+// retired one's last flush to land.
+func TestWaitRetiredWaitsForTheLastFlush(t *testing.T) {
+	manager := NewLocalTopicManager()
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	t.Cleanup(func() { releaseOnce.Do(func() { close(release) }) })
+	var flushed atomic.Bool
+	flushFn := func(_ *log_buffer.LogBuffer, _, _ time.Time, _ []byte, _, _ int64) {
+		<-release
+		flushed.Store(true)
+	}
+	tp := NewTopic("test", "moved")
+	partition := Partition{RingSize: 2520, RangeStart: 0, RangeStop: 2520}
+	p := NewLocalPartition(partition, 3600, flushFn, nil)
+	manager.AddLocalPartition(tp, p)
+	if err := p.LogBuffer.AddDataToBuffer([]byte("k"), []byte("v"), time.Now().UnixNano()); err != nil {
+		t.Fatal(err)
+	}
+	manager.RemoveLocalPartition(tp, p)
+	if manager.RetiringPartition(tp, partition) == nil {
+		t.Fatal("a just retired partition should be pending")
+	}
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := manager.WaitRetired(cancelled, tp, partition); !errors.Is(err, context.Canceled) {
+		t.Fatalf("WaitRetired with a cancelled context returned %v", err)
+	}
+	if manager.RetiringPartition(tp, partition) == nil {
+		t.Fatal("a cancelled wait dropped the pending retirement")
+	}
+	before := runtime.NumGoroutine()
+	for i := 0; i < 100; i++ {
+		manager.WaitRetired(cancelled, tp, partition)
+	}
+	if left := runtime.NumGoroutine() - before; left > 10 {
+		t.Fatalf("cancelled waits left %d goroutines behind", left)
+	}
+
+	releaseOnce.Do(func() { close(release) })
+	if err := manager.WaitRetired(context.Background(), tp, partition); err != nil {
+		t.Fatal(err)
+	}
+
+	if !flushed.Load() {
+		t.Fatal("WaitRetired returned before the last flush")
+	}
+	if manager.RetiringPartition(tp, partition) != nil {
+		t.Fatal("still pending after WaitRetired")
+	}
+}
+
+// A client of a replaced copy removing it on its way out leaves the replacement
+// listed.
 func TestRemovingAReplacedPartitionKeepsTheReplacement(t *testing.T) {
 	manager := NewLocalTopicManager()
 	tp := NewTopic("test", "replaced")
@@ -198,6 +255,7 @@ func TestRemovingAReplacedPartitionKeepsTheReplacement(t *testing.T) {
 	if !manager.RemoveLocalPartition(tp, old) {
 		t.Fatal("partition not removed")
 	}
+	manager.WaitRetired(context.Background(), tp, partition)
 	replacement := NewLocalPartition(partition, 3600, nil, nil)
 	defer replacement.Shutdown()
 	manager.AddLocalPartition(tp, replacement)
@@ -207,5 +265,8 @@ func TestRemovingAReplacedPartitionKeepsTheReplacement(t *testing.T) {
 	}
 	if manager.GetLocalPartition(tp, partition) != replacement {
 		t.Error("the replaced copy's removal took its replacement")
+	}
+	if manager.RetiringPartition(tp, partition) != nil {
+		t.Error("the replacement is pending retirement")
 	}
 }

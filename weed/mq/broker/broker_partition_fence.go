@@ -38,7 +38,10 @@ func (b *MessageQueueBroker) newLeaderPartition(t topic.Topic, partition topic.P
 	}
 	localPartition := topic.NewLocalPartition(partition, b.option.LogFlushInterval, b.genLogFlushFunc(t, partition, fence), logstore.GenMergedReadFunc(b, t, partition))
 	localPartition.Fence = fence
-	b.initializePartitionOffsetFromExistingData(localPartition, t, partition)
+	if err := b.initializePartitionOffsetFromExistingData(localPartition, t, partition); err != nil {
+		localPartition.Shutdown()
+		return nil, err
+	}
 	return localPartition, nil
 }
 
