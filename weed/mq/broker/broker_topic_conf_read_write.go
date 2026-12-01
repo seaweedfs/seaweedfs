@@ -138,10 +138,8 @@ func (b *MessageQueueBroker) doGetOrGenLocalPartition(t topic.Topic, partition t
 	defer b.accessLock.Unlock()
 
 	localPartition = b.localTopicManager.GetLocalPartition(t, partition)
-	if localPartition != nil && localPartition.IsFenced() {
-		// another broker took it; this broker may lead it again at a newer epoch
-		b.localTopicManager.RemoveLocalPartition(t, partition)
-		localPartition = nil
+	for b.retireStaleLeader(t, localPartition, b.assignedLeaderEpoch(partition, conf)) {
+		localPartition = b.localTopicManager.GetLocalPartition(t, partition)
 	}
 	if localPartition == nil {
 		localPartition, isGenerated, err = b.genLocalPartitionFromFiler(t, partition, conf)
@@ -150,6 +148,17 @@ func (b *MessageQueueBroker) doGetOrGenLocalPartition(t topic.Topic, partition t
 		}
 	}
 	return localPartition, isGenerated, nil
+}
+
+// assignedLeaderEpoch is the epoch of conf's assignment making this broker the
+// partition's leader, or 0 if conf names another leader.
+func (b *MessageQueueBroker) assignedLeaderEpoch(partition topic.Partition, conf *mq_pb.ConfigureTopicResponse) int64 {
+	for _, assignment := range conf.BrokerPartitionAssignments {
+		if pb.ServerAddress(assignment.LeaderBroker).Equals(b.option.BrokerAddress()) && partition.LogicalEquals(topic.FromPbPartition(assignment.Partition)) {
+			return assignment.Epoch
+		}
+	}
+	return 0
 }
 
 func (b *MessageQueueBroker) genLocalPartitionFromFiler(t topic.Topic, partition topic.Partition, conf *mq_pb.ConfigureTopicResponse) (localPartition *topic.LocalPartition, isGenerated bool, err error) {

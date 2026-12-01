@@ -334,3 +334,53 @@ func TestReassignedLeaderReplacesItsFencedPartition(t *testing.T) {
 		t.Fatalf("fence at epoch %d, want 3", epoch)
 	}
 }
+
+// A copy loaded under an older epoch is reloaded even before a refused flush
+// marks its fence lost, so it does not take publishes its next flush would drop.
+// Its last flush lands first, under its own fence, before the reload reads the files.
+func TestReassignmentReloadsAnOlderEpoch(t *testing.T) {
+	f, b := newFencingFiler(t)
+	old, _ := newFencedPartition(t, b)
+	if err := old.Publish(&mq_pb.DataMessage{Key: []byte("k"), Value: []byte("v"), TsNs: time.Now().UnixNano()}); err != nil {
+		t.Fatal(err)
+	}
+	assign := func(epoch int64) *topic.LocalPartition {
+		t.Helper()
+		if _, err := b.AssignTopicPartitions(context.Background(), &mq_pb.AssignTopicPartitionsRequest{
+			Topic:                      fenceTestTopic.ToPbTopic(),
+			BrokerPartitionAssignments: []*mq_pb.BrokerPartitionAssignment{{Partition: fenceTestPartition.ToPbPartition(), Epoch: epoch}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		current := b.localTopicManager.GetLocalPartition(fenceTestTopic, fenceTestPartition)
+		t.Cleanup(current.LogBuffer.ShutdownLogBuffer)
+		return current
+	}
+	if assign(1) != old {
+		t.Fatal("reloaded at the epoch it holds")
+	}
+	reloaded := assign(2)
+	if reloaded == old || reloaded.Fence.Epoch != 2 {
+		t.Fatalf("serving fence %+v after an assignment at epoch 2", reloaded.Fence)
+	}
+	txns := f.transactions()
+	if len(txns) != 3 || !strings.HasPrefix(txns[1].Mutations[0].Entry.Name, "20") || txns[2].Mutations[0].Entry.Name != topic.PartitionFenceName {
+		t.Errorf("%d transactions, want the old copy's last window before the new fence", len(txns))
+	}
+}
+
+func TestLookupReloadsAnOlderEpoch(t *testing.T) {
+	_, b := newFencingFiler(t)
+	old, _ := newFencedPartition(t, b)
+	conf := &mq_pb.ConfigureTopicResponse{BrokerPartitionAssignments: []*mq_pb.BrokerPartitionAssignment{
+		{Partition: fenceTestPartition.ToPbPartition(), LeaderBroker: "127.0.0.1:17777", Epoch: 2},
+	}}
+	current, _, err := b.doGetOrGenLocalPartition(fenceTestTopic, fenceTestPartition, conf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(current.LogBuffer.ShutdownLogBuffer)
+	if current == old || current.Fence.Epoch != 2 {
+		t.Errorf("serving fence %+v", current.Fence)
+	}
+}

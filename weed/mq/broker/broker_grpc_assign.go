@@ -32,11 +32,11 @@ func (b *MessageQueueBroker) AssignTopicPartitions(c context.Context, request *m
 				b.accessLock.Unlock()
 				return nil, status.Errorf(codes.Unavailable, "broker %s is stopping", b.option.BrokerAddress())
 			}
-			if existing := b.localTopicManager.GetLocalPartition(t, partition); existing != nil && existing.IsFenced() {
-				// another broker took it; lead it again under this assignment's epoch
-				b.localTopicManager.RemoveLocalPartition(t, partition)
+			existing := b.localTopicManager.GetLocalPartition(t, partition)
+			for b.retireStaleLeader(t, existing, assignment.Epoch) {
+				existing = b.localTopicManager.GetLocalPartition(t, partition)
 			}
-			if b.localTopicManager.GetLocalPartition(t, partition) == nil {
+			if existing == nil {
 				localPartition, genErr := b.newLeaderPartition(t, partition, assignment.Epoch)
 				if genErr != nil {
 					b.accessLock.Unlock()

@@ -102,7 +102,24 @@ func (b *MessageQueueBroker) takePartitionFence(ctx context.Context, t topic.Top
 		return nil, err
 	}
 	glog.V(0).Infof("broker %s took fence %s at epoch %d", self, fencePath, epoch)
-	return &topic.PartitionFence{Path: string(fencePath), Token: token}, nil
+	return &topic.PartitionFence{Path: string(fencePath), Epoch: epoch, Token: token}, nil
+}
+
+// retireStaleLeader retires p if it lost its fence or holds it for an older
+// leadership than epoch, so the partition reloads from its files under a new
+// fence. The caller holds accessLock; it is released while p's last flush lands,
+// because the flush takes it, so the caller must look the partition up again.
+func (b *MessageQueueBroker) retireStaleLeader(t topic.Topic, p *topic.LocalPartition, epoch int64) bool {
+	if p == nil || p.Fence == nil || (!p.Fence.IsLost() && p.Fence.Epoch >= epoch) {
+		return false
+	}
+	if !b.localTopicManager.RemoveLocalPartition(t, p.Partition) {
+		return false
+	}
+	b.accessLock.Unlock()
+	p.LogBuffer.WaitForShutdown()
+	b.accessLock.Lock()
+	return true
 }
 
 // fenceTokenCondition holds while the fence entry is still the one written with token.

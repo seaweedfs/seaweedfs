@@ -10,6 +10,7 @@ const PartitionFenceName = ".fence"
 // PartitionFence is the fence this broker stored; every write requires its token unchanged.
 type PartitionFence struct {
 	Path  string
+	Epoch int64
 	Token string
 	lost  atomic.Bool
 }
