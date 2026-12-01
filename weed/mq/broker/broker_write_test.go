@@ -159,6 +159,39 @@ func TestFlushWritesOneFencedFilePerWindow(t *testing.T) {
 	}
 }
 
+// A failure the filer recorded is replayed for its request id, so the retry runs
+// the same write under a new one.
+func TestFlushRetriesARecordedFailureUnderANewRequestId(t *testing.T) {
+	f, b := newFencingFiler(t)
+	localPartition, flush := newFencedPartition(t, b)
+	f.mu.Lock()
+	f.failMutations = 1
+	f.mu.Unlock()
+
+	start := time.Date(2026, 11, 30, 10, 0, 5, 0, time.UTC)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		flush(localPartition.LogBuffer, start, start.Add(time.Second), []byte("data"), 0, 9)
+	}()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("flush kept replaying the recorded failure")
+	}
+
+	txns := f.transactions()[1:]
+	if len(txns) != 2 || txns[0].RequestId == txns[1].RequestId {
+		t.Fatalf("%d flush transactions, want a retry under a new request id", len(txns))
+	}
+	if f.entry(topic.PartitionDir(fenceTestTopic, fenceTestPartition)+"/2026-11-30-10-00-05.00000000000000000000") == nil {
+		t.Error("the window was not written after the store recovered")
+	}
+	if n := f.uploads.Load(); n != 1 {
+		t.Errorf("%d uploads, want 1", n)
+	}
+}
+
 // Once another broker takes the fence, the flush stops at the first refusal and
 // the partition stops serving; later windows are dropped without an upload.
 func TestFlushStopsWhenTheFenceIsTaken(t *testing.T) {

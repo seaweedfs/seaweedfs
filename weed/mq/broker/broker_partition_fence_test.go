@@ -35,6 +35,8 @@ type fencingFiler struct {
 	outcome map[string]*filer_pb.ObjectTransactionResponse
 	// applies the next transactions but answers with an error, like a lost response
 	dropResponses int
+	// records a mutation failure for the next transactions, as a store error does
+	failMutations int
 	// runs under the lock before a transaction applies, to interleave another writer
 	beforeApply func()
 	volume      *httptest.Server
@@ -60,7 +62,12 @@ func (f *fencingFiler) ObjectTransaction(_ context.Context, req *filer_pb.Object
 		if f.beforeApply != nil {
 			f.beforeApply()
 		}
-		resp = f.apply(req)
+		if f.failMutations > 0 {
+			f.failMutations--
+			resp = &filer_pb.ObjectTransactionResponse{Error: "mutation 0: store unavailable"}
+		} else {
+			resp = f.apply(req)
+		}
 		f.outcome[req.RequestId] = resp
 	}
 	if f.dropResponses > 0 {

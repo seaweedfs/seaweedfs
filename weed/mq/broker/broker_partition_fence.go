@@ -18,7 +18,11 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
-var errFenceLost = errors.New("partition fence is held by another broker")
+var (
+	errFenceLost = errors.New("partition fence is held by another broker")
+	// the filer recorded this failure under the request id, so a retry of that id replays it
+	errTransactionFailed = errors.New("transaction failed")
+)
 
 // newLeaderPartition takes the partition's fence for epoch before anything reads
 // the partition's files, so a previous leader can no longer add to them.
@@ -120,7 +124,7 @@ func (b *MessageQueueBroker) fencedTransaction(ctx context.Context, fencePath st
 		return fmt.Errorf("%s: %w", fencePath, errFenceLost)
 	}
 	if resp.Error != "" {
-		return fmt.Errorf("transaction on %s: %s", fencePath, resp.Error)
+		return fmt.Errorf("transaction on %s: %s: %w", fencePath, resp.Error, errTransactionFailed)
 	}
 	return nil
 }

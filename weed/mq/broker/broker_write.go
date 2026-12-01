@@ -78,7 +78,12 @@ func (b *MessageQueueBroker) writeLogFile(ctx context.Context, fence *topic.Part
 	mutation := &filer_pb.ObjectMutation{Type: filer_pb.ObjectMutation_PUT, Directory: dir, Entry: entry}
 	requestId := uuid.NewString()
 	err := retryLogWrite(ctx, targetFile, func() error {
-		return b.fencedTransaction(ctx, fence.Path, condition, requestId, mutation)
+		err := b.fencedTransaction(ctx, fence.Path, condition, requestId, mutation)
+		if errors.Is(err, errTransactionFailed) {
+			// putting the same entry again is harmless, so run it anew rather than replay the failure
+			requestId = uuid.NewString()
+		}
+		return err
 	})
 	if errors.Is(err, errFenceLost) {
 		fence.MarkLost()
