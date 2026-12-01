@@ -36,6 +36,15 @@ type ObservationStore struct {
 	revision     uint64
 	onMutation   func()
 
+	// volServers: the servers reporting a slot of each volume (a volume
+	// two servers report is ordered by timestamps in a build).
+	volServers map[string]map[string]struct{}
+	// deadlines: each server's next expiry (lazily replaced: deadlineSeq);
+	// graceSeen: the pending grace's end was reported (observation_changes.go).
+	deadlines   deadlineHeap
+	deadlineSeq map[string]uint64
+	graceSeen   bool
+
 	// supersededCount counts slot reports that were dropped because a
 	// newer ObservedAt was stored for that server/volume/replica slot.
 	// Diagnostic only — PCDD-DELAYED-HB-001 evidence
@@ -377,9 +386,22 @@ func (s *ObservationStore) ingest(obs Observation) ([]SlotHealthTransition, erro
 			obs.ObservedAt, obs.ExpiresAt, obs.Server = prev.ObservedAt, prev.ExpiresAt, prev.Server
 		}
 	}
+	now := s.now()
+	// A deadline passed since the last build is a change too (the build a
+	// heartbeat wakes then sees the expiry, as before).
+	changed := s.expireDueLocked(now)
+	if s.buildReadsChangedLocked(prev, hadPrev, obs, now) {
+		changed = true
+	}
+	s.indexServerLocked(obs.ServerID, prev.Slots, obs.Slots)
+	s.scheduleLocked(obs.ServerID, obs, now)
 	s.observations[obs.ServerID] = obs
 	s.revision++
-	fn = s.onMutation
+	if changed {
+		// A heartbeat that refreshes only timestamps wakes no rebuild: its
+		// expiry is a deadline (NextDeadline) the host wakes at.
+		fn = s.onMutation
+	}
 	s.mu.Unlock()
 
 	if fn != nil {
@@ -561,6 +583,10 @@ func (s *ObservationStore) GC(retain time.Duration) int {
 	for id, obs := range s.observations {
 		if now.Sub(obs.ObservedAt) > retain {
 			delete(s.observations, id)
+			s.indexServerLocked(id, obs.Slots, nil)
+			if s.deadlineSeq != nil {
+				s.deadlineSeq[id]++ // its pending deadline is void
+			}
 			removed++
 		}
 	}

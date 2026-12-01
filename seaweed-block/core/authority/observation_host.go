@@ -116,6 +116,11 @@ func NewObservationHost(cfg ObservationHostConfig) *ObservationHost {
 	return h
 }
 
+// Wake asks for a rebuild: a change a build reads that no heartbeat
+// carries (a published authority line, a topology change). Non-blocking;
+// wakes coalesce.
+func (h *ObservationHost) Wake() { h.signalRebuild() }
+
 // Store returns the underlying store. Exposed for tests and for
 // downstream diagnosis; the host does not expect external code
 // to manipulate it beyond Ingest.
@@ -221,14 +226,40 @@ func (h *ObservationHost) run(ctx context.Context) {
 	h.rebuildOnce()
 
 	for {
+		// A heartbeat that refreshes only timestamps wakes nothing; what
+		// changes with time (an expiry, the pending grace's end) wakes the
+		// loop at its deadline.
+		var deadlineC <-chan time.Time
+		var timer *time.Timer
+		if at := h.store.NextDeadline(); !at.IsZero() {
+			d := at.Sub(h.store.now())
+			if d < 10*time.Millisecond {
+				d = 10 * time.Millisecond
+			}
+			timer = time.NewTimer(d)
+			deadlineC = timer.C
+		}
+		stopTimer := func() {
+			if timer != nil {
+				timer.Stop()
+			}
+		}
 		select {
 		case <-ctx.Done():
+			stopTimer()
 			return
 		case <-h.stop:
+			stopTimer()
 			return
 		case <-h.wake:
+			stopTimer()
 			h.rebuildOnce()
+		case <-deadlineC:
+			if h.store.ExpireDue() {
+				h.rebuildOnce()
+			}
 		case <-gcC:
+			stopTimer()
 			h.store.GC(h.gcRetain)
 			// GC may have set the mutation flag; that is OK — the
 			// next iteration will pick up the wake.

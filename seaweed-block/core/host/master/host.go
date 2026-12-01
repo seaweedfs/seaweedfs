@@ -298,6 +298,9 @@ func New(cfg Config) (*Host, error) {
 		Sink:      sink,
 		Reader:    boot.Publisher,
 	})
+	// A published line changes what the observation build reads, and no
+	// heartbeat carries it: it wakes the build.
+	boot.Publisher.SetLineChangeHook(func(string) { obs.Wake() })
 	// An ask built outside the controller (a heal, a planned or workspace
 	// move, an operator's request) is issued for the process its target
 	// reports now.

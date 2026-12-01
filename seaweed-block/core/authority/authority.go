@@ -124,6 +124,9 @@ type Publisher struct {
 	// (SetIncarnationSource); its own lock, never taken under mu.
 	incarnationMu sync.RWMutex
 	incarnationOf func(volumeID, replicaID, dataAddr, ctrlAddr string) string
+	// lineChanged is told the volume of every published line (the
+	// observation build reads lines, and no heartbeat carries them).
+	lineChanged func(volumeID string)
 
 	mu    sync.Mutex
 	state map[subKey]assignmentState
@@ -480,6 +483,14 @@ func (p *Publisher) SetIncarnationSource(of func(volumeID, replicaID, dataAddr, 
 	p.incarnationMu.Unlock()
 }
 
+// SetLineChangeHook registers fn, told the volume of every published line
+// after the publication (outside the publisher's lock). nil removes it.
+func (p *Publisher) SetLineChangeHook(fn func(volumeID string)) {
+	p.incarnationMu.Lock()
+	p.lineChanged = fn
+	p.incarnationMu.Unlock()
+}
+
 func (p *Publisher) apply(ask AssignmentAsk) error {
 	if p.publicationAdmission != nil {
 		return p.publicationAdmission(ask, func() error { return p.applyWithWorkspaceMove(ask, nil) })
@@ -750,6 +761,12 @@ func (p *Publisher) applyWithWorkspaceMove(ask AssignmentAsk, grant *workspaceGr
 	}
 	if p.observer != nil {
 		safeInvokePublishObserver(p.observer, PublishEvent{Info: next, Ask: ask})
+	}
+	p.incarnationMu.RLock()
+	changed := p.lineChanged
+	p.incarnationMu.RUnlock()
+	if changed != nil {
+		changed(ask.VolumeID)
 	}
 	return nil
 }
