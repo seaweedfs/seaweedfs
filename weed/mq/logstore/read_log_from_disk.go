@@ -5,7 +5,9 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math"
+	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
@@ -18,8 +20,49 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
+// logFileIndexStride is how many log files one logFileIndex mark stands for.
+const logFileIndexStride = 64
+
+// logFileIndex marks every logFileIndexStride-th log file name of a partition, so a
+// read can list from near its position instead of from the first file.
+type logFileIndex struct {
+	sync.Mutex
+	marks    []string
+	lastName string
+	unmarked int
+}
+
+// add records log file names in listing order, as listed from a mark or from the start.
+func (x *logFileIndex) add(names []string) {
+	x.Lock()
+	defer x.Unlock()
+	for _, name := range names {
+		if name <= x.lastName {
+			continue
+		}
+		if len(x.marks) == 0 || x.unmarked >= logFileIndexStride-1 {
+			x.marks = append(x.marks, name)
+			x.unmarked = 0
+		} else {
+			x.unmarked++
+		}
+		x.lastName = name
+	}
+}
+
+// markBefore is the last marked name sorting before name, or "" for the start.
+func (x *logFileIndex) markBefore(name string) string {
+	x.Lock()
+	defer x.Unlock()
+	if i := sort.SearchStrings(x.marks, name); i > 0 {
+		return x.marks[i-1]
+	}
+	return ""
+}
+
 func GenLogOnDiskReadFunc(filerClient filer_pb.FilerClient, t topic.Topic, p topic.Partition) log_buffer.LogReadFromDiskFuncType {
 	partitionDir := topic.PartitionDir(t, p)
+	index := &logFileIndex{}
 
 	// Create a small cache for recently-read file chunks (3 files, 60s TTL)
 	// This significantly reduces Filer load when multiple consumers are catching up
@@ -158,7 +201,8 @@ func GenLogOnDiskReadFunc(filerClient filer_pb.FilerClient, t topic.Topic, p top
 	}
 
 	return func(startPosition log_buffer.MessagePosition, stopTsNs int64, eachLogEntryFn log_buffer.EachLogEntryFuncType) (lastReadPosition log_buffer.MessagePosition, isDone bool, err error) {
-		startFileName := startPosition.Time.UTC().Format(topic.TIME_FORMAT)
+		resumeFileName := startPosition.Time.UTC().Format(topic.TIME_FORMAT)
+		startFileName := index.markBefore(resumeFileName)
 		startTsNs := startPosition.Time.UnixNano()
 		stopTime := time.Unix(0, stopTsNs)
 		var processedTsNs int64
@@ -179,6 +223,8 @@ func GenLogOnDiskReadFunc(filerClient filer_pb.FilerClient, t topic.Topic, p top
 		// Then use binary search to find the right file, and skip files that don't contain the offset
 		var candidateFiles []*filer_pb.Entry
 		var foundStartFile bool
+		var listedNames []string
+		var beforeResume *filer_pb.Entry
 
 		err = filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
 			// First pass: collect all relevant files with their metadata
@@ -194,6 +240,7 @@ func GenLogOnDiskReadFunc(filerClient filer_pb.FilerClient, t topic.Topic, p top
 				if strings.HasSuffix(entry.Name, ".offset") {
 					return nil
 				}
+				listedNames = append(listedNames, entry.Name)
 				if stopTsNs != 0 && topic.LogFileTimePrefix(entry.Name) > stopTime.UTC().Format(topic.TIME_FORMAT) {
 					return nil
 				}
@@ -219,16 +266,13 @@ func GenLogOnDiskReadFunc(filerClient filer_pb.FilerClient, t topic.Topic, p top
 						}
 					}
 					// If file doesn't have offset metadata, include it (might be old format)
-				} else {
-					// Timestamp-based filtering
-					topicName := t.Name
-					if dotIndex := strings.LastIndex(topicName, "."); dotIndex != -1 {
-						topicName = topicName[dotIndex+1:]
-					}
-					isSystemTopic := strings.HasPrefix(topicName, "_")
-					if !isSystemTopic && startPosition.Time.Unix() > 86400 && entry.Name < startPosition.Time.UTC().Format(topic.TIME_FORMAT) {
-						return nil
-					}
+				} else if entry.Name < resumeFileName {
+					// of the files started before the resume second, only the last can still hold it
+					beforeResume = entry
+					return nil
+				} else if beforeResume != nil {
+					candidateFiles = append(candidateFiles, beforeResume)
+					beforeResume = nil
 				}
 
 				// Add file to candidates for processing
@@ -243,6 +287,10 @@ func GenLogOnDiskReadFunc(filerClient filer_pb.FilerClient, t topic.Topic, p top
 			glog.Errorf("failed to list directory %s: %v", partitionDir, err)
 			return
 		}
+		if beforeResume != nil {
+			candidateFiles = append(candidateFiles, beforeResume)
+		}
+		index.add(listedNames)
 
 		glog.V(2).Infof("found %d candidate files for topic=%s partition=%s offset=%d",
 			len(candidateFiles), t.Name, p, startOffset)
