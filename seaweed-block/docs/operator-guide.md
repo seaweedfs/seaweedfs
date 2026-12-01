@@ -268,6 +268,11 @@ are its only SeaweedFS flags. Run SeaweedFS on a trusted network; mTLS covers th
   host for all holders together. With no finite cgroup v2 limit the default is
   256 MiB. An explicit `GOMEMLIMIT` is preserved; `--memory-limit-mib` takes
   precedence over both it and cgroup detection (`0` preserves the runtime limit).
+  Automatic sizing requires the cgroup v2 memory controller. On cgroup v1,
+  or a hybrid hierarchy without v2 `memory.max`, set `--memory-limit-mib`
+  explicitly for a large volume; otherwise it receives the 256 MiB fallback.
+  An unreadable or malformed cgroup limit refuses startup with a diagnostic;
+  an explicit memory flag or `GOMEMLIMIT` bypasses this detection.
   Inspect `Memory.SoftLimitBytes` on the holder's status for the value in force.
 - **Measured throughput on one host** (three runs; 16 cores, 23.2 GiB RAM, one consumer NVMe drive, fsync on every
   volume):
