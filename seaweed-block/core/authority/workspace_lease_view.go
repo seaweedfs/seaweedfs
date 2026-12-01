@@ -298,7 +298,8 @@ func (p *Publisher) RenewWorkspaceLease(ctx context.Context, volume, holder stri
 // firstWorkspaceGrant creates a lease synchronously under p.mu (one write per
 // assignment epoch) for an epoch that has none: a move issue already started
 // its holder's lease. A host whose first renewal fails does not fence: it has
-// no deadline yet and retries. The durable horizon starts at now+1.5*TTL.
+// no deadline yet and retries. The record's ExpiresAtNS is now+1.5*TTL, the
+// form v1.0.x reads; this process's deadline is now+TTL.
 func (p *Publisher) firstWorkspaceGrant(ctx context.Context, volume, holder string, epoch uint64) (WorkspaceLease, error) {
 	p.beforeWorkspaceGrantLock("first grant")
 	p.mu.Lock()
@@ -395,7 +396,6 @@ func (p *Publisher) regrantWorkspaceLease(ctx context.Context, volume, holder st
 func (p *Publisher) newWorkspaceLease(holder string, epoch uint64, now time.Time) (*WorkspaceLease, time.Time) {
 	return &WorkspaceLease{ReplicaID: holder, Epoch: epoch, ExpiresAtNS: now.Add(p.workspaceTTL + p.workspaceTTL/2).UnixNano(), MaxClockSkewNS: int64(p.workspaceSkew(nil))}, now.Add(p.workspaceTTL)
 }
-
 
 // LeaseBarrierError is an expired re-grant refused because the forced-move
 // barrier has not passed. Until is when it passes (master wall time) and

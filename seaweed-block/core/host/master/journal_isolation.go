@@ -13,8 +13,8 @@ import (
 
 // journalIsolation tracks nodes whose durable root shares the authority
 // store's file system. On one ext4 file system every fsync goes through one
-// jbd2 journal: a volume's WAL fsync storm delays the authority journal's
-// lease extensions, grants clamp to the durable horizon and leases run out.
+// jbd2 journal: a volume's WAL fsync storm delays every authority write
+// (grants, moves, revocations) behind it.
 //
 // The colocated set is the latest heartbeat fact per server (memory only): a
 // node that moves its durable root off the store's file system leaves the set
