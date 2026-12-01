@@ -3,7 +3,9 @@ package weed_server
 import (
 	"context"
 	"errors"
+	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -85,15 +87,17 @@ func TestLookupFenceNotAboveAConcurrentExpiryDelete(t *testing.T) {
 	}
 }
 
-// slowMissingRemoteClient answers every stat after a delay with not found.
-type slowMissingRemoteClient struct {
+// gatedMissingRemoteClient holds every stat until release closes, then
+// answers not found.
+type gatedMissingRemoteClient struct {
 	remote_storage.RemoteStorageClient
-	stats atomic.Int32
+	stats   atomic.Int32
+	release chan struct{}
 }
 
-func (c *slowMissingRemoteClient) StatFile(*remote_pb.RemoteStorageLocation) (*filer_pb.RemoteEntry, error) {
+func (c *gatedMissingRemoteClient) StatFile(*remote_pb.RemoteStorageLocation) (*filer_pb.RemoteEntry, error) {
 	c.stats.Add(1)
-	time.Sleep(300 * time.Millisecond)
+	<-c.release
 	return nil, remote_storage.ErrRemoteObjectNotFound
 }
 
@@ -101,7 +105,10 @@ func (c *slowMissingRemoteClient) StatFile(*remote_pb.RemoteStorageLocation) (*f
 // share one remote stat: nothing is imported, so none needs the path to itself.
 func TestLookupsOfRemoteMissShareOneStat(t *testing.T) {
 	fs, _, _ := newRemoteMountTestServer(t)
-	client := &slowMissingRemoteClient{}
+	client := &gatedMissingRemoteClient{release: make(chan struct{})}
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(client.release) }) }
+	defer release()
 	fs.filer.BuildGuardedRemoteClient = func(context.Context, *remote_pb.RemoteConf, bool) (remote_storage.RemoteStorageClient, error) {
 		return client, nil
 	}
@@ -113,6 +120,8 @@ func TestLookupsOfRemoteMissShareOneStat(t *testing.T) {
 			errs <- err
 		}()
 	}
+	waitForLazyFetchJoiners(t, lookups-1)
+	release()
 	for i := 0; i < lookups; i++ {
 		if err := <-errs; err == nil || !strings.Contains(err.Error(), filer_pb.ErrNotFound.Error()) {
 			t.Fatalf("lookup: %v, want not found", err)
@@ -121,4 +130,24 @@ func TestLookupsOfRemoteMissShareOneStat(t *testing.T) {
 	if got := client.stats.Load(); got != 1 {
 		t.Fatalf("%d remote stats for %d concurrent lookups of one missing key, want 1", got, lookups)
 	}
+}
+
+// waitForLazyFetchJoiners returns once n goroutines wait on a remote fetch
+// another goroutine has in flight.
+func waitForLazyFetchJoiners(t *testing.T, n int) {
+	t.Helper()
+	buf := make([]byte, 4<<20)
+	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
+		joined := 0
+		for _, g := range strings.Split(string(buf[:runtime.Stack(buf, true)]), "\n\n") {
+			header, _, _ := strings.Cut(g, "\n")
+			if strings.Contains(header, "[sync.WaitGroup.Wait") && strings.Contains(g, "(*Filer).maybeLazyFetchFromRemote(") {
+				joined++
+			}
+		}
+		if joined >= n {
+			return
+		}
+	}
+	t.Fatalf("fewer than %d lookups joined the in-flight remote stat", n)
 }
