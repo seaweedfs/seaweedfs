@@ -452,7 +452,7 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 				return s3err.ErrNone
 			}
 			var finErr error
-			dstVersionId, etag, finErr = s3a.finalizeCopyDestination(dstBucket, dstObject, dstVersioningState, updatedEntry, nil)
+			dstVersionId, etag, finErr = s3a.finalizeCopyDestination(dstBucket, dstObject, dstVersioningState, updatedEntry)
 			if finErr != nil {
 				return filerErrorToS3Error(finErr)
 			}
@@ -686,7 +686,7 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 	}, func() s3err.ErrorCode {
 		finalizeStarted = true
 		var finalizeErr error
-		dstVersionId, etag, finalizeErr = s3a.finalizeCopyDestination(dstBucket, dstObject, dstVersioningState, dstEntry, copiedChunks)
+		dstVersionId, etag, finalizeErr = s3a.finalizeCopyDestination(dstBucket, dstObject, dstVersioningState, dstEntry)
 		if finalizeErr != nil {
 			return filerErrorToS3Error(finalizeErr)
 		}
@@ -694,7 +694,8 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 	})
 	if finalizeCode != s3err.ErrNone {
 		// The lock or a precondition refused the write before any entry was
-		// attempted; a failed write reclaims the chunks inside finalize.
+		// attempted, so nothing holds the copied chunks. A failed write keeps
+		// them: it can have committed with its answer lost, or still commit.
 		if !finalizeStarted {
 			s3a.deleteCopiedChunks(copiedChunks)
 		}
@@ -798,12 +799,7 @@ func copyEntryToTarget(dst, src *filer_pb.Entry) {
 	dst.WormEnforcedAtTsNs = src.WormEnforcedAtTsNs
 }
 
-// finalizeCopyDestination writes dstEntry as the copy's destination for the
-// bucket's versioning state.
-//
-// copiedChunks are the chunks this copy wrote for dstEntry. When the write of
-// the entry fails and no entry is found holding them, they are deleted.
-func (s3a *S3ApiServer) finalizeCopyDestination(dstBucket, dstObject, dstVersioningState string, dstEntry *filer_pb.Entry, copiedChunks []*filer_pb.FileChunk) (versionId string, etag string, err error) {
+func (s3a *S3ApiServer) finalizeCopyDestination(dstBucket, dstObject, dstVersioningState string, dstEntry *filer_pb.Entry) (versionId string, etag string, err error) {
 	normalizedObject := s3_constants.NormalizeObjectKey(dstObject)
 	dstPath := util.FullPath(fmt.Sprintf("%s/%s", s3a.bucketDir(dstBucket), normalizedObject))
 	dstDir, dstName := dstPath.DirAndName()
@@ -842,7 +838,6 @@ func (s3a *S3ApiServer) finalizeCopyDestination(dstBucket, dstObject, dstVersion
 			})
 		}
 		if err != nil {
-			s3a.deleteCopiedChunksIfNotLanded(dstBucket, normalizedObject, bucketDir+"/"+normalizedObject+s3_constants.VersionsFolder, versionFileName, copiedChunks, err)
 			return "", "", err
 		}
 
@@ -874,7 +869,6 @@ func (s3a *S3ApiServer) finalizeCopyDestination(dstBucket, dstObject, dstVersion
 		if err = s3a.writeMultipartObject(owner, s3a.objectRouteKey(dstBucket, normalizedObject), dstDir, dstName, dstEntry.Chunks, func(entry *filer_pb.Entry) {
 			copyEntryToTarget(entry, dstEntry)
 		}, nil, nil, ""); err != nil {
-			s3a.deleteCopiedChunksIfNotLanded(dstBucket, normalizedObject, dstDir, dstName, copiedChunks, err)
 			return "", "", err
 		}
 
@@ -895,7 +889,6 @@ func (s3a *S3ApiServer) finalizeCopyDestination(dstBucket, dstObject, dstVersion
 		if err = s3a.writeMultipartObject(s3a.objectWriteOwner(dstBucket, normalizedObject), s3a.objectRouteKey(dstBucket, normalizedObject), dstDir, dstName, dstEntry.Chunks, func(entry *filer_pb.Entry) {
 			copyEntryToTarget(entry, dstEntry)
 		}, nil, nil, ""); err != nil {
-			s3a.deleteCopiedChunksIfNotLanded(dstBucket, normalizedObject, dstDir, dstName, copiedChunks, err)
 			return "", "", err
 		}
 
@@ -1430,7 +1423,6 @@ func (s3a *S3ApiServer) CopyObjectPartHandler(w http.ResponseWriter, r *http.Req
 		entry.Attributes = dstEntry.Attributes
 		entry.Extended = dstEntry.Extended
 	}); err != nil {
-		s3a.deleteCopiedChunksIfNotLanded(dstBucket, dstObject, uploadDir, partName, dstEntry.Chunks, err)
 		keepAlive.writeError(s3err.ErrInternalError)
 		return
 	}

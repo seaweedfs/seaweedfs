@@ -223,64 +223,29 @@ func fidsOf(chunks []*filer_pb.FileChunk) []string {
 	return fids
 }
 
-// CopyObject whose destination write fails, with no entry stored, deletes the
-// chunks it copied and still answers the write's error.
-func TestCopyObjectWriteFailureDeletesCopiedChunks(t *testing.T) {
-	volume := startFakeVolumeServer(t)
-	s3a, _, copied := copyLeakServer(t, &ambiguousPutFiler{
-		volume: volume, entries: map[string]*filer_pb.Entry{},
-		createErr: status.Error(codes.InvalidArgument, "refused"),
-	})
-	rr := httptest.NewRecorder()
-	s3a.CopyObjectHandler(rr, copyObjectRequest("/"+keepAliveSrc+"/"+keepAliveObject))
-	if rr.Code != http.StatusInternalServerError && rr.Code != http.StatusBadRequest {
-		t.Fatalf("status = %d, want the write's error; body %q", rr.Code, rr.Body.String())
-	}
-	if got := volume.deleted(); !slices.Equal(slices.Sorted(slices.Values(got)), fidsOf(copied)) {
-		t.Fatalf("deleted chunks = %v, want exactly the copied chunks %v", got, fidsOf(copied))
-	}
-}
-
-// A failed write over an older entry proves nothing about the copy's own
-// entry: another filer may hold it, newer than the one the lookup found. The
-// copied chunks stay, as putToFiler keeps its chunks when an entry exists.
-func TestCopyObjectWriteFailureOverExistingEntryKeepsCopiedChunks(t *testing.T) {
-	volume := startFakeVolumeServer(t)
-	s3a, _, _ := copyLeakServer(t, &ambiguousPutFiler{
-		volume: volume,
-		entries: map[string]*filer_pb.Entry{
-			"/buckets/" + keepAliveDst + "/" + keepAliveObject: {
-				Name:       keepAliveObject,
-				Attributes: &filer_pb.FuseAttributes{FileMode: defaultFileMode, FileSize: 1},
-			},
-		},
-		createErr: status.Error(codes.InvalidArgument, "refused"),
-	})
-	rr := httptest.NewRecorder()
-	s3a.CopyObjectHandler(rr, copyObjectRequest("/"+keepAliveSrc+"/"+keepAliveObject))
-	if rr.Code == http.StatusOK {
-		t.Fatalf("status = %d, want the write's error", rr.Code)
-	}
-	if got := volume.deleted(); len(got) != 0 {
-		t.Fatalf("deleted the copied chunks %v although an entry exists at the destination", got)
-	}
-}
-
-// A write that failed in transport may still commit after any lookup, so a
-// lookup that finds no entry proves nothing: the copied chunks stay.
-func TestCopyObjectWriteTransportFailureKeepsCopiedChunks(t *testing.T) {
-	volume := startFakeVolumeServer(t)
-	s3a, _, _ := copyLeakServer(t, &ambiguousPutFiler{
-		volume: volume, entries: map[string]*filer_pb.Entry{},
-		createErr: status.Error(codes.Unavailable, "connection reset"),
-	})
-	rr := httptest.NewRecorder()
-	s3a.CopyObjectHandler(rr, copyObjectRequest("/"+keepAliveSrc+"/"+keepAliveObject))
-	if rr.Code == http.StatusOK {
-		t.Fatalf("status = %d, want the write's error", rr.Code)
-	}
-	if got := volume.deleted(); len(got) != 0 {
-		t.Fatalf("deleted the copied chunks %v of a write whose outcome is unknown", got)
+// CopyObject whose destination write fails keeps the chunks it copied and
+// answers the write's error. The write can have committed with its answer
+// lost, or still commit (a transport failure, or a failover replay refused
+// after an ambiguous first attempt), and chunks deleted under a stored entry
+// would break the object, which is worse than the leak.
+func TestCopyObjectWriteFailureKeepsCopiedChunks(t *testing.T) {
+	for _, createErr := range []error{
+		status.Error(codes.InvalidArgument, "refused"),
+		status.Error(codes.Unavailable, "connection reset"),
+	} {
+		volume := startFakeVolumeServer(t)
+		s3a, _, _ := copyLeakServer(t, &ambiguousPutFiler{
+			volume: volume, entries: map[string]*filer_pb.Entry{},
+			createErr: createErr,
+		})
+		rr := httptest.NewRecorder()
+		s3a.CopyObjectHandler(rr, copyObjectRequest("/"+keepAliveSrc+"/"+keepAliveObject))
+		if rr.Code == http.StatusOK {
+			t.Fatalf("%v: status = %d, want the write's error", createErr, rr.Code)
+		}
+		if got := volume.deleted(); len(got) != 0 {
+			t.Fatalf("%v: deleted the copied chunks %v after a failed write", createErr, got)
+		}
 	}
 }
 
@@ -329,10 +294,11 @@ func TestCopyObjectPreconditionFailureDeletesCopiedChunks(t *testing.T) {
 	}
 }
 
-// UploadPartCopy whose part write fails deletes the chunks it copied.
-func TestCopyObjectPartWriteFailureDeletesCopiedChunks(t *testing.T) {
+// UploadPartCopy whose part write fails keeps the chunks it copied, for the
+// same reason.
+func TestCopyObjectPartWriteFailureKeepsCopiedChunks(t *testing.T) {
 	volume := startFakeVolumeServer(t)
-	s3a, filer, copied := copyLeakServer(t, &ambiguousPutFiler{
+	s3a, filer, _ := copyLeakServer(t, &ambiguousPutFiler{
 		volume: volume, entries: map[string]*filer_pb.Entry{},
 		createErr: status.Error(codes.InvalidArgument, "refused"),
 	})
@@ -341,7 +307,7 @@ func TestCopyObjectPartWriteFailureDeletesCopiedChunks(t *testing.T) {
 	if rr.Code != http.StatusInternalServerError {
 		t.Fatalf("status = %d, want 500; body %q", rr.Code, rr.Body.String())
 	}
-	if got := volume.deleted(); !slices.Equal(slices.Sorted(slices.Values(got)), fidsOf(copied)) {
-		t.Fatalf("deleted chunks = %v, want exactly the copied chunks %v", got, fidsOf(copied))
+	if got := volume.deleted(); len(got) != 0 {
+		t.Fatalf("deleted the copied chunks %v after a failed part write", got)
 	}
 }

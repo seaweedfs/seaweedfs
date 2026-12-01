@@ -1,16 +1,12 @@
 package s3api
 
 import (
-	"context"
-	"errors"
 	"fmt"
 	"sync/atomic"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
 )
 
 // chunkCopyConcurrency bounds the chunk copies one request runs at once.
@@ -155,46 +151,4 @@ func copyOwnedChunks(srcChunks, dstChunks, entryChunks []*filer_pb.FileChunk) []
 		}
 	}
 	return owned
-}
-
-// deleteCopiedChunksIfNotLanded deletes chunks a copy wrote when its write of
-// the entry at dir/name failed, but only when no filer holds an entry there, as
-// putToFiler does. A failed write does not prove the entry is absent (the
-// response can be lost after the commit), and an entry one filer answers with
-// does not prove that another filer has no newer one holding the chunks; chunks
-// deleted under a stored entry would break the object, which is worse than the
-// leak. Any entry found, or a filer that cannot answer, keeps the chunks. A
-// write that failed without the filer's answer (writeErr is a transport
-// failure, a timeout or a cancel) can still commit after any lookup, so its
-// chunks are kept without one.
-func (s3a *S3ApiServer) deleteCopiedChunksIfNotLanded(bucket, object, dir, name string, chunks []*filer_pb.FileChunk, writeErr error) {
-	if len(chunks) == 0 {
-		return
-	}
-	if writeOutcomeUnknown(writeErr) {
-		glog.Warningf("copy to %s/%s failed without an answer from the filer, keeping %d copied chunks: %v", dir, name, len(chunks), writeErr)
-		return
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), createLookupTimeout)
-	defer cancel()
-
-	targets := s3a.createTargetFilers(s3a.routableWriteOwner(bucket, object), bucket, object)
-	existing, uncertain := s3a.lookupCommittedEntry(ctx, targets, dir, name)
-	if len(targets) == 0 || uncertain || existing != nil {
-		glog.Warningf("copy to %s/%s failed and an entry there exists or could not be ruled out, keeping %d copied chunks", dir, name, len(chunks))
-		return
-	}
-	s3a.deleteOrphanedChunks(chunks)
-}
-
-// writeOutcomeUnknown reports a failed write whose answer did not come from the
-// filer: a transport failure, a timeout or a cancel. The filer may still be
-// running it, so no lookup proves it will not commit; filerErrorToS3Error keeps
-// the same errors retryable for the same reason.
-func writeOutcomeUnknown(err error) bool {
-	switch status.Code(err) {
-	case codes.Canceled, codes.DeadlineExceeded, codes.Unavailable:
-		return true
-	}
-	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
 }
