@@ -109,6 +109,10 @@ func TestRebuildDoneWithoutTheTableReplaceIsNotAcked(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("timeout waiting for the rebuild")
 	}
+	// The listener's connection goroutines still read floorFS as they settle
+	// the session (an invalidation persists the table): stop them before
+	// floorFS is restored.
+	listener.StopHard()
 	floorFS = saved
 	if rows := theirs.Rows(); len(rows) != 1 || rows[0] != (EpochRow{Epoch: 1, FirstLSN: 1}) {
 		t.Fatalf("replica rows %v; want the old rows kept", rows)
