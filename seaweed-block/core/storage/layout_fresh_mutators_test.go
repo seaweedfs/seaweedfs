@@ -25,6 +25,9 @@ var walStoreMethods = map[string]string{
 	"AdvanceWALTail": "replication", "FormatV3": "base", "Recover": "recovery", "RecoverContext": "recovery (observed Recover; does not admit guest writes)",
 
 	"InitializeChunkCoverage": "control (startup bitmap upgrade; no guest write or layout-fresh release)",
+	"ClearChunkLocal":         "control (clean eviction bitmap; no guest bytes written or layout-fresh release)",
+	"MarkChunkLocal":          "control (resolved fill bitmap; delegates to MarkChunksLocal)",
+	"MarkChunksLocal":         "control (resolved fill bitmaps; syncs installed bytes, no guest write or layout-fresh release)",
 	"FenceChunkStateUpgrade":  "control (format upgrade; no guest write or layout-fresh release)", "SetLayoutIdentity": "control", "SetWMode": "control", "SetMultiBlockRecords": "control", "SetRecoveryRetentionLSNs": "control",
 	"SetRecycleFloorSource": "control", "AllowBaseRetirementV3": "control", "DeferBaseRetirementV3": "control", "HoldExtentDrainUntilChunkLayer": "control (holds the extent drain until the chunk layer attaches)",
 	"DisableAutoFlushForRecoveryTest": "test control", "ResetFlusherForMeasurement": "test control", "Sync": "control", "Close": "control",
