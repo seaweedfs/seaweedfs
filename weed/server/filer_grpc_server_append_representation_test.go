@@ -383,3 +383,21 @@ func TestAppendToEntryAppendsAfterSparseTail(t *testing.T) {
 	require.NoError(t, stream(&got))
 	require.Equal(t, []byte("old-\x00\x00\x00\x00\x00\x00new-"), got.Bytes(), "appended bytes must follow the sparse tail")
 }
+
+func TestAppendToEntryClearsContentMd5(t *testing.T) {
+	fs, store := newAppendLockServer(t)
+	close(store.release)
+	entry := newFileEntry(appendRepresentationPath, 1)
+	entry.Chunks = []*filer_pb.FileChunk{{FileId: "1,01637037d6", Size: 4}}
+	entry.FileSize = 4
+	entry.Md5 = []byte("0123456789abcdef")
+	store.entries[appendRepresentationPath] = entry
+
+	_, err := fs.AppendToEntry(context.Background(), appendRepresentationRequest("/data", "append.txt"))
+	require.NoError(t, err)
+
+	stored, err := fs.filer.FindEntry(context.Background(), appendRepresentationPath)
+	require.NoError(t, err)
+	require.Len(t, stored.GetChunks(), 2)
+	require.Nil(t, stored.Md5, "the MD5 of the content before the append")
+}

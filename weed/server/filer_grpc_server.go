@@ -1379,6 +1379,7 @@ func (fs *FilerServer) AppendToEntry(ctx context.Context, req *filer_pb.AppendTo
 	}
 
 	entry.Chunks = append(entry.GetChunks(), req.Chunks...)
+	entry.Md5 = nil
 	so, err := fs.applyStorageDefaultsToEntry(ctx, entry)
 	if err != nil {
 		glog.WarningfCtx(ctx, "applyStorageDefaultsToEntry: %v", err)
