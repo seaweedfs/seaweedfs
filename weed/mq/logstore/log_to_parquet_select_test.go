@@ -57,3 +57,22 @@ func TestCompactionSelectsWindowsBySourceName(t *testing.T) {
 		t.Fatalf("selected %v, want only the window not yet compacted", names)
 	}
 }
+
+// A log file larger than a group starts its own group instead of leaving an empty one.
+func TestGroupFilesBySizeLeavesNoEmptyGroup(t *testing.T) {
+	file := func(name string, size uint64) *filer_pb.Entry {
+		return &filer_pb.Entry{Name: name, Attributes: &filer_pb.FuseAttributes{FileSize: size}}
+	}
+	groups := groupFilesBySize([]*filer_pb.Entry{file("a", 300), file("b", 50), file("c", 60), file("d", 400)}, 100)
+	var names [][]string
+	for _, group := range groups {
+		var groupNames []string
+		for _, f := range group {
+			groupNames = append(groupNames, f.Name)
+		}
+		names = append(names, groupNames)
+	}
+	if len(names) != 4 || len(names[0]) != 1 || names[0][0] != "a" || len(names[1]) != 1 || names[1][0] != "b" || names[2][0] != "c" || names[3][0] != "d" {
+		t.Errorf("groups %v", names)
+	}
+}

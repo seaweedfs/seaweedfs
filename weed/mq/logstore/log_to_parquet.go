@@ -142,7 +142,7 @@ func groupFilesBySize(logFiles []*filer_pb.Entry, maxGroupSize int64) (logFileGr
 	var logFileGroup []*filer_pb.Entry
 	var groupSize int64
 	for _, logFile := range logFiles {
-		if groupSize+int64(logFile.Attributes.FileSize) > maxGroupSize {
+		if len(logFileGroup) > 0 && groupSize+int64(logFile.Attributes.FileSize) > maxGroupSize {
 			logFileGroups = append(logFileGroups, logFileGroup)
 			logFileGroup = nil
 			groupSize = 0
