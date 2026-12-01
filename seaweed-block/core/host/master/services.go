@@ -12,10 +12,10 @@ import (
 	"github.com/seaweedfs/seaweed-block/core/auth"
 	"github.com/seaweedfs/seaweed-block/core/authority"
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/layout"
-	"github.com/seaweedfs/seaweed-block/core/rpc/lifecycleclient"
 	"github.com/seaweedfs/seaweed-block/core/lifecycle"
 	"github.com/seaweedfs/seaweed-block/core/ops"
 	control "github.com/seaweedfs/seaweed-block/core/rpc/control"
+	"github.com/seaweedfs/seaweed-block/core/rpc/lifecycleclient"
 	"github.com/seaweedfs/seaweed-block/core/storeident"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -241,6 +241,15 @@ func (h *Host) createLifecycleVolume(ctx context.Context, spec lifecycle.VolumeS
 		}
 	} else {
 		createErr = h.cfg.LayoutCreateVolume(ctx, rec.Spec)
+		if errors.Is(createErr, layout.ErrDirectoryCollision) {
+			// The rejected exclusive create wrote nothing to the colliding
+			// volume. Persist a fresh directory before the next RPC retries;
+			// ordinary store errors keep their original identity for replay.
+			if _, err := h.lifecycle.Volumes.RedrawPendingLayoutID(rec.Spec.VolumeID, rec.Spec.LayoutID); err != nil {
+				return lifecycle.VolumeRecord{}, fmt.Errorf("%w: directory collision; replacement not settled: %w", errLayoutStoreNotReady, err)
+			}
+			return lifecycle.VolumeRecord{}, fmt.Errorf("%w: directory collision; a fresh identity is recorded; retry", errLayoutStoreNotReady)
+		}
 	}
 	if createErr != nil {
 		return lifecycle.VolumeRecord{}, fmt.Errorf("%w: %w", errLayoutStoreNotReady, createErr)
