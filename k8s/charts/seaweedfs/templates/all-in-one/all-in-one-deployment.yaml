@@ -275,10 +275,11 @@ spec:
               -s3.preStopSeconds={{ $s3PreStopSeconds }} \
               {{- end }}
               {{- $mqBrokerPort := include "seaweedfs.allInOne.mqBrokerPort" . | int }}
-              {{- if gt $mqBrokerPort 0 }}
-              -mq.broker.port={{ $mqBrokerPort }} \
-              {{- else }}
+              {{- /* weed's default is 17777; leaving it out lets images without the broker flags start */}}
+              {{- if eq $mqBrokerPort 0 }}
               -mq.broker=false \
+              {{- else if ne $mqBrokerPort 17777 }}
+              -mq.broker.port={{ $mqBrokerPort }} \
               {{- end }}
               {{- end }}
               {{- if .Values.allInOne.sftp.enabled }}
