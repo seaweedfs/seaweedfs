@@ -110,6 +110,9 @@ func testFailedWriteDoesNotGrowFile(t *testing.T, writeFlags uint32) {
 func TestFsyncFailsWhenSwapFileCannotBeReadBack(t *testing.T) {
 	swapDir := t.TempDir()
 	w, _, peer, out := openSwapWriteHandle(t, swapDir)
+	peer.mu.Lock()
+	before := proto.Clone(peer.entry).(*filer_pb.Entry)
+	peer.mu.Unlock()
 	write := func(offset uint64, value byte) (uint32, fuse.Status) {
 		return w.Write(nil, &fuse.WriteIn{InHeader: fuse.InHeader{NodeId: 42}, Fh: out.Fh, Offset: offset, Size: 256}, bytes.Repeat([]byte{value}, 256))
 	}
@@ -140,13 +143,12 @@ func TestFsyncFailsWhenSwapFileCannotBeReadBack(t *testing.T) {
 
 	peer.mu.Lock()
 	defer peer.mu.Unlock()
-	// Whatever the filer holds must be backed by stored bytes, and must not
-	// include the lost range.
-	stored := g6StoredBytes(t, peer)
-	if len(stored) > 4096 {
-		t.Fatalf("filer entry size %d covers the bytes that were lost", len(stored))
+	// The failed fsync publishes nothing: the filer keeps the entry and the 256
+	// bytes it had before the writes.
+	if !proto.Equal(peer.entry, before) {
+		t.Fatalf("a failed fsync changed the filer entry:\n got %v\nwant %v", peer.entry, before)
 	}
-	if !bytes.Equal(stored[:256], bytes.Repeat([]byte{'O'}, 256)) {
-		t.Fatal("original content changed")
+	if stored := g6StoredBytes(t, peer); !bytes.Equal(stored, bytes.Repeat([]byte{'O'}, 256)) {
+		t.Fatalf("filer content = %q, want the original 256 bytes", stored)
 	}
 }
