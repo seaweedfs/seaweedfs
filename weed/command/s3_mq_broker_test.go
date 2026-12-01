@@ -143,6 +143,9 @@ func TestS3GatewaySurvivesBrokerThatFailsToStart(t *testing.T) {
 	if b.bound.Load() {
 		t.Error("broker on an occupied port reported bound")
 	}
+	if address := b.boundAddress(); address != "" {
+		t.Errorf("broker on an occupied port has address %q", address)
+	}
 	if !waitMiniClientsDrained(t, 5*time.Second) {
 		t.Fatal("broker on an occupied port did not return")
 	}
@@ -174,6 +177,9 @@ func TestS3GatewayBrokerStopsWithGateway(t *testing.T) {
 	b := startTestGatewayBroker(t, freePort(t))
 	if !b.bound.Load() {
 		t.Fatal("broker not bound once startMqBroker returned")
+	}
+	if want := pb.ServerAddress(util.JoinHostPort(*b.ip, *b.port)); b.boundAddress() != want {
+		t.Fatalf("bound address %q, want %q", b.boundAddress(), want)
 	}
 	if waitMiniClientsDrained(t, 300*time.Millisecond) {
 		t.Fatal("broker returned before the gateway shut down")

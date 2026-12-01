@@ -1,9 +1,11 @@
 package s3api
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
@@ -65,6 +67,47 @@ func TestOnNotificationTargetsChange(t *testing.T) {
 	require.NotNil(t, s3a.notificationTargetRegistry())
 	s3a.onNotificationTargetsChange(dir, targetsEntry(file, testNotificationTargets), nil)
 	require.Nil(t, s3a.notificationTargetRegistry())
+}
+
+// fakeNotificationPublisher records what the gateway publishes; it acks
+// every message unless stalled.
+type fakeNotificationPublisher struct {
+	mu       sync.Mutex
+	stalled  bool
+	synced   [][]string
+	messages []s3notification.Message
+}
+
+func (f *fakeNotificationPublisher) Sync(reg *s3notification.Registry) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.synced = append(f.synced, reg.Names())
+}
+
+func (f *fakeNotificationPublisher) Publish(ctx context.Context, messages []s3notification.Message) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.messages = append(f.messages, messages...)
+	return !f.stalled
+}
+
+func (f *fakeNotificationPublisher) Close() {}
+
+func (f *fakeNotificationPublisher) published() []s3notification.Message {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]s3notification.Message(nil), f.messages...)
+}
+
+func TestNotificationTargetsChangeSyncsThePublisher(t *testing.T) {
+	publisher := &fakeNotificationPublisher{}
+	s3a := &S3ApiServer{notificationPublisher: publisher}
+	dir, file := s3notification.TargetsDirectory, s3notification.TargetsFile
+
+	s3a.onNotificationTargetsChange(dir, nil, targetsEntry(file, testNotificationTargets))
+	s3a.onNotificationTargetsChange(dir, targetsEntry(file, testNotificationTargets), targetsEntry(file, `{"targets":[{"name":"x","type":"nope"}]}`))
+	s3a.onNotificationTargetsChange(dir, targetsEntry(file, testNotificationTargets), nil)
+	require.Equal(t, [][]string{{"orders", "raw", "off"}, nil}, publisher.synced)
 }
 
 func TestLoadNotificationTargets(t *testing.T) {

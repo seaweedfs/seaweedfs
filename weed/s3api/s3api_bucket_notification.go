@@ -52,6 +52,7 @@ func (s3a *S3ApiServer) loadNotificationTargetsFromBytes(content []byte) error {
 		return err
 	}
 	s3a.notificationTargets.Store(reg)
+	s3a.syncNotificationPublisher(reg)
 	glog.V(1).Infof("loaded %d notification targets", len(reg.Names()))
 	return nil
 }
@@ -71,6 +72,7 @@ func (s3a *S3ApiServer) onNotificationTargetsChange(dir string, oldEntry *filer_
 	}
 	if oldEntry != nil && oldEntry.Name == s3notification.TargetsFile {
 		s3a.notificationTargets.Store(nil)
+		s3a.syncNotificationPublisher(nil)
 		glog.V(1).Infof("notification targets removed")
 	}
 }
