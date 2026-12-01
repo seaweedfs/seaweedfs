@@ -296,6 +296,9 @@ spec:
               {{- if gt $s3PreStopSeconds 0 }}
               -s3.preStopSeconds={{ $s3PreStopSeconds }} \
               {{- end }}
+              {{- with (include "seaweedfs.mqBroker" (list . "filer") | fromJson).args }}
+              {{ . }} \
+              {{- end }}
               {{- end }}
               -master={{ include "seaweedfs.masterServerArg" . }} \
               {{- range .Values.filer.extraArgs }}
@@ -362,6 +365,10 @@ spec:
             {{- if .Values.filer.s3.httpsPort }}
             - containerPort: {{ .Values.filer.s3.httpsPort }}
               name: swfs-s3-tls
+            {{- end }}
+            {{- with (include "seaweedfs.mqBroker" (list . "filer") | fromJson).port }}
+            - containerPort: {{ int . }}
+              name: swfs-mq-broker
             {{- end }}
             {{- end }}
           {{- $jwt := (.Values.global.seaweedfs.securityConfig).jwtSigning | default dict }}
