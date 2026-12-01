@@ -28,13 +28,14 @@ func (b *MessageQueueBroker) AssignTopicPartitions(c context.Context, request *m
 			// TODO drain existing topic partition subscriptions
 			b.localTopicManager.RemoveLocalPartition(t, b.localTopicManager.GetLocalPartition(t, partition))
 		} else {
-			if b.localTopicManager.IsStopping() {
-				b.accessLock.Unlock()
-				return nil, status.Errorf(codes.Unavailable, "broker %s is stopping", b.option.BrokerAddress())
-			}
 			existing := b.localTopicManager.GetLocalPartition(t, partition)
 			for b.retireStaleLeader(t, existing, assignment.Epoch) {
 				existing = b.localTopicManager.GetLocalPartition(t, partition)
+			}
+			// checked after the reload, which can wait out a Shutdown that starts meanwhile
+			if b.localTopicManager.IsStopping() {
+				b.accessLock.Unlock()
+				return nil, status.Errorf(codes.Unavailable, "broker %s is stopping", b.option.BrokerAddress())
 			}
 			if existing == nil {
 				localPartition, genErr := b.newLeaderPartition(t, partition, assignment.Epoch)
