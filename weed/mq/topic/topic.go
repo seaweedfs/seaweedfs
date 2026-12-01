@@ -8,7 +8,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/google/uuid"
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/mq_pb"
@@ -98,7 +97,8 @@ func (t Topic) ReadConfFileWithMetadata(ctx context.Context, client filer_pb.Sea
 
 // WriteConfFile saves conf only while topic.conf is still the entry previous was
 // read as, or still absent when previous is nil; otherwise it fails with ErrConfChanged.
-func (t Topic) WriteConfFile(ctx context.Context, client filer_pb.SeaweedFilerClient, conf *mq_pb.ConfigureTopicResponse, previous *filer_pb.Entry) error {
+// A retry with the same requestId gets the outcome the filer recorded for it.
+func (t Topic) WriteConfFile(ctx context.Context, client filer_pb.SeaweedFilerClient, conf *mq_pb.ConfigureTopicResponse, previous *filer_pb.Entry, requestId string) error {
 	var buf bytes.Buffer
 	filer.ProtoToText(&buf, conf)
 	content := buf.Bytes()
@@ -128,7 +128,7 @@ func (t Topic) WriteConfFile(ctx context.Context, client filer_pb.SeaweedFilerCl
 		ConditionKey: path,
 		Condition:    &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{condition}},
 		Mutations:    []*filer_pb.ObjectMutation{{Type: filer_pb.ObjectMutation_PUT, Directory: t.Dir(), Entry: entry}},
-		RequestId:    uuid.NewString(),
+		RequestId:    requestId,
 	})
 	if status.Code(err) == codes.FailedPrecondition || resp.GetErrorCode() == filer_pb.FilerError_PRECONDITION_FAILED {
 		return fmt.Errorf("save topic %v conf: %w", t, ErrConfChanged)

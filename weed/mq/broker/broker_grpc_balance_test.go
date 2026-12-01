@@ -223,3 +223,18 @@ func TestSlowRetirementKeepsTheTargetWaiting(t *testing.T) {
 		t.Fatalf("the target could not take the sealed fence: %v", err)
 	}
 }
+
+// A move whose topic.conf save applied but lost its answer is retried on the next
+// filer as the same request, so it is not redone over its own save and refused.
+func TestBalanceMoveKeepsASaveWhoseAnswerWasLost(t *testing.T) {
+	f, b, source, target := newMove(t)
+	b.fca.GetFilers = func() []pb.ServerAddress { return []pb.ServerAddress{b.GetFiler(), b.GetFiler()} }
+	f.mu.Lock()
+	f.dropResponses = 1
+	f.mu.Unlock()
+
+	if _, err := b.BalanceTopics(context.Background(), &mq_pb.BalanceTopicsRequest{}); err != nil {
+		t.Fatal(err)
+	}
+	movedAssignment(t, f, source, target)
+}
