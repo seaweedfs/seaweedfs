@@ -292,3 +292,23 @@ func TestDeposedLeaderPurgesNothing(t *testing.T) {
 		t.Error("sent a delete under a fence known lost")
 	}
 }
+
+// A data file that records no offsets cannot be placed in offset order, so the
+// purge keeps everything rather than risk deleting past a retained offset.
+func TestPurgeKeepsAPartitionWithAFileOfUnknownOffsets(t *testing.T) {
+	now := time.Now()
+	start := time.Date(2026, 11, 30, 10, 0, 0, 0, time.UTC)
+	f, b := newFencingFiler(t)
+	p, _ := newFencedPartition(t, b)
+	// an expired file of unknown offsets, which may hold offsets above the retained one
+	legacy := start.Add(5 * time.Minute).Format(topic.TIME_FORMAT)
+	f.put(topic.PartitionDir(fenceTestTopic, fenceTestPartition)+"/"+legacy, &filer_pb.Entry{Name: legacy, Attributes: &filer_pb.FuseAttributes{Mtime: now.Add(-3 * time.Hour).Unix()}})
+	retained := f.putLogFile(start, 0, 99, now.Add(-time.Minute))
+	newest := f.putLogFile(start.Add(10*time.Minute), 200, 299, now)
+	if err := b.purgeExpiredLogFiles(context.Background(), fenceTestTopic, p, now.Add(-time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if files := f.partitionFiles(); !slices.Equal(files, []string{retained, legacy, newest}) {
+		t.Fatalf("files left %v, want all three kept", files)
+	}
+}

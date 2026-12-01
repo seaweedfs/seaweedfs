@@ -121,6 +121,13 @@ func (b *MessageQueueBroker) purgeExpiredLogFiles(ctx context.Context, t topic.T
 			}
 		}
 	}
+	for _, entry := range data {
+		if firstOffset[entry.Name] < 0 {
+			// without its offsets the oldest run cannot be told apart, so keep everything
+			glog.V(1).Infof("not purging %s: %s records no offsets", partitionDir, entry.Name)
+			return nil
+		}
+	}
 	sort.SliceStable(data, func(i, j int) bool { return firstOffset[data[i].Name] < firstOffset[data[j].Name] })
 
 	var groups [][]string
