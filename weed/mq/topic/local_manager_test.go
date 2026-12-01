@@ -3,6 +3,7 @@ package topic
 import (
 	"context"
 	"errors"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -221,6 +222,13 @@ func TestWaitRetiredWaitsForTheLastFlush(t *testing.T) {
 	}
 	if manager.RetiringPartition(tp, partition) == nil {
 		t.Fatal("a cancelled wait dropped the pending retirement")
+	}
+	before := runtime.NumGoroutine()
+	for i := 0; i < 100; i++ {
+		manager.WaitRetired(cancelled, tp, partition)
+	}
+	if left := runtime.NumGoroutine() - before; left > 10 {
+		t.Fatalf("cancelled waits left %d goroutines behind", left)
 	}
 
 	releaseOnce.Do(func() { close(release) })
