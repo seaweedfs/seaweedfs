@@ -296,6 +296,11 @@ spec:
               {{- if gt $s3PreStopSeconds 0 }}
               -s3.preStopSeconds={{ $s3PreStopSeconds }} \
               {{- end }}
+              {{- if .Values.filer.s3.mqBrokerPort }}
+              -s3.mq.broker.port={{ .Values.filer.s3.mqBrokerPort }} \
+              {{- else }}
+              -s3.mq.broker=false \
+              {{- end }}
               {{- end }}
               -master={{ include "seaweedfs.masterServerArg" . }} \
               {{- range .Values.filer.extraArgs }}

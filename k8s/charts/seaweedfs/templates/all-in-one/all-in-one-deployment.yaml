@@ -274,6 +274,12 @@ spec:
               {{- if gt $s3PreStopSeconds 0 }}
               -s3.preStopSeconds={{ $s3PreStopSeconds }} \
               {{- end }}
+              {{- $mqBrokerPort := include "seaweedfs.allInOne.mqBrokerPort" . | int }}
+              {{- if gt $mqBrokerPort 0 }}
+              -mq.broker.port={{ $mqBrokerPort }} \
+              {{- else }}
+              -mq.broker=false \
+              {{- end }}
               {{- end }}
               {{- if .Values.allInOne.sftp.enabled }}
               -sftp \

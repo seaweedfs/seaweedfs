@@ -283,6 +283,15 @@ true
 {{- end -}}
 {{- end -}}
 
+{{/* The all-in-one S3 gateway's broker port: allInOne.s3.mqBrokerPort, or s3.mqBrokerPort when null; 0 means no broker */}}
+{{- define "seaweedfs.allInOne.mqBrokerPort" -}}
+{{- $port := .Values.allInOne.s3.mqBrokerPort -}}
+{{- if kindIs "invalid" $port -}}
+{{- $port = .Values.s3.mqBrokerPort -}}
+{{- end -}}
+{{- $port | default 0 | int -}}
+{{- end -}}
+
 {{/* Return the proper volume image */}}
 {{- define "seaweedfs.volume.image" -}}
 {{- if .Values.volume.imageOverride -}}
