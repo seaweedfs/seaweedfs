@@ -1096,7 +1096,8 @@ filer:
     port: 8333
     # add additional https port
     httpsPort: 0
-    # Message queue broker gRPC port, see s3.mqBrokerPort; 0 turns the broker off
+    # Message queue broker beside the gateway, see s3.mqBroker
+    mqBroker: auto
     mqBrokerPort: 17777
     # Suffix of the host name, {bucket}.{domainName}
     domainName: ""
@@ -1188,8 +1189,11 @@ s3:
   # Lance Namespace port; weed serves 9101 by default, 0 disables it
   # (and the worker's Lance container)
   lancePort: 9101
-  # Message queue broker gRPC port; weed runs a broker beside every gateway,
-  # 0 turns it off. Clients and other brokers dial the pod IP on this port.
+  # Message queue broker beside the gateway: auto runs it only with
+  # global.seaweedfs.enableSecurity, which gives it mTLS; true runs it either
+  # way, without TLS when security is off; false never does.
+  mqBroker: auto
+  # Its gRPC port, 0 turns it off. Clients and other brokers dial the pod IP.
   mqBrokerPort: 17777
   loggingOverrideLevel: null
   # enable user & permission to s3 (need to inject to all services)
@@ -2065,6 +2069,7 @@ allInOne:
     enabled: false  # Whether to enable S3 gateway
     port: null  # S3 gateway port (null inherits from s3.port)
     httpsPort: null  # S3 gateway HTTPS port (null inherits from s3.httpsPort)
+    mqBroker: null  # Message queue broker: auto, true or false (null inherits from s3.mqBroker)
     mqBrokerPort: null  # Message queue broker gRPC port (null inherits from s3.mqBrokerPort, 0 turns the broker off)
     domainName: null  # Suffix of the host name (null inherits from s3.domainName)
     enableAuth: false  # Enable user & permission to S3

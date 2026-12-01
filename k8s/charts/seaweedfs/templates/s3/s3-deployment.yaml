@@ -179,11 +179,8 @@ spec:
               {{- end }}
               {{- /* rendered even when 0: an if would drop the flag and weed would serve its default */}}
               -port.lance={{ .Values.s3.lancePort | default 0 }} \
-              {{- /* weed's default is 17777; leaving it out lets images without the broker flags start */}}
-              {{- if not .Values.s3.mqBrokerPort }}
-              -mq.broker=false \
-              {{- else if ne (int .Values.s3.mqBrokerPort) 17777 }}
-              -mq.broker.port={{ .Values.s3.mqBrokerPort }} \
+              {{- with (include "seaweedfs.mqBroker" (list . "s3") | fromJson).args }}
+              {{ . }} \
               {{- end }}
               {{- range .Values.s3.extraArgs }}
               {{ . }} \
@@ -239,8 +236,8 @@ spec:
             - containerPort: {{ .Values.s3.lancePort }}
               name: swfs-lance
             {{- end }}
-            {{- if .Values.s3.mqBrokerPort }}
-            - containerPort: {{ .Values.s3.mqBrokerPort }}
+            {{- with (include "seaweedfs.mqBroker" (list . "s3") | fromJson).port }}
+            - containerPort: {{ int . }}
               name: swfs-mq-broker
             {{- end }}
             {{- if .Values.s3.metricsPort }}

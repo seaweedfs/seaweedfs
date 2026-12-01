@@ -26,9 +26,8 @@
 {{-     if and $https (gt (int $https) 0) }}
 {{-       $ports = append $ports $https }}
 {{-     end }}
-{{-     $mqBrokerPort := include "seaweedfs.allInOne.mqBrokerPort" . | int }}
-{{-     if gt $mqBrokerPort 0 }}
-{{-       $ports = append $ports $mqBrokerPort }}
+{{-     with (include "seaweedfs.mqBroker" (list $ "allInOne") | fromJson).port }}
+{{-       $ports = append $ports (int .) }}
 {{-     end }}
 {{-   end }}
 {{-   if .Values.allInOne.sftp.enabled }}
@@ -66,8 +65,8 @@
 {{-     if and .Values.filer.s3.httpsPort (gt (int .Values.filer.s3.httpsPort) 0) }}
 {{-       $ports = append $ports .Values.filer.s3.httpsPort }}
 {{-     end }}
-{{-     if .Values.filer.s3.mqBrokerPort }}
-{{-       $ports = append $ports .Values.filer.s3.mqBrokerPort }}
+{{-     with (include "seaweedfs.mqBroker" (list $ "filer") | fromJson).port }}
+{{-       $ports = append $ports (int .) }}
 {{-     end }}
 {{-   end }}
 {{-   $targets = append $targets (dict "component" "filer" "ports" $ports) }}
@@ -83,8 +82,8 @@
 {{-   if .Values.s3.lancePort }}
 {{-     $ports = append $ports .Values.s3.lancePort }}
 {{-   end }}
-{{-   if .Values.s3.mqBrokerPort }}
-{{-     $ports = append $ports .Values.s3.mqBrokerPort }}
+{{-   with (include "seaweedfs.mqBroker" (list $ "s3") | fromJson).port }}
+{{-     $ports = append $ports (int .) }}
 {{-   end }}
 {{-   if .Values.s3.metricsPort }}
 {{-     $ports = append $ports .Values.s3.metricsPort }}

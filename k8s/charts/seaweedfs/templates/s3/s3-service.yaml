@@ -54,10 +54,11 @@ spec:
 {{- end }}
     protocol: TCP
 {{- end }}
-{{- if and .Values.s3.enabled .Values.s3.mqBrokerPort }}
+{{- $mqBrokerPort := (include "seaweedfs.mqBroker" (list . "s3") | fromJson).port | int }}
+{{- if and .Values.s3.enabled $mqBrokerPort }}
   - name: "swfs-mq-broker"
-    port: {{ .Values.s3.mqBrokerPort }}
-    targetPort: {{ .Values.s3.mqBrokerPort }}
+    port: {{ $mqBrokerPort }}
+    targetPort: {{ $mqBrokerPort }}
     protocol: TCP
 {{- end }}
 {{- if and .Values.s3.enabled .Values.s3.httpsPort }}

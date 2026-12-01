@@ -274,12 +274,8 @@ spec:
               {{- if gt $s3PreStopSeconds 0 }}
               -s3.preStopSeconds={{ $s3PreStopSeconds }} \
               {{- end }}
-              {{- $mqBrokerPort := include "seaweedfs.allInOne.mqBrokerPort" . | int }}
-              {{- /* weed's default is 17777; leaving it out lets images without the broker flags start */}}
-              {{- if eq $mqBrokerPort 0 }}
-              -mq.broker=false \
-              {{- else if ne $mqBrokerPort 17777 }}
-              -mq.broker.port={{ $mqBrokerPort }} \
+              {{- with (include "seaweedfs.mqBroker" (list . "allInOne") | fromJson).args }}
+              {{ . }} \
               {{- end }}
               {{- end }}
               {{- if .Values.allInOne.sftp.enabled }}
@@ -413,9 +409,8 @@ spec:
             - containerPort: {{ $httpsPort }}
               name: swfs-s3-tls
               {{- end }}
-              {{- $mqBrokerPort := include "seaweedfs.allInOne.mqBrokerPort" . | int }}
-              {{- if gt $mqBrokerPort 0 }}
-            - containerPort: {{ $mqBrokerPort }}
+              {{- with (include "seaweedfs.mqBroker" (list . "allInOne") | fromJson).port }}
+            - containerPort: {{ int . }}
               name: swfs-mq-broker
               {{- end }}
             {{- end }}

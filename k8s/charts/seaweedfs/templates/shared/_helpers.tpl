@@ -283,13 +283,53 @@ true
 {{- end -}}
 {{- end -}}
 
-{{/* The all-in-one S3 gateway's broker port: allInOne.s3.mqBrokerPort, or s3.mqBrokerPort when null; 0 means no broker */}}
-{{- define "seaweedfs.allInOne.mqBrokerPort" -}}
-{{- $port := .Values.allInOne.s3.mqBrokerPort -}}
-{{- if kindIs "invalid" $port -}}
-{{- $port = .Values.s3.mqBrokerPort -}}
+{{/*
+The message queue broker beside an S3 gateway, for (list $ "s3"|"filer"|"allInOne"),
+as JSON: "args" are its flags and "port" the port it serves, 0 when it cannot run.
+Unflagged, weed starts it only with grpc.msg_broker TLS, which enableSecurity
+writes, and on 17777; defaults are left out so images without these flags start.
+allInOne.s3 inherits s3's mqBroker and mqBrokerPort when null.
+*/}}
+{{- define "seaweedfs.mqBroker" -}}
+{{- $root := index . 0 -}}
+{{- $component := index . 1 -}}
+{{- $prefix := "" -}}
+{{- $name := "s3.mqBroker" -}}
+{{- $mode := $root.Values.s3.mqBroker -}}
+{{- $port := $root.Values.s3.mqBrokerPort -}}
+{{- if eq $component "filer" -}}
+{{- $prefix = "s3." -}}
+{{- $name = "filer.s3.mqBroker" -}}
+{{- $mode = $root.Values.filer.s3.mqBroker -}}
+{{- $port = $root.Values.filer.s3.mqBrokerPort -}}
+{{- else if eq $component "allInOne" -}}
+{{- if not (kindIs "invalid" $root.Values.allInOne.s3.mqBroker) -}}
+{{- $name = "allInOne.s3.mqBroker" -}}
+{{- $mode = $root.Values.allInOne.s3.mqBroker -}}
 {{- end -}}
-{{- $port | default 0 | int -}}
+{{- if not (kindIs "invalid" $root.Values.allInOne.s3.mqBrokerPort) -}}
+{{- $port = $root.Values.allInOne.s3.mqBrokerPort -}}
+{{- end -}}
+{{- end -}}
+{{- $mode = ternary "auto" (toString $mode | lower) (kindIs "invalid" $mode) -}}
+{{- if not (has $mode (list "auto" "true" "false")) -}}
+{{- fail (printf "%s must be auto, true or false, not %q" $name $mode) -}}
+{{- end -}}
+{{- $port = int ($port | default 0) -}}
+{{- $runs := false -}}
+{{- if and (gt $port 0) (or (eq $mode "true") (and (eq $mode "auto") $root.Values.global.seaweedfs.enableSecurity)) -}}
+{{- $runs = true -}}
+{{- end -}}
+{{- $args := list -}}
+{{- if or (eq $mode "false") (eq $port 0) -}}
+{{- $args = append $args (printf "-%smq.broker=false" $prefix) -}}
+{{- else if eq $mode "true" -}}
+{{- $args = append $args (printf "-%smq.broker=true" $prefix) -}}
+{{- end -}}
+{{- if and $runs (ne $port 17777) -}}
+{{- $args = append $args (printf "-%smq.broker.port=%d" $prefix $port) -}}
+{{- end -}}
+{{- dict "args" (join " " $args) "port" (ternary $port 0 $runs) | toJson -}}
 {{- end -}}
 
 {{/* Return the proper volume image */}}

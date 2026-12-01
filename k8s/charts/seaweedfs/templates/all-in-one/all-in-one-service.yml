@@ -95,11 +95,10 @@ spec:
     {{- end }}
     protocol: TCP
   {{- end }}
-  {{- $mqBrokerPort := include "seaweedfs.allInOne.mqBrokerPort" . | int }}
-  {{- if gt $mqBrokerPort 0 }}
+  {{- with (include "seaweedfs.mqBroker" (list . "allInOne") | fromJson).port }}
   - name: "swfs-mq-broker"
-    port: {{ $mqBrokerPort }}
-    targetPort: {{ $mqBrokerPort }}
+    port: {{ int . }}
+    targetPort: {{ int . }}
     protocol: TCP
   {{- end }}
   {{- end }}
