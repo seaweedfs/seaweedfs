@@ -9,6 +9,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/mq/topic"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
@@ -179,9 +180,11 @@ func (fca *FilerClientAccessor) SaveTopicConfToFiler(ctx context.Context, t topi
 
 	glog.V(0).Infof("save conf for topic %v to filer", t)
 
+	// one id across filers, so a failover replays a save whose answer was lost
+	requestId := uuid.NewString()
 	var saveErr error
 	if err := fca.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
-		saveErr = t.WriteConfFile(ctx, client, conf, previous)
+		saveErr = t.WriteConfFile(ctx, client, conf, previous, requestId)
 		if errors.Is(saveErr, topic.ErrConfChanged) {
 			// the filer answered, and any other would refuse it too
 			return nil
