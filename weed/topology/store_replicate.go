@@ -77,7 +77,11 @@ func ReplicatedWrite(ctx context.Context, masterFn operation.GetMasterFn, grpcDi
 	// before the fan-out starts. A replicate request is the primary's forward and
 	// goes on to the write, which refuses the same way.
 	if vol != nil && r.FormValue("type") != "replicate" {
+		start := time.Now()
 		if refusal := vol.CheckWritable(); refusal != nil {
+			// Counted like the local write it replaces, which observed the
+			// refusal in the request histogram and the error counter.
+			stats.VolumeServerRequestHistogram.WithLabelValues(stats.WriteToLocalDisk).Observe(time.Since(start).Seconds())
 			stats.VolumeServerHandlerCounter.WithLabelValues(stats.ErrorWriteToLocalDisk).Inc()
 			refusal = fmt.Errorf("failed to write to local disk: %w", refusal)
 			glog.V(0).Infoln(refusal)

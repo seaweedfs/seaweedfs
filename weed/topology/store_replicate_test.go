@@ -15,7 +15,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
+	dto "github.com/prometheus/client_model/go"
 	"github.com/seaweedfs/seaweedfs/weed/operation"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
@@ -684,9 +686,14 @@ func TestReplicatedWriteRefusesBeforeFanOutWhenLocalVolumeIsReadOnly(t *testing.
 				t.Fatal(err)
 			}
 
+			observed := localWriteObservations(t)
 			_, err := ReplicatedWrite(context.Background(), masterFn, dialOption, store, tc.volumeId, n, r, nil, "", "")
 			if !errors.Is(err, storage.ErrorReadOnly) {
 				t.Fatalf("ReplicatedWrite = %v, want a read-only error", err)
+			}
+			// Refused up front or by the write, a refusal is observed once.
+			if got := localWriteObservations(t) - observed; got != 1 {
+				t.Errorf("local write histogram observed %d writes, want 1", got)
 			}
 			if want := fmt.Sprintf("volume %d is read only", tc.volumeId); !strings.Contains(err.Error(), "failed to write to local disk: ") || !strings.Contains(err.Error(), want) {
 				t.Errorf("error = %q, want the local write failure for %q", err, want)
@@ -699,6 +706,17 @@ func TestReplicatedWriteRefusesBeforeFanOutWhenLocalVolumeIsReadOnly(t *testing.
 			}
 		})
 	}
+}
+
+// localWriteObservations is the number of local disk writes the request
+// histogram has observed.
+func localWriteObservations(t *testing.T) uint64 {
+	t.Helper()
+	var m dto.Metric
+	if err := stats.VolumeServerRequestHistogram.WithLabelValues(stats.WriteToLocalDisk).(prometheus.Histogram).Write(&m); err != nil {
+		t.Fatal(err)
+	}
+	return m.GetHistogram().GetSampleCount()
 }
 
 // TestReplicatedWriteStillFansOutToWritableLocalVolume pins the other side of
