@@ -1,6 +1,7 @@
 package topic
 
 import (
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -192,9 +193,12 @@ func TestPartitionShutdownTwiceWithSubscriber(t *testing.T) {
 // retired one's last flush to land.
 func TestWaitRetiredWaitsForTheLastFlush(t *testing.T) {
 	manager := NewLocalTopicManager()
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	t.Cleanup(func() { releaseOnce.Do(func() { close(release) }) })
 	var flushed atomic.Bool
 	flushFn := func(_ *log_buffer.LogBuffer, _, _ time.Time, _ []byte, _, _ int64) {
-		time.Sleep(200 * time.Millisecond)
+		<-release
 		flushed.Store(true)
 	}
 	tp := NewTopic("test", "moved")
@@ -209,6 +213,7 @@ func TestWaitRetiredWaitsForTheLastFlush(t *testing.T) {
 		t.Fatal("a just retired partition should be pending")
 	}
 
+	releaseOnce.Do(func() { close(release) })
 	manager.WaitRetired(tp, partition)
 
 	if !flushed.Load() {
