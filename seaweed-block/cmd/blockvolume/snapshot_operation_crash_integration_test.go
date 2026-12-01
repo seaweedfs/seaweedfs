@@ -22,6 +22,7 @@ import (
 )
 
 type snapshotOperationAnswer struct {
+	Handle string          `json:"handle"`
 	ID     string          `json:"operation_id"`
 	State  string          `json:"state"`
 	Result json.RawMessage `json:"result"`
@@ -122,6 +123,10 @@ func TestSnapshotOperationIntentAndPublicationCrashBoundaries(t *testing.T) {
 			if admitted.err != nil || admitted.answer.ID != requestID || admitted.location == "" || (admitted.answer.State != "accepted" && admitted.answer.State != "running") {
 				t.Fatalf("durable intent admission required before kill: %+v", admitted)
 			}
+			issued, err := url.Parse(admitted.location)
+			if err != nil || admitted.answer.Handle != admitted.location || issued.Query().Get("instance") == "" || issued.Query().Get("sequence") == "" || issued.Query().Get("volume_id") != id.String() {
+				t.Fatalf("kill requires a volume-bound issued incarnation, not only a display ID: %+v err=%v", admitted, err)
+			}
 			if held, why := boundary.stillHeld(); !held {
 				t.Fatalf("boundary escaped before kill: %s", why)
 			}
@@ -162,14 +167,14 @@ func TestSnapshotOperationIntentAndPublicationCrashBoundaries(t *testing.T) {
 			var recovered snapshotOperationAnswer
 			decodeErr := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&recovered)
 			_ = resp.Body.Close()
-			if resp.StatusCode != 200 || decodeErr != nil || recovered.ID != requestID ||
+			if resp.StatusCode != 200 || decodeErr != nil || recovered.ID != requestID || recovered.Handle != admitted.location ||
 				(recovered.State != "accepted" && recovered.State != "running" && recovered.State != "stalled" && recovered.State != "succeeded") {
 				t.Fatalf("original durable intent missing after kill, before retry: status=%d answer=%+v err=%v", resp.StatusCode, recovered, decodeErr)
 			}
 			retryCtx, retryCancel := context.WithTimeout(context.Background(), 10*time.Second)
 			retry := snapshotOperationPost(retryCtx, env.hosts["s1"].status, requestID)
 			retryCancel()
-			if retry.err != nil || retry.answer.ID != requestID {
+			if retry.err != nil || retry.answer.ID != requestID || retry.location != admitted.location || retry.answer.Handle != admitted.location {
 				t.Fatalf("same-id restart admission: %+v", retry)
 			}
 			var terminal snapshotOperationAnswer
@@ -182,7 +187,7 @@ func TestSnapshotOperationIntentAndPublicationCrashBoundaries(t *testing.T) {
 				if err = json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&terminal); err != nil {
 					return false
 				}
-				return resp.StatusCode == 200 && terminal.ID == requestID && terminal.State == "succeeded"
+				return resp.StatusCode == 200 && terminal.ID == requestID && terminal.Handle == admitted.location && terminal.State == "succeeded"
 			})
 			after := boundary.head(t)
 			snap, ok := after.Snapshots["daily"]
