@@ -387,6 +387,32 @@ func applyMultipartSSES3HeadersFromUploadEntry(dst *filer_pb.Entry, sses3Info *m
 	}
 }
 
+// uploadListPageSize is how many entries one listing of an upload directory
+// asks for.
+const uploadListPageSize = s3_constants.MaxS3MultipartParts + 1
+
+// listUploadEntries returns every entry of an upload directory, one page at a
+// time. Each UploadPart and UploadPartCopy attempt is an entry of its own, so a
+// directory can hold more entries than the upload has parts, and one listing
+// capped at the part limit would leave the parts that sort last out. An error
+// is returned with the entries listed before it.
+func (s3a *S3ApiServer) listUploadEntries(bucket, object, uploadDirectory string) ([]*filer_pb.Entry, error) {
+	upload := s3a.uploadFiler(bucket, object)
+	var all []*filer_pb.Entry
+	startFrom := ""
+	for {
+		entries, isLast, err := upload.list(uploadDirectory, "", startFrom, false, uploadListPageSize)
+		if err != nil {
+			return all, err
+		}
+		all = append(all, entries...)
+		if isLast || len(entries) == 0 || entries[len(entries)-1].Name == startFrom {
+			return all, nil
+		}
+		startFrom = entries[len(entries)-1].Name
+	}
+}
+
 func (s3a *S3ApiServer) prepareMultipartCompletionState(r *http.Request, input *s3.CompleteMultipartUploadInput, parts *CompleteMultipartUpload, uploadDirectory, entryName, dirName string, completedPartNumbers []int, completedPartMap map[int][]string, maxPartNo int) (*multipartCompletionState, *CompleteMultipartUploadResult, s3err.ErrorCode) {
 	if output, _ := s3a.committedCompletion(r, input); output != nil {
 		parentCtx, cancel := context.WithTimeout(context.Background(), createLookupTimeout)
@@ -395,7 +421,7 @@ func (s3a *S3ApiServer) prepareMultipartCompletionState(r *http.Request, input *
 			glog.Errorf("completeMultipartUpload %s/%s: committed object's directory %s is missing: %v", *input.Bucket, *input.Key, dirName, err)
 			return nil, nil, s3err.ErrInternalError
 		}
-		cleanupEntries, _, cleanupErr := s3a.uploadFiler(*input.Bucket, *input.Key).list(uploadDirectory, "", "", false, s3_constants.MaxS3MultipartParts+1)
+		cleanupEntries, cleanupErr := s3a.listUploadEntries(*input.Bucket, *input.Key, uploadDirectory)
 		if cleanupErr != nil && !errors.Is(cleanupErr, filer_pb.ErrNotFound) {
 			glog.Warningf("completeMultipartUpload: failed to list stale upload directory %s for cleanup: %v", uploadDirectory, cleanupErr)
 		}
@@ -405,7 +431,7 @@ func (s3a *S3ApiServer) prepareMultipartCompletionState(r *http.Request, input *
 		return nil, nil, errCode
 	}
 
-	entries, _, err := s3a.uploadFiler(*input.Bucket, *input.Key).list(uploadDirectory, "", "", false, s3_constants.MaxS3MultipartParts+1)
+	entries, err := s3a.listUploadEntries(*input.Bucket, *input.Key, uploadDirectory)
 	if err != nil {
 		glog.Errorf("completeMultipartUpload %s %s error: %v", *input.Bucket, *input.UploadId, err)
 		if isFilerNotFound(err) {
