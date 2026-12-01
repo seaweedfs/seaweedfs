@@ -209,24 +209,28 @@ func (up *UploadPipeline) writableChunkLocked(logicChunkIndex LogicChunkIndex, i
 		// memory.
 		//
 		// A file seals one of its chunks before it holds more than
-		// swapRefusedWritableChunks. Sealing releases the lock, and another
-		// writer may create a chunk meanwhile, so the count is checked again.
-		sealed := false
-		for len(up.writableChunks) >= swapRefusedWritableChunks && up.evictOneWritableChunkLocked() {
-			sealed = true
-			if existing, found := up.writableChunks[logicChunkIndex]; found {
-				up.accountant.Release(up.ChunkSize)
-				return existing
+		// swapRefusedWritableChunks. Once the memory chunks of all files reach
+		// the shared ceiling, it seals one of its memory chunks for the new
+		// one: only those free memory when they upload. With none, the write
+		// fails as the refused swap file made it fail, rather than memory
+		// growing with the number of open files. A seal releases the lock, and
+		// other writers may create chunks meanwhile, so both bounds are checked
+		// again after each one.
+		sealedMemory := false
+		for {
+			overFile := len(up.writableChunks) >= swapRefusedWritableChunks
+			overShared := !sealedMemory && up.memChunksAtCeiling()
+			if !overFile && !overShared {
+				break
 			}
-		}
-		// Once the memory chunks of all files reach the shared ceiling, a
-		// file seals one of its own for the new one. With none to seal, the
-		// write fails as the refused swap file made it fail, rather than
-		// memory growing with the number of open files.
-		if !sealed && up.memChunksAtCeiling() {
-			if !up.evictOneWritableChunkLocked() {
-				up.accountant.Release(up.ChunkSize)
-				return nil
+			if overShared {
+				if !up.evictOneWritableChunkLocked(isMemChunk) {
+					up.accountant.Release(up.ChunkSize)
+					return nil
+				}
+				sealedMemory = true
+			} else if !up.evictOneWritableChunkLocked(nil) {
+				break
 			}
 			if existing, found := up.writableChunks[logicChunkIndex]; found {
 				up.accountant.Release(up.ChunkSize)
@@ -237,6 +241,13 @@ func (up *UploadPipeline) writableChunkLocked(logicChunkIndex LogicChunkIndex, i
 	}
 	up.writableChunks[logicChunkIndex] = pageChunk
 	return pageChunk
+}
+
+// isMemChunk reports a chunk held in memory: sealing one frees memory once it
+// has uploaded, sealing a swap chunk frees none.
+func isMemChunk(chunk PageChunk) bool {
+	_, inMemory := chunk.(*MemChunk)
+	return inMemory
 }
 
 // memChunksAtCeiling reports whether the memory chunks of all files reached
@@ -400,12 +411,13 @@ func (up *UploadPipeline) moveToSealed(memChunk PageChunk, logicChunkIndex Logic
 func (up *UploadPipeline) EvictOneWritableChunk() bool {
 	up.chunksLock.Lock()
 	defer up.chunksLock.Unlock()
-	return up.evictOneWritableChunkLocked()
+	return up.evictOneWritableChunkLocked(nil)
 }
 
-// evictOneWritableChunkLocked is EvictOneWritableChunk with chunksLock held.
+// evictOneWritableChunkLocked is EvictOneWritableChunk with chunksLock held,
+// choosing among the chunks eligible accepts, or among all when it is nil.
 // Sealing releases and retakes the lock.
-func (up *UploadPipeline) evictOneWritableChunkLocked() bool {
+func (up *UploadPipeline) evictOneWritableChunkLocked(eligible func(PageChunk) bool) bool {
 	if len(up.writableChunks) == 0 {
 		return false
 	}
@@ -413,6 +425,9 @@ func (up *UploadPipeline) evictOneWritableChunkLocked() bool {
 	bestIndex := LogicChunkIndex(-1)
 	var bestBytes int64
 	for lci, wc := range up.writableChunks {
+		if eligible != nil && !eligible(wc) {
+			continue
+		}
 		if !wc.IsContiguouslyWritten() {
 			continue
 		}
@@ -426,6 +441,9 @@ func (up *UploadPipeline) evictOneWritableChunkLocked() bool {
 		oldestTsNs := int64(math.MaxInt64)
 		var fallbackBytes int64
 		for lci, wc := range up.writableChunks {
+			if eligible != nil && !eligible(wc) {
+				continue
+			}
 			b := wc.WrittenSize()
 			if b == 0 {
 				continue

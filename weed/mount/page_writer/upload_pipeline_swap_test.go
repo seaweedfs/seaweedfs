@@ -666,6 +666,14 @@ func TestSwapRefusedChunksStayUnderTheSharedMemoryCeiling(t *testing.T) {
 	if got := atomic.LoadInt64(&memChunkCounter); got != before {
 		t.Errorf("memory chunks went from %d to %d past the ceiling", before, got)
 	}
+	// That swap chunk is now the file's only chunk. Sealing it would free no
+	// memory, so a write at another index fails too.
+	if n, err := swapped.SaveDataAt([]byte("next"), 5*chunkSize, false, 3); err == nil || n != 0 {
+		t.Errorf("past the ceiling with only a swap chunk to seal: write = %d, %v; want 0 and an error", n, err)
+	}
+	if got := atomic.LoadInt64(&memChunkCounter); got != before {
+		t.Errorf("memory chunks went from %d to %d after sealing a swap chunk", before, got)
+	}
 	// A file with a chunk of its own carries on: it seals that one.
 	if n, err := files[0].SaveDataAt([]byte("y"), 5*chunkSize+100, false, 1000); err != nil || n != 1 {
 		t.Errorf("past the ceiling, a file with a chunk to seal: write = %d, %v", n, err)
@@ -703,5 +711,90 @@ func TestSwapRefusedWritersShareThePerFileBound(t *testing.T) {
 	wg.Wait()
 	if n := over.Load(); n > 0 {
 		t.Errorf("the file held more than %d writable chunks %d times", swapRefusedWritableChunks, n)
+	}
+}
+
+// Both bounds at once. At the shared ceiling a file seals one of its memory
+// chunks to make room for a new one, and that seal releases the lock. Here the
+// seal waits for the only upload slot while memory frees up and another writer
+// brings the file back to swapRefusedWritableChunks. The per-file count must be
+// checked again once the seal returns.
+func TestSwapRefusedSealForTheCeilingRechecksThePerFileBound(t *testing.T) {
+	const chunkSize = 1024
+	base := settledMemChunkCount(t)
+	// The ceiling, 4 * limit, leaves room for the file's chunks and two more.
+	limit := int((base+swapRefusedWritableChunks+2)/4) + 1
+	ceiling := int64(4 * limit)
+	var others []*UploadPipeline
+	defer func() {
+		for _, other := range others {
+			other.Shutdown()
+		}
+	}()
+	for i := int64(0); i < ceiling-base-swapRefusedWritableChunks; i++ {
+		other := NewUploadPipeline(util.NewLimitedConcurrentExecutor(1), chunkSize, nil, limit, unusableSwapDir(t), nil)
+		others = append(others, other)
+		if _, err := other.SaveDataAt([]byte("x"), 100, false, 1); err != nil {
+			t.Fatalf("other file %d: %v", i, err)
+		}
+	}
+
+	gate := make(chan struct{})
+	openGate := sync.OnceFunc(func() { close(gate) })
+	defer openGate()
+	save := func(reader io.Reader, offset int64, size int64, tsNs int64, cleanupFn func()) {
+		<-gate
+		cleanupFn()
+	}
+	up := NewUploadPipeline(util.NewLimitedConcurrentExecutor(1), chunkSize, save, limit, unusableSwapDir(t), nil)
+	defer up.Shutdown()
+	writable := func() int {
+		up.chunksLock.Lock()
+		defer up.chunksLock.Unlock()
+		return len(up.writableChunks)
+	}
+	next := int64(0)
+	write := func() {
+		t.Helper()
+		next++
+		if n, err := up.SaveDataAt([]byte("x"), next*chunkSize+100, false, next); err != nil || n != 1 {
+			t.Fatalf("write %d = %d, %v", next, n, err)
+		}
+	}
+	for writable() < swapRefusedWritableChunks {
+		write()
+	}
+	if got := atomic.LoadInt64(&memChunkCounter); got < ceiling {
+		t.Fatalf("%d memory chunks, want the ceiling of %d", got, ceiling)
+	}
+	// An upload holds the only slot.
+	if !up.EvictOneWritableChunk() {
+		t.Fatal("no chunk to seal")
+	}
+	// A write at the ceiling seals one more chunk and waits for the slot.
+	sealing := make(chan error, 1)
+	go func() {
+		_, err := up.SaveDataAt([]byte("x"), 1000*chunkSize+100, false, 1000)
+		sealing <- err
+	}()
+	deadline := time.Now().Add(5 * time.Second)
+	for writable() != swapRefusedWritableChunks-2 {
+		if time.Now().After(deadline) {
+			t.Fatalf("the write did not seal a chunk: %d writable", writable())
+		}
+		time.Sleep(time.Millisecond)
+	}
+	// Meanwhile memory frees up, and the file is written back to the bound.
+	for writable() < swapRefusedWritableChunks {
+		others[len(others)-1].Shutdown()
+		others = others[:len(others)-1]
+		write()
+	}
+	openGate()
+	if err := <-sealing; err != nil {
+		t.Fatalf("the write that sealed for the ceiling: %v", err)
+	}
+	if n := writable(); n > swapRefusedWritableChunks {
+		t.Errorf("the file holds %d writable chunks, want at most %d", n, swapRefusedWritableChunks)
 	}
 }
