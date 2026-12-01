@@ -33,11 +33,10 @@ func (fh *filerHealth) isHealthy() bool {
 func (fh *filerHealth) recordFailure() {
 	count := atomic.AddInt32(&fh.failureCount, 1)
 
-	// Exponential backoff: 1s, 2s, 4s, 8s, 16s, 32s, max 30s
-	// Calculate 2^(count-1) but cap the result at 30 seconds
-	backoffSeconds := 1 << (count - 1)
-	if backoffSeconds > 30 {
-		backoffSeconds = 30
+	// Exponential backoff: 1s, 2s, 4s, 8s, 16s, then 30s; the shift would wrap past 63 failures
+	backoffSeconds := 30
+	if count <= 5 {
+		backoffSeconds = 1 << (count - 1)
 	}
 	fh.backoffUntilNs.Store(time.Now().Add(time.Duration(backoffSeconds) * time.Second).UnixNano())
 

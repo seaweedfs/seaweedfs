@@ -3,6 +3,7 @@ package filer_client
 import (
 	"sync"
 	"testing"
+	"time"
 )
 
 // Calls through one accessor run concurrently, so each records the filer's health
@@ -36,5 +37,16 @@ func TestFilerHealthIsSafeForConcurrentCalls(t *testing.T) {
 	health.recordSuccess()
 	if !health.isHealthy() {
 		t.Error("unhealthy right after a success")
+	}
+}
+
+// A filer that keeps failing stays backed off, however many times it has failed.
+func TestFilerBackoffHoldsAfterManyFailures(t *testing.T) {
+	fh := &filerHealth{}
+	for i := 0; i < 70; i++ {
+		fh.recordFailure()
+		if left := time.Until(time.Unix(0, fh.backoffUntilNs.Load())); left < 500*time.Millisecond {
+			t.Fatalf("backoff of %v after %d consecutive failures", left, i+1)
+		}
 	}
 }
