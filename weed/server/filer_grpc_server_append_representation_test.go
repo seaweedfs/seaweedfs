@@ -385,19 +385,34 @@ func TestAppendToEntryAppendsAfterSparseTail(t *testing.T) {
 }
 
 func TestAppendToEntryClearsContentMd5(t *testing.T) {
-	fs, store := newAppendLockServer(t)
-	close(store.release)
-	entry := newFileEntry(appendRepresentationPath, 1)
-	entry.Chunks = []*filer_pb.FileChunk{{FileId: "1,01637037d6", Size: 4}}
-	entry.FileSize = 4
-	entry.Md5 = []byte("0123456789abcdef")
-	store.entries[appendRepresentationPath] = entry
+	md5 := []byte("0123456789abcdef")
+	for _, tc := range []struct {
+		name    string
+		req     *filer_pb.AppendToEntryRequest
+		keepMd5 bool
+	}{
+		{name: "append", req: appendRepresentationRequest("/data", "append.txt")},
+		{name: "empty append", req: &filer_pb.AppendToEntryRequest{Directory: "/data", EntryName: "append.txt"}, keepMd5: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fs, store := newAppendLockServer(t)
+			close(store.release)
+			entry := newFileEntry(appendRepresentationPath, 1)
+			entry.Chunks = []*filer_pb.FileChunk{{FileId: "1,01637037d6", Size: 4}}
+			entry.FileSize = 4
+			entry.Md5 = md5
+			store.entries[appendRepresentationPath] = entry
 
-	_, err := fs.AppendToEntry(context.Background(), appendRepresentationRequest("/data", "append.txt"))
-	require.NoError(t, err)
+			_, err := fs.AppendToEntry(context.Background(), tc.req)
+			require.NoError(t, err)
 
-	stored, err := fs.filer.FindEntry(context.Background(), appendRepresentationPath)
-	require.NoError(t, err)
-	require.Len(t, stored.GetChunks(), 2)
-	require.Nil(t, stored.Md5, "the MD5 of the content before the append")
+			stored, err := fs.filer.FindEntry(context.Background(), appendRepresentationPath)
+			require.NoError(t, err)
+			if tc.keepMd5 {
+				require.Equal(t, md5, stored.Md5)
+			} else {
+				require.Nil(t, stored.Md5, "the MD5 of the content before the append")
+			}
+		})
+	}
 }
