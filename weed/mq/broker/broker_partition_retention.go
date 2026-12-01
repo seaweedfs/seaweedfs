@@ -51,7 +51,7 @@ func (b *MessageQueueBroker) loadPartitionsPastRetention(ctx context.Context) {
 		glog.Warningf("list topics to purge: %v", err)
 	}
 	for _, t := range topics {
-		conf, err := b.getTopicConfFromCache(t)
+		conf, err := b.getTopicConfFromCache(ctx, t)
 		if err != nil {
 			continue
 		}
@@ -81,7 +81,7 @@ func (b *MessageQueueBroker) loadPartitionsPastRetention(ctx context.Context) {
 
 func (b *MessageQueueBroker) purgeTopicsPastRetention(ctx context.Context) {
 	for _, t := range b.localTopicManager.ListTopicsInMemory() {
-		conf, err := b.getTopicConfFromCache(t)
+		conf, err := b.getTopicConfFromCache(ctx, t)
 		if err != nil {
 			continue
 		}
@@ -97,13 +97,13 @@ func (b *MessageQueueBroker) purgeTopicsPastRetention(ctx context.Context) {
 // purgeLoadedPartition purges a partition its leader has just loaded, so a topic
 // too cold to stay loaded until the next purge still loses its expired files.
 func (b *MessageQueueBroker) purgeLoadedPartition(t topic.Topic, p *topic.LocalPartition) {
-	conf, err := b.getTopicConfFromCache(t)
-	if err != nil {
-		return
-	}
 	ctx := context.Background()
 	if b.ctx != nil {
 		ctx = b.ctx
+	}
+	conf, err := b.getTopicConfFromCache(ctx, t)
+	if err != nil {
+		return
 	}
 	b.purgePastRetention(ctx, t, conf, p)
 }

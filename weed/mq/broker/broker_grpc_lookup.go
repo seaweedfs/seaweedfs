@@ -36,7 +36,7 @@ func (b *MessageQueueBroker) LookupTopicBrokers(ctx context.Context, request *mq
 
 	// Use cached topic config to avoid expensive filer reads (26% CPU overhead!)
 	// getTopicConfFromCache also validates broker assignments on cache miss (saves 14% CPU)
-	conf, err := b.getTopicConfFromCache(t)
+	conf, err := b.getTopicConfFromCache(ctx, t)
 	if err != nil {
 		glog.V(0).Infof("lookup topic %s conf: %v", request.Topic, err)
 		return ret, err
@@ -265,21 +265,29 @@ func (b *MessageQueueBroker) GetTopicConfiguration(ctx context.Context, request 
 
 	t := topic.FromPbTopic(request.Topic)
 	var conf *mq_pb.ConfigureTopicResponse
-	var createdAtNs, modifiedAtNs int64
+	var entry *filer_pb.Entry
 
-	b.topicConfLock.Lock()
-	defer b.topicConfLock.Unlock()
-	if conf, createdAtNs, modifiedAtNs, err = b.fca.ReadTopicConfFromFilerWithMetadata(t); err != nil {
-		glog.V(0).Infof("get topic configuration %s: %v", request.Topic, err)
-		return nil, fmt.Errorf("failed to read topic configuration: %w", err)
-	}
-
-	// Ensure topic assignments are active
-	err = b.ensureTopicActiveAssignments(t, conf)
+	ctx, unlock, err := b.lockTopicConf(ctx)
 	if err != nil {
-		glog.V(0).Infof("ensure topic active assignments %s: %v", request.Topic, err)
-		return nil, fmt.Errorf("failed to ensure topic assignments: %w", err)
+		return nil, err
 	}
+	defer unlock()
+	if err = retryTopicConfChange(t, func() (err error) {
+		if conf, entry, err = b.fca.ReadTopicConfFromFilerWithMetadata(ctx, t); err != nil {
+			glog.V(0).Infof("get topic configuration %s: %v", request.Topic, err)
+			return fmt.Errorf("failed to read topic configuration: %w", err)
+		}
+		// Ensure topic assignments are active
+		if err = b.ensureTopicActiveAssignments(ctx, t, conf, entry); err != nil {
+			glog.V(0).Infof("ensure topic active assignments %s: %v", request.Topic, err)
+			return fmt.Errorf("failed to ensure topic assignments: %w", err)
+		}
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+	createdAtNs := entry.GetAttributes().GetCrtime() * 1e9
+	modifiedAtNs := entry.GetAttributes().GetMtime() * 1e9
 
 	// Build the response with complete configuration including metadata
 	ret := &mq_pb.GetTopicConfigurationResponse{
@@ -314,7 +322,7 @@ func (b *MessageQueueBroker) GetTopicPublishers(ctx context.Context, request *mq
 
 	// Get topic configuration to find partition assignments
 	var conf *mq_pb.ConfigureTopicResponse
-	if conf, _, _, err = b.fca.ReadTopicConfFromFilerWithMetadata(t); err != nil {
+	if conf, err = b.fca.ReadTopicConfFromFiler(ctx, t); err != nil {
 		glog.V(0).Infof("get topic configuration for publishers %s: %v", request.Topic, err)
 		return nil, fmt.Errorf("failed to read topic configuration: %w", err)
 	}
@@ -368,7 +376,7 @@ func (b *MessageQueueBroker) GetTopicSubscribers(ctx context.Context, request *m
 
 	// Get topic configuration to find partition assignments
 	var conf *mq_pb.ConfigureTopicResponse
-	if conf, _, _, err = b.fca.ReadTopicConfFromFilerWithMetadata(t); err != nil {
+	if conf, err = b.fca.ReadTopicConfFromFiler(ctx, t); err != nil {
 		glog.V(0).Infof("get topic configuration for subscribers %s: %v", request.Topic, err)
 		return nil, fmt.Errorf("failed to read topic configuration: %w", err)
 	}

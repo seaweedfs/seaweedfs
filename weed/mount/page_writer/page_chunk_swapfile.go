@@ -132,7 +132,7 @@ func (sc *SwapFileChunk) WriteDataAt(src []byte, offset int64, tsNs int64) (n in
 	return
 }
 
-func (sc *SwapFileChunk) ReadDataAt(p []byte, off int64, tsNs int64) (maxStop int64) {
+func (sc *SwapFileChunk) ReadDataAt(p []byte, off int64, tsNs int64) (maxStop int64, err error) {
 	sc.RLock()
 	defer sc.RUnlock()
 
@@ -147,12 +147,17 @@ func (sc *SwapFileChunk) ReadDataAt(p []byte, off int64, tsNs int64) (maxStop in
 		logicStop := min(off+int64(len(p)), chunkStartOffset+t.stopOffset)
 		if logicStart < logicStop {
 			actualStart := logicStart - chunkStartOffset + int64(sc.actualChunkIndex)*sc.swapfile.chunkSize
-			if n, err := sc.swapfile.file.ReadAt(p[logicStart-off:logicStop-off], actualStart); err != nil {
-				if err == io.EOF && n == int(logicStop-logicStart) {
-					err = nil
+			want := int(logicStop - logicStart)
+			if n, readErr := sc.swapfile.file.ReadAt(p[logicStart-off:logicStop-off], actualStart); n < want {
+				// The bytes were acknowledged to the writer, so a read that
+				// serves this range from stored chunks or zeros returns data
+				// the application did not write: fail it instead.
+				if readErr == nil || readErr == io.EOF {
+					readErr = io.ErrUnexpectedEOF
 				}
-				glog.Errorf("failed to reading swap file %s: %v", sc.swapfile.file.Name(), err)
-				break
+				err = fmt.Errorf("%w: read swap file in %s [%d,%d) of chunk %d: %w", ErrDirtyDataUnreadable, sc.swapfile.dir, logicStart, logicStop, sc.logicChunkIndex, readErr)
+				glog.Errorf("%v", err)
+				return maxStop, err
 			}
 			maxStop = max(maxStop, logicStop)
 		}

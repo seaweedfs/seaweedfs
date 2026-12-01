@@ -1869,11 +1869,13 @@ func (x *ControlMessage) GetPublisherName() string {
 }
 
 type DataMessage struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Key           []byte                 `protobuf:"bytes,1,opt,name=key,proto3" json:"key,omitempty"`
-	Value         []byte                 `protobuf:"bytes,2,opt,name=value,proto3" json:"value,omitempty"`
-	TsNs          int64                  `protobuf:"varint,3,opt,name=ts_ns,json=tsNs,proto3" json:"ts_ns,omitempty"`
-	Ctrl          *ControlMessage        `protobuf:"bytes,4,opt,name=ctrl,proto3" json:"ctrl,omitempty"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	Key   []byte                 `protobuf:"bytes,1,opt,name=key,proto3" json:"key,omitempty"`
+	Value []byte                 `protobuf:"bytes,2,opt,name=value,proto3" json:"value,omitempty"`
+	TsNs  int64                  `protobuf:"varint,3,opt,name=ts_ns,json=tsNs,proto3" json:"ts_ns,omitempty"`
+	Ctrl  *ControlMessage        `protobuf:"bytes,4,opt,name=ctrl,proto3" json:"ctrl,omitempty"`
+	// log offset, set by FetchMessage; unset from older brokers, -1 when the log has no offset for it
+	Offset        *int64 `protobuf:"varint,5,opt,name=offset,proto3,oneof" json:"offset,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1934,6 +1936,13 @@ func (x *DataMessage) GetCtrl() *ControlMessage {
 		return x.Ctrl
 	}
 	return nil
+}
+
+func (x *DataMessage) GetOffset() int64 {
+	if x != nil && x.Offset != nil {
+		return *x.Offset
+	}
+	return 0
 }
 
 type PublishMessageRequest struct {
@@ -4603,12 +4612,14 @@ const file_mq_broker_proto_rawDesc = "" +
 	"\amessage\"R\n" +
 	"\x0eControlMessage\x12\x19\n" +
 	"\bis_close\x18\x01 \x01(\bR\aisClose\x12%\n" +
-	"\x0epublisher_name\x18\x02 \x01(\tR\rpublisherName\"|\n" +
+	"\x0epublisher_name\x18\x02 \x01(\tR\rpublisherName\"\xa4\x01\n" +
 	"\vDataMessage\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\fR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\fR\x05value\x12\x13\n" +
 	"\x05ts_ns\x18\x03 \x01(\x03R\x04tsNs\x120\n" +
-	"\x04ctrl\x18\x04 \x01(\v2\x1c.messaging_pb.ControlMessageR\x04ctrl\"\xf9\x02\n" +
+	"\x04ctrl\x18\x04 \x01(\v2\x1c.messaging_pb.ControlMessageR\x04ctrl\x12\x1b\n" +
+	"\x06offset\x18\x05 \x01(\x03H\x00R\x06offset\x88\x01\x01B\t\n" +
+	"\a_offset\"\xf9\x02\n" +
 	"\x15PublishMessageRequest\x12E\n" +
 	"\x04init\x18\x01 \x01(\v2/.messaging_pb.PublishMessageRequest.InitMessageH\x00R\x04init\x12/\n" +
 	"\x04data\x18\x02 \x01(\v2\x19.messaging_pb.DataMessageH\x00R\x04data\x1a\xdc\x01\n" +
@@ -5031,6 +5042,7 @@ func file_mq_broker_proto_init() {
 		(*SubscriberToSubCoordinatorResponse_Assignment_)(nil),
 		(*SubscriberToSubCoordinatorResponse_UnAssignment_)(nil),
 	}
+	file_mq_broker_proto_msgTypes[31].OneofWrappers = []any{}
 	file_mq_broker_proto_msgTypes[32].OneofWrappers = []any{
 		(*PublishMessageRequest_Init)(nil),
 		(*PublishMessageRequest_Data)(nil),

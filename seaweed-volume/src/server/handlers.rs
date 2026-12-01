@@ -722,6 +722,7 @@ async fn batch_delete_file_ids(
                 file_ids: batch.clone(),
                 skip_cookie_check: true,
                 fsync: false,
+                skip_replica_check: false,
             })
             .await
             .map_err(|e| format!("batch delete {}: {}", grpc_addr, e))?
@@ -740,6 +741,47 @@ async fn batch_delete_file_ids(
         }
     }
 
+    Ok(())
+}
+
+/// Mirrors Go's checkDeleteReplicas: refuses a delete the master cannot route
+/// to every replica, as the HTTP delete path does, so an offline replica does
+/// not keep the needle once it returns.
+pub(crate) async fn check_delete_replicas(
+    state: &VolumeServerState,
+    vid: u32,
+) -> Result<(), String> {
+    let copy_count = {
+        let store = state.store.read().unwrap();
+        match store.find_volume(VolumeId(vid)) {
+            Some((_, v)) => v.super_block().replica_placement.get_copy_count() as u32,
+            None => return Ok(()),
+        }
+    };
+    if copy_count <= 1 {
+        return Ok(());
+    }
+    let (locations, min_writable_copies) = lookup_volume(
+        state.outgoing_grpc_tls.as_ref(),
+        &state.current_master().await,
+        vid,
+    )
+    .await
+    .map_err(|e| format!("replicating lookup failed for {}: {}", vid, e))?;
+    let copy_count = match min_writable_copies {
+        n if n > 0 && n < copy_count => n,
+        _ => copy_count,
+    };
+    let deletable = locations
+        .iter()
+        .filter(|loc| !loc.read_only || loc.read_only_can_delete)
+        .count();
+    if deletable < copy_count as usize {
+        return Err(format!(
+            "replication locations [{}] is less than volume {} replication copy count [{}]",
+            deletable, vid, copy_count
+        ));
+    }
     Ok(())
 }
 
@@ -3509,10 +3551,19 @@ pub async fn post_handler(
             .is_some_and(|(_, v)| v.super_block().replica_placement.get_copy_count() > 1)
     };
 
+    // A local volume that already refuses writes is refused before the
+    // fan-out, so no replica keeps a needle nothing references.
+    let local_refusal = if needs_replication {
+        let vol = state.store.read().unwrap().writable_volume(vid);
+        vol.and_then(|v| v.check_writable()).err()
+    } else {
+        None
+    };
+
     // The fan-out runs concurrently with the local needle write, like Go's
     // ReplicatedWrite: replicas get the stored bytes with their compression
     // state, so they keep it instead of re-deriving it. The ack waits for both.
-    let replication = if needs_replication {
+    let replication = if needs_replication && local_refusal.is_none() {
         let state_clone = state.clone();
         let path_clone = path.clone();
         let query_clone = match replica_jwt {
@@ -3585,12 +3636,14 @@ pub async fn post_handler(
         None
     };
 
-    let (write_result, refused_before_append) =
-        match write_upload_needle(&state, vid, n, fsync).await {
+    let (write_result, refused_before_append) = match local_refusal {
+        Some(refused) => (Err(refused), true),
+        None => match write_upload_needle(&state, vid, n, fsync).await {
             Ok(Ok(written)) => (Ok(written), false),
             Ok(Err(refused)) => (Err(refused), true),
             Err(error) => (Err(error), false),
-        };
+        },
+    };
 
     // No leader-known gate: when the lookup cannot run, the write must fail
     // rather than be acknowledged on fewer copies than required. The local
@@ -5436,7 +5489,7 @@ fn parse_content_disposition_filename(value: &str) -> Option<String> {
 // ============================================================================
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// A replica that reads the forward and never answers. Each request's
@@ -6421,7 +6474,7 @@ mod tests {
 
     /// Serve `answer` as the master's gRPC LookupVolume. The returned address
     /// carries an unused HTTP port, so a lookup over HTTP would fail.
-    async fn spawn_lookup_master(
+    pub(crate) async fn spawn_lookup_master(
         answer: impl Fn(&str) -> Result<master_pb::LookupVolumeResponse, tonic::Status>
         + Send
         + Sync
@@ -6437,7 +6490,7 @@ mod tests {
         format!("127.0.0.1:1.{}", port)
     }
 
-    fn lookup_answer(
+    pub(crate) fn lookup_answer(
         volume_id: &str,
         locations: Vec<master_pb::Location>,
         error: &str,
@@ -9669,7 +9722,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn http_local_refusal_after_replica_append_is_not_marked() {
+    async fn http_replicated_write_refusal_is_not_marked() {
         for local_read_only in [true, false] {
             use crate::storage::super_block::ReplicaPlacement;
             use tower::ServiceExt;
@@ -9742,18 +9795,18 @@ mod tests {
                 }
             );
             assert!(response.headers().get("x-seaweed-write-outcome").is_none());
-            let (refused, written) = if local_read_only {
-                (&volume, &peer_volume)
-            } else {
-                (&peer_volume, &volume)
-            };
-            assert_eq!(refused.dat_file_size().unwrap(), before);
+            assert_eq!(peer_volume.dat_file_size().unwrap(), before);
+            if local_read_only {
+                assert_eq!(volume.dat_file_size().unwrap(), before);
+                peer_server.abort();
+                continue;
+            }
             let mut stored = Needle {
                 id: NeedleId(id),
                 cookie: Cookie(TEST_COOKIE),
                 ..Needle::default()
             };
-            written.read_needle(&mut stored).unwrap();
+            volume.read_needle(&mut stored).unwrap();
             assert_eq!(stored.data, payload);
             peer_server.abort();
         }

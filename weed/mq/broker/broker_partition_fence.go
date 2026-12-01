@@ -78,7 +78,7 @@ func fenceEpoch(entry *filer_pb.Entry) (int64, error) {
 
 // fenceSealWait is how long a new leader leaves an unsealed fence of an earlier
 // generation to its holder, which may still be persisting what it holds.
-const fenceSealWait = 30 * time.Second
+var fenceSealWait = 30 * time.Second
 
 func (b *MessageQueueBroker) takePartitionFence(ctx context.Context, t topic.Topic, partition topic.Partition, epoch int64) (*topic.PartitionFence, error) {
 	fencePath := topic.PartitionFencePath(t, partition)
@@ -250,10 +250,22 @@ func (b *MessageQueueBroker) retireStaleLeader(t topic.Topic, p *topic.LocalPart
 	if p == nil || p.Fence == nil || (!p.Fence.IsLost() && p.Fence.Epoch >= epoch) {
 		return false
 	}
+	// a new leader keeps waiting however long the last flush takes
+	if _, renewing := b.retiringFences[p]; !renewing && !p.Fence.IsLost() {
+		if b.retiringFences == nil {
+			b.retiringFences = map[*topic.LocalPartition]func(){}
+		}
+		b.retiringFences[p] = b.keepFenceRenewed(p.Fence)
+	}
 	p.Shutdown()
 	b.accessLock.Unlock()
 	p.LogBuffer.WaitForShutdown()
 	b.accessLock.Lock()
+	// concurrent loaders share the renewals, stopped by whichever gets here first so none lands after the seal
+	if stop, renewing := b.retiringFences[p]; renewing {
+		stop()
+		delete(b.retiringFences, p)
+	}
 	// once the broker is stopping, its Shutdown retires p instead
 	removed := b.localTopicManager.RemoveLocalPartition(t, p)
 	if removed && !p.Fence.IsLost() {

@@ -3403,7 +3403,7 @@ impl Volume {
         Ok(Some(offset))
     }
 
-    fn check_writable(&self) -> Result<(), VolumeError> {
+    pub(crate) fn check_writable(&self) -> Result<(), VolumeError> {
         if self.is_closed() {
             return Err(VolumeError::NotFound);
         }
@@ -4227,6 +4227,13 @@ impl Volume {
 
     pub fn is_no_write_can_delete(&self) -> bool {
         self.no_write_flags().1
+    }
+
+    /// What the master is told: low disk space still lets deletes through,
+    /// only no_write_or_delete refuses them. Mirrors Go's reportedReadOnly.
+    pub fn reported_read_only(&self) -> (bool, bool) {
+        let (read_only, no_write_or_delete, _, _) = self.read_only_reasons();
+        (read_only, read_only && !no_write_or_delete)
     }
 
     pub fn last_compact_revision(&self) -> u16 {

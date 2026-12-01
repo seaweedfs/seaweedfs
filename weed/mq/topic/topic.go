@@ -8,11 +8,15 @@ import (
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/mq_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/schema_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/util"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	jsonpb "google.golang.org/protobuf/encoding/protojson"
 )
 
@@ -65,43 +69,75 @@ func (t Topic) ReadConfFile(client filer_pb.SeaweedFilerClient) (*mq_pb.Configur
 	return conf, nil
 }
 
-// ReadConfFileWithMetadata reads the topic configuration and returns it along with file metadata
-func (t Topic) ReadConfFileWithMetadata(client filer_pb.SeaweedFilerClient) (*mq_pb.ConfigureTopicResponse, int64, int64, error) {
-	// Use LookupDirectoryEntry to get both content and metadata
+// ErrConfChanged is a topic.conf save refused because topic.conf is no longer what was read.
+var ErrConfChanged = errors.New("topic.conf changed since it was read")
+
+// ReadConfFileWithMetadata reads the topic configuration along with its entry,
+// which a later WriteConfFile requires unchanged.
+func (t Topic) ReadConfFileWithMetadata(ctx context.Context, client filer_pb.SeaweedFilerClient) (*mq_pb.ConfigureTopicResponse, *filer_pb.Entry, error) {
 	request := &filer_pb.LookupDirectoryEntryRequest{
 		Directory: t.Dir(),
 		Name:      filer.TopicConfFile,
 	}
 
-	resp, err := filer_pb.LookupEntry(context.Background(), client, request)
+	resp, err := filer_pb.LookupEntry(ctx, client, request)
 	if err != nil {
 		if errors.Is(err, filer_pb.ErrNotFound) {
-			return nil, 0, 0, err
+			return nil, nil, err
 		}
-		return nil, 0, 0, fmt.Errorf("lookup topic.conf of %v: %w", t, err)
+		return nil, nil, fmt.Errorf("lookup topic.conf of %v: %w", t, err)
 	}
 
-	// Get file metadata
-	var createdAtNs, modifiedAtNs int64
-	if resp.Entry.Attributes != nil {
-		createdAtNs = resp.Entry.Attributes.Crtime * 1e9 // convert seconds to nanoseconds
-		modifiedAtNs = resp.Entry.Attributes.Mtime * 1e9 // convert seconds to nanoseconds
-	}
-
-	// Parse the configuration
 	conf := &mq_pb.ConfigureTopicResponse{}
 	if err = jsonpb.Unmarshal(resp.Entry.Content, conf); err != nil {
-		return nil, 0, 0, fmt.Errorf("unmarshal topic %v conf: %w", t, err)
+		return nil, nil, fmt.Errorf("unmarshal topic %v conf: %w", t, err)
 	}
 
-	return conf, createdAtNs, modifiedAtNs, nil
+	return conf, resp.Entry, nil
 }
 
-func (t Topic) WriteConfFile(client filer_pb.SeaweedFilerClient, conf *mq_pb.ConfigureTopicResponse) error {
+// WriteConfFile saves conf only while topic.conf is still the entry previous was
+// read as, or still absent when previous is nil; otherwise it fails with ErrConfChanged.
+func (t Topic) WriteConfFile(ctx context.Context, client filer_pb.SeaweedFilerClient, conf *mq_pb.ConfigureTopicResponse, previous *filer_pb.Entry) error {
 	var buf bytes.Buffer
 	filer.ProtoToText(&buf, conf)
-	if err := filer.SaveInsideFiler(context.Background(), client, t.Dir(), filer.TopicConfFile, buf.Bytes()); err != nil {
+	content := buf.Bytes()
+	now := time.Now().Unix()
+	entry := &filer_pb.Entry{
+		Name: filer.TopicConfFile,
+		Attributes: &filer_pb.FuseAttributes{
+			Crtime:   now,
+			Mtime:    now,
+			FileMode: uint32(0644),
+			FileSize: uint64(len(content)),
+			Md5:      util.Md5(content),
+		},
+		Content: content,
+	}
+	condition := &filer_pb.WriteCondition_Clause{Kind: filer_pb.WriteCondition_IF_NOT_EXISTS}
+	if previous != nil {
+		condition = &filer_pb.WriteCondition_Clause{Kind: filer_pb.WriteCondition_IF_ENTRY_EQUAL, ExpectedEntry: previous}
+		if crtime := previous.GetAttributes().GetCrtime(); crtime != 0 {
+			entry.Attributes.Crtime = crtime
+		}
+	}
+	path := t.Dir() + "/" + filer.TopicConfFile
+	resp, err := client.ObjectTransaction(ctx, &filer_pb.ObjectTransactionRequest{
+		LockKey:      path,
+		RouteKey:     s3_constants.ObjectWriteRouteKeyPrefix + path,
+		ConditionKey: path,
+		Condition:    &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{condition}},
+		Mutations:    []*filer_pb.ObjectMutation{{Type: filer_pb.ObjectMutation_PUT, Directory: t.Dir(), Entry: entry}},
+		RequestId:    uuid.NewString(),
+	})
+	if status.Code(err) == codes.FailedPrecondition || resp.GetErrorCode() == filer_pb.FilerError_PRECONDITION_FAILED {
+		return fmt.Errorf("save topic %v conf: %w", t, ErrConfChanged)
+	}
+	if err != nil {
 		return fmt.Errorf("save topic %v conf: %w", t, err)
+	}
+	if resp.Error != "" {
+		return fmt.Errorf("save topic %v conf: %s", t, resp.Error)
 	}
 	return nil
 }

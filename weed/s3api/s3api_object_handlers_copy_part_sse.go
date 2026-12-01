@@ -416,11 +416,6 @@ func (s3a *S3ApiServer) copyObjectPartViaReencryption(
 func (s3a *S3ApiServer) writeEmptyCopyPart(dstBucket, dstObject, uploadID string, partID int) (string, s3err.ErrorCode) {
 	uploadDir, partName := s3a.copyPartLocation(dstBucket, uploadID, partID)
 	upload := s3a.uploadFiler(dstBucket, dstObject)
-	if exists, _ := upload.exists(uploadDir, partName, false); exists {
-		if err := upload.rm(context.Background(), uploadDir, partName, false, false); err != nil {
-			return "", s3err.ErrInternalError
-		}
-	}
 	emptyMd5 := util.Md5(nil)
 	emptyETag := fmt.Sprintf("%x", emptyMd5)
 	if err := upload.mkFile(uploadDir, partName, nil, func(e *filer_pb.Entry) {

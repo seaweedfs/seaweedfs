@@ -2,7 +2,6 @@ package pub_balancer
 
 import (
 	"github.com/seaweedfs/seaweedfs/weed/mq/topic"
-	"google.golang.org/grpc"
 )
 
 /*
@@ -57,17 +56,4 @@ type BalanceActionCreate struct {
 func (balancer *PubBalancer) BalancePublishers() []BalanceAction {
 	action := BalanceTopicPartitionOnBrokers(balancer.Brokers)
 	return []BalanceAction{action}
-}
-
-func (balancer *PubBalancer) ExecuteBalanceAction(actions []BalanceAction, grpcDialOption grpc.DialOption) (err error) {
-	for _, action := range actions {
-		switch action.(type) {
-		case *BalanceActionMove:
-			err = balancer.ExecuteBalanceActionMove(action.(*BalanceActionMove), grpcDialOption)
-		}
-		if err != nil {
-			return err
-		}
-	}
-	return nil
 }

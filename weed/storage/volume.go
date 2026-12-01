@@ -553,7 +553,7 @@ func (v *Volume) ToVolumeInformationMessage(into *master_pb.VolumeInformationMes
 	volumeInfo.FileCount = fileCount
 	volumeInfo.DeleteCount = deletedCount
 	volumeInfo.DeletedByteCount = deletedSize
-	volumeInfo.ReadOnly, _, volumeInfo.ReadOnlyCanDelete, _ = v.ReadOnlyReasons()
+	volumeInfo.ReadOnly, volumeInfo.ReadOnlyCanDelete = v.reportedReadOnly()
 	volumeInfo.ReplicaPlacement = uint32(v.ReplicaPlacement.Byte())
 	volumeInfo.Version = uint32(v.Version())
 	volumeInfo.Ttl = v.Ttl.ToUint32()
@@ -581,6 +581,19 @@ func (v *Volume) IsReadOnly() bool {
 	return readOnly
 }
 
+// CheckWritable is the up-front refusal WriteVolumeNeedle applies before it
+// touches the volume: it returns an error wrapping ErrorReadOnly when the volume
+// refuses writes (read-only flags, unavailable I/O or a low disk), nil otherwise.
+// Callers that act before the write, such as a replica fan-out, use it to refuse
+// a write the local volume is bound to reject. The volume can still turn
+// read-only after this returns, so the write itself re-checks.
+func (v *Volume) CheckWritable() error {
+	if v.IsReadOnly() {
+		return fmt.Errorf("volume %d is %w", v.Id, ErrorReadOnly)
+	}
+	return nil
+}
+
 // ReadOnlyReasons reports whether the volume refuses writes and why, reading the
 // flags once so the reasons cannot disagree with the verdict.
 func (v *Volume) ReadOnlyReasons() (readOnly, noWriteOrDelete, noWriteCanDelete, diskSpaceLow bool) {
@@ -594,6 +607,13 @@ func (v *Volume) ReadOnlyReasons() (readOnly, noWriteOrDelete, noWriteCanDelete,
 	// after NewVolume hands it back.
 	diskSpaceLow = v.location != nil && v.location.isDiskSpaceLow.Load()
 	return noWriteOrDelete || noWriteCanDelete || diskSpaceLow, noWriteOrDelete, noWriteCanDelete, diskSpaceLow
+}
+
+// reportedReadOnly is what the master is told: low disk space still lets
+// deletes through, only noWriteOrDelete refuses them.
+func (v *Volume) reportedReadOnly() (readOnly, readOnlyCanDelete bool) {
+	readOnly, noWriteOrDelete, _, _ := v.ReadOnlyReasons()
+	return readOnly, readOnly && !noWriteOrDelete
 }
 
 var errVolumeUnavailable = errors.New("volume unavailable")

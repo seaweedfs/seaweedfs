@@ -201,7 +201,7 @@ func (b *MessageQueueBroker) requeueHeldGenerations(ctx context.Context, brokers
 	topics, err := b.listStoredTopics(ctx)
 	errs := []error{err}
 	for _, t := range topics {
-		conf, err := b.fca.ReadTopicConfFromFiler(t)
+		conf, err := b.fca.ReadTopicConfFromFiler(ctx, t)
 		if errors.Is(err, filer_pb.ErrNotFound) {
 			continue
 		}
@@ -311,7 +311,7 @@ func (b *MessageQueueBroker) deliverPendingGenerations(ctx context.Context) {
 		conf, read := confs[key]
 		err := confErrs[key]
 		if !read && err == nil {
-			conf, err = b.fca.ReadTopicConfFromFiler(g.topic)
+			conf, err = b.fca.ReadTopicConfFromFiler(ctx, g.topic)
 			confs[key], confErrs[key] = conf, err
 		}
 		if err != nil && !errors.Is(err, filer_pb.ErrNotFound) {
@@ -395,25 +395,30 @@ func (b *MessageQueueBroker) repairAssignments(ctx context.Context) error {
 	topics, err := b.listStoredTopics(ctx)
 	errs := []error{err}
 	for _, t := range topics {
-		if err := b.repairTopicAssignments(t); err != nil {
+		if err := b.repairTopicAssignments(ctx, t); err != nil {
 			errs = append(errs, fmt.Errorf("topic %s: %w", t, err))
 		}
 	}
 	return errors.Join(errs...)
 }
 
-func (b *MessageQueueBroker) repairTopicAssignments(t topic.Topic) error {
-	b.topicConfLock.Lock()
-	defer b.topicConfLock.Unlock()
-	conf, err := b.fca.ReadTopicConfFromFiler(t)
-	if errors.Is(err, filer_pb.ErrNotFound) {
-		// only in memory, not configured yet
-		return nil
-	}
+func (b *MessageQueueBroker) repairTopicAssignments(ctx context.Context, t topic.Topic) error {
+	ctx, unlock, err := b.lockTopicConf(ctx)
 	if err != nil {
 		return err
 	}
-	return b.ensureTopicActiveAssignments(t, conf)
+	defer unlock()
+	return retryTopicConfChange(t, func() error {
+		conf, entry, err := b.fca.ReadTopicConfFromFilerWithMetadata(ctx, t)
+		if errors.Is(err, filer_pb.ErrNotFound) {
+			// only in memory, not configured yet
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		return b.ensureTopicActiveAssignments(ctx, t, conf, entry)
+	})
 }
 
 // isLockOwner reports whether this broker holds an unexpired balancer lease.

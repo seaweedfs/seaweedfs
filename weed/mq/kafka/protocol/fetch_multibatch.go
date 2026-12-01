@@ -138,7 +138,7 @@ func (f *MultiBatchFetcher) FetchMultipleBatches(ctx context.Context, topicName 
 		// Add this batch to combined result
 		combinedBatches = append(combinedBatches, batch...)
 		totalSize += batchSize
-		currentOffset += int64(len(smqRecords))
+		currentOffset = smqRecords[len(smqRecords)-1].GetOffset() + 1
 		batchCount++
 
 		// If this is a small batch, we might be at the end
@@ -188,8 +188,8 @@ func (f *MultiBatchFetcher) constructSingleRecordBatch(topicName string, baseOff
 	// Attributes (2 bytes) - no compression, etc.
 	batch = append(batch, 0, 0)
 
-	// Last offset delta (4 bytes)
-	lastOffsetDelta := int32(len(smqRecords) - 1)
+	// Last offset delta (4 bytes); stored offsets may have holes, so deltas come from them
+	lastOffsetDelta := int32(smqRecords[len(smqRecords)-1].GetOffset() - baseOffset)
 	lastOffsetDeltaBytes := make([]byte, 4)
 	binary.BigEndian.PutUint32(lastOffsetDeltaBytes, uint32(lastOffsetDelta))
 	batch = append(batch, lastOffsetDeltaBytes...)
@@ -224,7 +224,7 @@ func (f *MultiBatchFetcher) constructSingleRecordBatch(topicName string, baseOff
 	batch = append(batch, recordCountBytes...)
 
 	// Add individual records from SMQ records
-	for i, smqRecord := range smqRecords {
+	for _, smqRecord := range smqRecords {
 		// Build individual record
 		recordBytes := make([]byte, 0, 128)
 
@@ -237,7 +237,7 @@ func (f *MultiBatchFetcher) constructSingleRecordBatch(topicName string, baseOff
 		recordBytes = append(recordBytes, encodeVarint(timestampDelta)...)
 
 		// Offset delta (varint)
-		offsetDelta := int64(i)
+		offsetDelta := smqRecord.GetOffset() - baseOffset
 		recordBytes = append(recordBytes, encodeVarint(offsetDelta)...)
 
 		// Key length and key (varint + data) - decode RecordValue to get original Kafka message

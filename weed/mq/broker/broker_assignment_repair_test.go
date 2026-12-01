@@ -15,28 +15,11 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/mq_pb"
-	"github.com/seaweedfs/seaweedfs/weed/util"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
-	"google.golang.org/protobuf/proto"
 )
-
-// DistributedLock grants every request, so the broker asking is the balancer.
-func (f *fencingFiler) DistributedLock(_ context.Context, req *filer_pb.LockRequest) (*filer_pb.LockResponse, error) {
-	return &filer_pb.LockResponse{RenewToken: "token", LockOwner: req.Owner, Generation: 1}, nil
-}
-
-func (f *fencingFiler) CreateEntry(_ context.Context, req *filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error) {
-	f.put(string(util.NewFullPath(req.Directory, req.Entry.Name)), proto.Clone(req.Entry).(*filer_pb.Entry))
-	return &filer_pb.CreateEntryResponse{}, nil
-}
-
-func (f *fencingFiler) UpdateEntry(_ context.Context, req *filer_pb.UpdateEntryRequest) (*filer_pb.UpdateEntryResponse, error) {
-	f.put(string(util.NewFullPath(req.Directory, req.Entry.Name)), proto.Clone(req.Entry).(*filer_pb.Entry))
-	return &filer_pb.UpdateEntryResponse{}, nil
-}
 
 // electBalancer makes b the settled balancer, holding the lock its fencing filer grants.
 func electBalancer(t *testing.T, b *MessageQueueBroker) {
@@ -120,7 +103,7 @@ func TestRepairedAssignmentReachesTheLeader(t *testing.T) {
 	followerAddr, _ := startFollower(t, &MessageQueueBroker{})
 
 	assignment := &mq_pb.BrokerPartitionAssignment{Partition: fenceTestPartition.ToPbPartition(), LeaderBroker: leaderAddr, Epoch: 1}
-	if err := balancer.fca.SaveTopicConfToFiler(fenceTestTopic, &mq_pb.ConfigureTopicResponse{BrokerPartitionAssignments: []*mq_pb.BrokerPartitionAssignment{assignment}}); err != nil {
+	if err := balancer.fca.SaveTopicConfToFiler(context.Background(), fenceTestTopic, &mq_pb.ConfigureTopicResponse{BrokerPartitionAssignments: []*mq_pb.BrokerPartitionAssignment{assignment}}, nil); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := leader.AssignTopicPartitions(context.Background(), &mq_pb.AssignTopicPartitionsRequest{
@@ -138,17 +121,11 @@ func TestRepairedAssignmentReachesTheLeader(t *testing.T) {
 
 	balancer.PubBalancer.AddBroker(leaderAddr)
 	balancer.PubBalancer.AddBroker(followerAddr)
-	balancer.topicConfLock.Lock()
-	conf, err := balancer.fca.ReadTopicConfFromFiler(fenceTestTopic)
-	if err == nil {
-		err = balancer.ensureTopicActiveAssignments(fenceTestTopic, conf)
-	}
-	balancer.topicConfLock.Unlock()
-	if err != nil {
+	if err := balancer.repairTopicAssignments(context.Background(), fenceTestTopic); err != nil {
 		t.Fatal(err)
 	}
 	balancer.deliverPendingGenerations(context.Background())
-	stored, err := balancer.fca.ReadTopicConfFromFiler(fenceTestTopic)
+	stored, err := balancer.fca.ReadTopicConfFromFiler(context.Background(), fenceTestTopic)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -182,9 +159,9 @@ func TestJoiningBrokerBecomesAFollower(t *testing.T) {
 	followerAddr, _ := startFollower(t, &MessageQueueBroker{})
 	f.put("/topics/test", &filer_pb.Entry{Name: "test", IsDirectory: true})
 	f.put(fenceTestTopic.Dir(), &filer_pb.Entry{Name: fenceTestTopic.Name, IsDirectory: true})
-	if err := balancer.fca.SaveTopicConfToFiler(fenceTestTopic, &mq_pb.ConfigureTopicResponse{BrokerPartitionAssignments: []*mq_pb.BrokerPartitionAssignment{
+	if err := balancer.fca.SaveTopicConfToFiler(context.Background(), fenceTestTopic, &mq_pb.ConfigureTopicResponse{BrokerPartitionAssignments: []*mq_pb.BrokerPartitionAssignment{
 		{Partition: fenceTestPartition.ToPbPartition(), LeaderBroker: leaderAddr, Epoch: 1},
-	}}); err != nil {
+	}}, nil); err != nil {
 		t.Fatal(err)
 	}
 	// its own accessor, as the balancer's tracks filer health unsynchronized
@@ -194,7 +171,7 @@ func TestJoiningBrokerBecomesAFollower(t *testing.T) {
 	}
 	storedAssignment := func() *mq_pb.BrokerPartitionAssignment {
 		t.Helper()
-		conf, err := reader.ReadTopicConfFromFiler(fenceTestTopic)
+		conf, err := reader.ReadTopicConfFromFiler(context.Background(), fenceTestTopic)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -275,7 +252,7 @@ func TestRefusedGenerationIsResent(t *testing.T) {
 	f.put("/topics/test", &filer_pb.Entry{Name: "test", IsDirectory: true})
 	f.put(fenceTestTopic.Dir(), &filer_pb.Entry{Name: fenceTestTopic.Name, IsDirectory: true})
 	assignment := &mq_pb.BrokerPartitionAssignment{Partition: fenceTestPartition.ToPbPartition(), LeaderBroker: leaderAddr, Epoch: 1}
-	if err := balancer.fca.SaveTopicConfToFiler(fenceTestTopic, &mq_pb.ConfigureTopicResponse{BrokerPartitionAssignments: []*mq_pb.BrokerPartitionAssignment{assignment}}); err != nil {
+	if err := balancer.fca.SaveTopicConfToFiler(context.Background(), fenceTestTopic, &mq_pb.ConfigureTopicResponse{BrokerPartitionAssignments: []*mq_pb.BrokerPartitionAssignment{assignment}}, nil); err != nil {
 		t.Fatal(err)
 	}
 	// loaded for a publisher whose stream keeps it
@@ -333,9 +310,9 @@ func TestSupersededGenerationIsDropped(t *testing.T) {
 	_, balancer := newFencingFiler(t)
 	electBalancer(t, balancer)
 	leader, leaderAddr := startBroker(t, balancer.currentFiler, nil)
-	if err := balancer.fca.SaveTopicConfToFiler(fenceTestTopic, &mq_pb.ConfigureTopicResponse{BrokerPartitionAssignments: []*mq_pb.BrokerPartitionAssignment{
+	if err := balancer.fca.SaveTopicConfToFiler(context.Background(), fenceTestTopic, &mq_pb.ConfigureTopicResponse{BrokerPartitionAssignments: []*mq_pb.BrokerPartitionAssignment{
 		{Partition: fenceTestPartition.ToPbPartition(), LeaderBroker: leaderAddr, Epoch: 3},
-	}}); err != nil {
+	}}, nil); err != nil {
 		t.Fatal(err)
 	}
 	balancer.pendingGenerations.add(fenceTestTopic, &mq_pb.BrokerPartitionAssignment{Partition: fenceTestPartition.ToPbPartition(), LeaderBroker: leaderAddr, Epoch: 2})
@@ -376,13 +353,13 @@ func TestStalledLeaderDelaysOnlyItsOwnGenerations(t *testing.T) {
 	}
 	for _, st := range stalledTopics {
 		stalled := &mq_pb.BrokerPartitionAssignment{Partition: fenceTestPartition.ToPbPartition(), LeaderBroker: stalledAddr, Epoch: 2}
-		if err := balancer.fca.SaveTopicConfToFiler(st, &mq_pb.ConfigureTopicResponse{BrokerPartitionAssignments: []*mq_pb.BrokerPartitionAssignment{stalled}}); err != nil {
+		if err := balancer.fca.SaveTopicConfToFiler(context.Background(), st, &mq_pb.ConfigureTopicResponse{BrokerPartitionAssignments: []*mq_pb.BrokerPartitionAssignment{stalled}}, nil); err != nil {
 			t.Fatal(err)
 		}
 		balancer.pendingGenerations.add(st, stalled)
 	}
 	assignment := &mq_pb.BrokerPartitionAssignment{Partition: fenceTestPartition.ToPbPartition(), LeaderBroker: healthyAddr, FollowerBroker: followerAddr, Epoch: 2}
-	if err := balancer.fca.SaveTopicConfToFiler(fenceTestTopic, &mq_pb.ConfigureTopicResponse{BrokerPartitionAssignments: []*mq_pb.BrokerPartitionAssignment{assignment}}); err != nil {
+	if err := balancer.fca.SaveTopicConfToFiler(context.Background(), fenceTestTopic, &mq_pb.ConfigureTopicResponse{BrokerPartitionAssignments: []*mq_pb.BrokerPartitionAssignment{assignment}}, nil); err != nil {
 		t.Fatal(err)
 	}
 	balancer.pendingGenerations.add(fenceTestTopic, assignment)
@@ -417,7 +394,7 @@ func TestUnsentGenerationsStayPending(t *testing.T) {
 		})
 		st := topic.NewTopic("test", fmt.Sprintf("s%d", i))
 		stalled := &mq_pb.BrokerPartitionAssignment{Partition: fenceTestPartition.ToPbPartition(), LeaderBroker: stalledAddr, Epoch: 2}
-		if err := balancer.fca.SaveTopicConfToFiler(st, &mq_pb.ConfigureTopicResponse{BrokerPartitionAssignments: []*mq_pb.BrokerPartitionAssignment{stalled}}); err != nil {
+		if err := balancer.fca.SaveTopicConfToFiler(context.Background(), st, &mq_pb.ConfigureTopicResponse{BrokerPartitionAssignments: []*mq_pb.BrokerPartitionAssignment{stalled}}, nil); err != nil {
 			t.Fatal(err)
 		}
 		balancer.pendingGenerations.add(st, stalled)
@@ -442,7 +419,7 @@ func TestRecreatedPartitionGenerationIsQueued(t *testing.T) {
 
 	recreated := topic.Partition{RingSize: fenceTestPartition.RingSize, RangeStart: fenceTestPartition.RangeStart, RangeStop: fenceTestPartition.RangeStop, UnixTimeNs: 2}
 	assignment := &mq_pb.BrokerPartitionAssignment{Partition: recreated.ToPbPartition(), LeaderBroker: leaderAddr, Epoch: 2}
-	if err := balancer.fca.SaveTopicConfToFiler(fenceTestTopic, &mq_pb.ConfigureTopicResponse{BrokerPartitionAssignments: []*mq_pb.BrokerPartitionAssignment{assignment}}); err != nil {
+	if err := balancer.fca.SaveTopicConfToFiler(context.Background(), fenceTestTopic, &mq_pb.ConfigureTopicResponse{BrokerPartitionAssignments: []*mq_pb.BrokerPartitionAssignment{assignment}}, nil); err != nil {
 		t.Fatal(err)
 	}
 	balancer.pendingGenerations.add(fenceTestTopic, assignment)
@@ -483,13 +460,13 @@ func TestNewBalancerHandsOverAnUndeliveredGeneration(t *testing.T) {
 	// the earlier balancer saved epoch 2 with a follower, but the leader still serves epoch 1
 	load(fenceTestTopic, &mq_pb.BrokerPartitionAssignment{Partition: fenceTestPartition.ToPbPartition(), LeaderBroker: leaderAddr, Epoch: 1})
 	saved := &mq_pb.BrokerPartitionAssignment{Partition: fenceTestPartition.ToPbPartition(), LeaderBroker: leaderAddr, FollowerBroker: followerAddr, Epoch: 2}
-	if err := balancer.fca.SaveTopicConfToFiler(fenceTestTopic, &mq_pb.ConfigureTopicResponse{BrokerPartitionAssignments: []*mq_pb.BrokerPartitionAssignment{saved}}); err != nil {
+	if err := balancer.fca.SaveTopicConfToFiler(context.Background(), fenceTestTopic, &mq_pb.ConfigureTopicResponse{BrokerPartitionAssignments: []*mq_pb.BrokerPartitionAssignment{saved}}, nil); err != nil {
 		t.Fatal(err)
 	}
 	// and the leader already serves this one's saved generation
 	held := &mq_pb.BrokerPartitionAssignment{Partition: fenceTestPartition.ToPbPartition(), LeaderBroker: leaderAddr, FollowerBroker: followerAddr, Epoch: 3}
 	heldCopy := load(current, held)
-	if err := balancer.fca.SaveTopicConfToFiler(current, &mq_pb.ConfigureTopicResponse{BrokerPartitionAssignments: []*mq_pb.BrokerPartitionAssignment{held}}); err != nil {
+	if err := balancer.fca.SaveTopicConfToFiler(context.Background(), current, &mq_pb.ConfigureTopicResponse{BrokerPartitionAssignments: []*mq_pb.BrokerPartitionAssignment{held}}, nil); err != nil {
 		t.Fatal(err)
 	}
 
@@ -528,7 +505,7 @@ func TestLateStatsStillHandOverAnUndeliveredGeneration(t *testing.T) {
 		t.Fatal(err)
 	}
 	saved := &mq_pb.BrokerPartitionAssignment{Partition: fenceTestPartition.ToPbPartition(), LeaderBroker: leaderAddr, FollowerBroker: followerAddr, Epoch: 2}
-	if err := balancer.fca.SaveTopicConfToFiler(fenceTestTopic, &mq_pb.ConfigureTopicResponse{BrokerPartitionAssignments: []*mq_pb.BrokerPartitionAssignment{saved}}); err != nil {
+	if err := balancer.fca.SaveTopicConfToFiler(context.Background(), fenceTestTopic, &mq_pb.ConfigureTopicResponse{BrokerPartitionAssignments: []*mq_pb.BrokerPartitionAssignment{saved}}, nil); err != nil {
 		t.Fatal(err)
 	}
 
@@ -561,7 +538,7 @@ func TestLeaderReconnectingDuringTheScanGetsItsGeneration(t *testing.T) {
 		t.Fatal(err)
 	}
 	saved := &mq_pb.BrokerPartitionAssignment{Partition: fenceTestPartition.ToPbPartition(), LeaderBroker: leaderAddr, FollowerBroker: followerAddr, Epoch: 2}
-	if err := balancer.fca.SaveTopicConfToFiler(fenceTestTopic, &mq_pb.ConfigureTopicResponse{BrokerPartitionAssignments: []*mq_pb.BrokerPartitionAssignment{saved}}); err != nil {
+	if err := balancer.fca.SaveTopicConfToFiler(context.Background(), fenceTestTopic, &mq_pb.ConfigureTopicResponse{BrokerPartitionAssignments: []*mq_pb.BrokerPartitionAssignment{saved}}, nil); err != nil {
 		t.Fatal(err)
 	}
 	leaderStats := balancer.PubBalancer.AddBroker(leaderAddr)
@@ -628,9 +605,9 @@ func TestJoinStaysPendingWhenTopicsCannotBeListed(t *testing.T) {
 	followerAddr, _ := startFollower(t, &MessageQueueBroker{})
 	f.put("/topics/test", &filer_pb.Entry{Name: "test", IsDirectory: true})
 	f.put(fenceTestTopic.Dir(), &filer_pb.Entry{Name: fenceTestTopic.Name, IsDirectory: true})
-	if err := balancer.fca.SaveTopicConfToFiler(fenceTestTopic, &mq_pb.ConfigureTopicResponse{BrokerPartitionAssignments: []*mq_pb.BrokerPartitionAssignment{
+	if err := balancer.fca.SaveTopicConfToFiler(context.Background(), fenceTestTopic, &mq_pb.ConfigureTopicResponse{BrokerPartitionAssignments: []*mq_pb.BrokerPartitionAssignment{
 		{Partition: fenceTestPartition.ToPbPartition(), LeaderBroker: leaderAddr, Epoch: 1},
-	}}); err != nil {
+	}}, nil); err != nil {
 		t.Fatal(err)
 	}
 	balancer.PubBalancer.AddBroker(leaderAddr)
@@ -648,7 +625,7 @@ func TestJoinStaysPendingWhenTopicsCannotBeListed(t *testing.T) {
 	if repaired := balancer.repairAssignmentsAfterJoins(ctx, 0); repaired != joins {
 		t.Fatalf("join still pending after a sweep that listed every topic")
 	}
-	conf, err := balancer.fca.ReadTopicConfFromFiler(fenceTestTopic)
+	conf, err := balancer.fca.ReadTopicConfFromFiler(context.Background(), fenceTestTopic)
 	if err != nil {
 		t.Fatal(err)
 	}

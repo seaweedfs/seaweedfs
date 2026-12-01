@@ -154,7 +154,7 @@ func TestDeleteChunksDropsManifestAfterMaxRetries(t *testing.T) {
 	manifest := &filer_pb.FileChunk{FileId: "3,01637037d6", Size: 8, IsChunkManifest: true}
 
 	f.DeleteUncommittedChunks(context.Background(), []*filer_pb.FileChunk{manifest})
-	makeManifestRetryDue(f, MaxRetryAttempts+1)
+	makeManifestRetryDue(f, MaxRetryAttempts+deadLetterQueues+1)
 	f.processManifestRetries(context.Background())
 	if got := queuedDeletions(f); !slices.Equal(got, []string{"3,01637037d6"}) {
 		t.Fatalf("queued %v after giving up, want the manifest needle alone", got)

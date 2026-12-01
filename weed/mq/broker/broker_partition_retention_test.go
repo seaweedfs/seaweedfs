@@ -430,10 +430,10 @@ func TestBalancerLoadsAPartitionPastRetention(t *testing.T) {
 	leader, leaderAddr := startBroker(t, balancer.currentFiler, nil)
 	f.put("/topics/test", &filer_pb.Entry{Name: "test", IsDirectory: true})
 	f.put(fenceTestTopic.Dir(), &filer_pb.Entry{Name: fenceTestTopic.Name, IsDirectory: true})
-	if err := balancer.fca.SaveTopicConfToFiler(fenceTestTopic, &mq_pb.ConfigureTopicResponse{
+	if err := balancer.fca.SaveTopicConfToFiler(context.Background(), fenceTestTopic, &mq_pb.ConfigureTopicResponse{
 		BrokerPartitionAssignments: []*mq_pb.BrokerPartitionAssignment{{Partition: fenceTestPartition.ToPbPartition(), LeaderBroker: leaderAddr, Epoch: 1}},
 		Retention:                  &mq_pb.TopicRetention{RetentionSeconds: 3600, Enabled: true},
-	}); err != nil {
+	}, nil); err != nil {
 		t.Fatal(err)
 	}
 	now := time.Now()

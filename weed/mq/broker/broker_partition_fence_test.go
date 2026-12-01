@@ -47,6 +47,7 @@ type fencingFiler struct {
 	lagging map[string]*filer_pb.Entry
 	// lookups wait for their caller to give up, as a stalled filer does
 	stalled bool
+	lookups atomic.Int32
 	// listings fail this many times, as a filer that is briefly unavailable does
 	failLists int
 	// listings wait for their caller to give up
@@ -100,6 +101,7 @@ func (f *fencingFiler) ListEntries(req *filer_pb.ListEntriesRequest, stream file
 }
 
 func (f *fencingFiler) LookupDirectoryEntry(ctx context.Context, req *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
+	f.lookups.Add(1)
 	f.mu.Lock()
 	if f.stalled {
 		f.mu.Unlock()
@@ -169,6 +171,36 @@ func (f *fencingFiler) apply(req *filer_pb.ObjectTransactionRequest) *filer_pb.O
 		f.entries[string(util.NewFullPath(m.Directory, stored.Name))] = stored
 	}
 	return &filer_pb.ObjectTransactionResponse{}
+}
+
+// CreateEntry and UpdateEntry store unconditionally, as the filer does for a write without a condition.
+func (f *fencingFiler) CreateEntry(_ context.Context, req *filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.beforeApply != nil {
+		f.beforeApply()
+	}
+	f.entries[string(util.NewFullPath(req.Directory, req.Entry.Name))] = proto.Clone(req.Entry).(*filer_pb.Entry)
+	return &filer_pb.CreateEntryResponse{}, nil
+}
+
+func (f *fencingFiler) UpdateEntry(_ context.Context, req *filer_pb.UpdateEntryRequest) (*filer_pb.UpdateEntryResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.beforeApply != nil {
+		f.beforeApply()
+	}
+	f.entries[string(util.NewFullPath(req.Directory, req.Entry.Name))] = proto.Clone(req.Entry).(*filer_pb.Entry)
+	return &filer_pb.UpdateEntryResponse{}, nil
+}
+
+// DistributedLock grants every request, so the broker asking first is the balancer.
+func (f *fencingFiler) DistributedLock(_ context.Context, req *filer_pb.LockRequest) (*filer_pb.LockResponse, error) {
+	return &filer_pb.LockResponse{RenewToken: "token", LockOwner: req.Owner, Generation: 1}, nil
+}
+
+func (f *fencingFiler) DistributedUnlock(context.Context, *filer_pb.UnlockRequest) (*filer_pb.UnlockResponse, error) {
+	return &filer_pb.UnlockResponse{}, nil
 }
 
 func (f *fencingFiler) AssignVolume(context.Context, *filer_pb.AssignVolumeRequest) (*filer_pb.AssignVolumeResponse, error) {
@@ -451,7 +483,7 @@ func TestReassignmentReloadsAnOlderEpoch(t *testing.T) {
 	if reloaded == old || reloaded.Fence.Epoch != 2 {
 		t.Fatalf("serving fence %+v after an assignment at epoch 2", reloaded.Fence)
 	}
-	txns := f.transactions()
+	txns := withoutRenewals(f.transactions())
 	if len(txns) != 4 || !strings.HasPrefix(txns[1].Mutations[0].Entry.Name, "20") || !fenceSealed(txns[2].Mutations[0].Entry) || txns[3].Mutations[0].Entry.Name != topic.PartitionFenceName {
 		t.Errorf("%d transactions, want the old copy's last window and seal before the new fence", len(txns))
 	}
@@ -515,10 +547,10 @@ func TestConcurrentReloadsWaitForTheLastFlush(t *testing.T) {
 		t.Fatalf("serving fence %+v", current.Fence)
 	}
 	var names []string
-	for _, txn := range f.transactions() {
+	txns := withoutRenewals(f.transactions())
+	for _, txn := range txns {
 		names = append(names, txn.Mutations[0].Entry.Name)
 	}
-	txns := f.transactions()
 	if len(names) != 4 || names[0] != topic.PartitionFenceName || !strings.HasPrefix(names[1], "20") || !fenceSealed(txns[2].Mutations[0].Entry) || names[3] != topic.PartitionFenceName {
 		t.Errorf("transactions %v, want the old copy's last window and one seal before one new fence", names)
 	}
@@ -527,6 +559,15 @@ func TestConcurrentReloadsWaitForTheLastFlush(t *testing.T) {
 			t.Errorf("%s was refused", txn.Mutations[0].Entry.Name)
 		}
 	}
+}
+
+// withoutRenewals drops fence renewals, the unsealed fence writes that keep the token they require.
+func withoutRenewals(txns []*filer_pb.ObjectTransactionRequest) []*filer_pb.ObjectTransactionRequest {
+	return slices.DeleteFunc(txns, func(txn *filer_pb.ObjectTransactionRequest) bool {
+		entry, clauses := txn.Mutations[0].Entry, txn.Condition.GetClauses()
+		return entry.Name == topic.PartitionFenceName && !fenceSealed(entry) && len(clauses) == 1 &&
+			clauses[0].Kind == filer_pb.WriteCondition_IF_ETAG_MATCH && slices.Equal(clauses[0].Etags, []string{string(entry.Extended[s3_constants.ExtETagKey])})
+	})
 }
 
 func fenceAt(writer string, epoch string, mtime int64, sealed bool) *filer_pb.Entry {

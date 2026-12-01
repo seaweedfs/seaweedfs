@@ -124,6 +124,9 @@ func (wfs *WFS) Create(cancel <-chan struct{}, in *fuse.CreateIn, name string, o
 		fileHandle.SetEntry(newEntry)
 	}
 	fileHandle.RememberPath(entryFullPath)
+	if !existed {
+		wfs.exportedHandles.AcquireHandle(inode, entryFullPath)
+	}
 	// Mark dirty so the deferred filer create happens on Flush, even if the
 	// file is closed without any writes. An eager create has already
 	// persisted the entry, so its handle starts clean.
@@ -657,6 +660,7 @@ func (wfs *WFS) truncateEntry(ctx context.Context, entryFullPath util.FullPath, 
 		next.Content = nil
 		next.Chunks = nil
 		next.Attributes.FileSize = 0
+		next.Attributes.Md5 = nil
 		clearS3Encryption(next)
 		truncNow := time.Now()
 		next.Attributes.Mtime = truncNow.Unix()
