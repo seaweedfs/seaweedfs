@@ -464,3 +464,43 @@ func TestReadMessagesAtOffset_DiskEntriesOutOfOrder(t *testing.T) {
 		}
 	}
 }
+
+// diskReadFrom serves offset-based disk reads from runs of offsets delivered in turn,
+// as a reader that goes through the log files and then the parquet files does.
+func diskReadFrom(runs ...[2]int64) LogReadFromDiskFuncType {
+	return func(start MessagePosition, stopTsNs int64, eachLogEntryFn EachLogEntryFuncType) (MessagePosition, bool, error) {
+		for _, run := range runs {
+			for offset := max(run[0], start.Offset); offset <= run[1]; offset++ {
+				if done, err := eachLogEntryFn(&filer_pb.LogEntry{Offset: offset, Data: []byte("v")}); done || err != nil {
+					return start, false, err
+				}
+			}
+		}
+		return start, false, nil
+	}
+}
+
+// Log files and a parquet file compacted from them both hold offsets 1000-1499;
+// each offset is returned once.
+func TestReadMessagesAtOffset_DiskOffsetsInLogsAndParquet(t *testing.T) {
+	lb := NewLogBuffer("test", time.Hour, nil, nil, func() {})
+	lb.hasOffsets = true
+	lb.bufferStartOffset = 1500
+	lb.offset = 1500
+	lb.ReadFromDiskFn = diskReadFrom([2]int64{1000, 1499}, [2]int64{0, 1499})
+
+	for _, startOffset := range []int64{1100, 0} {
+		messages, nextOffset, _, _, err := lb.ReadMessagesAtOffset(startOffset, 5, 1<<20)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i, m := range messages {
+			if m.Offset != startOffset+int64(i) {
+				t.Fatalf("read at %d: message %d has offset %d", startOffset, i, m.Offset)
+			}
+		}
+		if len(messages) != 5 || nextOffset != startOffset+5 {
+			t.Fatalf("read at %d: %d messages, next %d", startOffset, len(messages), nextOffset)
+		}
+	}
+}

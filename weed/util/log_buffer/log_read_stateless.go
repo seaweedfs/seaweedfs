@@ -253,11 +253,17 @@ func readHistoricalDataFromDisk(
 	// Files whose names sort out of offset order deliver entries out of order, so
 	// keep the chunk's offsets wherever they come and stop a bounded way past it.
 	outside := 0
+	// log files and the parquet files compacted from them can both deliver an offset
+	seen := make(map[int64]bool, chunkSize)
 	eachMessageFn := func(logEntry *filer_pb.LogEntry) (isDone bool, err error) {
 		if logEntry.Offset < chunkStartOffset || logEntry.Offset >= chunkEndOffset {
 			outside++
 			return outside >= chunkSize, nil
 		}
+		if seen[logEntry.Offset] {
+			return false, nil
+		}
+		seen[logEntry.Offset] = true
 		chunkMessages = append(chunkMessages, logEntry)
 		return len(chunkMessages) >= chunkSize, nil
 	}
