@@ -163,18 +163,26 @@ func TestShutdownWaitsForDrainedPartitions(t *testing.T) {
 	}
 }
 
-// Shutdown leaves partitions registered, so a drain that arrives while the
-// broker flushes shuts the same partition down again.
-func TestRemoveAfterShutdownWithSubscriber(t *testing.T) {
+// A removal racing Shutdown used to detach the partition after Shutdown's
+// snapshot and before it was retired, so Shutdown returned without waiting for
+// its flush. Once Shutdown starts, the partition stays for Shutdown to retire.
+func TestRemoveAfterShutdownStarts(t *testing.T) {
 	manager := NewLocalTopicManager()
-	tp := NewTopic("test", "drained-while-stopping")
+	tp := NewTopic("test", "removed-while-stopping")
 	partition := Partition{RingSize: 2520, RangeStart: 0, RangeStop: 2520}
-	p := NewLocalPartition(partition, 3600, nil, nil)
-	manager.AddLocalPartition(tp, p)
-	p.Subscribers.AddSubscriber("subscriber", NewLocalSubscriber())
+	manager.AddLocalPartition(tp, NewLocalPartition(partition, 3600, nil, nil))
 
 	manager.Shutdown()
-	if !manager.RemoveLocalPartition(tp, partition) {
-		t.Fatal("partition not removed")
+	if manager.RemoveLocalPartition(tp, partition) {
+		t.Fatal("removed a partition after Shutdown started")
 	}
+}
+
+// A partition can be shut down again, for example while a subscriber is
+// still registered, without closing that subscriber's stop channel twice.
+func TestPartitionShutdownTwiceWithSubscriber(t *testing.T) {
+	p := NewLocalPartition(Partition{RingSize: 2520, RangeStart: 0, RangeStop: 2520}, 3600, nil, nil)
+	p.Subscribers.AddSubscriber("subscriber", NewLocalSubscriber())
+	p.Shutdown()
+	p.Shutdown()
 }
