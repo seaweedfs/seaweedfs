@@ -60,48 +60,27 @@ func (b *MessageQueueBroker) addLogEntryToBuffer(
 	return logBuffer.AddLogEntryToBuffer(logEntry)
 }
 
-// GetPartitionOffsetInfoInternal returns offset information for a partition (internal method)
+// GetPartitionOffsetInfoInternal reports offsets from the loaded partition's buffer, which
+// assigns them, or from the ranges stored on disk when this broker has not loaded it.
 func (b *MessageQueueBroker) GetPartitionOffsetInfoInternal(t topic.Topic, p topic.Partition) (*PartitionOffsetInfo, error) {
-	info, err := b.offsetManager.GetPartitionOffsetInfo(t, p)
-	if err != nil {
-		return nil, err
-	}
-
-	// CRITICAL FIX: Also check LogBuffer for in-memory messages
-	// The offset manager only tracks assigned offsets from persistent storage
-	// But the LogBuffer contains recently written messages that haven't been flushed yet
-	localPartition := b.localTopicManager.GetLocalPartition(t, p)
-	logBufferHWM := int64(-1)
-	if localPartition != nil && localPartition.LogBuffer != nil {
-		logBufferHWM = localPartition.LogBuffer.GetOffset()
+	var earliestOffset, highWaterMark, activeSubscriptions int64
+	if localPartition := b.localTopicManager.GetLocalPartition(t, p); localPartition != nil {
+		highWaterMark = localPartition.LogBuffer.GetOffset()
+		activeSubscriptions = int64(localPartition.Subscribers.Size())
 	} else {
+		var err error
+		if earliestOffset, highWaterMark, err = b.getOffsetRangeFromChunkMetadata(t, p); err != nil {
+			return nil, err
+		}
 	}
-
-	// Use the MAX of offset manager HWM and LogBuffer HWM
-	// This ensures we report the correct HWM even if data hasn't been flushed to disk yet
-	// IMPORTANT: Use >= not > because when they're equal, we still want the correct value
-	highWaterMark := info.HighWaterMark
-	if logBufferHWM >= 0 && logBufferHWM > highWaterMark {
-		highWaterMark = logBufferHWM
-	} else if logBufferHWM >= 0 && logBufferHWM == highWaterMark && highWaterMark > 0 {
-	} else if logBufferHWM >= 0 {
-	}
-
-	// Latest offset is HWM - 1 (last assigned offset)
-	latestOffset := highWaterMark - 1
-	if highWaterMark == 0 {
-		latestOffset = -1 // No records
-	}
-
-	// Convert to broker-specific format
 	return &PartitionOffsetInfo{
 		Topic:               t,
 		Partition:           p,
-		EarliestOffset:      info.EarliestOffset,
-		LatestOffset:        latestOffset,
+		EarliestOffset:      earliestOffset,
+		LatestOffset:        highWaterMark - 1,
 		HighWaterMark:       highWaterMark,
-		RecordCount:         highWaterMark, // HWM equals record count (offsets 0 to HWM-1)
-		ActiveSubscriptions: info.ActiveSubscriptions,
+		RecordCount:         highWaterMark - earliestOffset,
+		ActiveSubscriptions: activeSubscriptions,
 	}, nil
 }
 
