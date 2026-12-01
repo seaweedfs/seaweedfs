@@ -43,6 +43,9 @@ type LocalRoot struct {
 	// step would give. A fresh root without it is refused: the question is
 	// never skipped.
 	CanStartFrom func(h Head) error
+	// ReportCleanStop, when set, is told the clean stop the claim was built on
+	// (nil: none).
+	ReportCleanStop func(*CleanStop)
 }
 
 // Start is the HEAD side of a holder's start on the line it was granted
@@ -60,6 +63,15 @@ type LocalRoot struct {
 type StartStore interface {
 	HeadStore
 	ReadVolumeRecord(context.Context) (Volume, bool, error)
+}
+
+// CleanStop is a clean stop of a root's lineage: the HEAD a start's claim
+// was built on was a committed, idle detach (DetachedBy) carrying the root's
+// claim id, at Position, of generation Gen.
+type CleanStop struct {
+	Position uint64
+	ClaimID  string
+	Gen      uint64
 }
 
 func Start(ctx context.Context, st StartStore, lease LeaseWait, line HolderID, local LocalRoot) (Head, error) {
