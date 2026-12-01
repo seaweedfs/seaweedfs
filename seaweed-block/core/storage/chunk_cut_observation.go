@@ -19,10 +19,20 @@ const (
 
 type cutAttemptObservation struct {
 	compared, staged, uploaded atomic.Int64
-	spans                      [cutWorkSpanCount]atomic.Int64
-	counts                     [cutWorkCountCount]atomic.Int64
+	// progress renews the attempt's host hold (set at its admission, before
+	// any worker starts; nil without a budget).
+	progress func()
+	spans    [cutWorkSpanCount]atomic.Int64
+	counts   [cutWorkCountCount]atomic.Int64
 }
 type cutObservationKey struct{}
+
+// progressed reports one unit of the attempt's work to its host hold.
+func (w *cutAttemptObservation) progressed() {
+	if w != nil && w.progress != nil {
+		w.progress()
+	}
+}
 
 func cutObservation(ctx context.Context) *cutAttemptObservation {
 	w, _ := ctx.Value(cutObservationKey{}).(*cutAttemptObservation)

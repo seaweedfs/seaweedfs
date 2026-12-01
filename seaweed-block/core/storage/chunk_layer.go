@@ -1109,6 +1109,7 @@ func (l *chunkLayerImpl) captureLocked(ctx context.Context, detach bool) (res ch
 			return chunkCutResult{}, fmt.Errorf("%w: budget admission: %w", errChunkCaptureRefused, admitErr)
 		}
 		budget = &cutBudgetReservation{budget: host, ticket: ticket, ctx: ctx}
+		work.progress = budgetProgress(host, ticket)
 		defer func() {
 			if err != nil {
 				err = errors.Join(err, context.Cause(budgetCtx))
@@ -1395,6 +1396,7 @@ func (l *chunkLayerImpl) captureLocked(ctx context.Context, detach bool) (res ch
 		err := l.putCapturedWith(ctx, u.key, u.c.data, func(ctx context.Context) error { return put(ctx, i, u.key, u.c.data) })
 		if err == nil {
 			work.uploaded.Add(1)
+			work.progressed()
 		}
 		return err
 	}); err != nil {

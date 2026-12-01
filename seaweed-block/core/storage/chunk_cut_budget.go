@@ -16,6 +16,22 @@ type Budget interface {
 	Release(ticket uint64)
 }
 
+// BudgetProgress is a Budget that renews a hold while its work progresses:
+// Progress reports one unit of work done under ticket (a chunk compared,
+// staged, uploaded or filled). It must be nonblocking and perform no I/O.
+type BudgetProgress interface {
+	Progress(ticket uint64)
+}
+
+// budgetProgress is the report that renews ticket's hold; a no-op when the
+// Budget does not renew holds.
+func budgetProgress(b Budget, ticket uint64) func() {
+	if p, ok := b.(BudgetProgress); ok {
+		return func() { p.Progress(ticket) }
+	}
+	return func() {}
+}
+
 type cutBudgetReservation struct {
 	budget Budget
 	ticket uint64
