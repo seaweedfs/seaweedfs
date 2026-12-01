@@ -168,10 +168,10 @@ func (c *SWFS) reserve(ctx context.Context, n int, objSize uint64) (blobRange, e
 		ExpectedDataSize: objSize,
 	})
 	if err != nil {
-		return blobRange{}, fmt.Errorf("chunkstore: assign %d: %w", n, err)
+		return blobRange{}, assignErr(fmt.Sprintf("chunkstore: assign %d", n), err)
 	}
 	if ar.GetError() != "" {
-		return blobRange{}, fmt.Errorf("chunkstore: assign %d: %s", n, ar.GetError())
+		return blobRange{}, assignErr(fmt.Sprintf("chunkstore: assign %d", n), errors.New(ar.GetError()))
 	}
 	if err := validHostPort(ar.GetLocation().GetUrl()); err != nil {
 		return blobRange{}, err

@@ -16,6 +16,7 @@ import (
 
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/filerpb"
 	"github.com/seaweedfs/seaweed-block/core/rpc/link"
+	"github.com/seaweedfs/seaweed-block/core/storage"
 )
 
 // SWFSConfig configures the minimal SeaweedFS client.
@@ -225,6 +226,20 @@ func isFilerNotFound(err error) bool {
 	return ok && (st.Code() == codes.NotFound || (st.Code() == codes.Unknown && strings.Contains(st.Message(), filerNotFoundText)))
 }
 
+// seaweedNoFreeVolumes is in SeaweedFS's assign answer when the collection
+// has no writable volume and no free volume slot to grow one: the store is
+// full until capacity is added.
+const seaweedNoFreeVolumes = "no free volumes left"
+
+// assignErr wraps a failed assign under prefix. A full store's answer is
+// storage.ErrChunkRemoteFull; any other keeps only its cause.
+func assignErr(prefix string, err error) error {
+	if strings.Contains(strings.ToLower(err.Error()), seaweedNoFreeVolumes) {
+		return fmt.Errorf("%w: %s: %w", storage.ErrChunkRemoteFull, prefix, err)
+	}
+	return fmt.Errorf("%s: %w", prefix, err)
+}
+
 // Put implements Blobs: filer AssignVolume, then a raw HTTP POST of data to
 // the assigned volume server. The body is sent as application/octet-stream
 // with no Content-Encoding, so the volume server stores it uncompressed (its
@@ -239,10 +254,10 @@ func (c *SWFS) Put(ctx context.Context, data []byte) (string, error) {
 		ExpectedDataSize: uint64(len(data)),
 	})
 	if err != nil {
-		return "", fmt.Errorf("chunkstore: assign: %w", err)
+		return "", assignErr("chunkstore: assign", err)
 	}
 	if ar.GetError() != "" {
-		return "", fmt.Errorf("chunkstore: assign: %s", ar.GetError())
+		return "", assignErr("chunkstore: assign", errors.New(ar.GetError()))
 	}
 	if ar.GetFileId() == "" || ar.GetLocation().GetUrl() == "" {
 		return "", fmt.Errorf("chunkstore: assign returned no fid/location")

@@ -531,7 +531,22 @@ type chunkLayerStats struct {
 	// free_space_unreadable (the free space could not be read).
 	COWSpillCap       int64
 	COWSpillCapReason string `json:",omitempty"`
+	// LastCutFailure is the last failed cut since the last successful one,
+	// whatever requested it; nil after a success. Refusals (admission,
+	// fenced, detached, reconciling) are not failures and leave it alone.
+	LastCutFailure *ChunkCutFailure `json:",omitempty"`
 }
+
+// ChunkCutFailure names why cuts are failing.
+type ChunkCutFailure struct {
+	Code    string // remote_full (the chunk store has no space; retry after adding capacity), remote_unavailable, a CutsAborted reason, or cut_failed
+	Cause   string // the failure's text, at most 1024 bytes
+	Ns      int64  // when it failed (wall clock, Unix ns)
+	Repeats uint64 // failures with this code in a row, this one included
+}
+
+// chunkCutFailureCauseMax bounds a failure's text in status.
+const chunkCutFailureCauseMax = 1024
 
 // chunkCutResult is the outcome of one successful cut.
 //   - H is the cut LSN; Head.RemoteLSN = H when the cut installed a HEAD.
@@ -639,6 +654,10 @@ var (
 	errChunkLayerClosed       = errors.New("storage: chunk layer closed")
 	errChunkBaseInstalling    = errors.New("storage: chunk BASE install in progress")
 	errChunkRemoteUnavailable = errors.New("storage: chunk remote unavailable")
+	// errChunkRemoteFull: the chunk store has no space for a new object
+	// (SeaweedFS has no writable volume and no free volume slot left). A
+	// retry succeeds only after capacity is added.
+	errChunkRemoteFull = errors.New("storage: chunk store full")
 	// errChunkContentMismatch: a chunk read from the remote does not hash
 	// (or size) to the HEAD ref that names it. Its bytes are never served
 	// or installed.

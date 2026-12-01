@@ -17,6 +17,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/filerpb"
+	"github.com/seaweedfs/seaweed-block/core/storage"
 )
 
 // fakeFilerGRPC answers the real gRPC method paths with canned replies so the
@@ -31,6 +32,7 @@ type fakeFilerGRPC struct {
 	lookupResp *filerpb.LookupDirectoryEntryResponse
 	lookupErr  error
 	assignResp *filerpb.AssignVolumeResponse
+	assignErr  error
 	lookupVol  *filerpb.LookupVolumeResponse
 	volLookups int // LookupVolume calls
 
@@ -75,6 +77,9 @@ func (f *fakeFilerGRPC) AssignVolume(_ context.Context, r *filerpb.AssignVolumeR
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.lastAssign = r
+	if f.assignErr != nil {
+		return nil, f.assignErr
+	}
 	return f.assignResp, nil
 }
 
@@ -268,5 +273,44 @@ func TestSWFS_Put_AssignErrorIsFailure(t *testing.T) {
 	c := startFakeFiler(t, f)
 	if _, err := c.Put(context.Background(), []byte("x")); err == nil {
 		t.Fatalf("assign error swallowed")
+	}
+}
+
+// seaweedFullAnswer is SeaweedFS's assign answer once every volume is full
+// and no volume slot is free (from a lab run on a store limited to -max 600).
+const seaweedFullAnswer = `failed to find writable volumes for collection: replication:000 ttl: error: No writable volumes and no free volumes left for {"replication":{},"ttl":{"Count":0,"Unit":0}}`
+
+// A full store is told apart from an unreachable one, in both answer styles
+// (gRPC error and the response's error field) and on both assign paths
+// (one object and a reserved range).
+func TestSWFS_AssignOnAFullStoreIsRemoteFull(t *testing.T) {
+	cases := []struct {
+		name string
+		f    *fakeFilerGRPC
+		full bool
+	}{
+		{"rpc error", &fakeFilerGRPC{assignErr: status.Error(codes.Unknown, seaweedFullAnswer)}, true},
+		{"response error", &fakeFilerGRPC{assignResp: &filerpb.AssignVolumeResponse{Error: seaweedFullAnswer}}, true},
+		{"growth still running", &fakeFilerGRPC{assignErr: status.Error(codes.Unknown, "failed to find writable volumes for collection: replication:000 ttl: error: No writable volumes\ncontext deadline exceeded")}, false},
+		{"unreachable", &fakeFilerGRPC{assignErr: status.Error(codes.Unavailable, "connection refused")}, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c := startFakeFiler(t, tc.f)
+			_, err := c.Put(context.Background(), []byte("x"))
+			if err == nil {
+				t.Fatal("assign failure swallowed")
+			}
+			if got := errors.Is(err, storage.ErrChunkRemoteFull); got != tc.full {
+				t.Fatalf("Put: full=%v, want %v: %v", got, tc.full, err)
+			}
+			_, err = c.reserve(context.Background(), 4, 1)
+			if err == nil {
+				t.Fatal("range assign failure swallowed")
+			}
+			if got := errors.Is(err, storage.ErrChunkRemoteFull); got != tc.full {
+				t.Fatalf("reserve: full=%v, want %v: %v", got, tc.full, err)
+			}
+		})
 	}
 }

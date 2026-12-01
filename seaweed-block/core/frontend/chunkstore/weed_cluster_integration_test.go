@@ -71,6 +71,14 @@ func startWeed(t *testing.T) *weedCluster {
 // security.toml in its working directory; "" for none).
 func startWeedWith(t *testing.T, security string) *weedCluster {
 	t.Helper()
+	return startWeedSized(t, security, 256, 32)
+}
+
+// startWeedSized starts the cluster with the master's volume size limit
+// (MB) and the volume server's volume count (-max): the store holds at most
+// max x sizeMB.
+func startWeedSized(t *testing.T, security string, sizeMB, max int) *weedCluster {
+	t.Helper()
 	weed := os.Getenv("CHUNKSTORE_WEED")
 	if weed == "" {
 		t.Skip("CHUNKSTORE_WEED not set")
@@ -119,9 +127,9 @@ func startWeedWith(t *testing.T, security string) *weedCluster {
 			t.Fatal(err)
 		}
 	}
-	run("master", "master", "-ip=127.0.0.1", fmt.Sprintf("-port=%d", mp), "-mdir="+filepath.Join(dir, "m"), "-volumeSizeLimitMB=256", "-defaultReplication=000")
+	run("master", "master", "-ip=127.0.0.1", fmt.Sprintf("-port=%d", mp), "-mdir="+filepath.Join(dir, "m"), fmt.Sprintf("-volumeSizeLimitMB=%d", sizeMB), "-defaultReplication=000")
 	waitTCP(t, c.master, 20*time.Second)
-	run("volume", "volume", "-ip=127.0.0.1", fmt.Sprintf("-port=%d", vp), "-dir="+filepath.Join(dir, "v"), "-master="+c.master, "-max=32")
+	run("volume", "volume", "-ip=127.0.0.1", fmt.Sprintf("-port=%d", vp), "-dir="+filepath.Join(dir, "v"), "-master="+c.master, fmt.Sprintf("-max=%d", max))
 	run("filer", "filer", "-ip=127.0.0.1", fmt.Sprintf("-port=%d", fp), "-master="+c.master, "-defaultStoreDir="+filepath.Join(dir, "f"))
 	waitTCP(t, c.filerGRPC, 30*time.Second)
 

@@ -302,11 +302,11 @@ are its only SeaweedFS flags. Run SeaweedFS on a trusted network; mTLS covers th
   provide room for each block volume's written data (up to its size), plus the chunks that retained snapshots still
   reference after later writes replace them, times the collection's replication copies. Space freed by deleting snapshots returns only after cleaning and a vacuum (above).
   When the store is full, cuts and snapshots keep failing and are retried. Dirty and staged chunks are kept and guest
-  writes are still acknowledged while local space lasts, but the recovery point stops advancing. This release reports a full store as the
-  same dependency failure as an unreachable one: a snapshot request ends with
-  `remote_unavailable (storage: capture upload: storage: chunk remote unavailable ...: chunkstore: assign: assign volume: ...)`,
-  and the durable status shows only `CutsFailed` and `CutsAborted` (`upload`) rising. Check SeaweedFS's free volume
-  count when you see this, and alert on SeaweedFS capacity rather than waiting for it.
+  writes are still acknowledged while local space lasts, but the recovery point stops advancing. A snapshot or cut request
+  then answers `remote_full` (retryable once capacity is added), the durable status shows the code and SeaweedFS's
+  answer in `Chunk.Stats.LastCutFailure`, and the holder logs one `cuts failing` WARN. A full store behind a follower
+  master, or a master with volume growth disabled, still answers `remote_unavailable`. v1.0.1 answers a full store as
+  `remote_unavailable` in every case. Alert on SeaweedFS capacity rather than waiting for this.
 
 Each volume process reports its own heartbeat slot (server, volume and replica).
 The master orders each slot against that slot's previous report. In version 1.0,

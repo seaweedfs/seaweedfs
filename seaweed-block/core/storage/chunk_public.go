@@ -62,6 +62,7 @@ var (
 	ErrChunkLayerClosed       = errChunkLayerClosed
 	ErrChunkBaseInstalling    = errChunkBaseInstalling
 	ErrChunkRemoteUnavailable = errChunkRemoteUnavailable
+	ErrChunkRemoteFull        = errChunkRemoteFull
 	ErrChunkContentMismatch   = errChunkContentMismatch
 	ErrChunkLSNBehind         = errChunkLSNBehind
 )

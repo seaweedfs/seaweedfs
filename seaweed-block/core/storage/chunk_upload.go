@@ -25,16 +25,22 @@ func (l *chunkLayerImpl) putCapturedWith(ctx context.Context, key string, data [
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	backoff := 100 * time.Millisecond
-	var lastErr error
+	// full keeps a full store's answer through later attempts: SeaweedFS
+	// says so only to the assign that tries to grow a volume, and a retry
+	// may get a plainer answer.
+	var lastErr, full error
 	for {
 		if err := ctx.Err(); err != nil {
-			return errors.Join(lastErr, err)
+			return errors.Join(keepFull(full, lastErr), err)
 		}
 		err := put(ctx)
 		if err == nil {
 			return nil
 		}
 		lastErr = err
+		if errors.Is(err, errChunkRemoteFull) {
+			full = err
+		}
 		// Resolve a possibly committed binding before replaying the Put.
 		got, readErr := l.remote.Get(ctx, key)
 		if readErr == nil {
@@ -44,17 +50,26 @@ func (l *chunkLayerImpl) putCapturedWith(ctx context.Context, key string, data [
 			return errChunkKeyExists
 		}
 		if errors.Is(err, ErrChunkPutFinal) {
-			return err
+			return keepFull(full, err)
 		}
 		timer := time.NewTimer(backoff)
 		select {
 		case <-ctx.Done():
 			timer.Stop()
-			return errors.Join(lastErr, ctx.Err())
+			return errors.Join(keepFull(full, lastErr), ctx.Err())
 		case <-timer.C:
 		}
 		backoff = min(2*time.Second, 2*backoff)
 	}
+}
+
+// keepFull is err, joined with full when err itself does not say the store
+// is full.
+func keepFull(full, err error) error {
+	if full == nil || errors.Is(err, errChunkRemoteFull) {
+		return err
+	}
+	return errors.Join(full, err)
 }
 
 // uploadBatch owns and joins all Put calls before its caller settles intents.
@@ -90,9 +105,14 @@ func (l *chunkLayerImpl) uploadBatch(ctx context.Context, n int, put func(contex
 				mu.Unlock()
 				if err := put(ctx, i); err != nil {
 					mu.Lock()
-					if first == nil {
+					switch {
+					case first == nil:
 						first = err
 						cancel()
+					case !errors.Is(first, errChunkRemoteFull) && errors.Is(err, errChunkRemoteFull):
+						// A full store decides the batch's answer whatever
+						// failed first (see keepFull).
+						first = err
 					}
 					mu.Unlock()
 					return
