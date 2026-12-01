@@ -14,18 +14,73 @@ import (
 )
 
 // Every per-volume read of the line index, in every test of this package,
-// equals a scan of the whole state restricted to that volume.
+// checks the whole index against the whole state, both ways: the read
+// equals the scan restricted to its volume, and the index holds exactly the
+// keys of the state (no stale extra entry, none missing).
 func init() {
 	testLineIndexCheck = func(p *Publisher, volumeID string, got map[subKey]assignmentState) {
-		want := map[subKey]assignmentState{}
-		for k, st := range p.state {
-			if k.volumeID == volumeID {
-				want[k] = st
+		if err := lineIndexMismatch(p, volumeID, got); err != "" {
+			panic("authority: " + err)
+		}
+	}
+}
+
+// lineIndexMismatch is "" when the index is exact: got equals the state of
+// volumeID's keys, every state key is indexed, and every indexed key is in
+// the state.
+func lineIndexMismatch(p *Publisher, volumeID string, got map[subKey]assignmentState) string {
+	want := map[subKey]assignmentState{}
+	for k, st := range p.state {
+		if k.volumeID == volumeID {
+			want[k] = st
+		}
+		if _, ok := p.replicas[k.volumeID][k.replicaID]; !ok {
+			return fmt.Sprintf("line index lacks state key %v", k)
+		}
+	}
+	for v, rs := range p.replicas {
+		if len(rs) == 0 {
+			return fmt.Sprintf("line index holds an empty set for volume %q", v)
+		}
+		for r := range rs {
+			if _, ok := p.state[subKey{volumeID: v, replicaID: r}]; !ok {
+				return fmt.Sprintf("line index holds %s/%s, which the state does not", v, r)
 			}
 		}
-		if !reflect.DeepEqual(got, want) {
-			panic(fmt.Sprintf("authority: line index for volume %q holds %v, the scan %v", volumeID, got, want))
-		}
+	}
+	if !reflect.DeepEqual(got, want) {
+		return fmt.Sprintf("line index read for volume %q is %v, the scan %v", volumeID, got, want)
+	}
+	return ""
+}
+
+// The exact-membership check catches each way the index can drift: a stale
+// extra entry, a missing entry, and an empty volume set.
+func TestLineIndexCheckIsExact(t *testing.T) {
+	saved := testLineIndexCheck
+	testLineIndexCheck = nil
+	t.Cleanup(func() { testLineIndexCheck = saved })
+	p := NewPublisher(nil)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	st := assignmentState{info: adapter.AssignmentInfo{VolumeID: "v1", ReplicaID: "r1", Epoch: 1}, present: true}
+	p.setStateLocked(subKey{volumeID: "v1", replicaID: "r1"}, st)
+	if err := lineIndexMismatch(p, "v1", p.volumeStateLocked("v1")); err != "" {
+		t.Fatalf("green: %s", err)
+	}
+	p.replicas["v1"]["r9"] = struct{}{} // stale extra entry
+	if err := lineIndexMismatch(p, "v1", p.volumeStateLocked("v1")); err == "" {
+		t.Error("a stale extra index entry was not caught")
+	}
+	delete(p.replicas["v1"], "r9")
+	p.state[subKey{volumeID: "v2", replicaID: "r1"}] = st // a state key the index lacks
+	if err := lineIndexMismatch(p, "v1", p.volumeStateLocked("v1")); err == "" {
+		t.Error("a missing index entry was not caught")
+	}
+	delete(p.state, subKey{volumeID: "v2", replicaID: "r1"})
+	p.replicas["v3"] = map[string]struct{}{}
+	if err := lineIndexMismatch(p, "v1", p.volumeStateLocked("v1")); err == "" {
+		t.Error("an empty volume set was not caught")
 	}
 }
 
