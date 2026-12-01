@@ -3,8 +3,8 @@ package main
 import (
 	"bytes"
 	"context"
+	"io"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -163,24 +163,11 @@ func TestVolumeDeleteRefreshesAnExpiredSweepAndWaitsFromLastRemoval(t *testing.T
 
 // blockedDeleteFiler holds every object delete until the call's deadline: a
 // store that accepts the call and never answers (its only volume server gone).
-type blockedDeleteFiler struct {
-	*memChunkStore
-	mu   sync.Mutex
-	last time.Time // when the last delete call began
-}
+type blockedDeleteFiler struct{ *memChunkStore }
 
 func (f *blockedDeleteFiler) DeleteEntry(ctx context.Context, dir, name string, expected map[string][]byte) error {
-	f.mu.Lock()
-	f.last = time.Now()
-	f.mu.Unlock()
 	<-ctx.Done()
 	return ctx.Err()
-}
-
-func (f *blockedDeleteFiler) lastCall() time.Time {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return f.last
 }
 
 // A sweep stuck inside the store says so on stderr while it waits, naming
@@ -231,37 +218,74 @@ func (w *overlapStderr) Write(p []byte) (int, error) {
 	return w.b.Write(p)
 }
 
-// Diagnostics never gate the delete and the command owns its writer: with a
-// stderr that takes far longer than the bound for each progress line, the
-// delete decides at the same time (its last store call within the bound), the
-// answer and exit status are a fast stderr's, and no two writes overlap (the
-// caller's final line comes after the last progress line, not beside it).
-func TestVolumeDeleteAnswerDoesNotWaitOnASlowStderr(t *testing.T) {
+// stuckStderr is a stderr whose writes never return (until the test ends).
+type stuckStderr struct{ release chan struct{} }
+
+func (w *stuckStderr) Write(p []byte) (int, error) {
+	<-w.release
+	return len(p), nil
+}
+
+// runVolumeDelete runs the delete on a store that never answers, with stderr
+// as given, and returns its exit status, its stdout and how long it took;
+// within limit, or the test fails.
+func runVolumeDelete(t *testing.T, name string, stderr io.Writer, bound, limit time.Duration) (int, string, time.Duration) {
+	t.Helper()
 	store := newMemChunkStore()
 	useMemChunkStore(t, store)
-	v := cliVolume(t, store, "slow-stderr", "daily")
-	var f *blockedDeleteFiler
+	v := cliVolume(t, store, name, "daily")
 	dialChunkFiler = func(string) (chunkstore.Filer, func() error, error) {
-		f = &blockedDeleteFiler{memChunkStore: store}
-		return f, func() error { return nil }, nil
+		return &blockedDeleteFiler{memChunkStore: store}, func() error { return nil }, nil
 	}
 	addr := startFakeLifecycle(t, &fakeLifecycle{})
-	bound := 400 * time.Millisecond
-	args := append([]string{"ops", "chunk"}, cliArgs("volume-delete", volArgs("volume", v), []string{"--master", addr, "--request-id", "slow", "--timeout", bound.String()})...)
-	var fastOut, fastErr bytes.Buffer
-	fastCode := run(args, &fastOut, &fastErr)
-	var slowOut bytes.Buffer
-	slow := &overlapStderr{delay: time.Second}
+	args := append([]string{"ops", "chunk"}, cliArgs("volume-delete", volArgs("volume", v), []string{"--master", addr, "--request-id", name, "--timeout", bound.String()})...)
+	var out bytes.Buffer
+	type result struct {
+		code int
+		took time.Duration
+	}
+	got := make(chan result, 1)
 	started := time.Now()
-	slowCode := run(args, &slowOut, slow)
-	fast, got := chunkErrorOut(t, fastOut.String()), chunkErrorOut(t, slowOut.String())
-	if slowCode != fastCode || got.Code != fast.Code || got.Retryable != fast.Retryable || got.Code != "unavailable" {
-		t.Fatalf("slow stderr changed the answer: exit %d %+v, with a fast stderr exit %d %+v", slowCode, got, fastCode, fast)
+	go func() { c := run(args, &out, stderr); got <- result{c, time.Since(started)} }()
+	select {
+	case r := <-got:
+		return r.code, out.String(), r.took
+	case <-time.After(limit):
+		t.Fatalf("no answer and no exit within %s", limit)
 	}
-	if decided := f.lastCall().Sub(started); decided > bound+500*time.Millisecond {
-		t.Fatalf("the delete's last store call came %s after its start (bound %s): stderr gated the sweeps", decided, bound)
+	return 0, "", 0
+}
+
+// Diagnostics never gate the answer: with a stderr whose writes never
+// return, the answer reaches stdout and the command exits, as with a fast
+// stderr, within the bound plus a short drain.
+func TestVolumeDeleteAnswerDoesNotWaitOnAStuckStderr(t *testing.T) {
+	bound := 400 * time.Millisecond
+	var fastErr bytes.Buffer
+	fastCode, fastOut, _ := runVolumeDelete(t, "fast-stderr", &fastErr, bound, 10*time.Second)
+	stuck := &stuckStderr{release: make(chan struct{})}
+	t.Cleanup(func() { close(stuck.release) })
+	code, out, took := runVolumeDelete(t, "stuck-stderr", stuck, bound, 10*time.Second)
+	fast, got := chunkErrorOut(t, fastOut), chunkErrorOut(t, out)
+	if code != fastCode || got.Code != fast.Code || got.Retryable != fast.Retryable || got.Code != "unavailable" {
+		t.Fatalf("stuck stderr changed the answer: exit %d %+v, with a fast stderr exit %d %+v", code, got, fastCode, fast)
 	}
+	if took > bound+time.Second {
+		t.Fatalf("the answer and exit took %s on a stuck stderr (bound %s)", took, bound)
+	}
+}
+
+// The command owns its stderr: with a stderr that is not safe for concurrent
+// use and takes 1 s per progress line, no two writes overlap, and the answer
+// is unchanged.
+func TestVolumeDeleteNeverWritesStderrConcurrently(t *testing.T) {
+	slow := &overlapStderr{delay: time.Second}
+	code, out, _ := runVolumeDelete(t, "overlap-stderr", slow, 400*time.Millisecond, 10*time.Second)
+	if e := chunkErrorOut(t, out); code != 1 || e.Code != "unavailable" {
+		t.Fatalf("answer %d %+v", code, e)
+	}
+	time.Sleep(1500 * time.Millisecond) // any write still in flight lands now
 	if slow.overlapped.Load() {
-		t.Fatal("two writes to stderr overlapped: the command did not own its writer to the end")
+		t.Fatal("two writes to stderr overlapped")
 	}
 }
