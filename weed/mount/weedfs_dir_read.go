@@ -492,7 +492,7 @@ func (wfs *WFS) readDirectoryDirect(ctx context.Context, input *fuse.ReadIn, out
 			if err != nil {
 				return dirReadStatus(ctx, err, "list filer directory: %v", err)
 			}
-			dh.entryStream = append(dh.entryStream, wfs.withLocalOnly(ctx, dirPath, entries, "", listed < int(skipCount))...)
+			dh.entryStream = append(dh.entryStream, wfs.withLocalOnly(listingCtx, dirPath, entries, "", listed < int(skipCount))...)
 			if dh.snapshotTsNs == 0 {
 				dh.snapshotTsNs = snapshotTs
 			}
@@ -531,15 +531,18 @@ func (wfs *WFS) readDirectoryDirect(ctx context.Context, input *fuse.ReadIn, out
 		// Only a short page from the filer ends the directory: the hidden
 		// system entries the loader leaves out shorten a full one.
 		lastPage := listed < int(batchSize)
-		entries = wfs.withLocalOnly(ctx, dirPath, entries, lastEntryName, lastPage)
+		entries = wfs.withLocalOnly(listingCtx, dirPath, entries, lastEntryName, lastPage)
 
+		// The whole page goes on the handle, and the next requests take what
+		// this reply has no room for from there, as from the cache, rather
+		// than listing the filer again and merging the unflushed creates again
+		// for every reply.
 		bufferFull := false
 		for _, entry := range entries {
 			currentIndex := int64(len(dh.entryStream))
 			dh.entryStream = append(dh.entryStream, entry)
-			if !processEachEntryFn(entry, currentIndex) {
+			if !bufferFull && !processEachEntryFn(entry, currentIndex) {
 				bufferFull = true
-				break
 			}
 		}
 		if !bufferFull && lastPage {

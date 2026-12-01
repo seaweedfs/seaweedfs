@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"slices"
 	"sort"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -627,4 +628,36 @@ func TestReadDirHandOverOnOvergrownSectionSendsEachNameOnce(t *testing.T) {
 		}
 	})
 	requireListing(t, got, filerNames)
+}
+
+// countingListingFilerServer counts the listings it serves.
+type countingListingFilerServer struct {
+	listingFilerServer
+	listings atomic.Int32
+}
+
+func (s *countingListingFilerServer) ListEntries(req *filer_pb.ListEntriesRequest, stream filer_pb.SeaweedFiler_ListEntriesServer) error {
+	s.listings.Add(1)
+	return s.listingFilerServer.ListEntries(req, stream)
+}
+
+// A page listed from the filer stays on the handle until the client has read
+// it. A listing in small replies then lists each filer page once, and merges
+// the unflushed creates once per page, rather than again for every reply.
+func TestReadDirReadThroughListsEachFilerPageOnce(t *testing.T) {
+	dir := util.FullPath("/d")
+	var names []string
+	for i := 0; i < 2500; i++ {
+		names = append(names, fmt.Sprintf("f%05d", i))
+	}
+	wfs := newPagingWFS(t, dir, nil, 0)
+	server := &countingListingFilerServer{listingFilerServer: listingFilerServer{names: names}}
+	startFakeFiler(t, wfs, server)
+	wfs.inodeToPath.MarkDirectoryReadThrough(dir, time.Now())
+
+	requireListing(t, listWholeDirectory(t, wfs, dir, 64, nil), names)
+	// Three pages, and the empty one that finds the end.
+	if n := server.listings.Load(); n > 4 {
+		t.Errorf("the filer was asked for %d listings, want one per page of %d", n, batchSize)
+	}
 }
