@@ -13,6 +13,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/mq_pb"
+	"google.golang.org/protobuf/proto"
 )
 
 func (b *MessageQueueBroker) GetOrGenerateLocalPartition(t topic.Topic, partition topic.Partition) (localTopicPartition *topic.LocalPartition, getOrGenError error) {
@@ -97,6 +98,7 @@ func (b *MessageQueueBroker) getTopicConfFromCache(t topic.Topic) (*mq_pb.Config
 	// Only done on cache miss (not on every lookup), saving 14% CPU
 	glog.V(4).Infof("Validating broker assignments for %s", topicKey)
 	validatedAt := time.Now()
+	epochs := assignmentEpochs(conf)
 	hasChanges := b.ensureTopicActiveAssignmentsUnsafe(t, conf)
 	if hasChanges {
 		glog.V(0).Infof("topic %v partition assignments updated due to broker changes", t)
@@ -106,6 +108,7 @@ func (b *MessageQueueBroker) getTopicConfFromCache(t topic.Topic) (*mq_pb.Config
 			// Don't cache on error - let next request retry
 			return conf, err
 		}
+		b.assignNewGenerations(t, conf, epochs)
 		// CRITICAL FIX: Invalidate cache while holding lock to prevent race condition
 		// Before the fix, between checking the cache and invalidating it, another goroutine
 		// could read stale data. Now we hold the lock throughout.
@@ -221,15 +224,46 @@ func (b *MessageQueueBroker) ensureTopicActiveAssignmentsUnsafe(t topic.Topic, c
 
 func (b *MessageQueueBroker) ensureTopicActiveAssignments(t topic.Topic, conf *mq_pb.ConfigureTopicResponse) (err error) {
 	// Validate and save if needed
+	epochs := assignmentEpochs(conf)
 	hasChanges := b.ensureTopicActiveAssignmentsUnsafe(t, conf)
 	if hasChanges {
 		glog.V(0).Infof("topic %v partition updated assignments: %v", t, conf.BrokerPartitionAssignments)
 		if err = b.fca.SaveTopicConfToFiler(t, conf); err != nil {
 			return err
 		}
+		b.assignNewGenerations(t, conf, epochs)
 	}
 
 	return err
+}
+
+func assignmentEpochs(conf *mq_pb.ConfigureTopicResponse) []int64 {
+	epochs := make([]int64, len(conf.BrokerPartitionAssignments))
+	for i, assignment := range conf.BrokerPartitionAssignments {
+		epochs[i] = assignment.Epoch
+	}
+	return epochs
+}
+
+// assignNewGenerations hands each assignment a saved repair moved past its epoch in
+// epochs to the leader, so a loaded copy retires and reloads with the new follower
+// instead of serving the old generation until the leader's cached topic.conf expires.
+func (b *MessageQueueBroker) assignNewGenerations(t topic.Topic, conf *mq_pb.ConfigureTopicResponse, epochs []int64) {
+	var moved []*mq_pb.BrokerPartitionAssignment
+	for i, assignment := range conf.BrokerPartitionAssignments {
+		if i < len(epochs) && assignment.Epoch != epochs[i] && assignment.LeaderBroker != "" {
+			moved = append(moved, proto.Clone(assignment).(*mq_pb.BrokerPartitionAssignment))
+		}
+	}
+	if len(moved) == 0 {
+		return
+	}
+	// the leader may wait out its old copy's last flush, so the caller's topicConfLock is not held for it
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), generationReportTimeout)
+		defer cancel()
+		b.assignTopicPartitionsToBrokers(ctx, t.ToPbTopic(), moved, true)
+	}()
 }
 
 // initializePartitionOffsetFromExistingData continues the partition's offsets above
