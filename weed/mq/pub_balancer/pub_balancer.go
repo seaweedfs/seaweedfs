@@ -46,21 +46,23 @@ func NewPubBalancer() *PubBalancer {
 	}
 }
 
+// AddBroker registers a new connection of broker under fresh stats, which replace
+// those of any earlier connection still ending.
 func (balancer *PubBalancer) AddBroker(broker string) (brokerStats *BrokerStats) {
-	var found bool
-	brokerStats, found = balancer.Brokers.Get(broker)
-	if !found {
-		brokerStats = NewBrokerStats()
-		if !balancer.Brokers.SetIfAbsent(broker, brokerStats) {
-			brokerStats, _ = balancer.Brokers.Get(broker)
-		}
-	}
+	brokerStats = NewBrokerStats()
+	balancer.Brokers.Set(broker, brokerStats)
 	balancer.onPubAddBroker(broker, brokerStats)
 	return brokerStats
 }
 
+// RemoveBroker ends the connection registered with stats, leaving a newer one of the same broker.
 func (balancer *PubBalancer) RemoveBroker(broker string, stats *BrokerStats) {
-	balancer.Brokers.Remove(broker)
+	removed := balancer.Brokers.RemoveCb(broker, func(_ string, current *BrokerStats, exists bool) bool {
+		return exists && current == stats
+	})
+	if !removed {
+		return
+	}
 
 	// update TopicToBrokers
 	for _, topic := range stats.Topics {

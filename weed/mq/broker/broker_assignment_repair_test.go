@@ -578,3 +578,20 @@ func TestLeaderReconnectingDuringTheScanGetsItsGeneration(t *testing.T) {
 	balancer.repairAssignmentsAfterJoins(ctx, 0)
 	waitForGeneration(t, leader, 2, followerAddr)
 }
+
+// A broker that reconnects while its old stream is still ending is a new
+// connection to the handoff scan, which scans it again.
+func TestReconnectIsScannedAsANewConnection(t *testing.T) {
+	balancer := newUnelectedBroker()
+	old := balancer.PubBalancer.AddBroker("10.0.0.1:17777")
+	balancer.PubBalancer.OnBrokerStatsUpdated("10.0.0.1:17777", old, &mq_pb.BrokerStats{})
+	scanned := balancer.pendingGenerations.unscanned(1, balancer.PubBalancer.ReportedBrokers())
+	balancer.pendingGenerations.scanned(1, scanned)
+
+	current := balancer.PubBalancer.AddBroker("10.0.0.1:17777")
+	balancer.PubBalancer.RemoveBroker("10.0.0.1:17777", old)
+	balancer.PubBalancer.OnBrokerStatsUpdated("10.0.0.1:17777", current, &mq_pb.BrokerStats{})
+	if unscanned := balancer.pendingGenerations.unscanned(1, balancer.PubBalancer.ReportedBrokers()); unscanned["10.0.0.1:17777"] != current {
+		t.Fatalf("handoff scan would scan %v after the reconnect, want the new connection", unscanned)
+	}
+}
