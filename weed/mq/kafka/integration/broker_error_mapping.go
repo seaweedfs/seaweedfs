@@ -65,6 +65,8 @@ func MapBrokerErrorToKafka(brokerErrorCode int32) int16 {
 		return kafkaErrorCodeNetworkException
 	case 102: // BrokerErrorFollowerConnectionFailed
 		return kafkaErrorCodeNetworkException
+	case 103: // BrokerErrorGenerationEnded: the partition moves to a new pair
+		return kafkaErrorCodeNotLeaderOrFollower
 	default:
 		// Unknown broker error code, default to unknown server error
 		return kafkaErrorCodeUnknownServerError
