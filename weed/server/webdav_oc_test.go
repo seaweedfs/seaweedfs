@@ -1,8 +1,17 @@
 package weed_server
 
 import (
+	"bytes"
+	"crypto/md5"
+	"fmt"
+	"io"
+	"os"
+	"sync"
+
 	"context"
 	"encoding/hex"
+	"github.com/seaweedfs/seaweedfs/weed/util"
+	"google.golang.org/protobuf/proto"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -182,5 +191,124 @@ func TestWriteRecordsContentMd5(t *testing.T) {
 	write(f, 0, "hello")
 	if f.contentMd5() != nil {
 		t.Error("write into an existing file got an MD5")
+	}
+}
+
+// uploadFiler stores what WebDAV uploads commit: chunks go to a stand-in
+// volume server, and the last UpdateEntry is kept
+type uploadFiler struct {
+	createRecordingFiler
+	volume   string // host:port of the stand-in volume server
+	existing map[string]*filer_pb.Entry
+	mu       sync.Mutex
+	updated  *filer_pb.Entry
+}
+
+func (f *uploadFiler) LookupDirectoryEntry(ctx context.Context, req *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
+	if entry, ok := f.existing[string(util.NewFullPath(req.Directory, req.Name))]; ok {
+		return &filer_pb.LookupDirectoryEntryResponse{Entry: proto.Clone(entry).(*filer_pb.Entry)}, nil
+	}
+	return f.createRecordingFiler.LookupDirectoryEntry(ctx, req)
+}
+
+func (f *uploadFiler) AssignVolume(context.Context, *filer_pb.AssignVolumeRequest) (*filer_pb.AssignVolumeResponse, error) {
+	return &filer_pb.AssignVolumeResponse{FileId: "1,0000000100001234", Location: &filer_pb.Location{Url: f.volume}}, nil
+}
+
+func (f *uploadFiler) UpdateEntry(_ context.Context, req *filer_pb.UpdateEntryRequest) (*filer_pb.UpdateEntryResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.updated = proto.Clone(req.Entry).(*filer_pb.Entry)
+	return &filer_pb.UpdateEntryResponse{}, nil
+}
+
+func newUploadFiler(t *testing.T) *uploadFiler {
+	volume := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n, _ := io.Copy(io.Discard, r.Body)
+		fmt.Fprintf(w, `{"size":%d}`, n)
+	}))
+	t.Cleanup(volume.Close)
+	return &uploadFiler{
+		createRecordingFiler: createRecordingFiler{dirs: map[string]bool{"/": true}},
+		volume:               strings.TrimPrefix(volume.URL, "http://"),
+	}
+}
+
+// a PUT larger than the write buffer commits several chunks; the entry it
+// commits carries the X-OC-Mtime and the MD5 of the whole body
+func TestPutCommitsOCMtimeAndMd5(t *testing.T) {
+	filer := newUploadFiler(t)
+	fs := newTestDavFS(t, filer)
+	fs.option.MaxMB = 1
+	body := bytes.Repeat([]byte("0123456789abcdef"), 160*1024) // 2.5 MiB
+
+	req := httptest.NewRequest("PUT", "/big.bin", bytes.NewReader(body))
+	req.Header.Set("X-OC-Mtime", "1577836800")
+	rec := httptest.NewRecorder()
+	davHandler(fs).ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("PUT = %d, want 201: %s", rec.Code, rec.Body.String())
+	}
+	if filer.updated == nil {
+		t.Fatal("the upload committed no entry")
+	}
+	if n := len(filer.updated.GetChunks()); n < 2 {
+		t.Errorf("committed %d chunks, want the upload to cross a buffer flush", n)
+	}
+	if got := filer.updated.Attributes.Mtime; got != 1577836800 {
+		t.Errorf("committed mtime = %d, want 1577836800", got)
+	}
+	want := md5.Sum(body)
+	if got := filer.updated.Attributes.Md5; !bytes.Equal(got, want[:]) {
+		t.Errorf("committed MD5 = %x, want %x", got, want)
+	}
+}
+
+// writing into a file this open did not create leaves its content unknown,
+// so the MD5 stored for the old content goes
+func TestRewriteClearsStoredMd5(t *testing.T) {
+	filer := newUploadFiler(t)
+	filer.existing = map[string]*filer_pb.Entry{"/f.txt": {
+		Name:       "f.txt",
+		Attributes: &filer_pb.FuseAttributes{FileMode: 0644, FileSize: 5, Md5: []byte("old-md5-old-md5!")},
+		Chunks:     []*filer_pb.FileChunk{{FileId: "1,01", Size: 5}},
+	}}
+	fs := newTestDavFS(t, filer)
+	fs.option.MaxMB = 1
+
+	f, err := fs.OpenFile(context.Background(), "/f.txt", os.O_RDWR, 0644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.Write([]byte("HE")); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if filer.updated == nil {
+		t.Fatal("the write committed no entry")
+	}
+	if got := filer.updated.Attributes.Md5; got != nil {
+		t.Errorf("rewritten file kept MD5 %q", got)
+	}
+}
+
+func TestContentMd5OnlyForWholeInlineContent(t *testing.T) {
+	hello := []byte("hello")
+	for name, tc := range map[string]struct {
+		entry *filer_pb.Entry
+		want  bool
+	}{
+		"inline":            {&filer_pb.Entry{Content: hello, Attributes: &filer_pb.FuseAttributes{FileSize: 5}}, true},
+		"empty":             {&filer_pb.Entry{Attributes: &filer_pb.FuseAttributes{}}, true},
+		"inline and chunks": {&filer_pb.Entry{Content: hello, Attributes: &filer_pb.FuseAttributes{FileSize: 10}, Chunks: []*filer_pb.FileChunk{{FileId: "1,01", Offset: 5, Size: 5}}}, false},
+		"short of the size": {&filer_pb.Entry{Content: hello, Attributes: &filer_pb.FuseAttributes{FileSize: 10}}, false},
+		"directory":         {&filer_pb.Entry{IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}}, false},
+	} {
+		if got := contentMd5(tc.entry) != nil; got != tc.want {
+			t.Errorf("%s: has MD5 = %v, want %v", name, got, tc.want)
+		}
 	}
 }

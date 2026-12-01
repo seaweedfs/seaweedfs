@@ -5,6 +5,7 @@ import (
 	"encoding/xml"
 	"net/http"
 
+	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"golang.org/x/net/webdav"
@@ -17,7 +18,7 @@ const ownCloudNS = "http://owncloud.org/ns"
 var ocChecksums = xml.Name{Space: ownCloudNS, Local: "checksums"}
 
 // contentMd5 is the MD5 of the whole content when the filer knows it: stored
-// for files uploaded in one piece, or computed from inline content. The ETag
+// for files written in one pass, or computed from content stored inline. The ETag
 // of a chunked file is not a content MD5, so such files report none.
 func contentMd5(entry *filer_pb.Entry) []byte {
 	if entry.IsDirectory {
@@ -26,10 +27,12 @@ func contentMd5(entry *filer_pb.Entry) []byte {
 	if entry.Attributes != nil && len(entry.Attributes.Md5) > 0 {
 		return entry.Attributes.Md5
 	}
-	if len(entry.Content) > 0 || entry.Attributes != nil && entry.Attributes.FileSize == 0 && len(entry.GetChunks()) == 0 {
-		h := util.NewMd5()
-		h.Write(entry.Content)
-		return h.Sum(nil)
+	// only when the whole file is inline: content next to chunks, or short
+	// of the file size, is just part of it
+	if etag, ok := filer.ETagOfInlineContent(entry); ok {
+		if sum, err := hex.DecodeString(etag); err == nil {
+			return sum
+		}
 	}
 	return nil
 }
