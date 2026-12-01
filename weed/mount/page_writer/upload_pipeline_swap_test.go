@@ -920,3 +920,36 @@ func TestRefusedSwapChunkAtTheCeilingSealsAMemoryChunkOfItsFile(t *testing.T) {
 		t.Errorf("uploaded %q, want %q", got, want)
 	}
 }
+
+// A file that filled its swap file with more chunks than it keeps in memory
+// seals one of them before a refused swap chunk moves into memory, so it
+// stays within swapRefusedWritableChunks.
+func TestRefusedSwapChunkMovesWithinThePerFileBound(t *testing.T) {
+	const chunkSize = 1024
+	var saved uploads
+	// A high limit keeps the per-pipeline cap and the shared ceiling out of the way.
+	up := NewUploadPipeline(util.NewLimitedConcurrentExecutor(4), chunkSize, saved.save, 64, t.TempDir(), nil)
+	defer up.Shutdown()
+	for i := 0; i < swapRefusedWritableChunks; i++ {
+		if _, err := up.SaveDataAt([]byte("x"), int64(i)*chunkSize, false, int64(i+1)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	refuseSwapWrites(t, up)
+	off := int64(swapRefusedWritableChunks) * chunkSize
+	if n, err := up.SaveDataAt([]byte("y"), off, false, 100); err != nil || n != 1 {
+		t.Fatalf("write the swap file refuses = %d, %v; want 1, nil", n, err)
+	}
+	if n := writableCount(up); n > swapRefusedWritableChunks {
+		t.Errorf("the file holds %d writable chunks, want at most %d", n, swapRefusedWritableChunks)
+	}
+	up.FlushAll()
+	want := make([]byte, off+1)
+	for i := 0; i < swapRefusedWritableChunks; i++ {
+		want[int64(i)*chunkSize] = 'x'
+	}
+	want[off] = 'y'
+	if got := saved.image(int(off + 1)); !bytes.Equal(got, want) {
+		t.Error("uploaded data differs from what was written")
+	}
+}
