@@ -267,6 +267,37 @@ func serverRunsMqBrokerBesideS3(s3, broker, brokerFlagPassed bool) bool {
 	return s3 && !broker && !brokerFlagPassed
 }
 
+// serverPortsBesideS3 lists the ports of the other servers weed server
+// starts, derived gRPC ports included.
+func serverPortsBesideS3() []int {
+	withGrpc := func(port, portGrpc *int) []int {
+		if *portGrpc != 0 {
+			return []int{*port, *portGrpc}
+		}
+		return []int{*port, 10000 + *port}
+	}
+	ports := []int{*serverMetricsHttpPort}
+	if *isStartingMasterServer {
+		ports = append(ports, withGrpc(masterOptions.port, masterOptions.portGrpc)...)
+	}
+	if *isStartingVolumeServer {
+		ports = append(ports, withGrpc(serverOptions.v.port, serverOptions.v.portGrpc)...)
+	}
+	if *isStartingFiler {
+		ports = append(ports, withGrpc(filerOptions.port, filerOptions.portGrpc)...)
+	}
+	if *isStartingWebDav {
+		ports = append(ports, *webdavOptions.port)
+	}
+	if *isStartingSftp {
+		ports = append(ports, *sftpOptions.port)
+	}
+	if *isStartingIam {
+		ports = append(ports, *iamOptions.port)
+	}
+	return ports
+}
+
 // isServerFlagPassed checks if a specific flag was passed on the command line
 func isServerFlagPassed(name string) bool {
 	found := false
@@ -319,7 +350,7 @@ func runServer(cmd *Command, args []string) bool {
 	}
 	if serverRunsMqBrokerBesideS3(*isStartingS3, *isStartingMqBroker, isServerFlagPassed("mq.broker")) {
 		s3Options.mqBroker = &mqBrokerOptions
-		if err := s3Options.checkMqBrokerPort("mq.broker.port", isServerFlagPassed("mq.broker.port")); err != nil {
+		if err := s3Options.checkMqBrokerPort("mq.broker.port", isServerFlagPassed("mq.broker.port"), serverPortsBesideS3()...); err != nil {
 			glog.Fatalf("%v", err)
 		}
 	}

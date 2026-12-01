@@ -58,6 +58,23 @@ func TestServerStartsAtMostOneMqBroker(t *testing.T) {
 	}
 }
 
+func TestServerDefaultBrokerYieldsToVolumeGrpcPort(t *testing.T) {
+	volumePort, volumeGrpcPort, startVolume := *serverOptions.v.port, *serverOptions.v.portGrpc, *isStartingVolumeServer
+	t.Cleanup(func() {
+		*serverOptions.v.port, *serverOptions.v.portGrpc, *isStartingVolumeServer = volumePort, volumeGrpcPort, startVolume
+	})
+	*serverOptions.v.port, *serverOptions.v.portGrpc, *isStartingVolumeServer = 7777, 0, true
+
+	s3opt := gatewayWithBroker(8333, 0, 17777)
+	if err := s3opt.checkMqBrokerPort("mq.broker.port", false, serverPortsBesideS3()...); err != nil || s3opt.mqBroker != nil {
+		t.Fatalf("default broker on the volume gRPC port: err %v, broker kept %v", err, s3opt.mqBroker != nil)
+	}
+	s3opt = gatewayWithBroker(8333, 0, 17777)
+	if err := s3opt.checkMqBrokerPort("mq.broker.port", true, serverPortsBesideS3()...); err == nil {
+		t.Fatal("explicit -mq.broker.port on the volume gRPC port was accepted")
+	}
+}
+
 func TestServerMqBrokerFlagDefaults(t *testing.T) {
 	for name, want := range map[string]string{
 		"mq.broker":      "false",

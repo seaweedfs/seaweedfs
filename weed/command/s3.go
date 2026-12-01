@@ -673,22 +673,23 @@ func (s3opt *S3Options) gatewayPorts() []int {
 	return ports
 }
 
-// checkMqBrokerPort keeps the broker off the gateway's own ports: the broker
-// binds first, and the gateway exits when its port is taken. A default port
-// that clashes drops the broker; a port given as flagName is an error.
-func (s3opt *S3Options) checkMqBrokerPort(flagName string, explicit bool) error {
+// checkMqBrokerPort keeps the broker off the gateway's own ports and off
+// processPorts, those of the servers started with it: the broker can bind
+// first, and a server exits when its port is taken. A default port that
+// clashes drops the broker; a port given as flagName is an error.
+func (s3opt *S3Options) checkMqBrokerPort(flagName string, explicit bool, processPorts ...int) error {
 	b := s3opt.mqBroker
 	if b == nil {
 		return nil
 	}
-	for _, port := range s3opt.gatewayPorts() {
+	for _, port := range append(s3opt.gatewayPorts(), processPorts...) {
 		if port != *b.port {
 			continue
 		}
 		if explicit {
-			return fmt.Errorf("-%s=%d is also a port of the S3 gateway", flagName, port)
+			return fmt.Errorf("-%s=%d is also a port of the S3 gateway or a server started with it", flagName, port)
 		}
-		glog.Warningf("not starting the message queue broker: its default port %d is a port of the S3 gateway; set -%s to run it", port, flagName)
+		glog.Warningf("not starting the message queue broker: its default port %d is a port of the S3 gateway or a server started with it; set -%s to run it", port, flagName)
 		s3opt.mqBroker = nil
 		return nil
 	}
