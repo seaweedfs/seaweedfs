@@ -75,6 +75,10 @@ type targetWorker struct {
 	cancel      context.CancelFunc
 	done        chan struct{}
 	lastDropLog atomic.Int64
+
+	mu        sync.Mutex
+	stopped   bool
+	publisher topicPublisher
 }
 
 type pendingRecord struct {
@@ -123,7 +127,7 @@ func (p *Publisher) Sync(reg *Registry) {
 	}
 	for name, w := range p.targets {
 		if want[name] == nil {
-			w.cancel()
+			w.stop()
 			delete(p.targets, name)
 		}
 	}
@@ -201,8 +205,44 @@ func (p *Publisher) Close() {
 	defer p.mu.Unlock()
 	p.closed = true
 	for name, w := range p.targets {
-		w.cancel()
+		w.stop()
 		delete(p.targets, name)
+	}
+}
+
+// stop ends the worker and its MQ publisher without waiting for either. The
+// publisher is shut down here, not by the worker, because the worker can be
+// blocked inside PublishRecord while the broker is away; shutting the
+// publisher down is what releases it.
+func (w *targetWorker) stop() {
+	w.mu.Lock()
+	w.stopped = true
+	publisher := w.publisher
+	w.mu.Unlock()
+	w.cancel()
+	if publisher != nil {
+		go w.shutdown(publisher)
+	}
+}
+
+// adopt hands the worker its MQ publisher, or reports false after a stop,
+// having shut the publisher down.
+func (w *targetWorker) adopt(publisher topicPublisher) bool {
+	w.mu.Lock()
+	stopped := w.stopped
+	if !stopped {
+		w.publisher = publisher
+	}
+	w.mu.Unlock()
+	if stopped {
+		go w.shutdown(publisher)
+	}
+	return !stopped
+}
+
+func (w *targetWorker) shutdown(publisher topicPublisher) {
+	if err := publisher.Shutdown(); err != nil {
+		glog.Warningf("notification target %s: %v", w.name, err)
 	}
 }
 
@@ -223,7 +263,7 @@ func (p *Publisher) runWorker(ctx context.Context, w *targetWorker) {
 	defer close(w.done)
 	defer stats.S3NotificationQueueDepthGauge.DeleteLabelValues(w.name)
 	publisher := p.setUp(ctx, w)
-	if publisher == nil {
+	if publisher == nil || !w.adopt(publisher) {
 		w.dropQueued()
 		return
 	}
@@ -231,12 +271,14 @@ func (p *Publisher) runWorker(ctx context.Context, w *targetWorker) {
 		select {
 		case <-ctx.Done():
 			w.dropQueued()
-			if err := publisher.Shutdown(); err != nil {
-				glog.Warningf("notification target %s: %v", w.name, err)
-			}
 			return
 		case record := <-w.queue:
 			stats.S3NotificationQueueDepthGauge.WithLabelValues(w.name).Set(float64(len(w.queue)))
+			if ctx.Err() != nil {
+				w.countDrop("target stopped")
+				w.dropQueued()
+				return
+			}
 			acked, err := publisher.PublishRecord(record.key, record.value)
 			if err != nil {
 				w.countDrop(err.Error())

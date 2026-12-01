@@ -290,6 +290,70 @@ func TestStoppedTargetDropsItsQueue(t *testing.T) {
 	waitUntil(t, "the queued record to be dropped", func() bool { return dropped("stuck")-before == 1 })
 }
 
+// fullTopicPublisher is an MQ publisher whose partition buffer is full while
+// the broker is away: PublishRecord blocks until Shutdown closes its input,
+// and Shutdown then waits for acks that never come.
+type fullTopicPublisher struct {
+	closed     chan struct{}
+	closeOnce  sync.Once
+	neverAcked chan struct{}
+	published  atomic.Int32
+}
+
+func (f *fullTopicPublisher) PublishRecord(key []byte, value *schema_pb.RecordValue) (<-chan struct{}, error) {
+	f.published.Add(1)
+	<-f.closed
+	return nil, errors.New("publisher is closed")
+}
+
+func (f *fullTopicPublisher) Shutdown() error {
+	f.closeOnce.Do(func() { close(f.closed) })
+	<-f.neverAcked
+	return nil
+}
+
+func TestStoppingATargetReleasesAPublisherBlockedOnAFullBuffer(t *testing.T) {
+	for _, stop := range []string{"removed", "closed"} {
+		t.Run(stop, func(t *testing.T) {
+			full := &fullTopicPublisher{closed: make(chan struct{}), neverAcked: make(chan struct{})}
+			t.Cleanup(func() { close(full.neverAcked) })
+			tp := newTestPublisher(t)
+			tp.newTopicPublisher = func(topic.Topic) (topicPublisher, error) { return full, nil }
+			tp.ackWait = 10 * time.Millisecond
+			tp.Sync(registryOf(t, "down"))
+			tp.mu.Lock()
+			worker := tp.targets["down"]
+			tp.mu.Unlock()
+
+			tp.Publish(context.Background(), []Message{{Target: "down", Key: []byte("b/k1")}, {Target: "down", Key: []byte("b/k2")}})
+			waitUntil(t, "the worker to block in PublishRecord", func() bool { return full.published.Load() == 1 })
+
+			returned := make(chan struct{})
+			go func() {
+				if stop == "removed" {
+					tp.Sync(registryOf(t))
+				} else {
+					tp.Close()
+				}
+				close(returned)
+			}()
+			select {
+			case <-returned:
+			case <-time.After(5 * time.Second):
+				t.Fatal("stopping the target waited for the publisher to flush")
+			}
+			select {
+			case <-worker.done:
+			case <-time.After(5 * time.Second):
+				t.Fatal("the worker is still blocked in PublishRecord")
+			}
+			if n := full.published.Load(); n != 1 {
+				t.Fatalf("the stopped target published %d records, want only the one in flight", n)
+			}
+		})
+	}
+}
+
 // fakeBroker is an in-process broker that refuses topic configuration while
 // it is "starting", then leads every partition and acks each message.
 type fakeBroker struct {
