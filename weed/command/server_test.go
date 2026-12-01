@@ -29,6 +29,50 @@ func TestServerGatewayDataCenterFlags(t *testing.T) {
 	}
 }
 
+func TestServerStartsAtMostOneMqBroker(t *testing.T) {
+	for _, tc := range []struct {
+		name                         string
+		s3, broker, passed, agent    bool
+		wantStandalone, wantBesideS3 bool
+	}{
+		{name: "nothing"},
+		{name: "-s3", s3: true, wantBesideS3: true},
+		{name: "-s3 -mq.broker=false", s3: true, passed: true},
+		{name: "-s3 -mq.broker", s3: true, broker: true, passed: true, wantStandalone: true},
+		{name: "-mq.broker", broker: true, passed: true, wantStandalone: true},
+		{name: "-mq.broker=false", passed: true},
+		{name: "-s3 -mq.agent", s3: true, agent: true, wantStandalone: true},
+		{name: "-s3 -mq.agent -mq.broker=false", s3: true, passed: true, agent: true, wantStandalone: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// runServer turns -mq.agent into -mq.broker before deciding.
+			broker := tc.broker || tc.agent
+			besideS3 := serverRunsMqBrokerBesideS3(tc.s3, broker, tc.passed)
+			if broker != tc.wantStandalone || besideS3 != tc.wantBesideS3 {
+				t.Fatalf("standalone %v beside S3 %v, want %v %v", broker, besideS3, tc.wantStandalone, tc.wantBesideS3)
+			}
+			if broker && besideS3 {
+				t.Fatal("two brokers would start")
+			}
+		})
+	}
+}
+
+func TestServerMqBrokerFlagDefaults(t *testing.T) {
+	for name, want := range map[string]string{
+		"mq.broker":      "false",
+		"mq.broker.port": "17777",
+	} {
+		flag := cmdServer.Flag.Lookup(name)
+		if flag == nil {
+			t.Fatalf("weed server does not expose -%s", name)
+		}
+		if flag.DefValue != want {
+			t.Errorf("-%s default = %q, want %q", name, flag.DefValue, want)
+		}
+	}
+}
+
 func TestIdleTimeoutSeconds(t *testing.T) {
 	if got := idleTimeoutSeconds(nil); got != 10*time.Second {
 		t.Fatalf("idleTimeoutSeconds(nil) = %v, want 10s", got)
