@@ -242,15 +242,11 @@ func (bc *BrokerClient) getOrCreatePublisher(ctx context.Context, topic string, 
 		return err
 	}
 	var stream mq_pb.SeaweedMessaging_PublishMessageClient
-	if leader == "" || pb.ServerAddress(leader).Equals(pb.ServerAddress(bc.brokerAddress)) {
-		stream, err = bc.client.PublishMessage(streamCtx)
-	} else {
-		err = pb.WithBrokerGrpcClient(false, leader, bc.grpcDialOption, func(client mq_pb.SeaweedMessagingClient) error {
-			var streamErr error
-			stream, streamErr = client.PublishMessage(streamCtx)
-			return streamErr
-		})
-	}
+	err = bc.withLeaderClient(leader, func(client mq_pb.SeaweedMessagingClient) error {
+		var streamErr error
+		stream, streamErr = client.PublishMessage(streamCtx)
+		return streamErr
+	})
 	if err != nil {
 		return nil, fail(fmt.Errorf("%w: failed to create publish stream to %s: %v", ErrNotLeaderOrFollower, leader, err))
 	}
@@ -299,6 +295,14 @@ func (bc *BrokerClient) getOrCreatePublisher(ctx context.Context, topic string, 
 	bc.publishersLock.Unlock()
 
 	return session, nil
+}
+
+// withLeaderClient runs fn against the partition's leader, or the gateway's broker when the leader is unknown.
+func (bc *BrokerClient) withLeaderClient(leader string, fn func(mq_pb.SeaweedMessagingClient) error) error {
+	if leader == "" || pb.ServerAddress(leader).Equals(pb.ServerAddress(bc.brokerAddress)) {
+		return fn(bc.client)
+	}
+	return pb.WithBrokerGrpcClient(false, leader, bc.grpcDialOption, fn)
 }
 
 // ClosePublisher closes a specific publisher session

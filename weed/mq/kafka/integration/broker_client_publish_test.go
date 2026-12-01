@@ -113,6 +113,17 @@ func (b *publishBroker) PublishMessage(stream mq_pb.SeaweedMessaging_PublishMess
 	}
 }
 
+// FetchMessage serves reads only where the partition is led, like a broker that has no local copy elsewhere.
+func (b *publishBroker) FetchMessage(ctx context.Context, req *mq_pb.FetchMessageRequest) (*mq_pb.FetchMessageResponse, error) {
+	b.mu.Lock()
+	leader := b.leader
+	b.mu.Unlock()
+	if b.notLeader || (leader != "" && leader != b.addr) {
+		return &mq_pb.FetchMessageResponse{Error: "partition not found", ErrorCode: 1}, nil
+	}
+	return &mq_pb.FetchMessageResponse{HighWaterMark: 7}, nil
+}
+
 func (b *publishBroker) streamCount() int {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -262,5 +273,22 @@ func TestPublishRecordGivesUpOnASilentLeader(t *testing.T) {
 	}
 	if offset, err := publishKey(t, bc, context.Background(), 2); err != nil || offset != 2 {
 		t.Fatalf("next publish: offset %d, err %v", offset, err)
+	}
+}
+
+func TestFetchReadsFromPartitionLeader(t *testing.T) {
+	leader := startPublishBroker(t, &publishBroker{})
+	gatewayBroker := startPublishBroker(t, &publishBroker{})
+	gatewayBroker.setLeader(leader.addr)
+	bc := newPublishTestClient(t, gatewayBroker.addr)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	hwm, err := bc.GetPartitionHighWaterMark(ctx, "events", 0)
+	if err != nil {
+		t.Fatalf("high water mark through a non-leader gateway broker: %v", err)
+	}
+	if hwm != 7 {
+		t.Fatalf("got high water mark %d, want the leader's 7", hwm)
 	}
 }
