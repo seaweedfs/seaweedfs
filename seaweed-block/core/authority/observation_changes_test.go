@@ -189,9 +189,9 @@ func TestObservationStoreNoWakeMeansTheSameBuild(t *testing.T) {
 				_ = s.Ingest(obs)
 			case 3: // time passes
 				clk.Advance(time.Duration(rng.Intn(4000)) * time.Millisecond)
-			case 4: // the host's timer
-				if s.ExpireDue() {
-					woke = true
+			case 4: // time passes to the next deadline the host would wake at
+				if at := s.NextDeadline(); !at.IsZero() {
+					clk.Set(at.Add(time.Millisecond))
 				}
 			case 5:
 				s.GC(time.Duration(rng.Intn(20)) * time.Second)
@@ -200,7 +200,9 @@ func TestObservationStoreNoWakeMeansTheSameBuild(t *testing.T) {
 					clk.Set(at.Add(time.Duration(rng.Intn(2))))
 				}
 			}
-			if s.ExpireDue() { // a deadline passed: the host's timer would wake
+			// The host's timer: it fires at NextDeadline (a deadline NextDeadline
+			// leaves out never fires).
+			if at := s.NextDeadline(); !at.IsZero() && !at.After(clk.Now()) && s.ExpireDue() {
 				woke = true
 			}
 			now := BuildSnapshot(s.Snapshot(), topo, nil)
@@ -235,4 +237,58 @@ func TestPublisherTellsItsLineChangeHook(t *testing.T) {
 	if len(told) != 1 {
 		t.Fatalf("hook told %v after a refused ask", told)
 	}
+}
+
+// submitHook is a sink that runs a function at each submission (the
+// submission is where a real build can cross a deadline).
+type submitHook struct {
+	recordingSink
+	on func(n int)
+	n  int
+}
+
+func (s *submitHook) SubmitObservedState(snap ClusterSnapshot, report SupportabilityReport) error {
+	s.n++
+	if s.on != nil {
+		s.on(s.n)
+	}
+	return s.recordingSink.SubmitObservedState(snap, report)
+}
+
+// The pending grace's end is rebuilt even when a build taken just before it
+// is submitted just after it, with no heartbeat ever arriving: the deadline
+// stays until it is consumed.
+func TestObservationHostRebuildsAfterTheGraceCrossedDuringASubmission(t *testing.T) {
+	start := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	clk := newFakeClock(start)
+	grace := 100 * time.Millisecond
+	sink := &submitHook{}
+	sink.on = func(n int) {
+		if n == 1 {
+			clk.Set(start.Add(grace + time.Millisecond)) // the first build crosses the grace's end
+		}
+	}
+	host := NewObservationHost(ObservationHostConfig{
+		Freshness: FreshnessConfig{FreshnessWindow: time.Hour, PendingGrace: grace},
+		Topology:  AcceptedTopology{Volumes: []VolumeExpected{threeSlotVolume("v1")}},
+		Sink:      sink,
+		Now:       clk.Now,
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	host.Start(ctx)
+	defer host.Stop()
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if b, ok := host.LastBuild(); ok {
+			if _, pending := b.Report.Pending["v1"]; !pending {
+				if _, unsupported := b.Report.Unsupported["v1"]; unsupported {
+					return
+				}
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	b, _ := host.LastBuild()
+	t.Fatalf("v1 is still pending past the grace with no heartbeat: pending %v, unsupported %v", b.Report.Pending, b.Report.Unsupported)
 }

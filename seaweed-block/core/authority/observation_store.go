@@ -246,7 +246,9 @@ func NewObservationStore(config FreshnessConfig, now func() time.Time) *Observat
 }
 
 // SetOnMutation registers a callback that fires whenever a
-// successful ingest changes store contents. The callback must
+// successful ingest changes what a snapshot build reads (not on a
+// heartbeat that refreshes only timestamps; GC removing an entry fires it
+// too). The callback must
 // NOT block; typical use is a non-blocking signal into the host's
 // rebuild goroutine.
 //

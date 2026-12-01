@@ -119,12 +119,12 @@ func (s *ObservationStore) scheduleLocked(id string, obs Observation, now time.T
 }
 
 // NextDeadline is the earliest time a build's input changes with no
-// heartbeat: a server's or slot's expiry, or the pending grace's end; zero
-// when none is ahead.
+// heartbeat and ExpireDue has not reported yet: a server's or slot's expiry,
+// or the pending grace's end (possibly already past); zero when none is
+// left.
 func (s *ObservationStore) NextDeadline() time.Time {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	now := s.now()
 	for s.deadlines.Len() > 0 {
 		e := s.deadlines[0]
 		if e.seq == s.deadlineSeq[e.server] {
@@ -136,7 +136,10 @@ func (s *ObservationStore) NextDeadline() time.Time {
 	if s.deadlines.Len() > 0 {
 		at = s.deadlines[0].at
 	}
-	if g := s.startedAt.Add(s.config.PendingGrace); g.After(now) && (at.IsZero() || g.Before(at)) {
+	// The grace's end stays a deadline until ExpireDue reports it, even once
+	// past: a build taken just before it, with the host's next look just
+	// after it, must still be rebuilt.
+	if g := s.startedAt.Add(s.config.PendingGrace); !s.graceSeen && (at.IsZero() || g.Before(at)) {
 		at = g
 	}
 	return at

@@ -16,9 +16,11 @@ import (
 // Institution logic lives here, not in cmd/sparrow. The cmd
 // layer is only allowed to construct, start, and stop the host.
 //
-// Default operation is build-on-change (sketch §11): every
-// successful Ingest fires a non-blocking signal that wakes the
-// rebuild goroutine. The goroutine drains the signal, takes one
+// Default operation is build-on-change (sketch §11): an Ingest
+// that changes what a build reads (observation_changes.go), a
+// deadline passing (an expiry, the pending grace's end) or Wake (a
+// published line) wakes the rebuild goroutine; a heartbeat that
+// refreshes only timestamps does not. The goroutine drains the signal, takes one
 // store snapshot, runs BuildSnapshot, and hands the
 // ClusterSnapshot to the controller's SubmitClusterSnapshot.
 // Pending / Unsupported volumes are surfaced via the last
