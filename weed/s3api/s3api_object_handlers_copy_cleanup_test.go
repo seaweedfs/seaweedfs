@@ -241,6 +241,31 @@ func TestCopyObjectWriteFailureDeletesCopiedChunks(t *testing.T) {
 	}
 }
 
+// A failed write over an older entry proves nothing about the copy's own
+// entry: another filer may hold it, newer than the one the lookup found. The
+// copied chunks stay, as putToFiler keeps its chunks when an entry exists.
+func TestCopyObjectWriteFailureOverExistingEntryKeepsCopiedChunks(t *testing.T) {
+	volume := startFakeVolumeServer(t)
+	s3a, _, _ := copyLeakServer(t, &ambiguousPutFiler{
+		volume: volume,
+		entries: map[string]*filer_pb.Entry{
+			"/buckets/" + keepAliveDst + "/" + keepAliveObject: {
+				Name:       keepAliveObject,
+				Attributes: &filer_pb.FuseAttributes{FileMode: defaultFileMode, FileSize: 1},
+			},
+		},
+		createErr: status.Error(codes.InvalidArgument, "refused"),
+	})
+	rr := httptest.NewRecorder()
+	s3a.CopyObjectHandler(rr, copyObjectRequest("/"+keepAliveSrc+"/"+keepAliveObject))
+	if rr.Code == http.StatusOK {
+		t.Fatalf("status = %d, want the write's error", rr.Code)
+	}
+	if got := volume.deleted(); len(got) != 0 {
+		t.Fatalf("deleted the copied chunks %v although an entry exists at the destination", got)
+	}
+}
+
 // A write that failed only in its answer has stored the entry: its chunks
 // must stay, or the object would read from deleted needles.
 func TestCopyObjectAmbiguousWriteKeepsCopiedChunks(t *testing.T) {

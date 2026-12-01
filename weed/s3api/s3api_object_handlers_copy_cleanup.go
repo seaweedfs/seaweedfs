@@ -3,10 +3,8 @@ package s3api
 import (
 	"context"
 	"fmt"
-	"math"
 	"sync/atomic"
 
-	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
@@ -157,11 +155,12 @@ func copyOwnedChunks(srcChunks, dstChunks, entryChunks []*filer_pb.FileChunk) []
 }
 
 // deleteCopiedChunksIfNotLanded deletes chunks a copy wrote when its write of
-// the entry at dir/name failed, but only if no filer holds an entry there that
-// references them. A failed write does not prove the entry is absent (the
-// response can be lost after the commit), and chunks deleted under a stored
-// entry would break the object, which is worse than the leak; an answer the
-// lookups cannot settle keeps the chunks.
+// the entry at dir/name failed, but only when no filer holds an entry there, as
+// putToFiler does. A failed write does not prove the entry is absent (the
+// response can be lost after the commit), and an entry one filer answers with
+// does not prove that another filer has no newer one holding the chunks; chunks
+// deleted under a stored entry would break the object, which is worse than the
+// leak. Any entry found, or a filer that cannot answer, keeps the chunks.
 func (s3a *S3ApiServer) deleteCopiedChunksIfNotLanded(bucket, object, dir, name string, chunks []*filer_pb.FileChunk) {
 	if len(chunks) == 0 {
 		return
@@ -171,29 +170,9 @@ func (s3a *S3ApiServer) deleteCopiedChunksIfNotLanded(bucket, object, dir, name 
 
 	targets := s3a.createTargetFilers(s3a.routableWriteOwner(bucket, object), bucket, object)
 	existing, uncertain := s3a.lookupCommittedEntry(ctx, targets, dir, name)
-	if len(targets) == 0 || uncertain {
-		glog.Warningf("copy to %s/%s failed and its outcome could not be confirmed, keeping %d copied chunks", dir, name, len(chunks))
+	if len(targets) == 0 || uncertain || existing != nil {
+		glog.Warningf("copy to %s/%s failed and an entry there exists or could not be ruled out, keeping %d copied chunks", dir, name, len(chunks))
 		return
-	}
-	if existing != nil {
-		dataChunks, manifestChunks, err := filer.ResolveChunkManifest(ctx, s3a.createLookupFileIdFunction(), existing.GetChunks(), 0, math.MaxInt64, s3a.filerClient, false)
-		if err != nil {
-			glog.Warningf("copy to %s/%s failed and the stored entry could not be resolved, keeping %d copied chunks: %v", dir, name, len(chunks), err)
-			return
-		}
-		held := make(map[string]struct{}, len(dataChunks)+len(manifestChunks))
-		for _, chunk := range dataChunks {
-			held[chunkFidKey(chunk)] = struct{}{}
-		}
-		for _, chunk := range manifestChunks {
-			held[chunkFidKey(chunk)] = struct{}{}
-		}
-		for _, chunk := range chunks {
-			if _, ok := held[chunkFidKey(chunk)]; ok {
-				glog.Warningf("copy to %s/%s failed but the entry exists, keeping its chunks", dir, name)
-				return
-			}
-		}
 	}
 	s3a.deleteOrphanedChunks(chunks)
 }
