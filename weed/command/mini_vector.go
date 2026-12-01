@@ -23,11 +23,15 @@ import (
 var miniVectorPath, miniVectorWorkerPath string
 
 // lookMiniBinary finds a companion binary named by its default name next to
-// weed first, then on PATH; any other value is used as given.
-func lookMiniBinary(binary, defaultName string) (string, error) {
+// weed first, then next to each of besides, then on PATH; any other value is
+// used as given.
+func lookMiniBinary(binary, defaultName string, besides ...string) (string, error) {
 	if binary == defaultName {
 		if executable, err := os.Executable(); err == nil {
-			if resolved, err := exec.LookPath(filepath.Join(filepath.Dir(executable), binary)); err == nil {
+			besides = append([]string{executable}, besides...)
+		}
+		for _, path := range besides {
+			if resolved, err := exec.LookPath(filepath.Join(filepath.Dir(path), binary)); err == nil {
 				return resolved, nil
 			}
 		}
@@ -66,12 +70,9 @@ func prepareMiniVector() {
 		return
 	}
 	miniVectorPath = binary
-	if !*miniVectorWorker {
-		return
-	}
-	binary, err = lookMiniBinary(*miniVectorWorkerBinary, "weed-worker")
+	binary, err = lookMiniBinary("weed-worker", "weed-worker", miniVectorPath)
 	if err != nil {
-		glog.Warningf("%s is unavailable, so vector and metadata indexes will not be built: install weed-worker or set -vector.worker.binary: %v", *miniVectorWorkerBinary, err)
+		glog.Warningf("weed-worker is unavailable, so vector and metadata indexes will not be built: install it beside weed or weed-vector, or on PATH: %v", err)
 		return
 	}
 	miniVectorWorkerPath = binary

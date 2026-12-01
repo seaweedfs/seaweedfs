@@ -33,8 +33,8 @@ append `--metrics-port=9329 --metrics-ip=0.0.0.0` to the vector command and scra
 A native development setup can use `weed mini -vectorBucket=embeddings`. Mini
 starts `weed-vector` and the `weed-worker` maintenance worker when it finds them
 beside `weed` or on PATH, and logs and continues without one it cannot find.
-`-vector.binary` and `-vector.worker.binary` select explicit binaries,
-`-vector=false` and `-vector.worker=false` leave them out, and
+`-vector.binary` selects an explicit engine binary, and `weed-worker` is also
+looked up beside it. `-vector=false` leaves both out, and
 `-vector.metricsPort=9329` enables HTTP readiness and metrics on a compatible
 engine. The children inherit the cluster's configuration directory and stop with
 mini. `weed shell` provides `s3vectors -operation <Operation> -file
