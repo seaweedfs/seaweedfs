@@ -2,7 +2,6 @@ package logstore
 
 import (
 	"context"
-	"encoding/binary"
 	"fmt"
 	"io"
 	"math"
@@ -134,12 +133,10 @@ func GenParquetReadFunc(filerClient filer_pb.FilerClient, t topic.Topic, p topic
 				if err != nil {
 					return processedTsNs, false, fmt.Errorf("ToRecordValue failed: %w", err)
 				}
-				processedTsNs = recordValue.Fields[SW_COLUMN_NAME_TS].GetInt64Value()
-				if processedTsNs <= starTsNs {
+				// rows of windows flushed across a reload are not in time order
+				tsNs := recordValue.Fields[SW_COLUMN_NAME_TS].GetInt64Value()
+				if tsNs <= starTsNs || (stopTsNs != 0 && tsNs >= stopTsNs) {
 					continue
-				}
-				if stopTsNs != 0 && processedTsNs >= stopTsNs {
-					return processedTsNs, false, nil
 				}
 
 				data, marshalErr := proto.Marshal(recordValue)
@@ -154,7 +151,7 @@ func GenParquetReadFunc(filerClient filer_pb.FilerClient, t topic.Topic, p topic
 
 				logEntry := &filer_pb.LogEntry{
 					Key:    recordValue.Fields[SW_COLUMN_NAME_KEY].GetBytesValue(),
-					TsNs:   processedTsNs,
+					TsNs:   tsNs,
 					Data:   data,
 					Offset: offset,
 				}
@@ -169,6 +166,7 @@ func GenParquetReadFunc(filerClient filer_pb.FilerClient, t topic.Topic, p topic
 				if isDone, err = eachLogEntryFn(logEntry); err != nil {
 					return processedTsNs, false, fmt.Errorf("process log entry %v: %w", logEntry, err)
 				}
+				processedTsNs = max(processedTsNs, tsNs)
 				if isDone {
 					return processedTsNs, true, nil
 				}
@@ -187,14 +185,15 @@ func GenParquetReadFunc(filerClient filer_pb.FilerClient, t topic.Topic, p topic
 		}
 	}
 
+	index := &logFileIndex{}
 	return func(startPosition log_buffer.MessagePosition, stopTsNs int64, eachLogEntryFn log_buffer.EachLogEntryFuncType) (lastReadPosition log_buffer.MessagePosition, isDone bool, err error) {
-		startFileName := startPosition.Time.UTC().Format(topic.TIME_FORMAT)
 		startTsNs := startPosition.Time.UnixNano()
 		var processedTsNs int64
-		var candidateFiles []*filer_pb.Entry
+		var candidateFiles, listed []*filer_pb.Entry
 
+		// a file is named after its first source log, so one named before the resume
+		// second can still hold later rows; list from where every earlier file ends before it
 		err = filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
-
 			return filer_pb.SeaweedList(context.Background(), client, partitionDir, "", func(entry *filer_pb.Entry, isLast bool) error {
 				if entry.IsDirectory {
 					return nil
@@ -202,23 +201,12 @@ func GenParquetReadFunc(filerClient filer_pb.FilerClient, t topic.Topic, p topic
 				if !strings.HasSuffix(entry.Name, ".parquet") {
 					return nil
 				}
-				if len(entry.Extended) == 0 {
+				listed = append(listed, entry)
+				minTsNs, hasMin := logFileTsNs(entry, mq.ExtendedAttrTimestampMin)
+				maxTsNs, hasMax := logFileTsNs(entry, mq.ExtendedAttrTimestampMax)
+				if !hasMin || !hasMax {
 					return nil
 				}
-
-				// read minTs from the parquet file
-				minTsBytes := entry.Extended[mq.ExtendedAttrTimestampMin]
-				if len(minTsBytes) != 8 {
-					return nil
-				}
-				minTsNs := int64(binary.BigEndian.Uint64(minTsBytes))
-
-				// read max ts
-				maxTsBytes := entry.Extended[mq.ExtendedAttrTimestampMax]
-				if len(maxTsBytes) != 8 {
-					return nil
-				}
-				maxTsNs := int64(binary.BigEndian.Uint64(maxTsBytes))
 
 				if stopTsNs != 0 && stopTsNs <= minTsNs {
 					return nil
@@ -231,13 +219,17 @@ func GenParquetReadFunc(filerClient filer_pb.FilerClient, t topic.Topic, p topic
 				candidateFiles = append(candidateFiles, entry)
 				return nil
 
-			}, startFileName, true, math.MaxInt32)
+			}, index.markBefore(startTsNs), true, math.MaxInt32)
 		})
 		if err != nil {
 			return startPosition, false, err
 		}
+		index.add(listed)
 		for _, entry := range candidateFiles {
-			if processedTsNs, isDone, err = eachFileFn(entry, eachLogEntryFn, startTsNs, stopTsNs); err != nil || isDone {
+			var fileTsNs int64
+			fileTsNs, isDone, err = eachFileFn(entry, eachLogEntryFn, startTsNs, stopTsNs)
+			processedTsNs = max(processedTsNs, fileTsNs)
+			if err != nil || isDone {
 				break
 			}
 		}

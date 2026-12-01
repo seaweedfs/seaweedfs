@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -395,5 +396,41 @@ func TestParquetReadStopsWhenTheCallbackIsDone(t *testing.T) {
 	}
 	if len(keys) != 3 || !isDone {
 		t.Errorf("read %v done %v, want three rows and done", keys, isDone)
+	}
+}
+
+func readParquetTimestamps(t *testing.T, read log_buffer.LogReadFromDiskFuncType, startTsNs, stopTsNs int64) (got []int64) {
+	t.Helper()
+	if _, _, err := read(log_buffer.NewMessagePosition(startTsNs, -2), stopTsNs, func(entry *filer_pb.LogEntry) (bool, error) {
+		got = append(got, entry.TsNs)
+		return false, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return got
+}
+
+// A parquet file is named after its first source log, which can start seconds before
+// rows it holds; a timestamp resume after its name still reads those rows, and rows
+// out of time order are each kept or dropped by the stop time.
+func TestParquetReadResumesInsideAnEarlierFile(t *testing.T) {
+	f, client := newCompactionFiler(t)
+	f.putTopicConf(t)
+	base := time.Date(2026, 11, 30, 10, 0, 0, 0, time.UTC)
+	at := func(sec int) int64 { return base.Add(time.Duration(sec) * time.Second).UnixNano() }
+	f.putLogFile(t, base, 0, at(5), at(9))
+	f.putLogFile(t, base.Add(time.Second), 2, at(1), at(7))
+	compactSchemaless(t, client)
+	f.removeLogFiles()
+	read := GenParquetReadFunc(client, compactionTopic, compactionPartition)
+
+	// once from cold and once with the reader having listed the partition before
+	for range 2 {
+		if got, want := readParquetTimestamps(t, read, at(6), 0), []int64{at(9), at(7)}; !slices.Equal(got, want) {
+			t.Errorf("resumed at 6s, read %v, want %v", got, want)
+		}
+	}
+	if got, want := readParquetTimestamps(t, read, 1, at(8)), []int64{at(5), at(1), at(7)}; !slices.Equal(got, want) {
+		t.Errorf("stopping at 8s read %v, want %v", got, want)
 	}
 }
