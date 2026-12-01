@@ -265,8 +265,6 @@ func writeLogFilesToParquet(filerClient filer_pb.FilerClient, partitionDir strin
 	rowBuilder := parquet.NewRowBuilder(parquetSchema)
 
 	var startTsNs, stopTsNs int64
-	var minOffset, maxOffset int64
-	var hasOffsets bool
 	isSchemaless := isSchemalessRecordType(recordType)
 
 	for _, logFile := range logFileGroups {
@@ -282,22 +280,6 @@ func writeLogFilesToParquet(filerClient filer_pb.FilerClient, partitionDir strin
 				startTsNs = entry.TsNs
 			}
 			stopTsNs = entry.TsNs
-
-			// Track offset ranges for Kafka integration
-			if entry.Offset > 0 {
-				if !hasOffsets {
-					minOffset = entry.Offset
-					maxOffset = entry.Offset
-					hasOffsets = true
-				} else {
-					if entry.Offset < minOffset {
-						minOffset = entry.Offset
-					}
-					if entry.Offset > maxOffset {
-						maxOffset = entry.Offset
-					}
-				}
-			}
 
 			// write to parquet file
 			rowBuilder.Reset()
@@ -402,12 +384,27 @@ func writeLogFilesToParquet(filerClient filer_pb.FilerClient, partitionDir strin
 		}
 	}
 
+	minOffset, maxOffset, hasOffsets := sourcesOffsetRange(logFileGroups)
 	if err := saveParquetFileToPartitionDir(filerClient, tempFile, partitionDir, parquetFileName, preference, startTsNs, stopTsNs, sourceLogFiles, earliestBufferStart, minOffset, maxOffset, hasOffsets); err != nil {
 		return fmt.Errorf("save parquet file %s: %v", parquetFileName, err)
 	}
 
 	return nil
 
+}
+
+// sourcesOffsetRange is the offset range the source log files record, which may
+// start at offset 0; ok is false unless every source records its range.
+func sourcesOffsetRange(logFiles []*filer_pb.Entry) (minOffset, maxOffset int64, ok bool) {
+	var r mq.OffsetRange
+	for _, logFile := range logFiles {
+		if len(logFile.Extended[mq.ExtendedAttrOffsetMin]) != 8 || len(logFile.Extended[mq.ExtendedAttrOffsetMax]) != 8 {
+			return 0, 0, false
+		}
+		r.Add(logFile.Extended)
+	}
+	minOffset, highWaterMark := r.Bounds()
+	return minOffset, highWaterMark - 1, len(logFiles) > 0
 }
 
 func saveParquetFileToPartitionDir(filerClient filer_pb.FilerClient, sourceFile *os.File, partitionDir, parquetFileName string, preference *operation.StoragePreference, startTsNs, stopTsNs int64, sourceLogFiles []string, earliestBufferStart int64, minOffset, maxOffset int64, hasOffsets bool) error {
@@ -444,7 +441,7 @@ func saveParquetFileToPartitionDir(filerClient filer_pb.FilerClient, sourceFile 
 	entry.Extended[mq.ExtendedAttrTimestampMax] = maxTsBytes
 
 	// Add offset range metadata for Kafka integration (same as regular log files)
-	if hasOffsets && minOffset > 0 && maxOffset >= minOffset {
+	if hasOffsets && maxOffset >= minOffset {
 		minOffsetBytes := make([]byte, 8)
 		binary.BigEndian.PutUint64(minOffsetBytes, uint64(minOffset))
 		entry.Extended[mq.ExtendedAttrOffsetMin] = minOffsetBytes
