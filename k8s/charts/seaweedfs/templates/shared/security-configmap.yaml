@@ -120,6 +120,14 @@ stringData:
     cert = "/usr/local/share/ca-certificates/client/tls.crt"
     key  = "/usr/local/share/ca-certificates/client/tls.key"
 
+    {{- /* The broker beside each S3 gateway serves with this identity and
+      dials other brokers with it; weed starts that broker only when this
+      section has a cert and key. Same internal client cert as grpc.s3, which
+      every pod running a gateway already mounts. */}}
+    [grpc.msg_broker]
+    cert = "/usr/local/share/ca-certificates/client/tls.crt"
+    key  = "/usr/local/share/ca-certificates/client/tls.key"
+
     # use this for any place needs a grpc client
     # i.e., "weed backup|benchmark|filer.copy|filer.replicate|mount|s3|upload"
     [grpc.client]
