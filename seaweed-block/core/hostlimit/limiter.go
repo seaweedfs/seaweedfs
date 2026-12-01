@@ -66,13 +66,16 @@ type Config struct {
 	// FetchSlots caps the chunk fetches in flight on the host, across its
 	// processes (HoldFetch): a guest read waits for a slot, never refused.
 	FetchSlots int
+	// YieldAfter is S: a Normal hold this old yields its slot at its next
+	// staging batch when another cut waits (seam).
+	YieldAfter time.Duration
 }
 
 func DefaultConfig(dir string) Config {
-	return Config{Directory: dir, NormalSlots: 3, UrgentSlots: 1, FillSlots: 2, IdleSlots: 1, PayloadBytes: 64 << 20, COWBytes: 1 << 30, BytesPerSecond: 64 << 20, FallbackVolumes: 200, NoProgress: 60 * time.Second, FetchSlots: 64}
+	return Config{Directory: dir, NormalSlots: 3, UrgentSlots: 1, FillSlots: 2, IdleSlots: 1, PayloadBytes: 64 << 20, COWBytes: 1 << 30, BytesPerSecond: 64 << 20, FallbackVolumes: 200, NoProgress: 60 * time.Second, FetchSlots: 64, YieldAfter: 5 * time.Minute}
 }
 func (c Config) Validate() error {
-	if !filepath.IsAbs(c.Directory) || c.NormalSlots < 1 || c.NormalSlots > 256 || c.UrgentSlots < 1 || c.UrgentSlots > 256 || c.FillSlots < 0 || c.FillSlots > 256 || c.IdleSlots < 0 || c.IdleSlots > 256 || c.NormalSlots+c.UrgentSlots+c.FillSlots+c.IdleSlots > 256 || c.PayloadBytes <= 0 || c.COWBytes <= 0 || c.BytesPerSecond <= 0 || c.FallbackVolumes < 1 || c.FallbackVolumes > 65536 || c.NoProgress <= 0 || c.FetchSlots < 1 || c.FetchSlots > 1024 {
+	if !filepath.IsAbs(c.Directory) || c.NormalSlots < 1 || c.NormalSlots > 256 || c.UrgentSlots < 1 || c.UrgentSlots > 256 || c.FillSlots < 0 || c.FillSlots > 256 || c.IdleSlots < 0 || c.IdleSlots > 256 || c.NormalSlots+c.UrgentSlots+c.FillSlots+c.IdleSlots > 256 || c.PayloadBytes <= 0 || c.COWBytes <= 0 || c.BytesPerSecond <= 0 || c.FallbackVolumes < 1 || c.FallbackVolumes > 65536 || c.NoProgress <= 0 || c.FetchSlots < 1 || c.FetchSlots > 1024 || c.YieldAfter <= 0 {
 		return errors.New("hostlimit: invalid configuration")
 	}
 	return nil
@@ -499,6 +502,9 @@ func (l *Limiter) Progress(id uint64) {
 		v.(*lease).lastProgress.Store(int64(time.Since(l.base)))
 	}
 }
+
+// ShouldYield reports whether the hold id should yield its slot now (seam).
+func (l *Limiter) ShouldYield(id uint64) bool { return false }
 
 // expire runs when a hold's timer fires: a hold that progressed within its
 // window is armed again for the rest of it; one that did not is revoked. The

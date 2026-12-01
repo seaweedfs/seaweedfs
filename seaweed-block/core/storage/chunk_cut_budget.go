@@ -1,6 +1,18 @@
 package storage
 
-import "context"
+import (
+	"context"
+	"errors"
+)
+
+// ErrCutYielded ends a cut attempt that gave its host slot to a waiting cut
+// (seam).
+var ErrCutYielded = errors.New("storage: the cut yielded its host slot to a waiting cut")
+
+// BudgetYield is a Budget that asks a long hold to yield (seam).
+type BudgetYield interface {
+	ShouldYield(ticket uint64) bool
+}
 
 // Budget is the host limiter seam. Admit runs before staging or the cut
 // barrier and reserves the configured payload ceiling. ReserveCOW accounts

@@ -17,7 +17,11 @@ type testCutBudget struct {
 	abort                      func(error)
 	probe                      func()
 	progressed                 int
+	yield                      bool // ShouldYield's answer (BudgetYield)
 }
+
+// ShouldYield answers yield (BudgetYield).
+func (b *testCutBudget) ShouldYield(uint64) bool { b.mu.Lock(); defer b.mu.Unlock(); return b.yield }
 
 // Progress counts the cut's progress reports (BudgetProgress).
 func (b *testCutBudget) Progress(uint64) { b.mu.Lock(); b.progressed++; b.mu.Unlock() }
