@@ -70,7 +70,7 @@ func TestVersionedConditionalPutAfterLockWaitBecomesLatest(t *testing.T) {
 	s3a.newObjectWriteLock = func(bucket, object string) (objectWriteLock, error) {
 		if markerId == "" {
 			var err error
-			if markerId, err = s3a.createDeleteMarker(bucket, object); err != nil {
+			if markerId, _, err = s3a.createDeleteMarker(bucket, object); err != nil {
 				t.Fatalf("create delete marker: %v", err)
 			}
 		}

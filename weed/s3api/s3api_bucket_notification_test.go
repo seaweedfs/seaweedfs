@@ -75,6 +75,7 @@ func TestOnNotificationTargetsChange(t *testing.T) {
 type fakeNotificationPublisher struct {
 	mu       sync.Mutex
 	stalled  bool
+	calls    int
 	synced   [][]string
 	messages []s3notification.Message
 }
@@ -88,6 +89,9 @@ func (f *fakeNotificationPublisher) Sync(reg *s3notification.Registry) {
 func (f *fakeNotificationPublisher) Publish(ctx context.Context, messages []s3notification.Message) bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if len(messages) > 0 {
+		f.calls++
+	}
 	f.messages = append(f.messages, messages...)
 	return !f.stalled
 }

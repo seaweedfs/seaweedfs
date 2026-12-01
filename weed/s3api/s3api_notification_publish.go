@@ -139,49 +139,51 @@ func (c *objectCommit) noted() (logTsNs, size int64) {
 	return c.logTsNs, c.size
 }
 
-// publishObjectEvent publishes event once per rule of the bucket's
-// configuration that matches it, and waits for the acks within the
+// publishObjectEvent publishes each event once per rule of its bucket's
+// configuration that matches it, and waits for all the acks within the
 // publisher's bound. It never fails the request: what is not acked stays
 // queued or is counted as dropped.
-func (s3a *S3ApiServer) publishObjectEvent(r *http.Request, event s3notification.Event) {
+func (s3a *S3ApiServer) publishObjectEvent(r *http.Request, events ...s3notification.Event) {
 	if s3a.notificationPublisher == nil {
 		return
 	}
-	config, errCode := s3a.getBucketConfig(event.Bucket)
-	if errCode != s3err.ErrNone || config.Notification == nil {
-		return
-	}
-	matches := config.Notification.Match(event.Name, event.Key)
-	if len(matches) == 0 {
-		return
-	}
-	event.Region = s3tables.DefaultRegion
-	event.BucketOwner = config.Owner
-	event.Principal = notificationPrincipal(r)
-	event.SourceIP = s3err.RemoteIP(r)
-	event.RequestID = request_id.GetFromRequest(r)
-	if event.LogTsNs == 0 {
-		// Write paths that do not return the filer's stamp take the gateway's
-		// clock, which orders one key's events only on this gateway.
-		event.LogTsNs = time.Now().UnixNano()
-	}
-	registry := s3a.notificationTargetRegistry()
-	messages := make([]s3notification.Message, 0, len(matches))
-	for _, match := range matches {
-		if _, ok := registry.Resolve(match.Target, event.Bucket); !ok {
-			glog.V(1).Infof("bucket %s notification rule %s: target %s no longer resolves", event.Bucket, match.ID, match.Target)
+	var messages []s3notification.Message
+	for _, event := range events {
+		config, errCode := s3a.getBucketConfig(event.Bucket)
+		if errCode != s3err.ErrNone || config.Notification == nil {
 			continue
 		}
-		value, err := event.Message(match.ID)
-		if err != nil {
-			glog.Errorf("bucket %s notification rule %s: %v", event.Bucket, match.ID, err)
+		matches := config.Notification.Match(event.Name, event.Key)
+		if len(matches) == 0 {
 			continue
 		}
-		messages = append(messages, s3notification.Message{
-			Target: match.Target,
-			Key:    s3notification.MessageKey(event.Bucket, event.Key),
-			Value:  value,
-		})
+		event.Region = s3tables.DefaultRegion
+		event.BucketOwner = config.Owner
+		event.Principal = notificationPrincipal(r)
+		event.SourceIP = s3err.RemoteIP(r)
+		event.RequestID = request_id.GetFromRequest(r)
+		if event.LogTsNs == 0 {
+			// Write paths that do not return the filer's stamp take the gateway's
+			// clock, which orders one key's events only on this gateway.
+			event.LogTsNs = time.Now().UnixNano()
+		}
+		registry := s3a.notificationTargetRegistry()
+		for _, match := range matches {
+			if _, ok := registry.Resolve(match.Target, event.Bucket); !ok {
+				glog.V(1).Infof("bucket %s notification rule %s: target %s no longer resolves", event.Bucket, match.ID, match.Target)
+				continue
+			}
+			value, err := event.Message(match.ID)
+			if err != nil {
+				glog.Errorf("bucket %s notification rule %s: %v", event.Bucket, match.ID, err)
+				continue
+			}
+			messages = append(messages, s3notification.Message{
+				Target: match.Target,
+				Key:    s3notification.MessageKey(event.Bucket, event.Key),
+				Value:  value,
+			})
+		}
 	}
 	s3a.notificationPublisher.Publish(r.Context(), messages)
 }

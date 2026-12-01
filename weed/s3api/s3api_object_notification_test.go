@@ -366,6 +366,93 @@ func TestCompleteMultipartUploadHandlerPublishesObjectCreated(t *testing.T) {
 	}
 }
 
+func TestRemovedEventName(t *testing.T) {
+	marker := deleteMutationResult{versionId: "m1", deleteMarker: true, logTsNs: 7}
+	require.Equal(t, s3notification.EventObjectRemovedDeleteMarkerCreated, removedEvent("b", "k", "", marker).Name)
+	// Deleting a marker by its version id removes it rather than creating one.
+	require.Equal(t, s3notification.EventObjectRemovedDelete, removedEvent("b", "k", "m1", marker).Name)
+	require.Equal(t, s3notification.EventObjectRemovedDelete, removedEvent("b", "k", "", deleteMutationResult{}).Name)
+	event := removedEvent("b", "k", "", marker)
+	require.Equal(t, "m1", event.VersionID)
+	require.Equal(t, int64(7), event.LogTsNs)
+}
+
+func deleteObject(t *testing.T, s3a *S3ApiServer, object, versionId string) *httptest.ResponseRecorder {
+	t.Helper()
+	query := ""
+	if versionId != "" {
+		query = "versionId=" + versionId
+	}
+	w := httptest.NewRecorder()
+	s3a.DeleteObjectHandler(w, objectRequest(http.MethodDelete, object, query, ""))
+	require.Equal(t, http.StatusNoContent, w.Code, w.Body.String())
+	return w
+}
+
+func TestDeleteObjectHandlerPublishesObjectRemoved(t *testing.T) {
+	t.Run("unversioned", func(t *testing.T) {
+		s3a, filerImpl, publisher := routedNotificationServer(t, "")
+		deleteObject(t, s3a, "in/x", "")
+		record := publishedRecords(t, publisher)["removed"]
+		require.Equal(t, "ObjectRemoved:Delete", record.EventName)
+		require.Equal(t, "in/x", record.S3.Object.Key)
+		require.Nil(t, record.S3.Object.Size)
+		require.Empty(t, record.S3.Object.VersionID)
+		require.Equal(t, s3notification.Sequencer(filerImpl.lastStamp()), record.S3.Object.Sequencer)
+	})
+	t.Run("versioned, no version id", func(t *testing.T) {
+		s3a, filerImpl, publisher := routedNotificationServer(t, s3_constants.VersioningEnabled)
+		w := deleteObject(t, s3a, "in/x", "")
+		record := publishedRecords(t, publisher)["removed"]
+		require.Equal(t, "ObjectRemoved:DeleteMarkerCreated", record.EventName)
+		require.NotEmpty(t, record.S3.Object.VersionID)
+		require.Equal(t, w.Header().Get("x-amz-version-id"), record.S3.Object.VersionID)
+		require.Equal(t, s3notification.Sequencer(filerImpl.lastStamp()), record.S3.Object.Sequencer)
+	})
+	t.Run("versioned, one version", func(t *testing.T) {
+		s3a, filerImpl, publisher := routedNotificationServer(t, s3_constants.VersioningEnabled)
+		w := httptest.NewRecorder()
+		s3a.PutObjectHandler(w, objectRequest(http.MethodPut, "in/x", "", "v1"))
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		versionId := w.Header().Get("x-amz-version-id")
+		publisher.messages = nil
+
+		deleteObject(t, s3a, "in/x", versionId)
+		record := publishedRecords(t, publisher)["removed"]
+		require.Equal(t, "ObjectRemoved:Delete", record.EventName)
+		require.Equal(t, versionId, record.S3.Object.VersionID)
+		require.Equal(t, s3notification.Sequencer(filerImpl.lastStamp()), record.S3.Object.Sequencer)
+	})
+	t.Run("suspended, no version id", func(t *testing.T) {
+		s3a, filerImpl, publisher := routedNotificationServer(t, s3_constants.VersioningSuspended)
+		filerImpl.entries["/buckets/b/in/x"+s3_constants.VersionsFolder] = &filer_pb.Entry{
+			Name: "x" + s3_constants.VersionsFolder, IsDirectory: true, Attributes: &filer_pb.FuseAttributes{},
+		}
+		deleteObject(t, s3a, "in/x", "")
+		record := publishedRecords(t, publisher)["removed"]
+		require.Equal(t, "ObjectRemoved:DeleteMarkerCreated", record.EventName)
+		require.Equal(t, "null", record.S3.Object.VersionID)
+	})
+}
+
+func TestDeleteMultipleObjectsHandlerPublishesOneEventPerKey(t *testing.T) {
+	s3a, _, publisher := routedNotificationServer(t, "")
+	body := `<Delete><Object><Key>in/a</Key></Object><Object><Key>in/b c</Key></Object><Object><Key>bad/../x</Key></Object></Delete>`
+	w := httptest.NewRecorder()
+	r := httptest.NewRequest(http.MethodPost, "/b?delete", strings.NewReader(body))
+	sum := md5.Sum([]byte(body))
+	r.Header.Set("Content-Md5", base64.StdEncoding.EncodeToString(sum[:]))
+	s3a.DeleteMultipleObjectsHandler(w, mux.SetURLVars(r, map[string]string{"bucket": "b"}))
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+
+	var keys []string
+	for _, m := range publisher.published() {
+		keys = append(keys, string(m.Key))
+	}
+	require.ElementsMatch(t, []string{"b/in/a", "b/in/b c"}, keys, "a key that failed to delete publishes nothing")
+	require.Equal(t, 1, publisher.calls, "the keys' events share one wait")
+}
+
 func TestPostPolicyBucketHandlerPublishesObjectCreatedPost(t *testing.T) {
 	util_http.InitGlobalHttpClient()
 	filerImpl := newStampingFiler(t)
