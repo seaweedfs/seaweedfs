@@ -3,7 +3,9 @@ package layout
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"os"
 	"testing"
 )
 
@@ -51,6 +53,33 @@ func TestReadListChainRejectsMissingAndForeignContinuation(t *testing.T) {
 	cursor.Ref = hr
 	if err := ReadListChain(ctx, f, idFor("v1"), cursor, nil); !errors.Is(err, ErrIdentity) {
 		t.Fatalf("foreign continuation: %v", err)
+	}
+}
+
+func TestReadListChainContextBeforeConsumerEffects(t *testing.T) {
+	for name, change := range map[string]func(*ListPage){
+		"kind":       func(p *ListPage) { p.Kind = ListUploadIntent },
+		"generation": func(p *ListPage) { p.Generation++ },
+		"target":     func(p *ListPage) { p.Target = &SnapshotTarget{Name: "other", Gen: 4} },
+	} {
+		t.Run(name, func(t *testing.T) {
+			s, c, p := chainFixture(t)
+			change(&p)
+			ref, err := p.Ref()
+			if err != nil {
+				t.Fatal(err)
+			}
+			raw, _ := p.Encode()
+			rel, _ := ref.Path()
+			s.put(rel, raw, "s1")
+			c.Ref = ref // correct content hash/count, deliberately wrong HEAD context
+			s.h.List, s.h.Activity = c.clone(), Activity{Kind: ActClean, Session: "clean"}
+			called := false
+			_, err = ConsumeListPage(context.Background(), s, me, "clean", func(context.Context, ListPage) error { called = true; return nil })
+			if !errors.Is(err, ErrIdentity) || called || s.updates != 0 {
+				t.Fatalf("context mismatch executed: %v called%v", err, called)
+			}
+		})
 	}
 }
 
@@ -363,4 +392,74 @@ func TestListSessionEndedDuringPageWriteCannotPublish(t *testing.T) {
 	if out, err := NewCleaner(s, nil, s, me, "clean").Page(ctx, ListDir, 0, []string{c.Ref.Hash}); err != nil || len(out.Names) != 1 {
 		t.Fatalf("orphan not swept: %+v %v", out, err)
 	}
+}
+
+func TestListPublicationStampsLegacyInSameCAS(t *testing.T) {
+	s, c, p := chainFixture(t)
+	old := s.h.Snapshots["daily"]
+	old.Gen = 4
+	s.h.Snapshots["published"] = old
+	ctx := context.Background()
+	if _, err := StageListPage(ctx, s, me, "s1", p); err != nil {
+		t.Fatal(err)
+	}
+	h, err := RunPublishList(ctx, s, me, "s1", s.h.Gen, c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if h.Snapshots["daily"].Gen != h.Gen || h.Snapshots["published"].Gen != 4 || s.updates != 1 {
+		t.Fatalf("stamp must share publication CAS without remint: %+v writes%d", h.Snapshots, s.updates)
+	}
+}
+
+func TestListWritesMatchExportedCensus(t *testing.T) {
+	raw, err := os.ReadFile("head-write-census.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var census exportedHeadCensus
+	if err := json.Unmarshal(raw, &census); err != nil {
+		t.Fatal(err)
+	}
+	masks := map[HeadWriteCause]map[string]bool{}
+	for _, r := range census.Rows {
+		masks[r.Cause] = map[string]bool{}
+		for _, k := range r.MayChange {
+			masks[r.Cause][k] = true
+		}
+	}
+	check := func(cause HeadWriteCause, before, after Head) {
+		t.Helper()
+		if after.Gen != before.Gen+1 {
+			t.Fatal("missing generation step")
+		}
+		for _, field := range changedCensusGroups(before, after) {
+			if !masks[cause][field] {
+				t.Fatalf("%s changes undeclared %s", cause, field)
+			}
+		}
+	}
+	ctx := context.Background()
+	s, c, p := chainFixture(t)
+	if _, err := StageListPage(ctx, s, me, "s1", p); err != nil {
+		t.Fatal(err)
+	}
+	before := s.h.clone()
+	after, err := RunPublishList(ctx, s, me, "s1", before.Gen, c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check(CauseListPublish, before, after)
+	if _, err := RunAbort(ctx, s, me, "s1", CauseSessionRollback); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := RunBeginClean(ctx, s, me, "clean"); err != nil {
+		t.Fatal(err)
+	}
+	before = s.h.clone()
+	after, err = RunAdvanceList(ctx, s, me, "clean", func(context.Context, ListPage) error { return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	check(CauseListAdvance, before, after)
 }

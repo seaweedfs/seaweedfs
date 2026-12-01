@@ -200,7 +200,8 @@
       "kind": "update",
       "may_change": [
         "version",
-        "list"
+        "list",
+        "snapshots"
       ]
     },
     {

@@ -697,7 +697,7 @@ integration coverage of the existing RemoteProof transition; the model is unchan
 ### Immutable list publication and continuation
 
 [PageChain](pagechain/PageChain.tla) refines an immutable two-page list behind
-a conditional HEAD cursor. Model source SHA-256:
+a conditional HEAD cursor. Recorded run input and committed model SHA-256:
 `1c8d9ad20ae1f27b90b2d3f759229e64501f6fdb4321ef5cbe340841e00feca8`.
 The recorded Linux run of this exact model passed safe_chain (150,260
 states), seven must-violate mutations and four reachability witnesses;

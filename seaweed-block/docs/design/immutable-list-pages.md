@@ -103,6 +103,8 @@ mutations cover premature HEAD publication, loss of session protection,
 unsettled abandonment, membership-based retirement, retirement before
 cursor settlement, cursor before effects, and absent-as-end. Tests also
 cover session end during upload and shared-tail continuation after restart.
-Snapshot producer stamping/binding integration, complete restore ancestry,
+The list publishing CAS also stamps legacy snapshot entries through the
+shared helper; already stamped entries keep their generation. General snapshot
+producer/binding integration, complete restore ancestry,
 volume-delete cursor, final queue layout, driver activation and release
 qualification remain separate required work before the v1.1 declaration.

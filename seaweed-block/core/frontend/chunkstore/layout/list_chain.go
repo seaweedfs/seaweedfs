@@ -158,7 +158,10 @@ func RunPublishList(ctx context.Context, st ListChainStore, me HolderID, session
 		if err := ReadListChain(ctx, st, h.VolumeID, c, nil); err != nil {
 			return Head{}, false, err
 		}
-		next := h.clone()
+		next, _, err := h.StampSnapshotGenerations()
+		if err != nil {
+			return Head{}, false, err
+		}
 		next.Version, next.List = HeadVersion1, c.clone()
 		return next, true, nil
 	})
