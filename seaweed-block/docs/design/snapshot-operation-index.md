@@ -120,3 +120,22 @@ not receipt retirement during a live snapshot delete: it ends all operations
 only when their enclosing volume itself has been deleted. A late write is swept
 by a later rerun, as with late data objects; no concurrent-transport drain is
 claimed by the cleanup alone.
+
+## CLI-owned catalog attempt boundary
+
+`BCatalog.RunSnapshotDeleteOperation` accepts an already admitted receipt. It
+reads that exact volume/instance/sequence, checks the intent and owner/revision,
+then takes the existing running transition. It never resolves a snapshot name
+or admits another request. A work error becomes a resumable stalled receipt;
+a lost cleanup CAS rereads only the captured incarnation. Terminal results
+come from the durable receipt, not from a callback return or process memory.
+A nil callback error without a durable terminal receipt remains nonterminal.
+
+The CLI execution seam returns an admitted handle without launching work for
+no-wait; default execution runs in the CLI process. A later catalog/CLI instance
+reads the same filer receipt and continues with its fixed target. No daemon is
+introduced. These are transport/ownership boundaries, not an implementation of
+V8 cleanup or a new terminal writer. The production work adapter and public
+snapshot-delete flag wiring remain inactive until the common producer and
+completion rule are integrated. Callback controls do not qualify a real HEAD
+unlink, legacy stamp, physical list cleanup or power loss.
