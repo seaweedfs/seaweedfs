@@ -91,7 +91,7 @@ func TestChunkLSNMapV3_PersistReloadAndReuse(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
-	if a.refs[0] != b.refs[0] || a.refs[1] == b.refs[1] {
+	if a.refs.at(int(0)) != b.refs.at(int(0)) || a.refs.at(int(1)) == b.refs.at(int(1)) {
 		t.Fatal("COW did not retain precisely the unchanged page")
 	}
 	next := b.descriptor(d)
@@ -126,17 +126,17 @@ func TestChunkLSNMapV3_CorruptionAndBounds(t *testing.T) {
 			d = c.descriptor(d)
 			switch kind {
 			case "page":
-				_, e = m.fd.WriteAt([]byte{9}, int64(c.refs[0].Offset+64))
+				_, e = m.fd.WriteAt([]byte{9}, int64(c.refs.at(int(0)).Offset+64))
 			case "coverage":
 				d.MapCoveredCheckpoint = 6
 			case "padding":
 				_, e = m.fd.WriteAt([]byte{1}, int64(c.rootOffset+200))
 			case "overlap":
-				d.MapRootLocator = c.refs[0].Offset
+				d.MapRootLocator = c.refs.at(int(0)).Offset
 			case "count":
 				d.VolumeSize = 8192
 			case "reserved":
-				_, e = m.fd.WriteAt([]byte{1}, int64(c.refs[0].Offset+60))
+				_, e = m.fd.WriteAt([]byte{1}, int64(c.refs.at(int(0)).Offset+60))
 			}
 			if e != nil {
 				t.Fatal(e)
@@ -237,7 +237,7 @@ func TestChunkLSNMapV3_OrderOwnedOpenAndClippedPage(t *testing.T) {
 		t.Fatal("clipped final chunk lost")
 	}
 	// The last page has precisely one entry even though the last chunk is clipped.
-	if loaded.refs[1].Offset == loaded.refs[0].Offset {
+	if loaded.refs.at(int(1)).Offset == loaded.refs.at(int(0)).Offset {
 		t.Fatal("pages aliased")
 	}
 	if _, e := reopened.Prepare(1, 7, es, loaded); e == nil {
@@ -276,7 +276,7 @@ func TestChunkLSNMapV3_RejectsRehashedMalformedRecords(t *testing.T) {
 			}
 			le := binary.LittleEndian
 			page := make([]byte, 4096)
-			if _, e = m.fd.ReadAt(page, int64(c.refs[1].Offset)); e != nil {
+			if _, e = m.fd.ReadAt(page, int64(c.refs.at(int(1)).Offset)); e != nil {
 				t.Fatal(e)
 			}
 			switch kind {
@@ -305,7 +305,7 @@ func TestChunkLSNMapV3_RejectsRehashedMalformedRecords(t *testing.T) {
 			}
 			copy(page[4064:], ph[:])
 			copy(root[136:168], ph[:])
-			if _, e = m.fd.WriteAt(page, int64(c.refs[1].Offset)); e != nil {
+			if _, e = m.fd.WriteAt(page, int64(c.refs.at(int(1)).Offset)); e != nil {
 				t.Fatal(e)
 			}
 			rh := mapDigestV3(mapRootDomainV3, root[:shape.raw-32])

@@ -1,5 +1,10 @@
 package storage
 
+import (
+	"fmt"
+	"time"
+)
+
 // Actual owned-map checkpoint path, still dark until the single activation.
 // capture/lifecycle admission remains with the existing caller; preparation
 // performs no I/O under store/descriptor/leader locks. Publication uses the
@@ -50,7 +55,18 @@ func (s *WALStore) recordMapReplayV3(lba, lsn uint64) {
 	}
 }
 
-func (s *WALStore) prepareOwnedMapCheckpointV3(cp uint64) (*preparedMapPublicationV3, error) {
+func (s *WALStore) prepareOwnedMapCheckpointV3(cp uint64) (prepared *preparedMapPublicationV3, err error) {
+	phases := MapCheckpointPhases{}
+	captureStart := time.Now()
+	defer func() {
+		if prepared != nil {
+			phases.ComparedEntryPages = prepared.candidate.phases.ComparedEntryPages
+			phases.WrittenPages = prepared.candidate.phases.WrittenPages
+			prepared.candidate.phases = phases
+		}
+		s.v3.ownedMap.recordCheckpointPhases(phases, err)
+	}()
+
 	v := s.v3
 	s.mu.Lock()
 	if err := s.stickyIOFault(); err != nil {
@@ -64,6 +80,14 @@ func (s *WALStore) prepareOwnedMapCheckpointV3(cp uint64) (*preparedMapPublicati
 		s.mu.Unlock()
 		return nil, mapCoverageRefusal("map_binding_changed")
 	}
+	// The legacy flat-root cost is bounded by its released geometry. The
+	// initial all-Unknown creation root remains valid; later large-store map
+	// publications require the modeled first-attach coverage upgrade.
+	if prior.formatID() == mapFormatIDV1 && s.sb.VolumeSize > 256<<30 {
+		v.pub.descMu.Unlock()
+		s.mu.Unlock()
+		return nil, fmt.Errorf("%w: volume above 256 GiB requires the first-attach coverage upgrade before a map checkpoint", ErrChunkCoverageUnavailable)
+	}
 	proof := domain.snapshotV3()
 	// Entries may already contain LSNs above cp or W from earlier appends: max-LSN
 	// entries are monotone and idempotent under retained-suffix replay.
@@ -71,6 +95,7 @@ func (s *WALStore) prepareOwnedMapCheckpointV3(cp uint64) (*preparedMapPublicati
 	walHead := s.walHead
 	v.pub.descMu.Unlock()
 	s.mu.Unlock()
+	phases.CaptureNs = time.Since(captureStart).Nanoseconds()
 	// Capture bitmap entries before the data sync. A fill or append may have
 	// arrived after the flusher's earlier sync; publishing that bit first could
 	// make an unwritten extent authoritative after a crash.
@@ -79,15 +104,23 @@ func (s *WALStore) prepareOwnedMapCheckpointV3(cp uint64) (*preparedMapPublicati
 		// WAL prefix durable before any map page can name those bits. This is
 		// the WAL leaf, not Sync: preparation may run on the flusher itself.
 		if walHead > v.wack.Load() {
-			if err := s.syncFile(nil, s.syncWALFile); err != nil {
+			syncStart := time.Now()
+			syncErr := s.syncFile(nil, s.syncWALFile)
+			phases.WALSyncNs = time.Since(syncStart).Nanoseconds()
+			if err := syncErr; err != nil {
 				return nil, err
 			}
 		}
-		if err := s.syncFile(nil, s.fd.Sync); err != nil {
+		syncStart := time.Now()
+		syncErr := s.syncFile(nil, s.fd.Sync)
+		phases.ExtentSyncNs = time.Since(syncStart).Nanoseconds()
+		if err := syncErr; err != nil {
 			return nil, err
 		}
 	}
+	prepareStart := time.Now()
 	c, err := v.ownedMap.prepareNextEntriesV3(cp, entries, prior)
+	phases.PrepareNs = time.Since(prepareStart).Nanoseconds()
 	if err != nil {
 		return nil, err
 	}

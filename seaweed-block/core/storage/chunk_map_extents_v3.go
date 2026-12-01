@@ -24,18 +24,19 @@ import (
 // the definite-abandon path run under descMu), and chunkLSNMapV3.mu ->
 // liveMu (a prepare snapshots and registers under it). liveMu is held only
 // for map and slice bookkeeping (it may allocate a slice or a map entry),
-// never across I/O, sorting or extent allocation,
+// never across I/O; incremental heap operations and reservations run under it,
 // and nothing holding liveMu takes another lock.
 
 type mapRootKeyV3 struct{ off, gen uint64 }
 
 type mapRootExtentsV3 struct {
-	rootOff, rootLen uint64   // bytes, 4 KiB aligned
-	pages            []uint64 // page offsets (every page the root references)
+	rootOff, rootLen uint64         // bytes, 4 KiB aligned
+	refs             mapRefSnapshot // shared immutable page references
 }
 
 // chunkMapLiveV3 is the live set of one owned map.
 type chunkMapLiveV3 struct {
+	pins               mapExtentPins
 	roots              map[mapRootKeyV3]mapRootExtentsV3
 	inflight           map[mapRootKeyV3]bool
 	truncations        atomic.Uint64
@@ -48,26 +49,48 @@ type chunkMapLiveV3 struct {
 // reference, how many times its free tail was truncated, and how many
 // prepares were refused because their prior root had been released.
 type ChunkMapStats struct {
+	LastCheckpoint                                   *MapCheckpointPhases `json:"lastCheckpoint,omitempty"`
+	LastStop                                         *StoreStopPhases     `json:"lastStop,omitempty"`
 	FileBytes, LiveBytes, Truncations, PriorReleased uint64
 	HalfFenceFallbacks                               uint64 // since this process opened the store; not a replay/ready count
 }
 
 // registerRootV3 records a slot-named root read at open. Caller holds no lock
 // other than possibly m.mu.
-func (m *chunkLSNMapV3) registerRootV3(gen, rootOff, rootLen uint64, refs []mapPageRefV3) {
+func (m *chunkLSNMapV3) registerRootV3(gen, rootOff, rootLen uint64, refs []mapPageRefV3) mapRefSnapshot {
 	m.liveMu.Lock()
 	defer m.liveMu.Unlock()
-	m.live.roots[mapRootKeyV3{rootOff, gen}] = rootExtentsV3(rootOff, rootLen, refs)
+	key := mapRootKeyV3{rootOff, gen}
+	if existing, ok := m.live.roots[key]; ok {
+		return existing.refs
+	}
+	// Open may read the same pages through both slots. Intern their equal
+	// immutable subtrees once, so dropping the old slot later visits only
+	// differences rather than every unchanged reference.
+	baseline := mapRefSnapshot{}
+	for _, existing := range m.live.roots {
+		baseline = existing.refs
+		break
+	}
+	snapshot := snapshotMapRefs(refs, baseline)
+	m.addRootV3(mapRootKeyV3{rootOff, gen}, mapRootExtentsV3{rootOff: rootOff, rootLen: rootLen, refs: snapshot})
+	return snapshot
 }
 
-func rootExtentsV3(rootOff, rootLen uint64, refs []mapPageRefV3) mapRootExtentsV3 {
-	x := mapRootExtentsV3{rootOff: rootOff, rootLen: rootLen, pages: make([]uint64, 0, len(refs))}
-	for _, r := range refs {
-		if !isCoverageZeroRef(r) {
-			x.pages = append(x.pages, r.Offset)
-		}
+// Caller holds liveMu; the root set and its extent counts change atomically.
+func (m *chunkLSNMapV3) addRootV3(key mapRootKeyV3, x mapRootExtentsV3) {
+	// Pin the replacement first: shared extents never become temporarily free.
+	m.live.pins.root(x, true)
+	if old, ok := m.live.roots[key]; ok {
+		m.live.pins.root(old, false)
 	}
-	return x
+	m.live.roots[key] = x
+}
+func (m *chunkLSNMapV3) dropRootV3(key mapRootKeyV3) {
+	if old, ok := m.live.roots[key]; ok {
+		m.live.pins.root(old, false)
+		delete(m.live.roots, key)
+	}
 }
 
 // slotsPublishedV3 is the publisher's report after a successful publication
@@ -89,7 +112,7 @@ func (m *chunkLSNMapV3) slotsPublishedV3(cur, other descriptorV3, otherValid boo
 		if m.live.inflight[k] && k.gen > cur.MapGeneration {
 			continue // a newer candidate, still publishable
 		}
-		delete(m.live.roots, k)
+		m.dropRootV3(k)
 		delete(m.live.inflight, k)
 	}
 }
@@ -105,7 +128,7 @@ func (m *chunkLSNMapV3) abandonCandidateV3(c *chunkMapCandidateV3) {
 	k := mapRootKeyV3{c.rootOffset, c.generation}
 	if m.live.inflight[k] {
 		delete(m.live.inflight, k)
-		delete(m.live.roots, k)
+		m.dropRootV3(k)
 	}
 }
 
@@ -148,8 +171,11 @@ func usedPagesV3(roots []mapRootExtentsV3) ([]uint64, uint64) {
 		for p := x.rootOff / 4096; p < (x.rootOff+x.rootLen)/4096; p++ {
 			set[p] = true
 		}
-		for _, off := range x.pages {
-			set[off/4096] = true
+		for i := 0; i < x.refs.len(); i++ {
+			ref := x.refs.at(i)
+			if !isCoverageZeroRef(ref) {
+				set[ref.Offset/4096] = true
+			}
 		}
 	}
 	used := make([]uint64, 0, len(set))
@@ -233,8 +259,11 @@ func (m *chunkLSNMapV3) Stats() ChunkMapStats {
 func (s *WALStore) ChunkMapStatsV3() ChunkMapStats {
 	s.lifecycleMu.RLock()
 	defer s.lifecycleMu.RUnlock()
-	if s.v3 == nil || s.v3.ownedMap == nil {
-		return ChunkMapStats{}
+	stats := ChunkMapStats{LastCheckpoint: s.closedCheckpoint.Load(), LastStop: s.lastStop.Load()}
+	if s.v3 != nil && s.v3.ownedMap != nil {
+		stats = s.v3.ownedMap.Stats()
+		stats.LastCheckpoint = s.v3.ownedMap.lastCheckpoint.Load()
+		stats.LastStop = s.lastStop.Load()
 	}
-	return s.v3.ownedMap.Stats()
+	return stats
 }

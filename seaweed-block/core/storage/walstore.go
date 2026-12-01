@@ -87,6 +87,8 @@ type WALStore struct {
 	attachClosed            bool
 	closeComplete           chan struct{}
 	closeResult             error
+	lastStop                atomic.Pointer[StoreStopPhases]
+	closedCheckpoint        atomic.Pointer[MapCheckpointPhases]
 	testDestructiveSnapshot func() // nil scheduling control, before any capture lock
 	testCloseSnapshot       func() // nil in production; called without captureMu
 
@@ -1115,6 +1117,7 @@ func bytesAllZero(data, zero []byte) bool {
 // fsyncs the file, stops the group committer, and releases the
 // underlying file. Idempotent.
 func (s *WALStore) Close() (err error) {
+	closeStart := time.Now()
 	s.captureMu.Lock()
 	if s.attachClosed {
 		done := s.closeComplete
@@ -1127,6 +1130,16 @@ func (s *WALStore) Close() (err error) {
 	h := s.chunk.Load()
 	s.captureMu.Unlock()
 	defer func() { s.closeResult = err; close(s.closeComplete) }()
+	phases := StoreStopPhases{}
+	defer func() {
+		phases.AtNs = time.Now().UnixNano()
+		phases.TotalNs = time.Since(closeStart).Nanoseconds()
+		if err != nil {
+			phases.Error = err.Error()
+		}
+		s.lastStop.Store(&phases)
+	}()
+
 	if s.testCloseSnapshot != nil {
 		s.testCloseSnapshot()
 	}
@@ -1135,10 +1148,14 @@ func (s *WALStore) Close() (err error) {
 	var closerErr error
 	defer func() { err = errors.Join(err, closerErr) }()
 	if h != nil {
+		start := time.Now()
 		closerErr = h.closer()
+		phases.ChunkCloseNs = time.Since(start).Nanoseconds()
 	}
 
+	lifecycleStart := time.Now()
 	s.lifecycleMu.Lock()
+	phases.LifecycleWaitNs = time.Since(lifecycleStart).Nanoseconds()
 	defer s.lifecycleMu.Unlock()
 	s.mu.Lock()
 	if s.closed {
@@ -1156,10 +1173,14 @@ func (s *WALStore) Close() (err error) {
 	// not checkpoint later writes.
 	var flushErr error
 	if s.flusher != nil {
+		start := time.Now()
 		flushErr = s.flusher.Stop()
+		phases.FlusherStopNs = time.Since(start).Nanoseconds()
 	}
 	if s.committer != nil {
+		start := time.Now()
 		s.committer.Stop()
+		phases.CommitterStopNs = time.Since(start).Nanoseconds()
 	}
 	var closeErrors []error
 	if flushErr != nil {
@@ -1170,13 +1191,18 @@ func (s *WALStore) Close() (err error) {
 	}
 
 	if s.v3.ownedMap != nil {
+		start := time.Now()
+		s.closedCheckpoint.Store(s.v3.ownedMap.lastCheckpoint.Load())
 		if err := s.v3.ownedMap.Close(); err != nil {
 			closeErrors = append(closeErrors, err)
 		}
+		phases.MapCloseNs = time.Since(start).Nanoseconds()
 		s.v3.ownedMap = nil
 	}
 	if s.fd != nil {
+		start := time.Now()
 		closeErr := s.fd.Close()
+		phases.FileCloseNs = time.Since(start).Nanoseconds()
 		s.fd = nil
 		if closeErr != nil {
 			closeErrors = append(closeErrors, closeErr)

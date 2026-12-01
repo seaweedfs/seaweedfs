@@ -10,6 +10,7 @@ import (
 	"os"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 var ErrMapCoverageStale = errors.New("storage: v3 chunk map coverage or proof stale")
@@ -139,7 +140,16 @@ func (p *descriptorPublisherV3) validateMapPublicationV3(next descriptorV3, prep
 	}
 	return nil
 }
-func (p *descriptorPublisherV3) publishMapV3(storeMu sync.Locker, snap func(), prepared *preparedMapPublicationV3, mutate func(*descriptorV3) error) (descriptorV3, error) {
+func (p *descriptorPublisherV3) publishMapV3(storeMu sync.Locker, snap func(), prepared *preparedMapPublicationV3, mutate func(*descriptorV3) error) (answer descriptorV3, err error) {
+	started := time.Now()
+	defer func() {
+		if prepared != nil && prepared.candidate != nil {
+			phases := prepared.candidate.phases
+			phases.PublishNs = time.Since(started).Nanoseconds()
+			prepared.candidate.owner.recordCheckpointPhases(phases, err)
+		}
+	}()
+
 	if prepared == nil || prepared.candidate == nil {
 		return descriptorV3{}, mapCoverageRefusal("candidate_missing")
 	}

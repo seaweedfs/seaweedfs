@@ -39,6 +39,22 @@ func coverageShapeAdmitted(shape mapShapeV3, cb uint64) bool {
 			return false
 		}
 	}
+	// Reference-tree nodes and the bounded allocator's page/node maps and
+	// indexed heaps are rebuildable runtime metadata, not disk-format bytes.
+	refs := uint64(coverageRefCount(shape.pages))
+	if !take(refs, 320) {
+		return false
+	}
+	refNodes := (refs + mapRefFanout - 1) / mapRefFanout
+	for {
+		if !take(refNodes, 64) {
+			return false
+		}
+		if refNodes <= 1 {
+			break
+		}
+		refNodes = (refNodes + mapRefFanout - 1) / mapRefFanout
+	}
 	for nodes := shape.pages; ; nodes = (nodes + coverageTreeFanout - 1) / coverageTreeFanout {
 		if !take(nodes, 40) {
 			return false
@@ -323,7 +339,7 @@ func encodeCoverageTreeRootV3(d descriptorV3, g, cb, C uint64, leaves []mapPageR
 		for start := uint64(0); start < uint64(len(current)); start += coverageTreeFanout {
 			end := min(start+coverageTreeFanout, uint64(len(current)))
 			oldIndex := oldParentStart + int(start/coverageTreeFanout)
-			same := prior != nil && prior.formatID() == mapFormatIDCoverage && oldIndex < len(prior.refs) && oldStart+int(end) <= len(prior.refs) && slices.Equal(current[start:end], prior.refs[oldStart+int(start):oldStart+int(end)])
+			same := prior != nil && prior.formatID() == mapFormatIDCoverage && oldIndex < prior.refs.len() && oldStart+int(end) <= prior.refs.len() && slices.Equal(current[start:end], prior.refs.rangeValues(oldStart+int(start), oldStart+int(end)))
 			zero := true
 			for _, r := range current[start:end] {
 				if !isCoverageZeroRef(r) {
@@ -336,7 +352,7 @@ func encodeCoverageTreeRootV3(d descriptorV3, g, cb, C uint64, leaves []mapPageR
 				continue
 			}
 			if same {
-				parents = append(parents, prior.refs[oldIndex])
+				parents = append(parents, prior.refs.at(oldIndex))
 				continue
 			}
 			b := make([]byte, 4096)
@@ -367,6 +383,10 @@ func encodeCoverageTreeRootV3(d descriptorV3, g, cb, C uint64, leaves []mapPageR
 		current = parents
 		level++
 	}
+	return encodeCoverageRootBytesV3(d, g, cb, C, zeroPosition, shape, current, level), all, nil
+}
+
+func encodeCoverageRootBytesV3(d descriptorV3, g, cb, C, zeroPosition uint64, shape mapShapeV3, current []mapPageRefV3, level uint16) []byte {
 	b := make([]byte, 4096)
 	copy(b, "CLR3")
 	le := binary.LittleEndian
@@ -388,7 +408,7 @@ func encodeCoverageTreeRootV3(d descriptorV3, g, cb, C uint64, leaves []mapPageR
 	}
 	hash := mapDigestV3(mapRootDomainV3, b[:4064])
 	copy(b[4064:], hash[:])
-	return b, all, nil
+	return b
 }
 
 func coverageTreeRefsV3(f *os.File, d descriptorV3, shape mapShapeV3, root []byte, size uint64) ([]mapPageRefV3, error) {

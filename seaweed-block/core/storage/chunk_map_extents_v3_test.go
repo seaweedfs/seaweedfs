@@ -536,7 +536,7 @@ func TestChunkMapExtentsV3ReleasedPriorIsRefused(t *testing.T) {
 	if err == nil {
 		_, _, openErr := openChunkLSNMapV3(path, c3.descriptor(d), m.chunkBlocks)
 		t.Fatalf("prepare from a released prior succeeded: page ref %d reused, root at %d; opening the candidate: %v",
-			c3.refs[0].Offset, c3.rootOffset, openErr)
+			c3.refs.at(int(0)).Offset, c3.rootOffset, openErr)
 	}
 	if !errors.Is(err, ErrMapCoverageStale) {
 		t.Fatalf("prepare from a released prior: %v, want a map coverage refusal", err)
@@ -582,7 +582,7 @@ func TestChunkMapExtentsV3ReleasedPriorIsRefusedInsideThePrepare(t *testing.T) {
 	if err == nil {
 		_, _, openErr := openChunkLSNMapV3(path, c3.descriptor(d), m.chunkBlocks)
 		t.Fatalf("prepare whose prior was released before its snapshot succeeded: page ref %d, root at %d; opening the candidate: %v",
-			c3.refs[0].Offset, c3.rootOffset, openErr)
+			c3.refs.at(int(0)).Offset, c3.rootOffset, openErr)
 	}
 	if !errors.Is(err, ErrMapCoverageStale) || m.failed != nil {
 		t.Fatalf("refusal %v, latched %v: want a non-latching map coverage refusal", err, m.failed)
@@ -608,8 +608,8 @@ func TestChunkMapExtentsV3InFlightCandidatePinsItsReusedPages(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c3.refs[0] != c1.refs[0] {
-		t.Fatalf("setup: c3 page ref %+v, want c1's reused %+v", c3.refs[0], c1.refs[0])
+	if c3.refs.at(int(0)) != c1.refs.at(int(0)) {
+		t.Fatalf("setup: c3 page ref %+v, want c1's reused %+v", c3.refs.at(int(0)), c1.refs.at(int(0)))
 	}
 	publishV3(m, d, c2, c1)
 	publishV3(m, d, c2, c2) // c1 released; c3 (gen 3 > current 2) still in flight
