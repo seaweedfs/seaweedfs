@@ -14,6 +14,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
+	"github.com/seaweedfs/seaweedfs/weed/util/mem"
 )
 
 func (b *MessageQueueBroker) appendToFile(targetFile string, data []byte) error {
@@ -36,7 +37,7 @@ func (b *MessageQueueBroker) appendToFileWithBufferIndex(ctx context.Context, ta
 	}
 	minOffset, maxOffset, hasOffsetRange := offsetRange(offsetArgs)
 
-	fileId, uploadResult, err2 := b.assignAndUpload(targetFile, data)
+	fileId, uploadResult, err2 := b.assignAndUpload(ctx, targetFile, data)
 	if err2 != nil {
 		return err2
 	}
@@ -161,9 +162,9 @@ func (b *MessageQueueBroker) appendToFileWithBufferIndex(ctx context.Context, ta
 	})
 }
 
-func (b *MessageQueueBroker) assignAndUpload(targetFile string, data []byte) (fileId string, uploadResult *operation.UploadResult, err error) {
-
-	reader := util.NewBytesReader(data)
+// assignAndUpload stops waiting once ctx ends. The abandoned upload works on its
+// own copy of data, because the caller frees data when it returns.
+func (b *MessageQueueBroker) assignAndUpload(ctx context.Context, targetFile string, data []byte) (fileId string, uploadResult *operation.UploadResult, err error) {
 
 	uploader, err := operation.NewUploader()
 	if err != nil {
@@ -180,17 +181,34 @@ func (b *MessageQueueBroker) assignAndUpload(targetFile string, data []byte) (fi
 		}
 	}
 
-	fileId, uploadResult, err, _ = uploader.UploadWithRetry(
-		b,
-		&filer_pb.AssignVolumeRequest{
-			Count:       1,
-			Replication: b.option.DefaultReplication,
-			Collection:  "topics",
-			DataCenter:  b.option.DataCenter,
-			Path:        targetFile,
-		},
-		uploadOption,
-		reader,
-	)
-	return
+	owned := mem.Allocate(len(data))
+	copy(owned, data)
+	type uploaded struct {
+		fileId string
+		result *operation.UploadResult
+		err    error
+	}
+	done := make(chan uploaded, 1)
+	go func() {
+		defer mem.Free(owned)
+		fileId, uploadResult, err, _ := uploader.UploadWithRetry(
+			b,
+			&filer_pb.AssignVolumeRequest{
+				Count:       1,
+				Replication: b.option.DefaultReplication,
+				Collection:  "topics",
+				DataCenter:  b.option.DataCenter,
+				Path:        targetFile,
+			},
+			uploadOption,
+			util.NewBytesReader(owned),
+		)
+		done <- uploaded{fileId, uploadResult, err}
+	}()
+	select {
+	case u := <-done:
+		return u.fileId, u.result, u.err
+	case <-ctx.Done():
+		return "", nil, ctx.Err()
+	}
 }
