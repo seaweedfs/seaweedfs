@@ -90,6 +90,9 @@ func movedAssignment(t *testing.T, f *fencingFiler, source, target *MessageQueue
 	var moved *mq_pb.BrokerPartitionAssignment
 	for _, assignment := range f.topicConf(t).BrokerPartitionAssignments {
 		if assignment.LeaderBroker == tgt {
+			if moved != nil {
+				t.Fatalf("more than one partition moved to %s", tgt)
+			}
 			moved = assignment
 		} else if assignment.LeaderBroker != src || assignment.Epoch != 1 {
 			t.Errorf("unmoved partition stored as %s at epoch %d", assignment.LeaderBroker, assignment.Epoch)
