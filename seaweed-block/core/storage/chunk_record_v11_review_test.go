@@ -59,6 +59,12 @@ func TestV11NoPageClaimsMoreThanTheDurableWAL(t *testing.T) {
 // not attached: the attach returns an error, publishes no hooks and starts
 // no page writer.
 func TestV11CloseDuringTheUpgradeRefusesTheAttach(t *testing.T) {
+	if !inBoundedChild(t) { // the body runs in a bounded child: a deadlock is a prompt failure
+		if err := runBoundedChild(t.Name(), boundedChildBound); err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
 	withV11Format(t)
 	s, _ := v11Store(t)
 	parked, release := make(chan struct{}), make(chan struct{})
@@ -100,8 +106,15 @@ func TestV11CloseDuringTheUpgradeRefusesTheAttach(t *testing.T) {
 	}
 	// The upgrade is done and the barrier still released: Close runs to the
 	// end (it shuts attachment for good and closes the store).
-	closed := make(chan error, 1)
-	go func() { closed <- s.Close() }()
+	closed, closeDone := make(chan error, 1), make(chan struct{})
+	t.Cleanup(func() { // registered before launch: the Close worker is joined on every path
+		select {
+		case <-closeDone:
+		case <-time.After(ctLocalBound):
+			t.Error("the Close worker did not return")
+		}
+	})
+	go func() { defer close(closeDone); closed <- s.Close() }()
 	select {
 	case <-closed:
 	case <-time.After(ctLocalBound):
@@ -159,6 +172,12 @@ func TestV11EvictWithoutItsAbsentPageClearsNothing(t *testing.T) {
 // page and clears the bits; the chunk ends absent with no local bits. Every
 // wait is bounded, and the workers are released and joined on every path.
 func TestV11ParkedFillBatchCannotOverwriteAnEvict(t *testing.T) {
+	if !inBoundedChild(t) { // the body runs in a bounded child: a deadlock is a prompt failure
+		if err := runBoundedChild(t.Name(), boundedChildBound); err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
 	s, path, l, _ := v11LazyVolume(t)
 	const idx = 2
 	if _, err := s.Read(uint32(idx * ctChunkBlocks)); err != nil {
