@@ -181,9 +181,11 @@ const (
 	MaxHeadVersion = HeadVersion1
 )
 
-// ErrHeadNewerVersion refuses a HEAD written by a newer format version:
-// not damage, a binary too old to read it.
-var ErrHeadNewerVersion = errors.New("layout: HEAD written by a newer version")
+// ErrHeadNewerVersion refuses a HEAD written by a newer format version: a
+// binary too old to read it, not damage. It wraps ErrMalformed, so every
+// caller that refuses a malformed HEAD for good (Start among them) refuses
+// this one the same way; its text names the cure.
+var ErrHeadNewerVersion = fmt.Errorf("%w: HEAD written by a newer version: use a newer binary", ErrMalformed)
 
 type headDoc struct {
 	Version      int                `json:"version,omitempty"`

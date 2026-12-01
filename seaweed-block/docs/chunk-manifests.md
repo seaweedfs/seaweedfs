@@ -57,8 +57,10 @@ commit by change keeps `current_bytes` without lookups: it subtracts the base
 root and the segments it replaces and adds the new ones; an unknown size stays
 unknown. Snapshot listings report `manifestBytes`, null when unknown.
 
-A binary refuses a HEAD with a version newer than it reads as a newer version,
-not as damage. Known top-level fields stay strict; a v1.0 record carrying a
+A binary refuses a HEAD with a version newer than it reads with "HEAD written
+by a newer version: use a newer binary". That refusal is a kind of malformed
+HEAD, so every final refusal of a malformed HEAD (a holder's Start among them)
+stays final for it, with no retry loop. Known top-level fields stay strict; a v1.0 record carrying a
 v1.1 field is malformed.
 
 Upgrade order: every build from this version on reads a version-1 HEAD, but

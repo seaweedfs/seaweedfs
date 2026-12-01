@@ -54,7 +54,9 @@ func TestHeadVersion1RoundTripsWithItsExtVerbatim(t *testing.T) {
 }
 
 // Decoding by version: a HEAD of a newer version is refused as newer
-// (ErrHeadNewerVersion), never as damage; a v1.0 HEAD (no version) that
+// (ErrHeadNewerVersion, which wraps ErrMalformed so every final refusal of
+// a malformed HEAD stays final for it, and names a newer binary as the
+// cure); a v1.0 HEAD (no version) that
 // carries a v1.1 field is malformed; a known version still refuses an
 // unknown top-level field (later fields go in ext).
 func TestHeadDecodeByVersion(t *testing.T) {
@@ -67,8 +69,8 @@ func TestHeadDecodeByVersion(t *testing.T) {
 		t.Fatal(err)
 	}
 	newer := bytes.Replace(b, []byte(`{"version":1,`), []byte(`{"version":2,`), 1)
-	if _, err := DecodeHead(newer, 1, h.VolumeID); !errors.Is(err, ErrHeadNewerVersion) || errors.Is(err, ErrMalformed) {
-		t.Fatalf("a newer HEAD: %v; want ErrHeadNewerVersion, not ErrMalformed", err)
+	if _, err := DecodeHead(newer, 1, h.VolumeID); !errors.Is(err, ErrHeadNewerVersion) || !errors.Is(err, ErrMalformed) {
+		t.Fatalf("a newer HEAD: %v; want ErrHeadNewerVersion, wrapping ErrMalformed", err)
 	}
 	v0WithSize := bytes.Replace(b, []byte(`{"version":1,`), []byte(`{`), 1)
 	if _, err := DecodeHead(v0WithSize, 1, h.VolumeID); !errors.Is(err, ErrMalformed) {
@@ -78,7 +80,7 @@ func TestHeadDecodeByVersion(t *testing.T) {
 	if _, err := DecodeHead(unknownTop, 1, h.VolumeID); !errors.Is(err, ErrMalformed) {
 		t.Fatalf("an unknown top-level field in a v1.1 HEAD: %v; want ErrMalformed (later fields live in ext)", err)
 	}
-	if !strings.Contains(ErrHeadNewerVersion.Error(), "newer version") {
+	if msg := ErrHeadNewerVersion.Error(); !strings.Contains(msg, "written by a newer version: use a newer binary") || strings.Contains(msg, "corrupt") {
 		t.Fatal("the newer-version refusal does not say so")
 	}
 }
