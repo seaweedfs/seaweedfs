@@ -45,6 +45,7 @@ type BalanceActionMove struct {
 	TopicPartition topic.TopicPartition
 	SourceBroker   string
 	TargetBroker   string
+	Epoch          int64 // the target's leadership epoch, saved before the move runs
 }
 
 type BalanceActionCreate struct {
