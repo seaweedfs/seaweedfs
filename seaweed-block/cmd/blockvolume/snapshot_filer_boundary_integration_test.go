@@ -37,7 +37,11 @@ type snapshotFilerBoundary struct {
 	kind, name string
 	reached    chan struct{}
 	release    chan struct{}
-	hit        bool
+	// left is closed when the held call returns, by the test's release or
+	// by its caller giving up (its context done; leftByCaller says which).
+	left         chan struct{}
+	leftByCaller bool
+	hit          bool
 }
 
 func newSnapshotFilerBoundary(t *testing.T, cluster *w4WeedCluster) *snapshotFilerBoundary {
@@ -88,8 +92,30 @@ func (p *snapshotFilerBoundary) arm(kind, name string) <-chan struct{} {
 	p.kind, p.name = kind, name
 	p.reached = make(chan struct{})
 	p.release = make(chan struct{})
+	p.left = make(chan struct{})
+	p.leftByCaller = false
 	p.hit = false
 	return p.reached
+}
+
+// stillHeld reports whether the held call is still waiting (its caller has
+// not given up), with why it left otherwise.
+func (p *snapshotFilerBoundary) stillHeld() (bool, string) {
+	p.mu.Lock()
+	left, byCaller := p.left, p.leftByCaller
+	p.mu.Unlock()
+	if left == nil {
+		return false, "nothing was held"
+	}
+	select {
+	case <-left:
+		if byCaller {
+			return false, "its caller gave up (the upload's context ended)"
+		}
+		return false, "it was released"
+	default:
+		return true, ""
+	}
 }
 func (p *snapshotFilerBoundary) unblock() {
 	p.mu.Lock()
@@ -119,12 +145,18 @@ func (p *snapshotFilerBoundary) after(ctx context.Context, dir string, entry *fi
 	}
 	p.hit = true
 	close(p.reached)
-	release := p.release
+	release, left := p.release, p.left
 	p.mu.Unlock()
+	byCaller := false
 	select {
 	case <-release:
 	case <-ctx.Done():
+		byCaller = true
 	}
+	p.mu.Lock()
+	p.leftByCaller = byCaller
+	p.mu.Unlock()
+	close(left)
 }
 func (p *snapshotFilerBoundary) head(t *testing.T) layout.Head {
 	t.Helper()

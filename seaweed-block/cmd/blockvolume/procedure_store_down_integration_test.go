@@ -112,17 +112,33 @@ func storeDownDuringACut(t *testing.T, down string, cowBytes int64, cowWindow bo
 	// sideBytes sums the copy-on-write side files anywhere under the host's
 	// root: a store lives in its volume's own directory (<name>-<id8>), and
 	// its side file is created next to it.
+	// A census it cannot complete fails the test: only a file removed while
+	// it is walked (the window closing) is skipped.
 	sideBytes := func() int64 {
 		var n int64
-		_ = filepath.WalkDir(env.hosts["s1"].root, func(p string, d fs.DirEntry, err error) error {
-			if err != nil || d.IsDir() || !strings.Contains(d.Name(), ".cut-cow-") {
+		err := filepath.WalkDir(env.hosts["s1"].root, func(p string, d fs.DirEntry, err error) error {
+			if err != nil {
+				if errors.Is(err, fs.ErrNotExist) {
+					return nil
+				}
+				return err
+			}
+			if d.IsDir() || !strings.Contains(d.Name(), ".cut-cow-") {
 				return nil
 			}
-			if st, err := os.Stat(p); err == nil {
-				n += st.Size()
+			st, err := os.Stat(p)
+			if errors.Is(err, fs.ErrNotExist) {
+				return nil
 			}
+			if err != nil {
+				return err
+			}
+			n += st.Size()
 			return nil
 		})
+		if err != nil {
+			t.Fatalf("copy-on-write side-file census: %v", err)
+		}
 		return n
 	}
 
@@ -169,7 +185,22 @@ func storeDownDuringACut(t *testing.T, down string, cowBytes int64, cowWindow bo
 	if got := headImage(); got != image {
 		t.Fatalf("%s: the cut committed (HEAD image %s -> %s) while one of its uploads was unanswered", down, image, got)
 	}
+	if d := os.Getenv("E1_TEST_DELAY_KILL"); d != "" {
+		// Control: a kill delayed past the upload's own timeout, so the cut
+		// gives up while the store is healthy; the check below must call
+		// the run inconclusive.
+		if wait, err := time.ParseDuration(d); err == nil {
+			time.Sleep(wait)
+		}
+	}
 	env.cluster.stopProc(t, down)
+	// The outage is inside the cut only if the held upload was still
+	// waiting when the store went down: a held call whose caller gave up
+	// (the upload's 30 s context) means the cut failed with the store
+	// healthy.
+	if held, why := boundary.stillHeld(); !held {
+		t.Fatalf("%s: inconclusive: the held upload was not waiting when the store went down (%s)", down, why)
+	}
 	boundary.unblock()
 	downAt := time.Now()
 	t.Logf("%s killed %s after the cut started", down, downAt.Sub(cutStart).Round(time.Millisecond))
@@ -284,10 +315,13 @@ func storeDownDuringACut(t *testing.T, down string, cowBytes int64, cowWindow bo
 	backAt := time.Now()
 	// The store is back when HEAD reads through it again: the filer front
 	// accepts at once, while the real filer behind it may still be starting.
-	for end := time.Now().Add(time.Minute); ; time.Sleep(time.Second) {
-		if _, _, rc := env.h.run(t, env.chunkShow()...); rc == 0 {
-			break
-		}
+	readable := func(end time.Time) bool { // one read, bounded by the whole wait's deadline
+		ctx, cancel := context.WithDeadline(context.Background(), end)
+		defer cancel()
+		_, _, rc, err := runCLI(ctx, env.h, env.chunkShow()...)
+		return err == nil && rc == 0
+	}
+	for end := time.Now().Add(time.Minute); !readable(end); time.Sleep(time.Second) {
 		if time.Now().After(end) {
 			t.Fatalf("%s back: HEAD not readable within 1m of the restart", down)
 		}
