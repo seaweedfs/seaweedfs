@@ -620,3 +620,27 @@ func TestPersistingHolderKeepsItsFenceRenewed(t *testing.T) {
 		t.Fatal("renewals changed the token")
 	}
 }
+
+// A renewal that lands only after its retries carries the time it landed.
+func TestLateRenewalIsStampedWhenItLands(t *testing.T) {
+	f, b := newFencingFiler(t)
+	path := topic.PartitionFencePath(fenceTestTopic, fenceTestPartition)
+	fence, err := b.takePartitionFence(context.Background(), fenceTestTopic, fenceTestPartition, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.mu.Lock()
+	f.failMutations = 3
+	f.mu.Unlock()
+	start := time.Now().Unix()
+	if err := b.renewPartitionFence(context.Background(), fence, false); err != nil {
+		t.Fatal(err)
+	}
+	landed := f.entry(path).Attributes.Mtime
+	if elapsed := time.Now().Unix() - start; elapsed < 2 {
+		t.Fatalf("retries took %ds, too short to tell the stamps apart", elapsed)
+	}
+	if landed <= start {
+		t.Fatalf("renewal stamped %d, before it landed (started %d)", landed, start)
+	}
+}

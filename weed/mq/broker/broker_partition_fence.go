@@ -219,6 +219,9 @@ func (b *MessageQueueBroker) putFence(ctx context.Context, fencePath string, con
 	mutation := &filer_pb.ObjectMutation{Type: filer_pb.ObjectMutation_PUT, Directory: dir, Entry: entry}
 	requestId := uuid.NewString()
 	return retryLogWrite(ctx, fencePath, func() error {
+		// stamped per attempt, so a renewal that lands late is not already stale;
+		// a replayed request id answers with the outcome the filer recorded
+		entry.Attributes.Mtime = time.Now().Unix()
 		err := b.fencedTransaction(ctx, fencePath, condition, requestId, mutation)
 		if errors.Is(err, errTransactionFailed) {
 			requestId = uuid.NewString()
