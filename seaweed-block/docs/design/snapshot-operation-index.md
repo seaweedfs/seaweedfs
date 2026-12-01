@@ -137,5 +137,14 @@ reads the same filer receipt and continues with its fixed target. No daemon is
 introduced. These are transport/ownership boundaries, not an implementation of
 V8 cleanup or a new terminal writer. The production work adapter and public
 snapshot-delete flag wiring remain inactive until the common producer and
-completion rule are integrated. Callback controls do not qualify a real HEAD
+atomic logical-commit adapter are integrated. Callback controls do not qualify a real HEAD
 unlink, legacy stamp, physical list cleanup or power loss.
+
+The delete is its own operation and receipt. It targets the incarnation the
+create bound, never the display name alone; the create receipt/result stays
+immutable. Delete success follows the logical HEAD transition removing the
+entry and durably recording the V8 deleting identity and intent in that same
+step. Physical reclamation follows that intent independently; retirement of
+the delete receipt must neither strand nor control it. The work adapter must
+prove that logical commit before settling this request. A bare RunDeleteSnapshotAt
+that only removes a row is not that combined commit.

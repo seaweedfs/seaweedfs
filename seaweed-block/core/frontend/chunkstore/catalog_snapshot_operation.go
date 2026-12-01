@@ -10,7 +10,10 @@ import (
 
 // SnapshotDeleteWork runs the persisted delete work for this issued request.
 // It must check the current receipt owner at its publication boundary, retain
-// the admitted target, and settle through the reviewed durable completion path.
+// the admitted target, and settle after the logical HEAD commit that removes
+// the row and durably records V8's deleting identity and intent together.
+// Physical reclamation resumes independently from that intent; it must not
+// depend on retaining the terminal receipt or delay this receipt's success.
 // A nil work error is NOT proof of completion and never creates a success here.
 type SnapshotDeleteWork func(context.Context, *LayoutStore, SnapshotOperation) error
 
