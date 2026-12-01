@@ -83,7 +83,7 @@ func TestLayoutStartUnclaimedHeadRefusesFreshRootWithLocalWrites(t *testing.T) {
 	if _, err := ws.Write(1, make([]byte, 4096)); !errors.Is(err, storage.ErrLayoutFresh) {
 		t.Fatalf("guest write before claim: %v; want ErrLayoutFresh", err)
 	}
-	if _, err := startLayoutRoot(ctx, ws, st, layout.HolderID{Epoch: 1, Holder: "s/r"}); !errors.Is(err, layout.ErrCannotStartFrom) {
+	if _, _, err := startLayoutRoot(ctx, ws, st, layout.HolderID{Epoch: 1, Holder: "s/r"}); !errors.Is(err, layout.ErrCannotStartFrom) {
 		t.Fatalf("dirty fresh root: %v; want ErrCannotStartFrom", err)
 	}
 	after, found, err := st.ReadHead(ctx)

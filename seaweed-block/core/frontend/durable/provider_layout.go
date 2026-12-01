@@ -69,13 +69,23 @@ func canStartFrom(ws startRoot, fresh bool, h layout.Head) (startPath, error) {
 	return startSeed, ws.CanSeedChunkFrontier(h.Position)
 }
 
-func startLayoutRoot(ctx context.Context, ws *storage.WALStore, st layout.StartStore, line layout.HolderID) (layout.Head, error) {
+// startLayoutRoot starts the local root on HEAD and returns the claimed HEAD
+// with the clean stop of this root's lineage the claim was built on (nil:
+// none), for the chunk layer's v1.0.x upgrade.
+func startLayoutRoot(ctx context.Context, ws *storage.WALStore, st layout.StartStore, line layout.HolderID) (layout.Head, *storage.ChunkCleanStop, error) {
 	id, fresh, ok := ws.LayoutIdentity()
 	if !ok {
-		return layout.Head{}, errors.New("durable: legacy root has no layout identity; recreate it")
+		return layout.Head{}, nil, errors.New("durable: legacy root has no layout identity; recreate it")
 	}
 	position, _, _ := ws.Boundaries()
-	h, err := layout.Start(ctx, st, grantedLayoutLine(line), line, layout.LocalRoot{Geometry: layout.Geometry{SizeBytes: uint64(ws.NumBlocks()) * uint64(ws.BlockSize()), BlockSize: uint32(ws.BlockSize()), ChunkBytes: uint64(ws.ChunkBlocks()) * uint64(ws.BlockSize())}, ClaimID: id, Fresh: fresh, Position: position, CanStartFrom: func(h layout.Head) error { _, err := canStartFrom(ws, fresh, h); return err }})
+	var proof *storage.ChunkCleanStop
+	report := func(c *layout.CleanStop) {
+		proof = nil
+		if c != nil {
+			proof = &storage.ChunkCleanStop{Position: c.Position, ClaimID: c.ClaimID}
+		}
+	}
+	h, err := layout.Start(ctx, st, grantedLayoutLine(line), line, layout.LocalRoot{Geometry: layout.Geometry{SizeBytes: uint64(ws.NumBlocks()) * uint64(ws.BlockSize()), BlockSize: uint32(ws.BlockSize()), ChunkBytes: uint64(ws.ChunkBlocks()) * uint64(ws.BlockSize())}, ClaimID: id, Fresh: fresh, Position: position, CanStartFrom: func(h layout.Head) error { _, err := canStartFrom(ws, fresh, h); return err }, ReportCleanStop: report})
 	if err != nil {
 		if errors.Is(err, layout.ErrNotHolder) || errors.Is(err, layout.ErrStaleEpoch) || errors.Is(err, layout.ErrPrecondition) {
 			// A HEAD held by another holder at our granted epoch, or any
@@ -87,9 +97,9 @@ func startLayoutRoot(ctx context.Context, ws *storage.WALStore, st layout.StartS
 				err = errors.Join(err, storage.ErrChunkLayerFenced, errChunkForeignClaim)
 			}
 		}
-		return layout.Head{}, fmt.Errorf("durable: layout Start: %w", err)
+		return layout.Head{}, nil, fmt.Errorf("durable: layout Start: %w", err)
 	}
-	return h, nil
+	return h, proof, nil
 }
 
 // LayoutHolder returns only the identity of the successfully attached Start.

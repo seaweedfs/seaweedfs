@@ -322,6 +322,11 @@ type chunkLayerConfig struct {
 	// HEAD (every block absent, read lazily). False means an existing local
 	// volume. Never inferred from the local contents.
 	FreshFromHead bool
+	// CleanStop is the clean stop of this root's lineage that the start's
+	// claim was built on (nil: none). The v1.0.x upgrade seeds every whole
+	// local chunk with HEAD's hash only when it holds at the store's synced
+	// position (upgradeChunkRecordSeeded).
+	CleanStop *ChunkCleanStop
 	// CreatedThisStart says this process start created the local store (an
 	// in-memory fact, never persisted). RULE-FRESH-KNOWN-ZERO samples only
 	// with it and FreshFromHead: a fresh marker left by an earlier start, an
