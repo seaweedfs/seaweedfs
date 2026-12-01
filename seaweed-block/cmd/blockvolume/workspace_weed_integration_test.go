@@ -278,6 +278,7 @@ type w4WeedProc struct {
 	log  *os.File
 	cmd  *exec.Cmd
 	done chan struct{}
+	err  error // the exit status, set before done closes
 }
 
 func (c *w4WeedCluster) startProc(t *testing.T, name string, args ...string) {
@@ -299,6 +300,21 @@ func (c *w4WeedCluster) startProc(t *testing.T, name string, args ...string) {
 	}
 	p.cmd, p.done = cmd, make(chan struct{})
 	go func(done chan struct{}) { _ = cmd.Wait(); close(done) }(p.done)
+}
+
+// servers is the cluster's servers for weedState and weedFailureReport.
+func (c *w4WeedCluster) servers() []weedServer {
+	out := make([]weedServer, 0, len(c.procs))
+	for name, p := range c.procs {
+		s := weedServer{name: name, log: p.log.Name()}
+		select {
+		case <-p.done:
+			s.exited, s.err = true, p.err
+		default:
+		}
+		out = append(out, s)
+	}
+	return out
 }
 
 // stopProcWithin kills name's current process and reports whether it exited.

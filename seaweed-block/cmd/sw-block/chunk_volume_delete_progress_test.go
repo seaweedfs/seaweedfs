@@ -157,3 +157,39 @@ func TestVolumeDeleteRefreshesAnExpiredSweepAndWaitsFromLastRemoval(t *testing.T
 		})
 	}
 }
+
+// blockedDeleteFiler holds every object delete until the call's deadline: a
+// store that accepts the call and never answers (its only volume server gone).
+type blockedDeleteFiler struct{ *memChunkStore }
+
+func (f *blockedDeleteFiler) DeleteEntry(ctx context.Context, dir, name string, expected map[string][]byte) error {
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+// A sweep stuck inside the store says so on stderr while it waits, naming
+// the object and how long nothing has moved, so a stalled store is told apart
+// from a slow delete before the no-progress bound ends the command.
+func TestVolumeDeleteReportsAStalledStoreWhileItWaits(t *testing.T) {
+	store := newMemChunkStore()
+	useMemChunkStore(t, store)
+	v := cliVolume(t, store, "stalled-store", "daily")
+	dialChunkFiler = func(string) (chunkstore.Filer, func() error, error) {
+		return &blockedDeleteFiler{memChunkStore: store}, func() error { return nil }, nil
+	}
+	addr := startFakeLifecycle(t, &fakeLifecycle{})
+	code, out, logs := runChunk(cliArgs("volume-delete", volArgs("volume", v), []string{"--master", addr, "--request-id", "stalled", "--timeout", "800ms"})...)
+	if e := chunkErrorOut(t, out); code != 1 || e.Code != "unavailable" {
+		t.Fatalf("stalled store: code=%d out=%s logs=%s; want the bounded unavailable answer", code, out, logs)
+	}
+	var stall string
+	for _, l := range strings.Split(logs, "\n") {
+		if strings.Contains(l, "no progress for") {
+			stall = l
+			break
+		}
+	}
+	if stall == "" || !strings.Contains(stall, "waiting on") || !strings.Contains(stall, "deleted 0 of") {
+		t.Fatalf("no stall report while the sweep waited: %q (logs %s)", stall, logs)
+	}
+}

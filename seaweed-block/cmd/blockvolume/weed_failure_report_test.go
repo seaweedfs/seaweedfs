@@ -1,0 +1,67 @@
+package main_test
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+// weedServer is one weed server of a test cluster: its name, its log file,
+// and whether it exited (with its status).
+type weedServer struct {
+	name, log string
+	exited    bool
+	err       error
+}
+
+// weedState names each server as running or exited with its status (seam).
+func weedState(servers []weedServer) string { return "" }
+
+// weedFailureReport is a failed test's evidence of its cluster (seam).
+func weedFailureReport(servers []weedServer) string { return "" }
+
+// fakeWeedLog writes a log of n numbered lines for name.
+func fakeWeedLog(t *testing.T, dir, name string, n int) string {
+	t.Helper()
+	var b strings.Builder
+	for i := 1; i <= n; i++ {
+		fmt.Fprintf(&b, "%s line %d\n", name, i)
+	}
+	path := filepath.Join(dir, name+".log")
+	if err := os.WriteFile(path, []byte(b.String()), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+// A failed test's evidence names each weed server as running or exited with
+// its status, then the master's and the volume server's last lines (the
+// volume server last, inside the 20 continuation lines the CI summary keeps).
+func TestWeedFailureReportNamesEachServerAndItsTail(t *testing.T) {
+	dir := t.TempDir()
+	servers := []weedServer{
+		{name: "volume", log: fakeWeedLog(t, dir, "volume", 30), exited: true, err: errors.New("signal: killed")},
+		{name: "master", log: fakeWeedLog(t, dir, "master", 30)},
+		{name: "filer", log: fakeWeedLog(t, dir, "filer", 30)},
+	}
+	if got, want := weedState(servers), "filer running, master running, volume exited (signal: killed)"; got != want {
+		t.Fatalf("state %q, want %q", got, want)
+	}
+	lines := strings.Split(strings.TrimRight(weedFailureReport(servers), "\n"), "\n")
+	if len(lines) < 2 || !strings.Contains(lines[0], weedState(servers)) {
+		t.Fatalf("report does not open with the state: %q", lines)
+	}
+	cont := strings.Join(lines[1:], "\n")
+	if len(lines)-1 > 20 {
+		t.Fatalf("%d continuation lines: the CI summary keeps the last 20", len(lines)-1)
+	}
+	if lines[len(lines)-1] != "volume line 30" || !strings.Contains(cont, "master line 30") {
+		t.Fatalf("report does not end with the volume server's last line or lacks the master's: %q", lines)
+	}
+	if strings.Contains(cont, "volume line 1\n") || strings.Contains(cont, "filer line") {
+		t.Fatalf("report holds a whole log or the filer's: %q", lines)
+	}
+}
