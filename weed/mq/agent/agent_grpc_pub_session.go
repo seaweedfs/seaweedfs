@@ -41,14 +41,19 @@ func (a *MessageQueueAgent) ClosePublishSession(ctx context.Context, req *mq_age
 	var finishErr string
 	a.publishersLock.Lock()
 	publisherEntry, found := a.publishers[SessionId(req.SessionId)]
+	delete(a.publishers, SessionId(req.SessionId))
+	a.publishersLock.Unlock()
 	if found {
-		if err := publisherEntry.entry.FinishPublish(); err != nil {
+		// the close answers only once what the session published is acked, or reports what was not
+		err := publisherEntry.entry.FinishPublish()
+		if err == nil {
+			err = publisherEntry.entry.Shutdown()
+		}
+		if err != nil {
 			finishErr = err.Error()
 			slog.Warn("failed to finish publish", "error", err)
 		}
-		delete(a.publishers, SessionId(req.SessionId))
 	}
-	a.publishersLock.Unlock()
 	return &mq_agent_pb.ClosePublishSessionResponse{
 		Error: finishErr,
 	}, nil
