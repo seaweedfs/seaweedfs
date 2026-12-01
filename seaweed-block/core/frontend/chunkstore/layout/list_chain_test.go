@@ -462,4 +462,21 @@ func TestListWritesMatchExportedCensus(t *testing.T) {
 		t.Fatal(err)
 	}
 	check(CauseListAdvance, before, after)
+	s, c, p = deleteIntentFixture(t)
+	r := deleteIntentReader(t, s)
+	before = s.h.clone()
+	if _, err := StageSnapshotDeletePage(ctx, s, before.Gen, p); err != nil {
+		t.Fatal(err)
+	}
+	after, err = RunDeleteSnapshotWithIntent(ctx, s, before.Gen, c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check(CauseSnapshotDeleteIntent, before, after)
+	before = s.h.clone()
+	after, err = RunConsumeSnapshotDeleteIntent(ctx, s, r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check(CauseListAdvance, before, after)
 }

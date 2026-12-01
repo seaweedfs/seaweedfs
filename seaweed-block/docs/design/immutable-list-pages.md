@@ -108,3 +108,53 @@ shared helper; already stamped entries keep their generation. General snapshot
 producer/binding integration, complete restore ancestry,
 volume-delete cursor, final queue layout, driver activation and release
 qualification remain separate required work before the v1.1 declaration.
+
+## Snapshot deletion owns an intent before removing its row
+
+The dormant delete seam is separate from the generic session API:
+
+```mermaid
+sequenceDiagram
+    participant Catalog
+    participant Store
+    participant HEAD
+    participant LaterExecutor
+    Catalog->>Store: StageSnapshotDeletePage (captured name/gen, durable pages)
+    Catalog->>HEAD: RunDeleteSnapshotWithIntent (one CAS: remove exact row + name intent)
+    Note over Catalog,HEAD: receipt may retire after this step
+    LaterExecutor->>HEAD: read current snapshot-delete intent, require idle live/detached
+    LaterExecutor->>Store: authenticate page; live roots; conditional mark/delete
+    LaterExecutor->>HEAD: CAS continuation only after effects finish
+```
+
+The target is the retained `(name, publishing gen)` in this volume, never a
+new lookup by name. Its root must occur in the authenticated candidate chain.
+The chain's producer/generation is a stable attempt identity, independent of
+the HEAD CAS base: a retry after an unrelated metadata write reuses durable
+pages and the original target. Admission of a new request against an absent
+name and receipt ownership remain catalog responsibilities.
+
+The unlink and intent publication are one HEAD write. Losing its reply cannot
+leave an unlinked row without its reclamation facts. After publication,
+`RunConsumeSnapshotDeleteIntent` needs only current HEAD and its immutable
+pages, not the receipt, original host or holder lease. It can resume offline
+on live/detached volumes and never claims a volume or changes its holder epoch.
+Open snapshot or cleaning activity refuses these effects. Candidate membership
+is not liveness: every removal still checks tags before current HEAD roots,
+then conditionally marks and deletes. A conflicting mark or delete leaves
+the intent page pending for retry; routine full-sweep skip behavior is unchanged.
+This is an explicit additional authority branch inside `Cleaner.removePlanned`,
+not a weakening of the holder's routine cleaning guard.
+
+Before publication, an ordinary cleaner must begin at a later HEAD generation;
+that fences an outstanding delete CAS before it can name swept pages. An
+unsettled upload finishing after the fence is merely an orphan. After
+publication, page retirement uses current-chain reachability as before. Missing
+pages and unfinished effects never advance the intent. A same-name replacement
+is preserved both by the retained target and by current live-root checks.
+
+PageChain rows 246-253 cover publication and effect/cursor ordering; SnapDelete
+241-245 cover incarnation identity. The offline consumer refinement and its
+new authority branch require exact-head model/code review before activation.
+No product delete driver calls this seam yet. The one-slot admission capacity,
+remaining producer wiring and Linux/race qualification remain outstanding.

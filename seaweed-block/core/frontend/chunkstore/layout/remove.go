@@ -12,6 +12,9 @@ import (
 // authoritative HEAD view; only immutable reachability is cached between pages.
 // It is used serially, and never survives a cleaning session or process restart.
 type Cleaner struct {
+	// intent is set only by the persisted delete-intent consumer. Ordinary
+	// full-sweep cleaners retain their holder + clean-session authority.
+	intent      *ListCursor
 	tagParallel int
 	st          HeadStore
 	r           *Reader
@@ -123,11 +126,17 @@ func (c *Cleaner) removePlanned(ctx context.Context, rels []string, kind string,
 	if !found {
 		return out, ErrHeadAbsent
 	}
-	if err := h.holderErr(c.me); err != nil {
-		return out, err
-	}
-	if h.Activity != (Activity{Kind: ActClean, Session: c.session}) {
-		return out, fmt.Errorf("%w: HEAD has %s(%s), not clean(%s)", ErrNoSession, h.Activity.Kind, h.Activity.Session, c.session)
+	if c.intent != nil {
+		if err := pendingDeleteIntent(h, c.intent); err != nil {
+			return out, err
+		}
+	} else {
+		if err := h.holderErr(c.me); err != nil {
+			return out, err
+		}
+		if h.Activity != (Activity{Kind: ActClean, Session: c.session}) {
+			return out, fmt.Errorf("%w: HEAD has %s(%s), not clean(%s)", ErrNoSession, h.Activity.Kind, h.Activity.Session, c.session)
+		}
 	}
 	roots := HeadRoots(h)
 	if !c.rootsRead {
@@ -204,6 +213,9 @@ func (c *Cleaner) removePlanned(ctx context.Context, rels []string, kind string,
 		}
 		if err := c.os.Mark(ctx, rel, tag.meta, c.session); err != nil {
 			if errors.Is(err, ErrPrecondition) {
+				if c.intent != nil {
+					return out, err
+				}
 				out.After = rel
 				continue
 			}
@@ -211,6 +223,9 @@ func (c *Cleaner) removePlanned(ctx context.Context, rels []string, kind string,
 		}
 		if err := c.os.DeleteMarked(ctx, rel, c.session); err != nil {
 			if errors.Is(err, ErrPrecondition) {
+				if c.intent != nil {
+					return out, err
+				}
 				out.After = rel
 				continue
 			}

@@ -38,8 +38,10 @@ func sameList(a, b *ListCursor) bool {
 		a.Kind == b.Kind && a.Producer == b.Producer && a.Generation == b.Generation && sameTarget(a.Target, b.Target)
 }
 
-// ListPageReader must bound allocation to MaxListPageBytes before returning.
-// Missing is distinct from an empty, successfully completed chain.
+// ListPageReader preflights declared size and rejects returned bytes above
+// MaxListPageBytes. The blob adapter trusts its backend for allocation during
+// GET; this interface does not promise a capped streaming read. Missing is
+// distinct from an empty, successfully completed chain.
 type ListPageReader interface {
 	ReadListPage(context.Context, ListRef) ([]byte, bool, error)
 }
@@ -142,6 +144,9 @@ func StageListPage(ctx context.Context, st ListChainStore, me HolderID, session 
 // function never abandons a session, removes pages, or turns absence at the
 // original generation into proof that an outstanding CAS cannot land.
 func RunPublishList(ctx context.Context, st ListChainStore, me HolderID, session string, base uint64, c ListCursor) (Head, error) {
+	if c.Kind == ListSnapshotDeleteIntent {
+		return Head{}, fmt.Errorf("%w: snapshot deletion requires the atomic intent transition", ErrIdentity)
+	}
 	h, err := runTransition(ctx, st, CauseListPublish, func(h Head) (Head, bool, error) {
 		if err := listSession(h, me, session, ActSnap); err != nil {
 			return Head{}, false, err
@@ -202,6 +207,9 @@ func RunAdvanceList(ctx context.Context, st ListChainStore, me HolderID, session
 		}
 		if h.Gen == ^uint64(0) {
 			return Head{}, false, ErrPrecondition
+		}
+		if h.List.Kind == ListSnapshotDeleteIntent {
+			return Head{}, false, fmt.Errorf("%w: use the persisted delete-intent consumer", ErrIdentity)
 		}
 		if apply == nil {
 			return Head{}, false, fmt.Errorf("%w: list consumer needs an executor", ErrMalformed)

@@ -210,6 +210,15 @@
       "may_change": [
         "list"
       ]
+    },
+    {
+      "cause": "snapshot-delete-intent",
+      "kind": "update",
+      "may_change": [
+        "version",
+        "snapshots",
+        "list"
+      ]
     }
   ]
 }

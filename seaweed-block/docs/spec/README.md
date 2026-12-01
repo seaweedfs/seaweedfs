@@ -705,7 +705,8 @@ configurations are unchanged. The recorded Linux run passed safe_chain (150,260
 states), seven must-violate mutations and four reachability witnesses;
 coverage exit 0. This records the model owner's run, not a rerun by this PR.
 Configurations and expected results are committed in `pagechain/cfg`.
-Trace: [model to code](pagechain/model-code-trace.tsv), rows 246-253.
+Trace: [model to code](pagechain/model-code-trace.tsv), keyed to the committed
+`safe_chain`, `mut_*` and `wit_*` configurations.
 
 The model abstracts effect execution as idempotent completion and relies on
 conditional HEAD and object writes. The Go adapter/consumer controls are a
