@@ -13,6 +13,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/mount/meta_cache"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
+	"golang.org/x/sync/semaphore"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -305,6 +306,10 @@ func (wfs *WFS) doReadDirectory(ctx context.Context, input *fuse.ReadIn, out Dir
 				if errors.As(err, &tooLarge) {
 					return wfs.readDirectoryDirect(ctx, input, out, dh, dirPath, processEachEntryFn)
 				}
+				var refused *meta_cache.LocalStoreError
+				if errors.As(err, &refused) {
+					return wfs.readDirectoryDirectStoreRefused(ctx, input, out, dh, dirPath, processEachEntryFn)
+				}
 				return dirReadStatus(ctx, err, "dir ReadDirAll %s: %v", dirPath, err)
 			}
 
@@ -356,11 +361,19 @@ func (wfs *WFS) doReadDirectory(ctx context.Context, input *fuse.ReadIn, out Dir
 
 		// Cache exhausted, load next batch
 		if err := wfs.ensureDirectoryVisited(ctx, dirPath); err != nil {
+			// The direct path keeps the same pagination state on dh, so it
+			// carries on from wherever the cached walk reached -- within this
+			// request too: the entries the walk just put in the reply are not
+			// to be sent again.
+			resumed := *input
+			resumed.Offset = dh.entryStreamOffset + uint64(entryCurrentIndex)
 			var tooLarge *meta_cache.DirectoryTooLargeError
 			if errors.As(err, &tooLarge) {
-				// The direct path keeps the same pagination state on dh, so it
-				// carries on from wherever the cached walk reached.
-				return wfs.readDirectoryDirect(ctx, input, out, dh, dirPath, processEachEntryFn)
+				return wfs.readDirectoryDirect(ctx, &resumed, out, dh, dirPath, processEachEntryFn)
+			}
+			var refused *meta_cache.LocalStoreError
+			if errors.As(err, &refused) {
+				return wfs.readDirectoryDirectStoreRefused(ctx, &resumed, out, dh, dirPath, processEachEntryFn)
 			}
 			return dirReadStatus(ctx, err, "dir ReadDirAll %s: %v", dirPath, err)
 		}
@@ -430,7 +443,9 @@ func dirReadStatus(ctx context.Context, err error, format string, args ...any) f
 
 // ensureDirectoryVisited pulls the directory into the local cache, unless it is
 // too large to cache: then the directory is marked read-through, so later
-// listings go straight to the filer without re-asking.
+// listings go straight to the filer without re-asking. A directory the local
+// store refused (cache disk full) is not marked: the store's own backoff
+// decides when a listing tries to cache again.
 func (wfs *WFS) ensureDirectoryVisited(ctx context.Context, dirPath util.FullPath) error {
 	err := meta_cache.EnsureVisited(ctx, wfs.metaCache, wfs, dirPath, wfs.option.CacheDirMaxEntries)
 	var tooLarge *meta_cache.DirectoryTooLargeError
@@ -438,6 +453,31 @@ func (wfs *WFS) ensureDirectoryVisited(ctx context.Context, dirPath util.FullPat
 		wfs.inodeToPath.MarkDirectoryReadThrough(dirPath, time.Now())
 	}
 	return err
+}
+
+// storeRefusedListingLimit caps the directory listings one mount reads through
+// at once while its local store refuses writes. Every listing of the mount
+// then goes to the filer instead of the cache; the cap spreads a burst out
+// rather than sending it all at once.
+const storeRefusedListingLimit = 4
+
+// readDirectoryDirectStoreRefused serves a listing from the filer because the
+// local store could not cache the directory, at most storeRefusedListingLimit
+// of them at a time per mount.
+func (wfs *WFS) readDirectoryDirectStoreRefused(ctx context.Context, input *fuse.ReadIn, out DirEntrySink, dh *DirectoryHandle, dirPath util.FullPath, processEachEntryFn func(entry *filer.Entry, index int64) bool) fuse.Status {
+	slots := wfs.storeRefusedListingSlots()
+	if err := slots.Acquire(ctx, 1); err != nil {
+		return fuse.EINTR
+	}
+	defer slots.Release(1)
+	return wfs.readDirectoryDirect(ctx, input, out, dh, dirPath, processEachEntryFn)
+}
+
+func (wfs *WFS) storeRefusedListingSlots() *semaphore.Weighted {
+	wfs.storeRefusedListingsOnce.Do(func() {
+		wfs.storeRefusedListings = semaphore.NewWeighted(storeRefusedListingLimit)
+	})
+	return wfs.storeRefusedListings
 }
 
 func (wfs *WFS) readDirectoryDirect(ctx context.Context, input *fuse.ReadIn, out DirEntrySink, dh *DirectoryHandle, dirPath util.FullPath, processEachEntryFn func(entry *filer.Entry, index int64) bool) fuse.Status {

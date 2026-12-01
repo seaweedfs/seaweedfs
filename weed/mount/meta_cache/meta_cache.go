@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/sync/singleflight"
@@ -23,10 +24,19 @@ import (
 // need to have logic similar to FilerStoreWrapper
 // e.g. fill fileId field for chunks
 
+// metaBatchStore takes the batched writes of a directory build: the inserts of
+// the listing and the wipe before them. It is the leveldb store; tests stand
+// in for it to fill the cache disk.
+type metaBatchStore interface {
+	BatchInsertEntries(ctx context.Context, entries []*filer.Entry) error
+	BatchDeleteEntries(ctx context.Context, paths []util.FullPath) error
+}
+
 type MetaCache struct {
 	root         util.FullPath
 	localStore   filer.VirtualFilerStore
 	leveldbStore *leveldb.LevelDBStore // direct reference for batch operations
+	batchStore   metaBatchStore
 	sync.RWMutex
 	uidGidMapper         *UidGidMapper
 	markCachedFn         func(fullpath util.FullPath)
@@ -48,6 +58,11 @@ type MetaCache struct {
 	// Their listings read through to the filer, and a later visit fails fast
 	// instead of streaming to the limit again to rediscover them.
 	oversizedDirs map[util.FullPath]struct{}
+
+	// storeRefusedUntil is when, in unix nanoseconds, builds are tried again
+	// after the store refused one: until then directories read through. Zero
+	// when no build was refused.
+	storeRefusedUntil atomic.Int64
 
 	// rebuildWipeInserts holds the children inserted into each directory
 	// while its rebuild wipe runs; the wipe keeps them.
@@ -136,6 +151,7 @@ func NewMetaCache(dbFolder string, uidGidMapper *UidGidMapper, root util.FullPat
 		root:                 root,
 		localStore:           virtualStore,
 		leveldbStore:         leveldbStore,
+		batchStore:           leveldbStore,
 		markCachedFn:         markCachedFn,
 		isCachedFn:           isCachedFn,
 		uidGidMapper:         uidGidMapper,
@@ -204,7 +220,7 @@ func (mc *MetaCache) doInsertEntry(ctx context.Context, entry *filer.Entry, vers
 // This is more efficient than inserting entries one by one.
 
 func (mc *MetaCache) doBatchInsertEntries(ctx context.Context, entries []*filer.Entry) error {
-	return mc.leveldbStore.BatchInsertEntries(ctx, entries)
+	return mc.batchStore.BatchInsertEntries(ctx, entries)
 }
 
 func (mc *MetaCache) AtomicUpdateEntryFromFiler(ctx context.Context, oldPath util.FullPath, newEntry *filer.Entry) error {
@@ -880,7 +896,7 @@ func (mc *MetaCache) deleteFolderChildrenBatch(ctx context.Context, dirPath util
 	if err != nil {
 		return "", err
 	}
-	if err := mc.leveldbStore.BatchDeleteEntries(ctx, doomed); err != nil {
+	if err := mc.batchStore.BatchDeleteEntries(ctx, doomed); err != nil {
 		return "", err
 	}
 	if visited < rebuildWipeBatchSize {

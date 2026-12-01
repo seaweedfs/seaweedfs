@@ -357,3 +357,71 @@ func TestReadDirPlusSanitizedName(t *testing.T) {
 		t.Errorf("%s keyed on the unsanitized name", dir.Child(rawName))
 	}
 }
+
+// A listing that began from the cache hands over to the filer when the
+// directory stops being cacheable partway: here its cached listing is dropped
+// and the rebuild finds it too large. The hand-over resumed the direct walk at
+// the request's offset, so the entries the cached walk had just put in the same
+// reply were sent again and the client saw names twice. A full cache disk
+// takes the same hand-over on every request.
+func TestReadDirHandOverToTheFilerMidWalkSendsEachNameOnce(t *testing.T) {
+	dir := util.FullPath("/d")
+	const total = 2500
+	var names []string
+	for i := 0; i < total; i++ {
+		names = append(names, fmt.Sprintf("f%05d", i))
+	}
+	// The cache holds the first 1500 names, the filer all of them: a walk
+	// that lists every name finished from the filer.
+	wfs := newPagingWFS(t, dir, names[:1500], 0)
+	wfs.option.CacheDirMaxEntries = 100
+	startFakeFiler(t, wfs, &listingFilerServer{names: names})
+	dirInode, _ := wfs.inodeToPath.GetInode(dir)
+
+	dhid, _ := wfs.AcquireDirectoryHandle()
+	defer wfs.ReleaseDirectoryHandle(dhid)
+
+	sink := &pagingSink{limit: 64}
+	var offset uint64
+	dropped := false
+	for round := 0; round < 1000; round++ {
+		sink.round = 0
+		before := len(sink.names)
+		status := wfs.doReadDirectory(context.Background(), &fuse.ReadIn{
+			InHeader: fuse.InHeader{NodeId: dirInode},
+			Fh:       uint64(dhid),
+			Offset:   offset,
+			Size:     1 << 20,
+		}, sink, false)
+		if status != fuse.OK {
+			t.Fatalf("readdir: %v", status)
+		}
+		if !dropped {
+			// The cached listing goes away after the first reply.
+			wfs.inodeToPath.InvalidateChildrenCache(dir)
+			dropped = true
+		}
+		if len(sink.names) == before || sink.lastOff <= offset {
+			break
+		}
+		offset = sink.lastOff
+	}
+
+	seen := map[string]int{}
+	var listed []string
+	for _, n := range sink.names {
+		if n == "." || n == ".." {
+			continue
+		}
+		seen[n]++
+		listed = append(listed, n)
+	}
+	for n, count := range seen {
+		if count > 1 {
+			t.Errorf("%s listed %d times", n, count)
+		}
+	}
+	if len(seen) != total {
+		t.Fatalf("listed %d distinct names (%d in all), want %d", len(seen), len(listed), total)
+	}
+}
