@@ -2,6 +2,7 @@ package broker
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
@@ -49,4 +50,44 @@ func (b *MessageQueueBroker) EndPartitionGeneration(ctx context.Context, req *mq
 		return &mq_pb.EndPartitionGenerationResponse{}, nil
 	}
 	return nil, status.Errorf(codes.NotFound, "topic %s has no partition %v", t, topic.FromPbPartition(req.Partition))
+}
+
+// watchReplica ends this leader's generation when its follower is lost.
+func (b *MessageQueueBroker) watchReplica(t topic.Topic, p topic.Partition, lp *topic.LocalPartition, epoch int64) {
+	<-lp.Replica.Broken()
+	if errors.Is(lp.Replica.Err(), topic.ErrReplicaClosed) {
+		return
+	}
+	glog.Warningf("topic %s partition %v epoch %d lost follower %s: %v", t, p, epoch, lp.Follower, lp.Replica.Err())
+	b.endLeaderGeneration(t, lp, epoch)
+}
+
+// endLeaderGeneration stores what this leader holds, seals its fence and reports
+// the generation ended. Renewing the fence first makes a new leader wait for that.
+func (b *MessageQueueBroker) endLeaderGeneration(t topic.Topic, lp *topic.LocalPartition, epoch int64) {
+	ctx := context.Background()
+	p, fence := lp.Partition, lp.Fence
+	if err := b.renewPartitionFence(ctx, fence, false); err != nil {
+		glog.Warningf("topic %s partition %v epoch %d: %v", t, p, epoch, err)
+	}
+	b.localTopicManager.RemoveLocalPartition(t, lp)
+	b.localTopicManager.WaitRetired(ctx, t, p)
+	b.sealAndReportGeneration(ctx, t, p, fence, epoch)
+}
+
+func (b *MessageQueueBroker) sealAndReportGeneration(ctx context.Context, t topic.Topic, p topic.Partition, fence *topic.PartitionFence, epoch int64) {
+	if fence != nil && !fence.IsLost() {
+		if err := b.renewPartitionFence(ctx, fence, true); err != nil {
+			glog.Warningf("seal topic %s partition %v epoch %d: %v", t, p, epoch, err)
+		}
+	}
+	_, err := b.EndPartitionGeneration(ctx, &mq_pb.EndPartitionGenerationRequest{
+		Topic:     t.ToPbTopic(),
+		Partition: p.ToPbPartition(),
+		Epoch:     epoch,
+		Broker:    string(b.option.BrokerAddress()),
+	})
+	if err != nil {
+		glog.Warningf("report topic %s partition %v epoch %d ended: %v", t, p, epoch, err)
+	}
 }

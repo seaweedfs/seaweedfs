@@ -6,10 +6,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/seaweedfs/seaweedfs/weed/filer_client"
+	"github.com/seaweedfs/seaweedfs/weed/mq"
 	"github.com/seaweedfs/seaweedfs/weed/mq/topic"
+	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/mq_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/schema_pb"
+	"github.com/seaweedfs/seaweedfs/weed/util"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 )
@@ -101,5 +105,62 @@ func TestReplicaBreaksWhenTheFollowerFallsSilent(t *testing.T) {
 	case <-replica.Broken():
 	case <-time.After(15 * time.Second):
 		t.Fatal("pair not broken after the follower fell silent")
+	}
+}
+
+// A leader that loses its follower stores what it holds under its fence and seals it.
+func TestLeaderStoresAndSealsWhenItLosesItsFollower(t *testing.T) {
+	f, leader := newFencingFiler(t)
+	leader.localTopicManager = topic.NewLocalTopicManager()
+	leader.fca = &filer_client.FilerClientAccessor{
+		GetGrpcDialOption: leader.GetGrpcDialOption,
+		GetFilers:         func() []pb.ServerAddress { return []pb.ServerAddress{leader.GetFiler()} },
+	}
+	followerAddr, followerServer := startFollower(t, &MessageQueueBroker{})
+
+	lp, err := leader.newLeaderPartition(fenceTestTopic, fenceTestPartition, &mq_pb.BrokerPartitionAssignment{
+		Partition:      fenceTestPartition.ToPbPartition(),
+		LeaderBroker:   "127.0.0.1:17777",
+		FollowerBroker: followerAddr,
+		Epoch:          1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	leader.localTopicManager.AddLocalPartition(fenceTestTopic, lp)
+	for i := 0; i < 10; i++ {
+		offset, err := lp.PublishWithOffset(&mq_pb.DataMessage{Key: []byte("k"), Value: []byte("v"), TsNs: time.Now().UnixNano()})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := lp.Replica.WaitAcked(offset); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	followerServer.Stop()
+
+	fencePath := topic.PartitionFencePath(fenceTestTopic, fenceTestPartition)
+	deadline := time.Now().Add(20 * time.Second)
+	for !fenceSealed(f.entry(fencePath)) {
+		if time.Now().After(deadline) {
+			t.Fatal("fence not sealed after the follower was lost")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if _, err := lp.PublishWithOffset(&mq_pb.DataMessage{Key: []byte("k"), Value: []byte("late"), TsNs: time.Now().UnixNano()}); err == nil {
+		t.Fatal("a broken pair accepted a publish")
+	}
+	var stored mq.OffsetRange
+	dir := topic.PartitionDir(fenceTestTopic, fenceTestPartition)
+	f.mu.Lock()
+	for path, entry := range f.entries {
+		if d, name := util.FullPath(path).DirAndName(); d == dir && name != topic.PartitionFenceName {
+			stored.Add(entry.Extended)
+		}
+	}
+	f.mu.Unlock()
+	if earliest, hwm := stored.Bounds(); earliest != 0 || hwm != 10 {
+		t.Fatalf("stored offsets %d..%d, want 0..9", earliest, hwm-1)
 	}
 }

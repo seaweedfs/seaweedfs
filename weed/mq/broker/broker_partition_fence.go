@@ -21,7 +21,8 @@ import (
 )
 
 var (
-	errFenceLost = errors.New("partition fence is held by another broker")
+	errFenceLost       = errors.New("partition fence is held by another broker")
+	errGenerationEnded = errors.New("partition generation ended")
 	// the filer recorded this failure under the request id, so a retry of that id replays it
 	errTransactionFailed = errors.New("transaction failed")
 )
@@ -55,9 +56,11 @@ func (b *MessageQueueBroker) newLeaderPartition(t topic.Topic, partition topic.P
 		})
 		if err != nil {
 			localPartition.Shutdown()
-			return nil, err
+			b.sealAndReportGeneration(context.Background(), t, partition, fence, epoch)
+			return nil, fmt.Errorf("%v: %w", err, errGenerationEnded)
 		}
 		localPartition.Replica, localPartition.Follower = replica, follower
+		go b.watchReplica(t, partition, localPartition, epoch)
 	}
 	return localPartition, nil
 }

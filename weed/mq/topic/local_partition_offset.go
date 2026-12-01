@@ -13,6 +13,11 @@ import (
 // On a replicated partition the entry is queued for the follower in offset order.
 func (p *LocalPartition) PublishWithOffset(message *mq_pb.DataMessage) (int64, error) {
 	p.publishMu.Lock()
+	if p.Replica != nil && p.Replica.Err() != nil {
+		// a broken pair stores nothing new; the publisher resends to the next pair
+		p.publishMu.Unlock()
+		return 0, p.Replica.Err()
+	}
 	entry, err := p.addToBuffer(message)
 	if err == nil && p.Replica != nil {
 		err = p.Replica.Send(entry)
