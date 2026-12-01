@@ -32,8 +32,9 @@ func budgetProgress(b Budget, ticket uint64) func() {
 	return func() {}
 }
 
-// BudgetFetch is a Budget that caps the chunk fetches in flight on the host
-// (seam).
+// BudgetFetch is a Budget that caps the chunk fetches in flight on the host:
+// HoldFetch holds one slot for one chunk transfer, waiting (bounded by ctx)
+// when every slot is held; release gives it back.
 type BudgetFetch interface {
 	HoldFetch(ctx context.Context, key string) (release func(), err error)
 }

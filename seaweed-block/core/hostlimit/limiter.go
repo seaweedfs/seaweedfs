@@ -63,7 +63,8 @@ type Config struct {
 	// only after this long with no progress of its work (Progress). Work
 	// that keeps progressing is never revoked, however long it holds.
 	NoProgress time.Duration
-	// FetchSlots caps the chunk fetches in flight on the host (seam).
+	// FetchSlots caps the chunk fetches in flight on the host, across its
+	// processes (HoldFetch): a guest read waits for a slot, never refused.
 	FetchSlots int
 }
 
