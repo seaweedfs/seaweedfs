@@ -9,6 +9,7 @@ import (
 	"path"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/pkg/sftp"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
@@ -50,6 +51,12 @@ func NewSftpServer(filerAddr pb.ServerAddress, grpcDialOption grpc.DialOption, d
 // This implements chroot-like behavior where the user's home directory
 // becomes their root.
 func (fs *SftpServer) toAbsolutePath(userPath string) (string, error) {
+	// Filer names are proto strings and must be valid UTF-8. util.FullPath
+	// replaces invalid bytes in the last element with "_", so such a path would
+	// create or match an entry under a different name than the client sent.
+	if !utf8.ValidString(userPath) {
+		return "", fmt.Errorf("%w: path %q is not valid UTF-8", sftp.ErrSSHFxBadMessage, userPath)
+	}
 	// If user has root as home directory, no translation needed
 	if fs.user.HomeDir == "" || fs.user.HomeDir == "/" {
 		return path.Clean(userPath), nil

@@ -3,6 +3,7 @@ package sftpd
 import (
 	"context"
 	"errors"
+	"io"
 	"net"
 	"os"
 	"path"
@@ -255,6 +256,65 @@ func TestMakeDirExistingPath(t *testing.T) {
 	}
 	if filer.entries["/home/alice/a.t"].IsDirectory {
 		t.Error("existing file was overwritten by a directory")
+	}
+}
+
+// A name that is not valid UTF-8 cannot be stored by the filer, so every
+// request naming one must fail without creating or touching an entry under
+// the "_"-substituted name.
+func TestInvalidUTF8NameRejected(t *testing.T) {
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	filer := &permissionTestFiler{entries: map[string]*filer_pb.Entry{
+		"/":               {IsDirectory: true, Attributes: &filer_pb.FuseAttributes{FileMode: 0755}},
+		"/home":           {IsDirectory: true, Attributes: &filer_pb.FuseAttributes{FileMode: 0755}},
+		"/home/alice":     {IsDirectory: true, Attributes: &filer_pb.FuseAttributes{Uid: 1000, FileMode: 0755}},
+		"/home/alice/a.t": {Attributes: &filer_pb.FuseAttributes{Uid: 1000, FileMode: 0644}},
+		"/home/alice/b_":  {Attributes: &filer_pb.FuseAttributes{Uid: 1000, FileMode: 0644}},
+	}}
+	grpcServer := grpc.NewServer()
+	filer_pb.RegisterSeaweedFilerServer(grpcServer, filer)
+	go func() { _ = grpcServer.Serve(lis) }()
+	t.Cleanup(grpcServer.Stop)
+
+	_, port, _ := net.SplitHostPort(lis.Addr().String())
+	fs := &SftpServer{
+		filerAddr:      pb.ServerAddress("127.0.0.1:0." + port),
+		grpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials()),
+		user: &user.User{
+			Username: "alice", Uid: 1000, Gid: 1000, HomeDir: "/home/alice",
+			Permissions: map[string][]string{
+				"/home/alice": {"*"},
+			},
+		},
+	}
+
+	rename := sftp.NewRequest("Rename", "/a.t")
+	rename.Target = "/a\xfe"
+	for name, call := range map[string]func() error{
+		"Mkdir":   func() error { return fs.Filecmd(sftp.NewRequest("Mkdir", "/d\xfe")) },
+		"Rename":  func() error { return fs.Filecmd(rename) },
+		"Setstat": func() error { return fs.Filecmd(sftp.NewRequest("Setstat", "/b\xfe")) },
+		"Put": func() error {
+			w, err := fs.Filewrite(sftp.NewRequest("Put", "/f\xfe"))
+			if err == nil {
+				err = w.(io.Closer).Close()
+			}
+			return err
+		},
+		"Stat": func() error {
+			_, err := fs.Filelist(sftp.NewRequest("Stat", "/b\xfe"))
+			return err
+		},
+	} {
+		if err := call(); !errors.Is(err, sftp.ErrSSHFxBadMessage) {
+			t.Errorf("%s: got %v, want %v", name, err, sftp.ErrSSHFxBadMessage)
+		}
+	}
+	if len(filer.entries) != 5 || filer.entries["/home/alice/a.t"] == nil {
+		t.Errorf("filer entries changed: %v", filer.entries)
 	}
 }
 
