@@ -108,7 +108,7 @@ func ParseConfiguration(data []byte) (*Configuration, error) {
 	var doc NotificationConfiguration
 	dec := xml.NewDecoder(bytes.NewReader(data))
 	dec.CharsetReader = func(_ string, input io.Reader) (io.Reader, error) { return input, nil }
-	if err := dec.Decode(&doc); err != nil || len(doc.Unknown) > 0 {
+	if err := dec.Decode(&doc); err != nil || len(doc.Unknown) > 0 || !onlyMiscAfterRoot(dec) {
 		return nil, errMalformed
 	}
 	if len(doc.EventBridgeConfiguration) > 0 {
@@ -154,6 +154,30 @@ func ParseConfiguration(data []byte) (*Configuration, error) {
 		}
 	}
 	return config, nil
+}
+
+// onlyMiscAfterRoot reports whether the rest of the input holds nothing but
+// whitespace, comments and processing instructions, since the stored document
+// is served back unchanged.
+func onlyMiscAfterRoot(dec *xml.Decoder) bool {
+	for {
+		tok, err := dec.Token()
+		if err == io.EOF {
+			return true
+		}
+		if err != nil {
+			return false
+		}
+		switch t := tok.(type) {
+		case xml.Comment, xml.ProcInst:
+		case xml.CharData:
+			if len(bytes.TrimSpace(t)) > 0 {
+				return false
+			}
+		default:
+			return false
+		}
+	}
 }
 
 func parseRule(c commonConfiguration, destination string) (Rule, error) {

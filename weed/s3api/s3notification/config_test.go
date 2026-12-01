@@ -117,6 +117,9 @@ func TestParseConfigurationRejects(t *testing.T) {
 	}{
 		{"malformed", `<NotificationConfiguration>`, s3err.ErrMalformedXML},
 		{"wrong root", `<NotAConfiguration/>`, s3err.ErrMalformedXML},
+		{"second root", queueDoc(`<Queue>arn:aws:sqs:::t</Queue><Event>s3:ObjectCreated:*</Event>`) + `<NotificationConfiguration/>`, s3err.ErrMalformedXML},
+		{"trailing text", queueDoc(`<Queue>arn:aws:sqs:::t</Queue><Event>s3:ObjectCreated:*</Event>`) + `junk`, s3err.ErrMalformedXML},
+		{"trailing broken markup", queueDoc(`<Queue>arn:aws:sqs:::t</Queue><Event>s3:ObjectCreated:*</Event>`) + `<`, s3err.ErrMalformedXML},
 		{"unknown child", `<NotificationConfiguration><LambdaFunctionConfiguration/></NotificationConfiguration>`, s3err.ErrMalformedXML},
 		{"eventbridge", `<NotificationConfiguration><EventBridgeConfiguration/></NotificationConfiguration>`, s3err.ErrNotImplemented},
 		{"no destination", queueDoc(`<Event>s3:ObjectCreated:*</Event>`), s3err.ErrMalformedXML},
@@ -147,6 +150,12 @@ func TestParseConfigurationRejects(t *testing.T) {
 			require.Equal(t, tc.code, configErr.Code, configErr.Error())
 		})
 	}
+}
+
+func TestParseConfigurationAllowsTrailingMisc(t *testing.T) {
+	doc := queueDoc(`<Queue>arn:aws:sqs:::t</Queue><Event>s3:ObjectCreated:*</Event>`) + "\n<!-- note -->\n<?pi x?>\n"
+	_, err := ParseConfiguration([]byte(doc))
+	require.NoError(t, err)
 }
 
 func TestParseConfigurationLimits(t *testing.T) {
