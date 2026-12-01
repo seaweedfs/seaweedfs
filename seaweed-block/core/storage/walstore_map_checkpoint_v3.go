@@ -16,7 +16,8 @@ func (s *WALStore) recordMapWriteV3(lba, lsn uint64) {
 	if v.ownedMap == nil {
 		return
 	}
-	e := &v.mapEntries[lba/v.ownedMap.chunkBlocks]
+	index := int(lba / v.ownedMap.chunkBlocks)
+	e := v.mapEntries.at(index)
 	if lsn <= e.LSN {
 		e.Unknown = true
 	}
@@ -27,6 +28,7 @@ func (s *WALStore) recordMapWriteV3(lba, lsn uint64) {
 		count := min(cb, s.sb.VolumeSize/uint64(s.sb.BlockSize)-start)
 		e.Local = e.Local.mark(lba%cb, count)
 	}
+	v.mapEntries.set(index, e)
 }
 
 // Recover may scan retained records already represented by the durable bitmap.
@@ -38,35 +40,37 @@ func (s *WALStore) recordMapReplayV3(lba, lsn uint64) {
 		return
 	}
 	index := lba / v.ownedMap.chunkBlocks
-	prior := v.mapEntries[index].Local
+	prior := v.mapEntries.at(int(index)).Local
 	baseline := v.pub.mapCurrent.entries.at(int(index)).LSN
 	s.recordMapWriteV3(lba, lsn)
 	if lsn <= baseline {
-		v.mapEntries[index].Local = prior
+		e := v.mapEntries.at(int(index))
+		e.Local = prior
+		v.mapEntries.set(int(index), e)
 	}
 }
 
 func (s *WALStore) prepareOwnedMapCheckpointV3(cp uint64) (*preparedMapPublicationV3, error) {
 	v := s.v3
-	s.mu.RLock()
+	s.mu.Lock()
 	if err := s.stickyIOFault(); err != nil {
-		s.mu.RUnlock()
+		s.mu.Unlock()
 		return nil, err
 	}
 	v.pub.descMu.Lock()
 	prior, domain := v.pub.mapCurrent, v.pub.mapDomain
 	if prior == nil || prior.owner != v.ownedMap || domain != v.mapProof {
 		v.pub.descMu.Unlock()
-		s.mu.RUnlock()
+		s.mu.Unlock()
 		return nil, mapCoverageRefusal("map_binding_changed")
 	}
 	proof := domain.snapshotV3()
 	// Entries may already contain LSNs above cp or W from earlier appends: max-LSN
 	// entries are monotone and idempotent under retained-suffix replay.
-	entries := append([]chunkLSNEntryV3(nil), v.mapEntries...)
+	entries := v.mapEntries.capture()
 	walHead := s.walHead
 	v.pub.descMu.Unlock()
-	s.mu.RUnlock()
+	s.mu.Unlock()
 	// Capture bitmap entries before the data sync. A fill or append may have
 	// arrived after the flusher's earlier sync; publishing that bit first could
 	// make an unwritten extent authoritative after a crash.
@@ -83,7 +87,7 @@ func (s *WALStore) prepareOwnedMapCheckpointV3(cp uint64) (*preparedMapPublicati
 			return nil, err
 		}
 	}
-	c, err := v.ownedMap.prepareNextV3(cp, entries, prior)
+	c, err := v.ownedMap.prepareNextEntriesV3(cp, entries, prior)
 	if err != nil {
 		return nil, err
 	}
@@ -91,7 +95,7 @@ func (s *WALStore) prepareOwnedMapCheckpointV3(cp uint64) (*preparedMapPublicati
 		v.ownedMap.abandonCandidateV3(c) // prepared but never publishable
 		return nil, mapCoverageRefusal("proof_changed_during_prepare")
 	}
-	return &preparedMapPublicationV3{candidate: c, proof: proof}, nil
+	return &preparedMapPublicationV3{candidate: c, proof: proof, entryCapturePages: entries.visitedPages}, nil
 }
 
 func (s *WALStore) persistOwnedMapCheckpointV3(highestLSN, recoveryGen uint64) error {

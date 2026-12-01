@@ -645,7 +645,8 @@ func (s *WALStore) markMapUnknownV3(lba uint64) {
 	if v.ownedMap == nil {
 		return
 	}
-	e := &v.mapEntries[lba/v.ownedMap.chunkBlocks]
+	index := int(lba / v.ownedMap.chunkBlocks)
+	e := v.mapEntries.at(index)
 	e.Unknown = true
 	// A BASE byte has no WAL record: inherit its image frontier, not an
 	// unrelated later write. Keep UNKNOWN conservative as before.
@@ -654,6 +655,7 @@ func (s *WALStore) markMapUnknownV3(lba uint64) {
 		birth = d.BaseLSN
 	}
 	e.LSN = max(e.LSN, birth)
+	v.mapEntries.set(index, e)
 }
 
 // InstalledBaseLSN reports a completed local BASE obligation, not a normal

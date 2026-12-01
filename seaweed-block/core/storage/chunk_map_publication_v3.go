@@ -49,8 +49,9 @@ func (p mapPublicationProofV3) validV3(d *mapProofEpochV3) bool {
 }
 
 type preparedMapPublicationV3 struct {
-	candidate *chunkMapCandidateV3
-	proof     mapPublicationProofV3
+	candidate         *chunkMapCandidateV3
+	proof             mapPublicationProofV3
+	entryCapturePages uint64
 }
 
 // The caller supplies entries from its permitted mutation/version boundary.

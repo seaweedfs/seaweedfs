@@ -422,7 +422,7 @@ func TestBaseInstallV3CompletePersistsTheMapUnknownOfBaseWrites(t *testing.T) {
 	s.DisableAutoFlushForRecoveryTest()
 	writeSynced(t, s, 1, 1)
 	s.mu.Lock()
-	s.v3.mapEntries[2] = chunkLSNEntryV3{}
+	s.v3.mapEntries.set(2, chunkLSNEntryV3{})
 	s.mu.Unlock()
 	if err := s.flusher.flushOnceInternal(false); err != nil {
 		t.Fatal(err)

@@ -27,7 +27,7 @@ func (l *chunkLayerImpl) persistCapturedMapV3(versions map[uint64]uint64) {
 	}
 	var clear []uint64
 	for idx, version := range versions {
-		if idx < uint64(len(v.mapEntries)) && v.mapEntries[idx].Unknown && l.chunkVersion(idx) == version {
+		if idx < uint64(v.mapEntries.len()) && v.mapEntries.at(int(idx)).Unknown && l.chunkVersion(idx) == version {
 			clear = append(clear, idx)
 		}
 	}
@@ -37,18 +37,14 @@ func (l *chunkLayerImpl) persistCapturedMapV3(versions map[uint64]uint64) {
 			return
 		}
 		for _, idx := range clear {
-			v.mapEntries[idx].Unknown = false
+			e := v.mapEntries.at(int(idx))
+			e.Unknown = false
+			v.mapEntries.set(int(idx), e)
 		}
 	}
 	v.pub.descMu.Lock()
 	cp := v.pub.cur.CheckpointLSN
-	need := false
-	for i, e := range v.mapEntries {
-		if e != v.pub.mapCurrent.entries.at(i) {
-			need = true
-			break
-		}
-	}
+	need := v.mapEntries.view.entries.root != v.pub.mapCurrent.entries.root
 	v.pub.descMu.Unlock()
 	s.mu.Unlock()
 	if !need {

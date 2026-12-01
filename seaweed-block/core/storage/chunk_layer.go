@@ -154,7 +154,7 @@ type chunkLayerImpl struct {
 	// captured version and hash, no bytes): the record's Commit for them
 	// waits for the settlement that finds the proposal landed.
 	pendingCaptured []capturedChunk
-	pendingCut     chunkCutResult
+	pendingCut      chunkCutResult
 	// pendingBase is the version the unresolved CAS expected. While HEAD is
 	// still at it, that CAS may still land, so a read alone never settles it.
 	pendingBase chunkHeadVersion
@@ -531,7 +531,8 @@ func (l *chunkLayerImpl) recoveredLocked(sh *chunkRecordShadow) {
 	for idx := range wal {
 		changed[idx] = true
 	}
-	for idx, e := range l.s.v3.mapEntries {
+	for idx := 0; idx < l.s.v3.mapEntries.len(); idx++ {
+		e := l.s.v3.mapEntries.at(idx)
 		if e.LSN > base {
 			changed[uint64(idx)] = true
 		}
@@ -610,7 +611,8 @@ func (l *chunkLayerImpl) captureCandidates() map[uint64]bool {
 		l.addOwnCandidatesLocked(out)
 		l.stMu.Unlock()
 		l.s.mu.RLock()
-		for idx, e := range l.s.v3.mapEntries {
+		for idx := 0; idx < l.s.v3.mapEntries.len(); idx++ {
+			e := l.s.v3.mapEntries.at(idx)
 			i := uint64(idx)
 			if !absent[i] && ((e.Unknown && !filled[i]) || e.LSN > base) {
 				out[i] = true
@@ -2031,7 +2033,7 @@ func (l *chunkLayerImpl) stage(ctx context.Context, st *chunkCutStats, spillCap 
 		l.s.mu.RLock()
 
 		for idx := range need {
-			recent[idx] = l.s.v3.mapEntries[idx].LSN
+			recent[idx] = l.s.v3.mapEntries.at(int(idx)).LSN
 		}
 
 		l.s.mu.RUnlock()

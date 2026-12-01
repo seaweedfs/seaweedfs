@@ -370,6 +370,9 @@ func (m *chunkLSNMapV3) Prepare(g, C uint64, entries []chunkLSNEntryV3, prior *c
 // scheduler is introduced. A candidate known never to reach a slot is
 // released (abandonCandidateV3); an uncertain one stays pinned until reopen.
 func (m *chunkLSNMapV3) prepareNextV3(C uint64, entries []chunkLSNEntryV3, prior *chunkMapCandidateV3) (*chunkMapCandidateV3, error) {
+	return m.prepareNextEntriesV3(C, flatMapEntries(entries), prior)
+}
+func (m *chunkLSNMapV3) prepareNextEntriesV3(C uint64, entries mapEntrySource, prior *chunkMapCandidateV3) (*chunkMapCandidateV3, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.failed != nil {
@@ -378,9 +381,12 @@ func (m *chunkLSNMapV3) prepareNextV3(C uint64, entries []chunkLSNEntryV3, prior
 	if m.lastGeneration >= counterMaxV3 {
 		return nil, ErrCounterExhausted
 	}
-	return m.prepareLockedV3(m.lastGeneration+1, C, entries, prior)
+	return m.prepareEntriesLockedV3(m.lastGeneration+1, C, entries, prior)
 }
 func (m *chunkLSNMapV3) prepareLockedV3(g, C uint64, entries []chunkLSNEntryV3, prior *chunkMapCandidateV3, formats ...coverageMapPreparation) (out *chunkMapCandidateV3, err error) {
+	return m.prepareEntriesLockedV3(g, C, flatMapEntries(entries), prior, formats...)
+}
+func (m *chunkLSNMapV3) prepareEntriesLockedV3(g, C uint64, entries mapEntrySource, prior *chunkMapCandidateV3, formats ...coverageMapPreparation) (out *chunkMapCandidateV3, err error) {
 	if m.failed != nil {
 		return nil, m.failed
 	}
@@ -401,17 +407,20 @@ func (m *chunkLSNMapV3) prepareLockedV3(g, C uint64, entries []chunkLSNEntryV3, 
 	if g > counterMaxV3 || C > counterMaxV3 {
 		return nil, ErrCounterExhausted
 	}
-	if uint64(len(entries)) != s.chunks || g == 0 || g <= m.lastGeneration {
+	if uint64(entries.len()) != s.chunks || g == 0 || g <= m.lastGeneration {
 		return nil, ErrMapInvalid
 	}
 	if prior != nil && (prior.owner != m || prior.generation >= g) {
 		return nil, ErrMapInvalid
 	}
-	// Validate every entry before any I/O.
-	for _, v := range entries {
-		if v.LSN > counterMaxV3 {
-			return nil, ErrCounterExhausted
-		}
+	previous := mapEntrySnapshot{}
+	if prior != nil {
+		previous = prior.entries
+	}
+	// Untrusted flat inputs validate every entry. An immutable snapshot only
+	// validates pages that differ from its already validated prior.
+	if err := entries.validate(previous); err != nil {
+		return nil, err
 	}
 	info, e := m.fd.Stat()
 	if e != nil {
@@ -491,10 +500,10 @@ func (m *chunkLSNMapV3) prepareLockedV3(g, C uint64, entries []chunkLSNEntryV3, 
 	refs := make([]mapPageRefV3, s.pages)
 	for j := uint64(0); j < s.pages; j++ {
 		start, end := mapPageEntrySpanV3(identity, m.chunkBlocks, j, s.chunks)
-		same := prior != nil && prior.formatID() == identity.MapFormatID && prior.entries.len() == len(entries)
+		same := prior != nil && prior.formatID() == identity.MapFormatID && prior.entries.len() == entries.len()
 		if same {
 			for i := start; i < end; i++ {
-				if prior.entries.at(int(i)) != entries[i] {
+				if prior.entries.at(int(i)) != entries.at(int(i)) {
 					same = false
 					break
 				}
@@ -510,9 +519,15 @@ func (m *chunkLSNMapV3) prepareLockedV3(g, C uint64, entries []chunkLSNEntryV3, 
 		var p []byte
 		var e error
 		if identity.MapFormatID == mapFormatIDCoverage {
-			p, e = encodeCoverageMapPageV3(identity, g, j, m.chunkBlocks, entries, zeroPosition)
+			p, e = encodeCoverageMapPageSourceV3(identity, g, j, m.chunkBlocks, entries, zeroPosition)
 		} else {
-			p, e = encodeMapPageV3(identity, g, j, entries[start:end])
+			if flat, ok := entries.(flatMapEntries); ok {
+				p, e = encodeMapPageV3(identity, g, j, flat[start:end])
+			} else {
+				values := make([]chunkLSNEntryV3, end-start)
+				entries.copyInto(values, int(start))
+				p, e = encodeMapPageV3(identity, g, j, values)
+			}
 		}
 		if e != nil {
 			return nil, e
@@ -550,11 +565,7 @@ func (m *chunkLSNMapV3) prepareLockedV3(g, C uint64, entries []chunkLSNEntryV3, 
 		return nil, e
 	}
 	m.lastGeneration = g
-	previous := mapEntrySnapshot{}
-	if prior != nil {
-		previous = prior.entries
-	}
-	out = &chunkMapCandidateV3{owner: m, generation: g, covered: C, rootOffset: at, hash: mapDigestV3(mapRootDomainV3, root[:s.raw-32]), format: identity.MapFormatID, zeroPosition: zeroPosition, refs: refs, entries: snapshotMapEntries(entries, previous)}
+	out = &chunkMapCandidateV3{owner: m, generation: g, covered: C, rootOffset: at, hash: mapDigestV3(mapRootDomainV3, root[:s.raw-32]), format: identity.MapFormatID, zeroPosition: zeroPosition, refs: refs, entries: entries.snapshot(previous)}
 	// The candidate is live (in flight) until a publication names it or
 	// supersedes it.
 	x := rootExtentsV3(at, s.aligned, refs)

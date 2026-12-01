@@ -8,14 +8,73 @@ const mapEntryBranchBits = 6
 const mapEntryFanout = 1 << mapEntryBranchBits
 
 type mapEntryNode struct {
-	children *[mapEntryFanout]*mapEntryNode
-	values   []chunkLSNEntryV3
+	children   *[mapEntryFanout]*mapEntryNode
+	values     []chunkLSNEntryV3
+	owner      *mapEntryOwner
+	generation uint64
 }
 
 type mapEntrySnapshot struct {
-	root  *mapEntryNode
-	count int
-	depth uint
+	root         *mapEntryNode
+	count        int
+	depth        uint
+	visitedPages uint64 // work performed while capturing this snapshot
+}
+
+// Raw slice callers require full input validation. The owned store supplies
+// an immutable snapshot, so validated prior pages can be reused directly.
+type mapEntryReader interface {
+	len() int
+	at(int) chunkLSNEntryV3
+}
+type mapEntrySource interface {
+	mapEntryReader
+	copyInto([]chunkLSNEntryV3, int)
+	validate(mapEntrySnapshot) error
+	snapshot(mapEntrySnapshot) mapEntrySnapshot
+}
+
+type flatMapEntries []chunkLSNEntryV3
+
+func (s flatMapEntries) len() int                                  { return len(s) }
+func (s flatMapEntries) at(i int) chunkLSNEntryV3                  { return s[i] }
+func (s flatMapEntries) copyInto(dst []chunkLSNEntryV3, start int) { copy(dst, s[start:]) }
+func (s flatMapEntries) snapshot(prior mapEntrySnapshot) mapEntrySnapshot {
+	return snapshotMapEntries(s, prior)
+}
+func (s flatMapEntries) validate(mapEntrySnapshot) error {
+	for _, value := range s {
+		if value.LSN > counterMaxV3 {
+			return ErrCounterExhausted
+		}
+	}
+	return nil
+}
+func (s mapEntrySnapshot) snapshot(mapEntrySnapshot) mapEntrySnapshot { return s }
+func (s mapEntrySnapshot) validate(prior mapEntrySnapshot) error {
+	var check func(*mapEntryNode, *mapEntryNode, uint) error
+	check = func(n, old *mapEntryNode, depth uint) error {
+		if n == nil || n == old {
+			return nil
+		}
+		if depth == 0 {
+			return flatMapEntries(n.values).validate(mapEntrySnapshot{})
+		}
+		for i, child := range n.children {
+			var before *mapEntryNode
+			if old != nil && old.children != nil {
+				before = old.children[i]
+			}
+			if err := check(child, before, depth-1); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	if prior.count != s.count || prior.depth != s.depth {
+		prior = mapEntrySnapshot{}
+	}
+	return check(s.root, prior.root, s.depth)
 }
 
 func (s mapEntrySnapshot) len() int { return s.count }
@@ -50,6 +109,7 @@ func replaceMapEntryLeaf(n *mapEntryNode, depth uint, page int, values []chunkLS
 
 func snapshotMapEntries(entries []chunkLSNEntryV3, prior mapEntrySnapshot) mapEntrySnapshot {
 	s := prior
+	s.visitedPages = 0
 	if prior.count != len(entries) {
 		s = mapEntrySnapshot{count: len(entries)}
 		pages := (len(entries) + mapEntryLeafSize - 1) / mapEntryLeafSize
@@ -60,6 +120,7 @@ func snapshotMapEntries(entries []chunkLSNEntryV3, prior mapEntrySnapshot) mapEn
 	for start := 0; start < len(entries); start += mapEntryLeafSize {
 		end := min(start+mapEntryLeafSize, len(entries))
 		page := start / mapEntryLeafSize
+		s.visitedPages++
 		old := s.leaf(page)
 		same := old != nil && len(old.values) == end-start
 		if same {

@@ -1,10 +1,56 @@
 package storage
 
 import (
+	"bytes"
+	"context"
 	"path/filepath"
 	"runtime"
 	"testing"
 )
+
+func TestOwnedMapPreparationDoesNotCopyTheLiveEntryVector(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "store")
+	// One 64-MiB store with one-block chunks gives a large entry vector
+	// without allocating a TiB-sized data file on the test host.
+	s, err := createMappedWALStoreV3ForTest(path, 16384, 4096, v3TestWAL, WModeStrict, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.DisableAutoFlushForRecoveryTest()
+	t.Cleanup(func() { _ = s.Close() })
+	s.HoldExtentDrainUntilChunkLayer()
+	if _, err := s.Recover(); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.InitializeChunkCoverage(context.Background(), 1, func(uint64, uint64) (ChunkCoverageSeed, error) {
+		return ChunkCoverageSeed{}, nil
+	}, coverageNoPages); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Write(0, blk(0x51)); err != nil {
+		t.Fatal(err)
+	}
+	runtime.GC()
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	prepared, err := s.prepareOwnedMapCheckpointV3(0)
+	runtime.ReadMemStats(&after)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer prepared.abandonV3()
+	if prepared.candidate.entries.at(0).LSN != 1 || !prepared.candidate.entries.at(0).Local.has(0) {
+		t.Fatal("owned capture lost the appended entry")
+	}
+	const bound = 128 << 10
+	t.Logf("owned preparation allocated %d bytes", after.TotalAlloc-before.TotalAlloc)
+	if allocated := after.TotalAlloc - before.TotalAlloc; allocated > bound {
+		t.Fatalf("owned one-page preparation allocated %d bytes; %d excludes the full live entry vector", allocated, bound)
+	}
+	if prepared.entryCapturePages > 1 {
+		t.Fatalf("one changed entry page visited %d live entry pages during capture", prepared.entryCapturePages)
+	}
+}
 
 // This allocation bound is deliberately loose: one changed leaf and its
 // bounded-fanout ancestors fit well below it, whereas copying the 1-TiB
@@ -106,5 +152,98 @@ func TestChunkMapEntrySnapshotsKeepOldValuesAcrossPageBoundaries(t *testing.T) {
 		if next.entries.at(i).Local.has(0) != (want != 0) || loaded[i].Local.has(0) != (want != 0) {
 			t.Fatalf("snapshot/disk entry %d lost local bit", i)
 		}
+	}
+}
+
+// Capture, abandon and publication must never retire a later memory version.
+func TestOwnedMapCandidatesFreezeCapturedVersions(t *testing.T) {
+	s, path := newMappedCheckpointStoreV3(t)
+	s.HoldExtentDrainUntilChunkLayer()
+	if _, err := s.Recover(); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.InitializeChunkCoverage(context.Background(), 1, func(uint64, uint64) (ChunkCoverageSeed, error) { return ChunkCoverageSeed{}, nil }, coverageNoPages); err != nil {
+		t.Fatal(err)
+	}
+	write := func(lba uint32, value byte) {
+		t.Helper()
+		if _, err := s.Write(lba, blk(value)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	prepare := func() *preparedMapPublicationV3 {
+		t.Helper()
+		p, err := s.prepareOwnedMapCheckpointV3(0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(p.abandonV3)
+		return p
+	}
+	check := func(p *preparedMapPublicationV3, position uint64, last uint64) {
+		t.Helper()
+		e := p.candidate.entries.at(0)
+		if e.LSN != position || !e.Local.has(last) || e.Local.has(last+1) {
+			t.Fatalf("candidate changed: pos=%d last=%d entry=%+v", position, last, e)
+		}
+	}
+	write(0, 0x51)
+	abandoned := prepare()
+	write(1, 0x52)
+	check(abandoned, 1, 0)
+	abandoned.abandonV3()
+	selected := prepare()
+	check(selected, 2, 1)
+	if _, err := s.v3.pub.publishMapV3(&s.mu, nil, selected, nil); err != nil {
+		t.Fatal(err)
+	}
+	write(2, 0x53)
+	held := prepare()
+	write(3, 0x54)
+	check(held, 3, 2)
+	if _, err := s.v3.pub.publishMapV3(&s.mu, nil, held, nil); err != nil {
+		t.Fatal(err)
+	}
+	latest := prepare()
+	check(latest, 4, 3)
+	if _, err := s.v3.pub.publishMapV3(&s.mu, nil, latest, nil); err != nil {
+		t.Fatal(err)
+	}
+	crashRecoveryHardeningStore(t, s)
+	s.mu.Lock()
+	s.closed = true
+	s.mu.Unlock()
+	r, err := openWALStoreV3ForTest(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.DisableAutoFlushForRecoveryTest()
+	r.HoldExtentDrainUntilChunkLayer()
+	t.Cleanup(func() { _ = r.Close() })
+	if _, err := r.Recover(); err != nil {
+		t.Fatal(err)
+	}
+	for lba := uint32(0); lba < 4; lba++ {
+		if got := readV3(t, r, lba); !bytes.Equal(got, blk(0x51+byte(lba))) {
+			t.Fatalf("replay lost bytes at %d", lba)
+		}
+	}
+	// Recovery creates a new mutable owner; it cannot alter the retired snapshots.
+	if _, err := r.Write(4, blk(0x55)); err != nil {
+		t.Fatal(err)
+	}
+	check(latest, 4, 3)
+}
+
+func TestMapEntryOwnerRolloverKeepsOldSnapshots(t *testing.T) {
+	values := make([]chunkLSNEntryV3, 257)
+	b := newMapEntryBuilder(snapshotMapEntries(values, mapEntrySnapshot{}))
+	b.owner.generation = ^uint64(0)
+	old := b.capture()
+	b.set(128, chunkLSNEntryV3{LSN: 1})
+	next := b.capture()
+	b.set(128, chunkLSNEntryV3{LSN: 2})
+	if old.at(128).LSN != 0 || next.at(128).LSN != 1 || b.entries.at(128).LSN != 2 {
+		t.Fatal("owner rollover changed a frozen page")
 	}
 }

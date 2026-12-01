@@ -10,11 +10,12 @@ import (
 func BenchmarkChunkRecencyMaxVolumeDefaultChunk(b *testing.B) {
 	const count = 1 << 22 // ceil((16 TiB - 4 KiB) / 4 MiB)
 	candidates := make(map[uint64]bool, count)
-	s := &WALStore{v3: &walStoreV3State{mapEntries: make([]chunkLSNEntryV3, count), mapProof: newMapProofEpochV3()}}
+	entries := make([]chunkLSNEntryV3, count)
 	for i := uint64(0); i < count; i++ {
 		candidates[i] = true
-		s.v3.mapEntries[i].LSN = i + 1
+		entries[i].LSN = i + 1
 	}
+	s := &WALStore{v3: &walStoreV3State{mapEntries: newLiveMapEntries(entries, snapshotMapEntries(entries, mapEntrySnapshot{})), mapProof: newMapProofEpochV3()}}
 	l := &chunkLayerImpl{s: s}
 	b.ReportAllocs()
 	b.ResetTimer()
@@ -28,7 +29,7 @@ func BenchmarkChunkRecencyMaxVolumeDefaultChunk(b *testing.B) {
 	}
 }
 func TestChunkRecencyIncludesStoreLockWait(t *testing.T) {
-	s := &WALStore{v3: &walStoreV3State{mapEntries: []chunkLSNEntryV3{{LSN: 7}}, mapProof: newMapProofEpochV3()}}
+	s := &WALStore{v3: &walStoreV3State{mapEntries: newLiveMapEntries([]chunkLSNEntryV3{{LSN: 7}}, snapshotMapEntries([]chunkLSNEntryV3{{LSN: 7}}, mapEntrySnapshot{})), mapProof: newMapProofEpochV3()}}
 	l := &chunkLayerImpl{s: s}
 	candidates := map[uint64]bool{0: true}
 	s.mu.Lock()

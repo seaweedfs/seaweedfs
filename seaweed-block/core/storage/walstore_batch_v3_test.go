@@ -236,7 +236,7 @@ func TestWALStoreV3BatchRecordsMapCoverage(t *testing.T) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	for c, want := range map[int]uint64{1: 4, 2: 8} {
-		if got := s.v3.mapEntries[c].LSN; got < want {
+		if got := s.v3.mapEntries.at(int(c)).LSN; got < want {
 			t.Fatalf("chunk %d map LSN %d, want >= %d", c, got, want)
 		}
 	}

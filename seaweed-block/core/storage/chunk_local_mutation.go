@@ -67,9 +67,9 @@ func (s *WALStore) publishChunksLocal(chunks []uint64, all bool) error {
 		return ErrChunkCoverageUnavailable
 	}
 	for _, chunk := range chunks {
-		if chunk >= uint64(len(v.mapEntries)) {
+		if chunk >= uint64(v.mapEntries.len()) {
 			s.mu.Unlock()
-			return &ChunkCoverageRangeError{Chunk: chunk, Chunks: uint64(len(v.mapEntries))}
+			return &ChunkCoverageRangeError{Chunk: chunk, Chunks: uint64(v.mapEntries.len())}
 		}
 	}
 	if d.BaseState != BaseNone {
@@ -87,7 +87,9 @@ func (s *WALStore) publishChunksLocal(chunks []uint64, all bool) error {
 			blocks := min(cb, s.sb.VolumeSize/uint64(s.sb.BlockSize)-chunk*cb)
 			bits = &chunkLocalBits{blocks: blocks, all: true}
 		}
-		v.mapEntries[chunk].Local = bits
+		e := v.mapEntries.at(int(chunk))
+		e.Local = bits
+		v.mapEntries.set(int(chunk), e)
 	}
 	proof := v.mapProof.snapshotV3()
 	recoveryGen := v.recoverGen.Load()

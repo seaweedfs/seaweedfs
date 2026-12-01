@@ -364,7 +364,7 @@ func TestChunkMapExtentsV3UncertainCandidateStaysPinned(t *testing.T) {
 	m := s.v3.ownedMap
 	unc := prepared.candidate
 	for i := 0; i < 5; i++ { // admitted prepares after the failure
-		if _, err := m.prepareNextV3(cp, append([]chunkLSNEntryV3(nil), s.v3.mapEntries...), unc); err != nil {
+		if _, err := m.prepareNextV3(cp, s.v3.mapEntries.all(), unc); err != nil {
 			t.Fatalf("admitted prepare %d: %v", i, err)
 		}
 	}
@@ -440,7 +440,7 @@ func TestChunkMapExtentsV3ProofStalePreparesStayBounded(t *testing.T) {
 	g := s.v3.pub.current().MapGeneration
 	for i := 0; i < 150; i++ {
 		g += 1000
-		entries := append([]chunkLSNEntryV3(nil), s.v3.mapEntries...)
+		entries := s.v3.mapEntries.all()
 		_, err := prepareMapPublicationV3(m, s.v3.mapProof, g, cp, entries, nil)
 		var reason mapCoverageRefusal
 		if !errors.Is(err, ErrMapCoverageStale) || !errors.As(err, &reason) || reason != "proof_changed_during_prepare" {
@@ -494,7 +494,7 @@ func TestChunkMapExtentsV3DurableButRefusedPublicationStaysPinned(t *testing.T) 
 	s.v3.pub.io.fsync = orig
 	m := s.v3.ownedMap
 	for i := 0; i < 10; i++ { // an already admitted preparer keeps going
-		entries := append([]chunkLSNEntryV3(nil), s.v3.mapEntries...)
+		entries := s.v3.mapEntries.all()
 		entries[0].LSN += uint64(i + 1)
 		if _, err := m.prepareNextV3(cp, entries, prepared.candidate); err != nil {
 			t.Fatalf("admitted prepare %d: %v", i, err)

@@ -148,8 +148,11 @@ func coverageByte(e chunkLSNEntryV3, offset uint64) byte {
 	return out
 }
 func encodeCoverageMapPageV3(d descriptorV3, g, page, cb uint64, entries []chunkLSNEntryV3, zeroPosition uint64) ([]byte, error) {
+	return encodeCoverageMapPageSourceV3(d, g, page, cb, flatMapEntries(entries), zeroPosition)
+}
+func encodeCoverageMapPageSourceV3(d descriptorV3, g, page, cb uint64, entries mapEntrySource, zeroPosition uint64) ([]byte, error) {
 	shape, err := mapShapeForV3(d, cb)
-	if err != nil || g == 0 || g > counterMaxV3 || page >= shape.pages || uint64(len(entries)) != shape.chunks {
+	if err != nil || g == 0 || g > counterMaxV3 || page >= shape.pages || uint64(entries.len()) != shape.chunks {
 		return nil, ErrMapInvalid
 	}
 	width, _ := coverageEntryBytes(cb)
@@ -165,7 +168,7 @@ func encodeCoverageMapPageV3(d descriptorV3, g, page, cb uint64, entries []chunk
 	le.PutUint32(b[56:], uint32(end-start))
 	zero := true
 	for at := start; at < end; at++ {
-		e := entries[at/width]
+		e := entries.at(int(at / width))
 		if e.Local == nil {
 			return nil, ErrChunkCoverageUnavailable
 		}
