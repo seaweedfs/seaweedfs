@@ -233,6 +233,11 @@ func TestStatusServer_ChunkErrorBodyIsTyped(t *testing.T) {
 		{errors.Join(storage.ErrCutCOWAborted, storage.ErrChunkCASOutcomeUnknown, storage.ErrChunkRemoteUnavailable), "outcome_unknown", 503, true},
 		{errors.Join(storage.ErrCutCOWAborted, storage.ErrChunkLayerFenced, storage.ErrChunkRemoteUnavailable), "fenced", 409, false},
 		{fmt.Errorf("x: %w", storage.ErrChunkRemoteUnavailable), "remote_unavailable", 503, true},
+		// A full chunk store, as a cut's upload reports it (joined with the
+		// unavailable cause every upload failure carries).
+		{fmt.Errorf("x: %w", storage.ErrChunkRemoteFull), "remote_full", 503, true},
+		{errors.Join(storage.ErrChunkRemoteUnavailable, errors.New("storage: cut upload failed"), fmt.Errorf("%w: chunkstore: assign", storage.ErrChunkRemoteFull)), "remote_full", 503, true},
+		{errors.Join(storage.ErrCutCOWAborted, storage.ErrChunkRemoteFull), "cut_aborted", 503, true},
 		{fmt.Errorf("x: %w", storage.ErrChunkLayerClosed), "closing", 503, false},
 		{errors.Join(storage.ErrCutCOWAborted, storage.ErrChunkLayerClosed, storage.ErrChunkRemoteUnavailable, context.Canceled), "closing", 503, false},
 		{errors.Join(storage.ErrCutCOWAborted, storage.ErrChunkLayerDetached, storage.ErrChunkRemoteUnavailable, context.Canceled), "closing", 409, false},

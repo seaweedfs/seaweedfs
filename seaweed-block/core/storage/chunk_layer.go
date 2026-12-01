@@ -154,7 +154,7 @@ type chunkLayerImpl struct {
 	// captured version and hash, no bytes): the record's Commit for them
 	// waits for the settlement that finds the proposal landed.
 	pendingCaptured []capturedChunk
-	pendingCut     chunkCutResult
+	pendingCut      chunkCutResult
 	// pendingBase is the version the unresolved CAS expected. While HEAD is
 	// still at it, that CAS may still land, so a read alone never settles it.
 	pendingBase chunkHeadVersion
@@ -1909,6 +1909,7 @@ func (l *chunkLayerImpl) recordCut(r chunkCutResult, st chunkCutStats, err error
 		reason = "detached"
 	default:
 		l.stats.CutsFailed++
+		l.noteCutFailureLocked(err, abortReason)
 	}
 	if reason != "" {
 		if l.stats.CutsRefused == nil {
@@ -1919,15 +1920,61 @@ func (l *chunkLayerImpl) recordCut(r chunkCutResult, st chunkCutStats, err error
 	if err == nil {
 		l.stats.LastCut, l.stats.LastCutH, l.stats.LastCutNs = st, r.H, time.Now().UnixNano()
 		l.stats.CutSeq++
+		if l.stats.LastCutFailure != nil {
+			log.Printf("level=INFO storage: cuts succeed again after %d failure(s) with code %s", l.stats.LastCutFailure.Repeats, l.stats.LastCutFailure.Code)
+			l.stats.LastCutFailure = nil
+		}
 	}
 	if st.BarrierOverBound {
 		l.stats.BarrierOverBound++
 	}
 }
 
+// noteCutFailureLocked records a failed cut in LastCutFailure and logs
+// one WARN each time the failure's code changes (not one per retry).
+// Caller holds stMu.
+func (l *chunkLayerImpl) noteCutFailureLocked(err error, abortReason string) {
+	code := cutFailureCode(err, abortReason)
+	cause := ""
+	if err != nil {
+		cause = err.Error()
+	}
+	if len(cause) > chunkCutFailureCauseMax {
+		cause = cause[:chunkCutFailureCauseMax]
+	}
+	prev := l.stats.LastCutFailure
+	f := &ChunkCutFailure{Code: code, Cause: cause, Ns: time.Now().UnixNano(), Repeats: 1}
+	if prev != nil && prev.Code == code {
+		f.Repeats = prev.Repeats + 1
+	} else {
+		log.Printf("level=WARN storage: cuts failing: code=%s cause=%q", code, cause)
+	}
+	l.stats.LastCutFailure = f
+}
+
+// cutFailureCode names a failed cut's cause for status: a full chunk store
+// first, then an unreachable one, then a local abort's reason.
+func cutFailureCode(err error, abortReason string) string {
+	switch {
+	case errors.Is(err, errChunkRemoteFull):
+		return "remote_full"
+	case abortReason != "" && abortReason != "upload":
+		return abortReason
+	case errors.Is(err, errChunkRemoteUnavailable):
+		return "remote_unavailable"
+	case abortReason != "":
+		return abortReason
+	}
+	return "cut_failed"
+}
+
 func (l *chunkLayerImpl) Stats() chunkLayerStats {
 	l.stMu.Lock()
 	out := l.stats
+	if f := l.stats.LastCutFailure; f != nil {
+		failure := *f
+		out.LastCutFailure = &failure
+	}
 	if l.currentCut != nil {
 		current := *l.currentCut
 		out.CurrentCut = &current

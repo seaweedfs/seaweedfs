@@ -130,8 +130,10 @@ than one 5-minute request is retried by the schedule.
 prove a new failure, so read the holder's log. Off the host: `not checked here: run on <server_id>`. On a
 local-engine volume: `not applicable: no chunk store`.
 
-**Fix:** a retryable code (`remote_unavailable`) clears when SeaweedFS answers again; keep free capacity in
-SeaweedFS. `remote_unavailable` also follows a request that ran out of its own 5-minute bound while SeaweedFS was
+**Fix:** the holder's `Chunk.Stats.LastCutFailure` names the last failed cut, whatever requested it, with its `Code`
+and `Cause`; the holder logs one `cuts failing` WARN each time the code changes. `remote_full`: SeaweedFS has no
+writable volume and no free volume slot; add capacity (see [size a host](operator-guide.md#size-a-host)), and cuts
+resume on their next retry. A retryable `remote_unavailable` clears when SeaweedFS answers again. `remote_unavailable` also follows a request that ran out of its own 5-minute bound while SeaweedFS was
 still answering (a long first cut); rerun it: the work already done is kept. See [recovery point and sync policy](operator-guide.md#recovery-point-and-sync-policy).
 
 ## volume.cleaning

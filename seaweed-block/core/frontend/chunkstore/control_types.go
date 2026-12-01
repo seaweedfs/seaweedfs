@@ -49,6 +49,7 @@ const (
 	CodeGeometryMismatch  = "geometry_mismatch"
 	CodeDeadlineExceeded  = "deadline_exceeded"
 	CodeRemoteUnavailable = "remote_unavailable"
+	CodeRemoteFull        = "remote_full" // the chunk store has no space; retry after adding capacity
 	CodeOutcomeUnknown    = "outcome_unknown"
 	CodeInvalidLabel      = "invalid_label"
 )

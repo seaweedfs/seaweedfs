@@ -363,6 +363,10 @@ func chunkErrorCode(err error) (int, string, bool) {
 	// a remote outage. Keep authority and uncertain-publication precedence.
 	case errors.Is(err, storage.ErrCutCOWAborted):
 		return http.StatusServiceUnavailable, "cut_aborted", true
+	// A full store is a remote failure of its own: retrying helps only
+	// after capacity is added, so it is told apart from an unreachable one.
+	case errors.Is(err, storage.ErrChunkRemoteFull):
+		return http.StatusServiceUnavailable, chunkstore.CodeRemoteFull, true
 	case errors.Is(err, storage.ErrChunkRemoteUnavailable):
 		return http.StatusServiceUnavailable, chunkstore.CodeRemoteUnavailable, true
 	case errors.Is(err, durable.ErrNotChunkVolume), errors.Is(err, durable.ErrVolumeNotOpen):
@@ -394,7 +398,7 @@ func catalogStatus(code string) int {
 		return http.StatusBadRequest
 	case chunkstore.CodeSnapshotNotFound:
 		return http.StatusNotFound
-	case chunkstore.CodeDeadlineExceeded, chunkstore.CodeRemoteUnavailable, chunkstore.CodeOutcomeUnknown:
+	case chunkstore.CodeDeadlineExceeded, chunkstore.CodeRemoteUnavailable, chunkstore.CodeRemoteFull, chunkstore.CodeOutcomeUnknown:
 		return http.StatusServiceUnavailable
 	default: // snapshot_exists, snapshot_deleting, target_exists, geometry_mismatch, fork_incomplete, not_chunk_volume
 		return http.StatusConflict
