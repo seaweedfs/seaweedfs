@@ -123,6 +123,26 @@ func (m *Market) AddConsumerInstance(consumer *ConsumerGroupInstance) error {
 	return nil
 }
 
+// AddConsumerInstanceWithLimit registers consumer and applies maxPartitionCount
+// in one operation under m.mu. If the id is already tracked, the tracked
+// instance's limit is updated instead, so overlapping joins that reuse an
+// instance id keep the latest requested limit on the instance the market uses.
+func (m *Market) AddConsumerInstanceWithLimit(consumer *ConsumerGroupInstance, maxPartitionCount int32) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if existing, exists := m.consumerInstances[consumer.InstanceId]; exists {
+		existing.MaxPartitionCount = maxPartitionCount
+		return errors.New("consumer instance already exists")
+	}
+
+	consumer.MaxPartitionCount = maxPartitionCount
+	m.consumerInstances[consumer.InstanceId] = consumer
+	m.requestBalance()
+
+	return nil
+}
+
 func (m *Market) RemoveConsumerInstance(consumerId ConsumerGroupInstanceId) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -210,6 +230,10 @@ func (m *Market) loopBalanceLoad() {
 				// or a stalled subscriber would freeze Add/Remove/Confirm. stopChan
 				// lets shutdown interrupt a send blocked on a full AdjustmentChan.
 				for _, adjustment := range adjustments {
+					// Stamp at publication, not creation: time spent blocked on
+					// earlier sends must not age the unsent tail past the TTL, or
+					// the next pass would expire it and reassign its partition.
+					adjustment.ts = time.Now()
 					select {
 					case m.AdjustmentChan <- adjustment:
 					case <-m.stopChan:
@@ -382,15 +406,6 @@ func (m *Market) confirmAssignPartition(partition topic.Partition, consumerInsta
 	partitionSlot.AssignedTo = consumerInstance
 	consumerInstance.AssignedPartitions = append(consumerInstance.AssignedPartitions, partition)
 
-}
-
-func (m *Market) SetMaxPartitionCount(consumerId ConsumerGroupInstanceId, maxPartitionCount int32) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	if consumer, exists := m.consumerInstances[consumerId]; exists {
-		consumer.MaxPartitionCount = maxPartitionCount
-	}
 }
 
 func (m *Market) Status() {

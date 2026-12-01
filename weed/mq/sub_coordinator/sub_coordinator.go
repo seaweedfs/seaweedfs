@@ -73,8 +73,7 @@ func (c *SubCoordinator) AddSubscriber(initMessage *mq_pb.SubscriberToSubCoordin
 			cgi, _ = cg.ConsumerGroupInstances.Get(initMessage.ConsumerGroupInstanceId)
 		}
 	}
-	cg.Market.AddConsumerInstance(cgi)
-	cg.Market.SetMaxPartitionCount(ConsumerGroupInstanceId(initMessage.ConsumerGroupInstanceId), initMessage.MaxPartitionCount)
+	cg.Market.AddConsumerInstanceWithLimit(cgi, initMessage.MaxPartitionCount)
 	return cg, cgi, nil
 }
 

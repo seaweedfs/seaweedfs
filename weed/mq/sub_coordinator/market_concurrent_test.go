@@ -98,17 +98,33 @@ func TestMarketUnassignWithInflightAssigns(t *testing.T) {
 
 	market.AddConsumerInstance(&ConsumerGroupInstance{InstanceId: "big", MaxPartitionCount: 10})
 	market.AddConsumerInstance(&ConsumerGroupInstance{InstanceId: "small", MaxPartitionCount: 1})
-	// One balance pass issues assigns for all six partitions: five to "big",
-	// one to "small". None of them are confirmed, so they stay inflight.
-	time.Sleep(800 * time.Millisecond)
 
-	// Churn "small" to request another balance pass while the assigns to
-	// "big" are still inflight and "big" holds no confirmed partitions.
-	market.RemoveConsumerInstance("small")
-	market.AddConsumerInstance(&ConsumerGroupInstance{InstanceId: "small", MaxPartitionCount: 1})
-	time.Sleep(800 * time.Millisecond)
+	// Receive the first pass's six assigns without confirming them, so they
+	// stay inflight: five to "big", one to "small", neither holds a confirmed
+	// partition. Receiving them proves the pass ran and fixes the inflight
+	// state, instead of guessing with a sleep.
+	for i := 0; i < len(sixPartitions); i++ {
+		select {
+		case <-market.AdjustmentChan:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for the first balance pass")
+		}
+	}
 
+	// Stop the loop so the direct call below cannot race its TTL cleanup.
 	market.ShutdownMarket()
+
+	// "big"'s load counts five inflight assigns but it holds no confirmed
+	// partition, so the unassign count must be capped at
+	// len(AssignedPartitions)==0. Without the cap, adjustBusyConsumers indexes
+	// the empty slice and panics.
+	market.mu.Lock()
+	averageLoad := market.findAverageLoad()
+	adjustments := market.adjustBusyConsumers(averageLoad)
+	market.mu.Unlock()
+	if len(adjustments) != 0 {
+		t.Fatalf("expected no unassignment from a consumer holding no confirmed partitions, got %d", len(adjustments))
+	}
 }
 
 // TestMarketBalanceDoesNotHoldLockWhileSending guards the balance loop against
