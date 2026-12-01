@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"github.com/seaweedfs/seaweed-block/core/rpc/control"
 	"google.golang.org/grpc"
@@ -12,6 +13,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -624,4 +626,142 @@ func bundleOccurrences(t *testing.T, bundle, secret string) int {
 		t.Fatal(err)
 	}
 	return n
+}
+
+// collectUnproven runs log.collect over a small opaque log that repeats
+// secret and the given extra arguments, and checks the bundle holds only its
+// manifest, marked not proven, and no byte carrying secret.
+func collectUnproven(t *testing.T, secret string, extra string) (stdout string) {
+	t.Helper()
+	addr, closeMaster := startInspectionMaster(t)
+	defer closeMaster()
+	dir := t.TempDir()
+	bundle := filepath.Join(dir, "bundle")
+	opaque := filepath.Join(dir, "opaque.log")
+	if err := os.WriteFile(opaque, []byte(time.Now().UTC().Format("2006/01/02 15:04:05.000000")+" opaque "+secret+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	extra = strings.ReplaceAll(extra, "DIR", filepath.ToSlash(dir))
+	command := fmt.Sprintf("log.collect -out '%s' -log-file '%s' %s", filepath.ToSlash(bundle), filepath.ToSlash(opaque), extra)
+	var out, errout bytes.Buffer
+	code := run([]string{"shell", "-master", addr, "-timeout", "1m", "-c", command}, &out, &errout)
+	if code != 3 || !strings.Contains(out.String(), "redaction not proven") {
+		t.Fatalf("exit %d %q %s", code, &out, &errout)
+	}
+	entries, err := os.ReadDir(bundle)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if e.Name() != "manifest.json" {
+			t.Errorf("artifact %s written although redaction is not proven", e.Name())
+		}
+	}
+	if n := bundleOccurrences(t, bundle, secret); n != 0 {
+		t.Fatalf("%d unredacted occurrences of the credential in the bundle", n)
+	}
+	return out.String()
+}
+
+// A declared log file over its 4 MiB bound is the only source naming a
+// credential another file repeats: it is never read whole, so nothing is written.
+func TestLogCollectOversizedDeclaredFileWithholdsEveryArtifact(t *testing.T) {
+	const secret = "oversized-planted-31744"
+	dir := t.TempDir()
+	big := filepath.Join(dir, "flags.log")
+	stamp := time.Now().UTC().Format("2006/01/02 15:04:05.000000")
+	if err := os.WriteFile(big, []byte(stamp+" --password="+secret+"\n"+strings.Repeat("x", 5<<20)+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	collectUnproven(t, secret, fmt.Sprintf("-log-file '%s'", filepath.ToSlash(big)))
+}
+
+// A declared log file that is not text is refused before discovery: its
+// discovery did not complete.
+func TestLogCollectRefusedDeclaredFileWithholdsEveryArtifact(t *testing.T) {
+	dir := t.TempDir()
+	bad := filepath.Join(dir, "binary.log")
+	if err := os.WriteFile(bad, []byte{0xff, 0xfe, 0x00, '\n'}, 0600); err != nil {
+		t.Fatal(err)
+	}
+	collectUnproven(t, "refused-planted-90215", fmt.Sprintf("-log-file '%s'", filepath.ToSlash(bad)))
+}
+
+// A declared log file that does not exist holds nothing to discover: it is
+// unavailable, and the others are still written, redacted.
+func TestLogCollectMissingDeclaredFileIsOnlyUnavailable(t *testing.T) {
+	addr, closeMaster := startInspectionMaster(t)
+	defer closeMaster()
+	dir := t.TempDir()
+	bundle := filepath.Join(dir, "bundle")
+	file := filepath.Join(dir, "daemon.log")
+	if err := os.WriteFile(file, []byte(time.Now().UTC().Format("2006/01/02 15:04:05.000000")+" local diagnostic\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	command := fmt.Sprintf("log.collect -out '%s' -log-file '%s' -log-file '%s'", filepath.ToSlash(bundle), filepath.ToSlash(file), filepath.ToSlash(filepath.Join(dir, "no-such.log")))
+	var out, errout bytes.Buffer
+	code := run([]string{"shell", "-master", addr, "-timeout", "1m", "-c", command}, &out, &errout)
+	if code != 3 || strings.Contains(out.String(), "redaction not proven") {
+		t.Fatalf("exit %d %q %s", code, &out, &errout)
+	}
+	if raw, err := os.ReadFile(filepath.Join(bundle, "file-001.log")); err != nil || !bytes.Contains(raw, []byte("local diagnostic")) {
+		t.Fatalf("the readable log was not written: %v %q", err, raw)
+	}
+}
+
+// A declared process whose arguments cannot be read leaves its discovery
+// incomplete (off Linux they cannot be read at all); a process that is gone
+// holds nothing to discover and is only unavailable.
+func TestLogCollectUnreadablePIDWithholdsEveryArtifact(t *testing.T) {
+	if runtime.GOOS == "linux" {
+		t.Skip("off Linux a process's arguments cannot be read; on Linux a gone process is only unavailable")
+	}
+	collectUnproven(t, "pid-planted-41102", "-pid 1")
+}
+
+// The names printed for skipped sources are sanitized like the manifest: a
+// credential equal to a generated name is not printed.
+func TestLogCollectSkippedNamesArePrintedSanitized(t *testing.T) {
+	dir := t.TempDir()
+	flags := filepath.Join(dir, "flags.log")
+	stamp := time.Now().UTC().Format("2006/01/02 15:04:05.000000")
+	if err := os.WriteFile(flags, []byte(stamp+" --password=file-003.log\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	bad := filepath.Join(dir, "binary.log") // refused before discovery: file-003.log is skipped
+	if err := os.WriteFile(bad, []byte{0xff, 0xfe, 0x00, '\n'}, 0600); err != nil {
+		t.Fatal(err)
+	}
+	out := collectUnproven(t, "label-planted-27719", fmt.Sprintf("-log-file '%s' -log-file '%s'", filepath.ToSlash(flags), filepath.ToSlash(bad)))
+	if strings.Contains(out, "file-003.log") {
+		t.Fatalf("a known credential was printed as a skipped name: %q", out)
+	}
+}
+
+// Unproven redaction replaces every free-form error in the manifest, also
+// on entries that hold no data.
+func TestLogCollectUnprovenManifestKeepsOnlyFixedErrors(t *testing.T) {
+	const secret = "error-planted-58810"
+	b := logBundle{Version: 1}
+	b.add("cluster.json", nil, errors.New("request failed: "+secret))
+	b.unproven("file-001.log")
+	bundle := filepath.Join(t.TempDir(), "bundle")
+	if err := b.write(bundle); err != nil {
+		t.Fatal(err)
+	}
+	if n := bundleOccurrences(t, bundle, secret); n != 0 {
+		t.Fatalf("%d occurrences of a free-form error in the unproven manifest", n)
+	}
+}
+
+// A known credential used as a JSON object key is redacted too, and the
+// output stays valid JSON.
+func TestLogCollectRedactsKnownCredentialsInJSONKeys(t *testing.T) {
+	const secret = "key-planted-77031"
+	r := &bundleRedactor{secrets: map[string]bool{}}
+	r.discover([]byte("--password=" + secret))
+	out := r.redact([]byte(`{"` + secret + `":"opaque","other":{"` + secret + `":1}}`))
+	if bytes.Contains(out, []byte(secret)) || !json.Valid(out) {
+		t.Fatalf("redacted JSON: %s", out)
+	}
 }

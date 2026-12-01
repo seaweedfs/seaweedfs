@@ -61,13 +61,25 @@ func (r *bundleRedactor) remember(s string) {
 func (r *bundleRedactor) jsonValue(v any) any {
 	switch x := v.(type) {
 	case map[string]any:
+		// A key can carry a known credential too: keys are redacted like
+		// text, and a key that then collides with another gets a suffix.
+		out := make(map[string]any, len(x))
 		for k, value := range x {
 			if bundleSensitiveKey(k) {
-				x[k] = bundleRedacted
+				value = bundleRedacted
 			} else {
-				x[k] = r.jsonValue(value)
+				value = r.jsonValue(value)
 			}
+			key := r.redactText(k)
+			for n := 2; ; n++ {
+				if _, taken := out[key]; !taken {
+					break
+				}
+				key = r.redactText(k) + "#" + strconv.Itoa(n)
+			}
+			out[key] = value
 		}
+		return out
 	case []any:
 		for i, value := range x {
 			if s, ok := value.(string); ok && strings.HasPrefix(s, "-") {

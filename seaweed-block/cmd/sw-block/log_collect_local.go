@@ -92,11 +92,13 @@ func (b *logBundle) collectLocal(ctx context.Context, units, pids []string) {
 	for i, pid := range pids {
 		var raw []byte
 		var err error
+		gone := false // the process does not exist: nothing to discover
 		if runtime.GOOS != "linux" {
 			err = errors.New("process startup arguments require this Linux host")
 		} else {
 			f, e := os.Open("/proc/" + pid + "/cmdline")
 			err = e
+			gone = errors.Is(e, os.ErrNotExist)
 			if err == nil {
 				raw, err = io.ReadAll(io.LimitReader(f, bundleSourceLimit+1))
 				f.Close()
@@ -113,9 +115,16 @@ func (b *logBundle) collectLocal(ctx context.Context, units, pids []string) {
 		if err == nil {
 			data, err = json.Marshal(strings.Split(strings.TrimRight(string(raw), "\x00"), "\x00"))
 		}
+		name := fmt.Sprintf("process-%03d-flags.json", i+1)
+		// A process that is gone, or an empty command line (a kernel thread),
+		// holds nothing to discover; any other failure left the arguments
+		// unread (over the bound, unreadable, not this Linux host).
+		if err != nil && !gone && !(len(raw) == 0 && err.Error() == "process has no startup arguments") {
+			b.unproven(name)
+		}
 		if err != nil {
 			err = errors.New("process startup arguments unavailable")
 		}
-		b.addSource(fmt.Sprintf("process-%03d-flags.json", i+1), data, err, true)
+		b.addSource(name, data, err, true)
 	}
 }
