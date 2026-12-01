@@ -14,10 +14,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/seaweedfs/seaweedfs/weed/filer_client"
 	"github.com/seaweedfs/seaweedfs/weed/mq"
 	"github.com/seaweedfs/seaweedfs/weed/mq/topic"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/mq_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"google.golang.org/grpc"
@@ -298,5 +300,37 @@ func TestTakeFenceGivesUpOnAStalledFiler(t *testing.T) {
 		}
 	case <-time.After(10 * time.Second):
 		t.Fatal("fence take waited on a stalled filer")
+	}
+}
+
+// A broker that lost a partition's fence and is made its leader again reloads it
+// and takes the newer epoch's fence instead of serving the fenced copy.
+func TestReassignedLeaderReplacesItsFencedPartition(t *testing.T) {
+	f, b := newFencingFiler(t)
+	b.localTopicManager = topic.NewLocalTopicManager()
+	b.fca = &filer_client.FilerClientAccessor{
+		GetGrpcDialOption: b.GetGrpcDialOption,
+		GetFilers:         func() []pb.ServerAddress { return []pb.ServerAddress{b.GetFiler()} },
+	}
+	assign := func(epoch int64) {
+		t.Helper()
+		if _, err := b.AssignTopicPartitions(context.Background(), &mq_pb.AssignTopicPartitionsRequest{
+			Topic:                      fenceTestTopic.ToPbTopic(),
+			BrokerPartitionAssignments: []*mq_pb.BrokerPartitionAssignment{{Partition: fenceTestPartition.ToPbPartition(), Epoch: epoch}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	assign(1)
+	old := b.localTopicManager.GetLocalPartition(fenceTestTopic, fenceTestPartition)
+	old.Fence.MarkLost()
+
+	assign(3)
+	current := b.localTopicManager.GetLocalPartition(fenceTestTopic, fenceTestPartition)
+	if current == old || current.IsFenced() {
+		t.Fatal("still serving the fenced partition")
+	}
+	if epoch, _ := fenceEpoch(f.entry(topic.PartitionFencePath(fenceTestTopic, fenceTestPartition))); epoch != 3 {
+		t.Fatalf("fence at epoch %d, want 3", epoch)
 	}
 }

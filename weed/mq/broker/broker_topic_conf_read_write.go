@@ -137,7 +137,13 @@ func (b *MessageQueueBroker) doGetOrGenLocalPartition(t topic.Topic, partition t
 	b.accessLock.Lock()
 	defer b.accessLock.Unlock()
 
-	if localPartition = b.localTopicManager.GetLocalPartition(t, partition); localPartition == nil {
+	localPartition = b.localTopicManager.GetLocalPartition(t, partition)
+	if localPartition != nil && localPartition.IsFenced() {
+		// another broker took it; this broker may lead it again at a newer epoch
+		b.localTopicManager.RemoveLocalPartition(t, partition)
+		localPartition = nil
+	}
+	if localPartition == nil {
 		localPartition, isGenerated, err = b.genLocalPartitionFromFiler(t, partition, conf)
 		if err != nil {
 			return nil, false, err
