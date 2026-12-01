@@ -196,6 +196,29 @@ func (sc *SwapFileChunk) LastWriteTsNs() int64 {
 	return sc.lastWriteTsNs.Load()
 }
 
+// copyWrittenTo reads back what the chunk holds and writes it into dst, each
+// written range under its own timestamp.
+func (sc *SwapFileChunk) copyWrittenTo(dst *MemChunk) error {
+	sc.RLock()
+	defer sc.RUnlock()
+	chunkStart := int64(sc.logicChunkIndex) * sc.swapfile.chunkSize
+	slotStart := int64(sc.actualChunkIndex) * sc.swapfile.chunkSize
+	for t := sc.usage.head.next; t != sc.usage.tail; t = t.next {
+		data := mem.Allocate(int(t.stopOffset - t.StartOffset))
+		n, err := sc.swapfile.file.ReadAt(data, slotStart+t.StartOffset)
+		if n < len(data) {
+			mem.Free(data)
+			if err == nil || err == io.EOF {
+				err = io.ErrUnexpectedEOF
+			}
+			return fmt.Errorf("read swap file in %s [%d,%d) of chunk %d: %w", sc.swapfile.dir, t.StartOffset, t.stopOffset, sc.logicChunkIndex, err)
+		}
+		dst.WriteDataAt(data, chunkStart+t.StartOffset, t.TsNs)
+		mem.Free(data)
+	}
+	return nil
+}
+
 func (sc *SwapFileChunk) SaveContent(saveFn SaveToStorageFunc) {
 	sc.RLock()
 	defer sc.RUnlock()

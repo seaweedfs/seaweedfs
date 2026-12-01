@@ -5,7 +5,6 @@ package mount
 import (
 	"bytes"
 	"context"
-	"errors"
 	"os"
 	"path/filepath"
 	"syscall"
@@ -13,7 +12,6 @@ import (
 
 	"github.com/seaweedfs/go-fuse/v2/fuse"
 	"github.com/seaweedfs/seaweedfs/weed/filer"
-	"github.com/seaweedfs/seaweedfs/weed/mount/page_writer"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"google.golang.org/protobuf/proto"
@@ -50,20 +48,6 @@ func openSwapWriteHandle(t *testing.T, swapDir string) (*WFS, *FileHandle, *g6Co
 	g6AppendUploader(t, fh, 100, peer)
 
 	return w, fh, peer, out
-}
-
-// refusingDirtyPages buffers the chunks below limit and refuses the pages of
-// any later one, the way the dirty pages fail a write they cannot keep.
-type refusingDirtyPages struct {
-	page_writer.DirtyPages
-	limit int64
-}
-
-func (r *refusingDirtyPages) AddPage(offset int64, data []byte, isSequential bool, tsNs int64) (int, error) {
-	if offset >= r.limit {
-		return 0, errors.New("dirty pages refused the page")
-	}
-	return r.DirtyPages.AddPage(offset, data, isSequential, tsNs)
 }
 
 // A write the dirty pages cannot buffer fails, and must not grow the file: the

@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -81,6 +82,19 @@ func (u *uploads) image(size int) []byte {
 	return image
 }
 
+// uploadsIn counts the uploads within [start, stop).
+func (u *uploads) uploadsIn(start, stop int64) int {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	n := 0
+	for _, p := range u.pieces {
+		if p.offset >= start && p.offset < stop {
+			n++
+		}
+	}
+	return n
+}
+
 func readBack(up *UploadPipeline, off int64, size int) []byte {
 	p := make([]byte, size)
 	up.MaybeReadDataAt(p, off, 0)
@@ -134,8 +148,8 @@ func TestSaveDataAtKeepsDataInMemoryWhenSwapFileCannotBeCreated(t *testing.T) {
 }
 
 // A swap chunk whose write fails used to make SaveDataAt report a short write.
-// The chunk is sealed with what it holds and the data goes into memory, so
-// both the earlier and the refused write read back and upload.
+// What the chunk holds moves into a chunk in memory, which takes the write, so
+// both the earlier and the refused write read back and upload, from one chunk.
 func TestSaveDataAtCarriesOnInMemoryWhenTheSwapFileRefusesAWrite(t *testing.T) {
 	saved := &uploads{}
 	up := NewUploadPipeline(util.NewLimitedConcurrentExecutor(4), 1024, saved.save, 16, t.TempDir(), nil)
@@ -155,11 +169,8 @@ func TestSaveDataAtCarriesOnInMemoryWhenTheSwapFileRefusesAWrite(t *testing.T) {
 	if _, inMemory := up.writableChunks[0].(*MemChunk); !inMemory {
 		t.Fatalf("chunk after the refusal is %T, want a *MemChunk", up.writableChunks[0])
 	}
-	// The sealed swap chunk leaves the dirty pages once uploaded, so only the
-	// part in memory is certain to read back from here; the uploads below
-	// carry both.
-	if got := readBack(up, 4, 4); string(got) != "more" {
-		t.Errorf("read back %q, want %q", got, "more")
+	if got := readBack(up, 0, 8); string(got) != "datamore" {
+		t.Errorf("read back %q, want %q", got, "datamore")
 	}
 
 	// Within the backoff a new chunk bound for the swap file stays in memory.
@@ -174,6 +185,9 @@ func TestSaveDataAtCarriesOnInMemoryWhenTheSwapFileRefusesAWrite(t *testing.T) {
 	image := saved.image(3*1024 + 4)
 	if got := string(image[:8]); got != "datamore" {
 		t.Errorf("uploaded %q, want %q", got, "datamore")
+	}
+	if n := saved.uploadsIn(0, 1024); n != 1 {
+		t.Errorf("chunk 0 uploaded in %d pieces, want one", n)
 	}
 	if got := string(image[3*1024:]); got != "next" {
 		t.Errorf("uploaded %q at chunk 3, want %q", got, "next")
@@ -471,11 +485,10 @@ func waitForBudgetRelease(t *testing.T, accountant *WriteBufferAccountant) {
 	}
 }
 
-// A swap chunk sealed because its swap file refused a write is uploaded
-// through the same read-back. When the file cannot be read either, the bytes it
-// held cannot be uploaded: that fails the upload, while the data written again
-// into memory still goes out.
-func TestSealedSwapChunkThatCannotBeReadBackFailsTheUpload(t *testing.T) {
+// A swap chunk whose file refuses a write and cannot be read back either cannot
+// move into memory: the write fails as the swap file made it fail, and the
+// chunk's upload fails the flush, since the bytes it held are lost.
+func TestRefusedSwapChunkThatCannotBeReadBackFailsTheWrite(t *testing.T) {
 	probe := &swapReadBackProbe{}
 	accountant := NewWriteBufferAccountant(1 << 20)
 	up := NewUploadPipeline(util.NewLimitedConcurrentExecutor(4), 1024, probe.save, 16, t.TempDir(), accountant)
@@ -486,21 +499,209 @@ func TestSealedSwapChunkThatCannotBeReadBackFailsTheUpload(t *testing.T) {
 	if err := up.swapFile.file.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if n, err := up.SaveDataAt([]byte("more"), 4, false, 2); err != nil || n != 4 {
-		t.Fatalf("write the swap file refuses = %d, %v; want 4, nil", n, err)
+	if n, err := up.SaveDataAt([]byte("more"), 4, false, 2); err == nil || n != 0 {
+		t.Fatalf("write the swap file refuses and cannot give back = %d, %v; want 0 and an error", n, err)
 	}
-	if _, inMemory := up.writableChunks[0].(*MemChunk); !inMemory {
-		t.Fatalf("chunk after the refusal is %T, want a *MemChunk", up.writableChunks[0])
+	if _, swapped := up.writableChunks[0].(*SwapFileChunk); !swapped {
+		t.Fatalf("chunk after the failed write is %T, want the *SwapFileChunk still", up.writableChunks[0])
 	}
 	up.FlushAll()
 
 	probe.mu.Lock()
 	defer probe.mu.Unlock()
-	if len(probe.errs) != 1 {
-		t.Errorf("upload read errors = %v, want exactly one for the sealed swap chunk", probe.errs)
-	}
-	if string(probe.uploaded[4]) != "more" || len(probe.uploaded) != 1 {
-		t.Errorf("uploaded %v, want only the bytes kept in memory", probe.uploaded)
+	if len(probe.errs) != 1 || len(probe.uploaded) != 0 {
+		t.Errorf("upload read errors = %v, uploaded %v; want one error and nothing uploaded", probe.errs, probe.uploaded)
 	}
 	waitForBudgetRelease(t, accountant)
+}
+
+// The swap file takes the first half of an overwrite and refuses the rest, as
+// a full copy-on-write disk can: the chunk then holds the new first half and
+// the old second half. The data must upload as written whatever order the
+// uploads finish in. A swap chunk sealed beside a memory chunk uploaded the old
+// half under the overwrite's timestamp, and when it finished last it won the
+// tie: equal timestamps resolve to the later chunk.
+func TestRefusedPartialOverwriteUploadsTheNewBytes(t *testing.T) {
+	saved := &uploads{}
+	firstDone := make(chan struct{})
+	var once sync.Once
+	save := func(reader io.Reader, offset int64, size int64, tsNs int64, cleanupFn func()) {
+		data, err := io.ReadAll(reader)
+		if err != nil {
+			panic(err)
+		}
+		if bytes.Contains(data, []byte("LDOL")) {
+			// Old bytes finish last if anything else is uploading.
+			select {
+			case <-firstDone:
+			case <-time.After(time.Second):
+			}
+		}
+		saved.mu.Lock()
+		saved.pieces = append(saved.pieces, upload{offset: offset, tsNs: tsNs, data: data})
+		saved.mu.Unlock()
+		once.Do(func() { close(firstDone) })
+		cleanupFn()
+	}
+	up := NewUploadPipeline(util.NewLimitedConcurrentExecutor(4), 1024, save, 16, t.TempDir(), nil)
+	defer up.Shutdown()
+
+	if _, err := up.SaveDataAt([]byte("OLDOLDOL"), 0, false, 1); err != nil {
+		t.Fatal(err)
+	}
+	// The overwrite: the swap file takes its first half, then refuses it.
+	if _, err := up.SaveDataAt([]byte("NEW!"), 0, false, 2); err != nil {
+		t.Fatal(err)
+	}
+	refuseSwapWrites(t, up)
+	if n, err := up.SaveDataAt([]byte("NEW!NEW!"), 0, false, 2); err != nil || n != 8 {
+		t.Fatalf("overwrite the swap file refuses = %d, %v; want 8, nil", n, err)
+	}
+	if got := readBack(up, 0, 8); string(got) != "NEW!NEW!" {
+		t.Errorf("read back %q, want %q", got, "NEW!NEW!")
+	}
+	up.FlushAll()
+	if got := saved.image(8); string(got) != "NEW!NEW!" {
+		t.Errorf("uploaded %q, want %q", got, "NEW!NEW!")
+	}
+}
+
+// The bytes a refused swap chunk held stay readable until they upload, even
+// once the index is sealed again. A swap chunk sealed beside a memory chunk was
+// replaced in the sealed slot by the memory chunk's seal, and reads of what only
+// it held found nothing until its upload finished.
+func TestReadsSeeARefusedSwapChunkUntilItUploads(t *testing.T) {
+	saved := &uploads{}
+	release := make(chan struct{})
+	save := func(reader io.Reader, offset int64, size int64, tsNs int64, cleanupFn func()) {
+		<-release
+		saved.save(reader, offset, size, tsNs, cleanupFn)
+	}
+	up := NewUploadPipeline(util.NewLimitedConcurrentExecutor(4), 1024, save, 16, t.TempDir(), nil)
+	defer up.Shutdown()
+	releaseUploads := sync.OnceFunc(func() { close(release) })
+	defer releaseUploads()
+
+	if _, err := up.SaveDataAt([]byte("data"), 0, false, 1); err != nil {
+		t.Fatal(err)
+	}
+	refuseSwapWrites(t, up)
+	if n, err := up.SaveDataAt([]byte("more"), 4, false, 2); err != nil || n != 4 {
+		t.Fatalf("write the swap file refuses = %d, %v; want 4, nil", n, err)
+	}
+	// Nothing has uploaded yet, and the index is sealed again.
+	if !up.EvictOneWritableChunk() {
+		t.Fatal("no writable chunk to seal")
+	}
+	if got := readBack(up, 0, 8); string(got) != "datamore" {
+		t.Errorf("read back %q before the uploads finished, want %q", got, "datamore")
+	}
+	releaseUploads()
+	up.FlushAll()
+	if got := saved.image(8); string(got) != "datamore" {
+		t.Errorf("uploaded %q, want %q", got, "datamore")
+	}
+}
+
+// settledMemChunkCount waits for the memory chunks of earlier tests to be
+// freed, which their uploads do just after FlushAll returns.
+func settledMemChunkCount(t *testing.T) int64 {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	last := atomic.LoadInt64(&memChunkCounter)
+	for time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+		now := atomic.LoadInt64(&memChunkCounter)
+		if now == last {
+			return now
+		}
+		last = now
+	}
+	return last
+}
+
+// Without a swap file, files keep chunks in memory only up to the ceiling all
+// files share. Past it a file with a chunk of its own seals that chunk for the
+// new one, and a file with none fails the write as the refused swap file did,
+// instead of memory growing with the number of open files.
+func TestSwapRefusedChunksStayUnderTheSharedMemoryCeiling(t *testing.T) {
+	const chunkSize = 1024
+	base := settledMemChunkCount(t)
+	limit := int(base/4) + 2 // the ceiling is 4 * limit, at least 8 above base
+	ceiling := int64(4 * limit)
+	room := int(ceiling - base)
+
+	var files []*UploadPipeline
+	defer func() {
+		for _, up := range files {
+			up.Shutdown()
+		}
+	}()
+	for i := 0; i < room+3; i++ {
+		up := NewUploadPipeline(util.NewLimitedConcurrentExecutor(4), chunkSize, nil, limit, unusableSwapDir(t), nil)
+		files = append(files, up)
+		// Part of a chunk: it does not complete, so nothing seals it.
+		n, err := up.SaveDataAt([]byte("x"), 100, false, int64(i+1))
+		if i < room && (err != nil || n != 1) {
+			t.Fatalf("file %d of %d below the ceiling: write = %d, %v", i, room, n, err)
+		}
+		if i >= room && (err == nil || n != 0) {
+			t.Fatalf("file %d with nothing to seal past the ceiling: write = %d, %v; want 0 and an error", i, n, err)
+		}
+	}
+	if got := atomic.LoadInt64(&memChunkCounter); got > ceiling {
+		t.Errorf("%d memory chunks, want at most the ceiling of %d", got, ceiling)
+	}
+	// Nor does a swap chunk that refuses a write move into memory past it.
+	swapped := NewUploadPipeline(util.NewLimitedConcurrentExecutor(4), chunkSize, nil, limit, t.TempDir(), nil)
+	files = append(files, swapped)
+	if n, err := swapped.SaveDataAt([]byte("data"), 0, false, 1); err != nil || n != 4 {
+		t.Fatalf("write to the swap file = %d, %v", n, err)
+	}
+	refuseSwapWrites(t, swapped)
+	before := atomic.LoadInt64(&memChunkCounter)
+	if n, err := swapped.SaveDataAt([]byte("more"), 4, false, 2); err == nil || n != 0 {
+		t.Errorf("past the ceiling, a write the swap file refuses = %d, %v; want 0 and an error", n, err)
+	}
+	if got := atomic.LoadInt64(&memChunkCounter); got != before {
+		t.Errorf("memory chunks went from %d to %d past the ceiling", before, got)
+	}
+	// A file with a chunk of its own carries on: it seals that one.
+	if n, err := files[0].SaveDataAt([]byte("y"), 5*chunkSize+100, false, 1000); err != nil || n != 1 {
+		t.Errorf("past the ceiling, a file with a chunk to seal: write = %d, %v", n, err)
+	}
+}
+
+// Writers of one file stay within swapRefusedWritableChunks together. A seal
+// releases the lock, another writer may create a chunk meanwhile, and the
+// count is checked again before a chunk is created.
+func TestSwapRefusedWritersShareThePerFileBound(t *testing.T) {
+	const chunkSize, writers, chunksEach = 1024, 4, 50
+	// A high limit keeps the shared ceiling out of the way.
+	up := NewUploadPipeline(util.NewLimitedConcurrentExecutor(2), chunkSize, nil, 64, unusableSwapDir(t), nil)
+	defer up.Shutdown()
+	var over atomic.Int32
+	var wg sync.WaitGroup
+	for w := 0; w < writers; w++ {
+		wg.Add(1)
+		go func(w int) {
+			defer wg.Done()
+			for i := 0; i < chunksEach; i++ {
+				off := int64(w*chunksEach+i)*chunkSize + 100
+				if n, err := up.SaveDataAt([]byte("x"), off, false, int64(w*chunksEach+i+1)); err != nil || n != 1 {
+					t.Errorf("writer %d: write = %d, %v", w, n, err)
+					return
+				}
+				up.chunksLock.Lock()
+				if len(up.writableChunks) > swapRefusedWritableChunks {
+					over.Add(1)
+				}
+				up.chunksLock.Unlock()
+			}
+		}(w)
+	}
+	wg.Wait()
+	if n := over.Load(); n > 0 {
+		t.Errorf("the file held more than %d writable chunks %d times", swapRefusedWritableChunks, n)
+	}
 }
