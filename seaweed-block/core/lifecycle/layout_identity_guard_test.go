@@ -26,6 +26,7 @@ func TestLayoutIdentityWriterAndReaders(t *testing.T) {
 		"core/lifecycle/store.go validateSpec":                            true,
 		"core/lifecycle/store.go MarkStoreReady":                          true,
 		"core/lifecycle/store.go RedrawPendingLayoutID":                   true,
+		"core/lifecycle/store.go settlePendingLayoutIDLocked":             true,
 		"core/lifecycle/workload_plan.go PlanBlockVolumeWorkloads":        true,
 		"core/host/master/services.go lifecycleVolumeResponse":            true,
 		"core/host/master/services.go CreateVolume":                       true,
@@ -129,11 +130,14 @@ func TestLayoutIdentityWriterAndReaders(t *testing.T) {
 // Adding a new reader or writer requires a binding probe at that site.
 func TestRestoreSourceIdentitySites(t *testing.T) {
 	want := map[string]bool{
-		"core/lifecycle/store.go CreateVolume":               true,
-		"core/lifecycle/store.go volumeSpecsCompatible":      true,
-		"core/lifecycle/store.go validateSpec":               true,
-		"core/host/master/services.go CreateVolume":          true,
-		"core/host/master/services.go createLifecycleVolume": true,
+		// Restore records are excluded; TestRedrawPendingLayoutID probes both paths.
+		"core/lifecycle/store.go RedrawPendingLayoutID":       true,
+		"core/lifecycle/store.go settlePendingLayoutIDLocked": true,
+		"core/lifecycle/store.go CreateVolume":                true,
+		"core/lifecycle/store.go volumeSpecsCompatible":       true,
+		"core/lifecycle/store.go validateSpec":                true,
+		"core/host/master/services.go CreateVolume":           true,
+		"core/host/master/services.go createLifecycleVolume":  true,
 	}
 	seen := map[string]bool{}
 	root := filepath.Join("..", "..")

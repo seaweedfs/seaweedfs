@@ -147,6 +147,16 @@ func (s *FileStore) CreateVolume(spec VolumeSpec) (VolumeRecord, error) {
 		if !volumeSpecsCompatible(existing.Spec, spec) {
 			return VolumeRecord{}, ErrVolumeConflict
 		}
+		// A previous collision redraw may have reached disk but lost its
+		// directory-sync reply. Settle it before enriching cached metadata.
+		var err error
+		existing, err = s.settlePendingLayoutIDLocked(existing)
+		if err != nil {
+			return VolumeRecord{}, err
+		}
+		if !volumeSpecsCompatible(existing.Spec, spec) {
+			return VolumeRecord{}, ErrVolumeConflict
+		}
 		merged := existing
 		merged.Spec = mergeVolumeSpecMetadata(existing.Spec, spec)
 		if merged.Spec != existing.Spec {
@@ -215,29 +225,18 @@ func (s *FileStore) RedrawPendingLayoutID(volumeID, rejectedID string) (VolumeRe
 	if !ok {
 		return VolumeRecord{}, ErrVolumeNotFound
 	}
-	if rec.Spec.LayoutID != rejectedID || rec.StoreReady || rec.AttachedTo != "" || rec.Spec.SourceVolume != "" {
+	if rec.Spec.LayoutID != rejectedID || rec.StoreReady || rec.AttachedTo != "" || rec.Spec.SourceVolume != "" || rec.Spec.SourceLayoutID != "" || rec.Spec.SourceSnapshot != "" || rec.Spec.CreateRequestID != "" {
 		return VolumeRecord{}, ErrVolumeConflict
 	}
-	raw, err := os.ReadFile(s.path(volumeID))
+	settled, err := s.settlePendingLayoutIDLocked(rec)
 	if err != nil {
 		return VolumeRecord{}, err
 	}
-	var disk VolumeRecord
-	if err := json.Unmarshal(raw, &disk); err != nil {
-		return VolumeRecord{}, err
+	if settled.Spec.LayoutID != rejectedID {
+		return settled, nil
 	}
-	// Apart from its identity, an uncertain replacement must be the exact
-	// same pending request. Never turn another record into this request.
-	oldID := disk.Spec.LayoutID
-	disk.Spec.LayoutID = rejectedID
-	if disk != rec {
-		return VolumeRecord{}, ErrVolumeConflict
-	}
-	disk.Spec.LayoutID = oldID
-	if _, err := layout.ParseVolumeID(oldID); err != nil {
-		return VolumeRecord{}, err
-	}
-	if oldID == rejectedID {
+	disk := settled
+	if disk.Spec.LayoutID == rejectedID {
 		id, err := layout.NewVolumeID()
 		if err != nil {
 			return VolumeRecord{}, err
@@ -251,6 +250,47 @@ func (s *FileStore) RedrawPendingLayoutID(volumeID, rejectedID string) (VolumeRe
 		return VolumeRecord{}, err
 	}
 	s.records[volumeID] = disk
+	s.publishLocked()
+	return disk, nil
+}
+
+// settlePendingLayoutIDLocked reconciles only an uncertain pending identity
+// replacement, before either a redraw or public metadata enrichment can write.
+func (s *FileStore) settlePendingLayoutIDLocked(rec VolumeRecord) (VolumeRecord, error) {
+	if rec.StoreReady || rec.AttachedTo != "" || rec.Spec.SourceVolume != "" || rec.Spec.SourceLayoutID != "" || rec.Spec.SourceSnapshot != "" || rec.Spec.CreateRequestID != "" {
+		return rec, nil
+	}
+	raw, err := os.ReadFile(s.path(rec.Spec.VolumeID))
+	if err != nil {
+		return VolumeRecord{}, err
+	}
+	var disk VolumeRecord
+	if err := json.Unmarshal(raw, &disk); err != nil {
+		return VolumeRecord{}, err
+	}
+	if disk.Spec.LayoutID == rec.Spec.LayoutID {
+		return rec, nil
+	}
+	id, err := layout.ParseVolumeID(disk.Spec.LayoutID)
+	if err != nil {
+		return VolumeRecord{}, err
+	}
+	// Nothing except the identity may differ in an uncertain redraw.
+	disk.Spec.LayoutID = rec.Spec.LayoutID
+	if disk != rec {
+		return VolumeRecord{}, ErrVolumeConflict
+	}
+	if _, err := layout.ParseVolumeID(rec.Spec.LayoutID); err != nil {
+		return VolumeRecord{}, err
+	}
+	if id.String()[:8] == rec.Spec.LayoutID[:8] {
+		return VolumeRecord{}, ErrVolumeConflict
+	}
+	disk.Spec.LayoutID = id.String()
+	if err := s.putLocked(disk); err != nil {
+		return VolumeRecord{}, err
+	}
+	s.records[rec.Spec.VolumeID] = disk
 	s.publishLocked()
 	return disk, nil
 }

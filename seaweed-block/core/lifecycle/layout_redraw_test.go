@@ -61,9 +61,22 @@ func TestRedrawPendingLayoutID(t *testing.T) {
 		t.Fatal(e)
 	}
 	fail = false
-	got, e := s.RedrawPendingLayoutID("v", old.Spec.LayoutID)
-	if e != nil || got != disk || got.Spec.LayoutID[:8] == old.Spec.LayoutID[:8] {
-		t.Fatalf("replacement not settled: %+v %v", got, e)
+	// Exercise the public retry path, including metadata enrichment. It
+	// must settle disk B before a metadata put could overwrite it with A.
+	retry := spec
+	retry.PVCName, retry.PVName = "claim", "pv"
+	public, retryErr := s.CreateVolume(retry)
+	if retryErr != nil || public.Spec.LayoutID != disk.Spec.LayoutID || public.Spec.PVCName != "claim" || public.Spec.PVName != "pv" {
+		t.Fatalf("public retry lost disk replacement: disk=%s public=%+v err=%v", disk.Spec.LayoutID, public, retryErr)
+	}
+	// Re-enter the direct method with its current ID for a separate
+	// replacement; the stale original ID must no longer be admitted.
+	if _, e = s.RedrawPendingLayoutID("v", old.Spec.LayoutID); !errors.Is(e, ErrVolumeConflict) {
+		t.Fatalf("settled replacement accepted stale rejected ID: %v", e)
+	}
+	got := public
+	if got.Spec.LayoutID[:8] == old.Spec.LayoutID[:8] {
+		t.Fatal("replacement reused directory")
 	}
 	reopened, e := OpenFileStore(s.dir)
 	if e != nil {
