@@ -47,14 +47,16 @@ func (b *MessageQueueBroker) FetchMessage(ctx context.Context, req *mq_pb.FetchM
 	if err != nil {
 		glog.Errorf("[FetchMessage] Failed to get partition: %v", err)
 		return &mq_pb.FetchMessageResponse{
-			Error:     fmt.Sprintf("partition not found: %v", err),
-			ErrorCode: 1,
+			Error:      fmt.Sprintf("partition not found: %v", err),
+			ErrorCode:  1,
+			NextOffset: req.StartOffset,
 		}, nil
 	}
 	if localPartition == nil {
 		return &mq_pb.FetchMessageResponse{
-			Error:     "partition not found",
-			ErrorCode: 1,
+			Error:      "partition not found",
+			ErrorCode:  1,
+			NextOffset: req.StartOffset,
 		}, nil
 	}
 

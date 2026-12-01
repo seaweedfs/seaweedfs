@@ -52,3 +52,26 @@ func TestFetchMessageReadErrorKeepsRequestedOffset(t *testing.T) {
 		t.Errorf("got %d messages from a failed read", len(resp.Messages))
 	}
 }
+
+// A fetch for a partition this broker cannot load must not point the client at offset 0.
+func TestFetchMessageMissingPartitionKeepsRequestedOffset(t *testing.T) {
+	b := newUnelectedBroker()
+	b.localTopicManager = topic.NewLocalTopicManager()
+	tp := topic.NewTopic("test", "t")
+	b.topicCache = map[string]*topicCacheEntry{tp.String(): {expiresAt: time.Now().Add(time.Hour)}}
+
+	resp, err := b.FetchMessage(context.Background(), &mq_pb.FetchMessageRequest{
+		Topic:       &schema_pb.Topic{Namespace: tp.Namespace, Name: tp.Name},
+		Partition:   &schema_pb.Partition{RingSize: 2520, RangeStart: 0, RangeStop: 2520},
+		StartOffset: 10,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.Error == "" {
+		t.Fatal("fetch from a missing topic succeeded")
+	}
+	if resp.NextOffset != 10 {
+		t.Errorf("next offset %d after a failed fetch at 10", resp.NextOffset)
+	}
+}
