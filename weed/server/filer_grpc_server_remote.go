@@ -326,7 +326,7 @@ func (fs *FilerServer) doCacheRemoteObjectToLocalCluster(ctx context.Context, re
 	commitLock := fs.entryLockTable.AcquireLock("CacheRemoteObjectToLocalCluster", lockPath, util.ExclusiveLock)
 	defer fs.entryLockTable.ReleaseLock(lockPath, commitLock)
 
-	commitLogTsNs := time.Now().UnixNano()
+	commitLogTsNs := fs.filer.LogFenceTsNs()
 	current, err := fs.filer.FindEntry(ctx, lockPath)
 	if err != nil {
 		fs.filer.DeleteUncommittedChunks(ctx, chunks)
