@@ -493,6 +493,10 @@ type fakeBroker struct {
 	// flushed segment's boundary does
 	segment     int64
 	failFetches int
+	// holding makes a fetch at holdAt return no records, as a broker that
+	// cannot read a span it reports below its high-water mark does
+	holding bool
+	holdAt  int64
 }
 
 func (b *fakeBroker) ConfigureTopic(ctx context.Context, req *mq_pb.ConfigureTopicRequest) (*mq_pb.ConfigureTopicResponse, error) {

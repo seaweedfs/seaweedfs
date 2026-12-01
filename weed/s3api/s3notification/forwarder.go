@@ -41,6 +41,7 @@ const (
 	forwardMinBackoff        = time.Second
 	forwardMaxBackoff        = time.Minute
 	forwardPartitionRefresh  = 30 * time.Second
+	forwardStallWarnInterval = time.Minute
 	// A lock still held this long after a refused save was renewed after the
 	// refusal, so the generation that refused it no longer holds the lock.
 	forwardReclaimWait = 2 * lock_manager.LiveLockTTL
@@ -365,6 +366,7 @@ func (tf *targetForwarder) forward(ctx context.Context, lock forwarderLock, p *f
 		return err
 	}
 	b := tf.backoff()
+	var stallWarned time.Time
 	for ctx.Err() == nil && lock.IsLocked() {
 		resp, err := tf.fetch(ctx, p, next)
 		if err == nil && resp.ErrorCode == broker.BrokerErrorOffsetOutOfRange && resp.LogStartOffset > next {
@@ -408,6 +410,12 @@ func (tf *targetForwarder) forward(ctx context.Context, lock forwarderLock, p *f
 				glog.V(0).Infof("notification target %s: partition %v replaced and fully delivered", tf.name, p.partition)
 				tf.setLag(p.partition, 0)
 				return nil
+			}
+			if next < resp.HighWaterMark && time.Since(stallWarned) >= forwardStallWarnInterval {
+				// the broker has records past next but returns none; waiting keeps them, skipping would lose them
+				stallWarned = time.Now()
+				glog.Warningf("notification target %s: topic %s partition %v returns no records at offset %d below its high-water mark %d",
+					tf.name, tf.topic, p.partition, next, resp.HighWaterMark)
 			}
 			// caught up; a short fetch at a segment boundary still advances above
 			select {

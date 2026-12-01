@@ -108,6 +108,9 @@ func (b *fakeBroker) FetchMessage(ctx context.Context, req *mq_pb.FetchMessageRe
 		}, nil
 	}
 	end := min(hwm, req.StartOffset+int64(req.MaxMessages))
+	if b.holding && req.StartOffset == b.holdAt {
+		end = req.StartOffset
+	}
 	if b.segment > 0 {
 		end = min(end, (req.StartOffset/b.segment+1)*b.segment)
 	}
@@ -451,6 +454,28 @@ func TestForwarderFollowsARepartitionAndDrainsTheReplacedPartitions(t *testing.T
 	if s.broker.fetchCount(fakeLogKey{7, 0}) == 0 {
 		t.Fatal("the new partition was never fetched")
 	}
+}
+
+func TestForwarderWaitsAtAnOffsetTheBrokerReturnsNothingFor(t *testing.T) {
+	s := newForwarderSetup(t)
+	s.broker.segment = 1
+	s.broker.holding, s.broker.holdAt = true, 1
+	s.broker.appendRecords("a", "b", "c")
+	s.forwarder(t, "gw1").Sync(s.registry(t, "held"))
+
+	waitForRecords(t, s.hook, []string{"a"})
+	waitUntil(t, "fetches at the held offset", func() bool { return s.broker.fetchCount(fakeLogKey{}) > 5 })
+	if got := s.positions.get(0).Value; got != 1 {
+		t.Fatalf("offset %d stored past records never delivered", got)
+	}
+	if lag := testutil.ToFloat64(stats.S3NotificationLagGauge.WithLabelValues("held")); lag != 2 {
+		t.Fatalf("lag %v, want 2", lag)
+	}
+
+	s.broker.mu.Lock()
+	s.broker.holding = false
+	s.broker.mu.Unlock()
+	waitForRecords(t, s.hook, []string{"a", "b", "c"})
 }
 
 func TestForwarderRetriesFailedFetches(t *testing.T) {
