@@ -3,11 +3,14 @@ package weed_server
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/remote_pb"
+	"github.com/seaweedfs/seaweedfs/weed/remote_storage"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
@@ -74,5 +77,43 @@ func TestLookupFenceNotAboveAConcurrentExpiryDelete(t *testing.T) {
 	deletePos := fs.filer.LocalMetaLogBuffer.LastTsNs.Load()
 	if a.err == nil && a.resp.Entry != nil && a.resp.LogTsNs >= deletePos {
 		t.Fatalf("first lookup returned the object under fence %d, at or above its delete at %d", a.resp.LogTsNs, deletePos)
+	}
+}
+
+// slowMissingRemoteClient answers every stat after a delay with not found.
+type slowMissingRemoteClient struct {
+	remote_storage.RemoteStorageClient
+	stats atomic.Int32
+}
+
+func (c *slowMissingRemoteClient) StatFile(*remote_pb.RemoteStorageLocation) (*filer_pb.RemoteEntry, error) {
+	c.stats.Add(1)
+	time.Sleep(300 * time.Millisecond)
+	return nil, remote_storage.ErrRemoteObjectNotFound
+}
+
+// Concurrent lookups of a key missing both locally and on the remote mount
+// share one remote stat: nothing is imported, so none needs the path to itself.
+func TestLookupsOfRemoteMissShareOneStat(t *testing.T) {
+	fs, _, _ := newRemoteMountTestServer(t)
+	client := &slowMissingRemoteClient{}
+	fs.filer.BuildGuardedRemoteClient = func(context.Context, *remote_pb.RemoteConf, bool) (remote_storage.RemoteStorageClient, error) {
+		return client, nil
+	}
+	const lookups = 8
+	errs := make(chan error, lookups)
+	for i := 0; i < lookups; i++ {
+		go func() {
+			_, err := fs.LookupDirectoryEntry(context.Background(), &filer_pb.LookupDirectoryEntryRequest{Directory: "/buckets/b", Name: "missing.bin"})
+			errs <- err
+		}()
+	}
+	for i := 0; i < lookups; i++ {
+		if err := <-errs; err == nil || !strings.Contains(err.Error(), filer_pb.ErrNotFound.Error()) {
+			t.Fatalf("lookup: %v, want not found", err)
+		}
+	}
+	if got := client.stats.Load(); got != 1 {
+		t.Fatalf("%d remote stats for %d concurrent lookups of one missing key, want 1", got, lookups)
 	}
 }
