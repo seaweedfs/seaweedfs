@@ -1078,13 +1078,8 @@ func buildCopyPartResult(etag string, lastModified time.Time, metadata SSERespon
 }
 
 // copyPartLocation returns the destination directory and filename for a
-// server-side copy part under the destination bucket's .uploads folder. Each
-// copy is a new attempt of the part, named the way genPartUploadPath names an
-// UploadPart, rather than one fixed name that a re-copy replaces: the replaced
-// copy's data either leaked or, deleted with the entry, could be what a
-// completion in progress was building the object from. Completion uses the
-// latest attempt of each part and frees the data of the others, and abort
-// frees them all.
+// server-side copy part. Each copy is a new attempt of the part, named like an
+// UploadPart; completion and abort free the attempts they do not use.
 func (s3a *S3ApiServer) copyPartLocation(dstBucket, uploadID string, partID int) (uploadDir, partName string) {
 	uploadDir = s3a.genUploadsFolder(dstBucket) + "/" + uploadID
 	partName = path.Base(s3a.genPartUploadPath(dstBucket, uploadID, partID))
@@ -1400,10 +1395,6 @@ func (s3a *S3ApiServer) CopyObjectPartHandler(w http.ResponseWriter, r *http.Req
 		dstEntry.Extended[s3_constants.ExtETagKey] = []byte(fmt.Sprintf("%x", dstEntry.Attributes.Md5))
 	}
 
-	// Save the part entry to the multipart uploads folder as a new attempt of
-	// the part number, as UploadPart does (copyPartLocation). Removing an
-	// earlier copy first, without its data, left that data on the volume
-	// servers; completion and abort free the attempts they do not use.
 	upload := s3a.uploadFiler(dstBucket, dstObject)
 	if err := upload.mkFile(uploadDir, partName, dstEntry.Chunks, func(entry *filer_pb.Entry) {
 		entry.Attributes = dstEntry.Attributes
