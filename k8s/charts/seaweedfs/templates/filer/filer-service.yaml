@@ -42,12 +42,6 @@ spec:
     targetPort: {{ .Values.filer.s3.httpsPort }}
     protocol: TCP
   {{- end }}
-  {{- with (include "seaweedfs.mqBroker" (list . "filer") | fromJson).port }}
-  - name: "swfs-mq-broker"
-    port: {{ int . }}
-    targetPort: {{ int . }}
-    protocol: TCP
-  {{- end }}
   {{- end }}
   {{- if .Values.filer.metricsPort }}
   - name: "metrics"

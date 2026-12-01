@@ -275,9 +275,9 @@ An S3 gateway can run a message queue broker beside it, on gRPC port 17777 by de
 - `true` runs it either way. Without `enableSecurity` it then accepts any client that can reach the port.
 - `false` never runs it.
 
-`s3.mqBrokerPort`, `filer.s3.mqBrokerPort` and `allInOne.s3.mqBrokerPort` set the port, and 0 also turns the broker off. The `allInOne.s3` values inherit the `s3` ones when null. The container port, Service port and NetworkPolicy entry appear only when the broker runs.
+`s3.mqBrokerPort`, `filer.s3.mqBrokerPort` and `allInOne.s3.mqBrokerPort` set the port, and 0 also turns the broker off. The `allInOne.s3` values inherit the `s3` ones when null. The container port and NetworkPolicy entry appear only when the broker runs.
 
-Brokers register with the master, and clients and other brokers dial the address they find there, which is the pod IP, not a Service. With `networkPolicy.enabled` the chart admits the port from the release's own pods; publishers and subscribers elsewhere need an `extraIngress` rule for it.
+Brokers register with the master under the pod IP, and clients and other brokers find them there and dial that address, so the port is deliberately left off the Services; a LoadBalancer or NodePort Service would only publish it outside the cluster. With `networkPolicy.enabled` the chart admits the port from the release's own pods; publishers and subscribers elsewhere need an `extraIngress` rule for it.
 
 ### Enabling Authentication to S3
 

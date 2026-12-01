@@ -1193,7 +1193,8 @@ s3:
   # global.seaweedfs.enableSecurity, which gives it mTLS; true runs it either
   # way, without TLS when security is off; false never does.
   mqBroker: auto
-  # Its gRPC port, 0 turns it off. Clients and other brokers dial the pod IP.
+  # Its gRPC port, 0 turns it off. Clients and other brokers find the broker
+  # through the master and dial the pod IP, so no Service carries this port.
   mqBrokerPort: 17777
   loggingOverrideLevel: null
   # enable user & permission to s3 (need to inject to all services)

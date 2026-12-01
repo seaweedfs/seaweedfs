@@ -71,9 +71,9 @@ func policyAllows(policy map[string]interface{}, want int) bool {
 	return false
 }
 
-// checkBroker asserts the flags and that the broker port is declared,
-// published and admitted exactly when the broker runs, so a broker that
-// runs with its port blocked fails.
+// checkBroker asserts the flags, that the broker port is declared and
+// admitted exactly when the broker runs, so a broker that runs with its port
+// blocked fails, and that no Service ever carries it.
 func checkBroker(t *testing.T, gateway brokerGateway, label string, settings []string, wantFlags []string, wantPort int) {
 	t.Helper()
 	_, documents := render(t, append(append([]string{"networkPolicy.enabled=true"}, gateway.settings...), settings...)...)
@@ -92,12 +92,18 @@ func checkBroker(t *testing.T, gateway brokerGateway, label string, settings []s
 		t.Errorf("%s: containerPort %d, want %d", label, got, wantPort)
 	}
 
-	service := findDocument(documents, "Service", gateway.object)
-	if service == nil {
-		t.Fatalf("%s: no Service %s", label, gateway.object)
-	}
-	if got := namedPort(service["spec"].(map[string]interface{})["ports"].([]interface{}), "swfs-mq-broker", "port"); got != wantPort {
-		t.Errorf("%s: Service port %d, want %d", label, got, wantPort)
+	// Clients find brokers through the master and dial the pod, so a Service
+	// port would only publish the broker through a LoadBalancer or NodePort.
+	for _, document := range documents {
+		if document["kind"] != "Service" {
+			continue
+		}
+		for _, port := range document["spec"].(map[string]interface{})["ports"].([]interface{}) {
+			p := port.(map[string]interface{})
+			if p["name"] == "swfs-mq-broker" || p["port"] == 17777 || p["targetPort"] == 17777 || (wantPort != 0 && (p["port"] == wantPort || p["targetPort"] == wantPort)) {
+				t.Errorf("%s: Service %v carries the broker port: %v", label, document["metadata"].(map[string]interface{})["name"], p)
+			}
+		}
 	}
 
 	policy := findDocument(documents, "NetworkPolicy", gateway.object)
