@@ -3,10 +3,12 @@ package broker
 import (
 	"context"
 	"errors"
+	"slices"
 	"testing"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/mq/topic"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/mq_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/schema_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util/log_buffer"
@@ -111,5 +113,54 @@ func TestFetchBelowRetentionIsOutOfRange(t *testing.T) {
 	}
 	if info.Error != "" || info.OffsetRange.GetEarliestOffset() != 30 || info.OffsetRange.GetHighWaterMark() != 42 {
 		t.Errorf("range info %v, want earliest 30, high water mark 42", info)
+	}
+}
+
+// Fetched messages carry their log offsets, so a hole in the stored range is not renumbered away.
+func TestFetchMessageCarriesLogOffsets(t *testing.T) {
+	b := newUnelectedBroker()
+	b.localTopicManager = topic.NewLocalTopicManager()
+	tp := topic.NewTopic("test", "t")
+	partition := topic.Partition{RingSize: 2520, RangeStart: 0, RangeStop: 2520, UnixTimeNs: time.Now().UnixNano()}
+	b.topicCache = map[string]*topicCacheEntry{tp.String(): {conf: &mq_pb.ConfigureTopicResponse{}, expiresAt: time.Now().Add(time.Hour)}}
+
+	diskRead := func(startPosition log_buffer.MessagePosition, _ int64, eachLogEntryFn log_buffer.EachLogEntryFuncType) (log_buffer.MessagePosition, bool, error) {
+		for _, offset := range []int64{10, 11, 13} {
+			if _, err := eachLogEntryFn(&filer_pb.LogEntry{Offset: offset, TsNs: offset, Key: []byte("k"), Data: []byte{byte(offset)}}); err != nil {
+				return startPosition, false, err
+			}
+		}
+		return startPosition, true, nil
+	}
+	lp := topic.NewLocalPartition(partition, 3600, nil, diskRead)
+	defer lp.Shutdown()
+	if err := lp.LogBuffer.InitializeOffsetFromExistingData(func() (int64, error) { return 13, nil }); err != nil {
+		t.Fatal(err)
+	}
+	b.localTopicManager.AddLocalPartition(tp, lp)
+
+	resp, err := b.FetchMessage(context.Background(), &mq_pb.FetchMessageRequest{
+		Topic:       &schema_pb.Topic{Namespace: tp.Namespace, Name: tp.Name},
+		Partition:   &schema_pb.Partition{RingSize: partition.RingSize, RangeStart: partition.RangeStart, RangeStop: partition.RangeStop, UnixTimeNs: partition.UnixTimeNs},
+		StartOffset: 10,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.Error != "" {
+		t.Fatalf("fetch at 10: %s", resp.Error)
+	}
+	var got []int64
+	for _, m := range resp.Messages {
+		if m.Offset == nil {
+			t.Fatalf("message %v has no offset", m.Value)
+		}
+		if int64(m.Value[0]) != *m.Offset {
+			t.Errorf("message %d reported at offset %d", m.Value[0], *m.Offset)
+		}
+		got = append(got, *m.Offset)
+	}
+	if !slices.Equal(got, []int64{10, 11, 13}) || resp.NextOffset != 14 {
+		t.Errorf("offsets %v next %d, want [10 11 13] next 14", got, resp.NextOffset)
 	}
 }

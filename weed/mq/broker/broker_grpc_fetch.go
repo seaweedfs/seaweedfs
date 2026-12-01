@@ -9,6 +9,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/mq/topic"
 	"github.com/seaweedfs/seaweedfs/weed/pb/mq_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util/log_buffer"
+	"google.golang.org/protobuf/proto"
 )
 
 // FetchMessage implements Kafka-style stateless message fetching
@@ -149,9 +150,10 @@ func (b *MessageQueueBroker) FetchMessage(ctx context.Context, req *mq_pb.FetchM
 	messages := make([]*mq_pb.DataMessage, 0, len(logEntries))
 	for _, entry := range logEntries {
 		messages = append(messages, &mq_pb.DataMessage{
-			Key:   entry.Key,
-			Value: entry.Data,
-			TsNs:  entry.TsNs,
+			Key:    entry.Key,
+			Value:  entry.Data,
+			TsNs:   entry.TsNs,
+			Offset: proto.Int64(entry.Offset),
 		})
 	}
 
