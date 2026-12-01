@@ -418,7 +418,7 @@ var (
 	miniS3AutoCreateBucket          = cmdMini.Flag.Bool("s3.autoCreateBucket", true, "create the bucket on upload if it does not exist, for admin identities only")
 	miniBucket                      = cmdMini.Flag.String("bucket", "", "comma-separated S3 bucket names to create on startup if they do not already exist; leave empty to skip. Falls back to S3_BUCKET env var.")
 	miniTableBucket                 = cmdMini.Flag.String("tableBucket", "", "comma-separated S3 Tables buckets to create on startup if they do not already exist, each name[:FORMAT] with FORMAT one of ICEBERG (default) or LANCE, e.g. warehouse,vectors:LANCE; leave empty to skip. Falls back to S3_TABLE_BUCKET env var.")
-	miniVector                      = cmdMini.Flag.Bool("vector", false, "start the weed-vector engine for vector indexes and search")
+	miniVector                      = cmdMini.Flag.Bool("vector", true, "start the weed-vector engine for vector indexes and search, when it is installed")
 	miniVectorBinary                = cmdMini.Flag.String("vector.binary", "weed-vector", "path to the vector engine binary")
 	miniVectorPort                  = cmdMini.Flag.Int("vector.port", 8090, "vector engine gRPC port")
 	miniVectorMetricsPort           = cmdMini.Flag.Int("vector.metricsPort", 0, "optional vector HTTP health and metrics port")
@@ -1492,7 +1492,7 @@ func runMini(cmd *Command, args []string) bool {
 	// plaintext-KEK warning and the IAM "no signing key" error don't fire.
 	// Does nothing for keys the operator has already configured.
 	ensureMiniDevSSES3Keys(*miniDataFolders)
-	prepareMiniVectorWorker()
+	prepareMiniVector()
 
 	*miniOptions.cpuprofile = util.ResolvePath(*miniOptions.cpuprofile)
 	*miniOptions.memprofile = util.ResolvePath(*miniOptions.memprofile)
@@ -1744,14 +1744,9 @@ func runMini(cmd *Command, args []string) bool {
 	}
 	if *miniVector {
 		if err := startMiniVector(); err != nil {
-			glog.Errorf("start vector engine: %v", err)
-			triggerMiniClientsShutdown(5 * time.Second)
-			return false
-		}
-		if err := startMiniVectorWorker(); err != nil {
-			glog.Errorf("start weed-worker: %v", err)
-			triggerMiniClientsShutdown(5 * time.Second)
-			return false
+			glog.Errorf("vector engine not started, continuing without vector search: %v", err)
+		} else if err := startMiniVectorWorker(); err != nil {
+			glog.Errorf("weed-worker not started, continuing without vector index maintenance: %v", err)
 		}
 	}
 

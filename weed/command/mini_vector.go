@@ -18,9 +18,9 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
-// miniVectorWorkerPath is weed-worker's resolved path, empty when mini does
-// not start it.
-var miniVectorWorkerPath string
+// miniVectorPath and miniVectorWorkerPath are the resolved binaries, empty
+// for a component mini does not start.
+var miniVectorPath, miniVectorWorkerPath string
 
 // lookMiniBinary finds a companion binary named by its default name next to
 // weed first, then on PATH; any other value is used as given.
@@ -49,15 +49,26 @@ func miniSecurityToml(env string) string {
 	return path
 }
 
-// prepareMiniVectorWorker finds weed-worker before the S3 gateway starts. The
-// Lance Namespace trusts the worker only by a token signed with a key derived
-// from jwt.filer_signing.key, so when the cluster has none, the namespace and
-// the worker share a key made for this run.
-func prepareMiniVectorWorker() {
-	if !*miniVector || !*miniVectorWorker {
+// prepareMiniVector finds weed-vector and weed-worker before ports are
+// reserved and the S3 gateway starts. A component that is not installed is
+// logged and left out. The Lance Namespace trusts the worker only by a token
+// signed with a key derived from jwt.filer_signing.key, so when the cluster
+// has none, the namespace and the worker share a key made for this run.
+func prepareMiniVector() {
+	if !*miniVector {
 		return
 	}
-	binary, err := lookMiniBinary(*miniVectorWorkerBinary, "weed-worker")
+	binary, err := lookMiniBinary(*miniVectorBinary, "weed-vector")
+	if err != nil {
+		glog.Warningf("%s is unavailable, starting without vector search: install weed-vector or set -vector.binary: %v", *miniVectorBinary, err)
+		*miniVector = false
+		return
+	}
+	miniVectorPath = binary
+	if !*miniVectorWorker {
+		return
+	}
+	binary, err = lookMiniBinary(*miniVectorWorkerBinary, "weed-worker")
 	if err != nil {
 		glog.Warningf("%s is unavailable, so vector and metadata indexes will not be built: install weed-worker or set -vector.worker.binary: %v", *miniVectorWorkerBinary, err)
 		return
@@ -106,10 +117,7 @@ func startMiniVectorWorker() error {
 }
 
 func startMiniVector() error {
-	binary, err := lookMiniBinary(*miniVectorBinary, "weed-vector")
-	if err != nil {
-		return fmt.Errorf("%s is unavailable: install the vector component or set -vector.binary: %w", *miniVectorBinary, err)
-	}
+	binary := miniVectorPath
 	address := util.JoinHostPort(*miniIp, *miniVectorPort)
 	bindIP := *miniBindIp
 	if bindIP == "" {

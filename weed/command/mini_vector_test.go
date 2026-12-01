@@ -9,40 +9,46 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
-func TestPrepareMiniVectorWorker(t *testing.T) {
-	oldVector, oldWorker, oldBinary, oldPath, oldKey := *miniVector, *miniVectorWorker, *miniVectorWorkerBinary, miniVectorWorkerPath, miniS3Options.lanceWorkerKey
+func TestPrepareMiniVector(t *testing.T) {
+	oldVector, oldVectorBinary, oldWorker, oldWorkerBinary := *miniVector, *miniVectorBinary, *miniVectorWorker, *miniVectorWorkerBinary
+	oldPaths, oldKey := [2]string{miniVectorPath, miniVectorWorkerPath}, miniS3Options.lanceWorkerKey
 	defer func() {
-		*miniVector, *miniVectorWorker, *miniVectorWorkerBinary, miniVectorWorkerPath, miniS3Options.lanceWorkerKey = oldVector, oldWorker, oldBinary, oldPath, oldKey
+		*miniVector, *miniVectorBinary, *miniVectorWorker, *miniVectorWorkerBinary = oldVector, oldVectorBinary, oldWorker, oldWorkerBinary
+		miniVectorPath, miniVectorWorkerPath, miniS3Options.lanceWorkerKey = oldPaths[0], oldPaths[1], oldKey
 	}()
 	dir := t.TempDir()
-	worker, missing := filepath.Join(dir, "weed-worker"), filepath.Join(dir, "missing")
-	if err := os.WriteFile(worker, []byte("#!/bin/sh\n"), 0755); err != nil {
-		t.Fatal(err)
+	for _, name := range []string{"weed-vector", "weed-worker"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("#!/bin/sh\n"), 0755); err != nil {
+			t.Fatal(err)
+		}
 	}
+	vector, worker, missing := filepath.Join(dir, "weed-vector"), filepath.Join(dir, "weed-worker"), filepath.Join(dir, "missing")
 	t.Setenv("PATH", dir)
 	t.Setenv("WEED_JWT_FILER_SIGNING_KEY", "")
 	defer util.GetViper().Set("jwt.filer_signing.key", "")
 
 	for _, tc := range []struct {
-		name          string
-		vector, start bool
-		binary        string
-		clusterKey    string
-		wantWorker    string
-		wantKey       bool
+		name                       string
+		vector, startWorker        bool
+		vectorBinary, workerBinary string
+		clusterKey                 string
+		wantVector                 bool
+		wantVectorPath, wantWorker string
+		wantKey                    bool
 	}{
-		{"installed", true, true, "weed-worker", "", worker, true},
-		{"cluster key configured", true, true, "weed-worker", "cluster-key", worker, false},
-		{"not installed", true, true, missing, "", "", false},
-		{"-vector.worker=false", true, false, "weed-worker", "", "", false},
-		{"without -vector", false, true, "weed-worker", "", "", false},
+		{"both installed", true, true, "weed-vector", "weed-worker", "", true, vector, worker, true},
+		{"cluster key configured", true, true, "weed-vector", "weed-worker", "cluster-key", true, vector, worker, false},
+		{"weed-worker not installed", true, true, "weed-vector", missing, "", true, vector, "", false},
+		{"weed-vector not installed", true, true, missing, "weed-worker", "", false, "", "", false},
+		{"-vector.worker=false", true, false, "weed-vector", "weed-worker", "", true, vector, "", false},
+		{"-vector=false", false, true, "weed-vector", "weed-worker", "", false, "", "", false},
 	} {
-		*miniVector, *miniVectorWorker, *miniVectorWorkerBinary = tc.vector, tc.start, tc.binary
-		miniVectorWorkerPath, miniS3Options.lanceWorkerKey = "", nil
+		*miniVector, *miniVectorWorker, *miniVectorBinary, *miniVectorWorkerBinary = tc.vector, tc.startWorker, tc.vectorBinary, tc.workerBinary
+		miniVectorPath, miniVectorWorkerPath, miniS3Options.lanceWorkerKey = "", "", nil
 		util.GetViper().Set("jwt.filer_signing.key", tc.clusterKey)
-		prepareMiniVectorWorker()
-		if miniVectorWorkerPath != tc.wantWorker || (len(miniS3Options.lanceWorkerKey) == 64) != tc.wantKey {
-			t.Errorf("%s: worker %q, key length %d", tc.name, miniVectorWorkerPath, len(miniS3Options.lanceWorkerKey))
+		prepareMiniVector()
+		if *miniVector != tc.wantVector || miniVectorPath != tc.wantVectorPath || miniVectorWorkerPath != tc.wantWorker || (len(miniS3Options.lanceWorkerKey) == 64) != tc.wantKey {
+			t.Errorf("%s: vector %v %q, worker %q, key length %d", tc.name, *miniVector, miniVectorPath, miniVectorWorkerPath, len(miniS3Options.lanceWorkerKey))
 		}
 	}
 }
