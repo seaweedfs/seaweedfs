@@ -114,6 +114,23 @@ type metaLogInflight struct {
 func (t *metaLogInflight) stamp() int64 {
 	t.Lock()
 	defer t.Unlock()
+	tsNs := t.nextLocked()
+	if t.stamped == nil {
+		t.stamped = make(map[int64]int)
+	}
+	t.stamped[tsNs]++
+	return tsNs
+}
+
+// fence draws from the same increasing sequence as stamp without registering
+// an event: everything stamped before it is below it, everything after above.
+func (t *metaLogInflight) fence() int64 {
+	t.Lock()
+	defer t.Unlock()
+	return t.nextLocked()
+}
+
+func (t *metaLogInflight) nextLocked() int64 {
 	floor := t.lastStampNs
 	if t.lastClaimNs > floor {
 		floor = t.lastClaimNs
@@ -123,10 +140,6 @@ func (t *metaLogInflight) stamp() int64 {
 		tsNs = floor + 1
 	}
 	t.lastStampNs = tsNs
-	if t.stamped == nil {
-		t.stamped = make(map[int64]int)
-	}
-	t.stamped[tsNs]++
 	return tsNs
 }
 
@@ -257,11 +270,10 @@ func (f *Filer) ReleaseEntryCommitTsNs(tsNs int64) {
 }
 
 // LogFenceTsNs returns a stamp above every event stamped so far; every later
-// event stamps above it, even after the wall clock steps back.
+// event stamps above it, even after the wall clock steps back. It registers
+// nothing in flight, so it never holds back a claim.
 func (f *Filer) LogFenceTsNs() int64 {
-	tsNs := f.metaLogInflight.stamp()
-	f.metaLogInflight.release(tsNs)
-	return tsNs
+	return f.metaLogInflight.fence()
 }
 
 // stampOf returns the event's timestamp: the entry's in-flight stamp, or a
