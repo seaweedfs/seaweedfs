@@ -2,13 +2,17 @@ package s3api
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"slices"
 	"sync"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/cluster"
+	"github.com/seaweedfs/seaweedfs/weed/filer_client"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
+	"github.com/seaweedfs/seaweedfs/weed/mq/offset"
+	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
@@ -17,6 +21,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/security"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"github.com/seaweedfs/seaweedfs/weed/util/request_id"
+	"google.golang.org/grpc"
 )
 
 const notificationBrokerListTimeout = 5 * time.Second
@@ -38,6 +43,35 @@ func (s3a *S3ApiServer) newNotificationPublisher() notificationPublisher {
 		return nil
 	}
 	return s3notification.NewPublisher(s3a.notificationBrokers, dialOption)
+}
+
+// notificationForwarder is what the gateway needs from s3notification.Forwarder.
+type notificationForwarder interface {
+	Sync(reg *s3notification.Registry)
+	Close()
+}
+
+// newNotificationForwarder elects forwarders through the filers' lock ring and
+// stores their offsets in the filer; without filers there is neither.
+func (s3a *S3ApiServer) newNotificationForwarder() notificationForwarder {
+	if s3a.objectWriteLockClient == nil || len(s3a.option.Filers) == 0 {
+		return nil
+	}
+	accessor := &filer_client.FilerClientAccessor{
+		GetGrpcDialOption: func() grpc.DialOption { return s3a.option.GrpcDialOption },
+		GetFilers: func() []pb.ServerAddress {
+			if s3a.filerClient != nil {
+				if filers := s3a.filerClient.GetAllFilers(); len(filers) > 0 {
+					return filers
+				}
+			}
+			return s3a.option.Filers
+		},
+		TokenSource: security.FilerAdminToken,
+	}
+	owner := fmt.Sprintf("s3-%s-%d", util.JoinHostPort(s3a.option.AdvertisedHost(), s3a.option.Port), s3a.randomClientId)
+	return s3notification.NewForwarder(s3a.notificationBrokers, security.LoadClientTLS(util.GetViper(), "grpc.msg_broker"),
+		offset.NewFilerConsumerGroupOffsetStorageWithAccessor(accessor), s3a.objectWriteLockClient, owner)
 }
 
 // notificationBrokers lists the brokers a publisher bootstraps from: the one
@@ -207,9 +241,13 @@ func notificationPrincipal(r *http.Request) string {
 	return s3_constants.AccountAnonymousId
 }
 
-// syncNotificationPublisher gives every target in reg a publisher worker.
+// syncNotificationPublisher gives every target in reg a publisher worker and,
+// when it has a destination, a forwarder.
 func (s3a *S3ApiServer) syncNotificationPublisher(reg *s3notification.Registry) {
 	if s3a.notificationPublisher != nil {
 		s3a.notificationPublisher.Sync(reg)
+	}
+	if s3a.notificationForwarder != nil {
+		s3a.notificationForwarder.Sync(reg)
 	}
 }
