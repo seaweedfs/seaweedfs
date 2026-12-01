@@ -226,3 +226,22 @@ func TestLookupRepairIsRedoneOnASuccessorsSave(t *testing.T) {
 		t.Fatalf("answered %v, stored %v", resp.BrokerPartitionAssignments[0], got)
 	}
 }
+
+// A configure that both repairs a dead leader and changes retention saves once,
+// rather than having its update refused against its own repair.
+func TestConfigureTopicSavesItsRepairWithTheUpdate(t *testing.T) {
+	f, b := newBalancer(t, "127.0.0.1:18888", "127.0.0.1:19999")
+	f.put(topicConfPath, topicConfEntry(pairAt("127.0.0.1:40000", "127.0.0.1:19999", 1)))
+	retention := &mq_pb.TopicRetention{RetentionSeconds: 3600, Enabled: true}
+
+	if _, err := b.ConfigureTopic(context.Background(), &mq_pb.ConfigureTopicRequest{Topic: fenceTestTopic.ToPbTopic(), PartitionCount: 1, Retention: retention}); err != nil {
+		t.Fatal(err)
+	}
+	if txns := f.transactions(); len(txns) != 1 {
+		t.Fatalf("%d saves, want the repair and the retention in one", len(txns))
+	}
+	stored := f.topicConf(t)
+	if got := stored.BrokerPartitionAssignments[0]; got.LeaderBroker != "127.0.0.1:18888" || got.Epoch != 2 || !proto.Equal(stored.Retention, retention) {
+		t.Fatalf("stored %s at epoch %d retention %v", got.LeaderBroker, got.Epoch, stored.Retention)
+	}
+}
