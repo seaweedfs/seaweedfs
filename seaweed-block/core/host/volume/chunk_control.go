@@ -883,34 +883,38 @@ func (c *chunkControl) snapshotOperationAttempt(ctx context.Context, volumeID st
 			// Request cancellation stops work, not the durable outcome record. This
 			// joined, bounded cleanup writes only its own receipt, never HEAD.
 			cleanup, stop := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
-			status, code, retryable := chunkErrorCode(err)
+			// A provider failure is not proof that its HEAD publication did not
+			// apply. Only the pre-execution checks above may record refusal.
+			// First honor a terminal outcome another observer already settled.
+			if current, found, readErr := store.ReadSnapshotOperation(cleanup, op.ID, op.Verb); readErr == nil && found {
+				if result, terminalErr, terminal := snapshotOperationTerminalAnswer(current); terminal {
+					stop()
+					return result, terminalErr
+				}
+			}
+			_, code, _ := chunkErrorCode(err)
 			if code == codeFenced || code == codeEpochStale || code == codeNotPrimary {
+				// A displaced worker may observe a receipt, but cannot mutate it.
 				stop()
 				return chunkstore.SnapshotInfo{}, err
 			}
-			state := "stalled"
-			var detail []chunkstore.SnapshotOperationFailure
-			if !retryable && status >= 400 && status < 500 && ctx.Err() == nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
-				state = "refused"
-				msg := err.Error()
-				var ce *chunkstore.CatalogError
-				if errors.As(err, &ce) {
-					msg = ce.Detail()
+			_, writeErr := store.AdvanceSnapshotOperation(cleanup, op, "stalled", nil, "")
+			if errors.Is(writeErr, chunkstore.ErrSnapshotOperationOwner) || errors.Is(writeErr, chunkstore.ErrSnapshotOperationTerminal) {
+				current, found, readErr := store.ReadSnapshotOperation(cleanup, op.ID, op.Verb)
+				stop()
+				if readErr != nil {
+					return chunkstore.SnapshotInfo{}, errors.Join(err, readErr)
 				}
-				if len(msg) > 512 {
-					msg = "snapshot operation refused (detail exceeds receipt bound)"
+				if found {
+					if result, terminalErr, terminal := snapshotOperationTerminalAnswer(current); terminal {
+						return result, terminalErr
+					}
 				}
-				detail = []chunkstore.SnapshotOperationFailure{{Status: status, Message: msg}}
-			} else {
-				code = ""
+				return chunkstore.SnapshotInfo{}, chunkstore.ErrSnapshotOperationOwner
 			}
-			_, writeErr := store.AdvanceSnapshotOperation(cleanup, op, state, nil, code, detail...)
 			stop()
-			if writeErr != nil && !errors.Is(writeErr, chunkstore.ErrSnapshotOperationOwner) && !errors.Is(writeErr, chunkstore.ErrSnapshotOperationTerminal) {
+			if writeErr != nil {
 				return chunkstore.SnapshotInfo{}, errors.Join(err, writeErr)
-			}
-			if state == "refused" && writeErr == nil {
-				return chunkstore.SnapshotInfo{}, &snapshotOperationRefusal{status: status, code: code, message: detail[0].Message, cause: err}
 			}
 		}
 		return chunkstore.SnapshotInfo{}, err

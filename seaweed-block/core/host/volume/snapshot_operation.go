@@ -2,6 +2,7 @@ package volume
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"maps"
 	"net/http"
@@ -13,6 +14,18 @@ import (
 )
 
 const snapshotOperationQueueLimit = 4096
+
+func snapshotOperationTerminalAnswer(op chunkstore.SnapshotOperation) (chunkstore.SnapshotInfo, error, bool) {
+	if op.State == "refused" {
+		return chunkstore.SnapshotInfo{}, &snapshotOperationRefusal{status: op.ErrorStatus, code: op.ErrorCode, message: op.ErrorMessage}, true
+	}
+	if op.State != "succeeded" {
+		return chunkstore.SnapshotInfo{}, nil, false
+	}
+	var result chunkstore.SnapshotInfo
+	err := json.Unmarshal(op.Result, &result)
+	return result, err, true
+}
 
 type snapshotOperationJob struct {
 	volume    string

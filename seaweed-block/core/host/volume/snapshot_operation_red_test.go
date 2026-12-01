@@ -13,7 +13,132 @@ import (
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/layout"
 	"github.com/seaweedfs/seaweed-block/core/frontend/durable"
 	"github.com/seaweedfs/seaweed-block/core/frontend/durable/testutil"
+	"github.com/seaweedfs/seaweed-block/core/storage"
 )
+
+type snapshotOperationAnswerFault struct {
+	*durable.DurableProvider
+	after  func(context.Context, layout.Head) error
+	before error
+}
+
+func (p *snapshotOperationAnswerFault) SnapshotVolume(ctx context.Context, volume, name string, meta layout.SnapshotMeta) (layout.Head, error) {
+	if p.before != nil {
+		return layout.Head{}, p.before
+	}
+	h, err := p.DurableProvider.SnapshotVolume(ctx, volume, name, meta)
+	if err == nil && p.after != nil {
+		return h, p.after(ctx, h)
+	}
+	return h, err
+}
+
+func TestSnapshotOperationAppliedAnswerFailureNeverBecomesRefused(t *testing.T) {
+	for _, settled := range []bool{false, true} {
+		t.Run(map[bool]string{false: "unsettled", true: "settled-by-removal"}[settled], func(t *testing.T) {
+			ctx := context.Background()
+			dp, f, s, head := limitVolume(t)
+			if _, err := s.Write(0, bytes.Repeat([]byte{'A'}, 4096)); err != nil {
+				t.Fatal(err)
+			}
+			st, err := f.Catalog.Store(f.Ref)
+			if err != nil {
+				t.Fatal(err)
+			}
+			p := &snapshotOperationAnswerFault{DurableProvider: dp}
+			p.after = func(ctx context.Context, h layout.Head) error {
+				if settled {
+					if _, err := st.SettleSnapshotOperationFromHead(ctx, h, "daily"); err != nil {
+						t.Fatal(err)
+					}
+				}
+				return errors.Join(storage.ErrChunkCASOutcomeUnknown, storage.ErrChunkLayerDetached)
+			}
+			req := ChunkSnapshotRequest{Name: "daily", RequestID: "applied-confirmation-lost"}
+			ctl := NewChunkControl(p, f.Catalog, f.Ref)
+			got, err := ctl.Snapshot(ctx, "v1", req)
+			op, found, readErr := st.ReadSnapshotOperation(ctx, req.RequestID, "create")
+			if readErr != nil || !found || op.State == "refused" {
+				t.Fatalf("applied write became final refusal: %+v found=%v err=%v", op, found, readErr)
+			}
+			if settled && (err != nil || got.Name != "daily") {
+				t.Fatalf("lost receipt race ignored stored success: %+v %v", got, err)
+			}
+			before := head()
+			again, err := NewChunkControl(dp, f.Catalog, f.Ref).Snapshot(ctx, "v1", req)
+			if err != nil || again.Name != "daily" || !reflect.DeepEqual(before, head()) {
+				t.Fatalf("retry failed original result or republished: %+v %v", again, err)
+			}
+			if _, err := f.Catalog.DeleteSnapshot(ctx, f.Ref, "daily"); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestSnapshotOperationFailureBeforePublicationRemainsNonterminal(t *testing.T) {
+	ctx := context.Background()
+	dp, f, _, head := limitVolume(t)
+	p := &snapshotOperationAnswerFault{DurableProvider: dp, before: storage.ErrChunkLayerDetached}
+	req := ChunkSnapshotRequest{Name: "daily", RequestID: "pre-publication-failure"}
+	_, err := NewChunkControl(p, f.Catalog, f.Ref).Snapshot(ctx, "v1", req)
+	if err == nil {
+		t.Fatal("fault returned success")
+	}
+	st, _ := f.Catalog.Store(f.Ref)
+	op, found, err := st.ReadSnapshotOperation(ctx, req.RequestID, "create")
+	if err != nil || !found || op.State != "stalled" {
+		t.Fatalf("uncertain work became terminal: %+v found=%v err=%v", op, found, err)
+	}
+	if _, err = NewChunkControl(dp, f.Catalog, f.Ref).Snapshot(ctx, "v1", req); err != nil {
+		t.Fatal(err)
+	}
+	before := head()
+	if _, err = NewChunkControl(dp, f.Catalog, f.Ref).Snapshot(ctx, "v1", req); err != nil || !reflect.DeepEqual(before, head()) {
+		t.Fatalf("replay republished: %v", err)
+	}
+}
+
+func TestSnapshotOperationFencedFailurePreservesPublishedBinding(t *testing.T) {
+	for _, door := range []string{"control", "catalog", "retention"} {
+		t.Run(door, func(t *testing.T) {
+			ctx := context.Background()
+			dp, f, s, head := limitVolume(t)
+			if _, err := s.Write(0, bytes.Repeat([]byte{'A'}, 4096)); err != nil {
+				t.Fatal(err)
+			}
+			p := &snapshotOperationAnswerFault{DurableProvider: dp, after: func(context.Context, layout.Head) error {
+				return errors.Join(storage.ErrChunkCASOutcomeUnknown, storage.ErrChunkLayerFenced)
+			}}
+			req := ChunkSnapshotRequest{Name: "daily", RequestID: "fenced-confirmation"}
+			if _, err := NewChunkControl(p, f.Catalog, f.Ref).Snapshot(ctx, "v1", req); !errors.Is(err, storage.ErrChunkLayerFenced) {
+				t.Fatalf("fencing evidence lost: %v", err)
+			}
+			st, _ := f.Catalog.Store(f.Ref)
+			op, found, err := st.ReadSnapshotOperation(ctx, req.RequestID, "create")
+			if err != nil || !found || op.State != "running" {
+				t.Fatalf("fenced worker mutated its receipt: %+v %v", op, err)
+			}
+			original := chunkstore.SnapshotInfoFromHead("v1", "daily", head())
+			switch door {
+			case "control":
+				_, err = NewChunkControl(dp, f.Catalog, f.Ref).DeleteSnapshot(ctx, "v1", "daily")
+			case "catalog":
+				_, err = f.Catalog.DeleteSnapshot(ctx, f.Ref, "daily")
+			case "retention":
+				_, err = layout.RunRetireSnapshot(ctx, st, "daily", original.CreatedNs+1)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			before := head()
+			got, err := NewChunkControl(dp, f.Catalog, f.Ref).Snapshot(ctx, "v1", req)
+			if err != nil || !sameSnapshotOutcome(original, got) || !reflect.DeepEqual(before, head()) {
+				t.Fatalf("removed fenced publication lost original outcome: %+v %v", got, err)
+			}
+		})
+	}
+}
 
 func sameSnapshotOutcome(a, b chunkstore.SnapshotInfo) bool {
 	// A replay may decorate the answer, but cannot change the original facts.
