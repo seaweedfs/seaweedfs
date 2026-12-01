@@ -1,6 +1,7 @@
 package chunkstore
 
 import (
+	"bytes"
 	"context"
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/filerpb"
 	"google.golang.org/protobuf/proto"
@@ -15,11 +16,15 @@ type verifyProductionStore struct {
 	Blobs
 }
 
+func (f verifyProductionStore) HeadBlob(ctx context.Context, fid string) (uint64, error) {
+	return f.Blobs.(BlobHeaders).HeadBlob(ctx, fid)
+}
+
 // Use the production creators, not a hand-written name-only directory: a
 // restored image borrows the source's chunks while owning copied metadata.
 func TestVerifyProductionLayoutCurrentAndRestored(t *testing.T) {
 	ctx := context.Background()
-	c, source, _, _ := cleanFixture(t)
+	c, source := verifyProductionFixture(t)
 	target := newRef(t, "restored")
 	if _, err := c.Restore(ctx, source, "s", target); err != nil {
 		t.Fatal(err)
@@ -58,7 +63,7 @@ func (f *verifyMovingDependent) LookupEntry(ctx context.Context, dir, name strin
 }
 func TestVerifyConfirmsDependentHeadBeforeReportingOrphans(t *testing.T) {
 	ctx := context.Background()
-	c, source, _, _ := cleanFixture(t)
+	c, source := verifyProductionFixture(t)
 	target := newRef(t, "restored")
 	if _, err := c.Restore(ctx, source, "s", target); err != nil {
 		t.Fatal(err)
@@ -79,4 +84,22 @@ func TestVerifyConfirmsDependentHeadBeforeReportingOrphans(t *testing.T) {
 	if err != nil || r.Complete || r.OrphansChecked || len(r.Findings) != 0 || f.reads != 2 {
 		t.Fatalf("moving dependent: %+v %v reads=%d", r, err, f.reads)
 	}
+}
+
+// Unlike catalog-only fixtures, a verifier fixture stores full geometry-sized chunks.
+func verifyProductionFixture(t *testing.T) (*BCatalog, VolumeRef) {
+	t.Helper()
+	c, err := NewBCatalog(NewMemFiler(), newFakeBlobs(), "/blocks")
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := newRef(t, "source")
+	if _, err := c.CreateVolume(context.Background(), source, layout.Geometry{SizeBytes: 64 * 4096, BlockSize: 4096, ChunkBytes: 4 * 4096}); err != nil {
+		t.Fatal(err)
+	}
+	commitSnapshot(t, c, source, bytes.Repeat([]byte{7}, 4*4096), "s")
+	if err := c.f.CreateEntry(context.Background(), path.Join(c.base, source.Dir(), layout.PoolDir), &filerpb.Entry{Name: "0", IsDirectory: true}, false); err != nil {
+		t.Fatal(err)
+	}
+	return c, source
 }

@@ -43,7 +43,7 @@ func verifyCLIFixture(t *testing.T) (*manifestFixtureFiler, string) {
 	oldResolve := resolveVolumeID
 	resolveVolumeID = func(context.Context, string, string) (layout.VolumeID, error) { return id, nil }
 	t.Cleanup(func() { resolveVolumeID = oldResolve })
-	vb, err := layout.Volume{ID: id, Name: "v1", Geometry: layout.Geometry{SizeBytes: 64 * 4096, BlockSize: 4096, ChunkBytes: 4 * 4096}, Format: layout.VolumeFormat}.Encode()
+	vb, err := layout.Volume{ID: id, Name: "v1", Geometry: layout.Geometry{SizeBytes: 64 * 4096, BlockSize: 4096, ChunkBytes: 4096}, Format: layout.VolumeFormat}.Encode()
 	if err != nil {
 		t.Fatal(err)
 	}

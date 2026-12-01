@@ -264,6 +264,16 @@ type fakeBlobs struct {
 
 func newFakeBlobs() *fakeBlobs { return &fakeBlobs{data: map[string][]byte{}} }
 
+func (b *fakeBlobs) HeadBlob(_ context.Context, fid string) (uint64, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	d, ok := b.data[fid]
+	if !ok {
+		return 0, ErrBlobNotFound
+	}
+	return uint64(len(d)), nil
+}
+
 func (b *fakeBlobs) Put(_ context.Context, d []byte) (string, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
