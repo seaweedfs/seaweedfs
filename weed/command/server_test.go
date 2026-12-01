@@ -73,6 +73,14 @@ func TestServerDefaultBrokerYieldsToVolumeGrpcPort(t *testing.T) {
 	if err := s3opt.checkMqBrokerPort("mq.broker.port", true, serverPortsBesideS3()...); err == nil {
 		t.Fatal("explicit -mq.broker.port on the volume gRPC port was accepted")
 	}
+
+	publicPort := *serverOptions.v.publicPort
+	t.Cleanup(func() { *serverOptions.v.publicPort = publicPort })
+	*serverOptions.v.port, *serverOptions.v.publicPort = 8080, 17777
+	s3opt = gatewayWithBroker(8333, 0, 17777)
+	if err := s3opt.checkMqBrokerPort("mq.broker.port", false, serverPortsBesideS3()...); err != nil || s3opt.mqBroker != nil {
+		t.Fatalf("default broker on the volume public port: err %v, broker kept %v", err, s3opt.mqBroker != nil)
+	}
 }
 
 func TestServerMqBrokerFlagDefaults(t *testing.T) {

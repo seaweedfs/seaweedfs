@@ -282,6 +282,9 @@ func serverPortsBesideS3() []int {
 	}
 	if *isStartingVolumeServer {
 		ports = append(ports, withGrpc(serverOptions.v.port, serverOptions.v.portGrpc)...)
+		if *serverOptions.v.publicPort != 0 {
+			ports = append(ports, *serverOptions.v.publicPort)
+		}
 	}
 	if *isStartingFiler {
 		ports = append(ports, withGrpc(filerOptions.port, filerOptions.portGrpc)...)
