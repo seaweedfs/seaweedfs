@@ -13,6 +13,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/mq/topic"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/mq_pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/schema_pb"
 	"github.com/seaweedfs/seaweedfs/weed/stats"
 	"google.golang.org/grpc"
 )
@@ -40,12 +41,12 @@ const (
 type Message struct {
 	Target string
 	Key    []byte
-	Value  []byte
+	Value  *schema_pb.RecordValue
 }
 
 // topicPublisher is what Publisher needs from pub_client.TopicPublisher.
 type topicPublisher interface {
-	Publish(key, value []byte) (<-chan struct{}, error)
+	PublishRecord(key []byte, value *schema_pb.RecordValue) (<-chan struct{}, error)
 	Shutdown() error
 }
 
@@ -77,8 +78,9 @@ type targetWorker struct {
 }
 
 type pendingRecord struct {
-	key, value []byte
-	acked      chan struct{}
+	key   []byte
+	value *schema_pb.RecordValue
+	acked chan struct{}
 }
 
 // NewPublisher returns a publisher that reaches the brokers listed by brokers,
@@ -98,6 +100,7 @@ func NewPublisher(brokers func() []string, grpcDialOption grpc.DialOption) *Publ
 			PartitionCount: TopicPartitionCount,
 			Brokers:        p.brokers(),
 			PublisherName:  "s3-notification",
+			RecordType:     EventRecordType(),
 			GrpcDialOption: p.grpcDialOption,
 		})
 	}
@@ -234,7 +237,7 @@ func (p *Publisher) runWorker(ctx context.Context, w *targetWorker) {
 			return
 		case record := <-w.queue:
 			stats.S3NotificationQueueDepthGauge.WithLabelValues(w.name).Set(float64(len(w.queue)))
-			acked, err := publisher.Publish(record.key, record.value)
+			acked, err := publisher.PublishRecord(record.key, record.value)
 			if err != nil {
 				w.countDrop(err.Error())
 				continue
@@ -283,8 +286,10 @@ func (p *Publisher) setUp(ctx context.Context, w *targetWorker) topicPublisher {
 	}
 }
 
-// configureTopicOnBroker creates the topic, or sets its retention when it
-// exists; the call is idempotent, so every gateway makes it.
+// configureTopicOnBroker creates the topic with the event record type, or
+// updates its schema and retention when it exists; the call is idempotent, so
+// every gateway makes it. The schema format is left empty, as for the other
+// schematized topics: records are native RecordValues.
 func (p *Publisher) configureTopicOnBroker(ctx context.Context, t topic.Topic) error {
 	brokers := p.brokers()
 	if len(brokers) == 0 {
@@ -294,8 +299,10 @@ func (p *Publisher) configureTopicOnBroker(ctx context.Context, t topic.Topic) e
 	for _, broker := range brokers {
 		lastErr = pb.WithBrokerGrpcClient(false, broker, p.grpcDialOption, func(client mq_pb.SeaweedMessagingClient) error {
 			_, err := client.ConfigureTopic(ctx, &mq_pb.ConfigureTopicRequest{
-				Topic:          t.ToPbTopic(),
-				PartitionCount: TopicPartitionCount,
+				Topic:             t.ToPbTopic(),
+				PartitionCount:    TopicPartitionCount,
+				MessageRecordType: EventRecordType(),
+				KeyColumns:        EventKeyColumns,
 				Retention: &mq_pb.TopicRetention{
 					RetentionSeconds: int64(TopicRetention / time.Second),
 					Enabled:          true,

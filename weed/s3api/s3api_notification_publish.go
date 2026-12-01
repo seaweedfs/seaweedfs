@@ -79,10 +79,7 @@ func (s3a *S3ApiServer) sendNotificationTestEvents(r *http.Request, bucket strin
 	if len(destinations) == 0 {
 		return nil
 	}
-	value, err := s3notification.TestEventMessage(bucket, request_id.GetFromRequest(r), time.Now().UnixNano())
-	if err != nil {
-		glog.Errorf("build test event for bucket %s: %v", bucket, err)
-	}
+	value := s3notification.TestEventRecord(bucket, request_id.GetFromRequest(r), time.Now().UnixNano())
 	var mu sync.Mutex
 	var failed []string
 	var wg sync.WaitGroup
@@ -91,7 +88,7 @@ func (s3a *S3ApiServer) sendNotificationTestEvents(r *http.Request, bucket strin
 		go func() {
 			defer wg.Done()
 			message := s3notification.Message{Target: target, Key: s3notification.MessageKey(bucket, ""), Value: value}
-			if err == nil && s3a.notificationPublisher != nil && s3a.notificationPublisher.Publish(r.Context(), []s3notification.Message{message}) {
+			if s3a.notificationPublisher != nil && s3a.notificationPublisher.Publish(r.Context(), []s3notification.Message{message}) {
 				return
 			}
 			mu.Lock()
@@ -173,15 +170,10 @@ func (s3a *S3ApiServer) publishObjectEvent(r *http.Request, events ...s3notifica
 				glog.V(1).Infof("bucket %s notification rule %s: target %s no longer resolves", event.Bucket, match.ID, match.Target)
 				continue
 			}
-			value, err := event.Message(match.ID)
-			if err != nil {
-				glog.Errorf("bucket %s notification rule %s: %v", event.Bucket, match.ID, err)
-				continue
-			}
 			messages = append(messages, s3notification.Message{
 				Target: match.Target,
 				Key:    s3notification.MessageKey(event.Bucket, event.Key),
-				Value:  value,
+				Value:  event.RecordValue(match.ID),
 			})
 		}
 	}

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -21,6 +22,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 )
 
 type fakeTopicPublisher struct {
@@ -31,7 +33,7 @@ type fakeTopicPublisher struct {
 	shutdowns int
 }
 
-func (f *fakeTopicPublisher) Publish(key, value []byte) (<-chan struct{}, error) {
+func (f *fakeTopicPublisher) PublishRecord(key []byte, value *schema_pb.RecordValue) (<-chan struct{}, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.keys = append(f.keys, string(key))
@@ -136,6 +138,10 @@ func waitUntil(t *testing.T, what string, cond func() bool) {
 	}
 }
 
+func testRecord() *schema_pb.RecordValue {
+	return (&Event{Name: EventObjectCreatedPut, Bucket: "photos", Key: "k", LogTsNs: 1}).RecordValue("id")
+}
+
 func dropped(target string) float64 {
 	return testutil.ToFloat64(stats.S3NotificationRecordsCounter.WithLabelValues(target, "dropped"))
 }
@@ -143,9 +149,9 @@ func dropped(target string) float64 {
 func TestPublishFansOutToEachTargetAndWaitsForAcks(t *testing.T) {
 	tp := newTestPublisher(t, "orders", "audit")
 	acked := tp.Publish(context.Background(), []Message{
-		{Target: "orders", Key: []byte("b/k1"), Value: []byte("1")},
-		{Target: "audit", Key: []byte("b/k1"), Value: []byte("2")},
-		{Target: "orders", Key: []byte("b/k2"), Value: []byte("3")},
+		{Target: "orders", Key: []byte("b/k1"), Value: testRecord()},
+		{Target: "audit", Key: []byte("b/k1"), Value: testRecord()},
+		{Target: "orders", Key: []byte("b/k2"), Value: testRecord()},
 	})
 	if !acked {
 		t.Fatal("records not acked")
@@ -164,7 +170,7 @@ func TestPublishGivesUpWaitingButKeepsTheRecord(t *testing.T) {
 	tp.Sync(registryOf(t, "slow"))
 
 	start := time.Now()
-	if tp.Publish(context.Background(), []Message{{Target: "slow", Key: []byte("b/k"), Value: []byte("v")}}) {
+	if tp.Publish(context.Background(), []Message{{Target: "slow", Key: []byte("b/k"), Value: testRecord()}}) {
 		t.Fatal("a stalled record reported acked")
 	}
 	if waited := time.Since(start); waited < tp.ackWait || waited > tp.ackWait+time.Second {
@@ -294,7 +300,9 @@ type fakeBroker struct {
 	mu         sync.Mutex
 	configures int32
 	configured *mq_pb.ConfigureTopicRequest
+	recordType []*schema_pb.RecordType // every record type a ConfigureTopic carried
 	stored     map[string][]string
+	values     [][]byte
 }
 
 func (b *fakeBroker) ConfigureTopic(ctx context.Context, req *mq_pb.ConfigureTopicRequest) (*mq_pb.ConfigureTopicResponse, error) {
@@ -307,6 +315,7 @@ func (b *fakeBroker) ConfigureTopic(ctx context.Context, req *mq_pb.ConfigureTop
 	if req.Retention != nil {
 		b.configured = req
 	}
+	b.recordType = append(b.recordType, req.MessageRecordType)
 	return &mq_pb.ConfigureTopicResponse{}, nil
 }
 
@@ -349,6 +358,7 @@ func (b *fakeBroker) PublishMessage(stream mq_pb.SeaweedMessaging_PublishMessage
 		}
 		b.mu.Lock()
 		b.stored[partition] = append(b.stored[partition], string(data.Key))
+		b.values = append(b.values, data.Value)
 		b.mu.Unlock()
 		if err := stream.Send(&mq_pb.PublishMessageResponse{AckTsNs: data.TsNs}); err != nil {
 			return err
@@ -373,7 +383,7 @@ func TestPublisherCreatesTheTopicAndPublishesThroughABroker(t *testing.T) {
 
 	var messages []Message
 	for i := 0; i < 20; i++ {
-		messages = append(messages, Message{Target: "orders", Key: MessageKey("photos", fmt.Sprintf("k%d", i)), Value: []byte("v")})
+		messages = append(messages, Message{Target: "orders", Key: MessageKey("photos", fmt.Sprintf("k%d", i)), Value: testRecord()})
 	}
 	// The first attempts meet a broker still taking the balancer lock.
 	waitUntil(t, "records acked", func() bool { return p.Publish(context.Background(), messages[:1]) })
@@ -388,8 +398,21 @@ func TestPublisherCreatesTheTopicAndPublishesThroughABroker(t *testing.T) {
 	}
 	req := broker.configured
 	if req == nil || req.Topic.Namespace != "s3" || req.Topic.Name != "notify-orders" || req.PartitionCount != 4 ||
-		!req.Retention.Enabled || req.Retention.RetentionSeconds != 7*24*3600 {
+		!req.Retention.Enabled || req.Retention.RetentionSeconds != 7*24*3600 ||
+		!slices.Equal(req.KeyColumns, []string{"bucket_name", "object_key"}) || req.SchemaFormat != "" {
 		t.Fatalf("topic configured as %v", req)
+	}
+	// the MQ publisher configures the topic too; neither may change its schema
+	for _, recordType := range broker.recordType {
+		if !proto.Equal(recordType, EventRecordType()) {
+			t.Fatalf("topic configured with record type %v", recordType)
+		}
+	}
+	for _, value := range broker.values {
+		stored := &schema_pb.RecordValue{}
+		if err := proto.Unmarshal(value, stored); err != nil || !proto.Equal(stored, testRecord()) {
+			t.Fatalf("stored value %v (%v), want the published record", stored, err)
+		}
 	}
 	// every copy of one key landed in one partition
 	partitionOf := map[string]string{}

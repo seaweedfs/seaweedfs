@@ -6,12 +6,10 @@ import (
 	"crypto/md5"
 	"encoding/base64"
 	"encoding/hex"
-	"encoding/json"
 	"fmt"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -109,19 +107,39 @@ func withNotifications(t *testing.T, s3a *S3ApiServer, config *BucketConfig) *fa
 	return publisher
 }
 
-// publishedRecords decodes each published message, keyed by configurationId.
-func publishedRecords(t *testing.T, publisher *fakeNotificationPublisher) map[string]s3notification.Record {
+// eventRecord is the columns of a published record the tests look at.
+type eventRecord struct {
+	Target                                   string
+	Name, Region, Principal, SourceIP, Owner string
+	Key, ETag, VersionID                     string
+	Size                                     *int64
+	Sequencer                                int64
+}
+
+// publishedRecords reads each published record, keyed by configuration_id.
+// Every record must also render as the JSON a destination receives.
+func publishedRecords(t *testing.T, publisher *fakeNotificationPublisher) map[string]eventRecord {
 	t.Helper()
-	records := map[string]s3notification.Record{}
+	records := map[string]eventRecord{}
 	for _, m := range publisher.published() {
-		var body s3notification.Records
-		require.NoError(t, json.Unmarshal(m.Value, &body))
-		require.Len(t, body.Records, 1)
-		record := body.Records[0]
-		key, err := url.QueryUnescape(record.S3.Object.Key)
+		v := m.Value
+		str := func(column string) string { return v.Fields[column].GetStringValue() }
+		record := eventRecord{
+			Target: m.Target,
+			Name:   str(s3notification.ColumnEventName), Region: str(s3notification.ColumnAwsRegion),
+			Principal: str(s3notification.ColumnPrincipalID), SourceIP: str(s3notification.ColumnSourceIP),
+			Owner: str(s3notification.ColumnBucketOwner), Key: str(s3notification.ColumnObjectKey),
+			ETag: str(s3notification.ColumnObjectETag), VersionID: str(s3notification.ColumnObjectVersionID),
+			Sequencer: v.Fields[s3notification.ColumnSequencer].GetInt64Value(),
+		}
+		if size, ok := v.Fields[s3notification.ColumnObjectSize]; ok {
+			n := size.GetInt64Value()
+			record.Size = &n
+		}
+		require.Equal(t, "b/"+record.Key, string(m.Key), "message key")
+		_, err := s3notification.Render(v)
 		require.NoError(t, err)
-		require.Equal(t, "b/"+key, string(m.Key), "message key")
-		records[record.S3.ConfigurationID] = record
+		records[str(s3notification.ColumnConfigurationID)] = record
 	}
 	return records
 }
@@ -142,30 +160,25 @@ func TestPublishObjectEventToTheRuleItMatches(t *testing.T) {
 	publish(s3notification.EventObjectCreatedPut, "stale/x", 45) // its target no longer resolves
 	publish(s3notification.EventObjectRemovedDelete, "out/x", 46)
 
-	targets := map[string]string{}
-	for _, m := range publisher.published() {
-		targets[string(m.Key)] += m.Target + " "
-	}
-	require.Equal(t, map[string]string{"b/in/x": "raw ", "b/out/x": "orders raw "}, targets)
-
 	records := publishedRecords(t, publisher)
 	require.Len(t, records, 3)
 	for id, want := range map[string]struct {
-		name, key string
-		sequencer int64
+		target, name, key string
+		sequencer         int64
 	}{
-		"created-in": {"ObjectCreated:Put", "in/x", 42},
-		"puts":       {"ObjectCreated:Put", "out/x", 43},
-		"removed":    {"ObjectRemoved:Delete", "out/x", 46},
+		"created-in": {"raw", "ObjectCreated:Put", "in/x", 42},
+		"puts":       {"orders", "ObjectCreated:Put", "out/x", 43},
+		"removed":    {"raw", "ObjectRemoved:Delete", "out/x", 46},
 	} {
 		record := records[id]
-		require.Equal(t, want.name, record.EventName, id)
-		require.Equal(t, want.key, record.S3.Object.Key, id)
-		require.Equal(t, s3notification.Sequencer(want.sequencer), record.S3.Object.Sequencer, id)
-		require.Equal(t, "us-east-1", record.AwsRegion)
-		require.Equal(t, "alice", record.UserIdentity.PrincipalID)
-		require.Equal(t, "10.0.3.17", record.RequestParameters["sourceIPAddress"])
-		require.Equal(t, "owner-id", record.S3.Bucket.OwnerIdentity.PrincipalID)
+		require.Equal(t, want.target, record.Target, id)
+		require.Equal(t, want.name, record.Name, id)
+		require.Equal(t, want.key, record.Key, id)
+		require.Equal(t, want.sequencer, record.Sequencer, id)
+		require.Equal(t, "us-east-1", record.Region)
+		require.Equal(t, "alice", record.Principal)
+		require.Equal(t, "10.0.3.17", record.SourceIP)
+		require.Equal(t, "owner-id", record.Owner)
 	}
 }
 
@@ -177,7 +190,7 @@ func TestPublishObjectEventWithoutAStampUsesTheGatewayClock(t *testing.T) {
 		Name: s3notification.EventObjectRemovedDelete, Bucket: "b", Key: "k",
 	})
 	record := publishedRecords(t, publisher)["removed"]
-	require.GreaterOrEqual(t, record.S3.Object.Sequencer, s3notification.Sequencer(before))
+	require.GreaterOrEqual(t, record.Sequencer, before)
 }
 
 func TestPublishObjectEventSkipsBucketsWithoutRules(t *testing.T) {
@@ -238,12 +251,12 @@ func TestPutObjectHandlerPublishesObjectCreatedPut(t *testing.T) {
 	records := publishedRecords(t, publisher)
 	require.Len(t, records, 1)
 	sum := md5.Sum([]byte("hello"))
-	object := records["created-in"].S3.Object
-	require.Equal(t, "in/red+flower.jpg", object.Key)
+	object := records["created-in"]
+	require.Equal(t, "in/red flower.jpg", object.Key)
 	require.Equal(t, int64(5), *object.Size)
 	require.Equal(t, hex.EncodeToString(sum[:]), object.ETag)
-	require.Equal(t, s3notification.Sequencer(filerImpl.lastStamp()), object.Sequencer)
-	require.Equal(t, "ObjectCreated:Put", records["created-in"].EventName)
+	require.Equal(t, filerImpl.lastStamp(), object.Sequencer)
+	require.Equal(t, "ObjectCreated:Put", records["created-in"].Name)
 }
 
 func TestPutObjectHandlerDoesNotPublishAFailedWrite(t *testing.T) {
@@ -304,13 +317,13 @@ func TestCopyObjectHandlerPublishesObjectCreatedCopy(t *testing.T) {
 
 			record, ok := publishedRecords(t, publisher)["created-in"]
 			require.True(t, ok, "no record for the copy")
-			require.Equal(t, "ObjectCreated:Copy", record.EventName)
-			require.Equal(t, "in/dst", record.S3.Object.Key)
-			require.Equal(t, int64(len("copied")), *record.S3.Object.Size)
+			require.Equal(t, "ObjectCreated:Copy", record.Name)
+			require.Equal(t, "in/dst", record.Key)
+			require.Equal(t, int64(len("copied")), *record.Size)
 			sum := md5.Sum([]byte("copied"))
-			require.Equal(t, hex.EncodeToString(sum[:]), record.S3.Object.ETag)
-			require.Equal(t, s3notification.Sequencer(filerImpl.lastStamp()), record.S3.Object.Sequencer)
-			require.Equal(t, w.Header().Get("x-amz-version-id"), record.S3.Object.VersionID)
+			require.Equal(t, hex.EncodeToString(sum[:]), record.ETag)
+			require.Equal(t, filerImpl.lastStamp(), record.Sequencer)
+			require.Equal(t, w.Header().Get("x-amz-version-id"), record.VersionID)
 		})
 	}
 }
@@ -331,9 +344,9 @@ func TestSelfCopyPublishesObjectCreatedCopy(t *testing.T) {
 
 	record, ok := publishedRecords(t, publisher)["created-in"]
 	require.True(t, ok, "no record for the self-copy")
-	require.Equal(t, "ObjectCreated:Copy", record.EventName)
-	require.Equal(t, int64(4), *record.S3.Object.Size)
-	require.Equal(t, s3notification.Sequencer(filerImpl.lastStamp()), record.S3.Object.Sequencer)
+	require.Equal(t, "ObjectCreated:Copy", record.Name)
+	require.Equal(t, int64(4), *record.Size)
+	require.Equal(t, filerImpl.lastStamp(), record.Sequencer)
 }
 
 func TestCompleteMultipartUploadHandlerPublishesObjectCreated(t *testing.T) {
@@ -357,11 +370,11 @@ func TestCompleteMultipartUploadHandlerPublishesObjectCreated(t *testing.T) {
 			records := publishedRecords(t, publisher)
 			require.Len(t, records, 1, "only the ObjectCreated:* rule matches")
 			record := records["created-in"]
-			require.Equal(t, "ObjectCreated:CompleteMultipartUpload", record.EventName)
-			require.Equal(t, int64(len("multipart body")), *record.S3.Object.Size)
-			require.True(t, strings.HasSuffix(record.S3.Object.ETag, "-1"), record.S3.Object.ETag)
-			require.Equal(t, s3notification.Sequencer(filerImpl.lastStamp()), record.S3.Object.Sequencer)
-			require.Equal(t, w.Header().Get("x-amz-version-id"), record.S3.Object.VersionID)
+			require.Equal(t, "ObjectCreated:CompleteMultipartUpload", record.Name)
+			require.Equal(t, int64(len("multipart body")), *record.Size)
+			require.True(t, strings.HasSuffix(record.ETag, "-1"), record.ETag)
+			require.Equal(t, filerImpl.lastStamp(), record.Sequencer)
+			require.Equal(t, w.Header().Get("x-amz-version-id"), record.VersionID)
 		})
 	}
 }
@@ -394,20 +407,20 @@ func TestDeleteObjectHandlerPublishesObjectRemoved(t *testing.T) {
 		s3a, filerImpl, publisher := routedNotificationServer(t, "")
 		deleteObject(t, s3a, "in/x", "")
 		record := publishedRecords(t, publisher)["removed"]
-		require.Equal(t, "ObjectRemoved:Delete", record.EventName)
-		require.Equal(t, "in/x", record.S3.Object.Key)
-		require.Nil(t, record.S3.Object.Size)
-		require.Empty(t, record.S3.Object.VersionID)
-		require.Equal(t, s3notification.Sequencer(filerImpl.lastStamp()), record.S3.Object.Sequencer)
+		require.Equal(t, "ObjectRemoved:Delete", record.Name)
+		require.Equal(t, "in/x", record.Key)
+		require.Nil(t, record.Size)
+		require.Empty(t, record.VersionID)
+		require.Equal(t, filerImpl.lastStamp(), record.Sequencer)
 	})
 	t.Run("versioned, no version id", func(t *testing.T) {
 		s3a, filerImpl, publisher := routedNotificationServer(t, s3_constants.VersioningEnabled)
 		w := deleteObject(t, s3a, "in/x", "")
 		record := publishedRecords(t, publisher)["removed"]
-		require.Equal(t, "ObjectRemoved:DeleteMarkerCreated", record.EventName)
-		require.NotEmpty(t, record.S3.Object.VersionID)
-		require.Equal(t, w.Header().Get("x-amz-version-id"), record.S3.Object.VersionID)
-		require.Equal(t, s3notification.Sequencer(filerImpl.lastStamp()), record.S3.Object.Sequencer)
+		require.Equal(t, "ObjectRemoved:DeleteMarkerCreated", record.Name)
+		require.NotEmpty(t, record.VersionID)
+		require.Equal(t, w.Header().Get("x-amz-version-id"), record.VersionID)
+		require.Equal(t, filerImpl.lastStamp(), record.Sequencer)
 	})
 	t.Run("versioned, one version", func(t *testing.T) {
 		s3a, filerImpl, publisher := routedNotificationServer(t, s3_constants.VersioningEnabled)
@@ -419,9 +432,9 @@ func TestDeleteObjectHandlerPublishesObjectRemoved(t *testing.T) {
 
 		deleteObject(t, s3a, "in/x", versionId)
 		record := publishedRecords(t, publisher)["removed"]
-		require.Equal(t, "ObjectRemoved:Delete", record.EventName)
-		require.Equal(t, versionId, record.S3.Object.VersionID)
-		require.Equal(t, s3notification.Sequencer(filerImpl.lastStamp()), record.S3.Object.Sequencer)
+		require.Equal(t, "ObjectRemoved:Delete", record.Name)
+		require.Equal(t, versionId, record.VersionID)
+		require.Equal(t, filerImpl.lastStamp(), record.Sequencer)
 	})
 	t.Run("suspended, no version id", func(t *testing.T) {
 		s3a, filerImpl, publisher := routedNotificationServer(t, s3_constants.VersioningSuspended)
@@ -430,8 +443,8 @@ func TestDeleteObjectHandlerPublishesObjectRemoved(t *testing.T) {
 		}
 		deleteObject(t, s3a, "in/x", "")
 		record := publishedRecords(t, publisher)["removed"]
-		require.Equal(t, "ObjectRemoved:DeleteMarkerCreated", record.EventName)
-		require.Equal(t, "null", record.S3.Object.VersionID)
+		require.Equal(t, "ObjectRemoved:DeleteMarkerCreated", record.Name)
+		require.Equal(t, "null", record.VersionID)
 	})
 }
 
@@ -493,7 +506,7 @@ func TestPostPolicyBucketHandlerPublishesObjectCreatedPost(t *testing.T) {
 	records := publishedRecords(t, publisher)
 	require.Len(t, records, 1, "only the ObjectCreated:* rule matches a POST")
 	record := records["created-in"]
-	require.Equal(t, "ObjectCreated:Post", record.EventName)
-	require.Equal(t, int64(len("posted")), *record.S3.Object.Size)
-	require.Equal(t, s3notification.Sequencer(filerImpl.lastStamp()), record.S3.Object.Sequencer)
+	require.Equal(t, "ObjectCreated:Post", record.Name)
+	require.Equal(t, int64(len("posted")), *record.Size)
+	require.Equal(t, filerImpl.lastStamp(), record.Sequencer)
 }

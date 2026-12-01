@@ -2,7 +2,6 @@ package s3api
 
 import (
 	"context"
-	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -293,10 +292,9 @@ func TestPutBucketNotificationConfigurationSendsTestEvents(t *testing.T) {
 	for _, m := range messages {
 		targets = append(targets, m.Target)
 		require.Equal(t, "orders-eu/", string(m.Key))
-		var event s3notification.TestEvent
-		require.NoError(t, json.Unmarshal(m.Value, &event))
-		require.Equal(t, "s3:TestEvent", event.Event)
-		require.Equal(t, "orders-eu", event.Bucket)
+		require.True(t, s3notification.IsTestEvent(m.Value))
+		require.Equal(t, "orders-eu", m.Value.Fields[s3notification.ColumnBucketName].GetStringValue())
+		require.NotNil(t, m.Value.Fields[s3notification.ColumnEventTime].GetTimestampValue())
 	}
 	require.ElementsMatch(t, []string{"orders", "raw"}, targets)
 }

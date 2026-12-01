@@ -5,96 +5,156 @@ import (
 	"sort"
 	"testing"
 	"time"
+
+	"github.com/seaweedfs/seaweedfs/weed/mq/schema"
+	"github.com/seaweedfs/seaweedfs/weed/pb/schema_pb"
+	"google.golang.org/protobuf/proto"
 )
 
-func TestRecordCarriesEveryField(t *testing.T) {
-	stamp := time.Date(2026, 11, 30, 19, 29, 36, 483_900_000, time.UTC).UnixNano()
-	event := &Event{
-		Name:        EventObjectCreatedPut,
-		Region:      "us-east-1",
-		Bucket:      "orders",
-		BucketOwner: "owner-id",
-		Key:         "2026/11/red flower.jpg",
-		Size:        1024,
-		ETag:        `"d41d8cd98f00b204e9800998ecf8427e"`,
-		VersionID:   "v1",
-		Principal:   "alice",
-		SourceIP:    "10.0.3.17",
-		RequestID:   "REQ1",
-		LogTsNs:     stamp,
+var goldenStamp = time.Date(2026, 11, 30, 19, 29, 36, 483_900_000, time.UTC).UnixNano()
+
+func goldenCreated() *Event {
+	return &Event{
+		Name: EventObjectCreatedPut, Region: "us-east-1", Bucket: "orders", BucketOwner: "owner-id",
+		Key: "2026/11/red flower.jpg", Size: 1024, ETag: `"d41d8cd98f00b204e9800998ecf8427e"`, VersionID: "v1",
+		Principal: "alice", SourceIP: "10.0.3.17", RequestID: "REQ1", LogTsNs: goldenStamp,
 	}
-	body, err := event.Message("orders-created")
-	if err != nil {
-		t.Fatal(err)
+}
+
+func TestEventRecordTypeColumns(t *testing.T) {
+	recordType := EventRecordType()
+	want := []struct {
+		name     string
+		kind     schema_pb.ScalarType
+		required bool
+	}{
+		{"event_version", schema_pb.ScalarType_STRING, false},
+		{"event_source", schema_pb.ScalarType_STRING, false},
+		{"aws_region", schema_pb.ScalarType_STRING, false},
+		{"event_time", schema_pb.ScalarType_TIMESTAMP, true},
+		{"event_name", schema_pb.ScalarType_STRING, true},
+		{"principal_id", schema_pb.ScalarType_STRING, false},
+		{"source_ip", schema_pb.ScalarType_STRING, false},
+		{"request_id", schema_pb.ScalarType_STRING, false},
+		{"host_id", schema_pb.ScalarType_STRING, false},
+		{"configuration_id", schema_pb.ScalarType_STRING, false},
+		{"bucket_name", schema_pb.ScalarType_STRING, true},
+		{"bucket_owner", schema_pb.ScalarType_STRING, false},
+		{"bucket_arn", schema_pb.ScalarType_STRING, false},
+		{"object_key", schema_pb.ScalarType_STRING, false},
+		{"object_size", schema_pb.ScalarType_INT64, false},
+		{"object_etag", schema_pb.ScalarType_STRING, false},
+		{"object_version_id", schema_pb.ScalarType_STRING, false},
+		{"sequencer", schema_pb.ScalarType_INT64, false},
+		{"upload_id", schema_pb.ScalarType_STRING, false},
+		{"part_number", schema_pb.ScalarType_INT32, false},
+		{"part_size", schema_pb.ScalarType_INT64, false},
+		{"part_etag", schema_pb.ScalarType_STRING, false},
 	}
-	var got map[string]any
-	if err := json.Unmarshal(body, &got); err != nil {
-		t.Fatal(err)
+	if len(recordType.Fields) != len(want) {
+		t.Fatalf("%d columns, want %d", len(recordType.Fields), len(want))
 	}
-	records := got["Records"].([]any)
-	if len(records) != 1 {
-		t.Fatalf("got %d records, want 1", len(records))
-	}
-	r := records[0].(map[string]any)
-	want := map[string]any{
-		"eventVersion": "2.7",
-		"eventSource":  "aws:s3",
-		"awsRegion":    "us-east-1",
-		"eventTime":    "2026-11-30T19:29:36.483Z",
-		"eventName":    "ObjectCreated:Put",
-	}
-	for k, v := range want {
-		if r[k] != v {
-			t.Errorf("%s = %v, want %v", k, r[k], v)
+	for i, w := range want {
+		f := recordType.Fields[i]
+		if f.Name != w.name || f.FieldIndex != int32(i) || f.Type.GetScalarType() != w.kind || f.IsRequired != w.required || f.IsRepeated {
+			t.Errorf("column %d = %v, want %+v", i, f, w)
 		}
 	}
-	if id := r["userIdentity"].(map[string]any)["principalId"]; id != "alice" {
-		t.Errorf("principalId = %v", id)
+	if err := schema.ValidateKeyColumns(recordType, EventKeyColumns); err != nil {
+		t.Fatal(err)
 	}
-	if ip := r["requestParameters"].(map[string]any)["sourceIPAddress"]; ip != "10.0.3.17" {
-		t.Errorf("sourceIPAddress = %v", ip)
+	if !proto.Equal(recordType, EventRecordType()) {
+		t.Fatal("the record type is not stable across calls")
 	}
-	if id := r["responseElements"].(map[string]any)["x-amz-request-id"]; id != "REQ1" {
-		t.Errorf("x-amz-request-id = %v", id)
+}
+
+func TestEventRecordValue(t *testing.T) {
+	r := goldenCreated().RecordValue("orders-created")
+	strings := map[string]string{
+		"event_version": "2.7", "event_source": "aws:s3", "aws_region": "us-east-1", "event_name": "ObjectCreated:Put",
+		"principal_id": "alice", "source_ip": "10.0.3.17", "request_id": "REQ1", "configuration_id": "orders-created",
+		"bucket_name": "orders", "bucket_owner": "owner-id", "bucket_arn": "arn:aws:s3:::orders",
+		"object_key": "2026/11/red flower.jpg", "object_etag": "d41d8cd98f00b204e9800998ecf8427e", "object_version_id": "v1",
 	}
-	s3 := r["s3"].(map[string]any)
-	if s3["s3SchemaVersion"] != "1.0" || s3["configurationId"] != "orders-created" {
-		t.Errorf("s3 = %v", s3)
+	for column, want := range strings {
+		if got := r.Fields[column].GetStringValue(); got != want {
+			t.Errorf("%s = %q, want %q", column, got, want)
+		}
 	}
-	bucket := s3["bucket"].(map[string]any)
-	if bucket["name"] != "orders" || bucket["arn"] != "arn:aws:s3:::orders" ||
-		bucket["ownerIdentity"].(map[string]any)["principalId"] != "owner-id" {
-		t.Errorf("bucket = %v", bucket)
+	if got := r.Fields["event_time"].GetTimestampValue(); got.GetTimestampMicros() != goldenStamp/1000 || !got.GetIsUtc() {
+		t.Errorf("event_time = %v", got)
 	}
-	object := s3["object"].(map[string]any)
-	wantObject := map[string]any{
-		"key":       "2026/11/red+flower.jpg",
-		"size":      float64(1024),
-		"eTag":      "d41d8cd98f00b204e9800998ecf8427e",
-		"versionId": "v1",
-		"sequencer": Sequencer(stamp),
+	if r.Fields["object_size"].GetInt64Value() != 1024 || r.Fields["sequencer"].GetInt64Value() != goldenStamp {
+		t.Errorf("object_size %v, sequencer %v", r.Fields["object_size"], r.Fields["sequencer"])
 	}
-	if len(object) != len(wantObject) {
-		t.Errorf("object has fields %v, want %v", object, wantObject)
+	for _, null := range []string{"host_id", "upload_id", "part_number", "part_size", "part_etag"} {
+		if _, ok := r.Fields[null]; ok {
+			t.Errorf("%s set, want null", null)
+		}
 	}
-	for k, v := range wantObject {
-		if object[k] != v {
-			t.Errorf("object.%s = %v, want %v", k, object[k], v)
+	for column := range r.Fields {
+		found := false
+		for _, f := range EventRecordType().Fields {
+			found = found || f.Name == column
+		}
+		if !found {
+			t.Errorf("column %s is not in the record type", column)
 		}
 	}
 }
 
-func TestRemovalRecordOmitsSizeAndETag(t *testing.T) {
+func TestRemovalRecordValueLeavesSizeAndETagNull(t *testing.T) {
 	for _, name := range []string{EventObjectRemovedDelete, EventObjectRemovedDeleteMarkerCreated} {
-		record := (&Event{Name: name, Key: "k", Size: 7, ETag: "abc", LogTsNs: 1}).Record("id")
-		if record.S3.Object.Size != nil || record.S3.Object.ETag != "" {
-			t.Errorf("%s: size %v, eTag %q", name, record.S3.Object.Size, record.S3.Object.ETag)
+		r := (&Event{Name: name, Bucket: "b", Key: "k", Size: 7, ETag: "abc", LogTsNs: 1}).RecordValue("id")
+		for _, null := range []string{"object_size", "object_etag", "object_version_id"} {
+			if _, ok := r.Fields[null]; ok {
+				t.Errorf("%s: %s set, want null", name, null)
+			}
+		}
+	}
+	r := (&Event{Name: EventObjectCreatedPut, Bucket: "b", Key: "empty", LogTsNs: 1}).RecordValue("id")
+	if size, ok := r.Fields["object_size"]; !ok || size.GetInt64Value() != 0 {
+		t.Fatalf("a created empty object has size %v, want 0", size)
+	}
+}
+
+func TestRenderMatchesTheAwsShape(t *testing.T) {
+	removed := &Event{Name: EventObjectRemovedDelete, Region: "us-east-1", Bucket: "orders", Key: "a+b/c", Principal: "anonymous", SourceIP: "127.0.0.1", LogTsNs: goldenStamp}
+	for _, tc := range []struct {
+		name   string
+		record *schema_pb.RecordValue
+		want   string
+	}{
+		{"created", goldenCreated().RecordValue("orders-created"),
+			`{"Records":[{"eventVersion":"2.7","eventSource":"aws:s3","awsRegion":"us-east-1","eventTime":"2026-11-30T19:29:36.483Z","eventName":"ObjectCreated:Put","userIdentity":{"principalId":"alice"},"requestParameters":{"sourceIPAddress":"10.0.3.17"},"responseElements":{"x-amz-request-id":"REQ1"},"s3":{"s3SchemaVersion":"1.0","configurationId":"orders-created","bucket":{"name":"orders","ownerIdentity":{"principalId":"owner-id"},"arn":"arn:aws:s3:::orders"},"object":{"key":"2026/11/red+flower.jpg","size":1024,"eTag":"d41d8cd98f00b204e9800998ecf8427e","versionId":"v1","sequencer":"18ECE9662E21FA60"}}}]}`},
+		{"removed", removed.RecordValue("gone"),
+			`{"Records":[{"eventVersion":"2.7","eventSource":"aws:s3","awsRegion":"us-east-1","eventTime":"2026-11-30T19:29:36.483Z","eventName":"ObjectRemoved:Delete","userIdentity":{"principalId":"anonymous"},"requestParameters":{"sourceIPAddress":"127.0.0.1"},"responseElements":{},"s3":{"s3SchemaVersion":"1.0","configurationId":"gone","bucket":{"name":"orders","ownerIdentity":{"principalId":""},"arn":"arn:aws:s3:::orders"},"object":{"key":"a%2Bb/c","sequencer":"18ECE9662E21FA60"}}}]}`},
+		{"test event", TestEventRecord("orders", "REQ", goldenStamp),
+			`{"Service":"Amazon S3","Event":"s3:TestEvent","Time":"2026-11-30T19:29:36.483Z","Bucket":"orders","RequestId":"REQ","HostId":""}`},
+	} {
+		// a record read back from the topic is the marshalled one
+		data, err := proto.Marshal(tc.record)
+		if err != nil {
+			t.Fatal(err)
+		}
+		readBack := &schema_pb.RecordValue{}
+		if err := proto.Unmarshal(data, readBack); err != nil {
+			t.Fatal(err)
+		}
+		got, err := Render(readBack)
+		if err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		if string(got) != tc.want {
+			t.Errorf("%s:\n got %s\nwant %s", tc.name, got, tc.want)
 		}
 	}
 }
 
-func TestCreatedRecordKeepsAZeroSize(t *testing.T) {
-	body, err := (&Event{Name: EventObjectCreatedPut, Key: "empty", LogTsNs: 1}).Message("id")
+func TestRenderBatch(t *testing.T) {
+	a := (&Event{Name: EventObjectCreatedPut, Bucket: "b", Key: "a", LogTsNs: 1}).RecordValue("r")
+	b := (&Event{Name: EventObjectRemovedDelete, Bucket: "b", Key: "a", LogTsNs: 2}).RecordValue("r")
+	body, err := Render(a, b)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -102,8 +162,11 @@ func TestCreatedRecordKeepsAZeroSize(t *testing.T) {
 	if err := json.Unmarshal(body, &got); err != nil {
 		t.Fatal(err)
 	}
-	if size := got.Records[0].S3.Object.Size; size == nil || *size != 0 {
-		t.Fatalf("size = %v, want 0", size)
+	if len(got.Records) != 2 || got.Records[0].EventName != "ObjectCreated:Put" || got.Records[1].EventName != "ObjectRemoved:Delete" {
+		t.Fatalf("batch = %+v", got.Records)
+	}
+	if _, err := Render(a, TestEventRecord("b", "", 3)); err == nil {
+		t.Fatal("a test event rendered inside a batch")
 	}
 }
 
@@ -146,17 +209,12 @@ func TestMessageKeyGroupsAnObjectsEvents(t *testing.T) {
 	}
 }
 
-func TestTestEventMessage(t *testing.T) {
-	body, err := TestEventMessage("orders", "REQ", time.Date(2026, 1, 2, 3, 4, 5, 6_000_000, time.UTC).UnixNano())
-	if err != nil {
-		t.Fatal(err)
+func TestTestEventRecord(t *testing.T) {
+	r := TestEventRecord("orders", "REQ", goldenStamp)
+	if !IsTestEvent(r) || r.Fields["bucket_name"].GetStringValue() != "orders" || r.Fields["request_id"].GetStringValue() != "REQ" {
+		t.Fatalf("test event = %v", r)
 	}
-	var got TestEvent
-	if err := json.Unmarshal(body, &got); err != nil {
-		t.Fatal(err)
-	}
-	want := TestEvent{Service: "Amazon S3", Event: "s3:TestEvent", Time: "2026-01-02T03:04:05.006Z", Bucket: "orders", RequestID: "REQ"}
-	if got != want {
-		t.Fatalf("test event = %+v, want %+v", got, want)
+	if IsTestEvent(goldenCreated().RecordValue("id")) {
+		t.Fatal("an object event read as a test event")
 	}
 }
