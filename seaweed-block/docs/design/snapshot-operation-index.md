@@ -1,0 +1,81 @@
+# Snapshot operation receipt index
+
+Snapshot operations use a bounded per-volume filer index and one small receipt
+file per admitted sequence. The index is the authority for admission identity,
+capacity, order and eligibility for retirement. A receipt file alone is never
+authority. The implementation remains under development with the asynchronous
+operation executor; this is not a release-branch compatibility promise.
+
+```text
+new ID -> CAS INDEX (allocate sequence; retire oldest flagged terminal if full)
+       -> remove retired receipt -> exclusive create op-<sequence>
+pending advance -> receipt owner/revision CAS
+terminal advance -> receipt owner/revision CAS -> terminal flag in INDEX
+missing indexed receipt -> same-intent retry -> HEAD binding? settle only
+                                             -> otherwise create accepted intent
+retired sequence -> operation_retired, even if its orphan file still exists
+```
+
+The binary index has a 48-byte header (magic/version, volume identity, revision,
+next sequence, count and reserved zero bytes), followed by 73 bytes per slot:
+8-byte sequence, full 32-byte request-key digest, full 32-byte intent commitment
+and a one-byte terminal flag. Slots are in admission order. At 4096 slots the
+inline body is exactly 299,056 bytes. Decode refuses malformed lengths, flags,
+identities, revision attributes, repeated keys and non-monotonic sequences before
+accepting the observation. Sequences and revisions never wrap.
+
+The key commits to verb and client ID. The intent commits to snapshot name and
+the caller's full canonical intent fingerprint, including when that caller
+supplies an inconsistent name/fingerprint pair. No short hash is used. The
+immutable instance derives from volume identity and admission sequence; it is
+not separately stored in the index. Each receipt is at most 8192 bytes, and its
+sequence-qualified filename cannot alias an earlier incarnation of the same
+client ID. Its canonical bytes and attributes must agree with the index slot.
+
+The bound counts accepted, running, stalled, succeeded and refused receipts.
+At capacity, only the oldest terminal-flagged slot retires. A stalled operation
+never retires. If no flag is set, admission checks for persisted terminal files
+whose flag publication was interrupted and repairs one before retrying capacity;
+otherwise it refuses retryably with `operation records full: 4096 pending`.
+Flag publication may lag a durable terminal file, and a same-ID replay repairs
+that lag before answering. A terminal flag never leads its file.
+
+An uncertain index write or receipt write is retryable. Retrying the same ID
+reads the index rather than allocating a second identity. If its receipt is
+missing, the index's intent commitment still refuses changed intent. A creating
+HEAD binding retains the sequence and full canonical intent fingerprint along
+with instance, owner and original publication generation/epoch. That redundant
+fingerprint lets settlement validate the index commitment before reconstructing
+a missing receipt from the binding; it grants no separate publication authority.
+Reconstruction is success-only and never performs another cut. Missing HEAD
+refuses recovery. A missing terminal file without a matching binding is refused
+as corruption, not reclassified as a fresh operation.
+
+Retirement removes a slot in the same CAS that admits its replacement; receipt
+cleanup follows. A crash can leave an orphan file but cannot make it answerable
+or adoptable. Repair of a torn admission sweeps sequence-qualified orphan files
+with bounded listing pages. A collector only deletes sequences below its
+observed high water and absent from that index, so newer admissions cannot be
+collected by an older observation. Conditional cleanup is idempotent. A removal
+of an already settled, retired HEAD binding is allowed; a retained nonterminal
+binding still settles before the HEAD removal. Handles bind volume identity,
+client ID, verb, immutable instance and sequence. A retired sequence answers
+typed `operation_retired` (HTTP 410), including after the client ID is reused.
+
+## Resource costs
+
+| Operation | Local memory | Filer I/O | Dependence on history or volume size |
+| --- | --- | --- | --- |
+| Admit / retire | O(K) compact index decode/copy; one small receipt | Read/CAS index, create receipt, conditional removal of retired receipt | K is fixed at 4096; independent of volume bytes and total past operations |
+| Pending owner/state advance | O(K) index validation plus bounded receipt | Read index/receipt, CAS one receipt; no index rewrite | Same fixed K; no full-receipt table |
+| Terminal advance | Same | Persist receipt first, then CAS terminal flag | Same fixed K |
+| Poll / replay | O(K) index decode plus bounded receipt | Index and one receipt lookup | Read-only polling; no worker or HEAD writes |
+| Recover lagging terminal flag at capacity | Same | Up to K receipt lookups before a repair/refusal | Exceptional bounded scan; normal flagged retirement needs no receipt scan |
+| Repair missing receipt / interrupted retirement | Same plus one 128-entry listing page and retained-sequence set | HEAD read, paged orphan listing and conditional removals, receipt create or binding settlement | Context-bounded recovery; no cross-process lock or unbounded tombstone list |
+
+The fixed index body is rewritten on admission and flag publication. Temporary
+Go decode/copy allocations exceed its serialized byte count; concurrent requests
+multiply those allocations and CAS conflicts may require another attempt. No
+native latency, peak-heap or whole-unit qualification is claimed by this design
+note. Receipt bytes are not copied en masse at each transition. Asynchronous
+catalog delete and native interruption qualification remain separate unit work.

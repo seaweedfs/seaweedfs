@@ -316,6 +316,12 @@ func writeChunkFailure(w http.ResponseWriter, err error) {
 // attempt was also refused or the re-read failed on the remote; otherwise
 // a refused capture reports why it was refused.
 func chunkErrorCode(err error) (int, string, bool) {
+	if errors.Is(err, chunkstore.ErrSnapshotOperationRetired) {
+		return http.StatusGone, "operation_retired", false
+	}
+	if errors.Is(err, chunkstore.ErrSnapshotOperationIncomplete) {
+		return http.StatusServiceUnavailable, "operation_incomplete", true
+	}
 	if errors.Is(err, chunkstore.ErrSnapshotOperationIntent) {
 		return http.StatusConflict, "operation_conflict", false
 	}
@@ -890,7 +896,7 @@ func (c *chunkControl) snapshotOperationAttempt(ctx context.Context, volumeID st
 	}
 	meta := layout.SnapshotMeta{CreatedNs: time.Now().UnixNano(), Class: req.Class, ExpiresNs: req.ExpiresAtNs, Labels: maps.Clone(req.Labels)}
 	if store != nil {
-		meta.Operation = &layout.SnapshotOperationBinding{ID: op.ID, Instance: op.Instance, Owner: op.Owner}
+		meta.Operation = &layout.SnapshotOperationBinding{ID: op.ID, Instance: op.Instance, Owner: op.Owner, Sequence: op.Sequence, Fingerprint: op.Fingerprint}
 	}
 	h, err := p.SnapshotVolume(hostlimit.WithClass(ctx, hostlimit.Urgent), volumeID, req.Name, meta)
 	if err != nil {

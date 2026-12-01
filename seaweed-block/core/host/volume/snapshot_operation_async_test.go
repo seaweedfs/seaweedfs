@@ -277,6 +277,14 @@ func TestSnapshotOperationAsyncQueueCapacityRefusesBeforeIntent(t *testing.T) {
 	if _, err := ctl.Snapshot(ctx, "v1", terminalRequest); err != nil {
 		t.Fatal(err)
 	}
+	terminalStore, err := f.Catalog.Store(f.Ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	terminalReceipt, found, err := terminalStore.ReadSnapshotOperation(ctx, terminalRequest.RequestID, "create")
+	if err != nil || !found {
+		t.Fatalf("terminal handle seed: found=%v err=%v", found, err)
+	}
 	if _, err := s.Write(0, bytes.Repeat([]byte{'A'}, 4096)); err != nil {
 		t.Fatal(err)
 	}
@@ -301,8 +309,13 @@ func TestSnapshotOperationAsyncQueueCapacityRefusesBeforeIntent(t *testing.T) {
 				t.Fatal("first worker did not enter upload")
 			}
 		}
+		if i == 4094 {
+			if _, err := ctl.startSnapshotOperation(ctx, "v1", terminalRequest); err != nil {
+				t.Fatalf("retained terminal replay consumed capacity: %v", err)
+			}
+		}
 	}
-	_, err := ctl.startSnapshotOperation(ctx, "v1", ChunkSnapshotRequest{Name: "overflow", RequestID: "overflow"})
+	_, err = ctl.startSnapshotOperation(ctx, "v1", ChunkSnapshotRequest{Name: "overflow", RequestID: "overflow"})
 	var busy *chunkstore.CatalogError
 	if !errors.As(err, &busy) || busy.Code != "operation_capacity" || !busy.Retryable {
 		t.Fatalf("4097th pending operation was not refused retryably: %v", err)
@@ -317,8 +330,17 @@ func TestSnapshotOperationAsyncQueueCapacityRefusesBeforeIntent(t *testing.T) {
 	if _, err := ctl.startSnapshotOperation(ctx, "v1", ChunkSnapshotRequest{Name: "q-0", RequestID: "pending-0"}); err != nil {
 		t.Fatalf("duplicate consumed capacity: %v", err)
 	}
-	if _, err := ctl.startSnapshotOperation(ctx, "v1", terminalRequest); err != nil {
-		t.Fatalf("terminal replay consumed capacity: %v", err)
+	// The last new admission retired this oldest terminal record. It is no
+	// longer a retained replay; the all-pending durable/queue bound applies.
+	if _, found, err := store.ReadSnapshotOperation(ctx, terminalRequest.RequestID, "create"); err != nil || found {
+		t.Fatalf("oldest terminal receipt was not retired: found=%v err=%v", found, err)
+	}
+	server := chunkServer(t, ctl, true)
+	t.Cleanup(func() { _ = server.Close(context.Background()) })
+	response := serve(t, server, http.MethodGet, snapshotOperationLocation("v1", terminalReceipt), "", "")
+	var retired chunkErrorBody
+	if err := json.Unmarshal(response.Body.Bytes(), &retired); err != nil || response.Code != http.StatusGone || retired.Code != "operation_retired" || retired.Retryable {
+		t.Fatalf("retired handle did not give typed final answer: %d %s err=%v", response.Code, response.Body.String(), err)
 	}
 	if _, err := ctl.startSnapshotOperation(ctx, "v1", ChunkSnapshotRequest{Name: "changed", RequestID: "pending-0"}); !errors.Is(err, chunkstore.ErrSnapshotOperationIntent) {
 		t.Fatalf("capacity masked changed intent: %v", err)

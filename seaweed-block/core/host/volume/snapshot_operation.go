@@ -7,6 +7,7 @@ import (
 	"maps"
 	"net/http"
 	"net/url"
+	"strconv"
 
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore"
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/layout"
@@ -91,7 +92,7 @@ func snapshotOperationPublicAnswer(volume string, op chunkstore.SnapshotOperatio
 }
 
 func snapshotOperationLocation(volume string, op chunkstore.SnapshotOperation) string {
-	q := url.Values{"volume": {volume}, "volume_id": {op.VolumeID.String()}, "request_id": {op.ID}, "verb": {op.Verb}, "instance": {op.Instance}}
+	q := url.Values{"volume": {volume}, "volume_id": {op.VolumeID.String()}, "request_id": {op.ID}, "verb": {op.Verb}, "instance": {op.Instance}, "sequence": {strconv.FormatUint(op.Sequence, 10)}}
 	return "/chunk/operations?" + q.Encode()
 }
 
@@ -135,7 +136,7 @@ func (c *chunkControl) startSnapshotOperation(ctx context.Context, volume string
 		return chunkstore.SnapshotOperation{}, err
 	}
 	op, exists, err := store.ReadSnapshotOperation(ctx, req.RequestID, "create")
-	if err != nil {
+	if err != nil && !errors.Is(err, chunkstore.ErrSnapshotOperationIncomplete) {
 		return chunkstore.SnapshotOperation{}, err
 	}
 	if exists {
@@ -211,6 +212,13 @@ func (c *chunkControl) readSnapshotOperation(ctx context.Context, volume, id, ve
 	if err != nil {
 		return chunkstore.SnapshotOperation{}, err
 	}
+	if len(instance) > 1 {
+		sequence, err := strconv.ParseUint(instance[1], 10, 64)
+		if err != nil || sequence == 0 {
+			return chunkstore.SnapshotOperation{}, chunkstore.ErrSnapshotOperationIntent
+		}
+		return store.ReadSnapshotOperationHandle(ctx, id, verb, instance[0], sequence)
+	}
 	op, found, err := store.ReadSnapshotOperation(ctx, id, verb)
 	if err != nil {
 		return chunkstore.SnapshotOperation{}, err
@@ -263,7 +271,7 @@ func (s *StatusServer) handleSnapshotOperationStatus(w http.ResponseWriter, r *h
 	}
 	ctx, cancel := chunkContext(r, 0)
 	defer cancel()
-	op, err := async.readSnapshotOperation(ctx, q.Get("volume"), q.Get("request_id"), q.Get("verb"), q.Get("volume_id"), q.Get("instance"))
+	op, err := async.readSnapshotOperation(ctx, q.Get("volume"), q.Get("request_id"), q.Get("verb"), q.Get("volume_id"), q.Get("instance"), q.Get("sequence"))
 	if err != nil {
 		var ce *chunkstore.CatalogError
 		if errors.As(err, &ce) && ce.Code == "operation_not_found" {

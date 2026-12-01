@@ -128,6 +128,11 @@ core/storage/chunk_coverage_map.go	MoveWide2.Write
 core/storage/walstore_v3.go	SlotFence2.OpenNew
 
 core/frontend/chunkstore/snapshot_operation.go	SnapOps.Send
+core/frontend/chunkstore/snapshot_operation.go	SnapOps.TornAdmit
+core/frontend/chunkstore/snapshot_operation.go	SnapOps.Retire
+core/frontend/chunkstore/snapshot_operation_index.go	SnapOps.TermFlag
+core/frontend/chunkstore/snapshot_operation_index.go	SnapOps.GC
+core/frontend/chunkstore/snapshot_operation_index.go	SnapOps.Poll
 core/frontend/chunkstore/snapshot_operation_guard.go	SnapOps.Publish
 core/frontend/chunkstore/snapshot_operation_guard.go	SnapOps.Delete
 core/host/volume/chunk_control.go	SnapOps.Start

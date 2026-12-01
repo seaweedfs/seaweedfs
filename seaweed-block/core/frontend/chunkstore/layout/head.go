@@ -3,6 +3,7 @@ package layout
 import (
 	"bytes"
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -91,11 +92,13 @@ var ErrHeadTooLarge = errors.New("layout: HEAD above its inline limit")
 // SnapshotOperationBinding ties a retained operation instance to the exact
 // publication. Owner is checked at publication; Instance survives readmission.
 type SnapshotOperationBinding struct {
-	ID         string `json:"id"`
-	Instance   string `json:"instance"`
-	Owner      string `json:"owner"`
-	Generation uint64 `json:"generation"`
-	Epoch      uint64 `json:"epoch"`
+	ID          string `json:"id"`
+	Instance    string `json:"instance"`
+	Owner       string `json:"owner"`
+	Sequence    uint64 `json:"sequence"`
+	Fingerprint string `json:"fingerprint"`
+	Generation  uint64 `json:"generation"`
+	Epoch       uint64 `json:"epoch"`
 }
 
 type SnapshotMeta struct {
@@ -144,6 +147,10 @@ func (m SnapshotMeta) check(name string) error {
 		instance, err := ParseVolumeID(b.Instance)
 		if err != nil || instance.IsZero() || b.ID == "" || len(b.ID) > 128 {
 			return fmt.Errorf("%w: invalid operation binding", ErrMalformed)
+		}
+		fingerprint, err := hex.DecodeString(b.Fingerprint)
+		if err != nil || len(fingerprint) != 32 || b.Sequence == 0 {
+			return fmt.Errorf("%w: invalid operation sequence or fingerprint", ErrMalformed)
 		}
 	}
 	if m.CreatedNs < 0 || m.ExpiresNs < 0 {

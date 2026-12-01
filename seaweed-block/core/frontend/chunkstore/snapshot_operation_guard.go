@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"path"
 
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/layout"
 )
@@ -17,33 +18,65 @@ func (s *LayoutStore) SettleSnapshotOperationFromHead(ctx context.Context, h lay
 		return SnapshotOperation{}, ErrSnapshotOperationIntent
 	}
 	b := sn.Meta.Operation
-	op, found, err := s.ReadSnapshotOperation(ctx, b.ID, "create")
+	if h.VolumeID != s.id {
+		return SnapshotOperation{}, layout.ErrIdentity
+	}
+	slot, err := s.issuedOperationSlot(ctx, b.ID, "create", b.Instance, b.Sequence)
 	if err != nil {
 		return SnapshotOperation{}, err
 	}
-	if !found || op.Instance != b.Instance || op.Name != name {
+	if operationIntent(name, b.Fingerprint) != slot.intent {
+		return SnapshotOperation{}, ErrSnapshotOperationIntent
+	}
+	op, found, err := s.readOperationReceipt(ctx, slot)
+	if err != nil {
+		return SnapshotOperation{}, err
+	}
+	if found && (op.Instance != b.Instance || op.Name != name || op.Fingerprint != b.Fingerprint) {
 		return SnapshotOperation{}, ErrSnapshotOperationOwner
 	}
-	if len(owner) > 0 && op.Owner != owner[0] {
+	if found && len(owner) > 0 && op.Owner != owner[0] {
 		return SnapshotOperation{}, ErrSnapshotOperationOwner
 	}
 	if op.State == "succeeded" {
-		return op, nil
+		return op, s.flagTerminalOperation(ctx, op)
 	}
 	if op.State == "refused" {
 		return SnapshotOperation{}, ErrSnapshotOperationTerminal
 	}
-	vol, found, err := s.ReadVolumeRecord(ctx)
+	vol, volumeFound, err := s.ReadVolumeRecord(ctx)
 	if err != nil {
 		return SnapshotOperation{}, err
 	}
-	if !found {
+	if !volumeFound {
 		return SnapshotOperation{}, layout.ErrMissing
 	}
 	outcome := SnapshotInfoFromHead(vol.Name, name, h)
 	raw, err := json.Marshal(outcome)
 	if err != nil {
 		return SnapshotOperation{}, err
+	}
+	if !found {
+		// The HEAD binding is the publication proof. Never recreate pending
+		// work or trust an orphan file; restore only this issued instance's
+		// original success, then publish its terminal flag.
+		if len(owner) > 0 && owner[0] != b.Owner {
+			return SnapshotOperation{}, ErrSnapshotOperationOwner
+		}
+		op = s.newOperationReceipt(slot, b.ID, "create", name, b.Fingerprint)
+		op.Owner, op.State, op.Result = b.Owner, "succeeded", raw
+		entry, err := s.operationEntry(op)
+		if err != nil {
+			return SnapshotOperation{}, err
+		}
+		err = s.f.CreateEntry(ctx, path.Join(s.root, "operations"), entry, true)
+		if errors.Is(err, ErrExists) {
+			return s.SettleSnapshotOperationFromHead(ctx, h, name, owner...)
+		}
+		if err != nil {
+			return SnapshotOperation{}, remoteErr(err, "snapshot operation settlement")
+		}
+		return op, s.flagTerminalOperation(ctx, op)
 	}
 	return s.AdvanceSnapshotOperation(ctx, op, "succeeded", raw, "")
 }
@@ -63,7 +96,7 @@ func (s *LayoutStore) GuardSnapshotOperations(ctx context.Context, old, next lay
 		if exists && after.Meta.Operation != nil && *after.Meta.Operation == *sn.Meta.Operation {
 			continue
 		}
-		if _, err := s.SettleSnapshotOperationFromHead(ctx, old, name); err != nil {
+		if _, err := s.SettleSnapshotOperationFromHead(ctx, old, name); err != nil && !errors.Is(err, ErrSnapshotOperationRetired) {
 			return err
 		}
 	}
@@ -88,7 +121,7 @@ func (s *LayoutStore) GuardSnapshotOperations(ctx context.Context, old, next lay
 		if err != nil {
 			return err
 		}
-		if !found || op.Owner != b.Owner || op.Instance != b.Instance || op.Name != name {
+		if !found || op.Owner != b.Owner || op.Instance != b.Instance || op.Sequence != b.Sequence || op.Fingerprint != b.Fingerprint || op.Name != name {
 			return ErrSnapshotOperationOwner
 		}
 		if op.State == "succeeded" || op.State == "refused" {
