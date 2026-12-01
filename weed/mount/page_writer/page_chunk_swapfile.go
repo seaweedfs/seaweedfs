@@ -25,6 +25,9 @@ type SwapFile struct {
 	chunkTrackingLock   sync.Mutex
 	activeChunkCount    int
 	freeActualChunkList []ActualChunkIndex
+	// refusedUntil is when, in unix nanoseconds, the file is tried again
+	// after it refused a chunk or a write; see noteSwapRefused.
+	refusedUntil atomic.Int64
 }
 
 type SwapFileChunk struct {

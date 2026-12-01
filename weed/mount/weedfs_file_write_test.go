@@ -5,6 +5,7 @@ package mount
 import (
 	"bytes"
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"syscall"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/seaweedfs/go-fuse/v2/fuse"
 	"github.com/seaweedfs/seaweedfs/weed/filer"
+	"github.com/seaweedfs/seaweedfs/weed/mount/page_writer"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"google.golang.org/protobuf/proto"
@@ -50,7 +52,21 @@ func openSwapWriteHandle(t *testing.T, swapDir string) (*WFS, *FileHandle, *g6Co
 	return w, fh, peer, out
 }
 
-// A write the swap file cannot buffer fails, and must not grow the file: the
+// refusingDirtyPages buffers the chunks below limit and refuses the pages of
+// any later one, the way the dirty pages fail a write they cannot keep.
+type refusingDirtyPages struct {
+	page_writer.DirtyPages
+	limit int64
+}
+
+func (r *refusingDirtyPages) AddPage(offset int64, data []byte, isSequential bool, tsNs int64) (int, error) {
+	if offset >= r.limit {
+		return 0, errors.New("dirty pages refused the page")
+	}
+	return r.DirtyPages.AddPage(offset, data, isSequential, tsNs)
+}
+
+// A write the dirty pages cannot buffer fails, and must not grow the file: the
 // next flush would publish that size with a hole where its data should be. A
 // write that buffers only its first chunk is a short write of those bytes, or
 // an error for kernel writeback, which would drop the rest silently.
@@ -60,11 +76,9 @@ func TestFailedWriteDoesNotGrowFile(t *testing.T) {
 }
 
 func testFailedWriteDoesNotGrowFile(t *testing.T, writeFlags uint32) {
-	notADir := filepath.Join(t.TempDir(), "file")
-	if err := os.WriteFile(notADir, nil, 0600); err != nil {
-		t.Fatal(err)
-	}
-	w, fh, peer, out := openSwapWriteHandle(t, filepath.Join(notADir, "swap"))
+	w, fh, peer, out := openSwapWriteHandle(t, t.TempDir())
+	// Chunks are 1024 bytes: the dirty pages keep the first chunk only.
+	fh.dirtyPages.randomWriter = &refusingDirtyPages{DirtyPages: fh.dirtyPages.randomWriter, limit: 1024}
 
 	write := func(offset uint64, size int, value byte) (uint32, fuse.Status) {
 		return w.Write(nil, &fuse.WriteIn{InHeader: fuse.InHeader{NodeId: 42}, Fh: out.Fh, Offset: offset, Size: uint32(size), WriteFlags: writeFlags}, bytes.Repeat([]byte{value}, size))
@@ -72,14 +86,13 @@ func testFailedWriteDoesNotGrowFile(t *testing.T, writeFlags uint32) {
 	if _, code := write(256, 256, 'A'); code != fuse.OK {
 		t.Fatalf("buffered write: %v", code)
 	}
-	// The only writable chunk slot is taken, so this write needs the swap file.
 	if _, code := write(4096, 256, 'B'); code == fuse.OK {
-		t.Fatal("write through an unusable swap directory succeeded")
+		t.Fatal("a write the dirty pages refused succeeded")
 	}
 	if size := fh.GetEntry().GetEntry().Attributes.FileSize; size != 512 {
 		t.Fatalf("file size after the failed write = %d, want 512", size)
 	}
-	// The first 24 bytes fit the existing chunk; the next chunk needs the swap file.
+	// The first 24 bytes fit the first chunk; the dirty pages refuse the next.
 	n, code := write(1000, 48, 'C')
 	if writeFlags == 0 && (code != fuse.OK || n != 24) {
 		t.Fatalf("boundary-crossing write = %d, %v; want a short write of 24", n, code)
@@ -101,6 +114,40 @@ func testFailedWriteDoesNotGrowFile(t *testing.T, writeFlags uint32) {
 	want = append(want, bytes.Repeat([]byte{'C'}, 24)...)
 	if got := g6StoredBytes(t, peer); peer.entry.Attributes.FileSize != 1024 || !bytes.Equal(got, want) {
 		t.Fatalf("stored size %d, want 1024 with the original and buffered bytes", peer.entry.Attributes.FileSize)
+	}
+}
+
+// A write that needs the swap file used to fail when the swap directory could
+// not be created, as on a full cache disk. It is buffered in memory instead,
+// and the flush stores it.
+func TestWriteBuffersInMemoryWhenTheSwapDirectoryIsUnusable(t *testing.T) {
+	notADir := filepath.Join(t.TempDir(), "file")
+	if err := os.WriteFile(notADir, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	w, _, peer, out := openSwapWriteHandle(t, filepath.Join(notADir, "swap"))
+
+	write := func(offset uint64, size int, value byte) (uint32, fuse.Status) {
+		return w.Write(nil, &fuse.WriteIn{InHeader: fuse.InHeader{NodeId: 42}, Fh: out.Fh, Offset: offset, Size: uint32(size)}, bytes.Repeat([]byte{value}, size))
+	}
+	if _, code := write(256, 256, 'A'); code != fuse.OK {
+		t.Fatalf("buffered write: %v", code)
+	}
+	// The only writable chunk slot is taken, so this write needs the swap file.
+	if n, code := write(4096, 256, 'B'); code != fuse.OK || n != 256 {
+		t.Fatalf("write needing the unusable swap file = %d, %v; want 256, OK", n, code)
+	}
+	if code := w.Fsync(nil, &fuse.FsyncIn{InHeader: fuse.InHeader{NodeId: 42}, Fh: out.Fh}); code != fuse.OK {
+		t.Fatal(code)
+	}
+
+	peer.mu.Lock()
+	defer peer.mu.Unlock()
+	want := append(bytes.Repeat([]byte{'O'}, 256), bytes.Repeat([]byte{'A'}, 256)...)
+	want = append(want, make([]byte, 4096-512)...)
+	want = append(want, bytes.Repeat([]byte{'B'}, 256)...)
+	if got := g6StoredBytes(t, peer); peer.entry.Attributes.FileSize != 4352 || !bytes.Equal(got, want) {
+		t.Fatalf("stored size %d, want 4352 with every write", peer.entry.Attributes.FileSize)
 	}
 }
 

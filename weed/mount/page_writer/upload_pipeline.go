@@ -6,6 +6,7 @@ import (
 	"math"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/util"
@@ -83,6 +84,28 @@ func NewUploadPipeline(writers *util.LimitedConcurrentExecutor, chunkSize int64,
 	return t
 }
 
+// swapRefusalBackoff is how long a file keeps chunks bound for its swap file
+// in memory after the swap file refused one, before trying it again.
+var swapRefusalBackoff = 10 * time.Second
+
+// swapRefusalLoggedUntil rate-limits the refusal warning across files: they
+// all swap to the same cache disk and run out of it together.
+var swapRefusalLoggedUntil atomic.Int64
+
+// swapRefusedWritableChunks caps the writable chunks a file keeps in memory in
+// place of the swap file. Past it the file seals one before creating another.
+const swapRefusedWritableChunks = 8
+
+// noteSwapRefused starts the file's backoff after its swap file refused a
+// chunk or a write.
+func noteSwapRefused(sf *SwapFile) {
+	now := time.Now()
+	sf.refusedUntil.Store(now.Add(swapRefusalBackoff).UnixNano())
+	if previous := swapRefusalLoggedUntil.Swap(now.Add(swapRefusalBackoff).UnixNano()); previous <= now.UnixNano() {
+		glog.Warningf("swap file in %s refused a write, buffering writes in memory for %v", sf.dir, swapRefusalBackoff)
+	}
+}
+
 func (up *UploadPipeline) SaveDataAt(p []byte, off int64, isSequential bool, tsNs int64) (n int, err error) {
 
 	up.chunksLock.Lock()
@@ -101,75 +124,115 @@ func (up *UploadPipeline) SaveDataAt(p []byte, off int64, isSequential bool, tsN
 		}
 	}
 
-	pageChunk, found := up.writableChunks[logicChunkIndex]
-	if !found {
-		// Reserve a chunk-sized slot against the global write budget before
-		// allocating. Reserve may block when volumes are full and sealed
-		// chunks can't drain, so we must release chunksLock first — the
-		// uploader goroutines that eventually call Release take chunksLock.
-		if up.accountant != nil {
-			up.chunksLock.Unlock()
-			up.accountant.Reserve(up.ChunkSize)
-			up.chunksLock.Lock()
-			// Re-check: another writer on the same file may have created
-			// the chunk while we were blocked. If so, give the slot back.
-			if pageChunk, found = up.writableChunks[logicChunkIndex]; found {
-				up.accountant.Release(up.ChunkSize)
-			}
-		}
-	}
-	if !found {
-		if len(up.writableChunks) > up.writableChunkLimit {
-			// Per-pipeline soft cap. Seal the fullest gap-free chunk;
-			// gappy chunks must wait so in-flight FUSE writeback can fill
-			// the gap (issue #9330). If none qualifies, fall through —
-			// the memChunkCounter ceiling below redirects to swap.
-			candidateChunkIndex, fullness := LogicChunkIndex(-1), int64(0)
-			for lci, mc := range up.writableChunks {
-				if !mc.IsContiguouslyWritten() {
-					continue
-				}
-				if b := mc.WrittenSize(); b > fullness {
-					candidateChunkIndex = lci
-					fullness = b
-				}
-			}
-			if candidateChunkIndex >= 0 {
-				up.moveToSealed(up.writableChunks[candidateChunkIndex], candidateChunkIndex)
-			}
-		}
-		// fmt.Printf("isSequential:%v len(up.writableChunks):%v memChunkCounter:%v", isSequential, len(up.writableChunks), memChunkCounter)
-		if isSequential &&
-			len(up.writableChunks) < up.writableChunkLimit &&
-			atomic.LoadInt64(&memChunkCounter) < 4*int64(up.writableChunkLimit) {
-			pageChunk = NewMemChunk(logicChunkIndex, up.ChunkSize)
-			// fmt.Printf(" create mem  chunk %d\n", logicChunkIndex)
-		} else {
-			// Check the *SwapFileChunk before it becomes a PageChunk: a nil
-			// pointer inside the interface would not compare equal to nil.
-			swapChunk := up.swapFile.NewSwapFileChunk(logicChunkIndex)
-			// fmt.Printf(" create file chunk %d\n", logicChunkIndex)
-			if swapChunk == nil {
-				up.accountant.Release(up.ChunkSize)
-				return 0, fmt.Errorf("failed to create swap file chunk")
-			}
-			pageChunk = swapChunk
-		}
-		up.writableChunks[logicChunkIndex] = pageChunk
-	}
-	//if _, foundSealed := up.sealedChunks[logicChunkIndex]; foundSealed {
-	//	println("found already sealed chunk", logicChunkIndex)
-	//}
-	//if _, foundReading := up.activeReadChunks[logicChunkIndex]; foundReading {
-	//	println("found active read chunk", logicChunkIndex)
-	//}
+	pageChunk := up.writableChunkLocked(logicChunkIndex, isSequential, false)
 	n = pageChunk.WriteDataAt(p, off, tsNs)
+	if _, swapped := pageChunk.(*SwapFileChunk); swapped && n < len(p) {
+		// The swap file refused the write: its disk is full or gone. Seal the
+		// chunk with what it took, so its upload keeps that, and write the
+		// data again into a chunk in memory.
+		noteSwapRefused(up.swapFile)
+		up.moveToSealed(pageChunk, logicChunkIndex)
+		pageChunk = up.writableChunkLocked(logicChunkIndex, isSequential, true)
+		n = pageChunk.WriteDataAt(p, off, tsNs)
+	}
 	up.maybeMoveToSealed(pageChunk, logicChunkIndex)
 	if n < len(p) {
 		err = fmt.Errorf("chunk %d stored %d of %d bytes: %w", logicChunkIndex, n, len(p), io.ErrShortWrite)
 	}
 
 	return
+}
+
+// writableChunkLocked returns the writable chunk at logicChunkIndex, creating
+// it if there is none, in memory rather than in the swap file when noSwap is
+// set. Creating it may release and retake chunksLock, to wait for write
+// budget or to seal another chunk.
+func (up *UploadPipeline) writableChunkLocked(logicChunkIndex LogicChunkIndex, isSequential bool, noSwap bool) PageChunk {
+	if pageChunk, found := up.writableChunks[logicChunkIndex]; found {
+		return pageChunk
+	}
+	// Reserve a chunk-sized slot against the global write budget before
+	// allocating. Reserve may block when volumes are full and sealed
+	// chunks can't drain, so we must release chunksLock first — the
+	// uploader goroutines that eventually call Release take chunksLock.
+	if up.accountant != nil {
+		up.chunksLock.Unlock()
+		up.accountant.Reserve(up.ChunkSize)
+		up.chunksLock.Lock()
+		// Re-check: another writer on the same file may have created
+		// the chunk while we were blocked. If so, give the slot back.
+		if pageChunk, found := up.writableChunks[logicChunkIndex]; found {
+			up.accountant.Release(up.ChunkSize)
+			return pageChunk
+		}
+	}
+	if len(up.writableChunks) > up.writableChunkLimit {
+		// Per-pipeline soft cap. Seal the fullest gap-free chunk;
+		// gappy chunks must wait so in-flight FUSE writeback can fill
+		// the gap (issue #9330). If none qualifies, fall through —
+		// the memChunkCounter ceiling below redirects to swap.
+		candidateChunkIndex, fullness := LogicChunkIndex(-1), int64(0)
+		for lci, mc := range up.writableChunks {
+			if !mc.IsContiguouslyWritten() {
+				continue
+			}
+			if b := mc.WrittenSize(); b > fullness {
+				candidateChunkIndex = lci
+				fullness = b
+			}
+		}
+		if candidateChunkIndex >= 0 {
+			up.moveToSealed(up.writableChunks[candidateChunkIndex], candidateChunkIndex)
+			// Sealing released the lock.
+			if pageChunk, found := up.writableChunks[logicChunkIndex]; found {
+				up.accountant.Release(up.ChunkSize)
+				return pageChunk
+			}
+		}
+	}
+	var pageChunk PageChunk
+	if isSequential &&
+		len(up.writableChunks) < up.writableChunkLimit &&
+		atomic.LoadInt64(&memChunkCounter) < 4*int64(up.writableChunkLimit) {
+		pageChunk = NewMemChunk(logicChunkIndex, up.ChunkSize)
+	} else if swapChunk := up.newSwapFileChunk(logicChunkIndex, noSwap); swapChunk != nil {
+		// Checked as a *SwapFileChunk: a nil pointer inside the PageChunk
+		// interface would not compare equal to nil.
+		pageChunk = swapChunk
+	} else {
+		// The swap file is refused: keep the chunk in memory rather than fail
+		// the write. Bound what that costs, as the sequential path does with
+		// its own limits: past swapRefusedWritableChunks writable chunks in
+		// this file, or past the shared memory ceiling, seal one first.
+		// Sealing waits for an upload slot, so a writer that outpaces its
+		// uploads slows down instead of filling memory.
+		if len(up.writableChunks) >= swapRefusedWritableChunks ||
+			atomic.LoadInt64(&memChunkCounter) >= 4*int64(up.writableChunkLimit) {
+			if up.evictOneWritableChunkLocked() {
+				// Sealing released the lock.
+				if existing, found := up.writableChunks[logicChunkIndex]; found {
+					up.accountant.Release(up.ChunkSize)
+					return existing
+				}
+			}
+		}
+		pageChunk = NewMemChunk(logicChunkIndex, up.ChunkSize)
+	}
+	up.writableChunks[logicChunkIndex] = pageChunk
+	return pageChunk
+}
+
+// newSwapFileChunk returns a chunk in the swap file, or nil when noSwap is set
+// or the swap file refuses it or refused one moments ago.
+func (up *UploadPipeline) newSwapFileChunk(logicChunkIndex LogicChunkIndex, noSwap bool) *SwapFileChunk {
+	if noSwap || time.Now().UnixNano() < up.swapFile.refusedUntil.Load() {
+		return nil
+	}
+	swapChunk := up.swapFile.NewSwapFileChunk(logicChunkIndex)
+	if swapChunk == nil {
+		noteSwapRefused(up.swapFile)
+	}
+	return swapChunk
 }
 
 func (up *UploadPipeline) MaybeReadDataAt(p []byte, off int64, tsNs int64) (maxStop int64) {
@@ -288,6 +351,12 @@ func (up *UploadPipeline) moveToSealed(memChunk PageChunk, logicChunkIndex Logic
 func (up *UploadPipeline) EvictOneWritableChunk() bool {
 	up.chunksLock.Lock()
 	defer up.chunksLock.Unlock()
+	return up.evictOneWritableChunkLocked()
+}
+
+// evictOneWritableChunkLocked is EvictOneWritableChunk with chunksLock held.
+// Sealing releases and retakes the lock.
+func (up *UploadPipeline) evictOneWritableChunkLocked() bool {
 	if len(up.writableChunks) == 0 {
 		return false
 	}
