@@ -480,6 +480,28 @@ func diskReadFrom(runs ...[2]int64) LogReadFromDiskFuncType {
 	}
 }
 
+// A chunk cached while its later offsets were still in memory must not hide
+// them once they are flushed and the memory has moved on.
+func TestReadMessagesAtOffset_CachedChunkPrefix(t *testing.T) {
+	lb := NewLogBuffer("test", time.Hour, nil, nil, func() {})
+	lb.hasOffsets = true
+	lb.bufferStartOffset = 300
+	lb.offset = 300
+	lb.ReadFromDiskFn = diskReadFrom([2]int64{0, 99})
+	if messages, _, _, _, err := lb.ReadMessagesAtOffset(50, 5, 1<<20); err != nil || len(messages) != 5 {
+		t.Fatalf("read at 50: %d messages, %v", len(messages), err)
+	}
+
+	lb.ReadFromDiskFn = diskReadFrom([2]int64{0, 299})
+	messages, nextOffset, _, _, err := lb.ReadMessagesAtOffset(150, 5, 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(messages) != 5 || messages[0].Offset != 150 || nextOffset != 155 {
+		t.Fatalf("read at 150 past the cached prefix: %v, next %d", messages, nextOffset)
+	}
+}
+
 // Log files and a parquet file compacted from them both hold offsets 1000-1499;
 // each offset is returned once.
 func TestReadMessagesAtOffset_DiskOffsetsInLogsAndParquet(t *testing.T) {

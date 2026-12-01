@@ -237,7 +237,13 @@ func readHistoricalDataFromDisk(
 
 	if cacheHit {
 		result, nextOff := extractMessagesFromCache(cachedMessages, startOffset, maxMessages, maxBytes)
-		return result, nextOff, nil
+		if len(result) > 0 && result[0].Offset == startOffset {
+			return result, nextOff, nil
+		}
+		// cached while later offsets were still in memory; they may be on disk by now
+		logBuffer.diskChunkCache.mu.Lock()
+		delete(logBuffer.diskChunkCache.chunks, chunkStartOffset)
+		logBuffer.diskChunkCache.mu.Unlock()
 	}
 
 	// Not in cache - read entire chunk from disk for caching
