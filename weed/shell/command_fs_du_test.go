@@ -108,7 +108,7 @@ func (s *fsDuTestFilerServer) ListEntries(req *filer_pb.ListEntriesRequest, stre
 
 	time.Sleep(s.listDelay)
 	if s.failing[req.Directory] || s.failingAfterFirstPage[req.Directory] && req.StartFromFileName != "" {
-		return status.Error(codes.Unavailable, "listing refused")
+		return status.Error(codes.Unknown, "listing refused")
 	}
 	var sent uint32
 	for _, entry := range s.children[req.Directory] {
