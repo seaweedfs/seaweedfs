@@ -242,9 +242,9 @@ func (h *exportedHandles) ReleaseHandle(inode uint64) {
 	h.removals[inode] = t
 }
 
-// GetPath reads the path of the newest registration the filer holds for an
-// inode, which a mount, this or another one, had open.
-func (h *exportedHandles) GetPath(ctx context.Context, inode uint64) (util.FullPath, fuse.Status) {
+// GetPath reads the path of the newest registration under root the filer
+// holds for an inode, which a mount, this or another one, had open.
+func (h *exportedHandles) GetPath(ctx context.Context, inode uint64, root util.FullPath) (util.FullPath, fuse.Status) {
 	if h == nil {
 		return "", fuse.Status(syscall.ESTALE)
 	}
@@ -254,10 +254,12 @@ func (h *exportedHandles) GetPath(ctx context.Context, inode uint64) (util.FullP
 		return "", fuse.EIO
 	}
 	registrations := parseExportedHandle(value)
-	if len(registrations) == 0 {
-		return "", fuse.Status(syscall.ESTALE)
+	for i := len(registrations) - 1; i >= 0; i-- {
+		if path := registrations[i].path; path.IsUnder(root) {
+			return path, fuse.OK
+		}
 	}
-	return registrations[len(registrations)-1].path, fuse.OK
+	return "", fuse.Status(syscall.ESTALE)
 }
 
 // newExportedHandles names the mount's registrations after its host and mount

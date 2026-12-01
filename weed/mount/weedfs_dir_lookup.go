@@ -101,11 +101,8 @@ func (wfs *WFS) resolveDotName(ctx context.Context, nodeId uint64, name string) 
 	if code != fuse.OK {
 		forgotten, found := wfs.inodeToPath.GetForgottenPath(nodeId)
 		if !found {
-			if forgotten, code = wfs.exportedHandles.GetPath(ctx, nodeId); code != fuse.OK {
+			if forgotten, code = wfs.exportedHandles.GetPath(ctx, nodeId, util.FullPath(wfs.option.FilerMountRootPath)); code != fuse.OK {
 				return "", 0, code
-			}
-			if !forgotten.IsUnder(util.FullPath(wfs.option.FilerMountRootPath)) {
-				return "", 0, fuse.Status(syscall.ESTALE)
 			}
 		}
 		if inode, known := wfs.inodeToPath.GetInode(forgotten); known && inode != nodeId {

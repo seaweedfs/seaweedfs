@@ -211,8 +211,26 @@ func TestExportedHandlesRecordKeepsNewestRegistrations(t *testing.T) {
 
 	wfs := newDotLookupTestWFS("/buckets", true)
 	wfs.exportedHandles = newExportedHandlesForTest(kv, 99, time.Minute)
-	if path, status := wfs.exportedHandles.GetPath(context.Background(), 7); status != fuse.OK || path != want[len(want)-1].path {
+	if path, status := wfs.exportedHandles.GetPath(context.Background(), 7, "/buckets"); status != fuse.OK || path != want[len(want)-1].path {
 		t.Fatalf("GetPath = %q, %v; want the newest registration %q", path, status, want[len(want)-1].path)
+	}
+}
+
+func TestExportedHandlesGetPathSkipsRegistrationsOutsideTheRoot(t *testing.T) {
+	kv := &fakeKv{values: map[string][]byte{}}
+	newExportedHandlesForTest(kv, 1, time.Minute).AcquireHandle(7, "/a/x.txt")
+	kv.waitFor(t, 7, "/a/x.txt")
+	newExportedHandlesForTest(kv, 2, time.Minute).AcquireHandle(7, "/b/y.txt")
+	kv.waitForRegistrations(t, 7, exportedHandleRegistration{1, "/a/x.txt"}, exportedHandleRegistration{2, "/b/y.txt"})
+
+	h := newExportedHandlesForTest(kv, 3, time.Minute)
+	for root, want := range map[util.FullPath]util.FullPath{"/a": "/a/x.txt", "/b": "/b/y.txt", "/": "/b/y.txt"} {
+		if path, status := h.GetPath(context.Background(), 7, root); status != fuse.OK || path != want {
+			t.Fatalf("GetPath under %s = %q, %v; want %q", root, path, status, want)
+		}
+	}
+	if _, status := h.GetPath(context.Background(), 7, "/c"); status != fuse.Status(syscall.ESTALE) {
+		t.Fatalf("GetPath under /c: status %v, want ESTALE", status)
 	}
 }
 
