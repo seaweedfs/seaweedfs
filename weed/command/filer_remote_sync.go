@@ -23,11 +23,9 @@ type RemoteSyncOptions struct {
 	dir                *string
 	allMounts          *bool
 	mountsCheck        *time.Duration
-	// sourceGoneVolumeMissing sets sourceGoneLookupGrace (filer_remote_sync_gone.go)
-	sourceGoneVolumeMissing *time.Duration
-	clientId                int32
-	clientEpoch             int32
-	resumeTsNs              int64
+	clientId           int32
+	clientEpoch        int32
+	resumeTsNs         int64
 	// what resumeTsNs was earned under: the directory's remote location, and
 	// the offset stored when it was kept (resumeFor)
 	resumeLoc        *remote_pb.RemoteStorageLocation
@@ -62,7 +60,6 @@ func init() {
 	remoteSyncOptions.mountsCheck = cmdFilerRemoteSynchronize.Flag.Duration("mountsCheckInterval", 5*time.Second, "with -allMounts, how often the mount table is read for new and removed mounts")
 	remoteSyncOptions.storageClass = cmdFilerRemoteSynchronize.Flag.String("storageClass", "", "override amz storage class, empty to delete")
 	remoteSyncOptions.readChunkFromFiler = cmdFilerRemoteSynchronize.Flag.Bool("filerProxy", false, "read file chunks from filer instead of volume servers")
-	remoteSyncOptions.sourceGoneVolumeMissing = cmdFilerRemoteSynchronize.Flag.Duration("sourceGoneVolumeMissing", 0, "write off an entry whose chunk's volume the master has not located for this long (0: never). Only for a cluster whose master and volume servers run as one process, where a volume missing that long was lost; elsewhere a volume server that is down looks the same")
 	remoteSyncOptions.timeAgo = cmdFilerRemoteSynchronize.Flag.Duration("timeAgo", 0, "start time before now, skipping previous metadata changes. \"300ms\", \"1.5h\" or \"2h45m\". Valid time units are \"ns\", \"us\" (or \"µs\"), \"ms\", \"s\", \"m\", \"h\"")
 	remoteSyncOptions.clientId = util.RandomInt32()
 }
@@ -103,7 +100,6 @@ func runFilerRemoteSynchronize(cmd *Command, args []string) bool {
 	grpcDialOption := security.LoadClientTLS(util.GetViper(), "grpc.client")
 	remoteSyncOptions.grpcDialOption = grpcDialOption
 	remoteSyncOptions.filerTokenSource = security.FilerAdminToken
-	sourceGoneLookupGrace = *remoteSyncOptions.sourceGoneVolumeMissing
 
 	dir := *remoteSyncOptions.dir
 	filerAddress := pb.ServerAddress(*remoteSyncOptions.filerAddress)

@@ -1544,13 +1544,12 @@ func retriedWriteFile(client remote_storage.RemoteStorageClient, filerSource fil
 		if superseded {
 			return fmt.Errorf("%s %w: %w", path, errSuperseded, attemptErr)
 		}
-		grace, sighting := sourceGoneGraceFor(sourceErr)
-		if !sighting {
+		if !isSourceGone(sourceErr) {
 			sourceGone.forget(path)
 			return attemptErr
 		}
 		fid := goneFid(sourceErr, newEntry)
-		gone, isNew := sourceGone.observe(path, sightingKey(newEntry, grace), grace, time.Now())
+		gone, isNew := sourceGone.observe(path, chunkSetKey(newEntry), time.Now())
 		if !gone {
 			return attemptErr
 		}

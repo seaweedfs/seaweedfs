@@ -17,14 +17,14 @@ import (
 
 func withSourceGone(t *testing.T, grace time.Duration, minAnswers int) {
 	t.Helper()
-	prevGrace, prevMin, prevWait, prevLookup := sourceGoneGrace, sourceGoneMinAnswers, util.RetryWaitTime, sourceGoneLookupGrace
+	prevGrace, prevMin, prevWait := sourceGoneGrace, sourceGoneMinAnswers, util.RetryWaitTime
 	sourceGoneGrace, sourceGoneMinAnswers = grace, minAnswers
 	// one pass of the chunk fetch's and the upload's backoff loops
 	util.RetryWaitTime = 1100 * time.Millisecond
 	sourceGone = newSourceGoneTracker()
 	sourceGoneCount.Store(0)
 	t.Cleanup(func() {
-		sourceGoneGrace, sourceGoneMinAnswers, util.RetryWaitTime, sourceGoneLookupGrace = prevGrace, prevMin, prevWait, prevLookup
+		sourceGoneGrace, sourceGoneMinAnswers, util.RetryWaitTime = prevGrace, prevMin, prevWait
 		sourceGone = newSourceGoneTracker()
 		sourceGoneCount.Store(0)
 	})
@@ -149,109 +149,89 @@ func TestRetriedWriteFileRemoteNotFoundIsNeverGone(t *testing.T) {
 // between; a gone path is then skipped at once until something else happens.
 func TestSourceGoneTrackerGrace(t *testing.T) {
 	withSourceGone(t, 5*time.Minute, 3)
-	const grace = 5 * time.Minute
 	t0 := time.Unix(1_800_000_000, 0)
 	tr := newSourceGoneTracker()
-	observe := func(path, key string, grace time.Duration, at time.Time) bool {
-		gone, _ := tr.observe(path, key, grace, at)
+	observe := func(path, key string, at time.Time) bool {
+		gone, _ := tr.observe(path, key, at)
 		return gone
 	}
 
-	if observe("/a", "1,01", grace, t0) || observe("/a", "1,01", grace, t0.Add(time.Minute)) || observe("/a", "1,01", grace, t0.Add(2*time.Minute)) {
+	if observe("/a", "1,01", t0) || observe("/a", "1,01", t0.Add(time.Minute)) || observe("/a", "1,01", t0.Add(2*time.Minute)) {
 		t.Fatal("gone before the grace ended")
 	}
-	if !observe("/a", "1,01", grace, t0.Add(5*time.Minute)) {
+	if !observe("/a", "1,01", t0.Add(5*time.Minute)) {
 		t.Fatal("not gone after the grace and three answers")
 	}
 	// a later event of the same gone entry is skipped at once
-	if !observe("/a", "1,01", grace, t0.Add(6*time.Minute)) {
+	if !observe("/a", "1,01", t0.Add(6*time.Minute)) {
 		t.Fatal("a known-gone entry waits for another grace")
 	}
 	// written back or failed otherwise since: the grace starts again
 	tr.forget("/a")
-	if observe("/a", "1,01", grace, t0.Add(7*time.Minute)) {
+	if observe("/a", "1,01", t0.Add(7*time.Minute)) {
 		t.Fatal("gone on the first answer after forget")
 	}
 
 	// an unknown path never matches the empty fid of a chunkless entry
-	if observe("/c", "", grace, t0) {
+	if observe("/c", "", t0) {
 		t.Fatal("a first sighting with an empty fid counted as gone")
 	}
 
 	// many answers inside the grace are not enough
 	for i := 0; i < 10; i++ {
-		if observe("/b", "1,02", grace, t0.Add(time.Duration(i)*time.Second)) {
+		if observe("/b", "1,02", t0.Add(time.Duration(i)*time.Second)) {
 			t.Fatalf("answer %d: gone inside the grace", i)
 		}
 	}
 	tr.forget("/b")
-	if observe("/b", "1,02", grace, t0.Add(6*time.Minute)) || observe("/b", "1,02", grace, t0.Add(7*time.Minute)) || observe("/b", "1,02", grace, t0.Add(8*time.Minute)) {
+	if observe("/b", "1,02", t0.Add(6*time.Minute)) || observe("/b", "1,02", t0.Add(7*time.Minute)) || observe("/b", "1,02", t0.Add(8*time.Minute)) {
 		t.Fatal("gone without a full grace after forget")
 	}
 	// another chunk of the same path starts again too
-	if observe("/b", "1,03", grace, t0.Add(20*time.Minute)) {
+	if observe("/b", "1,03", t0.Add(20*time.Minute)) {
 		t.Fatal("gone on a new chunk's first answer")
 	}
 }
 
-// TestSourceGoneGraceFor: what counts as a sighting, and how long it must hold.
-// TestSourceGoneTrackerCountsOnceAndKeepsEvidenceApart: a path is new-gone
-// once (replayed events of it are skipped without another log line or
-// count), and a run of lookup misses never lends its start to a later 404.
-func TestSourceGoneTrackerCountsOnceAndKeepsEvidenceApart(t *testing.T) {
+// TestSourceGoneTrackerCountsOnce: a path is new-gone once; replayed events
+// of it are skipped without another log line or count.
+func TestSourceGoneTrackerCountsOnce(t *testing.T) {
 	withSourceGone(t, 5*time.Minute, 3)
 	t0 := time.Unix(1_800_000_000, 0)
 	entry := entryWith("x.jpg", nil, chunk("79,01", "e1"))
 
 	tr := newSourceGoneTracker()
-	key := sightingKey(entry, sourceGoneGrace)
+	key := chunkSetKey(entry)
 	for i, at := range []time.Duration{0, time.Minute, 5 * time.Minute} {
-		gone, isNew := tr.observe("/x", key, sourceGoneGrace, t0.Add(at))
+		gone, isNew := tr.observe("/x", key, t0.Add(at))
 		if want := i == 2; gone != want || isNew != want {
 			t.Fatalf("answer %d: gone=%v new=%v, want %v %v", i, gone, isNew, want, want)
 		}
 	}
-	if gone, isNew := tr.observe("/x", key, sourceGoneGrace, t0.Add(6*time.Minute)); !gone || isNew {
+	if gone, isNew := tr.observe("/x", key, t0.Add(6*time.Minute)); !gone || isNew {
 		t.Errorf("a replay of a gone path: gone=%v new=%v, want gone and not new", gone, isNew)
-	}
-
-	lookup := 30 * time.Minute
-	tr = newSourceGoneTracker()
-	tr.observe("/y", sightingKey(entry, lookup), lookup, t0)
-	tr.observe("/y", sightingKey(entry, lookup), lookup, t0.Add(time.Minute))
-	// one 404 five minutes after the first lookup miss is a first 404
-	if gone, _ := tr.observe("/y", sightingKey(entry, sourceGoneGrace), sourceGoneGrace, t0.Add(5*time.Minute)); gone {
-		t.Error("one 404 after lookup misses counted as gone: the misses lent it their start and answers")
 	}
 }
 
-func TestSourceGoneGraceFor(t *testing.T) {
-	withSourceGone(t, 5*time.Minute, 3)
+// TestIsSourceGone: only a 404 from every location of a chunk is a sighting.
+func TestIsSourceGone(t *testing.T) {
 	for _, tc := range []struct {
-		err   error
-		grace time.Duration
-		ok    bool
+		err  error
+		want bool
 	}{
-		{fmt.Errorf("http://v:8080/79,2cb9: 404 Not Found: %w", util_http.ErrNotFound), 5 * time.Minute, true},
-		// a volume the master cannot locate: never gone unless asked for
-		{errors.New("failed to locate 79,2cb9d2dd0ea2"), 0, false},
+		{fmt.Errorf("http://v:8080/79,2cb9: 404 Not Found: %w", util_http.ErrNotFound), true},
+		// a volume the master cannot locate: a volume server that is down
+		// looks the same
+		{errors.New("failed to locate 79,2cb9d2dd0ea2"), false},
 		// a 404 on one replica while another failed otherwise
-		{util_http.NotFoundEverywhere(fmt.Errorf("a: %w", util_http.ErrNotFound), errors.New("b: 503 Service Unavailable")), 0, false},
-		{errors.New("http://v:8080/79,2cb9: 500 Internal Server Error"), 0, false},
-		{errors.New("read tcp: connection reset by peer"), 0, false},
-		{nil, 0, false},
+		{util_http.NotFoundEverywhere(fmt.Errorf("a: %w", util_http.ErrNotFound), errors.New("b: 503 Service Unavailable")), false},
+		{errors.New("http://v:8080/79,2cb9: 500 Internal Server Error"), false},
+		{errors.New("read tcp: connection reset by peer"), false},
+		{nil, false},
 	} {
-		grace, ok := sourceGoneGraceFor(tc.err)
-		if ok != tc.ok || grace != tc.grace {
-			t.Errorf("sourceGoneGraceFor(%v) = %v, %v; want %v, %v", tc.err, grace, ok, tc.grace, tc.ok)
+		if got := isSourceGone(tc.err); got != tc.want {
+			t.Errorf("isSourceGone(%v) = %v, want %v", tc.err, got, tc.want)
 		}
-	}
-	sourceGoneLookupGrace = 30 * time.Minute
-	if grace, ok := sourceGoneGraceFor(errors.New("failed to locate 79,2cb9d2dd0ea2")); !ok || grace != 30*time.Minute {
-		t.Errorf("with -sourceGoneVolumeMissing=30m, a lookup miss = %v, %v; want 30m, true", grace, ok)
-	}
-	if got := goneFid(errors.New("failed to locate 79,2cb9d2dd0ea2"), nil); got != "79,2cb9d2dd0ea2" {
-		t.Errorf("goneFid of a lookup miss = %q", got)
 	}
 }
 

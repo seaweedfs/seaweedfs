@@ -29,18 +29,11 @@ var errSourceGone = errors.New("source data gone")
 // A 404 can also come from a volume server that has not loaded the volume
 // yet, or from a stale location right after a move; neither lasts. Only a
 // 404 that persists this long, over this many attempts with nothing else in
-// between, counts as gone.
-//
-// A volume the master cannot locate at all ("failed to locate") is also what
-// a volume server that is down, partitioned or in maintenance looks like, and
-// an entry written off is never retried. So that sighting counts only when
-// -sourceGoneVolumeMissing sets sourceGoneLookupGrace (0, the default: never).
-// It suits a deployment whose master and volume server are one process, where
-// a volume the master has not known for that long was lost with its disk.
+// between, counts as gone. A volume the master cannot locate at all is also
+// what a volume server that is down looks like, so it never counts.
 var (
-	sourceGoneGrace       = 5 * time.Minute
-	sourceGoneLookupGrace time.Duration
-	sourceGoneMinAnswers  = 3
+	sourceGoneGrace      = 5 * time.Minute
+	sourceGoneMinAnswers = 3
 )
 
 // sourceGoneRemembered bounds how many paths a process keeps, both those with
@@ -119,37 +112,21 @@ func (s *sourceReadRecorder) readErr() error {
 	return s.err
 }
 
-// sourceGoneGraceFor reports whether a read of the entry's own chunks says the
-// data may be gone, and the grace that sighting needs: every location of a
-// chunk answered 404 (util_http.NotFoundEverywhere), or the master knows no
-// location for its volume. Only errors from the source side are passed here:
-// the upload body's reader or the chunk view resolution.
-func sourceGoneGraceFor(sourceErr error) (time.Duration, bool) {
-	if sourceErr == nil {
-		return 0, false
-	}
-	if errors.Is(sourceErr, util_http.ErrNotFound) {
-		return sourceGoneGrace, true
-	}
-	if sourceGoneLookupGrace > 0 && lookupMiss.MatchString(sourceErr.Error()) {
-		return sourceGoneLookupGrace, true
-	}
-	return 0, false
+// isSourceGone reports whether a read of the entry's own chunks says the data
+// may be gone: every location of a chunk answered 404
+// (util_http.NotFoundEverywhere). Only errors from the source side are passed
+// here: the upload body's reader or the chunk view resolution.
+func isSourceGone(sourceErr error) bool {
+	return errors.Is(sourceErr, util_http.ErrNotFound)
 }
 
-var (
-	fidInURL   = regexp.MustCompile(`/(\d+,[0-9a-fA-F]+)(?:[?:/\s"]|$)`)
-	lookupMiss = regexp.MustCompile(`failed to locate (\d+,[0-9a-fA-F]+)`)
-)
+var fidInURL = regexp.MustCompile(`/(\d+,[0-9a-fA-F]+)(?:[?:/\s"]|$)`)
 
 // goneFid names the chunk the sighting was for, for the log: the file id in
-// the URL or lookup the error carries, else the entry's first chunk and how
-// many more it has.
+// the URL the error carries, else the entry's first chunk and how many more
+// it has.
 func goneFid(sourceErr error, entry *filer_pb.Entry) string {
 	if m := fidInURL.FindStringSubmatch(sourceErr.Error()); m != nil {
-		return m[1]
-	}
-	if m := lookupMiss.FindStringSubmatch(sourceErr.Error()); m != nil {
 		return m[1]
 	}
 	chunks := entry.GetChunks()
@@ -204,18 +181,11 @@ func newSourceGoneTracker() *sourceGoneTracker {
 
 var sourceGone = newSourceGoneTracker()
 
-// sightingKey is what sightings in a row must share: the entry's content
-// and the kind of evidence (its grace). A run of lookup misses and a run of
-// 404s are counted apart, so neither borrows the other's start or answers.
-func sightingKey(entry *filer_pb.Entry, grace time.Duration) string {
-	return chunkSetKey(entry) + "/" + grace.String()
-}
-
-// observe records a sighting for path under key (sightingKey) and reports
-// whether it has now held for grace over sourceGoneMinAnswers attempts, and
-// whether this call is the one that found it gone (a path already known gone
-// reports gone, not new).
-func (t *sourceGoneTracker) observe(path, key string, grace time.Duration, now time.Time) (gone, isNew bool) {
+// observe records a sighting for path under key (chunkSetKey) and reports
+// whether it has now held for sourceGoneGrace over sourceGoneMinAnswers
+// attempts, and whether this call is the one that found it gone (a path
+// already known gone reports gone, not new).
+func (t *sourceGoneTracker) observe(path, key string, now time.Time) (gone, isNew bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if g, ok := t.gone[path]; ok && g == key {
@@ -231,7 +201,7 @@ func (t *sourceGoneTracker) observe(path, key string, grace time.Duration, now t
 	}
 	s.answers++
 	s.last = now
-	if s.answers >= sourceGoneMinAnswers && now.Sub(s.first) >= grace {
+	if s.answers >= sourceGoneMinAnswers && now.Sub(s.first) >= sourceGoneGrace {
 		delete(t.seen, path)
 		if len(t.gone) >= sourceGoneRemembered {
 			t.gone = map[string]string{}
@@ -243,11 +213,11 @@ func (t *sourceGoneTracker) observe(path, key string, grace time.Duration, now t
 }
 
 // pruneSeen drops sightings of paths no attempt has reached for longer than
-// any grace (the entry was deleted, or the subscription moved past it), and
+// the grace (the entry was deleted, or the subscription moved past it), and
 // every sighting if the map is still full. Dropping one only restarts that
 // path's grace.
 func (t *sourceGoneTracker) pruneSeen(now time.Time) {
-	stale := 2 * max(sourceGoneGrace, sourceGoneLookupGrace)
+	stale := 2 * sourceGoneGrace
 	for p, s := range t.seen {
 		if now.Sub(s.last) > stale {
 			delete(t.seen, p)
