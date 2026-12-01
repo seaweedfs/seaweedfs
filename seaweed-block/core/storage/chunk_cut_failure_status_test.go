@@ -3,6 +3,7 @@ package storage
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"strings"
@@ -101,5 +102,53 @@ func TestChunkCutFailureStatusNamesAFullStore(t *testing.T) {
 	}
 	if st := layer.Stats(); st.LastCutFailure != nil {
 		t.Fatalf("a successful cut left the failure %+v in status", *st.LastCutFailure)
+	}
+}
+
+// SeaweedFS names a full store only to the assign that tries to grow a
+// volume; a retry or a concurrent upload gets a plainer answer. The full
+// answer is kept through later attempts of one object and decides a
+// batch's answer whatever failed first.
+func TestChunkUploadKeepsTheFullStoreAnswer(t *testing.T) {
+	s, _ := newChunkTestStore(t)
+	cfg := ctConfig(1)
+	cfg.UploadConcurrency = 2 // the batch case needs both uploads in flight
+	layer := mustAttach(t, s, newFakeChunkRemote(), cfg).(*chunkLayerImpl)
+	full := fmt.Errorf("%w: chunkstore: assign: No writable volumes and no free volumes left", ErrChunkRemoteFull)
+	plain := errors.New("chunkstore: assign: No writable volumes")
+
+	// One object: full on the first attempt, plain on every retry.
+	calls := 0
+	ctx, cancel := context.WithTimeout(context.Background(), 400*time.Millisecond)
+	defer cancel()
+	err := layer.putCapturedWith(ctx, "k1", []byte("x"), func(context.Context) error {
+		calls++
+		if calls == 1 {
+			return full
+		}
+		return plain
+	})
+	if calls < 2 {
+		t.Fatalf("%d attempts, want a retry after the first", calls)
+	}
+	if !errors.Is(err, ErrChunkRemoteFull) {
+		t.Fatalf("an object whose first attempt found the store full answered %v", err)
+	}
+
+	// A batch: one upload fails plainly first, another finds the store full.
+	// Both are in flight before either answers.
+	started, plainDone := make(chan struct{}), make(chan struct{})
+	err = layer.uploadBatch(context.Background(), 2, func(ctx context.Context, i int) error {
+		if i == 0 {
+			<-started
+			defer close(plainDone)
+			return plain
+		}
+		close(started)
+		<-plainDone
+		return full
+	})
+	if !errors.Is(err, ErrChunkRemoteFull) {
+		t.Fatalf("a batch with a full-store failure answered %v", err)
 	}
 }
