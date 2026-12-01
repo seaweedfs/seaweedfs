@@ -2,6 +2,9 @@ package s3api
 
 import (
 	"context"
+	"net/http"
+	"slices"
+	"sync"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/cluster"
@@ -10,6 +13,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3notification"
 	"github.com/seaweedfs/seaweedfs/weed/security"
 	"github.com/seaweedfs/seaweedfs/weed/util"
+	"github.com/seaweedfs/seaweedfs/weed/util/request_id"
 )
 
 const notificationBrokerListTimeout = 5 * time.Second
@@ -59,6 +63,42 @@ func (s3a *S3ApiServer) notificationBrokers() []string {
 		glog.V(1).Infof("list message queue brokers: %v", err)
 	}
 	return brokers
+}
+
+// sendNotificationTestEvents publishes s3:TestEvent to the topic of every
+// target config names and returns the destinations whose target did not ack
+// it within the publisher's wait.
+func (s3a *S3ApiServer) sendNotificationTestEvents(r *http.Request, bucket string, config *s3notification.Configuration) []string {
+	destinations := map[string][]string{}
+	for _, rule := range config.Rules {
+		destinations[rule.Target] = append(destinations[rule.Target], rule.Destination)
+	}
+	if len(destinations) == 0 {
+		return nil
+	}
+	value, err := s3notification.TestEventMessage(bucket, request_id.GetFromRequest(r), time.Now().UnixNano())
+	if err != nil {
+		glog.Errorf("build test event for bucket %s: %v", bucket, err)
+	}
+	var mu sync.Mutex
+	var failed []string
+	var wg sync.WaitGroup
+	for target, arns := range destinations {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			message := s3notification.Message{Target: target, Key: s3notification.MessageKey(bucket, ""), Value: value}
+			if err == nil && s3a.notificationPublisher != nil && s3a.notificationPublisher.Publish(r.Context(), []s3notification.Message{message}) {
+				return
+			}
+			mu.Lock()
+			failed = append(failed, arns...)
+			mu.Unlock()
+		}()
+	}
+	wg.Wait()
+	slices.Sort(failed)
+	return slices.Compact(failed)
 }
 
 // syncNotificationPublisher gives every target in reg a publisher worker.

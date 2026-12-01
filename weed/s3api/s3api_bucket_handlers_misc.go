@@ -163,7 +163,9 @@ func (s3a *S3ApiServer) PutBucketAccelerateConfigurationHandler(w http.ResponseW
 
 // PutBucketNotificationConfigurationHandler stores the bucket's notification
 // configuration. Every destination must resolve to an operator-defined target
-// that allows this bucket; an empty configuration removes the stored one.
+// that allows this bucket and, unless x-amz-skip-destination-validation is
+// true, ack an s3:TestEvent on its topic; an empty configuration removes the
+// stored one.
 // https://docs.aws.amazon.com/AmazonS3/latest/API/API_PutBucketNotificationConfiguration.html
 func (s3a *S3ApiServer) PutBucketNotificationConfigurationHandler(w http.ResponseWriter, r *http.Request) {
 	bucket, _ := s3_constants.GetBucketAndObject(r)
@@ -182,9 +184,9 @@ func (s3a *S3ApiServer) PutBucketNotificationConfigurationHandler(w http.Respons
 		}
 		return
 	}
-	// The header only skips the test event, which the publishing path sends;
-	// registry checks below always run.
-	if _, ok := parseSkipDestinationValidation(r); !ok {
+	// The header only skips the test event; registry checks always run.
+	skipTestEvent, ok := parseSkipDestinationValidation(r)
+	if !ok {
 		s3err.WriteErrorResponseWithMessage(w, r, s3err.ErrInvalidArgument, "Invalid value for header "+s3_constants.AmzSkipDestinationValidation)
 		return
 	}
@@ -201,6 +203,13 @@ func (s3a *S3ApiServer) PutBucketNotificationConfigurationHandler(w http.Respons
 			s3err.WriteErrorResponse(w, r, s3err.ErrMalformedXML)
 		}
 		return
+	}
+
+	if !skipTestEvent {
+		if failed := s3a.sendNotificationTestEvents(r, bucket, config); len(failed) > 0 {
+			s3err.WriteErrorResponseWithMessage(w, r, s3err.ErrInvalidArgument, "Unable to validate the following destination configurations: "+strings.Join(failed, ", "))
+			return
+		}
 	}
 
 	var stored []byte

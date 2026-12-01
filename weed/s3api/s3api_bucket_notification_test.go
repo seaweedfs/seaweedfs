@@ -2,6 +2,7 @@ package s3api
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -147,6 +148,7 @@ const testNotificationXML = `<?xml version="1.0" encoding="UTF-8"?>
 func newNotificationTestServer(t *testing.T, bucket string, extended map[string][]byte) (*S3ApiServer, *fakeLookupFiler) {
 	t.Helper()
 	s3a, filer := newPublicAccessBlockTestServer(t, &filer_pb.Entry{Name: bucket, IsDirectory: true, Extended: extended})
+	s3a.notificationPublisher = &fakeNotificationPublisher{}
 	require.NoError(t, s3a.loadNotificationTargetsFromBytes([]byte(testNotificationTargets)))
 	return s3a, filer
 }
@@ -263,7 +265,7 @@ func TestPutBucketNotificationConfigurationRejects(t *testing.T) {
 }
 
 func TestPutBucketNotificationConfigurationAcceptsSkipHeader(t *testing.T) {
-	for _, value := range []string{"true", "false", "TRUE"} {
+	for value, testEvents := range map[string]int{"true": 0, "false": 2, "TRUE": 0} {
 		s3a, filer := newNotificationTestServer(t, "orders-eu", nil)
 		req := notificationRequest(http.MethodPut, "orders-eu", testNotificationXML)
 		req.Header.Set(s3_constants.AmzSkipDestinationValidation, value)
@@ -271,7 +273,44 @@ func TestPutBucketNotificationConfigurationAcceptsSkipHeader(t *testing.T) {
 		s3a.PutBucketNotificationConfigurationHandler(rec, req)
 		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 		require.Len(t, filer.txnSeen, 1)
+		require.Len(t, s3a.notificationPublisher.(*fakeNotificationPublisher).published(), testEvents, value)
 	}
+}
+
+func TestPutBucketNotificationConfigurationSendsTestEvents(t *testing.T) {
+	s3a, filer := newNotificationTestServer(t, "orders-eu", nil)
+	rec := httptest.NewRecorder()
+	s3a.PutBucketNotificationConfigurationHandler(rec, notificationRequest(http.MethodPut, "orders-eu", testNotificationXML))
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	require.Len(t, filer.txnSeen, 1)
+
+	messages := s3a.notificationPublisher.(*fakeNotificationPublisher).published()
+	var targets []string
+	for _, m := range messages {
+		targets = append(targets, m.Target)
+		require.Equal(t, "orders-eu/", string(m.Key))
+		var event s3notification.TestEvent
+		require.NoError(t, json.Unmarshal(m.Value, &event))
+		require.Equal(t, "s3:TestEvent", event.Event)
+		require.Equal(t, "orders-eu", event.Bucket)
+	}
+	require.ElementsMatch(t, []string{"orders", "raw"}, targets)
+}
+
+func TestPutBucketNotificationConfigurationFailsWhenTheTestEventIsNotAcked(t *testing.T) {
+	s3a, filer := newNotificationTestServer(t, "orders-eu", nil)
+	s3a.notificationPublisher.(*fakeNotificationPublisher).stalled = true
+	rec := httptest.NewRecorder()
+	s3a.PutBucketNotificationConfigurationHandler(rec, notificationRequest(http.MethodPut, "orders-eu", testNotificationXML))
+	require.Equal(t, http.StatusBadRequest, rec.Code)
+	require.Contains(t, rec.Body.String(), "<Code>InvalidArgument</Code>")
+	require.Contains(t, rec.Body.String(), "arn:aws:sns:us-east-1:123456789012:orders, arn:aws:sqs:::raw")
+	require.Empty(t, filer.txnSeen, "a configuration whose destination did not ack must not be stored")
+
+	// Removing the configuration sends nothing, so nothing can fail it.
+	rec = httptest.NewRecorder()
+	s3a.PutBucketNotificationConfigurationHandler(rec, notificationRequest(http.MethodPut, "orders-eu", `<NotificationConfiguration/>`))
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 }
 
 func TestPutBucketNotificationConfigurationWithoutTargets(t *testing.T) {
