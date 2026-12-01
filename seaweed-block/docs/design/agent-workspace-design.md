@@ -149,7 +149,7 @@ Listings carry each snapshot's root and dependents. Usage reports snapshot/depen
 7. **Intent first:** write an intent naming every key, then upload in parallel (`UploadConcurrency`, `--chunk-upload-concurrency`, default 8, 1 to 64).
 8. **Manifest:** build segments; new segments are also covered by an intent before upload (`PrepareManifest`).
 9. **Re-admit** right before the CAS; fence if a superseding holder owns HEAD (`supersededBy`).
-10. **CAS** HEAD on `{gen, epoch}` with `RemoteLSN = H`. On success, drop the intents and settle unchanged owned-map versions, keeping post-cut dirt.
+10. **CAS** HEAD on `{swb.layout.gen, swb.layout.volume}` with `RemoteLSN = H`. On success, drop the intents and settle unchanged owned-map versions, keeping post-cut dirt.
 11. **Unknown outcome:** re-read HEAD; never retry blindly. If unresolved, keep the proposal pending and keep the intents.
 
 `LayoutRemote.CASHead` (`core/frontend/chunkstore/layout_remote.go`) commits through the layout kernel; the HEAD write itself is `LayoutStore.UpdateHead` (`core/frontend/chunkstore/layout_store.go`), the filer's conditional `UpdateEntry` with `expected_extended = {swb.layout.gen, swb.layout.volume}`. On a refusal it reads HEAD again: a changed claim (epoch, holder or claim id) or a detached HEAD fences the holder, and a `deleting` or `deleted` HEAD ends the commit. Only a definite refusal is a precondition failure; any other error is an unknown outcome.
