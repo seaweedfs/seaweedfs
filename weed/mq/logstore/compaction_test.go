@@ -185,6 +185,20 @@ func (f *compactionFiler) putLogFile(t *testing.T, start time.Time, minOffset in
 	}
 }
 
+// putLegacyLogFile stores a window flushed before files recorded offsets: named by
+// its start second alone, with no offset range.
+func (f *compactionFiler) putLegacyLogFile(t *testing.T, start time.Time, firstKey int64, tsNs ...int64) {
+	f.putLogFile(t, start, firstKey, tsNs...)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	dir := topic.PartitionDir(compactionTopic, compactionPartition) + "/"
+	entry := f.entries[dir+topic.LogFileName(start, firstKey)]
+	delete(f.entries, dir+entry.Name)
+	entry.Name = start.UTC().Format(topic.TIME_FORMAT)
+	entry.Extended = nil
+	f.entries[dir+entry.Name] = entry
+}
+
 // removeLogFiles leaves only the partition's parquet files, so reads come from them.
 func (f *compactionFiler) removeLogFiles() {
 	f.mu.Lock()
@@ -318,6 +332,28 @@ func TestParquetRowsWithoutOffsetsAreNotPlacedByOffset(t *testing.T) {
 	}
 	if len(keys) != 10 || keys[0] != "k0" || keys[9] != "k9" {
 		t.Errorf("read rows %v, want k0..k9", keys)
+	}
+}
+
+// A legacy log file without offsets is compacted apart from files that record
+// them, so their rows keep their offsets.
+func TestCompactionKeepsOffsetsBesideALegacyLogFile(t *testing.T) {
+	f, client := newCompactionFiler(t)
+	f.putTopicConf(t)
+	base := time.Date(2026, 11, 30, 10, 0, 0, 0, time.UTC)
+	f.putLegacyLogFile(t, base, 100, base.UnixNano()+1, base.UnixNano()+2)
+	f.putLogFile(t, base.Add(time.Second), 0, base.UnixNano()+3, base.UnixNano()+4, base.UnixNano()+5, base.UnixNano()+6, base.UnixNano()+7)
+	compactSchemaless(t, client)
+	f.removeLogFiles()
+
+	got := readParquetAtOffsets(t, client, 5)
+	if len(got) != 5 {
+		t.Fatalf("read %d records by offset, want 5: %v", len(got), got)
+	}
+	for i, entry := range got {
+		if entry.Offset != int64(i) || string(entry.Key) != fmt.Sprintf("k%d", i) {
+			t.Errorf("record %d: offset %d key %q", i, entry.Offset, entry.Key)
+		}
 	}
 }
 

@@ -146,11 +146,13 @@ func compactTopicPartitionDir(filerClient filer_pb.FilerClient, topicName, parti
 	return nil
 }
 
+// groupFilesBySize also keeps files that record no offsets apart from those that do,
+// as a parquet file keeps its rows' offsets only when every source records them.
 func groupFilesBySize(logFiles []*filer_pb.Entry, maxGroupSize int64) (logFileGroups [][]*filer_pb.Entry) {
 	var logFileGroup []*filer_pb.Entry
 	var groupSize int64
 	for _, logFile := range logFiles {
-		if len(logFileGroup) > 0 && groupSize+int64(logFile.Attributes.FileSize) > maxGroupSize {
+		if len(logFileGroup) > 0 && (groupSize+int64(logFile.Attributes.FileSize) > maxGroupSize || recordsOffsetRange(logFile) != recordsOffsetRange(logFileGroup[0])) {
 			logFileGroups = append(logFileGroups, logFileGroup)
 			logFileGroup = nil
 			groupSize = 0
@@ -408,13 +410,17 @@ func writeLogFilesToParquet(filerClient filer_pb.FilerClient, partitionDir strin
 func sourcesOffsetRange(logFiles []*filer_pb.Entry) (minOffset, maxOffset int64, ok bool) {
 	var r mq.OffsetRange
 	for _, logFile := range logFiles {
-		if len(logFile.Extended[mq.ExtendedAttrOffsetMin]) != 8 || len(logFile.Extended[mq.ExtendedAttrOffsetMax]) != 8 {
+		if !recordsOffsetRange(logFile) {
 			return 0, 0, false
 		}
 		r.Add(logFile)
 	}
 	minOffset, highWaterMark := r.Bounds()
 	return minOffset, highWaterMark - 1, len(logFiles) > 0
+}
+
+func recordsOffsetRange(logFile *filer_pb.Entry) bool {
+	return len(logFile.Extended[mq.ExtendedAttrOffsetMin]) == 8 && len(logFile.Extended[mq.ExtendedAttrOffsetMax]) == 8
 }
 
 func saveParquetFileToPartitionDir(filerClient filer_pb.FilerClient, sourceFile *os.File, partitionDir, parquetFileName string, preference *operation.StoragePreference, startTsNs, stopTsNs int64, sourceLogFiles []string, earliestBufferStart int64, minOffset, maxOffset int64, hasOffsets bool) error {
