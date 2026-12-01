@@ -767,6 +767,15 @@ func (c *chunkControl) Snapshot(ctx context.Context, volumeID string, req ChunkS
 		c.opMu.Unlock()
 		return chunkstore.SnapshotInfo{}, storage.ErrChunkLayerClosed
 	}
+	_, duplicate := c.opJobs[req.RequestID]
+	duplicate = duplicate && req.RequestID != ""
+	if !duplicate && req.RequestID != "" {
+		if len(c.opJobs)+c.opAdmissions >= snapshotOperationQueueLimit {
+			c.opMu.Unlock()
+			return chunkstore.SnapshotInfo{}, &chunkstore.CatalogError{Code: "operation_capacity", Message: "snapshot operation queue is full; retry the same request ID", Retryable: true}
+		}
+		c.opJobs[req.RequestID] = struct{}{}
+	}
 	c.opAdmissions++
 	c.opMu.Unlock()
 	ctx, cancel := context.WithCancel(ctx)
@@ -775,10 +784,16 @@ func (c *chunkControl) Snapshot(ctx context.Context, volumeID string, req ChunkS
 		stopRoot()
 		cancel()
 		c.opMu.Lock()
+		if !duplicate && req.RequestID != "" {
+			delete(c.opJobs, req.RequestID)
+		}
 		c.opAdmissions--
 		c.maybeJoinSnapshotOperationsLocked()
 		c.opMu.Unlock()
 	}()
+	if duplicate {
+		return c.snapshotOperationInFlight(ctx, volumeID, req)
+	}
 	return c.snapshotOperationAttempt(ctx, volumeID, req, nil)
 }
 func (c *chunkControl) snapshotOperationAttempt(ctx context.Context, volumeID string, req ChunkSnapshotRequest, expected *chunkstore.SnapshotOperation) (chunkstore.SnapshotInfo, error) {

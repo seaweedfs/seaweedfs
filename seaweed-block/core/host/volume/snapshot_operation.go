@@ -27,6 +27,37 @@ func snapshotOperationTerminalAnswer(op chunkstore.SnapshotOperation) (chunkstor
 	return result, err, true
 }
 
+// Legacy synchronous observation of an in-flight ID never starts another cut.
+// Changed intent still refuses deterministically; a settled result can replay
+// before the original worker removes its process-local queue entry.
+func (c *chunkControl) snapshotOperationInFlight(ctx context.Context, volume string, req ChunkSnapshotRequest) (chunkstore.SnapshotInfo, error) {
+	if _, err := c.catalogVolume(volume); err != nil {
+		return chunkstore.SnapshotInfo{}, err
+	}
+	st, err := c.cat.Store(c.volume)
+	if err != nil {
+		return chunkstore.SnapshotInfo{}, err
+	}
+	op, found, err := st.ReadSnapshotOperation(ctx, req.RequestID, "create")
+	if err != nil {
+		return chunkstore.SnapshotInfo{}, err
+	}
+	if !found {
+		return chunkstore.SnapshotInfo{}, chunkstore.ErrSnapshotOperationOwner
+	}
+	fingerprint, err := snapshotOperationFingerprint(req)
+	if err != nil {
+		return chunkstore.SnapshotInfo{}, err
+	}
+	if op.Name != req.Name || op.Fingerprint != fingerprint {
+		return chunkstore.SnapshotInfo{}, chunkstore.ErrSnapshotOperationIntent
+	}
+	if result, terminalErr, terminal := snapshotOperationTerminalAnswer(op); terminal {
+		return result, terminalErr
+	}
+	return chunkstore.SnapshotInfo{}, chunkstore.ErrSnapshotOperationOwner
+}
+
 type snapshotOperationJob struct {
 	volume    string
 	request   ChunkSnapshotRequest

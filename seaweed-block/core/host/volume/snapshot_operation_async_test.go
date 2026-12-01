@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore"
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/layout"
+	"github.com/seaweedfs/seaweed-block/core/frontend/durable"
 	"github.com/seaweedfs/seaweed-block/core/storage"
 	"net/http"
 	"net/http/httptest"
@@ -16,6 +17,69 @@ import (
 	"testing"
 	"time"
 )
+
+type snapshotOperationSingleWorkerProvider struct {
+	*durable.DurableProvider
+	calls atomic.Int32
+}
+
+func (p *snapshotOperationSingleWorkerProvider) SnapshotVolume(ctx context.Context, volume, name string, meta layout.SnapshotMeta) (layout.Head, error) {
+	if p.calls.Add(1) != 1 {
+		return layout.Head{}, errors.New("second worker entered snapshot provider")
+	}
+	return p.DurableProvider.SnapshotVolume(ctx, volume, name, meta)
+}
+
+func TestSnapshotOperationSynchronousRetryDoesNotDuplicateAsyncWorker(t *testing.T) {
+	ctx := context.Background()
+	dp, f, s, head := limitVolume(t)
+	if _, err := s.Write(0, bytes.Repeat([]byte{'A'}, 4096)); err != nil {
+		t.Fatal(err)
+	}
+	entered := make(chan struct{}, 1)
+	f.Blobs.PutHook = func(ctx context.Context) error { entered <- struct{}{}; <-ctx.Done(); return ctx.Err() }
+	p := &snapshotOperationSingleWorkerProvider{DurableProvider: dp}
+	ctl := NewChunkControl(p, f.Catalog, f.Ref).(*chunkControl)
+	t.Cleanup(func() {
+		closing, cancel := context.WithTimeout(ctx, 3*time.Second)
+		defer cancel()
+		if err := ctl.closeSnapshotOperations(closing); err != nil {
+			t.Error(err)
+		}
+	})
+	req := ChunkSnapshotRequest{Name: "daily", RequestID: "single-worker"}
+	if _, err := ctl.startSnapshotOperation(ctx, "v1", req); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-entered:
+	case <-time.After(time.Second):
+		t.Fatal("async worker did not enter upload")
+	}
+	st, _ := f.Catalog.Store(f.Ref)
+	before, found, err := st.ReadSnapshotOperation(ctx, req.RequestID, "create")
+	if err != nil || !found {
+		t.Fatal(err)
+	}
+	h := head()
+	_, err = ctl.Snapshot(ctx, "v1", req)
+	if !errors.Is(err, chunkstore.ErrSnapshotOperationOwner) {
+		t.Fatalf("in-flight synchronous retry did not refuse typed/retryably: %v", err)
+	}
+	_, _, retryable := chunkErrorCode(err)
+	if !retryable {
+		t.Fatal("in-flight refusal is terminal")
+	}
+	changed := req
+	changed.Name = "other"
+	if _, err = ctl.Snapshot(ctx, "v1", changed); !errors.Is(err, chunkstore.ErrSnapshotOperationIntent) {
+		t.Fatalf("in-flight changed intent lost conflict: %v", err)
+	}
+	after, _, err := st.ReadSnapshotOperation(ctx, req.RequestID, "create")
+	if err != nil || !reflect.DeepEqual(before, after) || !reflect.DeepEqual(h, head()) || p.calls.Load() != 1 {
+		t.Fatalf("retry changed receipt/HEAD or ran duplicate worker: calls=%d err=%v", p.calls.Load(), err)
+	}
+}
 
 func TestSnapshotOperationChangedIntentHTTPConflictBeforeWrite(t *testing.T) {
 	ctx := context.Background()
