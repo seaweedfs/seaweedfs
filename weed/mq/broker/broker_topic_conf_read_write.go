@@ -30,6 +30,10 @@ type topicConfMutex struct {
 
 func (m *topicConfMutex) lock(ctx context.Context) error {
 	m.once.Do(func() { m.held = make(chan struct{}, 1) })
+	// select picks at random when both are ready, so a caller already gone could still take it
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	select {
 	case m.held <- struct{}{}:
 		return nil
@@ -72,7 +76,7 @@ func retryTopicConfChange(t topic.Topic, change func() error) error {
 
 func (b *MessageQueueBroker) GetOrGenerateLocalPartition(t topic.Topic, partition topic.Partition) (localTopicPartition *topic.LocalPartition, getOrGenError error) {
 	// get or generate a local partition using cached topic config
-	conf, err := b.getTopicConfFromCache(t)
+	conf, err := b.getTopicConfFromCache(context.Background(), t)
 	if err != nil {
 		glog.Errorf("topic %v not found: %v", t, err)
 		return nil, fmt.Errorf("topic %v not found: %w", t, err)
@@ -100,7 +104,7 @@ func (b *MessageQueueBroker) invalidateTopicCache(t topic.Topic) {
 // Returns the config or error if not found. Uses unified cache to avoid expensive filer reads.
 // On cache miss, validates broker assignments to ensure they're still active (14% CPU overhead).
 // This is the public API for reading topic config - always use this instead of direct filer reads.
-func (b *MessageQueueBroker) getTopicConfFromCache(t topic.Topic) (*mq_pb.ConfigureTopicResponse, error) {
+func (b *MessageQueueBroker) getTopicConfFromCache(ctx context.Context, t topic.Topic) (*mq_pb.ConfigureTopicResponse, error) {
 	topicKey := t.String()
 
 	// Check unified cache first
@@ -126,7 +130,7 @@ func (b *MessageQueueBroker) getTopicConfFromCache(t topic.Topic) (*mq_pb.Config
 
 	// Cache miss or expired - read from filer
 	glog.V(4).Infof("Topic cache MISS for %s, reading from filer", topicKey)
-	ctx, unlock, err := b.lockTopicConf(context.Background())
+	ctx, unlock, err := b.lockTopicConf(ctx)
 	if err != nil {
 		return nil, err
 	}

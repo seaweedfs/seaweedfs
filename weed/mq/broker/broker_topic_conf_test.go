@@ -138,6 +138,55 @@ func TestEndPartitionGenerationGivesUpOnAStalledFiler(t *testing.T) {
 	}
 }
 
+// A lookup whose caller gives up while another operation holds topicConfLock
+// returns then, and does not go on to read the filer once the lock frees.
+func TestLookupGivesUpWaitingForTopicConfLock(t *testing.T) {
+	f, b := newBalancer(t, "127.0.0.1:18888", "127.0.0.1:19999")
+	f.put(topicConfPath, topicConfEntry(pairAt("127.0.0.1:18888", "127.0.0.1:19999", 1)))
+	f.mu.Lock()
+	f.stalled = true
+	f.mu.Unlock()
+
+	holderCtx, cancelHolder := context.WithCancel(context.Background())
+	defer cancelHolder()
+	holder := make(chan struct{})
+	go func() {
+		defer close(holder)
+		b.EndPartitionGeneration(holderCtx, endGenerationRequest(1))
+	}()
+	for deadline := time.Now().Add(10 * time.Second); f.lookups.Load() == 0; time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the holder never read topic.conf")
+		}
+	}
+
+	lookupCtx, cancelLookup := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancelLookup()
+	looked := make(chan error, 1)
+	go func() {
+		_, err := b.LookupTopicBrokers(lookupCtx, &mq_pb.LookupTopicBrokersRequest{Topic: fenceTestTopic.ToPbTopic()})
+		looked <- err
+	}()
+	select {
+	case err := <-looked:
+		if status.Code(err) != codes.DeadlineExceeded {
+			t.Fatalf("lookup returned %v, want DeadlineExceeded", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("a lookup kept waiting for topicConfLock after its caller gave up")
+	}
+
+	f.mu.Lock()
+	f.stalled = false
+	f.mu.Unlock()
+	cancelHolder()
+	<-holder
+	time.Sleep(100 * time.Millisecond)
+	if n := f.lookups.Load(); n != 1 {
+		t.Fatalf("%d topic.conf reads, want only the holder's", n)
+	}
+}
+
 // writeOnce stores conf as topic.conf just before the next write applies, as a
 // successor balancer does between this balancer's read and its save.
 func (f *fencingFiler) writeOnce(conf *mq_pb.ConfigureTopicResponse) {

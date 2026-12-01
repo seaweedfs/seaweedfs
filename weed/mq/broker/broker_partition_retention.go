@@ -39,7 +39,7 @@ func (b *MessageQueueBroker) loopPurgeRetention() {
 
 func (b *MessageQueueBroker) purgeTopicsPastRetention(ctx context.Context) {
 	for _, t := range b.localTopicManager.ListTopicsInMemory() {
-		conf, err := b.getTopicConfFromCache(t)
+		conf, err := b.getTopicConfFromCache(ctx, t)
 		if err != nil {
 			continue
 		}

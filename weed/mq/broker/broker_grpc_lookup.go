@@ -35,7 +35,7 @@ func (b *MessageQueueBroker) LookupTopicBrokers(ctx context.Context, request *mq
 
 	// Use cached topic config to avoid expensive filer reads (26% CPU overhead!)
 	// getTopicConfFromCache also validates broker assignments on cache miss (saves 14% CPU)
-	conf, err := b.getTopicConfFromCache(t)
+	conf, err := b.getTopicConfFromCache(ctx, t)
 	if err != nil {
 		glog.V(0).Infof("lookup topic %s conf: %v", request.Topic, err)
 		return ret, err
