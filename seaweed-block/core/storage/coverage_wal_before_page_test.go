@@ -242,3 +242,65 @@ func TestCoverageInitializationRequiresAnAlreadyDurableSnapshot(t *testing.T) {
 		t.Fatal("initialization did not use a synced snapshot")
 	}
 }
+
+func TestCoverageCrashBetweenAppendAndSyncKeepsOnlyDurablePrefix(t *testing.T) {
+	for _, acknowledged := range []bool{false, true} {
+		t.Run(map[bool]string{false: "empty_prefix", true: "acknowledged_prefix"}[acknowledged], func(t *testing.T) {
+			s, path := newMappedCheckpointStoreV3(t)
+			s.HoldExtentDrainUntilChunkLayer()
+			if _, err := s.Recover(); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.InitializeChunkCoverage(context.Background(), 1, func(uint64, uint64) (ChunkCoverageSeed, error) {
+				return ChunkCoverageSeed{}, nil
+			}, coverageNoPages); err != nil {
+				t.Fatal(err)
+			}
+			frontier := uint64(0)
+			if acknowledged {
+				if _, err := s.Write(0, blk(0xA1)); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := s.Sync(); err != nil {
+					t.Fatal(err)
+				}
+				frontier = 1
+			}
+			before := s.v3.pub.current()
+			if _, err := s.Write(1, blk(0xEE)); err != nil {
+				t.Fatal(err)
+			}
+			if s.v3.pub.current() != before {
+				t.Fatal("append published a bitmap before sync")
+			}
+			crashRecoveryHardeningStore(t, s)
+			s.mu.Lock()
+			s.closed = true
+			s.mu.Unlock()
+			damageRecord(t, path, frontier+1)
+			r, err := openWALStoreV3ForTest(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			r.DisableAutoFlushForRecoveryTest()
+			r.HoldExtentDrainUntilChunkLayer()
+			t.Cleanup(func() { _ = r.Close() })
+			if _, err := r.Recover(); err != nil {
+				t.Fatal(err)
+			}
+			want := CoverageNone
+			if acknowledged {
+				want = CoverageSome
+			}
+			if got, position, err := r.Coverage(0); err != nil || got != want || position != frontier {
+				t.Fatalf("pre-sync crash retained wrong authority: %v/%d, want %v/%d: %v", got, position, want, frontier, err)
+			}
+			if r.NextLSN() != frontier+1 {
+				t.Fatalf("dropped append left next LSN %d", r.NextLSN())
+			}
+			if acknowledged && !bytes.Equal(readV3(t, r, 0), blk(0xA1)) {
+				t.Fatal("lost acknowledged prefix bytes")
+			}
+		})
+	}
+}
