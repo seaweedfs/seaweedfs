@@ -134,6 +134,10 @@ func (p *TopicPublisher) onEachAssignments(assignments []*mq_pb.BrokerPartitionA
 			cancel()
 			job.wg.Wait()
 			p.Lock()
+			if job.done {
+				p.Unlock()
+				continue
+			}
 		}
 		job.BrokerPartitionAssignment = assignment
 		if assignment.LeaderBroker != "" {
