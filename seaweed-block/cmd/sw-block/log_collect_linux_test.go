@@ -185,8 +185,10 @@ func TestLogCollectJournalDeadlineAndLinkedFileAreUnavailable(t *testing.T) {
 	if code != 3 {
 		t.Fatalf("link certified: exit%d", code)
 	}
+	// The refused link was never read whole: redaction is not proven, so the
+	// manifest names it and carries only fixed diagnostics.
 	raw, _ := os.ReadFile(filepath.Join(bundle, "manifest.json"))
-	if !strings.Contains(string(raw), "regular file") {
+	if !strings.Contains(string(raw), `"redaction": "not_proven"`) || !strings.Contains(string(raw), `"file-001.log"`) || strings.Contains(string(raw), "do-not-copy") {
 		t.Fatalf("link refusal missing: %s", raw)
 	}
 	if _, err := os.Stat(filepath.Join(bundle, "file-001.log")); !os.IsNotExist(err) {
@@ -286,5 +288,114 @@ func TestLogCollectChangedSourceCannotBlockAcquisition(t *testing.T) {
 	case <-released:
 		t.Fatal("acquisition reached watchdog")
 	default:
+	}
+}
+
+// A declared unit whose journal output is truncated at its bound, with the
+// collection's time budget still live: the credential named past the bound
+// is never discovered, so no artifact repeating it is written.
+func TestLogCollectTruncatedUnitWithholdsEveryArtifact(t *testing.T) {
+	const secret = "truncated-planted-60617"
+	dir := t.TempDir()
+	stamp := time.Now().UTC().Format(time.RFC3339Nano)
+	scripts := map[string]string{
+		"systemctl":  "#!/bin/sh\nprintf '%s\n' 'ExecStart=/bin/blockvolume --volume-id=v1'\n",
+		"journalctl": "#!/bin/sh\nhead -c 5000000 /dev/zero | tr '\\0' 'x'\nprintf '\\n%s --password=%s\\n' '" + stamp + "' '" + secret + "'\n",
+	}
+	for name, script := range scripts {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(script), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	file := filepath.Join(dir, "daemon.log")
+	if err := os.WriteFile(file, []byte(time.Now().UTC().Format("2006/01/02 15:04:05.000000")+" opaque "+secret+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	addr, closeMaster := startInspectionMaster(t)
+	defer closeMaster()
+	bundle := filepath.Join(dir, "bundle")
+	var out, errout bytes.Buffer
+	code := run([]string{"shell", "-master", addr, "-timeout", "1m", "-c", "log.collect -out '" + bundle + "' -unit 'sw-blockvolume@v1.service' -log-file '" + file + "'"}, &out, &errout)
+	if code != 3 || !strings.Contains(out.String(), "redaction not proven") {
+		t.Fatalf("exit %d %q %s", code, &out, &errout)
+	}
+	if n := bundleOccurrences(t, bundle, secret); n != 0 {
+		t.Fatalf("%d unredacted occurrences of the credential in the bundle", n)
+	}
+}
+
+// fakeUnitCommands puts systemctl and journalctl scripts on PATH; journal
+// is what journalctl prints.
+func fakeUnitCommands(t *testing.T, journal string) {
+	t.Helper()
+	dir := t.TempDir()
+	scripts := map[string]string{
+		"systemctl":  "#!/bin/sh\nprintf '%s\\n' 'ExecStart=/bin/blockvolume --volume-id=v1'\n",
+		"journalctl": "#!/bin/sh\nprintf '%s\\n' '" + journal + "'\n",
+	}
+	for name, script := range scripts {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(script), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+}
+
+// A declared source the time budget cut (a -unit's commands) may hold a
+// credential another artifact repeats: the bundle then holds only its
+// manifest, says the redaction is not proven, names the cut sources, and
+// no byte of the bundle carries the credential.
+func TestLogCollectCutDeclaredSourceWithholdsEveryArtifact(t *testing.T) {
+	fakeUnitCommands(t, "-- No entries --")
+	addr, closeMaster := startInspectionMaster(t)
+	defer closeMaster()
+	dir := t.TempDir()
+	bundle := filepath.Join(dir, "bundle")
+	const secret = "cut-source-planted-77031"
+	file := filepath.Join(dir, "daemon.log")
+	if err := os.WriteFile(file, []byte(time.Now().UTC().Format("2006/01/02 15:04:05.000000")+" opaque "+secret+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	command := fmt.Sprintf("log.collect -out '%s' -unit 'sw-blockvolume@v1.service' -log-file '%s'", bundle, file)
+	var out, errout bytes.Buffer
+	code := run([]string{"shell", "-master", addr, "-timeout", "1ns", "-c", command}, &out, &errout)
+	if code != 3 || !strings.Contains(out.String(), "incomplete: redaction not proven") || !strings.Contains(out.String(), "unit-001.log") {
+		t.Fatalf("exit %d %q %s", code, &out, &errout)
+	}
+	entries, err := os.ReadDir(bundle)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if e.Name() != "manifest.json" {
+			t.Errorf("artifact %s written although redaction is not proven", e.Name())
+		}
+	}
+	if n := bundleOccurrences(t, bundle, secret); n != 0 {
+		t.Fatalf("%d unredacted occurrences of the credential in the bundle", n)
+	}
+}
+
+// A quiet unit (its journal read whole: no records in the window, exit 0)
+// is only unavailable: it does not withhold the bundle.
+func TestLogCollectQuietUnitIsOnlyUnavailable(t *testing.T) {
+	fakeUnitCommands(t, "-- No entries --")
+	addr, closeMaster := startInspectionMaster(t)
+	defer closeMaster()
+	dir := t.TempDir()
+	bundle := filepath.Join(dir, "bundle")
+	file := filepath.Join(dir, "daemon.log")
+	if err := os.WriteFile(file, []byte(time.Now().UTC().Format("2006/01/02 15:04:05.000000")+" local diagnostic\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	command := fmt.Sprintf("log.collect -out '%s' -unit 'sw-blockvolume@v1.service' -log-file '%s'", bundle, file)
+	var out, errout bytes.Buffer
+	code := run([]string{"shell", "-master", addr, "-timeout", "1m", "-c", command}, &out, &errout)
+	if code != 3 || strings.Contains(out.String(), "redaction not proven") {
+		t.Fatalf("exit %d %q %s", code, &out, &errout)
+	}
+	if raw, err := os.ReadFile(filepath.Join(bundle, "file-001.log")); err != nil || !bytes.Contains(raw, []byte("local diagnostic")) {
+		t.Fatalf("a quiet unit withheld the bundle: %v %q", err, raw)
 	}
 }

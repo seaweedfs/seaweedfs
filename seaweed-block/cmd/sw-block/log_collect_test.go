@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"github.com/seaweedfs/seaweed-block/core/rpc/control"
 	"google.golang.org/grpc"
@@ -12,6 +13,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -529,5 +531,255 @@ func TestLogCollectUsesOneInventoryForChecksAndVolumeArtifacts(t *testing.T) {
 		if err != nil || !json.Valid(raw) {
 			t.Fatalf("missing inventory/check artifact %s: %v", name, err)
 		}
+	}
+}
+
+// A time budget spent before the declared log files are read never cuts
+// their credential discovery: a credential one file names (a flag) is
+// redacted where another file repeats it.
+func TestLogCollectSpentBudgetStillDiscoversEveryLogFile(t *testing.T) {
+	addr, closeMaster := startInspectionMaster(t)
+	defer closeMaster()
+	dir := t.TempDir()
+	bundle := filepath.Join(dir, "bundle")
+	stamp := time.Now().UTC().Format("2006/01/02 15:04:05.000000")
+	const secret = "spent-budget-planted-55120"
+	opaque := filepath.Join(dir, "opaque.log")
+	flags := filepath.Join(dir, "flags.log")
+	if err := os.WriteFile(opaque, []byte(stamp+" opaque "+secret+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(flags, []byte(stamp+" --password="+secret+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	command := fmt.Sprintf("log.collect -out '%s' -log-file '%s' -log-file '%s'", filepath.ToSlash(bundle), filepath.ToSlash(opaque), filepath.ToSlash(flags))
+	var out, errout bytes.Buffer
+	code := run([]string{"shell", "-master", addr, "-timeout", "1ns", "-c", command}, &out, &errout)
+	if code != 3 {
+		t.Fatalf("exit %d %s %s", code, &out, &errout)
+	}
+	raw, err := os.ReadFile(filepath.Join(bundle, "file-001.log"))
+	if err != nil || !bytes.Contains(raw, []byte("opaque")) {
+		t.Fatalf("the first log file was not collected: %v %q", err, raw)
+	}
+	if n := bundleOccurrences(t, bundle, secret); n != 0 {
+		t.Fatalf("%d unredacted occurrences of the credential in the bundle", n)
+	}
+}
+
+// bundleOccurrences counts secret over every byte of every file in the bundle.
+func bundleOccurrences(t *testing.T, bundle, secret string) int {
+	t.Helper()
+	n := 0
+	err := filepath.WalkDir(bundle, func(p string, d os.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return err
+		}
+		raw, err := os.ReadFile(p)
+		n += bytes.Count(raw, []byte(secret))
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
+
+// collectUnproven runs log.collect over a small opaque log that repeats
+// secret and the given extra arguments, and checks the bundle holds only its
+// manifest, marked not proven, and no byte carrying secret.
+func collectUnproven(t *testing.T, secret string, extra string) (stdout string) {
+	t.Helper()
+	addr, closeMaster := startInspectionMaster(t)
+	defer closeMaster()
+	dir := t.TempDir()
+	bundle := filepath.Join(dir, "bundle")
+	opaque := filepath.Join(dir, "opaque.log")
+	if err := os.WriteFile(opaque, []byte(time.Now().UTC().Format("2006/01/02 15:04:05.000000")+" opaque "+secret+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	extra = strings.ReplaceAll(extra, "DIR", filepath.ToSlash(dir))
+	command := fmt.Sprintf("log.collect -out '%s' -log-file '%s' %s", filepath.ToSlash(bundle), filepath.ToSlash(opaque), extra)
+	var out, errout bytes.Buffer
+	code := run([]string{"shell", "-master", addr, "-timeout", "1m", "-c", command}, &out, &errout)
+	if code != 3 || !strings.Contains(out.String(), "redaction not proven") {
+		t.Fatalf("exit %d %q %s", code, &out, &errout)
+	}
+	entries, err := os.ReadDir(bundle)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if e.Name() != "manifest.json" {
+			t.Errorf("artifact %s written although redaction is not proven", e.Name())
+		}
+	}
+	if n := bundleOccurrences(t, bundle, secret); n != 0 {
+		t.Fatalf("%d unredacted occurrences of the credential in the bundle", n)
+	}
+	return out.String()
+}
+
+// A declared log file over its 4 MiB bound is the only source naming a
+// credential another file repeats: it is never read whole, so nothing is written.
+func TestLogCollectOversizedDeclaredFileWithholdsEveryArtifact(t *testing.T) {
+	const secret = "oversized-planted-31744"
+	dir := t.TempDir()
+	big := filepath.Join(dir, "flags.log")
+	stamp := time.Now().UTC().Format("2006/01/02 15:04:05.000000")
+	if err := os.WriteFile(big, []byte(stamp+" --password="+secret+"\n"+strings.Repeat("x", 5<<20)+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	collectUnproven(t, secret, fmt.Sprintf("-log-file '%s'", filepath.ToSlash(big)))
+}
+
+// A declared log file that is not text is refused before discovery: its
+// discovery did not complete.
+func TestLogCollectRefusedDeclaredFileWithholdsEveryArtifact(t *testing.T) {
+	dir := t.TempDir()
+	bad := filepath.Join(dir, "binary.log")
+	if err := os.WriteFile(bad, []byte{0xff, 0xfe, 0x00, '\n'}, 0600); err != nil {
+		t.Fatal(err)
+	}
+	collectUnproven(t, "refused-planted-90215", fmt.Sprintf("-log-file '%s'", filepath.ToSlash(bad)))
+}
+
+// A declared log file that does not exist holds nothing to discover: it is
+// unavailable, and the others are still written, redacted.
+func TestLogCollectMissingDeclaredFileIsOnlyUnavailable(t *testing.T) {
+	addr, closeMaster := startInspectionMaster(t)
+	defer closeMaster()
+	dir := t.TempDir()
+	bundle := filepath.Join(dir, "bundle")
+	file := filepath.Join(dir, "daemon.log")
+	if err := os.WriteFile(file, []byte(time.Now().UTC().Format("2006/01/02 15:04:05.000000")+" local diagnostic\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	command := fmt.Sprintf("log.collect -out '%s' -log-file '%s' -log-file '%s'", filepath.ToSlash(bundle), filepath.ToSlash(file), filepath.ToSlash(filepath.Join(dir, "no-such.log")))
+	var out, errout bytes.Buffer
+	code := run([]string{"shell", "-master", addr, "-timeout", "1m", "-c", command}, &out, &errout)
+	if code != 3 || strings.Contains(out.String(), "redaction not proven") {
+		t.Fatalf("exit %d %q %s", code, &out, &errout)
+	}
+	if raw, err := os.ReadFile(filepath.Join(bundle, "file-001.log")); err != nil || !bytes.Contains(raw, []byte("local diagnostic")) {
+		t.Fatalf("the readable log was not written: %v %q", err, raw)
+	}
+}
+
+// A declared process whose arguments cannot be read leaves its discovery
+// incomplete (off Linux they cannot be read at all); a process that is gone
+// holds nothing to discover and is only unavailable.
+func TestLogCollectUnreadablePIDWithholdsEveryArtifact(t *testing.T) {
+	if runtime.GOOS == "linux" {
+		t.Skip("off Linux a process's arguments cannot be read; on Linux a gone process is only unavailable")
+	}
+	collectUnproven(t, "pid-planted-41102", "-pid 1")
+}
+
+// The names printed for skipped sources are sanitized like the manifest: a
+// credential equal to a generated name is not printed.
+func TestLogCollectSkippedNamesArePrintedSanitized(t *testing.T) {
+	dir := t.TempDir()
+	flags := filepath.Join(dir, "flags.log")
+	stamp := time.Now().UTC().Format("2006/01/02 15:04:05.000000")
+	if err := os.WriteFile(flags, []byte(stamp+" --password=file-003.log\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	bad := filepath.Join(dir, "binary.log") // refused before discovery: file-003.log is skipped
+	if err := os.WriteFile(bad, []byte{0xff, 0xfe, 0x00, '\n'}, 0600); err != nil {
+		t.Fatal(err)
+	}
+	out := collectUnproven(t, "label-planted-27719", fmt.Sprintf("-log-file '%s' -log-file '%s'", filepath.ToSlash(flags), filepath.ToSlash(bad)))
+	if strings.Contains(out, "file-003.log") {
+		t.Fatalf("a known credential was printed as a skipped name: %q", out)
+	}
+}
+
+// Unproven redaction replaces every free-form error in the manifest, also
+// on entries that hold no data.
+func TestLogCollectUnprovenManifestKeepsOnlyFixedErrors(t *testing.T) {
+	const secret = "error-planted-58810"
+	b := logBundle{Version: 1}
+	b.add("cluster.json", nil, errors.New("request failed: "+secret))
+	b.unproven("file-001.log")
+	bundle := filepath.Join(t.TempDir(), "bundle")
+	if err := b.write(bundle); err != nil {
+		t.Fatal(err)
+	}
+	if n := bundleOccurrences(t, bundle, secret); n != 0 {
+		t.Fatalf("%d occurrences of a free-form error in the unproven manifest", n)
+	}
+}
+
+// A known credential used as a JSON object key is redacted too, and the
+// output stays valid JSON.
+func TestLogCollectRedactsKnownCredentialsInJSONKeys(t *testing.T) {
+	const secret = "key-planted-77031"
+	r := &bundleRedactor{secrets: map[string]bool{}}
+	r.discover([]byte("--password=" + secret))
+	out := r.redact([]byte(`{"` + secret + `":"opaque","other":{"` + secret + `":1}}`))
+	if bytes.Contains(out, []byte(secret)) || !json.Valid(out) {
+		t.Fatalf("redacted JSON: %s", out)
+	}
+}
+
+// Two JSON keys that collide once sanitized are not told apart by a suffix
+// (the suffix could itself be a credential): that artifact is withheld, and
+// no byte of the bundle carries any of the known credentials.
+func TestLogCollectCollidingJSONKeysAreWithheld(t *testing.T) {
+	creds := []string{"alphaAAA", "betaBBBB", "#2"}
+	b := logBundle{Version: 1}
+	for _, c := range creds {
+		b.discover([]byte("--password=" + c))
+	}
+	b.add("cluster.json", []byte(`{"alphaAAA":1,"betaBBBB":2,"plain":3}`), nil)
+	bundle := filepath.Join(t.TempDir(), "bundle")
+	if err := b.write(bundle); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(bundle, "cluster.json")); !os.IsNotExist(err) {
+		t.Fatal("an artifact whose keys collided once sanitized was written")
+	}
+	for _, c := range creds {
+		if n := bundleOccurrences(t, bundle, c); n != 0 {
+			t.Fatalf("%d occurrences of the known credential %q in the bundle", n, c)
+		}
+	}
+}
+
+// Many keys that all sanitize to one (65,536 keys of a and b, both known)
+// stop at the first collision: bounded work, and the artifact is withheld.
+func TestLogCollectManyCollidingJSONKeysStopAtTheFirst(t *testing.T) {
+	b := logBundle{Version: 1}
+	b.discover([]byte("--password=a"))
+	b.discover([]byte("--password=b"))
+	var obj strings.Builder
+	obj.WriteByte('{')
+	for i := 0; i < 1<<16; i++ {
+		if i > 0 {
+			obj.WriteByte(',')
+		}
+		obj.WriteByte('"')
+		for bit := 15; bit >= 0; bit-- {
+			if i>>bit&1 == 1 {
+				obj.WriteByte('b')
+			} else {
+				obj.WriteByte('a')
+			}
+		}
+		obj.WriteString(`":1`)
+	}
+	obj.WriteByte('}')
+	b.add("cluster.json", []byte(obj.String()), nil)
+	bundle := filepath.Join(t.TempDir(), "bundle")
+	started := time.Now()
+	if err := b.write(bundle); err != nil {
+		t.Fatal(err)
+	}
+	if d := time.Since(started); d > 30*time.Second {
+		t.Fatalf("sanitizing colliding keys took %s", d)
+	}
+	if _, err := os.Stat(filepath.Join(bundle, "cluster.json")); !os.IsNotExist(err) {
+		t.Fatal("an artifact whose keys collided once sanitized was written")
 	}
 }
