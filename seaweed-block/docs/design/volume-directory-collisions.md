@@ -27,5 +27,7 @@ before publishing it, rather than generating another. No ready identity changes.
 
 The master serializes create and placement under workspaceMu. This is a change
 to pending creation only, not an assignment, lease, epoch or serving decision.
-The create model's collision transition and its invariant are pending model
-review; the implementation remains a draft until that review and Linux tests.
+MasterCreate3 checks the collision transition and OneIdentity (MUST-VIOLATE
+rows 220-224): redraw without proof, use before persistence and remint on
+replay each violate the invariant. Linux focused regression controls pass;
+the full master package's qualification remains open.
