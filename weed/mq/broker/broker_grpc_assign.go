@@ -60,6 +60,7 @@ func (b *MessageQueueBroker) AssignTopicPartitions(c context.Context, request *m
 					return nil, status.Errorf(codes.Unavailable, "broker %s is stopping", b.option.BrokerAddress())
 				}
 				go b.watchReplica(t, partition, localPartition, assignment.Epoch)
+				go b.purgeLoadedPartition(t, localPartition)
 			}
 		}
 		b.accessLock.Unlock()

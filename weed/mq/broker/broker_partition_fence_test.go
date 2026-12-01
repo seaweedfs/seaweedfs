@@ -244,6 +244,7 @@ func newFencingFiler(t *testing.T) (*fencingFiler, *MessageQueueBroker) {
 		grpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials()),
 		currentFiler:   pb.NewServerAddressWithGrpcPort(listener.Addr().String(), listener.Addr().(*net.TCPAddr).Port),
 		flushCtx:       flushCtx,
+		topicCache:     map[string]*topicCacheEntry{},
 	}
 	b.fca = &filer_client.FilerClientAccessor{
 		GetGrpcDialOption: b.GetGrpcDialOption,

@@ -197,6 +197,7 @@ func (b *MessageQueueBroker) genLocalPartitionFromFiler(t topic.Topic, partition
 				return nil, false, fmt.Errorf("broker is stopping")
 			}
 			go b.watchReplica(t, partition, localPartition, assignment.Epoch)
+			go b.purgeLoadedPartition(t, localPartition)
 			isGenerated = true
 			glog.V(4).Infof("Successfully added local partition %s %s to localTopicManager", t, partition)
 			break

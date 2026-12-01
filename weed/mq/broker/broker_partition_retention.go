@@ -43,19 +43,37 @@ func (b *MessageQueueBroker) purgeTopicsPastRetention(ctx context.Context) {
 		if err != nil {
 			continue
 		}
-		retention := topicRetention(conf)
-		if retention <= 0 {
+		if topicRetention(conf) <= 0 {
 			continue
 		}
 		for _, assignment := range conf.BrokerPartitionAssignments {
-			p := b.localTopicManager.GetLocalPartition(t, topic.FromPbPartition(assignment.Partition))
-			if p == nil || p.Fence == nil {
-				continue
-			}
-			if err := b.purgeExpiredLogFiles(ctx, t, p, time.Now().Add(-retention)); err != nil {
-				glog.Warningf("purge %s %s past retention %v: %v", t, p.Partition, retention, err)
-			}
+			b.purgePastRetention(ctx, t, conf, b.localTopicManager.GetLocalPartition(t, topic.FromPbPartition(assignment.Partition)))
 		}
+	}
+}
+
+// purgeLoadedPartition purges a partition its leader has just loaded, so a topic
+// too cold to stay loaded until the next purge still loses its expired files.
+func (b *MessageQueueBroker) purgeLoadedPartition(t topic.Topic, p *topic.LocalPartition) {
+	conf, err := b.getTopicConfFromCache(t)
+	if err != nil {
+		return
+	}
+	ctx := context.Background()
+	if b.ctx != nil {
+		ctx = b.ctx
+	}
+	b.purgePastRetention(ctx, t, conf, p)
+}
+
+// purgePastRetention purges p, a partition this broker leads, past its topic's retention.
+func (b *MessageQueueBroker) purgePastRetention(ctx context.Context, t topic.Topic, conf *mq_pb.ConfigureTopicResponse, p *topic.LocalPartition) {
+	retention := topicRetention(conf)
+	if retention <= 0 || p == nil || p.Fence == nil {
+		return
+	}
+	if err := b.purgeExpiredLogFiles(ctx, t, p, time.Now().Add(-retention)); err != nil {
+		glog.Warningf("purge %s %s past retention %v: %v", t, p.Partition, retention, err)
 	}
 }
 
