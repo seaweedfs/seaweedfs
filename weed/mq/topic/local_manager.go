@@ -212,20 +212,17 @@ func (manager *LocalTopicManager) RemoveTopic(topic Topic) {
 	manager.topics.Remove(topic.String())
 }
 
-// RemoveLocalPartition retires a partition, or reports false once Shutdown has
-// started, which then retires it from its own snapshot.
-func (manager *LocalTopicManager) RemoveLocalPartition(topic Topic, partition Partition) (removed bool) {
+// RemoveLocalPartition retires p if it is still registered, so a copy that has
+// replaced it stays. It reports false once Shutdown has started, which then
+// retires p from its own snapshot.
+func (manager *LocalTopicManager) RemoveLocalPartition(topic Topic, p *LocalPartition) (removed bool) {
 	manager.stopMu.RLock()
 	defer manager.stopMu.RUnlock()
-	if manager.stopped {
+	if manager.stopped || p == nil {
 		return false
 	}
 	localTopic, ok := manager.topics.Get(topic.String())
-	if !ok {
-		return false
-	}
-	p := localTopic.removePartition(partition)
-	if p == nil {
+	if !ok || !localTopic.removePartition(p) {
 		return false
 	}
 	manager.retire(p)

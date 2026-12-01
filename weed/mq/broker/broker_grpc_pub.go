@@ -2,6 +2,7 @@ package broker
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"math/rand/v2"
@@ -71,6 +72,10 @@ func (b *MessageQueueBroker) PublishMessage(stream mq_pb.SeaweedMessaging_Publis
 	// get or generate a local partition
 	t, p := topic.FromPbTopic(initMessage.Topic), topic.FromPbPartition(initMessage.Partition)
 	localTopicPartition, getOrGenErr := b.GetOrGenerateLocalPartition(t, p)
+	if errors.Is(getOrGenErr, errFenceLost) {
+		response.ErrorCode, response.Error = CreateBrokerError(BrokerErrorNotLeaderOrFollower, getOrGenErr.Error())
+		return stream.Send(response)
+	}
 	if getOrGenErr != nil {
 		response.ErrorCode, response.Error = CreateBrokerError(BrokerErrorTopicNotFound, fmt.Sprintf("topic %v not found: %v", t, getOrGenErr))
 		glog.Errorf("topic %v not found: %v", t, getOrGenErr)
@@ -79,6 +84,10 @@ func (b *MessageQueueBroker) PublishMessage(stream mq_pb.SeaweedMessaging_Publis
 	if localTopicPartition == nil {
 		// topic.conf does not name this broker, though the balancer just did
 		response.ErrorCode, response.Error = CreateBrokerError(BrokerErrorNotLeaderOrFollower, fmt.Sprintf("topic %v partition %v is not assigned to this broker", t, p))
+		return stream.Send(response)
+	}
+	if localTopicPartition.IsFenced() {
+		response.ErrorCode, response.Error = CreateBrokerError(BrokerErrorNotLeaderOrFollower, fmt.Sprintf("topic %v partition %v is fenced by another broker", t, p))
 		return stream.Send(response)
 	}
 
@@ -136,7 +145,7 @@ func (b *MessageQueueBroker) PublishMessage(stream mq_pb.SeaweedMessaging_Publis
 		localTopicPartition.Publishers.RemovePublisher(clientName)
 		// Use topic-aware shutdown logic to prevent aggressive removal of system topics
 		if localTopicPartition.MaybeShutdownLocalPartitionForTopic(t.Name) {
-			b.localTopicManager.RemoveLocalPartition(t, p)
+			b.localTopicManager.RemoveLocalPartition(t, localTopicPartition)
 			glog.V(0).Infof("Removed local topic %v partition %v", initMessage.Topic, initMessage.Partition)
 		}
 	}()
@@ -183,6 +192,11 @@ func (b *MessageQueueBroker) PublishMessage(stream mq_pb.SeaweedMessaging_Publis
 
 		// The control message should still be sent to the follower
 		// to avoid timing issue when ack messages.
+
+		if localTopicPartition.IsFenced() {
+			response.ErrorCode, response.Error = CreateBrokerError(BrokerErrorNotLeaderOrFollower, fmt.Sprintf("topic %v partition %v is fenced by another broker", t, p))
+			return stream.Send(response)
+		}
 
 		// Send to the local partition with offset assignment
 		t, p := topic.FromPbTopic(initMessage.Topic), topic.FromPbPartition(initMessage.Partition)

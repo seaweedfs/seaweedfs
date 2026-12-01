@@ -10,7 +10,6 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/mq"
-	"github.com/seaweedfs/seaweedfs/weed/mq/logstore"
 	"github.com/seaweedfs/seaweedfs/weed/mq/pub_balancer"
 	"github.com/seaweedfs/seaweedfs/weed/mq/topic"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
@@ -138,13 +137,28 @@ func (b *MessageQueueBroker) doGetOrGenLocalPartition(t topic.Topic, partition t
 	b.accessLock.Lock()
 	defer b.accessLock.Unlock()
 
-	if localPartition = b.localTopicManager.GetLocalPartition(t, partition); localPartition == nil {
+	localPartition = b.localTopicManager.GetLocalPartition(t, partition)
+	for b.retireStaleLeader(t, localPartition, b.assignedLeaderEpoch(partition, conf)) {
+		localPartition = b.localTopicManager.GetLocalPartition(t, partition)
+	}
+	if localPartition == nil {
 		localPartition, isGenerated, err = b.genLocalPartitionFromFiler(t, partition, conf)
 		if err != nil {
 			return nil, false, err
 		}
 	}
 	return localPartition, isGenerated, nil
+}
+
+// assignedLeaderEpoch is the epoch of conf's assignment making this broker the
+// partition's leader, or 0 if conf names another leader.
+func (b *MessageQueueBroker) assignedLeaderEpoch(partition topic.Partition, conf *mq_pb.ConfigureTopicResponse) int64 {
+	for _, assignment := range conf.BrokerPartitionAssignments {
+		if pb.ServerAddress(assignment.LeaderBroker).Equals(b.option.BrokerAddress()) && partition.LogicalEquals(topic.FromPbPartition(assignment.Partition)) {
+			return assignment.Epoch
+		}
+	}
+	return 0
 }
 
 func (b *MessageQueueBroker) genLocalPartitionFromFiler(t topic.Topic, partition topic.Partition, conf *mq_pb.ConfigureTopicResponse) (localPartition *topic.LocalPartition, isGenerated bool, err error) {
@@ -161,10 +175,9 @@ func (b *MessageQueueBroker) genLocalPartitionFromFiler(t topic.Topic, partition
 		glog.V(4).Infof("assignmentPartition details: RangeStart=%d, RangeStop=%d, RingSize=%d, UnixTimeNs=%d", assignmentPartition.RangeStart, assignmentPartition.RangeStop, assignmentPartition.RingSize, assignmentPartition.UnixTimeNs)
 		if pb.ServerAddress(assignment.LeaderBroker).Equals(self) && partition.LogicalEquals(assignmentPartition) {
 			glog.V(4).Infof("Creating local partition for %s %s", t, partition)
-			localPartition = topic.NewLocalPartition(partition, b.option.LogFlushInterval, b.genLogFlushFunc(t, partition), logstore.GenMergedReadFunc(b, t, partition))
-
-			// Initialize offset from existing data to ensure continuity on restart
-			b.initializePartitionOffsetFromExistingData(localPartition, t, partition)
+			if localPartition, err = b.newLeaderPartition(t, partition, assignment.Epoch); err != nil {
+				return nil, false, err
+			}
 
 			if !b.localTopicManager.AddLocalPartition(t, localPartition) {
 				localPartition.Shutdown()

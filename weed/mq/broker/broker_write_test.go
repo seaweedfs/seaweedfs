@@ -2,13 +2,17 @@ package broker
 
 import (
 	"context"
+	"encoding/binary"
+	"errors"
 	"net"
 	"testing"
 	"time"
 
+	"github.com/seaweedfs/seaweedfs/weed/mq"
 	"github.com/seaweedfs/seaweedfs/weed/mq/topic"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/util/log_buffer"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
@@ -68,7 +72,8 @@ func TestStoppingBrokerAbandonsAFailingFlush(t *testing.T) {
 				currentFiler:   pb.NewServerAddressWithGrpcPort(listener.Addr().String(), listener.Addr().(*net.TCPAddr).Port),
 				flushCtx:       flushCtx,
 			}
-			flush := b.genLogFlushFunc(topic.NewTopic("test", "t"), topic.Partition{RingSize: 2520, RangeStop: 2520})
+			fence := &topic.PartitionFence{Path: topic.PartitionFencePath(fenceTestTopic, fenceTestPartition), Token: "token"}
+			flush := b.genLogFlushFunc(fenceTestTopic, fenceTestPartition, fence)
 			logBuffer := log_buffer.NewLogBuffer("test", time.Hour, flush, nil, nil)
 			defer logBuffer.ShutdownLogBuffer()
 
@@ -87,5 +92,149 @@ func TestStoppingBrokerAbandonsAFailingFlush(t *testing.T) {
 				t.Error("an abandoned flush advanced the flush watermark")
 			}
 		})
+	}
+}
+
+func newFencedPartition(t *testing.T, b *MessageQueueBroker) (*topic.LocalPartition, log_buffer.LogFlushFuncType) {
+	fence, err := b.takePartitionFence(context.Background(), fenceTestTopic, fenceTestPartition, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	flush := b.genLogFlushFunc(fenceTestTopic, fenceTestPartition, fence)
+	localPartition := topic.NewLocalPartition(fenceTestPartition, 3600, flush, nil)
+	localPartition.Fence = fence
+	t.Cleanup(localPartition.LogBuffer.ShutdownLogBuffer)
+	b.localTopicManager = topic.NewLocalTopicManager()
+	b.localTopicManager.AddLocalPartition(fenceTestTopic, localPartition)
+	return localPartition, flush
+}
+
+// A lost transaction response is retried under the same request id without
+// uploading the window again, and the window lands as its own file.
+func TestFlushWritesOneFencedFilePerWindow(t *testing.T) {
+	f, b := newFencingFiler(t)
+	localPartition, flush := newFencedPartition(t, b)
+	fence := localPartition.Fence
+	f.mu.Lock()
+	f.dropResponses = 1
+	f.mu.Unlock()
+
+	start := time.Date(2026, 11, 30, 10, 0, 5, 0, time.UTC)
+	flush(localPartition.LogBuffer, start, start.Add(time.Second), []byte("data"), 200, 399)
+
+	txns := f.transactions()[1:]
+	if len(txns) != 2 {
+		t.Fatalf("%d flush transactions, want a retry after the lost response", len(txns))
+	}
+	if txns[0].RequestId == "" || txns[0].RequestId != txns[1].RequestId {
+		t.Errorf("request ids %q and %q, want one per window", txns[0].RequestId, txns[1].RequestId)
+	}
+	if n := f.uploads.Load(); n != 1 {
+		t.Errorf("%d uploads, want 1", n)
+	}
+	txn := txns[0]
+	if txn.LockKey != fence.Path || txn.ConditionKey != fence.Path || txn.RouteKey != s3_constants.ObjectWriteRouteKeyPrefix+fence.Path {
+		t.Errorf("transaction keys lock=%q condition=%q route=%q", txn.LockKey, txn.ConditionKey, txn.RouteKey)
+	}
+	if clauses := txn.Condition.GetClauses(); len(clauses) != 1 || clauses[0].Kind != filer_pb.WriteCondition_IF_ETAG_MATCH || len(clauses[0].Etags) != 1 || clauses[0].Etags[0] != fence.Token {
+		t.Errorf("condition %v, want the held fence's token", txn.Condition)
+	}
+
+	partitionDir := topic.PartitionDir(fenceTestTopic, fenceTestPartition)
+	written := f.entry(partitionDir + "/2026-11-30-10-00-05.00000000000000000200")
+	if written == nil {
+		t.Fatalf("no file named by start time and first offset; transactions %v", txns)
+	}
+	if len(written.Chunks) != 1 || written.Attributes.FileSize != written.Chunks[0].Size || written.Attributes.FileMode != 0644 {
+		t.Errorf("written entry %v", written)
+	}
+	for key, want := range map[string]uint64{mq.ExtendedAttrOffsetMin: 200, mq.ExtendedAttrOffsetMax: 399, mq.ExtendedAttrBufferStart: 200} {
+		if got := written.Extended[key]; len(got) != 8 || binary.BigEndian.Uint64(got) != want {
+			t.Errorf("%s = %v, want %d", key, got, want)
+		}
+	}
+	if got := localPartition.LogBuffer.GetLastFlushTsNs(); got != start.Add(time.Second).UnixNano() {
+		t.Errorf("flush watermark %d", got)
+	}
+}
+
+// A failure the filer recorded is replayed for its request id, so the retry runs
+// the same write under a new one.
+func TestFlushRetriesARecordedFailureUnderANewRequestId(t *testing.T) {
+	f, b := newFencingFiler(t)
+	localPartition, flush := newFencedPartition(t, b)
+	f.mu.Lock()
+	f.failMutations = 1
+	f.mu.Unlock()
+
+	start := time.Date(2026, 11, 30, 10, 0, 5, 0, time.UTC)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		flush(localPartition.LogBuffer, start, start.Add(time.Second), []byte("data"), 0, 9)
+	}()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("flush kept replaying the recorded failure")
+	}
+
+	txns := f.transactions()[1:]
+	if len(txns) != 2 || txns[0].RequestId == txns[1].RequestId {
+		t.Fatalf("%d flush transactions, want a retry under a new request id", len(txns))
+	}
+	if f.entry(topic.PartitionDir(fenceTestTopic, fenceTestPartition)+"/2026-11-30-10-00-05.00000000000000000000") == nil {
+		t.Error("the window was not written after the store recovered")
+	}
+	if n := f.uploads.Load(); n != 1 {
+		t.Errorf("%d uploads, want 1", n)
+	}
+}
+
+// Once another broker takes the fence, the flush stops at the first refusal and
+// the partition stops serving; later windows are dropped without an upload.
+func TestFlushStopsWhenTheFenceIsTaken(t *testing.T) {
+	f, b := newFencingFiler(t)
+	localPartition, flush := newFencedPartition(t, b)
+	f.put(localPartition.Fence.Path, &filer_pb.Entry{
+		Name:       topic.PartitionFenceName,
+		Attributes: &filer_pb.FuseAttributes{},
+		Extended:   map[string][]byte{mq.ExtendedAttrFenceWriter: []byte("127.0.0.1:18888"), mq.ExtendedAttrFenceEpoch: []byte("2")},
+	})
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		flush(localPartition.LogBuffer, time.Now(), time.Now(), []byte("data"), 0, 9)
+	}()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("flush kept retrying after the fence was taken")
+	}
+	if !localPartition.IsFenced() {
+		t.Error("partition still serves after losing its fence")
+	}
+	if localPartition.LogBuffer.GetLastFlushTsNs() != 0 {
+		t.Error("a refused flush advanced the flush watermark")
+	}
+
+	flush(localPartition.LogBuffer, time.Now(), time.Now(), []byte("more"), 10, 19)
+	if txns := f.transactions(); len(txns) != 2 {
+		t.Errorf("%d transactions, want the fence take and one refused flush", len(txns))
+	}
+	if n := f.uploads.Load(); n != 1 {
+		t.Errorf("%d uploads, want none after the fence was lost", n)
+	}
+}
+
+func TestFollowerCannotWriteWithoutAFence(t *testing.T) {
+	f, b := newFencingFiler(t)
+	err := b.writeLogFile(context.Background(), nil, topic.PartitionDir(fenceTestTopic, fenceTestPartition)+"/x", []byte("data"))
+	if !errors.Is(err, errFenceLost) {
+		t.Fatalf("wrote without a fence: %v", err)
+	}
+	if f.uploads.Load() != 0 || len(f.transactions()) != 0 {
+		t.Error("a refused write reached the filer")
 	}
 }

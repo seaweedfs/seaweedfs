@@ -68,7 +68,7 @@ func (b *MessageQueueBroker) SubscribeMessage(stream mq_pb.SeaweedMessaging_Subs
 		glog.V(0).Infof("Subscriber %s on %v %v disconnected, sent %d", clientName, t, partition, counter)
 		// Use topic-aware shutdown logic to prevent aggressive removal of system topics
 		if localTopicPartition.MaybeShutdownLocalPartitionForTopic(t.Name) {
-			b.localTopicManager.RemoveLocalPartition(t, partition)
+			b.localTopicManager.RemoveLocalPartition(t, localTopicPartition)
 		}
 	}()
 

@@ -1,6 +1,7 @@
 package broker
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"time"
@@ -115,15 +116,12 @@ func (b *MessageQueueBroker) PublishFollowMe(stream mq_pb.SeaweedMessaging_Publi
 
 		// TODO trim data earlier than lastFlushTsNs
 
-		targetFile := fmt.Sprintf("%s/%s", partitionDir, startTime.Format(topic.TIME_FORMAT))
+		targetFile := fmt.Sprintf("%s/%s", partitionDir, topic.LogFileName(startTime, 0))
 
-		for {
-			if err := b.appendToFile(targetFile, mem.buf); err != nil {
-				glog.V(0).Infof("metadata log write failed %s: %v", targetFile, err)
-				time.Sleep(737 * time.Millisecond)
-			} else {
-				break
-			}
+		// A follower holds no fence, so the fenced writer refuses its copy.
+		if err := b.writeLogFile(context.Background(), nil, targetFile, mem.buf); err != nil {
+			glog.Warningf("dropping remaining data at %v %v size %d: %v", t, p, len(mem.buf), err)
+			continue
 		}
 
 		glog.V(0).Infof("flushed remaining data at %v to %s size %d", mem.stopTime.UnixNano(), targetFile, len(mem.buf))

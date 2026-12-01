@@ -246,3 +246,34 @@ func TestEnsureAssignmentsLeavesLiveAssignmentsAlone(t *testing.T) {
 	assignment := &mq_pb.BrokerPartitionAssignment{LeaderBroker: "localhost:1", FollowerBroker: "localhost:2"}
 	assert.False(t, EnsureAssignmentsToActiveBrokers(brokerSet("localhost:1", "localhost:2", "localhost:3"), 1, []*mq_pb.BrokerPartitionAssignment{assignment}))
 }
+
+func TestAllocatedAssignmentsStartAtEpochOne(t *testing.T) {
+	for _, assignment := range AllocateTopicPartitions(brokerSet("localhost:1", "localhost:2"), 4) {
+		assert.Equal(t, int64(1), assignment.Epoch)
+	}
+	for _, assignment := range AllocateTopicPartitions(brokerSet(), 2) {
+		assert.Equal(t, "", assignment.LeaderBroker)
+		assert.Equal(t, int64(0), assignment.Epoch)
+	}
+}
+
+func TestEnsureAssignmentsBumpsEpochOnlyWithTheLeader(t *testing.T) {
+	assignment := &mq_pb.BrokerPartitionAssignment{LeaderBroker: "localhost:1", FollowerBroker: "localhost:9", Epoch: 3}
+	assert.True(t, EnsureAssignmentsToActiveBrokers(brokerSet("localhost:1", "localhost:2"), 1, []*mq_pb.BrokerPartitionAssignment{assignment}))
+	assert.Equal(t, "localhost:2", assignment.FollowerBroker)
+	assert.Equal(t, int64(3), assignment.Epoch, "a follower change keeps the epoch")
+
+	assert.True(t, EnsureAssignmentsToActiveBrokers(brokerSet("localhost:2"), 1, []*mq_pb.BrokerPartitionAssignment{assignment}))
+	assert.Equal(t, "localhost:2", assignment.LeaderBroker)
+	assert.Equal(t, int64(4), assignment.Epoch)
+
+	sameBroker := &mq_pb.BrokerPartitionAssignment{LeaderBroker: "localhost:1", Epoch: 2}
+	EnsureAssignmentsToActiveBrokers(brokerSet("localhost:1.18001"), 1, []*mq_pb.BrokerPartitionAssignment{sameBroker})
+	assert.Equal(t, int64(2), sameBroker.Epoch, "re-spelling the same leader's address keeps the epoch")
+
+	unassigned := &mq_pb.BrokerPartitionAssignment{}
+	EnsureAssignmentsToActiveBrokers(brokerSet(), 1, []*mq_pb.BrokerPartitionAssignment{unassigned})
+	assert.Equal(t, int64(0), unassigned.Epoch)
+	assert.True(t, EnsureAssignmentsToActiveBrokers(brokerSet("localhost:1"), 1, []*mq_pb.BrokerPartitionAssignment{unassigned}))
+	assert.Equal(t, int64(1), unassigned.Epoch)
+}

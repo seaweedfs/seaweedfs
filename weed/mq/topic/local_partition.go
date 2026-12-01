@@ -31,6 +31,9 @@ type LocalPartition struct {
 	Publishers  *LocalPartitionPublishers
 	Subscribers *LocalPartitionSubscribers
 
+	// held while this broker leads the partition; nil on a follower
+	Fence *PartitionFence
+
 	publishFolloweMeStream mq_pb.SeaweedMessaging_PublishFollowMeClient
 	followerGrpcConnection *grpc.ClientConn
 	Follower               string
@@ -65,6 +68,11 @@ func NewLocalPartition(partition Partition, logFlushInterval int, logFlushFn log
 			}
 		})
 	return lp
+}
+
+// IsFenced reports that another broker took the partition's fence, so this one must stop serving it.
+func (p *LocalPartition) IsFenced() bool {
+	return p.Fence != nil && p.Fence.IsLost()
 }
 
 func (p *LocalPartition) Publish(message *mq_pb.DataMessage) error {
