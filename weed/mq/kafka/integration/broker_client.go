@@ -144,17 +144,24 @@ func (bc *BrokerClient) GetPartitionRangeInfo(topic string, partition int32) (*P
 	}
 
 	// Get the actual partition assignment for this Kafka partition
-	actualPartition, _, err := bc.getActualPartitionAssignment(bc.ctx, topic, partition)
+	actualPartition, leader, err := bc.getActualPartitionAssignment(bc.ctx, topic, partition)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get actual partition assignment: %v", err)
 	}
 
-	// Call the broker's gRPC method
-	resp, err := bc.client.GetPartitionRangeInfo(context.Background(), &mq_pb.GetPartitionRangeInfoRequest{
-		Topic:     pbTopic,
-		Partition: actualPartition,
+	// Only the leader's log buffer holds the unflushed tail of the range.
+	var resp *mq_pb.GetPartitionRangeInfoResponse
+	err = bc.withLeaderClient(leader, func(client mq_pb.SeaweedMessagingClient) (rpcErr error) {
+		resp, rpcErr = client.GetPartitionRangeInfo(bc.ctx, &mq_pb.GetPartitionRangeInfoRequest{
+			Topic:     pbTopic,
+			Partition: actualPartition,
+		})
+		return rpcErr
 	})
 	if err != nil {
+		if bc.ctx.Err() == nil {
+			bc.invalidatePartitionAssignment(topic)
+		}
 		return nil, fmt.Errorf("failed to get partition range info from broker: %v", err)
 	}
 

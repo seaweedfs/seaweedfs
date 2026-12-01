@@ -130,6 +130,18 @@ func (b *publishBroker) FetchMessage(ctx context.Context, req *mq_pb.FetchMessag
 	return &mq_pb.FetchMessageResponse{HighWaterMark: 7}, nil
 }
 
+// GetPartitionRangeInfo answers from the broker's own log buffer, which holds the tail only where the partition is led.
+func (b *publishBroker) GetPartitionRangeInfo(ctx context.Context, req *mq_pb.GetPartitionRangeInfoRequest) (*mq_pb.GetPartitionRangeInfoResponse, error) {
+	b.mu.Lock()
+	leader := b.leader
+	b.mu.Unlock()
+	hwm := int64(7)
+	if b.notLeader || (leader != "" && leader != b.addr) {
+		hwm = 0
+	}
+	return &mq_pb.GetPartitionRangeInfoResponse{OffsetRange: &mq_pb.OffsetRangeInfo{HighWaterMark: hwm}}, nil
+}
+
 func (b *publishBroker) streamCount() int {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -303,6 +315,21 @@ func TestFetchReadsFromPartitionLeader(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	hwm, err := bc.GetPartitionHighWaterMark(ctx, "events", 0)
+	if err != nil {
+		t.Fatalf("high water mark through a non-leader gateway broker: %v", err)
+	}
+	if hwm != 7 {
+		t.Fatalf("got high water mark %d, want the leader's 7", hwm)
+	}
+}
+
+func TestRangeInfoReadsFromPartitionLeader(t *testing.T) {
+	leader := startPublishBroker(t, &publishBroker{})
+	gatewayBroker := startPublishBroker(t, &publishBroker{})
+	gatewayBroker.setLeader(leader.addr)
+	bc := newPublishTestClient(t, gatewayBroker.addr)
+
+	hwm, err := bc.GetHighWaterMark("events", 0)
 	if err != nil {
 		t.Fatalf("high water mark through a non-leader gateway broker: %v", err)
 	}
