@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/layout"
-	"path"
 	"testing"
 )
 
@@ -85,7 +84,7 @@ func TestSnapshotDeleteTargetIsFullWidthAndBoundByIntent(t *testing.T) {
 			if err != nil || op.TargetGeneration == nil || *op.TargetGeneration != target {
 				t.Fatalf("target truncated: %+v %v", op, err)
 			}
-			dir := path.Join(st.root, "operations")
+			dir := st.operationDirectory()
 			entry, err := st.f.LookupEntry(ctx, dir, operationReceiptName(op.Sequence))
 			if err != nil {
 				t.Fatal(err)
@@ -139,7 +138,7 @@ func TestSnapshotDeleteLegacyResolverRefusalDoesNotAdmit(t *testing.T) {
 	if !errors.Is(err, upgrade) {
 		t.Fatalf("legacy unknown treated as missing: %v", err)
 	}
-	if _, err := st.f.LookupEntry(ctx, path.Join(st.root, "operations"), operationIndexName); !errors.Is(err, ErrNotFound) {
+	if _, err := st.f.LookupEntry(ctx, st.operationDirectory(), operationIndexName); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("legacy refusal allocated an index: %v", err)
 	}
 }

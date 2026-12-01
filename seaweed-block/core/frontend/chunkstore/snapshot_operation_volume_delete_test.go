@@ -2,8 +2,8 @@ package chunkstore
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
-	"path"
 	"strconv"
 	"strings"
 	"testing"
@@ -22,7 +22,7 @@ func TestSnapshotOperationVolumeDeleteEndsNamespace(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	dir := path.Join(s.root, "operations")
+	dir := s.operationDirectory()
 	if _, err := c.DeleteVolume(ctx, target, okDeleteAuthority{}); err != nil {
 		t.Fatal(err)
 	}
@@ -30,7 +30,7 @@ func TestSnapshotOperationVolumeDeleteEndsNamespace(t *testing.T) {
 	if err != nil || len(entries) != 0 {
 		t.Fatalf("operation namespace survived volume deletion: entries=%v err=%v", entries, err)
 	}
-	if _, err := s.ReadSnapshotOperationHandle(ctx, op.ID, op.Verb, op.Instance, op.Sequence); !errors.Is(err, ErrSnapshotOperationIntent) {
+	if _, err := s.ReadSnapshotOperationHandle(ctx, op.ID, op.Verb, op.Instance, op.Sequence); !errors.Is(err, layout.ErrVolumeDeleting) {
 		t.Fatalf("deleted volume answered old operation: %v", err)
 	}
 	if _, _, err := s.CreateSnapshotOperation(ctx, "new", "create", "new", strings.Repeat("b", 64)); !errors.Is(err, layout.ErrVolumeDeleting) {
@@ -58,7 +58,7 @@ func TestSnapshotOperationVolumeDeleteCleanupReruns(t *testing.T) {
 	injected := errors.New("receipt delete interrupted")
 	attempts := 0
 	f.failDelete = func(p string) error {
-		if strings.Contains(p, "/operations/op-") {
+		if strings.HasPrefix(p, s.operationDirectory()+"/op-") {
 			attempts++
 			if attempts == 2 {
 				return injected
@@ -70,13 +70,13 @@ func TestSnapshotOperationVolumeDeleteCleanupReruns(t *testing.T) {
 		t.Fatalf("cleanup did not surface interrupted receipt delete: %v", err)
 	}
 	f.failDelete = nil
-	if _, err := f.LookupEntry(ctx, path.Join(s.root, "operations"), operationIndexName); err != nil {
+	if _, err := f.LookupEntry(ctx, s.operationDirectory(), operationIndexName); err != nil {
 		t.Fatalf("authority removed ahead of receipts: %v", err)
 	}
 	if _, err := c.DeleteVolume(ctx, target, okDeleteAuthority{}); err != nil {
 		t.Fatal(err)
 	}
-	entries, err := f.ListEntries(ctx, path.Join(s.root, "operations"), "", "", 100)
+	entries, err := f.ListEntries(ctx, s.operationDirectory(), "", "", 100)
 	if err != nil || len(entries) != 0 {
 		t.Fatalf("rerun left operations: %v %v", entries, err)
 	}
@@ -110,7 +110,7 @@ func TestSnapshotOperationVolumeDeleteSparesForeignReceipt(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	dir := path.Join(s.root, "operations")
+	dir := s.operationDirectory()
 	entry, err := f.LookupEntry(ctx, dir, operationReceiptName(op.Sequence))
 	if err != nil {
 		t.Fatal(err)
@@ -130,9 +130,9 @@ func TestSnapshotOperationVolumeDeleteSparesForeignReceipt(t *testing.T) {
 	}
 }
 
-// Closing the namespace refuses retained pending work without changing an
-// already recorded terminal answer. An interrupted sweep leaves both on disk.
-func TestSnapshotOperationClosedVolumeRefusesPendingKeepsTerminal(t *testing.T) {
+// Closing the volume fences every receipt read without rewriting retained
+// terminal bytes. An interrupted GC pass leaves both states on disk.
+func TestSnapshotOperationClosedVolumeRefusesReceipts(t *testing.T) {
 	for _, verb := range []string{"create", "delete"} {
 		for _, terminal := range []bool{false, true} {
 			t.Run(verb+"/terminal="+strconv.FormatBool(terminal), func(t *testing.T) {
@@ -161,7 +161,7 @@ func TestSnapshotOperationClosedVolumeRefusesPendingKeepsTerminal(t *testing.T) 
 				}
 				interrupted := errors.New("sweep interrupted")
 				f.failDelete = func(p string) error {
-					if strings.Contains(p, "/operations/op-") {
+					if strings.HasPrefix(p, s.operationDirectory()+"/op-") {
 						return interrupted
 					}
 					return nil
@@ -170,12 +170,21 @@ func TestSnapshotOperationClosedVolumeRefusesPendingKeepsTerminal(t *testing.T) 
 					t.Fatalf("did not retain receipt after close: %v", err)
 				}
 				got, err := admit()
+				if !errors.Is(err, layout.ErrVolumeDeleting) {
+					t.Fatalf("closed volume answered retained receipt: %+v %v", got, err)
+				}
 				if terminal {
-					if err != nil || got.State != "succeeded" || string(got.Result) != string(op.Result) || got.Instance != op.Instance {
-						t.Fatalf("closed volume changed original outcome: %+v %v", got, err)
+					entry, err := f.LookupEntry(ctx, s.operationDirectory(), operationReceiptName(op.Sequence))
+					if err != nil {
+						t.Fatal(err)
 					}
-				} else if !errors.Is(err, layout.ErrVolumeDeleting) {
-					t.Fatalf("closed volume re-admitted pending work: %+v %v", got, err)
+					var retained SnapshotOperation
+					if err := json.Unmarshal(entry.Content, &retained); err != nil {
+						t.Fatal(err)
+					}
+					if retained.State != "succeeded" || string(retained.Result) != string(op.Result) || retained.Instance != op.Instance {
+						t.Fatalf("close rewrote original outcome: %+v", retained)
+					}
 				}
 			})
 		}

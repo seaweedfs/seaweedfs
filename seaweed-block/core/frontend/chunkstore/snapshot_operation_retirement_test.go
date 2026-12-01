@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"path"
 	"strings"
 	"testing"
 	"time"
@@ -187,15 +186,18 @@ func TestSnapshotOperationTornAdmissionWithAbsentHEADRefuses(t *testing.T) {
 	if _, _, err := store.CreateSnapshotOperation(ctx, "torn", "create", "daily", fingerprint); err == nil {
 		t.Fatal("missing-file seam did not fail")
 	}
+	idx, err := store.readOperationIndex(ctx)
+	if err != nil || len(idx.slots) != 1 {
+		t.Fatalf("missing issued slot before HEAD loss: %+v %v", idx, err)
+	}
 	if err := original.f.DeleteEntry(ctx, original.root, layout.HeadName, nil); err != nil {
 		t.Fatal(err)
 	}
 	if _, _, err := store.CreateSnapshotOperation(ctx, "torn", "create", "daily", fingerprint); !errors.Is(err, layout.ErrHeadAbsent) {
 		t.Fatalf("absent HEAD recreated receipt: %v", err)
 	}
-	idx, err := store.readOperationIndex(ctx)
-	if err != nil {
-		t.Fatal(err)
+	if _, err := store.readOperationIndex(ctx); !errors.Is(err, layout.ErrHeadAbsent) {
+		t.Fatalf("missing HEAD exposed issued authority: %v", err)
 	}
 	if _, found, err := store.readOperationReceipt(ctx, idx.slots[0]); err != nil || found {
 		t.Fatalf("absent HEAD repair wrote receipt: found=%v err=%v", found, err)
@@ -209,13 +211,13 @@ func TestSnapshotOperationMissingIndexNeverResetsIssuedSequences(t *testing.T) {
 	if _, _, err := store.CreateSnapshotOperation(ctx, "issued", "create", "daily", fingerprint); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.f.DeleteEntry(ctx, path.Join(store.root, "operations"), operationIndexName, nil); err != nil {
+	if err := store.f.DeleteEntry(ctx, store.operationDirectory(), operationIndexName, nil); err != nil {
 		t.Fatal(err)
 	}
 	if _, _, err := store.CreateSnapshotOperation(ctx, "new", "create", "daily", fingerprint); !errors.Is(err, layout.ErrCorrupt) {
 		t.Fatalf("lost index was taken for a new namespace: %v", err)
 	}
-	if _, err := store.f.LookupEntry(ctx, path.Join(store.root, "operations"), operationIndexName); !errors.Is(err, ErrNotFound) {
+	if _, err := store.f.LookupEntry(ctx, store.operationDirectory(), operationIndexName); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("lost index was republished with a reset high water: %v", err)
 	}
 }
@@ -279,7 +281,7 @@ func TestSnapshotOperationRetirementUsesAdmissionOrderAndDoesNotAliasOldHandle(t
 	if got, found, err := store.ReadSnapshotOperation(ctx, stalled.ID, stalled.Verb); err != nil || !found || got.Instance != stalled.Instance || got.State != "stalled" {
 		t.Fatalf("stalled record retired: %+v found=%v err=%v", got, found, err)
 	}
-	entry, err := store.f.LookupEntry(ctx, path.Join(store.root, "operations"), operationIndexName)
+	entry, err := store.f.LookupEntry(ctx, store.operationDirectory(), operationIndexName)
 	if err != nil || len(entry.Content) != 48+4096*73 || len(entry.Chunks) != 0 {
 		t.Fatalf("index exceeded fixed geometry: bytes=%d err=%v", len(entry.GetContent()), err)
 	}
@@ -411,7 +413,7 @@ func TestSnapshotOperationOrphanIsNeverAnsweredOrAdopted(t *testing.T) {
 	if _, _, err := store.CreateSnapshotOperation(ctx, "replacement", "create", "daily", fingerprint); err == nil {
 		t.Fatal("cleanup failure was hidden")
 	}
-	if _, err := original.f.LookupEntry(ctx, path.Join(store.root, "operations"), operationReceiptName(first.Sequence)); err != nil {
+	if _, err := original.f.LookupEntry(ctx, store.operationDirectory(), operationReceiptName(first.Sequence)); err != nil {
 		t.Fatalf("orphan witness not retained: %v", err)
 	}
 	if _, found, err := store.ReadSnapshotOperation(ctx, first.ID, first.Verb); err != nil || found {
@@ -427,7 +429,7 @@ func TestSnapshotOperationOrphanIsNeverAnsweredOrAdopted(t *testing.T) {
 	if err != nil || replacement.Sequence != 4097 || replacement.Instance == first.Instance {
 		t.Fatalf("torn replacement changed incarnation: %+v %v", replacement, err)
 	}
-	if _, err := original.f.LookupEntry(ctx, path.Join(store.root, "operations"), operationReceiptName(first.Sequence)); !errors.Is(err, ErrNotFound) {
+	if _, err := original.f.LookupEntry(ctx, store.operationDirectory(), operationReceiptName(first.Sequence)); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("orphan not collected on repair: %v", err)
 	}
 }

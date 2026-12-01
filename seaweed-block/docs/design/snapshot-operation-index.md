@@ -69,7 +69,7 @@ typed `operation_retired` (HTTP 410), including after the client ID is reused.
 | Admit / retire | O(K) compact index decode/copy; one small receipt | Read/CAS index, create receipt, conditional removal of retired receipt | K is fixed at 4096; independent of volume bytes and total past operations |
 | Pending owner/state advance | O(K) index validation plus bounded receipt | Read index/receipt, CAS one receipt; no index rewrite | Same fixed K; no full-receipt table |
 | Terminal advance | Same | Persist receipt first, then CAS terminal flag | Same fixed K |
-| Poll / replay | O(K) index decode plus bounded receipt | Index and one receipt lookup | Read-only polling; no worker or HEAD writes |
+| Poll / replay | O(K) index decode plus bounded receipt | HEAD liveness checks, index and one receipt lookup | Read-only polling; no worker or HEAD writes; closed incarnations refuse |
 | Recover lagging terminal flag at capacity | Same | Up to K receipt lookups before a repair/refusal | Exceptional bounded scan; normal flagged retirement needs no receipt scan |
 | Repair missing receipt / interrupted retirement | Same plus one 128-entry listing page and retained-sequence set | HEAD read, paged orphan listing and conditional removals, receipt create or binding settlement | Context-bounded recovery; no cross-process lock or unbounded tombstone list |
 
@@ -108,32 +108,40 @@ HEAD, or claim crash/legacy integration qualification. Catalog and CLI callers,
 V8's universal publishing-generation field, the target-qualified HEAD CAS and
 its legacy stamp controls remain owed. The corresponding ledger rows are STUB.
 
-## End of the operation namespace
+## Operation incarnation and volume close
 
-After the existing ordered volume delete reaches HEAD deleted, catalog deletion
-removes receipt files conditional on full volume ID and sequence, then removes
-INDEX conditional on full volume ID and kind. A partial failure leaves INDEX
-until the remaining receipts are removed; rerunning volume delete repeats this
-cleanup. Missing INDEX on a deleting/deleted volume cannot start a new sequence
-authority. The immutable HEAD tombstone, VOLUME and directories remain. This is
-not receipt retirement during a live snapshot delete: it ends all operations
-only when their enclosing volume itself has been deleted. A late write is swept
-by a later rerun, as with late data objects; no concurrent-transport drain is
-claimed by the cleanup alone. Admission now rereads HEAD after the INDEX and
-receipt writes and refuses a deleting/deleted volume. A retained pending
-receipt also refuses readmission after close; a retained terminal answer stays
-immutable. Detached volumes remain eligible for offline catalog work.
+INDEX and all receipts live under
+`<volume-root>/operations/<full-volume-id>-0000000000000001/`. The generation is
+the immutable creation generation, not HEAD's current generation: `createHead`
+exclusively writes the first HEAD at generation 1, later transitions increase
+it, and a deleted full VolumeID is never reused. Reusing a display name creates
+a different full VolumeID and a different operation namespace. Claims, cuts and
+snapshot publications keep the same namespace.
 
-This post-write check prevents an accepted answer after an observed close;
-it does not stop a dispatched metadata mutation from landing after the sweep.
-The two-executor namespace-empty control therefore remains intentionally red.
-A final sweep needs an enforced admission/server-apply window or a durable
-publication fence. Caller cancellation alone is not proof of remote quiescence;
-no complete namespace-close guarantee is claimed until that premise is enforced.
-SnapVolDel rows 254-256 cover the safe rule and the missing-check/drain controls;
-the model assumes an admission writes nothing after its request/HEAD-step bound.
-The production adapter must establish that premise, including remote application
-of an already dispatched write, before the final sweep can close the namespace.
+Index readers first read the enclosing HEAD. Deleting/deleted HEAD refuses
+before a receipt can grant authority; a missing HEAD with an existing index is
+also refused. A never-created volume with neither HEAD nor INDEX keeps the
+empty read-only query answer. Reads of retained handles and receipts recheck
+HEAD before returning an outcome. Admission still checks HEAD after its INDEX
+and receipt writes and refuses an observed close. A late remote publication
+therefore lands in a permanently dead incarnation, never an accepted operation
+or a replacement volume's namespace. The immutable deleted HEAD stays in place.
+
+After ordered volume deletion, catalog GC removes receipt files conditional on
+full volume ID and sequence, then INDEX conditional on full volume ID and kind.
+An interrupted pass reruns, and a later pass collects any writes that arrived
+after the earlier pass returned. GC cannot remove another volume incarnation.
+HEAD, VOLUME and directories remain. No time window, remote transport drain,
+or guarantee of "nothing arrives after END" decides safety. The two-executor
+controls deliberately let the old write land, require closed-incarnation reads
+to refuse, create a replacement under the same display name, and rerun dead
+GC without changing the replacement's receipt. The old flat-directory layout
+fails those same controls.
+
+This is a development-only receipt path change; the earlier flat-directory
+Draft data is not adopted or migrated. The per-incarnation SnapVolDel model
+rows are pending their exported numbers; the earlier bounded-drain rows do not
+prove this refinement. Whole-unit and native qualification remain separate.
 
 ## CLI-owned catalog attempt boundary
 

@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"path"
 
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/layout"
 )
@@ -69,7 +68,7 @@ func (s *LayoutStore) SettleSnapshotOperationFromHead(ctx context.Context, h lay
 		if err != nil {
 			return SnapshotOperation{}, err
 		}
-		err = s.f.CreateEntry(ctx, path.Join(s.root, "operations"), entry, true)
+		err = s.f.CreateEntry(ctx, s.operationDirectory(), entry, true)
 		if errors.Is(err, ErrExists) {
 			return s.SettleSnapshotOperationFromHead(ctx, h, name, owner...)
 		}

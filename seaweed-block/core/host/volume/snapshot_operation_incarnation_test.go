@@ -143,7 +143,7 @@ func TestSnapshotOperationRetiredQueuedJobCannotReadmit(t *testing.T) {
 	if _, _, err := st.CreateSnapshotOperation(ctx, "replacement", "create", "pending", fp); err != nil {
 		t.Fatal(err)
 	}
-	dir := path.Join("/provider-test", f.Ref.Dir(), "operations")
+	dir := path.Join("/provider-test", f.Ref.Dir(), "operations", f.Ref.ID.String()+"-0000000000000001")
 	before, err := f.Filer.LookupEntry(ctx, dir, "INDEX")
 	if err != nil {
 		t.Fatal(err)

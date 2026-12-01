@@ -3,16 +3,17 @@ package chunkstore
 import (
 	"context"
 	"errors"
-	"path"
 	"strconv"
 	"strings"
 
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/layout"
 )
 
-// deleteSnapshotOperations ends the namespace only after the volume's ordered
-// deletion. Receipts go first; retaining INDEX across an interruption prevents
-// an incomplete cleanup from resetting the issued sequence authority.
+// deleteSnapshotOperations collects this permanently dead incarnation after
+// ordered volume deletion. A late remote write can leave more garbage here;
+// another pass collects it. Safety comes from the identity and read fence, not
+// from a claim that no byte can arrive after this pass returns. Receipts go
+// first, so interrupted GC retains INDEX until those receipts are removed.
 func (s *LayoutStore) deleteSnapshotOperations(ctx context.Context) error {
 	h, found, err := s.ReadHead(ctx)
 	if err != nil {
@@ -21,7 +22,7 @@ func (s *LayoutStore) deleteSnapshotOperations(ctx context.Context) error {
 	if !found || h.State != layout.StateDeleted {
 		return layout.ErrPrecondition
 	}
-	dir := path.Join(s.root, "operations")
+	dir := s.operationDirectory()
 	cursor := ""
 	for {
 		entries, err := s.f.ListEntries(ctx, dir, "op-", cursor, 128)

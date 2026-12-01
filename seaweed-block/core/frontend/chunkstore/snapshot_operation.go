@@ -9,7 +9,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"path"
 	"strconv"
 
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/filerpb"
@@ -306,11 +305,14 @@ func (s *LayoutStore) ReadSnapshotOperation(ctx context.Context, id, verb string
 	if op.ID != id || op.Verb != verb {
 		return SnapshotOperation{}, false, ErrSnapshotOperationIntent
 	}
+	if err := s.checkSnapshotOperationAdmission(ctx); err != nil {
+		return SnapshotOperation{}, false, err
+	}
 	return op, true, nil
 }
 
 func (s *LayoutStore) readOperationReceipt(ctx context.Context, slot operationSlot) (SnapshotOperation, bool, error) {
-	e, err := s.f.LookupEntry(ctx, path.Join(s.root, "operations"), operationReceiptName(slot.sequence))
+	e, err := s.f.LookupEntry(ctx, s.operationDirectory(), operationReceiptName(slot.sequence))
 	if errors.Is(err, ErrNotFound) {
 		return SnapshotOperation{}, false, nil
 	}
@@ -356,7 +358,7 @@ func (s *LayoutStore) createOperationReceipt(ctx context.Context, slot operation
 	if err != nil {
 		return SnapshotOperation{}, err
 	}
-	err = s.f.CreateEntry(ctx, path.Join(s.root, "operations"), e, true)
+	err = s.f.CreateEntry(ctx, s.operationDirectory(), e, true)
 	if err != nil && !errors.Is(err, ErrExists) {
 		return SnapshotOperation{}, remoteErr(err, "snapshot operation metadata")
 	}
@@ -380,13 +382,22 @@ func (s *LayoutStore) createOperationReceipt(ctx context.Context, slot operation
 	return stored, nil
 }
 
+// Snapshot metadata keeps semantic HEAD refusals distinct from an unavailable
+// filer. In particular an operational lookup failure is never a final answer.
+func snapshotOperationHeadError(err error) error {
+	if err == nil || isKernelRefusal(err) || errors.Is(err, layout.ErrCorrupt) || errors.Is(err, layout.ErrIdentity) || errors.Is(err, layout.ErrHeadTooLarge) || errors.Is(err, ErrLegacyStore) {
+		return err
+	}
+	return remoteErr(err, "snapshot operation HEAD")
+}
+
 // checkSnapshotOperationAdmission refuses new work after the enclosing volume
 // closes. Detached volumes remain eligible for the offline catalog executor.
 // Terminal receipt replay keeps its original outcome.
 func (s *LayoutStore) checkSnapshotOperationAdmission(ctx context.Context) error {
 	h, found, err := s.ReadHead(ctx)
 	if err != nil {
-		return err
+		return snapshotOperationHeadError(err)
 	}
 	if !found {
 		return layout.ErrHeadAbsent
@@ -411,6 +422,9 @@ func (s *LayoutStore) ReadSnapshotOperationHandle(ctx context.Context, id, verb,
 	}
 	if op.ID != id || op.Verb != verb {
 		return SnapshotOperation{}, ErrSnapshotOperationIntent
+	}
+	if err := s.checkSnapshotOperationAdmission(ctx); err != nil {
+		return SnapshotOperation{}, err
 	}
 	return op, nil
 }
@@ -458,7 +472,7 @@ func (s *LayoutStore) AdvanceSnapshotOperation(ctx context.Context, expected Sna
 	if err != nil {
 		return SnapshotOperation{}, err
 	}
-	err = s.f.UpdateEntry(ctx, path.Join(s.root, "operations"), e, map[string][]byte{layoutVolume: []byte(s.id.String()), snapshotOperationRevision: []byte(strconv.FormatUint(current.Revision, 10)), snapshotOperationOwner: []byte(current.Owner)})
+	err = s.f.UpdateEntry(ctx, s.operationDirectory(), e, map[string][]byte{layoutVolume: []byte(s.id.String()), snapshotOperationRevision: []byte(strconv.FormatUint(current.Revision, 10)), snapshotOperationOwner: []byte(current.Owner)})
 	if errors.Is(err, ErrPrecondition) || errors.Is(err, ErrNotFound) {
 		return SnapshotOperation{}, ErrSnapshotOperationOwner
 	}

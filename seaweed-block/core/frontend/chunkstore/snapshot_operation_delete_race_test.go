@@ -19,11 +19,12 @@ type heldOperationCreate struct {
 	reached chan struct{}
 	release chan struct{}
 	once    sync.Once
+	dir     string
 }
 
 func (f *heldOperationCreate) CreateEntry(ctx context.Context, dir string, e *filerpb.Entry, exclusive bool) error {
-	if path.Base(dir) == "operations" && string(e.Extended[layoutKind]) == f.kind {
-		f.once.Do(func() { close(f.reached) })
+	if strings.Contains(dir, "/operations") && string(e.Extended[layoutKind]) == f.kind {
+		f.once.Do(func() { f.dir = dir; close(f.reached) })
 		select {
 		case <-f.release:
 		case <-ctx.Done():
@@ -33,19 +34,19 @@ func (f *heldOperationCreate) CreateEntry(ctx context.Context, dir string, e *fi
 	return f.Filer.CreateEntry(ctx, dir, e, exclusive)
 }
 
-// Two independent catalogs share only the filer. A paused old request must
-// not publish new namespace authority or receipt bytes after delete returns.
+// Two independent catalogs share only the filer. A paused old request may
+// leave bytes after deletion, but only in its permanently dead incarnation.
 func TestSnapshotOperationDeleteFencesPausedPublications(t *testing.T) {
 	testSnapshotOperationPausedPublication(t, true)
 }
 
-// Refusal after the write is separate from draining remote writes. Both are
-// needed: this control alone deliberately does not assert namespace cleanup.
+// The admission answer must refuse a closed volume even when its old write
+// lands after deletion. No elapsed-time or remote-drain premise is used.
 func TestSnapshotOperationAdmissionRechecksHeadAfterPublication(t *testing.T) {
 	testSnapshotOperationPausedPublication(t, false)
 }
 
-func testSnapshotOperationPausedPublication(t *testing.T, requireEmpty bool) {
+func testSnapshotOperationPausedPublication(t *testing.T, checkIncarnation bool) {
 	for _, kind := range []string{"snapshot-operation-index", "snapshot-operation"} {
 		t.Run(kind, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
@@ -87,6 +88,10 @@ func testSnapshotOperationPausedPublication(t *testing.T, requireEmpty bool) {
 			case <-time.After(2 * time.Second):
 				t.Fatal("publication barrier not reached")
 			}
+			geometry, err := catalog.ReadVolume(ctx, volume)
+			if err != nil {
+				t.Fatal(err)
+			}
 			if _, err := catalog.DeleteVolume(ctx, volume, okDeleteAuthority{}); err != nil {
 				t.Fatal(err)
 			}
@@ -98,10 +103,62 @@ func testSnapshotOperationPausedPublication(t *testing.T, requireEmpty bool) {
 			case <-time.After(2 * time.Second):
 				t.Fatal("late admission did not return")
 			}
-			entries, listErr := filer.ListEntries(ctx, path.Join(store.root, "operations"), "", "", 128)
-			if !errors.Is(admissionErr, layout.ErrVolumeDeleting) || listErr != nil || requireEmpty && len(entries) != 0 {
-				t.Fatalf("completed deletion allowed late publication: admission=%v entries=%d list=%v", admissionErr, len(entries), listErr)
+			if !errors.Is(admissionErr, layout.ErrVolumeDeleting) {
+				t.Fatalf("late admission did not refuse closed volume: %v", admissionErr)
 			}
+			if !checkIncarnation {
+				return
+			}
+			deadDir := path.Join(store.root, "operations", volume.ID.String()+"-0000000000000001")
+			if held.dir != deadDir {
+				t.Errorf("publication used reusable namespace %q, want %q", held.dir, deadDir)
+			}
+			// The late write really landed. Safety is not an empty-directory
+			// assertion, a cancelled transport, or a request timeout.
+			entries, listErr := filer.ListEntries(ctx, held.dir, "", "", 128)
+			if listErr != nil || len(entries) == 0 {
+				t.Fatalf("late-write witness missing: entries=%d err=%v", len(entries), listErr)
+			}
+			if op, found, err := store.ReadSnapshotOperation(ctx, "paused", "create"); !errors.Is(err, layout.ErrVolumeDeleting) || found {
+				t.Errorf("closed incarnation answered late receipt: %+v found=%v err=%v", op, found, err)
+			}
+			reopened, err := catalog.Store(volume)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := reopened.ReadSnapshotOperationHandle(ctx, "paused", "create", store.operationInstance(1), 1); !errors.Is(err, layout.ErrVolumeDeleting) {
+				t.Errorf("new catalog read dead incarnation: %v", err)
+			}
+			replacement := newRef(t, volume.Name)
+			if _, err := catalog.CreateVolume(ctx, replacement, geometry.Geometry); err != nil {
+				t.Fatal(err)
+			}
+			fresh, err := catalog.Store(replacement)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if h, found, err := fresh.ReadHead(ctx); err != nil || !found || h.Gen != 1 {
+				t.Fatalf("creation generation not one: %+v found=%v err=%v", h, found, err)
+			}
+			op, created, err := fresh.CreateSnapshotOperation(ctx, "paused", "create", "daily", strings.Repeat("a", 64))
+			if err != nil || !created || op.VolumeID != replacement.ID {
+				t.Fatalf("replacement inherited old receipt: %+v %v", op, err)
+			}
+			// Dead-incarnation GC is repeatable and cannot touch the replacement.
+			for i := 0; i < 2; i++ {
+				if _, err := catalog.DeleteVolume(ctx, volume, okDeleteAuthority{}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			entries, listErr = filer.ListEntries(ctx, held.dir, "", "", 128)
+			if listErr != nil || len(entries) != 0 {
+				t.Fatalf("dead-incarnation GC did not converge: %d %v", len(entries), listErr)
+			}
+			got, err := fresh.ReadSnapshotOperationHandle(ctx, op.ID, op.Verb, op.Instance, op.Sequence)
+			if err != nil || got.Instance != op.Instance {
+				t.Fatalf("old GC touched replacement: %+v %v", got, err)
+			}
+
 		})
 	}
 }

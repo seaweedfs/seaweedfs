@@ -57,6 +57,14 @@ func (s *LayoutStore) operationInstance(sequence uint64) string {
 	return hex.EncodeToString(sum[:16])
 }
 
+// operationDirectory is permanently tied to the full volume incarnation.
+// createHead exclusively publishes generation 1; later transitions only increase
+// its generation, and a deleted VolumeID is never reused. Current HEAD Gen must
+// never select this directory: normal cuts and claims do not retire receipts.
+func (s *LayoutStore) operationDirectory() string {
+	return path.Join(s.root, "operations", s.id.String()+"-0000000000000001")
+}
+
 func operationReceiptName(sequence uint64) string { return fmt.Sprintf("op-%016x", sequence) }
 
 func (idx operationIndex) find(key [32]byte) (operationSlot, bool) {
@@ -78,11 +86,32 @@ func (idx operationIndex) sequence(sequence uint64) (operationSlot, bool) {
 }
 
 func (s *LayoutStore) readOperationIndex(ctx context.Context) (operationIndex, error) {
-	e, err := s.f.LookupEntry(ctx, path.Join(s.root, "operations"), operationIndexName)
+	// Dead incarnation bytes can arrive after its GC pass. They are never
+	// authority again, even when a delayed exclusive INDEX create succeeds.
+	h, found, err := s.ReadHead(ctx)
+	if err != nil {
+		return operationIndex{}, snapshotOperationHeadError(err)
+	}
+	if h.State == layout.StateDeleting || h.State == layout.StateDeleted {
+		return operationIndex{}, layout.ErrVolumeDeleting
+	}
+
+	e, err := s.f.LookupEntry(ctx, s.operationDirectory(), operationIndexName)
+	if !found {
+		// A never-created volume has no query result. Existing authority
+		// without HEAD is not an empty namespace and must not be adopted.
+		if errors.Is(err, ErrNotFound) {
+			return operationIndex{next: 1}, nil
+		}
+		if err != nil {
+			return operationIndex{}, remoteErr(err, "snapshot operation index")
+		}
+		return operationIndex{}, layout.ErrHeadAbsent
+	}
 	if errors.Is(err, ErrNotFound) {
 		// A lost authority object cannot restart admission at sequence one
 		// while receipts from the same volume incarnation still exist.
-		files, listErr := s.f.ListEntries(ctx, path.Join(s.root, "operations"), "op-", "", 1)
+		files, listErr := s.f.ListEntries(ctx, s.operationDirectory(), "op-", "", 1)
 		if listErr != nil {
 			return operationIndex{}, remoteErr(listErr, "snapshot operation index evidence")
 		}
@@ -91,7 +120,7 @@ func (s *LayoutStore) readOperationIndex(ctx context.Context) (operationIndex, e
 		}
 		// Another executor may have created the index and its receipt after
 		// our first lookup. Refuse only if the authority is still absent.
-		e, err = s.f.LookupEntry(ctx, path.Join(s.root, "operations"), operationIndexName)
+		e, err = s.f.LookupEntry(ctx, s.operationDirectory(), operationIndexName)
 		if errors.Is(err, ErrNotFound) {
 			return operationIndex{}, layout.ErrCorrupt
 		}
@@ -125,6 +154,9 @@ func (s *LayoutStore) readOperationIndex(ctx context.Context) (operationIndex, e
 		prior = slot.sequence
 		keys[slot.key] = true
 		idx.slots = append(idx.slots, slot)
+	}
+	if err := s.checkSnapshotOperationAdmission(ctx); err != nil {
+		return operationIndex{}, err
 	}
 	return idx, nil
 }
@@ -166,9 +198,9 @@ func (s *LayoutStore) writeOperationIndex(ctx context.Context, previous uint64, 
 	e.Extended = map[string][]byte{layoutKind: []byte("snapshot-operation-index"), layoutVolume: []byte(s.id.String()), snapshotOperationRevision: []byte(strconv.FormatUint(previous+1, 10))}
 	var err error
 	if previous == 0 {
-		err = s.f.CreateEntry(ctx, path.Join(s.root, "operations"), e, true)
+		err = s.f.CreateEntry(ctx, s.operationDirectory(), e, true)
 	} else {
-		err = s.f.UpdateEntry(ctx, path.Join(s.root, "operations"), e, map[string][]byte{layoutVolume: []byte(s.id.String()), snapshotOperationRevision: []byte(strconv.FormatUint(previous, 10))})
+		err = s.f.UpdateEntry(ctx, s.operationDirectory(), e, map[string][]byte{layoutVolume: []byte(s.id.String()), snapshotOperationRevision: []byte(strconv.FormatUint(previous, 10))})
 	}
 	if errors.Is(err, ErrExists) || errors.Is(err, ErrPrecondition) {
 		return false, nil
@@ -218,14 +250,14 @@ func (s *LayoutStore) flagTerminalOperation(ctx context.Context, op SnapshotOper
 }
 
 func (s *LayoutStore) deleteOperationReceipt(ctx context.Context, sequence uint64) error {
-	err := s.f.DeleteEntry(ctx, path.Join(s.root, "operations"), operationReceiptName(sequence), map[string][]byte{layoutVolume: []byte(s.id.String()), operationSequenceAttribute: []byte(strconv.FormatUint(sequence, 10))})
+	err := s.f.DeleteEntry(ctx, s.operationDirectory(), operationReceiptName(sequence), map[string][]byte{layoutVolume: []byte(s.id.String()), operationSequenceAttribute: []byte(strconv.FormatUint(sequence, 10))})
 	if errors.Is(err, ErrNotFound) {
 		return nil
 	}
 	if errors.Is(err, ErrPrecondition) {
 		// A second collector may have removed it. A mismatching live file is
 		// refused, not unconditionally deleted.
-		_, lookup := s.f.LookupEntry(ctx, path.Join(s.root, "operations"), operationReceiptName(sequence))
+		_, lookup := s.f.LookupEntry(ctx, s.operationDirectory(), operationReceiptName(sequence))
 		if errors.Is(lookup, ErrNotFound) {
 			return nil
 		}
@@ -246,7 +278,7 @@ func (s *LayoutStore) cleanOperationOrphans(ctx context.Context, idx operationIn
 	}
 	cursor := ""
 	for {
-		entries, err := s.f.ListEntries(ctx, path.Join(s.root, "operations"), "op-", cursor, 128)
+		entries, err := s.f.ListEntries(ctx, s.operationDirectory(), "op-", cursor, 128)
 		if err != nil {
 			return remoteErr(err, "snapshot operation orphan listing")
 		}
