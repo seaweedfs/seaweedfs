@@ -362,6 +362,9 @@ func runFiler(cmd *Command, args []string) bool {
 		filerS3Options.mqBroker = nil
 		if filerRunsMqBrokerBesideS3() {
 			filerS3Options.mqBroker = &filerS3MqBrokerOptions
+			if err := filerS3Options.checkMqBrokerPort("s3.mq.broker.port", isFlagExplicitlySet(cmdFiler, "s3.mq.broker.port")); err != nil {
+				glog.Fatalf("%v", err)
+			}
 		}
 		go func(delay time.Duration) {
 			time.Sleep(delay * time.Second)

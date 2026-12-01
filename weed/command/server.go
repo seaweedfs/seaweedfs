@@ -319,6 +319,9 @@ func runServer(cmd *Command, args []string) bool {
 	}
 	if serverRunsMqBrokerBesideS3(*isStartingS3, *isStartingMqBroker, isServerFlagPassed("mq.broker")) {
 		s3Options.mqBroker = &mqBrokerOptions
+		if err := s3Options.checkMqBrokerPort("mq.broker.port", isServerFlagPassed("mq.broker.port")); err != nil {
+			glog.Fatalf("%v", err)
+		}
 	}
 
 	var actualPeersForComponents string

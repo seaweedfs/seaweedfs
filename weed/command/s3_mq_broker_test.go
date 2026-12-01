@@ -2,6 +2,7 @@ package command
 
 import (
 	"context"
+	"net"
 	"testing"
 	"time"
 
@@ -130,5 +131,61 @@ func TestS3GatewayWithoutMastersSkipsBroker(t *testing.T) {
 	s3opt.startMqBroker(nil, "")
 	if b.masters != nil {
 		t.Fatal("broker was started without masters")
+	}
+}
+
+func gatewayWithBroker(httpPort, grpcPort, brokerPort int) *S3Options {
+	filer, empty, zero := "127.0.0.1:2", "", 0
+	return &S3Options{
+		filer: &filer, port: &httpPort, portGrpc: &grpcPort, portHttps: &zero,
+		portIceberg: &zero, portLance: &zero, tlsPrivateKey: &empty,
+		mqBroker: testBrokerOptions(brokerPort),
+	}
+}
+
+func TestS3DefaultBrokerYieldsToGatewayPorts(t *testing.T) {
+	brokerPort := freePort(t)
+	for _, tc := range []struct {
+		name               string
+		httpPort, grpcPort int
+	}{
+		{"-port whose derived gRPC port is the broker's", brokerPort - 10000, 0},
+		{"-port.grpc on the broker port", 8333, brokerPort},
+		{"-port on the broker port", brokerPort, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s3opt := gatewayWithBroker(tc.httpPort, tc.grpcPort, brokerPort)
+			if err := s3opt.checkMqBrokerPort("mq.broker.port", false); err != nil {
+				t.Fatalf("default broker port clash returned %v, want the broker skipped", err)
+			}
+			if s3opt.mqBroker != nil {
+				t.Fatal("broker kept a port the gateway binds")
+			}
+			// Nothing binds for the skipped broker, so the gateway still gets its port.
+			s3opt.startMqBroker([]pb.ServerAddress{"127.0.0.1:1"}, "")
+			l, err := net.Listen("tcp", pb.NewServerAddress("127.0.0.1", brokerPort, 0).String())
+			if err != nil {
+				t.Fatalf("gateway port %d taken: %v", brokerPort, err)
+			}
+			l.Close()
+		})
+	}
+}
+
+func TestS3ExplicitBrokerPortClashIsRejected(t *testing.T) {
+	for _, s3opt := range []*S3Options{
+		gatewayWithBroker(7777, 0, 17777),
+		gatewayWithBroker(8333, 17777, 17777),
+	} {
+		if err := s3opt.checkMqBrokerPort("mq.broker.port", true); err == nil {
+			t.Errorf("explicit -mq.broker.port on gateway port of %d/%d was accepted", *s3opt.port, *s3opt.portGrpc)
+		}
+	}
+}
+
+func TestS3BrokerPortOffTheGatewayIsKept(t *testing.T) {
+	s3opt := gatewayWithBroker(8333, 0, 17777)
+	if err := s3opt.checkMqBrokerPort("mq.broker.port", true); err != nil || s3opt.mqBroker == nil {
+		t.Fatalf("broker on a free port dropped: %v", err)
 	}
 }

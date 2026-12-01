@@ -295,6 +295,9 @@ func runS3(cmd *Command, args []string) bool {
 
 	if *s3StandaloneStartMqBroker {
 		s3StandaloneOptions.mqBroker = s3StandaloneOptions.brokerBeside(&s3StandaloneMqBrokerOptions)
+		if err := s3StandaloneOptions.checkMqBrokerPort("mq.broker.port", isFlagExplicitlySet(cmdS3, "mq.broker.port")); err != nil {
+			glog.Fatalf("%v", err)
+		}
 	}
 
 	return s3StandaloneOptions.startS3Server()
@@ -648,6 +651,48 @@ func (s3opt *S3Options) startS3Server() bool {
 
 	return true
 
+}
+
+// gatewayPorts lists the ports the gateway binds itself, the derived gRPC
+// port included.
+func (s3opt *S3Options) gatewayPorts() []int {
+	ports := []int{*s3opt.port}
+	grpcPort := 10000 + *s3opt.port
+	if s3opt.portGrpc != nil && *s3opt.portGrpc != 0 {
+		grpcPort = *s3opt.portGrpc
+	}
+	ports = append(ports, grpcPort)
+	if s3opt.tlsPrivateKey != nil && *s3opt.tlsPrivateKey != "" && s3opt.portHttps != nil && *s3opt.portHttps > 0 {
+		ports = append(ports, *s3opt.portHttps)
+	}
+	for _, p := range []*int{s3opt.portIceberg, s3opt.portLance, s3opt.metricsHttpPort} {
+		if p != nil && *p > 0 {
+			ports = append(ports, *p)
+		}
+	}
+	return ports
+}
+
+// checkMqBrokerPort keeps the broker off the gateway's own ports: the broker
+// binds first, and the gateway exits when its port is taken. A default port
+// that clashes drops the broker; a port given as flagName is an error.
+func (s3opt *S3Options) checkMqBrokerPort(flagName string, explicit bool) error {
+	b := s3opt.mqBroker
+	if b == nil {
+		return nil
+	}
+	for _, port := range s3opt.gatewayPorts() {
+		if port != *b.port {
+			continue
+		}
+		if explicit {
+			return fmt.Errorf("-%s=%d is also a port of the S3 gateway", flagName, port)
+		}
+		glog.Warningf("not starting the message queue broker: its default port %d is a port of the S3 gateway; set -%s to run it", port, flagName)
+		s3opt.mqBroker = nil
+		return nil
+	}
+	return nil
 }
 
 // brokerBeside points b at the address this gateway binds and advertises.
