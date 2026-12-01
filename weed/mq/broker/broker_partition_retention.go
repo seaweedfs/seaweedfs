@@ -74,7 +74,10 @@ func (b *MessageQueueBroker) loadPartitionsPastRetention(ctx context.Context) {
 			}
 		}
 		if len(expired) > 0 {
-			b.assignTopicPartitionsToBrokers(ctx, t.ToPbTopic(), expired, true)
+			// a leader that stops answering must not hold up the other topics or the next pass
+			assignCtx, cancel := context.WithTimeout(ctx, generationPassTimeout)
+			b.assignTopicPartitionsToBrokers(assignCtx, t.ToPbTopic(), expired, true)
+			cancel()
 		}
 	}
 }

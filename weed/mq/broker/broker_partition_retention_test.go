@@ -455,6 +455,42 @@ func TestBalancerLoadsAPartitionPastRetention(t *testing.T) {
 	}
 }
 
+// A leader that takes the hand-over of a partition past retention and never answers
+// holds the balancer's retention pass only until the hand-over deadline.
+func TestStalledLeaderDoesNotHoldTheRetentionPass(t *testing.T) {
+	f, balancer := newFencingFiler(t)
+	electBalancer(t, balancer)
+	_, stalledAddr := startBroker(t, balancer.currentFiler, func(b *MessageQueueBroker) mq_pb.SeaweedMessagingServer {
+		return stalledLeader{b}
+	})
+	f.put("/topics/test", &filer_pb.Entry{Name: "test", IsDirectory: true})
+	f.put(fenceTestTopic.Dir(), &filer_pb.Entry{Name: fenceTestTopic.Name, IsDirectory: true})
+	if err := balancer.fca.SaveTopicConfToFiler(context.Background(), fenceTestTopic, &mq_pb.ConfigureTopicResponse{
+		BrokerPartitionAssignments: []*mq_pb.BrokerPartitionAssignment{{Partition: fenceTestPartition.ToPbPartition(), LeaderBroker: stalledAddr, Epoch: 1}},
+		Retention:                  &mq_pb.TopicRetention{RetentionSeconds: 3600, Enabled: true},
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	start := time.Date(2026, 11, 30, 10, 0, 0, 0, time.UTC)
+	f.putLogFile(start, 0, 99, now.Add(-3*time.Hour))
+	f.putLogFile(start.Add(time.Minute), 100, 199, now.Add(-2*time.Hour))
+	f.putLogFile(start.Add(2*time.Minute), 200, 299, now)
+
+	defer func(timeout time.Duration) { generationPassTimeout = timeout }(generationPassTimeout)
+	generationPassTimeout = 500 * time.Millisecond
+	done := make(chan struct{})
+	go func() {
+		balancer.loadPartitionsPastRetention(context.Background())
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("retention pass still waiting on a leader that never answers")
+	}
+}
+
 // A filer that accepts the topic listing and stops answering must not hold the
 // balancer's scans: the listing gives up and reports it.
 func TestStoredTopicsListingGivesUpOnAStalledFiler(t *testing.T) {
