@@ -70,8 +70,10 @@ type MessageQueueBroker struct {
 	SubCoordinator *sub_coordinator.SubCoordinator
 	// Removed gatewayRegistry - no longer needed
 	accessLock sync.Mutex
+	// stops the renewals of each stale copy's fence while its last flush lands; guarded by accessLock
+	retiringFences map[*topic.LocalPartition]func()
 	// orders read-modify-writes of topic.conf, all of which run on the balancer
-	topicConfLock sync.Mutex
+	topicConfLock topicConfMutex
 	fca           *filer_client.FilerClientAccessor
 	// Unified topic cache for both existence and configuration
 	// Caches topic config (positive: conf != nil) and non-existence (negative: conf == nil)

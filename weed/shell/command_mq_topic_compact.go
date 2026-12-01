@@ -1,6 +1,7 @@
 package shell
 
 import (
+	"context"
 	"flag"
 	"fmt"
 	"io"
@@ -78,7 +79,7 @@ func (c *commandMqTopicCompact) Do(args []string, commandEnv *CommandEnv, writer
 	)
 	fca.TokenSource = commandEnv.option.FilerTokenSource
 	t := topic.NewTopic(*namespace, *topicName)
-	topicConf, err := fca.ReadTopicConfFromFiler(t)
+	topicConf, err := fca.ReadTopicConfFromFiler(context.Background(), t)
 	if err != nil {
 		return err
 	}

@@ -8,6 +8,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/mq/pub_balancer"
 	"github.com/seaweedfs/seaweedfs/weed/mq/schema"
 	"github.com/seaweedfs/seaweedfs/weed/mq/topic"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/mq_pb"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -36,23 +37,35 @@ func (b *MessageQueueBroker) ConfigureTopic(ctx context.Context, request *mq_pb.
 		}
 	}
 
-	b.topicConfLock.Lock()
-	defer b.topicConfLock.Unlock()
+	ctx, unlock, err := b.lockTopicConf(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 	t := topic.FromPbTopic(request.Topic)
-	var readErr, assignErr error
-	resp, readErr = b.fca.ReadTopicConfFromFiler(t)
+	if err = retryTopicConfChange(t, func() (err error) {
+		resp, err = b.configureTopic(ctx, t, request)
+		return err
+	}); err != nil {
+		return nil, err
+	}
+	return resp, nil
+}
+
+// configureTopic makes one read-modify-write of t's topic.conf for request.
+func (b *MessageQueueBroker) configureTopic(ctx context.Context, t topic.Topic, request *mq_pb.ConfigureTopicRequest) (resp *mq_pb.ConfigureTopicResponse, err error) {
+	var readErr error
+	// entry stays nil unless read, so a save then requires topic.conf still absent
+	var entry *filer_pb.Entry
+	resp, entry, readErr = b.fca.ReadTopicConfFromFilerWithMetadata(ctx, t)
 	if readErr != nil {
 		glog.V(0).Infof("read topic %s conf: %v", request.Topic, readErr)
 	}
 
-	if resp != nil {
-		assignErr = b.ensureTopicActiveAssignments(t, resp)
-		// no need to assign directly.
-		// The added or updated assignees will read from filer directly.
-		// The gone assignees will die by themselves.
-	}
+	if readErr == nil && len(resp.BrokerPartitionAssignments) == int(request.PartitionCount) {
+		// the repair and the requested change go out in one save against the entry as read
+		repaired := b.ensureTopicActiveAssignmentsUnsafe(t, resp)
 
-	if readErr == nil && assignErr == nil && len(resp.BrokerPartitionAssignments) == int(request.PartitionCount) {
 		// Check if schema needs to be updated
 		schemaChanged := false
 
@@ -70,7 +83,7 @@ func (b *MessageQueueBroker) ConfigureTopic(ctx context.Context, request *mq_pb.
 		// the stored value.
 		retentionChanged := request.Retention != nil && !proto.Equal(request.Retention, resp.Retention)
 
-		if !schemaChanged && !retentionChanged {
+		if !repaired && !schemaChanged && !retentionChanged {
 			glog.V(0).Infof("existing topic partitions %d: %+v", len(resp.BrokerPartitionAssignments), resp.BrokerPartitionAssignments)
 			return resp, nil
 		}
@@ -84,14 +97,14 @@ func (b *MessageQueueBroker) ConfigureTopic(ctx context.Context, request *mq_pb.
 			resp.Retention = request.Retention
 		}
 
-		if err := b.fca.SaveTopicConfToFiler(t, resp); err != nil {
+		if err := b.fca.SaveTopicConfToFiler(ctx, t, resp, entry); err != nil {
 			return nil, fmt.Errorf("update topic conf: %w", err)
 		}
 
 		// Invalidate topic cache since we just updated the topic
 		b.invalidateTopicCache(t)
 
-		glog.V(0).Infof("updated topic %s (schema=%v retention=%v)", request.Topic, schemaChanged, retentionChanged)
+		glog.V(0).Infof("updated topic %s (assignments=%v schema=%v retention=%v)", request.Topic, repaired, schemaChanged, retentionChanged)
 		return resp, nil
 	}
 
@@ -125,7 +138,7 @@ func (b *MessageQueueBroker) ConfigureTopic(ctx context.Context, request *mq_pb.
 	}
 
 	// save the topic configuration on filer
-	if err := b.fca.SaveTopicConfToFiler(t, resp); err != nil {
+	if err := b.fca.SaveTopicConfToFiler(ctx, t, resp, entry); err != nil {
 		return nil, fmt.Errorf("configure topic: %w", err)
 	}
 
@@ -136,8 +149,8 @@ func (b *MessageQueueBroker) ConfigureTopic(ctx context.Context, request *mq_pb.
 
 	// Actually assign the new partitions to brokers and add to localTopicManager
 	if assignErr := b.assignTopicPartitionsToBrokers(ctx, request.Topic, resp.BrokerPartitionAssignments, true); assignErr != nil {
+		// the topic is saved, and a broker that missed its assignment loads it on first use
 		glog.Errorf("assign topic %s partitions to brokers: %v", request.Topic, assignErr)
-		return nil, fmt.Errorf("assign topic partitions: %w", assignErr)
 	}
 
 	glog.V(0).Infof("ConfigureTopic: topic %s partition assignments: %v", request.Topic, resp.BrokerPartitionAssignments)
