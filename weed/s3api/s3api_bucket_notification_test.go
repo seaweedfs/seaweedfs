@@ -35,6 +35,11 @@ func TestOnNotificationTargetsChange(t *testing.T) {
 	s3a.onNotificationTargetsChange(dir, targetsEntry(file, testNotificationTargets), targetsEntry(file, `{"targets":[{"name":"x","type":"nope"}]}`))
 	require.Equal(t, []string{"orders", "raw", "off"}, s3a.notificationTargetRegistry().Names())
 
+	// A file stored in chunks has no inline content to read; it is not an empty registry.
+	chunked := &filer_pb.Entry{Name: file, Chunks: []*filer_pb.FileChunk{{FileId: "3,01637037d6", Size: 400}}}
+	s3a.onNotificationTargetsChange(dir, targetsEntry(file, testNotificationTargets), chunked)
+	require.Equal(t, []string{"orders", "raw", "off"}, s3a.notificationTargetRegistry().Names())
+
 	s3a.onNotificationTargetsChange(dir, targetsEntry(file, testNotificationTargets), targetsEntry(file, `{"targets":[{"name":"raw","type":"topic","enabled":true,"allowed_buckets":["*"]}]}`))
 	require.Equal(t, []string{"raw"}, s3a.notificationTargetRegistry().Names())
 
@@ -76,6 +81,10 @@ func TestLoadNotificationTargets(t *testing.T) {
 	broken := newHeadBucketTestServer(t, &fakeLookupFiler{entry: targetsEntry(s3notification.TargetsFile, `{`)})
 	broken.loadNotificationTargets()
 	require.Nil(t, broken.notificationTargetRegistry())
+
+	chunked := newHeadBucketTestServer(t, &fakeLookupFiler{entry: &filer_pb.Entry{Name: s3notification.TargetsFile, Chunks: []*filer_pb.FileChunk{{FileId: "3,01637037d6", Size: 400}}}})
+	chunked.loadNotificationTargets()
+	require.Nil(t, chunked.notificationTargetRegistry())
 }
 
 const testNotificationXML = `<?xml version="1.0" encoding="UTF-8"?>
