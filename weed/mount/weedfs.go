@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/seaweedfs/go-fuse/v2/fuse"
+	"golang.org/x/sync/semaphore"
 	"google.golang.org/grpc"
 	"google.golang.org/protobuf/proto"
 
@@ -269,6 +270,11 @@ type WFS struct {
 	// lockClient is the DLM client for cross-mount write coordination.
 	// Non-nil only when EnableDistributedLock is true.
 	lockClient *cluster.LockClient
+
+	// storeRefusedListings bounds the listings read through while the local
+	// store refuses writes; see readDirectoryDirectStoreRefused.
+	storeRefusedListings     *semaphore.Weighted
+	storeRefusedListingsOnce sync.Once
 }
 
 const defaultDirIdleEvict = 10 * time.Minute
