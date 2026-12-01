@@ -16,12 +16,11 @@ func TestDeletionReservationGuardSites(t *testing.T) {
 		"reserveWorkspaceDeletion": true, "NoLiveWorkspaceLease": true,
 		"applyWithWorkspaceMove": true, "MoveWorkspace": true,
 		"RenewWorkspaceLease": true, "firstWorkspaceGrant": true,
-		"regrantWorkspaceLease": true, "extendWorkspaceLease": true,
+		"regrantWorkspaceLease": true,
 	}
 	boundSites := map[string]bool{
 		"publishIssuedLeaseLocked": true, "setLeaseDeadlineLocked": true,
 		"RenewWorkspaceLease": true, "regrantWorkspaceLease": true,
-		"extendWorkspaceLease": true,
 		// Reply-only copies never increase published validity.
 		"WorkspaceLeaseReply": true, "AckWorkspaceRevocation": true,
 		// Copies the published horizon into the leaf view under mu -> leaseMu.

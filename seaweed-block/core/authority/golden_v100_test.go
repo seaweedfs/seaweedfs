@@ -188,6 +188,17 @@ func TestAuthorityStoreWritesTheV100Files(t *testing.T) {
 	dir := t.TempDir()
 	goldenAuthority(t, dir)
 	got, want := goldenAuthorityFiles(t, dir), goldenAuthorityFiles(t, goldenAuthorityDir)
+	// The one change since v1.0.0, by the format path: an authority record's
+	// envelope version is 2 (a v1.0.x master refuses it; the body and its
+	// checksum are unchanged, and today's master still reads version 1).
+	for n, b := range want {
+		if strings.HasSuffix(n, ".v3auth.json") {
+			if !bytes.HasPrefix(b, []byte(`{"v":1,`)) {
+				t.Fatalf("%s: the v1.0.0 fixture does not start with envelope version 1", n)
+			}
+			want[n] = append([]byte(`{"v":2,`), b[len(`{"v":1,`):]...)
+		}
+	}
 	var names []string
 	for n := range want {
 		names = append(names, n)

@@ -34,7 +34,6 @@ func TestWorkspaceRenewalDoesNotWaitForSlowStore(t *testing.T) {
 	var nowNS atomic.Int64
 	nowNS.Store(time.Unix(1000, 0).UnixNano())
 	p := NewPublisher(nil, WithStore(slow), WithWorkspaceLeaseConfig(30*time.Second, func() time.Time { return time.Unix(0, nowNS.Load()) }))
-	t.Cleanup(p.CloseWorkspaceExtenders) // join extenders before the store closes
 	if err := p.apply(AssignmentAsk{VolumeID: "v", ReplicaID: "old", DataAddr: "d", CtrlAddr: "c", Intent: IntentBind}); err != nil {
 		t.Fatal(err)
 	}
@@ -58,7 +57,6 @@ func TestWorkspaceRenewalDoesNotWaitForSlowStore(t *testing.T) {
 		t.Fatalf("renewal of a live lease took %s behind a 2.5 s store write; the host's renewal RPC times out at 2 s", took.Round(time.Millisecond))
 	}
 	t.Logf("renewal took %s", took)
-	waitExtenders(t, p)
 	if slow.puts.Load() == 0 {
 		t.Fatal("no lease write went through the 2.5 s stall: the test did not exercise it")
 	}
@@ -73,7 +71,6 @@ func TestWorkspaceConcurrentRenewalsDoNotSerializeOnStore(t *testing.T) {
 	var nowNS atomic.Int64
 	nowNS.Store(time.Unix(1000, 0).UnixNano())
 	p := NewPublisher(nil, WithStore(slow), WithWorkspaceLeaseConfig(30*time.Second, func() time.Time { return time.Unix(0, nowNS.Load()) }))
-	t.Cleanup(p.CloseWorkspaceExtenders) // join extenders before the store closes
 	const n = 6
 	for i := 0; i < n; i++ {
 		v := fmt.Sprintf("v%d", i)
@@ -116,7 +113,6 @@ func TestWorkspaceConcurrentRenewalsDoNotSerializeOnStore(t *testing.T) {
 		t.Fatalf("slowest of %d concurrent renewals took %s (all: %v); renewals serialize behind each other's store writes", n, slowest.Round(time.Millisecond), took)
 	}
 	t.Logf("slowest of %d concurrent renewals took %s", n, slowest)
-	waitExtenders(t, p)
 	if slow.puts.Load() == 0 {
 		t.Fatal("no lease write went through the 0.5 s stall: the test did not exercise it")
 	}
@@ -156,7 +152,6 @@ func TestWorkspaceRenewalDoesNotWaitForUnrelatedHeldWrite(t *testing.T) {
 	var nowNS atomic.Int64
 	nowNS.Store(time.Unix(1000, 0).UnixNano())
 	p := NewPublisher(nil, WithStore(held), WithWorkspaceLeaseConfig(30*time.Second, func() time.Time { return time.Unix(0, nowNS.Load()) }))
-	t.Cleanup(p.CloseWorkspaceExtenders) // join extenders before the store closes
 	for _, v := range []string{"a", "b"} {
 		if err := p.apply(AssignmentAsk{VolumeID: v, ReplicaID: "r", DataAddr: "d", CtrlAddr: "c", Intent: IntentBind}); err != nil {
 			t.Fatal(err)

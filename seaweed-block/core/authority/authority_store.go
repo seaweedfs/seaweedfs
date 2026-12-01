@@ -117,7 +117,15 @@ type storeEnvelope struct {
 	Checksum string        `json:"checksum"`
 }
 
-const storeEnvelopeVersion = 1
+// storeEnvelopeVersion is the envelope version this master writes. Version 2
+// (v1.1) no longer keeps the lease horizon current (a restarted master waits
+// one period plus skew from its own start instead), so a v1.0.x master,
+// which trusts that horizon, must refuse such a record: it refuses every
+// version but 1. This master reads both.
+const (
+	storeEnvelopeVersion     = 2
+	storeEnvelopeVersionV100 = 1
+)
 
 // ErrCorruptRecord indicates a single record failed integrity
 // checks. Callers skip the record and continue — per-volume fail
@@ -164,7 +172,7 @@ func decodeEnvelope(raw []byte, expectedVolumeID string) (DurableRecord, error) 
 	if err := json.Unmarshal(raw, &env); err != nil {
 		return DurableRecord{}, fmt.Errorf("%w: decode: %v", ErrCorruptRecord, err)
 	}
-	if env.Version != storeEnvelopeVersion {
+	if env.Version != storeEnvelopeVersion && env.Version != storeEnvelopeVersionV100 {
 		return DurableRecord{}, fmt.Errorf("%w: envelope version %d unsupported", ErrCorruptRecord, env.Version)
 	}
 	want := computeChecksum(env.Body)

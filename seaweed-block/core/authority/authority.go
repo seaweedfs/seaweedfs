@@ -175,13 +175,8 @@ type Publisher struct {
 	// Lease renewal state (workspace_lease_view.go). leaseMu is a memory-only
 	// leaf: lock order p.mu -> leaseMu, never the reverse, and nothing is
 	// acquired, waited on or written while it is held.
-	leaseMu        sync.Mutex
-	leaseViews     map[string]*leaseView
-	leaseClosing   bool
-	leaseStats     leaseCounters // guarded by leaseMu
-	leaseLog       func(string)  // renewal-path notes; nil = log.Print (test seam)
-	extWG          sync.WaitGroup
-	extendFailures map[string]int // guarded by mu
+	leaseMu    sync.Mutex
+	leaseViews map[string]*leaseView
 
 	// testAfterIssuePublish, when set by a test, runs under mu right after
 	// an issued move's lease view is published.
@@ -256,7 +251,6 @@ func NewPublisher(dir Directive, opts ...PublisherOption) *Publisher {
 		workspaceNow:       time.Now,
 		workspaceTTL:       30 * time.Second,
 		leaseViews:         map[string]*leaseView{},
-		extendFailures:     map[string]int{},
 	}
 	for _, opt := range opts {
 		if opt != nil {

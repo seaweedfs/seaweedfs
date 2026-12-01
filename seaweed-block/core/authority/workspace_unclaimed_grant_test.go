@@ -223,7 +223,6 @@ func TestWorkspaceUnclaimedGrantGranteeRenewsNormally(t *testing.T) {
 	for wait := time.Now().Add(5 * time.Second); time.Now().Before(wait) && (st.Lease == nil || st.Lease.ExpiresAtNS == issued.Add(grantTTL+grantTTL/2).UnixNano()); st = p.WorkspaceState("v") {
 		time.Sleep(5 * time.Millisecond)
 	}
-	p.CloseWorkspaceExtenders()
 	if st.Lease == nil || st.Lease.Epoch != 2 || st.Lease.ExpiresAtNS != now.Add(grantTTL+grantTTL/2).UnixNano() {
 		t.Fatalf("issued lease not extended: %+v", st.Lease)
 	}

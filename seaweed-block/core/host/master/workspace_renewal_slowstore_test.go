@@ -149,7 +149,6 @@ func TestWorkspaceLeaseGuardSurvivesSlowAuthorityStore(t *testing.T) {
 	})
 	dir := &skewDirective{asks: make(chan authority.AssignmentAsk, 1)}
 	p := authority.NewPublisher(dir, authority.WithStore(slow), authority.WithWorkspaceLeaseConfig(6*time.Second, nil))
-	t.Cleanup(p.CloseWorkspaceExtenders) // join extenders before the store closes
 	t.Cleanup(slow.release)              // runs before the join above: frees a held Put first
 	seedSkewPublisher(t, p, dir)
 	var stops atomic.Int32

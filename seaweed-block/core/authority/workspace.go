@@ -337,7 +337,7 @@ func (p *Publisher) AckWorkspaceRevocation(ctx context.Context, volume string, a
 		return fmt.Errorf("workspace revoke ACK: stale or unsolicited")
 	}
 	lease := *s.Lease
-	lease.ExpiresAtNS = min(lease.ExpiresAtNS, p.leaseDeadlineLocked(volume).UnixNano())
+	lease.ExpiresAtNS = p.leaseDeadlineLocked(volume).UnixNano()
 	if p.WorkspaceLeaseValidity(lease) == 0 {
 		return fmt.Errorf("workspace revoke ACK: lease expired; forced move required")
 	}
@@ -473,21 +473,17 @@ func (p *Publisher) forcedMoveAdmissionLocked(volume string, lease *WorkspaceLea
 }
 
 // forcedMoveBarrierLocked evaluates forced admission at master time now. It
-// returns the barrier (the audit bound of the lost range, wall time: the
-// later of lease expiry and the granted or restart deadline, each plus
-// skew) whether or not it has passed, and an error while it has not.
-// Caller holds p.mu.
+// returns the barrier (the audit bound of the lost range: the granted or
+// restart deadline plus skew) whether or not it has passed, and an error
+// while it has not. The deadline is this process's own (the latest grant it
+// made, or after a restart the restart floor, restart + TTL + skew); no
+// value written by an earlier process is read. Caller holds p.mu.
 func (p *Publisher) forcedMoveBarrierLocked(volume string, lease *WorkspaceLease) (lostUntil int64, now time.Time, err error) {
 	now = p.workspaceNow()
 	skew := p.workspaceSkew(lease)
 	deadline := p.leaseDeadlineLocked(volume)
-	// The audit bound only, in wall time: the admission below keeps both
-	// predicates (the deadline's monotonic reading included).
-	lostUntil = time.Unix(0, lease.ExpiresAtNS).Add(skew).UnixNano()
-	if d := deadline.Add(skew).UnixNano(); d > lostUntil {
-		lostUntil = d
-	}
-	if now.Before(time.Unix(0, lease.ExpiresAtNS).Add(skew)) || now.Before(deadline.Add(skew)) {
+	lostUntil = deadline.Add(skew).UnixNano()
+	if now.Before(deadline.Add(skew)) {
 		return lostUntil, now, fmt.Errorf("workspace forced move lease expiry plus clock-skew margin has not elapsed")
 	}
 	return lostUntil, now, nil

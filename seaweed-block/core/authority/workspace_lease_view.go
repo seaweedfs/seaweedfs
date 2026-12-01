@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log"
 	"time"
 )
 
@@ -28,20 +27,17 @@ type leaseDerived struct {
 	movePending   bool // the last workspace move is reserved, not issued
 	uncertain     bool // a workspace write of the volume failed (INV-AUTH-UNCERTAIN-001)
 	storeless     bool
-	horizon       int64 // published Lease.ExpiresAtNS: durable upper bound of every grant
+	horizon       int64 // published Lease.ExpiresAtNS: read by nothing but replyExpiryNS's unreachable fallback
 	maxSkewNS     int64
 	lease         WorkspaceLease // the published (durable) lease
 }
 
 // leaseView is one volume's renewal state. Guarded by Publisher.leaseMu.
-// deadline (the latest grant, or the restart rule's now+TTL) and extending
-// are owned by the view; d is derived.
+// deadline (the latest grant, or the restart rule's now+TTL+skew) is owned
+// by the view; d is derived.
 type leaseView struct {
-	d         leaseDerived
-	deadline  time.Time
-	extending bool
-	clamped   bool // a renewal was clamped below now+TTL; logged once per streak
-	alarmed   bool // a headroom alarm streak is open (headroomAlarmLocked)
+	d        leaseDerived
+	deadline time.Time
 }
 
 // deriveLeaseLocked computes the derived lease view from published state.
@@ -124,21 +120,18 @@ func (p *Publisher) setLeaseDeadlineLocked(volume string, t time.Time, raise boo
 	}
 }
 
-// replyExpiryNS is the expiry reported to a host: never the raw durable
-// horizon, only what was granted (min(horizon, deadline)).
+// replyExpiryNS is the expiry reported to a host: what was granted (the
+// deadline), never a persisted value.
 func (lv *leaseView) replyExpiryNS() int64 {
 	if lv.deadline.IsZero() {
 		return lv.d.horizon // unreachable: a published lease always has a deadline
 	}
-	if dl := lv.deadline.UnixNano(); dl < lv.d.horizon {
-		return dl
-	}
-	return lv.d.horizon
+	return lv.deadline.UnixNano()
 }
 
-// WorkspaceLeaseReply returns the published lease with its expiry clamped to
-// what was granted (min(durable horizon, granted deadline)), for replies that
-// report a lease to a host or operator. ok is false without a lease.
+// WorkspaceLeaseReply returns the published lease with its expiry set to
+// what was granted (the deadline), for replies that report a lease to a host
+// or operator. ok is false without a lease.
 func (p *Publisher) WorkspaceLeaseReply(volume string) (WorkspaceLease, bool) {
 	p.leaseMu.Lock()
 	defer p.leaseMu.Unlock()
@@ -222,9 +215,10 @@ func (p *Publisher) PublishedAuthorityLines() map[string]PublishedLine {
 
 // RenewWorkspaceLease answers a live holder from memory: it takes only the
 // leaf leaseMu, does no I/O and never waits on p.mu or the store. The grant
-// is min(now+TTL, durable horizon); a background extender (an ordinary p.mu
-// writer) pushes the horizon ahead. A first grant and an expired re-grant
-// after the shared move barrier write synchronously.
+// is now+TTL; nothing is written. A restarted master does not trust any
+// earlier grant to have ended before its restart floor (restart + TTL +
+// skew, set at load), so no durable horizon is needed. A first grant and an
+// expired re-grant after the shared move barrier write synchronously.
 func (p *Publisher) RenewWorkspaceLease(ctx context.Context, volume, holder string, epoch uint64) (WorkspaceLease, error) {
 	if err := ctx.Err(); err != nil {
 		return WorkspaceLease{}, err
@@ -232,14 +226,7 @@ func (p *Publisher) RenewWorkspaceLease(ctx context.Context, volume, holder stri
 	p.beforeWorkspaceGrantLock("renewal")
 	p.leaseMu.Lock()
 	now := p.workspaceNow() // read under leaseMu: the forced-barrier argument needs it
-	// unlock releases leaseMu on a path that grants nothing and logs a due
-	// per-minute summary after the unlock: every renewal attempt, granted or
-	// refused, may close the window (a stall through expiry refuses only).
-	unlock := func() {
-		summary := p.leaseStats.summaryDue(now)
-		p.leaseMu.Unlock()
-		p.logLease(summary)
-	}
+	unlock := p.leaseMu.Unlock
 	if p.deleteReserved[volume] {
 		unlock()
 		return WorkspaceLease{}, ErrWorkspaceDeleteReserved
@@ -267,7 +254,7 @@ func (p *Publisher) RenewWorkspaceLease(ctx context.Context, volume, holder stri
 		unlock()
 		return l, nil
 	}
-	if now.UnixNano() >= lv.d.horizon || !now.Before(lv.deadline) {
+	if !now.Before(lv.deadline) {
 		unlock()
 		return p.regrantWorkspaceLease(ctx, volume, holder, epoch)
 	}
@@ -277,53 +264,19 @@ func (p *Publisher) RenewWorkspaceLease(ctx context.Context, volume, holder stri
 		unlock()
 		return WorkspaceLease{}, fmt.Errorf("workspace durable store unavailable or uncertain")
 	}
-	// The headroom alarm is sampled here, before the clamp: at the latest it
-	// fires on the first clamped grant of a streak (headroomAlarmLocked).
-	headroom := lv.d.horizon - now.UnixNano()
-	alarm := p.headroomAlarmLocked(volume, lv, headroom)
 	grant := now.Add(p.workspaceTTL).UnixNano()
-	clamped := grant > lv.d.horizon
-	if clamped {
-		grant = lv.d.horizon
-	}
 	// A grant without positive host validity (expiry minus half the skew
 	// bound, leaseFact) would make the host fence on an invalid reply and lose
 	// its remaining validity; refuse with an error instead.
 	if p.workspaceLeaseValidityAt(WorkspaceLease{ExpiresAtNS: grant, MaxClockSkewNS: lv.d.maxSkewNS}, now) == 0 {
-		horizon := lv.d.horizon // the view is leaseMu's: read it before the unlock (#242)
-		summary := p.leaseStats.summaryDue(now)
-		p.leaseMu.Unlock()
-		p.logLease(alarm)
-		p.logLease(summary)
-		return WorkspaceLease{}, fmt.Errorf("workspace lease: durable horizon %s leaves no host validity", time.Unix(0, horizon).UTC().Format(time.RFC3339Nano))
+		unlock()
+		return WorkspaceLease{}, fmt.Errorf("workspace lease: a grant of %s leaves no host validity under skew bound %s", p.workspaceTTL, time.Duration(lv.d.maxSkewNS))
 	}
 	if g := time.Unix(0, grant); g.After(lv.deadline) {
 		lv.deadline = g
 	}
-	summary := p.leaseStats.observeGrant(now, headroom)
-	if clamped {
-		p.leaseStats.recordClamp(now)
-	}
-	var note string
-	switch {
-	case clamped && !lv.clamped:
-		lv.clamped = true
-		note = fmt.Sprintf("workspace lease: grants of volume=%s are clamped to the durable horizon %s (%s remaining); extensions are behind",
-			volume, time.Unix(0, lv.d.horizon).UTC().Format(time.RFC3339Nano), time.Duration(lv.d.horizon-now.UnixNano()).Round(time.Millisecond))
-	case !clamped && lv.clamped:
-		lv.clamped = false
-		note = fmt.Sprintf("workspace lease: grants of volume=%s are no longer clamped (horizon %s)", volume, time.Unix(0, lv.d.horizon).UTC().Format(time.RFC3339Nano))
-	}
-	if lv.d.horizon < now.Add(p.workspaceTTL+p.workspaceTTL/4).UnixNano() && !lv.extending && !p.leaseClosing {
-		lv.extending = true
-		p.extWG.Add(1) // under leaseMu with !closing: no Add can follow CloseWorkspaceExtenders
-		go p.extendWorkspaceLease(volume, holder, epoch, now)
-	}
 	l := WorkspaceLease{ReplicaID: holder, Epoch: epoch, ExpiresAtNS: grant, MaxClockSkewNS: lv.d.maxSkewNS}
 	p.leaseMu.Unlock()
-	p.logLease(alarm)
-	p.logLease(note)
-	p.logLease(summary)
 	return l, nil
 }
 
@@ -401,16 +354,15 @@ func (p *Publisher) regrantWorkspaceLease(ctx context.Context, volume, holder st
 	}
 	_, now, err := p.forcedMoveBarrierLocked(volume, s.Lease)
 	if err != nil {
-		// The same two predicates as admission: lease expiry plus skew (wall
-		// time, persisted) and the grant deadline plus skew (this process's
-		// monotonic clock), each measured from now. A client adds the result
-		// to its own request start; it never compares clocks.
+		// The admission's predicate: the grant deadline plus skew (this
+		// process's monotonic clock; after a restart, the restart floor),
+		// measured from now. A client adds the result to its own request
+		// start; it never compares clocks.
 		skew := p.workspaceSkew(s.Lease)
-		retry := max(time.Unix(0, s.Lease.ExpiresAtNS).Add(skew).Sub(now), p.leaseDeadlineLocked(volume).Add(skew).Sub(now), 0)
+		retry := max(p.leaseDeadlineLocked(volume).Add(skew).Sub(now), 0)
 		return WorkspaceLease{}, &LeaseBarrierError{Until: now.Add(retry), RetryAfter: retry, err: err}
 	}
 	lease, grant := p.newWorkspaceLease(holder, epoch, now)
-	lease.ExpiresAtNS = max(lease.ExpiresAtNS, s.Lease.ExpiresAtNS)
 	lease.MaxClockSkewNS = int64(p.workspaceSkew(s.Lease))
 	s.Lease = lease
 	if err := p.persistWorkspaceLocked(volume, s); err != nil {
@@ -420,90 +372,15 @@ func (p *Publisher) regrantWorkspaceLease(ctx context.Context, volume, holder st
 	return WorkspaceLease{ReplicaID: holder, Epoch: epoch, ExpiresAtNS: grant.UnixNano(), MaxClockSkewNS: lease.MaxClockSkewNS}, nil
 }
 
-// newWorkspaceLease starts a lease at now: the durable horizon is
-// now+1.5*TTL and the grant (the deadline) now+TTL. A first grant, expired
-// re-grant and move issue start a lease this way.
+// newWorkspaceLease starts a lease at now: the grant (the deadline) is
+// now+TTL. The record's ExpiresAtNS (now+1.5*TTL) is kept for the record's
+// shape and is read by nothing: a v1.0.x master would trust it, which is why
+// the record's envelope version is 2. A first grant, expired re-grant and
+// move issue start a lease this way.
 func (p *Publisher) newWorkspaceLease(holder string, epoch uint64, now time.Time) (*WorkspaceLease, time.Time) {
 	return &WorkspaceLease{ReplicaID: holder, Epoch: epoch, ExpiresAtNS: now.Add(p.workspaceTTL + p.workspaceTTL/2).UnixNano(), MaxClockSkewNS: int64(p.workspaceSkew(nil))}, now.Add(p.workspaceTTL)
 }
 
-// extendWorkspaceLease is an ordinary writer: under p.mu it rechecks the
-// lease and writes horizon H = trigger + 1.5*TTL through
-// persistWorkspaceLocked, so its write and its publication are one p.mu
-// section. Any write error is an unknown write and latches uncertainty
-// (INV-AUTH-UNCERTAIN-001); a failed recheck is a known no-write.
-func (p *Publisher) extendWorkspaceLease(volume, holder string, epoch uint64, trigger time.Time) {
-	defer p.extWG.Done()
-	p.beforeWorkspaceGrantLock("extension")
-	var note string
-	defer func() {
-		if note != "" {
-			log.Print(note)
-		}
-	}()
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	defer func() {
-		p.leaseMu.Lock()
-		if lv := p.leaseViews[volume]; lv != nil {
-			lv.extending = false
-		}
-		p.leaseMu.Unlock()
-	}()
-	p.leaseMu.Lock()
-	closing := p.leaseClosing
-	p.leaseMu.Unlock()
-	if closing || p.deleteReserved[volume] {
-		return
-	}
-	_, line, ok := p.workspaceLineLocked(volume)
-	s := cloneWorkspace(p.workspace[volume])
-	if !ok || line.info.ReplicaID != holder || line.info.Epoch != epoch || s == nil || s.Lease == nil || s.Lease.Revoking ||
-		s.Lease.ReplicaID != holder || s.Lease.Epoch != epoch || (len(s.Moves) > 0 && !s.Moves[len(s.Moves)-1].Issued) ||
-		p.workspaceUncertain[volume] || p.store == nil {
-		return
-	}
-	h := trigger.Add(p.workspaceTTL + p.workspaceTTL/2).UnixNano()
-	old := s.Lease.ExpiresAtNS
-	if h <= old {
-		return
-	}
-	s.Lease.ExpiresAtNS = h
-	write, wrote, err := p.persistWorkspaceTimedLocked(volume, s)
-	if wrote {
-		// The store write alone, failed or not, recorded when it returns
-		// (completed-write telemetry; a blocked write is not seen until then).
-		p.leaseMu.Lock()
-		p.leaseStats.recordExtensionWrite(p.workspaceNow(), write)
-		p.leaseMu.Unlock()
-	}
-	took := write.Round(time.Millisecond)
-	if err != nil {
-		if p.extendFailures[volume] == 0 {
-			note = fmt.Sprintf("workspace lease: extension of volume=%s failed after %s (horizon %s, %s remaining); the volume is now uncertain and its renewals are refused: %v",
-				volume, took, time.Unix(0, old).UTC().Format(time.RFC3339Nano), time.Until(time.Unix(0, old)).Round(time.Millisecond), err)
-		}
-		p.extendFailures[volume]++
-		return
-	}
-	if n := p.extendFailures[volume]; n > 0 {
-		note = fmt.Sprintf("workspace lease: extension of volume=%s recovered after %d failures, took %s, horizon now %s", volume, n, took, time.Unix(0, h).UTC().Format(time.RFC3339Nano))
-		delete(p.extendFailures, volume)
-	}
-}
-
-// CloseWorkspaceExtenders stops admitting lease extensions and joins every
-// admitted extender. Owners call it before closing the authority store:
-// closing is set under p.mu -> leaseMu, so an extender either finished its
-// write before or sees closing and does not write.
-func (p *Publisher) CloseWorkspaceExtenders() {
-	p.mu.Lock()
-	p.leaseMu.Lock()
-	p.leaseClosing = true
-	p.leaseMu.Unlock()
-	p.mu.Unlock()
-	p.extWG.Wait()
-}
 
 // LeaseBarrierError is an expired re-grant refused because the forced-move
 // barrier has not passed. Until is when it passes (master wall time) and

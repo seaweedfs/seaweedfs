@@ -316,14 +316,18 @@ func TestStatusEndpointLoopbackOnlyAndServesJSON(t *testing.T) {
 	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
 		t.Fatal(err)
 	}
-	for _, k := range []string{"colocated_nodes", "headroom_alarms", "clamps_total", "clamps_last_minute", "min_headroom_ms", "strict_journal_isolation",
-		"extension_write_last_ms", "extension_write_max_last_minute_ms"} {
+	for _, k := range []string{"colocated_nodes", "strict_journal_isolation"} {
 		if _, ok := body[k]; !ok {
 			t.Fatalf("status JSON lacks %q: %v", k, body)
 		}
 	}
-	if body["strict_journal_isolation"] != true || body["colocated_nodes"] != float64(0) || body["min_headroom_ms"] != float64(-1) ||
-		body["extension_write_last_ms"] != float64(-1) || body["extension_write_max_last_minute_ms"] != float64(-1) {
+	// The lease horizon's counters are gone with the horizon.
+	for _, k := range []string{"headroom_alarms", "clamps_total", "min_headroom_ms", "extension_write_last_ms"} {
+		if _, ok := body[k]; ok {
+			t.Fatalf("status JSON still serves %q: %v", k, body)
+		}
+	}
+	if body["strict_journal_isolation"] != true || body["colocated_nodes"] != float64(0) {
 		t.Fatalf("status JSON values: %v", body)
 	}
 	if post, err := http.Post("http://"+m.StatusAddr()+"/status/workspace-lease", "application/json", nil); err != nil || post.StatusCode != http.StatusMethodNotAllowed {

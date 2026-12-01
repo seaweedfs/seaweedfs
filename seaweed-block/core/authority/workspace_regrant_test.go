@@ -214,7 +214,6 @@ func TestWorkspaceLeaseRegrantWaitsForFullSkew(t *testing.T) {
 	clock := newTestClock()
 	store := &hookStore{AuthorityStore: disk}
 	p := NewPublisher(nil, WithStore(store), WithWorkspaceLeaseConfig(10*time.Second, clock.now), WithWorkspaceMaxClockSkew(4*time.Second))
-	t.Cleanup(p.CloseWorkspaceExtenders)
 	grant := bindAndGrant(t, p, "v", "r")
 	if grant.ExpiresAtNS != clock.sec(10).UnixNano() || p.WorkspaceState("v").Lease.ExpiresAtNS != clock.sec(15).UnixNano() {
 		t.Fatal("fixture did not create the declared grant/horizon", grant)
@@ -251,10 +250,8 @@ func TestWorkspaceLeaseRegrantRetainsPersistedSkewAfterRestart(t *testing.T) {
 	clock := newTestClock()
 	first := newLeasePublisher(t, disk, time.Second, clock)
 	before := bindAndGrant(t, first, "v", "r")
-	first.CloseWorkspaceExtenders()
 	clock.at(3)
 	returned := NewPublisher(nil, WithStore(disk), WithWorkspaceLeaseConfig(time.Second, clock.now), WithWorkspaceMaxClockSkew(time.Millisecond))
-	t.Cleanup(returned.CloseWorkspaceExtenders)
 	// Restart deadline is 4 s. The newly configured 1 ms bound has passed,
 	// but the original persisted bound still protects the previous process.
 	clock.at(4.5)
