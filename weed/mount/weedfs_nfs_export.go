@@ -278,8 +278,13 @@ func (h *exportedHandles) GetPath(ctx context.Context, inode uint64, root util.F
 
 // newExportedHandles names the mount's registrations after its host and mount
 // directory, so a mount restarted in the same place takes over, and in time
-// removes, those its predecessor left.
+// removes, those its predecessor left. It returns nil with -filer.tokenFile,
+// whose tokens the filer refuses KvGet and KvPut.
 func (wfs *WFS) newExportedHandles() *exportedHandles {
+	if wfs.option.FilerTokenSource != nil {
+		glog.V(0).Infof("nfs export: file handles do not survive a mount restart with -filer.tokenFile")
+		return nil
+	}
 	owner := uint32(wfs.signature)
 	if hostname, err := os.Hostname(); err == nil {
 		owner = uint32(util.HashToInt32([]byte(hostname + ":" + wfs.option.MountDirectory)))

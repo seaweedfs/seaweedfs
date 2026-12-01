@@ -12,6 +12,7 @@ import (
 
 	"github.com/seaweedfs/go-fuse/v2/fuse"
 
+	"github.com/seaweedfs/seaweedfs/weed/security"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
@@ -297,5 +298,16 @@ func TestResolveDotNameFromRecordOfEarlierMount(t *testing.T) {
 	kv.err = errors.New("store unavailable")
 	if _, _, status := wfs.resolveDotName(context.Background(), inode+2, "."); status != fuse.EIO {
 		t.Fatalf("store error: status %v, want EIO", status)
+	}
+}
+
+func TestNewExportedHandlesOffWithFilerTokenFile(t *testing.T) {
+	wfs := newDotLookupTestWFS("/buckets", true)
+	if wfs.newExportedHandles() == nil {
+		t.Fatal("a mount without a filer token keeps no NFS handle records")
+	}
+	wfs.option.FilerTokenSource = func(context.Context) (security.EncodedJwt, error) { return "", nil }
+	if wfs.newExportedHandles() != nil {
+		t.Fatal("a mount with a filer token keeps NFS handle records the filer refuses")
 	}
 }
