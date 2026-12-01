@@ -231,6 +231,7 @@ func (b *MessageQueueBroker) ensureTopicActiveAssignments(t topic.Topic, conf *m
 		if err = b.fca.SaveTopicConfToFiler(t, conf); err != nil {
 			return err
 		}
+		b.invalidateTopicCache(t)
 		b.assignNewGenerations(t, conf, epochs)
 	}
 

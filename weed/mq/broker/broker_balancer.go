@@ -1,11 +1,17 @@
 package broker
 
 import (
+	"context"
+	"errors"
+	"fmt"
 	"sync"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/cluster"
+	"github.com/seaweedfs/seaweedfs/weed/glog"
+	"github.com/seaweedfs/seaweedfs/weed/mq/topic"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/mq_pb"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -61,6 +67,63 @@ func cacheExpiry(now time.Time, ttl time.Duration, settleDeadline time.Time) tim
 		return expiry
 	}
 	return settleDeadline
+}
+
+// assignmentRepairInterval is how soon after a broker joins the balancer repairs
+// the assignments that broker can now take part in.
+var assignmentRepairInterval = 15 * time.Second
+
+// loopRepairAssignments repairs every topic's assignments after brokers join the
+// balancer, so a leader-only partition gains a follower. A lookup repairs only the
+// topic it reads, and clients that stay connected do not look up again.
+func (b *MessageQueueBroker) loopRepairAssignments() {
+	ticker := time.NewTicker(assignmentRepairInterval)
+	defer ticker.Stop()
+	var repaired int64
+	for {
+		select {
+		case <-b.ctx.Done():
+			return
+		case <-ticker.C:
+		}
+		joins := b.PubBalancer.Joins()
+		if joins == repaired || !b.isLockOwner() || !b.balancerSettled() {
+			continue
+		}
+		if err := b.repairAssignments(b.ctx); err != nil {
+			glog.Warningf("repair topic assignments: %v", err)
+			continue
+		}
+		repaired = joins
+	}
+}
+
+func (b *MessageQueueBroker) repairAssignments(ctx context.Context) error {
+	resp, err := b.ListTopics(ctx, &mq_pb.ListTopicsRequest{})
+	if err != nil {
+		return err
+	}
+	var errs []error
+	for _, pbTopic := range resp.Topics {
+		if err := b.repairTopicAssignments(topic.FromPbTopic(pbTopic)); err != nil {
+			errs = append(errs, fmt.Errorf("topic %v: %w", pbTopic, err))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func (b *MessageQueueBroker) repairTopicAssignments(t topic.Topic) error {
+	b.topicConfLock.Lock()
+	defer b.topicConfLock.Unlock()
+	conf, err := b.fca.ReadTopicConfFromFiler(t)
+	if errors.Is(err, filer_pb.ErrNotFound) {
+		// only in memory, not configured yet
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	return b.ensureTopicActiveAssignments(t, conf)
 }
 
 // isLockOwner reports whether this broker holds an unexpired balancer lease.

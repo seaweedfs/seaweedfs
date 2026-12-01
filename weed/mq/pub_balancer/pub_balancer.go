@@ -1,6 +1,8 @@
 package pub_balancer
 
 import (
+	"sync/atomic"
+
 	cmap "github.com/orcaman/concurrent-map/v2"
 	"github.com/seaweedfs/seaweedfs/weed/mq/topic"
 	"github.com/seaweedfs/seaweedfs/weed/pb/mq_pb"
@@ -34,6 +36,7 @@ type PubBalancer struct {
 	// Collected from all brokers when they connect to the broker leader
 	TopicToBrokers    cmap.ConcurrentMap[string, *PartitionSlotToBrokerList] // key: topic name
 	OnPartitionChange func(topic *schema_pb.Topic, assignments []*mq_pb.BrokerPartitionAssignment)
+	joins             atomic.Int64
 }
 
 func NewPubBalancer() *PubBalancer {
@@ -95,6 +98,12 @@ func (balancer *PubBalancer) OnBrokerStatsUpdated(broker string, brokerStats *Br
 
 // OnPubAddBroker is called when a broker is added for a publisher coordinator
 func (balancer *PubBalancer) onPubAddBroker(broker string, brokerStats *BrokerStats) {
+	balancer.joins.Add(1)
+}
+
+// Joins counts the brokers that have connected, reconnects included.
+func (balancer *PubBalancer) Joins() int64 {
+	return balancer.joins.Load()
 }
 
 // OnPubRemoveBroker is called when a broker is removed for a publisher coordinator

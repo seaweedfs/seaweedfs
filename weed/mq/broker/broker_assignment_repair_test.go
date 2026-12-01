@@ -39,6 +39,9 @@ func (f *fencingFiler) UpdateEntry(_ context.Context, req *filer_pb.UpdateEntryR
 func electBalancer(t *testing.T, b *MessageQueueBroker) {
 	t.Helper()
 	b.PubBalancer = pub_balancer.NewPubBalancer()
+	if b.localTopicManager == nil {
+		b.localTopicManager = topic.NewLocalTopicManager()
+	}
 	b.topicCache = map[string]*topicCacheEntry{}
 	b.topicCacheTTL = time.Minute
 	lock := cluster.NewLockClient(b.grpcDialOption, b.currentFiler).StartLongLivedLock(pub_balancer.LockBrokerBalancer, string(b.option.BrokerAddress()), func(string) {}, 0)
@@ -157,5 +160,79 @@ func TestRepairedAssignmentReachesTheLeader(t *testing.T) {
 	}
 	if err := current.Replica.WaitAcked(offset); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// Once another broker joins, the balancer gives a partition placed while its leader
+// was alone a follower, without waiting for a lookup, and the leader replicates to
+// it. A broker reconnecting changes nothing more.
+func TestJoiningBrokerBecomesAFollower(t *testing.T) {
+	f, balancer := newFencingFiler(t)
+	electBalancer(t, balancer)
+	leader, leaderAddr := startBroker(t, balancer.currentFiler)
+	followerAddr, _ := startFollower(t, &MessageQueueBroker{})
+	f.put("/topics/test", &filer_pb.Entry{Name: "test", IsDirectory: true})
+	f.put(fenceTestTopic.Dir(), &filer_pb.Entry{Name: fenceTestTopic.Name, IsDirectory: true})
+	if err := balancer.fca.SaveTopicConfToFiler(fenceTestTopic, &mq_pb.ConfigureTopicResponse{BrokerPartitionAssignments: []*mq_pb.BrokerPartitionAssignment{
+		{Partition: fenceTestPartition.ToPbPartition(), LeaderBroker: leaderAddr, Epoch: 1},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	// its own accessor, as the balancer's tracks filer health unsynchronized
+	reader := &filer_client.FilerClientAccessor{
+		GetGrpcDialOption: balancer.GetGrpcDialOption,
+		GetFilers:         func() []pb.ServerAddress { return []pb.ServerAddress{balancer.currentFiler} },
+	}
+	storedAssignment := func() *mq_pb.BrokerPartitionAssignment {
+		t.Helper()
+		conf, err := reader.ReadTopicConfFromFiler(fenceTestTopic)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return conf.BrokerPartitionAssignments[0]
+	}
+
+	defer func(interval time.Duration) { assignmentRepairInterval = interval }(assignmentRepairInterval)
+	assignmentRepairInterval = 20 * time.Millisecond
+	ctx, cancel := context.WithCancel(context.Background())
+	balancer.ctx = ctx
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		balancer.loopRepairAssignments()
+	}()
+	t.Cleanup(func() {
+		cancel()
+		<-done
+	})
+
+	balancer.PubBalancer.AddBroker(leaderAddr)
+	time.Sleep(200 * time.Millisecond)
+	if got := storedAssignment(); got.FollowerBroker != "" || got.Epoch != 1 {
+		t.Fatalf("a lone leader's assignment became %v", got)
+	}
+	balancer.topicCacheMu.Lock()
+	balancer.topicCache[fenceTestTopic.String()] = &topicCacheEntry{conf: &mq_pb.ConfigureTopicResponse{BrokerPartitionAssignments: []*mq_pb.BrokerPartitionAssignment{storedAssignment()}}, expiresAt: time.Now().Add(time.Hour)}
+	balancer.topicCacheMu.Unlock()
+
+	balancer.PubBalancer.AddBroker(followerAddr)
+	p := waitForGeneration(t, leader, 2, followerAddr)
+	if got := storedAssignment(); got.FollowerBroker != followerAddr || got.Epoch != 2 {
+		t.Fatalf("stored assignment %v, want follower %s at epoch 2", got, followerAddr)
+	}
+	balancer.topicCacheMu.RLock()
+	cached := balancer.topicCache[fenceTestTopic.String()]
+	balancer.topicCacheMu.RUnlock()
+	if cached != nil {
+		t.Fatalf("balancer still answers lookups with %v after the repair", cached.conf)
+	}
+
+	balancer.PubBalancer.AddBroker(followerAddr)
+	time.Sleep(200 * time.Millisecond)
+	if got := storedAssignment(); got.Epoch != 2 {
+		t.Fatalf("a reconnect moved the assignment to %v", got)
+	}
+	if current := leader.localTopicManager.GetLocalPartition(fenceTestTopic, fenceTestPartition); current != p {
+		t.Fatal("a reconnect reloaded the partition")
 	}
 }

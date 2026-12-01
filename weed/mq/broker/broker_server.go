@@ -159,6 +159,7 @@ func NewMessageBroker(option *MessageQueueBrokerOption, grpcDialOption grpc.Dial
 
 	go mqBroker.joinBalancer()
 	go mqBroker.loopPurgeRetention()
+	go mqBroker.loopRepairAssignments()
 
 	return mqBroker, nil
 }
