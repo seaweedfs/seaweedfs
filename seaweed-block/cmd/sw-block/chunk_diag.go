@@ -3,23 +3,22 @@ package main
 import (
 	"fmt"
 	"io"
-	"time"
 )
 
 // diagWriter writes a command's diagnostic lines best effort: one goroutine
 // owns the writes, a line that finds the queue full is dropped, and printf
-// never blocks. A slow or stuck stderr therefore never delays the work the
-// lines describe, nor its answer.
+// never blocks. A slow stderr therefore never delays the work the lines
+// describe, nor the decision of its answer. close joins the goroutine, so the
+// command owns its writer to the end: nothing it queued is written beside the
+// caller's own later writes, and a writer need not be safe for concurrent use.
 type diagWriter struct {
 	lines chan string
 	done  chan struct{}
 }
 
-// diagQueue is how many lines may wait for a slow stderr; diagDrain is how
-// long close waits for them once the command's answer is decided.
-const diagQueue = 64
-
-var diagDrain = 200 * time.Millisecond
+// diagQueue bounds the lines waiting for a slow stderr, and so how long close
+// can take after the answer is decided (at most this many writes).
+const diagQueue = 4
 
 func newDiagWriter(w io.Writer) *diagWriter {
 	d := &diagWriter{lines: make(chan string, diagQueue), done: make(chan struct{})}
@@ -40,15 +39,8 @@ func (d *diagWriter) printf(format string, args ...any) {
 	}
 }
 
-// close takes no more lines and waits at most diagDrain for the queued ones.
-// A writer still stuck after that finishes on its own; the stderr it writes
-// to must then be safe for concurrent use (os.Stderr is).
+// close takes no more lines and waits until the queued ones are written.
 func (d *diagWriter) close() {
 	close(d.lines)
-	t := time.NewTimer(diagDrain)
-	defer t.Stop()
-	select {
-	case <-d.done:
-	case <-t.C:
-	}
+	<-d.done
 }

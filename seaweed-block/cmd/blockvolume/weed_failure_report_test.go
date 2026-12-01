@@ -71,8 +71,21 @@ type weedCleanupT interface {
 	Log(args ...any)
 }
 
-// registerWeedReport registers the cluster's failure report (seam).
-func registerWeedReport(t weedCleanupT, once *sync.Once, skip func() bool, servers func() []weedServer) {}
+// registerWeedReport registers the cluster's failure report. Called right
+// after each server's own stop cleanup is registered, the latest registration
+// runs before every stop (cleanups run last-in first-out), so the report sees
+// each server as the failure left it, whenever the test fails, also while the
+// cluster is still starting. once makes it one report per cluster; skip
+// drops the report of a start attempt that was discarded (its failure message
+// already carried one).
+func registerWeedReport(t weedCleanupT, once *sync.Once, skip func() bool, servers func() []weedServer) {
+	t.Cleanup(func() {
+		if !t.Failed() || skip() {
+			return
+		}
+		once.Do(func() { t.Log(weedFailureReport(servers())) })
+	})
+}
 
 // weedStartFailure is the message of a failed start attempt, with the
 // cluster's evidence taken before its servers are stopped.

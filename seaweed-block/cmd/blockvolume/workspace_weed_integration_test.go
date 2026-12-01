@@ -15,6 +15,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 )
@@ -24,6 +25,8 @@ type w4WeedCluster struct {
 	dir                          string
 	weed                         string
 	procs                        map[string]*w4WeedProc
+	reported                     sync.Once // its one failure report (registerWeedReport)
+	discarded                    bool      // a failed start attempt, already reported
 }
 
 // testListenHost is the address the test harness binds and advertises for
@@ -163,13 +166,6 @@ func startWorkspaceWeedWith(t *testing.T, dir string, o w4WeedOpts) *w4WeedClust
 		}
 		c, err := startWorkspaceWeedOnce(t, at, weed, o)
 		if err == nil {
-			// Registered after the servers' own stop cleanups, so it runs
-			// first: a failed test names each server as it was at the end.
-			t.Cleanup(func() {
-				if t.Failed() {
-					t.Log(weedFailureReport(c.servers()))
-				}
-			})
 			return c
 		}
 		// The evidence is taken now, before the servers are stopped.
@@ -185,6 +181,7 @@ func startWorkspaceWeedWith(t *testing.T, dir string, o w4WeedOpts) *w4WeedClust
 // log tail; its own cleanups then find the processes already gone.
 func (c *w4WeedCluster) discard(t *testing.T) {
 	t.Helper()
+	c.discarded = true
 	for name, p := range c.procs {
 		if !c.stopProcWithin(name, 5*time.Second) {
 			t.Errorf("weed %s did not exit after kill", name)
@@ -232,6 +229,7 @@ func startWorkspaceWeedOnce(t *testing.T, dir, weed string, o w4WeedOpts) (*w4We
 				t.Logf("---- %s log tail ----\n%s", name, b)
 			}
 		})
+		registerWeedReport(t, &c.reported, func() bool { return c.discarded }, c.servers)
 	}
 	for _, d := range []string{"m", "v", "f"} {
 		if err := os.MkdirAll(filepath.Join(dir, d), 0o755); err != nil {
