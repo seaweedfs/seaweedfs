@@ -12,6 +12,7 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
+	"github.com/seaweedfs/seaweedfs/weed/mq"
 	"github.com/seaweedfs/seaweedfs/weed/mq/topic"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
@@ -58,6 +59,15 @@ func (x *logFileIndex) markBefore(name string) string {
 		return x.marks[i-1]
 	}
 	return ""
+}
+
+// logFileOffsets is the offset range a log file records, if it records one.
+func logFileOffsets(entry *filer_pb.Entry) (minOffset, maxOffset int64, ok bool) {
+	minBytes, maxBytes := entry.Extended[mq.ExtendedAttrOffsetMin], entry.Extended[mq.ExtendedAttrOffsetMax]
+	if len(minBytes) != 8 || len(maxBytes) != 8 {
+		return 0, 0, false
+	}
+	return int64(binary.BigEndian.Uint64(minBytes)), int64(binary.BigEndian.Uint64(maxBytes)), true
 }
 
 func GenLogOnDiskReadFunc(filerClient filer_pb.FilerClient, t topic.Topic, p topic.Partition) log_buffer.LogReadFromDiskFuncType {
@@ -249,20 +259,15 @@ func GenLogOnDiskReadFunc(filerClient filer_pb.FilerClient, t topic.Topic, p top
 				if isOffsetBased {
 					glog.V(3).Infof("found file %s", entry.Name)
 					// Check if file has offset range metadata
-					if minOffsetBytes, hasMin := entry.Extended["offset_min"]; hasMin && len(minOffsetBytes) == 8 {
-						if maxOffsetBytes, hasMax := entry.Extended["offset_max"]; hasMax && len(maxOffsetBytes) == 8 {
-							fileMinOffset := int64(binary.BigEndian.Uint64(minOffsetBytes))
-							fileMaxOffset := int64(binary.BigEndian.Uint64(maxOffsetBytes))
+					if fileMinOffset, fileMaxOffset, ok := logFileOffsets(entry); ok {
+						// Skip files that don't contain our offset range
+						if startOffset > fileMaxOffset {
+							return nil
+						}
 
-							// Skip files that don't contain our offset range
-							if startOffset > fileMaxOffset {
-								return nil
-							}
-
-							// If we haven't found the start file yet, check if this file contains it
-							if !foundStartFile && startOffset >= fileMinOffset && startOffset <= fileMaxOffset {
-								foundStartFile = true
-							}
+						// If we haven't found the start file yet, check if this file contains it
+						if !foundStartFile && startOffset >= fileMinOffset && startOffset <= fileMaxOffset {
+							foundStartFile = true
 						}
 					}
 					// If file doesn't have offset metadata, include it (might be old format)
@@ -310,27 +315,20 @@ func GenLogOnDiskReadFunc(filerClient filer_pb.FilerClient, t topic.Topic, p top
 				mid := (left + right) / 2
 				entry := candidateFiles[mid]
 
-				if minOffsetBytes, hasMin := entry.Extended["offset_min"]; hasMin && len(minOffsetBytes) == 8 {
-					if maxOffsetBytes, hasMax := entry.Extended["offset_max"]; hasMax && len(maxOffsetBytes) == 8 {
-						fileMinOffset := int64(binary.BigEndian.Uint64(minOffsetBytes))
-						fileMaxOffset := int64(binary.BigEndian.Uint64(maxOffsetBytes))
-
-						if startOffset < fileMinOffset {
-							// Our offset is before this file, search left
-							right = mid - 1
-						} else if startOffset > fileMaxOffset {
-							// Our offset is after this file, search right
-							left = mid + 1
-							startIdx = left
-						} else {
-							// Found the file containing our offset
-							startIdx = mid
-							break
-						}
-					} else {
-						break
-					}
+				fileMinOffset, fileMaxOffset, ok := logFileOffsets(entry)
+				if !ok {
+					break
+				}
+				if startOffset < fileMinOffset {
+					// Our offset is before this file, search left
+					right = mid - 1
+				} else if startOffset > fileMaxOffset {
+					// Our offset is after this file, search right
+					left = mid + 1
+					startIdx = left
 				} else {
+					// Found the file containing our offset
+					startIdx = mid
 					break
 				}
 			}
@@ -358,11 +356,8 @@ func GenLogOnDiskReadFunc(filerClient filer_pb.FilerClient, t topic.Topic, p top
 			// We need to continue reading ALL files to avoid multiple disk read calls
 			if isOffsetBased {
 				// Extract the last offset from the file's extended attributes
-				if maxOffsetBytes, hasMax := entry.Extended["offset_max"]; hasMax && len(maxOffsetBytes) == 8 {
-					fileMaxOffset := int64(binary.BigEndian.Uint64(maxOffsetBytes))
-					if fileMaxOffset > lastProcessedOffset {
-						lastProcessedOffset = fileMaxOffset
-					}
+				if _, fileMaxOffset, ok := logFileOffsets(entry); ok && fileMaxOffset > lastProcessedOffset {
+					lastProcessedOffset = fileMaxOffset
 				}
 			}
 		}
