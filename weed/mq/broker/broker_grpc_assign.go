@@ -25,18 +25,19 @@ func (b *MessageQueueBroker) AssignTopicPartitions(c context.Context, request *m
 		t := topic.FromPbTopic(request.Topic)
 		partition := topic.FromPbPartition(assignment.Partition)
 		b.accessLock.Lock()
-		for !request.IsDraining && b.localTopicManager.GetLocalPartition(t, partition) == nil && b.localTopicManager.RetiringPartition(t, partition) != nil {
+		localPartition := b.localTopicManager.GetLocalPartition(t, partition)
+		for !request.IsDraining && localPartition == nil && b.localTopicManager.RetiringPartition(t, partition) != nil {
 			// its flush takes accessLock, so wait without it
 			b.accessLock.Unlock()
 			b.localTopicManager.WaitRetired(t, partition)
 			b.accessLock.Lock()
+			localPartition = b.localTopicManager.GetLocalPartition(t, partition)
 		}
 		if request.IsDraining {
 			// TODO drain existing topic partition subscriptions
-			b.localTopicManager.RemoveLocalPartition(t, b.localTopicManager.GetLocalPartition(t, partition))
+			b.localTopicManager.RemoveLocalPartition(t, localPartition)
 		} else {
-			var localPartition *topic.LocalPartition
-			if localPartition = b.localTopicManager.GetLocalPartition(t, partition); localPartition == nil {
+			if localPartition == nil {
 				localPartition = topic.NewLocalPartition(partition, b.option.LogFlushInterval, b.genLogFlushFunc(t, partition), logstore.GenMergedReadFunc(b, t, partition))
 
 				// Initialize offset from existing data to ensure continuity on restart
