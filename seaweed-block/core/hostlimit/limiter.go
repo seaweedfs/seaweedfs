@@ -153,7 +153,7 @@ type Limiter struct {
 	stalled map[string]bool
 
 	// fetchChecked is set once a fetch has checked the host's configuration;
-	// fetchTurn (capacity 1) is held by the one fetch of this process that
+	// fetchTurn (capacity 1) is held by the one fetch of this limiter that
 	// polls for a slot while every slot is held.
 	fetchChecked atomic.Bool
 	fetchTurn    chan struct{}

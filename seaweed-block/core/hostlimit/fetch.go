@@ -31,10 +31,12 @@ func fetchSlot(key string, n int) int {
 //     configuration.lock, publishing it when absent, as a cut admission does:
 //     ErrConfig when another process uses other flags;
 //  2. it takes a free slot without waiting, trying from key's hash slot;
-//  3. with every slot held, it waits for its process's turn (one fetch per
-//     process polls) and then tries every slot each fetchRetry. The waiting
-//     is unordered, so other fetches can take a freed slot first; the wait is
-//     bounded by ctx alone and ends with ctx's error;
+//  3. with every slot held, it waits for its limiter's turn (one fetch per
+//     limiter polls; blockvolume makes one limiter per process) and then
+//     tries every slot each fetchRetry. The waiting is unordered, so other
+//     fetches can take a freed slot first; it ends with ctx's error once ctx
+//     ends, after any file-system step in progress (a configuration check
+//     can add up to its bounded guard wait, guardWait);
 //  4. a slot taken when ctx has already ended is given back, and ctx's error
 //     returned.
 //
@@ -113,7 +115,7 @@ func (l *Limiter) tryFetch(home int) (*os.File, error) {
 }
 
 // waitFetch waits for a fetch slot while every one is held: it takes its
-// process's turn, so one fetch per process polls, and tries every slot each
+// limiter's turn, so one fetch per limiter polls, and tries every slot each
 // fetchRetry until one is free or ctx ends.
 func (l *Limiter) waitFetch(ctx context.Context, home int) (*os.File, error) {
 	select {

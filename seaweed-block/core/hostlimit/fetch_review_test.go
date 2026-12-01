@@ -37,9 +37,15 @@ func TestFetchProcessHelper(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := l.HoldFetch(context.Background(), "v/child"); err != nil {
+	release, err := l.HoldFetch(context.Background(), "v/child")
+	if err != nil {
 		t.Fatal(err)
 	}
+	// The release keeps the slot's file reachable for as long as the child
+	// lives; the forced collections show the hold does not depend on luck.
+	defer release()
+	runtime.GC()
+	runtime.GC()
 	fmt.Println("HELD")
 	_, _ = bufio.NewReader(os.Stdin).ReadByte()
 }
@@ -169,7 +175,9 @@ func TestHoldFetchEndedWaitsLeaveNothingBehind(t *testing.T) {
 	key := keyOnSlot(t, 0, 2)
 	rHome := mustHold(t, homeHolder, key) // held for the whole test
 	defer rHome()
-	rOther := mustHold(t, otherHolder, keyOnSlot(t, 1, 2))
+	otherKey := keyOnSlot(t, 1, 2)
+	rOther := mustHold(t, otherHolder, otherKey)
+	defer rOther() // releases are idempotent
 	g0, f0 := runtime.NumGoroutine(), openFDs()
 	for i := 0; i < 20; i++ {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
@@ -183,17 +191,34 @@ func TestHoldFetchEndedWaitsLeaveNothingBehind(t *testing.T) {
 		}
 	}
 	settlesTo(t, "20 waits ended at their deadline", g0, f0)
-	rOther()
-	for i := 0; i < 20; i++ {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		r, err := w.HoldFetch(ctx, key)
-		cancel()
-		if err != nil {
-			t.Fatalf("fetch %d with the other slot free: %v", i, err)
+	// Each fetch below is already waiting (both slots held) when the other
+	// slot is freed, so it takes that slot from the waiting path.
+	for i := 0; i < 10; i++ {
+		if i > 0 {
+			rOther = mustHold(t, otherHolder, otherKey)
+			defer rOther()
 		}
-		r()
+		got := holdAsync(t, w, context.Background(), key)
+		select {
+		case h := <-got:
+			if h.release != nil {
+				h.release()
+			}
+			t.Fatalf("fetch %d returned while both slots were held (err %v)", i, h.err)
+		case <-time.After(60 * time.Millisecond):
+		}
+		rOther()
+		select {
+		case h := <-got:
+			if h.err != nil {
+				t.Fatalf("waiting fetch %d: %v", i, h.err)
+			}
+			h.release()
+		case <-time.After(2 * time.Second):
+			t.Fatalf("waiting fetch %d never took the freed slot", i)
+		}
 	}
-	settlesTo(t, "20 fetches that took the other slot", g0, f0)
+	settlesTo(t, "10 waiting fetches that took the freed slot", g0, f0)
 }
 
 // A context that ends as a slot is taken gets its context's error, and the
@@ -226,20 +251,17 @@ func TestHoldFetchCancelledAtTheHandoffHoldsNothing(t *testing.T) {
 // its deadline's error.
 func TestHoldFetchAPassedWaiterEndsByItsDeadline(t *testing.T) {
 	c := fetchConfig(t, 1)
-	stop := make(chan struct{})
+	// The competitors' fetches derive from stopCtx, so stopping cancels a
+	// fetch in progress too; the cleanup joins them within a bound.
+	stopCtx, stop := context.WithCancel(context.Background())
 	var wg sync.WaitGroup
 	for i := 0; i < 4; i++ {
 		l := newTest(t, c)
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
-			for {
-				select {
-				case <-stop:
-					return
-				default:
-				}
-				ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+			for stopCtx.Err() == nil {
+				ctx, cancel := context.WithTimeout(stopCtx, 100*time.Millisecond)
 				r, err := l.HoldFetch(ctx, fmt.Sprintf("v/c%d", i))
 				cancel()
 				if err == nil {
@@ -249,7 +271,16 @@ func TestHoldFetchAPassedWaiterEndsByItsDeadline(t *testing.T) {
 			}
 		}(i)
 	}
-	defer func() { close(stop); wg.Wait() }()
+	defer func() {
+		stop()
+		joined := make(chan struct{})
+		go func() { wg.Wait(); close(joined) }()
+		select {
+		case <-joined:
+		case <-time.After(5 * time.Second):
+			t.Error("the competing fetches did not stop after their context ended")
+		}
+	}()
 	w := newTest(t, c)
 	const deadline = 150 * time.Millisecond
 	ctx, cancel := context.WithTimeout(context.Background(), deadline)
