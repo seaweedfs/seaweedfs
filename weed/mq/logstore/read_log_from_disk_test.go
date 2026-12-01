@@ -488,3 +488,34 @@ func TestReadFromDiskByOffsetFindsAFileSortingBeforeLowerOffsets(t *testing.T) {
 		t.Errorf("first three entries from 0 were %v", got)
 	}
 }
+
+// A fetch goes through the log buffer's disk chunk on top of this reader; over a
+// partition whose names sort out of offset order it must still return each offset.
+func TestFetchByOffsetOverFilesSortingOutOfOffsetOrder(t *testing.T) {
+	const files = 2 * logFileIndexStride
+	volume := serveChunks(t, map[string][]byte{})
+	skewed := offsetLogFiles(t, volume, files, 1, false)[0]
+	skewed.Name = topic.LogFileName(time.Date(2026, 11, 30, 9, 0, 0, 0, time.UTC), 2*files)
+	_, client := serveFiler(t, volume, append(offsetLogFiles(t, volume, 0, files, false), skewed)...)
+
+	lb := log_buffer.NewLogBuffer("test", time.Hour, nil, nil, func() {})
+	defer lb.ShutdownLogBuffer()
+	lb.ReadFromDiskFn = testPartitionReader(client)
+	if err := lb.InitializeOffsetFromExistingData(func() (int64, error) { return 2*files + 1, nil }); err != nil {
+		t.Fatal(err)
+	}
+	for _, start := range []int64{0, 1, 2 * files, 2*files - 1} {
+		messages, next, _, _, err := lb.ReadMessagesAtOffset(start, 3, 1<<20)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got []int64
+		for _, m := range messages {
+			got = append(got, m.Offset)
+		}
+		want := offsetsFrom(start, min(start+3, 2*files+2))
+		if !slices.Equal(got, want) || next != want[len(want)-1]+1 {
+			t.Errorf("fetch at %d returned %v, next %d; want %v", start, got, next, want)
+		}
+	}
+}
