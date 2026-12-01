@@ -45,6 +45,54 @@ func (s MinFreeSpace) IsLow(freeBytes uint64, freePercent float32) (yes bool, de
 	return false, ""
 }
 
+// MinFreeSpaceReleaseMarginPercent is how far above the limit, in percent of
+// the disk's capacity, free space must climb before a location that went low
+// is writable again. See IsLowFrom.
+const MinFreeSpaceReleaseMarginPercent = 1
+
+// IsLowFrom is IsLow for a location that remembers its previous verdict.
+//
+// A location that is not low goes low exactly where IsLow says. A location
+// that is already low stays low until free space is at least
+// MinFreeSpaceReleaseMarginPercent of the disk above the limit, for a
+// percentage limit and a byte limit alike. Without the margin, a disk whose
+// free space hovers at the limit (writes use space, deletes and vacuum give a
+// little back) is flipped between read-only and writable by every check, and
+// each flip is a failed write for a client that was assigned a volume just
+// before it turned read-only.
+//
+// The margin is 1% of the disk. What moves free space across the limit within
+// one check interval (a minute) is a vacuum, a volume copy or a burst of
+// writes, each about one volume (30 GB by default) at most; 1% of a multi-TB
+// disk is about that much, so a swing of that size does not clear the state,
+// while an ordinary cleanup that frees a few volumes does. Taking it from the
+// disk rather than from the limit keeps it the same for percentage and byte
+// limits.
+func (s MinFreeSpace) IsLowFrom(wasLow bool, freeBytes, totalBytes uint64, freePercent float32) (yes bool, desc string) {
+	yes, desc = s.IsLow(freeBytes, freePercent)
+	if !wasLow || yes {
+		return yes, desc
+	}
+	switch s.Type {
+	case AsPercent:
+		release := s.Percent + MinFreeSpaceReleaseMarginPercent
+		if freePercent < release {
+			return true, fmt.Sprintf("disk free %.2f%% >= required %.2f%% but still below %.2f%% needed to leave the low-disk state",
+				freePercent, s.Percent, release)
+		}
+	case AsBytes:
+		release := s.Bytes + totalBytes/100*MinFreeSpaceReleaseMarginPercent
+		if release < s.Bytes { // overflow
+			release = math.MaxUint64
+		}
+		if freeBytes < release {
+			return true, fmt.Sprintf("disk free %s >= required %s but still below %s needed to leave the low-disk state",
+				BytesToHumanReadable(freeBytes), BytesToHumanReadable(s.Bytes), BytesToHumanReadable(release))
+		}
+	}
+	return false, desc
+}
+
 func (s MinFreeSpace) AvailableSpace(freeBytes uint64, totalBytes uint64) uint64 {
 	var minFreeSpaceBytes uint64
 	switch s.Type {

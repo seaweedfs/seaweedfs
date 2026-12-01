@@ -14,6 +14,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
+	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
 	"github.com/seaweedfs/seaweedfs/weed/stats"
 	"github.com/seaweedfs/seaweedfs/weed/storage/erasure_coding"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
@@ -806,6 +807,19 @@ func (l *DiskLocation) UnUsedSpace(volumeSizeLimit uint64) (unUsedSpace uint64) 
 	return
 }
 
+// updateDiskSpaceLow sets the low-disk flag from a disk reading and returns the
+// verdict with its description. A location that is low stays low until free
+// space is clear of the limit by a margin (MinFreeSpace.IsLowFrom), so a disk
+// hovering at the limit does not flip its volumes between read-only and
+// writable on every check. The disk check goroutine is the only writer of the
+// flag, so the previous verdict read here is the last one made; every other
+// goroutine only loads it.
+func (l *DiskLocation) updateDiskSpaceLow(s *volume_server_pb.DiskStatus) (isLow bool, desc string) {
+	isLow, desc = l.MinFreeSpace.IsLowFrom(l.isDiskSpaceLow.Load(), s.Free, s.All, s.PercentFree)
+	l.isDiskSpaceLow.Store(isLow)
+	return isLow, desc
+}
+
 // newDiskStatus is a seam letting a test observe the config CheckDiskSpace probes with.
 var newDiskStatus = stats.NewDiskStatusOnStart
 
@@ -833,13 +847,10 @@ func (l *DiskLocation) CheckDiskSpace(config stats.DiskIOProbeConfig) {
 		}
 		l.diskTotalBytes.Store(s.All)
 		l.diskFreeBytes.Store(s.Free)
-		isLow, desc := l.MinFreeSpace.IsLow(s.Free, s.PercentFree)
-		if isLow != l.isDiskSpaceLow.Load() {
-			l.isDiskSpaceLow.Store(isLow)
-		}
+		isLow, desc := l.updateDiskSpaceLow(s)
 
 		logLevel := glog.Level(4)
-		if l.isDiskSpaceLow.Load() {
+		if isLow {
 			logLevel = glog.Level(0)
 		}
 
