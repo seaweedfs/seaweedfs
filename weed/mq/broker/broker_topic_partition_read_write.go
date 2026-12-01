@@ -38,7 +38,7 @@ func (b *MessageQueueBroker) genLogFlushFunc(t topic.Topic, p topic.Partition, f
 		if ctx == nil {
 			ctx = context.Background()
 		}
-		if err := b.writeLogFile(ctx, fence, targetFile, buf, minOffset, maxOffset); err != nil {
+		if err := b.writeLogFile(ctx, fence, targetFile, startTime, buf, minOffset, maxOffset); err != nil {
 			// Once cancelled or fenced, every later window drops too, so neither the
 			// watermark nor the follower's flush notice passes a dropped window.
 			logBuffer.NoteFlushDropped(len(buf))

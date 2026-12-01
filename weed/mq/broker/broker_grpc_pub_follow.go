@@ -119,7 +119,7 @@ func (b *MessageQueueBroker) PublishFollowMe(stream mq_pb.SeaweedMessaging_Publi
 		targetFile := fmt.Sprintf("%s/%s", partitionDir, topic.LogFileName(startTime, 0))
 
 		// A follower holds no fence, so the fenced writer refuses its copy.
-		if err := b.writeLogFile(context.Background(), nil, targetFile, mem.buf); err != nil {
+		if err := b.writeLogFile(context.Background(), nil, targetFile, startTime, mem.buf); err != nil {
 			glog.Warningf("dropping remaining data at %v %v size %d: %v", t, p, len(mem.buf), err)
 			continue
 		}

@@ -90,6 +90,15 @@ func logFileOffsets(entry *filer_pb.Entry) (minOffset, maxOffset int64, ok bool)
 	return int64(binary.BigEndian.Uint64(minBytes)), int64(binary.BigEndian.Uint64(maxBytes)), true
 }
 
+// logFileStartsAfter reports whether a log file's first message is after stopTime. A name
+// can be later than that message; files recording no first message time were named by it.
+func logFileStartsAfter(entry *filer_pb.Entry, stopTime time.Time) bool {
+	if b := entry.Extended[mq.ExtendedAttrTimestampMin]; len(b) == 8 {
+		return int64(binary.BigEndian.Uint64(b)) > stopTime.UnixNano()
+	}
+	return topic.LogFileTimePrefix(entry.Name) > stopTime.UTC().Format(topic.TIME_FORMAT)
+}
+
 func GenLogOnDiskReadFunc(filerClient filer_pb.FilerClient, t topic.Topic, p topic.Partition) log_buffer.LogReadFromDiskFuncType {
 	partitionDir := topic.PartitionDir(t, p)
 	index := &logFileIndex{}
@@ -269,7 +278,7 @@ func GenLogOnDiskReadFunc(filerClient filer_pb.FilerClient, t topic.Topic, p top
 					return nil
 				}
 				listed = append(listed, entry)
-				if stopTsNs != 0 && topic.LogFileTimePrefix(entry.Name) > stopTime.UTC().Format(topic.TIME_FORMAT) {
+				if stopTsNs != 0 && logFileStartsAfter(entry, stopTime) {
 					return nil
 				}
 
