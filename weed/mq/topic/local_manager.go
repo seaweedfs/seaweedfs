@@ -227,8 +227,15 @@ func (manager *LocalTopicManager) RemoveLocalPartition(topic Topic, partition Pa
 	if !ok {
 		return false
 	}
-	p := localTopic.removePartition(partition)
+	p := localTopic.findPartition(partition)
 	if p == nil {
+		return false
+	}
+	// visible as retiring before it leaves the list, so a replacement waits for its last flush
+	manager.retiringMu.Lock()
+	manager.retiring[p] = topic
+	manager.retiringMu.Unlock()
+	if localTopic.removePartition(partition) == nil {
 		return false
 	}
 	manager.retire(topic, p)
