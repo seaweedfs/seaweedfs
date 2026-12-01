@@ -415,6 +415,7 @@ func TestConcurrentReloadsWaitForTheLastFlush(t *testing.T) {
 	}
 	for deadline := time.Now().Add(10 * time.Second); f.uploads.Load() == 0; time.Sleep(time.Millisecond) {
 		if time.Now().After(deadline) {
+			close(f.uploadGate)
 			t.Fatal("the stale copy's last flush never started")
 		}
 	}
