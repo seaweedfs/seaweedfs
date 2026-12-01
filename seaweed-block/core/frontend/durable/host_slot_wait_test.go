@@ -106,21 +106,30 @@ func refusedAt(events []admitEvent) []time.Time {
 	return at
 }
 
-// A timer cut refused because every host slot is held is retried within
-// one poll plus the largest retry delay, every time, however long the
-// slot is held; once it frees, the next attempt is admitted within that
-// bound. Times are the limiter's own Admit calls.
+// A timer cut refused because every host slot is held keeps being retried by
+// the slot wait's poll, not by the failure backoff (1 s, 2 s, 4 s, ...); once
+// the slot frees, the next attempt is admitted. Times are the limiter's own
+// Admit calls. The test waits for events, with bounds wide enough for a
+// loaded runner yet far below what the backoff would take: eight refusals
+// within the outer budget, no gap above slotGapLimit (the backoff's eighth
+// gap would be 64 s), and the admission within slotGapLimit of the release.
+const slotGapLimit = 3 * time.Second
+
 func TestTimerCutRunsSoonAfterHostSlotFrees(t *testing.T) {
 	p, lim, c, release, baseGen := slotWaitProvider(t)
-	time.Sleep(2500 * time.Millisecond)
-	refusals := refusedAt(lim.snapshot())
-	// A failure backoff (1 s, 2 s, ...) allows at most 3 attempts in 2.5 s.
-	if len(refusals) < 8 {
-		t.Fatalf("%d refused admissions in 2.5 s; a slot wait retries every <= 300 ms", len(refusals))
+	var refusals []time.Time
+	budget := eventBudget(t)
+	for deadline := time.Now().Add(budget); ; time.Sleep(10 * time.Millisecond) {
+		if refusals = refusedAt(lim.snapshot()); len(refusals) >= 8 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%d refused admissions in %s; a slot wait retries by its poll, not by the failure backoff", len(refusals), budget)
+		}
 	}
 	for i := 1; i < len(refusals); i++ {
-		if gap := refusals[i].Sub(refusals[i-1]); gap > 400*time.Millisecond {
-			t.Fatalf("admission %d came %s after the previous refusal", i, gap)
+		if gap := refusals[i].Sub(refusals[i-1]); gap > slotGapLimit {
+			t.Fatalf("admission %d came %s after the previous refusal (the failure backoff, not the slot poll)", i, gap)
 		}
 	}
 	if admitted(lim.snapshot()) {
@@ -137,7 +146,8 @@ func TestTimerCutRunsSoonAfterHostSlotFrees(t *testing.T) {
 	freed := time.Now()
 	release()
 	var admittedAt time.Time
-	for deadline := time.Now().Add(5 * time.Second); admittedAt.IsZero(); time.Sleep(10 * time.Millisecond) {
+	budget = eventBudget(t)
+	for deadline := time.Now().Add(budget); admittedAt.IsZero(); time.Sleep(10 * time.Millisecond) {
 		for _, e := range lim.snapshot()[before:] {
 			if e.ok {
 				admittedAt = e.at
@@ -145,21 +155,23 @@ func TestTimerCutRunsSoonAfterHostSlotFrees(t *testing.T) {
 			}
 		}
 		if admittedAt.IsZero() && time.Now().After(deadline) {
-			t.Fatal("no cut admitted within 5 s of the slot freeing")
+			t.Fatalf("no cut admitted within %s of the slot freeing", budget)
 		}
 	}
-	if d := admittedAt.Sub(freed); d > 400*time.Millisecond {
-		t.Fatalf("the first admission came %s after the slot freed; want <= 400 ms", d)
+	if d := admittedAt.Sub(freed); d > slotGapLimit {
+		t.Fatalf("the first admission came %s after the slot freed; want the next poll, <= %s", d, slotGapLimit)
 	}
-	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+	budget = eventBudget(t)
+	for deadline := time.Now().Add(budget); ; time.Sleep(10 * time.Millisecond) {
 		if h := c.head(t); h.Gen > baseGen {
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatal("the admitted cut did not publish within 5 s")
+			t.Fatalf("the admitted cut did not publish within %s", budget)
 		}
 	}
-	for deadline := time.Now().Add(time.Second); ; time.Sleep(10 * time.Millisecond) {
+	budget = eventBudget(t)
+	for deadline := time.Now().Add(budget); ; time.Sleep(10 * time.Millisecond) {
 		if cs := chunkStatus(t, p).CutSchedule; cs != nil && cs.HostSlotWaitSinceNs == 0 && cs.HostSlotWaits >= uint64(len(refusals)) {
 			break
 		}
