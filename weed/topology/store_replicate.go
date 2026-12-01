@@ -63,6 +63,28 @@ func ReplicatedWrite(ctx context.Context, masterFn operation.GetMasterFn, grpcDi
 		fsync = true
 	}
 
+	// localWriteFailure is the error of a refused or failed local write. A
+	// read-only refusal with no replica and no fsync is proof nothing was appended.
+	localWriteFailure := func(localErr error) error {
+		if errors.Is(localErr, storage.ErrorReadOnly) && len(remoteLocations) == 0 && !fsync && r.FormValue("type") != "replicate" {
+			localErr = fmt.Errorf("%w: %w", ErrorWriteRefused, localErr)
+		}
+		return localErr
+	}
+
+	// A local volume that already refuses writes would fail the local leg while
+	// the replicas, running concurrently, kept a needle nothing references. Refuse
+	// before the fan-out starts. A replicate request is the primary's forward and
+	// goes on to the write, which refuses the same way.
+	if vol != nil && r.FormValue("type") != "replicate" {
+		if refusal := vol.CheckWritable(); refusal != nil {
+			stats.VolumeServerHandlerCounter.WithLabelValues(stats.ErrorWriteToLocalDisk).Inc()
+			refusal = fmt.Errorf("failed to write to local disk: %w", refusal)
+			glog.V(0).Infoln(refusal)
+			return false, localWriteFailure(refusal)
+		}
+	}
+
 	replicaCount := len(remoteLocations)
 
 	if replicaCount > 0 {
@@ -207,10 +229,7 @@ func ReplicatedWrite(ctx context.Context, masterFn operation.GetMasterFn, grpcDi
 	wg.Wait()
 
 	if localErr != nil {
-		if errors.Is(localErr, storage.ErrorReadOnly) && replicaCount == 0 && !fsync && r.FormValue("type") != "replicate" {
-			localErr = fmt.Errorf("%w: %w", ErrorWriteRefused, localErr)
-		}
-		return false, localErr
+		return false, localWriteFailure(localErr)
 	}
 	if remoteErr != nil {
 		return false, remoteErr
