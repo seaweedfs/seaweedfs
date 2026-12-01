@@ -2,26 +2,25 @@ package weed_server
 
 import (
 	"bytes"
+	"context"
 	"crypto/md5"
+	"encoding/hex"
 	"fmt"
 	"io"
-	"os"
-	"sync"
-
-	"context"
-	"encoding/hex"
-	"github.com/seaweedfs/seaweedfs/weed/util"
-	"google.golang.org/protobuf/proto"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
+	"sync"
 	"testing"
 
 	"golang.org/x/net/webdav"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
 func TestParseOCMtime(t *testing.T) {
