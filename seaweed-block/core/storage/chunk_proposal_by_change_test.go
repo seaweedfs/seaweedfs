@@ -77,3 +77,36 @@ func TestSameProposalByChange(t *testing.T) {
 		t.Fatal("a zero chunk marked equal to an absent base: cur naming a reference is found landed")
 	}
 }
+
+// On the v1.1 format a commit whose reply was lost settles by change: HEAD
+// names the cut's change and its marks, so it landed, although an index the
+// cut neither changed nor captured names something else there (that index
+// is not part of this proposal). The full comparison would call it a HEAD
+// that moved past the commit and refuse the cut.
+func TestV11LostCommitReplySettlesByChange(t *testing.T) {
+	withV11Format(t)
+	s, _ := v11Store(t)
+	f := newFakeChunkRemote()
+	l := v11Attach(t, s, f)
+	w := newWriteLog()
+	w.write(t, s, 2*ctChunkBlocks, 0x22)
+	w.write(t, s, 9*ctChunkBlocks, 0x99)
+	if _, err := l.Cut(ctTimeout(t)); err != nil {
+		t.Fatal(err)
+	}
+	if !l.commitByChange() {
+		t.Fatal("setup: the layer does not commit by change")
+	}
+	w.write(t, s, 2*ctChunkBlocks, 0x23)
+	f.mu.Lock()
+	f.casModes = []fakeCASMode{casAppliedLost}
+	f.afterCAS = func(f *fakeChunkRemote) { f.head.Chunks[9] = f.head.Chunks[2] }
+	f.mu.Unlock()
+	res, err := l.Cut(ctTimeout(t))
+	if err != nil {
+		t.Fatalf("a landed commit by change whose reply was lost: %v", err)
+	}
+	if res.Head.Chunks[9] != res.Head.Chunks[2] {
+		t.Fatal("the settled HEAD is not the one read back")
+	}
+}
