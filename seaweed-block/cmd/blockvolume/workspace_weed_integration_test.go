@@ -172,10 +172,11 @@ func startWorkspaceWeedWith(t *testing.T, dir string, o w4WeedOpts) *w4WeedClust
 			})
 			return c
 		}
+		// The evidence is taken now, before the servers are stopped.
 		if attempt >= starts {
-			t.Fatalf("cluster did not start (start %d of %d): %v", attempt, starts, err)
+			t.Fatal(weedStartFailure(attempt, starts, err, c.servers()))
 		}
-		t.Logf("weed start %d did not start (%v): master %s, filer %s; starting again on fresh ports", attempt, err, c.master, c.filerGRPC)
+		t.Logf("master %s, filer %s; starting again on fresh ports: %s", c.master, c.filerGRPC, weedStartFailure(attempt, starts, err, c.servers()))
 		c.discard(t)
 	}
 }

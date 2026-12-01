@@ -63,9 +63,10 @@ func weedFailureReport(servers []weedServer) string {
 	return b.String()
 }
 
-// weedStartFailure is the message of a failed start attempt (seam).
+// weedStartFailure is the message of a failed start attempt, with the
+// cluster's evidence taken before its servers are stopped.
 func weedStartFailure(attempt, starts int, err error, servers []weedServer) string {
-	return fmt.Sprintf("weed start %d of %d did not start: %v", attempt, starts, err)
+	return fmt.Sprintf("weed start %d of %d did not start: %v; %s", attempt, starts, err, weedFailureReport(servers))
 }
 
 // lastLogLines is the last n lines of the log at path (one line naming the
