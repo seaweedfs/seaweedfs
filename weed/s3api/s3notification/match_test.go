@@ -114,3 +114,14 @@ func TestMatchEdgeCases(t *testing.T) {
 	require.NotEmpty(t, matches[0].ID)
 	require.Equal(t, "t", matches[0].Target)
 }
+
+func TestMatchDecodesFilterValues(t *testing.T) {
+	config, err := ParseConfiguration([]byte(filterDoc(filterRule("prefix", "reports+2026%2Fq1/"), filterRule("suffix", "%2B.csv"))))
+	require.NoError(t, err)
+	require.Len(t, config.Match("s3:ObjectCreated:Put", "reports 2026/q1/a+.csv"), 1)
+	require.Empty(t, config.Match("s3:ObjectCreated:Put", "reports+2026%2Fq1/a+.csv"))
+
+	literal, err := ParseConfiguration([]byte(filterDoc(filterRule("prefix", "100%/"))))
+	require.NoError(t, err)
+	require.Len(t, literal.Match("s3:ObjectCreated:Put", "100%/a"), 1)
+}

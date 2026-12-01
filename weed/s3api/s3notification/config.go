@@ -7,6 +7,7 @@ import (
 	"encoding/xml"
 	"fmt"
 	"io"
+	"net/url"
 	"strings"
 
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
@@ -214,18 +215,28 @@ func parseRule(c commonConfiguration, destination string) (Rule, error) {
 				if hasPrefix {
 					return Rule{}, invalidArgument("Cannot specify more than one prefix rule in a filter.")
 				}
-				hasPrefix, rule.Prefix = true, fr.Value
+				hasPrefix, rule.Prefix = true, decodeFilterValue(fr.Value)
 			case "suffix":
 				if hasSuffix {
 					return Rule{}, invalidArgument("Cannot specify more than one suffix rule in a filter.")
 				}
-				hasSuffix, rule.Suffix = true, fr.Value
+				hasSuffix, rule.Suffix = true, decodeFilterValue(fr.Value)
 			default:
 				return Rule{}, invalidArgument("filter rule name must be either prefix or suffix")
 			}
 		}
 	}
 	return rule, nil
+}
+
+// decodeFilterValue turns a filter value into the key text it matches: AWS has
+// special characters in prefix and suffix values URL-encoded, with + for a
+// space. A value that is not valid encoding is matched as written.
+func decodeFilterValue(v string) string {
+	if decoded, err := url.QueryUnescape(v); err == nil {
+		return decoded
+	}
+	return v
 }
 
 // hasUnknownElements reports a misspelled or misplaced element anywhere in a
