@@ -498,3 +498,50 @@ func TestFetchFromCompactedFilesPastTheirFirstChunk(t *testing.T) {
 		t.Errorf("fetch at 1000 returned %v", got)
 	}
 }
+
+// Compaction turns the oldest windows into parquet, so a fetch of them must reach the
+// parquet files before later log files fill up the chunk's allowance of other offsets.
+func TestFetchFromCompactedFilesBelowTheLogFiles(t *testing.T) {
+	f, client := newCompactionFiler(t)
+	f.putTopicConf(t)
+	f.putWindows(t, 0, 1000, 500)
+	compactSchemaless(t, client)
+	f.removeLogFiles()
+	f.putWindows(t, 1000, 1000, 500)
+
+	for _, start := range []int64{0, 500, 1000, 1999} {
+		want := offsetsFrom(start, min(start+3, 2000))
+		if got := fetchOffsets(t, client, 2000, start); !slices.Equal(got, want) {
+			t.Errorf("fetch at %d returned %v, want %v", start, got, want)
+		}
+	}
+}
+
+// Compaction leaves a parquet file's source logs in place until retention removes
+// them, so a merged offset read must not deliver their offsets a second time.
+func TestMergedOffsetReadDeliversCompactedOffsetsOnce(t *testing.T) {
+	f, client := newCompactionFiler(t)
+	f.putTopicConf(t)
+	f.putWindows(t, 0, 1000, 500)
+	compactSchemaless(t, client)
+	f.putWindows(t, 1000, 1000, 500)
+
+	for _, start := range []int64{0, 700} {
+		var got []int64
+		if _, _, err := GenMergedReadFunc(client, compactionTopic, compactionPartition)(log_buffer.NewMessagePositionFromOffset(start), 0, func(entry *filer_pb.LogEntry) (bool, error) {
+			got = append(got, entry.Offset)
+			return false, nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if want := offsetsFrom(start, 2000); !slices.Equal(got, want) {
+			t.Errorf("read from %d delivered %d offsets, want %d once each in order", start, len(got), len(want))
+		}
+	}
+	for _, start := range []int64{0, 500, 1000, 1999} {
+		want := offsetsFrom(start, min(start+3, 2000))
+		if got := fetchOffsets(t, client, 2000, start); !slices.Equal(got, want) {
+			t.Errorf("fetch at %d returned %v, want %v", start, got, want)
+		}
+	}
+}
