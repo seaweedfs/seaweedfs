@@ -44,6 +44,15 @@ func (p *DurableProvider) ChunkStartupIdentityRefused(volumeID string, gen uint6
 	return !p.closed && h != nil && gen != 0 && h.recoverGen == gen && h.startupEnded == gen && h.startupIdentityRefused
 }
 
+// ChunkStartupNewerVersion reports that this recovery's startup ended on a
+// HEAD written by a newer version: no restart of this binary can read it.
+func (p *DurableProvider) ChunkStartupNewerVersion(volumeID string, gen uint64) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	h := p.volumes[volumeID]
+	return !p.closed && h != nil && gen != 0 && h.recoverGen == gen && h.startupEnded == gen && h.startupNewerVersion
+}
+
 func (p *DurableProvider) endChunkStartup(h *volHandle, gen uint64, cause error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -53,6 +62,7 @@ func (p *DurableProvider) endChunkStartup(h *volHandle, gen uint64, cause error)
 	h.startupEnded = gen
 	h.startupSuperseded = errors.Is(cause, errChunkForeignClaim)
 	h.startupIdentityRefused = errors.Is(cause, layout.ErrIdentity)
+	h.startupNewerVersion = errors.Is(cause, layout.ErrHeadNewerVersion)
 	h.startupCure = ""
 	switch {
 	case errors.Is(cause, layout.ErrStaleLocalRoot):
