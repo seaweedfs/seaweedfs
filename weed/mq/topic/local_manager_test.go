@@ -1,6 +1,7 @@
 package topic
 
 import (
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -185,4 +186,35 @@ func TestPartitionShutdownTwiceWithSubscriber(t *testing.T) {
 	p.Subscribers.AddSubscriber("subscriber", NewLocalSubscriber())
 	p.Shutdown()
 	p.Shutdown()
+}
+
+// A replacement partition seeds its offsets from disk, so it must wait for the
+// retired one's last flush to land.
+func TestWaitRetiredWaitsForTheLastFlush(t *testing.T) {
+	manager := NewLocalTopicManager()
+	var flushed atomic.Bool
+	flushFn := func(_ *log_buffer.LogBuffer, _, _ time.Time, _ []byte, _, _ int64) {
+		time.Sleep(200 * time.Millisecond)
+		flushed.Store(true)
+	}
+	tp := NewTopic("test", "moved")
+	partition := Partition{RingSize: 2520, RangeStart: 0, RangeStop: 2520}
+	p := NewLocalPartition(partition, 3600, flushFn, nil)
+	manager.AddLocalPartition(tp, p)
+	if err := p.LogBuffer.AddDataToBuffer([]byte("k"), []byte("v"), time.Now().UnixNano()); err != nil {
+		t.Fatal(err)
+	}
+	manager.RemoveLocalPartition(tp, partition)
+	if manager.RetiringPartition(tp, partition) == nil {
+		t.Fatal("a just retired partition should be pending")
+	}
+
+	manager.WaitRetired(tp, partition)
+
+	if !flushed.Load() {
+		t.Fatal("WaitRetired returned before the last flush")
+	}
+	if manager.RetiringPartition(tp, partition) != nil {
+		t.Fatal("still pending after WaitRetired")
+	}
 }

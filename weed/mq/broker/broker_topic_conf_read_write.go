@@ -133,16 +133,25 @@ func (b *MessageQueueBroker) getTopicConfFromCache(t topic.Topic) (*mq_pb.Config
 }
 
 func (b *MessageQueueBroker) doGetOrGenLocalPartition(t topic.Topic, partition topic.Partition, conf *mq_pb.ConfigureTopicResponse) (localPartition *topic.LocalPartition, isGenerated bool, err error) {
-	b.accessLock.Lock()
-	defer b.accessLock.Unlock()
-
-	if localPartition = b.localTopicManager.GetLocalPartition(t, partition); localPartition == nil {
+	for {
+		b.accessLock.Lock()
+		if localPartition = b.localTopicManager.GetLocalPartition(t, partition); localPartition != nil {
+			b.accessLock.Unlock()
+			return localPartition, false, nil
+		}
+		if b.localTopicManager.RetiringPartition(t, partition) != nil {
+			// its flush takes accessLock, so wait without it
+			b.accessLock.Unlock()
+			b.localTopicManager.WaitRetired(t, partition)
+			continue
+		}
 		localPartition, isGenerated, err = b.genLocalPartitionFromFiler(t, partition, conf)
+		b.accessLock.Unlock()
 		if err != nil {
 			return nil, false, err
 		}
+		return localPartition, isGenerated, nil
 	}
-	return localPartition, isGenerated, nil
 }
 
 func (b *MessageQueueBroker) genLocalPartitionFromFiler(t topic.Topic, partition topic.Partition, conf *mq_pb.ConfigureTopicResponse) (localPartition *topic.LocalPartition, isGenerated bool, err error) {
