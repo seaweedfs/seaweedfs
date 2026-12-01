@@ -2,6 +2,7 @@ package layout
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
@@ -22,9 +23,14 @@ func TestHeadWithAVersionIsRefusedAsNewer(t *testing.T) {
 	if !bytes.HasPrefix(b, []byte(`{"volume_id"`)) {
 		t.Fatalf("setup: HEAD bytes %s", b)
 	}
-	newer := append([]byte(`{"version":1,`), b[1:]...)
-	newer = bytes.Replace(newer, []byte(`}`), []byte(`,"current_bytes":10}`), 1)
-	newer = append(newer[:len(newer)-1], []byte(`,"ext":{"later":1}}`)...)
+	// A newer HEAD at the top level: the version first, its own fields
+	// after the v1.0 ones.
+	newer := append([]byte(`{"version":1,`), b[1:len(b)-1]...)
+	newer = append(newer, []byte(`,"current_bytes":10,"ext":{"later":1}}`)...)
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal(newer, &top); err != nil || top["current_bytes"] == nil || top["ext"] == nil || top["version"] == nil {
+		t.Fatalf("setup: the newer HEAD's top-level fields: %v %v", top, err)
+	}
 	_, err = DecodeHead(newer, 1, h.VolumeID)
 	if !errors.Is(err, ErrHeadNewerVersion) || !errors.Is(err, ErrMalformed) {
 		t.Fatalf("a HEAD of a newer version: %v; want ErrHeadNewerVersion, wrapping ErrMalformed", err)
