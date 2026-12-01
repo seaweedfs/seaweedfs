@@ -66,7 +66,8 @@ func TestFilledChunksAreFirstCutCandidatesAfterARestart(t *testing.T) {
 	l2.stMu.Unlock()
 	unknown := 0
 	s2.mu.RLock()
-	for _, e := range s2.v3.mapEntries {
+	for entryIndex := 0; entryIndex < s2.v3.mapEntries.len(); entryIndex++ {
+		e := s2.v3.mapEntries.at(entryIndex)
 		if e.Unknown {
 			unknown++
 		}

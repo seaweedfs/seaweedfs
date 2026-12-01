@@ -19,11 +19,11 @@ func TestMapPublicationV3_BindValidatesBothSlotDependencies(t *testing.T) {
 			if _, err := x.h.pub.publishMapV3(&x.h.storeMu, nil, next, func(n *descriptorV3) error { n.CheckpointLSN = 110; return nil }); err != nil {
 				t.Fatal(err)
 			}
-			if next.candidate.refs[0].Offset == x.initial.refs[0].Offset {
+			if next.candidate.refs.at(int(0)).Offset == x.initial.refs.at(int(0)).Offset {
 				t.Fatal("control requires disjoint old/new pages")
 			}
 			if corrupt {
-				if _, err := x.m.fd.WriteAt([]byte{0xff}, int64(x.initial.refs[0].Offset)+64); err != nil {
+				if _, err := x.m.fd.WriteAt([]byte{0xff}, int64(x.initial.refs.at(int(0)).Offset)+64); err != nil {
 					t.Fatal(err)
 				}
 				if err := x.m.fd.Sync(); err != nil {

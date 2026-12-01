@@ -77,7 +77,8 @@ func MapCoverageV3Test(s *WALStore) (covered uint64, allUnknown bool) {
 	s.v3.pub.descMu.Lock()
 	defer s.v3.pub.descMu.Unlock()
 	allUnknown = true
-	for _, e := range s.v3.pub.mapCurrent.entries {
+	for i := 0; i < s.v3.pub.mapCurrent.entries.len(); i++ {
+		e := s.v3.pub.mapCurrent.entries.at(i)
 		if !e.Unknown {
 			allUnknown = false
 		}

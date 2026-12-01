@@ -34,7 +34,7 @@ func DroppedSuffixBirthStoreForTest(t *testing.T, remote ChunkRemote) *WALStore 
 		t.Fatal(err)
 	}
 	d := s.v3.pub.current()
-	if e := prepared.candidate.entries[0]; e.LSN != 3 || d.CheckpointLSN != 1 || d.W != 1 {
+	if e := prepared.candidate.entries.at(int(0)); e.LSN != 3 || d.CheckpointLSN != 1 || d.W != 1 {
 		t.Fatalf("setup entry%+v cp%d W%d", e, d.CheckpointLSN, d.W)
 	}
 	if _, err := s.v3.pub.publishMapV3(&s.mu, nil, prepared, nil); err != nil {
@@ -61,7 +61,7 @@ func DroppedSuffixBirthStoreForTest(t *testing.T, remote ChunkRemote) *WALStore 
 		return r
 	}
 	r := reopen()
-	if r.NextLSN() != 2 || r.v3.mapEntries[0].LSN != 3 {
+	if r.NextLSN() != 2 || r.v3.mapEntries.at(int(0)).LSN != 3 {
 		t.Fatal("missing conservative maximum after dropped suffix")
 	}
 	if n, err := r.Write(1, blk(0xB2)); err != nil || n != 2 {
@@ -75,7 +75,7 @@ func DroppedSuffixBirthStoreForTest(t *testing.T, remote ChunkRemote) *WALStore 
 	r.closed = true
 	r.mu.Unlock()
 	r2 := reopen()
-	if e := r2.v3.mapEntries[0]; e.LSN != 3 || !e.Unknown || r2.NextLSN() != 3 || !bytes.Equal(readV3(t, r2, 1), blk(0xB2)) {
+	if e := r2.v3.mapEntries.at(int(0)); e.LSN != 3 || !e.Unknown || r2.NextLSN() != 3 || !bytes.Equal(readV3(t, r2, 1), blk(0xB2)) {
 		t.Fatalf("recovered reused image: entry%+v next%d", e, r2.NextLSN())
 	}
 	return r2

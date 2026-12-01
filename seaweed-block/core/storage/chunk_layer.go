@@ -485,7 +485,7 @@ func (l *chunkLayerImpl) noteMutation(lba, lsn uint64) {
 			var cov func() string
 			if sh.v11 && lsn != 0 {
 				// Under s.mu (the write's insert): the bits it just marked.
-				cov = func() string { return localBitsArg(l.s.v3.mapEntries[idx].Local) }
+				cov = func() string { return localBitsArg(l.s.v3.mapEntries.at(int(idx)).Local) }
 			}
 			sh.write(idx, lsn, func() { l.chunkMut[idx].Add(1) }, cov)
 			return
@@ -531,7 +531,8 @@ func (l *chunkLayerImpl) recoveredLocked(sh *chunkRecordShadow) {
 	for idx := range wal {
 		changed[idx] = true
 	}
-	for idx, e := range l.s.v3.mapEntries {
+	for idx := 0; idx < l.s.v3.mapEntries.len(); idx++ {
+		e := l.s.v3.mapEntries.at(idx)
 		if e.LSN > base {
 			changed[uint64(idx)] = true
 		}
@@ -610,7 +611,8 @@ func (l *chunkLayerImpl) captureCandidates() map[uint64]bool {
 		l.addOwnCandidatesLocked(out)
 		l.stMu.Unlock()
 		l.s.mu.RLock()
-		for idx, e := range l.s.v3.mapEntries {
+		for idx := 0; idx < l.s.v3.mapEntries.len(); idx++ {
+			e := l.s.v3.mapEntries.at(idx)
 			i := uint64(idx)
 			if !absent[i] && ((e.Unknown && !filled[i]) || e.LSN > base) {
 				out[i] = true
@@ -2078,7 +2080,7 @@ func (l *chunkLayerImpl) stage(ctx context.Context, st *chunkCutStats, spillCap 
 		l.s.mu.RLock()
 
 		for idx := range need {
-			recent[idx] = l.s.v3.mapEntries[idx].LSN
+			recent[idx] = l.s.v3.mapEntries.at(int(idx)).LSN
 		}
 
 		l.s.mu.RUnlock()

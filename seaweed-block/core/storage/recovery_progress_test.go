@@ -27,8 +27,8 @@ func TestRecoveryCancellationKeepsLiveGeometryAndCanRetry(t *testing.T) {
 	if _, err := s.RecoverContext(ctx); !errors.Is(err, context.Canceled) {
 		t.Fatalf("cancel: %v", err)
 	}
-	if len(s.v3.mapEntries) != 2048 {
-		t.Fatalf("interrupted recovery published %d entries, want 2048", len(s.v3.mapEntries))
+	if s.v3.mapEntries.len() != 2048 {
+		t.Fatalf("interrupted recovery published %d entries, want 2048", s.v3.mapEntries.len())
 	}
 	got, err := s.Read(1500)
 	if err != nil || !bytes.Equal(got, blk(byte(1500%256))) {

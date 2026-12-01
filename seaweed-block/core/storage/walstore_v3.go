@@ -33,8 +33,8 @@ type walStoreV3State struct {
 	pub               *descriptorPublisherV3
 	w                 *walWriterV3
 	ownedMap          *chunkLSNMapV3
-	coverageRecovered bool              // store.mu; derived from the last completed Recover
-	mapEntries        []chunkLSNEntryV3 // guarded by WALStore.mu; UNKNOWN is never cleared here
+	coverageRecovered bool           // store.mu; derived from the last completed Recover
+	mapEntries        liveMapEntries // guarded by WALStore.mu; UNKNOWN is never cleared here
 	mapProof          *mapProofEpochV3
 
 	appended atomic.Uint64 // highest LSN pwritten to the WAL
@@ -485,7 +485,7 @@ func openWALStoreV3File(path string, f *os.File, requireMap bool, opts WALStoreO
 			}
 			openProgress.finish()
 			v.ownedMap = ownedMap
-			v.mapEntries, err = copyRecoveryMapPhase(progressCtx, RecoveryOpenCopy, nil, mapCurrent.entries)
+			v.mapEntries, err = v.mapEntries.recover(progressCtx, RecoveryOpenCopy, mapCurrent.entries)
 			if err != nil {
 				return err
 			}
@@ -650,7 +650,8 @@ func (s *WALStore) recoverV3(ctx context.Context) (uint64, error) {
 	if v.ownedMap != nil {
 		v.pub.descMu.Lock()
 		if v.pub.mapCurrent.formatID() == mapFormatIDCoverage {
-			for index, entry := range v.pub.mapCurrent.entries {
+			for index := 0; index < v.pub.mapCurrent.entries.len(); index++ {
+				entry := v.pub.mapCurrent.entries.at(index)
 				if index%256 == 0 {
 					if err := ctx.Err(); err != nil {
 						v.pub.descMu.Unlock()
@@ -664,7 +665,7 @@ func (s *WALStore) recoverV3(ctx context.Context) (uint64, error) {
 			}
 		}
 		var err error
-		v.mapEntries, err = copyRecoveryMap(ctx, v.mapEntries, v.pub.mapCurrent.entries)
+		v.mapEntries, err = v.mapEntries.recover(ctx, RecoveryMap, v.pub.mapCurrent.entries)
 		v.pub.descMu.Unlock()
 		if err != nil {
 			return 0, err

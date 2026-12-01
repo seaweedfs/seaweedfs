@@ -30,12 +30,12 @@ func (l *chunkLayerImpl) freshKnownZeroCandidates(head chunkHead) map[uint64]uin
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	out := map[uint64]uint64{}
-	for idx := uint64(0); idx < l.numChunks && idx < uint64(len(s.v3.mapEntries)); idx++ {
+	for idx := uint64(0); idx < l.numChunks && idx < uint64(s.v3.mapEntries.len()); idx++ {
 		l.attachProgress.add(1) // attach only (its one caller): every inspected entry, candidate or not
 		if _, named := head.Chunks[idx]; named {
 			continue
 		}
-		if e := s.v3.mapEntries[idx]; e.LSN != 0 || !e.Unknown {
+		if e := s.v3.mapEntries.at(int(idx)); e.LSN != 0 || !e.Unknown {
 			continue
 		}
 		out[idx] = l.chunkVersion(idx)
@@ -63,7 +63,7 @@ func (l *chunkLayerImpl) ApplyFreshKnownZero() {
 	s.mu.RLock()
 	certified := 0
 	for idx := range tokens {
-		if idx < uint64(len(s.v3.mapEntries)) && !s.v3.mapEntries[idx].Unknown {
+		if idx < uint64(s.v3.mapEntries.len()) && !s.v3.mapEntries.at(int(idx)).Unknown {
 			certified++
 		}
 	}

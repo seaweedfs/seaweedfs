@@ -1,5 +1,10 @@
 package storage
 
+import (
+	"fmt"
+	"time"
+)
+
 // Actual owned-map checkpoint path, still dark until the single activation.
 // capture/lifecycle admission remains with the existing caller; preparation
 // performs no I/O under store/descriptor/leader locks. Publication uses the
@@ -16,7 +21,8 @@ func (s *WALStore) recordMapWriteV3(lba, lsn uint64) {
 	if v.ownedMap == nil {
 		return
 	}
-	e := &v.mapEntries[lba/v.ownedMap.chunkBlocks]
+	index := int(lba / v.ownedMap.chunkBlocks)
+	e := v.mapEntries.at(index)
 	if lsn <= e.LSN {
 		e.Unknown = true
 	}
@@ -27,6 +33,7 @@ func (s *WALStore) recordMapWriteV3(lba, lsn uint64) {
 		count := min(cb, s.sb.VolumeSize/uint64(s.sb.BlockSize)-start)
 		e.Local = e.Local.mark(lba%cb, count)
 	}
+	v.mapEntries.set(index, e)
 }
 
 // Recover may scan retained records already represented by the durable bitmap.
@@ -38,35 +45,59 @@ func (s *WALStore) recordMapReplayV3(lba, lsn uint64) {
 		return
 	}
 	index := lba / v.ownedMap.chunkBlocks
-	prior := v.mapEntries[index].Local
-	baseline := v.pub.mapCurrent.entries[index].LSN
+	prior := v.mapEntries.at(int(index)).Local
+	baseline := v.pub.mapCurrent.entries.at(int(index)).LSN
 	s.recordMapWriteV3(lba, lsn)
 	if lsn <= baseline {
-		v.mapEntries[index].Local = prior
+		e := v.mapEntries.at(int(index))
+		e.Local = prior
+		v.mapEntries.set(int(index), e)
 	}
 }
 
-func (s *WALStore) prepareOwnedMapCheckpointV3(cp uint64) (*preparedMapPublicationV3, error) {
+func (s *WALStore) prepareOwnedMapCheckpointV3(cp uint64) (prepared *preparedMapPublicationV3, err error) {
+	phases := MapCheckpointPhases{}
+	captureStart := time.Now()
+	defer func() {
+		if prepared != nil {
+			phases.ComparedEntryPages = prepared.candidate.phases.ComparedEntryPages
+			phases.WrittenPages = prepared.candidate.phases.WrittenPages
+			prepared.candidate.phases = phases
+		}
+		if s.v3.ownedMap != nil {
+			s.v3.ownedMap.recordCheckpointPhases(phases, err)
+		}
+	}()
+
 	v := s.v3
-	s.mu.RLock()
+	s.mu.Lock()
 	if err := s.stickyIOFault(); err != nil {
-		s.mu.RUnlock()
+		s.mu.Unlock()
 		return nil, err
 	}
 	v.pub.descMu.Lock()
 	prior, domain := v.pub.mapCurrent, v.pub.mapDomain
 	if prior == nil || prior.owner != v.ownedMap || domain != v.mapProof {
 		v.pub.descMu.Unlock()
-		s.mu.RUnlock()
+		s.mu.Unlock()
 		return nil, mapCoverageRefusal("map_binding_changed")
+	}
+	// The legacy flat-root cost is bounded by its released geometry. The
+	// initial all-Unknown creation root remains valid; later large-store map
+	// publications require the modeled first-attach coverage upgrade.
+	if prior.formatID() == mapFormatIDV1 && s.sb.VolumeSize > 256<<30 {
+		v.pub.descMu.Unlock()
+		s.mu.Unlock()
+		return nil, fmt.Errorf("%w: volume above 256 GiB requires the first-attach coverage upgrade before a map checkpoint", ErrChunkCoverageUnavailable)
 	}
 	proof := domain.snapshotV3()
 	// Entries may already contain LSNs above cp or W from earlier appends: max-LSN
 	// entries are monotone and idempotent under retained-suffix replay.
-	entries := append([]chunkLSNEntryV3(nil), v.mapEntries...)
+	entries := v.mapEntries.capture()
 	walHead := s.walHead
 	v.pub.descMu.Unlock()
-	s.mu.RUnlock()
+	s.mu.Unlock()
+	phases.CaptureNs = time.Since(captureStart).Nanoseconds()
 	// Capture bitmap entries before the data sync. A fill or append may have
 	// arrived after the flusher's earlier sync; publishing that bit first could
 	// make an unwritten extent authoritative after a crash.
@@ -75,15 +106,23 @@ func (s *WALStore) prepareOwnedMapCheckpointV3(cp uint64) (*preparedMapPublicati
 		// WAL prefix durable before any map page can name those bits. This is
 		// the WAL leaf, not Sync: preparation may run on the flusher itself.
 		if walHead > v.wack.Load() {
-			if err := s.syncFile(nil, s.syncWALFile); err != nil {
+			syncStart := time.Now()
+			syncErr := s.syncFile(nil, s.syncWALFile)
+			phases.WALSyncNs = time.Since(syncStart).Nanoseconds()
+			if err := syncErr; err != nil {
 				return nil, err
 			}
 		}
-		if err := s.syncFile(nil, s.fd.Sync); err != nil {
+		syncStart := time.Now()
+		syncErr := s.syncFile(nil, s.fd.Sync)
+		phases.ExtentSyncNs = time.Since(syncStart).Nanoseconds()
+		if err := syncErr; err != nil {
 			return nil, err
 		}
 	}
-	c, err := v.ownedMap.prepareNextV3(cp, entries, prior)
+	prepareStart := time.Now()
+	c, err := v.ownedMap.prepareNextEntriesV3(cp, entries, prior)
+	phases.PrepareNs = time.Since(prepareStart).Nanoseconds()
 	if err != nil {
 		return nil, err
 	}
@@ -91,7 +130,7 @@ func (s *WALStore) prepareOwnedMapCheckpointV3(cp uint64) (*preparedMapPublicati
 		v.ownedMap.abandonCandidateV3(c) // prepared but never publishable
 		return nil, mapCoverageRefusal("proof_changed_during_prepare")
 	}
-	return &preparedMapPublicationV3{candidate: c, proof: proof}, nil
+	return &preparedMapPublicationV3{candidate: c, proof: proof, entryCapturePages: entries.visitedPages}, nil
 }
 
 func (s *WALStore) persistOwnedMapCheckpointV3(highestLSN, recoveryGen uint64) error {

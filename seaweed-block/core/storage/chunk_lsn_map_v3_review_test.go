@@ -38,20 +38,20 @@ func TestChunkLSNMapV3_WholePageHashIsNotBodyDigest(t *testing.T) {
 		t.Fatal(err)
 	}
 	page := make([]byte, 4096)
-	if _, err = m.fd.ReadAt(page, int64(c.refs[0].Offset)); err != nil {
+	if _, err = m.fd.ReadAt(page, int64(c.refs.at(int(0)).Offset)); err != nil {
 		t.Fatal(err)
 	}
 	// Deliberately wrong: SHA-256 of all 4096 bytes, including the embedded hash,
 	// instead of the domain-separated 4064-byte body required by the byte contract.
 	whole := sha256.Sum256(page)
-	if whole == c.refs[0].Hash {
+	if whole == c.refs.at(int(0)).Hash {
 		t.Fatal("whole-page digest unexpectedly matches body digest")
 	}
 	copy(page[4064:], whole[:])
-	if _, err = m.fd.WriteAt(page, int64(c.refs[0].Offset)); err != nil {
+	if _, err = m.fd.WriteAt(page, int64(c.refs.at(int(0)).Offset)); err != nil {
 		t.Fatal(err)
 	}
-	root, err := encodeMapRootV3(d, 1, 1, 7, []mapPageRefV3{{Offset: c.refs[0].Offset, Hash: whole}})
+	root, err := encodeMapRootV3(d, 1, 1, 7, []mapPageRefV3{{Offset: c.refs.at(int(0)).Offset, Hash: whole}})
 	if err != nil {
 		t.Fatal(err)
 	}

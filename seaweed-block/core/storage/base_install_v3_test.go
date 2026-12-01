@@ -422,12 +422,12 @@ func TestBaseInstallV3CompletePersistsTheMapUnknownOfBaseWrites(t *testing.T) {
 	s.DisableAutoFlushForRecoveryTest()
 	writeSynced(t, s, 1, 1)
 	s.mu.Lock()
-	s.v3.mapEntries[2] = chunkLSNEntryV3{}
+	s.v3.mapEntries.set(2, chunkLSNEntryV3{})
 	s.mu.Unlock()
 	if err := s.flusher.flushOnceInternal(false); err != nil {
 		t.Fatal(err)
 	}
-	if e := s.v3.pub.mapCurrent.entries[2]; e.Unknown {
+	if e := s.v3.pub.mapCurrent.entries.at(int(2)); e.Unknown {
 		t.Fatal("setup: chunk 2 is not clean in the durable root")
 	}
 	h := beginV3(t, s, 1, idA)
@@ -447,7 +447,7 @@ func TestBaseInstallV3CompletePersistsTheMapUnknownOfBaseWrites(t *testing.T) {
 	if st := r.v3.pub.current().BaseState; st != BaseInstalled {
 		t.Fatalf("reopen state %d, want installed", st)
 	}
-	if e := r.v3.pub.mapCurrent.entries[2]; !e.Unknown {
+	if e := r.v3.pub.mapCurrent.entries.at(int(2)); !e.Unknown {
 		t.Fatal("chunk 2 reopened clean: the BASE write's UNKNOWN was lost at complete")
 	}
 }

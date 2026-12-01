@@ -10,7 +10,7 @@ func (l *chunkLayerImpl) chunkRecency(candidates map[uint64]bool, frontier uint6
 	l.s.mu.RLock()
 	defer l.s.mu.RUnlock()
 	for idx := range candidates {
-		out[idx] = min(l.s.v3.mapEntries[idx].LSN, frontier)
+		out[idx] = min(l.s.v3.mapEntries.at(int(idx)).LSN, frontier)
 	}
 	return out
 }

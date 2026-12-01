@@ -58,13 +58,13 @@ type chunkCoverageSnapshot struct {
 }
 
 func (v chunkCoverageSnapshot) Coverage(chunk uint64) (LocalCoverage, uint64, error) {
-	return coverageObservation(v.entries, chunk, v.position)
+	return coverageObservation(flatMapEntries(v.entries), chunk, v.position)
 }
-func coverageObservation(entries []chunkLSNEntryV3, chunk, position uint64) (LocalCoverage, uint64, error) {
-	if chunk >= uint64(len(entries)) {
+func coverageObservation(entries mapEntryReader, chunk, position uint64) (LocalCoverage, uint64, error) {
+	if chunk >= uint64(entries.len()) {
 		return CoverageNone, 0, fmt.Errorf("storage: chunk %d out of range", chunk)
 	}
-	e := entries[chunk]
+	e := entries.at(int(chunk))
 	if e.LSN > position {
 		return CoverageNone, 0, mapCoverageRefusal("coverage_position_ahead_of_recovery")
 	}
@@ -161,7 +161,7 @@ func (s *WALStore) InitializeChunkCoverage(ctx context.Context, epoch uint64, se
 		return fmt.Errorf("%w: initialize coverage after recovery and Sync", ErrMapCoverageStale)
 	}
 	if current.MapFormatID == mapFormatIDCoverage && current.LocalWorkEpoch == epoch {
-		view := chunkCoverageSnapshot{entries: append([]chunkLSNEntryV3(nil), v.mapEntries...), position: position}
+		view := chunkCoverageSnapshot{entries: v.mapEntries.all(), position: position}
 		s.mu.RUnlock()
 		if err := preparePages(view); err != nil {
 			return err
@@ -178,7 +178,7 @@ func (s *WALStore) InitializeChunkCoverage(ctx context.Context, epoch uint64, se
 		}
 		return s.finishCoverageFenceLocked(epoch)
 	}
-	entries := append([]chunkLSNEntryV3(nil), v.mapEntries...)
+	entries := v.mapEntries.all()
 	v.pub.descMu.Lock()
 	prior, domain := v.pub.mapCurrent, v.pub.mapDomain
 	proof := domain.snapshotV3()
@@ -249,7 +249,7 @@ func (s *WALStore) InitializeChunkCoverage(ctx context.Context, epoch uint64, se
 	if err != nil {
 		return err
 	}
-	v.mapEntries = entries
+	v.mapEntries = newLiveMapEntries(entries, candidate.entries)
 	return s.finishCoverageFenceLocked(epoch)
 }
 

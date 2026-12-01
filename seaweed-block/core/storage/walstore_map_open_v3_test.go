@@ -50,7 +50,7 @@ func TestWALStoreV3_OpenRequiresBothMapGenerations(t *testing.T) {
 				t.Fatal(err)
 			}
 			if fault == "fallback_page" {
-				if _, err = m.fd.WriteAt([]byte{0xff}, int64(old.refs[0].Offset)+64); err != nil {
+				if _, err = m.fd.WriteAt([]byte{0xff}, int64(old.refs.at(int(0)).Offset)+64); err != nil {
 					t.Fatal(err)
 				}
 				if err = m.fd.Sync(); err != nil {

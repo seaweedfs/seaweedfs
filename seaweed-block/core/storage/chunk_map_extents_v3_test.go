@@ -122,8 +122,8 @@ func TestChunkMapExtentsV3CrashBeforePublicationOfAReusedExtent(t *testing.T) {
 		t.Fatalf("reopen of the selected slot after the crash: %v", err)
 	}
 	defer r.Close()
-	if rc.entries[0].LSN != 100+cur.generation {
-		t.Fatalf("selected slot reads LSN %d", rc.entries[0].LSN)
+	if rc.entries.at(int(0)).LSN != 100+cur.generation {
+		t.Fatalf("selected slot reads LSN %d", rc.entries.at(int(0)).LSN)
 	}
 	if _, _, err := readChunkLSNMapV3(r.fd, prev.descriptor(d), 1); err != nil {
 		t.Fatalf("fallback after the crash: %v", err)
@@ -335,8 +335,8 @@ func TestChunkMapExtentsV3TruncationFaultKeepsTheSlotRoots(t *testing.T) {
 		t.Fatalf("reopen after the truncation fault: %v", err)
 	}
 	defer r.Close()
-	if rc.entries[0].LSN != 100+next.generation {
-		t.Fatalf("selected root reads LSN %d", rc.entries[0].LSN)
+	if rc.entries.at(int(0)).LSN != 100+next.generation {
+		t.Fatalf("selected root reads LSN %d", rc.entries.at(int(0)).LSN)
 	}
 	if _, _, err := readChunkLSNMapV3(r.fd, low.descriptor(d), 1); err != nil {
 		t.Fatalf("fallback after the truncation fault: %v", err)
@@ -364,7 +364,7 @@ func TestChunkMapExtentsV3UncertainCandidateStaysPinned(t *testing.T) {
 	m := s.v3.ownedMap
 	unc := prepared.candidate
 	for i := 0; i < 5; i++ { // admitted prepares after the failure
-		if _, err := m.prepareNextV3(cp, append([]chunkLSNEntryV3(nil), s.v3.mapEntries...), unc); err != nil {
+		if _, err := m.prepareNextV3(cp, s.v3.mapEntries.all(), unc); err != nil {
 			t.Fatalf("admitted prepare %d: %v", i, err)
 		}
 	}
@@ -440,7 +440,7 @@ func TestChunkMapExtentsV3ProofStalePreparesStayBounded(t *testing.T) {
 	g := s.v3.pub.current().MapGeneration
 	for i := 0; i < 150; i++ {
 		g += 1000
-		entries := append([]chunkLSNEntryV3(nil), s.v3.mapEntries...)
+		entries := s.v3.mapEntries.all()
 		_, err := prepareMapPublicationV3(m, s.v3.mapProof, g, cp, entries, nil)
 		var reason mapCoverageRefusal
 		if !errors.Is(err, ErrMapCoverageStale) || !errors.As(err, &reason) || reason != "proof_changed_during_prepare" {
@@ -494,7 +494,7 @@ func TestChunkMapExtentsV3DurableButRefusedPublicationStaysPinned(t *testing.T) 
 	s.v3.pub.io.fsync = orig
 	m := s.v3.ownedMap
 	for i := 0; i < 10; i++ { // an already admitted preparer keeps going
-		entries := append([]chunkLSNEntryV3(nil), s.v3.mapEntries...)
+		entries := s.v3.mapEntries.all()
 		entries[0].LSN += uint64(i + 1)
 		if _, err := m.prepareNextV3(cp, entries, prepared.candidate); err != nil {
 			t.Fatalf("admitted prepare %d: %v", i, err)
@@ -536,7 +536,7 @@ func TestChunkMapExtentsV3ReleasedPriorIsRefused(t *testing.T) {
 	if err == nil {
 		_, _, openErr := openChunkLSNMapV3(path, c3.descriptor(d), m.chunkBlocks)
 		t.Fatalf("prepare from a released prior succeeded: page ref %d reused, root at %d; opening the candidate: %v",
-			c3.refs[0].Offset, c3.rootOffset, openErr)
+			c3.refs.at(int(0)).Offset, c3.rootOffset, openErr)
 	}
 	if !errors.Is(err, ErrMapCoverageStale) {
 		t.Fatalf("prepare from a released prior: %v, want a map coverage refusal", err)
@@ -582,7 +582,7 @@ func TestChunkMapExtentsV3ReleasedPriorIsRefusedInsideThePrepare(t *testing.T) {
 	if err == nil {
 		_, _, openErr := openChunkLSNMapV3(path, c3.descriptor(d), m.chunkBlocks)
 		t.Fatalf("prepare whose prior was released before its snapshot succeeded: page ref %d, root at %d; opening the candidate: %v",
-			c3.refs[0].Offset, c3.rootOffset, openErr)
+			c3.refs.at(int(0)).Offset, c3.rootOffset, openErr)
 	}
 	if !errors.Is(err, ErrMapCoverageStale) || m.failed != nil {
 		t.Fatalf("refusal %v, latched %v: want a non-latching map coverage refusal", err, m.failed)
@@ -608,8 +608,8 @@ func TestChunkMapExtentsV3InFlightCandidatePinsItsReusedPages(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c3.refs[0] != c1.refs[0] {
-		t.Fatalf("setup: c3 page ref %+v, want c1's reused %+v", c3.refs[0], c1.refs[0])
+	if c3.refs.at(int(0)) != c1.refs.at(int(0)) {
+		t.Fatalf("setup: c3 page ref %+v, want c1's reused %+v", c3.refs.at(int(0)), c1.refs.at(int(0)))
 	}
 	publishV3(m, d, c2, c1)
 	publishV3(m, d, c2, c2) // c1 released; c3 (gen 3 > current 2) still in flight

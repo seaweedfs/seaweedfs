@@ -95,7 +95,7 @@ func TestWALStoreProductionCreateOptions(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer s.Close()
-	if s.v3.pub.current().WMode != WModeStrict || s.v3.ownedMap.chunkBlocks != 4 || len(s.v3.mapEntries) != 16 {
+	if s.v3.pub.current().WMode != WModeStrict || s.v3.ownedMap.chunkBlocks != 4 || s.v3.mapEntries.len() != 16 {
 		t.Fatal("production create lost the strict mode or map geometry option")
 	}
 }

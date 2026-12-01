@@ -81,7 +81,7 @@ func checkLocalBits(t *testing.T, s *WALStore) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	for c := uint64(0); c < 16; c++ {
-		e := s.v3.mapEntries[c]
+		e := s.v3.mapEntries.at(int(c))
 		if e.Local == nil {
 			t.Fatalf("chunk %d has no bitmap", c)
 		}
