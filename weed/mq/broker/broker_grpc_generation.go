@@ -30,10 +30,13 @@ func (b *MessageQueueBroker) EndPartitionGeneration(ctx context.Context, req *mq
 		// a new pair is picked from the brokers it has heard from, so wait until all have reconnected
 		return nil, status.Error(codes.Unavailable, "broker balancer is still settling")
 	}
-	b.topicConfLock.Lock()
-	defer b.topicConfLock.Unlock()
+	ctx, unlock, err := b.lockTopicConf(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 	t := topic.FromPbTopic(req.Topic)
-	conf, err := b.fca.ReadTopicConfFromFiler(t)
+	conf, err := b.fca.ReadTopicConfFromFiler(ctx, t)
 	if err != nil {
 		return nil, fmt.Errorf("read topic %s: %w", t, err)
 	}
@@ -46,7 +49,7 @@ func (b *MessageQueueBroker) EndPartitionGeneration(ctx context.Context, req *mq
 		}
 		previousLeader, previousFollower := assignment.LeaderBroker, assignment.FollowerBroker
 		pub_balancer.ReassignPartition(b.PubBalancer.Brokers, assignment)
-		if err := b.fca.SaveTopicConfToFiler(t, conf); err != nil {
+		if err := b.fca.SaveTopicConfToFiler(ctx, t, conf); err != nil {
 			return nil, fmt.Errorf("save topic %s: %w", t, err)
 		}
 		b.invalidateTopicCache(t)

@@ -36,17 +36,20 @@ func (b *MessageQueueBroker) ConfigureTopic(ctx context.Context, request *mq_pb.
 		}
 	}
 
-	b.topicConfLock.Lock()
-	defer b.topicConfLock.Unlock()
+	ctx, unlock, err := b.lockTopicConf(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 	t := topic.FromPbTopic(request.Topic)
 	var readErr, assignErr error
-	resp, readErr = b.fca.ReadTopicConfFromFiler(t)
+	resp, readErr = b.fca.ReadTopicConfFromFiler(ctx, t)
 	if readErr != nil {
 		glog.V(0).Infof("read topic %s conf: %v", request.Topic, readErr)
 	}
 
 	if resp != nil {
-		assignErr = b.ensureTopicActiveAssignments(t, resp)
+		assignErr = b.ensureTopicActiveAssignments(ctx, t, resp)
 		// no need to assign directly.
 		// The added or updated assignees will read from filer directly.
 		// The gone assignees will die by themselves.
@@ -84,7 +87,7 @@ func (b *MessageQueueBroker) ConfigureTopic(ctx context.Context, request *mq_pb.
 			resp.Retention = request.Retention
 		}
 
-		if err := b.fca.SaveTopicConfToFiler(t, resp); err != nil {
+		if err := b.fca.SaveTopicConfToFiler(ctx, t, resp); err != nil {
 			return nil, fmt.Errorf("update topic conf: %w", err)
 		}
 
@@ -125,7 +128,7 @@ func (b *MessageQueueBroker) ConfigureTopic(ctx context.Context, request *mq_pb.
 	}
 
 	// save the topic configuration on filer
-	if err := b.fca.SaveTopicConfToFiler(t, resp); err != nil {
+	if err := b.fca.SaveTopicConfToFiler(ctx, t, resp); err != nil {
 		return nil, fmt.Errorf("configure topic: %w", err)
 	}
 

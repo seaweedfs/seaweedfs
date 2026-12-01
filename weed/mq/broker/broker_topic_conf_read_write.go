@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
@@ -13,7 +14,45 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/mq_pb"
+	"google.golang.org/grpc/status"
 )
+
+// topicConfTimeout bounds the filer and broker calls made while holding topicConfLock.
+const topicConfTimeout = 30 * time.Second
+
+// topicConfMutex is a mutex whose wait ends with the waiter's context, so a
+// holder stuck on the filer does not stall every caller queued behind it.
+type topicConfMutex struct {
+	once sync.Once
+	held chan struct{}
+}
+
+func (m *topicConfMutex) lock(ctx context.Context) error {
+	m.once.Do(func() { m.held = make(chan struct{}, 1) })
+	select {
+	case m.held <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (m *topicConfMutex) unlock() {
+	<-m.held
+}
+
+// lockTopicConf takes topicConfLock unless ctx ends first. The context it returns
+// bounds the calls made while holding the lock; unlock cancels it.
+func (b *MessageQueueBroker) lockTopicConf(ctx context.Context) (context.Context, func(), error) {
+	if err := b.topicConfLock.lock(ctx); err != nil {
+		return nil, nil, status.FromContextError(err).Err()
+	}
+	ctx, cancel := context.WithTimeout(ctx, topicConfTimeout)
+	return ctx, func() {
+		cancel()
+		b.topicConfLock.unlock()
+	}, nil
+}
 
 func (b *MessageQueueBroker) GetOrGenerateLocalPartition(t topic.Topic, partition topic.Partition) (localTopicPartition *topic.LocalPartition, getOrGenError error) {
 	// get or generate a local partition using cached topic config
@@ -71,9 +110,12 @@ func (b *MessageQueueBroker) getTopicConfFromCache(t topic.Topic) (*mq_pb.Config
 
 	// Cache miss or expired - read from filer
 	glog.V(4).Infof("Topic cache MISS for %s, reading from filer", topicKey)
-	b.topicConfLock.Lock()
-	defer b.topicConfLock.Unlock()
-	conf, readConfErr := b.fca.ReadTopicConfFromFiler(t)
+	ctx, unlock, err := b.lockTopicConf(context.Background())
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+	conf, readConfErr := b.fca.ReadTopicConfFromFiler(ctx, t)
 
 	if readConfErr != nil {
 		// Only negative-cache when the filer definitively reports topic.conf is
@@ -101,7 +143,7 @@ func (b *MessageQueueBroker) getTopicConfFromCache(t topic.Topic) (*mq_pb.Config
 	if hasChanges {
 		glog.V(0).Infof("topic %v partition assignments updated due to broker changes", t)
 		// Save updated assignments to filer immediately to ensure persistence
-		if err := b.fca.SaveTopicConfToFiler(t, conf); err != nil {
+		if err := b.fca.SaveTopicConfToFiler(ctx, t, conf); err != nil {
 			glog.Errorf("failed to save updated topic config for %s: %v", topicKey, err)
 			// Don't cache on error - let next request retry
 			return conf, err
@@ -219,12 +261,12 @@ func (b *MessageQueueBroker) ensureTopicActiveAssignmentsUnsafe(t topic.Topic, c
 	return hasChanges
 }
 
-func (b *MessageQueueBroker) ensureTopicActiveAssignments(t topic.Topic, conf *mq_pb.ConfigureTopicResponse) (err error) {
+func (b *MessageQueueBroker) ensureTopicActiveAssignments(ctx context.Context, t topic.Topic, conf *mq_pb.ConfigureTopicResponse) (err error) {
 	// Validate and save if needed
 	hasChanges := b.ensureTopicActiveAssignmentsUnsafe(t, conf)
 	if hasChanges {
 		glog.V(0).Infof("topic %v partition updated assignments: %v", t, conf.BrokerPartitionAssignments)
-		if err = b.fca.SaveTopicConfToFiler(t, conf); err != nil {
+		if err = b.fca.SaveTopicConfToFiler(ctx, t, conf); err != nil {
 			return err
 		}
 	}

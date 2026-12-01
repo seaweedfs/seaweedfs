@@ -1,6 +1,7 @@
 package filer_client
 
 import (
+	"context"
 	"fmt"
 	"math/rand"
 	"sync"
@@ -170,22 +171,22 @@ func (fca *FilerClientAccessor) withMultipleFilers(streamingMode bool, fn func(f
 	return fmt.Errorf("all filer connections failed, last error: %v", lastErr)
 }
 
-func (fca *FilerClientAccessor) SaveTopicConfToFiler(t topic.Topic, conf *mq_pb.ConfigureTopicResponse) error {
+func (fca *FilerClientAccessor) SaveTopicConfToFiler(ctx context.Context, t topic.Topic, conf *mq_pb.ConfigureTopicResponse) error {
 
 	glog.V(0).Infof("save conf for topic %v to filer", t)
 
 	// save the topic configuration on filer
 	return fca.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
-		return t.WriteConfFile(client, conf)
+		return t.WriteConfFile(ctx, client, conf)
 	})
 }
 
-func (fca *FilerClientAccessor) ReadTopicConfFromFiler(t topic.Topic) (conf *mq_pb.ConfigureTopicResponse, err error) {
+func (fca *FilerClientAccessor) ReadTopicConfFromFiler(ctx context.Context, t topic.Topic) (conf *mq_pb.ConfigureTopicResponse, err error) {
 
 	glog.V(1).Infof("load conf for topic %v from filer", t)
 
 	if err = fca.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
-		conf, err = t.ReadConfFile(client)
+		conf, _, _, err = t.ReadConfFileWithMetadata(ctx, client)
 		return err
 	}); err != nil {
 		return nil, err
@@ -195,12 +196,12 @@ func (fca *FilerClientAccessor) ReadTopicConfFromFiler(t topic.Topic) (conf *mq_
 }
 
 // ReadTopicConfFromFilerWithMetadata reads topic configuration along with file creation and modification times
-func (fca *FilerClientAccessor) ReadTopicConfFromFilerWithMetadata(t topic.Topic) (conf *mq_pb.ConfigureTopicResponse, createdAtNs, modifiedAtNs int64, err error) {
+func (fca *FilerClientAccessor) ReadTopicConfFromFilerWithMetadata(ctx context.Context, t topic.Topic) (conf *mq_pb.ConfigureTopicResponse, createdAtNs, modifiedAtNs int64, err error) {
 
 	glog.V(1).Infof("load conf with metadata for topic %v from filer", t)
 
 	if err = fca.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
-		conf, createdAtNs, modifiedAtNs, err = t.ReadConfFileWithMetadata(client)
+		conf, createdAtNs, modifiedAtNs, err = t.ReadConfFileWithMetadata(ctx, client)
 		return err
 	}); err != nil {
 		return nil, 0, 0, err

@@ -66,14 +66,14 @@ func (t Topic) ReadConfFile(client filer_pb.SeaweedFilerClient) (*mq_pb.Configur
 }
 
 // ReadConfFileWithMetadata reads the topic configuration and returns it along with file metadata
-func (t Topic) ReadConfFileWithMetadata(client filer_pb.SeaweedFilerClient) (*mq_pb.ConfigureTopicResponse, int64, int64, error) {
+func (t Topic) ReadConfFileWithMetadata(ctx context.Context, client filer_pb.SeaweedFilerClient) (*mq_pb.ConfigureTopicResponse, int64, int64, error) {
 	// Use LookupDirectoryEntry to get both content and metadata
 	request := &filer_pb.LookupDirectoryEntryRequest{
 		Directory: t.Dir(),
 		Name:      filer.TopicConfFile,
 	}
 
-	resp, err := filer_pb.LookupEntry(context.Background(), client, request)
+	resp, err := filer_pb.LookupEntry(ctx, client, request)
 	if err != nil {
 		if errors.Is(err, filer_pb.ErrNotFound) {
 			return nil, 0, 0, err
@@ -97,10 +97,10 @@ func (t Topic) ReadConfFileWithMetadata(client filer_pb.SeaweedFilerClient) (*mq
 	return conf, createdAtNs, modifiedAtNs, nil
 }
 
-func (t Topic) WriteConfFile(client filer_pb.SeaweedFilerClient, conf *mq_pb.ConfigureTopicResponse) error {
+func (t Topic) WriteConfFile(ctx context.Context, client filer_pb.SeaweedFilerClient, conf *mq_pb.ConfigureTopicResponse) error {
 	var buf bytes.Buffer
 	filer.ProtoToText(&buf, conf)
-	if err := filer.SaveInsideFiler(context.Background(), client, t.Dir(), filer.TopicConfFile, buf.Bytes()); err != nil {
+	if err := filer.SaveInsideFiler(ctx, client, t.Dir(), filer.TopicConfFile, buf.Bytes()); err != nil {
 		return fmt.Errorf("save topic %v conf: %w", t, err)
 	}
 	return nil

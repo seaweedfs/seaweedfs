@@ -71,7 +71,7 @@ type MessageQueueBroker struct {
 	// Removed gatewayRegistry - no longer needed
 	accessLock sync.Mutex
 	// orders read-modify-writes of topic.conf, all of which run on the balancer
-	topicConfLock sync.Mutex
+	topicConfLock topicConfMutex
 	fca           *filer_client.FilerClientAccessor
 	// Unified topic cache for both existence and configuration
 	// Caches topic config (positive: conf != nil) and non-existence (negative: conf == nil)

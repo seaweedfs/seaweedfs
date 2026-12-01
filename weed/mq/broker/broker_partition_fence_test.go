@@ -47,6 +47,7 @@ type fencingFiler struct {
 	lagging map[string]*filer_pb.Entry
 	// lookups wait for their caller to give up, as a stalled filer does
 	stalled bool
+	lookups atomic.Int32
 	// listings fail this many times, as a filer that is briefly unavailable does
 	failLists int
 	// runs under the lock before a transaction applies, to interleave another writer
@@ -93,6 +94,7 @@ func (f *fencingFiler) ListEntries(req *filer_pb.ListEntriesRequest, stream file
 }
 
 func (f *fencingFiler) LookupDirectoryEntry(ctx context.Context, req *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
+	f.lookups.Add(1)
 	f.mu.Lock()
 	if f.stalled {
 		f.mu.Unlock()
@@ -162,6 +164,36 @@ func (f *fencingFiler) apply(req *filer_pb.ObjectTransactionRequest) *filer_pb.O
 		f.entries[string(util.NewFullPath(m.Directory, stored.Name))] = stored
 	}
 	return &filer_pb.ObjectTransactionResponse{}
+}
+
+// CreateEntry and UpdateEntry store unconditionally, as the filer does for a write without a condition.
+func (f *fencingFiler) CreateEntry(_ context.Context, req *filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.beforeApply != nil {
+		f.beforeApply()
+	}
+	f.entries[string(util.NewFullPath(req.Directory, req.Entry.Name))] = proto.Clone(req.Entry).(*filer_pb.Entry)
+	return &filer_pb.CreateEntryResponse{}, nil
+}
+
+func (f *fencingFiler) UpdateEntry(_ context.Context, req *filer_pb.UpdateEntryRequest) (*filer_pb.UpdateEntryResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.beforeApply != nil {
+		f.beforeApply()
+	}
+	f.entries[string(util.NewFullPath(req.Directory, req.Entry.Name))] = proto.Clone(req.Entry).(*filer_pb.Entry)
+	return &filer_pb.UpdateEntryResponse{}, nil
+}
+
+// DistributedLock grants every request, so the broker asking first is the balancer.
+func (f *fencingFiler) DistributedLock(_ context.Context, req *filer_pb.LockRequest) (*filer_pb.LockResponse, error) {
+	return &filer_pb.LockResponse{RenewToken: "token", LockOwner: req.Owner, Generation: 1}, nil
+}
+
+func (f *fencingFiler) DistributedUnlock(context.Context, *filer_pb.UnlockRequest) (*filer_pb.UnlockResponse, error) {
+	return &filer_pb.UnlockResponse{}, nil
 }
 
 func (f *fencingFiler) AssignVolume(context.Context, *filer_pb.AssignVolumeRequest) (*filer_pb.AssignVolumeResponse, error) {
