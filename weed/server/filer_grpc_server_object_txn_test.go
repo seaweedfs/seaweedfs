@@ -1357,3 +1357,44 @@ func TestCreateUpdateEntryLogTsNsAcrossClockStep(t *testing.T) {
 		t.Fatalf("UpdateEntry log_ts_ns %d not between the create's event %d and its own %d", updated.LogTsNs, createEv.TsNs, updateEv.TsNs)
 	}
 }
+
+// A lookup's fence covers every event the returned entry reflects, also with
+// the wall clock behind the log, for found and missing entries alike.
+func TestLookupFenceAcrossClockStep(t *testing.T) {
+	fs, _ := newTxnTestServer(t, nil)
+	stepMetaLogClockBack(fs.filer, time.Hour)
+	created, err := fs.CreateEntry(context.Background(), &filer_pb.CreateEntryRequest{
+		Directory: "/buckets/bkt",
+		Entry:     &filer_pb.Entry{Name: "obj", Attributes: &filer_pb.FuseAttributes{Mtime: 1700000000, FileMode: 0644, Inode: 1}},
+	})
+	if err != nil || created.Error != "" || created.MetadataEvent == nil {
+		t.Fatalf("CreateEntry: err=%v resp=%q event=%v", err, created.GetError(), created.GetMetadataEvent())
+	}
+	createTsNs := created.MetadataEvent.TsNs
+
+	found, err := fs.LookupDirectoryEntry(context.Background(), &filer_pb.LookupDirectoryEntryRequest{Directory: "/buckets/bkt", Name: "obj"})
+	if err != nil {
+		t.Fatalf("LookupDirectoryEntry: %v", err)
+	}
+	if found.LogTsNs < createTsNs {
+		t.Fatalf("lookup fence %d below the create event %d its entry reflects", found.LogTsNs, createTsNs)
+	}
+
+	missing, err := fs.LookupDirectoryEntry(context.Background(), &filer_pb.LookupDirectoryEntryRequest{Directory: "/buckets/bkt", Name: "gone"})
+	if err != filer_pb.ErrNotFound {
+		t.Fatalf("missing lookup: %v", err)
+	}
+	if missing.LogTsNs < createTsNs {
+		t.Fatalf("missing lookup fence %d below the latest event %d", missing.LogTsNs, createTsNs)
+	}
+
+	batch, err := fs.LookupDirectoryEntries(context.Background(), &filer_pb.LookupDirectoryEntriesRequest{
+		Requests: []*filer_pb.LookupDirectoryEntryRequest{{Directory: "/buckets/bkt", Name: "obj"}},
+	})
+	if err != nil || len(batch.Results) != 1 || !batch.Results[0].Found {
+		t.Fatalf("LookupDirectoryEntries: err=%v resp=%v", err, batch)
+	}
+	if batch.Results[0].LogTsNs < createTsNs {
+		t.Fatalf("batch lookup fence %d below the create event %d its entry reflects", batch.Results[0].LogTsNs, createTsNs)
+	}
+}
