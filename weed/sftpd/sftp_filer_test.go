@@ -240,3 +240,35 @@ func TestWithFilerClientSendsAdminToken(t *testing.T) {
 		t.Fatal("filer did not receive the request")
 	}
 }
+
+// The filer lists a missing directory, or a file, as empty; sftp must report it as missing.
+func TestListAllPagesMissingDirectory(t *testing.T) {
+	fs := newCopyTestServer(t, "", map[string]*filer_pb.Entry{
+		"/home/d":       {Name: "d", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}},
+		"/home/d/a.txt": {Name: "a.txt", Attributes: &filer_pb.FuseAttributes{}},
+		"/home/empty":   {Name: "empty", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}},
+	})
+	fs.user.Permissions = map[string][]string{"/home": {"list"}}
+
+	if _, err := fs.listAllPages("/home/missing"); err != os.ErrNotExist {
+		t.Fatalf("missing directory: got %v, want os.ErrNotExist", err)
+	}
+	if _, err := fs.listAllPages("/home/d/a.txt"); err != os.ErrNotExist {
+		t.Fatalf("file: got %v, want os.ErrNotExist", err)
+	}
+	lister, err := fs.listAllPages("/home/empty")
+	if err != nil {
+		t.Fatalf("empty directory: %v", err)
+	}
+	if n, _ := lister.ListAt(make([]os.FileInfo, 1), 0); n != 0 {
+		t.Fatalf("empty directory: got %d entries, want 0", n)
+	}
+	lister, err = fs.listAllPages("/home/d")
+	if err != nil {
+		t.Fatalf("directory: %v", err)
+	}
+	infos := make([]os.FileInfo, 2)
+	if n, _ := lister.ListAt(infos, 0); n != 1 || infos[0].Name() != "a.txt" {
+		t.Fatalf("directory: got %d entries, want a.txt", n)
+	}
+}

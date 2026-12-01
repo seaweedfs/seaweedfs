@@ -509,6 +509,13 @@ func (fs *SftpServer) listAllPages(dirPath string) (sftp.ListerAt, error) {
 		if err != nil {
 			return nil, err
 		}
+		// The filer lists a missing directory, or a file, as empty; look it up
+		// only then so a listing doesn't pay for an extra lookup.
+		if received == 0 && last == "" {
+			if err := fs.requireEntry(dirPath, true); err != nil {
+				return nil, err
+			}
+		}
 		all = append(all, page...)
 		if received < defaultListLimit {
 			break
