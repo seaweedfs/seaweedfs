@@ -92,6 +92,7 @@ func (b *MessageQueueBroker) takeOverPartition(t topic.Topic, p topic.Partition,
 		glog.Errorf("take over %v %v epoch %d: %v", t, p, init.Epoch, err)
 		return
 	}
+	fence.NoteLogFileTime(stored.NewestLogFileTime())
 	_, highWaterMark := stored.Bounds()
 	held = dropStored(held, highWaterMark-1)
 	if len(held) > 0 {
@@ -107,7 +108,7 @@ func (b *MessageQueueBroker) takeOverPartition(t topic.Topic, p topic.Partition,
 		}
 		first, last := held[0], held[len(held)-1]
 		startTime := time.Unix(0, first.TsNs).UTC()
-		targetFile := topic.PartitionDir(t, p) + "/" + topic.LogFileName(startTime, first.Offset)
+		targetFile := topic.PartitionDir(t, p) + "/" + topic.LogFileName(fence.LogFileTime(startTime), first.Offset)
 		if err := b.writeLogFile(ctx, fence, targetFile, startTime, data, first.Offset, last.Offset); err != nil {
 			glog.Errorf("take over %v %v epoch %d: store offsets %d-%d: %v", t, p, init.Epoch, first.Offset, last.Offset, err)
 			return
