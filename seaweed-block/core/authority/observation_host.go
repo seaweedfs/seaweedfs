@@ -3,6 +3,7 @@ package authority
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -57,8 +58,12 @@ type ObservationHost struct {
 	sink     ControllerSink
 	reader   AuthorityBasisReader
 
-	mu         sync.Mutex
-	lastBuild  *BuildResult
+	mu        sync.Mutex
+	lastBuild *BuildResult
+	// builds counts completed rebuilds and building is set while one runs
+	// (BuildsForTest).
+	builds     atomic.Uint64
+	building   atomic.Bool
 	sinkErrors []error
 
 	wake     chan struct{}
@@ -116,6 +121,13 @@ func NewObservationHost(cfg ObservationHostConfig) *ObservationHost {
 	}
 	store.SetOnMutation(h.signalRebuild)
 	return h
+}
+
+// BuildsForTest reports the rebuilds completed and whether the host is
+// settled (no wake buffered, no rebuild running), so a test can order a
+// change after every earlier build. Production code MUST NOT call this.
+func (h *ObservationHost) BuildsForTest() (builds uint64, settled bool) {
+	return h.builds.Load(), len(h.wake) == 0 && !h.building.Load()
 }
 
 // Wake asks for a rebuild: a change a build reads that no heartbeat
@@ -281,6 +293,11 @@ func (h *ObservationHost) run(ctx context.Context) {
 // AND no report entries is a genuine no-op (e.g. start-up
 // before any ingest) and is skipped.
 func (h *ObservationHost) rebuildOnce() {
+	h.building.Store(true)
+	defer func() {
+		h.builds.Add(1)
+		h.building.Store(false)
+	}()
 	snap := h.store.Snapshot()
 	result := BuildSnapshot(snap, h.topology, h.reader)
 
