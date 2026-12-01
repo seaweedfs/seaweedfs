@@ -44,7 +44,7 @@ type chunkHooks struct {
 	closer func() error
 	// mutated runs after every dirty-map insert (a write, a batch write,
 	// a replica apply) with the LBA: O(1), lock-free, on the write path.
-	mutated func(lba uint64)
+	mutated func(lba, lsn uint64)
 	// recovered runs when Recover republished the dirty map (any chunk
 	// may have changed), before reads resume.
 	recovered func()
@@ -224,6 +224,12 @@ type chunkLayerImpl struct {
 	// testShadowCheck receives each barrier's misses and extra record
 	// candidates; set, it also makes the barrier collect the extras.
 	testShadowCheck func(miss, extra []uint64)
+	// closeErr is the result of the first Close's final record writes,
+	// returned to every caller (under stMu).
+	closeErr error
+	// markMu serializes a batch of fill marks with an evict's page and clear:
+	// a mark taken before an evict must not land after its clear.
+	markMu sync.Mutex
 }
 
 func attachChunkLayerImpl(s *WALStore, remote chunkRemote, cfg chunkLayerConfig) (chunkLayer, error) {
@@ -355,11 +361,19 @@ func attachChunkLayerImpl(s *WALStore, remote chunkRemote, cfg chunkLayerConfig)
 		if cfg.CreatedThisStart {
 			l.freshKnownZero = l.freshKnownZeroCandidates(head)
 		}
+	} else if marked, _ := s.ChunkStateMarker(); chunkV11Format && marked {
+		// The v1.1 record and the store's bits hold presence: a leftover
+		// .chunkpresence is never read (the open removes it).
 	} else if err := l.loadPresence(); err != nil {
 		l.cancel()
 		return nil, err
 	}
-	if l.shadow, err = newChunkRecordShadow(l); err != nil {
+	if chunkV11Format {
+		l.shadow, err = l.openChunkRecordV11()
+	} else {
+		l.shadow, err = newChunkRecordShadow(l)
+	}
+	if err != nil {
 		l.cancel()
 		return nil, err
 	}
@@ -377,6 +391,10 @@ func attachChunkLayerImpl(s *WALStore, remote chunkRemote, cfg chunkLayerConfig)
 		s.chunk.CompareAndSwap(hooks, nil)
 		l.cancel()
 		return nil, err
+	}
+	if sh := l.shadow; sh != nil && sh.v11 {
+		l.wg.Add(1)
+		go l.writeDueLoop(l.ctx, sh)
 	}
 	// Every later drain reaches OnExtentWrite: release a held drain.
 	s.drainHeld.Store(false)
@@ -453,7 +471,7 @@ func (l *chunkLayerImpl) OnExtentWrite(lba uint64, lsn uint64) {
 		}
 	}
 	if lsn == 0 { // a BASE block lands in the extent directly
-		l.noteMutation(lba)
+		l.noteMutation(lba, 0)
 	}
 	l.dirtyVer++
 }
@@ -461,10 +479,15 @@ func (l *chunkLayerImpl) OnExtentWrite(lba uint64, lsn uint64) {
 // noteMutation counts a mutation of lba's chunk. It runs after the
 // mutation is visible to reads, so a staging read that sampled the count
 // first either sees the new bytes or a stale count (never reused).
-func (l *chunkLayerImpl) noteMutation(lba uint64) {
+func (l *chunkLayerImpl) noteMutation(lba, lsn uint64) {
 	if idx := l.chunkOf(lba); idx < uint64(len(l.chunkMut)) {
 		if sh := l.shadow; sh != nil {
-			sh.write(idx, func() { l.chunkMut[idx].Add(1) })
+			var cov func() string
+			if sh.v11 && lsn != 0 {
+				// Under s.mu (the write's insert): the bits it just marked.
+				cov = func() string { return localBitsArg(l.s.v3.mapEntries[idx].Local) }
+			}
+			sh.write(idx, lsn, func() { l.chunkMut[idx].Add(1) }, cov)
 			return
 		}
 		l.chunkMut[idx].Add(1)
@@ -898,6 +921,9 @@ func (l *chunkLayerImpl) shadowExemptLocked(idx uint64) bool {
 	}
 	if v, ok := l.shadow.settledAt(idx); ok && v == l.chunkVersion(idx) {
 		return true // committed at a delayed settlement, unchanged since
+	}
+	if l.shadow.openedCleanRecLocked(idx) {
+		return true // clean in its page at open, unchanged since
 	}
 	v, ok := l.shadow.recoverKilled(idx)
 	m, marked := l.filledClean[idx]
@@ -2117,6 +2143,18 @@ func isAllZero(b []byte) bool {
 func (l *chunkLayerImpl) EvictChunk(idx uint64) error {
 	l.capMu.Lock()
 	defer l.unlockCap()
+	v11 := l.shadow != nil && l.shadow.v11
+	if v11 {
+		// On the v1.1 format the evict clears the store's local bits: guest
+		// writes and fills are kept out from the clean check through the
+		// clear (the store's destructive barrier), and so is a batch of fill
+		// marks (markMu): a mark taken before the evict cannot land after
+		// its clear.
+		release := l.s.holdChunkDestructive(true)
+		defer release()
+		l.markMu.Lock()
+		defer l.markMu.Unlock()
+	}
 	if idx >= l.numChunks {
 		return fmt.Errorf("%w: chunk %d out of range", errChunkEvictRefused, idx)
 	}
@@ -2140,10 +2178,29 @@ func (l *chunkLayerImpl) EvictChunk(idx uint64) error {
 		delete(l.localBlocks, first+i)
 	}
 	l.presenceVer++
-	if sh := l.shadow; sh != nil {
-		sh.evict(idx)
+	recorded, pageErr := true, error(nil)
+	if sh := l.shadow; sh != nil && !v11 {
+		recorded, pageErr = sh.evict(idx)
 	}
 	l.stMu.Unlock()
+	if v11 {
+		// Outside stMu (the absent page may sync the WAL first, which takes
+		// the store's lock); the destructive barrier keeps writes and fills
+		// out, so no event falls between the clean check and this one.
+		recorded, pageErr = l.shadow.evict(idx)
+		// No durable absent page, no clear: the bytes stay, and the bits
+		// still say local (a failed or refused page write is the result).
+		if pageErr != nil {
+			return fmt.Errorf("storage: chunk %d evict: absent page: %w", idx, pageErr)
+		}
+		if !recorded {
+			return fmt.Errorf("%w: chunk %d changed before its absent page", errChunkEvictRefused, idx)
+		}
+		// The page says A; only then do the store's bits clear (the store's
+		// order: page, clear, then the bytes may go). A failed clear keeps
+		// the bytes: the page's A only costs a refetch.
+		return l.s.ClearChunkLocal(idx)
+	}
 	return l.persistPresence()
 }
 
@@ -2156,6 +2213,9 @@ func (l *chunkLayerImpl) persistPresence() error { return l.persistPresenceEach(
 // persistPresenceEach is persistPresence reporting each serialized entry to
 // each (the attach's progress; nil elsewhere).
 func (l *chunkLayerImpl) persistPresenceEach(each func(uint64)) error {
+	if sh := l.shadow; sh != nil && sh.v11 {
+		return nil // v1.1: the record and the store's bits hold presence
+	}
 	// The whole save runs under presMu, so a snapshot can never be written
 	// after a newer one. Lock order: WALStore.mu -> presMu -> stMu.
 	l.presMu.Lock()
@@ -2299,7 +2359,9 @@ func (l *chunkLayerImpl) Close() error {
 	if l.closed {
 		l.stMu.Unlock()
 		<-l.closeDone // every caller returns only after shutdown completes
-		return nil
+		l.stMu.Lock()
+		defer l.stMu.Unlock()
+		return l.closeErr
 	}
 	l.closed = true
 	l.closeHydrationLocked()
@@ -2326,6 +2388,22 @@ func (l *chunkLayerImpl) Close() error {
 	l.reusable = nil
 	unresolved := l.pending != nil
 	l.stMu.Unlock()
+	// A clean stop writes the record's dirty pages and its header: work in
+	// the pages changed, never in the volume's size. Each page syncs the WAL
+	// through what it shows before it is written; the header claims no more
+	// than the WAL's last sync. A failure is the stop's result, not a log line.
+	var finalErr error
+	if sh := l.shadow; sh != nil && sh.v11 {
+		if err := l.markFills(sh); err != nil {
+			finalErr = errors.Join(finalErr, fmt.Errorf("storage: chunk record: final fill marks: %w", err))
+		}
+		if err := sh.rec.Flush(); err != nil {
+			finalErr = errors.Join(finalErr, fmt.Errorf("storage: chunk record: final pages: %w", err))
+		}
+	}
+	l.stMu.Lock()
+	l.closeErr = finalErr
+	l.stMu.Unlock()
 	// Layer cancellation has joined all owners. A cut left open ends here;
 	// an unresolved commit keeps its session (its re-proposal, or the next
 	// holder, settles it).
@@ -2333,5 +2411,5 @@ func (l *chunkLayerImpl) Close() error {
 		l.remote.Abort()
 	}
 	close(l.closeDone)
-	return nil
+	return finalErr
 }

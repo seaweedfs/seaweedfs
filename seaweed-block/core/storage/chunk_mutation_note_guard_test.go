@@ -16,7 +16,7 @@ import (
 // dirtyMapInsertSites parses src and returns, for every call of
 // <x>.dm.put / putAt / putAtIfNewer, "file func method noted|unnoted". A put
 // or putAt is noted when one of the next two statements of the same block
-// is the call <x>.noteChunkMutation(<lba>) itself, on the insert's receiver
+// is the call <x>.noteChunkMutation(<lba>, <lsn>) itself, on the insert's receiver
 // <x> and with the insert's first argument <lba>: not a method value, not a
 // call inside a condition or a defer, not a note of another receiver or LBA.
 func dirtyMapInsertSites(t *testing.T, file, src string) []string {
@@ -53,14 +53,14 @@ func dirtyMapInsertSites(t *testing.T, file, src string) []string {
 		}
 		return "", "", ""
 	}
-	// notes reports whether s is the statement owner.noteChunkMutation(lba).
+	// notes reports whether s is the statement owner.noteChunkMutation(lba, lsn).
 	notes := func(s ast.Stmt, owner, lba string) bool {
 		es, ok := s.(*ast.ExprStmt)
 		if !ok {
 			return false
 		}
 		call, ok := es.X.(*ast.CallExpr)
-		if !ok || len(call.Args) != 1 {
+		if !ok || len(call.Args) != 2 { // (lba, lsn)
 			return false
 		}
 		sel, ok := call.Fun.(*ast.SelectorExpr)
@@ -229,11 +229,11 @@ func TestEveryDirtyMapInsertNotesTheChunkMutation(t *testing.T) {
 			"x.go w put unnoted",
 		},
 		"a note three statements later": {
-			"package storage\nfunc w(s *WALStore) { s.dm.putAt(1, 2, 0, 3, 4); a(); b(); s.noteChunkMutation(1) }\n",
+			"package storage\nfunc w(s *WALStore) { s.dm.putAt(1, 2, 0, 3, 4); a(); b(); s.noteChunkMutation(1, 3) }\n",
 			"x.go w putAt unnoted",
 		},
 		"an insert in a defer": {
-			"package storage\nfunc w(s *WALStore) { defer s.dm.put(1, 2, 3, 4); s.noteChunkMutation(1) }\n",
+			"package storage\nfunc w(s *WALStore) { defer s.dm.put(1, 2, 3, 4); s.noteChunkMutation(1, 3) }\n",
 			"x.go w put unnoted",
 		},
 		"a method value, not a call": {
@@ -241,23 +241,23 @@ func TestEveryDirtyMapInsertNotesTheChunkMutation(t *testing.T) {
 			"x.go w put unnoted",
 		},
 		"a note inside a condition": {
-			"package storage\nfunc w(s *WALStore) { s.dm.put(1, 2, 3, 4); if false { s.noteChunkMutation(1) } }\n",
+			"package storage\nfunc w(s *WALStore) { s.dm.put(1, 2, 3, 4); if false { s.noteChunkMutation(1, 3) } }\n",
 			"x.go w put unnoted",
 		},
 		"a deferred note": {
-			"package storage\nfunc w(s *WALStore) { s.dm.put(1, 2, 3, 4); defer s.noteChunkMutation(1) }\n",
+			"package storage\nfunc w(s *WALStore) { s.dm.put(1, 2, 3, 4); defer s.noteChunkMutation(1, 3) }\n",
 			"x.go w put unnoted",
 		},
 		"a note on another store": {
-			"package storage\nfunc w(s, o *WALStore) { s.dm.put(1, 2, 3, 4); o.noteChunkMutation(1) }\n",
+			"package storage\nfunc w(s, o *WALStore) { s.dm.put(1, 2, 3, 4); o.noteChunkMutation(1, 3) }\n",
 			"x.go w put unnoted",
 		},
 		"a note of another LBA": {
-			"package storage\nfunc w(s *WALStore, a, b uint64) { s.dm.put(a, 2, 3, 4); s.noteChunkMutation(b) }\n",
+			"package storage\nfunc w(s *WALStore, a, b uint64) { s.dm.put(a, 2, 3, 4); s.noteChunkMutation(b, 3) }\n",
 			"x.go w put unnoted",
 		},
 		"the matching note after one other statement": {
-			"package storage\nfunc w(s *WALStore, a uint64) { s.dm.put(uint64(a), 2, 3, 4); x(); s.noteChunkMutation(uint64(a)) }\n",
+			"package storage\nfunc w(s *WALStore, a uint64) { s.dm.put(uint64(a), 2, 3, 4); x(); s.noteChunkMutation(uint64(a), 3) }\n",
 			"x.go w put noted",
 		},
 	} {

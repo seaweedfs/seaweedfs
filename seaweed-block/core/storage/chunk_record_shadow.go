@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"sync"
+	"sync/atomic"
 
 	"github.com/seaweedfs/seaweed-block/core/chunkkernel"
 )
@@ -48,6 +49,12 @@ type chunkRecordShadow struct {
 	settled map[uint64]uint64
 	// fullScans counts the test-only scans of the whole record.
 	fullScans int
+	// applied is the store position through which every write has reached
+	// the record (the runtime's applied position).
+	applied atomic.Uint64
+	// v11: the record was opened on the v1.1 format: its pages are written
+	// (page I/O on) and the store's per-block bits give coverage.
+	v11 bool
 }
 
 // settled: chunks a delayed settlement committed, with their captured
@@ -149,15 +156,43 @@ func (s *chunkRecordShadow) defect(chunk uint64, ev chunkkernel.Event, err error
 // write is E1: a write's version bump and its Write, in one step. The
 // argument is the resulting chunk's coverage: some while its absence stands
 // (A, P), all once its bytes are local.
-func (s *chunkRecordShadow) write(chunk uint64, bump func()) {
+//
+// lsn is the write's store position. Once its Write is applied the shell's
+// applied position rises to it (THE APPLIED POSITION of the runtime): writes
+// reach the hook serially under the store's lock, so every write at or below
+// it has been applied. A write with no position (0, a BASE block landing
+// directly) leaves it.
+//
+// cov (nil for none) is the store's coverage of the chunk after the write
+// (on the v1.1 format: the per-block bits the write just marked): all on
+// the last missing block of an absent chunk.
+//
+// The version bump and the applied position move in the write's own step,
+// under the record's lock: a page snapshot (under the same lock) never
+// includes a write's state without its position, nor its position without
+// its state.
+func (s *chunkRecordShadow) write(chunk, lsn uint64, bump func(), cov func() string) {
 	_, _, err := s.rec.ApplyIf(chunk, chunkkernel.Write, func(k chunkkernel.Kind) chunkkernel.Arg {
 		if k == chunkkernel.Absent || k == chunkkernel.Partial {
+			if cov != nil && cov() == "all" {
+				return chunkkernel.Arg{Value: "all"}
+			}
 			return chunkkernel.Arg{Value: "some"}
 		}
 		return chunkkernel.Arg{Value: "all"}
-	}, nil, func(chunkkernel.Kind) bool { bump(); return true })
+	}, nil, func(chunkkernel.Kind) bool { bump(); s.raiseApplied(lsn); return true })
 	if err != nil {
 		s.defect(chunk, chunkkernel.Write, err)
+	}
+}
+
+// raiseApplied raises the applied position to lsn, never lowering it.
+func (s *chunkRecordShadow) raiseApplied(lsn uint64) {
+	for {
+		cur := s.applied.Load()
+		if lsn <= cur || s.applied.CompareAndSwap(cur, lsn) {
+			return
+		}
 	}
 }
 
@@ -241,15 +276,33 @@ func capturedAt(version uint64, current func() uint64) func(chunkkernel.Kind) bo
 // evict is E7: the engine made a clean chunk absent, in the same stMu
 // section as its clean check. A write that landed between them left the
 // chunk U: the evict is skipped and the chunk stays a candidate.
-func (s *chunkRecordShadow) evict(chunk uint64) {
+//
+// It reports whether the record now holds the chunk absent, durably when
+// its pages are written (v1.1: the absent page is written before Apply
+// returns), and the page write's error. Only a true result with no error
+// lets the caller clear the store's local bits.
+func (s *chunkRecordShadow) evict(chunk uint64) (bool, error) {
 	clean := func(k chunkkernel.Kind) bool { return k == chunkkernel.HashPublished || k == chunkkernel.Absent }
-	if _, ok, err := s.rec.ApplyIf(chunk, chunkkernel.Evict, dash, nil, clean); err != nil {
-		s.defect(chunk, chunkkernel.Evict, err)
-	} else if !ok {
+	_, ok, err := s.rec.ApplyIf(chunk, chunkkernel.Evict, dash, nil, clean)
+	if err != nil {
+		if isShellDefect(err) {
+			s.defect(chunk, chunkkernel.Evict, err)
+		}
+		return false, err // a page write's I/O error is the evict's result, not a shell defect
+	}
+	if !ok {
 		s.mu.Lock()
 		s.skippedEvicts++
 		s.mu.Unlock()
+		return false, nil
 	}
+	// The receipt: the page holding the chunk is durable with A, whether this
+	// call changed it (HP to A, written before Apply returned) or a retry
+	// finds it already A in memory after a failed page write.
+	if err := s.rec.PersistSegmentOf(chunk); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // changedAll is a BASE install completing (before the checkpoint passes
@@ -270,6 +323,31 @@ func (s *chunkRecordShadow) changed(chunk uint64, cov string) {
 }
 
 func dash(chunkkernel.Kind) chunkkernel.Arg { return chunkkernel.Arg{Value: "-"} }
+
+// isShellDefect: a kernel refusal or a refused hash evidence, a shell event
+// the record should never have been sent (as opposed to a page I/O error).
+func isShellDefect(err error) bool {
+	var cd *chunkkernel.CallerDefect
+	return errors.As(err, &cd) || errors.Is(err, ErrChunkRecordStaleCommit) || errors.Is(err, ErrChunkRecordNoHash)
+}
+
+// openedChangedLocked: on a record opened from its pages, a chunk the open
+// judged changed (U: its store position was above its page, for example a
+// cut's commit whose page write a crash lost) and not written since (its
+// version is still the open's, 0). The engine knows the commit and does not
+// name it; the record compares it once. Caller holds s.mu.
+func (s *chunkRecordShadow) openedChangedLocked(chunk uint64, k chunkkernel.Kind) bool {
+	return s.v11 && k == chunkkernel.Unknown && s.version != nil && s.version(chunk) == 0
+}
+
+// OpenedClean: on a record opened from its pages, a chunk its page holds
+// clean (HP), not judged changed at open and not written since (version 0).
+// The engine loses its clean marks at a restart and compares such a chunk
+// again; the record remembers it (an exemption the checker names). The
+// caller (the barrier check's skip) holds the record's lock.
+func (s *chunkRecordShadow) openedCleanRecLocked(chunk uint64) bool {
+	return s.v11 && s.version != nil && s.version(chunk) == 0 && s.rec.kinds[chunk] == chunkkernel.HashPublished
+}
 
 // scratchHoldsLocked reports whether a P chunk's scratch-cut exemption
 // still holds: the chunk keeps the version the scratch cut captured. A
@@ -297,7 +375,7 @@ func (s *chunkRecordShadow) check(engine map[uint64]bool, skip func(uint64) bool
 		s.mu.Lock()
 		s.fullScans++
 		for idx, k := range s.rec.kinds {
-			if isRecordCandidate(k) && !engine[uint64(idx)] && !s.scratchHoldsLocked(uint64(idx), k) {
+			if isRecordCandidate(k) && !engine[uint64(idx)] && !s.scratchHoldsLocked(uint64(idx), k) && !s.openedChangedLocked(uint64(idx), k) {
 				extra = append(extra, uint64(idx))
 			}
 		}

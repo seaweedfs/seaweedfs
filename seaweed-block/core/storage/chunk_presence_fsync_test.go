@@ -59,6 +59,7 @@ func presenceLayer(t *testing.T) (*WALStore, *chunkLayerImpl) {
 // A presence save after an earlier fsync of the store failed is refused: the
 // fault is sticky, so the save never reports its filled bytes as on disk.
 func TestAPresenceSaveIsRefusedAfterAFailedFsync(t *testing.T) {
+	v10Only(t) // the v1.0 presence file
 	s, l := presenceLayer(t)
 	_ = s.noteFsyncFailure(errors.New("an earlier fsync of the store failed"))
 	saved := l.savedPresVer
@@ -73,6 +74,7 @@ func TestAPresenceSaveIsRefusedAfterAFailedFsync(t *testing.T) {
 // A presence save whose own fsync fails latches the store's fault: later
 // syncs are refused, as after any other failed fsync of the store's file.
 func TestAPresenceSavesFailedFsyncStaysFailed(t *testing.T) {
+	v10Only(t) // the v1.0 presence file
 	s, l := presenceLayer(t)
 	gone, err := os.Open(s.fd.Name())
 	if err != nil {

@@ -183,6 +183,7 @@ func TestChunkLayerV3_BASEDrainJoinsClose(t *testing.T) {
 }
 
 func TestChunkLayerV3_BASEPresenceBarrierFailureKeepsInstalling(t *testing.T) {
+	v10Only(t) // the v1.0 presence file
 	s, f, l := mappedBASELayerV3(t)
 	s.DeferBaseRetirementV3()
 	// Model an already committed provider owner before a later BASE.

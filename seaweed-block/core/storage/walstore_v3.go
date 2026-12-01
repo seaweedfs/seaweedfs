@@ -828,7 +828,7 @@ func (s *WALStore) writeBatchV3Locked(startLBA uint32, blocks [][]byte, firstLSN
 		dirtyStart := time.Now()
 		s.dm.put(uint64(startLBA), phys, firstLSN, uint32(len(blocks[0])))
 		s.instr.recordDirtyMapUpdate(1, time.Since(dirtyStart))
-		s.noteChunkMutation(uint64(startLBA))
+		s.noteChunkMutation(uint64(startLBA), firstLSN)
 		s.advanceAfterAppendV3(firstLSN, firstLSN)
 		return []uint64{firstLSN}, nil
 	}
@@ -870,7 +870,7 @@ func (s *WALStore) writeBatchV3Locked(startLBA uint32, blocks [][]byte, firstLSN
 		lsns[i] = firstLSN + i
 		s.recordMapWriteV3(lba, lsns[i])
 		s.dm.putAt(lba, phys, uint32(i)*uint32(bs), lsns[i], uint32(bs))
-		s.noteChunkMutation(lba)
+		s.noteChunkMutation(lba, lsns[i])
 	}
 	s.instr.recordDirtyMapUpdate(len(blocks), time.Since(dirtyStart))
 	s.v3.appended.Store(lastLSN)

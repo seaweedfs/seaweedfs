@@ -112,7 +112,7 @@ jobs:
           set -euo pipefail
           bash .github/scripts/lab-tag-check.sh .
           bash .github/scripts/lab-tag-check-test.sh
-          go vet -tags swblock_lab_bigvol ./core/geometry/ ./core/frontend/durable/ ./internal/buildinfo/
+          go vet -tags swblock_lab_bigvol ./core/geometry/ ./core/frontend/durable/ ./internal/buildinfo/ ./core/storage/
           go test -count=1 -tags swblock_lab_bigvol -run 'Lab|Headroom|Revision' ./core/geometry/ ./core/frontend/durable/ ./internal/buildinfo/
 
       - name: Test default configuration

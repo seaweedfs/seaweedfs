@@ -1057,6 +1057,7 @@ func TestChunkLayer_C9_EvictOnlyCleanChunks(t *testing.T) {
 // than returning retained local bytes. A newer local write into an evicted
 // chunk survives the restart.
 func TestChunkLayer_C9_EvictionSurvivesRestart(t *testing.T) {
+	v10Only(t) // v1.0 presence; on v1.1 an evict survives a restart through the store's ClearChunkLocal
 	setup := func(t *testing.T) (s *WALStore, path string, crash func(), f *fakeChunkRemote, cfg chunkLayerConfig, layer chunkLayer) {
 		s, path, crash = crashableStore(t)
 		f = newFakeChunkRemote()

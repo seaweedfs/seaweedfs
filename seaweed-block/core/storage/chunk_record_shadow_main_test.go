@@ -18,6 +18,12 @@ func TestMain(m *testing.M) {
 		found = append(found, msg)
 		mu.Unlock()
 	}
+	// CHUNK_RECORD_V11=1 runs the whole package on the draft v1.1 store
+	// format (the lab build's mode); it selects a format, it turns no check
+	// off.
+	if os.Getenv("CHUNK_RECORD_V11") == "1" {
+		chunkV11Format = true
+	}
 	code := m.Run()
 	mu.Lock()
 	defer mu.Unlock()

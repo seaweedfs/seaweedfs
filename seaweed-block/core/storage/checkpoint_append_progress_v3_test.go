@@ -459,6 +459,11 @@ func TestCheckpointV3_AppendRolloverFaultRefusesHeldCandidate(t *testing.T) {
 // Max-LSN map entries may include unsynced writes above both cp and W. A
 // reused LSN can then set UNKNOWN without changing the prefix proof token.
 func TestCheckpointV3_SpeculativeMaximumAfterDroppedSuffix(t *testing.T) {
+	// v1.0 format: the test tears records 2 and 3 after a clean layer stop. On
+	// v1.1 the stop writes the chunk record's page that shows them, and a page
+	// is written only after the WAL is synced through what it shows, so they
+	// are durable and cannot tear.
+	v10Only(t)
 	s, path := newMappedCheckpointStoreV3(t)
 	remote := newFakeChunkRemote()
 	layer := mustAttach(t, s, remote, ctConfig(1))
