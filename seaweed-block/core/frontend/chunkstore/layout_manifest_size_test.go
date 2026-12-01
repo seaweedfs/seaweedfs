@@ -96,7 +96,10 @@ func TestCommitsKeepTheManifestSizeExact(t *testing.T) {
 }
 
 // A HEAD with no recorded size (a v1.0 HEAD) stays unknown through commits
-// by change: they cannot know the objects they did not replace.
+// by change: they cannot know the objects they did not replace. The first
+// v1.1 commit still writes HEAD at version 1: the version follows the
+// format, never whether a size is known (an upgraded volume's first cut is a
+// commit by change, and a v1.0 binary must refuse what it wrote).
 func TestACommitByChangeKeepsAnUnknownSizeUnknown(t *testing.T) {
 	withManifestSizes(t, false)
 	ctx, _, r, h1 := threeShardVolume(t) // a v1.0 HEAD: no size
@@ -117,6 +120,9 @@ func TestACommitByChangeKeepsAnUnknownSizeUnknown(t *testing.T) {
 	}
 	if h.CurrentBytes != nil {
 		t.Fatalf("a commit by change over an unknown size wrote %d", *h.CurrentBytes)
+	}
+	if h.Version != layout.HeadVersion1 {
+		t.Fatalf("the first v1.1 commit (a commit by change, size unknown) wrote HEAD version %d, want %d", h.Version, layout.HeadVersion1)
 	}
 }
 
