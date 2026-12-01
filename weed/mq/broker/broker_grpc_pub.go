@@ -70,6 +70,11 @@ func (b *MessageQueueBroker) PublishMessage(stream mq_pb.SeaweedMessaging_Publis
 	// get or generate a local partition
 	t, p := topic.FromPbTopic(initMessage.Topic), topic.FromPbPartition(initMessage.Partition)
 	localTopicPartition, getOrGenErr := b.GetOrGenerateLocalPartition(t, p)
+	if localTopicPartition == nil && (getOrGenErr == nil || errors.Is(getOrGenErr, errFenceLost)) {
+		// the balancer named this broker from a newer topic.conf than the cached one
+		b.invalidateTopicCache(t)
+		localTopicPartition, getOrGenErr = b.GetOrGenerateLocalPartition(t, p)
+	}
 	if errors.Is(getOrGenErr, errFenceLost) {
 		response.ErrorCode, response.Error = CreateBrokerError(BrokerErrorNotLeaderOrFollower, getOrGenErr.Error())
 		return stream.Send(response)
