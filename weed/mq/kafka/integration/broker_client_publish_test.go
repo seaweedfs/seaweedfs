@@ -31,6 +31,8 @@ type publishBroker struct {
 	holdLookup chan struct{}
 	// fetch, when set, answers FetchMessage on the leader
 	fetch func(req *mq_pb.FetchMessageRequest) *mq_pb.FetchMessageResponse
+	// earliest is the earliest retained offset the range info reports
+	earliest int64
 
 	mu      sync.Mutex
 	streams int
@@ -143,7 +145,7 @@ func (b *publishBroker) GetPartitionRangeInfo(ctx context.Context, req *mq_pb.Ge
 	if b.notLeader || (leader != "" && leader != b.addr) {
 		return &mq_pb.GetPartitionRangeInfoResponse{Error: "partition not found"}, nil
 	}
-	return &mq_pb.GetPartitionRangeInfoResponse{OffsetRange: &mq_pb.OffsetRangeInfo{HighWaterMark: 7}}, nil
+	return &mq_pb.GetPartitionRangeInfoResponse{OffsetRange: &mq_pb.OffsetRangeInfo{EarliestOffset: b.earliest, HighWaterMark: 7}}, nil
 }
 
 func (b *publishBroker) streamCount() int {

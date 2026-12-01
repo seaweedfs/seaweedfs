@@ -27,6 +27,7 @@ func TestMapBrokerErrorToKafka(t *testing.T) {
 		{"Invalid partitions", 37, kafkaErrorCodeInvalidPartitions},
 		{"Invalid config", 40, kafkaErrorCodeInvalidConfig},
 		{"Storage error", 56, kafkaErrorCodeKafkaStorageError},
+		{"Offset out of range", 104, 1},
 		{"Publisher not found", 100, -1},
 		{"Connection failed", 101, kafkaErrorCodeNetworkException},
 		{"Follower connection failed", 102, kafkaErrorCodeNetworkException},

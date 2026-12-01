@@ -21,6 +21,8 @@ const (
 	BrokerErrorInvalidPartitions    int32 = 37
 	BrokerErrorInvalidConfig        int32 = 40
 	BrokerErrorStorageError         int32 = 56
+	// Kafka's code 1, which here is BrokerErrorUnknownServerError
+	BrokerErrorOffsetOutOfRange int32 = 104
 
 	// Publisher/connection errors
 	BrokerErrorPublisherNotFound        int32 = 100
@@ -97,6 +99,10 @@ var BrokerErrors = map[int32]BrokerErrorInfo{
 	BrokerErrorStorageError: {
 		Code: BrokerErrorStorageError, Name: "KAFKA_STORAGE_ERROR",
 		Description: "Stored messages could not be read", KafkaCode: 56,
+	},
+	BrokerErrorOffsetOutOfRange: {
+		Code: BrokerErrorOffsetOutOfRange, Name: "OFFSET_OUT_OF_RANGE",
+		Description: "Offset is below the earliest retained offset", KafkaCode: 1,
 	},
 	BrokerErrorPublisherNotFound: {
 		Code: BrokerErrorPublisherNotFound, Name: "PUBLISHER_NOT_FOUND",
