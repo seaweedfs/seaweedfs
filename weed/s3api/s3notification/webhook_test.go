@@ -83,16 +83,42 @@ func renderTestRecords(records []*schema_pb.RecordValue) ([]byte, error) {
 	}{Records: []named{}}
 	for _, r := range records {
 		name := r.Fields["n"].GetStringValue()
-		if name == "unrenderable" {
-			return nil, errors.New("unrenderable record")
+		if name == "unrenderable" || (isTestRecord(r) && len(records) > 1) {
+			return nil, errors.New("unrenderable batch")
 		}
 		body.Records = append(body.Records, named{N: name})
 	}
 	return json.Marshal(body)
 }
 
+// isTestRecord marks the records renderTestRecords renders only alone.
+func isTestRecord(r *schema_pb.RecordValue) bool {
+	return strings.HasPrefix(r.Fields["n"].GetStringValue(), "test-event")
+}
+
 func init() {
 	renderRecords = renderTestRecords
+	rendersAlone = isTestRecord
+}
+
+func TestWebhookPostsATestEventOnItsOwnInOrder(t *testing.T) {
+	server := newWebhookServer(t)
+	hook := newWebhook(webhookTarget(server.URL))
+	err := hook.Send(context.Background(), []*schema_pb.RecordValue{
+		namedRecord("a"), namedRecord("test-event-1"), namedRecord("test-event-2"), namedRecord("b"), namedRecord("c"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{
+		`{"Records":[{"n":"a"}]}`,
+		`{"Records":[{"n":"test-event-1"}]}`,
+		`{"Records":[{"n":"test-event-2"}]}`,
+		`{"Records":[{"n":"b"},{"n":"c"}]}`,
+	}
+	if got := server.delivered(); strings.Join(got, "|") != strings.Join(want, "|") {
+		t.Fatalf("posted %v, want %v", got, want)
+	}
 }
 
 func TestWebhookPostsOneBodyPerBatch(t *testing.T) {

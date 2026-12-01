@@ -35,8 +35,12 @@ var renderRecords recordsBody = func(records []*schema_pb.RecordValue) ([]byte, 
 	return nil, errors.New("no renderer for bucket event records")
 }
 
-// webhook POSTs a batch as one {"Records":[...]} body and takes any 2xx as
-// delivered.
+// rendersAlone reports a record that must be the only one in its body, an
+// s3:TestEvent; it stands in for the renderer's test until it lands.
+var rendersAlone = func(r *schema_pb.RecordValue) bool { return false }
+
+// webhook POSTs a batch as one {"Records":[...]} body, a test event in its
+// own body, and takes any 2xx as delivered.
 type webhook struct {
 	endpoint string
 	token    string
@@ -84,6 +88,26 @@ func (w *webhook) Send(ctx context.Context, records []*schema_pb.RecordValue) er
 		return err
 	} else if netguard.IsMetadataHost(u.Hostname()) {
 		return fmt.Errorf("endpoint %s targets the instance metadata service", u.Hostname())
+	}
+	start := 0
+	for i, r := range records {
+		if !rendersAlone(r) {
+			continue
+		}
+		if err := w.postRecords(ctx, records[start:i]); err != nil {
+			return err
+		}
+		if err := w.postRecords(ctx, records[i:i+1]); err != nil {
+			return err
+		}
+		start = i + 1
+	}
+	return w.postRecords(ctx, records[start:])
+}
+
+func (w *webhook) postRecords(ctx context.Context, records []*schema_pb.RecordValue) error {
+	if len(records) == 0 {
+		return nil
 	}
 	body, err := w.render(records)
 	if err != nil {
