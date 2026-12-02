@@ -14,6 +14,8 @@ The volume's authority and health projection. Go type `volume.StatusProjection`.
 
 | Field | Type | Meaning |
 |---|---|---|
+| `Degraded` | bool | WAL reclaim stalled for at least five seconds; diagnostic, not an authority or readiness change |
+| `DegradedReason` | string | — (omitted when empty) |
 | `VolumeID` | string | the volume this host serves |
 | `ReplicaID` | string | this host's replica of it |
 | `Epoch` | uint64 | the authority epoch of the current assignment |
@@ -78,6 +80,21 @@ Durable store state of the served volume. Go type `volume.durableStatusBody`.
 | `ReplicaID` | string | this host's replica |
 | `VolumeCount` | int | number of entries in Volumes |
 | `Volumes[]` | object | the durable store state of the served volume |
+| `Volumes[].WALHold` | object | WAL-pressure hold health and cumulative metrics (omitted when empty) |
+| `Volumes[].WALHold.OpenSequence` | uint64 | process-local store-open observation scope; compare with the status process identity |
+| `Volumes[].WALHold.ReclaimedBytes` | uint64 | — |
+| `Volumes[].WALHold.ExtentBytes` | uint64 | — |
+| `Volumes[].WALHold.Degraded` | bool | — |
+| `Volumes[].WALHold.Reason` | string | — |
+| `Volumes[].WALHold.ActiveWaiters` | int64 | — |
+| `Volumes[].WALHold.Commands` | uint64 | — |
+| `Volumes[].WALHold.StallAnswers` | uint64 | — |
+| `Volumes[].WALHold.CapAnswers` | uint64 | — |
+| `Volumes[].WALHold.WaitNanos` | uint64 | — |
+| `Volumes[].WALHold.LastWaitNanos` | int64 | — |
+| `Volumes[].WALHold.LastReason` | string | — |
+| `Volumes[].WALHold.FlusherPhase` | string | — |
+| `Volumes[].Degraded` | bool | diagnostic WAL reclaim stall; does not alter authority or readiness |
 | `Volumes[].UnknownOutcome{}` | uint64 | unknown HEAD-write answers by cause since catalog start; never implies persistence |
 | `Volumes[].HeadWrites{}` | uint64 | acknowledged HEAD writes by cause since holder catalog start; unknown replies excluded |
 | `Volumes[].VolumeID` | string | the volume |
@@ -373,6 +390,29 @@ Durable store state of the served volume. Go type `volume.durableStatusBody`.
 | `Volumes[].Chunk.CutSchedule.CutYields` | uint64 | automatic cut attempts that yielded their host slot to a waiting cut (not failures) (omitted when empty) |
 | `Volumes[].Warnings[]` | string | Warnings are the store's typed recovery warnings (e.g. wal_hole_suspected, issue #51); they do not change readiness. HolesSuspected counts the recoveries that found a WAL hole. (omitted when empty) |
 | `Volumes[].HolesSuspected` | uint64 | (group of `Warnings`) Warnings are the store's typed recovery warnings (e.g. wal_hole_suspected, issue #51); they do not change readiness. HolesSuspected counts the recoveries that found a WAL hole. (omitted when empty) |
+
+### `GET /status/wal-hold`
+
+Atomic WAL hold observations scoped to this process and store open. Go type `volume.walHoldStatusBody`.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `ProcessID` | string | holder process incarnation |
+| `VolumeID` | string | the served volume |
+| `WALHold` | object | atomic store-open observations |
+| `WALHold.OpenSequence` | uint64 | process-local store-open observation scope; compare with the status process identity |
+| `WALHold.ReclaimedBytes` | uint64 | — |
+| `WALHold.ExtentBytes` | uint64 | — |
+| `WALHold.Degraded` | bool | — |
+| `WALHold.Reason` | string | — |
+| `WALHold.ActiveWaiters` | int64 | — |
+| `WALHold.Commands` | uint64 | — |
+| `WALHold.StallAnswers` | uint64 | — |
+| `WALHold.CapAnswers` | uint64 | — |
+| `WALHold.WaitNanos` | uint64 | — |
+| `WALHold.LastWaitNanos` | int64 | — |
+| `WALHold.LastReason` | string | — |
+| `WALHold.FlusherPhase` | string | — |
 
 ### `GET /status/recovery`
 

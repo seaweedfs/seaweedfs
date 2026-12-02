@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -34,13 +35,19 @@ var errVolumeClosed = errors.New("storage: volume closed during admission wait")
 // for the hard watermark to clear reduces the budget available
 // for semaphore acquisition.
 type walAdmission struct {
-	sem      chan struct{} // counting semaphore for concurrent appenders
-	walUsed  func() float64
-	notifyFn func() // wakes flusher
-	softMark float64
-	hardMark float64
-	closedFn func() bool
-	faultFn  func() error // lock-free terminal fault lookup; nil for controllers without a store
+	hardBlocked atomic.Bool // last head pressure sample; retained until a head observes capacity
+	queueMu     sync.Mutex
+	first, last *walAdmissionTicket
+	active      *walAdmissionTicket // an admitted append cannot be preempted
+	nextOrder   atomic.Uint64
+	headVersion uint64
+	sem         chan struct{} // counting semaphore for concurrent appenders
+	walUsed     func() float64
+	notifyFn    func() // wakes flusher
+	softMark    float64
+	hardMark    float64
+	closedFn    func() bool
+	faultFn     func() error // lock-free terminal fault lookup; nil for controllers without a store
 
 	sleepFn func(time.Duration) // replaceable for tests
 
@@ -109,100 +116,127 @@ func (a *walAdmission) acquireContext(ctx context.Context, timeout time.Duration
 		if fault := a.terminalFault(); fault != nil {
 			return fault
 		}
-		return admissionContextError(err)
+		return a.commandWaitError(ctx, admissionContextError(err))
 	}
-	deadline := time.NewTimer(timeout)
-	defer deadline.Stop()
-
-	pressure, err := sample()
-	if err != nil {
-		return err
+	hold := admissionHold(ctx, a)
+	if hold != nil {
+		started := time.Now()
+		defer func() { hold.waitNanos += time.Since(started).Nanoseconds(); hold.endWait() }()
 	}
+	deadline := &time.Timer{}
+	if timeout > 0 || hold == nil {
+		deadline = time.NewTimer(timeout)
+		defer deadline.Stop()
+	}
+	ticket := a.enqueueTicket(admissionArrival(ctx, a))
+	granted := false
+	defer func() {
+		if !granted {
+			a.removeTicket(ticket)
+		}
+	}()
 
-	// Hard watermark: wait for flusher to drain before competing
-	// for the semaphore.
-	if pressure >= a.hardMark {
-		a.notifyFn()
-		hardStart := time.Now()
-		for {
-			pressure, err = sample()
-			if err != nil {
-				return err
-			}
-			if pressure < a.hardMark {
-				break
-			}
-			if err := a.terminalFault(); err != nil {
-				a.hardPressureWaitNs.Add(time.Since(hardStart).Nanoseconds())
-				return err
-			}
-			if !contextual && a.closedFn() {
-				a.hardPressureWaitNs.Add(time.Since(hardStart).Nanoseconds())
-				return errVolumeClosed
+retry:
+	for {
+		if err := a.waitForTicket(ctx, deadline, ticket, contextual); err != nil {
+			return err
+		}
+
+		first, _, version := a.headState(ticket)
+		if !first {
+			continue
+		}
+		pressure, err := sample()
+		if err != nil {
+			return err
+		}
+
+		a.hardBlocked.Store(pressure >= a.hardMark)
+		// Hard watermark: wait for flusher to drain before competing
+		// for the semaphore.
+		if pressure >= a.hardMark {
+			if hold != nil {
+				hold.start()
 			}
 			a.notifyFn()
+			hardStart := time.Now()
+			for {
+				if first, _, current := a.headState(ticket); !first || current != version {
+					a.hardPressureWaitNs.Add(time.Since(hardStart).Nanoseconds())
+					continue retry
+				}
+				if hold != nil {
+					if err := hold.check(); err != nil {
+						return err
+					}
+				}
+				pressure, err = sample()
+				if err != nil {
+					return err
+				}
+				a.hardBlocked.Store(pressure >= a.hardMark)
+				if pressure < a.hardMark {
+					break
+				}
+				if err := a.terminalFault(); err != nil {
+					a.hardPressureWaitNs.Add(time.Since(hardStart).Nanoseconds())
+					return err
+				}
+				if !contextual && a.closedFn() {
+					a.hardPressureWaitNs.Add(time.Since(hardStart).Nanoseconds())
+					return errVolumeClosed
+				}
+				a.notifyFn()
+				select {
+				case <-ctx.Done():
+					a.hardPressureWaitNs.Add(time.Since(hardStart).Nanoseconds())
+					if err := a.terminalFault(); err != nil {
+						return err
+					}
+					return a.commandWaitError(ctx, admissionContextError(ctx.Err()))
+				case <-deadline.C:
+					a.hardPressureWaitNs.Add(time.Since(hardStart).Nanoseconds())
+					if err := a.terminalFault(); err != nil {
+						return err
+					}
+					return a.commandWaitError(ctx, ErrWALPressureTimeout)
+				default:
+				}
+				a.sleepFn(2 * time.Millisecond)
+			}
+			a.hardPressureWaitNs.Add(time.Since(hardStart).Nanoseconds())
+			// Pressure dropped — fall through to semaphore acquisition.
+		} else if pressure >= a.softMark {
+			// Soft watermark: small delay to desynchronize writer herd.
+			a.notifyFn()
+			scale := (pressure - a.softMark) / (a.hardMark - a.softMark)
+			if scale > 1 {
+				scale = 1
+			}
+			// Scale: softMark→0ms, hardMark→5ms.
+			delay := time.Duration(scale * 5 * float64(time.Millisecond))
+			if delay > 0 {
+				softStart := time.Now()
+				a.sleepFn(delay)
+				a.softPressureWaitNs.Add(time.Since(softStart).Nanoseconds())
+			}
+		}
+
+		// Revalidate queue authority at the capacity grant: an older command's
+		// next batch may have entered while this invocation sampled or slept.
+		if a.tryGrantTicket(ticket, version) {
+			granted = true
+			return nil
+		}
+		if first, _, current := a.headState(ticket); first && current == version {
+			// A semaphore-only waiter still yields to cancellation, Close and
+			// terminal-fault sampling; it must not busy-spin on a full token set.
 			select {
 			case <-ctx.Done():
-				a.hardPressureWaitNs.Add(time.Since(hardStart).Nanoseconds())
-				if err := a.terminalFault(); err != nil {
-					return err
-				}
-				return admissionContextError(ctx.Err())
+				return a.commandWaitError(ctx, admissionContextError(ctx.Err()))
 			case <-deadline.C:
-				a.hardPressureWaitNs.Add(time.Since(hardStart).Nanoseconds())
-				if err := a.terminalFault(); err != nil {
-					return err
-				}
-				return ErrWALPressureTimeout
-			default:
-			}
-			a.sleepFn(2 * time.Millisecond)
-		}
-		a.hardPressureWaitNs.Add(time.Since(hardStart).Nanoseconds())
-		// Pressure dropped — fall through to semaphore acquisition.
-	} else if pressure >= a.softMark {
-		// Soft watermark: small delay to desynchronize writer herd.
-		a.notifyFn()
-		scale := (pressure - a.softMark) / (a.hardMark - a.softMark)
-		if scale > 1 {
-			scale = 1
-		}
-		// Scale: softMark→0ms, hardMark→5ms.
-		delay := time.Duration(scale * 5 * float64(time.Millisecond))
-		if delay > 0 {
-			softStart := time.Now()
-			a.sleepFn(delay)
-			a.softPressureWaitNs.Add(time.Since(softStart).Nanoseconds())
-		}
-	}
-
-	// Acquire semaphore slot using the same deadline.
-	select {
-	case a.sem <- struct{}{}:
-		return nil
-	default:
-	}
-	closeTick := time.NewTicker(5 * time.Millisecond)
-	defer closeTick.Stop()
-	for {
-		select {
-		case a.sem <- struct{}{}:
-			return nil
-		case <-ctx.Done():
-			if err := a.terminalFault(); err != nil {
-				return err
-			}
-			return admissionContextError(ctx.Err())
-		case <-deadline.C:
-			if err := a.terminalFault(); err != nil {
-				return err
-			}
-			return ErrWALPressureTimeout
-		case <-closeTick.C:
-			if contextual {
-				if _, err := sample(); err != nil {
-					return err
-				}
+				return a.commandWaitError(ctx, ErrWALPressureTimeout)
+			case <-time.After(5 * time.Millisecond):
 			}
 			if err := a.terminalFault(); err != nil {
 				return err
@@ -215,7 +249,13 @@ func (a *walAdmission) acquireContext(ctx context.Context, timeout time.Duration
 }
 
 // Release returns a write slot to the semaphore.
-func (a *walAdmission) Release() { <-a.sem }
+func (a *walAdmission) Release() {
+	<-a.sem
+	a.queueMu.Lock()
+	a.active = nil
+	a.unlinkTicketLocked(a.first)
+	a.queueMu.Unlock()
+}
 
 // terminalFault is sampled only on waiting paths. The store supplies its atomic
 // latch lookup; this does not acquire a store lock or perform persistence I/O.

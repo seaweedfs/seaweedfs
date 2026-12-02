@@ -47,6 +47,7 @@ import (
 //   - Online resize
 //   - Compaction (the WAL is bounded but periodic checkpoints free space)
 type WALStore struct {
+	walHold        walHoldInstrumentation
 	dataSyncStatus DataSyncStatus // selected before publication; never changes in this open
 
 	// recoveryWarnings and holesSuspected: the last Recover's typed
@@ -161,7 +162,8 @@ type WALStore struct {
 	// failed. Leaf lock: taken last, nothing is acquired under it.
 	fileSyncMu sync.Mutex
 	// testAfterAdmit, when set, runs in Write, WriteBatch and ApplyEntry
-	// after their entry checks and before the append lock. Tests only.
+	// after entry/capacity checks. Queued calls have not taken the append
+	// lock; no-ticket fast calls already own it. Tests only.
 	testAfterAdmit func()
 	// testBeforeFileSync, when set, runs in syncFile just before fileSyncMu
 	// is taken. Tests only.
@@ -530,8 +532,15 @@ func (s *WALStore) WriteContext(ctx context.Context, lba uint32, data []byte) (u
 	if err := s.writeBudgetError(ctx, deadline); err != nil {
 		return 0, err
 	}
-	if s.admission != nil {
+	fastLocked, err := s.lockFastWALAppend(ctx, deadline, 1)
+	if err != nil {
+		return 0, err
+	}
+	if !fastLocked && s.admission != nil {
 		wait := s.admissionTimeout
+		if holdFor(ctx, s) != nil {
+			wait = 0
+		}
 		if !deadline.IsZero() {
 			wait = time.Until(deadline)
 		}
@@ -544,9 +553,11 @@ func (s *WALStore) WriteContext(ctx context.Context, lba uint32, data []byte) (u
 		h()
 	}
 
-	commitLockStart := time.Now()
-	s.mu.Lock() // a short lock: blocking keeps RWMutex writer preference (#252); the budget is checked below
-	s.instr.recordWriteCommitLockWait(time.Since(commitLockStart))
+	if !fastLocked {
+		commitLockStart := time.Now()
+		s.mu.Lock() // blocking keeps RWMutex writer preference (#252)
+		s.instr.recordWriteCommitLockWait(time.Since(commitLockStart))
+	}
 	if s.closed {
 		s.mu.Unlock()
 		return 0, errors.New("storage: Write after Close")
@@ -565,7 +576,6 @@ func (s *WALStore) WriteContext(ctx context.Context, lba uint32, data []byte) (u
 
 	appendStart := time.Now()
 	var walRelOff uint64
-	var err error
 
 	walRelOff, err = s.appendWriteV3(lba, data, lsn, func() error { return s.writeBudgetError(ctx, deadline) })
 
@@ -631,8 +641,15 @@ func (s *WALStore) WriteBatchContext(ctx context.Context, startLBA uint32, block
 	if err := s.writeBudgetError(ctx, deadline); err != nil {
 		return nil, err
 	}
-	if s.admission != nil {
+	fastLocked, err := s.lockFastWALAppend(ctx, deadline, len(blocks))
+	if err != nil {
+		return nil, err
+	}
+	if !fastLocked && s.admission != nil {
 		wait := s.admissionTimeout
+		if holdFor(ctx, s) != nil {
+			wait = 0
+		}
 		if !deadline.IsZero() {
 			wait = time.Until(deadline)
 		}
@@ -645,9 +662,11 @@ func (s *WALStore) WriteBatchContext(ctx context.Context, startLBA uint32, block
 		h()
 	}
 
-	commitLockStart := time.Now()
-	s.mu.Lock() // a short lock: blocking keeps RWMutex writer preference (#252); the budget is checked below
-	s.instr.recordWriteCommitLockWait(time.Since(commitLockStart))
+	if !fastLocked {
+		commitLockStart := time.Now()
+		s.mu.Lock() // blocking keeps RWMutex writer preference (#252)
+		s.instr.recordWriteCommitLockWait(time.Since(commitLockStart))
+	}
 	if s.closed {
 		s.mu.Unlock()
 		return nil, errors.New("storage: WriteBatch after Close")

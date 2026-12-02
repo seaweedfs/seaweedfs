@@ -423,6 +423,10 @@ func TestWALStoreV3SyncRechecksTheFaultAtTheAckBoundary(t *testing.T) {
 		if _, err := s.Write(2, blk(2)); err != nil {
 			t.Fatal(err)
 		}
+		// This ACK-boundary schedule parks before the append lock. Disable
+		// admission so it does not reserve that lock via the no-ticket path;
+		// fast-path reservation and queued ordering have separate controls.
+		s.admission = nil
 		prev := s.v3.wack.Load()
 		parked, release := make(chan struct{}), make(chan struct{})
 		rel := sync.OnceFunc(func() { close(release) })

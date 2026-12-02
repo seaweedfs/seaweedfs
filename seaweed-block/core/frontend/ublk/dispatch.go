@@ -148,7 +148,9 @@ func (h handler) serve(ctx context.Context, r request, buf []byte) (result int32
 	ctx, trace := frontend.BeginDurabilityRequest(ctx, h.backend, kind)
 	trace.IncludeReceive(received)
 	defer func() { trace.Finish(result < 0) }()
-	n, err := h.backend.Write(ctx, int64(offset), data)
+	writeCtx, cancel := frontend.WithLegacyWriteBudget(ctx, received)
+	n, err := h.backend.Write(writeCtx, int64(offset), data)
+	cancel()
 	if err != nil || n != len(data) {
 		return errno(syscall.EIO)
 	}

@@ -189,6 +189,8 @@ const (
 // adds G9A control-plane vocabulary so operators/tests do not infer
 // replica readiness from authority movement.
 type StatusProjection struct {
+	Degraded       bool   // WAL reclaim stalled for at least five seconds; diagnostic, not an authority or readiness change
+	DegradedReason string `json:",omitempty"`
 	frontend.Projection
 	// Version is the build revision plus modified flag, matching master product_revision.
 	// Unknown provenance does not prove that two builds are equal.
@@ -396,6 +398,8 @@ func (s *StatusServer) Start(addr string) (string, error) {
 	mux := http.NewServeMux()
 	registerLabHeapProfile(mux)
 	mux.HandleFunc("/status", s.handleStatus)
+	mux.HandleFunc("/metrics", s.handleWALHoldMetrics)
+	mux.HandleFunc("/status/wal-hold", s.handleWALHoldStatus)
 	mux.HandleFunc("/status/peers", s.handleStatusPeers)
 	mux.HandleFunc("/status/durable", s.handleStatusDurable)
 	mux.HandleFunc("/status/nvme", s.handleStatusNVMe)
@@ -611,6 +615,10 @@ func (s *StatusServer) statusProjection() StatusProjection {
 		for _, st := range src.DurableStatuses() {
 			if st.VolumeID == p.VolumeID {
 				p.Warnings = append(p.Warnings, st.Warnings...)
+				if st.Degraded {
+					p.Degraded = true
+					p.DegradedReason = "wal_reclaim_stalled"
+				}
 			}
 		}
 		// The frontend readiness rule: the backend's one "may serve" function decides; an
