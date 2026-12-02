@@ -148,10 +148,15 @@ func (sftpOpt *SftpOptions) startSftpServer() bool {
 	// The listener waits for the filer; a -stdio session is one login, so it
 	// gives up instead of holding the process for the whole outage.
 	stdio := sftpOpt.stdio != nil && *sftpOpt.stdio
-	giveUpAt := time.Now().Add(stdioFilerWait)
+	discoveryCtx := context.Background()
+	if stdio {
+		var cancel context.CancelFunc
+		discoveryCtx, cancel = context.WithTimeout(discoveryCtx, stdioFilerWait)
+		defer cancel()
+	}
 	for {
 		err := pb.WithGrpcFilerClient(false, 0, filerAddress, grpcDialOption, security.FilerAdminToken, func(client filer_pb.SeaweedFilerClient) error {
-			resp, err := client.GetFilerConfiguration(context.Background(), &filer_pb.GetFilerConfigurationRequest{})
+			resp, err := client.GetFilerConfiguration(discoveryCtx, &filer_pb.GetFilerConfigurationRequest{})
 			if err != nil {
 				return fmt.Errorf("get filer %s configuration: %v", filerAddress, err)
 			}
@@ -163,7 +168,7 @@ func (sftpOpt *SftpOptions) startSftpServer() bool {
 			return nil
 		})
 		if err != nil {
-			if stdio && time.Now().After(giveUpAt) {
+			if discoveryCtx.Err() != nil {
 				glog.Errorf("sftp -stdio: filer %s unreachable: %v", filerAddress.ToGrpcAddress(), err)
 				SetCommandExitStatus(1)
 				return true
