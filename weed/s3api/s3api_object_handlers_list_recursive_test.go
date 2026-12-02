@@ -180,6 +180,14 @@ func TestRecursiveListingMatchesTheWalk(t *testing.T) {
 		s3a.recursiveListDeclined.Delete("test")
 	})
 
+	t.Run("a deleted bucket's decline is dropped", func(t *testing.T) {
+		s3a.bucketRegistry = NewBucketRegistry(s3a)
+		s3a.recursiveListDeclined.Store("gone", time.Now().Add(time.Hour))
+		require.NoError(t, s3a.onBucketMetadataChange("/buckets", newDir("gone"), nil))
+		_, found := s3a.recursiveListDeclined.Load("gone")
+		require.False(t, found)
+	})
+
 	t.Run("folder objects without children fill a page in one read", func(t *testing.T) {
 		var dirs []string
 		for i := 0; i < 3000; i++ {
