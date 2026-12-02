@@ -21,16 +21,17 @@ import (
 // initialised at 1" fails here).
 func TestOnlyANewClusterStartsAtLevelOne(t *testing.T) {
 	for _, tc := range []struct {
-		name              string
-		reloaded, skipped int
-		absent, want      bool
+		name                         string
+		reloaded, skipped            int
+		absent, lifecycleEmpty, want bool
 	}{
-		{"no state", 0, 0, true, true},
-		{"authority records", 3, 0, true, false},
-		{"a skipped record", 0, 1, true, false},
-		{"an attestation file", 0, 0, false, false},
+		{"no state", 0, 0, true, true, true},
+		{"authority records", 3, 0, true, true, false},
+		{"a skipped record", 0, 1, true, true, false},
+		{"an attestation file", 0, 0, false, true, false},
+		{"a lifecycle inventory over an empty authority store", 0, 0, true, false, false},
 	} {
-		if got := newClusterAtStart(tc.reloaded, tc.skipped, tc.absent); got != tc.want {
+		if got := newClusterAtStart(tc.reloaded, tc.skipped, tc.absent, tc.lifecycleEmpty); got != tc.want {
 			t.Fatalf("%s: new cluster %v, want %v", tc.name, got, tc.want)
 		}
 	}
@@ -114,5 +115,28 @@ func TestANewClusterPlacesOnANodeOnlyAfterItsFirstReport(t *testing.T) {
 	}
 	if awaiting() {
 		t.Fatal("node-b still shows awaiting report after its first heartbeat")
+	}
+}
+
+// An empty authority store over an existing cluster's lifecycle inventory
+// (a registered node) is not a new cluster: the master starts at level 0
+// (FormatGate r5's existing_init_at_1 cell refused); all stores empty is the
+// control that starts at level 1 (TestANewClusterStartsAtTheCurrentFormatLevel).
+func TestAnEmptyAuthorityStoreOverAnExistingInventoryStartsAtLevel0(t *testing.T) {
+	lcDir := t.TempDir()
+	nodes, err := lifecycle.OpenNodeInventoryStore(filepath.Join(lcDir, "nodes"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := nodes.RegisterNode(lifecycle.NodeRegistration{ServerID: "node-old", DataAddr: "127.0.0.1:19400", CtrlAddr: "127.0.0.1:19401"}); err != nil {
+		t.Fatal(err)
+	}
+	authDir := t.TempDir()
+	r := newIsolationRig(t, false, authDir, lcDir)
+	if r.m.formatLevel() != 0 {
+		t.Fatalf("an empty authority store over an existing node inventory: level %d, want 0", r.m.formatLevel())
+	}
+	if _, err := os.Stat(filepath.Join(authDir, storeAttestationFile)); !os.IsNotExist(err) {
+		t.Fatalf("the master wrote an attestation file over an existing inventory: %v", err)
 	}
 }

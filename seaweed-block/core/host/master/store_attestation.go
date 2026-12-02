@@ -101,12 +101,24 @@ func loadStoreAttestations(dir string) (*storeAttestations, error) {
 	return s, nil
 }
 
-// newClusterAtStart says a starting master holds no prior authority state:
-// no authority record reloaded or skipped and no attestation file. Only then
-// does it start at the current format level (r2.869, FormatGate Init); any
-// existing state reads its own level (an upgrade starts at 0).
-func newClusterAtStart(reloaded, skipped int, attestationAbsent bool) bool {
-	return reloaded == 0 && skipped == 0 && attestationAbsent
+// newClusterAtStart says a starting master holds no prior state in any of
+// its stores: no authority record reloaded or skipped, no attestation file,
+// and empty lifecycle stores. Only then does it start at the current format
+// level (r2.869, FormatGate Init); any existing state reads its own level
+// (an upgrade starts at 0; an empty authority store over an existing
+// inventory is not new).
+func newClusterAtStart(reloaded, skipped int, attestationAbsent, lifecycleEmpty bool) bool {
+	return reloaded == 0 && skipped == 0 && attestationAbsent && lifecycleEmpty
+}
+
+// empty says the lifecycle stores hold no volume, node, placement or
+// deletion (nil stores: a master without a lifecycle store holds none).
+func (s *LifecycleStores) empty() bool {
+	if s == nil {
+		return true
+	}
+	return len(s.Volumes.ListVolumes()) == 0 && len(s.Nodes.ListNodes()) == 0 &&
+		len(s.Placements.ListPlacements()) == 0 && len(s.Deletions.CommittedVolumes()) == 0
 }
 
 // absent says the master found no attestation file at its start (a durable

@@ -293,14 +293,22 @@ func New(cfg Config) (*Host, error) {
 		_ = boot.Close() // release the store lock: this master never serves
 		return nil, fmt.Errorf("master.New: %w", err)
 	}
+	// The lifecycle stores open before the format decision: they are part of
+	// the master's state it reads.
+	lifecycleStores, err := openLifecycleStores(cfg.LifecycleStoreDir)
+	if err != nil {
+		_ = boot.Close()
+		return nil, fmt.Errorf("master.New: lifecycle stores: %w", err)
+	}
 	// A new cluster starts at the current level (r2.869): with no prior
-	// authority state (no authority record reloaded or skipped, no
-	// attestation file), the master writes the level-1 envelope durably now,
+	// state in any master store (no authority record reloaded or skipped, no
+	// attestation file, no volume, node, placement or deletion in the
+	// lifecycle stores), the master writes the level-1 envelope durably now,
 	// before anything is served. A crash before that write leaves the same
 	// empty state, so the next start makes the same choice. Existing state
 	// without the envelope stays level 0: only a cluster that holds v1.0 data
 	// needs the finalize.
-	if newClusterAtStart(boot.ReloadedRecords, len(boot.ReloadSkips), h.attest.absent()) {
+	if newClusterAtStart(boot.ReloadedRecords, len(boot.ReloadSkips), h.attest.absent(), lifecycleStores.empty()) {
 		if _, err := h.attest.finalize(); err != nil {
 			_ = boot.Close()
 			return nil, fmt.Errorf("master.New: a new cluster's format level: %w", err)
@@ -346,12 +354,6 @@ func New(cfg Config) (*Host, error) {
 		}
 		return ""
 	})
-
-	lifecycleStores, err := openLifecycleStores(cfg.LifecycleStoreDir)
-	if err != nil {
-		_ = boot.Close()
-		return nil, fmt.Errorf("master.New: lifecycle stores: %w", err)
-	}
 
 	ln, err := net.Listen("tcp", cfg.Listen)
 	if err != nil {
