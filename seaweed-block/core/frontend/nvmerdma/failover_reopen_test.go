@@ -43,6 +43,22 @@ func attestStores(t *testing.T, addr string, epoch uint64) {
 	}
 }
 
+// reportReadsLevel sends one heartbeat for server's process of v1 that
+// reads format level 1, the report a real holder sends on start.
+func reportReadsLevel(t *testing.T, addr, server, replica, data, ctrl string) {
+	t.Helper()
+	c, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if _, err := control.NewObservationServiceClient(c).ReportHeartbeat(context.Background(), &control.HeartbeatReport{ReadsLevel: 1,
+		ServerId: server, SentAt: timestamppb.Now(), Reachable: true, Eligible: true,
+		Slots: []*control.HeartbeatSlot{{VolumeId: "v1", ReplicaId: replica, DataAddr: data, CtrlAddr: ctrl}}}); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // readyGate is a promotion gate whose candidates all answered ready.
 type readyGate struct{}
 
@@ -114,6 +130,12 @@ func TestProviderBackendReopensAfterRealMasterFailover(t *testing.T) {
 			t.Error(e)
 		}
 	})
+	// Each host's process reports the format level it reads before any
+	// grant (a new cluster is at level 1 and grants a line only after the
+	// holder's own report); the transitions below then set its facts.
+	for id := 1; id <= 2; id++ {
+		reportReadsLevel(t, m.Addr(), fmt.Sprintf("s%d", id), fmt.Sprintf("r%d", id), fmt.Sprintf("127.0.0.1:19%d01", id), fmt.Sprintf("127.0.0.1:19%d02", id))
+	}
 	transition := func(r1, r2 bool, want string, minEpoch uint64) {
 		t.Helper()
 		for i, ready := range []bool{r1, r2} {

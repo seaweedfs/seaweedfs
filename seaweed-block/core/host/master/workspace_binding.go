@@ -290,7 +290,13 @@ func (h *Host) admitWorkspacePublicationNow(ask authority.AssignmentAsk, publish
 	// means no grant (the ask waits for it), and an ask decided on
 	// observations taken before its server reported a lower level is not
 	// published.
-	if why := h.grantTooOld(server, ask.VolumeID); why != "" {
+	// A line with no recorded owner (a static topology's) goes to the process
+	// the facts show at the ask's endpoints; its server is the one judged.
+	grantServer := server
+	if grantServer == "" && h.obs != nil {
+		grantServer, _ = h.obs.Store().ServerOfSlotAt(ask.VolumeID, ask.ReplicaID, ask.DataAddr, ask.CtrlAddr)
+	}
+	if why := h.grantTooOld(grantServer, ask.VolumeID); why != "" {
 		return fmt.Errorf("workspace publication: %s", why)
 	}
 	b := lifecycle.WorkspaceBinding{VolumeID: ask.VolumeID, ServerID: server, DataAddr: ask.DataAddr, CtrlAddr: ask.CtrlAddr}

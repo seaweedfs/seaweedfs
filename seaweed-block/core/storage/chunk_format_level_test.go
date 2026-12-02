@@ -323,3 +323,32 @@ func TestAFreshStoreAtLevelOneRunsNoUpgradePass(t *testing.T) {
 		})
 	}
 }
+
+// A store created at level 1 is born v1.1 (r2.882): its compare record is
+// written as done, so a restart before its first cut (no longer created
+// this start) runs no pass either and its first cut is not held.
+func TestAStoreCreatedAtLevelOneNeverRunsTheUpgradePass(t *testing.T) {
+	withV11Format(t)
+	withoutPassWait(t)
+	s, path := newChunkTestStore(t)
+	f := newFakeChunkRemote()
+	cfg := ctConfig(2)
+	cfg.Bitmap = nil
+	cfg.FreshFromHead, cfg.CreatedThisStart = true, true
+	mustAttach(t, s, f, cfg)
+	crashStore(t, s) // killed before its first cut
+	r := reopenRecovered(t, path)
+	r.HoldExtentDrainUntilChunkLayer()
+	cfg.FreshFromHead, cfg.CreatedThisStart = false, false
+	l := mustAttach(t, r, f, cfg).(*chunkLayerImpl)
+	if st := l.Stats().UpgradePass; st.State == "running" {
+		t.Fatalf("the restart of a store created at level 1: pass %+v, want none (its compare record is done)", st)
+	}
+	if _, err := r.Write(1, makeBlock(ctBlockSize, 0xF2)); err != nil {
+		t.Fatal(err)
+	}
+	var refusal *ErrUpgradePassInProgress
+	if _, err := l.Cut(ctTimeout(t)); errors.As(err, &refusal) || err != nil {
+		t.Fatalf("the first cut after the restart: %v, want it to run", err)
+	}
+}
