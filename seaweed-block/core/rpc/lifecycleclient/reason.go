@@ -16,6 +16,16 @@ const (
 	// names chunks of a volume other than its source (a restore target's
 	// snapshot cannot be restored again).
 	ReasonRestoreSourceNotOwn = "RESTORE_SOURCE_NOT_OWN"
+	// ReasonBinaryTooOld: the caller's binary does not read the cluster's
+	// format level (its heartbeat's reads_level is below it), so the master
+	// refuses it and gives it no work.
+	ReasonBinaryTooOld = "BINARY_TOO_OLD"
+	// ReasonFormatHostsTooOld: the format finalize was refused because a
+	// registered host has not reported that it reads the new level.
+	ReasonFormatHostsTooOld = "FORMAT_HOSTS_TOO_OLD"
+	// ReasonHostHoldsWork: a host retire was refused because the host still
+	// holds a lease or an assignment for a volume.
+	ReasonHostHoldsWork = "HOST_HOLDS_WORK"
 )
 
 // WithReason returns st with an ErrorInfo detail carrying reason in

@@ -30,7 +30,7 @@ func TestLayoutStoreReadyDecisionSites(t *testing.T) {
 		"product_loop.go submitPlacementSnapshots readyPlacements":               1,
 		"workspace_binding.go PlaceWorkspace workspaceVolume":                    1,
 		"workspace_binding.go RegisterWorkspaceBinding workspaceVolume":          1,
-		"workspace_binding.go admitWorkspacePublication layoutStoreReady":        1,
+		"workspace_binding.go admitWorkspacePublicationNow layoutStoreReady":     1,
 		"workspace_service.go AckWorkspaceRevoked workspaceVolume":               1,
 		"workspace_service.go MoveWorkspace MoveWorkspace":                       1,
 		"workspace_service.go MoveWorkspace workspaceVolume":                     2,

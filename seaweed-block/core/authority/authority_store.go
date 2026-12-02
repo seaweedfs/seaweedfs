@@ -39,6 +39,11 @@ import (
 // lease time gates serving and forced moves; it never erases the last authored
 // line. Only Publisher can mint its replacement.
 type DurableRecord struct {
+	// EnvelopeVersion is the envelope version the store writes the record
+	// in (0: storeEnvelopeVersion). Not part of the body or its checksum: a
+	// master at format level 0 writes version 1, the one a v1.0.x master
+	// reads.
+	EnvelopeVersion int `json:"-"`
 	VolumeID        string
 	ReplicaID       string
 	Epoch           uint64
@@ -150,8 +155,12 @@ func computeChecksum(r DurableRecord) string {
 // encodeEnvelope serializes a record + checksum into the on-disk
 // JSON envelope format.
 func encodeEnvelope(r DurableRecord) ([]byte, error) {
+	version := r.EnvelopeVersion
+	if version == 0 {
+		version = storeEnvelopeVersion
+	}
 	env := storeEnvelope{
-		Version:  storeEnvelopeVersion,
+		Version:  version,
 		Body:     r,
 		Checksum: computeChecksum(r),
 	}
