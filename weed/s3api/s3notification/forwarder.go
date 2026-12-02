@@ -318,10 +318,23 @@ func (tf *targetForwarder) lead(ctx context.Context, lock forwarderLock, generat
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	settled := map[string]bool{}
-	unsettled, err := tf.unsettledRanges(ctx, current, retired, settled)
-	if err != nil {
-		glog.V(0).Infof("notification target %s: list stored offsets: %v", tf.name, err)
+	var unsettled []string
+	// a failed check says nothing about the old ranges, so it holds the current ones too
+	checked, checks := false, tf.backoff()
+	var recheck <-chan time.Time
+	check := func() {
+		held, err := tf.unsettledRanges(ctx, current, retired, settled)
+		if err != nil {
+			if checks.failed() {
+				glog.Warningf("notification target %s: holding its current partitions, list stored offsets: %v", tf.name, err)
+			}
+			checked, recheck = false, time.After(checks.delay())
+			return
+		}
+		unsettled, checked, recheck = held, true, nil
+		checks.reset()
 	}
+	check()
 	var heldLogged time.Time
 	results := make(chan error)
 	// keyed by directory: the topic lists a retired range at the resolution of
@@ -382,7 +395,7 @@ func (tf *targetForwarder) lead(ctx context.Context, lock forwarderLock, generat
 		}
 		for _, c := range current {
 			listed[dir(c)] = true
-			if loops[dir(c)] == nil && oldest == math.MaxInt64 && len(unsettled) == 0 {
+			if loops[dir(c)] == nil && oldest == math.MaxInt64 && checked && len(unsettled) == 0 {
 				start(c)
 			}
 		}
@@ -406,7 +419,7 @@ func (tf *targetForwarder) lead(ctx context.Context, lock forwarderLock, generat
 	var deposed error
 	done := ctx.Done()
 	// held, the lead stays to look again even with no loop running
-	for running > 0 || (len(unsettled) > 0 && ctx.Err() == nil) {
+	for running > 0 || ((!checked || len(unsettled) > 0) && ctx.Err() == nil) {
 		select {
 		case err := <-results:
 			running--
@@ -416,10 +429,10 @@ func (tf *targetForwarder) lead(ctx context.Context, lock forwarderLock, generat
 		case <-ticker.C:
 			if found, gone, err := tf.lookUp(ctx); err == nil {
 				current, retired = found, gone
-				if held, err := tf.unsettledRanges(ctx, current, retired, settled); err == nil {
-					unsettled = held
-				}
+				check()
 			}
+		case <-recheck:
+			check()
 		case <-done:
 			// running loops end on their own and report
 			done = nil
@@ -847,13 +860,18 @@ func (b *backoff) reset() {
 	b.next, b.failures = 0, 0
 }
 
+// delay doubles the wait and returns it.
+func (b *backoff) delay() time.Duration {
+	b.next = min(max(2*b.next, b.min), b.max)
+	return b.next
+}
+
 // wait sleeps the current wait and doubles it; false means ctx ended first.
 func (b *backoff) wait(ctx context.Context) bool {
-	b.next = min(max(2*b.next, b.min), b.max)
 	select {
 	case <-ctx.Done():
 		return false
-	case <-time.After(b.next):
+	case <-time.After(b.delay()):
 		return true
 	}
 }

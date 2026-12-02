@@ -196,6 +196,8 @@ type memoryPositions struct {
 	partitions map[fakeLogKey]topic.Partition
 	refused    int
 	listed     []string
+	// failLists is how many more listings fail
+	failLists int
 }
 
 func newMemoryPositions() *memoryPositions {
@@ -233,6 +235,10 @@ func (m *memoryPositions) SaveConsumerGroupPosition(ctx context.Context, t topic
 func (m *memoryPositions) ListConsumerGroupPositions(ctx context.Context, t topic.Topic, group string) (map[string]*offset.ConsumerGroupPosition, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.failLists > 0 {
+		m.failLists--
+		return nil, fmt.Errorf("filer unavailable")
+	}
 	positions := map[string]*offset.ConsumerGroupPosition{}
 	for key, p := range m.partitions {
 		position := m.positions[key]
@@ -643,6 +649,39 @@ func TestForwarderHoldsTheNewRangesWhileAnOldOneIsUnsealed(t *testing.T) {
 	waitForRecords(t, s.hook, []string{"a1", "a2", "a3"})
 }
 
+// A lead that cannot list the stored offsets does not know whether an old range
+// is still unsealed, so it holds the new ranges until a listing succeeds.
+func TestForwarderHoldsTheNewRangesUntilItCanListStoredOffsets(t *testing.T) {
+	s := newForwarderSetup(t)
+	s.broker.repartition(5_000_000_123, 2)
+	s.broker.appendRecords("a1")
+	reg := s.registry(t, "unlisted")
+	first := s.forwarder(t, "gw1")
+	first.Sync(reg)
+	waitForRecords(t, s.hook, []string{"a1"})
+	first.Close()
+
+	s.broker.setSealed(5_000_000_123, false)
+	s.broker.repartition(9_000_000_456, 4, "a2")
+	s.broker.appendRecords("a3")
+	s.positions.mu.Lock()
+	s.positions.failLists = 3
+	s.positions.mu.Unlock()
+	s.forwarder(t, "gw2").Sync(reg)
+	waitUntil(t, "the listings to fail", func() bool {
+		s.positions.mu.Lock()
+		defer s.positions.mu.Unlock()
+		return s.positions.failLists == 0
+	})
+	time.Sleep(10 * 20 * time.Millisecond)
+	if got := s.hook.deliveredNames(t); strings.Join(got, ",") != "a1" {
+		t.Fatalf("delivered %v with the old range unsealed, want only a1", got)
+	}
+
+	s.broker.setSealed(5_000_000_123, true)
+	waitForRecords(t, s.hook, []string{"a1", "a2", "a3"})
+}
+
 func TestForwarderWaitsAtAnOffsetTheBrokerReturnsNothingFor(t *testing.T) {
 	s := newForwarderSetup(t)
 	s.broker.segment = 1
@@ -749,6 +788,11 @@ func (f *stalledFiler) LookupDirectoryEntry(ctx context.Context, req *filer_pb.L
 	f.stalled.Add(1)
 	<-ctx.Done()
 	return nil, ctx.Err()
+}
+
+// ListEntries lists no stored offsets, so the lead goes on to read one.
+func (f *stalledFiler) ListEntries(*filer_pb.ListEntriesRequest, grpc.ServerStreamingServer[filer_pb.ListEntriesResponse]) error {
+	return nil
 }
 
 func TestForwarderCloseIsNotHeldByAStalledFiler(t *testing.T) {
