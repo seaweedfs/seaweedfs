@@ -1,6 +1,7 @@
 package iceberg
 
 import (
+	"bytes"
 	"sort"
 
 	"github.com/apache/iceberg-go"
@@ -31,6 +32,7 @@ func resolveCompactionOrder(meta table.Metadata, entries []iceberg.ManifestEntry
 	}
 	schema := meta.CurrentSchema()
 	if sortOrder := meta.SortOrder(); !sortOrder.IsUnsorted() {
+		var constant *compactionOrder
 		for _, sortField := range sortOrder.Fields() {
 			if _, ok := sortField.Transform.(iceberg.IdentityTransform); !ok {
 				continue
@@ -48,10 +50,20 @@ func resolveCompactionOrder(meta table.Metadata, entries []iceberg.ManifestEntry
 			// for it; otherwise merging would claim sortedness it cannot
 			// verify. Fall back to inference instead of ordering by a later
 			// sort field alone.
-			if candidate.coversEntries(entries) {
+			if !candidate.coversEntries(entries) {
+				break
+			}
+			// a field every file holds the same value of, such as an identity
+			// partition source, leaves the order to the next sort field
+			if !candidate.constantOver(entries) {
 				return candidate
 			}
-			break
+			if constant == nil {
+				constant = candidate
+			}
+		}
+		if constant != nil {
+			return constant
 		}
 	}
 	// A column only orders the merge when every entry in the group carries a
@@ -86,6 +98,24 @@ func orderableType(t iceberg.PrimitiveType) bool {
 func (o *compactionOrder) coversEntries(entries []iceberg.ManifestEntry) bool {
 	for _, entry := range entries {
 		if _, ok := o.key(entry); !ok {
+			return false
+		}
+	}
+	return true
+}
+
+// constantOver reports whether every entry bounds the column to one same value.
+func (o *compactionOrder) constantOver(entries []iceberg.ManifestEntry) bool {
+	var first []byte
+	for i, entry := range entries {
+		df := entry.DataFile()
+		lower, upper := df.LowerBoundValues()[o.fieldID], df.UpperBoundValues()[o.fieldID]
+		if lower == nil || !bytes.Equal(lower, upper) {
+			return false
+		}
+		if i == 0 {
+			first = lower
+		} else if !bytes.Equal(lower, first) {
 			return false
 		}
 	}

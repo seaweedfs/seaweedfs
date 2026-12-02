@@ -420,3 +420,51 @@ func TestResolveCompactionOrderSkipsGeometry(t *testing.T) {
 		t.Errorf("first file %s, want c.parquet (the lowest id)", first)
 	}
 }
+
+// A topic table sorts by _partition, then _offset. Within a partition's bin
+// every file holds one _partition, so its files go in _offset order.
+func TestResolveCompactionOrderSkipsConstantSortField(t *testing.T) {
+	schema := iceberg.NewSchema(0,
+		iceberg.NestedField{ID: 1, Type: iceberg.PrimitiveTypes.String, Name: "_partition", Required: true},
+		iceberg.NestedField{ID: 2, Type: iceberg.PrimitiveTypes.Int64, Name: "_offset", Required: true})
+	sortOrder, err := table.NewSortOrder(1, []table.SortField{
+		{SourceIDs: []int{1}, Transform: iceberg.IdentityTransform{}, Direction: table.SortASC, NullOrder: table.NullsFirst},
+		{SourceIDs: []int{2}, Transform: iceberg.IdentityTransform{}, Direction: table.SortASC, NullOrder: table.NullsFirst},
+	})
+	if err != nil {
+		t.Fatalf("new sort order: %v", err)
+	}
+	meta, err := table.NewMetadata(schema, iceberg.UnpartitionedSpec, sortOrder, "s3://b/topic", nil)
+	if err != nil {
+		t.Fatalf("create metadata: %v", err)
+	}
+	snap := int64(1)
+	entry := func(name, partition string, lower, upper int64) iceberg.ManifestEntry {
+		b, err := iceberg.NewDataFileBuilder(*iceberg.UnpartitionedSpec, iceberg.EntryContentData, "s3://b/topic/data/"+name, iceberg.ParquetFile, map[int]any{}, nil, nil, 1, 100)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p, _ := iceberg.StringLiteral(partition).MarshalBinary()
+		lo, _ := iceberg.Int64Literal(lower).MarshalBinary()
+		hi, _ := iceberg.Int64Literal(upper).MarshalBinary()
+		b.LowerBoundValues(map[int][]byte{1: p, 2: lo}).UpperBoundValues(map[int][]byte{1: p, 2: hi})
+		return iceberg.NewManifestEntry(iceberg.EntryStatusADDED, &snap, nil, nil, b.Build())
+	}
+
+	entries := []iceberg.ManifestEntry{entry("c.parquet", "p0", 200, 299), entry("b.parquet", "p0", 100, 199), entry("a.parquet", "p0", 0, 99)}
+	order := resolveCompactionOrder(meta, entries)
+	if order == nil || order.fieldID != 2 || order.bestEffort {
+		t.Fatalf("order %+v, want the strict _offset order (field 2)", order)
+	}
+	order.sortEntries(entries)
+	for i, want := range []string{"a.parquet", "b.parquet", "c.parquet"} {
+		if got := entries[i].DataFile().FilePath(); !strings.HasSuffix(got, want) {
+			t.Errorf("file %d is %s, want %s", i, got, want)
+		}
+	}
+
+	mixed := []iceberg.ManifestEntry{entry("x.parquet", "p1", 0, 9), entry("y.parquet", "p0", 10, 19)}
+	if order := resolveCompactionOrder(meta, mixed); order == nil || order.fieldID != 1 {
+		t.Fatalf("order %+v, want _partition (field 1) where it differs between files", order)
+	}
+}
