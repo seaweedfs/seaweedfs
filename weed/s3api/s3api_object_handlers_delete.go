@@ -185,12 +185,15 @@ func (s3a *S3ApiServer) deleteVersionedObject(r *http.Request, bucket, object, v
 		if owner := s3a.routableWriteOwner(bucket, object); owner != "" {
 			worm, lockErr := s3a.isObjectLockEnabled(bucket)
 			if lockErr == nil {
-				_, code, settled := s3a.routedDeleteNullVersion(owner, bucket, object, worm, worm && governanceBypassAllowed, false, nil)
+				logTsNs, code, settled := s3a.routedDeleteNullVersion(owner, bucket, object, worm, worm && governanceBypassAllowed, false, nil)
 				if settled {
 					if code != s3err.ErrNone {
 						return result, code
 					}
 					nullDeleted = true
+					// The marker written next goes to the default filer, whose clock
+					// is not the owner's; one key's sequencers come from its owner.
+					result.logTsNs = logTsNs
 				}
 			}
 		}
@@ -202,15 +205,10 @@ func (s3a *S3ApiServer) deleteVersionedObject(r *http.Request, bucket, object, v
 		}
 		// Suspended versioning overwrites the null version with a single null delete
 		// marker (S3 spec), so the marker replaces any prior one instead of piling up.
-		// The event is stamped by the marker's pointer write, the delete's
-		// last commit, so a write landing between it and the null delete
-		// orders before the marker it lost to.
-		logTsNs, err := s3a.createNullDeleteMarker(bucket, object)
-		if err != nil {
+		if err := s3a.createNullDeleteMarker(bucket, object); err != nil {
 			glog.Errorf("deleteVersionedObject: failed to create null delete marker for suspended versioning %s/%s: %v", bucket, object, err)
 			return result, s3err.ErrInternalError
 		}
-		result.logTsNs = logTsNs
 		result.versionId = "null"
 		result.deleteMarker = true
 		return result, s3err.ErrNone

@@ -35,6 +35,7 @@ import (
 type stampingFiler struct {
 	*ambiguousPutFiler
 	last atomic.Int64
+	skew time.Duration // how far this filer's clock runs behind
 }
 
 func newStampingFiler(t *testing.T) *stampingFiler {
@@ -49,7 +50,7 @@ func newStampingFiler(t *testing.T) *stampingFiler {
 }
 
 func (f *stampingFiler) stamp() int64 {
-	return f.last.Add(1) + time.Date(2026, 11, 30, 0, 0, 0, 0, time.UTC).UnixNano()
+	return f.last.Add(1) + time.Date(2026, 11, 30, 0, 0, 0, 0, time.UTC).Add(-f.skew).UnixNano()
 }
 
 func (f *stampingFiler) CreateEntry(ctx context.Context, req *filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error) {
@@ -77,7 +78,7 @@ func (f *stampingFiler) UpdateEntry(ctx context.Context, req *filer_pb.UpdateEnt
 }
 
 func (f *stampingFiler) lastStamp() int64 {
-	return f.last.Load() + time.Date(2026, 11, 30, 0, 0, 0, 0, time.UTC).UnixNano()
+	return f.last.Load() + time.Date(2026, 11, 30, 0, 0, 0, 0, time.UTC).Add(-f.skew).UnixNano()
 }
 
 const testObjectNotificationXML = `<NotificationConfiguration>
@@ -299,6 +300,38 @@ func routedNotificationServer(t *testing.T, versioning string) (*S3ApiServer, *s
 	return s3a, filerImpl, publisher
 }
 
+// A suspended delete's marker is written to the gateway's default filer,
+// whose clock here runs an hour behind the owner's. The delete's sequencer
+// must still follow the PUT's, so it comes from the owner.
+func TestSuspendedDeleteIsSequencedOnTheOwner(t *testing.T) {
+	util_http.InitGlobalHttpClient()
+	owner := newStampingFiler(t)
+	other := newStampingFiler(t)
+	other.volume = owner.volume
+	other.skew = time.Hour
+	ownerAddr := startFakeFiler(t, owner)
+	s3a := newPutTestServer(t, startFakeFiler(t, other))
+	s3a.iam = &IdentityAccessManagement{}
+	s3a.objectWriteLockClient = cluster.NewLockClient(s3a.option.GrpcDialOption, ownerAddr)
+	s3a.objectWriteLockClient.SetRing([]pb.ServerAddress{ownerAddr}, 1)
+	publisher := withNotifications(t, s3a, &BucketConfig{Versioning: s3_constants.VersioningSuspended, Ownership: s3_constants.OwnershipObjectWriter})
+	for _, f := range []*stampingFiler{owner, other} {
+		f.entries["/buckets/b/in/x"+s3_constants.VersionsFolder] = &filer_pb.Entry{
+			Name: "x" + s3_constants.VersionsFolder, IsDirectory: true, Attributes: &filer_pb.FuseAttributes{},
+		}
+	}
+
+	w := httptest.NewRecorder()
+	s3a.PutObjectHandler(w, objectRequest(http.MethodPut, "in/x", "", "v1"))
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	deleteObject(t, s3a, "in/x", "")
+
+	records := publishedRecords(t, publisher)
+	put, del := records["created-in"], records["removed"]
+	require.Equal(t, "ObjectRemoved:DeleteMarkerCreated", del.Name)
+	require.Greater(t, del.Sequencer, put.Sequencer, "the delete sorts before the PUT it follows")
+}
+
 func objectRequest(method, object, query, body string) *http.Request {
 	target := "/b/" + object
 	if query != "" {
@@ -460,9 +493,6 @@ func TestDeleteObjectHandlerPublishesObjectRemoved(t *testing.T) {
 		record := publishedRecords(t, publisher)["removed"]
 		require.Equal(t, "ObjectRemoved:DeleteMarkerCreated", record.Name)
 		require.Equal(t, "null", record.VersionID)
-		// stamped by the marker's pointer write, the delete's last commit,
-		// not by the null version's delete before it
-		require.Equal(t, filerImpl.lastStamp(), record.Sequencer)
 	})
 }
 

@@ -2304,7 +2304,7 @@ func (s3a *S3ApiServer) updateIsLatestFlagsForSuspendedVersioning(bucket, object
 		versionsEntry.Extended[s3_constants.ExtNullVersionIsLatestKey] = []byte("true")
 
 		// Update the .versions directory entry
-		_, err = s3a.mkFile(bucketDir, versionsObjectPath, versionsEntry.Chunks, func(updatedEntry *filer_pb.Entry) {
+		err = s3a.mkFile(bucketDir, versionsObjectPath, versionsEntry.Chunks, func(updatedEntry *filer_pb.Entry) {
 			updatedEntry.Extended = versionsEntry.Extended
 			updatedEntry.Attributes = versionsEntry.Attributes
 			updatedEntry.Chunks = versionsEntry.Chunks
@@ -2398,7 +2398,7 @@ func (s3a *S3ApiServer) putVersionedObject(r *http.Request, bucket, object strin
 
 // updateLatestVersionInDirectory updates the .versions directory metadata to indicate the latest version
 // versionEntry contains the metadata (size, ETag, mtime, owner) to cache for single-scan list efficiency
-func (s3a *S3ApiServer) updateLatestVersionInDirectory(bucket, object, versionId, versionFileName string, versionEntry *filer_pb.Entry) (int64, error) {
+func (s3a *S3ApiServer) updateLatestVersionInDirectory(bucket, object, versionId, versionFileName string, versionEntry *filer_pb.Entry) error {
 	bucketDir := s3a.bucketDir(bucket)
 	versionsObjectPath := object + s3_constants.VersionsFolder
 
@@ -2421,7 +2421,7 @@ func (s3a *S3ApiServer) updateLatestVersionInDirectory(bucket, object, versionId
 
 	if err != nil {
 		glog.Errorf("updateLatestVersionInDirectory: failed to get .versions directory for %s/%s after %d attempts: %v", bucket, object, maxRetries, err)
-		return 0, fmt.Errorf("failed to get .versions directory after %d attempts: %w", maxRetries, err)
+		return fmt.Errorf("failed to get .versions directory after %d attempts: %w", maxRetries, err)
 	}
 
 	// Add or update the latest version metadata
@@ -2443,7 +2443,7 @@ func (s3a *S3ApiServer) updateLatestVersionInDirectory(bucket, object, versionId
 		// can compute NoncurrentDays, but leave latest where it belongs.
 		s3a.markVersionNoncurrent(bucketDir, versionsObjectPath, versionFileName, time.Now().UnixNano())
 		glog.V(2).Infof("updateLatestVersionInDirectory: %s/%s already points at newer version %s; keeping it", bucket, object, prevLatestVersionId)
-		return 0, nil
+		return nil
 	}
 
 	// Stamp the demoted entry BEFORE updating the .versions/ directory
@@ -2470,17 +2470,17 @@ func (s3a *S3ApiServer) updateLatestVersionInDirectory(bucket, object, versionId
 	setCachedListMetadata(versionsEntry, versionEntry)
 
 	// Update the .versions directory entry with metadata
-	logTsNs, err := s3a.mkFile(bucketDir, versionsObjectPath, versionsEntry.Chunks, func(updatedEntry *filer_pb.Entry) {
+	err = s3a.mkFile(bucketDir, versionsObjectPath, versionsEntry.Chunks, func(updatedEntry *filer_pb.Entry) {
 		updatedEntry.Extended = versionsEntry.Extended
 		updatedEntry.Attributes = versionsEntry.Attributes
 		updatedEntry.Chunks = versionsEntry.Chunks
 	})
 	if err != nil {
 		glog.Errorf("updateLatestVersionInDirectory: failed to update .versions directory metadata: %v", err)
-		return 0, fmt.Errorf("failed to update .versions directory metadata: %w", err)
+		return fmt.Errorf("failed to update .versions directory metadata: %w", err)
 	}
 
-	return logTsNs, nil
+	return nil
 }
 
 // extractObjectLockMetadataFromRequest extracts object lock headers from PUT requests

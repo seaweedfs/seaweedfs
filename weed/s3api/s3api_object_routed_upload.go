@@ -130,8 +130,7 @@ func (u uploadFilerClient) mkdir(parentDirectoryPath, dirName string, fn func(en
 }
 
 func (u uploadFilerClient) mkFile(parentDirectoryPath, fileName string, chunks []*filer_pb.FileChunk, fn func(entry *filer_pb.Entry)) error {
-	_, err := filer_pb.MkFile(context.Background(), u, parentDirectoryPath, fileName, chunks, fn)
-	return err
+	return filer_pb.MkFile(context.Background(), u, parentDirectoryPath, fileName, chunks, fn)
 }
 
 func (u uploadFilerClient) rm(ctx context.Context, parentDirectoryPath, entryName string, isDeleteData, isRecursive bool) error {

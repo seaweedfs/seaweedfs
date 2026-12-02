@@ -209,7 +209,7 @@ func TestUpdateLatestVersionInDirectoryBornNoncurrent(t *testing.T) {
 	s3a := ambiguousRouteServer(t, startFakeFiler(t, f))
 	s3a.option.BucketsPath = "/buckets"
 
-	_, err := s3a.updateLatestVersionInDirectory("b", "o", olderId, "late.v", &filer_pb.Entry{})
+	err := s3a.updateLatestVersionInDirectory("b", "o", olderId, "late.v", &filer_pb.Entry{})
 	if err != nil {
 		t.Fatalf("updateLatestVersionInDirectory: %v", err)
 	}

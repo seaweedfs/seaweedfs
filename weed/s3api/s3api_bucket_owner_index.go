@@ -62,10 +62,9 @@ func bucketEntryOwner(entry *filer_pb.Entry) string {
 }
 
 func (s3a *S3ApiServer) addBucketToOwnerIndex(owner, bucket string, crtime int64) error {
-	_, err := s3a.mkFile(s3a.bucketOwnerDir(owner), bucket, nil, func(entry *filer_pb.Entry) {
+	return s3a.mkFile(s3a.bucketOwnerDir(owner), bucket, nil, func(entry *filer_pb.Entry) {
 		entry.Attributes.Crtime = crtime
 	})
-	return err
 }
 
 func (s3a *S3ApiServer) removeBucketFromOwnerIndex(owner, bucket string) error {
@@ -271,7 +270,7 @@ func (s3a *S3ApiServer) backfillBucketOwnerIndex() error {
 			break
 		}
 	}
-	if _, err := s3a.mkFile(s3a.bucketOwnerIndexPath(), bucketOwnerIndexReadyMarker, nil, nil); err != nil {
+	if err := s3a.mkFile(s3a.bucketOwnerIndexPath(), bucketOwnerIndexReadyMarker, nil, nil); err != nil {
 		return err
 	}
 	s3a.ownerIndexReady.Store(true)

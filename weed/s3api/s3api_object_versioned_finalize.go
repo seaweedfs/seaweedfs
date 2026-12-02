@@ -404,7 +404,7 @@ func (s3a *S3ApiServer) versionedFinalize(bucket, object string, versionId *stri
 			return s3a.toFilerPath(bucket, object+s3_constants.VersionsFolder+"/"+entry.Name)
 		},
 		afterCreate: func(versionEntry *filer_pb.Entry) s3err.ErrorCode {
-			if _, err := s3a.updateLatestVersionInDirectory(bucket, object, *versionId, s3a.getVersionFileName(*versionId), versionEntry); err != nil {
+			if err := s3a.updateLatestVersionInDirectory(bucket, object, *versionId, s3a.getVersionFileName(*versionId), versionEntry); err != nil {
 				glog.Errorf("putVersionedObject: failed to update latest version in directory: %v", err)
 				return s3err.ErrInternalError
 			}
