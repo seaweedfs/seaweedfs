@@ -16,52 +16,70 @@ import (
 	"google.golang.org/grpc/status"
 )
 
-// readsLevels holds the format read level each reporting process of a
-// server sent (its latest heartbeat's reads_level), in memory only. One
-// server id is shared by its per-volume processes, which may run different
-// binaries, so a server reads the lowest level any of its processes reported
-// within the freshness window (a process silent longer has gone). A
-// registered server with no such report reads level 0: unknown counts as
-// old, so a silent host never lets the format be finalized past it.
+// readsLevels holds the format read level each of a server's processes
+// reported (its latest heartbeat's reads_level), in memory only, one entry
+// per volume: a server runs one process per volume, so a later report for
+// the same volume is that volume's process (restarted or replaced) and
+// supersedes the earlier one. A server reads the lowest level of its
+// entries. Silence is not proof that a process is gone: an entry whose
+// volume the server still serves (a placement, a live line) stays, however
+// long its process has been silent; only a silent entry of a volume the
+// server no longer serves leaves after the freshness window. A registered
+// server with no entry reads level 0: unknown counts as old.
 type readsLevels struct {
 	mu     sync.Mutex
 	window time.Duration
 	now    func() time.Time
-	procs  map[string]map[string]procLevel // server -> process -> report
+	procs  map[string]map[string]procLevel // server -> volume -> report
 }
 
 type procLevel struct {
-	level uint32
-	seen  time.Time
+	level   uint32
+	process string
+	seen    time.Time
 }
 
 func newReadsLevels(window time.Duration) *readsLevels {
 	return &readsLevels{window: window, now: time.Now, procs: map[string]map[string]procLevel{}}
 }
 
-// note records the level process (of server) reported now.
-func (r *readsLevels) note(server, process string, level uint32) {
+// note records the level the process holding volume (on server) reported.
+func (r *readsLevels) note(server, volume, process string, level uint32) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.procs[server] == nil {
 		r.procs[server] = map[string]procLevel{}
 	}
-	r.procs[server][process] = procLevel{level: level, seen: r.now()}
+	r.procs[server][volume] = procLevel{level: level, process: process, seen: r.now()}
 }
 
-// of is the lowest level server's processes reported within the window,
-// and whether any did.
-func (r *readsLevels) of(server string) (uint32, bool) {
+// forget drops every entry of server (a retired host).
+func (r *readsLevels) forget(server string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	delete(r.procs, server)
+}
+
+// liveLocked returns server's entries that still count: every entry of a
+// served volume, and the others reported within the window (a silent
+// entry of an unserved volume is dropped).
+func (r *readsLevels) liveLocked(server string, served map[string]bool) map[string]procLevel {
 	cutoff := r.now().Add(-r.window)
+	for v, e := range r.procs[server] {
+		if e.seen.Before(cutoff) && !served[v] {
+			delete(r.procs[server], v)
+		}
+	}
+	return r.procs[server]
+}
+
+// of is the lowest level of server's live entries, and whether it has any.
+func (r *readsLevels) of(server string, served map[string]bool) (uint32, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	var low uint32
 	found := false
-	for p, e := range r.procs[server] {
-		if e.seen.Before(cutoff) {
-			delete(r.procs[server], p)
-			continue
-		}
+	for _, e := range r.liveLocked(server, served) {
 		if !found || e.level < low {
 			low, found = e.level, true
 		}
@@ -69,36 +87,43 @@ func (r *readsLevels) of(server string) (uint32, bool) {
 	return low, found
 }
 
-// below names server's processes that reported a level below level within
-// the window, sorted, each as "process (reads level N)".
-func (r *readsLevels) below(server string, level uint32) []string {
+// below names server's live entries below level, sorted, each as
+// "process of volume (reads level N)".
+func (r *readsLevels) below(server string, level uint32, served map[string]bool) []string {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	cutoff := r.now().Add(-r.window)
 	var out []string
-	for p, e := range r.procs[server] {
-		if !e.seen.Before(cutoff) && e.level < level {
-			out = append(out, fmt.Sprintf("%s (reads level %d)", p, e.level))
+	for v, e := range r.liveLocked(server, served) {
+		if e.level < level {
+			out = append(out, fmt.Sprintf("%s of %s (reads level %d)", e.process, v, e.level))
 		}
 	}
 	sort.Strings(out)
 	return out
 }
 
-// heartbeatProcess names the reporting process of a heartbeat: its slot's
-// incarnation (new on every process start), else its slot's data address.
-func heartbeatProcess(slots []*control.HeartbeatSlot) string {
+// heartbeatProcess names a heartbeat's volume and reporting process: its
+// slot's volume, and the slot's incarnation (new on every process start),
+// else its data address.
+func heartbeatProcess(slots []*control.HeartbeatSlot) (volume, process string) {
 	for _, s := range slots {
-		if s.GetIncarnation() != "" {
-			return s.GetIncarnation()
+		volume = s.GetVolumeId()
+		process = s.GetIncarnation()
+		if process == "" {
+			process = s.GetDataAddr()
 		}
+		return volume, process
 	}
-	for _, s := range slots {
-		if s.GetDataAddr() != "" {
-			return s.GetDataAddr()
-		}
+	return "", ""
+}
+
+// servedBy is the set of volumes server holds work for (volumesServedBy).
+func (h *Host) servedBy(server string) map[string]bool {
+	out := map[string]bool{}
+	for _, v := range h.volumesServedBy(server) {
+		out[v] = true
 	}
-	return ""
+	return out
 }
 
 // formatLevelState is the cluster's format level in memory: 0 until the
@@ -117,7 +142,7 @@ func (h *Host) formatEligible(server string) bool {
 	if level == 0 {
 		return true
 	}
-	reads, ok := h.reads.of(server)
+	reads, ok := h.reads.of(server, h.servedBy(server))
 	return ok && reads >= level
 }
 
@@ -126,7 +151,7 @@ func (h *Host) formatTooOld(server string) string {
 	if h.formatEligible(server) {
 		return ""
 	}
-	reads, ok := h.reads.of(server)
+	reads, ok := h.reads.of(server, h.servedBy(server))
 	if !ok {
 		return fmt.Sprintf("node %q has not reported its format read level; the cluster's format level is %d", server, h.formatLevel())
 	}
@@ -138,12 +163,13 @@ func (h *Host) formatTooOld(server string) string {
 func (h *Host) belowLevel(servers []string, level uint32) []string {
 	var out []string
 	for _, s := range servers {
-		reads, ok := h.reads.of(s)
+		served := h.servedBy(s)
+		reads, ok := h.reads.of(s, served)
 		switch {
 		case !ok:
 			out = append(out, fmt.Sprintf("%s (no report)", s))
 		case reads < level:
-			out = append(out, fmt.Sprintf("%s (process %s)", s, strings.Join(h.reads.below(s, level), ", ")))
+			out = append(out, fmt.Sprintf("%s (process %s)", s, strings.Join(h.reads.below(s, level, served), ", ")))
 		}
 	}
 	sort.Strings(out)
@@ -225,6 +251,7 @@ func (h *Host) RetireHost(server, confirm string) error {
 	if err := h.lifecycle.Nodes.RemoveNode(server); err != nil {
 		return fmt.Errorf("retire: %w", err)
 	}
+	h.reads.forget(server)
 	h.log.Printf("blockmaster: host %s retired from the node inventory", server)
 	return nil
 }

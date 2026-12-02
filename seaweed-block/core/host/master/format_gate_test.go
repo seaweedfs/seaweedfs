@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/seaweedfs/seaweed-block/core/adapter"
+	"github.com/seaweedfs/seaweed-block/core/authority"
 	"github.com/seaweedfs/seaweed-block/core/lifecycle"
 	control "github.com/seaweedfs/seaweed-block/core/rpc/control"
 	"github.com/seaweedfs/seaweed-block/core/rpc/lifecycleclient"
@@ -176,7 +177,7 @@ func TestFinalizeFormatNeedsEveryRegisteredHostAndIsDurable(t *testing.T) {
 	for _, step := range []struct {
 		reads *uint32
 		want  string
-	}{{nil, "node-b (no report)"}, {ptr(uint32(0)), "node-b (process 127.0.0.1:19311 (reads level 0))"}} {
+	}{{nil, "node-b (no report)"}, {ptr(uint32(0)), "node-b (process 127.0.0.1:19311 of hb-node-b (reads level 0))"}} {
 		if step.reads != nil {
 			if err := r.fgHeartbeat("node-b", *step.reads); err != nil {
 				t.Fatal(err)
@@ -308,7 +309,7 @@ func TestAServerReadsTheLowestLevelOfItsProcesses(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, err := r.lc.FinalizeFormat(r.ctx, &control.FinalizeFormatRequest{Level: 1})
-	if reasonOf(err) != lifecycleclient.ReasonFormatHostsTooOld || !strings.Contains(status.Convert(err).Message(), "old-proc (reads level 0)") {
+	if reasonOf(err) != lifecycleclient.ReasonFormatHostsTooOld || !strings.Contains(status.Convert(err).Message(), "old-proc of va (reads level 0)") {
 		t.Fatalf("finalize with an old process beside a new one on node-b: %v", err)
 	}
 	r.m.format.v.Store(1)
@@ -323,56 +324,97 @@ func TestAServerReadsTheLowestLevelOfItsProcesses(t *testing.T) {
 	}
 }
 
-// A process silent longer than the freshness window has gone: it no longer
-// holds its server's level down.
-func TestAGoneProcessNoLongerHoldsItsServersLevel(t *testing.T) {
+// Silence is not proof that a process is gone: an entry of a volume its
+// server still serves stays, however long its process is silent; an
+// unserved volume's silent entry leaves after the window; a later report
+// for the same volume (its restarted or replaced process) supersedes it.
+func TestAServerKeepsASilentProcessThatStillHoldsItsVolume(t *testing.T) {
 	rl := newReadsLevels(time.Minute)
 	now := time.Unix(1000, 0)
 	rl.now = func() time.Time { return now }
-	rl.note("s", "old", 0)
-	rl.note("s", "new", 1)
-	if l, ok := rl.of("s"); !ok || l != 0 {
-		t.Fatalf("both live: level %d %v, want 0", l, ok)
-	}
+	rl.note("s", "va", "old", 0)
+	rl.note("s", "vb", "new", 1)
 	now = now.Add(2 * time.Minute)
-	rl.note("s", "new", 1)
-	if l, ok := rl.of("s"); !ok || l != 1 {
-		t.Fatalf("the old process silent past the window: level %d %v, want 1", l, ok)
+	rl.note("s", "vb", "new", 1)
+	if l, ok := rl.of("s", map[string]bool{"va": true}); !ok || l != 0 {
+		t.Fatalf("va still served, its process silent past the window: level %d %v, want 0", l, ok)
+	}
+	if l, ok := rl.of("s", map[string]bool{}); !ok || l != 1 {
+		t.Fatalf("va no longer served and silent: level %d %v, want 1", l, ok)
+	}
+	rl.note("s", "va", "old", 0)
+	rl.note("s", "va", "restarted", 1)
+	if l, ok := rl.of("s", map[string]bool{"va": true}); !ok || l != 1 {
+		t.Fatalf("va's process replaced by one reading 1: level %d %v, want 1", l, ok)
 	}
 }
 
-// A bind decided on a server's observations is not published once another
-// of that server's processes reports a lower read level: the publication
-// boundary judges the server's current capability (codex01's AMEND P1 2).
-// The control, with no old process, binds.
-func TestAPublicationToAServerThatTurnedOutOldIsRefused(t *testing.T) {
+// codex01's schedule: an old process holds a placed volume, a new sibling
+// keeps reporting, the old one falls silent past the freshness window. The
+// finalize stays refused naming the old process, and at level 1 a placement
+// or a move onto the server stays refused.
+func TestASilentOldHolderKeepsTheFinalizeAndNewWorkRefused(t *testing.T) {
+	r := newIsolationRig(t, false, t.TempDir(), t.TempDir())
+	now := time.Now()
+	r.m.reads.now = func() time.Time { return now }
+	if err := r.fgHeartbeat("node-a", 1); err != nil {
+		t.Fatal(err)
+	}
+	r.createVolume(t, "va")
+	r.place(t, "va", "node-b")
+	if err := r.fgProcessHeartbeat("node-b", "old-proc", "va", 0); err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(time.Hour) // past any freshness window: the old process is silent
+	if err := r.fgHeartbeat("node-a", 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.fgProcessHeartbeat("node-b", "new-proc", "vb", 1); err != nil {
+		t.Fatal(err)
+	}
+	_, err := r.lc.FinalizeFormat(r.ctx, &control.FinalizeFormatRequest{Level: 1})
+	if reasonOf(err) != lifecycleclient.ReasonFormatHostsTooOld || !strings.Contains(status.Convert(err).Message(), "old-proc of va (reads level 0)") {
+		t.Fatalf("finalize with a silent old holder of va: %v", err)
+	}
+	r.m.format.v.Store(1)
+	if why := r.m.formatTooOld("node-b"); why == "" {
+		t.Fatal("level 1: node-b takes new work while its silent old process still holds va")
+	}
+	r.createVolume(t, "fresh")
+	if _, err := r.ws.RegisterWorkspaceBinding(r.ctx, &control.WorkspaceBinding{VolumeId: "fresh", ServerId: "node-b", DataAddr: "127.0.0.1:19321", CtrlAddr: "127.0.0.1:19322"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.ws.PlaceWorkspace(r.ctx, &control.WorkspacePlacement{VolumeId: "fresh", ServerId: "node-b", ReplicaId: "r1"}); status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("level 1: a placement onto node-b: %v, want refused", err)
+	}
+}
+
+// The publication boundary judges the server's level when the ask is
+// published: an ask whose server reads below the cluster's level is refused
+// there and its publish never runs; the control publishes (codex01's AMEND
+// P2: the admission itself, called with a recording publish).
+func TestThePublicationBoundaryRefusesAnAskForAnOldServer(t *testing.T) {
 	for _, old := range []bool{true, false} {
 		t.Run(map[bool]string{true: "old-process", false: "control"}[old], func(t *testing.T) {
 			r := newIsolationRig(t, false, t.TempDir(), t.TempDir())
-			if old {
-				if err := r.fgProcessHeartbeat("node-b", "old-proc", "other", 0); err != nil {
-					t.Fatal(err)
-				}
-			}
-			r.m.format.v.Store(1)
 			r.createVolume(t, "v")
 			r.place(t, "v", "node-b")
-			if _, err := r.obs.ReportHeartbeat(r.ctx, &control.HeartbeatReport{ServerId: "node-b", SentAt: timestamppb.Now(), Reachable: true, Eligible: true, ReadsLevel: 1,
-				Slots: []*control.HeartbeatSlot{{VolumeId: "v", ReplicaId: "r1", DataAddr: "127.0.0.1:19301", CtrlAddr: "127.0.0.1:19302", Incarnation: "new-proc", Reachable: true, Eligible: true}}}); err != nil {
+			level := uint32(1)
+			if old {
+				level = 0
+			}
+			if err := r.fgProcessHeartbeat("node-b", "proc", "v", level); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := r.m.RunLifecycleProductTick(); err != nil {
-				t.Fatal(err)
+			r.m.format.v.Store(1)
+			published := false
+			err := r.m.admitWorkspacePublication(authority.AssignmentAsk{VolumeID: "v", ReplicaID: "r1", DataAddr: "127.0.0.1:19301", CtrlAddr: "127.0.0.1:19302", Intent: authority.IntentBind},
+				func() error { published = true; return nil })
+			if old && (err == nil || published || !strings.Contains(err.Error(), "binary_too_old")) {
+				t.Fatalf("level 1, node-b's process reads 0: err %v, published %v; want refused before the publish", err, published)
 			}
-			bound := false
-			for end := time.Now().Add(3 * time.Second); time.Now().Before(end) && !bound; time.Sleep(50 * time.Millisecond) {
-				_, bound = r.m.Publisher().VolumeAuthorityLine("v")
-			}
-			if old && bound {
-				t.Fatal("v was bound on node-b while an old process of node-b is live at level 1")
-			}
-			if !old && !bound {
-				t.Fatal("control: v was not bound on node-b, whose only process reads level 1")
+			if !old && (err != nil || !published) {
+				t.Fatalf("control: err %v, published %v; want published", err, published)
 			}
 		})
 	}
