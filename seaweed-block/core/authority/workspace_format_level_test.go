@@ -170,7 +170,7 @@ func TestTheForcedBarrierFollowsTheFormatLevel(t *testing.T) {
 
 // A clamped level-0 grant raises the deadline with this process's monotonic
 // reading, so the level-1 barrier after a finalize (with no renewal after
-// it) cannot be moved by a wall-clock step (codex01's AMEND P1 1).
+// it) cannot be moved by a wall-clock step.
 func TestAClampedLevel0GrantKeepsTheMonotonicReading(t *testing.T) {
 	disk, _ := newTempStore(t)
 	base := time.Now() // monotonic
