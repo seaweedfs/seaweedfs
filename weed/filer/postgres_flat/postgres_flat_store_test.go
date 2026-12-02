@@ -2,6 +2,8 @@ package postgres_flat
 
 import (
 	"context"
+	"fmt"
+	"sort"
 	"strings"
 	"testing"
 
@@ -138,4 +140,95 @@ func TestLocalePathColumnListsInByteOrder(t *testing.T) {
 	}
 	t.Cleanup(store.Shutdown)
 	store_test.TestFilerStoreConformance(t, store)
+}
+
+// TestListsChildrenBetweenSubtrees lists directories whose children sort
+// between the rows of their siblings' subtrees, as versioned objects do.
+func TestListsChildrenBetweenSubtrees(t *testing.T) {
+	store := newTestStore(t, store_test.NewPostgresTestDatabase(t))
+	ctx := context.Background()
+	store.OnBucketCreation("bkt")
+	children := map[string][]string{}
+	add := func(p string) {
+		if err := store.InsertEntry(ctx, &filer.Entry{FullPath: util.FullPath(p), Attr: filer.Attr{Mode: 0644}}); err != nil {
+			t.Fatal(err)
+		}
+		dir, name := util.FullPath(p).DirAndName()
+		children[dir] = append(children[dir], name)
+	}
+	for _, dir := range []string{"/d", "/buckets/bkt", "/buckets/bkt/k"} {
+		for _, name := range []string{"a", "a-b", "a0", "big", "deep", "f1", "f2", "obj.versions", "obj", "z"} {
+			add(dir + "/" + name)
+		}
+		for i := 0; i < 3; i++ {
+			add(fmt.Sprintf("%s/a/x%d", dir, i))
+			add(fmt.Sprintf("%s/obj.versions/v%d", dir, i))
+		}
+		for i := 0; i < 40; i++ {
+			add(fmt.Sprintf("%s/big/f%02d", dir, i))
+		}
+		add(dir + "/deep/x")
+		add(dir + "/deep/x/y")
+		add(dir + "/deep/x/y/z")
+	}
+	for dir := range children {
+		sort.Strings(children[dir])
+	}
+
+	list := func(dir, start string, inclusive bool, limit int64, prefix string) (names []string) {
+		_, err := store.ListDirectoryPrefixedEntries(ctx, util.FullPath(dir), start, inclusive, limit, prefix, func(entry *filer.Entry) (bool, error) {
+			names = append(names, entry.Name())
+			return true, nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return names
+	}
+	want := func(dir, start string, inclusive bool, limit int64, prefix string) (names []string) {
+		for _, name := range children[dir] {
+			if (name > start || inclusive && name == start) && strings.HasPrefix(name, prefix) && int64(len(names)) <= limit {
+				names = append(names, name)
+			}
+		}
+		return names
+	}
+	for _, batches := range [][3]int{{1, 4, 3}, {2, 3, 1}, {8, 4096, 64}} {
+		prevMin, prevMax, prevSkip := abstract_sql.SetPathListBatchesForTest(int64(batches[0]), int64(batches[1]), batches[2])
+		for _, dir := range []string{"/d", "/d/big", "/d/deep", "/buckets/bkt", "/buckets/bkt/k", "/buckets/bkt/obj.versions", "/"} {
+			for _, start := range []string{"", "a", "a-b", "big", "obj", "obj.versions", "zz"} {
+				for _, prefix := range []string{"", "a", "obj", "f"} {
+					for _, limit := range []int64{0, 1, 2, 5, 1000} {
+						for _, inclusive := range []bool{false, true} {
+							got, expected := list(dir, start, inclusive, limit, prefix), want(dir, start, inclusive, limit, prefix)
+							if strings.Join(got, ",") != strings.Join(expected, ",") {
+								t.Fatalf("batches %v: list %s from %q (inclusive %v) prefix %q limit %d = %v, want %v", batches, dir, start, inclusive, prefix, limit, got, expected)
+							}
+						}
+					}
+				}
+			}
+		}
+		abstract_sql.SetPathListBatchesForTest(prevMin, prevMax, prevSkip)
+	}
+
+	// Within a transaction the callback may query on the listing's connection.
+	txCtx, err := store.BeginTransaction(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.RollbackTransaction(txCtx)
+	var names []string
+	if _, err = store.ListDirectoryEntries(txCtx, "/d", "", false, 100, func(entry *filer.Entry) (bool, error) {
+		if _, err := store.FindEntry(txCtx, entry.FullPath); err != nil {
+			return false, err
+		}
+		names = append(names, entry.Name())
+		return true, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(names, ",") != strings.Join(children["/d"], ",") {
+		t.Fatalf("list in a transaction = %v, want %v", names, children["/d"])
+	}
 }

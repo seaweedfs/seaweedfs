@@ -1,6 +1,7 @@
 package postgres
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 
@@ -37,6 +38,19 @@ func TestFlatStatementsAddressRowsByPath(t *testing.T) {
 	}
 	gen.ForceBinaryCollation = true
 	if list, _ = gen.GetSqlListInclusive("filemeta", "/dir", "", "%", 10); !strings.Contains(list, `ORDER BY name COLLATE "C"`) {
+		t.Fatalf("list without a byte-ordered column: %s", list)
+	}
+}
+
+func TestFlatPathListing(t *testing.T) {
+	gen := &SqlGenPostgresFlat{}
+	list, args := gen.GetSqlListPath("bkt", "/a", "/a/b", "/a/", "/a0", 100)
+	if !strings.Contains(list, "CASE WHEN directory=$1 THEN meta END") || !strings.Contains(list, "WHERE path>$2 AND path>=$3 AND path<$4 ORDER BY path ASC LIMIT $5") ||
+		fmt.Sprint(args) != fmt.Sprint([]interface{}{"/a", "/a/b", "/a/", "/a0", int64(100)}) {
+		t.Fatalf("list %s %v", list, args)
+	}
+	gen.ForceBinaryCollation = true
+	if list, _ = gen.GetSqlListPath("bkt", "/", "", "/", "0", 1); !strings.Contains(list, `ORDER BY path COLLATE "C"`) {
 		t.Fatalf("list without a byte-ordered column: %s", list)
 	}
 }

@@ -18,7 +18,10 @@ const DefaultFlatCreateTableQuery = `CREATE TABLE IF NOT EXISTS "%s" (path TEXT 
 // DefaultFlatUpsertQuery takes $1 path, $2 directory, $3 name and $4 meta.
 const DefaultFlatUpsertQuery = `INSERT INTO "%s" (path,directory,name,meta) VALUES($1,$2,$3,$4) ON CONFLICT (path) DO UPDATE SET meta=EXCLUDED.meta`
 
-var _ = abstract_sql.SqlGenerator(&SqlGenPostgresFlat{})
+var (
+	_ = abstract_sql.SqlGenerator(&SqlGenPostgresFlat{})
+	_ = abstract_sql.PathListSqlGenerator(&SqlGenPostgresFlat{})
+)
 
 func flatPath(key abstract_sql.RowKey) string {
 	switch key.Directory {
@@ -80,4 +83,15 @@ func (gen *SqlGenPostgresFlat) GetSqlListInclusive(tableName string, dir, startF
 	name := gen.nameExpr()
 	return fmt.Sprintf(`SELECT name, meta FROM "%s" WHERE directory=$1 AND %s>=$2 AND %s like $3 ESCAPE '!' ORDER BY %s ASC LIMIT $4`, tableIdent(tableName), name, name, name),
 		[]interface{}{dir, startFileName, namePattern, limit}
+}
+
+// GetSqlListPath leaves meta out of the rows below dir's children, which a
+// directory listing skips.
+func (gen *SqlGenPostgresFlat) GetSqlListPath(tableName, dir, after, from, to string, limit int64) (string, []interface{}) {
+	path := "path"
+	if gen.ForceBinaryCollation {
+		path = `path COLLATE "C"`
+	}
+	return fmt.Sprintf(`SELECT directory, name, CASE WHEN directory=$1 THEN meta END FROM "%s" WHERE %s>$2 AND %s>=$3 AND %s<$4 ORDER BY %s ASC LIMIT $5`, tableIdent(tableName), path, path, path, path),
+		[]interface{}{dir, after, from, to, limit}
 }
