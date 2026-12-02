@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/util"
+	"github.com/spf13/viper"
 )
 
 // closeTracker is a KMSProvider that records whether it was closed.
@@ -110,6 +111,41 @@ func TestAddKMSProviderDoesNotBlockLookups(t *testing.T) {
 	close(release)
 	if err := <-added; err != nil {
 		t.Fatalf("AddKMSProvider (slow): %v", err)
+	}
+}
+
+func TestViperConfigMatchesMixedCaseProviderNames(t *testing.T) {
+	RegisterProvider("case-test", func(util.Configuration) (KMSProvider, error) {
+		return newCountingKMSProvider(), nil
+	})
+	v := viper.New()
+	v.SetConfigType("toml")
+	if err := v.ReadConfig(strings.NewReader(`
+[kms]
+default_provider = "MyVault"
+
+[kms.providers.MyVault]
+type = "case-test"
+cache_enabled = false
+
+[kms.buckets.logs]
+provider = "MyVault"
+`)); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		GetKMSManager().RemoveKMSProvider("myvault")
+		SetGlobalKMSProvider(nil)
+	}()
+
+	if err := NewConfigLoader(v).LoadConfigurations(); err != nil {
+		t.Fatal(err)
+	}
+	if got := GetKMSManager().GetBucketKMSProvider("logs"); got != "myvault" {
+		t.Fatalf("bucket logs uses %q, want myvault", got)
+	}
+	if GetGlobalKMS() == nil {
+		t.Fatal("the default provider isn't global")
 	}
 }
 
@@ -276,13 +312,14 @@ func TestLoadingAProviderChecksOnlyThatProvider(t *testing.T) {
 		configs:   make(map[string]*KMSConfig),
 		bucketKMS: make(map[string]string),
 	}}
-	providers := make(map[string]interface{})
-	for _, name := range []string{"a", "b", "c"} {
-		providers[name] = map[string]interface{}{"type": "load-check-test", "cache_enabled": false}
+	settings := &kmsSettings{providers: make(map[string]interface{}), names: []string{"a", "b", "c"}}
+	for _, name := range settings.names {
+		settings.providers[name] = map[string]interface{}{"type": "load-check-test", "cache_enabled": false}
 	}
+	defer SetGlobalKMSProvider(nil)
 
-	if err := loader.loadKMSProviders(providers); err != nil {
-		t.Fatalf("loadKMSProviders: %v", err)
+	if err := loader.load(settings); err != nil {
+		t.Fatalf("load: %v", err)
 	}
 	if len(created) != 3 {
 		t.Fatalf("created %d providers, want 3", len(created))
@@ -317,5 +354,33 @@ func TestHealthChecksDoNotWaitForEachOther(t *testing.T) {
 	close(release)
 	if health := <-done; len(health) != 2 || health["a"] != nil || health["b"] != nil {
 		t.Fatalf("health = %v, want both providers healthy", health)
+	}
+}
+
+func TestGlobalProviderWithoutADefaultIsTheFirstByName(t *testing.T) {
+	RegisterProvider("first-by-name-test", func(util.Configuration) (KMSProvider, error) {
+		return newCountingKMSProvider(), nil
+	})
+	defer SetGlobalKMSProvider(nil)
+	for i := 0; i < 20; i++ {
+		loader := &ConfigLoader{manager: &KMSManager{
+			providers: make(map[string]KMSProvider),
+			configs:   make(map[string]*KMSConfig),
+			bucketKMS: make(map[string]string),
+		}}
+		settings := &kmsSettings{providers: make(map[string]interface{}), names: []string{"a", "b", "c"}}
+		for _, name := range settings.names {
+			settings.providers[name] = map[string]interface{}{"type": "first-by-name-test", "cache_enabled": false}
+		}
+		if err := loader.load(settings); err != nil {
+			t.Fatalf("load: %v", err)
+		}
+		want, err := loader.manager.GetKMSProviderByName("a")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if GetGlobalKMS() != want {
+			t.Fatalf("load %d: the global provider isn't a", i)
+		}
 	}
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -361,7 +362,7 @@ func (km *KMSManager) GetKMSProviderByName(name string) (KMSProvider, error) {
 	return provider, nil
 }
 
-// ListKMSProviders returns all configured KMS provider names
+// ListKMSProviders returns all configured KMS provider names in name order
 func (km *KMSManager) ListKMSProviders() []string {
 	km.mu.RLock()
 	defer km.mu.RUnlock()
@@ -370,6 +371,7 @@ func (km *KMSManager) ListKMSProviders() []string {
 	for name := range km.providers {
 		names = append(names, name)
 	}
+	sort.Strings(names)
 
 	return names
 }

@@ -2712,32 +2712,23 @@ func (iam *IdentityAccessManagement) LoadS3ApiConfigurationFromCredentialManager
 	return nil
 }
 
-// initializeKMSFromConfig loads KMS configuration from TOML format
+// initializeKMSFromConfig loads the optional "kms" block of the JSON identities file.
+// A file that isn't JSON is left for the identities load to report.
 func (iam *IdentityAccessManagement) initializeKMSFromConfig(configContent []byte) error {
-	// JSON-only KMS configuration
-	if err := iam.initializeKMSFromJSON(configContent); err == nil {
-		glog.V(1).Infof("Successfully loaded KMS configuration from JSON format")
-		return nil
-	}
-
-	glog.V(2).Infof("No KMS configuration found in S3 config - SSE-KMS will not be available")
-	return nil
-}
-
-// initializeKMSFromJSON loads KMS configuration from JSON format when provided in the same file
-func (iam *IdentityAccessManagement) initializeKMSFromJSON(configContent []byte) error {
-	// Parse as generic JSON and extract optional "kms" block
 	var m map[string]any
-	if err := json.Unmarshal([]byte(strings.TrimSpace(string(configContent))), &m); err != nil {
-		return err
+	if err := json.Unmarshal(configContent, &m); err != nil {
+		return nil
 	}
 	kmsVal, ok := m["kms"]
 	if !ok {
-		return fmt.Errorf("no KMS section found")
+		glog.V(2).Infof("No KMS configuration found in S3 config - SSE-KMS will not be available")
+		return nil
 	}
-
-	// Load KMS configuration directly from the parsed JSON data
-	return kms.LoadKMSFromConfig(kmsVal)
+	if err := kms.LoadKMSFromConfig(kmsVal); err != nil {
+		return err
+	}
+	glog.V(1).Infof("Successfully loaded KMS configuration from JSON format")
+	return nil
 }
 
 // SetIAMIntegration sets the IAM integration for advanced authentication and authorization.
