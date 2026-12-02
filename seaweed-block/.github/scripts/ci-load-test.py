@@ -52,7 +52,10 @@ class LoadTest(unittest.TestCase):
                 'import pathlib,signal,sys,time; signal.signal(signal.SIGTERM, signal.SIG_IGN); '
                 'pathlib.Path(sys.argv[1]).touch(); time.sleep(30)', str(ready)])
             try:
+                deadline = time.monotonic()+10
                 while not ready.exists():
+                    self.assertIsNone(stubborn.poll(), 'the stand-in exited before it was ready')
+                    self.assertLess(time.monotonic(), deadline, 'the stand-in never became ready')
                     time.sleep(0.01)
                 output.with_suffix('.pid.json').write_text(json.dumps(dict(pid=stubborn.pid, start=load.identity(stubborn.pid))))
                 began = time.monotonic()

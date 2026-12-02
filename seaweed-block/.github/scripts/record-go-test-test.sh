@@ -15,6 +15,9 @@ if [ "${FAKE_GO_LARGE:-0}" = 1 ]; then
   for ((i=0; i<10000; i++)); do printf '%s\n' '{"Action":"output","Output":"draining after recorder failure\n"}'; done
 fi
 echo 'fixture stderr' >&2
+if [ "${FAKE_GO_LARGE_STDERR:-0}" = 1 ]; then
+  for ((i=0; i<10000; i++)); do echo 'stderr draining after recorder failure' >&2; done
+fi
 exit "${FAKE_GO_EXIT:-0}"
 EOF
 chmod +x "$root/bin/go"
@@ -57,5 +60,16 @@ for want in 0 7; do
   test "$code" = "$want"
   grep -q 'draining after recorder failure' "$root/console"
   grep -q 'the recorder exited' "$root/stderr"
+  # The stderr reader dies with a large stderr still to come.
+  code=0
+  PYTHON="$root/bin/dead-recorder" FAKE_GO_LARGE_STDERR=1 FAKE_GO_EXIT=$want bash "$here/record-go-test.sh" "$root/dead.json" >"$root/console" 2>"$root/stderr" || code=$?
+  test "$code" = "$want"
+  grep -q 'stderr draining after recorder failure' "$root/stderr"
+  # The recorder cannot start at all (no such interpreter).
+  code=0
+  PYTHON="$root/bin/no-such-python" FAKE_GO_LARGE=1 FAKE_GO_LARGE_STDERR=1 FAKE_GO_EXIT=$want bash "$here/record-go-test.sh" "$root/dead.json" >"$root/console" 2>"$root/stderr" || code=$?
+  test "$code" = "$want"
+  grep -q 'draining after recorder failure' "$root/console"
+  grep -q 'stderr draining after recorder failure' "$root/stderr"
 done
 echo 'record-go-test: output, timestamp, elapsed, append, dead-recorder and exit-status controls PASS'
