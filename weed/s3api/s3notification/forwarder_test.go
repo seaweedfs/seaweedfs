@@ -71,10 +71,10 @@ func (b *fakeBroker) purgeBefore(rangeStart int32, start int64) {
 	b.logs[fakeLogKey{b.version, rangeStart}].start = start
 }
 
-func (b *fakeBroker) repartition(version int64) {
+func (b *fakeBroker) repartition(version int64, count int32) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	b.version = version
+	b.version, b.partitionCount = version, count
 }
 
 func (b *fakeBroker) fetchCount(key fakeLogKey) int {
@@ -95,6 +95,16 @@ func (b *fakeBroker) FetchMessage(ctx context.Context, req *mq_pb.FetchMessageRe
 		b.fetches = map[fakeLogKey]int{}
 	}
 	b.fetches[key]++
+	// like the real broker, serve only an assigned range, matched by range alone
+	assigned := false
+	for _, p := range b.assignedLocked() {
+		if p.RangeStart == req.Partition.RangeStart && p.RangeStop == req.Partition.RangeStop {
+			assigned, key = true, fakeLogKey{p.UnixTimeNs, p.RangeStart}
+		}
+	}
+	if !assigned {
+		return &mq_pb.FetchMessageResponse{Error: "partition not found", ErrorCode: 1, NextOffset: req.StartOffset}, nil
+	}
 	log := b.logs[key]
 	if log == nil {
 		log = &fakeLog{}
@@ -126,13 +136,15 @@ func (b *fakeBroker) FetchMessage(ctx context.Context, req *mq_pb.FetchMessageRe
 
 // memoryPositions stores positions with the same fencing rule as the filer storage.
 type memoryPositions struct {
-	mu        sync.Mutex
-	positions map[fakeLogKey]offset.ConsumerGroupPosition
-	refused   int
+	mu         sync.Mutex
+	positions  map[fakeLogKey]offset.ConsumerGroupPosition
+	partitions map[fakeLogKey]topic.Partition
+	refused    int
+	listed     []string
 }
 
 func newMemoryPositions() *memoryPositions {
-	return &memoryPositions{positions: map[fakeLogKey]offset.ConsumerGroupPosition{}}
+	return &memoryPositions{positions: map[fakeLogKey]offset.ConsumerGroupPosition{}, partitions: map[fakeLogKey]topic.Partition{}}
 }
 
 func (m *memoryPositions) LoadConsumerGroupPosition(ctx context.Context, t topic.Topic, p topic.Partition, group string) (*offset.ConsumerGroupPosition, error) {
@@ -152,6 +164,7 @@ func (m *memoryPositions) SaveConsumerGroupPosition(ctx context.Context, t topic
 		return fmt.Errorf("saved %s under %s", group, t)
 	}
 	key := fakeLogKey{p.UnixTimeNs, p.RangeStart}
+	m.partitions[key] = p
 	if stored, ok := m.positions[key]; ok && position.Generation != 0 &&
 		(stored.Generation > position.Generation || (stored.Generation == position.Generation && stored.Writer != position.Writer)) {
 		m.refused++
@@ -159,6 +172,19 @@ func (m *memoryPositions) SaveConsumerGroupPosition(ctx context.Context, t topic
 	}
 	m.positions[key] = *position
 	return nil
+}
+
+// ListConsumerGroupPositions lists what was saved, and remembers the listing.
+func (m *memoryPositions) ListConsumerGroupPositions(ctx context.Context, t topic.Topic, group string) (map[string]*offset.ConsumerGroupPosition, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	positions := map[string]*offset.ConsumerGroupPosition{}
+	for key, p := range m.partitions {
+		position := m.positions[key]
+		positions[topic.PartitionDir(t, p)] = &position
+		m.listed = append(m.listed, topic.PartitionDir(t, p))
+	}
+	return positions, nil
 }
 
 // get is the position of the first generation's partition at rangeStart.
@@ -420,37 +446,49 @@ func TestForwarderSkipsRecordsThatCanNeverBeDelivered(t *testing.T) {
 	}
 }
 
-func TestForwarderFollowsARepartitionAndDrainsTheReplacedPartitions(t *testing.T) {
+func TestForwarderFollowsARepartitionAndStopsTheRemovedRanges(t *testing.T) {
 	s := newForwarderSetup(t)
 	s.hook.setStatus(http.StatusServiceUnavailable)
 	s.broker.appendRecords("a", "b")
-	s.forwarder(t, "gw1").Sync(s.registry(t, "split"))
+	first := s.forwarder(t, "gw1")
+	first.Sync(s.registry(t, "split"))
 	waitUntil(t, "a send attempt", func() bool { return s.hook.attempts() > 0 })
 
-	// the topic is repartitioned while the old partition still holds a and b
-	s.broker.repartition(7)
+	// a repartition to two ranges removes the four old ones; the batch already
+	// fetched from the first still goes out, and then its loop ends, since the
+	// broker refuses removed ranges
+	removed := fakeLogKey{0, 0}
+	s.broker.repartition(7, 2)
 	s.broker.appendRecords("c")
+	waitUntil(t, "the new range fetched", func() bool { return s.broker.fetchCount(fakeLogKey{7, 0}) > 0 })
 	s.hook.setStatus(http.StatusOK)
-	waitUntil(t, "a, b and c delivered", func() bool { return len(s.hook.deliveredNames(t)) >= 3 })
+	waitUntil(t, "three records delivered", func() bool { return len(s.hook.deliveredNames(t)) >= 3 })
 	got := s.hook.deliveredNames(t)
 	slices.Sort(got)
 	if strings.Join(got, ",") != "a,b,c" {
 		t.Fatalf("delivered %v", got)
 	}
-	waitUntil(t, "the new partition's offset stored", func() bool { return s.positions.getAt(fakeLogKey{7, 0}).Value == 1 })
-	if old := s.positions.get(0).Value; old != 2 {
-		t.Fatalf("replaced partition stored offset %d, want 2", old)
-	}
-
-	// the replaced partitions, drained, stop fetching
-	replaced := fakeLogKey{0, 0}
-	waitUntil(t, "the replaced partition's loop to end", func() bool {
-		before := s.broker.fetchCount(replaced)
+	waitUntil(t, "the new range's offset stored", func() bool { return s.positions.getAt(fakeLogKey{7, 0}).Value == 1 })
+	waitUntil(t, "the removed range's loop to end", func() bool {
+		before := s.broker.fetchCount(removed)
 		time.Sleep(100 * time.Millisecond)
-		return s.broker.fetchCount(replaced) == before
+		return s.broker.fetchCount(removed) == before
 	})
-	if s.broker.fetchCount(fakeLogKey{7, 0}) == 0 {
-		t.Fatal("the new partition was never fetched")
+
+	// a restart looks only at the listed ranges, and reports the stranded offsets
+	first.Close()
+	before := s.broker.fetchCount(removed)
+	s.forwarder(t, "gw2").Sync(s.registry(t, "split"))
+	s.broker.appendRecords("d")
+	waitUntil(t, "d delivered", func() bool { return len(s.hook.deliveredNames(t)) >= 4 })
+	if after := s.broker.fetchCount(removed); after != before {
+		t.Fatalf("the removed range was fetched %d times after the restart", after-before)
+	}
+	s.positions.mu.Lock()
+	listed := strings.Join(s.positions.listed, ",")
+	s.positions.mu.Unlock()
+	if !strings.Contains(listed, "v1970-01-01-00-00-00/0000-0630") {
+		t.Fatalf("stored offsets listed %s, want the removed ranges among them", listed)
 	}
 }
 

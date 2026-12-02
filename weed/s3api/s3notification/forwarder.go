@@ -61,6 +61,7 @@ type forwarderLock interface {
 type positionStore interface {
 	LoadConsumerGroupPosition(ctx context.Context, t topic.Topic, p topic.Partition, consumerGroup string) (*offset.ConsumerGroupPosition, error)
 	SaveConsumerGroupPosition(ctx context.Context, t topic.Topic, p topic.Partition, consumerGroup string, position *offset.ConsumerGroupPosition) error
+	ListConsumerGroupPositions(ctx context.Context, t topic.Topic, consumerGroup string) (map[string]*offset.ConsumerGroupPosition, error)
 }
 
 // Forwarder delivers each target's topic to the target's destination. Every
@@ -278,9 +279,9 @@ func (tf *targetForwarder) run(ctx context.Context) {
 type forwardPartition struct {
 	partition topic.Partition
 	leader    string
-	// retired is set once the topic no longer lists the partition: a
-	// repartition replaced it, so nothing more is written to it
-	retired atomic.Bool
+	// removed is set once the topic no longer lists the partition; its loop
+	// ends after the batch in hand, since the broker no longer serves the range
+	removed atomic.Bool
 }
 
 // lead forwards every partition until ctx ends or one finds itself deposed. A
@@ -303,11 +304,13 @@ func (tf *targetForwarder) lead(ctx context.Context, lock forwarderLock, generat
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	tf.reportUnlisted(ctx, partitions)
 	results := make(chan error)
 	loops := map[topic.Partition]*forwardPartition{}
 	running := 0
-	// adopt starts a loop for each listed partition without one, and retires
-	// the loops of partitions a repartition replaced
+	// adopt starts a loop for each listed partition without one, and stops the
+	// loops of partitions a repartition removed: the broker serves only
+	// assigned ranges, so a removed range can no longer be read
 	adopt := func(partitions []*forwardPartition) {
 		listed := map[topic.Partition]bool{}
 		for _, p := range partitions {
@@ -322,6 +325,7 @@ func (tf *targetForwarder) lead(ctx context.Context, lock forwarderLock, generat
 			running++
 			go func() {
 				err := tf.forward(ctx, lock, p, generation, reclaim)
+				tf.setLag(p.partition, 0)
 				if err != nil {
 					cancel()
 				}
@@ -330,7 +334,10 @@ func (tf *targetForwarder) lead(ctx context.Context, lock forwarderLock, generat
 		}
 		for key, p := range loops {
 			if !listed[key] {
-				p.retired.Store(true)
+				glog.Errorf("notification target %s: topic %s no longer lists partition %v; forwarding of it stops after the batch in hand, and its records past the stored offset will not be delivered",
+					tf.name, tf.topic, key)
+				p.removed.Store(true)
+				delete(loops, key)
 			}
 		}
 	}
@@ -367,7 +374,7 @@ func (tf *targetForwarder) forward(ctx context.Context, lock forwarderLock, p *f
 	}
 	b := tf.backoff()
 	var stallWarned time.Time
-	for ctx.Err() == nil && lock.IsLocked() {
+	for ctx.Err() == nil && lock.IsLocked() && !p.removed.Load() {
 		resp, err := tf.fetch(ctx, p, next)
 		if err == nil && resp.ErrorCode == broker.BrokerErrorOffsetOutOfRange && resp.LogStartOffset > next {
 			if stored {
@@ -405,11 +412,6 @@ func (tf *targetForwarder) forward(ctx context.Context, lock forwarderLock, p *f
 					return err
 				}
 				continue
-			}
-			if p.retired.Load() && next >= resp.HighWaterMark {
-				glog.V(0).Infof("notification target %s: partition %v replaced and fully delivered", tf.name, p.partition)
-				tf.setLag(p.partition, 0)
-				return nil
 			}
 			if next < resp.HighWaterMark && time.Since(stallWarned) >= forwardStallWarnInterval {
 				// the broker has records past next but returns none; waiting keeps them, skipping would lose them
@@ -634,6 +636,26 @@ func (tf *targetForwarder) lookUp(ctx context.Context) ([]*forwardPartition, err
 		return partitions, nil
 	}
 	return nil, lastErr
+}
+
+// reportUnlisted logs, loudly, each partition holding a stored offset that the
+// topic no longer lists: a repartition removed it, the broker no longer serves
+// it, and whatever it held past that offset is not delivered.
+func (tf *targetForwarder) reportUnlisted(ctx context.Context, partitions []*forwardPartition) {
+	listCtx, cancel := context.WithTimeout(ctx, forwardRPCTimeout)
+	defer cancel()
+	stored, err := tf.f.positions.ListConsumerGroupPositions(listCtx, tf.topic, ForwarderGroup)
+	if err != nil {
+		glog.V(0).Infof("notification target %s: list stored offsets: %v", tf.name, err)
+		return
+	}
+	for _, p := range partitions {
+		delete(stored, topic.PartitionDir(tf.topic, p.partition))
+	}
+	for dir, position := range stored {
+		glog.Errorf("notification target %s: %s holds offset %d but the topic no longer lists it; records it held past that offset will not be delivered",
+			tf.name, dir, position.Value)
+	}
 }
 
 // refreshLeader looks the partition's leader up again after a failed fetch.

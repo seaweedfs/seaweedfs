@@ -487,8 +487,10 @@ type fakeBroker struct {
 	values     [][]byte
 	logs       map[fakeLogKey]*fakeLog
 	fetches    map[fakeLogKey]int
-	// version is the generation of the partitions lookups list; a repartition changes it
-	version int64
+	// version and partitionCount are the generation and number of the
+	// partitions lookups list; a repartition changes them
+	version        int64
+	partitionCount int32
 	// segment, when set, ends each fetch at the next multiple of it, as a
 	// flushed segment's boundary does
 	segment     int64
@@ -523,21 +525,34 @@ func (b *fakeBroker) LookupTopicBrokers(ctx context.Context, req *mq_pb.LookupTo
 		return nil, status.Error(codes.Unavailable, "no broker available")
 	}
 	b.mu.Lock()
-	version := b.version
-	b.mu.Unlock()
+	defer b.mu.Unlock()
 	resp := &mq_pb.LookupTopicBrokersResponse{Topic: req.Topic}
-	width := int32(pub_balancer.MaxPartitionCount / TopicPartitionCount)
-	for i := int32(0); i < TopicPartitionCount; i++ {
-		stop := (i + 1) * width
-		if i == TopicPartitionCount-1 {
-			stop = pub_balancer.MaxPartitionCount
-		}
+	for _, partition := range b.assignedLocked() {
 		resp.BrokerPartitionAssignments = append(resp.BrokerPartitionAssignments, &mq_pb.BrokerPartitionAssignment{
-			Partition:    &schema_pb.Partition{RingSize: pub_balancer.MaxPartitionCount, RangeStart: i * width, RangeStop: stop, UnixTimeNs: version},
+			Partition:    partition,
 			LeaderBroker: b.addr,
 		})
 	}
 	return resp, nil
+}
+
+// assignedLocked is the current generation's partitions, TopicPartitionCount
+// of them unless a repartition set partitionCount.
+func (b *fakeBroker) assignedLocked() []*schema_pb.Partition {
+	count := int32(TopicPartitionCount)
+	if b.partitionCount > 0 {
+		count = b.partitionCount
+	}
+	width := pub_balancer.MaxPartitionCount / count
+	var partitions []*schema_pb.Partition
+	for i := int32(0); i < count; i++ {
+		stop := (i + 1) * width
+		if i == count-1 {
+			stop = pub_balancer.MaxPartitionCount
+		}
+		partitions = append(partitions, &schema_pb.Partition{RingSize: pub_balancer.MaxPartitionCount, RangeStart: i * width, RangeStop: stop, UnixTimeNs: b.version})
+	}
+	return partitions
 }
 
 func (b *fakeBroker) PublishMessage(stream mq_pb.SeaweedMessaging_PublishMessageServer) error {
