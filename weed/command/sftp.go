@@ -166,7 +166,7 @@ func (sftpOpt *SftpOptions) startSftpServer() bool {
 	adoptFilerDigest(*sftpOpt.filer, digest)
 
 	if sftpOpt.stdio != nil && *sftpOpt.stdio {
-		return sftpOpt.serveStdio(&sftpd.SFTPServiceOptions{
+		if err := sftpOpt.serveStdio(&sftpd.SFTPServiceOptions{
 			GrpcDialOption:           grpcDialOption,
 			DataCenter:               *sftpOpt.dataCenter,
 			FilerGroup:               filerGroup,
@@ -174,7 +174,11 @@ func (sftpOpt *SftpOptions) startSftpServer() bool {
 			FilerSigningKey:          []byte(filerSigningKey),
 			FilerSigningExpiresAfter: filerSigningExpiresAfter,
 			BucketsDir:               bucketsDir,
-		})
+		}); err != nil {
+			glog.Errorf("sftp -stdio: %v", err)
+			SetCommandExitStatus(1)
+		}
+		return true
 	}
 
 	go stats_collect.LoopPushingMetric("sftp", stats_collect.SourceName(uint32(*sftpOpt.port)), metricsAddress, metricsIntervalSec)
@@ -253,21 +257,15 @@ func (sftpOpt *SftpOptions) startSftpServer() bool {
 
 // serveStdio serves one SFTP session on stdin/stdout for the OS user running
 // the command, which sshd has already authenticated
-func (sftpOpt *SftpOptions) serveStdio(options *sftpd.SFTPServiceOptions) bool {
+func (sftpOpt *SftpOptions) serveStdio(options *sftpd.SFTPServiceOptions) error {
 	osUser, err := user.Current()
 	if err != nil {
-		glog.Errorf("sftp -stdio: current user: %v", err)
-		return false
+		return fmt.Errorf("current user: %w", err)
 	}
 	u, err := sftpd.StdioUser(*sftpOpt.userStoreFile, osUser.Username, uint32(os.Getuid()), uint32(os.Getgid()))
 	if err != nil {
-		glog.Errorf("sftp -stdio: %v", err)
-		return false
+		return err
 	}
 	glog.V(0).Infof("SFTP session on stdio for %s", u.Username)
-	if err := sftpd.ServeStdio(options, u, sftpd.Stdio{}); err != nil {
-		glog.Errorf("sftp -stdio: %v", err)
-		return false
-	}
-	return true
+	return sftpd.ServeStdio(options, u, sftpd.Stdio{})
 }
