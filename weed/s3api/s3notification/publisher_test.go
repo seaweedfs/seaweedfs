@@ -279,6 +279,66 @@ func TestSyncStopsRemovedAndDisabledTargets(t *testing.T) {
 	}
 }
 
+type failingTopicPublisher struct{}
+
+func (failingTopicPublisher) PublishRecord([]byte, *schema_pb.RecordValue) (<-chan struct{}, error) {
+	return nil, errors.New("publisher is closed")
+}
+
+func (failingTopicPublisher) Shutdown() error { return nil }
+
+func late(target string) float64 {
+	return testutil.ToFloat64(stats.S3NotificationRecordsCounter.WithLabelValues(target, "late"))
+}
+
+func TestADroppedRecordEndsTheWaitAndIsCountedOnce(t *testing.T) {
+	t.Run("publish error", func(t *testing.T) {
+		tp := newTestPublisher(t)
+		tp.ackWait = time.Minute
+		tp.newTopicPublisher = func(topic.Topic) (topicPublisher, error) { return failingTopicPublisher{}, nil }
+		tp.Sync(registryOf(t, "failing"))
+		droppedBefore, lateBefore := dropped("failing"), late("failing")
+
+		start := time.Now()
+		if tp.Publish(context.Background(), []Message{{Target: "failing", Key: []byte("b/k")}}) {
+			t.Fatal("a record the publisher refused reported acked")
+		}
+		if waited := time.Since(start); waited > 5*time.Second {
+			t.Fatalf("waited %v for a record already dropped", waited)
+		}
+		if d, l := dropped("failing")-droppedBefore, late("failing")-lateBefore; d != 1 || l != 0 {
+			t.Fatalf("counted dropped %v, late %v; want 1 and 0", d, l)
+		}
+	})
+	t.Run("target removed", func(t *testing.T) {
+		tp := newTestPublisher(t)
+		tp.ackWait = time.Minute
+		tp.failSetup.Store(true)
+		tp.Sync(registryOf(t, "removed"))
+		droppedBefore, lateBefore := dropped("removed"), late("removed")
+
+		result := make(chan bool)
+		go func() { result <- tp.Publish(context.Background(), []Message{{Target: "removed", Key: []byte("b/k")}}) }()
+		waitUntil(t, "the record to be queued", func() bool {
+			tp.mu.Lock()
+			defer tp.mu.Unlock()
+			return len(tp.targets["removed"].queue) == 1
+		})
+		tp.Sync(registryOf(t))
+		select {
+		case acked := <-result:
+			if acked {
+				t.Fatal("a dropped record reported acked")
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("Publish kept waiting for a record its removed target dropped")
+		}
+		if d, l := dropped("removed")-droppedBefore, late("removed")-lateBefore; d != 1 || l != 0 {
+			t.Fatalf("counted dropped %v, late %v; want 1 and 0", d, l)
+		}
+	})
+}
+
 func TestStoppedTargetDropsItsQueue(t *testing.T) {
 	tp := newTestPublisher(t)
 	tp.ackWait = 10 * time.Millisecond

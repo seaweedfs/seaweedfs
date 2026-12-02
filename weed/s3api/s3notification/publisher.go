@@ -84,7 +84,13 @@ type targetWorker struct {
 type pendingRecord struct {
 	key   []byte
 	value *schema_pb.RecordValue
-	acked chan struct{}
+	done  chan struct{} // closed once the record is acked or dropped
+	acked bool          // set before done closes
+}
+
+func (r *pendingRecord) finish(acked bool) {
+	r.acked = acked
+	close(r.done)
 }
 
 // NewPublisher returns a publisher that reaches the brokers listed by brokers,
@@ -159,7 +165,7 @@ func (p *Publisher) Publish(ctx context.Context, messages []Message) bool {
 			glog.V(1).Infof("notification target %s has no publisher, dropping a record", m.Target)
 			continue
 		}
-		record := &pendingRecord{key: m.Key, value: m.Value, acked: make(chan struct{})}
+		record := &pendingRecord{key: m.Key, value: m.Value, done: make(chan struct{})}
 		select {
 		case w.queue <- record:
 			stats.S3NotificationQueueDepthGauge.WithLabelValues(w.name).Set(float64(len(w.queue)))
@@ -179,7 +185,7 @@ func (p *Publisher) Publish(ctx context.Context, messages []Message) bool {
 	for i, record := range pending {
 		if waiting {
 			select {
-			case <-record.acked:
+			case <-record.done:
 			case <-timer.C:
 				waiting = false
 			case <-ctx.Done():
@@ -187,8 +193,13 @@ func (p *Publisher) Publish(ctx context.Context, messages []Message) bool {
 			}
 		}
 		select {
-		case <-record.acked:
-			stats.S3NotificationRecordsCounter.WithLabelValues(targets[i], "acked").Inc()
+		case <-record.done:
+			// a dropped record was counted where it was dropped
+			if record.acked {
+				stats.S3NotificationRecordsCounter.WithLabelValues(targets[i], "acked").Inc()
+			} else {
+				allAcked = false
+			}
 		default:
 			allAcked = false
 			stats.S3NotificationRecordsCounter.WithLabelValues(targets[i], "late").Inc()
@@ -275,19 +286,19 @@ func (p *Publisher) runWorker(ctx context.Context, w *targetWorker) {
 		case record := <-w.queue:
 			stats.S3NotificationQueueDepthGauge.WithLabelValues(w.name).Set(float64(len(w.queue)))
 			if ctx.Err() != nil {
-				w.countDrop("target stopped")
+				w.drop(record, "target stopped")
 				w.dropQueued()
 				return
 			}
 			acked, err := publisher.PublishRecord(record.key, record.value)
 			if err != nil {
-				w.countDrop(err.Error())
+				w.drop(record, err.Error())
 				continue
 			}
 			go func() {
 				select {
 				case <-acked:
-					close(record.acked)
+					record.finish(true)
 				case <-ctx.Done():
 				}
 			}()
@@ -368,11 +379,18 @@ func (w *targetWorker) countDrop(reason string) {
 	}
 }
 
+// drop counts a record dropped and ends its waiter's wait, so a dropped
+// record is not also counted late.
+func (w *targetWorker) drop(record *pendingRecord, reason string) {
+	w.countDrop(reason)
+	record.finish(false)
+}
+
 func (w *targetWorker) dropQueued() {
 	for {
 		select {
-		case <-w.queue:
-			w.countDrop("target stopped")
+		case record := <-w.queue:
+			w.drop(record, "target stopped")
 		default:
 			return
 		}
