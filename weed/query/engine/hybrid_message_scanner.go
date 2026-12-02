@@ -357,7 +357,7 @@ func (hms *HybridMessageScanner) scanUnflushedDataWithStats(ctx context.Context,
 			}
 		}
 
-		if logstore.IsControlEntry(logEntry) {
+		if !hms.isRow(logEntry) {
 			continue
 		}
 
@@ -608,6 +608,12 @@ func (hms *HybridMessageScanner) countLiveLogFiles(partition topic.Partition) (i
 		return 0, err
 	}
 	return fileCount, nil
+}
+
+// isRow reports whether compaction keeps a log entry as a parquet row: a close
+// marker is not one, and neither is a schematized message without a value.
+func (hms *HybridMessageScanner) isRow(logEntry *filer_pb.LogEntry) bool {
+	return !logstore.IsControlEntry(logEntry) && (len(logEntry.Data) > 0 || hms.isSchemaless())
 }
 
 // isSchemaless checks if the scanner is configured for a schema-less topic
@@ -1588,7 +1594,7 @@ func (s *StreamingFlushedDataSource) startStreaming() {
 				}
 			}
 
-			if logstore.IsControlEntry(logEntry) {
+			if !s.hms.isRow(logEntry) {
 				return false, nil
 			}
 

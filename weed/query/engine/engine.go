@@ -14,7 +14,6 @@ import (
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
-	"github.com/seaweedfs/seaweedfs/weed/mq/logstore"
 	"github.com/seaweedfs/seaweedfs/weed/mq/schema"
 	"github.com/seaweedfs/seaweedfs/weed/mq/topic"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
@@ -4124,7 +4123,7 @@ func (e *SQLEngine) extractParquetSourceFiles(fileStats []*ParquetFileStats) map
 }
 
 // countLiveLogRowsExcludingParquetSources counts live log rows but excludes files that were converted to parquet and duplicate log buffer data
-func (e *SQLEngine) countLiveLogRowsExcludingParquetSources(ctx context.Context, partitionPath string, parquetSourceFiles map[string]bool) (int64, error) {
+func (e *SQLEngine) countLiveLogRowsExcludingParquetSources(ctx context.Context, hms *HybridMessageScanner, partitionPath string, parquetSourceFiles map[string]bool) (int64, error) {
 	debugEnabled := ctx != nil && isDebugMode(ctx)
 	filerClient, err := e.catalog.brokerClient.GetFilerClient()
 	if err != nil {
@@ -4181,7 +4180,7 @@ func (e *SQLEngine) countLiveLogRowsExcludingParquetSources(ctx context.Context,
 		}
 
 		// Count rows in live log file
-		rowCount, err := e.countRowsInLogFile(filerClient, partitionPath, entry)
+		rowCount, err := e.countRowsInLogFile(filerClient, hms, entry)
 		if err != nil {
 			return err
 		}
@@ -4316,7 +4315,7 @@ func (e *SQLEngine) buildLogBufferDeduplicationMap(ctx context.Context, partitio
 }
 
 // countRowsInLogFile counts rows in a single log file using SeaweedFS patterns
-func (e *SQLEngine) countRowsInLogFile(filerClient filer_pb.FilerClient, partitionPath string, entry *filer_pb.Entry) (int64, error) {
+func (e *SQLEngine) countRowsInLogFile(filerClient filer_pb.FilerClient, hms *HybridMessageScanner, entry *filer_pb.Entry) (int64, error) {
 	lookupFileIdFn := filer.LookupFn(filerClient)
 
 	rowCount := int64(0)
@@ -4337,7 +4336,7 @@ func (e *SQLEngine) countRowsInLogFile(filerClient filer_pb.FilerClient, partiti
 				continue // Skip corrupted entries
 			}
 
-			if logstore.IsControlEntry(logEntry) {
+			if !hms.isRow(logEntry) {
 				pos += 4 + int(size)
 				continue
 			}
@@ -4439,7 +4438,7 @@ func (e *SQLEngine) getTopicTotalRowCount(ctx context.Context, namespace, topicN
 		// Count live log rows (with deduplication)
 		parquetSourceFiles := e.extractParquetSourceFiles(parquetStats)
 
-		liveLogCount, err := e.countLiveLogRowsExcludingParquetSources(ctx, partition, parquetSourceFiles)
+		liveLogCount, err := e.countLiveLogRowsExcludingParquetSources(ctx, hybridScanner, partition, parquetSourceFiles)
 		if err != nil {
 			return 0, fmt.Errorf("count live log rows for %s: %w", partition, err)
 		}
@@ -4487,7 +4486,7 @@ func (e *SQLEngine) getActualRowsScannedForFastPath(ctx context.Context, namespa
 		parquetSourceFiles := e.extractParquetSourceFiles(parquetStats)
 
 		// Count only live log rows that haven't been converted to parquet
-		liveLogCount, err := e.countLiveLogRowsExcludingParquetSources(ctx, partition, parquetSourceFiles)
+		liveLogCount, err := e.countLiveLogRowsExcludingParquetSources(ctx, hybridScanner, partition, parquetSourceFiles)
 		if err != nil {
 			return 0, fmt.Errorf("count live log rows for %s: %w", partition, err)
 		}

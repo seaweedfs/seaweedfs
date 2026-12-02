@@ -140,7 +140,7 @@ func (opt *FastPathOptimizer) CollectDataSourcesWithTimeFilter(ctx context.Conte
 
 		// Count live log files (excluding those converted to parquet)
 		parquetSources := opt.engine.extractParquetSourceFiles(dataSources.ParquetFiles[partitionPath])
-		liveLogCount, liveLogErr := opt.engine.countLiveLogRowsExcludingParquetSources(ctx, partitionPath, parquetSources)
+		liveLogCount, liveLogErr := opt.engine.countLiveLogRowsExcludingParquetSources(ctx, hybridScanner, partitionPath, parquetSources)
 		if liveLogErr != nil {
 			return dataSources, DataSourceError{
 				Source: "live_log_count",
