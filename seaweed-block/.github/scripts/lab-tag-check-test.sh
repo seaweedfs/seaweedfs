@@ -37,6 +37,10 @@ expect() { # expect pass|fail name
 }
 repo; expect pass "the real recipes, unchanged"
 repo; printf '// %s\npackage x\n' "$tag" > "$r/core/x/x.go"; gadd; expect fail "the tag outside the allowlist"
+repo; printf '// swblock_v11_format
+package x
+' > "$r/core/x/x.go"; gadd; expect fail "the format tag outside the allowlist"
+repo; edit "$sw" "s#go build -o /out/blockvolume#go build -tags swblock_v11_format -o /out/blockvolume#"; expect fail "the format tag in a real recipe's build"
 repo; edit "$sw" "s#go build -o /out/blockvolume#go build -tags $tag -o /out/blockvolume#"; expect fail "the tag in a real recipe's build"
 repo; edit "$sw" '/^RUN bash scripts\/refuse-lab-binary.sh/d'; expect fail "the real recipe's RUN guard deleted, its comment kept"
 repo; edit "$csi" '/^RUN bash scripts\/refuse-lab-binary.sh/d'; expect fail "the CSI recipe's RUN guard deleted, its comment kept"
@@ -55,12 +59,15 @@ r="$t/notgit"; mkdir -p "$r"; expect fail "a directory the scan cannot read as a
 b="$t/bin"; mkdir -p "$b"
 printf '#!/bin/sh\necho "b revision=1 modified=false"\n' > "$b/release"
 printf '#!/bin/sh\necho "b revision=1 modified=false LAB BUILD(%s)"\n' "$tag" > "$b/lab"
+printf '#!/bin/sh
+echo "b revision=1 modified=false LAB BUILD(swblock_v11_format)"
+' > "$b/draft"
 printf '#!/bin/sh\nexit 3\n' > "$b/broken"
 printf '#!/bin/sh\nexit 0\n' > "$b/silent"
 chmod +x "$b"/*
 bash "$refuse" "$b/release" >/dev/null || { echo "FAIL: refuse-lab-binary refused a release binary"; exit 1; }
-for x in lab broken silent; do
+for x in lab draft broken silent; do
   if bash "$refuse" "$b/release" "$b/$x" >/dev/null 2>&1; then echo "FAIL: refuse-lab-binary passed a $x binary"; exit 1; fi
 done
 if bash "$refuse" >/dev/null 2>&1; then echo "FAIL: refuse-lab-binary passed with no binary"; exit 1; fi
-echo "lab-tag-check controls: OK ($n repositories, 4 binaries)"
+echo "lab-tag-check controls: OK ($n repositories, 5 binaries)"

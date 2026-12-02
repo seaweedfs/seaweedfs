@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-# The lab-only build tag swblock_lab_bigvol lifts the 256 GiB create cap and
-# the local headroom refusal for scale rehearsals. It must never reach an
-# image or a release build. Two checks, both failing closed:
-#  1. Allowlist: only the files below may name the tag (git grep over the
+# The lab-only build tags must never reach an image or a release build:
+# swblock_lab_bigvol lifts the 256 GiB create cap and the local headroom
+# refusal for scale rehearsals; swblock_v11_format turns on the draft v1.1
+# store format. Two checks, both failing closed:
+#  1. Allowlist: only the files below may name either tag (git grep over the
 #     tracked tree; a scan that cannot run is a failure, never "clean").
 #  2. Wiring: every image Dockerfile under deploy/ that runs go build also runs
 #     scripts/refuse-lab-binary.sh after its last go build, and the publish
@@ -12,7 +13,7 @@
 # unreadable input (printed).
 set -euo pipefail
 root=${1:-.}
-tag=swblock_lab_bigvol
+tags='swblock_lab_bigvol swblock_v11_format'
 allowed='.github/scripts/lab-tag-check-test.sh
 .github/scripts/lab-tag-check.sh
 .github/workflows/test.yml
@@ -20,8 +21,9 @@ core/host/volume/status_heap_lab.go
 core/host/volume/status_heap_lab_test.go
 core/host/volume/status_heap_release.go
 core/host/volume/status_heap_release_test.go
-core/storage/chunk_v11_format_lab.go
+core/storage/chunk_v11_format_draft.go
 core/storage/chunk_v11_format_release.go
+core/storage/chunk_v11_format_tag_test.go
 core/frontend/durable/headroom.go
 core/frontend/durable/headroom_lab_test.go
 core/geometry/volume_size.go
@@ -32,24 +34,28 @@ core/geometry/volume_size_release_test.go
 docs/design/invariants.md
 docs/lab-heap-profiles.md
 internal/buildinfo/buildinfo.go
+internal/buildinfo/v11_format_draft.go
+internal/buildinfo/v11_format_release.go
 scripts/refuse-lab-binary.sh'
 fail() { echo "lab-tag: $*" >&2; exit 1; }
 [ -d "$root" ] || fail "no repository at $root"
-set +e
-hits=$(git -C "$root" grep -l -- "$tag")
-rc=$?
-set -e
-case $rc in
-  0) ;;
-  1) hits="" ;;
-  *) fail "git grep failed (rc=$rc): the scan did not run" ;;
-esac
-bad=""
-while IFS= read -r f; do
-  [ -n "$f" ] || continue
-  printf '%s\n' "$allowed" | grep -qxF -- "$f" || bad="$bad $f"
-done <<< "$hits"
-[ -z "$bad" ] || fail "$tag named outside the allowlist:$bad"
+for tag in $tags; do
+  set +e
+  hits=$(git -C "$root" grep -l -- "$tag")
+  rc=$?
+  set -e
+  case $rc in
+    0) ;;
+    1) hits="" ;;
+    *) fail "git grep failed (rc=$rc): the scan did not run" ;;
+  esac
+  bad=""
+  while IFS= read -r f; do
+    [ -n "$f" ] || continue
+    printf '%s\n' "$allowed" | grep -qxF -- "$f" || bad="$bad $f"
+  done <<< "$hits"
+  [ -z "$bad" ] || fail "$tag named outside the allowlist:$bad"
+done
 
 # read FILE: its whole content, once; a read that fails is a failure, never
 # "no match".
