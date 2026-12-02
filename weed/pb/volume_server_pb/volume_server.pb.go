@@ -5181,8 +5181,8 @@ type VolumeInfo struct {
 	ReadOnly                   bool                   `protobuf:"varint,7,opt,name=read_only,json=readOnly,proto3" json:"read_only,omitempty"`
 	EcShardConfig              *EcShardConfig         `protobuf:"bytes,8,opt,name=ec_shard_config,json=ecShardConfig,proto3" json:"ec_shard_config,omitempty"`                                          // EC shard configuration (optional, null = use default 10+4)
 	ReadOnlyCanDelete          bool                   `protobuf:"varint,9,opt,name=read_only_can_delete,json=readOnlyCanDelete,proto3" json:"read_only_can_delete,omitempty"`                           // with read_only: writes are rejected but deletes still land
-	VacuumedMaxFileKey         uint64                 `protobuf:"varint,10,opt,name=vacuumed_max_file_key,json=vacuumedMaxFileKey,proto3" json:"vacuumed_max_file_key,omitempty"`                       // the largest needle id the volume held when it was last vacuumed, kept through every vacuum since it was created; 0 = not known
-	VacuumedCompactionRevision uint32                 `protobuf:"varint,11,opt,name=vacuumed_compaction_revision,json=vacuumedCompactionRevision,proto3" json:"vacuumed_compaction_revision,omitempty"` // the compaction revision the vacuum that wrote vacuumed_max_file_key produced; the record holds only while it equals the volume's
+	VacuumedMaxFileKey         uint64                 `protobuf:"varint,12,opt,name=vacuumed_max_file_key,json=vacuumedMaxFileKey,proto3" json:"vacuumed_max_file_key,omitempty"`                       // the largest needle id the volume held when it was last vacuumed, kept through every vacuum since it was created; 0 = not known
+	VacuumedCompactionRevision uint32                 `protobuf:"varint,13,opt,name=vacuumed_compaction_revision,json=vacuumedCompactionRevision,proto3" json:"vacuumed_compaction_revision,omitempty"` // the compaction revision the vacuum that wrote vacuumed_max_file_key produced; the record holds only while it equals the volume's
 	unknownFields              protoimpl.UnknownFields
 	sizeCache                  protoimpl.SizeCache
 }
@@ -7785,9 +7785,8 @@ const file_volume_server_proto_rawDesc = "" +
 	"\tread_only\x18\a \x01(\bR\breadOnly\x12G\n" +
 	"\x0fec_shard_config\x18\b \x01(\v2\x1f.volume_server_pb.EcShardConfigR\recShardConfig\x12/\n" +
 	"\x14read_only_can_delete\x18\t \x01(\bR\x11readOnlyCanDelete\x121\n" +
-	"\x15vacuumed_max_file_key\x18\n" +
-	" \x01(\x04R\x12vacuumedMaxFileKey\x12@\n" +
-	"\x1cvacuumed_compaction_revision\x18\v \x01(\rR\x1avacuumedCompactionRevision\"\x96\x01\n" +
+	"\x15vacuumed_max_file_key\x18\f \x01(\x04R\x12vacuumedMaxFileKey\x12@\n" +
+	"\x1cvacuumed_compaction_revision\x18\r \x01(\rR\x1avacuumedCompactionRevision\"\x96\x01\n" +
 	"\rEcShardConfig\x12\x1f\n" +
 	"\vdata_shards\x18\x01 \x01(\rR\n" +
 	"dataShards\x12#\n" +
