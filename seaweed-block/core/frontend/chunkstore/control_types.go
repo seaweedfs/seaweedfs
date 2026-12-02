@@ -50,6 +50,7 @@ const (
 	CodeDeadlineExceeded  = "deadline_exceeded"
 	CodeRemoteUnavailable = "remote_unavailable"
 	CodeRemoteFull        = "remote_full" // the chunk store has no space; retry after adding capacity
+	CodeQueueFull         = "queue_full" // pending reclamation work must drain before another producer publishes
 	CodeOutcomeUnknown    = "outcome_unknown"
 	CodeInvalidLabel      = "invalid_label"
 )

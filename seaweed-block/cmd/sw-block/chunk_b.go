@@ -355,6 +355,7 @@ func layoutCode(err error) string {
 		err  error
 		code string
 	}{
+		{layout.ErrQueueFull, chunkstore.CodeQueueFull},
 		{layout.ErrNoSnapshot, "snapshot_not_found"},
 		{layout.ErrHasDependents, "snapshot_has_dependents"},
 		{layout.ErrForeignSource, "restore_source_not_own"},
