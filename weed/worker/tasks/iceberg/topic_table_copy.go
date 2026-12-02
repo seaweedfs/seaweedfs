@@ -37,8 +37,8 @@ var errTopicTableDetached = errors.New("topic no longer names the table")
 
 // topicTableOf reads t's topic.conf, whose table must be want by name when
 // want is set.
-func topicTableOf(client filer_pb.SeaweedFilerClient, t topic.Topic, want *mq_pb.TopicTable) (*mq_pb.ConfigureTopicResponse, error) {
-	conf, err := t.ReadConfFile(client)
+func topicTableOf(ctx context.Context, client filer_pb.SeaweedFilerClient, t topic.Topic, want *mq_pb.TopicTable) (*mq_pb.ConfigureTopicResponse, error) {
+	conf, _, err := t.ReadConfFileWithMetadata(ctx, client)
 	if errors.Is(err, filer_pb.ErrNotFound) {
 		return nil, fmt.Errorf("topic %s is gone: %w", t, errTopicTableDetached)
 	}
@@ -85,7 +85,7 @@ type topicTableResult struct {
 // lapsed from adding an offset twice. want is the table the job was proposed
 // for; nil takes whatever topic.conf names.
 func (h *Handler) copyTopicTable(ctx context.Context, client filer_pb.SeaweedFilerClient, t topic.Topic, want *mq_pb.TopicTable, held func() bool) (*topicTableResult, error) {
-	conf, err := topicTableOf(client, t, want)
+	conf, err := topicTableOf(ctx, client, t, want)
 	if err != nil {
 		return nil, err
 	}
@@ -151,7 +151,7 @@ func (h *Handler) copyTopicTable(ctx context.Context, client filer_pb.SeaweedFil
 		if held != nil && !held() {
 			return fmt.Errorf("lost lock %s", topictable.LockKey(t))
 		}
-		if _, err := topicTableOf(client, t, tt); err != nil {
+		if _, err := topicTableOf(ctx, client, t, tt); err != nil {
 			return err
 		}
 		return checkTopicTableOwner(current, t, tt)

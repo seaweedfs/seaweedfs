@@ -6,8 +6,15 @@ import (
 	"testing"
 	"time"
 
+	"github.com/seaweedfs/seaweedfs/weed/cluster"
+	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/mq/topic"
 	"github.com/seaweedfs/seaweedfs/weed/mq/topictable"
+	"github.com/seaweedfs/seaweedfs/weed/pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/plugin_pb"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
 )
 
 func TestTopicTableDetection(t *testing.T) {
@@ -59,5 +66,72 @@ func TestTopicTableDetection(t *testing.T) {
 	f.writeConf(t, nil, nil)
 	if found, _ := scanTopicTables(ctx, f.client, now); len(found) != 0 {
 		t.Fatalf("scan found %+v for a topic without a table", found)
+	}
+}
+
+// stallTopicConf makes the fixture's filer take every read of topic.conf and
+// not answer until the test ends.
+func stallTopicConf(t *testing.T, f *topicTableFixture) {
+	release := make(chan struct{})
+	t.Cleanup(func() { close(release) })
+	f.fs.beforeLookup = func(_ *fakeFilerServer, req *filer_pb.LookupDirectoryEntryRequest) {
+		if req.Name == filer.TopicConfFile {
+			<-release
+		}
+	}
+}
+
+// A job cancelled while the filer stalls a read of topic.conf ends at once
+// and lets the table writer's lock go.
+func TestTopicTableJobEndsWithItsContext(t *testing.T) {
+	f := newTopicTableFixture(t, nil)
+	stallTopicConf(t, f)
+	address := pb.NewServerAddressWithGrpcPort(f.address.String(), f.address.Port)
+	handler := NewTopicTableHandler(grpc.WithTransportCredentials(insecure.NewCredentials()))
+	request := &plugin_pb.ExecuteJobRequest{Job: &plugin_pb.JobSpec{JobId: "j1", JobType: topicTableJobType, Parameters: map[string]*plugin_pb.ConfigValue{
+		"topic_namespace":  stringValue(f.topic.Namespace),
+		"topic_name":       stringValue(f.topic.Name),
+		"table_bucket_arn": stringValue(f.table.TableBucketArn),
+		"table_namespace":  stringValue(f.table.Namespace),
+		"table_name":       stringValue(f.table.Name),
+		"filer_address":    stringValue(string(address)),
+	}}}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	sender := &recordingExecutionSender{}
+	go func() { done <- handler.Execute(ctx, request, sender) }()
+	time.Sleep(500 * time.Millisecond)
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("a cancelled job still waits on the stalled filer")
+	}
+	if sender.completed == nil || sender.completed.Success {
+		t.Fatalf("a cancelled job reported %+v", sender.completed)
+	}
+
+	lock, err := cluster.NewLockClient(grpc.WithTransportCredentials(insecure.NewCredentials()), address).
+		NewBlockingLongLivedLockWithin(topictable.LockKey(f.topic), "next writer", 30*time.Second, 5*time.Second)
+	if err != nil {
+		t.Fatalf("the table writer's lock after a cancelled job: %v", err)
+	}
+	lock.Stop()
+}
+
+// Detection gives up on a stalled filer when its context ends.
+func TestTopicTableDetectionEndsWithItsContext(t *testing.T) {
+	f := newTopicTableFixture(t, nil)
+	stallTopicConf(t, f)
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	found, scanErrors := scanTopicTables(ctx, f.client, time.Now())
+	if elapsed := time.Since(start); elapsed > 5*time.Second {
+		t.Fatalf("the scan took %s", elapsed)
+	}
+	if len(found) != 0 || len(scanErrors) == 0 {
+		t.Fatalf("scan found %+v errors %v, want the stalled read reported", found, scanErrors)
 	}
 }

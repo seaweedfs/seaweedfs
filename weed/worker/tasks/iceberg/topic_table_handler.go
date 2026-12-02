@@ -185,7 +185,7 @@ func scanTopicTables(ctx context.Context, client filer_pb.SeaweedFilerClient, no
 		}
 		for _, name := range names {
 			t := topic.NewTopic(namespace, name)
-			conf, err := t.ReadConfFile(client)
+			conf, _, err := t.ReadConfFileWithMetadata(ctx, client)
 			if errors.Is(err, filer_pb.ErrNotFound) {
 				continue
 			}

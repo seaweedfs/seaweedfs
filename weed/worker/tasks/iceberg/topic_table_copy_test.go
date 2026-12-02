@@ -24,6 +24,7 @@ import (
 	"github.com/apache/arrow-go/v18/parquet/pqarrow"
 	"github.com/apache/iceberg-go"
 	"github.com/apache/iceberg-go/table"
+	"github.com/seaweedfs/seaweedfs/weed/cluster/lock_manager"
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/mq"
 	"github.com/seaweedfs/seaweedfs/weed/mq/topic"
@@ -40,10 +41,29 @@ import (
 )
 
 // topicTableFiler serves log file chunks from a fake volume server, as the
-// real filer's volume lookup does.
+// real filer's volume lookup does, and holds distributed locks.
 type topicTableFiler struct {
 	*fakeFilerServer
 	volumeHost string
+	locks      *lock_manager.LockManager
+}
+
+func (f *topicTableFiler) DistributedLock(_ context.Context, req *filer_pb.LockRequest) (*filer_pb.LockResponse, error) {
+	resp := &filer_pb.LockResponse{}
+	var err error
+	expiresAtNs := time.Now().Add(time.Duration(req.SecondsToLock) * time.Second).UnixNano()
+	resp.LockOwner, resp.RenewToken, resp.Generation, _, _, err = f.locks.Lock(req.Name, expiresAtNs, req.RenewToken, req.Owner)
+	if err != nil {
+		resp.Error = err.Error()
+	}
+	return resp, nil
+}
+
+func (f *topicTableFiler) DistributedUnlock(_ context.Context, req *filer_pb.UnlockRequest) (*filer_pb.UnlockResponse, error) {
+	if _, err := f.locks.Unlock(req.Name, req.RenewToken); err != nil {
+		return &filer_pb.UnlockResponse{Error: err.Error()}, nil
+	}
+	return &filer_pb.UnlockResponse{}, nil
 }
 
 func (f *topicTableFiler) LookupVolume(_ context.Context, req *filer_pb.LookupVolumeRequest) (*filer_pb.LookupVolumeResponse, error) {
@@ -55,12 +75,13 @@ func (f *topicTableFiler) LookupVolume(_ context.Context, req *filer_pb.LookupVo
 }
 
 type topicTableFixture struct {
-	fs     *fakeFilerServer
-	client filer_pb.SeaweedFilerClient
-	volume *fakeVolumeServer
-	topic  topic.Topic
-	table  *mq_pb.TopicTable
-	setup  tableSetup
+	fs      *fakeFilerServer
+	address *net.TCPAddr
+	client  filer_pb.SeaweedFilerClient
+	volume  *fakeVolumeServer
+	topic   topic.Topic
+	table   *mq_pb.TopicTable
+	setup   tableSetup
 
 	mu      sync.Mutex
 	nextFid int
@@ -78,7 +99,7 @@ func partitionOf(generation int64, start, stop int32) topic.Partition {
 func newTopicTableFixture(t *testing.T, recordType *schema_pb.RecordType) *topicTableFixture {
 	t.Helper()
 	volume := startFakeVolumeServer(t)
-	srv := &topicTableFiler{fakeFilerServer: newFakeFilerServer(), volumeHost: volume.hostPort(t)}
+	srv := &topicTableFiler{fakeFilerServer: newFakeFilerServer(), volumeHost: volume.hostPort(t), locks: lock_manager.NewLockManager()}
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -94,7 +115,7 @@ func newTopicTableFixture(t *testing.T, recordType *schema_pb.RecordType) *topic
 	t.Cleanup(func() { conn.Close() })
 
 	f := &topicTableFixture{
-		fs: srv.fakeFilerServer, client: filer_pb.NewSeaweedFilerClient(conn), volume: volume,
+		fs: srv.fakeFilerServer, client: filer_pb.NewSeaweedFilerClient(conn), volume: volume, address: listener.Addr().(*net.TCPAddr),
 		topic: topic.NewTopic("ns", "events"),
 		table: &mq_pb.TopicTable{TableBucketArn: "arn:aws:s3tables:us-east-1:000000000000:bucket/lake", Namespace: "mq", Name: "events"},
 	}
