@@ -133,6 +133,7 @@ message TopicTable {
     string table_bucket_arn = 1;
     string namespace = 2;
     string name = 3;
+    string table_uuid = 4; // set by the broker: the Iceberg table-uuid it created or adopted at that name
 }
 
 message ConfigureTopicRequest {

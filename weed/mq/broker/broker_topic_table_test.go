@@ -64,24 +64,35 @@ func withTableBucket(t *testing.T, b *MessageQueueBroker) *testTables {
 // appendSnapshot commits an empty append to table name, as the topic's writer would.
 func (tables *testTables) appendSnapshot(t *testing.T, name string) {
 	t.Helper()
+	tables.commit(t, name, func(builder *table.MetadataBuilder, metadata table.Metadata) error {
+		schemaID := metadata.CurrentSchema().ID
+		snapshot := &table.Snapshot{
+			SnapshotID:     1,
+			SequenceNumber: metadata.LastSequenceNumber() + 1,
+			TimestampMs:    time.Now().UnixMilli(),
+			ManifestList:   metadata.Location() + "/metadata/snap-1.avro",
+			Summary:        &table.Summary{Operation: table.OpAppend},
+			SchemaID:       &schemaID,
+		}
+		if err := builder.AddSnapshot(snapshot); err != nil {
+			return err
+		}
+		return builder.SetSnapshotRef(table.MainBranch, snapshot.SnapshotID, table.BranchRef)
+	})
+	if _, reloaded := loadTestTable(t, tables, name); len(reloaded.Snapshots()) != 1 {
+		t.Fatalf("table %s has %d snapshots after the append", name, len(reloaded.Snapshots()))
+	}
+}
+
+// commit applies edit to table name's metadata and stores the result.
+func (tables *testTables) commit(t *testing.T, name string, edit func(*table.MetadataBuilder, table.Metadata) error) {
+	t.Helper()
 	location, metadata := loadTestTable(t, tables, name)
 	builder, err := table.MetadataBuilderFromBase(metadata, location)
 	if err != nil {
 		t.Fatal(err)
 	}
-	schemaID := metadata.CurrentSchema().ID
-	snapshot := &table.Snapshot{
-		SnapshotID:     1,
-		SequenceNumber: metadata.LastSequenceNumber() + 1,
-		TimestampMs:    time.Now().UnixMilli(),
-		ManifestList:   metadata.Location() + "/metadata/snap-1.avro",
-		Summary:        &table.Summary{Operation: table.OpAppend},
-		SchemaID:       &schemaID,
-	}
-	if err := builder.AddSnapshot(snapshot); err != nil {
-		t.Fatal(err)
-	}
-	if err := builder.SetSnapshotRef(table.MainBranch, snapshot.SnapshotID, table.BranchRef); err != nil {
+	if err := edit(builder, metadata); err != nil {
 		t.Fatal(err)
 	}
 	updated, err := builder.Build()
@@ -92,19 +103,34 @@ func (tables *testTables) appendSnapshot(t *testing.T, name string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var record s3tables.GetTableResponse
-	if err := tables.admin.Execute(t.Context(), tables.client, "GetTable", &s3tables.GetTableRequest{TableBucketARN: testTableBucketARN(t), Namespace: []string{testTableNamespace}, Name: name}, &record, ""); err != nil {
-		t.Fatal(err)
-	}
+	record := tables.record(t, name)
 	if err := tables.admin.Execute(t.Context(), tables.client, "UpdateTable", &s3tables.UpdateTableRequest{
 		TableBucketARN: testTableBucketARN(t), Namespace: []string{testTableNamespace}, Name: name,
 		VersionToken: record.VersionToken, Metadata: &s3tables.TableMetadata{FullMetadata: full},
 	}, nil, ""); err != nil {
 		t.Fatal(err)
 	}
-	if _, reloaded := loadTestTable(t, tables, name); len(reloaded.Snapshots()) != 1 {
-		t.Fatalf("table %s has %d snapshots after the append", name, len(reloaded.Snapshots()))
+}
+
+func (tables *testTables) record(t *testing.T, name string) s3tables.GetTableResponse {
+	t.Helper()
+	var record s3tables.GetTableResponse
+	if err := tables.admin.Execute(t.Context(), tables.client, "GetTable", &s3tables.GetTableRequest{TableBucketARN: testTableBucketARN(t), Namespace: []string{testTableNamespace}, Name: name}, &record, ""); err != nil {
+		t.Fatal(err)
 	}
+	return record
+}
+
+// replace drops table name and creates an unrelated table holding data there.
+func (tables *testTables) replace(t *testing.T, name string) {
+	t.Helper()
+	if err := tables.admin.Execute(t.Context(), tables.client, "DeleteTable", &s3tables.DeleteTableRequest{
+		TableBucketARN: testTableBucketARN(t), Namespace: []string{testTableNamespace}, Name: name, VersionToken: tables.record(t, name).VersionToken,
+	}, nil, ""); err != nil {
+		t.Fatal(err)
+	}
+	createForeignTable(t, tables, name, testRecordType, nil)
+	tables.appendSnapshot(t, name)
 }
 
 func testTableBucketARN(t *testing.T) string {
@@ -161,7 +187,7 @@ func TestTopicTableIsKeptInTopicConf(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !proto.Equal(resp.Table, events) || !proto.Equal(f.topicConf(t).Table, events) {
+	if !sameTopicTable(resp.Table, events) || !sameTopicTable(f.topicConf(t).Table, events) {
 		t.Fatalf("answered %v, stored %v", resp.Table, f.topicConf(t).Table)
 	}
 
@@ -171,14 +197,14 @@ func TestTopicTableIsKeptInTopicConf(t *testing.T) {
 	if _, err := configureTopic(t, b, &mq_pb.ConfigureTopicRequest{PartitionCount: 2}); err != nil {
 		t.Fatal(err)
 	}
-	if stored := f.topicConf(t); !proto.Equal(stored.Table, events) || len(stored.BrokerPartitionAssignments) != 2 {
+	if stored := f.topicConf(t); !sameTopicTable(stored.Table, events) || len(stored.BrokerPartitionAssignments) != 2 {
 		t.Fatalf("stored table %v with %d partitions", stored.Table, len(stored.BrokerPartitionAssignments))
 	}
 	got, err := b.GetTopicConfiguration(context.Background(), &mq_pb.GetTopicConfigurationRequest{Topic: fenceTestTopic.ToPbTopic()})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !proto.Equal(got.Table, events) {
+	if !sameTopicTable(got.Table, events) {
 		t.Fatalf("GetTopicConfiguration table %v", got.Table)
 	}
 
@@ -249,7 +275,7 @@ func TestConfigureTopicAdoptsItsOwnTable(t *testing.T) {
 	if again, _ := loadTestTable(t, catalog, "events"); again != location {
 		t.Fatalf("adopting replaced the table: %s, was %s", again, location)
 	}
-	if !proto.Equal(f.topicConf(t).Table, testTopicTable(t, "events")) {
+	if !sameTopicTable(f.topicConf(t).Table, testTopicTable(t, "events")) {
 		t.Fatalf("stored %v", f.topicConf(t).Table)
 	}
 }
@@ -325,7 +351,7 @@ func TestTopicCannotLeaveATableHoldingData(t *testing.T) {
 		if _, err := configureTopic(t, b, request); status.Code(err) != codes.FailedPrecondition {
 			t.Fatalf("%s: got %v, want FailedPrecondition", name, err)
 		}
-		if stored := f.topicConf(t); !proto.Equal(stored.Table, events) || len(stored.BrokerPartitionAssignments) != 1 {
+		if stored := f.topicConf(t); !sameTopicTable(stored.Table, events) || len(stored.BrokerPartitionAssignments) != 1 {
 			t.Fatalf("%s: stored table %v with %d partitions", name, stored.Table, len(stored.BrokerPartitionAssignments))
 		}
 	}
@@ -348,7 +374,7 @@ func TestTopicLeavesAnEmptyTable(t *testing.T) {
 	if _, err := configureTopic(t, b, &mq_pb.ConfigureTopicRequest{MessageRecordType: testRecordType, Table: testTopicTable(t, "other")}); err != nil {
 		t.Fatal(err)
 	}
-	if !proto.Equal(f.topicConf(t).Table, testTopicTable(t, "other")) {
+	if !sameTopicTable(f.topicConf(t).Table, testTopicTable(t, "other")) {
 		t.Fatalf("stored %v", f.topicConf(t).Table)
 	}
 	loadTestTable(t, tables, "other")
@@ -407,7 +433,7 @@ func TestTopicCannotLeaveATableItsPolicyHides(t *testing.T) {
 	if _, err := configureTopic(t, b, &mq_pb.ConfigureTopicRequest{MessageRecordType: testRecordType, Table: &mq_pb.TopicTable{}}); status.Code(err) != codes.FailedPrecondition {
 		t.Fatalf("got %v, want FailedPrecondition", err)
 	}
-	if !proto.Equal(f.topicConf(t).Table, events) {
+	if !sameTopicTable(f.topicConf(t).Table, events) {
 		t.Fatalf("stored %v", f.topicConf(t).Table)
 	}
 }
@@ -502,5 +528,105 @@ func TestTopicTablesStayOnTheCurrentFiler(t *testing.T) {
 	}
 	if n := other.lookups.Load(); n != 0 {
 		t.Fatalf("the other filer served %d lookups while the current one answered", n)
+	}
+}
+
+func tableUUIDOf(t *testing.T, tables *testTables, name string) string {
+	t.Helper()
+	_, metadata := loadTestTable(t, tables, name)
+	return metadata.TableUUID().String()
+}
+
+// topic.conf records the UUID of the table the topic created or adopted, and
+// a request cannot set it.
+func TestTopicTableRecordsItsUUID(t *testing.T) {
+	f, b := newBalancer(t, "127.0.0.1:18888")
+	tables := withTableBucket(t, b)
+	if _, err := configureTopic(t, b, &mq_pb.ConfigureTopicRequest{MessageRecordType: testRecordType, Table: testTopicTable(t, "events")}); err != nil {
+		t.Fatal(err)
+	}
+	created := tableUUIDOf(t, tables, "events")
+	if got := f.topicConf(t).Table.TableUuid; got != created {
+		t.Fatalf("recorded %q for a created table %s", got, created)
+	}
+	forged := testTopicTable(t, "events")
+	forged.TableUuid = "00000000-0000-0000-0000-000000000001"
+	if _, err := configureTopic(t, b, &mq_pb.ConfigureTopicRequest{MessageRecordType: testRecordType, Table: forged}); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.topicConf(t).Table.TableUuid; got != created {
+		t.Fatalf("a request naming the same table changed the recorded UUID to %q", got)
+	}
+
+	createForeignTable(t, tables, "adopted", testRecordType, iceberg.Properties{topictable.TopicProperty: topictable.TopicPropertyValue(fenceTestTopic)})
+	if _, err := configureTopic(t, b, &mq_pb.ConfigureTopicRequest{MessageRecordType: testRecordType, Table: testTopicTable(t, "adopted")}); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := f.topicConf(t).Table.TableUuid, tableUUIDOf(t, tables, "adopted"); got != want {
+		t.Fatalf("recorded %q for an adopted table %s", got, want)
+	}
+}
+
+// A table dropped and replaced at the topic's name by one holding data is not
+// the topic's history, so the topic may detach from it or move on.
+func TestTopicLeavesATableReplacedAtItsName(t *testing.T) {
+	for _, leave := range []*mq_pb.TopicTable{{}, {TableBucketArn: "other"}} {
+		f, b := newBalancer(t, "127.0.0.1:18888")
+		tables := withTableBucket(t, b)
+		if _, err := configureTopic(t, b, &mq_pb.ConfigureTopicRequest{MessageRecordType: testRecordType, Table: testTopicTable(t, "events")}); err != nil {
+			t.Fatal(err)
+		}
+		tables.appendSnapshot(t, "events")
+		tables.replace(t, "events")
+
+		request := &mq_pb.TopicTable{}
+		if leave.TableBucketArn != "" {
+			request = testTopicTable(t, "other")
+		}
+		if _, err := configureTopic(t, b, &mq_pb.ConfigureTopicRequest{MessageRecordType: testRecordType, Table: request}); err != nil {
+			t.Fatalf("leave for %v: %v", request, err)
+		}
+		if got := f.topicConf(t).Table; !sameTopicTable(got, requestedTopicTable(request, nil)) {
+			t.Fatalf("stored %v after leaving for %v", got, request)
+		}
+	}
+}
+
+// A property edit keeps the table, and its history, so the snapshot guard still holds.
+func TestTopicCannotLeaveAfterAPropertyEdit(t *testing.T) {
+	f, b := newBalancer(t, "127.0.0.1:18888")
+	tables := withTableBucket(t, b)
+	events := testTopicTable(t, "events")
+	if _, err := configureTopic(t, b, &mq_pb.ConfigureTopicRequest{MessageRecordType: testRecordType, Table: events}); err != nil {
+		t.Fatal(err)
+	}
+	tables.appendSnapshot(t, "events")
+	tables.commit(t, "events", func(builder *table.MetadataBuilder, _ table.Metadata) error {
+		return builder.SetProperties(iceberg.Properties{topictable.TopicProperty: "someone/else"})
+	})
+
+	if _, err := configureTopic(t, b, &mq_pb.ConfigureTopicRequest{MessageRecordType: testRecordType, Table: &mq_pb.TopicTable{}}); status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("got %v, want FailedPrecondition", err)
+	}
+	if !sameTopicTable(f.topicConf(t).Table, events) {
+		t.Fatalf("stored %v", f.topicConf(t).Table)
+	}
+}
+
+// A topic.conf written before the UUID was recorded cannot tell a replacement
+// from its own table, so the snapshot guard holds for whatever is at the name.
+func TestTopicWithoutARecordedUUIDStaysConservative(t *testing.T) {
+	f, b := newBalancer(t, "127.0.0.1:18888")
+	tables := withTableBucket(t, b)
+	if _, err := configureTopic(t, b, &mq_pb.ConfigureTopicRequest{MessageRecordType: testRecordType, Table: testTopicTable(t, "events")}); err != nil {
+		t.Fatal(err)
+	}
+	conf := f.topicConf(t)
+	conf.Table.TableUuid = ""
+	f.put(topicConfPath, topicConfEntry(conf))
+	tables.replace(t, "events")
+
+	if _, err := configureTopic(t, b, &mq_pb.ConfigureTopicRequest{MessageRecordType: testRecordType, Table: &mq_pb.TopicTable{}}); status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("got %v, want FailedPrecondition", err)
 	}
 }

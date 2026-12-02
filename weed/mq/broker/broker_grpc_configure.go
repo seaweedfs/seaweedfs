@@ -84,7 +84,7 @@ func (b *MessageQueueBroker) configureTopic(ctx context.Context, t topic.Topic, 
 		retentionChanged := request.Retention != nil && !proto.Equal(request.Retention, resp.Retention)
 
 		table := requestedTopicTable(request.Table, resp.Table)
-		tableChanged := !proto.Equal(table, resp.Table)
+		tableChanged := !sameTopicTable(table, resp.Table)
 
 		if !repaired && !schemaChanged && !retentionChanged && !tableChanged {
 			glog.V(0).Infof("existing topic partitions %d: %+v", len(resp.BrokerPartitionAssignments), resp.BrokerPartitionAssignments)
@@ -100,9 +100,11 @@ func (b *MessageQueueBroker) configureTopic(ctx context.Context, t topic.Topic, 
 			if schemaChanged {
 				recordType = request.MessageRecordType
 			}
-			if err := b.ensureTopicTable(ctx, t, table, recordType); err != nil {
+			tableUUID, err := b.ensureTopicTable(ctx, t, table, recordType)
+			if err != nil {
 				return nil, err
 			}
+			table = withTableUUID(table, tableUUID)
 		}
 
 		if schemaChanged {
@@ -137,15 +139,17 @@ func (b *MessageQueueBroker) configureTopic(ctx context.Context, t topic.Topic, 
 		prevTable = resp.Table
 	}
 	table := requestedTopicTable(request.Table, prevTable)
-	if prevTable != nil && !proto.Equal(table, prevTable) {
+	if prevTable != nil && !sameTopicTable(table, prevTable) {
 		if err := b.releaseTopicTable(ctx, t, prevTable); err != nil {
 			return nil, err
 		}
 	}
 	if table != nil {
-		if err := b.ensureTopicTable(ctx, t, table, request.MessageRecordType); err != nil {
+		tableUUID, err := b.ensureTopicTable(ctx, t, table, request.MessageRecordType)
+		if err != nil {
 			return nil, err
 		}
+		table = withTableUUID(table, tableUUID)
 	}
 
 	if resp != nil && len(resp.BrokerPartitionAssignments) > 0 {

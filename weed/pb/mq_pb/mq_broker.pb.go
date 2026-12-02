@@ -489,6 +489,7 @@ type TopicTable struct {
 	TableBucketArn string                 `protobuf:"bytes,1,opt,name=table_bucket_arn,json=tableBucketArn,proto3" json:"table_bucket_arn,omitempty"`
 	Namespace      string                 `protobuf:"bytes,2,opt,name=namespace,proto3" json:"namespace,omitempty"`
 	Name           string                 `protobuf:"bytes,3,opt,name=name,proto3" json:"name,omitempty"`
+	TableUuid      string                 `protobuf:"bytes,4,opt,name=table_uuid,json=tableUuid,proto3" json:"table_uuid,omitempty"` // set by the broker: the Iceberg table-uuid it created or adopted at that name
 	unknownFields  protoimpl.UnknownFields
 	sizeCache      protoimpl.SizeCache
 }
@@ -540,6 +541,13 @@ func (x *TopicTable) GetNamespace() string {
 func (x *TopicTable) GetName() string {
 	if x != nil {
 		return x.Name
+	}
+	return ""
+}
+
+func (x *TopicTable) GetTableUuid() string {
+	if x != nil {
+		return x.TableUuid
 	}
 	return ""
 }
@@ -4583,12 +4591,14 @@ const file_mq_broker_proto_rawDesc = "" +
 	"\x15BalanceTopicsResponse\"W\n" +
 	"\x0eTopicRetention\x12+\n" +
 	"\x11retention_seconds\x18\x01 \x01(\x03R\x10retentionSeconds\x12\x18\n" +
-	"\aenabled\x18\x02 \x01(\bR\aenabled\"h\n" +
+	"\aenabled\x18\x02 \x01(\bR\aenabled\"\x87\x01\n" +
 	"\n" +
 	"TopicTable\x12(\n" +
 	"\x10table_bucket_arn\x18\x01 \x01(\tR\x0etableBucketArn\x12\x1c\n" +
 	"\tnamespace\x18\x02 \x01(\tR\tnamespace\x12\x12\n" +
-	"\x04name\x18\x03 \x01(\tR\x04name\"\xe1\x02\n" +
+	"\x04name\x18\x03 \x01(\tR\x04name\x12\x1d\n" +
+	"\n" +
+	"table_uuid\x18\x04 \x01(\tR\ttableUuid\"\xe1\x02\n" +
 	"\x15ConfigureTopicRequest\x12&\n" +
 	"\x05topic\x18\x01 \x01(\v2\x10.schema_pb.TopicR\x05topic\x12'\n" +
 	"\x0fpartition_count\x18\x02 \x01(\x05R\x0epartitionCount\x12:\n" +
