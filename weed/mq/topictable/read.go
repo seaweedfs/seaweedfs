@@ -363,14 +363,12 @@ func valueOf(arr arrow.Array, i int, t iceberg.Type) (*schema_pb.Value, error) {
 	case *array.LargeBinary:
 		return stringOrBytes(t, bytes.Clone(a.Value(i))), nil
 	case *array.Timestamp:
-		unit := a.DataType().(*arrow.TimestampType).Unit
-		micros := int64(a.Value(i)) * int64(unit.Multiplier()) / 1000
+		micros := unitMicros(int64(a.Value(i)), a.DataType().(*arrow.TimestampType).Unit)
 		return &schema_pb.Value{Kind: &schema_pb.Value_TimestampValue{TimestampValue: &schema_pb.TimestampValue{TimestampMicros: micros, IsUtc: true}}}, nil
 	case *array.Date32:
 		return &schema_pb.Value{Kind: &schema_pb.Value_DateValue{DateValue: &schema_pb.DateValue{DaysSinceEpoch: int32(a.Value(i))}}}, nil
 	case *array.Time64:
-		unit := a.DataType().(*arrow.Time64Type).Unit
-		micros := int64(a.Value(i)) * int64(unit.Multiplier()) / 1000
+		micros := unitMicros(int64(a.Value(i)), a.DataType().(*arrow.Time64Type).Unit)
 		return &schema_pb.Value{Kind: &schema_pb.Value_TimeValue{TimeValue: &schema_pb.TimeValue{TimeMicros: micros}}}, nil
 	case *array.Decimal128:
 		decimalType := a.DataType().(*arrow.Decimal128Type)
@@ -419,6 +417,20 @@ func valueOf(arr arrow.Array, i int, t iceberg.Type) (*schema_pb.Value, error) {
 		return &schema_pb.Value{Kind: &schema_pb.Value_ListValue{ListValue: list}}, nil
 	}
 	return nil, fmt.Errorf("unsupported column type %s", arr.DataType())
+}
+
+// unitMicros is v, in unit, as micros, never through nanoseconds, which
+// hold no date before 1678 or after 2261.
+func unitMicros(v int64, unit arrow.TimeUnit) int64 {
+	switch unit {
+	case arrow.Second:
+		return v * 1_000_000
+	case arrow.Millisecond:
+		return v * 1_000
+	case arrow.Nanosecond:
+		return TsMicros(v)
+	}
+	return v
 }
 
 func stringOrBytes(t iceberg.Type, b []byte) *schema_pb.Value {

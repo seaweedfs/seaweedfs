@@ -166,12 +166,14 @@ type Table struct {
 	admin   *s3tables.Manager
 	client  *s3tables.ManagerClient
 	nextID  int64
+	// a topic without a record type keeps each message whole in _value
+	schemaless bool
 }
 
 // NewTable creates tp's table, named after the topic, for record type recordType.
 func NewTable(t testing.TB, f *Filer, tp topic.Topic, recordType *schema_pb.RecordType) *Table {
 	t.Helper()
-	tb := &Table{Filer: f, Topic: tp, admin: s3tables.NewManager(), client: s3tables.NewManagerClient(f.Client)}
+	tb := &Table{Filer: f, Topic: tp, admin: s3tables.NewManager(), client: s3tables.NewManagerClient(f.Client), schemaless: recordType == nil}
 	tb.admin.SetTrusted(true)
 	tb.Catalog = icebergcatalog.NewServer(tb.client, nil)
 	schema, err := topictable.Schema(recordType)
@@ -230,13 +232,12 @@ func (tb *Table) AppendAt(t testing.TB, commitTime time.Time, marks map[string]i
 	tableDir := path.Join(s3tables.TablesPath, strings.TrimPrefix(meta.Location(), "s3://"))
 	offsetField, _ := schema.FindFieldByName(topictable.OffsetColumn)
 	tsField, _ := schema.FindFieldByName(topictable.TsNsColumn)
-	_, schemaless := schema.FindFieldByName(topictable.ValueColumn)
 
 	tb.nextID++
 	snapshotID := tb.nextID
 	var entries []iceberg.ManifestEntry
 	for _, file := range files {
-		rows, err := topictable.NewRows(schema, schemaless)
+		rows, err := topictable.NewRows(schema, tb.schemaless)
 		if err != nil {
 			t.Fatal(err)
 		}

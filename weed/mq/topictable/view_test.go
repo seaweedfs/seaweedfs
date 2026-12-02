@@ -204,6 +204,47 @@ func TestViewOfAReplacedOrMissingTableIsEmpty(t *testing.T) {
 
 // Rows the writer kept raw, a tombstone and a value that is no record, read
 // back as written; a record reads back as its record.
+// Timestamps and times read back as written across the whole range a topic's
+// record holds, beyond what nanoseconds since 1970 can.
+func TestTimestampsReadBackAcrossTheirRange(t *testing.T) {
+	f := topictabletest.StartFiler(t)
+	timed := schema.RecordTypeBegin().WithField("at", schema.TypeTimestamp).WithField("clock", schema.TypeTime).RecordTypeEnd()
+	tb := topictabletest.NewTable(t, f, viewTopic, timed)
+	a := topictable.PartitionName(viewTopic, partitionA)
+	var written []*schema_pb.RecordValue
+	var entries []*filer_pb.LogEntry
+	for i, at := range []time.Time{
+		time.Date(1, 1, 1, 0, 0, 0, 1000, time.UTC),
+		time.Date(9999, 12, 31, 23, 59, 59, 999999000, time.UTC),
+		time.Date(2026, 12, 1, 9, 30, 0, 0, time.UTC),
+	} {
+		record := &schema_pb.RecordValue{Fields: map[string]*schema_pb.Value{
+			"at":    {Kind: &schema_pb.Value_TimestampValue{TimestampValue: &schema_pb.TimestampValue{TimestampMicros: at.UnixMicro(), IsUtc: true}}},
+			"clock": {Kind: &schema_pb.Value_TimeValue{TimeValue: &schema_pb.TimeValue{TimeMicros: int64(86399999999)}}},
+		}}
+		data, err := proto.Marshal(record)
+		if err != nil {
+			t.Fatal(err)
+		}
+		written = append(written, record)
+		entries = append(entries, &filer_pb.LogEntry{Offset: int64(i), TsNs: day1.UnixNano() + int64(i), Key: []byte("k"), Data: data})
+	}
+	tb.Append(t, map[string]int64{a: 3}, topictabletest.File{Partition: a, Entries: entries})
+	got, _ := readAll(t, loadView(t, tb).Partition(a), log_buffer.NewMessagePositionFromOffset(0), 3, 0)
+	if len(got) != 3 {
+		t.Fatalf("read %d rows", len(got))
+	}
+	for i, entry := range got {
+		var record schema_pb.RecordValue
+		if err := proto.Unmarshal(entry.Data, &record); err != nil {
+			t.Fatal(err)
+		}
+		if !proto.Equal(&record, written[i]) {
+			t.Errorf("row %d read back as %v, want %v", i, &record, written[i])
+		}
+	}
+}
+
 func TestRawAndTombstoneRowsReadBackAsWritten(t *testing.T) {
 	f := topictabletest.StartFiler(t)
 	tb := topictabletest.NewTable(t, f, viewTopic, recordType)
