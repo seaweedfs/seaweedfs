@@ -554,15 +554,22 @@ func TestOneStalledTicketCostsOneSkipNotEveryHandoff(t *testing.T) {
 		gaps = append(gaps, fmt.Sprintf("w%d:%s", log[i].worker, log[i].at.Sub(log[i-1].done).Round(time.Millisecond)))
 	}
 	admitted := map[int]bool{log[0].worker: true}
+	later := 0 // hand-offs to a worker's later admission: the ones the bound checks
 	for i := 1; i < len(log); i++ {
 		if log[i].due <= log[i-1].due {
 			t.Fatalf("admissions out of due order at %d", i)
 		}
 		first := !admitted[log[i].worker]
 		admitted[log[i].worker] = true
+		if !first {
+			later++
+		}
 		if gap := log[i].at.Sub(log[i-1].done); gap >= skip && !first {
 			t.Fatalf("hand-off %d to worker %d's later admission idled %s after the release, at least the skip window (%s): one stalled ticket must cost each worker one skip at most (hand-off gaps %v)", i, log[i].worker, gap.Round(time.Millisecond), skip, gaps)
 		}
+	}
+	if later == 0 {
+		t.Fatalf("no hand-off went to a worker's later admission, so the bound checked nothing (hand-off gaps %v)", gaps)
 	}
 }
 
