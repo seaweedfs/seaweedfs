@@ -29,7 +29,11 @@ type UpgradePassStatus struct {
 	State    string // none, seeded, running, done or failed; carried across a stop (read the status, never the pass's cursor file)
 	Compared uint64 // chunks the pass found unknown and compared, across stops
 	Total    uint64 // chunks the pass walks
-	Outcome  string `json:",omitempty"` // why a failed pass stopped; while the pass has not ended a cut, snapshot, backup or sealing detach is refused with code in_progress
+	// Superseded counts chunks written during their own compare (in this
+	// process): not hashed, not counted as compared; each is dirty and the
+	// next cut takes it as any written chunk.
+	Superseded uint64
+	Outcome    string `json:",omitempty"` // why a failed pass stopped; while the pass has not ended a cut, snapshot, backup or sealing detach is refused with code in_progress
 }
 
 // startUpgradePass decides the pass at attach and starts it when work
@@ -48,7 +52,8 @@ func (l *chunkLayerImpl) startUpgradePass(upgradedNow bool) error {
 	if statErr != nil && !os.IsNotExist(statErr) {
 		return statErr
 	}
-	if os.IsNotExist(statErr) && !sh.anyUnknown() {
+	firstU, anyU := sh.firstUnknown()
+	if os.IsNotExist(statErr) && !anyU {
 		state := "none"
 		if upgradedNow && l.cfg.CleanStop != nil {
 			state = "seeded"
@@ -61,6 +66,14 @@ func (l *chunkLayerImpl) startUpgradePass(upgradedNow bool) error {
 	p, err := newUpgradePass(dir, epoch, l.numChunks, sh.rec, l.upgradeCompare)
 	if err != nil {
 		return err
+	}
+	// The open may have rebuilt a page (damage, a stale page) and left
+	// chunks unknown again below the persisted cursor, or below a pass that
+	// had ended: the pass rewinds to the first of them before it runs.
+	if anyU {
+		if err := p.Rewind(firstU); err != nil {
+			return err
+		}
 	}
 	l.stMu.Lock()
 	l.pass = p
@@ -107,6 +120,7 @@ var (
 	upgradePassTestInterval     time.Duration
 	upgradePassTestPersistEvery uint64
 	upgradeCompareTestHook      func(idx uint64)
+	upgradeAfterReadTestHook    func(idx uint64)
 )
 
 // upgradeCompare compares one chunk with HEAD for the pass: an unknown local
@@ -133,8 +147,21 @@ func (l *chunkLayerImpl) upgradeCompare(_ context.Context, idx uint64) (bool, er
 	if err != nil {
 		return false, err
 	}
+	if h := upgradeAfterReadTestHook; h != nil {
+		h(idx)
+	}
 	c := capturedChunk{idx: idx, version: version, data: data, sum: sha256.Sum256(data), zero: isAllZero(data)}
 	sh.hashed(c, func() uint64 { return l.chunkVersion(idx) }, base)
+	// Superseded by a write: a write since the read leaves the chunk unknown
+	// (the record refused the stale version's hash). The premise: during the
+	// pass only the write path moves a chunk's version, and a write marks the
+	// chunk dirty (chunkMut), so the next cut takes it as any written chunk,
+	// also after a restart (the write is in the WAL). It is not counted as
+	// compared.
+	if sh.rec.Kind(idx) == chunkkernel.Unknown {
+		l.passSuperseded.Add(1)
+		return false, nil
+	}
 	return true, nil
 }
 
@@ -160,7 +187,7 @@ func (l *chunkLayerImpl) upgradePassStatusLocked() UpgradePassStatus {
 		return l.passStatus
 	}
 	compared, total, done := l.pass.progress()
-	st := UpgradePassStatus{State: "running", Compared: compared, Total: total}
+	st := UpgradePassStatus{State: "running", Compared: compared, Total: total, Superseded: l.passSuperseded.Load()}
 	switch {
 	case l.passErr != nil:
 		st.State, st.Outcome = "failed", l.passErr.Error()
@@ -170,15 +197,15 @@ func (l *chunkLayerImpl) upgradePassStatusLocked() UpgradePassStatus {
 	return st
 }
 
-// anyUnknown reports whether the record holds an unknown chunk (O(S), once
-// at attach).
-func (s *chunkRecordShadow) anyUnknown() bool {
+// firstUnknown is the record's first unknown chunk, if any (O(S), once at
+// attach).
+func (s *chunkRecordShadow) firstUnknown() (uint64, bool) {
 	s.rec.mu.Lock()
 	defer s.rec.mu.Unlock()
-	for _, code := range s.rec.kinds {
+	for i, code := range s.rec.kinds {
 		if kindByCode[code] == chunkkernel.Unknown {
-			return true
+			return uint64(i), true
 		}
 	}
-	return false
+	return 0, false
 }

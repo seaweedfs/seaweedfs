@@ -263,6 +263,7 @@ func TestV11UpgradeRecoversFromACrashAtEachStep(t *testing.T) {
 // blocks are all local reopens U, never the damaged page's word for it.
 func TestV11DamagedPageIsRebuiltFromTheStoreBits(t *testing.T) {
 	withV11Format(t)
+	withoutUpgradePass(t) // the rebuild's own state (the pass after it: TestV11UpgradePassRewindsBelowItsCursorAfterARebuiltPage)
 	s, path := v11Store(t)
 	f := newFakeChunkRemote()
 	l := v11Attach(t, s, f)

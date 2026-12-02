@@ -66,11 +66,32 @@ func withoutUpgradePass(t *testing.T) {
 	t.Cleanup(func() { upgradePassTestDisabled = false })
 }
 
-func slowPass(t *testing.T) {
+// blockPassAt makes the pass stop at chunk at (inside its compare) until the
+// returned release is called; reached is closed when it gets there. The
+// test acts while the pass is held there, with no timing.
+func blockPassAt(t *testing.T, at uint64) (reached <-chan struct{}, release func()) {
 	t.Helper()
 	withoutPassWait(t)
-	upgradePassTestInterval, upgradePassTestPersistEvery = 40*time.Millisecond, 2
-	t.Cleanup(func() { upgradePassTestInterval, upgradePassTestPersistEvery, upgradeCompareTestHook = 0, 0, nil })
+	r, rel := make(chan struct{}), make(chan struct{})
+	var once, relOnce sync.Once
+	upgradeCompareTestHook = func(idx uint64) {
+		if idx == at {
+			once.Do(func() { close(r) })
+			<-rel
+		}
+	}
+	release = func() { relOnce.Do(func() { close(rel) }) }
+	t.Cleanup(func() { release(); upgradeCompareTestHook, upgradePassTestPersistEvery = nil, 0 })
+	return r, release
+}
+
+func waitReached(t *testing.T, reached <-chan struct{}) {
+	t.Helper()
+	select {
+	case <-reached:
+	case <-time.After(20 * time.Second):
+		t.Fatal("the pass never reached its barrier")
+	}
 }
 
 // A stop mid-pass never waits for the pass: Close returns at once, with the
@@ -80,23 +101,30 @@ func slowPass(t *testing.T) {
 // chunk unknown.
 func TestV11UpgradePassStopResumesAtTheCursor(t *testing.T) {
 	withV11Format(t)
-	slowPass(t)
+	const at = 5
+	reached, release := blockPassAt(t, at)
+	upgradePassTestPersistEvery = 2
 	s, path, f := uncleanUpgradeStore(t)
 	l := uncleanAttach(t, s, f)
-	if st := waitPass(t, l, "the pass never ran", func(st UpgradePassStatus) bool { return st.State == "running" && st.Compared >= 4 }); st.Total != l.numChunks {
-		t.Fatalf("running status %+v, want total %d", st, l.numChunks)
+	waitReached(t, reached) // chunks 0-4 compared, the pass held inside chunk 5
+	if st := l.Stats().UpgradePass; st.State != "running" || st.Total != l.numChunks {
+		t.Fatalf("status while held: %+v", st)
 	}
-	start := time.Now()
-	if err := l.Close(); err != nil {
-		t.Fatal(err)
-	}
-	if took := time.Since(start); took > 2*time.Second {
-		t.Fatalf("Close waited %s for the pass", took)
+	closed := make(chan error, 1)
+	go func() { closed <- l.Close() }()
+	release() // chunk 5's compare ends; the pass sees the stop and returns
+	select {
+	case err := <-closed:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("Close waited for the rest of the pass")
 	}
 	_, epoch := s.ChunkStateMarker()
 	cur, err := readUpgradePassCursor(chunkRecordDir(path), epoch)
-	if err != nil || cur.Next == 0 || cur.Next >= l.numChunks || cur.Compared != cur.Next {
-		t.Fatalf("the cursor at the stop: %+v %v; want mid-pass, every chunk below it compared", cur, err)
+	if err != nil || cur.Next != at+1 || cur.Compared != at+1 {
+		t.Fatalf("the cursor at the stop: %+v %v; want next %d with every chunk below it compared", cur, err, at+1)
 	}
 	crashStore(t, s)
 	r := reopenRecovered(t, path)
@@ -108,7 +136,6 @@ func TestV11UpgradePassStopResumesAtTheCursor(t *testing.T) {
 		again = append(again, idx)
 		mu.Unlock()
 	}
-	upgradePassTestInterval = 0
 	l2 := uncleanAttach(t, r, f)
 	st := waitPass(t, l2, "the resumed pass never ended", func(st UpgradePassStatus) bool { return st.State == "done" })
 	mu.Lock()
@@ -134,10 +161,10 @@ func TestV11UpgradePassStopResumesAtTheCursor(t *testing.T) {
 // cut and detach succeed. A sealing detach never degrades to an unsealed one.
 func TestV11SealingRequestsWaitForTheUpgradePass(t *testing.T) {
 	withV11Format(t)
-	slowPass(t)
+	reached, release := blockPassAt(t, 3)
 	s, _, f := uncleanUpgradeStore(t)
 	l := uncleanAttach(t, s, f)
-	waitPass(t, l, "the pass never ran", func(st UpgradePassStatus) bool { return st.State == "running" })
+	waitReached(t, reached) // the pass is running, held inside chunk 3
 	casBefore := f.stats().cas
 	for name, op := range map[string]func() error{
 		"cut":    func() error { _, err := l.Cut(ctTimeout(t)); return err },
@@ -151,7 +178,7 @@ func TestV11SealingRequestsWaitForTheUpgradePass(t *testing.T) {
 	if f.stats().cas != casBefore || chunkHeadIsDetached(f.stats().head) {
 		t.Fatal("a refused request published or detached HEAD")
 	}
-	upgradePassTestInterval = 0
+	release()
 	waitPass(t, l, "the pass never ended", func(st UpgradePassStatus) bool { return st.State == "done" })
 	if _, err := l.Cut(ctTimeout(t)); err != nil {
 		t.Fatalf("cut after the pass: %v", err)
@@ -159,6 +186,120 @@ func TestV11SealingRequestsWaitForTheUpgradePass(t *testing.T) {
 	r, err := l.Detach(ctTimeout(t))
 	if err != nil || r.Head.State != chunkHeadDetached {
 		t.Fatalf("sealing detach after the pass: %+v %v, want a sealed (detached) HEAD", r.Head, err)
+	}
+}
+
+// A page rebuilt at open (damage) leaves its chunks unknown again behind the
+// pass's cursor: the attach rewinds the cursor, durably and before any
+// request is admitted, to the first of them and compares them again, so none
+// stays unknown. Both a pass that had ended (a completed cursor) and one
+// stopped midway (a partial cursor) rewind.
+func TestV11UpgradePassRewindsBelowItsCursorAfterARebuiltPage(t *testing.T) {
+	for _, partial := range []bool{false, true} {
+		t.Run(map[bool]string{false: "completed cursor", true: "partial cursor"}[partial], func(t *testing.T) {
+			withV11Format(t)
+			s, path, f := uncleanUpgradeStore(t)
+			var l *chunkLayerImpl
+			if partial {
+				reached, release := blockPassAt(t, 8)
+				upgradePassTestPersistEvery = 2
+				l = uncleanAttach(t, s, f)
+				waitReached(t, reached)
+				closed := make(chan error, 1)
+				go func() { closed <- l.Close() }()
+				release()
+				if err := <-closed; err != nil {
+					t.Fatal(err)
+				}
+				upgradeCompareTestHook = nil
+			} else {
+				l = uncleanAttach(t, s, f) // waits for the pass: it ends
+				if st := l.Stats().UpgradePass; st.State != "done" {
+					t.Fatalf("setup: pass %+v, want done", st)
+				}
+				if err := l.shadow.rec.Flush(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			_, epoch := s.ChunkStateMarker()
+			before, err := readUpgradePassCursor(chunkRecordDir(path), epoch)
+			if err != nil || before.Next == 0 {
+				t.Fatalf("setup: cursor %+v %v", before, err)
+			}
+			if err := os.WriteFile(filepath.Join(chunkRecordDir(path), chunkRecordPageName(0)), []byte("damaged"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			crashStore(t, s)
+			r := reopenRecovered(t, path)
+			r.HoldExtentDrainUntilChunkLayer()
+			skipPassWaitForTest = false
+			l2 := uncleanAttach(t, r, f)
+			for c := uint64(0); c < l2.numChunks; c++ {
+				if k := shadowKind(l2, c); k == chunkkernel.Unknown {
+					t.Fatalf("chunk %d stayed unknown after the rebuilt page: the pass did not rewind (cursor was %d)", c, before.Next)
+				}
+			}
+			if st := l2.Stats().UpgradePass; st.State != "done" {
+				t.Fatalf("pass after the rewind: %+v", st)
+			}
+			if _, err := l2.Cut(ctTimeout(t)); err != nil {
+				t.Fatalf("cut after the rewound pass: %v", err)
+			}
+		})
+	}
+}
+
+// A chunk written between the pass's read and its hash is superseded by the
+// write: not hashed (the record refuses the stale version), not counted as
+// compared, reported as superseded. It is dirty, so the next cut publishes it
+// as any written chunk; after a crash before that cut it is still a
+// candidate, and the cut after the restart publishes it.
+func TestV11AChunkWrittenDuringItsCompareGoesToTheNextCut(t *testing.T) {
+	for _, crash := range []bool{false, true} {
+		t.Run(map[bool]string{false: "next cut", true: "crash before the next cut"}[crash], func(t *testing.T) {
+			withV11Format(t)
+			s, path, f := uncleanUpgradeStore(t)
+			const hot = 2
+			var once sync.Once
+			upgradeAfterReadTestHook = func(idx uint64) {
+				if idx == hot {
+					once.Do(func() {
+						if _, err := s.Write(uint32(hot*ctChunkBlocks), makeBlock(ctBlockSize, 0xEE)); err != nil {
+							t.Error(err)
+						}
+					})
+				}
+			}
+			t.Cleanup(func() { upgradeAfterReadTestHook = nil })
+			l := uncleanAttach(t, s, f)
+			upgradeAfterReadTestHook = nil
+			st := l.Stats().UpgradePass
+			if st.State != "done" || st.Compared != l.numChunks-1 || st.Superseded != 1 {
+				t.Fatalf("pass %+v; want done, every chunk but the written one compared, one superseded", st)
+			}
+			if k := shadowKind(l, hot); k != chunkkernel.Unknown {
+				t.Fatalf("the chunk written during its compare is %s, want still unknown (not hashed with a stale version)", k)
+			}
+			if crash {
+				if _, err := s.Sync(); err != nil {
+					t.Fatal(err)
+				}
+				crashStore(t, s)
+				r := reopenRecovered(t, path)
+				r.HoldExtentDrainUntilChunkLayer()
+				l = uncleanAttach(t, r, f)
+			}
+			before := f.stats().cas
+			if _, err := l.Cut(ctTimeout(t)); err != nil {
+				t.Fatal(err)
+			}
+			if k := shadowKind(l, hot); k == chunkkernel.Unknown {
+				t.Fatal("the next cut left the written chunk unknown")
+			}
+			if f.stats().cas == before {
+				t.Fatal("the next cut published nothing: the written chunk was not a candidate")
+			}
+		})
 	}
 }
 

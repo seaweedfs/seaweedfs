@@ -240,6 +240,8 @@ type chunkLayerImpl struct {
 	passStatus UpgradePassStatus
 	passErr    error
 	passHurry  sync.Once
+	// passSuperseded counts chunks written during their own compare.
+	passSuperseded atomic.Uint64
 	// testShadowCheck receives each barrier's misses and extra record
 	// candidates; set, it also makes the barrier collect the extras.
 	testShadowCheck func(miss, extra []uint64)
@@ -420,6 +422,7 @@ func attachChunkLayerImpl(s *WALStore, remote chunkRemote, cfg chunkLayerConfig)
 	if err := l.startUpgradePass(upgradedNow); err != nil {
 		s.chunk.CompareAndSwap(hooks, nil)
 		l.cancel()
+		l.wg.Wait() // the record's writer, already started, is joined
 		return nil, fmt.Errorf("storage: chunk layer attach: upgrade compare pass: %w", err)
 	}
 	// Every later drain reaches OnExtentWrite: release a held drain.
