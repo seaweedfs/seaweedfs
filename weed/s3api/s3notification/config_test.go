@@ -127,7 +127,7 @@ func TestParseConfigurationRejects(t *testing.T) {
 		{"misspelled filter", queueDoc(`<Queue>arn:aws:sqs:::t</Queue><Event>s3:ObjectCreated:*</Event><Filtr><S3Key>` + filterRule("prefix", "a") + `</S3Key></Filtr>`), s3err.ErrMalformedXML},
 		{"misspelled s3key", queueDoc(`<Queue>arn:aws:sqs:::t</Queue><Event>s3:ObjectCreated:*</Event><Filter><S3Ky>` + filterRule("prefix", "a") + `</S3Ky></Filter>`), s3err.ErrMalformedXML},
 		{"misspelled filter rule", filterDoc(`<FiltrRule><Name>prefix</Name><Value>a</Value></FiltrRule>`), s3err.ErrMalformedXML},
-		{"misspelled value", filterDoc(`<FilterRule><Name>prefix</Name><Valu>private/</Valu></FilterRule>`), s3err.ErrMalformedXML},
+		{"misspelled value", filterDoc(`<FilterRule><Name>prefix</Name><Val>private/</Val></FilterRule>`), s3err.ErrMalformedXML},
 		{"topic in a queue rule", queueDoc(`<Queue>arn:aws:sqs:::t</Queue><Topic>arn:aws:sns:::u</Topic><Event>s3:ObjectCreated:*</Event>`), s3err.ErrMalformedXML},
 		{"no destination", queueDoc(`<Event>s3:ObjectCreated:*</Event>`), s3err.ErrMalformedXML},
 		{"no event", queueDoc(`<Queue>arn:aws:sqs:::t</Queue>`), s3err.ErrMalformedXML},
