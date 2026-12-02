@@ -21,6 +21,10 @@ func newCloseTracker() *closeTracker {
 	return &closeTracker{KMSProvider: newCountingKMSProvider()}
 }
 
+func (c *closeTracker) isClosed() bool {
+	return c.closed
+}
+
 func (c *closeTracker) Close() error {
 	c.closed = true
 	return nil
@@ -42,7 +46,6 @@ func TestAddKMSProviderReplacesTheInstance(t *testing.T) {
 	})
 	mgr := &KMSManager{
 		providers: make(map[string]KMSProvider),
-		configs:   make(map[string]*KMSConfig),
 		bucketKMS: make(map[string]string),
 	}
 	add := func() error { return mgr.AddKMSProvider("p", &KMSConfig{Provider: "replace-test"}) }
@@ -88,7 +91,6 @@ func TestAddKMSProviderDoesNotBlockLookups(t *testing.T) {
 	})
 	mgr := &KMSManager{
 		providers: make(map[string]KMSProvider),
-		configs:   make(map[string]*KMSConfig),
 		bucketKMS: make(map[string]string),
 	}
 	if err := mgr.AddKMSProvider("ready", &KMSConfig{Provider: "lookup-test"}); err != nil {
@@ -128,10 +130,7 @@ func TestDefaultProviderComesFromTheConfig(t *testing.T) {
 	provider := func(name string) map[string]interface{} {
 		return map[string]interface{}{"type": "pick-test", "name": name, "cache_enabled": false}
 	}
-	defer SetGlobalKMSProvider(nil)
-	for _, name := range []string{"pick-a", "pick-b", "pick-c"} {
-		defer GetKMSManager().RemoveKMSProvider(name)
-	}
+	defer LoadKMSFromConfig(nil)
 
 	if err := LoadKMSFromConfig(map[string]interface{}{
 		"providers": map[string]interface{}{"pick-a": provider("pick-a")},
@@ -208,6 +207,156 @@ func TestDefaultProviderThatFailsKeepsTheGlobalProviderOpen(t *testing.T) {
 	}
 }
 
+// TestOnlyTheGlobalProviderFailsAReload checks that another provider that fails to load
+// keeps its previous instance, or is left out without one, while the global provider failing,
+// or a configuration that doesn't parse, changes nothing.
+func TestOnlyTheGlobalProviderFailsAReload(t *testing.T) {
+	created := map[string]*closeTracker{}
+	RegisterProvider("atomic-test", func(c util.Configuration) (KMSProvider, error) {
+		if c.GetString("version") == "broken" {
+			return nil, errors.New("bad configuration")
+		}
+		p := newCloseTracker()
+		created[c.GetString("version")] = p
+		return p, nil
+	})
+	provider := func(version string) map[string]interface{} {
+		return map[string]interface{}{"type": "atomic-test", "version": version, "cache_enabled": false}
+	}
+	onBucket := map[string]interface{}{"bucket": map[string]interface{}{"provider": "atomic-b"}}
+	bucketProvider := func() KMSProvider {
+		p, _ := GetKMSManager().GetKMSProvider("bucket")
+		return p
+	}
+	defer LoadKMSFromConfig(nil)
+
+	if err := LoadKMSFromConfig(map[string]interface{}{
+		"default_provider": "atomic-a",
+		"providers": map[string]interface{}{
+			"atomic-a": provider("a1"), "atomic-b": provider("b1"), "atomic-c": provider("broken"), "": provider("unnamed"),
+		},
+		"buckets": onBucket,
+	}); err != nil {
+		t.Fatalf("a provider S3 doesn't use failed the load: %v", err)
+	}
+	if _, err := GetKMSManager().GetKMSProviderByName("atomic-c"); err == nil {
+		t.Fatal("a provider that failed to load is listed")
+	}
+	if _, err := GetKMSManager().GetKMSProviderByName(""); err == nil || created["unnamed"] != nil {
+		t.Fatal("a provider with an empty name was loaded")
+	}
+
+	if err := LoadKMSFromConfig(map[string]interface{}{
+		"default_provider": "atomic-a",
+		"providers":        map[string]interface{}{"atomic-a": provider("a2"), "atomic-b": provider("broken")},
+		"buckets":          onBucket,
+	}); err != nil {
+		t.Fatalf("a provider S3 doesn't use failed the reload: %v", err)
+	}
+	if GetGlobalKMS() != created["a2"] {
+		t.Fatal("the reload didn't apply the provider that loaded")
+	}
+	if bucketProvider() != created["b1"] || created["b1"].isClosed() {
+		t.Fatal("the provider that failed didn't keep its previous instance")
+	}
+	if !created["a1"].isClosed() {
+		t.Fatal("the replaced instance wasn't closed")
+	}
+
+	for name, cfg := range map[string]map[string]interface{}{
+		"the global provider fails": {
+			"default_provider": "atomic-a",
+			"providers":        map[string]interface{}{"atomic-a": provider("broken"), "atomic-b": provider("b3")},
+			"buckets":          onBucket,
+		},
+		"a configuration that doesn't parse": {
+			"default_provider": "atomic-a",
+			"providers":        map[string]interface{}{"atomic-a": provider("a4")},
+			"buckets":          "atomic-b",
+		},
+	} {
+		if err := LoadKMSFromConfig(cfg); err == nil {
+			t.Fatalf("%s: the reload was accepted", name)
+		}
+		if GetGlobalKMS() != created["a2"] {
+			t.Fatalf("%s: the reload changed the global provider", name)
+		}
+		if bucketProvider() != created["b1"] {
+			t.Fatalf("%s: the reload changed the bucket's provider", name)
+		}
+	}
+	if created["b3"] != nil || created["a4"] != nil {
+		t.Fatal("a reload that failed created a provider")
+	}
+
+	if err := LoadKMSFromConfig(map[string]interface{}{
+		"default_provider": "atomic-a",
+		"providers":        map[string]interface{}{"atomic-a": provider("a5")},
+		"buckets":          onBucket,
+	}); err != nil {
+		t.Fatalf("a bucket on an unlisted provider failed the reload: %v", err)
+	}
+	if bucketProvider() != created["a5"] {
+		t.Fatal("a bucket on an unlisted provider didn't fall back to the default one")
+	}
+	if !created["b1"].isClosed() {
+		t.Fatal("the instance of the unlisted provider wasn't closed")
+	}
+}
+
+// TestAnInvalidEntryFailsLikeAProviderThatDoesntBuild checks that an invalid provider entry
+// fails the load only when it's the global provider, and that an invalid bucket entry is
+// skipped.
+func TestAnInvalidEntryFailsLikeAProviderThatDoesntBuild(t *testing.T) {
+	RegisterProvider("entry-test", func(util.Configuration) (KMSProvider, error) {
+		return newCloseTracker(), nil
+	})
+	valid := map[string]interface{}{"type": "entry-test", "cache_enabled": false}
+	defer LoadKMSFromConfig(nil)
+
+	if err := LoadKMSFromConfig(map[string]interface{}{
+		"default_provider": "entry-a",
+		"providers":        map[string]interface{}{"entry-a": valid, "entry-b": valid},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	previous, _ := GetKMSManager().GetKMSProviderByName("entry-b")
+
+	for _, invalid := range []interface{}{"entry-test", map[string]interface{}{"cache_enabled": false}} {
+		if err := LoadKMSFromConfig(map[string]interface{}{
+			"default_provider": "entry-a",
+			"providers":        map[string]interface{}{"entry-a": valid, "entry-b": invalid},
+			"buckets": map[string]interface{}{
+				"on-b":         map[string]interface{}{"provider": "entry-b"},
+				"not-a-table":  "entry-b",
+				"not-a-string": map[string]interface{}{"provider": 1},
+			},
+		}); err != nil {
+			t.Fatalf("an invalid entry S3 doesn't use failed the reload: %v", err)
+		}
+		if p, _ := GetKMSManager().GetKMSProvider("on-b"); p != previous {
+			t.Fatal("a provider with an invalid entry didn't keep its previous instance")
+		}
+		a, _ := GetKMSManager().GetKMSProviderByName("entry-a")
+		for _, bucket := range []string{"not-a-table", "not-a-string"} {
+			if p, _ := GetKMSManager().GetKMSProvider(bucket); p != a {
+				t.Fatalf("the invalid bucket entry %s wasn't skipped", bucket)
+			}
+		}
+
+		global := GetGlobalKMS()
+		if err := LoadKMSFromConfig(map[string]interface{}{
+			"default_provider": "entry-a",
+			"providers":        map[string]interface{}{"entry-a": invalid, "entry-b": valid},
+		}); err == nil {
+			t.Fatal("an invalid entry for the global provider was accepted")
+		}
+		if GetGlobalKMS() != global {
+			t.Fatal("a reload with an invalid entry for the global provider changed it")
+		}
+	}
+}
+
 func TestViperConfigMatchesMixedCaseProviderNames(t *testing.T) {
 	RegisterProvider("case-test", func(util.Configuration) (KMSProvider, error) {
 		return newCountingKMSProvider(), nil
@@ -227,10 +376,7 @@ provider = "MyVault"
 `)); err != nil {
 		t.Fatal(err)
 	}
-	defer func() {
-		GetKMSManager().RemoveKMSProvider("myvault")
-		SetGlobalKMSProvider(nil)
-	}()
+	defer LoadKMSFromConfig(nil)
 
 	if err := NewConfigLoader(v).LoadConfigurations(); err != nil {
 		t.Fatal(err)
@@ -240,6 +386,32 @@ provider = "MyVault"
 	}
 	if GetGlobalKMS() == nil {
 		t.Fatal("the default provider isn't global")
+	}
+}
+
+func TestReloadWithoutProvidersDropsThem(t *testing.T) {
+	RegisterProvider("drop-test", func(util.Configuration) (KMSProvider, error) {
+		return newCloseTracker(), nil
+	})
+	defer SetGlobalKMSProvider(nil)
+	defer GetKMSManager().RemoveKMSProvider("drop-p")
+
+	if err := LoadKMSFromConfig(map[string]interface{}{
+		"providers": map[string]interface{}{"drop-p": map[string]interface{}{"type": "drop-test", "cache_enabled": false}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := LoadKMSFromConfig(map[string]interface{}{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := GetKMSManager().GetKMSProviderByName("drop-p"); err == nil {
+		t.Fatal("a reload without providers kept the provider")
+	}
+	if GetGlobalKMS() != nil {
+		t.Fatal("a reload without providers kept the global provider")
+	}
+	if err := LoadKMSFromConfig(map[string]interface{}{"providers": "drop-p"}); err == nil {
+		t.Fatal("providers that aren't a map were accepted")
 	}
 }
 
@@ -288,27 +460,24 @@ func TestSettingOfTheWrongTypeFailsTheProvider(t *testing.T) {
 	var built []*closeTracker
 	RegisterProvider("typed-test", func(c util.Configuration) (KMSProvider, error) {
 		c.GetInt("size")
-		p := &closeTracker{KMSProvider: newCountingKMSProvider()}
+		p := newCloseTracker()
 		built = append(built, p)
 		return p, nil
 	})
-	mgr := &KMSManager{
-		providers: make(map[string]KMSProvider),
-		configs:   make(map[string]*KMSConfig),
-		bucketKMS: make(map[string]string),
-	}
-	add := func(size interface{}) error {
-		return mgr.AddKMSProvider("typed", &KMSConfig{Provider: "typed-test", Config: map[string]interface{}{"size": size}})
-	}
+	defer LoadKMSFromConfig(nil)
 
-	if err := add(int64(3)); err != nil {
-		t.Fatalf("an int64 setting, as TOML gives, failed the provider: %v", err)
+	if err := LoadKMSFromConfig(map[string]interface{}{"providers": map[string]interface{}{
+		"typed": map[string]interface{}{"type": "typed-test", "size": int64(3)},
+	}}); err != nil {
+		t.Fatalf("an int64 setting, as TOML gives, failed the load: %v", err)
 	}
-	err := add("three")
+	err := LoadKMSFromConfig(map[string]interface{}{"providers": map[string]interface{}{
+		"typed": map[string]interface{}{"type": "typed-test", "size": "three"},
+	}})
 	if err == nil || !strings.Contains(err.Error(), "size") {
 		t.Fatalf("a string setting read as an int = %v, want an error naming size", err)
 	}
-	if !built[len(built)-1].closed {
+	if !built[len(built)-1].isClosed() {
 		t.Fatal("the provider that read a setting of the wrong type wasn't closed")
 	}
 }
@@ -359,7 +528,6 @@ func TestHealthCheckDoesNotBlockChanges(t *testing.T) {
 	stalled := &stalledDescribe{KMSProvider: newCountingKMSProvider(), started: make(chan struct{}), release: make(chan struct{})}
 	mgr := &KMSManager{
 		providers: map[string]KMSProvider{"remote": stalled},
-		configs:   make(map[string]*KMSConfig),
 		bucketKMS: make(map[string]string),
 	}
 
@@ -394,7 +562,7 @@ func (d *describeCounter) DescribeKey(ctx context.Context, req *DescribeKeyReque
 	return nil, &KMSError{Code: ErrCodeNotFoundException}
 }
 
-func TestLoadingAProviderChecksOnlyThatProvider(t *testing.T) {
+func TestALoadChecksEachProviderOnce(t *testing.T) {
 	var created []*describeCounter
 	RegisterProvider("load-check-test", func(util.Configuration) (KMSProvider, error) {
 		p := &describeCounter{KMSProvider: newCountingKMSProvider()}
@@ -403,7 +571,6 @@ func TestLoadingAProviderChecksOnlyThatProvider(t *testing.T) {
 	})
 	loader := &ConfigLoader{manager: &KMSManager{
 		providers: make(map[string]KMSProvider),
-		configs:   make(map[string]*KMSConfig),
 		bucketKMS: make(map[string]string),
 	}}
 	settings := &kmsSettings{providers: make(map[string]interface{}), names: []string{"a", "b", "c"}}
@@ -431,7 +598,6 @@ func TestHealthChecksDoNotWaitForEachOther(t *testing.T) {
 	b := &stalledDescribe{KMSProvider: newCountingKMSProvider(), started: make(chan struct{}), release: release}
 	mgr := &KMSManager{
 		providers: map[string]KMSProvider{"a": a, "b": b},
-		configs:   make(map[string]*KMSConfig),
 		bucketKMS: make(map[string]string),
 	}
 
@@ -455,13 +621,9 @@ func TestGlobalProviderWithoutADefaultIsTheFirstByName(t *testing.T) {
 	RegisterProvider("first-by-name-test", func(util.Configuration) (KMSProvider, error) {
 		return newCountingKMSProvider(), nil
 	})
-	defer SetGlobalKMSProvider(nil)
+	defer LoadKMSFromConfig(nil)
+	loader := &ConfigLoader{manager: GetKMSManager()}
 	for i := 0; i < 20; i++ {
-		loader := &ConfigLoader{manager: &KMSManager{
-			providers: make(map[string]KMSProvider),
-			configs:   make(map[string]*KMSConfig),
-			bucketKMS: make(map[string]string),
-		}}
 		settings := &kmsSettings{providers: make(map[string]interface{}), names: []string{"a", "b", "c"}}
 		for _, name := range settings.names {
 			settings.providers[name] = map[string]interface{}{"type": "first-by-name-test", "cache_enabled": false}
