@@ -112,6 +112,10 @@ func (r *Rows) decoded(system map[string]*schema_pb.Value, data []byte) ([]func(
 		values[name] = value
 	}
 	for name, value := range record.Fields {
+		// a row read back from mq.topic.compact's parquet keeps that file's system columns
+		if name == TsNsColumn || name == KeyColumn || name == OffsetColumn {
+			continue
+		}
 		if isReservedName(name) || !r.byName[name] {
 			return nil, fmt.Errorf("record field %s is not a column", name)
 		}

@@ -225,3 +225,31 @@ func TestRowsKeepAMessageTheRecordTypeCannotHold(t *testing.T) {
 		}
 	}
 }
+
+func TestRowsOfARecordReadBackFromCompactedParquet(t *testing.T) {
+	schema := mustSchema(t, &schema_pb.RecordType{Fields: []*schema_pb.Field{scalarField("id", schema_pb.ScalarType_INT32, false)}})
+	rows, err := NewRows(schema, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Release()
+	if err := rows.Append("p", recordEntry(t, 3, 1000, "k", map[string]*schema_pb.Value{
+		"id":      {Kind: &schema_pb.Value_Int32Value{Int32Value: 5}},
+		"_ts_ns":  {Kind: &schema_pb.Value_Int64Value{Int64Value: 1000}},
+		"_key":    {Kind: &schema_pb.Value_BytesValue{BytesValue: []byte("k")}},
+		"_offset": {Kind: &schema_pb.Value_Int64Value{Int64Value: 3}},
+	})); err != nil {
+		t.Fatal(err)
+	}
+	data, err := rows.WriteParquet()
+	if err != nil {
+		t.Fatal(err)
+	}
+	tbl := readBack(t, data)
+	if id := column(t, tbl, "id").(*array.Int32); id.IsNull(0) || id.Value(0) != 5 {
+		t.Fatalf("id %v, want 5", id)
+	}
+	if !column(t, tbl, ValueColumn).IsNull(0) {
+		t.Fatal("a decoded record kept its raw bytes in _value")
+	}
+}
