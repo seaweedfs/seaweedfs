@@ -373,23 +373,9 @@ func TestCandidateSetOrBackKeepsTheSummary(t *testing.T) {
 	}
 }
 
-// A reader that has listed the clean fills of a recovery's request but not
-// yet touched them must not hide the request from a cut that runs in that
-// window: the reader clears the request only after its touches are in the
-// set, and the cut takes the request before the set, so the cut sees one or
-// the other. (A reader that cleared the request first left the cut with
-// neither: the full-scan oracle finds the fills missing.)
-func TestAReaderMidResolveDoesNotHideARecoveryFromACut(t *testing.T) {
-	_, l, _ := filledFreshVolume(t)
-	// A first cut consumes the once-per-layer seed (which touches every
-	// UNKNOWN chunk) and empties the touched set: from here only the
-	// recovery's request can make the clean fills candidates again.
-	if _, err := l.Cut(ctTimeout(t)); err != nil {
-		t.Fatal(err)
-	}
-	if got := l.captureCandidates(); len(got) != 0 {
-		t.Fatalf("setup: %d candidates before the recovery, want none", len(got))
-	}
+// localOracle records the candidate oracle's findings for this test (and
+// still forwards them to the package's recorder), restoring it at cleanup.
+func localOracle(t *testing.T) func() []string {
 	var mu sync.Mutex
 	var findings []string
 	saved := candidateOracle
@@ -402,41 +388,119 @@ func TestAReaderMidResolveDoesNotHideARecoveryFromACut(t *testing.T) {
 		}
 	}
 	t.Cleanup(func() { candidateOracle = saved })
-	listed, release := make(chan struct{}), make(chan struct{})
+	return func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]string(nil), findings...)
+	}
+}
+
+// pausedReader starts a reader (captureCandidates, the readers' path) whose
+// resolve pauses after listing the fills; release lets it touch and clear,
+// and join waits for it. Its cleanup is registered after the hook's and the
+// caller's oracle, so on every exit the reader is released and joined
+// before they are reset and the store closes. Callers run in a bounded
+// child, which bounds the join.
+func pausedReader(t *testing.T, l *chunkLayerImpl) (listed <-chan struct{}, release, join func()) {
+	ls, rel, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
 	var first atomic.Bool
 	l.testResolveFilled = func() {
-		if first.CompareAndSwap(false, true) { // only the reader's resolve pauses; the cut's own runs through
-			close(listed)
-			<-release
+		if first.CompareAndSwap(false, true) { // only the reader pauses; a cut's own resolve runs through
+			close(ls)
+			<-rel
 		}
 	}
 	t.Cleanup(func() { l.testResolveFilled = nil })
-	l.noteAllMutated() // a recovery: every clean fill must become a candidate
-	done := make(chan struct{})
+	var once sync.Once
+	release = func() { once.Do(func() { close(rel) }) }
+	join = func() { release(); <-done }
+	t.Cleanup(join)
 	go func() {
 		defer close(done)
-		_ = l.captureCandidates() // the readers' path: listed, then paused before touching
+		_ = l.captureCandidates()
 	}()
+	return ls, release, join
+}
+
+// A reader that has listed the clean fills of a recovery's request but not
+// yet touched them must not hide the request from a cut that runs in that
+// window: the reader clears the request only after its touches are in the
+// set, and the cut takes the request before the set, so the cut sees one or
+// the other. (A reader that cleared the request first left the cut with
+// neither: the full-scan oracle finds the fills missing.)
+func TestAReaderMidResolveDoesNotHideARecoveryFromACut(t *testing.T) {
+	if !inBoundedChild(t) {
+		if err := runBoundedChild(t.Name(), boundedChildBound); err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
+	_, l, _ := filledFreshVolume(t)
+	// A first cut consumes the once-per-layer seed (which touches every
+	// UNKNOWN chunk) and empties the touched set: from here only the
+	// recovery's request can make the clean fills candidates again.
+	if _, err := l.Cut(ctTimeout(t)); err != nil {
+		t.Fatal(err)
+	}
+	if got := l.captureCandidates(); len(got) != 0 {
+		t.Fatalf("setup: %d candidates before the recovery, want none", len(got))
+	}
+	findings := localOracle(t)
+	l.noteAllMutated() // a recovery: every clean fill must become a candidate
+	listed, release, join := pausedReader(t, l)
 	select {
 	case <-listed:
 	case <-time.After(ctLocalBound):
-		close(release)
-		t.Fatal("the reader did not reach its resolve")
+		t.Fatal("the reader did not reach its resolve") // the cleanup releases and joins it
 	}
 	_, err := l.Cut(ctTimeout(t))
-	close(release)
-	select {
-	case <-done:
-	case <-time.After(ctLocalBound):
-		t.Error("the reader did not finish")
-	}
+	release()
+	join()
 	if err != nil {
 		t.Fatal(err)
 	}
-	mu.Lock()
-	defer mu.Unlock()
-	if len(findings) != 0 {
-		t.Fatalf("a cut during a reader's resolve missed %d candidates; first: %s", len(findings), findings[0])
+	if f := findings(); len(f) != 0 {
+		t.Fatalf("a cut during a reader's resolve missed %d candidates; first: %s", len(f), f[0])
+	}
+}
+
+// A newer recovery request published while an older reader is between
+// listing and clearing stays pending: the reader clears only its own
+// generation (compare-and-swap), so the newer request still reaches the
+// next cut. (An unconditional clear would drop it.)
+func TestANewerRecoveryRequestOutlivesAnOlderReader(t *testing.T) {
+	if !inBoundedChild(t) {
+		if err := runBoundedChild(t.Name(), boundedChildBound); err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
+	_, l, _ := filledFreshVolume(t)
+	if _, err := l.Cut(ctTimeout(t)); err != nil { // consume the seed, empty the set
+		t.Fatal(err)
+	}
+	findings := localOracle(t)
+	l.noteAllMutated() // request A
+	listed, _, join := pausedReader(t, l)
+	select {
+	case <-listed:
+	case <-time.After(ctLocalBound):
+		t.Fatal("the reader did not reach its resolve")
+	}
+	l.noteAllMutated() // request B, while A's reader holds A's generation
+	b := l.touchFilled.Load()
+	join() // A's reader touches and clears only its own generation
+	if got := l.touchFilled.Load(); got != b {
+		t.Fatalf("the newer request: pending generation %d after the older reader, want %d (still pending)", got, b)
+	}
+	if _, err := l.Cut(ctTimeout(t)); err != nil {
+		t.Fatal(err)
+	}
+	if got := l.touchFilled.Load(); got != 0 {
+		t.Fatalf("the cut left request generation %d pending", got)
+	}
+	if f := findings(); len(f) != 0 {
+		t.Fatalf("the cut after the newer request missed %d candidates; first: %s", len(f), f[0])
 	}
 }
 
