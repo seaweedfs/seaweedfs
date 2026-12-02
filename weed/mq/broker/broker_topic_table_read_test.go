@@ -184,8 +184,10 @@ func TestReadByTimeFromATopicTableAndOnIntoItsLogs(t *testing.T) {
 	}
 }
 
-// Purging a table-backed partition's logs leaves its log start at the table's.
-func TestPurgeKeepsTheLogStartOfATopicTable(t *testing.T) {
+// Retention on a table-backed topic leaves every log file whose offsets the
+// table does not hold yet, past retention or not: with the writer behind, the
+// logs are the only copy. Only files below a grace-old table mark go.
+func TestRetentionKeepsLogsATopicTableDoesNotHoldYet(t *testing.T) {
 	f, b := newFencingFiler(t)
 	p, _ := newFencedPartition(t, b)
 	tf := topictabletest.StartFiler(t)
@@ -199,15 +201,16 @@ func TestPurgeKeepsTheLogStartOfATopicTable(t *testing.T) {
 	start := time.Date(2026, 11, 30, 10, 0, 0, 0, time.UTC)
 	f.putLogFile(start, 0, 5, now.Add(-3*time.Hour))
 	f.putLogFile(start.Add(time.Minute), 6, 9, now.Add(-2*time.Hour))
-	newest := f.putLogFile(start.Add(2*time.Minute), 10, 19, now.Add(-2*time.Hour))
+	f.putLogFile(start.Add(2*time.Minute), 10, 19, now.Add(-2*time.Hour))
 	if err := b.purgeExpiredLogFiles(context.Background(), fenceTestTopic, p, now.Add(-time.Hour)); err != nil {
 		t.Fatal(err)
 	}
-	if files := f.partitionFiles(); !slices.Equal(files, []string{newest}) {
-		t.Fatalf("files left %v", files)
+	// the table's mark is not yet a grace old, so it covers nothing to delete
+	if files := f.partitionFiles(); len(files) != 3 {
+		t.Fatalf("purged past retention what the table does not hold: %v left", files)
 	}
-	if lso := p.LogBuffer.GetLogStartOffset(); lso != 2 {
-		t.Errorf("log start %d, want the table's lowest offset 2", lso)
+	if groups, _, err := b.expiredLogFiles(context.Background(), fenceTestTopic, fenceTestPartition, now.Add(-time.Hour)); err != nil || len(groups) != 0 {
+		t.Errorf("expired %v %v, want nothing", groups, err)
 	}
 }
 

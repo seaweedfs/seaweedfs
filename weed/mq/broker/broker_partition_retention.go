@@ -405,6 +405,27 @@ func (b *MessageQueueBroker) expiredLogFiles(ctx context.Context, t topic.Topic,
 		}
 		return last
 	}
+	// a table-backed topic's logs hold what its table may not yet: only what the table holds expires here
+	view, err := b.topicTableView(ctx, t)
+	if err != nil {
+		return nil, 0, err
+	}
+	if view != nil {
+		mark, err := view.DeletableMark(topictable.PartitionName(t, partition), time.Now())
+		if err != nil {
+			return nil, 0, err
+		}
+		if kept := slices.IndexFunc(groups, func(group []string) bool {
+			return slices.ContainsFunc(group, func(name string) bool { return lastOffset(name) >= mark })
+		}); kept >= 0 {
+			for _, group := range groups[kept:] {
+				for _, name := range group {
+					delete(purged, name)
+				}
+			}
+			groups = groups[:kept]
+		}
+	}
 	for {
 		firstRetained := int64(math.MaxInt64)
 		for _, entry := range data {
