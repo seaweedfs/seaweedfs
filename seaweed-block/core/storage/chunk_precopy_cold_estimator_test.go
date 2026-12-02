@@ -70,12 +70,12 @@ func TestPrecopyColdNonemptyTailUsesFirstMeasuredRound(t *testing.T) {
 func TestPrecopySuccessfulCASBelowClockResolutionIsMeasured(t *testing.T) {
 	layer := &chunkLayerImpl{}
 	st := chunkCutStats{CASResult: "ok", CASNs: 0, UploadedBytes: ctChunkBytes, PayloadNs: int64(10 * time.Millisecond)}
-	layer.samplePrecopy(st, int64(20*time.Millisecond))
+	layer.samplePrecopy(st, int64(20*time.Millisecond), 0)
 	if len(layer.precopySamples) != 1 || layer.precopySamples[0].rate <= 0 {
 		t.Fatalf("successful zero-ns CAS lost its measured upload: %+v", layer.precopySamples)
 	}
-	layer.samplePrecopy(chunkCutStats{CASNs: 0, UploadedBytes: ctChunkBytes, PayloadNs: st.PayloadNs}, st.PayloadNs)
-	layer.samplePrecopy(chunkCutStats{CASResult: "precondition", CASNs: 0, UploadedBytes: ctChunkBytes, PayloadNs: st.PayloadNs}, st.PayloadNs)
+	layer.samplePrecopy(chunkCutStats{CASNs: 0, UploadedBytes: ctChunkBytes, PayloadNs: st.PayloadNs}, st.PayloadNs, 0)
+	layer.samplePrecopy(chunkCutStats{CASResult: "precondition", CASNs: 0, UploadedBytes: ctChunkBytes, PayloadNs: st.PayloadNs}, st.PayloadNs, 0)
 	if len(layer.precopySamples) != 1 {
 		t.Fatalf("no-op or refused CAS became a sample: %+v", layer.precopySamples)
 	}
