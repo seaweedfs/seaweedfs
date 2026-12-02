@@ -524,7 +524,15 @@ func (l *chunkLayerImpl) resolveTouchFilled() {
 		filled = append(filled, idx)
 	}
 	l.stMu.Unlock()
+	l.pauseOp(len(filled))
 	l.touch(filled...)
+}
+
+// newTouchedSet allocates a touched set (its words and summary: size
+// dependent, counted if the guest is paused).
+func (l *chunkLayerImpl) newTouchedSet() *candidateSet {
+	l.pauseOp(int(l.numChunks/64) + 1)
+	return newCandidateSet(l.numChunks)
 }
 
 // candidateOracle, when set (by this package's tests), receives every chunk
@@ -632,7 +640,7 @@ func (l *chunkLayerImpl) touch(chunks ...uint64) {
 // touchedLocked is the live touched set, made on first use. Caller holds unkMu.
 func (l *chunkLayerImpl) touchedLocked() *candidateSet {
 	if l.touched == nil {
-		l.touched = newCandidateSet(l.numChunks)
+		l.touched = l.newTouchedSet()
 	}
 	return l.touched
 }
@@ -791,7 +799,7 @@ func (l *chunkLayerImpl) takeTouched() *candidateSet {
 	defer l.unkMu.Unlock()
 	taken := l.touchedLocked()
 	if l.touchedSpare == nil {
-		l.touchedSpare = newCandidateSet(l.numChunks)
+		l.touchedSpare = l.newTouchedSet()
 	}
 	l.touched, l.touchedSpare = l.touchedSpare, nil
 	return taken
