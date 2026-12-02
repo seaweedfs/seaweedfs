@@ -631,7 +631,15 @@ func TestTheTouchedSetExistsAtAttach(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			t.Cleanup(func() { _ = layer.Close() })
+			t.Cleanup(func() { // bounded, as mustAttach's
+				done := make(chan struct{})
+				go func() { _ = layer.Close(); close(done) }()
+				select {
+				case <-done:
+				case <-time.After(ctLocalBound):
+					t.Errorf("chunk layer Close did not return within %v", ctLocalBound)
+				}
+			})
 			l := layer.(*chunkLayerImpl)
 			l.unkMu.Lock()
 			allocated := l.touched != nil
@@ -643,9 +651,10 @@ func TestTheTouchedSetExistsAtAttach(t *testing.T) {
 	}
 }
 
-// A chunk a cut judged a candidate stays in the status's DirtyChunks until
-// that cut's HEAD installs, even after the flush checkpoints it out of the
-// WAL dirty map while the cut's upload is in flight.
+// The status's DirtyChunks is the exact union of the live candidates and a
+// cut's in-flight ones while its upload runs (a chunk in both counts once,
+// one only in flight still counts), and the in-flight part leaves the count
+// once that cut's HEAD installs.
 func TestStatsCountsACutsCandidatesUntilItsHeadInstalls(t *testing.T) {
 	s, _ := newChunkTestStore(t)
 	f := newFakeChunkRemote()
@@ -655,26 +664,35 @@ func TestStatsCountsACutsCandidatesUntilItsHeadInstalls(t *testing.T) {
 	if _, err := l.Cut(ctTimeout(t)); err != nil { // the seed, and an empty touched set
 		t.Fatal(err)
 	}
-	w.write(t, s, 2*ctChunkBlocks, 0x22) // chunk 2
+	w.write(t, s, 2*ctChunkBlocks, 0x22) // chunk 2: in flight only, once flushed
+	w.write(t, s, 3*ctChunkBlocks, 0x33) // chunk 3: in flight, and written again below
 	entered, release := holdPuts(t, f)
 	t.Cleanup(release)
 	done := startCapture(t, layer)
 	waitKey(t, entered, "chunk upload")
-	mustSyncFlush(t, s) // the write leaves the dirty map while the cut holds chunk 2
-	got := l.Stats().DirtyChunks
+	w.write(t, s, 3*ctChunkBlocks+1, 0x3b) // chunk 3 again: live and in flight
+	w.write(t, s, 4*ctChunkBlocks, 0x44)   // chunk 4: live only
+	mustSyncFlush(t, s)                    // chunk 2's write leaves the dirty map
+	during := l.Stats().DirtyChunks
 	release()
 	if err := waitErr(t, done, "capture"); err != nil {
 		t.Fatal(err)
 	}
-	if got < 1 {
-		t.Fatalf("status during the cut's upload: %d dirty chunks, want chunk 2 counted", got)
+	after := l.Stats().DirtyChunks
+	if during != 3 {
+		t.Fatalf("during the cut's upload: %d dirty chunks, want 3 (chunk 2 in flight, 3 in both, 4 live)", during)
+	}
+	if after != 2 {
+		t.Fatalf("after the cut's HEAD installed: %d dirty chunks, want 2 (chunks 3 and 4, written since)", after)
 	}
 }
 
 // A pre-copy cut keeps its frontend drained through the candidate step, so
-// every walk it makes there is pause work and is charged: a BASE's
-// whole-volume pass (allDirty) is charged with the judging it feeds,
-// compared with the same drained cut without it.
+// every walk it makes there is pause work, charged exactly once: over the
+// same drained cut with nothing to walk, k dirty chunks add 2k (the
+// dirty-set visit and the judging of each), and a BASE's whole-volume pass
+// over N chunks adds 2N (the pass and the judging of each). A walk charged
+// before it ran, or charged twice, misses the exact delta.
 func TestADrainedCutChargesItsWholeVolumeWalkToThePause(t *testing.T) {
 	s, _ := newChunkTestStore(t)
 	l := mustAttach(t, s, newFakeChunkRemote(), ctConfig(1)).(*chunkLayerImpl)
@@ -683,21 +701,31 @@ func TestADrainedCutChargesItsWholeVolumeWalkToThePause(t *testing.T) {
 	}
 	l.precopyPrepare = func(context.Context) (func(), error) { return func() {}, nil } // drained to the freeze
 	t.Cleanup(func() { l.precopyPrepare = nil })
-	plain, err := l.Cut(ctTimeout(t)) // drained, no whole-volume walk
-	if err != nil {
-		t.Fatal(err)
+	cut := func(what string) int64 {
+		t.Helper()
+		r, err := l.Cut(ctTimeout(t))
+		if err != nil {
+			t.Fatalf("%s: %v", what, err)
+		}
+		return r.Stats.PauseCandidateOps
+	}
+	plain := cut("a drained cut with nothing to walk")
+	const k = 3
+	l.stMu.Lock()
+	for i := uint64(0); i < k; i++ {
+		l.dirty[i] = true
+	}
+	l.stMu.Unlock()
+	if got, want := cut("k dirty chunks")-plain, int64(2*k); got != want {
+		t.Fatalf("a drained cut over %d dirty chunks charged %d more pause operations, want %d", k, got, want)
 	}
 	l.stMu.Lock()
 	l.allDirty = true // as after a BASE: every chunk is walked
 	l.stMu.Unlock()
-	walked, err := l.Cut(ctTimeout(t))
-	if err != nil {
-		t.Fatal(err)
+	if got, want := cut("a whole-volume pass")-plain, 2*int64(l.numChunks); got != want {
+		t.Fatalf("a drained cut's whole-volume pass charged %d more pause operations, want %d (the pass and the judging, %d chunks each)", got, want, l.numChunks)
 	}
-	// The whole-volume cut adds, inside the drained pause, the BASE pass (one
-	// visit per chunk) and the judging of every chunk that pass names (one
-	// per chunk): both are charged. Charging before the pass drops the first.
-	if got, want := walked.Stats.PauseCandidateOps-plain.Stats.PauseCandidateOps, 2*int64(l.numChunks); got < want {
-		t.Fatalf("a drained cut's whole-volume walk added %d pause candidate operations (%d -> %d), want at least %d (the pass and the judging, %d chunks each)", got, plain.Stats.PauseCandidateOps, walked.Stats.PauseCandidateOps, want, l.numChunks)
+	if got := cut("nothing to walk again"); got != plain {
+		t.Fatalf("a drained cut with nothing to walk after them charged %d, want %d (nothing carried over)", got, plain)
 	}
 }
