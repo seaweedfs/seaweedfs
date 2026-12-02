@@ -316,6 +316,7 @@ func TestLoadingAProviderChecksOnlyThatProvider(t *testing.T) {
 	for _, name := range settings.names {
 		settings.providers[name] = map[string]interface{}{"type": "load-check-test", "cache_enabled": false}
 	}
+	defer SetGlobalKMSProvider(nil)
 
 	if err := loader.load(settings); err != nil {
 		t.Fatalf("load: %v", err)
