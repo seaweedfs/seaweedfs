@@ -78,6 +78,18 @@ func decodeUpgradePassCursor(b []byte) (upgradePassCursor, error) {
 // readUpgradePassCursor reads the persisted cursor for epoch. A missing or
 // damaged cursor, or one of another epoch, starts the pass at chunk 0: that
 // repeats work, never skips it.
+// writeInitialUpgradePassCursor writes the pass's first cursor (nothing
+// compared yet) for epoch, unless a cursor is already there (a re-run of the
+// upgrade keeps the progress it finds).
+func writeInitialUpgradePassCursor(dir string, epoch uint64) error {
+	if _, err := os.Stat(filepath.Join(dir, upgradePassCursorName)); err == nil {
+		return nil
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	return writeChunkRecordFile(dir, upgradePassCursorName, encodeUpgradePassCursor(upgradePassCursor{Epoch: epoch}))
+}
+
 func readUpgradePassCursor(dir string, epoch uint64) (upgradePassCursor, error) {
 	b, err := os.ReadFile(filepath.Join(dir, upgradePassCursorName))
 	if errors.Is(err, os.ErrNotExist) {
@@ -162,6 +174,14 @@ func newUpgradePass(dir string, epoch, chunks uint64, pages upgradePassPages, co
 	}
 	return &upgradePass{dir: dir, chunks: chunks, pages: pages, compare: compare, persistEvery: 64,
 		cur: c, next: c.Next, wt: c.Next, rew: noRewind, done: c.Next == chunks}, nil
+}
+
+// progress is the pass's work and whether it has ended: the chunks compared
+// (persisted, plus those since the persisted cursor), and the chunks it walks.
+func (p *upgradePass) progress() (compared, total uint64, done bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.cur.Compared + p.pending, p.chunks, p.done
 }
 
 // Admit answers a request that needs every chunk's hash known: nil once the

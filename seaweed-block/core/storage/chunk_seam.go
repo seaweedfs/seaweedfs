@@ -540,6 +540,7 @@ type chunkLayerStats struct {
 	LastCutH          uint64              // the LSN the last successful cut published
 	LastCutNs         int64               // when it completed (wall clock, Unix ns)
 	CutSeq            uint64              // successful cuts of this layer so far (in-process); the latest cut's identity
+	UpgradePass       UpgradePassStatus   // the upgrade compare pass after a v1.0 store's upgrade (v1.1): none, seeded, running, done or failed
 	// BarrierOverBound counts cuts whose barrier copied more than the
 	// bound after the staging rounds.
 	BarrierOverBound uint64

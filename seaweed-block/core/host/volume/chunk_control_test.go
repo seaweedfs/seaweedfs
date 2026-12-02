@@ -338,3 +338,15 @@ func TestStatusServer_ChunkBodyIsOneJSONObject(t *testing.T) {
 		t.Fatalf("one object and a newline: %d %s", w.Code, w.Body)
 	}
 }
+
+// A request refused while the upgrade compare pass runs answers its own
+// code, in_progress, retryable, also when wrapped.
+func TestChunkErrorCodeUpgradePassInProgress(t *testing.T) {
+	refusal := &storage.ErrUpgradePassInProgress{Compared: 3, Total: 16, Cursor: 2}
+	for _, err := range []error{refusal, fmt.Errorf("cut: %w", refusal)} {
+		status, code, retryable := chunkErrorCode(err)
+		if status != http.StatusConflict || code != "in_progress" || !retryable {
+			t.Fatalf("%v: %d %q %v, want 409 in_progress retryable", err, status, code, retryable)
+		}
+	}
+}

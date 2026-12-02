@@ -13,6 +13,7 @@ import (
 // in the store's bits. Mutant (holds only on Fill to HP): the page says U
 // while the bits say some.
 func TestV11PartialFillWaitsForTheDurableMark(t *testing.T) {
+	withoutUpgradePass(t) // the upgrade's own state, or a measurement the pass only slows
 	s, path, l, f := v11LazyVolume(t)
 	const idx = 2
 	if _, err := s.Write(uint32(idx*ctChunkBlocks), makeBlock(ctBlockSize, 0x77)); err != nil {

@@ -30,6 +30,11 @@ import (
 type chunkRecordShadow struct {
 	rec     *chunkRecordRuntime
 	zeroSum [32]byte
+	// cursorBack is the first chunk of the earliest page rebuilt at open
+	// (rebuilt says one was): the kernel's Rebuilt rows move the upgrade
+	// pass's cursor back there (cursor_back). Set once at open.
+	cursorBack uint64
+	rebuilt    bool
 
 	mu      sync.Mutex
 	defects       int // kernel refusals and evidence refusals of shell events
