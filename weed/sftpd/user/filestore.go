@@ -8,6 +8,7 @@ import (
 	"path"
 	"sync"
 
+	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"golang.org/x/crypto/ssh"
 )
 
@@ -87,10 +88,22 @@ func (s *FileStore) loadUsers() error {
 	if err := json.Unmarshal(data, &users); err != nil {
 		return fmt.Errorf("failed to parse user store file: %w", err)
 	}
+	var ids []struct{ Uid, Gid *uint32 }
+	if err := json.Unmarshal(data, &ids); err != nil {
+		return fmt.Errorf("failed to parse user store file: %w", err)
+	}
 
 	// Clear existing users and add the loaded ones
 	s.users = make(map[string]*User)
-	for _, user := range users {
+	for idx, user := range users {
+		// An omitted Uid must not decode to 0, which grants root access.
+		if ids[idx].Uid == nil {
+			user.Uid = NewUser(user.Username).Uid
+			glog.V(0).Infof("sftp user %s has no Uid, using %d", user.Username, user.Uid)
+		}
+		if ids[idx].Gid == nil {
+			user.Gid = user.Uid
+		}
 		// Process public keys to ensure they're in the correct format
 		for i, keyData := range user.PublicKeys {
 			// Try to parse the key as an authorized key format
