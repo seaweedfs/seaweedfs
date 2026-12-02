@@ -513,7 +513,12 @@ func TestTopicTableChangeWaitsOutsideTheTopicConfLock(t *testing.T) {
 			MessageRecordType: testRecordType, Table: &mq_pb.TopicTable{}})
 		detached <- err
 	}()
-	time.Sleep(500 * time.Millisecond)
+	// the detach is waiting once the writer's lock refused it
+	for deadline := time.Now().Add(5 * time.Second); f.lockRefusals.Load() == 0; time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the detach never asked for the table lock")
+		}
+	}
 
 	// a cache miss reads topic.conf under topicConfLock
 	b.invalidateTopicCache(fenceTestTopic)

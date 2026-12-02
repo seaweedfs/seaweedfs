@@ -72,6 +72,8 @@ type fencingFiler struct {
 	chunks map[string][]byte
 	// when set, locks other than the balancer's are held as a lock server holds them
 	locks *lock_manager.LockManager
+	// counts the lock requests locks refused
+	lockRefusals atomic.Int32
 	// keepUploads gives each upload its own file id and keeps what it sent in chunks
 	keepUploads bool
 	fileIds     atomic.Int32
@@ -236,6 +238,7 @@ func (f *fencingFiler) DistributedLock(_ context.Context, req *filer_pb.LockRequ
 	expiresAtNs := time.Now().Add(time.Duration(req.SecondsToLock) * time.Second).UnixNano()
 	resp.LockOwner, resp.RenewToken, resp.Generation, _, _, err = f.locks.Lock(req.Name, expiresAtNs, req.RenewToken, req.Owner)
 	if err != nil {
+		f.lockRefusals.Add(1)
 		resp.Error = err.Error()
 	}
 	return resp, nil
