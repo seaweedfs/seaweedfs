@@ -20,7 +20,7 @@ func TestFetchMessageReadErrorKeepsRequestedOffset(t *testing.T) {
 	b.localTopicManager = topic.NewLocalTopicManager()
 	tp := topic.NewTopic("test", "t")
 	partition := topic.Partition{RingSize: 2520, RangeStart: 0, RangeStop: 2520, UnixTimeNs: time.Now().UnixNano()}
-	b.topicCache = map[string]*topicCacheEntry{tp.String(): {conf: &mq_pb.ConfigureTopicResponse{}, expiresAt: time.Now().Add(time.Hour)}}
+	b.topicCache = map[string]*topicCacheEntry{tp.String(): {conf: assigning(partition), expiresAt: time.Now().Add(time.Hour)}}
 
 	failingDiskRead := func(log_buffer.MessagePosition, int64, log_buffer.EachLogEntryFuncType) (log_buffer.MessagePosition, bool, error) {
 		return log_buffer.MessagePosition{}, false, errors.New("volume unreachable")
@@ -85,7 +85,7 @@ func TestFetchBelowRetentionIsOutOfRange(t *testing.T) {
 	b.localTopicManager = topic.NewLocalTopicManager()
 	tp := topic.NewTopic("test", "t")
 	partition := topic.Partition{RingSize: 2520, RangeStart: 0, RangeStop: 2520, UnixTimeNs: time.Now().UnixNano()}
-	b.topicCache = map[string]*topicCacheEntry{tp.String(): {conf: &mq_pb.ConfigureTopicResponse{}, expiresAt: time.Now().Add(time.Hour)}}
+	b.topicCache = map[string]*topicCacheEntry{tp.String(): {conf: assigning(partition), expiresAt: time.Now().Add(time.Hour)}}
 
 	lp := topic.NewLocalPartition(partition, 3600, nil, nil)
 	defer lp.Shutdown()
@@ -122,7 +122,7 @@ func TestFetchMessageCarriesLogOffsets(t *testing.T) {
 	b.localTopicManager = topic.NewLocalTopicManager()
 	tp := topic.NewTopic("test", "t")
 	partition := topic.Partition{RingSize: 2520, RangeStart: 0, RangeStop: 2520, UnixTimeNs: time.Now().UnixNano()}
-	b.topicCache = map[string]*topicCacheEntry{tp.String(): {conf: &mq_pb.ConfigureTopicResponse{}, expiresAt: time.Now().Add(time.Hour)}}
+	b.topicCache = map[string]*topicCacheEntry{tp.String(): {conf: assigning(partition), expiresAt: time.Now().Add(time.Hour)}}
 
 	diskRead := func(startPosition log_buffer.MessagePosition, _ int64, eachLogEntryFn log_buffer.EachLogEntryFuncType) (log_buffer.MessagePosition, bool, error) {
 		for _, offset := range []int64{10, 11, 13} {
@@ -163,4 +163,10 @@ func TestFetchMessageCarriesLogOffsets(t *testing.T) {
 	if !slices.Equal(got, []int64{10, 11, 13}) || resp.NextOffset != 14 {
 		t.Errorf("offsets %v next %d, want [10 11 13] next 14", got, resp.NextOffset)
 	}
+}
+
+// assigning is a topic.conf assigning partition, which a fetch naming its
+// generation requires of a loaded partition.
+func assigning(partition topic.Partition) *mq_pb.ConfigureTopicResponse {
+	return &mq_pb.ConfigureTopicResponse{BrokerPartitionAssignments: []*mq_pb.BrokerPartitionAssignment{{Partition: partition.ToPbPartition()}}}
 }

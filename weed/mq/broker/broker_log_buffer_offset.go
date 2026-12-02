@@ -1,6 +1,8 @@
 package broker
 
 import (
+	"context"
+
 	"github.com/seaweedfs/seaweedfs/weed/mq/topic"
 )
 
@@ -14,7 +16,7 @@ func (b *MessageQueueBroker) GetPartitionOffsetInfoInternal(t topic.Topic, p top
 		highWaterMark = localPartition.LogBuffer.GetOffset()
 		activeSubscriptions = int64(localPartition.Subscribers.Size())
 	} else {
-		r, err := b.getOffsetRangeFromChunkMetadata(t, p)
+		r, err := b.getOffsetRangeFromChunkMetadata(context.Background(), t, p)
 		if err != nil {
 			return nil, err
 		}
