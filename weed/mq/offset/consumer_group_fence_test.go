@@ -105,6 +105,29 @@ func newFencedStorage(t *testing.T) (*conditionalFiler, *FilerConsumerGroupOffse
 	return f, NewFilerConsumerGroupOffsetStorageWithAccessor(accessor)
 }
 
+func TestLoadReadsAtTheOwnerFiler(t *testing.T) {
+	// the accessor's filer still holds an older position than the key's owner
+	_, s := newFencedStorage(t)
+	if err := savePosition(s, 50, 5, "a"); err != nil {
+		t.Fatal(err)
+	}
+	_, ownerAddress := startConditionalFiler(t)
+	s.WriteOwner = func(routeKey string) pb.ServerAddress { return ownerAddress }
+	if _, err := s.LoadConsumerGroupPosition(fenceTopic, fencePartition, "forwarder"); !errors.Is(err, filer_pb.ErrNotFound) {
+		t.Fatalf("load before the owner holds a position: %v, want ErrNotFound", err)
+	}
+	if err := savePosition(s, 100, 6, "b"); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.LoadConsumerGroupPosition(fenceTopic, fencePartition, "forwarder")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Value != 100 || got.Generation != 6 {
+		t.Fatalf("loaded %+v, want the owner's offset 100 at generation 6", got)
+	}
+}
+
 func TestFencedSaveReadsAndWritesAtTheOwnerFiler(t *testing.T) {
 	// the accessor's filer holds an older copy than the key's owner
 	replica, s := newFencedStorage(t)

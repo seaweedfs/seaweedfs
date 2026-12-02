@@ -72,9 +72,9 @@ type ConsumerGroupOffsetStorage interface {
 // FilerConsumerGroupOffsetStorage implements ConsumerGroupOffsetStorage using SeaweedFS filer
 type FilerConsumerGroupOffsetStorage struct {
 	filerClientAccessor *filer_client.FilerClientAccessor
-	// WriteOwner, when set, names the filer owning a route key. A fenced save
-	// then reads and writes there, so its condition is checked against what
-	// it read rather than against another filer's copy.
+	// WriteOwner, when set, names the filer owning a route key. Loads and
+	// fenced saves then go there, so a save's condition is checked against what
+	// it read and a load sees the latest save, not another filer's copy.
 	WriteOwner func(routeKey string) pb.ServerAddress
 }
 
@@ -139,15 +139,7 @@ func (f *FilerConsumerGroupOffsetStorage) saveFencedPosition(dir, name string, p
 	// a refusal is returned from outside the accessor, which would otherwise
 	// try the next filer and flatten the error
 	var stale *ConsumerGroupPosition
-	withClient := f.filerClientAccessor.WithFilerClient
-	if f.WriteOwner != nil {
-		if owner := f.WriteOwner(routeKey); owner != "" {
-			withClient = func(streamingMode bool, fn func(filer_pb.SeaweedFilerClient) error) error {
-				return pb.WithGrpcFilerClient(streamingMode, 0, owner, f.filerClientAccessor.GetGrpcDialOption(), f.filerClientAccessor.TokenSource, fn)
-			}
-		}
-	}
-	err := withClient(false, func(client filer_pb.SeaweedFilerClient) error {
+	err := f.withPositionFiler(routeKey, func(client filer_pb.SeaweedFilerClient) error {
 		ctx := context.Background()
 		for attempt := 1; ; attempt++ {
 			condition := &filer_pb.WriteCondition_Clause{Kind: filer_pb.WriteCondition_IF_NOT_EXISTS}
@@ -212,7 +204,8 @@ func (f *FilerConsumerGroupOffsetStorage) LoadConsumerGroupPosition(t topic.Topi
 
 	var position *ConsumerGroupPosition
 	notFound := false
-	err := f.filerClientAccessor.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
+	routeKey := s3_constants.ObjectWriteRouteKeyPrefix + consumersDir + "/" + offsetFileName
+	err := f.withPositionFiler(routeKey, func(client filer_pb.SeaweedFilerClient) error {
 		data, err := filer.ReadInsideFiler(context.Background(), client, consumersDir, offsetFileName)
 		if errors.Is(err, filer_pb.ErrNotFound) {
 			// answered by a reachable filer, so no other filer is asked
@@ -240,6 +233,17 @@ func (f *FilerConsumerGroupOffsetStorage) LoadConsumerGroupPosition(t topic.Topi
 	}
 
 	return position, nil
+}
+
+// withPositionFiler runs fn against the filer owning routeKey when WriteOwner
+// names one, so a load sees what a fenced save there wrote, else any filer.
+func (f *FilerConsumerGroupOffsetStorage) withPositionFiler(routeKey string, fn func(filer_pb.SeaweedFilerClient) error) error {
+	if f.WriteOwner != nil {
+		if owner := f.WriteOwner(routeKey); owner != "" {
+			return pb.WithGrpcFilerClient(false, 0, owner, f.filerClientAccessor.GetGrpcDialOption(), f.filerClientAccessor.TokenSource, fn)
+		}
+	}
+	return f.filerClientAccessor.WithFilerClient(false, fn)
 }
 
 // ListConsumerGroups returns all consumer groups for a topic partition
