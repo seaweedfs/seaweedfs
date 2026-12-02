@@ -1,6 +1,7 @@
 package user
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -79,5 +80,41 @@ func TestLoadUsersOmittedUidIsNotRoot(t *testing.T) {
 	carolAgain, _ := reopened.GetUser("carol")
 	if carol.Uid != uid || carol.Gid != uid || carolAgain.Uid != uid || carolAgain.Gid != uid {
 		t.Errorf("carol: Uid %d became %d/%d after Reload and %d/%d in a new store", uid, carol.Uid, carol.Gid, carolAgain.Uid, carolAgain.Gid)
+	}
+}
+
+func TestLoadUsersDefaultUidSkipsTakenIds(t *testing.T) {
+	hashed := usernameUid("a", map[uint32]bool{})
+	other := usernameUid("b", map[uint32]bool{hashed: true})
+	file := filepath.Join(t.TempDir(), "users.json")
+	data := fmt.Sprintf(`[
+		{"Username": "a", "Password": "pw", "HomeDir": "/a"},
+		{"Username": "b", "Password": "pw", "HomeDir": "/b"},
+		{"Username": "eve", "Password": "pw", "HomeDir": "/eve", "Uid": %d},
+		{"Username": "mallory", "Password": "pw", "HomeDir": "/mallory", "Uid": %d}
+	]`, hashed, other)
+	if err := os.WriteFile(file, []byte(data), 0600); err != nil {
+		t.Fatal(err)
+	}
+	s, err := NewFileStore(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	a, _ := s.GetUser("a")
+	b, _ := s.GetUser("b")
+	if a.Uid == hashed || a.Uid == other || b.Uid == hashed || b.Uid == other || a.Uid == b.Uid {
+		t.Errorf("a=%d b=%d share an id with each other or with eve=%d, mallory=%d", a.Uid, b.Uid, hashed, other)
+	}
+
+	uidA, uidB := a.Uid, b.Uid
+	reopened, err := NewFileStore(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, _ = reopened.GetUser("a")
+	b, _ = reopened.GetUser("b")
+	if a.Uid != uidA || b.Uid != uidB {
+		t.Errorf("a %d -> %d, b %d -> %d in a new store", uidA, a.Uid, uidB, b.Uid)
 	}
 }
