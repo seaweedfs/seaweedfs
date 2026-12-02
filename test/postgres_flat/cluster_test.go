@@ -39,6 +39,8 @@ type cluster struct {
 	weedBinary string
 	filerAddr  string
 	s3Endpoint string
+	configDir  string
+	s3Config   string
 	db         *sql.DB
 }
 
@@ -57,6 +59,7 @@ func startCluster(t *testing.T) *cluster {
 	require.NoError(t, os.WriteFile(filepath.Join(configDir, "security.toml"), nil, 0o644))
 	s3Config, err := testutil.WriteIAMConfig(configDir, accessKey, secretKey)
 	require.NoError(t, err)
+	c.configDir, c.s3Config = configDir, s3Config
 
 	dsn, _ := pgxutil.BuildDSN(pg)
 	c.db, err = sql.Open("pgx", dsn)
@@ -86,23 +89,34 @@ func startCluster(t *testing.T) *cluster {
 		"-webdav=false",
 		"-admin.ui=false",
 	}, testutil.MiniAdminArgs(ports[4])...)
-	mini := c.start(t, "mini", args...)
+	c.waitForS3("mini", c.start(t, "mini", args...), c.s3Client())
+	return c
+}
 
-	client := c.s3Client()
+// startS3Gateway runs another S3 gateway on the cluster's filer.
+func (c *cluster) startS3Gateway(name string, extraArgs ...string) *s3.Client {
+	port := testutil.MustFreeMiniPort(c.t, name)
+	args := append([]string{"-config_dir=" + c.configDir, "s3", "-filer=" + c.filerAddr, "-ip.bind=127.0.0.1",
+		"-port=" + strconv.Itoa(port), "-config=" + c.s3Config, "-port.iceberg=0", "-port.lance=0"}, extraArgs...)
+	client := c.s3ClientAt(fmt.Sprintf("http://127.0.0.1:%d", port))
+	c.waitForS3(name, c.start(c.t, name, args...), client)
+	return client
+}
+
+func (c *cluster) waitForS3(name string, done <-chan struct{}, client *s3.Client) {
 	deadline := time.Now().Add(testutil.SeaweedMiniStartupTimeout)
 	for {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 		_, err := client.ListBuckets(ctx, &s3.ListBucketsInput{})
 		cancel()
 		if err == nil {
-			break
+			return
 		}
-		if exited(mini) || time.Now().After(deadline) {
-			t.Fatalf("s3 not ready: %v\n%s", err, c.logTail("mini"))
+		if exited(done) || time.Now().After(deadline) {
+			c.t.Fatalf("%s not ready: %v\n%s", name, err, c.logTail(name))
 		}
 		time.Sleep(200 * time.Millisecond)
 	}
-	return c
 }
 
 func filerToml(pg pgxutil.DSNOptions) string {
@@ -174,6 +188,10 @@ func (c *cluster) logTail(name string) string {
 }
 
 func (c *cluster) s3Client() *s3.Client {
+	return c.s3ClientAt(c.s3Endpoint)
+}
+
+func (c *cluster) s3ClientAt(endpoint string) *s3.Client {
 	cfg, err := config.LoadDefaultConfig(context.Background(),
 		config.WithRegion("us-east-1"),
 		config.WithRetryMaxAttempts(1),
@@ -181,7 +199,7 @@ func (c *cluster) s3Client() *s3.Client {
 	)
 	require.NoError(c.t, err)
 	return s3.NewFromConfig(cfg, func(o *s3.Options) {
-		o.BaseEndpoint = aws.String(c.s3Endpoint)
+		o.BaseEndpoint = aws.String(endpoint)
 		o.UsePathStyle = true
 	})
 }
