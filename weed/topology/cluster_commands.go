@@ -30,6 +30,9 @@ type MaxVolumeIdCommand struct {
 	// StartedAt is when the cluster started, in unix seconds. Zero means
 	// no change.
 	StartedAt int64 `json:"startedAt,omitempty"`
+	// FileIdCeiling is the end of the file ids recorded as handed out: see
+	// Topology.RaiseFileIdCeiling. Zero means no change.
+	FileIdCeiling uint64 `json:"fileIdCeiling,omitempty"`
 }
 
 func NewMaxVolumeIdCommand(value needle.VolumeId, topologyId string) *MaxVolumeIdCommand {
@@ -64,6 +67,7 @@ func (c *MaxVolumeIdCommand) Apply(server raft.Server) (interface{}, error) {
 		topo.SetGrowthFrozen(*c.GrowthFrozen, c.GrowthFrozenAt, c.GrowthUnfreezeFor)
 	}
 	topo.SetStartedAt(c.StartedAt)
+	topo.RaiseFileIdCeiling(c.FileIdCeiling)
 	if err := topo.PersistMaxVolumeId(c.MaxVolumeId); err != nil {
 		glog.Warningf("persist max volume id %d: %v", c.MaxVolumeId, err)
 	}

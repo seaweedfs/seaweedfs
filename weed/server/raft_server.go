@@ -66,6 +66,7 @@ func (s StateMachine) Save() ([]byte, error) {
 		*state.GrowthFrozen = true
 		state.GrowthFrozenAt = frozenAt
 	}
+	state.FileIdCeiling = s.topo.FileIdCeiling()
 	glog.V(1).Infof("Save raft state %+v", state)
 	return json.Marshal(state)
 }
@@ -86,6 +87,7 @@ func (s StateMachine) Recovery(data []byte) error {
 		s.topo.SetGrowthFrozen(*state.GrowthFrozen, state.GrowthFrozenAt, state.GrowthUnfreezeFor)
 	}
 	s.topo.SetStartedAt(state.StartedAt)
+	s.topo.RaiseFileIdCeiling(state.FileIdCeiling)
 	if err := s.topo.PersistMaxVolumeId(state.MaxVolumeId); err != nil {
 		glog.Warningf("persist max volume id %d: %v", state.MaxVolumeId, err)
 	}
@@ -112,6 +114,7 @@ func (s *StateMachine) Apply(l *hashicorpRaft.Log) interface{} {
 		s.topo.SetGrowthFrozen(*state.GrowthFrozen, state.GrowthFrozenAt, state.GrowthUnfreezeFor)
 	}
 	s.topo.SetStartedAt(state.StartedAt)
+	s.topo.RaiseFileIdCeiling(state.FileIdCeiling)
 	if err := s.topo.PersistMaxVolumeId(state.MaxVolumeId); err != nil {
 		glog.Warningf("persist max volume id %d: %v", state.MaxVolumeId, err)
 	}
@@ -129,6 +132,7 @@ func (s *StateMachine) Snapshot() (hashicorpRaft.FSMSnapshot, error) {
 		GrowthFrozenAt: frozenAt,
 		StartedAt:      s.topo.GetStartedAt(),
 	}
+	state.FileIdCeiling = s.topo.FileIdCeiling()
 	return state, nil
 }
 

@@ -197,10 +197,6 @@ func heartbeatReceiver(stream master_pb.Seaweed_SendHeartbeatServer, timeout tim
 	return recv, func() { close(done) }
 }
 
-// unwrittenFileIdMargin keeps a master that has just met a volume server from
-// reissuing ids a lost master handed out above the server's largest needle id.
-const unwrittenFileIdMargin = 1 << 24
-
 func (ms *MasterServer) SendHeartbeat(stream master_pb.Seaweed_SendHeartbeatServer) error {
 	var dn *topology.DataNode
 	recv, stopRecv := heartbeatReceiver(stream, volumeHeartbeatTimeout)
@@ -300,11 +296,7 @@ func (ms *MasterServer) SendHeartbeat(stream master_pb.Seaweed_SendHeartbeatServ
 		if (dn == nil && heartbeat.Ip != "") || priorState {
 			ms.Topo.NoteAllocationEvidence()
 		}
-		maxFileKey := heartbeat.MaxFileKey
-		if dn == nil && maxFileKey > 0 {
-			maxFileKey += unwrittenFileIdMargin
-		}
-		ms.Topo.Sequence.SetMax(maxFileKey)
+		ms.Topo.Sequence.SetMax(heartbeat.MaxFileKey)
 		ms.Topo.UpAdjustMaxVolumeId(needle.VolumeId(heartbeat.MaxVolumeIdSeen))
 		// A HasNoVolumes report still carries the reporter's LastSeenTopologyId;
 		// skipping it would let an EC-only veteran's stale id miss the mismatch
