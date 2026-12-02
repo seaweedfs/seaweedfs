@@ -174,8 +174,11 @@ func doVolumeTierUpload(commandEnv *CommandEnv, writer io.Writer, collectionPatt
 	// landing after a replica's .idx copy is lost on that replica.
 	marked, err := markVolumeReplicasWritable(context.Background(), commandEnv.option.GrpcDialOption, vid, existingLocations, false, false)
 	if err != nil {
-		restoreTierUploadReplicasWritable(commandEnv, vid, marked, readOnly)
-		return fmt.Errorf("mark volume %d as readonly on %s: %v", vid, existingLocations[0].Url, err)
+		// The failed replica may be half-marked: the volume server freezes
+		// it locally before its last master notification.
+		failed := existingLocations[len(marked)]
+		restoreTierUploadReplicasWritable(commandEnv, vid, existingLocations[:len(marked)+1], readOnly)
+		return fmt.Errorf("mark volume %d as readonly on %s: %v", vid, failed.Url, err)
 	}
 
 	// copy the .dat file to remote tier
