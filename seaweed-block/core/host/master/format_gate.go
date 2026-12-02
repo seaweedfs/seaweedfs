@@ -32,6 +32,9 @@ type readsLevels struct {
 	window time.Duration
 	now    func() time.Time
 	procs  map[string]map[string]procLevel // server -> volume -> report
+	// ever: servers that reported since this master started, kept when their
+	// entries leave the freshness window (a retire forgets them).
+	ever map[string]bool
 }
 
 type procLevel struct {
@@ -41,7 +44,7 @@ type procLevel struct {
 }
 
 func newReadsLevels(window time.Duration) *readsLevels {
-	return &readsLevels{window: window, now: time.Now, procs: map[string]map[string]procLevel{}}
+	return &readsLevels{window: window, now: time.Now, procs: map[string]map[string]procLevel{}, ever: map[string]bool{}}
 }
 
 // note records the level the process holding volume (on server) reported.
@@ -52,15 +55,38 @@ func (r *readsLevels) note(server, volume, process string, level uint32) {
 		r.procs[server] = map[string]procLevel{}
 	}
 	r.procs[server][volume] = procLevel{level: level, process: process, seen: r.now()}
+	r.ever[server] = true
 }
 
-// servers lists every server with a recorded report, sorted.
+// servers lists every server that reported since this master started,
+// whether or not its reports are still fresh, sorted.
 func (r *readsLevels) servers() []string {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	out := make([]string, 0, len(r.procs))
-	for s := range r.procs {
+	out := make([]string, 0, len(r.ever))
+	for s := range r.ever {
 		out = append(out, s)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// everReported says server reported since this master started (fresh or not).
+func (r *readsLevels) everReported(server string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.ever[server]
+}
+
+// belowExcept is below for the volumes not in except.
+func (r *readsLevels) belowExcept(server string, level uint32, served, except map[string]bool) []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var out []string
+	for v, e := range r.liveLocked(server, served) {
+		if !except[v] && e.level < level {
+			out = append(out, fmt.Sprintf("process %s of %s (reads level %d)", e.process, v, e.level))
+		}
 	}
 	sort.Strings(out)
 	return out
@@ -71,6 +97,7 @@ func (r *readsLevels) forget(server string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	delete(r.procs, server)
+	delete(r.ever, server)
 }
 
 // liveLocked returns server's entries that still count: every entry of a
@@ -107,21 +134,6 @@ func (r *readsLevels) of(server string, served map[string]bool) (uint32, bool) {
 		}
 	}
 	return low, found
-}
-
-// below names server's live entries below level, sorted, each as
-// "process of volume (reads level N)".
-func (r *readsLevels) below(server string, level uint32, served map[string]bool) []string {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	var out []string
-	for v, e := range r.liveLocked(server, served) {
-		if e.level < level {
-			out = append(out, fmt.Sprintf("%s of %s (reads level %d)", e.process, v, e.level))
-		}
-	}
-	sort.Strings(out)
-	return out
 }
 
 // noteHeartbeat records reads for every volume a heartbeat reports (each
@@ -340,18 +352,35 @@ func (h *Host) formatTooOldReason(server string) string {
 	return lifecycleclient.ReasonBinaryTooOld
 }
 
-// belowLevel lists the given servers whose reported read level is below
-// level, or that have not reported, sorted, each with what it reported.
-func (h *Host) belowLevel(servers []string, level uint32) []hostBelow {
+// finalizeBelow judges the finalize per process: for each counted server,
+// every volume it serves needs that volume's own live report at level or
+// above ("volume v: no report", "volume v reads level 0"); a process it
+// reports for any other volume must read the level too; and a server whose
+// reports all left the freshness window, holding nothing, is unknown ("no
+// report"). It returns each server that fails, with what failed, sorted.
+func (h *Host) finalizeBelow(servers []string, level uint32) []hostBelow {
 	var out []hostBelow
 	for _, s := range servers {
-		served := h.servedBy(s)
-		reads, ok := h.reads.of(s, served)
-		switch {
-		case !ok:
-			out = append(out, hostBelow{s, "no report"})
-		case reads < level:
-			out = append(out, hostBelow{s, "process " + strings.Join(h.reads.below(s, level, served), ", ")})
+		vols := h.volumesServedBy(s)
+		served := make(map[string]bool, len(vols))
+		for _, v := range vols {
+			served[v] = true
+		}
+		var failed []string
+		for _, v := range vols {
+			switch reads, ok := h.reads.entry(s, v, served); {
+			case !ok:
+				failed = append(failed, fmt.Sprintf("volume %s: no report", v))
+			case reads < level:
+				failed = append(failed, fmt.Sprintf("volume %s reads level %d", v, reads))
+			}
+		}
+		failed = append(failed, h.reads.belowExcept(s, level, served, served)...)
+		if _, live := h.reads.of(s, served); len(vols) == 0 && !live {
+			failed = append(failed, "no report")
+		}
+		if len(failed) > 0 {
+			out = append(out, hostBelow{s, strings.Join(failed, "; ")})
 		}
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].server < out[j].server })
@@ -406,7 +435,7 @@ func (h *Host) FinalizeFormat(level uint32) (already bool, err error) {
 		return true, nil
 	}
 	counted := h.finalizeHosts()
-	if below := h.belowLevel(counted, 1); len(below) > 0 {
+	if below := h.finalizeBelow(counted, 1); len(below) > 0 {
 		return false, errFormatHostsTooOld{hosts: below}
 	}
 	if _, err := h.attest.finalize(); err != nil {
@@ -450,7 +479,7 @@ func (h *Host) finalizeHosts() []string {
 	}
 	var out []string
 	for s := range candidates {
-		if _, reported := h.reads.of(s, h.servedBy(s)); reported || len(h.volumesServedBy(s)) > 0 {
+		if h.reads.everReported(s) || len(h.volumesServedBy(s)) > 0 {
 			out = append(out, s)
 		}
 	}

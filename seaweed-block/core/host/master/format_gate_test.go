@@ -211,7 +211,7 @@ func TestFinalizeFormatNeedsEveryHostWithWorkOrAReportAndIsDurable(t *testing.T)
 		reads *uint32
 		want  string
 		md    string
-	}{{nil, "node-b (no report)", "no report"}, {ptr(uint32(0)), "node-b (process 127.0.0.1:19311 of hb-node-b (reads level 0))", "process 127.0.0.1:19311 of hb-node-b (reads level 0)"}} {
+	}{{nil, "node-b (volume held: no report)", "volume held: no report"}, {ptr(uint32(0)), "volume held: no report; process 127.0.0.1:19311 of hb-node-b (reads level 0)", "volume held: no report; process 127.0.0.1:19311 of hb-node-b (reads level 0)"}} {
 		if step.reads != nil {
 			if err := r.fgHeartbeat("node-b", *step.reads); err != nil {
 				t.Fatal(err)
@@ -233,6 +233,9 @@ func TestFinalizeFormatNeedsEveryHostWithWorkOrAReportAndIsDurable(t *testing.T)
 		}
 	}
 	if err := r.fgHeartbeat("node-b", 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.fgProcessHeartbeat("node-b", "proc-held", "held", 1); err != nil {
 		t.Fatal(err)
 	}
 	resp, err := finalize()
@@ -697,7 +700,93 @@ func TestFinalizeFormatIgnoresAnIdleUnreportedHost(t *testing.T) {
 	}
 	placed.createVolume(t, "held")
 	placed.place(t, "held", "node-b")
-	if err := finalize(placed); reasonOf(err) != lifecycleclient.ReasonFormatHostsTooOld || !strings.Contains(status.Convert(err).Message(), "node-b (no report)") {
+	if err := finalize(placed); reasonOf(err) != lifecycleclient.ReasonFormatHostsTooOld || !strings.Contains(status.Convert(err).Message(), "node-b (volume held: no report)") {
 		t.Fatalf("finalize with node-b placed and unreported: %v", err)
+	}
+
+	// node-b reported level 0, holds nothing, and its report then left the
+	// freshness window: it reported once, so it still counts, and with no
+	// live report it is unknown, which refuses.
+	expired := newIsolationRig(t, false, upgradedStoreDir(t), t.TempDir())
+	if err := expired.fgHeartbeat("node-a", 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := expired.fgHeartbeat("node-b", 0); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	expired.m.reads.mu.Lock()
+	expired.m.reads.now = func() time.Time { return now.Add(time.Hour) }
+	expired.m.reads.mu.Unlock()
+	if err := expired.fgHeartbeat("node-a", 1); err != nil { // node-a stays fresh
+		t.Fatal(err)
+	}
+	if err := finalize(expired); reasonOf(err) != lifecycleclient.ReasonFormatHostsTooOld || !strings.Contains(status.Convert(err).Message(), "node-b (no report)") {
+		t.Fatalf("finalize with node-b's old report expired: %v", err)
+	}
+}
+
+// The finalize judges per process: every volume a counted server serves
+// needs its own live report at level 1. One server, two placed volumes, one
+// of them reported at level 1 and the other not: refused, naming the
+// unreported volume only. Work held only as an issued line (a lease or an
+// assignment, its placement gone) counts the same way.
+func TestFinalizeFormatJudgesEveryServedVolume(t *testing.T) {
+	finalize := func(r *isolationRig) error {
+		_, err := r.lc.FinalizeFormat(r.ctx, &control.FinalizeFormatRequest{Level: 1})
+		return err
+	}
+	r := newIsolationRig(t, false, upgradedStoreDir(t), t.TempDir())
+	if err := r.fgHeartbeat("node-a", 1); err != nil {
+		t.Fatal(err)
+	}
+	for _, v := range []string{"v1", "v2"} {
+		r.createVolume(t, v)
+		r.place(t, v, "node-b")
+	}
+	if err := r.fgProcessHeartbeat("node-b", "proc-v1", "v1", 1); err != nil {
+		t.Fatal(err)
+	}
+	err := finalize(r)
+	msg := status.Convert(err).Message()
+	if reasonOf(err) != lifecycleclient.ReasonFormatHostsTooOld || !strings.Contains(msg, "node-b (volume v2: no report)") || strings.Contains(msg, "volume v1") {
+		t.Fatalf("finalize with v2 on node-b unreported: %v", err)
+	}
+	if _, md := lifecycleclient.ReasonDetail(err); md[lifecycleclient.HostMetadataPrefix+"node-b"] != "volume v2: no report" {
+		t.Fatalf("typed detail %v, want node-b = volume v2: no report", md)
+	}
+	if err := r.fgProcessHeartbeat("node-b", "proc-v2", "v2", 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := finalize(r); err != nil {
+		t.Fatalf("finalize with both of node-b's volumes at level 1: %v", err)
+	}
+
+	// Work held only as an issued line: vol is granted to node-a, then its
+	// placement is deleted. node-a reports level 1 only for another volume,
+	// so the line's volume has no report of its own: refused.
+	lease := newIsolationRig(t, false, upgradedStoreDir(t), t.TempDir())
+	lease.createVolume(t, "leased")
+	lease.place(t, "leased", "node-a")
+	if err := ingestV11(lease.m, authority.Observation{ServerID: "node-a", ObservedAt: time.Now().UTC(),
+		Slots: []authority.SlotFact{{VolumeID: "leased", ReplicaID: "r1", DataAddr: "127.0.0.1:19131", CtrlAddr: "127.0.0.1:19132"}}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := lease.m.RunLifecycleProductTick(); err != nil {
+		t.Fatal(err)
+	}
+	waitAuthorityLine(t, lease.m.Publisher(), "leased")
+	if line := lease.m.Publisher().PublishedAuthorityLines()["leased"]; line.IssuedHost != "node-a" {
+		t.Fatalf("fixture line: %+v, want issued to node-a", line)
+	}
+	if err := lease.m.Lifecycle().Placements.DeletePlacement("leased"); err != nil {
+		t.Fatal(err)
+	}
+	lease.m.reads.forget("node-a")
+	if err := lease.fgProcessHeartbeat("node-a", "proc-other", "other", 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := finalize(lease); reasonOf(err) != lifecycleclient.ReasonFormatHostsTooOld || !strings.Contains(status.Convert(err).Message(), "node-a (volume leased: no report)") {
+		t.Fatalf("finalize with node-a holding only the leased line, unreported for it: %v", err)
 	}
 }
