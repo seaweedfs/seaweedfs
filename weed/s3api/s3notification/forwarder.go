@@ -317,10 +317,13 @@ func (tf *targetForwarder) lead(ctx context.Context, lock forwarderLock, generat
 	defer cancel()
 	tf.reportUnlisted(ctx, append(append([]*forwardPartition(nil), current...), retired...))
 	results := make(chan error)
-	loops := map[topic.Partition]*forwardPartition{}
+	// keyed by directory: the topic lists a retired range at the resolution of
+	// its generation's directory name, while its assignment carried nanoseconds
+	loops := map[string]*forwardPartition{}
+	dir := func(p *forwardPartition) string { return topic.PartitionDir(tf.topic, p.partition) }
 	running := 0
 	start := func(p *forwardPartition) {
-		loops[p.partition] = p
+		loops[dir(p)] = p
 		running++
 		go func() {
 			err := tf.forward(ctx, lock, p, generation, reclaim)
@@ -333,10 +336,10 @@ func (tf *targetForwarder) lead(ctx context.Context, lock forwarderLock, generat
 		}()
 	}
 	adopt := func() {
-		listed := map[topic.Partition]bool{}
+		listed := map[string]bool{}
 		for _, r := range retired {
-			listed[r.partition] = true
-			if p := loops[r.partition]; p != nil {
+			listed[dir(r)] = true
+			if p := loops[dir(r)]; p != nil {
 				// a range this lead forwarded as current, retired by a repartition since
 				p.highWaterMark.Store(r.highWaterMark.Load())
 				p.retired.Store(true)
@@ -345,7 +348,7 @@ func (tf *targetForwarder) lead(ctx context.Context, lock forwarderLock, generat
 		// the oldest generation with a retired range not yet delivered
 		oldest := int64(math.MaxInt64)
 		for _, r := range retired {
-			if p := loops[r.partition]; p == nil || !p.ended.Load() {
+			if p := loops[dir(r)]; p == nil || !p.ended.Load() {
 				oldest = min(oldest, r.partition.UnixTimeNs)
 			}
 		}
@@ -355,14 +358,14 @@ func (tf *targetForwarder) lead(ctx context.Context, lock forwarderLock, generat
 			}
 		}
 		for _, r := range retired {
-			if loops[r.partition] == nil && r.partition.UnixTimeNs == oldest {
+			if loops[dir(r)] == nil && r.partition.UnixTimeNs == oldest {
 				glog.V(0).Infof("notification target %s: forwarding retired partition %v up to offset %d", tf.name, r.partition, r.highWaterMark.Load())
 				start(r)
 			}
 		}
 		for _, c := range current {
-			listed[c.partition] = true
-			if loops[c.partition] == nil && oldest == math.MaxInt64 {
+			listed[dir(c)] = true
+			if loops[dir(c)] == nil && oldest == math.MaxInt64 {
 				start(c)
 			}
 		}
@@ -371,8 +374,8 @@ func (tf *targetForwarder) lead(ctx context.Context, lock forwarderLock, generat
 				continue
 			}
 			if !p.ended.Load() {
-				if tf.lagOf(key) > 0 {
-					glog.Warningf("notification target %s: topic %s lists partition %v neither as assigned nor as retired; pausing it until it is offered again", tf.name, tf.topic, key)
+				if tf.lagOf(p.partition) > 0 {
+					glog.Warningf("notification target %s: topic %s lists partition %v neither as assigned nor as retired; pausing it until it is offered again", tf.name, tf.topic, p.partition)
 				}
 				p.removed.Store(true)
 			}

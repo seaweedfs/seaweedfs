@@ -537,7 +537,8 @@ func (b *fakeBroker) LookupTopicBrokers(ctx context.Context, req *mq_pb.LookupTo
 	}
 	if req.IncludeRetired {
 		for version, count := range b.retired {
-			for _, partition := range generationPartitions(version, count) {
+			// listed as the broker finds them, from their directory names
+			for _, partition := range generationPartitions(atSecond(version), count) {
 				if log := b.logs[fakeLogKey{version, partition.RangeStart}]; log != nil && int64(len(log.values)) > log.start {
 					resp.RetiredPartitions = append(resp.RetiredPartitions, &mq_pb.RetiredPartition{
 						Partition: partition, LogStartOffset: log.start, HighWaterMark: int64(len(log.values)),

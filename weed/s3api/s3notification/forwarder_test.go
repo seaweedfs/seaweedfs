@@ -39,6 +39,12 @@ type fakeLogKey struct {
 	rangeStart int32
 }
 
+// atSecond is a generation at the resolution of its directory name, at which
+// the broker lists retired ranges and the filer keys stored positions.
+func atSecond(version int64) int64 {
+	return version - version%int64(time.Second)
+}
+
 func (b *fakeBroker) appendLocked(key fakeLogKey, value []byte) {
 	if b.logs == nil {
 		b.logs = map[fakeLogKey]*fakeLog{}
@@ -118,10 +124,13 @@ func (b *fakeBroker) FetchMessage(ctx context.Context, req *mq_pb.FetchMessageRe
 	// like the real broker, serve a retired range of an earlier generation from
 	// its files, and otherwise only an assigned range, matched by range alone
 	assigned := false
-	if count, retired := b.retired[req.Partition.UnixTimeNs]; retired && req.Partition.UnixTimeNs != b.version {
-		for _, p := range generationPartitions(req.Partition.UnixTimeNs, count) {
+	for version, count := range b.retired {
+		if atSecond(version) != atSecond(req.Partition.UnixTimeNs) || atSecond(req.Partition.UnixTimeNs) == atSecond(b.version) {
+			continue
+		}
+		for _, p := range generationPartitions(version, count) {
 			if p.RangeStart == req.Partition.RangeStart && p.RangeStop == req.Partition.RangeStop {
-				assigned = true
+				assigned, key = true, fakeLogKey{version, p.RangeStart}
 			}
 		}
 	}
@@ -178,7 +187,7 @@ func newMemoryPositions() *memoryPositions {
 func (m *memoryPositions) LoadConsumerGroupPosition(ctx context.Context, t topic.Topic, p topic.Partition, group string) (*offset.ConsumerGroupPosition, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	position, ok := m.positions[fakeLogKey{p.UnixTimeNs, p.RangeStart}]
+	position, ok := m.positions[fakeLogKey{atSecond(p.UnixTimeNs), p.RangeStart}]
 	if !ok {
 		return nil, filer_pb.ErrNotFound
 	}
@@ -191,7 +200,7 @@ func (m *memoryPositions) SaveConsumerGroupPosition(ctx context.Context, t topic
 	if group != ForwarderGroup || t.Namespace != TopicNamespace {
 		return fmt.Errorf("saved %s under %s", group, t)
 	}
-	key := fakeLogKey{p.UnixTimeNs, p.RangeStart}
+	key := fakeLogKey{atSecond(p.UnixTimeNs), p.RangeStart}
 	m.partitions[key] = p
 	if stored, ok := m.positions[key]; ok && position.Generation != 0 &&
 		(stored.Generation > position.Generation || (stored.Generation == position.Generation && stored.Writer != position.Writer)) {
@@ -223,7 +232,7 @@ func (m *memoryPositions) get(rangeStart int32) offset.ConsumerGroupPosition {
 func (m *memoryPositions) getAt(key fakeLogKey) offset.ConsumerGroupPosition {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.positions[key]
+	return m.positions[fakeLogKey{atSecond(key.version), key.rangeStart}]
 }
 
 func (m *memoryPositions) set(rangeStart int32, position offset.ConsumerGroupPosition) {
@@ -500,7 +509,7 @@ func position(t *testing.T, delivered []string, name string) int {
 func TestForwarderDeliversRetiredRangesItNeverRead(t *testing.T) {
 	s := newForwarderSetup(t)
 	s.broker.appendRecords("a1", "a2")
-	s.broker.repartition(7, 2)
+	s.broker.repartition(7_000_000_123, 2)
 	s.broker.appendRecords("a3")
 	s.forwarder(t, "gw1").Sync(s.registry(t, "late"))
 	waitForRecords(t, s.hook, []string{"a1", "a2", "a3"})
@@ -517,9 +526,9 @@ func TestForwarderDeliversARepartitionedTopicInOrder(t *testing.T) {
 	first.Sync(s.registry(t, "split"))
 	waitUntil(t, "a send attempt", func() bool { return s.hook.attempts() > 0 })
 
-	s.broker.repartition(7, 2)
+	s.broker.repartition(7_000_000_123, 2)
 	s.broker.appendRecords("a3")
-	s.broker.appendTo(fakeLogKey{7, 1260}, "y1")
+	s.broker.appendTo(fakeLogKey{7_000_000_123, 1260}, "y1")
 	// several re-lists see the repartition while the endpoint still refuses
 	time.Sleep(10 * 20 * time.Millisecond)
 	s.hook.setStatus(http.StatusOK)
@@ -531,7 +540,7 @@ func TestForwarderDeliversARepartitionedTopicInOrder(t *testing.T) {
 		t.Fatalf("delivered %v, want every retired record before the new ranges' and a's in order", delivered)
 	}
 	waitUntil(t, "the offsets stored", func() bool {
-		return s.positions.get(0).Value == 2 && s.positions.get(630).Value == 1 && s.positions.getAt(fakeLogKey{7, 0}).Value == 1
+		return s.positions.get(0).Value == 2 && s.positions.get(630).Value == 1 && s.positions.getAt(fakeLogKey{7_000_000_123, 0}).Value == 1
 	})
 
 	// a restart forwards nothing twice and carries on in the new ranges
@@ -543,6 +552,28 @@ func TestForwarderDeliversARepartitionedTopicInOrder(t *testing.T) {
 	delivered = s.hook.deliveredNames(t)
 	if len(delivered) != 6 || position(t, delivered, "a4") != 5 {
 		t.Fatalf("after the restart delivered %v", delivered)
+	}
+}
+
+// A range retired while its batch is retried keeps its one loop, though the
+// topic lists it at the second its generation's directory is named for.
+func TestForwarderKeepsOneLoopForARangeRetiredMidBatch(t *testing.T) {
+	s := newForwarderSetup(t)
+	s.broker.repartition(5_000_000_123, 2)
+	s.broker.segment = 1
+	s.hook.setStatus(http.StatusServiceUnavailable)
+	s.broker.appendRecords("a1", "a2")
+	s.forwarder(t, "gw1").Sync(s.registry(t, "midbatch"))
+	waitUntil(t, "a send attempt", func() bool { return s.hook.attempts() > 0 })
+
+	s.broker.repartition(9_000_000_456, 2)
+	// several re-lists see the retired range while the endpoint still refuses
+	time.Sleep(10 * 20 * time.Millisecond)
+	s.hook.setStatus(http.StatusOK)
+	waitForRecords(t, s.hook, []string{"a1", "a2"})
+	time.Sleep(200 * time.Millisecond)
+	if got := s.hook.deliveredNames(t); strings.Join(got, ",") != "a1,a2" {
+		t.Fatalf("delivered %v, want a1,a2 once each", got)
 	}
 }
 
