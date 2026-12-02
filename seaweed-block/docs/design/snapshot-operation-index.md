@@ -185,3 +185,14 @@ fabricate success merely by returning nil. Public snapshot-delete flag parsing
 and admission still need activation against the shared stamped-generation
 producer. Local controls qualify the logical HEAD/receipt coupling and offline
 intent resume, not the entire public procedure or native power-loss path.
+
+## Legacy name-only deletion
+
+The old `sw-block ops chunk snapshot-delete --name` command and holder
+snapshot-delete API carry no retained operation identity. They refuse a v1.1
+HEAD with `snapshot_delete_requires_operation` (not retryable; host HTTP 409).
+The version check runs inside the common conditional HEAD transition, so a
+legacy check cannot authorize an update after a concurrent upgrade. This
+refusal writes no HEAD and does not kick maintenance. Legacy format-0 deletion
+keeps its previous behavior. Public v1.1 delete admission/flags remain pending;
+the catalog execution seam requires an already admitted captured target.

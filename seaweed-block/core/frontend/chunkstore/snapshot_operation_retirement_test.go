@@ -492,7 +492,28 @@ func TestSnapshotOperationBoundReceiptCanBeRebuiltAndRetiredBeforeRemoval(t *tes
 	if _, err := store.ReadSnapshotOperationHandle(ctx, done.ID, done.Verb, done.Instance, done.Sequence); !errors.Is(err, ErrSnapshotOperationRetired) {
 		t.Fatalf("bound terminal did not retire: %v", err)
 	}
-	after, err := layout.RunDeleteSnapshot(ctx, store, "s")
+	current, _, err := store.ReadHead(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stamped, _, err := current.StampSnapshotGenerations()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpdateHead(ctx, current.Gen, stamped, layout.CauseCommit); err != nil {
+		t.Fatal(err)
+	}
+	current, _, err = store.ReadHead(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := layout.SnapshotTarget{Name: "s", Gen: current.Snapshots["s"].Gen}
+	page := layout.ListPage{VolumeID: store.id, Pages: 1, Kind: layout.ListSnapshotDeleteIntent, Producer: "retired-binding-control", Generation: 1, Target: &target, Entries: []string{current.Snapshots["s"].Root.Path()}}
+	ref, err := layout.StageSnapshotDeletePage(ctx, store, current.Gen, page)
+	if err != nil {
+		t.Fatal(err)
+	}
+	after, err := layout.RunDeleteSnapshotWithIntent(ctx, store, current.Gen, layout.ListCursor{Kind: layout.ListSnapshotDeleteIntent, Producer: page.Producer, Generation: page.Generation, Target: &target, Ref: ref})
 	if err != nil {
 		t.Fatalf("retired settled binding blocked snapshot removal: %v", err)
 	}

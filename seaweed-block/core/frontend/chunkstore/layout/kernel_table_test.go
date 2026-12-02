@@ -45,6 +45,7 @@ var kernelRefusals = []struct {
 	{"VolumeDeleting", ErrVolumeDeleting}, {"Detached", ErrDetached}, {"StaleEpoch", ErrStaleEpoch},
 	{"Exists", ErrExists}, {"HasDependents", ErrHasDependents}, {"TargetLive", ErrTargetLive},
 	{"NotPrepared", ErrNotPrepared},
+	{"SnapshotDeleteNeedsOperation", ErrSnapshotDeleteNeedsOperation},
 	{"Identity", ErrIdentity}, {"NoSnapshot", ErrNoSnapshot}, {"Malformed", ErrMalformed},
 	{"HolderActive", ErrHolderActive}, {"NotDeleting", ErrNotDeleting}, {"PositionBehind", ErrPositionBehind},
 }

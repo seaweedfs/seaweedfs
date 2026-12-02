@@ -347,6 +347,8 @@ func chunkErrorCode(err error) (int, string, bool) {
 	case errors.Is(err, durable.ErrDetachOutcomeUnknown):
 		// Before any cause: the detach may still have landed; I/O stays stopped.
 		return http.StatusServiceUnavailable, chunkstore.CodeOutcomeUnknown, true
+	case errors.Is(err, layout.ErrSnapshotDeleteNeedsOperation):
+		return http.StatusConflict, "snapshot_delete_requires_operation", false
 	case errors.Is(err, layout.ErrGeometryMismatch):
 		return http.StatusConflict, chunkstore.CodeGeometryMismatch, false
 	case errors.Is(err, layout.ErrTooManySnapshots):

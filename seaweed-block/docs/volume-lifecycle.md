@@ -475,6 +475,13 @@ sw-block ops chunk snapshots       --master MASTER --volume v1 --chunk-filer FIL
 sw-block ops chunk snapshot-delete --master MASTER --volume v1 --chunk-filer FILER --name s1
 ```
 
+For a v1.1 HEAD, the name-only `snapshot-delete` command and holder API refuse
+with `snapshot_delete_requires_operation` (non-retryable). They cannot distinguish
+a retry of a lost delete reply from deleting a same-name replacement. A v1.1
+delete requires a retained operation and its captured snapshot identity; public
+command admission for that path is not enabled yet. The example above applies
+to legacy v1.0 HEADs.
+
 `snapshots` answers a JSON array with one entry per published snapshot, in name
 order: `[{"name":"s1","root":"<64 hex>"}]`. An entry also lists
 `"dependents":["v2-<id8>"]` while restore targets depend on that snapshot. An

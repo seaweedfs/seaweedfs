@@ -69,7 +69,7 @@ func TestSnapshotOperationAppliedAnswerFailureNeverBecomesRefused(t *testing.T) 
 			if err != nil || again.Name != "daily" || !reflect.DeepEqual(before, head()) {
 				t.Fatalf("retry failed original result or republished: %+v %v", again, err)
 			}
-			if _, err := f.Catalog.DeleteSnapshot(ctx, f.Ref, "daily"); err != nil {
+			if _, err := removeOperationSnapshotFixture(t, ctx, f.Catalog, f.Ref, "daily"); err != nil {
 				t.Fatal(err)
 			}
 		})
@@ -100,7 +100,7 @@ func TestSnapshotOperationFailureBeforePublicationRemainsNonterminal(t *testing.
 }
 
 func TestSnapshotOperationFencedFailurePreservesPublishedBinding(t *testing.T) {
-	for _, door := range []string{"control", "catalog", "retention"} {
+	for _, door := range []string{"catalog-operation", "retention"} {
 		t.Run(door, func(t *testing.T) {
 			ctx := context.Background()
 			dp, f, s, head := limitVolume(t)
@@ -121,10 +121,8 @@ func TestSnapshotOperationFencedFailurePreservesPublishedBinding(t *testing.T) {
 			}
 			original := chunkstore.SnapshotInfoFromHead("v1", "daily", head())
 			switch door {
-			case "control":
-				_, err = NewChunkControl(dp, f.Catalog, f.Ref).DeleteSnapshot(ctx, "v1", "daily")
-			case "catalog":
-				_, err = f.Catalog.DeleteSnapshot(ctx, f.Ref, "daily")
+			case "catalog-operation":
+				_, err = removeOperationSnapshotFixture(t, ctx, f.Catalog, f.Ref, "daily")
 			case "retention":
 				_, err = layout.RunRetireSnapshot(ctx, st, "daily", original.CreatedNs+1)
 			}
@@ -147,9 +145,9 @@ func sameSnapshotOutcome(a, b chunkstore.SnapshotInfo) bool {
 }
 
 // The real control -> provider -> LayoutRemote -> conditional filer path must
-// remember the operation after every existing snapshot-removal door.
+// remember the operation after captured catalog deletion or policy retirement.
 func TestSnapshotOperationRetryAfterRemovalKeepsOriginalOutcome(t *testing.T) {
-	for _, door := range []string{"control", "catalog", "retention"} {
+	for _, door := range []string{"catalog-operation", "retention"} {
 		t.Run(door, func(t *testing.T) {
 			ctx := context.Background()
 			dp, f, s, head := limitVolume(t)
@@ -163,10 +161,8 @@ func TestSnapshotOperationRetryAfterRemovalKeepsOriginalOutcome(t *testing.T) {
 				t.Fatal(err)
 			}
 			switch door {
-			case "control":
-				_, err = ctl.DeleteSnapshot(ctx, "v1", req.Name)
-			case "catalog":
-				_, err = f.Catalog.DeleteSnapshot(ctx, f.Ref, req.Name)
+			case "catalog-operation":
+				_, err = removeOperationSnapshotFixture(t, ctx, f.Catalog, f.Ref, req.Name)
 			case "retention":
 				st, openErr := f.Catalog.Store(f.Ref)
 				if openErr != nil {
@@ -208,7 +204,7 @@ func TestSnapshotOperationOldIDDoesNotAliasReusedName(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = f.Catalog.DeleteSnapshot(ctx, f.Ref, old.Name); err != nil {
+	if _, err = removeOperationSnapshotFixture(t, ctx, f.Catalog, f.Ref, old.Name); err != nil {
 		t.Fatal(err)
 	}
 	if _, err = s.Write(0, bytes.Repeat([]byte{'B'}, 4096)); err != nil {
@@ -287,7 +283,7 @@ func (f *snapshotLostAnswerFiler) UpdateEntry(ctx context.Context, dir string, e
 }
 
 func TestSnapshotOperationLostPublishAnswerReadmitDeleteCannotRepublish(t *testing.T) {
-	testSnapshotLostPublicationRemoval(t, "catalog", true)
+	testSnapshotLostPublicationRemoval(t, "catalog-operation", true)
 }
 
 // No successful re-admission may settle the create before removal in this
@@ -295,7 +291,7 @@ func TestSnapshotOperationLostPublishAnswerReadmitDeleteCannotRepublish(t *testi
 // This witnesses the unsettled-publication window, not a persisted stalled
 // receipt (that control also needs the operation executor).
 func TestSnapshotOperationRemovalBeforeReadmitKeepsPublishedOutcome(t *testing.T) {
-	for _, door := range []string{"control", "catalog", "retention"} {
+	for _, door := range []string{"catalog-operation", "retention"} {
 		t.Run(door, func(t *testing.T) {
 			testSnapshotLostPublicationRemoval(t, door, false)
 		})
@@ -360,10 +356,8 @@ func testSnapshotLostPublicationRemoval(t *testing.T, door string, readmit bool)
 		}
 	}
 	switch door {
-	case "control":
-		_, err = NewChunkControl(dp, cat, f.Ref).DeleteSnapshot(ctx, "v1", req.Name)
-	case "catalog":
-		_, err = cat.DeleteSnapshot(ctx, f.Ref, req.Name)
+	case "catalog-operation":
+		_, err = removeOperationSnapshotFixture(t, ctx, cat, f.Ref, req.Name)
 	case "retention":
 		st, openErr := cat.Store(f.Ref)
 		if openErr != nil {
@@ -453,7 +447,7 @@ func TestSnapshotOperationNameConflictRemainsRefusedAfterRemoval(t *testing.T) {
 		t.Fatalf("name conflict code=%s err=%v", code, err)
 	}
 	message := err.Error()
-	if _, err := ctl.DeleteSnapshot(ctx, "v1", "daily"); err != nil {
+	if _, err := removeOperationSnapshotFixture(t, ctx, f.Catalog, f.Ref, "daily"); err != nil {
 		t.Fatal(err)
 	}
 	before := head()

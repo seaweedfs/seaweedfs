@@ -250,7 +250,7 @@ func TestSnapshotOperationAsyncCompletesAndReplaysAfterExecutorRestart(t *testin
 	if err := ctl.closeSnapshotOperations(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := ctl.DeleteSnapshot(ctx, "v1", "daily"); err != nil {
+	if _, err := removeOperationSnapshotFixture(t, ctx, f.Catalog, f.Ref, "daily"); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s.Write(0, bytes.Repeat([]byte{'B'}, 4096)); err != nil {
