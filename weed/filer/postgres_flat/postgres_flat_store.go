@@ -89,8 +89,9 @@ func (store *PostgresFlatStore) initialize(createTable, upsertQuery string, enab
 // of false leaves, and one of the postgres or postgres2 layout.
 func checkFlatLayout(ctx context.Context, db *sql.DB) error {
 	var columns, pathColumns int
-	if err := db.QueryRowContext(ctx, `SELECT count(*), count(*) FILTER (WHERE column_name = 'path') FROM information_schema.columns
-		WHERE table_schema = current_schema() AND table_name = $1`, abstract_sql.DEFAULT_TABLE).Scan(&columns, &pathColumns); err != nil {
+	// to_regclass resolves the name along the search path, as the store's queries do.
+	if err := db.QueryRowContext(ctx, `SELECT count(*), count(*) FILTER (WHERE attname = 'path') FROM pg_attribute
+		WHERE attrelid = to_regclass($1) AND attnum > 0 AND NOT attisdropped`, abstract_sql.DEFAULT_TABLE).Scan(&columns, &pathColumns); err != nil {
 		return fmt.Errorf("check table %s: %v", abstract_sql.DEFAULT_TABLE, err)
 	}
 	if columns == 0 {

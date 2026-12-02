@@ -73,6 +73,28 @@ func TestRefusesAnotherLayout(t *testing.T) {
 	store.Shutdown()
 }
 
+// TestFindsTheTableAlongTheSearchPath keeps the tables in the second of two
+// schemas: the store's queries reach them there, and so must the layout check.
+func TestFindsTheTableAlongTheSearchPath(t *testing.T) {
+	tables := store_test.NewPostgresTestDatabase(t)
+	newTestStore(t, tables)
+	opts := tables
+	opts.Schema = store_test.NewPostgresTestDatabase(t).Schema + "," + tables.Schema
+	store := &PostgresFlatStore{}
+	if err := store.initialize("false", "", true, postgres.Connection{DSNOptions: opts}); err != nil {
+		t.Fatalf("initialize without DDL, tables second on the search path: %v", err)
+	}
+	defer store.Shutdown()
+	ctx := context.Background()
+	entry := &filer.Entry{FullPath: util.FullPath("/dir/k"), Attr: filer.Attr{Mode: 0644}}
+	if err := store.InsertEntry(ctx, entry); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.FindEntry(ctx, entry.FullPath); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestRefusesAMissingTableWithoutDDL(t *testing.T) {
 	store := &PostgresFlatStore{}
 	err := store.initialize("false", "", true, postgres.Connection{DSNOptions: store_test.NewPostgresTestDatabase(t)})
