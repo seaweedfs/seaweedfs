@@ -1,0 +1,166 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"sync/atomic"
+	"testing"
+
+	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore"
+	filerpb "github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/filerpb"
+	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/layout"
+)
+
+// opCountingStore counts every write attempt (a failed or torn one too)
+// under the snapshot-operation tree: its directory, INDEX and receipts.
+type opCountingStore struct {
+	*memChunkStore
+	writes atomic.Int64
+}
+
+func (s *opCountingStore) count(dir, name string) {
+	if strings.Contains(dir+"/", "/operations/") || name == "operations" {
+		s.writes.Add(1)
+	}
+}
+
+func (s *opCountingStore) CreateEntry(ctx context.Context, dir string, e *filerpb.Entry, oExcl bool) error {
+	s.count(dir, e.GetName())
+	return s.memChunkStore.CreateEntry(ctx, dir, e, oExcl)
+}
+
+func (s *opCountingStore) UpdateEntry(ctx context.Context, dir string, e *filerpb.Entry, expected map[string][]byte) error {
+	s.count(dir, e.GetName())
+	return s.memChunkStore.UpdateEntry(ctx, dir, e, expected)
+}
+
+func (s *opCountingStore) DeleteEntry(ctx context.Context, dir, name string, expected map[string][]byte) error {
+	s.count(dir, name)
+	return s.memChunkStore.DeleteEntry(ctx, dir, name, expected)
+}
+
+// useCountingStore routes the CLI's filer through a write counter over mem
+// and sets the cluster format level the CLI reads.
+func useCountingStore(t *testing.T, mem *memChunkStore, level uint32) *opCountingStore {
+	t.Helper()
+	useMemChunkStore(t, mem)
+	counting := &opCountingStore{memChunkStore: mem}
+	dialChunkFiler = func(string) (chunkstore.Filer, func() error, error) {
+		return counting, func() error { return nil }, nil
+	}
+	readClusterFormatLevel = func(context.Context, string) (uint32, error) { return level, nil }
+	return counting
+}
+
+// toVersion1 makes v's HEAD a version-1 HEAD whose snapshots are stamped, as
+// a v1.1 holder's first write leaves it.
+func toVersion1(t *testing.T, st *chunkstore.LayoutStore) layout.Head {
+	t.Helper()
+	ctx := context.Background()
+	h, _, err := st.ReadHead(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, s := range h.Snapshots {
+		s.Gen = h.Gen + 1
+		h.Snapshots[name] = s
+	}
+	h.Version = layout.HeadVersion1
+	if err := st.UpdateHead(ctx, h.Gen, h, layout.CauseCommit); err != nil {
+		t.Fatal(err)
+	}
+	h, _, err = st.ReadHead(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return h
+}
+
+// At cluster format level 0 a delete by name of a version-0 HEAD's snapshot
+// is v1.0's name-only delete: it succeeds, the HEAD stays version 0, and not
+// one write is attempted under the snapshot-operation tree.
+func TestSnapshotDeleteByNameAtLevel0OnAV0HeadIsTheV10Delete(t *testing.T) {
+	ctx := context.Background()
+	mem := newMemChunkStore()
+	v := cliVolume(t, mem, "v1", "daily")
+	counting := useCountingStore(t, mem, 0)
+	code, out, logs := runChunk(cliArgs("snapshot-delete", volArgs("volume", v), []string{"--name", "daily"})...)
+	if code != 0 || !strings.Contains(out, `"state":"absent"`) {
+		t.Fatalf("v1.0 delete by name: code=%d out=%s logs=%s", code, out, logs)
+	}
+	cat, _ := chunkstore.NewBCatalog(mem, mem, defaultChunkPathCLI)
+	st, _ := cat.Store(v)
+	h, _, err := st.ReadHead(ctx)
+	if err != nil || h.Version != 0 || len(h.Snapshots) != 0 {
+		t.Fatalf("after the v1.0 delete: %+v %v; want a version-0 HEAD without daily", h, err)
+	}
+	if n := counting.writes.Load(); n != 0 {
+		t.Fatalf("the v1.0 delete attempted %d writes under the operation tree, want 0", n)
+	}
+}
+
+// On a version-1 HEAD a delete by name is an operation delete under an id the
+// CLI makes once for this invocation and prints, at level 0 as at level 1;
+// the HEAD stays version 1. At level 1 a version-0 HEAD takes the operation
+// route too, and its admission refuses typed and retryable until a v1.1
+// holder's first write stamps the generations; the HEAD is unchanged.
+func TestSnapshotDeleteByNameRoutesOnTheHeadAndTheLevel(t *testing.T) {
+	ctx := context.Background()
+	for _, level := range []uint32{0, 1} {
+		t.Run(map[uint32]string{0: "v1 head at level 0", 1: "v1 head at level 1"}[level], func(t *testing.T) {
+			mem := newMemChunkStore()
+			v := cliVolume(t, mem, "v1", "daily")
+			cat, _ := chunkstore.NewBCatalog(mem, mem, defaultChunkPathCLI)
+			st, _ := cat.Store(v)
+			toVersion1(t, st)
+			useCountingStore(t, mem, level)
+			code, out, logs := runChunk(cliArgs("snapshot-delete", volArgs("volume", v), []string{"--name", "daily"})...)
+			if code != 0 || !strings.Contains(logs, "request id cli-") {
+				t.Fatalf("operation delete by name: code=%d out=%s logs=%s; want success under a printed cli- id", code, out, logs)
+			}
+			h, _, err := st.ReadHead(ctx)
+			if err != nil || h.Version != layout.HeadVersion1 || len(h.Snapshots) != 0 {
+				t.Fatalf("after the operation delete: %+v %v; want a version-1 HEAD without daily", h, err)
+			}
+		})
+	}
+	t.Run("v0 head at level 1", func(t *testing.T) {
+		mem := newMemChunkStore()
+		v := cliVolume(t, mem, "v1", "daily")
+		cat, _ := chunkstore.NewBCatalog(mem, mem, defaultChunkPathCLI)
+		st, _ := cat.Store(v)
+		before, _, err := st.ReadHead(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		useCountingStore(t, mem, 1)
+		code, out, _ := runChunk(cliArgs("snapshot-delete", volArgs("volume", v), []string{"--name", "daily"})...)
+		failure := chunkErrorOut(t, out)
+		if code == 0 || failure.Code != "snapshot_generation_unavailable" || !failure.Retryable {
+			t.Fatalf("level 1, version-0 HEAD: code=%d out=%s; want snapshot_generation_unavailable, retryable", code, out)
+		}
+		after, _, err := st.ReadHead(ctx)
+		if err != nil || after.Gen != before.Gen || after.Version != 0 {
+			t.Fatalf("the refused delete changed the HEAD: before %+v after %+v %v", before, after, err)
+		}
+	})
+}
+
+// An old client's name-only delete (the v1.0 call) of a version-1 HEAD's
+// snapshot refuses typed and writes nothing.
+func TestSnapshotDeleteOldClientNameOnlyRefusesAV1Head(t *testing.T) {
+	ctx := context.Background()
+	mem := newMemChunkStore()
+	v := cliVolume(t, mem, "v1", "daily")
+	cat, _ := chunkstore.NewBCatalog(mem, mem, defaultChunkPathCLI)
+	st, _ := cat.Store(v)
+	before := toVersion1(t, st)
+	if _, err := cat.DeleteSnapshot(ctx, v, "daily"); !errors.Is(err, layout.ErrSnapshotDeleteNeedsOperation) {
+		t.Fatalf("an old client's name-only delete of a version-1 HEAD: %v; want snapshot_delete_requires_operation", err)
+	}
+	after, _, err := st.ReadHead(ctx)
+	if err != nil || after.Gen != before.Gen {
+		t.Fatalf("the refused delete wrote the HEAD: before gen %d after %+v %v", before.Gen, after, err)
+	}
+}

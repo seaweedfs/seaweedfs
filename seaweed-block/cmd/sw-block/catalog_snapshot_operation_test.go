@@ -338,7 +338,8 @@ func TestSnapshotDeletePublicAfterV11CommitStampsEveryIncarnation(t *testing.T) 
 					t.Fatal(err)
 				}
 			}
-			committed, err := layout.RunCommit(ctx, st, st, v.Name, me, layout.CommitRequest{Session: "modern-cut", Prev: entries, Next: entries, Position: 3, Snapshot: snapshot, V11: true}, layout.CauseCommit)
+			// A v1.1 holder commits at its attach level: a new cluster's 1.
+			committed, err := layout.RunCommit(layout.WithFormatLevel(ctx, 1), st, st, v.Name, me, layout.CommitRequest{Session: "modern-cut", Prev: entries, Next: entries, Position: 3, Snapshot: snapshot, V11: true}, layout.CauseCommit)
 			if err != nil {
 				t.Fatal(err)
 			}
