@@ -5,7 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -300,38 +300,58 @@ func TestGrantWaitsAreReconciledPerServerAndVolume(t *testing.T) {
 
 // A status snapshot that read the placements before a newer one never
 // reconciles after it: snapshot A holds its read (no placement yet) while
-// vb is placed on an unreported node and snapshot B is started; B waits for
-// A, then starts vb's wait, and the wait stays.
+// vb is placed on an unreported node and snapshot B is started; B must wait
+// for A (the hook lets B through without blocking: only A is held), then
+// starts vb's wait at its own time, and that wait stays. Every wait is
+// bounded.
 func TestAnOlderStatusSnapshotNeverDropsANewerOnesWait(t *testing.T) {
 	r := newIsolationRig(t, false, t.TempDir(), t.TempDir())
 	if _, err := r.m.Lifecycle().Nodes.RegisterNode(lifecycle.NodeRegistration{ServerID: "node-b", DataAddr: "127.0.0.1:19351", CtrlAddr: "127.0.0.1:19352"}); err != nil {
 		t.Fatal(err)
 	}
 	r.createVolume(t, "vb")
-	now := time.Now()
-	var once sync.Once
-	bDone := make(chan struct{})
+	nowA := time.Now()
+	nowB := nowA.Add(time.Second)
+	var armed atomic.Bool
+	armed.Store(true)
+	aDone, bDone := make(chan struct{}), make(chan struct{})
 	bRanDuringA := false
 	r.m.testGrantWaitsRead = func() {
-		once.Do(func() {
-			r.place(t, "vb", "node-b")
-			go func() { r.m.ObservationSnapshot(now); close(bDone) }()
-			select {
-			case <-bDone:
-				bRanDuringA = true
-			case <-time.After(300 * time.Millisecond):
-			}
-		})
+		if !armed.CompareAndSwap(true, false) {
+			return // B, or any later snapshot: not held
+		}
+		r.place(t, "vb", "node-b")
+		go func() { r.m.ObservationSnapshot(nowB); close(bDone) }()
+		select {
+		case <-bDone:
+			bRanDuringA = true
+		case <-time.After(300 * time.Millisecond):
+		}
 	}
-	r.m.ObservationSnapshot(now) // A: read before vb was placed
-	<-bDone
+	go func() { r.m.ObservationSnapshot(nowA); close(aDone) }() // A: read before vb was placed
+	for name, done := range map[string]chan struct{}{"A": aDone, "B": bDone} {
+		select {
+		case <-done:
+		case <-time.After(10 * time.Second):
+			t.Fatalf("snapshot %s did not finish", name)
+		}
+	}
 	r.m.testGrantWaitsRead = nil
 	if bRanDuringA {
 		t.Fatal("snapshot B reconciled while snapshot A held its older read")
 	}
-	if !r.m.grantWaitKept("node-b\x00vb") {
-		t.Fatal("vb's wait, started by the newer snapshot, was dropped by the older one")
+	first, kept := r.m.grantWaitFirst("node-b\x00vb")
+	if !kept || !first.Equal(nowB) {
+		t.Fatalf("vb's wait: first seen %v (kept %v), want %v (started by the newer snapshot, not dropped by the older one)", first, kept, nowB)
 	}
+}
+
+// grantWaitFirst is the first-seen time the master holds for key.
+func (h *Host) grantWaitFirst(key string) (time.Time, bool) {
+	h.grantWaitMu.Lock()
+	defer h.grantWaitMu.Unlock()
+	first, ok := h.grantWait[key]
+	return first, ok
 }
 
 // grantWaitKept reports whether the master holds a first-seen time for key.
