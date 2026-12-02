@@ -10,8 +10,6 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/storage/erasure_coding/ecbalancer"
 )
 
-// The EC phase plans on the model the normal-volume phase left behind, where
-// the one-disk target holds volumes moved off disks 1 and 3 of the source.
 func TestVolumeServerEvacuateEcAfterNormalMovesTargetsExistingDisks(t *testing.T) {
 	si := erasure_coding.NewShardsInfo()
 	for _, id := range []erasure_coding.ShardId{0, 1, 2} {
