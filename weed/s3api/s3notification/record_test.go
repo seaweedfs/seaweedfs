@@ -176,7 +176,7 @@ func TestEncodeKey(t *testing.T) {
 		"dir/red flower.jpg": "dir/red+flower.jpg",
 		"a+b/c=d&e":          "a%2Bb/c%3Dd%26e",
 		"dir/":               "dir/",
-		"café/über~":         "caf%C3%A9/%C3%BCber~",
+		"résumé/über~":       "r%C3%A9sum%C3%A9/%C3%BCber~",
 		"100%":               "100%25",
 	} {
 		if got := EncodeKey(key); got != want {
