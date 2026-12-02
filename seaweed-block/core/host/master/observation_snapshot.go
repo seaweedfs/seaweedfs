@@ -30,7 +30,7 @@ func (h *Host) ObservationSnapshot(now time.Time) ops.ClusterEvidence {
 	for i := range cluster.Nodes {
 		if h.awaitingFirstReport(cluster.Nodes[i].NodeName) {
 			cluster.Nodes[i].Conditions = append(cluster.Nodes[i].Conditions, ops.ObservationCondition{
-				Type: "FormatLevel", Status: "AwaitingReport", Reason: "awaiting_first_report", Severity: "warning",
+				Type: "FormatLevel", Status: "AwaitingReport", Reason: "awaiting_first_report", Severity: "info", // the grant gate keeps it from serving: nothing is degraded by a spare host
 				Message: fmt.Sprintf("awaiting report: no format read level reported since the master started; no new work until its first heartbeat (cluster format level %d)", h.formatLevel()),
 			})
 		}
