@@ -168,14 +168,14 @@ func (b *MessageQueueBroker) ensureTopicTable(ctx context.Context, t topic.Topic
 // which holds the lock through a copy and its commit.
 var topicTableLockWait = 15 * time.Second
 
-const topicTableLockTTL = 30 * time.Second
+var topicTableLockTTL = 30 * time.Second
 
 // lockTopicTable takes the lock the table writer of t holds through its
 // commit, so a change of t's table saved under it cannot land between the
 // writer's check of topic.conf and its commit, and the release check sees
 // that commit. A writer holding it past topicTableLockWait is Unavailable,
 // and a caller that gives up stops waiting at once.
-func (b *MessageQueueBroker) lockTopicTable(ctx context.Context, t topic.Topic) (unlock func(), err error) {
+func (b *MessageQueueBroker) lockTopicTable(ctx context.Context, t topic.Topic) (held func() bool, unlock func(), err error) {
 	b.balancerRing.Lock()
 	client := b.balancerRing.client
 	b.balancerRing.Unlock()
@@ -201,9 +201,9 @@ func (b *MessageQueueBroker) lockTopicTable(ctx context.Context, t topic.Topic) 
 	select {
 	case g := <-granted:
 		if g.err != nil {
-			return nil, status.Errorf(codes.Unavailable, "topic %s table is being written, try again: lock %s: %v", t, key, g.err)
+			return nil, nil, status.Errorf(codes.Unavailable, "topic %s table is being written, try again: lock %s: %v", t, key, g.err)
 		}
-		return func() { release(g.lock) }, nil
+		return g.lock.IsLocked, func() { release(g.lock) }, nil
 	case <-ctx.Done():
 		// the lock client cannot be interrupted, so a grant that still comes is let go
 		go func() {
@@ -211,7 +211,7 @@ func (b *MessageQueueBroker) lockTopicTable(ctx context.Context, t topic.Topic) 
 				release(g.lock)
 			}
 		}()
-		return nil, status.FromContextError(ctx.Err()).Err()
+		return nil, nil, status.FromContextError(ctx.Err()).Err()
 	}
 }
 
@@ -220,6 +220,15 @@ func (b *MessageQueueBroker) lockTopicTable(ctx context.Context, t topic.Topic) 
 // not hold the writer's lock the change needs; a retry takes it.
 func errTopicTableChangedUnlocked(t topic.Topic) error {
 	return status.Errorf(codes.Unavailable, "topic %s table changed while configuring, try again", t)
+}
+
+// topicTableStillHeld is checked right before topic.conf is saved: a lock
+// whose lease lapsed, renewals having failed, may already be the writer's.
+func topicTableStillHeld(t topic.Topic, held func() bool) error {
+	if held != nil && !held() {
+		return status.Errorf(codes.Unavailable, "topic %s lost the table writer's lock %s before saving, try again", t, topictable.LockKey(t))
+	}
+	return nil
 }
 
 // topicTableChangeNeedsLock reports whether request may move t off the table

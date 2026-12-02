@@ -41,10 +41,10 @@ func (b *MessageQueueBroker) ConfigureTopic(ctx context.Context, request *mq_pb.
 
 	t := topic.FromPbTopic(request.Topic)
 	// taken before topicConfLock, as the table writer never takes that one
-	tableLocked := b.topicTableChangeNeedsLock(ctx, t, request)
+	var tableHeld func() bool
 	unlockTable := func() {}
-	if tableLocked {
-		if unlockTable, err = b.lockTopicTable(ctx, t); err != nil {
+	if b.topicTableChangeNeedsLock(ctx, t, request) {
+		if tableHeld, unlockTable, err = b.lockTopicTable(ctx, t); err != nil {
 			return nil, err
 		}
 	}
@@ -55,7 +55,7 @@ func (b *MessageQueueBroker) ConfigureTopic(ctx context.Context, request *mq_pb.
 	}
 	var replaced []*mq_pb.BrokerPartitionAssignment
 	err = retryTopicConfChange(t, func() (err error) {
-		resp, replaced, err = b.configureTopic(ctx, t, request, tableLocked)
+		resp, replaced, err = b.configureTopic(ctx, t, request, tableHeld)
 		return err
 	})
 	unlock()
@@ -90,9 +90,9 @@ func (b *MessageQueueBroker) drainReplacedPartitions(t *schema_pb.Topic, replace
 }
 
 // configureTopic makes one read-modify-write of t's topic.conf for request.
-// It moves t off a table only when tableLocked says the caller holds
-// lockTopicTable.
-func (b *MessageQueueBroker) configureTopic(ctx context.Context, t topic.Topic, request *mq_pb.ConfigureTopicRequest, tableLocked bool) (resp *mq_pb.ConfigureTopicResponse, replaced []*mq_pb.BrokerPartitionAssignment, err error) {
+// It moves t off a table only when tableHeld, set while the caller holds
+// lockTopicTable, still reports it held when topic.conf is saved.
+func (b *MessageQueueBroker) configureTopic(ctx context.Context, t topic.Topic, request *mq_pb.ConfigureTopicRequest, tableHeld func() bool) (resp *mq_pb.ConfigureTopicResponse, replaced []*mq_pb.BrokerPartitionAssignment, err error) {
 	var readErr error
 	// entry stays nil unless read, so a save then requires topic.conf still absent
 	var entry *filer_pb.Entry
@@ -130,7 +130,7 @@ func (b *MessageQueueBroker) configureTopic(ctx context.Context, t topic.Topic, 
 			return resp, replaced, nil
 		}
 		if tableChanged && resp.Table != nil {
-			if !tableLocked {
+			if tableHeld == nil {
 				return nil, nil, errTopicTableChangedUnlocked(t)
 			}
 			if err := b.releaseTopicTable(ctx, t, resp.Table); err != nil {
@@ -159,6 +159,9 @@ func (b *MessageQueueBroker) configureTopic(ctx context.Context, t topic.Topic, 
 		}
 		resp.Table = table
 
+		if err := topicTableStillHeld(t, tableHeld); err != nil {
+			return nil, nil, err
+		}
 		if err := b.fca.SaveTopicConfToFiler(ctx, t, resp, entry); err != nil {
 			return nil, nil, fmt.Errorf("update topic conf: %w", err)
 		}
@@ -182,7 +185,7 @@ func (b *MessageQueueBroker) configureTopic(ctx context.Context, t topic.Topic, 
 	}
 	table := requestedTopicTable(request.Table, prevTable)
 	if prevTable != nil && !topictable.SameTable(table, prevTable) {
-		if !tableLocked {
+		if tableHeld == nil {
 			return nil, nil, errTopicTableChangedUnlocked(t)
 		}
 		if err := b.releaseTopicTable(ctx, t, prevTable); err != nil {
@@ -217,6 +220,9 @@ func (b *MessageQueueBroker) configureTopic(ctx context.Context, t topic.Topic, 
 	resp.Table = table
 
 	// save the topic configuration on filer
+	if err := topicTableStillHeld(t, tableHeld); err != nil {
+		return nil, nil, err
+	}
 	if err := b.fca.SaveTopicConfToFiler(ctx, t, resp, entry); err != nil {
 		return nil, nil, fmt.Errorf("configure topic: %w", err)
 	}

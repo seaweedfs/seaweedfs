@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -491,6 +492,48 @@ func TestTopicTableChangeGivesUpOnALongWrite(t *testing.T) {
 	}
 	if table := f.topicConf(t).Table; table != nil {
 		t.Fatalf("stored table %v after the detach", table)
+	}
+}
+
+// A configure whose lease on the table writer's lock lapsed does not save
+// the change: the writer may hold the lock by now.
+func TestTopicTableChangeChecksItsLockBeforeSaving(t *testing.T) {
+	saved := topicTableLockTTL
+	topicTableLockTTL = 2 * time.Second
+	t.Cleanup(func() { topicTableLockTTL = saved })
+	f, b := newBalancer(t, "127.0.0.1:18888")
+	f.locks = lock_manager.NewLockManager()
+	tables := withTableBucket(t, b)
+	events := testTopicTable(t, "events")
+	if _, err := configureTopic(t, b, &mq_pb.ConfigureTopicRequest{MessageRecordType: testRecordType, Table: events}); err != nil {
+		t.Fatal(err)
+	}
+
+	// the release check reads the table; meanwhile the lease lapses on the
+	// lock server and the writer takes the lock, so the broker's renewal fails
+	var once sync.Once
+	var writer *cluster.LiveLock
+	var writerErr error
+	tables.filer.OnLookup = func(dir, name string) {
+		once.Do(func() {
+			f.locks.RemoveLock(topictable.LockKey(fenceTestTopic))
+			writer, writerErr = cluster.NewLockClient(b.grpcDialOption, b.currentFiler).NewBlockingLongLivedLockWithin(topictable.LockKey(fenceTestTopic), "writer", 30*time.Second, 5*time.Second)
+			time.Sleep(2 * time.Second)
+		})
+	}
+	t.Cleanup(func() {
+		if writer != nil {
+			writer.Stop()
+		}
+	})
+	if _, err := configureTopic(t, b, &mq_pb.ConfigureTopicRequest{MessageRecordType: testRecordType, Table: &mq_pb.TopicTable{}}); status.Code(err) != codes.Unavailable {
+		t.Fatalf("detach after its lock lapsed: %v, want Unavailable", err)
+	}
+	if !topictable.SameTable(f.topicConf(t).Table, events) {
+		t.Fatalf("stored table %v after a detach that lost its lock", f.topicConf(t).Table)
+	}
+	if writerErr != nil {
+		t.Fatalf("the writer did not get the lapsed lock: %v", writerErr)
 	}
 }
 
