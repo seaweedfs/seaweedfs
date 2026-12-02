@@ -1,0 +1,653 @@
+package iceberg
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"net"
+	"path"
+	"regexp"
+	"slices"
+	"sort"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/apache/arrow-go/v18/arrow"
+	"github.com/apache/arrow-go/v18/arrow/array"
+	"github.com/apache/arrow-go/v18/arrow/memory"
+	"github.com/apache/arrow-go/v18/parquet/file"
+	"github.com/apache/arrow-go/v18/parquet/pqarrow"
+	"github.com/apache/iceberg-go"
+	"github.com/apache/iceberg-go/table"
+	"github.com/seaweedfs/seaweedfs/weed/filer"
+	"github.com/seaweedfs/seaweedfs/weed/mq"
+	"github.com/seaweedfs/seaweedfs/weed/mq/topic"
+	"github.com/seaweedfs/seaweedfs/weed/mq/topictable"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/mq_pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/schema_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/protobuf/proto"
+)
+
+// topicTableFiler serves log file chunks from a fake volume server, as the
+// real filer's volume lookup does.
+type topicTableFiler struct {
+	*fakeFilerServer
+	volumeHost string
+}
+
+func (f *topicTableFiler) LookupVolume(_ context.Context, req *filer_pb.LookupVolumeRequest) (*filer_pb.LookupVolumeResponse, error) {
+	out := &filer_pb.LookupVolumeResponse{LocationsMap: map[string]*filer_pb.Locations{}}
+	for _, vid := range req.VolumeIds {
+		out.LocationsMap[vid] = &filer_pb.Locations{Locations: []*filer_pb.Location{{Url: f.volumeHost, PublicUrl: f.volumeHost}}}
+	}
+	return out, nil
+}
+
+type topicTableFixture struct {
+	fs     *fakeFilerServer
+	client filer_pb.SeaweedFilerClient
+	volume *fakeVolumeServer
+	topic  topic.Topic
+	table  *mq_pb.TopicTable
+	setup  tableSetup
+
+	mu      sync.Mutex
+	nextFid int
+}
+
+var (
+	gen1 = time.Date(2026, 11, 30, 8, 0, 0, 0, time.UTC).UnixNano()
+	gen2 = time.Date(2026, 12, 1, 8, 0, 0, 0, time.UTC).UnixNano()
+)
+
+func partitionOf(generation int64, start, stop int32) topic.Partition {
+	return topic.Partition{RangeStart: start, RangeStop: stop, RingSize: topic.PartitionCount, UnixTimeNs: generation}
+}
+
+func newTopicTableFixture(t *testing.T, recordType *schema_pb.RecordType) *topicTableFixture {
+	t.Helper()
+	volume := startFakeVolumeServer(t)
+	srv := &topicTableFiler{fakeFilerServer: newFakeFilerServer(), volumeHost: volume.hostPort(t)}
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := grpc.NewServer()
+	filer_pb.RegisterSeaweedFilerServer(server, srv)
+	go func() { _ = server.Serve(listener) }()
+	t.Cleanup(server.GracefulStop)
+	conn, err := grpc.NewClient(listener.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { conn.Close() })
+
+	f := &topicTableFixture{
+		fs: srv.fakeFilerServer, client: filer_pb.NewSeaweedFilerClient(conn), volume: volume,
+		topic: topic.NewTopic("ns", "events"),
+		table: &mq_pb.TopicTable{TableBucketArn: "arn:aws:s3tables:us-east-1:000000000000:bucket/lake", Namespace: "mq", Name: "events"},
+	}
+	schema, err := topictable.Schema(recordType)
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec, err := topictable.PartitionSpec(schema)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.setup = tableSetup{BucketName: "lake", Namespace: "mq", TableName: "events", Schema: schema, Spec: &spec,
+		Properties: iceberg.Properties{topictable.TopicProperty: topictable.TopicPropertyValue(f.topic)}}
+	meta := populateTable(t, f.fs, f.setup)
+	// the broker records the table's UUID in topic.conf; the job names the table only
+	recorded := proto.Clone(f.table).(*mq_pb.TopicTable)
+	recorded.TableUuid = meta.TableUUID().String()
+	f.writeConf(t, recordType, recorded)
+	return f
+}
+
+func (f *topicTableFixture) putDirs(dir string) {
+	for dir != "/" {
+		parent, name := path.Dir(dir), path.Base(dir)
+		if f.fs.getEntry(parent, name) == nil {
+			f.fs.putEntry(parent, name, &filer_pb.Entry{Name: name, IsDirectory: true})
+		}
+		dir = parent
+	}
+}
+
+func (f *topicTableFixture) writeConf(t *testing.T, recordType *schema_pb.RecordType, tt *mq_pb.TopicTable) {
+	t.Helper()
+	var buf bytes.Buffer
+	if err := filer.ProtoToText(&buf, &mq_pb.ConfigureTopicResponse{MessageRecordType: recordType, Table: tt}); err != nil {
+		t.Fatal(err)
+	}
+	f.putDirs(f.topic.Dir())
+	f.fs.putEntry(f.topic.Dir(), filer.TopicConfFile, &filer_pb.Entry{Name: filer.TopicConfFile, Content: buf.Bytes()})
+}
+
+// writeLog flushes entries as one log file of p, the way the broker does.
+func (f *topicTableFixture) writeLog(t *testing.T, p topic.Partition, crtime time.Time, entries ...*filer_pb.LogEntry) string {
+	t.Helper()
+	var data []byte
+	minTs, maxTs := entries[0].TsNs, entries[0].TsNs
+	for _, entry := range entries {
+		raw, err := proto.Marshal(entry)
+		if err != nil {
+			t.Fatal(err)
+		}
+		data = binary.BigEndian.AppendUint32(data, uint32(len(raw)))
+		data = append(data, raw...)
+		minTs, maxTs = min(minTs, entry.TsNs), max(maxTs, entry.TsNs)
+	}
+	f.mu.Lock()
+	f.nextFid++
+	fid := fmt.Sprintf("3,%08x", f.nextFid)
+	f.mu.Unlock()
+	f.volume.put(fid, data)
+	dir := topic.PartitionDir(f.topic, p)
+	f.putDirs(dir)
+	name := topic.LogFileName(time.Unix(0, minTs), entries[0].Offset)
+	f.fs.putEntry(dir, name, &filer_pb.Entry{
+		Name:       name,
+		Chunks:     []*filer_pb.FileChunk{{FileId: fid, Size: uint64(len(data)), ModifiedTsNs: crtime.UnixNano()}},
+		Attributes: &filer_pb.FuseAttributes{FileSize: uint64(len(data)), Crtime: crtime.Unix(), Mtime: crtime.Unix()},
+		Extended: map[string][]byte{
+			mq.ExtendedAttrTimestampMin: binary.BigEndian.AppendUint64(nil, uint64(minTs)),
+			mq.ExtendedAttrTimestampMax: binary.BigEndian.AppendUint64(nil, uint64(maxTs)),
+			mq.ExtendedAttrOffsetMin:    binary.BigEndian.AppendUint64(nil, uint64(entries[0].Offset)),
+			mq.ExtendedAttrOffsetMax:    binary.BigEndian.AppendUint64(nil, uint64(entries[len(entries)-1].Offset)),
+		},
+	})
+	return name
+}
+
+func (f *topicTableFixture) fence(p topic.Partition, sealed bool) {
+	extended := map[string][]byte{mq.ExtendedAttrFenceWriter: []byte("broker:17777"), mq.ExtendedAttrFenceEpoch: []byte("1")}
+	if sealed {
+		extended[mq.ExtendedAttrFenceSealed] = []byte("true")
+	}
+	f.fs.putEntry(topic.PartitionDir(f.topic, p), topic.PartitionFenceName, &filer_pb.Entry{Name: topic.PartitionFenceName, Extended: extended})
+}
+
+func (f *topicTableFixture) copy(t *testing.T) *topicTableResult {
+	t.Helper()
+	result, err := (&Handler{}).copyTopicTable(context.Background(), f.client, f.topic, f.table, nil)
+	if err != nil {
+		t.Fatalf("copy: %v", err)
+	}
+	return result
+}
+
+func (f *topicTableFixture) metadata(t *testing.T) table.Metadata {
+	t.Helper()
+	state, err := loadCurrentMetadata(context.Background(), f.client, f.setup.BucketName, f.setup.tablePath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return state.Metadata
+}
+
+// dataFiles lists the current snapshot's data files.
+func (f *topicTableFixture) dataFiles(t *testing.T) []iceberg.DataFile {
+	t.Helper()
+	meta := f.metadata(t)
+	snapshot := meta.CurrentSnapshot()
+	if snapshot == nil {
+		return nil
+	}
+	ctx := context.Background()
+	list, err := loadFileByIcebergPath(ctx, f.client, f.setup.BucketName, f.setup.dataPath(), snapshot.ManifestList)
+	if err != nil {
+		t.Fatal(err)
+	}
+	manifests, err := s3tables.ReadManifestList(list)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var files []iceberg.DataFile
+	for _, mf := range manifests {
+		data, err := loadFileByIcebergPath(ctx, f.client, f.setup.BucketName, f.setup.dataPath(), mf.FilePath())
+		if err != nil {
+			t.Fatal(err)
+		}
+		entries, err := s3tables.ReadManifest(mf, data, true, specByID(meta), meta.CurrentSchema())
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, entry := range entries {
+			files = append(files, entry.DataFile())
+		}
+	}
+	sort.Slice(files, func(i, j int) bool { return files[i].FilePath() < files[j].FilePath() })
+	return files
+}
+
+type tableRow struct {
+	partition string
+	offset    int64
+	tsNs      int64
+	key       string
+	value     []byte
+}
+
+// rows reads back every row the table holds, in data file order.
+func (f *topicTableFixture) rows(t *testing.T, df iceberg.DataFile) []tableRow {
+	t.Helper()
+	data, err := loadFileByIcebergPath(context.Background(), f.client, f.setup.BucketName, f.setup.dataPath(), df.FilePath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	reader, err := file.NewParquetReader(bytes.NewReader(data))
+	if err != nil {
+		t.Fatal(err)
+	}
+	fileReader, err := pqarrow.NewFileReader(reader, pqarrow.ArrowReadProperties{}, memory.DefaultAllocator)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tbl, err := fileReader.ReadTable(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tbl.Release()
+	col := func(name string) arrow.Array {
+		return tbl.Column(tbl.Schema().FieldIndices(name)[0]).Data().Chunk(0)
+	}
+	partitions, offsets, ts, keys := col(topictable.PartitionColumn).(*array.String), col(topictable.OffsetColumn).(*array.Int64), col(topictable.TsNsColumn).(*array.Int64), col(topictable.KeyColumn).(*array.Binary)
+	var values *array.Binary
+	if indices := tbl.Schema().FieldIndices(topictable.ValueColumn); len(indices) == 1 {
+		values = col(topictable.ValueColumn).(*array.Binary)
+	}
+	var out []tableRow
+	for i := 0; i < int(tbl.NumRows()); i++ {
+		row := tableRow{partition: partitions.Value(i), offset: offsets.Value(i), tsNs: ts.Value(i), key: string(keys.Value(i))}
+		if values != nil {
+			row.value = values.Value(i)
+		}
+		out = append(out, row)
+	}
+	return out
+}
+
+func (f *topicTableFixture) allRows(t *testing.T) []tableRow {
+	var out []tableRow
+	for _, df := range f.dataFiles(t) {
+		out = append(out, f.rows(t, df)...)
+	}
+	return out
+}
+
+func (f *topicTableFixture) committedOffsets(t *testing.T) map[string]int64 {
+	t.Helper()
+	offsets, err := topictable.CommittedOffsets(f.metadata(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return offsets
+}
+
+// assertEachOffsetOnce checks the table holds every offset of want once and nothing else.
+func assertEachOffsetOnce(t *testing.T, rows []tableRow, want map[string][]int64) {
+	t.Helper()
+	got := map[string][]int64{}
+	for _, row := range rows {
+		got[row.partition] = append(got[row.partition], row.offset)
+	}
+	for name := range got {
+		slices.Sort(got[name])
+	}
+	if fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("table offsets %v, want %v", got, want)
+	}
+}
+
+func rawEntry(offset int64, ts time.Time, value string) *filer_pb.LogEntry {
+	return &filer_pb.LogEntry{Offset: offset, TsNs: ts.UnixNano(), Key: []byte(fmt.Sprintf("k%d", offset)), Data: []byte(value)}
+}
+
+func offsetsFrom(from, to int64) []int64 {
+	var out []int64
+	for o := from; o < to; o++ {
+		out = append(out, o)
+	}
+	return out
+}
+
+func entries(from, to int64, ts time.Time) []*filer_pb.LogEntry {
+	var out []*filer_pb.LogEntry
+	for o := from; o < to; o++ {
+		out = append(out, rawEntry(o, ts.Add(time.Duration(o)*time.Millisecond), fmt.Sprintf("v%d", o)))
+	}
+	return out
+}
+
+var dataFileName = regexp.MustCompile(`/data/(v[0-9-]+/[0-9]{4}-[0-9]{4})/([0-9]+)-([0-9]+)-[0-9a-f-]{36}\.parquet$`)
+
+func TestTopicTableCopiesASchemalessTopicsSealedLogs(t *testing.T) {
+	f := newTopicTableFixture(t, nil)
+	p := partitionOf(gen2, 0, 4096)
+	name := topictable.PartitionName(f.topic, p)
+	ts := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	f.fence(p, false)
+	f.writeLog(t, p, ts, entries(0, 5, ts)...)
+	// offset 5 is a control entry: no data
+	f.writeLog(t, p, ts, append(entries(5, 8, ts), &filer_pb.LogEntry{Offset: 8, TsNs: ts.UnixNano()})...)
+	f.writeLog(t, p, ts, entries(9, 12, ts)...) // the leader's newest file
+
+	result := f.copy(t)
+	if !result.committed || result.rows != 8 {
+		t.Fatalf("result %+v, want 8 rows committed", result)
+	}
+	if got := f.committedOffsets(t); got[name] != 9 || len(got) != 1 {
+		t.Fatalf("offsets %v, want %s at 9", got, name)
+	}
+	rows := f.allRows(t)
+	assertEachOffsetOnce(t, rows, map[string][]int64{name: offsetsFrom(0, 8)})
+	for _, row := range rows {
+		want := ts.Add(time.Duration(row.offset) * time.Millisecond).UnixNano()
+		if row.tsNs != want || row.key != fmt.Sprintf("k%d", row.offset) || string(row.value) != fmt.Sprintf("v%d", row.offset) {
+			t.Fatalf("row %+v: want ts %d, its key and its raw value", row, want)
+		}
+	}
+	files := f.dataFiles(t)
+	if len(files) != 1 {
+		t.Fatalf("%d data files, want one for one partition and day", len(files))
+	}
+	m := dataFileName.FindStringSubmatch(files[0].FilePath())
+	if m == nil || m[1] != name || m[2] != "0" || m[3] != "7" {
+		t.Fatalf("data file %s, want data/%s/0-7-<uuid>.parquet", files[0].FilePath(), name)
+	}
+	if files[0].Partition()[iceberg.PartitionDataIDStart] != name {
+		t.Fatalf("partition value %v", files[0].Partition())
+	}
+	meta := f.metadata(t)
+	offsetField, _ := meta.CurrentSchema().FindFieldByName(topictable.OffsetColumn)
+	lower, upper := files[0].LowerBoundValues()[offsetField.ID], files[0].UpperBoundValues()[offsetField.ID]
+	if binary.LittleEndian.Uint64(lower) != 0 || binary.LittleEndian.Uint64(upper) != 7 {
+		t.Fatalf("_offset bounds %x..%x, want 0..7", lower, upper)
+	}
+	summary := meta.CurrentSnapshot().Summary
+	if summary.Operation != table.OpAppend || summary.Properties["added-records"] != "8" || summary.Properties["total-records"] != "8" {
+		t.Fatalf("summary %v", summary)
+	}
+
+	// nothing new sealed: no new snapshot
+	if result := f.copy(t); result.committed {
+		t.Fatalf("rerun committed %+v", result)
+	}
+
+	// the next window lands, so the file the leader had is sealed now
+	f.writeLog(t, p, ts, entries(12, 14, ts)...)
+	if result := f.copy(t); !result.committed || result.rows != 3 {
+		t.Fatalf("second copy %+v, want offsets 9-11", result)
+	}
+	if got := f.committedOffsets(t); got[name] != 12 {
+		t.Fatalf("offsets %v after the second copy", got)
+	}
+	assertEachOffsetOnce(t, f.allRows(t), map[string][]int64{name: append(offsetsFrom(0, 8), offsetsFrom(9, 12)...)})
+	if got := len(f.metadata(t).Snapshots()); got != 2 {
+		t.Fatalf("%d snapshots, want 2", got)
+	}
+}
+
+func TestTopicTableCopiesASchematizedTopicsRecords(t *testing.T) {
+	recordType := &schema_pb.RecordType{Fields: []*schema_pb.Field{
+		{Name: "user", Type: &schema_pb.Type{Kind: &schema_pb.Type_ScalarType{ScalarType: schema_pb.ScalarType_STRING}}, IsRequired: true},
+		{Name: "amount", Type: &schema_pb.Type{Kind: &schema_pb.Type_ScalarType{ScalarType: schema_pb.ScalarType_INT64}}},
+	}}
+	f := newTopicTableFixture(t, recordType)
+	p := partitionOf(gen2, 0, 4096)
+	ts := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	record := func(offset int64, user string, amount int64) *filer_pb.LogEntry {
+		data, _ := proto.Marshal(&schema_pb.RecordValue{Fields: map[string]*schema_pb.Value{
+			"user":   {Kind: &schema_pb.Value_StringValue{StringValue: user}},
+			"amount": {Kind: &schema_pb.Value_Int64Value{Int64Value: amount}},
+		}})
+		return &filer_pb.LogEntry{Offset: offset, TsNs: ts.UnixNano() + offset, Key: []byte(user), Data: data}
+	}
+	f.writeLog(t, p, ts, record(0, "ann", 10), record(1, "bob", 20))
+	f.writeLog(t, p, ts, record(2, "cy", 30))
+
+	if result := f.copy(t); !result.committed || result.rows != 2 {
+		t.Fatalf("result %+v", result)
+	}
+	files := f.dataFiles(t)
+	data, err := loadFileByIcebergPath(context.Background(), f.client, f.setup.BucketName, f.setup.dataPath(), files[0].FilePath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	reader, _ := file.NewParquetReader(bytes.NewReader(data))
+	fileReader, _ := pqarrow.NewFileReader(reader, pqarrow.ArrowReadProperties{}, memory.DefaultAllocator)
+	tbl, err := fileReader.ReadTable(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tbl.Release()
+	users := tbl.Column(tbl.Schema().FieldIndices("user")[0]).Data().Chunk(0).(*array.String)
+	amounts := tbl.Column(tbl.Schema().FieldIndices("amount")[0]).Data().Chunk(0).(*array.Int64)
+	if users.Value(0) != "ann" || users.Value(1) != "bob" || amounts.Value(1) != 20 {
+		t.Fatalf("record columns %v %v", users, amounts)
+	}
+	userField, _ := f.metadata(t).CurrentSchema().FindFieldByName("user")
+	if got, _ := tbl.Schema().Field(tbl.Schema().FieldIndices("user")[0]).Metadata.GetValue("PARQUET:field_id"); got != fmt.Sprint(userField.ID) {
+		t.Fatalf("user column field id %q, want %d", got, userField.ID)
+	}
+}
+
+func TestTopicTableSplitsFilesByPartitionAndDay(t *testing.T) {
+	f := newTopicTableFixture(t, nil)
+	a, b := partitionOf(gen2, 0, 2048), partitionOf(gen2, 2048, 4096)
+	beforeMidnight := time.Date(2026, 12, 1, 23, 59, 59, 990_000_000, time.UTC)
+	// 1ms apart from 23:59:59.990, offset 10 is in Dec 2, and a clock stepping back puts 12 in Dec 1 again
+	var entriesA []*filer_pb.LogEntry
+	for o := int64(0); o < 16; o++ {
+		at := beforeMidnight.Add(time.Duration(o) * time.Millisecond)
+		if o == 12 {
+			at = beforeMidnight
+		}
+		entriesA = append(entriesA, rawEntry(o, at, "a"))
+	}
+	f.writeLog(t, a, beforeMidnight, entriesA...)
+	f.writeLog(t, a, beforeMidnight, rawEntry(16, beforeMidnight.Add(time.Hour), "a"))
+	f.writeLog(t, b, beforeMidnight, entries(0, 3, beforeMidnight)...)
+	f.writeLog(t, b, beforeMidnight, rawEntry(3, beforeMidnight.Add(time.Hour), "b"))
+
+	f.copy(t)
+	nameA, nameB := topictable.PartitionName(f.topic, a), topictable.PartitionName(f.topic, b)
+	type span struct {
+		partition string
+		day       any
+		min, max  int64
+	}
+	var spans []span
+	for _, df := range f.dataFiles(t) {
+		rows := f.rows(t, df)
+		days := map[int64]bool{}
+		for i, row := range rows {
+			if row.partition != rows[0].partition {
+				t.Fatalf("file %s mixes partitions", df.FilePath())
+			}
+			if i > 0 && row.offset != rows[i-1].offset+1 {
+				t.Fatalf("file %s is not one contiguous offset run: %v", df.FilePath(), rows)
+			}
+			days[time.Unix(0, row.tsNs).UTC().Truncate(24*time.Hour).Unix()] = true
+		}
+		if len(days) != 1 {
+			t.Fatalf("file %s spans %d days", df.FilePath(), len(days))
+		}
+		spans = append(spans, span{rows[0].partition, df.Partition()[iceberg.PartitionDataIDStart+1], rows[0].offset, rows[len(rows)-1].offset})
+	}
+	sort.Slice(spans, func(i, j int) bool {
+		return spans[i].partition < spans[j].partition || spans[i].partition == spans[j].partition && spans[i].min < spans[j].min
+	})
+	dec1 := iceberg.Date(beforeMidnight.Unix() / 86400)
+	dec2 := dec1 + 1
+	want := []span{{nameA, dec1, 0, 9}, {nameA, dec2, 10, 11}, {nameA, dec1, 12, 12}, {nameA, dec2, 13, 15}, {nameB, dec1, 0, 2}}
+	if fmt.Sprint(spans) != fmt.Sprint(want) {
+		t.Fatalf("files %v, want %v", spans, want)
+	}
+	if got := f.committedOffsets(t); got[nameA] != 16 || got[nameB] != 3 {
+		t.Fatalf("offsets %v", got)
+	}
+}
+
+func TestTopicTableCopiesASealedGenerationCompletely(t *testing.T) {
+	f := newTopicTableFixture(t, nil)
+	old, current := partitionOf(gen1, 0, 4096), partitionOf(gen2, 0, 4096)
+	ts := time.Date(2026, 11, 30, 9, 0, 0, 0, time.UTC)
+	f.writeLog(t, old, ts, entries(0, 3, ts)...)
+	f.writeLog(t, old, ts, entries(3, 5, ts)...)
+	f.fence(old, true)
+	f.writeLog(t, current, ts, entries(0, 2, ts)...)
+	f.writeLog(t, current, ts, entries(2, 4, ts)...)
+	f.fence(current, false)
+
+	f.copy(t)
+	oldName, currentName := topictable.PartitionName(f.topic, old), topictable.PartitionName(f.topic, current)
+	if oldName == currentName {
+		t.Fatalf("generations share the partition value %s", oldName)
+	}
+	assertEachOffsetOnce(t, f.allRows(t), map[string][]int64{oldName: offsetsFrom(0, 5), currentName: offsetsFrom(0, 2)})
+	if got := f.committedOffsets(t); got[oldName] != 5 || got[currentName] != 2 {
+		t.Fatalf("offsets %v", got)
+	}
+}
+
+func TestTopicTableRerunAfterACrashBeforeCommit(t *testing.T) {
+	f := newTopicTableFixture(t, nil)
+	p := partitionOf(gen2, 0, 4096)
+	ts := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	f.writeLog(t, p, ts, entries(0, 4, ts)...)
+	f.writeLog(t, p, ts, entries(4, 6, ts)...)
+
+	// a run that wrote its data files and died before its commit
+	meta := f.metadata(t)
+	crashed := &topicTableWriter{h: &Handler{}, client: f.client, t: f.topic, bucket: f.setup.BucketName, dataPath: f.setup.dataPath(),
+		schema: meta.CurrentSchema(), spec: meta.PartitionSpec(), schemaless: true}
+	sealed, err := topictable.ReadSealed(context.Background(), f.client, f.topic, p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := crashed.copyPartition(context.Background(), sealed, 0); err != nil {
+		t.Fatal(err)
+	}
+	orphan := crashed.files[0]
+
+	f.copy(t)
+	f.copy(t)
+	name := topictable.PartitionName(f.topic, p)
+	assertEachOffsetOnce(t, f.allRows(t), map[string][]int64{name: offsetsFrom(0, 4)})
+	if f.fs.getEntry(orphan.dir, orphan.name) == nil {
+		t.Fatal("the crashed run's file is gone; orphan removal is what collects it")
+	}
+	for _, df := range f.dataFiles(t) {
+		if strings.HasSuffix(df.FilePath(), orphan.name) {
+			t.Fatal("the table took the crashed run's file")
+		}
+	}
+	if got := len(f.metadata(t).Snapshots()); got != 1 {
+		t.Fatalf("%d snapshots, want 1", got)
+	}
+}
+
+func TestTopicTableCommitConflicts(t *testing.T) {
+	ts := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	setup := func(t *testing.T) (*topicTableFixture, topic.Partition) {
+		f := newTopicTableFixture(t, nil)
+		p := partitionOf(gen2, 0, 4096)
+		f.writeLog(t, p, ts, entries(0, 4, ts)...)
+		f.writeLog(t, p, ts, entries(4, 6, ts)...)
+		return f, p
+	}
+
+	t.Run("another writer copied the same offsets", func(t *testing.T) {
+		f, p := setup(t)
+		var otherErr error
+		f.fs.beforeUpdate = func(*fakeFilerServer, *filer_pb.UpdateEntryRequest) error {
+			_, otherErr = (&Handler{}).copyTopicTable(context.Background(), f.client, f.topic, f.table, nil)
+			return nil
+		}
+		result := f.copy(t)
+		if otherErr != nil {
+			t.Fatal(otherErr)
+		}
+		if result.committed {
+			t.Fatalf("both writers committed: %+v", result)
+		}
+		name := topictable.PartitionName(f.topic, p)
+		assertEachOffsetOnce(t, f.allRows(t), map[string][]int64{name: offsetsFrom(0, 4)})
+		// the losing run removed what it wrote: only the winner's file is left
+		if got := len(f.fs.listDir(path.Join(s3tables.TablesPath, "lake", f.setup.dataPath(), "data", name))); got != 1 {
+			t.Fatalf("%d data files on the filer, want only the committed one", got)
+		}
+	})
+
+	t.Run("an unrelated commit landed first", func(t *testing.T) {
+		f, p := setup(t)
+		f.fs.beforeUpdate = func(fs *fakeFilerServer, req *filer_pb.UpdateEntryRequest) error {
+			// a write that rewrote the table entry without touching its snapshots
+			current := fs.getEntry(req.Directory, req.Entry.Name)
+			rewritten := proto.Clone(current).(*filer_pb.Entry)
+			rewritten.Extended[s3tables.ExtendedKeyMetadata] = append(rewritten.Extended[s3tables.ExtendedKeyMetadata], ' ')
+			fs.putEntry(req.Directory, req.Entry.Name, rewritten)
+			return nil
+		}
+		if result := f.copy(t); !result.committed {
+			t.Fatalf("the retry did not commit: %+v", result)
+		}
+		if f.fs.updateCalls != 2 {
+			t.Fatalf("%d table updates, want a refused one and its retry", f.fs.updateCalls)
+		}
+		assertEachOffsetOnce(t, f.allRows(t), map[string][]int64{topictable.PartitionName(f.topic, p): offsetsFrom(0, 4)})
+	})
+}
+
+func TestTopicTableStopsWhenTheTopicLeavesTheTable(t *testing.T) {
+	f := newTopicTableFixture(t, nil)
+	p := partitionOf(gen2, 0, 4096)
+	ts := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	f.writeLog(t, p, ts, entries(0, 4, ts)...)
+	f.writeLog(t, p, ts, entries(4, 6, ts)...)
+
+	// detached between the run's first read of topic.conf and its commit
+	confReads := 0
+	f.fs.beforeLookup = func(fs *fakeFilerServer, req *filer_pb.LookupDirectoryEntryRequest) {
+		if req.Name != filer.TopicConfFile {
+			return
+		}
+		if confReads++; confReads == 2 {
+			f.writeConf(t, nil, nil)
+		}
+	}
+	_, err := (&Handler{}).copyTopicTable(context.Background(), f.client, f.topic, f.table, nil)
+	if !errors.Is(err, errTopicTableDetached) {
+		t.Fatalf("copy after a detach: %v", err)
+	}
+	if snapshot := f.metadata(t).CurrentSnapshot(); snapshot != nil {
+		t.Fatalf("a detached topic committed snapshot %d", snapshot.SnapshotID)
+	}
+	if got := f.fs.listDir(path.Join(s3tables.TablesPath, "lake", f.setup.dataPath(), "data", topictable.PartitionName(f.topic, p))); len(got) != 0 {
+		t.Fatalf("data files left behind: %d", len(got))
+	}
+
+	// a topic naming another table is not this job's
+	f.fs.beforeLookup = nil
+	f.writeConf(t, nil, &mq_pb.TopicTable{TableBucketArn: f.table.TableBucketArn, Namespace: "mq", Name: "other"})
+	if _, err := (&Handler{}).copyTopicTable(context.Background(), f.client, f.topic, f.table, nil); !errors.Is(err, errTopicTableDetached) {
+		t.Fatalf("copy to a table the topic left: %v", err)
+	}
+}
+
+func TestTopicTableLockKey(t *testing.T) {
+	if got := topicTableLockKey(topic.NewTopic("s3", "notify-q")); got != "mq.table.s3.notify-q" {
+		t.Fatalf("lock key %q", got)
+	}
+}

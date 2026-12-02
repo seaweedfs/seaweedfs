@@ -317,6 +317,8 @@ type tableSetup struct {
 	// commit as the delete files (sequence number 2) is one they must not
 	// delete from.
 	DataSequenceNumbers map[string]int64
+	// Properties are the table's properties.
+	Properties iceberg.Properties
 }
 
 func (ts tableSetup) tablePath() string {
@@ -344,7 +346,7 @@ func (ts tableSetup) fileRef(elem ...string) string {
 func populateTable(t *testing.T, fs *fakeFilerServer, setup tableSetup) table.Metadata {
 	t.Helper()
 
-	meta := buildTestMetadata(t, setup.Snapshots, setup.Refs, setup.Age, nil, setup.Schema, setup.Spec)
+	meta := buildTestMetadata(t, setup.Snapshots, setup.Refs, setup.Age, setup.Properties, setup.Schema, setup.Spec)
 	fullMetadataJSON, err := json.Marshal(meta)
 	if err != nil {
 		t.Fatalf("marshal metadata: %v", err)
