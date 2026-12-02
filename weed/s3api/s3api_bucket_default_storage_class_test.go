@@ -13,6 +13,7 @@ import (
 	"github.com/aws/aws-sdk-go/aws/credentials"
 	v4 "github.com/aws/aws-sdk-go/aws/signer/v4"
 	"github.com/gorilla/mux"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
 	"github.com/stretchr/testify/assert"
@@ -107,12 +108,15 @@ func TestApplyBucketDefaultStorageClass(t *testing.T) {
 }
 
 func TestBucketDefaultStorageClassPersists(t *testing.T) {
+	s3a := &S3ApiServer{}
 	ext := map[string][]byte{}
 	require.NoError(t, applyBucketConfigToExtended(&BucketConfig{DefaultStorageClass: "INTELLIGENT_TIERING"}, ext))
 	assert.Equal(t, "INTELLIGENT_TIERING", string(ext[s3_constants.ExtDefaultStorageClassKey]))
+	assert.Equal(t, "INTELLIGENT_TIERING", s3a.newBucketConfigFromEntry("b", &filer_pb.Entry{Extended: ext}).DefaultStorageClass)
 
 	require.NoError(t, applyBucketConfigToExtended(&BucketConfig{}, ext))
 	assert.NotContains(t, ext, s3_constants.ExtDefaultStorageClassKey)
+	assert.Empty(t, s3a.newBucketConfigFromEntry("b", &filer_pb.Entry{Extended: ext}).DefaultStorageClass)
 }
 
 func TestExtractZipMembersTakeBucketDefaultStorageClass(t *testing.T) {
