@@ -26,10 +26,10 @@ import (
 // Compared counts the chunks the pass found unknown and compared; Total is
 // the chunks it walks. It is carried across a stop by the pass's cursor.
 type UpgradePassStatus struct {
-	State    string
-	Compared uint64
-	Total    uint64
-	Outcome  string `json:",omitempty"`
+	State    string // none, seeded, running, done or failed; carried across a stop (read the status, never the pass's cursor file)
+	Compared uint64 // chunks the pass found unknown and compared, across stops
+	Total    uint64 // chunks the pass walks
+	Outcome  string `json:",omitempty"` // why a failed pass stopped; while the pass has not ended a cut, snapshot, backup or sealing detach is refused with code in_progress
 }
 
 // startUpgradePass decides the pass at attach and starts it when work
