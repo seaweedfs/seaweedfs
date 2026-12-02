@@ -18,6 +18,7 @@ func (h *heldWALReadMiss) OnReadMiss(uint64) ([]byte, error) {
 	return nil, nil
 }
 func (*heldWALReadMiss) OnExtentWrite(uint64, uint64)         {}
+func (*heldWALReadMiss) OnMapEntryChange(uint64)              {}
 func (*heldWALReadMiss) BeforeCheckpointAdvance(uint64) error { return nil }
 func (*heldWALReadMiss) BeginBaseInstall() error              { return nil }
 func (*heldWALReadMiss) EndBaseInstall(uint64) error          { return nil }

@@ -5,10 +5,43 @@ import (
 	"errors"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/seaweedfs/seaweed-block/core/frontend"
 )
+
+func TestAttachReadinessReadAndWriteHonourCallerCancellation(t *testing.T) {
+	for _, write := range []bool{false, true} {
+		name := "read"
+		if write {
+			name = "write"
+		}
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				// A nil store makes any access before attachment an immediate failure.
+				b := &StorageBackend{waitAttachReady: true}
+				b.opEvidence.Store("attachment pending")
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				b.testBeforeReadReadyWait = cancel
+				started := time.Now()
+				var err error
+				if write {
+					_, err = b.Write(ctx, 0, make([]byte, 4096))
+				} else {
+					_, err = b.Read(ctx, 0, make([]byte, 4096))
+				}
+				if !errors.Is(err, context.Canceled) {
+					t.Fatalf("cancelled readiness wait returned %v", err)
+				}
+				if elapsed := time.Since(started); elapsed != 0 {
+					t.Fatalf("cancelled wait consumed the readiness allowance: %s", elapsed)
+				}
+			})
+		})
+	}
+}
 
 func TestReadReadinessWaitDoesNotHoldAdmissionAndCloseWakesIt(t *testing.T) {
 	for _, mode := range []string{"close", "drain-then-close", "fence", "write-close"} {
