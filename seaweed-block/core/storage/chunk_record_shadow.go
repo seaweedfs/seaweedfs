@@ -257,13 +257,19 @@ func (s *chunkRecordShadow) hashed(c capturedChunk, current func() uint64, head 
 }
 
 // commit is E5 and E6: a HEAD names the chunk's captured hash. Skipped when
-// the chunk was written since its capture.
+// the chunk was written since its capture, and when the record does not hold
+// a hash for it (HU or HP): a cut that captured the chunk while its absence
+// stood sent no Hash, and on v1.0 its local bits can complete since (landed,
+// P to U, with no version change); the chunk stays a candidate.
 func (s *chunkRecordShadow) commit(c capturedChunk, current func() uint64) bool {
 	if c.idx >= s.rec.chunks {
 		return false
 	}
 	same := capturedAt(c.version, current)
-	_, ok, err := s.rec.ApplyIf(c.idx, chunkkernel.Commit, dash, &c.sum, same)
+	hashedAt := func(k chunkkernel.Kind) bool {
+		return (k == chunkkernel.HashUnpublished || k == chunkkernel.HashPublished) && same(k)
+	}
+	_, ok, err := s.rec.ApplyIf(c.idx, chunkkernel.Commit, dash, &c.sum, hashedAt)
 	if err != nil {
 		s.defect(c.idx, chunkkernel.Commit, err)
 	}

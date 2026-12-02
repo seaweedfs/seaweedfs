@@ -620,6 +620,10 @@ func (s *Session) handleWrite(ctx context.Context, req *Request) {
 	})
 	s.recordWriteHandler(time.Since(handlerStart))
 	if res.AsError() != nil {
+		if s.logger != nil && res.SCT == SCTGeneric && res.SC == SCNamespaceNotReady &&
+			(s.target == nil || s.target.allowWriteFailureLog(time.Now())) {
+			s.logger.Printf("nvme: Write failed qid=%d nsid=%d lba=%d blocks=%d sct=%#x sc=%#x elapsed=%s reason=%q", s.qid, req.capsule.NSID, req.capsule.Lba(), req.capsule.LbaLength(), res.SCT, res.SC, time.Since(arrival), res.Reason)
+		}
 		req.resp.Status = res.completionStatus()
 	}
 	s.enqueueResponse(&response{resp: req.resp, writeCompletion: true, queuedAt: time.Now()})
