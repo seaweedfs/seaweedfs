@@ -871,6 +871,17 @@ func (s3a *S3ApiServer) processConditionalHeaders(w http.ResponseWriter, r *http
 // missing-key answer still carries the delete marker's headers when the
 // condition failed against one, so a resuming client can tell a deleted key
 // from one that never existed.
+// writeLatestVersionLookupError answers NoSuchKey only when the object is
+// missing; a lookup that failed answers a server error the client can retry.
+func (s3a *S3ApiServer) writeLatestVersionLookupError(w http.ResponseWriter, r *http.Request, bucket string, err error) {
+	code := classifyCopySourceError(nil, err)
+	if code == s3err.ErrNoSuchKey {
+		s3a.writeAnonymousAwareNotFound(w, r, bucket, code)
+		return
+	}
+	s3err.WriteErrorResponse(w, r, code)
+}
+
 func (s3a *S3ApiServer) writeConditionalCheckError(w http.ResponseWriter, r *http.Request, bucket, object, handlerName string, result ConditionalHeaderResult) {
 	if result.ErrorCode == s3err.ErrNoSuchKey && result.DeleteMarker != nil {
 		s3a.writeDeleteMarkerResponse(w, r, bucket, object, handlerName, result.DeleteMarker, "", "")
@@ -1040,7 +1051,7 @@ func (s3a *S3ApiServer) GetObjectHandler(w http.ResponseWriter, r *http.Request)
 				entry, err = s3a.getLatestObjectVersion(bucket, object)
 				if err != nil {
 					glog.Errorf("GetObject: Failed to get latest version for %s/%s: %v", bucket, object, err)
-					s3a.writeAnonymousAwareNotFound(w, r, bucket, s3err.ErrNoSuchKey)
+					s3a.writeLatestVersionLookupError(w, r, bucket, err)
 					return
 				}
 			} else if errors.Is(versionsErr, filer_pb.ErrNotFound) {
@@ -1063,7 +1074,7 @@ func (s3a *S3ApiServer) GetObjectHandler(w http.ResponseWriter, r *http.Request)
 				entry, err = s3a.getLatestObjectVersion(bucket, object)
 				if err != nil {
 					glog.Errorf("GetObject: Failed to get latest version for %s/%s: %v", bucket, object, err)
-					s3a.writeAnonymousAwareNotFound(w, r, bucket, s3err.ErrNoSuchKey)
+					s3a.writeLatestVersionLookupError(w, r, bucket, err)
 					return
 				}
 			}
@@ -2734,7 +2745,7 @@ func (s3a *S3ApiServer) HeadObjectHandler(w http.ResponseWriter, r *http.Request
 				entry, err = s3a.getLatestObjectVersion(bucket, object)
 				if err != nil {
 					glog.Errorf("HeadObject: Failed to get latest version for %s/%s: %v", bucket, object, err)
-					s3a.writeAnonymousAwareNotFound(w, r, bucket, s3err.ErrNoSuchKey)
+					s3a.writeLatestVersionLookupError(w, r, bucket, err)
 					return
 				}
 			} else if errors.Is(versionsErr, filer_pb.ErrNotFound) {
@@ -2757,7 +2768,7 @@ func (s3a *S3ApiServer) HeadObjectHandler(w http.ResponseWriter, r *http.Request
 				entry, err = s3a.getLatestObjectVersion(bucket, object)
 				if err != nil {
 					glog.Errorf("HeadObject: Failed to get latest version for %s/%s: %v", bucket, object, err)
-					s3a.writeAnonymousAwareNotFound(w, r, bucket, s3err.ErrNoSuchKey)
+					s3a.writeLatestVersionLookupError(w, r, bucket, err)
 					return
 				}
 			}
