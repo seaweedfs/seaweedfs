@@ -219,12 +219,12 @@ Durable store state of the served volume. Go type `volume.durableStatusBody`.
 | `Volumes[].CheckpointPersistence.CycleStarted` | time (RFC 3339) | when the flusher cycle in progress started; zero when none is |
 | `Volumes[].CheckpointPersistence.CycleExtentBytes` | uint64 | extent bytes the cycle in progress (or the latest) has written |
 | `Volumes[].CheckpointPersistence.LastExtentWrite` | time (RFC 3339) | when the flusher last wrote extent bytes; zero if never in this open |
-| `Volumes[].CheckpointPersistence.CheckpointSteps` | object | the flusher checkpoint's per-step timing in this open |
-| `Volumes[].CheckpointPersistence.CheckpointSteps.Step` | string | the step in progress (omitted when none): hooks, map_write, map_fsync (the owned map file), leader_wait, store_lock_wait, slot_write, slot_fsync (the store file's descriptor slots; the fsync also writes back the file's other dirty pages) or retire |
-| `Volumes[].CheckpointPersistence.CheckpointSteps.Since` | time (RFC 3339) | when the step in progress started |
-| `Volumes[].CheckpointPersistence.CheckpointSteps.Nanos` | object | cumulative nanoseconds per step name |
-| `Volumes[].CheckpointPersistence.CheckpointSteps.Count` | object | how many times each step ran |
-| `Volumes[].CheckpointPersistence.CheckpointSteps.Bytes` | object | bytes each writing step wrote (map_write, slot_write) |
+| `Volumes[].CheckpointPersistence.CheckpointSteps` | object | the checkpoint's step in progress and its per-step time, count and bytes |
+| `Volumes[].CheckpointPersistence.CheckpointSteps.Step` | string | the step in progress: hooks, map_write, map_fsync, leader_wait, store_lock_wait, slot_write, slot_fsync or retire (omitted when empty) |
+| `Volumes[].CheckpointPersistence.CheckpointSteps.Since` | time (RFC 3339) | when the step in progress started (omitted when empty) |
+| `Volumes[].CheckpointPersistence.CheckpointSteps.Nanos{}` | uint64 | cumulative nanoseconds per step name (omitted when empty) |
+| `Volumes[].CheckpointPersistence.CheckpointSteps.Count{}` | uint64 | how many times each step ran (omitted when empty) |
+| `Volumes[].CheckpointPersistence.CheckpointSteps.Bytes{}` | uint64 | bytes each writing step wrote (map_write: the owned map file; slot_write: the store file's descriptor slots) (omitted when empty) |
 | `Volumes[].CheckpointPersistence.FenceZeroed` | uint64 | WAL fence bytes written as zeros in this open, counted per 4 MiB slice after its fsync |
 | `Volumes[].CheckpointPersistence.FenceSkips` | uint64 | recovery fences skipped: the same range was fenced in this open with no WAL write since |
 | `Volumes[].Chunk` | object | Chunk is the chunk layer's state and cut counters; walstore-chunk volumes only. |

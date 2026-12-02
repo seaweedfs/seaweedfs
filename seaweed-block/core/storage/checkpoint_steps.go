@@ -61,11 +61,11 @@ func (c *checkpointSteps) enter(step int) func(bytes int) {
 // (the store file's descriptor slots; its fsync also writes back the file's
 // other dirty pages) and retire. Bytes are the bytes a step wrote.
 type CheckpointStepStatus struct {
-	Step  string            `json:",omitempty"`
-	Since time.Time         `json:",omitempty"`
-	Nanos map[string]uint64 `json:",omitempty"`
-	Count map[string]uint64 `json:",omitempty"`
-	Bytes map[string]uint64 `json:",omitempty"`
+	Step  string            `json:",omitempty"` // the step in progress: hooks, map_write, map_fsync, leader_wait, store_lock_wait, slot_write, slot_fsync or retire
+	Since time.Time         `json:",omitempty"` // when the step in progress started
+	Nanos map[string]uint64 `json:",omitempty"` // cumulative nanoseconds per step name
+	Count map[string]uint64 `json:",omitempty"` // how many times each step ran
+	Bytes map[string]uint64 `json:",omitempty"` // bytes each writing step wrote (map_write: the owned map file; slot_write: the store file's descriptor slots)
 }
 
 func (c *checkpointSteps) status() CheckpointStepStatus {
