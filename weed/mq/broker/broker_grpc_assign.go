@@ -104,6 +104,10 @@ func (b *MessageQueueBroker) sealDrainedPartition(ctx context.Context, t topic.T
 		if p.Fence == nil || p.Fence.IsLost() {
 			return nil
 		}
+		if !p.StoredAll() {
+			// its follower takes over to store the rest, which a sealed fence would refuse
+			return fmt.Errorf("last flush of %s %s left offsets unstored", t, partition)
+		}
 		return b.renewPartitionFence(ctx, p.Fence, true)
 	}
 	fencePath := topic.PartitionFencePath(t, partition)
