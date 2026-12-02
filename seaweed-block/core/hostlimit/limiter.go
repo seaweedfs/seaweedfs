@@ -63,13 +63,20 @@ type Config struct {
 	// only after this long with no progress of its work (Progress). Work
 	// that keeps progressing is never revoked, however long it holds.
 	NoProgress time.Duration
+	// FetchSlots caps the chunk fetches in flight on the host, across its
+	// processes (HoldFetch): a guest read waits for a slot, never refused.
+	FetchSlots int
+	// YieldAfter is S: a Normal hold at least this old yields its slot at
+	// its cut's next staging batch when another cut on the host waits (a
+	// live ticket). A lone hold never yields; an urgent one never does.
+	YieldAfter time.Duration
 }
 
 func DefaultConfig(dir string) Config {
-	return Config{Directory: dir, NormalSlots: 3, UrgentSlots: 1, FillSlots: 2, IdleSlots: 1, PayloadBytes: 64 << 20, COWBytes: 1 << 30, BytesPerSecond: 64 << 20, FallbackVolumes: 200, NoProgress: 60 * time.Second}
+	return Config{Directory: dir, NormalSlots: 3, UrgentSlots: 1, FillSlots: 2, IdleSlots: 1, PayloadBytes: 64 << 20, COWBytes: 1 << 30, BytesPerSecond: 64 << 20, FallbackVolumes: 200, NoProgress: 60 * time.Second, FetchSlots: 64, YieldAfter: 5 * time.Minute}
 }
 func (c Config) Validate() error {
-	if !filepath.IsAbs(c.Directory) || c.NormalSlots < 1 || c.NormalSlots > 256 || c.UrgentSlots < 1 || c.UrgentSlots > 256 || c.FillSlots < 0 || c.FillSlots > 256 || c.IdleSlots < 0 || c.IdleSlots > 256 || c.NormalSlots+c.UrgentSlots+c.FillSlots+c.IdleSlots > 256 || c.PayloadBytes <= 0 || c.COWBytes <= 0 || c.BytesPerSecond <= 0 || c.FallbackVolumes < 1 || c.FallbackVolumes > 65536 || c.NoProgress <= 0 {
+	if !filepath.IsAbs(c.Directory) || c.NormalSlots < 1 || c.NormalSlots > 256 || c.UrgentSlots < 1 || c.UrgentSlots > 256 || c.FillSlots < 0 || c.FillSlots > 256 || c.IdleSlots < 0 || c.IdleSlots > 256 || c.NormalSlots+c.UrgentSlots+c.FillSlots+c.IdleSlots > 256 || c.PayloadBytes <= 0 || c.COWBytes <= 0 || c.BytesPerSecond <= 0 || c.FallbackVolumes < 1 || c.FallbackVolumes > 65536 || c.NoProgress <= 0 || c.FetchSlots < 1 || c.FetchSlots > 1024 || c.YieldAfter <= 0 {
 		return errors.New("hostlimit: invalid configuration")
 	}
 	return nil
@@ -121,6 +128,7 @@ type Limiter struct {
 	testExpireRace        func()         // tests: runs as a hold's expiry decides, under the limiter's lock
 	testAfterTicketCreate func(string)   // test-only: between a ticket's create and its lock
 	testSkipAfter         time.Duration  // test-only TicketSkipAfter override
+	testFetchLocked       func()         // test-only: a fetch slot was just locked, before HoldFetch hands it over
 	cfg                   Config
 	// base is the limiter's monotonic origin: a hold's progress stamp is
 	// time.Since(base), so the window never reads the wall clock.
@@ -147,6 +155,12 @@ type Limiter struct {
 	// by the skip rule. It is never taken with mu held, nor mu under it.
 	skipMu  sync.Mutex
 	stalled map[string]bool
+
+	// fetchChecked is set once a fetch has checked the host's configuration;
+	// fetchTurn (capacity 1) is held by the one fetch of this limiter that
+	// polls for a slot while every slot is held.
+	fetchChecked atomic.Bool
+	fetchTurn    chan struct{}
 }
 
 func (l *Limiter) skipAfter() time.Duration {
@@ -160,7 +174,7 @@ func New(c Config) (*Limiter, error) {
 	if err := c.Validate(); err != nil {
 		return nil, err
 	}
-	l := &Limiter{cfg: c, base: time.Now(), live: map[uint64]*lease{}, wake: make(chan struct{}, 1), done: make(chan struct{})}
+	l := &Limiter{cfg: c, base: time.Now(), live: map[uint64]*lease{}, wake: make(chan struct{}, 1), done: make(chan struct{}), fetchTurn: make(chan struct{}, 1)}
 	go l.releaseLoop()
 	return l, nil
 }
@@ -178,20 +192,10 @@ func Phase(volume string, period time.Duration) time.Duration {
 // pool checks the immutable configuration under a separate OS lock. Slot files
 // are never unlinked: replacing them could create a second set of live permits.
 func (l *Limiter) pool(c Class, t *Ticket) (*os.File, error) {
-	info, err := os.Lstat(l.cfg.Directory)
-	if err != nil {
+	if err := l.checkPoolDir(); err != nil {
 		return nil, err
 	}
-	if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
-		return nil, errors.New("hostlimit: pool must be a local directory")
-	}
-	open := func(name string) (*os.File, error) {
-		path := filepath.Join(l.cfg.Directory, name)
-		if i, e := os.Lstat(path); e == nil && !i.Mode().IsRegular() {
-			return nil, errors.New("hostlimit: nonregular pool file")
-		}
-		return os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0600)
-	}
+	open := l.poolFile
 	// A ticketed Normal admission first checks its place in the queue. The
 	// ticket files synchronise through their own locks, so this runs outside
 	// the configuration lock and does not lengthen it.
@@ -200,30 +204,11 @@ func (l *Limiter) pool(c Class, t *Ticket) (*os.File, error) {
 			return nil, err
 		}
 	}
-	guard, err := open("configuration.lock")
+	guard, err := l.configGuard()
 	if err != nil {
 		return nil, err
 	}
 	defer guard.Close()
-	if l.testBeforeConfigLock != nil {
-		l.testBeforeConfigLock(guard)
-	}
-	if err = lockGuard(guard); err != nil {
-		return nil, err
-	}
-	expected, _ := json.Marshal(l.cfg)
-	path := filepath.Join(l.cfg.Directory, "configuration.json")
-	existing, err := os.ReadFile(path)
-	if errors.Is(err, os.ErrNotExist) {
-		err = l.publishConfig(path, expected)
-		existing = expected
-	}
-	if err != nil {
-		return nil, err
-	}
-	if string(existing) != string(expected) {
-		return nil, ErrConfig
-	}
 	if c == Normal {
 		// The probe is held until the slot try-lock below has been made, so
 		// no Normal admission completes after urgent work became pending.
@@ -274,6 +259,60 @@ func (l *Limiter) pool(c Class, t *Ticket) (*os.File, error) {
 		}
 	}
 	return nil, ErrSlotsHeld
+}
+
+// checkPoolDir refuses a pool that is not a local directory.
+func (l *Limiter) checkPoolDir() error {
+	info, err := os.Lstat(l.cfg.Directory)
+	if err != nil {
+		return err
+	}
+	if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+		return errors.New("hostlimit: pool must be a local directory")
+	}
+	return nil
+}
+
+// poolFile opens (creating) a regular file of the pool.
+func (l *Limiter) poolFile(name string) (*os.File, error) {
+	path := filepath.Join(l.cfg.Directory, name)
+	if i, e := os.Lstat(path); e == nil && !i.Mode().IsRegular() {
+		return nil, errors.New("hostlimit: nonregular pool file")
+	}
+	return os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0600)
+}
+
+// configGuard takes configuration.lock and, under it, checks the host's
+// immutable configuration, publishing it when absent: ErrConfig when another
+// process published other flags. The caller closes the guard, which releases
+// the lock.
+func (l *Limiter) configGuard() (*os.File, error) {
+	guard, err := l.poolFile("configuration.lock")
+	if err != nil {
+		return nil, err
+	}
+	if l.testBeforeConfigLock != nil {
+		l.testBeforeConfigLock(guard)
+	}
+	if err = lockGuard(guard); err != nil {
+		_ = guard.Close()
+		return nil, err
+	}
+	expected, _ := json.Marshal(l.cfg)
+	path := filepath.Join(l.cfg.Directory, "configuration.json")
+	existing, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		err = l.publishConfig(path, expected)
+		existing = expected
+	}
+	if err == nil && string(existing) != string(expected) {
+		err = ErrConfig
+	}
+	if err != nil {
+		_ = guard.Close()
+		return nil, err
+	}
+	return guard, nil
 }
 
 // guardWait bounds how long an admission waits for configuration.lock.
@@ -463,6 +502,49 @@ func (l *Limiter) Progress(id uint64) {
 	if v, ok := l.leases.Load(id); ok {
 		v.(*lease).lastProgress.Store(int64(time.Since(l.base)))
 	}
+}
+
+// ShouldYield reports whether the hold id should yield its slot now: it is
+// a Normal hold at least YieldAfter old and another cut on the host waits.
+// It takes no lock of the limiter; the waiter probe (the tickets directory)
+// runs only once the hold is old enough.
+func (l *Limiter) ShouldYield(id uint64) bool {
+	v, ok := l.leases.Load(id)
+	if !ok {
+		return false
+	}
+	x := v.(*lease)
+	if x.class != Normal || time.Since(x.started) < l.cfg.YieldAfter {
+		return false
+	}
+	return l.waiterLive()
+}
+
+// waiterLive reports whether another cut waits on the host: a live ticket in
+// the pool (its holder's lock held) that this process has not judged stalled.
+// A dead ticket found on the way is reaped, as a waiter's head check does.
+func (l *Limiter) waiterLive() bool {
+	dir := filepath.Join(l.cfg.Directory, ticketsDir)
+	ents, err := os.ReadDir(dir)
+	if err != nil {
+		return false
+	}
+	present := make(map[string]bool, len(ents))
+	for _, e := range ents {
+		present[e.Name()] = true
+	}
+	stalled := l.stalledTickets(present)
+	for _, e := range ents {
+		n := e.Name()
+		if _, ok := ticketDue(n); !ok || stalled[n] {
+			continue
+		}
+		if reap(filepath.Join(dir, n)) {
+			continue // its holder exited
+		}
+		return true
+	}
+	return false
 }
 
 // expire runs when a hold's timer fires: a hold that progressed within its

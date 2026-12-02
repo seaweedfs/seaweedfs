@@ -157,7 +157,10 @@ type Host struct {
 	lifecycle           *LifecycleStores
 	// RPC registration/place/move/ACK/delete and product ticks serialize here.
 	// Order: workspaceMu -> publisher or lifecycle store locks (not reversed).
-	workspaceMu     sync.Mutex
+	workspaceMu sync.Mutex
+	// bindingRetry: volumes whose binding reconcile failed, retried with the
+	// next call's own volume (workspaceMu held).
+	bindingRetry    map[string]bool
 	events          *eventRing
 	promotionMu     sync.RWMutex
 	promotionProber PromotionEvidenceProvider
@@ -280,6 +283,14 @@ func New(cfg Config) (*Host, error) {
 	// An unknown identity (stat error, unsupported platform) never matches.
 	h.journal.setSelf(storeident.Of(cfg.AuthorityStoreDir))
 	if h.attest, err = loadStoreAttestations(cfg.AuthorityStoreDir); err != nil {
+		_ = boot.Close() // release the store lock: this master never serves
+		return nil, fmt.Errorf("master.New: %w", err)
+	}
+	// Under the authority store's lock and before anything is served: the
+	// attestation file in this version's envelope, which a v1.0.x master
+	// refuses at start (store_attestation.go).
+	if err := h.attest.ensureEnvelope(); err != nil {
+		_ = boot.Close()
 		return nil, fmt.Errorf("master.New: %w", err)
 	}
 
@@ -298,6 +309,9 @@ func New(cfg Config) (*Host, error) {
 		Sink:      sink,
 		Reader:    boot.Publisher,
 	})
+	// A published line changes what the observation build reads, and no
+	// heartbeat carries it: it wakes the build.
+	boot.Publisher.SetLineChangeHook(func(string) { obs.Wake() })
 	// An ask built outside the controller (a heal, a planned or workspace
 	// move, an operator's request) is issued for the process its target
 	// reports now.
@@ -624,10 +638,6 @@ func (h *Host) Close(ctx context.Context) error {
 	}
 
 	h.wg.Wait()
-	// Join lease extenders (authority writers) before the store closes.
-	if h.boot != nil && h.boot.Publisher != nil {
-		h.boot.Publisher.CloseWorkspaceExtenders()
-	}
 	return errors.Join(statusErr, h.boot.Close())
 }
 

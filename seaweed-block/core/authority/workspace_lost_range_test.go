@@ -32,11 +32,9 @@ func forcedLostRangeFixture(t *testing.T, store AuthorityStore, restart bool) (p
 	if restart && !p.leaseDeadlineLockedForTest("v").After(time.Unix(0, lease.ExpiresAtNS)) {
 		t.Fatal("fixture: the restart deadline is not the later barrier term")
 	}
-	barrier = time.Unix(0, lease.ExpiresAtNS)
-	if d := p.leaseDeadlineLockedForTest("v"); d.After(barrier) {
-		barrier = d
-	}
-	return p, now, barrier.Add(p.workspaceSkew(lease))
+	// The barrier is this process's deadline (the grant's, or after a
+	// restart its floor) plus skew; the persisted ExpiresAtNS is not a term.
+	return p, now, p.leaseDeadlineLockedForTest("v").Add(p.workspaceSkew(lease))
 }
 
 var forcedLostRangeReq = WorkspaceMoveRequest{RequestID: "f", VolumeID: "v", ExpectedReplicaID: "old", ExpectedHost: "old-node", TargetHost: "new-node", ExpectedEpoch: 1,
@@ -44,8 +42,8 @@ var forcedLostRangeReq = WorkspaceMoveRequest{RequestID: "f", VolumeID: "v", Exp
 var forcedLostRangeHead = WorkspaceHead{Gen: 7, Epoch: 1, Holder: "old-node/old", RemoteLSN: 42}
 
 // A forced move records the abandoned range beside its record: the kept HEAD
-// frontier and the forced barrier (lease horizon, or after a restart the
-// later restart deadline, plus skew) as the latest master time an old-holder
+// frontier and the forced barrier (the lease deadline, or after a restart
+// the restart floor, plus skew) as the latest master time an old-holder
 // write can have been acknowledged. A reload returns it; the move record's
 // own encoding is unchanged, so older binaries still verify and load it.
 func TestWorkspaceForcedMoveRecordsTheLostRange(t *testing.T) {

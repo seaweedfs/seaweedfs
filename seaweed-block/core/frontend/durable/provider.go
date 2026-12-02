@@ -336,6 +336,9 @@ type volHandle struct {
 	// startupIdentityRefused is the definite full-id refusal for startupEnded.
 	// endChunkStartup is its decision writer, guarded by p.mu.
 	startupIdentityRefused bool
+	// startupNewerVersion: startupEnded's refusal was a HEAD written by a
+	// newer version (layout.ErrHeadNewerVersion). endChunkStartup writes it.
+	startupNewerVersion bool
 
 	// ImplWALStoreChunk. fresh: the local volume is new and starts from
 	// the remote HEAD. It mirrors the durable fresh marker beside the
@@ -442,6 +445,7 @@ type CutScheduleStatus struct {
 	TicketDueHostNs     int64  `json:",omitempty"` // the waiting cut's host ticket: its due time on the host monotonic clock; absent when not waiting
 	TicketsSkipped      uint64 `json:",omitempty"` // earlier tickets the waiting cut passed by the skip rule
 	TicketDropReason    string `json:",omitempty"` // why the last ticket was given up before admission, when it was a refusal that waiting cannot fix
+	CutYields           uint64 `json:",omitempty"` // automatic cut attempts that yielded their host slot to a waiting cut (not failures)
 }
 
 // NewDurableProvider constructs a provider. view is the ONLY
@@ -1164,6 +1168,7 @@ func (p *DurableProvider) RecoverVolume(ctx context.Context, volumeID string) (R
 		h.startupEnded = 0
 		h.startupSuperseded = false
 		h.startupIdentityRefused = false
+		h.startupNewerVersion = false
 		p.mu.Unlock()
 	}
 	report := recoverContext(ctx, h.storage, volumeID)

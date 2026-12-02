@@ -140,9 +140,12 @@ type chunkLayerImpl struct {
 	stMu       sync.Mutex
 	closed     bool
 	head       chunkHead
-	pending    *chunkHead // a proposal whose CAS outcome is unresolved
-	fenced     bool
-	detached   *chunkCutResult // set by a successful Detach
+	// refs is the ref table of head on the v1.1 format (nil on v1.0): headRef
+	// reads it; setHeadLocked and setHeadChangedLocked keep it head's.
+	refs     *refTable
+	pending  *chunkHead // a proposal whose CAS outcome is unresolved
+	fenced   bool
+	detached *chunkCutResult // set by a successful Detach
 	// pendingDetach says the unresolved proposal in pending is a Detach;
 	// pendingCut is its cut result, installed as the detach result if the
 	// re-read shows it applied.
@@ -159,7 +162,10 @@ type chunkLayerImpl struct {
 	// SAME changes at the same base, never a recomputed set. Owned: nothing
 	// writes it after the commit that made it.
 	pendingChanges map[uint64]*chunkRef
-	pendingCut     chunkCutResult
+	// pendingMarked is that commit's equal-marked set (commitMarks): with
+	// pendingChanges, what a settlement compares to decide it landed.
+	pendingMarked map[uint64]*chunkRef
+	pendingCut    chunkCutResult
 	// pendingBase is the version the unresolved CAS expected. While HEAD is
 	// still at it, that CAS may still land, so a read alone never settles it.
 	pendingBase chunkHeadVersion
@@ -328,12 +334,11 @@ func attachChunkLayerImpl(s *WALStore, remote chunkRemote, cfg chunkLayerConfig)
 	l.nonce = hex.EncodeToString(nb8[:])
 	l.ctx, l.cancel = context.WithCancel(context.Background())
 
-	head, err := remote.GetHead(l.ctx)
+	head, err := l.readAttachHead(remote)
 	if err != nil {
 		l.cancel()
 		return nil, fmt.Errorf("storage: chunk layer attach: read HEAD: %w", err)
 	}
-	l.head = copyHeadEach(head, l.attachProgress.add) // reports as it copies
 	l.remoteLSN = head.RemoteLSN
 	// A HEAD that already belongs to a newer epoch or a competing holder is
 	// never used as this holder's publication guard.
@@ -357,14 +362,14 @@ func attachChunkLayerImpl(s *WALStore, remote chunkRemote, cfg chunkLayerConfig)
 		l.hdr = chunkBitmapHeader{BaseLSN: head.RemoteLSN, HeadGen: head.Gen, Epoch: cfg.Epoch}
 		l.dirty = map[uint64]bool{}
 
-		for idx := range head.Chunks {
+		l.eachHeadChunkLocked(func(idx uint64) {
 			l.absent[idx] = true
 			l.absentGen[idx]++
 			l.attachProgress.add(1)
-		}
+		})
 		l.presenceVer++
 		if cfg.CreatedThisStart {
-			l.freshKnownZero = l.freshKnownZeroCandidates(head)
+			l.freshKnownZero = l.freshKnownZeroCandidates()
 		}
 	} else if marked, _ := s.ChunkStateMarker(); chunkV11Format && marked {
 		// The v1.1 record and the store's bits hold presence: a leftover
@@ -440,6 +445,117 @@ func copyHeadEach(h chunkHead, each func(uint64)) chunkHead {
 }
 
 func (l *chunkLayerImpl) chunkOf(lba uint64) uint64 { return lba / l.chunkBlocks }
+
+// headRef is the reference HEAD names at chunk idx, and whether it names one:
+// every single-chunk reader of HEAD goes through it (and headChunk), so the
+// flat map behind it can be replaced (V4-B PR 4). Caller holds stMu.
+func (l *chunkLayerImpl) headRef(idx uint64) (chunkRef, bool) {
+	if l.refs != nil {
+		return l.refs.Get(idx)
+	}
+	r, ok := l.head.Chunks[idx]
+	return r, ok
+}
+
+// setHeadLocked installs h as the layer's HEAD. On the v1.1 format HEAD's
+// chunks live in the ref table only: it is refilled from h whole (a HEAD
+// read whole: settlement, adoption, a fence) and the layer keeps h's
+// identity, no flat map (V4-B PR 4). Caller holds stMu or owns the layer.
+func (l *chunkLayerImpl) setHeadLocked(h chunkHead) {
+	if !chunkV11Format {
+		l.head, l.refs = h, nil
+		return
+	}
+	if l.refs == nil || uint64(len(l.refs.prefix)) != l.numChunks {
+		l.refs = newRefTable(l.numChunks)
+	}
+	l.refs.fillAll(h.Chunks)
+	h.Chunks = nil
+	l.head = h
+}
+
+// readAttachHead reads HEAD at attach and installs it. On the v1.1 format,
+// from a remote that reads HEAD one segment at a time (ChunkSegmentReader),
+// each segment's references go to the ref table as it is read: no flat map
+// is built, here or in the remote. Otherwise HEAD is read whole and
+// installed (setHeadLocked). Every reference is reported as attach progress.
+// It returns HEAD as installed (identity only on the v1.1 format).
+func (l *chunkLayerImpl) readAttachHead(remote chunkRemote) (chunkHead, error) {
+	sr, segmented := remote.(ChunkSegmentReader)
+	if !chunkV11Format || !segmented {
+		head, err := remote.GetHead(l.ctx)
+		if err != nil {
+			return chunkHead{}, err
+		}
+		l.setHeadLocked(copyHeadEach(head, l.attachProgress.add)) // reports as it copies
+		return l.head, nil
+	}
+	refs := newRefTable(l.numChunks)
+	head, err := sr.EachSegment(l.ctx, func(first, end uint64, seg map[uint64]ChunkRef) error {
+		if first >= l.numChunks && len(seg) == 0 {
+			return nil
+		}
+		if err := refs.FillSegment(first, min(end, l.numChunks), seg); err != nil {
+			return err
+		}
+		l.attachProgress.add(uint64(len(seg)))
+		return nil
+	})
+	if err != nil {
+		return chunkHead{}, err
+	}
+	head.Chunks = nil
+	l.head, l.refs = head, refs
+	return head, nil
+}
+
+// ChunkSegmentReader is a remote that reads HEAD one segment at a time:
+// HEAD's identity (no chunk listed), and fn called for each segment its
+// root names with the segment's chunk range [first, end) and its
+// references. A HEAD with no image calls fn never.
+type ChunkSegmentReader interface {
+	EachSegment(ctx context.Context, fn func(first, end uint64, refs map[uint64]ChunkRef) error) (ChunkHead, error)
+}
+
+// eachHeadChunkLocked calls f for every chunk HEAD names (O(S): whole-volume
+// paths only). Caller holds stMu or owns the layer.
+func (l *chunkLayerImpl) eachHeadChunkLocked(f func(idx uint64)) {
+	if l.refs != nil {
+		l.refs.each(func(i uint64, _ chunkRef) { f(i) })
+		return
+	}
+	for idx := range l.head.Chunks {
+		f(idx)
+	}
+}
+
+// wholeHeadLocked is a copy of HEAD with every chunk listed: from the ref
+// table on the v1.1 format (O(S): for the rare paths that need the whole
+// image), else the flat map. Caller holds stMu.
+func (l *chunkLayerImpl) wholeHeadLocked() chunkHead {
+	h := copyHead(l.head)
+	if l.refs != nil {
+		l.refs.each(func(i uint64, r chunkRef) { h.Chunks[i] = r })
+	}
+	return h
+}
+
+// headChunksLocked is HEAD's chunks as a map: the flat map itself, or on
+// the v1.1 format a map built from the ref table (O(S)). Caller holds stMu.
+func (l *chunkLayerImpl) headChunksLocked() map[uint64]chunkRef {
+	if l.refs == nil {
+		return l.head.Chunks
+	}
+	return l.wholeHeadLocked().Chunks
+}
+
+// headChunk is headRef's reference alone: the zero reference when HEAD names
+// none (a comparison with a named reference then fails, as a map read's
+// zero value did). Caller holds stMu.
+func (l *chunkLayerImpl) headChunk(idx uint64) chunkRef {
+	r, _ := l.headRef(idx)
+	return r
+}
 
 // chunkHasLocalLocked reports whether any block of an absent chunk was
 // written locally since it became absent. Caller holds stMu.
@@ -646,7 +762,7 @@ type filledMark struct {
 // Caller holds stMu.
 func (l *chunkLayerImpl) knownEqualToHeadLocked(idx uint64) bool {
 	m, ok := l.filledClean[idx]
-	return ok && !l.own[idx] && l.chunkVersion(idx) == m.version && l.head.Chunks[idx] == m.ref
+	return ok && !l.own[idx] && l.chunkVersion(idx) == m.version && l.headChunk(idx) == m.ref
 }
 
 // chunkVersion is chunk idx's mutation count.
@@ -701,7 +817,19 @@ func (l *chunkLayerImpl) fillOnce(ctx context.Context, idx, gen uint64, ref chun
 	l.stMu.Lock()
 	version := l.chunkVersion(idx)
 	l.stMu.Unlock()
+	// The host's fetch cap: one slot held across the remote read only, not
+	// the install. Its wait is bounded by ctx, a context error that the
+	// hydration path answers as pending.
+	release := func() {}
+	if fb, ok := l.cfg.Budget.(BudgetFetch); ok {
+		r, err := fb.HoldFetch(ctx, fmt.Sprintf("%s/%d", l.cfg.VolumeID, idx))
+		if err != nil {
+			return false, fmt.Errorf("storage: chunk %d fetch slot: %w", idx, err)
+		}
+		release = r
+	}
 	data, err := l.remote.Get(ctx, ref.Key)
+	release()
 	if err != nil {
 		return false, fmt.Errorf("storage: chunk %d fetch: %w", idx, err)
 	}
@@ -720,7 +848,7 @@ func (l *chunkLayerImpl) installFill(idx, gen, version uint64, ref chunkRef, dat
 	// current reports whether this fill still belongs to the chunk's present
 	// absence: same generation, same HEAD ref. Caller holds stMu.
 	current := func() bool {
-		return l.absent[idx] && l.absentGen[idx] == gen && l.head.Chunks[idx] == ref
+		return l.absent[idx] && l.absentGen[idx] == gen && l.headChunk(idx) == ref
 	}
 	first := idx * l.chunkBlocks
 	for i := uint64(0); i < l.chunkBlocks; i++ {
@@ -948,7 +1076,7 @@ func (l *chunkLayerImpl) shadowExemptLocked(idx uint64) bool {
 	}
 	v, ok := l.shadow.recoverKilled(idx)
 	m, marked := l.filledClean[idx]
-	return ok && marked && v == l.chunkVersion(idx) && l.head.Chunks[idx] == m.ref
+	return ok && marked && v == l.chunkVersion(idx) && l.headChunk(idx) == m.ref
 }
 
 // shadowCommit is the record's E6: the HEAD just installed names every
@@ -1029,9 +1157,9 @@ func (l *chunkLayerImpl) captureLocked(ctx context.Context, detach bool) (res ch
 		st.HeadReadbackNs += time.Since(start).Nanoseconds()
 		return head, ok, err
 	}
-	finishCapturedCut := func(head chunkHead, h uint64, changed []uint64, keys map[uint64]string) {
+	finishCapturedCut := func(head chunkHead, h uint64, changed []uint64, keys map[uint64]string, inPlace bool) {
 		start := time.Now()
-		l.finishCut(head, h, changed, keys)
+		l.finishCut(head, h, changed, keys, inPlace)
 		st.CommitStateNs += time.Since(start).Nanoseconds()
 	}
 	var pauseStart time.Time
@@ -1110,6 +1238,7 @@ func (l *chunkLayerImpl) captureLocked(ctx context.Context, detach bool) (res ch
 		}
 		budget = &cutBudgetReservation{budget: host, ticket: ticket, ctx: ctx}
 		work.progress = budgetProgress(host, ticket)
+		work.yield = budgetYield(host, ticket)
 		defer func() {
 			if err != nil {
 				err = errors.Join(err, context.Cause(budgetCtx))
@@ -1257,7 +1386,7 @@ func (l *chunkLayerImpl) captureLocked(ctx context.Context, detach bool) (res ch
 	l.dirty = map[uint64]bool{}
 	l.allDirty = false
 	l.cutLSN = h
-	baseHead := copyHead(l.head)
+	baseHead := l.cutBaseLocked(candidates)
 	l.stMu.Unlock()
 	l.cutPhase("compare")
 	// Candidates, mutation versions and the copy-order hint belong to the same barrier.
@@ -1419,7 +1548,7 @@ func (l *chunkLayerImpl) captureLocked(ctx context.Context, detach bool) (res ch
 	if !detach && len(changed) == 0 && h == baseHead.RemoteLSN && baseHead.Gen != 0 && !chunkHeadIsDetached(baseHead) {
 		// A no-op cut still observes authority: a fresh host may have
 		// claimed HEAD without uploading a single chunk since our last cut.
-		cur, err := noopCutHead(baseHead, readCapturedRoot, readCapturedHead)
+		cur, fromBase, err := noopCutHead(baseHead, readCapturedRoot, readCapturedHead)
 		if err != nil {
 			l.requeueCut(all)
 			return chunkCutResult{}, fmt.Errorf("storage: no-op cut authority read: %w: %w", errChunkRemoteUnavailable, err)
@@ -1428,27 +1557,44 @@ func (l *chunkLayerImpl) captureLocked(ctx context.Context, detach bool) (res ch
 		// the CAS path does. Its generation alone may move without either
 		// (a settlement that aborts this holder's session rewrites HEAD as
 		// it was): the cut then completes on the newer generation.
-		if !sameProposal(cur, baseHead) {
+		// On the v1.1 format the image compared is the cut's: its captured
+		// chunks, every one equal to its base (the proposal by change).
+		byChange := l.commitByChange()
+		same := sameProposal(cur, baseHead)
+		if byChange {
+			same = sameByChange(cur, baseHead, headLookup(cur), nil, commitMarks(baseHead, captured, capturedVersions, map[uint64]*chunkRef{}))
+			if same && !fromBase {
+				// HEAD read whole: its chunk root must be the one the layer
+				// holds (the ref table), as the full comparison required; a
+				// HEAD moved at this identity to another root is fenced.
+				l.stMu.Lock()
+				same = sameChunkRoot(l.headChunksLocked(), cur.Chunks)
+				l.stMu.Unlock()
+			}
+		}
+		if !same {
 			l.requeueCut(all)
 			l.fencePublication(cur)
 			return chunkCutResult{}, errChunkLayerFenced
 		}
-		finishCapturedCut(cur, h, nil, nil) // nothing new: no CAS
+		inPlace := byChange && fromBase              // cur is the cut's base: its candidates only
+		finishCapturedCut(cur, h, nil, nil, inPlace) // nothing new: no CAS
 		persistCapturedMap(capturedVersions)
-		return chunkCutResult{H: h, Head: copyHead(cur), Noop: true, FullHash: all}, nil
+		return chunkCutResult{H: h, Head: resultHead(cur), Noop: true, FullHash: all}, nil
 	}
 	expected := chunkHeadVersion{Gen: baseHead.Gen, Epoch: baseHead.Epoch}
 	// On the v1.1 format the commit goes by change: one owned change set,
 	// built once from the captured chunks, for the check, the CAS and an
 	// unresolved commit's settlement alike (nil: the full commit).
 	changes := l.commitChanges(next, changed)
+	marked := commitMarks(next, captured, capturedVersions, changes)
 	// A lookup failure writes nothing and leaves the session open; the dirty
 	// set returns for the next cut.
 	// ManifestNs is the manifest work of the commit check only: the check
 	// runs outside every other measured part, while a HEAD re-read (a
 	// settlement) reads the manifest inside HeadReadbackNs.
 	manifestBefore := work.spans[CutManifestRead].Load() + work.spans[CutSegmentWrites].Load()
-	checkErr := l.checkCommitFirstBy(ctx, expected, next, changes)
+	checkErr := l.checkCommitFirstBy(ctx, expected, proposalOf(next, changes), changes)
 	st.ManifestNs += work.spans[CutManifestRead].Load() + work.spans[CutSegmentWrites].Load() - manifestBefore
 	if err := checkErr; err != nil {
 		l.requeueCut(all)
@@ -1468,7 +1614,7 @@ func (l *chunkLayerImpl) captureLocked(ctx context.Context, detach bool) (res ch
 	}
 	l.cutPhase("commit")
 	casStart := time.Now()
-	gen, casErr := casAndConfirmChunkHeadBy(ctx, l.remote, expected, next, changes, &st)
+	gen, casErr := casAndConfirmChunkHeadBy(ctx, l.remote, expected, proposalOf(next, changes), changes, &st)
 	st.CASNs = time.Since(casStart).Nanoseconds()
 	st.CASResult = "ok"
 	if errors.Is(casErr, errChunkHeadPrecondition) {
@@ -1479,10 +1625,10 @@ func (l *chunkLayerImpl) captureLocked(ctx context.Context, detach bool) (res ch
 	if casErr == nil {
 		l.cutPhase("settle")
 		next.Gen = gen
-		finishCapturedCut(next, h, changed, newKeys)
+		finishCapturedCut(next, h, changed, newKeys, changes != nil)
 		l.shadowCommit(captured, capturedVersions)
 		persistCapturedMap(capturedVersions)
-		return l.cutDone(chunkCutResult{H: h, Head: copyHead(next), FullHash: all}, detach), nil
+		return l.cutDone(chunkCutResult{H: h, Head: resultHead(next), FullHash: all}, detach), nil
 	}
 	// Precondition or unknown outcome: resolve by re-reading HEAD, never by
 	// a blind retry.
@@ -1492,7 +1638,7 @@ func (l *chunkLayerImpl) captureLocked(ctx context.Context, detach bool) (res ch
 		l.pending = &p
 		l.pendingDetach, l.pendingCut, l.pendingBase, l.pendingAborted = detach, chunkCutResult{H: h, FullHash: all}, expected, false
 		l.pendingCaptured = pendingCapture(captured, capturedVersions)
-		l.pendingChanges = changes
+		l.pendingChanges, l.pendingMarked = changes, marked
 		l.stMu.Unlock()
 		// The session stays open: the commit may still land, and the
 		// settlement replays it in the same session (resolvePending).
@@ -1508,24 +1654,25 @@ func (l *chunkLayerImpl) captureLocked(ctx context.Context, detach bool) (res ch
 		keepPending()
 		return chunkCutResult{}, fmt.Errorf("storage: capture CAS outcome unresolved (%v): %w: %w", casErr, errChunkCASOutcomeUnknown, gerr)
 	}
-	if !sameProposal(cur, next) && l.publicationOwnerChanged(cur) {
+	landedNext := proposalLanded(cur, next, expected.Gen, changes, marked)
+	if !landedNext && l.publicationOwnerChanged(cur) {
 		keepPending() // Close must keep these roots as well.
 		l.fencePublication(cur)
 		return chunkCutResult{}, errors.Join(errChunkLayerFenced, casErr)
 	}
-	if !errors.Is(casErr, errChunkHeadPrecondition) && !sameProposal(cur, next) && cur.Gen == expected.Gen && cur.Epoch == expected.Epoch {
+	if !errors.Is(casErr, errChunkHeadPrecondition) && !landedNext && cur.Gen == expected.Gen && cur.Epoch == expected.Epoch {
 		// HEAD is still the CAS's base and the server gave no definite
 		// refusal: the CAS may still land. Settle it before any later
 		// capture or durability point (resolvePending re-proposes it).
 		keepPending()
 		return chunkCutResult{}, fmt.Errorf("storage: capture CAS outcome unresolved (%v): HEAD unchanged: %w", casErr, errChunkCASOutcomeUnknown)
 	}
-	if sameProposal(cur, next) {
+	if landedNext {
 		st.CASResult = "resolved-by-reread"
-		finishCapturedCut(cur, h, changed, newKeys)
+		finishCapturedCut(cur, h, changed, newKeys, false) // cur is HEAD as read: whole
 		l.shadowCommit(captured, capturedVersions)
 		persistCapturedMap(capturedVersions)
-		return l.cutDone(chunkCutResult{H: h, Head: copyHead(cur), FullHash: all}, detach), nil
+		return l.cutDone(chunkCutResult{H: h, Head: resultHead(cur), FullHash: all}, detach), nil
 	}
 	// HEAD moved past the CAS's base without it: it can never land, and
 	// what it staged was compared against a HEAD that is gone.
@@ -1534,7 +1681,7 @@ func (l *chunkLayerImpl) captureLocked(ctx context.Context, detach bool) (res ch
 	if l.supersededBy(cur) {
 		l.stMu.Lock()
 		l.fenced = true
-		l.head = copyHead(cur)
+		l.setHeadLocked(copyHead(cur))
 		l.stMu.Unlock()
 		l.abortCOW(errChunkLayerFenced)
 		return chunkCutResult{}, errors.Join(errChunkLayerFenced, casErr)
@@ -1584,11 +1731,14 @@ func (l *chunkLayerImpl) SettleDetach(ctx context.Context) (settled detachSettle
 	}
 	l.stMu.Lock()
 	fenced, pending, isDetach, base := l.fenced, l.pending, l.pendingDetach, l.pendingBase
-	baseHead := copyHead(l.head)
+	changes, marked := l.pendingChanges, l.pendingMarked
+	baseHead := l.cutBaseLocked(nil) // the cancel's base: identity only on the v1.1 format, whole before
 	l.stMu.Unlock()
 	if fenced {
 		return detachFenced, chunkCutResult{}, nil
 	}
+	// cancelled: this settlement's cancel CAS landed; cur is that cancel.
+	cancelled := false
 	if pending == nil || !isDetach {
 		// Nothing of this detach can land: it failed before its CAS or was
 		// definitely refused (an unresolved ordinary cut settles as usual).
@@ -1598,30 +1748,38 @@ func (l *chunkLayerImpl) SettleDetach(ctx context.Context) (settled detachSettle
 	if err != nil {
 		return 0, chunkCutResult{}, fmt.Errorf("storage: detach outcome unresolved: %w: %w", errChunkCASOutcomeUnknown, err)
 	}
-	if !sameProposal(cur, *pending) && !l.publicationOwnerChanged(cur) && cur.Gen == base.Gen && cur.Epoch == base.Epoch {
+	if !proposalLanded(cur, *pending, base.Gen, changes, marked) && !l.publicationOwnerChanged(cur) && cur.Gen == base.Gen && cur.Epoch == base.Epoch {
 		if err := l.admit(); err != nil {
 			return 0, chunkCutResult{}, fmt.Errorf("storage: detach outcome unresolved (%w); cancel refused: %w", errChunkCASOutcomeUnknown, err)
 		}
 		cancel := copyHead(baseHead)
 		cancel.Epoch, cancel.Holder = l.cfg.Epoch, l.cfg.Holder
 		cancel.State, cancel.DetachedBy = chunkHeadActive, nil
-		if err := l.checkCommitFirst(ctx, base, cancel); err != nil {
+		// On the v1.1 format the cancel is a commit by change with no
+		// change: the base's chunks stay as HEAD has them; only the identity
+		// and the state move (nil changes: the whole base image, before).
+		var none map[uint64]*chunkRef
+		if changes != nil {
+			none = map[uint64]*chunkRef{}
+		}
+		if err := l.checkCommitFirstBy(ctx, base, proposalOf(cancel, none), none); err != nil {
 			return 0, chunkCutResult{}, fmt.Errorf("storage: detach outcome unresolved (%w); cancel check failed: %w", errChunkCASOutcomeUnknown, err)
 		}
-		gen, casErr := casAndConfirmChunkHead(ctx, l.remote, base, cancel)
+		gen, casErr := casAndConfirmChunkHeadBy(ctx, l.remote, base, proposalOf(cancel, none), none, nil)
 		if casErr == nil {
 			cancel.Gen = gen
 			cur = cancel
+			cancelled = none != nil
 		} else if errors.Is(casErr, errChunkLayerFenced) {
 			l.fencePublication(chunkHead{})
 			return detachFenced, chunkCutResult{}, nil
 		} else if cur, err = readChunkHead(ctx, l.remote); err != nil {
 			return 0, chunkCutResult{}, fmt.Errorf("storage: detach outcome unresolved (cancel: %v): %w: %w", casErr, errChunkCASOutcomeUnknown, err)
-		} else if !sameProposal(cur, *pending) && !l.publicationOwnerChanged(cur) && cur.Gen == base.Gen && cur.Epoch == base.Epoch {
+		} else if !proposalLanded(cur, *pending, base.Gen, changes, marked) && !l.publicationOwnerChanged(cur) && cur.Gen == base.Gen && cur.Epoch == base.Epoch {
 			return 0, chunkCutResult{}, fmt.Errorf("storage: detach outcome unresolved (cancel: %v): HEAD unchanged: %w", casErr, errChunkCASOutcomeUnknown)
 		}
 	}
-	if !sameProposal(cur, *pending) && l.publicationOwnerChanged(cur) {
+	if !proposalLanded(cur, *pending, base.Gen, changes, marked) && l.publicationOwnerChanged(cur) {
 		l.fencePublication(cur)
 		return detachFenced, chunkCutResult{}, nil
 	}
@@ -1633,21 +1791,28 @@ func (l *chunkLayerImpl) SettleDetach(ctx context.Context) (settled detachSettle
 	l.pending = nil
 	l.pendingDetach, l.pendingCut, l.pendingBase, l.pendingAborted = false, chunkCutResult{}, chunkHeadVersion{}, false
 	landed := l.pendingCaptured
-	l.pendingCaptured, l.pendingChanges = nil, nil
+	l.pendingCaptured, l.pendingChanges, l.pendingMarked = nil, nil, nil
 	switch {
-	case sameProposal(cur, *pending):
-		l.noteSettled(l.head, cur)
-		l.head, l.remoteLSN = copyHead(cur), cur.RemoteLSN
+	case proposalLanded(cur, *pending, base.Gen, changes, marked):
+		l.noteSettledFromHeadLocked(cur)
+		l.setHeadLocked(copyHead(cur))
+		l.remoteLSN = cur.RemoteLSN
 		l.shadowCommitCaptured(landed, true)
-		cut.Head = copyHead(cur)
+		cut.Head = resultHead(cur)
 		l.detached = &cut
 		r := cut
-		r.Head = copyHead(cur)
+		r.Head = resultHead(cur)
 		return detachApplied, r, nil
 	case l.supersededBy(cur):
 		l.fenced = true
-		l.head = copyHead(cur)
+		l.setHeadLocked(copyHead(cur))
 		return detachFenced, chunkCutResult{}, nil
+	case cancelled:
+		// The cancel by change landed: HEAD is the base's chunks at this
+		// holder's identity, active. Installed in place (identity only); its
+		// chunks are the table's already.
+		l.applyCommitLocked(cur, nil)
+		return detachNotPublished, chunkCutResult{}, nil
 	default:
 		if l.adoptHeadLocked(cur) != nil {
 			return detachFenced, chunkCutResult{}, nil
@@ -1679,7 +1844,7 @@ func (l *chunkLayerImpl) storedDetach() (chunkCutResult, bool) {
 	defer l.stMu.Unlock()
 	if d := l.detached; d != nil {
 		r := *d
-		r.Head = copyHead(d.Head)
+		r.Head = copyResultHead(d.Head)
 		return r, true
 	}
 	return chunkCutResult{}, false
@@ -1690,7 +1855,7 @@ func (l *chunkLayerImpl) cutDone(r chunkCutResult, detach bool) chunkCutResult {
 	if detach {
 		l.stMu.Lock()
 		keep := r
-		keep.Head = copyHead(r.Head)
+		keep.Head = copyResultHead(r.Head)
 		l.detached = &keep
 		l.stMu.Unlock()
 	}
@@ -1711,17 +1876,19 @@ func (l *chunkLayerImpl) supersededBy(cur chunkHead) bool {
 // identity alone (a ChunkHeadRootReader remote) and HEAD is still the image baseHead
 // names (the same generation token, epoch, holder, position and detach
 // state; the token changes whenever HEAD's root does), it is baseHead with
-// its chunks, and no manifest is read. Otherwise it is the whole HEAD (full).
-func noopCutHead(baseHead chunkHead, rootRead func() (chunkHead, bool, error), full func() (chunkHead, error)) (chunkHead, error) {
+// its chunks, and no manifest is read (fromBase). Otherwise it is the whole
+// HEAD (full).
+func noopCutHead(baseHead chunkHead, rootRead func() (chunkHead, bool, error), full func() (chunkHead, error)) (head chunkHead, fromBase bool, err error) {
 	root, ok, err := rootRead()
 	if err != nil {
-		return chunkHead{}, err
+		return chunkHead{}, false, err
 	}
 	if ok && root.Gen == baseHead.Gen && root.Epoch == baseHead.Epoch && root.Holder == baseHead.Holder &&
 		root.RemoteLSN == baseHead.RemoteLSN && chunkHeadIsDetached(root) == chunkHeadIsDetached(baseHead) {
-		return copyHead(baseHead), nil
+		return copyHead(baseHead), true, nil
 	}
-	return full()
+	head, err = full()
+	return head, false, err
 }
 
 func sameProposal(cur, next chunkHead) bool {
@@ -1810,6 +1977,163 @@ func (l *chunkLayerImpl) commitChanges(next chunkHead, changed []uint64) map[uin
 	return out
 }
 
+// commitMarks is a commit by change's equal-marked set: each captured chunk
+// the change leaves as it was, with the reference the proposal names there
+// (nil: nothing, a zero chunk equal to an absent base). nil when the layer
+// commits in full (changes nil). Every index in it is one the full
+// comparison also compares.
+func commitMarks(next chunkHead, captured []capturedChunk, versions map[uint64]uint64, changes map[uint64]*chunkRef) map[uint64]*chunkRef {
+	if changes == nil {
+		return nil
+	}
+	out := make(map[uint64]*chunkRef)
+	for _, c := range captured {
+		if _, ok := versions[c.idx]; !ok {
+			continue
+		}
+		if _, ok := changes[c.idx]; ok {
+			continue
+		}
+		if ref, ok := next.Chunks[c.idx]; ok {
+			r := ref
+			out[c.idx] = &r
+		} else {
+			out[c.idx] = nil
+		}
+	}
+	return out
+}
+
+// proposalLanded reports whether HEAD cur is the proposal next made at base
+// generation baseGen: by change (sameProposalByChange, O(changed + marked))
+// when the commit went by change, else the full comparison.
+func proposalLanded(cur, next chunkHead, baseGen uint64, changes, marked map[uint64]*chunkRef) bool {
+	if changes == nil {
+		return sameProposal(cur, next)
+	}
+	return sameProposalByChange(cur, next, baseGen, headLookup(cur), changes, marked)
+}
+
+// cutBaseLocked is a cut's base: HEAD's identity, and its chunks: on the
+// v1.1 format only the candidates' references (O(C): the commit by change,
+// its marks and the COW window read no other chunk), else a copy of all.
+// Caller holds stMu.
+func (l *chunkLayerImpl) cutBaseLocked(candidates map[uint64]bool) chunkHead {
+	if !l.commitByChange() {
+		return l.wholeHeadLocked()
+	}
+	b := l.head
+	b.Chunks, b.Segments = nil, nil
+	b = copyHead(b)
+	b.Segments = l.head.Segments // shared, never written: every install replaces the map
+	for idx := range candidates {
+		if r, ok := l.headRef(idx); ok {
+			b.Chunks[idx] = r
+		}
+	}
+	return b
+}
+
+// proposalOf is the HEAD a commit sends: by change (changes not nil) its
+// identity alone, the remote applying the changes to its own chunks; else
+// next whole.
+func proposalOf(next chunkHead, changes map[uint64]*chunkRef) chunkHead {
+	if changes != nil {
+		next.Chunks = nil
+	}
+	return next
+}
+
+// cutResultHead is the HEAD a cut reports: h whole, or on the v1.1 format
+// (byChange, h naming the cut's chunks only) HEAD's identity alone, Chunks
+// nil: a cut's result is read for its generation, epoch and holder, and a
+// whole copy per cut is the map the ref table replaces
+// (TestNoProductionReaderOfACutResultsChunks).
+func cutResultHead(h chunkHead, byChange bool) chunkHead {
+	out := copyHead(h)
+	if byChange {
+		out.Chunks, out.Segments = nil, nil
+	}
+	return out
+}
+
+// resultHead is the HEAD every cut, settlement and detach outcome reports and
+// keeps: identity only on the v1.1 format, on every path (a whole read's,
+// a re-proposal's, a no-op's), so no result holds a chunk map; whole before.
+func resultHead(h chunkHead) chunkHead { return cutResultHead(h, chunkV11Format) }
+
+// noteSettledFromHeadLocked records the publication from the layer's HEAD,
+// whole (the ref table's image on the v1.1 format), to next, before next is
+// installed. Caller holds stMu.
+func (l *chunkLayerImpl) noteSettledFromHeadLocked(next chunkHead) {
+	if l.cfg.OnPublishSettled == nil {
+		return
+	}
+	l.noteSettled(l.wholeHeadLocked(), next) // it drops a report of an unchanged generation
+}
+
+// copyResultHead copies a cut's reported HEAD as it was reported: a result
+// that reports identity only (Chunks nil) stays so.
+func copyResultHead(h chunkHead) chunkHead {
+	return cutResultHead(h, h.Chunks == nil)
+}
+
+// changedIndices is a change set's indices.
+func changedIndices(changes map[uint64]*chunkRef) []uint64 {
+	out := make([]uint64, 0, len(changes))
+	for idx := range changes {
+		out = append(out, idx)
+	}
+	return out
+}
+
+// headLookup reads h's chunks as sameProposalByChange's ref.
+func headLookup(h chunkHead) func(uint64) (chunkRef, bool) {
+	return func(i uint64) (chunkRef, bool) { r, ok := h.Chunks[i]; return r, ok }
+}
+
+// applyCommitLocked installs a landed commit by change onto HEAD in place
+// (O(C)): id's identity (generation, epoch, holder, position, state, who
+// detached, chunk size and count) and each changed chunk's reference from
+// id (none: zeros); every other chunk is HEAD's already, as the commit left
+// it. The publication report, when one is wanted, gets whole HEADs. Caller
+// holds stMu.
+func (l *chunkLayerImpl) applyCommitLocked(id chunkHead, changed []uint64) {
+	report := l.cfg.OnPublishSettled != nil // noteSettled drops an unchanged generation
+	var prev chunkHead
+	if report {
+		prev = l.wholeHeadLocked()
+	}
+	h := l.head
+	h.Gen, h.Epoch, h.Holder, h.RemoteLSN, h.State = id.Gen, id.Epoch, id.Holder, id.RemoteLSN, id.State
+	h.ChunkBytes, h.ManifestChunkCount = id.ChunkBytes, id.ManifestChunkCount
+	h.DetachedBy = nil
+	if id.DetachedBy != nil {
+		d := *id.DetachedBy
+		h.DetachedBy = &d
+	}
+	for _, idx := range changed {
+		r, ok := id.Chunks[idx]
+		switch {
+		case l.refs != nil && ok:
+			_ = l.refs.Set(idx, r)
+		case l.refs != nil:
+			l.refs.Delete(idx)
+		case ok:
+			if h.Chunks == nil {
+				h.Chunks = map[uint64]chunkRef{}
+			}
+			h.Chunks[idx] = r
+		default:
+			delete(h.Chunks, idx)
+		}
+	}
+	l.head = h
+	if report {
+		l.noteSettled(prev, l.wholeHeadLocked())
+	}
+}
+
 func (l *chunkLayerImpl) resolvePending(ctx context.Context) (err error) {
 	// Registered before the state unlock, so invalidation runs without stMu.
 	defer func() {
@@ -1818,16 +2142,19 @@ func (l *chunkLayerImpl) resolvePending(ctx context.Context) (err error) {
 		}
 	}()
 	l.stMu.Lock()
-	pending, base, aborted, changes := l.pending, l.pendingBase, l.pendingAborted, l.pendingChanges
+	pending, base, aborted, changes, marked := l.pending, l.pendingBase, l.pendingAborted, l.pendingChanges, l.pendingMarked
 	l.stMu.Unlock()
 	if pending == nil {
 		return nil
 	}
+	// reproposed: cur is the re-proposal this settlement landed, not HEAD
+	// as read; by change it names the cut's chunks only.
+	reproposed := false
 	cur, err := readChunkHead(ctx, l.remote)
 	if err != nil {
 		return fmt.Errorf("storage: capture: earlier CAS outcome still unresolved: %w: %w", errChunkCASOutcomeUnknown, err)
 	}
-	if !aborted && !sameProposal(cur, *pending) && !l.publicationOwnerChanged(cur) && cur.Gen == base.Gen && cur.Epoch == base.Epoch {
+	if !aborted && !proposalLanded(cur, *pending, base.Gen, changes, marked) && !l.publicationOwnerChanged(cur) && cur.Gen == base.Gen && cur.Epoch == base.Epoch {
 		// HEAD is still the unresolved CAS's base, so that CAS may still
 		// land. Settle it by issuing the same proposal at the same base:
 		// whichever lands first, HEAD ends at this proposal and the other
@@ -1838,23 +2165,24 @@ func (l *chunkLayerImpl) resolvePending(ctx context.Context) (err error) {
 		if err := l.admit(); err != nil {
 			return fmt.Errorf("storage: capture: earlier CAS outcome still unresolved (%w); re-proposal refused: %w", errChunkCASOutcomeUnknown, err)
 		}
-		if err := l.checkCommitFirstBy(ctx, base, *pending, changes); err != nil {
+		if err := l.checkCommitFirstBy(ctx, base, proposalOf(*pending, changes), changes); err != nil {
 			return fmt.Errorf("storage: capture: earlier CAS outcome still unresolved (%w); re-proposal check failed: %w", errChunkCASOutcomeUnknown, err)
 		}
-		gen, casErr := casAndConfirmChunkHeadBy(ctx, l.remote, base, copyHead(*pending), changes, nil)
+		gen, casErr := casAndConfirmChunkHeadBy(ctx, l.remote, base, proposalOf(copyHead(*pending), changes), changes, nil)
 		if casErr == nil {
 			cur = copyHead(*pending)
 			cur.Gen = gen
+			reproposed = true
 		} else if errors.Is(casErr, errChunkLayerFenced) {
 			l.fencePublication(chunkHead{})
 			return errChunkLayerFenced
 		} else if cur, err = readChunkHead(ctx, l.remote); err != nil {
 			return fmt.Errorf("storage: capture: earlier CAS outcome still unresolved (%v): %w: %w", casErr, errChunkCASOutcomeUnknown, err)
-		} else if !sameProposal(cur, *pending) && !l.publicationOwnerChanged(cur) && cur.Gen == base.Gen && cur.Epoch == base.Epoch {
+		} else if !proposalLanded(cur, *pending, base.Gen, changes, marked) && !l.publicationOwnerChanged(cur) && cur.Gen == base.Gen && cur.Epoch == base.Epoch {
 			return fmt.Errorf("storage: capture: earlier CAS outcome still unresolved (%v): HEAD unchanged: %w", casErr, errChunkCASOutcomeUnknown)
 		}
 	}
-	if !sameProposal(cur, *pending) && l.publicationOwnerChanged(cur) {
+	if !proposalLanded(cur, *pending, base.Gen, changes, marked) && l.publicationOwnerChanged(cur) {
 		l.fencePublication(cur)
 		return errChunkLayerFenced
 	}
@@ -1869,20 +2197,26 @@ func (l *chunkLayerImpl) resolvePending(ctx context.Context) (err error) {
 	wasDetach, cut := l.pendingDetach, l.pendingCut
 	l.pendingDetach, l.pendingCut, l.pendingBase, l.pendingAborted = false, chunkCutResult{}, chunkHeadVersion{}, false
 	landed := l.pendingCaptured
-	l.pendingCaptured, l.pendingChanges = nil, nil
+	l.pendingCaptured, l.pendingChanges, l.pendingMarked = nil, nil, nil
 	switch {
-	case sameProposal(cur, *pending):
-		l.noteSettled(l.head, cur)
-		l.head, l.remoteLSN = copyHead(cur), cur.RemoteLSN
+	case proposalLanded(cur, *pending, base.Gen, changes, marked):
+		inPlace := reproposed && changes != nil
+		if inPlace {
+			l.applyCommitLocked(cur, changedIndices(changes))
+		} else {
+			l.noteSettledFromHeadLocked(cur)
+			l.setHeadLocked(copyHead(cur))
+		}
+		l.remoteLSN = cur.RemoteLSN
 		l.shadowCommitCaptured(landed, true)
 		if wasDetach {
-			cut.Head = copyHead(cur)
+			cut.Head = resultHead(cur)
 			l.detached = &cut
 			return errChunkLayerDetached
 		}
 	case l.supersededBy(cur):
 		l.fenced = true
-		l.head = copyHead(cur)
+		l.setHeadLocked(copyHead(cur))
 		return errChunkLayerFenced
 	default:
 		// HEAD moved past the unresolved CAS's base without it: that CAS
@@ -1906,8 +2240,8 @@ var errChunkForeignRoot = fmt.Errorf("%w: HEAD moved to a chunk root this holder
 // the one the layer holds; otherwise the layer is fenced
 // (errChunkForeignRoot). Caller holds stMu.
 func (l *chunkLayerImpl) adoptHeadLocked(cur chunkHead) error {
-	same := sameChunkRoot(l.head.Chunks, cur.Chunks)
-	l.head = copyHead(cur)
+	same := sameChunkRoot(l.headChunksLocked(), cur.Chunks)
+	l.setHeadLocked(copyHead(cur))
 	if !same {
 		l.fenced = true
 		log.Printf("level=WARN storage: chunk layer fenced: HEAD gen %d moved the chunk root without superseding holder %q epoch %d", cur.Gen, l.cfg.Holder, l.cfg.Epoch)
@@ -1975,6 +2309,8 @@ func (l *chunkLayerImpl) recordCut(r chunkCutResult, st chunkCutStats, err error
 		reason = "fenced"
 	case errors.Is(err, errChunkLayerDetached):
 		reason = "detached"
+	case errors.Is(err, ErrCutYielded):
+		l.stats.CutsYielded++ // its own outcome: never a failed cut
 	default:
 		l.stats.CutsFailed++
 		l.noteCutFailureLocked(err, abortReason)
@@ -2157,7 +2493,11 @@ func (l *chunkLayerImpl) stage(ctx context.Context, st *chunkCutStats, spillCap 
 		for _, idx := range batch {
 			vers[idx] = l.chunkVersion(idx) // before the read: a later mutation raises it
 		}
-		head := copyHead(l.head)
+		inBatch := make(map[uint64]bool, len(batch))
+		for _, idx := range batch {
+			inBatch[idx] = true
+		}
+		head := l.cutBaseLocked(inBatch)
 		l.stMu.Unlock()
 		st.StageRounds++
 		st.CandidateChunks = max(st.CandidateChunks, len(batch))
@@ -2171,6 +2511,11 @@ func (l *chunkLayerImpl) stage(ctx context.Context, st *chunkCutStats, spillCap 
 		st.StagedChunks += len(batch)
 		if hook := l.testAfterStageHook; hook != nil {
 			hook(round)
+		}
+		// A batch boundary: a long hold gives its slot to a waiting cut here,
+		// keeping what it staged (its next attempt stages only the rest).
+		if cutObservation(ctx).shouldYield() {
+			return nil, ErrCutYielded
 		}
 	}
 	return staged, nil
@@ -2208,12 +2553,17 @@ func (l *chunkLayerImpl) requeueCut(all bool) {
 
 // finishCut installs HEAD in memory and rolls the bitmap over: only chunks
 // dirtied after the cut (and WAL entries above it) stay set.
-func (l *chunkLayerImpl) finishCut(head chunkHead, h uint64, changed []uint64, newKeys map[uint64]string) {
+func (l *chunkLayerImpl) finishCut(head chunkHead, h uint64, changed []uint64, newKeys map[uint64]string, inPlace bool) {
 	l.stMu.Lock()
 	defer l.stMu.Unlock()
-	l.noteSettled(l.head, head)
-	l.head, l.remoteLSN, l.pending = copyHead(head), h, nil
-	l.pendingCaptured, l.pendingChanges = nil, nil
+	if inPlace {
+		l.applyCommitLocked(head, changed)
+	} else {
+		l.noteSettledFromHeadLocked(head)
+		l.setHeadLocked(copyHead(head))
+	}
+	l.remoteLSN, l.pending = h, nil
+	l.pendingCaptured, l.pendingChanges, l.pendingMarked = nil, nil, nil
 	l.reusable = nil
 	l.inflight = map[uint64]bool{}
 	l.hdr = chunkBitmapHeader{BaseLSN: h, HeadGen: head.Gen, Epoch: head.Epoch, Base: chunkBaseNone}
@@ -2282,7 +2632,7 @@ func (l *chunkLayerImpl) EvictChunk(idx uint64) error {
 		l.stMu.Unlock()
 		return fmt.Errorf("%w: chunk %d is dirty since HEAD or HEAD is unknown", errChunkEvictRefused, idx)
 	}
-	if _, inHead := l.head.Chunks[idx]; !inHead {
+	if _, inHead := l.headRef(idx); !inHead {
 		l.stMu.Unlock()
 		return nil // ZERO in HEAD: nothing to make absent
 	}

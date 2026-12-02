@@ -9,12 +9,12 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"log"
 	"math"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime/debug"
 	"strconv"
 	"strings"
 	"time"
@@ -163,6 +163,11 @@ type flags struct {
 	// gating through the durable WriteObserver seam.
 	replicationAck string
 	version        bool
+
+	// memoryLimitFallback says why the default soft memory limit is in
+	// force instead of a cgroup-derived one: the derivation's error. Empty
+	// when a limit was derived, given, or not needed.
+	memoryLimitFallback string
 }
 
 // volumeLockDirTestOnlyFlag is hidden from --help (printVisibleUsage).
@@ -189,7 +194,7 @@ func parseFlagsWithCgroup(args []string, readFile func(string) ([]byte, error)) 
 	var f flags
 	fs := flag.NewFlagSet("blockvolume", flag.ContinueOnError)
 	fs.StringVar(&f.logLevel, "log-level", "info", "log verbosity: info or debug; timestamps are UTC with microseconds")
-	fs.Int64Var(&f.memoryLimitMiB, "memory-limit-mib", 4*storage.DefaultCutPayloadMemoryBudget/(1<<20), "process Go soft memory limit in MiB; unset: 90% of the effective cgroup v2 memory.max, or 256 MiB without a limit; 0 preserves GOMEMLIMIT; explicit GOMEMLIMIT is preserved unless this flag is set")
+	fs.Int64Var(&f.memoryLimitMiB, "memory-limit-mib", 4*storage.DefaultCutPayloadMemoryBudget/(1<<20), "process Go soft memory limit in MiB; unset: 90% of the effective cgroup v2 memory.max, or 256 MiB without a limit or when it cannot be derived (one WARN says why); 0 preserves GOMEMLIMIT; explicit GOMEMLIMIT is preserved unless this flag is set")
 	fs.StringVar(&f.masterAddr, "master", "", "master gRPC address (required)")
 	fs.StringVar(&f.serverID, "server-id", "", "this server identity (required)")
 	fs.StringVar(&f.masterTLS.Cert, "master-tls-cert", "", "this node's certificate (PEM) for mutual TLS to blockmaster; its CN must equal --server-id")
@@ -293,11 +298,13 @@ func parseFlagsWithCgroup(args []string, readFile func(string) ([]byte, error)) 
 	if !memoryFlagSet && os.Getenv("GOMEMLIMIT") != "" {
 		f.memoryLimitMiB = 0
 	} else if !memoryFlagSet && !f.version {
+		// An underivable cgroup limit is the no-limit case: the default stays
+		// in force and applyMemoryLimit warns why. Only an explicit limit
+		// (the flag, or GOMEMLIMIT read by the runtime) may refuse.
 		limit, err := cgroupMemoryLimitMiB(readFile)
 		if err != nil {
-			return flags{}, fmt.Errorf("derive memory limit: %w", err)
-		}
-		if limit != 0 {
+			f.memoryLimitFallback = err.Error()
+		} else if limit != 0 {
 			f.memoryLimitMiB = limit
 		}
 	}
@@ -592,13 +599,11 @@ func main() {
 		fmt.Println(buildinfo.Version("blockvolume"))
 		return
 	}
-	if f.memoryLimitMiB > 0 {
-		debug.SetMemoryLimit(f.memoryLimitMiB << 20)
-	}
 	if err := logging.Configure(f.logLevel); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(2)
 	}
+	applyMemoryLimit(f, log.Printf)
 	os.Exit(run(f))
 }
 
@@ -938,7 +943,11 @@ func runVolume(f flags, exits *processExit) int {
 				shutCancel()
 			}
 			_ = h.Close()
-			return 1
+			code, reason := durableOpenFatalExit(sErr)
+			if reason != "" {
+				return reportWorkspaceExit(workspaceExit{code: code, reason: reason, detail: "the local store was written by a newer version: run a newer binary"})
+			}
+			return code
 		case durableStartupFaulted:
 			fmt.Fprintln(os.Stderr, "blockvolume: durable recovery failed:", evidence)
 			return waitFaultedDurableRecovery(exits.done, h, status, durableProv, evidence)

@@ -62,6 +62,10 @@ type CommitRequest struct {
 	// (the root and every segment it names): HEAD's CurrentBytes after the
 	// commit, and the named snapshot's size. nil writes neither (unknown).
 	ManifestBytes *uint64
+	// V11: the commit writes a v1.1 HEAD. HEAD is then version 1 whether or
+	// not ManifestBytes is known (an upgraded volume's first commit by change
+	// does not know it).
+	V11 bool
 }
 
 // CommitDelta is a commit by change (cost table K3): HEAD's current root,
@@ -453,18 +457,19 @@ func commitChecked(ctx context.Context, h Head, os ObjectStore, vol string, me H
 	}
 	next, changed, err := h.Commit(me, req.Session, plan.root, req.Position, req.Snapshot, req.Meta, req.State)
 	if err == nil && changed {
-		next = next.withManifestBytes(req.Snapshot, req.ManifestBytes)
+		next = next.withManifestBytes(req.Snapshot, req.ManifestBytes, req.V11)
 	}
 	return next, changed, err
 }
 
 // withManifestBytes records the committed root's manifest size: HEAD's
 // CurrentBytes (nil: unknown, also when an earlier commit knew it), and the
-// size of the snapshot this commit named, written once.
-func (h Head) withManifestBytes(snapshot string, size *uint64) Head {
+// size of the snapshot this commit named, written once. A v1.1 commit (v11)
+// writes HEAD version 1, the size known or not; a size is a v1.1 field.
+func (h Head) withManifestBytes(snapshot string, size *uint64, v11 bool) Head {
 	h = h.clone() // the snapshot map is shared with the HEAD it came from
-	if size != nil && h.Version < HeadVersion1 {
-		h.Version = HeadVersion1 // the sizes are v1.1 fields
+	if (v11 || size != nil) && h.Version < HeadVersion1 {
+		h.Version = HeadVersion1
 	}
 	h.CurrentBytes = cloneSize(size)
 	if s, ok := h.Snapshots[snapshot]; snapshot != "" && ok && s.ManifestBytes == nil {

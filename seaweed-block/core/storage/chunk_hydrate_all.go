@@ -143,7 +143,7 @@ func (l *chunkLayerImpl) HydrateAllAt(ctx context.Context, bytesPerSecond int64)
 			return quit(errChunkLayerClosed)
 		}
 		l.stMu.Lock()
-		changed := l.absentGen[f.idx] != f.gen || l.head.Chunks[f.idx] != f.ref
+		changed := l.absentGen[f.idx] != f.gen || l.headChunk(f.idx) != f.ref
 		ferr := f.err
 		l.stMu.Unlock()
 		switch {
@@ -175,7 +175,7 @@ func (l *chunkLayerImpl) startWalkerFill(lba uint64, release func()) (*chunkHydr
 		release()
 		return nil, errChunkLayerClosed
 	}
-	ref, named := l.head.Chunks[idx]
+	ref, named := l.headRef(idx)
 	if !l.absent[idx] || l.localBlocks[lba] || !named {
 		release()
 		return nil, nil
@@ -238,7 +238,7 @@ func (l *chunkLayerImpl) absentHydratable() int {
 // hydratableBlockLocked returns a block of chunk idx that is not written
 // locally, if HEAD names the chunk. Caller holds stMu.
 func (l *chunkLayerImpl) hydratableBlockLocked(idx uint64) (uint64, bool) {
-	if _, named := l.head.Chunks[idx]; !named {
+	if _, named := l.headRef(idx); !named {
 		return 0, false
 	}
 	first := idx * l.chunkBlocks

@@ -85,7 +85,12 @@ func TestWorkspacePausedGranteeRefusedAtAttach(t *testing.T) {
 	if _, err := p.RenewWorkspaceLease(ctx, "v", "r", 1); err != nil {
 		t.Fatal(err)
 	}
-	oldBarrier := time.Unix(0, p.WorkspaceState("v").Lease.ExpiresAtNS)
+	// The predecessor's deadline (this process's grant, not the record's).
+	oldLease, ok := p.WorkspaceLeaseReply("v")
+	if !ok {
+		t.Fatal("no predecessor lease")
+	}
+	oldBarrier := time.Unix(0, oldLease.ExpiresAtNS)
 
 	fixture := testutil.NewLayoutFixture(t, "v", 64, 4)
 	readHead := func() authority.WorkspaceHead {
@@ -176,7 +181,8 @@ func TestWorkspacePausedGranteeRefusedAtAttach(t *testing.T) {
 		t.Fatalf("grantee lease %+v", lease)
 	}
 	skew := time.Duration(lease.MaxClockSkewNS)
-	grantBarrier := time.Unix(0, lease.ExpiresAtNS).Add(skew)
+	granted, _ := p.WorkspaceLeaseReply("v") // the grantee's deadline after its renewal
+	grantBarrier := time.Unix(0, granted.ExpiresAtNS).Add(skew)
 	forced := authority.WorkspaceMoveRequest{RequestID: "forced", VolumeID: "v", ExpectedReplicaID: "r", TargetReplicaID: "r", ExpectedHost: "new-node", TargetHost: "third-node", ExpectedEpoch: 2,
 		TargetDataAddr: "td", TargetCtrlAddr: "tc", Kind: "forced", Force: true}
 

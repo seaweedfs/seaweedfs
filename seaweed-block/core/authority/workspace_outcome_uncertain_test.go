@@ -73,7 +73,6 @@ func TestWorkspaceUncertaintyPrecedesRequestRefusal(t *testing.T) {
 	ctx := context.Background()
 	disk, _ := newTempStore(t)
 	p, _, _ := forcedLostRangeFixture(t, disk, false)
-	t.Cleanup(p.CloseWorkspaceExtenders)
 	bad := forcedLostRangeReq
 	bad.TargetReplicaID = "other-slot"
 	if _, err := p.MoveWorkspace(ctx, bad, forcedLostRangeHead); err == nil || errors.Is(err, ErrWorkspaceOutcomeUncertain) {
