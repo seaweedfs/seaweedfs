@@ -311,6 +311,9 @@ func TestOpsChunk_AbsentVolume(t *testing.T) {
 	if code, out, _ := runChunk(cliArgs("snapshots", volArgs("volume", v))...); code != chunkExitFailed || chunkErrorOut(t, out).Code != "volume_not_found" {
 		t.Fatalf("snapshots of an absent volume: %d %q", code, out)
 	}
+	if code, out, _ := runChunk(cliArgs("snapshot-delete", volArgs("volume", v), []string{"--name", "daily"})...); code != chunkExitFailed || chunkErrorOut(t, out).Code != "volume_not_found" {
+		t.Fatalf("snapshot-delete by name of an absent volume: %d %q", code, out)
+	}
 	if code, out, _ := runChunk(cliArgs("show", volArgs("volume", v))...); code != 0 || !strings.Contains(out, `"head":null`) {
 		t.Fatalf("show of an absent volume: %d %q", code, out)
 	}

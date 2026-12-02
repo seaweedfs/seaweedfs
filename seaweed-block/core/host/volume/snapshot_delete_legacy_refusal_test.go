@@ -80,6 +80,31 @@ func TestSnapshotDeleteHolderAfterALostLegacyReplyIsANewIntent(t *testing.T) {
 	}
 }
 
+// The holder's delete of a volume whose HEAD is absent refuses with no
+// operation admitted and no cleaning kicked.
+func TestSnapshotDeleteHolderAbsentHeadRefuses(t *testing.T) {
+	ctx := context.Background()
+	filer := &adapterManifestFiler{Filer: chunkstore.NewMemFiler(), blobs: map[string][]byte{}}
+	cat, err := chunkstore.NewBCatalog(filer, filer, "/chunks")
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, _ := layout.NewVolumeID()
+	volume := chunkstore.VolumeRef{Name: "v1", ID: id}
+	provider := &fakeChunkProvider{}
+	control := NewChunkControl(provider, cat, volume)
+	if _, err := control.DeleteSnapshot(ctx, "v1", "daily"); !errors.Is(err, layout.ErrHeadAbsent) {
+		t.Fatalf("the holder's delete with no HEAD: %v; want ErrHeadAbsent", err)
+	}
+	if len(provider.kicks) != 0 {
+		t.Fatalf("the refused delete kicked the cleaning: %v", provider.kicks)
+	}
+	st, _ := cat.Store(volume)
+	if _, found, err := st.ReadSnapshotOperation(ctx, "any", "delete"); err != nil || found {
+		t.Fatalf("an operation was admitted: found %v %v", found, err)
+	}
+}
+
 // emptyImageRoot stores an empty image's root and segments in st and names
 // the root: a snapshot root the delete operation can read.
 func emptyImageRoot(t *testing.T, st *chunkstore.LayoutStore) layout.RootName {
