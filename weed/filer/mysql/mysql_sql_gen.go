@@ -6,6 +6,7 @@ import (
 
 	_ "github.com/go-sql-driver/mysql"
 	"github.com/seaweedfs/seaweedfs/weed/filer/abstract_sql"
+	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
 type SqlGenMysql struct {
@@ -31,35 +32,38 @@ var (
 	_ = abstract_sql.SqlGenerator(&SqlGenMysql{})
 )
 
-func (gen *SqlGenMysql) GetSqlInsert(tableName string) string {
+func (gen *SqlGenMysql) GetSqlInsert(tableName string, key abstract_sql.RowKey, meta []byte) (string, []interface{}) {
 	if gen.UpsertQueryTemplate != "" {
-		return fmt.Sprintf(gen.UpsertQueryTemplate, tableName)
-	} else {
-		return fmt.Sprintf("INSERT INTO `%s` (`dirhash`,`name`,`directory`,`meta`) VALUES(?,?,?,?)", tableName)
+		return fmt.Sprintf(gen.UpsertQueryTemplate, tableName), key.Args(meta)
 	}
+	return fmt.Sprintf("INSERT INTO `%s` (`dirhash`,`name`,`directory`,`meta`) VALUES(?,?,?,?)", tableName), key.Args(meta)
 }
 
-func (gen *SqlGenMysql) GetSqlUpdate(tableName string) string {
-	return fmt.Sprintf("UPDATE `%s` SET `meta` = ? WHERE `dirhash` = ? AND `name` = ? AND `directory` = ?", tableName)
+func (gen *SqlGenMysql) GetSqlUpdate(tableName string, key abstract_sql.RowKey, meta []byte) (string, []interface{}) {
+	return fmt.Sprintf("UPDATE `%s` SET `meta` = ? WHERE `dirhash` = ? AND `name` = ? AND `directory` = ?", tableName), append([]interface{}{meta}, key.Args()...)
 }
 
-func (gen *SqlGenMysql) GetSqlFind(tableName string) string {
-	return fmt.Sprintf("SELECT `meta` FROM `%s` WHERE `dirhash` = ? AND `name` = ? AND `directory` = ?", tableName)
+func (gen *SqlGenMysql) GetSqlFind(tableName string, key abstract_sql.RowKey) (string, []interface{}) {
+	return fmt.Sprintf("SELECT `meta` FROM `%s` WHERE `dirhash` = ? AND `name` = ? AND `directory` = ?", tableName), key.Args()
 }
 
 // GetSqlFindBatch matches each row by equality, which MySQL turns into one
 // primary-key lookup per key.
-func (gen *SqlGenMysql) GetSqlFindBatch(tableName string, count int) string {
-	match := strings.TrimSuffix(strings.Repeat("(`dirhash` = ? AND `name` = ? AND `directory` = ?) OR ", count), " OR ")
-	return fmt.Sprintf("SELECT `dirhash`, `name`, `directory`, `meta` FROM `%s` WHERE %s", tableName, match)
+func (gen *SqlGenMysql) GetSqlFindBatch(tableName string, keys []abstract_sql.RowKey) (string, []interface{}) {
+	match := strings.TrimSuffix(strings.Repeat("(`dirhash` = ? AND `name` = ? AND `directory` = ?) OR ", len(keys)), " OR ")
+	args := make([]interface{}, 0, 3*len(keys))
+	for _, key := range keys {
+		args = append(args, key.Args()...)
+	}
+	return fmt.Sprintf("SELECT `name`, `directory`, `meta` FROM `%s` WHERE %s", tableName, match), args
 }
 
-func (gen *SqlGenMysql) GetSqlDelete(tableName string) string {
-	return fmt.Sprintf("DELETE FROM `%s` WHERE `dirhash` = ? AND `name` = ? AND `directory` = ?", tableName)
+func (gen *SqlGenMysql) GetSqlDelete(tableName string, key abstract_sql.RowKey) (string, []interface{}) {
+	return fmt.Sprintf("DELETE FROM `%s` WHERE `dirhash` = ? AND `name` = ? AND `directory` = ?", tableName), key.Args()
 }
 
-func (gen *SqlGenMysql) GetSqlDeleteFolderChildren(tableName string) string {
-	return fmt.Sprintf("DELETE FROM `%s` WHERE `dirhash` = ? AND `directory` = ?", tableName)
+func (gen *SqlGenMysql) GetSqlDeleteFolderChildren(tableName string, dir string) (string, []interface{}) {
+	return fmt.Sprintf("DELETE FROM `%s` WHERE `dirhash` = ? AND `directory` = ?", tableName), []interface{}{util.HashStringToLong(dir), dir}
 }
 
 // nameExpr forces byte ordering on a non-binary column at the cost of a filesort.
@@ -74,19 +78,21 @@ func (gen *SqlGenMysql) nameExpr() string {
 // not turn a row-value comparison into a range seek. The name keeps the
 // column's own collation (BINARY would filesort every page); the scan promises
 // no lexical order. SQLite overrides this method.
-func (gen *SqlGenMysql) GetSqlScanPage(tableName string, dirhash int64, name string, limit int) (string, []interface{}) {
+func (gen *SqlGenMysql) GetSqlScanPage(tableName string, after abstract_sql.RowKey, limit int) (string, []interface{}) {
 	return fmt.Sprintf("SELECT `dirhash`, `name`, `directory`, `meta` FROM `%s` WHERE `dirhash` > ? OR (`dirhash` = ? AND `name` > ?) ORDER BY `dirhash` ASC, `name` ASC LIMIT ?", tableName),
-		[]interface{}{dirhash, dirhash, name, limit}
+		[]interface{}{after.DirHash, after.DirHash, after.Name, limit}
 }
 
-func (gen *SqlGenMysql) GetSqlListExclusive(tableName string) string {
+func (gen *SqlGenMysql) GetSqlListExclusive(tableName string, dir, startFileName, namePattern string, limit int64) (string, []interface{}) {
 	name := gen.nameExpr()
-	return fmt.Sprintf("SELECT `name`, `meta` FROM `%s` WHERE `dirhash` = ? AND %s > ? AND `directory` = ? AND %s LIKE ? ESCAPE '!' ORDER BY %s ASC LIMIT ?", tableName, name, name, name)
+	return fmt.Sprintf("SELECT `name`, `meta` FROM `%s` WHERE `dirhash` = ? AND %s > ? AND `directory` = ? AND %s LIKE ? ESCAPE '!' ORDER BY %s ASC LIMIT ?", tableName, name, name, name),
+		[]interface{}{util.HashStringToLong(dir), startFileName, dir, namePattern, limit}
 }
 
-func (gen *SqlGenMysql) GetSqlListInclusive(tableName string) string {
+func (gen *SqlGenMysql) GetSqlListInclusive(tableName string, dir, startFileName, namePattern string, limit int64) (string, []interface{}) {
 	name := gen.nameExpr()
-	return fmt.Sprintf("SELECT `name`, `meta` FROM `%s` WHERE `dirhash` = ? AND %s >= ? AND `directory` = ? AND %s LIKE ? ESCAPE '!' ORDER BY %s ASC LIMIT ?", tableName, name, name, name)
+	return fmt.Sprintf("SELECT `name`, `meta` FROM `%s` WHERE `dirhash` = ? AND %s >= ? AND `directory` = ? AND %s LIKE ? ESCAPE '!' ORDER BY %s ASC LIMIT ?", tableName, name, name, name),
+		[]interface{}{util.HashStringToLong(dir), startFileName, dir, namePattern, limit}
 }
 
 func (gen *SqlGenMysql) GetSqlCreateTable(tableName string) string {

@@ -580,14 +580,17 @@ func (f *ambiguousPutFiler) LookupVolume(_ context.Context, req *filer_pb.Lookup
 func newPutTestServer(t *testing.T, filerAddrs ...pb.ServerAddress) *S3ApiServer {
 	t.Helper()
 	dialOption := grpc.WithTransportCredentials(insecure.NewCredentials())
-	return &S3ApiServer{
+	s3a := &S3ApiServer{
 		option: &S3ApiServerOption{
 			Filers:         filerAddrs,
 			GrpcDialOption: dialOption,
 			BucketsPath:    "/buckets",
 		},
-		filerClient: wdclient.NewFilerClient(filerAddrs, dialOption, ""),
+		filerClient:       wdclient.NewFilerClient(filerAddrs, dialOption, ""),
+		bucketConfigCache: NewBucketConfigCache(time.Minute),
 	}
+	s3a.bucketConfigCache.Set("b", &BucketConfig{Name: "b"})
+	return s3a
 }
 
 func putTestObject(t *testing.T, s3a *S3ApiServer) (string, s3err.ErrorCode) {

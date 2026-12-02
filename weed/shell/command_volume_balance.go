@@ -25,6 +25,7 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
+	"google.golang.org/protobuf/proto"
 )
 
 const thresholdVolumeSize = 1.01
@@ -573,11 +574,48 @@ func (c *commandVolumeBalance) planBalance(diskType types.DiskType, nodes []*Nod
 		return nil, nil, 0, volumeSizeLimitMb, false
 	}
 	idealVolumeRatio = float64(selectedVolumeCount) / volumeCapacities
+	if c.byDiskUsage {
+		idealVolumeRatio = idealRatioOfReceivingServers(diskType, nodesWithCapacity, capacityFunc, selectedVolumeCount, volumeCapacities)
+	}
 
 	if c.commandEnv != nil && c.commandEnv.verbose {
 		fmt.Fprintf(os.Stdout, "selected nodes %d, volumes:%d, cap:%d, idealVolumeRatio %f\n", len(nodesWithCapacity), selectedVolumeCount, int64(volumeCapacities), idealVolumeRatio*100)
 	}
 	return nodesWithCapacity, capacityFunc, idealVolumeRatio, volumeSizeLimitMb, true
+}
+
+// idealRatioOfReceivingServers is the ideal ratio of a -byDiskUsage run.
+// planBalanceMove never picks a server without a free volume slot as a target,
+// so such a server below the ideal stays there, and counting its share of the
+// capacity holds the ideal under the level the other servers can reach: the
+// targets' next ratio then exceeds it and no move is planned. These servers are
+// left out until none is below the ideal of the rest; one above it still counts,
+// as a source.
+func idealRatioOfReceivingServers(diskType types.DiskType, nodes []*Node, capacityFunc DensityFunc, usedVolumes uint64, capacity float64) float64 {
+	ideal := float64(usedVolumes) / capacity
+	leftOut := make(map[*Node]bool)
+	for {
+		changed := false
+		for _, n := range nodes {
+			if leftOut[n] || n.hasFreeVolumeSlot(diskType) {
+				continue
+			}
+			// the ratio the ideal is made of: DensityRatio puts a floor under a
+			// server with no whole volume used, which could keep it in
+			nodeCapacity, nodeUsed := capacityFunc(n.info)
+			if nodeCapacity <= 0 || float64(nodeUsed)/nodeCapacity >= ideal {
+				continue
+			}
+			leftOut[n] = true
+			usedVolumes -= nodeUsed
+			capacity -= nodeCapacity
+			changed = true
+		}
+		if !changed || capacity <= 0 {
+			return ideal
+		}
+		ideal = float64(usedVolumes) / capacity
+	}
 }
 
 // planBalanceMove selects one volume move without mutating the topology. The
@@ -902,7 +940,10 @@ func adjustAfterMove(v *master_pb.VolumeInformationMessage, volumeReplicas map[u
 				addDiskFreeBytes(fullDisk, int64(v.Size))
 			}
 			if emptyDisk, found := emptyNode.info.DiskInfos[v.DiskType]; found {
-				emptyDisk.VolumeInfos = append(emptyDisk.VolumeInfos, v)
+				// the target server picks its own disk
+				moved := proto.Clone(v).(*master_pb.VolumeInformationMessage)
+				moved.DiskId = 0
+				emptyDisk.VolumeInfos = append(emptyDisk.VolumeInfos, moved)
 				addVolumeCount(emptyDisk, 1)
 				addDiskFreeBytes(emptyDisk, -int64(v.Size))
 			}

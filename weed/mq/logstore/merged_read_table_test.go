@@ -191,7 +191,7 @@ func TestTieredReadByTimeSkipsLeftoversBelowTheMark(t *testing.T) {
 // A time read with nothing on disk after its position keeps the position, so
 // a reader looping over an empty memory buffer settles instead of rereading
 // everything from time zero again and again.
-func TestTimeReadWithNothingNewKeepsItsPosition(t *testing.T) {
+func TestTieredTimeReadWithNothingNewKeepsItsPosition(t *testing.T) {
 	emptyParquet := func(start log_buffer.MessagePosition, _, _ int64, _ log_buffer.EachLogEntryFuncType) (log_buffer.MessagePosition, bool, error) {
 		return log_buffer.NewMessagePosition(0, -2), false, nil
 	}

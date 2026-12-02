@@ -1,0 +1,94 @@
+package sftpd
+
+import (
+	"io"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/pkg/sftp"
+)
+
+func TestStdioUser(t *testing.T) {
+	u, err := StdioUser("", "alice", 1000, 1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if u.HomeDir != "/" || u.Uid != 1000 || len(u.Permissions["/"]) != 1 || u.Permissions["/"][0] != PermAll {
+		t.Errorf("without a store got %+v, want the whole filer as uid 1000", u)
+	}
+
+	store := filepath.Join(t.TempDir(), "users.json")
+	if err := os.WriteFile(store, []byte(`[{"Username":"alice","HomeDir":"/home/alice","Uid":1001,"Permissions":{"/home/alice":["read"]}}]`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	u, err = StdioUser(store, "alice", 1000, 1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if u.HomeDir != "/home/alice" || u.Uid != 1001 {
+		t.Errorf("with a store got %+v, want the stored account", u)
+	}
+	if _, err := StdioUser(store, "mallory", 1000, 1000); err == nil {
+		t.Error("a user missing from the store got a session")
+	}
+	if _, err := StdioUser(filepath.Join(t.TempDir(), "missing.json"), "alice", 1000, 1000); err == nil {
+		t.Error("a missing store file got a session")
+	}
+}
+
+// An SSH user who cannot read the store is told why, not just refused.
+func TestStdioUserUnreadableStore(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("mode 0 does not deny reads on Windows")
+	}
+	if os.Getuid() == 0 {
+		t.Skip("root reads any file")
+	}
+	store := filepath.Join(t.TempDir(), "users.json")
+	if err := os.WriteFile(store, []byte(`[]`), 0); err != nil {
+		t.Fatal(err)
+	}
+	_, err := StdioUser(store, "alice", 1000, 1000)
+	if err == nil || !strings.Contains(err.Error(), "not readable by alice") {
+		t.Fatalf("unreadable store: err = %v", err)
+	}
+}
+
+type pipeStream struct {
+	io.Reader
+	io.WriteCloser
+}
+
+// A session on a plain stream answers the SFTP handshake and ends cleanly
+// when the client goes away, as sshd's Subsystem pipes do.
+func TestServeStdio(t *testing.T) {
+	clientToServer, fromClient := io.Pipe()
+	toClient, serverToClient := io.Pipe()
+	done := make(chan error, 1)
+	go func() {
+		u, _ := StdioUser("", "alice", 1000, 1000)
+		done <- ServeStdio(&SFTPServiceOptions{Filer: "127.0.0.1:1"}, u, pipeStream{clientToServer, serverToClient})
+	}()
+
+	client, err := sftp.NewClientPipe(toClient, fromClient)
+	if err != nil {
+		t.Fatalf("handshake: %v", err)
+	}
+	if wd, err := client.Getwd(); err != nil || wd != "/" {
+		t.Errorf("Getwd = %q, %v; want /", wd, err)
+	}
+	client.Close()
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("ServeStdio: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("ServeStdio did not return after the client closed")
+	}
+}

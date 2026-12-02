@@ -416,6 +416,9 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 				glog.Errorf("CopyObjectHandler ValidateTags error %s: %v", r.URL, metadataErr)
 				return s3err.ErrInvalidTag
 			}
+			if scCode := s3a.applyBucketDefaultStorageClass(r.Header, dstBucket, updatedMetadata); scCode != s3err.ErrNone {
+				return scCode
+			}
 			// Both ACL keys replace the source's grants on every fresh attempt.
 			applyPutObjectACL(r, &filer_pb.Entry{Extended: updatedMetadata})
 			updatedEntry := cloneProtoEntry(currentEntry)
@@ -552,6 +555,10 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 	if tagErr != nil {
 		glog.Errorf("CopyObjectHandler ValidateTags error %s: %v", r.URL, tagErr)
 		s3err.WriteErrorResponse(w, r, s3err.ErrInvalidTag)
+		return
+	}
+	if errCode := s3a.applyBucketDefaultStorageClass(r.Header, dstBucket, processedMetadata); errCode != s3err.ErrNone {
+		s3err.WriteErrorResponse(w, r, errCode)
 		return
 	}
 

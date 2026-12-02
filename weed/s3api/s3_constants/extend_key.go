@@ -6,6 +6,7 @@ const (
 	ExtAmzAclKey                = "Seaweed-X-Amz-Acl"
 	ExtOwnershipKey             = "Seaweed-X-Amz-Ownership"
 	ExtOwnershipDeletedKey      = "Seaweed-X-Amz-Ownership-Deleted"
+	ExtDefaultStorageClassKey   = "Seaweed-X-Amz-Default-Storage-Class"
 	ExtPublicAccessBlockKey     = "Seaweed-X-Amz-Public-Access-Block"
 	ExtVersioningKey            = "Seaweed-X-Amz-Versioning"
 	ExtVersionIdKey             = "Seaweed-X-Amz-Version-Id"

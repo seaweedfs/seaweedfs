@@ -36,9 +36,9 @@ type sqliteSqlGen struct {
 	*mysql.SqlGenMysql
 }
 
-func (gen sqliteSqlGen) GetSqlScanPage(tableName string, dirhash int64, name string, limit int) (string, []interface{}) {
+func (gen sqliteSqlGen) GetSqlScanPage(tableName string, after abstract_sql.RowKey, limit int) (string, []interface{}) {
 	return fmt.Sprintf("SELECT `dirhash`, `name`, `directory`, `meta` FROM `%s` WHERE (`dirhash`, `name`) > (?, ?) ORDER BY `dirhash` ASC, `name` ASC LIMIT ?", tableName),
-		[]interface{}{dirhash, name, limit}
+		[]interface{}{after.DirHash, after.Name, limit}
 }
 
 // ScanEntries offers the snapshot scan only in WAL mode: with a rollback

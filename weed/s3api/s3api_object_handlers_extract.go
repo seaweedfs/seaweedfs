@@ -249,6 +249,11 @@ func (s3a *S3ApiServer) extractZipObject(w http.ResponseWriter, r *http.Request,
 			result.Errors = append(result.Errors, memberKey+": "+s3err.GetAPIError(authCode).Code)
 			return
 		}
+		storageClass, scCode := s3a.objectStorageClass(r.Header, bucket)
+		if scCode != s3err.ErrNone {
+			result.Errors = append(result.Errors, memberKey+": "+s3err.GetAPIError(scCode).Code)
+			return
+		}
 		dirPath := s3a.toFilerPath(bucket, memberKey)
 		dirName, entryName := path.Dir(dirPath), path.Base(dirPath)
 		// mkdir replaces an existing marker outright, so a lock recorded on the
@@ -272,6 +277,12 @@ func (s3a *S3ApiServer) extractZipObject(w http.ResponseWriter, r *http.Request,
 		}, func() s3err.ErrorCode {
 			mkErr := s3a.mkdir(dirName, entryName, func(entry *filer_pb.Entry) {
 				entry.Attributes.Mime = s3_constants.FolderMimeType
+				if storageClass != "" {
+					if entry.Extended == nil {
+						entry.Extended = make(map[string][]byte)
+					}
+					entry.Extended[s3_constants.AmzStorageClass] = []byte(storageClass)
+				}
 				s3a.setObjectOwnerFromRequest(r, bucket, entry)
 				applyPutObjectACL(r, entry)
 				if lockErr := s3a.extractObjectLockMetadataFromRequest(r, entry); lockErr != nil {

@@ -542,6 +542,37 @@ func TestNewTopicPublisherStopsWhenItsContextEnds(t *testing.T) {
 	}
 }
 
+func TestNewTopicPublisherStopsWhenItsContextEndsDuringConfigure(t *testing.T) {
+	fb := startFakeBroker(t, &fakeBroker{stallConfigure: true})
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	_, err := NewTopicPublisher(ctx, &PublisherConfiguration{
+		Topic:          topic.NewTopic("test", t.Name()),
+		PartitionCount: 1,
+		Brokers:        []string{fb.addr},
+		PublisherName:  "test",
+	})
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("NewTopicPublisher = %v, want context.DeadlineExceeded", err)
+	}
+}
+
+func TestNewTopicPublisherNamesTheBrokerThatFailedConfigure(t *testing.T) {
+	saved := configureTopicTimeout
+	configureTopicTimeout = 100 * time.Millisecond
+	t.Cleanup(func() { configureTopicTimeout = saved })
+	hung := startFakeBroker(t, &fakeBroker{stallConfigure: true})
+	_, err := NewTopicPublisher(context.Background(), &PublisherConfiguration{
+		Topic:          topic.NewTopic("test", t.Name()),
+		PartitionCount: 1,
+		Brokers:        []string{hung.addr},
+		PublisherName:  "test",
+	})
+	if err == nil || !strings.Contains(err.Error(), hung.addr) {
+		t.Fatalf("NewTopicPublisher = %v, want an error naming %s", err, hung.addr)
+	}
+}
+
 func TestNewTopicPublisherMovesPastABrokerThatHangsOnConfigure(t *testing.T) {
 	saved := configureTopicTimeout
 	configureTopicTimeout = 100 * time.Millisecond
