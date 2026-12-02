@@ -65,12 +65,12 @@ func chunkReadBound() time.Duration { return min(2*time.Second, chunkRequestBoun
 // stopped guest I/O until it settles the detach in the background; the line
 // says so, and a repeat answers from the settled HEAD. A timeout within the
 // bound sends exactly one request, as before.
-func chunkPostLoop(name, statusAddr, route string, timeout time.Duration, body map[string]any, stdout, stderr io.Writer) int {
+func chunkPostLoop(name, statusAddr, route string, timeout time.Duration, body map[string]any, stdout, stderr io.Writer, admission ...*snapshotCLIAdmission) int {
 	if timeout <= 0 { // INV-CLI-CHUNK-LOOP-001: a non-positive --timeout is refused, never sent as the server's default
 		return chunkFail(name, stdout, stderr, ops.VolumeStatusExitInvalid, codeBadRequestCLI, "--timeout must be positive", false)
 	}
 	if timeout <= chunkRequestBound {
-		return chunkPost(name, statusAddr, route, timeout, body, stdout, stderr)
+		return chunkPost(name, statusAddr, route, timeout, body, stdout, stderr, admission...)
 	}
 	deadline := time.Now().Add(timeout)
 	cushion := chunkCushion()
@@ -106,7 +106,7 @@ func chunkPostLoop(name, statusAddr, route string, timeout time.Duration, body m
 		sent := time.Now()
 		var out, errb bytes.Buffer
 		// the client's wait never reaches past the deadline, however late after computing per the request is sent
-		code := chunkPostUntil(name, statusAddr, route, per, minTime(deadline, sent.Add(per+cushion)), body, &out, &errb)
+		code := chunkPostUntil(name, statusAddr, route, per, minTime(deadline, sent.Add(per+cushion)), body, &out, &errb, admission...)
 		var e chunkErrBody
 		// repeated only after a retryable or outcome_unknown answer (INV-CLI-CHUNK-LOOP-001)
 		retry := code != ops.VolumeStatusExitOK && json.Unmarshal(out.Bytes(), &e) == nil && e.Code != "" &&

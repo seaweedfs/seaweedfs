@@ -478,10 +478,32 @@ sw-block ops chunk snapshots       --master MASTER --volume v1 --chunk-filer FIL
 sw-block ops chunk snapshot-delete --master MASTER --volume v1 --chunk-filer FILER --name s1
 ```
 
+For a v1.1 HEAD, the name-only `snapshot-delete` command and holder API refuse
+with `snapshot_delete_requires_operation` (non-retryable). They cannot distinguish
+a retry of a lost delete reply from deleting a same-name replacement. A v1.1
+delete requires its own retained operation and captured snapshot identity:
+
+```bash
+sw-block ops chunk snapshot-delete --master MASTER --volume v1 --chunk-filer FILER --name s1 --request-id delete-s1-1
+```
+
+Keep the printed request ID and repeat it after an interrupted or lost answer.
+The original delete outcome is replayed even if the name has been recreated;
+the replacement is not removed. `--no-wait` persists admission only; a later CLI
+invocation with the same ID and without `--no-wait` executes or resumes it.
+The CLI is the offline executor: no daemon continues a no-wait delete. Success
+means the logical unlink and durable reclamation intent committed; physical
+reclamation continues independently. A legacy snapshot must first be stamped by
+the first v1.1 HEAD write by a v1.1 holder (a cut or snapshot commit stamps
+every legacy entry in that write); `snapshot_generation_unavailable` is retryable and does not delete.
+The name-only example above applies to legacy v1.0 HEADs.
+
 `snapshots` answers a JSON array with one entry per published snapshot, in name
 order: `[{"name":"s1","root":"<64 hex>"}]`. An entry also lists
 `"dependents":["v2-<id8>"]` while restore targets depend on that snapshot. An
-entry has no state or cut position: a listed snapshot is published. Each delete
+entry has no state or cut position: a listed snapshot is published. An operation-based
+delete returns `{"volume_id":"<full layout id>","name":"s1","gen":G}`, where G identifies
+the admitted snapshot incarnation. A legacy name-only delete
 answers `{"volume":"v1-<id8>","name":"s1","state":"absent"}`. Here `v1-<id8>` is
 the volume's store directory: its name and the first 8 hex digits of its layout id.
 A delete is one conditional update of HEAD. If another change of HEAD (the
@@ -537,6 +559,17 @@ it then completes. In this release the delete waits for that time
 (`TestNeverStartedLineIsDeletableWithoutARevoke`).
 
 ## Snapshot names and retries
+
+For v1.1, create and delete use separate operation IDs. An operation is
+idempotent for the volume's most recent 4096 snapshot operations; a stalled
+operation is kept until it settles. Repeating a retained create answers its
+original outcome even after deletion. A delete targets the exact snapshot
+incarnation captured at admission and never changes the create's outcome.
+When only pending or stalled operations fill the index, a new admission refuses
+retryably rather than retiring one. Keep the printed ID; observation or retry
+must not generate a new one.
+
+The following name-reservation rules describe legacy v1.0 HEADs:
 
 A snapshot request first takes its name, then publishes the snapshot. Three rules
 follow from that order:

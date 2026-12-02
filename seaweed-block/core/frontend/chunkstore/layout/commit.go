@@ -161,7 +161,20 @@ func (h Head) Commit(me HolderID, session string, root RootName, position uint64
 			if err := meta.check(snapshot); err != nil {
 				return Head{}, false, err
 			}
-			next.Snapshots[snapshot] = Snapshot{Root: root, Position: position, Meta: meta.clone()}
+			meta = meta.clone()
+			if meta.Operation != nil {
+				meta.Operation.Generation = h.Gen + 1
+				meta.Operation.Epoch = h.Epoch
+				next.Version = 1
+			}
+			var publishingGen uint64
+			if next.Version == HeadVersion1 {
+				if h.Gen == ^uint64(0) {
+					return Head{}, false, ErrHeadGenerationExhausted
+				}
+				publishingGen = h.Gen + 1
+			}
+			next.Snapshots[snapshot] = Snapshot{Root: root, Position: position, Gen: publishingGen, Meta: meta}
 		}
 	}
 	rn := root
@@ -547,6 +560,10 @@ func allOwnedBySession(ctx context.Context, os ObjectStore, rels []string, sessi
 }
 
 func (m SnapshotMeta) clone() SnapshotMeta {
+	if m.Operation != nil {
+		copy := *m.Operation
+		m.Operation = &copy
+	}
 	if m.Labels != nil {
 		l := make(map[string]string, len(m.Labels))
 		for k, v := range m.Labels {

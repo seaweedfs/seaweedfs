@@ -9,6 +9,9 @@ package volume
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -18,6 +21,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore"
@@ -249,15 +253,27 @@ func (s *StatusServer) EnableChunkControlEndpoint() {
 // called before or after Start (blockvolume binds the listener before the
 // durable provider exists).
 func (s *StatusServer) SetChunkControl(c ChunkControl) {
+	s.chunkOwnerMu.Lock()
+	defer s.chunkOwnerMu.Unlock()
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	old, _ := s.chunkControl.(*chunkControl)
+	s.mu.Unlock()
+	next, _ := c.(*chunkControl)
+	if old != nil && old != next {
+		_ = old.closeSnapshotOperations(context.Background())
+	}
+	if s.chunkStopping && next != nil {
+		_ = next.closeSnapshotOperations(context.Background())
+	}
+	s.mu.Lock()
 	s.chunkControl = c
+	s.mu.Unlock()
 }
-
 func (s *StatusServer) chunkMux() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/chunk/cut", s.handleChunkCut)
 	mux.HandleFunc("/chunk/snapshot", s.handleChunkSnapshot)
+	mux.HandleFunc("/chunk/operations", s.handleSnapshotOperationStatus)
 	mux.HandleFunc("/chunk/snapshots", s.handleChunkSnapshots)
 	mux.HandleFunc("/chunk/snapshot/delete", s.handleChunkSnapshotDelete)
 	mux.HandleFunc("/chunk/schedule/now", s.handleChunkScheduleNow)
@@ -312,6 +328,22 @@ func writeChunkFailure(w http.ResponseWriter, err error) {
 // attempt was also refused or the re-read failed on the remote; otherwise
 // a refused capture reports why it was refused.
 func chunkErrorCode(err error) (int, string, bool) {
+	if errors.Is(err, chunkstore.ErrSnapshotOperationRetired) {
+		return http.StatusGone, "operation_retired", false
+	}
+	if errors.Is(err, chunkstore.ErrSnapshotOperationIncomplete) {
+		return http.StatusServiceUnavailable, "operation_incomplete", true
+	}
+	if errors.Is(err, chunkstore.ErrSnapshotOperationIntent) {
+		return http.StatusConflict, "operation_conflict", false
+	}
+	if errors.Is(err, chunkstore.ErrSnapshotOperationOwner) {
+		return http.StatusConflict, codeHeadConflict, true
+	}
+	var remembered *snapshotOperationRefusal
+	if errors.As(err, &remembered) {
+		return remembered.status, remembered.code, false
+	}
 	var ce *chunkstore.CatalogError
 	var pass *storage.ErrUpgradePassInProgress
 	switch {
@@ -330,6 +362,8 @@ func chunkErrorCode(err error) (int, string, bool) {
 	case errors.Is(err, durable.ErrDetachOutcomeUnknown):
 		// Before any cause: the detach may still have landed; I/O stays stopped.
 		return http.StatusServiceUnavailable, chunkstore.CodeOutcomeUnknown, true
+	case errors.Is(err, layout.ErrSnapshotDeleteNeedsOperation):
+		return http.StatusConflict, "snapshot_delete_requires_operation", false
 	case errors.Is(err, layout.ErrGeometryMismatch):
 		return http.StatusConflict, chunkstore.CodeGeometryMismatch, false
 	case errors.Is(err, layout.ErrTooManySnapshots):
@@ -527,6 +561,18 @@ func (s *StatusServer) handleChunkSnapshot(w http.ResponseWriter, r *http.Reques
 	}
 	ctx, cancel := chunkContext(r, req.TimeoutMs)
 	defer cancel()
+	if strings.EqualFold(strings.TrimSpace(r.Header.Get("Prefer")), "respond-async") {
+		if async, ok := ctl.(snapshotOperationExecutor); ok {
+			op, err := async.startSnapshotOperation(ctx, req.VolumeID, ChunkSnapshotRequest{Name: req.Name, RequestID: req.RequestID, Labels: req.Labels, Consistency: req.Consistency, ExpiresAtNs: req.ExpiresAtNs, Class: req.Class})
+			if err != nil {
+				writeChunkFailure(w, err)
+				return
+			}
+			w.Header().Set("Location", snapshotOperationLocation(req.VolumeID, op))
+			writeChunkJSON(w, http.StatusAccepted, snapshotOperationPublicAnswer(req.VolumeID, op))
+			return
+		}
+	}
 	info, err := ctl.Snapshot(ctx, req.VolumeID, ChunkSnapshotRequest{Name: req.Name, RequestID: req.RequestID,
 		Labels: req.Labels, Consistency: req.Consistency, ExpiresAtNs: req.ExpiresAtNs, Class: req.Class})
 	if err != nil {
@@ -701,14 +747,25 @@ type ChunkProvider interface {
 var errFrozenDetachUnsupported = errors.New("frozen detach unsupported by provider")
 
 type chunkControl struct {
-	p      ChunkProvider
-	cat    *chunkstore.BCatalog
-	volume chunkstore.VolumeRef
+	p                        ChunkProvider
+	cat                      *chunkstore.BCatalog
+	volume                   chunkstore.VolumeRef
+	opMu                     sync.Mutex
+	opQueue                  chan snapshotOperationJob
+	opStarted                bool
+	opLoopDone               bool
+	opAdmissions             int
+	opCtx                    context.Context
+	opCancel                 context.CancelFunc
+	opJobs                   map[string]struct{}
+	opClosed, opJoinedClosed bool
+	opJoined                 chan struct{}
 }
 
 // NewChunkControl binds catalog operations to the master's immutable volume identity.
 func NewChunkControl(p ChunkProvider, cat *chunkstore.BCatalog, volume chunkstore.VolumeRef) ChunkControl {
-	return &chunkControl{p: p, cat: cat, volume: volume}
+	ctx, cancel := context.WithCancel(context.Background())
+	return &chunkControl{p: p, cat: cat, volume: volume, opCtx: ctx, opCancel: cancel, opJobs: map[string]struct{}{}, opJoined: make(chan struct{}), opQueue: make(chan snapshotOperationJob, snapshotOperationQueueLimit)}
 }
 
 func (c *chunkControl) catalogVolume(name string) (chunkstore.VolumeRef, error) {
@@ -730,6 +787,41 @@ func (c *chunkControl) Cut(ctx context.Context, volumeID string, minLSN uint64) 
 // Snapshot belongs to the data path: its commit names the snapshot in HEAD.
 // The control never records a second catalog entry after an ordinary cut.
 func (c *chunkControl) Snapshot(ctx context.Context, volumeID string, req ChunkSnapshotRequest) (chunkstore.SnapshotInfo, error) {
+	c.opMu.Lock()
+	if c.opClosed {
+		c.opMu.Unlock()
+		return chunkstore.SnapshotInfo{}, storage.ErrChunkLayerClosed
+	}
+	_, duplicate := c.opJobs[req.RequestID]
+	duplicate = duplicate && req.RequestID != ""
+	if !duplicate && req.RequestID != "" {
+		if len(c.opJobs)+c.opAdmissions >= snapshotOperationQueueLimit {
+			c.opMu.Unlock()
+			return chunkstore.SnapshotInfo{}, &chunkstore.CatalogError{Code: "operation_capacity", Message: "snapshot operation queue is full; retry the same request ID", Retryable: true}
+		}
+		c.opJobs[req.RequestID] = struct{}{}
+	}
+	c.opAdmissions++
+	c.opMu.Unlock()
+	ctx, cancel := context.WithCancel(ctx)
+	stopRoot := context.AfterFunc(c.opCtx, cancel)
+	defer func() {
+		stopRoot()
+		cancel()
+		c.opMu.Lock()
+		if !duplicate && req.RequestID != "" {
+			delete(c.opJobs, req.RequestID)
+		}
+		c.opAdmissions--
+		c.maybeJoinSnapshotOperationsLocked()
+		c.opMu.Unlock()
+	}()
+	if duplicate {
+		return c.snapshotOperationInFlight(ctx, volumeID, req)
+	}
+	return c.snapshotOperationAttempt(ctx, volumeID, req, nil)
+}
+func (c *chunkControl) snapshotOperationAttempt(ctx context.Context, volumeID string, req ChunkSnapshotRequest, expected *chunkstore.SnapshotOperation) (chunkstore.SnapshotInfo, error) {
 	if _, err := c.catalogVolume(volumeID); err != nil {
 		return chunkstore.SnapshotInfo{}, err
 	}
@@ -745,16 +837,151 @@ func (c *chunkControl) Snapshot(ctx context.Context, volumeID string, req ChunkS
 	if !ok {
 		return chunkstore.SnapshotInfo{}, errors.New("chunk snapshot data path is not configured")
 	}
-	// Sample once for this capture. The provider carries this value unchanged in
-	// CommitRequest.Meta; a replay returns the facts already recorded in HEAD.
+	var op chunkstore.SnapshotOperation
+	var store *chunkstore.LayoutStore
+	if req.RequestID != "" {
+		var err error
+		store, err = c.cat.Store(c.volume)
+		if err != nil {
+			return chunkstore.SnapshotInfo{}, err
+		}
+		fingerprint, err := snapshotOperationFingerprint(req)
+		if err != nil {
+			return chunkstore.SnapshotInfo{}, err
+		}
+		_, present, headErr := c.cat.ReadHead(ctx, c.volume)
+		if headErr != nil {
+			return chunkstore.SnapshotInfo{}, headErr
+		}
+		if !present {
+			return chunkstore.SnapshotInfo{}, layout.ErrHeadAbsent
+		}
+		if expected == nil {
+			op, _, err = store.CreateSnapshotOperation(ctx, req.RequestID, "create", req.Name, fingerprint)
+		} else {
+			// A queued job owns an issued handle, not permission to admit its ID
+			// again after retirement. Missing receipt files remain retryable.
+			op, err = store.ReadSnapshotOperationHandle(ctx, expected.ID, expected.Verb, expected.Instance, expected.Sequence)
+		}
+		if err != nil {
+			return chunkstore.SnapshotInfo{}, err
+		}
+		if op.Name != req.Name || op.Fingerprint != fingerprint {
+			return chunkstore.SnapshotInfo{}, chunkstore.ErrSnapshotOperationIntent
+		}
+		if expected != nil && (op.Sequence != expected.Sequence || op.Instance != expected.Instance || (op.State != "succeeded" && op.State != "refused" && (op.Owner != expected.Owner || op.Revision != expected.Revision))) {
+			return chunkstore.SnapshotInfo{}, chunkstore.ErrSnapshotOperationOwner
+		}
+		if op.State != "succeeded" && op.State != "refused" {
+			// Defence (c): resolve a previous publication before re-admitting work.
+			h, found, readErr := c.cat.ReadHead(ctx, c.volume)
+			if readErr != nil {
+				return chunkstore.SnapshotInfo{}, readErr
+			}
+			if found {
+				for name, sn := range h.Snapshots {
+					if sn.Meta.Operation != nil && sn.Meta.Operation.Instance == op.Instance {
+						op, err = store.SettleSnapshotOperationFromHead(ctx, h, name, op.Owner)
+						if err != nil {
+							return chunkstore.SnapshotInfo{}, err
+						}
+						break
+					}
+				}
+			}
+		}
+		if op.State != "succeeded" && op.State != "refused" {
+			h, found, readErr := c.cat.ReadHead(ctx, c.volume)
+			if readErr != nil {
+				return chunkstore.SnapshotInfo{}, readErr
+			}
+			if !found {
+				return chunkstore.SnapshotInfo{}, layout.ErrHeadAbsent
+			}
+			if sn, named := h.Snapshots[req.Name]; named && (sn.Meta.Operation == nil || sn.Meta.Operation.Instance != op.Instance) {
+				op, err = store.AdvanceSnapshotOperation(ctx, op, "refused", nil, "snapshot_exists", chunkstore.SnapshotOperationFailure{Status: http.StatusConflict, Message: "snapshot name already belongs to another operation"})
+				if err != nil {
+					return chunkstore.SnapshotInfo{}, err
+				}
+			}
+		}
+		if op.State == "succeeded" {
+			var result chunkstore.SnapshotInfo
+			if err := json.Unmarshal(op.Result, &result); err != nil {
+				return result, err
+			}
+			return result, nil
+		}
+		if op.State == "refused" {
+			return chunkstore.SnapshotInfo{}, &snapshotOperationRefusal{status: op.ErrorStatus, code: op.ErrorCode, message: op.ErrorMessage}
+		}
+		if op.State == "accepted" || op.State == "stalled" || op.State == "running" && expected != nil {
+			op, err = store.AdvanceSnapshotOperation(ctx, op, "running", nil, "")
+			if err != nil {
+				return chunkstore.SnapshotInfo{}, err
+			}
+		}
+	}
 	meta := layout.SnapshotMeta{CreatedNs: time.Now().UnixNano(), Class: req.Class, ExpiresNs: req.ExpiresAtNs, Labels: maps.Clone(req.Labels)}
+	if store != nil {
+		meta.Operation = &layout.SnapshotOperationBinding{ID: op.ID, Instance: op.Instance, Owner: op.Owner, Sequence: op.Sequence, Fingerprint: op.Fingerprint}
+	}
 	h, err := p.SnapshotVolume(hostlimit.WithClass(ctx, hostlimit.Urgent), volumeID, req.Name, meta)
 	if err != nil {
+		if store != nil {
+			// Request cancellation stops work, not the durable outcome record. This
+			// joined, bounded cleanup writes only its own receipt, never HEAD.
+			cleanup, stop := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+			// A provider failure is not proof that its HEAD publication did not
+			// apply. Only the pre-execution checks above may record refusal.
+			// First honor a terminal outcome another observer already settled.
+			current, readErr := store.ReadSnapshotOperationHandle(cleanup, op.ID, op.Verb, op.Instance, op.Sequence)
+			if readErr != nil {
+				stop()
+				return chunkstore.SnapshotInfo{}, errors.Join(err, readErr)
+			}
+			if result, terminalErr, terminal := snapshotOperationTerminalAnswer(current); terminal {
+				stop()
+				return result, terminalErr
+			}
+			_, code, _ := chunkErrorCode(err)
+			if code == codeFenced || code == codeEpochStale || code == codeNotPrimary {
+				// A displaced worker may observe a receipt, but cannot mutate it.
+				stop()
+				return chunkstore.SnapshotInfo{}, err
+			}
+			_, writeErr := store.AdvanceSnapshotOperation(cleanup, op, "stalled", nil, "")
+			if errors.Is(writeErr, chunkstore.ErrSnapshotOperationOwner) || errors.Is(writeErr, chunkstore.ErrSnapshotOperationTerminal) {
+				current, readErr := store.ReadSnapshotOperationHandle(cleanup, op.ID, op.Verb, op.Instance, op.Sequence)
+				stop()
+				if readErr != nil {
+					return chunkstore.SnapshotInfo{}, errors.Join(err, readErr)
+				}
+				if result, terminalErr, terminal := snapshotOperationTerminalAnswer(current); terminal {
+					return result, terminalErr
+				}
+				return chunkstore.SnapshotInfo{}, chunkstore.ErrSnapshotOperationOwner
+			}
+			stop()
+			if writeErr != nil {
+				return chunkstore.SnapshotInfo{}, errors.Join(err, writeErr)
+			}
+		}
 		return chunkstore.SnapshotInfo{}, err
+	}
+	if store != nil {
+		settled, err := store.SettleSnapshotOperationFromHead(ctx, h, req.Name, op.Owner)
+		if err != nil {
+			return chunkstore.SnapshotInfo{}, err
+		}
+		var result chunkstore.SnapshotInfo
+		if err = json.Unmarshal(settled.Result, &result); err != nil {
+			return result, err
+		}
+		return result, nil
 	}
 	return chunkstore.SnapshotInfoFromHead(volumeID, req.Name, h), nil
 }
-
 func (c *chunkControl) ListSnapshots(ctx context.Context, volumeID string, opts chunkstore.ListOptions) ([]chunkstore.SnapshotInfo, string, error) {
 	v, err := c.catalogVolume(volumeID)
 	if err != nil {
@@ -787,12 +1014,33 @@ func (c *chunkControl) ListSnapshots(ctx context.Context, volumeID string, opts 
 	return out, next, nil
 }
 
+// DeleteSnapshot deletes volumeID's snapshot name, routed on the HEAD's
+// version as the CLI routes it (chunkstore.SnapshotDeleteByNameIsV10):
+// v1.0's name-only delete on a version-0 HEAD, at any format level; an
+// operation delete of the incarnation the name holds now on a version-1
+// HEAD, under an id made for this request (a new request is a new intent;
+// the operation keeps its incarnation across its own resumes). Its HEAD
+// writes run at the holder's assigned format level.
 func (c *chunkControl) DeleteSnapshot(ctx context.Context, volumeID, name string) (string, error) {
 	v, err := c.catalogVolume(volumeID)
 	if err != nil {
 		return "", err
 	}
-	_, err = c.cat.DeleteSnapshot(ctx, v, name)
+	st, err := c.cat.Store(v)
+	if err != nil {
+		return "", err
+	}
+	h, found, err := st.ReadHead(ctx)
+	if err != nil {
+		return "", err
+	}
+	level := c.formatLevel()
+	ctx = layout.WithFormatLevel(ctx, level)
+	if chunkstore.SnapshotDeleteByNameIsV10(h, found) {
+		_, err = c.cat.DeleteSnapshot(ctx, v, name)
+	} else {
+		err = c.deleteSnapshotOperation(ctx, volumeID, v, st, name)
+	}
 	if err != nil {
 		return "", err
 	}
@@ -801,6 +1049,74 @@ func (c *chunkControl) DeleteSnapshot(ctx context.Context, volumeID, name string
 	c.p.KickMaintenance(volumeID)
 	return "deleted", nil
 }
+
+// deleteSnapshotOperation admits one delete operation for name and runs it.
+// A run that finds the previous delete's intent not yet consumed (busy) or
+// HEAD moved leaves the operation resumable: the holder kicks its cleaning
+// and resumes the same operation, within holderDeleteResume, so its own
+// request never leaves it stalled.
+func (c *chunkControl) deleteSnapshotOperation(ctx context.Context, volumeID string, v chunkstore.VolumeRef, st *chunkstore.LayoutStore, name string) error {
+	id, err := newHolderDeleteID()
+	if err != nil {
+		return err
+	}
+	op, err := st.AdmitSnapshotDeleteOperation(ctx, id, name, chunkstore.SnapshotDeleteTarget(st, name, 0))
+	if err != nil {
+		return err
+	}
+	end := time.Now().Add(holderDeleteResume)
+	for {
+		if op.State == "refused" {
+			return &chunkstore.CatalogError{Code: op.ErrorCode, Message: op.ErrorMessage}
+		}
+		answer, runErr := c.cat.RunSnapshotDeleteOperation(ctx, v, op, nil)
+		switch {
+		case runErr == nil && answer.State == "succeeded":
+			return nil
+		case runErr == nil && answer.State == "refused":
+			return &chunkstore.CatalogError{Code: answer.ErrorCode, Message: answer.ErrorMessage}
+		case runErr != nil && !errors.Is(runErr, layout.ErrBusy) && !errors.Is(runErr, layout.ErrPrecondition):
+			return runErr
+		case time.Now().After(end):
+			if runErr == nil {
+				runErr = &chunkstore.CatalogError{Code: "no_progress", Message: "snapshot delete operation has not settled", Retryable: true}
+			}
+			return runErr
+		}
+		c.p.KickMaintenance(volumeID)
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(100 * time.Millisecond):
+		}
+		if op, err = st.ReadSnapshotOperationHandle(ctx, op.ID, op.Verb, op.Instance, op.Sequence); err != nil {
+			return err
+		}
+	}
+}
+
+// formatLevel is the holder's assigned cluster format level, from a
+// provider that reports it; 0 (fail closed) from one that does not.
+func (c *chunkControl) formatLevel() uint8 {
+	if l, ok := c.p.(interface{ FormatLevel() uint8 }); ok {
+		return l.FormatLevel()
+	}
+	return 0
+}
+
+// newHolderDeleteID is a fresh operation id for one holder delete request
+// (a test replaces it).
+var newHolderDeleteID = func() (string, error) {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", err
+	}
+	return "holder-" + hex.EncodeToString(b[:]), nil
+}
+
+// holderDeleteResume bounds how long the holder resumes one delete
+// operation that found the previous intent unconsumed or HEAD moved.
+const holderDeleteResume = 30 * time.Second
 
 func (c *chunkControl) ScheduleSnapshotNow(volumeID string) bool {
 	if _, err := c.catalogVolume(volumeID); err != nil {
@@ -875,4 +1191,29 @@ func chunkDetachResponse(volumeID string, r storage.ChunkCutResult, last uint64,
 		response.Precopy = &r.Precopy
 	}
 	return response, nil
+}
+
+type snapshotOperationRefusal struct {
+	status        int
+	code, message string
+	cause         error
+}
+
+func (e *snapshotOperationRefusal) Error() string { return e.message }
+func (e *snapshotOperationRefusal) Unwrap() error { return e.cause }
+
+func snapshotOperationFingerprint(req ChunkSnapshotRequest) (string, error) {
+	req.RequestID = ""
+	if len(req.Labels) == 0 {
+		req.Labels = nil
+	}
+	if req.Consistency == "" {
+		req.Consistency = "crash"
+	}
+	raw, err := json.Marshal(req)
+	if err != nil {
+		return "", err
+	}
+	fingerprint := sha256.Sum256(raw)
+	return hex.EncodeToString(fingerprint[:]), nil
 }

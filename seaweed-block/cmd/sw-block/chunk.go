@@ -137,13 +137,13 @@ var chunkRequestBound = chunkstore.DefaultOpDeadline
 
 // chunkPost sends one /chunk/* request and relays the outcome. The server
 // bounds the operation by timeoutMs; the client waits a little longer.
-func chunkPost(name, statusAddr, route string, timeout time.Duration, body map[string]any, stdout, stderr io.Writer) int {
-	return chunkPostUntil(name, statusAddr, route, timeout, time.Now().Add(timeout+5*time.Second), body, stdout, stderr)
+func chunkPost(name, statusAddr, route string, timeout time.Duration, body map[string]any, stdout, stderr io.Writer, admission ...*snapshotCLIAdmission) int {
+	return chunkPostUntil(name, statusAddr, route, timeout, time.Now().Add(timeout+5*time.Second), body, stdout, stderr, admission...)
 }
 
 // chunkPostUntil is chunkPost with the client's wait for the answer ending at
 // waitUntil (chunkPostLoop keeps it inside the command's own --timeout).
-func chunkPostUntil(name, statusAddr, route string, timeout time.Duration, waitUntil time.Time, body map[string]any, stdout, stderr io.Writer) int {
+func chunkPostUntil(name, statusAddr, route string, timeout time.Duration, waitUntil time.Time, body map[string]any, stdout, stderr io.Writer, admission ...*snapshotCLIAdmission) int {
 	base := statusAddr
 	if !strings.Contains(base, "://") {
 		base = "http://" + base
@@ -160,6 +160,9 @@ func chunkPostUntil(name, statusAddr, route string, timeout time.Duration, waitU
 		return chunkFail(name, stdout, stderr, ops.VolumeStatusExitInvalid, codeBadRequestCLI, err.Error(), false)
 	}
 	req.Header.Set("Content-Type", "application/json")
+	if len(admission) == 1 && admission[0] != nil {
+		req.Header.Set("Prefer", "respond-async")
+	}
 	resp, err := chunkHTTPClient.Do(req)
 	if err != nil {
 		return chunkFail(name, stdout, stderr, chunkExitFailed, codeUnavailableCLI, "blockvolume not reachable: "+err.Error(), true)
@@ -174,6 +177,16 @@ func chunkPostUntil(name, statusAddr, route string, timeout time.Duration, waitU
 		// happened, and its result is what would be lost.
 		return chunkFail(name, stdout, stderr, chunkExitFailed, codeInternalCLI,
 			fmt.Sprintf("HTTP %d response exceeds %d bytes; not relaying a truncated body", resp.StatusCode, chunkResponseLimit), false)
+	}
+	if resp.StatusCode == http.StatusAccepted && len(admission) == 1 && admission[0] != nil {
+		a := admission[0]
+		if err := json.Unmarshal(out, &a.Answer); err != nil || a.Answer.ID != body["requestID"] || resp.Header.Get("Location") == "" {
+			return chunkFail(name, stdout, stderr, chunkExitFailed, codeInternalCLI, "invalid snapshot operation admission", false)
+		}
+		a.Raw = append([]byte(nil), out...)
+		a.Location = resp.Header.Get("Location")
+		a.Accepted = true
+		return 0
 	}
 	if resp.StatusCode == http.StatusOK {
 		if err := writeAll(stdout, out); err != nil {
@@ -221,6 +234,7 @@ func chunkSnapshot(args []string, stdout, stderr io.Writer) int {
 		expiresAtNs                                               int64
 		timeout, expires                                          time.Duration
 		pin                                                       bool
+		noWait                                                    bool
 	)
 	labels := labelFlags{}
 	fs.StringVar(&volumeID, "volume", "", "volume id")
@@ -232,8 +246,9 @@ func chunkSnapshot(args []string, stdout, stderr io.Writer) int {
 	fs.DurationVar(&expires, "expires", 0, "pins the snapshot for this long from now (sets --expires-at-ns)")
 	fs.StringVar(&class, "class", "", "retention class: semantic (an automatic checkpoint, expired by the policy) or pinned (kept until deleted)")
 	fs.BoolVar(&pin, "pin", false, "shorthand for --class pinned")
+	fs.BoolVar(&noWait, "no-wait", false, "return the durable snapshot operation handle without observing completion")
 	fs.Var(labels, "label", "key=value label (repeatable)")
-	fs.DurationVar(&timeout, "timeout", 60*time.Second, chunkTimeoutHelp)
+	fs.DurationVar(&timeout, "timeout", 60*time.Second, "admission and individual observation request bound; asynchronous observation has no overall deadline; interrupt or --no-wait preserves the operation ID for resume")
 	if err := fs.Parse(args); err != nil {
 		return chunkFail(chunkName(fs), stdout, stderr, ops.VolumeStatusExitInvalid, codeBadRequestCLI, err.Error(), false)
 	}
@@ -261,7 +276,7 @@ func chunkSnapshot(args []string, stdout, stderr io.Writer) int {
 	if class != "" {
 		body["class"] = class // only when set: the request otherwise keeps its spec fields
 	}
-	return chunkPostLoop("snapshot", statusAddr, "/chunk/snapshot", timeout, body, stdout, stderr)
+	return chunkObserveSnapshot(statusAddr, timeout, body, noWait, stdout, stderr)
 }
 
 func chunkDetach(args []string, stdout, stderr io.Writer) int {

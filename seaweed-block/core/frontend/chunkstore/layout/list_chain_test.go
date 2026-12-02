@@ -131,7 +131,7 @@ func (s *chainStore) ReadListPage(_ context.Context, ref ListRef) ([]byte, bool,
 func chainFixture(t *testing.T) (*chainStore, ListCursor, ListPage) {
 	t.Helper()
 	h := snapHead("s1")
-	h.Version = HeadVersion1
+	h, _, _ = h.StampSnapshotGenerations()
 	s := &chainStore{memHead: &memHead{h: &h}, memObjects: newMemObjects(volRoot)}
 	s.volume = h.VolumeID
 	p := ListPage{VolumeID: h.VolumeID, Kind: ListDrop, Producer: "s1", Generation: h.Gen + 1, Pages: 1,

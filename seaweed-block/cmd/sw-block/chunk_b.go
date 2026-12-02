@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -200,26 +201,108 @@ func chunkSnapshots(args []string, stdout, stderr io.Writer) int {
 	})
 }
 
+// readClusterFormatLevel reads the cluster's format level from the master
+// (a test replaces it).
+var readClusterFormatLevel = clusterFormatLevel
+
+// snapshotDeleteFormatLevel is the cluster format level a snapshot delete
+// runs at: the master's answer, or 0 (v1.0 semantics, fail closed) without a
+// master or when it cannot be read.
+func snapshotDeleteFormatLevel(ctx context.Context, master string, stderr io.Writer) uint8 {
+	if master == "" {
+		return 0
+	}
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	level, err := readClusterFormatLevel(ctx, master)
+	if err != nil {
+		fmt.Fprintf(stderr, "snapshot-delete: cluster format level unavailable (%v); running at level 0\n", err)
+		return 0
+	}
+	if level > 1 {
+		level = 1
+	}
+	return uint8(level)
+}
+
+// newSnapshotDeleteRequestID is a fresh operation id, made once per
+// invocation of snapshot-delete without --request-id.
+func newSnapshotDeleteRequestID() (string, error) {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", err
+	}
+	return "cli-" + hex.EncodeToString(b[:]), nil
+}
+
 // chunkSnapshotDelete removes a named snapshot; refused while a restore
-// target depends on it.
+// target depends on it. The route follows the HEAD's version at any format
+// level: on a version-0 HEAD it is v1.0's name-only delete, chosen before
+// any operation record is written (and as retry-unsafe as in v1.0). On a
+// version-1 HEAD it is an operation delete: under --request-id, or else
+// under an id made once
+// for this invocation and printed for resume, with the incarnation it
+// captured (name@gen); --gen pins that incarnation and always takes the
+// operation route. Retries inside one invocation keep its id and its
+// incarnation; a new invocation resolves the name again. Every HEAD write
+// runs at the cluster's level (layout.WithFormatLevel).
 func chunkSnapshotDelete(args []string, stdout, stderr io.Writer) int {
 	c := newBCommand("snapshot-delete", 30*time.Second, stdout, stderr)
 	var vol volumeFlags
-	var name string
+	var name, requestID, autoID string
+	var noWait bool
+	var pin uint64
 	c.bindVolume(&vol, "volume", "volume")
 	c.fs.StringVar(&name, "name", "", "snapshot name")
+	c.fs.StringVar(&requestID, "request-id", "", "operation id for snapshot deletion; reuse on retry (made once per invocation when omitted)")
+	c.fs.Uint64Var(&pin, "gen", 0, "delete only this incarnation of the name (its publishing generation, shown as name@gen); refused if the name holds another")
+	c.fs.BoolVar(&noWait, "no-wait", false, "persist the delete operation without executing it; requires --request-id")
 	var ref chunkstore.VolumeRef
 	return c.run(args, true, func() (err error) {
 		if name == "" {
 			return errors.New("--name is required")
 		}
+		if noWait && requestID == "" {
+			return errors.New("--no-wait requires --request-id")
+		}
+		// An explicit --gen names one incarnation: 0 names none, and is
+		// refused here, before any read or write (it is not "no pin").
+		explicitGen := false
+		c.fs.Visit(func(f *flag.Flag) { explicitGen = explicitGen || f.Name == "gen" })
+		if explicitGen && pin == 0 {
+			return errors.New("--gen must name a publishing generation (name@gen, >= 1)")
+		}
+		if requestID == "" {
+			if autoID, err = newSnapshotDeleteRequestID(); err != nil {
+				return err
+			}
+		}
 		ref, err = vol.ref("volume")
 		return err
 	}, func(ctx context.Context, cat *chunkstore.BCatalog) (any, error) {
-		if _, err := cat.DeleteSnapshot(ctx, ref, name); err != nil {
-			return nil, err
+		level := snapshotDeleteFormatLevel(ctx, c.master, stderr)
+		ctx = layout.WithFormatLevel(ctx, level)
+		id := requestID
+		if id == "" && pin == 0 {
+			st, err := cat.Store(ref)
+			if err != nil {
+				return nil, err
+			}
+			h, found, err := st.ReadHead(ctx)
+			if err != nil {
+				return nil, err
+			}
+			if chunkstore.SnapshotDeleteByNameIsV10(h, found) {
+				if _, err := cat.DeleteSnapshot(ctx, ref, name); err != nil {
+					return nil, err
+				}
+				return map[string]string{"volume": ref.Dir(), "name": name, "state": "absent"}, nil
+			}
 		}
-		return map[string]string{"volume": ref.Dir(), "name": name, "state": "absent"}, nil
+		if id == "" {
+			id = autoID
+		}
+		return chunkAdmitCatalogSnapshotDelete(ctx, cat, ref, id, name, pin, noWait, stderr)
 	})
 }
 
@@ -357,6 +440,7 @@ func layoutCode(err error) string {
 	}{
 		{layout.ErrQueueFull, chunkstore.CodeQueueFull},
 		{layout.ErrNoSnapshot, "snapshot_not_found"},
+		{layout.ErrSnapshotDeleteNeedsOperation, "snapshot_delete_requires_operation"},
 		{layout.ErrHasDependents, "snapshot_has_dependents"},
 		{layout.ErrForeignSource, "restore_source_not_own"},
 		{layout.ErrHeadAbsent, "volume_not_found"},

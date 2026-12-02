@@ -9,6 +9,8 @@ import (
 )
 
 var (
+	// ErrSnapshotDeleteNeedsOperation refuses retry-unsafe name-only deletion on v1.1 HEAD.
+	ErrSnapshotDeleteNeedsOperation = errors.New("layout: v1.1 snapshot deletion requires an operation with a captured name and publishing generation; name-only deletion is unavailable")
 	// ErrNoSnapshot: the named snapshot is not in HEAD.
 	ErrNoSnapshot = errors.New("layout: no such snapshot")
 	// ErrForeignSource: the snapshot names chunks of another volume, so it
@@ -79,9 +81,15 @@ func (h Head) AddDependent(name string, target Dependent, root RootName) (next H
 	return next, true, nil
 }
 
-// RunDeleteSnapshot applies DeleteSnapshot by one conditional update.
+// RunDeleteSnapshot is the legacy name-only transition. The version refusal
+// is checked on the same HEAD generation used by its conditional update.
 func RunDeleteSnapshot(ctx context.Context, st HeadStore, name string) (Head, error) {
-	return runTransition(ctx, st, CauseSnapshotDelete, func(h Head) (Head, bool, error) { return h.DeleteSnapshot(name) })
+	return runTransition(ctx, st, CauseSnapshotDelete, func(h Head) (Head, bool, error) {
+		if h.Version >= HeadVersion1 {
+			return Head{}, false, ErrSnapshotDeleteNeedsOperation
+		}
+		return h.DeleteSnapshot(name)
+	})
 }
 
 // RunAddDependent checks that the named snapshot's root names no chunk of
