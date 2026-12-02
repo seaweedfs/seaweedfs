@@ -3,6 +3,7 @@ package chunkstore
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"path"
@@ -15,6 +16,7 @@ import (
 )
 
 type intentCost struct {
+	rootEntries, segmentEntries, pageEntries        int
 	mu                                              sync.Mutex
 	lists, roots, segments, pages, data, headWrites int
 	rootBytes, segmentBytes, pageBytes              int
@@ -67,12 +69,29 @@ func (b *intentCostBlobs) Get(ctx context.Context, fid string) ([]byte, error) {
 	defer b.cost.mu.Unlock()
 	switch {
 	case bytes.HasPrefix(raw, []byte("SWBROOT")):
+		root, err := layout.DecodeRoot(raw)
+		if err != nil {
+			return nil, err
+		}
+		b.cost.rootEntries += len(root.Segments)
 		b.cost.roots++
 		b.cost.rootBytes += len(raw)
 	case bytes.HasPrefix(raw, []byte("SWBSEG")):
+		seg, err := layout.DecodeSegment(raw)
+		if err != nil {
+			return nil, err
+		}
+		b.cost.segmentEntries += len(seg.Chunks)
 		b.cost.segments++
 		b.cost.segmentBytes += len(raw)
 	case bytes.HasPrefix(raw, []byte(`{"version":1,"volume_id":`)):
+		var page struct {
+			Entries []string `json:"entries"`
+		}
+		if err := json.Unmarshal(raw, &page); err != nil {
+			return nil, err
+		}
+		b.cost.pageEntries += len(page.Entries)
 		b.cost.pages++
 		b.cost.pageBytes += len(raw)
 	default:
@@ -247,5 +266,30 @@ func TestCatalogIntentInterruptedCountingAt262144Entries(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// The complete v1.1 counting bar includes decoded entries and bytes, not
+// just GET counts. Keep the flat-root-format term separate; segment work
+// receives no exemption. These are entries decoded by the production reader
+// from each fetched canonical segment, not a count of candidate names alone.
+func TestCatalogIntentDecodedWorkIsFlatInVolumeSize(t *testing.T) {
+	var first *intentCost
+	for _, n := range []int{1024, 16384, 262144} {
+		c, v, cost := largeIntentCatalog(t, n)
+		for page := range 2 {
+			pending, err := c.CleanSnapshotDeletePage(t.Context(), v)
+			if err != nil || pending != (page == 0) {
+				t.Fatalf("entries=%d page=%d pending=%v err=%v", n, page, pending, err)
+			}
+		}
+		t.Logf("entries=%d requests=%d root_descriptors=%d root_bytes=%d segment_refs=%d segment_bytes=%d page_candidates=%d page_bytes=%d", n, cost.roots+cost.segments+cost.pages, cost.rootEntries, cost.rootBytes, cost.segmentEntries, cost.segmentBytes, cost.pageEntries, cost.pageBytes)
+		if first == nil {
+			first = cost
+			continue
+		}
+		if cost.roots+cost.segments+cost.pages != first.roots+first.segments+first.pages || cost.segmentEntries != first.segmentEntries || cost.segmentBytes != first.segmentBytes || cost.pageEntries != first.pageEntries || cost.pageBytes != first.pageBytes {
+			t.Errorf("non-root decoded work grows with volume size: entries=%d segment_refs=%d->%d segment_bytes=%d->%d", n, first.segmentEntries, cost.segmentEntries, first.segmentBytes, cost.segmentBytes)
+		}
 	}
 }
