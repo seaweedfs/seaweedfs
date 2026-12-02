@@ -28,23 +28,7 @@ func TestSnapshotDeleteHolderAfterALostLegacyReplyIsANewIntent(t *testing.T) {
 		t.Fatal(err)
 	}
 	st, _ := cat.Store(volume)
-	root, segments, err := layout.Build(map[uint64]layout.Ref{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	rn, rb, err := layout.NameRoot(root)
-	if err != nil {
-		t.Fatal(err)
-	}
-	objects := map[string][]byte{rn.Path(): rb}
-	for name, data := range segments {
-		objects[name.Path()] = data
-	}
-	for name, data := range objects {
-		if err := layout.EnsureObject(ctx, st, name, data, "fixture"); err != nil {
-			t.Fatal(err)
-		}
-	}
+	rn := emptyImageRoot(t, st)
 	h, _, err := st.ReadHead(ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -93,6 +77,91 @@ func TestSnapshotDeleteHolderAfterALostLegacyReplyIsANewIntent(t *testing.T) {
 	}
 	if len(provider.kicks) != 2 {
 		t.Fatalf("maintenance kicks %v; want one per completed delete", provider.kicks)
+	}
+}
+
+// emptyImageRoot stores an empty image's root and segments in st and names
+// the root: a snapshot root the delete operation can read.
+func emptyImageRoot(t *testing.T, st *chunkstore.LayoutStore) layout.RootName {
+	t.Helper()
+	root, segments, err := layout.Build(map[uint64]layout.Ref{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rn, rb, err := layout.NameRoot(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	objects := map[string][]byte{rn.Path(): rb}
+	for name, data := range segments {
+		objects[name.Path()] = data
+	}
+	for name, data := range objects {
+		if err := layout.EnsureObject(context.Background(), st, name, data, "fixture"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return rn
+}
+
+// Two holder deletes in a row on a version-1 HEAD (as D4 makes them): the
+// second finds the first one's delete intent not yet consumed (busy); the
+// holder kicks its cleaning, which consumes it, and resumes the same
+// operation, which completes. No request fails and no operation is left
+// stalled.
+func TestSnapshotDeleteHolderResumesAfterThePreviousIntentIsConsumed(t *testing.T) {
+	ctx := context.Background()
+	filer := &adapterManifestFiler{Filer: chunkstore.NewMemFiler(), blobs: map[string][]byte{}}
+	cat, err := chunkstore.NewBCatalog(filer, filer, "/chunks")
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, _ := layout.NewVolumeID()
+	volume := chunkstore.VolumeRef{Name: "v1", ID: id}
+	if _, err := cat.CreateVolume(ctx, volume, layout.Geometry{SizeBytes: 64 * 4096, BlockSize: 4096, ChunkBytes: 4 * 4096}); err != nil {
+		t.Fatal(err)
+	}
+	st, _ := cat.Store(volume)
+	rn := emptyImageRoot(t, st)
+	h, _, err := st.ReadHead(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.Version = layout.HeadVersion1
+	h.Snapshots = map[string]layout.Snapshot{"a": {Root: rn, Gen: h.Gen + 1}, "b": {Root: rn, Gen: h.Gen + 1}}
+	if err := st.UpdateHead(ctx, h.Gen, h, layout.CauseCommit); err != nil {
+		t.Fatal(err)
+	}
+	provider := &fakeChunkProvider{}
+	control := NewChunkControl(provider, cat, volume)
+	if _, err := control.DeleteSnapshot(ctx, "v1", "a"); err != nil {
+		t.Fatalf("the first delete: %v", err)
+	}
+	if h, _, err := st.ReadHead(ctx); err != nil || h.List == nil {
+		t.Fatalf("setup: the first delete's intent is not pending: %+v %v", h, err)
+	}
+	reader, err := layout.NewReader("/chunks", volume.Dir(), st.Fetch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	consumed := 0
+	provider.onKick = func() {
+		if h, _, err := st.ReadHead(ctx); err == nil && h.List != nil {
+			if _, err := layout.RunConsumeSnapshotDeleteIntent(ctx, st, reader); err != nil {
+				t.Errorf("the cleaning's consume: %v", err)
+			}
+			consumed++
+		}
+	}
+	if _, err := control.DeleteSnapshot(ctx, "v1", "b"); err != nil {
+		t.Fatalf("the second delete, behind the first one's unconsumed intent: %v; want it resumed and completed", err)
+	}
+	after, _, err := st.ReadHead(ctx)
+	if err != nil || len(after.Snapshots) != 0 {
+		t.Fatalf("after both deletes: %+v %v; want no snapshot", after, err)
+	}
+	if consumed == 0 {
+		t.Fatal("the second delete completed without waiting for the first intent's consume; the control did not exercise the resume")
 	}
 }
 

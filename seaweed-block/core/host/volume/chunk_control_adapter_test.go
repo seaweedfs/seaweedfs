@@ -27,10 +27,14 @@ type fakeChunkProvider struct {
 	snapshotName string
 	layoutID     layout.VolumeID
 	kicks        []string
+	onKick       func() // runs on each kick (a test's cleaning)
 }
 
 func (f *fakeChunkProvider) KickMaintenance(volumeID string) bool {
 	f.kicks = append(f.kicks, volumeID)
+	if f.onKick != nil {
+		f.onKick()
+	}
 	return true
 }
 
