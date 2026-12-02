@@ -182,6 +182,12 @@ type chunkLayerImpl struct {
 	// own names the chunks OwnBatch re-uploads under this layer's own keys in
 	// the cut it runs (set and cleared under capMu, read under stMu).
 	own map[uint64]bool
+	// paused is set from a capture's barrier lock to its release, and
+	// pauseOps counts per-candidate operations done meanwhile (pauseOp);
+	// both are touched only by the capturing goroutine.
+	paused   bool
+	pauseOps int64
+
 	// touched holds the chunks whose candidacy may have changed since a
 	// capture last took them: a map entry change (OnMapEntryChange), a HEAD
 	// ref change of a clean fill, and, once per layer, every entry UNKNOWN
@@ -570,6 +576,13 @@ func (l *chunkLayerImpl) checkCandidatesAgainstScan(candidates map[uint64]bool) 
 		}
 		report(fmt.Sprintf("candidate oracle: chunk %d is a candidate by the full scan (unknown=%v lsn=%d remoteLSN=%d) but not by the touched set", i, e.Unknown, e.LSN, base))
 		return
+	}
+}
+
+// pauseOp counts n per-candidate operations if the guest is paused.
+func (l *chunkLayerImpl) pauseOp(n int) {
+	if l.paused {
+		l.pauseOps += int64(n)
 	}
 }
 
@@ -1560,6 +1573,7 @@ func (l *chunkLayerImpl) captureLocked(ctx context.Context, detach bool) (res ch
 	}
 	// Resume rejected tentative admission before any ordinary COW upload.
 	unlockCapture := func() {
+		l.paused = false
 		l.s.captureMu.Unlock()
 		if !detach && releasePrecopy != nil {
 			releasePrecopy()
@@ -1570,6 +1584,8 @@ func (l *chunkLayerImpl) captureLocked(ctx context.Context, detach bool) (res ch
 		hook()
 	}
 	l.s.captureMu.Lock()
+	l.paused, l.pauseOps = true, 0
+	defer func() { st.PauseCandidateOps = l.pauseOps }()
 	barrier := time.Now()
 	st.LockWaitNs = barrier.Sub(pauseStart).Nanoseconds()
 	h, err := l.s.syncWithPhases(&st.SyncPhases)
@@ -1587,17 +1603,20 @@ func (l *chunkLayerImpl) captureLocked(ctx context.Context, detach bool) (res ch
 	taken := l.takeTouched()
 	candidates, visits := l.candidatesFrom(taken.each)
 	visits += int64(len(taken.summary)) // the summary words the walk read
+	l.pauseOp(int(visits))
 	l.returnTouched(taken)
 	l.checkCandidatesAgainstScan(candidates) // tests only (nil in production)
 	l.stMu.Lock()
 	all := l.allDirty
 	for idx := range l.dirty {
 		visits++
+		l.pauseOp(1)
 		candidates[idx] = true
 	}
 	if all {
 		for i := uint64(0); i < l.numChunks; i++ {
 			visits++
+			l.pauseOp(1)
 			// An absent chunk with no local write is HEAD's content by
 			// definition: comparing it would only fetch it back.
 			if l.absent[i] && !l.chunkHasLocalLocked(i) {
@@ -1611,6 +1630,7 @@ func (l *chunkLayerImpl) captureLocked(ctx context.Context, detach bool) (res ch
 	// again, whatever returned it to the dirty set: any write since raises
 	// its version, and a newer HEAD changes its ref. A chunk an own batch
 	// re-uploads under this layer's key stays: equal bytes are its point.
+	l.pauseOp(len(candidates)) // the known-equal filter
 	for idx := range candidates {
 		if l.knownEqualToHeadLocked(idx) {
 			delete(candidates, idx)
@@ -1635,6 +1655,7 @@ func (l *chunkLayerImpl) captureLocked(ctx context.Context, detach bool) (res ch
 	capturedVersions = make(map[uint64]uint64, len(candidates))
 
 	useStaged := map[uint64]bool{}
+	l.pauseOp(len(candidates)) // versions and staged reuse
 	for idx := range candidates {
 		if capturedVersions != nil {
 			capturedVersions[idx] = l.chunkVersion(idx)
@@ -1649,11 +1670,13 @@ func (l *chunkLayerImpl) captureLocked(ctx context.Context, detach bool) (res ch
 	l.dirty = map[uint64]bool{}
 	l.allDirty = false
 	l.cutLSN = h
+	l.pauseOp(len(candidates)) // the cut's base refs
 	baseHead := l.cutBaseLocked(candidates)
 	l.stMu.Unlock()
 	l.cutPhase("compare")
 	// Candidates, mutation versions and the copy-order hint belong to the same barrier.
 	// Do not sample the owned map after COW writers are admitted again.
+	l.pauseOp(len(candidates)) // the copy-order hint
 	recent := l.chunkRecency(candidates, h)
 	st.CandidateNs += time.Since(candidateStart).Nanoseconds()
 	// The authoritative candidate set is fixed with mutation admission closed.

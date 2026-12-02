@@ -11,6 +11,46 @@ import (
 	"time"
 )
 
+// The guest pause does O(1) work: a cut's first barrier after writes to many
+// chunks does no per-candidate operation between the barrier's lock and its
+// release (counted, not timed), at 32 blocks and at the 1 TiB shape with
+// 256 changed chunks. The candidates are judged, versioned and based after
+// the pause, under the copy window.
+func TestTheFirstCutAfterWritesDoesNoPerCandidateWorkInThePause(t *testing.T) {
+	t.Run("small", func(t *testing.T) {
+		s, _ := newChunkTestStore(t)
+		f := newFakeChunkRemote()
+		l := mustAttach(t, s, f, ctConfig(1)).(*chunkLayerImpl)
+		w := newWriteLog()
+		for lba := uint32(0); lba < ctNumBlocks; lba++ {
+			w.write(t, s, lba, byte(lba+1))
+		}
+		r, err := l.Cut(ctTimeout(t))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if r.Stats.CandidateChunks == 0 || r.Stats.PauseCandidateOps != 0 {
+			t.Fatalf("first cut over %d candidates: %d per-candidate operations in the pause, want 0", r.Stats.CandidateChunks, r.Stats.PauseCandidateOps)
+		}
+	})
+	t.Run("one-TiB-shape", func(t *testing.T) {
+		const n, changed = 262144, 256
+		s, l := freshShape(t, n)
+		for i := 0; i < changed; i++ {
+			if _, err := s.Write(uint32(i*997%n), []byte(fmt.Sprintf("%-512d", i))); err != nil {
+				t.Fatal(err)
+			}
+		}
+		r, err := l.Cut(ctTimeout(t))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if r.Stats.CandidateChunks < changed || r.Stats.PauseCandidateOps != 0 {
+			t.Fatalf("first cut over %d candidates of %d chunks: %d per-candidate operations in the pause, want 0", r.Stats.CandidateChunks, n, r.Stats.PauseCandidateOps)
+		}
+	})
+}
+
 // A fill whose fetch outlives a same-open recovery installs HEAD's bytes but
 // no clean mark (the recovery moved the chunk's version), so the chunk is a
 // candidate again, as the full scan says; the absent-to-present install
