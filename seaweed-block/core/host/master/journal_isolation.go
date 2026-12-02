@@ -1,11 +1,11 @@
 package master
 
 import (
-	"sort"
 	"encoding/json"
 	"fmt"
 	"net"
 	"net/http"
+	"sort"
 	"sync"
 
 	"github.com/seaweedfs/seaweed-block/core/lifecycle"
@@ -78,7 +78,8 @@ func (h *Host) nodeServesVolumes(server string) bool { return len(h.volumesServe
 
 // volumesServedBy names, sorted and once each, every volume server holds
 // work for: a placement slot (also every line it sources), a live line a
-// move issued to it, or a static topology line on it.
+// move issued to it, a static topology volume whose line a move minted on
+// it, or a static topology home slot whose line no move minted.
 func (h *Host) volumesServedBy(server string) []string {
 	seen := map[string]bool{}
 	lines := h.Publisher().PublishedAuthorityLines()
@@ -99,6 +100,15 @@ func (h *Host) volumesServedBy(server string) []string {
 	for _, v := range h.topo.Volumes {
 		line, ok := lines[v.VolumeID]
 		if !ok {
+			continue
+		}
+		// A line a move minted is served on its owner only (counted above
+		// when the volume is live); the topology's home slot counts only for
+		// a line no move minted, so a clean move away releases the old home.
+		if owner, fromMove := line.Owner(); fromMove {
+			if owner == server {
+				seen[v.VolumeID] = true
+			}
 			continue
 		}
 		for _, slot := range v.Slots {
