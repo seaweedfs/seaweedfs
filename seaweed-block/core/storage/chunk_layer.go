@@ -1522,6 +1522,24 @@ func (l *chunkLayerImpl) recordCapturedEqualMarks(captured []capturedChunk, vers
 	}
 }
 
+// The pre-barrier sync repeats until a pass dirties at most preSyncTailBound
+// store-file bytes (WAL appends and extent writes), then runs one last pass
+// with the flusher's extent writes held until the barrier is released, so the
+// pause's own sync flushes only the guest's WAL tail since that pass began
+// (TailBytes, judged against the bound). At most preSyncMaxRounds passes in
+// all; past them the cut proceeds anyway (sustained writes faster than the
+// device) and reports the tail above the bound. A cut is never starved.
+// preSyncTailBound is a variable only so a test can force the bounded path.
+var preSyncTailBound uint64 = 1 << 20
+
+// barrierHoldTry bounds how long the barrier tries for its lock while the
+// flusher's extent writes are held. Past it, or as soon as a guest write
+// waits at the WAL hard mark, the hold is released before the barrier waits:
+// the hold is never a wait edge the barrier depends on.
+var barrierHoldTry = 5 * time.Millisecond
+
+const preSyncMaxRounds = 6
+
 func (l *chunkLayerImpl) captureLocked(ctx context.Context, detach bool) (res chunkCutResult, err error) {
 	defer func() { err = l.latchIdentityMoved(err) }()
 	done, err := l.register()
@@ -1688,14 +1706,45 @@ func (l *chunkLayerImpl) captureLocked(ctx context.Context, detach bool) (res ch
 		return chunkCutResult{}, cause
 	}
 
-	// Before the pause: the once-per-layer UNKNOWN seed, and one sync so the
-	// pause's own sync flushes only what came after it (the first cut after a
-	// fill pays its write-back here). The in-pause sync still fixes H.
+	// Before the pause: the once-per-layer UNKNOWN seed, and the pre-barrier
+	// sync, so the pause's own sync flushes only what came after it. The first
+	// cut after a fill pays the fill's write-back here, and what the guest
+	// writes meanwhile would be the pause's work, so the sync repeats until the
+	// bytes dirtied during its last pass are at most preSyncTailBound (at most
+	// preSyncMaxRounds passes): the pause then flushes at most about that tail,
+	// whatever the fill. The in-pause sync still fixes H.
 	l.prepareTouched()
 	preSync := time.Now()
-	if _, err := l.s.syncWithPhases(nil); err != nil {
+	preSyncPass := func() error {
+		st.PreSyncRounds++
+		if _, err := l.s.syncWithPhases(nil); err != nil {
+			st.PreSyncNs = time.Since(preSync).Nanoseconds()
+			return fmt.Errorf("storage: capture sync (before the barrier): %w", err)
+		}
+		return nil
+	}
+	for st.PreSyncRounds < preSyncMaxRounds-1 && ctx.Err() == nil {
+		start := l.s.storeFileDirtiedBytes()
+		if err := preSyncPass(); err != nil {
+			return chunkCutResult{}, err
+		}
+		if l.s.storeFileDirtiedBytes()-start <= preSyncTailBound {
+			break
+		}
+	}
+	if cause := context.Cause(ctx); cause != nil { // ended during an unheld pass
 		st.PreSyncNs = time.Since(preSync).Nanoseconds()
-		return chunkCutResult{}, fmt.Errorf("storage: capture sync (before the barrier): %w", err)
+		return chunkCutResult{}, cause
+	}
+	// The last pass runs with the flusher's extent writes held until the
+	// barrier is released: the pause then flushes the guest's WAL tail since
+	// this pass began, never a drain burst. The hold lasts one pass and the
+	// pause (milliseconds); the cut needs the WAL only up to H.
+	releaseExtentHold := l.s.holdExtentWrites()
+	defer releaseExtentHold()
+	lastPass := l.s.storeFileDirtiedBytes()
+	if err := preSyncPass(); err != nil {
+		return chunkCutResult{}, err
 	}
 	st.PreSyncNs = time.Since(preSync).Nanoseconds()
 
@@ -1727,6 +1776,7 @@ func (l *chunkLayerImpl) captureLocked(ctx context.Context, detach bool) (res ch
 	unlockCapture := func() {
 		l.paused = false
 		l.s.captureMu.Unlock()
+		releaseExtentHold()
 		if !detach && releasePrecopy != nil {
 			releasePrecopy()
 			releasePrecopy = nil
@@ -1735,7 +1785,21 @@ func (l *chunkLayerImpl) captureLocked(ctx context.Context, detach bool) (res ch
 	if hook := l.testBeforeBarrierLockHook; hook != nil {
 		hook()
 	}
-	l.s.captureMu.Lock()
+	// A writer holding captureMu.RLock may be parked in WAL admission waiting
+	// for the flusher, which the hold stops: so the barrier only tries for its
+	// lock while the hold is on, and gives the hold up first otherwise.
+	if cause := l.s.tryCaptureLockWhileHeld(barrierHoldTry); cause != "" {
+		releaseExtentHold()
+		l.s.captureMu.Lock()
+		st.TailCause = cause
+	}
+	// The pause's sync flushes everything dirtied since the last pre-barrier
+	// pass started: that is the tail judged against the bound.
+	st.TailBytes = l.s.storeFileDirtiedBytes() - lastPass
+	if st.TailCause == "" && st.TailBytes > preSyncTailBound {
+		st.TailCause = "tail"
+	}
+	st.TailOverBound = st.TailCause != "" // a finding: the cut proceeds anyway
 	l.paused, l.pauseOps = true, 0
 	defer func() { st.PauseCandidateOps = l.pauseOps }()
 	barrier := time.Now()
@@ -1787,6 +1851,7 @@ func (l *chunkLayerImpl) captureLocked(ctx context.Context, detach bool) (res ch
 	// is back now, and its pause did O(1) work.
 	drained := releasePrecopy != nil
 	l.s.captureMu.Unlock()
+	releaseExtentHold()
 	st.WindowSetupNs += time.Since(windowStart).Nanoseconds()
 	if !drained {
 		l.paused = false

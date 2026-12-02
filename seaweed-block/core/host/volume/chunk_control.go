@@ -68,6 +68,10 @@ type ChunkCutStatsBody struct {
 	SyncPhases        storage.SyncPhaseStats `json:"syncPhases"`
 	CandidateVisits   int64                  `json:"candidateVisits"`   // chunk indices the barrier's candidate step touched
 	PreSyncNs         int64                  `json:"preSyncNs"`         // the sync right before the barrier, outside the pause
+	PreSyncRounds     int                    `json:"preSyncRounds"`     // pre-barrier sync passes (the last with flusher extent writes held)
+	TailBytes         uint64                 `json:"tailBytes"`         // store-file bytes the pause's own sync flushes
+	TailOverBound     bool                   `json:"tailOverBound"`     // the tail was over its bound or the hold was given up (a finding)
+	TailCause         string                 `json:"tailCause"`         // why TailOverBound: tail, writer_at_hard_mark or barrier_busy
 	PauseCandidateOps int64                  `json:"pauseCandidateOps"` // per-candidate operations done while the guest was paused
 	CandidateNs       int64                  `json:"candidateNs"`
 	WindowSetupNs     int64                  `json:"windowSetupNs"`
@@ -121,6 +125,10 @@ func cutStatsBody(s storage.ChunkCutStats) ChunkCutStatsBody {
 		SyncPhases:        s.SyncPhases,
 		CandidateVisits:   s.CandidateVisits,
 		PreSyncNs:         s.PreSyncNs,
+		PreSyncRounds:     s.PreSyncRounds,
+		TailBytes:         s.TailBytes,
+		TailOverBound:     s.TailOverBound,
+		TailCause:         s.TailCause,
 		PauseCandidateOps: s.PauseCandidateOps,
 		CandidateNs:       s.CandidateNs,
 		WindowSetupNs:     s.WindowSetupNs,
