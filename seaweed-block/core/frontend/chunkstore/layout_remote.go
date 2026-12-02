@@ -565,7 +565,7 @@ func (l *LayoutRemote) prepareCommitLocked(ctx context.Context, expected storage
 			return layout.Head{}, layout.CommitRequest{}, false, err
 		}
 	}
-	req := layout.CommitRequest{Session: l.session, Prev: prev, Next: nextM, Position: next.RemoteLSN, State: layout.StateLive}
+	req := layout.CommitRequest{Session: l.session, Prev: prev, Next: nextM, Position: next.RemoteLSN, State: layout.StateLive, V11: manifestSizesV11()}
 	if delta {
 		plan, err := layout.PlanCommit(l.vol.Name, layout.CommitRequest{Delta: &d}, true)
 		if err != nil {
@@ -1115,7 +1115,7 @@ func (l *LayoutRemote) CommitPendingSnapshot(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	req := layout.CommitRequest{Session: l.session, Prev: m, Next: m, Position: h.Position, State: layout.StateLive, Snapshot: p.name, Meta: p.meta}
+	req := layout.CommitRequest{Session: l.session, Prev: m, Next: m, Position: h.Position, State: layout.StateLive, Snapshot: p.name, Meta: p.meta, V11: manifestSizesV11()}
 	if manifestSizesV11() {
 		req.ManifestBytes = &size
 	}

@@ -67,13 +67,15 @@ func TestCommittedDeleteStopsGrantsAndWaitsForTheWholeLease(t *testing.T) {
 	if _, err := p.RenewWorkspaceLease(ctx, "v", "r", 1); err == nil {
 		t.Fatal("committed delete extended a holder lease")
 	}
-	// First horizon is 45 s, plus the default skew of 20 s. Host validity
-	// expiring earlier is insufficient evidence for deleting remote data.
-	c.at(64)
+	// The grant is 30 s, plus the default skew of 20 s: no grant this master
+	// made can be valid after 50 s (a restarted master waits for its restart
+	// floor instead). Host validity expiring earlier (30 s minus half the
+	// skew) is insufficient evidence for deleting remote data.
+	c.at(49)
 	if err := p.NoLiveWorkspaceLease(ctx, "v"); err == nil || !strings.Contains(err.Error(), "live until") {
-		t.Fatalf("before durable horizon + skew: %v", err)
+		t.Fatalf("before the grant + skew: %v", err)
 	}
-	c.at(65)
+	c.at(50)
 	if err := p.NoLiveWorkspaceLease(ctx, "v"); err != nil {
 		t.Fatal(err)
 	}
@@ -129,7 +131,7 @@ func TestDeleteReservationPersistenceDoesNotBlockLiveRenewal(t *testing.T) {
 
 func TestDeleteReservationClosesPausedGrantWriters(t *testing.T) {
 	ctx := context.Background()
-	for _, site := range []string{"publication", "first grant", "regrant", "renewal", "extension", "move"} {
+	for _, site := range []string{"publication", "first grant", "regrant", "renewal", "move"} {
 		t.Run(site, func(t *testing.T) {
 			c := newTestClock()
 			store := &deleteGrantStore{}
@@ -159,10 +161,6 @@ func TestDeleteReservationClosesPausedGrantWriters(t *testing.T) {
 				switch site {
 				case "publication":
 					done <- p.apply(AssignmentAsk{VolumeID: "v", ReplicaID: "r", DataAddr: "d", CtrlAddr: "c", Intent: IntentBind})
-				case "extension":
-					p.extWG.Add(1)
-					p.extendWorkspaceLease("v", "r", 1, c.sec(100))
-					done <- nil
 				case "move":
 					_, err := p.MoveWorkspace(ctx, WorkspaceMoveRequest{RequestID: "m", VolumeID: "v", ExpectedReplicaID: "r", TargetReplicaID: "r", ExpectedHost: "a", TargetHost: "b", ExpectedEpoch: 1, TargetDataAddr: "nd", TargetCtrlAddr: "nc", Kind: "forced", Force: true}, WorkspaceHead{Gen: 1, Epoch: 1, Holder: "a/r"})
 					done <- err
@@ -189,7 +187,7 @@ func TestDeleteReservationClosesPausedGrantWriters(t *testing.T) {
 			writes := len(store.records)
 			close(resume)
 			err := <-done
-			if site != "extension" && !errors.Is(err, ErrWorkspaceDeleteReserved) {
+			if !errors.Is(err, ErrWorkspaceDeleteReserved) {
 				t.Fatalf("paused %s: %v", site, err)
 			}
 			if len(store.records) != writes {

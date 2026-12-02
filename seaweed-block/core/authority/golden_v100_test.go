@@ -112,7 +112,12 @@ func goldenWorkspace(t *testing.T, dir string) {
 	if r, err := p.MoveWorkspace(ctx, goldenCleanMove("wm"), predecessorHead); err != nil || !r.Issued {
 		t.Fatalf("clean move of wm: %+v %v", r, err)
 	}
-	now = now.Add(grantTTL + grantTTL/2 + goldenWorkspaceSkew)
+	// The master restarts half a lease after the issue, so the forced move's
+	// barrier is the same instant on v1.0.0 (the persisted issue+1.5*TTL) and
+	// today (the restart floor, restart+TTL): wm's lost range is the same file.
+	now = now.Add(grantTTL / 2)
+	p = goldenWorkspacePublisher(store, &now)
+	now = now.Add(grantTTL + goldenWorkspaceSkew)
 	if r, err := p.MoveWorkspace(ctx, goldenForcedMove("wm"), predecessorHead); err != nil || !r.Issued {
 		t.Fatalf("forced move of wm: %+v %v", r, err)
 	}
@@ -153,13 +158,13 @@ func goldenAuthorityFiles(t *testing.T, root string) map[string][]byte {
 // goldenAuthorityAtV100 is each fixture file's git blob hash as written on
 // the v1.0.0 tag checkout.
 var goldenAuthorityAtV100 = map[string]string{
-	"workspace/wa.v3auth.json": "954efb2d8afda475ac856c4dc907d7b58cb719eb",
-	"workspace/wl.v3auth.json": "79dc6696143165fef5b749b9ba81757ba50056b1",
+	"workspace/wa.v3auth.json":    "954efb2d8afda475ac856c4dc907d7b58cb719eb",
+	"workspace/wl.v3auth.json":    "79dc6696143165fef5b749b9ba81757ba50056b1",
 	"workspace/wm.lostrange.json": "a4f9f6a612eba987297def1f40eea5b92214575d",
-	"workspace/wm.v3auth.json": "c9adcceb41095cf4e5d06f12a442ec4f5fbbc725",
-	"v1.lostrange.json": "cb4200c2742a7c784d4eb2d1beed61a212053608",
-	"v1.v3auth.json": "88642d0ed99d19635e1ff3d2bd2082ecc319643e",
-	"v2.v3auth.json": "fb7a6a3cd8d2c81c955fc130566f6ae93c677c91",
+	"workspace/wm.v3auth.json":    "c9adcceb41095cf4e5d06f12a442ec4f5fbbc725",
+	"v1.lostrange.json":           "cb4200c2742a7c784d4eb2d1beed61a212053608",
+	"v1.v3auth.json":              "88642d0ed99d19635e1ff3d2bd2082ecc319643e",
+	"v2.v3auth.json":              "fb7a6a3cd8d2c81c955fc130566f6ae93c677c91",
 }
 
 func TestAuthorityGoldenFilesAreTheV100Files(t *testing.T) {
@@ -188,6 +193,17 @@ func TestAuthorityStoreWritesTheV100Files(t *testing.T) {
 	dir := t.TempDir()
 	goldenAuthority(t, dir)
 	got, want := goldenAuthorityFiles(t, dir), goldenAuthorityFiles(t, goldenAuthorityDir)
+	// The one change since v1.0.0, by the format path: an authority record's
+	// envelope version is 2 (a v1.0.x master refuses it; the body and its
+	// checksum are unchanged, and today's master still reads version 1).
+	for n, b := range want {
+		if strings.HasSuffix(n, ".v3auth.json") {
+			if !bytes.HasPrefix(b, []byte(`{"v":1,`)) {
+				t.Fatalf("%s: the v1.0.0 fixture does not start with envelope version 1", n)
+			}
+			want[n] = append([]byte(`{"v":2,`), b[len(`{"v":1,`):]...)
+		}
+	}
 	var names []string
 	for n := range want {
 		names = append(names, n)

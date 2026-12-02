@@ -94,12 +94,15 @@ func TestWorkspaceUnclaimedGrantForcedReassignAfterExpiry(t *testing.T) {
 				assertLeaseViewMatches(t, p, "after restart")
 			}
 			skew := p.workspaceSkew(p.WorkspaceState("v").Lease)
-			// The horizon (issue+1.5*TTL) is the later bound: the deadline is
-			// issue+TTL, or restart+TTL after a restart 0.2*TTL later.
-			barrier := issued.Add(grantTTL + grantTTL/2 + skew)
+			// The deadline is issue+TTL, or the restart floor restart+TTL
+			// after a restart 0.2 s later; the barrier is it plus skew.
+			barrier := issued.Add(grantTTL + skew)
+			if restart {
+				barrier = barrier.Add(200 * time.Millisecond)
+			}
 			// The predecessor's lease (renewed 0.1 s before the issue) has
 			// expired plus skew by then: only the grant's lease may admit.
-			if old := issued.Add(-100*time.Millisecond + grantTTL + grantTTL/2 + skew); !barrier.Add(-time.Nanosecond).After(old) {
+			if old := issued.Add(-100*time.Millisecond + grantTTL + skew); !barrier.Add(-time.Nanosecond).After(old) {
 				t.Fatal("test clock does not separate the predecessor's barrier from the grant's")
 			}
 			now = barrier.Add(-time.Nanosecond)
@@ -214,18 +217,15 @@ func TestWorkspaceUnclaimedGrantGranteeRenewsNormally(t *testing.T) {
 	if _, err := p.RenewWorkspaceLease(ctx, "v", "r", 1); err == nil {
 		t.Fatal("old epoch renewed after the move")
 	}
-	// Past 0.25*TTL the renewal starts an extension of the issued lease.
+	// A later renewal moves the deadline and writes nothing: the persisted
+	// lease stays the one the issue wrote.
 	now = issued.Add(grantTTL / 2)
-	if _, err := p.RenewWorkspaceLease(ctx, "v", "r", 2); err != nil {
-		t.Fatal(err)
+	if l, err := p.RenewWorkspaceLease(ctx, "v", "r", 2); err != nil || l.ExpiresAtNS != now.Add(grantTTL).UnixNano() {
+		t.Fatal("later renewal:", l, err)
 	}
 	st := p.WorkspaceState("v")
-	for wait := time.Now().Add(5 * time.Second); time.Now().Before(wait) && (st.Lease == nil || st.Lease.ExpiresAtNS == issued.Add(grantTTL+grantTTL/2).UnixNano()); st = p.WorkspaceState("v") {
-		time.Sleep(5 * time.Millisecond)
-	}
-	p.CloseWorkspaceExtenders()
-	if st.Lease == nil || st.Lease.Epoch != 2 || st.Lease.ExpiresAtNS != now.Add(grantTTL+grantTTL/2).UnixNano() {
-		t.Fatalf("issued lease not extended: %+v", st.Lease)
+	if store.puts.Load() != writes || st.Lease == nil || st.Lease.Epoch != 2 || st.Lease.ExpiresAtNS != issued.Add(grantTTL+grantTTL/2).UnixNano() {
+		t.Fatalf("a renewal wrote: %d records, lease %+v", store.puts.Load()-writes, st.Lease)
 	}
 	if line, _ := p.VolumeAuthorityLine("v"); line.Epoch != 2 || len(st.Moves) != 1 {
 		t.Fatal("renewals changed authority", line)

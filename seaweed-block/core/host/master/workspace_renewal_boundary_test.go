@@ -101,13 +101,13 @@ func TestWorkspaceHeldRenewalBoundary(t *testing.T) {
 			case <-ctx.Done():
 				t.Fatal("renewal did not enter", ctx.Err())
 			}
-			// A renewal is answered from memory: the grant is in the reply, and
-			// the durable lease holds the horizon (>= every grant), so the
-			// persisted expiry is not the grant any more (#205).
+			// A renewal is answered from memory: the grant is in the reply and
+			// nothing is written, so the persisted lease is still the first
+			// grant's record.
 			renewed := *p.WorkspaceState("v").Lease
 			freshEarly := requestStart.Add(time.Duration(reply.ValidForNs))
 			if freshEarly.Sub(oldEarly) < time.Second || reply.ExpiresAtNs <= client.initial.ExpiresAtNs || renewed.ExpiresAtNS < reply.ExpiresAtNs || renewed.MaxClockSkewNS != int64(4*time.Second) {
-				t.Fatal("fixture did not extend the grant under the durable horizon", client.initial, reply, oldLease, renewed)
+				t.Fatal("fixture did not extend the grant", client.initial, reply, oldLease, renewed)
 			}
 			arrival := oldEarly.Add(-time.Second)
 			if late {
@@ -140,14 +140,10 @@ func TestWorkspaceHeldRenewalBoundary(t *testing.T) {
 			}
 			q := authority.WorkspaceMoveRequest{RequestID: "renewed-forced", VolumeID: "v", ExpectedReplicaID: "r", TargetReplicaID: "r", ExpectedHost: "old", TargetHost: "new", ExpectedEpoch: 1, TargetDataAddr: "nd", TargetCtrlAddr: "nc", Kind: "forced", Force: true}
 			head := authority.WorkspaceHead{Gen: 7, Epoch: 1, Holder: "old/r", RemoteLSN: 42}
-			// The barrier is max(durable horizon, renewed grant) + skew; the old
+			// The barrier is the renewed grant + the persisted skew; the old
 			// grant's expiry plus skew is still too early.
-			barrierBase := renewed.ExpiresAtNS
-			if reply.ExpiresAtNs > barrierBase {
-				barrierBase = reply.ExpiresAtNs
-			}
-			boundary := time.Unix(0, barrierBase).Add(time.Duration(renewed.MaxClockSkewNS))
-			for _, when := range []time.Time{time.Unix(0, client.initial.ExpiresAtNs).Add(4 * time.Second), time.Unix(0, reply.ExpiresAtNs).Add(4 * time.Second), boundary.Add(-time.Nanosecond)} {
+			boundary := time.Unix(0, reply.ExpiresAtNs).Add(time.Duration(renewed.MaxClockSkewNS))
+			for _, when := range []time.Time{time.Unix(0, client.initial.ExpiresAtNs).Add(4 * time.Second), boundary.Add(-time.Nanosecond)} {
 				masterNS.Store(when.UnixNano())
 				if _, err := p.MoveWorkspace(ctx, q, head); err == nil {
 					t.Fatal("forced move ignored renewed expiry plus persisted margin")
