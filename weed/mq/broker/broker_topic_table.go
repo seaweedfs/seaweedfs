@@ -85,19 +85,10 @@ func requestedTopicTable(requested, stored *mq_pb.TopicTable) *mq_pb.TopicTable 
 	if requested.TableBucketArn == "" {
 		return nil
 	}
-	if sameTopicTable(requested, stored) {
+	if topictable.SameTable(requested, stored) {
 		return stored
 	}
 	return &mq_pb.TopicTable{TableBucketArn: requested.TableBucketArn, Namespace: requested.Namespace, Name: requested.Name}
-}
-
-// sameTopicTable reports whether a and b name the same table, whatever UUID
-// either has recorded.
-func sameTopicTable(a, b *mq_pb.TopicTable) bool {
-	if a == nil || b == nil {
-		return a == b
-	}
-	return a.TableBucketArn == b.TableBucketArn && a.Namespace == b.Namespace && a.Name == b.Name
 }
 
 // withTableUUID is tt recording tableUUID as the table it names.

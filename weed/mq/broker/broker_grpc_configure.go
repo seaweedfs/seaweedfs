@@ -8,6 +8,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/mq/pub_balancer"
 	"github.com/seaweedfs/seaweedfs/weed/mq/schema"
 	"github.com/seaweedfs/seaweedfs/weed/mq/topic"
+	"github.com/seaweedfs/seaweedfs/weed/mq/topictable"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/mq_pb"
 	"google.golang.org/grpc/codes"
@@ -84,7 +85,7 @@ func (b *MessageQueueBroker) configureTopic(ctx context.Context, t topic.Topic, 
 		retentionChanged := request.Retention != nil && !proto.Equal(request.Retention, resp.Retention)
 
 		table := requestedTopicTable(request.Table, resp.Table)
-		tableChanged := !sameTopicTable(table, resp.Table)
+		tableChanged := !topictable.SameTable(table, resp.Table)
 
 		if !repaired && !schemaChanged && !retentionChanged && !tableChanged {
 			glog.V(0).Infof("existing topic partitions %d: %+v", len(resp.BrokerPartitionAssignments), resp.BrokerPartitionAssignments)
@@ -139,7 +140,7 @@ func (b *MessageQueueBroker) configureTopic(ctx context.Context, t topic.Topic, 
 		prevTable = resp.Table
 	}
 	table := requestedTopicTable(request.Table, prevTable)
-	if prevTable != nil && !sameTopicTable(table, prevTable) {
+	if prevTable != nil && !topictable.SameTable(table, prevTable) {
 		if err := b.releaseTopicTable(ctx, t, prevTable); err != nil {
 			return nil, err
 		}

@@ -187,7 +187,7 @@ func TestTopicTableIsKeptInTopicConf(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !sameTopicTable(resp.Table, events) || !sameTopicTable(f.topicConf(t).Table, events) {
+	if !topictable.SameTable(resp.Table, events) || !topictable.SameTable(f.topicConf(t).Table, events) {
 		t.Fatalf("answered %v, stored %v", resp.Table, f.topicConf(t).Table)
 	}
 
@@ -197,14 +197,14 @@ func TestTopicTableIsKeptInTopicConf(t *testing.T) {
 	if _, err := configureTopic(t, b, &mq_pb.ConfigureTopicRequest{PartitionCount: 2}); err != nil {
 		t.Fatal(err)
 	}
-	if stored := f.topicConf(t); !sameTopicTable(stored.Table, events) || len(stored.BrokerPartitionAssignments) != 2 {
+	if stored := f.topicConf(t); !topictable.SameTable(stored.Table, events) || len(stored.BrokerPartitionAssignments) != 2 {
 		t.Fatalf("stored table %v with %d partitions", stored.Table, len(stored.BrokerPartitionAssignments))
 	}
 	got, err := b.GetTopicConfiguration(context.Background(), &mq_pb.GetTopicConfigurationRequest{Topic: fenceTestTopic.ToPbTopic()})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !sameTopicTable(got.Table, events) {
+	if !topictable.SameTable(got.Table, events) {
 		t.Fatalf("GetTopicConfiguration table %v", got.Table)
 	}
 
@@ -275,7 +275,7 @@ func TestConfigureTopicAdoptsItsOwnTable(t *testing.T) {
 	if again, _ := loadTestTable(t, catalog, "events"); again != location {
 		t.Fatalf("adopting replaced the table: %s, was %s", again, location)
 	}
-	if !sameTopicTable(f.topicConf(t).Table, testTopicTable(t, "events")) {
+	if !topictable.SameTable(f.topicConf(t).Table, testTopicTable(t, "events")) {
 		t.Fatalf("stored %v", f.topicConf(t).Table)
 	}
 }
@@ -351,7 +351,7 @@ func TestTopicCannotLeaveATableHoldingData(t *testing.T) {
 		if _, err := configureTopic(t, b, request); status.Code(err) != codes.FailedPrecondition {
 			t.Fatalf("%s: got %v, want FailedPrecondition", name, err)
 		}
-		if stored := f.topicConf(t); !sameTopicTable(stored.Table, events) || len(stored.BrokerPartitionAssignments) != 1 {
+		if stored := f.topicConf(t); !topictable.SameTable(stored.Table, events) || len(stored.BrokerPartitionAssignments) != 1 {
 			t.Fatalf("%s: stored table %v with %d partitions", name, stored.Table, len(stored.BrokerPartitionAssignments))
 		}
 	}
@@ -374,7 +374,7 @@ func TestTopicLeavesAnEmptyTable(t *testing.T) {
 	if _, err := configureTopic(t, b, &mq_pb.ConfigureTopicRequest{MessageRecordType: testRecordType, Table: testTopicTable(t, "other")}); err != nil {
 		t.Fatal(err)
 	}
-	if !sameTopicTable(f.topicConf(t).Table, testTopicTable(t, "other")) {
+	if !topictable.SameTable(f.topicConf(t).Table, testTopicTable(t, "other")) {
 		t.Fatalf("stored %v", f.topicConf(t).Table)
 	}
 	loadTestTable(t, tables, "other")
@@ -433,7 +433,7 @@ func TestTopicCannotLeaveATableItsPolicyHides(t *testing.T) {
 	if _, err := configureTopic(t, b, &mq_pb.ConfigureTopicRequest{MessageRecordType: testRecordType, Table: &mq_pb.TopicTable{}}); status.Code(err) != codes.FailedPrecondition {
 		t.Fatalf("got %v, want FailedPrecondition", err)
 	}
-	if !sameTopicTable(f.topicConf(t).Table, events) {
+	if !topictable.SameTable(f.topicConf(t).Table, events) {
 		t.Fatalf("stored %v", f.topicConf(t).Table)
 	}
 }
@@ -586,7 +586,7 @@ func TestTopicLeavesATableReplacedAtItsName(t *testing.T) {
 		if _, err := configureTopic(t, b, &mq_pb.ConfigureTopicRequest{MessageRecordType: testRecordType, Table: request}); err != nil {
 			t.Fatalf("leave for %v: %v", request, err)
 		}
-		if got := f.topicConf(t).Table; !sameTopicTable(got, requestedTopicTable(request, nil)) {
+		if got := f.topicConf(t).Table; !topictable.SameTable(got, requestedTopicTable(request, nil)) {
 			t.Fatalf("stored %v after leaving for %v", got, request)
 		}
 	}
@@ -608,7 +608,7 @@ func TestTopicCannotLeaveAfterAPropertyEdit(t *testing.T) {
 	if _, err := configureTopic(t, b, &mq_pb.ConfigureTopicRequest{MessageRecordType: testRecordType, Table: &mq_pb.TopicTable{}}); status.Code(err) != codes.FailedPrecondition {
 		t.Fatalf("got %v, want FailedPrecondition", err)
 	}
-	if !sameTopicTable(f.topicConf(t).Table, events) {
+	if !topictable.SameTable(f.topicConf(t).Table, events) {
 		t.Fatalf("stored %v", f.topicConf(t).Table)
 	}
 }

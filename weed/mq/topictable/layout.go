@@ -10,6 +10,7 @@ import (
 	"github.com/apache/iceberg-go"
 	"github.com/apache/iceberg-go/table"
 	"github.com/seaweedfs/seaweedfs/weed/mq/topic"
+	"github.com/seaweedfs/seaweedfs/weed/pb/mq_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/schema_pb"
 )
 
@@ -41,6 +42,15 @@ const (
 // /topics, so two topics share a value only when they share a topic.conf.
 func TopicPropertyValue(t topic.Topic) string {
 	return t.Namespace + "/" + t.Name
+}
+
+// SameTable reports whether a and b name the same table, whatever UUID
+// either has recorded.
+func SameTable(a, b *mq_pb.TopicTable) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return a.TableBucketArn == b.TableBucketArn && a.Namespace == b.Namespace && a.Name == b.Name
 }
 
 // Schema maps a topic's record type to the table's columns: the system
