@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/mq/topic"
@@ -94,20 +95,33 @@ func (b *MessageQueueBroker) sealDrainedPartition(ctx context.Context, t topic.T
 		return b.renewPartitionFence(ctx, p.Fence, true)
 	}
 	fencePath := topic.PartitionFencePath(t, partition)
-	current, _, _, err := filer_pb.GetEntry(ctx, b, util.FullPath(fencePath))
-	if errors.Is(err, filer_pb.ErrNotFound) || (err == nil && (current == nil || fenceSealed(current))) {
-		return nil
+	for {
+		current, _, _, err := filer_pb.GetEntry(ctx, b, util.FullPath(fencePath))
+		if errors.Is(err, filer_pb.ErrNotFound) || (err == nil && (current == nil || fenceSealed(current))) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		// a holder renewing it, as a follower storing what it took over does, seals it when done
+		if time.Since(time.Unix(current.GetAttributes().GetMtime(), 0)) >= fenceSealWait {
+			epoch, err := fenceEpoch(current)
+			if err != nil {
+				return err
+			}
+			_, err = b.writePartitionFence(ctx, fencePath, currentFenceCondition(current), epoch, true)
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(drainSealPoll):
+		}
 	}
-	if err != nil {
-		return err
-	}
-	epoch, err := fenceEpoch(current)
-	if err != nil {
-		return err
-	}
-	_, err = b.writePartitionFence(ctx, fencePath, currentFenceCondition(current), epoch, true)
-	return err
 }
+
+// drainSealPoll is how often a drain looks again at a fence another holder is still renewing.
+var drainSealPoll = time.Second
 
 // called by broker leader to drain existing partitions.
 // new/updated partitions will be detected by broker from the filer

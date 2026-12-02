@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/seaweedfs/seaweedfs/weed/mq"
 	"github.com/seaweedfs/seaweedfs/weed/mq/pub_balancer"
 	"github.com/seaweedfs/seaweedfs/weed/mq/topic"
 	"github.com/seaweedfs/seaweedfs/weed/pb/mq_pb"
@@ -92,6 +93,43 @@ func TestFailedRepartitionKeepsTheOldRangesWritable(t *testing.T) {
 	}
 	if _, err := local.PublishWithOffset(&mq_pb.DataMessage{Key: []byte("k"), Value: []byte("v"), TsNs: time.Now().UnixNano()}); err != nil {
 		t.Fatalf("the assigned range refuses writes: %v", err)
+	}
+}
+
+// A follower that took the fence over and is still storing what it acked keeps
+// it: the drain leaves the fence to it until it seals it, so its writes land.
+func TestDrainLeavesAFenceTakenOverByAFollower(t *testing.T) {
+	f, b := newFencingFiler(t)
+	b.localTopicManager = topic.NewLocalTopicManager()
+	path := topic.PartitionFencePath(fenceTestTopic, fenceTestPartition)
+	follower := fenceAt("127.0.0.1:19999", "1", time.Now().Unix(), false)
+	f.put(path, follower)
+
+	drained := make(chan struct{})
+	go func() {
+		defer close(drained)
+		drain(t, b)
+	}()
+	time.Sleep(200 * time.Millisecond)
+	if got := f.entry(path); fenceSealed(got) || string(got.Extended[mq.ExtendedAttrFenceWriter]) != "127.0.0.1:19999" {
+		t.Fatal("the drain took the fence from the follower storing under it")
+	}
+	select {
+	case <-drained:
+		t.Fatal("the drain answered before the range was sealed")
+	default:
+	}
+
+	// the follower stores its last window and seals the fence itself
+	sealed := fenceAt("127.0.0.1:19999", "1", time.Now().Unix(), true)
+	f.put(path, sealed)
+	select {
+	case <-drained:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the drain did not see the follower's seal")
+	}
+	if got := f.entry(path); !proto.Equal(got, sealed) {
+		t.Fatalf("fence %v, want the follower's seal as it wrote it", got)
 	}
 }
 
