@@ -63,9 +63,10 @@ func TestWALWriteHoldCapWhileProgressMoves(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := WithWALWriteHold(context.Background(), s, time.Now(), 25*time.Second, false)
 		defer cancel()
-		stop := make(chan struct{})
+		stop, joined := make(chan struct{}), make(chan struct{})
 		go func() {
-			for {
+			defer close(joined)
+			for i := 0; i < 30; i++ {
 				select {
 				case <-stop:
 					return
@@ -78,6 +79,7 @@ func TestWALWriteHoldCapWhileProgressMoves(t *testing.T) {
 		start := time.Now()
 		_, err := s.WriteContext(ctx, 16, blk(16))
 		close(stop)
+		<-joined
 		FinishWALWriteHold(ctx, err)
 		if !errors.Is(err, ErrWALHoldCap) {
 			t.Fatalf("cap was not typed: %v", err)

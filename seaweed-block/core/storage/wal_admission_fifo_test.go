@@ -288,3 +288,80 @@ func TestWALAdmissionResamplesAfterOlderBatchChangesHead(t *testing.T) {
 		}
 	})
 }
+
+func TestWALAdmissionActiveAppendPinsReorderedCancellation(t *testing.T) {
+	s := admissionPressureV3(t, 0)
+	synctest.Test(t, func(t *testing.T) {
+		older := WithWALWriteArrival(context.Background(), s, time.Now())
+		older, cancelOld := context.WithCancel(older)
+		defer cancelOld()
+		time.Sleep(time.Millisecond)
+		active := WithWALWriteArrival(context.Background(), s, time.Now())
+		if err := s.admission.acquireContext(active, time.Minute, nil); err != nil {
+			t.Fatal(err)
+		}
+		released := false
+		younger, cancelYoung := context.WithCancel(context.Background())
+		defer cancelYoung()
+		oldDone, youngDone := make(chan error, 1), make(chan error, 1)
+		defer func() {
+			cancelOld()
+			cancelYoung()
+			if !released {
+				s.admission.Release()
+			}
+			synctest.Wait()
+		}()
+		go func() {
+			err := s.admission.acquireContext(younger, time.Minute, nil)
+			if err == nil {
+				s.admission.Release()
+			}
+			youngDone <- err
+		}()
+		synctest.Wait()
+		go func() {
+			err := s.admission.acquireContext(older, time.Minute, nil)
+			if err == nil {
+				s.admission.Release()
+			}
+			oldDone <- err
+		}()
+		synctest.Wait()
+		// An older re-entry may reorder pending tickets, never the append that has
+		// already been admitted. Cancelling that re-entry must retain the live head.
+		a := s.admission
+		a.queueMu.Lock()
+		pinned := a.first == a.active && a.first != nil && a.first.next != nil && a.first.next.order == admissionArrival(older, a).order
+		a.queueMu.Unlock()
+		if !pinned {
+			t.Fatal("older re-entry displaced the active append")
+		}
+		cancelOld()
+		synctest.Wait()
+		if err := <-oldDone; err != context.Canceled {
+			t.Fatalf("cancelled re-entry: %v", err)
+		}
+		select {
+		case err := <-youngDone:
+			t.Fatalf("younger append passed active head: %v", err)
+		default:
+		}
+		a.queueMu.Lock()
+		pinned = a.first == a.active && a.first.next == a.last
+		a.queueMu.Unlock()
+		if !pinned {
+			t.Fatal("reordered cancellation damaged the active head")
+		}
+		a.Release()
+		released = true
+		synctest.Wait()
+		if err := <-youngDone; err != nil {
+			t.Fatal(err)
+		}
+		if err := a.Acquire(time.Second); err != nil {
+			t.Fatalf("queue not drained: %v", err)
+		}
+		a.Release()
+	})
+}
