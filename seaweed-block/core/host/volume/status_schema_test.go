@@ -27,6 +27,7 @@ var statusRoutes = []struct {
 	typ         reflect.Type
 }{
 	{"/status", "the volume's authority and health projection", reflect.TypeOf(StatusProjection{})},
+	{"/status/recovery-progress", "completed recovery work in this holder process; reading never renews progress", reflect.TypeOf(RecoveryProgressStatus{})},
 	{"/status/peers", "replication peers of the served volume", reflect.TypeOf(peersStatusBody{})},
 	{"/status/durable", "durable store state of the served volume", reflect.TypeOf(durableStatusBody{})},
 	{"/status/wal-hold", "atomic WAL hold observations scoped to this process and store open", reflect.TypeOf(walHoldStatusBody{})},

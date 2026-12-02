@@ -82,16 +82,20 @@ type recoveryWatchdog struct {
 	timeout time.Duration
 	now     func() time.Time
 
-	primarySince    time.Time // zero unless this replica holds the primary assignment
-	primaryEpoch    uint64
-	supportingSince time.Time // zero unless admitted as a supporting replica
-	supportingEpoch uint64
-	timedOut        bool // recovery_stalled latched until a ready fact
-	awaiting        int  // authority waits in progress: the window is paused while > 0
-	readySeen       bool // promotion-ready once in this primary assignment: disarmed
-	progressPhase   storage.RecoveryPhase
-	progressDone    uint64
-	lastProgress    time.Time
+	primarySince       time.Time // zero unless this replica holds the primary assignment
+	primaryEpoch       uint64
+	supportingSince    time.Time // zero unless admitted as a supporting replica
+	supportingEpoch    uint64
+	timedOut           bool // recovery_stalled latched until a ready fact
+	awaiting           int  // authority waits in progress: the window is paused while > 0
+	authorityWaitSince time.Time
+	readySeen          bool // promotion-ready once in this primary assignment: disarmed
+	progressPhase      storage.RecoveryPhase
+	progressDone       uint64
+	fenceBytes         uint64
+	replayRecords      uint64
+	counterProgressAt  time.Time
+	lastProgress       time.Time
 }
 
 func newRecoveryWatchdog(timeout time.Duration) *recoveryWatchdog {
@@ -123,6 +127,40 @@ func (h *Host) ReportRecoveryProgress(phase storage.RecoveryPhase, done uint64) 
 		w.timedOut = true
 	}
 	w.progressPhase, w.progressDone, w.lastProgress = phase, done, now
+	switch phase {
+	case storage.RecoveryFence:
+		w.fenceBytes = done
+		w.counterProgressAt = now
+	case storage.RecoveryReplay:
+		w.replayRecords = done
+		w.counterProgressAt = now
+	}
+}
+
+// RecoveryProgressStatus is an observation of completed startup work in one
+// process incarnation. Reading it does not renew the window or grant readiness.
+type RecoveryProgressStatus struct {
+	ProcessID          string                // holder process incarnation; counters must not cross it
+	VolumeID           string                // served volume
+	Phase              storage.RecoveryPhase // highest completed phase in fixed recovery order
+	Completed          uint64                // cumulative completed work in Phase
+	FenceBytes         uint64                // bytes whose fence sync completed
+	ReplayRecords      uint64                // WAL records replayed, not bytes
+	CounterProgressAt  time.Time             // last completed replay record or synced fence slice; phase-only reports do not change it
+	LastProgress       time.Time             // last new completed frontier or authority-wait end
+	AuthorityWaitSince time.Time             // start of the current master-owned pause
+	AwaitingAuthority  bool                  // the master-owned authority wait pauses the window
+	Stalled            bool                  // recovery_stalled latch; late work cannot clear it
+}
+
+func (h *Host) recoveryProgressStatus() RecoveryProgressStatus {
+	w := h.wd
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return RecoveryProgressStatus{ProcessID: h.incarnation, VolumeID: h.cfg.VolumeID,
+		Phase: w.progressPhase, Completed: w.progressDone, FenceBytes: w.fenceBytes,
+		ReplayRecords: w.replayRecords, CounterProgressAt: w.counterProgressAt, LastProgress: w.lastProgress,
+		AwaitingAuthority: w.awaiting > 0, AuthorityWaitSince: w.authorityWaitSince, Stalled: w.timedOut}
 }
 
 // ReportAuthorityWait observes the chunk layer's wait for master
@@ -158,6 +196,7 @@ func (w *recoveryWatchdog) authorityWaitEnds() {
 	w.awaiting--
 	if w.awaiting == 0 {
 		w.lastProgress = w.now()
+		w.authorityWaitSince = time.Time{}
 	}
 }
 
@@ -175,6 +214,9 @@ func (w *recoveryWatchdog) authorityWaitStarts() (fired bool) {
 		if w.now().Sub(since) >= w.timeout {
 			w.timedOut, fired = true, true
 		}
+	}
+	if w.awaiting == 0 {
+		w.authorityWaitSince = w.now()
 	}
 	w.awaiting++
 	return fired
