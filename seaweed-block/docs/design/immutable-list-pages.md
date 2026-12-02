@@ -61,8 +61,20 @@ fields, kind confusion, identity/hash mismatch, counts, canonical ordering,
 forbidden paths and size/entry limits. Unknown newer versions are refused.
 
 The fallback cleaner stays a full mark/sweep until a separately reviewed
-switch, made safe for reachable list/intent objects. Nothing in this codec
-starts that switch or weakens existing reclamation protections.
+switch. Its catalog pass now also enumerates `lists/` in bounded pages after
+the root, segment and chunk phases, using the same holder/session and
+conditional removal guards. It authenticates the whole HEAD-reachable chain
+before removing any candidate page, preserving shared tails; a missing
+continuation stops retirement. A restarted catalog can re-enumerate from the
+beginning: completed deletions are absent and cannot be deleted again. The
+in-memory cursor only schedules retries; it grants no reclamation authority.
+Maintenance totals include list pages, with separate `plannedLists` and
+`removedLists` counters so they never count as chunks.
+
+This is the compatibility sweep, not the by-change switch. Complete V8
+producer/consumer activation, restore-source and volume-delete progress
+integration, and their crash/counting qualification remain required. No
+proportional-to-changes claim is made for this full namespace scan.
 ## Publication, continuation and retirement
 
 ```mermaid
@@ -195,6 +207,19 @@ The offline consumer refinement and its
 new authority branch require exact-head model/code review before activation.
 No product delete driver calls this seam yet. The one-slot admission capacity,
 remaining producer wiring and Linux/race qualification remain outstanding.
+
+The catalog exposes `CleanSnapshotDeletePage` for an executor to resume exactly
+one page from the current durable intent. It reconstructs the store and reader
+from the full volume reference and delegates to the same guarded consumer;
+it neither claims the volume nor looks up a receipt. `pending` is meaningful
+only on success. No directory listing is used, and an unread tail is left for
+the next call. A failed cursor CAS leaves that page pending; a lost reply is
+settled from HEAD. The catalog restart controls count actual conditional
+deletions and require each completed object to be deleted once. Live-root
+reachability still has its existing manifest-read cost: absence of namespace
+enumeration is not a claim that the whole path is proportional to changes.
+Automatic maintenance and general drop/upload-intent producer wiring are not
+enabled by exposing this catalog entry point.
 
 The generic `StageListPage` rejects snapshot-delete intent before any HEAD or
 object I/O, just as generic publication and consumption reject that kind. Its
