@@ -255,7 +255,7 @@ func (env *handoffEnv) restoreAttached(t *testing.T, src, snap, target string) {
 	env.h.command(t, "ops", "chunk", "restore", "--master", env.h.masterAddr, "--source", src, "--snapshot", snap, "--target", target,
 		"--chunk-filer", env.cluster.filerGRPC, "--chunk-path", env.chunkPath)
 	d := env.h.start(t, "blockvolume-"+target, env.h.volume, env.volArgsFor(b)...)
-	d.waitLog(t, 60*time.Second, fmt.Sprintf("blockvolume: volume %s adopted as PRIMARY at r1@", target))
+	waitC3RecoveryPrimary(t, d, b.status, target)
 	poll(t, 60*time.Second, fmt.Sprintf("%s never reported its frontend ready", target), func() bool {
 		return volumeFrontendReady(b.status, target)
 	})
@@ -425,7 +425,7 @@ func (env *handoffEnv) restoreInto(t *testing.T, src, snap, target string) {
 	env.h.command(t, "ops", "chunk", "restore", "--master", env.h.masterAddr, "--source", src, "--snapshot", snap, "--target", target,
 		"--chunk-filer", env.cluster.filerGRPC, "--chunk-path", env.chunkPath)
 	d := env.h.start(t, "blockvolume-"+target, env.h.volume, env.volArgsFor(b)...)
-	d.waitLog(t, 60*time.Second, fmt.Sprintf("blockvolume: volume %s adopted as PRIMARY at r1@", target))
+	waitC3RecoveryPrimary(t, d, b.status, target)
 	poll(t, 60*time.Second, fmt.Sprintf("%s never reported its frontend ready", target), func() bool {
 		return volumeFrontendReady(b.status, target)
 	})
