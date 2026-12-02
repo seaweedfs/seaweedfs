@@ -195,6 +195,20 @@ func TestLoadReadsAtTheOwnerFiler(t *testing.T) {
 	}
 }
 
+// While the owner of a position is not known yet, as before the lock ring is
+// learned, another filer's answer is not taken: its "not found" may only mean
+// it has not caught up, and a takeover there would rewind the partition.
+func TestAPositionWaitsForItsOwnerToBeKnown(t *testing.T) {
+	_, s := newFencedStorage(t)
+	s.WriteOwner = func(string) pb.ServerAddress { return "" }
+	if _, err := s.LoadConsumerGroupPosition(context.Background(), fenceTopic, fencePartition, "forwarder"); err == nil || errors.Is(err, filer_pb.ErrNotFound) {
+		t.Fatalf("load with no owner known: %v, want an error other than not found", err)
+	}
+	if err := savePosition(s, 10, 5, "a"); err == nil {
+		t.Fatal("fenced save with no owner known succeeded")
+	}
+}
+
 func TestFencedSaveReadsAndWritesAtTheOwnerFiler(t *testing.T) {
 	// the accessor's filer holds an older copy than the key's owner
 	replica, s := newFencedStorage(t)

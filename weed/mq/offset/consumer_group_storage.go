@@ -298,12 +298,16 @@ func (f *FilerConsumerGroupOffsetStorage) ListConsumerGroupPositions(ctx context
 }
 
 // withPositionFiler runs fn against the filer owning routeKey when WriteOwner
-// names one, so a load sees what a fenced save there wrote, else any filer.
+// is set, so a load sees what a fenced save there wrote, else any filer. With
+// WriteOwner set but no owner known yet it fails rather than ask another filer,
+// whose "not found" may only mean it has not caught up.
 func (f *FilerConsumerGroupOffsetStorage) withPositionFiler(routeKey string, fn func(filer_pb.SeaweedFilerClient) error) error {
 	if f.WriteOwner != nil {
-		if owner := f.WriteOwner(routeKey); owner != "" {
-			return pb.WithGrpcFilerClient(false, 0, owner, f.filerClientAccessor.GetGrpcDialOption(), f.filerClientAccessor.TokenSource, fn)
+		owner := f.WriteOwner(routeKey)
+		if owner == "" {
+			return fmt.Errorf("no filer owns %s yet", routeKey)
 		}
+		return pb.WithGrpcFilerClient(false, 0, owner, f.filerClientAccessor.GetGrpcDialOption(), f.filerClientAccessor.TokenSource, fn)
 	}
 	return f.filerClientAccessor.WithFilerClient(false, fn)
 }
