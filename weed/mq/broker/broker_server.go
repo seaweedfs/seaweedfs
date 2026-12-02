@@ -135,7 +135,7 @@ func NewMessageBroker(option *MessageQueueBrokerOption, grpcDialOption grpc.Dial
 		},
 	}
 	mqBroker.fca = fca
-	mqBroker.tableFilers = topicTableFilers{fca}
+	mqBroker.tableFilers = mqBroker.newTopicTableFilers()
 	mqBroker.topicTables = icebergcatalog.NewServer(mqBroker.tableFilers, nil)
 	subCoordinator.FilerClientAccessor = fca
 

@@ -3,6 +3,7 @@ package broker
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 
 	"github.com/apache/iceberg-go"
@@ -11,11 +12,13 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/mq/topic"
 	"github.com/seaweedfs/seaweedfs/weed/mq/topictable"
+	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/mq_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/schema_pb"
 	icebergcatalog "github.com/seaweedfs/seaweedfs/weed/s3api/iceberg"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables"
+	"github.com/seaweedfs/seaweedfs/weed/security"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -26,6 +29,33 @@ import (
 // answer the same. An internal error is the filer failing, and fails over.
 type topicTableFilers struct {
 	fca *filer_client.FilerClientAccessor
+}
+
+// newTopicTableFilers gives the catalog every discovered filer to fail over
+// to; the broker's own accessor stays on the current filer.
+func (b *MessageQueueBroker) newTopicTableFilers() topicTableFilers {
+	return topicTableFilers{&filer_client.FilerClientAccessor{
+		GetGrpcDialOption: b.GetGrpcDialOption,
+		TokenSource:       security.FilerAdminToken,
+		GetFilers:         b.discoveredFilers,
+	}}
+}
+
+// discoveredFilers is every filer the broker knows, the current one first.
+func (b *MessageQueueBroker) discoveredFilers() []pb.ServerAddress {
+	b.filersLock.RLock()
+	defer b.filersLock.RUnlock()
+	var others []pb.ServerAddress
+	for filer := range b.filers {
+		if filer != b.currentFiler {
+			others = append(others, filer)
+		}
+	}
+	slices.Sort(others)
+	if b.currentFiler == "" {
+		return others
+	}
+	return append([]pb.ServerAddress{b.currentFiler}, others...)
 }
 
 func (f topicTableFilers) WithFilerClient(streamingMode bool, fn func(filer_pb.SeaweedFilerClient) error) error {

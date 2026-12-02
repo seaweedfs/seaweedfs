@@ -449,3 +449,25 @@ func TestTopicTableFilersFailOverAnInternalError(t *testing.T) {
 		t.Fatalf("load of a missing table: %v, want NoSuchTable", err)
 	}
 }
+
+// The broker's current filer failing inside the catalog sends the call to
+// another filer the broker has discovered.
+func TestTopicTablesFailOverToADiscoveredFiler(t *testing.T) {
+	_, b := newBalancer(t, "127.0.0.1:18888")
+	tables := withTableBucket(t, b)
+	createForeignTable(t, tables, "events", testRecordType, nil)
+
+	broken := serveFiler(t, &filer_pb.UnimplementedSeaweedFilerServer{})
+	healthy := serveFiler(t, tables.filer)
+	b.currentFiler = broken
+	b.filers = map[pb.ServerAddress]struct{}{broken: {}, healthy: {}}
+	if got := b.discoveredFilers(); len(got) != 2 || got[0] != broken {
+		t.Fatalf("discovered %v, want the current filer first", got)
+	}
+	catalog := icebergcatalog.NewServer(b.newTopicTableFilers(), nil)
+	for i := 0; i < 5; i++ {
+		if _, _, err := catalog.LoadTable(t.Context(), testTableBucket, []string{testTableNamespace}, "events", ""); err != nil {
+			t.Fatalf("load %d: %v", i, err)
+		}
+	}
+}
