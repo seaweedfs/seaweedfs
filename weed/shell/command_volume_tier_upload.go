@@ -169,10 +169,10 @@ func doVolumeTierUpload(commandEnv *CommandEnv, writer io.Writer, collectionPatt
 		return fmt.Errorf("volume %d has no replicas in collection %s", vid, collection)
 	}
 
-	// Freeze the replicas for the upload. canDelete keeps deletes accepted so
-	// TTL expiry keeps draining the volume while it is being copied; without
-	// it every delete would fail until the volume server restarts.
-	marked, err := markTierUploadReplicasReadonly(context.Background(), commandEnv.option.GrpcDialOption, vid, existingLocations)
+	// Deletes stay refused until the .idx reaches every replica: a tombstone
+	// appended to the source .dat during the copy fails the attach, and one
+	// landing after a replica's .idx copy is lost on that replica.
+	marked, err := markVolumeReplicasWritable(context.Background(), commandEnv.option.GrpcDialOption, vid, existingLocations, false, false)
 	if err != nil {
 		restoreTierUploadReplicasWritable(commandEnv, vid, marked)
 		return fmt.Errorf("mark volume %d as readonly on %s: %v", vid, existingLocations[0].Url, err)
@@ -211,21 +211,8 @@ func doVolumeTierUpload(commandEnv *CommandEnv, writer io.Writer, collectionPatt
 	return nil
 }
 
-// markTierUploadReplicasReadonly freezes each replica while still accepting
-// deletes (canDelete), returning the ones that took the mark so a failure can
-// roll back exactly those.
-func markTierUploadReplicasReadonly(ctx context.Context, grpcDialOption grpc.DialOption, volumeId needle.VolumeId, locations []wdclient.Location) (marked []wdclient.Location, err error) {
-	for _, location := range locations {
-		if err = markVolumeState(ctx, grpcDialOption, volumeId, location.ServerAddress(), false, true, false); err != nil {
-			return
-		}
-		marked = append(marked, location)
-	}
-	return
-}
-
-// restoreTierUploadReplicasWritable reopens replicas frozen by
-// markTierUploadReplicasReadonly after a failed upload. Failures are logged,
+// restoreTierUploadReplicasWritable reopens replicas frozen for a failed
+// upload. Failures are logged,
 // not returned, so the original error reaches the caller.
 func restoreTierUploadReplicasWritable(commandEnv *CommandEnv, volumeId needle.VolumeId, locations []wdclient.Location) {
 	for _, location := range locations {
