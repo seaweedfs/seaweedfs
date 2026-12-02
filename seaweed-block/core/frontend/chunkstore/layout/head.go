@@ -681,7 +681,14 @@ func runTransition(ctx context.Context, st HeadStore, cause HeadWriteCause, t fu
 	if err != nil || !changed {
 		return next, err
 	}
-	if err := next.check(); err != nil {
+	// Every write that leaves a version-1 HEAD stamps its unstamped
+	// snapshots here, once for every writer: a legacy snapshot of an
+	// upgraded volume and one this write creates both get this write's
+	// generation.
+	if next, err = next.stampedForWrite(h.Gen); err != nil {
+		return Head{}, err
+	}
+	if err := next.checkWrite(); err != nil {
 		return Head{}, err
 	}
 	// Preserve the observed session for logging when the transition closes it.
