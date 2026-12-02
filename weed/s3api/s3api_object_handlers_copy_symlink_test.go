@@ -1,6 +1,7 @@
 package s3api
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -15,6 +16,20 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// dirAwareFiler answers a file create over a directory the way the filer does,
+// so the gateway writes the object onto the directory as a prefix object.
+type dirAwareFiler struct{ *copyACLFiler }
+
+func (f *dirAwareFiler) CreateEntry(ctx context.Context, req *filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error) {
+	f.mu.Lock()
+	existing := f.entries[req.Directory+"/"+req.Entry.Name]
+	f.mu.Unlock()
+	if existing != nil && existing.IsDirectory && !req.Entry.IsDirectory {
+		return &filer_pb.CreateEntryResponse{Error: "existing entry is a directory", ErrorCode: filer_pb.FilerError_EXISTING_IS_DIRECTORY}, nil
+	}
+	return f.copyACLFiler.CreateEntry(ctx, req)
+}
+
 // A symlink made through a mount is an entry with a target and no data. Its
 // copy must be a symlink to the same target, not an empty regular file, both
 // when it goes to another key and when a self-copy rewrites its metadata. The
@@ -28,6 +43,7 @@ func TestCopyObjectKeepsSymlink(t *testing.T) {
 		replace bool
 		regular bool
 		prefix  bool
+		ontoDir bool
 	}{
 		{name: "to another key"},
 		{name: "to another key replacing metadata", replace: true},
@@ -35,9 +51,11 @@ func TestCopyObjectKeepsSymlink(t *testing.T) {
 		{name: "onto itself through the owner filer", self: true, replace: true, routed: true},
 		{name: "regular file stays regular", regular: true},
 		{name: "prefix object promoted from a symlink stays a directory", self: true, replace: true, routed: true, prefix: true},
+		{name: "prefix object promoted from a symlink stays a directory under the bucket lock", self: true, replace: true, prefix: true},
+		{name: "onto a key other keys are nested under", ontoDir: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			filer := &copyACLFiler{ambiguousPutFiler: &ambiguousPutFiler{apply: true, entries: map[string]*filer_pb.Entry{}}}
+			filer := &dirAwareFiler{&copyACLFiler{ambiguousPutFiler: &ambiguousPutFiler{apply: true, entries: map[string]*filer_pb.Entry{}}}}
 			address := startFakeFiler(t, filer)
 			s3a := newPutTestServer(t, address)
 			s3a.iam = &IdentityAccessManagement{}
@@ -66,6 +84,11 @@ func TestCopyObjectKeepsSymlink(t *testing.T) {
 			if tt.self {
 				key = source
 			}
+			if tt.ontoDir {
+				filer.entries["/buckets/"+bucket+"/"+key] = &filer_pb.Entry{Name: "python", IsDirectory: true,
+					Attributes: &filer_pb.FuseAttributes{FileMode: uint32(os.ModeDir | 0755)}}
+				filer.entries["/buckets/"+bucket+"/"+key+"/child"] = &filer_pb.Entry{Name: "child", Content: []byte("child data")}
+			}
 			req := httptest.NewRequest(http.MethodPut, "/"+bucket+"/"+key, nil)
 			req = mux.SetURLVars(req, map[string]string{"bucket": bucket, "object": key})
 			req.Header.Set("X-Amz-Copy-Source", "/"+bucket+"/"+source)
@@ -87,10 +110,19 @@ func TestCopyObjectKeepsSymlink(t *testing.T) {
 				require.Equal(t, []byte("data"), stored.Content)
 				return
 			}
-			if tt.prefix {
+			if tt.prefix || tt.ontoDir {
+				// The object lands on the directory, which must keep no type bit
+				// but its own. Written as a prefix object (all but the routed
+				// self-copy), it is also made traversable.
+				want := uint32(os.ModeDir) | defaultFileMode
+				if !tt.routed {
+					want |= 0111
+				}
 				require.True(t, stored.IsDirectory)
-				require.Equal(t, uint32(os.ModeDir)|defaultFileMode, stored.Attributes.FileMode,
-					"self-copy of a prefix object stored mode %v", os.FileMode(stored.Attributes.FileMode))
+				require.Equal(t, want, stored.Attributes.FileMode,
+					"copy onto a prefix object stored mode %v", os.FileMode(stored.Attributes.FileMode))
+				require.True(t, stored.IsPrefixObject())
+				require.NotNil(t, filer.entries["/buckets/"+bucket+"/"+key+"/child"])
 				return
 			}
 			require.Equal(t, uint32(os.ModeSymlink)|defaultFileMode, stored.Attributes.FileMode,
