@@ -4,10 +4,13 @@ import (
 	"bytes"
 	"crypto/sha1"
 	"encoding/hex"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/seaweedfs/seaweed-block/core/storage"
@@ -76,16 +79,71 @@ func TestAttestationGoldenFileIsTheV100File(t *testing.T) {
 	}
 }
 
-// Today's store writes the v1.0.0 file for the same steps.
-func TestAttestationsWriteTheV100File(t *testing.T) {
+// Today's store writes the v1.0.0 file's volumes for the same steps, inside
+// this version's envelope: {"format":2,"volumes":<the v1.0.0 bytes>}. The
+// one change since v1.0.0, by the format path: a v1.0.x master refuses the
+// envelope at start (TestAV100MasterRefusesTheAttestationEnvelope).
+func TestAttestationsWriteTheV100FileInTheEnvelope(t *testing.T) {
 	dir := t.TempDir()
 	goldenAttestations(t, dir)
 	got, err := os.ReadFile(filepath.Join(dir, storeAttestationFile))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := readGoldenAttestations(t); !bytes.Equal(got, want) {
+	want := append(append([]byte(`{"format":2,"volumes":`), readGoldenAttestations(t)...), '}')
+	if !bytes.Equal(got, want) {
 		t.Fatalf("%s\n got  %s\n want %s", goldenAttestationFix, got, want)
+	}
+}
+
+// A v1.0.x master decodes store-attestations.json as a bare map of volume
+// records (json.Unmarshal into map[string]attestedStores, its
+// loadStoreAttestations), and its New returns that error before it listens
+// or publishes. The envelope fails that decode; today's master reads both
+// forms, and a master started on a v1.0.x store rewrites it as the envelope
+// before it serves.
+func TestAV100MasterRefusesTheAttestationEnvelope(t *testing.T) {
+	dir := t.TempDir()
+	goldenAttestations(t, dir)
+	b, err := os.ReadFile(filepath.Join(dir, storeAttestationFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var v100 map[string]attestedStores // v1.0.x's decode, verbatim
+	if err := json.Unmarshal(b, &v100); err == nil {
+		t.Fatalf("a v1.0.x master's decode accepted the file written now: %v", v100)
+	}
+	if bad := readAttestations(dir); len(bad) != 0 {
+		t.Fatalf("today's master does not read its own envelope: %v", bad)
+	}
+	// A v1.0.x store (the bare map) is read, and ensureEnvelope rewrites it.
+	old := t.TempDir()
+	if err := os.WriteFile(filepath.Join(old, storeAttestationFile), readGoldenAttestations(t), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	s, err := loadStoreAttestations(old)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bad := readAttestations(old); len(bad) != 0 {
+		t.Fatalf("today's master does not read the v1.0.x form: %v", bad)
+	}
+	if err := s.ensureEnvelope(); err != nil {
+		t.Fatal(err)
+	}
+	b, err = os.ReadFile(filepath.Join(old, storeAttestationFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(b, &v100); err == nil {
+		t.Fatal("after ensureEnvelope, a v1.0.x master's decode still accepts the store")
+	}
+	// An envelope of a later format is refused by this master too.
+	if err := os.WriteFile(filepath.Join(old, storeAttestationFile), []byte(`{"format":3,"volumes":{}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loadStoreAttestations(old); err == nil {
+		t.Fatal("this master accepted attestation format 3")
 	}
 }
 
@@ -156,5 +214,131 @@ func TestAttestationReadCheckSeesLostState(t *testing.T) {
 				t.Fatalf("losing %s passes the read check", c.name)
 			}
 		})
+	}
+}
+
+// The envelope's volumes are an explicit object: a missing or null one is
+// refused (never read as no attestations), {} is no volumes. A v1.0.x file
+// whose volumes are named "format" or "volumes" is still read as the bare
+// map it is.
+func TestAttestationEnvelopeNeedsItsVolumesObject(t *testing.T) {
+	load := func(body string) (*storeAttestations, error) {
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, storeAttestationFile), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return loadStoreAttestations(dir)
+	}
+	for _, body := range []string{`{"format":2}`, `{"format":2,"volumes":null}`, `{"format":2, "volumes" : null }`, `{"format":2,"volumes":[]}`, `{"format":2,"volumes":"x"}`, `{"format":2,"volumes":{},"Volumes":null}`} {
+		if _, err := load(body); err == nil {
+			t.Errorf("%s was read (as no attestations)", body)
+		}
+	}
+	if s, err := load(`{"format":2,"volumes":{}}`); err != nil || len(s.vols) != 0 || !s.enveloped {
+		t.Errorf("an empty volumes object: %v %+v", err, s)
+	}
+	s, err := load(`{"format":{"primary":"r1","epoch":2,"stores":{}},"volumes":{"primary":"r2","epoch":3,"stores":{}}}`)
+	if err != nil || s.enveloped || s.vols["format"].Primary != "r1" || s.vols["volumes"].Primary != "r2" {
+		t.Errorf("a v1.0.x file with volumes named format and volumes: %v %+v", err, s)
+	}
+}
+
+// An envelope already on disk is fsynced again (file and directory) on every
+// start: a start that renamed it in and then failed its directory fsync must
+// not leave the next start serving on an envelope that may not survive a
+// crash.
+func TestAttestationEnvelopeIsSyncedAtEveryStart(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, storeAttestationFile), readGoldenAttestations(t), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	saved := syncAttestationDir
+	t.Cleanup(func() { syncAttestationDir = saved })
+	syncs := 0
+	syncAttestationDir = func(string) error { syncs++; return errors.New("injected directory fsync failure") }
+	s, err := loadStoreAttestations(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ensureEnvelope(); err == nil {
+		t.Fatal("a failed directory fsync of the first envelope write was not an error (the master would serve)")
+	}
+	// The process restarts: the envelope is on disk (the rename happened).
+	s, err = loadStoreAttestations(dir)
+	if err != nil || !s.enveloped {
+		t.Fatalf("restart: %v enveloped=%v", err, s != nil && s.enveloped)
+	}
+	syncs = 0
+	if err := s.ensureEnvelope(); err == nil || syncs != 1 {
+		t.Fatalf("restart with the directory fsync still failing: err=%v, %d directory fsyncs (want an error after one)", err, syncs)
+	}
+	syncAttestationDir = func(string) error { syncs++; return nil }
+	syncs = 0
+	if err := s.ensureEnvelope(); err != nil || syncs != 1 {
+		t.Fatalf("restart: err=%v, %d directory fsyncs, want one before serving", err, syncs)
+	}
+}
+
+// The envelope round-trips: loading a written envelope and writing it again
+// gives the same bytes.
+func TestAttestationEnvelopeRoundTrips(t *testing.T) {
+	dir := t.TempDir()
+	goldenAttestations(t, dir)
+	first, err := os.ReadFile(filepath.Join(dir, storeAttestationFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := loadStoreAttestations(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.mu.Lock()
+	err = s.persist(s.vols)
+	s.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	again, err := os.ReadFile(filepath.Join(dir, storeAttestationFile))
+	if err != nil || !bytes.Equal(first, again) {
+		t.Fatalf("round trip changed the envelope (%v): %s / %s", err, first, again)
+	}
+}
+
+// master.New refuses to serve when the attestation envelope cannot be made
+// durable: it returns the error before it listens.
+func TestMasterNewRefusesWhenTheEnvelopeIsNotDurable(t *testing.T) {
+	saved := syncAttestationDir
+	t.Cleanup(func() { syncAttestationDir = saved })
+	syncAttestationDir = func(string) error { return errors.New("injected directory fsync failure") }
+	h, err := New(Config{AuthorityStoreDir: t.TempDir(), Listen: "127.0.0.1:0"})
+	if err == nil {
+		closeTestMaster(t, h)
+		t.Fatal("master.New served with a failed attestation envelope fsync")
+	}
+	if !strings.Contains(err.Error(), "injected directory fsync failure") {
+		t.Fatalf("master.New failed for another reason: %v", err)
+	}
+}
+
+// A v1.0.x file that is null holds no attestations (as v1.0.x read it): it
+// migrates to an envelope with an explicit {} that the next start reads.
+func TestAV100NullAttestationFileMigrates(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, storeAttestationFile), []byte("null"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	s, err := loadStoreAttestations(dir)
+	if err != nil || len(s.vols) != 0 {
+		t.Fatalf("a null v1.0.x file: %v %+v", err, s)
+	}
+	if err := s.ensureEnvelope(); err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(filepath.Join(dir, storeAttestationFile))
+	if err != nil || string(b) != `{"format":2,"volumes":{}}` {
+		t.Fatalf("migrated to %s (%v)", b, err)
+	}
+	if _, err := loadStoreAttestations(dir); err != nil {
+		t.Fatalf("the next start refuses the migrated file: %v", err)
 	}
 }

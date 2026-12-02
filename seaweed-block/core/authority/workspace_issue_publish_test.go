@@ -58,5 +58,4 @@ func TestWorkspaceIssuePublishNeverLowersARenewedDeadline(t *testing.T) {
 		t.Fatal("renewal inside the outstanding grant:", err)
 	}
 	assertLeaseViewMatches(t, p, "after issue and renewal")
-	p.CloseWorkspaceExtenders()
 }

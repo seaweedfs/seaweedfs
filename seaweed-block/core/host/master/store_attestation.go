@@ -19,6 +19,19 @@ import (
 // write (temp file, fsync, rename, directory fsync).
 const storeAttestationFile = "store-attestations.json"
 
+// storeAttestationFormat is the envelope this master writes:
+// {"format": 2, "volumes": {...}}. A v1.0.x master decodes the file as a
+// bare map of volume records, so the number under "format" fails its whole
+// start (before any listener or authority publication): the downgrade guard
+// for what this version stops keeping current (the lease horizon). The
+// bare map (v1.0.x's form) is still read.
+const storeAttestationFormat = 2
+
+type storeAttestationEnvelope struct {
+	Format  int                       `json:"format"`
+	Volumes map[string]attestedStores `json:"volumes"`
+}
+
 // attestedStores is one volume's last attestation: the primary line that
 // made it and, per replica, the store that counted toward its write ACKs.
 type attestedStores struct {
@@ -55,6 +68,9 @@ type storeAttestations struct {
 	mu   sync.Mutex
 	path string // "" = memory only
 	vols map[string]attestedStores
+	// enveloped: the file on disk is this version's envelope (persist always
+	// writes it; ensureEnvelope writes it at start).
+	enveloped bool
 	// changed[vol] is closed (and dropped) when vol's record changes.
 	changed map[string]chan struct{}
 }
@@ -72,13 +88,100 @@ func loadStoreAttestations(dir string) (*storeAttestations, error) {
 	if err != nil {
 		return nil, fmt.Errorf("store attestations: %w", err)
 	}
-	if err := json.Unmarshal(b, &s.vols); err != nil {
+	vols, enveloped, err := decodeStoreAttestations(b)
+	if err != nil {
 		return nil, fmt.Errorf("store attestations %s: %w", s.path, err)
 	}
-	if s.vols == nil {
-		s.vols = map[string]attestedStores{}
-	}
+	s.vols, s.enveloped = vols, enveloped
 	return s, nil
+}
+
+// decodeStoreAttestations reads either form: the envelope (a number under
+// "format": this master reads format 2 only) or v1.0.x's bare map.
+func decodeStoreAttestations(b []byte) (map[string]attestedStores, bool, error) {
+	var probe map[string]json.RawMessage
+	if err := json.Unmarshal(b, &probe); err != nil {
+		return nil, false, err
+	}
+	if raw, ok := probe["format"]; ok {
+		var format int
+		if json.Unmarshal(raw, &format) == nil {
+			if format != storeAttestationFormat {
+				return nil, false, fmt.Errorf("format %d, this master reads format %d", format, storeAttestationFormat)
+			}
+			var env storeAttestationEnvelope
+			if err := json.Unmarshal(b, &env); err != nil {
+				return nil, false, err
+			}
+			// The volumes are an explicit object ({} when there are none):
+			// whatever left the decoded map nil (missing, null, a later key of
+			// another case) is refused, never read as no attestations.
+			if env.Volumes == nil {
+				return nil, false, fmt.Errorf("format %d without a volumes object", format)
+			}
+			return env.Volumes, true, nil
+		}
+	}
+	var vols map[string]attestedStores
+	if err := json.Unmarshal(b, &vols); err != nil {
+		return nil, false, err
+	}
+	if vols == nil {
+		// v1.0.x read a null file as no attestations; so does this master,
+		// and the envelope it migrates to says {} explicitly.
+		vols = map[string]attestedStores{}
+	}
+	return vols, false, nil
+}
+
+// ensureEnvelope makes the file in this version's envelope durable before
+// the master serves anything, so a v1.0.x master started on this store
+// afterwards refuses its whole start: it writes the envelope when the file is
+// absent or in v1.0.x's form, and fsyncs an envelope already there (file and
+// directory) on every start, since an earlier start may have renamed it in
+// and then failed its directory fsync.
+func (s *storeAttestations) ensureEnvelope() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.path == "" {
+		return nil
+	}
+	if !s.enveloped {
+		if err := s.persist(s.vols); err != nil {
+			return err
+		}
+		s.enveloped = true
+		return nil
+	}
+	f, err := os.OpenFile(s.path, os.O_RDWR, 0)
+	if err != nil {
+		return fmt.Errorf("store attestations: %w", err)
+	}
+	serr := f.Sync()
+	if cerr := f.Close(); serr == nil {
+		serr = cerr
+	}
+	if serr != nil {
+		return fmt.Errorf("store attestations: fsync: %w", serr)
+	}
+	return syncAttestationDir(filepath.Dir(s.path))
+}
+
+// syncAttestationDir fsyncs the attestation file's directory (the commit of
+// its rename). A variable so a test can fail it.
+var syncAttestationDir = func(dir string) error {
+	if runtime.GOOS == "windows" {
+		return nil // a directory cannot be fsynced there; the rename is the commit
+	}
+	d, err := os.Open(dir)
+	if err != nil {
+		return fmt.Errorf("store attestations: directory: %w", err)
+	}
+	defer d.Close()
+	if err := d.Sync(); err != nil {
+		return fmt.Errorf("store attestations: directory fsync: %w", err)
+	}
+	return nil
 }
 
 // lookup returns the store a primary of the volume last attested for
@@ -334,7 +437,7 @@ func (s *storeAttestations) persist(vols map[string]attestedStores) error {
 	if s.path == "" {
 		return nil
 	}
-	payload, err := json.Marshal(vols)
+	payload, err := json.Marshal(storeAttestationEnvelope{Format: storeAttestationFormat, Volumes: vols})
 	if err != nil {
 		return err
 	}
@@ -357,18 +460,7 @@ func (s *storeAttestations) persist(vols map[string]attestedStores) error {
 		_ = os.Remove(temp)
 		return fmt.Errorf("store attestations: %w", werr)
 	}
-	if runtime.GOOS == "windows" {
-		return nil // a directory cannot be fsynced there; the rename is the commit
-	}
-	d, err := os.Open(filepath.Dir(s.path))
-	if err != nil {
-		return fmt.Errorf("store attestations: directory: %w", err)
-	}
-	defer d.Close()
-	if err := d.Sync(); err != nil {
-		return fmt.Errorf("store attestations: directory fsync: %w", err)
-	}
-	return nil
+	return syncAttestationDir(filepath.Dir(s.path))
 }
 
 // ingestStoreAttestation records a heartbeat's attestation when the

@@ -14,7 +14,8 @@ import (
 // WorkspaceLostRange records what a forced move abandoned: the old holder's
 // writes after LostAfterLSN (the HEAD frontier the move keeps) are lost, and
 // none of them was acknowledged later than LostUntilNS (master time: the
-// forced barrier, the lease horizon or restart deadline plus skew). The
+// forced barrier: the lease deadline, or after a restart the restart floor,
+// plus skew). The
 // lease carries no write frontier, so the upper bound is a time.
 //
 // HeadTimeNS is the kept HEAD entry's filer mtime, read with that HEAD at the
