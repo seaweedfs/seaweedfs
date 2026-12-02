@@ -3,7 +3,9 @@ package topictable
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"slices"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -73,6 +75,31 @@ func TestTablesRecheckAfterTheRefreshAndKeepAnUnmovedView(t *testing.T) {
 	}
 }
 
+// Views of several topics loaded at once publish and evict without racing.
+func TestTablesLoadAndEvictConcurrently(t *testing.T) {
+	catalog := &countingCatalog{meta: emptyTableMetadata(t)}
+	catalog.location.Store("s3://history/mq/events/metadata/v1.metadata.json")
+	tables := NewTables(catalog, nil)
+	var wg sync.WaitGroup
+	for i := range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			tp := topic.NewTopic("test", fmt.Sprintf("events%d", i))
+			for round := range 50 {
+				// another UUID each round, so every call loads and publishes a view
+				tt := proto.Clone(cacheTestTable).(*mq_pb.TopicTable)
+				tt.TableUuid = fmt.Sprintf("uuid-%d", round)
+				if _, err := tables.View(context.Background(), tp, tt); err != nil {
+					t.Error(err)
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+}
+
 func TestTablesEvictTheLeastRecentlyUsedViews(t *testing.T) {
 	tables := NewTables(nil, nil)
 	half := func() *View {
@@ -82,7 +109,7 @@ func TestTablesEvictTheLeastRecentlyUsedViews(t *testing.T) {
 	tables.views["old"] = &cachedView{view: half(), usedAt: now.Add(-time.Minute)}
 	tables.views["new"] = &cachedView{view: half(), usedAt: now}
 	tables.views["kept"] = &cachedView{view: half(), usedAt: now.Add(-time.Hour)}
-	tables.evict("kept")
+	tables.evictLocked("kept")
 	if _, ok := tables.views["old"]; ok {
 		t.Error("the least recently used view was kept")
 	}

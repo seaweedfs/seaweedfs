@@ -113,6 +113,8 @@ type Tables struct {
 	views map[string]*cachedView
 }
 
+// cachedView is changed holding both loading and Tables.mu, so View reads it
+// under loading and evict under Tables.mu.
 type cachedView struct {
 	loading   sync.Mutex
 	table     *mq_pb.TopicTable
@@ -152,8 +154,10 @@ func (c *Tables) View(ctx context.Context, t topic.Topic, tt *mq_pb.TopicTable) 
 	if err != nil {
 		return nil, err
 	}
+	c.mu.Lock()
 	entry.table, entry.view, entry.checkedAt = tt, view, checkedAt
-	c.evict(key)
+	c.evictLocked(key)
+	c.mu.Unlock()
 	return view, nil
 }
 
@@ -162,11 +166,9 @@ func sameTable(a, b *mq_pb.TopicTable) bool {
 	return SameTable(a, b) && a.GetTableUuid() == b.GetTableUuid()
 }
 
-// evict drops the least recently used views, never keep's, while all of them
-// hold more than maxCachedFiles data files.
-func (c *Tables) evict(keep string) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+// evictLocked drops the least recently used views, never keep's, while all
+// of them hold more than maxCachedFiles data files. c.mu is held.
+func (c *Tables) evictLocked(keep string) {
 	total := 0
 	for _, entry := range c.views {
 		if entry.view != nil {
