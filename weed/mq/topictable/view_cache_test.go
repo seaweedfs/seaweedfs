@@ -18,8 +18,10 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/mq/topic"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/mq_pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/schema_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables/s3tablestest"
 	"github.com/seaweedfs/seaweedfs/weed/util/log_buffer"
+	"google.golang.org/protobuf/proto"
 )
 
 type countingCatalog struct {
@@ -152,5 +154,76 @@ func TestReadAcrossRowGroups(t *testing.T) {
 	}
 	if got := read(log_buffer.NewMessagePosition(1006, -2), 10); !slices.Equal(got, []int64{7, 8, 9}) {
 		t.Errorf("after time 1006: %v", got)
+	}
+}
+
+// A schematized topic's row that kept its message raw in _value reads back as
+// that message; the others read back as their record.
+func TestARawValueOfASchematizedRowIsItsMessage(t *testing.T) {
+	schema := iceberg.NewSchema(0,
+		iceberg.NestedField{ID: 1, Name: PartitionColumn, Type: iceberg.PrimitiveTypes.String, Required: true},
+		iceberg.NestedField{ID: 2, Name: OffsetColumn, Type: iceberg.PrimitiveTypes.Int64, Required: true},
+		iceberg.NestedField{ID: 3, Name: TsNsColumn, Type: iceberg.PrimitiveTypes.Int64, Required: true},
+		iceberg.NestedField{ID: 4, Name: TsColumn, Type: iceberg.PrimitiveTypes.TimestampTz, Required: true},
+		iceberg.NestedField{ID: 5, Name: KeyColumn, Type: iceberg.PrimitiveTypes.Binary},
+		iceberg.NestedField{ID: 6, Name: "id", Type: iceberg.PrimitiveTypes.Int64},
+		iceberg.NestedField{ID: 7, Name: ValueColumn, Type: iceberg.PrimitiveTypes.Binary},
+	)
+	arrowSchema, err := table.SchemaToArrowSchema(schema, nil, true, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	builder := array.NewRecordBuilder(memory.DefaultAllocator, arrowSchema)
+	defer builder.Release()
+	for offset := int64(0); offset < 2; offset++ {
+		builder.Field(0).(*array.StringBuilder).Append("p")
+		builder.Field(1).(*array.Int64Builder).Append(offset)
+		builder.Field(2).(*array.Int64Builder).Append(1000 + offset)
+		builder.Field(3).(*array.TimestampBuilder).Append(arrow.Timestamp(1))
+		builder.Field(4).(*array.BinaryBuilder).Append([]byte("k"))
+		if offset == 0 {
+			builder.Field(5).(*array.Int64Builder).Append(42)
+			builder.Field(6).AppendNull()
+		} else {
+			builder.Field(5).AppendNull()
+			builder.Field(6).(*array.BinaryBuilder).Append([]byte("not a record"))
+		}
+	}
+	record := builder.NewRecordBatch()
+	defer record.Release()
+	var buf bytes.Buffer
+	writer, err := pqarrow.NewFileWriter(arrowSchema, &buf, parquet.NewWriterProperties(parquet.WithStats(true)), pqarrow.DefaultWriterProps())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Write(record); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	filer := s3tablestest.Start(t)
+	if _, err := filer.Client.CreateEntry(t.Context(), &filer_pb.CreateEntryRequest{Directory: "/buckets/history/mq/events/data/p", Entry: &filer_pb.Entry{Name: "0-1.parquet", Content: buf.Bytes()}}); err != nil {
+		t.Fatal(err)
+	}
+	view := &View{schema: schema, marks: map[string]int64{"p": 2}, filers: memFilerClient{filer}, files: map[string][]DataFile{
+		"p": {{Path: "/buckets/history/mq/events/data/p/0-1.parquet", MinOffset: 0, MaxOffset: 1, MinTsNs: 1000, MaxTsNs: 1001}},
+	}}
+	var got []*filer_pb.LogEntry
+	if _, _, err := view.Partition("p").Read(log_buffer.NewMessagePositionFromOffset(0), 2, 0, func(entry *filer_pb.LogEntry) (bool, error) {
+		got = append(got, entry)
+		return false, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 {
+		t.Fatalf("read %d rows", len(got))
+	}
+	var first schema_pb.RecordValue
+	if err := proto.Unmarshal(got[0].Data, &first); err != nil || first.Fields["id"].GetInt64Value() != 42 || len(first.Fields) != 1 {
+		t.Errorf("record row read back as %v %v", &first, err)
+	}
+	if string(got[1].Data) != "not a record" {
+		t.Errorf("raw row read back as %q", got[1].Data)
 	}
 }

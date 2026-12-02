@@ -201,3 +201,33 @@ func TestViewOfAReplacedOrMissingTableIsEmpty(t *testing.T) {
 		t.Fatalf("a dropped table: %v %v", view, err)
 	}
 }
+
+// Rows the writer kept raw, a tombstone and a value that is no record, read
+// back as written; a record reads back as its record.
+func TestRawAndTombstoneRowsReadBackAsWritten(t *testing.T) {
+	f := topictabletest.StartFiler(t)
+	tb := topictabletest.NewTable(t, f, viewTopic, recordType)
+	a := topictable.PartitionName(viewTopic, partitionA)
+	record := message(t, 0, day1)
+	tombstone := &filer_pb.LogEntry{Offset: 1, TsNs: day1.UnixNano() + 1, Key: []byte("gone")}
+	raw := &filer_pb.LogEntry{Offset: 2, TsNs: day1.UnixNano() + 2, Key: []byte("k"), Data: []byte{0xff, 0xfe}}
+	tb.Append(t, map[string]int64{a: 3}, topictabletest.File{Partition: a, Entries: []*filer_pb.LogEntry{record, tombstone, raw}})
+	got, _ := readAll(t, loadView(t, tb).Partition(a), log_buffer.NewMessagePositionFromOffset(0), 3, 0)
+	if len(got) != 3 {
+		t.Fatalf("read %d rows", len(got))
+	}
+	var gotRecord, wantRecord schema_pb.RecordValue
+	if err := proto.Unmarshal(got[0].Data, &gotRecord); err != nil {
+		t.Fatal(err)
+	}
+	_ = proto.Unmarshal(record.Data, &wantRecord)
+	if !proto.Equal(&gotRecord, &wantRecord) {
+		t.Errorf("record %v, want %v", &gotRecord, &wantRecord)
+	}
+	if len(got[1].Data) != 0 || string(got[1].Key) != "gone" {
+		t.Errorf("tombstone read back as %+v", got[1])
+	}
+	if string(got[2].Data) != string(raw.Data) {
+		t.Errorf("raw value read back as %v", got[2].Data)
+	}
+}

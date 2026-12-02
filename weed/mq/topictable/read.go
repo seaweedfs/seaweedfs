@@ -232,7 +232,6 @@ func int64Stats(rg *metadata.RowGroupMetaData, column int) (int64, int64, bool) 
 type rowReader struct {
 	offset, tsNs, key, value int
 	fields                   []recordColumn
-	schemaless               bool
 }
 
 type recordColumn struct {
@@ -243,7 +242,6 @@ type recordColumn struct {
 
 func (v *View) newRowReader(schema *arrow.Schema) (*rowReader, error) {
 	r := &rowReader{offset: -1, tsNs: -1, key: -1, value: -1}
-	_, r.schemaless = v.schema.FindFieldByName(ValueColumn)
 	for i, af := range schema.Fields() {
 		field, ok := v.tableField(af)
 		if !ok {
@@ -303,15 +301,16 @@ func (r *rowReader) entry(batch arrow.RecordBatch, i int, want rowRange) (*filer
 		}
 		entry.Key = key.GetBytesValue()
 	}
-	if r.schemaless {
-		if r.value >= 0 {
-			value, err := valueOf(batch.Column(r.value), i, iceberg.PrimitiveTypes.Binary)
-			if err != nil {
-				return nil, fmt.Errorf("%s: %w", ValueColumn, err)
-			}
-			entry.Data = value.GetBytesValue()
+	// a schemaless topic's message, or one a schematized topic kept raw, is its _value
+	if r.value >= 0 {
+		value, err := valueOf(batch.Column(r.value), i, iceberg.PrimitiveTypes.Binary)
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", ValueColumn, err)
 		}
-		return entry, nil
+		if value != nil || len(r.fields) == 0 {
+			entry.Data = value.GetBytesValue()
+			return entry, nil
+		}
 	}
 	record := &schema_pb.RecordValue{Fields: make(map[string]*schema_pb.Value, len(r.fields))}
 	for _, column := range r.fields {
