@@ -120,26 +120,53 @@ func TestANewClusterPlacesAnUnreportedNodeAndGrantsAfterItsReport(t *testing.T) 
 	}
 }
 
-// An empty authority store over an existing cluster's lifecycle inventory
-// (a registered node) is not a new cluster: the master starts at level 0
-// (FormatGate r5's existing_init_at_1 cell refused); all stores empty is the
-// control that starts at level 1 (TestANewClusterStartsAtTheCurrentFormatLevel).
+// An empty authority store over an existing cluster's lifecycle state (a
+// registered node, a workspace binding, an admitted deletion reservation)
+// is not a new cluster: the master starts at level 0 and writes no
+// attestation file (FormatGate r5's existing_init_at_1 cell refused); all
+// stores empty is the control that starts at level 1
+// (TestANewClusterStartsAtTheCurrentFormatLevel).
 func TestAnEmptyAuthorityStoreOverAnExistingInventoryStartsAtLevel0(t *testing.T) {
-	lcDir := t.TempDir()
-	nodes, err := lifecycle.OpenNodeInventoryStore(filepath.Join(lcDir, "nodes"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := nodes.RegisterNode(lifecycle.NodeRegistration{ServerID: "node-old", DataAddr: "127.0.0.1:19400", CtrlAddr: "127.0.0.1:19401"}); err != nil {
-		t.Fatal(err)
-	}
-	authDir := t.TempDir()
-	r := newIsolationRig(t, false, authDir, lcDir)
-	if r.m.formatLevel() != 0 {
-		t.Fatalf("an empty authority store over an existing node inventory: level %d, want 0", r.m.formatLevel())
-	}
-	if _, err := os.Stat(filepath.Join(authDir, storeAttestationFile)); !os.IsNotExist(err) {
-		t.Fatalf("the master wrote an attestation file over an existing inventory: %v", err)
+	for name, seed := range map[string]func(t *testing.T, lcDir string){
+		"a registered node": func(t *testing.T, lcDir string) {
+			nodes, err := lifecycle.OpenNodeInventoryStore(filepath.Join(lcDir, "nodes"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := nodes.RegisterNode(lifecycle.NodeRegistration{ServerID: "node-old", DataAddr: "127.0.0.1:19400", CtrlAddr: "127.0.0.1:19401"}); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"a workspace binding": func(t *testing.T, lcDir string) {
+			bindings, err := lifecycle.OpenWorkspaceBindingStore(filepath.Join(lcDir, "workspace-bindings"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := bindings.Register(lifecycle.WorkspaceBinding{VolumeID: "v-old", ServerID: "node-old", DataAddr: "127.0.0.1:19400", CtrlAddr: "127.0.0.1:19401"}); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"an admitted deletion reservation": func(t *testing.T, lcDir string) {
+			deletions, err := lifecycle.OpenDeletionReservationStore(filepath.Join(lcDir, "deletion-reservations"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := deletions.Admit("v-old", "tok"); err != nil {
+				t.Fatal(err)
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			lcDir, authDir := t.TempDir(), t.TempDir()
+			seed(t, lcDir)
+			r := newIsolationRig(t, false, authDir, lcDir)
+			if r.m.formatLevel() != 0 {
+				t.Fatalf("an empty authority store over %s: level %d, want 0", name, r.m.formatLevel())
+			}
+			if _, err := os.Stat(filepath.Join(authDir, storeAttestationFile)); !os.IsNotExist(err) {
+				t.Fatalf("the master wrote an attestation file over %s: %v", name, err)
+			}
+		})
 	}
 }
 

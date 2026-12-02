@@ -51,6 +51,7 @@ func TestANewClustersFailedLevelWriteReleasesTheStore(t *testing.T) {
 	if err != nil {
 		t.Fatalf("the retried start (the store lock must have been released): %v", err)
 	}
+	h.Start() // closeTestMaster stops what Start runs
 	defer closeTestMaster(t, h)
 	if h.formatLevel() != 1 {
 		t.Fatalf("the retried start: level %d, want 1", h.formatLevel())

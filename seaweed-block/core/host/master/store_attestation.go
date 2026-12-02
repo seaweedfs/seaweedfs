@@ -111,14 +111,18 @@ func newClusterAtStart(reloaded, skipped int, attestationAbsent, lifecycleEmpty 
 	return reloaded == 0 && skipped == 0 && attestationAbsent && lifecycleEmpty
 }
 
-// empty says the lifecycle stores hold no volume, node, placement or
-// deletion (nil stores: a master without a lifecycle store holds none).
+// empty says the lifecycle stores hold no volume, node, placement, workspace
+// binding or deletion reservation (admitted or committed); nil stores (a
+// master without a lifecycle store) hold none. A binding store that cannot
+// tell counts as not empty.
 func (s *LifecycleStores) empty() bool {
 	if s == nil {
 		return true
 	}
+	bindings, ok := s.WorkspaceBindings.(interface{ Empty() bool })
 	return len(s.Volumes.ListVolumes()) == 0 && len(s.Nodes.ListNodes()) == 0 &&
-		len(s.Placements.ListPlacements()) == 0 && len(s.Deletions.CommittedVolumes()) == 0
+		len(s.Placements.ListPlacements()) == 0 && s.Deletions.Empty() &&
+		ok && bindings.Empty()
 }
 
 // absent says the master found no attestation file at its start (a durable
