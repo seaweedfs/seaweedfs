@@ -28,8 +28,16 @@ type notificationPublisher interface {
 	Close()
 }
 
+// newNotificationPublisher returns nil, leaving notifications off, when the
+// grpc.msg_broker client TLS config is unusable: the gateway keeps serving,
+// and never talks to a broker without the TLS it was configured to use.
 func (s3a *S3ApiServer) newNotificationPublisher() notificationPublisher {
-	return s3notification.NewPublisher(s3a.notificationBrokers, security.LoadClientTLS(util.GetViper(), "grpc.msg_broker"))
+	dialOption, err := security.TryLoadClientTLS(util.GetViper(), "grpc.msg_broker", "grpc.msg_broker")
+	if err != nil {
+		glog.Errorf("bucket notifications are off: %v", err)
+		return nil
+	}
+	return s3notification.NewPublisher(s3a.notificationBrokers, dialOption)
 }
 
 // notificationBrokers lists the brokers a publisher bootstraps from: the one
