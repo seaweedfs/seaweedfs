@@ -6,7 +6,6 @@ import (
 	"io"
 	"os"
 
-	"github.com/pkg/sftp"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/sftpd/user"
 )
@@ -67,17 +66,7 @@ func ServeStdio(options *SFTPServiceOptions, u *user.User, rw io.ReadWriteCloser
 			glog.Errorf("Failed to ensure home directory for user %s: %v", u.Username, err)
 		}
 	}
-	server := sftp.NewRequestServer(rw, sftp.Handlers{
-		FileGet:  &fs,
-		FilePut:  &fs,
-		FileCmd:  &fs,
-		FileList: &fs,
-	}, sftp.WithStartDirectory("/"))
-	defer server.Close()
-	if err := server.Serve(); err != nil && err != io.EOF {
-		return err
-	}
-	return nil
+	return handleSFTP(rw, &fs)
 }
 
 // Stdio joins stdin and stdout into one stream
