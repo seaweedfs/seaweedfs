@@ -107,6 +107,7 @@ func TestRecoveryReportsTheSyncedFence(t *testing.T) {
 // has been reported.
 func TestRecoveryFenceHeldSyncReportsAfterRelease(t *testing.T) {
 	const wal = 3 * fenceSliceBytes
+	const bound = 10 * time.Second // every wait in this test is bounded
 	path := filepath.Join(t.TempDir(), "volume")
 	created, err := createWALStoreV3ForTest(path, 256, 4096, wal, WModeStrict)
 	if err != nil {
@@ -119,12 +120,9 @@ func TestRecoveryFenceHeldSyncReportsAfterRelease(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer s.Close()
 	held, release := make(chan struct{}), make(chan struct{})
 	var releaseOnce sync.Once
-	// Deferred after Close, so it runs first: a failing test never leaves
-	// the recovery held while Close waits for it.
-	defer releaseOnce.Do(func() { close(release) })
+	releaseHold := func() { releaseOnce.Do(func() { close(release) }) }
 	first := true
 	s.testAfterFenceFsync = func() {
 		if first {
@@ -139,17 +137,49 @@ func TestRecoveryFenceHeldSyncReportsAfterRelease(t *testing.T) {
 			reports <- done
 		}
 	})
+	// The test owns its recovery worker: on every exit it releases the hold,
+	// joins the worker (bounded), and only then closes the store; a worker
+	// that does not return is reported and the store is left open rather
+	// than closed under it.
 	done := make(chan error, 1)
+	var recoverErr error
+	joined := false
+	join := func() bool {
+		if joined {
+			return true
+		}
+		select {
+		case recoverErr = <-done:
+			joined = true
+		case <-time.After(bound):
+		}
+		return joined
+	}
 	go func() { _, err := s.RecoverContext(ctx); done <- err }()
-	<-held
+	defer func() {
+		releaseHold()
+		if !join() {
+			t.Errorf("recovery did not return within %s of its release; the store is not closed", bound)
+			return
+		}
+		_ = s.Close()
+	}()
+	select {
+	case <-held:
+	case <-time.After(bound):
+		t.Fatalf("no fence slice reached its fsync within %s", bound)
+	}
 	select {
 	case n := <-reports:
 		t.Fatalf("a held slice reported %d bytes before its sync returned", n)
 	case <-time.After(100 * time.Millisecond):
 	}
-	releaseOnce.Do(func() { close(release) })
-	if err := <-done; err != nil {
-		t.Fatalf("recovery after the held sync: %v", err)
+	releaseHold()
+	if !join() {
+		t.Fatalf("recovery did not return within %s of its release", bound)
+	}
+	if recoverErr != nil {
+		t.Fatalf("recovery after the held sync: %v", recoverErr)
 	}
 	close(reports)
 	var got []uint64
