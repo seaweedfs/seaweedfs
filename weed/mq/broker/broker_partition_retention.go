@@ -204,7 +204,7 @@ func (b *MessageQueueBroker) deleteTableCoveredLogs(ctx context.Context, t topic
 	if fence == nil || fence.IsLost() {
 		return nil
 	}
-	view, err := b.topicTableView(ctx, t)
+	view, err := b.topicTableView(ctx, t, 0)
 	if err != nil || view == nil {
 		return err
 	}
@@ -406,7 +406,7 @@ func (b *MessageQueueBroker) expiredLogFiles(ctx context.Context, t topic.Topic,
 		return last
 	}
 	// a table-backed topic's logs hold what its table may not yet: only what the table holds expires here
-	view, err := b.topicTableView(ctx, t)
+	view, err := b.topicTableView(ctx, t, 0)
 	if err != nil {
 		return nil, 0, err
 	}

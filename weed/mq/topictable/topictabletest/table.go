@@ -322,6 +322,15 @@ func (tb *Table) AppendAt(t testing.TB, commitTime time.Time, marks map[string]i
 	})
 }
 
+// RollBack points the table back at the n-th snapshot it was given, counting
+// from 1, as a table owner rolling back does.
+func (tb *Table) RollBack(t testing.TB, n int64) {
+	t.Helper()
+	tb.commit(t, func(builder *table.MetadataBuilder) error {
+		return builder.SetSnapshotRef(table.MainBranch, n, table.BranchRef)
+	})
+}
+
 func long(v int64) []byte { return binary.LittleEndian.AppendUint64(nil, uint64(v)) }
 
 func (tb *Table) commit(t testing.TB, edit func(*table.MetadataBuilder) error) {

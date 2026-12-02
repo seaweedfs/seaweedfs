@@ -46,7 +46,7 @@ func (hms *HybridMessageScanner) partitionTable(p topic.Partition) logstore.Part
 		if err != nil || tt == nil {
 			return nil, err
 		}
-		view, err := hms.tableViews.View(context.Background(), hms.topic, tt)
+		view, err := hms.tableViews.View(context.Background(), hms.topic, tt, topictable.ViewRefresh)
 		if err != nil {
 			return nil, err
 		}

@@ -63,7 +63,7 @@ func twoPartitionTable(t *testing.T) (*topictabletest.Table, string, string) {
 
 func loadView(t *testing.T, tb *topictabletest.Table) *topictable.View {
 	t.Helper()
-	view, err := topictable.NewTables(tb.Catalog, tb.Filer.FilerClient()).View(t.Context(), tb.Topic, tb.Ref)
+	view, err := topictable.NewTables(tb.Catalog, tb.Filer.FilerClient()).View(t.Context(), tb.Topic, tb.Ref, topictable.ViewRefresh)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -191,14 +191,14 @@ func TestViewOfAReplacedOrMissingTableIsEmpty(t *testing.T) {
 
 	other := proto.Clone(tb.Ref).(*mq_pb.TopicTable)
 	other.TableUuid = "00000000-0000-0000-0000-000000000001"
-	view, err := tables.View(t.Context(), tb.Topic, other)
+	view, err := tables.View(t.Context(), tb.Topic, other, topictable.ViewRefresh)
 	if err != nil || view.Mark(a) != 0 || len(view.Files(a)) != 0 {
 		t.Fatalf("a table that is not the topic's: %v %v", view, err)
 	}
 
 	missing := proto.Clone(tb.Ref).(*mq_pb.TopicTable)
 	missing.Name = "dropped"
-	view, err = tables.View(context.Background(), topic.NewTopic("test", "other"), missing)
+	view, err = tables.View(context.Background(), topic.NewTopic("test", "other"), missing, topictable.ViewRefresh)
 	if err != nil || view.Mark(a) != 0 {
 		t.Fatalf("a dropped table: %v %v", view, err)
 	}

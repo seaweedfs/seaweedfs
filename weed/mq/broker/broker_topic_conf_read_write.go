@@ -401,7 +401,7 @@ func (b *MessageQueueBroker) initializePartitionOffsetFromExistingData(localPart
 // topic's table holds: its first offset is the table's lowest, and its next
 // offset is never below the table's high-water mark.
 func (b *MessageQueueBroker) tieredOffsetBounds(ctx context.Context, t topic.Topic, partition topic.Partition, logStart, highWaterMark int64) (int64, int64, error) {
-	view, err := b.topicTableView(ctx, t)
+	view, err := b.topicTableView(ctx, t, topictable.ViewRefresh)
 	if err != nil || view == nil {
 		return logStart, highWaterMark, err
 	}

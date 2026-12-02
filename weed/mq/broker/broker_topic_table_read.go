@@ -54,8 +54,9 @@ func (b *MessageQueueBroker) readTopicConf(ctx context.Context, t topic.Topic) (
 	return conf, readErr
 }
 
-// topicTableView is the current view of t's table, nil when t has none.
-func (b *MessageQueueBroker) topicTableView(ctx context.Context, t topic.Topic) (*topictable.View, error) {
+// topicTableView is the view of t's table checked no longer than maxAge
+// ago, nil when t has none.
+func (b *MessageQueueBroker) topicTableView(ctx context.Context, t topic.Topic, maxAge time.Duration) (*topictable.View, error) {
 	conf, err := b.readTopicConf(ctx, t)
 	if errors.Is(err, filer_pb.ErrNotFound) {
 		return nil, nil
@@ -72,7 +73,7 @@ func (b *MessageQueueBroker) topicTableView(ctx context.Context, t topic.Topic) 
 	b.tableViewsOnce.Do(func() {
 		b.tableViews = topictable.NewTables(b.topicTables, topicTableFiles{b})
 	})
-	return b.tableViews.View(ctx, t, conf.Table)
+	return b.tableViews.View(ctx, t, conf.Table, maxAge)
 }
 
 // partitionTable hands partition p's reads below its table's high-water mark
@@ -80,7 +81,7 @@ func (b *MessageQueueBroker) topicTableView(ctx context.Context, t topic.Topic) 
 func (b *MessageQueueBroker) partitionTable(t topic.Topic, p topic.Partition) logstore.PartitionTable {
 	name := topictable.PartitionName(t, p)
 	return func() (logstore.TableReader, error) {
-		view, err := b.topicTableView(context.Background(), t)
+		view, err := b.topicTableView(context.Background(), t, topictable.ViewRefresh)
 		if err != nil || view == nil {
 			return nil, err
 		}

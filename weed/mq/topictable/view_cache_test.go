@@ -54,22 +54,22 @@ func TestTablesRecheckAfterTheRefreshAndKeepAnUnmovedView(t *testing.T) {
 	tables := NewTables(catalog, nil)
 	tp := topic.NewTopic("test", "events")
 
-	first, err := tables.View(t.Context(), tp, cacheTestTable)
+	first, err := tables.View(t.Context(), tp, cacheTestTable, ViewRefresh)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if again, _ := tables.View(t.Context(), tp, cacheTestTable); again != first || catalog.loads.Load() != 1 {
+	if again, _ := tables.View(t.Context(), tp, cacheTestTable, ViewRefresh); again != first || catalog.loads.Load() != 1 {
 		t.Fatalf("a fresh view was loaded again: %d loads", catalog.loads.Load())
 	}
 
 	tables.views[tp.String()].checkedAt = time.Now().Add(-ViewRefresh)
-	if again, _ := tables.View(t.Context(), tp, cacheTestTable); again != first || catalog.loads.Load() != 2 {
+	if again, _ := tables.View(t.Context(), tp, cacheTestTable, ViewRefresh); again != first || catalog.loads.Load() != 2 {
 		t.Fatalf("a view whose location did not move was rebuilt, or not rechecked: %d loads", catalog.loads.Load())
 	}
 
 	catalog.location.Store("s3://history/mq/events/metadata/v2.metadata.json")
 	tables.views[tp.String()].checkedAt = time.Now().Add(-ViewRefresh)
-	moved, _ := tables.View(t.Context(), tp, cacheTestTable)
+	moved, _ := tables.View(t.Context(), tp, cacheTestTable, ViewRefresh)
 	if moved == first || moved.MetadataLocation != "s3://history/mq/events/metadata/v2.metadata.json" {
 		t.Fatalf("a moved table kept its old view")
 	}
@@ -90,7 +90,7 @@ func TestTablesLoadAndEvictConcurrently(t *testing.T) {
 				// another UUID each round, so every call loads and publishes a view
 				tt := proto.Clone(cacheTestTable).(*mq_pb.TopicTable)
 				tt.TableUuid = fmt.Sprintf("uuid-%d", round)
-				if _, err := tables.View(context.Background(), tp, tt); err != nil {
+				if _, err := tables.View(context.Background(), tp, tt, ViewRefresh); err != nil {
 					t.Error(err)
 					return
 				}
@@ -155,7 +155,7 @@ func TestTablesBoundTheTopicsTheyKeep(t *testing.T) {
 	catalog.location.Store("s3://history/mq/events/metadata/v1.metadata.json")
 	tables := NewTables(catalog, nil)
 	for i := range maxCachedTopics + 10 {
-		if _, err := tables.View(t.Context(), topic.NewTopic("test", fmt.Sprintf("events%d", i)), cacheTestTable); err != nil {
+		if _, err := tables.View(t.Context(), topic.NewTopic("test", fmt.Sprintf("events%d", i)), cacheTestTable, ViewRefresh); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -164,7 +164,7 @@ func TestTablesBoundTheTopicsTheyKeep(t *testing.T) {
 	}
 
 	failing := NewTables(failingCatalog{}, nil)
-	if _, err := failing.View(t.Context(), topic.NewTopic("test", "events"), cacheTestTable); err == nil {
+	if _, err := failing.View(t.Context(), topic.NewTopic("test", "events"), cacheTestTable, ViewRefresh); err == nil {
 		t.Fatal("a failed load answered")
 	}
 	if n := len(failing.views); n != 0 {

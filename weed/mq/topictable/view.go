@@ -132,8 +132,10 @@ func NewTables(catalog Catalog, filers filer_pb.FilerClient) *Tables {
 	return &Tables{catalog: catalog, filers: filers, views: map[string]*cachedView{}}
 }
 
-// View is the current view of tt, the table of topic t.
-func (c *Tables) View(ctx context.Context, t topic.Topic, tt *mq_pb.TopicTable) (*View, error) {
+// View is the view of tt, the table of topic t, checked against the
+// catalog no longer than maxAge ago: ViewRefresh for a read, zero for a
+// delete, which must not act on a mark a rollback has since lowered.
+func (c *Tables) View(ctx context.Context, t topic.Topic, tt *mq_pb.TopicTable, maxAge time.Duration) (*View, error) {
 	key := t.String()
 	c.mu.Lock()
 	entry := c.views[key]
@@ -152,7 +154,7 @@ func (c *Tables) View(ctx context.Context, t topic.Topic, tt *mq_pb.TopicTable) 
 
 	entry.loading.Lock()
 	defer entry.loading.Unlock()
-	if entry.view != nil && sameTable(entry.table, tt) && time.Since(entry.checkedAt) < ViewRefresh {
+	if entry.view != nil && sameTable(entry.table, tt) && time.Since(entry.checkedAt) < maxAge {
 		return entry.view, nil
 	}
 	previous := entry.view
@@ -240,10 +242,23 @@ func (c *Tables) load(ctx context.Context, t topic.Topic, tt *mq_pb.TopicTable, 
 		glog.V(1).Infof("table %s.%s is now table %s, not topic %s's %s", tt.Namespace, tt.Name, tableUUID, t, tt.TableUuid)
 		return emptyView(c.filers), nil
 	}
-	if previous != nil && previous.MetadataLocation == location {
+	if previous != nil && previous.MetadataLocation == location && sameSnapshot(previous.meta, meta) {
 		return previous, nil
 	}
 	return loadView(ctx, c.filers, location, meta, previous)
+}
+
+// sameSnapshot reports whether a and b are one table state: a commit that
+// rewrote the metadata in place keeps its location, not its update time.
+func sameSnapshot(a, b table.Metadata) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	if a.LastUpdatedMillis() != b.LastUpdatedMillis() {
+		return false
+	}
+	sa, sb := a.CurrentSnapshot(), b.CurrentSnapshot()
+	return (sa == nil) == (sb == nil) && (sa == nil || sa.SnapshotID == sb.SnapshotID)
 }
 
 // Absent reports whether err, from loading table bucket.namespace.name, means
