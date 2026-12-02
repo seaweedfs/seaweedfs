@@ -182,9 +182,23 @@ type chunkLayerImpl struct {
 	// own names the chunks OwnBatch re-uploads under this layer's own keys in
 	// the cut it runs (set and cleared under capMu, read under stMu).
 	own map[uint64]bool
-	// lastCandidateVisits is captureCandidates' visit count, for the cut's
-	// CandidateVisits (written and read under captureMu).
-	lastCandidateVisits int64
+	// touched holds the chunks whose candidacy may have changed since a
+	// capture last took them: a map entry change (OnMapEntryChange), a HEAD
+	// ref change of a clean fill, and, once per layer, every entry UNKNOWN
+	// or above remoteLSN (seedTouched). The candidate step judges only these
+	// members against the same predicate the map scan used, so it never
+	// walks the map; the barrier takes the set whole. unkMu is a leaf lock.
+	// The set is a chunk bitmap with a per-word summary (candidateSet: 1 bit
+	// a chunk, 32 KiB at 1 TiB), and touchedSpare is its cleared twin, so
+	// the barrier's take is a pointer swap.
+	unkMu        sync.Mutex
+	touched      *candidateSet
+	touchedSpare *candidateSet
+	touchedSeed  sync.Once // the once-per-layer seed (seedTouched)
+	// touchFilled asks the next set user to touch every clean fill: a
+	// recovery moved every chunk's version (noteAllMutated), ending their
+	// knownEqual proofs, at a point that may hold the layer's locks.
+	touchFilled atomic.Bool
 
 	cutLSN uint64 // H of the latest cut taken (in flight or installed)
 	// chunkMut counts the mutations of each chunk: every dirty-map insert
@@ -467,6 +481,7 @@ func (l *chunkLayerImpl) headRef(idx uint64) (chunkRef, bool) {
 func (l *chunkLayerImpl) setHeadLocked(h chunkHead) {
 	if !chunkV11Format {
 		l.head, l.refs = h, nil
+		l.touchRefChangedLocked()
 		return
 	}
 	if l.refs == nil || uint64(len(l.refs.prefix)) != l.numChunks {
@@ -475,6 +490,58 @@ func (l *chunkLayerImpl) setHeadLocked(h chunkHead) {
 	l.refs.fillAll(h.Chunks)
 	h.Chunks = nil
 	l.head = h
+	l.touchRefChangedLocked()
+}
+
+// touchRefChangedLocked adds to the touched set every clean fill whose HEAD
+// ref no longer matches its mark (a whole HEAD install): its knownEqual
+// proof is gone, so the next candidate step must judge it. Caller holds stMu.
+func (l *chunkLayerImpl) touchRefChangedLocked() {
+	var gone []uint64
+	for idx, m := range l.filledClean {
+		if l.headChunk(idx) != m.ref {
+			gone = append(gone, idx)
+		}
+	}
+	l.touch(gone...)
+}
+
+// resolveTouchFilled touches every clean fill if a recovery asked for it.
+// The caller holds neither stMu nor WALStore.mu.
+func (l *chunkLayerImpl) resolveTouchFilled() {
+	if !l.touchFilled.Swap(false) {
+		return
+	}
+	l.stMu.Lock()
+	filled := make([]uint64, 0, len(l.filledClean))
+	for idx := range l.filledClean {
+		filled = append(filled, idx)
+	}
+	l.stMu.Unlock()
+	l.touch(filled...)
+}
+
+// touch adds chunks to the touched set (leaf lock).
+func (l *chunkLayerImpl) touch(chunks ...uint64) {
+	if len(chunks) == 0 {
+		return
+	}
+	l.unkMu.Lock()
+	set := l.touchedLocked()
+	for _, c := range chunks {
+		if c < l.numChunks {
+			set.set(c)
+		}
+	}
+	l.unkMu.Unlock()
+}
+
+// touchedLocked is the live touched set, made on first use. Caller holds unkMu.
+func (l *chunkLayerImpl) touchedLocked() *candidateSet {
+	if l.touched == nil {
+		l.touched = newCandidateSet(l.numChunks)
+	}
+	return l.touched
 }
 
 // readAttachHead reads HEAD at attach and installs it. On the v1.1 format,
@@ -573,6 +640,80 @@ func (l *chunkLayerImpl) chunkHasLocalLocked(idx uint64) bool {
 
 // ---- sink callbacks ----
 
+// OnMapEntryChange is O(1): it only marks memory, under the leaf unkMu.
+func (l *chunkLayerImpl) OnMapEntryChange(chunk uint64) { l.touch(chunk) }
+
+// seedTouched adds, once per layer, every chunk whose map entry is UNKNOWN
+// or above remoteLSN now (writes a restart left behind, which no
+// OnExtentWrite of this layer saw). It runs on the set's first use: before
+// the first capture's barrier (outside the guest pause), or at an earlier
+// reader. An entry that turns UNKNOWN later arrives through OnMapEntryChange,
+// which may already have run (the set is a union). The caller holds neither
+// stMu nor WALStore.mu.
+func (l *chunkLayerImpl) seedTouched() {
+	l.stMu.Lock()
+	base := l.remoteLSN
+	l.stMu.Unlock()
+	var seed []uint64
+	l.s.mu.RLock()
+	for idx := 0; idx < l.s.v3.mapEntries.len(); idx++ {
+		if e := l.s.v3.mapEntries.at(idx); e.Unknown || e.LSN > base {
+			seed = append(seed, uint64(idx))
+		}
+	}
+	l.s.mu.RUnlock()
+	// An absent chunk with no local write is HEAD's content: it is left out
+	// here, outside the pause (a fresh attach makes nearly every chunk so),
+	// as the candidate step would drop it.
+	kept := seed[:0]
+	l.stMu.Lock()
+	for _, idx := range seed {
+		if !l.absent[idx] || l.chunkHasLocalLocked(idx) {
+			kept = append(kept, idx)
+		}
+	}
+	l.stMu.Unlock()
+	l.touch(kept...)
+}
+
+// peekTouched lists the touched set's members, for a reader.
+func (l *chunkLayerImpl) peekTouched() []uint64 {
+	l.touchedSeed.Do(l.seedTouched)
+	l.resolveTouchFilled()
+	l.unkMu.Lock()
+	defer l.unkMu.Unlock()
+	set := l.touchedLocked()
+	out := make([]uint64, 0, set.Len())
+	set.each(func(c uint64) { out = append(out, c) })
+	return out
+}
+
+// takeTouched hands the touched set to a capture's barrier and puts the
+// cleared spare in its place, a pointer swap: a chunk marked after the take
+// is the next cut's. The caller gives the set back (returnTouched).
+func (l *chunkLayerImpl) takeTouched() *candidateSet {
+	l.touchedSeed.Do(l.seedTouched)
+	l.resolveTouchFilled()
+	l.unkMu.Lock()
+	defer l.unkMu.Unlock()
+	taken := l.touchedLocked()
+	if l.touchedSpare == nil {
+		l.touchedSpare = newCandidateSet(l.numChunks)
+	}
+	l.touched, l.touchedSpare = l.touchedSpare, nil
+	return taken
+}
+
+// returnTouched clears a taken set (O(members)) and keeps it as the spare.
+func (l *chunkLayerImpl) returnTouched(set *candidateSet) {
+	set.clear()
+	l.unkMu.Lock()
+	if l.touchedSpare == nil {
+		l.touchedSpare = set
+	}
+	l.unkMu.Unlock()
+}
+
 // OnExtentWrite is O(1): it only marks memory. It runs under extent or
 // publication locks.
 func (l *chunkLayerImpl) OnExtentWrite(lba uint64, lsn uint64) {
@@ -613,9 +754,11 @@ func (l *chunkLayerImpl) noteMutation(lba, lsn uint64) {
 				cov = func() string { return localBitsArg(l.s.v3.mapEntries.at(int(idx)).Local) }
 			}
 			sh.write(idx, lsn, func() { l.chunkMut[idx].Add(1) }, cov)
+			l.touch(idx)
 			return
 		}
 		l.chunkMut[idx].Add(1)
+		l.touch(idx) // its version moved: a clean fill's proof ends
 	}
 }
 
@@ -626,6 +769,7 @@ func (l *chunkLayerImpl) noteAllMutated() {
 	for i := range l.chunkMut {
 		l.chunkMut[i].Add(1)
 	}
+	l.touchFilled.Store(true)
 	if sh := l.shadow; sh != nil {
 		l.recoveredLocked(sh)
 	}
@@ -708,6 +852,20 @@ func (l *chunkLayerImpl) recoveredLocked(sh *chunkRecordShadow) {
 // UNKNOWN never certifies clean; a max LSN beyond HEAD must be captured even
 // after the WAL entry has checkpointed and the legacy bitmap says clean.
 func (l *chunkLayerImpl) captureCandidates() map[uint64]bool {
+	members := l.peekTouched()
+	out, _ := l.candidatesFrom(func(f func(uint64)) {
+		for _, c := range members {
+			f(c)
+		}
+	})
+	return out
+}
+
+// candidatesFrom is the candidate step over a touched set (peeked by a
+// reader, taken by the barrier). Its work is O(changed): the WAL's dirty
+// entries, the own batch, and the set's members, each judged on its own; no
+// map of every chunk is walked. visits counts every chunk index it touched.
+func (l *chunkLayerImpl) candidatesFrom(members func(func(uint64))) (map[uint64]bool, int64) {
 	out := map[uint64]bool{}
 	var base uint64
 
@@ -716,7 +874,6 @@ func (l *chunkLayerImpl) captureCandidates() map[uint64]bool {
 	l.stMu.Unlock()
 
 	visits := int64(0)
-	defer func() { l.lastCandidateVisits = visits }()
 	for _, e := range l.s.dm.snapshot() {
 		visits++
 		// Retention in the local WAL is not dirt since HEAD. Lower-LSN
@@ -725,36 +882,31 @@ func (l *chunkLayerImpl) captureCandidates() map[uint64]bool {
 			out[l.chunkOf(e.LBA)] = true
 		}
 	}
-	{
-
-		l.stMu.Lock()
-		absent := map[uint64]bool{}
-		for idx := range l.absent {
-			if !l.chunkHasLocalLocked(idx) {
-				absent[idx] = true
-			}
+	l.s.mu.RLock() // before stMu, the established order
+	defer l.s.mu.RUnlock()
+	l.stMu.Lock()
+	visits += int64(len(l.own))
+	l.addOwnCandidatesLocked(out)
+	// The map is not scanned. An entry above remoteLSN is a write that is
+	// either still in the WAL (the dirty map above), flushed above the last
+	// cut (l.dirty, OnExtentWrite) or captured by a cut that did not land
+	// (requeued into l.dirty); the first use seeds every entry above
+	// remoteLSN at that time (a restart's earlier writes) with the UNKNOWN
+	// ones. An absent chunk with no local write is HEAD's content and leaves
+	// the set: it becomes present only by a fill (known equal to HEAD) or by
+	// local writes (l.dirty). A clean fill still equal to HEAD is not
+	// compared again.
+	members(func(i uint64) {
+		visits++
+		if i >= uint64(l.s.v3.mapEntries.len()) || (l.absent[i] && !l.chunkHasLocalLocked(i)) {
+			return
 		}
-		filled := map[uint64]bool{}
-		for idx := range l.filledClean {
-			if l.knownEqualToHeadLocked(idx) {
-				filled[idx] = true
-			}
+		if e := l.s.v3.mapEntries.at(int(i)); (e.Unknown && !l.knownEqualToHeadLocked(i)) || e.LSN > base {
+			out[i] = true
 		}
-		l.addOwnCandidatesLocked(out)
-		l.stMu.Unlock()
-		l.s.mu.RLock()
-		for idx := 0; idx < l.s.v3.mapEntries.len(); idx++ {
-			visits++
-			e := l.s.v3.mapEntries.at(idx)
-			i := uint64(idx)
-			if !absent[i] && ((e.Unknown && !filled[i]) || e.LSN > base) {
-				out[i] = true
-			}
-		}
-		l.s.mu.RUnlock()
-	}
-
-	return out
+	})
+	l.stMu.Unlock()
+	return out, visits
 }
 
 // filledMark is a clean fill: the chunk's version and the HEAD ref it was
@@ -1282,6 +1434,18 @@ func (l *chunkLayerImpl) captureLocked(ctx context.Context, detach bool) (res ch
 		return chunkCutResult{}, cause
 	}
 
+	// Before the pause: the once-per-layer UNKNOWN seed, and one sync so the
+	// pause's own sync flushes only what came after it (the first cut after a
+	// fill pays its write-back here). The in-pause sync still fixes H.
+	l.touchedSeed.Do(l.seedTouched)
+	l.resolveTouchFilled()
+	preSync := time.Now()
+	if _, err := l.s.syncWithPhases(nil); err != nil {
+		st.PreSyncNs = time.Since(preSync).Nanoseconds()
+		return chunkCutResult{}, fmt.Errorf("storage: capture sync (before the barrier): %w", err)
+	}
+	st.PreSyncNs = time.Since(preSync).Nanoseconds()
+
 	// Quiesced cut. The guest pause starts at the Lock REQUEST: a pending
 	// writer blocks new readers of captureMu, so a write arriving while the cut
 	// waits for writers already holding it (e.g. parked in WAL admission) is
@@ -1332,11 +1496,10 @@ func (l *chunkLayerImpl) captureLocked(ctx context.Context, detach bool) (res ch
 	}
 	l.cutPhase("candidates")
 	candidateStart := time.Now()
-	candidates := map[uint64]bool{}
-	for idx := range l.captureCandidates() {
-		candidates[idx] = true
-	}
-	visits := l.lastCandidateVisits
+	taken := l.takeTouched()
+	candidates, visits := l.candidatesFrom(taken.each)
+	visits += int64(len(taken.summary)) // the summary words the walk read
+	l.returnTouched(taken)
 	l.stMu.Lock()
 	all := l.allDirty
 	for idx := range l.dirty {
@@ -2123,6 +2286,7 @@ func (l *chunkLayerImpl) applyCommitLocked(id chunkHead, changed []uint64) {
 		d := *id.DetachedBy
 		h.DetachedBy = &d
 	}
+	l.touch(changed...) // their refs changed: the next candidate step judges them
 	for _, idx := range changed {
 		r, ok := id.Chunks[idx]
 		switch {

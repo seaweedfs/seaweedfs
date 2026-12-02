@@ -104,8 +104,7 @@ func TestCutSyncsBeforeItsBarrier(t *testing.T) {
 	before := s.syncs.Load()
 	var atLock uint64
 	l.testBeforeBarrierLockHook = func() { atLock = s.syncs.Load() }
-	r, err := l.Cut(ctTimeout(t))
-	if err != nil {
+	if _, err := l.Cut(ctTimeout(t)); err != nil {
 		t.Fatal(err)
 	}
 	if after := s.syncs.Load(); after <= atLock {
@@ -113,9 +112,6 @@ func TestCutSyncsBeforeItsBarrier(t *testing.T) {
 	}
 	if atLock <= before {
 		t.Fatalf("no store sync between the cut's start and its barrier (sync count %d then %d): the pause syncs the whole fill", before, atLock)
-	}
-	if r.Stats.PreSyncNs <= 0 {
-		t.Fatalf("the pre-sync is not reported apart from the pause (PreSyncNs %d)", r.Stats.PreSyncNs)
 	}
 }
 

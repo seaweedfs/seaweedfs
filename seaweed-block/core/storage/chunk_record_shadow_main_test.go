@@ -42,8 +42,13 @@ func TestMain(m *testing.M) {
 func forgetMarksAsARestart(t *testing.T, l *chunkLayerImpl) {
 	t.Helper()
 	l.stMu.Lock()
+	forgotten := make([]uint64, 0, len(l.filledClean))
+	for idx := range l.filledClean {
+		forgotten = append(forgotten, idx)
+	}
 	l.filledClean = map[uint64]filledMark{}
 	l.stMu.Unlock()
+	l.touch(forgotten...) // a restarted layer's seed judges them again
 	sh, err := newChunkRecordShadow(l)
 	if err != nil {
 		t.Fatal(err)
