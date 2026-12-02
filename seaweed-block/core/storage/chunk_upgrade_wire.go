@@ -63,8 +63,13 @@ func (l *chunkLayerImpl) prepareUpgradePass(upgradedNow bool) error {
 	// upgrade by this attach (its chunks are unknown) or when a page was
 	// rebuilt at open. Chunks unknown only because they were written are
 	// dirty: cuts take them.
+	// A store this start created has never held data: its chunks are all
+	// zero, known to need no compare (unknown only because the upgrade had no
+	// seed); the first cut takes them as candidates. A restart before that
+	// cut is not created this start and runs the pass.
 	_, anyU := sh.firstUnknown()
-	if (!anyU && !sh.rebuilt) || (os.IsNotExist(statErr) && !upgradedNow && !sh.rebuilt) {
+	createdNow := upgradedNow && l.cfg.CreatedThisStart
+	if (!anyU && !sh.rebuilt) || (createdNow && !sh.rebuilt) || (os.IsNotExist(statErr) && !upgradedNow && !sh.rebuilt) {
 		state := "none"
 		if upgradedNow && l.cfg.CleanStop != nil {
 			state = "seeded"
