@@ -452,7 +452,8 @@ func (x *VacuumVolumeCheckRequest) GetVolumeId() uint32 {
 type VacuumVolumeCheckResponse struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	GarbageRatio  float64                `protobuf:"fixed64,1,opt,name=garbage_ratio,json=garbageRatio,proto3" json:"garbage_ratio,omitempty"`
-	DiskSpaceLow  bool                   `protobuf:"varint,4,opt,name=disk_space_low,json=diskSpaceLow,proto3" json:"disk_space_low,omitempty"` // the volume is read-only solely because its disk is low on space — a cause compaction itself reclaims
+	DiskSpaceLow  bool                   `protobuf:"varint,4,opt,name=disk_space_low,json=diskSpaceLow,proto3" json:"disk_space_low,omitempty"`    // the volume is read-only solely because its disk is low on space — a cause compaction itself reclaims
+	CanDeleteMark bool                   `protobuf:"varint,5,opt,name=can_delete_mark,json=canDeleteMark,proto3" json:"can_delete_mark,omitempty"` // the volume is read-only through a readonlyCanDelete mark and nothing that refuses deletes — compaction only reclaims what the mark lets go
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -497,6 +498,13 @@ func (x *VacuumVolumeCheckResponse) GetGarbageRatio() float64 {
 func (x *VacuumVolumeCheckResponse) GetDiskSpaceLow() bool {
 	if x != nil {
 		return x.DiskSpaceLow
+	}
+	return false
+}
+
+func (x *VacuumVolumeCheckResponse) GetCanDeleteMark() bool {
+	if x != nil {
+		return x.CanDeleteMark
 	}
 	return false
 }
@@ -7374,10 +7382,11 @@ const file_volume_server_proto_rawDesc = "" +
 	"\aversion\x18\x05 \x01(\rR\aversion\"\a\n" +
 	"\x05Empty\"7\n" +
 	"\x18VacuumVolumeCheckRequest\x12\x1b\n" +
-	"\tvolume_id\x18\x01 \x01(\rR\bvolumeId\"f\n" +
+	"\tvolume_id\x18\x01 \x01(\rR\bvolumeId\"\x8e\x01\n" +
 	"\x19VacuumVolumeCheckResponse\x12#\n" +
 	"\rgarbage_ratio\x18\x01 \x01(\x01R\fgarbageRatio\x12$\n" +
-	"\x0edisk_space_low\x18\x04 \x01(\bR\fdiskSpaceLow\"[\n" +
+	"\x0edisk_space_low\x18\x04 \x01(\bR\fdiskSpaceLow\x12&\n" +
+	"\x0fcan_delete_mark\x18\x05 \x01(\bR\rcanDeleteMark\"[\n" +
 	"\x1aVacuumVolumeCompactRequest\x12\x1b\n" +
 	"\tvolume_id\x18\x01 \x01(\rR\bvolumeId\x12 \n" +
 	"\vpreallocate\x18\x02 \x01(\x03R\vpreallocate\"f\n" +

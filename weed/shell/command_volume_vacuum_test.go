@@ -37,11 +37,17 @@ func TestReadOnlyVolumesAboveThreshold(t *testing.T) {
 	// a converted index reports deletes without their sizes; the ratio is not
 	// knowable from here, so it is not listed
 	readOnlyConvertedIndex := &master_pb.VolumeInformationMessage{Id: 8, Collection: "a", Size: 100, DeleteCount: 2, DeletedByteCount: 0, ReadOnly: true}
+	// a copy that still takes deletes (low disk space or a readonlyCanDelete
+	// mark) is compacted by the sweep, so it is not listed
+	readOnlyCanDelete := &master_pb.VolumeInformationMessage{Id: 9, Collection: "a", Size: 100, DeletedByteCount: 50, ReadOnly: true, ReadOnlyCanDelete: true}
+	// unless another replica is read-only by a mark that refuses deletes
+	canDeleteReplica := &master_pb.VolumeInformationMessage{Id: 10, Collection: "a", Size: 100, DeletedByteCount: 60, ReadOnly: true, ReadOnlyCanDelete: true}
+	frozenReplica := &master_pb.VolumeInformationMessage{Id: 10, Collection: "a", Size: 100, DeletedByteCount: 5, ReadOnly: true}
 
 	topo := vacuumTestTopology(
-		vacuumTestNode(readOnlyHalfGarbage, writableMostlyGarbage, readOnlyLittleGarbage, readOnlyEmpty, readOnlyAtThreshold, mixedReadOnlyReplica, readOnlyConvertedIndex),
+		vacuumTestNode(readOnlyHalfGarbage, writableMostlyGarbage, readOnlyLittleGarbage, readOnlyEmpty, readOnlyAtThreshold, mixedReadOnlyReplica, readOnlyConvertedIndex, readOnlyCanDelete, canDeleteReplica),
 		// the second replica of volume 1 must not list it twice
-		vacuumTestNode(readOnlyHalfGarbage, readOnlyOtherCollection, mixedWritableReplica),
+		vacuumTestNode(readOnlyHalfGarbage, readOnlyOtherCollection, mixedWritableReplica, frozenReplica),
 	)
 
 	matcherA, err := wildcard.CompileCollectionMatcher("a")
@@ -50,12 +56,12 @@ func TestReadOnlyVolumesAboveThreshold(t *testing.T) {
 	}
 
 	got := readOnlyVolumesAboveThreshold(topo, matcherA, 0.3)
-	if want := []uint32{1, 6, 7}; !reflect.DeepEqual(got, want) {
+	if want := []uint32{1, 6, 7, 10}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("collection a, threshold 0.3: got %v, want %v", got, want)
 	}
 
 	got = readOnlyVolumesAboveThreshold(topo, nil, 0.3)
-	if want := []uint32{1, 4, 6, 7}; !reflect.DeepEqual(got, want) {
+	if want := []uint32{1, 4, 6, 7, 10}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("all collections, threshold 0.3: got %v, want %v", got, want)
 	}
 

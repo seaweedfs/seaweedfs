@@ -36,7 +36,9 @@ func (c *commandVacuum) Help() string {
 	volume.vacuum [-garbageThreshold=0.3] [-collection=<collection name>] [-volumeId=<volume id>]
 
 	Without -volumeId this runs the same sweep as the automatic vacuum, which skips
-	read-only volumes. Name a read-only volume with -volumeId to vacuum it anyway.
+	read-only volumes unless they still take deletes: read-only only because the
+	disk is low on space, or marked with volume.mark -readonlyCanDelete. Name a
+	read-only volume with -volumeId to vacuum it anyway.
 
 	The master runs one vacuum at a time. While the automatic vacuum or another
 	request is running, this command fails instead of waiting for its turn. Run it
@@ -241,7 +243,10 @@ func vacuumRequestsForPattern(grpcDialOption grpc.DialOption, writer io.Writer, 
 	// The unnamed collection has no scoping name, so each of its volumes gets
 	// a per-volume request — which also vacuums any other collection sharing
 	// the id. A volume whose every replica is read-only is skipped unless a
-	// replica reports low disk space, the sweep's own exception.
+	// replica reports low disk space, the sweep's own exception. A
+	// readonlyCanDelete mark is left to the sweep: a per-volume request
+	// compacts every replica, including one the master holds under that same
+	// mark in its duplicate-id quarantine.
 	var defaultVids []uint32
 	for vid, replicas := range defaultReplicas {
 		writable := false
@@ -347,7 +352,11 @@ func readOnlyVolumesAboveThreshold(topo *master_pb.TopologyInfo, collectionMatch
 				if !collectionMatcher.Matches(v.Collection) {
 					continue
 				}
-				if v.ReadOnly {
+				// A read-only copy that still takes deletes is held by low
+				// disk space or a readonlyCanDelete mark, which the sweep
+				// compacts through, or tiered to remote storage, which no
+				// vacuum compacts in place: -volumeId would not help either.
+				if v.ReadOnly && !v.ReadOnlyCanDelete {
 					readOnly[v.Id] = true
 				}
 				if v.Size == 0 {

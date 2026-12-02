@@ -171,6 +171,7 @@ message VacuumVolumeCheckRequest {
 message VacuumVolumeCheckResponse {
     double garbage_ratio = 1;
     bool disk_space_low = 4; // the volume is read-only solely because its disk is low on space — a cause compaction itself reclaims
+    bool can_delete_mark = 5; // the volume is read-only through a readonlyCanDelete mark and nothing that refuses deletes — compaction only reclaims what the mark lets go
 }
 
 message VacuumVolumeCompactRequest {

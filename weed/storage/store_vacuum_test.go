@@ -215,17 +215,133 @@ func TestCheckCompactVolumeDiskLowSoleCauseOnly(t *testing.T) {
 	const vid = needle.VolumeId(7)
 	require.NoError(t, store.AddVolume(vid, "", NeedleMapInMemory, "000", "", 0, needle.GetCurrentVersion(), 0, types.HardDriveType, 0))
 
-	_, low, err := store.CheckCompactVolume(vid)
+	_, low, _, err := store.CheckCompactVolume(vid)
 	require.NoError(t, err)
 	require.False(t, low)
 
 	store.Locations[0].isDiskSpaceLow.Store(true)
-	_, low, err = store.CheckCompactVolume(vid)
+	_, low, _, err = store.CheckCompactVolume(vid)
 	require.NoError(t, err)
 	require.True(t, low)
 
 	require.NoError(t, store.MarkVolumeReadonly(vid, false, false))
-	_, low, err = store.CheckCompactVolume(vid)
+	_, low, _, err = store.CheckCompactVolume(vid)
 	require.NoError(t, err)
 	require.False(t, low)
+}
+
+// can_delete_mark is reported for a readonlyCanDelete mark with nothing that
+// refuses deletes: low disk space does not hide it, a plain read-only mark or
+// an I/O quarantine does.
+func TestCheckCompactVolumeCanDeleteMark(t *testing.T) {
+	dir := t.TempDir()
+	store := newSingleDirStore(t, dir)
+	defer store.Close()
+	const vid = needle.VolumeId(8)
+	require.NoError(t, store.AddVolume(vid, "", NeedleMapInMemory, "000", "", 0, needle.GetCurrentVersion(), 0, types.HardDriveType, 0))
+	check := func() (low, mark bool) {
+		t.Helper()
+		_, low, mark, err := store.CheckCompactVolume(vid)
+		require.NoError(t, err)
+		return low, mark
+	}
+
+	_, mark := check()
+	require.False(t, mark, "a writable volume carries no mark")
+
+	require.NoError(t, store.MarkVolumeReadonly(vid, true, false))
+	_, mark = check()
+	require.True(t, mark)
+
+	store.Locations[0].isDiskSpaceLow.Store(true)
+	low, mark := check()
+	require.False(t, low, "the mark is a read-only cause besides low disk space")
+	require.True(t, mark, "low disk space does not hide the mark")
+	store.Locations[0].isDiskSpaceLow.Store(false)
+
+	require.NoError(t, store.MarkVolumeReadonly(vid, false, false))
+	_, mark = check()
+	require.False(t, mark, "a plain read-only mark refuses deletes")
+
+	require.NoError(t, store.MarkVolumeReadonly(vid, true, false))
+	store.GetVolume(vid).markIoUnavailable(errors.New("injected"))
+	_, mark = check()
+	require.False(t, mark, "an I/O quarantine wins over the mark")
+}
+
+// Compacting a readonlyCanDelete volume keeps the mark: writes stay refused,
+// deletes keep landing, and a persisted mark survives a restart.
+func TestCompactKeepsReadonlyCanDeleteMark(t *testing.T) {
+	for _, persist := range []bool{false, true} {
+		name := "memory"
+		if persist {
+			name = "persisted"
+		}
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			store := newSingleDirStore(t, dir)
+			const vid = needle.VolumeId(13)
+			require.NoError(t, store.AddVolume(vid, "", NeedleMapInMemory, "000", "", 0, needle.GetCurrentVersion(), 0, types.HardDriveType, 0))
+			var needles []*needle.Needle
+			for i := uint64(1); i <= 6; i++ {
+				n := newRandomNeedle(i)
+				_, err := store.WriteVolumeNeedle(vid, n, true, false)
+				require.NoError(t, err)
+				needles = append(needles, n)
+			}
+			require.NoError(t, store.MarkVolumeReadonly(vid, true, persist))
+			for _, n := range needles[:3] {
+				_, err := store.DeleteVolumeNeedle(vid, n, false)
+				require.NoError(t, err)
+			}
+			ratio, _, mark, err := store.CheckCompactVolume(vid)
+			require.NoError(t, err)
+			require.True(t, mark)
+			require.Greater(t, ratio, 0.3, "precondition: the deletes left garbage")
+
+			require.NoError(t, store.CompactVolume(vid, 0, 0, nil))
+			readOnly, _, err := store.CommitCompactVolume(vid)
+			require.NoError(t, err)
+			require.True(t, readOnly)
+
+			ratio, _, mark, err = store.CheckCompactVolume(vid)
+			require.NoError(t, err)
+			require.True(t, mark, "the compaction must keep the mark")
+			require.Zero(t, ratio, "the compaction reclaimed the deletes")
+			_, noWriteOrDelete, noWriteCanDelete, _ := store.GetVolume(vid).ReadOnlyReasons()
+			require.True(t, noWriteCanDelete)
+			require.False(t, noWriteOrDelete)
+
+			_, err = store.WriteVolumeNeedle(vid, newRandomNeedle(7), true, false)
+			require.Error(t, err, "writes stay refused")
+			_, err = store.DeleteVolumeNeedle(vid, needles[3], false)
+			require.NoError(t, err, "deletes still land")
+			ratio, _, _, err = store.CheckCompactVolume(vid)
+			require.NoError(t, err)
+			require.Greater(t, ratio, 0.0, "the new delete is garbage again")
+			for _, n := range needles[4:] {
+				read := newEmptyNeedle(uint64(n.Id))
+				_, err = store.ReadVolumeNeedle(vid, read, nil, nil)
+				require.NoError(t, err)
+				require.Equal(t, n.Data, read.Data)
+			}
+			store.Close()
+
+			store2 := newSingleDirStore(t, dir)
+			defer store2.Close()
+			_, noWriteOrDelete, noWriteCanDelete, _ = store2.GetVolume(vid).ReadOnlyReasons()
+			require.Equal(t, persist, noWriteCanDelete, "only a persisted mark survives a restart")
+			require.False(t, noWriteOrDelete)
+			for i, n := range needles[3:] {
+				read := newEmptyNeedle(uint64(n.Id))
+				_, err = store2.ReadVolumeNeedle(vid, read, nil, nil)
+				if i == 0 {
+					require.Error(t, err, "the delete after the compaction stays deleted")
+					continue
+				}
+				require.NoError(t, err)
+				require.Equal(t, n.Data, read.Data)
+			}
+		})
+	}
 }
