@@ -828,6 +828,33 @@ func TestALeadLoadsOnlyTheRangesItDoesNotKnow(t *testing.T) {
 	}
 }
 
+// With no older generation unsealed, a failing listing alone holds both the
+// retired and the current ranges, and they go out once a listing succeeds.
+func TestAFailedListingAloneHoldsEveryRange(t *testing.T) {
+	s := newForwarderSetup(t)
+	s.broker.appendRecords("r1")
+	s.broker.repartition(7_000_000_123, 2)
+	s.broker.appendRecords("c1")
+	s.positions.mu.Lock()
+	s.positions.failLists = 1 << 20
+	s.positions.mu.Unlock()
+
+	s.forwarder(t, "gw1").Sync(s.registry(t, "unlisted-only"))
+	waitUntil(t, "several failed listings", func() bool {
+		s.positions.mu.Lock()
+		defer s.positions.mu.Unlock()
+		return s.positions.failLists <= 1<<20-3
+	})
+	if got := s.hook.deliveredNames(t); len(got) != 0 {
+		t.Fatalf("delivered %v while the stored offsets could not be listed, want nothing yet", got)
+	}
+
+	s.positions.mu.Lock()
+	s.positions.failLists = 0
+	s.positions.mu.Unlock()
+	waitForRecords(t, s.hook, []string{"r1", "c1"})
+}
+
 // While the stored offsets cannot be listed, an older generation may still be
 // unsealed, so retired generations are held as well as the current ones.
 func TestAFailedListingHoldsTheRetiredGenerations(t *testing.T) {
