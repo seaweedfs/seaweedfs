@@ -35,7 +35,7 @@ func TestWorkspaceCrashAfterJournalBeforeEpochResumesSameGrant(t *testing.T) {
 	if _, err := p.RenewWorkspaceLease(context.Background(), "v", "old", 1); err != nil {
 		t.Fatal(err)
 	}
-	// Past the durable horizon (1.5*TTL) plus skew, not only the grant (#205).
+	// Past the grant's deadline plus skew.
 	now = now.Add(3 * time.Second)
 	req := WorkspaceMoveRequest{RequestID: "m", VolumeID: "v", ExpectedReplicaID: "old", ExpectedHost: "old-node", TargetHost: "new-node", ExpectedEpoch: 1, TargetReplicaID: "old", TargetDataAddr: "nd", TargetCtrlAddr: "nc", Kind: "forced", Force: true}
 	head := WorkspaceHead{Gen: 7, Epoch: 1, Holder: "old-node/old", RemoteLSN: 42}
@@ -172,7 +172,9 @@ func TestWorkspaceForcedMoveRequiresExplicitForceAndLeaseExpiry(t *testing.T) {
 	if _, err := p.MoveWorkspace(ctx, req, head); err == nil {
 		t.Fatal("unexpired lease moved")
 	}
-	now = now.Add(2 * time.Second)
+	// Past the deadline, before deadline plus skew: the expired holder is
+	// not re-granted (a re-grant waits for the move barrier).
+	now = now.Add(1500 * time.Millisecond)
 	if _, err := p.RenewWorkspaceLease(ctx, "v", "old", 1); err == nil {
 		t.Fatal("expired host renewed")
 	}
@@ -236,7 +238,7 @@ func TestWorkspaceMoveUsesQualifiedHEADHolder(t *testing.T) {
 	if _, err := p.RenewWorkspaceLease(ctx, "v", "same", 1); err != nil {
 		t.Fatal(err)
 	}
-	// Past the durable horizon (1.5*TTL) plus skew, not only the grant (#205).
+	// Past the grant's deadline plus skew.
 	now = now.Add(3 * time.Second)
 	q := WorkspaceMoveRequest{RequestID: "qualified", VolumeID: "v", ExpectedReplicaID: "same", TargetReplicaID: "same", ExpectedHost: "old-node", TargetHost: "new-node", ExpectedEpoch: 1, TargetDataAddr: "nd", TargetCtrlAddr: "nc", Kind: "forced", Force: true}
 	for _, holder := range []string{"same", "other-node/same", "old-node/other"} {

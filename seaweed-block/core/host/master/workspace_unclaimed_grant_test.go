@@ -35,7 +35,7 @@ func seedDetachedHead(t *testing.T, ctx context.Context, remote *storage.MemChun
 // then) and is granted on the predecessor's unchanged HEAD. A late claim by
 // the dead grantee never displaces the new owner's higher epoch.
 func TestWorkspaceUnclaimedGrantForcedReassignOverRPC(t *testing.T) {
-	// The real lease horizon (1.5 x the 30 s TTL) plus skew takes ~45 s.
+	// The real lease (the 30 s TTL) plus skew takes ~50 s.
 	ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
 	defer cancel()
 	remote := storage.NewMemChunkRemote()
@@ -114,7 +114,8 @@ func TestWorkspaceUnclaimedGrantForcedReassignOverRPC(t *testing.T) {
 	if st == nil || st.Lease == nil || st.Lease.ReplicaID != "r1" || st.Lease.Epoch != grantee || st.Lease.Revoking {
 		t.Fatalf("the issued move must start node-b's lease: %+v", st)
 	}
-	barrier := time.Unix(0, st.Lease.ExpiresAtNS).Add(skew)
+	granted, _ := m.Publisher().WorkspaceLeaseReply("vol-a") // the issue's deadline, not the record's
+	barrier := time.Unix(0, granted.ExpiresAtNS).Add(skew)
 	if q, err := ws.QueryWorkspace(ctx, &control.WorkspaceVolume{VolumeId: "vol-a"}); err != nil || q.GetLease() == nil || q.GetLease().GetEpoch() != grantee {
 		t.Fatalf("QueryWorkspace after the issue: %+v %v", q.GetLease(), err)
 	}

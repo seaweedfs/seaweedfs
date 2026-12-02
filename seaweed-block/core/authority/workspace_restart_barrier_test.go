@@ -16,7 +16,6 @@ func TestAfterARestartADifferentHolderIsRefusedUntilTheRestartFloor(t *testing.T
 	c := newTestClock()
 	p := newLeasePublisher(t, disk, 30*time.Second, c)
 	bindAndGrant(t, p, "v", "r") // t=0: lease horizon t=45 (1.5 TTL), grant deadline t=30
-	p.CloseWorkspaceExtenders()
 
 	c.at(40) // the master restarts while the lease is still live
 	p2 := newLeasePublisher(t, disk, 30*time.Second, c)
@@ -45,7 +44,6 @@ func TestAfterARestartTheSameLiveHolderRenewsAtOnce(t *testing.T) {
 	c := newTestClock()
 	p := newLeasePublisher(t, disk, 30*time.Second, c)
 	bindAndGrant(t, p, "v", "r")
-	p.CloseWorkspaceExtenders()
 
 	c.at(20)
 	p2 := newLeasePublisher(t, disk, 30*time.Second, c)
