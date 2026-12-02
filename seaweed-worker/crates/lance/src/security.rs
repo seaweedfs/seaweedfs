@@ -6,6 +6,8 @@ use std::path::{Path, PathBuf};
 
 use crate::sse::SseConfig;
 use anyhow::{Context, Result, bail};
+use seaweed_common::fips::FipsMode;
+use seaweed_common::jwt_keys;
 use sw_client::HttpsTls;
 
 const FILE_NAME: &str = "security.toml";
@@ -147,6 +149,32 @@ impl Security {
 
     pub fn path(&self) -> Option<&Path> {
         self.path.as_deref()
+    }
+
+    /// Checks the JWT HMAC signing keys from this security.toml and their
+    /// WEED_ variables for a length of at least 14 characters, as FIPS 140
+    /// requires. Under `fips.mode = strict`, if any of them is shorter, it
+    /// returns an error naming each such setting and its length. In any other
+    /// mode each such key except a `previous_key` gets a warning that strict
+    /// mode would refuse it.
+    pub fn check_jwt_keys(&self, mode: FipsMode) -> Result<()> {
+        let file = self
+            .path()
+            .map_or_else(|| FILE_NAME.to_string(), |p| p.display().to_string());
+        let keys: Vec<(&str, Vec<u8>)> = jwt_keys::JWT_KEY_SETTINGS
+            .iter()
+            .map(|&setting| (setting, self.get(setting).unwrap_or_default().into_bytes()))
+            .collect();
+        for (setting, key) in &keys {
+            if let Some(warning) = jwt_keys::short_key_warning(mode, &file, setting, key) {
+                tracing::warn!("{warning}");
+            }
+        }
+        let keys: Vec<(&str, &[u8])> = keys.iter().map(|(s, k)| (*s, k.as_slice())).collect();
+        if let Some(short) = jwt_keys::short_keys(mode, &keys) {
+            bail!("{}", jwt_keys::startup_refusal(&file, &short));
+        }
+        Ok(())
     }
 
     fn raw(&self, key: &str) -> Option<String> {
@@ -329,10 +357,69 @@ impl Security {
     }
 }
 
+/// Checks a signing key given on the command line as `flag`, as
+/// [`Security::check_jwt_keys`] checks the file's: under `fips.mode = strict`
+/// a key shorter than 14 characters is an error naming the flag and the
+/// key's length; in any other mode it gets a warning that strict mode would
+/// refuse it.
+pub fn check_signing_key_flag(mode: FipsMode, flag: &str, key: Option<&str>) -> Result<()> {
+    let key = key.unwrap_or_default().as_bytes();
+    if let Some(warning) = jwt_keys::short_key_warning(mode, "command line", flag, key) {
+        tracing::warn!("{warning}");
+    }
+    if let Some(short) = jwt_keys::short_keys(mode, &[(flag, key)]) {
+        bail!("this process runs with fips.mode strict, and stops because {short}");
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::collections::HashMap;
+
+    #[test]
+    fn strict_mode_refuses_a_short_jwt_key_from_the_file_or_the_environment() {
+        let file = "[jwt.signing.read]\nkey = \"0123456789\"\n[jwt.filer_signing]\nkey = \"long-enough-filer-key\"\n";
+        let err = security(file, &[])
+            .check_jwt_keys(FipsMode::Strict)
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("jwt.signing.read.key (10 characters) is shorter than the 14 characters"),
+            "{err}"
+        );
+        assert!(security(file, &[]).check_jwt_keys(FipsMode::On).is_ok());
+
+        let env = [("WEED_JWT_FILER_SIGNING_KEY", "short")];
+        let err = security("", &env)
+            .check_jwt_keys(FipsMode::Strict)
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("jwt.filer_signing.key (5 characters)"),
+            "{err}"
+        );
+
+        let long = "[jwt.signing]\nkey = \"a-key-long-enough\"\n";
+        assert!(security(long, &[]).check_jwt_keys(FipsMode::Strict).is_ok());
+        assert!(security("", &[]).check_jwt_keys(FipsMode::Strict).is_ok());
+    }
+
+    #[test]
+    fn strict_mode_refuses_a_short_signing_key_flag() {
+        let err = check_signing_key_flag(FipsMode::Strict, "--filer-signing-key", Some("short"))
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("--filer-signing-key (5 characters)"),
+            "{err}"
+        );
+        assert!(
+            check_signing_key_flag(FipsMode::Off, "--filer-signing-key", Some("short")).is_ok()
+        );
+        assert!(check_signing_key_flag(FipsMode::Strict, "--filer-signing-key", None).is_ok());
+    }
 
     fn security(toml: &str, env: &[(&str, &str)]) -> Security {
         let env: HashMap<String, String> = env

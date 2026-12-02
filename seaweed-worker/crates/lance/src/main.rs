@@ -130,7 +130,12 @@ async fn main() -> Result<()> {
     // One security.toml for everything: the admin stream's and the catalog's
     // signing key, and the cluster connection.
     let security = weed_lance_worker::security::Security::load(args.security_toml.as_deref())?;
-    weed_lance_worker::tls::install_for_fips_mode(&security)?;
+    let mode = weed_lance_worker::tls::install_for_fips_mode(&security)?;
+    weed_lance_worker::security::check_signing_key_flag(
+        mode,
+        "--filer-signing-key (WEED_FILER_SIGNING_KEY)",
+        args.filer_signing_key.as_deref(),
+    )?;
     let filer_signing = match args.filer_signing_key.filter(|key| !key.is_empty()) {
         Some(key) => Some((key, 0)),
         None => security
