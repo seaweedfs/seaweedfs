@@ -1,6 +1,7 @@
 package sftpd
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -14,6 +15,11 @@ import (
 // sshd has already authenticated username. With a user store the user must
 // be in it, and its home and permissions apply. Without one the session gets
 // the whole filer, as the process's own filer access already allows.
+//
+// The session runs as the logged-in OS user, so that user must be able to
+// read the store. Only usernames, homes and permissions are needed: sshd
+// does the authentication, so this store should hold no passwords or keys,
+// and can then be shared with the sshd users' group (for example 0640).
 func StdioUser(userStoreFile, username string, uid, gid uint32) (*user.User, error) {
 	if userStoreFile == "" {
 		return &user.User{
@@ -24,9 +30,14 @@ func StdioUser(userStoreFile, username string, uid, gid uint32) (*user.User, err
 			Permissions: map[string][]string{"/": {PermAll}},
 		}, nil
 	}
-	if _, err := os.Stat(userStoreFile); err != nil {
+	f, err := os.Open(userStoreFile)
+	if err != nil {
+		if errors.Is(err, os.ErrPermission) {
+			return nil, fmt.Errorf("user store %s is not readable by %s; with -stdio, use a store without passwords or keys that the SSH users can read", userStoreFile, username)
+		}
 		return nil, fmt.Errorf("user store: %w", err)
 	}
+	f.Close()
 	store, err := user.NewFileStore(userStoreFile)
 	if err != nil {
 		return nil, fmt.Errorf("user store: %w", err)

@@ -1,9 +1,14 @@
 package sftpd
 
 import (
+	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
+
+	"github.com/pkg/sftp"
 )
 
 func TestStdioUser(t *testing.T) {
@@ -31,5 +36,55 @@ func TestStdioUser(t *testing.T) {
 	}
 	if _, err := StdioUser(filepath.Join(t.TempDir(), "missing.json"), "alice", 1000, 1000); err == nil {
 		t.Error("a missing store file got a session")
+	}
+}
+
+// An SSH user who cannot read the store is told why, not just refused.
+func TestStdioUserUnreadableStore(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("root reads any file")
+	}
+	store := filepath.Join(t.TempDir(), "users.json")
+	if err := os.WriteFile(store, []byte(`[]`), 0); err != nil {
+		t.Fatal(err)
+	}
+	_, err := StdioUser(store, "alice", 1000, 1000)
+	if err == nil || !strings.Contains(err.Error(), "not readable by alice") {
+		t.Fatalf("unreadable store: err = %v", err)
+	}
+}
+
+type pipeStream struct {
+	io.Reader
+	io.WriteCloser
+}
+
+// A session on a plain stream answers the SFTP handshake and ends cleanly
+// when the client goes away, as sshd's Subsystem pipes do.
+func TestServeStdio(t *testing.T) {
+	clientToServer, fromClient := io.Pipe()
+	toClient, serverToClient := io.Pipe()
+	done := make(chan error, 1)
+	go func() {
+		u, _ := StdioUser("", "alice", 1000, 1000)
+		done <- ServeStdio(&SFTPServiceOptions{Filer: "127.0.0.1:1"}, u, pipeStream{clientToServer, serverToClient})
+	}()
+
+	client, err := sftp.NewClientPipe(toClient, fromClient)
+	if err != nil {
+		t.Fatalf("handshake: %v", err)
+	}
+	if wd, err := client.Getwd(); err != nil || wd != "/" {
+		t.Errorf("Getwd = %q, %v; want /", wd, err)
+	}
+	client.Close()
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("ServeStdio: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("ServeStdio did not return after the client closed")
 	}
 }

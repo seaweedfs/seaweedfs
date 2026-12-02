@@ -81,7 +81,7 @@ func init() {
 	sftpOptionsStandalone.metricsHttpPort = cmdSftp.Flag.Int("metricsPort", 0, "Prometheus metrics listen port")
 	sftpOptionsStandalone.metricsHttpIp = cmdSftp.Flag.String("metricsIp", "", "metrics listen ip. If empty, default to same as -ip.bind option.")
 	sftpOptionsStandalone.localSocket = cmdSftp.Flag.String("localSocket", "", "default to /tmp/seaweedfs-sftp-<port>.sock")
-	sftpOptionsStandalone.stdio = cmdSftp.Flag.Bool("stdio", false, "serve one SFTP session on stdin/stdout for the current OS user, as an OpenSSH Subsystem: sshd authenticates, the SSH options are ignored. With -userStoreFile the user must be in it and its home and permissions apply; without, the session can reach the whole filer")
+	sftpOptionsStandalone.stdio = cmdSftp.Flag.Bool("stdio", false, "serve one SFTP session on stdin/stdout for the current OS user, as an OpenSSH Subsystem: sshd authenticates, the SSH options are ignored. With -userStoreFile the user must be in it and its home and permissions apply, and must be able to read it (keep passwords and keys out of that store); without, the session can reach the whole filer")
 }
 
 // runSftp is the command entry point.
