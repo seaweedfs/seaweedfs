@@ -259,9 +259,8 @@ func TestMakeDirExistingPath(t *testing.T) {
 	}
 }
 
-// A name that is not valid UTF-8 cannot be stored by the filer, so every
-// request naming one must fail without creating or touching an entry under
-// the "_"-substituted name.
+// A request naming a path that is not valid UTF-8 fails without touching the
+// entry under the "_"-substituted name.
 func TestInvalidUTF8NameRejected(t *testing.T) {
 	lis, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
