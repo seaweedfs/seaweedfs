@@ -37,7 +37,7 @@ func TestCollectVolumeTierUploadLocationsPrefersTieredReplica(t *testing.T) {
 		"n2": {Id: 1, Collection: "c", RemoteStorageName: "s3.default", RemoteStorageKey: "some-key"},
 		"n3": {Id: 1, Collection: "c"},
 	})
-	locations := collectVolumeTierUploadLocations(topo, needle.VolumeId(1), "c", io.Discard)
+	locations, _ := collectVolumeTierUploadLocations(topo, needle.VolumeId(1), "c", io.Discard)
 	if len(locations) != 3 {
 		t.Fatalf("want 3 locations, got %d", len(locations))
 	}
@@ -51,8 +51,23 @@ func TestCollectVolumeTierUploadLocationsFiltersCollection(t *testing.T) {
 		"n1": {Id: 1, Collection: "c"},
 		"n2": {Id: 1, Collection: "other"},
 	})
-	if locations := collectVolumeTierUploadLocations(topo, needle.VolumeId(1), "c", io.Discard); len(locations) != 1 || locations[0].Url != "n1" {
+	if locations, _ := collectVolumeTierUploadLocations(topo, needle.VolumeId(1), "c", io.Discard); len(locations) != 1 || locations[0].Url != "n1" {
 		t.Fatalf("want only n1, got %+v", locations)
+	}
+}
+
+// A failed upload must not reopen a replica that was read-only before it.
+func TestCollectVolumeTierUploadLocationsReportsReadOnly(t *testing.T) {
+	topo := tierUploadTopo(map[string]*master_pb.VolumeInformationMessage{
+		"n1": {Id: 1, Collection: "c"},
+		"n2": {Id: 1, Collection: "c", ReadOnly: true},
+	})
+	locations, readOnly := collectVolumeTierUploadLocations(topo, needle.VolumeId(1), "c", io.Discard)
+	if len(locations) != 2 {
+		t.Fatalf("want 2 locations, got %d", len(locations))
+	}
+	if readOnly["n1"] || !readOnly["n2"] {
+		t.Fatalf("want only n2 read-only, got %v", readOnly)
 	}
 }
 

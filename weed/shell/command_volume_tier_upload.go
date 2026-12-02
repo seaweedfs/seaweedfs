@@ -163,7 +163,7 @@ func doVolumeTierUpload(commandEnv *CommandEnv, writer io.Writer, collectionPatt
 		return fmt.Errorf("volume %d not found in collections matching %s", vid, collectionPattern)
 	}
 
-	existingLocations := collectVolumeTierUploadLocations(topoInfo, vid, collection, writer)
+	existingLocations, readOnly := collectVolumeTierUploadLocations(topoInfo, vid, collection, writer)
 
 	if len(existingLocations) == 0 {
 		return fmt.Errorf("volume %d has no replicas in collection %s", vid, collection)
@@ -174,7 +174,7 @@ func doVolumeTierUpload(commandEnv *CommandEnv, writer io.Writer, collectionPatt
 	// landing after a replica's .idx copy is lost on that replica.
 	marked, err := markVolumeReplicasWritable(context.Background(), commandEnv.option.GrpcDialOption, vid, existingLocations, false, false)
 	if err != nil {
-		restoreTierUploadReplicasWritable(commandEnv, vid, marked)
+		restoreTierUploadReplicasWritable(commandEnv, vid, marked, readOnly)
 		return fmt.Errorf("mark volume %d as readonly on %s: %v", vid, existingLocations[0].Url, err)
 	}
 
@@ -183,7 +183,7 @@ func doVolumeTierUpload(commandEnv *CommandEnv, writer io.Writer, collectionPatt
 	if err != nil {
 		// Nothing was detached from local disk yet, so every replica still
 		// holds a complete copy: reopen them all for writes.
-		restoreTierUploadReplicasWritable(commandEnv, vid, existingLocations)
+		restoreTierUploadReplicasWritable(commandEnv, vid, existingLocations, readOnly)
 		return fmt.Errorf("copy dat file for volume %d on %s to %s: %v", vid, existingLocations[0].Url, dest, err)
 	}
 
@@ -203,7 +203,7 @@ func doVolumeTierUpload(commandEnv *CommandEnv, writer io.Writer, collectionPatt
 			// The source replica is now backed by the remote object and must
 			// stay read-only. This replica and the ones after it still hold
 			// complete local copies, so reopen them for writes.
-			restoreTierUploadReplicasWritable(commandEnv, vid, existingLocations[i:])
+			restoreTierUploadReplicasWritable(commandEnv, vid, existingLocations[i:], readOnly)
 			return fmt.Errorf("replicate volume %d from %s to %s: %v", vid, existingLocations[0].Url, location.Url, err)
 		}
 	}
@@ -211,11 +211,15 @@ func doVolumeTierUpload(commandEnv *CommandEnv, writer io.Writer, collectionPatt
 	return nil
 }
 
-// restoreTierUploadReplicasWritable reopens replicas frozen for a failed
-// upload. Failures are logged,
-// not returned, so the original error reaches the caller.
-func restoreTierUploadReplicasWritable(commandEnv *CommandEnv, volumeId needle.VolumeId, locations []wdclient.Location) {
+// restoreTierUploadReplicasWritable reopens the replicas a failed upload
+// froze, skipping those already read-only before it: VolumeMarkWritable would
+// clear their persisted mark. Failures are logged so the upload error reaches
+// the caller.
+func restoreTierUploadReplicasWritable(commandEnv *CommandEnv, volumeId needle.VolumeId, locations []wdclient.Location, readOnly map[string]bool) {
 	for _, location := range locations {
+		if readOnly[location.Url] {
+			continue
+		}
 		if markErr := markVolumeState(context.Background(), commandEnv.option.GrpcDialOption, volumeId, location.ServerAddress(), true, false, false); markErr != nil {
 			glog.Errorf("mark volume %d as writable on %s: %v", volumeId, location.Url, markErr)
 		}
@@ -224,9 +228,11 @@ func restoreTierUploadReplicasWritable(commandEnv *CommandEnv, volumeId needle.V
 
 // collectVolumeTierUploadLocations lists the replica locations of a volume,
 // putting an already-tiered replica first so a rerun after a partial failure
-// reuses its remote object instead of uploading a second copy.
-func collectVolumeTierUploadLocations(topoInfo *master_pb.TopologyInfo, vid needle.VolumeId, collection string, writer io.Writer) []wdclient.Location {
+// reuses its remote object instead of uploading a second copy. readOnly holds
+// the replicas already read-only before the upload.
+func collectVolumeTierUploadLocations(topoInfo *master_pb.TopologyInfo, vid needle.VolumeId, collection string, writer io.Writer) (locations []wdclient.Location, readOnly map[string]bool) {
 	var tiered, local []wdclient.Location
+	readOnly = make(map[string]bool)
 	eachDataNode(topoInfo, func(dc DataCenterId, rack RackId, dn *master_pb.DataNodeInfo) {
 		for _, disk := range dn.DiskInfos {
 			for _, vi := range disk.VolumeInfos {
@@ -238,6 +244,9 @@ func collectVolumeTierUploadLocations(topoInfo *master_pb.TopologyInfo, vid need
 						GrpcPort:   int(dn.GrpcPort),
 						DataCenter: string(dc),
 					}
+					if vi.ReadOnly {
+						readOnly[loc.Url] = true
+					}
 					if vi.RemoteStorageName != "" {
 						tiered = append(tiered, loc)
 					} else {
@@ -247,7 +256,7 @@ func collectVolumeTierUploadLocations(topoInfo *master_pb.TopologyInfo, vid need
 			}
 		}
 	})
-	return append(tiered, local...)
+	return append(tiered, local...), readOnly
 }
 
 // tierUploadDiskType maps the -disk flag to the batch selector's disk filter.
