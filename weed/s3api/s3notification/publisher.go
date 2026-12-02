@@ -34,7 +34,10 @@ const (
 	// A broker that just started holds topic operations for about 20s while
 	// it takes the balancer lock; setup keeps retrying through that.
 	setupMaxBackoff = 10 * time.Second
-	dropLogInterval = 10 * time.Second
+	// configureTimeout bounds one broker's ConfigureTopic, so a broker that
+	// accepts the call and hangs passes setup on to the next.
+	configureTimeout = 10 * time.Second
+	dropLogInterval  = 10 * time.Second
 )
 
 // Message is one record for one target's topic.
@@ -55,10 +58,11 @@ type topicPublisher interface {
 // left alone when it goes: retention ages it out, and a forwarder may still be
 // draining it.
 type Publisher struct {
-	brokers        func() []string
-	grpcDialOption grpc.DialOption
-	ackWait        time.Duration
-	queueSize      int
+	brokers          func() []string
+	grpcDialOption   grpc.DialOption
+	ackWait          time.Duration
+	queueSize        int
+	configureTimeout time.Duration
 
 	configureTopic    func(ctx context.Context, t topic.Topic) error
 	newTopicPublisher func(ctx context.Context, t topic.Topic) (topicPublisher, error)
@@ -97,11 +101,12 @@ func (r *pendingRecord) finish(acked bool) {
 // called on every setup attempt so a broker that appears later is found.
 func NewPublisher(brokers func() []string, grpcDialOption grpc.DialOption) *Publisher {
 	p := &Publisher{
-		brokers:        brokers,
-		grpcDialOption: grpcDialOption,
-		ackWait:        AckWait,
-		queueSize:      QueueSize,
-		targets:        map[string]*targetWorker{},
+		brokers:          brokers,
+		grpcDialOption:   grpcDialOption,
+		ackWait:          AckWait,
+		queueSize:        QueueSize,
+		configureTimeout: configureTimeout,
+		targets:          map[string]*targetWorker{},
 	}
 	p.configureTopic = p.configureTopicOnBroker
 	p.newTopicPublisher = func(ctx context.Context, t topic.Topic) (topicPublisher, error) {
@@ -350,8 +355,13 @@ func (p *Publisher) configureTopicOnBroker(ctx context.Context, t topic.Topic) e
 	}
 	var lastErr error
 	for _, broker := range brokers {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		lastErr = pb.WithBrokerGrpcClient(false, broker, p.grpcDialOption, func(client mq_pb.SeaweedMessagingClient) error {
-			_, err := client.ConfigureTopic(ctx, &mq_pb.ConfigureTopicRequest{
+			callCtx, cancel := context.WithTimeout(ctx, p.configureTimeout)
+			defer cancel()
+			_, err := client.ConfigureTopic(callCtx, &mq_pb.ConfigureTopicRequest{
 				Topic:             t.ToPbTopic(),
 				PartitionCount:    TopicPartitionCount,
 				MessageRecordType: EventRecordType(),

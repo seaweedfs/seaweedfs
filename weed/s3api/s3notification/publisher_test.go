@@ -422,6 +422,7 @@ type fakeBroker struct {
 	refuseFirst int32
 	failLookups bool // the partitions never get a leader
 	lookups     atomic.Int32
+	hang        bool // ConfigureTopic accepts the call and never answers
 
 	mu         sync.Mutex
 	configures int32
@@ -432,6 +433,10 @@ type fakeBroker struct {
 }
 
 func (b *fakeBroker) ConfigureTopic(ctx context.Context, req *mq_pb.ConfigureTopicRequest) (*mq_pb.ConfigureTopicResponse, error) {
+	if b.hang {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.configures++
@@ -509,6 +514,31 @@ func startFakeBroker(t *testing.T, broker *fakeBroker) *fakeBroker {
 	go server.Serve(listener)
 	t.Cleanup(server.Stop)
 	return broker
+}
+
+func TestConfigureTopicMovesPastAHangingBroker(t *testing.T) {
+	hanging := startFakeBroker(t, &fakeBroker{hang: true})
+	healthy := startFakeBroker(t, &fakeBroker{})
+	p := NewPublisher(func() []string { return []string{hanging.addr, healthy.addr} }, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	p.configureTimeout = 200 * time.Millisecond
+
+	result := make(chan error, 1)
+	go func() {
+		result <- p.configureTopicOnBroker(context.Background(), topic.NewTopic(TopicNamespace, "notify-t"))
+	}()
+	select {
+	case err := <-result:
+		if err != nil {
+			t.Fatalf("configure topic: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("setup is stuck on a broker that never answers")
+	}
+	healthy.mu.Lock()
+	defer healthy.mu.Unlock()
+	if healthy.configured == nil {
+		t.Fatal("the next broker was not asked")
+	}
 }
 
 func TestRemovingATargetStopsItsPublisherStillStarting(t *testing.T) {
