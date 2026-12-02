@@ -250,16 +250,20 @@ func TestScanCancelledMidwayFails(t *testing.T) {
 	}
 }
 
-// slowAfterFirst returns its first row only once the producer behind it has
-// finished, as a merge slower than its producer sees it.
+// slowAfterFirst takes its first row while the producer behind it still
+// holds its error back, lets the producer go on, and returns the row only once
+// the producer has failed and finished, as a merge slower than its producer
+// sees it.
 type slowAfterFirst struct {
 	*StreamingFlushedDataSource
-	rows int
+	received chan struct{}
+	rows     int
 }
 
 func (s *slowAfterFirst) Next() (*HybridScanResult, error) {
 	result, err := s.StreamingFlushedDataSource.Next()
 	if s.rows++; s.rows == 1 {
+		close(s.received)
 		for !s.finished.Load() {
 			time.Sleep(time.Millisecond)
 		}
@@ -272,14 +276,17 @@ func (s *slowAfterFirst) Next() (*HybridScanResult, error) {
 func TestMergeReturnsAnErrorPendingAfterTheLastRow(t *testing.T) {
 	_, hms := manyRowsTopic(t)
 	source := NewStreamingFlushedDataSource(context.Background(), hms, tablePartitionA, HybridScanOptions{Predicate: func(*schema_pb.RecordValue) bool { return true }})
+	slow := &slowAfterFirst{StreamingFlushedDataSource: source, received: make(chan struct{})}
 	failed := errors.New("volume unreachable")
 	source.mergedReadFn = func(start log_buffer.MessagePosition, stopTsNs int64, each log_buffer.EachLogEntryFuncType) (log_buffer.MessagePosition, bool, error) {
 		if _, err := each(tableMessage(t, 6)); err != nil {
 			return start, false, err
 		}
+		// the first Next has the row before the error exists
+		<-slow.received
 		return start, false, failed
 	}
-	results, err := hms.streamingMerge([]StreamingDataSource{&slowAfterFirst{StreamingFlushedDataSource: source}}, 0)
+	results, err := hms.streamingMerge([]StreamingDataSource{slow}, 0)
 	if !errors.Is(err, failed) {
 		t.Fatalf("the merge returned %d rows and %v, want the producer's error", len(results), err)
 	}
