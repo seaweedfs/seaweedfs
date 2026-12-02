@@ -475,6 +475,12 @@ func attachChunkLayerImpl(s *WALStore, remote chunkRemote, cfg chunkLayerConfig)
 	hooks.beforeMutation = l.beforeCOWMutation
 	hooks.beforeDestructive = l.holdCOWDestructive
 
+	// The live touched set exists before the hooks are published: the first
+	// map entry change (under WALStore.mu) only sets a bit, never allocates a
+	// volume-sized bitmap.
+	l.unkMu.Lock()
+	l.touchedLocked(false)
+	l.unkMu.Unlock()
 	if !s.chunk.CompareAndSwap(nil, hooks) {
 		l.cancel()
 		return nil, errors.New("storage: a chunk layer is already attached")
@@ -1826,7 +1832,6 @@ func (l *chunkLayerImpl) captureLocked(ctx context.Context, detach bool) (res ch
 	}
 	candidates, visits := l.candidatesFrom(members, h)
 	visits += int64(len(taken.summary)) // the summary words the walk read
-	l.pauseOp(int(visits))              // each step counts itself if it ever runs in the pause
 	for idx := range dirtyTaken {
 		visits++
 		candidates[idx] = true
@@ -1844,6 +1849,9 @@ func (l *chunkLayerImpl) captureLocked(ctx context.Context, detach bool) (res ch
 		}
 	}
 	l.stMu.Unlock()
+	// Charged after every walk (the touched set, the dirty set, a BASE's
+	// whole-volume pass): a drained pre-copy frontend is still paused here.
+	l.pauseOp(int(visits))
 	candidateOracleCompare(oracleWant, candidates) // tests only
 	// A chunk known to hold HEAD's bytes at its current version (a clean
 	// fill, or a compare by a cut that did not publish) is not compared
@@ -2899,7 +2907,16 @@ func (l *chunkLayerImpl) Stats() chunkLayerStats {
 	out.ReconcileDone = 0
 	l.stMu.Unlock()
 
-	out.DirtyChunks = len(l.captureCandidates())
+	dirty := l.captureCandidates()
+	// A cut's judged candidates stay counted until its HEAD installs: one the
+	// flush checkpointed out of the dirty map meanwhile is in neither source
+	// above. Read under stMu; the cut keeps its own taken set.
+	l.stMu.Lock()
+	for idx := range l.inflight {
+		dirty[idx] = true
+	}
+	l.stMu.Unlock()
+	out.DirtyChunks = len(dirty)
 	out.AbsentChunks = l.absentHydratable()
 
 	return out
