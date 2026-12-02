@@ -3,6 +3,7 @@ package s3api
 import (
 	"context"
 	"encoding/json"
+	"encoding/xml"
 	"fmt"
 	"io"
 	"net/http"
@@ -320,6 +321,22 @@ func TestGetBucketLocationInvalidBucketName(t *testing.T) {
 	if !strings.Contains(rec.Body.String(), "InvalidBucketName") {
 		t.Fatalf("body = %s, want InvalidBucketName", rec.Body.String())
 	}
+}
+
+func TestGetBucketLocationReturnsLocationConstraint(t *testing.T) {
+	s3a := newMiscTestServer(t, "test-bucket")
+	rec := httptest.NewRecorder()
+
+	s3a.GetBucketLocationHandler(rec, newBucketRequest(http.MethodGet, "test-bucket", "location=", ""))
+
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	var got struct {
+		XMLName xml.Name
+		Value   string `xml:",chardata"`
+	}
+	require.NoError(t, xml.Unmarshal(rec.Body.Bytes(), &got), rec.Body.String())
+	require.Equal(t, xml.Name{Space: "http://s3.amazonaws.com/doc/2006-03-01/", Local: "LocationConstraint"}, got.XMLName, rec.Body.String())
+	require.Empty(t, got.Value)
 }
 
 func TestHandleAutoCreateBucketDisabled(t *testing.T) {

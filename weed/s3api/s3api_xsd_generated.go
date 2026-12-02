@@ -680,6 +680,11 @@ type CreateBucketConfiguration struct {
 	LocationConstraint string `xml:"LocationConstraint"`
 }
 
+type LocationConstraint struct {
+	XMLName xml.Name `xml:"http://s3.amazonaws.com/doc/2006-03-01/ LocationConstraint"`
+	Value   string   `xml:",chardata"`
+}
+
 type CreateBucketResponse struct {
 	CreateBucketReturn CreateBucketResult `xml:"CreateBucketReturn"`
 }

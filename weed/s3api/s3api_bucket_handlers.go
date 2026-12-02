@@ -1400,7 +1400,7 @@ func (s3a *S3ApiServer) GetBucketLocationHandler(w http.ResponseWriter, r *http.
 		return
 	}
 
-	writeSuccessResponseXML(w, r, CreateBucketConfiguration{})
+	writeSuccessResponseXML(w, r, LocationConstraint{})
 }
 
 // GetBucketRequestPaymentHandler Get bucket request payment
