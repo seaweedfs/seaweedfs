@@ -107,27 +107,52 @@ func readTieredByTime(table PartitionTable, tableReader TableReader, readFiles l
 	if position, isDone, err := tableReader.Read(startPosition, mark, stopTsNs, deliverTableRow); err != nil || isDone {
 		return position, isDone, err
 	}
+	var position log_buffer.MessagePosition
+	var isDone bool
+	var err error
 	for {
-		fresh, err := table()
-		if err != nil {
-			return startPosition, false, err
+		fresh, tableErr := table()
+		if tableErr != nil {
+			return startPosition, false, tableErr
 		}
-		if fresh == nil || fresh.Mark() <= mark {
+		if fresh != nil && fresh.Mark() > mark {
+			// the rows the table took while it was read, by offset, as they lie between the marks
+			next := fresh.Mark()
+			if position, isDone, err := fresh.Read(log_buffer.NewMessagePositionFromOffset(mark), next, 0, deliverTableRow); err != nil || isDone {
+				return position, isDone, err
+			}
+			mark = next
+			continue
+		}
+		// the files' listing may have missed those the table took since: checked at their first entry, or after none
+		checked, moved := false, false
+		check := func() error {
+			checked = true
+			fresh, err := table()
+			if err == nil && fresh != nil && fresh.Mark() > mark {
+				moved = true
+				return errTableMoved
+			}
+			return err
+		}
+		position, isDone, err = readFiles(startPosition, stopTsNs, func(entry *filer_pb.LogEntry) (bool, error) {
+			if entry.Offset < mark {
+				return false, nil
+			}
+			if !checked {
+				if err := check(); err != nil {
+					return true, err
+				}
+			}
+			return eachLogEntryFn(entry)
+		})
+		if err == nil && !isDone && !checked {
+			err = check()
+		}
+		if !moved {
 			break
 		}
-		// the rows the table took while it was read, by offset, as they lie between the marks
-		next := fresh.Mark()
-		if position, isDone, err := fresh.Read(log_buffer.NewMessagePositionFromOffset(mark), next, 0, deliverTableRow); err != nil || isDone {
-			return position, isDone, err
-		}
-		mark = next
 	}
-	position, isDone, err := readFiles(startPosition, stopTsNs, func(entry *filer_pb.LogEntry) (bool, error) {
-		if entry.Offset < mark {
-			return false, nil
-		}
-		return eachLogEntryFn(entry)
-	})
 	if err == nil && !isDone && tableTsNs > position.Time.UnixNano() {
 		position = log_buffer.NewMessagePosition(tableTsNs, -2)
 	}

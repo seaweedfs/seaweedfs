@@ -125,6 +125,33 @@ func TestReadLeavingTheTableAtAGapReadsTheTableFirst(t *testing.T) {
 	}
 }
 
+// A time read whose table view moves on after the read last looked, with
+// the logs below the new mark deleted before the files are listed, takes the
+// rows between the marks from the table, whether the files hold anything
+// past the new mark or not.
+func TestTimeReadLeavingTheTableRechecksTheMark(t *testing.T) {
+	for name, logsTo := range map[string]int64{"logs past the mark": 12, "no logs past the mark": 9} {
+		table := &fakeTable{mark: 10}
+		stale := &fakeTable{mark: 6}
+		calls := 0
+		read := tierReadFuncs(func() (TableReader, error) {
+			// the view the read starts and leaves the table with is a few seconds old
+			if calls++; calls <= 2 {
+				return stale, nil
+			}
+			return table, nil
+		}, logFiles(10, logsTo))
+		got, _ := readTiered(t, read, log_buffer.NewMessagePosition(100, -2), 0)
+		want := []int64{1, 2, 4, 5, 6, 7, 8, 9}
+		for offset := int64(10); offset <= logsTo; offset++ {
+			want = append(want, offset)
+		}
+		if !slices.Equal(got, want) {
+			t.Errorf("%s: read %v, want %v", name, got, want)
+		}
+	}
+}
+
 func TestTieredReadTakesOffsetsBelowTheMarkFromTheTableOnly(t *testing.T) {
 	table := &fakeTable{mark: 6}
 	read := tierReadFuncs(func() (TableReader, error) { return table, nil }, logFiles(4, 9))
