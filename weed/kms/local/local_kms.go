@@ -584,14 +584,25 @@ type encryptedDataKeyMetadata struct {
 	Nonce             []byte            `json:"nonce"` // Renamed from IV to be more explicit about AES-GCM usage
 }
 
-// encryptDataKey encrypts a data key using the master key with AES-GCM for authenticated encryption
-func (p *LocalKMSProvider) encryptDataKey(dataKey []byte, masterKey *LocalKey, encryptionContext map[string]string) ([]byte, error) {
+// masterKeyGCM builds the cipher under the lock Close clears key material with. A reload
+// closes the provider it replaces while requests may still hold its keys, and a cleared key
+// would wrap data keys under zeros that no provider can unwrap.
+func (p *LocalKMSProvider) masterKeyGCM(masterKey *LocalKey) (cipher.AEAD, error) {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	if p.keys[masterKey.KeyID] != masterKey {
+		return nil, fmt.Errorf("key %s was closed", masterKey.KeyID)
+	}
 	block, err := aes.NewCipher(masterKey.KeyMaterial)
 	if err != nil {
 		return nil, err
 	}
+	return cipher.NewGCM(block)
+}
 
-	gcm, err := cipher.NewGCM(block)
+// encryptDataKey encrypts a data key using the master key with AES-GCM for authenticated encryption
+func (p *LocalKMSProvider) encryptDataKey(dataKey []byte, masterKey *LocalKey, encryptionContext map[string]string) ([]byte, error) {
+	gcm, err := p.masterKeyGCM(masterKey)
 	if err != nil {
 		return nil, err
 	}
@@ -630,12 +641,7 @@ func (p *LocalKMSProvider) encryptDataKey(dataKey []byte, masterKey *LocalKey, e
 
 // decryptDataKey decrypts a data key using the master key with AES-GCM for authenticated decryption
 func (p *LocalKMSProvider) decryptDataKey(metadata *encryptedDataKeyMetadata, masterKey *LocalKey) ([]byte, error) {
-	block, err := aes.NewCipher(masterKey.KeyMaterial)
-	if err != nil {
-		return nil, err
-	}
-
-	gcm, err := cipher.NewGCM(block)
+	gcm, err := p.masterKeyGCM(masterKey)
 	if err != nil {
 		return nil, err
 	}

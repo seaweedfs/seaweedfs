@@ -242,6 +242,19 @@ func TestConfiguredAWSS3AliasServesRequestsNamingNoKey(t *testing.T) {
 	}
 }
 
+func TestClosedKeyWrapsNothing(t *testing.T) {
+	p := newProvider(t, jsonConfig(t, `{"keys": [{"key_id": "a", "key_material": "KEY_A"}]}`)).(*LocalKMSProvider)
+	key, err := p.getKey("a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.Close()
+
+	if blob, err := p.encryptDataKey(make([]byte, 32), key, testContext); err == nil {
+		t.Fatalf("a key closed after its lookup wrapped a data key: %s", blob)
+	}
+}
+
 func TestInvalidKeyConfig(t *testing.T) {
 	short := base64.StdEncoding.EncodeToString(make([]byte, 16))
 	cases := map[string]string{
