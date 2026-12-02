@@ -52,9 +52,15 @@ type notificationForwarder interface {
 }
 
 // newNotificationForwarder elects forwarders through the filers' lock ring and
-// stores their offsets in the filer; without filers there is neither.
+// stores their offsets in the filer; without filers there is neither. As for
+// the publisher, an unusable grpc.msg_broker client TLS config leaves it off.
 func (s3a *S3ApiServer) newNotificationForwarder() notificationForwarder {
 	if s3a.objectWriteLockClient == nil || len(s3a.option.Filers) == 0 {
+		return nil
+	}
+	dialOption, err := security.TryLoadClientTLS(util.GetViper(), "grpc.msg_broker", "grpc.msg_broker")
+	if err != nil {
+		glog.Errorf("bucket notification forwarding is off: %v", err)
 		return nil
 	}
 	accessor := &filer_client.FilerClientAccessor{
@@ -72,8 +78,7 @@ func (s3a *S3ApiServer) newNotificationForwarder() notificationForwarder {
 	positions := offset.NewFilerConsumerGroupOffsetStorageWithAccessor(accessor)
 	positions.WriteOwner = s3a.objectWriteLockClient.PrimaryForKey
 	owner := fmt.Sprintf("s3-%s-%d", util.JoinHostPort(s3a.option.AdvertisedHost(), s3a.option.Port), s3a.randomClientId)
-	return s3notification.NewForwarder(s3a.notificationBrokers, security.LoadClientTLS(util.GetViper(), "grpc.msg_broker"),
-		positions, s3a.objectWriteLockClient, owner)
+	return s3notification.NewForwarder(s3a.notificationBrokers, dialOption, positions, s3a.objectWriteLockClient, owner)
 }
 
 // notificationBrokers lists the brokers a publisher bootstraps from: the one
