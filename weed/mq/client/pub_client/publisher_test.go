@@ -557,6 +557,31 @@ func TestNewTopicPublisherStopsWhenItsContextEndsDuringConfigure(t *testing.T) {
 	}
 }
 
+// lateTimerCtx is the window after the deadline has passed but before the
+// context's own timer has run: Deadline is behind us, Err is still nil.
+type lateTimerCtx struct {
+	context.Context
+	deadline time.Time
+}
+
+func (c lateTimerCtx) Deadline() (time.Time, bool) { return c.deadline, true }
+
+func TestNewTopicPublisherReportsItsDeadlineBeforeItsTimerRuns(t *testing.T) {
+	fb := startFakeBroker(t, &fakeBroker{stallConfigure: true})
+	timer, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	ctx := lateTimerCtx{Context: timer, deadline: time.Now()}
+	_, err := NewTopicPublisher(ctx, &PublisherConfiguration{
+		Topic:          topic.NewTopic("test", t.Name()),
+		PartitionCount: 1,
+		Brokers:        []string{fb.addr},
+		PublisherName:  "test",
+	})
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("NewTopicPublisher = %v, want context.DeadlineExceeded", err)
+	}
+}
+
 func TestNewTopicPublisherNamesTheBrokerThatFailedConfigure(t *testing.T) {
 	saved := configureTopicTimeout
 	configureTopicTimeout = 100 * time.Millisecond
