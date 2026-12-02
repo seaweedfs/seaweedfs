@@ -330,7 +330,7 @@ func (fs *FilerServer) CreateEntry(ctx context.Context, req *filer_pb.CreateEntr
 	if err := checkScopeHardLinkWrite(ctx, existing, req.Entry); err != nil {
 		return &filer_pb.CreateEntryResponse{}, err
 	}
-	if err := checkScopeRetainedData(ctx, string(fullpath), existing, req.Entry, req.GetChunkAuth(), false); err != nil {
+	if err := checkScopeRetainedData(ctx, string(fullpath), existing, req.Entry, req.GetChunkAuth(), false, fs.newScopeManifestReader()); err != nil {
 		return &filer_pb.CreateEntryResponse{}, err
 	}
 
@@ -1107,7 +1107,8 @@ func (fs *FilerServer) updateEntry(ctx context.Context, req *filer_pb.UpdateEntr
 	if err := checkScopeHardLinkWrite(ctx, entry, req.Entry); err != nil {
 		return &filer_pb.UpdateEntryResponse{}, err
 	}
-	if err := checkScopeRetainedData(ctx, string(lockPath), entry, req.Entry, req.GetChunkAuth(), false); err != nil {
+	manifests := fs.newScopeManifestReader()
+	if err := checkScopeRetainedData(ctx, string(lockPath), entry, req.Entry, req.GetChunkAuth(), false, manifests); err != nil {
 		return &filer_pb.UpdateEntryResponse{}, err
 	}
 
@@ -1133,7 +1134,7 @@ func (fs *FilerServer) updateEntry(ctx context.Context, req *filer_pb.UpdateEntr
 		if err := fs.checkScopeWorm(ctx, string(lockPath)); err != nil {
 			return err
 		}
-		if err := checkScopeRetainedData(ctx, string(lockPath), entry, req.Entry, req.GetChunkAuth(), false); err != nil {
+		if err := checkScopeRetainedData(ctx, string(lockPath), entry, req.Entry, req.GetChunkAuth(), false, manifests); err != nil {
 			return err
 		}
 		newEntry = filer.FromPbEntry(req.Directory, req.Entry)
@@ -1273,7 +1274,9 @@ func validateUpdateEntryPreconditions(entry *filer.Entry, expectedExtended map[s
 // new list no longer holds. replaced is the entry the commit replaces, read
 // under the path lock: the new list keeps its manifests whose chunks it lists
 // flat (filer.ReuseStoredManifests). A create passes it with no existingEntry,
-// since filer.CreateEntry deletes the replaced entry's chunks itself.
+// since filer.CreateEntry deletes the replaced entry's chunks itself. For a
+// keep-only scope it runs after the retained-data check, so the manifests a
+// scoped commit stores are ones the filer wrote.
 func (fs *FilerServer) cleanupChunks(ctx context.Context, fullpath string, existingEntry, replaced *filer.Entry, newEntry *filer_pb.Entry) (chunks, garbage []*filer_pb.FileChunk, err error) {
 
 	// files with manifest chunks are usually large and append only, skip calculating covered chunks
@@ -1285,7 +1288,7 @@ func (fs *FilerServer) cleanupChunks(ctx context.Context, fullpath string, exist
 	}
 
 	var reused []*filer_pb.FileChunk
-	if mayReuseManifests(ctx, replaced, newEntry) {
+	if mayReuseManifests(replaced, newEntry) {
 		reused, chunks = filer.ReuseStoredManifests(ctx, fs.lookupFileId, replaced.GetChunks(), manifestChunks, chunks)
 		manifestChunks = append(manifestChunks, reused...)
 	}
@@ -1311,7 +1314,7 @@ func (fs *FilerServer) cleanupChunks(ctx context.Context, fullpath string, exist
 		) // ignore readonly error for capacity needed to manifestize
 		// A failed fold leaves a flat list, which is still a correct entry --
 		// and the store rejects it by name if it cannot hold one this size.
-		folded, manifestErr := maybeManifestizeChunks(ctx, fs.saveAsChunk(ctx, so), fs.filer.DeleteChunksNotRecursive, chunks)
+		folded, manifestErr := filer.MaybeManifestize(fs.saveAsChunk(ctx, so), fs.filer.DeleteChunksNotRecursive, chunks)
 		if manifestErr != nil {
 			glog.V(0).InfofCtx(ctx, "MaybeManifestize %s: %v", fullpath, manifestErr)
 		}
@@ -1324,10 +1327,9 @@ func (fs *FilerServer) cleanupChunks(ctx context.Context, fullpath string, exist
 }
 
 // mayReuseManifests reports whether a commit may keep replaced's manifests. A
-// keep-only scope does not fold, and a hard link's chunks belong to all of its
-// names.
-func mayReuseManifests(ctx context.Context, replaced *filer.Entry, newEntry *filer_pb.Entry) bool {
-	return replaced != nil && !scopeKeepOnly(ctx) &&
+// hard link's chunks belong to all of its names.
+func mayReuseManifests(replaced *filer.Entry, newEntry *filer_pb.Entry) bool {
+	return replaced != nil &&
 		len(replaced.HardLinkId) == 0 && len(newEntry.GetHardLinkId()) == 0 &&
 		filer.HasChunkManifest(replaced.GetChunks())
 }
@@ -1373,7 +1375,7 @@ func (fs *FilerServer) AppendToEntry(ctx context.Context, req *filer_pb.AppendTo
 	if err := checkScopeHardLinkWrite(ctx, entry, &filer_pb.Entry{Chunks: req.Chunks, HardLinkId: entry.HardLinkId, HardLinkCounter: entry.HardLinkCounter}); err != nil {
 		return &filer_pb.AppendToEntryResponse{}, err
 	}
-	if err := checkScopeRetainedData(ctx, string(fullpath), entry, &filer_pb.Entry{Chunks: req.Chunks, HardLinkId: entry.HardLinkId, HardLinkCounter: entry.HardLinkCounter}, req.GetChunkAuth(), true); err != nil {
+	if err := checkScopeRetainedData(ctx, string(fullpath), entry, &filer_pb.Entry{Chunks: req.Chunks, HardLinkId: entry.HardLinkId, HardLinkCounter: entry.HardLinkCounter}, req.GetChunkAuth(), true, fs.newScopeManifestReader()); err != nil {
 		return &filer_pb.AppendToEntryResponse{}, err
 	}
 	if scopeKeepOnly(ctx) {
@@ -1400,7 +1402,7 @@ func (fs *FilerServer) AppendToEntry(ctx context.Context, req *filer_pb.AppendTo
 		return &filer_pb.AppendToEntryResponse{}, err
 	}
 	appended := entry.GetChunks()
-	entry.Chunks, err = maybeManifestizeChunks(ctx, fs.saveAsChunk(ctx, so), fs.filer.DeleteChunksNotRecursive, appended)
+	entry.Chunks, err = filer.MaybeManifestize(fs.saveAsChunk(ctx, so), fs.filer.DeleteChunksNotRecursive, appended)
 	if err != nil {
 		// the append is still correct with the flat list
 		glog.V(0).InfofCtx(ctx, "MaybeManifestize %s: %v", fullpath, err)
@@ -1451,13 +1453,6 @@ func checkAppendStoredRepresentation(entry *filer.Entry, chunks []*filer_pb.File
 		return status.Error(codes.FailedPrecondition, "filer: cannot append chunks to a remote-only entry")
 	}
 	return nil
-}
-
-func maybeManifestizeChunks(ctx context.Context, save filer.SaveDataAsChunkFunctionType, deleteChunks func([]*filer_pb.FileChunk), chunks []*filer_pb.FileChunk) ([]*filer_pb.FileChunk, error) {
-	if scopeKeepOnly(ctx) {
-		return chunks, nil
-	}
-	return filer.MaybeManifestize(save, deleteChunks, chunks)
 }
 
 // deleteCutoff merges the conditional-delete guards into one cutoff:

@@ -375,7 +375,9 @@ func (s *filerGrpcScope) checkClientEntry(ctx context.Context, sc *scope, method
 		if err := scopeCheckSSEState(stored, e, method == "AppendToEntry"); err != nil {
 			return sc.deny(method, err.Error())
 		}
-		if err := scopeRetainsData(stored, e, s.proofVerifier(ctx, sc, chunkAuth, p)); err != nil {
+		// The chunks held by the stored manifests a request drops are read
+		// under the handler's path lock, not here.
+		if err := scopeRetainsData(stored, e, method == "AppendToEntry", s.proofVerifier(ctx, sc, chunkAuth, p), nil); err != nil {
 			return sc.deny(method, err.Error())
 		}
 		if method == "AppendToEntry" {
