@@ -85,14 +85,18 @@ func (store *PostgresFlatStore) initialize(createTable, upsertQuery string, enab
 	return nil
 }
 
-// checkFlatLayout refuses a filemeta table of the postgres or postgres2 layout.
+// checkFlatLayout refuses a missing filemeta table, which only a createTable
+// of false leaves, and one of the postgres or postgres2 layout.
 func checkFlatLayout(ctx context.Context, db *sql.DB) error {
-	var found bool
-	if err := db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM information_schema.columns
-		WHERE table_schema = current_schema() AND table_name = $1 AND column_name = 'path')`, abstract_sql.DEFAULT_TABLE).Scan(&found); err != nil {
+	var columns, pathColumns int
+	if err := db.QueryRowContext(ctx, `SELECT count(*), count(*) FILTER (WHERE column_name = 'path') FROM information_schema.columns
+		WHERE table_schema = current_schema() AND table_name = $1`, abstract_sql.DEFAULT_TABLE).Scan(&columns, &pathColumns); err != nil {
 		return fmt.Errorf("check table %s: %v", abstract_sql.DEFAULT_TABLE, err)
 	}
-	if !found {
+	if columns == 0 {
+		return fmt.Errorf("table %s does not exist: with createTable = false, create it and %s beforehand", abstract_sql.DEFAULT_TABLE, kvTable)
+	}
+	if pathColumns == 0 {
 		return fmt.Errorf("table %s has no path column: postgres_flat needs a database or schema of its own, apart from the postgres and postgres2 stores", abstract_sql.DEFAULT_TABLE)
 	}
 	return nil

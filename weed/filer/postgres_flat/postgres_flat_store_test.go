@@ -72,3 +72,12 @@ func TestRefusesAnotherLayout(t *testing.T) {
 	}
 	store.Shutdown()
 }
+
+func TestRefusesAMissingTableWithoutDDL(t *testing.T) {
+	store := &PostgresFlatStore{}
+	err := store.initialize("false", "", true, postgres.Connection{DSNOptions: store_test.NewPostgresTestDatabase(t)})
+	if err == nil || !strings.Contains(err.Error(), "does not exist") {
+		t.Fatalf("initialize without DDL on an empty schema: %v", err)
+	}
+	store.Shutdown()
+}
