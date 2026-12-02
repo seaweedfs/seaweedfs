@@ -446,13 +446,13 @@ func (c *commandVolumeFsck) collectFilerFileIdAndPaths(dataNodeVolumeIdToVInfo m
 			// One Filer entry can have many missing chunks; delete the path only once.
 			purgePathQueued := false
 			for _, chunk := range dataChunks {
+				if collectModifyFromAtNs != 0 && chunk.ModifiedTsNs < collectModifyFromAtNs {
+					continue
+				}
 				if cutoffFromAtNs != 0 && chunk.ModifiedTsNs > cutoffFromAtNs {
 					if checked(chunk.Fid.VolumeId) {
 						c.chunksNewerThanCutoff.Add(1)
 					}
-					continue
-				}
-				if collectModifyFromAtNs != 0 && chunk.ModifiedTsNs < collectModifyFromAtNs {
 					continue
 				}
 				selectedVolume := len(c.volumeIds) == 0

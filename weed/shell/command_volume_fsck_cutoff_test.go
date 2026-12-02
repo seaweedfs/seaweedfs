@@ -33,6 +33,7 @@ func TestVolumeFsckReportsChunksNewerThanCutoff(t *testing.T) {
 	for _, tc := range []struct {
 		name           string
 		volumeIds      map[uint32]bool
+		modifyFromAtNs int64
 		cutoffFromAtNs int64
 		wantSkipped    int64
 		wantReport     string
@@ -41,6 +42,9 @@ func TestVolumeFsckReportsChunksNewerThanCutoff(t *testing.T) {
 		{name: "the default cutoff", cutoffFromAtNs: now.Add(-cutoffTimeAgo).UnixNano(), wantSkipped: 3,
 			wantReport: "3 chunks written in the last 5h0m0s were not checked"},
 		{name: "the default cutoff with -volumeId", volumeIds: map[uint32]bool{7: true}, cutoffFromAtNs: now.Add(-cutoffTimeAgo).UnixNano(), wantSkipped: 2,
+			wantReport: "2 chunks written in the last 5h0m0s were not checked"},
+		// -modifyTimeAgo leaves out the two-minute-old chunk of volume 7 at any cutoff
+		{name: "the default cutoff with -modifyTimeAgo", modifyFromAtNs: now.Add(-90 * time.Second).UnixNano(), cutoffFromAtNs: now.Add(-cutoffTimeAgo).UnixNano(), wantSkipped: 2,
 			wantReport: "2 chunks written in the last 5h0m0s were not checked"},
 		{name: "no cutoff", cutoffFromAtNs: 0, wantSkipped: 0},
 	} {
@@ -60,7 +64,7 @@ func TestVolumeFsckReportsChunksNewerThanCutoff(t *testing.T) {
 				knownVolumeIds:           map[uint32]bool{7: true, 8: true},
 			}
 			vinfo := map[string]map[uint32]VInfo{"dn1": {7: {}}}
-			if err := c.collectFilerFileIdAndPaths(vinfo, false, nil, 0, tc.cutoffFromAtNs); err != nil {
+			if err := c.collectFilerFileIdAndPaths(vinfo, false, nil, tc.modifyFromAtNs, tc.cutoffFromAtNs); err != nil {
 				t.Fatalf("collect filer file ids: %v", err)
 			}
 			if got := c.chunksNewerThanCutoff.Load(); got != tc.wantSkipped {
