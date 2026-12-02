@@ -240,16 +240,21 @@ func newSnapshotDeleteRequestID() (string, error) {
 // v1.0's name-only delete, chosen before any operation record is written
 // (and as retry-unsafe as in v1.0). On a version-1 HEAD, or at level 1, it
 // is an operation delete: under --request-id, or else under an id made once
-// for this invocation and printed for resume. Every HEAD write runs at the
-// cluster's level (layout.WithFormatLevel).
+// for this invocation and printed for resume, with the incarnation it
+// captured (name@gen); --gen pins that incarnation and always takes the
+// operation route. Retries inside one invocation keep its id and its
+// incarnation; a new invocation resolves the name again. Every HEAD write
+// runs at the cluster's level (layout.WithFormatLevel).
 func chunkSnapshotDelete(args []string, stdout, stderr io.Writer) int {
 	c := newBCommand("snapshot-delete", 30*time.Second, stdout, stderr)
 	var vol volumeFlags
 	var name, requestID, autoID string
 	var noWait bool
+	var pin uint64
 	c.bindVolume(&vol, "volume", "volume")
 	c.fs.StringVar(&name, "name", "", "snapshot name")
 	c.fs.StringVar(&requestID, "request-id", "", "operation id for snapshot deletion; reuse on retry (made once per invocation when omitted)")
+	c.fs.Uint64Var(&pin, "gen", 0, "delete only this incarnation of the name (its publishing generation, shown as name@gen); refused if the name holds another")
 	c.fs.BoolVar(&noWait, "no-wait", false, "persist the delete operation without executing it; requires --request-id")
 	var ref chunkstore.VolumeRef
 	return c.run(args, true, func() (err error) {
@@ -270,7 +275,7 @@ func chunkSnapshotDelete(args []string, stdout, stderr io.Writer) int {
 		level := snapshotDeleteFormatLevel(ctx, c.master, stderr)
 		ctx = layout.WithFormatLevel(ctx, level)
 		id := requestID
-		if id == "" {
+		if id == "" && pin == 0 {
 			st, err := cat.Store(ref)
 			if err != nil {
 				return nil, err
@@ -285,9 +290,11 @@ func chunkSnapshotDelete(args []string, stdout, stderr io.Writer) int {
 				}
 				return map[string]string{"volume": ref.Dir(), "name": name, "state": "absent"}, nil
 			}
+		}
+		if id == "" {
 			id = autoID
 		}
-		return chunkAdmitCatalogSnapshotDelete(ctx, cat, ref, id, name, noWait, stderr)
+		return chunkAdmitCatalogSnapshotDelete(ctx, cat, ref, id, name, pin, noWait, stderr)
 	})
 }
 

@@ -30,12 +30,12 @@ func chunkRunCatalogSnapshotDelete(ctx context.Context, cat *chunkstore.BCatalog
 }
 
 func chunkCatalogSnapshotDeleteAnswer(ctx context.Context, cat *chunkstore.BCatalog, volume chunkstore.VolumeRef, op chunkstore.SnapshotOperation, work chunkstore.SnapshotDeleteWork, noWait bool, stderr io.Writer) (any, error) {
-	fmt.Fprintf(stderr, "snapshot-delete request id %s instance %s sequence %d; repeat with the same --request-id to resume\n", op.ID, op.Instance, op.Sequence)
+	fmt.Fprintf(stderr, "snapshot-delete %s request id %s instance %s sequence %d; repeat with the same --request-id to resume\n", snapshotIncarnation(op), op.ID, op.Instance, op.Sequence)
 	if op.State == "refused" {
 		return nil, &chunkstore.CatalogError{Code: op.ErrorCode, Message: op.ErrorMessage}
 	}
 	if noWait {
-		return map[string]any{"operation_id": op.ID, "volume_id": op.VolumeID.String(), "instance": op.Instance, "sequence": op.Sequence, "state": op.State}, nil
+		return map[string]any{"operation_id": op.ID, "volume_id": op.VolumeID.String(), "incarnation": snapshotIncarnation(op), "instance": op.Instance, "sequence": op.Sequence, "state": op.State}, nil
 	}
 	answer, err := cat.RunSnapshotDeleteOperation(ctx, volume, op, work)
 	if err != nil {
@@ -50,7 +50,18 @@ func chunkCatalogSnapshotDeleteAnswer(ctx context.Context, cat *chunkstore.BCata
 	return answer.Result, nil
 }
 
-func chunkAdmitCatalogSnapshotDelete(ctx context.Context, cat *chunkstore.BCatalog, volume chunkstore.VolumeRef, id, name string, noWait bool, stderr io.Writer) (any, error) {
+// snapshotIncarnation names the incarnation a delete operation captured,
+// name@gen (the name alone while none is captured).
+func snapshotIncarnation(op chunkstore.SnapshotOperation) string {
+	if op.TargetGeneration == nil || *op.TargetGeneration == 0 {
+		return op.Name
+	}
+	return fmt.Sprintf("%s@%d", op.Name, *op.TargetGeneration)
+}
+
+// chunkAdmitCatalogSnapshotDelete admits a delete operation for name; a
+// nonzero pin admits it only for that incarnation (name@pin).
+func chunkAdmitCatalogSnapshotDelete(ctx context.Context, cat *chunkstore.BCatalog, volume chunkstore.VolumeRef, id, name string, pin uint64, noWait bool, stderr io.Writer) (any, error) {
 	st, err := cat.Store(volume)
 	if err != nil {
 		return nil, err
@@ -72,6 +83,9 @@ func chunkAdmitCatalogSnapshotDelete(ctx context.Context, cat *chunkstore.BCatal
 		}
 		if target.Gen == 0 {
 			return 0, &chunkstore.CatalogError{Code: "snapshot_generation_unavailable", Message: "snapshot has no publishing generation; make the first v1.1 HEAD write with a v1.1 holder first", Retryable: true}
+		}
+		if pin != 0 && target.Gen != pin {
+			return 0, &chunkstore.CatalogError{Code: "snapshot_generation_mismatch", Message: fmt.Sprintf("the snapshot is %s@%d, not %s@%d (--gen)", name, target.Gen, name, pin)}
 		}
 		return target.Gen, nil
 	})

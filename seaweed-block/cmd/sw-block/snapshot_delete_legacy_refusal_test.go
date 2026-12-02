@@ -2,14 +2,24 @@ package main
 
 import (
 	"context"
+	"fmt"
+	"strings"
+	"testing"
+
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore"
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/layout"
-	"testing"
 )
 
-// The old delete succeeded but its reply was lost. The same legacy argv must
-// not delete a same-name replacement after the HEAD has upgraded to v1.1.
-func TestSnapshotDeleteLegacyCLIRetryCannotDeleteV11Replacement(t *testing.T) {
+// The v1.0 delete by name succeeded but its reply was lost, and the name was
+// recreated in a v1.1 HEAD. Running the command again is a new intent: it
+// resolves the name again. Pinned to an incarnation the name no longer
+// holds (--gen) it is refused typed with the HEAD unchanged; unpinned it
+// deletes the replacement, which is what was asked, and names the
+// incarnation it removed (name@gen). An old client's name-only call on that
+// HEAD is refused (TestSnapshotDeleteOldClientNameOnlyRefusesAV1Head), and
+// retries inside one invocation keep their incarnation
+// (TestSnapshotDeletePublicOperationKeepsTargetAcrossRecreation).
+func TestSnapshotDeleteAfterALostLegacyReplyIsANewIntent(t *testing.T) {
 	ctx := context.Background()
 	memory := newMemChunkStore()
 	useMemChunkStore(t, memory)
@@ -49,16 +59,20 @@ func TestSnapshotDeleteLegacyCLIRetryCannotDeleteV11Replacement(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	code, out, _ := runChunk(args...)
-	var failure chunkErrBody
-	if code != 0 {
-		failure = chunkErrorOut(t, out)
+	pinned := append(append([]string(nil), args...), "--gen", "1")
+	code, out, _ := runChunk(pinned...)
+	if failure := chunkErrorOut(t, out); code == 0 || failure.Code != "snapshot_generation_mismatch" || failure.Retryable {
+		t.Fatalf("a delete pinned to another incarnation: exit=%d body=%s; want snapshot_generation_mismatch", code, out)
 	}
-	if code != chunkExitFailed || failure.Code != "snapshot_delete_requires_operation" || failure.Retryable {
-		t.Errorf("legacy retry must refuse v1.1: exit=%d body=%s", code, out)
+	if after, _, err := st.ReadHead(ctx); err != nil || after.Gen != before.Gen || after.Snapshots["daily"].Gen != replacement.Gen {
+		t.Fatalf("the refused pinned delete changed the HEAD: before %+v after %+v %v", before, after, err)
 	}
-	after, _, err := st.ReadHead(ctx)
-	if err != nil || after.Gen != before.Gen || after.Snapshots["daily"].Gen != replacement.Gen {
-		t.Fatalf("lost-reply retry deleted replacement: before=%+v after=%+v err=%v", before, after, err)
+	code, out, logs := runChunk(args...)
+	want := fmt.Sprintf("daily@%d", replacement.Gen)
+	if code != 0 || !strings.Contains(logs, want) || !strings.Contains(out, fmt.Sprintf(`"gen":%d`, replacement.Gen)) {
+		t.Fatalf("a new delete of the replacement: exit=%d out=%s logs=%s; want it deleted, naming %s", code, out, logs, want)
+	}
+	if after, _, err := st.ReadHead(ctx); err != nil || len(after.Snapshots) != 0 {
+		t.Fatalf("after the new delete: %+v %v; want no snapshot", after, err)
 	}
 }
