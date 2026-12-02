@@ -54,13 +54,13 @@ type ConsumerGroupOffsetStorage interface {
 
 	// SaveConsumerGroupPosition saves the committed position (offset or timestamp) for a consumer group;
 	// a position with a Generation is refused with ErrStaleGeneration when a newer one is stored
-	SaveConsumerGroupPosition(t topic.Topic, p topic.Partition, consumerGroup string, position *ConsumerGroupPosition) error
+	SaveConsumerGroupPosition(ctx context.Context, t topic.Topic, p topic.Partition, consumerGroup string, position *ConsumerGroupPosition) error
 
 	// LoadConsumerGroupOffset loads the committed offset for a consumer group (backward compatible)
 	LoadConsumerGroupOffset(t topic.Topic, p topic.Partition, consumerGroup string) (int64, error)
 
 	// LoadConsumerGroupPosition loads the committed position for a consumer group
-	LoadConsumerGroupPosition(t topic.Topic, p topic.Partition, consumerGroup string) (*ConsumerGroupPosition, error)
+	LoadConsumerGroupPosition(ctx context.Context, t topic.Topic, p topic.Partition, consumerGroup string) (*ConsumerGroupPosition, error)
 
 	// ListConsumerGroups returns all consumer groups for a topic partition
 	ListConsumerGroups(t topic.Topic, p topic.Partition) ([]string, error)
@@ -95,12 +95,12 @@ func (f *FilerConsumerGroupOffsetStorage) SaveConsumerGroupOffset(t topic.Topic,
 		OffsetType:  schema_pb.OffsetType_EXACT_OFFSET.String(),
 		CommittedAt: time.Now().UnixMilli(),
 	}
-	return f.SaveConsumerGroupPosition(t, p, consumerGroup, position)
+	return f.SaveConsumerGroupPosition(context.Background(), t, p, consumerGroup, position)
 }
 
 // SaveConsumerGroupPosition saves the committed position (offset or timestamp) for a consumer group
 // Stores as JSON: /topics/{namespace}/{topic}/{version}/{partition}/consumers/{consumer_group}.offset
-func (f *FilerConsumerGroupOffsetStorage) SaveConsumerGroupPosition(t topic.Topic, p topic.Partition, consumerGroup string, position *ConsumerGroupPosition) error {
+func (f *FilerConsumerGroupOffsetStorage) SaveConsumerGroupPosition(ctx context.Context, t topic.Topic, p topic.Partition, consumerGroup string, position *ConsumerGroupPosition) error {
 	partitionDir := topic.PartitionDir(t, p)
 	consumersDir := fmt.Sprintf("%s/consumers", partitionDir)
 	offsetFileName := fmt.Sprintf("%s.offset", consumerGroup)
@@ -113,15 +113,15 @@ func (f *FilerConsumerGroupOffsetStorage) SaveConsumerGroupPosition(t topic.Topi
 
 	if position.Generation == 0 {
 		return f.filerClientAccessor.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
-			return filer.SaveInsideFiler(context.Background(), client, consumersDir, offsetFileName, jsonBytes)
+			return filer.SaveInsideFiler(ctx, client, consumersDir, offsetFileName, jsonBytes)
 		})
 	}
-	return f.saveFencedPosition(consumersDir, offsetFileName, position, jsonBytes)
+	return f.saveFencedPosition(ctx, consumersDir, offsetFileName, position, jsonBytes)
 }
 
 // saveFencedPosition writes the position only while no newer generation is
 // stored, as a conditional write on the stored entry routed to its owner filer.
-func (f *FilerConsumerGroupOffsetStorage) saveFencedPosition(dir, name string, position *ConsumerGroupPosition, content []byte) error {
+func (f *FilerConsumerGroupOffsetStorage) saveFencedPosition(ctx context.Context, dir, name string, position *ConsumerGroupPosition, content []byte) error {
 	path := dir + "/" + name
 	routeKey := s3_constants.ObjectWriteRouteKeyPrefix + path
 	now := time.Now()
@@ -140,7 +140,6 @@ func (f *FilerConsumerGroupOffsetStorage) saveFencedPosition(dir, name string, p
 	// try the next filer and flatten the error
 	var stale *ConsumerGroupPosition
 	err := f.withPositionFiler(routeKey, func(client filer_pb.SeaweedFilerClient) error {
-		ctx := context.Background()
 		for attempt := 1; ; attempt++ {
 			condition := &filer_pb.WriteCondition_Clause{Kind: filer_pb.WriteCondition_IF_NOT_EXISTS}
 			resp, err := filer_pb.LookupEntry(ctx, client, &filer_pb.LookupDirectoryEntryRequest{Directory: dir, Name: name})
@@ -189,7 +188,7 @@ func (f *FilerConsumerGroupOffsetStorage) saveFencedPosition(dir, name string, p
 // LoadConsumerGroupOffset loads the committed offset for a consumer group
 // This method provides backward compatibility and returns just the offset value
 func (f *FilerConsumerGroupOffsetStorage) LoadConsumerGroupOffset(t topic.Topic, p topic.Partition, consumerGroup string) (int64, error) {
-	position, err := f.LoadConsumerGroupPosition(t, p, consumerGroup)
+	position, err := f.LoadConsumerGroupPosition(context.Background(), t, p, consumerGroup)
 	if err != nil {
 		return -1, err
 	}
@@ -197,7 +196,7 @@ func (f *FilerConsumerGroupOffsetStorage) LoadConsumerGroupOffset(t topic.Topic,
 }
 
 // LoadConsumerGroupPosition loads the committed position for a consumer group
-func (f *FilerConsumerGroupOffsetStorage) LoadConsumerGroupPosition(t topic.Topic, p topic.Partition, consumerGroup string) (*ConsumerGroupPosition, error) {
+func (f *FilerConsumerGroupOffsetStorage) LoadConsumerGroupPosition(ctx context.Context, t topic.Topic, p topic.Partition, consumerGroup string) (*ConsumerGroupPosition, error) {
 	partitionDir := topic.PartitionDir(t, p)
 	consumersDir := fmt.Sprintf("%s/consumers", partitionDir)
 	offsetFileName := fmt.Sprintf("%s.offset", consumerGroup)
@@ -206,7 +205,7 @@ func (f *FilerConsumerGroupOffsetStorage) LoadConsumerGroupPosition(t topic.Topi
 	notFound := false
 	routeKey := s3_constants.ObjectWriteRouteKeyPrefix + consumersDir + "/" + offsetFileName
 	err := f.withPositionFiler(routeKey, func(client filer_pb.SeaweedFilerClient) error {
-		data, err := filer.ReadInsideFiler(context.Background(), client, consumersDir, offsetFileName)
+		data, err := filer.ReadInsideFiler(ctx, client, consumersDir, offsetFileName)
 		if errors.Is(err, filer_pb.ErrNotFound) {
 			// answered by a reachable filer, so no other filer is asked
 			notFound = true

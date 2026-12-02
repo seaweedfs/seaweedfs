@@ -113,13 +113,13 @@ func TestLoadReadsAtTheOwnerFiler(t *testing.T) {
 	}
 	_, ownerAddress := startConditionalFiler(t)
 	s.WriteOwner = func(routeKey string) pb.ServerAddress { return ownerAddress }
-	if _, err := s.LoadConsumerGroupPosition(fenceTopic, fencePartition, "forwarder"); !errors.Is(err, filer_pb.ErrNotFound) {
+	if _, err := s.LoadConsumerGroupPosition(context.Background(), fenceTopic, fencePartition, "forwarder"); !errors.Is(err, filer_pb.ErrNotFound) {
 		t.Fatalf("load before the owner holds a position: %v, want ErrNotFound", err)
 	}
 	if err := savePosition(s, 100, 6, "b"); err != nil {
 		t.Fatal(err)
 	}
-	got, err := s.LoadConsumerGroupPosition(fenceTopic, fencePartition, "forwarder")
+	got, err := s.LoadConsumerGroupPosition(context.Background(), fenceTopic, fencePartition, "forwarder")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -167,14 +167,14 @@ var (
 )
 
 func savePosition(s *FilerConsumerGroupOffsetStorage, value, generation int64, writer string) error {
-	return s.SaveConsumerGroupPosition(fenceTopic, fencePartition, "forwarder", &ConsumerGroupPosition{
+	return s.SaveConsumerGroupPosition(context.Background(), fenceTopic, fencePartition, "forwarder", &ConsumerGroupPosition{
 		Type: "offset", Value: value, Generation: generation, Writer: writer,
 	})
 }
 
 func TestFencedSaveRefusesAnOlderGeneration(t *testing.T) {
 	_, s := newFencedStorage(t)
-	if _, err := s.LoadConsumerGroupPosition(fenceTopic, fencePartition, "forwarder"); !errors.Is(err, filer_pb.ErrNotFound) {
+	if _, err := s.LoadConsumerGroupPosition(context.Background(), fenceTopic, fencePartition, "forwarder"); !errors.Is(err, filer_pb.ErrNotFound) {
 		t.Fatalf("load of a missing position: %v, want ErrNotFound", err)
 	}
 	if err := savePosition(s, 10, 5, "a"); err != nil {
@@ -192,7 +192,7 @@ func TestFencedSaveRefusesAnOlderGeneration(t *testing.T) {
 	if err := savePosition(s, 25, 6, "b"); err != nil {
 		t.Fatalf("holder's own save refused: %v", err)
 	}
-	got, err := s.LoadConsumerGroupPosition(fenceTopic, fencePartition, "forwarder")
+	got, err := s.LoadConsumerGroupPosition(context.Background(), fenceTopic, fencePartition, "forwarder")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -217,7 +217,7 @@ func TestFencedSaveRechecksWhenAWriterLandsBetweenReadAndWrite(t *testing.T) {
 	if err := savePosition(s, 20, 6, "b"); !errors.Is(err, ErrStaleGeneration) {
 		t.Fatalf("save racing a newer generation: %v, want ErrStaleGeneration", err)
 	}
-	got, _ := s.LoadConsumerGroupPosition(fenceTopic, fencePartition, "forwarder")
+	got, _ := s.LoadConsumerGroupPosition(context.Background(), fenceTopic, fencePartition, "forwarder")
 	if got.Value != 40 || got.Generation != 7 {
 		t.Fatalf("stored %+v, want the newer generation's", got)
 	}

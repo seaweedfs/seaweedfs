@@ -59,8 +59,8 @@ type forwarderLock interface {
 
 // positionStore is what a forwarder needs from offset.ConsumerGroupOffsetStorage.
 type positionStore interface {
-	LoadConsumerGroupPosition(t topic.Topic, p topic.Partition, consumerGroup string) (*offset.ConsumerGroupPosition, error)
-	SaveConsumerGroupPosition(t topic.Topic, p topic.Partition, consumerGroup string, position *offset.ConsumerGroupPosition) error
+	LoadConsumerGroupPosition(ctx context.Context, t topic.Topic, p topic.Partition, consumerGroup string) (*offset.ConsumerGroupPosition, error)
+	SaveConsumerGroupPosition(ctx context.Context, t topic.Topic, p topic.Partition, consumerGroup string, position *offset.ConsumerGroupPosition) error
 }
 
 // Forwarder delivers each target's topic to the target's destination. Every
@@ -476,7 +476,9 @@ func (tf *targetForwarder) skip(at int64, reason string, err error) {
 func (tf *targetForwarder) claim(ctx context.Context, partition topic.Partition, generation int64, reclaim bool) (next, fence int64, stored bool, err error) {
 	b := tf.backoff()
 	for {
-		position, err := tf.f.positions.LoadConsumerGroupPosition(tf.topic, partition, ForwarderGroup)
+		loadCtx, cancel := context.WithTimeout(ctx, forwardRPCTimeout)
+		position, err := tf.f.positions.LoadConsumerGroupPosition(loadCtx, tf.topic, partition, ForwarderGroup)
+		cancel()
 		if err == nil || errors.Is(err, filer_pb.ErrNotFound) {
 			next, fence, stored = 0, generation, err == nil
 			if stored {
@@ -512,7 +514,8 @@ func (tf *targetForwarder) claim(ctx context.Context, partition topic.Partition,
 func (tf *targetForwarder) save(ctx context.Context, partition topic.Partition, next, fence int64) error {
 	b := tf.backoff()
 	for {
-		err := tf.f.positions.SaveConsumerGroupPosition(tf.topic, partition, ForwarderGroup, &offset.ConsumerGroupPosition{
+		saveCtx, cancel := context.WithTimeout(ctx, forwardRPCTimeout)
+		err := tf.f.positions.SaveConsumerGroupPosition(saveCtx, tf.topic, partition, ForwarderGroup, &offset.ConsumerGroupPosition{
 			Type:        "offset",
 			Value:       next,
 			OffsetType:  schema_pb.OffsetType_EXACT_OFFSET.String(),
@@ -520,6 +523,7 @@ func (tf *targetForwarder) save(ctx context.Context, partition topic.Partition, 
 			Generation:  fence,
 			Writer:      tf.f.owner,
 		})
+		cancel()
 		if err == nil {
 			return nil
 		}

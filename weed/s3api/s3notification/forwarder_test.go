@@ -3,6 +3,7 @@ package s3notification
 import (
 	"context"
 	"fmt"
+	"net"
 	"net/http"
 	"slices"
 	"strings"
@@ -12,9 +13,11 @@ import (
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus/testutil"
+	"github.com/seaweedfs/seaweedfs/weed/filer_client"
 	"github.com/seaweedfs/seaweedfs/weed/mq/broker"
 	"github.com/seaweedfs/seaweedfs/weed/mq/offset"
 	"github.com/seaweedfs/seaweedfs/weed/mq/topic"
+	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/mq_pb"
 	"github.com/seaweedfs/seaweedfs/weed/stats"
@@ -132,7 +135,7 @@ func newMemoryPositions() *memoryPositions {
 	return &memoryPositions{positions: map[fakeLogKey]offset.ConsumerGroupPosition{}}
 }
 
-func (m *memoryPositions) LoadConsumerGroupPosition(t topic.Topic, p topic.Partition, group string) (*offset.ConsumerGroupPosition, error) {
+func (m *memoryPositions) LoadConsumerGroupPosition(ctx context.Context, t topic.Topic, p topic.Partition, group string) (*offset.ConsumerGroupPosition, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	position, ok := m.positions[fakeLogKey{p.UnixTimeNs, p.RangeStart}]
@@ -142,7 +145,7 @@ func (m *memoryPositions) LoadConsumerGroupPosition(t topic.Topic, p topic.Parti
 	return &position, nil
 }
 
-func (m *memoryPositions) SaveConsumerGroupPosition(t topic.Topic, p topic.Partition, group string, position *offset.ConsumerGroupPosition) error {
+func (m *memoryPositions) SaveConsumerGroupPosition(ctx context.Context, t topic.Topic, p topic.Partition, group string, position *offset.ConsumerGroupPosition) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if group != ForwarderGroup || t.Namespace != TopicNamespace {
@@ -544,6 +547,52 @@ func TestForwarderReclaimsAfterTheLockGenerationRestarts(t *testing.T) {
 	waitUntil(t, "offset 3 stored", func() bool { return s.positions.get(0).Value == 3 })
 	if got := s.positions.get(0); got.Generation != 51 || got.Writer != "gw1" {
 		t.Fatalf("stored %+v, want generation 51 by gw1", got)
+	}
+}
+
+// stalledFiler answers no offset read until the caller gives up.
+type stalledFiler struct {
+	filer_pb.UnimplementedSeaweedFilerServer
+	stalled atomic.Int32
+}
+
+func (f *stalledFiler) LookupDirectoryEntry(ctx context.Context, req *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
+	f.stalled.Add(1)
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+func TestForwarderCloseIsNotHeldByAStalledFiler(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	filer := &stalledFiler{}
+	server := grpc.NewServer()
+	filer_pb.RegisterSeaweedFilerServer(server, filer)
+	go server.Serve(listener)
+	t.Cleanup(server.Stop)
+	address := pb.NewServerAddressWithGrpcPort(listener.Addr().String(), listener.Addr().(*net.TCPAddr).Port)
+	dialOption := grpc.WithTransportCredentials(insecure.NewCredentials())
+
+	s := newForwarderSetup(t)
+	f := s.forwarder(t, "gw1")
+	f.positions = offset.NewFilerConsumerGroupOffsetStorageWithAccessor(filer_client.NewFilerClientAccessor([]pb.ServerAddress{address}, dialOption))
+	f.Sync(s.registry(t, "stalled"))
+	waitUntil(t, "an offset read to stall", func() bool { return filer.stalled.Load() > 0 })
+
+	closed := make(chan struct{})
+	go func() {
+		f.Close()
+		close(closed)
+	}()
+	select {
+	case <-closed:
+	case <-time.After(10 * time.Second):
+		t.Fatal("Close waited on a stalled filer")
+	}
+	if holder := s.locks.holder(ForwarderLockPrefix + "stalled"); holder != nil {
+		t.Fatal("the forwarder lock was not released")
 	}
 }
 
