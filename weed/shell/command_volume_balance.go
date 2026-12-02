@@ -599,8 +599,10 @@ func idealRatioOfReceivingServers(diskType types.DiskType, nodes []*Node, capaci
 			if leftOut[n] || n.hasFreeVolumeSlot(diskType) {
 				continue
 			}
+			// the ratio the ideal is made of: DensityRatio puts a floor under a
+			// server with no whole volume used, which could keep it in
 			nodeCapacity, nodeUsed := capacityFunc(n.info)
-			if nodeCapacity <= 0 || balancer.DensityRatio(nodeCapacity, nodeUsed) >= ideal {
+			if nodeCapacity <= 0 || float64(nodeUsed)/nodeCapacity >= ideal {
 				continue
 			}
 			leftOut[n] = true

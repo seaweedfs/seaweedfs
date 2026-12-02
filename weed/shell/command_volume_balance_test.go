@@ -700,6 +700,30 @@ func TestBalanceByDiskUsageLeavesOutServersBelowTheRaisedIdeal(t *testing.T) {
 	}
 }
 
+// A server without free slots whose usage is under one volume is left out by
+// its raw ratio, zero, not by the floor DensityRatio gives an empty server:
+// here that floor (0.5 of a one-volume disk) kept the ideal at 39.8%, under the
+// 39%-used target's next ratio.
+func TestBalanceByDiskUsageLeavesOutAServerWithoutFreeSlotsUsingUnderOneVolume(t *testing.T) {
+	const gb = 1024 * 1024 * 1024
+	tiny := makeByteNode("tiny-slotless", 1, 10*gb, 9*gb, mkByteVolumes(1, 1, 1024))
+	full := slotNode("full", 101, 41, true)
+	target := slotNode("target", 201, 39, true)
+
+	c := &commandVolumeBalance{volumeSizeLimitMb: 10 * 1024, byDiskUsage: true, diskUsageHighWaterPercent: 90}
+	runBalance(t, c, []*Node{tiny, full, target})
+
+	if got := volCount(tiny); got != 1 {
+		t.Fatalf("server without free slots holds %d volumes, want its 1 untouched", got)
+	}
+	if got := diskUsedPercent(full); got != 40 {
+		t.Errorf("full server at %d%% used, want one volume moved to reach the 40%% ideal", got)
+	}
+	if got := diskUsedPercent(target); got != 40 {
+		t.Errorf("target at %d%% used, want 40%%", got)
+	}
+}
+
 // A server without free slots that is fuller than the rest still counts in the
 // ideal and is drained, as a source.
 func TestBalanceByDiskUsageDrainsAFullServerWithoutFreeSlots(t *testing.T) {
