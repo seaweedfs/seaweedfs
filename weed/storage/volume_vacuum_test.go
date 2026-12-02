@@ -1180,3 +1180,40 @@ func TestCommitCompactReadOnlyDropsTmpNeedleMap(t *testing.T) {
 		})
 	}
 }
+
+// The volume server reports the largest needle id it holds to the master, which
+// keeps its id sequence above it. A vacuum must not make a volume forget the
+// ids it still holds, whatever its index is kept in.
+func TestVacuumKeepsLargestNeedleId(t *testing.T) {
+	for _, kind := range []NeedleMapKind{NeedleMapInMemory, NeedleMapLevelDb} {
+		t.Run(fmt.Sprint(kind), func(t *testing.T) {
+			dir := t.TempDir()
+			v, err := NewVolume(dir, dir, "", 1, kind, &super_block.ReplicaPlacement{}, &needle.TTL{}, 0, needle.GetCurrentVersion(), 0, 0)
+			if err != nil {
+				t.Fatalf("volume creation: %v", err)
+			}
+			defer v.Close()
+			for id := uint64(1); id <= 7; id++ {
+				if _, _, _, err := v.writeNeedle2(newRandomNeedle(id), true, false, false); err != nil {
+					t.Fatalf("write %d: %v", id, err)
+				}
+			}
+			if _, err := v.deleteNeedle2(newEmptyNeedle(2), false); err != nil {
+				t.Fatalf("delete: %v", err)
+			}
+			if err := v.CompactByIndex(nil); err != nil {
+				t.Fatalf("compact: %v", err)
+			}
+			// written while the vacuum copies: the commit replays it
+			if _, _, _, err := v.writeNeedle2(newRandomNeedle(9), true, false, false); err != nil {
+				t.Fatalf("write 9: %v", err)
+			}
+			if err := v.CommitCompact(); err != nil {
+				t.Fatalf("commit compact: %v", err)
+			}
+			if got := v.MaxFileKey(); got != 9 {
+				t.Fatalf("largest needle id after the vacuum: %d, want 9", got)
+			}
+		})
+	}
+}
