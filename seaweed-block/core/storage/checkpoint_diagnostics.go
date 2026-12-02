@@ -14,13 +14,49 @@ import (
 // this open), so a starved checkpoint shows Successes rising while
 // LastAdvance stays frozen. Fields are cumulative atomic observations, not a
 // coherent frontier.
+//
+// The reclaim fields tell slow reclaim from none: a write waiting for WAL
+// space sees progress when the checkpoint advances (Advances, LastAdvance,
+// ReclaimedBytes) or the cycle in progress writes extent bytes
+// (CycleExtentBytes, LastExtentWrite); FlusherPhase says what the flusher is
+// doing or waits on.
 type CheckpointPersistenceStatus struct {
-	Successes     uint64    // checkpoint calls that succeeded (including unchanged ones)
-	Refusals      uint64    // checkpoint calls refused because the map coverage was stale
-	Failures      uint64    // checkpoint calls that failed with an error
-	CheckpointLSN uint64    // the persisted checkpoint LSN
-	Advances      uint64    // successes that moved CheckpointLSN forward
-	LastAdvance   time.Time // when the latest advance happened; zero if none in this open
+	Successes        uint64    // checkpoint calls that succeeded (including unchanged ones)
+	Refusals         uint64    // checkpoint calls refused because the map coverage was stale
+	Failures         uint64    // checkpoint calls that failed with an error
+	CheckpointLSN    uint64    // the persisted checkpoint LSN
+	Advances         uint64    // successes that moved CheckpointLSN forward
+	LastAdvance      time.Time // when the latest advance happened; zero if none in this open
+	ReclaimedBytes   uint64    // WAL bytes the checkpoint advances released in this open
+	BoundedCycles    uint64    // flusher cycles that stopped at the batch bound (a sixteenth of the WAL) with entries left for the next
+	FlusherPhase     string    // idle, drain_held (before the chunk layer attaches), wal_sync (every dirty entry above the synced WAL), writing, extent_sync or checkpoint
+	CycleStarted     time.Time // when the flusher cycle in progress started; zero when none is
+	CycleExtentBytes uint64    // extent bytes the cycle in progress (or the latest) has written
+	LastExtentWrite  time.Time // when the flusher last wrote extent bytes; zero if never in this open
+}
+
+// ReclaimProgress is the flusher's reclaim progress for a write waiting for
+// WAL space. It reads atomics only, never a store lock, so it answers while a
+// cycle or a publication holds one. A waiter sees progress when ReclaimedBytes
+// or ExtentBytes moves.
+type ReclaimProgress struct {
+	ReclaimedBytes uint64 // WAL bytes made reusable in this open: the moves of the same-nonce reuse floor (the lower of both descriptor slots' retained tails) at the flusher's checkpoints
+	Advances       uint64 // checkpoint advances in this open
+	ExtentBytes    uint64 // extent bytes the flusher wrote in this open
+	Phase          string // the flusher's phase (CheckpointPersistenceStatus.FlusherPhase)
+}
+
+func (s *WALStore) ReclaimProgress() ReclaimProgress {
+	if s.flusher == nil {
+		return ReclaimProgress{Phase: flusherPhaseNames[flusherIdle]}
+	}
+	i := &s.flusher.instr
+	return ReclaimProgress{
+		ReclaimedBytes: i.reclaimedBytes.Load(),
+		Advances:       i.checkpointAdvances.Load(),
+		ExtentBytes:    i.extentWriteBytes.Load(),
+		Phase:          i.phaseName(),
+	}
 }
 
 func (s *WALStore) CheckpointPersistence() CheckpointPersistenceStatus {
@@ -34,9 +70,20 @@ func (s *WALStore) CheckpointPersistence() CheckpointPersistenceStatus {
 		Failures:      i.checkpointFailures.Load(),
 		CheckpointLSN: s.CheckpointLSN(),
 		Advances:      i.checkpointAdvances.Load(),
+
+		ReclaimedBytes:   i.reclaimedBytes.Load(),
+		BoundedCycles:    i.boundedCycles.Load(),
+		FlusherPhase:     i.phaseName(),
+		CycleExtentBytes: i.cycleExtentBytes.Load(),
 	}
 	if ns := i.checkpointLastAdvanceNanos.Load(); ns != 0 {
 		st.LastAdvance = time.Unix(0, ns)
+	}
+	if ns := i.cycleStartNanos.Load(); ns != 0 {
+		st.CycleStarted = time.Unix(0, ns)
+	}
+	if ns := i.lastExtentWriteNanos.Load(); ns != 0 {
+		st.LastExtentWrite = time.Unix(0, ns)
 	}
 	return st
 }

@@ -56,7 +56,9 @@ func TestCheckpointDiagnostics_RefusalThenSuccess(t *testing.T) {
 	if err := json.Unmarshal(raw, &counts); err != nil {
 		t.Fatal(err)
 	}
-	if counts["CheckpointRefusals"] != 1 || counts["CheckpointSuccesses"] != 1 || s.CheckpointLSN() != 2 || s.dm.len() != 0 {
+	// The drain runs bounded cycles (a sixteenth of this small WAL is one
+	// block): one checkpoint success per cycle, each bounded cycle but the last.
+	if counts["CheckpointRefusals"] != 1 || counts["CheckpointSuccesses"] != s.CheckpointPersistence().BoundedCycles+1 || s.CheckpointLSN() != 2 || s.dm.len() != 0 {
 		t.Fatalf("retry counters/state: %s cp=%d", raw, s.CheckpointLSN())
 	}
 }
@@ -163,7 +165,8 @@ func TestCheckpointDiagnostics_StarvedCheckpointIsVisible(t *testing.T) {
 		t.Fatal(err)
 	}
 	moved := s.CheckpointPersistence()
-	if moved.CheckpointLSN != s.CheckpointLSN() || moved.CheckpointLSN <= 1 || moved.Advances != 2 || !moved.LastAdvance.After(first.LastAdvance) {
+	// One advance per cycle of the drain (bounded cycles on this small WAL).
+	if moved.CheckpointLSN != s.CheckpointLSN() || moved.CheckpointLSN <= 1 || moved.Advances != first.Advances+1+moved.BoundedCycles-starved.BoundedCycles || !moved.LastAdvance.After(first.LastAdvance) {
 		t.Fatalf("after sync the checkpoint advance was not recorded: %+v", moved)
 	}
 }
