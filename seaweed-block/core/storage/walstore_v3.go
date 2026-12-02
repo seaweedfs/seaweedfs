@@ -837,12 +837,9 @@ func (s *WALStore) fenceV3(E, floor, walSize uint64, sameNonce bool, walOffset u
 		}
 	}
 	zero := alignedZeros(64 * 1024)
-	var direct *os.File // nil: every fence write goes through the page cache
-	if s.path != "" {
-		if f, err := openFenceDirect(s.path); err == nil {
-			direct = f
-			defer func() { _ = direct.Close() }()
-		}
+	direct := s.openFenceDirectV3() // nil: every fence write goes through the page cache
+	if direct != nil {
+		defer func() { _ = direct.Close() }()
 	}
 	for _, r := range ranges {
 		for done := uint64(0); done < r.Len; {
@@ -879,6 +876,27 @@ func (s *WALStore) fenceV3(E, floor, walSize uint64, sameNonce bool, walOffset u
 		v.lastFence = rec
 	}
 	return nil
+}
+
+// openFenceDirectV3 opens the store's file again for O_DIRECT fence writes,
+// or returns nil (the page-cache path). The descriptor is used only when it
+// is the very file the store holds open (same device and inode as s.fd): a
+// path that was replaced or that resolves elsewhere is never written.
+func (s *WALStore) openFenceDirectV3() *os.File {
+	if s.path == "" || s.fd == nil {
+		return nil
+	}
+	f, err := openFenceDirect(s.path)
+	if err != nil {
+		return nil
+	}
+	owned, err1 := s.fd.Stat()
+	opened, err2 := f.Stat()
+	if err1 != nil || err2 != nil || !os.SameFile(owned, opened) {
+		_ = f.Close()
+		return nil
+	}
+	return f
 }
 
 // writeFenceSliceV3 writes zeros over [off, off+n): the fenceDirectAlign-
