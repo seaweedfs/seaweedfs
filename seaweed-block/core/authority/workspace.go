@@ -336,7 +336,7 @@ func (p *Publisher) AckWorkspaceRevocation(ctx context.Context, volume string, a
 	if !ok || line.info.ReplicaID != ack.ReplicaID || line.info.Epoch != ack.Epoch || ack.Holder == "" || s == nil || s.Lease == nil || !s.Lease.Revoking {
 		return fmt.Errorf("workspace revoke ACK: stale or unsolicited")
 	}
-	if p.deadlineValidity(p.leaseDeadlineLocked(volume), s.Lease.MaxClockSkewNS, p.workspaceNow()) == 0 {
+	if p.ackValidityLocked(volume, s.Lease) == 0 {
 		return fmt.Errorf("workspace revoke ACK: lease expired; forced move required")
 	}
 	s.Ack = &ack
@@ -405,6 +405,7 @@ func (p *Publisher) persistWorkspaceTimedLocked(volume string, s *WorkspaceState
 	i := line.info
 	record := DurableRecord{VolumeID: volume, ReplicaID: i.ReplicaID, Epoch: i.Epoch, EndpointVersion: i.EndpointVersion, DataAddr: i.DataAddr, CtrlAddr: i.CtrlAddr,
 		WriteSeq: p.writeSeqByVolume[volume] + 1, Workspace: cloneWorkspace(s), Incarnation: i.Incarnation}
+	record.EnvelopeVersion = p.envelopeVersionLocked()
 	start := time.Now()
 	err = p.store.Put(record)
 	write = time.Since(start)
@@ -482,6 +483,11 @@ func (p *Publisher) forcedMoveBarrierLocked(volume string, lease *WorkspaceLease
 	skew := p.workspaceSkew(lease)
 	deadline := p.leaseDeadlineLocked(volume)
 	lostUntil = deadline.Add(skew).UnixNano()
+	if p.formatLevel == 0 {
+		// Level 0 keeps v1.0's barrier: the later of the persisted horizon
+		// and the deadline, each plus skew.
+		return p.forcedMoveBarrierV100Locked(lease, deadline, skew, now)
+	}
 	if now.Before(deadline.Add(skew)) {
 		return lostUntil, now, fmt.Errorf("workspace forced move lease expiry plus clock-skew margin has not elapsed")
 	}
