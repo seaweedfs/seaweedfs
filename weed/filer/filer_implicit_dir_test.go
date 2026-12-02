@@ -137,3 +137,20 @@ func TestImplicitParentOfSymlinkIsPlainDirectory(t *testing.T) {
 	assert.Equal(t, os.ModeSymlink|0o660, stored.Mode)
 	assert.Equal(t, "python3.10", stored.SymlinkTarget)
 }
+
+// A symlink that gets a key nested under it is promoted to a directory. It
+// keeps its permission bits but not the symlink type, or a mount shows the
+// directory as a regular file and cannot reach the nested key.
+func TestPromotedSymlinkIsPlainDirectory(t *testing.T) {
+	f, stub := newTestFilerWithStubStore(t)
+	ctx := context.Background()
+	link := &Entry{FullPath: "/buckets/bkt/cold/link", Attr: Attr{Mode: os.ModeSymlink | 0o660, SymlinkTarget: "elsewhere"}}
+	require.NoError(t, f.CreateEntry(ctx, link, nil, false, false, nil, false, f.MaxFilenameLength))
+	child := &Entry{FullPath: "/buckets/bkt/cold/link/child", Attr: Attr{Mode: 0o660}}
+	require.NoError(t, f.CreateEntry(ctx, child, nil, false, false, nil, false, f.MaxFilenameLength))
+
+	promoted, err := stub.FindEntry(ctx, link.FullPath)
+	require.NoError(t, err)
+	assert.Equal(t, os.ModeDir|0o771, promoted.Mode)
+	assert.Equal(t, []byte("true"), promoted.Extended[s3_constants.SeaweedFSPrefixObject])
+}
