@@ -1,0 +1,74 @@
+package postgres_flat
+
+import (
+	"context"
+	"strings"
+	"testing"
+
+	"github.com/seaweedfs/seaweedfs/weed/filer"
+	"github.com/seaweedfs/seaweedfs/weed/filer/abstract_sql"
+	"github.com/seaweedfs/seaweedfs/weed/filer/postgres"
+	"github.com/seaweedfs/seaweedfs/weed/filer/store_test"
+	"github.com/seaweedfs/seaweedfs/weed/util"
+	"github.com/seaweedfs/seaweedfs/weed/util/pgxutil"
+)
+
+func newTestStore(t *testing.T, db pgxutil.DSNOptions) *PostgresFlatStore {
+	store := &PostgresFlatStore{}
+	if err := store.initialize("", "", true, postgres.Connection{DSNOptions: db, MaxIdle: 10, MaxLifetimeSeconds: 60}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(store.Shutdown)
+	return store
+}
+
+func TestStoreConformance(t *testing.T) {
+	store := newTestStore(t, store_test.NewPostgresTestDatabase(t))
+	defer abstract_sql.SetScanPageSizeForTest(abstract_sql.SetScanPageSizeForTest(3))
+	store_test.TestFilerStoreConformance(t, store)
+}
+
+func TestRowsAreKeyedByObjectKey(t *testing.T) {
+	store := newTestStore(t, store_test.NewPostgresTestDatabase(t))
+	ctx := context.Background()
+	store.OnBucketCreation("photos")
+	for _, p := range []string{"/buckets/photos/2026/01/a.jpg", "/topics/t.log"} {
+		if err := store.InsertEntry(ctx, &filer.Entry{FullPath: util.FullPath(p)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := store.KvPut(ctx, []byte("hardlink-id"), []byte("record")); err != nil {
+		t.Fatal(err)
+	}
+	for table, want := range map[string]string{"photos": "/2026/01/a.jpg", abstract_sql.DEFAULT_TABLE: "/topics/t.log"} {
+		var path, directory, name string
+		if err := store.DB.QueryRow(`SELECT path, directory, name FROM "`+table+`"`).Scan(&path, &directory, &name); err != nil {
+			t.Fatalf("%s: %v", table, err)
+		}
+		if path != want || directory+"/"+name != want {
+			t.Errorf("%s row is %q (%q, %q), want %q", table, path, directory, name, want)
+		}
+	}
+	var kvRows int
+	if err := store.DB.QueryRow(`SELECT count(*) FROM "` + kvTable + `"`).Scan(&kvRows); err != nil || kvRows != 1 {
+		t.Fatalf("%s holds %d rows, %v", kvTable, kvRows, err)
+	}
+}
+
+func TestRefusesAnotherLayout(t *testing.T) {
+	db := store_test.NewPostgresTestDatabase(t)
+	old := &abstract_sql.AbstractSqlStore{}
+	if err := (postgres.Connection{DSNOptions: db}).Open(old); err != nil {
+		t.Fatal(err)
+	}
+	defer old.Shutdown()
+	if _, err := old.DB.Exec(strings.ReplaceAll(postgres.DefaultCreateTableQuery, "%s", abstract_sql.DEFAULT_TABLE)); err != nil {
+		t.Fatal(err)
+	}
+	store := &PostgresFlatStore{}
+	err := store.initialize("", "", true, postgres.Connection{DSNOptions: db})
+	if err == nil || !strings.Contains(err.Error(), "no path column") {
+		t.Fatalf("initialize over a postgres2 table: %v", err)
+	}
+	store.Shutdown()
+}
