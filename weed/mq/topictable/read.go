@@ -2,6 +2,7 @@ package topictable
 
 import (
 	"bytes"
+	"container/heap"
 	"context"
 	"errors"
 	"fmt"
@@ -66,21 +67,15 @@ func (p *PartitionView) Read(startPosition log_buffer.MessagePosition, endOffset
 		processedTsNs = max(processedTsNs, entry.TsNs)
 		return eachLogEntryFn(entry)
 	}
-	done := false
-	files := p.view.Files(p.name)
-	for i := 0; i < len(files) && !done && files[i].MinOffset < endOffset; {
-		// files whose offset ranges overlap, as a rewrite can leave them, are read together
-		group, last := []DataFile{}, files[i].MaxOffset
-		for ; i < len(files) && files[i].MinOffset <= last; i++ {
-			last = max(last, files[i].MaxOffset)
-			if f := files[i]; f.MinOffset < endOffset && r.overlaps(f.MinOffset, f.MaxOffset, f.MinTsNs, f.MaxTsNs) {
-				group = append(group, f)
-			}
+	var files []DataFile
+	for _, f := range p.view.Files(p.name) {
+		if r.overlaps(f.MinOffset, f.MaxOffset, f.MinTsNs, f.MaxTsNs) {
+			files = append(files, f)
 		}
-		var err error
-		if done, err = p.view.readMerged(context.Background(), group, r, deliver); err != nil {
-			return startPosition, false, err
-		}
+	}
+	done, err := p.view.readMerged(context.Background(), files, r, deliver)
+	if err != nil {
+		return startPosition, false, err
 	}
 	if r.offsetBased {
 		if nextOffset > r.startOffset {
@@ -92,70 +87,88 @@ func (p *PartitionView) Read(startPosition log_buffer.MessagePosition, endOffset
 }
 
 // readMerged delivers the rows of files r wants in offset order, merging
-// those of files whose offset ranges overlap and passing over an offset a
-// second file holds again.
+// those of files whose offset ranges overlap, as a rewrite can leave them,
+// and passing over an offset a second file holds again. A file is opened
+// only once no row before its lowest possible offset is left to deliver, so
+// a short read opens the files it reads and no more.
 func (v *View) readMerged(ctx context.Context, files []DataFile, r rowRange, deliver log_buffer.EachLogEntryFuncType) (bool, error) {
-	if len(files) == 1 {
-		done, err := v.readDataFile(ctx, files[0], r, deliver)
-		if err != nil {
-			return false, fmt.Errorf("read %s: %w", files[0].Path, err)
-		}
-		return done, nil
-	}
-	type stream struct {
-		path string
-		next func() (*filer_pb.LogEntry, bool)
-		head *filer_pb.LogEntry
-		err  error
-	}
-	streams := make([]*stream, 0, len(files))
-	advance := func(s *stream) error {
-		var ok bool
-		if s.head, ok = s.next(); !ok {
-			s.head = nil
-			if s.err != nil {
-				return fmt.Errorf("read %s: %w", s.path, s.err)
-			}
-		}
-		return nil
-	}
+	pending := &mergeHeap{}
 	for _, f := range files {
-		s := &stream{path: f.Path}
-		next, stop := iter.Pull(func(yield func(*filer_pb.LogEntry) bool) {
-			_, s.err = v.readDataFile(ctx, f, r, func(entry *filer_pb.LogEntry) (bool, error) {
-				return !yield(entry), nil
-			})
-		})
-		defer stop()
-		s.next = next
-		if err := advance(s); err != nil {
-			return false, err
+		key := f.MinOffset
+		if r.offsetBased {
+			key = max(key, r.startOffset)
 		}
-		streams = append(streams, s)
+		heap.Push(pending, &mergeStream{file: f, key: key})
 	}
-	delivered := int64(-1)
-	for {
-		var lowest *stream
-		for _, s := range streams {
-			if s.head != nil && (lowest == nil || s.head.Offset < lowest.head.Offset) {
-				lowest = s
+	defer func() {
+		for _, s := range *pending {
+			if s.stop != nil {
+				s.stop()
 			}
 		}
-		if lowest == nil {
-			return false, nil
+	}()
+	delivered := int64(-1)
+	for pending.Len() > 0 {
+		s := heap.Pop(pending).(*mergeStream)
+		if s.next == nil {
+			s.open(ctx, v, r)
+		} else {
+			entry := s.head
+			if entry.Offset != delivered {
+				delivered = entry.Offset
+				if done, err := deliver(entry); err != nil || done {
+					s.stop()
+					return done, err
+				}
+			}
 		}
-		entry := lowest.head
-		if err := advance(lowest); err != nil {
-			return false, err
-		}
-		if entry.Offset == delivered {
+		if s.head, s.ok = s.next(); !s.ok {
+			s.stop()
+			if s.err != nil {
+				return false, fmt.Errorf("read %s: %w", s.file.Path, s.err)
+			}
 			continue
 		}
-		delivered = entry.Offset
-		if done, err := deliver(entry); err != nil || done {
-			return done, err
-		}
+		s.key = s.head.Offset
+		heap.Push(pending, s)
 	}
+	return false, nil
+}
+
+// mergeStream is one data file in a merged read: unopened, keyed by the
+// lowest offset it can hold, then keyed by the offset of its next row.
+type mergeStream struct {
+	file DataFile
+	key  int64
+	next func() (*filer_pb.LogEntry, bool)
+	stop func()
+	head *filer_pb.LogEntry
+	ok   bool
+	err  error
+}
+
+func (s *mergeStream) open(ctx context.Context, v *View, r rowRange) {
+	s.next, s.stop = iter.Pull(func(yield func(*filer_pb.LogEntry) bool) {
+		_, s.err = v.readDataFile(ctx, s.file, r, func(entry *filer_pb.LogEntry) (bool, error) {
+			return !yield(entry), nil
+		})
+	})
+}
+
+type mergeHeap []*mergeStream
+
+func (h mergeHeap) Len() int { return len(h) }
+func (h mergeHeap) Less(i, j int) bool {
+	// an unopened file goes first on a tie: it may hold that offset too
+	return h[i].key < h[j].key || (h[i].key == h[j].key && h[i].next == nil && h[j].next != nil)
+}
+func (h mergeHeap) Swap(i, j int) { h[i], h[j] = h[j], h[i] }
+func (h *mergeHeap) Push(x any)   { *h = append(*h, x.(*mergeStream)) }
+func (h *mergeHeap) Pop() any {
+	old := *h
+	s := old[len(old)-1]
+	*h = old[:len(old)-1]
+	return s
 }
 
 // rowRange is the rows a read wants.

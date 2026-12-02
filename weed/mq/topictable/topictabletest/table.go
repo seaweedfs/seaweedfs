@@ -216,6 +216,8 @@ func (tb *Table) Load(t testing.TB) (string, table.Metadata) {
 type File struct {
 	Partition string
 	Entries   []*filer_pb.LogEntry
+	// the manifest records no column bounds for it, as some writers leave
+	NoBounds bool
 }
 
 // Append commits a snapshot adding files, as the topic's writer does, with
@@ -265,8 +267,10 @@ func (tb *Table) AppendAt(t testing.TB, commitTime time.Time, marks map[string]i
 		if err != nil {
 			t.Fatal(err)
 		}
-		builder.LowerBoundValues(map[int][]byte{offsetField.ID: long(first.Offset), tsField.ID: long(minTs)})
-		builder.UpperBoundValues(map[int][]byte{offsetField.ID: long(last.Offset), tsField.ID: long(maxTs)})
+		if !file.NoBounds {
+			builder.LowerBoundValues(map[int][]byte{offsetField.ID: long(first.Offset), tsField.ID: long(minTs)})
+			builder.UpperBoundValues(map[int][]byte{offsetField.ID: long(last.Offset), tsField.ID: long(maxTs)})
+		}
 		entries = append(entries, iceberg.NewManifestEntry(iceberg.EntryStatusADDED, &snapshotID, nil, nil, builder.Build()))
 	}
 

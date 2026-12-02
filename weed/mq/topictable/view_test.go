@@ -3,6 +3,8 @@ package topictable_test
 import (
 	"context"
 	"slices"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -282,6 +284,55 @@ func TestReadAcrossFilesWhoseOffsetRangesOverlap(t *testing.T) {
 	})
 	if err != nil || !done || !slices.Equal(first, []int64{1500, 1501, 1502}) || pos.Offset != 1503 {
 		t.Fatalf("a read of 3 from 1500: %v, position %d, done %v, %v", first, pos.Offset, done, err)
+	}
+}
+
+// A short read opens the data files it reads from and no others, even with
+// a file whose manifest records no offset bounds overlapping all of them.
+func TestShortReadOpensOnlyTheFilesItNeeds(t *testing.T) {
+	f := topictabletest.StartFiler(t)
+	tb := topictabletest.NewTable(t, f, viewTopic, recordType)
+	a := topictable.PartitionName(viewTopic, partitionA)
+	at := func(from, to int64) (entries []*filer_pb.LogEntry) {
+		for offset := from; offset <= to; offset++ {
+			entries = append(entries, message(t, offset, day1))
+		}
+		return entries
+	}
+	files := []topictabletest.File{{Partition: a, Entries: at(0, 9), NoBounds: true}}
+	for first := int64(10); first < 100; first += 10 {
+		files = append(files, topictabletest.File{Partition: a, Entries: at(first, first+9)})
+	}
+	tb.Append(t, map[string]int64{a: 100}, files...)
+	view := loadView(t, tb)
+
+	var opened atomic.Int32
+	f.OnLookup = func(dir, name string) {
+		if strings.HasSuffix(name, ".parquet") {
+			opened.Add(1)
+		}
+	}
+	read3 := func(from int64) []int64 {
+		var got []int64
+		if _, _, err := view.Partition(a).Read(log_buffer.NewMessagePositionFromOffset(from), 100, 0, func(entry *filer_pb.LogEntry) (bool, error) {
+			got = append(got, entry.Offset)
+			return len(got) == 3, nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	if got := read3(0); !slices.Equal(got, []int64{0, 1, 2}) || opened.Load() != 1 {
+		t.Errorf("3 rows from 0: %v, opening %d of 10 files, want only the unbounded one", got, opened.Load())
+	}
+	opened.Store(0)
+	// the unbounded file cannot be ruled out, the one holding 50 is read
+	if got := read3(50); !slices.Equal(got, []int64{50, 51, 52}) || opened.Load() != 2 {
+		t.Errorf("3 rows from 50: %v, opening %d of 10 files, want 2", got, opened.Load())
+	}
+	opened.Store(0)
+	if got := read3(58); !slices.Equal(got, []int64{58, 59, 60}) || opened.Load() != 3 {
+		t.Errorf("3 rows from 58: %v, opening %d of 10 files, want 3", got, opened.Load())
 	}
 }
 
