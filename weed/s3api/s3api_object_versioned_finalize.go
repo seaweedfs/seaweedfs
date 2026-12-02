@@ -225,21 +225,50 @@ func (s3a *S3ApiServer) routedDeleteSpecificVersion(owner pb.ServerAddress, buck
 	if !isValidVersionID(versionId) {
 		return 0, s3err.ErrInvalidRequest
 	}
-	versionFileName := s3a.getVersionFileName(versionId)
+	return s3a.routedDeleteVersionFile(owner, bucket, object, versionId, isNewFormatVersionId(versionId), worm, bypass, metadataOnly, ifMatch)
+}
+
+// routedDeleteNullMarker deletes a suspended delete's null marker, a .versions
+// file, on the owner. Its id carries no format, so the repoint takes the name
+// order that reaches the newest version left. When the versions mix id formats
+// and neither end of the name order is the newest, the delete is left
+// unsettled for the lock path, which ranks them by time.
+func (s3a *S3ApiServer) routedDeleteNullMarker(owner pb.ServerAddress, bucket, object string, bypass bool, ifMatch *filer_pb.WriteCondition) (int64, s3err.ErrorCode, bool) {
 	versionsPath := s3a.toFilerPath(bucket, object+s3_constants.VersionsFolder)
-	useInvertedFormat := isNewFormatVersionId(versionId)
-	if versionId == "null" {
-		// A null delete marker's id carries no format. v_null sorts after every
-		// hex id, so the first version file shows the order of the rest.
-		entries, _, err := s3a.listObjectScopedEntriesRoutedByKey(bucket, object, versionsPath, "", "", false, 1)
+	markerName := s3a.getVersionFileName("null")
+	var rest []*filer_pb.Entry
+	for startFrom := ""; ; {
+		entries, isLast, err := s3a.listObjectScopedEntriesRoutedByKey(bucket, object, versionsPath, "", startFrom, false, filer.PaginationSize)
 		if err != nil {
-			glog.Errorf("routedDeleteSpecificVersion: list %s: %v", versionsPath, err)
-			return 0, s3err.ErrInternalError
+			glog.Errorf("routedDeleteNullMarker: list %s: %v", versionsPath, err)
+			return 0, s3err.ErrInternalError, true
 		}
-		useInvertedFormat = len(entries) == 0 || isNewFormatVersionId(versionIdFromEntry(entries[0]))
+		for _, entry := range entries {
+			if entry.Name != markerName && versionIdFromEntry(entry) != "" {
+				rest = append(rest, entry)
+			}
+		}
+		if isLast || len(entries) == 0 {
+			break
+		}
+		startFrom = entries[len(entries)-1].Name
 	}
+	useInvertedFormat := true
+	if newest, _, _, _ := selectLatestVersion(rest); newest != nil && newest != rest[0] {
+		if newest != rest[len(rest)-1] {
+			return 0, s3err.ErrNone, false
+		}
+		useInvertedFormat = false
+	}
+	logTsNs, code := s3a.routedDeleteVersionFile(owner, bucket, object, "null", useInvertedFormat, false, bypass, false, ifMatch)
+	return logTsNs, code, true
+}
+
+func (s3a *S3ApiServer) routedDeleteVersionFile(owner pb.ServerAddress, bucket, object, versionId string, useInvertedFormat, worm, bypass, metadataOnly bool, ifMatch *filer_pb.WriteCondition) (int64, s3err.ErrorCode) {
+	versionFileName := s3a.getVersionFileName(versionId)
 	recompute := s3a.latestPointerRecompute(bucket, object, useInvertedFormat, versionFileName, false)
 	recompute.GetRecompute().OnlyIfCurrentName = versionFileName
+	versionsPath := s3a.toFilerPath(bucket, object+s3_constants.VersionsFolder)
 	if ifMatch != nil {
 		recompute.Condition, recompute.ConditionKey = ifMatch, versionsPath+"/"+versionFileName
 	}

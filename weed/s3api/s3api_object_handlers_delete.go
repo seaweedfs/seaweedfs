@@ -166,12 +166,13 @@ func (s3a *S3ApiServer) deleteVersionedObject(r *http.Request, bucket, object, v
 		if nullMarker {
 			// The marker was read from the key's owner, so it is deleted there.
 			if owner := s3a.routableWriteOwner(bucket, object); owner != "" {
-				var code s3err.ErrorCode
-				if result.logTsNs, code = s3a.routedDeleteSpecificVersion(owner, bucket, object, versionId, false, false, false, nil); code != s3err.ErrNone {
-					return result, code
+				if logTsNs, code, settled := s3a.routedDeleteNullMarker(owner, bucket, object, false, nil); settled {
+					if code != s3err.ErrNone {
+						return result, code
+					}
+					result.versionId, result.logTsNs = versionId, logTsNs
+					return result, s3err.ErrNone
 				}
-				result.versionId = versionId
-				return result, s3err.ErrNone
 			}
 			deleteErr = s3a.deleteVersionFile(r.Context(), bucket, s3_constants.NormalizeObjectKey(object), versionId, false)
 		} else {
@@ -388,10 +389,8 @@ func (s3a *S3ApiServer) DeleteObjectHandler(w http.ResponseWriter, r *http.Reque
 						glog.Errorf("DeleteObjectHandler: failed to look up null delete marker for %s/%s: %v", bucket, object, markerErr)
 						deleteCode, deleteHandled = s3err.ErrInternalError, true
 					case marker != nil:
-						// A suspended delete's null marker is a .versions file.
 						deleteResult.deleteMarker = true
-						deleteResult.logTsNs, deleteCode = s3a.routedDeleteSpecificVersion(owner, bucket, object, versionId, false, bypass, false, ifMatch)
-						deleteHandled = true
+						deleteResult.logTsNs, deleteCode, deleteHandled = s3a.routedDeleteNullMarker(owner, bucket, object, bypass, ifMatch)
 					default:
 						deleteResult.logTsNs, deleteCode, deleteHandled = s3a.routedDeleteNullVersion(owner, bucket, object, worm, bypass, false, ifMatch)
 					}

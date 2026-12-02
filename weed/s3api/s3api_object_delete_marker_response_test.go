@@ -228,19 +228,28 @@ func TestGetHeadDeleteMarkerConditionalMiss(t *testing.T) {
 }
 
 // The routed delete runs on the key's owner even when the gateway's own filer
-// has not seen the marker yet.
+// has not seen the marker yet, and repoints to the newest version left.
 func TestDeleteNullDeleteMarker(t *testing.T) {
-	const newer, older = "67127da8ee8502364d1a8a3dc0e500e4", "67127db000000000000000000000000a"
+	const (
+		newer        = "67127da8ee8502364d1a8a3dc0e500e4"
+		older        = "67127db000000000000000000000000a"
+		legacyNewest = "18f00000000000000000000000000001"
+		legacyOlder  = "18e00000000000000000000000000001"
+	)
 	for _, tc := range []struct {
-		name                     string
-		routed, batchPath, prior bool
+		name              string
+		routed, batchPath bool
+		versions          []string // besides the marker, the newest first
 	}{
-		{"lock path, prior versions", false, false, true},
-		{"lock path, marker only", false, false, false},
-		{"routed, prior versions", true, false, true},
-		{"routed, marker only", true, false, false},
-		{"routed batch path, prior versions", true, true, true},
-		{"routed batch path, marker only", true, true, false},
+		{"lock path, prior versions", false, false, []string{newer, older}},
+		{"lock path, marker only", false, false, nil},
+		{"routed, prior versions", true, false, []string{newer, older}},
+		{"routed, marker only", true, false, nil},
+		{"routed, newest version legacy", true, false, []string{legacyNewest, newer, older}},
+		{"routed batch path, prior versions", true, true, []string{newer, older}},
+		{"routed batch path, marker only", true, true, nil},
+		{"lock path, mixed formats", false, false, []string{legacyNewest, newer, legacyOlder}},
+		{"routed, legacy versions", true, false, []string{legacyNewest, legacyOlder}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := &memCompleteFiler{entries: map[string]map[string]*filer_pb.Entry{}}
@@ -252,12 +261,10 @@ func TestDeleteNullDeleteMarker(t *testing.T) {
 				s3_constants.ExtDeleteMarkerKey: []byte("true"),
 				s3_constants.ExtVersionIdKey:    []byte("null"),
 			}})
-			if tc.prior {
-				for _, id := range []string{newer, older} {
-					f.put("/buckets/b/o.versions", &filer_pb.Entry{Name: "v_" + id, Attributes: &filer_pb.FuseAttributes{Mtime: 784111700}, Extended: map[string][]byte{
-						s3_constants.ExtVersionIdKey: []byte(id),
-					}})
-				}
+			for _, id := range tc.versions {
+				f.put("/buckets/b/o.versions", &filer_pb.Entry{Name: "v_" + id, Attributes: &filer_pb.FuseAttributes{Mtime: 784111700}, Extended: map[string][]byte{
+					s3_constants.ExtVersionIdKey: []byte(id),
+				}})
 			}
 			addr := startFakeFiler(t, f)
 			s3a := newPutTestServer(t, addr)
@@ -284,13 +291,31 @@ func TestDeleteNullDeleteMarker(t *testing.T) {
 			}
 			require.Nil(t, f.entries["/buckets/b/o.versions"]["v_null"])
 			versions := f.entries["/buckets/b"]["o.versions"]
-			if !tc.prior {
+			if len(tc.versions) == 0 {
 				require.Nil(t, versions)
 				return
 			}
 			require.NotNil(t, versions)
-			require.Equal(t, newer, string(versions.Extended[s3_constants.ExtLatestVersionIdKey]))
-			require.Equal(t, "v_"+newer, string(versions.Extended[s3_constants.ExtLatestVersionFileNameKey]))
+			require.Equal(t, tc.versions[0], string(versions.Extended[s3_constants.ExtLatestVersionIdKey]))
+			require.Equal(t, "v_"+tc.versions[0], string(versions.Extended[s3_constants.ExtLatestVersionFileNameKey]))
 		})
 	}
+}
+
+// With mixed id formats whose newest sorts in the middle, no name order reaches
+// it, so the routed delete is left to the lock path.
+func TestRoutedDeleteNullMarkerMixedFormats(t *testing.T) {
+	f := &memCompleteFiler{entries: map[string]map[string]*filer_pb.Entry{}}
+	for _, id := range []string{"18e00000000000000000000000000001", "18f00000000000000000000000000001", "67127da8ee8502364d1a8a3dc0e500e4", "null"} {
+		f.put("/buckets/b/o.versions", &filer_pb.Entry{Name: "v_" + id, Extended: map[string][]byte{s3_constants.ExtVersionIdKey: []byte(id)}})
+	}
+	addr := startFakeFiler(t, f)
+	s3a := newPutTestServer(t, addr)
+	s3a.objectWriteLockClient = cluster.NewLockClient(s3a.option.GrpcDialOption, addr)
+	s3a.objectWriteLockClient.SetRing([]pb.ServerAddress{addr}, 1)
+
+	_, code, settled := s3a.routedDeleteNullMarker(addr, "b", "o", false, nil)
+	require.Equal(t, s3err.ErrNone, code)
+	require.False(t, settled)
+	require.NotNil(t, f.entries["/buckets/b/o.versions"]["v_null"])
 }
