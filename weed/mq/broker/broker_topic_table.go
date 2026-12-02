@@ -147,8 +147,7 @@ func (b *MessageQueueBroker) ensureTopicTable(ctx context.Context, t topic.Topic
 
 // releaseTopicTable lets topic t leave its table tt, for no table or another
 // one, only while tt holds no snapshot: its history would be stranded with no
-// topic to read or trim it. A table its owner has dropped, or replaced with
-// one that does not name t, holds nothing of t's.
+// topic to read or trim it. A table its owner has dropped holds nothing.
 func (b *MessageQueueBroker) releaseTopicTable(ctx context.Context, t topic.Topic, tt *mq_pb.TopicTable) error {
 	bucket, err := s3tables.ParseBucketNameFromARN(tt.TableBucketArn)
 	if err != nil {
@@ -175,9 +174,6 @@ func (b *MessageQueueBroker) releaseTopicTable(ctx context.Context, t topic.Topi
 	}
 	if err != nil {
 		return status.Errorf(codes.FailedPrecondition, "check table %s.%s in table bucket %s before leaving it: %v", tt.Namespace, tt.Name, bucket, err)
-	}
-	if metadata.Properties()[topictable.TopicProperty] != topictable.TopicPropertyValue(t) {
-		return nil
 	}
 	if n := len(metadata.Snapshots()); n > 0 {
 		return status.Errorf(codes.FailedPrecondition, "table %s.%s in table bucket %s holds topic %s's history in %d snapshots, so the topic cannot leave it", tt.Namespace, tt.Name, bucket, t, n)
