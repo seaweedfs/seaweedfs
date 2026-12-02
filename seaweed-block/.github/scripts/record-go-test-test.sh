@@ -43,4 +43,19 @@ if [ "$(uname -s)" = Linux ] && [ -c /dev/full ]; then
   grep -q 'draining after recorder failure' "$root/console"
   grep -q 'test evidence unavailable' "$root/stderr"
 fi
-echo 'record-go-test: output, timestamp, elapsed, append and exit-status controls PASS'
+# The recorder itself dies after its first bytes (a crash, an OOM kill): the
+# rest of a large stream still drains and Go's own status is the answer.
+cat >"$root/bin/dead-recorder" <<'EOF2'
+#!/usr/bin/env bash
+head -c 100 >/dev/null
+exit 3
+EOF2
+chmod +x "$root/bin/dead-recorder"
+for want in 0 7; do
+  code=0
+  PYTHON="$root/bin/dead-recorder" FAKE_GO_LARGE=1 FAKE_GO_EXIT=$want bash "$here/record-go-test.sh" "$root/dead.json" >"$root/console" 2>"$root/stderr" || code=$?
+  test "$code" = "$want"
+  grep -q 'draining after recorder failure' "$root/console"
+  grep -q 'the recorder exited' "$root/stderr"
+done
+echo 'record-go-test: output, timestamp, elapsed, append, dead-recorder and exit-status controls PASS'

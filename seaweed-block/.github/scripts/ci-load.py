@@ -12,6 +12,7 @@ import json
 import os
 import pathlib
 import re
+import select
 import signal
 import subprocess
 import sys
@@ -156,9 +157,12 @@ def main():
                 signal.pidfd_send_signal(handle, signal.SIGTERM)
                 # Flush the last row before the uploader reads the file. Never
                 # signal a reused PID and never wait indefinitely for evidence.
-                until = time.monotonic()+2
-                while time.monotonic() < until and identity(owner['pid']) == owner['start']:
-                    time.sleep(0.05)
+                # The pidfd turns readable when the sampler exits; one still
+                # alive after 2 s leaves load.incomplete beside its rows.
+                if not select.select([handle], [], [], 2)[0]:
+                    note = args.output.with_suffix('.incomplete')
+                    note.write_text('the sampler did not exit within 2 s of SIGTERM; its last rows may be missing\n')
+                    print('load evidence incomplete: '+str(note), file=sys.stderr)
         except ProcessLookupError:
             pass
         except FileNotFoundError:

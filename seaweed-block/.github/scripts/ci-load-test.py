@@ -37,9 +37,34 @@ class LoadTest(unittest.TestCase):
                 self.assertTrue(fields[0].endswith('+00:00'))
                 for field in fields[1:]:
                     json.loads(field)
-            before = output.read_bytes()
-            time.sleep(0.1)
-            self.assertEqual(output.read_bytes(), before)
+            # The sampler exited: its pid is gone, and no incomplete note.
+            pid = json.loads(output.with_suffix('.pid.json').read_text())['pid']
+            self.assertFalse(pathlib.Path(f'/proc/{pid}').exists() and
+                             pathlib.Path(f'/proc/{pid}/stat').read_text().split(')')[1].split()[0] != 'Z')
+            self.assertFalse(output.with_suffix('.incomplete').exists())
+
+    @unittest.skipUnless(sys.platform == 'linux', 'real /proc lifecycle is Linux-only')
+    def test_stop_records_a_sampler_that_does_not_exit(self):
+        with tempfile.TemporaryDirectory() as name:
+            output = pathlib.Path(name)/'load.tsv'
+            ready = pathlib.Path(name)/'ready'
+            stubborn = subprocess.Popen([sys.executable, '-c',
+                'import pathlib,signal,sys,time; signal.signal(signal.SIGTERM, signal.SIG_IGN); '
+                'pathlib.Path(sys.argv[1]).touch(); time.sleep(30)', str(ready)])
+            try:
+                while not ready.exists():
+                    time.sleep(0.01)
+                output.with_suffix('.pid.json').write_text(json.dumps(dict(pid=stubborn.pid, start=load.identity(stubborn.pid))))
+                began = time.monotonic()
+                done = subprocess.run([sys.executable, '-I', str(pathlib.Path(__file__).with_name('ci-load.py')), 'stop', str(output)],
+                                      capture_output=True, text=True, timeout=10)
+                self.assertEqual(done.returncode, 0)
+                self.assertLess(time.monotonic()-began, 5)
+                self.assertIn('did not exit', output.with_suffix('.incomplete').read_text())
+                self.assertIn('load evidence incomplete', done.stderr)
+            finally:
+                stubborn.kill()
+                stubborn.wait()
 
     def test_cpu_and_disk_interval_not_since_boot(self):
         # CPU: 100 ticks, 10 iowait, 5 stolen. guest ticks are already in user.
