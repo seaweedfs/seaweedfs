@@ -329,6 +329,15 @@ func (v *Volume) CommitCompact() error {
 	v.keepLastModifiedTsOnLoad = v.lastModifiedTsSeconds != 0 && !v.lastWriteDeleted
 	e := v.load(true, false, v.needleMapKind, 0, v.Version())
 	v.keepLastModifiedTsOnLoad = false
+	// A read-only volume reloads into a sorted map, so the compacted map and
+	// its .cpldb go unused; a later compaction would reopen that .cpldb.
+	if v.tmpNm != nil {
+		v.tmpNm.Close()
+		v.tmpNm = nil
+		if err := os.RemoveAll(v.FileName(".cpldb")); err != nil {
+			glog.V(0).Infof("remove %s: %v", v.FileName(".cpldb"), err)
+		}
+	}
 	if e != nil {
 		return e
 	}

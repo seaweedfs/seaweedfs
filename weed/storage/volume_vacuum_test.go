@@ -1110,3 +1110,73 @@ func TestCompactByIndexChecksTtlVolume(t *testing.T) {
 		}
 	}
 }
+
+// A read-only volume reloads into a sorted map after its compaction, so the
+// compacted map goes unused: it must not stay in memory, and its .cpldb must
+// not seed the leveldb map of a later compaction with needles deleted since.
+func TestCommitCompactReadOnlyDropsTmpNeedleMap(t *testing.T) {
+	for _, kind := range []NeedleMapKind{NeedleMapInMemory, NeedleMapLevelDb} {
+		t.Run(fmt.Sprint(kind), func(t *testing.T) {
+			dir := t.TempDir()
+			store := newSingleDirStore(t, dir)
+			defer store.Close()
+			const vid = needle.VolumeId(5)
+			v, err := NewVolume(dir, dir, "", vid, kind, &super_block.ReplicaPlacement{}, &needle.TTL{}, 0, needle.GetCurrentVersion(), 0, 0)
+			if err != nil {
+				t.Fatalf("volume creation: %v", err)
+			}
+			store.Locations[0].SetVolume(vid, v)
+			var needles []*needle.Needle
+			for i := uint64(1); i <= 6; i++ {
+				n := newRandomNeedle(i)
+				if _, err := store.WriteVolumeNeedle(vid, n, true, false); err != nil {
+					t.Fatalf("write needle %d: %v", i, err)
+				}
+				needles = append(needles, n)
+			}
+			compact := func() {
+				t.Helper()
+				if err := store.CompactVolume(vid, 0, 0, nil); err != nil {
+					t.Fatalf("compact: %v", err)
+				}
+				if _, _, err := store.CommitCompactVolume(vid); err != nil {
+					t.Fatalf("commit: %v", err)
+				}
+			}
+			deleteNeedle := func(n *needle.Needle) {
+				t.Helper()
+				if _, err := store.DeleteVolumeNeedle(vid, n, false); err != nil {
+					t.Fatalf("delete needle %d: %v", n.Id, err)
+				}
+			}
+
+			if err := store.MarkVolumeReadonly(vid, true, false); err != nil {
+				t.Fatalf("mark readonly: %v", err)
+			}
+			deleteNeedle(needles[0])
+			compact()
+			if v.tmpNm != nil {
+				t.Fatalf("the compacted map of a read-only volume is still held: %T", v.tmpNm)
+			}
+			if _, err := os.Stat(v.FileName(".cpldb")); !os.IsNotExist(err) {
+				t.Fatalf(".cpldb left after a read-only commit: %v", err)
+			}
+
+			deleteNeedle(needles[1])
+			if err := store.MarkVolumeWritable(vid); err != nil {
+				t.Fatalf("mark writable: %v", err)
+			}
+			deleteNeedle(needles[2])
+			compact()
+			for i, n := range needles {
+				_, err := store.ReadVolumeNeedle(vid, newEmptyNeedle(uint64(n.Id)), nil, nil)
+				if i < 3 && !errors.Is(err, ErrorNotFound) {
+					t.Fatalf("deleted needle %d: got %v, want not found", n.Id, err)
+				}
+				if i >= 3 && err != nil {
+					t.Fatalf("read needle %d: %v", n.Id, err)
+				}
+			}
+		})
+	}
+}
