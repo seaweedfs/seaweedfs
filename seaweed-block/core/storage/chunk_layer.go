@@ -232,6 +232,16 @@ type chunkLayerImpl struct {
 	// shadow is the chunk record driven beside the maps above (set at
 	// attach, before the hooks publish; nil only in a layer built by hand).
 	shadow *chunkRecordShadow
+	// pass is the upgrade compare pass when the store needs one (nil: none);
+	// passStatus is the state reported without one; passErr latches a pass
+	// that stopped on an error; passHurry hurries it once a request waits.
+	// pass, passStatus and passErr are guarded by stMu.
+	pass       *upgradePass
+	passStatus UpgradePassStatus
+	passErr    error
+	passHurry  sync.Once
+	// passSuperseded counts chunks written during their own compare.
+	passSuperseded atomic.Uint64
 	// testShadowCheck receives each barrier's misses and extra record
 	// candidates; set, it also makes the barrier collect the extras.
 	testShadowCheck func(miss, extra []uint64)
@@ -378,7 +388,10 @@ func attachChunkLayerImpl(s *WALStore, remote chunkRemote, cfg chunkLayerConfig)
 		l.cancel()
 		return nil, err
 	}
+	upgradedNow := false
 	if chunkV11Format {
+		marked, _ := s.ChunkStateMarker()
+		upgradedNow = !marked
 		l.shadow, err = l.openChunkRecordV11()
 	} else {
 		l.shadow, err = newChunkRecordShadow(l)
@@ -386,6 +399,10 @@ func attachChunkLayerImpl(s *WALStore, remote chunkRemote, cfg chunkLayerConfig)
 	if err != nil {
 		l.cancel()
 		return nil, err
+	}
+	if err := l.prepareUpgradePass(upgradedNow); err != nil {
+		l.cancel()
+		return nil, fmt.Errorf("storage: chunk layer attach: upgrade compare pass: %w", err)
 	}
 	hooks := &chunkHooks{sink: l, closer: l.Close, mutated: l.noteMutation, recovered: l.noteAllMutated}
 
@@ -403,9 +420,13 @@ func attachChunkLayerImpl(s *WALStore, remote chunkRemote, cfg chunkLayerConfig)
 		return nil, err
 	}
 	if sh := l.shadow; sh != nil && sh.v11 {
+		if h := dueLoopStartTestHook; h != nil {
+			h()
+		}
 		l.wg.Add(1)
 		go l.writeDueLoop(l.ctx, sh)
 	}
+	l.runUpgradePass()
 	// Every later drain reaches OnExtentWrite: release a held drain.
 	s.drainHeld.Store(false)
 	if s.flusher != nil {
@@ -1128,6 +1149,11 @@ func (l *chunkLayerImpl) captureLocked(ctx context.Context, detach bool) (res ch
 		return chunkCutResult{}, err
 	}
 	defer done()
+	// A cut seals and publishes: refused while the upgrade compare pass has
+	// not ended (every chunk's hash must be known), typed, with its progress.
+	if err := l.admitUpgradePass(); err != nil {
+		return chunkCutResult{}, err
+	}
 	l.startCutStatus()
 	defer l.clearCutStatus()
 	start := time.Now()
@@ -2390,6 +2416,7 @@ func (l *chunkLayerImpl) Stats() chunkLayerStats {
 		current := *l.currentCut
 		out.CurrentCut = &current
 	}
+	out.UpgradePass = l.upgradePassStatusLocked()
 	out.Hydration.WorkerLimit = l.cfg.HydrationWorkers
 	out.Hydration.QueueDepth = l.cfg.HydrationQueueDepth
 	for _, f := range l.hydration {

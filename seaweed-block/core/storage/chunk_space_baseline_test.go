@@ -66,6 +66,7 @@ func (r ownedHeadRemote) CASHeadDelta(ctx context.Context, e chunkHeadVersion, n
 // fake's own HEAD exists before the first reading; the layer's copy has its
 // own keys (ownedHeadRemote).
 func heldPerChunk(t *testing.T, chunks uint64, chunkBlocks int, owner string) float64 {
+	withoutUpgradePass(t) // the upgrade's own state, or a measurement the pass only slows
 	t.Helper()
 	f := newFakeChunkRemote()
 	f.mu.Lock()
