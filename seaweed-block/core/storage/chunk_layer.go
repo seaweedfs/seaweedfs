@@ -513,8 +513,11 @@ func (l *chunkLayerImpl) touchRefChangedLocked() {
 }
 
 // resolveTouchFilled touches every clean fill if a recovery asked for it.
-// The caller holds neither stMu nor WALStore.mu.
-func (l *chunkLayerImpl) resolveTouchFilled() {
+// The caller holds neither stMu nor WALStore.mu. byCapture is true only on
+// the capturing goroutine: the pause accounting (paused, pauseOps) is its
+// own, so a reader's work (status, pre-copy, the shadow) is never charged to
+// a cut nor touches those fields.
+func (l *chunkLayerImpl) resolveTouchFilled(byCapture bool) {
 	if !l.touchFilled.Swap(false) {
 		return
 	}
@@ -524,14 +527,19 @@ func (l *chunkLayerImpl) resolveTouchFilled() {
 		filled = append(filled, idx)
 	}
 	l.stMu.Unlock()
-	l.pauseOp(len(filled))
+	if byCapture {
+		l.pauseOp(len(filled))
+	}
 	l.touch(filled...)
 }
 
 // newTouchedSet allocates a touched set (its words and summary: size
-// dependent, counted if the guest is paused).
-func (l *chunkLayerImpl) newTouchedSet() *candidateSet {
-	l.pauseOp(int(l.numChunks/64) + 1)
+// dependent, counted as pause work when the capturing goroutine allocates it
+// while the guest is paused).
+func (l *chunkLayerImpl) newTouchedSet(byCapture bool) *candidateSet {
+	if byCapture {
+		l.pauseOp(int(l.numChunks/64) + 1)
+	}
 	return newCandidateSet(l.numChunks)
 }
 
@@ -628,7 +636,7 @@ func (l *chunkLayerImpl) touch(chunks ...uint64) {
 		return
 	}
 	l.unkMu.Lock()
-	set := l.touchedLocked()
+	set := l.touchedLocked(false) // any goroutine
 	for _, c := range chunks {
 		if c < l.numChunks {
 			set.set(c)
@@ -637,10 +645,11 @@ func (l *chunkLayerImpl) touch(chunks ...uint64) {
 	l.unkMu.Unlock()
 }
 
-// touchedLocked is the live touched set, made on first use. Caller holds unkMu.
-func (l *chunkLayerImpl) touchedLocked() *candidateSet {
+// touchedLocked is the live touched set, made on first use. Caller holds
+// unkMu; byCapture as in resolveTouchFilled.
+func (l *chunkLayerImpl) touchedLocked(byCapture bool) *candidateSet {
 	if l.touched == nil {
-		l.touched = l.newTouchedSet()
+		l.touched = l.newTouchedSet(byCapture)
 	}
 	return l.touched
 }
@@ -780,10 +789,10 @@ func (l *chunkLayerImpl) seedTouched() {
 // peekTouched lists the touched set's members, for a reader.
 func (l *chunkLayerImpl) peekTouched() []uint64 {
 	l.touchedSeed.Do(l.seedTouched)
-	l.resolveTouchFilled()
+	l.resolveTouchFilled(false)
 	l.unkMu.Lock()
 	defer l.unkMu.Unlock()
-	set := l.touchedLocked()
+	set := l.touchedLocked(false)
 	out := make([]uint64, 0, set.Len())
 	set.each(func(c uint64) { out = append(out, c) })
 	return out
@@ -795,9 +804,9 @@ func (l *chunkLayerImpl) peekTouched() []uint64 {
 func (l *chunkLayerImpl) takeTouched() *candidateSet {
 	l.unkMu.Lock()
 	defer l.unkMu.Unlock()
-	taken := l.touchedLocked()
+	taken := l.touchedLocked(true)
 	if l.touchedSpare == nil {
-		l.touchedSpare = l.newTouchedSet() // only if prepareTouched was skipped
+		l.touchedSpare = l.newTouchedSet(true) // only if prepareTouched was skipped
 	}
 	l.touched, l.touchedSpare = l.touchedSpare, nil
 	return taken
@@ -808,11 +817,11 @@ func (l *chunkLayerImpl) takeTouched() *candidateSet {
 // and the cleared spare the barrier swaps in. The barrier then only swaps.
 func (l *chunkLayerImpl) prepareTouched() {
 	l.touchedSeed.Do(l.seedTouched)
-	l.resolveTouchFilled()
+	l.resolveTouchFilled(true)
 	l.unkMu.Lock()
-	l.touchedLocked()
+	l.touchedLocked(true)
 	if l.touchedSpare == nil {
-		l.touchedSpare = l.newTouchedSet()
+		l.touchedSpare = l.newTouchedSet(true)
 	}
 	l.unkMu.Unlock()
 }

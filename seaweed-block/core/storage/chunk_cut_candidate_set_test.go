@@ -93,6 +93,50 @@ func TestARecoveryJustBeforeTheBarrierIsJudgedAfterThePause(t *testing.T) {
 	}
 }
 
+// A reader of the candidates (status, pre-copy, the shadow) running beside
+// cuts and recoveries never charges its work to a cut's pause nor touches the
+// capture's pause accounting: run with -race, the schedule (a reader that
+// can consume a recovery's request while a cut enters its barrier) has no
+// race, and every cut's pause does no per-candidate work.
+func TestAReaderBesideCutsAndRecoveriesIsNotChargedToThePause(t *testing.T) {
+	_, l, _ := filledFreshVolume(t)
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			_ = l.captureCandidates() // the readers' path: peekTouched, resolveTouchFilled
+		}
+	}()
+	defer func() {
+		close(stop)
+		select {
+		case <-done:
+		case <-time.After(ctLocalBound):
+			t.Error("the reader did not stop")
+		}
+	}()
+	for i := 0; i < 20; i++ {
+		l.noteAllMutated() // a recovery the reader may consume first
+		if i%2 == 1 {
+			l.testBeforeBarrierLockHook = func() { l.noteAllMutated() } // or one just before the barrier
+		}
+		r, err := l.Cut(ctTimeout(t))
+		l.testBeforeBarrierLockHook = nil
+		if err != nil {
+			t.Fatal(err)
+		}
+		if r.Stats.PauseCandidateOps != 0 {
+			t.Fatalf("cut %d: %d per-candidate operations charged to the pause beside a reader", i, r.Stats.PauseCandidateOps)
+		}
+	}
+}
+
 // A fill whose fetch outlives a same-open recovery installs HEAD's bytes but
 // no clean mark (the recovery moved the chunk's version), so the chunk is a
 // candidate again, as the full scan says; the absent-to-present install
