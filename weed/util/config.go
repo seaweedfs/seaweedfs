@@ -256,6 +256,12 @@ func deepCopyValue(v interface{}) interface{} {
 			out[i] = deepCopyValue(item)
 		}
 		return out
+	case []map[string]interface{}:
+		out := make([]map[string]interface{}, len(nested))
+		for i, item := range nested {
+			out[i] = deepCopyStringMap(item)
+		}
+		return out
 	default:
 		return v
 	}

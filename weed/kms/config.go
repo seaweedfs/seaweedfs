@@ -69,6 +69,11 @@ func (c *configAdapter) value(key string) (interface{}, bool) {
 	return c.config[match], true
 }
 
+func (c *configAdapter) Get(key string) interface{} {
+	val, _ := c.value(key)
+	return val
+}
+
 // typed reads key as a T. TOML decodes integers as int64 and JSON as float64, so a whole
 // number of either reads as an int.
 func typed[T any](c *configAdapter, key string) (T, error) {
