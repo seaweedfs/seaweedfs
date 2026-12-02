@@ -19,17 +19,6 @@ func initializeLayoutRoot(ws *storage.WALStore) error {
 	return ws.SetLayoutIdentity(hex.EncodeToString(id[:]), true)
 }
 
-// attachFormatLevel is the chunk layer's format level from the assignment's:
-// 0 (also when absent) keeps a v1.0 store on v1.0; 1 lets the attach
-// upgrade it. A higher level than this binary knows is read as 1, the
-// highest format it writes.
-func attachFormatLevel(assigned uint32) uint8 {
-	if assigned >= 1 {
-		return 1
-	}
-	return 0
-}
-
 // grantedLayoutLine carries the actual assignment accepted by the volume
 // host. The master issues a higher epoch only after its clean proof or forced
 // lease barrier; the grant is the proof, not a local clock or a HEAD read.
