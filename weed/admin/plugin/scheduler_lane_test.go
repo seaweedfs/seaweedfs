@@ -63,6 +63,7 @@ func TestKnownJobTypesInMap(t *testing.T) {
 		"erasure_coding":      LaneDefault,
 		"admin_script":        LaneDefault,
 		"iceberg_maintenance": LaneIceberg,
+		"mq_topic_table":      LaneIceberg,
 		"s3_lifecycle":        LaneLifecycle,
 	}
 	for jobType, wantLane := range expected {
