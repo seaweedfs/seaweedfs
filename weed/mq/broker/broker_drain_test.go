@@ -6,8 +6,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/seaweedfs/seaweedfs/weed/mq/pub_balancer"
 	"github.com/seaweedfs/seaweedfs/weed/mq/topic"
 	"github.com/seaweedfs/seaweedfs/weed/pb/mq_pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/schema_pb"
+	"google.golang.org/protobuf/proto"
 )
 
 func drain(t *testing.T, b *MessageQueueBroker) {
@@ -47,6 +50,48 @@ func TestDrainFlushesAndSealsThePartition(t *testing.T) {
 	if p, _, err := b.doGetOrGenLocalPartition(fenceTestTopic, fenceTestPartition, conf); err == nil {
 		p.LogBuffer.ShutdownLogBuffer()
 		t.Fatal("reloaded a sealed range")
+	}
+}
+
+// A repartition whose topic.conf save fails leaves the old ranges as they were:
+// still assigned, unsealed and taking writes.
+func TestFailedRepartitionKeepsTheOldRangesWritable(t *testing.T) {
+	f, seed := newFencingFiler(t)
+	b, address := startBroker(t, seed.currentFiler, nil)
+	electBalancer(t, b)
+	b.PubBalancer.Brokers.Set(address, pub_balancer.NewBrokerStats())
+	b.PubBalancer.OnPartitionChange = func(*schema_pb.Topic, []*mq_pb.BrokerPartitionAssignment) {}
+	ctx := context.Background()
+	if _, err := b.ConfigureTopic(ctx, &mq_pb.ConfigureTopicRequest{Topic: fenceTestTopic.ToPbTopic(), PartitionCount: 1}); err != nil {
+		t.Fatal(err)
+	}
+	old := f.topicConf(t).BrokerPartitionAssignments[0]
+	partition := topic.FromPbPartition(old.Partition)
+
+	f.mu.Lock()
+	f.failLockKey = topicConfPath
+	f.mu.Unlock()
+	if _, err := b.ConfigureTopic(ctx, &mq_pb.ConfigureTopicRequest{Topic: fenceTestTopic.ToPbTopic(), PartitionCount: 2}); err == nil {
+		t.Fatal("repartition succeeded without saving topic.conf")
+	}
+	f.mu.Lock()
+	f.failLockKey = ""
+	f.mu.Unlock()
+
+	if fence := f.entry(topic.PartitionFencePath(fenceTestTopic, partition)); fence == nil || fenceSealed(fence) {
+		t.Fatal("the range topic.conf still assigns is sealed")
+	}
+	if got := f.topicConf(t).BrokerPartitionAssignments; len(got) != 1 || !proto.Equal(got[0], old) {
+		t.Fatalf("topic.conf now %v", got)
+	}
+	b.accessLock.Lock()
+	local := b.localTopicManager.GetLocalPartition(fenceTestTopic, partition)
+	b.accessLock.Unlock()
+	if local == nil {
+		t.Fatal("the assigned range was unloaded")
+	}
+	if _, err := local.PublishWithOffset(&mq_pb.DataMessage{Key: []byte("k"), Value: []byte("v"), TsNs: time.Now().UnixNano()}); err != nil {
+		t.Fatalf("the assigned range refuses writes: %v", err)
 	}
 }
 

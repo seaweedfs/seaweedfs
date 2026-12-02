@@ -117,10 +117,9 @@ func (b *MessageQueueBroker) configureTopic(ctx context.Context, t topic.Topic, 
 		prevRetention = resp.Retention
 	}
 
-	if resp != nil && len(resp.BrokerPartitionAssignments) > 0 {
-		if cancelErr := b.assignTopicPartitionsToBrokers(ctx, request.Topic, resp.BrokerPartitionAssignments, false); cancelErr != nil {
-			glog.V(1).Infof("cancel old topic %s partitions assignments %v : %v", request.Topic, resp.BrokerPartitionAssignments, cancelErr)
-		}
+	var replaced []*mq_pb.BrokerPartitionAssignment
+	if resp != nil {
+		replaced = resp.BrokerPartitionAssignments
 	}
 	resp = &mq_pb.ConfigureTopicResponse{}
 	if b.PubBalancer.Brokers.IsEmpty() {
@@ -144,6 +143,13 @@ func (b *MessageQueueBroker) configureTopic(ctx context.Context, t topic.Topic, 
 
 	// Invalidate topic cache since we just created/updated the topic
 	b.invalidateTopicCache(t)
+
+	// drained only once topic.conf no longer names them, since a drain seals them
+	if len(replaced) > 0 {
+		if cancelErr := b.assignTopicPartitionsToBrokers(ctx, request.Topic, replaced, false); cancelErr != nil {
+			glog.Warningf("drain replaced topic %s partitions %v: %v", request.Topic, replaced, cancelErr)
+		}
+	}
 
 	b.PubBalancer.OnPartitionChange(request.Topic, resp.BrokerPartitionAssignments)
 

@@ -45,6 +45,8 @@ type fencingFiler struct {
 	dropResponses int
 	// records a mutation failure for the next transactions, as a store error does
 	failMutations int
+	// transactions on this lock key record a mutation failure, as a store error does
+	failLockKey string
 	// lookups answer from these entries, as a filer that has not caught up with the owner does
 	lagging map[string]*filer_pb.Entry
 	// lookups wait for their caller to give up, as a stalled filer does
@@ -143,8 +145,8 @@ func (f *fencingFiler) ObjectTransaction(_ context.Context, req *filer_pb.Object
 		if f.beforeApply != nil {
 			f.beforeApply()
 		}
-		if f.failMutations > 0 {
-			f.failMutations--
+		if f.failMutations > 0 || (f.failLockKey != "" && req.LockKey == f.failLockKey) {
+			f.failMutations = max(f.failMutations-1, 0)
 			resp = &filer_pb.ObjectTransactionResponse{Error: "mutation 0: store unavailable"}
 		} else {
 			resp = f.apply(req)
