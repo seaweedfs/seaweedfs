@@ -109,8 +109,11 @@ func (b *MessageQueueBroker) sealDrainedPartition(ctx context.Context, t topic.T
 			if err != nil {
 				return err
 			}
-			_, err = b.writePartitionFence(ctx, fencePath, currentFenceCondition(current), epoch, true)
-			return err
+			// judged stale by its mtime, which a renewal changes but the token does not
+			stale := &filer_pb.WriteCondition_Clause{Kind: filer_pb.WriteCondition_IF_ENTRY_EQUAL, ExpectedEntry: current}
+			if _, err = b.writePartitionFence(ctx, fencePath, stale, epoch, true); !errors.Is(err, errFenceLost) {
+				return err
+			}
 		}
 		select {
 		case <-ctx.Done():

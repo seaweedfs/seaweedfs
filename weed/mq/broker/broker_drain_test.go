@@ -9,6 +9,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/mq"
 	"github.com/seaweedfs/seaweedfs/weed/mq/pub_balancer"
 	"github.com/seaweedfs/seaweedfs/weed/mq/topic"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/mq_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/schema_pb"
 	"google.golang.org/protobuf/proto"
@@ -130,6 +131,41 @@ func TestDrainLeavesAFenceTakenOverByAFollower(t *testing.T) {
 	}
 	if got := f.entry(path); !proto.Equal(got, sealed) {
 		t.Fatalf("fence %v, want the follower's seal as it wrote it", got)
+	}
+}
+
+// A holder renewing a fence the drain read as stale keeps it: the seal requires
+// the entry as read, since a renewal moves the mtime but keeps the token.
+func TestDrainLeavesAFenceRenewedAfterItsRead(t *testing.T) {
+	f, b := newFencingFiler(t)
+	b.localTopicManager = topic.NewLocalTopicManager()
+	defer func(poll time.Duration) { drainSealPoll = poll }(drainSealPoll)
+	drainSealPoll = 10 * time.Millisecond
+	path := topic.PartitionFencePath(fenceTestTopic, fenceTestPartition)
+	f.put(path, fenceAt("127.0.0.1:19999", "1", time.Now().Add(-time.Hour).Unix(), false))
+	renewed := fenceAt("127.0.0.1:19999", "1", time.Now().Unix(), false)
+	f.beforeApply = func() {
+		if f.entries[path].Attributes.Mtime != renewed.Attributes.Mtime {
+			f.entries[path] = proto.Clone(renewed).(*filer_pb.Entry)
+		}
+	}
+
+	drained := make(chan struct{})
+	go func() {
+		defer close(drained)
+		drain(t, b)
+	}()
+	time.Sleep(200 * time.Millisecond)
+	if got := f.entry(path); fenceSealed(got) || got.Attributes.Mtime != renewed.Attributes.Mtime {
+		t.Fatalf("the drain sealed over a renewal that landed after its read: %v", got)
+	}
+
+	sealed := fenceAt("127.0.0.1:19999", "1", time.Now().Unix(), true)
+	f.put(path, sealed)
+	select {
+	case <-drained:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the drain did not see the holder's seal")
 	}
 }
 
