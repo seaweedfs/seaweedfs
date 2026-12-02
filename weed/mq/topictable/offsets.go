@@ -17,8 +17,12 @@ const OffsetsProperty = "seaweedfs.mq.offsets"
 // whose ancestry records no map holds rows of unknown offsets, which no
 // writer may add to.
 func CommittedOffsets(meta table.Metadata) (map[string]int64, error) {
+	return offsetsAsOf(meta, meta.CurrentSnapshot())
+}
+
+// offsetsAsOf is CommittedOffsets as of snapshot, nil for none.
+func offsetsAsOf(meta table.Metadata, snapshot *table.Snapshot) (map[string]int64, error) {
 	offsets := map[string]int64{}
-	snapshot := meta.CurrentSnapshot()
 	if snapshot == nil {
 		return offsets, nil
 	}

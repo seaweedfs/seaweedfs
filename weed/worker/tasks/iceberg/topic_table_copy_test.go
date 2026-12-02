@@ -928,8 +928,8 @@ func TestTopicTableChecksAgainBeforeTheTableUpdate(t *testing.T) {
 		checks := 0
 		held := func() bool { checks++; return checks < 2 }
 		_, err := (&Handler{}).copyTopicTable(context.Background(), f.client, f.topic, f.table, held)
-		if checks != 2 {
-			t.Fatalf("the lock was checked %d times, want before and after the manifests", checks)
+		if checks != 3 {
+			t.Fatalf("the lock was checked %d times, want before and after the manifests, and before the log cleanup", checks)
 		}
 		stopped(t, f, dataDir, err)
 	})
@@ -969,5 +969,106 @@ func TestTopicTableStopsAtATableThatReplacedTheTopics(t *testing.T) {
 	}
 	if snapshot := f.metadata(t).CurrentSnapshot(); snapshot != nil {
 		t.Fatalf("the replacement got snapshot %d", snapshot.SnapshotID)
+	}
+}
+
+// A run deletes the log files a commit at least a grace old holds wholly, and
+// never the leader's newest file.
+func TestTopicTableDeletesLogsAGraceOldCommitHolds(t *testing.T) {
+	f := newTopicTableFixture(t, nil)
+	p := partitionOf(gen2, 0, 4096)
+	ts := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	f.fence(p, false)
+	f.writeLog(t, p, ts, entries(0, 5, ts)...)
+	f.writeLog(t, p, ts, entries(5, 9, ts)...)
+	newest := f.writeLog(t, p, ts, entries(9, 12, ts)...)
+	logs := func() (names []string) {
+		for _, entry := range f.fs.listDir(topic.PartitionDir(f.topic, p)) {
+			if _, err := topic.ParseLogFileTime(entry.Name); err == nil {
+				names = append(names, entry.Name)
+			}
+		}
+		return names
+	}
+
+	if result := f.copy(t); !result.committed {
+		t.Fatalf("copy %+v", result)
+	}
+	if got := logs(); len(got) != 3 {
+		t.Fatalf("logs %v after a commit younger than the grace, want all 3", got)
+	}
+	conf, err := topicTableOf(context.Background(), f.client, f.topic, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cleanup := func(held func() bool) {
+		deleteCoveredLogs(context.Background(), f.client, f.topic, conf.Table, f.setup.BucketName, path.Join(f.table.Namespace, f.table.Name),
+			[]topic.Partition{p}, held, time.Now().Add(topictable.LogDeleteGrace))
+	}
+
+	// a run that lost its lock, or whose topic left the table, deletes nothing
+	cleanup(func() bool { return false })
+	f.writeConf(t, nil, nil)
+	cleanup(nil)
+	if got := logs(); len(got) != 3 {
+		t.Fatalf("logs %v after a cleanup without the lock or the table, want all 3", got)
+	}
+	f.writeConf(t, nil, conf.Table)
+	cleanup(func() bool { return true })
+	if got := logs(); !slices.Equal(got, []string{newest}) {
+		t.Fatalf("logs %v a grace after the commit, want only %s", got, newest)
+	}
+	assertEachOffsetOnce(t, f.allRows(t), map[string][]int64{topictable.PartitionName(f.topic, p): offsetsFrom(0, 9)})
+}
+
+// A run whose topic leaves the table, or whose table is dropped or replaced,
+// after its cleanup started deletes no further log file: each delete checks
+// the lock, topic.conf and the table again first.
+func TestTopicTableCleanupStopsWhenTheTableMovesAway(t *testing.T) {
+	for name, move := range map[string]func(*testing.T, *topicTableFixture){
+		"detached": func(t *testing.T, f *topicTableFixture) { f.writeConf(t, nil, nil) },
+		"dropped": func(t *testing.T, f *topicTableFixture) {
+			f.fs.mu.Lock()
+			delete(f.fs.entries[path.Join(s3tables.TablesPath, f.setup.BucketName, f.setup.Namespace)], f.setup.TableName)
+			f.fs.mu.Unlock()
+		},
+		"replaced": func(t *testing.T, f *topicTableFixture) { populateTable(t, f.fs, f.setup) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newTopicTableFixture(t, nil)
+			p := partitionOf(gen2, 0, 4096)
+			ts := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+			f.fence(p, false)
+			first := f.writeLog(t, p, ts, entries(0, 5, ts)...)
+			second := f.writeLog(t, p, ts, entries(5, 9, ts)...)
+			newest := f.writeLog(t, p, ts, entries(9, 12, ts)...)
+			if result := f.copy(t); !result.committed {
+				t.Fatalf("copy %+v", result)
+			}
+			conf, err := topicTableOf(context.Background(), f.client, f.topic, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			moved := false
+			f.fs.mu.Lock()
+			f.fs.beforeDelete = func(_ *fakeFilerServer, req *filer_pb.DeleteEntryRequest) {
+				if !moved && req.Name == first {
+					moved = true
+					move(t, f)
+				}
+			}
+			f.fs.mu.Unlock()
+			deleteCoveredLogs(context.Background(), f.client, f.topic, conf.Table, f.setup.BucketName, path.Join(f.table.Namespace, f.table.Name),
+				[]topic.Partition{p}, nil, time.Now().Add(topictable.LogDeleteGrace))
+			var logs []string
+			for _, entry := range f.fs.listDir(topic.PartitionDir(f.topic, p)) {
+				if _, err := topic.ParseLogFileTime(entry.Name); err == nil {
+					logs = append(logs, entry.Name)
+				}
+			}
+			if !slices.Equal(logs, []string{second, newest}) {
+				t.Fatalf("logs %v, want %s kept after the table moved away", logs, second)
+			}
+		})
 	}
 }

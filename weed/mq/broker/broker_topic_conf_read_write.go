@@ -12,6 +12,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/mq"
 	"github.com/seaweedfs/seaweedfs/weed/mq/pub_balancer"
 	"github.com/seaweedfs/seaweedfs/weed/mq/topic"
+	"github.com/seaweedfs/seaweedfs/weed/mq/topictable"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/mq_pb"
@@ -376,14 +377,17 @@ func (b *MessageQueueBroker) assignNewGenerations(t topic.Topic, conf *mq_pb.Con
 // windows no earlier than the newest stored log file, and stamps new messages after
 // the newest time the stored files record, which a leader with a slower clock would
 // otherwise stamp earlier. A partition whose stored offsets cannot be read is not served.
-func (b *MessageQueueBroker) initializePartitionOffsetFromExistingData(localPartition *topic.LocalPartition, t topic.Topic, partition topic.Partition) error {
+func (b *MessageQueueBroker) initializePartitionOffsetFromExistingData(ctx context.Context, localPartition *topic.LocalPartition, t topic.Topic, partition topic.Partition) error {
 	var earliestOffset int64
 	err := localPartition.LogBuffer.InitializeOffsetFromExistingData(func() (int64, error) {
-		r, err := b.getOffsetRangeFromChunkMetadata(context.Background(), t, partition)
+		r, err := b.getOffsetRangeFromChunkMetadata(ctx, t, partition)
 		localPartition.Fence.NoteLogFileTime(r.NewestLogFileTime())
 		localPartition.LogBuffer.LastTsNs.Store(r.NewestTsNs())
 		var highWaterMark int64
 		earliestOffset, highWaterMark = r.Bounds()
+		if err == nil {
+			earliestOffset, highWaterMark, err = b.tieredOffsetBounds(ctx, t, partition, earliestOffset, highWaterMark)
+		}
 		return highWaterMark - 1, err
 	})
 	if err != nil {
@@ -391,6 +395,18 @@ func (b *MessageQueueBroker) initializePartitionOffsetFromExistingData(localPart
 	}
 	localPartition.LogBuffer.SetLogStartOffset(earliestOffset)
 	return nil
+}
+
+// tieredOffsetBounds widens the bounds of a partition's own files by what its
+// topic's table holds: its first offset is the table's lowest, and its next
+// offset is never below the table's high-water mark.
+func (b *MessageQueueBroker) tieredOffsetBounds(ctx context.Context, t topic.Topic, partition topic.Partition, logStart, highWaterMark int64) (int64, int64, error) {
+	view, err := b.topicTableView(ctx, t, topictable.ViewRefresh)
+	if err != nil || view == nil {
+		return logStart, highWaterMark, err
+	}
+	name := topictable.PartitionName(t, partition)
+	return view.LogStart(name, logStart), max(highWaterMark, view.Mark(name)), nil
 }
 
 // getOffsetRangeFromChunkMetadata reads the offset range recorded on the partition's files.

@@ -87,11 +87,14 @@ func (b *MessageQueueBroker) retiredPartitionReader(ctx context.Context, t topic
 		return nil, fmt.Errorf("%s offsets: %w", dir, err)
 	}
 	r := &retiredReader{
-		readFromDisk: logstore.GenMergedReadFunc(b, t, partition),
+		readFromDisk: logstore.GenMergedReadFunc(b, t, partition, b.partitionTable(t, partition)),
 		chunks:       log_buffer.NewDiskChunkCache(),
 		created:      time.Now(),
 	}
 	r.logStartOffset, r.highWaterMark = stored.Bounds()
+	if r.logStartOffset, r.highWaterMark, err = b.tieredOffsetBounds(ctx, t, partition, r.logStartOffset, r.highWaterMark); err != nil {
+		return nil, fmt.Errorf("%s offsets: %w", dir, err)
+	}
 
 	b.retiredReadersMu.Lock()
 	defer b.retiredReadersMu.Unlock()
@@ -226,7 +229,11 @@ func (b *MessageQueueBroker) listRetiredPartitions(ctx context.Context, t topic.
 		if err != nil {
 			return nil, err
 		}
-		if earliest, highWaterMark := r.Bounds(); highWaterMark > earliest {
+		earliest, highWaterMark := r.Bounds()
+		if earliest, highWaterMark, err = b.tieredOffsetBounds(ctx, t, p, earliest, highWaterMark); err != nil {
+			return nil, err
+		}
+		if highWaterMark > earliest {
 			retired = append(retired, &mq_pb.RetiredPartition{Partition: p.ToPbPartition(), LogStartOffset: earliest, HighWaterMark: highWaterMark})
 		}
 	}

@@ -14,6 +14,7 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/cluster"
 	"github.com/seaweedfs/seaweedfs/weed/cluster/lock_manager"
+	"github.com/seaweedfs/seaweedfs/weed/mq/topictable"
 	"github.com/seaweedfs/seaweedfs/weed/pb/mq_pb"
 	icebergcatalog "github.com/seaweedfs/seaweedfs/weed/s3api/iceberg"
 	"github.com/seaweedfs/seaweedfs/weed/security"
@@ -84,6 +85,9 @@ type MessageQueueBroker struct {
 	// the Iceberg catalog of the table buckets topic tables live in, and the filers it reads
 	topicTables *icebergcatalog.Server
 	tableFilers icebergcatalog.FilerClient
+	// views of topic tables, made on first use from topicTables
+	tableViews     *topictable.Tables
+	tableViewsOnce sync.Once
 	// Unified topic cache for both existence and configuration
 	// Caches topic config (positive: conf != nil) and non-existence (negative: conf == nil)
 	// Eliminates 60% CPU overhead from repeated filer reads and JSON unmarshaling

@@ -28,7 +28,8 @@ var (
 	errTransactionFailed = errors.New("transaction failed")
 )
 
-// fenceTakeTimeout bounds the filer calls a fence take makes while holding accessLock.
+// fenceTakeTimeout bounds the filer calls a fence take makes while holding
+// accessLock, and again the reads of what the partition already stores.
 var fenceTakeTimeout = 10 * time.Second
 
 // newLeaderPartition takes the partition's fence for the assignment's epoch before
@@ -42,9 +43,12 @@ func (b *MessageQueueBroker) newLeaderPartition(t topic.Topic, partition topic.P
 	if err != nil {
 		return nil, fmt.Errorf("take fence of %s %s at epoch %d: %w", t, partition, epoch, err)
 	}
-	localPartition := topic.NewLocalPartition(partition, b.option.LogFlushInterval, b.genLogFlushFunc(t, partition, fence), logstore.GenMergedReadFunc(b, t, partition))
+	localPartition := topic.NewLocalPartition(partition, b.option.LogFlushInterval, b.genLogFlushFunc(t, partition, fence), logstore.GenMergedReadFunc(b, t, partition, b.partitionTable(t, partition)))
 	localPartition.Fence = fence
-	if err := b.initializePartitionOffsetFromExistingData(localPartition, t, partition); err != nil {
+	readCtx, cancelRead := context.WithTimeout(context.Background(), fenceTakeTimeout)
+	err = b.initializePartitionOffsetFromExistingData(readCtx, localPartition, t, partition)
+	cancelRead()
+	if err != nil {
 		localPartition.Shutdown()
 		return nil, err
 	}

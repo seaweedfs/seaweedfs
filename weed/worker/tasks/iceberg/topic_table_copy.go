@@ -111,6 +111,8 @@ func (h *Handler) copyTopicTable(ctx context.Context, client filer_pb.SeaweedFil
 	if err != nil {
 		return nil, fmt.Errorf("list partitions of %s: %w", t, err)
 	}
+	// what an earlier run committed goes whether or not this one commits
+	defer func() { deleteCoveredLogs(ctx, client, t, tt, bucket, tablePath, partitions, held, time.Now()) }()
 
 	w := &topicTableWriter{
 		h: h, client: client, t: t, bucket: bucket, dataPath: state.DataPath,
@@ -158,6 +160,50 @@ func (h *Handler) copyTopicTable(ctx context.Context, client filer_pb.SeaweedFil
 	})
 	done = true
 	return result, err
+}
+
+// deleteCoveredLogs deletes the log files of t's partitions that a snapshot
+// at least topictable.LogDeleteGrace older than now holds wholly, of the
+// table as it is then, and only while this run still holds the topic's lock
+// and topic.conf still names the table as tt; all three are checked again
+// before each file. A failure is only logged: the next run, or the
+// partition's leader, retries.
+func deleteCoveredLogs(ctx context.Context, client filer_pb.SeaweedFilerClient, t topic.Topic, tt *mq_pb.TopicTable, bucket, tablePath string, partitions []topic.Partition, held func() bool, now time.Time) {
+	deletable := func() (map[string]int64, error) {
+		if held != nil && !held() {
+			return nil, fmt.Errorf("lost lock %s", topictable.LockKey(t))
+		}
+		if _, err := topicTableOf(ctx, client, t, tt); err != nil {
+			return nil, err
+		}
+		state, err := loadCurrentMetadata(ctx, client, bucket, tablePath)
+		if err != nil {
+			return nil, err
+		}
+		if err := checkTopicTableOwner(state.Metadata, t, tt); err != nil {
+			return nil, err
+		}
+		return topictable.DeletableOffsets(state.Metadata, now)
+	}
+	marks, err := deletable()
+	if err != nil {
+		glog.V(1).Infof("mq topic table %s: keep its logs: %v", t, err)
+		return
+	}
+	for _, p := range partitions {
+		name := topictable.PartitionName(t, p)
+		deleted, err := topictable.DeleteCoveredLogFiles(ctx, client, t, p, marks[name], func() (int64, error) {
+			marks, err := deletable()
+			return marks[name], err
+		})
+		if len(deleted) > 0 {
+			glog.V(1).Infof("mq topic table %s: deleted %d log files of %s its table holds", t, len(deleted), p)
+		}
+		if err != nil {
+			glog.V(1).Infof("mq topic table %s: keep the rest of its logs: %v", t, err)
+			return
+		}
+	}
 }
 
 type topicTableWriter struct {
@@ -223,7 +269,8 @@ func (w *topicTableWriter) copyPartition(ctx context.Context, sealed *topictable
 	}
 
 	next, end := start, sealed.End
-	read := logstore.GenMergedReadFunc(singleFilerClient{w.client}, w.t, sealed.Partition)
+	// the copy reads the logs themselves, never what the table already holds
+	read := logstore.GenMergedReadFunc(singleFilerClient{w.client}, w.t, sealed.Partition, nil)
 	_, _, err = read(log_buffer.NewMessagePositionFromOffset(start), 0, func(entry *filer_pb.LogEntry) (bool, error) {
 		if entry.Offset >= sealed.End {
 			return true, nil
