@@ -573,11 +573,46 @@ func (c *commandVolumeBalance) planBalance(diskType types.DiskType, nodes []*Nod
 		return nil, nil, 0, volumeSizeLimitMb, false
 	}
 	idealVolumeRatio = float64(selectedVolumeCount) / volumeCapacities
+	if c.byDiskUsage {
+		idealVolumeRatio = idealRatioOfReceivingServers(diskType, nodesWithCapacity, capacityFunc, selectedVolumeCount, volumeCapacities)
+	}
 
 	if c.commandEnv != nil && c.commandEnv.verbose {
 		fmt.Fprintf(os.Stdout, "selected nodes %d, volumes:%d, cap:%d, idealVolumeRatio %f\n", len(nodesWithCapacity), selectedVolumeCount, int64(volumeCapacities), idealVolumeRatio*100)
 	}
 	return nodesWithCapacity, capacityFunc, idealVolumeRatio, volumeSizeLimitMb, true
+}
+
+// idealRatioOfReceivingServers is the ideal ratio of a -byDiskUsage run.
+// planBalanceMove never picks a server without a free volume slot as a target,
+// so such a server below the ideal stays there, and counting its share of the
+// capacity holds the ideal under the level the other servers can reach: the
+// targets' next ratio then exceeds it and no move is planned. These servers are
+// left out until none is below the ideal of the rest; one above it still counts,
+// as a source.
+func idealRatioOfReceivingServers(diskType types.DiskType, nodes []*Node, capacityFunc DensityFunc, usedVolumes uint64, capacity float64) float64 {
+	ideal := float64(usedVolumes) / capacity
+	leftOut := make(map[*Node]bool)
+	for {
+		changed := false
+		for _, n := range nodes {
+			if leftOut[n] || n.hasFreeVolumeSlot(diskType) {
+				continue
+			}
+			nodeCapacity, nodeUsed := capacityFunc(n.info)
+			if nodeCapacity <= 0 || balancer.DensityRatio(nodeCapacity, nodeUsed) >= ideal {
+				continue
+			}
+			leftOut[n] = true
+			usedVolumes -= nodeUsed
+			capacity -= nodeCapacity
+			changed = true
+		}
+		if !changed || capacity <= 0 {
+			return ideal
+		}
+		ideal = float64(usedVolumes) / capacity
+	}
 }
 
 // planBalanceMove selects one volume move without mutating the topology. The
