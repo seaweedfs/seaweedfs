@@ -27,3 +27,32 @@ func TestPrecopyRateSampleAtTheClocksResolution(t *testing.T) {
 		t.Fatalf("the clock floor %s is outside any clock's resolution", precopyPayloadClockFloor)
 	}
 }
+
+// The payload time sums several intervals (staging, the copy, the upload).
+// Three intervals that each ended below the clock's resolution read zero
+// although together they took up to three ticks: the rate divides by three
+// ticks, never one, so it stays a lower bound. An interval longer than a
+// tick counts as measured.
+func TestPrecopyRateFloorsEachPayloadInterval(t *testing.T) {
+	const bytes = 1 << 20
+	var st chunkCutStats
+	st.CASNs, st.CASResult, st.UploadedBytes = 5, "ok", bytes
+	for i := 0; i < 3; i++ {
+		st.addPayload(0) // a sub-tick interval, read as zero
+	}
+	l := &chunkLayerImpl{}
+	l.samplePrecopy(st, 1000)
+	if most := bytes / (3 * precopyPayloadClockFloor).Seconds(); l.precopySamples[0].rate > most+1 {
+		t.Fatalf("three sub-tick intervals gave rate %.0f B/s, want at most %.0f (bytes over three ticks)", l.precopySamples[0].rate, most)
+	}
+	var measured chunkCutStats
+	measured.CASNs, measured.CASResult, measured.UploadedBytes = 5, "ok", bytes
+	measured.addPayload(int64(5 * time.Millisecond))
+	l.samplePrecopy(measured, 1000)
+	if want := bytes / (5 * time.Millisecond).Seconds(); l.precopySamples[1].rate < want-1 || l.precopySamples[1].rate > want+1 {
+		t.Fatalf("a measured 5 ms interval gave rate %.0f B/s, want %.0f", l.precopySamples[1].rate, want)
+	}
+	if measured.PayloadNs != int64(5*time.Millisecond) || st.PayloadNs != 0 {
+		t.Fatalf("the reported payload time changed: %d and %d", measured.PayloadNs, st.PayloadNs)
+	}
+}

@@ -1150,7 +1150,7 @@ func (l *chunkLayerImpl) captureLocked(ctx context.Context, detach bool) (res ch
 	if !guestFrozen {
 		staged, err = l.stage(ctx, &st, spill.bytes)
 	}
-	st.PayloadNs += time.Since(stageStart).Nanoseconds()
+	st.addPayload(time.Since(stageStart).Nanoseconds())
 	if err != nil {
 		return chunkCutResult{}, err
 	}
@@ -1334,7 +1334,7 @@ func (l *chunkLayerImpl) captureLocked(ctx context.Context, detach bool) (res ch
 
 	st.CopyNs = time.Since(copyStart).Nanoseconds()
 	if st.UploadedBytes > bytesBeforeCopy {
-		st.PayloadNs += st.CopyNs
+		st.addPayload(st.CopyNs)
 	} else {
 		st.NonPayloadCopyNs += st.CopyNs
 	}
@@ -1417,7 +1417,7 @@ func (l *chunkLayerImpl) captureLocked(ctx context.Context, detach bool) (res ch
 		return chunkCutResult{}, fmt.Errorf("storage: capture upload: %w", errors.Join(errChunkRemoteUnavailable, errCutUpload, err))
 	}
 	if len(uploads) > 0 {
-		st.PayloadNs += time.Since(payloadStart).Nanoseconds()
+		st.addPayload(time.Since(payloadStart).Nanoseconds())
 	}
 	prepareStart = time.Now()
 	for _, u := range uploads {
