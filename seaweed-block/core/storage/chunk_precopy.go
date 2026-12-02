@@ -448,6 +448,11 @@ func precopyFixedPartsFromSample(s precopySample) PrecopyFixedParts {
 	return p
 }
 
+// precopyPayloadClockFloor is the least payload time a rate sample divides
+// by: the coarsest clock resolution a host may have (Windows ticks about
+// every 0.5 ms). It lowers the rate of an upload measured faster than that.
+const precopyPayloadClockFloor = time.Millisecond
+
 func (l *chunkLayerImpl) samplePrecopy(st chunkCutStats, fixedNs int64) {
 	// A no-op root read is not a measurement of final CAS + confirmation.
 	if st.CASNs <= 0 {
@@ -460,8 +465,11 @@ func (l *chunkLayerImpl) samplePrecopy(st chunkCutStats, fixedNs int64) {
 	}
 	s := precopySample{at: time.Now(), fixed: time.Duration(max(int64(1), fixedNs))}
 	s.parts = precopyFixedParts(st, s.fixed)
-	if st.UploadedBytes > 0 && st.PayloadNs > 0 {
-		s.rate = float64(st.UploadedBytes) / time.Duration(st.PayloadNs).Seconds()
+	if st.UploadedBytes > 0 {
+		// An upload can also end below the clock's resolution (its payload
+		// time reads zero): its rate is taken at the resolution, a lower
+		// bound, so a fast round is never a missing or an infinite sample.
+		s.rate = float64(st.UploadedBytes) / max(time.Duration(st.PayloadNs), precopyPayloadClockFloor).Seconds()
 	}
 	l.precopySamples = append(l.precopySamples, s)
 	if len(l.precopySamples) > 32 {
