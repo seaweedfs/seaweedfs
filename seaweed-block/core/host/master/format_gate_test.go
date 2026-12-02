@@ -904,6 +904,9 @@ func TestTheLastReadLevelIsKeptInOrderAndFailsClosed(t *testing.T) {
 	if _, err := r.ws.RenewWorkspaceLease(r.ctx, leaseID); err != nil {
 		t.Fatal(err)
 	}
+	// node-b's earlier level-0 process entry goes, so its next report (level
+	// 1) is a change that must be written.
+	r.m.reads.forget("node-b")
 	failed := errors.New("injected node record write failure")
 	nodes.SetPersistHookForTest(func() error { return failed })
 	if err := r.fgHeartbeat("node-b", 1); err != nil {
