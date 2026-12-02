@@ -653,3 +653,42 @@ func TestShadowCommitAfterAChunkLandedSinceItsScratchCaptureIsSkipped(t *testing
 		t.Fatalf("after the publish: %s, want U (a candidate for the next cut)", k)
 	}
 }
+
+// The model's premise "every record state change moves the chunk version"
+// holds on v1.1 only: there an extent write never lands an absent chunk
+// (the write's own event carries the store's bits), so completing a written
+// chunk's local bits through the flusher leaves its kind and version as they
+// were. On v1.0 the same extent writes land it (P to U) with no version
+// change: the case the Commit guard covers.
+func TestShadowExtentWritesLandAnAbsentChunkOnlyOnV10(t *testing.T) {
+	for _, v11 := range []bool{true, false} {
+		t.Run(map[bool]string{true: "v1.1", false: "v1.0"}[v11], func(t *testing.T) {
+			if v11 {
+				withV11Format(t)
+			}
+			s, l, _ := lazyFreshVolume(t)
+			const idx = 3
+			lsn, err := s.Write(idx*ctChunkBlocks+1, makeBlock(ctBlockSize, 0xD4))
+			if err != nil {
+				t.Fatal(err)
+			}
+			kind, version := shadowKind(l, idx), l.chunkVersion(idx)
+			if kind != chunkkernel.Partial {
+				t.Fatalf("setup: the written absent chunk is %s, want P", kind)
+			}
+			for b := uint64(0); b < ctChunkBlocks; b++ {
+				l.OnExtentWrite(idx*ctChunkBlocks+b, lsn) // the flusher's extent writes complete the local bits
+			}
+			after, v := shadowKind(l, idx), l.chunkVersion(idx)
+			switch {
+			case v11 && (after != kind || v != version):
+				t.Fatalf("v1.1: extent writes moved the record %s->%s (version %d->%d): an extent write must not land a chunk", kind, after, version, v)
+			case !v11 && (after != chunkkernel.Unknown || v != version):
+				t.Fatalf("v1.0 control: %s at version %d, want U at the same version %d (landed)", after, v, version)
+			}
+			if n := shadowDefects(l); n != 0 {
+				t.Fatalf("%d shell events refused", n)
+			}
+		})
+	}
+}
