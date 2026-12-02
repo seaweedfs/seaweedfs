@@ -13,7 +13,7 @@ type SqlGenPostgresFlat struct {
 	SqlGenPostgres
 }
 
-const DefaultFlatCreateTableQuery = `CREATE TABLE IF NOT EXISTS "%s" (path TEXT COLLATE "C" PRIMARY KEY, directory TEXT COLLATE "C" NOT NULL, name TEXT COLLATE "C" NOT NULL, meta bytea)`
+const DefaultFlatCreateTableQuery = `CREATE TABLE IF NOT EXISTS "%s" (path TEXT COLLATE "C" PRIMARY KEY, directory TEXT NOT NULL, name TEXT NOT NULL, meta bytea)`
 
 // DefaultFlatUpsertQuery takes $1 path, $2 directory, $3 name and $4 meta.
 const DefaultFlatUpsertQuery = `INSERT INTO "%s" (path,directory,name,meta) VALUES($1,$2,$3,$4) ON CONFLICT (path) DO UPDATE SET meta=EXCLUDED.meta`
