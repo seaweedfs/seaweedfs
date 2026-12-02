@@ -20,8 +20,8 @@ const (
 	// format level (its heartbeat's reads_level is below it), so the master
 	// refuses it and gives it no work.
 	ReasonBinaryTooOld = "BINARY_TOO_OLD"
-	// ReasonFormatHostsTooOld: the format finalize was refused because a host
-	// that holds a volume or has reported does not read the new level.
+	// ReasonFormatHostsTooOld: the format finalize was refused because a
+	// process that holds a volume reports that it reads below the new level.
 	ReasonFormatHostsTooOld = "FORMAT_HOSTS_TOO_OLD"
 	// ReasonHostHoldsWork: a host retire was refused because the host still
 	// holds a lease or an assignment for a volume.
@@ -67,6 +67,10 @@ func ReasonDetail(err error) (string, map[string]string) {
 // HostMetadataPrefix keys one refused host in a reason's metadata:
 // "host.<server id>" maps to what that host reported.
 const HostMetadataPrefix = "host."
+
+// UnconfirmedMetadataPrefix keys one host a format finalize could not
+// confirm and did not block on: "unconfirmed.<server id>" maps to why.
+const UnconfirmedMetadataPrefix = "unconfirmed."
 
 // VolumeMetadataPrefix keys one volume in a reason's metadata:
 // "volume.<volume id>" maps to the host that holds it.

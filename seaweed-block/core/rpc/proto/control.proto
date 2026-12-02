@@ -122,9 +122,9 @@ service LifecycleService {
     // FinalizeFormat raises the cluster's format level to 1 (the v1.1
     // format), durably and one-way: a v1.0.x master refuses the store from
     // then on, and holders may upgrade. Refused (FAILED_PRECONDITION, reason
-    // FORMAT_HOSTS_TOO_OLD) while a host that holds a placement, a lease or an
-    // assignment, or that has reported, does not read level 1 (an idle host
-    // with no report does not block); the refusal names each one.
+    // FORMAT_HOSTS_TOO_OLD) only while a live report of a process that holds
+    // a volume reads below level 1; the refusal names each one. Hosts it
+    // cannot confirm are answered in unconfirmed and do not block.
     // At level 1 it succeeds without writing.
     rpc FinalizeFormat(FinalizeFormatRequest) returns (FinalizeFormatResponse);
     // FormatLevel reads the cluster's format level (0 or 1), read-only: what a
@@ -147,6 +147,16 @@ message FinalizeFormatRequest {
 message FinalizeFormatResponse {
     uint32 format_level = 1;
     bool already = 2; // the cluster was already at this level: nothing written
+    // Hosts the finalize could not confirm and did not block on: a held
+    // volume with no live report, a host with no report, an old process that
+    // holds no volume. The grant gate refuses an old binary at grant.
+    repeated FormatHostNote unconfirmed = 3;
+}
+
+// FormatHostNote is one host the format finalize could not confirm.
+message FormatHostNote {
+    string server_id = 1;
+    string detail = 2;
 }
 
 message RetireHostRequest {
@@ -196,9 +206,8 @@ message HeartbeatReport {
     // reads_level is the highest cluster format level the reporting
     // binary reads: 1 for a binary that reads the v1.1 format. A v1.0.x
     // binary sends none (0). The master finalizes the cluster's format only
-    // when every host with work or a report reads at least the new level; it
-    // grants work only to a holder whose own report reads the current one, and
-    // places,
+    // when no process holding a volume reports a lower level; it grants work
+    // only to a holder whose own report reads the current one, and places,
     // moves and fails volumes over only to hosts that read the current one.
     uint32 reads_level = 10;
 }

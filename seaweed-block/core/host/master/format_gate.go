@@ -32,10 +32,6 @@ type readsLevels struct {
 	window time.Duration
 	now    func() time.Time
 	procs  map[string]map[string]procLevel // server -> volume -> report
-	// last: each server's level when it last reported (the lowest of its live
-	// processes then), kept when its entries leave the freshness window; a
-	// retire forgets it. The node record keeps it across restarts.
-	last map[string]uint32
 }
 
 type procLevel struct {
@@ -45,7 +41,7 @@ type procLevel struct {
 }
 
 func newReadsLevels(window time.Duration) *readsLevels {
-	return &readsLevels{window: window, now: time.Now, procs: map[string]map[string]procLevel{}, last: map[string]uint32{}}
+	return &readsLevels{window: window, now: time.Now, procs: map[string]map[string]procLevel{}}
 }
 
 // note records the level the process holding volume (on server) reported.
@@ -58,63 +54,11 @@ func (r *readsLevels) note(server, volume, process string, level uint32) {
 	r.procs[server][volume] = procLevel{level: level, process: process, seen: r.now()}
 }
 
-// servers lists every server with a last reported level, sorted.
-func (r *readsLevels) servers() []string {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	out := make([]string, 0, len(r.last))
-	for s := range r.last {
-		out = append(out, s)
-	}
-	sort.Strings(out)
-	return out
-}
-
-// settle records server's last level: the lowest of its live processes now.
-func (r *readsLevels) settle(server string, served map[string]bool) (uint32, bool) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	var low uint32
-	found := false
-	for _, e := range r.liveLocked(server, served) {
-		if !found || e.level < low {
-			low, found = e.level, true
-		}
-	}
-	if found {
-		r.last[server] = low
-	}
-	return low, found
-}
-
-// lastOf is server's last reported level since this master started.
-func (r *readsLevels) lastOf(server string) (uint32, bool) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	l, ok := r.last[server]
-	return l, ok
-}
-
-// belowExcept is below for the volumes not in except.
-func (r *readsLevels) belowExcept(server string, level uint32, served, except map[string]bool) []string {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	var out []string
-	for v, e := range r.liveLocked(server, served) {
-		if !except[v] && e.level < level {
-			out = append(out, fmt.Sprintf("process %s of %s (reads level %d)", e.process, v, e.level))
-		}
-	}
-	sort.Strings(out)
-	return out
-}
-
 // forget drops every entry of server (a retired host).
 func (r *readsLevels) forget(server string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	delete(r.procs, server)
-	delete(r.last, server)
 }
 
 // liveLocked returns server's entries that still count: every entry of a
@@ -151,6 +95,33 @@ func (r *readsLevels) of(server string, served map[string]bool) (uint32, bool) {
 		}
 	}
 	return low, found
+}
+
+// belowUnserved names server's live entries below level for volumes it does
+// not serve, sorted, each as "process P of volume (reads level N)".
+func (r *readsLevels) belowUnserved(server string, level uint32, served map[string]bool) []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var out []string
+	for v, e := range r.liveLocked(server, served) {
+		if !served[v] && e.level < level {
+			out = append(out, fmt.Sprintf("process %s of %s (reads level %d)", e.process, v, e.level))
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// servers lists every server with a recorded report, sorted.
+func (r *readsLevels) servers() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := make([]string, 0, len(r.procs))
+	for s := range r.procs {
+		out = append(out, s)
+	}
+	sort.Strings(out)
+	return out
 }
 
 // noteHeartbeat records reads for every volume a heartbeat reports (each
@@ -369,65 +340,95 @@ func (h *Host) formatTooOldReason(server string) string {
 	return lifecycleclient.ReasonBinaryTooOld
 }
 
-// finalizeBelow judges the finalize per process: for each counted server,
-// every volume it serves needs that volume's own live report at level or
-// above ("volume v: no report", "volume v reads level 0"); a process it
-// reports for any other volume must read the level too; and an idle server
-// with no live report is judged by its last reported level ("last reported
-// level 0"). It returns each server that fails, with what failed, sorted.
-func (h *Host) finalizeBelow(servers []string, level uint32) []hostBelow {
-	var out []hostBelow
+// finalizeCheck judges the finalize at level. Only a process that holds work
+// and reports a lower level blocks it (blocking: "volume v reads level 0").
+// Every host it cannot confirm is listed, not blocking (unconfirmed): a held
+// volume with no live report, a host with no live report at all, an old
+// process that holds no volume. Safety stays with the grant gate, which
+// refuses an old binary at grant. Both lists are sorted by server.
+func (h *Host) finalizeCheck(level uint32) (blocking, unconfirmed []hostBelow) {
+	candidates := map[string]bool{}
+	for _, s := range h.reads.servers() {
+		candidates[s] = true
+	}
+	if h.lifecycle != nil {
+		for _, n := range h.lifecycle.Nodes.ListNodes() {
+			candidates[n.ServerID] = true
+		}
+		for _, p := range h.lifecycle.Placements.ListPlacements() {
+			for _, slot := range p.Slots {
+				candidates[slot.ServerID] = true
+			}
+		}
+	}
+	for _, line := range h.Publisher().PublishedAuthorityLines() {
+		if line.IssuedHost != "" {
+			candidates[line.IssuedHost] = true
+		}
+	}
+	for _, v := range h.topo.Volumes {
+		for _, slot := range v.Slots {
+			candidates[slot.ServerID] = true
+		}
+	}
+	servers := make([]string, 0, len(candidates))
+	for s := range candidates {
+		servers = append(servers, s)
+	}
+	sort.Strings(servers)
 	for _, s := range servers {
 		vols := h.volumesServedBy(s)
 		served := make(map[string]bool, len(vols))
 		for _, v := range vols {
 			served[v] = true
 		}
-		var failed []string
+		var block, note []string
 		for _, v := range vols {
 			switch reads, ok := h.reads.entry(s, v, served); {
 			case !ok:
-				failed = append(failed, fmt.Sprintf("volume %s: no report", v))
+				note = append(note, fmt.Sprintf("volume %s: no report", v))
 			case reads < level:
-				failed = append(failed, fmt.Sprintf("volume %s reads level %d", v, reads))
+				block = append(block, fmt.Sprintf("volume %s reads level %d", v, reads))
 			}
 		}
-		failed = append(failed, h.reads.belowExcept(s, level, served, served)...)
-		// An idle host with no live report is judged by its last level.
+		for _, p := range h.reads.belowUnserved(s, level, served) {
+			note = append(note, p+", holds no volume")
+		}
 		if _, live := h.reads.of(s, served); len(vols) == 0 && !live {
-			if last, known := h.lastReadsLevel(s); known && last < level {
-				failed = append(failed, fmt.Sprintf("last reported level %d", last))
-			}
+			note = append(note, "no report")
 		}
-		if h.readsLevelUnkept(s) {
-			failed = append(failed, "read level not kept durably")
+		if len(block) > 0 {
+			blocking = append(blocking, hostBelow{s, strings.Join(block, "; ")})
 		}
-		if len(failed) > 0 {
-			out = append(out, hostBelow{s, strings.Join(failed, "; ")})
+		if len(note) > 0 {
+			unconfirmed = append(unconfirmed, hostBelow{s, strings.Join(note, "; ")})
 		}
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].server < out[j].server })
-	return out
+	return blocking, unconfirmed
 }
 
-// errFormatHostsTooOld is a finalize refused for hosts (with work or a report) that do
-// not read the new level; errHostHoldsWork a retire refused for a host that
+// errFormatHostsTooOld is a finalize refused for processes that hold work and
+// report a lower level; errHostHoldsWork a retire refused for a host that
 // holds work. Both name what refused them.
-type errFormatHostsTooOld struct{ hosts []hostBelow }
+type errFormatHostsTooOld struct{ hosts, unconfirmed []hostBelow }
 
 func (e errFormatHostsTooOld) Error() string {
 	named := make([]string, len(e.hosts))
 	for i, b := range e.hosts {
 		named[i] = fmt.Sprintf("%s (%s)", b.server, b.detail)
 	}
-	return fmt.Sprintf("format finalize refused: hosts with a volume or a report do not read format level 1: %s; upgrade each one, or retire it (sw-block cluster retire-host)", strings.Join(named, ", "))
+	return fmt.Sprintf("format finalize refused: processes holding volumes report a level below 1: %s; upgrade each one, or move its volumes (sw-block ops workspace move)", strings.Join(named, ", "))
 }
 
-// metadata keys each refused host for the refusal's typed detail.
+// metadata keys each refused host, and each host not confirmed, for the
+// refusal's typed detail.
 func (e errFormatHostsTooOld) metadata() map[string]string {
-	md := make(map[string]string, len(e.hosts))
+	md := make(map[string]string, len(e.hosts)+len(e.unconfirmed))
 	for _, b := range e.hosts {
 		md[lifecycleclient.HostMetadataPrefix+b.server] = b.detail
+	}
+	for _, u := range e.unconfirmed {
+		md[lifecycleclient.UnconfirmedMetadataPrefix+u.server] = u.detail
 	}
 	return md
 }
@@ -458,121 +459,32 @@ func (e errHostHoldsWork) metadata() map[string]string {
 }
 
 // FinalizeFormat raises the cluster's format level to 1 (FormatGate:
-// Finalize; FormatGateMaster: the one durable step). It is refused while a
-// host of finalizeHosts (one that holds work or has reported) does not read
-// level 1; an idle host with no report does not block it. Otherwise, in order: the attestation envelope is written durably
-// (the level, and the fence against v1.0.x masters, in one write); the
-// publisher switches to level 1 under its locks; then the answer. At level
-// 1 it writes nothing (already).
-func (h *Host) FinalizeFormat(level uint32) (already bool, err error) {
+// Finalize; FormatGateMaster: the one durable step). It is refused only while
+// a process that holds work reports a lower level (finalizeCheck); the hosts
+// it cannot confirm are answered, not blocking. Otherwise, in order: the
+// attestation envelope is written durably (the level, and the fence against
+// v1.0.x masters, in one write); the publisher switches to level 1 under its
+// locks; then the answer. At level 1 it writes nothing (already).
+func (h *Host) FinalizeFormat(level uint32) (already bool, unconfirmed []hostBelow, err error) {
 	if level != 1 {
-		return false, fmt.Errorf("format finalize: level %d; the only level to finalize is 1", level)
+		return false, nil, fmt.Errorf("format finalize: level %d; the only level to finalize is 1", level)
 	}
 	h.finalizeMu.Lock()
 	defer h.finalizeMu.Unlock()
 	if h.formatLevel() >= 1 {
-		return true, nil
+		return true, nil, nil
 	}
-	counted := h.finalizeHosts()
-	if below := h.finalizeBelow(counted, 1); len(below) > 0 {
-		return false, errFormatHostsTooOld{hosts: below}
+	blocking, unconfirmed := h.finalizeCheck(1)
+	if len(blocking) > 0 {
+		return false, unconfirmed, errFormatHostsTooOld{hosts: blocking, unconfirmed: unconfirmed}
 	}
 	if _, err := h.attest.finalize(); err != nil {
-		return false, fmt.Errorf("format finalize: %w", err)
+		return false, unconfirmed, fmt.Errorf("format finalize: %w", err)
 	}
 	h.Publisher().FinalizeFormatLevel()
 	h.format.v.Store(1)
-	h.log.Printf("blockmaster: cluster format level finalized at 1 (%d hosts with work or a report read it)", len(counted))
-	return false, nil
-}
-
-// recordReadsLevel keeps server's last reported level after a heartbeat: in
-// memory, and on its node record when it changed, so an idle host is judged
-// by it across restarts. Settling and writing happen under readsKeepMu, so
-// two heartbeats cannot leave the older level on disk. A failed write fails
-// closed without refusing anything: the host is marked unkept (the finalize
-// refuses it, its status shows read_level_not_kept) until a later write
-// succeeds; the error is returned for the log.
-func (h *Host) recordReadsLevel(server string) error {
-	h.readsKeepMu.Lock()
-	defer h.readsKeepMu.Unlock()
-	level, ok := h.reads.settle(server, h.servedBy(server))
-	if !ok || h.lifecycle == nil {
-		return nil
-	}
-	if hook := h.testAfterReadsSettle; hook != nil {
-		hook()
-	}
-	if _, err := h.lifecycle.Nodes.RecordReadsLevel(server, level); err != nil {
-		if h.readsUnkept == nil {
-			h.readsUnkept = map[string]bool{}
-		}
-		h.readsUnkept[server] = true
-		return fmt.Errorf("node %s: keeping its read level %d: %w", server, level, err)
-	}
-	delete(h.readsUnkept, server)
-	return nil
-}
-
-// readsLevelUnkept says server's last read level failed to be kept durably.
-func (h *Host) readsLevelUnkept(server string) bool {
-	h.readsKeepMu.Lock()
-	defer h.readsKeepMu.Unlock()
-	return h.readsUnkept[server]
-}
-
-// lastReadsLevel is server's last reported level: from this master's
-// reports, else from its node record (a report before a restart).
-func (h *Host) lastReadsLevel(server string) (uint32, bool) {
-	if l, ok := h.reads.lastOf(server); ok {
-		return l, true
-	}
-	if h.lifecycle != nil {
-		if rec, ok := h.lifecycle.Nodes.GetNode(server); ok && rec.ReadsLevel != nil {
-			return *rec.ReadsLevel, true
-		}
-	}
-	return 0, false
-}
-
-// finalizeHosts are the hosts the finalize must find at the new level: every
-// host that holds a placement, a lease or an assignment, and every host with
-// a last reported level. A registered host with neither (an idle spare that
-// never reported: with one process per volume it may never) does not block
-// the finalize; if it later runs an old binary the grant gate refuses it.
-func (h *Host) finalizeHosts() []string {
-	candidates := map[string]bool{}
-	for _, s := range h.reads.servers() {
-		candidates[s] = true
-	}
-	if h.lifecycle != nil {
-		for _, n := range h.lifecycle.Nodes.ListNodes() {
-			candidates[n.ServerID] = true
-		}
-		for _, p := range h.lifecycle.Placements.ListPlacements() {
-			for _, slot := range p.Slots {
-				candidates[slot.ServerID] = true
-			}
-		}
-	}
-	for _, line := range h.Publisher().PublishedAuthorityLines() {
-		if line.IssuedHost != "" {
-			candidates[line.IssuedHost] = true
-		}
-	}
-	for _, v := range h.topo.Volumes {
-		for _, slot := range v.Slots {
-			candidates[slot.ServerID] = true
-		}
-	}
-	var out []string
-	for s := range candidates {
-		if _, known := h.lastReadsLevel(s); known || h.readsLevelUnkept(s) || len(h.volumesServedBy(s)) > 0 {
-			out = append(out, s)
-		}
-	}
-	sort.Strings(out)
-	return out
+	h.log.Printf("blockmaster: cluster format level finalized at 1 (%d hosts unconfirmed, not blocking)", len(unconfirmed))
+	return false, unconfirmed, nil
 }
 
 // RetireHost removes server from the node inventory, so it no longer counts
@@ -608,7 +520,7 @@ func (s *services) FinalizeFormat(ctx context.Context, req *control.FinalizeForm
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	already, err := s.host.FinalizeFormat(req.GetLevel())
+	already, unconfirmed, err := s.host.FinalizeFormat(req.GetLevel())
 	var old errFormatHostsTooOld
 	switch {
 	case errors.As(err, &old):
@@ -620,7 +532,11 @@ func (s *services) FinalizeFormat(ctx context.Context, req *control.FinalizeForm
 		// is unchanged and the operator must look at the master's store.
 		return nil, status.Error(codes.Internal, err.Error())
 	}
-	return &control.FinalizeFormatResponse{FormatLevel: s.host.formatLevel(), Already: already}, nil
+	resp := &control.FinalizeFormatResponse{FormatLevel: s.host.formatLevel(), Already: already}
+	for _, u := range unconfirmed {
+		resp.Unconfirmed = append(resp.Unconfirmed, &control.FormatHostNote{ServerId: u.server, Detail: u.detail})
+	}
+	return resp, nil
 }
 
 // FormatLevel is the cluster's format level, read-only.

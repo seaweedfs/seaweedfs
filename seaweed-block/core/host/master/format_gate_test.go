@@ -11,7 +11,6 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -195,13 +194,13 @@ func reasonOf(err error) string {
 	return ""
 }
 
-// The finalize is refused, naming each one, while a host that holds work
-// (here a placement) has not reported or reads level 0, and leaves the
-// attestation file in v1.0.x's form (level 0). Once every such host reads
-// level 1 it writes the envelope (format_level 1), switches the publisher,
-// and a second finalize writes nothing. A restarted master is still at
-// level 1 (FormatGate: Finalize, FinalizeKeepsHosts, OneWay).
-func TestFinalizeFormatNeedsEveryHostWithWorkOrAReportAndIsDurable(t *testing.T) {
+// The finalize is refused, naming it, while a process holding a volume
+// reports level 0, and leaves the attestation file in v1.0.x's form (level
+// 0). Once that process reads level 1 it writes the envelope (format_level
+// 1), switches the publisher, and a second finalize writes nothing. A
+// restarted master is still at level 1 (FormatGate: Finalize,
+// FinalizeKeepsHosts, OneWay).
+func TestFinalizeFormatBlocksOnAnOldHolderAndIsDurable(t *testing.T) {
 	authDir, lcDir := upgradedStoreDir(t), t.TempDir()
 	r := newIsolationRig(t, false, authDir, lcDir)
 	file := filepath.Join(authDir, storeAttestationFile)
@@ -211,18 +210,15 @@ func TestFinalizeFormatNeedsEveryHostWithWorkOrAReportAndIsDurable(t *testing.T)
 	if err := r.fgHeartbeat("node-a", 1); err != nil {
 		t.Fatal(err)
 	}
-	// node-b holds a placement, so its read level counts.
 	r.createVolume(t, "held")
 	r.place(t, "held", "node-b")
 	for _, step := range []struct {
-		reads *uint32
+		reads uint32
 		want  string
 		md    string
-	}{{nil, "node-b (volume held: no report)", "volume held: no report"}, {ptr(uint32(0)), "volume held: no report; process 127.0.0.1:19311 of hb-node-b (reads level 0)", "volume held: no report; process 127.0.0.1:19311 of hb-node-b (reads level 0)"}} {
-		if step.reads != nil {
-			if err := r.fgHeartbeat("node-b", *step.reads); err != nil {
-				t.Fatal(err)
-			}
+	}{{0, "node-b (volume held reads level 0)", "volume held reads level 0"}} {
+		if err := r.fgProcessHeartbeat("node-b", "proc-held", "held", step.reads); err != nil {
+			t.Fatal(err)
 		}
 		_, err := finalize()
 		if status.Code(err) != codes.FailedPrecondition || reasonOf(err) != lifecycleclient.ReasonFormatHostsTooOld || !strings.Contains(status.Convert(err).Message(), step.want) {
@@ -239,15 +235,12 @@ func TestFinalizeFormatNeedsEveryHostWithWorkOrAReportAndIsDurable(t *testing.T)
 			t.Fatalf("a refused finalize wrote the envelope: %s", b)
 		}
 	}
-	if err := r.fgHeartbeat("node-b", 1); err != nil {
-		t.Fatal(err)
-	}
 	if err := r.fgProcessHeartbeat("node-b", "proc-held", "held", 1); err != nil {
 		t.Fatal(err)
 	}
 	resp, err := finalize()
 	if err != nil || resp.GetFormatLevel() != 1 || resp.GetAlready() {
-		t.Fatalf("finalize with every host at level 1: %+v %v", resp, err)
+		t.Fatalf("finalize with the holder at level 1: %+v %v", resp, err)
 	}
 	if r.m.formatLevel() != 1 || r.m.Publisher().FormatLevel() != 1 {
 		t.Fatal("the finalize did not switch the master and the publisher to level 1")
@@ -266,7 +259,59 @@ func TestFinalizeFormatNeedsEveryHostWithWorkOrAReportAndIsDurable(t *testing.T)
 	}
 }
 
-func ptr[T any](v T) *T { return &v }
+// A host the finalize cannot confirm is listed, not blocking: a held volume
+// with no report, a registered host with no report, an old process that
+// holds no volume. The list comes with a refusal (typed metadata) and with
+// the finalize alike; only the old holder blocks.
+func TestFinalizeFormatListsTheHostsItCannotConfirm(t *testing.T) {
+	r := newIsolationRig(t, false, upgradedStoreDir(t), t.TempDir())
+	r.createVolume(t, "va")
+	r.place(t, "va", "node-a")
+	r.createVolume(t, "held")
+	r.place(t, "held", "node-b")
+	if err := r.fgProcessHeartbeat("node-a", "old-stray", "vx", 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.fgProcessHeartbeat("node-a", "proc-va", "va", 0); err != nil {
+		t.Fatal(err)
+	}
+	listed := map[string]string{
+		"node-a": "process old-stray of vx (reads level 0), holds no volume",
+		"node-b": "volume held: no report",
+	}
+	_, err := r.lc.FinalizeFormat(r.ctx, &control.FinalizeFormatRequest{Level: 1})
+	if reasonOf(err) != lifecycleclient.ReasonFormatHostsTooOld || !strings.Contains(status.Convert(err).Message(), "node-a (volume va reads level 0)") {
+		t.Fatalf("finalize with node-a's holder of va at level 0: %v", err)
+	}
+	_, md := lifecycleclient.ReasonDetail(err)
+	if len(md) != 3 || md[lifecycleclient.HostMetadataPrefix+"node-a"] != "volume va reads level 0" {
+		t.Fatalf("refusal metadata %v, want host.node-a and the listed hosts", md)
+	}
+	for server, why := range listed {
+		if md[lifecycleclient.UnconfirmedMetadataPrefix+server] != why {
+			t.Fatalf("refusal metadata %v, want unconfirmed.%s = %q", md, server, why)
+		}
+	}
+	if err := r.fgProcessHeartbeat("node-a", "proc-va", "va", 1); err != nil {
+		t.Fatal(err)
+	}
+	resp, err := r.lc.FinalizeFormat(r.ctx, &control.FinalizeFormatRequest{Level: 1})
+	if err != nil || resp.GetFormatLevel() != 1 {
+		t.Fatalf("finalize with only unconfirmed hosts left: %+v %v, want finalized", resp, err)
+	}
+	got := map[string]string{}
+	for _, u := range resp.GetUnconfirmed() {
+		got[u.GetServerId()] = u.GetDetail()
+	}
+	if len(got) != len(listed) {
+		t.Fatalf("finalize listed %v, want %v", got, listed)
+	}
+	for server, why := range listed {
+		if got[server] != why {
+			t.Fatalf("finalize listed %v, want %s = %q", got, server, why)
+		}
+	}
+}
 
 // An envelope that says a level below 1 is refused at start: the level
 // never drops.
@@ -311,9 +356,9 @@ func TestRetireHostRefusesAHostThatHoldsWork(t *testing.T) {
 	if _, ok := r.m.Lifecycle().Nodes.GetNode("node-a"); ok {
 		t.Fatal("the retired host is still registered")
 	}
-	// node-b reports level 1 for "held", the volume it holds; node-a,
-	// retired, never reported: the finalize goes through.
-	if err := r.fgProcessHeartbeat("node-b", "proc-held", "held", 1); err != nil {
+	// node-b (holding "held") reports level 1; node-a, retired, never
+	// reported: the finalize goes through.
+	if err := r.fgHeartbeat("node-b", 1); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := r.lc.FinalizeFormat(r.ctx, &control.FinalizeFormatRequest{Level: 1}); err != nil {
@@ -361,6 +406,8 @@ func TestAServerReadsTheLowestLevelOfItsProcesses(t *testing.T) {
 	if err := r.fgHeartbeat("node-a", 1); err != nil {
 		t.Fatal(err)
 	}
+	r.createVolume(t, "va")
+	r.place(t, "va", "node-b")
 	if err := r.fgProcessHeartbeat("node-b", "old-proc", "va", 0); err != nil {
 		t.Fatal(err)
 	}
@@ -368,7 +415,7 @@ func TestAServerReadsTheLowestLevelOfItsProcesses(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, err := r.lc.FinalizeFormat(r.ctx, &control.FinalizeFormatRequest{Level: 1})
-	if reasonOf(err) != lifecycleclient.ReasonFormatHostsTooOld || !strings.Contains(status.Convert(err).Message(), "old-proc of va (reads level 0)") {
+	if reasonOf(err) != lifecycleclient.ReasonFormatHostsTooOld || !strings.Contains(status.Convert(err).Message(), "volume va reads level 0") {
 		t.Fatalf("finalize with an old process beside a new one on node-b: %v", err)
 	}
 	r.m.format.v.Store(1)
@@ -674,342 +721,5 @@ func TestAnOwnerlessGrantIsJudgedOnTheServerAtTheAsksEndpoints(t *testing.T) {
 	}
 	if published, err := grant("127.0.0.1:19501", "127.0.0.1:19502"); err != nil || !published {
 		t.Fatalf("the ask at node-b's endpoints (its process reads 1): err %v, published %v; want granted", err, published)
-	}
-}
-
-// A registered host with no placement, lease or assignment and no report (an
-// idle spare: with one process per volume it never reports) does not block
-// the finalize; a host that has reported a lower level does, placement or
-// not, and so does a placed host that has not reported (mutant
-// finalize_ignores_reports).
-func TestFinalizeFormatIgnoresAnIdleUnreportedHost(t *testing.T) {
-	finalize := func(r *isolationRig) error {
-		_, err := r.lc.FinalizeFormat(r.ctx, &control.FinalizeFormatRequest{Level: 1})
-		return err
-	}
-	// node-a reported level 1; node-b is registered and idle.
-	r := newIsolationRig(t, false, upgradedStoreDir(t), t.TempDir())
-	if err := r.fgHeartbeat("node-a", 1); err != nil {
-		t.Fatal(err)
-	}
-	if err := finalize(r); err != nil {
-		t.Fatalf("finalize with node-b registered, idle and unreported: %v", err)
-	}
-	if r.m.formatLevel() != 1 {
-		t.Fatalf("level %d after the finalize, want 1", r.m.formatLevel())
-	}
-
-	// node-b reported level 0 and holds nothing: it still blocks.
-	old := newIsolationRig(t, false, upgradedStoreDir(t), t.TempDir())
-	if err := old.fgHeartbeat("node-a", 1); err != nil {
-		t.Fatal(err)
-	}
-	if err := old.fgHeartbeat("node-b", 0); err != nil {
-		t.Fatal(err)
-	}
-	if err := finalize(old); reasonOf(err) != lifecycleclient.ReasonFormatHostsTooOld || !strings.Contains(status.Convert(err).Message(), "node-b") {
-		t.Fatalf("finalize with node-b reporting level 0: %v", err)
-	}
-
-	// node-b holds a placement and has not reported: it blocks.
-	placed := newIsolationRig(t, false, upgradedStoreDir(t), t.TempDir())
-	if err := placed.fgHeartbeat("node-a", 1); err != nil {
-		t.Fatal(err)
-	}
-	placed.createVolume(t, "held")
-	placed.place(t, "held", "node-b")
-	if err := finalize(placed); reasonOf(err) != lifecycleclient.ReasonFormatHostsTooOld || !strings.Contains(status.Convert(err).Message(), "node-b (volume held: no report)") {
-		t.Fatalf("finalize with node-b placed and unreported: %v", err)
-	}
-}
-
-// The finalize judges per process: every volume a counted server serves
-// needs its own live report at level 1. One server, two placed volumes, one
-// of them reported at level 1 and the other not: refused, naming the
-// unreported volume only. Work held only as an issued line (a lease or an
-// assignment, its placement gone) counts the same way.
-func TestFinalizeFormatJudgesEveryServedVolume(t *testing.T) {
-	finalize := func(r *isolationRig) error {
-		_, err := r.lc.FinalizeFormat(r.ctx, &control.FinalizeFormatRequest{Level: 1})
-		return err
-	}
-	r := newIsolationRig(t, false, upgradedStoreDir(t), t.TempDir())
-	if err := r.fgHeartbeat("node-a", 1); err != nil {
-		t.Fatal(err)
-	}
-	for _, v := range []string{"v1", "v2"} {
-		r.createVolume(t, v)
-		r.place(t, v, "node-b")
-	}
-	if err := r.fgProcessHeartbeat("node-b", "proc-v1", "v1", 1); err != nil {
-		t.Fatal(err)
-	}
-	err := finalize(r)
-	msg := status.Convert(err).Message()
-	if reasonOf(err) != lifecycleclient.ReasonFormatHostsTooOld || !strings.Contains(msg, "node-b (volume v2: no report)") || strings.Contains(msg, "volume v1") {
-		t.Fatalf("finalize with v2 on node-b unreported: %v", err)
-	}
-	if _, md := lifecycleclient.ReasonDetail(err); md[lifecycleclient.HostMetadataPrefix+"node-b"] != "volume v2: no report" {
-		t.Fatalf("typed detail %v, want node-b = volume v2: no report", md)
-	}
-	if err := r.fgProcessHeartbeat("node-b", "proc-v2", "v2", 1); err != nil {
-		t.Fatal(err)
-	}
-	if err := finalize(r); err != nil {
-		t.Fatalf("finalize with both of node-b's volumes at level 1: %v", err)
-	}
-
-	// Work held only as an issued line: a workspace move issues "leased" to
-	// node-b, then its placement is deleted. node-b reports level 1 only for
-	// another volume, so the line's volume has no report of its own: refused.
-	lease := newIsolationRig(t, false, upgradedStoreDir(t), t.TempDir())
-	lease.issueMove(t, "leased", "m-leased")
-	if line := lease.m.Publisher().PublishedAuthorityLines()["leased"]; line.IssuedHost != "node-b" {
-		t.Fatalf("fixture line: %+v, want issued to node-b", line)
-	}
-	if err := lease.m.Lifecycle().Placements.DeletePlacement("leased"); err != nil {
-		t.Fatal(err)
-	}
-	lease.m.reads.forget("node-b")
-	if err := lease.fgProcessHeartbeat("node-b", "proc-other", "other", 1); err != nil {
-		t.Fatal(err)
-	}
-	if err := lease.fgHeartbeat("node-a", 1); err != nil {
-		t.Fatal(err)
-	}
-	if err := finalize(lease); reasonOf(err) != lifecycleclient.ReasonFormatHostsTooOld || !strings.Contains(status.Convert(err).Message(), "node-b (volume leased: no report)") {
-		t.Fatalf("finalize with node-b holding only the leased line, unreported for it: %v", err)
-	}
-}
-
-// An idle host (no placement, no lease) is judged by its last reported
-// level, kept with its node record across a master restart: a host that
-// reported 1, emptied and went quiet does not block the finalize; a host
-// whose last report was 0 and then idles blocks it, naming the host.
-func TestFinalizeFormatJudgesAnIdleHostByItsLastLevel(t *testing.T) {
-	finalize := func(r *isolationRig) error {
-		_, err := r.lc.FinalizeFormat(r.ctx, &control.FinalizeFormatRequest{Level: 1})
-		return err
-	}
-	quiet := func(r *isolationRig) { // every earlier report leaves the freshness window
-		now := time.Now()
-		r.m.reads.mu.Lock()
-		r.m.reads.now = func() time.Time { return now.Add(time.Hour) }
-		r.m.reads.mu.Unlock()
-	}
-	for _, tc := range []struct {
-		name   string
-		before []uint32 // earlier reports, oldest first
-		level  uint32   // the last report
-		want   string   // "" passes
-	}{
-		{"last-1-passes", nil, 1, ""},
-		{"last-0-blocks", nil, 0, "node-b (last reported level 0)"},
-		{"1-then-0-blocks", []uint32{1}, 0, "node-b (last reported level 0)"},
-		{"0-then-1-passes", []uint32{0}, 1, ""},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			authDir, lcDir := upgradedStoreDir(t), t.TempDir()
-			r := newIsolationRig(t, false, authDir, lcDir)
-			r.createVolume(t, "held")
-			r.place(t, "held", "node-b")
-			for _, l := range append(append([]uint32(nil), tc.before...), tc.level) {
-				if err := r.fgProcessHeartbeat("node-b", "proc-held", "held", l); err != nil {
-					t.Fatal(err)
-				}
-			}
-			if err := r.m.Lifecycle().Placements.DeletePlacement("held"); err != nil { // emptied
-				t.Fatal(err)
-			}
-			quiet(r)
-			if err := r.fgHeartbeat("node-a", 1); err != nil {
-				t.Fatal(err)
-			}
-			check := func(r *isolationRig, when string) {
-				t.Helper()
-				err := finalize(r)
-				if tc.want == "" {
-					if err != nil {
-						t.Fatalf("%s: finalize with node-b idle, last reported 1: %v", when, err)
-					}
-					return
-				}
-				if reasonOf(err) != lifecycleclient.ReasonFormatHostsTooOld || !strings.Contains(status.Convert(err).Message(), tc.want) {
-					t.Fatalf("%s: finalize with node-b idle, last reported 0: %v, want %q", when, err, tc.want)
-				}
-			}
-			if tc.want != "" {
-				check(r, "before a restart") // refused: the level stays 0
-			}
-			// Across a restart the master has no report of node-b: its node
-			// record keeps the last level.
-			r.close(t)
-			r2 := newIsolationRig(t, false, authDir, lcDir)
-			if err := r2.fgHeartbeat("node-a", 1); err != nil {
-				t.Fatal(err)
-			}
-			check(r2, "after a restart")
-		})
-	}
-}
-
-// Keeping a host's last read level is ordered and fails closed: of two
-// heartbeats, the later one's level is the one left on the node record even
-// when the earlier one's write is still in progress; a failed write never
-// refuses the heartbeat, shows read_level_not_kept, and the finalize refuses
-// the host until a later write succeeds.
-func TestTheLastReadLevelIsKeptInOrderAndFailsClosed(t *testing.T) {
-	r := newIsolationRig(t, false, upgradedStoreDir(t), t.TempDir())
-	nodes := r.m.Lifecycle().Nodes
-	level := func() (uint32, bool) {
-		rec, ok := nodes.GetNode("node-b")
-		if !ok || rec.ReadsLevel == nil {
-			return 0, false
-		}
-		return *rec.ReadsLevel, true
-	}
-
-	// Ordering: the level-1 keeper is held after settling its level, before
-	// it writes (a barrier ahead of the node store's own lock). A level-0
-	// report comes meanwhile; its keeper must wait for the first, so 0 is the
-	// level left on the record. Without that ordering the second keeper
-	// writes 0 at once and the held first then writes 1 over it.
-	entered, gate := make(chan struct{}), make(chan struct{})
-	var opened sync.Once
-	var firstTaken atomic.Bool
-	openGate := func() { opened.Do(func() { close(gate) }) }
-	// Only the first keeper is held; any later one passes straight through
-	// (sync.Once would block it too, hiding a missing keep lock).
-	r.m.testAfterReadsSettle = func() {
-		if firstTaken.CompareAndSwap(false, true) {
-			close(entered)
-			<-gate
-		}
-	}
-	first, second := make(chan error, 1), make(chan error, 1)
-	var waiting []chan error
-	defer func() { // on every exit: open the gate and join the keepers
-		openGate()
-		for _, ch := range waiting {
-			select {
-			case <-ch:
-			case <-time.After(10 * time.Second):
-				t.Error("a keeper did not return")
-			}
-		}
-		r.m.testAfterReadsSettle = nil
-	}()
-	r.m.reads.note("node-b", "", "p1", 1)
-	waiting = append(waiting, first)
-	go func() { first <- r.m.recordReadsLevel("node-b") }()
-	select {
-	case <-entered:
-	case <-time.After(10 * time.Second):
-		t.Fatal("the first keeper never settled its level")
-	}
-	r.m.reads.note("node-b", "", "p1", 0)
-	waiting = append(waiting, second)
-	go func() { second <- r.m.recordReadsLevel("node-b") }()
-	select {
-	case err := <-second: // only an unordered keeper gets here first
-		waiting = waiting[:1]
-		if err != nil {
-			t.Fatal(err)
-		}
-	case <-time.After(200 * time.Millisecond): // the second waits for the first
-	}
-	openGate()
-	for _, ch := range waiting {
-		select {
-		case err := <-ch:
-			if err != nil {
-				t.Fatal(err)
-			}
-		case <-time.After(10 * time.Second):
-			t.Fatal("a keeper did not return")
-		}
-	}
-	waiting = nil
-	if l, ok := level(); !ok || l != 0 {
-		t.Fatalf("node record level %d (%v) after reports 1 then 0, want 0", l, ok)
-	}
-
-	// Fail closed without refusing: with node-record writes failing, node-b's
-	// heartbeat is still accepted and ingested, its status says the level is
-	// not kept, and the finalize refuses node-b by name.
-	// node-a holds a lease on "renew" (granted and renewed once).
-	r.createVolume(t, "renew")
-	r.place(t, "renew", "node-a")
-	if err := ingestV11(r.m, authority.Observation{ServerID: "node-a", ObservedAt: time.Now().UTC(),
-		Slots: []authority.SlotFact{{VolumeID: "renew", ReplicaID: "r1", DataAddr: "127.0.0.1:19131", CtrlAddr: "127.0.0.1:19132"}}}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := r.m.RunLifecycleProductTick(); err != nil {
-		t.Fatal(err)
-	}
-	waitAuthorityLine(t, r.m.Publisher(), "renew")
-	leaseID := &control.WorkspaceIdentity{ServerId: "node-a", VolumeId: "renew", ReplicaId: "r1", Epoch: 1}
-	if _, err := r.ws.RenewWorkspaceLease(r.ctx, leaseID); err != nil {
-		t.Fatal(err)
-	}
-	// node-b's earlier level-0 process entry goes, so its next report (level
-	// 1) is a change that must be written.
-	r.m.reads.forget("node-b")
-	failed := errors.New("injected node record write failure")
-	nodes.SetPersistHookForTest(func() error { return failed })
-	if err := r.fgHeartbeat("node-b", 1); err != nil {
-		t.Fatalf("heartbeat while its level cannot be kept: %v, want accepted", err)
-	}
-	// The heartbeat's facts were ingested, not only acknowledged: a new
-	// slot it reports is in the observation store.
-	if err := r.fgProcessHeartbeat("node-b", "proc-new", "seen-unkept", 1); err != nil {
-		t.Fatalf("heartbeat while its level cannot be kept: %v, want accepted", err)
-	}
-	if _, ok := r.m.ObservationHost().Store().SlotFactOnServer("node-b", "seen-unkept", "r-proc-new"); !ok {
-		t.Fatal("a heartbeat accepted while the level write failed was not ingested")
-	}
-	if !strings.Contains(r.logs.String(), "keeping its read level") {
-		t.Fatalf("the failed level write was not logged: %q", r.logs.String())
-	}
-	if _, err := r.ws.RenewWorkspaceLease(r.ctx, leaseID); err != nil {
-		t.Fatalf("lease renewal while node-record writes fail: %v, want renewed", err)
-	}
-	if err := r.fgHeartbeat("node-a", 1); err != nil {
-		t.Fatalf("node-a's heartbeat while record writes fail: %v, want accepted", err)
-	}
-	notKept := func() bool {
-		for _, n := range r.m.ObservationSnapshot(time.Now()).Nodes {
-			for _, c := range n.Conditions {
-				if n.NodeName == "node-b" && c.Reason == "read_level_not_kept" {
-					return true
-				}
-			}
-		}
-		return false
-	}
-	if !notKept() {
-		t.Fatal("node-b's status does not say its read level is not kept")
-	}
-	_, err := r.lc.FinalizeFormat(r.ctx, &control.FinalizeFormatRequest{Level: 1})
-	if reasonOf(err) != lifecycleclient.ReasonFormatHostsTooOld || !strings.Contains(status.Convert(err).Message(), "node-b") || !strings.Contains(status.Convert(err).Message(), "read level not kept durably") {
-		t.Fatalf("finalize with node-b's level unkept: %v", err)
-	}
-	nodes.SetPersistHookForTest(nil)
-	// Writes work again: the next heartbeats keep both hosts' levels (node-a's
-	// failed during the window too).
-	if err := r.fgHeartbeat("node-b", 1); err != nil {
-		t.Fatalf("heartbeat after the write recovers: %v", err)
-	}
-	if err := r.fgHeartbeat("node-a", 1); err != nil {
-		t.Fatalf("node-a's heartbeat after the write recovers: %v", err)
-	}
-	if l, ok := level(); !ok || l != 1 {
-		t.Fatalf("node record level %d (%v) after the recovered write, want 1", l, ok)
-	}
-	if notKept() {
-		t.Fatal("node-b's status still says not kept after the write succeeded")
-	}
-	if _, err := r.lc.FinalizeFormat(r.ctx, &control.FinalizeFormatRequest{Level: 1}); err != nil {
-		t.Fatalf("finalize once node-b's level is kept: %v", err)
 	}
 }

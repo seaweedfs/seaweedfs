@@ -547,12 +547,6 @@ func (s *services) ReportHeartbeat(ctx context.Context, r *control.HeartbeatRepo
 	if err := s.host.ingestHeartbeatRecordingHealth(msg); err != nil {
 		return nil, fmt.Errorf("ingest: %w", err)
 	}
-	// Then the host's last read level is kept on its node record. A failed
-	// write never refuses the heartbeat: the host is marked unkept (the
-	// finalize refuses it, its status says so) and the next heartbeat retries.
-	if err := s.host.recordReadsLevel(r.GetServerId()); err != nil {
-		s.host.log.Printf("blockmaster: %v (the finalize refuses this host until a later write succeeds)", err)
-	}
 	// A primary's attestation of its write-ACK stores. Only the holder of
 	// the volume's current line is taken; a failed write fails the report,
 	// so the primary sends it again with its next heartbeat.
