@@ -7,6 +7,7 @@
   },
   "semantics": "Allowed field-group changes, not proof that a transition occurred. Compare whole decoded HEAD observations. Every update advances Gen separately. No row permits VolumeID change on an existing HEAD.",
   "field_groups": {
+    "lists": "Head.Lists: at most three reserved ProducerSeam cursors; every v1.1 update preserves them; no v1.1 producer or consumer",
     "volume_id": "Head.VolumeID identity",
     "epoch": "Head.Epoch",
     "holder": "Head.Holder",
