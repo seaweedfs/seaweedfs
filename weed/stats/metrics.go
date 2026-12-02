@@ -902,8 +902,16 @@ var (
 			Namespace: Namespace,
 			Subsystem: subsystemS3,
 			Name:      "notification_records_total",
-			Help:      "Bucket event records per target: acked within the wait, late (still queued when the request answered), or dropped.",
+			Help:      "Bucket event records per target, counted once when acked by the broker or dropped.",
 		}, []string{"target", "result"})
+
+	S3NotificationRecordsLateCounter = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: Namespace,
+			Subsystem: subsystemS3,
+			Name:      "notification_records_late_total",
+			Help:      "Bucket event records per target still neither acked nor dropped when their request answered.",
+		}, []string{"target"})
 
 	S3NotificationQueueDepthGauge = prometheus.NewGaugeVec(
 		prometheus.GaugeOpts{
@@ -1285,6 +1293,7 @@ func init() {
 	Gather.MustRegister(S3DeletedObjectsCounter)
 	Gather.MustRegister(S3UploadedObjectsCounter)
 	Gather.MustRegister(S3NotificationRecordsCounter)
+	Gather.MustRegister(S3NotificationRecordsLateCounter)
 	Gather.MustRegister(S3NotificationQueueDepthGauge)
 	Gather.MustRegister(S3NotificationPublishWaitHistogram)
 	Gather.MustRegister(S3BucketSizeBytesGauge)

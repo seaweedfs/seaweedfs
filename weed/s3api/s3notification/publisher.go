@@ -83,18 +83,51 @@ type targetWorker struct {
 	mu        sync.Mutex
 	stopped   bool
 	publisher topicPublisher
+
+	afterDropSettled func() // test hook between a drop's count and its done
 }
+
+// A record's terminal outcome, set once by its ack or its drop, whichever
+// comes first, and counted by that one alone.
+const (
+	recordPending int32 = iota
+	recordAcked
+	recordDropped
+)
+
+var recordOutcomeLabels = [...]string{recordAcked: "acked", recordDropped: "dropped"}
 
 type pendingRecord struct {
-	key   []byte
-	value *schema_pb.RecordValue
-	done  chan struct{} // closed once the record is acked or dropped
-	acked bool          // set before done closes
+	target  string
+	key     []byte
+	value   *schema_pb.RecordValue
+	done    chan struct{} // closed once the record is acked or dropped
+	outcome atomic.Int32
+	late    atomic.Bool
 }
 
-func (r *pendingRecord) finish(acked bool) {
-	r.acked = acked
-	close(r.done)
+// settle sets the record's terminal outcome and counts it, unless one was set first.
+func (r *pendingRecord) settle(outcome int32) bool {
+	if !r.outcome.CompareAndSwap(recordPending, outcome) {
+		return false
+	}
+	stats.S3NotificationRecordsCounter.WithLabelValues(r.target, recordOutcomeLabels[outcome]).Inc()
+	return true
+}
+
+// answered is called when the record's request stops waiting. A record not
+// yet acked or dropped is counted late, once; it is still counted again when
+// it is acked or dropped. It reports whether the record was acked.
+func (r *pendingRecord) answered() bool {
+	switch r.outcome.Load() {
+	case recordAcked:
+		return true
+	case recordPending:
+		if r.late.CompareAndSwap(false, true) {
+			stats.S3NotificationRecordsLateCounter.WithLabelValues(r.target).Inc()
+		}
+	}
+	return false
 }
 
 // NewPublisher returns a publisher that reaches the brokers listed by brokers,
@@ -160,7 +193,6 @@ func (p *Publisher) Publish(ctx context.Context, messages []Message) bool {
 	start := time.Now()
 	allQueued := true
 	pending := make([]*pendingRecord, 0, len(messages))
-	targets := make([]string, 0, len(messages))
 	p.mu.Lock()
 	for _, m := range messages {
 		w := p.targets[m.Target]
@@ -170,12 +202,11 @@ func (p *Publisher) Publish(ctx context.Context, messages []Message) bool {
 			glog.V(1).Infof("notification target %s has no publisher, dropping a record", m.Target)
 			continue
 		}
-		record := &pendingRecord{key: m.Key, value: m.Value, done: make(chan struct{})}
+		record := &pendingRecord{target: w.name, key: m.Key, value: m.Value, done: make(chan struct{})}
 		select {
 		case w.queue <- record:
 			stats.S3NotificationQueueDepthGauge.WithLabelValues(w.name).Set(float64(len(w.queue)))
 			pending = append(pending, record)
-			targets = append(targets, w.name)
 		default:
 			allQueued = false
 			w.countDrop("queue full")
@@ -187,7 +218,7 @@ func (p *Publisher) Publish(ctx context.Context, messages []Message) bool {
 	defer timer.Stop()
 	waiting := true
 	allAcked := allQueued
-	for i, record := range pending {
+	for _, record := range pending {
 		if waiting {
 			select {
 			case <-record.done:
@@ -197,17 +228,8 @@ func (p *Publisher) Publish(ctx context.Context, messages []Message) bool {
 				waiting = false
 			}
 		}
-		select {
-		case <-record.done:
-			// a dropped record was counted where it was dropped
-			if record.acked {
-				stats.S3NotificationRecordsCounter.WithLabelValues(targets[i], "acked").Inc()
-			} else {
-				allAcked = false
-			}
-		default:
+		if !record.answered() {
 			allAcked = false
-			stats.S3NotificationRecordsCounter.WithLabelValues(targets[i], "late").Inc()
 		}
 	}
 	stats.S3NotificationPublishWaitHistogram.Observe(time.Since(start).Seconds())
@@ -303,7 +325,8 @@ func (p *Publisher) runWorker(ctx context.Context, w *targetWorker) {
 			go func() {
 				select {
 				case <-acked:
-					record.finish(true)
+					record.settle(recordAcked)
+					close(record.done)
 				case <-ctx.Done():
 				}
 			}()
@@ -381,19 +404,28 @@ func (p *Publisher) configureTopicOnBroker(ctx context.Context, t topic.Topic) e
 	return lastErr
 }
 
+// countDrop counts a record dropped before it was queued.
 func (w *targetWorker) countDrop(reason string) {
 	stats.S3NotificationRecordsCounter.WithLabelValues(w.name, "dropped").Inc()
+	w.logDrop(reason)
+}
+
+func (w *targetWorker) logDrop(reason string) {
 	now := time.Now().UnixNano()
 	if last := w.lastDropLog.Load(); now-last >= int64(dropLogInterval) && w.lastDropLog.CompareAndSwap(last, now) {
 		glog.Warningf("notification target %s: dropping records: %s", w.name, reason)
 	}
 }
 
-// drop counts a record dropped and ends its waiter's wait, so a dropped
-// record is not also counted late.
+// drop settles a queued record as dropped and ends its request's wait.
 func (w *targetWorker) drop(record *pendingRecord, reason string) {
-	w.countDrop(reason)
-	record.finish(false)
+	if record.settle(recordDropped) {
+		w.logDrop(reason)
+	}
+	if w.afterDropSettled != nil {
+		w.afterDropSettled()
+	}
+	close(record.done)
 }
 
 func (w *targetWorker) dropQueued() {

@@ -288,7 +288,7 @@ func (failingTopicPublisher) PublishRecord([]byte, *schema_pb.RecordValue) (<-ch
 func (failingTopicPublisher) Shutdown() error { return nil }
 
 func late(target string) float64 {
-	return testutil.ToFloat64(stats.S3NotificationRecordsCounter.WithLabelValues(target, "late"))
+	return testutil.ToFloat64(stats.S3NotificationRecordsLateCounter.WithLabelValues(target))
 }
 
 func TestADroppedRecordEndsTheWaitAndIsCountedOnce(t *testing.T) {
@@ -344,10 +344,64 @@ func TestStoppedTargetDropsItsQueue(t *testing.T) {
 	tp.ackWait = 10 * time.Millisecond
 	tp.failSetup.Store(true)
 	tp.Sync(registryOf(t, "stuck"))
-	before := dropped("stuck")
+	tp.mu.Lock()
+	worker := tp.targets["stuck"]
+	tp.mu.Unlock()
+	droppedBefore, lateBefore := dropped("stuck"), late("stuck")
 	tp.Publish(context.Background(), []Message{{Target: "stuck", Key: []byte("b/k")}})
 	tp.Sync(registryOf(t))
-	waitUntil(t, "the queued record to be dropped", func() bool { return dropped("stuck")-before == 1 })
+	<-worker.done
+	if n := len(worker.queue); n != 0 {
+		t.Fatalf("%d records left queued", n)
+	}
+	// late when its request answered, then dropped when its target stopped
+	if d, l := dropped("stuck")-droppedBefore, late("stuck")-lateBefore; d != 1 || l != 1 {
+		t.Fatalf("counted dropped %v, late %v; want 1 and 1", d, l)
+	}
+}
+
+func acked(target string) float64 {
+	return testutil.ToFloat64(stats.S3NotificationRecordsCounter.WithLabelValues(target, "acked"))
+}
+
+func TestARecordIsCountedOnceAsAckedOrDroppedAndLateSeparately(t *testing.T) {
+	for _, tc := range []struct {
+		name                 string
+		run                  func(w *targetWorker, r *pendingRecord)
+		acked, dropped, late float64
+	}{
+		{"timeout between a drop's count and its done", func(w *targetWorker, r *pendingRecord) {
+			w.afterDropSettled = func() { r.answered() }
+			w.drop(r, "test")
+		}, 0, 1, 0},
+		{"late, then dropped", func(w *targetWorker, r *pendingRecord) {
+			r.answered()
+			w.drop(r, "test")
+		}, 0, 1, 1},
+		{"late, then acked", func(w *targetWorker, r *pendingRecord) {
+			r.answered()
+			r.settle(recordAcked)
+		}, 1, 0, 1},
+		{"dropped, then a stray ack", func(w *targetWorker, r *pendingRecord) {
+			w.drop(r, "test")
+			r.settle(recordAcked)
+		}, 0, 1, 0},
+		{"answered twice", func(w *targetWorker, r *pendingRecord) {
+			r.answered()
+			r.answered()
+			w.drop(r, "test")
+		}, 0, 1, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			target := "count-" + tc.name
+			record := &pendingRecord{target: target, done: make(chan struct{})}
+			a, d, l := acked(target), dropped(target), late(target)
+			tc.run(&targetWorker{name: target}, record)
+			if got := [3]float64{acked(target) - a, dropped(target) - d, late(target) - l}; got != [3]float64{tc.acked, tc.dropped, tc.late} {
+				t.Fatalf("acked, dropped, late = %v, want %v", got, [3]float64{tc.acked, tc.dropped, tc.late})
+			}
+		})
+	}
 }
 
 // fullTopicPublisher is an MQ publisher whose partition buffer is full while
