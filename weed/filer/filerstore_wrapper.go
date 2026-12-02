@@ -558,27 +558,48 @@ func (fsw *FilerStoreWrapper) Shutdown() {
 	fsw.getDefaultStore().Shutdown()
 }
 
+// kvRequest counts one KV request to the default store under the metrics of
+// the entry requests, and returns what records its duration. Hard link
+// records, the deletion ledger and per-path commit records all go through KV,
+// and none of it showed in the store metrics.
+func (fsw *FilerStoreWrapper) kvRequest(requestType string) (store FilerStore, done func()) {
+	store = fsw.getDefaultStore()
+	stats.FilerStoreCounter.WithLabelValues(store.GetName(), requestType).Inc()
+	start := time.Now()
+	return store, func() {
+		stats.FilerStoreHistogram.WithLabelValues(store.GetName(), requestType).Observe(time.Since(start).Seconds())
+	}
+}
+
 func (fsw *FilerStoreWrapper) KvPut(ctx context.Context, key []byte, value []byte) (err error) {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	ctx = context.WithoutCancel(ctx)
-	return fsw.getDefaultStore().KvPut(ctx, key, value)
+	store, done := fsw.kvRequest("kvPut")
+	defer done()
+	return store.KvPut(ctx, key, value)
 }
 func (fsw *FilerStoreWrapper) KvGet(ctx context.Context, key []byte) (value []byte, err error) {
 	ctx = context.WithoutCancel(ctx)
-	return fsw.getDefaultStore().KvGet(ctx, key)
+	store, done := fsw.kvRequest("kvGet")
+	defer done()
+	return store.KvGet(ctx, key)
 }
 func (fsw *FilerStoreWrapper) KvBatchGet(ctx context.Context, keys [][]byte) (values map[string][]byte, err error) {
 	ctx = context.WithoutCancel(ctx)
-	return fsw.getDefaultStore().KvBatchGet(ctx, keys)
+	store, done := fsw.kvRequest("kvBatchGet")
+	defer done()
+	return store.KvBatchGet(ctx, keys)
 }
 func (fsw *FilerStoreWrapper) KvDelete(ctx context.Context, key []byte) (err error) {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	ctx = context.WithoutCancel(ctx)
-	return fsw.getDefaultStore().KvDelete(ctx, key)
+	store, done := fsw.kvRequest("kvDelete")
+	defer done()
+	return store.KvDelete(ctx, key)
 }
 
 func (fsw *FilerStoreWrapper) Debug(writer io.Writer) {
