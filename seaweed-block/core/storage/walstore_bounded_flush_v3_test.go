@@ -444,36 +444,87 @@ func TestWALStoreV3CheckpointStepsAreTimed(t *testing.T) {
 	if _, err := s.Sync(); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// A checkpoint waiting for the leader role shows that step in progress. It
+// runs in a bounded child process: the drain worker is always received
+// (joined) before the store's cleanup, and a worker that never ends is
+// killed with the child at the bound instead of racing that cleanup.
+func TestWALStoreV3CheckpointLeaderWaitIsVisible(t *testing.T) {
+	if !inBoundedChild(t) {
+		if err := runBoundedChild(t.Name(), 20*time.Second); err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
+	path := filepath.Join(t.TempDir(), "volume")
+	s, err := createMappedWALStoreV3ForTest(path, 64, 4096, 256*1024, WModeLagged, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	s.DisableAutoFlushForRecoveryTest()
+	if _, err := s.Write(20, blk(20)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Sync(); err != nil {
+		t.Fatal(err)
+	}
 	s.v3.syncMu.Lock() // the leader role, held elsewhere
 	done := make(chan error, 1)
 	go func() { done <- s.flusher.flushOnce() }()
-	// join releases the leader role and waits, bounded, for the drain to end
-	// before the store's cleanup closes it, on every path.
-	join := func() error {
-		s.v3.syncMu.Unlock()
-		select {
-		case err := <-done:
-			return err
-		case <-time.After(10 * time.Second):
-			t.Fatal("the drain did not end within 10 s of the leader role's release")
-			return nil
-		}
-	}
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		if cur := s.CheckpointPersistence().CheckpointSteps; cur.Step == "leader_wait" && !cur.Since.IsZero() {
+	var seen CheckpointStepStatus
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
+		if seen = s.CheckpointPersistence().CheckpointSteps; seen.Step == "leader_wait" && !seen.Since.IsZero() {
 			break
 		}
-		if time.Now().After(deadline) {
-			seen := s.CheckpointPersistence().CheckpointSteps
-			if err := join(); err != nil {
-				t.Errorf("drain: %v", err)
-			}
-			t.Fatalf("a checkpoint waiting for the leader role: %+v", seen)
-		}
-		time.Sleep(5 * time.Millisecond)
 	}
-	if err := join(); err != nil {
+	s.v3.syncMu.Unlock()
+	drainErr := <-done // joined on every path; the parent bounds the child
+	if seen.Step != "leader_wait" || seen.Since.IsZero() {
+		t.Fatalf("a checkpoint waiting for the leader role: %+v", seen)
+	}
+	if drainErr != nil {
+		t.Fatal(drainErr)
+	}
+}
+
+// The production drain (flushOnce) under a held checkpoint ends, with the
+// checkpoint at the floor and every entry in the extent. It runs in a
+// bounded child process: a drain that repeats its batch is killed at the
+// bound and reported, not left to hang the package.
+func TestWALStoreV3HeldDrainEndsInTheProductionDrain(t *testing.T) {
+	if !inBoundedChild(t) {
+		if err := runBoundedChild(t.Name(), 20*time.Second); err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
+	path := filepath.Join(t.TempDir(), "volume")
+	s, err := createMappedWALStoreV3ForTest(path, 64, 4096, 256*1024, WModeLagged, 4)
+	if err != nil {
 		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	s.DisableAutoFlushForRecoveryTest()
+	for i := uint32(0); i < 12; i++ {
+		if _, err := s.Write(i, blk(byte(i+1))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := s.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	s.SetRecycleFloorSource(&fakeRecycleFloorSource{floor: 6, anyActive: true})
+	if err := s.flusher.flushOnce(); err != nil {
+		t.Fatal(err)
+	}
+	if cp := s.CheckpointLSN(); cp != 6 {
+		t.Fatalf("checkpoint=%d, want the floor 6", cp)
+	}
+	for i := uint32(0); i < 12; i++ {
+		if got, err := s.readFromExtent(i); err != nil || !bytes.Equal(got, blk(byte(i+1))) {
+			t.Fatalf("LBA %d not in the extent after a held drain: %v", i, err)
+		}
 	}
 }
