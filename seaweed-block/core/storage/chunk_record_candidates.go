@@ -45,6 +45,36 @@ func (s *candidateSet) each(f func(chunk uint64)) {
 	}
 }
 
+// wordAt is one non-empty word of a set: its index and its bits.
+type wordAt struct{ w, bits uint64 }
+
+// nonEmptyWords copies the set's non-empty words: O(summary + members/64),
+// for a reader that lists the chunks after releasing the set's lock.
+func (s *candidateSet) nonEmptyWords() []wordAt {
+	var out []wordAt
+	for si, sw := range s.summary {
+		for sw != 0 {
+			w := uint64(si)*64 + uint64(bits.TrailingZeros64(sw))
+			sw &= sw - 1
+			if word := s.words[w]; word != 0 {
+				out = append(out, wordAt{w, word})
+			}
+		}
+	}
+	return out
+}
+
+// chunksOfWords lists the chunks of copied words, in chunk order.
+func chunksOfWords(words []wordAt) []uint64 {
+	var out []uint64
+	for _, wa := range words {
+		for word := wa.bits; word != 0; word &= word - 1 {
+			out = append(out, wa.w*64+uint64(bits.TrailingZeros64(word)))
+		}
+	}
+	return out
+}
+
 // or adds every chunk of o (same shape).
 func (s *candidateSet) or(o *candidateSet) {
 	o.each(s.set)

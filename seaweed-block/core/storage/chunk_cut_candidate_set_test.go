@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -368,5 +370,130 @@ func TestCandidateSetOrBackKeepsTheSummary(t *testing.T) {
 	live.each(func(c uint64) { got = append(got, c) })
 	if len(got) != 0 || live.Len() != 0 {
 		t.Fatalf("a cleared set lists %v", got)
+	}
+}
+
+// A reader that has listed the clean fills of a recovery's request but not
+// yet touched them must not hide the request from a cut that runs in that
+// window: the reader clears the request only after its touches are in the
+// set, and the cut takes the request before the set, so the cut sees one or
+// the other. (A reader that cleared the request first left the cut with
+// neither: the full-scan oracle finds the fills missing.)
+func TestAReaderMidResolveDoesNotHideARecoveryFromACut(t *testing.T) {
+	_, l, _ := filledFreshVolume(t)
+	// A first cut consumes the once-per-layer seed (which touches every
+	// UNKNOWN chunk) and empties the touched set: from here only the
+	// recovery's request can make the clean fills candidates again.
+	if _, err := l.Cut(ctTimeout(t)); err != nil {
+		t.Fatal(err)
+	}
+	if got := l.captureCandidates(); len(got) != 0 {
+		t.Fatalf("setup: %d candidates before the recovery, want none", len(got))
+	}
+	var mu sync.Mutex
+	var findings []string
+	saved := candidateOracle
+	candidateOracle = func(msg string) {
+		mu.Lock()
+		findings = append(findings, msg)
+		mu.Unlock()
+		if saved != nil {
+			saved(msg)
+		}
+	}
+	t.Cleanup(func() { candidateOracle = saved })
+	listed, release := make(chan struct{}), make(chan struct{})
+	var first atomic.Bool
+	l.testResolveFilled = func() {
+		if first.CompareAndSwap(false, true) { // only the reader's resolve pauses; the cut's own runs through
+			close(listed)
+			<-release
+		}
+	}
+	t.Cleanup(func() { l.testResolveFilled = nil })
+	l.noteAllMutated() // a recovery: every clean fill must become a candidate
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = l.captureCandidates() // the readers' path: listed, then paused before touching
+	}()
+	select {
+	case <-listed:
+	case <-time.After(ctLocalBound):
+		close(release)
+		t.Fatal("the reader did not reach its resolve")
+	}
+	_, err := l.Cut(ctTimeout(t))
+	close(release)
+	select {
+	case <-done:
+	case <-time.After(ctLocalBound):
+		t.Error("the reader did not finish")
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(findings) != 0 {
+		t.Fatalf("a cut during a reader's resolve missed %d candidates; first: %s", len(findings), findings[0])
+	}
+}
+
+// A reader that resolves a recovery's request completely while the barrier
+// is between its two takes (the request, then the touched set) must not
+// hide it: the barrier takes the request first, so a reader resolving after
+// that finds nothing to clear. (Taking the set first would leave the cut an
+// empty set and, once the reader cleared the request, no request either.)
+func TestAReaderResolvingInsideTheBarrierDoesNotHideARecovery(t *testing.T) {
+	_, l, _ := filledFreshVolume(t)
+	if _, err := l.Cut(ctTimeout(t)); err != nil { // consume the seed, empty the set
+		t.Fatal(err)
+	}
+	var mu sync.Mutex
+	var findings []string
+	saved := candidateOracle
+	candidateOracle = func(msg string) {
+		mu.Lock()
+		findings = append(findings, msg)
+		mu.Unlock()
+		if saved != nil {
+			saved(msg)
+		}
+	}
+	t.Cleanup(func() { candidateOracle = saved })
+	l.testBeforeBarrierLockHook = func() { l.noteAllMutated() } // a recovery after prepareTouched
+	l.testBetweenTakes = func() { l.resolveTouchFilled(false) } // a reader, inside the barrier
+	t.Cleanup(func() { l.testBeforeBarrierLockHook, l.testBetweenTakes = nil, nil })
+	if _, err := l.Cut(ctTimeout(t)); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(findings) != 0 {
+		t.Fatalf("a reader resolving inside the barrier hid %d candidates; first: %s", len(findings), findings[0])
+	}
+}
+
+// The reader's listing (the set's non-empty words copied under the lock,
+// their chunks listed after it) is the set's own walk, in chunk order.
+func TestCandidateSetCopiedWordsListTheMembers(t *testing.T) {
+	const chunks = 70000
+	s := newCandidateSet(chunks)
+	for _, c := range []uint64{0, 1, 63, 64, 4095, 4096, 4097, 65535, 69999} {
+		s.set(c)
+	}
+	var want []uint64
+	s.each(func(c uint64) { want = append(want, c) })
+	words := s.nonEmptyWords()
+	s.set(100) // a change after the copy is not in the reader's listing
+	got := chunksOfWords(words)
+	if len(got) != len(want) {
+		t.Fatalf("listed %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("listed %v, want %v", got, want)
+		}
 	}
 }
