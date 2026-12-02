@@ -81,42 +81,46 @@ func TestCopyChunksInParallelKeepsTheChunksOfACompleteCopy(t *testing.T) {
 }
 
 // The client going away ends the copy too. Every copy in flight may well
-// complete, and the ones never started must not pass for copied.
+// complete: the ones never started must not pass for copied, and a copy whose
+// last chunk completes after the client left has no entry coming either.
 func TestCopyChunksInParallelDeletesWrittenChunksWhenTheRequestEnds(t *testing.T) {
-	fs := &FilerServer{filer: newRenameTestFiler(t, newRenameTestStore())}
+	for _, n := range []int{3 * maxConcurrentChunkCopies, maxConcurrentChunkCopies} {
+		t.Run(fmt.Sprintf("%d chunks", n), func(t *testing.T) {
+			fs := &FilerServer{filer: newRenameTestFiler(t, newRenameTestStore())}
 
-	const n = 3 * maxConcurrentChunkCopies
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	var mu sync.Mutex
-	var inFlight int
-	var written []string
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			var mu sync.Mutex
+			var inFlight int
+			var written []string
 
-	newChunks, err := fs.copyChunksInParallel(ctx, n, func(ctx context.Context, i int) (*filer_pb.FileChunk, error) {
-		mu.Lock()
-		inFlight++
-		if inFlight == maxConcurrentChunkCopies {
-			cancel()
-		}
-		mu.Unlock()
-		// The volume server stores the needle all the same.
-		<-ctx.Done()
-		chunk := copiedChunk(i)
-		mu.Lock()
-		written = append(written, chunk.FileId)
-		mu.Unlock()
-		return chunk, nil
-	})
+			newChunks, err := fs.copyChunksInParallel(ctx, n, func(ctx context.Context, i int) (*filer_pb.FileChunk, error) {
+				mu.Lock()
+				inFlight++
+				if inFlight == maxConcurrentChunkCopies {
+					cancel()
+				}
+				mu.Unlock()
+				// The volume server stores the needle all the same.
+				<-ctx.Done()
+				chunk := copiedChunk(i)
+				mu.Lock()
+				written = append(written, chunk.FileId)
+				mu.Unlock()
+				return chunk, nil
+			})
 
-	if !errors.Is(err, context.Canceled) {
-		t.Fatalf("error = %v, want the request's cancellation", err)
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("error = %v, want the request's cancellation", err)
+			}
+			if newChunks != nil {
+				t.Fatalf("a copy cut short returned %d chunks", len(newChunks))
+			}
+			if len(written) != maxConcurrentChunkCopies {
+				t.Fatalf("%d chunks written, want the %d in flight when the request ended", len(written), maxConcurrentChunkCopies)
+			}
+			sort.Strings(written)
+			checkDeletions(t, fs.filer, written...)
+		})
 	}
-	if newChunks != nil {
-		t.Fatalf("a copy cut short returned %d chunks", len(newChunks))
-	}
-	if len(written) != maxConcurrentChunkCopies {
-		t.Fatalf("%d chunks written, want the %d in flight when the request ended", len(written), maxConcurrentChunkCopies)
-	}
-	sort.Strings(written)
-	checkDeletions(t, fs.filer, written...)
 }

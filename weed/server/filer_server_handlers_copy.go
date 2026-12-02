@@ -561,8 +561,10 @@ const maxConcurrentChunkCopies = 8
 // order.
 //
 // The first failure cancels the copies still running and starts no further
-// one. Once they have all returned, the chunks the others wrote are deleted,
-// since the failed request leaves no entry that holds them.
+// one, and so does the end of the request, which fails the copy even when it
+// comes after the last chunk. Once the copies have all returned, the chunks
+// they wrote are deleted, since the failed request leaves no entry that holds
+// them.
 func (fs *FilerServer) copyChunksInParallel(ctx context.Context, n int, copyOne func(ctx context.Context, chunkIndex int) (*filer_pb.FileChunk, error)) ([]*filer_pb.FileChunk, error) {
 	// Pre-allocate result slice to maintain order
 	newChunks := make([]*filer_pb.FileChunk, n)
@@ -593,9 +595,10 @@ func (fs *FilerServer) copyChunksInParallel(ctx context.Context, n int, copyOne 
 
 	// Wait for every started copy and return the first error (if any)
 	err := g.Wait()
-	if err == nil && started < n {
-		// The request ended before the last copy was started
-		err = fmt.Errorf("copied %d of %d chunks: %w", started, n, context.Cause(gCtx))
+	if err == nil && (started < n || ctx.Err() != nil) {
+		// The request ended: some copies were never started, or every copy is
+		// done and no entry will be written for them
+		err = fmt.Errorf("copied %d of %d chunks: %w", started, n, context.Cause(ctx))
 	}
 	if err != nil {
 		fs.deleteCopiedChunks(ctx, newChunks)
