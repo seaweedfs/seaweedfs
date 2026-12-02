@@ -12,10 +12,10 @@
 # Transparent huge pages are a host-wide setting this image cannot change; to
 # turn them off for this process only, append GODEBUG=disablethp=1.
 export WEED_FIPS_MODE_DEFAULT="${WEED_FIPS_MODE_DEFAULT-on}"
-case "$(printf '%s\n' "$GODEBUG" | tr ',' '\n' | sed -n 's/^fips140=//p' | tail -n 1)" in
-  off) WEED_FIPS_MODE_DEFAULT=off ;;
-  on) WEED_FIPS_MODE_DEFAULT=on ;;
-  only) WEED_FIPS_MODE_DEFAULT=strict ;;
+case "$(printf '%s\n' "$GODEBUG" | tr ',' '\n' | sed -n 's/^fips140=/=/p' | tail -n 1)" in
+  =off | =) WEED_FIPS_MODE_DEFAULT=off ;;
+  =on | =debug) WEED_FIPS_MODE_DEFAULT=on ;;
+  =only) WEED_FIPS_MODE_DEFAULT=strict ;;
 esac
 case "${WEED_FIPS_MODE:-$WEED_FIPS_MODE_DEFAULT}" in
   off) fips140=off ;;
