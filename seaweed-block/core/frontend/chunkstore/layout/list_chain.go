@@ -100,6 +100,10 @@ type ListChainStore interface {
 	ListPageReader
 }
 
+// ErrQueueFull is retryable backpressure: the bounded pending-list slot
+// remains owned by its current work. No references were dropped.
+var ErrQueueFull = fmt.Errorf("%w: pending list queue is full", ErrBusy)
+
 func listSession(h Head, me HolderID, session, kind string) error {
 	if err := h.holderErr(me); err != nil {
 		return err
@@ -161,7 +165,7 @@ func RunPublishList(ctx context.Context, st ListChainStore, me HolderID, session
 			return Head{}, false, ErrPrecondition
 		}
 		if h.List != nil {
-			return Head{}, false, ErrBusy
+			return Head{}, false, ErrQueueFull
 		}
 		if err := ReadListChain(ctx, st, h.VolumeID, c, nil); err != nil {
 			return Head{}, false, err

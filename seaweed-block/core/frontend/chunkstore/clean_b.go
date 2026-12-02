@@ -20,9 +20,11 @@ type CleanResult struct {
 	PlannedChunks   int
 	PlannedRoots    int
 	PlannedSegments int
+	PlannedLists    int
 	Removed         int
 	Roots           int
 	Segments        int
+	Lists           int
 }
 
 // The cursor is scheduling only: after a timeout a new session re-plans tags
@@ -35,6 +37,7 @@ type cleanCursor struct {
 	after        string
 	segmentAfter string
 	poolAfter    string
+	listAfter    string
 }
 
 func (c *BCatalog) cleaningCursor(v VolumeRef) *cleanCursor {
@@ -51,8 +54,10 @@ func (c *BCatalog) cleaningCursor(v VolumeRef) *cleanCursor {
 	return cur
 }
 
-// RemoveUnreachableAll resumes a bounded cleaning. Roots are removed before
-// segments, then chunks; interruptions leave only unnamed content behind.
+// RemoveUnreachableAll resumes a paged full sweep. Roots are removed before
+// segments, then chunks and unreachable list pages. This remains proportional
+// to the namespace, not the number of changes; interruptions leave unnamed
+// content for a later pass.
 func (c *BCatalog) RemoveUnreachableAll(ctx context.Context, v VolumeRef, me layout.HolderID, session string) (res CleanResult, err error) {
 	cur := c.cleaningCursor(v)
 	if !cur.mu.TryLock() {
@@ -164,6 +169,39 @@ func (c *BCatalog) RemoveUnreachableAll(ctx context.Context, v VolumeRef, me lay
 			}
 		}
 	}
-	cur.phase, cur.shard, cur.after, cur.poolAfter = 0, "", "", ""
+	// Retire metadata only after the data sweep. A current continuation is
+	// protected by Cleaner.Page's complete-chain reachability check; being in
+	// an abandoned producer's chain is never removal authority.
+	for {
+		if err := ctx.Err(); err != nil {
+			return res, err
+		}
+		entries, err := c.f.ListEntries(ctx, path.Join(c.base, v.Dir(), layout.ListDir), "", cur.listAfter, cleanPage)
+		if err != nil {
+			return res, err
+		}
+		names := make([]string, 0, len(entries))
+		for _, e := range entries {
+			if e == nil || e.IsDirectory || e.Name <= cur.listAfter {
+				return res, layout.ErrCorrupt
+			}
+			names = append(names, e.Name)
+		}
+		res.Planned += len(names)
+		res.PlannedLists += len(names)
+		out, err := cleaner.Page(ctx, layout.ListDir, 0, names)
+		res.Removed += len(out.Names)
+		res.Lists += len(out.Names)
+		if out.After != "" {
+			cur.listAfter = path.Base(out.After)
+		}
+		if err != nil {
+			return res, err
+		}
+		if uint32(len(names)) < cleanPage {
+			break
+		}
+	}
+	cur.phase, cur.shard, cur.after, cur.poolAfter, cur.listAfter = 0, "", "", "", ""
 	return res, nil
 }

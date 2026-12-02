@@ -31,8 +31,7 @@ import (
 // alone resolves the owner's directory and is verified by name.
 // sessionStore is what the remote writes through: HEAD and the objects.
 type sessionStore interface {
-	layout.HeadStore
-	layout.ObjectStore
+	layout.ListChainStore
 }
 
 type LayoutRemote struct {
@@ -1261,7 +1260,11 @@ func (l *LayoutRemote) LastCommit() layout.Head {
 	return l.lastCommit
 }
 
-// Clean runs one cleaning of this holder between sessions: clean(c) opens
+// Clean first resumes a persisted snapshot-delete intent between sessions,
+// using the same cancellation/join as the subsequent compatibility sweep.
+// The attached holder is checked before intent effects; the intent itself
+// remains receipt-independent authority under its live-root guards.
+// Then clean(c) opens
 // HEAD, run removes unreachable names under session c, and clean(c) ends.
 // A cut or a stop that needs HEAD meanwhile cancels run's context and
 // waits for it to end: neither waits on a cleaning nor fails busy. A pass
@@ -1276,7 +1279,8 @@ func (l *LayoutRemote) Clean(ctx context.Context, run func(ctx context.Context, 
 		l.mu.Unlock()
 		return layout.ErrBusy
 	}
-	if _, err := l.rollBackLocked(ctx); err != nil {
+	h, err := l.rollBackLocked(ctx)
+	if err != nil {
 		l.mu.Unlock()
 		return err
 	}
@@ -1286,15 +1290,42 @@ func (l *LayoutRemote) Clean(ctx context.Context, run func(ctx context.Context, 
 		return err
 	}
 	c := "c-" + hex.EncodeToString(b[:])
-	bh, err := layout.RunBeginClean(ctx, l.st, l.me, c)
-	if err != nil {
+	// Validate the attached holder before applying offline intent effects. The
+	// pure transition performs the same guard without opening clean activity:
+	// the persisted intent consumer requires HEAD to remain idle.
+	if _, _, err := h.BeginClean(l.me, c); err != nil {
 		l.mu.Unlock()
 		return layoutRemoteErr(err)
 	}
-	l.ownGen = bh.Gen
 	cctx, cancel := context.WithCancel(ctx)
 	done := make(chan struct{})
 	l.cleaning, l.cleanCancel, l.cleanDone = c, cancel, done
+	l.mu.Unlock()
+	defer func() {
+		cancel()
+		l.mu.Lock()
+		l.cleaning, l.cleanCancel = "", nil
+		close(done)
+		l.mu.Unlock()
+	}()
+
+	// Resume only the dedicated delete intent. A generic list is consumed by
+	// its own protocol; membership alone must not grant delete authority.
+	for h.List != nil && h.List.Kind == layout.ListSnapshotDeleteIntent {
+		if err := cctx.Err(); err != nil {
+			return err
+		}
+		h, err = layout.RunConsumeSnapshotDeleteIntent(cctx, l.st, l.r)
+		if err != nil {
+			return layoutRemoteErr(err)
+		}
+	}
+	bh, err := layout.RunBeginClean(cctx, l.st, l.me, c)
+	if err != nil {
+		return layoutRemoteErr(err)
+	}
+	l.mu.Lock()
+	l.ownGen = bh.Gen
 	l.mu.Unlock()
 
 	runErr := run(cctx, l.me, c)
@@ -1308,8 +1339,6 @@ func (l *LayoutRemote) Clean(ctx context.Context, run func(ctx context.Context, 
 	if endErr == nil {
 		l.ownGen = eh.Gen
 	}
-	l.cleaning, l.cleanCancel = "", nil
-	close(done)
 	l.mu.Unlock()
 	if runErr != nil && !errors.Is(runErr, context.Canceled) {
 		return runErr
