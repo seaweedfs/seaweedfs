@@ -3,6 +3,7 @@ package postgres_flat
 import (
 	"context"
 	"fmt"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -13,12 +14,11 @@ import (
 )
 
 // TestS3RecursiveListing lists through a gateway that reads one path range of
-// the bucket's table per page and through one that walks the directories, and
-// expects the same pages.
+// the bucket's table per page, and expects the pages S3 returns: the keys under
+// the prefix and past the marker, in byte order.
 func TestS3RecursiveListing(t *testing.T) {
 	c := startCluster(t)
 	fast := c.s3Client()
-	walk := c.startS3Gateway("s3-walk", "-listRecursiveFromStore=false")
 	ctx := context.Background()
 	bucket := "pgflat-recursive"
 	b := aws.String(bucket)
@@ -36,6 +36,21 @@ func TestS3RecursiveListing(t *testing.T) {
 	_, err = fast.CreateMultipartUpload(ctx, &s3.CreateMultipartUploadInput{Bucket: b, Key: aws.String("up/unfinished")})
 	require.NoError(t, err)
 
+	sorted := append([]string(nil), keys...)
+	sort.Strings(sorted)
+	want := func(prefix, startAfter string, maxKeys int) (pages [][]string) {
+		var page []string
+		for _, k := range sorted {
+			if !strings.HasPrefix(k, prefix) || k <= startAfter {
+				continue
+			}
+			if len(page) == maxKeys {
+				pages, page = append(pages, page), nil
+			}
+			page = append(page, k)
+		}
+		return append(pages, page)
+	}
 	listV2 := func(t *testing.T, client *s3.Client, prefix, startAfter string, maxKeys int32) (pages [][]string) {
 		t.Helper()
 		in := &s3.ListObjectsV2Input{Bucket: b, Prefix: aws.String(prefix), StartAfter: aws.String(startAfter), MaxKeys: aws.Int32(maxKeys)}
@@ -45,7 +60,7 @@ func TestS3RecursiveListing(t *testing.T) {
 			require.NoError(t, err)
 			var page []string
 			for _, o := range out.Contents {
-				page = append(page, fmt.Sprintf("%s %d %s", aws.ToString(o.Key), aws.ToInt64(o.Size), aws.ToString(o.ETag)))
+				page = append(page, aws.ToString(o.Key))
 			}
 			pages = append(pages, page)
 			if !aws.ToBool(out.IsTruncated) {
@@ -70,16 +85,16 @@ func TestS3RecursiveListing(t *testing.T) {
 
 	for _, prefix := range []string{"", "a", "a/", "deep/", "deep/acct-01", "m", "m/", "p", "p/", "日", "sp ace/%_", "up/", "zz"} {
 		for _, maxKeys := range []int32{1, 7, 1000} {
-			require.Equal(t, listV2(t, walk, prefix, "", maxKeys), listV2(t, fast, prefix, "", maxKeys), "prefix %q max %d", prefix, maxKeys)
+			require.Equal(t, want(prefix, "", int(maxKeys)), listV2(t, fast, prefix, "", maxKeys), "prefix %q max %d", prefix, maxKeys)
 		}
 	}
 	for _, marker := range []string{"a", "a+", "a+b", "a/", "a/y", "m", "m+", "m/", "mk", "p", "p/", "deep/acct-010", "日本"} {
 		for _, prefix := range []string{"", "m", "deep/"} {
-			require.Equal(t, listV2(t, walk, prefix, marker, 3), listV2(t, fast, prefix, marker, 3), "prefix %q start-after %q", prefix, marker)
-			wantKeys, wantTruncated := listV1(t, walk, prefix, marker, 3)
+			wantPages := want(prefix, marker, 3)
+			require.Equal(t, wantPages, listV2(t, fast, prefix, marker, 3), "prefix %q start-after %q", prefix, marker)
 			gotKeys, gotTruncated := listV1(t, fast, prefix, marker, 3)
-			require.Equal(t, wantKeys, gotKeys, "prefix %q marker %q", prefix, marker)
-			require.Equal(t, wantTruncated, gotTruncated, "prefix %q marker %q", prefix, marker)
+			require.Equal(t, wantPages[0], gotKeys, "prefix %q marker %q", prefix, marker)
+			require.Equal(t, len(wantPages) > 1, gotTruncated, "prefix %q marker %q", prefix, marker)
 		}
 	}
 
@@ -93,11 +108,8 @@ func TestS3RecursiveListing(t *testing.T) {
 		}
 		before := scans()
 		require.Len(t, listV2(t, fast, "deep/", "", 1000)[0], 60)
-		afterFast := scans()
-		require.Len(t, listV2(t, walk, "deep/", "", 1000)[0], 60)
-		afterWalk := scans()
-		t.Logf("60 keys under deep/: %d scans from the range read, %d from the walk", afterFast-before, afterWalk-afterFast)
-		require.LessOrEqual(t, afterFast-before, 5)
-		require.GreaterOrEqual(t, afterWalk-afterFast, 300, "the walk lists each of the 300 directories")
+		after := scans()
+		t.Logf("60 keys in 300 directories under deep/: %d scans", after-before)
+		require.LessOrEqual(t, after-before, 5)
 	})
 }

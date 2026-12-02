@@ -461,7 +461,7 @@ func (s3a *S3ApiServer) listFilerEntries(ctx context.Context, req listObjectsReq
 		versioningConfigured := versioningState != ""
 		cursor.hideDeletedPrefixes = versioningConfigured
 
-		if delimiter == "" && versioningErr == nil && !versioningConfigured && s3a.option.ListRecursiveFromStore {
+		if delimiter == "" && versioningErr == nil && !versioningConfigured {
 			page, ok, listErr := s3a.listRecursiveFromStore(ctx, client, listObjectsRequest{
 				bucket: bucket, prefix: originalPrefix, marker: originalMarker, requestMarker: requestMarker,
 				maxKeys: maxKeys, encodingTypeUrl: encodingTypeUrl, fetchOwner: fetchOwner,

@@ -108,7 +108,10 @@ func TestRecursiveListingMatchesTheWalk(t *testing.T) {
 	}
 	list := func(t *testing.T, fromStore bool, prefix, marker string, maxKeys uint16) page {
 		t.Helper()
-		s3a.option.ListRecursiveFromStore = fromStore
+		if !fromStore {
+			s3a.recursiveListDeclined.Store("test", time.Now().Add(time.Hour))
+			defer s3a.recursiveListDeclined.Delete("test")
+		}
 		response, err := s3a.listFilerEntries(context.Background(), listObjectsRequest{bucket: "test", prefix: prefix, marker: marker, requestMarker: marker, maxKeys: maxKeys})
 		require.NoError(t, err)
 		var p page
