@@ -285,12 +285,14 @@ func (s *SFTPService) handleChannel(ctx context.Context, newChannel ssh.NewChann
 		// channel's exec even while the connection stays open
 		channelCtx, cancel := context.WithCancel(ctx)
 		defer cancel()
-		execStarted := false
+		// a channel runs one command or one SFTP session, as with OpenSSH
+		started := false
 		for req := range in {
 			switch req.Type {
 			case "subsystem":
 				// Check that the subsystem is "sftp".
-				if string(req.Payload[4:]) == "sftp" {
+				if !started && string(req.Payload[4:]) == "sftp" {
+					started = true
 					_ = req.Reply(true, nil)
 					s.handleSFTP(channel, fs)
 				} else {
@@ -298,11 +300,11 @@ func (s *SFTPService) handleChannel(ctx context.Context, newChannel ssh.NewChann
 				}
 			case "exec":
 				var exec execRequest
-				if execStarted || ssh.Unmarshal(req.Payload, &exec) != nil {
+				if started || ssh.Unmarshal(req.Payload, &exec) != nil {
 					_ = req.Reply(false, nil)
 					continue
 				}
-				execStarted = true
+				started = true
 				_ = req.Reply(true, nil)
 				go s.handleExec(channelCtx, channel, fs, exec.Command)
 			default:
