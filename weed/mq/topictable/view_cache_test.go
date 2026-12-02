@@ -142,6 +142,60 @@ func TestTablesNeverEvictAViewInUse(t *testing.T) {
 	}
 }
 
+type stalledCatalog struct{ release chan struct{} }
+
+func (c stalledCatalog) LoadTable(context.Context, string, []string, string, string) (string, table.Metadata, error) {
+	<-c.release
+	return "", nil, fmt.Errorf("released")
+}
+
+// A caller waiting on another's stalled load of the same table gives up at
+// its own deadline, and leaves the entry to the load still holding it.
+func TestTablesWaiterGivesUpAtItsDeadline(t *testing.T) {
+	catalog := stalledCatalog{release: make(chan struct{})}
+	tables := NewTables(catalog, nil)
+	tp := topic.NewTopic("test", "events")
+	first := make(chan struct{})
+	go func() {
+		defer close(first)
+		_, _ = tables.View(context.Background(), tp, cacheTestTable, ViewRefresh)
+	}()
+	for {
+		tables.mu.Lock()
+		entry := tables.views[tp.String()]
+		loading := entry != nil && len(entry.loading) == 1
+		tables.mu.Unlock()
+		if loading {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := tables.View(ctx, tp, cacheTestTable, ViewRefresh)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("a waiter got a view the stalled load never made")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("a waiter outlived its deadline behind a stalled load")
+	}
+	tables.mu.Lock()
+	users := tables.views[tp.String()].users
+	tables.mu.Unlock()
+	if users != 1 {
+		t.Errorf("%d callers hold the entry, want only the stalled load", users)
+	}
+	close(catalog.release)
+	<-first
+}
+
 type failingCatalog struct{}
 
 func (failingCatalog) LoadTable(context.Context, string, []string, string, string) (string, table.Metadata, error) {

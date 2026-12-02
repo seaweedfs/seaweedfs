@@ -118,7 +118,8 @@ type Tables struct {
 // cachedView is changed holding both loading and Tables.mu, so View reads it
 // under loading and evict under Tables.mu.
 type cachedView struct {
-	loading   sync.Mutex
+	// holds one token while a caller has the entry, so a waiter can give up
+	loading   chan struct{}
 	table     *mq_pb.TopicTable
 	view      *View
 	checkedAt time.Time
@@ -140,7 +141,7 @@ func (c *Tables) View(ctx context.Context, t topic.Topic, tt *mq_pb.TopicTable, 
 	c.mu.Lock()
 	entry := c.views[key]
 	if entry == nil {
-		entry = &cachedView{}
+		entry = &cachedView{loading: make(chan struct{}, 1)}
 		c.views[key] = entry
 	}
 	entry.usedAt = time.Now()
@@ -152,8 +153,12 @@ func (c *Tables) View(ctx context.Context, t topic.Topic, tt *mq_pb.TopicTable, 
 		c.mu.Unlock()
 	}()
 
-	entry.loading.Lock()
-	defer entry.loading.Unlock()
+	select {
+	case entry.loading <- struct{}{}:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	defer func() { <-entry.loading }()
 	if entry.view != nil && sameTable(entry.table, tt) && time.Since(entry.checkedAt) < maxAge {
 		return entry.view, nil
 	}
