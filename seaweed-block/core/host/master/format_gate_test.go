@@ -636,6 +636,8 @@ func TestAHolderRestartedOnAnOldBinaryIsNotReissuedItsLine(t *testing.T) {
 			}
 			r.createVolume(t, "v")
 			r.place(t, "v", "node-b")
+			r.createVolume(t, "w") // the control volume: its holder reads level 1
+			r.place(t, "w", "node-b")
 			beat := func(inc string, reads uint32) {
 				t.Helper()
 				if _, err := r.obs.ReportHeartbeat(ctx, &control.HeartbeatReport{ServerId: "node-b", SentAt: timestamppb.Now(), Reachable: true, Eligible: true, ReadsLevel: reads,
@@ -696,16 +698,23 @@ func TestAHolderRestartedOnAnOldBinaryIsNotReissuedItsLine(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			found := false
+			found, seenW := false, false
 			for _, vol := range st.GetVolumes() {
+				seenW = seenW || vol.GetVolumeId() == "w"
 				for _, c := range vol.GetConditions() {
-					if vol.GetVolumeId() == "v" && c.GetReason() == "binary_too_old" && strings.Contains(c.GetMessage(), "node node-b's process for this volume reads format level 0") {
+					if c.GetReason() != "binary_too_old" {
+						continue
+					}
+					if vol.GetVolumeId() != "v" {
+						t.Fatalf("volume %s, held by a process reading level 1, shows binary_too_old: %v", vol.GetVolumeId(), c)
+					}
+					if strings.Contains(c.GetMessage(), "node node-b's process for this volume reads format level 0") {
 						found = true
 					}
 				}
 			}
-			if !found {
-				t.Fatalf("the master's status does not show v's refused holder: %v", st.GetVolumes())
+			if !found || !seenW {
+				t.Fatalf("the master's status: v's refused holder shown %v, control volume w listed %v: %v", found, seenW, st.GetVolumes())
 			}
 		})
 	}

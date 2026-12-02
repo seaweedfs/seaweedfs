@@ -17,6 +17,7 @@ type binaryTooOldStatusServer struct{ inspectionControlServer }
 
 func (s binaryTooOldStatusServer) GetClusterStatus(ctx context.Context, q *control.GetClusterStatusRequest) (*control.ClusterStatusResponse, error) {
 	r, err := s.inspectionControlServer.GetClusterStatus(ctx, q)
+	r.Volumes = append(r.Volumes, &control.VolumeEvidence{VolumeId: "v-healthy", Status: "ok"})
 	r.Volumes[0].Conditions = append(r.Volumes[0].Conditions, &control.ObservationCondition{
 		Type: "HolderReadsFormat", Status: "false", Reason: "binary_too_old", Severity: "error",
 		Message: "node host-b's process for this volume reads format level 0; the cluster's format level is 1: no grant (binary_too_old)",
@@ -43,6 +44,7 @@ func TestClusterStatusJSONShowsABinaryTooOldHolder(t *testing.T) {
 	}
 	var body struct {
 		Volumes []struct {
+			VolumeID   string `json:"volume_id"`
 			Conditions []struct {
 				Reason  string `json:"reason"`
 				Message string `json:"message"`
@@ -52,12 +54,19 @@ func TestClusterStatusJSONShowsABinaryTooOldHolder(t *testing.T) {
 	if err := json.Unmarshal(out.Bytes(), &body); err != nil {
 		t.Fatal(err)
 	}
+	shown := map[string]bool{} // volume id -> has the binary_too_old condition
 	for _, v := range body.Volumes {
+		shown[v.VolumeID] = shown[v.VolumeID] || false
 		for _, c := range v.Conditions {
 			if c.Reason == "binary_too_old" && bytes.Contains([]byte(c.Message), []byte("host-b's process for this volume reads format level 0")) {
-				return
+				shown[v.VolumeID] = true
 			}
 		}
 	}
-	t.Fatalf("cluster status --json has no binary_too_old condition: %s", &out)
+	if !shown["v1"] {
+		t.Fatalf("cluster status --json: volume v1 has no binary_too_old condition: %s", &out)
+	}
+	if healthy, listed := shown["v-healthy"]; !listed || healthy {
+		t.Fatalf("cluster status --json: the healthy volume listed %v, with binary_too_old %v: %s", listed, healthy, &out)
+	}
 }
