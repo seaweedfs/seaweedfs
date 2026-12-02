@@ -7,6 +7,8 @@ import (
 	"time"
 
 	"github.com/gorilla/mux"
+	"github.com/seaweedfs/seaweedfs/weed/cluster"
+	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
@@ -221,6 +223,60 @@ func TestGetHeadDeleteMarkerConditionalMiss(t *testing.T) {
 			require.Equal(t, http.StatusNotFound, w.Code)
 			require.Equal(t, "true", w.Header().Get(s3_constants.AmzDeleteMarker))
 			require.Equal(t, "marker", w.Header().Get("x-amz-version-id"))
+		})
+	}
+}
+
+func TestDeleteNullDeleteMarker(t *testing.T) {
+	const older = "67127da8ee8502364d1a8a3dc0e500e4"
+	for _, tc := range []struct {
+		name          string
+		routed, prior bool
+	}{
+		{"lock path, prior version", false, true},
+		{"lock path, marker only", false, false},
+		{"routed, prior version", true, true},
+		{"routed, marker only", true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := &memCompleteFiler{entries: map[string]map[string]*filer_pb.Entry{}}
+			f.put("/buckets/b", &filer_pb.Entry{Name: "o.versions", IsDirectory: true, Extended: map[string][]byte{
+				s3_constants.ExtLatestVersionIdKey:       []byte("null"),
+				s3_constants.ExtLatestVersionFileNameKey: []byte("v_null"),
+			}})
+			f.put("/buckets/b/o.versions", &filer_pb.Entry{Name: "v_null", Attributes: &filer_pb.FuseAttributes{Mtime: 784111777}, Extended: map[string][]byte{
+				s3_constants.ExtDeleteMarkerKey: []byte("true"),
+				s3_constants.ExtVersionIdKey:    []byte("null"),
+			}})
+			if tc.prior {
+				f.put("/buckets/b/o.versions", &filer_pb.Entry{Name: "v_" + older, Attributes: &filer_pb.FuseAttributes{Mtime: 784111700}, Extended: map[string][]byte{
+					s3_constants.ExtVersionIdKey: []byte(older),
+				}})
+			}
+			addr := startFakeFiler(t, f)
+			s3a := newPutTestServer(t, addr)
+			s3a.bucketConfigCache.Set("b", &BucketConfig{Name: "b", Versioning: s3_constants.VersioningSuspended})
+			if tc.routed {
+				s3a.objectWriteLockClient = cluster.NewLockClient(s3a.option.GrpcDialOption, addr)
+				s3a.objectWriteLockClient.SetRing([]pb.ServerAddress{addr}, 1)
+			}
+
+			r := mux.SetURLVars(httptest.NewRequest(http.MethodDelete, "/b/o?versionId=null", nil), map[string]string{"bucket": "b", "object": "o"})
+			w := httptest.NewRecorder()
+			s3a.DeleteObjectHandler(w, r)
+
+			require.Equal(t, http.StatusNoContent, w.Code, w.Body.String())
+			require.Equal(t, "true", w.Header().Get(s3_constants.AmzDeleteMarker))
+			require.Equal(t, "null", w.Header().Get("x-amz-version-id"))
+			require.Nil(t, f.entries["/buckets/b/o.versions"]["v_null"])
+			versions := f.entries["/buckets/b"]["o.versions"]
+			if !tc.prior {
+				require.Nil(t, versions)
+				return
+			}
+			require.NotNil(t, versions)
+			require.Equal(t, older, string(versions.Extended[s3_constants.ExtLatestVersionIdKey]))
+			require.Equal(t, "v_"+older, string(versions.Extended[s3_constants.ExtLatestVersionFileNameKey]))
 		})
 	}
 }

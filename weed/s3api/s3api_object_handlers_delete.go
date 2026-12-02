@@ -143,6 +143,15 @@ func (s3a *S3ApiServer) deleteVersionedObject(r *http.Request, bucket, object, v
 	switch {
 	case versionId != "":
 		versionEntry, versionLookupErr := s3a.getSpecificObjectVersion(bucket, object, versionId)
+		nullMarker := false
+		if versionId == "null" && errors.Is(versionLookupErr, filer_pb.ErrNotFound) {
+			marker, markerErr := s3a.nullDeleteMarkerEntry(bucket, object)
+			if markerErr != nil {
+				glog.Errorf("deleteVersionedObject: failed to look up null delete marker for %s/%s: %v", bucket, object, markerErr)
+				return result, s3err.ErrInternalError
+			}
+			versionEntry, versionLookupErr, nullMarker = marker, nil, marker != nil
+		}
 		if versionLookupErr == nil && versionEntry != nil && versionEntry.Extended != nil {
 			if deleteMarker, ok := versionEntry.Extended[s3_constants.ExtDeleteMarkerKey]; ok && string(deleteMarker) == "true" {
 				result.deleteMarker = true
@@ -153,8 +162,14 @@ func (s3a *S3ApiServer) deleteVersionedObject(r *http.Request, bucket, object, v
 			glog.V(2).Infof("deleteVersionedObject: object lock check failed for %s/%s version %s: %v", bucket, object, versionId, err)
 			return result, s3err.ErrAccessDenied
 		}
-		if err := s3a.deleteSpecificObjectVersion(r.Context(), bucket, object, versionId, false); err != nil {
-			glog.Errorf("deleteVersionedObject: failed to delete specific version %s for %s/%s: %v", versionId, bucket, object, err)
+		var deleteErr error
+		if nullMarker {
+			deleteErr = s3a.deleteVersionFile(r.Context(), bucket, s3_constants.NormalizeObjectKey(object), versionId, false)
+		} else {
+			deleteErr = s3a.deleteSpecificObjectVersion(r.Context(), bucket, object, versionId, false)
+		}
+		if deleteErr != nil {
+			glog.Errorf("deleteVersionedObject: failed to delete specific version %s for %s/%s: %v", versionId, bucket, object, deleteErr)
 			return result, s3err.ErrInternalError
 		}
 		result.versionId = versionId
@@ -347,13 +362,23 @@ func (s3a *S3ApiServer) DeleteObjectHandler(w http.ResponseWriter, r *http.Reque
 		if lockErr == nil {
 			if owner := s3a.objectWriteOwner(bucket, object); owner != "" {
 				deleteResult.versionId = versionId
-				if ve, vErr := s3a.getSpecificObjectVersion(bucket, object, versionId); vErr == nil && ve != nil && ve.Extended != nil {
+				ve, vErr := s3a.getSpecificObjectVersion(bucket, object, versionId)
+				if vErr == nil && ve != nil && ve.Extended != nil {
 					if dm, ok := ve.Extended[s3_constants.ExtDeleteMarkerKey]; ok && string(dm) == "true" {
 						deleteResult.deleteMarker = true
 					}
 				}
 				if versionId == "null" {
-					deleteResult.logTsNs, deleteCode, deleteHandled = s3a.routedDeleteNullVersion(owner, bucket, object, worm, bypass, false, ifMatch)
+					// A suspended delete's null marker lives under .versions; the lock
+					// path below deletes it and repoints the latest pointer past it.
+					nullMarker := false
+					if errors.Is(vErr, filer_pb.ErrNotFound) {
+						marker, markerErr := s3a.nullDeleteMarkerEntry(bucket, object)
+						nullMarker = markerErr != nil || marker != nil
+					}
+					if !nullMarker {
+						deleteResult.logTsNs, deleteCode, deleteHandled = s3a.routedDeleteNullVersion(owner, bucket, object, worm, bypass, false, ifMatch)
+					}
 				} else {
 					// A version id never changes kind, so a marker read here is
 					// the one deleted; markers carry no WORM guard.
