@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -857,9 +858,17 @@ func TestTheLastReadLevelIsKeptInOrderAndFailsClosed(t *testing.T) {
 	// level left on the record. Without that ordering the second keeper
 	// writes 0 at once and the held first then writes 1 over it.
 	entered, gate := make(chan struct{}), make(chan struct{})
-	var once, opened sync.Once
+	var opened sync.Once
+	var firstTaken atomic.Bool
 	openGate := func() { opened.Do(func() { close(gate) }) }
-	r.m.testAfterReadsSettle = func() { once.Do(func() { close(entered); <-gate }) }
+	// Only the first keeper is held; any later one passes straight through
+	// (sync.Once would block it too, hiding a missing keep lock).
+	r.m.testAfterReadsSettle = func() {
+		if firstTaken.CompareAndSwap(false, true) {
+			close(entered)
+			<-gate
+		}
+	}
 	first, second := make(chan error, 1), make(chan error, 1)
 	var waiting []chan error
 	defer func() { // on every exit: open the gate and join the keepers
