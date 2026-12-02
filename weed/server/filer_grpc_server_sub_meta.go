@@ -656,6 +656,9 @@ func (p *gapPass) resolve(ctx context.Context, cursor *log_buffer.MessagePositio
 		}
 		return p.park(ctx, cursor, latch, p.dataChan, "no readable in-memory entries yet")
 	}
+	// Memory serves the cursor: a park for entries the ring lacked ends only
+	// here, and its clock left running gives up the next gap at once.
+	p.gapStall.resumed()
 	return gapProceed
 }
 
