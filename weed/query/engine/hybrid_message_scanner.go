@@ -357,9 +357,8 @@ func (hms *HybridMessageScanner) scanUnflushedDataWithStats(ctx context.Context,
 			}
 		}
 
-		// Skip control entries without actual data
-		if hms.isControlEntryWithDecoded(logEntry, dataMessage) {
-			continue // Skip this entry
+		if logstore.IsControlEntry(logEntry) {
+			continue
 		}
 
 		// Skip messages outside time range
@@ -609,24 +608,6 @@ func (hms *HybridMessageScanner) countLiveLogFiles(partition topic.Partition) (i
 		return 0, err
 	}
 	return fileCount, nil
-}
-
-// isControlEntryWithDecoded checks if a log entry is a control entry using pre-decoded DataMessage
-// This avoids duplicate protobuf unmarshaling when the DataMessage is already decoded
-func (hms *HybridMessageScanner) isControlEntryWithDecoded(logEntry *filer_pb.LogEntry, dataMessage *mq_pb.DataMessage) bool {
-	// Skip entries with empty keys (same logic as subscriber)
-	if len(logEntry.Key) == 0 {
-		return true
-	}
-
-	// Check if this is a DataMessage with control field populated
-	if dataMessage != nil && dataMessage.Ctrl != nil {
-		return true
-	}
-
-	// Messages with valid keys (even if data is empty) are legitimate messages
-	// Examples: NOOP messages from Schema Registry
-	return false
 }
 
 // isSchemaless checks if the scanner is configured for a schema-less topic
@@ -1607,9 +1588,8 @@ func (s *StreamingFlushedDataSource) startStreaming() {
 				}
 			}
 
-			// Skip control entries without actual data
-			if s.hms.isControlEntryWithDecoded(logEntry, dataMessage) {
-				return false, nil // Skip this entry
+			if logstore.IsControlEntry(logEntry) {
+				return false, nil
 			}
 
 			// Convert log entry to schema_pb.RecordValue for consistent processing

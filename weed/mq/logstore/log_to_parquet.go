@@ -286,7 +286,7 @@ func writeLogFilesToParquet(filerClient filer_pb.FilerClient, partitionDir strin
 		if err := iterateLogEntries(filerClient, logFile, func(entry *filer_pb.LogEntry) error {
 
 			// Skip control entries without actual data (same logic as read operations)
-			if isControlEntry(entry) {
+			if IsControlEntry(entry) {
 				return nil
 			}
 			// a schematized row has no column to hold a message without a value, so it is still left out

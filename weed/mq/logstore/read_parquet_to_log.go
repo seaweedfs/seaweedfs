@@ -24,12 +24,12 @@ var (
 	chunkCache = chunk_cache.NewChunkCacheInMemory(256) // 256 entries, 8MB max per entry
 )
 
-// isControlEntry reports a publisher's close marker as older brokers logged
+// IsControlEntry reports a publisher's close marker as older brokers logged
 // it: only a DataMessage's key, value and time reached the log, not its Ctrl,
 // so the marker is an entry with neither key nor value. A message missing only
 // its key or only its value is data, and so is a value that happens to parse
 // as a DataMessage.
-func isControlEntry(logEntry *filer_pb.LogEntry) bool {
+func IsControlEntry(logEntry *filer_pb.LogEntry) bool {
 	return len(logEntry.Key) == 0 && len(logEntry.Data) == 0
 }
 
@@ -161,7 +161,7 @@ func newParquetReader(filerClient filer_pb.FilerClient, t topic.Topic, p topic.P
 				}
 
 				// Skip control entries without actual data
-				if isControlEntry(logEntry) {
+				if IsControlEntry(logEntry) {
 					continue
 				}
 
