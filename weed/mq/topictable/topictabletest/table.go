@@ -199,7 +199,7 @@ func NewTable(t testing.TB, f *Filer, tp topic.Topic, recordType *schema_pb.Reco
 	t.Helper()
 	tb := &Table{Filer: f, Topic: tp, admin: s3tables.NewManager(), client: s3tables.NewManagerClient(f.Client), schemaless: recordType == nil}
 	tb.admin.SetTrusted(true)
-	tb.Catalog = icebergcatalog.NewServer(tb.client, nil)
+	tb.Catalog = icebergcatalog.NewServer(f.FilerClient(), nil)
 	schema, err := topictable.Schema(recordType)
 	if err != nil {
 		t.Fatal(err)

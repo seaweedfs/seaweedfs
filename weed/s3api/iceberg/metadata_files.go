@@ -288,7 +288,11 @@ func (s *Server) readMetadataDirFile(ctx context.Context, bucketName, tablePath,
 	var buf bytes.Buffer
 	buf.Grow(int(size))
 	lookup := &lookupFileIDAdapter{fn: filer.LookupFn(fullClient)}
-	if err := filer.StreamContent(lookup, &buf, entry.GetChunks(), 0, int64(size)); err != nil {
+	streamFn, err := filer.PrepareStreamContentWithThrottler(opCtx, lookup, filer.JwtForVolumeServer, entry.GetChunks(), 0, int64(size), 0)
+	if err == nil {
+		err = streamFn(&buf)
+	}
+	if err != nil {
 		return nil, fmt.Errorf("read %s/%s: %w", metadataDir, fileName, err)
 	}
 	return buf.Bytes(), nil

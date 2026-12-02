@@ -368,6 +368,36 @@ func TestViewLoadGivesUpOnAStalledChunk(t *testing.T) {
 	}
 }
 
+// A table whose catalog record holds only the location of chunk-backed
+// metadata loads it, and a view load stalled on that file's volume server
+// gives up at its caller's deadline.
+func TestViewLoadGivesUpOnStalledCatalogMetadata(t *testing.T) {
+	tb, a, _ := twoPartitionTable(t)
+	tb.TrackByLocation(t)
+	if view := loadView(t, tb); view.Mark(a) != 10 {
+		t.Fatalf("a table tracked by location reads mark %d, want 10", view.Mark(a))
+	}
+
+	release := make(chan struct{})
+	t.Cleanup(func() { close(release) })
+	tb.Filer.OnChunk = func(string) { <-release }
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := topictable.NewTables(tb.Catalog, tb.Filer.FilerClient()).View(ctx, tb.Topic, tb.Ref, topictable.ViewRefresh)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("loaded a view whose metadata never arrived")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("a view load outlived its deadline on stalled catalog metadata")
+	}
+}
+
 func TestRawAndTombstoneRowsReadBackAsWritten(t *testing.T) {
 	f := topictabletest.StartFiler(t)
 	tb := topictabletest.NewTable(t, f, viewTopic, recordType)
