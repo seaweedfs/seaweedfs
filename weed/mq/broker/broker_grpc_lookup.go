@@ -45,6 +45,11 @@ func (b *MessageQueueBroker) LookupTopicBrokers(ctx context.Context, request *mq
 	// Note: Assignment validation is now done inside getTopicConfFromCache on cache misses
 	// This avoids 14% CPU overhead from validating on EVERY lookup
 	ret.BrokerPartitionAssignments = conf.BrokerPartitionAssignments
+	if request.IncludeRetired {
+		if ret.RetiredPartitions, err = b.listRetiredPartitions(ctx, t, conf); err != nil {
+			return ret, fmt.Errorf("list retired partitions of %s: %w", t, err)
+		}
+	}
 
 	return ret, nil
 }
@@ -299,6 +304,7 @@ func (b *MessageQueueBroker) GetTopicConfiguration(ctx context.Context, request 
 		CreatedAtNs:                createdAtNs,
 		LastUpdatedNs:              modifiedAtNs,
 		Retention:                  conf.Retention,
+		Table:                      conf.Table,
 	}
 
 	return ret, nil

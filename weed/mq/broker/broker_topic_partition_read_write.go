@@ -54,7 +54,7 @@ func (b *MessageQueueBroker) genLogFlushFunc(t topic.Topic, p topic.Partition, f
 
 		b.accessLock.Lock()
 		defer b.accessLock.Unlock()
-		if localPartition := b.localTopicManager.GetLocalPartition(t, p); localPartition != nil {
+		if localPartition := b.localTopicManager.GetLocalPartition(t, p); localPartition != nil && sameGeneration(t, localPartition.Partition, p) {
 			localPartition.NotifyLogFlushed(maxOffset)
 		}
 

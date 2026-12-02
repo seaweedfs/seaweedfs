@@ -284,6 +284,50 @@ func TestCompactDataFilesMergesStrandedRun(t *testing.T) {
 	}
 }
 
+// A file already at the target size stays out of every merge, so no merged
+// file may span its range: small files on both sides of it go to separate
+// runs, and every live file still covers a range no other one overlaps.
+func TestCompactDataFilesNeverMergesAcrossAFileLeftOut(t *testing.T) {
+	fs, client := startFakeFiler(t)
+	setup := tableSetup{BucketName: "tb", Namespace: "ns", TableName: "tbl"}
+	sortOrder, err := table.NewSortOrder(1, []table.SortField{{
+		SourceIDs: []int{1}, Transform: iceberg.IdentityTransform{}, Direction: table.SortASC, NullOrder: table.NullsFirst,
+	}})
+	if err != nil {
+		t.Fatalf("new sort order: %v", err)
+	}
+	populateBoundedTableSorted(t, fs, setup, []boundedFile{
+		{Name: "a.parquet", IDs: []int64{1, 2}, Lower: 1, Upper: 2, SizeBytes: 1 << 20},
+		{Name: "b.parquet", IDs: []int64{3, 4}, Lower: 3, Upper: 4, SizeBytes: 1 << 20},
+		{Name: "full.parquet", IDs: []int64{5, 6}, Lower: 5, Upper: 6, SizeBytes: 9 << 20},
+		{Name: "c.parquet", IDs: []int64{7, 8}, Lower: 7, Upper: 8, SizeBytes: 1 << 20},
+		{Name: "d.parquet", IDs: []int64{9, 10}, Lower: 9, Upper: 10, SizeBytes: 1 << 20},
+	}, sortOrder)
+
+	handler := NewHandler(nil)
+	config := Config{TargetFileSizeBytes: 8 << 20, MinInputFiles: 2, MaxCommitRetries: 3}
+	result, _, err := handler.compactDataFiles(context.Background(), client, setup.BucketName, setup.tablePath(), config, nil)
+	if err != nil {
+		t.Fatalf("compactDataFiles: %v", err)
+	}
+	if !strings.Contains(result, "compacted 4 files into 2") {
+		t.Fatalf("expected a run on each side of the full file, got %q", result)
+	}
+	var ranges [][2]int64
+	for _, df := range liveDataFiles(t, client, setup) {
+		lo, _ := iceberg.LiteralFromBytes(iceberg.PrimitiveTypes.Int64, df.LowerBoundValues()[1])
+		hi, _ := iceberg.LiteralFromBytes(iceberg.PrimitiveTypes.Int64, df.UpperBoundValues()[1])
+		ranges = append(ranges, [2]int64{int64(lo.(iceberg.Int64Literal)), int64(hi.(iceberg.Int64Literal))})
+	}
+	for i, a := range ranges {
+		for _, b := range ranges[i+1:] {
+			if a[0] <= b[1] && b[0] <= a[1] {
+				t.Errorf("live files cover overlapping ranges %v and %v", a, b)
+			}
+		}
+	}
+}
+
 // A declared sort order is preserved at the cost of compaction progress:
 // runs too short to merge are left for later passes instead of being
 // repacked out of order.
@@ -418,5 +462,63 @@ func TestResolveCompactionOrderSkipsGeometry(t *testing.T) {
 	order.sortEntries(entries)
 	if first := entries[0].DataFile().FilePath(); !strings.HasSuffix(first, "c.parquet") {
 		t.Errorf("first file %s, want c.parquet (the lowest id)", first)
+	}
+}
+
+// A topic table sorts by _partition, then _offset. Within a partition's bin
+// every file holds one _partition, so its files go in _offset order.
+func TestResolveCompactionOrderSkipsConstantSortField(t *testing.T) {
+	schema := iceberg.NewSchema(0,
+		iceberg.NestedField{ID: 1, Type: iceberg.PrimitiveTypes.String, Name: "_partition", Required: true},
+		iceberg.NestedField{ID: 2, Type: iceberg.PrimitiveTypes.Int64, Name: "_offset", Required: true})
+	sortOrder, err := table.NewSortOrder(1, []table.SortField{
+		{SourceIDs: []int{1}, Transform: iceberg.IdentityTransform{}, Direction: table.SortASC, NullOrder: table.NullsFirst},
+		{SourceIDs: []int{2}, Transform: iceberg.IdentityTransform{}, Direction: table.SortASC, NullOrder: table.NullsFirst},
+	})
+	if err != nil {
+		t.Fatalf("new sort order: %v", err)
+	}
+	meta, err := table.NewMetadata(schema, iceberg.UnpartitionedSpec, sortOrder, "s3://b/topic", nil)
+	if err != nil {
+		t.Fatalf("create metadata: %v", err)
+	}
+	snap := int64(1)
+	nulls := int64(0)
+	entry := func(name, partition string, lower, upper int64) iceberg.ManifestEntry {
+		b, err := iceberg.NewDataFileBuilder(*iceberg.UnpartitionedSpec, iceberg.EntryContentData, "s3://b/topic/data/"+name, iceberg.ParquetFile, map[int]any{}, nil, nil, 1, 100)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p, _ := iceberg.StringLiteral(partition).MarshalBinary()
+		lo, _ := iceberg.Int64Literal(lower).MarshalBinary()
+		hi, _ := iceberg.Int64Literal(upper).MarshalBinary()
+		b.LowerBoundValues(map[int][]byte{1: p, 2: lo}).UpperBoundValues(map[int][]byte{1: p, 2: hi})
+		b.NullValueCounts(map[int]int64{1: nulls, 2: 0})
+		return iceberg.NewManifestEntry(iceberg.EntryStatusADDED, &snap, nil, nil, b.Build())
+	}
+
+	entries := []iceberg.ManifestEntry{entry("c.parquet", "p0", 200, 299), entry("b.parquet", "p0", 100, 199), entry("a.parquet", "p0", 0, 99)}
+	order := resolveCompactionOrder(meta, entries)
+	if order == nil || order.fieldID != 2 || order.bestEffort {
+		t.Fatalf("order %+v, want the strict _offset order (field 2)", order)
+	}
+	order.sortEntries(entries)
+	for i, want := range []string{"a.parquet", "b.parquet", "c.parquet"} {
+		if got := entries[i].DataFile().FilePath(); !strings.HasSuffix(got, want) {
+			t.Errorf("file %d is %s, want %s", i, got, want)
+		}
+	}
+
+	mixed := []iceberg.ManifestEntry{entry("x.parquet", "p1", 0, 9), entry("y.parquet", "p0", 10, 19)}
+	if order := resolveCompactionOrder(meta, mixed); order == nil || order.fieldID != 1 {
+		t.Fatalf("order %+v, want _partition (field 1) where it differs between files", order)
+	}
+
+	// bounds leave nulls out: equal bounds over a column with nulls do not make it constant
+	withNulls := []iceberg.ManifestEntry{entry("m.parquet", "p0", 0, 9)}
+	nulls = 3
+	withNulls = append(withNulls, entry("n.parquet", "p0", 10, 19))
+	if order := resolveCompactionOrder(meta, withNulls); order == nil || order.fieldID != 1 {
+		t.Fatalf("order %+v, want _partition (field 1), which holds nulls besides its one value", order)
 	}
 }

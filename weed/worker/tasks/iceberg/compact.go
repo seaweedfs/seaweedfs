@@ -318,10 +318,10 @@ func (h *Handler) compactDataFiles(
 		dir, fileName string
 	}
 	var writtenArtifacts []artifact
-	committed := false
+	keepArtifacts := false
 
 	defer func() {
-		if committed || len(writtenArtifacts) == 0 {
+		if keepArtifacts || len(writtenArtifacts) == 0 {
 			return
 		}
 		// Use a detached context so cleanup completes even if ctx was canceled.
@@ -670,10 +670,12 @@ func (h *Handler) compactDataFiles(
 		return builder.SetSnapshotRef(table.MainBranch, newSnapID, table.BranchRef)
 	})
 	if err != nil {
+		// a commit that may have landed references what was written, so orphan removal decides
+		keepArtifacts = errors.Is(err, errCommitOutcomeUnknown)
 		return "", nil, fmt.Errorf("commit compaction: %w", err)
 	}
 
-	committed = true
+	keepArtifacts = true
 	metrics := map[string]int64{
 		MetricFilesMerged:  int64(totalMerged),
 		MetricFilesWritten: int64(len(newManifestEntries)),
@@ -711,18 +713,18 @@ func buildPlannedCompactionBins(entries []iceberg.ManifestEntry, targetSize int6
 	// Group entries by spec ID + partition key so that files from different
 	// partition specs are never mixed in the same compaction bin.
 	groups := make(map[string]*compactionBin)
+	// the files of each group no merge takes, which no merged file may span
+	outside := make(map[string][]iceberg.ManifestEntry)
 	for _, entry := range entries {
 		df := entry.DataFile()
+		partKey := partitionKey(df.Partition())
+		groupKey := fmt.Sprintf("spec%d\x00%s", df.SpecID(), partKey)
 		// DuckDB writes "parquet" lowercase.
-		if !strings.EqualFold(string(df.FileFormat()), string(iceberg.ParquetFile)) {
-			continue
-		}
-		if df.FileSizeBytes() >= targetSize {
+		if !strings.EqualFold(string(df.FileFormat()), string(iceberg.ParquetFile)) || df.FileSizeBytes() >= targetSize {
+			outside[groupKey] = append(outside[groupKey], entry)
 			continue
 		}
 
-		partKey := partitionKey(df.Partition())
-		groupKey := fmt.Sprintf("spec%d\x00%s", df.SpecID(), partKey)
 		bin, ok := groups[groupKey]
 		if !ok {
 			bin = &compactionBin{
@@ -741,16 +743,17 @@ func buildPlannedCompactionBins(entries []iceberg.ManifestEntry, targetSize int6
 	// filter, so a file that can never participate (oversized, another
 	// format) cannot veto ordering for the ones that can.
 	var result []compactionBin
-	for _, bin := range groups {
+	for groupKey, bin := range groups {
 		if len(bin.Entries) < minFiles {
 			continue
 		}
 		order := compactionOrderFor(meta, bin.Entries, plan)
 		order.sortEntries(bin.Entries)
-		if bin.TotalSize <= targetSize {
+		cuts := order.cutsAround(bin.Entries, outside[groupKey])
+		if bin.TotalSize <= targetSize && len(cuts) == 0 {
 			result = append(result, *bin)
 		} else if order != nil {
-			runs, leftover := splitOrderedBin(*bin, targetSize, minFiles)
+			runs, leftover := splitOrderedBin(*bin, targetSize, minFiles, cuts)
 			result = append(result, runs...)
 			if order.bestEffort && len(leftover) > 0 {
 				runtBin := compactionBin{PartitionKey: bin.PartitionKey, Partition: bin.Partition, SpecID: bin.SpecID, Entries: leftover}

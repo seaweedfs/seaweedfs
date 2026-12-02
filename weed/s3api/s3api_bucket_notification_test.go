@@ -1,9 +1,11 @@
 package s3api
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
@@ -67,6 +69,52 @@ func TestOnNotificationTargetsChange(t *testing.T) {
 	require.Nil(t, s3a.notificationTargetRegistry())
 }
 
+// fakeNotificationPublisher records what the gateway publishes; it acks
+// every message unless stalled.
+type fakeNotificationPublisher struct {
+	mu       sync.Mutex
+	stalled  bool
+	calls    int
+	synced   [][]string
+	messages []s3notification.Message
+}
+
+func (f *fakeNotificationPublisher) Sync(reg *s3notification.Registry) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.synced = append(f.synced, reg.Names())
+}
+
+func (f *fakeNotificationPublisher) Publish(ctx context.Context, messages []s3notification.Message) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(messages) > 0 {
+		f.calls++
+	}
+	f.messages = append(f.messages, messages...)
+	return !f.stalled
+}
+
+func (f *fakeNotificationPublisher) Close() {}
+
+func (f *fakeNotificationPublisher) published() []s3notification.Message {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]s3notification.Message(nil), f.messages...)
+}
+
+func TestNotificationTargetsChangeSyncsThePublisherAndForwarder(t *testing.T) {
+	publisher, forwarder := &fakeNotificationPublisher{}, &fakeNotificationPublisher{}
+	s3a := &S3ApiServer{notificationPublisher: publisher, notificationForwarder: forwarder}
+	dir, file := s3notification.TargetsDirectory, s3notification.TargetsFile
+
+	s3a.onNotificationTargetsChange(dir, nil, targetsEntry(file, testNotificationTargets))
+	s3a.onNotificationTargetsChange(dir, targetsEntry(file, testNotificationTargets), targetsEntry(file, `{"targets":[{"name":"x","type":"nope"}]}`))
+	s3a.onNotificationTargetsChange(dir, targetsEntry(file, testNotificationTargets), nil)
+	require.Equal(t, [][]string{{"orders", "raw", "off"}, nil}, publisher.synced)
+	require.Equal(t, [][]string{{"orders", "raw", "off"}, nil}, forwarder.synced)
+}
+
 func TestLoadNotificationTargets(t *testing.T) {
 	s3a := newHeadBucketTestServer(t, &fakeLookupFiler{entry: targetsEntry(s3notification.TargetsFile, testNotificationTargets)})
 	s3a.loadNotificationTargets()
@@ -104,6 +152,7 @@ const testNotificationXML = `<?xml version="1.0" encoding="UTF-8"?>
 func newNotificationTestServer(t *testing.T, bucket string, extended map[string][]byte) (*S3ApiServer, *fakeLookupFiler) {
 	t.Helper()
 	s3a, filer := newPublicAccessBlockTestServer(t, &filer_pb.Entry{Name: bucket, IsDirectory: true, Extended: extended})
+	s3a.notificationPublisher = &fakeNotificationPublisher{}
 	require.NoError(t, s3a.loadNotificationTargetsFromBytes([]byte(testNotificationTargets)))
 	return s3a, filer
 }
@@ -220,7 +269,7 @@ func TestPutBucketNotificationConfigurationRejects(t *testing.T) {
 }
 
 func TestPutBucketNotificationConfigurationAcceptsSkipHeader(t *testing.T) {
-	for _, value := range []string{"true", "false", "TRUE"} {
+	for value, testEvents := range map[string]int{"true": 0, "false": 2, "TRUE": 0} {
 		s3a, filer := newNotificationTestServer(t, "orders-eu", nil)
 		req := notificationRequest(http.MethodPut, "orders-eu", testNotificationXML)
 		req.Header.Set(s3_constants.AmzSkipDestinationValidation, value)
@@ -228,7 +277,43 @@ func TestPutBucketNotificationConfigurationAcceptsSkipHeader(t *testing.T) {
 		s3a.PutBucketNotificationConfigurationHandler(rec, req)
 		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 		require.Len(t, filer.txnSeen, 1)
+		require.Len(t, s3a.notificationPublisher.(*fakeNotificationPublisher).published(), testEvents, value)
 	}
+}
+
+func TestPutBucketNotificationConfigurationSendsTestEvents(t *testing.T) {
+	s3a, filer := newNotificationTestServer(t, "orders-eu", nil)
+	rec := httptest.NewRecorder()
+	s3a.PutBucketNotificationConfigurationHandler(rec, notificationRequest(http.MethodPut, "orders-eu", testNotificationXML))
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	require.Len(t, filer.txnSeen, 1)
+
+	messages := s3a.notificationPublisher.(*fakeNotificationPublisher).published()
+	var targets []string
+	for _, m := range messages {
+		targets = append(targets, m.Target)
+		require.Equal(t, "orders-eu/", string(m.Key))
+		require.True(t, s3notification.IsTestEvent(m.Value))
+		require.Equal(t, "orders-eu", m.Value.Fields[s3notification.ColumnBucketName].GetStringValue())
+		require.NotNil(t, m.Value.Fields[s3notification.ColumnEventTime].GetTimestampValue())
+	}
+	require.ElementsMatch(t, []string{"orders", "raw"}, targets)
+}
+
+func TestPutBucketNotificationConfigurationFailsWhenTheTestEventIsNotAcked(t *testing.T) {
+	s3a, filer := newNotificationTestServer(t, "orders-eu", nil)
+	s3a.notificationPublisher.(*fakeNotificationPublisher).stalled = true
+	rec := httptest.NewRecorder()
+	s3a.PutBucketNotificationConfigurationHandler(rec, notificationRequest(http.MethodPut, "orders-eu", testNotificationXML))
+	require.Equal(t, http.StatusBadRequest, rec.Code)
+	require.Contains(t, rec.Body.String(), "<Code>InvalidArgument</Code>")
+	require.Contains(t, rec.Body.String(), "arn:aws:sns:us-east-1:123456789012:orders, arn:aws:sqs:::raw")
+	require.Empty(t, filer.txnSeen, "a configuration whose destination did not ack must not be stored")
+
+	// Removing the configuration sends nothing, so nothing can fail it.
+	rec = httptest.NewRecorder()
+	s3a.PutBucketNotificationConfigurationHandler(rec, notificationRequest(http.MethodPut, "orders-eu", `<NotificationConfiguration/>`))
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 }
 
 func TestPutBucketNotificationConfigurationWithoutTargets(t *testing.T) {

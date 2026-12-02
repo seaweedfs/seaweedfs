@@ -126,7 +126,7 @@ func (fs *FilerServer) extractZipArchive(ctx context.Context, w http.ResponseWri
 		if memberSO.DiskType == "" {
 			memberSO.DiskType = fs.option.DiskType
 		}
-		if strings.HasPrefix(writePath, "/etc") {
+		if util.IsEqualOrUnder(writePath, filer.DirectoryEtcRoot) {
 			memberSO.SaveInside = true
 		}
 		return memberSO, nil
@@ -266,7 +266,7 @@ func (fs *FilerServer) saveExtractedEntry(ctx context.Context, destPath string, 
 	// multipart upload; the declared size keeps a corrupt archive from
 	// buffering more than it advertised.
 	if so.SaveInside {
-		if memberSize < 0 || memberSize > filer.ZipExtractMaxBytes {
+		if memberSize < 0 || memberSize > saveInsideMaxBytes {
 			return nil, fmt.Errorf("zip member %s size %d out of bounds", fileName, memberSize)
 		}
 		var buf bytes.Buffer

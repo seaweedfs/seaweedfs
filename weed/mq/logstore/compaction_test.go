@@ -40,6 +40,8 @@ type compactionFiler struct {
 	entries map[string]*filer_pb.Entry
 	blobs   map[string][]byte
 	volume  *httptest.Server
+	// failConfReads is how many more topic.conf lookups fail
+	failConfReads int
 }
 
 // compactionFileKeys numbers file ids across fixtures, as the parquet reader's
@@ -76,6 +78,10 @@ func (f *compactionFiler) ListEntries(req *filer_pb.ListEntriesRequest, stream g
 func (f *compactionFiler) LookupDirectoryEntry(_ context.Context, req *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if req.Name == "topic.conf" && f.failConfReads > 0 {
+		f.failConfReads--
+		return nil, fmt.Errorf("filer unavailable")
+	}
 	entry, found := f.entries[string(util.NewFullPath(req.Directory, req.Name))]
 	if !found {
 		return nil, fmt.Errorf("%s/%s: %w", req.Directory, req.Name, filer_pb.ErrNotFound)
@@ -389,6 +395,37 @@ func TestCompactedSchemalessRowsKeepTheirOffsets(t *testing.T) {
 	}
 }
 
+// Only a publisher's close marker, an entry with neither key nor value, is
+// left out of parquet: a keyless message, a message without a value, and a
+// value that happens to parse as a control message are data.
+func TestCompactionKeepsKeylessAndValuelessMessages(t *testing.T) {
+	// a JSON string whose bytes parse as a DataMessage carrying a Ctrl
+	jsonString := []byte(`" ` + strings.Repeat("h1", 15) + `h"`)
+	if parsed := (&mq_pb.DataMessage{}); proto.Unmarshal(jsonString, parsed) != nil || parsed.Ctrl == nil {
+		t.Fatalf("%s does not parse as a control message", jsonString)
+	}
+	f, client := newCompactionFiler(t)
+	f.putTopicConf(t)
+	base := time.Date(2026, 11, 30, 10, 0, 0, 0, time.UTC).UnixNano()
+	f.putLogEntries(t, time.Unix(0, base),
+		&filer_pb.LogEntry{TsNs: base + 1, Data: []byte("keyless"), Offset: 0},
+		&filer_pb.LogEntry{TsNs: base + 2, Key: []byte("tombstone"), Offset: 1},
+		&filer_pb.LogEntry{TsNs: base + 3, Key: []byte("json"), Data: jsonString, Offset: 2},
+		&filer_pb.LogEntry{TsNs: base + 4, Offset: 3}, // a close marker an older broker logged
+		&filer_pb.LogEntry{TsNs: base + 5, Key: []byte("k4"), Data: []byte("value-4"), Offset: 4})
+	compactSchemaless(t, client)
+	f.removeLogFiles()
+
+	var got []string
+	for _, entry := range readParquetAtOffsets(t, client, 5) {
+		got = append(got, fmt.Sprintf("%d:%s:%s", entry.Offset, entry.Key, entry.Data))
+	}
+	want := []string{"0::keyless", "1:tombstone:", "2:json:" + string(jsonString), "4:k4:value-4"}
+	if !slices.Equal(got, want) {
+		t.Errorf("read %q, want %q", got, want)
+	}
+}
+
 // A callback that says it is done stops a read of compacted rows too.
 func TestParquetReadStopsWhenTheCallbackIsDone(t *testing.T) {
 	f, client := newCompactionFiler(t)
@@ -398,7 +435,7 @@ func TestParquetReadStopsWhenTheCallbackIsDone(t *testing.T) {
 	f.removeLogFiles()
 
 	var keys []string
-	_, isDone, err := GenMergedReadFunc(client, compactionTopic, compactionPartition)(log_buffer.NewMessagePosition(1, -2), 0, func(entry *filer_pb.LogEntry) (bool, error) {
+	_, isDone, err := GenMergedReadFunc(client, compactionTopic, compactionPartition, nil)(log_buffer.NewMessagePosition(1, -2), 0, func(entry *filer_pb.LogEntry) (bool, error) {
 		keys = append(keys, string(entry.Key))
 		return len(keys) == 3, nil
 	})
@@ -481,7 +518,7 @@ func (f *compactionFiler) putWindows(t *testing.T, first, count, size int) {
 // fetchOffsets fetches through the broker's merged reader as a Kafka fetch does.
 func fetchOffsets(t *testing.T, client listingFilerClient, end, start int64) (got []int64) {
 	t.Helper()
-	lb := log_buffer.NewLogBuffer("test", time.Hour, nil, GenMergedReadFunc(client, compactionTopic, compactionPartition), func() {})
+	lb := log_buffer.NewLogBuffer("test", time.Hour, nil, GenMergedReadFunc(client, compactionTopic, compactionPartition, nil), func() {})
 	t.Cleanup(lb.ShutdownLogBuffer)
 	if err := lb.InitializeOffsetFromExistingData(func() (int64, error) { return end - 1, nil }); err != nil {
 		t.Fatal(err)
@@ -539,7 +576,7 @@ func TestMergedOffsetReadDeliversCompactedOffsetsOnce(t *testing.T) {
 
 	for _, start := range []int64{0, 700} {
 		var got []int64
-		if _, _, err := GenMergedReadFunc(client, compactionTopic, compactionPartition)(log_buffer.NewMessagePositionFromOffset(start), 0, func(entry *filer_pb.LogEntry) (bool, error) {
+		if _, _, err := GenMergedReadFunc(client, compactionTopic, compactionPartition, nil)(log_buffer.NewMessagePositionFromOffset(start), 0, func(entry *filer_pb.LogEntry) (bool, error) {
 			got = append(got, entry.Offset)
 			return false, nil
 		}); err != nil {
@@ -551,7 +588,7 @@ func TestMergedOffsetReadDeliversCompactedOffsetsOnce(t *testing.T) {
 	}
 	// the source logs still hold these offsets, so they are read as written
 	var first *filer_pb.LogEntry
-	if _, _, err := GenMergedReadFunc(client, compactionTopic, compactionPartition)(log_buffer.NewMessagePositionFromOffset(0), 0, func(entry *filer_pb.LogEntry) (bool, error) {
+	if _, _, err := GenMergedReadFunc(client, compactionTopic, compactionPartition, nil)(log_buffer.NewMessagePositionFromOffset(0), 0, func(entry *filer_pb.LogEntry) (bool, error) {
 		first = entry
 		return true, nil
 	}); err != nil {
@@ -568,9 +605,9 @@ func TestMergedOffsetReadDeliversCompactedOffsetsOnce(t *testing.T) {
 	}
 }
 
-// Compaction drops a message with no key, so parquet lacks its offset; while its
-// source log is present the message is still read from it.
-func TestMergedOffsetReadKeepsAMessageCompactionDropped(t *testing.T) {
+// A keyless message is in its log and in its parquet row; the merged read
+// delivers it once.
+func TestMergedOffsetReadDeliversAKeylessMessageOnce(t *testing.T) {
 	f, client := newCompactionFiler(t)
 	f.putTopicConf(t)
 	base := time.Date(2026, 11, 30, 10, 0, 0, 0, time.UTC).UnixNano()
@@ -584,7 +621,7 @@ func TestMergedOffsetReadKeepsAMessageCompactionDropped(t *testing.T) {
 	}
 
 	var got []string
-	if _, _, err := GenMergedReadFunc(client, compactionTopic, compactionPartition)(log_buffer.NewMessagePositionFromOffset(0), 0, func(entry *filer_pb.LogEntry) (bool, error) {
+	if _, _, err := GenMergedReadFunc(client, compactionTopic, compactionPartition, nil)(log_buffer.NewMessagePositionFromOffset(0), 0, func(entry *filer_pb.LogEntry) (bool, error) {
 		got = append(got, fmt.Sprintf("%d:%s", entry.Offset, entry.Data))
 		return false, nil
 	}); err != nil {
@@ -607,10 +644,41 @@ func TestMergedReadFailsWhenParquetCannotBeSetUp(t *testing.T) {
 	}
 	f.entries[compactionTopic.Dir()+"/topic.conf"] = &filer_pb.Entry{Name: "topic.conf", Content: conf, Attributes: &filer_pb.FuseAttributes{}}
 
-	read := GenMergedReadFunc(client, compactionTopic, compactionPartition)
+	read := GenMergedReadFunc(client, compactionTopic, compactionPartition, nil)
 	_, _, err = read(log_buffer.NewMessagePositionFromOffset(0), 0, func(*filer_pb.LogEntry) (bool, error) { return false, nil })
 	if err == nil {
 		t.Fatal("a read reaching parquet with an unusable schema returned no error")
+	}
+}
+
+// A topic.conf read failing when the reader is built fails the reads that need
+// parquet until it succeeds, rather than finding no compacted rows: a sealed
+// partition's reader would otherwise skip them to the high water mark.
+func TestMergedReadRetriesATopicConfReadThatFailed(t *testing.T) {
+	f, client := newCompactionFiler(t)
+	f.putTopicConf(t)
+	f.putWindows(t, 0, 1000, 500)
+	compactSchemaless(t, client)
+	f.removeLogFiles()
+	f.putWindows(t, 1000, 1000, 500)
+
+	f.mu.Lock()
+	f.failConfReads = 1
+	f.mu.Unlock()
+	read, cache := GenMergedReadFunc(client, compactionTopic, compactionPartition, nil), log_buffer.NewDiskChunkCache()
+	if messages, next, end, err := log_buffer.ReadFlushedMessagesAtOffset(read, cache, 0, 2000, 0, 3, 1<<20); err == nil {
+		t.Fatalf("read with topic.conf unreadable: %d messages, next %d, end %v; want an error", len(messages), next, end)
+	}
+	messages, _, _, err := log_buffer.ReadFlushedMessagesAtOffset(read, cache, 0, 2000, 0, 3, 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []int64
+	for _, m := range messages {
+		got = append(got, m.Offset)
+	}
+	if !slices.Equal(got, []int64{0, 1, 2}) {
+		t.Errorf("read once topic.conf is back: %v, want [0 1 2]", got)
 	}
 }
 

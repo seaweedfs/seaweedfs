@@ -1391,6 +1391,20 @@ func (h *S3TablesHandler) readTableMetadata(ctx context.Context, client filer_pb
 	return tableMetadata(entry)
 }
 
+// TableRegistered reports whether a table is registered under the name, as
+// GetTable finds it but before any policy hides it from the caller.
+func TableRegistered(ctx context.Context, client filer_pb.SeaweedFilerClient, bucketName, namespace, tableName string) (bool, error) {
+	dir, name := splitPath(GetTablePath(bucketName, namespace, tableName))
+	resp, err := filer_pb.LookupEntry(ctx, client, &filer_pb.LookupDirectoryEntryRequest{Directory: dir, Name: name})
+	if err == nil {
+		_, err = tableMetadata(resp.Entry)
+	}
+	if errors.Is(err, filer_pb.ErrNotFound) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
 // tableMetadata extracts the table-metadata xattr from an entry. A view stored
 // at the same name is reported absent, the way GetTable and the renamer's
 // entry-type check already treat kind mismatches, and so is a record its
