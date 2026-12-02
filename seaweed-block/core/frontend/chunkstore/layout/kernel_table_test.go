@@ -29,7 +29,7 @@ var kernelStates = []string{"absent", "unclaimed", "idle", "snap", "clean", "det
 var kernelEntries = []string{
 	"CreateVolume", "CreateTarget", "StartHigher", "StartHigherCannotStart", "StartOwn", "StartOwnOtherFresh", "StartOwnOtherFreshCannotStart", "StartOwnOtherOld",
 	"Claim", "Begin", "Commit", "CommitNew", "CommitLower", "Abort", "BeginClean", "EndClean",
-	"RemoveUnreachable", "DeleteSnapshot", "RetireSnapshot", "AddDependent", "ReleaseDependent",
+	"RemoveUnreachable", "DeleteSnapshot", "DeleteSnapshotAt", "RetireSnapshot", "AddDependent", "ReleaseDependent",
 	"MarkDeleting", "MarkDeleted", "DeletedHeadCreate",
 }
 
@@ -101,6 +101,13 @@ func kernelCell(t *testing.T, state, entry string) string {
 		d := h.Snapshots["daily"]
 		d.Dependents = []Dependent{{Target: "t", TargetID: idFor("t"), Root: d.Root}}
 		h.Snapshots["daily"] = d
+	}
+	if entry == "DeleteSnapshotAt" {
+		h.Version = HeadVersion1
+		if s, ok := h.Snapshots["daily"]; ok {
+			s.Gen = 7
+			h.Snapshots["daily"] = s
+		}
 	}
 	nv := newMemNewVolume()
 	vol := Volume{ID: idFor("v1"), Name: "v1", Geometry: tableGeometry, Format: VolumeFormat}
@@ -217,6 +224,8 @@ func kernelCell(t *testing.T, state, entry string) string {
 		_, err = RemoveUnreachable(ctx, nv, r, o, me, "c1", 0, orphans)
 	case "DeleteSnapshot":
 		_, err = RunDeleteSnapshot(ctx, nv, "daily")
+	case "DeleteSnapshotAt":
+		_, err = RunDeleteSnapshotAt(ctx, nv, "daily", 7)
 	case "RetireSnapshot":
 		_, err = RunRetireSnapshot(ctx, nv, "daily", 1)
 	case "AddDependent":
@@ -265,6 +274,7 @@ var kernelExpected = map[string]map[string]string{
 	"EndClean":                      {"absent": "HeadAbsent", "unclaimed": "NotHolder", "idle": "noop", "snap": "NoSession", "clean": "write", "detached": "Detached", "deleting": "VolumeDeleting", "deleted": "VolumeDeleting"},
 	"RemoveUnreachable":             {"absent": "HeadAbsent", "unclaimed": "NotHolder", "idle": "NoSession", "snap": "NoSession", "clean": "write", "detached": "Detached", "deleting": "VolumeDeleting", "deleted": "VolumeDeleting"},
 	"DeleteSnapshot":                {"absent": "HeadAbsent", "unclaimed": "noop", "idle": "write", "snap": "write", "clean": "write", "detached": "write", "deleting": "VolumeDeleting", "deleted": "VolumeDeleting"},
+	"DeleteSnapshotAt":              {"absent": "HeadAbsent", "unclaimed": "noop", "idle": "write", "snap": "write", "clean": "write", "detached": "write", "deleting": "VolumeDeleting", "deleted": "VolumeDeleting"},
 	"RetireSnapshot":                {"absent": "HeadAbsent", "unclaimed": "noop", "idle": "write", "snap": "write", "clean": "write", "detached": "write", "deleting": "VolumeDeleting", "deleted": "VolumeDeleting"},
 	"AddDependent":                  {"absent": "HeadAbsent", "unclaimed": "NoSnapshot", "idle": "write", "snap": "write", "clean": "write", "detached": "write", "deleting": "VolumeDeleting", "deleted": "VolumeDeleting"},
 	"ReleaseDependent":              {"absent": "HeadAbsent", "unclaimed": "noop", "idle": "write", "snap": "write", "clean": "write", "detached": "write", "deleting": "unreachable", "deleted": "unreachable"},
@@ -304,7 +314,7 @@ var kernelEntryFuncs = map[string]string{
 	"CreateVolume": "CreateVolume", "CreateTarget": "CreateTarget", "StartHigher": "Start", "StartOwn": "Start",
 	"StartOwnOtherFresh": "Start", "StartOwnOtherOld": "Start", "StartHigherCannotStart": "Start", "StartOwnOtherFreshCannotStart": "Start", "Claim": "RunClaim",
 	"Begin": "RunBegin", "Commit": "RunCommit", "CommitNew": "RunCommit", "CommitLower": "RunCommit", "Abort": "RunAbort", "BeginClean": "RunBeginClean", "EndClean": "RunEndClean",
-	"RemoveUnreachable": "RemoveUnreachable", "DeleteSnapshot": "RunDeleteSnapshot", "RetireSnapshot": "RunRetireSnapshot",
+	"RemoveUnreachable": "RemoveUnreachable", "DeleteSnapshot": "RunDeleteSnapshot", "DeleteSnapshotAt": "RunDeleteSnapshotAt", "RetireSnapshot": "RunRetireSnapshot",
 	"AddDependent": "RunAddDependent", "ReleaseDependent": "RunReleaseDependent", "MarkDeleting": "RunMarkDeleting",
 	"MarkDeleted": "RunMarkDeleted", "DeletedHeadCreate": "OperatorReleaseDependent",
 }
