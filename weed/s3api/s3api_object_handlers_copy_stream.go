@@ -131,7 +131,12 @@ func (s3a *S3ApiServer) streamCopyChunkRange(
 	mw := multipart.NewWriter(pipeWriter)
 	contentType := mw.FormDataContentType()
 
+	// A failed POST says nothing of which leg broke; the source's own read
+	// error does. Only a destination failure is worth another volume.
+	srcBody := &copySourceReader{ctx: streamCtx, r: srcResp.Body}
+	producerDone := make(chan struct{})
 	go func() {
+		defer close(producerDone)
 		// CloseWithError on the writer end propagates the failure to the
 		// HTTP transport reading from pipeReader, which then aborts the
 		// POST. Plain Close (with err==nil) sends EOF normally.
@@ -154,9 +159,9 @@ func (s3a *S3ApiServer) streamCopyChunkRange(
 			return
 		}
 
-		src := io.Reader(srcResp.Body)
+		src := io.Reader(srcBody)
 		if digestWriter != nil && !bodyIsGzipped {
-			src = io.TeeReader(srcResp.Body, digestWriter)
+			src = io.TeeReader(srcBody, digestWriter)
 		}
 		if _, err := io.Copy(fw, src); err != nil {
 			if shouldLogStreamError(err) {
@@ -189,14 +194,19 @@ func (s3a *S3ApiServer) streamCopyChunkRange(
 	resp, err := util_http.GetGlobalHttpClient().Do(req)
 	if err != nil {
 		// Closing the reader unblocks the producer if it was still mid-write;
-		// the deferred cancel above also stops any in-flight source read.
+		// cancelling stops any in-flight source read.
 		pipeReader.CloseWithError(err)
-		return fmt.Errorf("POST: %w", err)
+		cancel()
+		<-producerDone
+		if srcBody.err != nil {
+			return fmt.Errorf("read %s: %w", srcUrl, srcBody.err)
+		}
+		return &copyUploadError{err: fmt.Errorf("POST: %w", err)}
 	}
 	defer util_http.CloseResponse(resp)
 
 	if resp.StatusCode >= 400 {
-		return fmt.Errorf("POST %s: %s", dstUrl, resp.Status)
+		return &copyUploadError{status: resp.StatusCode, err: fmt.Errorf("POST %s: %s", dstUrl, resp.Status)}
 	}
 	return nil
 }
@@ -264,4 +274,22 @@ func shouldLogStreamError(err error) bool {
 	// after the POST failed; the underlying error is reported via the POST
 	// path, no need to log twice.
 	return err != nil && err != io.ErrClosedPipe
+}
+
+// copySourceReader records why a streamed copy could not read its source, so
+// that failure is told apart from one of the destination. A read cut by the
+// copy's own cancellation is not recorded. The producer writes err; the caller
+// reads it after the producer has finished.
+type copySourceReader struct {
+	ctx context.Context
+	r   io.Reader
+	err error
+}
+
+func (s *copySourceReader) Read(p []byte) (int, error) {
+	n, err := s.r.Read(p)
+	if err != nil && err != io.EOF && s.err == nil && s.ctx.Err() == nil {
+		s.err = err
+	}
+	return n, err
 }
