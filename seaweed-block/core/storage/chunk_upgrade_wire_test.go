@@ -215,8 +215,13 @@ func TestV11UpgradePassRewindsBelowItsCursorAfterARebuiltPage(t *testing.T) {
 				waitReached(t, reached)
 				closed := make(chan error, 1)
 				go func() { closed <- l.Close() }() // the stop, not a release, lets the held compare go
-				if err := <-closed; err != nil {
-					t.Fatal(err)
+				select {
+				case err := <-closed:
+					if err != nil {
+						t.Fatal(err)
+					}
+				case <-time.After(10 * time.Second):
+					t.Fatal("Close waited for the rest of the pass")
 				}
 				upgradeCompareTestHook = nil
 			} else {
