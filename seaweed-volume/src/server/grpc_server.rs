@@ -1472,15 +1472,21 @@ impl VolumeServer for VolumeGrpcService {
     ) -> Result<Response<volume_server_pb::VacuumVolumeCheckResponse>, Status> {
         let vid = VolumeId(request.into_inner().volume_id);
         let store = self.state.store.read().unwrap();
-        let (garbage_ratio, disk_space_low) = match store.find_volume(vid) {
+        let (garbage_ratio, disk_space_low, can_delete_mark) = match store.find_volume(vid) {
             Some((_, vol)) => {
                 // disk_space_low only counts when it is the sole read-only
                 // cause — an operator mark or I/O quarantine still shields
                 // the volume.
                 let (_, no_write_or_delete, no_write_can_delete, is_low) = vol.read_only_reasons();
+                // A readonlyCanDelete mark keeps taking deletes, so compacting
+                // their space away stays within it; a mark that refuses
+                // deletes or an I/O quarantine still wins. A remote-tiered
+                // volume carries the same flag but cannot be compacted in
+                // place.
                 (
                     vol.garbage_level(),
                     is_low && !no_write_or_delete && !no_write_can_delete,
+                    no_write_can_delete && !no_write_or_delete && !vol.has_remote_file(),
                 )
             }
             None => {
@@ -1490,6 +1496,7 @@ impl VolumeServer for VolumeGrpcService {
         Ok(Response::new(volume_server_pb::VacuumVolumeCheckResponse {
             garbage_ratio,
             disk_space_low,
+            can_delete_mark,
         }))
     }
 

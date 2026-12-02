@@ -40,6 +40,55 @@ func TestVacuumVolumeCheckSuccessAndMissingVolume(t *testing.T) {
 	}
 }
 
+// can_delete_mark reports a readonlyCanDelete mark, the read-only cause a
+// sweep compacts through; a plain read-only mark refuses deletes and is not one.
+func TestVacuumVolumeCheckReportsCanDeleteMark(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping integration test in short mode")
+	}
+
+	clusterHarness := framework.StartVolumeCluster(t, matrix.P1())
+	conn, grpcClient := framework.DialVolumeServer(t, clusterHarness.VolumeGRPCAddress())
+	defer conn.Close()
+
+	const volumeID = uint32(32)
+	framework.AllocateVolume(t, grpcClient, volumeID, "")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	check := func(stage string, want bool) {
+		t.Helper()
+		resp, err := grpcClient.VacuumVolumeCheck(ctx, &volume_server_pb.VacuumVolumeCheckRequest{VolumeId: volumeID})
+		if err != nil {
+			t.Fatalf("%s: VacuumVolumeCheck failed: %v", stage, err)
+		}
+		if resp.GetCanDeleteMark() != want {
+			t.Fatalf("%s: can_delete_mark = %v, want %v", stage, resp.GetCanDeleteMark(), want)
+		}
+	}
+
+	check("writable", false)
+
+	_, err := grpcClient.VolumeMarkReadonly(ctx, &volume_server_pb.VolumeMarkReadonlyRequest{VolumeId: volumeID, CanDelete: true})
+	if err != nil {
+		t.Fatalf("VolumeMarkReadonly canDelete failed: %v", err)
+	}
+	check("readonlyCanDelete", true)
+
+	_, err = grpcClient.VolumeMarkReadonly(ctx, &volume_server_pb.VolumeMarkReadonlyRequest{VolumeId: volumeID})
+	if err != nil {
+		t.Fatalf("VolumeMarkReadonly failed: %v", err)
+	}
+	check("readonly", false)
+
+	_, err = grpcClient.VolumeMarkWritable(ctx, &volume_server_pb.VolumeMarkWritableRequest{VolumeId: volumeID})
+	if err != nil {
+		t.Fatalf("VolumeMarkWritable failed: %v", err)
+	}
+	check("writable again", false)
+}
+
 func TestVacuumMaintenanceModeRejections(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping integration test in short mode")

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -610,6 +611,72 @@ func TestVacuumReadOnlyDiskLowVolume(t *testing.T) {
 		if !want[vid] {
 			t.Errorf("volume %d vacuum-committed unexpectedly", vid)
 		}
+	}
+}
+
+// A sweep also compacts a read-only replica the volume server reports as held
+// by a readonlyCanDelete mark, unless the master pushed that mark itself for
+// a duplicate-id quarantine. The compacted replica stays out of the writables.
+func TestVacuumReadOnlyCanDeleteMarkedVolume(t *testing.T) {
+	fake := &fakeVacuumServer{
+		checks: map[uint32]*volume_server_pb.VacuumVolumeCheckResponse{
+			1: {GarbageRatio: 0.9, CanDeleteMark: true},
+			2: {GarbageRatio: 0.9, CanDeleteMark: true},
+			3: {GarbageRatio: 0.1, CanDeleteMark: true},
+			4: {GarbageRatio: 0.9},
+		},
+	}
+	grpcPort, dialOption := startFakeVolumeServer(t, fake)
+
+	topo := NewTopology("weedfs", sequence.NewMemorySequencer(), 32*1024, 5, false)
+	dn := topo.GetOrCreateDataCenter("dc1").GetOrCreateRack("rack1").
+		GetOrCreateDataNode("127.0.0.1", 8080, grpcPort, "127.0.0.1", "dn", map[string]uint32{"": 10})
+
+	vl := topo.GetVolumeLayout("c", &super_block.ReplicaPlacement{}, needle.EMPTY_TTL, types.ToDiskType(""))
+	var volumes []storage.VolumeInfo
+	for vid := needle.VolumeId(1); vid <= 4; vid++ {
+		volumes = append(volumes, storage.VolumeInfo{
+			Id:                vid,
+			Size:              1 << 20,
+			Collection:        "c",
+			ReadOnly:          true,
+			ReadOnlyCanDelete: true,
+			ModifiedAtSecond:  time.Now().Unix(),
+			Version:           needle.GetCurrentVersion(),
+			ReplicaPlacement:  &super_block.ReplicaPlacement{},
+			Ttl:               needle.EMPTY_TTL,
+		})
+	}
+	dn.UpdateVolumes(volumes)
+	for _, v := range volumes {
+		topo.RegisterVolumeLayout(v, dn)
+	}
+	// Registration starts async duplicate-id checks, which release a record
+	// they find no conflict for; let them finish before planting one.
+	topo.duplicateFlagChecks.Wait()
+	topo.quarantinedVolumeIds.Store(quarantinedVolume{dn.Id(), 2}, quarantinedVolumeState{reported: true, enforced: true})
+	c := NewCollection("c", topo.volumeSizeLimit, false)
+
+	for vid := needle.VolumeId(1); vid <= 4; vid++ {
+		vl.accessLock.RLock()
+		ll := vl.vid2location[vid].Copy()
+		vl.accessLock.RUnlock()
+		topo.vacuumOneVolumeId(dialOption, vl, c, 0.3, ll, vid, 0, true)
+	}
+
+	fake.mu.Lock()
+	committed := append([]uint32(nil), fake.committed...)
+	fake.mu.Unlock()
+	// 2 is the master's own quarantine, 3 is below the threshold, and 4 is
+	// read-only by a mark that refuses deletes.
+	if want := []uint32{1}; !slices.Equal(committed, want) {
+		t.Fatalf("vacuum-committed %v, want %v", committed, want)
+	}
+	vl.accessLock.RLock()
+	_, writable := vl.writableMembers[1]
+	vl.accessLock.RUnlock()
+	if writable {
+		t.Fatal("the compacted read-only replica must stay out of the writables")
 	}
 }
 
