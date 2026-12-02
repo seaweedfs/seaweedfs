@@ -76,10 +76,18 @@ func (b *fakeBroker) purgeBefore(rangeStart int32, start int64) {
 	b.logs[fakeLogKey{b.version, rangeStart}].start = start
 }
 
-// repartition replaces the current generation, which is retired and sealed.
-func (b *fakeBroker) repartition(version int64, count int32) {
+// repartition replaces the current generation, which is retired and sealed,
+// after adding last records to its first partition in the same step.
+func (b *fakeBroker) repartition(version int64, count int32, last ...string) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	for _, name := range last {
+		value, err := proto.Marshal(namedRecord(name))
+		if err != nil {
+			panic(err)
+		}
+		b.appendLocked(fakeLogKey{b.version, 0}, value)
+	}
 	if b.retired == nil {
 		b.retired = map[int64]int32{}
 	}
@@ -609,6 +617,29 @@ func TestForwarderReplacesAPausedLoopOnlyOnceItEnds(t *testing.T) {
 	if got := s.hook.deliveredNames(t); strings.Join(got, ",") != "a1,a2" {
 		t.Fatalf("delivered %v, want a1,a2 once each", got)
 	}
+}
+
+// While a drained range is not sealed yet, the topic offers it neither as
+// assigned nor as retired; the new ranges wait for it, so no key's new record
+// goes out before its old ones.
+func TestForwarderHoldsTheNewRangesWhileAnOldOneIsUnsealed(t *testing.T) {
+	s := newForwarderSetup(t)
+	s.broker.repartition(5_000_000_123, 2)
+	s.broker.appendRecords("a1")
+	s.forwarder(t, "gw1").Sync(s.registry(t, "held"))
+	waitForRecords(t, s.hook, []string{"a1"})
+
+	// a2 lands just before the repartition, whose drain has not sealed the old range
+	s.broker.setSealed(5_000_000_123, false)
+	s.broker.repartition(9_000_000_456, 4, "a2")
+	s.broker.appendRecords("a3")
+	time.Sleep(10 * 20 * time.Millisecond)
+	if got := s.hook.deliveredNames(t); strings.Join(got, ",") != "a1" {
+		t.Fatalf("delivered %v while the old range was unsealed, want only a1", got)
+	}
+
+	s.broker.setSealed(5_000_000_123, true)
+	waitForRecords(t, s.hook, []string{"a1", "a2", "a3"})
 }
 
 func TestForwarderWaitsAtAnOffsetTheBrokerReturnsNothingFor(t *testing.T) {

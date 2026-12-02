@@ -7,6 +7,7 @@ import (
 	"math"
 	"reflect"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -42,6 +43,7 @@ const (
 	forwardMinBackoff        = time.Second
 	forwardMaxBackoff        = time.Minute
 	forwardPartitionRefresh  = 30 * time.Second
+	forwardHoldLogInterval   = time.Minute
 	forwardStallWarnInterval = time.Minute
 	// A lock still held this long after a refused save was renewed after the
 	// refusal, so the generation that refused it no longer holds the lock.
@@ -315,7 +317,12 @@ func (tf *targetForwarder) lead(ctx context.Context, lock forwarderLock, generat
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	tf.reportUnlisted(ctx, append(append([]*forwardPartition(nil), current...), retired...))
+	settled := map[string]bool{}
+	unsettled, err := tf.unsettledRanges(ctx, current, retired, settled)
+	if err != nil {
+		glog.V(0).Infof("notification target %s: list stored offsets: %v", tf.name, err)
+	}
+	var heldLogged time.Time
 	results := make(chan error)
 	// keyed by directory: the topic lists a retired range at the resolution of
 	// its generation's directory name, while its assignment carried nanoseconds
@@ -369,9 +376,13 @@ func (tf *targetForwarder) lead(ctx context.Context, lock forwarderLock, generat
 				start(r)
 			}
 		}
+		if len(unsettled) > 0 && time.Since(heldLogged) >= forwardHoldLogInterval {
+			heldLogged = time.Now()
+			glog.Warningf("notification target %s: holding its new partitions until %v, drained but not sealed yet, are offered as retired", tf.name, unsettled)
+		}
 		for _, c := range current {
 			listed[dir(c)] = true
-			if loops[dir(c)] == nil && oldest == math.MaxInt64 {
+			if loops[dir(c)] == nil && oldest == math.MaxInt64 && len(unsettled) == 0 {
 				start(c)
 			}
 		}
@@ -393,7 +404,9 @@ func (tf *targetForwarder) lead(ctx context.Context, lock forwarderLock, generat
 	ticker := time.NewTicker(tf.f.partitionRefresh)
 	defer ticker.Stop()
 	var deposed error
-	for running > 0 {
+	done := ctx.Done()
+	// held, the lead stays to look again even with no loop running
+	for running > 0 || (len(unsettled) > 0 && ctx.Err() == nil) {
 		select {
 		case err := <-results:
 			running--
@@ -403,7 +416,13 @@ func (tf *targetForwarder) lead(ctx context.Context, lock forwarderLock, generat
 		case <-ticker.C:
 			if found, gone, err := tf.lookUp(ctx); err == nil {
 				current, retired = found, gone
+				if held, err := tf.unsettledRanges(ctx, current, retired, settled); err == nil {
+					unsettled = held
+				}
 			}
+		case <-done:
+			// running loops end on their own and report
+			done = nil
 		}
 		if ctx.Err() == nil {
 			adopt()
@@ -713,28 +732,56 @@ func (tf *targetForwarder) lookUp(ctx context.Context) (current, retired []*forw
 	return nil, nil, lastErr
 }
 
-// reportUnlisted warns of each partition holding a stored offset that the
-// topic lists neither as assigned nor as retired: a drained range not sealed
-// yet, which is forwarded once it is offered, or one whose files are gone.
-func (tf *targetForwarder) reportUnlisted(ctx context.Context, partitions []*forwardPartition) {
+// unsettledRanges lists the partition directories holding a stored offset that
+// the topic offers neither as assigned nor as retired and that may still hold
+// records past it: a range a repartition drained but has not sealed yet. Its
+// records precede the new ranges' records of the same keys, so while one is
+// unsettled the new ranges wait. A range that answers a read with nothing past
+// its stored offset, sealed and empty or already delivered, is settled.
+func (tf *targetForwarder) unsettledRanges(ctx context.Context, current, retired []*forwardPartition, settled map[string]bool) ([]string, error) {
 	listCtx, cancel := context.WithTimeout(ctx, forwardRPCTimeout)
 	defer cancel()
 	stored, err := tf.f.positions.ListConsumerGroupPositions(listCtx, tf.topic, ForwarderGroup)
 	if err != nil {
-		glog.V(0).Infof("notification target %s: list stored offsets: %v", tf.name, err)
-		return
+		return nil, err
 	}
-	for _, p := range partitions {
+	var ringSize int32
+	for _, p := range append(append([]*forwardPartition(nil), current...), retired...) {
 		delete(stored, topic.PartitionDir(tf.topic, p.partition))
+		ringSize = p.partition.RingSize
 	}
+	var unsettled []string
 	for dir, position := range stored {
-		// a range retired empty holds offset 0 and is never offered
-		if position.Value == 0 {
+		partition, ok := partitionOfDir(dir, ringSize)
+		if !ok || settled[dir] {
 			continue
 		}
-		glog.Warningf("notification target %s: %s holds offset %d but the topic offers it neither as assigned nor as retired",
-			tf.name, dir, position.Value)
+		probe := &forwardPartition{partition: partition}
+		probe.retired.Store(true)
+		resp, err := tf.fetch(ctx, probe, position.Value)
+		if err == nil && (resp.ErrorCode == 0 || resp.ErrorCode == broker.BrokerErrorOffsetOutOfRange) && resp.HighWaterMark <= position.Value {
+			// sealed, so it stays settled
+			settled[dir] = true
+			continue
+		}
+		unsettled = append(unsettled, dir)
 	}
+	slices.Sort(unsettled)
+	return unsettled, nil
+}
+
+// partitionOfDir is the partition a directory .../<generation>/<range> names.
+func partitionOfDir(dir string, ringSize int32) (topic.Partition, bool) {
+	parts := strings.Split(dir, "/")
+	if len(parts) < 2 {
+		return topic.Partition{}, false
+	}
+	version, err := topic.ParseTopicVersion(parts[len(parts)-2])
+	start, stop := topic.ParsePartitionBoundary(parts[len(parts)-1])
+	if err != nil || start == stop {
+		return topic.Partition{}, false
+	}
+	return topic.Partition{RingSize: ringSize, RangeStart: start, RangeStop: stop, UnixTimeNs: version.UnixNano()}, true
 }
 
 // refreshLeader looks the partition's leader up again after a failed fetch.
