@@ -226,9 +226,20 @@ func (s3a *S3ApiServer) routedDeleteSpecificVersion(owner pb.ServerAddress, buck
 		return 0, s3err.ErrInvalidRequest
 	}
 	versionFileName := s3a.getVersionFileName(versionId)
-	recompute := s3a.latestPointerRecompute(bucket, object, isNewFormatVersionId(versionId), versionFileName, false)
-	recompute.GetRecompute().OnlyIfCurrentName = versionFileName
 	versionsPath := s3a.toFilerPath(bucket, object+s3_constants.VersionsFolder)
+	useInvertedFormat := isNewFormatVersionId(versionId)
+	if versionId == "null" {
+		// A null delete marker's id carries no format. v_null sorts after every
+		// hex id, so the first version file shows the order of the rest.
+		entries, _, err := s3a.listObjectScopedEntriesRoutedByKey(bucket, object, versionsPath, "", "", false, 1)
+		if err != nil {
+			glog.Errorf("routedDeleteSpecificVersion: list %s: %v", versionsPath, err)
+			return 0, s3err.ErrInternalError
+		}
+		useInvertedFormat = len(entries) == 0 || isNewFormatVersionId(versionIdFromEntry(entries[0]))
+	}
+	recompute := s3a.latestPointerRecompute(bucket, object, useInvertedFormat, versionFileName, false)
+	recompute.GetRecompute().OnlyIfCurrentName = versionFileName
 	if ifMatch != nil {
 		recompute.Condition, recompute.ConditionKey = ifMatch, versionsPath+"/"+versionFileName
 	}
