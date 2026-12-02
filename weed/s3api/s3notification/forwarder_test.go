@@ -303,6 +303,8 @@ type fakeLocks struct {
 	generation int64
 	holders    map[string]*fakeLock
 	waiting    map[string][]*fakeLock
+	// Stop waits for stopGate while it is set, as a release the lock server is slow to answer
+	stopGate chan struct{}
 }
 
 type fakeLock struct {
@@ -346,6 +348,12 @@ func (l *fakeLock) Generation() int64 { return l.generation.Load() }
 
 func (l *fakeLock) Stop() error {
 	s := l.locks
+	s.mu.Lock()
+	gate := s.stopGate
+	s.mu.Unlock()
+	if gate != nil {
+		<-gate
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.holders[l.key] != l {
@@ -902,6 +910,45 @@ func TestForwarderCloseIsNotHeldByAStalledFiler(t *testing.T) {
 	}
 	if holder := s.locks.holder(ForwarderLockPrefix + "stalled"); holder != nil {
 		t.Fatal("the forwarder lock was not released")
+	}
+}
+
+// A target removed from the registry is still releasing its lock when the
+// gateway closes, and Close waits for that release too.
+func TestCloseWaitsForARemovedTargetToReleaseItsLock(t *testing.T) {
+	s := newForwarderSetup(t)
+	f := s.forwarder(t, "gw1")
+	f.Sync(s.registry(t, "removed"))
+	waitUntil(t, "the lock taken", func() bool { return s.locks.holder(ForwarderLockPrefix+"removed") != nil })
+
+	gate := make(chan struct{})
+	s.locks.mu.Lock()
+	s.locks.stopGate = gate
+	s.locks.mu.Unlock()
+	empty, err := ParseTargets([]byte(`{"targets":[]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.Sync(empty)
+	closed := make(chan struct{})
+	go func() {
+		f.Close()
+		close(closed)
+	}()
+	select {
+	case <-closed:
+		close(gate)
+		t.Fatal("Close returned while a removed target still held its lock")
+	case <-time.After(200 * time.Millisecond):
+	}
+	close(gate)
+	select {
+	case <-closed:
+	case <-time.After(10 * time.Second):
+		t.Fatal("Close never returned")
+	}
+	if holder := s.locks.holder(ForwarderLockPrefix + "removed"); holder != nil {
+		t.Fatal("the removed target's lock is still held")
 	}
 }
 

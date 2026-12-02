@@ -87,7 +87,9 @@ type Forwarder struct {
 
 	mu      sync.Mutex
 	targets map[string]*targetForwarder
-	closed  bool
+	// stopping are removed targets not done releasing their locks, which Close waits for
+	stopping map[*targetForwarder]bool
+	closed   bool
 }
 
 // NewForwarder returns a forwarder that reads topics through the brokers listed
@@ -112,6 +114,7 @@ func NewForwarder(brokers func() []string, grpcDialOption grpc.DialOption, posit
 		reclaimWait:       forwardReclaimWait,
 		partitionRefresh:  forwardPartitionRefresh,
 		targets:           map[string]*targetForwarder{},
+		stopping:          map[*targetForwarder]bool{},
 	}
 }
 
@@ -141,6 +144,13 @@ func (f *Forwarder) Sync(reg *Registry) {
 		if t := want[name]; t == nil || t.Type != tf.settings().target.Type {
 			tf.cancel()
 			delete(f.targets, name)
+			f.stopping[tf] = true
+			go func() {
+				<-tf.done
+				f.mu.Lock()
+				delete(f.stopping, tf)
+				f.mu.Unlock()
+			}()
 		}
 	}
 	for name, t := range want {
@@ -170,6 +180,9 @@ func (f *Forwarder) Close() {
 		tf.cancel()
 		stopping = append(stopping, tf)
 		delete(f.targets, name)
+	}
+	for tf := range f.stopping {
+		stopping = append(stopping, tf)
 	}
 	f.mu.Unlock()
 	for _, tf := range stopping {
