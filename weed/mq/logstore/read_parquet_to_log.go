@@ -24,32 +24,13 @@ var (
 	chunkCache = chunk_cache.NewChunkCacheInMemory(256) // 256 entries, 8MB max per entry
 )
 
-// isControlEntry checks if a log entry is a control entry without actual data
-// Based on MQ system analysis, control entries are:
-// 1. DataMessages with populated Ctrl field (publisher close signals)
-// 2. Entries with empty keys (as filtered by subscriber)
-// 3. Entries with no data
+// isControlEntry reports a publisher's close marker as older brokers logged
+// it: only a DataMessage's key, value and time reached the log, not its Ctrl,
+// so the marker is an entry with neither key nor value. A message missing only
+// its key or only its value is data, and so is a value that happens to parse
+// as a DataMessage.
 func isControlEntry(logEntry *filer_pb.LogEntry) bool {
-	// Skip entries with no data
-	if len(logEntry.Data) == 0 {
-		return true
-	}
-
-	// Skip entries with empty keys (same logic as subscriber)
-	if len(logEntry.Key) == 0 {
-		return true
-	}
-
-	// Check if this is a DataMessage with control field populated
-	dataMessage := &mq_pb.DataMessage{}
-	if err := proto.Unmarshal(logEntry.Data, dataMessage); err == nil {
-		// If it has a control field, it's a control message
-		if dataMessage.Ctrl != nil {
-			return true
-		}
-	}
-
-	return false
+	return len(logEntry.Key) == 0 && len(logEntry.Data) == 0
 }
 
 // parquetReadFunc reads a partition's parquet files; an offset read takes the offsets

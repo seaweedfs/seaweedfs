@@ -289,6 +289,10 @@ func writeLogFilesToParquet(filerClient filer_pb.FilerClient, partitionDir strin
 			if isControlEntry(entry) {
 				return nil
 			}
+			// a schematized row has no column to hold a message without a value, so it is still left out
+			if !isSchemaless && len(entry.Data) == 0 {
+				return nil
+			}
 
 			// timestamps are not ordered across reloads, so take the extremes, not the ends
 			if startTsNs == 0 || entry.TsNs < startTsNs {
