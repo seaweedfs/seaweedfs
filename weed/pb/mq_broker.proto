@@ -157,10 +157,20 @@ message TopicExistsResponse {
 }
 message LookupTopicBrokersRequest {
     schema_pb.Topic topic = 1;
+    // also list the retired partitions that still hold data
+    bool include_retired = 2;
 }
 message LookupTopicBrokersResponse {
     schema_pb.Topic topic = 1;
     repeated BrokerPartitionAssignment broker_partition_assignments = 2;
+    repeated RetiredPartition retired_partitions = 3;
+}
+// RetiredPartition is a sealed range of a generation a repartition replaced;
+// any broker serves FetchMessage for it from its files.
+message RetiredPartition {
+    schema_pb.Partition partition = 1;
+    int64 log_start_offset = 2;
+    int64 high_water_mark = 3;
 }
 message BrokerPartitionAssignment {
     schema_pb.Partition partition = 1;

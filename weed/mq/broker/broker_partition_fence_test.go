@@ -83,8 +83,17 @@ func (f *fencingFiler) ListEntries(req *filer_pb.ListEntriesRequest, stream file
 	children := map[string]*filer_pb.Entry{}
 	for path, entry := range f.entries {
 		if dir, name := util.FullPath(path).DirAndName(); dir == req.Directory {
-			names = append(names, name)
+			if children[name] == nil {
+				names = append(names, name)
+			}
 			children[name] = proto.Clone(entry).(*filer_pb.Entry)
+		} else if rest, found := strings.CutPrefix(path, strings.TrimSuffix(req.Directory, "/")+"/"); found {
+			// the directories an entry's path implies, as the filer creates them
+			name, _, _ := strings.Cut(rest, "/")
+			if children[name] == nil {
+				names = append(names, name)
+				children[name] = &filer_pb.Entry{Name: name, IsDirectory: true}
+			}
 		}
 	}
 	f.mu.Unlock()

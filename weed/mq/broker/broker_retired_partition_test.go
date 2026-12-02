@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/seaweedfs/seaweedfs/weed/cluster"
 	"github.com/seaweedfs/seaweedfs/weed/filer_client"
 	"github.com/seaweedfs/seaweedfs/weed/mq/pub_balancer"
 	"github.com/seaweedfs/seaweedfs/weed/mq/topic"
@@ -127,5 +128,43 @@ func TestUnsealedUnassignedRangeIsRefused(t *testing.T) {
 	}
 	if resp := fetch(t, reader, old[1], 0); resp.Error != "" || len(resp.Messages) != 3 {
 		t.Fatalf("sealed range: %q, %d messages", resp.Error, len(resp.Messages))
+	}
+}
+
+func TestLookupListsTheRetiredRangesHoldingData(t *testing.T) {
+	f, reader, old := repartitioned(t, 4)
+	lock := cluster.NewLockClient(reader.grpcDialOption, reader.currentFiler).NewBlockingLongLivedLock(pub_balancer.LockBrokerBalancer, string(reader.option.BrokerAddress()), time.Hour)
+	if lock == nil {
+		t.Fatal("balancer lock not granted")
+	}
+	t.Cleanup(func() { lock.Stop() })
+	reader.lockAsBalancer.Store(lock)
+	// an unsealed range may still take writes, so it is not offered
+	f.put(topic.PartitionFencePath(fenceTestTopic, old[3]), fenceAt("127.0.0.1:17777", "1", time.Now().Unix(), false))
+
+	lookup := func(includeRetired bool) *mq_pb.LookupTopicBrokersResponse {
+		t.Helper()
+		resp, err := reader.LookupTopicBrokers(context.Background(), &mq_pb.LookupTopicBrokersRequest{Topic: fenceTestTopic.ToPbTopic(), IncludeRetired: includeRetired})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return resp
+	}
+	if resp := lookup(false); len(resp.RetiredPartitions) != 0 || len(resp.BrokerPartitionAssignments) != 2 {
+		t.Fatalf("plain lookup: %d assignments, %d retired", len(resp.BrokerPartitionAssignments), len(resp.RetiredPartitions))
+	}
+	resp := lookup(true)
+	if len(resp.BrokerPartitionAssignments) != 2 || len(resp.RetiredPartitions) != 3 {
+		t.Fatalf("%d assignments, %d retired; want 2 and the 3 sealed old ranges", len(resp.BrokerPartitionAssignments), len(resp.RetiredPartitions))
+	}
+	for i, retired := range resp.RetiredPartitions {
+		p := topic.FromPbPartition(retired.Partition)
+		if !sameGeneration(fenceTestTopic, p, old[i]) || retired.LogStartOffset != 0 || retired.HighWaterMark != 4 {
+			t.Fatalf("retired %d: %v log start %d high-water mark %d, want %v 0..4", i, p, retired.LogStartOffset, retired.HighWaterMark, old[i])
+		}
+		// what the listing names, a fetch serves
+		if got := fetch(t, reader, p, 0); got.Error != "" || len(got.Messages) != 4 {
+			t.Fatalf("retired %v: %q, %d messages", p, got.Error, len(got.Messages))
+		}
 	}
 }
