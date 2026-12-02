@@ -426,4 +426,23 @@ func TestScopedAppendToFoldedEntry(t *testing.T) {
 	require.True(t, called)
 	require.True(t, proto.Equal(stored, s.stored(t)), "the stored entry changed")
 	require.Empty(t, s.deleted())
+
+	// An append moves its chunks to the end of the file, and a manifest
+	// cannot move without its chunks: even a stored one is refused.
+	var manifest *filer_pb.FileChunk
+	for _, chunk := range stored.Chunks {
+		if chunk.IsChunkManifest {
+			manifest = proto.Clone(chunk).(*filer_pb.FileChunk)
+			break
+		}
+	}
+	require.NotNil(t, manifest)
+	called, err = s.call(t, &filer_pb.AppendToEntryRequest{
+		Directory: aliceWS, EntryName: scopeFoldName, Chunks: []*filer_pb.FileChunk{manifest},
+	})
+	require.Equal(t, codes.PermissionDenied, status.Code(err), "err=%v", err)
+	require.Contains(t, err.Error(), "cannot be appended")
+	require.False(t, called, "refused at admission")
+	require.True(t, proto.Equal(stored, s.stored(t)), "the stored entry changed")
+	require.Empty(t, s.deleted())
 }

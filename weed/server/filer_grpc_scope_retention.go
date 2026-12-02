@@ -177,9 +177,19 @@ func scopeCheckChunkRanges(chunks []*filer_pb.FileChunk) error {
 
 // Append has no replacement entry: its offset must preserve the stored data.
 // Use the same refusals at admission and under the handler's path lock.
+//
+// An appended chunk is moved to the end of the file. A manifest cannot be
+// moved: the chunks it holds keep their own offsets. So an append takes data
+// chunks only, even a manifest the target stores, which a replacing commit
+// may keep.
 func scopeCheckAppendState(stored *filer_pb.Entry, chunks []*filer_pb.FileChunk) error {
 	if len(chunks) == 0 {
 		return nil
+	}
+	for _, chunk := range chunks {
+		if chunk.GetIsChunkManifest() {
+			return fmt.Errorf("manifest chunk %s cannot be appended", chunk.GetFileIdString())
+		}
 	}
 	if len(stored.GetContent()) > 0 {
 		return fmt.Errorf("chunks cannot be appended to an inline entry")
