@@ -396,6 +396,12 @@ func (tf *targetForwarder) lead(ctx context.Context, lock forwarderLock, generat
 				oldest = min(oldest, p.partition.UnixTimeNs)
 			}
 		}
+		// an unsealed range holds back the retired generations after its own too
+		for _, d := range unsettled {
+			if p, ok := partitionOfDir(d, 0); ok {
+				oldest = min(oldest, p.UnixTimeNs)
+			}
+		}
 		for _, r := range retired {
 			if loops[dir(r)] == nil && r.partition.UnixTimeNs == oldest {
 				glog.V(0).Infof("notification target %s: forwarding retired partition %v up to offset %d", tf.name, r.partition, r.highWaterMark.Load())
