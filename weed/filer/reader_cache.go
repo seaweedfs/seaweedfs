@@ -323,11 +323,11 @@ func (stream *chunkStream) leave(fileId string) (previous *SingleChunkCacher) {
 	return previous
 }
 
-// in reports whether the stream is positioned in fileId's chunk.
-func (stream *chunkStream) in(fileId string) bool {
+// current returns the chunk the stream is positioned in.
+func (stream *chunkStream) current() *SingleChunkCacher {
 	stream.mu.Lock()
 	defer stream.mu.Unlock()
-	return stream.cacher != nil && stream.cacher.chunkFileId == fileId
+	return stream.cacher
 }
 
 // detach unpins the stream from its chunk and returns that chunk for the
@@ -356,23 +356,19 @@ func (rc *ReaderCache) releaseIfFinished(stream *chunkStream, cacher *SingleChun
 	rc.unpin(stream.detach(cacher))
 }
 
-// hold registers a read on the download the stream is positioned in, if it is
-// fileId's and still in the map, as readChunkAt does, so the download outlives
-// the stream leaving it. The caller must read it once with its readChunkAt,
-// which releases the read.
-func (rc *ReaderCache) hold(stream *chunkStream, fileId string) *SingleChunkCacher {
-	if !stream.in(fileId) {
-		return nil
-	}
+// hold registers a read on the download a stream is positioned in, as
+// readChunkAt does, if it is still in the map, so it outlives the stream
+// leaving it. The caller must read it once with its readChunkAt, which
+// releases the read.
+func (rc *ReaderCache) hold(downloader *SingleChunkCacher) bool {
 	rc.RLock()
 	defer rc.RUnlock()
-	cacher, found := rc.downloaders[fileId]
-	if !found || cacher.hasCompletedError() {
-		return nil
+	if rc.downloaders[downloader.chunkFileId] != downloader || downloader.hasCompletedError() {
+		return false
 	}
-	cacher.wg.Add(1)
-	atomic.AddInt32(&cacher.readers, 1)
-	return cacher
+	downloader.wg.Add(1)
+	atomic.AddInt32(&downloader.readers, 1)
+	return true
 }
 
 // releaseStream unpins whatever chunk the stream is positioned in.

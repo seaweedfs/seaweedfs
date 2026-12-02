@@ -284,11 +284,12 @@ func (c *ChunkReadAt) doReadAt(ctx context.Context, p []byte, offset int64) (n i
 		// read holds, and they start first and take no slot, as evicting it waits
 		// for them.
 		last := tasks[len(tasks)-1]
+		current := c.stream.current()
 		held := make(map[*chunkReadTask]*SingleChunkCacher)
 		ordered := make([]*chunkReadTask, 0, len(tasks))
 		for _, task := range tasks[:len(tasks)-1] {
-			if cacher := c.readerCache.hold(&c.stream, task.chunk.FileId); cacher != nil {
-				held[task] = cacher
+			if current != nil && task.chunk.FileId == current.chunkFileId && c.readerCache.hold(current) {
+				held[task] = current
 				ordered = append(ordered, task)
 			}
 		}
@@ -297,7 +298,10 @@ func (c *ChunkReadAt) doReadAt(ctx context.Context, p []byte, offset int64) (n i
 				ordered = append(ordered, task)
 			}
 		}
-		c.readerCache.unpin(c.stream.leave(last.chunk.FileId))
+		if current != nil && current.chunkFileId != last.chunk.FileId {
+			// a concurrent read that moved the stream meanwhile keeps it
+			c.readerCache.unpin(c.stream.detach(current))
+		}
 
 		// Parallel chunk fetching for multiple chunks
 		// This significantly improves throughput when chunks are on different volume servers

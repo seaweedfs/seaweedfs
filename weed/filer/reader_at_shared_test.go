@@ -100,6 +100,13 @@ func newStreamTestReaderCache(chunkCache chunk_cache.ChunkCache) *ReaderCache {
 	return rc
 }
 
+// in reports whether the stream is positioned in fileId's chunk.
+func (stream *chunkStream) in(fileId string) bool {
+	stream.mu.Lock()
+	defer stream.mu.Unlock()
+	return stream.cacher != nil && stream.cacher.chunkFileId == fileId
+}
+
 func isRetained(rc *ReaderCache, fileId string) bool {
 	rc.Lock()
 	defer rc.Unlock()
