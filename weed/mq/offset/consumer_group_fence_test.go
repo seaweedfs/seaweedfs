@@ -130,6 +130,11 @@ func TestListConsumerGroupPositionsAcrossGenerations(t *testing.T) {
 	if err := s.SaveConsumerGroupPosition(context.Background(), fenceTopic, later, "other", &ConsumerGroupPosition{Type: "offset", Value: 30}); err != nil {
 		t.Fatal(err)
 	}
+	// a partition only another group has a position in is listed without one
+	untouched := topic.Partition{RingSize: 4096, RangeStart: 2048, RangeStop: 4096, UnixTimeNs: 3_000_000_000}
+	if err := s.SaveConsumerGroupPosition(context.Background(), fenceTopic, untouched, "other", &ConsumerGroupPosition{Type: "offset", Value: 40}); err != nil {
+		t.Fatal(err)
+	}
 	positions, err := s.ListConsumerGroupPositions(context.Background(), fenceTopic, "forwarder")
 	if err != nil {
 		t.Fatal(err)
@@ -140,7 +145,8 @@ func TestListConsumerGroupPositionsAcrossGenerations(t *testing.T) {
 		}
 		return -1
 	}
-	if len(positions) != 2 || value(fencePartition) != 10 || value(later) != 20 {
+	none, listed := positions[topic.PartitionDir(fenceTopic, untouched)]
+	if len(positions) != 3 || value(fencePartition) != 10 || value(later) != 20 || !listed || none != nil {
 		t.Fatalf("listed %v", positions)
 	}
 }

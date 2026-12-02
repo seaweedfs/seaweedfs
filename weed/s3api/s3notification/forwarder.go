@@ -745,12 +745,12 @@ func (tf *targetForwarder) lookUp(ctx context.Context) (current, retired []*forw
 	return nil, nil, lastErr
 }
 
-// unsettledRanges lists the partition directories holding a stored offset that
-// the topic offers neither as assigned nor as retired and that may still hold
-// records past it: a range a repartition drained but has not sealed yet. Its
-// records precede the new ranges' records of the same keys, so while one is
-// unsettled the new ranges wait. A range that answers a read with nothing past
-// its stored offset, sealed and empty or already delivered, is settled.
+// unsettledRanges lists the partition directories the topic offers neither as
+// assigned nor as retired that may still hold records past their stored offset,
+// or past 0 for one with none stored: a range a repartition drained but has not
+// sealed yet. Its records precede the new ranges' records of the same keys, so
+// while one is unsettled the new ranges wait. A range that answers a read with
+// nothing left past that offset, sealed and empty or already delivered, is settled.
 func (tf *targetForwarder) unsettledRanges(ctx context.Context, current, retired []*forwardPartition, settled map[string]bool) ([]string, error) {
 	listCtx, cancel := context.WithTimeout(ctx, forwardRPCTimeout)
 	defer cancel()
@@ -769,10 +769,14 @@ func (tf *targetForwarder) unsettledRanges(ctx context.Context, current, retired
 		if !ok || settled[dir] {
 			continue
 		}
+		var next int64
+		if position != nil {
+			next = position.Value
+		}
 		probe := &forwardPartition{partition: partition}
 		probe.retired.Store(true)
-		resp, err := tf.fetch(ctx, probe, position.Value)
-		if err == nil && (resp.ErrorCode == 0 || resp.ErrorCode == broker.BrokerErrorOffsetOutOfRange) && resp.HighWaterMark <= position.Value {
+		resp, err := tf.fetch(ctx, probe, next)
+		if err == nil && (resp.ErrorCode == 0 || resp.ErrorCode == broker.BrokerErrorOffsetOutOfRange) && resp.HighWaterMark <= max(next, resp.LogStartOffset) {
 			// sealed, so it stays settled
 			settled[dir] = true
 			continue

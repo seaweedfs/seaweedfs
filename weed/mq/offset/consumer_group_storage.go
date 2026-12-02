@@ -235,8 +235,8 @@ func (f *FilerConsumerGroupOffsetStorage) LoadConsumerGroupPosition(ctx context.
 	return position, nil
 }
 
-// ListConsumerGroupPositions returns consumerGroup's position in every
-// partition of every generation of t that holds one, keyed by partition directory.
+// ListConsumerGroupPositions lists every partition directory of every generation
+// of t with consumerGroup's position in it, nil where the group stored none.
 func (f *FilerConsumerGroupOffsetStorage) ListConsumerGroupPositions(ctx context.Context, t topic.Topic, consumerGroup string) (map[string]*ConsumerGroupPosition, error) {
 	var partitions []topic.Partition
 	err := f.filerClientAccessor.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
@@ -275,6 +275,7 @@ func (f *FilerConsumerGroupOffsetStorage) ListConsumerGroupPositions(ctx context
 	for _, p := range partitions {
 		position, err := f.LoadConsumerGroupPosition(ctx, t, p, consumerGroup)
 		if errors.Is(err, filer_pb.ErrNotFound) {
+			positions[topic.PartitionDir(t, p)] = nil
 			continue
 		}
 		if err != nil {

@@ -231,7 +231,8 @@ func (m *memoryPositions) SaveConsumerGroupPosition(ctx context.Context, t topic
 	return nil
 }
 
-// ListConsumerGroupPositions lists what was saved, and remembers the listing.
+// ListConsumerGroupPositions lists every partition directory, with what was
+// saved in it, and remembers the listing.
 func (m *memoryPositions) ListConsumerGroupPositions(ctx context.Context, t topic.Topic, group string) (map[string]*offset.ConsumerGroupPosition, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -241,8 +242,10 @@ func (m *memoryPositions) ListConsumerGroupPositions(ctx context.Context, t topi
 	}
 	positions := map[string]*offset.ConsumerGroupPosition{}
 	for key, p := range m.partitions {
-		position := m.positions[key]
-		positions[topic.PartitionDir(t, p)] = &position
+		positions[topic.PartitionDir(t, p)] = nil
+		if position, ok := m.positions[key]; ok {
+			positions[topic.PartitionDir(t, p)] = &position
+		}
 		m.listed = append(m.listed, topic.PartitionDir(t, p))
 	}
 	return positions, nil
@@ -263,6 +266,16 @@ func (m *memoryPositions) set(rangeStart int32, position offset.ConsumerGroupPos
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.positions[fakeLogKey{0, rangeStart}] = position
+}
+
+// addDirs lists the partition directories of a generation of count partitions,
+// as the topic's directory does once they hold data.
+func (m *memoryPositions) addDirs(version int64, count int32) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, p := range generationPartitions(atSecond(version), count) {
+		m.partitions[fakeLogKey{atSecond(version), p.RangeStart}] = topic.FromPbPartition(p)
+	}
 }
 
 func (m *memoryPositions) refusals() int {
@@ -643,6 +656,29 @@ func TestForwarderHoldsTheNewRangesWhileAnOldOneIsUnsealed(t *testing.T) {
 	time.Sleep(10 * 20 * time.Millisecond)
 	if got := s.hook.deliveredNames(t); strings.Join(got, ",") != "a1" {
 		t.Fatalf("delivered %v while the old range was unsealed, want only a1", got)
+	}
+
+	s.broker.setSealed(5_000_000_123, true)
+	waitForRecords(t, s.hook, []string{"a1", "a2", "a3"})
+}
+
+// A forwarder starting for the first time while a drained range is still
+// unsealed has no offset stored in it, and still holds the new ranges until
+// that range is offered as retired and delivered.
+func TestAFreshForwarderHoldsTheNewRangesWhileAnOldOneIsUnsealed(t *testing.T) {
+	s := newForwarderSetup(t)
+	s.broker.repartition(5_000_000_123, 2)
+	s.broker.appendRecords("a1")
+	s.broker.setSealed(5_000_000_123, false)
+	s.broker.repartition(9_000_000_456, 4, "a2")
+	s.broker.appendRecords("a3")
+	s.positions.addDirs(5_000_000_123, 2)
+	s.positions.addDirs(9_000_000_456, 4)
+
+	s.forwarder(t, "gw1").Sync(s.registry(t, "fresh"))
+	time.Sleep(10 * 20 * time.Millisecond)
+	if got := s.hook.deliveredNames(t); len(got) != 0 {
+		t.Fatalf("delivered %v with the old range unsealed, want nothing yet", got)
 	}
 
 	s.broker.setSealed(5_000_000_123, true)
