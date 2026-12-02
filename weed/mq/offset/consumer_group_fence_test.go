@@ -284,7 +284,10 @@ func TestFencedSaveRechecksWhenAWriterLandsBetweenReadAndWrite(t *testing.T) {
 	if err := savePosition(s, 20, 6, "b"); !errors.Is(err, ErrStaleGeneration) {
 		t.Fatalf("save racing a newer generation: %v, want ErrStaleGeneration", err)
 	}
-	got, _ := s.LoadConsumerGroupPosition(context.Background(), fenceTopic, fencePartition, "forwarder")
+	got, err := s.LoadConsumerGroupPosition(context.Background(), fenceTopic, fencePartition, "forwarder")
+	if err != nil {
+		t.Fatal(err)
+	}
 	if got.Value != 40 || got.Generation != 7 {
 		t.Fatalf("stored %+v, want the newer generation's", got)
 	}
