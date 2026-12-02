@@ -61,7 +61,7 @@ type Publisher struct {
 	queueSize      int
 
 	configureTopic    func(ctx context.Context, t topic.Topic) error
-	newTopicPublisher func(t topic.Topic) (topicPublisher, error)
+	newTopicPublisher func(ctx context.Context, t topic.Topic) (topicPublisher, error)
 
 	mu      sync.Mutex
 	targets map[string]*targetWorker
@@ -104,8 +104,8 @@ func NewPublisher(brokers func() []string, grpcDialOption grpc.DialOption) *Publ
 		targets:        map[string]*targetWorker{},
 	}
 	p.configureTopic = p.configureTopicOnBroker
-	p.newTopicPublisher = func(t topic.Topic) (topicPublisher, error) {
-		return pub_client.NewTopicPublisher(context.Background(), &pub_client.PublisherConfiguration{
+	p.newTopicPublisher = func(ctx context.Context, t topic.Topic) (topicPublisher, error) {
+		return pub_client.NewTopicPublisher(ctx, &pub_client.PublisherConfiguration{
 			Topic:          t,
 			PartitionCount: TopicPartitionCount,
 			Brokers:        p.brokers(),
@@ -324,7 +324,7 @@ func (p *Publisher) setUp(ctx context.Context, w *targetWorker) topicPublisher {
 		err := p.configureTopic(ctx, w.topic)
 		var publisher topicPublisher
 		if err == nil {
-			publisher, err = p.newTopicPublisher(w.topic)
+			publisher, err = p.newTopicPublisher(ctx, w.topic)
 		}
 		if err == nil {
 			glog.V(0).Infof("notification target %s publishes to topic %s", w.name, w.topic)

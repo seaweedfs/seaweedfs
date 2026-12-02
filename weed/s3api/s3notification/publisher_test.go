@@ -91,7 +91,7 @@ func newTestPublisher(t *testing.T, targets ...string) *testPublisher {
 		}
 		return nil
 	}
-	tp.newTopicPublisher = func(tt topic.Topic) (topicPublisher, error) {
+	tp.newTopicPublisher = func(ctx context.Context, tt topic.Topic) (topicPublisher, error) {
 		tp.mu.Lock()
 		defer tp.mu.Unlock()
 		f := &fakeTopicPublisher{stall: tp.stall}
@@ -295,7 +295,7 @@ func TestADroppedRecordEndsTheWaitAndIsCountedOnce(t *testing.T) {
 	t.Run("publish error", func(t *testing.T) {
 		tp := newTestPublisher(t)
 		tp.ackWait = time.Minute
-		tp.newTopicPublisher = func(topic.Topic) (topicPublisher, error) { return failingTopicPublisher{}, nil }
+		tp.newTopicPublisher = func(context.Context, topic.Topic) (topicPublisher, error) { return failingTopicPublisher{}, nil }
 		tp.Sync(registryOf(t, "failing"))
 		droppedBefore, lateBefore := dropped("failing"), late("failing")
 
@@ -378,7 +378,7 @@ func TestStoppingATargetReleasesAPublisherBlockedOnAFullBuffer(t *testing.T) {
 			full := &fullTopicPublisher{closed: make(chan struct{}), neverAcked: make(chan struct{})}
 			t.Cleanup(func() { close(full.neverAcked) })
 			tp := newTestPublisher(t)
-			tp.newTopicPublisher = func(topic.Topic) (topicPublisher, error) { return full, nil }
+			tp.newTopicPublisher = func(context.Context, topic.Topic) (topicPublisher, error) { return full, nil }
 			tp.ackWait = 10 * time.Millisecond
 			tp.Sync(registryOf(t, "down"))
 			tp.mu.Lock()
@@ -420,6 +420,8 @@ type fakeBroker struct {
 	mq_pb.UnimplementedSeaweedMessagingServer
 	addr        string
 	refuseFirst int32
+	failLookups bool // the partitions never get a leader
+	lookups     atomic.Int32
 
 	mu         sync.Mutex
 	configures int32
@@ -444,6 +446,10 @@ func (b *fakeBroker) ConfigureTopic(ctx context.Context, req *mq_pb.ConfigureTop
 }
 
 func (b *fakeBroker) LookupTopicBrokers(ctx context.Context, req *mq_pb.LookupTopicBrokersRequest) (*mq_pb.LookupTopicBrokersResponse, error) {
+	b.lookups.Add(1)
+	if b.failLookups {
+		return nil, status.Error(codes.Unavailable, "no broker available")
+	}
 	resp := &mq_pb.LookupTopicBrokersResponse{Topic: req.Topic}
 	width := int32(pub_balancer.MaxPartitionCount / TopicPartitionCount)
 	for i := int32(0); i < TopicPartitionCount; i++ {
@@ -490,16 +496,46 @@ func (b *fakeBroker) PublishMessage(stream mq_pb.SeaweedMessaging_PublishMessage
 	}
 }
 
-func TestPublisherCreatesTheTopicAndPublishesThroughABroker(t *testing.T) {
+func startFakeBroker(t *testing.T, broker *fakeBroker) *fakeBroker {
+	t.Helper()
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	broker := &fakeBroker{addr: listener.Addr().String(), refuseFirst: 2, stored: map[string][]string{}}
+	broker.addr = listener.Addr().String()
+	broker.stored = map[string][]string{}
 	server := grpc.NewServer()
 	mq_pb.RegisterSeaweedMessagingServer(server, broker)
 	go server.Serve(listener)
 	t.Cleanup(server.Stop)
+	return broker
+}
+
+func TestRemovingATargetStopsItsPublisherStillStarting(t *testing.T) {
+	broker := startFakeBroker(t, &fakeBroker{failLookups: true})
+	p := NewPublisher(func() []string { return []string{broker.addr} }, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	t.Cleanup(p.Close)
+	p.Sync(registryOf(t, "orphan"))
+	p.mu.Lock()
+	worker := p.targets["orphan"]
+	p.mu.Unlock()
+	waitUntil(t, "partition lookups to be retried", func() bool { return broker.lookups.Load() >= 2 })
+
+	p.Sync(registryOf(t))
+	select {
+	case <-worker.done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the removed target's publisher is still starting")
+	}
+	lookups := broker.lookups.Load()
+	time.Sleep(6 * time.Second) // past the MQ publisher's longest lookup backoff
+	if after := broker.lookups.Load(); after != lookups {
+		t.Fatalf("lookups went on after the target was removed: %d then %d", lookups, after)
+	}
+}
+
+func TestPublisherCreatesTheTopicAndPublishesThroughABroker(t *testing.T) {
+	broker := startFakeBroker(t, &fakeBroker{refuseFirst: 2})
 
 	p := NewPublisher(func() []string { return []string{broker.addr} }, grpc.WithTransportCredentials(insecure.NewCredentials()))
 	t.Cleanup(p.Close)
