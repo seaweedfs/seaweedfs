@@ -218,7 +218,9 @@ func doVolumeTierUpload(commandEnv *CommandEnv, writer io.Writer, collectionPatt
 	// that accepts deletes; let the source accept them too, or a delete lands
 	// on the copies and fails on the source until it is reloaded.
 	if len(existingLocations) > 1 {
-		if err = markVolumeState(context.Background(), commandEnv.option.GrpcDialOption, vid, existingLocations[0].ServerAddress(), false, true, false); err != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		if err = markVolumeState(ctx, commandEnv.option.GrpcDialOption, vid, existingLocations[0].ServerAddress(), false, true, false); err != nil {
 			return fmt.Errorf("allow deletes on volume %d at %s: %v", vid, existingLocations[0].Url, err)
 		}
 	}
