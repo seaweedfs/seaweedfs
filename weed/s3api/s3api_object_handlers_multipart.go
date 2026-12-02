@@ -211,11 +211,15 @@ func (s3a *S3ApiServer) CompleteMultipartUploadHandler(w http.ResponseWriter, r 
 	if response.VersionId != nil {
 		w.Header().Set("x-amz-version-id", *response.VersionId)
 	}
-	logTsNs, size := commit.noted()
-	s3a.publishObjectEvent(r, s3notification.Event{
-		Name: s3notification.EventObjectCreatedCompleteMultipartUpload, Bucket: bucket, Key: object,
-		Size: size, ETag: aws.StringValue(response.ETag), VersionID: aws.StringValue(response.VersionId), LogTsNs: logTsNs,
-	})
+	// A retry answered from the completion that already committed has its
+	// event behind it, as AWS sends one per completion that created the object.
+	if commit.committed() {
+		logTsNs, size := commit.noted()
+		s3a.publishObjectEvent(r, s3notification.Event{
+			Name: s3notification.EventObjectCreatedCompleteMultipartUpload, Bucket: bucket, Key: object,
+			Size: size, ETag: aws.StringValue(response.ETag), VersionID: aws.StringValue(response.VersionId), LogTsNs: logTsNs,
+		})
+	}
 
 	stats_collect.RecordBucketActiveTime(bucket)
 	stats_collect.S3UploadedObjectsCounter.WithLabelValues(bucket).Inc()

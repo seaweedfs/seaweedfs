@@ -105,6 +105,7 @@ func (s3a *S3ApiServer) sendNotificationTestEvents(r *http.Request, bucket strin
 // commit happens, which can be far below the handler that publishes the event.
 type objectCommit struct {
 	mu      sync.Mutex
+	wrote   bool
 	logTsNs int64
 	size    int64
 }
@@ -126,8 +127,17 @@ func noteObjectCommit(ctx context.Context, logTsNs, size int64) {
 	}
 	commit.mu.Lock()
 	defer commit.mu.Unlock()
+	commit.wrote = true
 	commit.logTsNs = max(commit.logTsNs, logTsNs)
 	commit.size = size
+}
+
+// committed reports whether the request committed anything; a retried
+// request answered from an earlier commit did not.
+func (c *objectCommit) committed() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.wrote
 }
 
 func (c *objectCommit) noted() (logTsNs, size int64) {

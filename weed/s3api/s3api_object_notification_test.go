@@ -375,6 +375,12 @@ func TestCompleteMultipartUploadHandlerPublishesObjectCreated(t *testing.T) {
 			require.True(t, strings.HasSuffix(record.ETag, "-1"), record.ETag)
 			require.Equal(t, filerImpl.lastStamp(), record.Sequencer)
 			require.Equal(t, w.Header().Get("x-amz-version-id"), record.VersionID)
+
+			// A retry answered from the committed object creates nothing new.
+			w = httptest.NewRecorder()
+			s3a.CompleteMultipartUploadHandler(w, objectRequest(http.MethodPost, "in/mp", "uploadId="+*out.UploadId, body))
+			require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+			require.Len(t, publisher.published(), 1, "a retried completion must not publish again")
 		})
 	}
 }
