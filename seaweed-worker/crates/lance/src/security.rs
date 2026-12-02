@@ -360,9 +360,13 @@ impl Security {
 /// Checks a signing key given on the command line as `flag`, as
 /// [`Security::check_jwt_keys`] checks the file's: under `fips.mode = strict`
 /// a key shorter than 14 characters is an error naming the flag and the
-/// key's length.
+/// key's length; in any other mode it gets a warning that strict mode would
+/// refuse it.
 pub fn check_signing_key_flag(mode: FipsMode, flag: &str, key: Option<&str>) -> Result<()> {
     let key = key.unwrap_or_default().as_bytes();
+    if let Some(warning) = jwt_keys::short_key_warning(mode, "command line", flag, key) {
+        tracing::warn!("{warning}");
+    }
     if let Some(short) = jwt_keys::short_keys(mode, &[(flag, key)]) {
         bail!("this process runs with fips.mode strict, and stops because {short}");
     }
