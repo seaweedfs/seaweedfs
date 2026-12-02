@@ -102,19 +102,73 @@ func TestTablesLoadAndEvictConcurrently(t *testing.T) {
 
 func TestTablesEvictTheLeastRecentlyUsedViews(t *testing.T) {
 	tables := NewTables(nil, nil)
-	half := func() *View {
-		return &View{files: map[string][]DataFile{"p": make([]DataFile, maxCachedFiles/2+1)}}
+	// any two fit, all three do not: one eviction makes room
+	third := func() *View {
+		return &View{files: map[string][]DataFile{"p": make([]DataFile, maxCachedFiles/3+1)}}
 	}
 	now := time.Now()
-	tables.views["old"] = &cachedView{view: half(), usedAt: now.Add(-time.Minute)}
-	tables.views["new"] = &cachedView{view: half(), usedAt: now}
-	tables.views["kept"] = &cachedView{view: half(), usedAt: now.Add(-time.Hour)}
+	tables.views["old"] = &cachedView{view: third(), usedAt: now.Add(-time.Minute)}
+	tables.views["new"] = &cachedView{view: third(), usedAt: now}
+	tables.views["kept"] = &cachedView{view: third(), usedAt: now.Add(-time.Hour)}
 	tables.evictLocked("kept")
 	if _, ok := tables.views["old"]; ok {
 		t.Error("the least recently used view was kept")
 	}
+	if _, ok := tables.views["new"]; !ok {
+		t.Error("evicted a view the cache had room for once the oldest went")
+	}
 	if _, ok := tables.views["kept"]; !ok {
 		t.Error("the view just loaded was evicted")
+	}
+}
+
+// A view a caller is still loading or waiting on is never evicted, so no
+// second caller loads it again meanwhile.
+func TestTablesNeverEvictAViewInUse(t *testing.T) {
+	tables := NewTables(nil, nil)
+	third := func() *View {
+		return &View{files: map[string][]DataFile{"p": make([]DataFile, maxCachedFiles/3+1)}}
+	}
+	now := time.Now()
+	tables.views["loading"] = &cachedView{view: third(), usedAt: now.Add(-time.Hour), users: 1}
+	tables.views["old"] = &cachedView{view: third(), usedAt: now.Add(-time.Minute)}
+	tables.views["kept"] = &cachedView{view: third(), usedAt: now}
+	tables.evictLocked("kept")
+	if _, ok := tables.views["loading"]; !ok {
+		t.Error("evicted a view whose load is in progress")
+	}
+	if _, ok := tables.views["old"]; ok {
+		t.Error("kept the least recently used view not in use")
+	}
+}
+
+type failingCatalog struct{}
+
+func (failingCatalog) LoadTable(context.Context, string, []string, string, string) (string, table.Metadata, error) {
+	return "", nil, fmt.Errorf("catalog unavailable")
+}
+
+// Topics whose tables hold no data files, and loads that fail, are bounded
+// too: a broker reading many topics keeps at most maxCachedTopics of them.
+func TestTablesBoundTheTopicsTheyKeep(t *testing.T) {
+	catalog := &countingCatalog{meta: emptyTableMetadata(t)}
+	catalog.location.Store("s3://history/mq/events/metadata/v1.metadata.json")
+	tables := NewTables(catalog, nil)
+	for i := range maxCachedTopics + 10 {
+		if _, err := tables.View(t.Context(), topic.NewTopic("test", fmt.Sprintf("events%d", i)), cacheTestTable); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n := len(tables.views); n > maxCachedTopics {
+		t.Errorf("%d topics cached, want at most %d", n, maxCachedTopics)
+	}
+
+	failing := NewTables(failingCatalog{}, nil)
+	if _, err := failing.View(t.Context(), topic.NewTopic("test", "events"), cacheTestTable); err == nil {
+		t.Fatal("a failed load answered")
+	}
+	if n := len(failing.views); n != 0 {
+		t.Errorf("a failed load left %d entries", n)
 	}
 }
 

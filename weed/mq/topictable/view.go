@@ -31,6 +31,8 @@ const (
 	ViewRefresh = 5 * time.Second
 	// maxCachedFiles bounds the data files the views of all topics hold.
 	maxCachedFiles = 1 << 18
+	// maxCachedTopics bounds the topics views are kept for, empty ones included.
+	maxCachedTopics = 1 << 10
 )
 
 // Catalog loads a table: the location of its current metadata and the
@@ -121,6 +123,8 @@ type cachedView struct {
 	view      *View
 	checkedAt time.Time
 	usedAt    time.Time
+	// callers of View holding the entry, under Tables.mu: one in use is never evicted
+	users int
 }
 
 // NewTables reads tables through catalog, and their files through filers.
@@ -138,7 +142,13 @@ func (c *Tables) View(ctx context.Context, t topic.Topic, tt *mq_pb.TopicTable) 
 		c.views[key] = entry
 	}
 	entry.usedAt = time.Now()
+	entry.users++
 	c.mu.Unlock()
+	defer func() {
+		c.mu.Lock()
+		entry.users--
+		c.mu.Unlock()
+	}()
 
 	entry.loading.Lock()
 	defer entry.loading.Unlock()
@@ -151,13 +161,17 @@ func (c *Tables) View(ctx context.Context, t topic.Topic, tt *mq_pb.TopicTable) 
 	}
 	checkedAt := time.Now()
 	view, err := c.load(ctx, t, tt, previous)
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	if err != nil {
+		// a failed first load leaves nothing worth keeping
+		if entry.view == nil && entry.users == 1 && c.views[key] == entry {
+			delete(c.views, key)
+		}
 		return nil, err
 	}
-	c.mu.Lock()
 	entry.table, entry.view, entry.checkedAt = tt, view, checkedAt
 	c.evictLocked(key)
-	c.mu.Unlock()
 	return view, nil
 }
 
@@ -166,32 +180,38 @@ func sameTable(a, b *mq_pb.TopicTable) bool {
 	return SameTable(a, b) && a.GetTableUuid() == b.GetTableUuid()
 }
 
-// evictLocked drops the least recently used views, never keep's, while all
-// of them hold more than maxCachedFiles data files; a keep that alone holds
-// more is not kept either. c.mu is held.
+// evictLocked drops the least recently used views, never keep's or one in
+// use, while all of them hold more than maxCachedFiles data files or more
+// than maxCachedTopics are kept; a keep that alone holds more files is not
+// kept either. c.mu is held.
 func (c *Tables) evictLocked(keep string) {
 	if entry := c.views[keep]; entry != nil && entry.view != nil && entry.view.fileCount() > maxCachedFiles {
 		delete(c.views, keep)
 	}
 	total := 0
 	for _, entry := range c.views {
-		if entry.view != nil {
-			total += entry.view.fileCount()
-		}
+		total += entry.fileCount()
 	}
-	for total > maxCachedFiles {
+	for total > maxCachedFiles || len(c.views) > maxCachedTopics {
 		oldest := ""
 		for key, entry := range c.views {
-			if key != keep && entry.view != nil && (oldest == "" || entry.usedAt.Before(c.views[oldest].usedAt)) {
+			if key != keep && entry.users == 0 && (oldest == "" || entry.usedAt.Before(c.views[oldest].usedAt)) {
 				oldest = key
 			}
 		}
 		if oldest == "" {
 			return
 		}
-		total -= c.views[oldest].view.fileCount()
+		total -= c.views[oldest].fileCount()
 		delete(c.views, oldest)
 	}
+}
+
+func (e *cachedView) fileCount() int {
+	if e.view == nil {
+		return 0
+	}
+	return e.view.fileCount()
 }
 
 func (c *Tables) load(ctx context.Context, t topic.Topic, tt *mq_pb.TopicTable, previous *View) (*View, error) {
