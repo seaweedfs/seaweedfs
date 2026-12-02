@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -82,6 +83,66 @@ func (f *conditionalFiler) UpdateEntry(ctx context.Context, req *filer_pb.Update
 	defer f.mu.Unlock()
 	f.entries[req.Directory+"/"+req.Entry.Name] = proto.Clone(req.Entry).(*filer_pb.Entry)
 	return &filer_pb.UpdateEntryResponse{}, nil
+}
+
+// ListEntries lists the stored entries directly under req.Directory and the
+// directories their paths imply.
+func (f *conditionalFiler) ListEntries(req *filer_pb.ListEntriesRequest, stream filer_pb.SeaweedFiler_ListEntriesServer) error {
+	f.mu.Lock()
+	children := map[string]*filer_pb.Entry{}
+	for path, entry := range f.entries {
+		rest, ok := strings.CutPrefix(path, req.Directory+"/")
+		if !ok {
+			continue
+		}
+		if name, _, deeper := strings.Cut(rest, "/"); deeper {
+			children[name] = &filer_pb.Entry{Name: name, IsDirectory: true}
+		} else {
+			children[name] = entry
+		}
+	}
+	f.mu.Unlock()
+	names := make([]string, 0, len(children))
+	for name := range children {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+	for _, name := range names {
+		if name <= req.StartFromFileName {
+			continue
+		}
+		if err := stream.Send(&filer_pb.ListEntriesResponse{Entry: children[name]}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func TestListConsumerGroupPositionsAcrossGenerations(t *testing.T) {
+	_, s := newFencedStorage(t)
+	later := topic.Partition{RingSize: 4096, RangeStart: 1024, RangeStop: 2048, UnixTimeNs: 3_000_000_000}
+	if err := savePosition(s, 10, 5, "a"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SaveConsumerGroupPosition(context.Background(), fenceTopic, later, "forwarder", &ConsumerGroupPosition{Type: "offset", Value: 20}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SaveConsumerGroupPosition(context.Background(), fenceTopic, later, "other", &ConsumerGroupPosition{Type: "offset", Value: 30}); err != nil {
+		t.Fatal(err)
+	}
+	positions, err := s.ListConsumerGroupPositions(context.Background(), fenceTopic, "forwarder")
+	if err != nil {
+		t.Fatal(err)
+	}
+	value := func(p topic.Partition) int64 {
+		if position := positions[topic.PartitionDir(fenceTopic, p)]; position != nil {
+			return position.Value
+		}
+		return -1
+	}
+	if len(positions) != 2 || value(fencePartition) != 10 || value(later) != 20 {
+		t.Fatalf("listed %v", positions)
+	}
 }
 
 func startConditionalFiler(t *testing.T) (*conditionalFiler, pb.ServerAddress) {

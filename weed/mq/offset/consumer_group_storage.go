@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
@@ -232,6 +233,56 @@ func (f *FilerConsumerGroupOffsetStorage) LoadConsumerGroupPosition(ctx context.
 	}
 
 	return position, nil
+}
+
+// ListConsumerGroupPositions returns consumerGroup's position in every
+// partition of every generation of t that holds one, keyed by partition directory.
+func (f *FilerConsumerGroupOffsetStorage) ListConsumerGroupPositions(ctx context.Context, t topic.Topic, consumerGroup string) (map[string]*ConsumerGroupPosition, error) {
+	var partitions []topic.Partition
+	err := f.filerClientAccessor.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
+		partitions = nil
+		var versions []string
+		err := filer_pb.SeaweedList(ctx, client, t.Dir(), "", func(entry *filer_pb.Entry, isLast bool) error {
+			if _, parseErr := topic.ParseTopicVersion(entry.Name); entry.IsDirectory && parseErr == nil {
+				versions = append(versions, entry.Name)
+			}
+			return nil
+		}, "", false, math.MaxInt32)
+		if err != nil {
+			return err
+		}
+		for _, version := range versions {
+			versionTime, _ := topic.ParseTopicVersion(version)
+			err := filer_pb.SeaweedList(ctx, client, t.Dir()+"/"+version, "", func(entry *filer_pb.Entry, isLast bool) error {
+				if start, stop := topic.ParsePartitionBoundary(entry.Name); entry.IsDirectory && start != stop {
+					partitions = append(partitions, topic.Partition{RangeStart: start, RangeStop: stop, UnixTimeNs: versionTime.UnixNano()})
+				}
+				return nil
+			}, "", false, math.MaxInt32)
+			if err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if errors.Is(err, filer_pb.ErrNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	positions := map[string]*ConsumerGroupPosition{}
+	for _, p := range partitions {
+		position, err := f.LoadConsumerGroupPosition(ctx, t, p, consumerGroup)
+		if errors.Is(err, filer_pb.ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		positions[topic.PartitionDir(t, p)] = position
+	}
+	return positions, nil
 }
 
 // withPositionFiler runs fn against the filer owning routeKey when WriteOwner
