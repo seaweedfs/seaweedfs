@@ -32,7 +32,7 @@ func StdioUser(userStoreFile, username string, uid, gid uint32) (*user.User, err
 	f, err := os.Open(userStoreFile)
 	if err != nil {
 		if errors.Is(err, os.ErrPermission) {
-			return nil, fmt.Errorf("user store %s is not readable by %s; with -stdio, use a store without passwords or keys that the SSH users can read", userStoreFile, username)
+			return nil, fmt.Errorf("user store %s is not readable by %s; as an sshd Subsystem, use a store without passwords or keys that the SSH users can read", userStoreFile, username)
 		}
 		return nil, fmt.Errorf("user store: %w", err)
 	}
