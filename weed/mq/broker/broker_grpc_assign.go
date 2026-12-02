@@ -9,8 +9,10 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/mq/topic"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/mq_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/schema_pb"
+	"github.com/seaweedfs/seaweedfs/weed/util"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -25,7 +27,8 @@ func (b *MessageQueueBroker) AssignTopicPartitions(c context.Context, request *m
 		partition := topic.FromPbPartition(assignment.Partition)
 		b.accessLock.Lock()
 		localPartition := b.localTopicManager.GetLocalPartition(t, partition)
-		for !request.IsDraining && localPartition == nil && b.localTopicManager.RetiringPartition(t, partition) != nil {
+		// a drain waits too, so it seals only after the pending flush lands
+		for localPartition == nil && b.localTopicManager.RetiringPartition(t, partition) != nil {
 			// its flush takes accessLock, so wait without it
 			b.accessLock.Unlock()
 			if err := b.localTopicManager.WaitRetired(c, t, partition); err != nil {
@@ -36,7 +39,12 @@ func (b *MessageQueueBroker) AssignTopicPartitions(c context.Context, request *m
 		}
 		if request.IsDraining {
 			// TODO drain existing topic partition subscriptions
-			b.localTopicManager.RemoveLocalPartition(t, localPartition)
+			removed := b.localTopicManager.RemoveLocalPartition(t, localPartition)
+			b.accessLock.Unlock()
+			if err := b.sealDrainedPartition(c, t, partition, localPartition, removed); err != nil {
+				return nil, status.Errorf(codes.Unavailable, "seal drained %s %s: %v", t, partition, err)
+			}
+			continue
 		} else {
 			for b.retireStaleLeader(t, localPartition, assignment.Epoch) {
 				localPartition = b.localTopicManager.GetLocalPartition(t, partition)
@@ -67,6 +75,38 @@ func (b *MessageQueueBroker) AssignTopicPartitions(c context.Context, request *m
 	}
 
 	return ret, nil
+}
+
+// sealDrainedPartition waits for the last flush of a partition a repartition
+// drained and seals its fence, so a publisher still holding the old assignment
+// cannot load the range again and add to it, and readers can take it as complete.
+// A range its leader does not have loaded has its stored fence sealed as found.
+func (b *MessageQueueBroker) sealDrainedPartition(ctx context.Context, t topic.Topic, partition topic.Partition, p *topic.LocalPartition, removed bool) error {
+	if p != nil {
+		if !removed {
+			// Shutdown has started and retires p itself
+			return nil
+		}
+		p.LogBuffer.WaitForShutdown()
+		if p.Fence == nil || p.Fence.IsLost() {
+			return nil
+		}
+		return b.renewPartitionFence(ctx, p.Fence, true)
+	}
+	fencePath := topic.PartitionFencePath(t, partition)
+	current, _, _, err := filer_pb.GetEntry(ctx, b, util.FullPath(fencePath))
+	if errors.Is(err, filer_pb.ErrNotFound) || (err == nil && (current == nil || fenceSealed(current))) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	epoch, err := fenceEpoch(current)
+	if err != nil {
+		return err
+	}
+	_, err = b.writePartitionFence(ctx, fencePath, currentFenceCondition(current), epoch, true)
+	return err
 }
 
 // called by broker leader to drain existing partitions.
