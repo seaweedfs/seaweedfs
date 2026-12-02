@@ -128,23 +128,45 @@ func (b *MessageQueueBroker) sealOrphanedPartitions(ctx context.Context) {
 		glog.Warningf("list topics to finish their drains: %v", err)
 	}
 	for _, t := range topics {
-		conf, err := b.getTopicConfFromCache(ctx, t)
-		if err != nil {
-			continue
-		}
 		// a filer or holder that stops answering must not hold up the other topics or the next pass
 		passCtx, cancel := context.WithTimeout(ctx, generationPassTimeout)
-		b.sealOrphanedPartitionsOf(passCtx, t, conf)
+		orphans, err := b.orphanedPartitions(passCtx, t)
+		if err != nil {
+			glog.Warningf("find the unfinished drains of %s: %v", t, err)
+		}
+		for _, orphan := range orphans {
+			if err := b.drainOrphanedPartition(passCtx, t, orphan.partition, orphan.fence); err != nil {
+				glog.Warningf("finish the drain of %s %s: %v", t, orphan.partition, err)
+			}
+		}
 		cancel()
 	}
 }
 
-func (b *MessageQueueBroker) sealOrphanedPartitionsOf(ctx context.Context, t topic.Topic, conf *mq_pb.ConfigureTopicResponse) {
+type orphanedPartition struct {
+	partition topic.Partition
+	fence     *filer_pb.Entry
+}
+
+// orphanedPartitions lists t's ranges that topic.conf does not name and whose
+// fence is unsealed. It decides under topicConfLock from topic.conf as stored,
+// not as cached, so a repartition saving meanwhile, or a cache a new balancer
+// has not refreshed yet, cannot make a current range look orphaned.
+func (b *MessageQueueBroker) orphanedPartitions(ctx context.Context, t topic.Topic) ([]orphanedPartition, error) {
+	ctx, unlock, err := b.lockTopicConf(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+	conf, err := b.fca.ReadTopicConfFromFiler(ctx, t)
+	if err != nil {
+		return nil, fmt.Errorf("read topic.conf: %w", err)
+	}
 	stored, err := b.storedPartitions(ctx, t)
 	if err != nil {
-		glog.Warningf("list the partitions of %s to finish their drains: %v", t, err)
-		return
+		return nil, fmt.Errorf("list partitions: %w", err)
 	}
+	var orphans []orphanedPartition
 	for _, p := range stored {
 		if slices.ContainsFunc(conf.GetBrokerPartitionAssignments(), func(a *mq_pb.BrokerPartitionAssignment) bool {
 			return sameGeneration(t, topic.FromPbPartition(a.Partition), p)
@@ -155,10 +177,9 @@ func (b *MessageQueueBroker) sealOrphanedPartitionsOf(ctx context.Context, t top
 		if err != nil || fence == nil || fenceSealed(fence) {
 			continue
 		}
-		if err := b.drainOrphanedPartition(ctx, t, p, fence); err != nil {
-			glog.Warningf("finish the drain of %s %s: %v", t, p, err)
-		}
+		orphans = append(orphans, orphanedPartition{partition: p, fence: fence})
 	}
+	return orphans, nil
 }
 
 // drainOrphanedPartition asks the broker holding the range's fence to drain

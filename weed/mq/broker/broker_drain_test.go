@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -332,6 +333,76 @@ func TestNewBalancerFinishesDrainsOnElection(t *testing.T) {
 	for deadline := time.Now().Add(10 * time.Second); !fenceSealed(f.entry(path)); time.Sleep(10 * time.Millisecond) {
 		if time.Now().After(deadline) {
 			t.Fatal("the new balancer left its predecessor's drain unfinished")
+		}
+	}
+}
+
+// A balancer whose cached topic.conf is older than the stored one does not
+// take the ranges topic.conf now names for orphans.
+func TestOrphanPassReadsTopicConfAsStored(t *testing.T) {
+	f, b := newFencingFiler(t)
+	b.localTopicManager = topic.NewLocalTopicManager()
+	b.PubBalancer = pub_balancer.NewPubBalancer()
+	defer func(timeout time.Duration) { generationPassTimeout = timeout }(generationPassTimeout)
+	generationPassTimeout = 300 * time.Millisecond
+	current := generation(1, 3*time.Second.Nanoseconds())
+	f.put(topicConfPath, topicConfEntry(&mq_pb.ConfigureTopicResponse{BrokerPartitionAssignments: assignments(current, "127.0.0.1:17777")}))
+	cached := &mq_pb.ConfigureTopicResponse{BrokerPartitionAssignments: assignments(generation(1, time.Second.Nanoseconds()), "127.0.0.1:17777")}
+	b.topicCache[fenceTestTopic.String()] = &topicCacheEntry{conf: cached, expiresAt: time.Now().Add(time.Hour)}
+	// a quiet current range: its fence not renewed for a while
+	path := topic.PartitionFencePath(fenceTestTopic, current[0])
+	f.put(path, fenceAt("127.0.0.1:1", "1", time.Now().Add(-time.Hour).Unix(), false))
+
+	b.sealOrphanedPartitions(context.Background())
+	if fenceSealed(f.entry(path)) {
+		t.Fatal("sealed a range topic.conf assigns, read from a stale cache")
+	}
+}
+
+// A repartition saving while the pass looks at the topic waits for it, so its
+// new ranges are not taken for orphans of the topic.conf the pass read.
+func TestOrphanPassAndRepartitionDoNotInterleave(t *testing.T) {
+	f, seed := newFencingFiler(t)
+	b, address := startBroker(t, seed.currentFiler, nil)
+	electBalancer(t, b)
+	b.PubBalancer.OnPartitionChange = func(*schema_pb.Topic, []*mq_pb.BrokerPartitionAssignment) {}
+	b.PubBalancer.Brokers.Set(address, pub_balancer.NewBrokerStats())
+	ctx := context.Background()
+	if _, err := b.ConfigureTopic(ctx, &mq_pb.ConfigureTopicRequest{Topic: fenceTestTopic.ToPbTopic(), PartitionCount: 1}); err != nil {
+		t.Fatal(err)
+	}
+
+	repartitioned := make(chan error, 1)
+	var once sync.Once
+	f.mu.Lock()
+	f.onList = func(dir string) {
+		if dir != fenceTestTopic.Dir() {
+			return
+		}
+		once.Do(func() {
+			go func() {
+				_, err := b.ConfigureTopic(ctx, &mq_pb.ConfigureTopicRequest{Topic: fenceTestTopic.ToPbTopic(), PartitionCount: 2})
+				repartitioned <- err
+			}()
+			time.Sleep(300 * time.Millisecond)
+		})
+	}
+	f.mu.Unlock()
+	b.sealOrphanedPartitions(ctx)
+	if err := <-repartitioned; err != nil {
+		t.Fatal(err)
+	}
+
+	for _, assignment := range f.topicConf(t).BrokerPartitionAssignments {
+		p := topic.FromPbPartition(assignment.Partition)
+		if fenceSealed(f.entry(topic.PartitionFencePath(fenceTestTopic, p))) {
+			t.Fatalf("the repartition's new range %v was sealed as an orphan", p)
+		}
+		b.accessLock.Lock()
+		loaded := b.localTopicManager.GetLocalPartition(fenceTestTopic, p)
+		b.accessLock.Unlock()
+		if loaded == nil {
+			t.Fatalf("the repartition's new range %v was unloaded", p)
 		}
 	}
 }

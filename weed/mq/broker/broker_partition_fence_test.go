@@ -56,6 +56,8 @@ type fencingFiler struct {
 	failLists int
 	// listings wait for their caller to give up
 	stallLists bool
+	// onList runs before a listing is answered, with the directory listed
+	onList func(dir string)
 	// runs under the lock before a transaction applies, to interleave another writer
 	beforeApply func()
 	volume      *httptest.Server
@@ -71,6 +73,11 @@ type fencingFiler struct {
 
 func (f *fencingFiler) ListEntries(req *filer_pb.ListEntriesRequest, stream filer_pb.SeaweedFiler_ListEntriesServer) error {
 	f.mu.Lock()
+	if hook := f.onList; hook != nil {
+		f.mu.Unlock()
+		hook(req.Directory)
+		f.mu.Lock()
+	}
 	if f.stallLists {
 		f.mu.Unlock()
 		<-stream.Context().Done()
