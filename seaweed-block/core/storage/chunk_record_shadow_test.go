@@ -204,6 +204,7 @@ func TestShadowCutOfAPartialChunkKeepsItPartial(t *testing.T) {
 // E8: with no HEAD, a write checkpointed out of the WAL before attach stays
 // a candidate (the map's dirt), so the record starts it U, never HP.
 func TestShadowAttachKeepsACheckpointedWriteACandidate(t *testing.T) {
+	withoutUpgradePass(t) // the upgrade's own state, or a measurement the pass only slows
 	s, _ := newMappedCheckpointStoreV3(t)
 	writeSynced(t, s, 5, 5)
 	if err := s.flusher.flushOnce(); err != nil {

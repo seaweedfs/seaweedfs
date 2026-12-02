@@ -57,6 +57,15 @@ func waitPass(t *testing.T, l *chunkLayerImpl, what string, ok func(UpgradePassS
 	}
 }
 
+// withoutUpgradePass attaches with no compare pass after the upgrade, for a
+// test of the upgrade itself (the record state it leaves) or of something
+// the pass would only slow down.
+func withoutUpgradePass(t *testing.T) {
+	t.Helper()
+	upgradePassTestDisabled = true
+	t.Cleanup(func() { upgradePassTestDisabled = false })
+}
+
 func slowPass(t *testing.T) {
 	t.Helper()
 	withoutPassWait(t)

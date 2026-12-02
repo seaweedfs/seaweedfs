@@ -39,7 +39,7 @@ type UpgradePassStatus struct {
 // layer's attach; the pass runs on the layer's context and wait group.
 func (l *chunkLayerImpl) startUpgradePass(upgradedNow bool) error {
 	sh := l.shadow
-	if sh == nil || !sh.v11 {
+	if sh == nil || !sh.v11 || upgradePassTestDisabled {
 		return nil
 	}
 	dir := chunkRecordDir(l.s.path)
@@ -103,6 +103,7 @@ func (l *chunkLayerImpl) startUpgradePass(upgradedNow bool) error {
 // persists its cursor more often; upgradeCompareTestHook sees each chunk the
 // pass compares.
 var (
+	upgradePassTestDisabled     bool // tests of the upgrade itself: the state it leaves, no pass after it
 	upgradePassTestInterval     time.Duration
 	upgradePassTestPersistEvery uint64
 	upgradeCompareTestHook      func(idx uint64)
