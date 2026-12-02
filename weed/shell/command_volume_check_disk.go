@@ -350,8 +350,8 @@ func (vcd *volumeCheckDisk) writeVerbose(format string, a ...any) {
 
 // vacuumRecord reads what a volume replica's vacuums could have erased: its
 // live compaction revision, zero when it was never vacuumed, and the largest
-// needle id it held at its last vacuum, zero when it did not record that
-// through every vacuum.
+// needle id it held at its last vacuum, zero unless that was recorded through
+// every vacuum up to the live revision.
 func (vcd *volumeCheckDisk) vacuumRecord(replica *VolumeReplica) (revision uint32, vacuumedMaxKey uint64, err error) {
 	err = operation.WithVolumeServerClient(false, pb.NewServerAddressFromDataNode(replica.location.dataNode), vcd.grpcDialOption(), func(client volume_server_pb.VolumeServerClient) error {
 		resp, reqErr := client.ReadVolumeFileStatus(context.Background(), &volume_server_pb.ReadVolumeFileStatusRequest{
@@ -359,7 +359,9 @@ func (vcd *volumeCheckDisk) vacuumRecord(replica *VolumeReplica) (revision uint3
 		})
 		if resp != nil {
 			revision = resp.CompactionRevision
-			vacuumedMaxKey = resp.GetVolumeInfo().GetVacuumedMaxFileKey()
+			if vi := resp.GetVolumeInfo(); revision > 0 && vi.GetVacuumedCompactionRevision() == revision {
+				vacuumedMaxKey = vi.GetVacuumedMaxFileKey()
+			}
 		}
 		return reqErr
 	})

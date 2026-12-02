@@ -1221,15 +1221,19 @@ func TestVacuumRecordsLargestNeedleIdItCouldHaveErased(t *testing.T) {
 			}
 			recorded := func(want uint64, when string) {
 				t.Helper()
+				revision := uint32(v.SuperBlock.CompactionRevision)
 				if got := v.volumeInfo.VacuumedMaxFileKey; got != want {
 					t.Fatalf("%s: recorded id %d, want %d", when, got, want)
+				}
+				if got := v.volumeInfo.VacuumedCompactionRevision; got != revision {
+					t.Fatalf("%s: recorded for revision %d, the volume is at %d", when, got, revision)
 				}
 				onDisk, _, _, err := volume_info.MaybeLoadVolumeInfo(v.FileName(".vif"))
 				if err != nil {
 					t.Fatalf("%s: read .vif: %v", when, err)
 				}
-				if onDisk.VacuumedMaxFileKey != want {
-					t.Fatalf("%s: the .vif records id %d, want %d", when, onDisk.VacuumedMaxFileKey, want)
+				if onDisk.VacuumedMaxFileKey != want || onDisk.VacuumedCompactionRevision != revision {
+					t.Fatalf("%s: the .vif records id %d at revision %d, want %d at %d", when, onDisk.VacuumedMaxFileKey, onDisk.VacuumedCompactionRevision, want, revision)
 				}
 			}
 
@@ -1268,15 +1272,17 @@ func TestVacuumRecordsLargestNeedleIdItCouldHaveErased(t *testing.T) {
 	}
 }
 
-// A volume vacuumed before it had a record (by an older version) may have lost
-// larger ids to those vacuums than its index holds now. It never gets a record.
+// A vacuum by a volume server that does not keep the record (an older one, or
+// one that lacks it) may erase larger ids than the record names, and leaves the
+// .vif as it was. The record names the revision it was written for, so it is
+// no longer trusted, and no later vacuum takes it up again.
 func TestVacuumOfVolumeWithUnrecordedVacuumsRecordsNothing(t *testing.T) {
 	dir := t.TempDir()
 	v, err := NewVolume(dir, dir, "", 1, NeedleMapInMemory, &super_block.ReplicaPlacement{}, &needle.TTL{}, 0, needle.GetCurrentVersion(), 0, 0)
 	if err != nil {
 		t.Fatalf("volume creation: %v", err)
 	}
-	defer v.Close()
+	defer func() { v.Close() }()
 	vacuum := func() {
 		t.Helper()
 		if err := v.CompactByIndex(nil); err != nil {
@@ -1291,21 +1297,42 @@ func TestVacuumOfVolumeWithUnrecordedVacuumsRecordsNothing(t *testing.T) {
 			t.Fatalf("write %d: %v", id, err)
 		}
 	}
-	if _, err := v.deleteNeedle2(newEmptyNeedle(9), false); err != nil {
+	vacuum()
+	if v.volumeInfo.VacuumedMaxFileKey != 9 || v.volumeInfo.VacuumedCompactionRevision != 1 {
+		t.Fatalf("first vacuum recorded id %d at revision %d, want 9 at 1", v.volumeInfo.VacuumedMaxFileKey, v.volumeInfo.VacuumedCompactionRevision)
+	}
+	staleVif, err := os.ReadFile(v.FileName(".vif"))
+	if err != nil {
+		t.Fatalf("read .vif: %v", err)
+	}
+
+	// id 10 is written and deleted, and a vacuum that keeps no record erases it
+	if _, _, _, err := v.writeNeedle2(newRandomNeedle(10), true, false, false); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	if _, err := v.deleteNeedle2(newEmptyNeedle(10), false); err != nil {
 		t.Fatalf("delete: %v", err)
 	}
 	vacuum()
-	// as an older version leaves it: vacuumed, nothing recorded
-	v.volumeInfo.VacuumedMaxFileKey = 0
-	if err := v.SaveVolumeInfo(); err != nil {
-		t.Fatalf("save .vif: %v", err)
+	if err := os.WriteFile(v.FileName(".vif"), staleVif, 0644); err != nil {
+		t.Fatalf("restore .vif: %v", err)
+	}
+	v.Close()
+	if v, err = NewVolume(dir, dir, "", 1, NeedleMapInMemory, nil, nil, 0, needle.GetCurrentVersion(), 0, 0); err != nil {
+		t.Fatalf("reload: %v", err)
+	}
+	if got := v.SuperBlock.CompactionRevision; got != 2 {
+		t.Fatalf("revision %d after two vacuums", got)
+	}
+	if _, ok := v.vacuumedMaxFileKey(); ok {
+		t.Fatalf("the record of revision 1 is trusted at revision 2: id 10 could come back")
 	}
 
 	if _, err := v.deleteNeedle2(newEmptyNeedle(8), false); err != nil {
 		t.Fatalf("delete: %v", err)
 	}
 	vacuum()
-	if got := v.volumeInfo.VacuumedMaxFileKey; got != 0 {
-		t.Fatalf("recorded id %d for a volume whose first vacuum was not recorded: id 9 could come back", got)
+	if got := v.volumeInfo.VacuumedCompactionRevision; got == uint32(v.SuperBlock.CompactionRevision) {
+		t.Fatalf("a vacuum took up a record broken by an unrecorded vacuum: revision %d", got)
 	}
 }

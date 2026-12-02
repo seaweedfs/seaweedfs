@@ -19,7 +19,6 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle_map"
 	"github.com/seaweedfs/seaweedfs/weed/storage/super_block"
 	. "github.com/seaweedfs/seaweedfs/weed/storage/types"
-	"github.com/seaweedfs/seaweedfs/weed/storage/volume_info"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
@@ -291,15 +290,7 @@ func (v *Volume) CommitCompact() error {
 		// reconcile rolls back anyway, and never fall through to the reload.
 		return compactErr
 	}
-	if err := v.recordVacuumedMaxFileKey(); err != nil {
-		glog.V(0).Infof("record the vacuumed needle ids of volume %d: %v", v.Id, err)
-		for _, ext := range []string{".cpd", ".cpx"} {
-			if e := os.Remove(v.FileName(ext)); e != nil && !os.IsNotExist(e) {
-				glog.V(0).Infof("remove %s: %v", v.FileName(ext), e)
-			}
-		}
-		return err
-	}
+	vacuumedMaxFileKey, recordVacuum := v.vacuumedMaxFileKey()
 
 	if v.nm != nil {
 		v.nm.Close()
@@ -328,6 +319,9 @@ func (v *Volume) CommitCompact() error {
 	//glog.V(3).Infof("Pretending to be vacuuming...")
 	//time.Sleep(20 * time.Second)
 
+	if recordVacuum {
+		v.recordVacuumedMaxFileKey(vacuumedMaxFileKey, uint32(v.SuperBlock.CompactionRevision+1))
+	}
 	glog.V(3).Infof("Loading volume %d commit file...", v.Id)
 	// The write watermark already equals what recoverLastModifiedTs would
 	// rescan, so keep the clock instead of paying for the scan under the lock.
@@ -355,46 +349,44 @@ func (v *Volume) CommitCompact() error {
 	return nil
 }
 
-// recordVacuumedMaxFileKey saves, before a vacuum's files replace the volume's,
-// the largest needle id its index holds, live or deleted. The vacuum erases
-// needles and their delete markers only among those ids. So a needle with a
-// larger id that this volume has no index entry for was never deleted here:
-// it was never written here, and volume.check.disk may copy it back from
-// another replica.
-//
-// That holds only if every vacuum of the volume was recorded, so the record
-// starts with the first vacuum of a volume and is kept through each one after
-// it; a volume vacuumed before it had one never gets one, and one vacuumed
-// without its index at hand loses it. It only grows: too large a record is
-// merely cautious, too small a one would let a deleted needle back in, which
-// is also why it is saved before the swap.
-func (v *Volume) recordVacuumedMaxFileKey() error {
+// vacuumedMaxFileKey returns the largest needle id this vacuum can erase, live
+// or deleted, joined with what earlier vacuums recorded. A needle with a larger
+// id that the volume has no index entry for was never deleted here, so
+// volume.check.disk may copy it back from another replica. That holds only if
+// every vacuum of the volume was recorded: ok is false once one was not, e.g.
+// by a volume server that does not keep the record, since the record names the
+// compaction revision it was written for.
+func (v *Volume) vacuumedMaxFileKey() (maxKey uint64, ok bool) {
+	if v.nm == nil {
+		return 0, false
+	}
+	maxKey = uint64(v.nm.MaxFileKey())
+	revision := uint32(v.SuperBlock.CompactionRevision)
+	if revision == 0 {
+		return maxKey, true
+	}
+	v.volumeInfoRWLock.RLock()
+	defer v.volumeInfoRWLock.RUnlock()
+	if v.volumeInfo.GetVacuumedCompactionRevision() != revision {
+		return 0, false
+	}
+	return max(maxKey, v.volumeInfo.GetVacuumedMaxFileKey()), true
+}
+
+// recordVacuumedMaxFileKey saves the record after the swap: a vacuum that
+// fails to record it leaves a revision behind that no longer matches the
+// volume's, which only stops trusting it.
+func (v *Volume) recordVacuumedMaxFileKey(maxKey uint64, revision uint32) {
 	v.volumeInfoRWLock.Lock()
 	defer v.volumeInfoRWLock.Unlock()
 	if v.volumeInfo == nil {
-		return nil
-	}
-	recorded := v.volumeInfo.VacuumedMaxFileKey
-	if v.SuperBlock.CompactionRevision > 0 && recorded == 0 {
-		return nil
-	}
-	maxKey := uint64(0)
-	if v.nm != nil {
-		maxKey = max(recorded, uint64(v.nm.MaxFileKey()))
-	}
-	if maxKey == recorded {
-		return nil
+		return
 	}
 	v.volumeInfo.VacuumedMaxFileKey = maxKey
+	v.volumeInfo.VacuumedCompactionRevision = revision
 	if err := v.SaveVolumeInfo(); err != nil {
-		var notDurable *volume_info.NotCrashDurableError
-		if !errors.As(err, &notDurable) {
-			// the .vif on disk still has the old record
-			v.volumeInfo.VacuumedMaxFileKey = recorded
-		}
-		return fmt.Errorf("save %s: %w", v.FileName(".vif"), err)
+		glog.Warningf("volume %d: record the needle ids its vacuums could have erased: %v", v.Id, err)
 	}
-	return nil
 }
 
 func (v *Volume) compactingError() error {
