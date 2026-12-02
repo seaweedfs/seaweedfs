@@ -793,18 +793,21 @@ func (s *WALStore) fenceV3(E, floor, walSize uint64, sameNonce bool, walOffset u
 		return nil
 	}
 	v := s.v3
-	rec := fenceRecordV3{nonce: v.pub.current().Nonce, E: E, floor: floor, walSize: walSize, walOffset: walOffset, writer: v.w}
-	if last := v.lastFence; last != nil && rec.writer != nil && last.writer == rec.writer &&
-		last.nonce == rec.nonce && last.E == E && last.floor == floor && last.walSize == walSize && last.walOffset == walOffset &&
-		rec.writer.writeCountV3() == last.writesAtFence {
-		// The same range was fenced and fsynced in this open, and nothing has
-		// written the WAL region since: the fence would change no byte (a new
-		// volume's second recovery).
-		s.fenceSkips.Add(1)
-		return nil
-	}
-	if rec.writer != nil {
-		rec.writesAtFence = rec.writer.writeCountV3()
+	var rec *fenceRecordV3 // nil: no open store state to key a repeat on
+	if v != nil && v.pub != nil {
+		rec = &fenceRecordV3{nonce: v.pub.current().Nonce, E: E, floor: floor, walSize: walSize, walOffset: walOffset, writer: v.w}
+		if last := v.lastFence; last != nil && rec.writer != nil && last.writer == rec.writer &&
+			last.nonce == rec.nonce && last.E == E && last.floor == floor && last.walSize == walSize && last.walOffset == walOffset &&
+			rec.writer.writeCountV3() == last.writesAtFence {
+			// The same range was fenced and fsynced in this open, and nothing
+			// has written the WAL region since: the fence would change no byte
+			// (a new volume's second recovery).
+			s.fenceSkips.Add(1)
+			return nil
+		}
+		if rec.writer != nil {
+			rec.writesAtFence = rec.writer.writeCountV3()
+		}
 	}
 	mode, err := configuredAllocationMode()
 	if err != nil {
@@ -851,7 +854,9 @@ func (s *WALStore) fenceV3(E, floor, walSize uint64, sameNonce bool, walOffset u
 	// The fence counts only after its fsync.
 	s.fencePunchedBytes.Add(punched)
 	s.fenceZeroBytes.Add(zeroed)
-	v.lastFence = &rec
+	if rec != nil {
+		v.lastFence = rec
+	}
 	return nil
 }
 
