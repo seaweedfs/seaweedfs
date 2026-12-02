@@ -37,6 +37,7 @@ type lockTestFiler struct {
 	volume  string
 
 	lastUpdate *filer_pb.UpdateEntryRequest
+	updateErr  error
 }
 
 func (f *lockTestFiler) LookupDirectoryEntry(_ context.Context, req *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
@@ -228,6 +229,9 @@ func TestRenameRefusesProtectedSourceAndTarget(t *testing.T) {
 func (f *lockTestFiler) UpdateEntry(_ context.Context, req *filer_pb.UpdateEntryRequest) (*filer_pb.UpdateEntryResponse, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.updateErr != nil {
+		return nil, f.updateErr
+	}
 	f.updates++
 	f.lastUpdate = req
 	return &filer_pb.UpdateEntryResponse{}, nil

@@ -749,9 +749,12 @@ func (fs *SftpServer) putFile(filepath string, reader io.Reader, user *user.User
 			return err
 		})
 
+		if err != nil && len(stats) > 0 {
+			return fmt.Errorf("set attributes of %s: %w", filepath, err)
+		}
 		if err != nil {
 			// Log the error but don't fail the whole operation
-			glog.Errorf("Failed to update file attributes for %s: %v", filepath, err)
+			glog.Errorf("Failed to update file ownership for %s: %v", filepath, err)
 		}
 	}
 

@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -377,6 +378,22 @@ func TestSetstatOnBufferingUpload(t *testing.T) {
 	}
 	if fs.openUpload("/buckets/plain/new") != nil {
 		t.Error("closed upload is still tracked")
+	}
+
+	// The client was told the setstat worked, so losing it must fail the close.
+	fake.mu.Lock()
+	fake.updateErr = errors.New("update refused")
+	fake.mu.Unlock()
+	open.Filepath, setstat.Filepath = "/plain/other", "/plain/other"
+	w, err = fs.newFileWriter(open)
+	if err != nil {
+		t.Fatalf("newFileWriter: %v", err)
+	}
+	if err := fs.dispatchCmd(setstat); err != nil {
+		t.Fatalf("setstat before close: %v", err)
+	}
+	if err := w.(io.Closer).Close(); err == nil {
+		t.Error("close succeeded although the queued attributes were not stored")
 	}
 }
 
