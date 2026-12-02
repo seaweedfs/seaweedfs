@@ -77,14 +77,20 @@ func (j *journalIsolation) setSelf(id storeident.Identity) {
 func (h *Host) nodeServesVolumes(server string) bool { return len(h.volumesServedBy(server)) > 0 }
 
 // volumesServedBy names, sorted and once each, every volume server holds
-// work for: a placement slot (also every line it sources), a live line a
-// move issued to it, a static topology volume whose line a move minted on
+// work for: a placement slot whose line no move minted elsewhere (also every
+// line it sources), a live line a move issued to it, a static topology volume whose line a move minted on
 // it, or a static topology home slot whose line no move minted.
 func (h *Host) volumesServedBy(server string) []string {
 	seen := map[string]bool{}
 	lines := h.Publisher().PublishedAuthorityLines()
 	if h.lifecycle != nil {
 		for _, p := range h.lifecycle.Placements.ListPlacements() {
+			// A move does not rewrite the placement: once a move minted the
+			// volume's line on another host, the old placement slot holds
+			// nothing (the owner is counted below).
+			if owner, fromMove := lines[p.VolumeID].Owner(); fromMove && owner != server {
+				continue
+			}
 			for _, slot := range p.Slots {
 				if slot.ServerID == server {
 					seen[p.VolumeID] = true
