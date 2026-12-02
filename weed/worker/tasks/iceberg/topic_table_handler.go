@@ -301,7 +301,7 @@ func (h *TopicTableHandler) Execute(ctx context.Context, request *plugin_pb.Exec
 
 	lockClient := cluster.NewLockClient(h.maintenance.grpcDialOption, filerAddress)
 	lockClient.TokenSource = security.FilerAdminToken
-	key := topicTableLockKey(t)
+	key := topictable.LockKey(t)
 	lock, err := lockClient.NewBlockingLongLivedLockWithin(key, "mq_topic_table-"+request.Job.JobId, topicTableLockTTL, topicTableLockWait)
 	if err != nil {
 		return fmt.Errorf("lock %s: %w", key, err)

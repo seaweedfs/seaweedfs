@@ -714,9 +714,3 @@ func TestTopicTableStopsAtATableThatReplacedTheTopics(t *testing.T) {
 		t.Fatalf("the replacement got snapshot %d", snapshot.SnapshotID)
 	}
 }
-
-func TestTopicTableLockKey(t *testing.T) {
-	if got := topicTableLockKey(topic.NewTopic("s3", "notify-q")); got != "mq.table.s3.notify-q" {
-		t.Fatalf("lock key %q", got)
-	}
-}

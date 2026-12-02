@@ -16,8 +16,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/seaweedfs/seaweedfs/weed/cluster/lock_manager"
 	"github.com/seaweedfs/seaweedfs/weed/filer_client"
 	"github.com/seaweedfs/seaweedfs/weed/mq"
+	"github.com/seaweedfs/seaweedfs/weed/mq/pub_balancer"
 	"github.com/seaweedfs/seaweedfs/weed/mq/topic"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
@@ -60,6 +62,8 @@ type fencingFiler struct {
 	uploadGate chan struct{}
 	// the volume server answers reads of these file ids
 	chunks map[string][]byte
+	// when set, locks other than the balancer's are held as a lock server holds them
+	locks *lock_manager.LockManager
 }
 
 func (f *fencingFiler) ListEntries(req *filer_pb.ListEntriesRequest, stream filer_pb.SeaweedFiler_ListEntriesServer) error {
@@ -196,10 +200,25 @@ func (f *fencingFiler) UpdateEntry(_ context.Context, req *filer_pb.UpdateEntryR
 
 // DistributedLock grants every request, so the broker asking first is the balancer.
 func (f *fencingFiler) DistributedLock(_ context.Context, req *filer_pb.LockRequest) (*filer_pb.LockResponse, error) {
-	return &filer_pb.LockResponse{RenewToken: "token", LockOwner: req.Owner, Generation: 1}, nil
+	if f.locks == nil || req.Name == pub_balancer.LockBrokerBalancer {
+		return &filer_pb.LockResponse{RenewToken: "token", LockOwner: req.Owner, Generation: 1}, nil
+	}
+	resp := &filer_pb.LockResponse{}
+	var err error
+	expiresAtNs := time.Now().Add(time.Duration(req.SecondsToLock) * time.Second).UnixNano()
+	resp.LockOwner, resp.RenewToken, resp.Generation, _, _, err = f.locks.Lock(req.Name, expiresAtNs, req.RenewToken, req.Owner)
+	if err != nil {
+		resp.Error = err.Error()
+	}
+	return resp, nil
 }
 
-func (f *fencingFiler) DistributedUnlock(context.Context, *filer_pb.UnlockRequest) (*filer_pb.UnlockResponse, error) {
+func (f *fencingFiler) DistributedUnlock(_ context.Context, req *filer_pb.UnlockRequest) (*filer_pb.UnlockResponse, error) {
+	if f.locks != nil {
+		if _, err := f.locks.Unlock(req.Name, req.RenewToken); err != nil {
+			return &filer_pb.UnlockResponse{Error: err.Error()}, nil
+		}
+	}
 	return &filer_pb.UnlockResponse{}, nil
 }
 

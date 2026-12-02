@@ -92,6 +92,11 @@ func (b *MessageQueueBroker) configureTopic(ctx context.Context, t topic.Topic, 
 			return resp, nil
 		}
 		if tableChanged && resp.Table != nil {
+			unlockTable, err := b.lockTopicTable(t)
+			if err != nil {
+				return nil, err
+			}
+			defer unlockTable()
 			if err := b.releaseTopicTable(ctx, t, resp.Table); err != nil {
 				return nil, err
 			}
@@ -141,6 +146,11 @@ func (b *MessageQueueBroker) configureTopic(ctx context.Context, t topic.Topic, 
 	}
 	table := requestedTopicTable(request.Table, prevTable)
 	if prevTable != nil && !topictable.SameTable(table, prevTable) {
+		unlockTable, err := b.lockTopicTable(t)
+		if err != nil {
+			return nil, err
+		}
+		defer unlockTable()
 		if err := b.releaseTopicTable(ctx, t, prevTable); err != nil {
 			return nil, err
 		}

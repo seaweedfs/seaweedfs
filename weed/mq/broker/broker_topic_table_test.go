@@ -11,6 +11,8 @@ import (
 
 	"github.com/apache/iceberg-go"
 	"github.com/apache/iceberg-go/table"
+	"github.com/seaweedfs/seaweedfs/weed/cluster"
+	"github.com/seaweedfs/seaweedfs/weed/cluster/lock_manager"
 	"github.com/seaweedfs/seaweedfs/weed/mq/schema"
 	"github.com/seaweedfs/seaweedfs/weed/mq/topictable"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
@@ -407,6 +409,88 @@ func TestTopicTableFilersPassTheCatalogsAnswer(t *testing.T) {
 	unreachable := status.Error(codes.Unavailable, "filer down")
 	if err := filers.WithFilerClient(false, func(filer_pb.SeaweedFilerClient) error { return unreachable }); err == nil || isNoSuchTable(err) {
 		t.Fatalf("got %v, want the filer failure", err)
+	}
+}
+
+// holdTopicTableLock takes the lock the table writer holds through its copy and commit.
+func holdTopicTableLock(t *testing.T, b *MessageQueueBroker) *cluster.LiveLock {
+	t.Helper()
+	lock := cluster.NewLockClient(b.grpcDialOption, b.currentFiler).NewBlockingLongLivedLock(topictable.LockKey(fenceTestTopic), "writer", 30*time.Second)
+	if lock == nil {
+		t.Fatal("writer lock not granted")
+	}
+	return lock
+}
+
+// A detach waits for the writer's commit, so it cannot land between the
+// writer's check of topic.conf and its commit, and then sees what it committed.
+func TestTopicTableChangeWaitsForTheWriter(t *testing.T) {
+	f, b := newBalancer(t, "127.0.0.1:18888")
+	f.locks = lock_manager.NewLockManager()
+	tables := withTableBucket(t, b)
+	events := testTopicTable(t, "events")
+	if _, err := configureTopic(t, b, &mq_pb.ConfigureTopicRequest{MessageRecordType: testRecordType, Table: events}); err != nil {
+		t.Fatal(err)
+	}
+
+	writer := holdTopicTableLock(t, b)
+	detached := make(chan error, 1)
+	go func() {
+		_, err := b.ConfigureTopic(context.Background(), &mq_pb.ConfigureTopicRequest{Topic: fenceTestTopic.ToPbTopic(), PartitionCount: 1,
+			MessageRecordType: testRecordType, Table: &mq_pb.TopicTable{}})
+		detached <- err
+	}()
+	select {
+	case err := <-detached:
+		t.Fatalf("the detach finished while the writer held the lock: %v", err)
+	case <-time.After(2 * time.Second):
+	}
+	// the writer's commit lands, then it lets go
+	tables.appendSnapshot(t, "events")
+	if err := writer.Stop(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-detached:
+		if status.Code(err) != codes.FailedPrecondition {
+			t.Fatalf("detach after the commit: %v, want FailedPrecondition", err)
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatal("the detach still waits after the writer let go")
+	}
+	if !topictable.SameTable(f.topicConf(t).Table, events) {
+		t.Fatalf("topic left a table holding data: %v", f.topicConf(t).Table)
+	}
+}
+
+// A configure does not wait out a long copy: it asks to be retried.
+func TestTopicTableChangeGivesUpOnALongWrite(t *testing.T) {
+	saved := topicTableLockWait
+	topicTableLockWait = time.Second
+	t.Cleanup(func() { topicTableLockWait = saved })
+	f, b := newBalancer(t, "127.0.0.1:18888")
+	f.locks = lock_manager.NewLockManager()
+	withTableBucket(t, b)
+	events := testTopicTable(t, "events")
+	if _, err := configureTopic(t, b, &mq_pb.ConfigureTopicRequest{MessageRecordType: testRecordType, Table: events}); err != nil {
+		t.Fatal(err)
+	}
+
+	writer := holdTopicTableLock(t, b)
+	if _, err := configureTopic(t, b, &mq_pb.ConfigureTopicRequest{MessageRecordType: testRecordType, Table: &mq_pb.TopicTable{}}); status.Code(err) != codes.Unavailable {
+		t.Fatalf("detach during a long write: %v, want Unavailable", err)
+	}
+	if !topictable.SameTable(f.topicConf(t).Table, events) {
+		t.Fatalf("stored table %v", f.topicConf(t).Table)
+	}
+	if err := writer.Stop(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := configureTopic(t, b, &mq_pb.ConfigureTopicRequest{MessageRecordType: testRecordType, Table: &mq_pb.TopicTable{}}); err != nil {
+		t.Fatalf("detach of an empty table once the writer let go: %v", err)
+	}
+	if table := f.topicConf(t).Table; table != nil {
+		t.Fatalf("stored table %v after the detach", table)
 	}
 }
 

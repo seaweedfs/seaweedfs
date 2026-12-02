@@ -44,6 +44,13 @@ func TopicPropertyValue(t topic.Topic) string {
 	return t.Namespace + "/" + t.Name
 }
 
+// LockKey is the filer lock held by the one writer copying t into its table,
+// and by a configure that changes t's table, so the change cannot land
+// between the writer's check of topic.conf and its commit.
+func LockKey(t topic.Topic) string {
+	return "mq.table." + t.Namespace + "." + t.Name
+}
+
 // SameTable reports whether a and b name the same table, whatever UUID
 // either has recorded.
 func SameTable(a, b *mq_pb.TopicTable) bool {

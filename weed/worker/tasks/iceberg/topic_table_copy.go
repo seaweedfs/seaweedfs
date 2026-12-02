@@ -30,11 +30,6 @@ const topicTableFileBytes = 128 << 20
 // errTopicTableDetached stops a copy whose topic no longer names its table.
 var errTopicTableDetached = errors.New("topic no longer names the table")
 
-// topicTableLockKey is the filer lock one writer per topic holds.
-func topicTableLockKey(t topic.Topic) string {
-	return "mq.table." + t.Namespace + "." + t.Name
-}
-
 // topicTableOf reads t's topic.conf, whose table must be want by name when
 // want is set.
 func topicTableOf(client filer_pb.SeaweedFilerClient, t topic.Topic, want *mq_pb.TopicTable) (*mq_pb.ConfigureTopicResponse, error) {
@@ -148,7 +143,7 @@ func (h *Handler) copyTopicTable(ctx context.Context, client filer_pb.SeaweedFil
 
 	result, err := w.commit(ctx, tablePath, state.MetadataFileName, planned, func(current table.Metadata) error {
 		if held != nil && !held() {
-			return fmt.Errorf("lost lock %s", topicTableLockKey(t))
+			return fmt.Errorf("lost lock %s", topictable.LockKey(t))
 		}
 		if _, err := topicTableOf(client, t, tt); err != nil {
 			return err

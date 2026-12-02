@@ -5,9 +5,11 @@ import (
 	"errors"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/apache/iceberg-go"
 	"github.com/apache/iceberg-go/table"
+	"github.com/seaweedfs/seaweedfs/weed/cluster"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/mq/topic"
 	"github.com/seaweedfs/seaweedfs/weed/mq/topictable"
@@ -160,6 +162,36 @@ func (b *MessageQueueBroker) ensureTopicTable(ctx context.Context, t topic.Topic
 		return "", status.Errorf(codes.FailedPrecondition, "table %s.%s cannot hold topic %s: %v", tt.Namespace, tt.Name, t, err)
 	}
 	return metadata.TableUUID().String(), nil
+}
+
+// topicTableLockWait bounds how long a configure waits for the table writer,
+// which holds the lock through a copy and its commit.
+var topicTableLockWait = 15 * time.Second
+
+const topicTableLockTTL = 30 * time.Second
+
+// lockTopicTable takes the lock the table writer of t holds through its
+// commit, so a change of t's table saved under it cannot land between the
+// writer's check of topic.conf and its commit, and the release check sees
+// that commit. A writer holding it past topicTableLockWait is Unavailable.
+func (b *MessageQueueBroker) lockTopicTable(t topic.Topic) (unlock func(), err error) {
+	b.balancerRing.Lock()
+	client := b.balancerRing.client
+	b.balancerRing.Unlock()
+	if client == nil {
+		client = cluster.NewLockClient(b.grpcDialOption, b.GetFiler())
+		client.TokenSource = security.FilerAdminToken
+	}
+	key := topictable.LockKey(t)
+	lock, err := client.NewBlockingLongLivedLockWithin(key, string(b.option.BrokerAddress()), topicTableLockTTL, topicTableLockWait)
+	if err != nil {
+		return nil, status.Errorf(codes.Unavailable, "topic %s table is being written, try again: lock %s: %v", t, key, err)
+	}
+	return func() {
+		if err := lock.Stop(); err != nil {
+			glog.Warningf("release lock %s: %v", key, err)
+		}
+	}, nil
 }
 
 // releaseTopicTable lets topic t leave its table tt, for no table or another
