@@ -137,15 +137,18 @@ func TestS3BucketDefaultStorageClass(t *testing.T) {
 	})
 
 	t.Run("changing the default leaves existing objects alone", func(t *testing.T) {
+		require.NoError(t, putDefault(types.BucketDefaultStorageClassIntelligentTiering))
+		put(t, bucket, "tiered.txt", "")
 		assert.Empty(t, classOf(t, "before.txt"))
 		require.NoError(t, putDefault(types.BucketDefaultStorageClassStandard))
 		assert.Equal(t, types.BucketDefaultStorageClassStandard, getDefault(t))
-		assert.Equal(t, types.StorageClassIntelligentTiering, classOf(t, "plain.txt"))
+		assert.Equal(t, types.StorageClassIntelligentTiering, classOf(t, "tiered.txt"))
 		put(t, bucket, "after.txt", "")
 		assert.Empty(t, classOf(t, "after.txt"))
 	})
 
 	t.Run("each API needs its own grant", func(t *testing.T) {
+		require.NoError(t, putDefault(types.BucketDefaultStorageClassStandard))
 		sess, err := session.NewSession(cluster.s3Client.Config.Copy())
 		require.NoError(t, err)
 		iamClient := iam.New(sess)
