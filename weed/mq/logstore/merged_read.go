@@ -1,6 +1,7 @@
 package logstore
 
 import (
+	"errors"
 	"math"
 
 	"github.com/seaweedfs/seaweedfs/weed/mq/topic"
@@ -25,8 +26,15 @@ func GenMergedReadFunc(filerClient filer_pb.FilerClient, t topic.Topic, p topic.
 	return tierReadFuncs(table, mergeReadFuncs(newLogReader(filerClient, t, p), newParquetReader(filerClient, t, p)))
 }
 
+// errTableMoved stops a read of the files that found a gap the table took
+// while the read was crossing over to them.
+var errTableMoved = errors.New("table high-water mark moved")
+
 // tierReadFuncs puts the table under readFiles: offsets below the mark come
 // from the table only, so files a crash left below it are never read twice.
+// The mark is looked up again each time the read leaves the table: a read
+// that spent long on the table may find it moved, and the log files below the
+// new mark deleted, so it reads on in the table up to the mark it finds.
 func tierReadFuncs(table PartitionTable, readFiles log_buffer.LogReadFromDiskFuncType) log_buffer.LogReadFromDiskFuncType {
 	if table == nil {
 		return readFiles
@@ -36,38 +44,97 @@ func tierReadFuncs(table PartitionTable, readFiles log_buffer.LogReadFromDiskFun
 		if err != nil {
 			return startPosition, false, err
 		}
-		if tableReader == nil {
-			return readFiles(startPosition, stopTsNs, eachLogEntryFn)
-		}
-		mark := tableReader.Mark()
 		if startPosition.IsOffsetBased {
-			if startPosition.Offset < mark {
-				position, isDone, err := tableReader.Read(startPosition, mark, stopTsNs, eachLogEntryFn)
-				if err != nil || isDone {
-					return position, isDone, err
+			return readTieredByOffset(table, tableReader, readFiles, startPosition, stopTsNs, eachLogEntryFn)
+		}
+		return readTieredByTime(table, tableReader, readFiles, startPosition, stopTsNs, eachLogEntryFn)
+	}
+}
+
+func readTieredByOffset(table PartitionTable, tableReader TableReader, readFiles log_buffer.LogReadFromDiskFuncType, next log_buffer.MessagePosition, stopTsNs int64, eachLogEntryFn log_buffer.EachLogEntryFuncType) (log_buffer.MessagePosition, bool, error) {
+	for {
+		if tableReader == nil {
+			return readFiles(next, stopTsNs, eachLogEntryFn)
+		}
+		var err error
+		if mark := tableReader.Mark(); next.Offset < mark {
+			position, isDone, err := tableReader.Read(next, mark, stopTsNs, eachLogEntryFn)
+			if err != nil || isDone {
+				return position, isDone, err
+			}
+			next = log_buffer.NewMessagePositionFromOffset(mark)
+			if tableReader, err = table(); err != nil {
+				return next, false, err
+			}
+			continue
+		}
+		crossed, first := next.Offset, true
+		position, isDone, err := readFiles(next, stopTsNs, func(entry *filer_pb.LogEntry) (bool, error) {
+			if first && entry.Offset > crossed {
+				// a gap the table may have taken since: its files below its mark go
+				if fresh, err := table(); err != nil {
+					return true, err
+				} else if fresh != nil && fresh.Mark() > crossed {
+					return true, errTableMoved
 				}
-				startPosition = log_buffer.NewMessagePositionFromOffset(mark)
 			}
-			return readFiles(startPosition, stopTsNs, eachLogEntryFn)
-		}
-		tablePosition, isDone, err := tableReader.Read(startPosition, mark, stopTsNs, eachLogEntryFn)
-		if err != nil || isDone {
-			return tablePosition, isDone, err
-		}
-		position, isDone, err := readFiles(startPosition, stopTsNs, func(entry *filer_pb.LogEntry) (bool, error) {
-			if entry.Offset < mark {
-				return false, nil
-			}
+			first = false
 			return eachLogEntryFn(entry)
 		})
-		if err == nil && !isDone && tablePosition.Time.After(position.Time) {
-			position = tablePosition
+		if !errors.Is(err, errTableMoved) {
+			return position, isDone, err
 		}
-		if err == nil && !isDone && position.Time.Before(startPosition.Time) {
-			position = startPosition
+		if tableReader, err = table(); err != nil {
+			return next, false, err
 		}
+	}
+}
+
+func readTieredByTime(table PartitionTable, tableReader TableReader, readFiles log_buffer.LogReadFromDiskFuncType, startPosition log_buffer.MessagePosition, stopTsNs int64, eachLogEntryFn log_buffer.EachLogEntryFuncType) (log_buffer.MessagePosition, bool, error) {
+	if tableReader == nil {
+		return readFiles(startPosition, stopTsNs, eachLogEntryFn)
+	}
+	startTsNs := startPosition.Time.UnixNano()
+	var tableTsNs int64
+	deliverTableRow := func(entry *filer_pb.LogEntry) (bool, error) {
+		if entry.TsNs <= startTsNs || (stopTsNs != 0 && entry.TsNs > stopTsNs) {
+			return false, nil
+		}
+		tableTsNs = max(tableTsNs, entry.TsNs)
+		return eachLogEntryFn(entry)
+	}
+	mark := tableReader.Mark()
+	if position, isDone, err := tableReader.Read(startPosition, mark, stopTsNs, deliverTableRow); err != nil || isDone {
 		return position, isDone, err
 	}
+	for {
+		fresh, err := table()
+		if err != nil {
+			return startPosition, false, err
+		}
+		if fresh == nil || fresh.Mark() <= mark {
+			break
+		}
+		// the rows the table took while it was read, by offset, as they lie between the marks
+		next := fresh.Mark()
+		if position, isDone, err := fresh.Read(log_buffer.NewMessagePositionFromOffset(mark), next, 0, deliverTableRow); err != nil || isDone {
+			return position, isDone, err
+		}
+		mark = next
+	}
+	position, isDone, err := readFiles(startPosition, stopTsNs, func(entry *filer_pb.LogEntry) (bool, error) {
+		if entry.Offset < mark {
+			return false, nil
+		}
+		return eachLogEntryFn(entry)
+	})
+	if err == nil && !isDone && tableTsNs > position.Time.UnixNano() {
+		position = log_buffer.NewMessagePosition(tableTsNs, -2)
+	}
+	if err == nil && !isDone && position.Time.Before(startPosition.Time) {
+		position = startPosition
+	}
+	return position, isDone, err
 }
 
 func mergeReadFuncs(logs logReader, readParquet parquetReadFunc) log_buffer.LogReadFromDiskFuncType {

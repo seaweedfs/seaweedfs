@@ -74,6 +74,57 @@ func readTiered(t *testing.T, read log_buffer.LogReadFromDiskFuncType, start log
 	return offsets, pos
 }
 
+// A reader slow over the table's rows, while the writer commits past the mark
+// it started with and the logs below the new mark are deleted, still gets
+// every offset, once.
+func TestSlowTableReadFollowsTheMarkTheWriterMoved(t *testing.T) {
+	for name, start := range map[string]log_buffer.MessagePosition{
+		"by offset": log_buffer.NewMessagePositionFromOffset(1),
+		"by time":   log_buffer.NewMessagePosition(100, -2),
+	} {
+		table := &fakeTable{mark: 6}
+		logsFrom := int64(4)
+		files := func(start log_buffer.MessagePosition, stopTsNs int64, each log_buffer.EachLogEntryFuncType) (log_buffer.MessagePosition, bool, error) {
+			return logFiles(logsFrom, 12)(start, stopTsNs, each)
+		}
+		read := tierReadFuncs(func() (TableReader, error) { return table, nil }, files)
+		var got []int64
+		if _, _, err := read(start, 0, func(entry *filer_pb.LogEntry) (bool, error) {
+			got = append(got, entry.Offset)
+			if entry.Offset == 2 {
+				// the writer commits up to 10, and the logs below it go
+				table.mark, logsFrom = 10, 10
+			}
+			return false, nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if want := []int64{1, 2, 4, 5, 6, 7, 8, 9, 10, 11, 12}; !slices.Equal(got, want) {
+			t.Errorf("%s: read %v, want %v", name, got, want)
+		}
+	}
+}
+
+// Logs that start past where the read leaves the table, at a gap the table
+// has taken since, are read only after the table's rows for it.
+func TestReadLeavingTheTableAtAGapReadsTheTableFirst(t *testing.T) {
+	table := &fakeTable{mark: 6}
+	stale := &fakeTable{mark: 6}
+	calls := 0
+	read := tierReadFuncs(func() (TableReader, error) {
+		// the view the read starts with is a few seconds old
+		if calls++; calls <= 2 {
+			return stale, nil
+		}
+		return table, nil
+	}, logFiles(10, 12))
+	table.mark = 10
+	got, _ := readTiered(t, read, log_buffer.NewMessagePositionFromOffset(4), 0)
+	if want := []int64{4, 5, 6, 7, 8, 9, 10, 11, 12}; !slices.Equal(got, want) {
+		t.Errorf("read %v, want %v", got, want)
+	}
+}
+
 func TestTieredReadTakesOffsetsBelowTheMarkFromTheTableOnly(t *testing.T) {
 	table := &fakeTable{mark: 6}
 	read := tierReadFuncs(func() (TableReader, error) { return table, nil }, logFiles(4, 9))
