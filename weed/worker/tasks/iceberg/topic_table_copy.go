@@ -234,7 +234,7 @@ func (w *topicTableWriter) copyPartition(ctx context.Context, sealed *topictable
 		}
 		next = entry.Offset + 1
 		// the marker's offset stays below the map's, a gap that held no message
-		if logstore.IsControlMarker(entry) {
+		if logstore.IsControlEntry(entry) {
 			return false, nil
 		}
 		partition, key, err := topicTablePartition(&w.spec, w.schema, sealed.Name, entry)

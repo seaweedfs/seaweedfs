@@ -17,7 +17,6 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/mq/schema"
 	"github.com/seaweedfs/seaweedfs/weed/mq/topic"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
-	"github.com/seaweedfs/seaweedfs/weed/pb/mq_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/schema_pb"
 	"github.com/seaweedfs/seaweedfs/weed/query/sqltypes"
 	"github.com/seaweedfs/seaweedfs/weed/util"
@@ -4124,7 +4123,7 @@ func (e *SQLEngine) extractParquetSourceFiles(fileStats []*ParquetFileStats) map
 }
 
 // countLiveLogRowsExcludingParquetSources counts live log rows but excludes files that were converted to parquet and duplicate log buffer data
-func (e *SQLEngine) countLiveLogRowsExcludingParquetSources(ctx context.Context, partitionPath string, parquetSourceFiles map[string]bool) (int64, error) {
+func (e *SQLEngine) countLiveLogRowsExcludingParquetSources(ctx context.Context, hms *HybridMessageScanner, partitionPath string, parquetSourceFiles map[string]bool) (int64, error) {
 	debugEnabled := ctx != nil && isDebugMode(ctx)
 	filerClient, err := e.catalog.brokerClient.GetFilerClient()
 	if err != nil {
@@ -4181,7 +4180,7 @@ func (e *SQLEngine) countLiveLogRowsExcludingParquetSources(ctx context.Context,
 		}
 
 		// Count rows in live log file
-		rowCount, err := e.countRowsInLogFile(filerClient, partitionPath, entry)
+		rowCount, err := e.countRowsInLogFile(filerClient, hms, entry)
 		if err != nil {
 			return err
 		}
@@ -4316,7 +4315,7 @@ func (e *SQLEngine) buildLogBufferDeduplicationMap(ctx context.Context, partitio
 }
 
 // countRowsInLogFile counts rows in a single log file using SeaweedFS patterns
-func (e *SQLEngine) countRowsInLogFile(filerClient filer_pb.FilerClient, partitionPath string, entry *filer_pb.Entry) (int64, error) {
+func (e *SQLEngine) countRowsInLogFile(filerClient filer_pb.FilerClient, hms *HybridMessageScanner, entry *filer_pb.Entry) (int64, error) {
 	lookupFileIdFn := filer.LookupFn(filerClient)
 
 	rowCount := int64(0)
@@ -4337,8 +4336,7 @@ func (e *SQLEngine) countRowsInLogFile(filerClient filer_pb.FilerClient, partiti
 				continue // Skip corrupted entries
 			}
 
-			// Skip control messages (publisher control, empty key, or no data)
-			if isControlLogEntry(logEntry) {
+			if !hms.isRow(logEntry) {
 				pos += 4 + int(size)
 				continue
 			}
@@ -4384,33 +4382,6 @@ func (e *SQLEngine) countRowsInLogFile(filerClient filer_pb.FilerClient, partiti
 	}
 
 	return rowCount, nil
-}
-
-// isControlLogEntry checks if a log entry is a control entry without actual user data
-// Control entries include:
-// - DataMessages with populated Ctrl field (publisher control signals)
-// - Entries with empty keys (filtered by subscriber)
-// - Entries with no data
-func isControlLogEntry(logEntry *filer_pb.LogEntry) bool {
-	// No data: control or placeholder
-	if len(logEntry.Data) == 0 {
-		return true
-	}
-
-	// Empty keys are treated as control entries (consistent with subscriber filtering)
-	if len(logEntry.Key) == 0 {
-		return true
-	}
-
-	// Check if the payload is a DataMessage carrying a control signal
-	dataMessage := &mq_pb.DataMessage{}
-	if err := proto.Unmarshal(logEntry.Data, dataMessage); err == nil {
-		if dataMessage.Ctrl != nil {
-			return true
-		}
-	}
-
-	return false
 }
 
 // discoverTopicPartitions discovers all partitions for a given topic using centralized logic
@@ -4467,7 +4438,7 @@ func (e *SQLEngine) getTopicTotalRowCount(ctx context.Context, namespace, topicN
 		// Count live log rows (with deduplication)
 		parquetSourceFiles := e.extractParquetSourceFiles(parquetStats)
 
-		liveLogCount, err := e.countLiveLogRowsExcludingParquetSources(ctx, partition, parquetSourceFiles)
+		liveLogCount, err := e.countLiveLogRowsExcludingParquetSources(ctx, hybridScanner, partition, parquetSourceFiles)
 		if err != nil {
 			return 0, fmt.Errorf("count live log rows for %s: %w", partition, err)
 		}
@@ -4515,7 +4486,7 @@ func (e *SQLEngine) getActualRowsScannedForFastPath(ctx context.Context, namespa
 		parquetSourceFiles := e.extractParquetSourceFiles(parquetStats)
 
 		// Count only live log rows that haven't been converted to parquet
-		liveLogCount, err := e.countLiveLogRowsExcludingParquetSources(ctx, partition, parquetSourceFiles)
+		liveLogCount, err := e.countLiveLogRowsExcludingParquetSources(ctx, hybridScanner, partition, parquetSourceFiles)
 		if err != nil {
 			return 0, fmt.Errorf("count live log rows for %s: %w", partition, err)
 		}

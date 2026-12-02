@@ -395,6 +395,37 @@ func TestCompactedSchemalessRowsKeepTheirOffsets(t *testing.T) {
 	}
 }
 
+// Only a publisher's close marker, an entry with neither key nor value, is
+// left out of parquet: a keyless message, a message without a value, and a
+// value that happens to parse as a control message are data.
+func TestCompactionKeepsKeylessAndValuelessMessages(t *testing.T) {
+	// a JSON string whose bytes parse as a DataMessage carrying a Ctrl
+	jsonString := []byte(`" ` + strings.Repeat("h1", 15) + `h"`)
+	if parsed := (&mq_pb.DataMessage{}); proto.Unmarshal(jsonString, parsed) != nil || parsed.Ctrl == nil {
+		t.Fatalf("%s does not parse as a control message", jsonString)
+	}
+	f, client := newCompactionFiler(t)
+	f.putTopicConf(t)
+	base := time.Date(2026, 11, 30, 10, 0, 0, 0, time.UTC).UnixNano()
+	f.putLogEntries(t, time.Unix(0, base),
+		&filer_pb.LogEntry{TsNs: base + 1, Data: []byte("keyless"), Offset: 0},
+		&filer_pb.LogEntry{TsNs: base + 2, Key: []byte("tombstone"), Offset: 1},
+		&filer_pb.LogEntry{TsNs: base + 3, Key: []byte("json"), Data: jsonString, Offset: 2},
+		&filer_pb.LogEntry{TsNs: base + 4, Offset: 3}, // a close marker an older broker logged
+		&filer_pb.LogEntry{TsNs: base + 5, Key: []byte("k4"), Data: []byte("value-4"), Offset: 4})
+	compactSchemaless(t, client)
+	f.removeLogFiles()
+
+	var got []string
+	for _, entry := range readParquetAtOffsets(t, client, 5) {
+		got = append(got, fmt.Sprintf("%d:%s:%s", entry.Offset, entry.Key, entry.Data))
+	}
+	want := []string{"0::keyless", "1:tombstone:", "2:json:" + string(jsonString), "4:k4:value-4"}
+	if !slices.Equal(got, want) {
+		t.Errorf("read %q, want %q", got, want)
+	}
+}
+
 // A callback that says it is done stops a read of compacted rows too.
 func TestParquetReadStopsWhenTheCallbackIsDone(t *testing.T) {
 	f, client := newCompactionFiler(t)
@@ -574,9 +605,9 @@ func TestMergedOffsetReadDeliversCompactedOffsetsOnce(t *testing.T) {
 	}
 }
 
-// Compaction drops a message with no key, so parquet lacks its offset; while its
-// source log is present the message is still read from it.
-func TestMergedOffsetReadKeepsAMessageCompactionDropped(t *testing.T) {
+// A keyless message is in its log and in its parquet row; the merged read
+// delivers it once.
+func TestMergedOffsetReadDeliversAKeylessMessageOnce(t *testing.T) {
 	f, client := newCompactionFiler(t)
 	f.putTopicConf(t)
 	base := time.Date(2026, 11, 30, 10, 0, 0, 0, time.UTC).UnixNano()

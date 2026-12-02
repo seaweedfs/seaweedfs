@@ -140,7 +140,7 @@ func (opt *FastPathOptimizer) CollectDataSourcesWithTimeFilter(ctx context.Conte
 
 		// Count live log files (excluding those converted to parquet)
 		parquetSources := opt.engine.extractParquetSourceFiles(dataSources.ParquetFiles[partitionPath])
-		liveLogCount, liveLogErr := opt.engine.countLiveLogRowsExcludingParquetSources(ctx, partitionPath, parquetSources)
+		liveLogCount, liveLogErr := opt.engine.countLiveLogRowsExcludingParquetSources(ctx, hybridScanner, partitionPath, parquetSources)
 		if liveLogErr != nil {
 			return dataSources, DataSourceError{
 				Source: "live_log_count",
@@ -174,7 +174,7 @@ func (opt *FastPathOptimizer) CollectDataSourcesWithTimeFilter(ctx context.Conte
 				if hybridScanner.brokerClient != nil {
 					entries, err := hybridScanner.brokerClient.GetUnflushedMessages(ctx, hybridScanner.topic.Namespace, hybridScanner.topic.Name, partition, 0)
 					if err == nil {
-						dataSources.BrokerUnflushedCount += int64(len(entries))
+						dataSources.BrokerUnflushedCount += hybridScanner.countRows(entries)
 						if isDebugMode(ctx) {
 							fmt.Printf("  Found %d unflushed broker messages\n", len(entries))
 						}
