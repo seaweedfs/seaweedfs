@@ -190,12 +190,11 @@ func (s3a *S3ApiServer) publishObjectEvent(r *http.Request, events ...s3notifica
 	s3a.notificationPublisher.Publish(r.Context(), messages)
 }
 
+// notificationPrincipal is the authenticated identity, never a request
+// header: with auth off, s3-account-id comes straight from the client.
 func notificationPrincipal(r *http.Request) string {
 	if name := s3_constants.GetIdentityNameFromContext(r); name != "" {
 		return name
-	}
-	if account := r.Header.Get(s3_constants.AmzAccountId); account != "" {
-		return account
 	}
 	return s3_constants.AccountAnonymousId
 }

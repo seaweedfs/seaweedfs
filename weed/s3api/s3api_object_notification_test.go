@@ -150,7 +150,7 @@ func TestPublishObjectEventToTheRuleItMatches(t *testing.T) {
 
 	r := httptest.NewRequest(http.MethodPut, "/b/in/x", nil)
 	r.RemoteAddr = "10.0.3.17:5555"
-	r.Header.Set(s3_constants.AmzAccountId, "alice")
+	r = r.WithContext(s3_constants.SetIdentityNameInContext(r.Context(), "alice"))
 	publish := func(name, key string, logTsNs int64) {
 		s3a.publishObjectEvent(r, s3notification.Event{Name: name, Bucket: "b", Key: key, Size: 5, ETag: "abc", LogTsNs: logTsNs})
 	}
@@ -180,6 +180,15 @@ func TestPublishObjectEventToTheRuleItMatches(t *testing.T) {
 		require.Equal(t, "10.0.3.17", record.SourceIP)
 		require.Equal(t, "owner-id", record.Owner)
 	}
+}
+
+func TestPublishObjectEventIgnoresAClientSentAccountHeader(t *testing.T) {
+	s3a := &S3ApiServer{option: &S3ApiServerOption{}}
+	publisher := withNotifications(t, s3a, &BucketConfig{})
+	r := httptest.NewRequest(http.MethodPut, "/b/in/x", nil)
+	r.Header.Set(s3_constants.AmzAccountId, "someone-else")
+	s3a.publishObjectEvent(r, s3notification.Event{Name: s3notification.EventObjectCreatedPut, Bucket: "b", Key: "in/x", LogTsNs: 1})
+	require.Equal(t, "anonymous", publishedRecords(t, publisher)["created-in"].Principal)
 }
 
 func TestPublishObjectEventWithoutAStampUsesTheGatewayClock(t *testing.T) {
