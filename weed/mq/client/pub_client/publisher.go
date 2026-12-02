@@ -16,6 +16,9 @@ import (
 // how long FinishPublish or Shutdown keeps resending before giving up on unacked messages
 var flushTimeout = time.Minute
 
+// how long one broker's ConfigureTopic may take before the next broker is tried
+var configureTopicTimeout = 10 * time.Second
+
 type PublisherConfiguration struct {
 	Topic          topic.Topic
 	PartitionCount int32

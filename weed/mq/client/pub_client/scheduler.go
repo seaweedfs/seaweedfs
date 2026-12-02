@@ -401,13 +401,18 @@ func (p *TopicPublisher) doConfigureTopic(ctx context.Context) (err error) {
 	}
 	var lastErr error
 	for _, brokerAddress := range p.config.Brokers {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		// The configured dial option belongs to this publisher. A process-wide
 		// address cache can reuse a connection opened with different credentials.
 		err = pb.WithBrokerGrpcClient(true,
 			brokerAddress,
 			p.grpcDialOption,
 			func(client mq_pb.SeaweedMessagingClient) error {
-				_, err := client.ConfigureTopic(ctx, &mq_pb.ConfigureTopicRequest{
+				callCtx, cancel := context.WithTimeout(ctx, configureTopicTimeout)
+				defer cancel()
+				_, err := client.ConfigureTopic(callCtx, &mq_pb.ConfigureTopicRequest{
 					Topic:             p.config.Topic.ToPbTopic(),
 					PartitionCount:    p.config.PartitionCount,
 					MessageRecordType: p.config.RecordType, // Flat schema

@@ -40,6 +40,8 @@ type fakeBroker struct {
 	stallLookup func(n int) bool
 	// failLookups, when set, refuses every lookup at once.
 	failLookups bool
+	// stallConfigure, when set, holds ConfigureTopic until the caller gives up.
+	stallConfigure bool
 
 	mu        sync.Mutex
 	lookups   int
@@ -65,6 +67,10 @@ func startFakeBroker(t *testing.T, fb *fakeBroker) *fakeBroker {
 }
 
 func (fb *fakeBroker) ConfigureTopic(ctx context.Context, req *mq_pb.ConfigureTopicRequest) (*mq_pb.ConfigureTopicResponse, error) {
+	if fb.stallConfigure {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
 	return &mq_pb.ConfigureTopicResponse{}, nil
 }
 
@@ -533,6 +539,38 @@ func TestNewTopicPublisherStopsWhenItsContextEnds(t *testing.T) {
 	time.Sleep(lookupMaxBackoff + time.Second)
 	if after, _ := fb.counts(); after != lookups {
 		t.Fatalf("lookups went on after the start was cancelled: %d then %d", lookups, after)
+	}
+}
+
+func TestNewTopicPublisherMovesPastABrokerThatHangsOnConfigure(t *testing.T) {
+	saved := configureTopicTimeout
+	configureTopicTimeout = 100 * time.Millisecond
+	t.Cleanup(func() { configureTopicTimeout = saved })
+	hung := startFakeBroker(t, &fakeBroker{stallConfigure: true})
+	healthy := startFakeBroker(t, &fakeBroker{})
+
+	result := make(chan error, 1)
+	go func() {
+		publisher, err := NewTopicPublisher(context.Background(), &PublisherConfiguration{
+			Topic:          topic.NewTopic("test", t.Name()),
+			PartitionCount: 1,
+			Brokers:        []string{hung.addr, healthy.addr},
+			PublisherName:  "test",
+		})
+		if err == nil {
+			publisher.closeInput(nil)
+			publisher.stop()
+			<-publisher.schedulerDone
+		}
+		result <- err
+	}()
+	select {
+	case err := <-result:
+		if err != nil {
+			t.Fatalf("NewTopicPublisher = %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("NewTopicPublisher kept waiting on a broker that does not answer ConfigureTopic")
 	}
 }
 
