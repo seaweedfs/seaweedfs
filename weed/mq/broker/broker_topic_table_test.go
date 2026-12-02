@@ -365,6 +365,31 @@ func TestTopicLeavesAnEmptyTable(t *testing.T) {
 	}
 }
 
+// A table dropped and replaced by one that does not name the topic holds none
+// of the topic's history, so the topic may leave it.
+func TestTopicLeavesATableReplacedUnderItsName(t *testing.T) {
+	f, b := newBalancer(t, "127.0.0.1:18888")
+	tables := withTableBucket(t, b)
+	events := testTopicTable(t, "events")
+	if _, err := configureTopic(t, b, &mq_pb.ConfigureTopicRequest{MessageRecordType: testRecordType, Table: events}); err != nil {
+		t.Fatal(err)
+	}
+	if err := tables.admin.Execute(t.Context(), tables.client, "DeleteTable", &s3tables.DeleteTableRequest{
+		TableBucketARN: testTableBucketARN(t), Namespace: []string{testTableNamespace}, Name: "events",
+	}, nil, ""); err != nil {
+		t.Fatal(err)
+	}
+	createForeignTable(t, tables, "events", testRecordType, nil)
+	tables.appendSnapshot(t, "events")
+
+	if _, err := configureTopic(t, b, &mq_pb.ConfigureTopicRequest{MessageRecordType: testRecordType, Table: &mq_pb.TopicTable{}}); err != nil {
+		t.Fatal(err)
+	}
+	if stored := f.topicConf(t).Table; stored != nil {
+		t.Fatalf("detached topic still names %v", stored)
+	}
+}
+
 // The catalog sees its own answers through the broker's filers unwrapped,
 // while a failure to reach a filer still fails the call.
 func TestTopicTableFilersPassTheCatalogsAnswer(t *testing.T) {
