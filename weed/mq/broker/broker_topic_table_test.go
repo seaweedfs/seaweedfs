@@ -5,12 +5,15 @@ import (
 	"encoding/json"
 	"net"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/apache/iceberg-go"
 	"github.com/apache/iceberg-go/table"
+	"github.com/seaweedfs/seaweedfs/weed/cluster"
+	"github.com/seaweedfs/seaweedfs/weed/cluster/lock_manager"
 	"github.com/seaweedfs/seaweedfs/weed/mq/schema"
 	"github.com/seaweedfs/seaweedfs/weed/mq/topictable"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
@@ -187,7 +190,7 @@ func TestTopicTableIsKeptInTopicConf(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !sameTopicTable(resp.Table, events) || !sameTopicTable(f.topicConf(t).Table, events) {
+	if !topictable.SameTable(resp.Table, events) || !topictable.SameTable(f.topicConf(t).Table, events) {
 		t.Fatalf("answered %v, stored %v", resp.Table, f.topicConf(t).Table)
 	}
 
@@ -197,14 +200,14 @@ func TestTopicTableIsKeptInTopicConf(t *testing.T) {
 	if _, err := configureTopic(t, b, &mq_pb.ConfigureTopicRequest{PartitionCount: 2}); err != nil {
 		t.Fatal(err)
 	}
-	if stored := f.topicConf(t); !sameTopicTable(stored.Table, events) || len(stored.BrokerPartitionAssignments) != 2 {
+	if stored := f.topicConf(t); !topictable.SameTable(stored.Table, events) || len(stored.BrokerPartitionAssignments) != 2 {
 		t.Fatalf("stored table %v with %d partitions", stored.Table, len(stored.BrokerPartitionAssignments))
 	}
 	got, err := b.GetTopicConfiguration(context.Background(), &mq_pb.GetTopicConfigurationRequest{Topic: fenceTestTopic.ToPbTopic()})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !sameTopicTable(got.Table, events) {
+	if !topictable.SameTable(got.Table, events) {
 		t.Fatalf("GetTopicConfiguration table %v", got.Table)
 	}
 
@@ -275,7 +278,7 @@ func TestConfigureTopicAdoptsItsOwnTable(t *testing.T) {
 	if again, _ := loadTestTable(t, catalog, "events"); again != location {
 		t.Fatalf("adopting replaced the table: %s, was %s", again, location)
 	}
-	if !sameTopicTable(f.topicConf(t).Table, testTopicTable(t, "events")) {
+	if !topictable.SameTable(f.topicConf(t).Table, testTopicTable(t, "events")) {
 		t.Fatalf("stored %v", f.topicConf(t).Table)
 	}
 }
@@ -351,7 +354,7 @@ func TestTopicCannotLeaveATableHoldingData(t *testing.T) {
 		if _, err := configureTopic(t, b, request); status.Code(err) != codes.FailedPrecondition {
 			t.Fatalf("%s: got %v, want FailedPrecondition", name, err)
 		}
-		if stored := f.topicConf(t); !sameTopicTable(stored.Table, events) || len(stored.BrokerPartitionAssignments) != 1 {
+		if stored := f.topicConf(t); !topictable.SameTable(stored.Table, events) || len(stored.BrokerPartitionAssignments) != 1 {
 			t.Fatalf("%s: stored table %v with %d partitions", name, stored.Table, len(stored.BrokerPartitionAssignments))
 		}
 	}
@@ -374,7 +377,7 @@ func TestTopicLeavesAnEmptyTable(t *testing.T) {
 	if _, err := configureTopic(t, b, &mq_pb.ConfigureTopicRequest{MessageRecordType: testRecordType, Table: testTopicTable(t, "other")}); err != nil {
 		t.Fatal(err)
 	}
-	if !sameTopicTable(f.topicConf(t).Table, testTopicTable(t, "other")) {
+	if !topictable.SameTable(f.topicConf(t).Table, testTopicTable(t, "other")) {
 		t.Fatalf("stored %v", f.topicConf(t).Table)
 	}
 	loadTestTable(t, tables, "other")
@@ -410,6 +413,222 @@ func TestTopicTableFilersPassTheCatalogsAnswer(t *testing.T) {
 	}
 }
 
+// holdTopicTableLock takes the lock the table writer holds through its copy and commit.
+func holdTopicTableLock(t *testing.T, b *MessageQueueBroker) *cluster.LiveLock {
+	t.Helper()
+	lock := cluster.NewLockClient(b.grpcDialOption, b.currentFiler).NewBlockingLongLivedLock(topictable.LockKey(fenceTestTopic), "writer", 30*time.Second)
+	if lock == nil {
+		t.Fatal("writer lock not granted")
+	}
+	return lock
+}
+
+// A detach waits for the writer's commit, so it cannot land between the
+// writer's check of topic.conf and its commit, and then sees what it committed.
+func TestTopicTableChangeWaitsForTheWriter(t *testing.T) {
+	f, b := newBalancer(t, "127.0.0.1:18888")
+	f.locks = lock_manager.NewLockManager()
+	tables := withTableBucket(t, b)
+	events := testTopicTable(t, "events")
+	if _, err := configureTopic(t, b, &mq_pb.ConfigureTopicRequest{MessageRecordType: testRecordType, Table: events}); err != nil {
+		t.Fatal(err)
+	}
+
+	writer := holdTopicTableLock(t, b)
+	detached := make(chan error, 1)
+	go func() {
+		_, err := b.ConfigureTopic(context.Background(), &mq_pb.ConfigureTopicRequest{Topic: fenceTestTopic.ToPbTopic(), PartitionCount: 1,
+			MessageRecordType: testRecordType, Table: &mq_pb.TopicTable{}})
+		detached <- err
+	}()
+	select {
+	case err := <-detached:
+		t.Fatalf("the detach finished while the writer held the lock: %v", err)
+	case <-time.After(2 * time.Second):
+	}
+	// the writer's commit lands, then it lets go
+	tables.appendSnapshot(t, "events")
+	if err := writer.Stop(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-detached:
+		if status.Code(err) != codes.FailedPrecondition {
+			t.Fatalf("detach after the commit: %v, want FailedPrecondition", err)
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatal("the detach still waits after the writer let go")
+	}
+	if !topictable.SameTable(f.topicConf(t).Table, events) {
+		t.Fatalf("topic left a table holding data: %v", f.topicConf(t).Table)
+	}
+}
+
+// A configure does not wait out a long copy: it asks to be retried.
+func TestTopicTableChangeGivesUpOnALongWrite(t *testing.T) {
+	saved := topicTableLockWait
+	topicTableLockWait = time.Second
+	t.Cleanup(func() { topicTableLockWait = saved })
+	f, b := newBalancer(t, "127.0.0.1:18888")
+	f.locks = lock_manager.NewLockManager()
+	withTableBucket(t, b)
+	events := testTopicTable(t, "events")
+	if _, err := configureTopic(t, b, &mq_pb.ConfigureTopicRequest{MessageRecordType: testRecordType, Table: events}); err != nil {
+		t.Fatal(err)
+	}
+
+	writer := holdTopicTableLock(t, b)
+	if _, err := configureTopic(t, b, &mq_pb.ConfigureTopicRequest{MessageRecordType: testRecordType, Table: &mq_pb.TopicTable{}}); status.Code(err) != codes.Unavailable {
+		t.Fatalf("detach during a long write: %v, want Unavailable", err)
+	}
+	if !topictable.SameTable(f.topicConf(t).Table, events) {
+		t.Fatalf("stored table %v", f.topicConf(t).Table)
+	}
+	if err := writer.Stop(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := configureTopic(t, b, &mq_pb.ConfigureTopicRequest{MessageRecordType: testRecordType, Table: &mq_pb.TopicTable{}}); err != nil {
+		t.Fatalf("detach of an empty table once the writer let go: %v", err)
+	}
+	if table := f.topicConf(t).Table; table != nil {
+		t.Fatalf("stored table %v after the detach", table)
+	}
+}
+
+// A configure whose lease on the table writer's lock lapsed does not save
+// the change: the writer may hold the lock by now.
+func TestTopicTableChangeChecksItsLockBeforeSaving(t *testing.T) {
+	saved := topicTableLockTTL
+	topicTableLockTTL = 2 * time.Second
+	t.Cleanup(func() { topicTableLockTTL = saved })
+	f, b := newBalancer(t, "127.0.0.1:18888")
+	f.locks = lock_manager.NewLockManager()
+	tables := withTableBucket(t, b)
+	events := testTopicTable(t, "events")
+	if _, err := configureTopic(t, b, &mq_pb.ConfigureTopicRequest{MessageRecordType: testRecordType, Table: events}); err != nil {
+		t.Fatal(err)
+	}
+
+	// the release check reads the table; meanwhile the lease lapses on the
+	// lock server and the writer takes the lock, so the broker's renewal fails
+	var once sync.Once
+	var writer *cluster.LiveLock
+	var writerErr error
+	tables.filer.OnLookup = func(dir, name string) {
+		once.Do(func() {
+			f.locks.RemoveLock(topictable.LockKey(fenceTestTopic))
+			writer, writerErr = cluster.NewLockClient(b.grpcDialOption, b.currentFiler).NewBlockingLongLivedLockWithin(topictable.LockKey(fenceTestTopic), "writer", 30*time.Second, 5*time.Second)
+			time.Sleep(2 * time.Second)
+		})
+	}
+	t.Cleanup(func() {
+		if writer != nil {
+			writer.Stop()
+		}
+	})
+	if _, err := configureTopic(t, b, &mq_pb.ConfigureTopicRequest{MessageRecordType: testRecordType, Table: &mq_pb.TopicTable{}}); status.Code(err) != codes.Unavailable {
+		t.Fatalf("detach after its lock lapsed: %v, want Unavailable", err)
+	}
+	if !topictable.SameTable(f.topicConf(t).Table, events) {
+		t.Fatalf("stored table %v after a detach that lost its lock", f.topicConf(t).Table)
+	}
+	if writerErr != nil {
+		t.Fatalf("the writer did not get the lapsed lock: %v", writerErr)
+	}
+}
+
+// A configure waiting for the table writer holds no lock other topics'
+// configures and lookups take, and stops waiting when its caller gives up.
+func TestTopicTableChangeWaitsOutsideTheTopicConfLock(t *testing.T) {
+	f, b := newBalancer(t, "127.0.0.1:18888")
+	f.locks = lock_manager.NewLockManager()
+	withTableBucket(t, b)
+	events := testTopicTable(t, "events")
+	if _, err := configureTopic(t, b, &mq_pb.ConfigureTopicRequest{MessageRecordType: testRecordType, Table: events}); err != nil {
+		t.Fatal(err)
+	}
+	writer := holdTopicTableLock(t, b)
+
+	detachCtx, cancelDetach := context.WithCancel(context.Background())
+	detached := make(chan error, 1)
+	go func() {
+		_, err := b.ConfigureTopic(detachCtx, &mq_pb.ConfigureTopicRequest{Topic: fenceTestTopic.ToPbTopic(), PartitionCount: 1,
+			MessageRecordType: testRecordType, Table: &mq_pb.TopicTable{}})
+		detached <- err
+	}()
+	// the detach is waiting once the writer's lock refused it
+	for deadline := time.Now().Add(5 * time.Second); f.lockRefusals.Load() == 0; time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the detach never asked for the table lock")
+		}
+	}
+
+	// a cache miss reads topic.conf under topicConfLock
+	b.invalidateTopicCache(fenceTestTopic)
+	lookupCtx, cancelLookup := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancelLookup()
+	if _, err := b.LookupTopicBrokers(lookupCtx, &mq_pb.LookupTopicBrokersRequest{Topic: fenceTestTopic.ToPbTopic()}); err != nil {
+		t.Fatalf("a lookup behind a configure waiting on the table lock: %v", err)
+	}
+
+	cancelDetach()
+	select {
+	case err := <-detached:
+		if code := status.Code(err); code != codes.Canceled {
+			t.Fatalf("a cancelled detach: %v, want Canceled", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("a cancelled detach still waits on the table lock")
+	}
+	if !topictable.SameTable(f.topicConf(t).Table, events) {
+		t.Fatalf("stored table %v after a cancelled detach", f.topicConf(t).Table)
+	}
+
+	// the grant the cancelled detach was still waiting for is let go
+	if err := writer.Stop(); err != nil {
+		t.Fatal(err)
+	}
+	next := cluster.NewLockClient(b.grpcDialOption, b.currentFiler)
+	lock, err := next.NewBlockingLongLivedLockWithin(topictable.LockKey(fenceTestTopic), "next writer", 30*time.Second, 20*time.Second)
+	if err != nil {
+		t.Fatalf("the table lock after a cancelled detach: %v", err)
+	}
+	lock.Stop()
+}
+
+// The read deciding whether a configure needs the writer's lock comes before
+// topicConfLock and its bound, so it carries its own: a filer that takes the
+// read and never answers fails the configure rather than hanging it.
+func TestTopicTableConfigureGivesUpOnAStalledFiler(t *testing.T) {
+	saved := topicConfTimeout
+	topicConfTimeout = 300 * time.Millisecond
+	t.Cleanup(func() { topicConfTimeout = saved })
+	f, b := newBalancer(t, "127.0.0.1:18888")
+	withTableBucket(t, b)
+	if _, err := configureTopic(t, b, &mq_pb.ConfigureTopicRequest{MessageRecordType: testRecordType, Table: testTopicTable(t, "events")}); err != nil {
+		t.Fatal(err)
+	}
+	f.mu.Lock()
+	f.stalled = true
+	f.mu.Unlock()
+
+	done := make(chan error, 1)
+	go func() {
+		// no deadline of its own, as a caller without one sends
+		_, err := b.ConfigureTopic(context.Background(), &mq_pb.ConfigureTopicRequest{Topic: fenceTestTopic.ToPbTopic(), PartitionCount: 1,
+			MessageRecordType: testRecordType, Table: &mq_pb.TopicTable{}})
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("a configure through a stalled filer succeeded")
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("a configure through a stalled filer never returned")
+	}
+}
+
 // A table whose policy hides it from the broker still holds the topic's
 // history, so the topic does not leave it.
 func TestTopicCannotLeaveATableItsPolicyHides(t *testing.T) {
@@ -433,7 +652,7 @@ func TestTopicCannotLeaveATableItsPolicyHides(t *testing.T) {
 	if _, err := configureTopic(t, b, &mq_pb.ConfigureTopicRequest{MessageRecordType: testRecordType, Table: &mq_pb.TopicTable{}}); status.Code(err) != codes.FailedPrecondition {
 		t.Fatalf("got %v, want FailedPrecondition", err)
 	}
-	if !sameTopicTable(f.topicConf(t).Table, events) {
+	if !topictable.SameTable(f.topicConf(t).Table, events) {
 		t.Fatalf("stored %v", f.topicConf(t).Table)
 	}
 }
@@ -586,7 +805,7 @@ func TestTopicLeavesATableReplacedAtItsName(t *testing.T) {
 		if _, err := configureTopic(t, b, &mq_pb.ConfigureTopicRequest{MessageRecordType: testRecordType, Table: request}); err != nil {
 			t.Fatalf("leave for %v: %v", request, err)
 		}
-		if got := f.topicConf(t).Table; !sameTopicTable(got, requestedTopicTable(request, nil)) {
+		if got := f.topicConf(t).Table; !topictable.SameTable(got, requestedTopicTable(request, nil)) {
 			t.Fatalf("stored %v after leaving for %v", got, request)
 		}
 	}
@@ -608,7 +827,7 @@ func TestTopicCannotLeaveAfterAPropertyEdit(t *testing.T) {
 	if _, err := configureTopic(t, b, &mq_pb.ConfigureTopicRequest{MessageRecordType: testRecordType, Table: &mq_pb.TopicTable{}}); status.Code(err) != codes.FailedPrecondition {
 		t.Fatalf("got %v, want FailedPrecondition", err)
 	}
-	if !sameTopicTable(f.topicConf(t).Table, events) {
+	if !topictable.SameTable(f.topicConf(t).Table, events) {
 		t.Fatalf("stored %v", f.topicConf(t).Table)
 	}
 }

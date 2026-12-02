@@ -693,7 +693,7 @@ func updateTableMetadataXattr(ctx context.Context, client filer_pb.SeaweedFilerC
 		if status.Code(err) == codes.FailedPrecondition {
 			return fmt.Errorf("%w: table metadata changed during update", errMetadataVersionConflict)
 		}
-		return fmt.Errorf("update table entry: %w", err)
+		return fmt.Errorf("update table entry: %w: %w", errCommitOutcomeUnknown, err)
 	}
 	return nil
 }

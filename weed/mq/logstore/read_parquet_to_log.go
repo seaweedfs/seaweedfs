@@ -2,10 +2,12 @@ package logstore
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"math"
 	"strings"
+	"sync"
 
 	"github.com/parquet-go/parquet-go"
 	"github.com/seaweedfs/seaweedfs/weed/filer"
@@ -26,9 +28,9 @@ var (
 
 // IsControlEntry reports a publisher's close marker as older brokers logged
 // it: only a DataMessage's key, value and time reached the log, not its Ctrl,
-// so the marker is an entry with neither key nor value. A message missing only
-// its key or only its value is data, and so is a value that happens to parse
-// as a DataMessage.
+// so the marker is an entry with neither key nor value, and it takes an
+// offset. A message missing only its key or only its value is data, and so is
+// a value that happens to parse as a DataMessage.
 func IsControlEntry(logEntry *filer_pb.LogEntry) bool {
 	return len(logEntry.Key) == 0 && len(logEntry.Data) == 0
 }
@@ -44,7 +46,28 @@ func GenParquetReadFunc(filerClient filer_pb.FilerClient, t topic.Topic, p topic
 	}
 }
 
+// newParquetReader sets the reader up on its first read, and again on the next
+// read for as long as topic.conf cannot be read: one that found no compacted
+// rows because the filer failed would have its readers skip them.
 func newParquetReader(filerClient filer_pb.FilerClient, t topic.Topic, p topic.Partition) parquetReadFunc {
+	var mu sync.Mutex
+	var readParquet parquetReadFunc
+	return func(startPosition log_buffer.MessagePosition, endOffset, stopTsNs int64, eachLogEntryFn log_buffer.EachLogEntryFuncType) (log_buffer.MessagePosition, bool, error) {
+		mu.Lock()
+		if readParquet == nil {
+			var err error
+			if readParquet, err = setUpParquetReader(filerClient, t, p); err != nil {
+				mu.Unlock()
+				return startPosition, false, err
+			}
+		}
+		read := readParquet
+		mu.Unlock()
+		return read(startPosition, endOffset, stopTsNs, eachLogEntryFn)
+	}
+}
+
+func setUpParquetReader(filerClient filer_pb.FilerClient, t topic.Topic, p topic.Partition) (parquetReadFunc, error) {
 	partitionDir := topic.PartitionDir(t, p)
 
 	lookupFileIdFn := filer.LookupFn(filerClient)
@@ -56,10 +79,13 @@ func newParquetReader(filerClient filer_pb.FilerClient, t topic.Topic, p topic.P
 		topicConf, err = t.ReadConfFile(client)
 		return err
 	}); err != nil {
-		// Return a no-op function for test environments or when topic config can't be read
+		if !errors.Is(err, filer_pb.ErrNotFound) {
+			return nil, fmt.Errorf("parquet reader of %s: %w", t, err)
+		}
+		// a topic without topic.conf has no schema to have compacted with
 		return func(startPosition log_buffer.MessagePosition, endOffset, stopTsNs int64, eachLogEntryFn log_buffer.EachLogEntryFuncType) (log_buffer.MessagePosition, bool, error) {
 			return startPosition, false, nil
-		}
+		}, nil
 	}
 	// Get schema - prefer flat schema if available
 	var recordType *schema_pb.RecordType
@@ -72,7 +98,7 @@ func newParquetReader(filerClient filer_pb.FilerClient, t topic.Topic, p topic.P
 		// Return a no-op function if no schema is available
 		return func(startPosition log_buffer.MessagePosition, endOffset, stopTsNs int64, eachLogEntryFn log_buffer.EachLogEntryFuncType) (log_buffer.MessagePosition, bool, error) {
 			return startPosition, false, nil
-		}
+		}, nil
 	}
 	// compaction keeps a schemaless message's bytes as they were in _value
 	isSchemaless := isSchemalessRecordType(recordType)
@@ -95,7 +121,7 @@ func newParquetReader(filerClient filer_pb.FilerClient, t topic.Topic, p topic.P
 		setupErr := fmt.Errorf("parquet schema of %s: %w", t, err)
 		return func(startPosition log_buffer.MessagePosition, endOffset, stopTsNs int64, eachLogEntryFn log_buffer.EachLogEntryFuncType) (log_buffer.MessagePosition, bool, error) {
 			return startPosition, false, setupErr
-		}
+		}, nil
 	}
 
 	// eachFileFn reads a parquet file and calls eachLogEntryFn for each log entry
@@ -220,7 +246,7 @@ func newParquetReader(filerClient filer_pb.FilerClient, t topic.Topic, p topic.P
 				if maxTsNs < startTsNs {
 					return nil
 				}
-				if minOffset, maxOffset, ok := logFileOffsets(entry); isOffsetBased && (!ok || maxOffset < startOffset || minOffset >= endOffset) {
+				if minOffset, maxOffset, ok := LogFileOffsets(entry); isOffsetBased && (!ok || maxOffset < startOffset || minOffset >= endOffset) {
 					return nil
 				}
 
@@ -258,5 +284,5 @@ func newParquetReader(filerClient filer_pb.FilerClient, t topic.Topic, p topic.P
 		}
 		lastReadPosition = log_buffer.NewMessagePosition(processedTsNs, -2)
 		return
-	}
+	}, nil
 }

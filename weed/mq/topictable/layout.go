@@ -10,6 +10,7 @@ import (
 	"github.com/apache/iceberg-go"
 	"github.com/apache/iceberg-go/table"
 	"github.com/seaweedfs/seaweedfs/weed/mq/topic"
+	"github.com/seaweedfs/seaweedfs/weed/pb/mq_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/schema_pb"
 )
 
@@ -24,7 +25,7 @@ const (
 	TsNsColumn      = "_ts_ns"
 	TsColumn        = "_ts" // _ts_ns as a timestamp, for day partitioning
 	KeyColumn       = "_key"
-	ValueColumn     = "_value" // the whole message of a schemaless topic
+	ValueColumn     = "_value" // the whole message, when the record type cannot hold it
 )
 
 // TsDayField is the partition field day(_ts).
@@ -43,10 +44,28 @@ func TopicPropertyValue(t topic.Topic) string {
 	return t.Namespace + "/" + t.Name
 }
 
+// LockKey is the filer lock held by the one writer copying t into its table,
+// and by a configure that changes t's table, so the change cannot land
+// between the writer's check of topic.conf and its commit.
+func LockKey(t topic.Topic) string {
+	return "mq.table." + t.Namespace + "." + t.Name
+}
+
+// SameTable reports whether a and b name the same table, whatever UUID
+// either has recorded.
+func SameTable(a, b *mq_pb.TopicTable) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return a.TableBucketArn == b.TableBucketArn && a.Namespace == b.Namespace && a.Name == b.Name
+}
+
 // Schema maps a topic's record type to the table's columns: the system
-// columns, then the record's fields, or _value for a schemaless topic (a nil
-// record type). Field ids are numbered fresh from 1; the table renumbers them
-// on create and they are matched by name after that.
+// columns, then the record's fields, each optional whatever is_required says.
+// _value holds the whole message of a schemaless topic (a nil record type),
+// and of a schematized one whose value is empty or not a record of its type.
+// Field ids are numbered fresh from 1; the table renumbers them on create and
+// they are matched by name after that.
 func Schema(recordType *schema_pb.RecordType) (*iceberg.Schema, error) {
 	fields := []iceberg.NestedField{
 		{Name: PartitionColumn, Type: iceberg.PrimitiveTypes.String, Required: true},
@@ -54,10 +73,9 @@ func Schema(recordType *schema_pb.RecordType) (*iceberg.Schema, error) {
 		{Name: TsNsColumn, Type: iceberg.PrimitiveTypes.Int64, Required: true},
 		{Name: TsColumn, Type: iceberg.PrimitiveTypes.TimestampTz, Required: true},
 		{Name: KeyColumn, Type: iceberg.PrimitiveTypes.Binary},
+		{Name: ValueColumn, Type: iceberg.PrimitiveTypes.Binary},
 	}
-	if recordType == nil {
-		fields = append(fields, iceberg.NestedField{Name: ValueColumn, Type: iceberg.PrimitiveTypes.Binary})
-	} else {
+	if recordType != nil {
 		for _, field := range recordType.Fields {
 			if isReservedName(field.Name) {
 				return nil, fmt.Errorf("field %s: name is reserved for a system column or partition field", field.Name)
@@ -90,10 +108,12 @@ func mapField(field *schema_pb.Field) (iceberg.NestedField, error) {
 	if err != nil {
 		return iceberg.NestedField{}, fmt.Errorf("field %s: %w", field.Name, err)
 	}
-	if field.IsRepeated {
+	// Avro marks an array by its item type; the protobuf and JSON Schema decoders also give the list type
+	if field.IsRepeated && field.Type.GetListType() == nil {
 		fieldType = &iceberg.ListType{Element: fieldType}
 	}
-	return iceberg.NestedField{Name: field.Name, Type: fieldType, Required: field.IsRequired}, nil
+	// a message missing a required field still has a row: the table is its only copy
+	return iceberg.NestedField{Name: field.Name, Type: fieldType}, nil
 }
 
 func mapType(t *schema_pb.Type) (iceberg.Type, error) {

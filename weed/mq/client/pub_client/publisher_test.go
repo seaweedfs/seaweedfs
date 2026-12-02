@@ -2,6 +2,7 @@ package pub_client
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -37,6 +38,10 @@ type fakeBroker struct {
 	receivedData chan *mq_pb.DataMessage
 	// stallLookup, when set, holds lookup n (0-based) until the caller gives up.
 	stallLookup func(n int) bool
+	// failLookups, when set, refuses every lookup at once.
+	failLookups bool
+	// stallConfigure, when set, holds ConfigureTopic until the caller gives up.
+	stallConfigure bool
 
 	mu        sync.Mutex
 	lookups   int
@@ -62,6 +67,10 @@ func startFakeBroker(t *testing.T, fb *fakeBroker) *fakeBroker {
 }
 
 func (fb *fakeBroker) ConfigureTopic(ctx context.Context, req *mq_pb.ConfigureTopicRequest) (*mq_pb.ConfigureTopicResponse, error) {
+	if fb.stallConfigure {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
 	return &mq_pb.ConfigureTopicResponse{}, nil
 }
 
@@ -73,6 +82,9 @@ func (fb *fakeBroker) LookupTopicBrokers(ctx context.Context, req *mq_pb.LookupT
 	if fb.stallLookup != nil && fb.stallLookup(n) {
 		<-ctx.Done()
 		return nil, ctx.Err()
+	}
+	if fb.failLookups {
+		return nil, status.Error(codes.Unavailable, "no balancer")
 	}
 	return &mq_pb.LookupTopicBrokersResponse{
 		Topic: req.Topic,
@@ -190,7 +202,7 @@ func (fb *fakeBroker) storedKeys() map[string]int {
 
 func newTestPublisher(t *testing.T, fb *fakeBroker) *TopicPublisher {
 	t.Helper()
-	publisher, err := NewTopicPublisher(&PublisherConfiguration{
+	publisher, err := NewTopicPublisher(t.Context(), &PublisherConfiguration{
 		Topic:          topic.NewTopic("test", t.Name()),
 		PartitionCount: 1,
 		Brokers:        []string{fb.addr},
@@ -228,7 +240,7 @@ func TestPublisherLooksUpAgainAfterStreamFailure(t *testing.T) {
 	})
 	publisher := newTestPublisher(t, fb)
 
-	if err := publisher.Publish([]byte(testKey(0)), []byte("v")); err != nil {
+	if _, err := publisher.Publish([]byte(testKey(0)), []byte("v")); err != nil {
 		t.Fatalf("publish: %v", err)
 	}
 	waitFor(t, "a second lookup and stream", func() bool {
@@ -257,7 +269,7 @@ func TestPublisherResendsOriginalBytesAfterCallerReusesBuffers(t *testing.T) {
 	defer allowReconnect()
 
 	key, value := []byte("key"), []byte("value")
-	if err := publisher.Publish(key, value); err != nil {
+	if _, err := publisher.Publish(key, value); err != nil {
 		t.Fatal(err)
 	}
 	select {
@@ -291,7 +303,7 @@ func TestPublisherResendsUnackedInOrder(t *testing.T) {
 	publisher := newTestPublisher(t, fb)
 
 	for i := 0; i < total; i++ {
-		if err := publisher.Publish([]byte(testKey(i)), []byte("v")); err != nil {
+		if _, err := publisher.Publish([]byte(testKey(i)), []byte("v")); err != nil {
 			t.Fatalf("publish %d: %v", i, err)
 		}
 	}
@@ -326,13 +338,14 @@ func TestPublishBlocksWhenBufferIsFull(t *testing.T) {
 	publisher := newTestPublisher(t, fb)
 
 	for i := 0; i < maxBufferedMessages; i++ {
-		if err := publisher.Publish([]byte(testKey(i)), []byte("v")); err != nil {
+		if _, err := publisher.Publish([]byte(testKey(i)), []byte("v")); err != nil {
 			t.Fatalf("publish %d: %v", i, err)
 		}
 	}
 	published := make(chan error, 1)
 	go func() {
-		published <- publisher.Publish([]byte(testKey(maxBufferedMessages)), []byte("v"))
+		_, err := publisher.Publish([]byte(testKey(maxBufferedMessages)), []byte("v"))
+		published <- err
 	}()
 	select {
 	case err := <-published:
@@ -365,7 +378,7 @@ func TestShutdownFlushesQueuedMessages(t *testing.T) {
 	publisher := newTestPublisher(t, fb)
 
 	for i := 0; i < total; i++ {
-		if err := publisher.Publish([]byte(testKey(i)), []byte("v")); err != nil {
+		if _, err := publisher.Publish([]byte(testKey(i)), []byte("v")); err != nil {
 			t.Fatalf("publish %d: %v", i, err)
 		}
 	}
@@ -389,7 +402,7 @@ func TestShutdownFlushesQueuedMessages(t *testing.T) {
 		t.Fatal("close marker was not delivered")
 	}
 
-	if err := publisher.Publish([]byte("late"), []byte("v")); err == nil {
+	if _, err := publisher.Publish([]byte("late"), []byte("v")); err == nil {
 		t.Fatal("publish after Shutdown should fail")
 	}
 }
@@ -405,7 +418,7 @@ func TestShutdownGivesUpAfterFlushTimeout(t *testing.T) {
 	publisher := newTestPublisher(t, fb)
 
 	for i := 0; i < 5; i++ {
-		if err := publisher.Publish([]byte(testKey(i)), []byte("v")); err != nil {
+		if _, err := publisher.Publish([]byte(testKey(i)), []byte("v")); err != nil {
 			t.Fatalf("publish %d: %v", i, err)
 		}
 	}
@@ -431,7 +444,7 @@ func TestShutdownCancelsAStalledLookup(t *testing.T) {
 		stallLookup: func(n int) bool { return n > 0 },
 	})
 	publisher := newTestPublisher(t, fb)
-	if err := publisher.Publish([]byte(testKey(0)), []byte("v")); err != nil {
+	if _, err := publisher.Publish([]byte(testKey(0)), []byte("v")); err != nil {
 		t.Fatalf("publish: %v", err)
 	}
 	waitFor(t, "a second lookup", func() bool {
@@ -487,7 +500,7 @@ func TestBootstrapUsesPublisherCredentials(t *testing.T) {
 				}
 				var err error
 				if rpc == "configure" {
-					err = p.doConfigureTopic()
+					err = p.doConfigureTopic(t.Context())
 				} else {
 					_, err = p.doLookupTopicPartitions(t.Context())
 				}
@@ -496,5 +509,136 @@ func TestBootstrapUsesPublisherCredentials(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestNewTopicPublisherStopsWhenItsContextEnds(t *testing.T) {
+	fb := startFakeBroker(t, &fakeBroker{failLookups: true})
+	ctx, cancel := context.WithCancel(context.Background())
+	result := make(chan error, 1)
+	go func() {
+		_, err := NewTopicPublisher(ctx, &PublisherConfiguration{
+			Topic:          topic.NewTopic("test", t.Name()),
+			PartitionCount: 1,
+			Brokers:        []string{fb.addr},
+			PublisherName:  "test",
+		})
+		result <- err
+	}()
+	waitFor(t, "lookups to be retried", func() bool { lookups, _ := fb.counts(); return lookups >= 2 })
+	cancel()
+	select {
+	case err := <-result:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("NewTopicPublisher = %v, want context.Canceled", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("NewTopicPublisher kept waiting for its partitions after its context ended")
+	}
+	lookups, _ := fb.counts()
+	time.Sleep(lookupMaxBackoff + time.Second)
+	if after, _ := fb.counts(); after != lookups {
+		t.Fatalf("lookups went on after the start was cancelled: %d then %d", lookups, after)
+	}
+}
+
+func TestNewTopicPublisherMovesPastABrokerThatHangsOnConfigure(t *testing.T) {
+	saved := configureTopicTimeout
+	configureTopicTimeout = 100 * time.Millisecond
+	t.Cleanup(func() { configureTopicTimeout = saved })
+	hung := startFakeBroker(t, &fakeBroker{stallConfigure: true})
+	healthy := startFakeBroker(t, &fakeBroker{})
+
+	result := make(chan error, 1)
+	go func() {
+		publisher, err := NewTopicPublisher(context.Background(), &PublisherConfiguration{
+			Topic:          topic.NewTopic("test", t.Name()),
+			PartitionCount: 1,
+			Brokers:        []string{hung.addr, healthy.addr},
+			PublisherName:  "test",
+		})
+		if err == nil {
+			publisher.closeInput(nil)
+			publisher.stop()
+			<-publisher.schedulerDone
+		}
+		result <- err
+	}()
+	select {
+	case err := <-result:
+		if err != nil {
+			t.Fatalf("NewTopicPublisher = %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("NewTopicPublisher kept waiting on a broker that does not answer ConfigureTopic")
+	}
+}
+
+func TestPublishRecordReportsItsAck(t *testing.T) {
+	gate := make(chan struct{})
+	fb := startFakeBroker(t, &fakeBroker{ackGate: gate})
+	recordType := &schema_pb.RecordType{Fields: []*schema_pb.Field{{Name: "name", Type: &schema_pb.Type{Kind: &schema_pb.Type_ScalarType{ScalarType: schema_pb.ScalarType_STRING}}}}}
+	publisher, err := NewTopicPublisher(t.Context(), &PublisherConfiguration{
+		Topic:          topic.NewTopic("test", t.Name()),
+		PartitionCount: 1,
+		Brokers:        []string{fb.addr},
+		PublisherName:  "test",
+		RecordType:     recordType,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		publisher.closeInput(nil)
+		publisher.stop()
+		<-publisher.schedulerDone
+	})
+
+	acked, err := publisher.PublishRecord([]byte("key"), &schema_pb.RecordValue{Fields: map[string]*schema_pb.Value{
+		"name": {Kind: &schema_pb.Value_StringValue{StringValue: "v"}},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-acked:
+		t.Fatal("ack reported before the broker acked")
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(gate)
+	select {
+	case <-acked:
+	case <-time.After(10 * time.Second):
+		t.Fatal("ack of the record not reported")
+	}
+}
+
+func TestPublishReportsTheAckOfEachMessage(t *testing.T) {
+	gate := make(chan struct{})
+	fb := startFakeBroker(t, &fakeBroker{
+		ackGate: gate,
+		// the first stream takes the message without acking it, then dies
+		breakStream: func(n int) (int, int, bool) { return 1, 0, n == 0 },
+	})
+	publisher := newTestPublisher(t, fb)
+
+	acked, err := publisher.Publish([]byte("key"), []byte("v"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "a second stream", func() bool { _, streams := fb.counts(); return streams >= 2 })
+	select {
+	case <-acked:
+		t.Fatal("ack reported before the broker acked")
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(gate)
+	select {
+	case <-acked:
+	case <-time.After(10 * time.Second):
+		t.Fatal("ack of the resent message not reported")
+	}
+	if got := fb.storedKeys()["key"]; got != 1 {
+		t.Fatalf("stored %d copies, want 1", got)
 	}
 }

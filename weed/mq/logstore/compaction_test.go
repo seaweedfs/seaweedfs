@@ -40,6 +40,8 @@ type compactionFiler struct {
 	entries map[string]*filer_pb.Entry
 	blobs   map[string][]byte
 	volume  *httptest.Server
+	// failConfReads is how many more topic.conf lookups fail
+	failConfReads int
 }
 
 // compactionFileKeys numbers file ids across fixtures, as the parquet reader's
@@ -76,6 +78,10 @@ func (f *compactionFiler) ListEntries(req *filer_pb.ListEntriesRequest, stream g
 func (f *compactionFiler) LookupDirectoryEntry(_ context.Context, req *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if req.Name == "topic.conf" && f.failConfReads > 0 {
+		f.failConfReads--
+		return nil, fmt.Errorf("filer unavailable")
+	}
 	entry, found := f.entries[string(util.NewFullPath(req.Directory, req.Name))]
 	if !found {
 		return nil, fmt.Errorf("%s/%s: %w", req.Directory, req.Name, filer_pb.ErrNotFound)
@@ -642,6 +648,37 @@ func TestMergedReadFailsWhenParquetCannotBeSetUp(t *testing.T) {
 	_, _, err = read(log_buffer.NewMessagePositionFromOffset(0), 0, func(*filer_pb.LogEntry) (bool, error) { return false, nil })
 	if err == nil {
 		t.Fatal("a read reaching parquet with an unusable schema returned no error")
+	}
+}
+
+// A topic.conf read failing when the reader is built fails the reads that need
+// parquet until it succeeds, rather than finding no compacted rows: a sealed
+// partition's reader would otherwise skip them to the high water mark.
+func TestMergedReadRetriesATopicConfReadThatFailed(t *testing.T) {
+	f, client := newCompactionFiler(t)
+	f.putTopicConf(t)
+	f.putWindows(t, 0, 1000, 500)
+	compactSchemaless(t, client)
+	f.removeLogFiles()
+	f.putWindows(t, 1000, 1000, 500)
+
+	f.mu.Lock()
+	f.failConfReads = 1
+	f.mu.Unlock()
+	read, cache := GenMergedReadFunc(client, compactionTopic, compactionPartition), log_buffer.NewDiskChunkCache()
+	if messages, next, end, err := log_buffer.ReadFlushedMessagesAtOffset(read, cache, 0, 2000, 0, 3, 1<<20); err == nil {
+		t.Fatalf("read with topic.conf unreadable: %d messages, next %d, end %v; want an error", len(messages), next, end)
+	}
+	messages, _, _, err := log_buffer.ReadFlushedMessagesAtOffset(read, cache, 0, 2000, 0, 3, 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []int64
+	for _, m := range messages {
+		got = append(got, m.Offset)
+	}
+	if !slices.Equal(got, []int64{0, 1, 2}) {
+		t.Errorf("read once topic.conf is back: %v, want [0 1 2]", got)
 	}
 }
 

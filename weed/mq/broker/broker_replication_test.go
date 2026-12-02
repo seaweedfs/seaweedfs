@@ -507,3 +507,93 @@ func TestTakeoverNamesSortAfterTheNewestStoredLogFile(t *testing.T) {
 		t.Fatalf("stored %v, want the takeover's file after %s", names, ahead)
 	}
 }
+
+// A drain whose last flush is abandoned, as when it overlaps a broker stop that
+// runs out its flush budget, leaves the fence to the follower storing its copy,
+// and a later drain finds it sealed.
+func TestDrainLeavesAnUnstoredRangeToItsFollower(t *testing.T) {
+	f, leader := newFencingFiler(t)
+	leader.localTopicManager = topic.NewLocalTopicManager()
+	flushCtx, flushCancel := context.WithCancel(context.Background())
+	defer flushCancel()
+	leader.flushCtx = flushCtx
+	follower := otherBroker(leader, &mq_pb.ConfigureTopicResponse{})
+	follower.flushCtx = context.Background()
+	followerAddr, _ := startFollower(t, follower)
+
+	lp, err := leader.newLeaderPartition(fenceTestTopic, fenceTestPartition, &mq_pb.BrokerPartitionAssignment{
+		Partition: fenceTestPartition.ToPbPartition(), LeaderBroker: "127.0.0.1:17777", FollowerBroker: followerAddr, Epoch: 1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	leader.localTopicManager.AddLocalPartition(fenceTestTopic, lp)
+	go leader.watchReplica(fenceTestTopic, fenceTestPartition, lp, 1)
+	for i := 0; i < 10; i++ {
+		offset, err := lp.PublishWithOffset(&mq_pb.DataMessage{Key: []byte("k"), Value: []byte("v"), TsNs: time.Now().UnixNano()})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := lp.Replica.WaitAcked(offset); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// the last flush stalls until the flush budget runs out
+	gate := make(chan struct{})
+	f.mu.Lock()
+	f.uploadGate = gate
+	f.mu.Unlock()
+	opened := false
+	defer func() {
+		if !opened {
+			close(gate)
+		}
+	}()
+	drain := func() error {
+		_, err := leader.AssignTopicPartitions(context.Background(), &mq_pb.AssignTopicPartitionsRequest{
+			Topic: fenceTestTopic.ToPbTopic(), IsDraining: true,
+			BrokerPartitionAssignments: []*mq_pb.BrokerPartitionAssignment{{Partition: fenceTestPartition.ToPbPartition(), LeaderBroker: "127.0.0.1:17777", Epoch: 1}},
+		})
+		return err
+	}
+	drained := make(chan error, 1)
+	go func() { drained <- drain() }()
+	for deadline := time.Now().Add(10 * time.Second); f.uploads.Load() == 0; time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the drain never started the last flush")
+		}
+	}
+	flushCancel()
+	select {
+	case err := <-drained:
+		if err == nil {
+			t.Fatal("a drain that stored nothing reported the range sealed")
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the drain never ended")
+	}
+	fencePath := topic.PartitionFencePath(fenceTestTopic, fenceTestPartition)
+	if fenceSealed(f.entry(fencePath)) {
+		t.Fatal("the drain sealed a range its follower still has to store")
+	}
+
+	opened = true
+	close(gate)
+	deadline := time.Now().Add(20 * time.Second)
+	for !fenceSealed(f.entry(fencePath)) {
+		if time.Now().After(deadline) {
+			t.Fatal("the follower did not take over and seal")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if writer := string(f.entry(fencePath).Extended[mq.ExtendedAttrFenceWriter]); writer != follower.option.BrokerAddress().String() {
+		t.Fatalf("fence held by %s, want the follower", writer)
+	}
+	if stored, want := storedRanges(f, topic.PartitionDir(fenceTestTopic, fenceTestPartition)), []string{"0-9"}; fmt.Sprint(stored) != fmt.Sprint(want) {
+		t.Fatalf("stored ranges %v, want %v", stored, want)
+	}
+	if err := drain(); err != nil {
+		t.Fatalf("drain after the takeover: %v", err)
+	}
+}

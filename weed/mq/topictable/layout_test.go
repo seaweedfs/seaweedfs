@@ -1,6 +1,7 @@
 package topictable
 
 import (
+	"slices"
 	"strings"
 	"testing"
 
@@ -46,6 +47,7 @@ func TestSystemColumnsLeadEverySchema(t *testing.T) {
 			{TsNsColumn, iceberg.PrimitiveTypes.Int64, true},
 			{TsColumn, iceberg.PrimitiveTypes.TimestampTz, true},
 			{KeyColumn, iceberg.PrimitiveTypes.Binary, false},
+			{ValueColumn, iceberg.PrimitiveTypes.Binary, false},
 		}
 		fields := s.Fields()
 		for i, w := range want {
@@ -111,12 +113,14 @@ func TestDecimalIsTheParquetDecimal(t *testing.T) {
 	}
 }
 
-func TestRequiredFollowsTheField(t *testing.T) {
+// A message that misses a required field still gets its row, so every record
+// column is optional.
+func TestRecordFieldsAreOptional(t *testing.T) {
 	s := mustSchema(t, &schema_pb.RecordType{Fields: []*schema_pb.Field{
 		scalarField("must", schema_pb.ScalarType_STRING, true),
 		scalarField("may", schema_pb.ScalarType_STRING, false),
 	}})
-	if !field(t, s, "must").Required || field(t, s, "may").Required {
+	if field(t, s, "must").Required || field(t, s, "may").Required {
 		t.Fatalf("must required=%v may required=%v", field(t, s, "must").Required, field(t, s, "may").Required)
 	}
 }
@@ -129,14 +133,14 @@ func TestNestedRecordIsAStruct(t *testing.T) {
 	}})
 	address := field(t, s, "address")
 	st, ok := address.Type.(*iceberg.StructType)
-	if !ok || !address.Required {
+	if !ok || address.Required {
 		t.Fatalf("address is %s required=%v", address.Type, address.Required)
 	}
 	if len(st.FieldList) != 2 {
 		t.Fatalf("address has %d fields", len(st.FieldList))
 	}
 	city, zip := field(t, s, "address.city"), field(t, s, "address.zip")
-	if !city.Type.Equals(iceberg.PrimitiveTypes.String) || !city.Required || !zip.Type.Equals(iceberg.PrimitiveTypes.Int32) || zip.Required {
+	if !city.Type.Equals(iceberg.PrimitiveTypes.String) || city.Required || !zip.Type.Equals(iceberg.PrimitiveTypes.Int32) || zip.Required {
 		t.Fatalf("city %s required=%v, zip %s required=%v", city.Type, city.Required, zip.Type, zip.Required)
 	}
 }
@@ -145,22 +149,20 @@ func TestListsMap(t *testing.T) {
 	s := mustSchema(t, &schema_pb.RecordType{Fields: []*schema_pb.Field{
 		{Name: "tags", Type: schema.TypeString, IsRepeated: true},
 		{Name: "scores", Type: schema.ListOf(schema.TypeDouble), IsRequired: true},
-		{Name: "matrix", Type: schema.ListOf(schema.TypeInt64), IsRepeated: true},
+		{Name: "ids", Type: schema.ListOf(schema.TypeInt64), IsRepeated: true},
 	}})
 	tags, ok := field(t, s, "tags").Type.(*iceberg.ListType)
 	if !ok || !tags.Element.Equals(iceberg.PrimitiveTypes.String) || tags.ElementRequired {
 		t.Fatalf("tags is %s", field(t, s, "tags").Type)
 	}
 	scores, ok := field(t, s, "scores").Type.(*iceberg.ListType)
-	if !ok || !scores.Element.Equals(iceberg.PrimitiveTypes.Float64) || !field(t, s, "scores").Required {
+	if !ok || !scores.Element.Equals(iceberg.PrimitiveTypes.Float64) || field(t, s, "scores").Required {
 		t.Fatalf("scores is %s", field(t, s, "scores").Type)
 	}
-	matrix, ok := field(t, s, "matrix").Type.(*iceberg.ListType)
-	if !ok {
-		t.Fatalf("matrix is %s", field(t, s, "matrix").Type)
-	}
-	if inner, ok := matrix.Element.(*iceberg.ListType); !ok || !inner.Element.Equals(iceberg.PrimitiveTypes.Int64) {
-		t.Fatalf("matrix is %s, want a list of lists of long", matrix)
+	// the protobuf and JSON Schema decoders mark a repeated field both ways
+	ids, ok := field(t, s, "ids").Type.(*iceberg.ListType)
+	if !ok || !ids.Element.Equals(iceberg.PrimitiveTypes.Int64) {
+		t.Fatalf("ids is %s, want a list of long", field(t, s, "ids").Type)
 	}
 }
 
@@ -240,19 +242,29 @@ func TestCheckSchema(t *testing.T) {
 	}
 
 	for name, rt := range map[string]*schema_pb.RecordType{
-		"added field":     {Fields: append(base.Fields[:2:2], scalarField("extra", schema_pb.ScalarType_INT32, false))},
-		"changed type":    {Fields: []*schema_pb.Field{scalarField("id", schema_pb.ScalarType_INT32, true), base.Fields[1]}},
-		"optional topic":  {Fields: []*schema_pb.Field{scalarField("id", schema_pb.ScalarType_INT64, false), base.Fields[1]}},
-		"dropped require": {Fields: []*schema_pb.Field{base.Fields[1]}},
-		"schemaless":      nil,
+		"added field":  {Fields: append(base.Fields[:2:2], scalarField("extra", schema_pb.ScalarType_INT32, false))},
+		"changed type": {Fields: []*schema_pb.Field{scalarField("id", schema_pb.ScalarType_INT32, true), base.Fields[1]}},
 	} {
 		if err := CheckSchema(tableSchema, mustSchema(t, rt)); err == nil {
 			t.Errorf("%s: compatible", name)
 		}
 	}
-	// an optional column the topic no longer has is fine
-	if err := CheckSchema(tableSchema, mustSchema(t, &schema_pb.RecordType{Fields: base.Fields[:1]})); err != nil {
-		t.Fatalf("dropped optional field: %v", err)
+	// a schemaless topic keeps every message in _value and leaves the record columns null
+	if err := CheckSchema(tableSchema, mustSchema(t, nil)); err != nil {
+		t.Fatalf("schemaless topic: %v", err)
+	}
+	// a column the topic no longer has is optional, as every record column is
+	if err := CheckSchema(tableSchema, mustSchema(t, &schema_pb.RecordType{Fields: base.Fields[1:]})); err != nil {
+		t.Fatalf("dropped field: %v", err)
+	}
+
+	// a table made elsewhere with a required record column could not take a
+	// message missing that field, so it is not adopted
+	strict := iceberg.NewSchema(0, append(slices.Clone(tableSchema.Fields()[:len(tableSchema.Fields())-2]),
+		iceberg.NestedField{ID: 100, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true},
+		iceberg.NestedField{ID: 101, Name: "name", Type: iceberg.PrimitiveTypes.String})...)
+	if err := CheckSchema(strict, mustSchema(t, base)); err == nil {
+		t.Error("a table with a required record column: compatible")
 	}
 }
 

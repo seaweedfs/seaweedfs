@@ -492,6 +492,7 @@ func (s3opt *S3Options) startS3Server() bool {
 		AllowBackslashInKey:           *s3opt.allowBackslashInKey,
 		LancePort:                     s3opt.lancePort(),
 		S3Endpoint:                    s3opt.s3Endpoint(),
+		MqBroker:                      s3opt.mqBroker.boundAddress(),
 		IamSelfServiceRequiresGrant:   *s3opt.iamSelfServiceRequiresGrant,
 		RoutedLookupTimeout:           *s3opt.routedLookupTimeout,
 		UnreachableOwnerTTL:           *s3opt.unreachableOwnerTTL,
