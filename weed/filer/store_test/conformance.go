@@ -102,7 +102,7 @@ func TestFilerStoreConformance(t *testing.T, store filer.FilerStore) {
 			require.LessOrEqual(t, len(names), 2)
 			return names[0]
 		}
-		require.Equal(t, "aXb", first(list(t, "/buckets/bkt1/order", "a%b", false, 1, "a")))
+		require.Equal(t, "a%b", first(list(t, "/buckets/bkt1/order", "a!b", false, 1, "a")))
 		require.Equal(t, "a%b", first(list(t, "/buckets/bkt1/order", "a%b", true, 1, "a")))
 		require.Equal(t, []string{"aXb", "a_b"}, list(t, "/buckets/bkt1/order", "a%b", false, 100, "a"))
 		require.Empty(t, list(t, "/buckets/bkt1/missing", "", false, 100, ""))
