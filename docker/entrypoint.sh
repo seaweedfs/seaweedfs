@@ -5,12 +5,17 @@
 # strict) ..., or set fips.mode in security.toml. WEED_FIPS_MODE_DEFAULT is
 # the mode when neither sets one; set it empty to leave every process in its
 # own default (fips140=off for Go, off for Rust).
-# Go processes take their mode from the fips140 GODEBUG, which is put first,
-# so a fips140 value the caller sets wins; a Go process refuses to start when
-# it differs from the mode stated here or in security.toml.
+# A fips140 the caller puts in GODEBUG picks the mode too, for the Rust
+# binaries as well, unless WEED_FIPS_MODE is set; a Go process refuses to start
+# when its fips140 differs from WEED_FIPS_MODE or fips.mode.
 # Transparent huge pages are a host-wide setting this image cannot change; to
 # turn them off for this process only, append GODEBUG=disablethp=1.
 export WEED_FIPS_MODE_DEFAULT="${WEED_FIPS_MODE_DEFAULT-on}"
+case "$(printf '%s\n' "$GODEBUG" | tr ',' '\n' | sed -n 's/^fips140=//p' | tail -n 1)" in
+  off) WEED_FIPS_MODE_DEFAULT=off ;;
+  on) WEED_FIPS_MODE_DEFAULT=on ;;
+  only) WEED_FIPS_MODE_DEFAULT=strict ;;
+esac
 case "${WEED_FIPS_MODE:-$WEED_FIPS_MODE_DEFAULT}" in
   off) fips140=off ;;
   on) fips140=on ;;
