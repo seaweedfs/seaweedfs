@@ -253,7 +253,7 @@ func TestDoVolumeCheckDiskDoesNotResurrectAbsentNeedle(t *testing.T) {
 	// read, so this returns cleanly with no changes. On the pre-fix code the
 	// needle is queued and a source blob read is attempted, which has no server
 	// to reach and surfaces as an error (or a resurrection) instead.
-	hasChanges, err := vcd.doVolumeCheckDisk(sourceDB, targetDB, source, target, false, 0)
+	hasChanges, err := vcd.doVolumeCheckDisk(sourceDB, targetDB, source, target, false, 0, 0)
 	if err != nil {
 		t.Fatalf("doVolumeCheckDisk returned error: %v", err)
 	}
@@ -299,7 +299,7 @@ func TestDoVolumeCheckDiskResurrectSkipsVacuumedTarget(t *testing.T) {
 	}
 
 	// resurrectAbsent=false with revision 2: the caller found the target vacuumed.
-	hasChanges, err := vcd.doVolumeCheckDisk(sourceDB, targetDB, source, target, false, 2)
+	hasChanges, err := vcd.doVolumeCheckDisk(sourceDB, targetDB, source, target, false, 2, 0)
 	if err != nil {
 		t.Fatalf("doVolumeCheckDisk returned error: %v", err)
 	}
@@ -348,12 +348,65 @@ func TestDoVolumeCheckDiskResurrectQueuesProvenMissingWrite(t *testing.T) {
 		info:     &master_pb.VolumeInformationMessage{Id: 7},
 	}
 
-	_, err := vcd.doVolumeCheckDisk(sourceDB, targetDB, source, target, true, 0)
+	_, err := vcd.doVolumeCheckDisk(sourceDB, targetDB, source, target, true, 0, 0)
 	if err == nil {
 		t.Fatalf("expected blob read against unreachable source, got nil error (needle did not pass the guard?)")
 	}
 	if !bytes.Contains(buf.Bytes(), []byte("missed 1")) {
 		t.Fatalf("expected the absent needle to be counted as missed, got: %s", buf.String())
+	}
+}
+
+// TestDoVolumeCheckDiskResurrectsAboveVacuumedTargetRecord verifies that with
+// -resurrectMissingNeedles a vacuumed target that recorded the largest needle
+// id its vacuums could have erased gets back the absent needles with a larger
+// id, and only those: a needle up to that id may be a delete a vacuum erased.
+func TestDoVolumeCheckDiskResurrectsAboveVacuumedTargetRecord(t *testing.T) {
+	sourceDB, targetDB := needle_map.NewMemDb(), needle_map.NewMemDb()
+	defer sourceDB.Close()
+	defer targetDB.Close()
+
+	// the target's vacuums could have erased ids up to 1000
+	for i, key := range []types.NeedleId{900, 1000, 1001, 1500} {
+		if err := sourceDB.Set(key, types.ToOffset(int64(8+i*1024)), types.Size(123)); err != nil {
+			t.Fatalf("seed source: %v", err)
+		}
+	}
+
+	var buf bytes.Buffer
+	vcd := &volumeCheckDisk{
+		commandEnv: &CommandEnv{
+			option: &ShellOptions{
+				GrpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials()),
+			},
+		},
+		writer:                  &buf,
+		now:                     time.Now(),
+		applyChanges:            false,
+		nonRepairThreshold:      1,
+		resurrectMissingNeedles: true,
+	}
+
+	source := &VolumeReplica{
+		location: &location{"dc1", "r1", &master_pb.DataNodeInfo{Id: "127.0.0.1:1"}},
+		info:     &master_pb.VolumeInformationMessage{Id: 7},
+	}
+	target := &VolumeReplica{
+		location: &location{"dc1", "r2", &master_pb.DataNodeInfo{Id: "127.0.0.1:2"}},
+		info:     &master_pb.VolumeInformationMessage{Id: 7},
+	}
+
+	// resurrectAbsent=false with revision 2: the target was vacuumed, and
+	// recorded 1000 as the largest id it held then.
+	_, err := vcd.doVolumeCheckDisk(sourceDB, targetDB, source, target, false, 2, 1000)
+	if err == nil {
+		t.Fatalf("expected blob read against unreachable source, got nil error (no needle passed the guard?)")
+	}
+	if !bytes.Contains(buf.Bytes(), []byte("missed 2 ")) {
+		t.Fatalf("expected the two needles above id 1000 to be counted as missed, got: %s", buf.String())
+	}
+	if !bytes.Contains(buf.Bytes(), []byte("not resurrecting 2 needle(s)")) || !bytes.Contains(buf.Bytes(), []byte("up to id 1000")) {
+		t.Fatalf("expected the two needles up to id 1000 to be skipped with the recorded id, got: %s", buf.String())
 	}
 }
 

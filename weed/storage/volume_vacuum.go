@@ -19,6 +19,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle_map"
 	"github.com/seaweedfs/seaweedfs/weed/storage/super_block"
 	. "github.com/seaweedfs/seaweedfs/weed/storage/types"
+	"github.com/seaweedfs/seaweedfs/weed/storage/volume_info"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
@@ -290,6 +291,15 @@ func (v *Volume) CommitCompact() error {
 		// reconcile rolls back anyway, and never fall through to the reload.
 		return compactErr
 	}
+	if err := v.recordVacuumedMaxFileKey(); err != nil {
+		glog.V(0).Infof("record the vacuumed needle ids of volume %d: %v", v.Id, err)
+		for _, ext := range []string{".cpd", ".cpx"} {
+			if e := os.Remove(v.FileName(ext)); e != nil && !os.IsNotExist(e) {
+				glog.V(0).Infof("remove %s: %v", v.FileName(ext), e)
+			}
+		}
+		return err
+	}
 
 	if v.nm != nil {
 		v.nm.Close()
@@ -342,6 +352,48 @@ func (v *Volume) CommitCompact() error {
 		return e
 	}
 	glog.V(3).Infof("Finish committing volume %d", v.Id)
+	return nil
+}
+
+// recordVacuumedMaxFileKey saves, before a vacuum's files replace the volume's,
+// the largest needle id its index holds, live or deleted. The vacuum erases
+// needles and their delete markers only among those ids. So a needle with a
+// larger id that this volume has no index entry for was never deleted here:
+// it was never written here, and volume.check.disk may copy it back from
+// another replica.
+//
+// That holds only if every vacuum of the volume was recorded, so the record
+// starts with the first vacuum of a volume and is kept through each one after
+// it; a volume vacuumed before it had one never gets one, and one vacuumed
+// without its index at hand loses it. It only grows: too large a record is
+// merely cautious, too small a one would let a deleted needle back in, which
+// is also why it is saved before the swap.
+func (v *Volume) recordVacuumedMaxFileKey() error {
+	v.volumeInfoRWLock.Lock()
+	defer v.volumeInfoRWLock.Unlock()
+	if v.volumeInfo == nil {
+		return nil
+	}
+	recorded := v.volumeInfo.VacuumedMaxFileKey
+	if v.SuperBlock.CompactionRevision > 0 && recorded == 0 {
+		return nil
+	}
+	maxKey := uint64(0)
+	if v.nm != nil {
+		maxKey = max(recorded, uint64(v.nm.MaxFileKey()))
+	}
+	if maxKey == recorded {
+		return nil
+	}
+	v.volumeInfo.VacuumedMaxFileKey = maxKey
+	if err := v.SaveVolumeInfo(); err != nil {
+		var notDurable *volume_info.NotCrashDurableError
+		if !errors.As(err, &notDurable) {
+			// the .vif on disk still has the old record
+			v.volumeInfo.VacuumedMaxFileKey = recorded
+		}
+		return fmt.Errorf("save %s: %w", v.FileName(".vif"), err)
+	}
 	return nil
 }
 
