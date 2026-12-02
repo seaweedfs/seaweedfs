@@ -3,50 +3,78 @@ package weed_server
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"os"
+	"slices"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/wdclient"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 )
 
 // scopeRetainsData is used at admission and again under the handler's path
 // lock. A new chunk requires a live assignment proof; retaining one requires
 // it still to be stored at the target. Inline bytes need no volume capability.
 // Shared-store transactions remain a separate concern.
-func scopeRetainsData(stored, requested *filer_pb.Entry, proven func(string) bool) error {
+//
+// Only the filer folds chunks into manifests for a keep-only scope. A request
+// may keep a manifest stored at the target, sent as stored, but no other one.
+// The chunks the stored manifests hold count as stored at the target, and as
+// identities an alias could hide behind; reading them takes volume I/O, so
+// readHeld is nil at admission. Then the checks that depend on them are left
+// to the handler, which always runs them again under its path lock.
+func scopeRetainsData(stored, requested *filer_pb.Entry, proven func(string) bool, readHeld func(manifests []*filer_pb.FileChunk) ([]*filer_pb.FileChunk, error)) error {
 	if err := scopeCheckEntryShape(requested); err != nil {
 		return err
 	}
 	if err := scopeCheckChunkRanges(stored.GetChunks()); err != nil {
 		return fmt.Errorf("stored entry: %w", err)
 	}
-	if len(requested.GetChunks()) > 0 {
-		// Manifest members are not present in the identity map below. A
-		// replacement could otherwise retain an alias while deleting its needle.
-		for _, chunk := range stored.GetChunks() {
-			if chunk.GetIsChunkManifest() {
-				return fmt.Errorf("chunks cannot be written to an entry containing manifests")
+	manifests := make(map[string]*filer_pb.FileChunk)
+	var storedManifests []*filer_pb.FileChunk
+	for _, chunk := range stored.GetChunks() {
+		if chunk.GetIsChunkManifest() {
+			manifests[chunk.GetFileIdString()] = chunk
+			storedManifests = append(storedManifests, chunk)
+		}
+	}
+	var held []*filer_pb.FileChunk
+	deferred := false
+	if len(requested.GetChunks()) > 0 && len(storedManifests) > 0 {
+		if readHeld == nil {
+			deferred = true
+		} else {
+			var err error
+			if held, err = readHeld(storedManifests); err != nil {
+				return &scopeManifestReadError{err: err}
 			}
 		}
 	}
-	known := make(map[string]bool, len(stored.GetChunks()))
-	identities := make(map[string]string, len(stored.GetChunks()))
-	for _, chunk := range stored.GetChunks() {
-		if chunk != nil {
-			fid := chunk.GetFileIdString()
+	known := make(map[string]bool, len(stored.GetChunks())+len(held))
+	manifestIds := make(map[string]bool)
+	identities := make(map[string]string, len(stored.GetChunks())+len(held))
+	for _, chunk := range slices.Concat(stored.GetChunks(), held) {
+		if chunk == nil {
+			continue
+		}
+		fid := chunk.GetFileIdString()
+		if chunk.GetIsChunkManifest() {
+			manifestIds[fid] = true
+		} else {
 			known[fid] = true
-			identity := filer.ChunkIdentity(fid)
-			if old, exists := identities[identity]; exists && old != fid {
-				// Existing aliases cannot safely be retained while one of their
-				// spellings might be queued for deletion.
-				identities[identity] = ""
-			} else {
-				identities[identity] = fid
-			}
+		}
+		identity := filer.ChunkIdentity(fid)
+		if old, exists := identities[identity]; exists && old != fid {
+			// Existing aliases cannot safely be retained while one of their
+			// spellings might be queued for deletion.
+			identities[identity] = ""
+		} else {
+			identities[identity] = fid
 		}
 	}
 	for _, chunk := range requested.GetChunks() {
@@ -58,11 +86,80 @@ func scopeRetainsData(stored, requested *filer_pb.Entry, proven func(string) boo
 		// Keep scoped alias refusal conservative even though unscoped garbage
 		// comparisons normalize equivalent needle spellings.
 		identities[identity] = fid
+		if chunk.GetIsChunkManifest() {
+			if manifest, ok := manifests[fid]; !ok || !scopeSameChunk(manifest, chunk) {
+				return fmt.Errorf("chunk %s: only a manifest stored at the target can be kept, unchanged", fid)
+			}
+			continue
+		}
+		if manifestIds[fid] {
+			return fmt.Errorf("chunk %s: a stored manifest cannot be kept as data", fid)
+		}
 		if !known[fid] && (proven == nil || !proven(fid)) {
+			if deferred {
+				// It may be held by a stored manifest.
+				continue
+			}
 			return fmt.Errorf("%s %s", filer_pb.ChunkProofRefused, fid)
 		}
 	}
 	return nil
+}
+
+// scopeSameChunk reports whether a and b are equal chunks, whether each names
+// its file id as a string or as a structure.
+func scopeSameChunk(a, b *filer_pb.FileChunk) bool {
+	normalized := func(chunk *filer_pb.FileChunk) *filer_pb.FileChunk {
+		c := proto.Clone(chunk).(*filer_pb.FileChunk)
+		c.FileId, c.Fid = chunk.GetFileIdString(), nil
+		return c
+	}
+	return proto.Equal(normalized(a), normalized(b))
+}
+
+// scopeManifestReadError reports that the chunks held by the manifests stored
+// at the target could not be read, so the retained data could not be checked.
+type scopeManifestReadError struct {
+	err error
+}
+
+func (e *scopeManifestReadError) Error() string {
+	return fmt.Sprintf("the manifests stored at the target could not be read: %v", e.err)
+}
+
+func (e *scopeManifestReadError) Unwrap() error {
+	return e.err
+}
+
+// scopeManifestReader reads the chunks that the manifests of the entry stored
+// at a handler's target hold, for the retained-data check under its path
+// lock. It keeps what it read: a handler that checks again inside its store
+// transaction, against an entry it made sure is unchanged, does no volume I/O
+// there.
+type scopeManifestReader struct {
+	lookup      wdclient.LookupFileIdFunctionType
+	invalidator filer.CacheInvalidator
+	manifests   []*filer_pb.FileChunk
+	held        []*filer_pb.FileChunk
+}
+
+func (fs *FilerServer) newScopeManifestReader() *scopeManifestReader {
+	return &scopeManifestReader{lookup: fs.lookupFileId, invalidator: fs.filer.MasterClient}
+}
+
+func (r *scopeManifestReader) read(ctx context.Context) func([]*filer_pb.FileChunk) ([]*filer_pb.FileChunk, error) {
+	return func(manifests []*filer_pb.FileChunk) ([]*filer_pb.FileChunk, error) {
+		if r.manifests != nil && slices.EqualFunc(r.manifests, manifests, scopeSameChunk) {
+			return r.held, nil
+		}
+		data, nested, err := filer.ResolveChunkManifest(ctx, r.lookup, manifests, 0, math.MaxInt64, r.invalidator, false)
+		if err != nil {
+			return nil, err
+		}
+		r.manifests = slices.Clone(manifests)
+		r.held = slices.Concat(data, nested)
+		return r.held, nil
+	}
 }
 
 // Chunk extents must fit the signed offsets used by readers and appenders.
@@ -123,7 +220,9 @@ func scopeKeepsHardLink(stored, requested *filer_pb.Entry) error {
 	return nil
 }
 
-func checkScopeRetainedData(ctx context.Context, p string, stored *filer.Entry, requested *filer_pb.Entry, chunkAuth map[string]string, appending bool) error {
+// checkScopeRetainedData runs the retained-data check under a handler's path
+// lock. manifests reads what the stored entry's manifests hold.
+func checkScopeRetainedData(ctx context.Context, p string, stored *filer.Entry, requested *filer_pb.Entry, chunkAuth map[string]string, appending bool, manifests *scopeManifestReader) error {
 	if !scopeKeepOnly(ctx) {
 		return nil
 	}
@@ -141,7 +240,11 @@ func checkScopeRetainedData(ctx context.Context, p string, stored *filer.Entry, 
 		}
 		proven = authority.s.proofVerifier(ctx, authority.sc, chunkAuth, p)
 	}
-	if err := scopeRetainsData(current, requested, proven); err != nil {
+	if err := scopeRetainsData(current, requested, proven, manifests.read(ctx)); err != nil {
+		var readErr *scopeManifestReadError
+		if errors.As(err, &readErr) {
+			return status.Errorf(codes.Unavailable, "filer: retained data of %s not checked: %v", p, err)
+		}
 		return status.Errorf(codes.PermissionDenied, "filer: retained data changed before commit: %v", err)
 	}
 	if err := scopeKeepsHardLink(current, requested); err != nil {

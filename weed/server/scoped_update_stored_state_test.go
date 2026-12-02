@@ -206,8 +206,11 @@ func scopedChunk(fileID string, offset int64, size uint64) *filer_pb.FileChunk {
 	return &filer_pb.FileChunk{FileId: fileID, Offset: offset, Size: size}
 }
 
-func TestScopedUpdateRejectsStoredManifestAtAdmission(t *testing.T) {
-	const name = "stored-manifest-admission"
+// The chunks held by stored manifests are read only under the path lock. A
+// manifest that cannot be read there refuses the write, whether it was stored
+// before admission or appeared after it.
+func TestScopedUpdateFailsClosedWhenStoredManifestsCannotBeRead(t *testing.T) {
+	const name = "stored-manifest-unreadable"
 	initial := newFileEntry(scopeJoin(aliceWS, name), 1)
 	initial.Chunks = []*filer_pb.FileChunk{{FileId: "5,0c00000060", Size: 10, IsChunkManifest: true}}
 	initial.FileSize = 10
@@ -215,8 +218,8 @@ func TestScopedUpdateRejectsStoredManifestAtAdmission(t *testing.T) {
 	requested := provenUpdateEntry(name, scopedChunk("5,0c00000061", 0, 10))
 
 	run := runScopedUpdateState(t, initial, requested, nil)
-	if status.Code(run.err) != codes.PermissionDenied || run.called {
-		t.Fatalf("stored manifest update err=%v called=%v, want admission PermissionDenied", run.err, run.called)
+	if status.Code(run.err) != codes.Unavailable || !run.called {
+		t.Fatalf("stored manifest update err=%v called=%v, want locked Unavailable", run.err, run.called)
 	}
 	assertScopedEntryUnchanged(t, run, want)
 
@@ -228,13 +231,13 @@ func TestScopedUpdateRejectsStoredManifestAtAdmission(t *testing.T) {
 	run = runScopedUpdateState(t, initial, requested, func(entry *filer.Entry) {
 		entry.Chunks = want.Chunks
 	})
-	if status.Code(run.err) != codes.PermissionDenied || !run.called {
-		t.Fatalf("late stored manifest update err=%v called=%v, want locked PermissionDenied", run.err, run.called)
+	if status.Code(run.err) != codes.Unavailable || !run.called {
+		t.Fatalf("late stored manifest update err=%v called=%v, want locked Unavailable", run.err, run.called)
 	}
 	assertScopedEntryUnchanged(t, run, want)
 }
 
-func TestScopedCreateRejectsStoredManifestAtAdmissionAndUnderLock(t *testing.T) {
+func TestScopedCreateFailsClosedWhenStoredManifestsCannotBeRead(t *testing.T) {
 	const name = "stored-manifest-create"
 	requested := provenUpdateEntry(name, scopedChunk("5,0c00000062", 0, 10))
 
@@ -242,8 +245,8 @@ func TestScopedCreateRejectsStoredManifestAtAdmissionAndUnderLock(t *testing.T) 
 	initial.Chunks = []*filer_pb.FileChunk{{FileId: "5,0c00000063", Size: 10, IsChunkManifest: true}}
 	initial.FileSize = 10
 	run := runScopedCreateState(t, initial, requested, nil)
-	if status.Code(run.err) != codes.PermissionDenied || run.called {
-		t.Fatalf("stored manifest create err=%v called=%v, want admission PermissionDenied", run.err, run.called)
+	if status.Code(run.err) != codes.Unavailable || !run.called {
+		t.Fatalf("stored manifest create err=%v called=%v, want locked Unavailable", run.err, run.called)
 	}
 	assertScopedEntryUnchanged(t, run, scopedEntryClone(initial))
 
@@ -257,8 +260,8 @@ func TestScopedCreateRejectsStoredManifestAtAdmissionAndUnderLock(t *testing.T) 
 		entry.Chunks = expected.Chunks
 		entry.FileSize = expected.FileSize
 	})
-	if status.Code(run.err) != codes.PermissionDenied || !run.called {
-		t.Fatalf("late stored manifest create err=%v called=%v, want locked PermissionDenied", run.err, run.called)
+	if status.Code(run.err) != codes.Unavailable || !run.called {
+		t.Fatalf("late stored manifest create err=%v called=%v, want locked Unavailable", run.err, run.called)
 	}
 	assertScopedEntryUnchanged(t, run, expected)
 }
@@ -299,7 +302,7 @@ func TestScopedUpdateRejectsMalformedStoredChunkRanges(t *testing.T) {
 			} {
 				if tc.chunk == nil {
 					stored := initial.ToProtoEntry()
-					if err := scopeRetainsData(stored, requested, func(string) bool { return true }); err == nil {
+					if err := scopeRetainsData(stored, requested, func(string) bool { return true }, nil); err == nil {
 						t.Fatalf("malformed nil stored update requestedChunks=%d was admitted", len(requested.GetChunks()))
 					}
 					if !proto.Equal(initial.ToProtoEntry(), want.ToProtoEntry()) {

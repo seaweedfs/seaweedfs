@@ -125,7 +125,7 @@ func TestScopedChunkProofIdentityBoundaries(t *testing.T) {
 			requested := &filer_pb.Entry{Chunks: []*filer_pb.FileChunk{
 				{FileId: tc.requested, Size: 10}, {FileId: tc.requested, Offset: 10, Size: 10},
 			}}
-			if err := scopeRetainsData(stored, requested, func(string) bool { return true }); err != nil {
+			if err := scopeRetainsData(stored, requested, func(string) bool { return true }, nil); err != nil {
 				t.Fatalf("unchanged spelling or distinct physical chunk refused: %v", err)
 			}
 		})

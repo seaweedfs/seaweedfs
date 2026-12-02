@@ -81,7 +81,7 @@ func TestScopeRetainsDataRefusesMalformedStoredRangesWithoutRequestedChunks(t *t
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			stored := &filer_pb.Entry{Chunks: tc.chunks}
-			if err := scopeRetainsData(stored, &filer_pb.Entry{}, nil); err == nil {
+			if err := scopeRetainsData(stored, &filer_pb.Entry{}, nil, nil); err == nil {
 				t.Fatalf("retention check accepted malformed stored range: %v", tc.chunks)
 			}
 		})
@@ -161,13 +161,6 @@ func TestScopedAppendRefusesUnsafeStoredStatesUnderPathLock(t *testing.T) {
 			},
 		},
 		{
-			name: "stored manifest",
-			mutate: func(entry *filer.Entry) {
-				entry.Chunks = []*filer_pb.FileChunk{{FileId: "5,0c00000072", Offset: 0, Size: 10, IsChunkManifest: true}}
-				entry.FileSize = 10
-			},
-		},
-		{
 			name: "negative stored offset",
 			mutate: func(entry *filer.Entry) {
 				entry.Chunks = []*filer_pb.FileChunk{scopedAppendStateChunk("5,0c00000073", -1, 1)}
@@ -231,13 +224,6 @@ func TestScopedAppendRefusesUnsafeStoredStatesAtAdmission(t *testing.T) {
 			name: "sparse tail",
 			mutate: func(entry *filer.Entry) {
 				entry.FileSize = 100
-			},
-		},
-		{
-			name: "stored manifest",
-			mutate: func(entry *filer.Entry) {
-				entry.Chunks = []*filer_pb.FileChunk{{FileId: "5,0c00000086", Offset: 0, Size: 10, IsChunkManifest: true}}
-				entry.FileSize = 10
 			},
 		},
 		{
@@ -457,5 +443,24 @@ func TestScopedAppendRechecksSharedHardLinkCountUnderPathLock(t *testing.T) {
 	}
 	if !proto.Equal(normalizedScopedAppendEntry(got.ToProtoEntry()), normalizedScopedAppendEntry(expected)) {
 		t.Fatalf("stored hard-link entry changed after refusal: got=%v want=%v", got.ToProtoEntry(), expected)
+	}
+}
+
+// An append to an entry that holds manifests is checked against the chunks
+// they hold, read under the path lock; one that cannot be read refuses it.
+func TestScopedAppendFailsClosedWhenStoredManifestsCannotBeRead(t *testing.T) {
+	entry := newFileEntry(appendLockTestPath, 1)
+	entry.Chunks = []*filer_pb.FileChunk{{FileId: "5,0c00000072", Offset: 0, Size: 10, IsChunkManifest: true}}
+	entry.FileSize = 10
+	expected := proto.Clone(entry.ToProtoEntry()).(*filer_pb.Entry)
+	err, got, req := runScopedAppendState(t, entry, []*filer_pb.FileChunk{scopedAppendStateChunk("5,0c00000070", 0, 10)}, nil)
+	if status.Code(err) != codes.Unavailable {
+		t.Fatalf("scoped append error = %v, want Unavailable", err)
+	}
+	if !proto.Equal(normalizedScopedAppendEntry(got.ToProtoEntry()), normalizedScopedAppendEntry(expected)) {
+		t.Fatalf("stored entry changed after refusal: got=%v want=%v", got.ToProtoEntry(), expected)
+	}
+	if req.GetChunks()[0].GetOffset() != 0 {
+		t.Fatalf("request chunk offset changed after refusal: %v", req.GetChunks())
 	}
 }

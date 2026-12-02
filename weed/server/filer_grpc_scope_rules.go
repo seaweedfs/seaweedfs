@@ -106,7 +106,8 @@ func scopeProtectedPath(p string, descendants bool) bool {
 }
 
 // scopeCheckEntryShape refuses indirect or missing chunk identities. Manifests
-// contain additional file ids that cannot be checked against the target entry.
+// contain additional file ids; scopeRetainsData admits only those the filer
+// stored at the target entry.
 func scopeCheckEntryShape(e *filer_pb.Entry) error {
 	if e == nil {
 		return errors.New("an entry is required")
@@ -140,9 +141,6 @@ func scopeCheckEntryShape(e *filer_pb.Entry) error {
 		}
 		if c.GetFileIdString() == "" {
 			return errors.New("chunk without a file id")
-		}
-		if c.GetIsChunkManifest() {
-			return fmt.Errorf("chunk %s: manifest chunks are not allowed", c.GetFileIdString())
 		}
 	}
 	return nil
