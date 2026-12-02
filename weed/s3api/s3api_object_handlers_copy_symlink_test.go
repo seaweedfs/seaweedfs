@@ -27,12 +27,14 @@ func TestCopyObjectKeepsSymlink(t *testing.T) {
 		routed  bool
 		replace bool
 		regular bool
+		prefix  bool
 	}{
 		{name: "to another key"},
 		{name: "to another key replacing metadata", replace: true},
 		{name: "onto itself replacing metadata", self: true, replace: true},
 		{name: "onto itself through the owner filer", self: true, replace: true, routed: true},
 		{name: "regular file stays regular", regular: true},
+		{name: "prefix object promoted from a symlink stays a directory", self: true, replace: true, routed: true, prefix: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			filer := &copyACLFiler{ambiguousPutFiler: &ambiguousPutFiler{apply: true, entries: map[string]*filer_pb.Entry{}}}
@@ -51,6 +53,12 @@ func TestCopyObjectKeepsSymlink(t *testing.T) {
 			if tt.regular {
 				link = &filer_pb.Entry{Name: "python", Content: []byte("data"),
 					Attributes: &filer_pb.FuseAttributes{FileMode: 0755, FileSize: 4, Mtime: 1, Crtime: 1}}
+			}
+			if tt.prefix {
+				link.IsDirectory = true
+				link.Attributes.FileMode |= uint32(os.ModeDir)
+				link.Extended = map[string][]byte{s3_constants.SeaweedFSPrefixObject: []byte("true")}
+				filer.entries["/buckets/"+bucket+"/"+source+"/child"] = &filer_pb.Entry{Name: "child", Content: []byte("child data")}
 			}
 			filer.entries["/buckets/"+bucket+"/"+source] = link
 
@@ -77,6 +85,12 @@ func TestCopyObjectKeepsSymlink(t *testing.T) {
 				require.Equal(t, defaultFileMode, stored.Attributes.FileMode)
 				require.Empty(t, stored.Attributes.SymlinkTarget)
 				require.Equal(t, []byte("data"), stored.Content)
+				return
+			}
+			if tt.prefix {
+				require.True(t, stored.IsDirectory)
+				require.Equal(t, uint32(os.ModeDir)|defaultFileMode, stored.Attributes.FileMode,
+					"self-copy of a prefix object stored mode %v", os.FileMode(stored.Attributes.FileMode))
 				return
 			}
 			require.Equal(t, uint32(os.ModeSymlink)|defaultFileMode, stored.Attributes.FileMode,

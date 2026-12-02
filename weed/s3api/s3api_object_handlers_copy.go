@@ -798,9 +798,10 @@ func (s3a *S3ApiServer) applyCopyObjectLockHeaders(r *http.Request, dstBucket, d
 // keepSymlink keeps the copy of a symlink a symlink to the same target. A copy
 // takes its permission bits from the request, and a symlink made through a
 // mount has no data, so without its type and target the copy would be an
-// empty regular file.
+// empty regular file. A directory, such as a prefix object promoted from a
+// symlink, stays a directory.
 func keepSymlink(dst, src *filer_pb.FuseAttributes) {
-	if dst == nil || os.FileMode(src.GetFileMode())&os.ModeSymlink == 0 {
+	if dst == nil || os.FileMode(dst.FileMode)&os.ModeDir != 0 || os.FileMode(src.GetFileMode())&os.ModeSymlink == 0 {
 		return
 	}
 	dst.FileMode |= uint32(os.ModeSymlink)
