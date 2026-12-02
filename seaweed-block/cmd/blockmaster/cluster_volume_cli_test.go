@@ -133,7 +133,7 @@ func reportImportedVolume(t *testing.T, o control.ObservationServiceClient) {
 	t.Helper()
 	ctx, c := context.WithTimeout(context.Background(), 3*time.Second)
 	defer c()
-	_, e := o.ReportHeartbeat(ctx, &control.HeartbeatReport{ServerId: "s2", SentAt: timestamppb.Now(), Reachable: true, Eligible: true, Slots: []*control.HeartbeatSlot{{VolumeId: "v1", ReplicaId: "r2", DataAddr: "10.0.0.2:19080", CtrlAddr: "10.0.0.2:19081"}}})
+	_, e := o.ReportHeartbeat(ctx, &control.HeartbeatReport{ReadsLevel: 1, ServerId: "s2", SentAt: timestamppb.Now(), Reachable: true, Eligible: true, Slots: []*control.HeartbeatSlot{{VolumeId: "v1", ReplicaId: "r2", DataAddr: "10.0.0.2:19080", CtrlAddr: "10.0.0.2:19081"}}})
 	if e != nil {
 		t.Fatal(e)
 	}

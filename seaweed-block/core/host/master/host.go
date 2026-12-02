@@ -152,9 +152,14 @@ type Host struct {
 	statusLn            net.Listener
 	statusHTTP          *http.Server
 	journal             *journalIsolation
-	reads               *readsLevels     // each server's reported format read level (format_gate.go)
-	format              formatLevelState // the cluster's format level (format_gate.go)
-	finalizeMu          sync.Mutex       // serializes the format finalize and host retires (format_gate.go)
+	reads               *readsLevels         // each server's reported format read level (format_gate.go)
+	grantWaitMu         sync.Mutex           // one status snapshot reads and reconciles the grant waits at a time
+	grantWait           map[string]time.Time // "server\x00volume" -> first seen waiting for its grant without its process's report (format_gate.go grantWaits)
+	format              formatLevelState     // the cluster's format level (format_gate.go)
+	finalizeMu          sync.Mutex           // serializes the format finalize and host retires (format_gate.go)
+	// testGrantWaitsRead, when a test sets it, runs after a status snapshot
+	// has read its placements, still holding grantWaitMu.
+	testGrantWaitsRead func()
 	// testPublicationAdmission, when a test sets it before Start, wraps each
 	// publication admission: next runs the admission itself.
 	testPublicationAdmission func(ask authority.AssignmentAsk, next func() error) error
@@ -293,6 +298,28 @@ func New(cfg Config) (*Host, error) {
 		_ = boot.Close() // release the store lock: this master never serves
 		return nil, fmt.Errorf("master.New: %w", err)
 	}
+	// The lifecycle stores open before the format decision: they are part of
+	// the master's state it reads.
+	lifecycleStores, err := openLifecycleStores(cfg.LifecycleStoreDir)
+	if err != nil {
+		_ = boot.Close()
+		return nil, fmt.Errorf("master.New: lifecycle stores: %w", err)
+	}
+	// A new cluster starts at the current level (r2.869): with no prior
+	// state in any master store (no authority record reloaded or skipped, no
+	// attestation file, no volume, node, placement or deletion in the
+	// lifecycle stores), the master writes the level-1 envelope durably now,
+	// before anything is served. A crash before that write leaves the same
+	// empty state, so the next start makes the same choice. Existing state
+	// without the envelope stays level 0: only a cluster that holds v1.0 data
+	// needs the finalize.
+	if newClusterAtStart(boot.ReloadedRecords, len(boot.ReloadSkips), h.attest.absent(), lifecycleStores.empty()) {
+		if _, err := h.attest.finalize(); err != nil {
+			_ = boot.Close()
+			return nil, fmt.Errorf("master.New: a new cluster's format level: %w", err)
+		}
+		lg.Printf("blockmaster: new cluster: format level 1 (no prior authority state; no finalize needed)")
+	}
 	// Under the authority store's lock and before anything is served: the
 	// cluster's format level is the attestation file's form (the envelope
 	// is level 1, re-fsynced here; v1.0.x's form is level 0, where this
@@ -332,12 +359,6 @@ func New(cfg Config) (*Host, error) {
 		}
 		return ""
 	})
-
-	lifecycleStores, err := openLifecycleStores(cfg.LifecycleStoreDir)
-	if err != nil {
-		_ = boot.Close()
-		return nil, fmt.Errorf("master.New: lifecycle stores: %w", err)
-	}
 
 	ln, err := net.Listen("tcp", cfg.Listen)
 	if err != nil {

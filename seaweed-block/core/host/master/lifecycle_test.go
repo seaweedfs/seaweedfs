@@ -112,7 +112,7 @@ func TestMasterLifecycleSnapshot_ExistingReplicaVerifiesFromObservationStore(t *
 	}); err != nil {
 		t.Fatalf("apply placement: %v", err)
 	}
-	if err := h.ObservationHost().Ingest(authority.Observation{
+	if err := ingestV11(h, authority.Observation{
 		ServerID:   "node-a",
 		ObservedAt: time.Now().UTC(),
 		Slots: []authority.SlotFact{{

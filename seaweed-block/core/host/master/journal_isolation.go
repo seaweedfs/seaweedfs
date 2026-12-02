@@ -138,7 +138,7 @@ func (h *Host) colocatedTargetRefused(server string) bool {
 // isolation refuses a co-located node, and the format gate a node whose
 // binary does not read the cluster's format level.
 func (h *Host) newWorkRefused(server string) bool {
-	return h.colocatedTargetRefused(server) || !h.formatEligible(server)
+	return h.colocatedTargetRefused(server) || !h.placementEligible(server)
 }
 
 // reconcilePlacements runs the product loop's placement reconcile. Each

@@ -29,7 +29,15 @@ func reviewBindingHostWithReader(t *testing.T, reader func(context.Context, stri
 
 func reviewBindingHostBeforeStart(t *testing.T, reader func(context.Context, string) (authority.WorkspaceHead, error), before func(*Host)) (*Host, *grpc.ClientConn, context.Context) {
 	t.Helper()
-	h, e := New(Config{Listen: "127.0.0.1:0", AuthorityStoreDir: t.TempDir(), LifecycleStoreDir: t.TempDir(), WorkspaceRPC: true, LifecycleProductLoop: true, LayoutCreateVolume: testLayoutCreateVolume, WorkspaceHeadReader: reader})
+	return reviewBindingHostIn(t, t.TempDir(), reader, before)
+}
+
+// reviewBindingHostIn is reviewBindingHostBeforeStart on the given authority
+// store directory (an empty one is a new cluster, at format level 1; one with
+// prior state, such as upgradedStoreDir, starts at level 0).
+func reviewBindingHostIn(t *testing.T, authorityDir string, reader func(context.Context, string) (authority.WorkspaceHead, error), before func(*Host)) (*Host, *grpc.ClientConn, context.Context) {
+	t.Helper()
+	h, e := New(Config{Listen: "127.0.0.1:0", AuthorityStoreDir: authorityDir, LifecycleStoreDir: t.TempDir(), WorkspaceRPC: true, LifecycleProductLoop: true, LayoutCreateVolume: testLayoutCreateVolume, WorkspaceHeadReader: reader})
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -190,7 +198,7 @@ func reviewCreate(t *testing.T, c *grpc.ClientConn, ctx context.Context, vol str
 
 func reviewHeartbeat(t *testing.T, c *grpc.ClientConn, ctx context.Context, vol, server, data, ctrl string) {
 	t.Helper()
-	if _, e := control.NewObservationServiceClient(c).ReportHeartbeat(ctx, &control.HeartbeatReport{ServerId: server, SentAt: timestamppb.Now(), Reachable: true, Eligible: true, Slots: []*control.HeartbeatSlot{{VolumeId: vol, ReplicaId: "r1", DataAddr: data, CtrlAddr: ctrl}}}); e != nil {
+	if _, e := control.NewObservationServiceClient(c).ReportHeartbeat(ctx, &control.HeartbeatReport{ReadsLevel: 1, ServerId: server, SentAt: timestamppb.Now(), Reachable: true, Eligible: true, Slots: []*control.HeartbeatSlot{{VolumeId: vol, ReplicaId: "r1", DataAddr: data, CtrlAddr: ctrl}}}); e != nil {
 		t.Fatal(e)
 	}
 }

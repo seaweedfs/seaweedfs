@@ -178,6 +178,14 @@ func bindingCollision(all map[string][]WorkspaceBinding, b WorkspaceBinding) err
 	return nil
 }
 
+// Empty says the store holds no binding record (retired and retirement-only
+// records included); an uncertain store is not empty (it cannot tell).
+func (s *WorkspaceBindingStore) Empty() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return !s.uncertain && len(s.records) == 0
+}
+
 func (s *WorkspaceBindingStore) Get(volume string) ([]WorkspaceBinding, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

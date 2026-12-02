@@ -38,7 +38,7 @@ func ingestRF3Incarnations(t *testing.T, h *Host, r1, r2, r3 rf3Slot) {
 		if s.slot.skip {
 			continue
 		}
-		if err := h.ObservationHost().Ingest(authority.Observation{
+		if err := ingestV11(h, authority.Observation{
 			ServerID:   s.server,
 			ObservedAt: now,
 			Server:     authority.ServerFact{Reachable: true, Eligible: true},
@@ -465,7 +465,7 @@ func TestBootGrace_UnsupportedPathReadyStartsCountTowardFlapping(t *testing.T) {
 // know: UnknownReplicaClaim, a reason outside the promotion allow-list.
 func ingestUnknownClaim(t *testing.T, h *Host) {
 	t.Helper()
-	if err := h.ObservationHost().Ingest(authority.Observation{
+	if err := ingestV11(h, authority.Observation{
 		ServerID:   "node-d",
 		ObservedAt: time.Now().UTC(),
 		Server:     authority.ServerFact{Reachable: true, Eligible: true},

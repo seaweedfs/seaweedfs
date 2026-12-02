@@ -31,13 +31,13 @@ func TestMachineReadableHeadCensusNamesExactlyTheTypedCauses(t *testing.T) {
 	if census.SchemaVersion != 1 {
 		t.Fatalf("schema=%d", census.SchemaVersion)
 	}
-	observable := map[string]bool{"list": true, "volume_id": true, "epoch": true, "holder": true, "claim_id": true, "activity": true, "current": true, "position": true, "state": true, "snapshots": true, "snapshots[].Dependents": true, "version": true, "current_bytes": true, "ext": true}
+	observable := map[string]bool{"list": true, "lists": true, "volume_id": true, "epoch": true, "holder": true, "claim_id": true, "activity": true, "current": true, "position": true, "state": true, "snapshots": true, "snapshots[].Dependents": true, "version": true, "current_bytes": true, "ext": true}
 	for field := range census.FieldGroups {
 		if !observable[field] {
 			t.Fatalf("unobservable census field %s", field)
 		}
 	}
-	headFields := map[string]bool{"List": true, "Gen": true, "VolumeID": true, "Epoch": true, "Holder": true, "ClaimID": true, "Activity": true, "Current": true, "Position": true, "Snapshots": true, "State": true, "Version": true, "CurrentBytes": true, "Ext": true}
+	headFields := map[string]bool{"List": true, "Lists": true, "Gen": true, "VolumeID": true, "Epoch": true, "Holder": true, "ClaimID": true, "Activity": true, "Current": true, "Position": true, "Snapshots": true, "State": true, "Version": true, "CurrentBytes": true, "Ext": true}
 	typ := reflect.TypeOf(Head{})
 	for n := 0; n < typ.NumField(); n++ {
 		if !headFields[typ.Field(n).Name] {
@@ -83,8 +83,8 @@ func TestMachineReadableHeadCensusNamesExactlyTheTypedCauses(t *testing.T) {
 func changedCensusGroups(before, after Head) []string {
 	var out []string
 	a, b := reflect.ValueOf(before), reflect.ValueOf(after)
-	jsonKeys := map[string]string{"List": "list", "VolumeID": "volume_id", "Epoch": "epoch", "Holder": "holder", "ClaimID": "claim_id", "Activity": "activity", "Current": "current", "Position": "position", "State": "state", "Version": "version", "CurrentBytes": "current_bytes", "Ext": "ext"}
-	for _, name := range []string{"List", "VolumeID", "Epoch", "Holder", "ClaimID", "Activity", "Current", "Position", "State", "Version", "CurrentBytes", "Ext"} {
+	jsonKeys := map[string]string{"List": "list", "Lists": "lists", "VolumeID": "volume_id", "Epoch": "epoch", "Holder": "holder", "ClaimID": "claim_id", "Activity": "activity", "Current": "current", "Position": "position", "State": "state", "Version": "version", "CurrentBytes": "current_bytes", "Ext": "ext"}
+	for _, name := range []string{"List", "Lists", "VolumeID", "Epoch", "Holder", "ClaimID", "Activity", "Current", "Position", "State", "Version", "CurrentBytes", "Ext"} {
 		if !reflect.DeepEqual(a.FieldByName(name).Interface(), b.FieldByName(name).Interface()) {
 			out = append(out, jsonKeys[name])
 		}
@@ -115,6 +115,11 @@ func changedCensusGroups(before, after Head) []string {
 	return out
 }
 func TestMachineReadableHeadCensusCoversRealTransitionFieldSets(t *testing.T) {
+	t.Run("legacy", func(t *testing.T) { checkRealTransitionFieldSets(t, false) })
+	t.Run("reserved", func(t *testing.T) { checkRealTransitionFieldSets(t, true) })
+}
+
+func checkRealTransitionFieldSets(t *testing.T, reserved bool) {
 	raw, err := os.ReadFile("head-write-census.json")
 	if err != nil {
 		t.Fatal(err)
@@ -135,10 +140,19 @@ func TestMachineReadableHeadCensusCoversRealTransitionFieldSets(t *testing.T) {
 	newRoot := RootName{Hash: Sum([]byte("new-image"))}
 	base := func() Head {
 		h := idleHead()
+		if reserved {
+			h.Version = HeadVersion1
+			h.Lists = reservedListsFixture(t)
+		}
 		h.State = StateLive
 		h.Current = &root
 		h.Position = 5
 		h.Snapshots = map[string]Snapshot{"daily": {Root: root, Position: 5}}
+		if reserved {
+			sn := h.Snapshots["daily"]
+			sn.Gen = h.Gen
+			h.Snapshots["daily"] = sn
+		}
 		return h
 	}
 	snap := func() Head { h := base(); h.Activity = Activity{Kind: ActSnap, Session: "s"}; return h }
@@ -189,6 +203,7 @@ func TestMachineReadableHeadCensusCoversRealTransitionFieldSets(t *testing.T) {
 				t.Fatalf("transition did not write exactly once: writes=%d err=%v", store.updates, err)
 			}
 			after := *store.h
+			assertReservedLists(t, before, after)
 			if after.Gen != before.Gen+1 {
 				t.Fatalf("generation did not advance: %d -> %d", before.Gen, after.Gen)
 			}
@@ -231,6 +246,9 @@ func TestMachineReadableHeadCensusCoversExclusiveCreateWriters(t *testing.T) {
 	}
 	check := func(cause HeadWriteCause, h Head) {
 		t.Helper()
+		if len(h.Lists) != 0 {
+			t.Fatal("exclusive create populated reserved lists")
+		}
 		if h.Gen != 1 {
 			t.Fatalf("create generation=%d", h.Gen)
 		}

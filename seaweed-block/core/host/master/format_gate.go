@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/seaweedfs/seaweed-block/core/lifecycle"
 	control "github.com/seaweedfs/seaweed-block/core/rpc/control"
 	"github.com/seaweedfs/seaweed-block/core/rpc/lifecycleclient"
 	"google.golang.org/grpc/codes"
@@ -71,6 +72,15 @@ func (r *readsLevels) liveLocked(server string, served map[string]bool) map[stri
 		}
 	}
 	return r.procs[server]
+}
+
+// entry is the level the process holding volume on server reported, and
+// whether it reported one (a live entry): the holder's own report.
+func (r *readsLevels) entry(server, volume string, served map[string]bool) (uint32, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	e, ok := r.liveLocked(server, served)[volume]
+	return e.level, ok
 }
 
 // of is the lowest level of server's live entries, and whether it has any.
@@ -137,9 +147,10 @@ type formatLevelState struct{ v atomic.Uint32 }
 // finalizes the v1.1 format.
 func (h *Host) formatLevel() uint32 { return h.format.v.Load() }
 
-// formatEligible reports whether server may be given new work (placement, a
-// move, a failover) at the cluster's format level: its binary reads that
-// level. At level 0 every server is.
+// formatEligible reports whether server may be GRANTED work (an authority
+// line published to it, and with it its lease) at the cluster's format
+// level: its own report says its binary reads that level; no report means
+// no grant (r2.875: NoStrand holds at grant). At level 0 every server is.
 func (h *Host) formatEligible(server string) bool {
 	level := h.formatLevel()
 	if level == 0 {
@@ -147,6 +158,146 @@ func (h *Host) formatEligible(server string) bool {
 	}
 	reads, ok := h.reads.of(server, h.servedBy(server))
 	return ok && reads >= level
+}
+
+// awaitingFirstReport reports whether server has reported no read level
+// since this master started while the cluster's level is above 0: a status
+// state (it gets no grant until it reports), never a placement refusal.
+func (h *Host) awaitingFirstReport(server string) bool {
+	if h.formatLevel() == 0 {
+		return false
+	}
+	_, ok := h.reads.of(server, h.servedBy(server))
+	return !ok
+}
+
+// grantStartupWindow is how long a placed volume may wait for its grant on a
+// host that has not reported before the status calls it late: the master's
+// freshness window (a started holder reports within it).
+func (h *Host) grantStartupWindow() time.Duration {
+	return h.cfg.Freshness.EffectiveFreshnessWindow()
+}
+
+// grantWaitEntry is a placed volume whose holder process on a server has
+// not reported (no grant before its report) and that has no line yet.
+type grantWaitEntry struct {
+	volume string
+	waited time.Duration
+	late   bool // waited past the startup window
+}
+
+// grantWaits computes, once per status snapshot, the complete set of
+// (server, volume) grant waits at a level above 0: every placed slot without
+// an authority line whose own process on its server has not reported. The
+// first-seen times are reconciled against that one set: an entry that left
+// it (granted, reported, unplaced, removed) is dropped, a new one starts
+// now. The key is server and volume, so waits on different servers never
+// reset each other.
+func (h *Host) grantWaits(now time.Time) map[string][]grantWaitEntry {
+	out := map[string][]grantWaitEntry{}
+	live := map[string]bool{}
+	// One snapshot at a time reads the placements, computes the set and
+	// reconciles against it: the read is under the lock, so a snapshot that
+	// read older placements never reconciles after a newer one and drops an
+	// entry it started.
+	h.grantWaitMu.Lock()
+	defer h.grantWaitMu.Unlock()
+	if h.grantWait == nil {
+		h.grantWait = map[string]time.Time{}
+	}
+	var placements []lifecycle.PlacementIntent
+	if stores := h.Lifecycle(); stores != nil {
+		placements = stores.Placements.ListPlacements()
+	}
+	if hook := h.testGrantWaitsRead; hook != nil {
+		hook()
+	}
+	if h.formatLevel() > 0 {
+		window := h.grantStartupWindow()
+		for _, p := range placements {
+			if _, granted := h.Publisher().VolumeAuthorityLine(p.VolumeID); granted {
+				continue
+			}
+			for _, slot := range p.Slots {
+				if slot.ServerID == "" {
+					continue
+				}
+				if _, reported := h.reads.entry(slot.ServerID, p.VolumeID, h.servedBy(slot.ServerID)); reported {
+					continue
+				}
+				key := slot.ServerID + "\x00" + p.VolumeID
+				live[key] = true
+				first, seen := h.grantWait[key]
+				if !seen {
+					first = now
+					h.grantWait[key] = now
+				}
+				waited := now.Sub(first)
+				if waited < 0 { // a caller's now taken before another snapshot started this wait
+					waited = 0
+				}
+				out[slot.ServerID] = append(out[slot.ServerID], grantWaitEntry{volume: p.VolumeID, waited: waited, late: waited > window})
+			}
+		}
+	}
+	for k := range h.grantWait {
+		if !live[k] {
+			delete(h.grantWait, k)
+		}
+	}
+	for server := range out {
+		sort.Slice(out[server], func(i, j int) bool { return out[server][i].volume < out[server][j].volume })
+	}
+	return out
+}
+
+// placementTooOld names why server may not be chosen as a placement target
+// (create, move, restore target, a failover candidate), or "" when it may:
+// only a KNOWN-old report refuses (r2.875). An unknown server is placeable,
+// since with one process per volume and create-then-start a placement target
+// cannot have reported yet; the grant (formatTooOld) still needs its report.
+func (h *Host) placementTooOld(server string) string {
+	level := h.formatLevel()
+	if level == 0 {
+		return ""
+	}
+	reads, ok := h.reads.of(server, h.servedBy(server))
+	if !ok || reads >= level {
+		return ""
+	}
+	return fmt.Sprintf("node %q reads format level %d (the lowest of its processes); the cluster's format level is %d (binary_too_old)", server, reads, level)
+}
+
+// placementEligible: server may be chosen as a placement target.
+func (h *Host) placementEligible(server string) bool { return h.placementTooOld(server) == "" }
+
+// formatRefusal is placementTooOld as an RPC error, typed binary_too_old.
+func (h *Host) formatRefusal(prefix, server string) error {
+	why := h.placementTooOld(server)
+	if why == "" {
+		return nil
+	}
+	return lifecycleclient.WithReason(status.New(codes.FailedPrecondition, prefix+why), lifecycleclient.ReasonBinaryTooOld).Err()
+}
+
+// grantTooOld names why the process that will serve volume on server may not
+// be granted its line, or "" when it may: the grant reads that process's own
+// report (the (server, volume) entry), never a sibling process's, since
+// with one process per volume a sibling's report says nothing about this
+// one's binary. No report means no grant; a lower one is binary_too_old.
+func (h *Host) grantTooOld(server, volume string) string {
+	level := h.formatLevel()
+	if level == 0 {
+		return ""
+	}
+	reads, ok := h.reads.entry(server, volume, h.servedBy(server))
+	if !ok {
+		return fmt.Sprintf("node %q has not reported the format read level of its process for volume %q; the cluster's format level is %d (no grant before that process's report)", server, volume, level)
+	}
+	if reads < level {
+		return fmt.Sprintf("node %q's process for volume %q reads format level %d; the cluster's format level is %d (binary_too_old)", server, volume, reads, level)
+	}
+	return ""
 }
 
 // formatTooOld names why server is not format-eligible, or "" when it is.
@@ -161,31 +312,60 @@ func (h *Host) formatTooOld(server string) string {
 	return fmt.Sprintf("node %q reads format level %d (the lowest of its processes); the cluster's format level is %d (binary_too_old)", server, reads, h.formatLevel())
 }
 
+// hostBelow is one server below a format level and what it reported.
+type hostBelow struct{ server, detail string }
+
+// formatTooOldReason is the typed reason of formatTooOld: ReasonBinaryTooOld
+// when server reported a read level below the cluster's, "" when it is
+// eligible or has not reported one (its binary is then unknown).
+func (h *Host) formatTooOldReason(server string) string {
+	if h.formatEligible(server) {
+		return ""
+	}
+	if _, ok := h.reads.of(server, h.servedBy(server)); !ok {
+		return ""
+	}
+	return lifecycleclient.ReasonBinaryTooOld
+}
+
 // belowLevel lists the given servers whose reported read level is below
 // level, or that have not reported, sorted, each with what it reported.
-func (h *Host) belowLevel(servers []string, level uint32) []string {
-	var out []string
+func (h *Host) belowLevel(servers []string, level uint32) []hostBelow {
+	var out []hostBelow
 	for _, s := range servers {
 		served := h.servedBy(s)
 		reads, ok := h.reads.of(s, served)
 		switch {
 		case !ok:
-			out = append(out, fmt.Sprintf("%s (no report)", s))
+			out = append(out, hostBelow{s, "no report"})
 		case reads < level:
-			out = append(out, fmt.Sprintf("%s (process %s)", s, strings.Join(h.reads.below(s, level, served), ", ")))
+			out = append(out, hostBelow{s, "process " + strings.Join(h.reads.below(s, level, served), ", ")})
 		}
 	}
-	sort.Strings(out)
+	sort.Slice(out, func(i, j int) bool { return out[i].server < out[j].server })
 	return out
 }
 
 // errFormatHostsTooOld is a finalize refused for registered hosts that do
 // not read the new level; errHostHoldsWork a retire refused for a host that
 // holds work. Both name what refused them.
-type errFormatHostsTooOld struct{ hosts []string }
+type errFormatHostsTooOld struct{ hosts []hostBelow }
 
 func (e errFormatHostsTooOld) Error() string {
-	return fmt.Sprintf("format finalize refused: registered hosts do not read format level 1: %s; upgrade each one, or retire it (sw-block cluster retire-host)", strings.Join(e.hosts, ", "))
+	named := make([]string, len(e.hosts))
+	for i, b := range e.hosts {
+		named[i] = fmt.Sprintf("%s (%s)", b.server, b.detail)
+	}
+	return fmt.Sprintf("format finalize refused: registered hosts do not read format level 1: %s; upgrade each one, or retire it (sw-block cluster retire-host)", strings.Join(named, ", "))
+}
+
+// metadata keys each refused host for the refusal's typed detail.
+func (e errFormatHostsTooOld) metadata() map[string]string {
+	md := make(map[string]string, len(e.hosts))
+	for _, b := range e.hosts {
+		md[lifecycleclient.HostMetadataPrefix+b.server] = b.detail
+	}
+	return md
 }
 
 type errHostHoldsWork struct {
@@ -268,13 +448,23 @@ func (s *services) FinalizeFormat(ctx context.Context, req *control.FinalizeForm
 	var old errFormatHostsTooOld
 	switch {
 	case errors.As(err, &old):
-		return nil, lifecycleclient.WithReason(status.New(codes.FailedPrecondition, err.Error()), lifecycleclient.ReasonFormatHostsTooOld).Err()
+		return nil, lifecycleclient.WithReasonMetadata(status.New(codes.FailedPrecondition, err.Error()), lifecycleclient.ReasonFormatHostsTooOld, old.metadata()).Err()
 	case err != nil && req.GetLevel() != 1:
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	case err != nil:
-		return nil, status.Error(codes.Unavailable, err.Error())
+		// The attestation write failed: not a transient answer, the level
+		// is unchanged and the operator must look at the master's store.
+		return nil, status.Error(codes.Internal, err.Error())
 	}
 	return &control.FinalizeFormatResponse{FormatLevel: s.host.formatLevel(), Already: already}, nil
+}
+
+// FormatLevel is the cluster's format level, read-only.
+func (s *services) FormatLevel(ctx context.Context, _ *control.FormatLevelRequest) (*control.FormatLevelResponse, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return &control.FormatLevelResponse{FormatLevel: s.host.formatLevel()}, nil
 }
 
 // RetireHost is the RPC of Host.RetireHost. It holds the workspace lock, as

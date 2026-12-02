@@ -5,6 +5,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/layout"
 )
 
 // MaintenanceStatus is process-local observation of the holder's maintenance loop.
@@ -17,18 +19,19 @@ type MaintenanceStatus struct {
 
 // MaintenancePassStatus describes the last completed or failed pass.
 type MaintenancePassStatus struct {
-	AtNs            int64  `json:"atNs"`            // unix ns when the pass ended
-	Planned         int64  `json:"planned"`         // all objects considered for removal
-	Removed         int64  `json:"removed"`         // all objects removed
-	PlannedChunks   int64  `json:"plannedChunks"`   // chunk objects considered for removal
-	PlannedRoots    int64  `json:"plannedRoots"`    // root objects considered for removal
-	PlannedSegments int64  `json:"plannedSegments"` // segment objects considered for removal
-	RemovedChunks   int64  `json:"removedChunks"`   // chunk objects removed
-	RemovedRoots    int64  `json:"removedRoots"`    // root objects removed
-	RemovedSegments int64  `json:"removedSegments"` // segment objects removed
-	Error           string `json:"error"`           // one-line callback error; empty when the callback completed
-	HeadGenError    string `json:"headGenError"`    // diagnostic HEAD read error; empty when read
-	HeadGen         uint64 `json:"headGen"`         // observed cleaning HEAD generation; diagnostic only
+	SkipReason      layout.ListRetirementSkipReason `json:"skipReason,omitempty"` // conservative list-page retirement skip; never changes serving or the pass outcome
+	AtNs            int64                           `json:"atNs"`                 // unix ns when the pass ended
+	Planned         int64                           `json:"planned"`              // all objects considered for removal
+	Removed         int64                           `json:"removed"`              // all objects removed
+	PlannedChunks   int64                           `json:"plannedChunks"`        // chunk objects considered for removal
+	PlannedRoots    int64                           `json:"plannedRoots"`         // root objects considered for removal
+	PlannedSegments int64                           `json:"plannedSegments"`      // segment objects considered for removal
+	RemovedChunks   int64                           `json:"removedChunks"`        // chunk objects removed
+	RemovedRoots    int64                           `json:"removedRoots"`         // root objects removed
+	RemovedSegments int64                           `json:"removedSegments"`      // segment objects removed
+	Error           string                          `json:"error"`                // one-line callback error; empty when the callback completed
+	HeadGenError    string                          `json:"headGenError"`         // diagnostic HEAD read error; empty when read
+	HeadGen         uint64                          `json:"headGen"`              // observed cleaning HEAD generation; diagnostic only
 }
 
 type maintenanceSlot struct {

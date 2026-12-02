@@ -162,6 +162,13 @@ func (s *DeletionReservationStore) CommittedVolumes() []string {
 }
 
 // Get returns vol's reservation.
+// Empty says the store holds no reservation, admitted or committed.
+func (s *DeletionReservationStore) Empty() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.records) == 0
+}
+
 func (s *DeletionReservationStore) Get(vol string) (DeletionReservation, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

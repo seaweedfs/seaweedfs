@@ -96,7 +96,7 @@ var hbPorts = map[string][2]string{
 }
 
 func (r *isolationRig) heartbeat(server string, id storeident.Identity) error {
-	_, err := r.obs.ReportHeartbeat(r.ctx, &control.HeartbeatReport{ServerId: server, SentAt: timestamppb.Now(), Reachable: true, Eligible: true,
+	_, err := r.obs.ReportHeartbeat(r.ctx, &control.HeartbeatReport{ReadsLevel: 1, ServerId: server, SentAt: timestamppb.Now(), Reachable: true, Eligible: true,
 		MachineId: id.MachineID, DurableRootDev: id.Dev, DurableRootFsid: id.FSID,
 		Slots: []*control.HeartbeatSlot{{VolumeId: "hb-" + server, ReplicaId: "r-" + server, DataAddr: hbPorts[server][0], CtrlAddr: hbPorts[server][1]}}})
 	return err

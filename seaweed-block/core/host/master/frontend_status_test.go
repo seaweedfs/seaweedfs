@@ -225,7 +225,7 @@ type controlFrontend struct {
 }
 
 func (f controlFrontend) report() *control.HeartbeatReport {
-	return &control.HeartbeatReport{
+	return &control.HeartbeatReport{ReadsLevel: 1,
 		ServerId: "node-a",
 		SentAt:   timestamppb.Now(),
 		Slots: []*control.HeartbeatSlot{{

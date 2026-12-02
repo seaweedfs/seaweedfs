@@ -209,8 +209,19 @@ type chunkLayerImpl struct {
 	touchedSeed  sync.Once // the once-per-layer seed (seedTouched)
 	// touchFilled asks the next set user to touch every clean fill: a
 	// recovery moved every chunk's version (noteAllMutated), ending their
-	// knownEqual proofs, at a point that may hold the layer's locks.
-	touchFilled atomic.Bool
+	// knownEqual proofs, at a point that may hold the layer's locks. It holds
+	// the pending request's generation (0: none, from touchFilledSeq): a
+	// reader clears it only after its touches are in the set, and only if no
+	// newer request replaced it, so a cut always sees the request or the
+	// touches.
+	touchFilled    atomic.Uint64
+	touchFilledSeq atomic.Uint64
+	// testResolveFilled, when set, runs in resolveTouchFilled after the fills
+	// are listed and before they are touched. Tests only.
+	testResolveFilled func()
+	// testBetweenTakes, when set, runs in the barrier between taking the
+	// fill request and taking the touched set. Tests only.
+	testBetweenTakes func()
 
 	cutLSN uint64 // H of the latest cut taken (in flight or installed)
 	// chunkMut counts the mutations of each chunk: every dirty-map insert
@@ -570,7 +581,8 @@ func (l *chunkLayerImpl) touchRefChangedLocked() {
 // own, so a reader's work (status, pre-copy, the shadow) is never charged to
 // a cut nor touches those fields.
 func (l *chunkLayerImpl) resolveTouchFilled(byCapture bool) {
-	if !l.touchFilled.Swap(false) {
+	g := l.touchFilled.Load()
+	if g == 0 {
 		return
 	}
 	l.stMu.Lock()
@@ -579,10 +591,23 @@ func (l *chunkLayerImpl) resolveTouchFilled(byCapture bool) {
 		filled = append(filled, idx)
 	}
 	l.stMu.Unlock()
+	if h := l.testResolveFilled; h != nil {
+		h()
+	}
 	if byCapture {
 		l.pauseOp(len(filled))
 	}
 	l.touch(filled...)
+	// Clear the request only now that its touches are in the set, and only
+	// if no newer one replaced it: a cut that took the set before these
+	// touches still finds the request (and covers every chunk).
+	l.touchFilled.CompareAndSwap(g, 0)
+}
+
+// requestTouchFilled records a pending clean-fill touch request under a new
+// generation (a recovery, or a capture that gives its taken request back).
+func (l *chunkLayerImpl) requestTouchFilled() {
+	l.touchFilled.Store(l.touchFilledSeq.Add(1))
 }
 
 // newTouchedSet allocates a touched set (its words and summary: size
@@ -615,7 +640,7 @@ func (l *chunkLayerImpl) candidateOracleScan() map[uint64]bool {
 	defer l.s.mu.RUnlock()
 	l.stMu.Lock()
 	defer l.stMu.Unlock()
-	pendingFilled := l.touchFilled.Load()
+	pendingFilled := l.touchFilled.Load() != 0
 	for idx := 0; idx < l.s.v3.mapEntries.len(); idx++ {
 		i := uint64(idx)
 		if l.absent[i] && !l.chunkHasLocalLocked(i) {
@@ -842,12 +867,13 @@ func (l *chunkLayerImpl) seedTouched() {
 func (l *chunkLayerImpl) peekTouched() []uint64 {
 	l.touchedSeed.Do(l.seedTouched)
 	l.resolveTouchFilled(false)
+	// Copy the set's non-empty words under unkMu, and list their chunks
+	// after releasing it: a barrier's take (which needs unkMu) waits only
+	// for the copy, never for a reader's walk of the members.
 	l.unkMu.Lock()
-	defer l.unkMu.Unlock()
-	set := l.touchedLocked(false)
-	out := make([]uint64, 0, set.Len())
-	set.each(func(c uint64) { out = append(out, c) })
-	return out
+	words := l.touchedLocked(false).nonEmptyWords()
+	l.unkMu.Unlock()
+	return chunksOfWords(words)
 }
 
 // takeTouched hands the touched set to a capture's barrier and puts the
@@ -943,7 +969,7 @@ func (l *chunkLayerImpl) noteAllMutated() {
 	for i := range l.chunkMut {
 		l.chunkMut[i].Add(1)
 	}
-	l.touchFilled.Store(true)
+	l.requestTouchFilled()
 	if sh := l.shadow; sh != nil {
 		l.recoveredLocked(sh)
 	}
@@ -1725,11 +1751,17 @@ func (l *chunkLayerImpl) captureLocked(ctx context.Context, detach bool) (res ch
 	// superset of the candidates). Every per-candidate step runs after the
 	// pause, under the window: the judgement, the versions (atomic with the
 	// write path), staged reuse, the base refs and the copy-order hint.
-	taken := l.takeTouched()
 	// A recovery that landed after prepareTouched moved every clean fill's
 	// version: its request is taken here as a flag (O(1)); the window covers
 	// every chunk until it narrows, and the fills are judged after the pause.
-	filledTaken := l.touchFilled.Swap(false)
+	// The flag is taken BEFORE the set: a reader clears the flag only after
+	// its touches are in the set, so either this take sees the request or the
+	// set taken next holds the touches.
+	filledTaken := l.touchFilled.Swap(0) != 0
+	if h := l.testBetweenTakes; h != nil {
+		h()
+	}
+	taken := l.takeTouched()
 	oracleWant := l.candidateOracleScan() // tests only (nil in production)
 	l.stMu.Lock()
 	dirtyTaken, all := l.dirty, l.allDirty
@@ -1768,7 +1800,7 @@ func (l *chunkLayerImpl) captureLocked(ctx context.Context, detach bool) (res ch
 	if installErr != nil {
 		releaseDrain()
 		if filledTaken {
-			l.touchFilled.Store(true)
+			l.requestTouchFilled()
 		}
 		l.requeueTaken(taken, dirtyTaken, all)
 		return chunkCutResult{}, fmt.Errorf("storage: capture copy: %w", installErr)

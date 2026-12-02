@@ -791,6 +791,7 @@ const (
 	LifecycleService_ReserveVolumeDeletion_FullMethodName  = "/seaweedfs.block.control.LifecycleService/ReserveVolumeDeletion"
 	LifecycleService_CheckVolumeNoLiveLease_FullMethodName = "/seaweedfs.block.control.LifecycleService/CheckVolumeNoLiveLease"
 	LifecycleService_FinalizeFormat_FullMethodName         = "/seaweedfs.block.control.LifecycleService/FinalizeFormat"
+	LifecycleService_FormatLevel_FullMethodName            = "/seaweedfs.block.control.LifecycleService/FormatLevel"
 	LifecycleService_RetireHost_FullMethodName             = "/seaweedfs.block.control.LifecycleService/RetireHost"
 )
 
@@ -830,6 +831,10 @@ type LifecycleServiceClient interface {
 	// reads_level >= 1 since the master started; the refusal names each one.
 	// At level 1 it succeeds without writing.
 	FinalizeFormat(ctx context.Context, in *FinalizeFormatRequest, opts ...grpc.CallOption) (*FinalizeFormatResponse, error)
+	// FormatLevel reads the cluster's format level (0 or 1), read-only: what a
+	// client (the snapshot CLI) decides its write route from. A client that
+	// cannot reach the master runs at level 0.
+	FormatLevel(ctx context.Context, in *FormatLevelRequest, opts ...grpc.CallOption) (*FormatLevelResponse, error)
 	// RetireHost removes a registered host from the node inventory, so it no
 	// longer counts for the format finalize or for placement. Refused
 	// (FAILED_PRECONDITION, reason HOST_HOLDS_WORK) while the host holds a
@@ -928,6 +933,15 @@ func (c *lifecycleServiceClient) FinalizeFormat(ctx context.Context, in *Finaliz
 	return out, nil
 }
 
+func (c *lifecycleServiceClient) FormatLevel(ctx context.Context, in *FormatLevelRequest, opts ...grpc.CallOption) (*FormatLevelResponse, error) {
+	out := new(FormatLevelResponse)
+	err := c.cc.Invoke(ctx, LifecycleService_FormatLevel_FullMethodName, in, out, opts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func (c *lifecycleServiceClient) RetireHost(ctx context.Context, in *RetireHostRequest, opts ...grpc.CallOption) (*RetireHostResponse, error) {
 	out := new(RetireHostResponse)
 	err := c.cc.Invoke(ctx, LifecycleService_RetireHost_FullMethodName, in, out, opts...)
@@ -973,6 +987,10 @@ type LifecycleServiceServer interface {
 	// reads_level >= 1 since the master started; the refusal names each one.
 	// At level 1 it succeeds without writing.
 	FinalizeFormat(context.Context, *FinalizeFormatRequest) (*FinalizeFormatResponse, error)
+	// FormatLevel reads the cluster's format level (0 or 1), read-only: what a
+	// client (the snapshot CLI) decides its write route from. A client that
+	// cannot reach the master runs at level 0.
+	FormatLevel(context.Context, *FormatLevelRequest) (*FormatLevelResponse, error)
 	// RetireHost removes a registered host from the node inventory, so it no
 	// longer counts for the format finalize or for placement. Refused
 	// (FAILED_PRECONDITION, reason HOST_HOLDS_WORK) while the host holds a
@@ -1013,6 +1031,9 @@ func (UnimplementedLifecycleServiceServer) CheckVolumeNoLiveLease(context.Contex
 }
 func (UnimplementedLifecycleServiceServer) FinalizeFormat(context.Context, *FinalizeFormatRequest) (*FinalizeFormatResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method FinalizeFormat not implemented")
+}
+func (UnimplementedLifecycleServiceServer) FormatLevel(context.Context, *FormatLevelRequest) (*FormatLevelResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method FormatLevel not implemented")
 }
 func (UnimplementedLifecycleServiceServer) RetireHost(context.Context, *RetireHostRequest) (*RetireHostResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method RetireHost not implemented")
@@ -1192,6 +1213,24 @@ func _LifecycleService_FinalizeFormat_Handler(srv interface{}, ctx context.Conte
 	return interceptor(ctx, in, info, handler)
 }
 
+func _LifecycleService_FormatLevel_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(FormatLevelRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(LifecycleServiceServer).FormatLevel(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: LifecycleService_FormatLevel_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(LifecycleServiceServer).FormatLevel(ctx, req.(*FormatLevelRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 func _LifecycleService_RetireHost_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
 	in := new(RetireHostRequest)
 	if err := dec(in); err != nil {
@@ -1252,6 +1291,10 @@ var LifecycleService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "FinalizeFormat",
 			Handler:    _LifecycleService_FinalizeFormat_Handler,
+		},
+		{
+			MethodName: "FormatLevel",
+			Handler:    _LifecycleService_FormatLevel_Handler,
 		},
 		{
 			MethodName: "RetireHost",

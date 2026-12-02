@@ -725,7 +725,7 @@ func TestG15c_ProductLoopReconcilesCreatedVolumeBeforePublishing(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("register node: %v", err)
 	}
-	if err := h.ObservationHost().Ingest(authority.Observation{
+	if err := ingestV11(h, authority.Observation{
 		ServerID:   "node-a",
 		ObservedAt: time.Now().UTC(),
 		Slots: []authority.SlotFact{{
@@ -770,7 +770,7 @@ func seedVerifiedExistingReplicaPlacement(t *testing.T, h *Host) {
 	}); err != nil {
 		t.Fatalf("apply placement: %v", err)
 	}
-	if err := h.ObservationHost().Ingest(authority.Observation{
+	if err := ingestV11(h, authority.Observation{
 		ServerID:   "node-a",
 		ObservedAt: time.Now().UTC(),
 		Slots: []authority.SlotFact{{
@@ -875,7 +875,7 @@ func ingestRF2ObservationForServers(t *testing.T, h *Host, volumeID, r1ServerID,
 			}},
 		},
 	} {
-		if err := h.ObservationHost().Ingest(obs); err != nil {
+		if err := ingestV11(h, obs); err != nil {
 			t.Fatalf("ingest RF2 observation: %v", err)
 		}
 	}
@@ -936,7 +936,7 @@ func ingestRF3ObservationForServersWithReady(t *testing.T, h *Host, volumeID, r1
 		{serverID: r2ServerID, replicaID: "r2", reachable: r2Reachable, ready: r2Ready},
 		{serverID: r3ServerID, replicaID: "r3", reachable: r3Reachable, ready: r3Ready},
 	} {
-		if err := h.ObservationHost().Ingest(authority.Observation{
+		if err := ingestV11(h, authority.Observation{
 			ServerID:   obs.serverID,
 			ObservedAt: now,
 			Server:     authority.ServerFact{Reachable: obs.reachable, Eligible: obs.reachable},
@@ -998,7 +998,7 @@ func ingestRF3PartialInventoryMissingCurrent(t *testing.T, h *Host, volumeID, r1
 		},
 	}
 	for _, obs := range observations {
-		if err := h.ObservationHost().Ingest(obs); err != nil {
+		if err := ingestV11(h, obs); err != nil {
 			t.Fatalf("ingest RF3 partial inventory observation: %v", err)
 		}
 	}

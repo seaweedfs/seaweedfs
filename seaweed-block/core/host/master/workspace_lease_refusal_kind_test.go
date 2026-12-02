@@ -44,7 +44,10 @@ func TestLeaseRefusalKinds(t *testing.T) {
 	headEpoch.Store(1)
 	headGen.Store(9)
 	const ttl = 30 * time.Second
-	h, conn, _ := reviewBindingHostBeforeStart(t, func(context.Context, string) (authority.WorkspaceHead, error) {
+	// An existing (upgraded, not finalized) cluster: format level 0, whose
+	// barrier the BARRIER case below measures; a new cluster starts at level 1
+	// (its barrier: TestTheForcedBarrierFollowsTheFormatLevel).
+	h, conn, _ := reviewBindingHostIn(t, upgradedStoreDir(t), func(context.Context, string) (authority.WorkspaceHead, error) {
 		return authority.WorkspaceHead{Gen: uint64(headGen.Load()), Epoch: uint64(headEpoch.Load()), Holder: headHolder.Load().(string), RemoteLSN: 42, Detached: true}, nil
 	}, func(h *Host) {
 		authority.WithWorkspaceLeaseConfig(ttl, func() time.Time { return time.Unix(0, nowNS.Load()) })(h.Publisher())
@@ -86,8 +89,11 @@ func TestLeaseRefusalKinds(t *testing.T) {
 		t.Fatal("first grant:", err)
 	}
 
-	// BARRIER: past the grant (TTL, 30 s) but before the barrier. A fresh
-	// master is at format level 0, whose barrier is v1.0's: the persisted
+	if h.formatLevel() != 0 {
+		t.Fatalf("setup: format level %d, want 0 (an upgraded cluster)", h.formatLevel())
+	}
+	// BARRIER: past the grant (TTL, 30 s) but before the barrier. At format
+	// level 0 the barrier is v1.0's: the persisted
 	// horizon (1.5 TTL) plus the default skew (2/3 TTL), 65 s after the grant.
 	nowNS.Add(int64(40 * time.Second))
 	text, r := refusalOf(t, "expired re-grant before the barrier", func() error { _, err := ws.RenewWorkspaceLease(ctx, e1); return err }())
