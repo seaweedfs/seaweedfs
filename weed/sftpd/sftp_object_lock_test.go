@@ -423,7 +423,7 @@ func TestPutFileAppliesBucketDefaultRetention(t *testing.T) {
 		fs.bucketsDir = bucketsDir
 		for _, tt := range tests {
 			gotHeader = nil
-			if err := fs.putFile(tt.path, strings.NewReader("data"), nil); err != nil {
+			if err := fs.putFile(tt.path, strings.NewReader("data"), nil, 0644); err != nil {
 				t.Fatalf("putFile %s: %v", tt.path, err)
 			}
 			mode := gotHeader[s3_constants.ExtObjectLockModeKey]

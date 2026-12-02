@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -42,11 +43,11 @@ func TestPutFileEscapesQueryInjection(t *testing.T) {
 	fs := &SftpServer{filerAddr: pb.ServerAddress(strings.TrimPrefix(ts.URL, "http://"))}
 
 	malicious := "/home/alice/steal?cp.from=/home/bob/secret.txt"
-	if err := fs.putFile(malicious, strings.NewReader("dummy"), nil); err != nil {
+	if err := fs.putFile(malicious, strings.NewReader("dummy"), nil, 0644); err != nil {
 		t.Fatalf("putFile: %v", err)
 	}
 
-	if gotRawQuery != "" {
+	if gotRawQuery != "mode=644" {
 		t.Errorf("filename leaked into query string: RawQuery=%q", gotRawQuery)
 	}
 	if gotPath != malicious {
@@ -270,5 +271,46 @@ func TestListAllPagesMissingDirectory(t *testing.T) {
 	infos := make([]os.FileInfo, 2)
 	if n, _ := lister.ListAt(infos, 0); n != 1 || infos[0].Name() != "a.txt" {
 		t.Fatalf("directory: got %d entries, want a.txt", n)
+	}
+}
+
+func TestUploadFileMode(t *testing.T) {
+	fs, _ := newLockTestServer(t, map[string]*filer_pb.Entry{
+		"/buckets/plain": {Name: "plain", IsDirectory: true},
+	})
+	var gotMode string
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotMode = r.URL.Query().Get("mode")
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	t.Cleanup(ts.Close)
+	_, grpcPort, _ := net.SplitHostPort(fs.filerAddr.ToGrpcAddress())
+	fs.filerAddr = pb.ServerAddress(strings.TrimPrefix(ts.URL, "http://") + "." + grpcPort)
+
+	tests := []struct {
+		name string
+		req  *sftp.Request
+		want string
+	}{
+		{"default", sftp.NewRequest("Put", "/plain/new"), "644"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tt.req.Flags |= 0x1a // write, create, truncate
+			gotMode = ""
+			w, err := fs.newFileWriter(tt.req)
+			if err != nil {
+				t.Fatalf("newFileWriter: %v", err)
+			}
+			if _, err := w.WriteAt([]byte("data"), 0); err != nil {
+				t.Fatalf("write: %v", err)
+			}
+			if err := w.(io.Closer).Close(); err != nil {
+				t.Fatalf("close: %v", err)
+			}
+			if gotMode != tt.want {
+				t.Errorf("mode = %q, want %q", gotMode, tt.want)
+			}
+		})
 	}
 }

@@ -647,10 +647,11 @@ func (fs *SftpServer) requireEntry(absPath string, isDir bool) error {
 	return nil
 }
 
-func (fs *SftpServer) putFile(filepath string, reader io.Reader, user *user.User) error {
+func (fs *SftpServer) putFile(filepath string, reader io.Reader, user *user.User, mode os.FileMode) error {
 	dir, filename := util.FullPath(filepath).DirAndName()
 	// Escape the path so a "?" in the filename cannot inject filer query commands like cp.from/mv.from.
-	uploadUrl := (&url.URL{Scheme: "http", Host: fs.filerAddr.ToHttpAddress(), Path: filepath}).String()
+	query := url.Values{"mode": {strconv.FormatUint(uint64(mode.Perm()), 8)}}
+	uploadUrl := (&url.URL{Scheme: "http", Host: fs.filerAddr.ToHttpAddress(), Path: filepath, RawQuery: query.Encode()}).String()
 	// Let the global HTTP client normalize the scheme to https:// when TLS is configured
 	normalizedUrl, err := util_http.NormalizeUrl(uploadUrl)
 	if err != nil {

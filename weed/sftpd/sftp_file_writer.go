@@ -93,5 +93,5 @@ func (w *SeaweedSftpFileWriter) Close() error {
 	}
 
 	// Stream the file to the absolute path (after HomeDir translation)
-	return w.fs.putFile(w.absPath, w.tmpFile, w.fs.user)
+	return w.fs.putFile(w.absPath, w.tmpFile, w.fs.user, w.permissions)
 }
