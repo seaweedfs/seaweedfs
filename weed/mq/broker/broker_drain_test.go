@@ -18,13 +18,19 @@ import (
 
 func drain(t *testing.T, b *MessageQueueBroker) {
 	t.Helper()
-	if _, err := b.AssignTopicPartitions(context.Background(), &mq_pb.AssignTopicPartitionsRequest{
+	if err := drainPartition(b); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// drainPartition drains the test partition, for a caller off the test goroutine.
+func drainPartition(b *MessageQueueBroker) error {
+	_, err := b.AssignTopicPartitions(context.Background(), &mq_pb.AssignTopicPartitionsRequest{
 		Topic:                      fenceTestTopic.ToPbTopic(),
 		BrokerPartitionAssignments: []*mq_pb.BrokerPartitionAssignment{{Partition: fenceTestPartition.ToPbPartition(), Epoch: 1}},
 		IsDraining:                 true,
-	}); err != nil {
-		t.Fatal(err)
-	}
+	})
+	return err
 }
 
 // A drained partition's last window is stored and its fence sealed before the
@@ -107,18 +113,15 @@ func TestDrainLeavesAFenceTakenOverByAFollower(t *testing.T) {
 	follower := fenceAt("127.0.0.1:19999", "1", time.Now().Unix(), false)
 	f.put(path, follower)
 
-	drained := make(chan struct{})
-	go func() {
-		defer close(drained)
-		drain(t, b)
-	}()
+	drained := make(chan error, 1)
+	go func() { drained <- drainPartition(b) }()
 	time.Sleep(200 * time.Millisecond)
 	if got := f.entry(path); fenceSealed(got) || string(got.Extended[mq.ExtendedAttrFenceWriter]) != "127.0.0.1:19999" {
 		t.Fatal("the drain took the fence from the follower storing under it")
 	}
 	select {
-	case <-drained:
-		t.Fatal("the drain answered before the range was sealed")
+	case err := <-drained:
+		t.Fatalf("the drain answered before the range was sealed: %v", err)
 	default:
 	}
 
@@ -126,7 +129,10 @@ func TestDrainLeavesAFenceTakenOverByAFollower(t *testing.T) {
 	sealed := fenceAt("127.0.0.1:19999", "1", time.Now().Unix(), true)
 	f.put(path, sealed)
 	select {
-	case <-drained:
+	case err := <-drained:
+		if err != nil {
+			t.Fatal(err)
+		}
 	case <-time.After(10 * time.Second):
 		t.Fatal("the drain did not see the follower's seal")
 	}
@@ -151,11 +157,8 @@ func TestDrainLeavesAFenceRenewedAfterItsRead(t *testing.T) {
 		}
 	}
 
-	drained := make(chan struct{})
-	go func() {
-		defer close(drained)
-		drain(t, b)
-	}()
+	drained := make(chan error, 1)
+	go func() { drained <- drainPartition(b) }()
 	time.Sleep(200 * time.Millisecond)
 	if got := f.entry(path); fenceSealed(got) || got.Attributes.Mtime != renewed.Attributes.Mtime {
 		t.Fatalf("the drain sealed over a renewal that landed after its read: %v", got)
@@ -164,7 +167,10 @@ func TestDrainLeavesAFenceRenewedAfterItsRead(t *testing.T) {
 	sealed := fenceAt("127.0.0.1:19999", "1", time.Now().Unix(), true)
 	f.put(path, sealed)
 	select {
-	case <-drained:
+	case err := <-drained:
+		if err != nil {
+			t.Fatal(err)
+		}
 	case <-time.After(10 * time.Second):
 		t.Fatal("the drain did not see the holder's seal")
 	}
