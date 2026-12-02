@@ -40,3 +40,18 @@ func TestFlatStatementsAddressRowsByPath(t *testing.T) {
 		t.Fatalf("list without a byte-ordered column: %s", list)
 	}
 }
+
+func TestFlatStatementsEscapeTheTableName(t *testing.T) {
+	gen := &SqlGenPostgresFlat{SqlGenPostgres{UpsertQueryTemplate: DefaultFlatUpsertQuery}}
+	for _, statement := range []string{
+		first(gen.GetSqlInsert(`a"b`, abstract_sql.EntryRowKey("/", "x"), nil)),
+		first(gen.GetSqlFind(`a"b`, abstract_sql.EntryRowKey("/", "x"))),
+		first(gen.GetSqlListExclusive(`a"b`, "/", "", "%", 1)),
+	} {
+		if !strings.Contains(statement, `"a""b"`) {
+			t.Fatalf("table name not escaped: %s", statement)
+		}
+	}
+}
+
+func first(s string, _ []interface{}) string { return s }
