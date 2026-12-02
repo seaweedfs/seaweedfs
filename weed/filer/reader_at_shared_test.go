@@ -709,10 +709,7 @@ func TestChunkReadAtPinnedChunkSurvivesARunningPrefetchInTheBudget(t *testing.T)
 		_, err := rc.ReadChunkAt(context.Background(), buf, "chunk1", nil, false, 0, chunkSize, false)
 		read <- err
 	}()
-	// give the read's download time to evict chunk0 for its reservation
-	for i := 0; i < 100 && isRetained(rc, "chunk0"); i++ {
-		time.Sleep(time.Millisecond)
-	}
+	waitForBudgetWaiter(t, read)
 	if _, err := rc.readChunkAt(context.Background(), stream, make([]byte, 16<<10), "chunk0", nil, false, 16<<10, chunkSize, false); err != nil {
 		t.Fatal(err)
 	}
@@ -784,11 +781,7 @@ func TestChunkReadAtBudgetWaitWakesWhenAStreamReachesARunningDownload(t *testing
 		_, err := rc.ReadChunkAt(context.Background(), make([]byte, 16<<10), "chunk1", nil, false, 0, chunkSize, false)
 		read <- err
 	}()
-	select {
-	case err := <-read:
-		t.Fatalf("read with no room in the budget: %v", err)
-	case <-time.After(50 * time.Millisecond):
-	}
+	waitForBudgetWaiter(t, read)
 	go func() {
 		_, _ = rc.readChunkAt(context.Background(), &chunkStream{}, make([]byte, 16<<10), "prefetched", nil, false, 0, chunkSize, false)
 	}()

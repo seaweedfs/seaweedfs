@@ -5,7 +5,9 @@ import (
 	"errors"
 	"math/rand"
 	"os"
+	"runtime"
 	"runtime/pprof"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -25,6 +27,27 @@ func budgetTestViews(chunkSize int, fids ...string) *Interval[*ChunkView] {
 		views = &Interval[*ChunkView]{Value: &ChunkView{FileId: fids[i], ViewOffset: 2<<20 + int64(i*chunkSize), ViewSize: uint64(chunkSize), ChunkSize: uint64(chunkSize)}, Next: views}
 	}
 	return views
+}
+
+// waitForBudgetWaiter returns once a reservation waits for room in the budget,
+// and fails if the reservation reporting on done finished instead.
+func waitForBudgetWaiter(t *testing.T, done chan error) {
+	t.Helper()
+	buf := make([]byte, 1<<20)
+	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
+		select {
+		case err := <-done:
+			t.Fatalf("finished without waiting for room in the budget: %v", err)
+		default:
+		}
+		for _, g := range strings.Split(string(buf[:runtime.Stack(buf, true)]), "\n\n") {
+			header, _, _ := strings.Cut(g, "\n")
+			if strings.Contains(header, "[select") && strings.Contains(g, "(*ReaderCacheBudget).reserve(") {
+				return
+			}
+		}
+	}
+	t.Fatal("no reservation waited for room in the budget")
 }
 
 // waitBudgetDrained waits until the budget holds nothing. A chunk dropped while
@@ -411,11 +434,7 @@ func TestReaderCacheBudgetWaitWakesWhenAStreamLeaves(t *testing.T) {
 	waiting := newSingleChunkCacher(rc, "waiting", nil, false, chunkSize, false)
 	reserved := make(chan error, 1)
 	go func() { reserved <- budget.reserve(waiting) }()
-	select {
-	case err := <-reserved:
-		t.Fatalf("reserved with no room: %v", err)
-	case <-time.After(20 * time.Millisecond):
-	}
+	waitForBudgetWaiter(t, reserved)
 	// a stream reaching running takes away what the reservation waits for
 	atomic.StoreInt32(&running.pins, 1)
 	rc.unpin(left)
@@ -456,11 +475,7 @@ func TestReaderCacheBudgetWaitWakesWhenAPinnedDownloadReserves(t *testing.T) {
 	waiting := newSingleChunkCacher(rc, "waiting", nil, false, big, false)
 	reserved := make(chan error, 1)
 	go func() { reserved <- budget.reserve(waiting) }()
-	select {
-	case err := <-reserved:
-		t.Fatalf("reserved with no room: %v", err)
-	case <-time.After(20 * time.Millisecond):
-	}
+	waitForBudgetWaiter(t, reserved)
 	// with the rest pinned too, the reservation can only get room from idle
 	pinned := newSingleChunkCacher(rc, "pinned", nil, false, small, false)
 	atomic.StoreInt32(&pinned.pins, 1)
