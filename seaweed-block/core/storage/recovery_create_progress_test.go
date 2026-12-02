@@ -237,3 +237,22 @@ func TestPrezeroReportsAfterEachSyncAndStopsAtAFailedOne(t *testing.T) {
 		t.Fatalf("events %v, want %v: only the first slice reported", events, want)
 	}
 }
+
+// Creating a store recovers it once before it is returned; that recovery's
+// fence reports its synced slices through the create options' observer
+// (the production path: the provider passes RecoveryProgress on create).
+func TestCreateRecoveryReportsTheFenceThroughTheOptions(t *testing.T) {
+	var fenced uint64
+	s, err := CreateWALStoreWithOptions(filepath.Join(t.TempDir(), "volume"), 4096, 4096, WALStoreOptions{RecoveryProgress: func(phase RecoveryPhase, done uint64) {
+		if phase == RecoveryFence {
+			fenced = done
+		}
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if fenced == 0 {
+		t.Fatal("the create's recovery fenced the WAL but reported no RecoveryFence progress")
+	}
+}
