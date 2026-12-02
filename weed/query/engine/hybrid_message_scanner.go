@@ -1543,7 +1543,7 @@ type StreamingFlushedDataSource struct {
 	errorChan    chan error
 	doneChan     chan struct{}
 	started      bool
-	finished     bool
+	finished     atomic.Bool
 	closed       int32 // atomic flag to prevent double close
 	mu           sync.RWMutex
 }
@@ -1560,7 +1560,6 @@ func NewStreamingFlushedDataSource(hms *HybridMessageScanner, partition topic.Pa
 		errorChan:    make(chan error, 1),
 		doneChan:     make(chan struct{}),
 		started:      false,
-		finished:     false,
 	}
 }
 
@@ -1694,7 +1693,7 @@ func (s *StreamingFlushedDataSource) startStreaming() {
 			}
 		}
 
-		s.finished = true
+		s.finished.Store(true)
 	}()
 }
 
@@ -1720,7 +1719,7 @@ func (s *StreamingFlushedDataSource) HasMore() bool {
 	if !s.started {
 		return true // Haven't started yet, so potentially has data
 	}
-	return !s.finished || len(s.resultChan) > 0
+	return !s.finished.Load() || len(s.resultChan) > 0
 }
 
 func (s *StreamingFlushedDataSource) Close() error {
