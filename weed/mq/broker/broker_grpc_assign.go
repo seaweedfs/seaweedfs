@@ -85,8 +85,8 @@ func (b *MessageQueueBroker) AssignTopicPartitions(c context.Context, request *m
 func (b *MessageQueueBroker) sealDrainedPartition(ctx context.Context, t topic.Topic, partition topic.Partition, p *topic.LocalPartition, removed bool) error {
 	if p != nil {
 		if !removed {
-			// Shutdown has started and retires p itself
-			return nil
+			// a broker shutdown under way retires p itself; seal after its last flush
+			glog.V(0).Infof("drain %s %s: retired by the broker shutdown", t, partition)
 		}
 		p.LogBuffer.WaitForShutdown()
 		if p.Fence == nil || p.Fence.IsLost() {

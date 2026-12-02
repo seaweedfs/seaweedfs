@@ -133,6 +133,25 @@ func TestDrainLeavesAFenceTakenOverByAFollower(t *testing.T) {
 	}
 }
 
+// A drain arriving while the broker shuts down still seals the range, after the
+// shutdown's last flush, rather than answering as if it had.
+func TestDrainDuringShutdownSealsAfterTheLastFlush(t *testing.T) {
+	f, b := newFencingFiler(t)
+	old, _ := newFencedPartition(t, b)
+	if _, err := old.PublishWithOffset(&mq_pb.DataMessage{Key: []byte("k"), Value: []byte("v"), TsNs: time.Now().UnixNano()}); err != nil {
+		t.Fatal(err)
+	}
+	b.localTopicManager.Shutdown()
+	drain(t, b)
+	if !fenceSealed(f.entry(topic.PartitionFencePath(fenceTestTopic, fenceTestPartition))) {
+		t.Fatal("the drain answered without sealing the range")
+	}
+	txns := withoutRenewals(f.transactions())
+	if len(txns) != 3 || !strings.HasPrefix(txns[1].Mutations[0].Entry.Name, "20") || !fenceSealed(txns[2].Mutations[0].Entry) {
+		t.Fatalf("%d transactions, want the fence, the last window, then the seal", len(txns))
+	}
+}
+
 // A drained partition its leader does not have loaded still gets its fence sealed.
 func TestDrainSealsAnUnloadedPartition(t *testing.T) {
 	f, b := newFencingFiler(t)
