@@ -227,3 +227,20 @@ ordinary EnsureObject adoption must never restore a snapshot-intent producer
 tag after dedicated publication protected it. The held-generic-staging control
 crosses snap end, cleaner planning and refreshed publication and proves this
 door cannot recreate an earlier cleaner's removal authority.
+
+### Candidate-shard decoding cost
+
+The by-change intent path selects the candidate's shard in `Reader.EachRef`.
+`layout.ShardSize` is the fixed 10000-entry limit; `DecodeSegment` rejects a
+larger segment. The two-chunk counting control decodes that same shard twice,
+so its bound is 20000 decoded references, rather than a full-volume scan.
+With the fixture's five-byte owner and shard-zero indexes this is at most
+1120054 encoded segment bytes (1119764 measured once saturated). It checks
+one distinct shard as well as GET, entry and byte limits: two partial shards
+are not admitted merely because their aggregate fits those limits.
+
+At 1024, 16384, 262144 and 1048576 current entries, aggregate segment bytes
+are 114452, 1119764, 1119764 and 1119764. Root bytes remain the separate
+size-dependent term: 126, 225, 2700 and 10422. The by-change segment index
+and two-level root are deferred; these measurements do not remove the
+compatibility full sweep's namespace cost.

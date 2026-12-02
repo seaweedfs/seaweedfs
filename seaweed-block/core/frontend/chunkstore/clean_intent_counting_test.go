@@ -21,6 +21,7 @@ type intentCost struct {
 	lists, roots, segments, pages, data, headWrites int
 	rootBytes, segmentBytes, pageBytes              int
 	deletes                                         map[string]int
+	segmentShards                                   map[uint64]bool
 }
 
 type intentCostFiler struct {
@@ -81,6 +82,10 @@ func (b *intentCostBlobs) Get(ctx context.Context, fid string) ([]byte, error) {
 		if err != nil {
 			return nil, err
 		}
+		if b.cost.segmentShards == nil {
+			b.cost.segmentShards = map[uint64]bool{}
+		}
+		b.cost.segmentShards[seg.Shard] = true
 		b.cost.segmentEntries += len(seg.Chunks)
 		b.cost.segments++
 		b.cost.segmentBytes += len(raw)
@@ -269,13 +274,23 @@ func TestCatalogIntentInterruptedCountingAt262144Entries(t *testing.T) {
 	}
 }
 
-// The complete v1.1 counting bar includes decoded entries and bytes, not
-// just GET counts. Keep the flat-root-format term separate; segment work
-// receives no exemption. These are entries decoded by the production reader
-// from each fetched canonical segment, not a count of candidate names alone.
-func TestCatalogIntentDecodedWorkIsFlatInVolumeSize(t *testing.T) {
-	var first *intentCost
-	for _, n := range []int{1024, 16384, 262144} {
+// The current format decodes the selected shard once for each of the two
+// chunk candidates. ShardSize is fixed at 10000 (layout/layout.go), and
+// DecodeSegment refuses a larger shard. Root bytes remain a separate term.
+func intentShardBudget(cost *intentCost, owner string) error {
+	// This fixture's candidate indexes are 2 and 3, hence shard zero. Its
+	// encoded indexes use at most two varint bytes; owner length uses one.
+	const candidateReads = 2
+	maxBytes := candidateReads * (7 + 10 + 10 + int(layout.ShardSize)*(2+1+len(owner)+16+32))
+	if len(cost.segmentShards) > 1 || (len(cost.segmentShards) == 1 && !cost.segmentShards[0]) || cost.segments > candidateReads || cost.segmentEntries > candidateReads*int(layout.ShardSize) || cost.segmentBytes > maxBytes {
+		return fmt.Errorf("candidate shard bound exceeded: shards=%v gets=%d refs=%d bytes=%d limit=%d", cost.segmentShards, cost.segments, cost.segmentEntries, cost.segmentBytes, maxBytes)
+	}
+	return nil
+}
+
+func TestCatalogIntentDecodedWorkIsBoundedByTheCandidateShard(t *testing.T) {
+	var plateau *intentCost
+	for _, n := range []int{1024, 16384, 262144, 1048576} {
 		c, v, cost := largeIntentCatalog(t, n)
 		for page := range 2 {
 			pending, err := c.CleanSnapshotDeletePage(t.Context(), v)
@@ -283,13 +298,47 @@ func TestCatalogIntentDecodedWorkIsFlatInVolumeSize(t *testing.T) {
 				t.Fatalf("entries=%d page=%d pending=%v err=%v", n, page, pending, err)
 			}
 		}
-		t.Logf("entries=%d requests=%d root_descriptors=%d root_bytes=%d segment_refs=%d segment_bytes=%d page_candidates=%d page_bytes=%d", n, cost.roots+cost.segments+cost.pages, cost.rootEntries, cost.rootBytes, cost.segmentEntries, cost.segmentBytes, cost.pageEntries, cost.pageBytes)
-		if first == nil {
-			first = cost
-			continue
+		t.Logf("entries=%d requests=%d root_descriptors=%d root_bytes=%d segment_refs=%d segment_bytes=%d page_candidates=%d page_bytes=%d shards=%v", n, cost.roots+cost.segments+cost.pages, cost.rootEntries, cost.rootBytes, cost.segmentEntries, cost.segmentBytes, cost.pageEntries, cost.pageBytes, cost.segmentShards)
+		if err := intentShardBudget(cost, v.Name); err != nil {
+			t.Fatal(err)
 		}
-		if cost.roots+cost.segments+cost.pages != first.roots+first.segments+first.pages || cost.segmentEntries != first.segmentEntries || cost.segmentBytes != first.segmentBytes || cost.pageEntries != first.pageEntries || cost.pageBytes != first.pageBytes {
-			t.Errorf("non-root decoded work grows with volume size: entries=%d segment_refs=%d->%d segment_bytes=%d->%d", n, first.segmentEntries, cost.segmentEntries, first.segmentBytes, cost.segmentBytes)
+		if cost.roots != 3 || cost.pages != 2 || cost.pageEntries != 4 || cost.pageBytes != 760 || cost.lists != 0 {
+			t.Fatalf("fixed candidate work changed: %+v", cost)
 		}
+		if n >= 16384 {
+			if plateau != nil && (cost.segmentEntries != plateau.segmentEntries || cost.segmentBytes != plateau.segmentBytes) {
+				t.Fatal("decoded segment work grew beyond the saturated candidate shard")
+			}
+			plateau = cost
+		}
+	}
+}
+
+// A second shard is refused even if two partial shards fit the aggregate
+// byte/ref ceiling. Exercise the real reader so the observer sees both.
+func TestIntentShardBudgetRefusesTwoDecodedShards(t *testing.T) {
+	c, v, cost := largeIntentCatalog(t, 16384)
+	s, r, err := c.open(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, _, err := s.ReadHead(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	img, err := r.Open(t.Context(), *h.Current)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, shard := range []uint64{0, 1} {
+		if _, found, err := img.Segment(t.Context(), shard); err != nil || !found {
+			t.Fatalf("shard=%d found=%v err=%v", shard, found, err)
+		}
+	}
+	if cost.segmentEntries > 2*int(layout.ShardSize) {
+		t.Fatal("control did not isolate the distinct-shard guard")
+	}
+	if err := intentShardBudget(cost, v.Name); err == nil {
+		t.Fatal("two decoded shards passed the one-candidate-shard budget")
 	}
 }
