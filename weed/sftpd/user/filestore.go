@@ -100,18 +100,24 @@ func (s *FileStore) loadUsers() error {
 			taken[user.Uid] = true
 		}
 	}
-
-	// Clear existing users and add the loaded ones
-	s.users = make(map[string]*User)
 	for idx, user := range users {
 		// An omitted Uid must not decode to 0, which grants root access.
 		if ids[idx].Uid == nil {
-			user.Uid = usernameUid(user.Username, taken)
+			uid, ok := usernameUid(user.Username, taken)
+			if !ok {
+				return fmt.Errorf("no free Uid for sftp user %s, set one in the user store file", user.Username)
+			}
+			user.Uid = uid
 			glog.V(0).Infof("sftp user %s has no Uid, using %d", user.Username, user.Uid)
 		}
 		if ids[idx].Gid == nil {
 			user.Gid = user.Uid
 		}
+	}
+
+	// Clear existing users and add the loaded ones
+	s.users = make(map[string]*User)
+	for _, user := range users {
 		// Process public keys to ensure they're in the correct format
 		for i, keyData := range user.PublicKeys {
 			// Try to parse the key as an authorized key format
@@ -134,15 +140,18 @@ func (s *FileStore) loadUsers() error {
 
 // usernameUid picks an id in NewUser's range that stays the same across loads
 // and is not already taken by another account.
-func usernameUid(username string, taken map[uint32]bool) uint32 {
+func usernameUid(username string, taken map[uint32]bool) (uint32, bool) {
 	h := fnv.New32a()
 	h.Write([]byte(username))
 	n := h.Sum32() % 59000
-	for i := 0; i < 59000 && taken[1000+n]; i++ {
-		n = (n + 1) % 59000
+	for i := uint32(0); i < 59000; i++ {
+		uid := 1000 + (n+i)%59000
+		if !taken[uid] {
+			taken[uid] = true
+			return uid, true
+		}
 	}
-	taken[1000+n] = true
-	return 1000 + n
+	return 0, false
 }
 
 // saveUsers saves users to the JSON file

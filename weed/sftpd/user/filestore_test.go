@@ -84,8 +84,8 @@ func TestLoadUsersOmittedUidIsNotRoot(t *testing.T) {
 }
 
 func TestLoadUsersDefaultUidSkipsTakenIds(t *testing.T) {
-	hashed := usernameUid("a", map[uint32]bool{})
-	other := usernameUid("b", map[uint32]bool{hashed: true})
+	hashed, _ := usernameUid("a", map[uint32]bool{})
+	other, _ := usernameUid("b", map[uint32]bool{hashed: true})
 	file := filepath.Join(t.TempDir(), "users.json")
 	data := fmt.Sprintf(`[
 		{"Username": "a", "Password": "pw", "HomeDir": "/a"},
