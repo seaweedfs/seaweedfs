@@ -548,6 +548,39 @@ func TestTopicTableChangeWaitsOutsideTheTopicConfLock(t *testing.T) {
 	lock.Stop()
 }
 
+// The read deciding whether a configure needs the writer's lock comes before
+// topicConfLock and its bound, so it carries its own: a filer that takes the
+// read and never answers fails the configure rather than hanging it.
+func TestTopicTableConfigureGivesUpOnAStalledFiler(t *testing.T) {
+	saved := topicConfTimeout
+	topicConfTimeout = 300 * time.Millisecond
+	t.Cleanup(func() { topicConfTimeout = saved })
+	f, b := newBalancer(t, "127.0.0.1:18888")
+	withTableBucket(t, b)
+	if _, err := configureTopic(t, b, &mq_pb.ConfigureTopicRequest{MessageRecordType: testRecordType, Table: testTopicTable(t, "events")}); err != nil {
+		t.Fatal(err)
+	}
+	f.mu.Lock()
+	f.stalled = true
+	f.mu.Unlock()
+
+	done := make(chan error, 1)
+	go func() {
+		// no deadline of its own, as a caller without one sends
+		_, err := b.ConfigureTopic(context.Background(), &mq_pb.ConfigureTopicRequest{Topic: fenceTestTopic.ToPbTopic(), PartitionCount: 1,
+			MessageRecordType: testRecordType, Table: &mq_pb.TopicTable{}})
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("a configure through a stalled filer succeeded")
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("a configure through a stalled filer never returned")
+	}
+}
+
 // A table whose policy hides it from the broker still holds the topic's
 // history, so the topic does not leave it.
 func TestTopicCannotLeaveATableItsPolicyHides(t *testing.T) {

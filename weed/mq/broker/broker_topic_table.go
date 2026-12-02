@@ -226,10 +226,13 @@ func errTopicTableChangedUnlocked(t topic.Topic) error {
 // topic.conf names, which only a configure under lockTopicTable may do. It
 // reads topic.conf before topicConfLock is taken, so a configure waiting on
 // a writer holds up no other topic; configureTopic rechecks under the lock.
+// The read gets the bound lockTopicConf gives the calls under the lock.
 func (b *MessageQueueBroker) topicTableChangeNeedsLock(ctx context.Context, t topic.Topic, request *mq_pb.ConfigureTopicRequest) bool {
 	if request.Table == nil {
 		return false
 	}
+	ctx, cancel := context.WithTimeout(ctx, topicConfTimeout)
+	defer cancel()
 	stored, err := b.fca.ReadTopicConfFromFiler(ctx, t)
 	if errors.Is(err, filer_pb.ErrNotFound) {
 		return false
