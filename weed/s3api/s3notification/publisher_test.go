@@ -503,6 +503,8 @@ type fakeBroker struct {
 	// cannot read a span it reports below its high-water mark does
 	holding bool
 	holdAt  int64
+	// onFetch runs as a fetch arrives
+	onFetch func()
 }
 
 func (b *fakeBroker) ConfigureTopic(ctx context.Context, req *mq_pb.ConfigureTopicRequest) (*mq_pb.ConfigureTopicResponse, error) {

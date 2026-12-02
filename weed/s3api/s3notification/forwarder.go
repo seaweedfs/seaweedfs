@@ -654,6 +654,10 @@ func (tf *targetForwarder) save(ctx context.Context, partition topic.Partition, 
 func (tf *targetForwarder) deliver(ctx context.Context, lock forwarderLock, records []*schema_pb.RecordValue, offsets []int64) bool {
 	b := tf.backoff()
 	for len(records) > 0 {
+		// the lock may have gone while the batch was fetched; losing it mid-send cancels ctx
+		if !lock.IsLocked() {
+			return false
+		}
 		err := tf.settings().dest.Send(ctx, records)
 		var unrenderable *unrenderableError
 		if errors.As(err, &unrenderable) {
@@ -679,7 +683,7 @@ func (tf *targetForwarder) deliver(ctx context.Context, lock forwarderLock, reco
 		if b.failed() {
 			glog.Warningf("notification target %s: send %d records: %v", tf.name, len(records), err)
 		}
-		if !b.wait(ctx) || !lock.IsLocked() {
+		if !b.wait(ctx) {
 			return false
 		}
 	}

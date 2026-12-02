@@ -128,6 +128,12 @@ func (b *fakeBroker) fetchCount(key fakeLogKey) int {
 
 func (b *fakeBroker) FetchMessage(ctx context.Context, req *mq_pb.FetchMessageRequest) (*mq_pb.FetchMessageResponse, error) {
 	b.mu.Lock()
+	hook := b.onFetch
+	b.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
+	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.failFetches > 0 {
 		b.failFetches--
@@ -933,6 +939,25 @@ func TestForwarderCloseIsNotHeldByAStalledFiler(t *testing.T) {
 	}
 	if holder := s.locks.holder(ForwarderLockPrefix + "stalled"); holder != nil {
 		t.Fatal("the forwarder lock was not released")
+	}
+}
+
+// A lead that loses its lock while it fetches a batch does not send it: the
+// next holder starts from the stored offset and sends that batch itself.
+func TestALeadThatLostItsLockDoesNotSend(t *testing.T) {
+	s := newForwarderSetup(t)
+	s.broker.appendRecords("a", "b")
+	var once sync.Once
+	s.broker.mu.Lock()
+	s.broker.onFetch = func() {
+		once.Do(func() { s.locks.holder(ForwarderLockPrefix + "lost").held.Store(false) })
+	}
+	s.broker.mu.Unlock()
+	s.forwarder(t, "gw1").Sync(s.registry(t, "lost"))
+	waitUntil(t, "a fetch", func() bool { return s.broker.fetchCount(fakeLogKey{}) > 0 })
+	time.Sleep(10 * 20 * time.Millisecond)
+	if n := s.hook.attempts(); n != 0 {
+		t.Fatalf("%d sends after the lock was lost", n)
 	}
 }
 
