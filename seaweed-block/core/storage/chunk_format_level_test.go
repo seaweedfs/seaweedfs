@@ -1,7 +1,9 @@
 package storage
 
 import (
+	"context"
 	"errors"
+	"sync/atomic"
 	"testing"
 )
 
@@ -335,14 +337,29 @@ func TestAStoreCreatedAtLevelOneNeverRunsTheUpgradePass(t *testing.T) {
 	cfg := ctConfig(2)
 	cfg.Bitmap = nil
 	cfg.FreshFromHead, cfg.CreatedThisStart = true, true
-	mustAttach(t, s, f, cfg)
+	first := mustAttach(t, s, f, cfg).(*chunkLayerImpl)
+	chunks := first.numChunks
+	_, epoch := s.ChunkStateMarker()
+	// A written block: a local chunk a forbidden pass would compare.
+	if _, err := s.Write(0, makeBlock(ctBlockSize, 0xF1)); err != nil {
+		t.Fatal(err)
+	}
 	crashStore(t, s) // killed before its first cut
+	// The compare record is durable before the restart: done, nothing compared.
+	if c, err := readUpgradePassCursor(chunkRecordDir(path), epoch); err != nil || c.Next != chunks || c.Compared != 0 {
+		t.Fatalf("the durable compare record of a store created at level 1: %+v (err %v), want done at %d with nothing compared", c, err, chunks)
+	}
+	var compares atomic.Int64
+	upgradeCompareTestHook = func(context.Context, uint64) { compares.Add(1) }
+	t.Cleanup(func() { upgradeCompareTestHook = nil })
 	r := reopenRecovered(t, path)
 	r.HoldExtentDrainUntilChunkLayer()
 	cfg.FreshFromHead, cfg.CreatedThisStart = false, false
 	l := mustAttach(t, r, f, cfg).(*chunkLayerImpl)
-	if st := l.Stats().UpgradePass; st.State == "running" {
-		t.Fatalf("the restart of a store created at level 1: pass %+v, want none (its compare record is done)", st)
+	if p := l.pass; p != nil {
+		if compared, _, done := p.progress(); !done || compared != 0 {
+			t.Fatalf("the restart of a store created at level 1: pass %+v, want none or one ended with nothing compared (its compare record is done)", l.Stats().UpgradePass)
+		}
 	}
 	if _, err := r.Write(1, makeBlock(ctBlockSize, 0xF2)); err != nil {
 		t.Fatal(err)
@@ -350,5 +367,8 @@ func TestAStoreCreatedAtLevelOneNeverRunsTheUpgradePass(t *testing.T) {
 	var refusal *ErrUpgradePassInProgress
 	if _, err := l.Cut(ctTimeout(t)); errors.As(err, &refusal) || err != nil {
 		t.Fatalf("the first cut after the restart: %v, want it to run", err)
+	}
+	if n := compares.Load(); n != 0 {
+		t.Fatalf("the restart of a store created at level 1 made %d upgrade compares, want 0", n)
 	}
 }

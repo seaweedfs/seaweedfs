@@ -605,3 +605,40 @@ func upgradedStoreDir(t *testing.T) string {
 	}
 	return dir
 }
+
+// A line with no recorded owner (no placement, no move) is granted on the
+// server whose live observation shows the asked slot at the ask's endpoints:
+// two servers report the same volume and replica at different endpoints, one
+// process reading level 1 and one reading level 0; the ask at the first's
+// endpoints is published, the ask at the second's is refused binary_too_old,
+// and an ask at endpoints nobody reports is not granted (no report).
+func TestAnOwnerlessGrantIsJudgedOnTheServerAtTheAsksEndpoints(t *testing.T) {
+	r := newIsolationRig(t, false, t.TempDir(), t.TempDir())
+	if r.m.formatLevel() != 1 {
+		t.Fatalf("setup: level %d, want 1", r.m.formatLevel())
+	}
+	r.createVolume(t, "v")
+	report := func(server, incarnation, data, ctrl string, reads uint32) {
+		if _, err := r.obs.ReportHeartbeat(r.ctx, &control.HeartbeatReport{ServerId: server, SentAt: timestamppb.Now(), Reachable: true, Eligible: true, ReadsLevel: reads,
+			Slots: []*control.HeartbeatSlot{{VolumeId: "v", ReplicaId: "r1", DataAddr: data, CtrlAddr: ctrl, Incarnation: incarnation}}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	report("node-b", "proc-b", "127.0.0.1:19501", "127.0.0.1:19502", 1)
+	report("node-c", "proc-c", "127.0.0.1:19601", "127.0.0.1:19602", 0)
+	grant := func(data, ctrl string) (bool, error) {
+		published := false
+		err := r.m.admitWorkspacePublication(authority.AssignmentAsk{VolumeID: "v", ReplicaID: "r1", DataAddr: data, CtrlAddr: ctrl, Intent: authority.IntentBind},
+			func() error { published = true; return nil })
+		return published, err
+	}
+	if published, err := grant("127.0.0.1:19601", "127.0.0.1:19602"); err == nil || published || !strings.Contains(err.Error(), "binary_too_old") {
+		t.Fatalf("the ask at node-c's endpoints (its process reads 0): err %v, published %v; want refused binary_too_old", err, published)
+	}
+	if published, err := grant("127.0.0.1:19701", "127.0.0.1:19702"); err == nil || published || !strings.Contains(err.Error(), "has not reported") {
+		t.Fatalf("the ask at endpoints no server reports: err %v, published %v; want no grant", err, published)
+	}
+	if published, err := grant("127.0.0.1:19501", "127.0.0.1:19502"); err != nil || !published {
+		t.Fatalf("the ask at node-b's endpoints (its process reads 1): err %v, published %v; want granted", err, published)
+	}
+}
