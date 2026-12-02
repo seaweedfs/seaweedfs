@@ -16,6 +16,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/mq_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/schema_pb"
+	"github.com/seaweedfs/seaweedfs/weed/util/log_buffer"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -246,5 +247,40 @@ func TestScanCancelledMidwayFails(t *testing.T) {
 	}})
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("a cancelled scan returned %d rows and %v, want the context's error", len(results), err)
+	}
+}
+
+// slowAfterFirst returns its first row only once the producer behind it has
+// finished, as a merge slower than its producer sees it.
+type slowAfterFirst struct {
+	*StreamingFlushedDataSource
+	rows int
+}
+
+func (s *slowAfterFirst) Next() (*HybridScanResult, error) {
+	result, err := s.StreamingFlushedDataSource.Next()
+	if s.rows++; s.rows == 1 {
+		for !s.finished.Load() {
+			time.Sleep(time.Millisecond)
+		}
+	}
+	return result, err
+}
+
+// A producer that fails after its last row and finishes before the merge
+// asks for more fails the merge: an error waiting is more to read.
+func TestMergeReturnsAnErrorPendingAfterTheLastRow(t *testing.T) {
+	_, hms := manyRowsTopic(t)
+	source := NewStreamingFlushedDataSource(context.Background(), hms, tablePartitionA, HybridScanOptions{Predicate: func(*schema_pb.RecordValue) bool { return true }})
+	failed := errors.New("volume unreachable")
+	source.mergedReadFn = func(start log_buffer.MessagePosition, stopTsNs int64, each log_buffer.EachLogEntryFuncType) (log_buffer.MessagePosition, bool, error) {
+		if _, err := each(tableMessage(t, 6)); err != nil {
+			return start, false, err
+		}
+		return start, false, failed
+	}
+	results, err := hms.streamingMerge([]StreamingDataSource{&slowAfterFirst{StreamingFlushedDataSource: source}}, 0)
+	if !errors.Is(err, failed) {
+		t.Fatalf("the merge returned %d rows and %v, want the producer's error", len(results), err)
 	}
 }

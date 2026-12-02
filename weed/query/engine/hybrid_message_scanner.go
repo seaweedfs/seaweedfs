@@ -1717,7 +1717,8 @@ func (s *StreamingFlushedDataSource) HasMore() bool {
 	if !s.started {
 		return true // Haven't started yet, so potentially has data
 	}
-	return !s.finished.Load() || len(s.resultChan) > 0
+	// an error the producer left is more to read: Next returns it
+	return !s.finished.Load() || len(s.resultChan) > 0 || len(s.errorChan) > 0
 }
 
 // Close stops the producer, which closes its channels itself as it exits.
