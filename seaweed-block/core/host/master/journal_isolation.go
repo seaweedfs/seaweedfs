@@ -13,8 +13,8 @@ import (
 
 // journalIsolation tracks nodes whose durable root shares the authority
 // store's file system. On one ext4 file system every fsync goes through one
-// jbd2 journal: a volume's WAL fsync storm delays the authority journal's
-// lease extensions, grants clamp to the durable horizon and leases run out.
+// jbd2 journal: a volume's WAL fsync storm delays every authority write
+// (grants, moves, revocations) behind it.
 //
 // The colocated set is the latest heartbeat fact per server (memory only): a
 // node that moves its durable root off the store's file system leaves the set
@@ -189,38 +189,19 @@ func ValidateControlListen(flag, addr string) error {
 	return fmt.Errorf("--%s %q is not a loopback address: an unauthenticated listener stays on loopback", flag, addr)
 }
 
-// WorkspaceLeaseStatus is the GET /status/workspace-lease body.
+// WorkspaceLeaseStatus is the GET /status/workspace-lease body: the
+// journal-isolation counters. (The lease horizon's headroom, clamp and
+// extension-write counters are gone with the horizon: renewals write
+// nothing.)
 type WorkspaceLeaseStatus struct {
-	ColocatedNodes         int    `json:"colocated_nodes"`
-	HeadroomAlarms         uint64 `json:"headroom_alarms"`
-	ClampsTotal            uint64 `json:"clamps_total"`
-	ClampsLastMinute       uint64 `json:"clamps_last_minute"`
-	MinHeadroomMS          int64  `json:"min_headroom_ms"` // -1: no grant observed yet
-	StrictJournalIsolation bool   `json:"strict_journal_isolation"`
-	// Lease extension store write latency, the earliest lag signal.
-	ExtensionWriteLastMS          int64 `json:"extension_write_last_ms"`            // -1: no extension write yet
-	ExtensionWriteMaxLastMinuteMS int64 `json:"extension_write_max_last_minute_ms"` // -1: none in the last minute
+	ColocatedNodes         int  `json:"colocated_nodes"`
+	StrictJournalIsolation bool `json:"strict_journal_isolation"`
 }
 
-// WorkspaceLeaseStatus returns the journal-isolation and lease headroom
-// counters served by the status endpoint.
+// WorkspaceLeaseStatus returns the journal-isolation counters served by the
+// status endpoint.
 func (h *Host) WorkspaceLeaseStatus() WorkspaceLeaseStatus {
-	st := WorkspaceLeaseStatus{ColocatedNodes: h.journal.count(), MinHeadroomMS: -1, StrictJournalIsolation: h.cfg.StrictJournalIsolation,
-		ExtensionWriteLastMS: -1, ExtensionWriteMaxLastMinuteMS: -1}
-	if p := h.Publisher(); p != nil {
-		s := p.WorkspaceLeaseStats()
-		st.HeadroomAlarms, st.ClampsTotal, st.ClampsLastMinute = s.HeadroomAlarms, s.ClampsTotal, s.ClampsLastMinute
-		if s.MinHeadroomObserved {
-			st.MinHeadroomMS = s.MinHeadroom.Milliseconds()
-		}
-		if s.ExtensionWriteObserved {
-			st.ExtensionWriteLastMS = s.ExtensionWriteLast.Milliseconds()
-		}
-		if s.ExtensionWriteInLastMinute {
-			st.ExtensionWriteMaxLastMinuteMS = s.ExtensionWriteMaxLastMinute.Milliseconds()
-		}
-	}
-	return st
+	return WorkspaceLeaseStatus{ColocatedNodes: h.journal.count(), StrictJournalIsolation: h.cfg.StrictJournalIsolation}
 }
 
 func (h *Host) statusHandler() http.Handler {
