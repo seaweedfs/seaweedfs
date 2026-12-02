@@ -45,8 +45,18 @@ def run(names, *streams, status=None):
         return r.returncode, r.stdout + r.stderr
 
 
+NG = 'TestA\nTestB  # nongating=#920\n'
+
 CASES = [
     # (name, want exit, names file, streams)
+    ('a non-gating test that passed', 0, NG, [ran('TestA') + ran('TestB')]),
+    ('a non-gating test that failed does not fail the run', 0, NG, [ran('TestA') + ran('TestB', 'fail')]),
+    ('a non-gating failure, then its process failed: still its own', 0, NG,
+     [ran('TestA'), ran('TestB', 'fail') + [ev('fail')]]),
+    ('a gating test still fails the run beside a non-gating one', 1, NG, [ran('TestA', 'fail') + ran('TestB')]),
+    ('a process failure after a gating test still fails the run', 1, NG, [ran('TestA') + [ev('fail')], ran('TestB')]),
+    ('a non-gating test that never ran fails (not run is not reported)', 1, NG, [ran('TestA')]),
+    ('nongating without an issue is refused', 2, 'TestA\nTestB  # nongating\n', [ran('TestA') + ran('TestB')]),
     ('every named test passed', 0, 'TestA\nTestB  # a comment\n', [ran('TestA') + ran('TestB')]),
     ('passes spread over two streams', 0, 'TestA\nTestB\n', [ran('TestA'), ran('TestB')]),
     ('an unnamed test may fail', 0, 'TestA\n', [ran('TestA') + ran('TestOther', 'fail')]),
