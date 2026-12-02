@@ -51,6 +51,7 @@ func withTableBucket(t *testing.T, b *MessageQueueBroker) *testTables {
 	}
 	tables.Server = icebergcatalog.NewServer(tables.client, nil)
 	b.topicTables = tables.Server
+	b.tableFilers = tables.client
 	return tables
 }
 
@@ -374,5 +375,33 @@ func TestTopicTableFilersPassTheCatalogsAnswer(t *testing.T) {
 	unreachable := status.Error(codes.Unavailable, "filer down")
 	if err := filers.WithFilerClient(false, func(filer_pb.SeaweedFilerClient) error { return unreachable }); err == nil || isNoSuchTable(err) {
 		t.Fatalf("got %v, want the filer failure", err)
+	}
+}
+
+// A table whose policy hides it from the broker still holds the topic's
+// history, so the topic does not leave it.
+func TestTopicCannotLeaveATableItsPolicyHides(t *testing.T) {
+	f, b := newBalancer(t, "127.0.0.1:18888")
+	tables := withTableBucket(t, b)
+	events := testTopicTable(t, "events")
+	if _, err := configureTopic(t, b, &mq_pb.ConfigureTopicRequest{MessageRecordType: testRecordType, Table: events}); err != nil {
+		t.Fatal(err)
+	}
+	tables.appendSnapshot(t, "events")
+	deny := `{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Principal":"*","Action":"s3tables:*","Resource":"*"}]}`
+	if err := tables.admin.Execute(t.Context(), tables.client, "PutTablePolicy", &s3tables.PutTablePolicyRequest{
+		TableBucketARN: testTableBucketARN(t), Namespace: []string{testTableNamespace}, Name: "events", ResourcePolicy: deny,
+	}, nil, ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := tables.LoadTable(t.Context(), testTableBucket, []string{testTableNamespace}, "events", ""); !isNoSuchTable(err) {
+		t.Fatalf("load under a denying policy: %v, want it hidden as NoSuchTable", err)
+	}
+
+	if _, err := configureTopic(t, b, &mq_pb.ConfigureTopicRequest{MessageRecordType: testRecordType, Table: &mq_pb.TopicTable{}}); status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("got %v, want FailedPrecondition", err)
+	}
+	if !proto.Equal(f.topicConf(t).Table, events) {
+		t.Fatalf("stored %v", f.topicConf(t).Table)
 	}
 }

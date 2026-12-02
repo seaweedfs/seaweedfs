@@ -81,8 +81,9 @@ type MessageQueueBroker struct {
 	// orders read-modify-writes of topic.conf, all of which run on the balancer
 	topicConfLock topicConfMutex
 	fca           *filer_client.FilerClientAccessor
-	// the Iceberg catalog of the table buckets topic tables live in
+	// the Iceberg catalog of the table buckets topic tables live in, and the filers it reads
 	topicTables *icebergcatalog.Server
+	tableFilers icebergcatalog.FilerClient
 	// Unified topic cache for both existence and configuration
 	// Caches topic config (positive: conf != nil) and non-existence (negative: conf == nil)
 	// Eliminates 60% CPU overhead from repeated filer reads and JSON unmarshaling
@@ -134,7 +135,8 @@ func NewMessageBroker(option *MessageQueueBrokerOption, grpcDialOption grpc.Dial
 		},
 	}
 	mqBroker.fca = fca
-	mqBroker.topicTables = icebergcatalog.NewServer(topicTableFilers{fca}, nil)
+	mqBroker.tableFilers = topicTableFilers{fca}
+	mqBroker.topicTables = icebergcatalog.NewServer(mqBroker.tableFilers, nil)
 	subCoordinator.FilerClientAccessor = fca
 
 	mqBroker.MasterClient.SetOnPeerUpdateFn(mqBroker.OnBrokerUpdate)

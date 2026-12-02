@@ -129,6 +129,17 @@ func (b *MessageQueueBroker) releaseTopicTable(ctx context.Context, t topic.Topi
 	_, metadata, err := b.topicTables.LoadTable(ctx, bucket, []string{tt.Namespace}, tt.Name, "")
 	var tableErr *s3tables.S3TablesError
 	if errors.As(err, &tableErr) && (tableErr.Type == s3tables.ErrCodeNoSuchTable || tableErr.Type == s3tables.ErrCodeNoSuchNamespace || tableErr.Type == s3tables.ErrCodeNoSuchBucket) {
+		// a policy denying GetTable also answers NoSuchTable, so absence is confirmed past it
+		var registered bool
+		if lookupErr := b.tableFilers.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) (err error) {
+			registered, err = s3tables.TableRegistered(ctx, client, bucket, tt.Namespace, tt.Name)
+			return err
+		}); lookupErr != nil {
+			return status.Errorf(codes.FailedPrecondition, "check table %s.%s in table bucket %s before leaving it: %v", tt.Namespace, tt.Name, bucket, lookupErr)
+		}
+		if registered {
+			return status.Errorf(codes.FailedPrecondition, "table %s.%s in table bucket %s exists but its policy keeps the broker from reading it, so topic %s cannot leave it", tt.Namespace, tt.Name, bucket, t)
+		}
 		return nil
 	}
 	if err != nil {

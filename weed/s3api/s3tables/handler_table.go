@@ -1396,6 +1396,20 @@ func (h *S3TablesHandler) readTableMetadata(ctx context.Context, client filer_pb
 // entry-type check already treat kind mismatches, and so is a record its
 // create has not finished writing. A directory without the record is no table
 // either, and reports the same absence.
+// TableRegistered reports whether a table is registered under the name, as
+// GetTable finds it but before any policy hides it from the caller.
+func TableRegistered(ctx context.Context, client filer_pb.SeaweedFilerClient, bucketName, namespace, tableName string) (bool, error) {
+	dir, name := splitPath(GetTablePath(bucketName, namespace, tableName))
+	resp, err := filer_pb.LookupEntry(ctx, client, &filer_pb.LookupDirectoryEntryRequest{Directory: dir, Name: name})
+	if err == nil {
+		_, err = tableMetadata(resp.Entry)
+	}
+	if errors.Is(err, filer_pb.ErrNotFound) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
 func tableMetadata(entry *filer_pb.Entry) ([]byte, error) {
 	if EntryType(entry.Extended) == EntryTypeView || isUnfinishedCreate(entry.Extended) {
 		return nil, filer_pb.ErrNotFound
