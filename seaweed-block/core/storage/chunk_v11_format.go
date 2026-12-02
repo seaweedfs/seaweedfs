@@ -52,8 +52,10 @@ var ErrFormatLevelBehindStore = errors.New("storage: format_level_behind_store: 
 // layer sets the write format and its format level once at attach, before
 // any HEAD write (a layer on the v1.0 format writes a v1.0 HEAD, one on v1.1
 // a v1.1 HEAD; the level is what the HEAD write guard checks), and asks
-// whether the HEAD it read at attach is already version 1.
+// whether the HEAD it read at attach is already version 1. SetHeadFormat
+// reports whether the remote takes the format: a wrapper over a remote that
+// cannot write a v1.1 HEAD answers false, and a v1.1 attach then refuses.
 type ChunkHeadFormatter interface {
-	SetHeadFormat(v11 bool, level uint8)
+	SetHeadFormat(v11 bool, level uint8) bool
 	HeadV11() bool
 }

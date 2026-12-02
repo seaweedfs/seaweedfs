@@ -957,9 +957,10 @@ func (l *LayoutRemote) writeRootLocked(ctx context.Context, next map[uint64]layo
 // decides whether this remote's commits write a v1.1 HEAD (version 1, the
 // manifest sizes), and its format level is what each commit's HEAD write
 // runs at (layout.WithFormatLevel). Set once at attach, before any commit.
-func (l *LayoutRemote) SetHeadFormat(v11 bool, level uint8) {
+func (l *LayoutRemote) SetHeadFormat(v11 bool, level uint8) bool {
 	l.headV11.Store(v11)
 	l.headLevel.Store(uint32(level))
+	return true
 }
 
 // atFormatLevel is ctx carrying this remote's format level for a HEAD write.

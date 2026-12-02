@@ -5,10 +5,11 @@ import (
 	"testing"
 )
 
-func (f *fakeChunkRemote) SetHeadFormat(v11 bool, _ uint8) {
+func (f *fakeChunkRemote) SetHeadFormat(v11 bool, _ uint8) bool {
 	f.mu.Lock()
 	f.writeV11 = v11
 	f.mu.Unlock()
+	return true
 }
 
 func (f *fakeChunkRemote) HeadV11() bool {
@@ -253,5 +254,34 @@ func TestALevelOneCrashBeforeTheFirstCutReattachesAsV11(t *testing.T) {
 	}
 	if !f.HeadV11() {
 		t.Fatal("the first cut after the reattach wrote a version-0 HEAD")
+	}
+}
+
+// decliningRemote advertises the HEAD format but does not take it (a
+// wrapper over a remote without it): SetHeadFormat answers false.
+type decliningRemote struct{ *fakeChunkRemote }
+
+func (decliningRemote) SetHeadFormat(bool, uint8) bool { return false }
+
+// A v1.1 attach whose remote advertises the HEAD format but declines it is
+// refused before anything local is written: the store stays unmarked, the
+// remote sees no write. Its capable twin attaches and upgrades.
+func TestAV11AttachRefusesARemoteThatDeclinesTheHeadFormat(t *testing.T) {
+	v10Only(t)
+	withoutUpgradePass(t)
+	s, _, f := uncleanUpgradeStore(t)
+	cfg := ctConfig(2)
+	cfg.Bitmap = nil
+	cfg.FormatLevel = 1
+	before := f.stats()
+	if _, err := attachChunkLayer(s, decliningRemote{f}, cfg); !errors.Is(err, ErrHeadFormatUnsupported) {
+		t.Fatalf("level 1 over a remote that declines the HEAD format: %v, want head_format_unsupported", err)
+	}
+	if after := f.stats(); storeMarked(t, s) || after.cas != before.cas || after.puts != before.puts {
+		t.Fatalf("the refused attach wrote: marked %v, CAS %d->%d, puts %d->%d", storeMarked(t, s), before.cas, after.cas, before.puts, after.puts)
+	}
+	l, err := levelAttach(t, s, f, 1) // the capable twin
+	if err != nil || !l.v11 || !storeMarked(t, s) {
+		t.Fatalf("level 1 over a capable remote: %v; want upgraded", err)
 	}
 }

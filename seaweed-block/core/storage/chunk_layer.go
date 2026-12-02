@@ -373,12 +373,13 @@ func attachChunkLayerImpl(s *WALStore, remote chunkRemote, cfg chunkLayerConfig)
 			log.Printf("level=WARN storage: chunk layer attach: format_level_behind_volume: assigned format level 0, HEAD is on v1.1; served as v1.1")
 		}
 	}
-	if l.v11 && formatter == nil {
+	// Once the format is known, before anything local is written: a v1.1
+	// attach over a remote that does not take the HEAD format (none, or a
+	// wrapper over one) is refused with nothing written.
+	accepted := formatter != nil && formatter.SetHeadFormat(l.v11, attachLevel(cfg.FormatLevel))
+	if l.v11 && !accepted {
 		l.cancel()
 		return nil, ErrHeadFormatUnsupported
-	}
-	if formatter != nil {
-		formatter.SetHeadFormat(l.v11, attachLevel(cfg.FormatLevel)) // once the format is known: a refused attach set nothing
 	}
 	l.remoteLSN = head.RemoteLSN
 	// A HEAD that already belongs to a newer epoch or a competing holder is

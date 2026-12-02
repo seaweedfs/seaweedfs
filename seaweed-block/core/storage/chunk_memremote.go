@@ -29,10 +29,11 @@ type MemChunkRemote struct {
 }
 
 // SetHeadFormat is ChunkHeadFormatter: the HEAD format its CASes write.
-func (m *MemChunkRemote) SetHeadFormat(v11 bool, _ uint8) {
+func (m *MemChunkRemote) SetHeadFormat(v11 bool, _ uint8) bool {
 	m.mu.Lock()
 	m.writeV11 = v11
 	m.mu.Unlock()
+	return true
 }
 
 // HeadV11 is ChunkHeadFormatter: whether its HEAD is version 1.

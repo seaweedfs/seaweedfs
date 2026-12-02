@@ -634,13 +634,13 @@ func attachFormatLevel(assigned uint32) uint8 {
 	return 0
 }
 
-// SetHeadFormat forwards the attaching layer's HEAD format to the
-// remote it wraps (storage.ChunkHeadFormatter), so the wrapper never hides
-// it: a remote that does not take it writes as it always did.
-func (r *closeBoundRemote) SetHeadFormat(v11 bool, level uint8) {
-	if f, ok := r.ChunkRemote.(storage.ChunkHeadFormatter); ok {
-		f.SetHeadFormat(v11, level)
-	}
+// SetHeadFormat forwards the attaching layer's HEAD format to the remote it
+// wraps (storage.ChunkHeadFormatter) and reports whether that remote took
+// it: over a remote without the HEAD format it answers false, so a v1.1
+// attach refuses instead of upgrading behind a remote that writes v1.0.
+func (r *closeBoundRemote) SetHeadFormat(v11 bool, level uint8) bool {
+	f, ok := r.ChunkRemote.(storage.ChunkHeadFormatter)
+	return ok && f.SetHeadFormat(v11, level)
 }
 
 // HeadV11 forwards the wrapped remote's answer; a remote that cannot tell

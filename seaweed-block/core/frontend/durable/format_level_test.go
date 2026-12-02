@@ -14,8 +14,9 @@ type recordingFormatter struct {
 	v11    bool
 }
 
-func (r *recordingFormatter) SetHeadFormat(v11 bool, level uint8) {
+func (r *recordingFormatter) SetHeadFormat(v11 bool, level uint8) bool {
 	r.set, r.levels = append(r.set, v11), append(r.levels, level)
+	return true
 }
 func (r *recordingFormatter) HeadV11() bool { return r.v11 }
 
@@ -31,7 +32,9 @@ func TestTheWrappedRemoteForwardsTheHeadFormatBothWays(t *testing.T) {
 	if !ok {
 		t.Fatal("the wrapped remote is no ChunkHeadFormatter")
 	}
-	f.SetHeadFormat(true, 1)
+	if !f.SetHeadFormat(true, 1) {
+		t.Fatal("the wrapper over a capable remote did not accept the HEAD format")
+	}
 	if len(inner.set) != 1 || !inner.set[0] || inner.levels[0] != 1 {
 		t.Fatalf("the selected HEAD format did not reach the wrapped remote: %v at levels %v", inner.set, inner.levels)
 	}
@@ -44,7 +47,9 @@ func TestTheWrappedRemoteForwardsTheHeadFormatBothWays(t *testing.T) {
 	}
 	plain := storage.ChunkRemote(&layoutBoundRemote{closeBoundRemote: &closeBoundRemote{ChunkRemote: struct{ storage.ChunkRemote }{}, done: context.Background()}})
 	pf := plain.(storage.ChunkHeadFormatter)
-	pf.SetHeadFormat(true, 1) // nothing to forward to: a no-op
+	if pf.SetHeadFormat(true, 1) { // nothing to forward to
+		t.Fatal("the wrapper over a remote without the HEAD format accepted it: a v1.1 attach would upgrade behind a v1.0 writer")
+	}
 	if pf.HeadV11() {
 		t.Fatal("a wrapper over a remote without the HEAD format reported a version-1 HEAD")
 	}
