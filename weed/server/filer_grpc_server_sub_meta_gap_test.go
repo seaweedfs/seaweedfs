@@ -679,10 +679,6 @@ func TestRingServesCursor(t *testing.T) {
 // it meets, however much later, look older than maxGapStall: the park gives up
 // at once and skips events a peer would have flushed within the minute.
 func TestGapPassEndsTheStallWhenMemoryServesTheCursor(t *testing.T) {
-	prevMaxGapStall := maxGapStall
-	maxGapStall = 50 * time.Millisecond
-	defer func() { maxGapStall = prevMaxGapStall }()
-
 	crossings := func() float64 {
 		m := &dto.Metric{}
 		if err := stats.FilerSubscribeUnprovenGapCrossings.WithLabelValues("aggregated").Write(m); err != nil {
@@ -720,6 +716,7 @@ func TestGapPassEndsTheStallWhenMemoryServesTheCursor(t *testing.T) {
 	if p.gapStall.stalledFor() == 0 {
 		t.Fatal("precondition: the park did not start the stall clock")
 	}
+	p.gapStall.since = time.Now().Add(-2 * maxGapStall)
 
 	// 2. Data arrived and the ring serves the cursor: the read goes on.
 	earliest = time.Unix(0, now-int64(time.Second))
@@ -734,7 +731,6 @@ func TestGapPassEndsTheStallWhenMemoryServesTheCursor(t *testing.T) {
 	// 3. Much later the ring evicts past the cursor, into a range no peer has
 	// flushed yet. That gap has only just opened: the subscriber must wait for
 	// it, not skip it.
-	time.Sleep(2 * maxGapStall)
 	evicted = now + int64(3*time.Second)
 	earliest = time.Unix(0, evicted+1)
 	p.gapChan = signalled()
