@@ -3,6 +3,7 @@ package storage
 import (
 	"bytes"
 	"context"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -125,6 +126,165 @@ func TestWALStoreAdmissionFIFOOrdersRealAppends(t *testing.T) {
 			if b, err := s.Read(uint32(i)); err != nil || !bytes.Equal(b, blk(byte(i+1))) {
 				t.Fatalf("readback%d: %v", i, err)
 			}
+		}
+	})
+}
+
+// An older command returns for its second batch while a younger command is
+// already waiting on hard WAL pressure. Reclaim must serve the older batch first.
+func TestWALHoldOlderBatchReentersBeforeYoungerPressureWaiter(t *testing.T) {
+	for _, legacy := range []bool{false, true} {
+		t.Run(map[bool]string{false: "hold", true: "legacy"}[legacy], func(t *testing.T) {
+			s := admissionPressureV3(t, 14)
+			synctest.Test(t, func(t *testing.T) {
+				older, cancelOld := WithWALWriteHold(context.Background(), s, time.Now(), 25*time.Second, false)
+				if legacy {
+					older = WithWALWriteArrival(context.Background(), s, time.Now())
+				}
+				defer cancelOld()
+				defer FinishWALWriteHold(older, nil)
+				first, err := s.WriteContext(older, 16, blk(16))
+				if err != nil {
+					t.Fatal(err)
+				}
+				time.Sleep(time.Millisecond)
+				younger, cancelYoung := WithWALWriteHold(context.Background(), s, time.Now(), 25*time.Second, false)
+				if legacy {
+					younger = WithWALWriteArrival(context.Background(), s, time.Now())
+				}
+				defer cancelYoung()
+				defer FinishWALWriteHold(younger, nil)
+				type result struct {
+					lsn uint64
+					err error
+				}
+				youngDone, oldDone := make(chan result, 1), make(chan result, 1)
+				go func() { l, e := s.WriteContext(younger, 18, blk(18)); youngDone <- result{l, e} }()
+				synctest.Wait()
+				go func() { l, e := s.WriteContext(older, 17, blk(17)); oldDone <- result{l, e} }()
+				synctest.Wait()
+				if err := s.flusher.flushOnce(); err != nil {
+					t.Fatal(err)
+				}
+				synctest.Wait()
+				old, young := <-oldDone, <-youngDone
+				if old.err != nil || young.err != nil || old.lsn != first+1 || young.lsn != first+2 {
+					t.Fatalf("older multi-batch command was passed: first=%d older=%+v younger=%+v", first, old, young)
+				}
+				for _, i := range []uint32{16, 17, 18} {
+					got, e := s.Read(i)
+					if e != nil || !bytes.Equal(got, blk(byte(i))) {
+						t.Fatalf("readback %d: %v", i, e)
+					}
+				}
+			})
+		})
+	}
+}
+
+func TestWALHoldLargeWriteBatchesKeepCommandArrivalUnderPressure(t *testing.T) {
+	s, err := createMappedWALStoreV3ForTest(filepath.Join(t.TempDir(), "volume"), 512, 4096, 1<<20, WModeStrict, 16)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	s.DisableAutoFlushForRecoveryTest()
+	for i := 0; i < 224; i++ {
+		if _, err := s.Write(uint32(i), blk(byte(i))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	synctest.Test(t, func(t *testing.T) {
+		older, cancelOld := WithWALWriteHold(context.Background(), s, time.Now(), 25*time.Second, false)
+		defer cancelOld()
+		defer FinishWALWriteHold(older, nil)
+		blocks := make([][]byte, 16)
+		for i := range blocks {
+			blocks[i] = blk(byte(i + 1))
+		}
+		first, err := s.WriteBatchContext(older, 256, blocks)
+		if err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(time.Millisecond)
+		younger, cancelYoung := WithWALWriteHold(context.Background(), s, time.Now(), 25*time.Second, false)
+		defer cancelYoung()
+		defer FinishWALWriteHold(younger, nil)
+		type answer struct {
+			lsn uint64
+			err error
+		}
+		youngDone, oldDone := make(chan answer, 1), make(chan answer, 1)
+		go func() { l, e := s.WriteContext(younger, 300, blk(99)); youngDone <- answer{l, e} }()
+		synctest.Wait()
+		go func() {
+			ls, e := s.WriteBatchContext(older, 272, blocks)
+			var last uint64
+			if len(ls) > 0 {
+				last = ls[len(ls)-1]
+			}
+			oldDone <- answer{last, e}
+		}()
+		synctest.Wait()
+		if s.NextLSN() != first[len(first)-1]+1 {
+			t.Fatal("pressure wait did not retain both commands")
+		}
+		if err := s.flusher.flushOnce(); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		old, young := <-oldDone, <-youngDone
+		if old.err != nil || young.err != nil || old.lsn != first[len(first)-1]+16 || young.lsn != old.lsn+1 {
+			t.Fatalf("large write overtaken: first=%v old=%+v young=%+v", first, old, young)
+		}
+		for i := 0; i < 32; i++ {
+			got, e := s.Read(uint32(256 + i))
+			if e != nil || !bytes.Equal(got, blocks[i%16]) {
+				t.Fatalf("large readback %d: %v", i, e)
+			}
+		}
+	})
+}
+
+func TestWALAdmissionResamplesAfterOlderBatchChangesHead(t *testing.T) {
+	s := admissionPressureV3(t, 0)
+	synctest.Test(t, func(t *testing.T) {
+		older, co := WithWALWriteHold(context.Background(), s, time.Now(), 25*time.Second, false)
+		defer co()
+		time.Sleep(time.Millisecond)
+		younger, cy := WithWALWriteHold(context.Background(), s, time.Now(), 25*time.Second, false)
+		defer cy()
+		sampled, resume := make(chan struct{}), make(chan struct{})
+		var once sync.Once
+		release := func() { once.Do(func() { close(resume) }) }
+		defer func() { release(); synctest.Wait() }()
+		var samples atomic.Int32
+		done := make(chan error, 1)
+		go func() {
+			err := s.admission.acquireContext(younger, time.Minute, func() (float64, error) {
+				if samples.Add(1) == 1 {
+					close(sampled)
+					<-resume
+				}
+				return 0, nil
+			})
+			if err == nil {
+				s.admission.Release()
+			}
+			done <- err
+		}()
+		<-sampled
+		if err := s.admission.acquireContext(older, time.Minute, func() (float64, error) { return 0, nil }); err != nil {
+			t.Fatal(err)
+		}
+		s.admission.Release()
+		release()
+		synctest.Wait()
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+		if samples.Load() < 2 {
+			t.Fatal("capacity granted from a sample predating an intervening append")
 		}
 	})
 }

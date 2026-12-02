@@ -13,6 +13,37 @@ var (
 	ErrWALHoldCap        = fmt.Errorf("storage: wal_hold_cap: %w", ErrWALPressureTimeout)
 )
 
+type walWriteArrivalKey struct{}
+type walWriteArrival struct {
+	store   *WALStore
+	arrival time.Time
+	order   uint64
+}
+
+// WithWALWriteArrival preserves command ordering across sequential store calls,
+// independently of the transport's pressure timeout policy. It takes no ticket.
+func WithWALWriteArrival(ctx context.Context, s *WALStore, arrival time.Time) context.Context {
+	if v, _ := ctx.Value(walWriteArrivalKey{}).(*walWriteArrival); v != nil && v.store == s {
+		return ctx
+	}
+	if arrival.IsZero() {
+		arrival = time.Now()
+	}
+	var order uint64
+	if s.admission != nil {
+		order = s.admission.newCommandOrder()
+	}
+	return context.WithValue(ctx, walWriteArrivalKey{}, &walWriteArrival{store: s, arrival: arrival, order: order})
+}
+
+func admissionArrival(ctx context.Context, a *walAdmission) *walWriteArrival {
+	v, _ := ctx.Value(walWriteArrivalKey{}).(*walWriteArrival)
+	if v != nil && v.store.admission == a {
+		return v
+	}
+	return nil
+}
+
 type walWriteHoldKey struct{}
 
 // A command owns this state across its sequential store batches. Only the
@@ -40,9 +71,8 @@ func WithWALWriteHold(ctx context.Context, s *WALStore, arrival time.Time, maxHo
 	if h, _ := ctx.Value(walWriteHoldKey{}).(*walWriteHold); h != nil {
 		return ctx, func() {}
 	}
-	if arrival.IsZero() {
-		arrival = time.Now()
-	}
+	ctx = WithWALWriteArrival(ctx, s, arrival)
+	arrival = admissionArrival(ctx, s.admission).arrival
 	h := &walWriteHold{store: s, arrival: arrival, maxHold: maxHold, final: final}
 	h.window = newWALHoldWindow(arrival, time.Now(), maxHold)
 	if final {

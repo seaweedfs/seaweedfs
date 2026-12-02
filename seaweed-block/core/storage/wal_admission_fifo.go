@@ -10,22 +10,80 @@ import (
 // the oldest writer's capacity even if semaphore grants were in FIFO order.
 type walAdmissionTicket struct {
 	prev, next *walAdmissionTicket
-	ready      chan struct{}
+	arrival    time.Time
+	order      uint64
 }
 
-func (a *walAdmission) enqueueTicket() *walAdmissionTicket {
-	t := &walAdmissionTicket{ready: make(chan struct{})}
+func (a *walAdmission) newCommandOrder() uint64 {
 	a.queueMu.Lock()
-	t.prev = a.last
-	if a.last != nil {
-		a.last.next = t
+	defer a.queueMu.Unlock()
+	a.nextOrder++
+	return a.nextOrder
+}
+
+// Pending batches retain their command arrival order. An append that already
+// owns capacity remains pinned at the head until its store call returns.
+func (a *walAdmission) enqueueTicket(arrival *walWriteArrival) *walAdmissionTicket {
+	a.queueMu.Lock()
+	defer a.queueMu.Unlock()
+	t := &walAdmissionTicket{arrival: time.Now()}
+	if arrival != nil {
+		t.arrival, t.order = arrival.arrival, arrival.order
 	} else {
-		a.first = t
-		close(t.ready)
+		a.nextOrder++
+		t.order = a.nextOrder
 	}
-	a.last = t
-	a.queueMu.Unlock()
+	priorFirst := a.first
+	before := a.last
+	for before != nil && before != a.active && (t.arrival.Before(before.arrival) || (t.arrival.Equal(before.arrival) && t.order < before.order)) {
+		before = before.prev
+	}
+	t.prev = before
+	if before == nil {
+		t.next = a.first
+		a.first = t
+	} else {
+		t.next = before.next
+		before.next = t
+	}
+	if t.next != nil {
+		t.next.prev = t
+	} else {
+		a.last = t
+	}
+	if a.first != priorFirst {
+		a.notifyHeadLocked()
+	}
 	return t
+}
+
+func (a *walAdmission) notifyHeadLocked() {
+	a.headVersion++
+	if a.changed != nil {
+		close(a.changed)
+	}
+	a.changed = make(chan struct{})
+}
+
+func (a *walAdmission) headState(t *walAdmissionTicket) (bool, <-chan struct{}, uint64) {
+	a.queueMu.Lock()
+	defer a.queueMu.Unlock()
+	return a.first == t, a.changed, a.headVersion
+}
+
+func (a *walAdmission) tryGrantTicket(t *walAdmissionTicket, version uint64) bool {
+	a.queueMu.Lock()
+	defer a.queueMu.Unlock()
+	if a.first != t || a.active != nil || a.headVersion != version {
+		return false
+	}
+	select {
+	case a.sem <- struct{}{}:
+		a.active = t
+		return true
+	default:
+		return false
+	}
 }
 
 func (a *walAdmission) removeTicket(t *walAdmissionTicket) {
@@ -39,9 +97,7 @@ func (a *walAdmission) unlinkTicketLocked(t *walAdmissionTicket) {
 		t.prev.next = t.next
 	} else {
 		a.first = t.next
-		if a.first != nil {
-			close(a.first.ready)
-		}
+		a.notifyHeadLocked()
 	}
 	if t.next != nil {
 		t.next.prev = t.prev
@@ -66,15 +122,16 @@ func (a *walAdmission) waitForTicket(ctx context.Context, deadline *time.Timer, 
 				return err
 			}
 		}
-		select {
-		case <-t.ready:
+		first, changed, _ := a.headState(t)
+		if first {
 			if err := ctx.Err(); err != nil {
-				if fault := a.terminalFault(); fault != nil {
-					return fault
-				}
 				return a.commandWaitError(ctx, admissionContextError(err))
 			}
 			return nil
+		}
+		select {
+		case <-changed:
+			continue
 		case <-ctx.Done():
 			if fault := a.terminalFault(); fault != nil {
 				return fault

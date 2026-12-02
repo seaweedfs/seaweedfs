@@ -1313,10 +1313,11 @@ func expiredCommand(ctx context.Context) error {
 // WriteCommandContext is called at transport dispatch and again by direct
 // backend callers. The context carries one identity through all store batches.
 func (b *StorageBackend) WriteCommandContext(ctx context.Context, arrival time.Time) (context.Context, context.CancelFunc) {
-	if frontend.UsesLegacyWriteBudget(ctx) {
-		return frontend.WithWriteBudget(ctx, arrival)
-	}
 	if s, ok := b.storage.(*storage.WALStore); ok {
+		ctx = storage.WithWALWriteArrival(ctx, s, arrival)
+		if frontend.UsesLegacyWriteBudget(ctx) {
+			return frontend.WithWriteBudget(ctx, arrival)
+		}
 		cfg := b.walHold
 		if cfg == (frontend.WALHoldConfig{}) {
 			cfg = frontend.DefaultWALHoldConfig()
