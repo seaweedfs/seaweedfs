@@ -20,12 +20,6 @@ const DefaultFlatUpsertQuery = `INSERT INTO "%s" (path,directory,name,meta) VALU
 
 var _ = abstract_sql.SqlGenerator(&SqlGenPostgresFlat{})
 
-// tableIdent escapes a table name for the double quotes the statements put
-// around it.
-func tableIdent(tableName string) string {
-	return strings.ReplaceAll(tableName, `"`, `""`)
-}
-
 func flatPath(key abstract_sql.RowKey) string {
 	switch key.Directory {
 	case "":
