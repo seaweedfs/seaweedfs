@@ -65,7 +65,7 @@ type forwarderLock interface {
 type positionStore interface {
 	LoadConsumerGroupPosition(ctx context.Context, t topic.Topic, p topic.Partition, consumerGroup string) (*offset.ConsumerGroupPosition, error)
 	SaveConsumerGroupPosition(ctx context.Context, t topic.Topic, p topic.Partition, consumerGroup string, position *offset.ConsumerGroupPosition) error
-	ListConsumerGroupPositions(ctx context.Context, t topic.Topic, consumerGroup string) (map[string]*offset.ConsumerGroupPosition, error)
+	ListConsumerGroupPositions(ctx context.Context, t topic.Topic, consumerGroup string, skip func(dir string) bool) (map[string]*offset.ConsumerGroupPosition, error)
 }
 
 // Forwarder delivers each target's topic to the target's destination. Every
@@ -810,21 +810,25 @@ func (tf *targetForwarder) lookUp(ctx context.Context) (current, retired []*forw
 // while one is unsettled the new ranges wait. A range that answers a read with
 // nothing left past that offset, sealed and empty or already delivered, is settled.
 func (tf *targetForwarder) unsettledRanges(ctx context.Context, current, retired []*forwardPartition, settled map[string]bool) ([]string, error) {
+	var ringSize int32
+	offered := map[string]bool{}
+	for _, p := range append(append([]*forwardPartition(nil), current...), retired...) {
+		offered[topic.PartitionDir(tf.topic, p.partition)] = true
+		ringSize = p.partition.RingSize
+	}
 	listCtx, cancel := context.WithTimeout(ctx, forwardRPCTimeout)
 	defer cancel()
-	stored, err := tf.f.positions.ListConsumerGroupPositions(listCtx, tf.topic, ForwarderGroup)
+	// only the ranges not offered and not yet settled have their positions read
+	stored, err := tf.f.positions.ListConsumerGroupPositions(listCtx, tf.topic, ForwarderGroup, func(dir string) bool {
+		return offered[dir] || settled[dir]
+	})
 	if err != nil {
 		return nil, err
-	}
-	var ringSize int32
-	for _, p := range append(append([]*forwardPartition(nil), current...), retired...) {
-		delete(stored, topic.PartitionDir(tf.topic, p.partition))
-		ringSize = p.partition.RingSize
 	}
 	var unsettled []string
 	for dir, position := range stored {
 		partition, ok := partitionOfDir(dir, ringSize)
-		if !ok || settled[dir] {
+		if !ok {
 			continue
 		}
 		var next int64

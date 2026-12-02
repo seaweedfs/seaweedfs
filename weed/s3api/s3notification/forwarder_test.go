@@ -268,9 +268,9 @@ func (m *memoryPositions) SaveConsumerGroupPosition(ctx context.Context, t topic
 	return nil
 }
 
-// ListConsumerGroupPositions lists every partition directory, with what was
-// saved in it, and remembers the listing.
-func (m *memoryPositions) ListConsumerGroupPositions(ctx context.Context, t topic.Topic, group string) (map[string]*offset.ConsumerGroupPosition, error) {
+// ListConsumerGroupPositions lists every partition directory but those skip
+// reports, with what was saved in it, and remembers the directories loaded.
+func (m *memoryPositions) ListConsumerGroupPositions(ctx context.Context, t topic.Topic, group string, skip func(dir string) bool) (map[string]*offset.ConsumerGroupPosition, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.failLists > 0 {
@@ -279,6 +279,9 @@ func (m *memoryPositions) ListConsumerGroupPositions(ctx context.Context, t topi
 	}
 	positions := map[string]*offset.ConsumerGroupPosition{}
 	for key, p := range m.partitions {
+		if skip != nil && skip(topic.PartitionDir(t, p)) {
+			continue
+		}
 		positions[topic.PartitionDir(t, p)] = nil
 		if position, ok := m.positions[key]; ok {
 			positions[topic.PartitionDir(t, p)] = &position
@@ -783,6 +786,46 @@ func TestAnUnsealedGenerationHoldsTheRetiredOnesAfterIt(t *testing.T) {
 
 	s.broker.setSealed(5_000_000_123, true)
 	waitForRecords(t, s.hook, []string{"g1", "g2", "g3"})
+}
+
+// A lead reads the stored offset of a historical range once, until it finds it
+// settled, and never that of a range the topic offers, however often it looks.
+func TestALeadLoadsOnlyTheRangesItDoesNotKnow(t *testing.T) {
+	s := newForwarderSetup(t)
+	var historical []int64
+	for i := int64(1); i <= 10; i++ {
+		version := i * 1_000_000_000
+		s.broker.repartition(version, 2)
+		s.positions.addDirs(version, 2)
+		historical = append(historical, version)
+	}
+	s.broker.repartition(20_000_000_123, 4)
+	s.positions.addDirs(20_000_000_123, 4)
+	s.broker.appendRecords("a")
+
+	s.forwarder(t, "gw1").Sync(s.registry(t, "known"))
+	waitForRecords(t, s.hook, []string{"a"})
+	time.Sleep(10 * 20 * time.Millisecond)
+
+	s.positions.mu.Lock()
+	defer s.positions.mu.Unlock()
+	loads := map[string]int{}
+	for _, dir := range s.positions.listed {
+		loads[dir]++
+	}
+	current := topic.NewTopic(TopicNamespace, topicPrefix+"known")
+	for _, p := range generationPartitions(20_000_000_123, 4) {
+		if n := loads[topic.PartitionDir(current, topic.FromPbPartition(p))]; n != 0 {
+			t.Errorf("current range %v loaded %d times", p, n)
+		}
+	}
+	for _, version := range historical {
+		for _, p := range generationPartitions(version, 2) {
+			if n := loads[topic.PartitionDir(current, topic.FromPbPartition(p))]; n != 1 {
+				t.Errorf("settled range %v loaded %d times, want once", p, n)
+			}
+		}
+	}
 }
 
 // While the stored offsets cannot be listed, an older generation may still be

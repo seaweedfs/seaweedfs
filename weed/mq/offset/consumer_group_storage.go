@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"sync"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
@@ -17,6 +18,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/schema_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/util"
+	"golang.org/x/sync/errgroup"
 )
 
 // ErrStaleGeneration refuses a save fenced by a generation that another
@@ -247,8 +249,9 @@ func (f *FilerConsumerGroupOffsetStorage) LoadConsumerGroupPosition(ctx context.
 }
 
 // ListConsumerGroupPositions lists every partition directory of every generation
-// of t with consumerGroup's position in it, nil where the group stored none.
-func (f *FilerConsumerGroupOffsetStorage) ListConsumerGroupPositions(ctx context.Context, t topic.Topic, consumerGroup string) (map[string]*ConsumerGroupPosition, error) {
+// of t but those skip reports, with consumerGroup's position in it, nil where
+// the group stored none. Only the directories listed have their position read.
+func (f *FilerConsumerGroupOffsetStorage) ListConsumerGroupPositions(ctx context.Context, t topic.Topic, consumerGroup string, skip func(dir string) bool) (map[string]*ConsumerGroupPosition, error) {
 	var partitions []topic.Partition
 	err := f.filerClientAccessor.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
 		partitions = nil
@@ -282,20 +285,37 @@ func (f *FilerConsumerGroupOffsetStorage) ListConsumerGroupPositions(ctx context
 	if err != nil {
 		return nil, err
 	}
+	var mu sync.Mutex
 	positions := map[string]*ConsumerGroupPosition{}
+	loads, ctx := errgroup.WithContext(ctx)
+	loads.SetLimit(listPositionLoads)
 	for _, p := range partitions {
-		position, err := f.LoadConsumerGroupPosition(ctx, t, p, consumerGroup)
-		if errors.Is(err, filer_pb.ErrNotFound) {
-			positions[topic.PartitionDir(t, p)] = nil
+		dir := topic.PartitionDir(t, p)
+		if skip != nil && skip(dir) {
 			continue
 		}
-		if err != nil {
-			return nil, err
-		}
-		positions[topic.PartitionDir(t, p)] = position
+		loads.Go(func() error {
+			position, err := f.LoadConsumerGroupPosition(ctx, t, p, consumerGroup)
+			if errors.Is(err, filer_pb.ErrNotFound) {
+				position, err = nil, nil
+			}
+			if err != nil {
+				return err
+			}
+			mu.Lock()
+			positions[dir] = position
+			mu.Unlock()
+			return nil
+		})
+	}
+	if err := loads.Wait(); err != nil {
+		return nil, err
 	}
 	return positions, nil
 }
+
+// listPositionLoads bounds the position reads a listing has in flight.
+const listPositionLoads = 8
 
 // withPositionFiler runs fn against the filer owning routeKey when WriteOwner
 // is set, so a load sees what a fenced save there wrote, else any filer. With

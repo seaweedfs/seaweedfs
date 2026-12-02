@@ -30,11 +30,17 @@ type conditionalFiler struct {
 	// beforeWrite runs once, ahead of the next transaction, to model a
 	// concurrent writer landing between a save's read and its write.
 	beforeWrite func()
+	// looked counts the lookups of each path
+	looked map[string]int
 }
 
 func (f *conditionalFiler) LookupDirectoryEntry(ctx context.Context, req *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.looked == nil {
+		f.looked = map[string]int{}
+	}
+	f.looked[req.Directory+"/"+req.Name]++
 	entry, ok := f.entries[req.Directory+"/"+req.Name]
 	if !ok {
 		return nil, status.Error(codes.NotFound, filer_pb.ErrNotFound.Error())
@@ -135,7 +141,7 @@ func TestListConsumerGroupPositionsAcrossGenerations(t *testing.T) {
 	if err := s.SaveConsumerGroupPosition(context.Background(), fenceTopic, untouched, "other", &ConsumerGroupPosition{Type: "offset", Value: 40}); err != nil {
 		t.Fatal(err)
 	}
-	positions, err := s.ListConsumerGroupPositions(context.Background(), fenceTopic, "forwarder")
+	positions, err := s.ListConsumerGroupPositions(context.Background(), fenceTopic, "forwarder", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -148,6 +154,47 @@ func TestListConsumerGroupPositionsAcrossGenerations(t *testing.T) {
 	none, listed := positions[topic.PartitionDir(fenceTopic, untouched)]
 	if len(positions) != 3 || value(fencePartition) != 10 || value(later) != 20 || !listed || none != nil {
 		t.Fatalf("listed %v", positions)
+	}
+}
+
+// Of many historical partition directories, a listing reads the positions of
+// only those the caller does not already know about.
+func TestListConsumerGroupPositionsLoadsOnlyWhatIsNotSkipped(t *testing.T) {
+	f, s := newFencedStorage(t)
+	var unknown []string
+	for generation := int64(1); generation <= 40; generation++ {
+		p := topic.Partition{RingSize: 4096, RangeStart: 0, RangeStop: 4096, UnixTimeNs: generation * 1_000_000_000}
+		if err := s.SaveConsumerGroupPosition(context.Background(), fenceTopic, p, "forwarder", &ConsumerGroupPosition{Type: "offset", Value: generation}); err != nil {
+			t.Fatal(err)
+		}
+		if generation%20 == 0 {
+			unknown = append(unknown, topic.PartitionDir(fenceTopic, p))
+		}
+	}
+	f.mu.Lock()
+	f.looked = nil
+	f.mu.Unlock()
+
+	positions, err := s.ListConsumerGroupPositions(context.Background(), fenceTopic, "forwarder", func(dir string) bool {
+		return !slices.Contains(unknown, dir)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, second := positions[unknown[0]], positions[unknown[1]]
+	if len(positions) != 2 || first == nil || first.Value != 20 || second == nil || second.Value != 40 {
+		t.Fatalf("listed %v, want only %v", positions, unknown)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	loads := 0
+	for path, n := range f.looked {
+		if strings.HasSuffix(path, ".offset") {
+			loads += n
+		}
+	}
+	if loads != 2 {
+		t.Fatalf("%d position loads, want 2", loads)
 	}
 }
 
