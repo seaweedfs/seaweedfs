@@ -137,18 +137,22 @@ func TestFilerStoreConformance(t *testing.T, store filer.FilerStore) {
 	})
 
 	t.Run("transaction", func(t *testing.T) {
-		txCtx, err := store.BeginTransaction(ctx)
-		require.NoError(t, err)
+		begin := func() context.Context {
+			txCtx, err := store.BeginTransaction(ctx)
+			require.NoError(t, err)
+			t.Cleanup(func() { store.RollbackTransaction(txCtx) })
+			return txCtx
+		}
+		txCtx := begin()
 		require.NoError(t, store.InsertEntry(txCtx, file("/buckets/bkt1/rolledback", 1)))
 		require.NoError(t, store.RollbackTransaction(txCtx))
 		notFound(t, "/buckets/bkt1/rolledback")
 
-		txCtx, err = store.BeginTransaction(ctx)
-		require.NoError(t, err)
+		txCtx = begin()
 		require.NoError(t, store.InsertEntry(txCtx, file("/buckets/bkt1/committed", 1)))
 		require.NoError(t, store.KvPut(txCtx, []byte("tx-key"), []byte("tx-value")))
 		require.NoError(t, store.CommitTransaction(txCtx))
-		_, err = store.FindEntry(ctx, "/buckets/bkt1/committed")
+		_, err := store.FindEntry(ctx, "/buckets/bkt1/committed")
 		require.NoError(t, err)
 		v, err := store.KvGet(ctx, []byte("tx-key"))
 		require.NoError(t, err)
