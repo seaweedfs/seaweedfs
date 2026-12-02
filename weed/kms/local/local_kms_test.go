@@ -165,6 +165,25 @@ key_material = "` + keyA + `"
 	}
 }
 
+func TestLookupsCreateNoKeys(t *testing.T) {
+	lost := wrap(t, newProvider(t, jsonConfig(t, `{"enableOnDemandCreate": true}`)), "lost-key")
+	p := newProvider(t, jsonConfig(t, `{"enableOnDemandCreate": true}`)).(*LocalKMSProvider)
+	before := len(p.keys)
+
+	ctx := context.Background()
+	_, decryptErr := p.Decrypt(ctx, &kms.DecryptRequest{CiphertextBlob: lost.CiphertextBlob, EncryptionContext: testContext})
+	_, describeErr := p.DescribeKey(ctx, &kms.DescribeKeyRequest{KeyID: "unknown"})
+	_, keyIDErr := p.GetKeyID(ctx, "unknown")
+	for name, err := range map[string]error{"Decrypt": decryptErr, "DescribeKey": describeErr, "GetKeyID": keyIDErr} {
+		if !hasCode(err, kms.ErrCodeNotFoundException) {
+			t.Errorf("%s of an unknown key = %v, want NotFoundException", name, err)
+		}
+	}
+	if n := len(p.keys); n != before {
+		t.Errorf("lookups of unknown keys added %d keys", n-before)
+	}
+}
+
 type plainConfig struct{}
 
 func (plainConfig) GetString(string) string                  { return "" }
@@ -395,6 +414,22 @@ func TestOnDemandKeyIsNotReplaced(t *testing.T) {
 	}
 }
 
+func TestOnDemandAliasGetsAGeneratedKeyID(t *testing.T) {
+	p := newProvider(t, jsonConfig(t, `{"enableOnDemandCreate": true}`))
+	for created, other := range map[string]string{
+		"alias/bucket": "arn:aws:kms:local:000000000000:alias/bucket",
+		"arn:aws:kms:local:000000000000:alias/bucket-arn": "alias/bucket-arn",
+	} {
+		resp := wrap(t, p, created)
+		if strings.Contains(resp.KeyID, "bucket") {
+			t.Fatalf("%s created a key whose ID is taken from the alias: %s", created, resp.KeyID)
+		}
+		if got := wrap(t, p, other).KeyID; got != resp.KeyID {
+			t.Fatalf("%s names %s, want the key %s created, %s", other, got, created, resp.KeyID)
+		}
+	}
+}
+
 func TestCreateKeyAliases(t *testing.T) {
 	p := newProvider(t, jsonConfig(t, `{}`)).(*LocalKMSProvider)
 	created, err := p.CreateKey("test", []string{"arn:aws:kms:local:000000000000:alias/x"})
@@ -428,13 +463,22 @@ func TestCreateKeyWithIDTakesAnARN(t *testing.T) {
 }
 
 func TestKeyARNNamesNoAlias(t *testing.T) {
-	p := newProvider(t, jsonConfig(t, `{"keys": [{"key_id": "customer-a", "key_material": "KEY_A", "aliases": ["a"]}]}`))
-	_, err := p.GenerateDataKey(context.Background(), &kms.GenerateDataKeyRequest{
-		KeyID:   "arn:aws:kms:local:000000000000:key/alias/a",
-		KeySpec: kms.KeySpecAES256,
-	})
-	if !hasCode(err, kms.ErrCodeNotFoundException) {
-		t.Fatalf("GenerateDataKey of a key ARN spelling an alias = %v, want NotFoundException", err)
+	for _, cfg := range []string{
+		`{"keys": [{"key_id": "customer-a", "key_material": "KEY_A", "aliases": ["a"]}]}`,
+		`{"enableOnDemandCreate": true}`,
+	} {
+		p := newProvider(t, jsonConfig(t, cfg)).(*LocalKMSProvider)
+		before := len(p.keys)
+		_, err := p.GenerateDataKey(context.Background(), &kms.GenerateDataKeyRequest{
+			KeyID:   "arn:aws:kms:local:000000000000:key/alias/a",
+			KeySpec: kms.KeySpecAES256,
+		})
+		if !hasCode(err, kms.ErrCodeNotFoundException) {
+			t.Fatalf("%s: GenerateDataKey of a key ARN spelling an alias = %v, want NotFoundException", cfg, err)
+		}
+		if len(p.keys) != before {
+			t.Fatalf("%s: a key ARN spelling an alias created a key", cfg)
+		}
 	}
 }
 
