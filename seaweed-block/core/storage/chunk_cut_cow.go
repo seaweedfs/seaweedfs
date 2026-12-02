@@ -505,7 +505,7 @@ func (l *chunkLayerImpl) readLocalBlock(lba uint64, w *cutCOWWindow, dst []byte)
 	idx := l.chunkOf(lba)
 	l.stMu.Lock()
 	absent := l.absent[idx] && !l.localBlocks[lba]
-	_, inHead := l.head.Chunks[idx]
+	_, inHead := l.headRef(idx)
 	l.stMu.Unlock()
 	if absent && inHead {
 		return nil, false, nil
@@ -536,7 +536,7 @@ func (l *chunkLayerImpl) fillMissing(ctx context.Context, base map[uint64]chunkR
 	var gen, version uint64
 	if fill {
 		l.stMu.Lock()
-		fill = l.absent[idx] && l.head.Chunks[idx] == ref
+		fill = l.absent[idx] && l.headChunk(idx) == ref
 		gen, version = l.absentGen[idx], l.chunkVersion(idx)
 		l.stMu.Unlock()
 	}

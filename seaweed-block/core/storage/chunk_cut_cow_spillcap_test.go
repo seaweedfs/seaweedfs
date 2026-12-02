@@ -356,9 +356,10 @@ func TestCutCOWV3_RecentChunkUploadsFirst(t *testing.T) {
 	if len(puts) != len(want) {
 		t.Fatalf("PUTs=%v, want three uploads", puts)
 	}
+	installed := f.headOf(t, result.Head)
 	for i, idx := range want {
-		if puts[i] != result.Head.Chunks[idx].Key {
-			t.Fatalf("PUT %d=%q, want hot chunk %d key %q", i, puts[i], idx, result.Head.Chunks[idx].Key)
+		if puts[i] != installed.Chunks[idx].Key {
+			t.Fatalf("PUT %d=%q, want hot chunk %d key %q", i, puts[i], idx, installed.Chunks[idx].Key)
 		}
 	}
 }

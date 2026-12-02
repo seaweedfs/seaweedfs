@@ -63,7 +63,7 @@ func (l *chunkLayerImpl) OnReadMissContext(ctx context.Context, lba uint64) ([]b
 			l.stMu.Unlock()
 			return nil, nil
 		}
-		ref, ok := l.head.Chunks[idx]
+		ref, ok := l.headRef(idx)
 		if !ok {
 			l.stMu.Unlock()
 			return make([]byte, l.blockSize), nil
@@ -114,7 +114,7 @@ func (l *chunkLayerImpl) OnReadMissContext(ctx context.Context, lba uint64) ([]b
 		l.stMu.Lock()
 		f.waiters--
 		closed := l.closed
-		changed := l.absentGen[idx] != f.gen || l.head.Chunks[idx] != f.ref
+		changed := l.absentGen[idx] != f.gen || l.headChunk(idx) != f.ref
 		err = f.err
 		if !closed && !changed && errors.Is(err, ErrChunkHydrationPending) {
 			l.stats.Hydration.WaitRefusals++
