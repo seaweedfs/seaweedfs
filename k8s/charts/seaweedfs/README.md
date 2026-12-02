@@ -386,8 +386,9 @@ filer:
   need one, and so do changes to the values the chart generates its own Secret from, such
   as `s3.credentials`.
 - Every reload also re-creates the KMS providers configured in the identities file. The
-  `local` provider keeps its keys in memory, so a reload replaces them, as a restart does;
-  use another provider for objects that must stay readable.
+  `local` provider reads its `keys` list again, so objects encrypted under those keys stay
+  readable. The keys it generates in memory are lost on a reload, as on a restart, so list
+  every key that protects objects you need to keep.
 - The pod shares its process namespace (see [Sharing the process namespace](#sharing-the-process-namespace)),
   so the sidecar can see SeaweedFS. It uses the component's image and container security
   context, because it must run as the same user as SeaweedFS to signal it. If it can't
