@@ -843,6 +843,7 @@ type cutSchedule struct {
 	failedSeenSeq uint64    // the layer's CutSeq when the last automatic cut failed
 	slotWaitSince time.Time // first refusal for held host slots since the last success; zero when not waiting
 	slotWaits     uint64    // automatic cuts refused for held host slots
+	yields        uint64    // automatic cut attempts that yielded their slot to a waiting cut
 }
 
 // observe takes in, at now, the latest cut the layer reports (any
@@ -890,6 +891,13 @@ func (pol cutPolicy) due(s cutSchedule, now time.Time, reconciling bool) (string
 // after records the outcome of an automatic cut started at start, with
 // the layer's CutSeq read after it.
 func (pol cutPolicy) after(s cutSchedule, start, end time.Time, err error, seq uint64) cutSchedule {
+	if errors.Is(err, storage.ErrCutYielded) {
+		// Not a failure: the slot went to a waiting cut; try again at the
+		// next poll (on a ticket at the back of the queue).
+		s.yields++
+		s.retryAt = end
+		return s
+	}
 	if errors.Is(err, hostlimit.ErrSlotsHeld) {
 		s.slotWaits++
 		if s.slotWaitSince.IsZero() {
@@ -1084,7 +1092,7 @@ func (p *DurableProvider) chunkLoop(ctx context.Context, volumeID string, layer 
 		}
 		s = pol.afterStaging(s, start, time.Now(), err, after.CutSeq, after.StagedChunks-ls.StagedChunks)
 		wait.record(s, ticket)
-		if err != nil && !errors.Is(err, storage.ErrChunkCaptureRefused) && ctx.Err() == nil {
+		if err != nil && !errors.Is(err, storage.ErrChunkCaptureRefused) && !errors.Is(err, storage.ErrCutYielded) && ctx.Err() == nil {
 			if note, stuck := capturePendingNote(err); stuck {
 				log.Printf("durable: %s chunk cut for volume=%s REFUSED: %s (retry in %s)", reason, volumeID, note, s.backoff)
 			} else {
@@ -2004,7 +2012,7 @@ func (w *cutWaitSlot) record(s cutSchedule, ticket *hostlimit.Ticket) {
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	st := CutScheduleStatus{HostSlotWaits: s.slotWaits, TicketDropReason: w.st.TicketDropReason}
+	st := CutScheduleStatus{HostSlotWaits: s.slotWaits, CutYields: s.yields, TicketDropReason: w.st.TicketDropReason}
 	if !s.slotWaitSince.IsZero() {
 		st.HostSlotWaitSinceNs = s.slotWaitSince.UnixNano()
 	}

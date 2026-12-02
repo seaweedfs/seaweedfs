@@ -32,7 +32,7 @@ func (s *services) RegisterWorkspaceBinding(ctx context.Context, q *control.Work
 	if err := ctx.Err(); err != nil {
 		return nil, workspaceError(err)
 	}
-	if err := s.host.reconcileWorkspaceBindings(); err != nil {
+	if err := s.host.reconcileWorkspaceCall(q.GetVolumeId()); err != nil {
 		return nil, workspaceError(err)
 	}
 	if _, ok := s.host.lifecycle.Nodes.GetNode(q.GetServerId()); !ok {
@@ -133,29 +133,56 @@ func (h *Host) placementSourceHost(volume, replica string) string {
 // Recover retirement after a crash between the authority ACK/issued record
 // and binding persistence. Epoch-tagged retirements cannot retire a later
 // re-registration when an old Move/ACK is retried or replayed on restart.
-// Caller owns workspaceMu, or Host.New has not exposed the host yet.
+// Caller owns workspaceMu, or Host.New has not exposed the host yet. Every
+// volume: the start's pass.
 func (h *Host) reconcileWorkspaceBindings() error {
 	for _, v := range h.lifecycle.Volumes.ListVolumes() {
-		volume := v.Spec.VolumeID
-		state := h.Publisher().WorkspaceState(volume)
-		if state == nil {
-			continue
+		if err := h.reconcileWorkspaceBinding(v.Spec.VolumeID); err != nil {
+			return err
 		}
-		for _, m := range state.Moves {
-			// A move must not retire its own target reservation. A same-host
-			// successor reuses it; a later ACK still retires that epoch below.
-			if m.Issued && m.OldHost != m.NewHost {
-				if err := h.lifecycle.WorkspaceBindings.Retire(volume, m.OldHost, m.OldEpoch); err != nil {
-					return err
-				}
+	}
+	return nil
+}
+
+// reconcileWorkspaceCall is a call's reconcile (a register, an ACK, a move):
+// the call's own volume, and every volume whose reconcile failed before, so a
+// failed retirement is retried by the next call as the whole pass did, at the
+// cost of the volumes it touches, not every volume. workspaceMu held.
+func (h *Host) reconcileWorkspaceCall(volume string) error {
+	if h.bindingRetry == nil {
+		h.bindingRetry = map[string]bool{}
+	}
+	h.bindingRetry[volume] = true
+	for v := range h.bindingRetry {
+		if err := h.reconcileWorkspaceBinding(v); err != nil {
+			return err
+		}
+		delete(h.bindingRetry, v)
+	}
+	return nil
+}
+
+// reconcileWorkspaceBinding retires the bindings one volume's moves and ACK
+// left behind.
+func (h *Host) reconcileWorkspaceBinding(volume string) error {
+	state := h.Publisher().WorkspaceState(volume)
+	if state == nil {
+		return nil
+	}
+	for _, m := range state.Moves {
+		// A move must not retire its own target reservation. A same-host
+		// successor reuses it; a later ACK still retires that epoch below.
+		if m.Issued && m.OldHost != m.NewHost {
+			if err := h.lifecycle.WorkspaceBindings.Retire(volume, m.OldHost, m.OldEpoch); err != nil {
+				return err
 			}
 		}
-		if a := state.Ack; a != nil {
-			host := h.workspaceSourceHost(volume, a.ReplicaID, a.Epoch)
-			if host != "" {
-				if err := h.lifecycle.WorkspaceBindings.Retire(volume, host, a.Epoch); err != nil {
-					return err
-				}
+	}
+	if a := state.Ack; a != nil {
+		host := h.workspaceSourceHost(volume, a.ReplicaID, a.Epoch)
+		if host != "" {
+			if err := h.lifecycle.WorkspaceBindings.Retire(volume, host, a.Epoch); err != nil {
+				return err
 			}
 		}
 	}
