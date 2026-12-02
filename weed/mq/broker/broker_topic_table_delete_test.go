@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/seaweedfs/seaweedfs/weed/cluster/lock_manager"
 	"github.com/seaweedfs/seaweedfs/weed/mq/topictable"
 	"github.com/seaweedfs/seaweedfs/weed/mq/topictable/topictabletest"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
@@ -137,6 +138,40 @@ func TestLeaderStopsDeletingWhenTheTableMovesBack(t *testing.T) {
 				t.Fatalf("files left %v, want %s kept", files, above)
 			}
 		})
+	}
+}
+
+// A pass that finds no log file below the mark takes no lock, so it neither
+// waits on a copy holding it nor holds up the next one.
+func TestLeaderTakesNoLockWithNothingToDelete(t *testing.T) {
+	saved := topicTableLockWait
+	topicTableLockWait = time.Second
+	t.Cleanup(func() { topicTableLockWait = saved })
+	f, b := newFencingFiler(t)
+	f.locks = lock_manager.NewLockManager()
+	p, _ := newFencedPartition(t, b)
+	tf := topictabletest.StartFiler(t)
+	tb := topictabletest.NewTable(t, tf, fenceTestTopic, testRecordType)
+	b.topicTables, b.tableFilers = tb.Catalog, tf.FilerClient()
+	name := topictable.PartitionName(fenceTestTopic, fenceTestPartition)
+	now := time.Now()
+	tb.AppendAt(t, now, map[string]int64{name: 10}, topictabletest.File{Partition: name, Entries: tieredMessages(t, 0, 1, 2, 3, 4)})
+	useTopicConf(f, b, &mq_pb.ConfigureTopicResponse{Table: tb.Ref})
+
+	start := time.Date(2026, 11, 30, 10, 0, 0, 0, time.UTC)
+	above := f.putLogFile(start, 10, 14, now)
+	newest := f.putLogFile(start.Add(time.Minute), 15, 19, now)
+	writer := holdTopicTableLock(t, b)
+	defer writer.Stop()
+
+	if err := b.deleteTableCoveredLogs(context.Background(), fenceTestTopic, p, now.Add(topictable.LogDeleteGrace)); err != nil {
+		t.Fatalf("delete with nothing covered while a copy holds the lock: %v", err)
+	}
+	if n := f.lockRefusals.Load(); n != 0 {
+		t.Errorf("asked for the table writer's lock %d times with nothing to delete", n)
+	}
+	if files := f.partitionFiles(); !slices.Equal(files, []string{above, newest}) {
+		t.Fatalf("files left %v", files)
 	}
 }
 

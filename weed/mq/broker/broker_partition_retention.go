@@ -200,9 +200,9 @@ func (b *MessageQueueBroker) purgeTableCoveredLogs(ctx context.Context) {
 
 // deleteTableCoveredLogs deletes p's log files below the offsets of its
 // table's snapshot LogDeleteGrace older than now, each under p's fence like a
-// purge. It holds the table writer's lock, so the topic cannot leave the
-// table meanwhile, and reads the table and topic.conf afresh before each
-// file: a rollback since may have lowered the mark below it.
+// purge. While it deletes it holds the table writer's lock, so the topic
+// cannot leave the table meanwhile, and reads the table and topic.conf afresh
+// before each file: a rollback since may have lowered the mark below it.
 func (b *MessageQueueBroker) deleteTableCoveredLogs(ctx context.Context, t topic.Topic, p *topic.LocalPartition, now time.Time) error {
 	fence := p.Fence
 	if fence == nil || fence.IsLost() {
@@ -220,18 +220,18 @@ func (b *MessageQueueBroker) deleteTableCoveredLogs(ctx context.Context, t topic
 	if err != nil || mark <= 0 {
 		return err
 	}
+	var covered []*filer_pb.Entry
+	if err := b.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) (err error) {
+		covered, err = topictable.CoveredLogFiles(ctx, client, t, p.Partition, mark)
+		return err
+	}); err != nil || len(covered) == 0 {
+		return err
+	}
 	held, unlock, err := b.lockTopicTable(ctx, t)
 	if err != nil {
 		return err
 	}
 	defer unlock()
-	var covered []*filer_pb.Entry
-	if err := b.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) (err error) {
-		covered, err = topictable.CoveredLogFiles(ctx, client, t, p.Partition, mark)
-		return err
-	}); err != nil {
-		return err
-	}
 	partitionDir := topic.PartitionDir(t, p.Partition)
 	for _, file := range covered {
 		if !held() {
