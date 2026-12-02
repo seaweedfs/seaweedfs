@@ -249,7 +249,7 @@ func TestScanPageQuerySeeksPrimaryKey(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer store.Shutdown()
-	sqlText, args := store.GetSqlScanPage("filemeta", int64(-1), "", 10)
+	sqlText, args := store.GetSqlScanPage("filemeta", abstract_sql.RowKey{DirHash: -1}, 10)
 	rows, err := store.DB.Query("EXPLAIN QUERY PLAN "+sqlText, args...)
 	if err != nil {
 		t.Fatal(err)

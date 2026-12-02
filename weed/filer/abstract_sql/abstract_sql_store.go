@@ -46,8 +46,8 @@ type SqlGenerator interface {
 	GetSqlListExclusive(tableName string, dir, startFileName, namePattern string, limit int64) (string, []interface{})
 	GetSqlListInclusive(tableName string, dir, startFileName, namePattern string, limit int64) (string, []interface{})
 	// GetSqlScanPage returns the query and arguments selecting dirhash, name,
-	// directory and meta of up to limit rows after the (dirhash, name) cursor.
-	GetSqlScanPage(tableName string, dirhash int64, name string, limit int) (string, []interface{})
+	// directory and meta of up to limit rows after the cursor row.
+	GetSqlScanPage(tableName string, after RowKey, limit int) (string, []interface{})
 	GetSqlCreateTable(tableName string) string
 	GetSqlDropTable(tableName string) string
 }

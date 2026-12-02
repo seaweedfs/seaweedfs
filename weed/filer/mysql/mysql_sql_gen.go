@@ -78,9 +78,9 @@ func (gen *SqlGenMysql) nameExpr() string {
 // not turn a row-value comparison into a range seek. The name keeps the
 // column's own collation (BINARY would filesort every page); the scan promises
 // no lexical order. SQLite overrides this method.
-func (gen *SqlGenMysql) GetSqlScanPage(tableName string, dirhash int64, name string, limit int) (string, []interface{}) {
+func (gen *SqlGenMysql) GetSqlScanPage(tableName string, after abstract_sql.RowKey, limit int) (string, []interface{}) {
 	return fmt.Sprintf("SELECT `dirhash`, `name`, `directory`, `meta` FROM `%s` WHERE `dirhash` > ? OR (`dirhash` = ? AND `name` > ?) ORDER BY `dirhash` ASC, `name` ASC LIMIT ?", tableName),
-		[]interface{}{dirhash, dirhash, name, limit}
+		[]interface{}{after.DirHash, after.DirHash, after.Name, limit}
 }
 
 func (gen *SqlGenMysql) GetSqlListExclusive(tableName string, dir, startFileName, namePattern string, limit int64) (string, []interface{}) {

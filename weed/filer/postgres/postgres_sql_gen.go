@@ -89,9 +89,9 @@ func (gen *SqlGenPostgres) nameExpr() string {
 // GetSqlScanPage uses a row-value comparison, one primary-key range seek on
 // PostgreSQL. The name keeps the column's own collation (COLLATE "C" would
 // sort every page); the scan promises no lexical order.
-func (gen *SqlGenPostgres) GetSqlScanPage(tableName string, dirhash int64, name string, limit int) (string, []interface{}) {
+func (gen *SqlGenPostgres) GetSqlScanPage(tableName string, after abstract_sql.RowKey, limit int) (string, []interface{}) {
 	return fmt.Sprintf(`SELECT dirhash, name, directory, meta FROM "%s" WHERE (dirhash, name) > ($1, $2) ORDER BY dirhash ASC, name ASC LIMIT $3`, tableName),
-		[]interface{}{dirhash, name, limit}
+		[]interface{}{after.DirHash, after.Name, limit}
 }
 
 func (gen *SqlGenPostgres) GetSqlListExclusive(tableName string, dir, startFileName, namePattern string, limit int64) (string, []interface{}) {
