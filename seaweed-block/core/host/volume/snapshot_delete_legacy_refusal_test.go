@@ -5,7 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore"
+	filerpb "github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/filerpb"
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/layout"
+	"strings"
+	"sync/atomic"
 	"testing"
 )
 
@@ -92,6 +95,11 @@ func TestSnapshotDeleteHolderAbsentHeadRefuses(t *testing.T) {
 	id, _ := layout.NewVolumeID()
 	volume := chunkstore.VolumeRef{Name: "v1", ID: id}
 	provider := &fakeChunkProvider{}
+	counting := &opTreeCountingFiler{adapterManifestFiler: filer}
+	cat, err = chunkstore.NewBCatalog(counting, counting, "/chunks")
+	if err != nil {
+		t.Fatal(err)
+	}
 	control := NewChunkControl(provider, cat, volume)
 	if _, err := control.DeleteSnapshot(ctx, "v1", "daily"); !errors.Is(err, layout.ErrHeadAbsent) {
 		t.Fatalf("the holder's delete with no HEAD: %v; want ErrHeadAbsent", err)
@@ -99,9 +107,78 @@ func TestSnapshotDeleteHolderAbsentHeadRefuses(t *testing.T) {
 	if len(provider.kicks) != 0 {
 		t.Fatalf("the refused delete kicked the cleaning: %v", provider.kicks)
 	}
-	st, _ := cat.Store(volume)
-	if _, found, err := st.ReadSnapshotOperation(ctx, "any", "delete"); err != nil || found {
-		t.Fatalf("an operation was admitted: found %v %v", found, err)
+	if n := counting.writes.Load(); n != 0 {
+		t.Fatalf("the refused delete attempted %d writes under the operation tree, want 0", n)
+	}
+}
+
+// opTreeCountingFiler counts every write attempt (a failed one too) under
+// the snapshot-operation tree: its directory, INDEX and receipts.
+type opTreeCountingFiler struct {
+	*adapterManifestFiler
+	writes atomic.Int64
+}
+
+func (f *opTreeCountingFiler) count(dir, name string) {
+	if strings.Contains(dir+"/", "/operations/") || name == "operations" {
+		f.writes.Add(1)
+	}
+}
+
+func (f *opTreeCountingFiler) CreateEntry(ctx context.Context, dir string, e *filerpb.Entry, oExcl bool) error {
+	f.count(dir, e.GetName())
+	return f.adapterManifestFiler.CreateEntry(ctx, dir, e, oExcl)
+}
+
+func (f *opTreeCountingFiler) UpdateEntry(ctx context.Context, dir string, e *filerpb.Entry, expected map[string][]byte) error {
+	f.count(dir, e.GetName())
+	return f.adapterManifestFiler.UpdateEntry(ctx, dir, e, expected)
+}
+
+func (f *opTreeCountingFiler) DeleteEntry(ctx context.Context, dir, name string, expected map[string][]byte) error {
+	f.count(dir, name)
+	return f.adapterManifestFiler.DeleteEntry(ctx, dir, name, expected)
+}
+
+// The holder routes on the HEAD's version at any assigned format level: on
+// a version-0 HEAD, at level 0 and at level 1 alike, it is v1.0's name-only
+// delete with no write under the operation tree; the HEAD stays version 0.
+func TestSnapshotDeleteHolderOnAV0HeadIsTheV10DeleteAtEitherLevel(t *testing.T) {
+	for _, level := range []uint8{0, 1} {
+		t.Run(map[uint8]string{0: "level 0", 1: "level 1"}[level], func(t *testing.T) {
+			ctx := context.Background()
+			filer := &opTreeCountingFiler{adapterManifestFiler: &adapterManifestFiler{Filer: chunkstore.NewMemFiler(), blobs: map[string][]byte{}}}
+			cat, err := chunkstore.NewBCatalog(filer, filer, "/chunks")
+			if err != nil {
+				t.Fatal(err)
+			}
+			id, _ := layout.NewVolumeID()
+			volume := chunkstore.VolumeRef{Name: "v1", ID: id}
+			if _, err := cat.CreateVolume(ctx, volume, layout.Geometry{SizeBytes: 64 * 4096, BlockSize: 4096, ChunkBytes: 4 * 4096}); err != nil {
+				t.Fatal(err)
+			}
+			st, _ := cat.Store(volume)
+			h, _, err := st.ReadHead(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			h.Snapshots = map[string]layout.Snapshot{"daily": {Root: emptyImageRoot(t, st)}}
+			if err := st.UpdateHead(ctx, h.Gen, h, layout.CauseCommit); err != nil {
+				t.Fatal(err)
+			}
+			filer.writes.Store(0)
+			provider := &fakeChunkProvider{level: level}
+			if _, err := NewChunkControl(provider, cat, volume).DeleteSnapshot(ctx, "v1", "daily"); err != nil {
+				t.Fatalf("the holder's delete of a version-0 HEAD's snapshot: %v; want v1.0's delete", err)
+			}
+			after, _, err := st.ReadHead(ctx)
+			if err != nil || after.Version != 0 || len(after.Snapshots) != 0 {
+				t.Fatalf("after the delete: %+v %v; want a version-0 HEAD without daily", after, err)
+			}
+			if n := filer.writes.Load(); n != 0 {
+				t.Fatalf("the v1.0 delete attempted %d writes under the operation tree, want 0", n)
+			}
+		})
 	}
 }
 
@@ -169,6 +246,10 @@ func TestSnapshotDeleteHolderResumesAfterThePreviousIntentIsConsumed(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
+	ids := 0
+	prevID := newHolderDeleteID
+	newHolderDeleteID = func() (string, error) { ids++; return "holder-delete-b", nil }
+	t.Cleanup(func() { newHolderDeleteID = prevID })
 	consumed := 0
 	provider.onKick = func() {
 		if h, _, err := st.ReadHead(ctx); err == nil && h.List != nil {
@@ -187,6 +268,11 @@ func TestSnapshotDeleteHolderResumesAfterThePreviousIntentIsConsumed(t *testing.
 	}
 	if consumed == 0 {
 		t.Fatal("the second delete completed without waiting for the first intent's consume; the control did not exercise the resume")
+	}
+	// One admission, and its own handle resumed to its terminal receipt.
+	op, found, err := st.ReadSnapshotOperation(ctx, "holder-delete-b", "delete")
+	if ids != 1 || err != nil || !found || op.State != "succeeded" || op.Sequence != 2 || op.Name != "b" || op.TargetGeneration == nil || *op.TargetGeneration != h.Gen+1 {
+		t.Fatalf("the second delete's operation: ids made %d, %+v found=%v %v; want one admission (sequence 2) resumed to succeeded for b@%d", ids, op, found, err, h.Gen+1)
 	}
 }
 

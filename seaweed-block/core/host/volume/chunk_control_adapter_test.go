@@ -28,7 +28,10 @@ type fakeChunkProvider struct {
 	layoutID     layout.VolumeID
 	kicks        []string
 	onKick       func() // runs on each kick (a test's cleaning)
+	level        uint8  // the assigned format level it reports
 }
+
+func (f *fakeChunkProvider) FormatLevel() uint8 { return f.level }
 
 func (f *fakeChunkProvider) KickMaintenance(volumeID string) bool {
 	f.kicks = append(f.kicks, volumeID)

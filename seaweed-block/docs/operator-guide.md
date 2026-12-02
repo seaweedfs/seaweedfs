@@ -404,15 +404,18 @@ then take it again. A scheduled snapshot refused this way still publishes the vo
 and `GET STATUS/status/durable?volume=<id>` shows `Chunk.ScheduledSnapshot.lastFailure.code: snapshot_limit`, then
 `snapshot_overdue` (`TestScheduledSnapshotAtTheLimitStillPublishes`).
 
-`ops chunk snapshot-delete --name <name>` deletes by name. On a v1.1 volume (and once the cluster's format level is 1)
+`ops chunk snapshot-delete --name <name>` deletes by name, and so does the holder's `POST /chunk/snapshot/delete`;
+which delete runs follows the volume's HEAD format, at either cluster format level. On a volume in the v1.1 format
 it runs as a delete operation: it prints the incarnation it resolved (`name@gen`) and the operation's request id, and
 retries inside that one run keep both, so a lost reply never deletes a same-name replacement. Running the command
 again is a new delete: it resolves the name again, and if the name was recreated meanwhile it deletes the new one.
 Scripts that need exactly-once pass their own `--request-id` and reuse it on retry; `--gen <gen>` deletes only that
 incarnation and is refused with `snapshot_generation_mismatch` when the name holds another. On a volume still in the
-v1.0 format at format level 0 the command is v1.0's delete by name, retried as in v1.0 (a lost reply followed by a
-recreate and a retry deletes the new one) (`TestSnapshotDeleteAfterALostLegacyReplyIsANewIntent`,
-`TestSnapshotDeleteByNameRoutesOnTheHeadAndTheLevel`).
+v1.0 format (one whose holder has not written it since the upgrade) the plain command is v1.0's delete by name,
+retried as in v1.0 (a lost reply followed by a recreate and a retry deletes the new one), and `--request-id` or
+`--gen` is refused with `snapshot_generation_unavailable` until the volume adopts v1.1 (re-attach after the finalize)
+(`TestSnapshotDeleteAfterALostLegacyReplyIsANewIntent`, `TestSnapshotDeleteByNameRoutesOnTheHeadVersion`,
+`TestSnapshotDeleteExplicitIdentityOnAV0HeadIsRefused`).
 
 A snapshot can be refused with `host_slot_busy` / `no background slot` (retryable) while every host slot is held by
 other volumes' cuts; retry with the same request id. With many volumes on a host, a snapshot may wait for a slot:

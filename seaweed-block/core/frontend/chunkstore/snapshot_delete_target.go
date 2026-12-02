@@ -7,6 +7,15 @@ import (
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/layout"
 )
 
+// SnapshotDeleteByNameIsV10 is the one route predicate of a delete by name,
+// shared by the CLI and the holder's control route; it follows the HEAD's
+// version, at any format level: v1.0's name-only delete on a version-0 HEAD
+// (a volume that has not adopted v1.1 yet, retried as in v1.0) or an absent
+// one (it refuses); an operation delete on a version-1 HEAD.
+func SnapshotDeleteByNameIsV10(h layout.Head, found bool) bool {
+	return !found || h.Version < layout.HeadVersion1
+}
+
 // SnapshotDeleteTarget is the admission resolver of a delete by name, shared
 // by the CLI and the holder's control route: the publishing generation of
 // the incarnation name holds now on a version-1 HEAD, 0 when the name is
@@ -24,7 +33,9 @@ func SnapshotDeleteTarget(st *LayoutStore, name string, pin uint64) func(context
 			return 0, layout.ErrHeadAbsent
 		}
 		if h.Version != layout.HeadVersion1 {
-			return 0, &CatalogError{Code: "snapshot_generation_unavailable", Message: "make the first v1.1 HEAD write with a v1.1 holder to stamp snapshot generations before operation-based deletion", Retryable: true}
+			// Only an explicit --request-id or --gen reaches here on a
+			// version-0 HEAD (a default delete by name takes v1.0's route).
+			return 0, &CatalogError{Code: "snapshot_generation_unavailable", Message: "exactly-once/incarnation not available until this volume adopts v1.1 (re-attach after finalize)", Retryable: true}
 		}
 		target, found := h.Snapshots[name]
 		if !found {

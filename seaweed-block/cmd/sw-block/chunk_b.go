@@ -236,10 +236,11 @@ func newSnapshotDeleteRequestID() (string, error) {
 }
 
 // chunkSnapshotDelete removes a named snapshot; refused while a restore
-// target depends on it. At cluster format level 0 on a version-0 HEAD it is
-// v1.0's name-only delete, chosen before any operation record is written
-// (and as retry-unsafe as in v1.0). On a version-1 HEAD, or at level 1, it
-// is an operation delete: under --request-id, or else under an id made once
+// target depends on it. The route follows the HEAD's version at any format
+// level: on a version-0 HEAD it is v1.0's name-only delete, chosen before
+// any operation record is written (and as retry-unsafe as in v1.0). On a
+// version-1 HEAD it is an operation delete: under --request-id, or else
+// under an id made once
 // for this invocation and printed for resume, with the incarnation it
 // captured (name@gen); --gen pins that incarnation and always takes the
 // operation route. Retries inside one invocation keep its id and its
@@ -284,7 +285,7 @@ func chunkSnapshotDelete(args []string, stdout, stderr io.Writer) int {
 			if err != nil {
 				return nil, err
 			}
-			if !found || (h.Version < layout.HeadVersion1 && level < 1) {
+			if chunkstore.SnapshotDeleteByNameIsV10(h, found) {
 				if _, err := cat.DeleteSnapshot(ctx, ref, name); err != nil {
 					return nil, err
 				}

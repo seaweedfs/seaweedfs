@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"regexp"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -100,12 +101,13 @@ func TestSnapshotDeleteByNameAtLevel0OnAV0HeadIsTheV10Delete(t *testing.T) {
 	}
 }
 
-// On a version-1 HEAD a delete by name is an operation delete under an id the
-// CLI makes once for this invocation and prints, at level 0 as at level 1;
-// the HEAD stays version 1. At level 1 a version-0 HEAD takes the operation
-// route too, and its admission refuses typed and retryable until a v1.1
-// holder's first write stamps the generations; the HEAD is unchanged.
-func TestSnapshotDeleteByNameRoutesOnTheHeadAndTheLevel(t *testing.T) {
+// The route follows the HEAD's version at any format level. On a version-1
+// HEAD a delete by name is an operation delete under an id the CLI makes
+// once for this invocation and prints, whose terminal receipt names the
+// incarnation it captured; the HEAD stays version 1. On a version-0 HEAD at
+// level 1 (a volume that has not adopted v1.1 yet) it is v1.0's name-only
+// delete, with no write under the operation tree, as at level 0.
+func TestSnapshotDeleteByNameRoutesOnTheHeadVersion(t *testing.T) {
 	ctx := context.Background()
 	for _, level := range []uint32{0, 1} {
 		t.Run(map[uint32]string{0: "v1 head at level 0", 1: "v1 head at level 1"}[level], func(t *testing.T) {
@@ -113,11 +115,16 @@ func TestSnapshotDeleteByNameRoutesOnTheHeadAndTheLevel(t *testing.T) {
 			v := cliVolume(t, mem, "v1", "daily")
 			cat, _ := chunkstore.NewBCatalog(mem, mem, defaultChunkPathCLI)
 			st, _ := cat.Store(v)
-			toVersion1(t, st)
+			captured := toVersion1(t, st).Snapshots["daily"].Gen
 			useCountingStore(t, mem, level)
 			code, out, logs := runChunk(cliArgs("snapshot-delete", volArgs("volume", v), []string{"--name", "daily"})...)
-			if code != 0 || !strings.Contains(logs, "request id cli-") {
+			m := regexp.MustCompile(`request id (cli-[0-9a-f]+)`).FindStringSubmatch(logs)
+			if code != 0 || m == nil {
 				t.Fatalf("operation delete by name: code=%d out=%s logs=%s; want success under a printed cli- id", code, out, logs)
+			}
+			op, found, err := st.ReadSnapshotOperation(ctx, m[1], "delete")
+			if err != nil || !found || op.State != "succeeded" || op.Name != "daily" || op.TargetGeneration == nil || *op.TargetGeneration != captured {
+				t.Fatalf("the receipt of the printed id %s: %+v found=%v %v; want succeeded for daily@%d", m[1], op, found, err, captured)
 			}
 			h, _, err := st.ReadHead(ctx)
 			if err != nil || h.Version != layout.HeadVersion1 || len(h.Snapshots) != 0 {
@@ -128,23 +135,63 @@ func TestSnapshotDeleteByNameRoutesOnTheHeadAndTheLevel(t *testing.T) {
 	t.Run("v0 head at level 1", func(t *testing.T) {
 		mem := newMemChunkStore()
 		v := cliVolume(t, mem, "v1", "daily")
+		counting := useCountingStore(t, mem, 1)
+		code, out, logs := runChunk(cliArgs("snapshot-delete", volArgs("volume", v), []string{"--name", "daily"})...)
+		if code != 0 || !strings.Contains(out, `"state":"absent"`) {
+			t.Fatalf("level 1, version-0 HEAD: code=%d out=%s logs=%s; want v1.0's delete by name", code, out, logs)
+		}
 		cat, _ := chunkstore.NewBCatalog(mem, mem, defaultChunkPathCLI)
 		st, _ := cat.Store(v)
-		before, _, err := st.ReadHead(ctx)
-		if err != nil {
-			t.Fatal(err)
+		h, _, err := st.ReadHead(ctx)
+		if err != nil || h.Version != 0 || len(h.Snapshots) != 0 {
+			t.Fatalf("after the delete: %+v %v; want a version-0 HEAD without daily", h, err)
 		}
-		useCountingStore(t, mem, 1)
-		code, out, _ := runChunk(cliArgs("snapshot-delete", volArgs("volume", v), []string{"--name", "daily"})...)
-		failure := chunkErrorOut(t, out)
-		if code == 0 || failure.Code != "snapshot_generation_unavailable" || !failure.Retryable {
-			t.Fatalf("level 1, version-0 HEAD: code=%d out=%s; want snapshot_generation_unavailable, retryable", code, out)
-		}
-		after, _, err := st.ReadHead(ctx)
-		if err != nil || after.Gen != before.Gen || after.Version != 0 {
-			t.Fatalf("the refused delete changed the HEAD: before %+v after %+v %v", before, after, err)
+		if n := counting.writes.Load(); n != 0 {
+			t.Fatalf("the v1.0 delete at level 1 attempted %d writes under the operation tree, want 0", n)
 		}
 	})
+}
+
+// On a version-0 HEAD only the default delete by name falls back to v1.0's
+// delete. With --request-id or --gen (exactly-once, or one incarnation) it
+// is refused typed, at level 0 and at level 1, with the HEAD unchanged and
+// no write under the operation tree.
+func TestSnapshotDeleteExplicitIdentityOnAV0HeadIsRefused(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name  string
+		args  []string
+		level uint32
+	}{
+		{"request-id at level 0", []string{"--request-id", "exact-once"}, 0},
+		{"request-id at level 1", []string{"--request-id", "exact-once"}, 1},
+		{"gen at level 0", []string{"--gen", "3"}, 0},
+		{"gen at level 1", []string{"--gen", "3"}, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mem := newMemChunkStore()
+			v := cliVolume(t, mem, "v1", "daily")
+			cat, _ := chunkstore.NewBCatalog(mem, mem, defaultChunkPathCLI)
+			st, _ := cat.Store(v)
+			before, _, err := st.ReadHead(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			counting := useCountingStore(t, mem, tc.level)
+			code, out, _ := runChunk(cliArgs("snapshot-delete", volArgs("volume", v), append([]string{"--name", "daily"}, tc.args...))...)
+			failure := chunkErrorOut(t, out)
+			if code == 0 || failure.Code != "snapshot_generation_unavailable" || !strings.Contains(failure.Message, "until this volume adopts v1.1") {
+				t.Fatalf("%s on a version-0 HEAD: code=%d out=%s; want refused, typed", tc.name, code, out)
+			}
+			after, _, err := st.ReadHead(ctx)
+			if err != nil || after.Gen != before.Gen || after.Version != 0 || len(after.Snapshots) != 1 {
+				t.Fatalf("the refused delete changed the HEAD: before %+v after %+v %v", before, after, err)
+			}
+			if n := counting.writes.Load(); n != 0 {
+				t.Fatalf("the refused delete attempted %d writes under the operation tree, want 0", n)
+			}
+		})
+	}
 }
 
 // An old client's name-only delete (the v1.0 call) of a version-1 HEAD's

@@ -1012,11 +1012,13 @@ func (c *chunkControl) ListSnapshots(ctx context.Context, volumeID string, opts 
 	return out, next, nil
 }
 
-// DeleteSnapshot deletes volumeID's snapshot name. On a version-0 HEAD it is
-// v1.0's name-only delete. On a version-1 HEAD it is an operation delete of
-// the incarnation the name holds now, under an id made for this request: a
-// new request is a new intent, and the operation keeps its incarnation
-// across its own resumes.
+// DeleteSnapshot deletes volumeID's snapshot name, routed on the HEAD's
+// version as the CLI routes it (chunkstore.SnapshotDeleteByNameIsV10):
+// v1.0's name-only delete on a version-0 HEAD, at any format level; an
+// operation delete of the incarnation the name holds now on a version-1
+// HEAD, under an id made for this request (a new request is a new intent;
+// the operation keeps its incarnation across its own resumes). Its HEAD
+// writes run at the holder's assigned format level.
 func (c *chunkControl) DeleteSnapshot(ctx context.Context, volumeID, name string) (string, error) {
 	v, err := c.catalogVolume(volumeID)
 	if err != nil {
@@ -1030,10 +1032,12 @@ func (c *chunkControl) DeleteSnapshot(ctx context.Context, volumeID, name string
 	if err != nil {
 		return "", err
 	}
-	if found && h.Version >= layout.HeadVersion1 {
-		err = c.deleteSnapshotOperation(ctx, volumeID, v, st, name)
-	} else {
+	level := c.formatLevel()
+	ctx = layout.WithFormatLevel(ctx, level)
+	if chunkstore.SnapshotDeleteByNameIsV10(h, found) {
 		_, err = c.cat.DeleteSnapshot(ctx, v, name)
+	} else {
+		err = c.deleteSnapshotOperation(ctx, volumeID, v, st, name)
 	}
 	if err != nil {
 		return "", err
@@ -1050,11 +1054,11 @@ func (c *chunkControl) DeleteSnapshot(ctx context.Context, volumeID, name string
 // and resumes the same operation, within holderDeleteResume, so its own
 // request never leaves it stalled.
 func (c *chunkControl) deleteSnapshotOperation(ctx context.Context, volumeID string, v chunkstore.VolumeRef, st *chunkstore.LayoutStore, name string) error {
-	var b [16]byte
-	if _, err := rand.Read(b[:]); err != nil {
+	id, err := newHolderDeleteID()
+	if err != nil {
 		return err
 	}
-	op, err := st.AdmitSnapshotDeleteOperation(ctx, "holder-"+hex.EncodeToString(b[:]), name, chunkstore.SnapshotDeleteTarget(st, name, 0))
+	op, err := st.AdmitSnapshotDeleteOperation(ctx, id, name, chunkstore.SnapshotDeleteTarget(st, name, 0))
 	if err != nil {
 		return err
 	}
@@ -1087,6 +1091,25 @@ func (c *chunkControl) deleteSnapshotOperation(ctx context.Context, volumeID str
 			return err
 		}
 	}
+}
+
+// formatLevel is the holder's assigned cluster format level, from a
+// provider that reports it; 0 (fail closed) from one that does not.
+func (c *chunkControl) formatLevel() uint8 {
+	if l, ok := c.p.(interface{ FormatLevel() uint8 }); ok {
+		return l.FormatLevel()
+	}
+	return 0
+}
+
+// newHolderDeleteID is a fresh operation id for one holder delete request
+// (a test replaces it).
+var newHolderDeleteID = func() (string, error) {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", err
+	}
+	return "holder-" + hex.EncodeToString(b[:]), nil
 }
 
 // holderDeleteResume bounds how long the holder resumes one delete
