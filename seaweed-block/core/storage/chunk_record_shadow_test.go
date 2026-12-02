@@ -620,3 +620,36 @@ func TestShadowScratchExemptionIsBoundToItsCapturedVersion(t *testing.T) {
 		})
 	}
 }
+
+// E6 on a v1.0 shadow: a cut captured a written absent chunk while its
+// absence stood (P: Hash skipped), and the flusher then completed the
+// chunk's local bits (landed, P to U, with no write and so no version
+// change) before the cut published. The publish's Commit at the captured
+// version meets U: it is skipped, not sent (the kernel refuses U/Commit),
+// and the chunk stays U, a candidate for the next cut.
+func TestShadowCommitAfterAChunkLandedSinceItsScratchCaptureIsSkipped(t *testing.T) {
+	s, l, _ := lazyFreshVolume(t)
+	const idx = 3
+	if _, err := s.Write(idx*ctChunkBlocks+1, makeBlock(ctBlockSize, 0xD3)); err != nil {
+		t.Fatal(err)
+	}
+	if k := shadowKind(l, idx); k != chunkkernel.Partial {
+		t.Fatalf("setup: the written absent chunk is %s, want P", k)
+	}
+	current := func() uint64 { return l.chunkVersion(idx) }
+	c := capturedChunk{idx: idx, version: current(), sum: [32]byte{1}}
+	l.shadow.hashed(c, current, chunkHead{}) // the cut's compare: skipped on P (a scratch capture)
+	l.stMu.Lock()
+	l.shadow.landed(idx) // the flusher completes the chunk's local bits
+	l.stMu.Unlock()
+	if k := shadowKind(l, idx); k != chunkkernel.Unknown || current() != c.version {
+		t.Fatalf("setup: after landing %s at version %d, want U at the captured version %d", k, current(), c.version)
+	}
+	l.shadowCommit([]capturedChunk{c}, map[uint64]uint64{idx: c.version}) // the publish
+	if n := shadowDefects(l); n != 0 {
+		t.Fatalf("%d shell events refused: Commit was sent for a chunk the record holds U", n)
+	}
+	if k := shadowKind(l, idx); k != chunkkernel.Unknown {
+		t.Fatalf("after the publish: %s, want U (a candidate for the next cut)", k)
+	}
+}
