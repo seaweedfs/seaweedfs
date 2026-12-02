@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"slices"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
@@ -68,10 +67,8 @@ func (b *MessageQueueBroker) retiredPartitionReader(ctx context.Context, t topic
 	if err != nil || conf == nil {
 		return nil, nil
 	}
-	for _, assignment := range conf.BrokerPartitionAssignments {
-		if sameGeneration(t, topic.FromPbPartition(assignment.Partition), partition) {
-			return nil, nil
-		}
+	if assignsGeneration(t, conf, partition) {
+		return nil, nil
 	}
 
 	dir := topic.PartitionDir(t, partition)
@@ -168,9 +165,7 @@ func (b *MessageQueueBroker) orphanedPartitions(ctx context.Context, t topic.Top
 	}
 	var orphans []orphanedPartition
 	for _, p := range stored {
-		if slices.ContainsFunc(conf.GetBrokerPartitionAssignments(), func(a *mq_pb.BrokerPartitionAssignment) bool {
-			return sameGeneration(t, topic.FromPbPartition(a.Partition), p)
-		}) {
+		if assignsGeneration(t, conf, p) {
 			continue
 		}
 		fence, _, _, err := filer_pb.GetEntry(ctx, b, util.FullPath(topic.PartitionFencePath(t, p)))
@@ -217,9 +212,7 @@ func (b *MessageQueueBroker) listRetiredPartitions(ctx context.Context, t topic.
 	}
 	var retired []*mq_pb.RetiredPartition
 	for _, p := range stored {
-		if slices.ContainsFunc(conf.GetBrokerPartitionAssignments(), func(a *mq_pb.BrokerPartitionAssignment) bool {
-			return sameGeneration(t, topic.FromPbPartition(a.Partition), p)
-		}) {
+		if assignsGeneration(t, conf, p) {
 			continue
 		}
 		fence, _, _, err := filer_pb.GetEntry(ctx, b, util.FullPath(topic.PartitionFencePath(t, p)))

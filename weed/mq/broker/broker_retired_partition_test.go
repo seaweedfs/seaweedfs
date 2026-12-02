@@ -197,6 +197,42 @@ func TestAFetchGetsOnlyTheGenerationItNames(t *testing.T) {
 	}
 }
 
+// After a split, the old range still loaded while its drain is pending is
+// neither assigned nor sealed, and a fetch naming it is refused until the drain
+// seals it, even though its buffer is right here.
+func TestALoadedRangeTheTopicNoLongerAssignsIsNotServed(t *testing.T) {
+	f, b := newFencingFiler(t)
+	b.localTopicManager = topic.NewLocalTopicManager()
+	old := generation(1, time.Second.Nanoseconds())
+	if _, err := b.AssignTopicPartitions(context.Background(), &mq_pb.AssignTopicPartitionsRequest{
+		Topic: fenceTestTopic.ToPbTopic(), BrokerPartitionAssignments: assignments(old, ""),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	loaded := b.localTopicManager.GetLocalPartition(fenceTestTopic, old[0])
+	if _, err := loaded.PublishWithOffset(&mq_pb.DataMessage{Key: []byte("k"), Value: []byte("v"), TsNs: time.Now().UnixNano()}); err != nil {
+		t.Fatal(err)
+	}
+	conf := &mq_pb.ConfigureTopicResponse{BrokerPartitionAssignments: assignments(generation(2, 3*time.Second.Nanoseconds()), "127.0.0.1:17777")}
+	f.put(topicConfPath, topicConfEntry(conf))
+	b.topicCacheMu.Lock()
+	b.topicCache[fenceTestTopic.String()] = &topicCacheEntry{conf: conf, expiresAt: time.Now().Add(time.Hour)}
+	b.topicCacheMu.Unlock()
+
+	if resp := fetch(t, b, old[0], 0); resp.ErrorCode != 1 || len(resp.Messages) != 0 {
+		t.Fatalf("unassigned, unsealed loaded range: code %d %q, %d messages; want it refused", resp.ErrorCode, resp.Error, len(resp.Messages))
+	}
+
+	// a cache that predates the assignment does not refuse what topic.conf assigns
+	f.put(topicConfPath, topicConfEntry(&mq_pb.ConfigureTopicResponse{BrokerPartitionAssignments: assignments(old, "")}))
+	b.topicCacheMu.Lock()
+	b.topicCache[fenceTestTopic.String()] = &topicCacheEntry{conf: conf, expiresAt: time.Now().Add(time.Hour)}
+	b.topicCacheMu.Unlock()
+	if resp := fetch(t, b, old[0], 0); resp.Error != "" || len(resp.Messages) != 1 {
+		t.Fatalf("assigned in topic.conf, stale cache: %q, %d messages; want the record", resp.Error, len(resp.Messages))
+	}
+}
+
 // A fetch in a stretch of a retired range that no stored entry holds moves on
 // to the next offset that does, so a consumer does not ask again forever.
 func TestRetiredFetchMovesPastAGap(t *testing.T) {

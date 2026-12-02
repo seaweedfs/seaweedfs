@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 
@@ -104,7 +105,21 @@ func (b *MessageQueueBroker) GetOrGenerateLocalPartition(t topic.Topic, partitio
 	if localTopicPartition != nil && partition.UnixTimeNs != 0 && !sameGeneration(t, localTopicPartition.Partition, partition) {
 		return nil, fmt.Errorf("topic %v partition %v loaded as %v: %w", t, partition, localTopicPartition.Partition, errGenerationNotAssigned)
 	}
+	if localTopicPartition != nil && partition.UnixTimeNs != 0 && !assignsGeneration(t, conf, partition) {
+		// loaded but no longer assigned: its drain is pending and nothing has sealed it,
+		// so it may still change; the cache may also predate the assignment that loaded it
+		b.invalidateTopicCache(t)
+		if conf, err = b.getTopicConfFromCache(context.Background(), t); err != nil || !assignsGeneration(t, conf, partition) {
+			return nil, fmt.Errorf("topic %v partition %v is not assigned: %w", t, partition, errGenerationNotAssigned)
+		}
+	}
 	return localTopicPartition, nil
+}
+
+func assignsGeneration(t topic.Topic, conf *mq_pb.ConfigureTopicResponse, partition topic.Partition) bool {
+	return slices.ContainsFunc(conf.GetBrokerPartitionAssignments(), func(a *mq_pb.BrokerPartitionAssignment) bool {
+		return sameGeneration(t, topic.FromPbPartition(a.Partition), partition)
+	})
 }
 
 // invalidateTopicCache removes a topic from the unified cache
