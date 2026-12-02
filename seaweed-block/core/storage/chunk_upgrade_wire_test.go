@@ -123,8 +123,11 @@ func TestV11UpgradePassStopResumesAtTheCursor(t *testing.T) {
 	}
 	_, epoch := s.ChunkStateMarker()
 	cur, err := readUpgradePassCursor(chunkRecordDir(path), epoch)
-	if err != nil || cur.Next != at+1 || cur.Compared != at+1 {
-		t.Fatalf("the cursor at the stop: %+v %v; want next %d with every chunk below it compared", cur, err, at+1)
+	// The stop lands inside chunk at's compare: the cursor is at+1 when that
+	// compare completed, at when it was cut short; every chunk below it is
+	// compared either way.
+	if err != nil || (cur.Next != at && cur.Next != at+1) || cur.Compared != cur.Next {
+		t.Fatalf("the cursor at the stop: %+v %v; want next %d or %d with every chunk below it compared", cur, err, at, at+1)
 	}
 	crashStore(t, s)
 	r := reopenRecovered(t, path)

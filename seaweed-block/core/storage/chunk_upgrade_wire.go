@@ -52,8 +52,11 @@ func (l *chunkLayerImpl) startUpgradePass(upgradedNow bool) error {
 	if statErr != nil && !os.IsNotExist(statErr) {
 		return statErr
 	}
-	firstU, anyU := sh.firstUnknown()
-	if os.IsNotExist(statErr) && !anyU {
+	// No cursor: a pass starts only after an unseeded upgrade by this attach
+	// (its chunks are unknown) or when a page was rebuilt at open. Chunks
+	// unknown only because they were written are dirty: cuts take them.
+	_, anyU := sh.firstUnknown()
+	if os.IsNotExist(statErr) && !(upgradedNow && anyU) && !sh.rebuilt {
 		state := "none"
 		if upgradedNow && l.cfg.CleanStop != nil {
 			state = "seeded"
@@ -67,11 +70,12 @@ func (l *chunkLayerImpl) startUpgradePass(upgradedNow bool) error {
 	if err != nil {
 		return err
 	}
-	// The open may have rebuilt a page (damage, a stale page) and left
-	// chunks unknown again below the persisted cursor, or below a pass that
-	// had ended: the pass rewinds to the first of them before it runs.
-	if anyU {
-		if err := p.Rewind(firstU); err != nil {
+	// A page rebuilt at open (damage, a stale page) left its chunks unknown
+	// again, possibly behind the persisted cursor or a pass that had ended:
+	// the cursor goes back, durably, to the first chunk of the earliest
+	// rebuilt page (the kernel's cursor_back) before any request is admitted.
+	if sh.rebuilt {
+		if err := p.Rewind(sh.cursorBack); err != nil {
 			return err
 		}
 	}
