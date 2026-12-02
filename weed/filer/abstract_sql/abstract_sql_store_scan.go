@@ -100,7 +100,8 @@ func (store *AbstractSqlStore) readRowInSnapshot(ctx context.Context, tx *sql.Tx
 		}
 	}
 	var data []byte
-	err := tx.QueryRowContext(ctx, store.GetSqlFind(table), util.HashStringToLong(shortDir), name, shortDir).Scan(&data)
+	sqlText, args := store.GetSqlFind(table, EntryRowKey(shortDir, name))
+	err := tx.QueryRowContext(ctx, sqlText, args...).Scan(&data)
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}
@@ -227,7 +228,8 @@ func (store *AbstractSqlStore) listBucketNames(ctx context.Context, tx *sql.Tx, 
 		}
 		var rows []row
 		if err := func() error {
-			res, err := tx.QueryContext(ctx, store.GetSqlListExclusive(DEFAULT_TABLE), util.HashStringToLong(bucketsRoot), startFrom, bucketsRoot, "%", page)
+			sqlText, args := store.GetSqlListExclusive(DEFAULT_TABLE, bucketsRoot, startFrom, "%", page)
+			res, err := tx.QueryContext(ctx, sqlText, args...)
 			if err != nil {
 				return fmt.Errorf("list %s: %v", bucketsRoot, err)
 			}
@@ -276,7 +278,7 @@ func (store *AbstractSqlStore) scanOneTable(ctx context.Context, tx *sql.Tx, t s
 		name, dir string
 		data      []byte
 	}
-	cursorHash, cursorName := int64(math.MinInt64), ""
+	cursor := RowKey{DirHash: math.MinInt64}
 	firstPage := true
 	for {
 		var page []row
@@ -289,7 +291,7 @@ func (store *AbstractSqlStore) scanOneTable(ctx context.Context, tx *sql.Tx, t s
 				return fmt.Errorf("scan table %s: %v", t.table, err)
 			}
 		}
-		sqlText, args := store.GetSqlScanPage(t.table, cursorHash, cursorName, scanPageSize)
+		sqlText, args := store.GetSqlScanPage(t.table, cursor, scanPageSize)
 		rows, err := tx.QueryContext(ctx, sqlText, args...)
 		if err != nil {
 			if t.cachedOnly && isMissingTableError(err) {
@@ -314,7 +316,7 @@ func (store *AbstractSqlStore) scanOneTable(ctx context.Context, tx *sql.Tx, t s
 		}
 
 		for _, r := range page {
-			cursorHash, cursorName = r.dirHash, r.name
+			cursor = RowKey{DirHash: r.dirHash, Name: r.name, Directory: r.dir}
 			if r.dirHash != util.HashStringToLong(r.dir) {
 				continue // a key-value record, see GenDirAndName
 			}

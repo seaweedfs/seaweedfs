@@ -28,9 +28,10 @@ func (store *AbstractSqlStore) KvPut(ctx context.Context, key []byte, value []by
 
 	db := store.kvDB(ctx)
 
-	dirStr, dirHash, name := GenDirAndName(key)
+	rowKey := kvRowKey(key)
 
-	_, err = db.ExecContext(ctx, store.GetSqlInsert(DEFAULT_TABLE), dirHash, name, dirStr, value)
+	sqlText, args := store.GetSqlInsert(DEFAULT_TABLE, rowKey, value)
+	_, err = db.ExecContext(ctx, sqlText, args...)
 	if err == nil {
 		return
 	}
@@ -43,7 +44,8 @@ func (store *AbstractSqlStore) KvPut(ctx context.Context, key []byte, value []by
 	// now the insert failed possibly due to duplication constraints
 	glog.V(1).InfofCtx(ctx, "kv insert falls back to update: %s", err)
 
-	res, err := db.ExecContext(ctx, store.GetSqlUpdate(DEFAULT_TABLE), value, dirHash, name, dirStr)
+	sqlText, args = store.GetSqlUpdate(DEFAULT_TABLE, rowKey, value)
+	res, err := db.ExecContext(ctx, sqlText, args...)
 	if err != nil {
 		return fmt.Errorf("kv upsert: %s", err)
 	}
@@ -60,8 +62,8 @@ func (store *AbstractSqlStore) KvGet(ctx context.Context, key []byte) (value []b
 
 	db := store.kvDB(ctx)
 
-	dirStr, dirHash, name := GenDirAndName(key)
-	row := db.QueryRowContext(ctx, store.GetSqlFind(DEFAULT_TABLE), dirHash, name, dirStr)
+	sqlText, args := store.GetSqlFind(DEFAULT_TABLE, kvRowKey(key))
+	row := db.QueryRowContext(ctx, sqlText, args...)
 
 	err = row.Scan(&value)
 
@@ -85,20 +87,18 @@ func (store *AbstractSqlStore) KvBatchGet(ctx context.Context, keys [][]byte) (m
 	values := make(map[string][]byte, len(keys))
 	for start := 0; start < len(keys); start += kvBatchGetSize {
 		batch := keys[start:min(start+kvBatchGetSize, len(keys))]
-		type row struct {
-			dirHash         int64
-			name, directory string
-		}
+		type row struct{ name, directory string }
 		asked := make(map[row][]string, len(batch))
-		args := make([]interface{}, 0, 3*len(batch))
+		rowKeys := make([]RowKey, 0, len(batch))
 		for _, key := range batch {
-			dirStr, dirHash, name := GenDirAndName(key)
-			r := row{dirHash, name, dirStr}
+			rowKey := kvRowKey(key)
+			r := row{rowKey.Name, rowKey.Directory}
 			asked[r] = append(asked[r], string(key))
-			args = append(args, dirHash, name, dirStr)
+			rowKeys = append(rowKeys, rowKey)
 		}
 		if err := func() error {
-			rows, err := db.QueryContext(ctx, store.GetSqlFindBatch(DEFAULT_TABLE, len(batch)), args...)
+			sqlText, args := store.GetSqlFindBatch(DEFAULT_TABLE, rowKeys)
+			rows, err := db.QueryContext(ctx, sqlText, args...)
 			if err != nil {
 				return err
 			}
@@ -106,7 +106,7 @@ func (store *AbstractSqlStore) KvBatchGet(ctx context.Context, keys [][]byte) (m
 			for rows.Next() {
 				var r row
 				var value []byte
-				if err := rows.Scan(&r.dirHash, &r.name, &r.directory, &value); err != nil {
+				if err := rows.Scan(&r.name, &r.directory, &value); err != nil {
 					return err
 				}
 				for _, key := range asked[r] {
@@ -125,9 +125,8 @@ func (store *AbstractSqlStore) KvDelete(ctx context.Context, key []byte) (err er
 
 	db := store.kvDB(ctx)
 
-	dirStr, dirHash, name := GenDirAndName(key)
-
-	res, err := db.ExecContext(ctx, store.GetSqlDelete(DEFAULT_TABLE), dirHash, name, dirStr)
+	sqlText, args := store.GetSqlDelete(DEFAULT_TABLE, kvRowKey(key))
+	res, err := db.ExecContext(ctx, sqlText, args...)
 	if err != nil {
 		return fmt.Errorf("kv delete: %s", err)
 	}
@@ -139,6 +138,11 @@ func (store *AbstractSqlStore) KvDelete(ctx context.Context, key []byte) (err er
 
 	return nil
 
+}
+
+func kvRowKey(key []byte) RowKey {
+	dirStr, dirHash, name := GenDirAndName(key)
+	return RowKey{DirHash: dirHash, Name: name, Directory: dirStr}
 }
 
 func GenDirAndName(key []byte) (dirStr string, dirHash int64, name string) {
