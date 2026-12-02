@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -294,6 +295,42 @@ func TestGrantWaitsAreReconciledPerServerAndVolume(t *testing.T) {
 	}
 	if kept := r.m.grantWaitKept("node-b\x00vb"); !kept {
 		t.Fatal("vb's wait timer was dropped by another node's reconcile")
+	}
+}
+
+// A status snapshot that read the placements before a newer one never
+// reconciles after it: snapshot A holds its read (no placement yet) while
+// vb is placed on an unreported node and snapshot B is started; B waits for
+// A, then starts vb's wait, and the wait stays.
+func TestAnOlderStatusSnapshotNeverDropsANewerOnesWait(t *testing.T) {
+	r := newIsolationRig(t, false, t.TempDir(), t.TempDir())
+	if _, err := r.m.Lifecycle().Nodes.RegisterNode(lifecycle.NodeRegistration{ServerID: "node-b", DataAddr: "127.0.0.1:19351", CtrlAddr: "127.0.0.1:19352"}); err != nil {
+		t.Fatal(err)
+	}
+	r.createVolume(t, "vb")
+	now := time.Now()
+	var once sync.Once
+	bDone := make(chan struct{})
+	bRanDuringA := false
+	r.m.testGrantWaitsRead = func() {
+		once.Do(func() {
+			r.place(t, "vb", "node-b")
+			go func() { r.m.ObservationSnapshot(now); close(bDone) }()
+			select {
+			case <-bDone:
+				bRanDuringA = true
+			case <-time.After(300 * time.Millisecond):
+			}
+		})
+	}
+	r.m.ObservationSnapshot(now) // A: read before vb was placed
+	<-bDone
+	r.m.testGrantWaitsRead = nil
+	if bRanDuringA {
+		t.Fatal("snapshot B reconciled while snapshot A held its older read")
+	}
+	if !r.m.grantWaitKept("node-b\x00vb") {
+		t.Fatal("vb's wait, started by the newer snapshot, was dropped by the older one")
 	}
 }
 

@@ -193,15 +193,24 @@ type grantWaitEntry struct {
 // it (granted, reported, unplaced, removed) is dropped, a new one starts
 // now. The key is server and volume, so waits on different servers never
 // reset each other.
-func (h *Host) grantWaits(placements []lifecycle.PlacementIntent, now time.Time) map[string][]grantWaitEntry {
+func (h *Host) grantWaits(now time.Time) map[string][]grantWaitEntry {
 	out := map[string][]grantWaitEntry{}
 	live := map[string]bool{}
-	// One snapshot at a time computes the set and reconciles against it, so
-	// a concurrent snapshot never drops an entry this one just started.
+	// One snapshot at a time reads the placements, computes the set and
+	// reconciles against it: the read is under the lock, so a snapshot that
+	// read older placements never reconciles after a newer one and drops an
+	// entry it started.
 	h.grantWaitMu.Lock()
 	defer h.grantWaitMu.Unlock()
 	if h.grantWait == nil {
 		h.grantWait = map[string]time.Time{}
+	}
+	var placements []lifecycle.PlacementIntent
+	if stores := h.Lifecycle(); stores != nil {
+		placements = stores.Placements.ListPlacements()
+	}
+	if hook := h.testGrantWaitsRead; hook != nil {
+		hook()
 	}
 	if h.formatLevel() > 0 {
 		window := h.grantStartupWindow()
@@ -224,6 +233,9 @@ func (h *Host) grantWaits(placements []lifecycle.PlacementIntent, now time.Time)
 					h.grantWait[key] = now
 				}
 				waited := now.Sub(first)
+				if waited < 0 { // a caller's now taken before another snapshot started this wait
+					waited = 0
+				}
 				out[slot.ServerID] = append(out[slot.ServerID], grantWaitEntry{volume: p.VolumeID, waited: waited, late: waited > window})
 			}
 		}

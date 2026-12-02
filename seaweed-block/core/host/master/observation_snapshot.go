@@ -28,7 +28,7 @@ func (h *Host) ObservationSnapshot(now time.Time) ops.ClusterEvidence {
 
 	cluster.Nodes = observationNodes(snapshot.Nodes, snapshot.Placements)
 	cluster.Volumes = h.observationVolumes(snapshot)
-	waits := h.grantWaits(snapshot.Placements, now)
+	waits := h.grantWaits(now)
 	for i := range cluster.Nodes {
 		node := cluster.Nodes[i].NodeName
 		nodeWaits := waits[node]
