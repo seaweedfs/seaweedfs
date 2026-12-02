@@ -153,6 +153,7 @@ type Host struct {
 	statusHTTP          *http.Server
 	journal             *journalIsolation
 	reads               *readsLevels     // each server's reported format read level (format_gate.go)
+	grantWait           sync.Map         // volume -> time.Time: first seen placed on an unreported host without its grant (format_gate.go)
 	format              formatLevelState // the cluster's format level (format_gate.go)
 	finalizeMu          sync.Mutex       // serializes the format finalize and host retires (format_gate.go)
 	// testPublicationAdmission, when a test sets it before Start, wraps each

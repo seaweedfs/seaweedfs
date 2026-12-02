@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/seaweedfs/seaweed-block/core/lifecycle"
 	control "github.com/seaweedfs/seaweed-block/core/rpc/control"
 	"github.com/seaweedfs/seaweed-block/core/rpc/lifecycleclient"
 	"google.golang.org/grpc/codes"
@@ -168,6 +169,38 @@ func (h *Host) awaitingFirstReport(server string) bool {
 	}
 	_, ok := h.reads.of(server, h.servedBy(server))
 	return !ok
+}
+
+// grantStartupWindow is how long a placed volume may wait for its grant on a
+// host that has not reported before the status calls it late: the master's
+// freshness window (a started holder reports within it).
+func (h *Host) grantStartupWindow() time.Duration {
+	return h.cfg.Freshness.EffectiveFreshnessWindow()
+}
+
+// grantsWaitingPastStartup names the volumes placed on server that have no
+// authority line yet and have waited past the startup window since this
+// master first saw them waiting, each with its wait. A volume that has its
+// line, or that no longer names server, leaves the record.
+func (h *Host) grantsWaitingPastStartup(server string, placements []lifecycle.PlacementIntent, now time.Time) []string {
+	window := h.grantStartupWindow()
+	var late []string
+	for _, p := range placements {
+		onServer := false
+		for _, s := range p.Slots {
+			onServer = onServer || s.ServerID == server
+		}
+		if _, granted := h.Publisher().VolumeAuthorityLine(p.VolumeID); granted || !onServer {
+			h.grantWait.Delete(p.VolumeID)
+			continue
+		}
+		v, _ := h.grantWait.LoadOrStore(p.VolumeID, now)
+		if waited := now.Sub(v.(time.Time)); waited > window {
+			late = append(late, fmt.Sprintf("%s (waiting %s, window %s)", p.VolumeID, waited.Round(time.Second), window))
+		}
+	}
+	sort.Strings(late)
+	return late
 }
 
 // placementTooOld names why server may not be chosen as a placement target

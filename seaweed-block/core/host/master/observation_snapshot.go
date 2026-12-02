@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/seaweedfs/seaweed-block/core/authority"
@@ -28,12 +29,22 @@ func (h *Host) ObservationSnapshot(now time.Time) ops.ClusterEvidence {
 	cluster.Nodes = observationNodes(snapshot.Nodes, snapshot.Placements)
 	cluster.Volumes = h.observationVolumes(snapshot)
 	for i := range cluster.Nodes {
-		if h.awaitingFirstReport(cluster.Nodes[i].NodeName) {
-			cluster.Nodes[i].Conditions = append(cluster.Nodes[i].Conditions, ops.ObservationCondition{
-				Type: "FormatLevel", Status: "AwaitingReport", Reason: "awaiting_first_report", Severity: "info", // the grant gate keeps it from serving: nothing is degraded by a spare host
-				Message: fmt.Sprintf("awaiting report: no format read level reported since the master started; no new work until its first heartbeat (cluster format level %d)", h.formatLevel()),
-			})
+		node := cluster.Nodes[i].NodeName
+		if !h.awaitingFirstReport(node) {
+			continue
 		}
+		// An idle unreported host is info (the grant gate keeps it from
+		// serving: nothing is degraded); a host holding a placed volume that
+		// has waited for its grant past its startup window is a warning,
+		// naming each such volume and its wait (r2.877).
+		severity, message := "info", fmt.Sprintf("awaiting report: no format read level reported since the master started; no grant until its first heartbeat (cluster format level %d)", h.formatLevel())
+		if late := h.grantsWaitingPastStartup(node, snapshot.Placements, now); len(late) > 0 {
+			severity = "warning"
+			message += "; placed volumes waiting for their grant past the startup window: " + strings.Join(late, ", ")
+		}
+		cluster.Nodes[i].Conditions = append(cluster.Nodes[i].Conditions, ops.ObservationCondition{
+			Type: "FormatLevel", Status: "AwaitingReport", Reason: "awaiting_first_report", Severity: severity, Message: message,
+		})
 	}
 	cluster.Events = h.events.list("")
 	cluster.Status = clusterStatus(cluster.Volumes, cluster.Nodes)

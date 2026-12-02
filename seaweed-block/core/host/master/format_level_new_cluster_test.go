@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/seaweedfs/seaweed-block/core/authority"
 	"github.com/seaweedfs/seaweed-block/core/lifecycle"
+	"github.com/seaweedfs/seaweed-block/core/ops"
 	control "github.com/seaweedfs/seaweed-block/core/rpc/control"
 )
 
@@ -197,5 +199,43 @@ func TestTheGrantReadsTheHoldersOwnReportNotASiblings(t *testing.T) {
 	}
 	if published, err := grant(); err != nil || !published {
 		t.Fatalf("v's grant after v's own report: err %v, published %v; want granted", err, published)
+	}
+}
+
+// On a new cluster an idle unreported host is info: the cluster stays ok. A
+// host that holds a placed volume waiting for its grant past the startup
+// window is a warning: the nodes degrade the cluster and the condition names
+// the volume and its wait (r2.877). Before the window it is still info.
+func TestAnIdleUnreportedHostLeavesTheClusterOKALateGrantDegradesIt(t *testing.T) {
+	r := newIsolationRig(t, false, t.TempDir(), t.TempDir())
+	if _, err := r.m.Lifecycle().Nodes.RegisterNode(lifecycle.NodeRegistration{ServerID: "node-b", DataAddr: "127.0.0.1:19321", CtrlAddr: "127.0.0.1:19322"}); err != nil {
+		t.Fatal(err)
+	}
+	condition := func(now time.Time) (ops.ObservationCondition, []ops.NodeEvidence, string) {
+		snap := r.m.ObservationSnapshot(now)
+		for _, n := range snap.Nodes {
+			for _, c := range n.Conditions {
+				if n.NodeName == "node-b" && c.Reason == "awaiting_first_report" {
+					return c, snap.Nodes, snap.Status
+				}
+			}
+		}
+		t.Fatal("node-b has no awaiting_first_report condition")
+		return ops.ObservationCondition{}, nil, ""
+	}
+	c, _, status := condition(time.Now())
+	if c.Severity != "info" || status != ops.ObservationStatusOK {
+		t.Fatalf("an idle unreported host: severity %q, cluster %q; want info and ok", c.Severity, status)
+	}
+	r.createVolume(t, "waiting")
+	r.place(t, "waiting", "node-b")
+	now := time.Now()
+	c, nodes, _ := condition(now) // first seen waiting now
+	if c.Severity != "info" || clusterStatus(nil, nodes) != ops.ObservationStatusOK {
+		t.Fatalf("a placed volume within its startup window: severity %q; want info", c.Severity)
+	}
+	c, nodes, _ = condition(now.Add(r.m.grantStartupWindow() + time.Second))
+	if c.Severity != "warning" || clusterStatus(nil, nodes) != ops.ObservationStatusDegraded || !strings.Contains(c.Message, "waiting (waiting") {
+		t.Fatalf("a placed volume past its startup window: severity %q, nodes status %q, message %q; want a warning naming the volume", c.Severity, clusterStatus(nil, nodes), c.Message)
 	}
 }
