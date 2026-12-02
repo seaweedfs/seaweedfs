@@ -283,7 +283,7 @@ func TestScanFindsEveryBucketTable(t *testing.T) {
 		}
 	}
 	var want []string
-	for _, bucket := range []string{"abc", "abc-d", "abc.d", "abc0", "abcd", "abd"} {
+	for _, bucket := range []string{"abc", "abc-d", "abc.d", "abc0", "abcd", "abe"} {
 		writer.OnBucketCreation(bucket)
 		insert("/buckets/"+bucket, os.ModeDir|0755)
 		insert("/buckets/"+bucket+"/obj", 0644)

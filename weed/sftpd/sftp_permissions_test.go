@@ -759,3 +759,41 @@ func TestRenameEntryRejectsConcurrentTarget(t *testing.T) {
 		t.Error("expected rename to fail when the target appears concurrently and the user lacks delete access")
 	}
 }
+
+// A directory that still holds the target of a symlink it replaced is checked
+// as itself, and a dangling symlink is refused instead of panicking.
+func TestCheckFilePermissionFollowsOnlySymlinks(t *testing.T) {
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	filer := &permissionTestFiler{entries: map[string]*filer_pb.Entry{
+		"/":             {IsDirectory: true, Attributes: &filer_pb.FuseAttributes{FileMode: 0755}},
+		"/data":         {IsDirectory: true, Attributes: &filer_pb.FuseAttributes{FileMode: 0755}},
+		"/data/secret":  {IsDirectory: true, Attributes: &filer_pb.FuseAttributes{Uid: 2000, FileMode: uint32(os.ModeDir | 0700)}},
+		"/data/dir":     {IsDirectory: true, Attributes: &filer_pb.FuseAttributes{Uid: 1000, FileMode: uint32(os.ModeDir | 0771), SymlinkTarget: "/data/secret"}},
+		"/data/link":    {Attributes: &filer_pb.FuseAttributes{Uid: 1000, FileMode: uint32(os.ModeSymlink | 0777), SymlinkTarget: "/data/secret"}},
+		"/data/dangles": {Attributes: &filer_pb.FuseAttributes{Uid: 1000, FileMode: uint32(os.ModeSymlink | 0777), SymlinkTarget: "/data/missing"}},
+	}}
+	grpcServer := grpc.NewServer()
+	filer_pb.RegisterSeaweedFilerServer(grpcServer, filer)
+	go func() { _ = grpcServer.Serve(lis) }()
+	t.Cleanup(grpcServer.Stop)
+
+	_, port, _ := net.SplitHostPort(lis.Addr().String())
+	fs := &SftpServer{
+		filerAddr:      pb.ServerAddress("127.0.0.1:0." + port),
+		grpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials()),
+		user:           &user.User{Username: "alice", Uid: 1000, Gid: 1000, HomeDir: "/home/alice"},
+	}
+
+	if err := fs.CheckFilePermission("/data/dir", PermList); err != nil {
+		t.Errorf("directory checked as its stale target: %v", err)
+	}
+	if err := fs.CheckFilePermission("/data/link", PermList); err == nil {
+		t.Error("symlink not checked as its target")
+	}
+	if err := fs.CheckFilePermission("/data/dangles", PermRead); err == nil {
+		t.Error("dangling symlink allowed")
+	}
+}

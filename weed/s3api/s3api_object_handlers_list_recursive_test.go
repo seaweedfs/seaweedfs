@@ -1,0 +1,242 @@
+package s3api
+
+import (
+	"context"
+	"fmt"
+	"sort"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
+	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+)
+
+// recursiveFakeFiler answers ListEntriesRecursive from the same tree its
+// directory listings come from, in path order.
+type recursiveFakeFiler struct {
+	*fakeBucketDeleteFiler
+	declined       bool
+	recursiveCalls atomic.Int32
+	directoryCalls atomic.Int32
+}
+
+func (f *recursiveFakeFiler) ListEntries(req *filer_pb.ListEntriesRequest, stream filer_pb.SeaweedFiler_ListEntriesServer) error {
+	f.directoryCalls.Add(1)
+	return f.fakeBucketDeleteFiler.ListEntries(req, stream)
+}
+
+// LookupDirectoryEntry answers an empty name with the directory itself, as
+// the filer does.
+func (f *recursiveFakeFiler) LookupDirectoryEntry(ctx context.Context, req *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
+	if req.Name == "" {
+		dir, name := toDirAndName(req.Directory)
+		req = &filer_pb.LookupDirectoryEntryRequest{Directory: dir, Name: name}
+	}
+	return f.fakeBucketDeleteFiler.LookupDirectoryEntry(ctx, req)
+}
+
+func (f *recursiveFakeFiler) ListEntriesRecursive(req *filer_pb.ListEntriesRecursiveRequest, stream filer_pb.SeaweedFiler_ListEntriesRecursiveServer) error {
+	f.recursiveCalls.Add(1)
+	if f.declined {
+		return status.Error(codes.Unimplemented, "not this store")
+	}
+	type row struct {
+		dir   string
+		entry *filer_pb.Entry
+	}
+	var rows []row
+	from := req.Directory + "/" + req.Prefix
+	for dir, entries := range f.entriesByDir {
+		for _, e := range entries {
+			if p := dir + "/" + e.Name; strings.HasPrefix(p, from) && p > req.StartFrom {
+				rows = append(rows, row{dir, e})
+			}
+		}
+	}
+	sort.Slice(rows, func(i, j int) bool { return rows[i].dir+"/"+rows[i].entry.Name < rows[j].dir+"/"+rows[j].entry.Name })
+	for i, r := range rows {
+		if i == int(req.Limit) {
+			break
+		}
+		if err := stream.Send(&filer_pb.ListEntriesRecursiveResponse{Directory: r.dir, Entry: r.entry}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func recursiveListingTree() map[string][]*filer_pb.Entry {
+	keys, emptyDirs := branchedTreeKeys(12)
+	keys = append(keys, "a+b", "a-b/x", "a/x", "a/y/z", "a0", "日本/x", "m/c", "m+/c", "p/q", "u/.uploads/part",
+		".uploads/id/1", "d/.uploads", "z")
+	emptyDirs = append(emptyDirs, "e/f", "m2")
+	tree := filerTreeOf("/buckets/test", keys, emptyDirs)
+	mark := func(dir, name string, change func(*filer_pb.Entry)) {
+		for _, e := range tree[dir] {
+			if e.Name == name {
+				change(e)
+				return
+			}
+		}
+		panic(dir + "/" + name)
+	}
+	folder := func(e *filer_pb.Entry) { e.Attributes.Mime = s3_constants.FolderMimeType }
+	mark("/buckets/test", "m", folder)
+	mark("/buckets/test", "m+", folder)
+	mark("/buckets/test", "m2", func(e *filer_pb.Entry) { folder(e); e.Content = []byte("body") })
+	mark("/buckets/test", "p", func(e *filer_pb.Entry) { e.MarkPrefixObject() })
+	mark("/buckets/test/a", "y", folder)
+	return tree
+}
+
+func TestRecursiveListingMatchesTheWalk(t *testing.T) {
+	filer := &recursiveFakeFiler{fakeBucketDeleteFiler: &fakeBucketDeleteFiler{entriesByDir: recursiveListingTree()}}
+	s3a := newFailoverTestServer(t, startFakeFiler(t, filer))
+	s3a.option.BucketsPath = "/buckets"
+	s3a.bucketConfigCache = NewBucketConfigCache(time.Minute)
+	s3a.bucketConfigCache.Set("test", &BucketConfig{Name: "test"})
+
+	type page struct {
+		keys      []string
+		truncated bool
+		next      string
+	}
+	list := func(t *testing.T, fromStore bool, prefix, marker string, maxKeys uint16) page {
+		t.Helper()
+		if !fromStore {
+			s3a.recursiveListDeclined.Store("test", time.Now().Add(time.Hour))
+			defer s3a.recursiveListDeclined.Delete("test")
+		}
+		response, err := s3a.listFilerEntries(context.Background(), listObjectsRequest{bucket: "test", prefix: prefix, marker: marker, requestMarker: marker, maxKeys: maxKeys})
+		require.NoError(t, err)
+		var p page
+		for _, c := range response.Contents {
+			p.keys = append(p.keys, fmt.Sprintf("%s %d %s", c.Key, c.Size, c.ETag))
+		}
+		return page{p.keys, response.IsTruncated, response.NextMarker}
+	}
+	listAll := func(t *testing.T, fromStore bool, prefix string, maxKeys uint16) (keys []string, pages int) {
+		marker := ""
+		for ; ; pages++ {
+			require.Less(t, pages, 500, "listing did not terminate")
+			p := list(t, fromStore, prefix, marker, maxKeys)
+			keys = append(keys, p.keys...)
+			if !p.truncated {
+				return keys, pages + 1
+			}
+			require.Greater(t, p.next, marker)
+			marker = p.next
+		}
+	}
+
+	prefixes := []string{"", "a", "a/", "a-", "acct-0", "acct-03/", "acct-03/Contract/", "m", "m/", "m2/", "p", "p/", "u/", "d/", "日", "zz", "/a/"}
+	for _, prefix := range prefixes {
+		for _, maxKeys := range []uint16{1, 2, 5, 1000} {
+			t.Run(fmt.Sprintf("prefix=%q/max=%d", prefix, maxKeys), func(t *testing.T) {
+				want, _ := listAll(t, false, prefix, maxKeys)
+				before := filer.recursiveCalls.Load()
+				got, pages := listAll(t, true, prefix, maxKeys)
+				require.Equal(t, want, got)
+				if prefix == "" {
+					// the first page steps over the .uploads folder with a second read
+					pages++
+				}
+				require.Equal(t, int32(pages), filer.recursiveCalls.Load()-before, "one range read per page")
+			})
+		}
+	}
+
+	markers := []string{"a", "a+", "a+b", "a-b", "a-b/x", "a/", "a/x", "a/y", "a/y/", "m", "m+", "m/", "m/c", "m2", "p", "p/", "日本", "acct-03/Contract/rec-03"}
+	for _, prefix := range []string{"", "a", "m"} {
+		for _, marker := range markers {
+			for _, maxKeys := range []uint16{1, 3, 1000} {
+				want := list(t, false, prefix, marker, maxKeys)
+				got := list(t, true, prefix, marker, maxKeys)
+				require.Equal(t, want.keys, got.keys, "prefix %q marker %q max %d", prefix, marker, maxKeys)
+				if want.truncated {
+					require.True(t, got.truncated, "prefix %q marker %q max %d", prefix, marker, maxKeys)
+					require.Equal(t, want.next, got.next, "prefix %q marker %q max %d", prefix, marker, maxKeys)
+				}
+			}
+		}
+	}
+
+	t.Run("a filer that declines is asked again only after a while", func(t *testing.T) {
+		filer.declined = true
+		defer func() { filer.declined = false }()
+		s3a.recursiveListDeclined.Delete("test")
+		want, _ := listAll(t, false, "", 1000)
+		before := filer.recursiveCalls.Load()
+		got, _ := listAll(t, true, "", 1000)
+		got2, _ := listAll(t, true, "", 1000)
+		require.Equal(t, want, got)
+		require.Equal(t, want, got2)
+		require.Equal(t, int32(1), filer.recursiveCalls.Load()-before)
+		s3a.recursiveListDeclined.Delete("test")
+	})
+
+	t.Run("a deleted bucket's decline is dropped", func(t *testing.T) {
+		s3a.bucketRegistry = NewBucketRegistry(s3a)
+		s3a.recursiveListDeclined.Store("gone", time.Now().Add(time.Hour))
+		require.NoError(t, s3a.onBucketMetadataChange("/buckets", newDir("gone"), nil))
+		_, found := s3a.recursiveListDeclined.Load("gone")
+		require.False(t, found)
+	})
+
+	t.Run("folder objects without children fill a page in one read", func(t *testing.T) {
+		var dirs []string
+		for i := 0; i < 3000; i++ {
+			dirs = append(dirs, fmt.Sprintf("f%04d", i))
+		}
+		tree := filerTreeOf("/buckets/test", nil, dirs)
+		for _, e := range tree["/buckets/test"] {
+			e.Attributes.Mime = s3_constants.FolderMimeType
+		}
+		filer.entriesByDir = tree
+		defer func() { filer.entriesByDir = recursiveListingTree() }()
+		for _, marker := range []string{"", "f1500/"} {
+			for _, maxKeys := range []uint16{1, 3} {
+				want := list(t, false, "", marker, maxKeys)
+				before := filer.recursiveCalls.Load()
+				got := list(t, true, "", marker, maxKeys)
+				require.Equal(t, want, got, "marker %q max %d", marker, maxKeys)
+				require.Equal(t, int32(1), filer.recursiveCalls.Load()-before, "marker %q max %d", marker, maxKeys)
+			}
+		}
+	})
+
+	t.Run("upload parts are stepped over, not read", func(t *testing.T) {
+		keys := []string{".uploads0", ".uploads1/x", ".uploads-/y", "b"}
+		for i := 0; i < 3000; i++ {
+			keys = append(keys, fmt.Sprintf(".uploads/big/%04d.part", i))
+		}
+		filer.entriesByDir = filerTreeOf("/buckets/test", keys, nil)
+		defer func() { filer.entriesByDir = recursiveListingTree() }()
+		for _, prefix := range []string{"", ".", ".uploads", ".uploads/", ".uploads0"} {
+			for _, maxKeys := range []uint16{1, 1000} {
+				want, _ := listAll(t, false, prefix, maxKeys)
+				before := filer.recursiveCalls.Load()
+				got, pages := listAll(t, true, prefix, maxKeys)
+				require.Equal(t, want, got, "prefix %q max %d", prefix, maxKeys)
+				require.LessOrEqual(t, filer.recursiveCalls.Load()-before, int32(pages+1), "prefix %q max %d: the parts took windows of their own", prefix, maxKeys)
+			}
+		}
+	})
+
+	t.Run("a versions folder hands the page to the walk", func(t *testing.T) {
+		tree := recursiveListingTree()
+		tree["/buckets/test"] = append(tree["/buckets/test"], deleteMarkedVersionsDir("zz"))
+		filer.entriesByDir = tree
+		defer func() { filer.entriesByDir = recursiveListingTree() }()
+		want, _ := listAll(t, false, "", 1000)
+		dirCalls := filer.directoryCalls.Load()
+		got, _ := listAll(t, true, "", 1000)
+		require.Equal(t, want, got)
+		require.Greater(t, filer.directoryCalls.Load(), dirCalls, "the walk listed the page")
+	})
+}

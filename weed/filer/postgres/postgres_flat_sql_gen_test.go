@@ -44,6 +44,22 @@ func TestFlatStatementsAddressRowsByPath(t *testing.T) {
 	}
 }
 
+func TestFlatRecursiveListing(t *testing.T) {
+	gen := &SqlGenPostgresFlat{}
+	list, args := gen.GetSqlListRecursive("bkt", "/a/b", "/a/", "/a0", 100)
+	if !strings.Contains(list, "WHERE path>$1 AND path>=$2 AND path<$3 ORDER BY path ASC LIMIT $4") || len(args) != 4 || args[0] != "/a/b" || args[2] != "/a0" {
+		t.Fatalf("list %s %v", list, args)
+	}
+	list, args = gen.GetSqlListRecursive("bkt", "", "/", "", 100)
+	if strings.Contains(list, "$4") || len(args) != 3 {
+		t.Fatalf("unbounded list %s %v", list, args)
+	}
+	gen.ForceBinaryCollation = true
+	if list, _ = gen.GetSqlListRecursive("bkt", "", "/", "/0", 1); !strings.Contains(list, `ORDER BY path COLLATE "C"`) {
+		t.Fatalf("list without a byte-ordered column: %s", list)
+	}
+}
+
 func TestFlatPathListing(t *testing.T) {
 	gen := &SqlGenPostgresFlat{}
 	list, args := gen.GetSqlListPath("bkt", "/a", "/a/b", "/a/", "/a0", 100)

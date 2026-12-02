@@ -331,6 +331,7 @@ pub struct VifEcShardConfig {
 /// Serde-compatible representation of OldVersionVolumeInfo for legacy .vif JSON deserialization.
 /// Matches Go's protobuf OldVersionVolumeInfo where `DestroyTime` maps to `expire_at_sec`.
 #[derive(serde::Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 struct OldVersionVifVolumeInfo {
     #[serde(default)]
     pub files: Vec<VifRemoteFile>,
@@ -5260,8 +5261,11 @@ impl Volume {
             if content.trim().is_empty() {
                 return Ok(false);
             }
-            // Try protobuf-JSON (Go-compatible VolumeInfo via VifVolumeInfo)
-            if let Ok(vif_info) = serde_json::from_str::<VifVolumeInfo>(&content) {
+            // VifVolumeInfo ignores unknown fields, so an old-format file would
+            // parse as it too and lose its DestroyTime.
+            if serde_json::from_str::<OldVersionVifVolumeInfo>(&content).is_err()
+                && let Ok(vif_info) = serde_json::from_str::<VifVolumeInfo>(&content)
+            {
                 let pb_info = vif_info.to_pb();
                 if pb_info.read_only {
                     if pb_info.read_only_can_delete {
@@ -13917,5 +13921,34 @@ mod tests {
         };
         v.read_needle(&mut n1).unwrap();
         assert_eq!(n1.data, b"data-1");
+    }
+
+    #[test]
+    fn test_load_vif_reads_the_old_format_destroy_time() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().to_str().unwrap();
+        {
+            let _v = make_test_volume(dir);
+            std::fs::write(
+                format!("{}/1.vif", dir),
+                format!(
+                    r#"{{"files":[],"version":3,"replication":"000","BytesOffset":{},"datFileSize":"0","DestroyTime":"4102444800","readOnly":true}}"#,
+                    OFFSET_SIZE
+                ),
+            )
+            .unwrap();
+        }
+
+        let v = Volume::new(
+            dir,
+            dir,
+            VolumeId(1),
+            NeedleMapKind::InMemory,
+            &VolumeSpec::default(),
+        )
+        .unwrap();
+
+        assert_eq!(v.volume_info().expire_at_sec, 4102444800);
+        assert!(v.volume_info().read_only);
     }
 }

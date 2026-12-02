@@ -12,6 +12,7 @@ import (
 	"mime"
 	"net/http"
 	"net/url"
+	"os"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -2524,10 +2525,18 @@ func (s3a *S3ApiServer) setResponseHeaders(w http.ResponseWriter, r *http.Reques
 		w.Header().Set("Last-Modified", modTime.Format(http.TimeFormat))
 	}
 
+	// A symlink made through a mount holds no data, so it reads as an empty
+	// object; its type and target below tell it apart from an empty file.
+	isSymlink := os.FileMode(entry.GetAttributes().GetFileMode())&os.ModeSymlink != 0
+
 	// Set Content-Type
 	mimeType := ""
 	if entry.Attributes != nil && entry.Attributes.Mime != "" {
 		mimeType = entry.Attributes.Mime
+	}
+	if mimeType == "" && isSymlink {
+		// The name says nothing about an empty body; call it what file(1) does.
+		mimeType = s3_constants.SymlinkContentType
 	}
 	if mimeType == "" {
 		// Try to detect from entry name
@@ -2565,6 +2574,14 @@ func (s3a *S3ApiServer) setResponseHeaders(w http.ResponseWriter, r *http.Reques
 			}
 			w.Header()[headerKey] = []string{string(v)}
 		}
+	}
+
+	// The target goes out as user metadata, the one place AWS has for an
+	// object's own fields. It is not followed: it names a path on the client
+	// that made it. A target may hold any byte but NUL, so it is escaped like a
+	// key under encoding-type=url.
+	if isSymlink {
+		w.Header()[s3_constants.AmzMetaSymlinkTarget] = []string{urlPathEscape(entry.Attributes.GetSymlinkTarget())}
 	}
 
 	// Set tag count header (matches filer logic)

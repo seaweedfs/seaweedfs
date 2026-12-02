@@ -21,6 +21,7 @@ const DefaultFlatUpsertQuery = `INSERT INTO "%s" (path,directory,name,meta) VALU
 var (
 	_ = abstract_sql.SqlGenerator(&SqlGenPostgresFlat{})
 	_ = abstract_sql.PathListSqlGenerator(&SqlGenPostgresFlat{})
+	_ = abstract_sql.RecursiveListSqlGenerator(&SqlGenPostgresFlat{})
 )
 
 func flatPath(key abstract_sql.RowKey) string {
@@ -108,4 +109,17 @@ func (gen *SqlGenPostgresFlat) GetSqlListPath(tableName, dir, after, from, to st
 	}
 	return fmt.Sprintf(`SELECT directory, name, CASE WHEN directory=$1 THEN meta END FROM "%s" WHERE %s>$2 AND %s>=$3 AND %s<$4 ORDER BY %s ASC LIMIT $5`, tableIdent(tableName), path, path, path, path),
 		[]interface{}{dir, after, from, to, limit}
+}
+
+func (gen *SqlGenPostgresFlat) GetSqlListRecursive(tableName string, after, from, to string, limit int64) (string, []interface{}) {
+	path := "path"
+	if gen.ForceBinaryCollation {
+		path = `path COLLATE "C"`
+	}
+	if to == "" {
+		return fmt.Sprintf(`SELECT directory, name, meta FROM "%s" WHERE %s>$1 AND %s>=$2 ORDER BY %s ASC LIMIT $3`, tableIdent(tableName), path, path, path),
+			[]interface{}{after, from, limit}
+	}
+	return fmt.Sprintf(`SELECT directory, name, meta FROM "%s" WHERE %s>$1 AND %s>=$2 AND %s<$3 ORDER BY %s ASC LIMIT $4`, tableIdent(tableName), path, path, path, path),
+		[]interface{}{after, from, to, limit}
 }
