@@ -165,8 +165,10 @@ type WALStore struct {
 	testAfterAdmit func()
 	// testBeforeFileSync, when set, runs in syncFile just before fileSyncMu
 	// is taken. Tests only.
-	testBeforeFileSync  func()
-	testAfterFenceFsync func() // after each fence slice's fsync returns; tests only
+	testBeforeFileSync   func()
+	testBeforeFenceWrite func() error // before each fence slice's zero writes (an error fails the write); tests only
+	testBeforeFenceFsync func() error // before each fence slice's fsync (an error fails the fsync); tests only
+	testAfterFenceFsync  func()       // after each fence slice's fsync returns; tests only
 	// Generations cover completed append attempts and recovery publication.
 	walMutation     atomic.Uint64
 	durableMutation atomic.Uint64

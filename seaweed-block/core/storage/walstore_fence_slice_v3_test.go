@@ -102,10 +102,21 @@ func TestWALStoreV3FenceSlicesCountAfterEachSync(t *testing.T) {
 	writeSynced(t, s, 1, 1) // moves the head: the next recovery fences again
 	syncs := 0              // the fence's fsyncs that returned
 	s.testAfterFenceFsync = func() { syncs++ }
-	t.Cleanup(func() { s.testAfterFenceFsync = nil })
 	var slices []uint64
 	var syncsAt []int
 	before := s.CheckpointPersistence()
+	// At each slice's fsync the counter still holds only the completed slices.
+	s.testBeforeFenceFsync = func() error {
+		var done uint64
+		for _, b := range slices {
+			done += b
+		}
+		if counted := s.fenceZeroBytes.Load() - before.FenceZeroed; counted != done {
+			t.Errorf("slice %d counted before its fsync: counted %d, completed %d", len(slices), counted, done)
+		}
+		return nil
+	}
+	t.Cleanup(func() { s.testAfterFenceFsync, s.testBeforeFenceFsync = nil, nil })
 	s.v3.fenceSliceHook = func(n uint64) {
 		counted := s.fenceZeroBytes.Load() - before.FenceZeroed // atomics: the hook runs under the store lock
 		var reported uint64
@@ -192,4 +203,52 @@ func damageOpenRecord(t *testing.T, s *WALStore, lsn uint64) {
 		return
 	}
 	t.Fatalf("no WAL record with LSN %d", lsn)
+}
+
+// An injected failure of the second slice's zero write, or of its fsync,
+// stops the fence: the failing slice earns no counter or hook credit, the
+// fence is not recorded as completed (no repeat skip can rest on it), and
+// the store latches.
+func TestWALStoreV3FenceSliceWriteOrFsyncFailure(t *testing.T) {
+	for _, step := range []string{"write", "fsync"} {
+		t.Run(step, func(t *testing.T) {
+			const walSize = 2*fenceSliceBytes + 1<<20
+			s, err := createMappedWALStoreV3ForTest(filepath.Join(t.TempDir(), "volume"), 4096, 4096, walSize, WModeLagged, 64)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = s.Close() })
+			s.DisableAutoFlushForRecoveryTest()
+			writeSynced(t, s, 1, 1)
+			ioErr := errors.New("injected fence " + step + " failure")
+			calls := 0
+			fail := func() error {
+				if calls++; calls == 2 {
+					return ioErr
+				}
+				return nil
+			}
+			if step == "write" {
+				s.testBeforeFenceWrite = fail
+			} else {
+				s.testBeforeFenceFsync = fail
+			}
+			hooked := 0
+			s.v3.fenceSliceHook = func(uint64) { hooked++ }
+			lastBefore := s.v3.lastFence
+			before := s.CheckpointPersistence()
+			if _, err := s.Recover(); !errors.Is(err, ioErr) {
+				t.Fatalf("recovery over a failing slice %s: %v", step, err)
+			}
+			if got := s.fenceZeroBytes.Load() - before.FenceZeroed; got != fenceSliceBytes || hooked != 1 {
+				t.Fatalf("after the 2nd slice's %s failed: zeroed %d (want one slice, %d), hook calls %d", step, got, fenceSliceBytes, hooked)
+			}
+			if s.v3.lastFence != lastBefore {
+				t.Fatalf("a fence whose slice %s failed was recorded as completed", step)
+			}
+			if s.stickyIOFault() == nil {
+				t.Fatalf("a failed fence slice %s did not latch the store", step)
+			}
+		})
+	}
 }

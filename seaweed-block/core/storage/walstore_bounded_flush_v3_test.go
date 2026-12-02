@@ -291,15 +291,20 @@ func TestWALStoreV3HeldCheckpointEndsTheDrain(t *testing.T) {
 		t.Fatal(err)
 	}
 	s.SetRecycleFloorSource(&fakeRecycleFloorSource{floor: 6, anyActive: true})
-	done := make(chan error, 1)
-	go func() { done <- s.flusher.flushOnce() }()
-	select {
-	case err := <-done:
+	// The drain's own loop (flushOnceInternal's), bounded on this goroutine: a
+	// pass that repeats its batch fails here instead of hanging the package.
+	p := flushPass{limit: math.MaxUint64}
+	ended := false
+	for i := 0; i < 64 && !ended; i++ {
+		r, err := s.flusher.flushCycle(false, p)
 		if err != nil {
 			t.Fatal(err)
 		}
-	case <-time.After(10 * time.Second):
-		t.Fatal("a drain held by the recycle floor did not end")
+		ended = !r.more
+		p = r.next(r.frontier)
+	}
+	if !ended {
+		t.Fatal("a drain held by the recycle floor did not end within 64 cycles")
 	}
 	if cp := s.CheckpointLSN(); cp != 6 {
 		t.Fatalf("checkpoint=%d, want the floor 6", cp)
@@ -342,16 +347,17 @@ func TestWALStoreV3HeldThenJumpRetiresEveryEntryBelowTheCheckpoint(t *testing.T)
 	// Held at 6: a pass writes every entry to the extent, 7..12 stay dirty.
 	s.SetRecycleFloorSource(&fakeRecycleFloorSource{floor: 6, anyActive: true})
 	p := flushPass{limit: math.MaxUint64}
-	for {
+	ended := false
+	for i := 0; i < 64 && !ended; i++ { // bounded: a pass that repeats its batch fails below
 		r, err := s.flusher.flushCycle(false, p)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !r.more {
-			p = r.next(math.MaxUint64) // the run loop's position after the held pass
-			break
-		}
-		p = r.next(math.MaxUint64)
+		ended = !r.more
+		p = r.next(math.MaxUint64) // after the last cycle: the run loop's position after the held pass
+	}
+	if !ended {
+		t.Fatal("the held pass did not end within 64 cycles")
 	}
 	if cp := s.CheckpointLSN(); cp != 6 || s.dm.len() != 6 {
 		t.Fatalf("held pass: checkpoint=%d dirty=%d, want 6 and 6", cp, s.dm.len())
@@ -441,19 +447,33 @@ func TestWALStoreV3CheckpointStepsAreTimed(t *testing.T) {
 	s.v3.syncMu.Lock() // the leader role, held elsewhere
 	done := make(chan error, 1)
 	go func() { done <- s.flusher.flushOnce() }()
+	// join releases the leader role and waits, bounded, for the drain to end
+	// before the store's cleanup closes it, on every path.
+	join := func() error {
+		s.v3.syncMu.Unlock()
+		select {
+		case err := <-done:
+			return err
+		case <-time.After(10 * time.Second):
+			t.Fatal("the drain did not end within 10 s of the leader role's release")
+			return nil
+		}
+	}
 	deadline := time.Now().Add(5 * time.Second)
 	for {
 		if cur := s.CheckpointPersistence().CheckpointSteps; cur.Step == "leader_wait" && !cur.Since.IsZero() {
 			break
 		}
 		if time.Now().After(deadline) {
-			s.v3.syncMu.Unlock()
-			t.Fatalf("a checkpoint waiting for the leader role: %+v", s.CheckpointPersistence().CheckpointSteps)
+			seen := s.CheckpointPersistence().CheckpointSteps
+			if err := join(); err != nil {
+				t.Errorf("drain: %v", err)
+			}
+			t.Fatalf("a checkpoint waiting for the leader role: %+v", seen)
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
-	s.v3.syncMu.Unlock()
-	if err := <-done; err != nil {
+	if err := join(); err != nil {
 		t.Fatal(err)
 	}
 }

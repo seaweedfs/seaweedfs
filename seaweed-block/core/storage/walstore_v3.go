@@ -822,6 +822,13 @@ func (s *WALStore) fenceV3(E, floor, walSize uint64, sameNonce bool, walOffset u
 			n := min(r.Len-done, fenceSliceBytes)
 			off := int64(walOffset + r.Off + done)
 			err := s.syncFile(func() error {
+				if h := s.testBeforeFenceWrite; h != nil {
+					if err := h(); err != nil {
+						err = fmt.Errorf("storage: v3 drop fence: %w", err)
+						s.latchV3(err)
+						return err
+					}
+				}
 				for w := uint64(0); w < n; {
 					k := min(n-w, uint64(len(zero)))
 					if _, err := s.fd.WriteAt(zero[:k], off+int64(w)); err != nil {
@@ -833,6 +840,11 @@ func (s *WALStore) fenceV3(E, floor, walSize uint64, sameNonce bool, walOffset u
 				}
 				return nil
 			}, func() error {
+				if h := s.testBeforeFenceFsync; h != nil {
+					if err := h(); err != nil {
+						return err
+					}
+				}
 				if err := s.fd.Sync(); err != nil {
 					return err
 				}
