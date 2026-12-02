@@ -76,6 +76,54 @@ func TestWALHoldRealWALAgedBatchKeepsCapAndEarlierDeadline(t *testing.T) {
 	}
 }
 
+// A nonzero counter is historical evidence, not continuing progress. Once it
+// stops changing, the actual held append must get only one renewed window.
+func TestWALHoldSamplerFixedNonzeroProgressExpires(t *testing.T) {
+	for _, kind := range []string{"reclaim", "extent"} {
+		t.Run(kind, func(t *testing.T) {
+			s := admissionPressureV3(t, 15)
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := WithWALWriteHold(context.Background(), s, time.Now(), 25*time.Second, false)
+				defer cancel()
+				start := time.Now()
+				done := make(chan error, 1)
+				go func() { _, err := s.WriteContext(ctx, 16, blk(16)); FinishWALWriteHold(ctx, err); done <- err }()
+				synctest.Wait()
+				time.Sleep(4 * time.Second)
+				if kind == "reclaim" {
+					s.flusher.instr.reclaimedBytes.Add(4096)
+				} else {
+					s.flusher.instr.extentWriteBytes.Add(4096)
+				}
+				// This watchdog is independent of the counter and of the hold outcome.
+				stop, joined := make(chan struct{}), make(chan struct{})
+				go func() {
+					defer close(joined)
+					select {
+					case <-stop:
+					case <-time.After(8 * time.Second):
+						cancel()
+					}
+				}()
+				defer func() { close(stop); cancel(); <-joined }()
+				time.Sleep(2 * time.Second)
+				select {
+				case err := <-done:
+					t.Fatalf("progress did not renew once: %v", err)
+				default:
+				}
+				err := <-done
+				if elapsed := time.Since(start); !errors.Is(err, ErrWALReclaimStalled) || elapsed < 9*time.Second || elapsed > 9*time.Second+20*time.Millisecond {
+					t.Fatalf("fixed %s sample: elapsed=%s error=%v; want stall after 5s silence", kind, elapsed, err)
+				}
+				if s.WALHoldStatus().ActiveWaiters != 0 {
+					t.Fatal("hold waiter leaked")
+				}
+			})
+		})
+	}
+}
+
 // Drive the actual atomic sampler used by a pressure-held store append.
 func TestWALHoldSamplerRenewsOnlySuccessfulByteProgress(t *testing.T) {
 	for _, kind := range []string{"reclaim", "extent", "unchanged", "phase", "empty_cycle", "failed_write"} {
