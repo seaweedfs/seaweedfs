@@ -301,6 +301,11 @@ func (s3a *S3ApiServer) PutObjectHandler(w http.ResponseWriter, r *http.Request)
 
 		glog.Infof("PutObjectHandler: explicit directory marker %s/%s (contentType=%q, len=%d)",
 			bucket, object, objectContentType, r.ContentLength)
+		markerStorageClass, scCode := s3a.objectStorageClass(r.Header, bucket)
+		if scCode != s3err.ErrNone {
+			s3err.WriteErrorResponse(w, r, scCode)
+			return
+		}
 		// mkdir replaces this entry outright, so a lock recorded on the entry itself
 		// is what stands in the way -- not the latest version, which a versioned
 		// write of the same key is free to add to. Check it under the same lock the
@@ -339,10 +344,8 @@ func (s3a *S3ApiServer) PutObjectHandler(w http.ResponseWriter, r *http.Request)
 						entry.Extended = make(map[string][]byte)
 					}
 					entry.Extended[s3_constants.ExtETagKey] = []byte(dirEtag)
-					if sc := r.Header.Get(s3_constants.AmzStorageClass); sc != "" {
-						entry.Extended[s3_constants.AmzStorageClass] = []byte(sc)
-					} else {
-						s3a.applyBucketDefaultStorageClass(r.Header, bucket, entry.Extended)
+					if markerStorageClass != "" {
+						entry.Extended[s3_constants.AmzStorageClass] = []byte(markerStorageClass)
 					}
 					for key, value := range tagSet {
 						entry.Extended[S3TAG_PREFIX+key] = []byte(value)
@@ -713,8 +716,11 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 		return "", headerCode, SSEResponseMetadata{}
 	}
 	storageClass := r.Header.Get(s3_constants.AmzStorageClass)
-	if storageClass == "" && object != "" {
-		storageClass = s3a.bucketDefaultStorageClass(bucket)
+	if object != "" {
+		var scCode s3err.ErrorCode
+		if storageClass, scCode = s3a.objectStorageClass(r.Header, bucket); scCode != s3err.ErrNone {
+			return "", scCode, SSEResponseMetadata{}
+		}
 	}
 	// NEW OPTIMIZATION: Write directly to volume servers, bypassing filer proxy
 	// This eliminates the filer proxy overhead for PUT operations

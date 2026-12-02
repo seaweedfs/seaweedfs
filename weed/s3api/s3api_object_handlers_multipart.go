@@ -123,7 +123,10 @@ func (s3a *S3ApiServer) NewMultipartUploadHandler(w http.ResponseWriter, r *http
 		s3err.WriteErrorResponse(w, r, errCode)
 		return
 	}
-	s3a.applyBucketDefaultStorageClass(r.Header, bucket, metadata)
+	if errCode := s3a.applyBucketDefaultStorageClass(r.Header, bucket, metadata); errCode != s3err.ErrNone {
+		s3err.WriteErrorResponse(w, r, errCode)
+		return
+	}
 	for k, v := range metadata {
 		createMultipartUploadInput.Metadata[k] = aws.String(string(v))
 	}

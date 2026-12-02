@@ -13,6 +13,7 @@ import (
 	v4 "github.com/aws/aws-sdk-go/aws/signer/v4"
 	"github.com/gorilla/mux"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -95,6 +96,10 @@ func TestApplyBucketDefaultStorageClass(t *testing.T) {
 	metadata = map[string][]byte{}
 	s3a.applyBucketDefaultStorageClass(http.Header{}, "plain", metadata)
 	assert.NotContains(t, metadata, s3_constants.AmzStorageClass)
+
+	s3a.bucketConfigCache.SetNegativeCache("missing")
+	assert.Equal(t, s3err.ErrNoSuchBucket, s3a.applyBucketDefaultStorageClass(http.Header{}, "missing", map[string][]byte{}))
+	assert.Equal(t, s3err.ErrNone, s3a.applyBucketDefaultStorageClass(explicit, "missing", map[string][]byte{}))
 }
 
 func TestBucketDefaultStorageClassPersists(t *testing.T) {

@@ -75,20 +75,22 @@ func (s3a *S3ApiServer) GetBucketDefaultStorageClassHandler(w http.ResponseWrite
 	writeSuccessResponseXML(w, r, DefaultStorageClassConfiguration{Xmlns: s3_constants.S3Namespace, DefaultStorageClass: sc})
 }
 
-// bucketDefaultStorageClass is the class a new object gets when its write names none; "" means STANDARD.
-func (s3a *S3ApiServer) bucketDefaultStorageClass(bucket string) string {
+// objectStorageClass is the class a new object stores: the request's, else the bucket default ("" means STANDARD).
+func (s3a *S3ApiServer) objectStorageClass(h http.Header, bucket string) (string, s3err.ErrorCode) {
+	if sc := h.Get(s3_constants.AmzStorageClass); sc != "" {
+		return sc, s3err.ErrNone
+	}
 	config, errCode := s3a.getBucketConfig(bucket)
 	if errCode != s3err.ErrNone {
-		return ""
+		return "", errCode
 	}
-	return config.DefaultStorageClass
+	return config.DefaultStorageClass, s3err.ErrNone
 }
 
-func (s3a *S3ApiServer) applyBucketDefaultStorageClass(h http.Header, bucket string, metadata map[string][]byte) {
-	if h.Get(s3_constants.AmzStorageClass) != "" {
-		return
-	}
-	if sc := s3a.bucketDefaultStorageClass(bucket); sc != "" {
+func (s3a *S3ApiServer) applyBucketDefaultStorageClass(h http.Header, bucket string, metadata map[string][]byte) s3err.ErrorCode {
+	sc, errCode := s3a.objectStorageClass(h, bucket)
+	if errCode == s3err.ErrNone && sc != "" {
 		metadata[s3_constants.AmzStorageClass] = []byte(sc)
 	}
+	return errCode
 }
