@@ -711,12 +711,10 @@ func TestChunkReadAtPinnedChunkSurvivesARunningPrefetchInTheBudget(t *testing.T)
 	}
 	startPrefetch(rc, chunkSize)
 
-	read := make(chan error, 1)
-	go func() {
+	read := waitForBudgetWaiter(t, func() error {
 		_, err := rc.ReadChunkAt(context.Background(), buf, "chunk1", nil, false, 0, chunkSize, false)
-		read <- err
-	}()
-	waitForBudgetWaiter(t, read)
+		return err
+	})
 	if _, err := rc.readChunkAt(context.Background(), stream, make([]byte, 16<<10), "chunk0", nil, false, 16<<10, chunkSize, false); err != nil {
 		t.Fatal(err)
 	}
@@ -783,12 +781,10 @@ func TestChunkReadAtBudgetWaitWakesWhenAStreamReachesARunningDownload(t *testing
 		t.Fatal(err)
 	}
 	startPrefetch(rc, chunkSize)
-	read := make(chan error, 1)
-	go func() {
+	read := waitForBudgetWaiter(t, func() error {
 		_, err := rc.ReadChunkAt(context.Background(), make([]byte, 16<<10), "chunk1", nil, false, 0, chunkSize, false)
-		read <- err
-	}()
-	waitForBudgetWaiter(t, read)
+		return err
+	})
 	go func() {
 		_, _ = rc.readChunkAt(context.Background(), &chunkStream{}, make([]byte, 16<<10), "prefetched", nil, false, 0, chunkSize, false)
 	}()
