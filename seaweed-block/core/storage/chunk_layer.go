@@ -1133,6 +1133,13 @@ func (l *chunkLayerImpl) captureLocked(ctx context.Context, detach bool) (res ch
 	start := time.Now()
 	recoveredPublication := l.pending != nil
 	var st chunkCutStats
+	// payloadFloor is the cut's payload intervals each floored at a clock
+	// tick, for the pre-copy rate only (st.PayloadNs stays as measured).
+	var payloadFloor int64
+	addPayload := func(d int64) {
+		st.PayloadNs += d
+		payloadFloor += flooredPayload(d)
+	}
 	work := &cutAttemptObservation{}
 	ctx = context.WithValue(ctx, cutObservationKey{}, work)
 	persistCapturedMap := func(versions map[uint64]uint64) {
@@ -1179,7 +1186,7 @@ func (l *chunkLayerImpl) captureLocked(ctx context.Context, detach bool) (res ch
 			res.Stats = st
 			if !pauseStart.IsZero() {
 				fixed := time.Since(pauseStart).Nanoseconds() - st.PayloadNs + payloadBeforeBarrier
-				l.samplePrecopy(st, fixed)
+				l.samplePrecopy(st, fixed, payloadFloor)
 			}
 			res.CandidateTail = l.estimateCandidateTail(tailBytes)
 		}
@@ -1266,7 +1273,7 @@ func (l *chunkLayerImpl) captureLocked(ctx context.Context, detach bool) (res ch
 	if !guestFrozen {
 		staged, err = l.stage(ctx, &st, spill.bytes)
 	}
-	st.addPayload(time.Since(stageStart).Nanoseconds())
+	addPayload(time.Since(stageStart).Nanoseconds())
 	if err != nil {
 		return chunkCutResult{}, err
 	}
@@ -1450,7 +1457,7 @@ func (l *chunkLayerImpl) captureLocked(ctx context.Context, detach bool) (res ch
 
 	st.CopyNs = time.Since(copyStart).Nanoseconds()
 	if st.UploadedBytes > bytesBeforeCopy {
-		st.addPayload(st.CopyNs)
+		addPayload(st.CopyNs)
 	} else {
 		st.NonPayloadCopyNs += st.CopyNs
 	}
@@ -1533,7 +1540,7 @@ func (l *chunkLayerImpl) captureLocked(ctx context.Context, detach bool) (res ch
 		return chunkCutResult{}, fmt.Errorf("storage: capture upload: %w", errors.Join(errChunkRemoteUnavailable, errCutUpload, err))
 	}
 	if len(uploads) > 0 {
-		st.addPayload(time.Since(payloadStart).Nanoseconds())
+		addPayload(time.Since(payloadStart).Nanoseconds())
 	}
 	prepareStart = time.Now()
 	for _, u := range uploads {

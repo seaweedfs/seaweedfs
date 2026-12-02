@@ -12,7 +12,7 @@ func TestPrecopySampleHistoryKeepsNewest32(t *testing.T) {
 	const taken = 40
 	for i := 1; i <= taken; i++ {
 		// The fixed cost carries the sample's order.
-		l.samplePrecopy(chunkCutStats{CASNs: 1}, int64(i))
+		l.samplePrecopy(chunkCutStats{CASNs: 1}, int64(i), 0)
 	}
 	if len(l.precopySamples) != 32 {
 		t.Fatalf("sample history holds %d entries, want 32", len(l.precopySamples))

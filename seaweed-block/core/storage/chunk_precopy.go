@@ -453,14 +453,15 @@ func precopyFixedPartsFromSample(s precopySample) PrecopyFixedParts {
 // every 0.5 ms). It lowers the rate of an upload measured faster than that.
 const precopyPayloadClockFloor = time.Millisecond
 
-// addPayload adds one payload interval (d nanoseconds as measured) to the
-// cut's payload time, and to its tick-floored sum.
-func (st *chunkCutStats) addPayload(d int64) {
-	st.PayloadNs += d
-	st.payloadFloorNs += max(d, int64(precopyPayloadClockFloor))
-}
+// flooredPayload is one payload interval (d nanoseconds as measured) counted
+// at least one clock tick: an interval that ended below the clock's
+// resolution reads zero, so a rate taken from the raw sum would be too high.
+func flooredPayload(d int64) int64 { return max(d, int64(precopyPayloadClockFloor)) }
 
-func (l *chunkLayerImpl) samplePrecopy(st chunkCutStats, fixedNs int64) {
+// samplePrecopy records one cut's pre-copy sample. payloadFloorNs is the
+// cut's payload intervals each floored (flooredPayload), which the rate
+// divides by; st.PayloadNs stays the measured sum the cut reports.
+func (l *chunkLayerImpl) samplePrecopy(st chunkCutStats, fixedNs, payloadFloorNs int64) {
 	// A no-op root read is not a measurement of final CAS + confirmation.
 	if st.CASNs <= 0 {
 		if st.CASNs != 0 || (st.CASResult != "ok" && st.CASResult != "resolved-by-reread") {
@@ -477,7 +478,7 @@ func (l *chunkLayerImpl) samplePrecopy(st chunkCutStats, fixedNs int64) {
 		// read zero): the rate divides by the intervals each counted at least
 		// one tick, a lower bound, so a fast round is never a missing or an
 		// overstated sample.
-		div := max(time.Duration(st.payloadFloorNs), time.Duration(st.PayloadNs), precopyPayloadClockFloor)
+		div := max(time.Duration(payloadFloorNs), time.Duration(st.PayloadNs), precopyPayloadClockFloor)
 		s.rate = float64(st.UploadedBytes) / div.Seconds()
 	}
 	l.precopySamples = append(l.precopySamples, s)

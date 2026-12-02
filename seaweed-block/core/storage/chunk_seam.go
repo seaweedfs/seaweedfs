@@ -422,11 +422,6 @@ type chunkCutStats struct {
 	NonPayloadCopyNs int64
 
 	PayloadNs int64 // disjoint streaming/copy/upload wall intervals
-	// payloadFloorNs is PayloadNs with each interval counted at least one
-	// clock tick (precopyPayloadClockFloor): an interval that ended below
-	// the clock's resolution reads zero, so the rate a sample takes from
-	// PayloadNs would be too high. Only the pre-copy rate reads it.
-	payloadFloorNs int64
 
 	// Local validated WAL attempts and local copy duration, including savers.
 	COWWALReadAttempts uint64
