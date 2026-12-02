@@ -193,7 +193,7 @@ func (logBuffer *LogBuffer) ReadMessagesAtOffset(startOffset int64, maxMessages 
 		// Read from disk (this is async/non-blocking if the ReadFromDiskFn is properly implemented)
 		// The ReadFromDiskFn should handle its own timeouts and not block indefinitely
 		diskMessages, diskNextOffset, diskErr := readHistoricalDataFromDisk(
-			logBuffer, startOffset, maxMessages, maxBytes, highWaterMark)
+			logBuffer.ReadFromDiskFn, logBuffer.diskChunkCache, startOffset, maxMessages, maxBytes, highWaterMark)
 
 		if diskErr != nil {
 			glog.Errorf("[StatelessRead] CRITICAL: Disk read FAILED for offset %d: %v", startOffset, diskErr)
@@ -217,23 +217,79 @@ func (logBuffer *LogBuffer) ReadMessagesAtOffset(startOffset int64, maxMessages 
 	return messages, startOffset, highWaterMark, true, nil
 }
 
+// diskChunkSize is the offsets one disk read caches together.
+const diskChunkSize = 1000
+
+// NewDiskChunkCache caches the chunks a reader of stored files reads.
+func NewDiskChunkCache() *DiskChunkCache {
+	return &DiskChunkCache{chunks: make(map[int64]*CachedDiskChunk), maxChunks: 16}
+}
+
+// ReadFlushedMessagesAtOffset reads a partition that takes no more writes from
+// its stored files alone, answering as ReadMessagesAtOffset does for a live one:
+// out of range below logStartOffset, and the end of the partition at highWaterMark.
+func ReadFlushedMessagesAtOffset(readFromDisk LogReadFromDiskFuncType, cache *DiskChunkCache, logStartOffset, highWaterMark, startOffset int64, maxMessages, maxBytes int) (messages []*filer_pb.LogEntry, nextOffset int64, endOfPartition bool, err error) {
+	if startOffset < logStartOffset {
+		return nil, startOffset, false, fmt.Errorf("offset %d is before the log start offset %d: %w", startOffset, logStartOffset, ErrOffsetOutOfRange)
+	}
+	if startOffset >= highWaterMark {
+		return nil, startOffset, true, nil
+	}
+	messages, nextOffset, err = readHistoricalDataFromDisk(readFromDisk, cache, startOffset, maxMessages, maxBytes, highWaterMark)
+	if err == nil && len(messages) == 0 {
+		// no stored entry holds startOffset or the rest of its chunk: a gap in the
+		// offsets, or entries the log could not place; read on from the next one held
+		var next int64
+		if next, err = nextStoredOffset(readFromDisk, startOffset); err == nil {
+			if next < 0 || next >= highWaterMark {
+				return nil, highWaterMark, true, nil
+			}
+			messages, nextOffset, err = readHistoricalDataFromDisk(readFromDisk, cache, next, maxMessages, maxBytes, highWaterMark)
+			nextOffset = max(nextOffset, next)
+		}
+	}
+	if err != nil {
+		return nil, startOffset, false, fmt.Errorf("disk read failed for offset %d: %w", startOffset, err)
+	}
+	return messages, nextOffset, nextOffset >= highWaterMark, nil
+}
+
+// nextStoredOffset is the lowest offset at or after from that a stored entry
+// holds, among the first chunk's worth read, or -1 when none does.
+func nextStoredOffset(readFromDisk LogReadFromDiskFuncType, from int64) (int64, error) {
+	next, seen := int64(-1), 0
+	_, _, err := readFromDisk(NewMessagePositionFromOffset(from), 0, func(logEntry *filer_pb.LogEntry) (bool, error) {
+		if logEntry.Offset < from {
+			return false, nil
+		}
+		if next < 0 || logEntry.Offset < next {
+			next = logEntry.Offset
+		}
+		seen++
+		// files whose names sort out of offset order deliver entries out of order
+		return seen >= diskChunkSize, nil
+	})
+	return next, err
+}
+
 // readHistoricalDataFromDisk reads messages from disk for historical offsets
 // This is called when the requested offset is older than what's in memory
 // Uses an in-memory cache to avoid repeated disk I/O for the same chunks
 func readHistoricalDataFromDisk(
-	logBuffer *LogBuffer,
+	readFromDisk LogReadFromDiskFuncType,
+	cache *DiskChunkCache,
 	startOffset int64,
 	maxMessages int,
 	maxBytes int,
 	highWaterMark int64,
 ) (messages []*filer_pb.LogEntry, nextOffset int64, err error) {
-	const chunkSize = 1000 // Size of each cached chunk
+	const chunkSize = diskChunkSize
 
 	// Calculate chunk start offset (aligned to chunkSize boundary)
 	chunkStartOffset := (startOffset / chunkSize) * chunkSize
 
 	// Try to get from cache first
-	cachedMessages, cacheHit := getCachedDiskChunk(logBuffer, chunkStartOffset)
+	cachedMessages, cacheHit := getCachedDiskChunk(cache, chunkStartOffset)
 
 	if cacheHit {
 		result, nextOff := extractMessagesFromCache(cachedMessages, startOffset, maxMessages, maxBytes)
@@ -241,9 +297,9 @@ func readHistoricalDataFromDisk(
 			return result, nextOff, nil
 		}
 		// cached while later offsets were still in memory; they may be on disk by now
-		logBuffer.diskChunkCache.mu.Lock()
-		delete(logBuffer.diskChunkCache.chunks, chunkStartOffset)
-		logBuffer.diskChunkCache.mu.Unlock()
+		cache.mu.Lock()
+		delete(cache.chunks, chunkStartOffset)
+		cache.mu.Unlock()
 	}
 
 	// Not in cache - read entire chunk from disk for caching
@@ -275,7 +331,7 @@ func readHistoricalDataFromDisk(
 	}
 
 	// Read chunk from disk
-	_, _, readErr := logBuffer.ReadFromDiskFn(chunkPosition, 0, eachMessageFn)
+	_, _, readErr := readFromDisk(chunkPosition, 0, eachMessageFn)
 
 	if readErr != nil {
 		glog.Errorf("[DiskRead] CRITICAL: ReadFromDiskFn returned ERROR: %v", readErr)
@@ -285,7 +341,7 @@ func readHistoricalDataFromDisk(
 	// Cache the chunk for future reads
 	sort.Slice(chunkMessages, func(i, j int) bool { return chunkMessages[i].Offset < chunkMessages[j].Offset })
 	if len(chunkMessages) > 0 {
-		cacheDiskChunk(logBuffer, chunkStartOffset, chunkMessages[len(chunkMessages)-1].Offset, chunkMessages)
+		cacheDiskChunk(cache, chunkStartOffset, chunkMessages[len(chunkMessages)-1].Offset, chunkMessages)
 	} else {
 		glog.Errorf("[DiskRead] WARNING: ReadFromDiskFn returned 0 messages for chunkStart=%d", chunkStartOffset)
 	}
@@ -296,11 +352,11 @@ func readHistoricalDataFromDisk(
 }
 
 // getCachedDiskChunk retrieves a cached disk chunk if available
-func getCachedDiskChunk(logBuffer *LogBuffer, chunkStartOffset int64) ([]*filer_pb.LogEntry, bool) {
-	logBuffer.diskChunkCache.mu.RLock()
-	defer logBuffer.diskChunkCache.mu.RUnlock()
+func getCachedDiskChunk(cache *DiskChunkCache, chunkStartOffset int64) ([]*filer_pb.LogEntry, bool) {
+	cache.mu.RLock()
+	defer cache.mu.RUnlock()
 
-	if chunk, exists := logBuffer.diskChunkCache.chunks[chunkStartOffset]; exists {
+	if chunk, exists := cache.chunks[chunkStartOffset]; exists {
 		// Update last access time
 		chunk.lastAccess = time.Now()
 		return chunk.messages, true
@@ -310,18 +366,18 @@ func getCachedDiskChunk(logBuffer *LogBuffer, chunkStartOffset int64) ([]*filer_
 }
 
 // cacheDiskChunk stores a disk chunk in the cache with LRU eviction
-func cacheDiskChunk(logBuffer *LogBuffer, startOffset, endOffset int64, messages []*filer_pb.LogEntry) {
-	logBuffer.diskChunkCache.mu.Lock()
-	defer logBuffer.diskChunkCache.mu.Unlock()
+func cacheDiskChunk(cache *DiskChunkCache, startOffset, endOffset int64, messages []*filer_pb.LogEntry) {
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
 
 	// Check if we need to evict old chunks (LRU policy)
-	if len(logBuffer.diskChunkCache.chunks) >= logBuffer.diskChunkCache.maxChunks {
+	if len(cache.chunks) >= cache.maxChunks {
 		// Find least recently used chunk
 		var oldestOffset int64
 		var oldestTime time.Time
 		first := true
 
-		for offset, chunk := range logBuffer.diskChunkCache.chunks {
+		for offset, chunk := range cache.chunks {
 			if first || chunk.lastAccess.Before(oldestTime) {
 				oldestOffset = offset
 				oldestTime = chunk.lastAccess
@@ -330,12 +386,12 @@ func cacheDiskChunk(logBuffer *LogBuffer, startOffset, endOffset int64, messages
 		}
 
 		// Evict oldest chunk
-		delete(logBuffer.diskChunkCache.chunks, oldestOffset)
+		delete(cache.chunks, oldestOffset)
 		glog.V(4).Infof("[DiskCache] Evicted chunk at offset %d (LRU)", oldestOffset)
 	}
 
 	// Store new chunk
-	logBuffer.diskChunkCache.chunks[startOffset] = &CachedDiskChunk{
+	cache.chunks[startOffset] = &CachedDiskChunk{
 		startOffset: startOffset,
 		endOffset:   endOffset,
 		messages:    messages,

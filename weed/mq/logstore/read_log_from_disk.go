@@ -59,7 +59,7 @@ func (x *logFileIndex) add(entries []*filer_pb.Entry) {
 		if entry.Name <= x.lastName {
 			continue
 		}
-		minOffset, maxOffset, hasOffsets := logFileOffsets(entry)
+		minOffset, maxOffset, hasOffsets := LogFileOffsets(entry)
 		if hasOffsets {
 			x.unordered = x.unordered || minOffset < x.maxOffset
 			x.maxOffset = max(x.maxOffset, maxOffset)
@@ -118,8 +118,8 @@ func (x *logFileIndex) markAtOffset(offset int64) string {
 	return ""
 }
 
-// logFileOffsets is the offset range a log file records, if it records one.
-func logFileOffsets(entry *filer_pb.Entry) (minOffset, maxOffset int64, ok bool) {
+// LogFileOffsets is the offset range a log file records, if it records one.
+func LogFileOffsets(entry *filer_pb.Entry) (minOffset, maxOffset int64, ok bool) {
 	minBytes, maxBytes := entry.Extended[mq.ExtendedAttrOffsetMin], entry.Extended[mq.ExtendedAttrOffsetMax]
 	if len(minBytes) != 8 || len(maxBytes) != 8 {
 		return 0, 0, false
@@ -143,14 +143,14 @@ func sortByOffset(files []*filer_pb.Entry) {
 	var places []int
 	var ranged []*filer_pb.Entry
 	for i, file := range files {
-		if _, _, ok := logFileOffsets(file); ok {
+		if _, _, ok := LogFileOffsets(file); ok {
 			places = append(places, i)
 			ranged = append(ranged, file)
 		}
 	}
 	slices.SortStableFunc(ranged, func(a, b *filer_pb.Entry) int {
-		aMin, _, _ := logFileOffsets(a)
-		bMin, _, _ := logFileOffsets(b)
+		aMin, _, _ := LogFileOffsets(a)
+		bMin, _, _ := LogFileOffsets(b)
 		return cmp.Compare(aMin, bMin)
 	})
 	for i, place := range places {
@@ -382,7 +382,7 @@ func newLogReader(filerClient filer_pb.FilerClient, t topic.Topic, p topic.Parti
 				if isOffsetBased {
 					glog.V(3).Infof("found file %s", entry.Name)
 					// Check if file has offset range metadata
-					if fileMinOffset, fileMaxOffset, ok := logFileOffsets(entry); ok {
+					if fileMinOffset, fileMaxOffset, ok := LogFileOffsets(entry); ok {
 						// Skip files that don't contain our offset range
 						if startOffset > fileMaxOffset {
 							return nil
@@ -480,7 +480,7 @@ func newLogReader(filerClient filer_pb.FilerClient, t topic.Topic, p topic.Parti
 			// We need to continue reading ALL files to avoid multiple disk read calls
 			if isOffsetBased {
 				// Extract the last offset from the file's extended attributes
-				if _, fileMaxOffset, ok := logFileOffsets(entry); ok && fileMaxOffset > lastProcessedOffset {
+				if _, fileMaxOffset, ok := LogFileOffsets(entry); ok && fileMaxOffset > lastProcessedOffset {
 					lastProcessedOffset = fileMaxOffset
 				}
 			}

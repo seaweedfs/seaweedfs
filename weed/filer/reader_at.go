@@ -6,6 +6,7 @@ import (
 	"io"
 	"math/rand"
 	"sync"
+	"time"
 
 	"golang.org/x/sync/errgroup"
 
@@ -67,6 +68,9 @@ var _ = io.Closer(&ChunkReadAt{})
 //
 // Maximum recommended cache entries: ~10,000 volumes per process.
 // Beyond this, consider migrating to wdclient.FilerClient.
+// lookupVolumeRetryBudget is about what util.Retry waits between its attempts.
+const lookupVolumeRetryBudget = 8 * time.Second
+
 func LookupFn(filerClient filer_pb.FilerClient) wdclient.LookupFileIdFunctionType {
 
 	vidCache := make(map[string]*filer_pb.Locations)
@@ -81,8 +85,9 @@ func LookupFn(filerClient filer_pb.FilerClient) wdclient.LookupFileIdFunctionTyp
 		vidCacheLock.RUnlock()
 
 		if !found {
-			util.Retry("lookup volume "+vid, func() error {
-				err = filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
+			// the caller's ctx bounds the backoff too, not only each attempt
+			err = util.RetryWithBackoff(ctx, "lookup volume "+vid, lookupVolumeRetryBudget, util.IsTransientError, func() error {
+				return filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
 					resp, err := client.LookupVolume(ctx, &filer_pb.LookupVolumeRequest{
 						VolumeIds: []string{vid},
 					})
@@ -109,7 +114,6 @@ func LookupFn(filerClient filer_pb.FilerClient) wdclient.LookupFileIdFunctionTyp
 
 					return nil
 				})
-				return err
 			})
 		}
 

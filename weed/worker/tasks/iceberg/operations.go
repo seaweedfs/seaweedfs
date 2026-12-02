@@ -27,6 +27,10 @@ var errStalePlan = errors.New("stale plan: table head changed since planning")
 // concurrent metadata version change (compare-and-swap failure).
 var errMetadataVersionConflict = errors.New("metadata version conflict")
 
+// errCommitOutcomeUnknown is an update of the table entry that failed without
+// an answer, which the filer may still have applied.
+var errCommitOutcomeUnknown = errors.New("commit outcome unknown")
+
 // ---------------------------------------------------------------------------
 // Operation: Expire Snapshots
 // ---------------------------------------------------------------------------
@@ -533,10 +537,10 @@ func (h *Handler) rewriteManifests(
 		dir, fileName string
 	}
 	var writtenArtifacts []artifact
-	committed := false
+	keepArtifacts := false
 
 	defer func() {
-		if committed || len(writtenArtifacts) == 0 {
+		if keepArtifacts || len(writtenArtifacts) == 0 {
 			return
 		}
 		cleanupCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -637,10 +641,12 @@ func (h *Handler) rewriteManifests(
 		)
 	})
 	if err != nil {
+		// a commit that may have landed references what was written, so orphan removal decides
+		keepArtifacts = errors.Is(err, errCommitOutcomeUnknown)
 		return "", nil, fmt.Errorf("commit manifest rewrite: %w", err)
 	}
 
-	committed = true
+	keepArtifacts = true
 	metrics := map[string]int64{
 		MetricManifestsRewritten: manifestsRewritten,
 		MetricEntriesTotal:       int64(totalEntries),
@@ -742,7 +748,10 @@ func (h *Handler) commitWithRetry(
 			cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 10*time.Second)
 			if !errors.Is(err, errMetadataVersionConflict) {
 				// Non-conflict error (permissions, transport, etc.): fail immediately.
-				_ = deleteFilerFile(cleanupCtx, filerClient, metaDir, newMetadataFileName)
+				// An update that may have landed points at the file, so it stays.
+				if !errors.Is(err, errCommitOutcomeUnknown) {
+					_ = deleteFilerFile(cleanupCtx, filerClient, metaDir, newMetadataFileName)
+				}
 				cleanupCancel()
 				return fmt.Errorf("update table xattr (attempt %d): %w", attempt, err)
 			}

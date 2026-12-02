@@ -237,8 +237,8 @@ func (s3a *S3ApiServer) routedPut(owner pb.ServerAddress, routeKey, lockKey, fil
 // default filer (e.g. multipart completion of a non-versioned object). cond is
 // the request's write condition, evaluated on the object under the transaction
 // lock; condAltKey falls back to the .versions directory when the object slot
-// is empty (suspended or versioned buckets).
-func (s3a *S3ApiServer) routedMkFile(owner pb.ServerAddress, routeKey, parentDir, name string, chunks []*filer_pb.FileChunk, fn func(*filer_pb.Entry), removal *uploadRemovalTxn, cond *filer_pb.WriteCondition, condAltKey string) error {
+// is empty (suspended or versioned buckets). It returns the commit's filer stamp.
+func (s3a *S3ApiServer) routedMkFile(owner pb.ServerAddress, routeKey, parentDir, name string, chunks []*filer_pb.FileChunk, fn func(*filer_pb.Entry), removal *uploadRemovalTxn, cond *filer_pb.WriteCondition, condAltKey string) (int64, error) {
 	now := time.Now().Unix()
 	entry := &filer_pb.Entry{
 		Name: name,
@@ -264,7 +264,7 @@ func (s3a *S3ApiServer) routedMkFile(owner pb.ServerAddress, routeKey, parentDir
 	}
 	resp, err := s3a.routedPut(owner, routeKey, filePath, filePath, entry, cond, "", condAltKey, false, putCondition, putConditionKey, finalize)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	if resp.ErrorCode == filer_pb.FilerError_EXISTING_IS_DIRECTORY && !isReservedDirectoryName(name) {
 		// Other keys are nested under this one, so the object goes onto the
@@ -272,19 +272,19 @@ func (s3a *S3ApiServer) routedMkFile(owner pb.ServerAddress, routeKey, parentDir
 		entry.MarkPrefixObject()
 		resp, err = s3a.routedPut(owner, routeKey, filePath, filePath, entry, cond, "", condAltKey, false, putCondition, putConditionKey, finalize)
 		if err != nil {
-			return err
+			return 0, err
 		}
 	}
 	if resp.ErrorCode == filer_pb.FilerError_PRECONDITION_FAILED {
 		if resp.FailedMutation == nil {
-			return errObjectPrecondition
+			return 0, errObjectPrecondition
 		}
-		return errUploadRemoved
+		return 0, errUploadRemoved
 	}
 	if resp.Error != "" {
-		return fmt.Errorf("routed mkfile %s/%s: %s", parentDir, name, resp.Error)
+		return 0, fmt.Errorf("routed mkfile %s/%s: %s", parentDir, name, resp.Error)
 	}
-	return nil
+	return resp.LogTsNs, nil
 }
 
 // errUploadRemoved is a routed commit rejected because the upload directory's
@@ -304,12 +304,12 @@ var errObjectPrecondition = errors.New("object precondition failed")
 // selection and forwarding stay consistent. cond is the request's write
 // condition, enforced on the owner under the transaction lock; condAltKey is
 // the .versions directory a conditional check falls back to when the bucket
-// tracks versions.
-func (s3a *S3ApiServer) writeMultipartObject(owner pb.ServerAddress, routeKey, dir, name string, chunks []*filer_pb.FileChunk, fn func(*filer_pb.Entry), removal *uploadRemovalTxn, cond *filer_pb.WriteCondition, condAltKey string) error {
+// tracks versions. It returns the commit's filer stamp, 0 off the owner.
+func (s3a *S3ApiServer) writeMultipartObject(owner pb.ServerAddress, routeKey, dir, name string, chunks []*filer_pb.FileChunk, fn func(*filer_pb.Entry), removal *uploadRemovalTxn, cond *filer_pb.WriteCondition, condAltKey string) (int64, error) {
 	if owner != "" {
 		return s3a.routedMkFile(owner, routeKey, dir, name, chunks, fn, removal, cond, condAltKey)
 	}
-	return s3a.mkFile(dir, name, chunks, fn)
+	return 0, s3a.mkFile(dir, name, chunks, fn)
 }
 
 // uploadRemovalTxn carries the PUT precondition and mutation that drop a
@@ -370,7 +370,8 @@ func (s3a *S3ApiServer) routedDelete(owner pb.ServerAddress, bucket, object stri
 // source snapshot. UpdateEntry routes conditional writes to the owner and checks
 // the condition under its path lock, so concurrent content, ACL or retention
 // updates cannot be overwritten by a stale self-copy. Chunks are reused in place.
-func (s3a *S3ApiServer) routedSelfCopy(ctx context.Context, owner pb.ServerAddress, bucket, object string, current, updated *filer_pb.Entry) error {
+// It returns the update's filer stamp.
+func (s3a *S3ApiServer) routedSelfCopy(ctx context.Context, owner pb.ServerAddress, bucket, object string, current, updated *filer_pb.Entry) (int64, error) {
 	fullpath := util.NewFullPath(s3a.bucketDir(bucket), object)
 	dir, _ := fullpath.DirAndName()
 	req := &filer_pb.UpdateEntryRequest{
@@ -382,9 +383,13 @@ func (s3a *S3ApiServer) routedSelfCopy(ctx context.Context, owner pb.ServerAddre
 		}}},
 	}
 	var conditionErr error
+	var logTsNs int64
 	update := func(client filer_pb.SeaweedFilerClient) error {
-		err := filer_pb.UpdateEntry(ctx, client, req)
+		resp, err := filer_pb.UpdateEntryWithResponse(ctx, client, req)
 		switch status.Code(err) {
+		case codes.OK:
+			logTsNs = resp.LogTsNs
+			return nil
 		case codes.FailedPrecondition, codes.NotFound:
 			// These are authoritative replies from a healthy owner, not a
 			// transport failure. Do not replay them or mark the owner down.
@@ -401,7 +406,7 @@ func (s3a *S3ApiServer) routedSelfCopy(ctx context.Context, owner pb.ServerAddre
 		err = s3a.withFilerClientFailover(ctx, owner, false, false, update)
 	}
 	if err != nil {
-		return err
+		return 0, err
 	}
-	return conditionErr
+	return logTsNs, conditionErr
 }

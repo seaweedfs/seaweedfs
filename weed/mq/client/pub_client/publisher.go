@@ -1,6 +1,7 @@
 package pub_client
 
 import (
+	"context"
 	"fmt"
 	"sync"
 	"time"
@@ -14,6 +15,9 @@ import (
 
 // how long FinishPublish or Shutdown keeps resending before giving up on unacked messages
 var flushTimeout = time.Minute
+
+// how long one broker's ConfigureTopic may take before the next broker is tried
+var configureTopicTimeout = 10 * time.Second
 
 type PublisherConfiguration struct {
 	Topic          topic.Topic
@@ -41,7 +45,10 @@ type TopicPublisher struct {
 	schedulerDone chan struct{}
 }
 
-func NewTopicPublisher(config *PublisherConfiguration) (tp *TopicPublisher, err error) {
+// NewTopicPublisher configures the topic and returns once its partitions are
+// looked up. ctx bounds only that start: cancelling it stops the lookups and
+// returns an error; it has no effect on a publisher already returned.
+func NewTopicPublisher(ctx context.Context, config *PublisherConfiguration) (tp *TopicPublisher, err error) {
 	grpcDialOption := config.GrpcDialOption
 	if grpcDialOption == nil {
 		grpcDialOption = grpc.WithTransportCredentials(insecure.NewCredentials())
@@ -58,16 +65,20 @@ func NewTopicPublisher(config *PublisherConfiguration) (tp *TopicPublisher, err 
 		schedulerDone:  make(chan struct{}),
 	}
 
-	if err = tp.doConfigureTopic(); err != nil {
+	if err = tp.doConfigureTopic(ctx); err != nil {
 		return nil, fmt.Errorf("configure topic %s: %w", config.Topic, err)
 	}
 
-	wg := sync.WaitGroup{}
-	wg.Add(1)
-	go tp.startSchedulerThread(&wg)
-	wg.Wait()
-
-	return
+	ready := make(chan struct{})
+	go tp.startSchedulerThread(ready)
+	select {
+	case <-ready:
+		return tp, nil
+	case <-ctx.Done():
+		tp.stop()
+		<-tp.schedulerDone
+		return nil, fmt.Errorf("start publisher for %s: %w", config.Topic, ctx.Err())
+	}
 }
 
 // Shutdown stops accepting messages and returns once every queued message is acked,

@@ -55,7 +55,12 @@ func TestFilerStoreConformance(t *testing.T, store filer.FilerStore) {
 	}
 	insert(t, dir("/buckets"), dir("/buckets/bkt1"), dir("/buckets/bkt2"), dir("/buckets/bkt1/a"), dir("/buckets/bkt1/a/b"),
 		file("/buckets/bkt1/top.txt", 1), file("/buckets/bkt1/a/x.txt", 2), file("/buckets/bkt1/a/b/y.txt", 3),
-		file("/buckets/bkt2/top.txt", 4), dir("/topics"), file("/topics/t.log", 5), file("/root.txt", 6))
+		file("/buckets/bkt2/top.txt", 4), dir("/buckets/bkt2/sub"), file("/buckets/bkt2/sub/deep.txt", 7),
+		dir("/topics"), file("/topics/t.log", 5), file("/root.txt", 6), dir("/buckets/bkt1/order"))
+	orderNames := []string{"B", "a", "a_b", "a%b", "aXb", "a!b", "z", "~", "é", "日本"}
+	for _, n := range orderNames {
+		insert(t, file("/buckets/bkt1/order/"+n, 1))
+	}
 
 	t.Run("find and update", func(t *testing.T) {
 		e, err := store.FindEntry(ctx, "/buckets/bkt1/a/x.txt")
@@ -80,24 +85,26 @@ func TestFilerStoreConformance(t *testing.T, store filer.FilerStore) {
 	})
 
 	t.Run("list", func(t *testing.T) {
-		require.Equal(t, []string{"a", "top.txt"}, list(t, "/buckets/bkt1", "", false, 100, ""))
+		require.Equal(t, []string{"a", "order", "top.txt"}, list(t, "/buckets/bkt1", "", false, 100, ""))
 		require.Equal(t, []string{"x.txt"}, list(t, "/buckets/bkt1/a", "", false, 100, "x"))
 		require.Equal(t, []string{"bkt1", "bkt2"}, list(t, "/buckets", "", false, 100, ""))
 		require.Equal(t, []string{"buckets", "root.txt", "topics"}, list(t, "/", "", false, 100, ""))
 
-		names := []string{"B", "a", "a_b", "a%b", "aXb", "a!b", "z", "~", "é", "日本"}
-		insert(t, dir("/buckets/bkt1/order"))
-		for _, n := range names {
-			insert(t, file("/buckets/bkt1/order/"+n, 1))
-		}
-		sorted := append([]string(nil), names...)
+		sorted := append([]string(nil), orderNames...)
 		sort.Strings(sorted)
 		require.Equal(t, sorted, list(t, "/buckets/bkt1/order", "", false, 100, ""), "byte order")
 		require.Equal(t, []string{"a_b"}, list(t, "/buckets/bkt1/order", "", false, 100, "a_"), "_ is literal")
 		require.Equal(t, []string{"a%b"}, list(t, "/buckets/bkt1/order", "", false, 100, "a%"), "% is literal")
 		require.Equal(t, []string{"a!b"}, list(t, "/buckets/bkt1/order", "", false, 100, "a!"), "! is literal")
-		require.Equal(t, []string{"aXb"}, list(t, "/buckets/bkt1/order", "a%b", false, 1, "a")[:1])
-		require.Equal(t, []string{"a%b"}, list(t, "/buckets/bkt1/order", "a%b", true, 1, "a")[:1])
+		// A store may hand over one look-ahead entry beyond the limit.
+		first := func(names []string) string {
+			t.Helper()
+			require.NotEmpty(t, names)
+			require.LessOrEqual(t, len(names), 2)
+			return names[0]
+		}
+		require.Equal(t, "a%b", first(list(t, "/buckets/bkt1/order", "a!b", false, 1, "a")))
+		require.Equal(t, "a%b", first(list(t, "/buckets/bkt1/order", "a%b", true, 1, "a")))
 		require.Equal(t, []string{"aXb", "a_b"}, list(t, "/buckets/bkt1/order", "a%b", false, 100, "a"))
 		require.Empty(t, list(t, "/buckets/bkt1/missing", "", false, 100, ""))
 
@@ -138,18 +145,22 @@ func TestFilerStoreConformance(t *testing.T, store filer.FilerStore) {
 	})
 
 	t.Run("transaction", func(t *testing.T) {
-		txCtx, err := store.BeginTransaction(ctx)
-		require.NoError(t, err)
+		begin := func() context.Context {
+			txCtx, err := store.BeginTransaction(ctx)
+			require.NoError(t, err)
+			t.Cleanup(func() { store.RollbackTransaction(txCtx) })
+			return txCtx
+		}
+		txCtx := begin()
 		require.NoError(t, store.InsertEntry(txCtx, file("/buckets/bkt1/rolledback", 1)))
 		require.NoError(t, store.RollbackTransaction(txCtx))
 		notFound(t, "/buckets/bkt1/rolledback")
 
-		txCtx, err = store.BeginTransaction(ctx)
-		require.NoError(t, err)
+		txCtx = begin()
 		require.NoError(t, store.InsertEntry(txCtx, file("/buckets/bkt1/committed", 1)))
 		require.NoError(t, store.KvPut(txCtx, []byte("tx-key"), []byte("tx-value")))
 		require.NoError(t, store.CommitTransaction(txCtx))
-		_, err = store.FindEntry(ctx, "/buckets/bkt1/committed")
+		_, err := store.FindEntry(ctx, "/buckets/bkt1/committed")
 		require.NoError(t, err)
 		v, err := store.KvGet(ctx, []byte("tx-key"))
 		require.NoError(t, err)
@@ -193,7 +204,9 @@ func TestFilerStoreConformance(t *testing.T, store filer.FilerStore) {
 	if bucketAware, ok := store.(filer.BucketAware); ok && bucketAware.CanDropWholeBucket() {
 		t.Run("drop bucket", func(t *testing.T) {
 			require.NoError(t, store.DeleteFolderChildren(ctx, "/buckets/bkt2"))
-			notFound(t, "/buckets/bkt2/top.txt")
+			for _, p := range []string{"/buckets/bkt2/top.txt", "/buckets/bkt2/sub", "/buckets/bkt2/sub/deep.txt"} {
+				notFound(t, p)
+			}
 			_, err := store.FindEntry(ctx, "/buckets/bkt1/top.txt")
 			require.NoError(t, err)
 			bucketAware.OnBucketDeletion("bkt2")

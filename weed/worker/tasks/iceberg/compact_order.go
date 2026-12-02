@@ -1,6 +1,7 @@
 package iceberg
 
 import (
+	"bytes"
 	"sort"
 
 	"github.com/apache/iceberg-go"
@@ -31,6 +32,7 @@ func resolveCompactionOrder(meta table.Metadata, entries []iceberg.ManifestEntry
 	}
 	schema := meta.CurrentSchema()
 	if sortOrder := meta.SortOrder(); !sortOrder.IsUnsorted() {
+		var constant *compactionOrder
 		for _, sortField := range sortOrder.Fields() {
 			if _, ok := sortField.Transform.(iceberg.IdentityTransform); !ok {
 				continue
@@ -48,10 +50,20 @@ func resolveCompactionOrder(meta table.Metadata, entries []iceberg.ManifestEntry
 			// for it; otherwise merging would claim sortedness it cannot
 			// verify. Fall back to inference instead of ordering by a later
 			// sort field alone.
-			if candidate.coversEntries(entries) {
+			if !candidate.coversEntries(entries) {
+				break
+			}
+			// a field every file holds the same value of, such as an identity
+			// partition source, leaves the order to the next sort field
+			if !candidate.constantOver(entries) {
 				return candidate
 			}
-			break
+			if constant == nil {
+				constant = candidate
+			}
+		}
+		if constant != nil {
+			return constant
 		}
 	}
 	// A column only orders the merge when every entry in the group carries a
@@ -86,6 +98,37 @@ func orderableType(t iceberg.PrimitiveType) bool {
 func (o *compactionOrder) coversEntries(entries []iceberg.ManifestEntry) bool {
 	for _, entry := range entries {
 		if _, ok := o.key(entry); !ok {
+			return false
+		}
+	}
+	return true
+}
+
+// constantOver reports whether every entry bounds the column to one same
+// value and records it holding no null or NaN, which bounds leave out.
+func (o *compactionOrder) constantOver(entries []iceberg.ManifestEntry) bool {
+	var first []byte
+	for i, entry := range entries {
+		df := entry.DataFile()
+		lower, upper := df.LowerBoundValues()[o.fieldID], df.UpperBoundValues()[o.fieldID]
+		if lower == nil || !bytes.Equal(lower, upper) {
+			return false
+		}
+		if nulls, ok := df.NullValueCounts()[o.fieldID]; !ok || nulls > 0 {
+			return false
+		}
+		if nans, ok := df.NaNValueCounts()[o.fieldID]; ok && nans > 0 {
+			return false
+		}
+		switch o.typ.(type) {
+		case iceberg.Float32Type, iceberg.Float64Type:
+			if _, ok := df.NaNValueCounts()[o.fieldID]; !ok {
+				return false
+			}
+		}
+		if i == 0 {
+			first = lower
+		} else if !bytes.Equal(lower, first) {
 			return false
 		}
 	}
@@ -147,13 +190,46 @@ func (o *compactionOrder) sortEntries(entries []iceberg.ManifestEntry) {
 	copy(entries, sorted)
 }
 
+// cutsAround marks the places in entries, in this order, where a file of
+// outside falls between two of them: a run merged across one would cover
+// that file's range too. An outside file without a key is not placed.
+func (o *compactionOrder) cutsAround(entries, outside []iceberg.ManifestEntry) map[int]bool {
+	if o == nil || len(entries) < 2 {
+		return nil
+	}
+	cuts := map[int]bool{}
+	for _, file := range outside {
+		fileKey, ok := o.key(file)
+		if !ok {
+			continue
+		}
+		for i, entry := range entries {
+			key, ok := o.key(entry)
+			if !ok {
+				break
+			}
+			c, ok := compareLiterals(key, fileKey)
+			if o.descending {
+				c = -c
+			}
+			if ok && c > 0 {
+				if i > 0 {
+					cuts[i] = true
+				}
+				break
+			}
+		}
+	}
+	return cuts
+}
+
 // splitOrderedBin splits a bin whose files are in bound order into runs of
-// consecutive files that stay under targetSize, so every output covers one
-// contiguous range of the ordering column. The returned entries are the runs
-// too short to reach minFiles: the caller can still merge them by size when
-// contiguous ranges are only a preference, or leave them for a later pass
-// when order must hold.
-func splitOrderedBin(bin compactionBin, targetSize int64, minFiles int) (valid []compactionBin, leftover []iceberg.ManifestEntry) {
+// consecutive files that stay under targetSize and never cross a cut, so
+// every output covers one contiguous range of the ordering column. The
+// returned entries are the runs too short to reach minFiles: the caller can
+// still merge them by size when contiguous ranges are only a preference, or
+// leave them for a later pass when order must hold.
+func splitOrderedBin(bin compactionBin, targetSize int64, minFiles int, cuts map[int]bool) (valid []compactionBin, leftover []iceberg.ManifestEntry) {
 	newBin := func() compactionBin {
 		return compactionBin{PartitionKey: bin.PartitionKey, Partition: bin.Partition, SpecID: bin.SpecID}
 	}
@@ -166,9 +242,9 @@ func splitOrderedBin(bin compactionBin, targetSize int64, minFiles int) (valid [
 		}
 		current = newBin()
 	}
-	for _, entry := range bin.Entries {
+	for i, entry := range bin.Entries {
 		size := entry.DataFile().FileSizeBytes()
-		if current.TotalSize > 0 && current.TotalSize+size > targetSize {
+		if current.TotalSize > 0 && (current.TotalSize+size > targetSize || cuts[i]) {
 			flush()
 		}
 		current.Entries = append(current.Entries, entry)

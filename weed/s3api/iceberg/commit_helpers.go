@@ -103,6 +103,10 @@ type icebergRequestError struct {
 	message string
 }
 
+func (e *icebergRequestError) Error() string {
+	return fmt.Sprintf("%s: %s", e.errType, e.message)
+}
+
 type createOnCommitInput struct {
 	bucketARN         string
 	markerBucket      string

@@ -31,7 +31,8 @@ type EachPartitionPublishJob struct {
 	accepted    atomic.Int64 // data messages enqueued and not yet acked
 
 	inflightLock sync.Mutex
-	inflight     []*mq_pb.DataMessage // sent but not acked, in send order
+	inflight     []*mq_pb.DataMessage    // sent but not acked, in send order
+	waiters      map[int64]chan struct{} // by TsNs, closed on ack
 	inputDrained bool
 
 	// guarded by TopicPublisher.Mutex
@@ -41,7 +42,7 @@ type EachPartitionPublishJob struct {
 	wg      sync.WaitGroup
 }
 
-func (p *TopicPublisher) startSchedulerThread(wg *sync.WaitGroup) {
+func (p *TopicPublisher) startSchedulerThread(ready chan struct{}) {
 	defer close(p.schedulerDone)
 
 	glog.V(0).Infof("start scheduler thread for topic %s", p.config.Topic)
@@ -56,7 +57,7 @@ func (p *TopicPublisher) startSchedulerThread(wg *sync.WaitGroup) {
 		}
 	}()
 
-	ready := false
+	isReady := false
 	var backoff time.Duration
 	for {
 		if backoff > 0 {
@@ -75,9 +76,9 @@ func (p *TopicPublisher) startSchedulerThread(wg *sync.WaitGroup) {
 			continue
 		}
 		p.onEachAssignments(assignments)
-		if !ready {
-			ready = true
-			wg.Done()
+		if !isReady {
+			isReady = true
+			close(ready)
 		}
 
 		// wait until a partition needs a new leader
@@ -339,6 +340,15 @@ func (job *EachPartitionPublishJob) addInflight(data *mq_pb.DataMessage) {
 	job.inflightLock.Unlock()
 }
 
+func (job *EachPartitionPublishJob) addWaiter(tsNs int64, acked chan struct{}) {
+	job.inflightLock.Lock()
+	if job.waiters == nil {
+		job.waiters = make(map[int64]chan struct{})
+	}
+	job.waiters[tsNs] = acked
+	job.inflightLock.Unlock()
+}
+
 func (job *EachPartitionPublishJob) unacked() []*mq_pb.DataMessage {
 	job.inflightLock.Lock()
 	defer job.inflightLock.Unlock()
@@ -354,6 +364,10 @@ func (job *EachPartitionPublishJob) ack(tsNs int64) bool {
 		if job.inflight[n].Ctrl == nil {
 			<-job.slots
 			job.accepted.Add(-1)
+			if waiter, ok := job.waiters[job.inflight[n].TsNs]; ok {
+				close(waiter)
+				delete(job.waiters, job.inflight[n].TsNs)
+			}
 		}
 		job.inflight[n] = nil
 		n++
@@ -381,19 +395,24 @@ func (job *EachPartitionPublishJob) unackedCount() int {
 	return int(job.accepted.Load())
 }
 
-func (p *TopicPublisher) doConfigureTopic() (err error) {
+func (p *TopicPublisher) doConfigureTopic(ctx context.Context) (err error) {
 	if len(p.config.Brokers) == 0 {
 		return fmt.Errorf("topic configuring found no bootstrap brokers")
 	}
 	var lastErr error
 	for _, brokerAddress := range p.config.Brokers {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		// The configured dial option belongs to this publisher. A process-wide
 		// address cache can reuse a connection opened with different credentials.
 		err = pb.WithBrokerGrpcClient(true,
 			brokerAddress,
 			p.grpcDialOption,
 			func(client mq_pb.SeaweedMessagingClient) error {
-				_, err := client.ConfigureTopic(context.Background(), &mq_pb.ConfigureTopicRequest{
+				callCtx, cancel := context.WithTimeout(ctx, configureTopicTimeout)
+				defer cancel()
+				_, err := client.ConfigureTopic(callCtx, &mq_pb.ConfigureTopicRequest{
 					Topic:             p.config.Topic.ToPbTopic(),
 					PartitionCount:    p.config.PartitionCount,
 					MessageRecordType: p.config.RecordType, // Flat schema
