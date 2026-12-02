@@ -125,7 +125,17 @@ func upgradeChunkRecordSeeded(ctx context.Context, s *WALStore, epoch uint64, se
 		if seeding {
 			hashOf = cleanStopHashes(seed, pos)
 		}
-		return writeChunkRecordPagesFrom(dir, chunks, pos, r, hashOf, progress)
+		if err := writeChunkRecordPagesFrom(dir, chunks, pos, r, hashOf, progress); err != nil {
+			return err
+		}
+		// An unseeded upgrade leaves its whole local chunks unknown: the
+		// compare pass's first cursor is written here, before the store's
+		// marker, so a crash anywhere after the marker still finds the pass
+		// to run (the attach resumes a cursor; it never infers one).
+		if !seeding {
+			return writeInitialUpgradePassCursor(dir, epoch)
+		}
+		return nil
 	}
 	if marked, e := s.ChunkStateMarker(); marked {
 		if e != epoch {
