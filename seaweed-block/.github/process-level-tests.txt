@@ -32,8 +32,11 @@ TestStandaloneCleanMoveWithoutTheACKIsRefused
 
 # Failover and the fencing round.
 TestDoubleFailoverReadsBackEveryAckedWrite
-TestFencingRoundHealContinuesThePrimary
-TestFencingRoundSurvivorRejoins
+# The replicated preview's fencing round runs and is reported on every job but
+# does not gate it (#920: a sync-quorum flush under shared-runner load); it
+# gates the nightly run on a quiet lab box.
+TestFencingRoundHealContinuesThePrimary  # nongating=#920
+TestFencingRoundSurvivorRejoins  # nongating=#920
 TestAVolumeThatServedBeforeItsFirstGateTickFailsOver
 
 # Many volumes on one host (F1_RUN=1).
