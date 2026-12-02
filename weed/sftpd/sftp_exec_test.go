@@ -3,7 +3,9 @@ package sftpd
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
 	"crypto/md5"
+	"crypto/rand"
 	"crypto/sha1"
 	"encoding/binary"
 	"encoding/hex"
@@ -18,6 +20,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/sftpd/user"
+	"golang.org/x/crypto/ssh"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 )
@@ -194,6 +197,62 @@ func TestSetstatSizeClearsMd5(t *testing.T) {
 		got := fake.lastUpdate.Entry.Attributes
 		if got.FileSize != size || (len(got.Md5) > 0) != keep {
 			t.Errorf("setstat size %d: FileSize=%d Md5=%x, want Md5 kept=%v", size, got.FileSize, got.Md5, keep)
+		}
+	}
+}
+
+func openTestSession(t *testing.T, fs *SftpServer) ssh.Channel {
+	t.Helper()
+	_, key, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer, err := ssh.NewSignerFromKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	config := &ssh.ServerConfig{NoClientAuth: true}
+	config.AddHostKey(signer)
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = lis.Close() })
+	go func() {
+		serverSide, err := lis.Accept()
+		if err != nil {
+			return
+		}
+		_, chans, reqs, err := ssh.NewServerConn(serverSide, config)
+		if err != nil {
+			return
+		}
+		go ssh.DiscardRequests(reqs)
+		for newChannel := range chans {
+			(&SFTPService{}).handleChannel(context.Background(), newChannel, fs)
+		}
+	}()
+	client, err := ssh.Dial("tcp", lis.Addr().String(), &ssh.ClientConfig{
+		User: "alice", HostKeyCallback: ssh.InsecureIgnoreHostKey(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = client.Close() })
+	channel, requests, err := client.OpenChannel("session", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	go ssh.DiscardRequests(requests)
+	return channel
+}
+
+// A subsystem request has to name the sftp subsystem.
+func TestSubsystemRequestNeedsSftpName(t *testing.T) {
+	channel := openTestSession(t, newExecTestServer(t))
+	for _, payload := range [][]byte{nil, {0, 0}, ssh.Marshal(subsystemRequest{Name: "shell"})} {
+		if ok, err := channel.SendRequest("subsystem", true, payload); ok || err != nil {
+			t.Fatalf("subsystem %q: ok = %v, err = %v; want refused", payload, ok, err)
 		}
 	}
 }

@@ -290,8 +290,8 @@ func (s *SFTPService) handleChannel(ctx context.Context, newChannel ssh.NewChann
 		for req := range in {
 			switch req.Type {
 			case "subsystem":
-				// Check that the subsystem is "sftp".
-				if !started && string(req.Payload[4:]) == "sftp" {
+				var sub subsystemRequest
+				if !started && ssh.Unmarshal(req.Payload, &sub) == nil && sub.Name == "sftp" {
 					started = true
 					_ = req.Reply(true, nil)
 					s.handleSFTP(channel, fs)

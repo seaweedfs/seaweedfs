@@ -79,6 +79,10 @@ type execRequest struct {
 	Command string
 }
 
+type subsystemRequest struct {
+	Name string
+}
+
 type exitStatus struct {
 	Status uint32
 }
