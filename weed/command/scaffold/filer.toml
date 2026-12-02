@@ -200,6 +200,41 @@ upsertQuery = """
       meta=EXCLUDED.meta
 """
 
+[postgres_flat]
+# Rows are keyed by their full path, which inside a bucket's table is the
+# object key. Give it a database or schema apart from the postgres and
+# postgres2 stores. The path index caps a path at about 2700 bytes.
+enabled = false
+createTable = """
+  CREATE TABLE IF NOT EXISTS "%s" (
+    path      TEXT COLLATE "C" PRIMARY KEY,
+    directory TEXT COLLATE "C" NOT NULL,
+    name      TEXT COLLATE "C" NOT NULL,
+    meta      bytea,
+    UNIQUE (directory, name)
+  );
+"""
+hostname = "localhost"
+port = 5432
+username = "postgres"
+password = ""
+database = "postgres"          # create or use an existing database
+schema = ""
+sslmode = "disable"
+# sslcert = "/path/to/client.crt"
+# sslkey = "/path/to/client.key"
+# sslrootcert = "/path/to/ca.crt"
+# sslcrl = "/path/to/client.crl"
+connection_max_idle = 50
+connection_max_lifetime_seconds = 300
+pgbouncer_compatible = false
+enableUpsert = true
+upsertQuery = """
+  INSERT INTO "%[1]s" (path, directory, name, meta)
+    VALUES($1, $2, $3, $4)
+    ON CONFLICT (path) DO UPDATE SET meta=EXCLUDED.meta
+"""
+
 [cassandra2]
 # CREATE TABLE filemeta (
 #    dirhash bigint,
