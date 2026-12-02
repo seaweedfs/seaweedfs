@@ -274,11 +274,13 @@ func vacuumRequestsForPattern(grpcDialOption grpc.DialOption, writer io.Writer, 
 		defaultVids = append(defaultVids, vid)
 	}
 	sort.Slice(defaultVids, func(i, j int) bool { return defaultVids[i] < defaultVids[j] })
-	// The "skipped by the sweep" hint leaves these out because the sweep does
-	// compact them, so say here that this command did not.
+	// The "skipped by the sweep" hint leaves these out because the sweep
+	// compacts them, so say here that this command did not. The topology does
+	// not tell a copy the master quarantined under the same mark, which the
+	// sweep skips.
 	if len(leftToSweep) > 0 {
 		sort.Slice(leftToSweep, func(i, j int) bool { return leftToSweep[i] < leftToSweep[j] })
-		fmt.Fprintf(writer, "%d volume(s) of the unnamed collection hold garbage above %g under a readonlyCanDelete mark and are left to the automatic sweep: %v\n", len(leftToSweep), garbageThreshold, leftToSweep)
+		fmt.Fprintf(writer, "%d volume(s) of the unnamed collection hold garbage above %g and are read-only but still take deletes; they are left to the automatic sweep (which skips copies the master holds for a duplicate volume id): %v\n", len(leftToSweep), garbageThreshold, leftToSweep)
 	}
 	for _, vid := range defaultVids {
 		requests = append(requests, &master_pb.VacuumVolumeRequest{VolumeId: vid})

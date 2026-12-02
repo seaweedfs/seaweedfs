@@ -133,7 +133,7 @@ func TestVacuumRequestsForPattern(t *testing.T) {
 	if len(reqs) != 1 || reqs[0].VolumeId != 2 || reqs[0].Collection != "" {
 		t.Fatalf("%s: got %v, want one per-volume request for volume 2", CollectionDefault, reqs)
 	}
-	if want := "1 volume(s) of the unnamed collection hold garbage above 0.3 under a readonlyCanDelete mark and are left to the automatic sweep: [5]"; !strings.Contains(out.String(), want) {
+	if want := "1 volume(s) of the unnamed collection hold garbage above 0.3 and are read-only but still take deletes; they are left to the automatic sweep (which skips copies the master holds for a duplicate volume id): [5]"; !strings.Contains(out.String(), want) {
 		t.Fatalf("%s: output %q does not report the marked volume left to the sweep", CollectionDefault, out.String())
 	}
 
