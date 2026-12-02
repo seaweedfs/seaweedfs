@@ -1130,9 +1130,11 @@ func (s3a *S3ApiServer) completeMultipartUpload(r *http.Request, input *s3.Compl
 			glog.Errorf("completeMultipartUpload %s/%s upload %s: committed object's directory %s is missing: %v", *input.Bucket, *input.Key, *input.UploadId, dirName, parentErr)
 		} else {
 			output = committed
-			// a retry is answered as a replay, so this is the commit's only chance at its event
+			// a retry is answered as a replay, so this is the commit's only chance at its
+			// event; the entry's commit stamp is the committing filer's log stamp, kept
+			// by peers that replicate it, and 0 from filers that predate it
 			if ownCommit {
-				noteObjectCommit(r.Context(), 0, completionState.offset)
+				noteObjectCommit(r.Context(), committedEntry.GetCommitTsNs(), completionState.offset)
 			}
 		}
 	}

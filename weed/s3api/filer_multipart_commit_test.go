@@ -200,13 +200,19 @@ func TestCompleteMultipartUploadCommittedDespiteFailureNotesTheCommit(t *testing
 		Chunks:     []*filer_pb.FileChunk{{FileId: "3,02637037d6", Size: 11}},
 		Extended:   map[string][]byte{s3_constants.SeaweedFSUploadId: []byte("u1")},
 	}
+	const ownerStamp = 1796165098673197123
 	for _, c := range []struct {
-		name   string
-		stored func(*filer_pb.Entry) *filer_pb.Entry
-		want   bool
+		name      string
+		stored    func(*filer_pb.Entry) *filer_pb.Entry
+		want      bool
+		wantStamp int64
 	}{
-		{"own commit", func(entry *filer_pb.Entry) *filer_pb.Entry { return entry }, true},
-		{"another attempt's commit", func(*filer_pb.Entry) *filer_pb.Entry { return other }, false},
+		{"own commit", func(entry *filer_pb.Entry) *filer_pb.Entry {
+			entry.CommitTsNs = ownerStamp
+			return entry
+		}, true, ownerStamp},
+		{"own commit from a filer without commit stamps", func(entry *filer_pb.Entry) *filer_pb.Entry { return entry }, true, 0},
+		{"another attempt's commit", func(*filer_pb.Entry) *filer_pb.Entry { return other }, false, 0},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			f := &memCompleteFiler{entries: map[string]map[string]*filer_pb.Entry{}, createFailure: status.Error(codes.Internal, "response lost after commit"), storedOnFailure: c.stored}
@@ -220,8 +226,13 @@ func TestCompleteMultipartUploadCommittedDespiteFailureNotesTheCommit(t *testing
 			if commit.committed() != c.want {
 				t.Fatalf("committed = %v, want %v", commit.committed(), c.want)
 			}
-			if _, size := commit.noted(); c.want && size != 11 {
+			logTsNs, size := commit.noted()
+			if c.want && size != 11 {
 				t.Errorf("noted size %d, want 11", size)
+			}
+			// the stored entry's commit stamp sequences the event, as the routed commit's would have
+			if logTsNs != c.wantStamp {
+				t.Errorf("noted stamp %d, want %d", logTsNs, c.wantStamp)
 			}
 		})
 	}
