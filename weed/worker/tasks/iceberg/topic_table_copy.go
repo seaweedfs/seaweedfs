@@ -51,9 +51,15 @@ func topicTableOf(client filer_pb.SeaweedFilerClient, t topic.Topic, want *mq_pb
 	return conf, nil
 }
 
-func checkTopicTableOwner(meta table.Metadata, t topic.Topic) error {
+// checkTopicTableOwner holds while meta is the table topic t recorded as tt:
+// it names t, and is the table whose UUID topic.conf recorded, not one that
+// replaced it at that name.
+func checkTopicTableOwner(meta table.Metadata, t topic.Topic, tt *mq_pb.TopicTable) error {
 	if owner := meta.Properties()[topictable.TopicProperty]; owner != topictable.TopicPropertyValue(t) {
 		return fmt.Errorf("table's %s is %q, not topic %s: %w", topictable.TopicProperty, owner, t, errTopicTableDetached)
+	}
+	if loaded := meta.TableUUID().String(); tt.TableUuid != "" && loaded != tt.TableUuid {
+		return fmt.Errorf("table %s.%s is now table %s, not %s: %w", tt.Namespace, tt.Name, loaded, tt.TableUuid, errTopicTableDetached)
 	}
 	return nil
 }
@@ -94,7 +100,7 @@ func (h *Handler) copyTopicTable(ctx context.Context, client filer_pb.SeaweedFil
 		return nil, err
 	}
 	meta := state.Metadata
-	if err := checkTopicTableOwner(meta, t); err != nil {
+	if err := checkTopicTableOwner(meta, t, tt); err != nil {
 		return nil, err
 	}
 	committed, err := topictable.CommittedOffsets(meta)
@@ -147,7 +153,7 @@ func (h *Handler) copyTopicTable(ctx context.Context, client filer_pb.SeaweedFil
 		if _, err := topicTableOf(client, t, tt); err != nil {
 			return err
 		}
-		return checkTopicTableOwner(current, t)
+		return checkTopicTableOwner(current, t, tt)
 	})
 	done = true
 	if result != nil {

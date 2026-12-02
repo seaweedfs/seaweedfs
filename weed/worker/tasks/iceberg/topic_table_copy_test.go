@@ -646,6 +646,25 @@ func TestTopicTableStopsWhenTheTopicLeavesTheTable(t *testing.T) {
 	}
 }
 
+func TestTopicTableStopsAtATableThatReplacedTheTopics(t *testing.T) {
+	f := newTopicTableFixture(t, nil)
+	p := partitionOf(gen2, 0, 4096)
+	ts := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	f.writeLog(t, p, ts, entries(0, 4, ts)...)
+	f.writeLog(t, p, ts, entries(4, 6, ts)...)
+
+	// topic.conf recorded the table the topic created, which was dropped and replaced at its name
+	recorded := proto.Clone(f.table).(*mq_pb.TopicTable)
+	recorded.TableUuid = "00000000-0000-0000-0000-000000000001"
+	f.writeConf(t, nil, recorded)
+	if _, err := (&Handler{}).copyTopicTable(context.Background(), f.client, f.topic, f.table, nil); !errors.Is(err, errTopicTableDetached) {
+		t.Fatalf("copy into a replacement table: %v", err)
+	}
+	if snapshot := f.metadata(t).CurrentSnapshot(); snapshot != nil {
+		t.Fatalf("the replacement got snapshot %d", snapshot.SnapshotID)
+	}
+}
+
 func TestTopicTableLockKey(t *testing.T) {
 	if got := topicTableLockKey(topic.NewTopic("s3", "notify-q")); got != "mq.table.s3.notify-q" {
 		t.Fatalf("lock key %q", got)

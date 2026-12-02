@@ -221,7 +221,7 @@ func topicTableDueReason(ctx context.Context, client filer_pb.SeaweedFilerClient
 	if err != nil {
 		return "", err
 	}
-	if err := checkTopicTableOwner(state.Metadata, t); err != nil {
+	if err := checkTopicTableOwner(state.Metadata, t, tt); err != nil {
 		return "", err
 	}
 	committed, err := topictable.CommittedOffsets(state.Metadata)
