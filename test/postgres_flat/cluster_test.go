@@ -86,7 +86,7 @@ func startCluster(t *testing.T) *cluster {
 		"-webdav=false",
 		"-admin.ui=false",
 	}, testutil.MiniAdminArgs(ports[4])...)
-	mini := c.start("mini", args...)
+	mini := c.start(t, "mini", args...)
 
 	client := c.s3Client()
 	deadline := time.Now().Add(testutil.SeaweedMiniStartupTimeout)
@@ -120,24 +120,24 @@ sslmode = "disable"
 
 // start runs a weed command until the test ends, logging to <baseDir>/<name>.log.
 // The returned channel is closed once the command exits.
-func (c *cluster) start(name string, args ...string) <-chan struct{} {
+func (c *cluster) start(t *testing.T, name string, args ...string) <-chan struct{} {
 	log, err := os.Create(filepath.Join(c.baseDir, name+".log"))
-	require.NoError(c.t, err)
+	require.NoError(t, err)
 	cmd := exec.Command(c.weedBinary, args...)
 	cmd.Dir = c.baseDir
 	cmd.Stdout = log
 	cmd.Stderr = log
-	require.NoError(c.t, cmd.Start())
+	require.NoError(t, cmd.Start())
 	done := make(chan struct{})
 	go func() {
 		_ = cmd.Wait()
 		close(done)
 	}()
-	c.t.Cleanup(func() {
+	t.Cleanup(func() {
 		stop(cmd, done)
 		log.Close()
-		if c.t.Failed() {
-			c.t.Logf("%s log tail:\n%s", name, c.logTail(name))
+		if t.Failed() {
+			t.Logf("%s log tail:\n%s", name, c.logTail(name))
 		}
 	})
 	return done
@@ -187,32 +187,32 @@ func (c *cluster) s3Client() *s3.Client {
 }
 
 // paths returns the path column of a table, in order, under a prefix.
-func (c *cluster) paths(table, prefix string) []string {
-	c.t.Helper()
+func (c *cluster) paths(t *testing.T, table, prefix string) []string {
+	t.Helper()
 	rows, err := c.db.Query(fmt.Sprintf(`SELECT path FROM "%s" WHERE starts_with(path, $1) ORDER BY path`, table), prefix)
-	require.NoError(c.t, err)
+	require.NoError(t, err)
 	defer rows.Close()
 	var paths []string
 	for rows.Next() {
 		var p string
-		require.NoError(c.t, rows.Scan(&p))
+		require.NoError(t, rows.Scan(&p))
 		paths = append(paths, p)
 	}
-	require.NoError(c.t, rows.Err())
+	require.NoError(t, rows.Err())
 	return paths
 }
 
-func (c *cluster) tableExists(table string) bool {
-	c.t.Helper()
+func (c *cluster) tableExists(t *testing.T, table string) bool {
+	t.Helper()
 	var exists bool
-	require.NoError(c.t, c.db.QueryRow(`SELECT to_regclass(quote_ident($1)) IS NOT NULL`, table).Scan(&exists))
+	require.NoError(t, c.db.QueryRow(`SELECT to_regclass(quote_ident($1)) IS NOT NULL`, table).Scan(&exists))
 	return exists
 }
 
-func (c *cluster) count(query string, args ...interface{}) int {
-	c.t.Helper()
+func (c *cluster) count(t *testing.T, query string, args ...interface{}) int {
+	t.Helper()
 	var n int
-	require.NoError(c.t, c.db.QueryRow(query, args...).Scan(&n))
+	require.NoError(t, c.db.QueryRow(query, args...).Scan(&n))
 	return n
 }
 
@@ -230,16 +230,16 @@ func eventually(t *testing.T, what string, check func() bool) {
 }
 
 // filerList pages through a directory listing of the filer's HTTP API.
-func (c *cluster) filerList(dir string, pageSize int) []string {
-	c.t.Helper()
+func (c *cluster) filerList(t *testing.T, dir string, pageSize int) []string {
+	t.Helper()
 	var names []string
 	last := ""
 	for {
 		req, err := http.NewRequest(http.MethodGet, fmt.Sprintf("http://%s%s/?limit=%d&lastFileName=%s", c.filerAddr, dir, pageSize, url.QueryEscape(last)), nil)
-		require.NoError(c.t, err)
+		require.NoError(t, err)
 		req.Header.Set("Accept", "application/json")
 		resp, err := http.DefaultClient.Do(req)
-		require.NoError(c.t, err)
+		require.NoError(t, err)
 		var page struct {
 			Entries               []struct{ FullPath string }
 			LastFileName          string
@@ -247,7 +247,7 @@ func (c *cluster) filerList(dir string, pageSize int) []string {
 		}
 		err = json.NewDecoder(resp.Body).Decode(&page)
 		resp.Body.Close()
-		require.NoError(c.t, err)
+		require.NoError(t, err)
 		for _, e := range page.Entries {
 			names = append(names, e.FullPath[strings.LastIndex(e.FullPath, "/")+1:])
 		}

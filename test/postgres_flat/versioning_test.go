@@ -97,7 +97,7 @@ func TestS3Versioning(t *testing.T) {
 
 	_, err := client.CreateBucket(ctx, &s3.CreateBucketInput{Bucket: b})
 	require.NoError(t, err)
-	eventually(t, "the bucket has a table", func() bool { return c.tableExists(bucket) })
+	eventually(t, "the bucket has a table", func() bool { return c.tableExists(t, bucket) })
 	_, err = client.PutBucketVersioning(ctx, &s3.PutBucketVersioningInput{Bucket: b,
 		VersioningConfiguration: &types.VersioningConfiguration{Status: types.BucketVersioningStatusEnabled}})
 	require.NoError(t, err)
@@ -111,7 +111,7 @@ func TestS3Versioning(t *testing.T) {
 	}
 
 	t.Run("each version is a row under the key's .versions folder", func(t *testing.T) {
-		rows := c.paths(bucket, "/")
+		rows := c.paths(t, bucket, "/")
 		for _, id := range docIds {
 			require.NotEmpty(t, id)
 			require.Contains(t, rows, "/doc/v.txt.versions/v_"+id)
@@ -123,7 +123,7 @@ func TestS3Versioning(t *testing.T) {
 		for i, id := range docIds {
 			require.Equal(t, "doc "+string(rune('1'+i)), mustGet(t, "doc/v.txt", id))
 		}
-		require.Empty(t, c.paths("filemeta", "/buckets/"+bucket+"/"), "versions stay out of the default table")
+		require.Empty(t, c.paths(t, "filemeta", "/buckets/"+bucket+"/"), "versions stay out of the default table")
 	})
 
 	t.Run("listings", func(t *testing.T) {
@@ -147,7 +147,7 @@ func TestS3Versioning(t *testing.T) {
 		require.NoError(t, err)
 		require.True(t, aws.ToBool(out.DeleteMarker))
 		markerId := aws.ToString(out.VersionId)
-		require.Contains(t, c.paths(bucket, "/doc/v.txt.versions/"), "/doc/v.txt.versions/v_"+markerId)
+		require.Contains(t, c.paths(t, bucket, "/doc/v.txt.versions/"), "/doc/v.txt.versions/v_"+markerId)
 
 		notFound(t, "doc/v.txt", "")
 		require.Equal(t, "doc 2", mustGet(t, "doc/v.txt", docIds[1]))
@@ -157,14 +157,14 @@ func TestS3Versioning(t *testing.T) {
 
 		_, err = client.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: b, Key: aws.String("doc/v.txt"), VersionId: aws.String(markerId)})
 		require.NoError(t, err)
-		require.NotContains(t, c.paths(bucket, "/doc/v.txt.versions/"), "/doc/v.txt.versions/v_"+markerId)
+		require.NotContains(t, c.paths(t, bucket, "/doc/v.txt.versions/"), "/doc/v.txt.versions/v_"+markerId)
 		require.Equal(t, "doc 3", mustGet(t, "doc/v.txt", ""))
 	})
 
 	t.Run("deleting the latest version promotes the one before", func(t *testing.T) {
 		_, err := client.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: b, Key: aws.String("doc/v.txt"), VersionId: aws.String(docIds[2])})
 		require.NoError(t, err)
-		require.NotContains(t, c.paths(bucket, "/doc/v.txt.versions/"), "/doc/v.txt.versions/v_"+docIds[2])
+		require.NotContains(t, c.paths(t, bucket, "/doc/v.txt.versions/"), "/doc/v.txt.versions/v_"+docIds[2])
 		notFound(t, "doc/v.txt", docIds[2])
 		require.Equal(t, "doc 2", mustGet(t, "doc/v.txt", ""))
 		require.Equal(t, []version{{"doc/v.txt", docIds[1], true, false}, {"doc/v.txt", docIds[0], false, false}}, listVersions(t, "doc/", 0))
@@ -191,6 +191,6 @@ func TestS3Versioning(t *testing.T) {
 		require.Empty(t, listVersions(t, "", 0))
 		_, err := client.DeleteBucket(ctx, &s3.DeleteBucketInput{Bucket: b})
 		require.NoError(t, err)
-		eventually(t, "the bucket table is dropped", func() bool { return !c.tableExists(bucket) })
+		eventually(t, "the bucket table is dropped", func() bool { return !c.tableExists(t, bucket) })
 	})
 }

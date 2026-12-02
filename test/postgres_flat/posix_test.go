@@ -24,35 +24,35 @@ import (
 
 // mount mounts the filer root with a metadata cache of its own, so a new
 // mount reads everything back from the store.
-func (c *cluster) mount(name string) string {
-	c.t.Helper()
+func (c *cluster) mount(t *testing.T, name string) string {
+	t.Helper()
 	if _, err := os.Stat("/dev/fuse"); err != nil {
-		c.t.Skip("no /dev/fuse")
+		t.Skip("no /dev/fuse")
 	}
 	dir := filepath.Join(c.baseDir, name)
 	cacheDir := filepath.Join(c.baseDir, name+"-cache")
-	require.NoError(c.t, os.MkdirAll(dir, 0o755))
-	require.NoError(c.t, os.MkdirAll(cacheDir, 0o755))
-	done := c.start(name, "mount", "-filer="+c.filerAddr, "-dir="+dir, "-filer.path=/", "-cacheDir="+cacheDir, "-allowOthers=false")
-	c.t.Cleanup(func() {
+	require.NoError(t, os.MkdirAll(dir, 0o755))
+	require.NoError(t, os.MkdirAll(cacheDir, 0o755))
+	done := c.start(t, name, "mount", "-filer="+c.filerAddr, "-dir="+dir, "-filer.path=/", "-cacheDir="+cacheDir, "-allowOthers=false")
+	t.Cleanup(func() {
 		_ = exec.Command("fusermount3", "-u", dir).Run()
 		_ = exec.Command("fusermount", "-u", dir).Run()
 	})
 
 	var parent syscall.Stat_t
-	require.NoError(c.t, syscall.Stat(c.baseDir, &parent))
+	require.NoError(t, syscall.Stat(c.baseDir, &parent))
 	probe := filepath.Join(dir, ".probe-"+name)
 	deadline := time.Now().Add(90 * time.Second)
 	for {
 		var st syscall.Stat_t
 		if syscall.Stat(dir, &st) == nil && st.Dev != parent.Dev {
 			if err := os.WriteFile(probe, []byte("probe"), 0o644); err == nil {
-				require.NoError(c.t, os.Remove(probe))
+				require.NoError(t, os.Remove(probe))
 				return dir
 			}
 		}
 		if exited(done) || time.Now().After(deadline) {
-			c.t.Fatalf("mount %s not ready:\n%s", name, c.logTail(name))
+			t.Fatalf("mount %s not ready:\n%s", name, c.logTail(name))
 		}
 		time.Sleep(200 * time.Millisecond)
 	}
@@ -96,7 +96,8 @@ func tree(t *testing.T, root string) map[string]string {
 
 func TestPosix(t *testing.T) {
 	c := startCluster(t)
-	mnt := c.mount("mount")
+	mnt := c.mount(t, "mount")
+	client := c.s3Client()
 	root := filepath.Join(mnt, "posix")
 	write := func(t *testing.T, rel, body string) {
 		t.Helper()
@@ -110,12 +111,12 @@ func TestPosix(t *testing.T) {
 		require.NoError(t, err)
 		return string(data)
 	}
-	kvRows := func() int { return c.count(`SELECT count(*) FROM filemeta_kv`) }
+	kvRows := func(t *testing.T) int { return c.count(t, `SELECT count(*) FROM filemeta_kv`) }
 
 	t.Run("files and directories are rows keyed by their path", func(t *testing.T) {
 		write(t, "a/b/f.txt", "f")
 		write(t, "a/g.txt", "g")
-		require.Equal(t, []string{"/posix", "/posix/a", "/posix/a/b", "/posix/a/b/f.txt", "/posix/a/g.txt"}, c.paths("filemeta", "/posix"))
+		require.Equal(t, []string{"/posix", "/posix/a", "/posix/a/b", "/posix/a/b/f.txt", "/posix/a/g.txt"}, c.paths(t, "filemeta", "/posix"))
 		require.NoError(t, os.WriteFile(filepath.Join(root, "a/g.txt"), []byte("g2"), 0o644))
 		require.Equal(t, "g2", read(t, "a/g.txt"))
 		require.NoError(t, os.Chmod(filepath.Join(root, "a/g.txt"), 0o600))
@@ -141,8 +142,8 @@ func TestPosix(t *testing.T) {
 			got = append(got, e.Name())
 		}
 		require.Equal(t, want, got)
-		require.Equal(t, want, c.filerList("/posix/many", 100))
-		require.Equal(t, len(want), c.count(`SELECT count(*) FROM filemeta WHERE directory = '/posix/many'`))
+		require.Equal(t, want, c.filerList(t, "/posix/many", 100))
+		require.Equal(t, len(want), c.count(t, `SELECT count(*) FROM filemeta WHERE directory = '/posix/many'`))
 	})
 
 	t.Run("rename moves rows", func(t *testing.T) {
@@ -152,14 +153,14 @@ func TestPosix(t *testing.T) {
 		require.Equal(t, "one", read(t, "mv/uno.txt"))
 		require.NoError(t, os.Rename(filepath.Join(root, "mv/src"), filepath.Join(root, "mv/dst")))
 		require.Equal(t, "two", read(t, "mv/dst/sub/two.txt"))
-		require.Equal(t, []string{"/posix/mv", "/posix/mv/dst", "/posix/mv/dst/sub", "/posix/mv/dst/sub/two.txt", "/posix/mv/uno.txt"}, c.paths("filemeta", "/posix/mv"))
+		require.Equal(t, []string{"/posix/mv", "/posix/mv/dst", "/posix/mv/dst/sub", "/posix/mv/dst/sub/two.txt", "/posix/mv/uno.txt"}, c.paths(t, "filemeta", "/posix/mv"))
 	})
 
 	t.Run("hard links keep their record in the key-value table", func(t *testing.T) {
-		before := kvRows()
+		before := kvRows(t)
 		write(t, "links/orig.txt", "linked")
 		require.NoError(t, os.Link(filepath.Join(root, "links/orig.txt"), filepath.Join(root, "links/hard.txt")))
-		require.Greater(t, kvRows(), before)
+		require.Greater(t, kvRows(t), before)
 		require.Equal(t, "linked", read(t, "links/hard.txt"))
 		st, err := os.Stat(filepath.Join(root, "links/hard.txt"))
 		require.NoError(t, err)
@@ -179,20 +180,19 @@ func TestPosix(t *testing.T) {
 		write(t, "gone/w.txt", "w")
 		write(t, "gone2/kept.txt", "kept")
 		require.NoError(t, os.RemoveAll(filepath.Join(root, "gone")))
-		require.Empty(t, c.paths("filemeta", "/posix/gone/"))
-		require.Equal(t, []string{"/posix/gone2", "/posix/gone2/kept.txt"}, c.paths("filemeta", "/posix/gone"))
+		require.Empty(t, c.paths(t, "filemeta", "/posix/gone/"))
+		require.Equal(t, []string{"/posix/gone2", "/posix/gone2/kept.txt"}, c.paths(t, "filemeta", "/posix/gone"))
 	})
 
 	t.Run("bucket made through the mount", func(t *testing.T) {
 		bucket := "pgflat-posix"
 		bucketDir := filepath.Join(mnt, "buckets", bucket)
 		require.NoError(t, os.Mkdir(bucketDir, 0o755))
-		eventually(t, "the bucket has a table", func() bool { return c.tableExists(bucket) })
+		eventually(t, "the bucket has a table", func() bool { return c.tableExists(t, bucket) })
 		require.NoError(t, os.MkdirAll(filepath.Join(bucketDir, "k"), 0o755))
 		require.NoError(t, os.WriteFile(filepath.Join(bucketDir, "k/v.txt"), []byte("from mount"), 0o644))
-		require.Equal(t, []string{"/k", "/k/v.txt"}, c.paths(bucket, "/"))
+		require.Equal(t, []string{"/k", "/k/v.txt"}, c.paths(t, bucket, "/"))
 
-		client := c.s3Client()
 		ctx := context.Background()
 		out, err := client.GetObject(ctx, &s3.GetObjectInput{Bucket: aws.String(bucket), Key: aws.String("k/v.txt")})
 		require.NoError(t, err)
@@ -209,7 +209,7 @@ func TestPosix(t *testing.T) {
 		})
 
 		require.NoError(t, os.RemoveAll(bucketDir))
-		eventually(t, "the bucket table is dropped", func() bool { return !c.tableExists(bucket) })
+		eventually(t, "the bucket table is dropped", func() bool { return !c.tableExists(t, bucket) })
 	})
 
 	t.Run("a new mount reads the same tree from the store", func(t *testing.T) {
@@ -218,7 +218,7 @@ func TestPosix(t *testing.T) {
 		require.Contains(t, want, "links/soft -> hard.txt")
 		require.Contains(t, want, fmt.Sprintf("many/f%05d", filer.PaginationSize+99))
 		unmount(t, mnt)
-		fresh := c.mount("remount")
+		fresh := c.mount(t, "remount")
 		got := tree(t, filepath.Join(fresh, "posix"))
 		require.Equal(t, keys(want), keys(got))
 		require.Equal(t, want, got)

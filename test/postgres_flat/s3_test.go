@@ -53,7 +53,7 @@ func TestS3(t *testing.T) {
 
 	_, err := client.CreateBucket(ctx, &s3.CreateBucketInput{Bucket: aws.String(bucket)})
 	require.NoError(t, err)
-	eventually(t, "the bucket has a table", func() bool { return c.tableExists(bucket) })
+	eventually(t, "the bucket has a table", func() bool { return c.tableExists(t, bucket) })
 
 	deep := strings.Repeat(strings.Repeat("k", 200)+"/", 5) + "deep.txt"
 	keys := []string{
@@ -83,12 +83,12 @@ func TestS3(t *testing.T) {
 		for _, k := range keys {
 			require.Equal(t, "body of "+k, get(t, bucket, k))
 		}
-		rows := c.paths(bucket, "/")
+		rows := c.paths(t, bucket, "/")
 		for _, k := range keys {
 			require.Contains(t, rows, "/"+k)
 		}
 		require.Contains(t, rows, "/a/b", "parent directories are rows too")
-		require.Empty(t, c.paths("filemeta", "/buckets/"+bucket+"/"), "bucket entries stay out of the default table")
+		require.Empty(t, c.paths(t, "filemeta", "/buckets/"+bucket+"/"), "bucket entries stay out of the default table")
 	})
 
 	t.Run("list", func(t *testing.T) {
@@ -97,7 +97,7 @@ func TestS3(t *testing.T) {
 		got, _ = listAll(t, s3.ListObjectsV2Input{MaxKeys: aws.Int32(2)})
 		require.Equal(t, sorted, got, "recursive listing in pages of two")
 
-		require.Equal(t, []string{"a", "a+b=c.txt", "dir with space", deep[:200], "top.txt", "日本"}, c.filerList("/buckets/"+bucket, 2))
+		require.Equal(t, []string{"a", "a+b=c.txt", "dir with space", deep[:200], "top.txt", "日本"}, c.filerList(t, "/buckets/"+bucket, 2))
 
 		got, prefixes := listAll(t, s3.ListObjectsV2Input{Delimiter: aws.String("/")})
 		require.Equal(t, []string{"a+b=c.txt", "top.txt"}, got)
@@ -120,16 +120,16 @@ func TestS3(t *testing.T) {
 	t.Run("overwrite, copy and delete", func(t *testing.T) {
 		put(t, bucket, "a/x.txt", "replaced")
 		require.Equal(t, "replaced", get(t, bucket, "a/x.txt"))
-		require.Equal(t, 1, c.count(`SELECT count(*) FROM "`+bucket+`" WHERE path = '/a/x.txt'`))
+		require.Equal(t, 1, c.count(t, `SELECT count(*) FROM "`+bucket+`" WHERE path = '/a/x.txt'`))
 
 		_, err := client.CopyObject(ctx, &s3.CopyObjectInput{Bucket: aws.String(bucket), Key: aws.String("copied/x.txt"), CopySource: aws.String(bucket + "/a/x.txt")})
 		require.NoError(t, err)
 		require.Equal(t, "replaced", get(t, bucket, "copied/x.txt"))
-		require.Contains(t, c.paths(bucket, "/copied/"), "/copied/x.txt")
+		require.Contains(t, c.paths(t, bucket, "/copied/"), "/copied/x.txt")
 
 		_, err = client.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: aws.String(bucket), Key: aws.String("copied/x.txt")})
 		require.NoError(t, err)
-		require.NotContains(t, c.paths(bucket, "/copied/"), "/copied/x.txt")
+		require.NotContains(t, c.paths(t, bucket, "/copied/"), "/copied/x.txt")
 		_, err = client.HeadObject(ctx, &s3.HeadObjectInput{Bucket: aws.String(bucket), Key: aws.String("copied/x.txt")})
 		require.Error(t, err)
 
@@ -137,7 +137,7 @@ func TestS3(t *testing.T) {
 			{Key: aws.String("a/b/c.txt")}, {Key: aws.String("a/b/d.txt")},
 		}}})
 		require.NoError(t, err)
-		require.Empty(t, c.paths(bucket, "/a/b/"))
+		require.Empty(t, c.paths(t, bucket, "/a/b/"))
 		got, _ := listAll(t, s3.ListObjectsV2Input{Prefix: aws.String("a/")})
 		require.Equal(t, []string{"a/x.txt"}, got)
 	})
@@ -146,7 +146,7 @@ func TestS3(t *testing.T) {
 		key := "multi/part.bin"
 		created, err := client.CreateMultipartUpload(ctx, &s3.CreateMultipartUploadInput{Bucket: aws.String(bucket), Key: aws.String(key)})
 		require.NoError(t, err)
-		require.NotEmpty(t, c.paths(bucket, "/.uploads/"), "the upload lives in the bucket table")
+		require.NotEmpty(t, c.paths(t, bucket, "/.uploads/"), "the upload lives in the bucket table")
 		parts := [][]byte{bytes.Repeat([]byte{'1'}, 5<<20), []byte("tail")}
 		var completed []types.CompletedPart
 		for i, p := range parts {
@@ -159,9 +159,9 @@ func TestS3(t *testing.T) {
 			MultipartUpload: &types.CompletedMultipartUpload{Parts: completed}})
 		require.NoError(t, err)
 		require.Equal(t, string(parts[0])+string(parts[1]), get(t, bucket, key))
-		require.Contains(t, c.paths(bucket, "/multi/"), "/multi/part.bin")
+		require.Contains(t, c.paths(t, bucket, "/multi/"), "/multi/part.bin")
 		eventually(t, "the upload folder is gone", func() bool {
-			return len(c.paths(bucket, "/.uploads/"+aws.ToString(created.UploadId))) == 0
+			return len(c.paths(t, bucket, "/.uploads/"+aws.ToString(created.UploadId))) == 0
 		})
 	})
 
@@ -181,7 +181,7 @@ func TestS3(t *testing.T) {
 		versions, err := client.ListObjectVersions(ctx, &s3.ListObjectVersionsInput{Bucket: aws.String(vb)})
 		require.NoError(t, err)
 		require.Len(t, versions.Versions, 2)
-		require.True(t, c.tableExists(vb))
+		require.True(t, c.tableExists(t, vb))
 	})
 
 	t.Run("delete bucket drops its table", func(t *testing.T) {
@@ -192,7 +192,7 @@ func TestS3(t *testing.T) {
 		}
 		_, err := client.DeleteBucket(ctx, &s3.DeleteBucketInput{Bucket: aws.String(bucket)})
 		require.NoError(t, err)
-		eventually(t, "the bucket table is dropped", func() bool { return !c.tableExists(bucket) })
-		require.True(t, c.tableExists(vb), "other buckets keep their tables")
+		eventually(t, "the bucket table is dropped", func() bool { return !c.tableExists(t, bucket) })
+		require.True(t, c.tableExists(t, vb), "other buckets keep their tables")
 	})
 }
