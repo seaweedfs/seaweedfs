@@ -3,6 +3,7 @@ package topictable
 import (
 	"bytes"
 	"context"
+	"math"
 	"math/big"
 	"strconv"
 	"testing"
@@ -280,5 +281,49 @@ func TestRowsKeepADecimalPastTheColumnsPrecisionRaw(t *testing.T) {
 	}
 	if !d.IsNull(1) || values.IsNull(1) {
 		t.Fatalf("39 digits: d null=%v _value null=%v, want raw", d.IsNull(1), values.IsNull(1))
+	}
+}
+
+// A publisher sets a decimal's scale, precision and length, so one message
+// must not size the work of rescaling it: out of range, it goes to _value.
+func TestRowsBoundAPublishersDecimal(t *testing.T) {
+	recordType := &schema_pb.RecordType{Fields: []*schema_pb.Field{scalarField("price", schema_pb.ScalarType_DECIMAL, false)}}
+	rows, err := NewRows(mustSchema(t, recordType), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Release()
+	price := func(d *schema_pb.DecimalValue) map[string]*schema_pb.Value {
+		return map[string]*schema_pb.Value{"price": {Kind: &schema_pb.Value_DecimalValue{DecimalValue: d}}}
+	}
+	cases := []*filer_pb.LogEntry{
+		recordEntry(t, 0, 1, "k", price(&schema_pb.DecimalValue{Value: big.NewInt(1234).Bytes(), Precision: 10, Scale: 2})),
+		recordEntry(t, 1, 1, "k", price(&schema_pb.DecimalValue{Value: []byte{1}, Scale: math.MaxInt32})),
+		recordEntry(t, 2, 1, "k", price(&schema_pb.DecimalValue{Value: []byte{1}, Scale: -math.MaxInt32})),
+		recordEntry(t, 3, 1, "k", price(&schema_pb.DecimalValue{Value: []byte{1}, Precision: math.MaxInt32})),
+		recordEntry(t, 4, 1, "k", price(&schema_pb.DecimalValue{Value: bytes.Repeat([]byte{0xff}, 1<<20), Scale: 2})),
+	}
+	start := time.Now()
+	for _, entry := range cases {
+		if err := rows.Append("p", entry); err != nil {
+			t.Fatalf("offset %d: %v", entry.Offset, err)
+		}
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("appending took %s", elapsed)
+	}
+	data, err := rows.WriteParquet()
+	if err != nil {
+		t.Fatal(err)
+	}
+	tbl := readBack(t, data)
+	values, prices := column(t, tbl, ValueColumn).(*array.Binary), column(t, tbl, "price").(*array.Decimal128)
+	if !values.IsNull(0) || prices.IsNull(0) {
+		t.Fatalf("an in-range decimal: _value null=%v price null=%v", values.IsNull(0), prices.IsNull(0))
+	}
+	for i := 1; i < len(cases); i++ {
+		if values.IsNull(i) || !bytes.Equal(values.Value(i), cases[i].Data) || !prices.IsNull(i) {
+			t.Errorf("offset %d: _value null=%v price null=%v, want the message in _value", i, values.IsNull(i), prices.IsNull(i))
+		}
 	}
 }

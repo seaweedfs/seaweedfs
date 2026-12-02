@@ -436,10 +436,24 @@ func primitiveAppender(t iceberg.Type, b array.Builder) (valueAppender, error) {
 	return nil, fmt.Errorf("type %s is not a topic column type", t)
 }
 
+// maxDecimalBytes holds 38 digits and the 20 zeros a scale of 38 drops,
+// the most a value that fits decimal(38, 18) can arrive as.
+const maxDecimalBytes = 32
+
 // rescaleDecimal reads a DecimalValue the way the rest of MQ does, its bytes
 // a big-endian magnitude at its own scale, and moves it to the column's
-// precision and scale.
+// precision and scale. A publisher sets scale, precision and length, so they
+// are bounded before any arithmetic sized by them.
 func rescaleDecimal(d *schema_pb.DecimalValue, precision, scale int) (decimal128.Num, error) {
+	if s := int(d.GetScale()); s > precision || s < -precision {
+		return decimal128.Num{}, fmt.Errorf("decimal scale %d is beyond %d", s, precision)
+	}
+	if p := int(d.GetPrecision()); p > precision || p < 0 {
+		return decimal128.Num{}, fmt.Errorf("decimal precision %d is beyond %d", p, precision)
+	}
+	if len(d.GetValue()) > maxDecimalBytes {
+		return decimal128.Num{}, fmt.Errorf("decimal of %d bytes does not fit decimal(%d, %d)", len(d.GetValue()), precision, scale)
+	}
 	n := new(big.Int).SetBytes(d.GetValue())
 	switch shift := scale - int(d.GetScale()); {
 	case shift > 0:
