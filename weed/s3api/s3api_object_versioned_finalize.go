@@ -15,6 +15,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
+	"github.com/seaweedfs/seaweedfs/weed/security"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"google.golang.org/protobuf/proto"
 )
@@ -230,40 +231,52 @@ func (s3a *S3ApiServer) routedDeleteSpecificVersion(owner pb.ServerAddress, buck
 
 // routedDeleteNullMarker deletes a suspended delete's null marker, a .versions
 // file, on the owner. Its id carries no format, so the repoint takes the name
-// order that reaches the newest version left. When the versions mix id formats
-// and neither end of the name order is the newest, the delete is left
-// unsettled for the lock path, which ranks them by time.
+// order that reaches the newest version in the owner's own listing. When the
+// owner cannot list them, or the versions mix id formats and neither end of the
+// name order is the newest, the delete is left unsettled for the lock path,
+// which ranks them by time.
 func (s3a *S3ApiServer) routedDeleteNullMarker(owner pb.ServerAddress, bucket, object string, bypass bool, ifMatch *filer_pb.WriteCondition) (int64, s3err.ErrorCode, bool) {
+	if s3a.ownerRecentlyUnreachable(owner) {
+		return 0, s3err.ErrNone, false
+	}
 	versionsPath := s3a.toFilerPath(bucket, object+s3_constants.VersionsFolder)
 	markerName := s3a.getVersionFileName("null")
 	var first, last, newest *filer_pb.Entry
 	var newestId string
-	for startFrom := ""; ; {
-		entries, isLast, err := s3a.listObjectScopedEntriesRoutedByKey(bucket, object, versionsPath, "", startFrom, false, filer.PaginationSize)
-		if err != nil {
-			glog.Errorf("routedDeleteNullMarker: list %s: %v", versionsPath, err)
-			return 0, s3err.ErrInternalError, true
+	ctx, answered, cancel := s3a.routedLookupContext(owner)()
+	defer cancel()
+	err := pb.WithGrpcFilerClient(false, 0, owner, s3a.option.GrpcDialOption, security.FilerAdminToken, func(client filer_pb.SeaweedFilerClient) error {
+		for startFrom := ""; ; {
+			var listed uint32
+			if err := filer_pb.SeaweedList(ctx, answeringClient{client, answered}, versionsPath, "", func(entry *filer_pb.Entry, _ bool) error {
+				listed++
+				startFrom = entry.Name
+				if entry.Name == markerName {
+					return nil
+				}
+				id := versionIdFromEntry(entry)
+				if id == "" {
+					return nil
+				}
+				if first == nil {
+					first = entry
+				}
+				last = entry
+				if newest == nil || compareVersionIds(id, newestId) < 0 {
+					newest, newestId = entry, id
+				}
+				return nil
+			}, startFrom, false, filer.PaginationSize); err != nil {
+				return err
+			}
+			if listed < filer.PaginationSize {
+				return nil
+			}
 		}
-		for _, entry := range entries {
-			if entry.Name == markerName {
-				continue
-			}
-			id := versionIdFromEntry(entry)
-			if id == "" {
-				continue
-			}
-			if first == nil {
-				first = entry
-			}
-			last = entry
-			if newest == nil || compareVersionIds(id, newestId) < 0 {
-				newest, newestId = entry, id
-			}
-		}
-		if isLast || len(entries) == 0 {
-			break
-		}
-		startFrom = entries[len(entries)-1].Name
+	})
+	if err != nil {
+		glog.V(1).Infof("routedDeleteNullMarker: list %s on owner %s: %v", versionsPath, owner, err)
+		return 0, s3err.ErrNone, false
 	}
 	useInvertedFormat := true
 	if newest != first {

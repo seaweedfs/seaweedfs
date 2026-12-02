@@ -1,6 +1,7 @@
 package s3api
 
 import (
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -318,4 +319,32 @@ func TestRoutedDeleteNullMarkerMixedFormats(t *testing.T) {
 	require.Equal(t, s3err.ErrNone, code)
 	require.False(t, settled)
 	require.NotNil(t, f.entries["/buckets/b/o.versions"]["v_null"])
+}
+
+// A filer other than the owner may lag it, so its listing must not choose the
+// repoint: with the owner unreachable the delete is left to the lock path.
+func TestRoutedDeleteNullMarkerOwnerUnreachable(t *testing.T) {
+	replica := &memCompleteFiler{entries: map[string]map[string]*filer_pb.Entry{}}
+	replica.put("/buckets/b", &filer_pb.Entry{Name: "o.versions", IsDirectory: true, Extended: map[string][]byte{
+		s3_constants.ExtLatestVersionIdKey:       []byte("null"),
+		s3_constants.ExtLatestVersionFileNameKey: []byte("v_null"),
+	}})
+	for _, id := range []string{"67127db000000000000000000000000a", "null"} {
+		replica.put("/buckets/b/o.versions", &filer_pb.Entry{Name: "v_" + id, Extended: map[string][]byte{s3_constants.ExtVersionIdKey: []byte(id)}})
+	}
+	replicaAddr := startFakeFiler(t, replica)
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	owner := fakeFilerAddress(lis)
+	require.NoError(t, lis.Close())
+
+	s3a := newPutTestServer(t, replicaAddr)
+	s3a.objectWriteLockClient = cluster.NewLockClient(s3a.option.GrpcDialOption, replicaAddr)
+	s3a.objectWriteLockClient.SetRing([]pb.ServerAddress{owner}, 1)
+
+	_, code, settled := s3a.routedDeleteNullMarker(owner, "b", "o", false, nil)
+	require.Equal(t, s3err.ErrNone, code)
+	require.False(t, settled)
+	require.NotNil(t, replica.entries["/buckets/b/o.versions"]["v_null"])
+	require.Equal(t, "v_null", string(replica.entries["/buckets/b"]["o.versions"].Extended[s3_constants.ExtLatestVersionFileNameKey]))
 }
