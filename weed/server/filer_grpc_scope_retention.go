@@ -152,7 +152,8 @@ func (e *scopeManifestReadError) Unwrap() error {
 }
 
 // scopeManifestReader reads the chunks held by the stored manifests that a
-// handler's request drops, for the retained-data check under its path lock. It keeps what it read: a handler that checks again inside its store
+// handler's request drops, for the retained-data check under its path lock.
+// It keeps what it read: a handler that checks again inside its store
 // transaction, against an entry it made sure is unchanged, does no volume I/O
 // there.
 type scopeManifestReader struct {
