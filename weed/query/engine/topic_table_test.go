@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"path"
 	"strings"
@@ -195,7 +196,10 @@ func manyRowsTopic(t *testing.T) (*topictabletest.Filer, *HybridMessageScanner) 
 	f := topictabletest.StartFiler(t)
 	logs := topic.NewTopic("test", "many")
 	f.PutTopicConf(t, logs, &mq_pb.ConfigureTopicResponse{MessageRecordType: tableRecordType})
-	putPartitionDirs(f, logs)
+	// one partition, so a scan's answer is that partition's merge alone
+	dir := topic.PartitionDir(logs, tablePartitionA)
+	f.Put(path.Dir(dir), path.Base(dir), nil)
+	f.Put(path.Dir(path.Dir(dir)), path.Base(path.Dir(dir)), nil)
 	f.PutLogFile(t, logs, tablePartitionA, tableMessages(t, 6, 400)...)
 	hms, err := NewHybridMessageScanner(f.FilerClient(), tableTestBroker{}, logs.Namespace, logs.Name, nil)
 	if err != nil {
@@ -223,5 +227,24 @@ func TestClosingAFlushedSourceStopsItsBlockedProducer(t *testing.T) {
 			t.Fatal("the producer kept running after its source was closed")
 		}
 		time.Sleep(time.Millisecond)
+	}
+}
+
+// A query cancelled after its first row fails with the context's error,
+// not with the rows read so far, which a COUNT or SUM would take as its answer.
+func TestScanCancelledMidwayFails(t *testing.T) {
+	_, hms := manyRowsTopic(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	// cancelled past what the source buffers, so the merge has taken rows
+	rows := 0
+	results, _, err := hms.ScanWithStats(ctx, HybridScanOptions{Limit: -1, Predicate: func(*schema_pb.RecordValue) bool {
+		if rows++; rows == 150 {
+			cancel()
+		}
+		return true
+	}})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("a cancelled scan returned %d rows and %v, want the context's error", len(results), err)
 	}
 }

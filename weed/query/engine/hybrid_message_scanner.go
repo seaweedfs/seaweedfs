@@ -268,7 +268,7 @@ func (hms *HybridMessageScanner) ScanWithStats(ctx context.Context, options Hybr
 	for _, partition := range partitions {
 		partitionResults, partitionStats, err := hms.scanPartitionHybridWithStats(ctx, partition, options)
 		if err != nil {
-			return nil, stats, fmt.Errorf("failed to scan partition %v: %v", partition, err)
+			return nil, stats, fmt.Errorf("failed to scan partition %v: %w", partition, err)
 		}
 
 		results = append(results, partitionResults...)
@@ -558,7 +558,7 @@ func (hms *HybridMessageScanner) scanPartitionHybridWithStats(ctx context.Contex
 
 		mergedResults, err := hms.streamingMerge(dataSources, scanLimit)
 		if err != nil {
-			return nil, stats, fmt.Errorf("streaming merge failed: %v", err)
+			return nil, stats, fmt.Errorf("streaming merge failed: %w", err)
 		}
 		results = mergedResults
 	}
@@ -1461,7 +1461,7 @@ func (hms *HybridMessageScanner) streamingMerge(dataSources []StreamingDataSourc
 				for _, s := range dataSources {
 					s.Close()
 				}
-				return nil, fmt.Errorf("failed to read from data source %d: %v", i, err)
+				return nil, fmt.Errorf("failed to read from data source %d: %w", i, err)
 			}
 			if result != nil {
 				heap.Push(mergeHeap, &StreamingMergeItem{
@@ -1488,8 +1488,11 @@ func (hms *HybridMessageScanner) streamingMerge(dataSources []StreamingDataSourc
 		if item.DataSource.HasMore() {
 			nextResult, err := item.DataSource.Next()
 			if err != nil {
-				// Log error but continue with other sources
-				fmt.Printf("Warning: Error reading next item from source %d: %v\n", item.SourceID, err)
+				// the rows so far are not the answer, which a COUNT or SUM would take them for
+				for _, s := range dataSources {
+					s.Close()
+				}
+				return nil, fmt.Errorf("failed to read from data source %d: %w", item.SourceID, err)
 			} else if nextResult != nil {
 				heap.Push(mergeHeap, &StreamingMergeItem{
 					Result:     nextResult,
