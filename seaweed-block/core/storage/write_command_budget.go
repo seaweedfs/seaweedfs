@@ -11,6 +11,12 @@ import (
 func (s *WALStore) writeAdmissionDeadline(ctx context.Context) time.Time {
 	now := time.Now()
 	deadline, hasDeadline := ctx.Deadline()
+	if holdFor(ctx, s) != nil {
+		if hasDeadline {
+			return deadline
+		}
+		return time.Time{}
+	}
 	if s.v3 != nil {
 		local := now.Add(s.admissionTimeout)
 		if !hasDeadline || local.Before(deadline) {
@@ -32,6 +38,12 @@ func (s *WALStore) writeBudgetError(ctx context.Context, deadline time.Time) err
 	if ctx.Err() == context.Canceled {
 		return context.Canceled
 	}
+	if h := holdFor(ctx, s); h != nil {
+		if err := h.check(); err != nil {
+			return err
+		}
+	}
+
 	if !deadline.IsZero() && !time.Now().Before(deadline) {
 		return ErrWALPressureTimeout
 	}

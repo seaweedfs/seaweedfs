@@ -35,6 +35,7 @@ var errVolumeClosed = errors.New("storage: volume closed during admission wait")
 // for the hard watermark to clear reduces the budget available
 // for semaphore acquisition.
 type walAdmission struct {
+	hardBlocked atomic.Bool // last head pressure sample; retained until a head observes capacity
 	queueMu     sync.Mutex
 	first, last *walAdmissionTicket
 	sem         chan struct{} // counting semaphore for concurrent appenders
@@ -112,19 +113,33 @@ func (a *walAdmission) acquireContext(ctx context.Context, timeout time.Duration
 		if fault := a.terminalFault(); fault != nil {
 			return fault
 		}
-		return admissionContextError(err)
+		return a.commandWaitError(ctx, admissionContextError(err))
 	}
-	deadline := time.NewTimer(timeout)
-	defer deadline.Stop()
-	ticket := a.enqueueTicket()
-	granted := false
+	hold := admissionHold(ctx, a)
+	if hold != nil {
+		started := time.Now()
+		defer func() { hold.waitNanos += time.Since(started).Nanoseconds(); hold.endWait() }()
+	}
+	deadline := &time.Timer{}
+	if timeout > 0 || hold == nil {
+		deadline = time.NewTimer(timeout)
+		defer deadline.Stop()
+	}
+	borrowed := hold != nil && hold.owned
+	var ticket *walAdmissionTicket
+	if !borrowed {
+		ticket = a.enqueueTicket()
+	}
+	granted := borrowed
 	defer func() {
-		if !granted {
+		if !granted && ticket != nil {
 			a.removeTicket(ticket)
 		}
 	}()
-	if err := a.waitForTicket(ctx, deadline, ticket, contextual); err != nil {
-		return err
+	if !borrowed {
+		if err := a.waitForTicket(ctx, deadline, ticket, contextual); err != nil {
+			return err
+		}
 	}
 
 	pressure, err := sample()
@@ -132,16 +147,26 @@ func (a *walAdmission) acquireContext(ctx context.Context, timeout time.Duration
 		return err
 	}
 
+	a.hardBlocked.Store(pressure >= a.hardMark)
 	// Hard watermark: wait for flusher to drain before competing
 	// for the semaphore.
 	if pressure >= a.hardMark {
+		if hold != nil {
+			hold.start()
+		}
 		a.notifyFn()
 		hardStart := time.Now()
 		for {
+			if hold != nil {
+				if err := hold.check(); err != nil {
+					return err
+				}
+			}
 			pressure, err = sample()
 			if err != nil {
 				return err
 			}
+			a.hardBlocked.Store(pressure >= a.hardMark)
 			if pressure < a.hardMark {
 				break
 			}
@@ -160,13 +185,13 @@ func (a *walAdmission) acquireContext(ctx context.Context, timeout time.Duration
 				if err := a.terminalFault(); err != nil {
 					return err
 				}
-				return admissionContextError(ctx.Err())
+				return a.commandWaitError(ctx, admissionContextError(ctx.Err()))
 			case <-deadline.C:
 				a.hardPressureWaitNs.Add(time.Since(hardStart).Nanoseconds())
 				if err := a.terminalFault(); err != nil {
 					return err
 				}
-				return ErrWALPressureTimeout
+				return a.commandWaitError(ctx, ErrWALPressureTimeout)
 			default:
 			}
 			a.sleepFn(2 * time.Millisecond)
@@ -189,10 +214,16 @@ func (a *walAdmission) acquireContext(ctx context.Context, timeout time.Duration
 		}
 	}
 
+	if borrowed {
+		return nil
+	}
 	// Acquire semaphore slot using the same deadline.
 	select {
 	case a.sem <- struct{}{}:
 		granted = true
+		if hold != nil {
+			hold.owned = true
+		}
 		return nil
 	default:
 	}
@@ -202,17 +233,20 @@ func (a *walAdmission) acquireContext(ctx context.Context, timeout time.Duration
 		select {
 		case a.sem <- struct{}{}:
 			granted = true
+			if hold != nil {
+				hold.owned = true
+			}
 			return nil
 		case <-ctx.Done():
 			if err := a.terminalFault(); err != nil {
 				return err
 			}
-			return admissionContextError(ctx.Err())
+			return a.commandWaitError(ctx, admissionContextError(ctx.Err()))
 		case <-deadline.C:
 			if err := a.terminalFault(); err != nil {
 				return err
 			}
-			return ErrWALPressureTimeout
+			return a.commandWaitError(ctx, ErrWALPressureTimeout)
 		case <-closeTick.C:
 			if contextual {
 				if _, err := sample(); err != nil {

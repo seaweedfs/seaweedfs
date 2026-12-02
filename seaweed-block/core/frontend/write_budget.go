@@ -47,3 +47,15 @@ func deadlineCausesOnly(err error) bool {
 	}
 	return deadlineCausesOnly(errors.Unwrap(err))
 }
+
+// WithBackendWriteBudget lets a durable backend apply its command-wide WAL
+// hold policy before installing a legacy internal deadline. Earlier caller
+// deadlines and cancellation are always retained.
+func WithBackendWriteBudget(ctx context.Context, arrival time.Time, b Backend) (context.Context, context.CancelFunc) {
+	if budget, ok := b.(interface {
+		WriteCommandContext(context.Context, time.Time) (context.Context, context.CancelFunc)
+	}); ok {
+		return budget.WriteCommandContext(ctx, arrival)
+	}
+	return WithWriteBudget(ctx, arrival)
+}

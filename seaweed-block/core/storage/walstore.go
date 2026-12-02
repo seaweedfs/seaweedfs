@@ -47,6 +47,7 @@ import (
 //   - Online resize
 //   - Compaction (the WAL is bounded but periodic checkpoints free space)
 type WALStore struct {
+	walHold        walHoldInstrumentation
 	dataSyncStatus DataSyncStatus // selected before publication; never changes in this open
 
 	// recoveryWarnings and holesSuspected: the last Recover's typed
@@ -532,13 +533,16 @@ func (s *WALStore) WriteContext(ctx context.Context, lba uint32, data []byte) (u
 	}
 	if s.admission != nil {
 		wait := s.admissionTimeout
+		if holdFor(ctx, s) != nil {
+			wait = 0
+		}
 		if !deadline.IsZero() {
 			wait = time.Until(deadline)
 		}
 		if err := s.admission.acquireContext(ctx, wait, s.writePressureSample(ctx, deadline)); err != nil {
 			return 0, fmt.Errorf("storage: WAL admission: %w", err)
 		}
-		defer s.admission.Release()
+		defer s.releaseWriteAdmission(ctx)
 	}
 	if h := s.testAfterAdmit; h != nil {
 		h()
@@ -633,13 +637,16 @@ func (s *WALStore) WriteBatchContext(ctx context.Context, startLBA uint32, block
 	}
 	if s.admission != nil {
 		wait := s.admissionTimeout
+		if holdFor(ctx, s) != nil {
+			wait = 0
+		}
 		if !deadline.IsZero() {
 			wait = time.Until(deadline)
 		}
 		if err := s.admission.acquireContext(ctx, wait, s.writePressureSample(ctx, deadline)); err != nil {
 			return nil, fmt.Errorf("storage: WAL admission: %w", err)
 		}
-		defer s.admission.Release()
+		defer s.releaseWriteAdmission(ctx)
 	}
 	if h := s.testAfterAdmit; h != nil {
 		h()

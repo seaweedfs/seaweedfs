@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"log"
+	"time"
 
 	"github.com/seaweedfs/seaweed-block/core/frontend"
 )
@@ -277,6 +278,8 @@ func (h *SCSIHandler) doRead(ctx context.Context, lba uint64, transferLen uint32
 }
 
 func (h *SCSIHandler) doWrite(ctx context.Context, lba uint64, transferLen uint32, dataOut []byte) SCSIResult {
+	ctx, cancel := frontend.WithBackendWriteBudget(ctx, time.Time{}, h.backend)
+	defer cancel()
 	// G5-5 instrumentation: log every SCSI WRITE arrival at the
 	// handler. If this line doesn't fire when the kernel initiator
 	// writes, the iSCSI session/login layer is rejecting the

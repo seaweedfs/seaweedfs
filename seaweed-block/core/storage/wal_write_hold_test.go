@@ -1,0 +1,155 @@
+package storage
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"testing"
+	"testing/synctest"
+	"time"
+)
+
+func TestWALWriteHoldMovingReclaimOutlastsOldAdmissionBudget(t *testing.T) {
+	s := admissionPressureV3(t, 15)
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := WithWALWriteHold(context.Background(), s, time.Now(), 25*time.Second, false)
+		defer cancel()
+		go func() {
+			for i := 0; i < 4; i++ {
+				time.Sleep(4 * time.Second)
+				s.flusher.instr.extentWriteBytes.Add(4096)
+			}
+			time.Sleep(4 * time.Second)
+			if err := s.flusher.flushOnce(); err != nil {
+				panic(err)
+			}
+		}()
+		start := time.Now()
+		_, err := s.WriteContext(ctx, 16, blk(16))
+		FinishWALWriteHold(ctx, err)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, err := s.Read(16); err != nil || !bytes.Equal(got, blk(16)) {
+			t.Fatalf("post-hold bytes: %v", err)
+		}
+		if time.Since(start) < 20*time.Second {
+			t.Fatalf("did not hold for reclaim: %s", time.Since(start))
+		}
+	})
+}
+
+func TestWALWriteHoldStallIsTypedAndFreshPerCommand(t *testing.T) {
+	s := admissionPressureV3(t, 15)
+	synctest.Test(t, func(t *testing.T) {
+		for i := 0; i < 2; i++ {
+			ctx, cancel := WithWALWriteHold(context.Background(), s, time.Now(), 25*time.Second, false)
+			start := time.Now()
+			_, err := s.WriteContext(ctx, 16, blk(16))
+			FinishWALWriteHold(ctx, err)
+			cancel()
+			if !errors.Is(err, ErrWALReclaimStalled) {
+				t.Fatalf("try%d: %v", i, err)
+			}
+			if got := time.Since(start); got < 5*time.Second || got > 5*time.Second+20*time.Millisecond {
+				t.Fatalf("try%d window=%s", i, got)
+			}
+		}
+	})
+}
+
+func TestWALWriteHoldCapWhileProgressMoves(t *testing.T) {
+	s := admissionPressureV3(t, 15)
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := WithWALWriteHold(context.Background(), s, time.Now(), 25*time.Second, false)
+		defer cancel()
+		stop := make(chan struct{})
+		go func() {
+			for {
+				select {
+				case <-stop:
+					return
+				case <-time.After(time.Second):
+					s.flusher.instr.extentWriteBytes.Add(4096)
+				}
+			}
+		}()
+		before := s.NextLSN()
+		start := time.Now()
+		_, err := s.WriteContext(ctx, 16, blk(16))
+		close(stop)
+		FinishWALWriteHold(ctx, err)
+		if !errors.Is(err, ErrWALHoldCap) {
+			t.Fatalf("cap was not typed: %v", err)
+		}
+		if got := time.Since(start); got != 25*time.Second {
+			t.Fatalf("cap at%s", got)
+		}
+		if s.NextLSN() != before {
+			t.Fatal("cap appended")
+		}
+		if st := s.WALHoldStatus(); st.CapAnswers != 1 || st.LastReason != "wal_hold_cap" {
+			t.Fatalf("cap status: %+v", st)
+		}
+	})
+}
+
+func TestWALWriteHoldDegradedBeforeFinalStallAndCancellationJoins(t *testing.T) {
+	s := admissionPressureV3(t, 15)
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := WithWALWriteHold(context.Background(), s, time.Now(), 0, true)
+		done := make(chan error, 1)
+		go func() { _, err := s.WriteContext(ctx, 16, blk(16)); FinishWALWriteHold(ctx, err); done <- err }()
+		time.Sleep(5*time.Second + 10*time.Millisecond)
+		st := s.WALHoldStatus()
+		if !st.Degraded || st.ActiveWaiters != 1 || st.StallAnswers != 0 {
+			t.Fatalf("not degraded before final answer: %+v", st)
+		}
+		select {
+		case err := <-done:
+			t.Fatalf("final error before30s: %v", err)
+		default:
+		}
+		s.flusher.instr.extentWriteBytes.Add(4096)
+		if s.WALHoldStatus().Degraded {
+			t.Fatal("successful extent progress did not clear diagnostic degradation")
+		}
+		cancel()
+		synctest.Wait()
+		if err := <-done; !errors.Is(err, context.Canceled) {
+			t.Fatalf("cancelled hold: %v", err)
+		}
+		if s.WALHoldStatus().ActiveWaiters != 0 {
+			t.Fatal("cancelled hold left active waiter")
+		}
+	})
+}
+
+func TestWALWriteHoldLatchedFaultWinsAtStallBoundary(t *testing.T) {
+	s := admissionPressureV3(t, 15)
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := WithWALWriteHold(context.Background(), s, time.Now(), 25*time.Second, false)
+		defer cancel()
+		fault := errors.New("injected physical persistence fault")
+		go func() { time.Sleep(5*time.Second - time.Millisecond); s.latchV3(fault) }()
+		_, err := s.WriteContext(ctx, 16, blk(16))
+		FinishWALWriteHold(ctx, err)
+		if !errors.Is(err, fault) || errors.Is(err, ErrWALReclaimStalled) {
+			t.Fatalf("stall masked physical fault: %v", err)
+		}
+	})
+}
+
+func TestWALWriteHoldFinalWithoutDeviceTimerWaitsThirtySeconds(t *testing.T) {
+	s := admissionPressureV3(t, 15)
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := WithWALWriteHold(context.Background(), s, time.Now(), 0, true)
+		defer cancel()
+		start := time.Now()
+		_, err := s.WriteContext(ctx, 16, blk(16))
+		FinishWALWriteHold(ctx, err)
+		if !errors.Is(err, ErrWALReclaimStalled) || time.Since(start) != 30*time.Second {
+			t.Fatalf("final window %s: %v", time.Since(start), err)
+		}
+	})
+}

@@ -741,6 +741,7 @@ func runVolume(f flags, exits *processExit) int {
 		blocks, blockSize, geometryErr := durableCreateGeometry(f)
 		var dp *durable.DurableProvider
 		cfg := durable.ProviderConfig{
+			WALHold:                       f.walHold,
 			RecoveryProgress:              h.ReportRecoveryProgress,
 			AuthorityWait:                 h.ReportAuthorityWait,
 			Impl:                          durable.ImplName(f.durableImpl),
