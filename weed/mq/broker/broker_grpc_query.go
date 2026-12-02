@@ -42,6 +42,9 @@ func (b *MessageQueueBroker) GetUnflushedMessages(req *mq_pb.GetUnflushedMessage
 		// Fall back to the original logic for broker routing
 		b.accessLock.Lock()
 		localPartition = b.localTopicManager.GetLocalPartition(t, partition)
+		if localPartition != nil && partition.UnixTimeNs != 0 && !sameGeneration(t, localPartition.Partition, partition) {
+			localPartition = nil
+		}
 		b.accessLock.Unlock()
 	} else {
 	}

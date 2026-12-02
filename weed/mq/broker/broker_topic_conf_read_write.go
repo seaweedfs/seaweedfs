@@ -75,6 +75,12 @@ func retryTopicConfChange(t topic.Topic, change func() error) error {
 	return status.Errorf(codes.Unavailable, "topic %s conf kept changing under this broker's update", t)
 }
 
+// errGenerationNotAssigned refuses a client naming a generation of a range other
+// than the one the topic assigns, which the range's live partition does not hold.
+var errGenerationNotAssigned = errors.New("partition generation is not the assigned one")
+
+// GetOrGenerateLocalPartition matches a range alone, as clients that name no
+// generation expect; one that names a generation gets only that generation.
 func (b *MessageQueueBroker) GetOrGenerateLocalPartition(t topic.Topic, partition topic.Partition) (localTopicPartition *topic.LocalPartition, getOrGenError error) {
 	// get or generate a local partition using cached topic config
 	conf, err := b.getTopicConfFromCache(context.Background(), t)
@@ -82,11 +88,21 @@ func (b *MessageQueueBroker) GetOrGenerateLocalPartition(t topic.Topic, partitio
 		glog.Errorf("topic %v not found: %v", t, err)
 		return nil, fmt.Errorf("topic %v not found: %w", t, err)
 	}
+	if partition.UnixTimeNs != 0 {
+		for _, assignment := range conf.BrokerPartitionAssignments {
+			if assigned := topic.FromPbPartition(assignment.Partition); assigned.LogicalEquals(partition) && !sameGeneration(t, assigned, partition) {
+				return nil, fmt.Errorf("topic %v partition %v assigned as %v: %w", t, partition, assigned, errGenerationNotAssigned)
+			}
+		}
+	}
 
 	localTopicPartition, _, getOrGenError = b.doGetOrGenLocalPartition(t, partition, conf)
 	if getOrGenError != nil {
 		glog.Errorf("topic %v partition %v not setup: %v", t, partition, getOrGenError)
 		return nil, fmt.Errorf("topic %v partition %v not setup: %w", t, partition, getOrGenError)
+	}
+	if localTopicPartition != nil && partition.UnixTimeNs != 0 && !sameGeneration(t, localTopicPartition.Partition, partition) {
+		return nil, fmt.Errorf("topic %v partition %v loaded as %v: %w", t, partition, localTopicPartition.Partition, errGenerationNotAssigned)
 	}
 	return localTopicPartition, nil
 }

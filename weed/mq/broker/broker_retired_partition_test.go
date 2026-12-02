@@ -162,6 +162,41 @@ func (f *fencingFiler) putWindow(t *testing.T, p topic.Partition, first, last in
 	})
 }
 
+// A generation change that keeps the ranges: a fetch naming the old generation
+// is never served from the live partition of the new one. Unsealed it is
+// refused, sealed it is read from its own files, and the new generation is live.
+func TestAFetchGetsOnlyTheGenerationItNames(t *testing.T) {
+	f, b := newFencingFiler(t)
+	f.keepUploads = true
+	b.localTopicManager = topic.NewLocalTopicManager()
+	old, current := generation(2, time.Second.Nanoseconds()), generation(2, 2*time.Second.Nanoseconds())
+	conf := &mq_pb.ConfigureTopicResponse{BrokerPartitionAssignments: assignments(current, "127.0.0.1:17777")}
+	b.topicCache[fenceTestTopic.String()] = &topicCacheEntry{conf: conf, expiresAt: time.Now().Add(time.Hour)}
+	if _, err := b.AssignTopicPartitions(context.Background(), &mq_pb.AssignTopicPartitionsRequest{
+		Topic: fenceTestTopic.ToPbTopic(), BrokerPartitionAssignments: assignments(current[:1], ""),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	live := b.localTopicManager.GetLocalPartition(fenceTestTopic, current[0])
+	if _, err := live.PublishWithOffset(&mq_pb.DataMessage{Key: []byte("k"), Value: []byte("live"), TsNs: time.Now().UnixNano()}); err != nil {
+		t.Fatal(err)
+	}
+	f.putWindow(t, old[0], 0, 1, time.Now())
+	oldFence := topic.PartitionFencePath(fenceTestTopic, old[0])
+	f.put(oldFence, fenceAt("127.0.0.1:18888", "1", time.Now().Unix(), false))
+
+	if resp := fetch(t, b, old[0], 0); resp.ErrorCode != 1 || len(resp.Messages) != 0 {
+		t.Fatalf("unsealed old generation: code %d %q, %d messages; want it refused", resp.ErrorCode, resp.Error, len(resp.Messages))
+	}
+	f.put(oldFence, fenceAt("127.0.0.1:18888", "1", time.Now().Unix(), true))
+	if resp := fetch(t, b, old[0], 0); resp.Error != "" || len(resp.Messages) != 2 || string(resp.Messages[0].Value) != "0" {
+		t.Fatalf("sealed old generation: %q, %d messages; want its own two", resp.Error, len(resp.Messages))
+	}
+	if resp := fetch(t, b, current[0], 0); resp.Error != "" || len(resp.Messages) != 1 || string(resp.Messages[0].Value) != "live" {
+		t.Fatalf("current generation: %q, %d messages; want the live record", resp.Error, len(resp.Messages))
+	}
+}
+
 // A fetch in a stretch of a retired range that no stored entry holds moves on
 // to the next offset that does, so a consumer does not ask again forever.
 func TestRetiredFetchMovesPastAGap(t *testing.T) {
