@@ -2,9 +2,10 @@
 
 # FIPS 140-3 mode is on by default, for the Go processes and the Rust
 # binaries alike. To pick another mode: docker run -e WEED_FIPS_MODE=off (or
-# strict) ..., or set fips.mode in security.toml. WEED_FIPS_MODE_DEFAULT is
-# the mode when neither sets one; set it empty to leave every process in its
-# own default (fips140=off for Go, off for Rust).
+# strict). A fips.mode in security.toml alone cannot change it, since Go
+# processes would still get this mode's fips140 and refuse to start.
+# WEED_FIPS_MODE_DEFAULT is the mode when nothing else sets one; set it empty
+# to leave every process in its own default (fips140=off for Go, off for Rust).
 # A fips140 the caller puts in GODEBUG picks the mode too, for the Rust
 # binaries as well, unless WEED_FIPS_MODE is set; a Go process refuses to start
 # when its fips140 differs from WEED_FIPS_MODE or fips.mode.
