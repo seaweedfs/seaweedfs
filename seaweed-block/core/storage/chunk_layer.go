@@ -1522,6 +1522,15 @@ func (l *chunkLayerImpl) recordCapturedEqualMarks(captured []capturedChunk, vers
 	}
 }
 
+// The pre-barrier sync repeats while a round takes longer than
+// preSyncShortRound (above one device flush, about 5-8 ms), at most
+// preSyncMaxRounds times: after a short round the pause's own sync has only
+// about that round's writes to flush.
+const (
+	preSyncShortRound = 10 * time.Millisecond
+	preSyncMaxRounds  = 6
+)
+
 func (l *chunkLayerImpl) captureLocked(ctx context.Context, detach bool) (res chunkCutResult, err error) {
 	defer func() { err = l.latchIdentityMoved(err) }()
 	done, err := l.register()
@@ -1688,14 +1697,25 @@ func (l *chunkLayerImpl) captureLocked(ctx context.Context, detach bool) (res ch
 		return chunkCutResult{}, cause
 	}
 
-	// Before the pause: the once-per-layer UNKNOWN seed, and one sync so the
-	// pause's own sync flushes only what came after it (the first cut after a
-	// fill pays its write-back here). The in-pause sync still fixes H.
+	// Before the pause: the once-per-layer UNKNOWN seed, and the pre-barrier
+	// sync, so the pause's own sync flushes only what came after it. The first
+	// cut after a fill pays the fill's write-back here, and what the guest
+	// writes meanwhile would be the pause's work, so the sync repeats until a
+	// round is short (preSyncShortRound, at most preSyncMaxRounds): the pause
+	// then flushes only about one short round of writes, whatever the fill.
+	// The in-pause sync still fixes H.
 	l.prepareTouched()
 	preSync := time.Now()
-	if _, err := l.s.syncWithPhases(nil); err != nil {
-		st.PreSyncNs = time.Since(preSync).Nanoseconds()
-		return chunkCutResult{}, fmt.Errorf("storage: capture sync (before the barrier): %w", err)
+	for {
+		round := time.Now()
+		st.PreSyncRounds++
+		if _, err := l.s.syncWithPhases(nil); err != nil {
+			st.PreSyncNs = time.Since(preSync).Nanoseconds()
+			return chunkCutResult{}, fmt.Errorf("storage: capture sync (before the barrier): %w", err)
+		}
+		if time.Since(round) <= preSyncShortRound || st.PreSyncRounds >= preSyncMaxRounds || ctx.Err() != nil {
+			break
+		}
 	}
 	st.PreSyncNs = time.Since(preSync).Nanoseconds()
 

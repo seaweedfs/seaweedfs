@@ -433,7 +433,8 @@ type chunkCutStats struct {
 	// PreSyncNs is the sync right before the barrier, outside the guest
 	// pause (never part of BarrierPauseNs): the pause's own sync then has
 	// only what came after it.
-	PreSyncNs int64
+	PreSyncNs     int64
+	PreSyncRounds int // pre-barrier sync rounds (repeated until one is short)
 	// Disjoint non-payload intervals within barrier-to-settlement fixed cost.
 	CandidateNs      int64
 	WindowSetupNs    int64

@@ -168,6 +168,7 @@ type WALStore struct {
 	// testBeforeFileSync, when set, runs in syncFile just before fileSyncMu
 	// is taken. Tests only.
 	testBeforeFileSync   func()
+	testBeforeSyncCache  func()       // before a store Sync's file sync (syncWithPhases); tests only
 	testBeforeFenceWrite func() error // before each fence slice's zero writes (an error fails the write); tests only
 	testBeforeFenceFsync func() error // before each fence slice's fsync (an error fails the fsync); tests only
 	testAfterFenceFsync  func()       // after each fence slice's fsync returns; tests only
@@ -874,8 +875,13 @@ func (s *WALStore) syncWithPhases(phases *SyncPhaseStats) (uint64, error) {
 			return 0, ErrGroupCommitShutdown
 		default:
 		}
-	} else if err := s.syncCache(); err != nil {
-		return 0, fmt.Errorf("storage: group commit fsync: %w", err)
+	} else {
+		if h := s.testBeforeSyncCache; h != nil {
+			h() // tests only: a stand-in for write-back that grows with what is dirty
+		}
+		if err := s.syncCache(); err != nil {
+			return 0, fmt.Errorf("storage: group commit fsync: %w", err)
+		}
 	}
 	if phases != nil {
 		phases.GroupCommitNs += time.Since(at).Nanoseconds()
