@@ -196,6 +196,13 @@ type grantWaitEntry struct {
 func (h *Host) grantWaits(placements []lifecycle.PlacementIntent, now time.Time) map[string][]grantWaitEntry {
 	out := map[string][]grantWaitEntry{}
 	live := map[string]bool{}
+	// One snapshot at a time computes the set and reconciles against it, so
+	// a concurrent snapshot never drops an entry this one just started.
+	h.grantWaitMu.Lock()
+	defer h.grantWaitMu.Unlock()
+	if h.grantWait == nil {
+		h.grantWait = map[string]time.Time{}
+	}
 	if h.formatLevel() > 0 {
 		window := h.grantStartupWindow()
 		for _, p := range placements {
@@ -211,18 +218,21 @@ func (h *Host) grantWaits(placements []lifecycle.PlacementIntent, now time.Time)
 				}
 				key := slot.ServerID + "\x00" + p.VolumeID
 				live[key] = true
-				v, _ := h.grantWait.LoadOrStore(key, now)
-				waited := now.Sub(v.(time.Time))
+				first, seen := h.grantWait[key]
+				if !seen {
+					first = now
+					h.grantWait[key] = now
+				}
+				waited := now.Sub(first)
 				out[slot.ServerID] = append(out[slot.ServerID], grantWaitEntry{volume: p.VolumeID, waited: waited, late: waited > window})
 			}
 		}
 	}
-	h.grantWait.Range(func(k, _ any) bool {
-		if !live[k.(string)] {
-			h.grantWait.Delete(k)
+	for k := range h.grantWait {
+		if !live[k] {
+			delete(h.grantWait, k)
 		}
-		return true
-	})
+	}
 	for server := range out {
 		sort.Slice(out[server], func(i, j int) bool { return out[server][i].volume < out[server][j].volume })
 	}

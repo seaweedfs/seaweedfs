@@ -289,10 +289,18 @@ func TestGrantWaitsAreReconciledPerServerAndVolume(t *testing.T) {
 	if c, ok := cond(late, "node-c"); ok {
 		t.Fatalf("node-c after vc's process reported: %+v; want no wait", c)
 	}
-	if _, kept := r.m.grantWait.Load("node-c\x00vc"); kept {
+	if kept := r.m.grantWaitKept("node-c\x00vc"); kept {
 		t.Fatal("vc's wait timer outlived its process's report")
 	}
-	if _, kept := r.m.grantWait.Load("node-b\x00vb"); !kept {
+	if kept := r.m.grantWaitKept("node-b\x00vb"); !kept {
 		t.Fatal("vb's wait timer was dropped by another node's reconcile")
 	}
+}
+
+// grantWaitKept reports whether the master holds a first-seen time for key.
+func (h *Host) grantWaitKept(key string) bool {
+	h.grantWaitMu.Lock()
+	defer h.grantWaitMu.Unlock()
+	_, ok := h.grantWait[key]
+	return ok
 }
