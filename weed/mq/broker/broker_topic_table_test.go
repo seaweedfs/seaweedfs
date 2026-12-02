@@ -3,21 +3,26 @@ package broker
 import (
 	"context"
 	"encoding/json"
+	"net"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/apache/iceberg-go"
 	"github.com/apache/iceberg-go/table"
+	"github.com/seaweedfs/seaweedfs/weed/filer_client"
 	"github.com/seaweedfs/seaweedfs/weed/mq/schema"
 	"github.com/seaweedfs/seaweedfs/weed/mq/topictable"
+	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/mq_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/schema_pb"
 	icebergcatalog "github.com/seaweedfs/seaweedfs/weed/s3api/iceberg"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables/s3tablestest"
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 )
@@ -34,6 +39,7 @@ type testTables struct {
 	*icebergcatalog.Server
 	admin  *s3tables.Manager
 	client *s3tables.ManagerClient
+	filer  *s3tablestest.MemFiler
 }
 
 // withTableBucket gives b a catalog over an in-memory filer holding table
@@ -41,7 +47,7 @@ type testTables struct {
 func withTableBucket(t *testing.T, b *MessageQueueBroker) *testTables {
 	t.Helper()
 	filer := s3tablestest.Start(t)
-	tables := &testTables{admin: s3tables.NewManager(), client: s3tables.NewManagerClient(filer.Client)}
+	tables := &testTables{admin: s3tables.NewManager(), client: s3tables.NewManagerClient(filer.Client), filer: filer}
 	tables.admin.SetTrusted(true)
 	if err := tables.admin.Execute(t.Context(), tables.client, "CreateTableBucket", &s3tables.CreateTableBucketRequest{Name: testTableBucket, Format: s3tables.FormatIceberg}, nil, ""); err != nil {
 		t.Fatal(err)
@@ -403,5 +409,43 @@ func TestTopicCannotLeaveATableItsPolicyHides(t *testing.T) {
 	}
 	if !proto.Equal(f.topicConf(t).Table, events) {
 		t.Fatalf("stored %v", f.topicConf(t).Table)
+	}
+}
+
+func serveFiler(t *testing.T, server filer_pb.SeaweedFilerServer) pb.ServerAddress {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	grpcServer := grpc.NewServer()
+	filer_pb.RegisterSeaweedFilerServer(grpcServer, server)
+	go grpcServer.Serve(listener)
+	t.Cleanup(grpcServer.Stop)
+	return pb.NewServerAddressWithGrpcPort(listener.Addr().String(), listener.Addr().(*net.TCPAddr).Port)
+}
+
+// A filer whose reads fail makes the catalog answer InternalError; that is the
+// filer failing, so the load goes on to a filer that works.
+func TestTopicTableFilersFailOverAnInternalError(t *testing.T) {
+	_, b := newBalancer(t, "127.0.0.1:18888")
+	tables := withTableBucket(t, b)
+	createForeignTable(t, tables, "events", testRecordType, nil)
+
+	broken := serveFiler(t, &filer_pb.UnimplementedSeaweedFilerServer{})
+	healthy := serveFiler(t, tables.filer)
+	fca := &filer_client.FilerClientAccessor{
+		GetGrpcDialOption: func() grpc.DialOption { return grpc.WithTransportCredentials(insecure.NewCredentials()) },
+		GetFilers:         func() []pb.ServerAddress { return []pb.ServerAddress{broken, healthy} },
+	}
+	catalog := icebergcatalog.NewServer(topicTableFilers{fca}, nil)
+	// the accessor shuffles its filers, so the broken one comes first in some of these
+	for i := 0; i < 20; i++ {
+		if _, _, err := catalog.LoadTable(t.Context(), testTableBucket, []string{testTableNamespace}, "events", ""); err != nil {
+			t.Fatalf("load %d: %v", i, err)
+		}
+	}
+	if _, _, err := catalog.LoadTable(t.Context(), testTableBucket, []string{testTableNamespace}, "missing", ""); !isNoSuchTable(err) {
+		t.Fatalf("load of a missing table: %v, want NoSuchTable", err)
 	}
 }

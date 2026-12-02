@@ -20,10 +20,10 @@ import (
 	"google.golang.org/grpc/status"
 )
 
-// topicTableFilers hands the table catalog the broker's filers. An answer the
+// topicTableFilers hands the table catalog the broker's filers. A refusal the
 // catalog gave is returned as is: the accessor would wrap it out of reach of
 // errors.As, mark the filer failed, and ask every other filer, which would
-// answer the same.
+// answer the same. An internal error is the filer failing, and fails over.
 type topicTableFilers struct {
 	fca *filer_client.FilerClientAccessor
 }
@@ -33,7 +33,7 @@ func (f topicTableFilers) WithFilerClient(streamingMode bool, fn func(filer_pb.S
 	if err := f.fca.WithFilerClient(streamingMode, func(client filer_pb.SeaweedFilerClient) error {
 		answer = fn(client)
 		var tableErr *s3tables.S3TablesError
-		if errors.As(answer, &tableErr) {
+		if errors.As(answer, &tableErr) && tableErr.Type != s3tables.ErrCodeInternalError {
 			return nil
 		}
 		return answer
