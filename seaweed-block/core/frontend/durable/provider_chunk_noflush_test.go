@@ -32,6 +32,82 @@ func (b *noFlushBackend) Write(ctx context.Context, offset int64, data []byte) (
 	return n, err
 }
 
+// boundedRead runs get and waits for it no later than deadline: ok is false
+// when the read is still blocked then (it may be waiting for a store lock that
+// a stalled checkpoint publication holds); the read then finishes on its own.
+func boundedRead(get func() uint64, deadline time.Time) (uint64, bool) {
+	got := make(chan uint64, 1)
+	go func() { got <- get() }()
+	t := time.NewTimer(time.Until(deadline))
+	defer t.Stop()
+	select {
+	case v := <-got:
+		return v, true
+	case <-t.C:
+		return 0, false
+	}
+}
+
+type passiveResult struct {
+	cp          uint64    // the last checkpoint read
+	lastInCycle time.Time // the last moment a flusher cycle was in progress
+	blocked     bool      // a checkpoint read was still blocked at the deadline
+}
+
+// passiveCheckpointWait waits, with getters only, for the checkpoint to pass
+// cpAtBusy. The window counts from the last moment a flusher cycle was in
+// progress: a cycle slower than the window (a slow disk on a loaded host) is
+// waited for, up to deadline; a completed cycle that did not advance the
+// checkpoint does not extend it, so a flusher that cycles without reclaiming
+// still fails within the window. Every read is bounded by deadline, so a
+// read blocked behind a stalled store lock ends the wait there too.
+func passiveCheckpointWait(getCP func() uint64, flushing func() bool, cpAtBusy, target uint64, deadline time.Time, window time.Duration) passiveResult {
+	r := passiveResult{cp: cpAtBusy, lastInCycle: time.Now()}
+	for cpAtBusy < target && r.cp <= cpAtBusy && time.Since(r.lastInCycle) < window && time.Now().Before(deadline) {
+		time.Sleep(25 * time.Millisecond)
+		if !time.Now().Before(deadline) {
+			break // the deadline passed while sleeping: no read is started past it
+		}
+		v, ok := boundedRead(getCP, deadline)
+		if !ok {
+			r.blocked = true
+			return r
+		}
+		r.cp = v
+		if flushing() {
+			r.lastInCycle = time.Now()
+		}
+	}
+	return r
+}
+
+// The passive wait ends at its outer deadline even when a checkpoint read
+// blocks behind a held store lock, and a flusher reported in a cycle the whole
+// time does not extend it past the deadline.
+func TestPassiveCheckpointWaitIsBoundedByItsDeadline(t *testing.T) {
+	const bound = 300 * time.Millisecond
+	release := make(chan struct{})
+	defer close(release)
+	reads := 0
+	blockingGet := func() uint64 { // the first read answers; later ones wait for the lock
+		if reads++; reads > 1 {
+			<-release
+		}
+		return 5
+	}
+	inCycle := func() bool { return true }
+	start := time.Now()
+	r := passiveCheckpointWait(blockingGet, inCycle, 5, 9, start.Add(bound), 10*time.Second)
+	if took := time.Since(start); !r.blocked || r.cp > 5 || took > bound+200*time.Millisecond {
+		t.Fatalf("a read blocked behind a held lock: blocked=%v cp=%d after %s, want blocked at the %s deadline", r.blocked, r.cp, took, bound)
+	}
+	start = time.Now()
+	r = passiveCheckpointWait(func() uint64 { return 5 }, inCycle, 5, 9, start.Add(bound), 10*time.Second)
+	if took := time.Since(start); r.blocked || r.cp > 5 || took > bound+200*time.Millisecond {
+		t.Fatalf("a checkpoint that never advances with a flusher always in a cycle: blocked=%v cp=%d after %s, want the %s deadline", r.blocked, r.cp, took, bound)
+	}
+}
+
 // Public provider + actual NVMe handler, file-backed v3 with the default
 // 64 MiB WAL. No injected I/O failures, private selector, or flusher control.
 func TestWALStoreChunkV3_NoClientFlushBurst(t *testing.T) {
@@ -121,34 +197,22 @@ func runNoClientFlushBurst(t *testing.T, mode storage.WMode) {
 			t.Logf("NO FLUSH retry bytes=%d busy=%d attempt=%v cp=%d next=%d syncs=%d", off, busyCount, elapsed, ws.CheckpointLSN(), ws.NextLSN(), ws.WALSyncCount())
 			if busyCount == 1 {
 				passiveStart := time.Now()
-				cpAtBusy := ws.CheckpointLSN()
+				cpAtBusy, ok := boundedRead(ws.CheckpointLSN, retryDeadline)
+				if !ok {
+					t.Fatalf("NO FLUSH the checkpoint read blocked past the write's retry deadline (a store lock held): bytes=%d busy=%d", off, busyCount)
+				}
 				target := ws.NextLSN() - 1
-				cpObserved := cpAtBusy
 				// Getters only: no Write, Sync, NotifyUrgent or Close may
-				// drive progress before the first retry. The 10 s window
-				// counts from the last moment a flusher cycle was in
-				// progress: a cycle slower than the window (a slow disk on a
-				// loaded host) is waited for, up to the write's retry
-				// deadline. A completed cycle that did not advance the
-				// checkpoint does not extend it, so a flusher that cycles
-				// without reclaiming still fails within the window.
-				const passiveWindow = 10 * time.Second
-				lastInCycle := passiveStart
+				// drive progress before the first retry.
 				flushing := func() bool {
 					fi := ws.FlusherInstrumentation()
 					return fi.CyclesStarted > fi.CyclesSucceeded+fi.CyclesFailed
 				}
-				for cpAtBusy < target && cpObserved <= cpAtBusy && time.Since(lastInCycle) < passiveWindow && time.Now().Before(retryDeadline) {
-					time.Sleep(25 * time.Millisecond)
-					cpObserved = ws.CheckpointLSN()
-					if flushing() {
-						lastInCycle = time.Now()
-					}
-				}
+				w := passiveCheckpointWait(ws.CheckpointLSN, flushing, cpAtBusy, target, retryDeadline, 10*time.Second)
 				fi := ws.FlusherInstrumentation()
-				t.Logf("NO FLUSH passive bytes=%d wait=%v cpBefore=%d cpAtBusy=%d cpObserved=%d target=%d flusher: cycles started=%d succeeded=%d failed=%d max=%v, last in a cycle %v ago", off, time.Since(passiveStart), cpBefore, cpAtBusy, cpObserved, target, fi.CyclesStarted, fi.CyclesSucceeded, fi.CyclesFailed, time.Duration(fi.CycleMaxDurationNanos), time.Since(lastInCycle))
-				if cpAtBusy < target && cpObserved <= cpAtBusy {
-					t.Fatalf("NO FLUSH passive checkpoint did not advance without another write: bytes=%d cp=%d busy=%d (flusher in a cycle %v ago, cycles started=%d succeeded=%d failed=%d)", off, cpObserved, busyCount, time.Since(lastInCycle), fi.CyclesStarted, fi.CyclesSucceeded, fi.CyclesFailed)
+				t.Logf("NO FLUSH passive bytes=%d wait=%v cpBefore=%d cpAtBusy=%d cpObserved=%d target=%d flusher: cycles started=%d succeeded=%d failed=%d max=%v, last in a cycle %v ago, read blocked=%v", off, time.Since(passiveStart), cpBefore, cpAtBusy, w.cp, target, fi.CyclesStarted, fi.CyclesSucceeded, fi.CyclesFailed, time.Duration(fi.CycleMaxDurationNanos), time.Since(w.lastInCycle), w.blocked)
+				if cpAtBusy < target && w.cp <= cpAtBusy {
+					t.Fatalf("NO FLUSH passive checkpoint did not advance without another write: bytes=%d cp=%d busy=%d (flusher in a cycle %v ago, cycles started=%d succeeded=%d failed=%d, read blocked=%v)", off, w.cp, busyCount, time.Since(w.lastInCycle), fi.CyclesStarted, fi.CyclesSucceeded, fi.CyclesFailed, w.blocked)
 				}
 			}
 			// Retry the identical command; no caller Flush drives reclamation.
