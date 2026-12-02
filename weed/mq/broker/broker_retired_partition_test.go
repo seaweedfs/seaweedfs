@@ -162,6 +162,24 @@ func (f *fencingFiler) putWindow(t *testing.T, p topic.Partition, first, last in
 	})
 }
 
+// A fetch in a stretch of a retired range that no stored entry holds moves on
+// to the next offset that does, so a consumer does not ask again forever.
+func TestRetiredFetchMovesPastAGap(t *testing.T) {
+	f, b := newFencingFiler(t)
+	b.localTopicManager = topic.NewLocalTopicManager()
+	retired := generation(2, time.Second.Nanoseconds())[0]
+	f.putWindow(t, retired, 0, 1, time.Now().Add(-time.Minute))
+	f.putWindow(t, retired, 2500, 2501, time.Now())
+	f.put(topic.PartitionFencePath(fenceTestTopic, retired), fenceAt("127.0.0.1:17777", "1", time.Now().Unix(), true))
+	conf := &mq_pb.ConfigureTopicResponse{BrokerPartitionAssignments: assignments(generation(4, 2*time.Second.Nanoseconds()), "127.0.0.1:17777")}
+	b.topicCache[fenceTestTopic.String()] = &topicCacheEntry{conf: conf, expiresAt: time.Now().Add(time.Hour)}
+
+	resp := fetch(t, b, retired, 2)
+	if resp.Error != "" || len(resp.Messages) != 2 || resp.Messages[0].GetOffset() != 2500 || resp.NextOffset != 2502 || !resp.EndOfPartition {
+		t.Fatalf("fetch at 2: %q, %d messages, next %d, end %v; want 2500..2501, next 2502, the end", resp.Error, len(resp.Messages), resp.NextOffset, resp.EndOfPartition)
+	}
+}
+
 // The retention pass purges a retired range as it does a live one: its expired
 // files go, its newest stays, and a read below the new log start is out of range.
 func TestRetentionPurgesARetiredRange(t *testing.T) {

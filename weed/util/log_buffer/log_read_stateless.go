@@ -217,6 +217,9 @@ func (logBuffer *LogBuffer) ReadMessagesAtOffset(startOffset int64, maxMessages 
 	return messages, startOffset, highWaterMark, true, nil
 }
 
+// diskChunkSize is the offsets one disk read caches together.
+const diskChunkSize = 1000
+
 // NewDiskChunkCache caches the chunks a reader of stored files reads.
 func NewDiskChunkCache() *DiskChunkCache {
 	return &DiskChunkCache{chunks: make(map[int64]*CachedDiskChunk), maxChunks: 16}
@@ -233,10 +236,40 @@ func ReadFlushedMessagesAtOffset(readFromDisk LogReadFromDiskFuncType, cache *Di
 		return nil, startOffset, true, nil
 	}
 	messages, nextOffset, err = readHistoricalDataFromDisk(readFromDisk, cache, startOffset, maxMessages, maxBytes, highWaterMark)
+	if err == nil && len(messages) == 0 {
+		// no stored entry holds startOffset or the rest of its chunk: a gap in the
+		// offsets, or entries the log could not place; read on from the next one held
+		var next int64
+		if next, err = nextStoredOffset(readFromDisk, startOffset); err == nil {
+			if next < 0 || next >= highWaterMark {
+				return nil, highWaterMark, true, nil
+			}
+			messages, nextOffset, err = readHistoricalDataFromDisk(readFromDisk, cache, next, maxMessages, maxBytes, highWaterMark)
+			nextOffset = max(nextOffset, next)
+		}
+	}
 	if err != nil {
 		return nil, startOffset, false, fmt.Errorf("disk read failed for offset %d: %w", startOffset, err)
 	}
 	return messages, nextOffset, nextOffset >= highWaterMark, nil
+}
+
+// nextStoredOffset is the lowest offset at or after from that a stored entry
+// holds, among the first chunk's worth read, or -1 when none does.
+func nextStoredOffset(readFromDisk LogReadFromDiskFuncType, from int64) (int64, error) {
+	next, seen := int64(-1), 0
+	_, _, err := readFromDisk(NewMessagePositionFromOffset(from), 0, func(logEntry *filer_pb.LogEntry) (bool, error) {
+		if logEntry.Offset < from {
+			return false, nil
+		}
+		if next < 0 || logEntry.Offset < next {
+			next = logEntry.Offset
+		}
+		seen++
+		// files whose names sort out of offset order deliver entries out of order
+		return seen >= diskChunkSize, nil
+	})
+	return next, err
 }
 
 // readHistoricalDataFromDisk reads messages from disk for historical offsets
@@ -250,7 +283,7 @@ func readHistoricalDataFromDisk(
 	maxBytes int,
 	highWaterMark int64,
 ) (messages []*filer_pb.LogEntry, nextOffset int64, err error) {
-	const chunkSize = 1000 // Size of each cached chunk
+	const chunkSize = diskChunkSize
 
 	// Calculate chunk start offset (aligned to chunkSize boundary)
 	chunkStartOffset := (startOffset / chunkSize) * chunkSize
