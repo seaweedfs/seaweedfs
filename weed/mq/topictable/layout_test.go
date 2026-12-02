@@ -256,6 +256,15 @@ func TestCheckSchema(t *testing.T) {
 	}
 }
 
+// A field named like a partition field would make the spec unbindable, so the
+// schema refuses it up front.
+func TestSchemaReservesPartitionFieldNames(t *testing.T) {
+	_, err := Schema(&schema_pb.RecordType{Fields: []*schema_pb.Field{scalarField(TsDayField, schema_pb.ScalarType_INT32, false)}})
+	if err == nil || !strings.Contains(err.Error(), "reserved") {
+		t.Fatalf("got %v, want %s refused as reserved", err, TsDayField)
+	}
+}
+
 // Topics whose names only split differently own different tables.
 func TestTopicPropertyValueIsUnambiguous(t *testing.T) {
 	if a, b := TopicPropertyValue(topic.NewTopic("a.b", "c")), TopicPropertyValue(topic.NewTopic("a", "b.c")); a == b {

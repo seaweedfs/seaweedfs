@@ -59,8 +59,8 @@ func Schema(recordType *schema_pb.RecordType) (*iceberg.Schema, error) {
 		fields = append(fields, iceberg.NestedField{Name: ValueColumn, Type: iceberg.PrimitiveTypes.Binary})
 	} else {
 		for _, field := range recordType.Fields {
-			if isSystemColumn(field.Name) {
-				return nil, fmt.Errorf("field %s: name is reserved for a system column", field.Name)
+			if isReservedName(field.Name) {
+				return nil, fmt.Errorf("field %s: name is reserved for a system column or partition field", field.Name)
 			}
 			mapped, err := mapField(field)
 			if err != nil {
@@ -72,9 +72,11 @@ func Schema(recordType *schema_pb.RecordType) (*iceberg.Schema, error) {
 	return iceberg.AssignFreshSchemaIDs(iceberg.NewSchema(0, fields...), nil)
 }
 
-func isSystemColumn(name string) bool {
+// isReservedName reports a name the table layout itself uses: a partition
+// field sharing a column's name only binds when it is that column's identity.
+func isReservedName(name string) bool {
 	switch name {
-	case PartitionColumn, OffsetColumn, TsNsColumn, TsColumn, KeyColumn, ValueColumn:
+	case PartitionColumn, OffsetColumn, TsNsColumn, TsColumn, KeyColumn, ValueColumn, TsDayField:
 		return true
 	}
 	return false
