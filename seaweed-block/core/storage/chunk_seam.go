@@ -434,7 +434,13 @@ type chunkCutStats struct {
 	// pause (never part of BarrierPauseNs): the pause's own sync then has
 	// only what came after it.
 	PreSyncNs     int64
-	PreSyncRounds int // pre-barrier sync rounds (repeated until one is short)
+	PreSyncRounds int // pre-barrier sync passes (repeated until the tail is at most the bound)
+	// TailBytes is the store-file bytes (WAL appends and extent writes)
+	// dirtied during the last pre-barrier sync pass: about what the pause's own
+	// sync has to flush. TailOverBound is set when it stayed above the bound
+	// after the last pass (a finding; the cut proceeds).
+	TailBytes     uint64
+	TailOverBound bool
 	// Disjoint non-payload intervals within barrier-to-settlement fixed cost.
 	CandidateNs      int64
 	WindowSetupNs    int64

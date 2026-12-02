@@ -1522,14 +1522,16 @@ func (l *chunkLayerImpl) recordCapturedEqualMarks(captured []capturedChunk, vers
 	}
 }
 
-// The pre-barrier sync repeats while a round takes longer than
-// preSyncShortRound (above one device flush, about 5-8 ms), at most
-// preSyncMaxRounds times: after a short round the pause's own sync has only
-// about that round's writes to flush.
-const (
-	preSyncShortRound = 10 * time.Millisecond
-	preSyncMaxRounds  = 6
-)
+// The pre-barrier sync repeats until the store-file bytes dirtied during its
+// last pass (WAL appends and extent writes) are at most preSyncTailBound, so
+// the pause's own sync flushes at most about that much; at most
+// preSyncMaxRounds passes, then the cut proceeds anyway (sustained writes
+// faster than the device) and reports the tail above the bound. A cut is
+// never starved. preSyncTailBound is a variable only so a test can force the
+// bounded path.
+var preSyncTailBound uint64 = 1 << 20
+
+const preSyncMaxRounds = 6
 
 func (l *chunkLayerImpl) captureLocked(ctx context.Context, detach bool) (res chunkCutResult, err error) {
 	defer func() { err = l.latchIdentityMoved(err) }()
@@ -1700,23 +1702,25 @@ func (l *chunkLayerImpl) captureLocked(ctx context.Context, detach bool) (res ch
 	// Before the pause: the once-per-layer UNKNOWN seed, and the pre-barrier
 	// sync, so the pause's own sync flushes only what came after it. The first
 	// cut after a fill pays the fill's write-back here, and what the guest
-	// writes meanwhile would be the pause's work, so the sync repeats until a
-	// round is short (preSyncShortRound, at most preSyncMaxRounds): the pause
-	// then flushes only about one short round of writes, whatever the fill.
-	// The in-pause sync still fixes H.
+	// writes meanwhile would be the pause's work, so the sync repeats until the
+	// bytes dirtied during its last pass are at most preSyncTailBound (at most
+	// preSyncMaxRounds passes): the pause then flushes at most about that tail,
+	// whatever the fill. The in-pause sync still fixes H.
 	l.prepareTouched()
 	preSync := time.Now()
 	for {
-		round := time.Now()
 		st.PreSyncRounds++
+		dirtied := l.s.storeFileDirtiedBytes()
 		if _, err := l.s.syncWithPhases(nil); err != nil {
 			st.PreSyncNs = time.Since(preSync).Nanoseconds()
 			return chunkCutResult{}, fmt.Errorf("storage: capture sync (before the barrier): %w", err)
 		}
-		if time.Since(round) <= preSyncShortRound || st.PreSyncRounds >= preSyncMaxRounds || ctx.Err() != nil {
+		st.TailBytes = l.s.storeFileDirtiedBytes() - dirtied
+		if st.TailBytes <= preSyncTailBound || st.PreSyncRounds >= preSyncMaxRounds || ctx.Err() != nil {
 			break
 		}
 	}
+	st.TailOverBound = st.TailBytes > preSyncTailBound // a finding: the cut proceeds anyway
 	st.PreSyncNs = time.Since(preSync).Nanoseconds()
 
 	// Quiesced cut. The guest pause starts at the Lock REQUEST: a pending

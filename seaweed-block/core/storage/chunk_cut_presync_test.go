@@ -10,9 +10,8 @@ import (
 // presyncCutAfterFill fills the volume with n writes, then cuts while a
 // writer keeps writing (a loaded cut), under a sync cost model: a store
 // Sync's file sync takes perWrite for every write since the previous one
-// (write-back that grows with what is dirty). It returns the cut's in-pause
-// sync time and its pre-barrier sync time.
-func presyncCutAfterFill(t *testing.T, n int, perWrite time.Duration) (inPause, pre time.Duration) {
+// (write-back that grows with what is dirty). It returns the cut's stats.
+func presyncCutAfterFill(t *testing.T, n int, perWrite time.Duration) chunkCutStats {
 	t.Helper()
 	s, _ := newChunkTestStore(t)
 	l := mustAttach(t, s, newFakeChunkRemote(), ctConfig(1)).(*chunkLayerImpl)
@@ -61,20 +60,42 @@ func presyncCutAfterFill(t *testing.T, n int, perWrite time.Duration) (inPause, 
 	if err != nil {
 		t.Fatal(err)
 	}
-	return time.Duration(r.Stats.SyncNs), time.Duration(r.Stats.PreSyncNs)
+	return r.Stats
 }
 
 // The first loaded cut after a fill: its in-pause sync does not grow with the
-// fill. The pre-barrier sync pays the fill's write-back and repeats until one
-// round is short, so the pause flushes only what the guest wrote in about
-// that window. (One pre-barrier sync left the pause the writes made during
-// the fill's write-back, which grow with the fill.)
+// fill. The pre-barrier sync pays the fill's write-back and repeats until the
+// bytes dirtied during its last pass are at most the bound, so the pause
+// flushes only that tail. (One pre-barrier sync left the pause the writes
+// made during the fill's write-back, which grow with the fill.)
 func TestTheFirstLoadedCutAfterAFillHasAFlatInPauseSync(t *testing.T) {
 	const perWrite = 50 * time.Microsecond
-	smallPause, smallPre := presyncCutAfterFill(t, 256, perWrite)
-	largePause, largePre := presyncCutAfterFill(t, 4096, perWrite)
-	t.Logf("fill 256: pre %v in-pause %v; fill 4096: pre %v in-pause %v", smallPre, smallPause, largePre, largePause)
+	small := presyncCutAfterFill(t, 256, perWrite)
+	large := presyncCutAfterFill(t, 4096, perWrite)
+	smallPause, largePause := time.Duration(small.SyncNs), time.Duration(large.SyncNs)
+	t.Logf("fill 256: pre %v (%d passes, tail %d B) in-pause %v; fill 4096: pre %v (%d passes, tail %d B) in-pause %v",
+		time.Duration(small.PreSyncNs), small.PreSyncRounds, small.TailBytes, smallPause,
+		time.Duration(large.PreSyncNs), large.PreSyncRounds, large.TailBytes, largePause)
 	if largePause > 2*smallPause+5*time.Millisecond {
 		t.Fatalf("the in-pause sync grew with the fill: %v after 256 writes, %v after 4096", smallPause, largePause)
+	}
+	for _, st := range []chunkCutStats{small, large} {
+		if st.TailBytes > preSyncTailBound || st.TailOverBound {
+			t.Fatalf("a cut left a pre-barrier tail of %d bytes (bound %d, over=%v)", st.TailBytes, preSyncTailBound, st.TailOverBound)
+		}
+	}
+}
+
+// When the tail never falls to the bound (sustained writes faster than the
+// device; here the bound is forced below any tail), the pre-barrier sync
+// stops after its last allowed pass, reports the tail above the bound as a
+// finding, and the cut proceeds: a cut is never starved.
+func TestAPreBarrierSyncThatCannotReachTheBoundStillCuts(t *testing.T) {
+	saved := preSyncTailBound
+	preSyncTailBound = 0 // every pass leaves some guest writes: never reached
+	t.Cleanup(func() { preSyncTailBound = saved })
+	st := presyncCutAfterFill(t, 64, 20*time.Microsecond)
+	if st.PreSyncRounds != preSyncMaxRounds || !st.TailOverBound || st.TailBytes == 0 {
+		t.Fatalf("an unreachable bound: %d passes (want %d), over=%v, tail %d B", st.PreSyncRounds, preSyncMaxRounds, st.TailOverBound, st.TailBytes)
 	}
 }

@@ -1249,6 +1249,16 @@ var _ LogicalStorage = (*WALStore)(nil)
 // Sync calls or the separate checkpoint/extent metadata sync operations.
 func (s *WALStore) WALSyncCount() uint64 { return s.walSyncCalls.Load() }
 
+// storeFileDirtiedBytes counts the bytes written into the store file in this
+// open: WAL appends and the flusher's extent writes (cumulative atomics).
+func (s *WALStore) storeFileDirtiedBytes() uint64 {
+	n := s.instr.walAppendBytes.Load()
+	if s.flusher != nil {
+		n += s.flusher.instr.extentWriteBytes.Load()
+	}
+	return n
+}
+
 // walSyncCovered is used only after the caller has captured its publication
 // frontier. A later concurrent write may force extra I/O, never a false ACK.
 func (s *WALStore) walSyncCovered() bool {
