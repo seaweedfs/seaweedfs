@@ -526,7 +526,7 @@ func (p *LocalKMSProvider) getKey(keyIdentifier string) (*LocalKey, error) {
 	// Key doesn't exist - create on-demand if enabled and key identifier is reasonable
 	if keyIdentifier != "" && p.enableOnDemandCreate && p.isReasonableKeyIdentifier(keyIdentifier) {
 		glog.V(1).Infof("Creating on-demand local KMS key: %s", keyIdentifier)
-		key, err := p.CreateKeyWithID(keyIdentifier, fmt.Sprintf("Auto-created local KMS key: %s", keyIdentifier))
+		key, err := p.createOnDemandKey(keyIdentifier)
 		if err != nil {
 			return nil, &kms.KMSError{
 				Code:    kms.ErrCodeKMSInternalFailure,
@@ -722,6 +722,26 @@ func (p *LocalKMSProvider) addKey(key *LocalKey) (*LocalKey, error) {
 	if err := p.registerKey(key); err != nil {
 		return nil, err
 	}
+	return key, nil
+}
+
+// createOnDemandKey returns the key already stored under keyID rather than replacing it, as
+// two on-demand requests for a new key can race and the first may have wrapped a data key
+// already.
+func (p *LocalKMSProvider) createOnDemandKey(keyID string) (*LocalKey, error) {
+	keyMaterial, err := randomKeyMaterial()
+	if err != nil {
+		return nil, err
+	}
+	key := newLocalKey(keyID, fmt.Sprintf("Auto-created local KMS key: %s", keyID), keyMaterial, kms.KeyOriginLocal, []string{})
+
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if existing := p.keys[keyID]; existing != nil {
+		kms.ClearSensitiveData(keyMaterial)
+		return existing, nil
+	}
+	p.keys[keyID] = key
 	return key, nil
 }
 

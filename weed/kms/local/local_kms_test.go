@@ -315,6 +315,18 @@ func TestCreateKeyWithIDRefusesTakenIDs(t *testing.T) {
 	}
 }
 
+func TestOnDemandKeyIsNotReplaced(t *testing.T) {
+	p := newProvider(t, jsonConfig(t, `{"enableOnDemandCreate": true}`)).(*LocalKMSProvider)
+	resp := wrap(t, p, "bucket-key")
+
+	if _, err := p.createOnDemandKey("bucket-key"); err != nil {
+		t.Fatal(err)
+	}
+	if got := unwrap(t, p, resp); !bytes.Equal(got, resp.Plaintext) {
+		t.Fatal("a second create replaced the key a data key was wrapped under")
+	}
+}
+
 func TestCreateKeyAliases(t *testing.T) {
 	p := newProvider(t, jsonConfig(t, `{}`)).(*LocalKMSProvider)
 	created, err := p.CreateKey("test", []string{"x"})
