@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -12,10 +13,14 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/mq/topic"
 	"github.com/seaweedfs/seaweedfs/weed/mq/topictable"
 	"github.com/seaweedfs/seaweedfs/weed/mq/topictable/topictabletest"
+	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/mq_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/schema_pb"
+	icebergcatalog "github.com/seaweedfs/seaweedfs/weed/s3api/iceberg"
 	"github.com/seaweedfs/seaweedfs/weed/util/log_buffer"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -406,5 +411,28 @@ func TestFetchWithoutATopicTableReadsTheLogs(t *testing.T) {
 	}
 	if resp := fetchTiered(t, b, 7); resp.ErrorCode != BrokerErrorOffsetOutOfRange {
 		t.Errorf("below the logs: code %d", resp.ErrorCode)
+	}
+}
+
+// The broker's table catalog reads a table tracked by the location of a
+// chunk-backed metadata file, as one whose metadata outgrew a request is.
+func TestBrokerCatalogReadsChunkBackedTableMetadata(t *testing.T) {
+	tf := topictabletest.StartFiler(t)
+	tb := topictabletest.NewTable(t, tf, fenceTestTopic, testRecordType)
+	name := topictable.PartitionName(fenceTestTopic, fenceTestPartition)
+	tb.Append(t, map[string]int64{name: 6}, topictabletest.File{Partition: name, Entries: tieredMessages(t, 2, 3, 4)})
+	tb.TrackByLocation(t)
+
+	listener := tf.Address
+	port, _ := strconv.Atoi(listener[strings.LastIndex(listener, ":")+1:])
+	b := &MessageQueueBroker{grpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials()), currentFiler: pb.NewServerAddressWithGrpcPort(listener, port)}
+	catalog := icebergcatalog.NewServer(b.newTopicTableFilers(), nil)
+	_, meta, err := catalog.LoadTable(context.Background(), topictabletest.Bucket, []string{topictabletest.Namespace}, fenceTestTopic.Name, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	offsets, err := topictable.CommittedOffsets(meta)
+	if err != nil || offsets[name] != 6 {
+		t.Fatalf("offsets %v %v, want the chunk-backed metadata's", offsets, err)
 	}
 }

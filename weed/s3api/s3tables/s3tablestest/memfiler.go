@@ -31,6 +31,8 @@ type MemFiler struct {
 	mu      sync.RWMutex
 	entries map[string]map[string]*filer_pb.Entry // dir -> name -> entry
 	Client  filer_pb.SeaweedFilerClient
+	// Address is where Client dials, for callers that dial the filer themselves.
+	Address string
 	// VolumeURL is the volume server LookupVolume answers every volume with.
 	VolumeURL string
 	// BeforeUpdate runs once, at the start of the next UpdateEntry, so a test
@@ -281,6 +283,7 @@ func Start(t testing.TB) *MemFiler {
 	t.Cleanup(func() { _ = conn.Close() })
 
 	fs.Client = filer_pb.NewSeaweedFilerClient(conn)
+	fs.Address = listener.Addr().String()
 	deadline := time.Now().Add(5 * time.Second)
 	for {
 		pingCtx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)

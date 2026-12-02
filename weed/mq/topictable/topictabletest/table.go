@@ -386,3 +386,27 @@ func (tb *Table) commit(t testing.TB, edit func(*table.MetadataBuilder) error) {
 		t.Fatal(err)
 	}
 }
+
+// TrackByLocation stores the table's current metadata as a chunk-backed file
+// and leaves its catalog record holding that location alone, as a table
+// whose metadata outgrew a request is tracked.
+func (tb *Table) TrackByLocation(t testing.TB) {
+	t.Helper()
+	_, meta := tb.Load(t)
+	full, err := json.Marshal(meta)
+	if err != nil {
+		t.Fatal(err)
+	}
+	name := fmt.Sprintf("%05d-%s.metadata.json", tb.nextID+100, uuid.NewString())
+	tb.Filer.PutChunked(t, path.Join(s3tables.TablesPath, strings.TrimPrefix(meta.Location(), "s3://"), "metadata", name), full)
+	var record s3tables.GetTableResponse
+	if err := tb.admin.Execute(t.Context(), tb.client, "GetTable", &s3tables.GetTableRequest{TableBucketARN: BucketARN(t), Namespace: []string{Namespace}, Name: tb.Topic.Name}, &record, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := tb.admin.Execute(t.Context(), tb.client, "UpdateTable", &s3tables.UpdateTableRequest{
+		TableBucketARN: BucketARN(t), Namespace: []string{Namespace}, Name: tb.Topic.Name, VersionToken: record.VersionToken,
+		MetadataLocation: meta.Location() + "/metadata/" + name, ClearFullMetadata: true,
+	}, nil, ""); err != nil {
+		t.Fatal(err)
+	}
+}

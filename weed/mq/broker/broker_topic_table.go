@@ -57,6 +57,11 @@ func (b *MessageQueueBroker) discoveredFilers() []pb.ServerAddress {
 	return append([]pb.ServerAddress{b.currentFiler}, others...)
 }
 
+// AdjustedUrl and GetDataCenter make topicTableFilers a filer_pb.FilerClient,
+// which the catalog needs to look up the chunks of metadata it reads.
+func (f topicTableFilers) AdjustedUrl(location *filer_pb.Location) string { return location.Url }
+func (f topicTableFilers) GetDataCenter() string                          { return "" }
+
 func (f topicTableFilers) WithFilerClient(streamingMode bool, fn func(filer_pb.SeaweedFilerClient) error) error {
 	err := errors.New("no filer available")
 	for _, filer := range f.filers() {
