@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -34,13 +35,15 @@ var errVolumeClosed = errors.New("storage: volume closed during admission wait")
 // for the hard watermark to clear reduces the budget available
 // for semaphore acquisition.
 type walAdmission struct {
-	sem      chan struct{} // counting semaphore for concurrent appenders
-	walUsed  func() float64
-	notifyFn func() // wakes flusher
-	softMark float64
-	hardMark float64
-	closedFn func() bool
-	faultFn  func() error // lock-free terminal fault lookup; nil for controllers without a store
+	queueMu     sync.Mutex
+	first, last *walAdmissionTicket
+	sem         chan struct{} // counting semaphore for concurrent appenders
+	walUsed     func() float64
+	notifyFn    func() // wakes flusher
+	softMark    float64
+	hardMark    float64
+	closedFn    func() bool
+	faultFn     func() error // lock-free terminal fault lookup; nil for controllers without a store
 
 	sleepFn func(time.Duration) // replaceable for tests
 
@@ -113,6 +116,16 @@ func (a *walAdmission) acquireContext(ctx context.Context, timeout time.Duration
 	}
 	deadline := time.NewTimer(timeout)
 	defer deadline.Stop()
+	ticket := a.enqueueTicket()
+	granted := false
+	defer func() {
+		if !granted {
+			a.removeTicket(ticket)
+		}
+	}()
+	if err := a.waitForTicket(ctx, deadline, ticket, contextual); err != nil {
+		return err
+	}
 
 	pressure, err := sample()
 	if err != nil {
@@ -179,6 +192,7 @@ func (a *walAdmission) acquireContext(ctx context.Context, timeout time.Duration
 	// Acquire semaphore slot using the same deadline.
 	select {
 	case a.sem <- struct{}{}:
+		granted = true
 		return nil
 	default:
 	}
@@ -187,6 +201,7 @@ func (a *walAdmission) acquireContext(ctx context.Context, timeout time.Duration
 	for {
 		select {
 		case a.sem <- struct{}{}:
+			granted = true
 			return nil
 		case <-ctx.Done():
 			if err := a.terminalFault(); err != nil {
@@ -215,7 +230,12 @@ func (a *walAdmission) acquireContext(ctx context.Context, timeout time.Duration
 }
 
 // Release returns a write slot to the semaphore.
-func (a *walAdmission) Release() { <-a.sem }
+func (a *walAdmission) Release() {
+	<-a.sem
+	a.queueMu.Lock()
+	a.unlinkTicketLocked(a.first)
+	a.queueMu.Unlock()
+}
 
 // terminalFault is sampled only on waiting paths. The store supplies its atomic
 // latch lookup; this does not acquire a store lock or perform persistence I/O.

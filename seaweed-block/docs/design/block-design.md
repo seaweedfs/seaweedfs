@@ -382,3 +382,19 @@ These are tracked for fixes. Most were raised by an independent review of this r
 - **No authentication** on the control plane, the replication channel or the filer client. Frontends bind to loopback by default. **Planned:** mTLS and role checks for destructive operations.
 - **blockmaster is a single instance.** There is no master high availability. A master outage longer than the lease stops I/O on every workspace, and recovery is then a forced move; Kubernetes volumes cannot fail over while it is down.
 - **Formats are exact-version.** The superblock, HEAD and segment formats are checked exactly and fail closed; the walstore superblock has no CRC. A format change needs a dual-reader release.
+
+### WAL admission order
+
+Each store Write/WriteBatch invocation keeps its oldest ticket through the append-capacity decision. Handing out multiple FIFO tokens before append would let a younger write consume the older write's space. Waiting and physical I/O run without the queue mutex. Command-wide multi-batch hold integration is separate from this store invocation queue.
+
+```mermaid
+stateDiagram-v2
+    [*] --> Queued
+    Queued --> Oldest: prior invocation releases
+    Queued --> Removed: cancellation or refusal
+    Oldest --> Append: capacity available
+    Oldest --> Removed: cancellation or refusal
+    Append --> Released: append decision returns
+    Released --> [*]
+    Removed --> [*]
+```
