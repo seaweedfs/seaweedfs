@@ -24,12 +24,24 @@ var (
 	chunkCache = chunk_cache.NewChunkCacheInMemory(256) // 256 entries, 8MB max per entry
 )
 
+// IsControlMarker reports a publisher's control message as the broker logs it.
+// Only a DataMessage's key, value and time reach the log, not its Ctrl, so a
+// close marker is an entry with neither key nor value, and it takes an offset.
+func IsControlMarker(logEntry *filer_pb.LogEntry) bool {
+	return len(logEntry.Key) == 0 && len(logEntry.Data) == 0
+}
+
 // IsControlEntry checks if a log entry is a control entry without actual data
 // Based on MQ system analysis, control entries are:
 // 1. DataMessages with populated Ctrl field (publisher close signals)
 // 2. Entries with empty keys (as filtered by subscriber)
 // 3. Entries with no data
+// Beyond IsControlMarker this also drops keyless messages and messages without
+// a value, which are data.
 func IsControlEntry(logEntry *filer_pb.LogEntry) bool {
+	if IsControlMarker(logEntry) {
+		return true
+	}
 	// Skip entries with no data
 	if len(logEntry.Data) == 0 {
 		return true

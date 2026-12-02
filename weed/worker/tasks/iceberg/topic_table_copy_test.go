@@ -236,6 +236,8 @@ type tableRow struct {
 	tsNs      int64
 	key       string
 	value     []byte
+	keyNull   bool
+	valueNull bool
 }
 
 // rows reads back every row the table holds, in data file order.
@@ -268,9 +270,9 @@ func (f *topicTableFixture) rows(t *testing.T, df iceberg.DataFile) []tableRow {
 	}
 	var out []tableRow
 	for i := 0; i < int(tbl.NumRows()); i++ {
-		row := tableRow{partition: partitions.Value(i), offset: offsets.Value(i), tsNs: ts.Value(i), key: string(keys.Value(i))}
+		row := tableRow{partition: partitions.Value(i), offset: offsets.Value(i), tsNs: ts.Value(i), key: string(keys.Value(i)), keyNull: keys.IsNull(i)}
 		if values != nil {
-			row.value = values.Value(i)
+			row.value, row.valueNull = values.Value(i), values.IsNull(i)
 		}
 		out = append(out, row)
 	}
@@ -396,6 +398,54 @@ func TestTopicTableCopiesASchemalessTopicsSealedLogs(t *testing.T) {
 	if got := len(f.metadata(t).Snapshots()); got != 2 {
 		t.Fatalf("%d snapshots, want 2", got)
 	}
+}
+
+// The table is the topic's only copy once logs go, so only the broker's
+// close markers stay out of it: keyless messages and messages without a
+// value are data.
+func TestTopicTableKeepsEveryMessageButControlMarkers(t *testing.T) {
+	f := newTopicTableFixture(t, nil)
+	p := partitionOf(gen2, 0, 4096)
+	name := topictable.PartitionName(f.topic, p)
+	ts := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC).UnixNano()
+	f.writeLog(t, p, time.Unix(0, ts),
+		&filer_pb.LogEntry{Offset: 0, TsNs: ts, Key: []byte("k0"), Data: []byte("v0")},
+		&filer_pb.LogEntry{Offset: 1, TsNs: ts, Key: []byte{}, Data: []byte("v1")},
+		&filer_pb.LogEntry{Offset: 2, TsNs: ts, Data: []byte("v2")},
+		&filer_pb.LogEntry{Offset: 3, TsNs: ts, Key: []byte("k3")},
+		&filer_pb.LogEntry{Offset: 4, TsNs: ts}, // a publisher's close marker
+		&filer_pb.LogEntry{Offset: 5, TsNs: ts, Key: []byte("k5"), Data: []byte("v5")},
+		&filer_pb.LogEntry{Offset: 6, TsNs: ts}, // a marker ending the sealed range
+	)
+	f.writeLog(t, p, time.Unix(0, ts), rawEntry(7, time.Unix(0, ts), "v7"))
+
+	if result := f.copy(t); !result.committed || result.rows != 5 {
+		t.Fatalf("result %+v, want 5 rows", result)
+	}
+	rows := f.allRows(t)
+	assertEachOffsetOnce(t, rows, map[string][]int64{name: {0, 1, 2, 3, 5}})
+	byOffset := map[int64]tableRow{}
+	for _, row := range rows {
+		byOffset[row.offset] = row
+	}
+	if byOffset[0].keyNull || byOffset[0].key != "k0" || string(byOffset[0].value) != "v0" {
+		t.Fatalf("keyed message %+v", byOffset[0])
+	}
+	for _, offset := range []int64{1, 2} {
+		if row := byOffset[offset]; !row.keyNull || string(row.value) != fmt.Sprintf("v%d", offset) {
+			t.Fatalf("keyless message at %d: %+v, want a null _key and its value", offset, row)
+		}
+	}
+	if row := byOffset[3]; row.key != "k3" || row.valueNull || len(row.value) != 0 {
+		t.Fatalf("message without a value: %+v, want its key and an empty _value", row)
+	}
+	// the markers' offsets are below the map's: the table claims them as holding no message
+	if got := f.committedOffsets(t); got[name] != 7 {
+		t.Fatalf("offsets %v, want %s past the trailing marker at 7", got, name)
+	}
+	f.writeLog(t, p, time.Unix(0, ts), rawEntry(8, time.Unix(0, ts), "v8"))
+	f.copy(t)
+	assertEachOffsetOnce(t, f.allRows(t), map[string][]int64{name: {0, 1, 2, 3, 5, 7}})
 }
 
 func TestTopicTableCopiesASchematizedTopicsRecords(t *testing.T) {
