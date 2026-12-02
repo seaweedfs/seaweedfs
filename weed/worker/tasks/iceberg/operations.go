@@ -537,10 +537,10 @@ func (h *Handler) rewriteManifests(
 		dir, fileName string
 	}
 	var writtenArtifacts []artifact
-	committed := false
+	keepArtifacts := false
 
 	defer func() {
-		if committed || len(writtenArtifacts) == 0 {
+		if keepArtifacts || len(writtenArtifacts) == 0 {
 			return
 		}
 		cleanupCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -641,10 +641,12 @@ func (h *Handler) rewriteManifests(
 		)
 	})
 	if err != nil {
+		// a commit that may have landed references what was written, so orphan removal decides
+		keepArtifacts = errors.Is(err, errCommitOutcomeUnknown)
 		return "", nil, fmt.Errorf("commit manifest rewrite: %w", err)
 	}
 
-	committed = true
+	keepArtifacts = true
 	metrics := map[string]int64{
 		MetricManifestsRewritten: manifestsRewritten,
 		MetricEntriesTotal:       int64(totalEntries),

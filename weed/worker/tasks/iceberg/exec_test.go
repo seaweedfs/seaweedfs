@@ -1219,7 +1219,25 @@ func dropManifestListFormatVersion(t *testing.T, fs *fakeFilerServer, dir, name 
 
 func TestRewriteManifestsExecution(t *testing.T) {
 	fs, client := startFakeFiler(t)
+	setup := populateSmallManifests(t, fs)
 
+	handler := NewHandler(nil)
+	config := Config{
+		MinInputFiles:    3, // threshold to trigger rewrite (5 >= 3)
+		MaxCommitRetries: 3,
+	}
+
+	result, _, err := handler.rewriteManifests(context.Background(), client, setup.BucketName, setup.tablePath(), config)
+	if err != nil {
+		t.Fatalf("rewriteManifests failed: %v", err)
+	}
+	checkRewrittenManifests(t, fs, client, setup, result)
+}
+
+// populateSmallManifests makes a table whose one snapshot lists five small
+// manifests, so a manifest rewrite has something to merge.
+func populateSmallManifests(t *testing.T, fs *fakeFilerServer) tableSetup {
+	t.Helper()
 	now := time.Now().UnixMilli()
 
 	// Create a table with a single snapshot — we'll add extra small manifests
@@ -1290,18 +1308,11 @@ func TestRewriteManifestsExecution(t *testing.T) {
 		Attributes: &filer_pb.FuseAttributes{Mtime: time.Now().Unix()},
 		Content:    mlBuf.Bytes(),
 	})
+	return setup
+}
 
-	handler := NewHandler(nil)
-	config := Config{
-		MinInputFiles:    3, // threshold to trigger rewrite (5 >= 3)
-		MaxCommitRetries: 3,
-	}
-
-	result, _, err := handler.rewriteManifests(context.Background(), client, setup.BucketName, setup.tablePath(), config)
-	if err != nil {
-		t.Fatalf("rewriteManifests failed: %v", err)
-	}
-
+func checkRewrittenManifests(t *testing.T, fs *fakeFilerServer, client filer_pb.SeaweedFilerClient, setup tableSetup, result string) {
+	t.Helper()
 	if !strings.Contains(result, "rewrote 5 manifests into 1") {
 		t.Errorf("expected '5 manifests into 1', got %q", result)
 	}
@@ -3240,7 +3251,27 @@ func TestCompactDataFilesLeavesOutTotalsParentNeverRecorded(t *testing.T) {
 
 func TestRewritePositionDeleteFilesRecordsSnapshotTotals(t *testing.T) {
 	fs, client := startFakeFiler(t)
+	setup := populateTwoPositionDeleteFiles(t, fs)
 
+	handler := NewHandler(nil)
+	if _, _, err := handler.rewritePositionDeleteFiles(context.Background(), client, setup.BucketName, setup.tablePath(), twoDeleteFilesRewriteConfig); err != nil {
+		t.Fatalf("rewritePositionDeleteFiles: %v", err)
+	}
+	checkTwoDeleteFilesRewriteTotals(t, client, setup)
+}
+
+var twoDeleteFilesRewriteConfig = Config{
+	DeleteTargetFileSizeBytes:   64 * 1024 * 1024,
+	DeleteMinInputFiles:         2,
+	DeleteMaxFileGroupSizeBytes: 128 * 1024 * 1024,
+	DeleteMaxOutputFiles:        4,
+	MaxCommitRetries:            3,
+}
+
+// populateTwoPositionDeleteFiles makes a table with one data file and two
+// position-delete files a rewrite merges into one.
+func populateTwoPositionDeleteFiles(t *testing.T, fs *fakeFilerServer) tableSetup {
+	t.Helper()
 	setup := tableSetup{
 		BucketName: "tb", Namespace: "ns", TableName: "tbl",
 		SnapshotSummary: map[string]string{
@@ -3281,19 +3312,11 @@ func TestRewritePositionDeleteFilesRecordsSnapshotTotals(t *testing.T) {
 		},
 		nil,
 	)
+	return setup
+}
 
-	handler := NewHandler(nil)
-	config := Config{
-		DeleteTargetFileSizeBytes:   64 * 1024 * 1024,
-		DeleteMinInputFiles:         2,
-		DeleteMaxFileGroupSizeBytes: 128 * 1024 * 1024,
-		DeleteMaxOutputFiles:        4,
-		MaxCommitRetries:            3,
-	}
-	if _, _, err := handler.rewritePositionDeleteFiles(context.Background(), client, setup.BucketName, setup.tablePath(), config); err != nil {
-		t.Fatalf("rewritePositionDeleteFiles: %v", err)
-	}
-
+func checkTwoDeleteFilesRewriteTotals(t *testing.T, client filer_pb.SeaweedFilerClient, setup tableSetup) {
+	t.Helper()
 	props := snapshotSummaryProps(t, client, setup)
 	requireSummaryValue(t, props, "added-delete-files", "1")
 	requireSummaryValue(t, props, "removed-delete-files", "2")
