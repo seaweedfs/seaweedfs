@@ -122,14 +122,13 @@ func (store *RocksDBStore) FindEntry(ctx context.Context, fullpath weed_util.Ful
 	dir, name := fullpath.DirAndName()
 	key := genKey(dir, name)
 	data, err := store.db.Get(store.ro, key)
-
-	if data == nil || !data.Exists() {
-		return nil, filer_pb.ErrNotFound
+	if err != nil {
+		return nil, fmt.Errorf("get %s : %v", fullpath, err)
 	}
 	defer data.Free()
 
-	if err != nil {
-		return nil, fmt.Errorf("get %s : %v", fullpath, err)
+	if !data.Exists() {
+		return nil, filer_pb.ErrNotFound
 	}
 
 	entry = &filer.Entry{
