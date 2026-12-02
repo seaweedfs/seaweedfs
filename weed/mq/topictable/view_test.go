@@ -1,0 +1,203 @@
+package topictable_test
+
+import (
+	"context"
+	"slices"
+	"testing"
+	"time"
+
+	"github.com/seaweedfs/seaweedfs/weed/mq/schema"
+	"github.com/seaweedfs/seaweedfs/weed/mq/topic"
+	"github.com/seaweedfs/seaweedfs/weed/mq/topictable"
+	"github.com/seaweedfs/seaweedfs/weed/mq/topictable/topictabletest"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/mq_pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/schema_pb"
+	"github.com/seaweedfs/seaweedfs/weed/util/log_buffer"
+	"google.golang.org/protobuf/proto"
+)
+
+var (
+	viewTopic  = topic.NewTopic("test", "events")
+	partitionA = topic.Partition{RangeStart: 0, RangeStop: 2048, RingSize: topic.PartitionCount, UnixTimeNs: time.Date(2026, 11, 30, 0, 0, 0, 0, time.UTC).UnixNano()}
+	partitionB = topic.Partition{RangeStart: 2048, RangeStop: 4096, RingSize: topic.PartitionCount, UnixTimeNs: partitionA.UnixTimeNs}
+	day1       = time.Date(2026, 11, 30, 23, 0, 0, 0, time.UTC)
+	day2       = time.Date(2026, 12, 1, 1, 0, 0, 0, time.UTC)
+	recordType = schema.RecordTypeBegin().WithField("id", schema.TypeInt64).WithField("body", schema.TypeString).RecordTypeEnd()
+)
+
+func message(t *testing.T, offset int64, at time.Time) *filer_pb.LogEntry {
+	t.Helper()
+	data, err := proto.Marshal(&schema_pb.RecordValue{Fields: map[string]*schema_pb.Value{
+		"id":   {Kind: &schema_pb.Value_Int64Value{Int64Value: offset * 10}},
+		"body": {Kind: &schema_pb.Value_StringValue{StringValue: "m" + time.Duration(offset).String()}},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &filer_pb.LogEntry{Offset: offset, TsNs: at.Add(time.Duration(offset) * time.Second).UnixNano(), Key: []byte{byte(offset)}, Data: data}
+}
+
+func messages(t *testing.T, at time.Time, offsets ...int64) (entries []*filer_pb.LogEntry) {
+	for _, offset := range offsets {
+		entries = append(entries, message(t, offset, at))
+	}
+	return entries
+}
+
+// a table holding partition A's offsets 0..9 over two days, with 5 a control
+// entry the writer left out, and partition B's 0..3
+func twoPartitionTable(t *testing.T) (*topictabletest.Table, string, string) {
+	f := topictabletest.StartFiler(t)
+	tb := topictabletest.NewTable(t, f, viewTopic, recordType)
+	a, b := topictable.PartitionName(viewTopic, partitionA), topictable.PartitionName(viewTopic, partitionB)
+	tb.Append(t, map[string]int64{a: 5, b: 4},
+		topictabletest.File{Partition: a, Entries: messages(t, day1, 0, 1, 2, 3, 4)},
+		topictabletest.File{Partition: b, Entries: messages(t, day1, 0, 1, 2, 3)})
+	tb.Append(t, map[string]int64{a: 10, b: 4},
+		topictabletest.File{Partition: a, Entries: messages(t, day2, 6, 7, 8, 9)})
+	return tb, a, b
+}
+
+func loadView(t *testing.T, tb *topictabletest.Table) *topictable.View {
+	t.Helper()
+	view, err := topictable.NewTables(tb.Catalog, tb.Filer.FilerClient()).View(t.Context(), tb.Topic, tb.Ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return view
+}
+
+func readAll(t *testing.T, p *topictable.PartitionView, start log_buffer.MessagePosition, endOffset, stopTsNs int64) (got []*filer_pb.LogEntry, pos log_buffer.MessagePosition) {
+	t.Helper()
+	pos, _, err := p.Read(start, endOffset, stopTsNs, func(entry *filer_pb.LogEntry) (bool, error) {
+		got = append(got, entry)
+		return false, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return got, pos
+}
+
+func offsetsOf(entries []*filer_pb.LogEntry) (offsets []int64) {
+	for _, entry := range entries {
+		offsets = append(offsets, entry.Offset)
+	}
+	return offsets
+}
+
+func TestViewLocatesEachPartitionsFiles(t *testing.T) {
+	tb, a, b := twoPartitionTable(t)
+	view := loadView(t, tb)
+	if view.Mark(a) != 10 || view.Mark(b) != 4 || view.Mark("v2026-01-01-00-00-00/0000-4096") != 0 {
+		t.Fatalf("marks %d %d", view.Mark(a), view.Mark(b))
+	}
+	files := view.Files(a)
+	if len(files) != 2 || files[0].MinOffset != 0 || files[0].MaxOffset != 4 || files[1].MinOffset != 6 || files[1].MaxOffset != 9 {
+		t.Fatalf("partition %s files %+v", a, files)
+	}
+	if files[1].MinTsNs != message(t, 6, day2).TsNs {
+		t.Errorf("min ts %d", files[1].MinTsNs)
+	}
+	if got := view.LogStart(a, 10); got != 0 {
+		t.Errorf("log start %d, want the table's lowest offset 0", got)
+	}
+	if got := view.LogStart("v2026-01-01-00-00-00/0000-4096", 3); got != 3 {
+		t.Errorf("log start %d of a partition the table holds nothing of, want the log floor 3", got)
+	}
+}
+
+func TestReadByOffsetFromTheTable(t *testing.T) {
+	tb, a, b := twoPartitionTable(t)
+	view := loadView(t, tb)
+
+	got, pos := readAll(t, view.Partition(a), log_buffer.NewMessagePositionFromOffset(3), view.Mark(a), 0)
+	if want := []int64{3, 4, 6, 7, 8, 9}; !slices.Equal(offsetsOf(got), want) {
+		t.Fatalf("offsets %v, want %v across the gap and the day boundary", offsetsOf(got), want)
+	}
+	if !pos.IsOffsetBased || pos.Offset != 10 {
+		t.Errorf("position %+v, want offset 10", pos)
+	}
+	want := message(t, 7, day2)
+	if g := got[3]; g.TsNs != want.TsNs || string(g.Key) != string(want.Key) || g.Offset != 7 {
+		t.Errorf("entry %+v, want %+v", g, want)
+	}
+	var gotRecord, wantRecord schema_pb.RecordValue
+	if err := proto.Unmarshal(got[3].Data, &gotRecord); err != nil {
+		t.Fatal(err)
+	}
+	_ = proto.Unmarshal(want.Data, &wantRecord)
+	if !proto.Equal(&gotRecord, &wantRecord) {
+		t.Errorf("record %v, want %v", &gotRecord, &wantRecord)
+	}
+
+	got, _ = readAll(t, view.Partition(a), log_buffer.NewMessagePositionFromOffset(5), 8, 0)
+	if want := []int64{6, 7}; !slices.Equal(offsetsOf(got), want) {
+		t.Errorf("offsets %v up to 8 from the gap, want %v", offsetsOf(got), want)
+	}
+	got, _ = readAll(t, view.Partition(b), log_buffer.NewMessagePositionFromOffset(0), view.Mark(b), 0)
+	if want := []int64{0, 1, 2, 3}; !slices.Equal(offsetsOf(got), want) {
+		t.Errorf("partition %s offsets %v, want %v", b, offsetsOf(got), want)
+	}
+
+	var n int
+	pos, done, err := view.Partition(a).Read(log_buffer.NewMessagePositionFromOffset(0), 10, 0, func(*filer_pb.LogEntry) (bool, error) {
+		n++
+		return n == 2, nil
+	})
+	if err != nil || !done || pos.Offset != 2 {
+		t.Errorf("stopped read: position %+v done %v err %v, want offset 2", pos, done, err)
+	}
+}
+
+func TestReadByTimeFromTheTable(t *testing.T) {
+	tb, a, _ := twoPartitionTable(t)
+	view := loadView(t, tb)
+	start := log_buffer.NewMessagePosition(message(t, 2, day1).TsNs, -2)
+	got, pos := readAll(t, view.Partition(a), start, view.Mark(a), message(t, 7, day2).TsNs)
+	if want := []int64{3, 4, 6, 7}; !slices.Equal(offsetsOf(got), want) {
+		t.Fatalf("offsets %v, want %v", offsetsOf(got), want)
+	}
+	if pos.Time.UnixNano() != message(t, 7, day2).TsNs {
+		t.Errorf("position %v, want the last delivered time", pos.Time)
+	}
+	got, _ = readAll(t, view.Partition(a), log_buffer.NewMessagePosition(day2.UnixNano(), -2), view.Mark(a), 0)
+	if want := []int64{6, 7, 8, 9}; !slices.Equal(offsetsOf(got), want) {
+		t.Errorf("offsets %v from day 2, want %v", offsetsOf(got), want)
+	}
+}
+
+func TestSchemalessRowsReadBackAsTheirMessage(t *testing.T) {
+	f := topictabletest.StartFiler(t)
+	tb := topictabletest.NewTable(t, f, viewTopic, nil)
+	a := topictable.PartitionName(viewTopic, partitionA)
+	tb.Append(t, map[string]int64{a: 2}, topictabletest.File{Partition: a, Entries: []*filer_pb.LogEntry{
+		{Offset: 0, TsNs: day1.UnixNano(), Key: []byte("k"), Data: []byte("raw bytes")},
+		{Offset: 1, TsNs: day1.UnixNano() + 1, Data: []byte("no key")},
+	}})
+	view := loadView(t, tb)
+	got, _ := readAll(t, view.Partition(a), log_buffer.NewMessagePositionFromOffset(0), 2, 0)
+	if len(got) != 2 || string(got[0].Data) != "raw bytes" || string(got[0].Key) != "k" || string(got[1].Data) != "no key" || got[1].Key != nil {
+		t.Fatalf("got %v", got)
+	}
+}
+
+func TestViewOfAReplacedOrMissingTableIsEmpty(t *testing.T) {
+	tb, a, _ := twoPartitionTable(t)
+	tables := topictable.NewTables(tb.Catalog, tb.Filer.FilerClient())
+
+	other := proto.Clone(tb.Ref).(*mq_pb.TopicTable)
+	other.TableUuid = "00000000-0000-0000-0000-000000000001"
+	view, err := tables.View(t.Context(), tb.Topic, other)
+	if err != nil || view.Mark(a) != 0 || len(view.Files(a)) != 0 {
+		t.Fatalf("a table that is not the topic's: %v %v", view, err)
+	}
+
+	missing := proto.Clone(tb.Ref).(*mq_pb.TopicTable)
+	missing.Name = "dropped"
+	view, err = tables.View(context.Background(), topic.NewTopic("test", "other"), missing)
+	if err != nil || view.Mark(a) != 0 {
+		t.Fatalf("a dropped table: %v %v", view, err)
+	}
+}
