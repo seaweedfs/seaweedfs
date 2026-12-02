@@ -55,7 +55,11 @@ func TestFilerStoreConformance(t *testing.T, store filer.FilerStore) {
 	}
 	insert(t, dir("/buckets"), dir("/buckets/bkt1"), dir("/buckets/bkt2"), dir("/buckets/bkt1/a"), dir("/buckets/bkt1/a/b"),
 		file("/buckets/bkt1/top.txt", 1), file("/buckets/bkt1/a/x.txt", 2), file("/buckets/bkt1/a/b/y.txt", 3),
-		file("/buckets/bkt2/top.txt", 4), dir("/topics"), file("/topics/t.log", 5), file("/root.txt", 6))
+		file("/buckets/bkt2/top.txt", 4), dir("/topics"), file("/topics/t.log", 5), file("/root.txt", 6), dir("/buckets/bkt1/order"))
+	orderNames := []string{"B", "a", "a_b", "a%b", "aXb", "a!b", "z", "~", "é", "日本"}
+	for _, n := range orderNames {
+		insert(t, file("/buckets/bkt1/order/"+n, 1))
+	}
 
 	t.Run("find and update", func(t *testing.T) {
 		e, err := store.FindEntry(ctx, "/buckets/bkt1/a/x.txt")
@@ -80,17 +84,12 @@ func TestFilerStoreConformance(t *testing.T, store filer.FilerStore) {
 	})
 
 	t.Run("list", func(t *testing.T) {
-		require.Equal(t, []string{"a", "top.txt"}, list(t, "/buckets/bkt1", "", false, 100, ""))
+		require.Equal(t, []string{"a", "order", "top.txt"}, list(t, "/buckets/bkt1", "", false, 100, ""))
 		require.Equal(t, []string{"x.txt"}, list(t, "/buckets/bkt1/a", "", false, 100, "x"))
 		require.Equal(t, []string{"bkt1", "bkt2"}, list(t, "/buckets", "", false, 100, ""))
 		require.Equal(t, []string{"buckets", "root.txt", "topics"}, list(t, "/", "", false, 100, ""))
 
-		names := []string{"B", "a", "a_b", "a%b", "aXb", "a!b", "z", "~", "é", "日本"}
-		insert(t, dir("/buckets/bkt1/order"))
-		for _, n := range names {
-			insert(t, file("/buckets/bkt1/order/"+n, 1))
-		}
-		sorted := append([]string(nil), names...)
+		sorted := append([]string(nil), orderNames...)
 		sort.Strings(sorted)
 		require.Equal(t, sorted, list(t, "/buckets/bkt1/order", "", false, 100, ""), "byte order")
 		require.Equal(t, []string{"a_b"}, list(t, "/buckets/bkt1/order", "", false, 100, "a_"), "_ is literal")
