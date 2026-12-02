@@ -413,6 +413,11 @@ type SyncPhaseStats struct {
 
 type chunkCutStats struct {
 	SyncPhases SyncPhaseStats // the parts of SyncNs (never added to it)
+	// CandidateVisits counts the chunk indices the barrier's candidate step
+	// visited (scanned entries and set members), the work a pause pays for.
+	CandidateVisits int64
+	// PreSyncNs is the sync before the barrier, outside the pause (seam).
+	PreSyncNs int64
 	// Disjoint non-payload intervals within barrier-to-settlement fixed cost.
 	CandidateNs      int64
 	WindowSetupNs    int64

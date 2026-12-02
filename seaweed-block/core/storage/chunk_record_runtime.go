@@ -139,6 +139,13 @@ type chunkRecordRuntime struct {
 	changes    []int       // changes since the page was last written
 	firstDirty []time.Time // when the page went dirty
 	headerG    uint64      // the G last written
+	// cand is the candidate set of the current cut interval: every
+	// applied event whose result is a candidate kind (P, U, HU) sets its
+	// chunk, a write that leaves U as U included (new dirt since the last
+	// take). A cut takes it whole and leaves the empty spare in its place;
+	// candTaken counts the takes (the barrier's O(1) work, for its counters).
+	cand, spare *candidateSet
+	candTaken   uint64
 }
 
 // newChunkRecordRuntime builds the runtime from the record as the open left
@@ -157,12 +164,16 @@ func newChunkRecordRuntime(dir string, chunks, epoch uint64, appliedPos func() u
 		valid:    append([]uint64(nil), valid...),
 		dirtyVer: make([]uint64, segs), writtenVer: make([]uint64, segs), since: make([]uint64, segs),
 		changes: make([]int, segs), firstDirty: make([]time.Time, segs), headerG: headerG}
+	r.cand, r.spare = newCandidateSet(chunks), newCandidateSet(chunks)
 	for c, k := range kinds {
 		code, err := chunkRecordStateCode(k)
 		if err != nil {
 			return nil, err
 		}
 		r.kinds[c] = code
+		if isRecordCandidate(k) { // at open: the persisted kinds are the source of truth
+			r.cand.set(uint64(c))
+		}
 	}
 	now := time.Now()
 	for seg, changed := range changedAtOpen {
@@ -250,6 +261,9 @@ func (r *chunkRecordRuntime) applyLocked(chunk uint64, ev chunkkernel.Event, arg
 			delete(r.unmarked, chunk) // an evict: nothing local is claimed
 		}
 	}
+	if isRecordCandidate(res.State.Kind) {
+		r.cand.set(chunk)
+	}
 	if res.State.Kind != cur || newHash != r.hashes[chunk] {
 		code, err := chunkRecordStateCode(res.State.Kind)
 		if err != nil {
@@ -272,6 +286,46 @@ func (r *chunkRecordRuntime) applyLocked(chunk uint64, ev chunkkernel.Event, arg
 		}
 	}
 	return eff, nil
+}
+
+// TakeCandidates hands the current interval's candidate set to a cut and
+// starts an empty one, in O(1): the record keeps setting chunks into the new
+// set, so a write after the take is the next cut's. The cut gives the set
+// back with ReturnCandidates (its candidates OR'd back if the cut did not
+// commit them), never keeps it.
+func (r *chunkRecordRuntime) TakeCandidates() *candidateSet {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	taken := r.cand
+	if r.spare == nil { // a second take before the first set came back
+		r.spare = newCandidateSet(r.chunks)
+	}
+	r.cand, r.spare = r.spare, nil
+	r.candTaken++
+	return taken
+}
+
+// ReturnCandidates gives a taken set back. With keep (a refused, unknown or
+// aborted cut) its chunks join the current interval's set again, so no
+// candidate is lost; the set is then cleared (O(C)) and becomes the spare.
+func (r *chunkRecordRuntime) ReturnCandidates(taken *candidateSet, keep bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if keep {
+		r.cand.or(taken)
+	}
+	taken.clear()
+	if r.spare == nil {
+		r.spare = taken
+	}
+}
+
+// IsCandidate reports whether a chunk's kind is a candidate now (a taken
+// set is a superset: the cut keeps only these).
+func (r *chunkRecordRuntime) IsCandidate(chunk uint64) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return isRecordCandidate(kindByCode[r.kinds[chunk]])
 }
 
 // PersistSegmentOf writes the page holding chunk if it is dirty (no-op if

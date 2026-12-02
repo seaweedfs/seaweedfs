@@ -182,6 +182,9 @@ type chunkLayerImpl struct {
 	// own names the chunks OwnBatch re-uploads under this layer's own keys in
 	// the cut it runs (set and cleared under capMu, read under stMu).
 	own map[uint64]bool
+	// lastCandidateVisits is captureCandidates' visit count, for the cut's
+	// CandidateVisits (written and read under captureMu).
+	lastCandidateVisits int64
 
 	cutLSN uint64 // H of the latest cut taken (in flight or installed)
 	// chunkMut counts the mutations of each chunk: every dirty-map insert
@@ -712,7 +715,10 @@ func (l *chunkLayerImpl) captureCandidates() map[uint64]bool {
 	base = l.remoteLSN
 	l.stMu.Unlock()
 
+	visits := int64(0)
+	defer func() { l.lastCandidateVisits = visits }()
 	for _, e := range l.s.dm.snapshot() {
+		visits++
 		// Retention in the local WAL is not dirt since HEAD. Lower-LSN
 		// BASE/direct changes remain conservative through UNKNOWN below.
 		if e.LSN > base {
@@ -738,6 +744,7 @@ func (l *chunkLayerImpl) captureCandidates() map[uint64]bool {
 		l.stMu.Unlock()
 		l.s.mu.RLock()
 		for idx := 0; idx < l.s.v3.mapEntries.len(); idx++ {
+			visits++
 			e := l.s.v3.mapEntries.at(idx)
 			i := uint64(idx)
 			if !absent[i] && ((e.Unknown && !filled[i]) || e.LSN > base) {
@@ -1329,13 +1336,16 @@ func (l *chunkLayerImpl) captureLocked(ctx context.Context, detach bool) (res ch
 	for idx := range l.captureCandidates() {
 		candidates[idx] = true
 	}
+	visits := l.lastCandidateVisits
 	l.stMu.Lock()
 	all := l.allDirty
 	for idx := range l.dirty {
+		visits++
 		candidates[idx] = true
 	}
 	if all {
 		for i := uint64(0); i < l.numChunks; i++ {
+			visits++
 			// An absent chunk with no local write is HEAD's content by
 			// definition: comparing it would only fetch it back.
 			if l.absent[i] && !l.chunkHasLocalLocked(i) {
@@ -1382,6 +1392,7 @@ func (l *chunkLayerImpl) captureLocked(ctx context.Context, detach bool) (res ch
 			captured = append(captured, sc.capturedChunk)
 		}
 	}
+	st.CandidateVisits = visits
 	l.inflight = candidates
 	l.dirty = map[uint64]bool{}
 	l.allDirty = false
