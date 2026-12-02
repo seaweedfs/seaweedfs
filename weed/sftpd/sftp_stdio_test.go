@@ -4,6 +4,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -41,6 +42,9 @@ func TestStdioUser(t *testing.T) {
 
 // An SSH user who cannot read the store is told why, not just refused.
 func TestStdioUserUnreadableStore(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("mode 0 does not deny reads on Windows")
+	}
 	if os.Getuid() == 0 {
 		t.Skip("root reads any file")
 	}
