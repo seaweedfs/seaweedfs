@@ -382,8 +382,6 @@ func (b *MessageQueueBroker) purgeExpiredLogFiles(ctx context.Context, t topic.T
 	return nil
 }
 
-// expiredLogFiles lists the groups of the partition's files a purge at cutoff deletes,
-// each deleted together, and the earliest offset the files left behind hold.
 // expiredGroup is files a purge deletes together, and the last offset they hold.
 type expiredGroup struct {
 	names []string
@@ -392,6 +390,8 @@ type expiredGroup struct {
 	tabled bool
 }
 
+// expiredLogFiles lists the groups of the partition's files a purge at cutoff deletes,
+// each deleted together, and the earliest offset the files left behind hold.
 func (b *MessageQueueBroker) expiredLogFiles(ctx context.Context, t topic.Topic, partition topic.Partition, cutoff time.Time) (out []expiredGroup, earliestOffset int64, err error) {
 	var groups [][]string
 	partitionDir := topic.PartitionDir(t, partition)
