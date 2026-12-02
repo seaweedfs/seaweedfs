@@ -219,6 +219,12 @@ Durable store state of the served volume. Go type `volume.durableStatusBody`.
 | `Volumes[].CheckpointPersistence.CycleStarted` | time (RFC 3339) | when the flusher cycle in progress started; zero when none is |
 | `Volumes[].CheckpointPersistence.CycleExtentBytes` | uint64 | extent bytes the cycle in progress (or the latest) has written |
 | `Volumes[].CheckpointPersistence.LastExtentWrite` | time (RFC 3339) | when the flusher last wrote extent bytes; zero if never in this open |
+| `Volumes[].CheckpointPersistence.CheckpointSteps` | object | the flusher checkpoint's per-step timing in this open |
+| `Volumes[].CheckpointPersistence.CheckpointSteps.Step` | string | the step in progress (omitted when none): hooks, map_write, map_fsync (the owned map file), leader_wait, store_lock_wait, slot_write, slot_fsync (the store file's descriptor slots; the fsync also writes back the file's other dirty pages) or retire |
+| `Volumes[].CheckpointPersistence.CheckpointSteps.Since` | time (RFC 3339) | when the step in progress started |
+| `Volumes[].CheckpointPersistence.CheckpointSteps.Nanos` | object | cumulative nanoseconds per step name |
+| `Volumes[].CheckpointPersistence.CheckpointSteps.Count` | object | how many times each step ran |
+| `Volumes[].CheckpointPersistence.CheckpointSteps.Bytes` | object | bytes each writing step wrote (map_write, slot_write) |
 | `Volumes[].Chunk` | object | Chunk is the chunk layer's state and cut counters; walstore-chunk volumes only. |
 | `Volumes[].Chunk.CurrentCut` | object | active cut phase; absent when idle (omitted when empty) |
 | `Volumes[].Chunk.CurrentCut.attempt_started_at` | time (RFC 3339) | start of the whole attempt, unchanged across phase visits |

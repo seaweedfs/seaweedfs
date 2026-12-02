@@ -318,3 +318,142 @@ func TestWALStoreV3HeldCheckpointEndsTheDrain(t *testing.T) {
 		t.Fatalf("a stale pass position: last=%d err=%v, want the pass to restart at the oldest dirty entry", r.last, err)
 	}
 }
+
+// A checkpoint held below a pass and then released jumps past entries the
+// pass wrote in earlier cycles: every dirty entry at or below the new
+// checkpoint retires with it (not only the jumping cycle's batch), and the
+// held blocks read back right after the writer reuses their WAL slots.
+func TestWALStoreV3HeldThenJumpRetiresEveryEntryBelowTheCheckpoint(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "volume")
+	s, err := createMappedWALStoreV3ForTest(path, 64, 4096, 256*1024, WModeLagged, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	s.DisableAutoFlushForRecoveryTest()
+	for i := uint32(0); i < 12; i++ { // LSNs 1..12
+		if _, err := s.Write(i, blk(byte(i+1))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := s.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	// Held at 6: a pass writes every entry to the extent, 7..12 stay dirty.
+	s.SetRecycleFloorSource(&fakeRecycleFloorSource{floor: 6, anyActive: true})
+	p := flushPass{limit: math.MaxUint64}
+	for {
+		r, err := s.flusher.flushCycle(false, p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !r.more {
+			p = r.next(math.MaxUint64) // the run loop's position after the held pass
+			break
+		}
+		p = r.next(math.MaxUint64)
+	}
+	if cp := s.CheckpointLSN(); cp != 6 || s.dm.len() != 6 {
+		t.Fatalf("held pass: checkpoint=%d dirty=%d, want 6 and 6", cp, s.dm.len())
+	}
+	// The hold ends; new writes 13..16 and a cycle after the held pass's
+	// position: its batch is 13..16 alone, and the checkpoint jumps to 16.
+	s.SetRecycleFloorSource(nil)
+	for i := uint32(20); i < 24; i++ {
+		if _, err := s.Write(i, blk(byte(i+1))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := s.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.flusher.flushCycle(false, p); err != nil {
+		t.Fatal(err)
+	}
+	cp := s.CheckpointLSN()
+	for _, e := range s.dm.snapshot() {
+		if e.LSN <= cp {
+			t.Fatalf("checkpoint %d jumped past a dirty entry left below it: LBA %d LSN %d", cp, e.LBA, e.LSN)
+		}
+	}
+	if cp != 16 {
+		t.Fatalf("checkpoint after the hold: %d, want 16", cp)
+	}
+	// Reuse every WAL slot several times over, then read the held blocks.
+	for n := 0; n < 400; n++ {
+		lba := uint32(30 + n%30)
+		if _, err := s.Write(lba, blk(byte(n))); err != nil {
+			t.Fatalf("write %d: %v", n, err)
+		}
+		if n%20 == 19 {
+			if _, err := s.Sync(); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.flusher.flushOnce(); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	for i := uint32(0); i < 12; i++ {
+		if got, err := s.Read(i); err != nil || !bytes.Equal(got, blk(byte(i+1))) {
+			t.Fatalf("held LBA %d after its WAL slot was reused: err=%v", i, err)
+		}
+	}
+}
+
+// The checkpoint's steps are timed where they happen: a drain on an owned
+// map store records each one (with the bytes the writing steps wrote), and
+// a checkpoint waiting for the leader role shows that step in progress.
+func TestWALStoreV3CheckpointStepsAreTimed(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "volume")
+	s, err := createMappedWALStoreV3ForTest(path, 64, 4096, 256*1024, WModeLagged, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	s.DisableAutoFlushForRecoveryTest()
+	for i := uint32(0); i < 8; i++ {
+		if _, err := s.Write(i, blk(byte(i+1))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := s.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.flusher.flushOnce(); err != nil {
+		t.Fatal(err)
+	}
+	st := s.CheckpointPersistence().CheckpointSteps
+	for _, step := range []string{"hooks", "map_write", "map_fsync", "leader_wait", "store_lock_wait", "slot_write", "slot_fsync", "retire"} {
+		if st.Count[step] == 0 {
+			t.Fatalf("step %s not recorded: %+v", step, st)
+		}
+	}
+	if st.Bytes["map_write"] == 0 || st.Bytes["slot_write"] == 0 || st.Step != "" {
+		t.Fatalf("bytes or a step left in progress: %+v", st)
+	}
+	if _, err := s.Write(20, blk(20)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	s.v3.syncMu.Lock() // the leader role, held elsewhere
+	done := make(chan error, 1)
+	go func() { done <- s.flusher.flushOnce() }()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if cur := s.CheckpointPersistence().CheckpointSteps; cur.Step == "leader_wait" && !cur.Since.IsZero() {
+			break
+		}
+		if time.Now().After(deadline) {
+			s.v3.syncMu.Unlock()
+			t.Fatalf("a checkpoint waiting for the leader role: %+v", s.CheckpointPersistence().CheckpointSteps)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	s.v3.syncMu.Unlock()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}

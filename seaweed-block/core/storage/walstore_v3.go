@@ -459,13 +459,20 @@ func openWALStoreV3File(path string, f *os.File, requireMap bool, opts WALStoreO
 						return err
 					}
 				}
+				end := s.ckpt.enter(ckptSlotWrite)
 				n, err := f.WriteAt(buf, off)
+				end(n)
 				if err == nil && n != len(buf) {
 					err = fmt.Errorf("storage: v3 slot short write %d of %d", n, len(buf))
 				}
 				return err
 			},
-			fsync:    f.Sync,
+			fsync: func() error {
+				end := s.ckpt.enter(ckptSlotFsync)
+				err := f.Sync()
+				end(0)
+				return err
+			},
 			syncFile: s.syncFile,
 			sticky:   s.stickyIOFault,
 			latch:    s.latchV3,
@@ -491,6 +498,7 @@ func openWALStoreV3File(path string, f *os.File, requireMap bool, opts WALStoreO
 			}
 			openProgress.finish()
 			v.ownedMap = ownedMap
+			ownedMap.steps = &s.ckpt
 			v.mapEntries, err = v.mapEntries.recover(progressCtx, RecoveryOpenCopy, mapCurrent.entries)
 			if err != nil {
 				return err
@@ -1417,7 +1425,9 @@ func (s *WALStore) persistCheckpointV3(highestLSN, recoveryGen uint64) error {
 	if err != nil {
 		return err
 	}
+	endWait := s.ckpt.enter(ckptLeaderWait)
 	v.syncMu.Lock()
+	endWait(0)
 	defer v.syncMu.Unlock()
 	if !v.flushLifetimeValidV3(recoveryGen) {
 		return mapCoverageRefusal("recovery_lifetime_changed")
@@ -1435,9 +1445,25 @@ func (s *WALStore) persistCheckpointV3(highestLSN, recoveryGen uint64) error {
 		return err
 	}
 	s.mu.Lock()
-	s.checkpointLSN = d.CheckpointLSN
+	s.checkpointedV3Locked(d.CheckpointLSN)
 	s.mu.Unlock()
 	return nil
+}
+
+// checkpointedV3Locked is the one step after every checkpoint the flusher
+// publishes or keeps (the owned map's, the map candidate's, and the cycle's
+// own retirement): the store's checkpoint becomes cp and every dirty entry
+// at or below it retires, not only the cycle's batch. A pass may have
+// written an entry to the extent in an earlier cycle while the checkpoint
+// was held below it; left dirty under a checkpoint that has since jumped
+// past it, it would still point at a WAL record the released tail lets the
+// writer reuse. The caller holds s.mu and has checked that cp belongs to the
+// current recovery lifetime (under the leader role or s.mu).
+func (s *WALStore) checkpointedV3Locked(cp uint64) {
+	s.checkpointLSN = max(s.checkpointLSN, cp)
+	end := s.ckpt.enter(ckptRetire)
+	s.retireCheckpointDirtyV3Locked(cp)
+	end(0)
 }
 
 // v3BudgetAfterRollover is the last budget check of a v3 write: after the

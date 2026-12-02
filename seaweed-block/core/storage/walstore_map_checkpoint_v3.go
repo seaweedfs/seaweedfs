@@ -148,9 +148,13 @@ func (s *WALStore) persistOwnedMapCheckpointV3(highestLSN, recoveryGen uint64) e
 		}
 	}
 	if cp <= v.pub.current().CheckpointLSN {
+		endWait := s.ckpt.enter(ckptLeaderWait)
 		v.syncMu.Lock()
+		endWait(0)
 		defer v.syncMu.Unlock()
+		endLock := s.ckpt.enter(ckptStoreLockWait)
 		s.mu.Lock()
+		endLock(0)
 		defer s.mu.Unlock()
 		if !v.flushLifetimeValidV3(recoveryGen) {
 			return mapCoverageRefusal("recovery_lifetime_changed")
@@ -163,7 +167,7 @@ func (s *WALStore) persistOwnedMapCheckpointV3(highestLSN, recoveryGen uint64) e
 		return err
 	}
 	s.mu.Lock()
-	s.checkpointLSN = d.CheckpointLSN
+	s.checkpointedV3Locked(d.CheckpointLSN)
 	s.mu.Unlock()
 	return nil
 }
@@ -178,16 +182,20 @@ func (s *WALStore) persistOwnedMapCheckpointV3(highestLSN, recoveryGen uint64) e
 // caller has made the extent durable. Nothing is published on any error.
 func (s *WALStore) publishCheckpointV3(cp uint64, seed bool, recoveryGen uint64) (descriptorV3, error) {
 	v := s.v3
+	endHooks := s.ckpt.enter(ckptHooks)
 	if s.metadata != nil {
 		if err := s.metadata.BeforeCheckpointAdvance(cp); err != nil {
+			endHooks(0)
 			return descriptorV3{}, err
 		}
 	}
 	if h := s.chunk.Load(); h != nil {
 		if err := h.sink.BeforeCheckpointAdvance(cp); err != nil {
+			endHooks(0)
 			return descriptorV3{}, err
 		}
 	}
+	endHooks(0)
 	prepared, err := s.prepareOwnedMapCheckpointV3(cp)
 	if err != nil {
 		return descriptorV3{}, err
@@ -195,7 +203,9 @@ func (s *WALStore) publishCheckpointV3(cp uint64, seed bool, recoveryGen uint64)
 	if h := v.testMapPrepared; h != nil {
 		h()
 	}
+	endWait := s.ckpt.enter(ckptLeaderWait)
 	v.syncMu.Lock()
+	endWait(0)
 	defer v.syncMu.Unlock()
 	// The candidate proof alone is insufficient: it was prepared after extent
 	// I/O and could belong to a newer Recover lifetime than those bytes.
@@ -227,7 +237,9 @@ func (s *WALStore) publishCheckpointV3(cp uint64, seed bool, recoveryGen uint64)
 	// Keep writer admission excluded until both durable publications AND the
 	// old dirty references are settled. The ordinary publisher releases a
 	// supplied store lock before I/O, so acquire it here and pass nil instead.
+	endLock := s.ckpt.enter(ckptStoreLockWait)
 	s.mu.Lock()
+	endLock(0)
 	defer s.mu.Unlock()
 	d, err := v.pub.publishMapV3(nil, nil, prepared, func(n *descriptorV3) error {
 		n.W = max(n.W, wack)
@@ -249,7 +261,7 @@ func (s *WALStore) publishCheckpointV3(cp uint64, seed bool, recoveryGen uint64)
 	// Every current entry <= cp is durable in extent (a newer concurrent write
 	// has a higher LSN and survives). No writer can reuse a released slot until
 	// this store lock is released, after these references have disappeared.
-	s.retireCheckpointDirtyV3Locked(d.CheckpointLSN)
+	s.checkpointedV3Locked(d.CheckpointLSN)
 	if seed {
 		v.appended.Store(max(v.appended.Load(), cp))
 		v.wack.Store(wack)
@@ -259,6 +271,8 @@ func (s *WALStore) publishCheckpointV3(cp uint64, seed bool, recoveryGen uint64)
 
 // Caller holds store.mu; the successful durable checkpoint proves the current
 // versions at/below cp are in extent. Each shard preserves newer WAL entries.
+// Only checkpointedV3Locked calls it: every path that sets the checkpoint
+// retires through the same step.
 func (s *WALStore) retireCheckpointDirtyV3Locked(cp uint64) {
 	for i := range s.dm.shards {
 		shard := &s.dm.shards[i]
@@ -283,6 +297,6 @@ func (s *WALStore) rolloverCheckpointV3Locked() error {
 	if _, err := s.v3.pub.rolloverIfPinned(); err != nil {
 		return err
 	}
-	s.retireCheckpointDirtyV3Locked(d.CheckpointLSN)
+	s.checkpointedV3Locked(d.CheckpointLSN)
 	return nil
 }

@@ -89,8 +89,9 @@ type WALStore struct {
 	closeResult             error
 	lastStop                atomic.Pointer[StoreStopPhases]
 	closedCheckpoint        atomic.Pointer[MapCheckpointPhases]
-	testDestructiveSnapshot func() // nil scheduling control, before any capture lock
-	testCloseSnapshot       func() // nil in production; called without captureMu
+	ckpt                    checkpointSteps // the flusher checkpoint's per-step timing
+	testDestructiveSnapshot func()          // nil scheduling control, before any capture lock
+	testCloseSnapshot       func()          // nil in production; called without captureMu
 
 	// chunk is the attached chunk layer's hooks; nil when none.
 	chunk atomic.Pointer[chunkHooks]

@@ -21,18 +21,19 @@ import (
 // (CycleExtentBytes, LastExtentWrite); FlusherPhase says what the flusher is
 // doing or waits on.
 type CheckpointPersistenceStatus struct {
-	Successes        uint64    // checkpoint calls that succeeded (including unchanged ones)
-	Refusals         uint64    // checkpoint calls refused because the map coverage was stale
-	Failures         uint64    // checkpoint calls that failed with an error
-	CheckpointLSN    uint64    // the persisted checkpoint LSN
-	Advances         uint64    // successes that moved CheckpointLSN forward
-	LastAdvance      time.Time // when the latest advance happened; zero if none in this open
-	ReclaimedBytes   uint64    // WAL bytes the checkpoint advances released in this open
-	BoundedCycles    uint64    // flusher cycles that stopped at the batch bound (a sixteenth of the WAL) with entries left for the next
-	FlusherPhase     string    // idle, drain_held (before the chunk layer attaches), wal_sync (every dirty entry above the synced WAL), writing, extent_sync or checkpoint
-	CycleStarted     time.Time // when the flusher cycle in progress started; zero when none is
-	CycleExtentBytes uint64    // extent bytes the cycle in progress (or the latest) has written
-	LastExtentWrite  time.Time // when the flusher last wrote extent bytes; zero if never in this open
+	Successes        uint64               // checkpoint calls that succeeded (including unchanged ones)
+	Refusals         uint64               // checkpoint calls refused because the map coverage was stale
+	Failures         uint64               // checkpoint calls that failed with an error
+	CheckpointLSN    uint64               // the persisted checkpoint LSN
+	Advances         uint64               // successes that moved CheckpointLSN forward
+	LastAdvance      time.Time            // when the latest advance happened; zero if none in this open
+	ReclaimedBytes   uint64               // WAL bytes the checkpoint advances released in this open
+	BoundedCycles    uint64               // flusher cycles that stopped at the batch bound (a sixteenth of the WAL) with entries left for the next
+	FlusherPhase     string               // idle, drain_held (before the chunk layer attaches), wal_sync (every dirty entry above the synced WAL), writing, extent_sync or checkpoint
+	CycleStarted     time.Time            // when the flusher cycle in progress started; zero when none is
+	CycleExtentBytes uint64               // extent bytes the cycle in progress (or the latest) has written
+	LastExtentWrite  time.Time            // when the flusher last wrote extent bytes; zero if never in this open
+	CheckpointSteps  CheckpointStepStatus // the checkpoint's step in progress and its per-step time, count and bytes
 }
 
 // ReclaimProgress is the flusher's reclaim progress for a write waiting for
@@ -75,6 +76,7 @@ func (s *WALStore) CheckpointPersistence() CheckpointPersistenceStatus {
 		BoundedCycles:    i.boundedCycles.Load(),
 		FlusherPhase:     i.phaseName(),
 		CycleExtentBytes: i.cycleExtentBytes.Load(),
+		CheckpointSteps:  s.ckpt.status(),
 	}
 	if ns := i.checkpointLastAdvanceNanos.Load(); ns != 0 {
 		st.LastAdvance = time.Unix(0, ns)

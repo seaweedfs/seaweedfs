@@ -448,13 +448,8 @@ func (f *flusher) flushCycle(allowClosed bool, p flushPass) (r flushCycleResult,
 	if checkpoint >= maxLSN && maxLSN+1 > store.walTail {
 		store.walTail = maxLSN + 1
 	}
-
-	for _, e := range entries {
-		if e.LSN > checkpoint {
-			continue
-		}
-		store.dm.compareAndDelete(e.LBA, e.LSN)
-	}
+	// Every dirty entry at or below the checkpoint, not only this batch's.
+	store.checkpointedV3Locked(checkpoint)
 
 	store.mu.Unlock()
 
