@@ -17,10 +17,26 @@ const (
 type walHoldWindow struct {
 	capAt      time.Time
 	progressAt time.Time
+	stallAfter time.Duration
 }
 
 func newWALHoldWindow(arrival, holdStarted time.Time, maxHold time.Duration) walHoldWindow {
-	return walHoldWindow{capAt: arrival.Add(maxHold), progressAt: holdStarted}
+	return walHoldWindow{capAt: arrival.Add(maxHold), progressAt: holdStarted, stallAfter: walReclaimWindow}
+}
+
+// newWALNoRetryHoldWindow is for protocols whose error completion is final.
+// A zero device cap means no device timeout; it does not inherit a network
+// frontend's cap. Diagnostic degradation still starts at five seconds.
+func newWALNoRetryHoldWindow(arrival, holdStarted time.Time, deviceCap time.Duration) walHoldWindow {
+	w := walHoldWindow{progressAt: holdStarted, stallAfter: 30 * time.Second}
+	if deviceCap > 0 {
+		w.capAt = arrival.Add(deviceCap)
+	}
+	return w
+}
+
+func (w *walHoldWindow) degraded(now time.Time) bool {
+	return !now.Before(w.progressAt.Add(walReclaimWindow))
 }
 
 // observeProgress is called only when a same-scope checkpoint advanced or
@@ -33,10 +49,10 @@ func (w *walHoldWindow) observeProgress(at time.Time) {
 }
 
 func (w *walHoldWindow) expired(now time.Time) walHoldReason {
-	if !now.Before(w.capAt) {
+	if !w.capAt.IsZero() && !now.Before(w.capAt) {
 		return walHoldCap
 	}
-	if !now.Before(w.progressAt.Add(walReclaimWindow)) {
+	if !now.Before(w.progressAt.Add(w.stallAfter)) {
 		return walReclaimStalled
 	}
 	return ""

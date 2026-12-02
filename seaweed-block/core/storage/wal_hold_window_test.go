@@ -65,3 +65,44 @@ func TestWALHoldWindowOlderObservationCannotMoveWindowBack(t *testing.T) {
 		t.Fatalf("no-progress window: %s", got)
 	}
 }
+
+func TestWALHoldWindowNoRetrySeparatesDegradedFromError(t *testing.T) {
+	now := time.Now()
+	w := newWALNoRetryHoldWindow(now, now, 0)
+	if w.degraded(now.Add(5*time.Second - time.Nanosecond)) {
+		t.Fatal("premature degraded")
+	}
+	if !w.degraded(now.Add(5 * time.Second)) {
+		t.Fatal("stall not visible at5s")
+	}
+	if got := w.expired(now.Add(30*time.Second - time.Nanosecond)); got != "" {
+		t.Fatalf("final answer before30s: %s", got)
+	}
+	if got := w.expired(now.Add(30 * time.Second)); got != walReclaimStalled {
+		t.Fatalf("stall answer at30s: %s", got)
+	}
+}
+
+func TestWALHoldWindowNoDeviceTimeoutHasNoCapWhileProgressMoves(t *testing.T) {
+	now := time.Now()
+	w := newWALNoRetryHoldWindow(now, now, 0)
+	for sec := 4; sec <= 120; sec += 4 {
+		at := now.Add(time.Duration(sec) * time.Second)
+		if got := w.expired(at); got != "" {
+			t.Fatalf("progressing uncapped hold expired at%ds: %s", sec, got)
+		}
+		w.observeProgress(at)
+		if w.degraded(at) {
+			t.Fatal("successful progress left degraded window")
+		}
+	}
+}
+
+func TestWALHoldWindowDeviceCapStillBoundsProgress(t *testing.T) {
+	now := time.Now()
+	w := newWALNoRetryHoldWindow(now, now, 10*time.Second)
+	w.observeProgress(now.Add(9 * time.Second))
+	if got := w.expired(now.Add(10 * time.Second)); got != walHoldCap {
+		t.Fatalf("device cap renewed: %s", got)
+	}
+}
