@@ -202,6 +202,9 @@ func (b *MessageQueueBroker) purgeExpiredLogFiles(ctx context.Context, t topic.T
 	if err != nil || len(groups) == 0 {
 		return err
 	}
+	if earliestOffset, _, err = b.tieredOffsetBounds(t, p.Partition, earliestOffset, 0); err != nil {
+		return err
+	}
 
 	// raised first, so no read is answered from a file purged under it
 	p.LogBuffer.SetLogStartOffset(earliestOffset)

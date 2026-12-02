@@ -92,6 +92,9 @@ func (b *MessageQueueBroker) retiredPartitionReader(ctx context.Context, t topic
 		created:      time.Now(),
 	}
 	r.logStartOffset, r.highWaterMark = stored.Bounds()
+	if r.logStartOffset, r.highWaterMark, err = b.tieredOffsetBounds(t, partition, r.logStartOffset, r.highWaterMark); err != nil {
+		return nil, fmt.Errorf("%s offsets: %w", dir, err)
+	}
 
 	b.retiredReadersMu.Lock()
 	defer b.retiredReadersMu.Unlock()

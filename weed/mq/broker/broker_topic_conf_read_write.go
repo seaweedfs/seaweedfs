@@ -12,6 +12,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/mq"
 	"github.com/seaweedfs/seaweedfs/weed/mq/pub_balancer"
 	"github.com/seaweedfs/seaweedfs/weed/mq/topic"
+	"github.com/seaweedfs/seaweedfs/weed/mq/topictable"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/mq_pb"
@@ -384,6 +385,9 @@ func (b *MessageQueueBroker) initializePartitionOffsetFromExistingData(localPart
 		localPartition.LogBuffer.LastTsNs.Store(r.NewestTsNs())
 		var highWaterMark int64
 		earliestOffset, highWaterMark = r.Bounds()
+		if err == nil {
+			earliestOffset, highWaterMark, err = b.tieredOffsetBounds(t, partition, earliestOffset, highWaterMark)
+		}
 		return highWaterMark - 1, err
 	})
 	if err != nil {
@@ -391,6 +395,18 @@ func (b *MessageQueueBroker) initializePartitionOffsetFromExistingData(localPart
 	}
 	localPartition.LogBuffer.SetLogStartOffset(earliestOffset)
 	return nil
+}
+
+// tieredOffsetBounds widens the bounds of a partition's own files by what its
+// topic's table holds: its first offset is the table's lowest, and its next
+// offset is never below the table's high-water mark.
+func (b *MessageQueueBroker) tieredOffsetBounds(t topic.Topic, partition topic.Partition, logStart, highWaterMark int64) (int64, int64, error) {
+	view, err := b.topicTableView(context.Background(), t)
+	if err != nil || view == nil {
+		return logStart, highWaterMark, err
+	}
+	name := topictable.PartitionName(t, partition)
+	return view.LogStart(name, logStart), max(highWaterMark, view.Mark(name)), nil
 }
 
 // getOffsetRangeFromChunkMetadata reads the offset range recorded on the partition's files.
