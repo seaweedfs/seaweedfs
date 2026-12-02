@@ -472,7 +472,7 @@ func (s3a *S3ApiServer) renameKeyHoldingNestedKeys(bucket, srcObject, dstObject 
 		entry.Chunks = chunks
 	}); err != nil {
 		glog.Errorf("RenameObject %s: write %s: %v", bucket, dstObject, err)
-		s3a.deleteOrphanedChunks(chunks)
+		s3a.deleteOrphanedChunks(context.Background(), chunks)
 		return filerErrorToS3Error(err)
 	}
 

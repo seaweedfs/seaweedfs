@@ -35,7 +35,7 @@ func (s3a *S3ApiServer) saveManifestChunk(filePath string, bucket string, ttlSec
 // manifestizeChunks folds a large flat chunk list into manifest chunks. A
 // failed fold falls back to the flat list, which is still a correct object.
 func (s3a *S3ApiServer) manifestizeChunks(filePath string, bucket string, ttlSec int32, chunks []*filer_pb.FileChunk) []*filer_pb.FileChunk {
-	folded, err := filer.MaybeManifestize(s3a.saveManifestChunk(filePath, bucket, ttlSec), s3a.deleteOrphanedChunks, chunks)
+	folded, err := filer.MaybeManifestize(s3a.saveManifestChunk(filePath, bucket, ttlSec), func(orphaned []*filer_pb.FileChunk) { s3a.deleteOrphanedChunks(context.Background(), orphaned) }, chunks)
 	if err != nil {
 		glog.V(0).Infof("MaybeManifestize %s: %v", filePath, err)
 	}
