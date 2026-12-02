@@ -217,10 +217,11 @@ func TestCopyChunkStaysOnItsVolumeWhenAnotherWouldNotHelp(t *testing.T) {
 		name      string
 		dstStatus int
 		srcStatus int
+		deletes   int // a write that reached the volume is deleted; nothing else is
 	}{
-		{"volume refuses the request", http.StatusBadRequest, 0},
-		{"source unreadable", http.StatusCreated, http.StatusInternalServerError},
-		{"source cut while streaming", http.StatusCreated, sourceCutMidway},
+		{"volume refuses the request", http.StatusBadRequest, 0, 1},
+		{"source unreadable", http.StatusCreated, http.StatusInternalServerError, 0},
+		{"source cut while streaming", http.StatusCreated, sourceCutMidway, 0},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -231,6 +232,9 @@ func TestCopyChunkStaysOnItsVolumeWhenAnotherWouldNotHelp(t *testing.T) {
 			}
 			if fids := filer.assigned(); len(fids) != 1 {
 				t.Errorf("assigned %v, want one volume", fids)
+			}
+			if _, deletes := first.got(); len(deletes) != c.deletes {
+				t.Errorf("the volume was asked to delete %v, want %d", deletes, c.deletes)
 			}
 		})
 	}

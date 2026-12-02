@@ -52,14 +52,21 @@ func reassignable(err error) (retry, backpressure bool) {
 // copyChunkAssignAttempts volumes, as PutObject does for its chunks: a copy
 // that met a full, lost or overloaded volume used to fail outright. Each
 // failed write may have stored the needle before it failed, and no chunk will
-// name it, so its fid is deleted. On success dstChunk names the volume the
-// chunk landed on. size is the expected size for the assignment.
+// name it, so its fid is deleted; a failure before the write reached the
+// volume, such as a source that could not be read, leaves nothing to delete.
+// On success dstChunk names the volume the chunk landed on. size is the
+// expected size for the assignment.
 func (s3a *S3ApiServer) uploadCopiedChunk(dstChunk *filer_pb.FileChunk, assignResult *filer_pb.AssignVolumeResponse, dstPath string, size uint64, upload func(*filer_pb.AssignVolumeResponse) error) error {
 	backpressureReassigned := false
 	for attempt := 1; ; attempt++ {
 		err := upload(assignResult)
 		if err == nil {
 			return s3a.setChunkFileId(dstChunk, assignResult)
+		}
+		var ue *copyUploadError
+		if !errors.As(err, &ue) {
+			// nothing reached the volume, a failed source read for one
+			return err
 		}
 		deleteFailedCopyChunk(assignResult)
 		retry, backpressure := reassignable(err)
