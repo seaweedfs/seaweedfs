@@ -57,7 +57,7 @@ func TestLineForTheTargetsEndpointsNamesTheTargetsProcess(t *testing.T) {
 		{"node-d", "127.0.0.1:19401", "127.0.0.1:19402", "r2-target", now.Add(-50 * time.Millisecond)}, // fresh (window 1s), older than the source's
 		{"node-b", "127.0.0.1:19201", "127.0.0.1:19202", "r2-source", now},
 	} {
-		if err := h.ObservationHost().Ingest(authority.Observation{ServerID: r.server, ObservedAt: r.at,
+		if err := ingestV11(h, authority.Observation{ServerID: r.server, ObservedAt: r.at,
 			Server: authority.ServerFact{Reachable: true, Eligible: true},
 			Slots: []authority.SlotFact{{VolumeID: "vol-rf3", ReplicaID: "r2", DataAddr: r.data, CtrlAddr: r.ctrl,
 				Reachable: true, ReadyForPrimary: true, Eligible: true, Incarnation: r.incarnation}}}); err != nil {

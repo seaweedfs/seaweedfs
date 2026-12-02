@@ -149,6 +149,31 @@ func (h *Host) formatEligible(server string) bool {
 	return ok && reads >= level
 }
 
+// awaitingFirstReport reports whether server is refused new work only for
+// lack of a report: the cluster's level is above 0 and server has reported
+// no read level since this master started (unknown counts as old).
+func (h *Host) awaitingFirstReport(server string) bool {
+	if h.formatLevel() == 0 {
+		return false
+	}
+	_, ok := h.reads.of(server, h.servedBy(server))
+	return !ok
+}
+
+// formatRefusal is formatTooOld as an RPC error: a node that has not reported
+// yet is refused typed and retryable (AWAITING_FIRST_REPORT, naming it); a
+// node that reported a lower level keeps the plain refusal.
+func (h *Host) formatRefusal(prefix, server string) error {
+	why := h.formatTooOld(server)
+	if why == "" {
+		return nil
+	}
+	if h.awaitingFirstReport(server) {
+		return lifecycleclient.WithReason(status.New(codes.Unavailable, prefix+why+"; retry after its first heartbeat"), lifecycleclient.ReasonAwaitingFirstReport).Err()
+	}
+	return workspaceError(fmt.Errorf("%s%s", prefix, why))
+}
+
 // formatTooOld names why server is not format-eligible, or "" when it is.
 func (h *Host) formatTooOld(server string) string {
 	if h.formatEligible(server) {
@@ -275,6 +300,14 @@ func (s *services) FinalizeFormat(ctx context.Context, req *control.FinalizeForm
 		return nil, status.Error(codes.Unavailable, err.Error())
 	}
 	return &control.FinalizeFormatResponse{FormatLevel: s.host.formatLevel(), Already: already}, nil
+}
+
+// FormatLevel is the cluster's format level, read-only.
+func (s *services) FormatLevel(ctx context.Context, _ *control.FormatLevelRequest) (*control.FormatLevelResponse, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return &control.FormatLevelResponse{FormatLevel: s.host.formatLevel()}, nil
 }
 
 // RetireHost is the RPC of Host.RetireHost. It holds the workspace lock, as

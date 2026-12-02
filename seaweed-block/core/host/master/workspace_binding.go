@@ -221,8 +221,8 @@ func (s *services) PlaceWorkspace(ctx context.Context, q *control.WorkspacePlace
 		return nil, workspaceError(fmt.Errorf("workspace placement: node %q shares the authority store's file system (strict journal isolation)", binding.ServerID))
 	}
 	if p, ok := s.host.lifecycle.Placements.GetPlacement(q.GetVolumeId()); !(ok && identical(p)) {
-		if why := s.host.formatTooOld(binding.ServerID); why != "" {
-			return nil, workspaceError(fmt.Errorf("workspace placement: %s", why))
+		if err := s.host.formatRefusal("workspace placement: ", binding.ServerID); err != nil {
+			return nil, err
 		}
 	}
 	err = s.host.Publisher().RecordWorkspacePlacement(ctx, q.GetVolumeId(), func() error {

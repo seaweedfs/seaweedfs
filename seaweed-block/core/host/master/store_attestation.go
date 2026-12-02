@@ -74,6 +74,8 @@ type storeAttestations struct {
 	// enveloped: the file on disk is the envelope, so the cluster's format
 	// level is 1 (persist then keeps that form; finalize writes it first).
 	enveloped bool
+	// onDisk: the file existed when the master loaded it.
+	onDisk bool
 	// changed[vol] is closed (and dropped) when vol's record changes.
 	changed map[string]chan struct{}
 }
@@ -95,8 +97,24 @@ func loadStoreAttestations(dir string) (*storeAttestations, error) {
 	if err != nil {
 		return nil, fmt.Errorf("store attestations %s: %w", s.path, err)
 	}
-	s.vols, s.enveloped = vols, enveloped
+	s.vols, s.enveloped, s.onDisk = vols, enveloped, true
 	return s, nil
+}
+
+// newClusterAtStart says a starting master holds no prior authority state:
+// no authority record reloaded or skipped and no attestation file. Only then
+// does it start at the current format level (r2.869, FormatGate Init); any
+// existing state reads its own level (an upgrade starts at 0).
+func newClusterAtStart(reloaded, skipped int, attestationAbsent bool) bool {
+	return reloaded == 0 && skipped == 0 && attestationAbsent
+}
+
+// absent says the master found no attestation file at its start (a durable
+// store, nothing attested yet in any form).
+func (s *storeAttestations) absent() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.path != "" && !s.onDisk && len(s.vols) == 0
 }
 
 // decodeStoreAttestations reads either form: the envelope (a number under

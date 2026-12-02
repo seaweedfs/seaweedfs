@@ -27,6 +27,14 @@ func (h *Host) ObservationSnapshot(now time.Time) ops.ClusterEvidence {
 
 	cluster.Nodes = observationNodes(snapshot.Nodes, snapshot.Placements)
 	cluster.Volumes = h.observationVolumes(snapshot)
+	for i := range cluster.Nodes {
+		if h.awaitingFirstReport(cluster.Nodes[i].NodeName) {
+			cluster.Nodes[i].Conditions = append(cluster.Nodes[i].Conditions, ops.ObservationCondition{
+				Type: "FormatLevel", Status: "AwaitingReport", Reason: "awaiting_first_report", Severity: "warning",
+				Message: fmt.Sprintf("awaiting report: no format read level reported since the master started; no new work until its first heartbeat (cluster format level %d)", h.formatLevel()),
+			})
+		}
+	}
 	cluster.Events = h.events.list("")
 	cluster.Status = clusterStatus(cluster.Volumes, cluster.Nodes)
 	return cluster
