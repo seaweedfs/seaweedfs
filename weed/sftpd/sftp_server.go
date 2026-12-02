@@ -8,6 +8,7 @@ import (
 	"os"
 	"path"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -29,6 +30,9 @@ type SftpServer struct {
 	filerSigningKey          []byte
 	filerSigningExpiresAfter int
 	bucketsDir               string
+
+	uploadsMu sync.Mutex
+	uploads   map[string][]*SeaweedSftpFileWriter
 }
 
 // NewSftpServer constructs the server.

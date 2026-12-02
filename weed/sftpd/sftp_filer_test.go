@@ -3,12 +3,16 @@ package sftpd
 import (
 	"context"
 	"crypto/rand"
+	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path"
 	"strings"
 	"testing"
 	"time"
@@ -16,6 +20,7 @@ import (
 	"github.com/pkg/sftp"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/security"
 	"github.com/seaweedfs/seaweedfs/weed/sftpd/user"
 	"google.golang.org/grpc"
@@ -42,11 +47,11 @@ func TestPutFileEscapesQueryInjection(t *testing.T) {
 	fs := &SftpServer{filerAddr: pb.ServerAddress(strings.TrimPrefix(ts.URL, "http://"))}
 
 	malicious := "/home/alice/steal?cp.from=/home/bob/secret.txt"
-	if err := fs.putFile(malicious, strings.NewReader("dummy"), nil); err != nil {
+	if err := fs.putFile(malicious, strings.NewReader("dummy"), nil, 0644, nil); err != nil {
 		t.Fatalf("putFile: %v", err)
 	}
 
-	if gotRawQuery != "" {
+	if gotRawQuery != "mode=644" {
 		t.Errorf("filename leaked into query string: RawQuery=%q", gotRawQuery)
 	}
 	if gotPath != malicious {
@@ -271,4 +276,149 @@ func TestListAllPagesMissingDirectory(t *testing.T) {
 	if n, _ := lister.ListAt(infos, 0); n != 1 || infos[0].Name() != "a.txt" {
 		t.Fatalf("directory: got %d entries, want a.txt", n)
 	}
+}
+
+func TestUploadFileMode(t *testing.T) {
+	fs, _ := newLockTestServer(t, map[string]*filer_pb.Entry{
+		"/buckets/plain":         {Name: "plain", IsDirectory: true},
+		"/buckets/plain/private": {Name: "private", Attributes: &filer_pb.FuseAttributes{FileMode: 0600}},
+		"/buckets/plain/shared":  {Name: "shared", Attributes: &filer_pb.FuseAttributes{FileMode: 0664}},
+		"/buckets/plain/unset":   {Name: "unset", Attributes: &filer_pb.FuseAttributes{}},
+	})
+	var gotMode string
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotMode = r.URL.Query().Get("mode")
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	t.Cleanup(ts.Close)
+	_, grpcPort, _ := net.SplitHostPort(fs.filerAddr.ToGrpcAddress())
+	fs.filerAddr = pb.ServerAddress(strings.TrimPrefix(ts.URL, "http://") + "." + grpcPort)
+
+	tests := []struct {
+		name string
+		req  *sftp.Request
+		want string
+	}{
+		{"default", sftp.NewRequest("Put", "/plain/new"), "644"},
+		{"overwrite keeps private mode", sftp.NewRequest("Put", "/plain/private"), "600"},
+		{"overwrite keeps shared mode", sftp.NewRequest("Put", "/plain/shared"), "664"},
+		{"overwrite of a file without a mode", sftp.NewRequest("Put", "/plain/unset"), "644"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tt.req.Flags |= 0x1a // write, create, truncate
+			gotMode = ""
+			w, err := fs.newFileWriter(tt.req)
+			if err != nil {
+				t.Fatalf("newFileWriter: %v", err)
+			}
+			if _, err := w.WriteAt([]byte("data"), 0); err != nil {
+				t.Fatalf("write: %v", err)
+			}
+			if err := w.(io.Closer).Close(); err != nil {
+				t.Fatalf("close: %v", err)
+			}
+			if gotMode != tt.want {
+				t.Errorf("mode = %q, want %q", gotMode, tt.want)
+			}
+		})
+	}
+}
+
+// An fsetstat on an upload's handle, as "put -p" sends before closing, finds
+// no entry yet: it has to wait for the upload and apply then, even when the
+// upload took the bucket's default retention.
+func TestSetstatOnBufferingUpload(t *testing.T) {
+	fs, fake := newLockTestServer(t, map[string]*filer_pb.Entry{
+		"/buckets/plain": {Name: "plain", IsDirectory: true},
+	})
+	var gotMode, gotBody string
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		gotMode, gotBody = r.URL.Query().Get("mode"), string(body)
+		fake.mu.Lock()
+		entry := lockedEntry(path.Base(r.URL.Path), map[string]string{s3_constants.ExtObjectLockModeKey: s3_constants.RetentionModeCompliance, s3_constants.ExtRetentionUntilDateKey: retainUntil(time.Hour)})
+		entry.Attributes = &filer_pb.FuseAttributes{FileMode: 0644, FileSize: uint64(len(body)), MtimeNs: 123}
+		fake.entries[r.URL.Path] = entry
+		fake.mu.Unlock()
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	t.Cleanup(ts.Close)
+	_, grpcPort, _ := net.SplitHostPort(fs.filerAddr.ToGrpcAddress())
+	fs.filerAddr = pb.ServerAddress(strings.TrimPrefix(ts.URL, "http://") + "." + grpcPort)
+
+	open := sftp.NewRequest("Put", "/plain/new")
+	open.Flags = 0x1a // write, create, truncate
+	w, err := fs.newFileWriter(open)
+	if err != nil {
+		t.Fatalf("newFileWriter: %v", err)
+	}
+	if _, err := w.WriteAt([]byte("hello world"), 0); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	const mtime = 1700000000
+	setstat := sftp.NewRequest("Setstat", "/plain/new")
+	setstat.Flags = 0x1 | 0x4 | 0x8 // size, permissions, times
+	setstat.Attrs = binary.BigEndian.AppendUint64(nil, 5)
+	setstat.Attrs = binary.BigEndian.AppendUint32(setstat.Attrs, 0100600)
+	setstat.Attrs = binary.BigEndian.AppendUint32(setstat.Attrs, mtime)
+	setstat.Attrs = binary.BigEndian.AppendUint32(setstat.Attrs, mtime)
+	if err := fs.dispatchCmd(setstat); err != nil {
+		t.Fatalf("setstat before close: %v", err)
+	}
+	if err := w.(io.Closer).Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	if gotMode != "600" || gotBody != "hello" {
+		t.Errorf("uploaded mode %q body %q, want 600 and the body cut to 5 bytes", gotMode, gotBody)
+	}
+	got := fake.lastUpdate.GetEntry().GetAttributes()
+	if got.GetMtime() != mtime || got.GetMtimeNs() != 0 || os.FileMode(got.GetFileMode()).Perm() != 0600 {
+		t.Errorf("stored mtime %d.%09d mode %o, want %d.000000000 and 600", got.GetMtime(), got.GetMtimeNs(), got.GetFileMode(), mtime)
+	}
+	if fs.openUpload("/buckets/plain/new") != nil {
+		t.Error("closed upload is still tracked")
+	}
+
+	// The client was told the setstat worked, so losing it must fail the close.
+	fake.mu.Lock()
+	fake.updateErr = errors.New("update refused")
+	fake.mu.Unlock()
+	open.Filepath, setstat.Filepath = "/plain/other", "/plain/other"
+	w, err = fs.newFileWriter(open)
+	if err != nil {
+		t.Fatalf("newFileWriter: %v", err)
+	}
+	if err := fs.dispatchCmd(setstat); err != nil {
+		t.Fatalf("setstat before close: %v", err)
+	}
+	if err := w.(io.Closer).Close(); err == nil {
+		t.Error("close succeeded although the queued attributes were not stored")
+	}
+}
+
+// A setstat names only the path, so it can't pick between two uploads open
+// on the same one and goes to the stored entry instead.
+func TestSetstatWithTwoUploadsOnOnePath(t *testing.T) {
+	fs, _ := newLockTestServer(t, map[string]*filer_pb.Entry{
+		"/buckets/plain": {Name: "plain", IsDirectory: true},
+	})
+	open := func() io.WriteCloser {
+		req := sftp.NewRequest("Put", "/plain/new")
+		req.Flags = 0x1a // write, create, truncate
+		w, err := fs.newFileWriter(req)
+		if err != nil {
+			t.Fatalf("newFileWriter: %v", err)
+		}
+		return w.(io.WriteCloser)
+	}
+	first, second := open(), open()
+	if fs.openUpload("/buckets/plain/new") != nil {
+		t.Fatal("setstat routed to one of two open uploads")
+	}
+	_ = second.Close()
+	if got := fs.openUpload("/buckets/plain/new"); got != first {
+		t.Fatalf("open upload = %p, want the remaining one %p", got, first)
+	}
+	_ = first.Close()
 }
