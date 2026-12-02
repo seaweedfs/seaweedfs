@@ -89,11 +89,12 @@ func TestRowsOfASchematizedTopic(t *testing.T) {
 	})); err != nil {
 		t.Fatal(err)
 	}
-	if err = rows.Append("p", recordEntry(t, 9, ts, "", map[string]*schema_pb.Value{"name": {Kind: &schema_pb.Value_StringValue{StringValue: "x"}}})); err == nil {
-		t.Fatal("a row without its required field must be refused")
+	// a message missing a required field keeps its row, the field null
+	if err = rows.Append("v2026-12-01-10-00-00/0000-4096", recordEntry(t, 9, ts, "", map[string]*schema_pb.Value{"name": {Kind: &schema_pb.Value_StringValue{StringValue: "x"}}})); err != nil {
+		t.Fatal(err)
 	}
-	if rows.Len() != 2 {
-		t.Fatalf("held %d rows, want 2", rows.Len())
+	if rows.Len() != 3 {
+		t.Fatalf("held %d rows, want 3", rows.Len())
 	}
 
 	data, err := rows.WriteParquet()
@@ -104,7 +105,7 @@ func TestRowsOfASchematizedTopic(t *testing.T) {
 		t.Fatalf("rows held after writing: %d", rows.Len())
 	}
 	tbl := readBack(t, data)
-	if tbl.NumRows() != 2 {
+	if tbl.NumRows() != 3 {
 		t.Fatalf("file holds %d rows", tbl.NumRows())
 	}
 	for _, f := range schema.Fields() {
@@ -135,8 +136,8 @@ func TestRowsOfASchematizedTopic(t *testing.T) {
 	if string(keys.Value(0)) != "k1" || !keys.IsNull(1) {
 		t.Fatalf("_key %v", keys)
 	}
-	if got := column(t, tbl, "id").(*array.Int32).Value(1); got != 43 {
-		t.Fatalf("id %d", got)
+	if ids := column(t, tbl, "id").(*array.Int32); ids.Value(1) != 43 || !ids.IsNull(2) {
+		t.Fatalf("id %v, want 43 and a null where the message had none", ids)
 	}
 	names := column(t, tbl, "name").(*array.String)
 	if names.Value(0) != "alice" || !names.IsNull(1) {

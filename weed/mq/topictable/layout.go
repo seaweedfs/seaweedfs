@@ -61,9 +61,10 @@ func SameTable(a, b *mq_pb.TopicTable) bool {
 }
 
 // Schema maps a topic's record type to the table's columns: the system
-// columns, then the record's fields, or _value for a schemaless topic (a nil
-// record type). Field ids are numbered fresh from 1; the table renumbers them
-// on create and they are matched by name after that.
+// columns, then the record's fields, each optional whatever is_required says,
+// or _value for a schemaless topic (a nil record type). Field ids are numbered
+// fresh from 1; the table renumbers them on create and they are matched by
+// name after that.
 func Schema(recordType *schema_pb.RecordType) (*iceberg.Schema, error) {
 	fields := []iceberg.NestedField{
 		{Name: PartitionColumn, Type: iceberg.PrimitiveTypes.String, Required: true},
@@ -110,7 +111,8 @@ func mapField(field *schema_pb.Field) (iceberg.NestedField, error) {
 	if field.IsRepeated {
 		fieldType = &iceberg.ListType{Element: fieldType}
 	}
-	return iceberg.NestedField{Name: field.Name, Type: fieldType, Required: field.IsRequired}, nil
+	// a message missing a required field still has a row: the table is its only copy
+	return iceberg.NestedField{Name: field.Name, Type: fieldType}, nil
 }
 
 func mapType(t *schema_pb.Type) (iceberg.Type, error) {
