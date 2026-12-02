@@ -47,10 +47,18 @@ func scopeRetainsData(stored, requested *filer_pb.Entry, appending bool, proven 
 	}
 	var dropped []*filer_pb.FileChunk
 	if !appending {
+		kept := make(map[string]bool)
+		for _, chunk := range requested.GetChunks() {
+			if !chunk.GetIsChunkManifest() {
+				continue
+			}
+			fid := chunk.GetFileIdString()
+			if manifest, ok := manifests[fid]; ok && scopeSameChunk(manifest, chunk) {
+				kept[fid] = true
+			}
+		}
 		for _, chunk := range stored.GetChunks() {
-			if chunk.GetIsChunkManifest() && !slices.ContainsFunc(requested.GetChunks(), func(c *filer_pb.FileChunk) bool {
-				return c.GetIsChunkManifest() && scopeSameChunk(chunk, c)
-			}) {
+			if chunk.GetIsChunkManifest() && !kept[chunk.GetFileIdString()] {
 				dropped = append(dropped, chunk)
 			}
 		}
