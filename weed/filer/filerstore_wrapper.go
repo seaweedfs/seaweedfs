@@ -22,6 +22,7 @@ var (
 	_ = VirtualFilerStore(&FilerStoreWrapper{})
 	_ = Debuggable(&FilerStoreWrapper{})
 	_ = EntryScanner(&FilerStoreWrapper{})
+	_ = RecursiveLister(&FilerStoreWrapper{})
 )
 
 type VirtualFilerStore interface {
@@ -451,6 +452,32 @@ func (fsw *FilerStoreWrapper) ScanEntries(ctx context.Context, dirPath util.Full
 		filer_pb.AfterEntryDeserialization(entry.GetChunks())
 		return fn(scanCtx, entry)
 	})
+}
+
+// ListRecursivePrefixedEntries delegates to the default store, and is declined
+// when path-specific stores could hold part of the subtree.
+func (fsw *FilerStoreWrapper) ListRecursivePrefixedEntries(ctx context.Context, dirPath, startPath util.FullPath, prefix string, limit int64, eachEntryFunc ListEachEntryFunc) (lastPath util.FullPath, err error) {
+	if fsw.hasPathSpecificStore {
+		return "", ErrUnsupportedRecursiveListing
+	}
+	lister, ok := fsw.defaultStore.(RecursiveLister)
+	if !ok {
+		return "", ErrUnsupportedRecursiveListing
+	}
+	ctx = context.WithoutCancel(ctx)
+	stats.FilerStoreCounter.WithLabelValues(fsw.defaultStore.GetName(), "recursiveList").Inc()
+	start := time.Now()
+	defer func() {
+		stats.FilerStoreHistogram.WithLabelValues(fsw.defaultStore.GetName(), "recursiveList").Observe(time.Since(start).Seconds())
+	}()
+	listing := fsw.newHardLinkListing(ctx, eachEntryFunc)
+	listing.byPath = true
+	defer func() {
+		var last string
+		last, err = listing.finish(string(lastPath), err)
+		lastPath = util.FullPath(last)
+	}()
+	return lister.ListRecursivePrefixedEntries(ctx, dirPath, startPath, prefix, limit, listing.add)
 }
 
 func (fsw *FilerStoreWrapper) prefixFilterEntries(ctx context.Context, dirPath util.FullPath, startFileName string, includeStartFile bool, limit int64, prefix string, eachEntryFunc ListEachEntryFunc) (lastFileName string, err error) {
