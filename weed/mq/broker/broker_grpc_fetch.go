@@ -46,7 +46,7 @@ func (b *MessageQueueBroker) FetchMessage(ctx context.Context, req *mq_pb.FetchM
 		req.ConsumerGroup, req.ConsumerId)
 
 	// a sealed generation the topic no longer assigns is read from its files
-	logBuffer, err := b.retiredPartitionReader(ctx, t, partition)
+	retired, err := b.retiredPartitionReader(ctx, t, partition)
 	if err != nil {
 		return &mq_pb.FetchMessageResponse{
 			Error:      fmt.Sprintf("read retired partition: %v", err),
@@ -54,7 +54,10 @@ func (b *MessageQueueBroker) FetchMessage(ctx context.Context, req *mq_pb.FetchM
 			NextOffset: req.StartOffset,
 		}, nil
 	}
-	if logBuffer == nil {
+	var logBuffer partitionLog
+	if retired != nil {
+		logBuffer = retired
+	} else {
 		localPartition, err := b.GetOrGenerateLocalPartition(t, partition)
 		if err != nil {
 			glog.Errorf("[FetchMessage] Failed to get partition: %v", err)
@@ -109,13 +112,6 @@ func (b *MessageQueueBroker) FetchMessage(ctx context.Context, req *mq_pb.FetchM
 	// 		}, nil
 	// 	}
 	// }
-
-	// Check if disk read function is configured
-	if logBuffer.ReadFromDiskFn == nil {
-		glog.Errorf("[FetchMessage] LogBuffer.ReadFromDiskFn is nil! This should not happen.")
-	} else {
-		glog.V(3).Infof("[FetchMessage] LogBuffer.ReadFromDiskFn is configured")
-	}
 
 	// Use requested offset directly - let ReadMessagesAtOffset handle disk reads
 	requestedOffset := req.StartOffset

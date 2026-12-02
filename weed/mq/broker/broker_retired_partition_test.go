@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
+	"runtime"
 	"testing"
 	"time"
 
@@ -204,6 +205,37 @@ func TestRetentionPurgesARetiredRange(t *testing.T) {
 	listed, err := b.listRetiredPartitions(context.Background(), fenceTestTopic, conf)
 	if err != nil || len(listed) != 1 || listed[0].LogStartOffset != 4 || listed[0].HighWaterMark != 6 {
 		t.Fatalf("listed %v, %v", listed, err)
+	}
+}
+
+// A retired range's reader holds no write buffer, and readers past their
+// time are dropped on the next read of any retired range.
+func TestRetiredReadersAreSmallAndExpireOnAccess(t *testing.T) {
+	_, reader, old := repartitioned(t, 2)
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	for _, p := range old {
+		if resp := fetch(t, reader, p, 0); resp.Error != "" || len(resp.Messages) != 2 {
+			t.Fatalf("range %v: %q, %d messages", p, resp.Error, len(resp.Messages))
+		}
+	}
+	runtime.ReadMemStats(&after)
+	// a log buffer alone allocated 8 MiB
+	if allocated := after.TotalAlloc - before.TotalAlloc; allocated > 4<<20 {
+		t.Fatalf("reading four retired ranges allocated %d bytes", allocated)
+	}
+
+	first := topic.PartitionDir(fenceTestTopic, old[0])
+	reader.retiredReadersMu.Lock()
+	reader.retiredReaders[first].created = time.Now().Add(-2 * retiredReaderTTL)
+	reader.retiredReadersMu.Unlock()
+	fetch(t, reader, old[1], 0)
+	reader.retiredReadersMu.Lock()
+	_, kept := reader.retiredReaders[first]
+	cached := len(reader.retiredReaders)
+	reader.retiredReadersMu.Unlock()
+	if kept || cached != 3 {
+		t.Fatalf("expired reader kept %v, %d cached, want it dropped and 3 left", kept, cached)
 	}
 }
 
