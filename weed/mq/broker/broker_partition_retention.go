@@ -37,6 +37,7 @@ func (b *MessageQueueBroker) loopPurgeRetention() {
 			b.purgeTopicsPastRetention(b.ctx)
 			if b.isLockOwner() {
 				b.loadPartitionsPastRetention(b.ctx)
+				b.sealOrphanedPartitions(b.ctx)
 			}
 		}
 	}

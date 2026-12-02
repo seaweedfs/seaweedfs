@@ -2,6 +2,7 @@ package broker
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -185,6 +186,88 @@ func TestDrainDuringShutdownSealsAfterTheLastFlush(t *testing.T) {
 	txns := withoutRenewals(f.transactions())
 	if len(txns) != 3 || !strings.HasPrefix(txns[1].Mutations[0].Entry.Name, "20") || !fenceSealed(txns[2].Mutations[0].Entry) {
 		t.Fatalf("%d transactions, want the fence, the last window, then the seal", len(txns))
+	}
+}
+
+// A balancer that stopped between saving a repartition's topic.conf and
+// draining the old ranges leaves them unsealed; a later balancer finds them,
+// has their holder drain them, and they become readable with every record.
+func TestBalancerFinishesADrainItsPredecessorMissed(t *testing.T) {
+	f, seed := newFencingFiler(t)
+	f.keepUploads = true
+	first, _ := startBroker(t, seed.currentFiler, nil)
+	electBalancer(t, first)
+	first.PubBalancer.OnPartitionChange = func(*schema_pb.Topic, []*mq_pb.BrokerPartitionAssignment) {}
+	leader, leaderAddress := startBroker(t, seed.currentFiler, nil)
+	first.PubBalancer.Brokers.Set(leaderAddress, pub_balancer.NewBrokerStats())
+	ctx := context.Background()
+	if _, err := first.ConfigureTopic(ctx, &mq_pb.ConfigureTopicRequest{Topic: fenceTestTopic.ToPbTopic(), PartitionCount: 1}); err != nil {
+		t.Fatal(err)
+	}
+	old := topic.FromPbPartition(f.topicConf(t).BrokerPartitionAssignments[0].Partition)
+	leader.accessLock.Lock()
+	local := leader.localTopicManager.GetLocalPartition(fenceTestTopic, old)
+	leader.accessLock.Unlock()
+	for i := 0; i < 5; i++ {
+		if _, err := local.PublishWithOffset(&mq_pb.DataMessage{Key: []byte("k"), Value: []byte(fmt.Sprint(i)), TsNs: time.Now().UnixNano()}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// the repartition's topic.conf is saved, and its balancer stops before the drain
+	replaced := &mq_pb.ConfigureTopicResponse{BrokerPartitionAssignments: assignments(generation(2, time.Now().Add(time.Hour).UnixNano()), leaderAddress)}
+	f.put(topicConfPath, topicConfEntry(replaced))
+	if fenceSealed(f.entry(topic.PartitionFencePath(fenceTestTopic, old))) {
+		t.Fatal("sealed without a drain")
+	}
+
+	next, _ := startBroker(t, seed.currentFiler, nil)
+	electBalancer(t, next)
+	next.PubBalancer.Brokers.Set(leaderAddress, pub_balancer.NewBrokerStats())
+	next.sealOrphanedPartitions(ctx)
+
+	if !fenceSealed(f.entry(topic.PartitionFencePath(fenceTestTopic, old))) {
+		t.Fatal("the old range is still unsealed")
+	}
+	retired, err := next.listRetiredPartitions(ctx, fenceTestTopic, replaced)
+	if err != nil || len(retired) != 1 || retired[0].HighWaterMark != 5 {
+		t.Fatalf("retired %v, %v; want the old range with 5 records", retired, err)
+	}
+	resp, err := next.FetchMessage(ctx, &mq_pb.FetchMessageRequest{Topic: fenceTestTopic.ToPbTopic(), Partition: retired[0].Partition, MaxMessages: 10})
+	if err != nil || resp.Error != "" || len(resp.Messages) != 5 {
+		t.Fatalf("read of the old range: %v %q, %d messages", err, resp.GetError(), len(resp.GetMessages()))
+	}
+	for i, m := range resp.Messages {
+		if string(m.Value) != fmt.Sprint(i) {
+			t.Fatalf("record %d is %s", i, m.Value)
+		}
+	}
+}
+
+// An orphaned range whose holder is gone is sealed by the balancer itself, but
+// only once nobody has renewed its fence for fenceSealWait.
+func TestBalancerSealsAnOrphanedRangeOnlyOnceItsHolderStopped(t *testing.T) {
+	f, b := newFencingFiler(t)
+	b.localTopicManager = topic.NewLocalTopicManager()
+	b.PubBalancer = pub_balancer.NewPubBalancer()
+	defer func(timeout time.Duration) { generationPassTimeout = timeout }(generationPassTimeout)
+	generationPassTimeout = 300 * time.Millisecond
+	conf := &mq_pb.ConfigureTopicResponse{BrokerPartitionAssignments: assignments(generation(2, 2*time.Second.Nanoseconds()), "127.0.0.1:17777")}
+	f.put(topicConfPath, topicConfEntry(conf))
+	b.topicCache[fenceTestTopic.String()] = &topicCacheEntry{conf: conf, expiresAt: time.Now().Add(time.Hour)}
+	path := topic.PartitionFencePath(fenceTestTopic, fenceTestPartition)
+
+	// its holder, which no longer answers, renewed the fence a moment ago
+	f.put(path, fenceAt("127.0.0.1:1", "1", time.Now().Unix(), false))
+	b.sealOrphanedPartitions(context.Background())
+	if fenceSealed(f.entry(path)) {
+		t.Fatal("sealed a fence its holder renewed a moment ago")
+	}
+
+	f.put(path, fenceAt("127.0.0.1:1", "1", time.Now().Add(-time.Hour).Unix(), false))
+	b.sealOrphanedPartitions(context.Background())
+	if !fenceSealed(f.entry(path)) {
+		t.Fatal("the orphaned range of a holder that stopped is still unsealed")
 	}
 }
 

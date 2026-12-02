@@ -8,9 +8,12 @@ import (
 	"slices"
 	"time"
 
+	"github.com/seaweedfs/seaweedfs/weed/glog"
+	"github.com/seaweedfs/seaweedfs/weed/mq"
 	"github.com/seaweedfs/seaweedfs/weed/mq/logstore"
 	"github.com/seaweedfs/seaweedfs/weed/mq/pub_balancer"
 	"github.com/seaweedfs/seaweedfs/weed/mq/topic"
+	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/mq_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
@@ -113,6 +116,69 @@ func (b *MessageQueueBroker) cachedRetiredReader(dir string) *retiredReader {
 		}
 	}
 	return b.retiredReaders[dir]
+}
+
+// sealOrphanedPartitions finishes the drains a repartition did not get to: a
+// balancer that stopped between saving the new topic.conf and draining left
+// the old ranges unsealed, and nothing else looks at a range topic.conf no
+// longer names, nor reads one that is not sealed.
+func (b *MessageQueueBroker) sealOrphanedPartitions(ctx context.Context) {
+	topics, err := b.listStoredTopics(ctx)
+	if err != nil {
+		glog.Warningf("list topics to finish their drains: %v", err)
+	}
+	for _, t := range topics {
+		conf, err := b.getTopicConfFromCache(ctx, t)
+		if err != nil {
+			continue
+		}
+		// a filer or holder that stops answering must not hold up the other topics or the next pass
+		passCtx, cancel := context.WithTimeout(ctx, generationPassTimeout)
+		b.sealOrphanedPartitionsOf(passCtx, t, conf)
+		cancel()
+	}
+}
+
+func (b *MessageQueueBroker) sealOrphanedPartitionsOf(ctx context.Context, t topic.Topic, conf *mq_pb.ConfigureTopicResponse) {
+	stored, err := b.storedPartitions(ctx, t)
+	if err != nil {
+		glog.Warningf("list the partitions of %s to finish their drains: %v", t, err)
+		return
+	}
+	for _, p := range stored {
+		if slices.ContainsFunc(conf.GetBrokerPartitionAssignments(), func(a *mq_pb.BrokerPartitionAssignment) bool {
+			return sameGeneration(t, topic.FromPbPartition(a.Partition), p)
+		}) {
+			continue
+		}
+		fence, _, _, err := filer_pb.GetEntry(ctx, b, util.FullPath(topic.PartitionFencePath(t, p)))
+		if err != nil || fence == nil || fenceSealed(fence) {
+			continue
+		}
+		if err := b.drainOrphanedPartition(ctx, t, p, fence); err != nil {
+			glog.Warningf("finish the drain of %s %s: %v", t, p, err)
+		}
+	}
+}
+
+// drainOrphanedPartition asks the broker holding the range's fence to drain
+// it, which flushes what it still holds and seals the fence. A holder that
+// does not answer is drained here, which seals the fence only once nobody has
+// renewed it for fenceSealWait.
+func (b *MessageQueueBroker) drainOrphanedPartition(ctx context.Context, t topic.Topic, p topic.Partition, fence *filer_pb.Entry) error {
+	epoch, _ := fenceEpoch(fence)
+	assignment := &mq_pb.BrokerPartitionAssignment{Partition: p.ToPbPartition(), LeaderBroker: string(fence.Extended[mq.ExtendedAttrFenceWriter]), Epoch: epoch}
+	if holder := pb.ServerAddress(assignment.LeaderBroker); holder != "" && !holder.Equals(b.option.BrokerAddress()) {
+		err := b.assignTopicPartitionsToBrokers(ctx, t.ToPbTopic(), []*mq_pb.BrokerPartitionAssignment{assignment}, false)
+		if err == nil {
+			return nil
+		}
+		glog.V(0).Infof("holder of %s %s did not drain it: %v", t, p, err)
+	}
+	_, err := b.AssignTopicPartitions(ctx, &mq_pb.AssignTopicPartitionsRequest{
+		Topic: t.ToPbTopic(), BrokerPartitionAssignments: []*mq_pb.BrokerPartitionAssignment{assignment}, IsDraining: true,
+	})
+	return err
 }
 
 // listRetiredPartitions lists the sealed ranges of t's earlier generations that
