@@ -79,6 +79,10 @@ import (
 // under-report.
 type chunkSink interface {
 	OnExtentWrite(lba uint64, lsn uint64)
+	// OnMapEntryChange is called when the store changes a chunk's map entry
+	// (a write's LSN, or UNKNOWN by a direct/BASE mutation or a reused LSN):
+	// O(1), under WALStore.mu; it takes only a leaf lock.
+	OnMapEntryChange(chunk uint64)
 	BeforeCheckpointAdvance(lsn uint64) error
 	BeginBaseInstall() error
 	EndBaseInstall(frontier uint64) error
@@ -413,6 +417,17 @@ type SyncPhaseStats struct {
 
 type chunkCutStats struct {
 	SyncPhases SyncPhaseStats // the parts of SyncNs (never added to it)
+	// CandidateVisits counts the chunk indices the barrier's candidate step
+	// visited (scanned entries and set members), the work a pause pays for.
+	CandidateVisits int64
+	// PauseCandidateOps counts per-candidate operations done while the guest
+	// is paused (from the barrier lock to its release): zero when the pause
+	// does O(1) work.
+	PauseCandidateOps int64
+	// PreSyncNs is the sync right before the barrier, outside the guest
+	// pause (never part of BarrierPauseNs): the pause's own sync then has
+	// only what came after it.
+	PreSyncNs int64
 	// Disjoint non-payload intervals within barrier-to-settlement fixed cost.
 	CandidateNs      int64
 	WindowSetupNs    int64
