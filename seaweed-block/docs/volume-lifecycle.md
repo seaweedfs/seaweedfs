@@ -556,6 +556,17 @@ follow from that order:
   answer is `snapshot_deleting ... is being deleted; wait for the delete to finish, then
   reuse the name`, not the earlier success.
 
+## NVMe transient retry delay
+
+Linux hosts that enable Advanced Command Retry Enable (ACRE) receive a one-second
+retry delay on retryable Namespace Not Ready completions. The target advertises
+CRDT1=100 ms and CRDT2=1 s, and selects CRD=2 for all retryable SC 0x82 responses.
+The default Linux budget remains five retries; this is bounded backoff, not an
+unlimited wait. A host that does not negotiate ACRE keeps its existing behavior.
+A Busy condition that persists beyond the host's retry budget can still become
+an I/O error and needs diagnosis; readiness observation does not reserve future
+admission. Permanent and lineage errors are not converted to retryable errors.
+
 ## Symptoms
 
 | You see | It means | Do |
