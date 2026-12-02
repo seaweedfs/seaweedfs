@@ -369,6 +369,12 @@ func (f *flusher) flushCycle(allowClosed bool, p flushPass) (r flushCycleResult,
 		if f.beforeExtentWriteForTest != nil {
 			f.beforeExtentWriteForTest()
 		}
+		if p := store.extentHold.Load(); p != nil { // a cut's last pass and pause
+			select {
+			case <-*p:
+			case <-f.stopCh:
+			}
+		}
 		writeStart := time.Now()
 		written, err := store.writeExtentIfCurrent(e.LBA, e.LSN, data)
 		if written || err != nil {

@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -98,4 +99,85 @@ func TestAPreBarrierSyncThatCannotReachTheBoundStillCuts(t *testing.T) {
 	if st.PreSyncRounds != preSyncMaxRounds || !st.TailOverBound || st.TailBytes == 0 {
 		t.Fatalf("an unreachable bound: %d passes (want %d), over=%v, tail %d B", st.PreSyncRounds, preSyncMaxRounds, st.TailOverBound, st.TailBytes)
 	}
+}
+
+// The first loaded cut right after a fill, while the flusher drains it: the
+// fill becomes drainable at the cut's first pre-barrier pass (the flusher
+// writes only synced records), and from then on a flusher cycle lands in
+// every pre-barrier pass (the test wakes the flusher at each pass and gives
+// it up to 20 ms to write 1 MiB of extents). The last pass and the pause hold
+// new extent writes, so the tail the pause flushes is the guest's alone,
+// within the bound. (Without the hold, the cycle in the last pass leaves a
+// tail of about 4 MiB, over the bound.)
+func TestALoadedCutWhileTheFlusherDrainsHasABoundedTail(t *testing.T) {
+	const blocks = 8192 // 32 MiB: a fill of distinct blocks leaves extent work to drain
+	const perByte = 10 * time.Nanosecond
+	s, err := CreateWALStoreWithOptions(filepath.Join(t.TempDir(), "vol.bin"), blocks, ctBlockSize, WALStoreOptions{ChunkBlocks: ctChunkBlocks})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.DisableAutoFlushForRecoveryTest()
+	t.Cleanup(func() { closeBounded(t, s) })
+	l := mustAttach(t, s, newFakeChunkRemote(), ctConfig(1)).(*chunkLayerImpl)
+	if _, err := l.Cut(ctTimeout(t)); err != nil { // the seed and an empty set
+		t.Fatal(err)
+	}
+	s.flusher = newFlusher(s, flusherConfig{}) // the background flusher drains, as in production
+	started := make(chan struct{})
+	go s.flusher.runWithStartSignal(started)
+	<-started
+	var synced atomic.Uint64 // store-file bytes at the previous modelled sync
+	synced.Store(s.storeFileDirtiedBytes())
+	extent := func() uint64 { return s.flusher.instr.extentWriteBytes.Load() }
+	s.testBeforeSyncCache = func() {
+		if !l.paused { // a pre-barrier pass (this hook runs on the cut's goroutine): a flusher cycle lands in it
+			before := extent()
+			s.flusher.Notify()
+			for deadline := time.Now().Add(20 * time.Millisecond); extent()-before < 1<<20 && time.Now().Before(deadline); {
+				time.Sleep(time.Millisecond)
+			}
+		}
+		now := s.storeFileDirtiedBytes()
+		time.Sleep(time.Duration(now-synced.Swap(now)) * perByte)
+	}
+	t.Cleanup(func() { s.testBeforeSyncCache = nil })
+	for i := 0; i < 4096; i++ { // the fill: 16 MiB of distinct blocks, never synced
+		if _, err := s.Write(uint32(i), makeBlock(ctBlockSize, byte(i))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() { // the guest, writing through the cut
+		defer wg.Done()
+		for i := 0; ; i++ {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			if _, err := s.Write(uint32(4096+i%4096), makeBlock(ctBlockSize, byte(i))); err != nil {
+				return
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}()
+	r, err := l.Cut(ctTimeout(t))
+	close(stop)
+	wg.Wait()
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := r.Stats
+	t.Logf("pre %v (%d passes) tail %d B over=%v in-pause %v; flusher extent bytes %d",
+		time.Duration(st.PreSyncNs), st.PreSyncRounds, st.TailBytes, st.TailOverBound, time.Duration(st.SyncNs), s.flusher.instr.extentWriteBytes.Load())
+	if s.flusher.instr.extentWriteBytes.Load() == 0 {
+		t.Fatal("setup: the flusher drained nothing during the cut")
+	}
+	if st.TailBytes > preSyncTailBound || st.TailOverBound {
+		t.Fatalf("the tail the pause flushes: %d bytes (bound %d, over=%v)", st.TailBytes, preSyncTailBound, st.TailOverBound)
+	}
+	// The tail is what the checkers judge; the in-pause sync time is logged
+	// (it also carries the host's real fsync, which can spike on a busy host).
 }

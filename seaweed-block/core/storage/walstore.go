@@ -168,10 +168,11 @@ type WALStore struct {
 	// testBeforeFileSync, when set, runs in syncFile just before fileSyncMu
 	// is taken. Tests only.
 	testBeforeFileSync   func()
-	testBeforeSyncCache  func()       // before a store Sync's file sync (syncWithPhases); tests only
-	testBeforeFenceWrite func() error // before each fence slice's zero writes (an error fails the write); tests only
-	testBeforeFenceFsync func() error // before each fence slice's fsync (an error fails the fsync); tests only
-	testAfterFenceFsync  func()       // after each fence slice's fsync returns; tests only
+	testBeforeSyncCache  func()                        // before a store Sync's file sync (syncWithPhases); tests only
+	extentHold           atomic.Pointer[chan struct{}] // a cut's hold on new flusher extent writes (holdExtentWrites)
+	testBeforeFenceWrite func() error                  // before each fence slice's zero writes (an error fails the write); tests only
+	testBeforeFenceFsync func() error                  // before each fence slice's fsync (an error fails the fsync); tests only
+	testAfterFenceFsync  func()                        // after each fence slice's fsync returns; tests only
 	// Generations cover completed append attempts and recovery publication.
 	walMutation     atomic.Uint64
 	durableMutation atomic.Uint64
@@ -1248,6 +1249,22 @@ var _ LogicalStorage = (*WALStore)(nil)
 // WALSyncCount returns physical WAL sync attempts (including errors), not logical
 // Sync calls or the separate checkpoint/extent metadata sync operations.
 func (s *WALStore) WALSyncCount() uint64 { return s.walSyncCalls.Load() }
+
+// holdExtentWrites holds the flusher's new extent writes until the returned
+// release (idempotent): a cut's last pre-barrier pass and its pause then
+// flush only the guest's WAL tail. The flusher waits before an extent write,
+// holding no store lock, and stops waiting when it is stopped.
+func (s *WALStore) holdExtentWrites() (release func()) {
+	ch := make(chan struct{})
+	s.extentHold.Store(&ch)
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			s.extentHold.CompareAndSwap(&ch, nil)
+			close(ch)
+		})
+	}
+}
 
 // storeFileDirtiedBytes counts the bytes written into the store file in this
 // open: WAL appends and the flusher's extent writes (cumulative atomics).

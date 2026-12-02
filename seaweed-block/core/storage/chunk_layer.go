@@ -1522,13 +1522,14 @@ func (l *chunkLayerImpl) recordCapturedEqualMarks(captured []capturedChunk, vers
 	}
 }
 
-// The pre-barrier sync repeats until the store-file bytes dirtied during its
-// last pass (WAL appends and extent writes) are at most preSyncTailBound, so
-// the pause's own sync flushes at most about that much; at most
-// preSyncMaxRounds passes, then the cut proceeds anyway (sustained writes
-// faster than the device) and reports the tail above the bound. A cut is
-// never starved. preSyncTailBound is a variable only so a test can force the
-// bounded path.
+// The pre-barrier sync repeats until a pass dirties at most preSyncTailBound
+// store-file bytes (WAL appends and extent writes), then runs one last pass
+// with the flusher's extent writes held until the barrier is released, so the
+// pause's own sync flushes only the guest's WAL tail since that pass began
+// (TailBytes, judged against the bound). At most preSyncMaxRounds passes in
+// all; past them the cut proceeds anyway (sustained writes faster than the
+// device) and reports the tail above the bound. A cut is never starved.
+// preSyncTailBound is a variable only so a test can force the bounded path.
 var preSyncTailBound uint64 = 1 << 20
 
 const preSyncMaxRounds = 6
@@ -1708,19 +1709,33 @@ func (l *chunkLayerImpl) captureLocked(ctx context.Context, detach bool) (res ch
 	// whatever the fill. The in-pause sync still fixes H.
 	l.prepareTouched()
 	preSync := time.Now()
-	for {
+	preSyncPass := func() error {
 		st.PreSyncRounds++
-		dirtied := l.s.storeFileDirtiedBytes()
 		if _, err := l.s.syncWithPhases(nil); err != nil {
 			st.PreSyncNs = time.Since(preSync).Nanoseconds()
-			return chunkCutResult{}, fmt.Errorf("storage: capture sync (before the barrier): %w", err)
+			return fmt.Errorf("storage: capture sync (before the barrier): %w", err)
 		}
-		st.TailBytes = l.s.storeFileDirtiedBytes() - dirtied
-		if st.TailBytes <= preSyncTailBound || st.PreSyncRounds >= preSyncMaxRounds || ctx.Err() != nil {
+		return nil
+	}
+	for st.PreSyncRounds < preSyncMaxRounds-1 && ctx.Err() == nil {
+		start := l.s.storeFileDirtiedBytes()
+		if err := preSyncPass(); err != nil {
+			return chunkCutResult{}, err
+		}
+		if l.s.storeFileDirtiedBytes()-start <= preSyncTailBound {
 			break
 		}
 	}
-	st.TailOverBound = st.TailBytes > preSyncTailBound // a finding: the cut proceeds anyway
+	// The last pass runs with the flusher's extent writes held until the
+	// barrier is released: the pause then flushes the guest's WAL tail since
+	// this pass began, never a drain burst. The hold lasts one pass and the
+	// pause (milliseconds); the cut needs the WAL only up to H.
+	releaseExtentHold := l.s.holdExtentWrites()
+	defer releaseExtentHold()
+	lastPass := l.s.storeFileDirtiedBytes()
+	if err := preSyncPass(); err != nil {
+		return chunkCutResult{}, err
+	}
 	st.PreSyncNs = time.Since(preSync).Nanoseconds()
 
 	// Quiesced cut. The guest pause starts at the Lock REQUEST: a pending
@@ -1751,6 +1766,7 @@ func (l *chunkLayerImpl) captureLocked(ctx context.Context, detach bool) (res ch
 	unlockCapture := func() {
 		l.paused = false
 		l.s.captureMu.Unlock()
+		releaseExtentHold()
 		if !detach && releasePrecopy != nil {
 			releasePrecopy()
 			releasePrecopy = nil
@@ -1760,6 +1776,10 @@ func (l *chunkLayerImpl) captureLocked(ctx context.Context, detach bool) (res ch
 		hook()
 	}
 	l.s.captureMu.Lock()
+	// The pause's sync flushes everything dirtied since the last pre-barrier
+	// pass started: that is the tail judged against the bound.
+	st.TailBytes = l.s.storeFileDirtiedBytes() - lastPass
+	st.TailOverBound = st.TailBytes > preSyncTailBound // a finding: the cut proceeds anyway
 	l.paused, l.pauseOps = true, 0
 	defer func() { st.PauseCandidateOps = l.pauseOps }()
 	barrier := time.Now()
@@ -1811,6 +1831,7 @@ func (l *chunkLayerImpl) captureLocked(ctx context.Context, detach bool) (res ch
 	// is back now, and its pause did O(1) work.
 	drained := releasePrecopy != nil
 	l.s.captureMu.Unlock()
+	releaseExtentHold()
 	st.WindowSetupNs += time.Since(windowStart).Nanoseconds()
 	if !drained {
 		l.paused = false
