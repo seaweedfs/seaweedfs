@@ -31,7 +31,13 @@ const (
 // WithReason returns st with an ErrorInfo detail carrying reason in
 // ErrorDomain; st unchanged if the detail cannot be attached.
 func WithReason(st *status.Status, reason string) *status.Status {
-	if d, err := st.WithDetails(&errdetails.ErrorInfo{Reason: reason, Domain: ErrorDomain}); err == nil {
+	return WithReasonMetadata(st, reason, nil)
+}
+
+// WithReasonMetadata is WithReason with typed fields in the detail's
+// metadata (for example one entry per refused host).
+func WithReasonMetadata(st *status.Status, reason string, md map[string]string) *status.Status {
+	if d, err := st.WithDetails(&errdetails.ErrorInfo{Reason: reason, Domain: ErrorDomain, Metadata: md}); err == nil {
 		return d
 	}
 	return st
@@ -40,14 +46,24 @@ func WithReason(st *status.Status, reason string) *status.Status {
 // Reason is the typed refusal reason in err's gRPC status (an ErrorInfo in
 // ErrorDomain), or "" when it carries none. err may be wrapped.
 func Reason(err error) string {
+	reason, _ := ReasonDetail(err)
+	return reason
+}
+
+// ReasonDetail is Reason with the detail's metadata (nil when none).
+func ReasonDetail(err error) (string, map[string]string) {
 	var se interface{ GRPCStatus() *status.Status }
 	if !errors.As(err, &se) {
-		return ""
+		return "", nil
 	}
 	for _, d := range se.GRPCStatus().Details() {
 		if info, ok := d.(*errdetails.ErrorInfo); ok && info.GetDomain() == ErrorDomain {
-			return info.GetReason()
+			return info.GetReason(), info.GetMetadata()
 		}
 	}
-	return ""
+	return "", nil
 }
+
+// HostMetadataPrefix keys one refused host in a reason's metadata:
+// "host.<server id>" maps to what that host reported.
+const HostMetadataPrefix = "host."

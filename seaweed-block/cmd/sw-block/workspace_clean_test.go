@@ -1,10 +1,12 @@
 package main
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 
 	control "github.com/seaweedfs/seaweed-block/core/rpc/control"
+	"github.com/seaweedfs/seaweed-block/core/rpc/lifecycleclient"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -96,5 +98,30 @@ func TestWorkspaceCleanMovePreservesRefusalAndUnknown(t *testing.T) {
 				t.Fatalf("exit=%d out=%q err=%q", code, out, errOut)
 			}
 		})
+	}
+}
+
+// A move refused because the target's binary does not read the cluster's
+// format level shows the master's typed reason in --json (the refusal's
+// ErrorInfo detail), and an issued move shows its grant.
+func TestWorkspaceCleanMoveJSONCarriesTheTypedReason(t *testing.T) {
+	refuse := true
+	f := &fakeWorkspace{move: func(q *control.WorkspaceMove) (*control.WorkspaceGrant, error) {
+		if refuse {
+			return nil, lifecycleclient.WithReason(status.New(codes.FailedPrecondition, "message text a script must not parse"), lifecycleclient.ReasonBinaryTooOld).Err()
+		}
+		return cleanGrant(q), nil
+	}}
+	addr, _ := startFakeWorkspace(t, f)
+	code, out, errOut := runCLI(cleanMoveArgs(addr, "--json"))
+	var a workspaceCleanMoveAnswer
+	if code != wsExitRefused || json.Unmarshal([]byte(out), &a) != nil || a.Issued || a.Code != "FailedPrecondition" || a.Reason != lifecycleclient.ReasonBinaryTooOld {
+		t.Fatalf("refused move: exit=%d out=%q err=%q answer=%+v", code, out, errOut, a)
+	}
+	refuse = false
+	code, out, errOut = runCLI(cleanMoveArgs(addr, "--json"))
+	a = workspaceCleanMoveAnswer{}
+	if code != wsExitOK || json.Unmarshal([]byte(out), &a) != nil || !a.Issued || a.Reason != "" || a.MoveID != "clean-1" || a.NewEpoch == nil {
+		t.Fatalf("issued move: exit=%d out=%q err=%q answer=%+v", code, out, errOut, a)
 	}
 }
