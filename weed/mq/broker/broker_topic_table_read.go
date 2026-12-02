@@ -23,14 +23,15 @@ func (f topicTableFiles) AdjustedUrl(location *filer_pb.Location) string {
 }
 func (f topicTableFiles) GetDataCenter() string { return f.b.GetDataCenter() }
 
-// readTopicConf is t's conf as the cache or else topic.conf holds it. Reads
-// and partition loads run under accessLock, which the balancer can wait on
-// while it holds the conf lock, so this never takes the conf lock.
-func (b *MessageQueueBroker) readTopicConf(ctx context.Context, t topic.Topic) (*mq_pb.ConfigureTopicResponse, error) {
+// readTopicConf is t's conf as the cache, unless fresh, or else topic.conf
+// holds it. Reads and partition loads run under accessLock, which the
+// balancer can wait on while it holds the conf lock, so this never takes the
+// conf lock.
+func (b *MessageQueueBroker) readTopicConf(ctx context.Context, t topic.Topic, fresh bool) (*mq_pb.ConfigureTopicResponse, error) {
 	b.topicCacheMu.RLock()
 	entry, found := b.topicCache[t.String()]
 	b.topicCacheMu.RUnlock()
-	if found && time.Now().Before(entry.expiresAt) {
+	if found && !fresh && time.Now().Before(entry.expiresAt) {
 		if entry.conf == nil {
 			return nil, filer_pb.ErrNotFound
 		}
@@ -55,9 +56,9 @@ func (b *MessageQueueBroker) readTopicConf(ctx context.Context, t topic.Topic) (
 }
 
 // topicTableView is the view of t's table checked no longer than maxAge
-// ago, nil when t has none.
+// ago, nil when t has none; a zero maxAge reads topic.conf afresh too.
 func (b *MessageQueueBroker) topicTableView(ctx context.Context, t topic.Topic, maxAge time.Duration) (*topictable.View, error) {
-	conf, err := b.readTopicConf(ctx, t)
+	conf, err := b.readTopicConf(ctx, t, maxAge == 0)
 	if errors.Is(err, filer_pb.ErrNotFound) {
 		return nil, nil
 	}

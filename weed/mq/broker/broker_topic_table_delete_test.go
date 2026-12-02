@@ -24,7 +24,7 @@ func TestLeaderDeletesLogFilesItsTableHolds(t *testing.T) {
 	now := time.Now()
 	tb.AppendAt(t, now, map[string]int64{name: 10}, topictabletest.File{Partition: name, Entries: tieredMessages(t, 0, 1, 2, 3, 4)})
 	tb.AppendAt(t, now.Add(time.Minute), map[string]int64{name: 12}, topictabletest.File{Partition: name, Entries: tieredMessages(t, 10, 11)})
-	b.topicCache[fenceTestTopic.String()] = &topicCacheEntry{conf: &mq_pb.ConfigureTopicResponse{Table: tb.Ref}, expiresAt: time.Now().Add(time.Hour)}
+	useTopicConf(f, b, &mq_pb.ConfigureTopicResponse{Table: tb.Ref})
 
 	start := time.Date(2026, 11, 30, 10, 0, 0, 0, time.UTC)
 	below := f.putLogFile(start, 0, 9, now)
@@ -70,7 +70,7 @@ func TestLeaderDeletesBelowTheMarkOfATableRolledBack(t *testing.T) {
 	now := time.Now()
 	tb.AppendAt(t, now, map[string]int64{name: 6}, topictabletest.File{Partition: name, Entries: tieredMessages(t, 0, 1, 2, 3, 4)})
 	tb.AppendAt(t, now.Add(time.Minute), map[string]int64{name: 10}, topictabletest.File{Partition: name, Entries: tieredMessages(t, 6, 7, 8, 9)})
-	b.topicCache[fenceTestTopic.String()] = &topicCacheEntry{conf: &mq_pb.ConfigureTopicResponse{Table: tb.Ref}, expiresAt: time.Now().Add(time.Hour)}
+	useTopicConf(f, b, &mq_pb.ConfigureTopicResponse{Table: tb.Ref})
 
 	start := time.Date(2026, 11, 30, 10, 0, 0, 0, time.UTC)
 	f.putLogFile(start, 0, 5, now)
@@ -87,6 +87,56 @@ func TestLeaderDeletesBelowTheMarkOfATableRolledBack(t *testing.T) {
 	}
 	if files := f.partitionFiles(); !slices.Equal(files, []string{above, newest}) {
 		t.Fatalf("files left %v, want %s kept: the table no longer holds it", files, above)
+	}
+}
+
+// useTopicConf makes conf the test topic's, cached and stored, as a delete
+// reads it from the filer.
+func useTopicConf(f *fencingFiler, b *MessageQueueBroker, conf *mq_pb.ConfigureTopicResponse) {
+	b.topicCache[fenceTestTopic.String()] = &topicCacheEntry{conf: conf, expiresAt: time.Now().Add(time.Hour)}
+	f.put(topicConfPath, topicConfEntry(conf))
+}
+
+// A rollback landing while the leader deletes, after it listed what the
+// table covered, keeps the files the table no longer holds; so does a detach.
+func TestLeaderStopsDeletingWhenTheTableMovesBack(t *testing.T) {
+	for name, move := range map[string]func(*topictabletest.Table, *fencingFiler, *MessageQueueBroker){
+		"rolled back": func(tb *topictabletest.Table, _ *fencingFiler, _ *MessageQueueBroker) { tb.RollBack(t, 1) },
+		"detached": func(_ *topictabletest.Table, f *fencingFiler, _ *MessageQueueBroker) {
+			// as a configure leaving the table saves topic.conf, under the writer's lock this delete holds
+			f.entries[topicConfPath] = topicConfEntry(&mq_pb.ConfigureTopicResponse{})
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f, b := newFencingFiler(t)
+			p, _ := newFencedPartition(t, b)
+			tf := topictabletest.StartFiler(t)
+			tb := topictabletest.NewTable(t, tf, fenceTestTopic, testRecordType)
+			b.topicTables, b.tableFilers = tb.Catalog, tf.FilerClient()
+			tableName := topictable.PartitionName(fenceTestTopic, fenceTestPartition)
+			now := time.Now()
+			tb.AppendAt(t, now, map[string]int64{tableName: 6}, topictabletest.File{Partition: tableName, Entries: tieredMessages(t, 0, 1, 2, 3, 4)})
+			tb.AppendAt(t, now.Add(time.Minute), map[string]int64{tableName: 10}, topictabletest.File{Partition: tableName, Entries: tieredMessages(t, 6, 7, 8, 9)})
+			useTopicConf(f, b, &mq_pb.ConfigureTopicResponse{Table: tb.Ref})
+
+			start := time.Date(2026, 11, 30, 10, 0, 0, 0, time.UTC)
+			f.putLogFile(start, 0, 5, now)
+			above := f.putLogFile(start.Add(time.Minute), 6, 9, now)
+			newest := f.putLogFile(start.Add(2*time.Minute), 10, 19, now)
+			moved := false
+			f.beforeApply = func() {
+				if !moved {
+					moved = true
+					move(tb, f, b)
+				}
+			}
+			if err := b.deleteTableCoveredLogs(context.Background(), fenceTestTopic, p, now.Add(time.Minute+topictable.LogDeleteGrace)); err != nil {
+				t.Fatal(err)
+			}
+			if files := f.partitionFiles(); !slices.Equal(files, []string{above, newest}) {
+				t.Fatalf("files left %v, want %s kept", files, above)
+			}
+		})
 	}
 }
 

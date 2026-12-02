@@ -15,6 +15,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/mq"
+	"github.com/seaweedfs/seaweedfs/weed/mq/logstore"
 	"github.com/seaweedfs/seaweedfs/weed/mq/topic"
 	"github.com/seaweedfs/seaweedfs/weed/mq/topictable"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
@@ -198,20 +199,32 @@ func (b *MessageQueueBroker) purgeTableCoveredLogs(ctx context.Context) {
 }
 
 // deleteTableCoveredLogs deletes p's log files below the offsets of its
-// table's snapshot LogDeleteGrace older than now, each under p's fence like a purge.
+// table's snapshot LogDeleteGrace older than now, each under p's fence like a
+// purge. It holds the table writer's lock, so the topic cannot leave the
+// table meanwhile, and reads the table and topic.conf afresh before each
+// file: a rollback since may have lowered the mark below it.
 func (b *MessageQueueBroker) deleteTableCoveredLogs(ctx context.Context, t topic.Topic, p *topic.LocalPartition, now time.Time) error {
 	fence := p.Fence
 	if fence == nil || fence.IsLost() {
 		return nil
 	}
-	view, err := b.topicTableView(ctx, t, 0)
-	if err != nil || view == nil {
-		return err
+	name := topictable.PartitionName(t, p.Partition)
+	deletableMark := func() (int64, error) {
+		view, err := b.topicTableView(ctx, t, 0)
+		if err != nil || view == nil {
+			return 0, err
+		}
+		return view.DeletableMark(name, now)
 	}
-	mark, err := view.DeletableMark(topictable.PartitionName(t, p.Partition), now)
+	mark, err := deletableMark()
 	if err != nil || mark <= 0 {
 		return err
 	}
+	held, unlock, err := b.lockTopicTable(ctx, t)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	var covered []*filer_pb.Entry
 	if err := b.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) (err error) {
 		covered, err = topictable.CoveredLogFiles(ctx, client, t, p.Partition, mark)
@@ -221,6 +234,16 @@ func (b *MessageQueueBroker) deleteTableCoveredLogs(ctx context.Context, t topic
 	}
 	partitionDir := topic.PartitionDir(t, p.Partition)
 	for _, file := range covered {
+		if !held() {
+			return fmt.Errorf("lost lock %s", topictable.LockKey(t))
+		}
+		if mark, err = deletableMark(); err != nil {
+			return err
+		}
+		if _, last, ok := logstore.LogFileOffsets(file); !ok || last >= mark {
+			glog.V(1).Infof("keep %s/%s: its table's offset is %d now", partitionDir, file.Name, mark)
+			return nil
+		}
 		mutation := &filer_pb.ObjectMutation{Type: filer_pb.ObjectMutation_DELETE, Directory: partitionDir, Name: file.Name, IsDeleteData: true}
 		if err := b.fencedTransaction(ctx, fence.Path, fenceTokenCondition(fence.Token()), uuid.NewString(), mutation); err != nil {
 			if errors.Is(err, errFenceLost) {

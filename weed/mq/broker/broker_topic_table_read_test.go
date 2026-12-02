@@ -195,7 +195,7 @@ func TestRetentionKeepsLogsATopicTableDoesNotHoldYet(t *testing.T) {
 	b.topicTables, b.tableFilers = tb.Catalog, tf.FilerClient()
 	name := topictable.PartitionName(fenceTestTopic, fenceTestPartition)
 	tb.Append(t, map[string]int64{name: 6}, topictabletest.File{Partition: name, Entries: tieredMessages(t, 2, 3, 4)})
-	b.topicCache[fenceTestTopic.String()] = &topicCacheEntry{conf: &mq_pb.ConfigureTopicResponse{Table: tb.Ref}, expiresAt: time.Now().Add(time.Hour)}
+	useTopicConf(f, b, &mq_pb.ConfigureTopicResponse{Table: tb.Ref})
 
 	now := time.Now()
 	start := time.Date(2026, 11, 30, 10, 0, 0, 0, time.UTC)
