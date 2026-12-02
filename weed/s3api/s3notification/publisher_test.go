@@ -505,6 +505,8 @@ type fakeBroker struct {
 	holdAt  int64
 	// onFetch runs as a fetch arrives
 	onFetch func()
+	// fetchErrorCode, when set, answers every fetch with that broker error, as a broker that cannot read the files does
+	fetchErrorCode int32
 }
 
 func (b *fakeBroker) ConfigureTopic(ctx context.Context, req *mq_pb.ConfigureTopicRequest) (*mq_pb.ConfigureTopicResponse, error) {

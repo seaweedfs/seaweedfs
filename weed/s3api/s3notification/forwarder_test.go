@@ -139,6 +139,9 @@ func (b *fakeBroker) FetchMessage(ctx context.Context, req *mq_pb.FetchMessageRe
 		b.failFetches--
 		return nil, status.Error(codes.Unavailable, "broker restarting")
 	}
+	if b.fetchErrorCode != 0 {
+		return &mq_pb.FetchMessageResponse{Error: "storage unavailable", ErrorCode: b.fetchErrorCode, NextOffset: req.StartOffset}, nil
+	}
 	key := fakeLogKey{req.Partition.UnixTimeNs, req.Partition.RangeStart}
 	if b.fetches == nil {
 		b.fetches = map[fakeLogKey]int{}
@@ -940,6 +943,20 @@ func TestForwarderCloseIsNotHeldByAStalledFiler(t *testing.T) {
 	if holder := s.locks.holder(ForwarderLockPrefix + "stalled"); holder != nil {
 		t.Fatal("the forwarder lock was not released")
 	}
+}
+
+// A retired range is read from any broker, so one that answers with a storage
+// error is passed over for the next.
+func TestARetiredRangeIsReadPastABrokerThatCannotReadIt(t *testing.T) {
+	s := newForwarderSetup(t)
+	s.broker.appendRecords("a1")
+	s.broker.repartition(7_000_000_123, 2)
+	s.broker.appendRecords("a2")
+	failing := startFakeBroker(t, &fakeBroker{failLookups: true, fetchErrorCode: broker.BrokerErrorStorageError})
+	f := s.forwarder(t, "gw1")
+	f.brokers = func() []string { return []string{failing.addr, s.broker.addr} }
+	f.Sync(s.registry(t, "unreadable"))
+	waitForRecords(t, s.hook, []string{"a1", "a2"})
 }
 
 // A lead that loses its lock while it fetches a batch does not send it: the

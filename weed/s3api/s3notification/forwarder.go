@@ -697,6 +697,7 @@ func (tf *targetForwarder) fetch(ctx context.Context, p *forwardPartition, next 
 		addresses = append(addresses, tf.f.brokers()...)
 	}
 	err = errors.New("partition has no leader")
+	var refused *mq_pb.FetchMessageResponse
 	tried := map[string]bool{}
 	for _, address := range addresses {
 		if address == "" || tried[address] {
@@ -717,9 +718,17 @@ func (tf *targetForwarder) fetch(ctx context.Context, p *forwardPartition, next 
 			return err
 		})
 		cancel()
+		if err == nil && p.retired.Load() && resp.ErrorCode != 0 && resp.ErrorCode != broker.BrokerErrorOffsetOutOfRange {
+			// another broker may read the files this one cannot
+			refused = resp
+			continue
+		}
 		if err == nil {
 			return resp, nil
 		}
+	}
+	if refused != nil {
+		return refused, nil
 	}
 	return nil, err
 }
