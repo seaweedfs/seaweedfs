@@ -67,7 +67,7 @@ func maintenanceJSON(t *testing.T, p *durable.DurableProvider) map[string]any {
 }
 
 func TestMaintenanceStatusRealPassAndTimeout(t *testing.T) {
-	for _, kind := range []string{"completed", "reachable", "metadata-only", "head-unread", "head-absent", "retention-only", "timeout"} {
+	for _, kind := range []string{"completed", "reachable", "metadata-only", "head-unread", "head-absent", "retention-only", "newer-pending-work", "timeout"} {
 		t.Run(kind, func(t *testing.T) {
 			timeout := kind == "timeout"
 			ctx := context.Background()
@@ -175,6 +175,22 @@ func TestMaintenanceStatusRealPassAndTimeout(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			if kind == "newer-pending-work" {
+				// Simulate bytes persisted by a future producer, not a v1.1 producer path.
+				st, e := fixture.Catalog.Store(fixture.Ref)
+				if e != nil {
+					t.Fatal(e)
+				}
+				before.Version = layout.HeadVersion1
+				before.Lists = []layout.ListCursor{{Ref: layout.ListRef{Hash: layout.Sum([]byte("future pending page")).String(), Pages: 1}, Kind: layout.ListUploadIntent, Producer: "future", Generation: 1}}
+				if e = st.UpdateHead(ctx, before.Gen, before, layout.CauseCommit); e != nil {
+					t.Fatal(e)
+				}
+				before, _, err = fixture.Catalog.ReadHead(ctx, fixture.Ref)
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
 			if !p.KickMaintenance("v1") {
 				t.Fatal("kick refused")
 			}
@@ -244,6 +260,13 @@ func TestMaintenanceStatusRealPassAndTimeout(t *testing.T) {
 					t.Fatalf("retention-only contract changed: got=%v want=%v", m, want)
 				}
 				return
+			}
+			if kind == "newer-pending-work" {
+				if last["skipReason"] != "newer_pending_work" || !reflect.DeepEqual(before.Lists, after.Lists) {
+					t.Fatalf("reserved work silently skipped or consumed: status=%v lists=%v", last, after.Lists)
+				}
+			} else if _, present := last["skipReason"]; present {
+				t.Fatalf("unexpected skip reason: %v", last)
 			}
 			expectedGen := before.Gen + 1
 			if kind == "head-unread" || kind == "head-absent" {

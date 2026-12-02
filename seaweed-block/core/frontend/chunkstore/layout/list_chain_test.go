@@ -430,6 +430,7 @@ func TestListWritesMatchExportedCensus(t *testing.T) {
 	}
 	check := func(cause HeadWriteCause, before, after Head) {
 		t.Helper()
+		assertReservedLists(t, before, after)
 		if after.Gen != before.Gen+1 {
 			t.Fatal("missing generation step")
 		}
@@ -441,6 +442,7 @@ func TestListWritesMatchExportedCensus(t *testing.T) {
 	}
 	ctx := context.Background()
 	s, c, p := chainFixture(t)
+	s.h.Lists = reservedListsFixture(t)
 	if _, err := StageListPage(ctx, s, me, "s1", p); err != nil {
 		t.Fatal(err)
 	}
@@ -463,6 +465,7 @@ func TestListWritesMatchExportedCensus(t *testing.T) {
 	}
 	check(CauseListAdvance, before, after)
 	s, c, p = deleteIntentFixture(t)
+	s.h.Lists = reservedListsFixture(t)
 	r := deleteIntentReader(t, s)
 	before = s.h.clone()
 	if _, err := StageSnapshotDeletePage(ctx, s, before.Gen, p); err != nil {

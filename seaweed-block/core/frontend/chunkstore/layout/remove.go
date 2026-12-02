@@ -40,6 +40,18 @@ type RemovalResult struct {
 	After string
 }
 
+// ListRetirementSkipReason reports opaque work that this binary must preserve.
+type ListRetirementSkipReason string
+
+const SkipNewerPendingWork ListRetirementSkipReason = "newer_pending_work"
+
+func (h Head) ListRetirementSkipReason() ListRetirementSkipReason {
+	if len(h.Lists) != 0 {
+		return SkipNewerPendingWork
+	}
+	return ""
+}
+
 // Page removes unreferenced metadata (RootDir or SegDir) or chunks (PoolDir,
 // with shard). Every name is validated before any store effect. Metadata pages
 // must be visited roots first, then segments, before chunk pages.
@@ -161,6 +173,15 @@ func (c *Cleaner) removePlanned(ctx context.Context, rels []string, kind string,
 	}
 	live := map[string]bool{}
 	if kind == ListDir {
+		// Reserved producer chains are opaque to this binary. Do not retire
+		// list metadata while any are present: absence from List is not proof
+		// of abandonment. Serving and the existing List consumer continue.
+		if h.ListRetirementSkipReason() != "" {
+			if len(rels) != 0 {
+				out.After = rels[len(rels)-1]
+			}
+			return out, nil
+		}
 		r, ok := c.os.(ListPageReader)
 		if !ok {
 			return out, errors.New("layout: list removal needs a bounded page reader")

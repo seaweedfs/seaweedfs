@@ -153,6 +153,9 @@ type Head struct {
 	// List is the single admitted list continuation. A producer must finish
 	// or settle it before publishing another; HEAD stays bounded.
 	List *ListCursor `json:",omitempty"`
+	// Lists reserves three further ProducerSeam slots. This binary preserves
+	// them but never publishes or consumes them. Empty is omitted on write.
+	Lists []ListCursor `json:",omitempty"`
 
 	Gen       uint64
 	VolumeID  VolumeID
@@ -207,6 +210,7 @@ type headDoc struct {
 	State        string             `json:"state,omitempty"`
 	CurrentBytes *uint64            `json:"current_bytes,omitempty"`
 	List         *ListCursor        `json:"list,omitempty"`
+	Lists        []ListCursor       `json:"lists,omitempty"`
 	Ext          json.RawMessage    `json:"ext,omitempty"`
 }
 
@@ -279,6 +283,23 @@ func (h Head) carriesManifestSizes() bool {
 var ErrNoNextPosition = fmt.Errorf("%w: HEAD position leaves no room for a next LSN", ErrMalformed)
 
 func (h Head) check() error {
+	if len(h.Lists) > 3 || len(h.Lists) != 0 && h.Version != HeadVersion1 {
+		return fmt.Errorf("%w: reserved lists require version 1 and at most three entries", ErrMalformed)
+	}
+	refs := make(map[ListRef]bool, len(h.Lists)+1)
+	if h.List != nil {
+		refs[h.List.Ref] = true
+	}
+	for _, c := range h.Lists {
+		if err := c.check(); err != nil {
+			return err
+		}
+		if refs[c.Ref] {
+			return fmt.Errorf("%w: repeated list reference", ErrMalformed)
+		}
+		refs[c.Ref] = true
+	}
+
 	if h.List != nil {
 		if h.Version != HeadVersion1 {
 			return fmt.Errorf("%w: legacy HEAD carries a list", ErrMalformed)
@@ -393,7 +414,7 @@ func (h Head) Encode() ([]byte, error) {
 	if err := h.check(); err != nil {
 		return nil, err
 	}
-	d := headDoc{List: h.List, Version: h.Version, VolumeID: h.VolumeID.String(), Epoch: h.Epoch, Holder: h.Holder, ClaimID: h.ClaimID, Activity: h.Activity, Position: h.Position, State: h.State, CurrentBytes: h.CurrentBytes, Ext: h.Ext}
+	d := headDoc{Lists: h.Lists, List: h.List, Version: h.Version, VolumeID: h.VolumeID.String(), Epoch: h.Epoch, Holder: h.Holder, ClaimID: h.ClaimID, Activity: h.Activity, Position: h.Position, State: h.State, CurrentBytes: h.CurrentBytes, Ext: h.Ext}
 	if h.Current != nil {
 		d.Current = h.Current.String()
 	}
@@ -452,14 +473,14 @@ func DecodeHead(b []byte, gen uint64, volume VolumeID) (Head, error) {
 	if err := dec.Decode(&d); err != nil {
 		return Head{}, fmt.Errorf("%w: HEAD: %v", ErrMalformed, err)
 	}
-	if d.Version == 0 && (d.List != nil || d.CurrentBytes != nil || d.Ext != nil || snapshotsSized(d.Snapshots)) {
+	if d.Version == 0 && (d.Lists != nil || d.List != nil || d.CurrentBytes != nil || d.Ext != nil || snapshotsSized(d.Snapshots)) {
 		return Head{}, fmt.Errorf("%w: HEAD of the v1.0 format carries v1.1 fields", ErrMalformed)
 	}
 	vid, err := ParseVolumeID(d.VolumeID)
 	if err != nil {
 		return Head{}, err
 	}
-	h := Head{List: d.List, Gen: gen, VolumeID: vid, Epoch: d.Epoch, Holder: d.Holder, ClaimID: d.ClaimID, Activity: d.Activity, Position: d.Position, State: d.State, CurrentBytes: d.CurrentBytes, Version: d.Version, Ext: d.Ext}
+	h := Head{Lists: d.Lists, List: d.List, Gen: gen, VolumeID: vid, Epoch: d.Epoch, Holder: d.Holder, ClaimID: d.ClaimID, Activity: d.Activity, Position: d.Position, State: d.State, CurrentBytes: d.CurrentBytes, Version: d.Version, Ext: d.Ext}
 	if d.Current != "" {
 		rn, err := ParseRootName(d.Current)
 		if err != nil {
@@ -579,6 +600,12 @@ func (h Head) clone() Head {
 	c := h
 	if h.List != nil {
 		c.List = h.List.clone()
+	}
+	if h.Lists != nil {
+		c.Lists = make([]ListCursor, len(h.Lists))
+		for i, cursor := range h.Lists {
+			c.Lists[i] = *cursor.clone()
+		}
 	}
 	if h.Current != nil {
 		rn := *h.Current
