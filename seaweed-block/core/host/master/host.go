@@ -163,6 +163,9 @@ type Host struct {
 	// kept; the finalize refuses them until a later write succeeds.
 	readsKeepMu sync.Mutex
 	readsUnkept map[string]bool
+	// testAfterReadsSettle runs after a level is settled, before it is
+	// written (under readsKeepMu). Tests only.
+	testAfterReadsSettle func()
 	// testGrantWaitsRead, when a test sets it, runs after a status snapshot
 	// has read its placements, still holding grantWaitMu.
 	testGrantWaitsRead func()

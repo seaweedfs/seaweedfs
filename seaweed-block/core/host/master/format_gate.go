@@ -484,6 +484,9 @@ func (h *Host) recordReadsLevel(server string) error {
 	if !ok || h.lifecycle == nil {
 		return nil
 	}
+	if hook := h.testAfterReadsSettle; hook != nil {
+		hook()
+	}
 	if _, err := h.lifecycle.Nodes.RecordReadsLevel(server, level); err != nil {
 		if h.readsUnkept == nil {
 			h.readsUnkept = map[string]bool{}
