@@ -585,3 +585,18 @@ func TestReloadStaticConfigWithoutIdentitiesKeepsDynamic(t *testing.T) {
 		}
 	}
 }
+
+func TestIdentitiesFileKMSErrorsAreReported(t *testing.T) {
+	iam := &IdentityAccessManagement{}
+	for content, wantErr := range map[string]bool{
+		`{"identities":[]}`:                      false,
+		`not json`:                               false,
+		`{"kms":{"default_provider":true}}`:      true,
+		`{"kms":{"providers":"vault"}}`:          true,
+		`{"kms":{"default_provider":"missing"}}`: true,
+	} {
+		if err := iam.initializeKMSFromConfig([]byte(content)); (err != nil) != wantErr {
+			t.Errorf("%s: got %v, want an error %v", content, err, wantErr)
+		}
+	}
+}
