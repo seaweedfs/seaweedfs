@@ -338,7 +338,9 @@ func createWALStoreV3Configured(path string, numBlocks, blockSize uint32, walSiz
 	if err != nil {
 		return nil, err
 	}
-	if _, err := s.Recover(); err != nil {
+	// The create's own recovery (its WAL fence) is startup work too: it
+	// reports through the same observer as the open's.
+	if _, err := s.RecoverContext(WithRecoveryProgress(context.Background(), opts.RecoveryProgress)); err != nil {
 		_ = s.Close()
 		return nil, err
 	}
