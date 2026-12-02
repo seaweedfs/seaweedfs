@@ -125,7 +125,8 @@ func deleteFailedCopyChunk(assignResult *filer_pb.AssignVolumeResponse, lookupJw
 			}
 		}
 		if err != nil {
-			glog.V(1).Infof("copy cleanup: delete failed chunk %s from %s: %v", assignResult.FileId, host, err)
+			// a read cut off after the answer began still has its status
+			glog.V(1).Infof("copy cleanup: delete failed chunk %s from %s: status %d: %s: %v", assignResult.FileId, host, status, body, err)
 			continue
 		}
 		switch status {
