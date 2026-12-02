@@ -250,14 +250,14 @@ func TestWriteAndSetstatRefuseProtectedEntries(t *testing.T) {
 			}
 			t.Fatalf("overwrite of %s: got %v, want os.ErrPermission", p, err)
 		}
-		if err := fs.setFileStatWithRequest("/buckets"+p, sftp.NewRequest("Setstat", p)); !errors.Is(err, os.ErrPermission) {
+		if err := fs.setFileStat("/buckets"+p, sftp.FileAttrFlags{}, &sftp.FileStat{}); !errors.Is(err, os.ErrPermission) {
 			t.Fatalf("setstat of %s: got %v, want os.ErrPermission", p, err)
 		}
 	}
 	if fake.updates != 0 {
 		t.Fatalf("setstat of a protected entry reached the filer")
 	}
-	if err := fs.setFileStatWithRequest("/buckets/b/unlocked", sftp.NewRequest("Setstat", "/b/unlocked")); err != nil {
+	if err := fs.setFileStat("/buckets/b/unlocked", sftp.FileAttrFlags{}, &sftp.FileStat{}); err != nil {
 		t.Fatalf("setstat of an unprotected entry: %v", err)
 	}
 	if _, ok := fake.lastUpdate.ExpectedExtended[s3_constants.ExtLegalHoldKey]; !ok {

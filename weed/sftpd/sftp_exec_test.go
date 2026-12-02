@@ -192,7 +192,7 @@ func TestSetstatSizeClearsMd5(t *testing.T) {
 		req := sftp.NewRequest("Setstat", "/b/f")
 		req.Flags = 1 // SSH_FILEXFER_ATTR_SIZE
 		req.Attrs = binary.BigEndian.AppendUint64(nil, size)
-		if err := fs.setFileStatWithRequest("/buckets/b/f", req); err != nil {
+		if err := fs.setFileStat("/buckets/b/f", req.AttrFlags(), req.Attributes()); err != nil {
 			t.Fatalf("setstat size %d: %v", size, err)
 		}
 		got := fake.lastUpdate.Entry.Attributes

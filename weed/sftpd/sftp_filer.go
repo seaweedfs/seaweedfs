@@ -127,7 +127,12 @@ func (fs *SftpServer) dispatchCmd(r *sftp.Request) error {
 	case "Rmdir":
 		return fs.removeDir(absPath)
 	case "Setstat":
-		return fs.setFileStatWithRequest(absPath, r)
+		if w := fs.openUpload(absPath); w != nil {
+			if handled, err := w.setStat(r.AttrFlags(), r.Attributes()); handled {
+				return err
+			}
+		}
+		return fs.setFileStat(absPath, r.AttrFlags(), r.Attributes())
 	default:
 		return fmt.Errorf("unsupported: %s", r.Method)
 	}
@@ -179,8 +184,8 @@ func (fs *SftpServer) newFileWriter(r *sftp.Request) (io.WriterAt, error) {
 		}
 	}
 
-	return &SeaweedSftpFileWriter{
-		fs:          *fs,
+	w := &SeaweedSftpFileWriter{
+		fs:          fs,
 		req:         r,
 		absPath:     absPath,
 		tmpFile:     tmpFile,
@@ -188,7 +193,9 @@ func (fs *SftpServer) newFileWriter(r *sftp.Request) (io.WriterAt, error) {
 		uid:         fs.user.Uid,
 		gid:         fs.user.Gid,
 		offset:      0,
-	}, nil
+	}
+	fs.trackUpload(w)
+	return w, nil
 }
 
 // checkWritable refuses an upload onto a directory, which the filer would
@@ -458,7 +465,7 @@ func (fs *SftpServer) checkRenameKeepsAcl(absPath, absTarget string) error {
 	return nil
 }
 
-func (fs *SftpServer) setFileStatWithRequest(absPath string, r *sftp.Request) error {
+func (fs *SftpServer) setFileStat(absPath string, flags sftp.FileAttrFlags, attrs *sftp.FileStat) error {
 	if err := fs.checkFilePermission(absPath, "write"); err != nil {
 		return err
 	}
@@ -471,18 +478,18 @@ func (fs *SftpServer) setFileStatWithRequest(absPath string, r *sftp.Request) er
 	}
 	dir, _ := util.FullPath(absPath).DirAndName()
 	// apply attrs
-	if r.AttrFlags().Permissions {
-		entry.Attributes.FileMode = uint32(r.Attributes().FileMode())
+	if flags.Permissions {
+		entry.Attributes.FileMode = uint32(attrs.FileMode())
 	}
-	if r.AttrFlags().UidGid {
-		entry.Attributes.Uid = uint32(r.Attributes().UID)
-		entry.Attributes.Gid = uint32(r.Attributes().GID)
+	if flags.UidGid {
+		entry.Attributes.Uid = uint32(attrs.UID)
+		entry.Attributes.Gid = uint32(attrs.GID)
 	}
-	if r.AttrFlags().Acmodtime {
-		entry.Attributes.Mtime = int64(r.Attributes().Mtime)
+	if flags.Acmodtime {
+		entry.Attributes.Mtime = int64(attrs.Mtime)
 	}
-	if r.AttrFlags().Size {
-		if size := uint64(r.Attributes().Size); size != entry.Attributes.FileSize {
+	if flags.Size {
+		if size := uint64(attrs.Size); size != entry.Attributes.FileSize {
 			entry.Attributes.FileSize = size
 			// the stored MD5 described the old content
 			entry.Attributes.Md5 = nil

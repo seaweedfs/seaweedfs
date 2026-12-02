@@ -3,6 +3,7 @@ package sftpd
 import (
 	"context"
 	"crypto/rand"
+	"encoding/binary"
 	"encoding/hex"
 	"fmt"
 	"io"
@@ -10,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path"
 	"strings"
 	"testing"
 	"time"
@@ -318,5 +320,58 @@ func TestUploadFileMode(t *testing.T) {
 				t.Errorf("mode = %q, want %q", gotMode, tt.want)
 			}
 		})
+	}
+}
+
+// An fsetstat on an upload's handle, as "put -p" sends before closing, finds
+// no entry yet: it has to wait for the upload and apply then.
+func TestSetstatOnBufferingUpload(t *testing.T) {
+	fs, fake := newLockTestServer(t, map[string]*filer_pb.Entry{
+		"/buckets/plain": {Name: "plain", IsDirectory: true},
+	})
+	var gotMode, gotBody string
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		gotMode, gotBody = r.URL.Query().Get("mode"), string(body)
+		fake.mu.Lock()
+		fake.entries[r.URL.Path] = &filer_pb.Entry{Name: path.Base(r.URL.Path), Attributes: &filer_pb.FuseAttributes{FileMode: 0644, FileSize: uint64(len(body))}}
+		fake.mu.Unlock()
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	t.Cleanup(ts.Close)
+	_, grpcPort, _ := net.SplitHostPort(fs.filerAddr.ToGrpcAddress())
+	fs.filerAddr = pb.ServerAddress(strings.TrimPrefix(ts.URL, "http://") + "." + grpcPort)
+
+	open := sftp.NewRequest("Put", "/plain/new")
+	open.Flags = 0x1a // write, create, truncate
+	w, err := fs.newFileWriter(open)
+	if err != nil {
+		t.Fatalf("newFileWriter: %v", err)
+	}
+	if _, err := w.WriteAt([]byte("hello world"), 0); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	const mtime = 1700000000
+	setstat := sftp.NewRequest("Setstat", "/plain/new")
+	setstat.Flags = 0x1 | 0x4 | 0x8 // size, permissions, times
+	setstat.Attrs = binary.BigEndian.AppendUint64(nil, 5)
+	setstat.Attrs = binary.BigEndian.AppendUint32(setstat.Attrs, 0100600)
+	setstat.Attrs = binary.BigEndian.AppendUint32(setstat.Attrs, mtime)
+	setstat.Attrs = binary.BigEndian.AppendUint32(setstat.Attrs, mtime)
+	if err := fs.dispatchCmd(setstat); err != nil {
+		t.Fatalf("setstat before close: %v", err)
+	}
+	if err := w.(io.Closer).Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	if gotMode != "600" || gotBody != "hello" {
+		t.Errorf("uploaded mode %q body %q, want 600 and the body cut to 5 bytes", gotMode, gotBody)
+	}
+	got := fake.lastUpdate.GetEntry().GetAttributes()
+	if got.GetMtime() != mtime || os.FileMode(got.GetFileMode()).Perm() != 0600 {
+		t.Errorf("stored mtime %d mode %o, want %d and 600", got.GetMtime(), got.GetFileMode(), mtime)
+	}
+	if fs.openUpload("/buckets/plain/new") != nil {
+		t.Error("closed upload is still tracked")
 	}
 }
