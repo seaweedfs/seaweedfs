@@ -21,6 +21,7 @@ type DefaultStorageClassConfiguration struct {
 }
 
 // validBucketDefaultStorageClass lists the classes AWS accepts as a bucket default.
+// Like the per-object header, the class is stored as a label and does not change placement.
 func validBucketDefaultStorageClass(sc string) bool {
 	return sc == "STANDARD" || sc == "INTELLIGENT_TIERING"
 }
