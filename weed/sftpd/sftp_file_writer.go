@@ -4,6 +4,7 @@ package sftpd
 import (
 	"io"
 	"os"
+	"slices"
 	"sync"
 	"time"
 
@@ -70,23 +71,31 @@ func (fs *SftpServer) trackUpload(w *SeaweedSftpFileWriter) {
 	fs.uploadsMu.Lock()
 	defer fs.uploadsMu.Unlock()
 	if fs.uploads == nil {
-		fs.uploads = make(map[string]*SeaweedSftpFileWriter)
+		fs.uploads = make(map[string][]*SeaweedSftpFileWriter)
 	}
-	fs.uploads[w.absPath] = w
+	fs.uploads[w.absPath] = append(fs.uploads[w.absPath], w)
 }
 
 func (fs *SftpServer) untrackUpload(w *SeaweedSftpFileWriter) {
 	fs.uploadsMu.Lock()
 	defer fs.uploadsMu.Unlock()
-	if fs.uploads[w.absPath] == w {
+	open := slices.DeleteFunc(fs.uploads[w.absPath], func(o *SeaweedSftpFileWriter) bool { return o == w })
+	if len(open) == 0 {
 		delete(fs.uploads, w.absPath)
+	} else {
+		fs.uploads[w.absPath] = open
 	}
 }
 
+// openUpload returns the upload open on absPath. A setstat names only the
+// path, so with several uploads open there it cannot tell which one it is for.
 func (fs *SftpServer) openUpload(absPath string) *SeaweedSftpFileWriter {
 	fs.uploadsMu.Lock()
 	defer fs.uploadsMu.Unlock()
-	return fs.uploads[absPath]
+	if open := fs.uploads[absPath]; len(open) == 1 {
+		return open[0]
+	}
+	return nil
 }
 
 // setStat takes an fsetstat on the handle of a buffering upload, whose entry

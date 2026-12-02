@@ -379,3 +379,29 @@ func TestSetstatOnBufferingUpload(t *testing.T) {
 		t.Error("closed upload is still tracked")
 	}
 }
+
+// A setstat names only the path, so it can't pick between two uploads open
+// on the same one and goes to the stored entry instead.
+func TestSetstatWithTwoUploadsOnOnePath(t *testing.T) {
+	fs, _ := newLockTestServer(t, map[string]*filer_pb.Entry{
+		"/buckets/plain": {Name: "plain", IsDirectory: true},
+	})
+	open := func() io.WriteCloser {
+		req := sftp.NewRequest("Put", "/plain/new")
+		req.Flags = 0x1a // write, create, truncate
+		w, err := fs.newFileWriter(req)
+		if err != nil {
+			t.Fatalf("newFileWriter: %v", err)
+		}
+		return w.(io.WriteCloser)
+	}
+	first, second := open(), open()
+	if fs.openUpload("/buckets/plain/new") != nil {
+		t.Fatal("setstat routed to one of two open uploads")
+	}
+	_ = second.Close()
+	if got := fs.openUpload("/buckets/plain/new"); got != first {
+		t.Fatalf("open upload = %p, want the remaining one %p", got, first)
+	}
+	_ = first.Close()
+}

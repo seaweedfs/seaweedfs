@@ -32,7 +32,7 @@ type SftpServer struct {
 	bucketsDir               string
 
 	uploadsMu sync.Mutex
-	uploads   map[string]*SeaweedSftpFileWriter
+	uploads   map[string][]*SeaweedSftpFileWriter
 }
 
 // NewSftpServer constructs the server.
