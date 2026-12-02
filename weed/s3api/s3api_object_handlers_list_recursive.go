@@ -174,6 +174,7 @@ func (p *recursiveListPage) done() bool { return p.truncated }
 // add takes the next entry in path order.
 func (p *recursiveListPage) add(dir string, entry *filer_pb.Entry) error {
 	key := strings.TrimPrefix(dir+"/"+entry.Name, p.bucketPrefix)
+	p.flush(key)
 	for _, part := range strings.Split(key, "/")[:strings.Count(key, "/")] {
 		if part == s3_constants.MultipartUploadsFolder {
 			return nil
@@ -183,7 +184,7 @@ func (p *recursiveListPage) add(dir string, entry *filer_pb.Entry) error {
 		}
 	}
 	if !entry.IsDirectory {
-		p.emit(key, dir, entry, false)
+		p.append(key, dir, entry, false)
 		return nil
 	}
 	switch {
@@ -191,7 +192,7 @@ func (p *recursiveListPage) add(dir string, entry *filer_pb.Entry) error {
 	case strings.HasSuffix(entry.Name, s3_constants.VersionsFolder):
 		return errRecursiveListFallback
 	case entry.IsPrefixObject():
-		p.emit(key, dir, entry, false)
+		p.append(key, dir, entry, false)
 	case entry.IsDirectoryKeyObject():
 		if dirKey := key + "/"; dirKey > strings.TrimLeft(p.req.marker, "/") {
 			i := sort.Search(len(p.waiting), func(i int) bool { return p.waiting[i].key >= dirKey })
@@ -203,14 +204,14 @@ func (p *recursiveListPage) add(dir string, entry *filer_pb.Entry) error {
 	return nil
 }
 
-// emit lists a key after the directory keys that sort before it.
-func (p *recursiveListPage) emit(key, dir string, entry *filer_pb.Entry, isDirectory bool) {
+// flush lists the waiting directory keys that sort before key; every entry
+// after key's row sorts after key too.
+func (p *recursiveListPage) flush(key string) {
 	for len(p.waiting) > 0 && p.waiting[0].key < key && !p.truncated {
 		w := p.waiting[0]
 		p.waiting = p.waiting[1:]
 		p.append(w.key, w.dir, w.entry, true)
 	}
-	p.append(key, dir, entry, isDirectory)
 }
 
 func (p *recursiveListPage) append(key, dir string, entry *filer_pb.Entry, isDirectory bool) {

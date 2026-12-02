@@ -180,6 +180,28 @@ func TestRecursiveListingMatchesTheWalk(t *testing.T) {
 		s3a.recursiveListDeclined.Delete("test")
 	})
 
+	t.Run("folder objects without children fill a page in one read", func(t *testing.T) {
+		var dirs []string
+		for i := 0; i < 3000; i++ {
+			dirs = append(dirs, fmt.Sprintf("f%04d", i))
+		}
+		tree := filerTreeOf("/buckets/test", nil, dirs)
+		for _, e := range tree["/buckets/test"] {
+			e.Attributes.Mime = s3_constants.FolderMimeType
+		}
+		filer.entriesByDir = tree
+		defer func() { filer.entriesByDir = recursiveListingTree() }()
+		for _, marker := range []string{"", "f1500/"} {
+			for _, maxKeys := range []uint16{1, 3} {
+				want := list(t, false, "", marker, maxKeys)
+				before := filer.recursiveCalls.Load()
+				got := list(t, true, "", marker, maxKeys)
+				require.Equal(t, want, got, "marker %q max %d", marker, maxKeys)
+				require.Equal(t, int32(1), filer.recursiveCalls.Load()-before, "marker %q max %d", marker, maxKeys)
+			}
+		}
+	})
+
 	t.Run("upload parts are stepped over, not read", func(t *testing.T) {
 		keys := []string{".uploads0", ".uploads1/x", ".uploads-/y", "b"}
 		for i := 0; i < 3000; i++ {
