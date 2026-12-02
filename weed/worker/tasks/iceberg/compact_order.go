@@ -104,7 +104,8 @@ func (o *compactionOrder) coversEntries(entries []iceberg.ManifestEntry) bool {
 	return true
 }
 
-// constantOver reports whether every entry bounds the column to one same value.
+// constantOver reports whether every entry bounds the column to one same
+// value and records it holding no null or NaN, which bounds leave out.
 func (o *compactionOrder) constantOver(entries []iceberg.ManifestEntry) bool {
 	var first []byte
 	for i, entry := range entries {
@@ -112,6 +113,18 @@ func (o *compactionOrder) constantOver(entries []iceberg.ManifestEntry) bool {
 		lower, upper := df.LowerBoundValues()[o.fieldID], df.UpperBoundValues()[o.fieldID]
 		if lower == nil || !bytes.Equal(lower, upper) {
 			return false
+		}
+		if nulls, ok := df.NullValueCounts()[o.fieldID]; !ok || nulls > 0 {
+			return false
+		}
+		if nans, ok := df.NaNValueCounts()[o.fieldID]; ok && nans > 0 {
+			return false
+		}
+		switch o.typ.(type) {
+		case iceberg.Float32Type, iceberg.Float64Type:
+			if _, ok := df.NaNValueCounts()[o.fieldID]; !ok {
+				return false
+			}
 		}
 		if i == 0 {
 			first = lower

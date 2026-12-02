@@ -483,6 +483,7 @@ func TestResolveCompactionOrderSkipsConstantSortField(t *testing.T) {
 		t.Fatalf("create metadata: %v", err)
 	}
 	snap := int64(1)
+	nulls := int64(0)
 	entry := func(name, partition string, lower, upper int64) iceberg.ManifestEntry {
 		b, err := iceberg.NewDataFileBuilder(*iceberg.UnpartitionedSpec, iceberg.EntryContentData, "s3://b/topic/data/"+name, iceberg.ParquetFile, map[int]any{}, nil, nil, 1, 100)
 		if err != nil {
@@ -492,6 +493,7 @@ func TestResolveCompactionOrderSkipsConstantSortField(t *testing.T) {
 		lo, _ := iceberg.Int64Literal(lower).MarshalBinary()
 		hi, _ := iceberg.Int64Literal(upper).MarshalBinary()
 		b.LowerBoundValues(map[int][]byte{1: p, 2: lo}).UpperBoundValues(map[int][]byte{1: p, 2: hi})
+		b.NullValueCounts(map[int]int64{1: nulls, 2: 0})
 		return iceberg.NewManifestEntry(iceberg.EntryStatusADDED, &snap, nil, nil, b.Build())
 	}
 
@@ -510,5 +512,13 @@ func TestResolveCompactionOrderSkipsConstantSortField(t *testing.T) {
 	mixed := []iceberg.ManifestEntry{entry("x.parquet", "p1", 0, 9), entry("y.parquet", "p0", 10, 19)}
 	if order := resolveCompactionOrder(meta, mixed); order == nil || order.fieldID != 1 {
 		t.Fatalf("order %+v, want _partition (field 1) where it differs between files", order)
+	}
+
+	// bounds leave nulls out: equal bounds over a column with nulls do not make it constant
+	withNulls := []iceberg.ManifestEntry{entry("m.parquet", "p0", 0, 9)}
+	nulls = 3
+	withNulls = append(withNulls, entry("n.parquet", "p0", 10, 19))
+	if order := resolveCompactionOrder(meta, withNulls); order == nil || order.fieldID != 1 {
+		t.Fatalf("order %+v, want _partition (field 1), which holds nulls besides its one value", order)
 	}
 }
