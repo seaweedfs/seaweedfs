@@ -27,6 +27,7 @@ import (
 // migration tool or restore into a newly created volume. BASE mutations use
 // install handles; raw extent writes and frontier jumps remain refused.
 type walStoreV3State struct {
+	lastFence *fenceRecordV3 // the last completed fence in this open (recovery only)
 	// layoutFresh mirrors the descriptor's layout identity: set while the
 	// local root is fresh, when no guest write may be acknowledged.
 	layoutFresh       atomic.Bool
@@ -190,6 +191,24 @@ func probeWALStoreV3At(r io.ReaderAt) error {
 // (it proves the schedule resurrects without the fence). Never set outside
 // tests.
 var testSkipFenceOnRecoverV3 bool
+
+// punchHoleFn is punchHole; tests replace it to force the zero-write path.
+var punchHoleFn = punchHole
+
+// errFencePunchUnsupported is a hole punch the platform cannot do: the
+// fence writes zeros instead.
+var errFencePunchUnsupported = errors.New("storage: hole punching unsupported")
+
+// fenceRecordV3 is the last completed fence: its range key, and the writer
+// and that writer's WAL write count when it completed. A fence with the same
+// key, the same writer and no WAL write since would change no byte.
+type fenceRecordV3 struct {
+	nonce             [16]byte
+	E, floor, walSize uint64
+	walOffset         uint64
+	writer            *walWriterV3
+	writesAtFence     uint64
+}
 
 // FormatV3 reports whether the store uses the v3 format.
 func (s *WALStore) FormatV3() bool { return s.v3 != nil }
@@ -773,10 +792,46 @@ func (s *WALStore) fenceV3(E, floor, walSize uint64, sameNonce bool, walOffset u
 	if len(ranges) == 0 || testSkipFenceOnRecoverV3 {
 		return nil
 	}
-	return s.syncFile(func() error {
+	v := s.v3
+	rec := fenceRecordV3{nonce: v.pub.current().Nonce, E: E, floor: floor, walSize: walSize, walOffset: walOffset, writer: v.w}
+	if last := v.lastFence; last != nil && rec.writer != nil && last.writer == rec.writer &&
+		last.nonce == rec.nonce && last.E == E && last.floor == floor && last.walSize == walSize && last.walOffset == walOffset &&
+		rec.writer.writeCountV3() == last.writesAtFence {
+		// The same range was fenced and fsynced in this open, and nothing has
+		// written the WAL region since: the fence would change no byte (a new
+		// volume's second recovery).
+		s.fenceSkips.Add(1)
+		return nil
+	}
+	if rec.writer != nil {
+		rec.writesAtFence = rec.writer.writeCountV3()
+	}
+	mode, err := configuredAllocationMode()
+	if err != nil {
+		return err
+	}
+	punch := mode == "sparse" // a prezeroed store stays allocated: zero writes
+	var punched, zeroed uint64
+	err = s.syncFile(func() error {
 		const chunk = 64 * 1024
-		zero := make([]byte, chunk)
+		var zero []byte
 		for _, r := range ranges {
+			if punch {
+				perr := punchHoleFn(s.fd, int64(walOffset+r.Off), int64(r.Len))
+				if perr == nil {
+					punched += r.Len
+					continue
+				}
+				if !punchUnsupported(perr) {
+					perr = fmt.Errorf("storage: v3 drop fence: %w", perr)
+					s.latchV3(perr)
+					return perr
+				}
+				punch = false // the filesystem cannot punch: zeros from here on
+			}
+			if zero == nil {
+				zero = make([]byte, chunk)
+			}
 			for done := uint64(0); done < r.Len; {
 				n := min(r.Len-done, chunk)
 				if _, err := s.fd.WriteAt(zero[:n], int64(walOffset+r.Off+done)); err != nil {
@@ -786,9 +841,18 @@ func (s *WALStore) fenceV3(E, floor, walSize uint64, sameNonce bool, walOffset u
 				}
 				done += n
 			}
+			zeroed += r.Len
 		}
 		return nil
 	}, s.fd.Sync)
+	if err != nil {
+		return err
+	}
+	// The fence counts only after its fsync.
+	s.fencePunchedBytes.Add(punched)
+	s.fenceZeroBytes.Add(zeroed)
+	v.lastFence = &rec
+	return nil
 }
 
 // appendWriteV3 is the v3 body of Write's append, under s.mu. DurableLSN is

@@ -90,6 +90,9 @@ type WALStore struct {
 	lastStop                atomic.Pointer[StoreStopPhases]
 	closedCheckpoint        atomic.Pointer[MapCheckpointPhases]
 	ckpt                    checkpointSteps // the flusher checkpoint's per-step timing
+	fencePunchedBytes       atomic.Uint64   // WAL fence bytes deallocated (hole punch), counted after the fsync
+	fenceZeroBytes          atomic.Uint64   // WAL fence bytes written as zeros, counted after the fsync
+	fenceSkips              atomic.Uint64   // fences skipped: the same range was fenced in this open with no WAL write since
 	testDestructiveSnapshot func()          // nil scheduling control, before any capture lock
 	testCloseSnapshot       func()          // nil in production; called without captureMu
 
