@@ -30,9 +30,16 @@ import (
 //   - subtractive: only terminal outcomes (success / not-found / permanent)
 //     remove it; retryable failures keep it,
 //   - snapshotted when it changes, on a timer, and on Shutdown, so a crash
-//     loses only ids queued in the last in-flight write — recovery re-enqueues
+//     loses only ids queued since the last write — recovery re-enqueues
 //     the whole pending set and the idempotent volume delete absorbs anything
 //     that actually completed before the crash.
+//
+// A snapshot rewrites the whole pending set, so its writes are paced to a byte
+// budget (filer.deleteQueue.persistBytesPerSecond): the first change after a
+// quiet spell is written at once, and the changes that follow wait for one
+// snapshot that carries them all. Without the pacing every queued and every
+// finished delete rewrites the set, and a filer holding a backlog of deletes it
+// cannot finish yet pays for all of it each time.
 //
 // Stores that cap value size (FoundationDB at 100KB) get the set split into
 // part keys when one value would exceed deletionLedgerPartSize. Multipart
@@ -60,9 +67,20 @@ const (
 	// reject anything larger, which would strand a big backlog in memory only.
 	deletionLedgerPartSize = 64 * 1024
 
-	// Defaults; all three overridable via viper (filer.deleteQueue.*).
+	// Defaults; all overridable via viper (filer.deleteQueue.*).
 	defaultDeletionPersistInterval = 10 * time.Second
 	defaultDeletionRecoveryGrace   = 30 * time.Second
+
+	// defaultDeletionPersistBytesPerSecond is what the ledger may write to the
+	// store over time. A snapshot of a thousand pending ids is about 30KB: at
+	// this budget two of them a second, where every queued and every finished
+	// delete used to cause one.
+	defaultDeletionPersistBytesPerSecond = 64 * 1024
+
+	// deletionLedgerSnapshotOverhead is charged to the budget for every
+	// snapshot on top of its bytes, for the store requests a snapshot makes
+	// whatever its size. It bounds the snapshots of a small ledger.
+	deletionLedgerSnapshotOverhead = 4 * 1024
 )
 
 // deletionPersistEnabled reports whether ledger persistence is on.
@@ -82,6 +100,30 @@ func deletionPersistInterval() time.Duration {
 		return defaultDeletionPersistInterval
 	}
 	return d
+}
+
+// deletionPersistBytesPerSecond is the ledger's write budget; zero or less
+// turns the pacing off.
+func deletionPersistBytesPerSecond() int {
+	v := util.GetViper()
+	v.SetDefault("filer.deleteQueue.persistBytesPerSecond", defaultDeletionPersistBytesPerSecond)
+	return v.GetInt("filer.deleteQueue.persistBytesPerSecond")
+}
+
+// deletionLedgerPause is how long the snapshotter waits after a snapshot of
+// wrote bytes so the ledger stays within its budget. It never exceeds the
+// periodic snapshot interval: a ledger too large for the budget is still
+// written that often.
+func deletionLedgerPause(wrote int) time.Duration {
+	budget := deletionPersistBytesPerSecond()
+	if wrote <= 0 || budget <= 0 {
+		return 0
+	}
+	pause := time.Duration(wrote+deletionLedgerSnapshotOverhead) * time.Second / time.Duration(budget)
+	if interval := deletionPersistInterval(); pause > interval {
+		pause = interval
+	}
+	return pause
 }
 
 func deletionRecoveryGrace() time.Duration {
@@ -120,8 +162,9 @@ func deletionLedgerGenPartKey(key string, gen, part int) []byte {
 
 // startDeletionLedgerSnapshotter periodically flushes the pending deletion set
 // to durable storage. It also wakes on deletionLedgerFlush so a queued id is
-// persisted within milliseconds instead of a full interval. Started from
-// SetStore only after the ledger read succeeded.
+// persisted within milliseconds instead of a full interval, and then pauses
+// for what that snapshot cost: the changes made meanwhile go into the next
+// one. Started from SetStore only after the ledger read succeeded.
 func (f *Filer) startDeletionLedgerSnapshotter() {
 	go func() {
 		ticker := time.NewTicker(deletionPersistInterval())
@@ -140,7 +183,15 @@ func (f *Filer) startDeletionLedgerSnapshotter() {
 				return
 			default:
 			}
-			f.snapshotDeletionLedger()
+			if pause := deletionLedgerPause(f.snapshotDeletionLedger()); pause > 0 {
+				timer := time.NewTimer(pause)
+				select {
+				case <-f.deletionQuit:
+					timer.Stop()
+					return
+				case <-timer.C:
+				}
+			}
 		}
 	}()
 }
@@ -285,8 +336,9 @@ func (f *Filer) forgetDeletionEpoch(fileId string, epoch uint64) bool {
 // snapshotDeletionLedger serialises the current pending set to the store.
 // Only writes when something changed since the last snapshot to keep KV churn low.
 // Writes serialize on deletionSnapshotLock so a snapshot in flight when Shutdown
-// starts cannot overwrite the final one with an older copy.
-func (f *Filer) snapshotDeletionLedger() {
+// starts cannot overwrite the final one with an older copy. It returns the
+// bytes of the set it wrote, zero when it wrote none.
+func (f *Filer) snapshotDeletionLedger() (wrote int) {
 	if !deletionPersistEnabled() || f.Store == nil {
 		return
 	}
@@ -322,14 +374,16 @@ func (f *Filer) snapshotDeletionLedger() {
 	f.deletionLedgerDirty = false
 	f.deletionLedgerLock.Unlock()
 
-	if err := f.writeDeletionLedger(ids, fsyncIds); err != nil {
+	wrote, err := f.writeDeletionLedger(ids, fsyncIds)
+	if err != nil {
 		glog.Warningf("failed to persist deletion ledger (%d ids): %v", len(ids), err)
 		f.deletionLedgerLock.Lock()
 		f.deletionLedgerDirty = true
 		f.deletionLedgerLock.Unlock()
-		return
+		return wrote
 	}
 	glog.V(3).Infof("persisted deletion ledger: %d pending deletions", len(ids))
+	return wrote
 }
 
 // tryUnblockDeletionLedger retries the ledger reload that originally failed.
@@ -346,8 +400,8 @@ func (f *Filer) tryUnblockDeletionLedger() bool {
 // only then the manifest, so a crash or failed write leaves the previously
 // published generation readable. Orphaned parts are retried on the next write.
 // fsyncIds go into the trailing fsyncParts parts of a manifest, which older
-// filers read as plain ids.
-func (f *Filer) writeDeletionLedger(ids, fsyncIds []string) error {
+// filers read as plain ids. It returns the bytes of the values it wrote.
+func (f *Filer) writeDeletionLedger(ids, fsyncIds []string) (wrote int, err error) {
 	ctx := context.Background()
 	key := f.deletionLedgerKey()
 
@@ -392,50 +446,53 @@ func (f *Filer) writeDeletionLedger(ids, fsyncIds []string) error {
 			continue
 		}
 		if err := add(id); err != nil {
-			return err
+			return 0, err
 		}
 	}
 	if len(batch) > 0 || (len(parts) == 0 && len(fsyncSet) == 0) {
 		if err := flush(); err != nil {
-			return err
+			return 0, err
 		}
 	}
 	plainParts := len(parts)
 	for id := range fsyncSet {
 		if err := add(id); err != nil {
-			return err
+			return 0, err
 		}
 	}
 	if len(batch) > 0 {
 		if err := flush(); err != nil {
-			return err
+			return 0, err
 		}
 	}
 	fsyncParts := len(parts) - plainParts
 
 	if len(parts) == 1 && fsyncParts == 0 {
 		if err := f.Store.KvPut(ctx, []byte(key), parts[0]); err != nil {
-			return err
+			return 0, err
 		}
+		wrote = len(parts[0])
 		f.deleteLedgerParts(ctx, key, prevGen, prevParts)
 		f.deletionLedgerLock.Lock()
 		f.deletionLedgerGen, f.deletionLedgerParts = 0, 0
 		f.deletionLedgerLock.Unlock()
 	} else {
 		gen := prevGen + 1
-		wrote := 0
+		wroteParts := 0
 		for i, payload := range parts {
 			if err := f.Store.KvPut(ctx, deletionLedgerGenPartKey(key, gen, i), payload); err != nil {
-				f.markStaleLedgerParts(key, gen, wrote)
-				return err
+				f.markStaleLedgerParts(key, gen, wroteParts)
+				return wrote, err
 			}
-			wrote++
+			wroteParts++
+			wrote += len(payload)
 		}
 		manifest, _ := json.Marshal(deletionLedgerManifest{Parts: len(parts), Gen: gen, FsyncParts: fsyncParts})
 		if err := f.Store.KvPut(ctx, []byte(key), manifest); err != nil {
-			f.markStaleLedgerParts(key, gen, wrote)
-			return err
+			f.markStaleLedgerParts(key, gen, wroteParts)
+			return wrote, err
 		}
+		wrote += len(manifest)
 		f.deleteLedgerParts(ctx, key, prevGen, prevParts)
 		f.deletionLedgerLock.Lock()
 		f.deletionLedgerGen, f.deletionLedgerParts = gen, len(parts)
@@ -443,7 +500,7 @@ func (f *Filer) writeDeletionLedger(ids, fsyncIds []string) error {
 	}
 	f.persistStaleLedgerParts(ctx, key)
 	f.touchLedgerIndex(ctx, key)
-	return nil
+	return wrote, nil
 }
 
 // deleteLedgerParts removes a published generation's part keys; failures are
@@ -681,7 +738,7 @@ func (f *Filer) recoverForeignDeletionLedgers(key string) (ids, fsyncIds []strin
 	if len(claimed) == 0 {
 		return nil, nil, ErrKvNotFound
 	}
-	if err := f.writeDeletionLedger(ids, fsyncIds); err != nil {
+	if _, err := f.writeDeletionLedger(ids, fsyncIds); err != nil {
 		return nil, nil, err
 	}
 	mergedMore := false
@@ -715,7 +772,7 @@ func (f *Filer) recoverForeignDeletionLedgers(key string) (ids, fsyncIds []strin
 	if mergedMore {
 		// Ids from a changed source are durable only under that source's key;
 		// rewrite our ledger so they survive under ours too.
-		if err := f.writeDeletionLedger(ids, fsyncIds); err != nil {
+		if _, err := f.writeDeletionLedger(ids, fsyncIds); err != nil {
 			return nil, nil, err
 		}
 	}

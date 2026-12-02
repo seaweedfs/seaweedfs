@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -648,5 +649,121 @@ func TestDeletionLedgerVolumeGoneConfirmed(t *testing.T) {
 	f.processRetryBatch([]*DeletionRetryItem{item}, gone)
 	if pending() {
 		t.Fatalf("volume unknown to the master for %v: the deletion is still pending", VolumeGoneGrace)
+	}
+}
+
+// ledgerWriteCountingStore counts the snapshots of one filer's ledger: every
+// snapshot writes that filer's ledger key once.
+type ledgerWriteCountingStore struct {
+	*stubFilerStore
+	ledgerKey string
+	snapshots atomic.Int64
+}
+
+func (s *ledgerWriteCountingStore) KvPut(ctx context.Context, key []byte, value []byte) error {
+	if string(key) == s.ledgerKey {
+		s.snapshots.Add(1)
+	}
+	return s.stubFilerStore.KvPut(ctx, key, value)
+}
+
+// withLedgerBudget pins the ledger's write budget for one test.
+func withLedgerBudget(t *testing.T, bytesPerSecond int) {
+	t.Helper()
+	v := util.GetViper()
+	v.Set("filer.deleteQueue.persistBytesPerSecond", bytesPerSecond)
+	t.Cleanup(func() {
+		v.Set("filer.deleteQueue.persistBytesPerSecond", defaultDeletionPersistBytesPerSecond)
+	})
+}
+
+// newSnapshottingLedgerTestFiler is a ledger test filer with its snapshotter
+// running, as SetStore leaves a real one.
+func newSnapshottingLedgerTestFiler(t *testing.T) (*Filer, *ledgerWriteCountingStore) {
+	t.Helper()
+	store := &ledgerWriteCountingStore{stubFilerStore: newStubFilerStore()}
+	f := newLedgerTestFiler(store)
+	store.ledgerKey = f.deletionLedgerKey()
+	f.deletionLedgerFlush = make(chan struct{}, 1)
+	f.startDeletionLedgerSnapshotter()
+	t.Cleanup(func() { close(f.deletionQuit) })
+	return f, store
+}
+
+func TestDeletionLedgerPause(t *testing.T) {
+	withLedgerBudget(t, 64*1024)
+	if got := deletionLedgerPause(0); got != 0 {
+		t.Errorf("a snapshot that wrote nothing: pause %v, want none", got)
+	}
+	// 60KB and the per-snapshot overhead against 64KiB a second
+	if got, want := deletionLedgerPause(60*1024), time.Second; got != want {
+		t.Errorf("a 60KiB snapshot: pause %v, want %v", got, want)
+	}
+	if got, want := deletionLedgerPause(1<<30), deletionPersistInterval(); got != want {
+		t.Errorf("a snapshot far over the budget: pause %v, want the periodic interval %v", got, want)
+	}
+	withLedgerBudget(t, 0)
+	if got := deletionLedgerPause(60 * 1024); got != 0 {
+		t.Errorf("with the budget off: pause %v, want none", got)
+	}
+}
+
+// A steady stream of queued and finished deletes changes the ledger hundreds
+// of times a second. Each change must not cost a rewrite of the whole set.
+func TestDeletionLedgerSnapshotsArePaced(t *testing.T) {
+	withPersistedConfig(t, true)
+	// the per-snapshot overhead alone makes every snapshot cost 100ms
+	withLedgerBudget(t, 10*deletionLedgerSnapshotOverhead)
+	f, store := newSnapshottingLedgerTestFiler(t)
+
+	const changes = 400
+	start := time.Now()
+	for i := 0; i < changes; i++ {
+		f.queueDeletions(false, fmt.Sprintf("7,%08x", i))
+		if i > 0 {
+			f.forgetDeletion(fmt.Sprintf("7,%08x", i-1), false)
+		}
+		time.Sleep(time.Millisecond)
+	}
+	elapsed := time.Since(start)
+
+	// one at the first change, then one per pause
+	if got, limit := store.snapshots.Load(), int64(elapsed/(100*time.Millisecond))+2; got > limit {
+		t.Fatalf("%d ledger changes in %v took %d snapshots, want at most %d", 2*changes-1, elapsed, got, limit)
+	}
+
+	// what the stream left pending is still persisted, one pause later at most
+	want := fmt.Sprintf("7,%08x", changes-1)
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		persisted, _ := readPersistedLedger(t, f)
+		if len(persisted) == 1 && persisted[0] == want {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("persisted ledger is %v after the stream ended, want [%s]", persisted, want)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// The pause follows a snapshot, it does not precede one: the first id queued
+// after a quiet spell is persisted at once, not a pause or a tick later.
+func TestDeletionLedgerFirstChangeIsPersistedAtOnce(t *testing.T) {
+	withPersistedConfig(t, true)
+	// a budget that makes every pause as long as the periodic interval
+	withLedgerBudget(t, 1)
+	f, _ := newSnapshottingLedgerTestFiler(t)
+
+	f.queueDeletions(false, "9,01")
+	deadline := time.Now().Add(deletionPersistInterval() / 2)
+	for {
+		if persisted, ok := readPersistedLedger(t, f); ok && len(persisted) == 1 && persisted[0] == "9,01" {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the first queued id was not persisted within %v", deletionPersistInterval()/2)
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
 }
