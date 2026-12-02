@@ -62,9 +62,9 @@ const (
 	// RecoveryAwaitingAuthority: the recovered volume waits for master
 	// authority; the recovery_stalled window is paused (status RecoveryWait).
 	RecoveryAwaitingAuthority = "awaiting_authority"
-	UnhealthyRoleAdmission   = "role_admission_failed"
-	UnhealthyWALCorrupt      = "wal_corrupt"
-	UnhealthyIOError         = "io_error"
+	UnhealthyRoleAdmission    = "role_admission_failed"
+	UnhealthyWALCorrupt       = "wal_corrupt"
+	UnhealthyIOError          = "io_error"
 	// UnhealthyRebuildRetainedBase: this replica's rebuild is refused
 	// because its store still holds an installed BASE (removed and added
 	// back with its older store: a v1 limit). Wipe the replica's data
@@ -126,29 +126,58 @@ func (h *Host) ReportRecoveryProgress(phase storage.RecoveryPhase, done uint64) 
 }
 
 // ReportAuthorityWait observes the chunk layer's wait for master
-// authority: true when a wait starts, false when that wait ends. Waits are
-// counted, so a superseded recovery's wait ending late cannot resume the
-// window while a newer wait still runs. While any wait lasts the stall
-// window is paused; when the last one ends the window restarts. A stall
-// latched before the wait stays latched.
+// authority: true when a wait starts, false when it ends (at the grant,
+// before local attach work). Waits are counted, so a superseded recovery's
+// wait ending late cannot resume the window while a newer wait still runs.
+// While any wait lasts the stall window is paused; when the last one ends
+// the window restarts. Silence that already filled the window when the
+// first wait starts is latched as a stall first, and a latched stall stays.
 func (h *Host) ReportAuthorityWait(waiting bool) {
 	if h == nil || h.wd == nil {
 		return
 	}
-	w := h.wd
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	if waiting {
-		w.awaiting++
+	if !waiting {
+		h.wd.authorityWaitEnds()
 		return
 	}
+	// The log line is written after the watchdog lock is released.
+	if h.wd.authorityWaitStarts() {
+		h.log.Printf("blockvolume: volume %s primary assignment epoch=%d completed no recovery work for %s before its authority wait: reporting unhealthy (%s)",
+			h.cfg.VolumeID, h.wd.epoch(), h.wd.timeout, UnhealthyRecoveryStalled)
+	}
+}
+
+// authorityWaitEnds counts an ending authority wait; when the last one
+// ends the window restarts. An end without its start is ignored.
+func (w *recoveryWatchdog) authorityWaitEnds() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
 	if w.awaiting == 0 {
-		return // an end without its start: nothing to resume
+		return
 	}
 	w.awaiting--
 	if w.awaiting == 0 {
 		w.lastProgress = w.now()
 	}
+}
+
+// authorityWaitStarts counts a starting authority wait. When it is the
+// first, silence that already filled the window is latched as a stall
+// before the pause hides it; fired reports that latch.
+func (w *recoveryWatchdog) authorityWaitStarts() (fired bool) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.awaiting == 0 && !w.primarySince.IsZero() && !w.readySeen && !w.timedOut {
+		since := w.primarySince
+		if w.lastProgress.After(since) {
+			since = w.lastProgress
+		}
+		if w.now().Sub(since) >= w.timeout {
+			w.timedOut, fired = true, true
+		}
+	}
+	w.awaiting++
+	return fired
 }
 
 // AwaitingAuthority reports whether the stall window is paused for the

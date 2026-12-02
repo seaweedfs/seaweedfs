@@ -28,7 +28,7 @@ const (
 	pcChunkBlocks = 16
 )
 
-func chunkProvider(t *testing.T, root string, remote storage.ChunkRemote, view *stubView, interval time.Duration) *durable.DurableProvider {
+func chunkProvider(t *testing.T, root string, remote storage.ChunkRemote, view *stubView, interval time.Duration, mods ...func(*durable.ProviderConfig)) *durable.DurableProvider {
 	t.Helper()
 	fixture := testutil.NewLayoutFixture(t, "v1", pcBlocks, pcChunkBlocks)
 	if gated, ok := remote.(*gatedRemote); ok {
@@ -48,6 +48,9 @@ func chunkProvider(t *testing.T, root string, remote storage.ChunkRemote, view *
 			}
 			gated.ChunkRemote = inner
 			return gated, nil
+		}
+		for _, mod := range mods {
+			mod(&cfg)
 		}
 		p, err := durable.NewDurableProvider(cfg, view)
 		if err != nil {

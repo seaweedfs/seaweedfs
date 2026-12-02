@@ -122,3 +122,39 @@ func TestRecoveryStalled_LateSyncedSliceKeepsTheStall(t *testing.T) {
 		t.Fatalf("a late slice cleared a reported stall: %q", got)
 	}
 }
+
+// Silence that already filled the window when the authority wait starts is
+// a stall, though nothing sampled the health in between: the pause does not
+// hide it, and the wait's end does not erase it.
+func TestRecoveryStalled_SilenceBeforeTheWaitIsLatchedAtItsStart(t *testing.T) {
+	h, clk := watchdogHost(t, 30*time.Second)
+	h.applyFixtureFact(selfPrimaryFact(1))
+	clk.advance(31 * time.Second) // no progress and no health sample
+	h.ReportAuthorityWait(true)
+	if got := h.UnhealthyReason(); got != UnhealthyRecoveryStalled {
+		t.Fatalf("31 s of silence before the wait, read during it: %q", got)
+	}
+	h.ReportAuthorityWait(false)
+	if got := h.UnhealthyReason(); got != UnhealthyRecoveryStalled {
+		t.Fatalf("after the wait ended: %q", got)
+	}
+}
+
+// After the grant ends the pause, a held attach that completes no work is a
+// stall once the window passes.
+func TestRecoveryStalled_HeldAttachAfterTheGrantStalls(t *testing.T) {
+	h, clk := watchdogHost(t, 30*time.Second)
+	h.applyFixtureFact(selfPrimaryFact(1))
+	h.ReportRecoveryProgress(storage.RecoveryFence, 4<<20)
+	h.ReportAuthorityWait(true)
+	clk.advance(time.Minute)     // the master's wait
+	h.ReportAuthorityWait(false) // the grant: the attach starts and is held
+	clk.advance(29 * time.Second)
+	if got := h.UnhealthyReason(); got != "" {
+		t.Fatalf("inside the window after the grant: %q", got)
+	}
+	clk.advance(2 * time.Second)
+	if got := h.UnhealthyReason(); got != UnhealthyRecoveryStalled {
+		t.Fatalf("a held attach past the window: %q", got)
+	}
+}

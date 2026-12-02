@@ -5,6 +5,8 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -119,6 +121,10 @@ func TestRecoveryFenceHeldSyncReportsAfterRelease(t *testing.T) {
 	}
 	defer s.Close()
 	held, release := make(chan struct{}), make(chan struct{})
+	var releaseOnce sync.Once
+	// Deferred after Close, so it runs first: a failing test never leaves
+	// the recovery held while Close waits for it.
+	defer releaseOnce.Do(func() { close(release) })
 	first := true
 	s.testAfterFenceFsync = func() {
 		if first {
@@ -141,7 +147,7 @@ func TestRecoveryFenceHeldSyncReportsAfterRelease(t *testing.T) {
 		t.Fatalf("a held slice reported %d bytes before its sync returned", n)
 	case <-time.After(100 * time.Millisecond):
 	}
-	close(release)
+	releaseOnce.Do(func() { close(release) })
 	if err := <-done; err != nil {
 		t.Fatalf("recovery after the held sync: %v", err)
 	}
@@ -152,5 +158,52 @@ func TestRecoveryFenceHeldSyncReportsAfterRelease(t *testing.T) {
 	}
 	if len(got) != 3 || got[2] != wal {
 		t.Fatalf("fence reports %v; want 3 slices ending at %d", got, uint64(wal))
+	}
+}
+
+// The real prezero reports a slice only after that slice's sync returned,
+// and a failed sync stops it with only the earlier slices reported.
+func TestPrezeroReportsAfterEachSyncAndStopsAtAFailedOne(t *testing.T) {
+	t.Setenv("SWBLOCK_ALLOCATION", "prezero")
+	if _, err := configuredAllocationMode(); err != nil {
+		t.Skipf("prezero unavailable here: %v", err)
+	}
+	saved := prezeroSync
+	t.Cleanup(func() { prezeroSync = saved })
+	var events []string
+	syncs := 0
+	failAt := 0 // 0: never
+	prezeroSync = func(f *os.File) error {
+		syncs++
+		events = append(events, "sync")
+		if syncs == failAt {
+			return errors.New("injected prezero sync failure")
+		}
+		return f.Sync()
+	}
+	observe := func(phase RecoveryPhase, done uint64) {
+		if phase == RecoveryCreate {
+			events = append(events, "report")
+		}
+	}
+	s, err := CreateWALStoreWithOptions(filepath.Join(t.TempDir(), "ordered"), 4096, 4096, WALStoreOptions{RecoveryProgress: observe})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = s.Close()
+	if len(events) < 4 {
+		t.Fatalf("events %v: want at least two slices", events)
+	}
+	for i, e := range events {
+		if want := map[bool]string{true: "sync", false: "report"}[i%2 == 0]; e != want {
+			t.Fatalf("events %v: position %d is %q, want %q (each report follows its slice's sync)", events, i, e, want)
+		}
+	}
+	events, syncs, failAt = nil, 0, 2
+	if _, err := CreateWALStoreWithOptions(filepath.Join(t.TempDir(), "failed"), 4096, 4096, WALStoreOptions{RecoveryProgress: observe}); err == nil {
+		t.Fatal("a prezero whose second sync failed created the store")
+	}
+	if want := []string{"sync", "report", "sync"}; strings.Join(events, ",") != strings.Join(want, ",") {
+		t.Fatalf("events %v, want %v: only the first slice reported", events, want)
 	}
 }

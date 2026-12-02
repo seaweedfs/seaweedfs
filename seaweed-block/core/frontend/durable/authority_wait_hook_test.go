@@ -9,6 +9,7 @@ import (
 	"github.com/seaweedfs/seaweed-block/core/frontend"
 	"github.com/seaweedfs/seaweed-block/core/frontend/durable"
 	"github.com/seaweedfs/seaweed-block/core/frontend/durable/testutil"
+	"github.com/seaweedfs/seaweed-block/core/storage"
 )
 
 // The chunk layer's wait for master authority is visible to the host
@@ -54,4 +55,49 @@ func TestAuthorityWaitIsReportedAndShowsItsGap(t *testing.T) {
 		return len(seen) == 2 && !seen[1] && len(st) == 1 && st[0].Chunk != nil &&
 			st[0].Chunk.Attached && !st[0].Chunk.AwaitingAuthority && st[0].Chunk.AuthorityGap == ""
 	})
+}
+
+// The pause ends at the grant, before the local attach: while the granted
+// attach is held (its HEAD read blocked) the host has already been told the
+// wait ended, so a stuck attach counts against the stall window.
+func TestAuthorityWaitEndsAtTheGrantBeforeTheAttach(t *testing.T) {
+	var mu sync.Mutex
+	var seen []bool
+	g := newGated(storage.NewMemChunkRemote())
+	g.holdGetHead = make(chan struct{})
+	view := newStubView(frontend.Projection{VolumeID: "v1", ReplicaID: "r1"})
+	p := chunkProvider(t, t.TempDir(), g, view, 0, func(cfg *durable.ProviderConfig) {
+		cfg.AuthorityWait = func(waiting bool) {
+			mu.Lock()
+			seen = append(seen, waiting)
+			mu.Unlock()
+		}
+	})
+	// Registered after the provider's Close, so it runs first: a failing
+	// test never leaves the attach held while Close waits for it.
+	t.Cleanup(g.release)
+	if _, err := p.EnsureStorage("v1"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.RecoverVolume(context.Background(), "v1"); err != nil {
+		t.Fatal(err)
+	}
+	view.set(healthyProj(frontend.Identity{VolumeID: "v1", ReplicaID: "r1", Epoch: 4, EndpointVersion: 2}))
+	waitEntered(t, g, "gethead") // the granted attach is held reading HEAD
+	mu.Lock()
+	got := append([]bool(nil), seen...)
+	mu.Unlock()
+	if len(got) != 2 || !got[0] || got[1] {
+		t.Fatalf("authority wait reports while the granted attach is held: %v, want [true false]", got)
+	}
+	g.release()
+	waitFor(t, 20*time.Second, "the attach completes", func() bool {
+		st := p.DurableStatuses()
+		return len(st) == 1 && st[0].Chunk != nil && st[0].Chunk.Attached
+	})
+	mu.Lock()
+	defer mu.Unlock()
+	if len(seen) != 2 {
+		t.Fatalf("authority wait reports after the attach: %v, want exactly one start and one end", seen)
+	}
 }

@@ -185,10 +185,19 @@ func (p *DurableProvider) chunkAuthorityWait(volumeID string, h *volHandle, gen 
 	log.Printf("durable: chunk layer for volume=%s waits for master authority (%s): projection lacks %s",
 		volumeID, bound, chunkAuthorityGap(p.view.Projection(), volumeID))
 	// The wait's bound is the master's: the startup stall window pauses
-	// for it and restarts when it ends.
+	// while authority is missing and restarts at the grant, before any local
+	// attach work, so a stuck attach is still a stall.
+	endPause := func() {}
 	if aw := p.cfg.AuthorityWait; aw != nil {
 		aw(true)
-		defer aw(false)
+		paused := true
+		endPause = func() {
+			if paused {
+				paused = false
+				aw(false)
+			}
+		}
+		defer endPause()
 	}
 	ended := "superseded by a later recovery"
 	defer func() {
@@ -269,6 +278,7 @@ func (p *DurableProvider) chunkAuthorityWait(volumeID string, h *volHandle, gen 
 			expired, ended = true, "assignment allowance ended before attach retry"
 			return
 		}
+		endPause() // granted: the attach below is local work again
 		if attempts++; attempts == 1 {
 			log.Printf("durable: chunk layer for volume=%s: master authority after %s (replica=%q epoch=%d endpoint=%d); first attach attempt",
 				volumeID, time.Since(start), proj.ReplicaID, proj.Epoch, proj.EndpointVersion)

@@ -95,6 +95,9 @@ func configuredAllocationMode() (string, error) {
 	}
 }
 
+// prezeroSync syncs one prezero slice; tests replace it to order or fail it.
+var prezeroSync = func(f *os.File) error { return f.Sync() }
+
 // Only newly-created files reach this hook; existing bytes are never rewritten.
 // Each synced slice is reported to progress (nil: not reported).
 func prezeroNewStore(f *os.File, size int64, progress *recoveryReporter) error {
@@ -120,7 +123,7 @@ func prezeroNewStore(f *os.File, size int64, progress *recoveryReporter) error {
 			}
 			off += uint64(w)
 		}
-		return f.Sync()
+		return prezeroSync(f)
 	}, progress)
 	if err != nil {
 		return err
