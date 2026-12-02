@@ -879,19 +879,11 @@ type EnhancedFileInfo struct {
 	gid uint32
 }
 
-// FileStat represents file statistics in a platform-independent way
-type FileStat struct {
-	Uid uint32
-	Gid uint32
-}
+// Uid and Gid implement sftp.FileInfoUidGid, so stat and listings report the
+// owner stored in the filer.
+func (fi *EnhancedFileInfo) Uid() uint32 { return fi.uid }
 
-func (fi *EnhancedFileInfo) Sys() interface{} {
-	return &FileStat{Uid: fi.uid, Gid: fi.gid}
-}
-
-func (fi *EnhancedFileInfo) Owner() (uid, gid int) {
-	return int(fi.uid), int(fi.gid)
-}
+func (fi *EnhancedFileInfo) Gid() uint32 { return fi.gid }
 
 func (fs *SftpServer) checkFilePermission(filepath string, permissions string) error {
 	return fs.CheckFilePermission(filepath, permissions)

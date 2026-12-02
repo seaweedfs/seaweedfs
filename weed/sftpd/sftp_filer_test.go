@@ -422,3 +422,26 @@ func TestSetstatWithTwoUploadsOnOnePath(t *testing.T) {
 	}
 	_ = first.Close()
 }
+
+// Stat and listings must report the uid/gid stored in the filer.
+func TestStatAndListReportOwner(t *testing.T) {
+	fs := newCopyTestServer(t, "", map[string]*filer_pb.Entry{
+		"//home":  {Name: "home", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{FileMode: 0o755}},
+		"/home/f": {Name: "f", Attributes: &filer_pb.FuseAttributes{FileMode: 0o644, Uid: 1234, Gid: 5678}},
+	})
+	fs.user.Permissions = map[string][]string{"/": {"read", "list"}}
+	for _, req := range []*sftp.Request{sftp.NewRequest("Stat", "/home/f"), sftp.NewRequest("List", "/home")} {
+		lister, err := fs.listDir(req)
+		if err != nil {
+			t.Fatalf("%s: %v", req.Method, err)
+		}
+		infos := make([]os.FileInfo, 1)
+		if n, _ := lister.ListAt(infos, 0); n != 1 {
+			t.Fatalf("%s returned %d entries, want 1", req.Method, n)
+		}
+		owner, ok := infos[0].(sftp.FileInfoUidGid)
+		if !ok || owner.Uid() != 1234 || owner.Gid() != 5678 {
+			t.Errorf("%s: owner not reported as 1234/5678 (%T)", req.Method, infos[0])
+		}
+	}
+}
