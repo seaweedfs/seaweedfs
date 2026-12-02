@@ -198,6 +198,8 @@ type memoryPositions struct {
 	listed     []string
 	// failLists is how many more listings fail
 	failLists int
+	// afterLoad runs once a load returns, as another writer landing before the next save
+	afterLoad func()
 }
 
 func newMemoryPositions() *memoryPositions {
@@ -205,6 +207,12 @@ func newMemoryPositions() *memoryPositions {
 }
 
 func (m *memoryPositions) LoadConsumerGroupPosition(ctx context.Context, t topic.Topic, p topic.Partition, group string) (*offset.ConsumerGroupPosition, error) {
+	m.mu.Lock()
+	hook := m.afterLoad
+	m.mu.Unlock()
+	if hook != nil {
+		defer hook()
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	position, ok := m.positions[fakeLogKey{atSecond(p.UnixTimeNs), p.RangeStart}]
@@ -226,6 +234,10 @@ func (m *memoryPositions) SaveConsumerGroupPosition(ctx context.Context, t topic
 		(stored.Generation > position.Generation || (stored.Generation == position.Generation && stored.Writer != position.Writer)) {
 		m.refused++
 		return fmt.Errorf("refused: %w", offset.ErrStaleGeneration)
+	}
+	if stored, ok := m.positions[key]; ok && position.Generation != 0 && stored.Generation < position.Generation {
+		// a takeover keeps the offset the older generation committed last
+		position.Value = stored.Value
 	}
 	m.positions[key] = *position
 	return nil
@@ -470,6 +482,32 @@ func TestForwarderRetriesRejectedSendsAndCommitsOnlyAfterSuccess(t *testing.T) {
 	s.hook.setStatus(http.StatusAccepted)
 	waitForRecords(t, s.hook, []string{"a", "b"})
 	waitUntil(t, "offset 2 stored", func() bool { return s.positions.get(0).Value == 2 })
+}
+
+// A lead claiming a partition starts where the previous lead committed last,
+// though that lead committed again after the claim loaded the offset.
+func TestAClaimStartsAtTheOffsetItReplaces(t *testing.T) {
+	s := newForwarderSetup(t)
+	f := s.forwarder(t, "gw2")
+	tf := &targetForwarder{f: f, name: "claimed", topic: topic.NewTopic(TopicNamespace, "claimed"), lags: map[topic.Partition]int64{}}
+	partition := topic.FromPbPartition(generationPartitions(0, TopicPartitionCount)[0])
+	s.positions.mu.Lock()
+	s.positions.positions[fakeLogKey{0, 0}] = offset.ConsumerGroupPosition{Type: "offset", Value: 10, Generation: 1, Writer: "gw1"}
+	s.positions.afterLoad = func() {
+		s.positions.mu.Lock()
+		defer s.positions.mu.Unlock()
+		s.positions.afterLoad = nil
+		s.positions.positions[fakeLogKey{0, 0}] = offset.ConsumerGroupPosition{Type: "offset", Value: 20, Generation: 1, Writer: "gw1"}
+	}
+	s.positions.mu.Unlock()
+
+	next, fence, _, err := tf.claim(context.Background(), partition, 2, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if next != 20 || fence != 2 {
+		t.Fatalf("claimed at offset %d fence %d, want offset 20 fence 2", next, fence)
+	}
 }
 
 func TestForwarderResumesFromTheStoredOffset(t *testing.T) {

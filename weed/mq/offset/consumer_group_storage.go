@@ -106,54 +106,65 @@ func (f *FilerConsumerGroupOffsetStorage) SaveConsumerGroupPosition(ctx context.
 	consumersDir := fmt.Sprintf("%s/consumers", partitionDir)
 	offsetFileName := fmt.Sprintf("%s.offset", consumerGroup)
 
-	// Marshal position to JSON
-	jsonBytes, err := json.Marshal(position)
-	if err != nil {
-		return fmt.Errorf("failed to marshal position to JSON: %w", err)
-	}
-
 	if position.Generation == 0 {
+		jsonBytes, err := json.Marshal(position)
+		if err != nil {
+			return fmt.Errorf("failed to marshal position to JSON: %w", err)
+		}
 		return f.filerClientAccessor.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
 			return filer.SaveInsideFiler(ctx, client, consumersDir, offsetFileName, jsonBytes)
 		})
 	}
-	return f.saveFencedPosition(ctx, consumersDir, offsetFileName, position, jsonBytes)
+	return f.saveFencedPosition(ctx, consumersDir, offsetFileName, position)
 }
 
 // saveFencedPosition writes the position only while no newer generation is
 // stored, as a conditional write on the stored entry routed to its owner filer.
-func (f *FilerConsumerGroupOffsetStorage) saveFencedPosition(ctx context.Context, dir, name string, position *ConsumerGroupPosition, content []byte) error {
+// A save taking over from an older generation keeps the offset that generation
+// committed last, and sets position.Value to it.
+func (f *FilerConsumerGroupOffsetStorage) saveFencedPosition(ctx context.Context, dir, name string, position *ConsumerGroupPosition) error {
 	path := dir + "/" + name
 	routeKey := s3_constants.ObjectWriteRouteKeyPrefix + path
-	now := time.Now()
-	entry := &filer_pb.Entry{
-		Name: name,
-		Attributes: &filer_pb.FuseAttributes{
-			Mtime:    now.Unix(),
-			Crtime:   now.Unix(),
-			FileMode: uint32(0644),
-			FileSize: uint64(len(content)),
-			Md5:      util.Md5(content),
-		},
-		Content: content,
-	}
 	// a refusal is returned from outside the accessor, which would otherwise
 	// try the next filer and flatten the error
 	var stale *ConsumerGroupPosition
+	requested := position.Value
 	err := f.withPositionFiler(routeKey, func(client filer_pb.SeaweedFilerClient) error {
 		for attempt := 1; ; attempt++ {
 			condition := &filer_pb.WriteCondition_Clause{Kind: filer_pb.WriteCondition_IF_NOT_EXISTS}
+			position.Value = requested
 			resp, err := filer_pb.LookupEntry(ctx, client, &filer_pb.LookupDirectoryEntryRequest{Directory: dir, Name: name})
 			switch {
 			case err == nil:
 				stored := &ConsumerGroupPosition{}
-				if json.Unmarshal(resp.Entry.Content, stored) == nil && stored.supersedes(position) {
-					stale = stored
-					return nil
+				if json.Unmarshal(resp.Entry.Content, stored) == nil {
+					if stored.supersedes(position) {
+						stale = stored
+						return nil
+					}
+					if stored.Generation < position.Generation {
+						position.Value = stored.Value
+					}
 				}
 				condition = &filer_pb.WriteCondition_Clause{Kind: filer_pb.WriteCondition_IF_ENTRY_EQUAL, ExpectedEntry: resp.Entry}
 			case !errors.Is(err, filer_pb.ErrNotFound):
 				return err
+			}
+			content, err := json.Marshal(position)
+			if err != nil {
+				return fmt.Errorf("failed to marshal position to JSON: %w", err)
+			}
+			now := time.Now()
+			entry := &filer_pb.Entry{
+				Name: name,
+				Attributes: &filer_pb.FuseAttributes{
+					Mtime:    now.Unix(),
+					Crtime:   now.Unix(),
+					FileMode: uint32(0644),
+					FileSize: uint64(len(content)),
+					Md5:      util.Md5(content),
+				},
+				Content: content,
 			}
 			txn, err := client.ObjectTransaction(ctx, &filer_pb.ObjectTransactionRequest{
 				LockKey:      path,

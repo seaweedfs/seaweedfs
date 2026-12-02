@@ -467,7 +467,7 @@ func (tf *targetForwarder) forward(ctx context.Context, lock forwarderLock, p *f
 					tf.name, p.partition, next, resp.LogStartOffset-1)
 			}
 			next, stored = resp.LogStartOffset, true
-			if err := tf.save(ctx, p.partition, next, fence); err != nil {
+			if _, err := tf.save(ctx, p.partition, next, fence); err != nil {
 				return err
 			}
 			continue
@@ -492,7 +492,7 @@ func (tf *targetForwarder) forward(ctx context.Context, lock forwarderLock, p *f
 		if len(records) == 0 {
 			if advance > next {
 				next = advance
-				if err := tf.save(ctx, p.partition, next, fence); err != nil {
+				if _, err := tf.save(ctx, p.partition, next, fence); err != nil {
 					return err
 				}
 				continue
@@ -514,7 +514,7 @@ func (tf *targetForwarder) forward(ctx context.Context, lock forwarderLock, p *f
 			return nil
 		}
 		next = advance
-		if err := tf.save(ctx, p.partition, next, fence); err != nil {
+		if _, err := tf.save(ctx, p.partition, next, fence); err != nil {
 			return err
 		}
 		tf.setLag(p.partition, resp.HighWaterMark-next)
@@ -577,7 +577,7 @@ func (tf *targetForwarder) claim(ctx context.Context, partition topic.Partition,
 					fence = position.Generation + 1
 				}
 			}
-			err = tf.save(ctx, partition, next, fence)
+			next, err = tf.save(ctx, partition, next, fence)
 			if err == nil || ctx.Err() != nil {
 				return next, fence, stored, err
 			}
@@ -596,31 +596,34 @@ func (tf *targetForwarder) claim(ctx context.Context, partition topic.Partition,
 	}
 }
 
-// save stores next under fence, retrying until it is stored, refused, or ctx ends.
-func (tf *targetForwarder) save(ctx context.Context, partition topic.Partition, next, fence int64) error {
+// save stores next under fence, retrying until it is stored, refused, or ctx
+// ends. It returns the offset stored: a save taking over from an older fence
+// keeps the offset that fence committed last.
+func (tf *targetForwarder) save(ctx context.Context, partition topic.Partition, next, fence int64) (int64, error) {
 	b := tf.backoff()
 	for {
 		saveCtx, cancel := context.WithTimeout(ctx, forwardRPCTimeout)
-		err := tf.f.positions.SaveConsumerGroupPosition(saveCtx, tf.topic, partition, ForwarderGroup, &offset.ConsumerGroupPosition{
+		position := &offset.ConsumerGroupPosition{
 			Type:        "offset",
 			Value:       next,
 			OffsetType:  schema_pb.OffsetType_EXACT_OFFSET.String(),
 			CommittedAt: time.Now().UnixMilli(),
 			Generation:  fence,
 			Writer:      tf.f.owner,
-		})
+		}
+		err := tf.f.positions.SaveConsumerGroupPosition(saveCtx, tf.topic, partition, ForwarderGroup, position)
 		cancel()
 		if err == nil {
-			return nil
+			return position.Value, nil
 		}
 		if errors.Is(err, offset.ErrStaleGeneration) {
-			return fmt.Errorf("%v: %w", err, errDeposed)
+			return next, fmt.Errorf("%v: %w", err, errDeposed)
 		}
 		if b.failed() {
 			glog.Warningf("notification target %s partition %v: store offset %d: %v", tf.name, partition, next, err)
 		}
 		if !b.wait(ctx) {
-			return nil
+			return next, nil
 		}
 	}
 }

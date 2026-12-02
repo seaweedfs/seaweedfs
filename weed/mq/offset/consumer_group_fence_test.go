@@ -268,6 +268,41 @@ func TestFencedSaveRefusesAnOlderGeneration(t *testing.T) {
 	}
 }
 
+// A new generation's first save takes over the partition at the offset the old
+// generation committed last, not the one the new one loaded before it, even
+// when the old one commits again between that save's read and its write.
+func TestATakeoverKeepsTheOffsetItReplaces(t *testing.T) {
+	f, s := newFencedStorage(t)
+	if err := savePosition(s, 10, 5, "a"); err != nil {
+		t.Fatal(err)
+	}
+	// generation 6 loaded 10; generation 5 commits 20 and then 30
+	if err := savePosition(s, 20, 5, "a"); err != nil {
+		t.Fatal(err)
+	}
+	f.mu.Lock()
+	f.beforeWrite = func() {
+		if err := savePosition(s, 30, 5, "a"); err != nil {
+			t.Error(err)
+		}
+	}
+	f.mu.Unlock()
+	claim := &ConsumerGroupPosition{Type: "offset", Value: 10, Generation: 6, Writer: "b"}
+	if err := s.SaveConsumerGroupPosition(context.Background(), fenceTopic, fencePartition, "forwarder", claim); err != nil {
+		t.Fatal(err)
+	}
+	if claim.Value != 30 {
+		t.Fatalf("takeover answered offset %d, want 30", claim.Value)
+	}
+	got, err := s.LoadConsumerGroupPosition(context.Background(), fenceTopic, fencePartition, "forwarder")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Value != 30 || got.Generation != 6 || got.Writer != "b" {
+		t.Fatalf("stored %+v, want offset 30 at generation 6 by b", got)
+	}
+}
+
 func TestFencedSaveRechecksWhenAWriterLandsBetweenReadAndWrite(t *testing.T) {
 	f, s := newFencedStorage(t)
 	if err := savePosition(s, 10, 5, "a"); err != nil {
@@ -288,7 +323,8 @@ func TestFencedSaveRechecksWhenAWriterLandsBetweenReadAndWrite(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.Value != 40 || got.Generation != 7 {
+	// generation 7 took over at the offset generation 5 committed
+	if got.Value != 10 || got.Generation != 7 || got.Writer != "c" {
 		t.Fatalf("stored %+v, want the newer generation's", got)
 	}
 }
