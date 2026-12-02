@@ -64,6 +64,24 @@ jobs:
           bash .github/scripts/require-nvme-test.sh
           bash .github/scripts/require-nvme.sh "$GITHUB_WORKSPACE" "$RUNNER_TEMP" "${TMPDIR:-/tmp}" "${GOCACHE:-$HOME/.cache/go-build}"
 
+      - name: Start whole-job load evidence
+        # Begins after checkout, before toolchain setup/build/tests. No host
+        # installation or privileged reads. A job-sized lifetime also bounds
+        # the sampler if cancellation prevents the stop step.
+        continue-on-error: true
+        env:
+          CI_EVIDENCE_DIR: ${{ runner.temp }}/ci-${{ matrix.suite }}-${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          echo "CI_EVIDENCE_DIR=$CI_EVIDENCE_DIR" >>"$GITHUB_ENV"
+          mkdir -p "$CI_EVIDENCE_DIR"
+          : >"$CI_EVIDENCE_DIR/go-test.json"
+          python3 -I .github/scripts/ci-load.py start "$CI_EVIDENCE_DIR/load.tsv" --duration ${{ matrix.suite == 'unit' && 2400 || 5400 }}
+
+      - name: Self-test evidence capture
+        run: |
+          python3 -B .github/scripts/ci-load-test.py
+          bash .github/scripts/record-go-test-test.sh
+
       - name: Docs-only pull request
         id: scope
         if: matrix.suite == 'process' && github.event_name == 'pull_request'
@@ -124,8 +142,8 @@ jobs:
           bash .github/scripts/lab-tag-check-test.sh
           for tags in swblock_lab_bigvol swblock_v11_format swblock_lab_bigvol,swblock_v11_format; do
             go vet -tags "$tags" ./core/geometry/ ./core/frontend/durable/ ./internal/buildinfo/ ./core/storage/
-            go test -count=1 -tags "$tags" -run 'Lab|Headroom|Revision' ./core/geometry/ ./core/frontend/durable/ ./internal/buildinfo/
-            go test -count=1 -tags "$tags" -run 'TestV11FormatFollowsItsOwnTagAlone' ./core/storage/
+            bash .github/scripts/record-go-test.sh "$CI_EVIDENCE_DIR/go-test.json" -count=1 -tags "$tags" -run 'Lab|Headroom|Revision' ./core/geometry/ ./core/frontend/durable/ ./internal/buildinfo/
+            bash .github/scripts/record-go-test.sh "$CI_EVIDENCE_DIR/go-test.json" -count=1 -tags "$tags" -run 'TestV11FormatFollowsItsOwnTagAlone' ./core/storage/
           done
 
       - name: Test default configuration
@@ -152,7 +170,7 @@ jobs:
           fi
           # 20m per package: core/storage alone took 602 s on tp04 on main
           # (2026-11-22), past the old 10m, so any PR touching it failed.
-          go test -p=1 -short -count=1 -timeout 20m $pkgs
+          bash .github/scripts/record-go-test.sh "$CI_EVIDENCE_DIR/go-test.json" -p=1 -short -count=1 -timeout 20m $pkgs
 
       - name: Format v3 tagged tests
         if: matrix.suite == 'unit'
@@ -164,7 +182,7 @@ jobs:
         run: |
           set -euo pipefail
           skip='^(TestDurableProviderV3_AttachesCompletedChunkBASE|TestDurableProviderV3_CompletedBASEDoesNotRestoreOlderHEAD|TestDurableProviderV3_DefersBASERetirementUntilLocalPresence|TestDurableProviderV3_FreshMarkerCrashKeepsCompletedBASE|TestDurableProviderV3_FreshMarkerCaptureCrashKeepsCompletedBASE)$'
-          go test -p=1 -count=1 -timeout 20m -tags swblock_format_v3_test -skip "$skip" \
+          bash .github/scripts/record-go-test.sh "$CI_EVIDENCE_DIR/go-test.json" -p=1 -count=1 -timeout 20m -tags swblock_format_v3_test -skip "$skip" \
             ./core/frontend/durable/ ./core/recovery/ ./core/replication/ ./core/transport/
 
       - name: Self-test of the required-tests gate
@@ -232,7 +250,7 @@ jobs:
           for spec in "./core/frontend/chunkstore/ ^TestIntegration" "./core/frontend/durable/ ^TestQD1LayoutSync"; do
             pkg=${spec%% *}; filter=${spec#* }
             log="$RUNNER_TEMP/integration-$(basename "$pkg").log"
-            go test -count=1 -v -timeout 20m -tags chunkstore_integration -run "$filter" "$pkg" 2>&1 | tee "$log"
+            bash .github/scripts/record-go-test.sh "$CI_EVIDENCE_DIR/go-test.json" -count=1 -v -timeout 20m -tags chunkstore_integration -run "$filter" "$pkg" 2>&1 | tee "$log"
             grep -q '^--- PASS: ' "$log" || { echo "no test of $pkg matched $filter"; exit 1; }
           done
 
@@ -266,7 +284,7 @@ jobs:
           TEST_TIMEOUT: 15m
           # A failed test copies each daemon's whole log here (keepFullLog);
           # the step below keeps them as the run's artifact.
-          SWBLOCK_TEST_LOG_DIR: ${{ runner.temp }}/process-level-logs
+          SWBLOCK_TEST_LOG_DIR: ${{ env.CI_EVIDENCE_DIR }}/daemon-logs
         run: |
           set -euo pipefail
           # SHARDS parallel shards, balanced by their last measured times
@@ -303,17 +321,30 @@ jobs:
           python3 -I .github/scripts/required-tests-check.py --status "$RUNNER_TEMP/process-level.status" \
             "$names" "$RUNNER_TEMP"/process-level-*.json
 
-      - name: Keep the process-level logs and shard results
-        # A failure's evidence outlives the runner's temp directory: each
-        # failed test's full daemon logs and every shard's raw JSON and log.
-        if: failure() && matrix.suite == 'process'
+      - name: Stop load evidence and collect raw process events
+        if: always()
+        continue-on-error: true
+        env:
+          SUITE: ${{ matrix.suite }}
+        run: |
+          if [ -z "${CI_EVIDENCE_DIR:-}" ]; then exit 0; fi
+          python3 -I .github/scripts/ci-load.py stop "$CI_EVIDENCE_DIR/load.tsv" || true
+          if [ "$SUITE" = process ]; then
+            mkdir -p "$CI_EVIDENCE_DIR/shards"
+            shopt -s nullglob
+            for file in "$RUNNER_TEMP"/process-level-*.json "$RUNNER_TEMP"/process-level-*.log "$RUNNER_TEMP"/process-level*.status; do
+              cp "$file" "$CI_EVIDENCE_DIR/shards/"
+            done
+            for file in "$CI_EVIDENCE_DIR"/shards/*.json; do cat "$file" >>"$CI_EVIDENCE_DIR/go-test.json"; done
+          fi
+
+      - name: Keep failed-job tests, load, daemon logs and shard results
+        # Both suites retain timed events and whole-job load. Process evidence
+        # also retains the original shard receipts and full daemon logs.
+        if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: process-level-${{ github.run_id }}-${{ github.run_attempt }}
-          path: |
-            ${{ runner.temp }}/process-level-logs
-            ${{ runner.temp }}/process-level-*.json
-            ${{ runner.temp }}/process-level-*.log
-            ${{ runner.temp }}/process-level-*.status
+          name: ci-${{ matrix.suite }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ env.CI_EVIDENCE_DIR }}
           retention-days: 14
           if-no-files-found: warn
