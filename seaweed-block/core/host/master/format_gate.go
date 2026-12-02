@@ -441,6 +441,22 @@ func (e errHostHoldsWork) Error() string {
 	return fmt.Sprintf("retire refused: host %q holds a lease or an assignment for volumes %s; move them first", e.server, strings.Join(e.volumes, ", "))
 }
 
+// errRetireStorage is a retire that failed to remove the host's record: a
+// storage failure, not a refusal (the host may still be registered).
+type errRetireStorage struct{ err error }
+
+func (e errRetireStorage) Error() string { return "retire: " + e.err.Error() }
+func (e errRetireStorage) Unwrap() error { return e.err }
+
+// metadata keys each held volume for the refusal's typed detail.
+func (e errHostHoldsWork) metadata() map[string]string {
+	md := make(map[string]string, len(e.volumes))
+	for _, v := range e.volumes {
+		md[lifecycleclient.VolumeMetadataPrefix+v] = e.server
+	}
+	return md
+}
+
 // FinalizeFormat raises the cluster's format level to 1 (FormatGate:
 // Finalize; FormatGateMaster: the one durable step). It is refused while a
 // host of finalizeHosts (one that holds work or has reported) does not read
@@ -580,7 +596,7 @@ func (h *Host) RetireHost(server, confirm string) error {
 		return errHostHoldsWork{server: server, volumes: vols}
 	}
 	if err := h.lifecycle.Nodes.RemoveNode(server); err != nil {
-		return fmt.Errorf("retire: %w", err)
+		return errRetireStorage{err}
 	}
 	h.reads.forget(server)
 	h.log.Printf("blockmaster: host %s retired from the node inventory", server)
@@ -626,9 +642,12 @@ func (s *services) RetireHost(ctx context.Context, req *control.RetireHostReques
 	defer s.host.workspaceMu.Unlock()
 	err := s.host.RetireHost(req.GetServerId(), req.GetConfirm())
 	var holds errHostHoldsWork
+	var storage errRetireStorage
 	switch {
 	case errors.As(err, &holds):
-		return nil, lifecycleclient.WithReason(status.New(codes.FailedPrecondition, err.Error()), lifecycleclient.ReasonHostHoldsWork).Err()
+		return nil, lifecycleclient.WithReasonMetadata(status.New(codes.FailedPrecondition, err.Error()), lifecycleclient.ReasonHostHoldsWork, holds.metadata()).Err()
+	case errors.As(err, &storage):
+		return nil, status.Error(codes.Internal, err.Error())
 	case err != nil:
 		return nil, status.Error(codes.FailedPrecondition, err.Error())
 	}

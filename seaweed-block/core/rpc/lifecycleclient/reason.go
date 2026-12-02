@@ -67,3 +67,7 @@ func ReasonDetail(err error) (string, map[string]string) {
 // HostMetadataPrefix keys one refused host in a reason's metadata:
 // "host.<server id>" maps to what that host reported.
 const HostMetadataPrefix = "host."
+
+// VolumeMetadataPrefix keys one volume in a reason's metadata:
+// "volume.<volume id>" maps to the host that holds it.
+const VolumeMetadataPrefix = "volume."

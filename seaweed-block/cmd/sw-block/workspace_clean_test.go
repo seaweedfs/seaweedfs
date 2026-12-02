@@ -173,3 +173,27 @@ func TestWorkspaceForceMoveJSONCarriesOnlyTheTypedReason(t *testing.T) {
 		})
 	}
 }
+
+// force-move --dry-run --json carries the preview's typed reason (the reason
+// the move itself would carry); a refusal with only message text carries
+// none.
+func TestWorkspaceForceMovePreviewJSONCarriesTheTypedReason(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		preview *control.WorkspaceMovePreview
+		want    string
+	}{
+		{"typed", &control.WorkspaceMovePreview{Reason: "move target node \"node-b\" reads format level 0", Code: "FailedPrecondition", ReasonCode: lifecycleclient.ReasonBinaryTooOld}, lifecycleclient.ReasonBinaryTooOld},
+		{"text-only", &control.WorkspaceMovePreview{Reason: "move target node \"node-b\" reads format level 0 (binary_too_old)", Code: "FailedPrecondition"}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := &fakeWorkspace{status: wsHolder(), preview: tc.preview}
+			addr, _ := startFakeWorkspace(t, f)
+			code, out, errOut := runCLI(forceMoveArgs(addr, "--confirm-forced", "vol@3", "--dry-run", "--json"))
+			var a workspaceForceMoveAnswer
+			if json.Unmarshal([]byte(out), &a) != nil || a.Admitted || a.Code != "FailedPrecondition" || a.Reason != tc.want {
+				t.Fatalf("exit=%d out=%q err=%q answer=%+v; want reason %q", code, out, errOut, a, tc.want)
+			}
+		})
+	}
+}
