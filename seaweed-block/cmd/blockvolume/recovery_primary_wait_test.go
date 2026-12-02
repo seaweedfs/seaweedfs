@@ -1,6 +1,7 @@
 package main_test
 
 import (
+	"fmt"
 	"github.com/seaweedfs/seaweed-block/core/host/volume"
 	"github.com/seaweedfs/seaweed-block/core/storage"
 	"testing"
@@ -12,7 +13,7 @@ func TestRecoveryPrimaryWaitUsesProgressNotTotalTime(t *testing.T) {
 	w := newRecoveryPrimaryWait(start)
 	for i := 1; i <= 6; i++ {
 		now := start.Add(time.Duration(i) * 20 * time.Second)
-		s := volume.RecoveryProgressStatus{ProcessID: "p1", Phase: storage.RecoveryFence, Completed: uint64(i) * 4 << 20, FenceBytes: uint64(i) * 4 << 20}
+		s := volume.RecoveryProgressStatus{ProcessID: "p1", Phase: storage.RecoveryFence, Completed: uint64(i) * 4 << 20, FenceBytes: uint64(i) * 4 << 20, CounterProgressAt: now}
 		if got, err := w.observe(now, s, false, true); got != "waiting" || err != nil {
 			t.Fatalf("progress %d: %s %v", i, got, err)
 		}
@@ -25,7 +26,7 @@ func TestRecoveryPrimaryWaitUsesProgressNotTotalTime(t *testing.T) {
 func TestRecoveryPrimaryWaitRejectsRepeatedSamplesAndStall(t *testing.T) {
 	start := time.Unix(1000, 0)
 	w := newRecoveryPrimaryWait(start)
-	s := volume.RecoveryProgressStatus{ProcessID: "p1", Phase: storage.RecoveryFence, Completed: 4 << 20, FenceBytes: 4 << 20}
+	s := volume.RecoveryProgressStatus{ProcessID: "p1", Phase: storage.RecoveryFence, Completed: 4 << 20, FenceBytes: 4 << 20, CounterProgressAt: start}
 	w.observe(start, s, false, true)
 	if _, err := w.observe(start.Add(30*time.Second), s, false, true); err == nil {
 		t.Fatal("identical counter renewed")
@@ -114,5 +115,51 @@ func TestRecoveryPrimaryWaitDoesNotCountPreReplayWork(t *testing.T) {
 	s.LastProgress = start.Add(69 * time.Second)
 	if _, err := w.observe(start.Add(70*time.Second), s, true, true); err == nil {
 		t.Fatal("phase-only timestamp hid counter silence")
+	}
+}
+
+func TestRecoveryPrimaryWaitExitNeedsTimelyWitness(t *testing.T) {
+	for _, phase := range []storage.RecoveryPhase{storage.RecoveryReplay, storage.RecoveryFence} {
+		for _, adopted := range []bool{false, true} {
+			t.Run(fmt.Sprintf("phase%d/primary%t", phase, adopted), func(t *testing.T) {
+				start := time.Unix(1000, 0)
+				w := newRecoveryPrimaryWait(start)
+				s := volume.RecoveryProgressStatus{ProcessID: "p1", Phase: phase, ReplayRecords: 1, CounterProgressAt: start}
+				if got, err := w.observe(start, s, false, true); got != "waiting" || err != nil {
+					t.Fatalf("setup: %s %v", got, err)
+				}
+				s.Phase = storage.RecoveryAttach
+				s.LastProgress = start.Add(31 * time.Second)
+				if got, err := w.observe(start.Add(31*time.Second), s, adopted, true); got != "unknown" || err != nil {
+					t.Fatalf("unproved exit became %s %v", got, err)
+				}
+			})
+		}
+	}
+	// A witnessed timely exit ends only the replay/fence window; a later
+	// PRIMARY may follow other bounded work without inventing more counters.
+	t.Run("timely-exit", func(t *testing.T) {
+		start := time.Unix(1000, 0)
+		w := newRecoveryPrimaryWait(start)
+		s := volume.RecoveryProgressStatus{ProcessID: "p1", Phase: storage.RecoveryFence, FenceBytes: 1, CounterProgressAt: start}
+		w.observe(start, s, false, true)
+		s.Phase = storage.RecoveryAttach
+		if got, err := w.observe(start.Add(29*time.Second), s, false, true); got != "waiting" || err != nil {
+			t.Fatalf("timely exit: %s %v", got, err)
+		}
+		if got, err := w.observe(start.Add(time.Minute), s, true, true); got != "primary" || err != nil {
+			t.Fatalf("witnessed exit: %s %v", got, err)
+		}
+	})
+}
+
+func TestRecoveryPrimaryWaitMissingCounterTimeIsUnknown(t *testing.T) {
+	start := time.Unix(1000, 0)
+	for _, adopted := range []bool{false, true} {
+		w := newRecoveryPrimaryWait(start)
+		s := volume.RecoveryProgressStatus{ProcessID: "p1", Phase: storage.RecoveryFence, FenceBytes: 1}
+		if got, err := w.observe(start.Add(31*time.Second), s, adopted, true); got != "unknown" || err != nil {
+			t.Fatalf("adopted=%t: missing timestamp became %s %v", adopted, got, err)
+		}
 	}
 }

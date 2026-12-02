@@ -42,7 +42,7 @@ func waitC3RecoveryPrimary(t *testing.T, d *daemon, addr, target string) {
 			if now.Sub(w.began) >= 15*time.Minute {
 				t.Skip("UNKNOWN: C3 recovery exceeded15min experiment ceiling")
 			}
-			t.Skipf("UNKNOWN: recovery observer unavailable for30s: %v", err)
+			t.Skipf("UNKNOWN: recovery observation lacks timely counter/exit evidence or was unavailable for30s: %v", err)
 		}
 		if waitErr != nil {
 			t.Fatalf("%s: %v; log tail:\n%s", d.name, waitErr, d.tail(40))

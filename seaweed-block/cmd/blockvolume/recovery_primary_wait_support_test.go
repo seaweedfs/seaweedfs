@@ -18,6 +18,7 @@ type recoveryPrimaryWait struct {
 	awaiting                  bool
 	fenceBytes, replayRecords uint64
 	windowStarted             bool
+	workActive                bool
 }
 
 func newRecoveryPrimaryWait(now time.Time) *recoveryPrimaryWait {
@@ -46,16 +47,18 @@ func (w *recoveryPrimaryWait) observe(now time.Time, s volume.RecoveryProgressSt
 	if s.FenceBytes > w.fenceBytes || s.ReplayRecords > w.replayRecords {
 		completedAt := s.CounterProgressAt
 		if completedAt.IsZero() {
-			completedAt = now
+			return "unknown", nil
 		}
 		if w.windowStarted && !w.awaiting && completedAt.Sub(w.last) >= 30*time.Second {
 			return "", fmt.Errorf("completed recovery gap reached30s before late work")
 		}
 		w.fenceBytes, w.replayRecords, w.last = s.FenceBytes, s.ReplayRecords, completedAt
 		w.windowStarted = true
+		w.workActive = true
 	}
 	if !w.windowStarted && (s.Phase == storage.RecoveryReplay || s.Phase == storage.RecoveryFence) {
 		w.windowStarted = true
+		w.workActive = true
 		w.last = now
 	}
 	w.phase, w.completed = s.Phase, s.Completed
@@ -69,6 +72,16 @@ func (w *recoveryPrimaryWait) observe(now time.Time, s volume.RecoveryProgressSt
 	w.awaiting = s.AwaitingAuthority
 	if !s.AwaitingAuthority && (s.Phase == storage.RecoveryReplay || s.Phase == storage.RecoveryFence) && now.Sub(w.last) >= 30*time.Second {
 		return "", fmt.Errorf("no completed recovery work for30s (phase %d completed %d)", w.phase, w.completed)
+	}
+	// Phase-only completion is not a counter. Once replay/fence was seen,
+	// its exit must itself be observed inside the last completed-work window.
+	// A late attach sample cannot prove when that exit occurred, even when
+	// PRIMARY is already logged or a general LastProgress timestamp moved.
+	if w.workActive && s.Phase != storage.RecoveryReplay && s.Phase != storage.RecoveryFence {
+		if now.Sub(w.last) >= 30*time.Second {
+			return "unknown", nil
+		}
+		w.workActive = false
 	}
 	if adopted && s.ProcessID != "" {
 		return "primary", nil

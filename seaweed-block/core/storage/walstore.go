@@ -1155,23 +1155,6 @@ func (s *WALStore) Close() (err error) {
 	h := s.chunk.Load()
 	s.captureMu.Unlock()
 	defer func() { s.closeResult = err; close(s.closeComplete) }()
-	stopObservations := make(chan struct{})
-	observationsDone := make(chan struct{})
-	go func() {
-		defer close(observationsDone)
-		ticker := time.NewTicker(time.Second)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-stopObservations:
-				return
-			case <-ticker.C:
-				p := s.ReclaimProgress()
-				fmt.Fprintf(os.Stderr, "storage: stop progress reclaimed=%d extent=%d phase=%s\n", p.ReclaimedBytes, p.ExtentBytes, p.Phase)
-			}
-		}
-	}()
-	defer func() { close(stopObservations); <-observationsDone }()
 	phases := StoreStopPhases{}
 	defer func() {
 		phases.AtNs = time.Now().UnixNano()
@@ -1180,7 +1163,6 @@ func (s *WALStore) Close() (err error) {
 			phases.Error = err.Error()
 		}
 		s.lastStop.Store(&phases)
-		fmt.Fprintf(os.Stderr, "storage: stop phases=%+v\n", phases)
 	}()
 
 	if s.testCloseSnapshot != nil {
@@ -1192,13 +1174,11 @@ func (s *WALStore) Close() (err error) {
 	defer func() { err = errors.Join(err, closerErr) }()
 	if h != nil {
 		start := time.Now()
-		fmt.Fprintln(os.Stderr, "storage: stop phase=chunk_close")
 		closerErr = h.closer()
 		phases.ChunkCloseNs = time.Since(start).Nanoseconds()
 	}
 
 	lifecycleStart := time.Now()
-	fmt.Fprintln(os.Stderr, "storage: stop phase=lifecycle_wait")
 	s.lifecycleMu.Lock()
 	phases.LifecycleWaitNs = time.Since(lifecycleStart).Nanoseconds()
 	defer s.lifecycleMu.Unlock()
@@ -1219,13 +1199,11 @@ func (s *WALStore) Close() (err error) {
 	var flushErr error
 	if s.flusher != nil {
 		start := time.Now()
-		fmt.Fprintln(os.Stderr, "storage: stop phase=flusher_stop")
 		flushErr = s.flusher.Stop()
 		phases.FlusherStopNs = time.Since(start).Nanoseconds()
 	}
 	if s.committer != nil {
 		start := time.Now()
-		fmt.Fprintln(os.Stderr, "storage: stop phase=committer_stop")
 		s.committer.Stop()
 		phases.CommitterStopNs = time.Since(start).Nanoseconds()
 	}
