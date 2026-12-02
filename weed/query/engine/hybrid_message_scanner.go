@@ -543,7 +543,7 @@ func (hms *HybridMessageScanner) scanPartitionHybridWithStats(ctx context.Contex
 	}
 
 	// Add streaming flushed data source (live logs + Parquet files)
-	flushedDataSource := NewStreamingFlushedDataSource(hms, partition, options)
+	flushedDataSource := NewStreamingFlushedDataSource(ctx, hms, partition, options)
 	dataSources = append(dataSources, flushedDataSource)
 
 	// STEP 3: Use streaming merge for memory-efficient chronological ordering
@@ -1541,6 +1541,7 @@ func (s *SliceDataSource) Close() error {
 
 // StreamingFlushedDataSource provides streaming access to flushed data
 type StreamingFlushedDataSource struct {
+	ctx          context.Context
 	hms          *HybridMessageScanner
 	partition    topic.Partition
 	options      HybridScanOptions
@@ -1556,8 +1557,9 @@ type StreamingFlushedDataSource struct {
 	mu        sync.RWMutex
 }
 
-func NewStreamingFlushedDataSource(hms *HybridMessageScanner, partition topic.Partition, options HybridScanOptions) *StreamingFlushedDataSource {
+func NewStreamingFlushedDataSource(ctx context.Context, hms *HybridMessageScanner, partition topic.Partition, options HybridScanOptions) *StreamingFlushedDataSource {
 	s := &StreamingFlushedDataSource{
+		ctx:        ctx,
 		hms:        hms,
 		partition:  partition,
 		options:    options,
@@ -1566,7 +1568,7 @@ func NewStreamingFlushedDataSource(hms *HybridMessageScanner, partition topic.Pa
 		doneChan:   make(chan struct{}),
 		started:    false,
 	}
-	table := hms.partitionTable(partition)
+	table := hms.partitionTable(ctx, partition)
 	s.mergedReadFn = logstore.GenMergedReadFunc(hms.filerClient, hms.topic, partition, func() (logstore.TableReader, error) {
 		reader, err := table()
 		if reader != nil {
@@ -1690,6 +1692,8 @@ func (s *StreamingFlushedDataSource) startStreaming() {
 					return false, nil
 				case <-s.doneChan:
 					return true, nil
+				case <-s.ctx.Done():
+					return true, s.ctx.Err()
 				}
 			}
 		}
@@ -1729,6 +1733,8 @@ func (s *StreamingFlushedDataSource) Next() (*HybridScanResult, error) {
 		return nil, err
 	case <-s.doneChan:
 		return nil, nil
+	case <-s.ctx.Done():
+		return nil, s.ctx.Err()
 	}
 }
 

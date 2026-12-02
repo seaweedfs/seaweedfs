@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"path"
+	"strings"
 	"testing"
 	"time"
 
@@ -147,5 +148,42 @@ func TestScanOfATopicTableMatchesItsLogs(t *testing.T) {
 	}
 	if _, fast := (&SQLEngine{}).tryFastParquetAggregationWithPlan(context.Background(), hms, []AggregationSpec{{Function: FuncCOUNT, Column: "*"}}, nil, 0, 0, nil); fast {
 		t.Error("counted a table-backed topic from parquet statistics, which hold none of its table's rows")
+	}
+}
+
+// A query cancelled while its table lookup stalls returns at once.
+func TestCancelledScanOfAStalledTableReturns(t *testing.T) {
+	f := topictabletest.StartFiler(t)
+	tiered := topic.NewTopic("test", "tiered")
+	tb := topictabletest.NewTable(t, f, tiered, tableRecordType)
+	f.PutTopicConf(t, tiered, &mq_pb.ConfigureTopicResponse{MessageRecordType: tableRecordType, Table: tb.Ref})
+	putPartitionDirs(f, tiered)
+	f.PutLogFile(t, tiered, tablePartitionA, tableMessages(t, 0, 3)...)
+
+	release := make(chan struct{})
+	t.Cleanup(func() { close(release) })
+	f.OnLookup = func(dir, _ string) {
+		if strings.HasPrefix(dir, "/buckets") {
+			<-release
+		}
+	}
+	hms, err := NewHybridMessageScanner(f.FilerClient(), tableTestBroker{}, tiered.Namespace, tiered.Name, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, _, err := hms.ScanWithStats(ctx, HybridScanOptions{Limit: -1, Predicate: func(*schema_pb.RecordValue) bool { return true }})
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("a scan of a table that never answered succeeded")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("a cancelled scan stayed blocked on its table lookup")
 	}
 }

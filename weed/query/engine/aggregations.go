@@ -685,7 +685,7 @@ func (e *SQLEngine) tryFastParquetAggregationWithPlan(ctx context.Context, hybri
 		return nil, false
 	}
 	// the statistics are of partition-directory parquet and logs, which hold none of a table's rows
-	if table, err := hybridScanner.topicTable(); err != nil || table != nil {
+	if table, err := hybridScanner.topicTable(ctx); err != nil || table != nil {
 		return nil, false
 	}
 

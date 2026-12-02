@@ -14,13 +14,13 @@ import (
 
 // topicTable is the Iceberg table the scanned topic's topic.conf names, nil
 // when it names none, read once per scanner.
-func (hms *HybridMessageScanner) topicTable() (*mq_pb.TopicTable, error) {
+func (hms *HybridMessageScanner) topicTable(ctx context.Context) (*mq_pb.TopicTable, error) {
 	hms.tableOnce.Do(func() {
 		if hms.filerClient == nil {
 			return
 		}
 		hms.tableErr = hms.filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
-			conf, err := hms.topic.ReadConfFile(client)
+			conf, _, err := hms.topic.ReadConfFileWithMetadata(ctx, client)
 			if errors.Is(err, filer_pb.ErrNotFound) {
 				return nil
 			}
@@ -38,15 +38,16 @@ func (hms *HybridMessageScanner) topicTable() (*mq_pb.TopicTable, error) {
 }
 
 // partitionTable hands the scan of partition p below its table's high-water
-// mark to the topic's table, its data files pruned by _partition, _offset and _ts_ns.
-func (hms *HybridMessageScanner) partitionTable(p topic.Partition) logstore.PartitionTable {
+// mark to the topic's table, its data files pruned by _partition, _offset and
+// _ts_ns, looked up under the query's ctx.
+func (hms *HybridMessageScanner) partitionTable(ctx context.Context, p topic.Partition) logstore.PartitionTable {
 	name := topictable.PartitionName(hms.topic, p)
 	return func() (logstore.TableReader, error) {
-		tt, err := hms.topicTable()
+		tt, err := hms.topicTable(ctx)
 		if err != nil || tt == nil {
 			return nil, err
 		}
-		view, err := hms.tableViews.View(context.Background(), hms.topic, tt, topictable.ViewRefresh)
+		view, err := hms.tableViews.View(ctx, hms.topic, tt, topictable.ViewRefresh)
 		if err != nil {
 			return nil, err
 		}
