@@ -34,6 +34,9 @@ func (s *WALStore) recordMapWriteV3(lba, lsn uint64) {
 		e.Local = e.Local.mark(lba%cb, count)
 	}
 	v.mapEntries.set(index, e)
+	if h := s.chunk.Load(); h != nil {
+		h.sink.OnMapEntryChange(uint64(index))
+	}
 }
 
 // Recover may scan retained records already represented by the durable bitmap.

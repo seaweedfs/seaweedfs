@@ -37,8 +37,9 @@ type leaseDerived struct {
 // restart+TTL; a barrier adds the skew bound to it) is owned by the view; d
 // is derived.
 type leaseView struct {
-	d        leaseDerived
-	deadline time.Time
+	d         leaseDerived
+	deadline  time.Time
+	extending bool // format level 0: an extender of this volume's horizon is admitted
 }
 
 // deriveLeaseLocked computes the derived lease view from published state.
@@ -125,7 +126,16 @@ func (p *Publisher) setLeaseDeadlineLocked(volume string, t time.Time, raise boo
 // deadline), never a persisted value. Without a deadline (a published lease
 // always has one) it reports 0, which gives the host no validity: fail
 // closed.
-func (lv *leaseView) replyExpiryNS() int64 {
+//
+// At format level 0 it is v1.0's: the granted deadline, never above the
+// persisted horizon (min(horizon, deadline)).
+func (lv *leaseView) replyExpiryNS(level uint32) int64 {
+	if level == 0 {
+		if lv.deadline.IsZero() {
+			return lv.d.horizon
+		}
+		return min(lv.deadline.UnixNano(), lv.d.horizon)
+	}
 	if lv.deadline.IsZero() {
 		return 0
 	}
@@ -152,7 +162,7 @@ func (p *Publisher) WorkspaceLeaseReply(volume string) (WorkspaceLease, bool) {
 		return WorkspaceLease{}, false
 	}
 	l := lv.d.lease
-	l.ExpiresAtNS = lv.replyExpiryNS()
+	l.ExpiresAtNS = lv.replyExpiryNS(p.formatLevel)
 	return l, true
 }
 
@@ -262,11 +272,11 @@ func (p *Publisher) RenewWorkspaceLease(ctx context.Context, volume, holder stri
 	}
 	if lv.d.revoking { // tell the host to drain; never extend
 		l := lv.d.lease
-		l.ExpiresAtNS = lv.replyExpiryNS()
+		l.ExpiresAtNS = lv.replyExpiryNS(p.formatLevel)
 		unlock()
 		return l, nil
 	}
-	if !now.Before(lv.deadline) {
+	if !now.Before(lv.deadline) || (p.formatLevel == 0 && now.UnixNano() >= lv.d.horizon) {
 		unlock()
 		return p.regrantWorkspaceLease(ctx, volume, holder, epoch)
 	}
@@ -276,6 +286,9 @@ func (p *Publisher) RenewWorkspaceLease(ctx context.Context, volume, holder stri
 		unlock()
 		return WorkspaceLease{}, fmt.Errorf("workspace durable store unavailable or uncertain")
 	}
+	if p.formatLevel == 0 {
+		return p.renewV100Locked(volume, holder, epoch, lv, now) // releases leaseMu
+	}
 	// The grant stays a time.Time with its monotonic reading: the deadline
 	// it raises is what admission compares (this process's own clock); only
 	// the reply carries wall nanoseconds.
@@ -284,8 +297,9 @@ func (p *Publisher) RenewWorkspaceLease(ctx context.Context, volume, holder stri
 	// bound, leaseFact) would make the host fence on an invalid reply and lose
 	// its remaining validity; refuse with an error instead.
 	if p.deadlineValidity(grant, lv.d.maxSkewNS, now) == 0 {
+		skew := lv.d.maxSkewNS // the view is leaseMu's: read it before the unlock
 		unlock()
-		return WorkspaceLease{}, fmt.Errorf("workspace lease: a grant of %s leaves no host validity under skew bound %s", p.workspaceTTL, time.Duration(lv.d.maxSkewNS))
+		return WorkspaceLease{}, fmt.Errorf("workspace lease: a grant of %s leaves no host validity under skew bound %s", p.workspaceTTL, time.Duration(skew))
 	}
 	if grant.After(lv.deadline) {
 		lv.deadline = grant
@@ -376,9 +390,15 @@ func (p *Publisher) regrantWorkspaceLease(ctx context.Context, volume, holder st
 		// start; it never compares clocks.
 		skew := p.workspaceSkew(s.Lease)
 		retry := max(p.leaseDeadlineLocked(volume).Add(skew).Sub(now), 0)
+		if p.formatLevel == 0 {
+			retry = max(retry, time.Unix(0, s.Lease.ExpiresAtNS).Add(skew).Sub(now))
+		}
 		return WorkspaceLease{}, &LeaseBarrierError{Until: now.Add(retry), RetryAfter: retry, err: err}
 	}
 	lease, grant := p.newWorkspaceLease(holder, epoch, now)
+	if p.formatLevel == 0 {
+		lease.ExpiresAtNS = max(lease.ExpiresAtNS, s.Lease.ExpiresAtNS) // v1.0: the horizon never drops
+	}
 	lease.MaxClockSkewNS = int64(p.workspaceSkew(s.Lease))
 	s.Lease = lease
 	if err := p.persistWorkspaceLocked(volume, s); err != nil {

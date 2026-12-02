@@ -9,22 +9,22 @@ import (
 	"github.com/seaweedfs/seaweed-block/core/chunkkernel"
 )
 
-// withV11Format turns the draft v1.1 store format on for one test (release
-// builds keep it off; this package's tests run serially).
+// withV11Format makes every attach of one test run at format level 1 (the
+// v1.1 store format; this package's tests run serially).
 func withV11Format(t *testing.T) {
 	t.Helper()
-	prev := chunkV11Format
-	chunkV11Format = true
-	t.Cleanup(func() { chunkV11Format = prev })
+	prev := chunkFormatLevelTestFloor
+	chunkFormatLevelTestFloor = 1
+	t.Cleanup(func() { chunkFormatLevelTestFloor = prev })
 }
 
 // v10Only runs a test on the v1.0 store format (.chunkpresence), whatever
 // format the run selected: what it asserts is v1.0's.
 func v10Only(t *testing.T) {
 	t.Helper()
-	prev := chunkV11Format
-	chunkV11Format = false
-	t.Cleanup(func() { chunkV11Format = prev })
+	prev := chunkFormatLevelTestFloor
+	chunkFormatLevelTestFloor = 0
+	t.Cleanup(func() { chunkFormatLevelTestFloor = prev })
 }
 
 // v11Store is a mapped store, recovered, with extent draining held: what a

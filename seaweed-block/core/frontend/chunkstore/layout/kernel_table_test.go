@@ -168,7 +168,7 @@ func kernelCell(t *testing.T, state, entry string) string {
 		o.put(rel, raw, "s1")
 		cursor := ListCursor{Ref: ref, Kind: p.Kind, Producer: p.Producer, Generation: p.Generation}
 		if entry == "PublishList" {
-			_, err = RunPublishList(ctx, cs, me, "s1", h.Gen, cursor)
+			_, err = RunPublishList(WithFormatLevel(ctx, 1), cs, me, "s1", h.Gen, cursor) // a v1.1 writer runs at level 1
 		} else {
 			if nv.memHead.h != nil {
 				nv.memHead.h.Version = HeadVersion1

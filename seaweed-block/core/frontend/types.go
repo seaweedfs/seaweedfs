@@ -36,6 +36,10 @@ type Projection struct {
 	Epoch           uint64 // the authority epoch of the current assignment
 	EndpointVersion uint64 // the assignment's endpoint version within the epoch
 	Healthy         bool   // the replica may serve I/O at this epoch
+	// FormatLevel is the cluster format level the master's assignment
+	// carries (0 when absent: an older master, or none yet): an attach may
+	// raise a store to the v1.1 format only at level 1.
+	FormatLevel uint32
 }
 
 // ProjectionView is the read-only seam between adapter/engine

@@ -681,7 +681,19 @@ func runTransition(ctx context.Context, st HeadStore, cause HeadWriteCause, t fu
 	if err != nil || !changed {
 		return next, err
 	}
-	if err := next.check(); err != nil {
+	// The format level guard judges the write first (it refuses only a raise
+	// of HEAD from version 0 to 1 below level 1; stamping never changes the
+	// version), so a refused write is never stamped. Then every write that
+	// leaves a version-1 HEAD stamps its unstamped snapshots here, once for
+	// every writer: a legacy snapshot of an upgraded volume and one this
+	// write creates both get this write's generation.
+	if err := checkFormatLevel(ctx, h, next); err != nil {
+		return Head{}, err
+	}
+	if next, err = next.stampedForWrite(h.Gen); err != nil {
+		return Head{}, err
+	}
+	if err := next.checkWrite(); err != nil {
 		return Head{}, err
 	}
 	// Preserve the observed session for logging when the transition closes it.

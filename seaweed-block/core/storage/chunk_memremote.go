@@ -23,6 +23,24 @@ type MemChunkRemote struct {
 	// Begin that opened one, aborts every Abort that ended one.
 	session          string
 	sessions, aborts int
+	// writeV11: its layer set the v1.1 HEAD format; headV11: a CAS made
+	// under it installed a version-1 HEAD (one way, as a real HEAD).
+	writeV11, headV11 bool
+}
+
+// SetHeadFormat is ChunkHeadFormatter: the HEAD format its CASes write.
+func (m *MemChunkRemote) SetHeadFormat(v11 bool, _ uint8) bool {
+	m.mu.Lock()
+	m.writeV11 = v11
+	m.mu.Unlock()
+	return true
+}
+
+// HeadV11 is ChunkHeadFormatter: whether its HEAD is version 1.
+func (m *MemChunkRemote) HeadV11() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.headV11
 }
 
 func NewMemChunkRemote() *MemChunkRemote {
@@ -123,6 +141,9 @@ func (m *MemChunkRemote) CASHead(ctx context.Context, expected chunkHeadVersion,
 	installed := copyHead(next)
 	installed.Gen = m.head.Gen + 1
 	m.head = installed
+	if m.writeV11 {
+		m.headV11 = true
+	}
 	m.session = "" // the commit ends the cut's session
 	return installed.Gen, nil
 }
