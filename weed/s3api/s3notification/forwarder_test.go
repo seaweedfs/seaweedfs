@@ -785,6 +785,40 @@ func TestAnUnsealedGenerationHoldsTheRetiredOnesAfterIt(t *testing.T) {
 	waitForRecords(t, s.hook, []string{"g1", "g2", "g3"})
 }
 
+// While the stored offsets cannot be listed, an older generation may still be
+// unsealed, so retired generations are held as well as the current ones.
+func TestAFailedListingHoldsTheRetiredGenerations(t *testing.T) {
+	s := newForwarderSetup(t)
+	s.broker.repartition(5_000_000_123, 2)
+	s.broker.appendRecords("g1")
+	s.broker.setSealed(5_000_000_123, false)
+	s.broker.repartition(7_000_000_123, 2)
+	s.broker.appendRecords("g2")
+	s.broker.repartition(9_000_000_456, 4)
+	s.broker.appendRecords("g3")
+	s.positions.addDirs(5_000_000_123, 2)
+	s.positions.mu.Lock()
+	s.positions.failLists = 1 << 20
+	s.positions.mu.Unlock()
+
+	s.forwarder(t, "gw1").Sync(s.registry(t, "unlisted-retired"))
+	time.Sleep(10 * 20 * time.Millisecond)
+	if got := s.hook.deliveredNames(t); len(got) != 0 {
+		t.Fatalf("delivered %v while the stored offsets could not be listed, want nothing yet", got)
+	}
+
+	s.positions.mu.Lock()
+	s.positions.failLists = 0
+	s.positions.mu.Unlock()
+	time.Sleep(10 * 20 * time.Millisecond)
+	if got := s.hook.deliveredNames(t); len(got) != 0 {
+		t.Fatalf("delivered %v with the oldest generation unsealed, want nothing yet", got)
+	}
+
+	s.broker.setSealed(5_000_000_123, true)
+	waitForRecords(t, s.hook, []string{"g1", "g2", "g3"})
+}
+
 // A lead that cannot list the stored offsets does not know whether an old range
 // is still unsealed, so it holds the new ranges until a listing succeeds.
 func TestForwarderHoldsTheNewRangesUntilItCanListStoredOffsets(t *testing.T) {

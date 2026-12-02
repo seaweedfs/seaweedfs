@@ -333,7 +333,7 @@ func (tf *targetForwarder) lead(ctx context.Context, lock forwarderLock, generat
 	defer cancel()
 	settled := map[string]bool{}
 	var unsettled []string
-	// a failed check says nothing about the old ranges, so it holds the current ones too
+	// a failed check says nothing about the old ranges, so it holds every range not yet running
 	checked, checks := false, tf.backoff()
 	var recheck <-chan time.Time
 	check := func() {
@@ -404,7 +404,7 @@ func (tf *targetForwarder) lead(ctx context.Context, lock forwarderLock, generat
 			}
 		}
 		for _, r := range retired {
-			if loops[dir(r)] == nil && r.partition.UnixTimeNs == oldest {
+			if loops[dir(r)] == nil && checked && r.partition.UnixTimeNs == oldest {
 				glog.V(0).Infof("notification target %s: forwarding retired partition %v up to offset %d", tf.name, r.partition, r.highWaterMark.Load())
 				start(r)
 			}
