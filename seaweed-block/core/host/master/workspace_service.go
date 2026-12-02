@@ -455,8 +455,8 @@ func (s *services) workspaceMoveCheckLocked(q *control.WorkspaceMove) (req autho
 	// after these endpoint and binding checks, also for a same-host target.
 	case !replay && s.host.colocatedTargetRefused(target.ServerID):
 		refusal = fmt.Sprintf("move target node %q shares the authority store's file system (strict journal isolation)", target.ServerID)
-	case !replay && s.host.formatTooOld(target.ServerID) != "":
-		refusal = "move target " + s.host.formatTooOld(target.ServerID)
+	case !replay && s.host.placementTooOld(target.ServerID) != "":
+		refusal = "move target " + s.host.placementTooOld(target.ServerID)
 	case !matched:
 		refusal = fmt.Sprintf("move target endpoints %s/%s on %q are not registered (%s)", q.GetTargetDataAddr(), q.GetTargetCtrlAddr(), target.ServerID, registeredTargetEndpoints(target, bindings, explicit))
 	}

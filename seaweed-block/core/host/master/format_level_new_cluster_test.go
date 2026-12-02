@@ -4,15 +4,12 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 	"time"
 
+	"github.com/seaweedfs/seaweed-block/core/authority"
 	"github.com/seaweedfs/seaweed-block/core/lifecycle"
 	control "github.com/seaweedfs/seaweed-block/core/rpc/control"
-	"github.com/seaweedfs/seaweed-block/core/rpc/lifecycleclient"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
 )
 
 // Only a master with no prior authority state starts at the current level:
@@ -69,12 +66,13 @@ func TestANewClusterStartsAtTheCurrentFormatLevel(t *testing.T) {
 	}
 }
 
-// On a new cluster (level 1) a node that has not reported is unknown, and
-// unknown counts as old: placement onto it answers the typed, retryable
-// AWAITING_FIRST_REPORT naming it, and the cluster status shows it as
-// awaiting report; after its first heartbeat (reads level 1) the same
-// placement succeeds and the condition is gone.
-func TestANewClusterPlacesOnANodeOnlyAfterItsFirstReport(t *testing.T) {
+// On a new cluster (level 1) a node that has not reported is placeable (one
+// process per volume, created then started, cannot have reported at its
+// placement) and shows as awaiting report; it is not granted until its own
+// report: the publication of its line is refused and its publish never runs;
+// after its first heartbeat (reads level 1) the line is published and the
+// condition is gone (r2.875).
+func TestANewClusterPlacesAnUnreportedNodeAndGrantsAfterItsReport(t *testing.T) {
 	r := newIsolationRig(t, false, t.TempDir(), t.TempDir())
 	if r.m.formatLevel() != 1 {
 		t.Fatalf("setup: level %d, want 1", r.m.formatLevel())
@@ -86,13 +84,8 @@ func TestANewClusterPlacesOnANodeOnlyAfterItsFirstReport(t *testing.T) {
 	if _, err := r.ws.RegisterWorkspaceBinding(r.ctx, &control.WorkspaceBinding{VolumeId: "fresh", ServerId: "node-b", DataAddr: "127.0.0.1:19321", CtrlAddr: "127.0.0.1:19322"}); err != nil {
 		t.Fatal(err)
 	}
-	place := func() error {
-		_, err := r.ws.PlaceWorkspace(r.ctx, &control.WorkspacePlacement{VolumeId: "fresh", ServerId: "node-b", ReplicaId: "r1"})
-		return err
-	}
-	err := place()
-	if status.Code(err) != codes.Unavailable || reasonOf(err) != lifecycleclient.ReasonAwaitingFirstReport || !strings.Contains(status.Convert(err).Message(), `"node-b"`) {
-		t.Fatalf("placement before node-b's first report: %v (reason %q), want Unavailable AWAITING_FIRST_REPORT naming node-b", err, reasonOf(err))
+	if _, err := r.ws.PlaceWorkspace(r.ctx, &control.WorkspacePlacement{VolumeId: "fresh", ServerId: "node-b", ReplicaId: "r1"}); err != nil {
+		t.Fatalf("placement onto node-b before its first report: %v, want placed", err)
 	}
 	awaiting := func() bool {
 		for _, n := range r.m.ObservationSnapshot(time.Now()).Nodes {
@@ -107,11 +100,20 @@ func TestANewClusterPlacesOnANodeOnlyAfterItsFirstReport(t *testing.T) {
 	if !awaiting() {
 		t.Fatal("the cluster status does not show node-b as awaiting report")
 	}
-	if err := r.fgHeartbeat("node-b", 1); err != nil {
+	grant := func() (bool, error) {
+		published := false
+		err := r.m.admitWorkspacePublication(authority.AssignmentAsk{VolumeID: "fresh", ReplicaID: "r1", DataAddr: "127.0.0.1:19321", CtrlAddr: "127.0.0.1:19322", Intent: authority.IntentBind},
+			func() error { published = true; return nil })
+		return published, err
+	}
+	if published, err := grant(); err == nil || published {
+		t.Fatalf("the grant before node-b's report: err %v, published %v; want no grant", err, published)
+	}
+	if err := r.fgProcessHeartbeat("node-b", "proc-b", "fresh", 1); err != nil {
 		t.Fatal(err)
 	}
-	if err := place(); err != nil {
-		t.Fatalf("placement after node-b's first report: %v", err)
+	if published, err := grant(); err != nil || !published {
+		t.Fatalf("the grant after node-b's report: err %v, published %v; want granted", err, published)
 	}
 	if awaiting() {
 		t.Fatal("node-b still shows awaiting report after its first heartbeat")

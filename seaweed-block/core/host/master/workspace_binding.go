@@ -285,8 +285,11 @@ func (h *Host) admitWorkspacePublicationNow(ask authority.AssignmentAsk, publish
 		epoch = line.Epoch
 	}
 	server := h.workspaceSourceHost(ask.VolumeID, ask.ReplicaID, epoch)
-	// The format gate at the last boundary: an ask decided on observations
-	// taken before its server reported a lower read level is not published.
+	// The format gate at the grant (r2.875): an authority line is published
+	// only to a server whose own report reads the cluster's level; no report
+	// means no grant (the ask waits for it), and an ask decided on
+	// observations taken before its server reported a lower level is not
+	// published.
 	if why := h.formatTooOld(server); why != "" {
 		return fmt.Errorf("workspace publication: %s", why)
 	}

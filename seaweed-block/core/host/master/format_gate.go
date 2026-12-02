@@ -137,9 +137,10 @@ type formatLevelState struct{ v atomic.Uint32 }
 // finalizes the v1.1 format.
 func (h *Host) formatLevel() uint32 { return h.format.v.Load() }
 
-// formatEligible reports whether server may be given new work (placement, a
-// move, a failover) at the cluster's format level: its binary reads that
-// level. At level 0 every server is.
+// formatEligible reports whether server may be GRANTED work (an authority
+// line published to it, and with it its lease) at the cluster's format
+// level: its own report says its binary reads that level; no report means
+// no grant (r2.875: NoStrand holds at grant). At level 0 every server is.
 func (h *Host) formatEligible(server string) bool {
 	level := h.formatLevel()
 	if level == 0 {
@@ -149,9 +150,9 @@ func (h *Host) formatEligible(server string) bool {
 	return ok && reads >= level
 }
 
-// awaitingFirstReport reports whether server is refused new work only for
-// lack of a report: the cluster's level is above 0 and server has reported
-// no read level since this master started (unknown counts as old).
+// awaitingFirstReport reports whether server has reported no read level
+// since this master started while the cluster's level is above 0: a status
+// state (it gets no grant until it reports), never a placement refusal.
 func (h *Host) awaitingFirstReport(server string) bool {
 	if h.formatLevel() == 0 {
 		return false
@@ -160,18 +161,33 @@ func (h *Host) awaitingFirstReport(server string) bool {
 	return !ok
 }
 
-// formatRefusal is formatTooOld as an RPC error: a node that has not reported
-// yet is refused typed and retryable (AWAITING_FIRST_REPORT, naming it); a
-// node that reported a lower level keeps the plain refusal.
+// placementTooOld names why server may not be chosen as a placement target
+// (create, move, restore target, a failover candidate), or "" when it may:
+// only a KNOWN-old report refuses (r2.875). An unknown server is placeable,
+// since with one process per volume and create-then-start a placement target
+// cannot have reported yet; the grant (formatTooOld) still needs its report.
+func (h *Host) placementTooOld(server string) string {
+	level := h.formatLevel()
+	if level == 0 {
+		return ""
+	}
+	reads, ok := h.reads.of(server, h.servedBy(server))
+	if !ok || reads >= level {
+		return ""
+	}
+	return fmt.Sprintf("node %q reads format level %d (the lowest of its processes); the cluster's format level is %d (binary_too_old)", server, reads, level)
+}
+
+// placementEligible: server may be chosen as a placement target.
+func (h *Host) placementEligible(server string) bool { return h.placementTooOld(server) == "" }
+
+// formatRefusal is placementTooOld as an RPC error, typed binary_too_old.
 func (h *Host) formatRefusal(prefix, server string) error {
-	why := h.formatTooOld(server)
+	why := h.placementTooOld(server)
 	if why == "" {
 		return nil
 	}
-	if h.awaitingFirstReport(server) {
-		return lifecycleclient.WithReason(status.New(codes.Unavailable, prefix+why+"; retry after its first heartbeat"), lifecycleclient.ReasonAwaitingFirstReport).Err()
-	}
-	return workspaceError(fmt.Errorf("%s%s", prefix, why))
+	return lifecycleclient.WithReason(status.New(codes.FailedPrecondition, prefix+why), lifecycleclient.ReasonBinaryTooOld).Err()
 }
 
 // formatTooOld names why server is not format-eligible, or "" when it is.

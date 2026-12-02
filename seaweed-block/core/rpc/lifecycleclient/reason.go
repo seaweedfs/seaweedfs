@@ -26,11 +26,6 @@ const (
 	// ReasonHostHoldsWork: a host retire was refused because the host still
 	// holds a lease or an assignment for a volume.
 	ReasonHostHoldsWork = "HOST_HOLDS_WORK"
-	// ReasonAwaitingFirstReport: new work was refused because the named node
-	// has not reported which format level its binary reads (no heartbeat
-	// since the master started) and the cluster's level is above 0; unknown
-	// counts as old. Retryable: it clears with the node's first report.
-	ReasonAwaitingFirstReport = "AWAITING_FIRST_REPORT"
 )
 
 // WithReason returns st with an ErrorInfo detail carrying reason in

@@ -89,7 +89,19 @@ func TestFormatGateRefusesPlacementAndMoveOntoAnOldHost(t *testing.T) {
 				_, placeErr := r.ws.PlaceWorkspace(r.ctx, &control.WorkspacePlacement{VolumeId: "fresh", ServerId: "node-b", ReplicaId: "r1"})
 				_, moveErr := r.ws.MoveWorkspace(r.ctx, &control.WorkspaceMove{RequestId: "m1", VolumeId: "placed", ExpectedReplicaId: "r1", ExpectedEpoch: 1, TargetReplicaId: "r1",
 					TargetServerId: "node-b", TargetDataAddr: "127.0.0.1:19301", TargetCtrlAddr: "127.0.0.1:19302", Kind: "clean"})
-				why := map[bool]string{true: "reads format level 0", false: "has not reported its format read level"}[reported]
+				if level == 0 || !reported {
+					// level 0, or an unknown (silent) host at level 1: placeable
+					// (r2.875: placement refuses only a known-old report; the
+					// grant needs the holder's report).
+					if placeErr != nil {
+						t.Fatalf("%s: placement refused: %v", name, placeErr)
+					}
+					if moveErr != nil && strings.Contains(moveErr.Error(), "format") {
+						t.Fatalf("%s: move refused for the format: %v", name, moveErr)
+					}
+					return
+				}
+				why := "reads format level 0"
 				if level == 0 {
 					if placeErr != nil {
 						t.Fatalf("level 0: placement refused: %v", placeErr)
@@ -99,12 +111,8 @@ func TestFormatGateRefusesPlacementAndMoveOntoAnOldHost(t *testing.T) {
 					}
 					return
 				}
-				wantCode := map[bool]codes.Code{true: codes.FailedPrecondition, false: codes.Unavailable}[reported] // silent: typed, retryable
-				if status.Code(placeErr) != wantCode || !strings.Contains(status.Convert(placeErr).Message(), why) {
-					t.Fatalf("level 1: PlaceWorkspace onto node-b: %v, want %s %q", placeErr, wantCode, why)
-				}
-				if !reported && reasonOf(placeErr) != lifecycleclient.ReasonAwaitingFirstReport {
-					t.Fatalf("level 1: a silent node's placement refusal reason %q, want %s", reasonOf(placeErr), lifecycleclient.ReasonAwaitingFirstReport)
+				if status.Code(placeErr) != codes.FailedPrecondition || reasonOf(placeErr) != lifecycleclient.ReasonBinaryTooOld || !strings.Contains(status.Convert(placeErr).Message(), why) {
+					t.Fatalf("level 1: PlaceWorkspace onto an old node-b: %v (reason %q), want FailedPrecondition BINARY_TOO_OLD %q", placeErr, reasonOf(placeErr), why)
 				}
 				if _, ok := r.m.Lifecycle().Placements.GetPlacement("fresh"); ok {
 					t.Fatal("a refused placement was recorded")
@@ -117,18 +125,22 @@ func TestFormatGateRefusesPlacementAndMoveOntoAnOldHost(t *testing.T) {
 	}
 }
 
-// At level 1 the product loop never places a new volume on a host that does
-// not read it, and does on one that does.
+// At level 1 the product loop never places a new volume on a host known to
+// read a lower level, and does on one that reads it, or that has not
+// reported yet (r2.875: unknown is placeable; the grant waits for its report).
 func TestFormatGateProductLoopPlacesOnlyOnHostsThatReadTheLevel(t *testing.T) {
-	for _, reads := range []uint32{0, 1} {
-		t.Run(map[uint32]string{0: "old", 1: "new"}[reads], func(t *testing.T) {
+	const silent = ^uint32(0)
+	for _, reads := range []uint32{0, 1, silent} {
+		t.Run(map[uint32]string{0: "old", 1: "new", silent: "silent"}[reads], func(t *testing.T) {
 			r := newIsolationRig(t, false, upgradedStoreDir(t), t.TempDir())
 			if _, err := r.m.Lifecycle().Nodes.RegisterNode(lifecycle.NodeRegistration{ServerID: "node-c", DataAddr: "127.0.0.1:19501", CtrlAddr: "127.0.0.1:19502",
 				Pools: []lifecycle.StoragePool{{PoolID: "p1", TotalBytes: 1 << 30, FreeBytes: 1 << 30, BlockSize: 4096}}}); err != nil {
 				t.Fatal(err)
 			}
-			if err := r.fgHeartbeat("node-c", reads); err != nil {
-				t.Fatal(err)
+			if reads != silent {
+				if err := r.fgHeartbeat("node-c", reads); err != nil {
+					t.Fatal(err)
+				}
 			}
 			r.m.format.v.Store(1)
 			r.createVolume(t, "auto")
@@ -139,8 +151,8 @@ func TestFormatGateProductLoopPlacesOnlyOnHostsThatReadTheLevel(t *testing.T) {
 			if reads == 0 && ok {
 				t.Fatalf("level 1: the product loop placed a new volume on a host that reads level 0: %+v", p)
 			}
-			if reads == 1 && (!ok || p.Slots[0].ServerID != "node-c") {
-				t.Fatalf("level 1: the product loop did not place on node-c, which reads level 1: %+v ok=%v", p, ok)
+			if reads != 0 && (!ok || p.Slots[0].ServerID != "node-c") {
+				t.Fatalf("level 1: the product loop did not place on node-c (reads %d): %+v ok=%v", reads, p, ok)
 			}
 		})
 	}
@@ -403,24 +415,33 @@ func TestASilentOldHolderKeepsTheFinalizeAndNewWorkRefused(t *testing.T) {
 // there and its publish never runs; the control publishes (the admission
 // itself, called with a recording publish).
 func TestThePublicationBoundaryRefusesAnAskForAnOldServer(t *testing.T) {
-	for _, old := range []bool{true, false} {
-		t.Run(map[bool]string{true: "old-process", false: "control"}[old], func(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		old, silent bool
+	}{{"old-process", true, false}, {"silent (no report: no grant)", false, true}, {"control", false, false}} {
+		old := tc.old || tc.silent
+		t.Run(tc.name, func(t *testing.T) {
 			r := newIsolationRig(t, false, upgradedStoreDir(t), t.TempDir())
 			r.createVolume(t, "v")
 			r.place(t, "v", "node-b")
 			level := uint32(1)
-			if old {
+			if tc.old {
 				level = 0
 			}
-			if err := r.fgProcessHeartbeat("node-b", "proc", "v", level); err != nil {
-				t.Fatal(err)
+			if !tc.silent {
+				if err := r.fgProcessHeartbeat("node-b", "proc", "v", level); err != nil {
+					t.Fatal(err)
+				}
 			}
 			r.m.format.v.Store(1)
 			published := false
 			err := r.m.admitWorkspacePublication(authority.AssignmentAsk{VolumeID: "v", ReplicaID: "r1", DataAddr: "127.0.0.1:19301", CtrlAddr: "127.0.0.1:19302", Intent: authority.IntentBind},
 				func() error { published = true; return nil })
-			if old && (err == nil || published || !strings.Contains(err.Error(), "binary_too_old")) {
+			if tc.old && (err == nil || published || !strings.Contains(err.Error(), "binary_too_old")) {
 				t.Fatalf("level 1, node-b's process reads 0: err %v, published %v; want refused before the publish", err, published)
+			}
+			if tc.silent && (err == nil || published || !strings.Contains(err.Error(), "has not reported")) {
+				t.Fatalf("level 1, node-b never reported: err %v, published %v; want no grant (refused before the publish)", err, published)
 			}
 			if !old && (err != nil || !published) {
 				t.Fatalf("control: err %v, published %v; want published", err, published)
