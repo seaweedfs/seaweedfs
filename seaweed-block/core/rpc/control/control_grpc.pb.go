@@ -790,6 +790,8 @@ const (
 	LifecycleService_CommitVolumeDeleting_FullMethodName   = "/seaweedfs.block.control.LifecycleService/CommitVolumeDeleting"
 	LifecycleService_ReserveVolumeDeletion_FullMethodName  = "/seaweedfs.block.control.LifecycleService/ReserveVolumeDeletion"
 	LifecycleService_CheckVolumeNoLiveLease_FullMethodName = "/seaweedfs.block.control.LifecycleService/CheckVolumeNoLiveLease"
+	LifecycleService_FinalizeFormat_FullMethodName         = "/seaweedfs.block.control.LifecycleService/FinalizeFormat"
+	LifecycleService_RetireHost_FullMethodName             = "/seaweedfs.block.control.LifecycleService/RetireHost"
 )
 
 // LifecycleServiceClient is the client API for LifecycleService service.
@@ -821,6 +823,20 @@ type LifecycleServiceClient interface {
 	// HEAD read and its update: OK only with the committed reservation and
 	// no live lease on any line of the volume (granted lines included).
 	CheckVolumeNoLiveLease(ctx context.Context, in *MarkVolumeDeletingRequest, opts ...grpc.CallOption) (*MarkVolumeDeletingResponse, error)
+	// FinalizeFormat raises the cluster's format level to 1 (the v1.1
+	// format), durably and one-way: a v1.0.x master refuses the store from
+	// then on, and holders may upgrade. Refused (FAILED_PRECONDITION, reason
+	// FORMAT_HOSTS_TOO_OLD) while any registered host has not reported
+	// reads_level >= 1 since the master started; the refusal names each one.
+	// At level 1 it succeeds without writing.
+	FinalizeFormat(ctx context.Context, in *FinalizeFormatRequest, opts ...grpc.CallOption) (*FinalizeFormatResponse, error)
+	// RetireHost removes a registered host from the node inventory, so it no
+	// longer counts for the format finalize or for placement. Refused
+	// (FAILED_PRECONDITION, reason HOST_HOLDS_WORK) while the host holds a
+	// lease or an assignment for any volume; the refusal names them. confirm
+	// must repeat server_id. A retired host that returns registers again and
+	// is judged at its reported read level.
+	RetireHost(ctx context.Context, in *RetireHostRequest, opts ...grpc.CallOption) (*RetireHostResponse, error)
 }
 
 type lifecycleServiceClient struct {
@@ -903,6 +919,24 @@ func (c *lifecycleServiceClient) CheckVolumeNoLiveLease(ctx context.Context, in 
 	return out, nil
 }
 
+func (c *lifecycleServiceClient) FinalizeFormat(ctx context.Context, in *FinalizeFormatRequest, opts ...grpc.CallOption) (*FinalizeFormatResponse, error) {
+	out := new(FinalizeFormatResponse)
+	err := c.cc.Invoke(ctx, LifecycleService_FinalizeFormat_FullMethodName, in, out, opts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *lifecycleServiceClient) RetireHost(ctx context.Context, in *RetireHostRequest, opts ...grpc.CallOption) (*RetireHostResponse, error) {
+	out := new(RetireHostResponse)
+	err := c.cc.Invoke(ctx, LifecycleService_RetireHost_FullMethodName, in, out, opts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // LifecycleServiceServer is the server API for LifecycleService service.
 // All implementations must embed UnimplementedLifecycleServiceServer
 // for forward compatibility
@@ -932,6 +966,20 @@ type LifecycleServiceServer interface {
 	// HEAD read and its update: OK only with the committed reservation and
 	// no live lease on any line of the volume (granted lines included).
 	CheckVolumeNoLiveLease(context.Context, *MarkVolumeDeletingRequest) (*MarkVolumeDeletingResponse, error)
+	// FinalizeFormat raises the cluster's format level to 1 (the v1.1
+	// format), durably and one-way: a v1.0.x master refuses the store from
+	// then on, and holders may upgrade. Refused (FAILED_PRECONDITION, reason
+	// FORMAT_HOSTS_TOO_OLD) while any registered host has not reported
+	// reads_level >= 1 since the master started; the refusal names each one.
+	// At level 1 it succeeds without writing.
+	FinalizeFormat(context.Context, *FinalizeFormatRequest) (*FinalizeFormatResponse, error)
+	// RetireHost removes a registered host from the node inventory, so it no
+	// longer counts for the format finalize or for placement. Refused
+	// (FAILED_PRECONDITION, reason HOST_HOLDS_WORK) while the host holds a
+	// lease or an assignment for any volume; the refusal names them. confirm
+	// must repeat server_id. A retired host that returns registers again and
+	// is judged at its reported read level.
+	RetireHost(context.Context, *RetireHostRequest) (*RetireHostResponse, error)
 	mustEmbedUnimplementedLifecycleServiceServer()
 }
 
@@ -962,6 +1010,12 @@ func (UnimplementedLifecycleServiceServer) ReserveVolumeDeletion(context.Context
 }
 func (UnimplementedLifecycleServiceServer) CheckVolumeNoLiveLease(context.Context, *MarkVolumeDeletingRequest) (*MarkVolumeDeletingResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method CheckVolumeNoLiveLease not implemented")
+}
+func (UnimplementedLifecycleServiceServer) FinalizeFormat(context.Context, *FinalizeFormatRequest) (*FinalizeFormatResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method FinalizeFormat not implemented")
+}
+func (UnimplementedLifecycleServiceServer) RetireHost(context.Context, *RetireHostRequest) (*RetireHostResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method RetireHost not implemented")
 }
 func (UnimplementedLifecycleServiceServer) mustEmbedUnimplementedLifecycleServiceServer() {}
 
@@ -1120,6 +1174,42 @@ func _LifecycleService_CheckVolumeNoLiveLease_Handler(srv interface{}, ctx conte
 	return interceptor(ctx, in, info, handler)
 }
 
+func _LifecycleService_FinalizeFormat_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(FinalizeFormatRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(LifecycleServiceServer).FinalizeFormat(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: LifecycleService_FinalizeFormat_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(LifecycleServiceServer).FinalizeFormat(ctx, req.(*FinalizeFormatRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _LifecycleService_RetireHost_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(RetireHostRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(LifecycleServiceServer).RetireHost(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: LifecycleService_RetireHost_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(LifecycleServiceServer).RetireHost(ctx, req.(*RetireHostRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // LifecycleService_ServiceDesc is the grpc.ServiceDesc for LifecycleService service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -1158,6 +1248,14 @@ var LifecycleService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "CheckVolumeNoLiveLease",
 			Handler:    _LifecycleService_CheckVolumeNoLiveLease_Handler,
+		},
+		{
+			MethodName: "FinalizeFormat",
+			Handler:    _LifecycleService_FinalizeFormat_Handler,
+		},
+		{
+			MethodName: "RetireHost",
+			Handler:    _LifecycleService_RetireHost_Handler,
 		},
 	},
 	Streams:  []grpc.StreamDesc{},

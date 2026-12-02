@@ -102,6 +102,9 @@ func run(args []string, stdout, stderr io.Writer) int {
 	if args[0] == "shell" {
 		return runShell(args[1:], os.Stdin, stdout, stderr)
 	}
+	if args[0] == "cluster" {
+		return runCluster(args[1:], stdout, stderr)
+	}
 	if args[0] != "ops" {
 		fmt.Fprintf(stderr, "sw-block: unknown command %q\n", args[0])
 		usage(stderr)

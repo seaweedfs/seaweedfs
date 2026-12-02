@@ -26,6 +26,11 @@ func chunkRecordStateCode(k chunkkernel.Kind) (uint8, error) {
 	return 0, fmt.Errorf("storage: chunk record: no code for kernel state %q", k)
 }
 
+// kindByCode is chunkRecordKind for a code the runtime itself stored (every
+// one valid): the record keeps each chunk's state as its one-byte page code,
+// not the kernel's string (16 B a chunk; r2.735).
+var kindByCode = [6]chunkkernel.Kind{1: chunkkernel.Absent, 2: chunkkernel.Partial, 3: chunkkernel.Unknown, 4: chunkkernel.HashUnpublished, 5: chunkkernel.HashPublished}
+
 func chunkRecordKind(code uint8) (chunkkernel.Kind, error) {
 	switch code {
 	case 1:
@@ -124,7 +129,7 @@ type chunkRecordRuntime struct {
 
 	pubMu  sync.Mutex // see PAGES ARE PUBLISHED IN ORDER
 	mu     sync.Mutex
-	kinds  []chunkkernel.Kind
+	kinds  []uint8 // each chunk's state as its page code (kindByCode)
 	hashes [][32]byte
 	// per segment
 	valid      []uint64    // the position its page was last written valid through
@@ -148,10 +153,17 @@ func newChunkRecordRuntime(dir string, chunks, epoch uint64, appliedPos func() u
 	}
 	r := &chunkRecordRuntime{dir: dir, chunks: chunks, epoch: epoch, appliedPos: appliedPos,
 		maxEntries: 1000, maxAge: time.Minute,
-		kinds: append([]chunkkernel.Kind(nil), kinds...), hashes: append([][32]byte(nil), hashes...),
+		kinds: make([]uint8, chunks), hashes: append([][32]byte(nil), hashes...),
 		valid:    append([]uint64(nil), valid...),
 		dirtyVer: make([]uint64, segs), writtenVer: make([]uint64, segs), since: make([]uint64, segs),
 		changes: make([]int, segs), firstDirty: make([]time.Time, segs), headerG: headerG}
+	for c, k := range kinds {
+		code, err := chunkRecordStateCode(k)
+		if err != nil {
+			return nil, err
+		}
+		r.kinds[c] = code
+	}
 	now := time.Now()
 	for seg, changed := range changedAtOpen {
 		if changed {
@@ -165,7 +177,7 @@ func newChunkRecordRuntime(dir string, chunks, epoch uint64, appliedPos func() u
 func (r *chunkRecordRuntime) Kind(chunk uint64) chunkkernel.Kind {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return r.kinds[chunk]
+	return kindByCode[r.kinds[chunk]]
 }
 
 // Apply runs one kernel event on a chunk. hash is the evidence the event
@@ -190,17 +202,18 @@ func (r *chunkRecordRuntime) ApplyIf(chunk uint64, ev chunkkernel.Event, argFor 
 		r.mu.Unlock()
 		return chunkkernel.None, false, fmt.Errorf("storage: chunk record: chunk %d out of range", chunk)
 	}
-	if cond != nil && !cond(r.kinds[chunk]) {
+	if cond != nil && !cond(kindByCode[r.kinds[chunk]]) {
 		r.mu.Unlock()
 		return chunkkernel.None, false, nil
 	}
-	eff, err = r.applyLocked(chunk, ev, argFor(r.kinds[chunk]), hash)
+	eff, err = r.applyLocked(chunk, ev, argFor(kindByCode[r.kinds[chunk]]), hash)
 	return eff, err == nil, err
 }
 
 // applyLocked steps the kernel with r.mu held and releases it.
 func (r *chunkRecordRuntime) applyLocked(chunk uint64, ev chunkkernel.Event, arg chunkkernel.Arg, hash *[32]byte) (chunkkernel.Effect, error) {
-	res, eff, err := chunkkernel.Step(chunkkernel.State{Kind: r.kinds[chunk]}, ev, arg)
+	cur := kindByCode[r.kinds[chunk]]
+	res, eff, err := chunkkernel.Step(chunkkernel.State{Kind: cur}, ev, arg)
 	if err != nil {
 		r.mu.Unlock()
 		return chunkkernel.None, err
@@ -232,13 +245,18 @@ func (r *chunkRecordRuntime) applyLocked(chunk uint64, ev chunkkernel.Event, arg
 			if r.unmarked == nil {
 				r.unmarked = map[uint64]chunkkernel.Kind{}
 			}
-			r.unmarked[chunk] = r.kinds[chunk] // A or P
+			r.unmarked[chunk] = cur // A or P
 		} else if held && res.State.Kind == chunkkernel.Absent {
 			delete(r.unmarked, chunk) // an evict: nothing local is claimed
 		}
 	}
-	if res.State.Kind != r.kinds[chunk] || newHash != r.hashes[chunk] {
-		r.kinds[chunk], r.hashes[chunk] = res.State.Kind, newHash
+	if res.State.Kind != cur || newHash != r.hashes[chunk] {
+		code, err := chunkRecordStateCode(res.State.Kind)
+		if err != nil {
+			r.mu.Unlock()
+			return chunkkernel.None, err
+		}
+		r.kinds[chunk], r.hashes[chunk] = code, newHash
 		if r.dirtyVer[seg] == r.writtenVer[seg] {
 			r.since[seg], r.firstDirty[seg] = r.appliedPos(), time.Now()
 		}
@@ -401,7 +419,7 @@ func (r *chunkRecordRuntime) writeSegmentLocked(seg uint64) error {
 	p := &chunkRecordPage{Segment: seg, ValidThrough: pos, Entries: make([]chunkRecordEntry, chunkRecordSegmentLen(r.chunks, seg))}
 	for i := range p.Entries {
 		c := seg*chunkRecordSegment + uint64(i)
-		k, h := r.kinds[c], r.hashes[c]
+		k, h := kindByCode[r.kinds[c]], r.hashes[c]
 		if held, ok := r.unmarked[c]; ok { // a fill not yet durable in the store's bits
 			if held == chunkkernel.Absent && k != chunkkernel.HashPublished {
 				held = chunkkernel.Partial // written since the fill: some blocks are local

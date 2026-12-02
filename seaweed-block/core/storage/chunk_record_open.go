@@ -52,7 +52,7 @@ func (l *chunkLayerImpl) openChunkRecordV11() (*chunkRecordShadow, error) {
 	// the pages are valid through it).
 	_, err := s.Sync()
 	if err == nil {
-		seed := &upgradeSeed{proof: l.cfg.CleanStop, head: l.head, zero: l.zeroChunkSum()}
+		seed := &upgradeSeed{proof: l.cfg.CleanStop, head: l.head, ref: l.headRef, zero: l.zeroChunkSum()}
 		err = upgradeChunkRecordSeeded(l.ctx, s, epoch, seed, l.attachProgress.add)
 	}
 	if h := testAfterChunkRecordUpgrade; h != nil {
@@ -173,6 +173,11 @@ func (l *chunkLayerImpl) loadChunkRecordV11(dir string, epoch uint64) (*chunkRec
 		valid[seg] = 0
 	}
 	sh := &chunkRecordShadow{zeroSum: l.zeroChunkSum(), version: l.chunkVersion, v11: true}
+	for seg := range rebuilt {
+		if first := seg * chunkRecordSegment; !sh.rebuilt || first < sh.cursorBack {
+			sh.cursorBack, sh.rebuilt = first, true
+		}
+	}
 	sh.applied.Store(storePos)
 	rec, err := newChunkRecordRuntime(dir, l.numChunks, epoch, sh.applied.Load, kinds, hashes, valid, ld.Header.G, changedAtOpen)
 	if err != nil {

@@ -24,6 +24,14 @@ import (
 // pins it. "GAP" marks a reader that takes an absent HEAD for an empty
 // one; a change that treats an absent HEAD as unknown flips those probes.
 var headReaders = map[string]string{
+	"core/frontend/chunkstore/layout/delete_intent.go adoptDeleteIntentPage -> ReadHead":          "absence refuses adoption (probe TestDeleteIntentAdoptionCannotRestoreStaleTags)",
+	"core/frontend/chunkstore/layout/delete_intent.go StageSnapshotDeletePage -> ReadHead":        "refuses ErrHeadAbsent before staging (probe TestLayoutDeleteIntentAbsentHEAD)",
+	"core/frontend/chunkstore/layout/delete_intent.go RunDeleteSnapshotWithIntent -> ReadHead":    "absence cannot settle unknown unlink (probe TestLayoutDeleteIntentAbsentHEAD and TestRunDeleteSnapshotWithIntent_InterruptAtEveryStep)",
+	"core/frontend/chunkstore/layout/delete_intent.go RunConsumeSnapshotDeleteIntent -> ReadHead": "absence never confirms a cursor update (probe TestLayoutDeleteIntentAbsentHEAD and TestRunConsumeSnapshotDeleteIntent_InterruptAtEveryStep)",
+
+	"core/frontend/chunkstore/layout/list_chain.go StageListPage -> ReadHead":                    "refuses ErrHeadAbsent before any object write (probe TestLayoutListAbsentHEAD)",
+	"core/frontend/chunkstore/layout/list_chain.go RunPublishList -> ReadHead":                   "settlement absence preserves original error, never abandons pages (probe TestLayoutListAbsentHEAD and TestRunPublishList_InterruptAtEveryStep)",
+	"core/frontend/chunkstore/layout/list_chain.go RunAdvanceList -> ReadHead":                   "settlement absence never confirms progress (probe TestLayoutListAbsentHEAD and TestRunAdvanceList_InterruptAtEveryStep)",
 	"core/frontend/chunkstore/layout_verify.go verifyHead -> LookupEntry":                        "absent or unknown generation makes verify incomplete and suppresses MISSING/ORPHAN (TestVerifyLayoutRequiresStableHeadForMissingAndOrphans)",
 	"core/frontend/chunkstore/layout_verify.go verifyHead -> DecodeLayoutHeadEntry":              "invalid inline envelope supplies no generation and cannot confirm findings (TestVerifyLayoutRequiresStableHeadForMissingAndOrphans)",
 	"core/frontend/chunkstore/startup_head_probe.go checkConditionalHead -> ReadHead":            "absent/unreadable/changed disposable HEAD refuses startup; no volume HEAD is read (TestCatalogStartupRequiresWrongGenerationHeadRefusal)",
@@ -64,12 +72,13 @@ var headReaders = map[string]string{
 	"cmd/sw-block/chunk_b.go chunkShowContext -> ReadHead":               "found=false: prints a null head, including via the chunkShow wrapper (probe TestOpsChunk_AbsentVolume)",
 	"cmd/sw-block/chunk_b.go chunkSnapshots -> ReadHead":                 "refuses volume_not_found (probe TestOpsChunk_AbsentVolume)",
 	"core/frontend/durable/provider_chunk.go GetHead -> GetHead":         "ErrHeadAbsent from the layout remote (probe LayoutRemote)",
+	"core/frontend/durable/provider_chunk.go EachSegment -> GetHead":     "a remote without a segment read: ErrHeadAbsent from its GetHead, as GetHead (probe LayoutRemote)",
 	"core/frontend/durable/provider_chunk.go GetHeadRoot -> GetHeadRoot": "ErrHeadAbsent from the layout remote (probe LayoutRemote)",
 	"core/storage/chunk_head_belt.go confirmChunkHead -> GetHead":        "ErrHeadAbsent from the layout remote: not confirmed (probe LayoutRemote)",
 	"core/storage/chunk_head_belt.go confirmChunkHead -> GetHeadRoot":    "ErrHeadAbsent from the layout remote: not confirmed (probe LayoutRemote)",
 	"core/storage/chunk_head_belt.go readChunkHead -> GetHead":           "ErrHeadAbsent from the layout remote (probe LayoutRemote)",
 	"core/storage/chunk_head_belt.go readChunkHeadRoot -> GetHeadRoot":   "ErrHeadAbsent from the layout remote (probe LayoutRemote)",
-	"core/storage/chunk_layer.go attachChunkLayerImpl -> GetHead":        "ErrHeadAbsent from the layout remote (probe LayoutRemote)",
+	"core/storage/chunk_layer.go readAttachHead -> GetHead":              "ErrHeadAbsent from the layout remote; its segment read (EachSegment) reads HEAD as GetHead does (headIdentityLocked) (probe LayoutRemote)",
 }
 
 // TestHeadReaders_Enumeration lists every HEAD reader in core/ and cmd/ from

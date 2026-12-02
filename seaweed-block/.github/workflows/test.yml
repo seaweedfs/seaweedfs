@@ -100,20 +100,24 @@ jobs:
         if: matrix.suite == 'unit'
         run: go vet ./...
 
-      - name: Lab build tag stays out of images and releases
+      - name: Lab build tags stay out of images and releases
         if: matrix.suite == 'unit'
         # swblock_lab_bigvol lifts the 256 GiB create cap and the local
-        # headroom refusal for scale rehearsals only. The default test run
-        # pins the release cap (TestReleaseBuildKeepsTheCreateCap). This step
-        # checks the tag allowlist and that every image Dockerfile refuses a
-        # lab binary (scripts/refuse-lab-binary.sh) after its build, with
-        # controls, then tests the lab build.
+        # headroom refusal for scale rehearsals only; swblock_v11_format turns
+        # on the draft v1.1 store format. The default test run pins the
+        # release cap (TestReleaseBuildKeepsTheCreateCap) and the release
+        # format. This step checks the tags' allowlist and that every image
+        # Dockerfile refuses a lab binary (scripts/refuse-lab-binary.sh) after
+        # its build, with controls, then tests each tag alone and both.
         run: |
           set -euo pipefail
           bash .github/scripts/lab-tag-check.sh .
           bash .github/scripts/lab-tag-check-test.sh
-          go vet -tags swblock_lab_bigvol ./core/geometry/ ./core/frontend/durable/ ./internal/buildinfo/ ./core/storage/
-          go test -count=1 -tags swblock_lab_bigvol -run 'Lab|Headroom|Revision' ./core/geometry/ ./core/frontend/durable/ ./internal/buildinfo/
+          for tags in swblock_lab_bigvol swblock_v11_format swblock_lab_bigvol,swblock_v11_format; do
+            go vet -tags "$tags" ./core/geometry/ ./core/frontend/durable/ ./internal/buildinfo/ ./core/storage/
+            go test -count=1 -tags "$tags" -run 'Lab|Headroom|Revision' ./core/geometry/ ./core/frontend/durable/ ./internal/buildinfo/
+            go test -count=1 -tags "$tags" -run 'TestV11FormatFollowsItsOwnTagAlone' ./core/storage/
+          done
 
       - name: Test default configuration
         if: matrix.suite == 'unit'
@@ -251,6 +255,9 @@ jobs:
           KZ_SIZE: 1G
           F1_RUN: "1"
           TEST_TIMEOUT: 15m
+          # A failed test copies each daemon's whole log here (keepFullLog);
+          # the step below keeps them as the run's artifact.
+          SWBLOCK_TEST_LOG_DIR: ${{ runner.temp }}/process-level-logs
         run: |
           set -euo pipefail
           # SHARDS parallel shards, balanced by their last measured times
@@ -286,3 +293,18 @@ jobs:
           cat "$RUNNER_TEMP"/process-level-*.status >"$RUNNER_TEMP/process-level.status"
           python3 -I .github/scripts/required-tests-check.py --status "$RUNNER_TEMP/process-level.status" \
             "$names" "$RUNNER_TEMP"/process-level-*.json
+
+      - name: Keep the process-level logs and shard results
+        # A failure's evidence outlives the runner's temp directory: each
+        # failed test's full daemon logs and every shard's raw JSON and log.
+        if: failure() && matrix.suite == 'process'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: process-level-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/process-level-logs
+            ${{ runner.temp }}/process-level-*.json
+            ${{ runner.temp }}/process-level-*.log
+            ${{ runner.temp }}/process-level-*.status
+          retention-days: 14
+          if-no-files-found: warn

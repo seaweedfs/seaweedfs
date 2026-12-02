@@ -124,6 +124,9 @@ type Publisher struct {
 	// (SetIncarnationSource); its own lock, never taken under mu.
 	incarnationMu sync.RWMutex
 	incarnationOf func(volumeID, replicaID, dataAddr, ctrlAddr string) string
+	// lineChanged is told the volume of every published line (the
+	// observation build reads lines, and no heartbeat carries them).
+	lineChanged func(volumeID string)
 
 	mu    sync.Mutex
 	state map[subKey]assignmentState
@@ -181,6 +184,16 @@ type Publisher struct {
 	// acquired, waited on or written while it is held.
 	leaseMu    sync.Mutex
 	leaseViews map[string]*leaseView
+
+	// formatLevel is the cluster's format level (workspace_lease_v100.go):
+	// 0 keeps v1.0's master semantics (a current lease horizon, version-1
+	// records), 1 is v1.1's. Written under mu and leaseMu, read under
+	// either.
+	formatLevel uint32
+	// Level 0's horizon extender (workspace_lease_v100.go).
+	leaseClosing   bool           // guarded by mu and leaseMu
+	extWG          sync.WaitGroup // admitted extenders
+	extendFailures map[string]int // guarded by mu
 
 	// testAfterIssuePublish, when set by a test, runs under mu right after
 	// an issued move's lease view is published.
@@ -256,6 +269,8 @@ func NewPublisher(dir Directive, opts ...PublisherOption) *Publisher {
 		workspaceNow:       time.Now,
 		workspaceTTL:       30 * time.Second,
 		leaseViews:         map[string]*leaseView{},
+		formatLevel:        1,
+		extendFailures:     map[string]int{},
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -476,6 +491,14 @@ func (p *Publisher) closeAllSubscriptions() {
 func (p *Publisher) SetIncarnationSource(of func(volumeID, replicaID, dataAddr, ctrlAddr string) string) {
 	p.incarnationMu.Lock()
 	p.incarnationOf = of
+	p.incarnationMu.Unlock()
+}
+
+// SetLineChangeHook registers fn, told the volume of every published line
+// after the publication (outside the publisher's lock). nil removes it.
+func (p *Publisher) SetLineChangeHook(fn func(volumeID string)) {
+	p.incarnationMu.Lock()
+	p.lineChanged = fn
 	p.incarnationMu.Unlock()
 }
 
@@ -702,6 +725,7 @@ func (p *Publisher) applyWithWorkspaceMove(ask AssignmentAsk, grant *workspaceGr
 		if issuedWorkspace != nil {
 			record.Workspace = cloneWorkspace(issuedWorkspace)
 		}
+		record.EnvelopeVersion = p.envelopeVersionLocked()
 		if err := p.store.Put(record); err != nil {
 			// State mutation hasn't happened yet; nothing to
 			// unwind. Just report the failure.
@@ -749,6 +773,12 @@ func (p *Publisher) applyWithWorkspaceMove(ask AssignmentAsk, grant *workspaceGr
 	}
 	if p.observer != nil {
 		safeInvokePublishObserver(p.observer, PublishEvent{Info: next, Ask: ask})
+	}
+	p.incarnationMu.RLock()
+	changed := p.lineChanged
+	p.incarnationMu.RUnlock()
+	if changed != nil {
+		changed(ask.VolumeID)
 	}
 	return nil
 }

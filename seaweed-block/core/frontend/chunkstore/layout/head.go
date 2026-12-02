@@ -45,8 +45,12 @@ type Dependent struct {
 // that named it (the cut LSN of its image), and the restore targets that
 // still name its chunks, ordered by target id.
 type Snapshot struct {
-	Root       RootName
-	Position   uint64
+	Root     RootName
+	Position uint64
+	// Gen identifies this incarnation of the name: its publishing HEAD
+	// generation, immutable after publication. Zero means legacy, not yet
+	// stamped by a v1.1 writer; it is never a valid delete target.
+	Gen        uint64
 	Meta       SnapshotMeta
 	Dependents []Dependent
 	// ManifestBytes is the size of the snapshot's manifest (its root and
@@ -146,6 +150,10 @@ func (m SnapshotMeta) check(name string) error {
 // with the epoch identifies the holder's local data (the holder's name
 // repeats across restarts and same-host moves).
 type Head struct {
+	// List is the single admitted list continuation. A producer must finish
+	// or settle it before publishing another; HEAD stays bounded.
+	List *ListCursor `json:",omitempty"`
+
 	Gen       uint64
 	VolumeID  VolumeID
 	Epoch     uint64
@@ -162,8 +170,7 @@ type Head struct {
 	CurrentBytes *uint64
 	// Version is HEAD's format version: 0 (absent in the bytes) is the v1.0
 	// format, decoded strictly; HeadVersion1 is v1.1, whose own fields are
-	// CurrentBytes and snapshots' ManifestBytes, and whose Ext carries every
-	// later field. A writer keeps the version and Ext it read.
+	// all v1.1 fields explicitly. Ext carries only later additive facts. A writer keeps the version and Ext it read.
 	Version int
 	// Ext is a v1.1 HEAD's extension object, kept as raw bytes and written
 	// back verbatim (the ext contract: only additive facts that a writer
@@ -199,12 +206,14 @@ type headDoc struct {
 	Snapshots    map[string]snapDoc `json:"snapshots,omitempty"`
 	State        string             `json:"state,omitempty"`
 	CurrentBytes *uint64            `json:"current_bytes,omitempty"`
+	List         *ListCursor        `json:"list,omitempty"`
 	Ext          json.RawMessage    `json:"ext,omitempty"`
 }
 
 type snapDoc struct {
 	Root          string            `json:"root"`
 	Position      uint64            `json:"position,omitempty"`
+	Gen           *uint64           `json:"gen,omitempty"`
 	CreatedNs     int64             `json:"created_ns,omitempty"`
 	Class         string            `json:"class,omitempty"`
 	ExpiresNs     int64             `json:"expires_ns,omitempty"`
@@ -249,6 +258,20 @@ func checkExt(version int, ext json.RawMessage) error {
 	return nil
 }
 
+// carriesManifestSizes reports whether h carries a v1.1 manifest size: its
+// CurrentBytes or any snapshot's ManifestBytes.
+func (h Head) carriesManifestSizes() bool {
+	if h.CurrentBytes != nil {
+		return true
+	}
+	for _, s := range h.Snapshots {
+		if s.ManifestBytes != nil {
+			return true
+		}
+	}
+	return false
+}
+
 // ErrNoNextPosition: a HEAD position with no room for a next LSN. No
 // commit produces it (Commit refuses); a HEAD that already carries one (an
 // older or broken writer) is still read, written by every other
@@ -256,11 +279,23 @@ func checkExt(version int, ext json.RawMessage) error {
 var ErrNoNextPosition = fmt.Errorf("%w: HEAD position leaves no room for a next LSN", ErrMalformed)
 
 func (h Head) check() error {
+	if h.List != nil {
+		if h.Version != HeadVersion1 {
+			return fmt.Errorf("%w: legacy HEAD carries a list", ErrMalformed)
+		}
+		if err := h.List.check(); err != nil {
+			return err
+		}
+	}
+
 	if h.VolumeID.IsZero() {
 		return fmt.Errorf("%w: HEAD without a volume id", ErrMalformed)
 	}
 	if err := checkExt(h.Version, h.Ext); err != nil {
 		return err
+	}
+	if h.Version == 0 && h.carriesManifestSizes() {
+		return fmt.Errorf("%w: a v1.0 HEAD carries v1.1 manifest sizes", ErrMalformed)
 	}
 	switch h.State {
 	case StateLive, StateDetached, StateDeleting, StateDeleted:
@@ -309,6 +344,9 @@ func (h Head) check() error {
 		return fmt.Errorf("%w: %d dependents in HEAD, at most %d", ErrMalformed, n, MaxDependentsPerHead)
 	}
 	for n, s := range h.Snapshots {
+		if s.Gen != 0 && h.Version == 0 {
+			return fmt.Errorf("%w: v1.0 snapshot %q carries a publishing generation", ErrMalformed, n)
+		}
 		if n == "" {
 			return fmt.Errorf("%w: unnamed snapshot", ErrMalformed)
 		}
@@ -355,7 +393,7 @@ func (h Head) Encode() ([]byte, error) {
 	if err := h.check(); err != nil {
 		return nil, err
 	}
-	d := headDoc{Version: h.Version, VolumeID: h.VolumeID.String(), Epoch: h.Epoch, Holder: h.Holder, ClaimID: h.ClaimID, Activity: h.Activity, Position: h.Position, State: h.State, CurrentBytes: h.CurrentBytes, Ext: h.Ext}
+	d := headDoc{List: h.List, Version: h.Version, VolumeID: h.VolumeID.String(), Epoch: h.Epoch, Holder: h.Holder, ClaimID: h.ClaimID, Activity: h.Activity, Position: h.Position, State: h.State, CurrentBytes: h.CurrentBytes, Ext: h.Ext}
 	if h.Current != nil {
 		d.Current = h.Current.String()
 	}
@@ -363,6 +401,10 @@ func (h Head) Encode() ([]byte, error) {
 		d.Snapshots = map[string]snapDoc{}
 		for n, s := range h.Snapshots {
 			sd := snapDoc{Root: s.Root.String(), Position: s.Position, CreatedNs: s.Meta.CreatedNs, Class: s.Meta.Class, ExpiresNs: s.Meta.ExpiresNs, ManifestBytes: s.ManifestBytes}
+			if s.Gen != 0 {
+				gen := s.Gen
+				sd.Gen = &gen
+			}
 			if len(s.Meta.Labels) > 0 {
 				sd.Labels = s.Meta.Labels
 			}
@@ -410,14 +452,14 @@ func DecodeHead(b []byte, gen uint64, volume VolumeID) (Head, error) {
 	if err := dec.Decode(&d); err != nil {
 		return Head{}, fmt.Errorf("%w: HEAD: %v", ErrMalformed, err)
 	}
-	if d.Version == 0 && (d.CurrentBytes != nil || d.Ext != nil || snapshotsSized(d.Snapshots)) {
+	if d.Version == 0 && (d.List != nil || d.CurrentBytes != nil || d.Ext != nil || snapshotsSized(d.Snapshots)) {
 		return Head{}, fmt.Errorf("%w: HEAD of the v1.0 format carries v1.1 fields", ErrMalformed)
 	}
 	vid, err := ParseVolumeID(d.VolumeID)
 	if err != nil {
 		return Head{}, err
 	}
-	h := Head{Gen: gen, VolumeID: vid, Epoch: d.Epoch, Holder: d.Holder, ClaimID: d.ClaimID, Activity: d.Activity, Position: d.Position, State: d.State, CurrentBytes: d.CurrentBytes, Version: d.Version, Ext: d.Ext}
+	h := Head{List: d.List, Gen: gen, VolumeID: vid, Epoch: d.Epoch, Holder: d.Holder, ClaimID: d.ClaimID, Activity: d.Activity, Position: d.Position, State: d.State, CurrentBytes: d.CurrentBytes, Version: d.Version, Ext: d.Ext}
 	if d.Current != "" {
 		rn, err := ParseRootName(d.Current)
 		if err != nil {
@@ -428,11 +470,17 @@ func DecodeHead(b []byte, gen uint64, volume VolumeID) (Head, error) {
 	if len(d.Snapshots) > 0 {
 		h.Snapshots = map[string]Snapshot{}
 		for n, s := range d.Snapshots {
+			if s.Gen != nil && *s.Gen == 0 {
+				return Head{}, fmt.Errorf("%w: snapshot %q explicitly carries generation zero", ErrMalformed, n)
+			}
 			rn, err := ParseRootName(s.Root)
 			if err != nil {
 				return Head{}, err
 			}
 			snap := Snapshot{Root: rn, Position: s.Position, Meta: SnapshotMeta{CreatedNs: s.CreatedNs, Class: s.Class, ExpiresNs: s.ExpiresNs, Labels: s.Labels}, ManifestBytes: s.ManifestBytes}
+			if s.Gen != nil {
+				snap.Gen = *s.Gen
+			}
 			for _, dep := range s.Dependents {
 				tid, err := ParseVolumeID(dep.TargetID)
 				if err != nil {
@@ -529,6 +577,9 @@ func (h Head) Begin(me HolderID, session string) (next Head, changed bool, err e
 
 func (h Head) clone() Head {
 	c := h
+	if h.List != nil {
+		c.List = h.List.clone()
+	}
 	if h.Current != nil {
 		rn := *h.Current
 		c.Current = &rn
@@ -540,7 +591,7 @@ func (h Head) clone() Head {
 	if h.Snapshots != nil {
 		c.Snapshots = make(map[string]Snapshot, len(h.Snapshots))
 		for n, s := range h.Snapshots {
-			c.Snapshots[n] = Snapshot{Root: s.Root, Position: s.Position, Meta: s.Meta.clone(), Dependents: append([]Dependent(nil), s.Dependents...), ManifestBytes: cloneSize(s.ManifestBytes)}
+			c.Snapshots[n] = Snapshot{Root: s.Root, Position: s.Position, Gen: s.Gen, Meta: s.Meta.clone(), Dependents: append([]Dependent(nil), s.Dependents...), ManifestBytes: cloneSize(s.ManifestBytes)}
 		}
 	}
 	return c

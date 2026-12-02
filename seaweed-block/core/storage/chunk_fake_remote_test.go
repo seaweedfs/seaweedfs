@@ -389,6 +389,9 @@ func (f *fakeChunkRemote) imageOf(t *testing.T, h chunkHead) []byte {
 	t.Helper()
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if h.Chunks == nil && h.Gen != 0 {
+		h = f.installedLocked(t, h)
+	}
 	img := make([]byte, ctNumBlocks*ctBlockSize)
 	for idx, ref := range h.Chunks {
 		b, ok := f.objs[ref.Key]
@@ -1127,6 +1130,33 @@ func waitReconciledForTest(t *testing.T, layer chunkLayer) {
 		}
 		time.Sleep(time.Millisecond)
 	}
+	// An attach after an unclean v1.0 upgrade runs the compare pass, and
+	// cuts are refused until it ends; contract tests start after it, unless
+	// the test acts while it runs (withoutPassWait).
+	if skipPassWaitForTest {
+		return
+	}
+	// The pass reads every unknown chunk: a large test volume (262,144
+	// chunks) takes seconds, so its bound is its own.
+	passDeadline := time.Now().Add(2 * time.Minute)
+	for layer.Stats().UpgradePass.State == "running" {
+		if time.Now().After(passDeadline) {
+			t.Fatalf("upgrade compare pass still running after 2m: %+v", layer.Stats().UpgradePass)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// skipPassWaitForTest: the test attaches and acts while the upgrade compare
+// pass runs (withoutPassWait).
+var skipPassWaitForTest bool
+
+// withoutPassWait makes the attach helpers return without waiting for the
+// upgrade compare pass, for a test that acts while it runs.
+func withoutPassWait(t *testing.T) {
+	t.Helper()
+	skipPassWaitForTest = true
+	t.Cleanup(func() { skipPassWaitForTest = false })
 }
 
 // crashOwnedMap closes the owned-map file of a crashed store without
@@ -1177,4 +1207,31 @@ func deltaMatchesNext(h chunkHead, next chunkHead, changes map[uint64]*chunkRef)
 		return nil, fmt.Errorf("test remote: HEAD + the change set differs from the proposal at chunks %v", diff)
 	}
 	return applied, nil
+}
+
+// headOf is h whole: h itself, or the HEAD this remote installed with h's
+// identity when h reports identity only (a v1.1 cut's result).
+func (f *fakeChunkRemote) headOf(t *testing.T, h chunkHead) chunkHead {
+	t.Helper()
+	if h.Chunks != nil || h.Gen == 0 {
+		return h
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.installedLocked(t, h)
+}
+
+// installedLocked is the HEAD this remote installed with id's generation,
+// epoch and holder: what a cut's result names when it reports identity only
+// (the v1.1 format), read from the remote, the source of truth. Caller
+// holds mu.
+func (f *fakeChunkRemote) installedLocked(t *testing.T, id chunkHead) chunkHead {
+	t.Helper()
+	for i := len(f.heads) - 1; i >= 0; i-- {
+		if h := f.heads[i]; h.Gen == id.Gen && h.Epoch == id.Epoch && h.Holder == id.Holder {
+			return h
+		}
+	}
+	t.Fatalf("no installed HEAD has gen %d epoch %d holder %q", id.Gen, id.Epoch, id.Holder)
+	return chunkHead{}
 }

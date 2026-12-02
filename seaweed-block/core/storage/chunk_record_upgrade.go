@@ -125,7 +125,17 @@ func upgradeChunkRecordSeeded(ctx context.Context, s *WALStore, epoch uint64, se
 		if seeding {
 			hashOf = cleanStopHashes(seed, pos)
 		}
-		return writeChunkRecordPagesFrom(dir, chunks, pos, r, hashOf, progress)
+		if err := writeChunkRecordPagesFrom(dir, chunks, pos, r, hashOf, progress); err != nil {
+			return err
+		}
+		// An unseeded upgrade leaves its whole local chunks unknown: the
+		// compare pass's first cursor is written here, before the store's
+		// marker, so a crash anywhere after the marker still finds the pass
+		// to run (the attach resumes a cursor; it never infers one).
+		if !seeding {
+			return writeInitialUpgradePassCursor(dir, epoch)
+		}
+		return nil
 	}
 	if marked, e := s.ChunkStateMarker(); marked {
 		if e != epoch {
@@ -195,7 +205,10 @@ type ChunkCleanStop struct {
 type upgradeSeed struct {
 	proof *ChunkCleanStop
 	head  chunkHead
-	zero  [32]byte
+	// ref reads HEAD's chunks (the layer's ref table on the v1.1 format,
+	// where head lists none); nil: head.Chunks.
+	ref  func(idx uint64) (chunkRef, bool)
+	zero [32]byte
 }
 
 // seedsLineage is the seed's lineage condition (the model's SameEpoch, by
@@ -232,9 +245,12 @@ func cleanStopHashes(seed *upgradeSeed, pos uint64) func(uint64) [32]byte {
 		return nil
 	}
 	log.Printf("level=INFO storage: chunk record upgrade: clean-stop seed at %d: whole local chunks take HEAD's hash", pos)
-	head, zero := seed.head, seed.zero
+	ref, zero := seed.ref, seed.zero
+	if ref == nil {
+		ref = headLookup(seed.head)
+	}
 	return func(chunk uint64) [32]byte {
-		if ref, ok := head.Chunks[chunk]; ok {
+		if ref, ok := ref(chunk); ok {
 			return ref.SHA256
 		}
 		return zero

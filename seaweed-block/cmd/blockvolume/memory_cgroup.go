@@ -75,7 +75,8 @@ func cgroupMemoryLimitMiB(readFile func(string) ([]byte, error)) (int64, error) 
 
 // mountinfo names both the filesystem subtree root and its visible mountpoint.
 // A membership path must resolve inside that view; an unresolved v2 hierarchy
-// is a configuration error, not evidence of unlimited memory.
+// is an error here, not evidence of unlimited memory: the caller keeps the
+// default limit and warns why.
 func cgroupMemoryDirectory(group string, readFile func(string) ([]byte, error)) (string, string, error) {
 	data, err := readFile("/proc/self/mountinfo")
 	if err != nil {

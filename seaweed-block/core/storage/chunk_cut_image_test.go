@@ -89,7 +89,7 @@ func TestChunkCutKeepsColdChunksAndDeletesZeroChunks(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if first.Head.Chunks[0].Encoding != "full" || first.Head.RemoteLSN != y {
+			if f.headOf(t, first.Head).Chunks[0].Encoding != "full" || first.Head.RemoteLSN != y {
 				t.Fatalf("first cut: %+v, want position %d", first.Head, y)
 			}
 			_, err = s.Write(ctChunkBlocks, makeBlock(ctBlockSize, 0x44))
@@ -100,7 +100,8 @@ func TestChunkCutKeepsColdChunksAndDeletesZeroChunks(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if second.Head.Chunks[0] != first.Head.Chunks[0] || second.Head.Chunks[1] == first.Head.Chunks[1] {
+			h1, h2 := f.headOf(t, first.Head), f.headOf(t, second.Head)
+			if h2.Chunks[0] != h1.Chunks[0] || h2.Chunks[1] == h1.Chunks[1] {
 				t.Fatal("rewrite changed a cold chunk or did not publish the changed one")
 			}
 			for _, lba := range []uint32{ctChunkBlocks, ctChunkBlocks + 1} {
