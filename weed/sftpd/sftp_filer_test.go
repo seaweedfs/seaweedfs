@@ -376,7 +376,7 @@ func TestSetstatOnBufferingUpload(t *testing.T) {
 	if got.GetMtime() != mtime || got.GetMtimeNs() != 0 || os.FileMode(got.GetFileMode()).Perm() != 0600 {
 		t.Errorf("stored mtime %d.%09d mode %o, want %d.000000000 and 600", got.GetMtime(), got.GetMtimeNs(), got.GetFileMode(), mtime)
 	}
-	if fs.openUpload("/buckets/plain/new") != nil {
+	if w, _ := fs.openUpload("/buckets/plain/new"); w != nil {
 		t.Error("closed upload is still tracked")
 	}
 
@@ -398,10 +398,11 @@ func TestSetstatOnBufferingUpload(t *testing.T) {
 }
 
 // A setstat names only the path, so it can't pick between two uploads open
-// on the same one and goes to the stored entry instead.
+// on the same one, and changing the stored entry instead would be wrong too.
 func TestSetstatWithTwoUploadsOnOnePath(t *testing.T) {
-	fs, _ := newLockTestServer(t, map[string]*filer_pb.Entry{
-		"/buckets/plain": {Name: "plain", IsDirectory: true},
+	fs, fake := newLockTestServer(t, map[string]*filer_pb.Entry{
+		"/buckets/plain":     {Name: "plain", IsDirectory: true},
+		"/buckets/plain/new": {Name: "new", Attributes: &filer_pb.FuseAttributes{FileMode: 0644, FileSize: 10}},
 	})
 	open := func() io.WriteCloser {
 		req := sftp.NewRequest("Put", "/plain/new")
@@ -413,12 +414,18 @@ func TestSetstatWithTwoUploadsOnOnePath(t *testing.T) {
 		return w.(io.WriteCloser)
 	}
 	first, second := open(), open()
-	if fs.openUpload("/buckets/plain/new") != nil {
-		t.Fatal("setstat routed to one of two open uploads")
+	setstat := sftp.NewRequest("Setstat", "/plain/new")
+	setstat.Flags = 0x1 // size
+	setstat.Attrs = binary.BigEndian.AppendUint64(nil, 0)
+	if err := fs.dispatchCmd(setstat); err == nil {
+		t.Error("setstat with two uploads open succeeded")
+	}
+	if fake.lastUpdate != nil {
+		t.Errorf("setstat changed the stored entry: %v", fake.lastUpdate.Entry.Attributes)
 	}
 	_ = second.Close()
-	if got := fs.openUpload("/buckets/plain/new"); got != first {
-		t.Fatalf("open upload = %p, want the remaining one %p", got, first)
+	if got, err := fs.openUpload("/buckets/plain/new"); got != first || err != nil {
+		t.Fatalf("open upload = %p, %v, want the remaining one %p", got, err, first)
 	}
 	_ = first.Close()
 }

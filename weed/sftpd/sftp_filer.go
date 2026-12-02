@@ -127,7 +127,11 @@ func (fs *SftpServer) dispatchCmd(r *sftp.Request) error {
 	case "Rmdir":
 		return fs.removeDir(absPath)
 	case "Setstat":
-		if w := fs.openUpload(absPath); w != nil {
+		w, err := fs.openUpload(absPath)
+		if err != nil {
+			return err
+		}
+		if w != nil {
 			if handled, err := w.setStat(r.AttrFlags(), r.Attributes()); handled {
 				return err
 			}

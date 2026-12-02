@@ -2,6 +2,7 @@
 package sftpd
 
 import (
+	"fmt"
 	"io"
 	"os"
 	"slices"
@@ -87,15 +88,20 @@ func (fs *SftpServer) untrackUpload(w *SeaweedSftpFileWriter) {
 	}
 }
 
-// openUpload returns the upload open on absPath. A setstat names only the
-// path, so with several uploads open there it cannot tell which one it is for.
-func (fs *SftpServer) openUpload(absPath string) *SeaweedSftpFileWriter {
+// openUpload returns the upload open on absPath, or nil. A setstat names only
+// the path, so with several uploads open there it cannot tell which one it is
+// for and is refused.
+func (fs *SftpServer) openUpload(absPath string) (*SeaweedSftpFileWriter, error) {
 	fs.uploadsMu.Lock()
 	defer fs.uploadsMu.Unlock()
-	if open := fs.uploads[absPath]; len(open) == 1 {
-		return open[0]
+	switch open := fs.uploads[absPath]; len(open) {
+	case 0:
+		return nil, nil
+	case 1:
+		return open[0], nil
+	default:
+		return nil, fmt.Errorf("%s has %d uploads open: %w", absPath, len(open), sftp.ErrSSHFxFailure)
 	}
-	return nil
 }
 
 // setStat takes an fsetstat on the handle of a buffering upload, whose entry
