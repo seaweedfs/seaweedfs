@@ -229,7 +229,11 @@ func (b *MessageQueueBroker) listRetiredPartitions(ctx context.Context, t topic.
 		if err != nil {
 			return nil, err
 		}
-		if earliest, highWaterMark := r.Bounds(); highWaterMark > earliest {
+		earliest, highWaterMark := r.Bounds()
+		if earliest, highWaterMark, err = b.tieredOffsetBounds(t, p, earliest, highWaterMark); err != nil {
+			return nil, err
+		}
+		if highWaterMark > earliest {
 			retired = append(retired, &mq_pb.RetiredPartition{Partition: p.ToPbPartition(), LogStartOffset: earliest, HighWaterMark: highWaterMark})
 		}
 	}

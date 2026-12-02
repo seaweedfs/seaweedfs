@@ -242,6 +242,10 @@ func TestRetiredRangeOfATopicTableIsReadFromTheTable(t *testing.T) {
 	if resp.Error != "" || !slices.Equal(got, []int64{0, 1, 2, 3, 4, 5}) || resp.LogStartOffset != 0 || resp.HighWaterMark != 6 {
 		t.Fatalf("fetch at 0: %q, offsets %v, log start %d, high-water mark %d; want 0..5 from 0 to 6", resp.Error, got, resp.LogStartOffset, resp.HighWaterMark)
 	}
+	listed, err := b.listRetiredPartitions(context.Background(), fenceTestTopic, conf)
+	if err != nil || len(listed) != 1 || listed[0].LogStartOffset != 0 || listed[0].HighWaterMark != 6 {
+		t.Fatalf("listed %v, %v; want the retired range from 0 to 6", listed, err)
+	}
 }
 
 // A topic without a table reads its log files as before, leftovers included.
