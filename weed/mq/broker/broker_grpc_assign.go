@@ -44,9 +44,17 @@ func (b *MessageQueueBroker) AssignTopicPartitions(c context.Context, request *m
 				localPartition = nil
 			}
 			// TODO drain existing topic partition subscriptions
+			release := func() {}
+			if localPartition != nil {
+				// a loader with an older topic.conf would otherwise take the fence between the last flush and the seal
+				release = b.localTopicManager.HoldRetired(t, localPartition)
+			}
 			removed := b.localTopicManager.RemoveLocalPartition(t, localPartition)
 			b.accessLock.Unlock()
-			if err := b.sealDrainedPartition(c, t, partition, localPartition, removed); err != nil {
+			err := b.sealDrainedPartition(c, t, partition, localPartition, removed)
+			// a failed seal leaves the range unsealed and unassigned, for the orphan pass
+			release()
+			if err != nil {
 				return nil, status.Errorf(codes.Unavailable, "seal drained %s %s: %v", t, partition, err)
 			}
 			continue

@@ -60,8 +60,10 @@ type fencingFiler struct {
 	onList func(dir string)
 	// runs under the lock before a transaction applies, to interleave another writer
 	beforeApply func()
-	volume      *httptest.Server
-	uploads     atomic.Int32
+	// runs before a transaction takes the lock, so it can wait on other calls to the filer
+	beforeTxn func(req *filer_pb.ObjectTransactionRequest)
+	volume    *httptest.Server
+	uploads   atomic.Int32
 	// uploads wait for it while set
 	uploadGate chan struct{}
 	// the volume server answers reads of these file ids
@@ -144,6 +146,9 @@ func (f *fencingFiler) LookupDirectoryEntry(ctx context.Context, req *filer_pb.L
 }
 
 func (f *fencingFiler) ObjectTransaction(_ context.Context, req *filer_pb.ObjectTransactionRequest) (*filer_pb.ObjectTransactionResponse, error) {
+	if f.beforeTxn != nil {
+		f.beforeTxn(req)
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.txns = append(f.txns, proto.Clone(req).(*filer_pb.ObjectTransactionRequest))

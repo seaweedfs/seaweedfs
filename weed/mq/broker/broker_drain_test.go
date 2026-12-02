@@ -14,6 +14,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/mq_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/schema_pb"
+	"github.com/seaweedfs/seaweedfs/weed/util"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -502,5 +503,67 @@ func TestDrainSealsAnUnloadedPartition(t *testing.T) {
 	drain(t, b)
 	if !fenceSealed(f.entry(topic.PartitionFencePath(fenceTestTopic, fenceTestPartition))) {
 		t.Fatal("the drained partition's fence is not sealed")
+	}
+}
+
+// A drained range stays unloadable from its last flush until its seal lands, so
+// a loader still holding the topic.conf that assigned it cannot take its fence
+// in between and make the seal fail.
+func TestADrainedRangeIsNotReloadedBeforeItsSeal(t *testing.T) {
+	f, b := newFencingFiler(t)
+	b.localTopicManager = topic.NewLocalTopicManager()
+	old := generation(1, time.Second.Nanoseconds())
+	fencePath := topic.PartitionFencePath(fenceTestTopic, old[0])
+	var armed sync.Once
+	reloaded := make(chan error, 1)
+	f.beforeTxn = func(req *filer_pb.ObjectTransactionRequest) {
+		for _, m := range req.Mutations {
+			if m.Entry == nil || string(util.NewFullPath(m.Directory, m.Entry.Name)) != fencePath || !fenceSealed(m.Entry) {
+				continue
+			}
+			armed.Do(func() {
+				go func() {
+					p, err := b.GetOrGenerateLocalPartition(fenceTestTopic, old[0])
+					if err == nil && p == nil {
+						err = fmt.Errorf("not loaded")
+					}
+					reloaded <- err
+				}()
+				// the reload gets this long to take the fence ahead of the seal
+				select {
+				case err := <-reloaded:
+					reloaded <- err
+				case <-time.After(300 * time.Millisecond):
+				}
+			})
+		}
+	}
+	stale := &mq_pb.ConfigureTopicResponse{BrokerPartitionAssignments: assignments(old, "127.0.0.1:17777")}
+	f.put(topicConfPath, topicConfEntry(stale))
+	b.topicCacheMu.Lock()
+	b.topicCache[fenceTestTopic.String()] = &topicCacheEntry{conf: stale, expiresAt: time.Now().Add(time.Hour)}
+	b.topicCacheMu.Unlock()
+	ctx := context.Background()
+	if _, err := b.AssignTopicPartitions(ctx, &mq_pb.AssignTopicPartitionsRequest{
+		Topic: fenceTestTopic.ToPbTopic(), BrokerPartitionAssignments: assignments(old, "127.0.0.1:17777"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := b.AssignTopicPartitions(ctx, &mq_pb.AssignTopicPartitionsRequest{
+		Topic: fenceTestTopic.ToPbTopic(), BrokerPartitionAssignments: assignments(old, "127.0.0.1:17777"), IsDraining: true,
+	}); err != nil {
+		t.Fatalf("drain: %v", err)
+	}
+	if !fenceSealed(f.entry(fencePath)) {
+		t.Fatal("the drained range is unsealed")
+	}
+	select {
+	case err := <-reloaded:
+		if err == nil {
+			t.Fatal("the drained range was loaded again")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the reload never ended")
 	}
 }
