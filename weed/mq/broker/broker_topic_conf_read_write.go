@@ -377,16 +377,16 @@ func (b *MessageQueueBroker) assignNewGenerations(t topic.Topic, conf *mq_pb.Con
 // windows no earlier than the newest stored log file, and stamps new messages after
 // the newest time the stored files record, which a leader with a slower clock would
 // otherwise stamp earlier. A partition whose stored offsets cannot be read is not served.
-func (b *MessageQueueBroker) initializePartitionOffsetFromExistingData(localPartition *topic.LocalPartition, t topic.Topic, partition topic.Partition) error {
+func (b *MessageQueueBroker) initializePartitionOffsetFromExistingData(ctx context.Context, localPartition *topic.LocalPartition, t topic.Topic, partition topic.Partition) error {
 	var earliestOffset int64
 	err := localPartition.LogBuffer.InitializeOffsetFromExistingData(func() (int64, error) {
-		r, err := b.getOffsetRangeFromChunkMetadata(context.Background(), t, partition)
+		r, err := b.getOffsetRangeFromChunkMetadata(ctx, t, partition)
 		localPartition.Fence.NoteLogFileTime(r.NewestLogFileTime())
 		localPartition.LogBuffer.LastTsNs.Store(r.NewestTsNs())
 		var highWaterMark int64
 		earliestOffset, highWaterMark = r.Bounds()
 		if err == nil {
-			earliestOffset, highWaterMark, err = b.tieredOffsetBounds(context.Background(), t, partition, earliestOffset, highWaterMark)
+			earliestOffset, highWaterMark, err = b.tieredOffsetBounds(ctx, t, partition, earliestOffset, highWaterMark)
 		}
 		return highWaterMark - 1, err
 	})

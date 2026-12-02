@@ -92,7 +92,7 @@ func loadTestPartition(t *testing.T, b *MessageQueueBroker) *topic.LocalPartitio
 	b.localTopicManager = topic.NewLocalTopicManager()
 	lp := topic.NewLocalPartition(fenceTestPartition, 3600, nil, logstore.GenMergedReadFunc(b, fenceTestTopic, fenceTestPartition, b.partitionTable(fenceTestTopic, fenceTestPartition)))
 	t.Cleanup(lp.Shutdown)
-	if err := b.initializePartitionOffsetFromExistingData(lp, fenceTestTopic, fenceTestPartition); err != nil {
+	if err := b.initializePartitionOffsetFromExistingData(context.Background(), lp, fenceTestTopic, fenceTestPartition); err != nil {
 		t.Fatal(err)
 	}
 	b.localTopicManager.AddLocalPartition(fenceTestTopic, lp)
@@ -277,6 +277,46 @@ func TestRetentionKeepsLogsATopicTableDoesNotHoldYet(t *testing.T) {
 	if groups, _, err := b.expiredLogFiles(context.Background(), fenceTestTopic, fenceTestPartition, now.Add(-time.Hour)); err != nil || len(groups) != 0 {
 		t.Errorf("expired %v %v, want nothing", groups, err)
 	}
+}
+
+// A table catalog that stalls while a table-backed partition loads fails the
+// load within the bound on a load's reads, a retryable error, and leaves
+// accessLock to every other partition operation.
+func TestPartitionLoadGivesUpOnAStalledTable(t *testing.T) {
+	defer func(timeout time.Duration) { fenceTakeTimeout = timeout }(fenceTakeTimeout)
+	fenceTakeTimeout = 300 * time.Millisecond
+	f, b := newFencingFiler(t)
+	b.localTopicManager = topic.NewLocalTopicManager()
+	tf := topictabletest.StartFiler(t)
+	tb := topictabletest.NewTable(t, tf, fenceTestTopic, testRecordType)
+	b.topicTables, b.tableFilers = tb.Catalog, tf.FilerClient()
+	useTopicConf(f, b, &mq_pb.ConfigureTopicResponse{Table: tb.Ref, BrokerPartitionAssignments: assignments([]topic.Partition{fenceTestPartition}, "127.0.0.1:17777")})
+	f.putTieredLogFile(t, tieredMessages(t, 8, 9, 10, 11)...)
+
+	release := make(chan struct{})
+	t.Cleanup(func() { close(release) })
+	tf.OnLookup = func(dir, _ string) {
+		if strings.HasPrefix(dir, "/buckets") {
+			<-release
+		}
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := b.GetOrGenerateLocalPartition(fenceTestTopic, fenceTestPartition)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("loaded a table-backed partition whose table never answered")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("a partition load outlived its bound on a stalled table")
+	}
+	if !b.accessLock.TryLock() {
+		t.Fatal("accessLock is still held after the load gave up")
+	}
+	b.accessLock.Unlock()
 }
 
 // A retired range of a table-backed topic, whose logs below the table's mark
