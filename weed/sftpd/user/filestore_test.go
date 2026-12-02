@@ -66,4 +66,18 @@ func TestLoadUsersOmittedUidIsNotRoot(t *testing.T) {
 	if dave.Uid != 1001 || dave.Gid != 1001 {
 		t.Errorf("dave: Uid=%d Gid=%d, want 1001/1001", dave.Uid, dave.Gid)
 	}
+
+	uid := carol.Uid
+	if err := s.Reload(); err != nil {
+		t.Fatal(err)
+	}
+	carol, _ = s.GetUser("carol")
+	reopened, err := NewFileStore(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	carolAgain, _ := reopened.GetUser("carol")
+	if carol.Uid != uid || carol.Gid != uid || carolAgain.Uid != uid || carolAgain.Gid != uid {
+		t.Errorf("carol: Uid %d became %d/%d after Reload and %d/%d in a new store", uid, carol.Uid, carol.Gid, carolAgain.Uid, carolAgain.Gid)
+	}
 }
