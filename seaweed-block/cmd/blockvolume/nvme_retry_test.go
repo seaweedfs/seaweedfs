@@ -3,7 +3,9 @@ package main_test
 import (
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
+	"time"
 )
 
 // nvmeHostMaxRetries is the Linux NVMe host's default retry count for a
@@ -28,6 +30,7 @@ func (e *nvmeStatusError) retryable() bool { return e.status&0x8000 == 0 }
 // Retry set, or any other error (transport, lost or unexpected bytes), is
 // returned at once.
 func retryLikeHost(max int, op func() error) (refused int, err error) {
+	started := time.Now()
 	for {
 		err = op()
 		var se *nvmeStatusError
@@ -36,7 +39,7 @@ func retryLikeHost(max int, op func() error) (refused int, err error) {
 		}
 		refused++
 		if refused > max {
-			return refused, fmt.Errorf("%w: refused %d times, %d retries used up", err, refused, max)
+			return refused, fmt.Errorf("%w: refused %d times, %d retries used up, elapsed=%s", err, refused, max, time.Since(started))
 		}
 	}
 }
@@ -83,5 +86,12 @@ func TestRetryLikeHostRetriesOnlyDNRClearStatusFiveTimes(t *testing.T) {
 				t.Fatalf("refused %d calls %d err %v; want refused %d calls %d fails %v", refused, *calls, err, tc.refused, tc.calls, tc.fails)
 			}
 		})
+	}
+}
+
+func TestRetryLikeHostReportsExhaustedDuration(t *testing.T) {
+	_, err := retryLikeHost(nvmeHostMaxRetries, func() error { return &nvmeStatusError{op: "Write", status: 0x0104} })
+	if err == nil || !strings.Contains(err.Error(), "elapsed=") {
+		t.Fatalf("missing exhaustion duration: %v", err)
 	}
 }
