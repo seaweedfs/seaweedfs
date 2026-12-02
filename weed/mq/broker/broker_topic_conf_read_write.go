@@ -386,7 +386,7 @@ func (b *MessageQueueBroker) initializePartitionOffsetFromExistingData(localPart
 		var highWaterMark int64
 		earliestOffset, highWaterMark = r.Bounds()
 		if err == nil {
-			earliestOffset, highWaterMark, err = b.tieredOffsetBounds(t, partition, earliestOffset, highWaterMark)
+			earliestOffset, highWaterMark, err = b.tieredOffsetBounds(context.Background(), t, partition, earliestOffset, highWaterMark)
 		}
 		return highWaterMark - 1, err
 	})
@@ -400,8 +400,8 @@ func (b *MessageQueueBroker) initializePartitionOffsetFromExistingData(localPart
 // tieredOffsetBounds widens the bounds of a partition's own files by what its
 // topic's table holds: its first offset is the table's lowest, and its next
 // offset is never below the table's high-water mark.
-func (b *MessageQueueBroker) tieredOffsetBounds(t topic.Topic, partition topic.Partition, logStart, highWaterMark int64) (int64, int64, error) {
-	view, err := b.topicTableView(context.Background(), t)
+func (b *MessageQueueBroker) tieredOffsetBounds(ctx context.Context, t topic.Topic, partition topic.Partition, logStart, highWaterMark int64) (int64, int64, error) {
+	view, err := b.topicTableView(ctx, t)
 	if err != nil || view == nil {
 		return logStart, highWaterMark, err
 	}

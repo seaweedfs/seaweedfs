@@ -264,7 +264,7 @@ func (b *MessageQueueBroker) purgeExpiredLogFiles(ctx context.Context, t topic.T
 	if err != nil || len(groups) == 0 {
 		return err
 	}
-	if earliestOffset, _, err = b.tieredOffsetBounds(t, p.Partition, earliestOffset, 0); err != nil {
+	if earliestOffset, _, err = b.tieredOffsetBounds(ctx, t, p.Partition, earliestOffset, 0); err != nil {
 		return err
 	}
 

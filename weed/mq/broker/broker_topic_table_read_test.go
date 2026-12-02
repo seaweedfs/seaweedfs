@@ -251,6 +251,41 @@ func TestRetiredRangeOfATopicTableIsReadFromTheTable(t *testing.T) {
 	}
 }
 
+// A stalled table catalog holds a retired range's reader only until the
+// caller's deadline, as its filer reads already are.
+func TestRetiredRangeGivesUpOnAStalledTableAtItsDeadline(t *testing.T) {
+	f, b := newFencingFiler(t)
+	b.localTopicManager = topic.NewLocalTopicManager()
+	retired := generation(2, time.Second.Nanoseconds())[0]
+	tf := topictabletest.StartFiler(t)
+	tb := topictabletest.NewTable(t, tf, fenceTestTopic, nil)
+	b.topicTables, b.tableFilers = tb.Catalog, tf.FilerClient()
+	f.putWindow(t, retired, 4, 5, time.Now())
+	f.put(topic.PartitionFencePath(fenceTestTopic, retired), fenceAt("127.0.0.1:17777", "1", time.Now().Unix(), true))
+	conf := &mq_pb.ConfigureTopicResponse{Table: tb.Ref, BrokerPartitionAssignments: assignments(generation(4, 2*time.Second.Nanoseconds()), "127.0.0.1:17777")}
+	b.topicCache[fenceTestTopic.String()] = &topicCacheEntry{conf: conf, expiresAt: time.Now().Add(time.Hour)}
+
+	release := make(chan struct{})
+	t.Cleanup(func() { close(release) })
+	tf.OnLookup = func(string, string) { <-release }
+
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := b.retiredPartitionReader(ctx, fenceTestTopic, retired)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("read a retired range's bounds from a table that never answered")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the retired range's table read outlived its caller's deadline")
+	}
+}
+
 // A topic without a table reads its log files as before, leftovers included.
 func TestFetchWithoutATopicTableReadsTheLogs(t *testing.T) {
 	f, b := newFencingFiler(t)

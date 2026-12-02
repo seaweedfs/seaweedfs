@@ -92,7 +92,7 @@ func (b *MessageQueueBroker) retiredPartitionReader(ctx context.Context, t topic
 		created:      time.Now(),
 	}
 	r.logStartOffset, r.highWaterMark = stored.Bounds()
-	if r.logStartOffset, r.highWaterMark, err = b.tieredOffsetBounds(t, partition, r.logStartOffset, r.highWaterMark); err != nil {
+	if r.logStartOffset, r.highWaterMark, err = b.tieredOffsetBounds(ctx, t, partition, r.logStartOffset, r.highWaterMark); err != nil {
 		return nil, fmt.Errorf("%s offsets: %w", dir, err)
 	}
 
@@ -230,7 +230,7 @@ func (b *MessageQueueBroker) listRetiredPartitions(ctx context.Context, t topic.
 			return nil, err
 		}
 		earliest, highWaterMark := r.Bounds()
-		if earliest, highWaterMark, err = b.tieredOffsetBounds(t, p, earliest, highWaterMark); err != nil {
+		if earliest, highWaterMark, err = b.tieredOffsetBounds(ctx, t, p, earliest, highWaterMark); err != nil {
 			return nil, err
 		}
 		if highWaterMark > earliest {
