@@ -35,7 +35,7 @@ func TestLiveDivergenceClassifiesOneSidedVsTwoSided(t *testing.T) {
 		t.Fatalf("seed shared: %v", err)
 	}
 	vcd := &volumeCheckDisk{writer: &bytes.Buffer{}, now: time.Now()}
-	sOnly, tOnly := vcd.liveDivergence(src, tgt)
+	sOnly, tOnly := vcd.liveDivergence(src, tgt, 0, 0)
 	if sOnly != 1 || tOnly != 1 {
 		t.Fatalf("one-sided: got sOnly=%d tOnly=%d, want 1/1 (1001 only on src, 1002 only on tgt)", sOnly, tOnly)
 	}
@@ -52,9 +52,21 @@ func TestLiveDivergenceClassifiesOneSidedVsTwoSided(t *testing.T) {
 			t.Fatalf("seed: %v", err)
 		}
 	}
-	aOnly, bOnly := vcd.liveDivergence(full, subset) // full->subset
+	aOnly, bOnly := vcd.liveDivergence(full, subset, 0, 0) // full->subset
 	if aOnly != 2 || bOnly != 0 {
 		t.Fatalf("subset: full is superset; want aOnly=2 (2001,2002) bOnly=0, got %d/%d", aOnly, bOnly)
+	}
+
+	// the lagging replica recorded 2001 as the largest id its vacuums could
+	// have erased: 2002 is resurrected in place, only 2001 is left to judge.
+	aOnly, bOnly = vcd.liveDivergence(full, subset, 0, 2001)
+	if aOnly != 1 || bOnly != 0 {
+		t.Fatalf("subset with a vacuum record: want aOnly=1 (2001) bOnly=0, got %d/%d", aOnly, bOnly)
+	}
+	// the record of the replica that has the needles says nothing about them
+	aOnly, bOnly = vcd.liveDivergence(full, subset, 2001, 0)
+	if aOnly != 2 || bOnly != 0 {
+		t.Fatalf("subset with the other replica's record: want aOnly=2 bOnly=0, got %d/%d", aOnly, bOnly)
 	}
 
 	// tombstones must be excluded: a deleted-only difference is not divergence.
@@ -74,7 +86,7 @@ func TestLiveDivergenceClassifiesOneSidedVsTwoSided(t *testing.T) {
 	if err := delSrc.Set(types.NeedleId(3000), types.ToOffset(8), types.Size(-9)); err != nil {
 		t.Fatalf("tombstone: %v", err)
 	}
-	x, y := vcd.liveDivergence(delSrc, delTgt)
+	x, y := vcd.liveDivergence(delSrc, delTgt, 0, 0)
 	if x != 0 || y != 0 {
 		t.Fatalf("tombstone: deleted needle on src should not count; want src-only=0, tgt-only=0, got %d/%d", x, y)
 	}
@@ -765,7 +777,7 @@ func TestShouldSkipVolume(t *testing.T) {
 			shouldSkipVolume:  false,
 		},
 		{
-			name: "vacuumed replicas at different revisions should be skipped when resurrection is enabled",
+			name: "vacuumed replicas at different revisions should not be skipped when resurrection is enabled: one may have recorded its vacuums",
 			a: VolumeReplica{nil, &master_pb.VolumeInformationMessage{
 				FileCount:        1000,
 				DeleteCount:      100,
@@ -780,7 +792,7 @@ func TestShouldSkipVolume(t *testing.T) {
 			},
 			pulseTimeAtSecond: 1696583400,
 			resurrect:         true,
-			shouldSkipVolume:  true,
+			shouldSkipVolume:  false,
 		},
 	}
 	for _, tt := range tests {

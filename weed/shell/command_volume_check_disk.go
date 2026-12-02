@@ -414,13 +414,15 @@ func (vcd *volumeCheckDisk) countsDiffer(fileCountA, deleteCountA, fileCountB, d
 // liveCountsSuffice reports whether equal live counts are enough to skip two
 // replicas at different compaction revisions. Equal live counts can also hide
 // a missed write plus a missed delete, so this holds only when no repair this
-// run could make depends on them: deletes are not synced and neither replica
-// is a never-vacuumed one, which takes back every needle it lacks.
+// run could make depends on them: deletes are not synced and no needle is
+// resurrected. With -resurrectMissingNeedles a replica may take back a needle
+// it lacks, whether it was never vacuumed or recorded what its vacuums could
+// have erased, and only its index tells.
 func (vcd *volumeCheckDisk) liveCountsSuffice(a, b *VolumeReplica) bool {
 	if vcd.syncDeletions || a.info.CompactRevision == b.info.CompactRevision {
 		return false
 	}
-	return !vcd.resurrectMissingNeedles || (a.info.CompactRevision > 0 && b.info.CompactRevision > 0)
+	return !vcd.resurrectMissingNeedles
 }
 
 // shouldSkipVolume determines whether two volume replicas should skip synchronization.
@@ -574,7 +576,9 @@ func (vcd *volumeCheckDisk) checkBoth(source, target *VolumeReplica, bidi bool) 
 	// the divergence and print the exact repair. This is report-only: it changes
 	// no data and does not bypass the resurrection safety gate.
 	if !targetHasChanges && !sourceHasChanges {
-		sourceOnly, targetOnly := vcd.liveDivergence(sourceDB, targetDB)
+		// in a simulation the needles a pass would resurrect are not a
+		// divergence left for the operator
+		sourceOnly, targetOnly := vcd.liveDivergence(sourceDB, targetDB, sourceVacuumedMaxKey, targetVacuumedMaxKey)
 		if sourceOnly > 0 || targetOnly > 0 {
 			vcd.reportDivergenceVerdict(source, target, sourceOnly, targetOnly,
 				sourceRevision, targetRevision,
@@ -593,10 +597,12 @@ func (vcd *volumeCheckDisk) checkBoth(source, target *VolumeReplica, bidi bool) 
 // deletions on a vacuumed replica) versus two-sided (true split-brain — do
 // not auto-repair). Tombstones are excluded, so vacuum asymmetry (a compacted
 // replica that has dropped deleted entries) does not create a false
-// difference.
-func (vcd *volumeCheckDisk) liveDivergence(a, b *needle_map.MemDb) (aOnly, bOnly int) {
+// difference. Neither does a needle above the largest id the replica lacking
+// it recorded at its vacuums (aVacuumedMaxKey, bVacuumedMaxKey; zero for
+// none): that one is resurrected in place.
+func (vcd *volumeCheckDisk) liveDivergence(a, b *needle_map.MemDb, aVacuumedMaxKey, bVacuumedMaxKey uint64) (aOnly, bOnly int) {
 	a.DescendingVisit(func(v needle_map.NeedleValue) error {
-		if v.Size.IsDeleted() {
+		if v.Size.IsDeleted() || (bVacuumedMaxKey > 0 && uint64(v.Key) > bVacuumedMaxKey) {
 			return nil
 		}
 		if _, found := b.Get(v.Key); !found {
@@ -605,7 +611,7 @@ func (vcd *volumeCheckDisk) liveDivergence(a, b *needle_map.MemDb) (aOnly, bOnly
 		return nil
 	})
 	b.DescendingVisit(func(v needle_map.NeedleValue) error {
-		if v.Size.IsDeleted() {
+		if v.Size.IsDeleted() || (aVacuumedMaxKey > 0 && uint64(v.Key) > aVacuumedMaxKey) {
 			return nil
 		}
 		if _, found := a.Get(v.Key); !found {
