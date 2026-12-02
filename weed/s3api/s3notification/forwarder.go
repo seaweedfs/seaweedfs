@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"reflect"
 	"slices"
@@ -432,13 +433,31 @@ func (tf *targetForwarder) lead(ctx context.Context, lock forwarderLock, generat
 			p.removed.Store(true)
 		}
 	}
+	// ranges held back have no loop to report their lag
+	heldLag := func() {
+		var held []*forwardPartition
+		for _, p := range append(append([]*forwardPartition(nil), current...), retired...) {
+			if loops[dir(p)] == nil {
+				held = append(held, p)
+			}
+		}
+		var live []topic.Partition
+		for _, p := range loops {
+			if !p.ended.Load() {
+				live = append(live, p.partition)
+			}
+		}
+		tf.recordHeldLag(ctx, held, live)
+	}
 	adopt()
+	heldLag()
 	ticker := time.NewTicker(tf.f.partitionRefresh)
 	defer ticker.Stop()
 	var deposed error
 	done := ctx.Done()
 	// held, the lead stays to look again even with no loop running
 	for running > 0 || ((!checked || len(unsettled) > 0) && ctx.Err() == nil) {
+		refreshed := false
 		select {
 		case err := <-results:
 			running--
@@ -450,6 +469,7 @@ func (tf *targetForwarder) lead(ctx context.Context, lock forwarderLock, generat
 				current, retired = found, gone
 				check()
 			}
+			refreshed = true
 		case <-recheck:
 			check()
 		case <-done:
@@ -458,6 +478,9 @@ func (tf *targetForwarder) lead(ctx context.Context, lock forwarderLock, generat
 		}
 		if ctx.Err() == nil {
 			adopt()
+			if refreshed {
+				heldLag()
+			}
 		}
 	}
 	return deposed
@@ -856,11 +879,64 @@ func (tf *targetForwarder) setLag(partition topic.Partition, lag int64) {
 	tf.lagMu.Lock()
 	defer tf.lagMu.Unlock()
 	tf.lags[partition] = max(lag, 0)
+	tf.reportLagLocked()
+}
+
+func (tf *targetForwarder) reportLagLocked() {
 	var total int64
 	for _, l := range tf.lags {
 		total += l
 	}
 	stats.S3NotificationLagGauge.WithLabelValues(tf.name).Set(float64(total))
+}
+
+// recordHeldLag sets the lag of the ranges held back behind an older
+// generation, from their stored offset to their high-water mark, and drops
+// that of ranges neither held nor running any more.
+func (tf *targetForwarder) recordHeldLag(ctx context.Context, held []*forwardPartition, running []topic.Partition) {
+	lags := map[topic.Partition]int64{}
+	keep := map[topic.Partition]bool{}
+	for _, p := range running {
+		keep[p] = true
+	}
+	for _, p := range held {
+		keep[p.partition] = true
+		loadCtx, cancel := context.WithTimeout(ctx, forwardRPCTimeout)
+		position, err := tf.f.positions.LoadConsumerGroupPosition(loadCtx, tf.topic, p.partition, ForwarderGroup)
+		cancel()
+		var next int64
+		if err == nil {
+			next = position.Value
+		} else if !errors.Is(err, filer_pb.ErrNotFound) {
+			continue
+		}
+		hwm := p.highWaterMark.Load()
+		if !p.retired.Load() {
+			err = pb.WithBrokerGrpcClient(false, p.leader, tf.f.grpcDialOption, func(client mq_pb.SeaweedMessagingClient) error {
+				infoCtx, cancel := context.WithTimeout(ctx, forwardRPCTimeout)
+				defer cancel()
+				resp, err := client.GetPartitionRangeInfo(infoCtx, &mq_pb.GetPartitionRangeInfoRequest{Topic: tf.topic.ToPbTopic(), Partition: p.partition.ToPbPartition()})
+				if err == nil && resp.Error != "" {
+					err = errors.New(resp.Error)
+				}
+				hwm = resp.GetOffsetRange().GetHighWaterMark()
+				return err
+			})
+			if err != nil {
+				continue
+			}
+		}
+		lags[p.partition] = max(hwm-next, 0)
+	}
+	tf.lagMu.Lock()
+	defer tf.lagMu.Unlock()
+	for partition := range tf.lags {
+		if !keep[partition] {
+			delete(tf.lags, partition)
+		}
+	}
+	maps.Copy(tf.lags, lags)
+	tf.reportLagLocked()
 }
 
 func (tf *targetForwarder) lagOf(partition topic.Partition) int64 {

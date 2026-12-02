@@ -967,7 +967,7 @@ var (
 			Namespace: Namespace,
 			Subsystem: subsystemS3,
 			Name:      "notification_lag_records",
-			Help:      "Bucket event records in a target's topic not yet delivered, reported by the gateway forwarding it.",
+			Help:      "Bucket event records in a target's topic not yet delivered, reported by the gateway forwarding it, counting ranges held back behind an older generation.",
 		}, []string{"target"})
 
 	S3BucketSizeBytesGauge = prometheus.NewGaugeVec(

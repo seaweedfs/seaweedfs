@@ -126,6 +126,22 @@ func (b *fakeBroker) fetchCount(key fakeLogKey) int {
 	return b.fetches[key]
 }
 
+// GetPartitionRangeInfo answers for the current generation's ranges, as their leader does.
+func (b *fakeBroker) GetPartitionRangeInfo(ctx context.Context, req *mq_pb.GetPartitionRangeInfoRequest) (*mq_pb.GetPartitionRangeInfoResponse, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for _, p := range b.assignedLocked() {
+		if atSecond(p.UnixTimeNs) == atSecond(req.Partition.UnixTimeNs) && p.RangeStart == req.Partition.RangeStart && p.RangeStop == req.Partition.RangeStop {
+			log := b.logs[fakeLogKey{p.UnixTimeNs, p.RangeStart}]
+			if log == nil {
+				log = &fakeLog{}
+			}
+			return &mq_pb.GetPartitionRangeInfoResponse{OffsetRange: &mq_pb.OffsetRangeInfo{EarliestOffset: log.start, HighWaterMark: int64(len(log.values))}}, nil
+		}
+	}
+	return &mq_pb.GetPartitionRangeInfoResponse{Error: "partition not found"}, nil
+}
+
 func (b *fakeBroker) FetchMessage(ctx context.Context, req *mq_pb.FetchMessageRequest) (*mq_pb.FetchMessageResponse, error) {
 	b.mu.Lock()
 	hook := b.onFetch
@@ -737,6 +753,10 @@ func TestAFreshForwarderHoldsTheNewRangesWhileAnOldOneIsUnsealed(t *testing.T) {
 	if got := s.hook.deliveredNames(t); len(got) != 0 {
 		t.Fatalf("delivered %v with the old range unsealed, want nothing yet", got)
 	}
+	// the held new range's record counts toward the lag; the unsealed range's cannot be read yet
+	waitUntil(t, "the held range's lag", func() bool {
+		return testutil.ToFloat64(stats.S3NotificationLagGauge.WithLabelValues("fresh")) == 1
+	})
 
 	s.broker.setSealed(5_000_000_123, true)
 	waitForRecords(t, s.hook, []string{"a1", "a2", "a3"})
