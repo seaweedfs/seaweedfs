@@ -1,10 +1,12 @@
 package main
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 
 	control "github.com/seaweedfs/seaweed-block/core/rpc/control"
+	"github.com/seaweedfs/seaweed-block/core/rpc/lifecycleclient"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -94,6 +96,79 @@ func TestWorkspaceCleanMovePreservesRefusalAndUnknown(t *testing.T) {
 			code, out, errOut := runCLI(cleanMoveArgs(addr))
 			if code != tc.want || out != "" || (tc.want == wsExitUnknown && !strings.Contains(errOut, "SAME --request-id clean-1")) {
 				t.Fatalf("exit=%d out=%q err=%q", code, out, errOut)
+			}
+		})
+	}
+}
+
+// A move refused because the target's binary does not read the cluster's
+// format level shows the master's typed reason in --json (the refusal's
+// ErrorInfo detail), and an issued move shows its grant.
+func TestWorkspaceCleanMoveJSONCarriesTheTypedReason(t *testing.T) {
+	refuse := true
+	f := &fakeWorkspace{move: func(q *control.WorkspaceMove) (*control.WorkspaceGrant, error) {
+		if refuse {
+			return nil, lifecycleclient.WithReason(status.New(codes.FailedPrecondition, "message text a script must not parse"), lifecycleclient.ReasonBinaryTooOld).Err()
+		}
+		return cleanGrant(q), nil
+	}}
+	addr, _ := startFakeWorkspace(t, f)
+	code, out, errOut := runCLI(cleanMoveArgs(addr, "--json"))
+	var a workspaceCleanMoveAnswer
+	if code != wsExitRefused || json.Unmarshal([]byte(out), &a) != nil || a.Issued || a.Code != "FailedPrecondition" || a.Reason != lifecycleclient.ReasonBinaryTooOld {
+		t.Fatalf("refused move: exit=%d out=%q err=%q answer=%+v", code, out, errOut, a)
+	}
+	refuse = false
+	code, out, errOut = runCLI(cleanMoveArgs(addr, "--json"))
+	a = workspaceCleanMoveAnswer{}
+	if code != wsExitOK || json.Unmarshal([]byte(out), &a) != nil || !a.Issued || a.Reason != "" || a.MoveID != "clean-1" || a.NewEpoch == nil {
+		t.Fatalf("issued move: exit=%d out=%q err=%q answer=%+v", code, out, errOut, a)
+	}
+}
+
+// A bad option before --json still answers in JSON, and nothing is dialled.
+func TestWorkspaceCleanMoveBadOptionAnswersJSONWithoutAnRPC(t *testing.T) {
+	f := &fakeWorkspace{}
+	addr, dials := startFakeWorkspace(t, f)
+	code, out, _ := runCLI(append([]string{"ops", "workspace", "move", "--bogus"}, cleanMoveArgs(addr, "--json")[3:]...))
+	var a workspaceCleanMoveAnswer
+	if code != wsExitRefusedLocally || json.Unmarshal([]byte(out), &a) != nil || a.Issued || a.Code != "InvalidArgument" || *dials != 0 || f.total() != 0 {
+		t.Fatalf("exit=%d out=%q answer=%+v dials=%d calls=%d", code, out, a, *dials, f.total())
+	}
+	// The mode is the arguments' last --json, whatever a partial parse saw.
+	for _, tc := range []struct {
+		extra []string
+		json  bool
+	}{
+		{[]string{"--json", "--bogus", "--json=false"}, false},
+		{[]string{"--json=false", "--bogus", "--json"}, true},
+	} {
+		code, out, _ := runCLI(append([]string{"ops", "workspace", "move"}, append(tc.extra, cleanMoveArgs(addr)[3:]...)...))
+		if code != wsExitRefusedLocally || (out != "") != tc.json || *dials != 0 || f.total() != 0 {
+			t.Fatalf("%v: exit=%d out=%q want JSON %v; dials=%d calls=%d", tc.extra, code, out, tc.json, *dials, f.total())
+		}
+	}
+}
+
+// force-move --json carries the master's typed reason from the refusal's
+// detail; a refusal whose message merely contains the reason's text, with
+// no detail, carries none.
+func TestWorkspaceForceMoveJSONCarriesOnlyTheTypedReason(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		want string
+	}{
+		{"typed", lifecycleclient.WithReason(status.New(codes.FailedPrecondition, "move target refused"), lifecycleclient.ReasonBinaryTooOld).Err(), lifecycleclient.ReasonBinaryTooOld},
+		{"text-only", status.Error(codes.FailedPrecondition, "move target node reads format level 0 (BINARY_TOO_OLD, binary_too_old)"), ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := &fakeWorkspace{status: wsHolder(), move: func(*control.WorkspaceMove) (*control.WorkspaceGrant, error) { return nil, tc.err }}
+			addr, _ := startFakeWorkspace(t, f)
+			code, out, errOut := runCLI(forceMoveArgs(addr, "--confirm-forced", "vol@3", "--json"))
+			var a workspaceForceMoveAnswer
+			if code != wsExitRefused || json.Unmarshal([]byte(out), &a) != nil || a.Admitted || a.Code != "FailedPrecondition" || a.Reason != tc.want {
+				t.Fatalf("exit=%d out=%q err=%q answer=%+v; want reason %q", code, out, errOut, a, tc.want)
 			}
 		})
 	}

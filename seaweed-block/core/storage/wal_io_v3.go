@@ -45,6 +45,14 @@ type walWriterV3 struct {
 	// only the trusted kept prefix; a batch is one indivisible point.
 	reclaim []walReclaimPointV3
 	instr   *writeInstrumentation
+	writes  uint64 // WAL region writes by this writer (a fence that saw no write since need not repeat)
+}
+
+// writeCountV3 is how many WAL region writes this writer made.
+func (w *walWriterV3) writeCountV3() uint64 {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.writes
 }
 
 type walReclaimPointV3 struct{ lastLSN, end uint64 }
@@ -140,6 +148,7 @@ func (w *walWriterV3) append(e walEntryV3, durableLSN uint64, budget func() erro
 	}
 	write := func(b []byte, pos uint64) error {
 		start := time.Now()
+		w.writes++
 		n, err := w.writeAt(b, int64(d.WALOffset+pos%d.WALSize))
 		if w.instr != nil {
 			w.instr.recordWALAppend(n, time.Since(start))

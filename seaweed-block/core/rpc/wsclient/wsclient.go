@@ -18,6 +18,7 @@ import (
 	"time"
 
 	control "github.com/seaweedfs/seaweed-block/core/rpc/control"
+	"github.com/seaweedfs/seaweed-block/core/rpc/lifecycleclient"
 	"github.com/seaweedfs/seaweed-block/core/rpc/link"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -56,6 +57,7 @@ var ErrConfirmation = errors.New("forced move confirmation")
 type Error struct {
 	Outcome Outcome
 	Code    string // original gRPC status code, when a remote call supplied one
+	Reason  string // the master's typed refusal reason (its ErrorInfo detail), when it sent one
 	Op      string
 	Err     error
 }
@@ -104,6 +106,23 @@ func classify(op string, err error) error {
 	if err == nil {
 		return nil
 	}
+	e := classifyCode(op, err)
+	if ce, ok := e.(*Error); ok {
+		ce.Reason = lifecycleclient.Reason(err)
+	}
+	return e
+}
+
+// ReasonOf is the master's typed refusal reason carried by err, or "".
+func ReasonOf(err error) string {
+	var e *Error
+	if errors.As(err, &e) {
+		return e.Reason
+	}
+	return ""
+}
+
+func classifyCode(op string, err error) error {
 	switch status.Code(err) {
 	case codes.Unauthenticated, codes.PermissionDenied:
 		return &Error{Outcome: OutcomeNotAuthorized, Code: status.Code(err).String(), Op: op, Err: fmt.Errorf("not authorized by blockmaster: %s (its role file must list this certificate's fingerprint with a role allowed to do this)", status.Convert(err).Message())}

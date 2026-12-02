@@ -65,7 +65,26 @@ type FlusherInstrumentationStatus struct {
 	CheckpointMetadataSyncNanos     uint64
 }
 
+// The flusher's phase: what it is doing, or what it waits on.
+const (
+	flusherIdle       int32 = iota // nothing to drain
+	flusherDrainHeld               // a chunk-opened store drains nothing before its chunk layer attaches
+	flusherWALSync                 // every dirty entry is above the synced WAL frontier
+	flusherWriting                 // writing a cycle's entries to the extent
+	flusherExtentSync              // the cycle's extent fsync
+	flusherCheckpoint              // persisting the cycle's checkpoint
+)
+
+var flusherPhaseNames = [...]string{"idle", "drain_held", "wal_sync", "writing", "extent_sync", "checkpoint"}
+
 type flusherInstrumentation struct {
+	phase                atomic.Int32
+	reclaimedBytes       atomic.Uint64 // WAL bytes released by checkpoint advances (the reuse floor's moves)
+	boundedCycles        atomic.Uint64 // cycles that left entries at or below the frontier for the next
+	cycleStartNanos      atomic.Int64  // the cycle in progress (0: none)
+	cycleExtentBytes     atomic.Uint64 // extent bytes the cycle in progress wrote
+	lastExtentWriteNanos atomic.Int64
+
 	checkpointSuccesses             atomic.Uint64
 	checkpointRefusals              atomic.Uint64
 	checkpointFailures              atomic.Uint64
@@ -128,6 +147,8 @@ func (i *flusherInstrumentation) recordCycle(
 	blockSize uint32,
 ) func(bool) {
 	i.cyclesStarted.Add(1)
+	i.cycleExtentBytes.Store(0)
+	i.cycleStartNanos.Store(cycleStart.UnixNano())
 	i.snapshotEntries.Add(uint64(len(entries)))
 	i.snapshotDurationNanos.Add(storageDurationNanos(snapshotDuration))
 	opportunityStart := time.Now()
@@ -139,6 +160,7 @@ func (i *flusherInstrumentation) recordCycle(
 	i.snapshotCoalescibleEntries.Add(opportunity.coalescibleEntries)
 	updateAtomicMax(&i.snapshotMaxContiguousRunBlocks, opportunity.maxRun)
 	return func(success bool) {
+		i.cycleStartNanos.Store(0)
 		duration := storageDurationNanos(time.Since(cycleStart))
 		i.cycleDurationNanos.Add(duration)
 		updateAtomicMax(&i.cycleMaxDurationNanos, duration)
@@ -253,6 +275,27 @@ func (i *flusherInstrumentation) recordExtentWrite(bytes int, duration time.Dura
 		return
 	}
 	i.extentWriteBytes.Add(value)
+	i.cycleExtentBytes.Add(value)
+	i.lastExtentWriteNanos.Store(time.Now().UnixNano())
+}
+
+func (i *flusherInstrumentation) setPhase(p int32) { i.phase.Store(p) }
+
+// endBusyPhase returns a cycle's busy phase to idle when the cycle ends; the
+// waiting phases (drain held, WAL sync) stay until the next cycle.
+func (i *flusherInstrumentation) endBusyPhase() {
+	for _, p := range []int32{flusherWriting, flusherExtentSync, flusherCheckpoint} {
+		if i.phase.CompareAndSwap(p, flusherIdle) {
+			return
+		}
+	}
+}
+
+func (i *flusherInstrumentation) phaseName() string {
+	if p := i.phase.Load(); p >= 0 && int(p) < len(flusherPhaseNames) {
+		return flusherPhaseNames[p]
+	}
+	return "unknown"
 }
 
 func (i *flusherInstrumentation) recordExtentSync(duration time.Duration, err error) {

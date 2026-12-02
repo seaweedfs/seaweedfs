@@ -41,8 +41,8 @@ func withClusterMaster(t *testing.T, f *fakeClusterMaster) {
 	}
 }
 
-// finalize-format asks level 1; a refusal names the old hosts and exits 1,
-// a finalize and an already-finalized cluster exit 0, a malformed command 2.
+// finalize-format asks level 1; a refusal names the old hosts and exits 2,
+// a finalize and an already-finalized cluster exit 0, a malformed command 1.
 func TestClusterFinalizeFormat(t *testing.T) {
 	refuse := true
 	f := &fakeClusterMaster{finalize: func(r *control.FinalizeFormatRequest) (*control.FinalizeFormatResponse, error) {
@@ -56,7 +56,7 @@ func TestClusterFinalizeFormat(t *testing.T) {
 	}}
 	withClusterMaster(t, f)
 	var out, errOut bytes.Buffer
-	if code := run([]string{"cluster", "finalize-format", "--master", "m:1"}, &out, &errOut); code != 1 || !strings.Contains(errOut.String(), "node-b (no report)") {
+	if code := run([]string{"cluster", "finalize-format", "--master", "m:1"}, &out, &errOut); code != 2 || !strings.Contains(errOut.String(), "node-b (no report)") {
 		t.Fatalf("refused finalize: exit %d, stderr %q", code, errOut.String())
 	}
 	refuse = false
@@ -71,8 +71,8 @@ func TestClusterFinalizeFormat(t *testing.T) {
 	if code := run([]string{"cluster", "finalize-format", "--master", "m:1"}, &out, &errOut); code != 0 || !strings.Contains(out.String(), "already finalized") {
 		t.Fatalf("already finalized: exit %d, stdout %q", code, out.String())
 	}
-	if code := run([]string{"cluster", "finalize-format"}, &out, &errOut); code != 2 {
-		t.Fatalf("finalize without --master: exit %d, want 2", code)
+	if code := run([]string{"cluster", "finalize-format"}, &out, &errOut); code != 1 {
+		t.Fatalf("finalize without --master: exit %d, want 1", code)
 	}
 }
 

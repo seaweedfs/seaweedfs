@@ -124,6 +124,11 @@ func TestFormatGateRefusesPlacementAndMoveOntoAnOldHost(t *testing.T) {
 				if status.Code(moveErr) != codes.FailedPrecondition || !strings.Contains(status.Convert(moveErr).Message(), "move target node \"node-b\" "+why) {
 					t.Fatalf("level 1: MoveWorkspace onto node-b: %v, want %q", moveErr, why)
 				}
+				// The typed reason names an old binary only when node-b reported one.
+				wantReason := map[bool]string{true: lifecycleclient.ReasonBinaryTooOld, false: ""}[reported]
+				if got := reasonOf(moveErr); got != wantReason {
+					t.Fatalf("level 1: MoveWorkspace onto node-b: reason %q, want %q", got, wantReason)
+				}
 			})
 		}
 	}
@@ -202,7 +207,8 @@ func TestFinalizeFormatNeedsEveryRegisteredHostAndIsDurable(t *testing.T) {
 	for _, step := range []struct {
 		reads *uint32
 		want  string
-	}{{nil, "node-b (no report)"}, {ptr(uint32(0)), "node-b (process 127.0.0.1:19311 of hb-node-b (reads level 0))"}} {
+		md    string
+	}{{nil, "node-b (no report)", "no report"}, {ptr(uint32(0)), "node-b (process 127.0.0.1:19311 of hb-node-b (reads level 0))", "process 127.0.0.1:19311 of hb-node-b (reads level 0)"}} {
 		if step.reads != nil {
 			if err := r.fgHeartbeat("node-b", *step.reads); err != nil {
 				t.Fatal(err)
@@ -211,6 +217,10 @@ func TestFinalizeFormatNeedsEveryRegisteredHostAndIsDurable(t *testing.T) {
 		_, err := finalize()
 		if status.Code(err) != codes.FailedPrecondition || reasonOf(err) != lifecycleclient.ReasonFormatHostsTooOld || !strings.Contains(status.Convert(err).Message(), step.want) {
 			t.Fatalf("finalize with %s: %v (reason %q)", step.want, err, reasonOf(err))
+		}
+		// The refused hosts are typed too: one metadata entry per host.
+		if _, md := lifecycleclient.ReasonDetail(err); len(md) != 1 || md[lifecycleclient.HostMetadataPrefix+"node-b"] != step.md {
+			t.Fatalf("finalize with %s: metadata %v, want node-b = %q", step.want, md, step.md)
 		}
 		if r.m.formatLevel() != 0 || r.m.Publisher().FormatLevel() != 0 {
 			t.Fatal("a refused finalize changed the level")
@@ -300,8 +310,8 @@ func TestAFailedFinalizeWriteLeavesLevel0(t *testing.T) {
 	saved := syncAttestationDir
 	t.Cleanup(func() { syncAttestationDir = saved })
 	syncAttestationDir = func(string) error { return errors.New("injected directory fsync failure") }
-	if _, err := r.lc.FinalizeFormat(r.ctx, &control.FinalizeFormatRequest{Level: 1}); err == nil {
-		t.Fatal("a finalize whose envelope write failed succeeded")
+	if _, err := r.lc.FinalizeFormat(r.ctx, &control.FinalizeFormatRequest{Level: 1}); status.Code(err) != codes.Internal {
+		t.Fatalf("a finalize whose envelope write failed: %v, want Internal (a failure, not a transient answer)", err)
 	}
 	if r.m.formatLevel() != 0 || r.m.Publisher().FormatLevel() != 0 {
 		t.Fatalf("a failed finalize switched the level: master %d, publisher %d", r.m.formatLevel(), r.m.Publisher().FormatLevel())

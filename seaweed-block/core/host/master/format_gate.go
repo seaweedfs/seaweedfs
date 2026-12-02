@@ -231,31 +231,60 @@ func (h *Host) formatTooOld(server string) string {
 	return fmt.Sprintf("node %q reads format level %d (the lowest of its processes); the cluster's format level is %d (binary_too_old)", server, reads, h.formatLevel())
 }
 
+// hostBelow is one server below a format level and what it reported.
+type hostBelow struct{ server, detail string }
+
+// formatTooOldReason is the typed reason of formatTooOld: ReasonBinaryTooOld
+// when server reported a read level below the cluster's, "" when it is
+// eligible or has not reported one (its binary is then unknown).
+func (h *Host) formatTooOldReason(server string) string {
+	if h.formatEligible(server) {
+		return ""
+	}
+	if _, ok := h.reads.of(server, h.servedBy(server)); !ok {
+		return ""
+	}
+	return lifecycleclient.ReasonBinaryTooOld
+}
+
 // belowLevel lists the given servers whose reported read level is below
 // level, or that have not reported, sorted, each with what it reported.
-func (h *Host) belowLevel(servers []string, level uint32) []string {
-	var out []string
+func (h *Host) belowLevel(servers []string, level uint32) []hostBelow {
+	var out []hostBelow
 	for _, s := range servers {
 		served := h.servedBy(s)
 		reads, ok := h.reads.of(s, served)
 		switch {
 		case !ok:
-			out = append(out, fmt.Sprintf("%s (no report)", s))
+			out = append(out, hostBelow{s, "no report"})
 		case reads < level:
-			out = append(out, fmt.Sprintf("%s (process %s)", s, strings.Join(h.reads.below(s, level, served), ", ")))
+			out = append(out, hostBelow{s, "process " + strings.Join(h.reads.below(s, level, served), ", ")})
 		}
 	}
-	sort.Strings(out)
+	sort.Slice(out, func(i, j int) bool { return out[i].server < out[j].server })
 	return out
 }
 
 // errFormatHostsTooOld is a finalize refused for registered hosts that do
 // not read the new level; errHostHoldsWork a retire refused for a host that
 // holds work. Both name what refused them.
-type errFormatHostsTooOld struct{ hosts []string }
+type errFormatHostsTooOld struct{ hosts []hostBelow }
 
 func (e errFormatHostsTooOld) Error() string {
-	return fmt.Sprintf("format finalize refused: registered hosts do not read format level 1: %s; upgrade each one, or retire it (sw-block cluster retire-host)", strings.Join(e.hosts, ", "))
+	named := make([]string, len(e.hosts))
+	for i, b := range e.hosts {
+		named[i] = fmt.Sprintf("%s (%s)", b.server, b.detail)
+	}
+	return fmt.Sprintf("format finalize refused: registered hosts do not read format level 1: %s; upgrade each one, or retire it (sw-block cluster retire-host)", strings.Join(named, ", "))
+}
+
+// metadata keys each refused host for the refusal's typed detail.
+func (e errFormatHostsTooOld) metadata() map[string]string {
+	md := make(map[string]string, len(e.hosts))
+	for _, b := range e.hosts {
+		md[lifecycleclient.HostMetadataPrefix+b.server] = b.detail
+	}
+	return md
 }
 
 type errHostHoldsWork struct {
@@ -338,11 +367,13 @@ func (s *services) FinalizeFormat(ctx context.Context, req *control.FinalizeForm
 	var old errFormatHostsTooOld
 	switch {
 	case errors.As(err, &old):
-		return nil, lifecycleclient.WithReason(status.New(codes.FailedPrecondition, err.Error()), lifecycleclient.ReasonFormatHostsTooOld).Err()
+		return nil, lifecycleclient.WithReasonMetadata(status.New(codes.FailedPrecondition, err.Error()), lifecycleclient.ReasonFormatHostsTooOld, old.metadata()).Err()
 	case err != nil && req.GetLevel() != 1:
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	case err != nil:
-		return nil, status.Error(codes.Unavailable, err.Error())
+		// The attestation write failed: not a transient answer, the level
+		// is unchanged and the operator must look at the master's store.
+		return nil, status.Error(codes.Internal, err.Error())
 	}
 	return &control.FinalizeFormatResponse{FormatLevel: s.host.formatLevel(), Already: already}, nil
 }

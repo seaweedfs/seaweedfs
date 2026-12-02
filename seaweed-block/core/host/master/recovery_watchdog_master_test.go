@@ -100,7 +100,7 @@ func TestRecoveryWatchdog_MasterNoQualifiedPeerPromotesNobody(t *testing.T) {
 	h, svc := watchdogMaster(t)
 	defer closeTestMaster(t, h)
 
-	reportRF3(t, svc, wireSlot{"r1-b", false, "recovery_timeout"}, wireSlot{"r2-a", false, ""}, wireSlot{"r3-a", false, ""})
+	reportRF3(t, svc, wireSlot{"r1-b", false, "recovery_stalled"}, wireSlot{"r2-a", false, ""}, wireSlot{"r3-a", false, ""})
 	if _, err := h.RunLifecycleProductTick(); err != nil {
 		t.Fatalf("product tick: %v", err)
 	}
@@ -108,11 +108,11 @@ func TestRecoveryWatchdog_MasterNoQualifiedPeerPromotesNobody(t *testing.T) {
 	if line, _ := h.Publisher().VolumeAuthorityLine("vol-rf3"); line.ReplicaID != "r1" || line.Epoch != 1 {
 		t.Fatalf("no qualified peer: line=%+v want r1@1 unchanged", line)
 	}
-	if got := unhealthyReplicas(t, svc); got["r1"] != "recovery_timeout" || len(got) != 1 {
-		t.Fatalf("volume status unhealthy replicas=%v; want r1=recovery_timeout", got)
+	if got := unhealthyReplicas(t, svc); got["r1"] != "recovery_stalled" || len(got) != 1 {
+		t.Fatalf("volume status unhealthy replicas=%v; want r1=recovery_stalled", got)
 	}
-	if !timelineHasEvent(timelineEvents(t, svc), "replica_unhealthy", "recovery_timeout") {
-		t.Fatalf("timeline has no replica_unhealthy/recovery_timeout event")
+	if !timelineHasEvent(timelineEvents(t, svc), "replica_unhealthy", "recovery_stalled") {
+		t.Fatalf("timeline has no replica_unhealthy/recovery_stalled event")
 	}
 
 	reportRF3(t, svc, wireSlot{"r1-b", true, ""}, wireSlot{"r2-a", false, ""}, wireSlot{"r3-a", false, ""})
@@ -121,7 +121,7 @@ func TestRecoveryWatchdog_MasterNoQualifiedPeerPromotesNobody(t *testing.T) {
 	}
 	cleared := false
 	for _, e := range timelineEvents(t, svc) {
-		if e.GetEventType() == "replica_unhealthy_cleared" && e.GetReplicaId() == "r1" && e.GetOldValue() == "recovery_timeout" {
+		if e.GetEventType() == "replica_unhealthy_cleared" && e.GetReplicaId() == "r1" && e.GetOldValue() == "recovery_stalled" {
 			cleared = true
 		}
 	}
@@ -138,7 +138,7 @@ func TestRecoveryWatchdog_MasterUnhealthyFailsOverToQualifiedPeer(t *testing.T) 
 	defer closeTestMaster(t, h)
 	h.SetPromotionEvidenceProvider(&switchProbe{}) // r1 not ready, r2 ready with evidence
 
-	reportRF3(t, svc, wireSlot{"r1-b", false, "recovery_timeout"}, wireSlot{"r2-a", true, ""}, wireSlot{"r3-a", false, ""})
+	reportRF3(t, svc, wireSlot{"r1-b", false, "recovery_stalled"}, wireSlot{"r2-a", true, ""}, wireSlot{"r3-a", false, ""})
 	if _, err := h.RunLifecycleProductTick(); err != nil {
 		t.Fatalf("product tick: %v", err)
 	}
@@ -155,7 +155,7 @@ func TestRecoveryWatchdog_MasterWaitsWhenALaggingReplicaHoldsTheHighestEnd(t *te
 	defer closeTestMaster(t, h)
 	h.SetPromotionEvidenceProvider(&switchProbe{r3End: 80})
 
-	reportRF3(t, svc, wireSlot{"r1-b", false, "recovery_timeout"}, wireSlot{"r2-a", true, ""}, wireSlot{"r3-a", false, ""})
+	reportRF3(t, svc, wireSlot{"r1-b", false, "recovery_stalled"}, wireSlot{"r2-a", true, ""}, wireSlot{"r3-a", false, ""})
 	if _, err := h.RunLifecycleProductTick(); err != nil {
 		t.Fatalf("product tick: %v", err)
 	}
@@ -241,7 +241,7 @@ func TestRecoveryWatchdog_MasterConcurrentHeartbeatsKeepBothTransitions(t *testi
 		case <-time.After(300 * time.Millisecond):
 		}
 	})
-	reportR1(t, svc, wireSlot{"r1-b", false, "recovery_timeout"}, t0) // unhealthy
+	reportR1(t, svc, wireSlot{"r1-b", false, "recovery_stalled"}, t0) // unhealthy
 	<-done
 	got := r1HealthEvents(t, svc)
 	if len(got) != 2 || got[0] != "replica_unhealthy" || got[1] != "replica_unhealthy_cleared" {
@@ -258,9 +258,9 @@ func TestRecoveryWatchdog_MasterExpiryFabricatesNoClear(t *testing.T) {
 	h.ObservationHost().SetNowForTest(func() time.Time { return time.Now().Add(time.Duration(offset.Load())) })
 
 	t0 := time.Now()
-	reportR1(t, svc, wireSlot{"r1-b", false, "recovery_timeout"}, t0)
+	reportR1(t, svc, wireSlot{"r1-b", false, "recovery_stalled"}, t0)
 	onFirstMutation(h, func() { offset.Store(int64(time.Hour)) }) // everything expires mid-ingest
-	reportR1(t, svc, wireSlot{"r1-b", false, "recovery_timeout"}, t0.Add(time.Millisecond))
+	reportR1(t, svc, wireSlot{"r1-b", false, "recovery_stalled"}, t0.Add(time.Millisecond))
 	for _, ev := range r1HealthEvents(t, svc) {
 		if ev == "replica_unhealthy_cleared" {
 			t.Fatalf("r1 health events=%v: a clear was fabricated by expiry", r1HealthEvents(t, svc))
@@ -273,7 +273,7 @@ func TestRecoveryWatchdog_MasterRejectedHeartbeatRecordsNothing(t *testing.T) {
 	h, svc := watchdogMaster(t)
 	defer closeTestMaster(t, h)
 	t0 := time.Now()
-	reportR1(t, svc, wireSlot{"r1-b", false, "recovery_timeout"}, t0)
+	reportR1(t, svc, wireSlot{"r1-b", false, "recovery_stalled"}, t0)
 	reportR1(t, svc, wireSlot{"r1-b", true, ""}, t0.Add(-time.Second)) // older: refused
 	if got := r1HealthEvents(t, svc); len(got) != 1 || got[0] != "replica_unhealthy" {
 		t.Fatalf("r1 health events=%v; want only [replica_unhealthy]", got)
@@ -286,7 +286,7 @@ func TestRecoveryWatchdog_MasterDuplicateSlotHeartbeatRefused(t *testing.T) {
 	h, svc := watchdogMaster(t)
 	defer closeTestMaster(t, h)
 	t0 := time.Now()
-	reportR1(t, svc, wireSlot{"r1-b", false, "recovery_timeout"}, t0)
+	reportR1(t, svc, wireSlot{"r1-b", false, "recovery_stalled"}, t0)
 	before := r1HealthEvents(t, svc)
 
 	slot := func(reason string) *control.HeartbeatSlot {
@@ -296,8 +296,8 @@ func TestRecoveryWatchdog_MasterDuplicateSlotHeartbeatRefused(t *testing.T) {
 		}
 	}
 	for i, slots := range [][]*control.HeartbeatSlot{
-		{slot(""), slot("recovery_timeout")},                 // conflicting
-		{slot("recovery_timeout"), slot("recovery_timeout")}, // identical
+		{slot(""), slot("recovery_stalled")},                 // conflicting
+		{slot("recovery_stalled"), slot("recovery_stalled")}, // identical
 	} {
 		_, err := svc.ReportHeartbeat(auth.DevCall(context.Background()), &control.HeartbeatReport{ReadsLevel: 1,
 			ServerId: "node-a", SentAt: timestamppb.New(t0.Add(time.Duration(i+1) * time.Millisecond)),
@@ -310,7 +310,7 @@ func TestRecoveryWatchdog_MasterDuplicateSlotHeartbeatRefused(t *testing.T) {
 	if got := r1HealthEvents(t, svc); len(got) != len(before) {
 		t.Fatalf("health events changed by refused heartbeats: %v -> %v", before, got)
 	}
-	if got := unhealthyReplicas(t, svc); got["r1"] != "recovery_timeout" {
-		t.Fatalf("volume status after refusal: %v; want r1=recovery_timeout", got)
+	if got := unhealthyReplicas(t, svc); got["r1"] != "recovery_stalled" {
+		t.Fatalf("volume status after refusal: %v; want r1=recovery_stalled", got)
 	}
 }

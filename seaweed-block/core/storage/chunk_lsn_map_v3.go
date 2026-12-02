@@ -279,6 +279,7 @@ func (c *chunkMapCandidateV3) descriptor(d descriptorV3) descriptorV3 {
 }
 
 type chunkLSNMapV3 struct {
+	steps            *checkpointSteps // the store's checkpoint step timing (nil: none)
 	lastCheckpoint   atomic.Pointer[MapCheckpointPhases]
 	mu               sync.Mutex
 	fd               *os.File
@@ -505,7 +506,7 @@ func (m *chunkLSNMapV3) prepareEntriesLockedV3(g, C uint64, entries mapEntrySour
 			}
 			m.live.fileBytes.Store(keep) // the file is shorter even if the fsync fails
 			m.live.truncations.Add(1)
-			if e := m.syncFile(); e != nil {
+			if e := m.timedSync(); e != nil {
 				return nil, e
 			}
 		}
@@ -525,7 +526,9 @@ func (m *chunkLSNMapV3) prepareEntriesLockedV3(g, C uint64, entries mapEntrySour
 		if uint64(len(b)) > math.MaxInt64-at {
 			return 0, ErrCounterExhausted
 		}
+		endWrite := m.steps.enter(ckptMapWrite)
 		n, e := m.fd.WriteAt(b, int64(at))
+		endWrite(n)
 		if end := at + uint64(n); end > m.live.fileBytes.Load() {
 			m.live.fileBytes.Store(end) // also on a failed or short write
 		}
@@ -602,7 +605,7 @@ func (m *chunkLSNMapV3) prepareEntriesLockedV3(g, C uint64, entries mapEntrySour
 		}
 		refs = refs.with(int(j), mapPageRefV3{Offset: at, Hash: mapDigestV3(mapPageDomainV3, p[:4064])})
 	}
-	if e = m.syncFile(); e != nil {
+	if e = m.timedSync(); e != nil {
 		return nil, e
 	}
 	var root []byte
@@ -618,7 +621,7 @@ func (m *chunkLSNMapV3) prepareEntriesLockedV3(g, C uint64, entries mapEntrySour
 	if e != nil {
 		return nil, e
 	}
-	if e = m.syncFile(); e != nil {
+	if e = m.timedSync(); e != nil {
 		return nil, e
 	}
 	if e = m.syncDirectory(); e != nil {
@@ -650,4 +653,13 @@ func (m *chunkLSNMapV3) Close() error {
 	defer m.mu.Unlock()
 	m.failed = fmt.Errorf("%w: closed", ErrMapInvalid)
 	return m.fd.Close()
+}
+
+// timedSync is the map file's fsync on the checkpoint path, timed as the
+// checkpoint's map_fsync step.
+func (m *chunkLSNMapV3) timedSync() error {
+	end := m.steps.enter(ckptMapFsync)
+	err := m.syncFile()
+	end(0)
+	return err
 }
