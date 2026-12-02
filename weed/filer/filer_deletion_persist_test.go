@@ -667,14 +667,13 @@ func (s *ledgerWriteCountingStore) KvPut(ctx context.Context, key []byte, value 
 	return s.stubFilerStore.KvPut(ctx, key, value)
 }
 
-// withLedgerBudget pins the ledger's write budget for one test.
+// withLedgerBudget pins the ledger's write budget for the snapshotters the test
+// starts after it.
 func withLedgerBudget(t *testing.T, bytesPerSecond int) {
 	t.Helper()
-	v := util.GetViper()
-	v.Set("filer.deleteQueue.persistBytesPerSecond", bytesPerSecond)
-	t.Cleanup(func() {
-		v.Set("filer.deleteQueue.persistBytesPerSecond", defaultDeletionPersistBytesPerSecond)
-	})
+	prev := deletionLedgerBytesPerSecond
+	deletionLedgerBytesPerSecond = bytesPerSecond
+	t.Cleanup(func() { deletionLedgerBytesPerSecond = prev })
 }
 
 // newSnapshottingLedgerTestFiler is a ledger test filer with its snapshotter
@@ -691,19 +690,18 @@ func newSnapshottingLedgerTestFiler(t *testing.T) (*Filer, *ledgerWriteCountingS
 }
 
 func TestDeletionLedgerPause(t *testing.T) {
-	withLedgerBudget(t, 64*1024)
-	if got := deletionLedgerPause(0); got != 0 {
+	const budget, interval = 64 * 1024, 10 * time.Second
+	if got := deletionLedgerPause(0, budget, interval); got != 0 {
 		t.Errorf("a snapshot that wrote nothing: pause %v, want none", got)
 	}
 	// 60KB and the per-snapshot overhead against 64KiB a second
-	if got, want := deletionLedgerPause(60*1024), time.Second; got != want {
+	if got, want := deletionLedgerPause(60*1024, budget, interval), time.Second; got != want {
 		t.Errorf("a 60KiB snapshot: pause %v, want %v", got, want)
 	}
-	if got, want := deletionLedgerPause(1<<30), deletionPersistInterval(); got != want {
+	if got, want := deletionLedgerPause(1<<30, budget, interval), interval; got != want {
 		t.Errorf("a snapshot far over the budget: pause %v, want the periodic interval %v", got, want)
 	}
-	withLedgerBudget(t, 0)
-	if got := deletionLedgerPause(60 * 1024); got != 0 {
+	if got := deletionLedgerPause(60*1024, 0, interval); got != 0 {
 		t.Errorf("with the budget off: pause %v, want none", got)
 	}
 }

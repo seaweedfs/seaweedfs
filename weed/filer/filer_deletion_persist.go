@@ -35,11 +35,11 @@ import (
 //     that actually completed before the crash.
 //
 // A snapshot rewrites the whole pending set, so its writes are paced to a byte
-// budget (filer.deleteQueue.persistBytesPerSecond): the first change after a
-// quiet spell is written at once, and the changes that follow wait for one
-// snapshot that carries them all. Without the pacing every queued and every
-// finished delete rewrites the set, and a filer holding a backlog of deletes it
-// cannot finish yet pays for all of it each time.
+// budget: the first change after a quiet spell is written at once, and the
+// changes that follow wait for one snapshot that carries them all. Without the
+// pacing every queued and every finished delete rewrites the set, and a filer
+// holding a backlog of deletes it cannot finish yet pays for all of it each
+// time.
 //
 // Stores that cap value size (FoundationDB at 100KB) get the set split into
 // part keys when one value would exceed deletionLedgerPartSize. Multipart
@@ -67,15 +67,9 @@ const (
 	// reject anything larger, which would strand a big backlog in memory only.
 	deletionLedgerPartSize = 64 * 1024
 
-	// Defaults; all overridable via viper (filer.deleteQueue.*).
+	// Defaults; all three overridable via viper (filer.deleteQueue.*).
 	defaultDeletionPersistInterval = 10 * time.Second
 	defaultDeletionRecoveryGrace   = 30 * time.Second
-
-	// defaultDeletionPersistBytesPerSecond is what the ledger may write to the
-	// store over time. A snapshot of a thousand pending ids is about 30KB: at
-	// this budget two of them a second, where every queued and every finished
-	// delete used to cause one.
-	defaultDeletionPersistBytesPerSecond = 64 * 1024
 
 	// deletionLedgerSnapshotOverhead is charged to the budget for every
 	// snapshot on top of its bytes, for the store requests a snapshot makes
@@ -102,25 +96,22 @@ func deletionPersistInterval() time.Duration {
 	return d
 }
 
-// deletionPersistBytesPerSecond is the ledger's write budget; zero or less
-// turns the pacing off.
-func deletionPersistBytesPerSecond() int {
-	v := util.GetViper()
-	v.SetDefault("filer.deleteQueue.persistBytesPerSecond", defaultDeletionPersistBytesPerSecond)
-	return v.GetInt("filer.deleteQueue.persistBytesPerSecond")
-}
+// deletionLedgerBytesPerSecond is what the ledger may write to the store over
+// time. A snapshot of a thousand pending ids is about 30KB: at this budget two
+// of them a second, where every queued and every finished delete used to cause
+// one.
+var deletionLedgerBytesPerSecond = 64 * 1024
 
 // deletionLedgerPause is how long the snapshotter waits after a snapshot of
-// wrote bytes so the ledger stays within its budget. It never exceeds the
-// periodic snapshot interval: a ledger too large for the budget is still
-// written that often.
-func deletionLedgerPause(wrote int) time.Duration {
-	budget := deletionPersistBytesPerSecond()
+// wrote bytes so the ledger stays within budget bytes a second. It never
+// exceeds the periodic snapshot interval: a ledger too large for the budget is
+// still written that often.
+func deletionLedgerPause(wrote, budget int, interval time.Duration) time.Duration {
 	if wrote <= 0 || budget <= 0 {
 		return 0
 	}
 	pause := time.Duration(wrote+deletionLedgerSnapshotOverhead) * time.Second / time.Duration(budget)
-	if interval := deletionPersistInterval(); pause > interval {
+	if pause > interval {
 		pause = interval
 	}
 	return pause
@@ -166,8 +157,9 @@ func deletionLedgerGenPartKey(key string, gen, part int) []byte {
 // for what that snapshot cost: the changes made meanwhile go into the next
 // one. Started from SetStore only after the ledger read succeeded.
 func (f *Filer) startDeletionLedgerSnapshotter() {
+	interval, budget := deletionPersistInterval(), deletionLedgerBytesPerSecond
 	go func() {
-		ticker := time.NewTicker(deletionPersistInterval())
+		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
 		for {
 			select {
@@ -183,7 +175,7 @@ func (f *Filer) startDeletionLedgerSnapshotter() {
 				return
 			default:
 			}
-			if pause := deletionLedgerPause(f.snapshotDeletionLedger()); pause > 0 {
+			if pause := deletionLedgerPause(f.snapshotDeletionLedger(), budget, interval); pause > 0 {
 				timer := time.NewTimer(pause)
 				select {
 				case <-f.deletionQuit:
