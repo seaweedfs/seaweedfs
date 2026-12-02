@@ -14,7 +14,7 @@ import (
 )
 
 // TopicProperty is the table property naming the topic that owns the table,
-// as <namespace>.<topic>.
+// as <namespace>/<topic>.
 const TopicProperty = "seaweedfs.mq.topic"
 
 // System columns, ahead of the record's own.
@@ -37,9 +37,10 @@ const (
 	DecimalScale     = 18
 )
 
-// TopicPropertyValue is TopicProperty's value for t.
+// TopicPropertyValue is TopicProperty's value for t: its directory under
+// /topics, so two topics share a value only when they share a topic.conf.
 func TopicPropertyValue(t topic.Topic) string {
-	return t.String()
+	return t.Namespace + "/" + t.Name
 }
 
 // Schema maps a topic's record type to the table's columns: the system

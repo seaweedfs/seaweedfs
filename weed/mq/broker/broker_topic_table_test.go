@@ -204,7 +204,7 @@ func TestConfigureTopicCreatesItsTable(t *testing.T) {
 	if !strings.HasPrefix(location, "s3://"+testTableBucket+"/"+testTableNamespace+"/events-") {
 		t.Fatalf("table at %s", location)
 	}
-	if owner := metadata.Properties()[topictable.TopicProperty]; owner != fenceTestTopic.String() {
+	if owner := metadata.Properties()[topictable.TopicProperty]; owner != topictable.TopicPropertyValue(fenceTestTopic) {
 		t.Fatalf("%s is %q", topictable.TopicProperty, owner)
 	}
 	want, err := topictable.Schema(testRecordType)
@@ -240,7 +240,7 @@ func TestConfigureTopicCreatesItsTable(t *testing.T) {
 func TestConfigureTopicAdoptsItsOwnTable(t *testing.T) {
 	f, b := newBalancer(t, "127.0.0.1:18888")
 	catalog := withTableBucket(t, b)
-	createForeignTable(t, catalog, "events", testRecordType, iceberg.Properties{topictable.TopicProperty: fenceTestTopic.String()})
+	createForeignTable(t, catalog, "events", testRecordType, iceberg.Properties{topictable.TopicProperty: topictable.TopicPropertyValue(fenceTestTopic)})
 	location, _ := loadTestTable(t, catalog, "events")
 
 	if _, err := configureTopic(t, b, &mq_pb.ConfigureTopicRequest{MessageRecordType: testRecordType, Table: testTopicTable(t, "events")}); err != nil {
@@ -260,8 +260,8 @@ func TestConfigureTopicRefusesAForeignTable(t *testing.T) {
 	f, b := newBalancer(t, "127.0.0.1:18888")
 	catalog := withTableBucket(t, b)
 	createForeignTable(t, catalog, "plain", testRecordType, nil)
-	createForeignTable(t, catalog, "other", testRecordType, iceberg.Properties{topictable.TopicProperty: "test.other"})
-	createForeignTable(t, catalog, "narrow", schema.RecordTypeBegin().WithField("id", schema.TypeInt32).RecordTypeEnd(), iceberg.Properties{topictable.TopicProperty: fenceTestTopic.String()})
+	createForeignTable(t, catalog, "other", testRecordType, iceberg.Properties{topictable.TopicProperty: "test/other"})
+	createForeignTable(t, catalog, "narrow", schema.RecordTypeBegin().WithField("id", schema.TypeInt32).RecordTypeEnd(), iceberg.Properties{topictable.TopicProperty: topictable.TopicPropertyValue(fenceTestTopic)})
 
 	for _, name := range []string{"plain", "other", "narrow"} {
 		_, err := configureTopic(t, b, &mq_pb.ConfigureTopicRequest{MessageRecordType: testRecordType, Table: testTopicTable(t, name)})
@@ -353,7 +353,7 @@ func TestTopicLeavesAnEmptyTable(t *testing.T) {
 	}
 	loadTestTable(t, tables, "other")
 	// the table left behind stays, still naming the topic
-	if _, old := loadTestTable(t, tables, "events"); old.Properties()[topictable.TopicProperty] != fenceTestTopic.String() {
+	if _, old := loadTestTable(t, tables, "events"); old.Properties()[topictable.TopicProperty] != topictable.TopicPropertyValue(fenceTestTopic) {
 		t.Fatalf("left table properties %v", old.Properties())
 	}
 

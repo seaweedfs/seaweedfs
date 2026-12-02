@@ -255,3 +255,13 @@ func TestCheckSchema(t *testing.T) {
 		t.Fatalf("dropped optional field: %v", err)
 	}
 }
+
+// Topics whose names only split differently own different tables.
+func TestTopicPropertyValueIsUnambiguous(t *testing.T) {
+	if a, b := TopicPropertyValue(topic.NewTopic("a.b", "c")), TopicPropertyValue(topic.NewTopic("a", "b.c")); a == b {
+		t.Fatalf("a.b/c and a/b.c both own tables marked %q", a)
+	}
+	if got := TopicPropertyValue(topic.NewTopic("ns", "t")); got != "ns/t" {
+		t.Fatalf("got %q, want the topic's path under /topics", got)
+	}
+}
