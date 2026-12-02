@@ -152,6 +152,9 @@ type Host struct {
 	statusLn            net.Listener
 	statusHTTP          *http.Server
 	journal             *journalIsolation
+	reads               *readsLevels     // each server's reported format read level (format_gate.go)
+	format              formatLevelState // the cluster's format level (format_gate.go)
+	finalizeMu          sync.Mutex       // serializes the format finalize and host retires (format_gate.go)
 	grpc                *grpc.Server
 	topo                authority.AcceptedTopology
 	lifecycle           *LifecycleStores
@@ -267,6 +270,7 @@ func New(cfg Config) (*Host, error) {
 		topo:     cfg.Topology,
 		events:   newEventRing(1024),
 		journal:  newJournalIsolation(storeident.Identity{}), // sampled once the store exists
+		reads:    newReadsLevels(),
 	}
 
 	boot, err := bootstrap.BootstrapWithOptions(cfg.AuthorityStoreDir, ctrl, bootstrap.Options{
@@ -287,12 +291,16 @@ func New(cfg Config) (*Host, error) {
 		return nil, fmt.Errorf("master.New: %w", err)
 	}
 	// Under the authority store's lock and before anything is served: the
-	// attestation file in this version's envelope, which a v1.0.x master
-	// refuses at start (store_attestation.go).
+	// cluster's format level is the attestation file's form (the envelope
+	// is level 1, re-fsynced here; v1.0.x's form is level 0, where this
+	// master keeps v1.0's semantics: store_attestation.go, format_gate.go).
 	if err := h.attest.ensureEnvelope(); err != nil {
 		_ = boot.Close()
 		return nil, fmt.Errorf("master.New: %w", err)
 	}
+	level := h.attest.level()
+	boot.Publisher.SetFormatLevelBeforeServing(level)
+	h.format.v.Store(level)
 
 	var sink authority.ControllerSink = ctrl
 	if len(cfg.Topology.Volumes) == 0 {
@@ -635,6 +643,8 @@ func (h *Host) Close(ctx context.Context) error {
 	}
 
 	h.wg.Wait()
+	// Level 0's horizon extenders write through the store: join them first.
+	h.boot.Publisher.CloseWorkspaceExtenders()
 	return errors.Join(statusErr, h.boot.Close())
 }
 

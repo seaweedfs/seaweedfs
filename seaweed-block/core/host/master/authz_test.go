@@ -42,8 +42,8 @@ func TestMasterAuthorizationTableCoversEveryMethod(t *testing.T) {
 	}
 	// SubscribeProbeRounds and AnswerProbe (the promotion probe round) are
 	// node-only, each for the caller's own server id.
-	if len(registered) != 29 {
-		t.Fatalf("%d registered methods; the table was written for 29: review the new ones", len(registered))
+	if len(registered) != 31 {
+		t.Fatalf("%d registered methods; the table was written for 31 (FinalizeFormat and RetireHost added, admin and strict): review the new ones", len(registered))
 	}
 }
 
@@ -77,7 +77,7 @@ func TestMasterOperatorMethodsAreStrict(t *testing.T) {
 			t.Errorf("%s is named in notStrict but is not a non-strict operator method: drop the entry", m)
 		}
 	}
-	if strict != 11 {
-		t.Errorf("%d strict methods; the phase 0 set is 11 (update this count with the change that adds one)", strict)
+	if strict != 13 {
+		t.Errorf("%d strict methods; the phase 0 set is 11, plus FinalizeFormat and RetireHost: 13 (update this count with the change that adds one)", strict)
 	}
 }

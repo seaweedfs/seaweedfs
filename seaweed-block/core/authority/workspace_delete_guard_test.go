@@ -17,12 +17,17 @@ func TestDeletionReservationGuardSites(t *testing.T) {
 		"applyWithWorkspaceMove": true, "MoveWorkspace": true,
 		"RenewWorkspaceLease": true, "firstWorkspaceGrant": true,
 		"regrantWorkspaceLease": true,
+		// Format level 0's horizon extender rechecks the reservation.
+		"extendWorkspaceLease": true,
 	}
 	boundSites := map[string]bool{
 		"publishIssuedLeaseLocked": true, "setLeaseDeadlineLocked": true,
 		"RenewWorkspaceLease": true, "regrantWorkspaceLease": true,
 		// Reply-only copies never increase published validity.
-		"WorkspaceLeaseReply": true,
+		"WorkspaceLeaseReply": true, "ackValidityLocked": true,
+		// Format level 0 (v1.0's semantics): the clamped grant and the
+		// horizon extender, which raises the persisted horizon only.
+		"renewV100Locked": true, "extendWorkspaceLease": true,
 		// Copies the persisted lease into the leaf view under mu -> leaseMu.
 		"deriveLeaseLocked": true,
 		// Positive lease construction and publication, or a plain clone.

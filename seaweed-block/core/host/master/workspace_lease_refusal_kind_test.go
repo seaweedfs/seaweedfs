@@ -86,15 +86,16 @@ func TestLeaseRefusalKinds(t *testing.T) {
 		t.Fatal("first grant:", err)
 	}
 
-	// BARRIER: past the grant (TTL, 30 s) but before it plus the default
-	// skew (2/3 TTL), i.e. 50 s after the grant.
+	// BARRIER: past the grant (TTL, 30 s) but before the barrier. A fresh
+	// master is at format level 0, whose barrier is v1.0's: the persisted
+	// horizon (1.5 TTL) plus the default skew (2/3 TTL), 65 s after the grant.
 	nowNS.Add(int64(40 * time.Second))
 	text, r := refusalOf(t, "expired re-grant before the barrier", func() error { _, err := ws.RenewWorkspaceLease(ctx, e1); return err }())
 	if r == nil || r.GetKind() != control.WorkspaceLeaseRefusal_BARRIER {
 		t.Fatalf("re-grant before the barrier: detail %v; want BARRIER", r)
 	}
-	if left := time.Duration(r.GetRetryAfterNs()); left < 9*time.Second || left > 11*time.Second {
-		t.Fatalf("BARRIER retry_after %v; want 10 s (the barrier 50 s after the grant, now +40 s)", left)
+	if left := time.Duration(r.GetRetryAfterNs()); left < 24*time.Second || left > 26*time.Second {
+		t.Fatalf("BARRIER retry_after %v; want 25 s (level 0: the barrier 65 s after the grant, now +40 s)", left)
 	}
 	if !strings.HasPrefix(text, "workspace forced move lease expiry plus clock-skew margin has not elapsed") || !strings.Contains(text, "re-grant refused until") {
 		t.Fatalf("BARRIER text %q: want the barrier text with its time", text)

@@ -1,6 +1,7 @@
 package master
 
 import (
+	"sort"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -73,19 +74,25 @@ func (j *journalIsolation) setSelf(id storeident.Identity) {
 // takes neither workspaceMu nor the publisher lock (held across authority
 // store writes), only the published authority lines and the lifecycle
 // stores, whose locks cover only their own file I/O.
-func (h *Host) nodeServesVolumes(server string) bool {
+func (h *Host) nodeServesVolumes(server string) bool { return len(h.volumesServedBy(server)) > 0 }
+
+// volumesServedBy names, sorted and once each, every volume server holds
+// work for: a placement slot (also every line it sources), a live line a
+// move issued to it, or a static topology line on it.
+func (h *Host) volumesServedBy(server string) []string {
+	seen := map[string]bool{}
 	lines := h.Publisher().PublishedAuthorityLines()
 	if h.lifecycle != nil {
 		for _, p := range h.lifecycle.Placements.ListPlacements() {
 			for _, slot := range p.Slots {
 				if slot.ServerID == server {
-					return true // also every line a placement slot sources
+					seen[p.VolumeID] = true
 				}
 			}
 		}
 		for volume, line := range lines {
 			if _, live := h.lifecycle.Volumes.GetVolumeSnapshot(volume); live && line.IssuedHost == server {
-				return true
+				seen[volume] = true
 			}
 		}
 	}
@@ -96,11 +103,16 @@ func (h *Host) nodeServesVolumes(server string) bool {
 		}
 		for _, slot := range v.Slots {
 			if slot.ServerID == server && slot.ReplicaID == line.ReplicaID {
-				return true
+				seen[v.VolumeID] = true
 			}
 		}
 	}
-	return false
+	out := make([]string, 0, len(seen))
+	for v := range seen {
+		out = append(out, v)
+	}
+	sort.Strings(out)
+	return out
 }
 
 // refuseColocatedHeartbeat is the strict heartbeat rule: a co-located node
@@ -122,13 +134,21 @@ func (h *Host) colocatedTargetRefused(server string) bool {
 	return h.cfg.StrictJournalIsolation && h.journal.isColocated(server)
 }
 
-// reconcilePlacements runs the product loop's placement reconcile. Under
-// strict isolation each volume plans against the nodes without co-located
-// ones, except the nodes its existing placement already names: a placement
-// on a co-located node is kept (re-planning it away would move a serving
-// volume), and no new placement chooses a co-located node.
+// newWorkRefused reports whether server may not be given new work: strict
+// isolation refuses a co-located node, and the format gate a node whose
+// binary does not read the cluster's format level.
+func (h *Host) newWorkRefused(server string) bool {
+	return h.colocatedTargetRefused(server) || !h.formatEligible(server)
+}
+
+// reconcilePlacements runs the product loop's placement reconcile. Each
+// volume plans against the nodes new work may go to (newWorkRefused: not
+// co-located under strict isolation, reading the cluster's format level),
+// plus the nodes its existing placement already names: such a placement is
+// kept (re-planning it away would move a serving volume), and no new
+// placement chooses a refused node.
 func (h *Host) reconcilePlacements(stores *LifecycleStores, nodes []lifecycle.NodeRegistration) []lifecycle.ReconcileResult {
-	if !h.cfg.StrictJournalIsolation {
+	if !h.cfg.StrictJournalIsolation && h.formatLevel() == 0 {
 		return lifecycle.ReconcilePlacement(h.readyVolumeRecords(stores.liveVolumes()), nodes, stores.Placements)
 	}
 	var out []lifecycle.ReconcileResult
@@ -141,7 +161,7 @@ func (h *Host) reconcilePlacements(stores *LifecycleStores, nodes []lifecycle.No
 		}
 		allowed := make([]lifecycle.NodeRegistration, 0, len(nodes))
 		for _, n := range nodes {
-			if placed[n.ServerID] || !h.journal.isColocated(n.ServerID) {
+			if placed[n.ServerID] || !h.newWorkRefused(n.ServerID) {
 				allowed = append(allowed, n)
 			}
 		}

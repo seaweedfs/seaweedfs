@@ -1,0 +1,282 @@
+package master
+
+import (
+	"bytes"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/seaweedfs/seaweed-block/core/adapter"
+	"github.com/seaweedfs/seaweed-block/core/lifecycle"
+	control "github.com/seaweedfs/seaweed-block/core/rpc/control"
+	"github.com/seaweedfs/seaweed-block/core/rpc/lifecycleclient"
+	"google.golang.org/genproto/googleapis/rpc/errdetails"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/types/known/timestamppb"
+)
+
+// fgHeartbeat sends server's heartbeat reporting reads (its binary's format
+// read level).
+func (r *isolationRig) fgHeartbeat(server string, reads uint32) error {
+	_, err := r.obs.ReportHeartbeat(r.ctx, &control.HeartbeatReport{ServerId: server, SentAt: timestamppb.Now(), Reachable: true, Eligible: true, ReadsLevel: reads,
+		Slots: []*control.HeartbeatSlot{{VolumeId: "hb-" + server, ReplicaId: "r-" + server, DataAddr: hbPorts[server][0], CtrlAddr: hbPorts[server][1]}}})
+	return err
+}
+
+func binaryTooOld(err error) bool {
+	st := status.Convert(err)
+	if st.Code() != codes.FailedPrecondition {
+		return false
+	}
+	for _, d := range st.Details() {
+		if info, ok := d.(*errdetails.ErrorInfo); ok && info.Reason == lifecycleclient.ReasonBinaryTooOld {
+			return true
+		}
+	}
+	return false
+}
+
+// At level 0 every binary's heartbeat is taken; at level 1 one that reads
+// only level 0 (or reports nothing: a v1.0.x binary) is refused, typed
+// binary_too_old, and one that reads level 1 is taken (FormatGate: Join,
+// Eligible).
+func TestFormatGateRefusesAnOldBinarysHeartbeatAtLevel1(t *testing.T) {
+	r := newIsolationRig(t, false, t.TempDir(), t.TempDir())
+	if err := r.fgHeartbeat("node-a", 0); err != nil {
+		t.Fatalf("level 0: an old binary's heartbeat was refused: %v", err)
+	}
+	r.m.format.v.Store(1)
+	if err := r.fgHeartbeat("node-a", 0); !binaryTooOld(err) || !strings.Contains(status.Convert(err).Message(), "reads format level 0") {
+		t.Fatalf("level 1: an old binary's heartbeat: %v, want FailedPrecondition with reason %s", err, lifecycleclient.ReasonBinaryTooOld)
+	}
+	if err := r.fgHeartbeat("node-b", 1); err != nil {
+		t.Fatalf("level 1: a binary that reads level 1 was refused: %v", err)
+	}
+}
+
+// At level 1 no new work goes to a host that does not read it: a workspace
+// placement and a move onto an old host (or one that never reported) are
+// refused; at level 0 they are not refused for the format (FormatGate:
+// Assign, NoStrand).
+func TestFormatGateRefusesPlacementAndMoveOntoAnOldHost(t *testing.T) {
+	for _, level := range []uint32{1, 0} {
+		for _, reported := range []bool{true, false} {
+			name := map[uint32]string{1: "level1", 0: "level0"}[level] + map[bool]string{true: "-old", false: "-silent"}[reported]
+			t.Run(name, func(t *testing.T) {
+				r := newIsolationRig(t, false, t.TempDir(), t.TempDir())
+				if reported {
+					if err := r.fgHeartbeat("node-b", 0); err != nil {
+						t.Fatal(err)
+					}
+				}
+				r.m.format.v.Store(level)
+				r.createVolume(t, "placed")
+				r.place(t, "placed", "node-a")
+				r.createVolume(t, "fresh")
+				if _, err := r.ws.RegisterWorkspaceBinding(r.ctx, &control.WorkspaceBinding{VolumeId: "fresh", ServerId: "node-b", DataAddr: "127.0.0.1:19321", CtrlAddr: "127.0.0.1:19322"}); err != nil {
+					t.Fatal(err)
+				}
+				_, placeErr := r.ws.PlaceWorkspace(r.ctx, &control.WorkspacePlacement{VolumeId: "fresh", ServerId: "node-b", ReplicaId: "r1"})
+				_, moveErr := r.ws.MoveWorkspace(r.ctx, &control.WorkspaceMove{RequestId: "m1", VolumeId: "placed", ExpectedReplicaId: "r1", ExpectedEpoch: 1, TargetReplicaId: "r1",
+					TargetServerId: "node-b", TargetDataAddr: "127.0.0.1:19301", TargetCtrlAddr: "127.0.0.1:19302", Kind: "clean"})
+				why := map[bool]string{true: "reads format level 0", false: "has not reported its format read level"}[reported]
+				if level == 0 {
+					if placeErr != nil {
+						t.Fatalf("level 0: placement refused: %v", placeErr)
+					}
+					if moveErr != nil && strings.Contains(moveErr.Error(), "format") {
+						t.Fatalf("level 0: move refused for the format: %v", moveErr)
+					}
+					return
+				}
+				if status.Code(placeErr) != codes.FailedPrecondition || !strings.Contains(status.Convert(placeErr).Message(), why) {
+					t.Fatalf("level 1: PlaceWorkspace onto node-b: %v, want %q", placeErr, why)
+				}
+				if _, ok := r.m.Lifecycle().Placements.GetPlacement("fresh"); ok {
+					t.Fatal("a refused placement was recorded")
+				}
+				if status.Code(moveErr) != codes.FailedPrecondition || !strings.Contains(status.Convert(moveErr).Message(), "move target node \"node-b\" "+why) {
+					t.Fatalf("level 1: MoveWorkspace onto node-b: %v, want %q", moveErr, why)
+				}
+			})
+		}
+	}
+}
+
+// At level 1 the product loop never places a new volume on a host that does
+// not read it, and does on one that does.
+func TestFormatGateProductLoopPlacesOnlyOnHostsThatReadTheLevel(t *testing.T) {
+	for _, reads := range []uint32{0, 1} {
+		t.Run(map[uint32]string{0: "old", 1: "new"}[reads], func(t *testing.T) {
+			r := newIsolationRig(t, false, t.TempDir(), t.TempDir())
+			if _, err := r.m.Lifecycle().Nodes.RegisterNode(lifecycle.NodeRegistration{ServerID: "node-c", DataAddr: "127.0.0.1:19501", CtrlAddr: "127.0.0.1:19502",
+				Pools: []lifecycle.StoragePool{{PoolID: "p1", TotalBytes: 1 << 30, FreeBytes: 1 << 30, BlockSize: 4096}}}); err != nil {
+				t.Fatal(err)
+			}
+			if err := r.fgHeartbeat("node-c", reads); err != nil {
+				t.Fatal(err)
+			}
+			r.m.format.v.Store(1)
+			r.createVolume(t, "auto")
+			if _, err := r.m.RunLifecycleProductTick(); err != nil {
+				t.Fatal(err)
+			}
+			p, ok := r.m.Lifecycle().Placements.GetPlacement("auto")
+			if reads == 0 && ok {
+				t.Fatalf("level 1: the product loop placed a new volume on a host that reads level 0: %+v", p)
+			}
+			if reads == 1 && (!ok || p.Slots[0].ServerID != "node-c") {
+				t.Fatalf("level 1: the product loop did not place on node-c, which reads level 1: %+v ok=%v", p, ok)
+			}
+		})
+	}
+}
+
+// Every assignment carries the cluster's format level.
+func TestAssignmentFactCarriesTheFormatLevel(t *testing.T) {
+	r := newIsolationRig(t, false, t.TempDir(), t.TempDir())
+	svc := &services{host: r.m}
+	for _, level := range []uint32{0, 1} {
+		r.m.format.v.Store(level)
+		if got := svc.assignmentFact(adapter.AssignmentInfo{VolumeID: "v", ReplicaID: "r1", Epoch: 1}).GetFormatLevel(); got != level {
+			t.Fatalf("level %d: AssignmentFact.format_level = %d", level, got)
+		}
+	}
+}
+
+func reasonOf(err error) string {
+	for _, d := range status.Convert(err).Details() {
+		if info, ok := d.(*errdetails.ErrorInfo); ok {
+			return info.Reason
+		}
+	}
+	return ""
+}
+
+// The finalize is refused, naming each one, while a registered host has not
+// reported or reads level 0, and leaves the attestation file in v1.0.x's
+// form (level 0). Once every registered host reads level 1 it writes the
+// envelope (format_level 1), switches the publisher, and a second finalize
+// writes nothing. A restarted master is still at level 1 (FormatGate:
+// Finalize, FinalizeKeepsHosts, OneWay).
+func TestFinalizeFormatNeedsEveryRegisteredHostAndIsDurable(t *testing.T) {
+	authDir, lcDir := t.TempDir(), t.TempDir()
+	r := newIsolationRig(t, false, authDir, lcDir)
+	file := filepath.Join(authDir, storeAttestationFile)
+	finalize := func() (*control.FinalizeFormatResponse, error) {
+		return r.lc.FinalizeFormat(r.ctx, &control.FinalizeFormatRequest{Level: 1})
+	}
+	if err := r.fgHeartbeat("node-a", 1); err != nil {
+		t.Fatal(err)
+	}
+	for _, step := range []struct {
+		reads *uint32
+		want  string
+	}{{nil, "node-b (no report)"}, {ptr(uint32(0)), "node-b (reads level 0)"}} {
+		if step.reads != nil {
+			if err := r.fgHeartbeat("node-b", *step.reads); err != nil {
+				t.Fatal(err)
+			}
+		}
+		_, err := finalize()
+		if status.Code(err) != codes.FailedPrecondition || reasonOf(err) != lifecycleclient.ReasonFormatHostsTooOld || !strings.Contains(status.Convert(err).Message(), step.want) {
+			t.Fatalf("finalize with %s: %v (reason %q)", step.want, err, reasonOf(err))
+		}
+		if r.m.formatLevel() != 0 || r.m.Publisher().FormatLevel() != 0 {
+			t.Fatal("a refused finalize changed the level")
+		}
+		if b, err := os.ReadFile(file); err == nil && bytes.Contains(b, []byte(`"format"`)) {
+			t.Fatalf("a refused finalize wrote the envelope: %s", b)
+		}
+	}
+	if err := r.fgHeartbeat("node-b", 1); err != nil {
+		t.Fatal(err)
+	}
+	resp, err := finalize()
+	if err != nil || resp.GetFormatLevel() != 1 || resp.GetAlready() {
+		t.Fatalf("finalize with every host at level 1: %+v %v", resp, err)
+	}
+	if r.m.formatLevel() != 1 || r.m.Publisher().FormatLevel() != 1 {
+		t.Fatal("the finalize did not switch the master and the publisher to level 1")
+	}
+	b, err := os.ReadFile(file)
+	if err != nil || !bytes.Contains(b, []byte(`"format":2`)) || !bytes.Contains(b, []byte(`"format_level":1`)) {
+		t.Fatalf("the attestation file after the finalize: %s %v", b, err)
+	}
+	if resp, err := finalize(); err != nil || !resp.GetAlready() {
+		t.Fatalf("a second finalize: %+v %v, want already", resp, err)
+	}
+	r.close(t)
+	r2 := newIsolationRig(t, false, authDir, lcDir)
+	if r2.m.formatLevel() != 1 || r2.m.Publisher().FormatLevel() != 1 {
+		t.Fatal("a restarted master is not at level 1")
+	}
+}
+
+func ptr[T any](v T) *T { return &v }
+
+// An envelope that says a level below 1 is refused at start: the level
+// never drops.
+func TestAnAttestationEnvelopeBelowLevel1IsRefused(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, storeAttestationFile), []byte(`{"format":2,"format_level":0,"volumes":{}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loadStoreAttestations(dir); err == nil {
+		t.Fatal("an envelope at format_level 0 was read")
+	}
+}
+
+// A retire is refused, naming the volume, while the host holds an
+// assignment, and when confirm does not repeat the server id. A host
+// holding nothing is retired, and the finalize no longer counts it.
+func TestRetireHostRefusesAHostThatHoldsWork(t *testing.T) {
+	r := newIsolationRig(t, false, t.TempDir(), t.TempDir())
+	r.createVolume(t, "held")
+	r.place(t, "held", "node-b")
+	_, err := r.lc.RetireHost(r.ctx, &control.RetireHostRequest{ServerId: "node-b", Confirm: "node-b"})
+	if status.Code(err) != codes.FailedPrecondition || reasonOf(err) != lifecycleclient.ReasonHostHoldsWork || !strings.Contains(status.Convert(err).Message(), "held") {
+		t.Fatalf("retire of a host holding a placement: %v (reason %q)", err, reasonOf(err))
+	}
+	if _, err := r.lc.RetireHost(r.ctx, &control.RetireHostRequest{ServerId: "node-a", Confirm: "node-b"}); status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("retire with a confirm that does not match: %v", err)
+	}
+	if _, err := r.lc.RetireHost(r.ctx, &control.RetireHostRequest{ServerId: "node-a", Confirm: "node-a"}); err != nil {
+		t.Fatalf("retire of a host holding nothing: %v", err)
+	}
+	if _, ok := r.m.Lifecycle().Nodes.GetNode("node-a"); ok {
+		t.Fatal("the retired host is still registered")
+	}
+	// node-b (holding "held") reports level 1; node-a, retired, never
+	// reported: the finalize goes through.
+	if err := r.fgHeartbeat("node-b", 1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.lc.FinalizeFormat(r.ctx, &control.FinalizeFormatRequest{Level: 1}); err != nil {
+		t.Fatalf("finalize after the silent host was retired: %v", err)
+	}
+}
+
+// A finalize whose durable write fails changes no level: the publisher and
+// the master stay at 0 (the switch follows the write; FormatGateMaster
+// finalize_not_atomic).
+func TestAFailedFinalizeWriteLeavesLevel0(t *testing.T) {
+	r := newIsolationRig(t, false, t.TempDir(), t.TempDir())
+	for _, s := range []string{"node-a", "node-b"} {
+		if err := r.fgHeartbeat(s, 1); err != nil {
+			t.Fatal(err)
+		}
+	}
+	saved := syncAttestationDir
+	t.Cleanup(func() { syncAttestationDir = saved })
+	syncAttestationDir = func(string) error { return errors.New("injected directory fsync failure") }
+	if _, err := r.lc.FinalizeFormat(r.ctx, &control.FinalizeFormatRequest{Level: 1}); err == nil {
+		t.Fatal("a finalize whose envelope write failed succeeded")
+	}
+	if r.m.formatLevel() != 0 || r.m.Publisher().FormatLevel() != 0 {
+		t.Fatalf("a failed finalize switched the level: master %d, publisher %d", r.m.formatLevel(), r.m.Publisher().FormatLevel())
+	}
+}
