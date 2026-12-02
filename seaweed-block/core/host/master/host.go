@@ -155,9 +155,12 @@ type Host struct {
 	reads               *readsLevels     // each server's reported format read level (format_gate.go)
 	format              formatLevelState // the cluster's format level (format_gate.go)
 	finalizeMu          sync.Mutex       // serializes the format finalize and host retires (format_gate.go)
-	grpc                *grpc.Server
-	topo                authority.AcceptedTopology
-	lifecycle           *LifecycleStores
+	// testPublicationAdmission, when a test sets it before Start, wraps each
+	// publication admission: next runs the admission itself.
+	testPublicationAdmission func(ask authority.AssignmentAsk, next func() error) error
+	grpc                     *grpc.Server
+	topo                     authority.AcceptedTopology
+	lifecycle                *LifecycleStores
 	// RPC registration/place/move/ACK/delete and product ticks serialize here.
 	// Order: workspaceMu -> publisher or lifecycle store locks (not reversed).
 	workspaceMu sync.Mutex

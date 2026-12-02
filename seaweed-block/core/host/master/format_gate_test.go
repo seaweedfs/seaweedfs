@@ -2,10 +2,15 @@ package master
 
 import (
 	"bytes"
+	"context"
 	"errors"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -352,7 +357,7 @@ func TestAServerKeepsASilentProcessThatStillHoldsItsVolume(t *testing.T) {
 // codex01's schedule: an old process holds a placed volume, a new sibling
 // keeps reporting, the old one falls silent past the freshness window. The
 // finalize stays refused naming the old process, and at level 1 a placement
-// or a move onto the server stays refused.
+// onto the server stays refused by the format check.
 func TestASilentOldHolderKeepsTheFinalizeAndNewWorkRefused(t *testing.T) {
 	r := newIsolationRig(t, false, t.TempDir(), t.TempDir())
 	now := time.Now()
@@ -384,8 +389,8 @@ func TestASilentOldHolderKeepsTheFinalizeAndNewWorkRefused(t *testing.T) {
 	if _, err := r.ws.RegisterWorkspaceBinding(r.ctx, &control.WorkspaceBinding{VolumeId: "fresh", ServerId: "node-b", DataAddr: "127.0.0.1:19321", CtrlAddr: "127.0.0.1:19322"}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := r.ws.PlaceWorkspace(r.ctx, &control.WorkspacePlacement{VolumeId: "fresh", ServerId: "node-b", ReplicaId: "r1"}); status.Code(err) != codes.FailedPrecondition {
-		t.Fatalf("level 1: a placement onto node-b: %v, want refused", err)
+	if _, err := r.ws.PlaceWorkspace(r.ctx, &control.WorkspacePlacement{VolumeId: "fresh", ServerId: "node-b", ReplicaId: "r1"}); status.Code(err) != codes.FailedPrecondition || !strings.Contains(status.Convert(err).Message(), "binary_too_old") {
+		t.Fatalf("level 1: a placement onto node-b: %v, want the format refusal", err)
 	}
 }
 
@@ -415,6 +420,124 @@ func TestThePublicationBoundaryRefusesAnAskForAnOldServer(t *testing.T) {
 			}
 			if !old && (err != nil || !published) {
 				t.Fatalf("control: err %v, published %v; want published", err, published)
+			}
+		})
+	}
+}
+
+// A heartbeat that reports several volumes records the level for each: an
+// old process reporting [va, vb] is kept for vb, still placed on its
+// server, after va stops being served and the report ages past the
+// window (codex01's AMEND 6144739831 P1).
+func TestEveryVolumeOfAHeartbeatKeepsItsLevel(t *testing.T) {
+	r := newIsolationRig(t, false, t.TempDir(), t.TempDir())
+	now := time.Now()
+	r.m.reads.now = func() time.Time { return now }
+	if err := r.fgHeartbeat("node-a", 1); err != nil {
+		t.Fatal(err)
+	}
+	r.createVolume(t, "vb")
+	r.place(t, "vb", "node-b")
+	if _, err := r.obs.ReportHeartbeat(r.ctx, &control.HeartbeatReport{ServerId: "node-b", SentAt: timestamppb.Now(), Reachable: true, Eligible: true, ReadsLevel: 0,
+		Slots: []*control.HeartbeatSlot{
+			{VolumeId: "va", ReplicaId: "r-a", DataAddr: hbPorts["node-b"][0], CtrlAddr: hbPorts["node-b"][1], Incarnation: "old-proc"},
+			{VolumeId: "vb", ReplicaId: "r-b", DataAddr: hbPorts["node-b"][0], CtrlAddr: hbPorts["node-b"][1], Incarnation: "old-proc"},
+		}}); err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(time.Hour)
+	if err := r.fgHeartbeat("node-a", 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.fgProcessHeartbeat("node-b", "new-proc", "vc", 1); err != nil {
+		t.Fatal(err)
+	}
+	_, err := r.lc.FinalizeFormat(r.ctx, &control.FinalizeFormatRequest{Level: 1})
+	if reasonOf(err) != lifecycleclient.ReasonFormatHostsTooOld || !strings.Contains(status.Convert(err).Message(), "old-proc of vb (reads level 0)") {
+		t.Fatalf("finalize with the old process still holding vb (its second slot): %v", err)
+	}
+}
+
+// The queued-ask schedule (codex01's AMEND 6144739831 P2): a bind is
+// decided and reaches its publication admission while node-b's only process
+// reads level 1; it is held there; another node-b process then reports level
+// 0; released, the same ask is refused by the format check (binary_too_old)
+// and no line is published. The control, with no downgrade, publishes.
+func TestAHeldAskIsRefusedAfterItsServerTurnsOutOld(t *testing.T) {
+	for _, downgrade := range []bool{true, false} {
+		t.Run(map[bool]string{true: "downgrade", false: "control"}[downgrade], func(t *testing.T) {
+			authDir, lcDir := t.TempDir(), t.TempDir()
+			logs := &syncBuffer{}
+			m, err := New(Config{Listen: "127.0.0.1:0", AuthorityStoreDir: authDir, LifecycleStoreDir: lcDir, WorkspaceRPC: true, LifecycleProductLoop: true, LayoutCreateVolume: testLayoutCreateVolume,
+				Logger: log.New(logs, "", 0),
+				WorkspaceHeadReader: func(context.Context, string) (authority.WorkspaceHead, error) {
+					return authority.WorkspaceHead{}, nil
+				}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			entered, release := make(chan struct{}), make(chan struct{})
+			result := make(chan error, 1)
+			var once sync.Once
+			m.testPublicationAdmission = func(ask authority.AssignmentAsk, next func() error) error {
+				if ask.VolumeID != "v" {
+					return next()
+				}
+				held := false
+				once.Do(func() { held = true })
+				if !held {
+					return next()
+				}
+				close(entered)
+				<-release
+				err := next()
+				result <- err
+				return err
+			}
+			m.format.v.Store(1)
+			m.Start()
+			t.Cleanup(func() { closeTestMaster(t, m) })
+			conn, err := grpc.NewClient(m.Addr(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = conn.Close() })
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			t.Cleanup(cancel)
+			r := &isolationRig{m: m, logs: logs, ws: control.NewWorkspaceServiceClient(conn), lc: control.NewLifecycleServiceClient(conn), obs: control.NewObservationServiceClient(conn), ctx: ctx}
+			if _, err := m.Lifecycle().Nodes.RegisterNode(lifecycle.NodeRegistration{ServerID: "node-b", DataAddr: "127.0.0.1:19301", CtrlAddr: "127.0.0.1:19302"}); err != nil {
+				t.Fatal(err)
+			}
+			r.createVolume(t, "v")
+			r.place(t, "v", "node-b")
+			if _, err := r.obs.ReportHeartbeat(ctx, &control.HeartbeatReport{ServerId: "node-b", SentAt: timestamppb.Now(), Reachable: true, Eligible: true, ReadsLevel: 1,
+				Slots: []*control.HeartbeatSlot{{VolumeId: "v", ReplicaId: "r1", DataAddr: "127.0.0.1:19301", CtrlAddr: "127.0.0.1:19302", Incarnation: "new-proc", Reachable: true, Eligible: true}}}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := m.RunLifecycleProductTick(); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case <-entered:
+			case <-time.After(20 * time.Second):
+				t.Fatal("the bind never reached its publication admission")
+			}
+			if downgrade {
+				_ = r.fgProcessHeartbeat("node-b", "old-proc", "other", 0) // refused at level 1, but its level is recorded
+			}
+			close(release)
+			var got error
+			select {
+			case got = <-result:
+			case <-time.After(20 * time.Second):
+				t.Fatal("the held admission never finished")
+			}
+			_, bound := m.Publisher().VolumeAuthorityLine("v")
+			if downgrade && (got == nil || !strings.Contains(got.Error(), "binary_too_old") || bound) {
+				t.Fatalf("downgrade: admission %v, bound %v; want refused binary_too_old and no line", got, bound)
+			}
+			if !downgrade && (got != nil || !bound) {
+				t.Fatalf("control: admission %v, bound %v; want published", got, bound)
 			}
 		})
 	}

@@ -102,19 +102,22 @@ func (r *readsLevels) below(server string, level uint32, served map[string]bool)
 	return out
 }
 
-// heartbeatProcess names a heartbeat's volume and reporting process: its
-// slot's volume, and the slot's incarnation (new on every process start),
-// else its data address.
-func heartbeatProcess(slots []*control.HeartbeatSlot) (volume, process string) {
+// noteHeartbeat records reads for every volume a heartbeat reports (each
+// slot), naming the reporting process by the slot's incarnation (new on
+// every process start), else its data address. A heartbeat with no slot
+// is recorded under no volume.
+func (r *readsLevels) noteHeartbeat(server string, slots []*control.HeartbeatSlot, reads uint32) {
+	if len(slots) == 0 {
+		r.note(server, "", "", reads)
+		return
+	}
 	for _, s := range slots {
-		volume = s.GetVolumeId()
-		process = s.GetIncarnation()
+		process := s.GetIncarnation()
 		if process == "" {
 			process = s.GetDataAddr()
 		}
-		return volume, process
+		r.note(server, s.GetVolumeId(), process, reads)
 	}
-	return "", ""
 }
 
 // servedBy is the set of volumes server holds work for (volumesServedBy).
