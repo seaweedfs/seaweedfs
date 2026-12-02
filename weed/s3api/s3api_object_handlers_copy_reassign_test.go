@@ -7,6 +7,8 @@ import (
 	"encoding/base64"
 	"fmt"
 	"io"
+	"mime"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -15,6 +17,7 @@ import (
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
 )
@@ -53,19 +56,30 @@ func (f *reassignCopyFiler) assigned() []string {
 	return append([]string(nil), f.fids...)
 }
 
-// copyVolume is a destination volume server that answers every upload with
-// status, or drops the connection when status is 0, and records the fids it
-// was sent and asked to delete.
+// copyVolume is a destination volume server. It answers every upload with
+// status and, when set, the write outcome header outcome, or drops the
+// connection when status is 0. It records the fids it was sent and asked to
+// delete, and the file the last upload carried. With stallDeletes it answers
+// a delete with its headers and never finishes the body.
 type copyVolume struct {
-	status  int
-	server  *httptest.Server
-	mu      sync.Mutex
-	uploads []string
-	deletes []string
+	status       int
+	outcome      string
+	stallDeletes bool
+	server       *httptest.Server
+	released     chan struct{}
+	mu           sync.Mutex
+	uploads      []string
+	deletes      []string
+	stored       []byte
 }
 
 func newCopyVolume(t *testing.T, status int) *copyVolume {
-	v := &copyVolume{status: status}
+	return startCopyVolume(t, &copyVolume{status: status})
+}
+
+// startCopyVolume serves v, set up before it starts.
+func startCopyVolume(t *testing.T, v *copyVolume) *copyVolume {
+	v.released = make(chan struct{})
 	v.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		fid := strings.TrimPrefix(r.URL.Path, "/")
 		if r.Method == http.MethodDelete {
@@ -73,11 +87,19 @@ func newCopyVolume(t *testing.T, status int) *copyVolume {
 			v.deletes = append(v.deletes, fid)
 			v.mu.Unlock()
 			w.WriteHeader(http.StatusAccepted)
+			if v.stallDeletes {
+				w.(http.Flusher).Flush()
+				select {
+				case <-r.Context().Done():
+				case <-v.released:
+				}
+			}
 			return
 		}
 		body, _ := io.ReadAll(r.Body)
 		v.mu.Lock()
 		v.uploads = append(v.uploads, fid)
+		v.stored = uploadedFile(r.Header.Get("Content-Type"), body)
 		v.mu.Unlock()
 		switch v.status {
 		case 0:
@@ -89,11 +111,38 @@ func newCopyVolume(t *testing.T, status int) *copyVolume {
 			w.WriteHeader(http.StatusCreated)
 			fmt.Fprintf(w, `{"size":%d}`, len(body))
 		default:
+			if v.outcome != "" {
+				w.Header().Set(util_http.WriteOutcomeHeader, v.outcome)
+			}
 			http.Error(w, "refused", v.status)
 		}
 	}))
 	t.Cleanup(v.server.Close)
+	// runs first: Close waits for a stalled delete
+	t.Cleanup(func() { close(v.released) })
 	return v
+}
+
+// uploadedFile returns the file a multipart upload carries, unzipped, or nil.
+func uploadedFile(contentType string, body []byte) []byte {
+	_, params, err := mime.ParseMediaType(contentType)
+	if err != nil {
+		return nil
+	}
+	part, err := multipart.NewReader(bytes.NewReader(body), params["boundary"]).NextPart()
+	if err != nil {
+		return nil
+	}
+	data, err := io.ReadAll(part)
+	if err != nil {
+		return nil
+	}
+	if part.Header.Get("Content-Encoding") == "gzip" {
+		if data, err = util.DecompressData(data); err != nil {
+			return nil
+		}
+	}
+	return data
 }
 
 func (v *copyVolume) host() string { return strings.TrimPrefix(v.server.URL, "http://") }
@@ -102,6 +151,12 @@ func (v *copyVolume) got() (uploads, deletes []string) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	return append([]string(nil), v.uploads...), append([]string(nil), v.deletes...)
+}
+
+func (v *copyVolume) file() []byte {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	return v.stored
 }
 
 // sourceCutMidway makes the source send half of the chunk, then drop the
@@ -135,9 +190,56 @@ func newReassignCopyServer(t *testing.T, data []byte, srcStatus int, dsts ...*co
 	return newPutTestServer(t, startFakeFiler(t, filer)), filer
 }
 
+func testSSECKey(seed byte) *SSECustomerKey {
+	pair := GenerateTestSSECKey(seed)
+	return &SSECustomerKey{Algorithm: s3_constants.SSEAlgorithmAES256, Key: pair.Key, KeyMD5: pair.KeyMD5}
+}
+
+func sealSSEC(t *testing.T, plain []byte, key *SSECustomerKey) (sealed, iv []byte) {
+	t.Helper()
+	r, iv, err := CreateSSECEncryptedReader(bytes.NewReader(plain), key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sealed, err = io.ReadAll(r); err != nil {
+		t.Fatal(err)
+	}
+	return sealed, iv
+}
+
+// openSSEC decrypts a stored SSE-C chunk with key and the IV chunk's metadata
+// names, as a read of the copy would.
+func openSSEC(t *testing.T, sealed []byte, chunk *filer_pb.FileChunk, key *SSECustomerKey) []byte {
+	t.Helper()
+	if chunk.SseType != filer_pb.SSEType_SSE_C {
+		t.Fatalf("the copied chunk is %v, want SSE-C", chunk.SseType)
+	}
+	meta, err := DeserializeSSECMetadata(chunk.SseMetadata)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if meta.KeyMD5 != key.KeyMD5 {
+		t.Errorf("the copied chunk names key %s, want the destination key %s", meta.KeyMD5, key.KeyMD5)
+	}
+	iv, err := base64.StdEncoding.DecodeString(meta.IV)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := CreateSSECDecryptedReader(bytes.NewReader(sealed), key, iv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plain, err := io.ReadAll(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return plain
+}
+
 // A copied chunk whose volume fails the write goes to another volume, as a
 // PutObject chunk does, on every copy path, and the failed write's fid is
-// deleted: the copy used to fail on the first such volume.
+// deleted: the copy used to fail on the first such volume. The volume that
+// takes it stores what the first one was sent, and the chunk names it.
 func TestCopyChunkGoesToAnotherVolumeWhenItsVolumeFails(t *testing.T) {
 	data := bytes.Repeat([]byte("0123456789abcdef"), 4096)
 	const dstPath = "/buckets/b/k"
@@ -150,34 +252,58 @@ func TestCopyChunkGoesToAnotherVolumeWhenItsVolumeFails(t *testing.T) {
 	cipher := &filer_pb.FileChunk{FileId: "7,01637037d6", Size: uint64(len(data)), CipherKey: key}
 	rangeChunk := &filer_pb.FileChunk{Offset: 0, Size: 1000}
 	rangeMd5 := md5.Sum(data[100:1100])
+	srcKey, dstKey := testSSECKey(1), testSSECKey(2)
+	sealed, srcIV := sealSSEC(t, data, srcKey)
+	srcMeta, err := SerializeSSECMetadata(srcIV, srcKey.KeyMD5, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ssec := &filer_pb.FileChunk{FileId: "7,01637037d6", Size: uint64(len(data)), SseType: filer_pb.SSEType_SSE_C, SseMetadata: srcMeta}
 
+	copyWhole := func(s3a *S3ApiServer) (*filer_pb.FileChunk, error) { return s3a.copySingleChunk(plain, dstPath) }
+	stores := func(want []byte, etag string) func(*testing.T, *filer_pb.FileChunk, []byte) {
+		return func(t *testing.T, dst *filer_pb.FileChunk, stored []byte) {
+			if !bytes.Equal(stored, want) {
+				t.Errorf("the second volume stored %d bytes, not the %d copied", len(stored), len(want))
+			}
+			if etag != "" && dst.ETag != etag {
+				t.Errorf("ETag %s, want %s: the retry must digest only the bytes it wrote", dst.ETag, etag)
+			}
+		}
+	}
 	cases := []struct {
-		name   string
-		status int // how the first volume fails
-		copy   func(s3a *S3ApiServer) (*filer_pb.FileChunk, error)
-		etag   string
-		src    []byte // the source chunk's stored bytes, data unless set
+		name    string
+		status  int    // how the first volume fails
+		outcome string // the write outcome it reports with status
+		copy    func(s3a *S3ApiServer) (*filer_pb.FileChunk, error)
+		src     []byte // the source chunk's stored bytes, data unless set
+		check   func(t *testing.T, dst *filer_pb.FileChunk, stored []byte)
 	}{
-		{"streamed chunk, volume error", http.StatusInternalServerError, func(s3a *S3ApiServer) (*filer_pb.FileChunk, error) {
-			return s3a.copySingleChunk(plain, dstPath)
-		}, "", nil},
-		{"streamed chunk, connection lost", 0, func(s3a *S3ApiServer) (*filer_pb.FileChunk, error) {
-			return s3a.copySingleChunk(plain, dstPath)
-		}, "", nil},
-		{"streamed range", http.StatusInternalServerError, func(s3a *S3ApiServer) (*filer_pb.FileChunk, error) {
+		{"streamed chunk, volume error", http.StatusInternalServerError, "", copyWhole, nil, stores(data, "")},
+		{"streamed chunk, connection lost", 0, "", copyWhole, nil, stores(data, "")},
+		{"streamed chunk, volume turned read-only before the append", http.StatusConflict, util_http.WriteOutcomeRefusedBeforeAppend, copyWhole, nil, stores(data, "")},
+		{"streamed chunk, token expired before the append", http.StatusUnauthorized, util_http.WriteOutcomeExpiredJwtBeforeAppend, copyWhole, nil, stores(data, "")},
+		{"streamed range", http.StatusInternalServerError, "", func(s3a *S3ApiServer) (*filer_pb.FileChunk, error) {
 			return s3a.copySingleChunkForRange(plain, rangeChunk, 100, 1099, dstPath)
-		}, base64.StdEncoding.EncodeToString(rangeMd5[:]), nil},
-		{"buffered chunk", http.StatusInternalServerError, func(s3a *S3ApiServer) (*filer_pb.FileChunk, error) {
+		}, nil, stores(data[100:1100], base64.StdEncoding.EncodeToString(rangeMd5[:]))},
+		{"buffered chunk", http.StatusInternalServerError, "", func(s3a *S3ApiServer) (*filer_pb.FileChunk, error) {
 			return s3a.copySingleChunk(cipher, dstPath)
-		}, "", ciphertext},
-		{"re-encrypted chunk", http.StatusInternalServerError, func(s3a *S3ApiServer) (*filer_pb.FileChunk, error) {
-			chunk, _, err := s3a.copyMultipartSSECChunk(plain, nil, nil, dstPath)
+		}, ciphertext, stores(ciphertext, "")},
+		{"buffered chunk, volume turned read-only before the append", http.StatusConflict, util_http.WriteOutcomeRefusedBeforeAppend, func(s3a *S3ApiServer) (*filer_pb.FileChunk, error) {
+			return s3a.copySingleChunk(cipher, dstPath)
+		}, ciphertext, stores(ciphertext, "")},
+		{"SSE-C chunk re-encrypted under the destination key", http.StatusInternalServerError, "", func(s3a *S3ApiServer) (*filer_pb.FileChunk, error) {
+			chunk, _, err := s3a.copyMultipartSSECChunk(ssec, srcKey, dstKey, dstPath)
 			return chunk, err
-		}, "", nil},
+		}, sealed, func(t *testing.T, dst *filer_pb.FileChunk, stored []byte) {
+			if got := openSSEC(t, stored, dst, dstKey); !bytes.Equal(got, data) {
+				t.Error("the chunk the second volume stored does not decrypt to the source with the destination key and the IV the chunk names")
+			}
+		}},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			bad, good := newCopyVolume(t, c.status), newCopyVolume(t, http.StatusCreated)
+			bad, good := startCopyVolume(t, &copyVolume{status: c.status, outcome: c.outcome}), newCopyVolume(t, http.StatusCreated)
 			src := data
 			if c.src != nil {
 				src = c.src
@@ -200,9 +326,7 @@ func TestCopyChunkGoesToAnotherVolumeWhenItsVolumeFails(t *testing.T) {
 			if _, deletes := bad.got(); len(deletes) != 1 || deletes[0] != fids[0] {
 				t.Errorf("the failed volume was asked to delete %v, want [%s]", deletes, fids[0])
 			}
-			if c.etag != "" && dst.ETag != c.etag {
-				t.Errorf("ETag %s, want %s: the retry must digest only the bytes it wrote", dst.ETag, c.etag)
-			}
+			c.check(t, dst, good.file())
 		})
 	}
 }
@@ -220,6 +344,8 @@ func TestCopyChunkStaysOnItsVolumeWhenAnotherWouldNotHelp(t *testing.T) {
 		deletes   int // a write that reached the volume is deleted; nothing else is
 	}{
 		{"volume refuses the request", http.StatusBadRequest, 0, 1},
+		{"conflict not marked as before the append", http.StatusConflict, 0, 1},
+		{"token refused, not marked as expired", http.StatusUnauthorized, 0, 1},
 		{"source unreadable", http.StatusCreated, http.StatusInternalServerError, 0},
 		{"source cut while streaming", http.StatusCreated, sourceCutMidway, 0},
 	}
@@ -263,5 +389,42 @@ func TestCopyChunkReassignsBoundedTimes(t *testing.T) {
 				t.Errorf("assigned %d volumes %v, want %d", len(fids), fids, c.want)
 			}
 		})
+	}
+}
+
+// A failed volume that answers the cleanup delete and never finishes the
+// answer holds the copy up for copyCleanupTimeout, not for good.
+func TestCopyChunkCleanupDoesNotWaitOnAStalledVolume(t *testing.T) {
+	old := copyCleanupTimeout
+	copyCleanupTimeout = 100 * time.Millisecond
+	t.Cleanup(func() { copyCleanupTimeout = old })
+	data := bytes.Repeat([]byte("x"), 1000)
+	plain := &filer_pb.FileChunk{FileId: "7,01637037d6", Size: uint64(len(data))}
+	stalled := startCopyVolume(t, &copyVolume{status: http.StatusInternalServerError, stallDeletes: true})
+	s3a, filer := newReassignCopyServer(t, data, 0, stalled, newCopyVolume(t, http.StatusCreated))
+
+	type result struct {
+		dst *filer_pb.FileChunk
+		err error
+	}
+	done := make(chan result, 1)
+	go func() {
+		dst, err := s3a.copySingleChunk(plain, "/buckets/b/k")
+		done <- result{dst, err}
+	}()
+	var r result
+	select {
+	case r = <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the copy is still waiting on the cleanup of the stalled volume")
+	}
+	if r.err != nil {
+		t.Fatalf("copy: %v", r.err)
+	}
+	if fids := filer.assigned(); len(fids) != 2 || r.dst.GetFileIdString() != fids[1] {
+		t.Errorf("assigned %v and the chunk names %s, want it on the second volume", fids, r.dst.GetFileIdString())
+	}
+	if _, deletes := stalled.got(); len(deletes) != 1 {
+		t.Errorf("the stalled volume was asked to delete %v, want one fid", deletes)
 	}
 }

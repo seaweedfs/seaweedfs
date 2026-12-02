@@ -206,7 +206,7 @@ func (s3a *S3ApiServer) streamCopyChunkRange(
 	defer util_http.CloseResponse(resp)
 
 	if resp.StatusCode >= 400 {
-		return &copyUploadError{status: resp.StatusCode, err: fmt.Errorf("POST %s: %s", dstUrl, resp.Status)}
+		return &copyUploadError{status: resp.StatusCode, outcome: resp.Header.Get(util_http.WriteOutcomeHeader), err: fmt.Errorf("POST %s: %s", dstUrl, resp.Status)}
 	}
 	return nil
 }

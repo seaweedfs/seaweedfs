@@ -1,13 +1,17 @@
 package s3api
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
+	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/operation"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/security"
 	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
 )
 
@@ -19,10 +23,11 @@ const copyChunkAssignAttempts = 3
 // chunk was written to it, the only kind another volume can cure; a copy that
 // could not read its source is not one. An error from the uploader carries its
 // own status; a streamed copy's POST records the volume server's HTTP status,
-// 0 when no response came back.
+// 0 when no response came back, and its write outcome header.
 type copyUploadError struct {
 	fromUploader bool
 	status       int
+	outcome      string
 	err          error
 }
 
@@ -33,7 +38,9 @@ func (e *copyUploadError) Unwrap() error { return e.err }
 // failed with err, and whether the failure is back-pressure, which earns one
 // fresh volume only. The uploader's errors are judged as PutObject judges its
 // chunks' (operation.ShouldReassignUpload); a streamed POST by its status the
-// same way: a transport failure, a 5xx, or an overload refusal.
+// same way: a transport failure, a 5xx, an overload refusal, or a 409 or 401
+// the volume marked as made before it appended the needle (a volume turned
+// read-only, a token expired in the queue).
 func reassignable(err error) (retry, backpressure bool) {
 	var ue *copyUploadError
 	if !errors.As(err, &ue) {
@@ -43,7 +50,9 @@ func reassignable(err error) (retry, backpressure bool) {
 		return operation.ShouldReassignUpload(ue.err), operation.IsUploadBackpressure(ue.err)
 	}
 	overloaded := ue.status == http.StatusTooManyRequests || ue.status == http.StatusServiceUnavailable
-	return ue.status == 0 || ue.status >= http.StatusInternalServerError || overloaded, overloaded
+	refusedBeforeAppend := ue.status == http.StatusConflict && ue.outcome == util_http.WriteOutcomeRefusedBeforeAppend ||
+		ue.status == http.StatusUnauthorized && ue.outcome == util_http.WriteOutcomeExpiredJwtBeforeAppend
+	return ue.status == 0 || ue.status >= http.StatusInternalServerError || overloaded || refusedBeforeAppend, overloaded
 }
 
 // uploadCopiedChunk writes one destination chunk with upload to the volume
@@ -83,6 +92,10 @@ func (s3a *S3ApiServer) uploadCopiedChunk(dstChunk *filer_pb.FileChunk, assignRe
 	}
 }
 
+// copyCleanupTimeout bounds each delete of a failed copy chunk, its answer
+// included, so a holder that stalls cannot hold up the copy's next volume.
+var copyCleanupTimeout = 10 * time.Second
+
 // deleteFailedCopyChunk best-effort removes the needle a failed copy write may
 // have stored from each holder of its assignment, as PutObject drops a failed
 // chunk; a failed delete leaves it unreferenced.
@@ -98,7 +111,7 @@ func deleteFailedCopyChunk(assignResult *filer_pb.AssignVolumeResponse) {
 			continue
 		}
 		deleteUrl := fmt.Sprintf("http://%s/%s?type=replicate&%s=%s", host, assignResult.FileId, operation.ReplicateSourceParam, operation.ReplicateSourceClient)
-		body, status, err := util_http.DeleteProxied(deleteUrl, assignResult.Auth)
+		status, body, err := deleteCopyChunkFrom(deleteUrl, assignResult.Auth)
 		if err != nil {
 			glog.V(1).Infof("copy cleanup: delete failed chunk %s from %s: %v", assignResult.FileId, host, err)
 			continue
@@ -109,4 +122,25 @@ func deleteFailedCopyChunk(assignResult *filer_pb.AssignVolumeResponse) {
 			glog.V(1).Infof("copy cleanup: delete failed chunk %s from %s: status %d: %s", assignResult.FileId, host, status, body)
 		}
 	}
+}
+
+// deleteCopyChunkFrom sends one delete and reads the start of its answer, for
+// the log, within copyCleanupTimeout.
+func deleteCopyChunkFrom(url, jwt string) (status int, body []byte, err error) {
+	ctx, cancel := context.WithTimeout(context.Background(), copyCleanupTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, url, nil)
+	if err != nil {
+		return 0, nil, err
+	}
+	if jwt != "" {
+		req.Header.Set("Authorization", security.BearerPrefix+jwt)
+	}
+	resp, err := util_http.GetGlobalHttpClient().Do(req)
+	if err != nil {
+		return 0, nil, err
+	}
+	defer util_http.CloseResponse(resp)
+	body, err = io.ReadAll(io.LimitReader(resp.Body, 4096))
+	return resp.StatusCode, body, err
 }
