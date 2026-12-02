@@ -65,7 +65,7 @@ func TestProcedureTLSWrongNodeCertificateIsRefused(t *testing.T) {
 	wantCode(t, "s2's certificate renewing s1's lease", err, codes.PermissionDenied)
 	_, err = ws.AckWorkspaceRevoked(ctx, &control.WorkspaceRevocationAck{Identity: id, HeadGen: 1})
 	wantCode(t, "s2's certificate ACKing for s1", err, codes.PermissionDenied)
-	_, err = control.NewObservationServiceClient(conn).ReportHeartbeat(ctx, &control.HeartbeatReport{ServerId: "s1"})
+	_, err = control.NewObservationServiceClient(conn).ReportHeartbeat(ctx, &control.HeartbeatReport{ReadsLevel: 1, ServerId: "s1"})
 	wantCode(t, "s2's certificate heartbeating as s1", err, codes.PermissionDenied)
 	stream, err := control.NewAssignmentServiceClient(conn).SubscribeAssignments(ctx, &control.SubscribeRequest{VolumeId: "v1", ReplicaId: "r1", ServerId: "s1"})
 	if err == nil {

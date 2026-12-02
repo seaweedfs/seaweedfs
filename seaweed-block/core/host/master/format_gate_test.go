@@ -46,18 +46,22 @@ func binaryTooOld(err error) bool {
 	return false
 }
 
-// At level 0 every binary's heartbeat is taken; at level 1 one that reads
-// only level 0 (or reports nothing: a v1.0.x binary) is refused, typed
-// binary_too_old, and one that reads level 1 is taken (FormatGate: Join,
-// Eligible).
-func TestFormatGateRefusesAnOldBinarysHeartbeatAtLevel1(t *testing.T) {
-	r := newIsolationRig(t, false, t.TempDir(), t.TempDir())
+// Every binary's heartbeat is taken and its read level recorded, at level 0
+// and at level 1 alike (r2.881: the refusal is at the grant, never at the
+// heartbeat); at level 1 a host whose process reads only level 0 is then
+// known old, so placement skips it (its grant is refused at the publication
+// boundary: TestThePublicationBoundaryRefusesAnAskForAnOldServer).
+func TestFormatGateRecordsAnOldBinarysHeartbeatAtLevel1(t *testing.T) {
+	r := newIsolationRig(t, false, upgradedStoreDir(t), t.TempDir())
 	if err := r.fgHeartbeat("node-a", 0); err != nil {
 		t.Fatalf("level 0: an old binary's heartbeat was refused: %v", err)
 	}
 	r.m.format.v.Store(1)
-	if err := r.fgHeartbeat("node-a", 0); !binaryTooOld(err) || !strings.Contains(status.Convert(err).Message(), "reads format level 0") {
-		t.Fatalf("level 1: an old binary's heartbeat: %v, want FailedPrecondition with reason %s", err, lifecycleclient.ReasonBinaryTooOld)
+	if err := r.fgHeartbeat("node-a", 0); err != nil {
+		t.Fatalf("level 1: an old binary's heartbeat was refused: %v, want accepted and recorded", err)
+	}
+	if why := r.m.placementTooOld("node-a"); !strings.Contains(why, "binary_too_old") {
+		t.Fatalf("level 1: node-a after its level-0 report: placement %q, want known old", why)
 	}
 	if err := r.fgHeartbeat("node-b", 1); err != nil {
 		t.Fatalf("level 1: a binary that reads level 1 was refused: %v", err)
@@ -73,7 +77,7 @@ func TestFormatGateRefusesPlacementAndMoveOntoAnOldHost(t *testing.T) {
 		for _, reported := range []bool{true, false} {
 			name := map[uint32]string{1: "level1", 0: "level0"}[level] + map[bool]string{true: "-old", false: "-silent"}[reported]
 			t.Run(name, func(t *testing.T) {
-				r := newIsolationRig(t, false, t.TempDir(), t.TempDir())
+				r := newIsolationRig(t, false, upgradedStoreDir(t), t.TempDir())
 				if reported {
 					if err := r.fgHeartbeat("node-b", 0); err != nil {
 						t.Fatal(err)
@@ -89,7 +93,19 @@ func TestFormatGateRefusesPlacementAndMoveOntoAnOldHost(t *testing.T) {
 				_, placeErr := r.ws.PlaceWorkspace(r.ctx, &control.WorkspacePlacement{VolumeId: "fresh", ServerId: "node-b", ReplicaId: "r1"})
 				_, moveErr := r.ws.MoveWorkspace(r.ctx, &control.WorkspaceMove{RequestId: "m1", VolumeId: "placed", ExpectedReplicaId: "r1", ExpectedEpoch: 1, TargetReplicaId: "r1",
 					TargetServerId: "node-b", TargetDataAddr: "127.0.0.1:19301", TargetCtrlAddr: "127.0.0.1:19302", Kind: "clean"})
-				why := map[bool]string{true: "reads format level 0", false: "has not reported its format read level"}[reported]
+				if level == 0 || !reported {
+					// level 0, or an unknown (silent) host at level 1: placeable
+					// (r2.875: placement refuses only a known-old report; the
+					// grant needs the holder's report).
+					if placeErr != nil {
+						t.Fatalf("%s: placement refused: %v", name, placeErr)
+					}
+					if moveErr != nil && strings.Contains(moveErr.Error(), "format") {
+						t.Fatalf("%s: move refused for the format: %v", name, moveErr)
+					}
+					return
+				}
+				why := "reads format level 0"
 				if level == 0 {
 					if placeErr != nil {
 						t.Fatalf("level 0: placement refused: %v", placeErr)
@@ -99,8 +115,8 @@ func TestFormatGateRefusesPlacementAndMoveOntoAnOldHost(t *testing.T) {
 					}
 					return
 				}
-				if status.Code(placeErr) != codes.FailedPrecondition || !strings.Contains(status.Convert(placeErr).Message(), why) {
-					t.Fatalf("level 1: PlaceWorkspace onto node-b: %v, want %q", placeErr, why)
+				if status.Code(placeErr) != codes.FailedPrecondition || reasonOf(placeErr) != lifecycleclient.ReasonBinaryTooOld || !strings.Contains(status.Convert(placeErr).Message(), why) {
+					t.Fatalf("level 1: PlaceWorkspace onto an old node-b: %v (reason %q), want FailedPrecondition BINARY_TOO_OLD %q", placeErr, reasonOf(placeErr), why)
 				}
 				if _, ok := r.m.Lifecycle().Placements.GetPlacement("fresh"); ok {
 					t.Fatal("a refused placement was recorded")
@@ -118,18 +134,22 @@ func TestFormatGateRefusesPlacementAndMoveOntoAnOldHost(t *testing.T) {
 	}
 }
 
-// At level 1 the product loop never places a new volume on a host that does
-// not read it, and does on one that does.
+// At level 1 the product loop never places a new volume on a host known to
+// read a lower level, and does on one that reads it, or that has not
+// reported yet (r2.875: unknown is placeable; the grant waits for its report).
 func TestFormatGateProductLoopPlacesOnlyOnHostsThatReadTheLevel(t *testing.T) {
-	for _, reads := range []uint32{0, 1} {
-		t.Run(map[uint32]string{0: "old", 1: "new"}[reads], func(t *testing.T) {
-			r := newIsolationRig(t, false, t.TempDir(), t.TempDir())
+	const silent = ^uint32(0)
+	for _, reads := range []uint32{0, 1, silent} {
+		t.Run(map[uint32]string{0: "old", 1: "new", silent: "silent"}[reads], func(t *testing.T) {
+			r := newIsolationRig(t, false, upgradedStoreDir(t), t.TempDir())
 			if _, err := r.m.Lifecycle().Nodes.RegisterNode(lifecycle.NodeRegistration{ServerID: "node-c", DataAddr: "127.0.0.1:19501", CtrlAddr: "127.0.0.1:19502",
 				Pools: []lifecycle.StoragePool{{PoolID: "p1", TotalBytes: 1 << 30, FreeBytes: 1 << 30, BlockSize: 4096}}}); err != nil {
 				t.Fatal(err)
 			}
-			if err := r.fgHeartbeat("node-c", reads); err != nil {
-				t.Fatal(err)
+			if reads != silent {
+				if err := r.fgHeartbeat("node-c", reads); err != nil {
+					t.Fatal(err)
+				}
 			}
 			r.m.format.v.Store(1)
 			r.createVolume(t, "auto")
@@ -140,8 +160,8 @@ func TestFormatGateProductLoopPlacesOnlyOnHostsThatReadTheLevel(t *testing.T) {
 			if reads == 0 && ok {
 				t.Fatalf("level 1: the product loop placed a new volume on a host that reads level 0: %+v", p)
 			}
-			if reads == 1 && (!ok || p.Slots[0].ServerID != "node-c") {
-				t.Fatalf("level 1: the product loop did not place on node-c, which reads level 1: %+v ok=%v", p, ok)
+			if reads != 0 && (!ok || p.Slots[0].ServerID != "node-c") {
+				t.Fatalf("level 1: the product loop did not place on node-c (reads %d): %+v ok=%v", reads, p, ok)
 			}
 		})
 	}
@@ -149,7 +169,7 @@ func TestFormatGateProductLoopPlacesOnlyOnHostsThatReadTheLevel(t *testing.T) {
 
 // Every assignment carries the cluster's format level.
 func TestAssignmentFactCarriesTheFormatLevel(t *testing.T) {
-	r := newIsolationRig(t, false, t.TempDir(), t.TempDir())
+	r := newIsolationRig(t, false, upgradedStoreDir(t), t.TempDir())
 	svc := &services{host: r.m}
 	for _, level := range []uint32{0, 1} {
 		r.m.format.v.Store(level)
@@ -175,7 +195,7 @@ func reasonOf(err error) string {
 // writes nothing. A restarted master is still at level 1 (FormatGate:
 // Finalize, FinalizeKeepsHosts, OneWay).
 func TestFinalizeFormatNeedsEveryRegisteredHostAndIsDurable(t *testing.T) {
-	authDir, lcDir := t.TempDir(), t.TempDir()
+	authDir, lcDir := upgradedStoreDir(t), t.TempDir()
 	r := newIsolationRig(t, false, authDir, lcDir)
 	file := filepath.Join(authDir, storeAttestationFile)
 	finalize := func() (*control.FinalizeFormatResponse, error) {
@@ -251,7 +271,7 @@ func TestAnAttestationEnvelopeBelowLevel1IsRefused(t *testing.T) {
 // assignment, and when confirm does not repeat the server id. A host
 // holding nothing is retired, and the finalize no longer counts it.
 func TestRetireHostRefusesAHostThatHoldsWork(t *testing.T) {
-	r := newIsolationRig(t, false, t.TempDir(), t.TempDir())
+	r := newIsolationRig(t, false, upgradedStoreDir(t), t.TempDir())
 	r.createVolume(t, "held")
 	r.place(t, "held", "node-b")
 	_, err := r.lc.RetireHost(r.ctx, &control.RetireHostRequest{ServerId: "node-b", Confirm: "node-b"})
@@ -281,7 +301,7 @@ func TestRetireHostRefusesAHostThatHoldsWork(t *testing.T) {
 // the master stay at 0 (the switch follows the write; FormatGateMaster
 // finalize_not_atomic).
 func TestAFailedFinalizeWriteLeavesLevel0(t *testing.T) {
-	r := newIsolationRig(t, false, t.TempDir(), t.TempDir())
+	r := newIsolationRig(t, false, upgradedStoreDir(t), t.TempDir())
 	for _, s := range []string{"node-a", "node-b"} {
 		if err := r.fgHeartbeat(s, 1); err != nil {
 			t.Fatal(err)
@@ -313,7 +333,7 @@ func (r *isolationRig) fgProcessHeartbeat(server, incarnation, vol string, reads
 // and the new process's own heartbeat is taken (FormatGate: a host is a
 // process).
 func TestAServerReadsTheLowestLevelOfItsProcesses(t *testing.T) {
-	r := newIsolationRig(t, false, t.TempDir(), t.TempDir())
+	r := newIsolationRig(t, false, upgradedStoreDir(t), t.TempDir())
 	if err := r.fgHeartbeat("node-a", 1); err != nil {
 		t.Fatal(err)
 	}
@@ -334,8 +354,11 @@ func TestAServerReadsTheLowestLevelOfItsProcesses(t *testing.T) {
 	if err := r.fgProcessHeartbeat("node-b", "new-proc", "vb", 1); err != nil {
 		t.Fatalf("level 1: the new process's own heartbeat was refused: %v", err)
 	}
-	if err := r.fgProcessHeartbeat("node-b", "old-proc", "va", 0); !binaryTooOld(err) {
-		t.Fatalf("level 1: the old process's heartbeat: %v", err)
+	if err := r.fgProcessHeartbeat("node-b", "old-proc", "va", 0); err != nil {
+		t.Fatalf("level 1: the old process's heartbeat was refused: %v, want accepted and recorded", err)
+	}
+	if r.m.placementTooOld("node-b") == "" {
+		t.Fatal("level 1: node-b is placeable while its old process is live")
 	}
 }
 
@@ -369,7 +392,7 @@ func TestAServerKeepsASilentProcessThatStillHoldsItsVolume(t *testing.T) {
 // finalize stays refused naming the old process, and at level 1 a placement
 // onto the server stays refused by the format check.
 func TestASilentOldHolderKeepsTheFinalizeAndNewWorkRefused(t *testing.T) {
-	r := newIsolationRig(t, false, t.TempDir(), t.TempDir())
+	r := newIsolationRig(t, false, upgradedStoreDir(t), t.TempDir())
 	now := time.Now()
 	r.m.reads.now = func() time.Time { return now }
 	if err := r.fgHeartbeat("node-a", 1); err != nil {
@@ -409,24 +432,33 @@ func TestASilentOldHolderKeepsTheFinalizeAndNewWorkRefused(t *testing.T) {
 // there and its publish never runs; the control publishes (the admission
 // itself, called with a recording publish).
 func TestThePublicationBoundaryRefusesAnAskForAnOldServer(t *testing.T) {
-	for _, old := range []bool{true, false} {
-		t.Run(map[bool]string{true: "old-process", false: "control"}[old], func(t *testing.T) {
-			r := newIsolationRig(t, false, t.TempDir(), t.TempDir())
+	for _, tc := range []struct {
+		name        string
+		old, silent bool
+	}{{"old-process", true, false}, {"silent (no report: no grant)", false, true}, {"control", false, false}} {
+		old := tc.old || tc.silent
+		t.Run(tc.name, func(t *testing.T) {
+			r := newIsolationRig(t, false, upgradedStoreDir(t), t.TempDir())
 			r.createVolume(t, "v")
 			r.place(t, "v", "node-b")
 			level := uint32(1)
-			if old {
+			if tc.old {
 				level = 0
 			}
-			if err := r.fgProcessHeartbeat("node-b", "proc", "v", level); err != nil {
-				t.Fatal(err)
+			if !tc.silent {
+				if err := r.fgProcessHeartbeat("node-b", "proc", "v", level); err != nil {
+					t.Fatal(err)
+				}
 			}
 			r.m.format.v.Store(1)
 			published := false
 			err := r.m.admitWorkspacePublication(authority.AssignmentAsk{VolumeID: "v", ReplicaID: "r1", DataAddr: "127.0.0.1:19301", CtrlAddr: "127.0.0.1:19302", Intent: authority.IntentBind},
 				func() error { published = true; return nil })
-			if old && (err == nil || published || !strings.Contains(err.Error(), "binary_too_old")) {
+			if tc.old && (err == nil || published || !strings.Contains(err.Error(), "binary_too_old")) {
 				t.Fatalf("level 1, node-b's process reads 0: err %v, published %v; want refused before the publish", err, published)
+			}
+			if tc.silent && (err == nil || published || !strings.Contains(err.Error(), "has not reported")) {
+				t.Fatalf("level 1, node-b never reported: err %v, published %v; want no grant (refused before the publish)", err, published)
 			}
 			if !old && (err != nil || !published) {
 				t.Fatalf("control: err %v, published %v; want published", err, published)
@@ -440,7 +472,7 @@ func TestThePublicationBoundaryRefusesAnAskForAnOldServer(t *testing.T) {
 // server, after va stops being served and the report ages past the
 // window.
 func TestEveryVolumeOfAHeartbeatKeepsItsLevel(t *testing.T) {
-	r := newIsolationRig(t, false, t.TempDir(), t.TempDir())
+	r := newIsolationRig(t, false, upgradedStoreDir(t), t.TempDir())
 	now := time.Now()
 	r.m.reads.now = func() time.Time { return now }
 	if err := r.fgHeartbeat("node-a", 1); err != nil {
@@ -469,14 +501,15 @@ func TestEveryVolumeOfAHeartbeatKeepsItsLevel(t *testing.T) {
 }
 
 // The queued-ask schedule: a bind is
-// decided and reaches its publication admission while node-b's only process
-// reads level 1; it is held there; another node-b process then reports level
-// 0; released, the same ask is refused by the format check (binary_too_old)
+// decided and reaches its publication admission while node-b's process for v
+// reads level 1; it is held there; v's process is then replaced by one that
+// reports level 0 (the grant reads v's own process, never a sibling's);
+// released, the same ask is refused by the format check (binary_too_old)
 // and no line is published. The control, with no downgrade, publishes.
 func TestAHeldAskIsRefusedAfterItsServerTurnsOutOld(t *testing.T) {
 	for _, downgrade := range []bool{true, false} {
 		t.Run(map[bool]string{true: "downgrade", false: "control"}[downgrade], func(t *testing.T) {
-			authDir, lcDir := t.TempDir(), t.TempDir()
+			authDir, lcDir := upgradedStoreDir(t), t.TempDir()
 			logs := &syncBuffer{}
 			m, err := New(Config{Listen: "127.0.0.1:0", AuthorityStoreDir: authDir, LifecycleStoreDir: lcDir, WorkspaceRPC: true, LifecycleProductLoop: true, LayoutCreateVolume: testLayoutCreateVolume,
 				Logger: log.New(logs, "", 0),
@@ -550,7 +583,7 @@ func TestAHeldAskIsRefusedAfterItsServerTurnsOutOld(t *testing.T) {
 				t.Fatal("the bind never reached its publication admission")
 			}
 			if downgrade {
-				_ = r.fgProcessHeartbeat("node-b", "old-proc", "other", 0) // refused at level 1, but its level is recorded
+				_ = r.fgProcessHeartbeat("node-b", "old-proc", "v", 0) // v's own process, now old: refused at level 1, but its level is recorded
 			}
 			releaseHold()
 			var got error
@@ -567,5 +600,55 @@ func TestAHeldAskIsRefusedAfterItsServerTurnsOutOld(t *testing.T) {
 				t.Fatalf("control: admission %v, bound %v; want published", got, bound)
 			}
 		})
+	}
+}
+
+// upgradedStoreDir is an authority store directory of a cluster upgraded
+// from v1.0.x: its attestation file in v1.0.x's form ({}), so the master
+// starts at format level 0 and needs the finalize (a new, empty store starts
+// at level 1).
+func upgradedStoreDir(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, storeAttestationFile), []byte("{}"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
+// A line with no recorded owner (no placement, no move) is granted on the
+// server whose live observation shows the asked slot at the ask's endpoints:
+// two servers report the same volume and replica at different endpoints, one
+// process reading level 1 and one reading level 0; the ask at the first's
+// endpoints is published, the ask at the second's is refused binary_too_old,
+// and an ask at endpoints nobody reports is not granted (no report).
+func TestAnOwnerlessGrantIsJudgedOnTheServerAtTheAsksEndpoints(t *testing.T) {
+	r := newIsolationRig(t, false, t.TempDir(), t.TempDir())
+	if r.m.formatLevel() != 1 {
+		t.Fatalf("setup: level %d, want 1", r.m.formatLevel())
+	}
+	r.createVolume(t, "v")
+	report := func(server, incarnation, data, ctrl string, reads uint32) {
+		if _, err := r.obs.ReportHeartbeat(r.ctx, &control.HeartbeatReport{ServerId: server, SentAt: timestamppb.Now(), Reachable: true, Eligible: true, ReadsLevel: reads,
+			Slots: []*control.HeartbeatSlot{{VolumeId: "v", ReplicaId: "r1", DataAddr: data, CtrlAddr: ctrl, Incarnation: incarnation}}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	report("node-b", "proc-b", "127.0.0.1:19501", "127.0.0.1:19502", 1)
+	report("node-c", "proc-c", "127.0.0.1:19601", "127.0.0.1:19602", 0)
+	grant := func(data, ctrl string) (bool, error) {
+		published := false
+		err := r.m.admitWorkspacePublication(authority.AssignmentAsk{VolumeID: "v", ReplicaID: "r1", DataAddr: data, CtrlAddr: ctrl, Intent: authority.IntentBind},
+			func() error { published = true; return nil })
+		return published, err
+	}
+	if published, err := grant("127.0.0.1:19601", "127.0.0.1:19602"); err == nil || published || !strings.Contains(err.Error(), "binary_too_old") {
+		t.Fatalf("the ask at node-c's endpoints (its process reads 0): err %v, published %v; want refused binary_too_old", err, published)
+	}
+	if published, err := grant("127.0.0.1:19701", "127.0.0.1:19702"); err == nil || published || !strings.Contains(err.Error(), "has not reported") {
+		t.Fatalf("the ask at endpoints no server reports: err %v, published %v; want no grant", err, published)
+	}
+	if published, err := grant("127.0.0.1:19501", "127.0.0.1:19502"); err != nil || !published {
+		t.Fatalf("the ask at node-b's endpoints (its process reads 1): err %v, published %v; want granted", err, published)
 	}
 }

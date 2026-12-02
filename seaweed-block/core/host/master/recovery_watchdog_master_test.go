@@ -33,7 +33,7 @@ func reportRF3(t *testing.T, svc *services, r1, r2, r3 wireSlot) {
 	}{
 		{"node-a", "r1", r1}, {"node-b", "r2", r2}, {"node-c", "r3", r3},
 	} {
-		_, err := svc.ReportHeartbeat(auth.DevCall(context.Background()), &control.HeartbeatReport{
+		_, err := svc.ReportHeartbeat(auth.DevCall(context.Background()), &control.HeartbeatReport{ReadsLevel: 1,
 			ServerId: s.server, SentAt: timestamppb.Now(), Reachable: true, Eligible: true,
 			Slots: []*control.HeartbeatSlot{{
 				VolumeId:        "vol-rf3",
@@ -191,7 +191,7 @@ func TestRecoveryWatchdog_MasterLaterDegradationFollowsNormalRules(t *testing.T)
 
 func reportR1(t *testing.T, svc *services, slot wireSlot, sentAt time.Time) {
 	t.Helper()
-	_, err := svc.ReportHeartbeat(auth.DevCall(context.Background()), &control.HeartbeatReport{
+	_, err := svc.ReportHeartbeat(auth.DevCall(context.Background()), &control.HeartbeatReport{ReadsLevel: 1,
 		ServerId: "node-a", SentAt: timestamppb.New(sentAt), Reachable: true, Eligible: true,
 		Slots: []*control.HeartbeatSlot{{
 			VolumeId: "vol-rf3", ReplicaId: "r1", DataAddr: "127.0.0.1:19101", CtrlAddr: "127.0.0.1:19102",
@@ -299,7 +299,7 @@ func TestRecoveryWatchdog_MasterDuplicateSlotHeartbeatRefused(t *testing.T) {
 		{slot(""), slot("recovery_stalled")},                 // conflicting
 		{slot("recovery_stalled"), slot("recovery_stalled")}, // identical
 	} {
-		_, err := svc.ReportHeartbeat(auth.DevCall(context.Background()), &control.HeartbeatReport{
+		_, err := svc.ReportHeartbeat(auth.DevCall(context.Background()), &control.HeartbeatReport{ReadsLevel: 1,
 			ServerId: "node-a", SentAt: timestamppb.New(t0.Add(time.Duration(i+1) * time.Millisecond)),
 			Reachable: true, Eligible: true, Slots: slots,
 		})

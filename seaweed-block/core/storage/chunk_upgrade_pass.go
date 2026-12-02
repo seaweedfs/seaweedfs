@@ -90,6 +90,13 @@ func writeInitialUpgradePassCursor(dir string, epoch uint64) error {
 	return writeChunkRecordFile(dir, upgradePassCursorName, encodeUpgradePassCursor(upgradePassCursor{Epoch: epoch}))
 }
 
+// writeCompletedUpgradePassCursor writes a completed pass cursor for epoch
+// (every chunk behind it, nothing compared): the record of a store created
+// at level 1, which is born v1.1 and never runs the upgrade compare.
+func writeCompletedUpgradePassCursor(dir string, epoch, chunks uint64) error {
+	return writeChunkRecordFile(dir, upgradePassCursorName, encodeUpgradePassCursor(upgradePassCursor{Epoch: epoch, Next: chunks}))
+}
+
 func readUpgradePassCursor(dir string, epoch uint64) (upgradePassCursor, error) {
 	b, err := os.ReadFile(filepath.Join(dir, upgradePassCursorName))
 	if errors.Is(err, os.ErrNotExist) {

@@ -146,7 +146,7 @@ func TestFreshPromotionPeers_UsesObservationFreshness(t *testing.T) {
 	h := newTestMasterWithControllerConfig(t, t.TempDir(), authority.TopologyControllerConfig{ExpectedSlotsPerVolume: 3})
 	defer closeTestMaster(t, h)
 	for _, s := range []struct{ server, replica string }{{"node-a", "r1"}, {"node-b", "r2"}} {
-		if err := h.ObservationHost().Ingest(authority.Observation{
+		if err := ingestV11(h, authority.Observation{
 			ServerID:   s.server,
 			ObservedAt: time.Now().UTC(),
 			Server:     authority.ServerFact{Reachable: true, Eligible: true},

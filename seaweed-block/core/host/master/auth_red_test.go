@@ -36,7 +36,7 @@ func startAuthMaster(t *testing.T) authMaster {
 	srvCert, srvKey := ca.Issue(t, "blockmaster", expiry).WriteFiles(t, dir, "master")
 	leaves := map[string]*authtest.Leaf{}
 	var lines []string
-	for who, role := range map[string]string{"node-a": "node", "node-b": "node", "alice": "operator", "root": "admin"} {
+	for who, role := range map[string]string{"node-a": "node", "node-b": "node", "vic": "viewer", "alice": "operator", "root": "admin"} {
 		leaves[who] = ca.Issue(t, who, expiry)
 		lines = append(lines, leaves[who].Fingerprint+" "+role+" "+who)
 	}
@@ -93,10 +93,15 @@ func (m authMaster) lineOnNodeA(t *testing.T, ctx context.Context) authority.Aut
 	if _, err := control.NewWorkspaceServiceClient(root).RegisterWorkspaceBinding(ctx, b); err != nil {
 		t.Fatal("admin RegisterWorkspaceBinding:", err)
 	}
+	// node-a's first report (a v1.1 host reads level 1): a new cluster
+	// places only onto a node that has reported.
+	if _, err := control.NewObservationServiceClient(nodeA).ReportHeartbeat(ctx, &control.HeartbeatReport{ReadsLevel: 1, ServerId: "node-a", SentAt: timestamppb.Now(), Reachable: true, Eligible: true}); err != nil {
+		t.Fatal("node-a first report:", err)
+	}
 	if _, err := control.NewWorkspaceServiceClient(alice).PlaceWorkspace(ctx, &control.WorkspacePlacement{VolumeId: "v", ServerId: "node-a", ReplicaId: "r1"}); err != nil {
 		t.Fatal("operator PlaceWorkspace:", err)
 	}
-	if _, err := control.NewObservationServiceClient(nodeA).ReportHeartbeat(ctx, &control.HeartbeatReport{ServerId: "node-a", SentAt: timestamppb.Now(), Reachable: true, Eligible: true,
+	if _, err := control.NewObservationServiceClient(nodeA).ReportHeartbeat(ctx, &control.HeartbeatReport{ReadsLevel: 1, ServerId: "node-a", SentAt: timestamppb.Now(), Reachable: true, Eligible: true,
 		Slots: []*control.HeartbeatSlot{{VolumeId: "v", ReplicaId: "r1", DataAddr: b.DataAddr, CtrlAddr: b.CtrlAddr}}}); err != nil {
 		t.Fatal("node-a heartbeat:", err)
 	}
@@ -141,7 +146,7 @@ func TestNodeActsOnlyForItsOwnServerID(t *testing.T) {
 	defer cancel()
 	line := m.lineOnNodeA(t, ctx)
 	nodeB := m.dial("node-b")
-	_, err := control.NewObservationServiceClient(nodeB).ReportHeartbeat(ctx, &control.HeartbeatReport{ServerId: "node-a", SentAt: timestamppb.Now(), Reachable: true, Eligible: true,
+	_, err := control.NewObservationServiceClient(nodeB).ReportHeartbeat(ctx, &control.HeartbeatReport{ReadsLevel: 1, ServerId: "node-a", SentAt: timestamppb.Now(), Reachable: true, Eligible: true,
 		Slots: []*control.HeartbeatSlot{{VolumeId: "v", ReplicaId: "r1", DataAddr: "127.0.0.1:10000", CtrlAddr: "127.0.0.1:10001"}}})
 	if status.Code(err) != codes.PermissionDenied {
 		t.Fatalf("node-b's heartbeat naming node-a: %v; want PERMISSION_DENIED", err)

@@ -472,7 +472,7 @@ func back(t *testing.T, h *Host, r3Missing bool) {
 		{ServerID: "node-b", ObservedAt: now, Server: authority.ServerFact{Reachable: true, Eligible: true}, Slots: slot("r2", "127.0.0.1:19201", "127.0.0.1:19202", false)},
 		{ServerID: "node-c", ObservedAt: now, Server: authority.ServerFact{Reachable: true, Eligible: true}, Slots: r3},
 	} {
-		if err := h.ObservationHost().Ingest(obs); err != nil {
+		if err := ingestV11(h, obs); err != nil {
 			t.Fatal(err)
 		}
 	}

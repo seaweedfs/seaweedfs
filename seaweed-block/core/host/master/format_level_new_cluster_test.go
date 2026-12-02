@@ -1,0 +1,201 @@
+package master
+
+import (
+	"bytes"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/seaweedfs/seaweed-block/core/authority"
+	"github.com/seaweedfs/seaweed-block/core/lifecycle"
+	control "github.com/seaweedfs/seaweed-block/core/rpc/control"
+)
+
+// Only a master with no prior authority state starts at the current level:
+// any reloaded or skipped authority record, or an attestation file in any
+// form, is existing state, which keeps its own level (mutant "existing state
+// initialised at 1" fails here).
+func TestOnlyANewClusterStartsAtLevelOne(t *testing.T) {
+	for _, tc := range []struct {
+		name                         string
+		reloaded, skipped            int
+		absent, lifecycleEmpty, want bool
+	}{
+		{"no state", 0, 0, true, true, true},
+		{"authority records", 3, 0, true, true, false},
+		{"a skipped record", 0, 1, true, true, false},
+		{"an attestation file", 0, 0, false, true, false},
+		{"a lifecycle inventory over an empty authority store", 0, 0, true, false, false},
+	} {
+		if got := newClusterAtStart(tc.reloaded, tc.skipped, tc.absent, tc.lifecycleEmpty); got != tc.want {
+			t.Fatalf("%s: new cluster %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+// A master started on an empty authority store writes the level-1 envelope
+// before it serves: it reports level 1 (also through the read-only
+// FormatLevel RPC) with no finalize, and a restart is still at level 1. A
+// store in v1.0.x's form (an upgraded cluster) starts at level 0 and reads
+// 0 through the same RPC.
+func TestANewClusterStartsAtTheCurrentFormatLevel(t *testing.T) {
+	authDir, lcDir := t.TempDir(), t.TempDir()
+	r := newIsolationRig(t, false, authDir, lcDir)
+	if r.m.formatLevel() != 1 || r.m.Publisher().FormatLevel() != 1 {
+		t.Fatalf("a new cluster: level %d (publisher %d), want 1", r.m.formatLevel(), r.m.Publisher().FormatLevel())
+	}
+	resp, err := r.lc.FormatLevel(r.ctx, &control.FormatLevelRequest{})
+	if err != nil || resp.GetFormatLevel() != 1 {
+		t.Fatalf("FormatLevel on a new cluster: %v %v, want 1", resp, err)
+	}
+	b, err := os.ReadFile(filepath.Join(authDir, storeAttestationFile))
+	if err != nil || !bytes.Contains(b, []byte(`"format_level":1`)) {
+		t.Fatalf("a new cluster's attestation file: %s %v, want the level-1 envelope", b, err)
+	}
+	r.close(t)
+	r2 := newIsolationRig(t, false, authDir, lcDir)
+	if r2.m.formatLevel() != 1 {
+		t.Fatalf("a new cluster after a restart: level %d, want 1", r2.m.formatLevel())
+	}
+
+	up := newIsolationRig(t, false, upgradedStoreDir(t), t.TempDir())
+	resp, err = up.lc.FormatLevel(up.ctx, &control.FormatLevelRequest{})
+	if err != nil || resp.GetFormatLevel() != 0 || up.m.formatLevel() != 0 {
+		t.Fatalf("an upgraded cluster: RPC %v %v, level %d; want 0", resp, err, up.m.formatLevel())
+	}
+}
+
+// On a new cluster (level 1) a node that has not reported is placeable (one
+// process per volume, created then started, cannot have reported at its
+// placement) and shows as awaiting report; it is not granted until its own
+// report: the publication of its line is refused and its publish never runs;
+// after its first heartbeat (reads level 1) the line is published and the
+// condition is gone (r2.875).
+func TestANewClusterPlacesAnUnreportedNodeAndGrantsAfterItsReport(t *testing.T) {
+	r := newIsolationRig(t, false, t.TempDir(), t.TempDir())
+	if r.m.formatLevel() != 1 {
+		t.Fatalf("setup: level %d, want 1", r.m.formatLevel())
+	}
+	r.createVolume(t, "fresh")
+	if _, err := r.m.Lifecycle().Nodes.RegisterNode(lifecycle.NodeRegistration{ServerID: "node-b", DataAddr: "127.0.0.1:19321", CtrlAddr: "127.0.0.1:19322"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.ws.RegisterWorkspaceBinding(r.ctx, &control.WorkspaceBinding{VolumeId: "fresh", ServerId: "node-b", DataAddr: "127.0.0.1:19321", CtrlAddr: "127.0.0.1:19322"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.ws.PlaceWorkspace(r.ctx, &control.WorkspacePlacement{VolumeId: "fresh", ServerId: "node-b", ReplicaId: "r1"}); err != nil {
+		t.Fatalf("placement onto node-b before its first report: %v, want placed", err)
+	}
+	awaiting := func() bool {
+		for _, n := range r.m.ObservationSnapshot(time.Now()).Nodes {
+			for _, c := range n.Conditions {
+				if n.NodeName == "node-b" && c.Reason == "awaiting_first_report" {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	if !awaiting() {
+		t.Fatal("the cluster status does not show node-b as awaiting report")
+	}
+	grant := func() (bool, error) {
+		published := false
+		err := r.m.admitWorkspacePublication(authority.AssignmentAsk{VolumeID: "fresh", ReplicaID: "r1", DataAddr: "127.0.0.1:19321", CtrlAddr: "127.0.0.1:19322", Intent: authority.IntentBind},
+			func() error { published = true; return nil })
+		return published, err
+	}
+	if published, err := grant(); err == nil || published {
+		t.Fatalf("the grant before node-b's report: err %v, published %v; want no grant", err, published)
+	}
+	if err := r.fgProcessHeartbeat("node-b", "proc-b", "fresh", 1); err != nil {
+		t.Fatal(err)
+	}
+	if published, err := grant(); err != nil || !published {
+		t.Fatalf("the grant after node-b's report: err %v, published %v; want granted", err, published)
+	}
+	if awaiting() {
+		t.Fatal("node-b still shows awaiting report after its first heartbeat")
+	}
+}
+
+// An empty authority store over an existing cluster's lifecycle state (a
+// registered node, a workspace binding, an admitted deletion reservation)
+// is not a new cluster: the master starts at level 0 and writes no
+// attestation file (FormatGate r5's existing_init_at_1 cell refused); all
+// stores empty is the control that starts at level 1
+// (TestANewClusterStartsAtTheCurrentFormatLevel).
+func TestAnEmptyAuthorityStoreOverAnExistingInventoryStartsAtLevel0(t *testing.T) {
+	for name, seed := range map[string]func(t *testing.T, lcDir string){
+		"a registered node": func(t *testing.T, lcDir string) {
+			nodes, err := lifecycle.OpenNodeInventoryStore(filepath.Join(lcDir, "nodes"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := nodes.RegisterNode(lifecycle.NodeRegistration{ServerID: "node-old", DataAddr: "127.0.0.1:19400", CtrlAddr: "127.0.0.1:19401"}); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"a workspace binding": func(t *testing.T, lcDir string) {
+			bindings, err := lifecycle.OpenWorkspaceBindingStore(filepath.Join(lcDir, "workspace-bindings"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := bindings.Register(lifecycle.WorkspaceBinding{VolumeID: "v-old", ServerID: "node-old", DataAddr: "127.0.0.1:19400", CtrlAddr: "127.0.0.1:19401"}); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"an admitted deletion reservation": func(t *testing.T, lcDir string) {
+			deletions, err := lifecycle.OpenDeletionReservationStore(filepath.Join(lcDir, "deletion-reservations"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := deletions.Admit("v-old", "tok"); err != nil {
+				t.Fatal(err)
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			lcDir, authDir := t.TempDir(), t.TempDir()
+			seed(t, lcDir)
+			r := newIsolationRig(t, false, authDir, lcDir)
+			if r.m.formatLevel() != 0 {
+				t.Fatalf("an empty authority store over %s: level %d, want 0", name, r.m.formatLevel())
+			}
+			if _, err := os.Stat(filepath.Join(authDir, storeAttestationFile)); !os.IsNotExist(err) {
+				t.Fatalf("the master wrote an attestation file over %s: %v", name, err)
+			}
+		})
+	}
+}
+
+// The grant reads the holder's own report: on a server whose process for
+// volume u reported level 1, a new process for volume v that has not
+// reported yet is not granted v's line; once v's own process reports level
+// 1 it is (a sibling's report says nothing about this process's binary).
+func TestTheGrantReadsTheHoldersOwnReportNotASiblings(t *testing.T) {
+	r := newIsolationRig(t, false, t.TempDir(), t.TempDir())
+	r.createVolume(t, "u")
+	r.createVolume(t, "v")
+	r.place(t, "u", "node-b")
+	r.place(t, "v", "node-b")
+	if err := r.fgProcessHeartbeat("node-b", "proc-u", "u", 1); err != nil {
+		t.Fatal(err)
+	}
+	grant := func() (bool, error) {
+		published := false
+		err := r.m.admitWorkspacePublication(authority.AssignmentAsk{VolumeID: "v", ReplicaID: "r1", DataAddr: "127.0.0.1:19331", CtrlAddr: "127.0.0.1:19332", Intent: authority.IntentBind},
+			func() error { published = true; return nil })
+		return published, err
+	}
+	if published, err := grant(); err == nil || published {
+		t.Fatalf("v's grant on u's report only: err %v, published %v; want no grant", err, published)
+	}
+	if err := r.fgProcessHeartbeat("node-b", "proc-v", "v", 1); err != nil {
+		t.Fatal(err)
+	}
+	if published, err := grant(); err != nil || !published {
+		t.Fatalf("v's grant after v's own report: err %v, published %v; want granted", err, published)
+	}
+}

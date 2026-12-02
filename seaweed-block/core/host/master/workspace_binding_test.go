@@ -35,6 +35,11 @@ func TestWorkspaceBindingPlacesRF1OnChosenNode(t *testing.T) {
 	if _, err = h.Lifecycle().Nodes.RegisterNode(lifecycle.NodeRegistration{ServerID: "node-chosen", DataAddr: "127.0.0.1:9200", CtrlAddr: "127.0.0.1:9100"}); err != nil {
 		t.Fatal(err)
 	}
+	// node-chosen's first report (a v1.1 host reads level 1): a new cluster
+	// places only onto a node that has reported.
+	if _, err = control.NewObservationServiceClient(conn).ReportHeartbeat(ctx, &control.HeartbeatReport{ReadsLevel: 1, ServerId: "node-chosen", SentAt: timestamppb.Now(), Reachable: true, Eligible: true}); err != nil {
+		t.Fatal(err)
+	}
 	b := &control.WorkspaceBinding{VolumeId: "chosen", ServerId: "node-chosen", DataAddr: "127.0.0.1:19200", CtrlAddr: "127.0.0.1:19100"}
 	if _, err = client.RegisterWorkspaceBinding(ctx, b); err != nil {
 		t.Fatalf("register chosen per-volume binding: %v", err)
@@ -49,7 +54,7 @@ func TestWorkspaceBindingPlacesRF1OnChosenNode(t *testing.T) {
 	if _, ok := h.Publisher().VolumeAuthorityLine("chosen"); ok {
 		t.Fatal("placement minted authority without observation")
 	}
-	if _, err = control.NewObservationServiceClient(conn).ReportHeartbeat(ctx, &control.HeartbeatReport{ServerId: "node-chosen", SentAt: timestamppb.Now(), Reachable: true, Eligible: true, Slots: []*control.HeartbeatSlot{{VolumeId: "chosen", ReplicaId: "r1", DataAddr: b.DataAddr, CtrlAddr: b.CtrlAddr}}}); err != nil {
+	if _, err = control.NewObservationServiceClient(conn).ReportHeartbeat(ctx, &control.HeartbeatReport{ReadsLevel: 1, ServerId: "node-chosen", SentAt: timestamppb.Now(), Reachable: true, Eligible: true, Slots: []*control.HeartbeatSlot{{VolumeId: "chosen", ReplicaId: "r1", DataAddr: b.DataAddr, CtrlAddr: b.CtrlAddr}}}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err = h.RunLifecycleProductTick(); err != nil {
@@ -113,7 +118,7 @@ func workspaceBindingsMove(t *testing.T, forced bool) {
 		if _, err = client.PlaceWorkspace(ctx, &control.WorkspacePlacement{VolumeId: vol, ServerId: "node-a", ReplicaId: "r1"}); err != nil {
 			t.Fatal(err)
 		}
-		if _, err = control.NewObservationServiceClient(conn).ReportHeartbeat(ctx, &control.HeartbeatReport{ServerId: "node-a", SentAt: timestamppb.Now(), Reachable: true, Eligible: true, Slots: []*control.HeartbeatSlot{{VolumeId: vol, ReplicaId: "r1", DataAddr: src.DataAddr, CtrlAddr: src.CtrlAddr}}}); err != nil {
+		if _, err = control.NewObservationServiceClient(conn).ReportHeartbeat(ctx, &control.HeartbeatReport{ReadsLevel: 1, ServerId: "node-a", SentAt: timestamppb.Now(), Reachable: true, Eligible: true, Slots: []*control.HeartbeatSlot{{VolumeId: vol, ReplicaId: "r1", DataAddr: src.DataAddr, CtrlAddr: src.CtrlAddr}}}); err != nil {
 			t.Fatal(err)
 		}
 		if _, err = h.RunLifecycleProductTick(); err != nil {

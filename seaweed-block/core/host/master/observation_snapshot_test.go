@@ -210,7 +210,7 @@ func TestMasterObservationSnapshot_PreservesNVMeFrontendIdentityInVolumeEvidence
 	}); err != nil {
 		t.Fatalf("apply placement: %v", err)
 	}
-	if err := h.ObservationHost().Ingest(authority.Observation{
+	if err := ingestV11(h, authority.Observation{
 		ServerID:   "m01",
 		ObservedAt: time.Now().UTC(),
 		Server:     authority.ServerFact{Reachable: true, Eligible: true},
@@ -319,7 +319,7 @@ func ingestObservationSnapshotReplica(t *testing.T, h *Host, replica string, rea
 	if !ok {
 		t.Fatalf("unknown replica %s", replica)
 	}
-	if err := h.ObservationHost().Ingest(authority.Observation{
+	if err := ingestV11(h, authority.Observation{
 		ServerID:   item.serverID,
 		ObservedAt: time.Now().UTC(),
 		Server:     authority.ServerFact{Reachable: true, Eligible: true},

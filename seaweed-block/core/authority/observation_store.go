@@ -166,6 +166,38 @@ func (s *ObservationStore) slotFactWhere(volumeID, replicaID string, match func(
 	return best, found
 }
 
+// ServerOfSlotAt is the server whose freshest live observation reports
+// volumeID's replicaID slot at dataAddr and ctrlAddr, and whether one does:
+// the process a grant without a recorded owner (a static topology's line)
+// would go to.
+func (s *ObservationStore) ServerOfSlotAt(volumeID, replicaID, dataAddr, ctrlAddr string) (string, bool) {
+	if volumeID == "" || replicaID == "" {
+		return "", false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := s.now()
+	var (
+		server    string
+		bestObsAt time.Time
+		found     bool
+	)
+	for _, obs := range s.observations {
+		if !obs.ExpiresAt.IsZero() && now.After(obs.ExpiresAt) {
+			continue
+		}
+		for _, slot := range obs.Slots {
+			if slot.VolumeID != volumeID || slot.ReplicaID != replicaID || slot.DataAddr != dataAddr || slot.CtrlAddr != ctrlAddr || slotExpired(slot, obs, now) {
+				continue
+			}
+			if at := slotObservedAt(slot, obs); !found || at.After(bestObsAt) {
+				server, bestObsAt, found = obs.ServerID, at, true
+			}
+		}
+	}
+	return server, found
+}
+
 // SlotFactOnServer never substitutes a same-replica claim from another host.
 func (s *ObservationStore) SlotFactOnServer(serverID, volumeID, replicaID string) (SlotFact, bool) {
 	s.mu.Lock()
