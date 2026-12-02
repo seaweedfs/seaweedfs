@@ -246,6 +246,7 @@ type multipartCompletionState struct {
 	supersededPartManifests []*filer_pb.FileChunk // part-entry blobs replaced by flattening; deleted after commit
 	metadataOnlyCleanup     bool                  // deleteEntries share chunks with the live object; keep their data
 	uploadDirRemoved        bool                  // the finalize transaction already removed .uploads/<uploadId>
+	unrequestedParts        []*filer_pb.Entry     // part entries the request does not name; freed once the object commits
 }
 
 func completeMultipartResult(r *http.Request, input *s3.CompleteMultipartUploadInput, etag string, entry *filer_pb.Entry) *CompleteMultipartUploadResult {
@@ -468,6 +469,7 @@ func (s3a *S3ApiServer) prepareMultipartCompletionState(r *http.Request, input *
 	}
 
 	deleteEntries := make([]*filer_pb.Entry, 0)
+	var unrequestedParts []*filer_pb.Entry
 	partEntries := make(map[int][]*filer_pb.Entry, len(entries))
 	entityTooSmall := false
 	entityWithTtl := false
@@ -485,6 +487,7 @@ func (s3a *S3ApiServer) prepareMultipartCompletionState(r *http.Request, input *
 		}
 		completedPartsByNumber, ok := completedPartMap[partNumber]
 		if !ok {
+			unrequestedParts = append(unrequestedParts, entry)
 			continue
 		}
 		for _, partETag := range completedPartsByNumber {
@@ -701,6 +704,7 @@ func (s3a *S3ApiServer) prepareMultipartCompletionState(r *http.Request, input *
 		checksumType:            checksumType,
 		newManifestChunks:       newManifestChunks,
 		supersededPartManifests: supersededPartManifests,
+		unrequestedParts:        unrequestedParts,
 	}, nil, s3err.ErrNone
 }
 
@@ -1126,6 +1130,7 @@ func (s3a *S3ApiServer) completeMultipartUpload(r *http.Request, input *s3.Compl
 	}
 
 	if completionState != nil {
+		uploadDirGone := completionState.uploadDirRemoved
 		if !completionState.uploadDirRemoved {
 			// The object is already committed and the client is still waiting, so the
 			// cleanup below runs on its own context but spends one allowance between
@@ -1139,8 +1144,16 @@ func (s3a *S3ApiServer) completeMultipartUpload(r *http.Request, input *s3.Compl
 				// Otherwise the upload stays for the retry that creates the directory.
 				if err := s3a.uploadFiler(*input.Bucket, *input.Key).rm(cleanupCtx, s3a.genUploadsFolder(*input.Bucket), *input.UploadId, false, true); err != nil {
 					glog.V(1).Infof("completeMultipartUpload cleanup %s upload %s: %v", *input.Bucket, *input.UploadId, err)
+				} else {
+					uploadDirGone = true
 				}
 			}
+		}
+		// Removing the upload directory metadata-only leaves the data of the
+		// parts the request did not name; free it by file id. Under another
+		// attempt's commit (metadataOnlyCleanup) they can be that object's parts.
+		if uploadDirGone && !completionState.metadataOnlyCleanup {
+			s3a.deleteUnrequestedParts(*input.Bucket, *input.UploadId, completionState.unrequestedParts)
 		}
 		if len(completionState.supersededPartManifests) > 0 {
 			s3a.deleteOrphanedChunks(completionState.supersededPartManifests)
@@ -1166,6 +1179,31 @@ func (s3a *S3ApiServer) deleteUnusedPartEntries(ctx context.Context, uploadDirec
 		}
 	}
 	return lastErr
+}
+
+// deleteUnrequestedParts frees the chunks of the part entries a completion did
+// not name. It runs once the object is committed and the upload directory is
+// gone: the object holds only the named parts, and the upload cannot be
+// completed again, so nothing references them. The chunks of a part whose
+// manifests cannot be resolved stay.
+func (s3a *S3ApiServer) deleteUnrequestedParts(bucket, uploadId string, entries []*filer_pb.Entry) {
+	var chunks []*filer_pb.FileChunk
+	for _, entry := range entries {
+		if !filer.HasChunkManifest(entry.GetChunks()) {
+			chunks = append(chunks, entry.GetChunks()...)
+			continue
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), createLookupTimeout)
+		dataChunks, manifestChunks, err := filer.ResolveChunkManifest(ctx, s3a.createLookupFileIdFunction(), entry.GetChunks(), 0, math.MaxInt64, s3a.filerClient, false)
+		cancel()
+		if err != nil {
+			glog.Warningf("completeMultipartUpload %s upload %s: resolve the manifests of unrequested part %s: %v", bucket, uploadId, entry.Name, err)
+			continue
+		}
+		chunks = append(chunks, dataChunks...)
+		chunks = append(chunks, manifestChunks...)
+	}
+	s3a.deleteOrphanedChunks(chunks)
 }
 
 // committedCompletion returns this upload's completion result, and the object
