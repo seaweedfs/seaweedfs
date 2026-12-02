@@ -1550,23 +1550,31 @@ type StreamingFlushedDataSource struct {
 	doneChan     chan struct{}
 	started      bool
 	finished     atomic.Bool
-	closed       int32 // atomic flag to prevent double close
-	mu           sync.RWMutex
+	// the read delivers the offsets below it from the topic's table only
+	tableMark atomic.Int64
+	closed    int32 // atomic flag to prevent double close
+	mu        sync.RWMutex
 }
 
 func NewStreamingFlushedDataSource(hms *HybridMessageScanner, partition topic.Partition, options HybridScanOptions) *StreamingFlushedDataSource {
-	mergedReadFn := logstore.GenMergedReadFunc(hms.filerClient, hms.topic, partition, hms.partitionTable(partition))
-
-	return &StreamingFlushedDataSource{
-		hms:          hms,
-		partition:    partition,
-		options:      options,
-		mergedReadFn: mergedReadFn,
-		resultChan:   make(chan *HybridScanResult, 100), // Buffer for better performance
-		errorChan:    make(chan error, 1),
-		doneChan:     make(chan struct{}),
-		started:      false,
+	s := &StreamingFlushedDataSource{
+		hms:        hms,
+		partition:  partition,
+		options:    options,
+		resultChan: make(chan *HybridScanResult, 100), // Buffer for better performance
+		errorChan:  make(chan error, 1),
+		doneChan:   make(chan struct{}),
+		started:    false,
 	}
+	table := hms.partitionTable(partition)
+	s.mergedReadFn = logstore.GenMergedReadFunc(hms.filerClient, hms.topic, partition, func() (logstore.TableReader, error) {
+		reader, err := table()
+		if reader != nil {
+			s.tableMark.Store(reader.Mark())
+		}
+		return reader, err
+	})
+	return s
 }
 
 func (s *StreamingFlushedDataSource) startStreaming() {
@@ -1621,6 +1629,9 @@ func (s *StreamingFlushedDataSource) startStreaming() {
 			recordValue, source, convertErr := s.hms.convertLogEntryToRecordValueWithDecoded(logEntry, dataMessage)
 			if convertErr != nil {
 				return false, fmt.Errorf("failed to convert log entry: %v", convertErr)
+			}
+			if logEntry.Offset < s.tableMark.Load() {
+				source = "parquet_archive"
 			}
 
 			// Apply predicate filtering (WHERE clause)

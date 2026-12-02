@@ -129,6 +129,17 @@ func TestScanOfATopicTableMatchesItsLogs(t *testing.T) {
 			t.Errorf("row %s: %d more in the logs' scan than the table's", row, n)
 		}
 	}
+	sources := map[string]int{}
+	for _, r := range got {
+		sources[r.Source]++
+	}
+	for _, r := range want {
+		sources["baseline "+r.Source]++
+	}
+	// table rows: A's 0..9 but the control entry 5, and B's 0..3
+	if sources["parquet_archive"] != 13 || sources["live_log"] != 7 || sources["baseline live_log"] != 20 {
+		t.Errorf("sources %v, want the table's rows as parquet_archive", sources)
+	}
 
 	hms, err := NewHybridMessageScanner(f.FilerClient(), tableTestBroker{}, tiered.Namespace, tiered.Name, nil)
 	if err != nil {
