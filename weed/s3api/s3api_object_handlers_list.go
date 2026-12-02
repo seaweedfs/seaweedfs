@@ -569,7 +569,8 @@ func (s3a *S3ApiServer) listFilerEntries(ctx context.Context, req listObjectsReq
 			dropPendingNull(dir, name)
 			dirName, entryName, _ := entryUrlEncode(dir, name, encodingTypeUrl)
 			key := fmt.Sprintf("%s/%s", dirName, entryName)[len(bucketPrefix):]
-			for i := len(contents) - 1; i >= 0 && contents[i].Key >= key; i-- {
+			rawKey := listEntryRawKey(key, encodingTypeUrl)
+			for i := len(contents) - 1; i >= 0 && listEntryRawKey(contents[i].Key, encodingTypeUrl) >= rawKey; i-- {
 				if contents[i].Key == key {
 					contents = append(contents[:i], contents[i+1:]...)
 					cursor.maxKeys++
