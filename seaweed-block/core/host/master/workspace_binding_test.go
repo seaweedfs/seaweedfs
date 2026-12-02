@@ -35,6 +35,11 @@ func TestWorkspaceBindingPlacesRF1OnChosenNode(t *testing.T) {
 	if _, err = h.Lifecycle().Nodes.RegisterNode(lifecycle.NodeRegistration{ServerID: "node-chosen", DataAddr: "127.0.0.1:9200", CtrlAddr: "127.0.0.1:9100"}); err != nil {
 		t.Fatal(err)
 	}
+	// node-chosen's first report (a v1.1 host reads level 1): a new cluster
+	// places only onto a node that has reported.
+	if _, err = control.NewObservationServiceClient(conn).ReportHeartbeat(ctx, &control.HeartbeatReport{ReadsLevel: 1, ServerId: "node-chosen", SentAt: timestamppb.Now(), Reachable: true, Eligible: true}); err != nil {
+		t.Fatal(err)
+	}
 	b := &control.WorkspaceBinding{VolumeId: "chosen", ServerId: "node-chosen", DataAddr: "127.0.0.1:19200", CtrlAddr: "127.0.0.1:19100"}
 	if _, err = client.RegisterWorkspaceBinding(ctx, b); err != nil {
 		t.Fatalf("register chosen per-volume binding: %v", err)
