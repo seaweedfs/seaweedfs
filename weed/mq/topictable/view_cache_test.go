@@ -109,8 +109,9 @@ func TestTablesEvictTheLeastRecentlyUsedViews(t *testing.T) {
 	now := time.Now()
 	tables.views["old"] = &cachedView{view: third(), usedAt: now.Add(-time.Minute)}
 	tables.views["new"] = &cachedView{view: third(), usedAt: now}
-	tables.views["kept"] = &cachedView{view: third(), usedAt: now.Add(-time.Hour)}
-	tables.evictLocked("kept")
+	// the view just loaded, its caller still holding it
+	tables.views["kept"] = &cachedView{view: third(), usedAt: now.Add(-time.Hour), users: 1}
+	tables.evictLocked()
 	if _, ok := tables.views["old"]; ok {
 		t.Error("the least recently used view was kept")
 	}
@@ -132,8 +133,8 @@ func TestTablesNeverEvictAViewInUse(t *testing.T) {
 	now := time.Now()
 	tables.views["loading"] = &cachedView{view: third(), usedAt: now.Add(-time.Hour), users: 1}
 	tables.views["old"] = &cachedView{view: third(), usedAt: now.Add(-time.Minute)}
-	tables.views["kept"] = &cachedView{view: third(), usedAt: now}
-	tables.evictLocked("kept")
+	tables.views["kept"] = &cachedView{view: third(), usedAt: now, users: 1}
+	tables.evictLocked()
 	if _, ok := tables.views["loading"]; !ok {
 		t.Error("evicted a view whose load is in progress")
 	}
@@ -226,18 +227,66 @@ func TestTablesBoundTheTopicsTheyKeep(t *testing.T) {
 	}
 }
 
-// A view holding more data files than the whole cache may is answered but not
-// kept, and leaves the others cached.
+// A view holding more data files than the whole cache may is shared by the
+// callers holding it, so none loads it again meanwhile, goes with the last of
+// them, and leaves the others cached.
 func TestTablesDoNotKeepAnOversizedView(t *testing.T) {
 	tables := NewTables(nil, nil)
-	tables.views["small"] = &cachedView{view: &View{files: map[string][]DataFile{"p": make([]DataFile, 3)}}, usedAt: time.Now().Add(-time.Hour)}
-	tables.views["big"] = &cachedView{view: &View{files: map[string][]DataFile{"p": make([]DataFile, maxCachedFiles+1)}}, usedAt: time.Now()}
-	tables.evictLocked("big")
+	small := &cachedView{view: &View{files: map[string][]DataFile{"p": make([]DataFile, 3)}}, usedAt: time.Now().Add(-time.Hour)}
+	big := &cachedView{view: &View{files: map[string][]DataFile{"p": make([]DataFile, maxCachedFiles+1)}}, usedAt: time.Now(), users: 2, drop: true}
+	tables.views["small"], tables.views["big"] = small, big
+	tables.evictLocked()
+	tables.release("big", big)
+	if tables.views["big"] != big {
+		t.Error("dropped an oversized view another caller still holds")
+	}
+	tables.release("big", big)
 	if _, ok := tables.views["big"]; ok {
-		t.Error("kept a view larger than the cache")
+		t.Error("kept a view larger than the cache past its last caller")
 	}
 	if _, ok := tables.views["small"]; !ok {
 		t.Error("evicted a view the cache had room for")
+	}
+}
+
+// An entry no load filled goes with the last caller holding it, however many
+// of them failed or gave up before.
+func TestTablesDropAnEmptyEntryWithItsLastCaller(t *testing.T) {
+	tables := NewTables(nil, nil)
+	entry := &cachedView{users: 3}
+	tables.views["events"] = entry
+	tables.release("events", entry)
+	tables.release("events", entry)
+	if tables.views["events"] != entry {
+		t.Fatal("dropped an entry a caller still holds")
+	}
+	tables.release("events", entry)
+	if _, ok := tables.views["events"]; ok {
+		t.Error("an entry no load filled outlived its callers")
+	}
+}
+
+// Topics held past the bound when eviction ran are evicted once released.
+func TestTablesEvictWhatWasHeldOnceReleased(t *testing.T) {
+	tables := NewTables(nil, nil)
+	var held []*cachedView
+	for i := range maxCachedTopics + 2 {
+		entry := &cachedView{view: &View{}, usedAt: time.Now().Add(time.Duration(i) * time.Millisecond), users: 1}
+		tables.views[fmt.Sprintf("events%d", i)] = entry
+		held = append(held, entry)
+	}
+	tables.evictLocked()
+	if n := len(tables.views); n != maxCachedTopics+2 {
+		t.Fatalf("%d views after evicting only held ones, want all %d", n, maxCachedTopics+2)
+	}
+	for i, entry := range held {
+		tables.release(fmt.Sprintf("events%d", i), entry)
+	}
+	if n := len(tables.views); n != maxCachedTopics {
+		t.Errorf("%d views once released, want %d", n, maxCachedTopics)
+	}
+	if _, ok := tables.views["events0"]; ok {
+		t.Error("kept the least recently used view")
 	}
 }
 

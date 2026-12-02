@@ -124,8 +124,10 @@ type cachedView struct {
 	view      *View
 	checkedAt time.Time
 	usedAt    time.Time
-	// callers of View holding the entry, under Tables.mu: one in use is never evicted
+	// callers of View holding the entry, under Tables.mu: one in use is never
+	// removed, and one left empty or marked to drop goes with its last caller
 	users int
+	drop  bool
 }
 
 // NewTables reads tables through catalog, and their files through filers.
@@ -147,11 +149,7 @@ func (c *Tables) View(ctx context.Context, t topic.Topic, tt *mq_pb.TopicTable, 
 	entry.usedAt = time.Now()
 	entry.users++
 	c.mu.Unlock()
-	defer func() {
-		c.mu.Lock()
-		entry.users--
-		c.mu.Unlock()
-	}()
+	defer c.release(key, entry)
 
 	select {
 	case entry.loading <- struct{}{}:
@@ -168,18 +166,31 @@ func (c *Tables) View(ctx context.Context, t topic.Topic, tt *mq_pb.TopicTable, 
 	}
 	checkedAt := time.Now()
 	view, err := c.load(ctx, t, tt, previous)
-	c.mu.Lock()
-	defer c.mu.Unlock()
 	if err != nil {
-		// a failed first load leaves nothing worth keeping
-		if entry.view == nil && entry.users == 1 && c.views[key] == entry {
-			delete(c.views, key)
-		}
 		return nil, err
 	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	entry.table, entry.view, entry.checkedAt = tt, view, checkedAt
-	c.evictLocked(key)
+	// a view larger than the whole cache is shared by its callers, not kept
+	entry.drop = view.fileCount() > maxCachedFiles
+	c.evictLocked()
 	return view, nil
+}
+
+// release lets go of entry for one caller of View; the last one removes it
+// if no load filled it or it is marked to drop, and evicts again what callers
+// held past the bounds.
+func (c *Tables) release(key string, entry *cachedView) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if entry.users--; entry.users > 0 {
+		return
+	}
+	if (entry.view == nil || entry.drop) && c.views[key] == entry {
+		delete(c.views, key)
+	}
+	c.evictLocked()
 }
 
 // sameTable is SameTable for tables that recorded the same UUID too.
@@ -187,29 +198,30 @@ func sameTable(a, b *mq_pb.TopicTable) bool {
 	return SameTable(a, b) && a.GetTableUuid() == b.GetTableUuid()
 }
 
-// evictLocked drops the least recently used views, never keep's or one in
-// use, while all of them hold more than maxCachedFiles data files or more
-// than maxCachedTopics are kept; a keep that alone holds more files is not
-// kept either. c.mu is held.
-func (c *Tables) evictLocked(keep string) {
-	if entry := c.views[keep]; entry != nil && entry.view != nil && entry.view.fileCount() > maxCachedFiles {
-		delete(c.views, keep)
-	}
+// evictLocked drops the least recently used views no caller holds while all
+// of them hold more than maxCachedFiles data files or more than
+// maxCachedTopics are kept; one marked to drop counts no files, as it goes
+// with its last caller. c.mu is held.
+func (c *Tables) evictLocked() {
 	total := 0
 	for _, entry := range c.views {
-		total += entry.fileCount()
+		if !entry.drop {
+			total += entry.fileCount()
+		}
 	}
 	for total > maxCachedFiles || len(c.views) > maxCachedTopics {
 		oldest := ""
 		for key, entry := range c.views {
-			if key != keep && entry.users == 0 && (oldest == "" || entry.usedAt.Before(c.views[oldest].usedAt)) {
+			if entry.users == 0 && (oldest == "" || entry.usedAt.Before(c.views[oldest].usedAt)) {
 				oldest = key
 			}
 		}
 		if oldest == "" {
 			return
 		}
-		total -= c.views[oldest].fileCount()
+		if !c.views[oldest].drop {
+			total -= c.views[oldest].fileCount()
+		}
 		delete(c.views, oldest)
 	}
 }
