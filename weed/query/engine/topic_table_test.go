@@ -1,0 +1,140 @@
+package engine
+
+import (
+	"context"
+	"fmt"
+	"path"
+	"testing"
+	"time"
+
+	"github.com/seaweedfs/seaweedfs/weed/mq/schema"
+	"github.com/seaweedfs/seaweedfs/weed/mq/topic"
+	"github.com/seaweedfs/seaweedfs/weed/mq/topictable"
+	"github.com/seaweedfs/seaweedfs/weed/mq/topictable/topictabletest"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/mq_pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/schema_pb"
+	"google.golang.org/protobuf/proto"
+)
+
+var tableRecordType = schema.RecordTypeBegin().WithField("id", schema.TypeInt64).WithField("body", schema.TypeString).RecordTypeEnd()
+
+type tableTestBroker struct{ BrokerClientInterface }
+
+func (tableTestBroker) GetTopicSchema(context.Context, string, string) (*schema_pb.RecordType, []string, string, error) {
+	return tableRecordType, nil, "", nil
+}
+
+func (tableTestBroker) GetUnflushedMessages(context.Context, string, string, topic.Partition, int64) ([]*filer_pb.LogEntry, error) {
+	return nil, nil
+}
+
+// tableMessage is offset's message; 5 is a control entry, which has no key.
+func tableMessage(t *testing.T, offset int64) *filer_pb.LogEntry {
+	t.Helper()
+	data, err := proto.Marshal(&schema_pb.RecordValue{Fields: map[string]*schema_pb.Value{
+		"id":   {Kind: &schema_pb.Value_Int64Value{Int64Value: offset}},
+		"body": {Kind: &schema_pb.Value_StringValue{StringValue: fmt.Sprintf("message %d", offset)}},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	day := time.Date(2026, 11, 30, 23, 59, 0, 0, time.UTC)
+	if offset >= 6 {
+		day = day.Add(2 * time.Minute)
+	}
+	entry := &filer_pb.LogEntry{Offset: offset, TsNs: day.Add(time.Duration(offset) * time.Second).UnixNano(), Key: fmt.Appendf(nil, "k%d", offset), Data: data}
+	if offset == 5 {
+		entry.Key = nil
+	}
+	return entry
+}
+
+func tableMessages(t *testing.T, from, to int64) (entries []*filer_pb.LogEntry) {
+	for offset := from; offset <= to; offset++ {
+		entries = append(entries, tableMessage(t, offset))
+	}
+	return entries
+}
+
+var (
+	tableGeneration = time.Date(2026, 11, 30, 0, 0, 0, 0, time.UTC).UnixNano()
+	tablePartitionA = topic.Partition{RangeStart: 0, RangeStop: 2048, RingSize: topic.PartitionCount, UnixTimeNs: tableGeneration}
+	tablePartitionB = topic.Partition{RangeStart: 2048, RangeStop: 4096, RingSize: topic.PartitionCount, UnixTimeNs: tableGeneration}
+)
+
+func putPartitionDirs(f *topictabletest.Filer, tp topic.Topic) {
+	for _, p := range []topic.Partition{tablePartitionA, tablePartitionB} {
+		dir := topic.PartitionDir(tp, p)
+		f.Put(path.Dir(dir), path.Base(dir), nil)
+		f.Put(path.Dir(path.Dir(dir)), path.Base(path.Dir(dir)), nil)
+	}
+}
+
+func scanAll(t *testing.T, f *topictabletest.Filer, tp topic.Topic) []HybridScanResult {
+	t.Helper()
+	hms, err := NewHybridMessageScanner(f.FilerClient(), tableTestBroker{}, tp.Namespace, tp.Name, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	results, _, err := hms.ScanWithStats(context.Background(), HybridScanOptions{Limit: -1, Predicate: func(*schema_pb.RecordValue) bool { return true }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return results
+}
+
+// A table-backed topic scans the same rows as the same messages held in log
+// files: the table below each partition's mark, the logs from it, and the
+// logs a crash left below the mark not at all.
+func TestScanOfATopicTableMatchesItsLogs(t *testing.T) {
+	f := topictabletest.StartFiler(t)
+
+	baseline := topic.NewTopic("test", "logs")
+	f.PutTopicConf(t, baseline, &mq_pb.ConfigureTopicResponse{MessageRecordType: tableRecordType})
+	putPartitionDirs(f, baseline)
+	f.PutLogFile(t, baseline, tablePartitionA, tableMessages(t, 0, 5)...)
+	f.PutLogFile(t, baseline, tablePartitionA, tableMessages(t, 6, 14)...)
+	f.PutLogFile(t, baseline, tablePartitionB, tableMessages(t, 0, 6)...)
+
+	tiered := topic.NewTopic("test", "tiered")
+	tb := topictabletest.NewTable(t, f, tiered, tableRecordType)
+	f.PutTopicConf(t, tiered, &mq_pb.ConfigureTopicResponse{MessageRecordType: tableRecordType, Table: tb.Ref})
+	putPartitionDirs(f, tiered)
+	a, b := topictable.PartitionName(tiered, tablePartitionA), topictable.PartitionName(tiered, tablePartitionB)
+	tb.Append(t, map[string]int64{a: 10, b: 4},
+		topictabletest.File{Partition: a, Entries: tableMessages(t, 0, 4)},
+		topictabletest.File{Partition: a, Entries: tableMessages(t, 6, 9)},
+		topictabletest.File{Partition: b, Entries: tableMessages(t, 0, 3)})
+	f.PutLogFile(t, tiered, tablePartitionA, tableMessages(t, 8, 11)...)
+	f.PutLogFile(t, tiered, tablePartitionA, tableMessages(t, 12, 14)...)
+	f.PutLogFile(t, tiered, tablePartitionB, tableMessages(t, 2, 6)...)
+
+	want, got := scanAll(t, f, baseline), scanAll(t, f, tiered)
+	if len(want) != 20 {
+		t.Fatalf("baseline scanned %d rows, want 20", len(want))
+	}
+	if len(got) != len(want) {
+		t.Fatalf("scanned %d rows, the logs hold %d", len(got), len(want))
+	}
+	seen := map[string]int{}
+	for _, r := range want {
+		seen[fmt.Sprintf("%d/%s/%v", r.Timestamp, r.Key, r.Values["body"])]++
+	}
+	for _, r := range got {
+		seen[fmt.Sprintf("%d/%s/%v", r.Timestamp, r.Key, r.Values["body"])]--
+	}
+	for row, n := range seen {
+		if n != 0 {
+			t.Errorf("row %s: %d more in the logs' scan than the table's", row, n)
+		}
+	}
+
+	hms, err := NewHybridMessageScanner(f.FilerClient(), tableTestBroker{}, tiered.Namespace, tiered.Name, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, fast := (&SQLEngine{}).tryFastParquetAggregationWithPlan(context.Background(), hms, []AggregationSpec{{Function: FuncCOUNT, Column: "*"}}, nil, 0, 0, nil); fast {
+		t.Error("counted a table-backed topic from parquet statistics, which hold none of its table's rows")
+	}
+}

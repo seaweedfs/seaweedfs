@@ -19,6 +19,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/mq/logstore"
 	"github.com/seaweedfs/seaweedfs/weed/mq/schema"
 	"github.com/seaweedfs/seaweedfs/weed/mq/topic"
+	"github.com/seaweedfs/seaweedfs/weed/mq/topictable"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/mq_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/schema_pb"
@@ -45,6 +46,11 @@ type HybridMessageScanner struct {
 	schemaFormat  string // Serialization format: "AVRO", "PROTOBUF", "JSON_SCHEMA", or empty for schemaless
 	parquetLevels *schema.ParquetLevels
 	engine        *SQLEngine // Reference for system column formatting
+
+	tableOnce  sync.Once
+	table      *mq_pb.TopicTable
+	tableErr   error
+	tableViews *topictable.Tables
 }
 
 // NewHybridMessageScanner creates a scanner that reads from all data sources
@@ -1549,7 +1555,7 @@ type StreamingFlushedDataSource struct {
 }
 
 func NewStreamingFlushedDataSource(hms *HybridMessageScanner, partition topic.Partition, options HybridScanOptions) *StreamingFlushedDataSource {
-	mergedReadFn := logstore.GenMergedReadFunc(hms.filerClient, hms.topic, partition, nil)
+	mergedReadFn := logstore.GenMergedReadFunc(hms.filerClient, hms.topic, partition, hms.partitionTable(partition))
 
 	return &StreamingFlushedDataSource{
 		hms:          hms,
