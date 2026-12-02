@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -116,5 +117,33 @@ func TestLoadUsersDefaultUidSkipsTakenIds(t *testing.T) {
 	b, _ = reopened.GetUser("b")
 	if a.Uid != uidA || b.Uid != uidB {
 		t.Errorf("a %d -> %d, b %d -> %d in a new store", uidA, a.Uid, uidB, b.Uid)
+	}
+}
+
+func TestLoadUsersRejectsNoFreeDefaultUid(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "users.json")
+	if err := os.WriteFile(file, []byte(`[{"Username": "carol", "Password": "pw", "HomeDir": "/carol"}]`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	s, err := NewFileStore(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var b strings.Builder
+	b.WriteString(`[{"Username": "a", "Password": "pw", "HomeDir": "/a"}`)
+	for uid := 1000; uid < 60000; uid++ {
+		fmt.Fprintf(&b, `,{"Username": "u%d", "Password": "pw", "HomeDir": "/u", "Uid": %d}`, uid, uid)
+	}
+	b.WriteString("]")
+	if err := os.WriteFile(file, []byte(b.String()), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Reload(); err == nil {
+		a, _ := s.GetUser("a")
+		t.Fatalf("Reload succeeded with every id taken, a got Uid %d", a.Uid)
+	}
+	if _, err := s.GetUser("carol"); err != nil {
+		t.Errorf("carol is gone after a failed Reload: %v", err)
 	}
 }
