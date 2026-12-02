@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -419,11 +418,6 @@ func TestStreamingCopyMarksOnlyAcceptedContentDirty(t *testing.T) {
 func TestStreamingCopyReportsPartlyBufferedCopy(t *testing.T) {
 	wfs := newCopyRangeTestWFS()
 	wfs.option.ConcurrentWriters = 1
-	notADir := filepath.Join(t.TempDir(), "file")
-	if err := os.WriteFile(notADir, nil, 0600); err != nil {
-		t.Fatal(err)
-	}
-	wfs.option.uniqueCacheDirForWrite = filepath.Join(notADir, "swap")
 	srcInode := wfs.inodeToPath.Lookup(util.FullPath("/src.txt"), 1, false, false, 0, true)
 	dstInode := wfs.inodeToPath.Lookup(util.FullPath("/dst.txt"), 1, false, false, 0, true)
 	srcHandle, _, _, _ := wfs.fhMap.AcquireFileHandle(wfs, srcInode, &filer_pb.Entry{
@@ -436,8 +430,10 @@ func TestStreamingCopyReportsPartlyBufferedCopy(t *testing.T) {
 		Attributes: &filer_pb.FuseAttributes{FileMode: 0100644, Inode: dstInode},
 	}, 0, 0)
 	t.Cleanup(dstHandle.dirtyPages.Destroy)
+	// Chunks are 1024 bytes: the dirty pages keep the first chunk only.
+	dstHandle.dirtyPages.randomWriter = &refusingDirtyPages{DirtyPages: dstHandle.dirtyPages.randomWriter, limit: 1024}
 
-	// The destination range crosses into a second chunk, which needs the swap file.
+	// The destination range crosses into the second chunk, which is refused.
 	written, status := wfs.CopyFileRange(make(chan struct{}), &fuse.CopyFileRangeIn{
 		FhIn:   uint64(srcHandle.fh),
 		FhOut:  uint64(dstHandle.fh),
