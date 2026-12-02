@@ -645,13 +645,6 @@ type layoutRemoteCapabilities interface {
 // 0 (also when absent) keeps a v1.0 store on v1.0; 1 lets the attach
 // upgrade it. A higher level than this binary knows is read as 1, the
 // highest format it writes.
-// FormatLevel is the cluster format level the provider's current
-// assignment carries (0 or 1): the level its HEAD writes and its snapshot
-// delete route run at.
-func (p *DurableProvider) FormatLevel() uint8 {
-	return attachFormatLevel(p.view.Projection().FormatLevel)
-}
-
 func attachFormatLevel(assigned uint32) uint8 {
 	if assigned >= 1 {
 		return 1
