@@ -195,6 +195,71 @@ func TestDrainDuringShutdownSealsAfterTheLastFlush(t *testing.T) {
 	}
 }
 
+// A repartition's drain waits for the old ranges' last flush, which can be
+// slow; meanwhile topic.conf reads go on, and the new ranges are assigned.
+func TestSlowDrainHoldsNeitherTopicConfNorTheNewRanges(t *testing.T) {
+	f, seed := newFencingFiler(t)
+	b, _ := startBroker(t, seed.currentFiler, nil)
+	electBalancer(t, b)
+	b.PubBalancer.OnPartitionChange = func(*schema_pb.Topic, []*mq_pb.BrokerPartitionAssignment) {}
+	leader, leaderAddress := startBroker(t, seed.currentFiler, nil)
+	b.PubBalancer.Brokers.Set(leaderAddress, pub_balancer.NewBrokerStats())
+	ctx := context.Background()
+	if _, err := b.ConfigureTopic(ctx, &mq_pb.ConfigureTopicRequest{Topic: fenceTestTopic.ToPbTopic(), PartitionCount: 1}); err != nil {
+		t.Fatal(err)
+	}
+	old := topic.FromPbPartition(f.topicConf(t).BrokerPartitionAssignments[0].Partition)
+	leader.accessLock.Lock()
+	local := leader.localTopicManager.GetLocalPartition(fenceTestTopic, old)
+	leader.accessLock.Unlock()
+	if _, err := local.PublishWithOffset(&mq_pb.DataMessage{Key: []byte("k"), Value: []byte("v"), TsNs: time.Now().UnixNano()}); err != nil {
+		t.Fatal(err)
+	}
+
+	// the old range's last flush stalls
+	gate := make(chan struct{})
+	f.mu.Lock()
+	f.uploadGate = gate
+	f.mu.Unlock()
+	configured := make(chan error, 1)
+	go func() {
+		_, err := b.ConfigureTopic(ctx, &mq_pb.ConfigureTopicRequest{Topic: fenceTestTopic.ToPbTopic(), PartitionCount: 2})
+		configured <- err
+	}()
+	for deadline := time.Now().Add(10 * time.Second); f.uploads.Load() == 0; time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			close(gate)
+			t.Fatal("the drain never started the old range's last flush")
+		}
+	}
+
+	b.invalidateTopicCache(fenceTestTopic)
+	readCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	conf, err := b.getTopicConfFromCache(readCtx, fenceTestTopic)
+	cancel()
+	if err != nil || len(conf.BrokerPartitionAssignments) != 2 {
+		close(gate)
+		t.Fatalf("topic.conf read during the drain: %v, %v", conf, err)
+	}
+	for _, assignment := range conf.BrokerPartitionAssignments {
+		leader.accessLock.Lock()
+		p := leader.localTopicManager.GetLocalPartition(fenceTestTopic, topic.FromPbPartition(assignment.Partition))
+		leader.accessLock.Unlock()
+		if p == nil {
+			close(gate)
+			t.Fatalf("new range %v not assigned while the drain waits", assignment.Partition)
+		}
+	}
+
+	close(gate)
+	if err := <-configured; err != nil {
+		t.Fatal(err)
+	}
+	if !fenceSealed(f.entry(topic.PartitionFencePath(fenceTestTopic, old))) {
+		t.Fatal("the old range is not sealed after its drain")
+	}
+}
+
 // A balancer that stopped between saving a repartition's topic.conf and
 // draining the old ranges leaves them unsealed; a later balancer finds them,
 // has their holder drain them, and they become readable with every record.
