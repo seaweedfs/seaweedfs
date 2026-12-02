@@ -15,12 +15,7 @@ type walAdmissionTicket struct {
 	order      uint64
 }
 
-func (a *walAdmission) newCommandOrder() uint64 {
-	a.queueMu.Lock()
-	defer a.queueMu.Unlock()
-	a.nextOrder++
-	return a.nextOrder
-}
+func (a *walAdmission) newCommandOrder() uint64 { return a.nextOrder.Add(1) }
 
 // Pending batches retain their command arrival order. An append that already
 // owns capacity remains pinned at the head until its store call returns.
@@ -31,8 +26,7 @@ func (a *walAdmission) enqueueTicket(arrival *walWriteArrival) *walAdmissionTick
 	if arrival != nil {
 		t.arrival, t.order = arrival.arrival, arrival.order
 	} else {
-		a.nextOrder++
-		t.order = a.nextOrder
+		t.order = a.newCommandOrder()
 	}
 	priorFirst := a.first
 	before := a.last

@@ -39,7 +39,7 @@ type walAdmission struct {
 	queueMu     sync.Mutex
 	first, last *walAdmissionTicket
 	active      *walAdmissionTicket // an admitted append cannot be preempted
-	nextOrder   uint64
+	nextOrder   atomic.Uint64
 	headVersion uint64
 	sem         chan struct{} // counting semaphore for concurrent appenders
 	walUsed     func() float64

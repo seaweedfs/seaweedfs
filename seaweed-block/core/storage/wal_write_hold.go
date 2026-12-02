@@ -20,12 +20,7 @@ type walWriteArrival struct {
 	order   uint64
 }
 
-// WithWALWriteArrival preserves command ordering across sequential store calls,
-// independently of the transport's pressure timeout policy. It takes no ticket.
-func WithWALWriteArrival(ctx context.Context, s *WALStore, arrival time.Time) context.Context {
-	if v, _ := ctx.Value(walWriteArrivalKey{}).(*walWriteArrival); v != nil && v.store == s {
-		return ctx
-	}
+func newWALWriteArrival(s *WALStore, arrival time.Time) walWriteArrival {
 	if arrival.IsZero() {
 		arrival = time.Now()
 	}
@@ -33,13 +28,35 @@ func WithWALWriteArrival(ctx context.Context, s *WALStore, arrival time.Time) co
 	if s.admission != nil {
 		order = s.admission.newCommandOrder()
 	}
-	return context.WithValue(ctx, walWriteArrivalKey{}, &walWriteArrival{store: s, arrival: arrival, order: order})
+	return walWriteArrival{store: s, arrival: arrival, order: order}
+}
+
+func writeArrivalFor(ctx context.Context, s *WALStore) *walWriteArrival {
+	if v, _ := ctx.Value(walWriteArrivalKey{}).(*walWriteArrival); v != nil && v.store == s {
+		return v
+	}
+	if h := holdFor(ctx, s); h != nil {
+		return &h.walWriteArrival
+	}
+	return nil
+}
+
+// WithWALWriteArrival preserves command ordering across sequential store calls,
+// independently of the transport's pressure timeout policy. It takes no ticket.
+func WithWALWriteArrival(ctx context.Context, s *WALStore, arrival time.Time) context.Context {
+	if writeArrivalFor(ctx, s) != nil {
+		return ctx
+	}
+	v := newWALWriteArrival(s, arrival)
+	return context.WithValue(ctx, walWriteArrivalKey{}, &v)
 }
 
 func admissionArrival(ctx context.Context, a *walAdmission) *walWriteArrival {
-	v, _ := ctx.Value(walWriteArrivalKey{}).(*walWriteArrival)
-	if v != nil && v.store.admission == a {
+	if v, _ := ctx.Value(walWriteArrivalKey{}).(*walWriteArrival); v != nil && v.store.admission == a {
 		return v
+	}
+	if h := admissionHold(ctx, a); h != nil {
+		return &h.walWriteArrival
 	}
 	return nil
 }
@@ -49,12 +66,11 @@ type walWriteHoldKey struct{}
 // A command owns this state across its sequential store batches. Only the
 // command's write goroutine observes progress or finishes the observations.
 type walWriteHold struct {
+	walWriteArrival
 	waiting     bool
 	waitStarted time.Time
 	waitNanos   int64
 	reason      walHoldReason
-	store       *WALStore
-	arrival     time.Time
 	maxHold     time.Duration
 	final       bool
 	window      walHoldWindow
@@ -71,9 +87,14 @@ func WithWALWriteHold(ctx context.Context, s *WALStore, arrival time.Time, maxHo
 	if h, _ := ctx.Value(walWriteHoldKey{}).(*walWriteHold); h != nil {
 		return ctx, func() {}
 	}
-	ctx = WithWALWriteArrival(ctx, s, arrival)
-	arrival = admissionArrival(ctx, s.admission).arrival
-	h := &walWriteHold{store: s, arrival: arrival, maxHold: maxHold, final: final}
+	var command walWriteArrival
+	if existing := writeArrivalFor(ctx, s); existing != nil {
+		command = *existing
+	} else {
+		command = newWALWriteArrival(s, arrival)
+	}
+	arrival = command.arrival
+	h := &walWriteHold{walWriteArrival: command, maxHold: maxHold, final: final}
 	h.window = newWALHoldWindow(arrival, time.Now(), maxHold)
 	if final {
 		h.window = newWALNoRetryHoldWindow(arrival, time.Now(), maxHold)
