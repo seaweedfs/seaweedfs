@@ -52,7 +52,12 @@ func mergeReadFuncs(logs logReader, readParquet parquetReadFunc) log_buffer.LogR
 		}
 
 		// Then try reading from Parquet files (historical data)
-		return readParquet(startPosition, math.MaxInt64, stopTsNs, eachLogEntryFn)
+		lastReadPosition, isDone, err = readParquet(startPosition, math.MaxInt64, stopTsNs, eachLogEntryFn)
+		if err == nil && !isDone && lastReadPosition.Time.Before(startPosition.Time) {
+			// nothing after it: a position moved back would have the caller read everything again
+			lastReadPosition = startPosition
+		}
+		return
 	}
 }
 
