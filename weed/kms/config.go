@@ -137,7 +137,7 @@ func (c *configAdapter) SetDefault(key string, value interface{}) {
 	if c.config == nil {
 		c.config = make(map[string]interface{})
 	}
-	if _, exists := c.value(key); !exists {
+	if v, exists := c.value(key); !exists || v == nil {
 		c.config[key] = value
 	}
 }

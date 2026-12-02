@@ -190,6 +190,13 @@ func TestCacheSettings(t *testing.T) {
 	if !config.CacheEnabled || config.MaxCacheSize != 7 || config.CacheTTL != 5*time.Minute {
 		t.Fatalf("cache settings = %v, %d, %s", config.CacheEnabled, config.MaxCacheSize, config.CacheTTL)
 	}
+	config, err = kmsProviderConfig("p", map[string]interface{}{"type": "t", "cache_enabled": nil, "Cache_TTL": nil, "max_cache_size": nil})
+	if err != nil {
+		t.Fatalf("null cache settings: %v", err)
+	}
+	if !config.CacheEnabled || config.MaxCacheSize != DefaultDataKeyCacheSize || config.CacheTTL != time.Hour {
+		t.Fatalf("null cache settings = %v, %d, %s, want the defaults", config.CacheEnabled, config.MaxCacheSize, config.CacheTTL)
+	}
 	for name, setting := range map[string]map[string]interface{}{
 		"cache_ttl not a duration": {"cache_ttl": "an hour"},
 		"cache_ttl not a string":   {"cache_ttl": 60},
