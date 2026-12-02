@@ -104,7 +104,7 @@ func TestS3BucketDefaultStorageClass(t *testing.T) {
 		put(t, bucket, "ia.txt", types.StorageClassStandardIa)
 		assert.Equal(t, types.StorageClassStandardIa, classOf(t, "ia.txt"))
 		put(t, bucket, "standard.txt", types.StorageClassStandard)
-		assert.NotEqual(t, types.StorageClassIntelligentTiering, classOf(t, "standard.txt"))
+		assert.Equal(t, types.StorageClassStandard, classOf(t, "standard.txt"))
 	})
 
 	t.Run("multipart upload keeps the class from initiation", func(t *testing.T) {
