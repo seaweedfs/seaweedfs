@@ -559,10 +559,10 @@ What the guest sees:
 - **These values, host powered off or unreachable** (nothing answers, so each attempt waits for the connect timeout,
   about 3 s; the case of a guest on another host than the holder, which in v1 is a Kubernetes pod): the loss is
   noticed by keep-alive (5 s), then the 90 attempts take about 5 s each. Measured: a pending write failed with `EIO`
-  after 464 s, about kato + 90 Ã— (2 s + the connect timeout).
+  after 464 s, about kato + 90 × (2 s + the connect timeout).
 - **Kernel defaults** (`ctrl_loss_tmo` 600 s, `reconnect_delay` 10 s: 60 attempts; every connect command shipped
   today, including the CSI node): a target that does not come back holds I/O for about 600 s when its host refuses
-  the connection (in one fault run two reads blocked for 552 s and 614 s, about 9 and 10 minutes, then failed with `EIO`), and for about 60 Ã— (10 s + 3 s), some 13
+  the connection (in one fault run two reads blocked for 552 s and 614 s, about 9 and 10 minutes, then failed with `EIO`), and for about 60 × (10 s + 3 s), some 13
   minutes, when its host is unreachable (derived from the attempt count and the per-attempt connect timeout
   measured above; not run).
 - **Too short** (`--ctrl-loss-tmo` or `--fast_io_fail_tmo` below the wait): I/O errors reach the filesystem before
