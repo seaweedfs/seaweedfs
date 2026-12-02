@@ -239,3 +239,60 @@ func TestAnIdleUnreportedHostLeavesTheClusterOKALateGrantDegradesIt(t *testing.T
 		t.Fatalf("a placed volume past its startup window: severity %q, nodes status %q, message %q; want a warning naming the volume", c.Severity, clusterStatus(nil, nodes), c.Message)
 	}
 }
+
+// The grant waits are one reconciled set keyed by server and volume: two
+// unreported nodes holding waiting volumes do not reset each other's clocks
+// (both turn late together); a node whose process for u reported still shows
+// its silent process for v waiting; once v's process reports, v's wait and
+// its timer are gone.
+func TestGrantWaitsAreReconciledPerServerAndVolume(t *testing.T) {
+	r := newIsolationRig(t, false, t.TempDir(), t.TempDir())
+	for _, n := range []string{"node-b", "node-c"} {
+		if _, err := r.m.Lifecycle().Nodes.RegisterNode(lifecycle.NodeRegistration{ServerID: n, DataAddr: "127.0.0.1:19341", CtrlAddr: "127.0.0.1:19342"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for vol, node := range map[string]string{"vb": "node-b", "vc": "node-c", "u": "node-c"} {
+		r.createVolume(t, vol)
+		r.place(t, vol, node)
+	}
+	if err := r.fgProcessHeartbeat("node-c", "proc-u", "u", 1); err != nil {
+		t.Fatal(err)
+	}
+	cond := func(now time.Time, node string) (ops.ObservationCondition, bool) {
+		for _, n := range r.m.ObservationSnapshot(now).Nodes {
+			for _, c := range n.Conditions {
+				if n.NodeName == node && c.Reason == "awaiting_first_report" {
+					return c, true
+				}
+			}
+		}
+		return ops.ObservationCondition{}, false
+	}
+	start := time.Now()
+	for _, node := range []string{"node-b", "node-c"} {
+		c, ok := cond(start, node)
+		if !ok || c.Severity != "info" {
+			t.Fatalf("%s at first sight: %+v %v; want an info wait", node, c, ok)
+		}
+	}
+	late := start.Add(r.m.grantStartupWindow() + time.Second)
+	for node, vol := range map[string]string{"node-b": "vb", "node-c": "vc"} {
+		c, ok := cond(late, node)
+		if !ok || c.Severity != "warning" || !strings.Contains(c.Message, vol+" (waiting") || strings.Contains(c.Message, "u (waiting") {
+			t.Fatalf("%s past the window: %+v %v; want a warning naming %s only (u's process reported)", node, c, ok, vol)
+		}
+	}
+	if err := r.fgProcessHeartbeat("node-c", "proc-vc", "vc", 1); err != nil {
+		t.Fatal(err)
+	}
+	if c, ok := cond(late, "node-c"); ok {
+		t.Fatalf("node-c after vc's process reported: %+v; want no wait", c)
+	}
+	if _, kept := r.m.grantWait.Load("node-c\x00vc"); kept {
+		t.Fatal("vc's wait timer outlived its process's report")
+	}
+	if _, kept := r.m.grantWait.Load("node-b\x00vb"); !kept {
+		t.Fatal("vb's wait timer was dropped by another node's reconcile")
+	}
+}

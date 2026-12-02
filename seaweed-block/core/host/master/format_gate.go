@@ -178,29 +178,55 @@ func (h *Host) grantStartupWindow() time.Duration {
 	return h.cfg.Freshness.EffectiveFreshnessWindow()
 }
 
-// grantsWaitingPastStartup names the volumes placed on server that have no
-// authority line yet and have waited past the startup window since this
-// master first saw them waiting, each with its wait. A volume that has its
-// line, or that no longer names server, leaves the record.
-func (h *Host) grantsWaitingPastStartup(server string, placements []lifecycle.PlacementIntent, now time.Time) []string {
-	window := h.grantStartupWindow()
-	var late []string
-	for _, p := range placements {
-		onServer := false
-		for _, s := range p.Slots {
-			onServer = onServer || s.ServerID == server
-		}
-		if _, granted := h.Publisher().VolumeAuthorityLine(p.VolumeID); granted || !onServer {
-			h.grantWait.Delete(p.VolumeID)
-			continue
-		}
-		v, _ := h.grantWait.LoadOrStore(p.VolumeID, now)
-		if waited := now.Sub(v.(time.Time)); waited > window {
-			late = append(late, fmt.Sprintf("%s (waiting %s, window %s)", p.VolumeID, waited.Round(time.Second), window))
+// grantWaitEntry is a placed volume whose holder process on a server has
+// not reported (no grant before its report) and that has no line yet.
+type grantWaitEntry struct {
+	volume string
+	waited time.Duration
+	late   bool // waited past the startup window
+}
+
+// grantWaits computes, once per status snapshot, the complete set of
+// (server, volume) grant waits at a level above 0: every placed slot without
+// an authority line whose own process on its server has not reported. The
+// first-seen times are reconciled against that one set: an entry that left
+// it (granted, reported, unplaced, removed) is dropped, a new one starts
+// now. The key is server and volume, so waits on different servers never
+// reset each other.
+func (h *Host) grantWaits(placements []lifecycle.PlacementIntent, now time.Time) map[string][]grantWaitEntry {
+	out := map[string][]grantWaitEntry{}
+	live := map[string]bool{}
+	if h.formatLevel() > 0 {
+		window := h.grantStartupWindow()
+		for _, p := range placements {
+			if _, granted := h.Publisher().VolumeAuthorityLine(p.VolumeID); granted {
+				continue
+			}
+			for _, slot := range p.Slots {
+				if slot.ServerID == "" {
+					continue
+				}
+				if _, reported := h.reads.entry(slot.ServerID, p.VolumeID, h.servedBy(slot.ServerID)); reported {
+					continue
+				}
+				key := slot.ServerID + "\x00" + p.VolumeID
+				live[key] = true
+				v, _ := h.grantWait.LoadOrStore(key, now)
+				waited := now.Sub(v.(time.Time))
+				out[slot.ServerID] = append(out[slot.ServerID], grantWaitEntry{volume: p.VolumeID, waited: waited, late: waited > window})
+			}
 		}
 	}
-	sort.Strings(late)
-	return late
+	h.grantWait.Range(func(k, _ any) bool {
+		if !live[k.(string)] {
+			h.grantWait.Delete(k)
+		}
+		return true
+	})
+	for server := range out {
+		sort.Slice(out[server], func(i, j int) bool { return out[server][i].volume < out[server][j].volume })
+	}
+	return out
 }
 
 // placementTooOld names why server may not be chosen as a placement target

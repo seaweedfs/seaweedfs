@@ -28,19 +28,30 @@ func (h *Host) ObservationSnapshot(now time.Time) ops.ClusterEvidence {
 
 	cluster.Nodes = observationNodes(snapshot.Nodes, snapshot.Placements)
 	cluster.Volumes = h.observationVolumes(snapshot)
+	waits := h.grantWaits(snapshot.Placements, now)
 	for i := range cluster.Nodes {
 		node := cluster.Nodes[i].NodeName
-		if !h.awaitingFirstReport(node) {
+		nodeWaits := waits[node]
+		if !h.awaitingFirstReport(node) && len(nodeWaits) == 0 {
 			continue
 		}
-		// An idle unreported host is info (the grant gate keeps it from
-		// serving: nothing is degraded); a host holding a placed volume that
-		// has waited for its grant past its startup window is a warning,
-		// naming each such volume and its wait (r2.877).
-		severity, message := "info", fmt.Sprintf("awaiting report: no format read level reported since the master started; no grant until its first heartbeat (cluster format level %d)", h.formatLevel())
-		if late := h.grantsWaitingPastStartup(node, snapshot.Placements, now); len(late) > 0 {
-			severity = "warning"
-			message += "; placed volumes waiting for their grant past the startup window: " + strings.Join(late, ", ")
+		// Info while the node is idle or its placed volumes wait within their
+		// startup window; a warning (the cluster degraded) once one has waited
+		// for its grant past the window (r2.877). Each wait is shown, before
+		// it is late too.
+		severity := "info"
+		message := fmt.Sprintf("awaiting report: no grant to a process of this node before its own report (cluster format level %d)", h.formatLevel())
+		if len(nodeWaits) > 0 {
+			window := h.grantStartupWindow()
+			parts := make([]string, 0, len(nodeWaits))
+			for _, w := range nodeWaits {
+				state := "within"
+				if w.late {
+					state, severity = "past", "warning"
+				}
+				parts = append(parts, fmt.Sprintf("%s (waiting %s, %s the %s startup window)", w.volume, w.waited.Round(time.Second), state, window))
+			}
+			message += "; placed volumes waiting for their grant: " + strings.Join(parts, ", ")
 		}
 		cluster.Nodes[i].Conditions = append(cluster.Nodes[i].Conditions, ops.ObservationCondition{
 			Type: "FormatLevel", Status: "AwaitingReport", Reason: "awaiting_first_report", Severity: severity, Message: message,
