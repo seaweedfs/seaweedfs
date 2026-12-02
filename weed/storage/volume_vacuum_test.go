@@ -19,6 +19,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle_map"
 	"github.com/seaweedfs/seaweedfs/weed/storage/super_block"
 	"github.com/seaweedfs/seaweedfs/weed/storage/types"
+	"github.com/seaweedfs/seaweedfs/weed/storage/volume_info"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
@@ -1178,6 +1179,161 @@ func TestCommitCompactReadOnlyDropsTmpNeedleMap(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// A vacuum erases deleted needles and their delete markers. What it records is
+// the largest id among everything the index held, the erased ones included:
+// volume.check.disk takes a needle with a larger id that the volume lacks for
+// one never written to it.
+func TestVacuumRecordsLargestNeedleIdItCouldHaveErased(t *testing.T) {
+	for _, kind := range []NeedleMapKind{NeedleMapInMemory, NeedleMapLevelDb} {
+		t.Run(fmt.Sprint(kind), func(t *testing.T) {
+			dir := t.TempDir()
+			v, err := NewVolume(dir, dir, "", 1, kind, &super_block.ReplicaPlacement{}, &needle.TTL{}, 0, needle.GetCurrentVersion(), 0, 0)
+			if err != nil {
+				t.Fatalf("volume creation: %v", err)
+			}
+			write := func(ids ...uint64) {
+				t.Helper()
+				for _, id := range ids {
+					if _, _, _, err := v.writeNeedle2(newRandomNeedle(id), true, false, false); err != nil {
+						t.Fatalf("write %d: %v", id, err)
+					}
+				}
+			}
+			remove := func(ids ...uint64) {
+				t.Helper()
+				for _, id := range ids {
+					if _, err := v.deleteNeedle2(newEmptyNeedle(id), false); err != nil {
+						t.Fatalf("delete %d: %v", id, err)
+					}
+				}
+			}
+			vacuum := func() {
+				t.Helper()
+				if err := v.CompactByIndex(nil); err != nil {
+					t.Fatalf("compact: %v", err)
+				}
+				if err := v.CommitCompact(); err != nil {
+					t.Fatalf("commit compact: %v", err)
+				}
+			}
+			recorded := func(want uint64, when string) {
+				t.Helper()
+				revision := uint32(v.SuperBlock.CompactionRevision)
+				if got := v.volumeInfo.VacuumedMaxFileKey; got != want {
+					t.Fatalf("%s: recorded id %d, want %d", when, got, want)
+				}
+				if got := v.volumeInfo.VacuumedCompactionRevision; got != revision {
+					t.Fatalf("%s: recorded for revision %d, the volume is at %d", when, got, revision)
+				}
+				onDisk, _, _, err := volume_info.MaybeLoadVolumeInfo(v.FileName(".vif"))
+				if err != nil {
+					t.Fatalf("%s: read .vif: %v", when, err)
+				}
+				if onDisk.VacuumedMaxFileKey != want || onDisk.VacuumedCompactionRevision != revision {
+					t.Fatalf("%s: the .vif records id %d at revision %d, want %d at %d", when, onDisk.VacuumedMaxFileKey, onDisk.VacuumedCompactionRevision, want, revision)
+				}
+			}
+
+			recorded(0, "before any vacuum")
+
+			// the three largest ids are deleted: the vacuum erases every trace
+			// of them, and the largest id left in the index is 7
+			write(1, 2, 3, 4, 5, 6, 7, 8, 9, 10)
+			remove(8, 9, 10)
+			vacuum()
+			for id := uint64(8); id <= 10; id++ {
+				if nv, found := v.nm.Get(types.Uint64ToNeedleId(id)); found {
+					t.Fatalf("id %d still has an index entry after the vacuum: %+v", id, nv)
+				}
+			}
+			recorded(10, "after the first vacuum")
+
+			write(11, 12)
+			remove(12)
+			vacuum()
+			recorded(12, "after the second vacuum")
+
+			// a vacuum that finds only smaller ids keeps the record
+			remove(11)
+			vacuum()
+			recorded(12, "after a vacuum of smaller ids")
+
+			v.Close()
+			v, err = NewVolume(dir, dir, "", 1, kind, nil, nil, 0, needle.GetCurrentVersion(), 0, 0)
+			if err != nil {
+				t.Fatalf("reload: %v", err)
+			}
+			defer v.Close()
+			recorded(12, "after a reload")
+		})
+	}
+}
+
+// A vacuum by a volume server that does not keep the record (an older one, or
+// one that lacks it) may erase larger ids than the record names, and leaves the
+// .vif as it was. The record names the revision it was written for, so it is
+// no longer trusted, and no later vacuum takes it up again.
+func TestVacuumOfVolumeWithUnrecordedVacuumsRecordsNothing(t *testing.T) {
+	dir := t.TempDir()
+	v, err := NewVolume(dir, dir, "", 1, NeedleMapInMemory, &super_block.ReplicaPlacement{}, &needle.TTL{}, 0, needle.GetCurrentVersion(), 0, 0)
+	if err != nil {
+		t.Fatalf("volume creation: %v", err)
+	}
+	defer func() { v.Close() }()
+	vacuum := func() {
+		t.Helper()
+		if err := v.CompactByIndex(nil); err != nil {
+			t.Fatalf("compact: %v", err)
+		}
+		if err := v.CommitCompact(); err != nil {
+			t.Fatalf("commit compact: %v", err)
+		}
+	}
+	for id := uint64(1); id <= 9; id++ {
+		if _, _, _, err := v.writeNeedle2(newRandomNeedle(id), true, false, false); err != nil {
+			t.Fatalf("write %d: %v", id, err)
+		}
+	}
+	vacuum()
+	if v.volumeInfo.VacuumedMaxFileKey != 9 || v.volumeInfo.VacuumedCompactionRevision != 1 {
+		t.Fatalf("first vacuum recorded id %d at revision %d, want 9 at 1", v.volumeInfo.VacuumedMaxFileKey, v.volumeInfo.VacuumedCompactionRevision)
+	}
+	staleVif, err := os.ReadFile(v.FileName(".vif"))
+	if err != nil {
+		t.Fatalf("read .vif: %v", err)
+	}
+
+	// id 10 is written and deleted, and a vacuum that keeps no record erases it
+	if _, _, _, err := v.writeNeedle2(newRandomNeedle(10), true, false, false); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	if _, err := v.deleteNeedle2(newEmptyNeedle(10), false); err != nil {
+		t.Fatalf("delete: %v", err)
+	}
+	vacuum()
+	if err := os.WriteFile(v.FileName(".vif"), staleVif, 0644); err != nil {
+		t.Fatalf("restore .vif: %v", err)
+	}
+	v.Close()
+	if v, err = NewVolume(dir, dir, "", 1, NeedleMapInMemory, nil, nil, 0, needle.GetCurrentVersion(), 0, 0); err != nil {
+		t.Fatalf("reload: %v", err)
+	}
+	if got := v.SuperBlock.CompactionRevision; got != 2 {
+		t.Fatalf("revision %d after two vacuums", got)
+	}
+	if _, ok := v.vacuumedMaxFileKey(); ok {
+		t.Fatalf("the record of revision 1 is trusted at revision 2: id 10 could come back")
+	}
+
+	if _, err := v.deleteNeedle2(newEmptyNeedle(8), false); err != nil {
+		t.Fatalf("delete: %v", err)
+	}
+	vacuum()
+	if got := v.volumeInfo.VacuumedCompactionRevision; got == uint32(v.SuperBlock.CompactionRevision) {
+		t.Fatalf("a vacuum took up a record broken by an unrecorded vacuum: revision %d", got)
 	}
 }
 
