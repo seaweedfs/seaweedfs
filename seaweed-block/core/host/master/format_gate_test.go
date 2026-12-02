@@ -851,16 +851,26 @@ func TestTheLastReadLevelIsKeptInOrderAndFailsClosed(t *testing.T) {
 		return *rec.ReadsLevel, true
 	}
 
-	// Ordering: the level-1 write is held; a level-0 report comes meanwhile.
-	release := nodes.HoldWritesForTest()
+	// Ordering: the level-1 write is held inside its persist (a barrier says
+	// so); a level-0 report comes meanwhile and is kept after it.
+	entered, gate := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	nodes.SetPersistHookForTest(func() error {
+		once.Do(func() { close(entered); <-gate })
+		return nil
+	})
 	r.m.reads.note("node-b", "", "p1", 1)
 	first := make(chan error, 1)
 	go func() { first <- r.m.recordReadsLevel("node-b") }()
-	time.Sleep(50 * time.Millisecond) // the first keeper is inside its held write
+	select {
+	case <-entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the first keeper never reached its write")
+	}
 	r.m.reads.note("node-b", "", "p1", 0)
 	second := make(chan error, 1)
 	go func() { second <- r.m.recordReadsLevel("node-b") }()
-	release()
+	close(gate)
 	for _, ch := range []chan error{first, second} {
 		select {
 		case err := <-ch:
@@ -871,6 +881,7 @@ func TestTheLastReadLevelIsKeptInOrderAndFailsClosed(t *testing.T) {
 			t.Fatal("a keeper did not return")
 		}
 	}
+	nodes.SetPersistHookForTest(nil)
 	if l, ok := level(); !ok || l != 0 {
 		t.Fatalf("node record level %d (%v) after reports 1 then 0, want 0", l, ok)
 	}

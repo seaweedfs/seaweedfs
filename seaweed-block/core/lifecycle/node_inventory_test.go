@@ -1,6 +1,7 @@
 package lifecycle
 
 import (
+	"errors"
 	"reflect"
 	"testing"
 	"time"
@@ -172,5 +173,70 @@ func TestNodeInventoryStore_RemoveNodeIsIdempotent(t *testing.T) {
 	}
 	if _, ok := s.GetNode("node-a"); ok {
 		t.Fatal("removed node still present")
+	}
+}
+
+// A ReadsLevel write that fails after its rename (the directory sync) may
+// leave the new level in the file while the in-memory record keeps the old
+// one. The next write of the old level must not be skipped as unchanged:
+// after it, a reopened store reads the old level, not the failed write's.
+func TestRecordReadsLevelRewritesAfterAFailedWrite(t *testing.T) {
+	failSync := false
+	hooks := &durableRecordHooks{dirSync: func(string) error {
+		if failSync {
+			return errors.New("injected directory sync failure")
+		}
+		return nil
+	}}
+	durableRecordHooksForTest.Store(hooks)
+	defer durableRecordHooksForTest.Store(nil)
+	dir := t.TempDir()
+	s, err := OpenNodeInventoryStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.RegisterNode(NodeRegistration{ServerID: "node-b", DataAddr: "127.0.0.1:1", CtrlAddr: "127.0.0.1:2"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.RecordReadsLevel("node-b", 0); err != nil {
+		t.Fatal(err)
+	}
+	failSync = true
+	if _, err := s.RecordReadsLevel("node-b", 1); err == nil {
+		t.Fatal("a write whose directory sync failed succeeded")
+	}
+	failSync = false
+	if _, err := s.RecordReadsLevel("node-b", 0); err != nil {
+		t.Fatalf("rewriting the level after the failed write: %v", err)
+	}
+	r, err := OpenNodeInventoryStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec, ok := r.GetNode("node-b")
+	if !ok || rec.ReadsLevel == nil || *rec.ReadsLevel != 0 {
+		t.Fatalf("reopened record %+v: want ReadsLevel 0 (the failed write's 1 overwritten)", rec)
+	}
+}
+
+// RegisterNode never shares the caller's ReadsLevel pointer, in or out.
+func TestRegisterNodeDoesNotAliasReadsLevel(t *testing.T) {
+	durableRecordHooksForTest.Store(&durableRecordHooks{dirSync: func(string) error { return nil }})
+	defer durableRecordHooksForTest.Store(nil)
+	s, err := OpenNodeInventoryStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	one := uint32(1)
+	in := NodeRegistration{ServerID: "node-b", DataAddr: "127.0.0.1:1", CtrlAddr: "127.0.0.1:2", ReadsLevel: &one}
+	out, err := s.RegisterNode(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	one = 0
+	*out.ReadsLevel = 7
+	rec, _ := s.GetNode("node-b")
+	if rec.ReadsLevel == nil || *rec.ReadsLevel != 1 {
+		t.Fatalf("stored ReadsLevel changed through the caller's pointers: %+v", rec)
 	}
 }

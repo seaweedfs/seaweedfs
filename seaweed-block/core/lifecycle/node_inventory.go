@@ -73,6 +73,10 @@ type NodeInventoryStore struct {
 	records   map[string]NodeRegistration
 	published sync.Map     // committed NodeRegistration values; holder host checks never take mu (INV-WS-RENEW-NONBLOCKING-001)
 	failWrite func() error // tests: a non-nil error fails the next record write
+	// unsure: servers whose last ReadsLevel write failed, so the file may
+	// hold a value the in-memory record does not; their next write is never
+	// skipped as unchanged.
+	unsure map[string]bool
 }
 
 // SetPersistHookForTest installs (nil clears) a callback that each later
@@ -146,6 +150,7 @@ func (s *NodeInventoryStore) RegisterNode(reg NodeRegistration) (NodeRegistratio
 	if err := validateNodeRegistration(reg); err != nil {
 		return NodeRegistration{}, err
 	}
+	reg = copyNodeRegistration(reg) // the record never shares the caller's pointers
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if reg.SeenAt.IsZero() {
@@ -163,7 +168,7 @@ func (s *NodeInventoryStore) RegisterNode(reg NodeRegistration) (NodeRegistratio
 	}
 	s.records[reg.ServerID] = reg
 	s.published.Store(reg.ServerID, copyNodeRegistration(reg)) // committed: the file is in place
-	return reg, nil
+	return copyNodeRegistration(reg), nil
 }
 
 // RecordReadsLevel keeps level as serverID's last reported read level, on a
@@ -173,15 +178,26 @@ func (s *NodeInventoryStore) RecordReadsLevel(serverID string, level uint32) (ch
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	rec, ok := s.records[serverID]
-	if !ok || (rec.ReadsLevel != nil && *rec.ReadsLevel == level) {
+	if !ok {
+		return false, nil
+	}
+	// A failed write may have renamed its file before failing (the directory
+	// sync): the file may then hold another level. Write again, even an
+	// unchanged level, until a write succeeds.
+	if !s.unsure[serverID] && rec.ReadsLevel != nil && *rec.ReadsLevel == level {
 		return false, nil
 	}
 	rec = copyNodeRegistration(rec)
 	l := level
 	rec.ReadsLevel = &l
 	if err := s.putLocked(rec); err != nil {
+		if s.unsure == nil {
+			s.unsure = map[string]bool{}
+		}
+		s.unsure[serverID] = true
 		return false, err
 	}
+	delete(s.unsure, serverID)
 	s.records[serverID] = rec
 	s.published.Store(serverID, copyNodeRegistration(rec)) // committed: the file is in place
 	return true, nil
