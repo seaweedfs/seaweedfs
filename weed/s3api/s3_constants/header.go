@@ -71,6 +71,11 @@ const (
 	AmzMpPartsCount                  = "x-amz-mp-parts-count"
 	AmzMultipartUploadStatus         = "x-amz-multipart-upload-status"
 
+	// GET/HEAD of a symlink made through a mount: its target, URL-escaped,
+	// as lowercase user metadata, and a Content-Type of inode/symlink.
+	AmzMetaSymlinkTarget = "x-amz-meta-seaweedfs-symlink-target"
+	SymlinkContentType   = "inode/symlink"
+
 	// S3 ACL headers
 	AmzCannedAcl      = "X-Amz-Acl"
 	AmzAclFullControl = "X-Amz-Grant-Full-Control"
