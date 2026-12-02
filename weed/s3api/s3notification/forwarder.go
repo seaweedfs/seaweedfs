@@ -831,6 +831,8 @@ func (tf *targetForwarder) lookUp(ctx context.Context) (current, retired []*forw
 // sealed yet. Its records precede the new ranges' records of the same keys, so
 // while one is unsettled the new ranges wait. A range that answers a read with
 // nothing left past that offset, sealed and empty or already delivered, is settled.
+// A check that fails partway still keeps the ranges it found settled, so the
+// next one goes on from there.
 func (tf *targetForwarder) unsettledRanges(ctx context.Context, current, retired []*forwardPartition, settled map[string]bool) ([]string, error) {
 	var ringSize int32
 	offered := map[string]bool{}
@@ -841,12 +843,9 @@ func (tf *targetForwarder) unsettledRanges(ctx context.Context, current, retired
 	listCtx, cancel := context.WithTimeout(ctx, forwardRPCTimeout)
 	defer cancel()
 	// only the ranges not offered and not yet settled have their positions read
-	stored, err := tf.f.positions.ListConsumerGroupPositions(listCtx, tf.topic, ForwarderGroup, func(dir string) bool {
+	stored, listErr := tf.f.positions.ListConsumerGroupPositions(listCtx, tf.topic, ForwarderGroup, func(dir string) bool {
 		return offered[dir] || settled[dir]
 	})
-	if err != nil {
-		return nil, err
-	}
 	var unsettled []string
 	for dir, position := range stored {
 		partition, ok := partitionOfDir(dir, ringSize)
@@ -866,6 +865,10 @@ func (tf *targetForwarder) unsettledRanges(ctx context.Context, current, retired
 			continue
 		}
 		unsettled = append(unsettled, dir)
+	}
+	if listErr != nil {
+		// the ranges not read yet may be unsettled
+		return nil, listErr
 	}
 	slices.Sort(unsettled)
 	return unsettled, nil

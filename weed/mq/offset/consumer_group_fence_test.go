@@ -32,6 +32,8 @@ type conditionalFiler struct {
 	beforeWrite func()
 	// looked counts the lookups of each path
 	looked map[string]int
+	// failLookups fails the lookups of these paths, as a filer that cannot read them
+	failLookups map[string]bool
 }
 
 func (f *conditionalFiler) LookupDirectoryEntry(ctx context.Context, req *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
@@ -41,6 +43,9 @@ func (f *conditionalFiler) LookupDirectoryEntry(ctx context.Context, req *filer_
 		f.looked = map[string]int{}
 	}
 	f.looked[req.Directory+"/"+req.Name]++
+	if f.failLookups[req.Directory+"/"+req.Name] {
+		return nil, status.Error(codes.Unavailable, "store unavailable")
+	}
 	entry, ok := f.entries[req.Directory+"/"+req.Name]
 	if !ok {
 		return nil, status.Error(codes.NotFound, filer_pb.ErrNotFound.Error())
@@ -154,6 +159,32 @@ func TestListConsumerGroupPositionsAcrossGenerations(t *testing.T) {
 	none, listed := positions[topic.PartitionDir(fenceTopic, untouched)]
 	if len(positions) != 3 || value(fencePartition) != 10 || value(later) != 20 || !listed || none != nil {
 		t.Fatalf("listed %v", positions)
+	}
+}
+
+// A listing whose read of one position fails still returns the positions it
+// read, so a caller retrying need not read them again.
+func TestListConsumerGroupPositionsReturnsWhatItReadOnAFailure(t *testing.T) {
+	f, s := newFencedStorage(t)
+	var dirs []string
+	for generation := int64(1); generation <= 3; generation++ {
+		p := topic.Partition{RingSize: 4096, RangeStart: 0, RangeStop: 4096, UnixTimeNs: generation * 1_000_000_000}
+		if err := s.SaveConsumerGroupPosition(context.Background(), fenceTopic, p, "forwarder", &ConsumerGroupPosition{Type: "offset", Value: generation}); err != nil {
+			t.Fatal(err)
+		}
+		dirs = append(dirs, topic.PartitionDir(fenceTopic, p))
+	}
+	f.mu.Lock()
+	f.failLookups = map[string]bool{dirs[1] + "/consumers/forwarder.offset": true}
+	f.mu.Unlock()
+
+	positions, err := s.ListConsumerGroupPositions(context.Background(), fenceTopic, "forwarder", nil)
+	if err == nil {
+		t.Fatal("listing with an unreadable position succeeded")
+	}
+	first, third := positions[dirs[0]], positions[dirs[2]]
+	if _, failed := positions[dirs[1]]; len(positions) != 2 || failed || first == nil || first.Value != 1 || third == nil || third.Value != 3 {
+		t.Fatalf("listed %v, want the two positions that could be read", positions)
 	}
 }
 

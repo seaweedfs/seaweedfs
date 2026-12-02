@@ -251,6 +251,8 @@ func (f *FilerConsumerGroupOffsetStorage) LoadConsumerGroupPosition(ctx context.
 // ListConsumerGroupPositions lists every partition directory of every generation
 // of t but those skip reports, with consumerGroup's position in it, nil where
 // the group stored none. Only the directories listed have their position read.
+// When a read fails, as on ctx ending, it returns the positions read along with
+// the error, so a caller retrying can skip those next time.
 func (f *FilerConsumerGroupOffsetStorage) ListConsumerGroupPositions(ctx context.Context, t topic.Topic, consumerGroup string, skip func(dir string) bool) (map[string]*ConsumerGroupPosition, error) {
 	var partitions []topic.Partition
 	err := f.filerClientAccessor.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
@@ -287,7 +289,7 @@ func (f *FilerConsumerGroupOffsetStorage) ListConsumerGroupPositions(ctx context
 	}
 	var mu sync.Mutex
 	positions := map[string]*ConsumerGroupPosition{}
-	loads, ctx := errgroup.WithContext(ctx)
+	var loads errgroup.Group
 	loads.SetLimit(listPositionLoads)
 	for _, p := range partitions {
 		dir := topic.PartitionDir(t, p)
@@ -308,10 +310,8 @@ func (f *FilerConsumerGroupOffsetStorage) ListConsumerGroupPositions(ctx context
 			return nil
 		})
 	}
-	if err := loads.Wait(); err != nil {
-		return nil, err
-	}
-	return positions, nil
+	err = loads.Wait()
+	return positions, err
 }
 
 // listPositionLoads bounds the position reads a listing has in flight.

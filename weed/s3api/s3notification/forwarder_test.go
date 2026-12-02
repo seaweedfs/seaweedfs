@@ -228,6 +228,8 @@ type memoryPositions struct {
 	afterLoad func()
 	// lostSaves is how many more saves are applied but answered with an error, as a lost reply
 	lostSaves int
+	// loadLimit, when set, is how many positions a listing reads before it runs out of time
+	loadLimit int
 }
 
 func newMemoryPositions() *memoryPositions {
@@ -288,6 +290,9 @@ func (m *memoryPositions) ListConsumerGroupPositions(ctx context.Context, t topi
 	for key, p := range m.partitions {
 		if skip != nil && skip(topic.PartitionDir(t, p)) {
 			continue
+		}
+		if m.loadLimit > 0 && len(positions) == m.loadLimit {
+			return positions, fmt.Errorf("listing ran out of time: %w", context.DeadlineExceeded)
 		}
 		positions[topic.PartitionDir(t, p)] = nil
 		if position, ok := m.positions[key]; ok {
@@ -915,6 +920,43 @@ func TestAFailedListingAloneHoldsEveryRange(t *testing.T) {
 	s.positions.failLists = 0
 	s.positions.mu.Unlock()
 	waitForRecords(t, s.hook, []string{"r1", "c1"})
+}
+
+// A history too long to check within one listing's time is checked over several:
+// each keeps the ranges it found settled, the next reads only the rest, and the
+// current ranges start once all are checked.
+func TestALongHistoryIsCheckedAcrossListings(t *testing.T) {
+	s := newForwarderSetup(t)
+	var historical []int64
+	for i := int64(1); i <= 10; i++ {
+		version := i * 1_000_000_000
+		s.broker.repartition(version, 2)
+		s.positions.addDirs(version, 2)
+		historical = append(historical, version)
+	}
+	s.broker.repartition(20_000_000_123, 4)
+	s.broker.appendRecords("a")
+	s.positions.mu.Lock()
+	s.positions.loadLimit = 6
+	s.positions.mu.Unlock()
+
+	s.forwarder(t, "gw1").Sync(s.registry(t, "long"))
+	waitForRecords(t, s.hook, []string{"a"})
+
+	s.positions.mu.Lock()
+	defer s.positions.mu.Unlock()
+	loads := map[string]int{}
+	for _, dir := range s.positions.listed {
+		loads[dir]++
+	}
+	long := topic.NewTopic(TopicNamespace, topicPrefix+"long")
+	for _, version := range historical {
+		for _, p := range generationPartitions(version, 2) {
+			if n := loads[topic.PartitionDir(long, topic.FromPbPartition(p))]; n != 1 {
+				t.Errorf("range %v read %d times, want once", p, n)
+			}
+		}
+	}
 }
 
 // While the stored offsets cannot be listed, an older generation may still be
