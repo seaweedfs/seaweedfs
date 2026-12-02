@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"hash"
 	"io"
+	"path"
 	"regexp"
 	"strings"
 
@@ -51,6 +52,27 @@ func trimCommand(command string) string {
 		command = command[:len(command)-1]
 	}
 	return command
+}
+
+// operandPath makes a command's path operand absolute in the user's view,
+// where a relative name is relative to the home ("/"), as an SFTP client sees
+// it; toAbsolutePath expects such a path
+func operandPath(p string) string {
+	return path.Join("/", p)
+}
+
+// ctxWriter fails writes once ctx is done, so a hash of a large sparse file
+// stops writing zeros when the connection ends
+type ctxWriter struct {
+	ctx context.Context
+	w   io.Writer
+}
+
+func (c ctxWriter) Write(p []byte) (int, error) {
+	if err := c.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return c.w.Write(p)
 }
 
 type execRequest struct {
@@ -119,7 +141,7 @@ func (fs *SftpServer) hashsum(ctx context.Context, out io.Writer, kind, userPath
 }
 
 func (fs *SftpServer) fileHash(ctx context.Context, kind, userPath string) (string, error) {
-	absPath, err := fs.toAbsolutePath(userPath)
+	absPath, err := fs.toAbsolutePath(operandPath(userPath))
 	if err != nil {
 		return "", err
 	}
@@ -140,7 +162,7 @@ func (fs *SftpServer) fileHash(ctx context.Context, kind, userPath string) (stri
 		return hex.EncodeToString(entry.Attributes.Md5), nil
 	}
 	h := newHash(kind)
-	if err := fs.writeContent(ctx, absPath, entry, h); err != nil {
+	if err := fs.writeContent(ctx, absPath, entry, ctxWriter{ctx, h}); err != nil {
 		return "", err
 	}
 	return hex.EncodeToString(h.Sum(nil)), nil
@@ -152,7 +174,7 @@ func (fs *SftpServer) df(ctx context.Context, out io.Writer, userPath string) er
 	if userPath == "" {
 		userPath = "/"
 	}
-	absPath, err := fs.toAbsolutePath(userPath)
+	absPath, err := fs.toAbsolutePath(operandPath(userPath))
 	if err == nil {
 		_, err = fs.getEntry(absPath)
 	}

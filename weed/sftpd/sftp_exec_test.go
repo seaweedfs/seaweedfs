@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/md5"
 	"crypto/sha1"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"net"
@@ -13,6 +14,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/pkg/sftp"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/sftpd/user"
@@ -80,6 +82,7 @@ func TestExecCommands(t *testing.T) {
 		{"md5sum /sum", "abcd  /sum\n"},
 		{"md5sum a\\ \n", "9dd4e461268c8034f5c8564e155c67a6  a \n"},
 		{"md5sum a\\  ", "9dd4e461268c8034f5c8564e155c67a6  a \n"},
+		{"df -k ../..", "Filesystem     1K-blocks      Used Available Use% Mounted on\nseaweedfs 4194304 1048576 3145728 25% /\n"}, // stays in the home, as over SFTP
 		{"df -k dir", "Filesystem     1K-blocks      Used Available Use% Mounted on\nseaweedfs 4194304 1048576 3145728 25% /\n"},
 		{"df -k /", "Filesystem     1K-blocks      Used Available Use% Mounted on\nseaweedfs 4194304 1048576 3145728 25% /\n"},
 	} {
@@ -103,7 +106,6 @@ func TestExecCommandsRefused(t *testing.T) {
 		"md5sum /missing":         "a missing file",
 		"cat /a\\ b":              "an unsupported command",
 		"md5sum /a\\ b; rm -rf /": "a path that does not exist (no shell)",
-		"df ../../":               "a path outside the home",
 		"df -k /missing":          "a missing path",
 	} {
 		var out bytes.Buffer
@@ -135,6 +137,14 @@ func TestFileHashIncludesSparseGaps(t *testing.T) {
 		"/home/holes.bin":  chunkedEntry(10),
 	})
 	fs.user.Permissions = map[string][]string{"/": {"read"}}
+	// a relative operand is relative to the user's home, here "/"
+	var out bytes.Buffer
+	if err := fs.execCommand(context.Background(), &out, "sha1sum home/holes.bin"); err != nil || !strings.HasPrefix(out.String(), "9694c4ebd673a5e2fd26e4b2e64f92e914ebd95f  ") {
+		t.Errorf("relative sha1sum = %q, %v", out.String(), err)
+	}
+	if err := fs.execCommand(context.Background(), &out, "df -k missing"); err == nil {
+		t.Error("df of a missing relative path succeeded")
+	}
 	sparse := append(append(append(append([]byte{}, chunkA...), make([]byte, 80)...), chunkB...), make([]byte, 20)...)
 	for path, content := range map[string][]byte{"/home/sparse.bin": sparse, "/home/holes.bin": make([]byte, 10)} {
 		md5Want, sha1Want := md5.Sum(content), sha1.Sum(content)
@@ -153,12 +163,37 @@ func TestFileHashIncludesSparseGaps(t *testing.T) {
 // Once the connection is gone, a hash stops instead of reading on.
 func TestFileHashStopsWhenCanceled(t *testing.T) {
 	fs := newCopyTestServer(t, "127.0.0.1:1", map[string]*filer_pb.Entry{
-		"/home/big.bin": chunkedEntry(10, fileChunk("3,01", 0, 10)),
+		"/home/big.bin":   chunkedEntry(10, fileChunk("3,01", 0, 10)),
+		"/home/holes.bin": chunkedEntry(1 << 40),
 	})
 	fs.user.Permissions = map[string][]string{"/": {"read"}}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if _, err := fs.fileHash(ctx, "sha1", "/home/big.bin"); !errors.Is(err, context.Canceled) {
-		t.Fatalf("hash with a canceled context: err = %v, want context.Canceled", err)
+	for _, p := range []string{"/home/big.bin", "/home/holes.bin"} {
+		if _, err := fs.fileHash(ctx, "sha1", p); !errors.Is(err, context.Canceled) {
+			t.Fatalf("hash of %s with a canceled context: err = %v, want context.Canceled", p, err)
+		}
+	}
+}
+
+// A size change through SFTP drops the stored MD5, which md5sum would report;
+// other attribute changes keep it.
+func TestSetstatSizeClearsMd5(t *testing.T) {
+	sum := []byte{0xab, 0xcd}
+	fs, fake := newLockTestServer(t, map[string]*filer_pb.Entry{
+		"/buckets/b":   {Name: "b", IsDirectory: true},
+		"/buckets/b/f": {Name: "f", Attributes: &filer_pb.FuseAttributes{FileSize: 1, Md5: sum}},
+	})
+	for size, keep := range map[uint64]bool{2: false, 1: true} {
+		req := sftp.NewRequest("Setstat", "/b/f")
+		req.Flags = 1 // SSH_FILEXFER_ATTR_SIZE
+		req.Attrs = binary.BigEndian.AppendUint64(nil, size)
+		if err := fs.setFileStatWithRequest("/buckets/b/f", req); err != nil {
+			t.Fatalf("setstat size %d: %v", size, err)
+		}
+		got := fake.lastUpdate.Entry.Attributes
+		if got.FileSize != size || (len(got.Md5) > 0) != keep {
+			t.Errorf("setstat size %d: FileSize=%d Md5=%x, want Md5 kept=%v", size, got.FileSize, got.Md5, keep)
+		}
 	}
 }

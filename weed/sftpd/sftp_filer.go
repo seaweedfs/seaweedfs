@@ -481,7 +481,11 @@ func (fs *SftpServer) setFileStatWithRequest(absPath string, r *sftp.Request) er
 		entry.Attributes.Mtime = int64(r.Attributes().Mtime)
 	}
 	if r.AttrFlags().Size {
-		entry.Attributes.FileSize = uint64(r.Attributes().Size)
+		if size := uint64(r.Attributes().Size); size != entry.Attributes.FileSize {
+			entry.Attributes.FileSize = size
+			// the stored MD5 described the old content
+			entry.Attributes.Md5 = nil
+		}
 	}
 	return fs.updateEntry(dir, entry)
 }
