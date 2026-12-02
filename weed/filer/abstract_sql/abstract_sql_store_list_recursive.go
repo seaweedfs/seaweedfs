@@ -40,9 +40,16 @@ func (store *AbstractSqlStore) ListRecursivePrefixedEntries(ctx context.Context,
 
 	from := strings.TrimSuffix(string(shortPath), "/") + "/" + prefix
 	to, _ := prefixEnd(from)
-	after := ""
-	if startPath != "" {
-		after = strings.TrimPrefix(string(startPath), base)
+	after := string(startPath)
+	if base != "" {
+		switch {
+		case strings.HasPrefix(after, base+"/"):
+			after = after[len(base):]
+		case after < base+"/":
+			after = ""
+		default:
+			return "", nil
+		}
 	}
 	sqlText, args := gen.GetSqlListRecursive(table, after, from, to, limit)
 	rows, err := db.QueryContext(ctx, sqlText, args...)
