@@ -867,8 +867,9 @@ func TestChunkReadAtBoundaryReadKeepsALaterReadsPosition(t *testing.T) {
 			defer rc.destroy()
 			var mu sync.Mutex
 			fetches := map[string]int{}
-			var once sync.Once
+			var once, releaseOnce sync.Once
 			started, release := make(chan struct{}), make(chan struct{})
+			defer releaseOnce.Do(func() { close(release) })
 			rc.fetchChunkDataFn = func(_ context.Context, buffer []byte, _ []string, _ []byte, _ bool, _ bool, _ int64, fileId string, _ util_http.RefreshUrlsFunc) (int, error) {
 				mu.Lock()
 				fetches[fileId]++
@@ -894,7 +895,7 @@ func TestChunkReadAtBoundaryReadKeepsALaterReadsPosition(t *testing.T) {
 			if _, err := reader.ReadAt(make([]byte, 16<<10), base+2*chunkSize); err != nil {
 				t.Fatal(err)
 			}
-			close(release)
+			releaseOnce.Do(func() { close(release) })
 			if err := <-boundary; err != nil {
 				t.Fatal(err)
 			}
@@ -1063,6 +1064,8 @@ func TestChunkReadAtBoundaryReadDoesNotWaitForTheChunkItLeaves(t *testing.T) {
 	rc := newStreamTestReaderCache(newMockChunkCacheForReaderCache())
 	defer rc.destroy()
 	gate := make(chan struct{})
+	var gateOnce sync.Once
+	defer gateOnce.Do(func() { close(gate) })
 	chunk1Started := make(chan struct{})
 	rc.fetchChunkDataFn = func(_ context.Context, buffer []byte, _ []string, _ []byte, _ bool, _ bool, _ int64, fileId string, _ util_http.RefreshUrlsFunc) (int, error) {
 		switch fileId {
@@ -1089,8 +1092,15 @@ func TestChunkReadAtBoundaryReadDoesNotWaitForTheChunkItLeaves(t *testing.T) {
 		_, err := reader.ReadAt(make([]byte, 8<<10), base)
 		head <- err
 	}()
-	for !reader.stream.in("chunk0") {
-		time.Sleep(time.Millisecond)
+	for deadline := time.Now().Add(5 * time.Second); !reader.stream.in("chunk0"); time.Sleep(time.Millisecond) {
+		select {
+		case err := <-head:
+			t.Fatalf("the head read finished before the stream entered chunk0: %v", err)
+		default:
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the stream never entered chunk0")
+		}
 	}
 	boundary := make(chan error, 1)
 	go func() {
@@ -1102,7 +1112,7 @@ func TestChunkReadAtBoundaryReadDoesNotWaitForTheChunkItLeaves(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Error("chunk1 was not fetched while chunk0 was still downloading")
 	}
-	close(gate)
+	gateOnce.Do(func() { close(gate) })
 	for _, done := range []chan error{head, boundary} {
 		if err := <-done; err != nil {
 			t.Fatal(err)
