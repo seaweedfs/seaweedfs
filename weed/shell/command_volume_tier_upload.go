@@ -184,9 +184,12 @@ func doVolumeTierUpload(commandEnv *CommandEnv, writer io.Writer, collectionPatt
 	// copy the .dat file to remote tier
 	err = uploadDatToRemoteTier(commandEnv.option.GrpcDialOption, writer, vid, collection, existingLocations[0].ServerAddress(), dest, keepLocalDatFile, concurrency)
 	if err != nil {
-		// Nothing was detached from local disk yet, so every replica still
-		// holds a complete copy: reopen them all for writes.
-		restoreTierUploadReplicasWritable(commandEnv, vid, existingLocations, readOnly)
+		// A stream that broke after the attach leaves the source serving the
+		// remote copy; keep the other replicas frozen so a rerun finishes
+		// from it instead of letting them take writes the copy lacks.
+		if !tierUploadSourceAttached(commandEnv, vid, existingLocations[0].ServerAddress()) {
+			restoreTierUploadReplicasWritable(commandEnv, vid, existingLocations, readOnly)
+		}
 		return fmt.Errorf("copy dat file for volume %d on %s to %s: %v", vid, existingLocations[0].Url, dest, err)
 	}
 
@@ -238,6 +241,26 @@ func restoreTierUploadReplicasWritable(commandEnv *CommandEnv, volumeId needle.V
 		}
 		cancel()
 	}
+}
+
+// tierUploadSourceAttached reports whether the source already serves the
+// volume from a remote copy. An unanswered check counts as attached.
+func tierUploadSourceAttached(commandEnv *CommandEnv, volumeId needle.VolumeId, source pb.ServerAddress) bool {
+	attached := true
+	err := operation.WithVolumeServerClient(false, source, commandEnv.option.GrpcDialOption, func(client volume_server_pb.VolumeServerClient) error {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		resp, err := client.ReadVolumeFileStatus(ctx, &volume_server_pb.ReadVolumeFileStatusRequest{VolumeId: uint32(volumeId)})
+		if err != nil {
+			return err
+		}
+		attached = len(resp.GetVolumeInfo().GetFiles()) > 0
+		return nil
+	})
+	if err != nil {
+		glog.Errorf("check volume %d remote copy on %s: %v", volumeId, source, err)
+	}
+	return attached
 }
 
 // collectVolumeTierUploadLocations lists the replica locations of a volume,
