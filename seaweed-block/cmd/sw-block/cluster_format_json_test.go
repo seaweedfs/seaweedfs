@@ -222,3 +222,31 @@ func TestClusterRetireHostTypedAnswer(t *testing.T) {
 		})
 	}
 }
+
+// failingWriter refuses every write: a stdout the JSON answer cannot reach.
+type failingWriter struct{}
+
+func (failingWriter) Write([]byte) (int, error) { return 0, errors.New("stdout closed") }
+
+// A --json answer that cannot be written fails the command: a script that
+// reads it must not see a successful exit without an answer.
+func TestClusterJSONOutputFailureFailsTheCommand(t *testing.T) {
+	f := &fakeClusterMaster{
+		finalize: func(*control.FinalizeFormatRequest) (*control.FinalizeFormatResponse, error) {
+			return &control.FinalizeFormatResponse{FormatLevel: 1}, nil
+		},
+		retire: func(r *control.RetireHostRequest) (*control.RetireHostResponse, error) {
+			return &control.RetireHostResponse{ServerId: r.GetServerId()}, nil
+		},
+	}
+	withClusterMaster(t, f)
+	for _, args := range [][]string{
+		{"cluster", "finalize-format", "--master", "m:1", "--json"},
+		{"cluster", "retire-host", "--master", "m:1", "--server", "node-c", "--confirm", "node-c", "--json"},
+	} {
+		var errOut bytes.Buffer
+		if code := run(args, failingWriter{}, &errOut); code != 1 {
+			t.Fatalf("%v with an unwritable stdout: exit %d, want 1 (stderr %q)", args, code, errOut.String())
+		}
+	}
+}

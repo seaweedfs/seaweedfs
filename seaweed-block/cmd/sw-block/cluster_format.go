@@ -113,7 +113,7 @@ type finalizeHost struct {
 // back to v1.0.x works only before it: afterwards a v1.0.x master or holder
 // refuses the store (an expected refusal, not damage). The master refuses
 // it while any registered host does not read level 1, naming each one.
-func runClusterFinalizeFormat(args []string, stdout, stderr io.Writer) int {
+func runClusterFinalizeFormat(args []string, stdout, stderr io.Writer) (code int) {
 	fs := flag.NewFlagSet("sw-block cluster finalize-format", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	master := fs.String("master", "", "blockmaster gRPC address (required)")
@@ -129,6 +129,9 @@ func runClusterFinalizeFormat(args []string, stdout, stderr io.Writer) int {
 		if *jsonOut {
 			if err := json.NewEncoder(stdout).Encode(answer); err != nil {
 				fmt.Fprintln(stderr, "sw-block: cluster finalize-format: JSON output:", err)
+				if code == finalizeExitOK {
+					code = finalizeExitFailed // the answer a script reads was not written
+				}
 			}
 		}
 	}()
@@ -239,7 +242,7 @@ type retireAnswer struct {
 // The master refuses it while the host holds a lease or an assignment. Exit
 // codes as finalize-format's: 0 retired, 2 refused, 75 the master could not
 // be reached (EX_TEMPFAIL), 1 any other failure, a usage error included.
-func runClusterRetireHost(args []string, stdout, stderr io.Writer) int {
+func runClusterRetireHost(args []string, stdout, stderr io.Writer) (code int) {
 	fs := flag.NewFlagSet("sw-block cluster retire-host", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	master := fs.String("master", "", "blockmaster gRPC address (required)")
@@ -255,6 +258,9 @@ func runClusterRetireHost(args []string, stdout, stderr io.Writer) int {
 		if jsonMode {
 			if err := json.NewEncoder(stdout).Encode(answer); err != nil {
 				fmt.Fprintln(stderr, "sw-block: cluster retire-host: JSON output:", err)
+				if code == finalizeExitOK {
+					code = finalizeExitFailed // the answer a script reads was not written
+				}
 			}
 		}
 	}()

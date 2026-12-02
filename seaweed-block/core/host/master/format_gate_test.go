@@ -291,6 +291,13 @@ func TestRetireHostRefusesAHostThatHoldsWork(t *testing.T) {
 	if _, err := r.lc.RetireHost(r.ctx, &control.RetireHostRequest{ServerId: "node-a", Confirm: "node-b"}); status.Code(err) != codes.FailedPrecondition {
 		t.Fatalf("retire with a confirm that does not match: %v", err)
 	}
+	// A failure to remove the host's record is a storage failure (Internal),
+	// not a refusal: the CLI then answers "failed", exit 1.
+	r.m.Lifecycle().Nodes.SetPersistHookForTest(func() error { return errors.New("injected record removal failure") })
+	if _, err := r.lc.RetireHost(r.ctx, &control.RetireHostRequest{ServerId: "node-a", Confirm: "node-a"}); status.Code(err) != codes.Internal {
+		t.Fatalf("retire whose record removal failed: %v, want Internal", err)
+	}
+	r.m.Lifecycle().Nodes.SetPersistHookForTest(nil)
 	if _, err := r.lc.RetireHost(r.ctx, &control.RetireHostRequest{ServerId: "node-a", Confirm: "node-a"}); err != nil {
 		t.Fatalf("retire of a host holding nothing: %v", err)
 	}
