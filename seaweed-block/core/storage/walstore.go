@@ -89,8 +89,11 @@ type WALStore struct {
 	closeResult             error
 	lastStop                atomic.Pointer[StoreStopPhases]
 	closedCheckpoint        atomic.Pointer[MapCheckpointPhases]
-	testDestructiveSnapshot func() // nil scheduling control, before any capture lock
-	testCloseSnapshot       func() // nil in production; called without captureMu
+	ckpt                    checkpointSteps // the flusher checkpoint's per-step timing
+	fenceZeroBytes          atomic.Uint64   // WAL fence bytes written as zeros, counted after the fsync
+	fenceSkips              atomic.Uint64   // fences skipped: the same range was fenced in this open with no WAL write since
+	testDestructiveSnapshot func()          // nil scheduling control, before any capture lock
+	testCloseSnapshot       func()          // nil in production; called without captureMu
 
 	// chunk is the attached chunk layer's hooks; nil when none.
 	chunk atomic.Pointer[chunkHooks]
@@ -162,7 +165,10 @@ type WALStore struct {
 	testAfterAdmit func()
 	// testBeforeFileSync, when set, runs in syncFile just before fileSyncMu
 	// is taken. Tests only.
-	testBeforeFileSync func()
+	testBeforeFileSync   func()
+	testBeforeFenceWrite func() error // before each fence slice's zero writes (an error fails the write); tests only
+	testBeforeFenceFsync func() error // before each fence slice's fsync (an error fails the fsync); tests only
+	testAfterFenceFsync  func()       // after each fence slice's fsync returns; tests only
 	// Generations cover completed append attempts and recovery publication.
 	walMutation     atomic.Uint64
 	durableMutation atomic.Uint64
