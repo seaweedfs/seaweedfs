@@ -149,7 +149,7 @@ func TestListsMap(t *testing.T) {
 	s := mustSchema(t, &schema_pb.RecordType{Fields: []*schema_pb.Field{
 		{Name: "tags", Type: schema.TypeString, IsRepeated: true},
 		{Name: "scores", Type: schema.ListOf(schema.TypeDouble), IsRequired: true},
-		{Name: "matrix", Type: schema.ListOf(schema.TypeInt64), IsRepeated: true},
+		{Name: "ids", Type: schema.ListOf(schema.TypeInt64), IsRepeated: true},
 	}})
 	tags, ok := field(t, s, "tags").Type.(*iceberg.ListType)
 	if !ok || !tags.Element.Equals(iceberg.PrimitiveTypes.String) || tags.ElementRequired {
@@ -159,12 +159,10 @@ func TestListsMap(t *testing.T) {
 	if !ok || !scores.Element.Equals(iceberg.PrimitiveTypes.Float64) || field(t, s, "scores").Required {
 		t.Fatalf("scores is %s", field(t, s, "scores").Type)
 	}
-	matrix, ok := field(t, s, "matrix").Type.(*iceberg.ListType)
-	if !ok {
-		t.Fatalf("matrix is %s", field(t, s, "matrix").Type)
-	}
-	if inner, ok := matrix.Element.(*iceberg.ListType); !ok || !inner.Element.Equals(iceberg.PrimitiveTypes.Int64) {
-		t.Fatalf("matrix is %s, want a list of lists of long", matrix)
+	// the protobuf and JSON Schema decoders mark a repeated field both ways
+	ids, ok := field(t, s, "ids").Type.(*iceberg.ListType)
+	if !ok || !ids.Element.Equals(iceberg.PrimitiveTypes.Int64) {
+		t.Fatalf("ids is %s, want a list of long", field(t, s, "ids").Type)
 	}
 }
 

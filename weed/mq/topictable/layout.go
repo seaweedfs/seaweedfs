@@ -108,7 +108,8 @@ func mapField(field *schema_pb.Field) (iceberg.NestedField, error) {
 	if err != nil {
 		return iceberg.NestedField{}, fmt.Errorf("field %s: %w", field.Name, err)
 	}
-	if field.IsRepeated {
+	// Avro marks an array by its item type; the protobuf and JSON Schema decoders also give the list type
+	if field.IsRepeated && field.Type.GetListType() == nil {
 		fieldType = &iceberg.ListType{Element: fieldType}
 	}
 	// a message missing a required field still has a row: the table is its only copy
