@@ -232,8 +232,7 @@ func (store *ArangodbStore) FindEntry(ctx context.Context, fullpath util.FullPat
 		if driver.IsNotFound(err) {
 			return nil, filer_pb.ErrNotFound
 		}
-		glog.ErrorfCtx(ctx, "find %s: %v", fullpath, err)
-		return nil, filer_pb.ErrNotFound
+		return nil, fmt.Errorf("find %s: %w", fullpath, err)
 	}
 	if len(data.Meta) == 0 {
 		return nil, filer_pb.ErrNotFound
