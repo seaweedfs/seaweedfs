@@ -13,7 +13,9 @@ may repeat within the array or across `list` and `lists`. Version 0 refuses
 this field. Every existing HEAD transition preserves the array byte-for-byte,
 including the target identities, without consuming it or refusing serving.
 When reserved chains are present, the compatibility cleaner retains all list
-pages rather than interpreting their future ownership. Ordinary `list`
+pages rather than interpreting their future ownership. Maintenance status
+reports typed `lastPass.skipReason = newer_pending_work` for that conservative
+skip; the reason is omitted normally and does not change the pass outcome. Ordinary `list`
 continuation still works. No producer append, upload or handoff is enabled.
 
 The page format needs no additional field: a later chain extension prepends

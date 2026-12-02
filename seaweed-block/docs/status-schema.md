@@ -240,6 +240,7 @@ Durable store state of the served volume. Go type `volume.durableStatusBody`.
 | `Volumes[].Chunk.Maintenance.inProgress` | bool | a maintenance callback is running |
 | `Volumes[].Chunk.Maintenance.currentStartNs` | int64 | unix ns start of the running pass; zero when idle |
 | `Volumes[].Chunk.Maintenance.lastPass` | object | absent until a pass ends (omitted when empty) |
+| `Volumes[].Chunk.Maintenance.lastPass.skipReason` | string | omitted normally; `newer_pending_work` means list-page retirement is conservatively skipped while reserved `lists` remain; serving and the pass outcome are unchanged |
 | `Volumes[].Chunk.Maintenance.lastPass.atNs` | int64 | unix ns when the pass ended |
 | `Volumes[].Chunk.Maintenance.lastPass.planned` | int64 | all objects considered for removal |
 | `Volumes[].Chunk.Maintenance.lastPass.removed` | int64 | all objects removed |
