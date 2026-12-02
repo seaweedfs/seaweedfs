@@ -122,6 +122,7 @@ type S3ApiServer struct {
 	s3_pb.UnimplementedSeaweedS3IamCacheServer
 	s3_lifecycle_pb.UnimplementedSeaweedS3LifecycleInternalServer
 	option                *S3ApiServerOption
+	recursiveListDeclined sync.Map // bucket -> time.Time until which its filer is not asked again
 	iam                   *IdentityAccessManagement
 	iamIntegration        *S3IAMIntegration // Advanced IAM integration for JWT authentication
 	cb                    *CircuitBreaker

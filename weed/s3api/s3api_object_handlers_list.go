@@ -454,12 +454,26 @@ func (s3a *S3ApiServer) listFilerEntries(ctx context.Context, req listObjectsReq
 		var lastPrefixConfirmed bool
 
 		// Hoist versioning check out of per-entry callback
-		versioningState, _ := s3a.getVersioningState(bucket)
+		versioningState, versioningErr := s3a.getVersioningState(bucket)
 		// Suspending versioning keeps the .versions directories already written, so both
 		// states can emit a key twice (base-path null object plus its .versions sibling)
 		// and can hold a directory whose objects are all gone from the current-version view.
 		versioningConfigured := versioningState != ""
 		cursor.hideDeletedPrefixes = versioningConfigured
+
+		if delimiter == "" && versioningErr == nil && !versioningConfigured && s3a.option.ListRecursiveFromStore {
+			page, ok, listErr := s3a.listRecursiveFromStore(ctx, client, listObjectsRequest{
+				bucket: bucket, prefix: originalPrefix, marker: originalMarker, requestMarker: requestMarker,
+				maxKeys: maxKeys, encodingTypeUrl: encodingTypeUrl, fetchOwner: fetchOwner,
+			})
+			if listErr != nil {
+				return listErr
+			}
+			if ok {
+				response = page
+				return nil
+			}
+		}
 
 		// Helper function to handle dedup/append logic
 		appendOrDedup := func(newEntry ListEntry) {

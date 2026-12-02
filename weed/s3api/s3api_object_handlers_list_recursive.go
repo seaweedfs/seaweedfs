@@ -1,0 +1,228 @@
+package s3api
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/aws/aws-sdk-go/service/s3"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+)
+
+// recursiveListWindow is how many entries one ListEntriesRecursive call asks
+// for; directories count against it as well as keys.
+const recursiveListWindow = 1024
+
+// recursiveListRetry is how long a bucket whose filer declined a recursive
+// listing is walked directory by directory before the filer is asked again.
+const recursiveListRetry = time.Minute
+
+// errRecursiveListFallback ends a recursive listing that met something only
+// the directory walk renders, such as a .versions folder.
+var errRecursiveListFallback = errors.New("listing needs the directory walk")
+
+// listRecursiveFromStore answers a listing without a delimiter from one path
+// range of the filer store, in the walk's place. ok is false when the filer
+// declined or the bucket holds what only the walk renders; the page is then
+// left to the walk.
+func (s3a *S3ApiServer) listRecursiveFromStore(ctx context.Context, client filer_pb.SeaweedFilerClient, req listObjectsRequest) (response ListBucketResult, ok bool, err error) {
+	if until, found := s3a.recursiveListDeclined.Load(req.bucket); found && time.Now().Before(until.(time.Time)) {
+		return response, false, nil
+	}
+	prefix := strings.TrimLeft(req.prefix, "/")
+	marker := strings.TrimLeft(req.marker, "/")
+	if strings.Contains(prefix, "//") || req.requestMarker != req.marker {
+		return response, false, nil
+	}
+	if markerSortsBeforePrefix(prefix, marker) {
+		marker = ""
+	}
+	bucketDir := s3a.bucketDir(req.bucket)
+	bucketPrefix := bucketDir + "/"
+
+	page := &recursiveListPage{s3a: s3a, req: req, bucketPrefix: bucketPrefix, maxKeys: int(req.maxKeys)}
+	// A key "<dir>/" sorts after its directory's path, so the directory
+	// objects whose key is in range but whose row is not are looked up.
+	for _, dirKey := range directoryKeysBefore(prefix, marker) {
+		dir, name := toDirAndName(strings.TrimSuffix(dirKey, "/"))
+		parent := bucketDir
+		if dir != "" {
+			parent = bucketDir + "/" + dir
+		}
+		resp, lookupErr := filer_pb.LookupEntry(ctx, client, &filer_pb.LookupDirectoryEntryRequest{Directory: parent, Name: name})
+		if errors.Is(lookupErr, filer_pb.ErrNotFound) {
+			continue
+		}
+		if lookupErr != nil {
+			return response, false, fmt.Errorf("lookup %s/%s: %w", parent, name, lookupErr)
+		}
+		// a prefix object's key is the bare name, outside the range here
+		if entry := resp.Entry; entry.IsDirectory && !entry.IsPrefixObject() {
+			if err = page.add(parent, entry); errors.Is(err, errRecursiveListFallback) {
+				return response, false, nil
+			}
+		}
+	}
+
+	startFrom := ""
+	if marker != "" {
+		startFrom = bucketPrefix + marker
+	}
+	for !page.done() {
+		listCtx, cancel := context.WithCancel(ctx)
+		stream, listErr := client.ListEntriesRecursive(listCtx, &filer_pb.ListEntriesRecursiveRequest{
+			Directory: bucketDir, Prefix: prefix, StartFrom: startFrom, Limit: recursiveListWindow,
+		})
+		received := 0
+		for listErr == nil && !page.done() {
+			var resp *filer_pb.ListEntriesRecursiveResponse
+			if resp, listErr = stream.Recv(); listErr != nil {
+				break
+			}
+			received++
+			startFrom = resp.Directory + "/" + resp.Entry.Name
+			listErr = page.add(resp.Directory, resp.Entry)
+		}
+		cancel()
+		switch {
+		case errors.Is(listErr, errRecursiveListFallback):
+			return response, false, nil
+		case status.Code(listErr) == codes.Unimplemented, status.Code(listErr) == codes.PermissionDenied:
+			s3a.recursiveListDeclined.Store(req.bucket, time.Now().Add(recursiveListRetry))
+			return response, false, nil
+		case listErr != nil && listErr != io.EOF:
+			return response, false, fmt.Errorf("list %s recursively: %w", bucketDir, listErr)
+		}
+		if listErr == io.EOF && received < recursiveListWindow {
+			break
+		}
+	}
+
+	response = page.result()
+	return response, true, nil
+}
+
+// directoryKeysBefore returns the "<dir>/" keys under prefix and past marker
+// whose directory row sorts at or before the range the listing reads: the
+// directory the prefix names, and those the marker ends inside of.
+func directoryKeysBefore(prefix, marker string) []string {
+	var keys []string
+	if strings.HasSuffix(prefix, "/") && prefix > marker {
+		keys = append(keys, prefix)
+	}
+	for i := 1; i <= len(marker); i++ {
+		if marker[i-1] != '/' && (i == len(marker) || marker[i] < '/') {
+			if key := marker[:i] + "/"; strings.HasPrefix(key, prefix) && key != prefix {
+				keys = append(keys, key)
+			}
+		}
+	}
+	return keys
+}
+
+// recursiveListPage builds one page of keys from entries in path order.
+type recursiveListPage struct {
+	s3a          *S3ApiServer
+	req          listObjectsRequest
+	bucketPrefix string
+	maxKeys      int
+
+	contents  []ListEntry
+	lastKey   string
+	truncated bool
+	// directory objects waiting for their "<dir>/" key position
+	waiting []waitingKey
+}
+
+type waitingKey struct {
+	key   string
+	dir   string
+	entry *filer_pb.Entry
+}
+
+func (p *recursiveListPage) done() bool { return p.truncated }
+
+// add takes the next entry in path order.
+func (p *recursiveListPage) add(dir string, entry *filer_pb.Entry) error {
+	key := strings.TrimPrefix(dir+"/"+entry.Name, p.bucketPrefix)
+	for _, part := range strings.Split(key, "/")[:strings.Count(key, "/")] {
+		if part == s3_constants.MultipartUploadsFolder {
+			return nil
+		}
+		if strings.HasSuffix(part, s3_constants.VersionsFolder) {
+			return errRecursiveListFallback
+		}
+	}
+	if !entry.IsDirectory {
+		p.emit(key, dir, entry, false)
+		return nil
+	}
+	switch {
+	case entry.Name == s3_constants.MultipartUploadsFolder:
+	case strings.HasSuffix(entry.Name, s3_constants.VersionsFolder):
+		return errRecursiveListFallback
+	case entry.IsPrefixObject():
+		p.emit(key, dir, entry, false)
+	case entry.IsDirectoryKeyObject():
+		if dirKey := key + "/"; dirKey > strings.TrimLeft(p.req.marker, "/") {
+			i := sort.Search(len(p.waiting), func(i int) bool { return p.waiting[i].key >= dirKey })
+			p.waiting = append(p.waiting, waitingKey{})
+			copy(p.waiting[i+1:], p.waiting[i:])
+			p.waiting[i] = waitingKey{key: dirKey, dir: dir, entry: entry}
+		}
+	}
+	return nil
+}
+
+// emit lists a key after the directory keys that sort before it.
+func (p *recursiveListPage) emit(key, dir string, entry *filer_pb.Entry, isDirectory bool) {
+	for len(p.waiting) > 0 && p.waiting[0].key < key && !p.truncated {
+		w := p.waiting[0]
+		p.waiting = p.waiting[1:]
+		p.append(w.key, w.dir, w.entry, true)
+	}
+	p.append(key, dir, entry, isDirectory)
+}
+
+func (p *recursiveListPage) append(key, dir string, entry *filer_pb.Entry, isDirectory bool) {
+	if p.truncated {
+		return
+	}
+	if len(p.contents) == p.maxKeys {
+		p.truncated = true
+		return
+	}
+	dirName, entryName, _ := entryUrlEncode(dir, entry.Name, p.req.encodingTypeUrl)
+	p.contents = append(p.contents, newListEntry(p.s3a, entry, "", dirName, entryName, p.bucketPrefix, p.req.fetchOwner, isDirectory, false))
+	p.lastKey = key
+}
+
+func (p *recursiveListPage) result() ListBucketResult {
+	for len(p.waiting) > 0 && !p.truncated {
+		w := p.waiting[0]
+		p.waiting = p.waiting[1:]
+		p.append(w.key, w.dir, w.entry, true)
+	}
+	response := ListBucketResult{
+		Name:        p.req.bucket,
+		Prefix:      p.req.prefix,
+		Marker:      p.req.requestMarker,
+		MaxKeys:     int(p.req.maxKeys),
+		IsTruncated: p.truncated,
+		Contents:    p.contents,
+	}
+	if p.truncated {
+		response.NextMarker = p.lastKey
+	}
+	if p.req.encodingTypeUrl {
+		response.EncodingType = s3.EncodingTypeUrl
+	}
+	return response
+}
