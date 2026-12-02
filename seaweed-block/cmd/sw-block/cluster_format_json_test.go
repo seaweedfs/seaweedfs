@@ -95,3 +95,33 @@ func TestClusterFinalizeFormatUsageIsAFailure(t *testing.T) {
 		t.Fatalf("usage answer %q: %+v %v", out.String(), a, err)
 	}
 }
+
+// A malformed or unknown option answers in JSON whichever side of --json it
+// is on, and sends nothing to the master.
+func TestClusterFinalizeFormatBadOptionAnswersJSONWithoutAnRPC(t *testing.T) {
+	calls := 0
+	f := &fakeClusterMaster{finalize: func(*control.FinalizeFormatRequest) (*control.FinalizeFormatResponse, error) {
+		calls++
+		return &control.FinalizeFormatResponse{FormatLevel: 1}, nil
+	}}
+	withClusterMaster(t, f)
+	for _, args := range [][]string{
+		{"cluster", "finalize-format", "--bogus", "--json", "--master", "m:1"},
+		{"cluster", "finalize-format", "--json", "--master", "m:1", "--bogus"},
+		{"cluster", "finalize-format", "--timeout", "soon", "-json=true", "--master", "m:1"},
+	} {
+		var out, errOut bytes.Buffer
+		code := run(args, &out, &errOut)
+		var a finalizeAnswer
+		if code != 1 || json.Unmarshal(out.Bytes(), &a) != nil || a.Result != "failed" || a.Reason != "usage" || a.Hosts == nil {
+			t.Fatalf("%v: exit %d, stdout %q: %+v", args, code, out.String(), a)
+		}
+	}
+	if calls != 0 {
+		t.Fatalf("a malformed command sent %d finalize RPCs", calls)
+	}
+	var out, errOut bytes.Buffer
+	if code := run([]string{"cluster", "finalize-format", "--bogus", "--json", "--json=false"}, &out, &errOut); code != 1 || out.Len() != 0 {
+		t.Fatalf("--json=false last: exit %d, stdout %q; want no JSON", code, out.String())
+	}
+}

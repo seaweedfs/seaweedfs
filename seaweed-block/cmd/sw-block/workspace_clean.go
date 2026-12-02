@@ -40,6 +40,7 @@ func runWorkspaceCleanMove(args []string, stdout, stderr io.Writer) int {
 	fs.BoolVar(&clean, "clean", false, "required: move using the detached HEAD and matching recorded host ACK")
 	fs.DurationVar(&timeout, "timeout", wsDefaultTimeout, "bound for the RPC")
 	fs.BoolVar(&jsonOutput, "json", false, "print the typed answer: issued, refusal code and reason, issued move")
+	jsonOutput = jsonRequested(args) // a bad option before --json still answers in JSON
 	if err := fs.Parse(args); err != nil {
 		return wsExitRefusedLocally
 	}

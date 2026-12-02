@@ -125,3 +125,38 @@ func TestWorkspaceCleanMoveJSONCarriesTheTypedReason(t *testing.T) {
 		t.Fatalf("issued move: exit=%d out=%q err=%q answer=%+v", code, out, errOut, a)
 	}
 }
+
+// A bad option before --json still answers in JSON, and nothing is dialled.
+func TestWorkspaceCleanMoveBadOptionAnswersJSONWithoutAnRPC(t *testing.T) {
+	f := &fakeWorkspace{}
+	addr, dials := startFakeWorkspace(t, f)
+	code, out, _ := runCLI(append([]string{"ops", "workspace", "move", "--bogus"}, cleanMoveArgs(addr, "--json")[3:]...))
+	var a workspaceCleanMoveAnswer
+	if code != wsExitRefusedLocally || json.Unmarshal([]byte(out), &a) != nil || a.Issued || a.Code != "InvalidArgument" || *dials != 0 || f.total() != 0 {
+		t.Fatalf("exit=%d out=%q answer=%+v dials=%d calls=%d", code, out, a, *dials, f.total())
+	}
+}
+
+// force-move --json carries the master's typed reason from the refusal's
+// detail; a refusal whose message merely contains the reason's text, with
+// no detail, carries none.
+func TestWorkspaceForceMoveJSONCarriesOnlyTheTypedReason(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		want string
+	}{
+		{"typed", lifecycleclient.WithReason(status.New(codes.FailedPrecondition, "move target refused"), lifecycleclient.ReasonBinaryTooOld).Err(), lifecycleclient.ReasonBinaryTooOld},
+		{"text-only", status.Error(codes.FailedPrecondition, "move target node reads format level 0 (BINARY_TOO_OLD, binary_too_old)"), ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := &fakeWorkspace{status: wsHolder(), move: func(*control.WorkspaceMove) (*control.WorkspaceGrant, error) { return nil, tc.err }}
+			addr, _ := startFakeWorkspace(t, f)
+			code, out, errOut := runCLI(forceMoveArgs(addr, "--confirm-forced", "vol@3", "--json"))
+			var a workspaceForceMoveAnswer
+			if code != wsExitRefused || json.Unmarshal([]byte(out), &a) != nil || a.Admitted || a.Code != "FailedPrecondition" || a.Reason != tc.want {
+				t.Fatalf("exit=%d out=%q err=%q answer=%+v; want reason %q", code, out, errOut, a, tc.want)
+			}
+		})
+	}
+}

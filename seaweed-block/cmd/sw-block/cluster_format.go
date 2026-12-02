@@ -81,6 +81,9 @@ func runClusterFinalizeFormat(args []string, stdout, stderr io.Writer) int {
 	master := fs.String("master", "", "blockmaster gRPC address (required)")
 	timeout := fs.Duration("timeout", 30*time.Second, "how long to wait for the master's answer")
 	jsonOut := fs.Bool("json", false, "print the typed answer as JSON: result, reason, hosts, format_level, message")
+	// The mode is read before parsing, so a bad option in any position still
+	// answers in JSON when --json was asked for.
+	*jsonOut = jsonRequested(args)
 	answer := finalizeAnswer{Hosts: []finalizeHost{}}
 	defer func() {
 		if *jsonOut {
@@ -135,6 +138,36 @@ func runClusterFinalizeFormat(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stdout, "format level %d finalized: v1.0.x binaries now refuse this cluster's stores\n", resp.GetFormatLevel())
 	}
 	return finalizeExitOK
+}
+
+// jsonRequested says whether args ask for JSON output (-json, --json, or
+// either with =true), read before flag parsing; the last one counts, and
+// nothing after a "--" terminator does.
+func jsonRequested(args []string) bool {
+	want := false
+	for _, a := range args {
+		if a == "--" {
+			break
+		}
+		name := strings.TrimLeft(a, "-")
+		if name == a {
+			continue // not an option
+		}
+		val := ""
+		if i := strings.IndexByte(name, '='); i >= 0 {
+			name, val = name[:i], name[i+1:]
+		}
+		if name != "json" {
+			continue
+		}
+		switch val {
+		case "", "1", "t", "T", "true", "TRUE", "True":
+			want = true
+		default:
+			want = false
+		}
+	}
+	return want
 }
 
 // finalizeHosts reads the refused hosts from the refusal's typed metadata,
