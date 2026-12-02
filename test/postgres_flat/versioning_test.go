@@ -3,10 +3,12 @@ package postgres_flat
 import (
 	"context"
 	"io"
+	"net/http"
 	"strings"
 	"testing"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	awshttp "github.com/aws/aws-sdk-go-v2/aws/transport/http"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/stretchr/testify/require"
@@ -92,7 +94,9 @@ func TestS3Versioning(t *testing.T) {
 	notFound := func(t *testing.T, key, versionId string) {
 		t.Helper()
 		_, err := get(t, key, versionId)
-		require.Error(t, err, "get %s %s", key, versionId)
+		var re *awshttp.ResponseError
+		require.ErrorAs(t, err, &re, "get %s %s", key, versionId)
+		require.Equal(t, http.StatusNotFound, re.HTTPStatusCode(), "get %s %s", key, versionId)
 	}
 
 	_, err := client.CreateBucket(ctx, &s3.CreateBucketInput{Bucket: b})
