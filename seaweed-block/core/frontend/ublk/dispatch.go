@@ -140,6 +140,8 @@ func (h handler) serve(ctx context.Context, r request, buf []byte) (result int32
 		}
 		return int32(n)
 	}
+	ctx, cancel := frontend.WithLegacyWriteBudget(ctx, received)
+	defer cancel()
 	// Only validated writes may open the lazy provider through the timing hook.
 	kind := "write"
 	if r.flags&ioFlagFUA != 0 {

@@ -59,3 +59,19 @@ func WithBackendWriteBudget(ctx context.Context, arrival time.Time, b Backend) (
 	}
 	return WithWriteBudget(ctx, arrival)
 }
+
+type legacyWriteBudgetKey struct{}
+
+// WithLegacyWriteBudget keeps final-error device bridges outside the retryable
+// WAL hold policy until their device timeout and no-retry policy are wired.
+func WithLegacyWriteBudget(ctx context.Context, arrival time.Time) (context.Context, context.CancelFunc) {
+	ctx = context.WithValue(ctx, legacyWriteBudgetKey{}, true)
+	return WithWriteBudget(ctx, arrival)
+}
+
+// UsesLegacyWriteBudget reports an explicit transport choice; backends must not
+// replace it with the retryable-protocol WAL hold policy.
+func UsesLegacyWriteBudget(ctx context.Context) bool {
+	legacy, _ := ctx.Value(legacyWriteBudgetKey{}).(bool)
+	return legacy
+}

@@ -7,6 +7,9 @@ import (
 	"fmt"
 	"io"
 	"syscall"
+	"time"
+
+	"github.com/seaweedfs/seaweed-block/core/frontend"
 )
 
 const (
@@ -93,10 +96,15 @@ func (s protocolServer) serve(ctx context.Context, rw io.ReadWriter) error {
 			if _, err := io.ReadFull(rw, data); err != nil {
 				return err
 			}
-			n, err := s.backend.Write(ctx, int64(offset), data)
-			if err == nil && n == len(data) && command&nbdCmdFUA != 0 {
-				err = s.backend.Sync(ctx)
-			}
+			n, err := func() (int, error) {
+				writeCtx, cancel := frontend.WithLegacyWriteBudget(ctx, time.Now())
+				defer cancel()
+				n, err := s.backend.Write(writeCtx, int64(offset), data)
+				if err == nil && n == len(data) && command&nbdCmdFUA != 0 {
+					err = s.backend.Sync(writeCtx)
+				}
+				return n, err
+			}()
 			if err != nil || n != len(data) {
 				if err := writeReply(rw, handle, syscall.EIO, nil); err != nil {
 					return err
