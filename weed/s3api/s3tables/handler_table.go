@@ -1391,11 +1391,6 @@ func (h *S3TablesHandler) readTableMetadata(ctx context.Context, client filer_pb
 	return tableMetadata(entry)
 }
 
-// tableMetadata extracts the table-metadata xattr from an entry. A view stored
-// at the same name is reported absent, the way GetTable and the renamer's
-// entry-type check already treat kind mismatches, and so is a record its
-// create has not finished writing. A directory without the record is no table
-// either, and reports the same absence.
 // TableRegistered reports whether a table is registered under the name, as
 // GetTable finds it but before any policy hides it from the caller.
 func TableRegistered(ctx context.Context, client filer_pb.SeaweedFilerClient, bucketName, namespace, tableName string) (bool, error) {
@@ -1410,6 +1405,11 @@ func TableRegistered(ctx context.Context, client filer_pb.SeaweedFilerClient, bu
 	return err == nil, err
 }
 
+// tableMetadata extracts the table-metadata xattr from an entry. A view stored
+// at the same name is reported absent, the way GetTable and the renamer's
+// entry-type check already treat kind mismatches, and so is a record its
+// create has not finished writing. A directory without the record is no table
+// either, and reports the same absence.
 func tableMetadata(entry *filer_pb.Entry) ([]byte, error) {
 	if EntryType(entry.Extended) == EntryTypeView || isUnfinishedCreate(entry.Extended) {
 		return nil, filer_pb.ErrNotFound
