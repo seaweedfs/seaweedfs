@@ -144,7 +144,7 @@ func RunDeleteSnapshotWithIntent(ctx context.Context, st ListChainStore, base ui
 			return Head{}, false, err
 		}
 		if h.List != nil {
-			return Head{}, false, ErrBusy
+			return Head{}, false, ErrQueueFull
 		}
 		// The intent must retain the removed root, not just an operation id.
 		// Its complete candidate plan is authenticated before publication.

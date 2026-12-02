@@ -605,7 +605,7 @@ func (s *Session) handleWrite(ctx context.Context, req *Request) {
 	if arrival.IsZero() {
 		arrival = req.dispatchReadyAt
 	}
-	ctx, cancel := frontend.WithWriteBudget(ctx, arrival)
+	ctx, cancel := frontend.WithBackendWriteBudget(ctx, arrival, s.handler.backend)
 	defer cancel()
 	s.recordWriteCommand()
 	s.recordWriteDispatchWait(time.Since(req.dispatchReadyAt))

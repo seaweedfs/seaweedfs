@@ -423,6 +423,10 @@ func TestWALStoreV3SyncRechecksTheFaultAtTheAckBoundary(t *testing.T) {
 		if _, err := s.Write(2, blk(2)); err != nil {
 			t.Fatal(err)
 		}
+		// This ACK-boundary schedule parks before the append lock. Disable
+		// admission so it does not reserve that lock via the no-ticket path;
+		// fast-path reservation and queued ordering have separate controls.
+		s.admission = nil
 		prev := s.v3.wack.Load()
 		parked, release := make(chan struct{}), make(chan struct{})
 		rel := sync.OnceFunc(func() { close(release) })
@@ -869,7 +873,7 @@ func TestWALStoreV3RecoverWaitsForABatchAckAndNothingRevivesTheCut(t *testing.T)
 // recovery drops its cut, must not acknowledge it; a fresh Sync after the
 // recovery acknowledges normally.
 func TestWALStoreV3OuterSyncCompletionIsRefusedAcrossARecovery(t *testing.T) {
-	s, path := newStoreV3(t, WModeLagged)
+	s, _ := newStoreV3(t, WModeLagged)
 	t.Cleanup(func() { crashRecoveryHardeningStore(t, s) })
 	h := newHeldV3(t)
 	writeSynced(t, s, 1, 1)
@@ -880,7 +884,7 @@ func TestWALStoreV3OuterSyncCompletionIsRefusedAcrossARecovery(t *testing.T) {
 	syn := h.start(func() error { _, err := s.Sync(); return err })
 	waitV3(t, h.parked, "the outer Sync before its completion")
 	s.v3.testSyncBeforeCompletion = nil
-	damageRecord(t, path, 2)
+	damageOpenRecord(t, s, 2) // through the store's file: it holds the range locked
 	if _, err := s.Recover(); err != nil {
 		t.Fatalf("Recover: %v", err)
 	}

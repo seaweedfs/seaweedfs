@@ -438,6 +438,7 @@ func layoutCode(err error) string {
 		err  error
 		code string
 	}{
+		{layout.ErrQueueFull, chunkstore.CodeQueueFull},
 		{layout.ErrNoSnapshot, "snapshot_not_found"},
 		{layout.ErrSnapshotDeleteNeedsOperation, "snapshot_delete_requires_operation"},
 		{layout.ErrHasDependents, "snapshot_has_dependents"},

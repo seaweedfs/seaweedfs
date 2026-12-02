@@ -142,3 +142,111 @@ func TestClusterFinalizeFormatBadOptionAnswersJSONWithoutAnRPC(t *testing.T) {
 		t.Fatalf("a malformed command sent %d finalize RPCs", calls)
 	}
 }
+
+// retire-host's answer is typed like finalize-format's: exit 0 retired, 2
+// refused (the held volumes from the master's typed metadata, never its
+// message text), 75 the master could not be reached, 1 any other failure or
+// a usage error; --json prints the same keys for every outcome.
+func TestClusterRetireHostTypedAnswer(t *testing.T) {
+	holds := lifecycleclient.WithReasonMetadata(status.New(codes.FailedPrecondition, "message text a script must not parse"),
+		lifecycleclient.ReasonHostHoldsWork, map[string]string{
+			lifecycleclient.VolumeMetadataPrefix + "v2": "busy",
+			lifecycleclient.VolumeMetadataPrefix + "v1": "busy",
+		}).Err()
+	for _, tc := range []struct {
+		name    string
+		err     error
+		dialErr error
+		args    []string
+		exit    int
+		result  string
+		reason  string
+		volumes []string
+	}{
+		{name: "retired", exit: 0, result: "retired"},
+		{name: "holds-work", err: holds, exit: 2, result: "refused", reason: lifecycleclient.ReasonHostHoldsWork, volumes: []string{"v1", "v2"}},
+		{name: "not-registered", err: status.Error(codes.FailedPrecondition, "retire refused: host is not registered"), exit: 2, result: "refused", reason: "FailedPrecondition"},
+		{name: "unreachable", err: status.Error(codes.Unavailable, "connection refused"), exit: 75, result: "unavailable", reason: "Unavailable"},
+		{name: "deadline", err: status.Error(codes.DeadlineExceeded, "context deadline exceeded"), exit: 75, result: "unavailable", reason: "DeadlineExceeded"},
+		{name: "dial", dialErr: errors.New("bad address"), exit: 75, result: "unavailable", reason: "Unavailable"},
+		{name: "internal", err: status.Error(codes.Internal, "node inventory write failed"), exit: 1, result: "failed", reason: "Internal"},
+		{name: "usage", args: []string{"cluster", "retire-host", "--json", "--bogus", "--master", "m:1"}, exit: 1, result: "failed", reason: "usage"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			f := &fakeClusterMaster{retire: func(r *control.RetireHostRequest) (*control.RetireHostResponse, error) {
+				calls++
+				if tc.err != nil {
+					return nil, tc.err
+				}
+				return &control.RetireHostResponse{ServerId: r.GetServerId()}, nil
+			}}
+			withClusterMaster(t, f)
+			if tc.dialErr != nil {
+				clusterLifecycleDial = func(string) (control.LifecycleServiceClient, func() error, error) { return nil, nil, tc.dialErr }
+			}
+			args := tc.args
+			if args == nil {
+				args = []string{"cluster", "retire-host", "--master", "m:1", "--server", "busy", "--confirm", "busy", "--json"}
+			}
+			var out, errOut bytes.Buffer
+			code := run(args, &out, &errOut)
+			if code != tc.exit {
+				t.Fatalf("exit %d, want %d (stderr %q)", code, tc.exit, errOut.String())
+			}
+			var keys map[string]json.RawMessage
+			if err := json.Unmarshal(out.Bytes(), &keys); err != nil {
+				t.Fatalf("--json output %q: %v", out.String(), err)
+			}
+			var names []string
+			for k := range keys {
+				names = append(names, k)
+			}
+			sort.Strings(names)
+			if want := []string{"message", "reason", "result", "server", "volumes"}; !reflect.DeepEqual(names, want) {
+				t.Fatalf("--json keys %v, want %v for every outcome", names, want)
+			}
+			var a retireAnswer
+			if err := json.Unmarshal(out.Bytes(), &a); err != nil {
+				t.Fatal(err)
+			}
+			if a.Result != tc.result || a.Reason != tc.reason {
+				t.Fatalf("answer %+v, want result %q reason %q", a, tc.result, tc.reason)
+			}
+			if want := tc.volumes; want == nil && len(a.Volumes) != 0 || want != nil && !reflect.DeepEqual(a.Volumes, want) {
+				t.Fatalf("volumes %v, want %v", a.Volumes, want)
+			}
+			if tc.name == "usage" && calls != 0 {
+				t.Fatalf("a usage error sent %d retire RPCs", calls)
+			}
+		})
+	}
+}
+
+// failingWriter refuses every write: a stdout the JSON answer cannot reach.
+type failingWriter struct{}
+
+func (failingWriter) Write([]byte) (int, error) { return 0, errors.New("stdout closed") }
+
+// A --json answer that cannot be written fails the command: a script that
+// reads it must not see a successful exit without an answer.
+func TestClusterJSONOutputFailureFailsTheCommand(t *testing.T) {
+	f := &fakeClusterMaster{
+		finalize: func(*control.FinalizeFormatRequest) (*control.FinalizeFormatResponse, error) {
+			return &control.FinalizeFormatResponse{FormatLevel: 1}, nil
+		},
+		retire: func(r *control.RetireHostRequest) (*control.RetireHostResponse, error) {
+			return &control.RetireHostResponse{ServerId: r.GetServerId()}, nil
+		},
+	}
+	withClusterMaster(t, f)
+	for _, args := range [][]string{
+		{"cluster", "finalize-format", "--master", "m:1", "--json"},
+		{"cluster", "retire-host", "--master", "m:1", "--server", "node-c", "--confirm", "node-c", "--json"},
+	} {
+		var errOut bytes.Buffer
+		if code := run(args, failingWriter{}, &errOut); code != 1 {
+			t.Fatalf("%v with an unwritable stdout: exit %d, want 1 (stderr %q)", args, code, errOut.String())
+		}
+	}
+}

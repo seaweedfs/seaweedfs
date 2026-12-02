@@ -292,6 +292,7 @@ func workspacePreview(ctx context.Context, c *wsclient.Client, m wsclient.Forced
 	if answer != nil {
 		answer.Admitted, answer.Code = p.GetAdmitted(), p.GetCode()
 		if !p.GetAdmitted() {
+			answer.Reason = p.GetReasonCode()
 			if answer.Code == "" {
 				answer.Code = "Unknown"
 			} // older servers did not export a refusal code

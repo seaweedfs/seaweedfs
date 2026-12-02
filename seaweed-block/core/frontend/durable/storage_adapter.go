@@ -147,6 +147,7 @@ const maxFullBlockBatchBlocks = 64
 
 // StorageBackend adapts a LogicalStorage into frontend.Backend.
 type StorageBackend struct {
+	walHold frontend.WALHoldConfig
 	// testBeforeIOLock, test-only, runs in admit after the readiness check,
 	// right before the I/O lock (an arrival handshake for queued I/O).
 	testBeforeIOLock func()
@@ -214,11 +215,12 @@ type StorageBackend struct {
 	// seed) together with rebasing the observer, against installing an
 	// observer together with its rebase: whichever runs second sees the
 	// other's result. Lock order: observerMu, then mu.
-	observerMu    sync.Mutex
-	observer      WriteObserver // optional; nil = no replication fan-out
-	writeAck      WriteAckPolicy
-	profile       writeProfile
-	lbaWriteLocks [256]sync.Mutex
+	observerMu        sync.Mutex
+	observer          WriteObserver // optional; nil = no replication fan-out
+	writeAck          WriteAckPolicy
+	profile           writeProfile
+	lbaWriteLocks     [256]sync.Mutex
+	testBeforeRMWRead func()
 }
 
 // NewStorageBackend constructs a backend. Starts NON-operational
@@ -230,6 +232,7 @@ type StorageBackend struct {
 // impl changes it mid-session).
 func NewStorageBackend(s storage.LogicalStorage, view frontend.ProjectionView, id frontend.Identity) *StorageBackend {
 	b := &StorageBackend{
+		walHold:      frontend.DefaultWALHoldConfig(),
 		storage:      s,
 		view:         view,
 		id:           id,
@@ -330,6 +333,11 @@ func (b *StorageBackend) durableStatus(volumeID, path, impl string) VolumeStatus
 		snapshot := reporter.CheckpointPersistence()
 		checkpoint = &snapshot
 	}
+	var walHold *storage.WALHoldStatus
+	if reporter, ok := b.storage.(interface{ WALHoldStatus() storage.WALHoldStatus }); ok {
+		st := reporter.WALHoldStatus()
+		walHold = &st
+	}
 	writeProfile := b.WriteProfile()
 	if instrumented, ok := b.storage.(storage.WriteInstrumented); ok {
 		storageProfile := instrumented.WriteInstrumentation()
@@ -362,6 +370,8 @@ func (b *StorageBackend) durableStatus(volumeID, path, impl string) VolumeStatus
 		storeID = hex.EncodeToString(id[:])
 	}
 	return VolumeStatus{
+		WALHold:               walHold,
+		Degraded:              walHold != nil && walHold.Degraded,
 		StoreID:               storeID,
 		Warnings:              warnings,
 		HolesSuspected:        holes,
@@ -820,8 +830,8 @@ func (b *StorageBackend) attachReadyTimeout(cause error) error {
 // writes perform a read-modify-write: fetch the current block,
 // overlay the partial range, write the full block back.
 // Every write is gated.
-func (b *StorageBackend) Write(ctx context.Context, offset int64, p []byte) (int, error) {
-	ctx, cancel := frontend.WithWriteBudget(ctx, time.Time{})
+func (b *StorageBackend) Write(ctx context.Context, offset int64, p []byte) (written int, writeErr error) {
+	ctx, cancel := b.WriteCommandContext(ctx, time.Time{})
 	defer cancel()
 	iolatency.BackendEnter(ctx)
 	defer iolatency.BackendExit(ctx)
@@ -831,6 +841,7 @@ func (b *StorageBackend) Write(ctx context.Context, offset int64, p []byte) (int
 		return 0, err
 	}
 	defer release()
+	defer func() { storage.FinishWALWriteHold(ctx, writeErr) }()
 	if len(p) == 0 {
 		return 0, nil
 	}
@@ -1113,6 +1124,9 @@ func (b *StorageBackend) writeBytes(ctx context.Context, offset int64, p []byte)
 			block = buf[:chunkLen]
 		} else {
 			// Partial-block: RMW.
+			if b.testBeforeRMWRead != nil {
+				b.testBeforeRMWRead()
+			}
 			existing, err := b.readStorageBlock(ctx, lba)
 			if err != nil {
 				writeLock.Unlock()
@@ -1294,4 +1308,21 @@ func expiredCommand(ctx context.Context) error {
 		return fmt.Errorf("%w: %w", frontend.ErrBackendBusy, err)
 	}
 	return err
+}
+
+// WriteCommandContext is called at transport dispatch and again by direct
+// backend callers. The context carries one identity through all store batches.
+func (b *StorageBackend) WriteCommandContext(ctx context.Context, arrival time.Time) (context.Context, context.CancelFunc) {
+	if s, ok := b.storage.(*storage.WALStore); ok {
+		if frontend.UsesLegacyWriteBudget(ctx) {
+			ctx = storage.WithWALWriteArrival(ctx, s, arrival)
+			return frontend.WithWriteBudget(ctx, arrival)
+		}
+		cfg := b.walHold
+		if cfg == (frontend.WALHoldConfig{}) {
+			cfg = frontend.DefaultWALHoldConfig()
+		}
+		return storage.WithWALWriteHold(ctx, s, arrival, cfg.MaxHold, false)
+	}
+	return frontend.WithWriteBudget(ctx, arrival)
 }

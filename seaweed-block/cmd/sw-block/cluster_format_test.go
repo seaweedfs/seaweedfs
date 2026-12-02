@@ -76,7 +76,7 @@ func TestClusterFinalizeFormat(t *testing.T) {
 	}
 }
 
-// retire-host sends the server id and its confirm; a refusal exits 1.
+// retire-host sends the server id and its confirm; a refusal exits 2.
 func TestClusterRetireHost(t *testing.T) {
 	var got *control.RetireHostRequest
 	f := &fakeClusterMaster{retire: func(r *control.RetireHostRequest) (*control.RetireHostResponse, error) {
@@ -91,11 +91,11 @@ func TestClusterRetireHost(t *testing.T) {
 	if code := run([]string{"cluster", "retire-host", "--master", "m:1", "--server", "node-c", "--confirm", "node-c"}, &out, &errOut); code != 0 || got.GetConfirm() != "node-c" || !strings.Contains(out.String(), "host node-c retired") {
 		t.Fatalf("retire: exit %d, request %+v, stdout %q", code, got, out.String())
 	}
-	if code := run([]string{"cluster", "retire-host", "--master", "m:1", "--server", "busy", "--confirm", "busy"}, &out, &errOut); code != 1 || !strings.Contains(errOut.String(), "holds a lease or an assignment for volumes v1") {
+	if code := run([]string{"cluster", "retire-host", "--master", "m:1", "--server", "busy", "--confirm", "busy"}, &out, &errOut); code != 2 || !strings.Contains(errOut.String(), "holds a lease or an assignment for volumes v1") {
 		t.Fatalf("refused retire: exit %d, stderr %q", code, errOut.String())
 	}
-	if code := run([]string{"cluster", "retire-host", "--master", "m:1", "--server", "node-c"}, &out, &errOut); code != 2 {
-		t.Fatalf("retire without --confirm: exit %d, want 2", code)
+	if code := run([]string{"cluster", "retire-host", "--master", "m:1", "--server", "node-c"}, &out, &errOut); code != 1 {
+		t.Fatalf("retire without --confirm: exit %d, want 1", code)
 	}
 }
 

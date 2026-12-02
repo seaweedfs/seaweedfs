@@ -932,7 +932,11 @@ type WorkspaceMovePreview struct {
 	HeadTimeNs    int64                  `protobuf:"varint,11,opt,name=head_time_ns,json=headTimeNs,proto3" json:"head_time_ns,omitempty"`
 	HeadTimeKnown bool                   `protobuf:"varint,12,opt,name=head_time_known,json=headTimeKnown,proto3" json:"head_time_known,omitempty"`
 	// gRPC status code name for a refusal; empty when admitted. Additive output only.
-	Code          string `protobuf:"bytes,13,opt,name=code,proto3" json:"code,omitempty"`
+	Code string `protobuf:"bytes,13,opt,name=code,proto3" json:"code,omitempty"`
+	// The refusal's typed reason (the reason a MoveWorkspace refusal would carry
+	// in its ErrorInfo detail, e.g. BINARY_TOO_OLD); empty when admitted or
+	// when the refusal has none. Additive output only.
+	ReasonCode    string `protobuf:"bytes,14,opt,name=reason_code,json=reasonCode,proto3" json:"reason_code,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1054,6 +1058,13 @@ func (x *WorkspaceMovePreview) GetHeadTimeKnown() bool {
 func (x *WorkspaceMovePreview) GetCode() string {
 	if x != nil {
 		return x.Code
+	}
+	return ""
+}
+
+func (x *WorkspaceMovePreview) GetReasonCode() string {
+	if x != nil {
+		return x.ReasonCode
 	}
 	return ""
 }
@@ -1350,7 +1361,7 @@ const file_workspace_proto_rawDesc = "" +
 	"\n" +
 	"request_id\x18\x02 \x01(\tR\trequestId\"Z\n" +
 	"\x13WorkspaceLostRanges\x12C\n" +
-	"\x06ranges\x18\x01 \x03(\v2+.seaweedfs.block.control.WorkspaceLostRangeR\x06ranges\"\xb1\x03\n" +
+	"\x06ranges\x18\x01 \x03(\v2+.seaweedfs.block.control.WorkspaceLostRangeR\x06ranges\"\xd2\x03\n" +
 	"\x14WorkspaceMovePreview\x12\x1a\n" +
 	"\badmitted\x18\x01 \x01(\bR\badmitted\x12\x16\n" +
 	"\x06reason\x18\x02 \x01(\tR\x06reason\x12\"\n" +
@@ -1369,7 +1380,9 @@ const file_workspace_proto_rawDesc = "" +
 	"\fhead_time_ns\x18\v \x01(\x03R\n" +
 	"headTimeNs\x12&\n" +
 	"\x0fhead_time_known\x18\f \x01(\bR\rheadTimeKnown\x12\x12\n" +
-	"\x04code\x18\r \x01(\tR\x04code\"\xb2\x02\n" +
+	"\x04code\x18\r \x01(\tR\x04code\x12\x1f\n" +
+	"\vreason_code\x18\x0e \x01(\tR\n" +
+	"reasonCode\"\xb2\x02\n" +
 	"\x0fWorkspaceStatus\x12A\n" +
 	"\x05lease\x18\x01 \x01(\v2+.seaweedfs.block.control.WorkspaceLeaseFactR\x05lease\x12V\n" +
 	"\x0erevocation_ack\x18\x02 \x01(\v2/.seaweedfs.block.control.WorkspaceRevocationAckR\rrevocationAck\x12=\n" +

@@ -583,6 +583,7 @@ func (s *services) PreviewWorkspaceMove(ctx context.Context, q *control.Workspac
 		if err := s.workspaceVolume(q.GetVolumeId()); err != nil {
 			out.Reason = status.Convert(err).Message()
 			out.Code = status.Code(err).String()
+			out.ReasonCode = lifecycleclient.Reason(err)
 			return nil
 		}
 		r, target, _, why, err := s.workspaceMoveCheckLocked(q)
@@ -594,7 +595,7 @@ func (s *services) PreviewWorkspaceMove(ctx context.Context, q *control.Workspac
 		out.Admitted, out.LostUntilNs, out.MasterTimeNs = pv.Admitted, pv.LostUntilNS, pv.NowNS
 		switch {
 		case why.text != "":
-			out.Admitted, out.Reason = false, why.text
+			out.Admitted, out.Reason, out.ReasonCode = false, why.text, why.reason
 		case !pv.Admitted:
 			out.Reason = pv.Reason
 		case pv.Replay:
@@ -603,6 +604,7 @@ func (s *services) PreviewWorkspaceMove(ctx context.Context, q *control.Workspac
 			if err := s.host.workspaceEndpointsAvailable(lifecycle.WorkspaceBinding{VolumeID: q.GetVolumeId(), ServerID: target.ServerID, DataAddr: q.GetTargetDataAddr(), CtrlAddr: q.GetTargetCtrlAddr()}); err != nil {
 				out.Admitted, out.Reason = false, err.Error()
 				out.Code = status.Code(workspaceError(err)).String()
+				out.ReasonCode = lifecycleclient.Reason(workspaceError(err))
 			}
 		}
 		return nil
@@ -623,6 +625,7 @@ func (s *services) PreviewWorkspaceMove(ctx context.Context, q *control.Workspac
 	if err != nil {
 		out.Admitted, out.HeadError = false, err.Error()
 		out.Code = status.Code(workspaceError(err)).String()
+		out.ReasonCode = lifecycleclient.Reason(workspaceError(err))
 		out.Reason = "workspace move: HEAD read failed: " + err.Error()
 		return out, nil
 	}

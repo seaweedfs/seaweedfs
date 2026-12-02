@@ -16,6 +16,7 @@ import (
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore"
 	"github.com/seaweedfs/seaweed-block/core/frontend/durable"
 	"github.com/seaweedfs/seaweed-block/core/replication"
+	"github.com/seaweedfs/seaweed-block/core/storage"
 )
 
 // statusRoutes are the status routes and the type each one encodes. The
@@ -28,12 +29,19 @@ var statusRoutes = []struct {
 	{"/status", "the volume's authority and health projection", reflect.TypeOf(StatusProjection{})},
 	{"/status/peers", "replication peers of the served volume", reflect.TypeOf(peersStatusBody{})},
 	{"/status/durable", "durable store state of the served volume", reflect.TypeOf(durableStatusBody{})},
+	{"/status/wal-hold", "atomic WAL hold observations scoped to this process and store open", reflect.TypeOf(walHoldStatusBody{})},
 	{"/status/recovery", "the engine's replica projection (only with recovery enabled)", reflect.TypeOf(engine.ReplicaProjection{})},
 	{"/status/chunk", "chunk store usage of a walstore-chunk volume (only with --chunk-control-endpoint)", reflect.TypeOf(chunkstore.Usage{})},
 	{"/status/nvme", "NVMe/TCP frontend counters", reflect.TypeOf(NVMeStatus{})},
 	{"/status/guests", "guests connected now through the counted frontends (NVMe/TCP, iSCSI); an observation, not complete detection", reflect.TypeOf(GuestsStatus{})},
 	{"/status/ublk", "ublk frontend counters", reflect.TypeOf(UblkStatus{})},
 	{"/status/frontend-capabilities", "the frontends this host can serve", reflect.TypeOf(FrontendCapabilitiesStatus{})},
+}
+
+type walHoldStatusBody struct {
+	ProcessID string                // holder process incarnation
+	VolumeID  string                // the served volume
+	WALHold   storage.WALHoldStatus // atomic store-open observations
 }
 
 type peersStatusBody struct {

@@ -455,7 +455,7 @@ func TestBaseInstallV3CompletePersistsTheMapUnknownOfBaseWrites(t *testing.T) {
 // An attached layer without the transition protocol still refuses, writing
 // nothing. Actual supported layers are covered by the chunk/provider controls.
 func TestBaseInstallV3BeginRefusesWithAnUnsupportedAttachedChunkLayer(t *testing.T) {
-	s, path := newMappedCheckpointStoreV3(t)
+	s, _ := newMappedCheckpointStoreV3(t)
 	cfg := ctConfig(1)
 	cfg.Bitmap = nil
 	cfg.BarrierBound = 1
@@ -463,11 +463,11 @@ func TestBaseInstallV3BeginRefusesWithAnUnsupportedAttachedChunkLayer(t *testing
 	hooks := *s.chunk.Load()
 	hooks.baseTransitionV3 = nil
 	s.chunk.Store(&hooks)
-	a0, b0 := slotsV3(t, path)
+	a0, b0 := slotsV3Of(t, s) // the store holds the file's lock: read through it
 	if _, err := s.beginBaseInstallV3(0, idA); !errors.Is(err, errV3NotYet) {
 		t.Fatalf("begin with a chunk layer attached: err = %v, want errV3NotYet", err)
 	}
-	if a, b := slotsV3(t, path); a != a0 || b != b0 {
+	if a, b := slotsV3Of(t, s); a != a0 || b != b0 {
 		t.Fatal("a refused begin wrote a descriptor slot")
 	}
 }

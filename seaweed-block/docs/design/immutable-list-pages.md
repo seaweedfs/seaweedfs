@@ -1,9 +1,11 @@
 # Immutable cleaning and intent list pages
 
-This Draft integrates the immutable codec with the existing filer/blob store,
-HEAD CAS and cleaning exclusion. It is dormant: no cut/restore/delete driver
-calls the producer or consumer yet, and no automatic cleaner policy changes.
-This is not the final format declaration or the complete V8 producer wiring.
+This consumer slice wires persisted snapshot-delete intent continuation into
+holder maintenance and adds repeated compatibility sweeps of unreachable list
+pages after root/segment/chunk removal. It preserves conditional removal,
+current-chain reachability and the existing cut/stop cancellation path.
+Cut and upload-intent producers remain deferred. Offline volume-delete CLI,
+durable volume-delete cursors and their scheduled resweep window are separate.
 
 The ProducerSeam r1 encoding reserves four pending-chain slots in HEAD:
 existing `list` plus `lists`, an optional array of at most three `ListCursor`
@@ -61,8 +63,20 @@ fields, kind confusion, identity/hash mismatch, counts, canonical ordering,
 forbidden paths and size/entry limits. Unknown newer versions are refused.
 
 The fallback cleaner stays a full mark/sweep until a separately reviewed
-switch, made safe for reachable list/intent objects. Nothing in this codec
-starts that switch or weakens existing reclamation protections.
+switch. Its catalog pass now also enumerates `lists/` in bounded pages after
+the root, segment and chunk phases, using the same holder/session and
+conditional removal guards. It authenticates the whole HEAD-reachable chain
+before removing any candidate page, preserving shared tails; a missing
+continuation stops retirement. A restarted catalog can re-enumerate from the
+beginning: completed deletions are absent and cannot be deleted again. The
+in-memory cursor only schedules retries; it grants no reclamation authority.
+Maintenance totals include list pages, with separate `plannedLists` and
+`removedLists` counters so they never count as chunks.
+
+This is the compatibility sweep, not the by-change switch. Complete V8
+producer/consumer activation, restore-source and volume-delete progress
+integration, and their crash/counting qualification remain required. No
+proportional-to-changes claim is made for this full namespace scan.
 ## Publication, continuation and retirement
 
 ```mermaid
@@ -196,9 +210,39 @@ new authority branch require exact-head model/code review before activation.
 No product delete driver calls this seam yet. The one-slot admission capacity,
 remaining producer wiring and Linux/race qualification remain outstanding.
 
+The catalog exposes `CleanSnapshotDeletePage` for an executor to resume exactly
+one page from the current durable intent. It reconstructs the store and reader
+from the full volume reference and delegates to the same guarded consumer;
+it neither claims the volume nor looks up a receipt. `pending` is meaningful
+only on success. No directory listing is used, and an unread tail is left for
+the next call. A failed cursor CAS leaves that page pending; a lost reply is
+settled from HEAD. The catalog restart controls count actual conditional
+deletions and require each completed object to be deleted once. Live-root
+reachability still has its existing manifest-read cost: absence of namespace
+enumeration is not a claim that the whole path is proportional to changes.
+Automatic maintenance and general drop/upload-intent producer wiring are not
+enabled by exposing this catalog entry point.
+
 The generic `StageListPage` rejects snapshot-delete intent before any HEAD or
 object I/O, just as generic publication and consumption reject that kind. Its
 ordinary EnsureObject adoption must never restore a snapshot-intent producer
 tag after dedicated publication protected it. The held-generic-staging control
 crosses snap end, cleaner planning and refreshed publication and proves this
 door cannot recreate an earlier cleaner's removal authority.
+
+### Candidate-shard decoding cost
+
+The by-change intent path selects the candidate's shard in `Reader.EachRef`.
+`layout.ShardSize` is the fixed 10000-entry limit; `DecodeSegment` rejects a
+larger segment. The two-chunk counting control decodes that same shard twice,
+so its bound is 20000 decoded references, rather than a full-volume scan.
+With the fixture's five-byte owner and shard-zero indexes this is at most
+1120054 encoded segment bytes (1119764 measured once saturated). It checks
+one distinct shard as well as GET, entry and byte limits: two partial shards
+are not admitted merely because their aggregate fits those limits.
+
+At 1024, 16384, 262144 and 1048576 current entries, aggregate segment bytes
+are 114452, 1119764, 1119764 and 1119764. Root bytes remain the separate
+size-dependent term: 126, 225, 2700 and 10422. The by-change segment index
+and two-level root are deferred; these measurements do not remove the
+compatibility full sweep's namespace cost.
