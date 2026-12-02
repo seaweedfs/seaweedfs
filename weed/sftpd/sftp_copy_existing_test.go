@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path"
 	"testing"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb"
@@ -29,6 +30,17 @@ func (f *copyTestFiler) LookupDirectoryEntry(_ context.Context, req *filer_pb.Lo
 		return &filer_pb.LookupDirectoryEntryResponse{Entry: entry}, nil
 	}
 	return nil, status.Error(codes.NotFound, "no entry is found")
+}
+
+func (f *copyTestFiler) ListEntries(req *filer_pb.ListEntriesRequest, stream grpc.ServerStreamingServer[filer_pb.ListEntriesResponse]) error {
+	for p, entry := range f.entries {
+		if path.Dir(p) == req.Directory {
+			if err := stream.Send(&filer_pb.ListEntriesResponse{Entry: entry}); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func (f *copyTestFiler) LookupVolume(_ context.Context, req *filer_pb.LookupVolumeRequest) (*filer_pb.LookupVolumeResponse, error) {
