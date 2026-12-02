@@ -190,7 +190,8 @@ func (s *LayoutStore) createSnapshotOperation(ctx context.Context, id, verb, nam
 					if err := s.flagTerminalOperation(ctx, op); err != nil {
 						return SnapshotOperation{}, false, err
 					}
-				} else if err := s.checkSnapshotOperationAdmission(ctx); err != nil {
+				}
+				if err := s.checkSnapshotOperationAdmission(ctx); err != nil {
 					return SnapshotOperation{}, false, err
 				}
 				return op, false, nil
