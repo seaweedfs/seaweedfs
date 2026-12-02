@@ -107,7 +107,14 @@ func TestWALStoreAdmissionFIFOOrdersRealAppends(t *testing.T) {
 			done[i] = make(chan answer, 1)
 			go func() { n, err := s.Write(uint32(i), blk(byte(i+1))); done[i] <- answer{n, err} }()
 		}
+		// Force the queued path with a prior admitted append. Healthy calls are
+		// now allowed the no-ticket path and need not enter this queue.
+		if err := s.admission.Acquire(time.Minute); err != nil {
+			t.Fatal(err)
+		}
 		start(0)
+		synctest.Wait()
+		s.admission.Release()
 		<-entered
 		start(1)
 		synctest.Wait()
@@ -189,7 +196,9 @@ func TestWALHoldLargeWriteBatchesKeepCommandArrivalUnderPressure(t *testing.T) {
 	}
 	defer s.Close()
 	s.DisableAutoFlushForRecoveryTest()
-	for i := 0; i < 224; i++ {
+	// Fill actual space, not just the hard watermark: after the first
+	// batch fewer than one small record fits, so the younger call must wait.
+	for i := 0; i < 235; i++ {
 		if _, err := s.Write(uint32(i), blk(byte(i))); err != nil {
 			t.Fatal(err)
 		}
