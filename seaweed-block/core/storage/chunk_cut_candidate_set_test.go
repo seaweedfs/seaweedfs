@@ -561,3 +561,42 @@ func TestCandidateSetCopiedWordsListTheMembers(t *testing.T) {
 		}
 	}
 }
+
+// A cut that took a recovery's request and then aborts (its copy window
+// cannot install) reissues the request under a fresh generation, so the
+// next cut still covers the clean fills it owed.
+func TestACutThatAbortsAfterTakingTheRequestReissuesIt(t *testing.T) {
+	_, l, _ := filledFreshVolume(t)
+	if _, err := l.Cut(ctTimeout(t)); err != nil { // consume the seed, empty the set
+		t.Fatal(err)
+	}
+	findings := localOracle(t)
+	l.testBeforeBarrierLockHook = func() { l.noteAllMutated() } // after prepareTouched: the barrier takes it
+	var taken uint64
+	l.testBetweenTakes = func() {
+		taken = l.touchFilledSeq.Load() // the generation the barrier just took
+		l.cowMu.Lock()
+		l.cowTransitions++ // the copy window cannot install: the cut aborts
+		l.cowMu.Unlock()
+	}
+	t.Cleanup(func() { l.testBeforeBarrierLockHook, l.testBetweenTakes = nil, nil })
+	if _, err := l.Cut(ctTimeout(t)); !errors.Is(err, errCutCOWAborted) {
+		t.Fatalf("a cut whose window cannot install: %v", err)
+	}
+	l.testBeforeBarrierLockHook, l.testBetweenTakes = nil, nil
+	l.cowMu.Lock()
+	l.cowTransitions--
+	l.cowMu.Unlock()
+	if got := l.touchFilled.Load(); got == 0 || got == taken {
+		t.Fatalf("after the aborted cut the request is %d (taken %d): want a fresh pending generation", got, taken)
+	}
+	if _, err := l.Cut(ctTimeout(t)); err != nil {
+		t.Fatal(err)
+	}
+	if f := findings(); len(f) != 0 {
+		t.Fatalf("the cut after an aborted one missed %d candidates; first: %s", len(f), f[0])
+	}
+	if got := l.touchFilled.Load(); got != 0 {
+		t.Fatalf("the next cut left request generation %d pending", got)
+	}
+}
