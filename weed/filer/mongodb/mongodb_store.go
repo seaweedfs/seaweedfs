@@ -213,8 +213,7 @@ func (store *MongodbStore) FindEntry(ctx context.Context, fullpath util.FullPath
 	var where = bson.M{"directory": dir, "name": name}
 	err = store.connect.Database(store.database).Collection(store.collectionName).FindOne(ctx, where).Decode(&data)
 	if err != mongo.ErrNoDocuments && err != nil {
-		glog.ErrorfCtx(ctx, "find %s: %v", fullpath, err)
-		return nil, filer_pb.ErrNotFound
+		return nil, fmt.Errorf("find %s: %w", fullpath, err)
 	}
 
 	if len(data.Meta) == 0 {
