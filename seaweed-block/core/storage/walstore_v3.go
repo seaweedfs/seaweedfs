@@ -28,6 +28,11 @@ import (
 // install handles; raw extent writes and frontier jumps remain refused.
 type walStoreV3State struct {
 	lastFence *fenceRecordV3 // the last completed fence in this open (recovery only)
+	// fenceSliceHook, when set, is told the bytes of each fence slice once
+	// that slice's fsync has returned (recovery progress); nil: none. It runs
+	// on the recovering goroutine, which holds the store lock: it must not
+	// take a store lock (or call anything that does, such as CheckpointLSN).
+	fenceSliceHook func(bytes uint64)
 	// layoutFresh mirrors the descriptor's layout identity: set while the
 	// local root is fresh, when no guest write may be acknowledged.
 	layoutFresh       atomic.Bool
@@ -192,12 +197,10 @@ func probeWALStoreV3At(r io.ReaderAt) error {
 // tests.
 var testSkipFenceOnRecoverV3 bool
 
-// punchHoleFn is punchHole; tests replace it to force the zero-write path.
-var punchHoleFn = punchHole
-
-// errFencePunchUnsupported is a hole punch the platform cannot do: the
-// fence writes zeros instead.
-var errFencePunchUnsupported = errors.New("storage: hole punching unsupported")
+// fenceSliceBytes is one fence slice: its zero writes and their fsync, so a
+// recovery over a slow disk reports progress every slice and the journal
+// never takes the whole WAL as one burst.
+const fenceSliceBytes = 4 << 20
 
 // fenceRecordV3 is the last completed fence: its range key, and the writer
 // and that writer's WAL write count when it completed. A fence with the same
@@ -783,7 +786,11 @@ func (s *WALStore) recoverV3(ctx context.Context) (uint64, error) {
 }
 
 // fenceV3 zeroes exactly the fence ranges and fsyncs them through the leaf
-// before any admission (DESIGN 6.6). A write error latches inside the leaf.
+// before any admission (DESIGN 6.6), in slices of fenceSliceBytes: each is
+// zero writes, then its own fsync, and only then counts and reaches
+// fenceSliceHook. The WAL stays allocated (zero-filled, not punched), so the
+// next lap's appends are overwrites. A write or fsync error latches inside
+// the leaf.
 func (s *WALStore) fenceV3(E, floor, walSize uint64, sameNonce bool, walOffset uint64) error {
 	ranges, err := fenceRangesV3(E, floor, walSize, sameNonce)
 	if err != nil {
@@ -809,51 +816,42 @@ func (s *WALStore) fenceV3(E, floor, walSize uint64, sameNonce bool, walOffset u
 			rec.writesAtFence = rec.writer.writeCountV3()
 		}
 	}
-	mode, err := configuredAllocationMode()
-	if err != nil {
-		return err
-	}
-	punch := mode == "sparse" // a prezeroed store stays allocated: zero writes
-	var punched, zeroed uint64
-	err = s.syncFile(func() error {
-		const chunk = 64 * 1024
-		var zero []byte
-		for _, r := range ranges {
-			if punch {
-				perr := punchHoleFn(s.fd, int64(walOffset+r.Off), int64(r.Len))
-				if perr == nil {
-					punched += r.Len
-					continue
+	zero := make([]byte, 64*1024)
+	for _, r := range ranges {
+		for done := uint64(0); done < r.Len; {
+			n := min(r.Len-done, fenceSliceBytes)
+			off := int64(walOffset + r.Off + done)
+			err := s.syncFile(func() error {
+				for w := uint64(0); w < n; {
+					k := min(n-w, uint64(len(zero)))
+					if _, err := s.fd.WriteAt(zero[:k], off+int64(w)); err != nil {
+						err = fmt.Errorf("storage: v3 drop fence: %w", err)
+						s.latchV3(err)
+						return err
+					}
+					w += k
 				}
-				if !punchUnsupported(perr) {
-					perr = fmt.Errorf("storage: v3 drop fence: %w", perr)
-					s.latchV3(perr)
-					return perr
-				}
-				punch = false // the filesystem cannot punch: zeros from here on
-			}
-			if zero == nil {
-				zero = make([]byte, chunk)
-			}
-			for done := uint64(0); done < r.Len; {
-				n := min(r.Len-done, chunk)
-				if _, err := s.fd.WriteAt(zero[:n], int64(walOffset+r.Off+done)); err != nil {
-					err = fmt.Errorf("storage: v3 drop fence: %w", err)
-					s.latchV3(err)
+				return nil
+			}, func() error {
+				if err := s.fd.Sync(); err != nil {
 					return err
 				}
-				done += n
+				if h := s.testAfterFenceFsync; h != nil {
+					h()
+				}
+				return nil
+			})
+			if err != nil {
+				return err
 			}
-			zeroed += r.Len
+			// A slice counts only after its fsync.
+			s.fenceZeroBytes.Add(n)
+			if v != nil && v.fenceSliceHook != nil {
+				v.fenceSliceHook(n)
+			}
+			done += n
 		}
-		return nil
-	}, s.fd.Sync)
-	if err != nil {
-		return err
 	}
-	// The fence counts only after its fsync.
-	s.fencePunchedBytes.Add(punched)
-	s.fenceZeroBytes.Add(zeroed)
 	if rec != nil {
 		v.lastFence = rec
 	}
