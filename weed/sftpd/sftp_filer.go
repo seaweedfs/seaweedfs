@@ -176,8 +176,9 @@ func (fs *SftpServer) newFileWriter(r *sftp.Request) (io.WriterAt, error) {
 		return nil, fmt.Errorf("failed to create temp file: %w", err)
 	}
 	// Without O_TRUNC the client writes into the existing file, so start from its current bytes.
+	var existing *filer_pb.Entry
 	if !r.Pflags().Trunc {
-		if err := fs.copyExistingContent(absPath, tmpFile); err != nil {
+		if existing, err = fs.copyExistingContent(absPath, tmpFile); err != nil {
 			tmpFile.Close()
 			os.Remove(tmpFile.Name())
 			return nil, err
@@ -193,6 +194,13 @@ func (fs *SftpServer) newFileWriter(r *sftp.Request) (io.WriterAt, error) {
 		uid:         fs.user.Uid,
 		gid:         fs.user.Gid,
 		offset:      0,
+	}
+	// A read-write open reads the copied bytes, so whether it may read is
+	// decided on the entry they came from. Without read permission it still
+	// writes, like a write-only open. Only reading must not upload again.
+	if r.Pflags().Read && existing != nil {
+		w.readErr = fs.checkEntryPermission(absPath, existing, "read")
+		w.skipUploadIfUnchanged = true
 	}
 	fs.trackUpload(w)
 	return w, nil
@@ -215,18 +223,20 @@ func (fs *SftpServer) checkWritable(absPath string) (*filer_pb.Entry, error) {
 	return entry, fs.checkEntryProtected(absPath, entry)
 }
 
-func (fs *SftpServer) copyExistingContent(absPath string, dst io.Writer) error {
+// copyExistingContent writes the file's content to dst and returns the entry
+// it copied, or nil when there is no file.
+func (fs *SftpServer) copyExistingContent(absPath string, dst io.Writer) (*filer_pb.Entry, error) {
 	entry, err := fs.getEntry(absPath)
 	if err == os.ErrNotExist {
-		return nil
+		return nil, nil
 	}
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if entry.IsDirectory {
-		return nil
+		return nil, nil
 	}
-	return fs.writeContent(context.Background(), absPath, entry, dst)
+	return entry, fs.writeContent(context.Background(), absPath, entry, dst)
 }
 
 // writeContent writes the file's whole logical content to dst: inline bytes,
