@@ -874,12 +874,15 @@ func (f *Filer) ensureParentDirectoryEntry(ctx context.Context, entry *Entry, di
 		// create the directory
 		now := time.Now()
 
+		// The directory takes the entry's permission bits, not its type: with
+		// a symlink's type bit as well, a mount shows the directory as a
+		// regular file.
 		dirEntry = &Entry{
 			FullPath: util.FullPath(dirPath),
 			Attr: Attr{
 				Mtime:      now,
 				Crtime:     now,
-				Mode:       os.ModeDir | entry.Mode | 0111,
+				Mode:       os.ModeDir | entry.Mode&^os.ModeType | 0111,
 				Uid:        entry.Uid,
 				Gid:        entry.Gid,
 				UserName:   entry.UserName,

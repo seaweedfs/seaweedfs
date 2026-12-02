@@ -1,0 +1,93 @@
+package s3api
+
+import (
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"testing"
+	"time"
+
+	"github.com/gorilla/mux"
+	"github.com/seaweedfs/seaweedfs/weed/cluster"
+	"github.com/seaweedfs/seaweedfs/weed/pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
+	"github.com/stretchr/testify/require"
+)
+
+// A symlink made through a mount is an entry with a target and no data. Its
+// copy must be a symlink to the same target, not an empty regular file, both
+// when it goes to another key and when a self-copy rewrites its metadata. The
+// permission bits still come from the request, as for any other copy.
+func TestCopyObjectKeepsSymlink(t *testing.T) {
+	const bucket, source, target = "copy-symlink", "env/bin/python", "python3.10"
+	for _, tt := range []struct {
+		name    string
+		self    bool
+		routed  bool
+		replace bool
+		regular bool
+	}{
+		{name: "to another key"},
+		{name: "to another key replacing metadata", replace: true},
+		{name: "onto itself replacing metadata", self: true, replace: true},
+		{name: "onto itself through the owner filer", self: true, replace: true, routed: true},
+		{name: "regular file stays regular", regular: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			filer := &copyACLFiler{ambiguousPutFiler: &ambiguousPutFiler{apply: true, entries: map[string]*filer_pb.Entry{}}}
+			address := startFakeFiler(t, filer)
+			s3a := newPutTestServer(t, address)
+			s3a.iam = &IdentityAccessManagement{}
+			s3a.bucketConfigCache = NewBucketConfigCache(time.Minute)
+			s3a.bucketConfigCache.Set(bucket, &BucketConfig{Name: bucket, Ownership: s3_constants.OwnershipObjectWriter})
+			filer.entries["/buckets/"+bucket] = &filer_pb.Entry{Name: bucket, IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}}
+			if tt.routed {
+				s3a.objectWriteLockClient = cluster.NewLockClient(s3a.option.GrpcDialOption, address)
+				s3a.objectWriteLockClient.SetRing([]pb.ServerAddress{address}, 1)
+			}
+			link := &filer_pb.Entry{Name: "python", Attributes: &filer_pb.FuseAttributes{
+				FileMode: uint32(os.ModeSymlink | 0777), SymlinkTarget: target, Mtime: 1, Crtime: 1}}
+			if tt.regular {
+				link = &filer_pb.Entry{Name: "python", Content: []byte("data"),
+					Attributes: &filer_pb.FuseAttributes{FileMode: 0755, FileSize: 4, Mtime: 1, Crtime: 1}}
+			}
+			filer.entries["/buckets/"+bucket+"/"+source] = link
+
+			key := "copied/python"
+			if tt.self {
+				key = source
+			}
+			req := httptest.NewRequest(http.MethodPut, "/"+bucket+"/"+key, nil)
+			req = mux.SetURLVars(req, map[string]string{"bucket": bucket, "object": key})
+			req.Header.Set("X-Amz-Copy-Source", "/"+bucket+"/"+source)
+			if tt.replace {
+				req.Header.Set(s3_constants.AmzUserMetaDirective, DirectiveReplace)
+				req.Header.Set("X-Amz-Meta-Note", "new")
+			}
+			rr := httptest.NewRecorder()
+			s3a.CopyObjectHandler(rr, req)
+			require.Equal(t, http.StatusOK, rr.Code, rr.Body.String())
+
+			filer.mu.Lock()
+			defer filer.mu.Unlock()
+			stored := filer.entries["/buckets/"+bucket+"/"+key]
+			require.NotNil(t, stored)
+			if tt.regular {
+				require.Equal(t, defaultFileMode, stored.Attributes.FileMode)
+				require.Empty(t, stored.Attributes.SymlinkTarget)
+				require.Equal(t, []byte("data"), stored.Content)
+				return
+			}
+			require.Equal(t, uint32(os.ModeSymlink)|defaultFileMode, stored.Attributes.FileMode,
+				"copy of a symlink stored mode %v", os.FileMode(stored.Attributes.FileMode))
+			require.Equal(t, target, stored.Attributes.SymlinkTarget)
+			if tt.replace {
+				require.Equal(t, []byte("new"), stored.Extended["X-Amz-Meta-Note"])
+			}
+			if tt.routed {
+				require.Len(t, filer.updates, 1, "the self-copy must commit through the owner")
+			}
+		})
+	}
+}

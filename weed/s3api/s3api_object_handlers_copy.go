@@ -442,6 +442,7 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 			if updatedEntry.IsDirectory {
 				updatedEntry.Attributes.FileMode |= uint32(os.ModeDir)
 			}
+			keepSymlink(updatedEntry.Attributes, currentEntry.Attributes)
 			updatedEntry.Attributes.Mtime = t.Unix()
 			size = int64(filer.FileSize(currentEntry))
 			if owner != "" {
@@ -624,6 +625,7 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 		},
 		Extended: dstMeta.Extended,
 	}
+	keepSymlink(dstEntry.Attributes, entry.Attributes)
 
 	// For zero-size files or files without chunks, handle inline content
 	// This includes encrypted inline files that need decryption/re-encryption
@@ -791,6 +793,18 @@ func (s3a *S3ApiServer) applyCopyObjectLockHeaders(r *http.Request, dstBucket, d
 		return mapValidationErrorToS3Error(err)
 	}
 	return s3err.ErrNone
+}
+
+// keepSymlink keeps the copy of a symlink a symlink to the same target. A copy
+// takes its permission bits from the request, and a symlink made through a
+// mount has no data, so without its type and target the copy would be an
+// empty regular file.
+func keepSymlink(dst, src *filer_pb.FuseAttributes) {
+	if dst == nil || os.FileMode(src.GetFileMode())&os.ModeSymlink == 0 {
+		return
+	}
+	dst.FileMode |= uint32(os.ModeSymlink)
+	dst.SymlinkTarget = src.GetSymlinkTarget()
 }
 
 func cloneProtoEntry(entry *filer_pb.Entry) *filer_pb.Entry {
