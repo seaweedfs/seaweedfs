@@ -104,7 +104,11 @@ func (p *Publisher) forcedMoveBarrierV100Locked(lease *WorkspaceLease, deadline 
 func (p *Publisher) renewV100Locked(volume, holder string, epoch uint64, lv *leaseView, now time.Time) (WorkspaceLease, error) {
 	grant := now.Add(p.workspaceTTL)
 	if h := time.Unix(0, lv.d.horizon); grant.After(h) {
-		grant = h
+		// Clamped to the horizon, as the time left to it from now: the grant
+		// (and the deadline it raises, which the level-1 barrier reads after
+		// a finalize) keeps now's monotonic reading, so a wall-clock step
+		// cannot move it.
+		grant = now.Add(h.Sub(now))
 	}
 	// A grant without positive host validity would make the host fence on an
 	// invalid reply; refuse with an error instead.

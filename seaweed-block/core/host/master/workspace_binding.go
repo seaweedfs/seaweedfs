@@ -277,6 +277,11 @@ func (h *Host) admitWorkspacePublication(ask authority.AssignmentAsk, publish fu
 		epoch = line.Epoch
 	}
 	server := h.workspaceSourceHost(ask.VolumeID, ask.ReplicaID, epoch)
+	// The format gate at the last boundary: an ask decided on observations
+	// taken before its server reported a lower read level is not published.
+	if why := h.formatTooOld(server); why != "" {
+		return fmt.Errorf("workspace publication: %s", why)
+	}
 	b := lifecycle.WorkspaceBinding{VolumeID: ask.VolumeID, ServerID: server, DataAddr: ask.DataAddr, CtrlAddr: ask.CtrlAddr}
 	if bound {
 		matched := false

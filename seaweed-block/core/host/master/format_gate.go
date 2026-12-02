@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	control "github.com/seaweedfs/seaweed-block/core/rpc/control"
 	"github.com/seaweedfs/seaweed-block/core/rpc/lifecycleclient"
@@ -15,29 +16,89 @@ import (
 	"google.golang.org/grpc/status"
 )
 
-// readsLevels holds each server's reported format read level (its latest
-// heartbeat's reads_level), in memory only. A registered server with no
-// report since this master started reads level 0: unknown counts as old, so
-// a silent host never lets the format be finalized past it.
+// readsLevels holds the format read level each reporting process of a
+// server sent (its latest heartbeat's reads_level), in memory only. One
+// server id is shared by its per-volume processes, which may run different
+// binaries, so a server reads the lowest level any of its processes reported
+// within the freshness window (a process silent longer has gone). A
+// registered server with no such report reads level 0: unknown counts as
+// old, so a silent host never lets the format be finalized past it.
 type readsLevels struct {
-	mu    sync.Mutex
-	level map[string]uint32
+	mu     sync.Mutex
+	window time.Duration
+	now    func() time.Time
+	procs  map[string]map[string]procLevel // server -> process -> report
 }
 
-func newReadsLevels() *readsLevels { return &readsLevels{level: map[string]uint32{}} }
+type procLevel struct {
+	level uint32
+	seen  time.Time
+}
 
-func (r *readsLevels) note(server string, level uint32) {
+func newReadsLevels(window time.Duration) *readsLevels {
+	return &readsLevels{window: window, now: time.Now, procs: map[string]map[string]procLevel{}}
+}
+
+// note records the level process (of server) reported now.
+func (r *readsLevels) note(server, process string, level uint32) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.level[server] = level
+	if r.procs[server] == nil {
+		r.procs[server] = map[string]procLevel{}
+	}
+	r.procs[server][process] = procLevel{level: level, seen: r.now()}
 }
 
-// of is server's reported read level and whether it has reported.
+// of is the lowest level server's processes reported within the window,
+// and whether any did.
 func (r *readsLevels) of(server string) (uint32, bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	l, ok := r.level[server]
-	return l, ok
+	cutoff := r.now().Add(-r.window)
+	var low uint32
+	found := false
+	for p, e := range r.procs[server] {
+		if e.seen.Before(cutoff) {
+			delete(r.procs[server], p)
+			continue
+		}
+		if !found || e.level < low {
+			low, found = e.level, true
+		}
+	}
+	return low, found
+}
+
+// below names server's processes that reported a level below level within
+// the window, sorted, each as "process (reads level N)".
+func (r *readsLevels) below(server string, level uint32) []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	cutoff := r.now().Add(-r.window)
+	var out []string
+	for p, e := range r.procs[server] {
+		if !e.seen.Before(cutoff) && e.level < level {
+			out = append(out, fmt.Sprintf("%s (reads level %d)", p, e.level))
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// heartbeatProcess names the reporting process of a heartbeat: its slot's
+// incarnation (new on every process start), else its slot's data address.
+func heartbeatProcess(slots []*control.HeartbeatSlot) string {
+	for _, s := range slots {
+		if s.GetIncarnation() != "" {
+			return s.GetIncarnation()
+		}
+	}
+	for _, s := range slots {
+		if s.GetDataAddr() != "" {
+			return s.GetDataAddr()
+		}
+	}
+	return ""
 }
 
 // formatLevelState is the cluster's format level in memory: 0 until the
@@ -69,7 +130,7 @@ func (h *Host) formatTooOld(server string) string {
 	if !ok {
 		return fmt.Sprintf("node %q has not reported its format read level; the cluster's format level is %d", server, h.formatLevel())
 	}
-	return fmt.Sprintf("node %q reads format level %d; the cluster's format level is %d (binary_too_old)", server, reads, h.formatLevel())
+	return fmt.Sprintf("node %q reads format level %d (the lowest of its processes); the cluster's format level is %d (binary_too_old)", server, reads, h.formatLevel())
 }
 
 // belowLevel lists the given servers whose reported read level is below
@@ -82,7 +143,7 @@ func (h *Host) belowLevel(servers []string, level uint32) []string {
 		case !ok:
 			out = append(out, fmt.Sprintf("%s (no report)", s))
 		case reads < level:
-			out = append(out, fmt.Sprintf("%s (reads level %d)", s, reads))
+			out = append(out, fmt.Sprintf("%s (process %s)", s, strings.Join(h.reads.below(s, level), ", ")))
 		}
 	}
 	sort.Strings(out)

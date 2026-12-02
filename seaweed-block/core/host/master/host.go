@@ -270,7 +270,7 @@ func New(cfg Config) (*Host, error) {
 		topo:     cfg.Topology,
 		events:   newEventRing(1024),
 		journal:  newJournalIsolation(storeident.Identity{}), // sampled once the store exists
-		reads:    newReadsLevels(),
+		reads:    newReadsLevels(cfg.Freshness.EffectiveFreshnessWindow()),
 	}
 
 	boot, err := bootstrap.BootstrapWithOptions(cfg.AuthorityStoreDir, ctrl, bootstrap.Options{

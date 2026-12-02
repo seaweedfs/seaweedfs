@@ -5,6 +5,8 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -124,7 +126,7 @@ func TestTheForcedBarrierFollowsTheFormatLevel(t *testing.T) {
 	disk, _ := newTempStore(t)
 	c := newTestClock()
 	p := level0Publisher(t, disk, 30*time.Second, c)
-	p.CloseWorkspaceExtenders() // horizon stays t=45
+	p.CloseWorkspaceExtenders()  // horizon stays t=45
 	bindAndGrant(t, p, "v", "r") // deadline t=30, horizon t=45, skew 4
 	c.at(40)
 	if err := p.WorkspaceForcedMoveAdmitted(context.Background(), "v", "f", "r", 1); err == nil {
@@ -163,5 +165,36 @@ func TestTheForcedBarrierFollowsTheFormatLevel(t *testing.T) {
 	c2.at(54)
 	if err := p2.WorkspaceForcedMoveAdmitted(context.Background(), "v", "f", "r", 1); err != nil {
 		t.Fatalf("after the finalize at t=54 (level 0 would wait for the horizon t=65 plus skew): %v", err)
+	}
+}
+
+// A clamped level-0 grant raises the deadline with this process's monotonic
+// reading, so the level-1 barrier after a finalize (with no renewal after
+// it) cannot be moved by a wall-clock step (codex01's AMEND P1 1).
+func TestAClampedLevel0GrantKeepsTheMonotonicReading(t *testing.T) {
+	disk, _ := newTempStore(t)
+	base := time.Now() // monotonic
+	var offset atomic.Int64
+	clock := func() time.Time { return base.Add(time.Duration(offset.Load())) }
+	p := NewPublisher(nil, WithStore(disk), WithWorkspaceLeaseConfig(30*time.Second, clock), WithWorkspaceMaxClockSkew(4*time.Second), WithFormatLevel(0))
+	p.CloseWorkspaceExtenders() // no extension: the horizon stays first grant + 45 s
+	bindAndGrant(t, p, "v", "r")
+	offset.Store(int64(20 * time.Second))
+	l, err := p.RenewWorkspaceLease(context.Background(), "v", "r", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := base.Add(45 * time.Second).UnixNano(); l.ExpiresAtNS != want {
+		t.Fatalf("renewal at +20 s: grant %d, want the horizon %d (clamped)", l.ExpiresAtNS, want)
+	}
+	p.FinalizeFormatLevel()
+	p.mu.Lock()
+	d := p.leaseDeadlineLocked("v")
+	p.mu.Unlock()
+	if !strings.Contains(d.String(), "m=") {
+		t.Fatalf("the clamped deadline %s has no monotonic reading: a wall-clock step after the finalize would move the barrier", d)
+	}
+	if !d.Equal(base.Add(45 * time.Second)) {
+		t.Fatalf("the clamped deadline %s, want base + 45 s", d)
 	}
 }

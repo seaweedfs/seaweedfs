@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/seaweedfs/seaweed-block/core/adapter"
 	"github.com/seaweedfs/seaweed-block/core/lifecycle"
@@ -175,7 +176,7 @@ func TestFinalizeFormatNeedsEveryRegisteredHostAndIsDurable(t *testing.T) {
 	for _, step := range []struct {
 		reads *uint32
 		want  string
-	}{{nil, "node-b (no report)"}, {ptr(uint32(0)), "node-b (reads level 0)"}} {
+	}{{nil, "node-b (no report)"}, {ptr(uint32(0)), "node-b (process 127.0.0.1:19311 (reads level 0))"}} {
 		if step.reads != nil {
 			if err := r.fgHeartbeat("node-b", *step.reads); err != nil {
 				t.Fatal(err)
@@ -278,5 +279,101 @@ func TestAFailedFinalizeWriteLeavesLevel0(t *testing.T) {
 	}
 	if r.m.formatLevel() != 0 || r.m.Publisher().FormatLevel() != 0 {
 		t.Fatalf("a failed finalize switched the level: master %d, publisher %d", r.m.formatLevel(), r.m.Publisher().FormatLevel())
+	}
+}
+
+// fgProcessHeartbeat sends a heartbeat of one of server's processes (its
+// incarnation) for vol, reporting reads.
+func (r *isolationRig) fgProcessHeartbeat(server, incarnation, vol string, reads uint32) error {
+	_, err := r.obs.ReportHeartbeat(r.ctx, &control.HeartbeatReport{ServerId: server, SentAt: timestamppb.Now(), Reachable: true, Eligible: true, ReadsLevel: reads,
+		Slots: []*control.HeartbeatSlot{{VolumeId: vol, ReplicaId: "r-" + incarnation, DataAddr: hbPorts[server][0], CtrlAddr: hbPorts[server][1], Incarnation: incarnation}}})
+	return err
+}
+
+// One server id is shared by its per-volume processes, which may run
+// different binaries: an old process's level 0 is not hidden by a new
+// process's later level 1. The finalize is refused naming the old process;
+// at level 1 the server takes no new work while the old process is live,
+// and the new process's own heartbeat is taken (FormatGate: a host is a
+// process; codex01's AMEND P1 3).
+func TestAServerReadsTheLowestLevelOfItsProcesses(t *testing.T) {
+	r := newIsolationRig(t, false, t.TempDir(), t.TempDir())
+	if err := r.fgHeartbeat("node-a", 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.fgProcessHeartbeat("node-b", "old-proc", "va", 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.fgProcessHeartbeat("node-b", "new-proc", "vb", 1); err != nil {
+		t.Fatal(err)
+	}
+	_, err := r.lc.FinalizeFormat(r.ctx, &control.FinalizeFormatRequest{Level: 1})
+	if reasonOf(err) != lifecycleclient.ReasonFormatHostsTooOld || !strings.Contains(status.Convert(err).Message(), "old-proc (reads level 0)") {
+		t.Fatalf("finalize with an old process beside a new one on node-b: %v", err)
+	}
+	r.m.format.v.Store(1)
+	if r.m.formatEligible("node-b") {
+		t.Fatal("level 1: node-b is eligible while its old process is live")
+	}
+	if err := r.fgProcessHeartbeat("node-b", "new-proc", "vb", 1); err != nil {
+		t.Fatalf("level 1: the new process's own heartbeat was refused: %v", err)
+	}
+	if err := r.fgProcessHeartbeat("node-b", "old-proc", "va", 0); !binaryTooOld(err) {
+		t.Fatalf("level 1: the old process's heartbeat: %v", err)
+	}
+}
+
+// A process silent longer than the freshness window has gone: it no longer
+// holds its server's level down.
+func TestAGoneProcessNoLongerHoldsItsServersLevel(t *testing.T) {
+	rl := newReadsLevels(time.Minute)
+	now := time.Unix(1000, 0)
+	rl.now = func() time.Time { return now }
+	rl.note("s", "old", 0)
+	rl.note("s", "new", 1)
+	if l, ok := rl.of("s"); !ok || l != 0 {
+		t.Fatalf("both live: level %d %v, want 0", l, ok)
+	}
+	now = now.Add(2 * time.Minute)
+	rl.note("s", "new", 1)
+	if l, ok := rl.of("s"); !ok || l != 1 {
+		t.Fatalf("the old process silent past the window: level %d %v, want 1", l, ok)
+	}
+}
+
+// A bind decided on a server's observations is not published once another
+// of that server's processes reports a lower read level: the publication
+// boundary judges the server's current capability (codex01's AMEND P1 2).
+// The control, with no old process, binds.
+func TestAPublicationToAServerThatTurnedOutOldIsRefused(t *testing.T) {
+	for _, old := range []bool{true, false} {
+		t.Run(map[bool]string{true: "old-process", false: "control"}[old], func(t *testing.T) {
+			r := newIsolationRig(t, false, t.TempDir(), t.TempDir())
+			if old {
+				if err := r.fgProcessHeartbeat("node-b", "old-proc", "other", 0); err != nil {
+					t.Fatal(err)
+				}
+			}
+			r.m.format.v.Store(1)
+			r.createVolume(t, "v")
+			r.place(t, "v", "node-b")
+			if _, err := r.obs.ReportHeartbeat(r.ctx, &control.HeartbeatReport{ServerId: "node-b", SentAt: timestamppb.Now(), Reachable: true, Eligible: true, ReadsLevel: 1,
+				Slots: []*control.HeartbeatSlot{{VolumeId: "v", ReplicaId: "r1", DataAddr: "127.0.0.1:19301", CtrlAddr: "127.0.0.1:19302", Incarnation: "new-proc", Reachable: true, Eligible: true}}}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := r.m.RunLifecycleProductTick(); err != nil {
+				t.Fatal(err)
+			}
+			bound := false
+			for end := time.Now().Add(3 * time.Second); time.Now().Before(end) && !bound; time.Sleep(50 * time.Millisecond) {
+				_, bound = r.m.Publisher().VolumeAuthorityLine("v")
+			}
+			if old && bound {
+				t.Fatal("v was bound on node-b while an old process of node-b is live at level 1")
+			}
+			if !old && !bound {
+				t.Fatal("control: v was not bound on node-b, whose only process reads level 1")
+			}
+		})
 	}
 }
