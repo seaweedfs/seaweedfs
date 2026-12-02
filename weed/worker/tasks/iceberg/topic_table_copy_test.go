@@ -745,6 +745,40 @@ func TestTopicTableCommitConflicts(t *testing.T) {
 		}
 		assertEachOffsetOnce(t, f.allRows(t), map[string][]int64{topictable.PartitionName(f.topic, p): offsetsFrom(0, 4)})
 	})
+
+	t.Run("another writer copied one of the partitions", func(t *testing.T) {
+		f := newTopicTableFixture(t, nil)
+		a, b := partitionOf(gen2, 0, 2048), partitionOf(gen2, 2048, 4096)
+		f.writeLog(t, a, ts, entries(0, 4, ts)...)
+		f.writeLog(t, a, ts, entries(4, 5, ts)...)
+		f.writeLog(t, b, ts, entries(0, 3, ts)...)
+		f.writeLog(t, b, ts, entries(3, 4, ts)...)
+		nameA, nameB := topictable.PartitionName(f.topic, a), topictable.PartitionName(f.topic, b)
+		runBytes := topicTableRunBytes
+		t.Cleanup(func() { topicTableRunBytes = runBytes })
+		var otherErr error
+		f.fs.beforeUpdate = func(*fakeFilerServer, *filer_pb.UpdateEntryRequest) error {
+			// the other run stops after its first partition
+			topicTableRunBytes = 1
+			defer func() { topicTableRunBytes = runBytes }()
+			_, otherErr = (&Handler{}).copyTopicTable(context.Background(), f.client, f.topic, f.table, nil)
+			return nil
+		}
+		result := f.copy(t)
+		if otherErr != nil {
+			t.Fatal(otherErr)
+		}
+		if !result.committed || result.rows != 3 || result.files != 1 {
+			t.Fatalf("the retry committed %+v, want only %s's 3 rows in 1 file", result, nameB)
+		}
+		assertEachOffsetOnce(t, f.allRows(t), map[string][]int64{nameA: offsetsFrom(0, 4), nameB: offsetsFrom(0, 3)})
+		if got := f.committedOffsets(t); got[nameA] != 4 || got[nameB] != 3 {
+			t.Fatalf("offsets %v", got)
+		}
+		if got := len(f.fs.listDir(path.Join(s3tables.TablesPath, "lake", f.setup.dataPath(), "data", nameA))); got != 1 {
+			t.Fatalf("%d data files for %s, want only the other run's", got, nameA)
+		}
+	})
 }
 
 // An update of the table entry that fails without an answer may have landed;
