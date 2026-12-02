@@ -3,6 +3,7 @@ package filer
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/util"
@@ -16,6 +17,9 @@ func (f *Filer) StreamListRecursiveEntries(ctx context.Context, p, startPath uti
 	lister, ok := f.Store.(RecursiveLister)
 	if !ok {
 		return "", ErrUnsupportedRecursiveListing
+	}
+	if p = util.FullPath(strings.TrimSuffix(string(p), "/")); p == "" {
+		p = "/"
 	}
 	if f.RemoteStorage != nil {
 		for _, mount := range f.RemoteStorage.MountedDirectories() {

@@ -98,6 +98,17 @@ func TestStreamListRecursiveEntries(t *testing.T) {
 		require.Equal(t, expect, got)
 	})
 
+	t.Run("a trailing slash lists the same subtree", func(t *testing.T) {
+		got, _ := list(t, "", "", 1<<20, -1)
+		var withSlash []string
+		_, err := f.StreamListRecursiveEntries(ctx, "/buckets/b/", "", "", 1<<20, func(e *Entry) (bool, error) {
+			withSlash = append(withSlash, string(e.FullPath))
+			return true, nil
+		})
+		require.NoError(t, err)
+		require.Equal(t, got, withSlash)
+	})
+
 	t.Run("a callback that stops ends at its entry", func(t *testing.T) {
 		got, last := list(t, "", "", 1<<20, 5)
 		require.Equal(t, want[:5], got)
@@ -112,6 +123,10 @@ func TestStreamListRecursiveEntries(t *testing.T) {
 		require.ErrorIs(t, err, ErrUnsupportedRecursiveListing, "a remote mount below")
 		_, err = f.StreamListRecursiveEntries(ctx, "/buckets/b/d01/x", "", "", 10, func(*Entry) (bool, error) { return true, nil })
 		require.ErrorIs(t, err, ErrUnsupportedRecursiveListing, "inside a remote mount")
+		_, err = f.StreamListRecursiveEntries(ctx, "/buckets/b/", "", "", 10, func(*Entry) (bool, error) { return true, nil })
+		require.ErrorIs(t, err, ErrUnsupportedRecursiveListing, "a remote mount below a directory with a trailing slash")
+		_, err = f.StreamListRecursiveEntries(ctx, "", "", "", 10, func(*Entry) (bool, error) { return true, nil })
+		require.ErrorIs(t, err, ErrUnsupportedRecursiveListing, "a remote mount below an empty directory")
 		f.RemoteStorage = nil
 
 		wrapper := NewFilerStoreWrapper(store)
