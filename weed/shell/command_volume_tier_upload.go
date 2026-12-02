@@ -211,6 +211,15 @@ func doVolumeTierUpload(commandEnv *CommandEnv, writer io.Writer, collectionPatt
 		}
 	}
 
+	// Every replica now holds the source's .idx and loaded as a tiered volume
+	// that accepts deletes; let the source accept them too, or a delete lands
+	// on the copies and fails on the source until it is reloaded.
+	if len(existingLocations) > 1 {
+		if err = markVolumeState(context.Background(), commandEnv.option.GrpcDialOption, vid, existingLocations[0].ServerAddress(), false, true, false); err != nil {
+			return fmt.Errorf("allow deletes on volume %d at %s: %v", vid, existingLocations[0].Url, err)
+		}
+	}
+
 	return nil
 }
 
