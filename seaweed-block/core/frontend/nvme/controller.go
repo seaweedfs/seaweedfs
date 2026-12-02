@@ -67,6 +67,7 @@ type adminController struct {
 	// Set Features state (11b A11/A12). Values the host asked
 	// for; Get Features returns the same values back.
 	numQueues uint32 // DW0 response for Feature 0x07; low 16 = NSQR, high 16 = NCQR
+	acre      bool   // negotiated Advanced Command Retry Enable (volatile)
 	kato      uint32 // Keep Alive Timeout, milliseconds
 
 	// Single-slot pending AER (QA finding testing-#2, AERL=0
@@ -186,6 +187,7 @@ func (c *adminController) setCC(newCC uint32) uint32 {
 		c.csts |= 0x01 // set RDY
 	} else {
 		c.csts &^= 0x01 // clear RDY
+		c.acre = false
 	}
 	_ = prevEN // kept for future state-transition logging
 	return c.csts
@@ -264,4 +266,16 @@ func (c *adminController) clearPendingAER() {
 	c.pendingAERCID = 0
 	c.pendingAERHasCID = false
 	c.mu.Unlock()
+}
+
+func (c *adminController) setACRE(enabled bool) {
+	c.mu.Lock()
+	c.acre = enabled
+	c.mu.Unlock()
+}
+
+func (c *adminController) getACRE() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.acre
 }

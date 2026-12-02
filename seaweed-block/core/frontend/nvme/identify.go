@@ -77,6 +77,8 @@ func (s *Session) handleAdminIdentify(req *Request) error {
 // §6 stop rule #4 ("advertised ≡ implemented").
 func (s *Session) buildIdentifyController() []byte {
 	buf := make([]byte, identifySize)
+	binary.LittleEndian.PutUint16(buf[128:130], 1)  // CRDT1, 100 ms units
+	binary.LittleEndian.PutUint16(buf[130:132], 10) // CRDT2, readiness retry delay: 1 s
 
 	subNQN := s.ctrlSubNQN()
 	volumeID := s.ctrlVolumeID()
