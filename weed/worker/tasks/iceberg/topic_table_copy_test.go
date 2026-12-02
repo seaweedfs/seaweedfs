@@ -716,7 +716,7 @@ func TestTopicTableCommitConflicts(t *testing.T) {
 		if otherErr != nil {
 			t.Fatal(otherErr)
 		}
-		if result.committed {
+		if result.committed || result.rows != 0 || result.files != 0 {
 			t.Fatalf("both writers committed: %+v", result)
 		}
 		name := topictable.PartitionName(f.topic, p)
@@ -737,7 +737,7 @@ func TestTopicTableCommitConflicts(t *testing.T) {
 			fs.putEntry(req.Directory, req.Entry.Name, rewritten)
 			return nil
 		}
-		if result := f.copy(t); !result.committed {
+		if result := f.copy(t); !result.committed || result.rows != 4 || result.files != 1 {
 			t.Fatalf("the retry did not commit: %+v", result)
 		}
 		if f.fs.updateCalls != 2 {

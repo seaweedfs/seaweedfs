@@ -124,7 +124,6 @@ func (h *Handler) copyTopicTable(ctx context.Context, client filer_pb.SeaweedFil
 		}
 	}()
 	planned := map[string]topicTableRange{}
-	var rows int64
 	for _, p := range partitions {
 		if w.written >= topicTableRunBytes {
 			break
@@ -137,11 +136,10 @@ func (h *Handler) copyTopicTable(ctx context.Context, client filer_pb.SeaweedFil
 		if sealed.End <= start {
 			continue
 		}
-		n, end, err := w.copyPartition(ctx, sealed, start)
+		_, end, err := w.copyPartition(ctx, sealed, start)
 		if err != nil {
 			return nil, fmt.Errorf("copy %s from offset %d: %w", sealed.Name, start, err)
 		}
-		rows += n
 		planned[sealed.Name] = topicTableRange{start: start, end: end}
 	}
 	if len(planned) == 0 {
@@ -159,9 +157,6 @@ func (h *Handler) copyTopicTable(ctx context.Context, client filer_pb.SeaweedFil
 		return checkTopicTableOwner(current, t, tt)
 	})
 	done = true
-	if result != nil {
-		result.rows = rows
-	}
 	return result, err
 }
 
@@ -445,6 +440,9 @@ func (w *topicTableWriter) commit(ctx context.Context, tablePath, metadataFileNa
 	}
 	w.remove(dropped)
 	result.files = int64(len(kept))
+	for _, file := range kept {
+		result.rows += file.dataFile.Count()
+	}
 	if !result.committed {
 		result.message = "another writer already copied these offsets"
 	}
