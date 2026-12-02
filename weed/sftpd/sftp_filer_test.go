@@ -19,6 +19,7 @@ import (
 	"github.com/pkg/sftp"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/security"
 	"github.com/seaweedfs/seaweedfs/weed/sftpd/user"
 	"google.golang.org/grpc"
@@ -45,7 +46,7 @@ func TestPutFileEscapesQueryInjection(t *testing.T) {
 	fs := &SftpServer{filerAddr: pb.ServerAddress(strings.TrimPrefix(ts.URL, "http://"))}
 
 	malicious := "/home/alice/steal?cp.from=/home/bob/secret.txt"
-	if err := fs.putFile(malicious, strings.NewReader("dummy"), nil, 0644); err != nil {
+	if err := fs.putFile(malicious, strings.NewReader("dummy"), nil, 0644, nil); err != nil {
 		t.Fatalf("putFile: %v", err)
 	}
 
@@ -324,7 +325,8 @@ func TestUploadFileMode(t *testing.T) {
 }
 
 // An fsetstat on an upload's handle, as "put -p" sends before closing, finds
-// no entry yet: it has to wait for the upload and apply then.
+// no entry yet: it has to wait for the upload and apply then, even when the
+// upload took the bucket's default retention.
 func TestSetstatOnBufferingUpload(t *testing.T) {
 	fs, fake := newLockTestServer(t, map[string]*filer_pb.Entry{
 		"/buckets/plain": {Name: "plain", IsDirectory: true},
@@ -334,7 +336,9 @@ func TestSetstatOnBufferingUpload(t *testing.T) {
 		body, _ := io.ReadAll(r.Body)
 		gotMode, gotBody = r.URL.Query().Get("mode"), string(body)
 		fake.mu.Lock()
-		fake.entries[r.URL.Path] = &filer_pb.Entry{Name: path.Base(r.URL.Path), Attributes: &filer_pb.FuseAttributes{FileMode: 0644, FileSize: uint64(len(body)), MtimeNs: 123}}
+		entry := lockedEntry(path.Base(r.URL.Path), map[string]string{s3_constants.ExtObjectLockModeKey: s3_constants.RetentionModeCompliance, s3_constants.ExtRetentionUntilDateKey: retainUntil(time.Hour)})
+		entry.Attributes = &filer_pb.FuseAttributes{FileMode: 0644, FileSize: uint64(len(body)), MtimeNs: 123}
+		fake.entries[r.URL.Path] = entry
 		fake.mu.Unlock()
 		_, _ = w.Write([]byte(`{}`))
 	}))

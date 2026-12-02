@@ -156,13 +156,5 @@ func (w *SeaweedSftpFileWriter) Close() error {
 	}
 
 	// Stream the file to the absolute path (after HomeDir translation)
-	if err := w.fs.putFile(w.absPath, w.tmpFile, w.fs.user, mode); err != nil {
-		return err
-	}
-	for _, st := range w.setStats {
-		if err := w.fs.setFileStat(w.absPath, st.flags, st.attrs); err != nil {
-			return err
-		}
-	}
-	return nil
+	return w.fs.putFile(w.absPath, w.tmpFile, w.fs.user, mode, w.setStats)
 }
