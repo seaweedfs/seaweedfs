@@ -89,7 +89,7 @@ func TestWALStoreV3SameOpenRecoveryAfterWritesStillFences(t *testing.T) {
 	}
 }
 
-// The fence runs in 4 MiB slices: each is zero-written, fsynced, and only
+// The fence runs in 1 MiB slices: each is zero-written, synced, and only
 // then counted and reported to the slice hook, in order.
 func TestWALStoreV3FenceSlicesCountAfterEachSync(t *testing.T) {
 	const walSize = 2*fenceSliceBytes + 1<<20
