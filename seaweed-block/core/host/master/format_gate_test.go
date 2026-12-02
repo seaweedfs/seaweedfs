@@ -476,9 +476,10 @@ func TestAHeldAskIsRefusedAfterItsServerTurnsOutOld(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			entered, release := make(chan struct{}), make(chan struct{})
+			entered, release, hookDone := make(chan struct{}), make(chan struct{}), make(chan struct{})
 			result := make(chan error, 1)
-			var once sync.Once
+			var once, releaseOnce sync.Once
+			releaseHold := func() { releaseOnce.Do(func() { close(release) }) }
 			m.testPublicationAdmission = func(ask authority.AssignmentAsk, next func() error) error {
 				if ask.VolumeID != "v" {
 					return next()
@@ -488,6 +489,7 @@ func TestAHeldAskIsRefusedAfterItsServerTurnsOutOld(t *testing.T) {
 				if !held {
 					return next()
 				}
+				defer close(hookDone)
 				close(entered)
 				<-release
 				err := next()
@@ -497,6 +499,21 @@ func TestAHeldAskIsRefusedAfterItsServerTurnsOutOld(t *testing.T) {
 			m.format.v.Store(1)
 			m.Start()
 			t.Cleanup(func() { closeTestMaster(t, m) })
+			// Runs before the master's close (cleanups run last-in first): a
+			// failure before the release frees the held admission, and its
+			// return is joined (bounded) so Publisher.Run is never stranded.
+			t.Cleanup(func() {
+				releaseHold()
+				select {
+				case <-entered:
+					select {
+					case <-hookDone:
+					case <-time.After(10 * time.Second):
+						t.Error("the held publication admission did not return after its release")
+					}
+				default: // the hold was never reached
+				}
+			})
 			conn, err := grpc.NewClient(m.Addr(), grpc.WithTransportCredentials(insecure.NewCredentials()))
 			if err != nil {
 				t.Fatal(err)
@@ -525,7 +542,7 @@ func TestAHeldAskIsRefusedAfterItsServerTurnsOutOld(t *testing.T) {
 			if downgrade {
 				_ = r.fgProcessHeartbeat("node-b", "old-proc", "other", 0) // refused at level 1, but its level is recorded
 			}
-			close(release)
+			releaseHold()
 			var got error
 			select {
 			case got = <-result:
