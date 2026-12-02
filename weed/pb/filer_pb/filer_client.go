@@ -310,8 +310,9 @@ func doMkdir(ctx context.Context, client SeaweedFilerClient, parentDirectoryPath
 	return nil
 }
 
-func MkFile(ctx context.Context, filerClient FilerClient, parentDirectoryPath string, fileName string, chunks []*FileChunk, fn func(entry *Entry)) error {
-	return filerClient.WithFilerClient(false, func(client SeaweedFilerClient) error {
+// MkFile creates a file entry and returns the filer's log stamp of the create.
+func MkFile(ctx context.Context, filerClient FilerClient, parentDirectoryPath string, fileName string, chunks []*FileChunk, fn func(entry *Entry)) (logTsNs int64, err error) {
+	err = filerClient.WithFilerClient(false, func(client SeaweedFilerClient) error {
 
 		entry := &Entry{
 			Name:        fileName,
@@ -336,13 +337,15 @@ func MkFile(ctx context.Context, filerClient FilerClient, parentDirectoryPath st
 		}
 
 		glog.V(1).InfofCtx(ctx, "create file: %s/%s", parentDirectoryPath, fileName)
-		if err := CreateEntry(ctx, client, request); err != nil {
+		resp, err := CreateEntryWithResponse(ctx, client, request)
+		if err != nil {
 			glog.V(0).InfofCtx(ctx, "create file %s/%s: %v", parentDirectoryPath, fileName, err)
 			return fmt.Errorf("create file %s/%s: %w", parentDirectoryPath, fileName, err)
 		}
-
+		logTsNs = resp.LogTsNs
 		return nil
 	})
+	return logTsNs, err
 }
 
 func Remove(ctx context.Context, filerClient FilerClient, parentDirectoryPath, name string, isDeleteData, isRecursive, ignoreRecursiveErr, isFromOtherCluster bool, signatures []int32) error {

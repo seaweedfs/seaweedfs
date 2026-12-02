@@ -80,20 +80,21 @@ func concurrentEntryIsForeign(entry *filer_pb.Entry, err error) bool {
 	return err != nil || entry == nil || s3tables.IsTableBucketEntry(entry)
 }
 
-func (s3a *S3ApiServer) mkFile(parentDirectoryPath string, fileName string, chunks []*filer_pb.FileChunk, fn func(entry *filer_pb.Entry)) error {
+// mkFile creates a file entry on the default filer and returns its log stamp.
+func (s3a *S3ApiServer) mkFile(parentDirectoryPath string, fileName string, chunks []*filer_pb.FileChunk, fn func(entry *filer_pb.Entry)) (int64, error) {
 
-	err := filer_pb.MkFile(context.Background(), s3a, parentDirectoryPath, fileName, chunks, fn)
+	logTsNs, err := filer_pb.MkFile(context.Background(), s3a, parentDirectoryPath, fileName, chunks, fn)
 	if errors.Is(err, filer_pb.ErrExistingIsDirectory) && !isReservedDirectoryName(fileName) {
 		// Other keys are nested under this one, so the object goes onto the directory
 		// they live in - the same place a PutObject of this key writes it.
-		err = filer_pb.MkFile(context.Background(), s3a, parentDirectoryPath, fileName, chunks, func(entry *filer_pb.Entry) {
+		logTsNs, err = filer_pb.MkFile(context.Background(), s3a, parentDirectoryPath, fileName, chunks, func(entry *filer_pb.Entry) {
 			if fn != nil {
 				fn(entry)
 			}
 			entry.MarkPrefixObject()
 		})
 	}
-	return err
+	return logTsNs, err
 
 }
 

@@ -263,7 +263,7 @@ func (s3a *S3ApiServer) createDeleteMarkerIf(bucket, object string, latestGuard 
 		return versionId, logTsNs, nil
 	}
 
-	err := s3a.mkFile(versionsDir, versionFileName, nil, func(entry *filer_pb.Entry) {
+	_, err := s3a.mkFile(versionsDir, versionFileName, nil, func(entry *filer_pb.Entry) {
 		entry.IsDirectory = false
 		if entry.Attributes == nil {
 			entry.Attributes = &filer_pb.FuseAttributes{}
@@ -290,13 +290,14 @@ func (s3a *S3ApiServer) createDeleteMarkerIf(bucket, object string, latestGuard 
 		},
 		Extended: deleteMarkerExtended,
 	}
-	if err = s3a.updateLatestVersionInDirectory(bucket, cleanObject, versionId, versionFileName, deleteMarkerEntry); err != nil {
+	logTsNs, err := s3a.updateLatestVersionInDirectory(bucket, cleanObject, versionId, versionFileName, deleteMarkerEntry)
+	if err != nil {
 		glog.Errorf("createDeleteMarker: failed to update latest version in directory: %v", err)
 		return "", 0, fmt.Errorf("failed to update latest version in directory: %w", err)
 	}
 
 	glog.V(2).Infof("createDeleteMarker: successfully created delete marker %s for %s/%s", versionId, bucket, object)
-	return versionId, 0, nil
+	return versionId, logTsNs, nil
 }
 
 // createNullDeleteMarker records a suspended-versioning delete as a single "null"
@@ -306,8 +307,9 @@ func (s3a *S3ApiServer) createDeleteMarkerIf(bucket, object string, latestGuard 
 // repeated suspended deletes collapse onto one marker instead of accumulating, and a
 // later suspended PUT removes it via putSuspendedVersioningObject's null-version
 // cleanup. The latest-version pointer is set explicitly (not recomputed) because
-// "null" does not sort as the newest version id.
-func (s3a *S3ApiServer) createNullDeleteMarker(bucket, object string) error {
+// "null" does not sort as the newest version id. It returns the filer stamp of
+// the pointer write, the delete's last commit.
+func (s3a *S3ApiServer) createNullDeleteMarker(bucket, object string) (int64, error) {
 	cleanObject := strings.TrimPrefix(object, "/")
 	bucketDir := s3a.bucketDir(bucket)
 	versionsDir := bucketDir + "/" + cleanObject + s3_constants.VersionsFolder
@@ -319,7 +321,7 @@ func (s3a *S3ApiServer) createNullDeleteMarker(bucket, object string) error {
 		s3_constants.ExtDeleteMarkerKey: []byte("true"),
 	}
 
-	if err := s3a.mkFile(versionsDir, versionFileName, nil, func(entry *filer_pb.Entry) {
+	if _, err := s3a.mkFile(versionsDir, versionFileName, nil, func(entry *filer_pb.Entry) {
 		entry.IsDirectory = false
 		if entry.Attributes == nil {
 			entry.Attributes = &filer_pb.FuseAttributes{}
@@ -332,7 +334,7 @@ func (s3a *S3ApiServer) createNullDeleteMarker(bucket, object string) error {
 			entry.Extended[k] = v
 		}
 	}); err != nil {
-		return fmt.Errorf("failed to create null delete marker in .versions directory: %w", err)
+		return 0, fmt.Errorf("failed to create null delete marker in .versions directory: %w", err)
 	}
 
 	markerEntry := &filer_pb.Entry{
@@ -341,12 +343,13 @@ func (s3a *S3ApiServer) createNullDeleteMarker(bucket, object string) error {
 		Attributes:  &filer_pb.FuseAttributes{Mtime: mtime},
 		Extended:    markerExtended,
 	}
-	if err := s3a.updateLatestVersionInDirectory(bucket, cleanObject, "null", versionFileName, markerEntry); err != nil {
-		return fmt.Errorf("failed to point latest at null delete marker for %s/%s: %w", bucket, object, err)
+	logTsNs, err := s3a.updateLatestVersionInDirectory(bucket, cleanObject, "null", versionFileName, markerEntry)
+	if err != nil {
+		return 0, fmt.Errorf("failed to point latest at null delete marker for %s/%s: %w", bucket, object, err)
 	}
 
 	glog.V(2).Infof("createNullDeleteMarker: recorded null delete marker for %s/%s", bucket, object)
-	return nil
+	return logTsNs, nil
 }
 
 // nullDeleteMarkerEntry returns the suspended-versioning "null" delete marker
@@ -1566,11 +1569,12 @@ func (s3a *S3ApiServer) repointLatestBeforeDeletion(ctx context.Context, bucket,
 	}
 
 	if mkErr := retryFilerOp(ctx, "repointLatestBeforeDeletion.mkFile", func() error {
-		return s3a.mkFile(bucketDir, versionsObjectPath, versionsEntry.Chunks, func(updatedEntry *filer_pb.Entry) {
+		_, err := s3a.mkFile(bucketDir, versionsObjectPath, versionsEntry.Chunks, func(updatedEntry *filer_pb.Entry) {
 			updatedEntry.Extended = versionsEntry.Extended
 			updatedEntry.Attributes = versionsEntry.Attributes
 			updatedEntry.Chunks = versionsEntry.Chunks
 		})
+		return err
 	}); mkErr != nil {
 		return false, false, fmt.Errorf("persist repointed pointer: %w", mkErr)
 	}
@@ -1838,11 +1842,12 @@ func (s3a *S3ApiServer) updateLatestVersionAfterDeletion(ctx context.Context, bu
 
 		glog.V(2).Infof("updateLatestVersionAfterDeletion: new latest version for %s/%s is %s (deleteMarker=%v)", bucket, object, latestVersionId, latestIsDeleteMarker)
 		if err := retryFilerOp(ctx, "updateLatestVersionAfterDeletion.mkFile", func() error {
-			return s3a.mkFile(bucketDir, versionsObjectPath, versionsEntry.Chunks, func(updatedEntry *filer_pb.Entry) {
+			_, err := s3a.mkFile(bucketDir, versionsObjectPath, versionsEntry.Chunks, func(updatedEntry *filer_pb.Entry) {
 				updatedEntry.Extended = versionsEntry.Extended
 				updatedEntry.Attributes = versionsEntry.Attributes
 				updatedEntry.Chunks = versionsEntry.Chunks
 			})
+			return err
 		}); err != nil {
 			return fmt.Errorf("failed to update .versions directory metadata: %w", err)
 		}

@@ -460,6 +460,9 @@ func TestDeleteObjectHandlerPublishesObjectRemoved(t *testing.T) {
 		record := publishedRecords(t, publisher)["removed"]
 		require.Equal(t, "ObjectRemoved:DeleteMarkerCreated", record.Name)
 		require.Equal(t, "null", record.VersionID)
+		// stamped by the marker's pointer write, the delete's last commit,
+		// not by the null version's delete before it
+		require.Equal(t, filerImpl.lastStamp(), record.Sequencer)
 	})
 }
 

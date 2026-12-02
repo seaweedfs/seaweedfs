@@ -467,7 +467,7 @@ func (s3a *S3ApiServer) renameKeyHoldingNestedKeys(bucket, srcObject, dstObject 
 		return s3err.ErrInternalError
 	}
 
-	if err := s3a.mkFile(dstDir, dstName, chunks, func(entry *filer_pb.Entry) {
+	if _, err := s3a.mkFile(dstDir, dstName, chunks, func(entry *filer_pb.Entry) {
 		copyEntryToTarget(entry, srcEntry)
 		entry.Chunks = chunks
 	}); err != nil {
