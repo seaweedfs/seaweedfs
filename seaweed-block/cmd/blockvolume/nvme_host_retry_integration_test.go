@@ -4,10 +4,11 @@ package main_test
 
 import (
 	"fmt"
-	"github.com/seaweedfs/seaweed-block/core/frontend/nvme"
 	"net"
 	"testing"
 	"time"
+
+	"github.com/seaweedfs/seaweed-block/core/frontend/nvme"
 )
 
 func TestInitiatorFlushRetriesTransientCompletion(t *testing.T) {

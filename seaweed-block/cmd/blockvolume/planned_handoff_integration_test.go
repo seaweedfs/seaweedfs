@@ -871,7 +871,9 @@ func (c *nvmeInitiator) ioCmd(op uint8, lba uint64, blocks int) nvme.CapsuleComm
 func hostCommand(t *testing.T, op func() error) {
 	t.Helper()
 	started := time.Now()
-	refused, err := retryLikeHost(nvmeHostMaxRetries, op)
+	refused, err := retryLikeHostReporting(nvmeHostMaxRetries, op, func(attempt int, status uint16) {
+		t.Logf("NVMe retryable completion attempt=%d status=0x%04x retry=%t elapsed=%s", attempt, status, attempt <= nvmeHostMaxRetries, time.Since(started))
+	})
 	if refused > 0 {
 		t.Logf("NVMe retryable completions=%d elapsed=%s exhausted=%t", refused, time.Since(started), refused > nvmeHostMaxRetries)
 	}

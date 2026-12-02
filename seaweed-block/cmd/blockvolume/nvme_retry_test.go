@@ -30,6 +30,10 @@ func (e *nvmeStatusError) retryable() bool { return e.status&0x8000 == 0 }
 // Retry set, or any other error (transport, lost or unexpected bytes), is
 // returned at once.
 func retryLikeHost(max int, op func() error) (refused int, err error) {
+	return retryLikeHostReporting(max, op, nil)
+}
+
+func retryLikeHostReporting(max int, op func() error, report func(int, uint16)) (refused int, err error) {
 	started := time.Now()
 	for {
 		err = op()
@@ -38,6 +42,9 @@ func retryLikeHost(max int, op func() error) (refused int, err error) {
 			return refused, err
 		}
 		refused++
+		if report != nil {
+			report(refused, se.status)
+		}
 		if refused > max {
 			return refused, fmt.Errorf("%w: refused %d times, %d retries used up, elapsed=%s", err, refused, max, time.Since(started))
 		}
@@ -93,5 +100,23 @@ func TestRetryLikeHostReportsExhaustedDuration(t *testing.T) {
 	_, err := retryLikeHost(nvmeHostMaxRetries, func() error { return &nvmeStatusError{op: "Write", status: 0x0104} })
 	if err == nil || !strings.Contains(err.Error(), "elapsed=") {
 		t.Fatalf("missing exhaustion duration: %v", err)
+	}
+}
+
+func TestRetryLikeHostReportsEveryRetryableStatus(t *testing.T) {
+	var statuses []uint16
+	_, err := retryLikeHostReporting(5, func() error { return &nvmeStatusError{op: "Write", status: 0x0104} }, func(attempt int, status uint16) {
+		if attempt != len(statuses)+1 {
+			t.Fatalf("attempt %d", attempt)
+		}
+		statuses = append(statuses, status)
+	})
+	if err == nil || len(statuses) != 6 {
+		t.Fatalf("statuses=%v err=%v", statuses, err)
+	}
+	for _, status := range statuses {
+		if status != 0x0104 {
+			t.Fatalf("status 0x%04x", status)
+		}
 	}
 }
