@@ -14,6 +14,28 @@ import (
 // dark: only these tests call it.
 
 // slotsV3 decodes both descriptor slots of the file at path.
+// slotsV3Of reads both descriptor slots through the open store's own file:
+// a second handle cannot read a range the store holds locked (Windows).
+func slotsV3Of(t *testing.T, s *WALStore) (a, b descriptorV3) {
+	t.Helper()
+	for i, off := range []int64{slotAOffsetV3, slotBOffsetV3} {
+		buf := make([]byte, slotSizeV3)
+		if _, err := s.fd.ReadAt(buf, off); err != nil {
+			t.Fatal(err)
+		}
+		d, err := decodeSlotV3(buf, nil)
+		if err != nil {
+			t.Fatalf("slot %d: %v", i, err)
+		}
+		if i == 0 {
+			a = d
+		} else {
+			b = d
+		}
+	}
+	return a, b
+}
+
 func slotsV3(t *testing.T, path string) (a, b descriptorV3) {
 	t.Helper()
 	f, err := os.Open(path)
@@ -383,7 +405,7 @@ func TestWALStoreV3ReadOfADamagedLiveRecordIsAnIntegrityFault(t *testing.T) {
 // unchanged (same position and LSN), but it is a new write: the read must
 // retry and return it, not report WAL damage.
 func TestWALStoreV3ReadAcrossARecoveryThatReusesTheSamePositionAndLSNIsNotDamage(t *testing.T) {
-	s, path := newStoreV3(t, WModeStrict)
+	s, _ := newStoreV3(t, WModeStrict)
 	t.Cleanup(func() { crashRecoveryHardeningStore(t, s) })
 	resolved, invalid := newHeldV3(t), newHeldV3(t)
 	writeSynced(t, s, 1, 1)                          // LSN 1
@@ -403,7 +425,7 @@ func TestWALStoreV3ReadAcrossARecoveryThatReusesTheSamePositionAndLSNIsNotDamage
 	})
 	waitV3(t, resolved.parked, "Read after resolving LSN 2")
 	s.v3.testReadResolved = nil
-	damageRecord(t, path, 2)
+	damageOpenRecord(t, s, 2)              // through the store's file: it holds the range locked
 	if _, err := s.Recover(); err != nil { // drops LSN 2 and fences its bytes
 		t.Fatalf("Recover: %v", err)
 	}
