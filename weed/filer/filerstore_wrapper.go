@@ -558,10 +558,7 @@ func (fsw *FilerStoreWrapper) Shutdown() {
 	fsw.getDefaultStore().Shutdown()
 }
 
-// kvRequest counts one KV request to the default store under the metrics of
-// the entry requests, and returns what records its duration. Hard link
-// records, the deletion ledger and per-path commit records all go through KV,
-// and none of it showed in the store metrics.
+// kvRequest counts a KV request to the default store; done records its duration.
 func (fsw *FilerStoreWrapper) kvRequest(requestType string) (store FilerStore, done func()) {
 	store = fsw.getDefaultStore()
 	stats.FilerStoreCounter.WithLabelValues(store.GetName(), requestType).Inc()
