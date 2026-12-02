@@ -18,6 +18,7 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
+	"github.com/seaweedfs/seaweedfs/weed/security"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
 )
@@ -426,5 +427,41 @@ func TestCopyChunkCleanupDoesNotWaitOnAStalledVolume(t *testing.T) {
 	}
 	if _, deletes := stalled.got(); len(deletes) != 1 {
 		t.Errorf("the stalled volume was asked to delete %v, want one fid", deletes)
+	}
+}
+
+// A failed copy can take longer than its write token lives, so the cleanup
+// renews a token its holders refuse rather than leave the needle behind.
+func TestDeleteFailedCopyChunkRenewsExpiredJwt(t *testing.T) {
+	var mu sync.Mutex
+	var tokens []string
+	holder := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		token := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+		mu.Lock()
+		tokens = append(tokens, token)
+		mu.Unlock()
+		if token != "renewed" {
+			http.Error(w, "expired", http.StatusUnauthorized)
+			return
+		}
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	t.Cleanup(holder.Close)
+	host := strings.TrimPrefix(holder.URL, "http://")
+	assignResult := &filer_pb.AssignVolumeResponse{FileId: "3,01637037d6", Auth: "expired", Location: &filer_pb.Location{Url: host}}
+
+	var lookedUp []string
+	deleteFailedCopyChunk(assignResult, func(_ context.Context, fileId string) security.EncodedJwt {
+		lookedUp = append(lookedUp, fileId)
+		return "renewed"
+	})
+
+	if want := []string{"3,01637037d6"}; fmt.Sprint(lookedUp) != fmt.Sprint(want) {
+		t.Fatalf("token lookups %v, want %v", lookedUp, want)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if want := []string{"expired", "renewed"}; fmt.Sprint(tokens) != fmt.Sprint(want) {
+		t.Fatalf("delete tokens %v, want %v", tokens, want)
 	}
 }

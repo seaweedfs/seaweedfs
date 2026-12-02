@@ -77,7 +77,7 @@ func (s3a *S3ApiServer) uploadCopiedChunk(dstChunk *filer_pb.FileChunk, assignRe
 			// nothing reached the volume, a failed source read for one
 			return err
 		}
-		deleteFailedCopyChunk(assignResult)
+		deleteFailedCopyChunk(assignResult, s3a.lookupVolumeJwt)
 		retry, backpressure := reassignable(err)
 		if !retry || attempt == copyChunkAssignAttempts || backpressure && backpressureReassigned {
 			return err
@@ -98,8 +98,11 @@ var copyCleanupTimeout = 10 * time.Second
 
 // deleteFailedCopyChunk best-effort removes the needle a failed copy write may
 // have stored from each holder of its assignment, as PutObject drops a failed
-// chunk; a failed delete leaves it unreferenced.
-func deleteFailedCopyChunk(assignResult *filer_pb.AssignVolumeResponse) {
+// chunk; a failed delete leaves it unreferenced. The write token may have
+// expired by then, so a holder that refuses it gets one delete under a token
+// from lookupJwt.
+func deleteFailedCopyChunk(assignResult *filer_pb.AssignVolumeResponse, lookupJwt func(context.Context, string) security.EncodedJwt) {
+	jwt := assignResult.Auth
 	hosts := []string{assignResult.GetLocation().GetUrl()}
 	for _, replica := range assignResult.GetReplicas() {
 		if url := replica.GetUrl(); url != "" && url != hosts[0] {
@@ -111,7 +114,16 @@ func deleteFailedCopyChunk(assignResult *filer_pb.AssignVolumeResponse) {
 			continue
 		}
 		deleteUrl := fmt.Sprintf("http://%s/%s?type=replicate&%s=%s", host, assignResult.FileId, operation.ReplicateSourceParam, operation.ReplicateSourceClient)
-		status, body, err := deleteCopyChunkFrom(deleteUrl, assignResult.Auth)
+		status, body, err := deleteCopyChunkFrom(deleteUrl, jwt)
+		if status == http.StatusUnauthorized {
+			ctx, cancel := context.WithTimeout(context.Background(), copyCleanupTimeout)
+			token := lookupJwt(ctx, assignResult.FileId)
+			cancel()
+			if token != "" {
+				jwt = string(token)
+				status, body, err = deleteCopyChunkFrom(deleteUrl, jwt)
+			}
+		}
 		if err != nil {
 			glog.V(1).Infof("copy cleanup: delete failed chunk %s from %s: %v", assignResult.FileId, host, err)
 			continue
