@@ -48,11 +48,12 @@ func isCockroachDB(db *sql.DB) bool {
 }
 
 func columnCollation(db *sql.DB, column string) (collation string, isBinary bool, err error) {
-	// information_schema reports NULL for a column on the database default, so
-	// fall back to datcollate for the effective ordering.
+	// to_regclass resolves the table along the search path, as the store's
+	// queries do. A column on the database default has the "default"
+	// collation, so fall back to datcollate for the effective ordering.
 	row := db.QueryRow(`SELECT
-		(SELECT collation_name FROM information_schema.columns
-			WHERE table_schema = current_schema() AND table_name = $1 AND column_name = $2),
+		(SELECT NULLIF(c.collname, 'default') FROM pg_attribute a JOIN pg_collation c ON c.oid = a.attcollation
+			WHERE a.attrelid = to_regclass($1) AND a.attname = $2 AND NOT a.attisdropped),
 		(SELECT datcollate FROM pg_database WHERE datname = current_database())`, abstract_sql.DEFAULT_TABLE, column)
 	var declared, dbCollate sql.NullString
 	if err = row.Scan(&declared, &dbCollate); err != nil {

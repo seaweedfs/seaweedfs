@@ -95,6 +95,31 @@ func TestFindsTheTableAlongTheSearchPath(t *testing.T) {
 	}
 }
 
+// TestChecksTheOrderOfTheTableAlongTheSearchPath keeps byte-ordered tables in
+// the second of two schemas of a locale-ordered database: the ordering check
+// must read those columns, not fall back to the database's order.
+func TestChecksTheOrderOfTheTableAlongTheSearchPath(t *testing.T) {
+	tables := store_test.NewPostgresTestDatabase(t)
+	first := newTestStore(t, tables)
+	var dbCollate string
+	if err := first.DB.QueryRow(`SELECT datcollate FROM pg_database WHERE datname = current_database()`).Scan(&dbCollate); err != nil {
+		t.Fatal(err)
+	}
+	if strings.HasPrefix(strings.ToLower(dbCollate), "c") || strings.EqualFold(dbCollate, "posix") {
+		t.Skipf("database collation %q is byte-ordered already", dbCollate)
+	}
+	opts := tables
+	opts.Schema = store_test.NewPostgresTestDatabase(t).Schema + "," + tables.Schema
+	store := &PostgresFlatStore{}
+	if err := store.initialize("false", "", true, postgres.Connection{DSNOptions: opts}); err != nil {
+		t.Fatal(err)
+	}
+	defer store.Shutdown()
+	if store.SqlGenerator.(*postgres.SqlGenPostgresFlat).ForceBinaryCollation {
+		t.Fatalf("the tables' columns are COLLATE \"C\", but listings sort as if they followed the database's %q", dbCollate)
+	}
+}
+
 func TestRefusesAMissingTableWithoutDDL(t *testing.T) {
 	store := &PostgresFlatStore{}
 	err := store.initialize("false", "", true, postgres.Connection{DSNOptions: store_test.NewPostgresTestDatabase(t)})
