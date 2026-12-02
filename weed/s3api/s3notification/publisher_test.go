@@ -493,6 +493,8 @@ type fakeBroker struct {
 	partitionCount int32
 	// retired holds the partition count of each generation a repartition replaced
 	retired map[int64]int32
+	// unsealed retired generations are neither listed nor served, as before a drain seals them
+	unsealed map[int64]bool
 	// segment, when set, ends each fetch at the next multiple of it, as a
 	// flushed segment's boundary does
 	segment     int64
@@ -537,6 +539,9 @@ func (b *fakeBroker) LookupTopicBrokers(ctx context.Context, req *mq_pb.LookupTo
 	}
 	if req.IncludeRetired {
 		for version, count := range b.retired {
+			if b.unsealed[version] {
+				continue
+			}
 			// listed as the broker finds them, from their directory names
 			for _, partition := range generationPartitions(atSecond(version), count) {
 				if log := b.logs[fakeLogKey{version, partition.RangeStart}]; log != nil && int64(len(log.values)) > log.start {

@@ -336,6 +336,12 @@ func (tf *targetForwarder) lead(ctx context.Context, lock forwarderLock, generat
 		}()
 	}
 	adopt := func() {
+		for key, p := range loops {
+			// a removed loop is replaced only once it ended, so one range never has two
+			if p.removed.Load() && p.ended.Load() {
+				delete(loops, key)
+			}
+		}
 		listed := map[string]bool{}
 		for _, r := range retired {
 			listed[dir(r)] = true
@@ -370,16 +376,17 @@ func (tf *targetForwarder) lead(ctx context.Context, lock forwarderLock, generat
 			}
 		}
 		for key, p := range loops {
-			if listed[key] {
+			if listed[key] || p.removed.Load() {
 				continue
 			}
-			if !p.ended.Load() {
-				if tf.lagOf(p.partition) > 0 {
-					glog.Warningf("notification target %s: topic %s lists partition %v neither as assigned nor as retired; pausing it until it is offered again", tf.name, tf.topic, p.partition)
-				}
-				p.removed.Store(true)
+			if p.ended.Load() {
+				delete(loops, key)
+				continue
 			}
-			delete(loops, key)
+			if tf.lagOf(p.partition) > 0 {
+				glog.Warningf("notification target %s: topic %s lists partition %v neither as assigned nor as retired; pausing it until it is offered again", tf.name, tf.topic, p.partition)
+			}
+			p.removed.Store(true)
 		}
 	}
 	adopt()

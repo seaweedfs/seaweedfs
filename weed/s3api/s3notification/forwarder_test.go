@@ -90,6 +90,15 @@ func (b *fakeBroker) repartition(version int64, count int32) {
 	b.version, b.partitionCount = version, count
 }
 
+func (b *fakeBroker) setSealed(version int64, sealed bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.unsealed == nil {
+		b.unsealed = map[int64]bool{}
+	}
+	b.unsealed[version] = !sealed
+}
+
 // appendTo adds one record per name to the partition at key.
 func (b *fakeBroker) appendTo(key fakeLogKey, names ...string) {
 	b.mu.Lock()
@@ -125,7 +134,7 @@ func (b *fakeBroker) FetchMessage(ctx context.Context, req *mq_pb.FetchMessageRe
 	// its files, and otherwise only an assigned range, matched by range alone
 	assigned := false
 	for version, count := range b.retired {
-		if atSecond(version) != atSecond(req.Partition.UnixTimeNs) || atSecond(req.Partition.UnixTimeNs) == atSecond(b.version) {
+		if b.unsealed[version] || atSecond(version) != atSecond(req.Partition.UnixTimeNs) || atSecond(req.Partition.UnixTimeNs) == atSecond(b.version) {
 			continue
 		}
 		for _, p := range generationPartitions(version, count) {
@@ -568,6 +577,31 @@ func TestForwarderKeepsOneLoopForARangeRetiredMidBatch(t *testing.T) {
 
 	s.broker.repartition(9_000_000_456, 2)
 	// several re-lists see the retired range while the endpoint still refuses
+	time.Sleep(10 * 20 * time.Millisecond)
+	s.hook.setStatus(http.StatusOK)
+	waitForRecords(t, s.hook, []string{"a1", "a2"})
+	time.Sleep(200 * time.Millisecond)
+	if got := s.hook.deliveredNames(t); strings.Join(got, ",") != "a1,a2" {
+		t.Fatalf("delivered %v, want a1,a2 once each", got)
+	}
+}
+
+// A range drained but not sealed yet pauses its loop; offered again as
+// retired, it is forwarded once that loop has finished its batch.
+func TestForwarderReplacesAPausedLoopOnlyOnceItEnds(t *testing.T) {
+	s := newForwarderSetup(t)
+	s.broker.repartition(5_000_000_123, 2)
+	s.broker.segment = 1
+	s.hook.setStatus(http.StatusServiceUnavailable)
+	s.broker.appendRecords("a1", "a2")
+	s.forwarder(t, "gw1").Sync(s.registry(t, "unsealed"))
+	waitUntil(t, "a send attempt", func() bool { return s.hook.attempts() > 0 })
+
+	s.broker.setSealed(5_000_000_123, false)
+	s.broker.repartition(9_000_000_456, 2)
+	time.Sleep(10 * 20 * time.Millisecond)
+	s.broker.setSealed(5_000_000_123, true)
+	// several re-lists offer the retired range while the paused loop still retries
 	time.Sleep(10 * 20 * time.Millisecond)
 	s.hook.setStatus(http.StatusOK)
 	waitForRecords(t, s.hook, []string{"a1", "a2"})
