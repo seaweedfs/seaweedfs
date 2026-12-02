@@ -41,9 +41,11 @@ type SqlGenerator interface {
 	// matching count (dirhash, name, directory) triples, as GetSqlFind does one.
 	GetSqlFindBatch(tableName string, count int) string
 	GetSqlDelete(tableName string, key RowKey) (string, []interface{})
-	GetSqlDeleteFolderChildren(tableName string) string
-	GetSqlListExclusive(tableName string) string
-	GetSqlListInclusive(tableName string) string
+	GetSqlDeleteFolderChildren(tableName string, dir string) (string, []interface{})
+	// GetSqlListExclusive selects name and meta of the entries in dir after
+	// startFileName whose name is LIKE namePattern, in name order.
+	GetSqlListExclusive(tableName string, dir, startFileName, namePattern string, limit int64) (string, []interface{})
+	GetSqlListInclusive(tableName string, dir, startFileName, namePattern string, limit int64) (string, []interface{})
 	// GetSqlScanPage returns the query and arguments selecting dirhash, name,
 	// directory and meta of up to limit rows after the (dirhash, name) cursor.
 	GetSqlScanPage(tableName string, dirhash int64, name string, limit int) (string, []interface{})
@@ -416,8 +418,9 @@ func (store *AbstractSqlStore) DeleteFolderChildren(ctx context.Context, fullpat
 			}
 		}
 
-		glog.V(4).InfofCtx(ctx, "delete %s SQL %s %d", string(shortPath), store.GetSqlDeleteFolderChildren(bucket), util.HashStringToLong(string(shortPath)))
-		res, err := db.ExecContext(ctx, store.GetSqlDeleteFolderChildren(bucket), util.HashStringToLong(string(shortPath)), string(shortPath))
+		sqlText, args := store.GetSqlDeleteFolderChildren(bucket, string(shortPath))
+		glog.V(4).InfofCtx(ctx, "delete %s SQL %s %v", string(shortPath), sqlText, args)
+		res, err := db.ExecContext(ctx, sqlText, args...)
 		if err != nil {
 			return fmt.Errorf("deleteFolderChildren %s: %w", fullpath, err)
 		}
@@ -453,12 +456,13 @@ func (store *AbstractSqlStore) ListDirectoryPrefixedEntries(ctx context.Context,
 		return lastFileName, fmt.Errorf("findDB %s : %v", dirPath, err)
 	}
 
-	sqlText := store.GetSqlListExclusive(bucket)
+	getSqlList := store.GetSqlListExclusive
 	if includeStartFile {
-		sqlText = store.GetSqlListInclusive(bucket)
+		getSqlList = store.GetSqlListInclusive
 	}
+	sqlText, args := getSqlList(bucket, string(shortPath), startFileName, LikePattern(prefix), limit+1)
 
-	rows, err := db.QueryContext(ctx, sqlText, util.HashStringToLong(string(shortPath)), startFileName, string(shortPath), LikePattern(prefix), limit+1)
+	rows, err := db.QueryContext(ctx, sqlText, args...)
 	if err != nil {
 		return lastFileName, fmt.Errorf("list %s : %v", dirPath, err)
 	}

@@ -42,7 +42,7 @@ func TestEmptyUpsertTemplateFallsBackToPlainInsert(t *testing.T) {
 
 func TestListSqlDefaultOrderingFollowsColumn(t *testing.T) {
 	gen := &SqlGenMysql{}
-	for _, got := range []string{gen.GetSqlListExclusive("filemeta"), gen.GetSqlListInclusive("filemeta")} {
+	for _, got := range listQueries(gen) {
 		if strings.Contains(got, "BINARY") {
 			t.Fatalf("default list query should not force BINARY, got: %s", got)
 		}
@@ -54,7 +54,7 @@ func TestListSqlDefaultOrderingFollowsColumn(t *testing.T) {
 
 func TestListSqlBinaryOrderingOnNonBinaryColumn(t *testing.T) {
 	gen := &SqlGenMysql{ForceBinaryCollation: true}
-	for _, got := range []string{gen.GetSqlListExclusive("filemeta"), gen.GetSqlListInclusive("filemeta")} {
+	for _, got := range listQueries(gen) {
 		if !strings.Contains(got, "ORDER BY BINARY `name` ASC") {
 			t.Fatalf("expected BINARY ordering, got: %s", got)
 		}
@@ -69,7 +69,7 @@ func TestListSqlBinaryOrderingOnNonBinaryColumn(t *testing.T) {
 
 func TestListSqlEscapesLikeWildcards(t *testing.T) {
 	gen := &SqlGenMysql{}
-	for _, got := range []string{gen.GetSqlListExclusive("filemeta"), gen.GetSqlListInclusive("filemeta")} {
+	for _, got := range listQueries(gen) {
 		if !strings.Contains(got, "LIKE ? ESCAPE '!'") {
 			t.Fatalf("list query must declare the escape char matching LikePattern, got: %s", got)
 		}
@@ -89,4 +89,10 @@ func TestIsBinaryCollation(t *testing.T) {
 			t.Fatalf("expected %q to be treated as non-binary", c)
 		}
 	}
+}
+
+func listQueries(gen *SqlGenMysql) []string {
+	exclusive, _ := gen.GetSqlListExclusive("filemeta", "/dir", "", "%", 10)
+	inclusive, _ := gen.GetSqlListInclusive("filemeta", "/dir", "", "%", 10)
+	return []string{exclusive, inclusive}
 }

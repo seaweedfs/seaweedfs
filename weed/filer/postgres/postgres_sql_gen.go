@@ -6,6 +6,7 @@ import (
 
 	_ "github.com/jackc/pgx/v5/stdlib"
 	"github.com/seaweedfs/seaweedfs/weed/filer/abstract_sql"
+	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
 type SqlGenPostgres struct {
@@ -71,8 +72,8 @@ func (gen *SqlGenPostgres) GetSqlDelete(tableName string, key abstract_sql.RowKe
 	return fmt.Sprintf(`DELETE FROM "%s" WHERE dirhash=$1 AND name=$2 AND directory=$3`, tableName), key.Args()
 }
 
-func (gen *SqlGenPostgres) GetSqlDeleteFolderChildren(tableName string) string {
-	return fmt.Sprintf(`DELETE FROM "%s" WHERE dirhash=$1 AND directory=$2`, tableName)
+func (gen *SqlGenPostgres) GetSqlDeleteFolderChildren(tableName string, dir string) (string, []interface{}) {
+	return fmt.Sprintf(`DELETE FROM "%s" WHERE dirhash=$1 AND directory=$2`, tableName), []interface{}{util.HashStringToLong(dir), dir}
 }
 
 // nameExpr forces byte ordering on a locale-aware column via COLLATE "C".
@@ -91,14 +92,16 @@ func (gen *SqlGenPostgres) GetSqlScanPage(tableName string, dirhash int64, name 
 		[]interface{}{dirhash, name, limit}
 }
 
-func (gen *SqlGenPostgres) GetSqlListExclusive(tableName string) string {
+func (gen *SqlGenPostgres) GetSqlListExclusive(tableName string, dir, startFileName, namePattern string, limit int64) (string, []interface{}) {
 	name := gen.nameExpr()
-	return fmt.Sprintf(`SELECT NAME, meta FROM "%s" WHERE dirhash=$1 AND %s>$2 AND directory=$3 AND %s like $4 ESCAPE '!' ORDER BY %s ASC LIMIT $5`, tableName, name, name, name)
+	return fmt.Sprintf(`SELECT NAME, meta FROM "%s" WHERE dirhash=$1 AND %s>$2 AND directory=$3 AND %s like $4 ESCAPE '!' ORDER BY %s ASC LIMIT $5`, tableName, name, name, name),
+		[]interface{}{util.HashStringToLong(dir), startFileName, dir, namePattern, limit}
 }
 
-func (gen *SqlGenPostgres) GetSqlListInclusive(tableName string) string {
+func (gen *SqlGenPostgres) GetSqlListInclusive(tableName string, dir, startFileName, namePattern string, limit int64) (string, []interface{}) {
 	name := gen.nameExpr()
-	return fmt.Sprintf(`SELECT NAME, meta FROM "%s" WHERE dirhash=$1 AND %s>=$2 AND directory=$3 AND %s like $4 ESCAPE '!' ORDER BY %s ASC LIMIT $5`, tableName, name, name, name)
+	return fmt.Sprintf(`SELECT NAME, meta FROM "%s" WHERE dirhash=$1 AND %s>=$2 AND directory=$3 AND %s like $4 ESCAPE '!' ORDER BY %s ASC LIMIT $5`, tableName, name, name, name),
+		[]interface{}{util.HashStringToLong(dir), startFileName, dir, namePattern, limit}
 }
 
 func (gen *SqlGenPostgres) GetSqlCreateTable(tableName string) string {

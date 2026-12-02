@@ -39,7 +39,7 @@ func TestEmptyUpsertTemplateFallsBackToPlainInsert(t *testing.T) {
 
 func TestListSqlDefaultOrderingFollowsColumn(t *testing.T) {
 	gen := &SqlGenPostgres{}
-	for _, got := range []string{gen.GetSqlListExclusive("filemeta"), gen.GetSqlListInclusive("filemeta")} {
+	for _, got := range listQueries(gen) {
 		if strings.Contains(got, "COLLATE") {
 			t.Fatalf("default list query should not force a collation, got: %s", got)
 		}
@@ -51,7 +51,7 @@ func TestListSqlDefaultOrderingFollowsColumn(t *testing.T) {
 
 func TestListSqlBinaryOrderingOnNonBinaryColumn(t *testing.T) {
 	gen := &SqlGenPostgres{ForceBinaryCollation: true}
-	for _, got := range []string{gen.GetSqlListExclusive("filemeta"), gen.GetSqlListInclusive("filemeta")} {
+	for _, got := range listQueries(gen) {
 		if !strings.Contains(got, `ORDER BY name COLLATE "C" ASC`) {
 			t.Fatalf(`expected COLLATE "C" ordering, got: %s`, got)
 		}
@@ -66,7 +66,7 @@ func TestListSqlBinaryOrderingOnNonBinaryColumn(t *testing.T) {
 
 func TestListSqlEscapesLikeWildcards(t *testing.T) {
 	gen := &SqlGenPostgres{}
-	for _, got := range []string{gen.GetSqlListExclusive("filemeta"), gen.GetSqlListInclusive("filemeta")} {
+	for _, got := range listQueries(gen) {
 		if !strings.Contains(got, "like $4 ESCAPE '!'") {
 			t.Fatalf("list query must declare the escape char matching LikePattern, got: %s", got)
 		}
@@ -102,4 +102,10 @@ func TestResolveCreateTableQuery(t *testing.T) {
 			t.Fatalf("ResolveCreateTableQuery(%q) = %q, want %q", c.in, got, c.want)
 		}
 	}
+}
+
+func listQueries(gen *SqlGenPostgres) []string {
+	exclusive, _ := gen.GetSqlListExclusive("filemeta", "/dir", "", "%", 10)
+	inclusive, _ := gen.GetSqlListInclusive("filemeta", "/dir", "", "%", 10)
+	return []string{exclusive, inclusive}
 }

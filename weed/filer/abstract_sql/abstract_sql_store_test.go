@@ -149,8 +149,12 @@ func TestBucketHooksSkipInvalidBucketNames(t *testing.T) {
 
 type listGen struct{ SqlGenerator }
 
-func (listGen) GetSqlListExclusive(string) string { return "SELECT name, meta" }
-func (listGen) GetSqlListInclusive(string) string { return "SELECT name, meta" }
+func (listGen) GetSqlListExclusive(string, string, string, string, int64) (string, []interface{}) {
+	return "SELECT name, meta", nil
+}
+func (listGen) GetSqlListInclusive(string, string, string, string, int64) (string, []interface{}) {
+	return "SELECT name, meta", nil
+}
 
 // A listing that loses its connection partway through must report the error,
 // not return the rows read so far as if the directory ended there.
