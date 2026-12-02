@@ -85,6 +85,8 @@ type Forwarder struct {
 	maxBackoff        time.Duration
 	reclaimWait       time.Duration
 	partitionRefresh  time.Duration
+	// loopEnded, when set, runs as a forwarding loop ends, after it is marked ended
+	loopEnded func(err error)
 
 	mu      sync.Mutex
 	targets map[string]*targetForwarder
@@ -362,9 +364,13 @@ func (tf *targetForwarder) lead(ctx context.Context, lock forwarderLock, generat
 		go func() {
 			err := tf.forward(ctx, lock, p, generation, reclaim)
 			tf.setLag(p.partition, 0)
-			p.ended.Store(true)
 			if err != nil {
+				// stopped before it is marked ended, so no adopt takes a failed range as delivered
 				cancel()
+			}
+			p.ended.Store(true)
+			if tf.f.loopEnded != nil {
+				tf.f.loopEnded(err)
 			}
 			results <- err
 		}()

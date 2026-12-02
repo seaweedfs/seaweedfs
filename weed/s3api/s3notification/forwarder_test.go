@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -825,6 +826,33 @@ func TestALeadLoadsOnlyTheRangesItDoesNotKnow(t *testing.T) {
 				t.Errorf("settled range %v loaded %d times, want once", p, n)
 			}
 		}
+	}
+}
+
+// A retired range's loop that fails, as on being deposed, has not delivered its
+// range, so the lead ends without starting the generation after it.
+func TestAFailedRetiredLoopDoesNotLetTheNextGenerationStart(t *testing.T) {
+	s := newForwarderSetup(t)
+	s.broker.appendRecords("a1")
+	s.broker.repartition(7_000_000_123, 2)
+	s.broker.appendRecords("c1")
+	// a newer holder has taken the retired range over
+	s.positions.mu.Lock()
+	s.positions.positions[fakeLogKey{0, 0}] = offset.ConsumerGroupPosition{Type: "offset", Value: 0, Generation: 1 << 40, Writer: "gw2"}
+	s.positions.mu.Unlock()
+	f := s.forwarder(t, "gw1")
+	var once sync.Once
+	f.loopEnded = func(err error) {
+		if err != nil {
+			// widen the moment between the loop ending and the lead stopping
+			once.Do(func() { time.Sleep(10 * 20 * time.Millisecond) })
+		}
+	}
+	f.Sync(s.registry(t, "deposed"))
+
+	time.Sleep(20 * 20 * time.Millisecond)
+	if got := s.hook.deliveredNames(t); slices.Contains(got, "c1") {
+		t.Fatalf("delivered %v: the next generation started after the retired range's loop failed", got)
 	}
 }
 
