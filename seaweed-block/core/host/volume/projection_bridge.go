@@ -230,6 +230,18 @@ func (v *AdapterProjectionView) unhealthyReason() string {
 	return ""
 }
 
+// recoveryWait is RecoveryAwaitingAuthority while the host's recovery
+// window is paused for the master's authority wait, else "".
+func (v *AdapterProjectionView) recoveryWait() string {
+	if v == nil || v.probe == nil {
+		return ""
+	}
+	if p, ok := v.probe.(interface{ AwaitingAuthority() bool }); ok && p.AwaitingAuthority() {
+		return RecoveryAwaitingAuthority
+	}
+	return ""
+}
+
 // catchUpSince is when the host was admitted as a supporting replica at
 // its current epoch; zero when not supporting or not provided.
 func (v *AdapterProjectionView) catchUpSince() time.Time {

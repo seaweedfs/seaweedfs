@@ -124,7 +124,7 @@ func TestLocalRecoveryFailure_CorruptWALReportsWALCorruptAtOnce(t *testing.T) {
 
 // Scope and fallback: a replica that is not primary-assigned is not
 // flagged by a local failure; an unclassified failure reports nothing
-// early and recovery_timeout still covers it.
+// early and recovery_stalled still covers it.
 func TestLocalRecoveryFailure_ScopeAndUnclassifiedFallback(t *testing.T) {
 	h, clk := watchdogHost(t, 10*time.Second)
 	h.ReportLocalRecoveryFailure(storage.NewSubstrateIOFailure(errors.New("read"), "replay"))
@@ -143,8 +143,8 @@ func TestLocalRecoveryFailure_ScopeAndUnclassifiedFallback(t *testing.T) {
 		t.Fatalf("unclassified failure inside the timeout: reason=%q; want none yet", s.UnhealthyReason)
 	}
 	clk2.advance(11 * time.Second)
-	if s := reportSlot(t, h2); s.UnhealthyReason != UnhealthyRecoveryTimeout {
-		t.Fatalf("unclassified failure past the timeout: reason=%q; want %s", s.UnhealthyReason, UnhealthyRecoveryTimeout)
+	if s := reportSlot(t, h2); s.UnhealthyReason != UnhealthyRecoveryStalled {
+		t.Fatalf("unclassified failure past the timeout: reason=%q; want %s", s.UnhealthyReason, UnhealthyRecoveryStalled)
 	}
 	_ = clk
 }

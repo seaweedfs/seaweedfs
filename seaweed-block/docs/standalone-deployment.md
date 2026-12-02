@@ -405,7 +405,7 @@ volume or prove frontend readiness.
 | `SWB_DATA_ADDR`, `SWB_CTRL_ADDR` | `--data-addr`, `--ctrl-addr` | required | Data-path and control-path addresses |
 | `SWB_STATUS_ADDR` | `--status-addr` | empty (off) | Status HTTP endpoint; loopback only, unauthenticated |
 | `SWB_HEARTBEAT_INTERVAL` | `--heartbeat-interval` | `2s` | Heartbeat interval |
-| `SWB_RECOVER_TIMEOUT` | `--recover-timeout` | `30s` | Time to become promotion-ready before reporting `recovery_timeout` |
+| `SWB_RECOVER_TIMEOUT` | `--recover-timeout` | `30s` | Time without completed recovery work before reporting `recovery_stalled` (paused while awaiting master authority) |
 | `SWB_DURABLE_ROOT` | `--durable-root` | empty (in memory, not durable) | Storage directory; writable by the service user |
 | `SWB_DURABLE_IMPL` | `--durable-impl` | empty (auto) | Auto creates new volumes as `walstore`, opens existing ones with their on-disk format, and refuses a `walstore-chunk` root; so does every explicit value other than `walstore-chunk` (a chunk root holds data that may live only in the remote HEAD: open it with `--durable-impl=walstore-chunk` and its remote configuration). Explicit: `walstore`, `walstore-chunk` (workspace, proof of concept). The removed experimental engines (`smartwal`, `parallel-walstore`) are refused. The examples set `walstore`. |
 | `SWB_DURABLE_BLOCKS` | `--durable-blocks` | `2048` | Blocks on first create |

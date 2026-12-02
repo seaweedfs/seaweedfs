@@ -10,7 +10,9 @@ import (
 type RecoveryPhase uint8
 
 const (
-	RecoveryOpenMap RecoveryPhase = iota + 1
+	// RecoveryCreate: bytes of a new store's prezero, each slice synced.
+	RecoveryCreate RecoveryPhase = iota + 1
+	RecoveryOpenMap
 	RecoveryOpenCopy
 	RecoveryScan
 	RecoveryScanSpans
@@ -21,6 +23,8 @@ const (
 	RecoveryInstall
 	RecoveryMap
 	RecoveryReplay
+	// RecoveryFence: bytes of the drop fence, each slice synced.
+	RecoveryFence
 	RecoveryReclaim
 	RecoveryAttach
 )
@@ -101,6 +105,22 @@ func (r *recoveryReporter) finish() {
 	if r != nil {
 		r.flushAt(r.now())
 	}
+}
+
+// syncedSlices runs a step over [0, total) one slice at a time. step must
+// write and sync its slice; only a slice whose step returned nil is
+// reported, so bytes written but not synced never count.
+func syncedSlices(total uint64, step func(off, n uint64) error, progress *recoveryReporter) error {
+	for off := uint64(0); off < total; {
+		n := min(total-off, fenceSliceBytes)
+		if err := step(off, n); err != nil {
+			return err
+		}
+		off += n
+		progress.advance(n)
+	}
+	progress.finish()
+	return nil
 }
 
 func copyRecoveryMap(ctx context.Context, dst, src []chunkLSNEntryV3) ([]chunkLSNEntryV3, error) {

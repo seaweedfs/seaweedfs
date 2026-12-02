@@ -39,7 +39,7 @@ const (
 // durableStartupFaulted: the process stays up fail-closed, with frontend
 // I/O refused, and a primary assignment reports the reason at once. A
 // replay failure that cannot be classified is faulted too, as before, and
-// is covered by the recovery_timeout fallback. An open failure that
+// is covered by the recovery_stalled fallback. An open failure that
 // cannot be classified returns durableStartupFatal, keeping the earlier
 // exit.
 func openAndRecoverDurable(dp durableStartup, h localRecoveryHost, volumeID string, _ time.Duration) (durableStartupOutcome, string, error) {

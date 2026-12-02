@@ -15,9 +15,10 @@ import (
 // Recovery watchdog (#128 rule 6).
 //
 // A replica that holds the PRIMARY assignment but whose local recovery
-// has not produced the engine's promotion-ready fact within the recover
-// inactivity window reports an explicit unhealthy fact (Eligible=false plus a typed
-// reason) instead of staying silently not-ready, so the master fails over
+// has completed no new work within the recover inactivity window, before
+// it produced the engine's promotion-ready fact, reports an explicit
+// unhealthy fact (Eligible=false plus a typed reason) instead of staying
+// silently not-ready, so the master fails over
 // at once to a peer that passes the promotion evidence gate, or, with no
 // qualifying peer, promotes nobody and surfaces the reason.
 //
@@ -27,7 +28,12 @@ import (
 //   - The window starts at the primary assignment in this incarnation and
 //     advances only on a new (phase, cumulative completed work) high-water mark.
 //     A new primary epoch restarts the window, not the process's work frontier.
-//   - recovery_timeout latches until a fresh promotion-ready fact clears
+//     Sized steps (create, fence) report each synced slice, so their cost on
+//     a slow disk is progress, not silence.
+//   - The window pauses while the recovered volume awaits master authority
+//     (awaiting_authority): that wait is bounded by the master, which sees
+//     the volume, not by local progress. It restarts when the wait ends.
+//   - recovery_stalled latches until a fresh promotion-ready fact clears
 //     it (Eligible=true, reason empty). An epoch that already moved
 //     stays moved: the master decides that, not the volume.
 //   - It watches recovery after a primary assignment only: once the
@@ -47,13 +53,18 @@ import (
 //     with a classifiable error (LocalRecoveryHealthReason), a
 //     primary-assigned replica reports that typed reason at once instead
 //     of waiting out the timeout. An unclassified failure reports nothing
-//     early; recovery_timeout still covers it.
+//     early; recovery_stalled still covers it.
 
 const (
-	UnhealthyRecoveryTimeout = "recovery_timeout"
-	UnhealthyRoleAdmission   = "role_admission_failed"
-	UnhealthyWALCorrupt      = "wal_corrupt"
-	UnhealthyIOError         = "io_error"
+	// UnhealthyRecoveryStalled: no completed recovery, fence, create or
+	// attach work for the window.
+	UnhealthyRecoveryStalled = "recovery_stalled"
+	// RecoveryAwaitingAuthority: the recovered volume waits for master
+	// authority; the recovery_stalled window is paused (status RecoveryWait).
+	RecoveryAwaitingAuthority = "awaiting_authority"
+	UnhealthyRoleAdmission    = "role_admission_failed"
+	UnhealthyWALCorrupt       = "wal_corrupt"
+	UnhealthyIOError          = "io_error"
 	// UnhealthyRebuildRetainedBase: this replica's rebuild is refused
 	// because its store still holds an installed BASE (removed and added
 	// back with its older store: a v1 limit). Wipe the replica's data
@@ -75,7 +86,8 @@ type recoveryWatchdog struct {
 	primaryEpoch    uint64
 	supportingSince time.Time // zero unless admitted as a supporting replica
 	supportingEpoch uint64
-	timedOut        bool // recovery_timeout latched until a ready fact
+	timedOut        bool // recovery_stalled latched until a ready fact
+	awaiting        int  // authority waits in progress: the window is paused while > 0
 	readySeen       bool // promotion-ready once in this primary assignment: disarmed
 	progressPhase   storage.RecoveryPhase
 	progressDone    uint64
@@ -91,7 +103,7 @@ func newRecoveryWatchdog(timeout time.Duration) *recoveryWatchdog {
 
 // ReportRecoveryProgress observes completed startup work; it grants no readiness.
 func (h *Host) ReportRecoveryProgress(phase storage.RecoveryPhase, done uint64) {
-	if h == nil || h.wd == nil || phase < storage.RecoveryOpenMap || phase > storage.RecoveryAttach || done == 0 {
+	if h == nil || h.wd == nil || phase < storage.RecoveryCreate || phase > storage.RecoveryAttach || done == 0 {
 		return
 	}
 	w := h.wd
@@ -107,10 +119,77 @@ func (h *Host) ReportRecoveryProgress(phase storage.RecoveryPhase, done uint64) 
 	if w.lastProgress.After(since) {
 		since = w.lastProgress
 	}
-	if !w.primarySince.IsZero() && !w.readySeen && now.Sub(since) >= w.timeout {
+	if !w.primarySince.IsZero() && !w.readySeen && w.awaiting == 0 && now.Sub(since) >= w.timeout {
 		w.timedOut = true
 	}
 	w.progressPhase, w.progressDone, w.lastProgress = phase, done, now
+}
+
+// ReportAuthorityWait observes the chunk layer's wait for master
+// authority: true when a wait starts, false when it ends (at the grant,
+// before local attach work). Waits are counted, so a superseded recovery's
+// wait ending late cannot resume the window while a newer wait still runs.
+// While any wait lasts the stall window is paused; when the last one ends
+// the window restarts. Silence that already filled the window when the
+// first wait starts is latched as a stall first, and a latched stall stays.
+func (h *Host) ReportAuthorityWait(waiting bool) {
+	if h == nil || h.wd == nil {
+		return
+	}
+	if !waiting {
+		h.wd.authorityWaitEnds()
+		return
+	}
+	// The log line is written after the watchdog lock is released.
+	if h.wd.authorityWaitStarts() {
+		h.log.Printf("blockvolume: volume %s primary assignment epoch=%d completed no recovery work for %s before its authority wait: reporting unhealthy (%s)",
+			h.cfg.VolumeID, h.wd.epoch(), h.wd.timeout, UnhealthyRecoveryStalled)
+	}
+}
+
+// authorityWaitEnds counts an ending authority wait; when the last one
+// ends the window restarts. An end without its start is ignored.
+func (w *recoveryWatchdog) authorityWaitEnds() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.awaiting == 0 {
+		return
+	}
+	w.awaiting--
+	if w.awaiting == 0 {
+		w.lastProgress = w.now()
+	}
+}
+
+// authorityWaitStarts counts a starting authority wait. When it is the
+// first, silence that already filled the window is latched as a stall
+// before the pause hides it; fired reports that latch.
+func (w *recoveryWatchdog) authorityWaitStarts() (fired bool) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.awaiting == 0 && !w.primarySince.IsZero() && !w.readySeen && !w.timedOut {
+		since := w.primarySince
+		if w.lastProgress.After(since) {
+			since = w.lastProgress
+		}
+		if w.now().Sub(since) >= w.timeout {
+			w.timedOut, fired = true, true
+		}
+	}
+	w.awaiting++
+	return fired
+}
+
+// AwaitingAuthority reports whether the stall window is paused for the
+// chunk layer's wait for master authority.
+func (h *Host) AwaitingAuthority() bool {
+	if h == nil || h.wd == nil {
+		return false
+	}
+	w := h.wd
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.awaiting > 0
 }
 
 // primaryAssigned records a primary assignment for this replica. A new
@@ -156,7 +235,7 @@ func (w *recoveryWatchdog) supportingAdmitted(epoch uint64) {
 // the G1 latch holds. Readiness counts only for the watched primary
 // epoch, compared under the lock, so an assignment that advanced while
 // the fact was read is not cleared by it. fired is true on the call that
-// latched recovery_timeout.
+// latched recovery_stalled.
 func (w *recoveryWatchdog) reason(ready bool, readyEpoch uint64, roleAdmissionFailed bool, localFailure string) (reason string, fired bool) {
 	if w == nil {
 		return "", false
@@ -183,11 +262,11 @@ func (w *recoveryWatchdog) reason(ready bool, readyEpoch uint64, roleAdmissionFa
 	if w.lastProgress.After(since) {
 		since = w.lastProgress
 	}
-	if !w.timedOut && w.now().Sub(since) >= w.timeout {
+	if !w.timedOut && w.awaiting == 0 && w.now().Sub(since) >= w.timeout {
 		w.timedOut, fired = true, true
 	}
 	if w.timedOut {
-		return UnhealthyRecoveryTimeout, fired
+		return UnhealthyRecoveryStalled, fired
 	}
 	return "", false
 }
@@ -226,8 +305,8 @@ func (h *Host) unhealthyReason(fact engine.PromotionReadyFact, ready bool) strin
 	local, _ := h.localRecoveryReason.Load().(string)
 	reason, fired := h.wd.reason(ready, fact.Epoch, failed, local)
 	if fired {
-		h.log.Printf("blockvolume: volume %s primary assignment epoch=%d has no new recovery/attach work for %s: reporting unhealthy (%s)",
-			h.cfg.VolumeID, h.wd.epoch(), h.wd.timeout, UnhealthyRecoveryTimeout)
+		h.log.Printf("blockvolume: volume %s primary assignment epoch=%d completed no recovery work for %s: reporting unhealthy (%s)",
+			h.cfg.VolumeID, h.wd.epoch(), h.wd.timeout, UnhealthyRecoveryStalled)
 	}
 	return reason
 }
@@ -249,7 +328,7 @@ func (h *Host) CatchUpSince() time.Time {
 
 // LocalRecoveryHealthReason classifies a local durable open or replay
 // failure into a typed unhealthy reason (#133). It returns "" for an
-// error it cannot classify (the watchdog's timeout still covers that).
+// error it cannot classify (recovery_stalled still covers that).
 //
 //   - wal_corrupt: the substrate found a WAL/extent integrity fault
 //     (storage.RecoveryFailure kind WALIntegrity, or ErrWALIntegrityFault).

@@ -296,7 +296,7 @@ func createWALStoreV3Configured(path string, numBlocks, blockSize uint32, walSiz
 	}
 	err = fd.Truncate(totalSize)
 	if err == nil {
-		err = prezeroNewStore(fd, totalSize)
+		err = prezeroNewStore(fd, totalSize, newRecoveryReporter(WithRecoveryProgress(context.Background(), opts.RecoveryProgress), RecoveryCreate))
 	}
 	if err == nil && chunkBlocks != 0 {
 		var m *chunkLSNMapV3
@@ -743,7 +743,21 @@ func (s *WALStore) recoverV3(ctx context.Context) (uint64, error) {
 	}
 	// The drop fence, then the recovered head, then the writer and admission.
 	floor, sameNonce := v.pub.reuseFloor()
-	if err := s.fenceV3(o.E, floor, d.WALSize, sameNonce, d.WALOffset); err != nil {
+	// Each synced fence slice is recovery progress. The hook runs under the
+	// store lock and only records a frontier (the watchdog's leaf lock); a
+	// hook already set keeps being called and is restored afterwards.
+	fence := newRecoveryReporter(ctx, RecoveryFence)
+	prevHook := v.fenceSliceHook
+	v.fenceSliceHook = func(n uint64) {
+		if prevHook != nil {
+			prevHook(n)
+		}
+		fence.advance(n)
+	}
+	err = s.fenceV3(o.E, floor, d.WALSize, sameNonce, d.WALOffset)
+	v.fenceSliceHook = prevHook
+	fence.finish()
+	if err != nil {
 		s.dm.clear()
 		return 0, err
 	}

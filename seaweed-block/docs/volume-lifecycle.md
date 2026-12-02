@@ -340,9 +340,12 @@ without the move does not serve: a sealed HEAD stays sealed for its own epoch.
 
 At startup, `--recover-timeout` (default `30s`) is an inactivity window shared
 by local recovery and attachment, not a total startup deadline. Newly completed
-WAL records and chunk-map entries advance its progress frontier. Repeating the
-same preparation during a retry does not renew it. A full window without new
-work reports `recovery_timeout` in status and heartbeats and keeps I/O refused;
+WAL records and chunk-map entries advance its progress frontier, and so does
+each synced 4 MiB slice of a WAL fence or a new store's prezero. Repeating the
+same preparation during a retry does not renew it. The window pauses while the
+recovered volume waits for master authority (`AwaitingAuthority` and
+`AuthorityGap` in the durable status): the master bounds that wait. A full window without new
+work reports `recovery_stalled` in status and heartbeats and keeps I/O refused;
 it never grants a lease or moves a single-copy volume. Recovery corruption and
 I/O failures still report their typed errors immediately. After a physical
 restart, recovery reads authoritative local disk again.
