@@ -14,7 +14,7 @@ func v11Commit(t *testing.T, st *memHead, snapshot string) Head {
 	t.Helper()
 	me := HolderID{Holder: "srv-a", Epoch: 3, ClaimID: "k-a"}
 	root := RootName{Hash: Sum([]byte("image " + snapshot))}
-	h, err := runTransition(context.Background(), st, CauseCommit, func(h Head) (Head, bool, error) {
+	h, err := runTransition(WithFormatLevel(context.Background(), 1), st, CauseCommit, func(h Head) (Head, bool, error) { // a v1.1 holder runs at level 1
 		next, changed, err := h.Commit(me, "s", root, h.Position+1, snapshot, SnapshotMeta{}, StateLive)
 		if err == nil && changed {
 			next = next.withManifestBytes(snapshot, nil, true)

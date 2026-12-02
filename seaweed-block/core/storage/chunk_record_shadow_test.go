@@ -665,6 +665,8 @@ func TestShadowExtentWritesLandAnAbsentChunkOnlyOnV10(t *testing.T) {
 		t.Run(map[bool]string{true: "v1.1", false: "v1.0"}[v11], func(t *testing.T) {
 			if v11 {
 				withV11Format(t)
+			} else {
+				v10Only(t) // the control is v1.0's, whatever format the run selected
 			}
 			s, l, _ := lazyFreshVolume(t)
 			const idx = 3

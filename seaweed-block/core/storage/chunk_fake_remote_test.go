@@ -67,9 +67,12 @@ func (f *fakeChunkRemote) releaseDeferredCAS() int {
 // logs every call in order, and injects faults on request. Every field is
 // guarded by mu.
 type fakeChunkRemote struct {
-	mu   sync.Mutex
-	objs map[string][]byte
-	head chunkHead // Gen 0 = no HEAD yet
+	mu sync.Mutex
+	// writeV11: the attach set the v1.1 HEAD format (SetHeadFormat); headV11:
+	// a CAS made under it installed a version-1 HEAD (one way, as a real HEAD).
+	writeV11, headV11 bool
+	objs              map[string][]byte
+	head              chunkHead // Gen 0 = no HEAD yet
 
 	// ops: "put:<key>", "get:<key>", "gethead", "delete:<key>", and one of
 	// "cas:ok", "cas:pre" (precondition), "cas:unknown", "cas:lost", "cas:err".
@@ -312,6 +315,9 @@ func (f *fakeChunkRemote) installLocked(next chunkHead) {
 	installed.Gen = f.head.Gen + 1
 	f.head = installed
 	f.heads = append(f.heads, copyChunkHead(installed))
+	if f.writeV11 {
+		f.headV11 = true
+	}
 }
 
 func (f *fakeChunkRemote) Delete(ctx context.Context, key string) error {

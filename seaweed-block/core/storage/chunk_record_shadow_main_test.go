@@ -28,7 +28,7 @@ func TestMain(m *testing.M) {
 	// format (the lab build's mode); it selects a format, it turns no check
 	// off.
 	if os.Getenv("CHUNK_RECORD_V11") == "1" {
-		chunkV11Format = true
+		chunkFormatLevelTestFloor = 1
 	}
 	code := m.Run()
 	mu.Lock()

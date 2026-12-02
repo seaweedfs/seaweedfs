@@ -41,6 +41,12 @@ type LayoutRemote struct {
 	vol VolumeRef
 	me  layout.HolderID
 
+	// headV11: commits write a v1.1 HEAD (SetHeadFormat, at attach), at
+	// the format level headLevel (the HEAD write guard's input);
+	// readV11: the HEAD last read is version 1 (HeadV11).
+	headV11, readV11 atomic.Bool
+	headLevel        atomic.Uint32
+
 	mu      sync.Mutex
 	session string
 	// visible is the HEAD generation the engine sees: it moves with this
@@ -398,6 +404,7 @@ func (l *LayoutRemote) headIdentityLocked(ctx context.Context) (layout.Head, sto
 	if h.Epoch == l.me.Epoch && h.Holder == l.me.Holder && h.ClaimID != l.me.ClaimID {
 		return layout.Head{}, storage.ChunkHead{}, fmt.Errorf("%w: HEAD is held by %s at epoch %d (claim %q)", storage.ErrChunkLayerFenced, h.Holder, h.Epoch, h.ClaimID)
 	}
+	l.readV11.Store(h.Version >= layout.HeadVersion1)
 	out := storage.ChunkHead{Gen: l.visible, Epoch: h.Epoch, Holder: h.Holder, RemoteLSN: h.Position, Chunks: map[uint64]storage.ChunkRef{}, State: "active"}
 	if h.State == layout.StateDetached {
 		out.State = "detached"
@@ -565,7 +572,7 @@ func (l *LayoutRemote) prepareCommitLocked(ctx context.Context, expected storage
 			return layout.Head{}, layout.CommitRequest{}, false, err
 		}
 	}
-	req := layout.CommitRequest{Session: l.session, Prev: prev, Next: nextM, Position: next.RemoteLSN, State: layout.StateLive, V11: manifestSizesV11()}
+	req := layout.CommitRequest{Session: l.session, Prev: prev, Next: nextM, Position: next.RemoteLSN, State: layout.StateLive, V11: l.manifestSizesV11()}
 	if delta {
 		plan, err := layout.PlanCommit(l.vol.Name, layout.CommitRequest{Delta: &d}, true)
 		if err != nil {
@@ -575,7 +582,7 @@ func (l *LayoutRemote) prepareCommitLocked(ctx context.Context, expected storage
 			return layout.Head{}, layout.CommitRequest{}, false, err
 		}
 		req.Delta, req.Plan = &d, &plan
-		if manifestSizesV11() {
+		if l.manifestSizesV11() {
 			if req.ManifestBytes, err = deltaManifestSize(h.CurrentBytes, d, plan); err != nil {
 				return layout.Head{}, layout.CommitRequest{}, false, err
 			}
@@ -585,7 +592,7 @@ func (l *LayoutRemote) prepareCommitLocked(ctx context.Context, expected storage
 		if err != nil {
 			return layout.Head{}, layout.CommitRequest{}, false, err
 		}
-		if manifestSizesV11() {
+		if l.manifestSizesV11() {
 			req.ManifestBytes = &size
 		}
 	}
@@ -696,7 +703,7 @@ func cloneChunkHead(h storage.ChunkHead) storage.ChunkHead {
 func (l *LayoutRemote) commitStepLocked(ctx context.Context, req layout.CommitRequest) (layout.Head, error) {
 	step, cancel := headStep(ctx)
 	defer cancel()
-	return layout.RunCommit(step, l.st, l.st, l.vol.Name, l.me, req, layout.CauseCommit)
+	return layout.RunCommit(l.atFormatLevel(step), l.st, l.st, l.vol.Name, l.me, req, layout.CauseCommit)
 }
 
 // isCheckedLocked reports whether expected and next are exactly the checked
@@ -946,9 +953,42 @@ func (l *LayoutRemote) writeRootLocked(ctx context.Context, next map[uint64]layo
 	return size, layoutRemoteErr(err)
 }
 
+// SetHeadFormat is storage.ChunkHeadFormatter: the attaching layer's format
+// decides whether this remote's commits write a v1.1 HEAD (version 1, the
+// manifest sizes), and its format level is what each commit's HEAD write
+// runs at (layout.WithFormatLevel). Set once at attach, before any commit.
+func (l *LayoutRemote) SetHeadFormat(v11 bool, level uint8) bool {
+	l.headV11.Store(v11)
+	l.headLevel.Store(uint32(level))
+	return true
+}
+
+// atFormatLevel is ctx carrying this remote's format level for a HEAD write.
+// This package's tests that force the v1.1 sizes on (manifestSizesTestOverride)
+// write as a level-1 attach would.
+func (l *LayoutRemote) atFormatLevel(ctx context.Context) context.Context {
+	level := uint8(l.headLevel.Load())
+	if f := manifestSizesTestOverride; f != nil && f() {
+		level = 1
+	}
+	return layout.WithFormatLevel(ctx, level)
+}
+
+// HeadV11 is storage.ChunkHeadFormatter: whether the HEAD this remote last
+// read is version 1 (a v1.1 HEAD).
+func (l *LayoutRemote) HeadV11() bool { return l.readV11.Load() }
+
 // manifestSizesV11 says whether commits write the manifest sizes (v1.1 HEAD
-// fields): the build's draft v1.1 format. Tests of this package set it.
-var manifestSizesV11 = storage.ChunkV11Format
+// fields): the attaching layer's format. manifestSizesTestOverride, set by
+// this package's tests only, replaces it.
+func (l *LayoutRemote) manifestSizesV11() bool {
+	if f := manifestSizesTestOverride; f != nil {
+		return f()
+	}
+	return l.headV11.Load()
+}
+
+var manifestSizesTestOverride func() bool
 
 // manifestSize is the size of a root and the segments given.
 func manifestSize(root layout.Root, segs map[layout.SegName][]byte) (uint64, error) {
@@ -1115,11 +1155,11 @@ func (l *LayoutRemote) CommitPendingSnapshot(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	req := layout.CommitRequest{Session: l.session, Prev: m, Next: m, Position: h.Position, State: layout.StateLive, Snapshot: p.name, Meta: p.meta, V11: manifestSizesV11()}
-	if manifestSizesV11() {
+	req := layout.CommitRequest{Session: l.session, Prev: m, Next: m, Position: h.Position, State: layout.StateLive, Snapshot: p.name, Meta: p.meta, V11: l.manifestSizesV11()}
+	if l.manifestSizesV11() {
 		req.ManifestBytes = &size
 	}
-	got, err := layout.RunCommit(ctx, l.st, l.st, l.vol.Name, l.me, req, layout.CauseSnapshotUnchanged)
+	got, err := layout.RunCommit(l.atFormatLevel(ctx), l.st, l.st, l.vol.Name, l.me, req, layout.CauseSnapshotUnchanged)
 	if err != nil {
 		if snapshotRefusal(err) {
 			l.pending = nil
