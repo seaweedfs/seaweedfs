@@ -154,3 +154,43 @@ func TestHealthCheckDoesNotBlockChanges(t *testing.T) {
 	close(stalled.release)
 	<-checked
 }
+
+type describeCounter struct {
+	KMSProvider
+	calls int
+}
+
+func (d *describeCounter) DescribeKey(ctx context.Context, req *DescribeKeyRequest) (*DescribeKeyResponse, error) {
+	d.calls++
+	return nil, &KMSError{Code: ErrCodeNotFoundException}
+}
+
+func TestLoadingAProviderChecksOnlyThatProvider(t *testing.T) {
+	var created []*describeCounter
+	RegisterProvider("load-check-test", func(util.Configuration) (KMSProvider, error) {
+		p := &describeCounter{KMSProvider: newCountingKMSProvider()}
+		created = append(created, p)
+		return p, nil
+	})
+	loader := &ConfigLoader{manager: &KMSManager{
+		providers: make(map[string]KMSProvider),
+		configs:   make(map[string]*KMSConfig),
+		bucketKMS: make(map[string]string),
+	}}
+	providers := make(map[string]interface{})
+	for _, name := range []string{"a", "b", "c"} {
+		providers[name] = map[string]interface{}{"type": "load-check-test", "cache_enabled": false}
+	}
+
+	if err := loader.loadKMSProviders(providers); err != nil {
+		t.Fatalf("loadKMSProviders: %v", err)
+	}
+	if len(created) != 3 {
+		t.Fatalf("created %d providers, want 3", len(created))
+	}
+	for i, p := range created {
+		if p.calls != 1 {
+			t.Errorf("provider %d was checked %d times, want once", i, p.calls)
+		}
+	}
+}
