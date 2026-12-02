@@ -468,8 +468,9 @@ func (s3a *S3ApiServer) listFilerEntries(ctx context.Context, req listObjectsReq
 				// them ("k.bak" lists between "k" and "k.versions"), so the base entry is
 				// found by scanning back through the page and a late resolution is
 				// inserted where it keeps the page sorted, not at the end.
+				newKey := listEntryRawKey(newEntry.Key, encodingTypeUrl)
 				insertAt := len(contents)
-				for insertAt > 0 && contents[insertAt-1].Key > newEntry.Key {
+				for insertAt > 0 && listEntryRawKey(contents[insertAt-1].Key, encodingTypeUrl) > newKey {
 					insertAt--
 				}
 				if insertAt > 0 && contents[insertAt-1].Key == newEntry.Key {
