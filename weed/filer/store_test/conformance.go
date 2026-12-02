@@ -1,0 +1,202 @@
+package store_test
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"sort"
+	"testing"
+	"time"
+
+	"github.com/seaweedfs/seaweedfs/weed/filer"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/util"
+	"github.com/stretchr/testify/require"
+)
+
+// TestFilerStoreConformance checks a store against the behavior the filer
+// relies on: entries in and out of buckets, listings, key-value records,
+// transactions and, when the store offers them, bucket tables and scans.
+func TestFilerStoreConformance(t *testing.T, store filer.FilerStore) {
+	ctx := context.Background()
+	now := time.Now()
+	dir := func(p string) *filer.Entry {
+		return &filer.Entry{FullPath: util.FullPath(p), Attr: filer.Attr{Mode: os.ModeDir | 0755, Mtime: now, Crtime: now}}
+	}
+	file := func(p string, size uint64) *filer.Entry {
+		return &filer.Entry{FullPath: util.FullPath(p), Attr: filer.Attr{Mode: 0644, Mtime: now, Crtime: now, FileSize: size}}
+	}
+	insert := func(t *testing.T, entries ...*filer.Entry) {
+		t.Helper()
+		for _, e := range entries {
+			require.NoError(t, store.InsertEntry(ctx, e), "insert %s", e.FullPath)
+		}
+	}
+	list := func(t *testing.T, d, start string, inclusive bool, limit int64, prefix string) []string {
+		t.Helper()
+		var names []string
+		_, err := store.ListDirectoryPrefixedEntries(ctx, util.FullPath(d), start, inclusive, limit, prefix, func(e *filer.Entry) (bool, error) {
+			names = append(names, e.Name())
+			return true, nil
+		})
+		require.NoError(t, err, "list %s", d)
+		return names
+	}
+	notFound := func(t *testing.T, p string) {
+		t.Helper()
+		_, err := store.FindEntry(ctx, util.FullPath(p))
+		require.ErrorIs(t, err, filer_pb.ErrNotFound, "find %s", p)
+	}
+
+	if bucketAware, ok := store.(filer.BucketAware); ok {
+		bucketAware.OnBucketCreation("bkt1")
+		bucketAware.OnBucketCreation("bkt2")
+	}
+	insert(t, dir("/buckets"), dir("/buckets/bkt1"), dir("/buckets/bkt2"), dir("/buckets/bkt1/a"), dir("/buckets/bkt1/a/b"),
+		file("/buckets/bkt1/top.txt", 1), file("/buckets/bkt1/a/x.txt", 2), file("/buckets/bkt1/a/b/y.txt", 3),
+		file("/buckets/bkt2/top.txt", 4), dir("/topics"), file("/topics/t.log", 5), file("/root.txt", 6))
+
+	t.Run("find and update", func(t *testing.T) {
+		e, err := store.FindEntry(ctx, "/buckets/bkt1/a/x.txt")
+		require.NoError(t, err)
+		require.Equal(t, uint64(2), e.FileSize)
+		e.FileSize = 20
+		require.NoError(t, store.UpdateEntry(ctx, e))
+		e, err = store.FindEntry(ctx, "/buckets/bkt1/a/x.txt")
+		require.NoError(t, err)
+		require.Equal(t, uint64(20), e.FileSize)
+		insert(t, file("/buckets/bkt1/a/x.txt", 2))
+		e, err = store.FindEntry(ctx, "/buckets/bkt1/a/x.txt")
+		require.NoError(t, err)
+		require.Equal(t, uint64(2), e.FileSize, "insert over an entry replaces it")
+		e, err = store.FindEntry(ctx, "/buckets/bkt2/top.txt")
+		require.NoError(t, err)
+		require.Equal(t, uint64(4), e.FileSize, "same name in another bucket")
+		e, err = store.FindEntry(ctx, "/buckets/bkt1")
+		require.NoError(t, err)
+		require.True(t, e.IsDirectory())
+		notFound(t, "/buckets/bkt1/missing")
+	})
+
+	t.Run("list", func(t *testing.T) {
+		require.Equal(t, []string{"a", "top.txt"}, list(t, "/buckets/bkt1", "", false, 100, ""))
+		require.Equal(t, []string{"x.txt"}, list(t, "/buckets/bkt1/a", "", false, 100, "x"))
+		require.Equal(t, []string{"bkt1", "bkt2"}, list(t, "/buckets", "", false, 100, ""))
+		require.Equal(t, []string{"buckets", "root.txt", "topics"}, list(t, "/", "", false, 100, ""))
+
+		names := []string{"B", "a", "a_b", "a%b", "aXb", "a!b", "z", "~", "é", "日本"}
+		insert(t, dir("/buckets/bkt1/order"))
+		for _, n := range names {
+			insert(t, file("/buckets/bkt1/order/"+n, 1))
+		}
+		sorted := append([]string(nil), names...)
+		sort.Strings(sorted)
+		require.Equal(t, sorted, list(t, "/buckets/bkt1/order", "", false, 100, ""), "byte order")
+		require.Equal(t, []string{"a_b"}, list(t, "/buckets/bkt1/order", "", false, 100, "a_"), "_ is literal")
+		require.Equal(t, []string{"a%b"}, list(t, "/buckets/bkt1/order", "", false, 100, "a%"), "% is literal")
+		require.Equal(t, []string{"a!b"}, list(t, "/buckets/bkt1/order", "", false, 100, "a!"), "! is literal")
+		require.Equal(t, []string{"aXb"}, list(t, "/buckets/bkt1/order", "a%b", false, 1, "a")[:1])
+		require.Equal(t, []string{"a%b"}, list(t, "/buckets/bkt1/order", "a%b", true, 1, "a")[:1])
+		require.Equal(t, []string{"aXb", "a_b"}, list(t, "/buckets/bkt1/order", "a%b", false, 100, "a"))
+		require.Empty(t, list(t, "/buckets/bkt1/missing", "", false, 100, ""))
+
+		var counted int
+		last, err := store.ListDirectoryEntries(ctx, "/buckets/bkt1/order", "", false, 100, func(*filer.Entry) (bool, error) {
+			counted++
+			return counted < 3, nil
+		})
+		require.NoError(t, err)
+		require.Equal(t, 3, counted)
+		require.Equal(t, sorted[2], last)
+	})
+
+	t.Run("key-value", func(t *testing.T) {
+		keys := [][]byte{[]byte("short"), []byte("hardlink-00000001"), []byte("/looks/like/a/path"), {0xfc, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, '/', 'x'}, {0}}
+		for i, k := range keys {
+			require.NoError(t, store.KvPut(ctx, k, []byte(fmt.Sprintf("v%d", i))))
+		}
+		require.NoError(t, store.KvPut(ctx, keys[1], []byte("v1b")))
+		for i, k := range keys {
+			v, err := store.KvGet(ctx, k)
+			require.NoError(t, err)
+			want := fmt.Sprintf("v%d", i)
+			if i == 1 {
+				want = "v1b"
+			}
+			require.Equal(t, want, string(v), "key %q", k)
+		}
+		values, err := store.KvBatchGet(ctx, append(keys, []byte("missing")))
+		require.NoError(t, err)
+		require.Len(t, values, len(keys))
+		require.Equal(t, "v1b", string(values[string(keys[1])]))
+		require.Equal(t, "v3", string(values[string(keys[3])]))
+		require.NoError(t, store.KvDelete(ctx, keys[0]))
+		_, err = store.KvGet(ctx, keys[0])
+		require.True(t, errors.Is(err, filer.ErrKvNotFound), "deleted key: %v", err)
+		require.Equal(t, []string{"buckets", "root.txt", "topics"}, list(t, "/", "", false, 100, ""), "key-value records are not entries")
+	})
+
+	t.Run("transaction", func(t *testing.T) {
+		txCtx, err := store.BeginTransaction(ctx)
+		require.NoError(t, err)
+		require.NoError(t, store.InsertEntry(txCtx, file("/buckets/bkt1/rolledback", 1)))
+		require.NoError(t, store.RollbackTransaction(txCtx))
+		notFound(t, "/buckets/bkt1/rolledback")
+
+		txCtx, err = store.BeginTransaction(ctx)
+		require.NoError(t, err)
+		require.NoError(t, store.InsertEntry(txCtx, file("/buckets/bkt1/committed", 1)))
+		require.NoError(t, store.KvPut(txCtx, []byte("tx-key"), []byte("tx-value")))
+		require.NoError(t, store.CommitTransaction(txCtx))
+		_, err = store.FindEntry(ctx, "/buckets/bkt1/committed")
+		require.NoError(t, err)
+		v, err := store.KvGet(ctx, []byte("tx-key"))
+		require.NoError(t, err)
+		require.Equal(t, "tx-value", string(v))
+		require.NoError(t, store.DeleteEntry(ctx, "/buckets/bkt1/committed"))
+		notFound(t, "/buckets/bkt1/committed")
+	})
+
+	if scanner, ok := store.(filer.EntryScanner); ok {
+		t.Run("scan", func(t *testing.T) {
+			scan := func(root string) map[string]bool {
+				seen := map[string]bool{}
+				require.NoError(t, scanner.ScanEntries(ctx, util.FullPath(root), func(_ context.Context, e *filer.Entry) error {
+					require.False(t, seen[string(e.FullPath)], "%s seen twice", e.FullPath)
+					seen[string(e.FullPath)] = true
+					return nil
+				}))
+				return seen
+			}
+			all := scan("/")
+			for _, p := range []string{"/buckets", "/buckets/bkt1", "/buckets/bkt1/a/b/y.txt", "/buckets/bkt2/top.txt", "/topics/t.log", "/root.txt", "/buckets/bkt1/order/日本"} {
+				require.True(t, all[p], "scan / misses %s", p)
+			}
+			for p := range all {
+				require.Equal(t, byte('/'), p[0], "scan / returned %q", p)
+			}
+			bkt1 := scan("/buckets/bkt1/a")
+			require.Equal(t, map[string]bool{"/buckets/bkt1/a": true, "/buckets/bkt1/a/x.txt": true, "/buckets/bkt1/a/b": true, "/buckets/bkt1/a/b/y.txt": true}, bkt1)
+		})
+	}
+
+	t.Run("delete folder children", func(t *testing.T) {
+		require.NoError(t, store.DeleteFolderChildren(ctx, "/buckets/bkt1/order"))
+		require.Empty(t, list(t, "/buckets/bkt1/order", "", false, 100, ""))
+		_, err := store.FindEntry(ctx, "/buckets/bkt1/a/x.txt")
+		require.NoError(t, err, "a sibling directory keeps its children")
+		_, err = store.FindEntry(ctx, "/buckets/bkt1/order")
+		require.NoError(t, err, "the folder itself stays")
+	})
+
+	if bucketAware, ok := store.(filer.BucketAware); ok && bucketAware.CanDropWholeBucket() {
+		t.Run("drop bucket", func(t *testing.T) {
+			require.NoError(t, store.DeleteFolderChildren(ctx, "/buckets/bkt2"))
+			notFound(t, "/buckets/bkt2/top.txt")
+			_, err := store.FindEntry(ctx, "/buckets/bkt1/top.txt")
+			require.NoError(t, err)
+			bucketAware.OnBucketDeletion("bkt2")
+		})
+	}
+}
