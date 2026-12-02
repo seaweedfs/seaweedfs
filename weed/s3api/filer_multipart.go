@@ -1150,10 +1150,18 @@ func (s3a *S3ApiServer) completeMultipartUpload(r *http.Request, input *s3.Compl
 			}
 		}
 		// Removing the upload directory metadata-only leaves the data of the
-		// parts the request did not name; free it by file id. Under another
-		// attempt's commit (metadataOnlyCleanup) they can be that object's parts.
-		if uploadDirGone && !completionState.metadataOnlyCleanup {
-			s3a.deleteUnrequestedParts(*input.Bucket, *input.UploadId, completionState.unrequestedParts)
+		// parts the request did not name; free it by file id, but only while
+		// the key holds this completion's object. Another completion of the
+		// upload may have named them: under its commit (metadataOnlyCleanup),
+		// or after this one, since a completion without a ring owner commits
+		// without the upload-directory precondition and the two can interleave.
+		// With the directory gone, no completion can list them again.
+		if uploadDirGone && !completionState.metadataOnlyCleanup && len(completionState.unrequestedParts) > 0 {
+			if _, committed := s3a.committedCompletion(r, input); committed != nil && sameFileChunks(committed.GetChunks(), completionState.finalParts) {
+				s3a.deleteUnrequestedParts(*input.Bucket, *input.UploadId, completionState.unrequestedParts)
+			} else {
+				glog.Warningf("completeMultipartUpload %s/%s upload %s: the key no longer holds this completion's object, %d unrequested parts keep their chunks", *input.Bucket, *input.Key, *input.UploadId, len(completionState.unrequestedParts))
+			}
 		}
 		if len(completionState.supersededPartManifests) > 0 {
 			s3a.deleteOrphanedChunks(completionState.supersededPartManifests)
@@ -1181,29 +1189,50 @@ func (s3a *S3ApiServer) deleteUnusedPartEntries(ctx context.Context, uploadDirec
 	return lastErr
 }
 
+// unrequestedPartsCleanupTimeout bounds the whole cleanup of the parts a
+// completion did not name: the client is waiting for the completion it
+// already committed.
+var unrequestedPartsCleanupTimeout = 10 * time.Second
+
 // deleteUnrequestedParts frees the chunks of the part entries a completion did
 // not name. It runs once the object is committed and the upload directory is
 // gone: the object holds only the named parts, and the upload cannot be
-// completed again, so nothing references them. The chunks of a part whose
-// manifests cannot be resolved stay.
+// completed again, so nothing references them. The chunks of the parts without
+// manifests are deleted first, then the manifests are resolved part by part
+// while the deadline lasts. The chunks it does not reach, and those of a part
+// whose manifests cannot be resolved, stay.
 func (s3a *S3ApiServer) deleteUnrequestedParts(bucket, uploadId string, entries []*filer_pb.Entry) {
-	var chunks []*filer_pb.FileChunk
+	if len(entries) == 0 {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), unrequestedPartsCleanupTimeout)
+	defer cancel()
+	var plainChunks []*filer_pb.FileChunk
+	var withManifests []*filer_pb.Entry
 	for _, entry := range entries {
-		if !filer.HasChunkManifest(entry.GetChunks()) {
-			chunks = append(chunks, entry.GetChunks()...)
-			continue
+		if filer.HasChunkManifest(entry.GetChunks()) {
+			withManifests = append(withManifests, entry)
+		} else {
+			plainChunks = append(plainChunks, entry.GetChunks()...)
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), createLookupTimeout)
+	}
+	s3a.deleteOrphanedChunksWithContext(ctx, plainChunks)
+
+	var resolvedChunks []*filer_pb.FileChunk
+	for i, entry := range withManifests {
+		if ctx.Err() != nil {
+			glog.Warningf("completeMultipartUpload %s upload %s: cleanup deadline passed, %d unrequested parts with manifests keep their chunks", bucket, uploadId, len(withManifests)-i)
+			break
+		}
 		dataChunks, manifestChunks, err := filer.ResolveChunkManifest(ctx, s3a.createLookupFileIdFunction(), entry.GetChunks(), 0, math.MaxInt64, s3a.filerClient, false)
-		cancel()
 		if err != nil {
 			glog.Warningf("completeMultipartUpload %s upload %s: resolve the manifests of unrequested part %s: %v", bucket, uploadId, entry.Name, err)
 			continue
 		}
-		chunks = append(chunks, dataChunks...)
-		chunks = append(chunks, manifestChunks...)
+		resolvedChunks = append(resolvedChunks, dataChunks...)
+		resolvedChunks = append(resolvedChunks, manifestChunks...)
 	}
-	s3a.deleteOrphanedChunks(chunks)
+	s3a.deleteOrphanedChunksWithContext(ctx, resolvedChunks)
 }
 
 // committedCompletion returns this upload's completion result, and the object

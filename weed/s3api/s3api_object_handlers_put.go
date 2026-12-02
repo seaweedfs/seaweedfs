@@ -3266,6 +3266,12 @@ func (s3a *S3ApiServer) lookupVolumeJwt(ctx context.Context, fileId string) secu
 // deleteOrphanedChunks attempts to delete chunks that were uploaded but whose entry creation failed
 // This prevents resource leaks and wasted storage. Errors are logged but don't prevent cleanup attempts.
 func (s3a *S3ApiServer) deleteOrphanedChunks(chunks []*filer_pb.FileChunk) {
+	s3a.deleteOrphanedChunksWithContext(context.Background(), chunks)
+}
+
+// deleteOrphanedChunksWithContext is deleteOrphanedChunks bounded by ctx: the
+// volume lookups and the deletes stop when it is done.
+func (s3a *S3ApiServer) deleteOrphanedChunksWithContext(ctx context.Context, chunks []*filer_pb.FileChunk) {
 	if len(chunks) == 0 {
 		return
 	}
@@ -3292,7 +3298,7 @@ func (s3a *S3ApiServer) deleteOrphanedChunks(chunks []*filer_pb.FileChunk) {
 
 		err := s3a.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
 			// Query filer for all volume IDs at once
-			resp, err := client.LookupVolume(context.Background(), &filer_pb.LookupVolumeRequest{
+			resp, err := client.LookupVolume(ctx, &filer_pb.LookupVolumeRequest{
 				VolumeIds: vids,
 			})
 			if err != nil {
@@ -3323,7 +3329,7 @@ func (s3a *S3ApiServer) deleteOrphanedChunks(chunks []*filer_pb.FileChunk) {
 	}
 
 	// Attempt deletion using the operation package's batch delete with custom lookup
-	deleteResults := operation.DeleteFileIdsWithLookupVolumeId(context.Background(), s3a.option.GrpcDialOption, fileIds, false, lookupFunc)
+	deleteResults := operation.DeleteFileIdsWithLookupVolumeId(ctx, s3a.option.GrpcDialOption, fileIds, false, lookupFunc)
 
 	// Log results - track successes and failures
 	successCount := 0

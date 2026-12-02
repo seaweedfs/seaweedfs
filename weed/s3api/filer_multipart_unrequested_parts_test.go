@@ -24,6 +24,18 @@ type volumeCompleteFiler struct {
 	// rejectWrites makes the owner refuse every commit transaction on the
 	// request's write condition, applying nothing.
 	rejectWrites bool
+	// afterCreate runs, under the filer's lock, after CreateEntry stored entry.
+	afterCreate func(dir string, entry *filer_pb.Entry)
+}
+
+func (f *volumeCompleteFiler) CreateEntry(ctx context.Context, req *filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error) {
+	resp, err := f.memCompleteFiler.CreateEntry(ctx, req)
+	if err == nil && f.afterCreate != nil {
+		f.mu.Lock()
+		f.afterCreate(req.Directory, req.Entry)
+		f.mu.Unlock()
+	}
+	return resp, err
 }
 
 func (f *volumeCompleteFiler) ObjectTransaction(ctx context.Context, req *filer_pb.ObjectTransactionRequest) (*filer_pb.ObjectTransactionResponse, error) {
@@ -194,6 +206,42 @@ func TestCompleteMultipartUploadKeepsUnrequestedPartsUnderAnotherAttemptsCommit(
 	}
 }
 
+// A completion without a ring owner commits under the object lock with no
+// upload-directory precondition, so a routed completion of the same upload
+// can commit after it, name the part it left out and remove the directory.
+// Its cleanup then finds the directory gone and another object at the key:
+// the part it did not name is that object's, and stays.
+func TestCompleteMultipartUploadKeepsUnrequestedPartsWhenAnotherCommitFollows(t *testing.T) {
+	f := &memCompleteFiler{entries: map[string]map[string]*filer_pb.Entry{}}
+	vf := &volumeCompleteFiler{memCompleteFiler: f}
+	s3a, volume := newUnrequestedPartTestServerWith(t, vf, "")
+	following := &filer_pb.Entry{
+		Name:       "a.bin",
+		Attributes: &filer_pb.FuseAttributes{FileSize: 22},
+		Chunks: []*filer_pb.FileChunk{
+			{FileId: requestedPartFid, Size: 11},
+			{FileId: unrequestedPartFid, Offset: 11, Size: 11},
+		},
+		Extended: map[string][]byte{
+			s3_constants.SeaweedFSUploadId: []byte("u1"),
+			s3_constants.ExtETagKey:        []byte("8a6d5f0e5c8f7b2f4e1d0c9b8a7f6e5d-2"),
+		},
+	}
+	vf.afterCreate = func(dir string, entry *filer_pb.Entry) {
+		if entry.Name == "a.bin" && entry != following {
+			f.put(dir, following)
+			delete(f.entries[s3a.genUploadsFolder("b")], "u1")
+		}
+	}
+
+	if _, code := completeU1(s3a); code != s3err.ErrNone {
+		t.Fatalf("complete = %v", s3err.GetAPIError(code).Code)
+	}
+	if got := volume.deleted(); slices.Contains(got, unrequestedPartFid) {
+		t.Errorf("deleted chunks = %v, freed a part the following commit holds", got)
+	}
+}
+
 // An unrequested part that holds manifest chunks frees the data chunks the
 // manifest lists and the manifest itself.
 func TestCompleteMultipartUploadFreesAnUnrequestedPartsManifest(t *testing.T) {
@@ -224,5 +272,43 @@ func TestCompleteMultipartUploadFreesAnUnrequestedPartsManifest(t *testing.T) {
 	slices.Sort(want)
 	if !slices.Equal(got, want) {
 		t.Errorf("deleted chunks = %v, want the manifest's data chunks and the manifest %v", got, want)
+	}
+}
+
+// The client waits for the completion it committed, so the cleanup keeps to
+// one deadline: a part whose manifest cannot be read in time keeps its chunks,
+// and the parts without manifests are freed before any manifest is read.
+func TestCompleteMultipartUploadUnrequestedPartsCleanupKeepsToItsDeadline(t *testing.T) {
+	f := &memCompleteFiler{entries: map[string]map[string]*filer_pb.Entry{}}
+	s3a, volume := newUnrequestedPartTestServer(t, f, "")
+	defer func(timeout time.Duration) { unrequestedPartsCleanupTimeout = timeout }(unrequestedPartsCleanupTimeout)
+	unrequestedPartsCleanupTimeout = 200 * time.Millisecond
+
+	manifest := &filer_pb.FileChunk{Fid: &filer_pb.FileId{VolumeId: 6, FileKey: 1, Cookie: 1}, Size: 11, IsChunkManifest: true}
+	release := make(chan struct{})
+	// registered after the volume server's own cleanup, so it runs first and
+	// lets the held read finish before the server closes
+	t.Cleanup(func() { close(release) })
+	volume.beforeRead = func(fid string) {
+		if fid == manifest.GetFileIdString() {
+			<-release
+		}
+	}
+	f.put(s3a.genUploadsFolder("b")+"/u1", &filer_pb.Entry{
+		Name:       "0003.part",
+		Attributes: &filer_pb.FuseAttributes{FileSize: 11},
+		Chunks:     []*filer_pb.FileChunk{manifest},
+		Extended:   map[string][]byte{s3_constants.ExtETagKey: []byte("6f5902ac237024bdd0c176cb93063dc4")},
+	})
+
+	start := time.Now()
+	if _, code := completeU1(s3a); code != s3err.ErrNone {
+		t.Fatalf("complete = %v", s3err.GetAPIError(code).Code)
+	}
+	if elapsed := time.Since(start); elapsed > 5*time.Second {
+		t.Errorf("completion answered after %v, want the cleanup cut off at its deadline", elapsed)
+	}
+	if got := volume.deleted(); !slices.Equal(got, []string{unrequestedPartFid}) {
+		t.Errorf("deleted chunks = %v, want only the part without manifests [%s]", got, unrequestedPartFid)
 	}
 }
