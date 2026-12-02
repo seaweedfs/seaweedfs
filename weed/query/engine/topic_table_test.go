@@ -32,7 +32,8 @@ func (tableTestBroker) GetUnflushedMessages(context.Context, string, string, top
 	return nil, nil
 }
 
-// tableMessage is offset's message; 5 is a control entry, which has no key.
+// tableMessage is offset's message; 5 is a control entry, which has neither
+// key nor value.
 func tableMessage(t *testing.T, offset int64) *filer_pb.LogEntry {
 	t.Helper()
 	data, err := proto.Marshal(&schema_pb.RecordValue{Fields: map[string]*schema_pb.Value{
@@ -48,7 +49,7 @@ func tableMessage(t *testing.T, offset int64) *filer_pb.LogEntry {
 	}
 	entry := &filer_pb.LogEntry{Offset: offset, TsNs: day.Add(time.Duration(offset) * time.Second).UnixNano(), Key: fmt.Appendf(nil, "k%d", offset), Data: data}
 	if offset == 5 {
-		entry.Key = nil
+		entry.Key, entry.Data = nil, nil
 	}
 	return entry
 }
