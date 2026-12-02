@@ -482,7 +482,7 @@ func (s *Session) dispatchIO(ctx context.Context, req *Request) {
 			if s.logger != nil {
 				s.logger.Printf("nvme: Flush failed qid=%d nsid=%d sct=%#x sc=%#x reason=%s", s.qid, req.capsule.NSID, res.SCT, res.SC, res.Reason)
 			}
-			req.resp.Status = res.completionStatus()
+			req.resp.Status = s.completionStatus(res)
 		}
 		s.enqueueResponse(&response{resp: req.resp})
 	default:
@@ -593,7 +593,7 @@ func (s *Session) handleRead(ctx context.Context, req *Request) {
 		NLB:    req.capsule.LbaLength(),
 	})
 	if res.AsError() != nil {
-		req.resp.Status = res.completionStatus()
+		req.resp.Status = s.completionStatus(res)
 		s.enqueueResponse(&response{resp: req.resp})
 		return
 	}
@@ -624,7 +624,7 @@ func (s *Session) handleWrite(ctx context.Context, req *Request) {
 			(s.target == nil || s.target.allowWriteFailureLog(time.Now())) {
 			s.logger.Printf("nvme: Write failed qid=%d nsid=%d lba=%d blocks=%d sct=%#x sc=%#x elapsed=%s reason=%q", s.qid, req.capsule.NSID, req.capsule.Lba(), req.capsule.LbaLength(), res.SCT, res.SC, time.Since(arrival), res.Reason)
 		}
-		req.resp.Status = res.completionStatus()
+		req.resp.Status = s.completionStatus(res)
 	}
 	s.enqueueResponse(&response{resp: req.resp, writeCompletion: true, queuedAt: time.Now()})
 }
