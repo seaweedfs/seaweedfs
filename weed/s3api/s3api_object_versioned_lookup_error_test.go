@@ -1,8 +1,10 @@
 package s3api
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
+	"path"
 	"testing"
 	"time"
 
@@ -15,20 +17,42 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 )
 
+type failingPathFiler struct {
+	*anonymousReadFiler
+	failPath string
+}
+
+func (f *failingPathFiler) LookupDirectoryEntry(ctx context.Context, req *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
+	if path.Join(req.Directory, req.Name) == f.failPath {
+		return nil, status.Error(codes.DeadlineExceeded, "get "+f.failPath+" : region unavailable")
+	}
+	return f.anonymousReadFiler.LookupDirectoryEntry(ctx, req)
+}
+
 // A versioned read whose lookup fails must not answer NoSuchKey: clients
 // treat that as the object being gone instead of retrying.
 func TestVersionedReadLookupFailureIsNotNoSuchKey(t *testing.T) {
+	versionsDir := &filer_pb.Entry{
+		Name:        "o.versions",
+		IsDirectory: true,
+		Extended: map[string][]byte{
+			s3_constants.ExtLatestVersionIdKey:       []byte("v1"),
+			s3_constants.ExtLatestVersionFileNameKey: []byte("v_v1"),
+		},
+	}
 	for _, tc := range []struct {
-		name      string
-		lookupErr error
-		status    int
+		name     string
+		entries  map[string]*filer_pb.Entry
+		failPath string
+		status   int
 	}{
-		{"lookup fails", status.Error(codes.DeadlineExceeded, "get /buckets/b/o.versions : region unavailable"), http.StatusServiceUnavailable},
-		{"object missing", nil, http.StatusNotFound},
+		{"versions lookup fails", map[string]*filer_pb.Entry{}, "/buckets/b/o.versions", http.StatusServiceUnavailable},
+		{"pointed version lookup fails", map[string]*filer_pb.Entry{"/buckets/b/o.versions": versionsDir}, "/buckets/b/o.versions/v_v1", http.StatusServiceUnavailable},
+		{"object missing", map[string]*filer_pb.Entry{}, "", http.StatusNotFound},
 	} {
 		for _, method := range []string{http.MethodGet, http.MethodHead, "attributes"} {
 			t.Run(tc.name+"/"+method, func(t *testing.T) {
-				f := &anonymousReadFiler{entries: map[string]*filer_pb.Entry{}, lookupErr: tc.lookupErr}
+				f := &failingPathFiler{anonymousReadFiler: &anonymousReadFiler{entries: tc.entries}, failPath: tc.failPath}
 				s3a := newPutTestServer(t, startFakeFiler(t, f))
 				s3a.bucketConfigCache = NewBucketConfigCache(time.Minute)
 				s3a.bucketConfigCache.Set("b", &BucketConfig{Name: "b", Versioning: s3_constants.VersioningEnabled})

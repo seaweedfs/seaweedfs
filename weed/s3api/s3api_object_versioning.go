@@ -2167,7 +2167,7 @@ func (s3a *S3ApiServer) doGetLatestObjectVersion(bucket, object string, maxRetri
 			}
 			return nil, fmt.Errorf("stale latest-version pointer for %s/%s (file %s) could not self-heal: %w", bucket, normalizedObject, latestVersionFile, healErr)
 		}
-		return nil, fmt.Errorf("failed to get latest version file %s: %v", latestVersionPath, err)
+		return nil, fmt.Errorf("failed to get latest version file %s: %w", latestVersionPath, err)
 	}
 
 	return attachResolvedVersionId(latestVersionEntry, latestVersionId), nil
