@@ -103,13 +103,14 @@ func TestS3Versioning(t *testing.T) {
 	require.NoError(t, err)
 
 	var docIds, topIds []string
+	for i := 1; i <= 3; i++ {
+		docIds = append(docIds, put(t, "doc/v.txt", "doc "+string(rune('0'+i))))
+	}
+	for i := 1; i <= 2; i++ {
+		topIds = append(topIds, put(t, "top.txt", "top "+string(rune('0'+i))))
+	}
+
 	t.Run("each version is a row under the key's .versions folder", func(t *testing.T) {
-		for i := 1; i <= 3; i++ {
-			docIds = append(docIds, put(t, "doc/v.txt", "doc "+string(rune('0'+i))))
-		}
-		for i := 1; i <= 2; i++ {
-			topIds = append(topIds, put(t, "top.txt", "top "+string(rune('0'+i))))
-		}
 		rows := c.paths(bucket, "/")
 		for _, id := range docIds {
 			require.NotEmpty(t, id)

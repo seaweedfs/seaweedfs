@@ -68,11 +68,18 @@ func TestS3(t *testing.T) {
 	}
 	sorted := append([]string(nil), keys...)
 	sort.Strings(sorted)
+	for _, k := range keys {
+		put(t, bucket, k, "body of "+k)
+	}
+
+	vb := "pgflat-versioned"
+	_, err = client.CreateBucket(ctx, &s3.CreateBucketInput{Bucket: aws.String(vb)})
+	require.NoError(t, err)
+	_, err = client.PutBucketVersioning(ctx, &s3.PutBucketVersioningInput{Bucket: aws.String(vb),
+		VersioningConfiguration: &types.VersioningConfiguration{Status: types.BucketVersioningStatusEnabled}})
+	require.NoError(t, err)
 
 	t.Run("objects are rows keyed by their key", func(t *testing.T) {
-		for _, k := range keys {
-			put(t, bucket, k, "body of "+k)
-		}
 		for _, k := range keys {
 			require.Equal(t, "body of "+k, get(t, bucket, k))
 		}
@@ -159,12 +166,6 @@ func TestS3(t *testing.T) {
 	})
 
 	t.Run("versioning", func(t *testing.T) {
-		vb := "pgflat-versioned"
-		_, err := client.CreateBucket(ctx, &s3.CreateBucketInput{Bucket: aws.String(vb)})
-		require.NoError(t, err)
-		_, err = client.PutBucketVersioning(ctx, &s3.PutBucketVersioningInput{Bucket: aws.String(vb),
-			VersioningConfiguration: &types.VersioningConfiguration{Status: types.BucketVersioningStatusEnabled}})
-		require.NoError(t, err)
 		first, err := client.PutObject(ctx, &s3.PutObjectInput{Bucket: aws.String(vb), Key: aws.String("doc/v.txt"), Body: strings.NewReader("one")})
 		require.NoError(t, err)
 		put(t, vb, "doc/v.txt", "two")
@@ -192,6 +193,6 @@ func TestS3(t *testing.T) {
 		_, err := client.DeleteBucket(ctx, &s3.DeleteBucketInput{Bucket: aws.String(bucket)})
 		require.NoError(t, err)
 		eventually(t, "the bucket table is dropped", func() bool { return !c.tableExists(bucket) })
-		require.True(t, c.tableExists("pgflat-versioned"), "other buckets keep their tables")
+		require.True(t, c.tableExists(vb), "other buckets keep their tables")
 	})
 }
