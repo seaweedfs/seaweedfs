@@ -82,6 +82,10 @@ func (b *MessageQueueBroker) KeepConnectedToBrokerBalancer(newBrokerBalancerCh c
 				stopPrevRunChan = nil
 			}
 			thisRunStopChan := make(chan struct{})
+			if pb.ServerAddress(newBrokerBalancer).Equals(b.option.BrokerAddress()) {
+				// a predecessor may have stopped mid-repartition; finish its drains now, not at the next retention pass
+				go b.sealOrphanedPartitions(b.ctx)
+			}
 			if newBrokerBalancer != "" {
 				stopPrevRunChan = thisRunStopChan
 				go func() {

@@ -244,6 +244,27 @@ func TestBalancerFinishesADrainItsPredecessorMissed(t *testing.T) {
 	}
 }
 
+// A broker that finds itself the balancer finishes its predecessor's drains
+// right away, without waiting for the retention pass.
+func TestNewBalancerFinishesDrainsOnElection(t *testing.T) {
+	f, seed := newFencingFiler(t)
+	conf := &mq_pb.ConfigureTopicResponse{BrokerPartitionAssignments: assignments(generation(2, 2*time.Second.Nanoseconds()), "127.0.0.1:17777")}
+	f.put(topicConfPath, topicConfEntry(conf))
+	path := topic.PartitionFencePath(fenceTestTopic, fenceTestPartition)
+	f.put(path, fenceAt("127.0.0.1:1", "1", time.Now().Add(-time.Hour).Unix(), false))
+
+	b, address := startBroker(t, seed.currentFiler, nil)
+	electBalancer(t, b)
+	elected := make(chan string, 1)
+	go b.KeepConnectedToBrokerBalancer(elected)
+	elected <- address
+	for deadline := time.Now().Add(10 * time.Second); !fenceSealed(f.entry(path)); time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the new balancer left its predecessor's drain unfinished")
+		}
+	}
+}
+
 // An orphaned range whose holder is gone is sealed by the balancer itself, but
 // only once nobody has renewed its fence for fenceSealWait.
 func TestBalancerSealsAnOrphanedRangeOnlyOnceItsHolderStopped(t *testing.T) {
