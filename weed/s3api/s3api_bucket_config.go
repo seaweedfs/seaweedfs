@@ -38,14 +38,16 @@ type BucketConfig struct {
 	Versioning       string // "Enabled", "Suspended", or ""
 	Ownership        string
 	OwnershipDeleted bool // DeleteBucketOwnershipControls removed it; GET reports none
-	ACL              []byte
-	Owner            string
-	IdentityId       string // identity that created the bucket
-	Crtime           int64  // bucket creation time, unix seconds
-	IsPublicRead     bool   // Cached flag to avoid JSON parsing on every request
-	CORS             *cors.CORSConfiguration
-	ObjectLockConfig *ObjectLockConfiguration      // Cached parsed Object Lock configuration
-	BucketPolicy     *policy_engine.PolicyDocument // Cached bucket policy for performance
+	// DefaultStorageClass is set by PutBucketDefaultStorageClass; "" means STANDARD.
+	DefaultStorageClass string
+	ACL                 []byte
+	Owner               string
+	IdentityId          string // identity that created the bucket
+	Crtime              int64  // bucket creation time, unix seconds
+	IsPublicRead        bool   // Cached flag to avoid JSON parsing on every request
+	CORS                *cors.CORSConfiguration
+	ObjectLockConfig    *ObjectLockConfiguration      // Cached parsed Object Lock configuration
+	BucketPolicy        *policy_engine.PolicyDocument // Cached bucket policy for performance
 	// LifecycleTTL answers "what volume TTL should this PutObject get?"
 	// using only fast-path-safe predicates (prefix + size; tags excluded
 	// because they're mutable post-PUT). nil = no TTL applies (fast path
@@ -439,6 +441,7 @@ func (s3a *S3ApiServer) newBucketConfigFromEntry(bucket string, entry *filer_pb.
 			config.Ownership = string(ownership)
 		}
 		config.OwnershipDeleted = len(entry.Extended[s3_constants.ExtOwnershipDeletedKey]) > 0
+		config.DefaultStorageClass = string(entry.Extended[s3_constants.ExtDefaultStorageClassKey])
 		config.PublicAccessBlock = storedPublicAccessBlock(bucket, entry.Extended)
 		if acl, exists := entry.Extended[s3_constants.ExtAmzAclKey]; exists {
 			config.ACL = acl
@@ -596,6 +599,7 @@ func applyBucketConfigToExtended(config *BucketConfig, ext map[string][]byte) er
 	}
 	setOrDelete(s3_constants.ExtVersioningKey, []byte(config.Versioning))
 	setOrDelete(s3_constants.ExtOwnershipKey, []byte(config.Ownership))
+	setOrDelete(s3_constants.ExtDefaultStorageClassKey, []byte(config.DefaultStorageClass))
 	if config.OwnershipDeleted && config.Ownership == "" {
 		ext[s3_constants.ExtOwnershipDeletedKey] = []byte("true")
 	} else {

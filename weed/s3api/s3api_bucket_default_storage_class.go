@@ -1,0 +1,76 @@
+package s3api
+
+import (
+	"encoding/xml"
+	"io"
+	"net/http"
+
+	"github.com/seaweedfs/seaweedfs/weed/glog"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
+	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
+)
+
+const maxDefaultStorageClassBodySize = 64 * 1024
+
+type DefaultStorageClassConfiguration struct {
+	XMLName             xml.Name `xml:"DefaultStorageClassConfiguration"`
+	Xmlns               string   `xml:"xmlns,attr,omitempty"`
+	DefaultStorageClass string   `xml:"DefaultStorageClass"`
+}
+
+// validBucketDefaultStorageClass lists the classes AWS accepts as a bucket default.
+func validBucketDefaultStorageClass(sc string) bool {
+	return sc == "STANDARD" || sc == "INTELLIGENT_TIERING"
+}
+
+// PutBucketDefaultStorageClassHandler https://docs.aws.amazon.com/AmazonS3/latest/API/API_PutBucketDefaultStorageClass.html
+func (s3a *S3ApiServer) PutBucketDefaultStorageClassHandler(w http.ResponseWriter, r *http.Request) {
+	bucket, _ := s3_constants.GetBucketAndObject(r)
+	glog.V(3).Infof("PutBucketDefaultStorageClass %s", bucket)
+	defer util_http.CloseRequest(r)
+
+	if r.Body == nil || r.Body == http.NoBody {
+		s3err.WriteErrorResponse(w, r, s3err.ErrMalformedXML)
+		return
+	}
+	var config DefaultStorageClassConfiguration
+	if err := xml.NewDecoder(io.LimitReader(r.Body, maxDefaultStorageClassBodySize)).Decode(&config); err != nil {
+		s3err.WriteErrorResponse(w, r, s3err.ErrMalformedXML)
+		return
+	}
+	if !validBucketDefaultStorageClass(config.DefaultStorageClass) {
+		s3err.WriteErrorResponse(w, r, s3err.ErrInvalidStorageClass)
+		return
+	}
+
+	stored := config.DefaultStorageClass
+	if stored == "STANDARD" {
+		stored = ""
+	}
+	if errCode := s3a.updateBucketConfig(bucket, func(c *BucketConfig) error {
+		c.DefaultStorageClass = stored
+		return nil
+	}); errCode != s3err.ErrNone {
+		s3err.WriteErrorResponse(w, r, errCode)
+		return
+	}
+	writeSuccessResponseEmpty(w, r)
+}
+
+// GetBucketDefaultStorageClassHandler https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetBucketDefaultStorageClass.html
+func (s3a *S3ApiServer) GetBucketDefaultStorageClassHandler(w http.ResponseWriter, r *http.Request) {
+	bucket, _ := s3_constants.GetBucketAndObject(r)
+	glog.V(3).Infof("GetBucketDefaultStorageClass %s", bucket)
+
+	config, errCode := s3a.getBucketConfig(bucket)
+	if errCode != s3err.ErrNone {
+		s3err.WriteErrorResponse(w, r, errCode)
+		return
+	}
+	sc := config.DefaultStorageClass
+	if sc == "" {
+		sc = "STANDARD"
+	}
+	writeSuccessResponseXML(w, r, DefaultStorageClassConfiguration{Xmlns: s3_constants.S3Namespace, DefaultStorageClass: sc})
+}

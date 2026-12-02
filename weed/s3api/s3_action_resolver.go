@@ -137,6 +137,10 @@ var bucketQueryActions = map[string]map[string]string{
 		http.MethodPut:    s3_constants.S3_ACTION_PUT_BUCKET_OWNERSHIP_CONTROLS,
 		http.MethodDelete: s3_constants.S3_ACTION_PUT_BUCKET_OWNERSHIP_CONTROLS, // DELETE uses same permission as PUT
 	},
+	"default-storage-class": {
+		http.MethodGet: s3_constants.S3_ACTION_GET_BUCKET_DEFAULT_STORAGE_CLASS,
+		http.MethodPut: s3_constants.S3_ACTION_PUT_BUCKET_DEFAULT_STORAGE_CLASS,
+	},
 }
 
 // resolveFromQueryParameters checks query parameters to determine specific S3 actions
