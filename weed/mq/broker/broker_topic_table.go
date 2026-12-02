@@ -8,7 +8,6 @@ import (
 
 	"github.com/apache/iceberg-go"
 	"github.com/apache/iceberg-go/table"
-	"github.com/seaweedfs/seaweedfs/weed/filer_client"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/mq/topic"
 	"github.com/seaweedfs/seaweedfs/weed/mq/topictable"
@@ -19,26 +18,23 @@ import (
 	icebergcatalog "github.com/seaweedfs/seaweedfs/weed/s3api/iceberg"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables"
 	"github.com/seaweedfs/seaweedfs/weed/security"
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
 
-// topicTableFilers hands the table catalog the broker's filers. A refusal the
-// catalog gave is returned as is: the accessor would wrap it out of reach of
-// errors.As, mark the filer failed, and ask every other filer, which would
-// answer the same. An internal error is the filer failing, and fails over.
+// topicTableFilers hands the table catalog the broker's filers in order, the
+// current one first, so a filer with its own store is asked only once the ones
+// before it failed. A refusal the catalog gave is returned as is, since every
+// other filer would answer the same; an internal error is the filer failing,
+// and the call goes on to the next one.
 type topicTableFilers struct {
-	fca *filer_client.FilerClientAccessor
+	filers            func() []pb.ServerAddress
+	getGrpcDialOption func() grpc.DialOption
 }
 
-// newTopicTableFilers gives the catalog every discovered filer to fail over
-// to; the broker's own accessor stays on the current filer.
 func (b *MessageQueueBroker) newTopicTableFilers() topicTableFilers {
-	return topicTableFilers{&filer_client.FilerClientAccessor{
-		GetGrpcDialOption: b.GetGrpcDialOption,
-		TokenSource:       security.FilerAdminToken,
-		GetFilers:         b.discoveredFilers,
-	}}
+	return topicTableFilers{filers: b.discoveredFilers, getGrpcDialOption: b.GetGrpcDialOption}
 }
 
 // discoveredFilers is every filer the broker knows, the current one first.
@@ -59,18 +55,22 @@ func (b *MessageQueueBroker) discoveredFilers() []pb.ServerAddress {
 }
 
 func (f topicTableFilers) WithFilerClient(streamingMode bool, fn func(filer_pb.SeaweedFilerClient) error) error {
-	var answer error
-	if err := f.fca.WithFilerClient(streamingMode, func(client filer_pb.SeaweedFilerClient) error {
-		answer = fn(client)
-		var tableErr *s3tables.S3TablesError
-		if errors.As(answer, &tableErr) && tableErr.Type != s3tables.ErrCodeInternalError {
-			return nil
+	err := errors.New("no filer available")
+	for _, filer := range f.filers() {
+		var answer error
+		if err = pb.WithGrpcFilerClient(streamingMode, 0, filer, f.getGrpcDialOption(), security.FilerAdminToken, func(client filer_pb.SeaweedFilerClient) error {
+			answer = fn(client)
+			var tableErr *s3tables.S3TablesError
+			if errors.As(answer, &tableErr) && tableErr.Type != s3tables.ErrCodeInternalError {
+				return nil
+			}
+			return answer
+		}); err == nil {
+			return answer
 		}
-		return answer
-	}); err != nil {
-		return err
+		glog.V(1).Infof("table catalog on filer %s: %v", filer, err)
 	}
-	return answer
+	return err
 }
 
 // requestedTopicTable is the table a configure leaves the topic with: an unset

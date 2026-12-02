@@ -5,12 +5,12 @@ import (
 	"encoding/json"
 	"net"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/apache/iceberg-go"
 	"github.com/apache/iceberg-go/table"
-	"github.com/seaweedfs/seaweedfs/weed/filer_client"
 	"github.com/seaweedfs/seaweedfs/weed/mq/schema"
 	"github.com/seaweedfs/seaweedfs/weed/mq/topictable"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
@@ -394,7 +394,7 @@ func TestTopicLeavesATableReplacedUnderItsName(t *testing.T) {
 // while a failure to reach a filer still fails the call.
 func TestTopicTableFilersPassTheCatalogsAnswer(t *testing.T) {
 	_, b := newFencingFiler(t)
-	filers := topicTableFilers{b.fca}
+	filers := b.newTopicTableFilers()
 	calls := 0
 	err := filers.WithFilerClient(false, func(filer_pb.SeaweedFilerClient) error {
 		calls++
@@ -459,13 +459,12 @@ func TestTopicTableFilersFailOverAnInternalError(t *testing.T) {
 
 	broken := serveFiler(t, &filer_pb.UnimplementedSeaweedFilerServer{})
 	healthy := serveFiler(t, tables.filer)
-	fca := &filer_client.FilerClientAccessor{
-		GetGrpcDialOption: func() grpc.DialOption { return grpc.WithTransportCredentials(insecure.NewCredentials()) },
-		GetFilers:         func() []pb.ServerAddress { return []pb.ServerAddress{broken, healthy} },
+	filers := topicTableFilers{
+		filers:            func() []pb.ServerAddress { return []pb.ServerAddress{broken, healthy} },
+		getGrpcDialOption: func() grpc.DialOption { return grpc.WithTransportCredentials(insecure.NewCredentials()) },
 	}
-	catalog := icebergcatalog.NewServer(topicTableFilers{fca}, nil)
-	// the accessor shuffles its filers, so the broken one comes first in some of these
-	for i := 0; i < 20; i++ {
+	catalog := icebergcatalog.NewServer(filers, nil)
+	for i := 0; i < 3; i++ {
 		if _, _, err := catalog.LoadTable(t.Context(), testTableBucket, []string{testTableNamespace}, "events", ""); err != nil {
 			t.Fatalf("load %d: %v", i, err)
 		}
@@ -494,5 +493,39 @@ func TestTopicTablesFailOverToADiscoveredFiler(t *testing.T) {
 		if _, _, err := catalog.LoadTable(t.Context(), testTableBucket, []string{testTableNamespace}, "events", ""); err != nil {
 			t.Fatalf("load %d: %v", i, err)
 		}
+	}
+}
+
+// countingFiler counts the entry lookups it serves.
+type countingFiler struct {
+	filer_pb.SeaweedFilerServer
+	lookups atomic.Int32
+}
+
+func (c *countingFiler) LookupDirectoryEntry(ctx context.Context, req *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
+	c.lookups.Add(1)
+	return c.SeaweedFilerServer.LookupDirectoryEntry(ctx, req)
+}
+
+// While the broker's current filer answers, the catalog asks no other filer:
+// a filer with its own store may not hold what the current one just wrote.
+func TestTopicTablesStayOnTheCurrentFiler(t *testing.T) {
+	_, b := newBalancer(t, "127.0.0.1:18888")
+	tables := withTableBucket(t, b)
+	createForeignTable(t, tables, "events", testRecordType, nil)
+
+	current := serveFiler(t, tables.filer)
+	other := &countingFiler{SeaweedFilerServer: tables.filer}
+	otherAddress := serveFiler(t, other)
+	b.currentFiler = current
+	b.filers = map[pb.ServerAddress]struct{}{current: {}, otherAddress: {}}
+	catalog := icebergcatalog.NewServer(b.newTopicTableFilers(), nil)
+	for i := 0; i < 20; i++ {
+		if _, _, err := catalog.LoadTable(t.Context(), testTableBucket, []string{testTableNamespace}, "events", ""); err != nil {
+			t.Fatalf("load %d: %v", i, err)
+		}
+	}
+	if n := other.lookups.Load(); n != 0 {
+		t.Fatalf("the other filer served %d lookups while the current one answered", n)
 	}
 }
