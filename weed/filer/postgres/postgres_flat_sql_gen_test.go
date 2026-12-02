@@ -55,6 +55,19 @@ func TestFlatPathListing(t *testing.T) {
 	}
 }
 
+func TestFlatDeleteFolderChildrenReadsThePathRange(t *testing.T) {
+	gen := &SqlGenPostgresFlat{}
+	for dir, want := range map[string][]interface{}{
+		"/":    {"/", "0", "/"},
+		"/a/b": {"/a/b/", "/a/b0", "/a/b"},
+	} {
+		del, args := gen.GetSqlDeleteFolderChildren("filemeta", dir)
+		if !strings.Contains(del, "WHERE path>=$1 AND path<$2 AND directory=$3") || fmt.Sprint(args) != fmt.Sprint(want) {
+			t.Fatalf("delete children of %s: %s %v", dir, del, args)
+		}
+	}
+}
+
 func TestFlatStatementsEscapeTheTableName(t *testing.T) {
 	gen := &SqlGenPostgresFlat{SqlGenPostgres{UpsertQueryTemplate: DefaultFlatUpsertQuery}}
 	for _, statement := range []string{

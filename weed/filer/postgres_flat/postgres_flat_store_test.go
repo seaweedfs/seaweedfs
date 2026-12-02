@@ -232,3 +232,26 @@ func TestListsChildrenBetweenSubtrees(t *testing.T) {
 		t.Fatalf("list in a transaction = %v, want %v", names, children["/d"])
 	}
 }
+
+func TestDeleteFolderChildrenKeepsTheRestOfTheRange(t *testing.T) {
+	store := newTestStore(t, store_test.NewPostgresTestDatabase(t))
+	ctx := context.Background()
+	paths := []string{"/a", "/a-b", "/a/x", "/a/y", "/a/y/z", "/a0", "/top"}
+	for _, p := range paths {
+		if err := store.InsertEntry(ctx, &filer.Entry{FullPath: util.FullPath(p), Attr: filer.Attr{Mode: 0644}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := store.DeleteFolderChildren(ctx, "/a"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.DeleteFolderChildren(ctx, "/"); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range paths {
+		_, err := store.FindEntry(ctx, util.FullPath(p))
+		if kept := p == "/a/y/z"; kept != (err == nil) {
+			t.Errorf("%s: kept %v, find error %v", p, kept, err)
+		}
+	}
+}

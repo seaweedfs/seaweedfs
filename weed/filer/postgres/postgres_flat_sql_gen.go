@@ -63,8 +63,15 @@ func (gen *SqlGenPostgresFlat) GetSqlDelete(tableName string, key abstract_sql.R
 	return fmt.Sprintf(`DELETE FROM "%s" WHERE path=$1`, tableIdent(tableName)), []interface{}{flatPath(key)}
 }
 
+// GetSqlDeleteFolderChildren finds the children in the directory's path range.
 func (gen *SqlGenPostgresFlat) GetSqlDeleteFolderChildren(tableName string, dir string) (string, []interface{}) {
-	return fmt.Sprintf(`DELETE FROM "%s" WHERE directory=$1`, tableIdent(tableName)), []interface{}{dir}
+	path := "path"
+	if gen.ForceBinaryCollation {
+		path = `path COLLATE "C"`
+	}
+	base := strings.TrimSuffix(dir, "/")
+	return fmt.Sprintf(`DELETE FROM "%s" WHERE %s>=$1 AND %s<$2 AND directory=$3`, tableIdent(tableName), path, path),
+		[]interface{}{base + "/", base + "0", dir}
 }
 
 // GetSqlScanPage pages by path; the dirhash column is a placeholder.
