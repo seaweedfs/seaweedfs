@@ -184,13 +184,19 @@ func (b *MessageQueueBroker) orphanedPartitions(ctx context.Context, t topic.Top
 
 // drainOrphanedPartition asks the broker holding the range's fence to drain
 // it, which flushes what it still holds and seals the fence. A holder that
-// does not answer is drained here, which seals the fence only once nobody has
-// renewed it for fenceSealWait.
+// does not answer within half the time left is drained here, which seals the
+// fence only once nobody has renewed it for fenceSealWait.
 func (b *MessageQueueBroker) drainOrphanedPartition(ctx context.Context, t topic.Topic, p topic.Partition, fence *filer_pb.Entry) error {
 	epoch, _ := fenceEpoch(fence)
 	assignment := &mq_pb.BrokerPartitionAssignment{Partition: p.ToPbPartition(), LeaderBroker: string(fence.Extended[mq.ExtendedAttrFenceWriter]), Epoch: epoch}
 	if holder := pb.ServerAddress(assignment.LeaderBroker); holder != "" && !holder.Equals(b.option.BrokerAddress()) {
-		err := b.assignTopicPartitionsToBrokers(ctx, t.ToPbTopic(), []*mq_pb.BrokerPartitionAssignment{assignment}, false)
+		// the fallback below needs time of its own
+		holderCtx, cancel := context.WithCancel(ctx)
+		if deadline, ok := ctx.Deadline(); ok {
+			holderCtx, cancel = context.WithTimeout(ctx, time.Until(deadline)/2)
+		}
+		err := b.assignTopicPartitionsToBrokers(holderCtx, t.ToPbTopic(), []*mq_pb.BrokerPartitionAssignment{assignment}, false)
+		cancel()
 		if err == nil {
 			return nil
 		}

@@ -440,6 +440,33 @@ func TestDrainOfAnOldGenerationLeavesTheCurrentOneOnTheSameRange(t *testing.T) {
 	}
 }
 
+// stalledDrains is a broker that takes a drain and never answers it.
+type stalledDrains struct{ *MessageQueueBroker }
+
+func (s stalledDrains) AssignTopicPartitions(ctx context.Context, _ *mq_pb.AssignTopicPartitionsRequest) (*mq_pb.AssignTopicPartitionsResponse, error) {
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+// A holder that takes the drain and never answers leaves the balancer time to
+// drain the orphaned range itself.
+func TestOrphanPassOutlastsAHolderThatDoesNotAnswer(t *testing.T) {
+	f, b := newFencingFiler(t)
+	_, holder := startBroker(t, b.currentFiler, func(held *MessageQueueBroker) mq_pb.SeaweedMessagingServer { return stalledDrains{held} })
+	b.localTopicManager = topic.NewLocalTopicManager()
+	b.PubBalancer = pub_balancer.NewPubBalancer()
+	defer func(timeout time.Duration) { generationPassTimeout = timeout }(generationPassTimeout)
+	generationPassTimeout = time.Second
+	f.put(topicConfPath, topicConfEntry(&mq_pb.ConfigureTopicResponse{BrokerPartitionAssignments: assignments(generation(1, 3*time.Second.Nanoseconds()), holder)}))
+	orphan := topic.PartitionFencePath(fenceTestTopic, fenceTestPartition)
+	f.put(orphan, fenceAt(holder, "1", time.Now().Add(-time.Hour).Unix(), false))
+
+	b.sealOrphanedPartitions(context.Background())
+	if !fenceSealed(f.entry(orphan)) {
+		t.Fatal("the holder's silence used up the time to seal the orphaned range")
+	}
+}
+
 // An orphaned range whose holder is gone is sealed by the balancer itself, but
 // only once nobody has renewed its fence for fenceSealWait.
 func TestBalancerSealsAnOrphanedRangeOnlyOnceItsHolderStopped(t *testing.T) {
