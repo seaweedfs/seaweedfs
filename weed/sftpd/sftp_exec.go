@@ -18,8 +18,9 @@ import (
 	"golang.org/x/crypto/ssh"
 )
 
-// The SSH "exec" requests answered here are the few that rclone's sftp
-// backend (and similar clients) send to verify transfers and show free space.
+// The SSH "exec" requests answered here are the few that SFTP clients and
+// scripts commonly run over the same connection to verify transfers by hash
+// and show free space.
 // There is no shell: each command is matched by name and its single path
 // argument is resolved inside the user's home, with the user's permissions.
 //
