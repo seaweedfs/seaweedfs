@@ -151,16 +151,17 @@ func TestListFilerEntriesVersionedPageBoundary(t *testing.T) {
 			versions("c.pdf.txt", false), versions("c.pdf", true),
 			newDir("e-1"), versions("e", false),
 			{Name: "k.bak", Attributes: &filer_pb.FuseAttributes{}}, versions("k", false),
-			versions("sp ace", false), versions("sp+1", false), versions("sp", false),
+			newDir("sp ace-1"), versions("sp ace", false), versions("sp+1", false), versions("sp", false),
 		},
-		"/buckets/test/d/e-1": {versions("x", false)},
+		"/buckets/test/d/sp ace-1": {versions("x", false)},
+		"/buckets/test/d/e-1":      {versions("x", false)},
 	}}
 	s3a := newFailoverTestServer(t, startFakeFiler(t, filer))
 	s3a.option.BucketsPath = "/buckets"
 	s3a.bucketConfigCache = NewBucketConfigCache(time.Minute)
 	s3a.bucketConfigCache.Set("test", &BucketConfig{Name: "test", Versioning: "Enabled"})
 
-	all := []string{"d/a.pom", "d/a.pom.sha1", "d/c.pdf.txt", "d/e", "d/e-1/x", "d/k", "d/k.bak", "d/sp", "d/sp ace", "d/sp+1", "f", "f-1", "f.x"}
+	all := []string{"d/a.pom", "d/a.pom.sha1", "d/c.pdf.txt", "d/e", "d/e-1/x", "d/k", "d/k.bak", "d/sp", "d/sp ace", "d/sp ace-1/x", "d/sp+1", "f", "f-1", "f.x"}
 	for _, prefix := range []string{"", "d/"} {
 		for _, delimiter := range []string{"", "/"} {
 			var want []string
@@ -198,8 +199,14 @@ func TestListFilerEntriesVersionedPageBoundary(t *testing.T) {
 								}
 								items = append(items, key)
 							}
+							require.True(t, sort.StringsAreSorted(items), "contents out of order: %v", items)
 							for _, entry := range response.CommonPrefixes {
-								items = append(items, entry.Prefix)
+								prefix := entry.Prefix
+								if encoded {
+									prefix, err = url.QueryUnescape(prefix)
+									require.NoError(t, err)
+								}
+								items = append(items, prefix)
 							}
 							sort.Strings(items)
 							require.LessOrEqual(t, len(items), int(pageSize))
