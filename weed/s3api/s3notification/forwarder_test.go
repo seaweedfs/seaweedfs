@@ -226,6 +226,8 @@ type memoryPositions struct {
 	failLists int
 	// afterLoad runs once a load returns, as another writer landing before the next save
 	afterLoad func()
+	// lostSaves is how many more saves are applied but answered with an error, as a lost reply
+	lostSaves int
 }
 
 func newMemoryPositions() *memoryPositions {
@@ -266,6 +268,10 @@ func (m *memoryPositions) SaveConsumerGroupPosition(ctx context.Context, t topic
 		position.Value, position.Metadata = stored.Value, stored.Metadata
 	}
 	m.positions[key] = *position
+	if m.lostSaves > 0 {
+		m.lostSaves--
+		return fmt.Errorf("reply lost")
+	}
 	return nil
 }
 
@@ -544,6 +550,34 @@ func TestAClaimStartsAtTheOffsetItReplaces(t *testing.T) {
 	}
 	if next != 20 || fence != 2 {
 		t.Fatalf("claimed at offset %d fence %d, want offset 20 fence 2", next, fence)
+	}
+}
+
+// A claim whose takeover was applied but whose reply was lost retries at the
+// offset the takeover kept, not the one it loaded: by then the stored entry
+// is its own, so a retry at the loaded offset would rewind the partition.
+func TestAClaimRetriedAfterALostReplyDoesNotRewind(t *testing.T) {
+	s := newForwarderSetup(t)
+	f := s.forwarder(t, "gw2")
+	tf := &targetForwarder{f: f, name: "lost", topic: topic.NewTopic(TopicNamespace, "lost"), lags: map[topic.Partition]int64{}}
+	partition := topic.FromPbPartition(generationPartitions(0, TopicPartitionCount)[0])
+	s.positions.mu.Lock()
+	s.positions.positions[fakeLogKey{0, 0}] = offset.ConsumerGroupPosition{Type: "offset", Value: 10, Generation: 1, Writer: "gw1"}
+	s.positions.afterLoad = func() {
+		s.positions.mu.Lock()
+		defer s.positions.mu.Unlock()
+		s.positions.afterLoad = nil
+		s.positions.positions[fakeLogKey{0, 0}] = offset.ConsumerGroupPosition{Type: "offset", Value: 20, Generation: 1, Writer: "gw1"}
+	}
+	s.positions.lostSaves = 1
+	s.positions.mu.Unlock()
+
+	next, _, _, err := tf.claim(context.Background(), partition, 2, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored := s.positions.get(0); next != 20 || stored.Value != 20 {
+		t.Fatalf("claimed at offset %d, stored %+v; want both at 20", next, stored)
 	}
 }
 

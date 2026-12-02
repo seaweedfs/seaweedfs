@@ -674,6 +674,9 @@ func (tf *targetForwarder) save(ctx context.Context, partition topic.Partition, 
 		if errors.Is(err, offset.ErrStaleGeneration) {
 			return next, established, fmt.Errorf("%v: %w", err, errDeposed)
 		}
+		// a takeover whose reply was lost may have stored what it kept; once the entry
+		// is ours a retry keeps nothing, so it retries with that
+		next, established = position.Value, position.Metadata != claimedPosition
 		if b.failed() {
 			glog.Warningf("notification target %s partition %v: store offset %d: %v", tf.name, partition, next, err)
 		}
