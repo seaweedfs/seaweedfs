@@ -4,7 +4,9 @@ Both test suites keep one `ci-<suite>-<run>-<attempt>` artifact on failure for
 14 days. `go-test.json` contains Go's timestamped events and per-test `Elapsed`
 values; process shards also keep their original JSON, logs and exit receipts.
 `go-test.stderr` keeps build/tool errors outside Go's JSON event stream. The
-console still shows the original test output. Test arguments, scope, timeouts,
+console still shows the original test output. Recording/rendering errors are
+best effort: they report the missing evidence and keep draining Go, whose own
+exit code alone decides the wrapper's result. Test arguments, scope, timeouts,
 exit-code handling and the required-tests gate are unchanged.
 
 `load.tsv` begins immediately after checkout and samples once per second until

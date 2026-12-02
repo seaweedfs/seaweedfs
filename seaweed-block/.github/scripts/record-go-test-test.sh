@@ -6,10 +6,14 @@ trap 'rm -rf "$root"' EXIT
 mkdir -p "$root/bin"
 cat >"$root/bin/go" <<'EOF'
 #!/usr/bin/env bash
+set -e
 test "$1" = test && test "$2" = -json || exit 99
 printf '%s\n' '{"Time":"2026-12-02T00:00:01Z","Action":"run","Test":"TestX"}'
 printf '%s\n' '{"Time":"2026-12-02T00:00:02Z","Action":"output","Test":"TestX","Output":"fixture output\n"}'
 printf '%s\n' '{"Time":"2026-12-02T00:00:02Z","Action":"fail","Test":"TestX","Elapsed":1}'
+if [ "${FAKE_GO_LARGE:-0}" = 1 ]; then
+  for ((i=0; i<10000; i++)); do printf '%s\n' '{"Action":"output","Output":"draining after recorder failure\n"}'; done
+fi
 echo 'fixture stderr' >&2
 exit "${FAKE_GO_EXIT:-0}"
 EOF
@@ -23,4 +27,20 @@ grep -q 'fixture stderr' "$root/go-test.stderr"
 "${PYTHON:-python3}" -c 'import json,sys; events=[json.loads(s) for s in open(sys.argv[1])]; assert len(events)==3; assert events[-1]["Elapsed"]==1; assert events[-1]["Time"]=="2026-12-02T00:00:02Z"' "$root/go-test.json"
 FAKE_GO_EXIT=0 bash "$here/record-go-test.sh" "$root/go-test.json" -run TestX >"$root/console" 2>"$root/stderr"
 test "$(wc -l <"$root/go-test.json")" = 6
+# The evidence destination cannot be opened (a file where its parent belongs).
+# The original Go success/failure must still be the command's answer.
+echo occupied >"$root/not-a-directory"
+code=0
+FAKE_GO_EXIT=0 bash "$here/record-go-test.sh" "$root/not-a-directory/go-test.json" >"$root/console" 2>"$root/stderr" || code=$?
+test "$code" = 0
+grep -q 'fixture output' "$root/console"
+code=0
+FAKE_GO_EXIT=7 bash "$here/record-go-test.sh" "$root/not-a-directory/go-test.json" >"$root/console" 2>"$root/stderr" || code=$?
+test "$code" = 7
+if [ "$(uname -s)" = Linux ] && [ -c /dev/full ]; then
+  ln -s /dev/full "$root/full.json"
+  FAKE_GO_LARGE=1 FAKE_GO_EXIT=0 bash "$here/record-go-test.sh" "$root/full.json" >"$root/console" 2>"$root/stderr"
+  grep -q 'draining after recorder failure' "$root/console"
+  grep -q 'test evidence unavailable' "$root/stderr"
+fi
 echo 'record-go-test: output, timestamp, elapsed, append and exit-status controls PASS'
