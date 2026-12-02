@@ -1,9 +1,11 @@
 # Immutable cleaning and intent list pages
 
-This Draft integrates the immutable codec with the existing filer/blob store,
-HEAD CAS and cleaning exclusion. It is dormant: no cut/restore/delete driver
-calls the producer or consumer yet, and no automatic cleaner policy changes.
-This is not the final format declaration or the complete V8 producer wiring.
+This consumer slice wires persisted snapshot-delete intent continuation into
+holder maintenance and adds repeated compatibility sweeps of unreachable list
+pages after root/segment/chunk removal. It preserves conditional removal,
+current-chain reachability and the existing cut/stop cancellation path.
+Cut and upload-intent producers remain deferred. Offline volume-delete CLI,
+durable volume-delete cursors and their scheduled resweep window are separate.
 
 The ProducerSeam r1 encoding reserves four pending-chain slots in HEAD:
 existing `list` plus `lists`, an optional array of at most three `ListCursor`
