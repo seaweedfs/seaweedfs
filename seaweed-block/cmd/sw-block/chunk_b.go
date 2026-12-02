@@ -265,6 +265,13 @@ func chunkSnapshotDelete(args []string, stdout, stderr io.Writer) int {
 		if noWait && requestID == "" {
 			return errors.New("--no-wait requires --request-id")
 		}
+		// An explicit --gen names one incarnation: 0 names none, and is
+		// refused here, before any read or write (it is not "no pin").
+		explicitGen := false
+		c.fs.Visit(func(f *flag.Flag) { explicitGen = explicitGen || f.Name == "gen" })
+		if explicitGen && pin == 0 {
+			return errors.New("--gen must name a publishing generation (name@gen, >= 1)")
+		}
 		if requestID == "" {
 			if autoID, err = newSnapshotDeleteRequestID(); err != nil {
 				return err

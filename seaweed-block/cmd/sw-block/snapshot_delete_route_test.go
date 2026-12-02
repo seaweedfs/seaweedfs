@@ -194,6 +194,40 @@ func TestSnapshotDeleteExplicitIdentityOnAV0HeadIsRefused(t *testing.T) {
 	}
 }
 
+// An explicit --gen 0 names no incarnation: on a version-0 and on a
+// version-1 HEAD it is refused before any read or write, the HEAD unchanged
+// and no write under the operation tree (it is not the unpinned delete).
+func TestSnapshotDeleteExplicitGenZeroIsRefusedBeforeAdmission(t *testing.T) {
+	ctx := context.Background()
+	for _, v1 := range []bool{false, true} {
+		t.Run(map[bool]string{false: "v0 head", true: "v1 head"}[v1], func(t *testing.T) {
+			mem := newMemChunkStore()
+			v := cliVolume(t, mem, "v1", "daily")
+			cat, _ := chunkstore.NewBCatalog(mem, mem, defaultChunkPathCLI)
+			st, _ := cat.Store(v)
+			if v1 {
+				toVersion1(t, st)
+			}
+			before, _, err := st.ReadHead(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			counting := useCountingStore(t, mem, 1)
+			code, out, logs := runChunk(cliArgs("snapshot-delete", volArgs("volume", v), []string{"--name", "daily", "--gen", "0"})...)
+			if code == 0 || !strings.Contains(out+logs, "--gen must name a publishing generation") {
+				t.Fatalf("--gen 0: code=%d out=%s logs=%s; want refused before admission", code, out, logs)
+			}
+			after, _, err := st.ReadHead(ctx)
+			if err != nil || after.Gen != before.Gen || len(after.Snapshots) != 1 {
+				t.Fatalf("--gen 0 changed the HEAD: before %+v after %+v %v", before, after, err)
+			}
+			if n := counting.writes.Load(); n != 0 {
+				t.Fatalf("--gen 0 attempted %d writes under the operation tree, want 0", n)
+			}
+		})
+	}
+}
+
 // An old client's name-only delete (the v1.0 call) of a version-1 HEAD's
 // snapshot refuses typed and writes nothing.
 func TestSnapshotDeleteOldClientNameOnlyRefusesAV1Head(t *testing.T) {
