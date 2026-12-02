@@ -113,7 +113,7 @@ type finalizeHost struct {
 // back to v1.0.x works only before it: afterwards a v1.0.x master or holder
 // refuses the store (an expected refusal, not damage). The master refuses
 // it while any registered host does not read level 1, naming each one.
-func runClusterFinalizeFormat(args []string, stdout, stderr io.Writer) int {
+func runClusterFinalizeFormat(args []string, stdout, stderr io.Writer) (code int) {
 	fs := flag.NewFlagSet("sw-block cluster finalize-format", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	master := fs.String("master", "", "blockmaster gRPC address (required)")
@@ -129,6 +129,9 @@ func runClusterFinalizeFormat(args []string, stdout, stderr io.Writer) int {
 		if *jsonOut {
 			if err := json.NewEncoder(stdout).Encode(answer); err != nil {
 				fmt.Fprintln(stderr, "sw-block: cluster finalize-format: JSON output:", err)
+				if code == finalizeExitOK {
+					code = finalizeExitFailed // the answer a script reads was not written
+				}
 			}
 		}
 	}()
@@ -223,40 +226,93 @@ func finalizeHosts(md map[string]string) []finalizeHost {
 	return hosts
 }
 
+// retireAnswer is retire-host's --json answer, one shape for every outcome.
+// Result is retired, refused, unavailable or failed; Reason the master's
+// typed reason (or the gRPC code, "" on success); Volumes the volumes the
+// host still holds when the retire is refused for them (empty otherwise).
+type retireAnswer struct {
+	Result  string   `json:"result"`
+	Reason  string   `json:"reason"`
+	Server  string   `json:"server"`
+	Volumes []string `json:"volumes"`
+	Message string   `json:"message"`
+}
+
 // runClusterRetireHost removes a registered host from the node inventory.
-// The master refuses it while the host holds a lease or an assignment.
-func runClusterRetireHost(args []string, stdout, stderr io.Writer) int {
+// The master refuses it while the host holds a lease or an assignment. Exit
+// codes as finalize-format's: 0 retired, 2 refused, 75 the master could not
+// be reached (EX_TEMPFAIL), 1 any other failure, a usage error included.
+func runClusterRetireHost(args []string, stdout, stderr io.Writer) (code int) {
 	fs := flag.NewFlagSet("sw-block cluster retire-host", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	master := fs.String("master", "", "blockmaster gRPC address (required)")
 	server := fs.String("server", "", "the server id to retire (required)")
 	confirm := fs.String("confirm", "", "the same server id again (required)")
 	timeout := fs.Duration("timeout", 30*time.Second, "how long to wait for the master's answer")
-	if err := fs.Parse(args); err != nil || fs.NArg() != 0 || *master == "" || *server == "" || *confirm == "" {
-		fmt.Fprintln(stderr, "usage: sw-block cluster retire-host --master host:port --server ID --confirm ID [--timeout 30s]")
-		return ops.VolumeStatusExitInvalid
+	// Declared for parsing and help only; the mode is read from the
+	// arguments as a whole, so a bad option in any position cannot half-parse it.
+	fs.Bool("json", false, "print the typed answer as JSON: result, reason, server, volumes, message")
+	jsonMode := jsonRequested(args)
+	answer := retireAnswer{Volumes: []string{}}
+	defer func() {
+		if jsonMode {
+			if err := json.NewEncoder(stdout).Encode(answer); err != nil {
+				fmt.Fprintln(stderr, "sw-block: cluster retire-host: JSON output:", err)
+				if code == finalizeExitOK {
+					code = finalizeExitFailed // the answer a script reads was not written
+				}
+			}
+		}
+	}()
+	fail := func(result, reason, msg string, code int) int {
+		answer.Result, answer.Reason, answer.Message = result, reason, msg
+		fmt.Fprintln(stderr, "sw-block: cluster retire-host:", msg)
+		return code
 	}
+	if err := fs.Parse(args); err != nil || fs.NArg() != 0 || *master == "" || *server == "" || *confirm == "" {
+		fmt.Fprintln(stderr, "usage: sw-block cluster retire-host --master host:port --server ID --confirm ID [--timeout 30s] [--json]")
+		answer.Result, answer.Reason, answer.Message = "failed", "usage", "--master, --server and --confirm are required"
+		return finalizeExitFailed
+	}
+	answer.Server = *server
 	c, closeFn, err := clusterLifecycleDial(*master)
 	if err != nil {
-		fmt.Fprintln(stderr, "sw-block: cluster retire-host:", err)
-		return ops.VolumeStatusExitUnhealthy
+		return fail("unavailable", codes.Unavailable.String(), err.Error(), finalizeExitTempFail)
 	}
 	defer closeFn()
 	ctx, cancel := context.WithTimeout(context.Background(), *timeout)
 	defer cancel()
 	if _, err := c.RetireHost(ctx, &control.RetireHostRequest{ServerId: *server, Confirm: *confirm}); err != nil {
-		fmt.Fprintln(stderr, "sw-block: cluster retire-host:", status.Convert(err).Message())
-		return clusterExit(err)
+		msg := status.Convert(err).Message()
+		reason, md := lifecycleclient.ReasonDetail(err)
+		if reason == "" {
+			reason = status.Code(err).String()
+		}
+		switch status.Code(err) {
+		case codes.FailedPrecondition:
+			answer.Volumes = retireVolumes(md)
+			return fail("refused", reason, msg, finalizeExitRefused)
+		case codes.Unavailable, codes.DeadlineExceeded:
+			return fail("unavailable", reason, msg, finalizeExitTempFail)
+		}
+		return fail("failed", reason, msg, finalizeExitFailed)
 	}
-	fmt.Fprintf(stdout, "host %s retired\n", *server)
-	return ops.VolumeStatusExitOK
+	answer.Result, answer.Message = "retired", "host retired from the node inventory"
+	if !jsonMode {
+		fmt.Fprintf(stdout, "host %s retired\n", *server)
+	}
+	return finalizeExitOK
 }
 
-// clusterExit maps a master error to the CLI's exit codes: a malformed
-// request is 2 (as a usage error); a refusal or an unreachable master is 1.
-func clusterExit(err error) int {
-	if status.Code(err) == codes.InvalidArgument {
-		return ops.VolumeStatusExitInvalid
+// retireVolumes reads the held volumes from the refusal's typed metadata,
+// sorted.
+func retireVolumes(md map[string]string) []string {
+	vols := []string{}
+	for k := range md {
+		if v, ok := strings.CutPrefix(k, lifecycleclient.VolumeMetadataPrefix); ok {
+			vols = append(vols, v)
+		}
 	}
-	return ops.VolumeStatusExitUnhealthy
+	sort.Strings(vols)
+	return vols
 }

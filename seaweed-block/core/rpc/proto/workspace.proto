@@ -84,6 +84,10 @@ message WorkspaceMovePreview {
   int64 head_time_ns = 11; bool head_time_known = 12;
   // gRPC status code name for a refusal; empty when admitted. Additive output only.
   string code = 13;
+  // The refusal's typed reason (the reason a MoveWorkspace refusal would carry
+  // in its ErrorInfo detail, e.g. BINARY_TOO_OLD); empty when admitted or
+  // when the refusal has none. Additive output only.
+  string reason_code = 14;
 }
 message WorkspaceStatus {
   WorkspaceLeaseFact lease = 1; WorkspaceRevocationAck revocation_ack = 2;

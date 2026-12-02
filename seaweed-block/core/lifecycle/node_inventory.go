@@ -68,7 +68,17 @@ type NodeInventoryStore struct {
 	mu        sync.Mutex
 	dir       string
 	records   map[string]NodeRegistration
-	published sync.Map // committed NodeRegistration values; holder host checks never take mu (INV-WS-RENEW-NONBLOCKING-001)
+	published sync.Map     // committed NodeRegistration values; holder host checks never take mu (INV-WS-RENEW-NONBLOCKING-001)
+	failWrite func() error // tests: a non-nil error fails the next record write or removal
+}
+
+// SetPersistHookForTest installs (nil clears) a callback that each later
+// record write or removal of this store runs under the store mutex first. A
+// non-nil error fails that change with nothing changed. Tests only.
+func (s *NodeInventoryStore) SetPersistHookForTest(hook func() error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.failWrite = hook
 }
 
 // OpenNodeInventoryStore opens or creates a node inventory store.
@@ -155,6 +165,11 @@ func (s *NodeInventoryStore) RemoveNode(serverID string) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.failWrite != nil {
+		if err := s.failWrite(); err != nil {
+			return fmt.Errorf("lifecycle: remove node %s: %w", serverID, err)
+		}
+	}
 	delete(s.records, serverID)
 	if err := os.Remove(s.path(serverID)); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("lifecycle: remove node %s: %w", serverID, err)
