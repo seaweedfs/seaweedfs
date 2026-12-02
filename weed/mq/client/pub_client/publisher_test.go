@@ -42,6 +42,9 @@ type fakeBroker struct {
 	failLookups bool
 	// stallConfigure, when set, holds ConfigureTopic until the caller gives up.
 	stallConfigure bool
+	// configureSawDeadline, when set, is closed by ConfigureTopic, which then
+	// answers with a DeadlineExceeded of its own.
+	configureSawDeadline chan struct{}
 
 	mu        sync.Mutex
 	lookups   int
@@ -70,6 +73,10 @@ func (fb *fakeBroker) ConfigureTopic(ctx context.Context, req *mq_pb.ConfigureTo
 	if fb.stallConfigure {
 		<-ctx.Done()
 		return nil, ctx.Err()
+	}
+	if fb.configureSawDeadline != nil {
+		close(fb.configureSawDeadline)
+		return nil, status.Error(codes.DeadlineExceeded, "context deadline exceeded")
 	}
 	return &mq_pb.ConfigureTopicResponse{}, nil
 }
@@ -557,21 +564,28 @@ func TestNewTopicPublisherStopsWhenItsContextEndsDuringConfigure(t *testing.T) {
 	}
 }
 
-// lateTimerCtx is the window after the deadline has passed but before the
-// context's own timer has run: Deadline is behind us, Err is still nil.
+// lateTimerCtx reports its deadline as behind us once passed is closed, while
+// its own timer has not run yet and Err is still nil.
 type lateTimerCtx struct {
 	context.Context
-	deadline time.Time
+	passed chan struct{}
 }
 
-func (c lateTimerCtx) Deadline() (time.Time, bool) { return c.deadline, true }
+func (c lateTimerCtx) Deadline() (time.Time, bool) {
+	select {
+	case <-c.passed:
+		return time.Now(), true
+	default:
+		return c.Context.Deadline()
+	}
+}
 
 func TestNewTopicPublisherReportsItsDeadlineBeforeItsTimerRuns(t *testing.T) {
-	fb := startFakeBroker(t, &fakeBroker{stallConfigure: true})
-	timer, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	passed := make(chan struct{})
+	fb := startFakeBroker(t, &fakeBroker{configureSawDeadline: passed})
+	timer, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 	defer cancel()
-	ctx := lateTimerCtx{Context: timer, deadline: time.Now()}
-	_, err := NewTopicPublisher(ctx, &PublisherConfiguration{
+	_, err := NewTopicPublisher(lateTimerCtx{Context: timer, passed: passed}, &PublisherConfiguration{
 		Topic:          topic.NewTopic("test", t.Name()),
 		PartitionCount: 1,
 		Brokers:        []string{fb.addr},
