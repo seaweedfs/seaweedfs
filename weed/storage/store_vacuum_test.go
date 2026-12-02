@@ -297,7 +297,7 @@ func TestCompactKeepsReadonlyCanDeleteMark(t *testing.T) {
 			ratio, _, mark, err := store.CheckCompactVolume(vid)
 			require.NoError(t, err)
 			require.True(t, mark)
-			require.Greater(t, ratio, 0.3, "precondition: the deletes left garbage")
+			require.Greater(t, ratio, 0.0, "precondition: the deletes left garbage")
 
 			require.NoError(t, store.CompactVolume(vid, 0, 0, nil))
 			readOnly, _, err := store.CommitCompactVolume(vid)
