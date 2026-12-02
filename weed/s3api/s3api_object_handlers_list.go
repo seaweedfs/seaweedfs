@@ -643,6 +643,91 @@ func (s3a *S3ApiServer) listFilerEntries(ctx context.Context, req listObjectsReq
 			return nil
 		}
 
+		// A key's .versions folder streams after the longer keys it prefixes:
+		// "a.pom.versions" follows "a.pom.sha1.versions" although the key "a.pom"
+		// sorts before "a.pom.sha1". A page truncated in between has not seen such
+		// a key, and it can only be a proper prefix of the page's last item, so each
+		// candidate is looked up. Every key found pushes the last item off the page,
+		// and the next page resumes from the last key kept rather than from the
+		// folder name, which would skip the keys sorting between the two.
+		addLateVersionedKeys := func(walkMarker string) (string, error) {
+			lastItem := func() (key string, isPrefix bool, index int) {
+				for i, c := range contents {
+					if k := listEntryRawKey(c.Key, encodingTypeUrl); k > key {
+						key, isPrefix, index = k, false, i
+					}
+				}
+				for i, p := range commonPrefixes {
+					if p.Prefix > key {
+						key, isPrefix, index = p.Prefix, true, i
+					}
+				}
+				return
+			}
+			last, _, _ := lastItem()
+			if last == "" {
+				return walkMarker, nil
+			}
+			added := 0
+			for i := 1; i < len(last); i++ {
+				key := last[:i]
+				if strings.HasSuffix(key, "/") || key+s3_constants.VersionsFolder <= last || key <= requestMarker || !strings.HasPrefix(key, originalPrefix) {
+					continue
+				}
+				dir, base := toDirAndName(key)
+				fullDir := strings.TrimSuffix(bucketPrefix, "/")
+				if dir != "" {
+					fullDir = bucketPrefix + dir
+				}
+				if prefixForKey(fullDir, base) != "" {
+					continue
+				}
+				listed := false
+				for _, c := range contents {
+					if listEntryRawKey(c.Key, encodingTypeUrl) == key {
+						listed = true
+						break
+					}
+				}
+				if listed {
+					continue
+				}
+				versionsEntry, err := s3a.getEntry(fullDir, base+s3_constants.VersionsFolder)
+				if err != nil {
+					if errors.Is(err, filer_pb.ErrNotFound) || status.Code(err) == codes.NotFound {
+						continue
+					}
+					return "", fmt.Errorf("look up %s/%s%s: %w", fullDir, base, s3_constants.VersionsFolder, err)
+				}
+				latest, err := s3a.getLatestVersionEntryFromDirectoryEntry(bucket, key, versionsEntry)
+				if err != nil {
+					if errors.Is(err, ErrDeleteMarker) || errors.Is(err, filer_pb.ErrNotFound) {
+						continue
+					}
+					return "", fmt.Errorf("resolve %s: %w", key, err)
+				}
+				dirName, entryName, _ := entryUrlEncode(fullDir, latest.Name, encodingTypeUrl)
+				newEntry := newListEntry(s3a, latest, "", dirName, entryName, bucketPrefix, fetchOwner, false, false)
+				insertAt := sort.Search(len(contents), func(j int) bool { return contents[j].Key > newEntry.Key })
+				contents = append(contents, ListEntry{})
+				copy(contents[insertAt+1:], contents[insertAt:])
+				contents[insertAt] = newEntry
+				added++
+			}
+			if added == 0 && !strings.HasSuffix(walkMarker, s3_constants.VersionsFolder) {
+				return walkMarker, nil
+			}
+			for ; added > 0; added-- {
+				if _, isPrefix, index := lastItem(); isPrefix {
+					commonPrefixes = append(commonPrefixes[:index], commonPrefixes[index+1:]...)
+				} else {
+					contents = append(contents[:index], contents[index+1:]...)
+				}
+			}
+			last, _, _ = lastItem()
+			return last, nil
+		}
+
 		for {
 			empty := true
 
@@ -867,6 +952,12 @@ func (s3a *S3ApiServer) listFilerEntries(ctx context.Context, req listObjectsReq
 			}
 		}
 
+		if cursor.isTruncated && versioningConfigured {
+			if nextMarker, doErr = addLateVersionedKeys(nextMarker); doErr != nil {
+				return doErr
+			}
+		}
+
 		response = ListBucketResult{
 			Name:           bucket,
 			Prefix:         originalPrefix,
@@ -1017,6 +1108,18 @@ func toDirAndName(dirAndName string) (dir, name string) {
 		name = dirAndName
 	}
 	return
+}
+
+// listEntryRawKey undoes entryUrlEncode on a listed key: both escapes encode a
+// literal "+", so a bare "+" can only be a space QueryEscape wrote.
+func listEntryRawKey(key string, encodingTypeUrl bool) string {
+	if !encodingTypeUrl {
+		return key
+	}
+	if raw, err := url.PathUnescape(strings.ReplaceAll(key, "+", " ")); err == nil {
+		return raw
+	}
+	return key
 }
 
 func toParentAndDescendants(dirAndName string) (dir, name string) {
