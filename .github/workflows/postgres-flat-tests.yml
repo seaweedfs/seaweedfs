@@ -2,16 +2,33 @@ name: "postgres_flat Filer Store Tests"
 
 on:
   push:
-    branches: [ master, main ]
+    branches: [ master ]
     paths:
-      - 'weed/**'
+      - 'weed/filer/**'
+      - 'weed/server/**'
+      - 'weed/s3api/**'
+      - 'weed/mount/**'
+      - 'weed/command/**'
+      - 'weed/util/**'
       - 'test/postgres_flat/**'
+      - 'test/testutil/**'
+      - 'test/volume_server/framework/**'
+      - 'go.mod'
+      - 'go.sum'
       - '.github/workflows/postgres-flat-tests.yml'
   pull_request:
-    branches: [ master, main ]
     paths:
-      - 'weed/**'
+      - 'weed/filer/**'
+      - 'weed/server/**'
+      - 'weed/s3api/**'
+      - 'weed/mount/**'
+      - 'weed/command/**'
+      - 'weed/util/**'
       - 'test/postgres_flat/**'
+      - 'test/testutil/**'
+      - 'test/volume_server/framework/**'
+      - 'go.mod'
+      - 'go.sum'
       - '.github/workflows/postgres-flat-tests.yml'
 
 concurrency:
