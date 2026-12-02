@@ -304,7 +304,7 @@ func (h *Host) applyPromotionEvidenceGate(snap *authority.ClusterSnapshot) (int,
 			h.holdCreating(vol, why)
 			continue
 		}
-		currentAcceptable := candidateAcceptableForPromotionGate(vol.Slots[currentIdx], serverIndex)
+		currentAcceptable := candidateAcceptableForPromotionGate(vol.Slots[currentIdx], serverIndex) && h.formatEligible(vol.Slots[currentIdx].ServerID)
 		// A fencing round fenced survivors above this line and nothing was
 		// published: they refuse the primary at its epoch (and may no longer
 		// look ready), so heal before anything else while it is acceptable.
@@ -319,7 +319,7 @@ func (h *Host) applyPromotionEvidenceGate(snap *authority.ClusterSnapshot) (int,
 		for _, slot := range vol.Slots {
 			if slot.ReplicaID != vol.Authority.ReplicaID {
 				candidates = append(candidates, slot)
-				if candidateAcceptableForPromotionGate(slot, serverIndex) {
+				if candidateAcceptableForPromotionGate(slot, serverIndex) && h.formatEligible(slot.ServerID) {
 					readyCandidate = true
 				}
 			}
