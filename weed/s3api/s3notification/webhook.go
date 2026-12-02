@@ -60,10 +60,14 @@ func newWebhook(t *Target) *webhook {
 
 // sameHostRedirect follows a redirect only to the endpoint's own host and
 // never from https to http, so the token and records stay with the endpoint
-// the operator configured.
+// the operator configured. Only 307 and 308 are followed: on 301, 302 and 303
+// Go resends the POST as a bodiless GET, whose 2xx would pass for delivery.
 func sameHostRedirect(req *http.Request, via []*http.Request) error {
 	if len(via) >= maxWebhookRedirects {
 		return fmt.Errorf("stopped after %d redirects", len(via))
+	}
+	if code := req.Response.StatusCode; code != http.StatusTemporaryRedirect && code != http.StatusPermanentRedirect {
+		return fmt.Errorf("refusing redirect %d, which would drop the posted records", code)
 	}
 	from := via[0].URL
 	if req.URL.Host != from.Host || (from.Scheme == "https" && req.URL.Scheme != "https") {

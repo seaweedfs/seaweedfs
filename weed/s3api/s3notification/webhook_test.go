@@ -172,6 +172,40 @@ func TestWebhookTreatsAnythingButTwoHundredsAsFailed(t *testing.T) {
 	}
 }
 
+func TestWebhookFollowsOnlyRedirectsThatKeepThePost(t *testing.T) {
+	for _, code := range []int{http.StatusMovedPermanently, http.StatusFound, http.StatusSeeOther, http.StatusTemporaryRedirect, http.StatusPermanentRedirect} {
+		var mu sync.Mutex
+		var landed []string
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/old" {
+				http.Redirect(w, r, "/new", code)
+				return
+			}
+			body, _ := io.ReadAll(r.Body)
+			mu.Lock()
+			landed = append(landed, r.Method+" "+string(body))
+			mu.Unlock()
+		}))
+		err := newWebhook(webhookTarget(server.URL+"/old")).Send(context.Background(), []*schema_pb.RecordValue{namedRecord("a")})
+		server.Close()
+		mu.Lock()
+		got := strings.Join(landed, "|")
+		mu.Unlock()
+		if method, body, ok := strings.Cut(got, " "); ok && method == "POST" && strings.HasPrefix(body, "{") {
+			got = "POST " + strings.Join(bodyNames(t, body), ",")
+		}
+		if code == http.StatusTemporaryRedirect || code == http.StatusPermanentRedirect {
+			if err != nil || got != "POST a" {
+				t.Errorf("%d: %v, landed %q, want the POST resent", code, err, got)
+			}
+			continue
+		}
+		if err == nil || got != "" {
+			t.Errorf("%d: %v, landed %q, want a failure and nothing sent", code, err, got)
+		}
+	}
+}
+
 func TestWebhookFollowsOnlySameHostRedirects(t *testing.T) {
 	target := newWebhookServer(t)
 	redirector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
