@@ -15,14 +15,32 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
+// RowKey is the primary key of a row: an entry's directory and name, or the
+// split of a key-value key that GenDirAndName makes.
+type RowKey struct {
+	DirHash   int64
+	Name      string
+	Directory string
+}
+
+func EntryRowKey(dir, name string) RowKey {
+	return RowKey{DirHash: util.HashStringToLong(dir), Name: name, Directory: dir}
+}
+
+// Args returns the key's values in (dirhash, name, directory) order, then extra.
+func (k RowKey) Args(extra ...interface{}) []interface{} {
+	return append([]interface{}{k.DirHash, k.Name, k.Directory}, extra...)
+}
+
+// SqlGenerator returns each statement together with its arguments.
 type SqlGenerator interface {
-	GetSqlInsert(tableName string) string
-	GetSqlUpdate(tableName string) string
-	GetSqlFind(tableName string) string
+	GetSqlInsert(tableName string, key RowKey, meta []byte) (string, []interface{})
+	GetSqlUpdate(tableName string, key RowKey, meta []byte) (string, []interface{})
+	GetSqlFind(tableName string, key RowKey) (string, []interface{})
 	// GetSqlFindBatch selects dirhash, name, directory and meta of the rows
 	// matching count (dirhash, name, directory) triples, as GetSqlFind does one.
 	GetSqlFindBatch(tableName string, count int) string
-	GetSqlDelete(tableName string) string
+	GetSqlDelete(tableName string, key RowKey) (string, []interface{})
 	GetSqlDeleteFolderChildren(tableName string) string
 	GetSqlListExclusive(tableName string) string
 	GetSqlListInclusive(tableName string) string
@@ -247,13 +265,16 @@ func (store *AbstractSqlStore) InsertEntry(ctx context.Context, entry *filer.Ent
 		if len(entry.GetChunks()) > filer.CountEntryChunksForGzip {
 			meta = util.MaybeGzipData(meta)
 		}
+		key := EntryRowKey(dir, name)
 		sqlInsert := "insert"
-		res, err := db.ExecContext(ctx, store.GetSqlInsert(bucket), util.HashStringToLong(dir), name, dir, meta)
+		sqlText, args := store.GetSqlInsert(bucket, key, meta)
+		res, err := db.ExecContext(ctx, sqlText, args...)
 		if err != nil && strings.Contains(strings.ToLower(err.Error()), "duplicate entry") {
 			// now the insert failed possibly due to duplication constraints
 			sqlInsert = "falls back to update"
 			glog.V(1).InfofCtx(ctx, "insert %s %s: %v", entry.FullPath, sqlInsert, err)
-			res, err = db.ExecContext(ctx, store.GetSqlUpdate(bucket), meta, util.HashStringToLong(dir), name, dir)
+			sqlText, args = store.GetSqlUpdate(bucket, key, meta)
+			res, err = db.ExecContext(ctx, sqlText, args...)
 		}
 		if err != nil {
 			return fmt.Errorf("%s %s: %w", sqlInsert, entry.FullPath, err)
@@ -291,7 +312,8 @@ func (store *AbstractSqlStore) UpdateEntry(ctx context.Context, entry *filer.Ent
 			return fmt.Errorf("encode %s: %w", entry.FullPath, err)
 		}
 
-		res, err := db.ExecContext(ctx, store.GetSqlUpdate(bucket), meta, util.HashStringToLong(dir), name, dir)
+		sqlText, args := store.GetSqlUpdate(bucket, EntryRowKey(dir, name), meta)
+		res, err := db.ExecContext(ctx, sqlText, args...)
 		if err != nil {
 			return fmt.Errorf("update %s: %w", entry.FullPath, err)
 		}
@@ -320,7 +342,8 @@ func (store *AbstractSqlStore) FindEntry(ctx context.Context, fullpath util.Full
 	}
 
 	dir, name := shortPath.DirAndName()
-	row := db.QueryRowContext(ctx, store.GetSqlFind(bucket), util.HashStringToLong(dir), name, dir)
+	sqlText, args := store.GetSqlFind(bucket, EntryRowKey(dir, name))
+	row := db.QueryRowContext(ctx, sqlText, args...)
 
 	var data []byte
 	if err := row.Scan(&data); err != nil {
@@ -351,7 +374,8 @@ func (store *AbstractSqlStore) DeleteEntry(ctx context.Context, fullpath util.Fu
 
 		dir, name := shortPath.DirAndName()
 
-		res, err := db.ExecContext(ctx, store.GetSqlDelete(bucket), util.HashStringToLong(dir), name, dir)
+		sqlText, args := store.GetSqlDelete(bucket, EntryRowKey(dir, name))
+		res, err := db.ExecContext(ctx, sqlText, args...)
 		if err != nil {
 			return fmt.Errorf("delete %s: %w", fullpath, err)
 		}

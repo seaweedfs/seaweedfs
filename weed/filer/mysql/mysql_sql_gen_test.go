@@ -3,11 +3,13 @@ package mysql
 import (
 	"strings"
 	"testing"
+
+	"github.com/seaweedfs/seaweedfs/weed/filer/abstract_sql"
 )
 
 func TestDefaultUpsertQueryUsesOnDuplicateKey(t *testing.T) {
 	gen := &SqlGenMysql{UpsertQueryTemplate: DefaultUpsertQuery}
-	got := gen.GetSqlInsert("filemeta")
+	got, _ := gen.GetSqlInsert("filemeta", abstract_sql.RowKey{}, nil)
 	if !strings.Contains(got, "ON DUPLICATE KEY UPDATE") {
 		t.Fatalf("expected ON DUPLICATE KEY UPDATE in default upsert, got: %s", got)
 	}
@@ -32,7 +34,7 @@ func TestDefaultCreateTableQueryRendersValidSql(t *testing.T) {
 
 func TestEmptyUpsertTemplateFallsBackToPlainInsert(t *testing.T) {
 	gen := &SqlGenMysql{}
-	got := gen.GetSqlInsert("filemeta")
+	got, _ := gen.GetSqlInsert("filemeta", abstract_sql.RowKey{}, nil)
 	if strings.Contains(got, "ON DUPLICATE KEY UPDATE") {
 		t.Fatalf("plain INSERT path should not contain ON DUPLICATE KEY UPDATE, got: %s", got)
 	}

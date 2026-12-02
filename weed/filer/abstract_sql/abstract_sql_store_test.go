@@ -220,8 +220,10 @@ func TestListDirectoryEntriesStoppedByCallbackWithCanceledContext(t *testing.T) 
 
 type writeGen struct{ SqlGenerator }
 
-func (writeGen) GetSqlInsert(string) string { return "INSERT entry" }
-func (writeGen) GetSqlDelete(string) string { return "DELETE entry" }
+func (writeGen) GetSqlInsert(string, RowKey, []byte) (string, []interface{}) {
+	return "INSERT entry", nil
+}
+func (writeGen) GetSqlDelete(string, RowKey) (string, []interface{}) { return "DELETE entry", nil }
 
 // What IsolatesTransactions declares: an entry write, an entry delete and a KV
 // write under a transaction's context all go through that transaction, the KV
@@ -331,7 +333,7 @@ func (r *busyRows) Next(dest []driver.Value) error {
 
 type findGen struct{ listGen }
 
-func (findGen) GetSqlFind(string) string { return "SELECT meta" }
+func (findGen) GetSqlFind(string, RowKey) (string, []interface{}) { return "SELECT meta", nil }
 
 // A transaction has one connection, so a listing in one (a directory rename)
 // must close its rows before the callback reads a hard link on it.

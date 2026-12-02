@@ -100,7 +100,8 @@ func (store *AbstractSqlStore) readRowInSnapshot(ctx context.Context, tx *sql.Tx
 		}
 	}
 	var data []byte
-	err := tx.QueryRowContext(ctx, store.GetSqlFind(table), util.HashStringToLong(shortDir), name, shortDir).Scan(&data)
+	sqlText, args := store.GetSqlFind(table, EntryRowKey(shortDir, name))
+	err := tx.QueryRowContext(ctx, sqlText, args...).Scan(&data)
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}

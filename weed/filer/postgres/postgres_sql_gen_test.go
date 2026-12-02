@@ -3,11 +3,13 @@ package postgres
 import (
 	"strings"
 	"testing"
+
+	"github.com/seaweedfs/seaweedfs/weed/filer/abstract_sql"
 )
 
 func TestDefaultUpsertQueryIsConflictSafe(t *testing.T) {
 	gen := &SqlGenPostgres{UpsertQueryTemplate: DefaultUpsertQuery}
-	got := gen.GetSqlInsert("filemeta")
+	got, _ := gen.GetSqlInsert("filemeta", abstract_sql.RowKey{}, nil)
 	if !strings.Contains(got, "ON CONFLICT") {
 		t.Fatalf("expected ON CONFLICT in default upsert, got: %s", got)
 	}
@@ -29,7 +31,7 @@ func TestDefaultCreateTableQueryRendersValidSql(t *testing.T) {
 
 func TestEmptyUpsertTemplateFallsBackToPlainInsert(t *testing.T) {
 	gen := &SqlGenPostgres{}
-	got := gen.GetSqlInsert("filemeta")
+	got, _ := gen.GetSqlInsert("filemeta", abstract_sql.RowKey{}, nil)
 	if strings.Contains(got, "ON CONFLICT") {
 		t.Fatalf("plain INSERT path should not contain ON CONFLICT, got: %s", got)
 	}
