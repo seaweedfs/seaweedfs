@@ -519,6 +519,7 @@ func TestForwarderResumesFromTheStoredOffset(t *testing.T) {
 	waitForRecords(t, s.hook, sequence(6, 10))
 
 	// a restart picks up where the last batch was stored
+	waitUntil(t, "offset 10 stored", func() bool { return s.positions.get(0).Value == 10 })
 	f.Close()
 	s.broker.appendRecords(sequence(10, 13)...)
 	s.forwarder(t, "gw1-restarted").Sync(s.registry(t, "resume"))
@@ -615,7 +616,8 @@ func TestForwarderDeliversARepartitionedTopicInOrder(t *testing.T) {
 		t.Fatalf("delivered %v, want every retired record before the new ranges' and a's in order", delivered)
 	}
 	waitUntil(t, "the offsets stored", func() bool {
-		return s.positions.get(0).Value == 2 && s.positions.get(630).Value == 1 && s.positions.getAt(fakeLogKey{7_000_000_123, 0}).Value == 1
+		return s.positions.get(0).Value == 2 && s.positions.get(630).Value == 1 && s.positions.getAt(fakeLogKey{7_000_000_123, 0}).Value == 1 &&
+			s.positions.getAt(fakeLogKey{7_000_000_123, 1260}).Value == 1
 	})
 
 	// a restart forwards nothing twice and carries on in the new ranges
@@ -912,6 +914,7 @@ func TestOneForwarderPerTarget(t *testing.T) {
 	second.Sync(reg)
 	s.broker.appendRecords(sequence(0, 20)...)
 	waitForRecords(t, s.hook, sequence(0, 20))
+	waitUntil(t, "offset 20 stored", func() bool { return s.positions.get(0).Value == 20 })
 	if writer := s.positions.get(0).Writer; writer != "gw1" {
 		t.Fatalf("offsets stored by %s, want the lock holder gw1", writer)
 	}
