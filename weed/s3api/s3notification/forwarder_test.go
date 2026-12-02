@@ -263,7 +263,7 @@ func (m *memoryPositions) SaveConsumerGroupPosition(ctx context.Context, t topic
 	}
 	if stored, ok := m.positions[key]; ok && position.Generation != 0 && stored.Generation < position.Generation {
 		// a takeover keeps the offset the older generation committed last
-		position.Value = stored.Value
+		position.Value, position.Metadata = stored.Value, stored.Metadata
 	}
 	m.positions[key] = *position
 	return nil
@@ -991,6 +991,26 @@ func TestForwarderSkipsWhatRetentionRemoved(t *testing.T) {
 	waitForRecords(t, s.hook, sequence(5, 10))
 	if gap := testutil.ToFloat64(stats.S3NotificationRetentionGapCounter.WithLabelValues("aged")) - gapBefore; gap != 3 {
 		t.Fatalf("gap %v, want 3", gap)
+	}
+}
+
+// A lead that claimed a partition and stopped before it read anything left an
+// offset no records were delivered from, so the next lead counts no gap below
+// the log start.
+func TestAClaimNeverStartedCountsNoGap(t *testing.T) {
+	s := newForwarderSetup(t)
+	s.broker.appendRecords(sequence(0, 10)...)
+	s.broker.purgeBefore(0, 5)
+	s.locks.mu.Lock()
+	s.locks.generation = 5
+	s.locks.mu.Unlock()
+	s.positions.set(0, offset.ConsumerGroupPosition{Type: "offset", Value: 0, Generation: 5, Writer: "gw0", Metadata: claimedPosition})
+	gapBefore := testutil.ToFloat64(stats.S3NotificationRetentionGapCounter.WithLabelValues("unstarted"))
+	s.forwarder(t, "gw1").Sync(s.registry(t, "unstarted"))
+
+	waitForRecords(t, s.hook, sequence(5, 10))
+	if gap := testutil.ToFloat64(stats.S3NotificationRetentionGapCounter.WithLabelValues("unstarted")) - gapBefore; gap != 0 {
+		t.Fatalf("gap %v below an offset only claimed, want 0", gap)
 	}
 }
 

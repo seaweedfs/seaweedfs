@@ -122,19 +122,19 @@ func (f *FilerConsumerGroupOffsetStorage) SaveConsumerGroupPosition(ctx context.
 
 // saveFencedPosition writes the position only while no newer generation is
 // stored, as a conditional write on the stored entry routed to its owner filer.
-// A save taking over from an older generation keeps the offset that generation
-// committed last, and sets position.Value to it.
+// A save taking over from an older generation keeps the offset and metadata
+// that generation committed last, and sets them in position.
 func (f *FilerConsumerGroupOffsetStorage) saveFencedPosition(ctx context.Context, dir, name string, position *ConsumerGroupPosition) error {
 	path := dir + "/" + name
 	routeKey := s3_constants.ObjectWriteRouteKeyPrefix + path
 	// a refusal is returned from outside the accessor, which would otherwise
 	// try the next filer and flatten the error
 	var stale *ConsumerGroupPosition
-	requested := position.Value
+	requested, requestedMetadata := position.Value, position.Metadata
 	err := f.withPositionFiler(routeKey, func(client filer_pb.SeaweedFilerClient) error {
 		for attempt := 1; ; attempt++ {
 			condition := &filer_pb.WriteCondition_Clause{Kind: filer_pb.WriteCondition_IF_NOT_EXISTS}
-			position.Value = requested
+			position.Value, position.Metadata = requested, requestedMetadata
 			resp, err := filer_pb.LookupEntry(ctx, client, &filer_pb.LookupDirectoryEntryRequest{Directory: dir, Name: name})
 			switch {
 			case err == nil:
@@ -145,7 +145,7 @@ func (f *FilerConsumerGroupOffsetStorage) saveFencedPosition(ctx context.Context
 						return nil
 					}
 					if stored.Generation < position.Generation {
-						position.Value = stored.Value
+						position.Value, position.Metadata = stored.Value, stored.Metadata
 					}
 				}
 				condition = &filer_pb.WriteCondition_Clause{Kind: filer_pb.WriteCondition_IF_ENTRY_EQUAL, ExpectedEntry: resp.Entry}

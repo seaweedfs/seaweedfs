@@ -348,12 +348,12 @@ func TestATakeoverKeepsTheOffsetItReplaces(t *testing.T) {
 		}
 	}
 	f.mu.Unlock()
-	claim := &ConsumerGroupPosition{Type: "offset", Value: 10, Generation: 6, Writer: "b"}
+	claim := &ConsumerGroupPosition{Type: "offset", Value: 10, Generation: 6, Writer: "b", Metadata: "claimed"}
 	if err := s.SaveConsumerGroupPosition(context.Background(), fenceTopic, fencePartition, "forwarder", claim); err != nil {
 		t.Fatal(err)
 	}
-	if claim.Value != 30 {
-		t.Fatalf("takeover answered offset %d, want 30", claim.Value)
+	if claim.Value != 30 || claim.Metadata != "" {
+		t.Fatalf("takeover answered offset %d metadata %q, want offset 30 and the replaced entry's metadata", claim.Value, claim.Metadata)
 	}
 	got, err := s.LoadConsumerGroupPosition(context.Background(), fenceTopic, fencePartition, "forwarder")
 	if err != nil {

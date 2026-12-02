@@ -31,6 +31,8 @@ import (
 const (
 	// ForwarderGroup is the consumer group forwarders store their offsets under.
 	ForwarderGroup = "forwarder"
+	// claimedPosition marks an offset a lead claimed but read nothing from yet
+	claimedPosition = "claimed"
 	// ForwarderLockPrefix and the target name make the lock that elects the
 	// gateway forwarding a target.
 	ForwarderLockPrefix = "s3.notify."
@@ -515,7 +517,7 @@ func (tf *targetForwarder) forward(ctx context.Context, lock forwarderLock, p *f
 					tf.name, p.partition, next, resp.LogStartOffset-1)
 			}
 			next, stored = resp.LogStartOffset, true
-			if _, err := tf.save(ctx, p.partition, next, fence); err != nil {
+			if _, _, err := tf.save(ctx, p.partition, next, fence, true); err != nil {
 				return err
 			}
 			continue
@@ -540,7 +542,7 @@ func (tf *targetForwarder) forward(ctx context.Context, lock forwarderLock, p *f
 		if len(records) == 0 {
 			if advance > next {
 				next = advance
-				if _, err := tf.save(ctx, p.partition, next, fence); err != nil {
+				if _, _, err := tf.save(ctx, p.partition, next, fence, true); err != nil {
 					return err
 				}
 				continue
@@ -562,7 +564,7 @@ func (tf *targetForwarder) forward(ctx context.Context, lock forwarderLock, p *f
 			return nil
 		}
 		next = advance
-		if _, err := tf.save(ctx, p.partition, next, fence); err != nil {
+		if _, _, err := tf.save(ctx, p.partition, next, fence, true); err != nil {
 			return err
 		}
 		tf.setLag(p.partition, resp.HighWaterMark-next)
@@ -614,8 +616,8 @@ func (tf *targetForwarder) claim(ctx context.Context, partition topic.Partition,
 		position, err := tf.f.positions.LoadConsumerGroupPosition(loadCtx, tf.topic, partition, ForwarderGroup)
 		cancel()
 		if err == nil || errors.Is(err, filer_pb.ErrNotFound) {
-			next, fence, stored = 0, generation, err == nil
-			if stored {
+			next, fence, stored = 0, generation, err == nil && position.Metadata != claimedPosition
+			if err == nil {
 				next = position.Value
 				if position.Generation > generation || (position.Generation == generation && position.Writer != tf.f.owner) {
 					if !reclaim {
@@ -625,7 +627,7 @@ func (tf *targetForwarder) claim(ctx context.Context, partition topic.Partition,
 					fence = position.Generation + 1
 				}
 			}
-			next, err = tf.save(ctx, partition, next, fence)
+			next, stored, err = tf.save(ctx, partition, next, fence, stored)
 			if err == nil || ctx.Err() != nil {
 				return next, fence, stored, err
 			}
@@ -645,9 +647,11 @@ func (tf *targetForwarder) claim(ctx context.Context, partition topic.Partition,
 }
 
 // save stores next under fence, retrying until it is stored, refused, or ctx
-// ends. It returns the offset stored: a save taking over from an older fence
-// keeps the offset that fence committed last.
-func (tf *targetForwarder) save(ctx context.Context, partition topic.Partition, next, fence int64) (int64, error) {
+// ends. A position not established, as a claim's before anything was read
+// from it, is marked so, and counts no retention gap later. It returns the
+// offset stored and whether it is established: a save taking over from an
+// older fence keeps what that fence committed last.
+func (tf *targetForwarder) save(ctx context.Context, partition topic.Partition, next, fence int64, established bool) (int64, bool, error) {
 	b := tf.backoff()
 	for {
 		saveCtx, cancel := context.WithTimeout(ctx, forwardRPCTimeout)
@@ -659,19 +663,22 @@ func (tf *targetForwarder) save(ctx context.Context, partition topic.Partition, 
 			Generation:  fence,
 			Writer:      tf.f.owner,
 		}
+		if !established {
+			position.Metadata = claimedPosition
+		}
 		err := tf.f.positions.SaveConsumerGroupPosition(saveCtx, tf.topic, partition, ForwarderGroup, position)
 		cancel()
 		if err == nil {
-			return position.Value, nil
+			return position.Value, position.Metadata != claimedPosition, nil
 		}
 		if errors.Is(err, offset.ErrStaleGeneration) {
-			return next, fmt.Errorf("%v: %w", err, errDeposed)
+			return next, established, fmt.Errorf("%v: %w", err, errDeposed)
 		}
 		if b.failed() {
 			glog.Warningf("notification target %s partition %v: store offset %d: %v", tf.name, partition, next, err)
 		}
 		if !b.wait(ctx) {
-			return next, nil
+			return next, established, nil
 		}
 	}
 }
