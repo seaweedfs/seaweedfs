@@ -797,3 +797,15 @@ func TestCheckFilePermissionFollowsOnlySymlinks(t *testing.T) {
 		t.Error("dangling symlink allowed")
 	}
 }
+
+// Reading a folder must fail, not look like an empty file: clients that don't
+// stat first would otherwise save an empty download.
+func TestReadFolderFails(t *testing.T) {
+	fs := newCopyTestServer(t, "", map[string]*filer_pb.Entry{
+		"/home/dir": {Name: "dir", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}},
+	})
+	fs.user.Permissions = map[string][]string{"/": {"*"}}
+	if _, err := fs.readFile(sftp.NewRequest("Get", "/home/dir")); err == nil {
+		t.Fatal("reading a folder succeeded, want an error")
+	}
+}

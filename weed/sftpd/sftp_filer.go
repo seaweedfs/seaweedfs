@@ -152,6 +152,11 @@ func (fs *SftpServer) readFile(r *sftp.Request) (io.ReaderAt, error) {
 	if err != nil {
 		return nil, err
 	}
+	// A folder has no content to read; without this a download of one would
+	// silently produce an empty file.
+	if entry.IsDirectory {
+		return nil, fmt.Errorf("%s is a directory", r.Filepath)
+	}
 	return NewSeaweedFileReaderAt(fs, entry), nil
 }
 
