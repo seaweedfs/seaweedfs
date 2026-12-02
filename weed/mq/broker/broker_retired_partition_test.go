@@ -2,16 +2,20 @@ package broker
 
 import (
 	"context"
+	"encoding/binary"
 	"fmt"
 	"testing"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/cluster"
 	"github.com/seaweedfs/seaweedfs/weed/filer_client"
+	"github.com/seaweedfs/seaweedfs/weed/mq"
 	"github.com/seaweedfs/seaweedfs/weed/mq/pub_balancer"
 	"github.com/seaweedfs/seaweedfs/weed/mq/topic"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/mq_pb"
+	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
 // generation splits the ring into count ranges created at unixTimeNs.
@@ -128,6 +132,78 @@ func TestUnsealedUnassignedRangeIsRefused(t *testing.T) {
 	}
 	if resp := fetch(t, reader, old[1], 0); resp.Error != "" || len(resp.Messages) != 3 {
 		t.Fatalf("sealed range: %q, %d messages", resp.Error, len(resp.Messages))
+	}
+}
+
+// putWindow stores a flushed window of p holding offsets first..last, written at at.
+func (f *fencingFiler) putWindow(t *testing.T, p topic.Partition, first, last int64, at time.Time) {
+	t.Helper()
+	var entries []*filer_pb.LogEntry
+	for offset := first; offset <= last; offset++ {
+		entries = append(entries, &filer_pb.LogEntry{TsNs: at.UnixNano() + offset, Offset: offset, Key: []byte("k"), Data: []byte(fmt.Sprint(offset))})
+	}
+	data := encodeLogEntries(t, entries...)
+	fileId := fmt.Sprintf("4,%02x637037d6", first)
+	name := topic.LogFileName(at, first)
+	f.mu.Lock()
+	f.chunks[fileId] = data
+	f.mu.Unlock()
+	f.put(topic.PartitionDir(fenceTestTopic, p)+"/"+name, &filer_pb.Entry{
+		Name:       name,
+		Chunks:     []*filer_pb.FileChunk{{FileId: fileId, Size: uint64(len(data))}},
+		Attributes: &filer_pb.FuseAttributes{FileSize: uint64(len(data)), Crtime: at.Unix(), Mtime: at.Unix()},
+		Extended: map[string][]byte{
+			mq.ExtendedAttrOffsetMin:    binary.BigEndian.AppendUint64(nil, uint64(first)),
+			mq.ExtendedAttrOffsetMax:    binary.BigEndian.AppendUint64(nil, uint64(last)),
+			mq.ExtendedAttrTimestampMin: binary.BigEndian.AppendUint64(nil, uint64(at.UnixNano()+first)),
+			mq.ExtendedAttrTimestampMax: binary.BigEndian.AppendUint64(nil, uint64(at.UnixNano()+last)),
+		},
+	})
+}
+
+// The retention pass purges a retired range as it does a live one: its expired
+// files go, its newest stays, and a read below the new log start is out of range.
+func TestRetentionPurgesARetiredRange(t *testing.T) {
+	f, b := newFencingFiler(t)
+	b.localTopicManager = topic.NewLocalTopicManager()
+	retired := generation(2, time.Second.Nanoseconds())[0]
+	long := time.Now().Add(-2 * time.Hour).Truncate(time.Second)
+	f.putWindow(t, retired, 0, 1, long)
+	f.putWindow(t, retired, 2, 3, long.Add(time.Second))
+	f.putWindow(t, retired, 4, 5, time.Now())
+	f.put(topic.PartitionFencePath(fenceTestTopic, retired), fenceAt("127.0.0.1:17777", "1", long.Unix(), true))
+	conf := &mq_pb.ConfigureTopicResponse{
+		BrokerPartitionAssignments: assignments(generation(4, 2*time.Second.Nanoseconds()), "127.0.0.1:17777"),
+		Retention:                  &mq_pb.TopicRetention{RetentionSeconds: 3600, Enabled: true},
+	}
+	f.put(topicConfPath, topicConfEntry(conf))
+	b.topicCache[fenceTestTopic.String()] = &topicCacheEntry{conf: conf, expiresAt: time.Now().Add(time.Hour)}
+
+	if resp := fetch(t, b, retired, 0); resp.Error != "" || len(resp.Messages) != 6 {
+		t.Fatalf("before the purge: %q, %d messages", resp.Error, len(resp.Messages))
+	}
+	b.loadPartitionsPastRetention(context.Background())
+
+	var left []string
+	f.mu.Lock()
+	for path := range f.entries {
+		if dir, name := util.FullPath(path).DirAndName(); dir == topic.PartitionDir(fenceTestTopic, retired) && isPartitionDataFile(name) {
+			left = append(left, name)
+		}
+	}
+	f.mu.Unlock()
+	if len(left) != 1 {
+		t.Fatalf("files left %v, want only the newest", left)
+	}
+	if resp := fetch(t, b, retired, 0); resp.ErrorCode != BrokerErrorOffsetOutOfRange || resp.LogStartOffset != 4 || resp.HighWaterMark != 6 {
+		t.Fatalf("read below the purge: code %d %q, log start %d, high-water mark %d", resp.ErrorCode, resp.Error, resp.LogStartOffset, resp.HighWaterMark)
+	}
+	if resp := fetch(t, b, retired, 4); resp.Error != "" || len(resp.Messages) != 2 {
+		t.Fatalf("read of what is left: %q, %d messages", resp.Error, len(resp.Messages))
+	}
+	listed, err := b.listRetiredPartitions(context.Background(), fenceTestTopic, conf)
+	if err != nil || len(listed) != 1 || listed[0].LogStartOffset != 4 || listed[0].HighWaterMark != 6 {
+		t.Fatalf("listed %v, %v", listed, err)
 	}
 }
 

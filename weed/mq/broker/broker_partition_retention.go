@@ -18,6 +18,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/mq/topic"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/mq_pb"
+	"github.com/seaweedfs/seaweedfs/weed/util"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -79,7 +80,62 @@ func (b *MessageQueueBroker) loadPartitionsPastRetention(ctx context.Context) {
 			b.assignTopicPartitionsToBrokers(assignCtx, t.ToPbTopic(), expired, true)
 			cancel()
 		}
+		b.purgeRetiredPartitions(ctx, t, conf, time.Now().Add(-retention))
 	}
+}
+
+// purgeRetiredPartitions purges the sealed ranges a repartition retired, which
+// have no leader to load them. As for a live partition the newest file stays,
+// so the range keeps its high-water mark and a read below its log start is out
+// of range.
+func (b *MessageQueueBroker) purgeRetiredPartitions(ctx context.Context, t topic.Topic, conf *mq_pb.ConfigureTopicResponse, cutoff time.Time) {
+	retired, err := b.listRetiredPartitions(ctx, t, conf)
+	if err != nil {
+		glog.Warningf("list retired partitions of %s to purge: %v", t, err)
+		return
+	}
+	for _, r := range retired {
+		partition := topic.FromPbPartition(r.Partition)
+		if err := b.purgeRetiredPartition(ctx, t, partition, cutoff); err != nil {
+			glog.Warningf("purge retired %s %s past retention: %v", t, partition, err)
+		}
+	}
+}
+
+func (b *MessageQueueBroker) purgeRetiredPartition(ctx context.Context, t topic.Topic, partition topic.Partition, cutoff time.Time) error {
+	fencePath := topic.PartitionFencePath(t, partition)
+	fence, _, _, err := filer_pb.GetEntry(ctx, b, util.FullPath(fencePath))
+	if err != nil {
+		return err
+	}
+	if fence == nil || !fenceSealed(fence) {
+		return nil
+	}
+	groups, _, err := b.expiredLogFiles(ctx, t, partition, cutoff)
+	if err != nil || len(groups) == 0 {
+		return err
+	}
+	partitionDir := topic.PartitionDir(t, partition)
+	for _, group := range groups {
+		mutations := make([]*filer_pb.ObjectMutation, 0, len(group))
+		for _, name := range group {
+			mutations = append(mutations, &filer_pb.ObjectMutation{
+				Type:         filer_pb.ObjectMutation_DELETE,
+				Directory:    partitionDir,
+				Name:         name,
+				IsDeleteData: true,
+			})
+		}
+		// the sealed fence must stay as read, so nothing reopened the range meanwhile
+		if err := b.fencedTransaction(ctx, fencePath, currentFenceCondition(fence), uuid.NewString(), mutations...); err != nil {
+			return fmt.Errorf("delete %s/%v: %w", partitionDir, group, err)
+		}
+		glog.V(1).Infof("purged retired %s/%v past retention", partitionDir, group)
+	}
+	b.retiredReadersMu.Lock()
+	delete(b.retiredReaders, partitionDir)
+	b.retiredReadersMu.Unlock()
+	return nil
 }
 
 func (b *MessageQueueBroker) purgeTopicsPastRetention(ctx context.Context) {
