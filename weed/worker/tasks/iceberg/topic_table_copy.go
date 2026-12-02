@@ -111,6 +111,8 @@ func (h *Handler) copyTopicTable(ctx context.Context, client filer_pb.SeaweedFil
 	if err != nil {
 		return nil, fmt.Errorf("list partitions of %s: %w", t, err)
 	}
+	// what an earlier run committed goes whether or not this one commits
+	defer deleteCoveredLogs(ctx, client, t, meta, partitions, time.Now())
 
 	w := &topicTableWriter{
 		h: h, client: client, t: t, bucket: bucket, dataPath: state.DataPath,
@@ -158,6 +160,26 @@ func (h *Handler) copyTopicTable(ctx context.Context, client filer_pb.SeaweedFil
 	})
 	done = true
 	return result, err
+}
+
+// deleteCoveredLogs deletes the log files of t's partitions that a snapshot
+// of meta at least topictable.LogDeleteGrace older than now holds wholly. A
+// failure is only logged: the next run, or the partition's leader, retries.
+func deleteCoveredLogs(ctx context.Context, client filer_pb.SeaweedFilerClient, t topic.Topic, meta table.Metadata, partitions []topic.Partition, now time.Time) {
+	marks, err := topictable.DeletableOffsets(meta, now)
+	if err != nil {
+		glog.Warningf("mq topic table %s: offsets to delete logs below: %v", t, err)
+		return
+	}
+	for _, p := range partitions {
+		deleted, err := topictable.DeleteCoveredLogFiles(ctx, client, t, p, marks[topictable.PartitionName(t, p)])
+		if err != nil {
+			glog.Warningf("mq topic table %s: delete logs of %s its table holds: %v", t, p, err)
+		}
+		if len(deleted) > 0 {
+			glog.V(1).Infof("mq topic table %s: deleted %d log files of %s its table holds", t, len(deleted), p)
+		}
+	}
 }
 
 type topicTableWriter struct {

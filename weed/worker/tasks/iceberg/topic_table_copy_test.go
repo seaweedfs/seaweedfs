@@ -971,3 +971,35 @@ func TestTopicTableStopsAtATableThatReplacedTheTopics(t *testing.T) {
 		t.Fatalf("the replacement got snapshot %d", snapshot.SnapshotID)
 	}
 }
+
+// A run deletes the log files a commit at least a grace old holds wholly, and
+// never the leader's newest file.
+func TestTopicTableDeletesLogsAGraceOldCommitHolds(t *testing.T) {
+	f := newTopicTableFixture(t, nil)
+	p := partitionOf(gen2, 0, 4096)
+	ts := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	f.fence(p, false)
+	f.writeLog(t, p, ts, entries(0, 5, ts)...)
+	f.writeLog(t, p, ts, entries(5, 9, ts)...)
+	newest := f.writeLog(t, p, ts, entries(9, 12, ts)...)
+	logs := func() (names []string) {
+		for _, entry := range f.fs.listDir(topic.PartitionDir(f.topic, p)) {
+			if _, err := topic.ParseLogFileTime(entry.Name); err == nil {
+				names = append(names, entry.Name)
+			}
+		}
+		return names
+	}
+
+	if result := f.copy(t); !result.committed {
+		t.Fatalf("copy %+v", result)
+	}
+	if got := logs(); len(got) != 3 {
+		t.Fatalf("logs %v after a commit younger than the grace, want all 3", got)
+	}
+	deleteCoveredLogs(context.Background(), f.client, f.topic, f.metadata(t), []topic.Partition{p}, time.Now().Add(topictable.LogDeleteGrace))
+	if got := logs(); !slices.Equal(got, []string{newest}) {
+		t.Fatalf("logs %v a grace after the commit, want only %s", got, newest)
+	}
+	assertEachOffsetOnce(t, f.allRows(t), map[string][]int64{topictable.PartitionName(f.topic, p): offsetsFrom(0, 9)})
+}
