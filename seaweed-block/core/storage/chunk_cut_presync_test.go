@@ -1,8 +1,8 @@
 package storage
 
 import (
+	"context"
 	"path/filepath"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -11,8 +11,10 @@ import (
 // presyncCutAfterFill fills the volume with n writes, then cuts while a
 // writer keeps writing (a loaded cut), under a sync cost model: a store
 // Sync's file sync takes perWrite for every write since the previous one
-// (write-back that grows with what is dirty). It returns the cut's stats.
-func presyncCutAfterFill(t *testing.T, n int, perWrite time.Duration) chunkCutStats {
+// (write-back that grows with what is dirty). With guestEachPass, every
+// pre-barrier pass also waits (bounded) for one guest write, so no pass is
+// clean. It returns the cut's stats.
+func presyncCutAfterFill(t *testing.T, n int, perWrite time.Duration, guestEachPass bool) chunkCutStats {
 	t.Helper()
 	s, _ := newChunkTestStore(t)
 	l := mustAttach(t, s, newFakeChunkRemote(), ctConfig(1)).(*chunkLayerImpl)
@@ -22,6 +24,12 @@ func presyncCutAfterFill(t *testing.T, n int, perWrite time.Duration) chunkCutSt
 	var synced atomic.Uint64 // walMutation at the previous modelled sync
 	synced.Store(s.walMutation.Load())
 	s.testBeforeSyncCache = func() {
+		if guestEachPass && !l.paused {
+			at := s.walMutation.Load()
+			for deadline := time.Now().Add(ctLocalBound); s.walMutation.Load() == at && time.Now().Before(deadline); {
+				time.Sleep(100 * time.Microsecond)
+			}
+		}
 		now := s.walMutation.Load()
 		pending := now - synced.Swap(now)
 		time.Sleep(time.Duration(pending) * perWrite)
@@ -33,10 +41,7 @@ func presyncCutAfterFill(t *testing.T, n int, perWrite time.Duration) chunkCutSt
 		}
 	}
 	stop, done := make(chan struct{}), make(chan struct{})
-	var wg sync.WaitGroup
-	wg.Add(1)
 	go func() { // the guest, writing through the cut
-		defer wg.Done()
 		defer close(done)
 		for i := 0; ; i++ {
 			select {
@@ -52,12 +57,11 @@ func presyncCutAfterFill(t *testing.T, n int, perWrite time.Duration) chunkCutSt
 	}()
 	r, err := l.Cut(ctTimeout(t))
 	close(stop)
-	select {
+	select { // bounded: a writer that never stops fails the test, never hangs it
 	case <-done:
 	case <-time.After(ctLocalBound):
-		t.Error("the writer did not stop")
+		t.Fatal("the writer did not stop")
 	}
-	wg.Wait()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -71,8 +75,8 @@ func presyncCutAfterFill(t *testing.T, n int, perWrite time.Duration) chunkCutSt
 // made during the fill's write-back, which grow with the fill.)
 func TestTheFirstLoadedCutAfterAFillHasAFlatInPauseSync(t *testing.T) {
 	const perWrite = 50 * time.Microsecond
-	small := presyncCutAfterFill(t, 256, perWrite)
-	large := presyncCutAfterFill(t, 4096, perWrite)
+	small := presyncCutAfterFill(t, 256, perWrite, false)
+	large := presyncCutAfterFill(t, 4096, perWrite, false)
 	smallPause, largePause := time.Duration(small.SyncNs), time.Duration(large.SyncNs)
 	t.Logf("fill 256: pre %v (%d passes, tail %d B) in-pause %v; fill 4096: pre %v (%d passes, tail %d B) in-pause %v",
 		time.Duration(small.PreSyncNs), small.PreSyncRounds, small.TailBytes, smallPause,
@@ -93,9 +97,9 @@ func TestTheFirstLoadedCutAfterAFillHasAFlatInPauseSync(t *testing.T) {
 // finding, and the cut proceeds: a cut is never starved.
 func TestAPreBarrierSyncThatCannotReachTheBoundStillCuts(t *testing.T) {
 	saved := preSyncTailBound
-	preSyncTailBound = 0 // every pass leaves some guest writes: never reached
+	preSyncTailBound = 0 // every pass waits for a guest write: never reached
 	t.Cleanup(func() { preSyncTailBound = saved })
-	st := presyncCutAfterFill(t, 64, 20*time.Microsecond)
+	st := presyncCutAfterFill(t, 64, 20*time.Microsecond, true)
 	if st.PreSyncRounds != preSyncMaxRounds || !st.TailOverBound || st.TailBytes == 0 {
 		t.Fatalf("an unreachable bound: %d passes (want %d), over=%v, tail %d B", st.PreSyncRounds, preSyncMaxRounds, st.TailOverBound, st.TailBytes)
 	}
@@ -129,11 +133,16 @@ func TestALoadedCutWhileTheFlusherDrainsHasABoundedTail(t *testing.T) {
 	var synced atomic.Uint64 // store-file bytes at the previous modelled sync
 	synced.Store(s.storeFileDirtiedBytes())
 	extent := func() uint64 { return s.flusher.instr.extentWriteBytes.Load() }
+	var overlapped atomic.Int32 // held passes a flusher cycle reached (and waited in)
 	s.testBeforeSyncCache = func() {
 		if !l.paused { // a pre-barrier pass (this hook runs on the cut's goroutine): a flusher cycle lands in it
-			before := extent()
+			before, waits, held := extent(), s.extentHeldWaits.Load(), s.extentHeld.Load()
 			s.flusher.Notify()
 			for deadline := time.Now().Add(20 * time.Millisecond); extent()-before < 1<<20 && time.Now().Before(deadline); {
+				if held && s.extentHeldWaits.Load() > waits {
+					overlapped.Add(1) // proof: the cycle reached the held pass and was held
+					break
+				}
 				time.Sleep(time.Millisecond)
 			}
 		}
@@ -146,11 +155,9 @@ func TestALoadedCutWhileTheFlusherDrainsHasABoundedTail(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	stop := make(chan struct{})
-	var wg sync.WaitGroup
-	wg.Add(1)
+	stop, done := make(chan struct{}), make(chan struct{})
 	go func() { // the guest, writing through the cut
-		defer wg.Done()
+		defer close(done)
 		for i := 0; ; i++ {
 			select {
 			case <-stop:
@@ -165,19 +172,235 @@ func TestALoadedCutWhileTheFlusherDrainsHasABoundedTail(t *testing.T) {
 	}()
 	r, err := l.Cut(ctTimeout(t))
 	close(stop)
-	wg.Wait()
+	select { // bounded: a writer that never stops fails the test, never hangs it
+	case <-done:
+	case <-time.After(ctLocalBound):
+		t.Fatal("the writer did not stop")
+	}
 	if err != nil {
 		t.Fatal(err)
 	}
 	st := r.Stats
 	t.Logf("pre %v (%d passes) tail %d B over=%v in-pause %v; flusher extent bytes %d",
 		time.Duration(st.PreSyncNs), st.PreSyncRounds, st.TailBytes, st.TailOverBound, time.Duration(st.SyncNs), s.flusher.instr.extentWriteBytes.Load())
-	if s.flusher.instr.extentWriteBytes.Load() == 0 {
-		t.Fatal("setup: the flusher drained nothing during the cut")
-	}
 	if st.TailBytes > preSyncTailBound || st.TailOverBound {
 		t.Fatalf("the tail the pause flushes: %d bytes (bound %d, over=%v)", st.TailBytes, preSyncTailBound, st.TailOverBound)
 	}
+	if overlapped.Load() == 0 {
+		t.Fatal("setup: no flusher cycle reached the held last pass")
+	}
 	// The tail is what the checkers judge; the in-pause sync time is logged
 	// (it also carries the host's real fsync, which can spike on a busy host).
+}
+
+// hardMarkStore is a v3 store with a small WAL, a chunk layer attached and
+// seeded, and a running background flusher: a few dozen writes reach the WAL
+// hard mark whenever the flusher cannot drain.
+func hardMarkStore(t *testing.T) (*WALStore, *chunkLayerImpl) {
+	t.Helper()
+	s, err := createMappedWALStoreV3ForTest(filepath.Join(t.TempDir(), "volume"), ctNumBlocks, ctBlockSize, 256*1024, WModeStrict, ctChunkBlocks)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.DisableAutoFlushForRecoveryTest()
+	t.Cleanup(func() { closeBounded(t, s) })
+	cfg := ctConfig(1)
+	cfg.Bitmap = nil
+	cfg.BarrierBound = 0
+	l := mustAttach(t, s, newFakeChunkRemote(), cfg).(*chunkLayerImpl)
+	if _, err := l.Cut(ctTimeout(t)); err != nil { // the seed and an empty set
+		t.Fatal(err)
+	}
+	s.flusher = newFlusher(s, flusherConfig{})
+	started := make(chan struct{})
+	go s.flusher.runWithStartSignal(started)
+	<-started
+	for i := 0; i < ctNumBlocks; i++ { // the fill, drained by the flusher
+		if _, err := s.Write(uint32(i), makeBlock(ctBlockSize, byte(i))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return s, l
+}
+
+// writeToTheHardMark starts a guest writing 256 blocks (more than the WAL
+// holds) and waits, bounded, until one of its writes waits at the
+// hard mark. The returned channel yields the writer's first error (nil when
+// every write was admitted).
+func writeToTheHardMark(t *testing.T, s *WALStore) <-chan error {
+	t.Helper()
+	res := make(chan error, 1)
+	go func() {
+		for i := 0; i < 256; i++ {
+			if _, err := s.Write(uint32(i%ctNumBlocks), makeBlock(ctBlockSize, byte(i))); err != nil {
+				res <- err
+				return
+			}
+		}
+		res <- nil
+	}()
+	for deadline := time.Now().Add(ctLocalBound); !s.writerAtHardMark(); time.Sleep(time.Millisecond) {
+		select {
+		case err := <-res:
+			t.Fatalf("setup: the writer ended (%v) before a write reached the WAL hard mark", err)
+		default:
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("setup: no write reached the WAL hard mark")
+		}
+	}
+	return res
+}
+
+// A guest write waiting at the WAL hard mark while a cut holds the flusher's
+// extent writes: the barrier gives the hold up rather than wait for that
+// writer's read lock, so no write is refused for WAL space, the cut
+// completes, and its tail is reported over the bound with the hard mark as
+// the cause. (A barrier that simply waited for its lock waited for the
+// writer, which waited for the held flusher: the write failed with
+// wal_reclaim_stalled at the admission budget.) The flusher's own yield to
+// the hard mark is switched off here, so only the barrier can break it.
+func TestALoadedCutGivesItsHoldUpToAWriterAtTheHardMark(t *testing.T) {
+	if !inBoundedChild(t) {
+		if err := runBoundedChild(t.Name(), boundedChildBound); err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
+	s, l := hardMarkStore(t)
+	s.testHoldIgnoresHardMark = true
+	var writer <-chan error
+	l.testBeforeBarrierLockHook = func() { // the hold is on; the barrier is next
+		l.testBeforeBarrierLockHook = nil
+		writer = writeToTheHardMark(t, s)
+	}
+	r, err := l.Cut(ctTimeout(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case werr := <-writer:
+		if werr != nil {
+			t.Fatalf("a guest write was refused while the cut held the flusher: %v", werr)
+		}
+	case <-time.After(ctLocalBound):
+		t.Fatal("the guest writer did not finish")
+	}
+	st := r.Stats
+	t.Logf("tail %d B over=%v cause=%q lock wait %v", st.TailBytes, st.TailOverBound, st.TailCause, time.Duration(st.LockWaitNs))
+	if !st.TailOverBound || st.TailCause != "writer_at_hard_mark" {
+		t.Fatalf("the finding: over=%v cause=%q, want the hard mark", st.TailOverBound, st.TailCause)
+	}
+}
+
+// The same writer reaching the hard mark during the held last pass, before
+// the barrier: the held flusher lets its extent writes through, so the write
+// is admitted while the pass is still running. (A flusher that stayed held
+// left that writer to the admission budget: wal_reclaim_stalled.)
+func TestAHeldFlusherWritesThroughForAWriterAtTheHardMark(t *testing.T) {
+	if !inBoundedChild(t) {
+		if err := runBoundedChild(t.Name(), boundedChildBound); err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
+	s, l := hardMarkStore(t)
+	var werr error
+	var ran atomic.Bool
+	s.testBeforeSyncCache = func() {
+		if l.paused || !s.extentHeld.Load() || ran.Swap(true) {
+			return
+		}
+		// The held last pass (on the cut's goroutine): it waits for the writer.
+		werr = <-writeToTheHardMark(t, s)
+	}
+	t.Cleanup(func() { s.testBeforeSyncCache = nil })
+	if _, err := l.Cut(ctTimeout(t)); err != nil {
+		t.Fatal(err)
+	}
+	if !ran.Load() {
+		t.Fatal("setup: no held pass ran")
+	}
+	if werr != nil {
+		t.Fatalf("a guest write was refused while the cut held the flusher: %v", werr)
+	}
+}
+
+// The hold is serialized with extent-write admission: an extent write the
+// flusher was admitted to before the hold is finished (and counted) before
+// holdExtentWrites returns, so the last pass's baseline cannot miss it; one
+// asked for after the hold waits until the release. (A check-only hold
+// returned at once, with that write still to land in the held pass.)
+func TestAHoldWaitsForAnAdmittedExtentWriteAndHoldsNewOnes(t *testing.T) {
+	s, _ := newChunkTestStore(t)
+	stop := make(chan struct{})
+	defer close(stop)
+	admitted := s.admitExtentWrite(stop) // the flusher, admitted and mid-write
+	held := make(chan func(), 1)
+	go func() { held <- s.holdExtentWrites() }()
+	select {
+	case <-held:
+		t.Fatal("the hold returned while an admitted extent write was still in flight")
+	case <-time.After(20 * time.Millisecond):
+	}
+	admitted()
+	var release func()
+	select {
+	case release = <-held:
+	case <-time.After(ctLocalBound):
+		t.Fatal("the hold did not return after the admitted write finished")
+	}
+	next := make(chan struct{})
+	go func() { s.admitExtentWrite(stop)(); close(next) }()
+	select {
+	case <-next:
+		t.Fatal("an extent write was admitted while the hold was on")
+	case <-time.After(20 * time.Millisecond):
+	}
+	release()
+	select {
+	case <-next:
+	case <-time.After(ctLocalBound):
+		t.Fatal("the held extent write did not resume after the release")
+	}
+	release() // idempotent
+}
+
+// A cut that fails after the hold is on (its context ends during the held
+// last pass) releases the hold on its way out: the flusher drains again.
+func TestACutThatFailsInItsHeldPassReleasesTheFlusher(t *testing.T) {
+	if !inBoundedChild(t) {
+		if err := runBoundedChild(t.Name(), boundedChildBound); err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
+	s, l := hardMarkStore(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	s.testBeforeSyncCache = func() {
+		if !l.paused && s.extentHeld.Load() {
+			cancel()
+		}
+	}
+	t.Cleanup(func() { s.testBeforeSyncCache = nil })
+	if _, err := s.Write(0, makeBlock(ctBlockSize, 0x5a)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := l.Cut(ctx); err == nil {
+		t.Fatal("setup: the cut did not fail")
+	}
+	if s.extentHeld.Load() {
+		t.Fatal("the failed cut left the flusher's extent writes held")
+	}
+	before := s.flusher.instr.extentWriteBytes.Load()
+	if _, err := s.Write(1, makeBlock(ctBlockSize, 0x5b)); err != nil {
+		t.Fatal(err)
+	}
+	for deadline := time.Now().Add(ctLocalBound); s.flusher.instr.extentWriteBytes.Load() == before; time.Sleep(time.Millisecond) {
+		s.flusher.Notify()
+		if time.Now().After(deadline) {
+			t.Fatal("the flusher wrote no extent after the failed cut")
+		}
+	}
 }

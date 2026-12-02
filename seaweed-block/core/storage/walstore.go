@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -168,11 +169,21 @@ type WALStore struct {
 	// testBeforeFileSync, when set, runs in syncFile just before fileSyncMu
 	// is taken. Tests only.
 	testBeforeFileSync   func()
-	testBeforeSyncCache  func()                        // before a store Sync's file sync (syncWithPhases); tests only
-	extentHold           atomic.Pointer[chan struct{}] // a cut's hold on new flusher extent writes (holdExtentWrites)
-	testBeforeFenceWrite func() error                  // before each fence slice's zero writes (an error fails the write); tests only
-	testBeforeFenceFsync func() error                  // before each fence slice's fsync (an error fails the fsync); tests only
-	testAfterFenceFsync  func()                        // after each fence slice's fsync returns; tests only
+	testBeforeSyncCache  func()       // before a store Sync's file sync (syncWithPhases); tests only
+	testBeforeFenceWrite func() error // before each fence slice's zero writes (an error fails the write); tests only
+	testBeforeFenceFsync func() error // before each fence slice's fsync (an error fails the fsync); tests only
+	testAfterFenceFsync  func()       // after each fence slice's fsync returns; tests only
+
+	// A cut's hold on new flusher extent writes (holdExtentWrites): extentGate
+	// serializes the hold with extent-write admission, extentHeld says it is
+	// on, extentHoldWake is closed when it is released.
+	extentGate      sync.RWMutex
+	extentHeld      atomic.Bool
+	extentHoldWake  atomic.Pointer[chan struct{}]
+	extentHeldWaits atomic.Uint64 // extent writes that waited for a hold
+	// testHoldIgnoresHardMark keeps held extent writes held at the hard mark
+	// (only the barrier gives the hold up); false in production.
+	testHoldIgnoresHardMark bool
 	// Generations cover completed append attempts and recovery publication.
 	walMutation     atomic.Uint64
 	durableMutation atomic.Uint64
@@ -1251,19 +1262,71 @@ var _ LogicalStorage = (*WALStore)(nil)
 func (s *WALStore) WALSyncCount() uint64 { return s.walSyncCalls.Load() }
 
 // holdExtentWrites holds the flusher's new extent writes until the returned
-// release (idempotent): a cut's last pre-barrier pass and its pause then
-// flush only the guest's WAL tail. The flusher waits before an extent write,
-// holding no store lock, and stops waiting when it is stopped.
+// release (idempotent). It returns only after every extent write already
+// admitted has finished and been counted, so a baseline taken after it does
+// not miss one. A writer blocked at the WAL hard mark lets the flusher write
+// through the hold (writerAtHardMark): a held flusher never stalls the guest.
 func (s *WALStore) holdExtentWrites() (release func()) {
 	ch := make(chan struct{})
-	s.extentHold.Store(&ch)
+	s.extentGate.Lock()
+	s.extentHoldWake.Store(&ch)
+	s.extentHeld.Store(true)
+	s.extentGate.Unlock()
 	var once sync.Once
 	return func() {
 		once.Do(func() {
-			s.extentHold.CompareAndSwap(&ch, nil)
+			s.extentHeld.Store(false)
 			close(ch)
 		})
 	}
+}
+
+// admitExtentWrite admits one flusher extent write: while a cut holds them it
+// waits (holding no store lock), unless a writer is blocked at the WAL hard
+// mark or the flusher is stopping. The returned done is called once the write
+// has finished and been counted.
+func (s *WALStore) admitExtentWrite(stop <-chan struct{}) (done func()) {
+	for {
+		s.extentGate.RLock()
+		if !s.extentHeld.Load() || (s.writerAtHardMark() && !s.testHoldIgnoresHardMark) {
+			return s.extentGate.RUnlock
+		}
+		wake := s.extentHoldWake.Load()
+		s.extentGate.RUnlock()
+		s.extentHeldWaits.Add(1)
+		select {
+		case <-*wake:
+		case <-stop:
+			return func() {}
+		case <-time.After(time.Millisecond): // re-check the hard mark
+		}
+	}
+}
+
+// tryCaptureLockWhileHeld tries for captureMu's write side for at most
+// bound, without ever waiting on a reader: it returns "" holding the lock, or,
+// not holding it, why it gave up: "writer_at_hard_mark" once a guest write
+// waits at the WAL hard mark, "barrier_busy" when the bound passes.
+func (s *WALStore) tryCaptureLockWhileHeld(bound time.Duration) string {
+	deadline := time.Now().Add(bound)
+	for {
+		if s.writerAtHardMark() {
+			return "writer_at_hard_mark"
+		}
+		if s.captureMu.TryLock() { // no reader left, so none parked in admission
+			return ""
+		}
+		if !time.Now().Before(deadline) {
+			return "barrier_busy"
+		}
+		runtime.Gosched()
+	}
+}
+
+// writerAtHardMark reports a guest write waiting for WAL space at the hard
+// mark (admission's latest sample).
+func (s *WALStore) writerAtHardMark() bool {
+	return s.admission != nil && s.admission.hardBlocked.Load()
 }
 
 // storeFileDirtiedBytes counts the bytes written into the store file in this

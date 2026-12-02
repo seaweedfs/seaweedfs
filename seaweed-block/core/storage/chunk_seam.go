@@ -439,9 +439,13 @@ type chunkCutStats struct {
 	// dirtied from the start of the last pre-barrier sync pass (the one run
 	// with the flusher's extent writes held) to the barrier lock: what the
 	// pause's own sync has to flush. TailOverBound is set when it is above the
-	// bound (a finding; the cut proceeds).
+	// bound, or when the hold was given up before the barrier (a finding; the
+	// cut proceeds). TailCause says which: "tail", "writer_at_hard_mark" (a
+	// guest write waited for WAL space, so the flusher was let through) or
+	// "barrier_busy" (the barrier lock was not free within its short try).
 	TailBytes     uint64
 	TailOverBound bool
+	TailCause     string
 	// Disjoint non-payload intervals within barrier-to-settlement fixed cost.
 	CandidateNs      int64
 	WindowSetupNs    int64

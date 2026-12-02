@@ -1532,6 +1532,12 @@ func (l *chunkLayerImpl) recordCapturedEqualMarks(captured []capturedChunk, vers
 // preSyncTailBound is a variable only so a test can force the bounded path.
 var preSyncTailBound uint64 = 1 << 20
 
+// barrierHoldTry bounds how long the barrier tries for its lock while the
+// flusher's extent writes are held. Past it, or as soon as a guest write
+// waits at the WAL hard mark, the hold is released before the barrier waits:
+// the hold is never a wait edge the barrier depends on.
+var barrierHoldTry = 5 * time.Millisecond
+
 const preSyncMaxRounds = 6
 
 func (l *chunkLayerImpl) captureLocked(ctx context.Context, detach bool) (res chunkCutResult, err error) {
@@ -1726,6 +1732,10 @@ func (l *chunkLayerImpl) captureLocked(ctx context.Context, detach bool) (res ch
 			break
 		}
 	}
+	if cause := context.Cause(ctx); cause != nil { // ended during an unheld pass
+		st.PreSyncNs = time.Since(preSync).Nanoseconds()
+		return chunkCutResult{}, cause
+	}
 	// The last pass runs with the flusher's extent writes held until the
 	// barrier is released: the pause then flushes the guest's WAL tail since
 	// this pass began, never a drain burst. The hold lasts one pass and the
@@ -1775,11 +1785,21 @@ func (l *chunkLayerImpl) captureLocked(ctx context.Context, detach bool) (res ch
 	if hook := l.testBeforeBarrierLockHook; hook != nil {
 		hook()
 	}
-	l.s.captureMu.Lock()
+	// A writer holding captureMu.RLock may be parked in WAL admission waiting
+	// for the flusher, which the hold stops: so the barrier only tries for its
+	// lock while the hold is on, and gives the hold up first otherwise.
+	if cause := l.s.tryCaptureLockWhileHeld(barrierHoldTry); cause != "" {
+		releaseExtentHold()
+		l.s.captureMu.Lock()
+		st.TailCause = cause
+	}
 	// The pause's sync flushes everything dirtied since the last pre-barrier
 	// pass started: that is the tail judged against the bound.
 	st.TailBytes = l.s.storeFileDirtiedBytes() - lastPass
-	st.TailOverBound = st.TailBytes > preSyncTailBound // a finding: the cut proceeds anyway
+	if st.TailCause == "" && st.TailBytes > preSyncTailBound {
+		st.TailCause = "tail"
+	}
+	st.TailOverBound = st.TailCause != "" // a finding: the cut proceeds anyway
 	l.paused, l.pauseOps = true, 0
 	defer func() { st.PauseCandidateOps = l.pauseOps }()
 	barrier := time.Now()
