@@ -16,7 +16,7 @@ var (
 type walWriteHoldKey struct{}
 
 // A command owns this state across its sequential store batches. Only the
-// command's write goroutine observes progress or finishes the lease.
+// command's write goroutine observes progress or finishes the observations.
 type walWriteHold struct {
 	waiting     bool
 	waitStarted time.Time
@@ -29,14 +29,13 @@ type walWriteHold struct {
 	window      walHoldWindow
 	progress    ReclaimProgress
 	started     bool
-	owned       bool
 	finished    bool
 }
 
 // WithWALWriteHold preserves caller cancellation/deadlines and one command
 // identity across adapter batches. The caller must FinishWALWriteHold after
-// its final store call, including an error return. Cancel never releases an
-// in-flight append's ticket; finish happens only once that append has returned.
+// the byte command, including an error return. Each store append owns and
+// releases its own ticket synchronously; cancellation cannot release it early.
 func WithWALWriteHold(ctx context.Context, s *WALStore, arrival time.Time, maxHold time.Duration, final bool) (context.Context, context.CancelFunc) {
 	if h, _ := ctx.Value(walWriteHoldKey{}).(*walWriteHold); h != nil {
 		return ctx, func() {}
@@ -72,31 +71,8 @@ func admissionHold(ctx context.Context, a *walAdmission) *walWriteHold {
 	return nil
 }
 
-// BeginWALWriteHold takes the command ticket before adapter LBA locks. This
-// prevents a younger command waiting for the ticket from holding a block lock
-// that the oldest command needs in a later batch.
-func BeginWALWriteHold(ctx context.Context) error {
-	h, _ := ctx.Value(walWriteHoldKey{}).(*walWriteHold)
-	if h == nil || h.owned {
-		return nil
-	}
-	s := h.store
-	if s.v3 != nil && s.v3.layoutFresh.Load() {
-		return ErrLayoutFresh
-	}
-	if s.admission == nil {
-		return nil
-	}
-	deadline := s.writeAdmissionDeadline(ctx)
-	wait := time.Duration(0)
-	if !deadline.IsZero() {
-		wait = time.Until(deadline)
-	}
-	return s.admission.acquireContext(ctx, wait, s.writePressureSample(ctx, deadline))
-}
-
-// FinishWALWriteHold relinquishes capacity ownership after the complete byte
-// command, not after each store batch or from an asynchronous cancellation.
+// FinishWALWriteHold records a complete byte command's pressure observations.
+// Each store call has already released its admission ticket before returning.
 func FinishWALWriteHold(ctx context.Context, outcome error) {
 	h, _ := ctx.Value(walWriteHoldKey{}).(*walWriteHold)
 	if h == nil || h.finished {
@@ -131,10 +107,6 @@ func FinishWALWriteHold(ctx context.Context, outcome error) {
 		}
 		p := h.store.ReclaimProgress()
 		log.Printf("storage: WAL write hold reason=%q held_ns=%d reclaimed_bytes=%d extent_bytes=%d phase=%s error=%q", reason, h.waitNanos, p.ReclaimedBytes, p.ExtentBytes, p.Phase, detail)
-	}
-	if h.owned {
-		h.store.admission.Release()
-		h.owned = false
 	}
 }
 
@@ -193,11 +165,4 @@ func (h *walWriteHold) check() error {
 		}
 	}
 	return nil
-}
-
-func (s *WALStore) releaseWriteAdmission(ctx context.Context) {
-	if h := holdFor(ctx, s); h != nil {
-		return
-	}
-	s.admission.Release()
 }

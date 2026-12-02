@@ -278,7 +278,9 @@ func (h *SCSIHandler) doRead(ctx context.Context, lba uint64, transferLen uint32
 }
 
 func (h *SCSIHandler) doWrite(ctx context.Context, lba uint64, transferLen uint32, dataOut []byte) SCSIResult {
-	ctx, cancel := frontend.WithBackendWriteBudget(ctx, time.Time{}, h.backend)
+	// The serial session must return to its reader before the initiator NOP window.
+	// Extended WAL holds require concurrent per-command session handling.
+	ctx, cancel := frontend.WithLegacyWriteBudget(ctx, time.Time{})
 	defer cancel()
 	// G5-5 instrumentation: log every SCSI WRITE arrival at the
 	// handler. If this line doesn't fire when the kernel initiator

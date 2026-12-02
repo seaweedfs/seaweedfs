@@ -215,11 +215,12 @@ type StorageBackend struct {
 	// seed) together with rebasing the observer, against installing an
 	// observer together with its rebase: whichever runs second sees the
 	// other's result. Lock order: observerMu, then mu.
-	observerMu    sync.Mutex
-	observer      WriteObserver // optional; nil = no replication fan-out
-	writeAck      WriteAckPolicy
-	profile       writeProfile
-	lbaWriteLocks [256]sync.Mutex
+	observerMu        sync.Mutex
+	observer          WriteObserver // optional; nil = no replication fan-out
+	writeAck          WriteAckPolicy
+	profile           writeProfile
+	lbaWriteLocks     [256]sync.Mutex
+	testBeforeRMWRead func()
 }
 
 // NewStorageBackend constructs a backend. Starts NON-operational
@@ -847,12 +848,6 @@ func (b *StorageBackend) Write(ctx context.Context, offset int64, p []byte) (wri
 	if ctx.Err() != nil {
 		return 0, b.attachReadyTimeout(ctx.Err())
 	}
-	if err := storage.BeginWALWriteHold(ctx); err != nil {
-		if errors.Is(err, storage.ErrWALPressureTimeout) {
-			return 0, fmt.Errorf("%w: %w", frontend.ErrBackendBusy, err)
-		}
-		return 0, err
-	}
 	b.profile.recordBackendWriteRequest(len(p))
 	start := time.Now()
 	n, err := b.writeBytes(ctx, offset, p)
@@ -1129,6 +1124,9 @@ func (b *StorageBackend) writeBytes(ctx context.Context, offset int64, p []byte)
 			block = buf[:chunkLen]
 		} else {
 			// Partial-block: RMW.
+			if b.testBeforeRMWRead != nil {
+				b.testBeforeRMWRead()
+			}
 			existing, err := b.readStorageBlock(ctx, lba)
 			if err != nil {
 				writeLock.Unlock()

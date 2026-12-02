@@ -69,7 +69,7 @@ func TestWALHoldBudgetSurvivesNestedNVMeDispatch(t *testing.T) {
 	})
 }
 
-func TestWALHoldTicketSpansBackendBatchesBeforeLBALocks(t *testing.T) {
+func TestWALHoldReleasesAdmissionBeforeObserverAck(t *testing.T) {
 	b := holdCommandBackend(t)
 	synctest.Test(t, func(t *testing.T) {
 		paused, resume := make(chan struct{}), make(chan struct{})
@@ -83,12 +83,15 @@ func TestWALHoldTicketSpansBackendBatchesBeforeLBALocks(t *testing.T) {
 		doneA, doneB := make(chan error, 1), make(chan error, 1)
 		go func() { _, err := b.Write(context.Background(), 0, bytes.Repeat([]byte{1}, 128*4096)); doneA <- err }()
 		<-paused
-		go func() { _, err := b.Write(context.Background(), 64*4096, bytes.Repeat([]byte{2}, 4096)); doneB <- err }()
+		go func() { _, err := b.Write(context.Background(), 192*4096, bytes.Repeat([]byte{2}, 4096)); doneB <- err }()
 		synctest.Wait()
 		select {
 		case err := <-doneB:
-			t.Fatalf("younger command crossed oldest batch lease: %v", err)
+			if err != nil {
+				t.Fatal(err)
+			}
 		default:
+			t.Fatal("unrelated append blocked behind replica acknowledgement")
 		}
 		time.Sleep(6 * time.Second) // an observer delay is not WAL-pressure inactivity
 		if st := b.storage.(*storage.WALStore).WALHoldStatus(); st.Degraded {
@@ -99,12 +102,38 @@ func TestWALHoldTicketSpansBackendBatchesBeforeLBALocks(t *testing.T) {
 		if err := <-doneA; err != nil {
 			t.Fatal(err)
 		}
-		if err := <-doneB; err != nil {
-			t.Fatal(err)
-		}
 		got := make([]byte, 4096)
-		if _, err := b.Read(context.Background(), 64*4096, got); err != nil || !bytes.Equal(got, bytes.Repeat([]byte{2}, 4096)) {
+		if _, err := b.Read(context.Background(), 192*4096, got); err != nil || !bytes.Equal(got, bytes.Repeat([]byte{2}, 4096)) {
 			t.Fatalf("younger bytes were overwritten: %v", err)
+		}
+	})
+}
+
+func TestWALHoldDoesNotOwnAdmissionWhileWaitingForRMW(t *testing.T) {
+	b := holdCommandBackend(t)
+	synctest.Test(t, func(t *testing.T) {
+		paused, resume := make(chan struct{}), make(chan struct{})
+		var once sync.Once
+		release := func() { once.Do(func() { close(resume) }) }
+		defer func() { release(); synctest.Wait() }()
+		b.testBeforeRMWRead = func() { close(paused); <-resume }
+		doneA, doneB := make(chan error, 1), make(chan error, 1)
+		go func() { _, err := b.Write(context.Background(), 1, []byte{7}); doneA <- err }()
+		<-paused
+		go func() { _, err := b.Write(context.Background(), 4096, bytes.Repeat([]byte{9}, 4096)); doneB <- err }()
+		synctest.Wait()
+		select {
+		case err := <-doneB:
+			if err != nil {
+				t.Fatal(err)
+			}
+		default:
+			t.Fatal("unrelated append blocked behind RMW read")
+		}
+		release()
+		synctest.Wait()
+		if err := <-doneA; err != nil {
+			t.Fatal(err)
 		}
 	})
 }

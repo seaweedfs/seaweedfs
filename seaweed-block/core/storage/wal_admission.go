@@ -125,21 +125,15 @@ func (a *walAdmission) acquireContext(ctx context.Context, timeout time.Duration
 		deadline = time.NewTimer(timeout)
 		defer deadline.Stop()
 	}
-	borrowed := hold != nil && hold.owned
-	var ticket *walAdmissionTicket
-	if !borrowed {
-		ticket = a.enqueueTicket()
-	}
-	granted := borrowed
+	ticket := a.enqueueTicket()
+	granted := false
 	defer func() {
-		if !granted && ticket != nil {
+		if !granted {
 			a.removeTicket(ticket)
 		}
 	}()
-	if !borrowed {
-		if err := a.waitForTicket(ctx, deadline, ticket, contextual); err != nil {
-			return err
-		}
+	if err := a.waitForTicket(ctx, deadline, ticket, contextual); err != nil {
+		return err
 	}
 
 	pressure, err := sample()
@@ -214,16 +208,10 @@ func (a *walAdmission) acquireContext(ctx context.Context, timeout time.Duration
 		}
 	}
 
-	if borrowed {
-		return nil
-	}
 	// Acquire semaphore slot using the same deadline.
 	select {
 	case a.sem <- struct{}{}:
 		granted = true
-		if hold != nil {
-			hold.owned = true
-		}
 		return nil
 	default:
 	}
@@ -233,9 +221,6 @@ func (a *walAdmission) acquireContext(ctx context.Context, timeout time.Duration
 		select {
 		case a.sem <- struct{}{}:
 			granted = true
-			if hold != nil {
-				hold.owned = true
-			}
 			return nil
 		case <-ctx.Done():
 			if err := a.terminalFault(); err != nil {

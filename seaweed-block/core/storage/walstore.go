@@ -542,7 +542,7 @@ func (s *WALStore) WriteContext(ctx context.Context, lba uint32, data []byte) (u
 		if err := s.admission.acquireContext(ctx, wait, s.writePressureSample(ctx, deadline)); err != nil {
 			return 0, fmt.Errorf("storage: WAL admission: %w", err)
 		}
-		defer s.releaseWriteAdmission(ctx)
+		defer s.admission.Release()
 	}
 	if h := s.testAfterAdmit; h != nil {
 		h()
@@ -646,7 +646,7 @@ func (s *WALStore) WriteBatchContext(ctx context.Context, startLBA uint32, block
 		if err := s.admission.acquireContext(ctx, wait, s.writePressureSample(ctx, deadline)); err != nil {
 			return nil, fmt.Errorf("storage: WAL admission: %w", err)
 		}
-		defer s.releaseWriteAdmission(ctx)
+		defer s.admission.Release()
 	}
 	if h := s.testAfterAdmit; h != nil {
 		h()
