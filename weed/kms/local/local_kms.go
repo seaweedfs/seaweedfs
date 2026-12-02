@@ -45,6 +45,10 @@ type LocalKey struct {
 
 const localARNPrefix = "arn:aws:kms:local:000000000000:"
 
+// awsS3KeyAlias names the key a request that names no key gets when keys are configured, as
+// AWS answers those with its aws/s3 managed key.
+const awsS3KeyAlias = "alias/aws/s3"
+
 func keyARN(keyID string) string {
 	return localARNPrefix + "key/" + keyID
 }
@@ -144,8 +148,8 @@ func (p *LocalKMSProvider) loadConfig(config util.Configuration) (err error) {
 		return fmt.Errorf("enableOnDemandCreate can't be combined with keys: a mistyped key ID would get a key that's lost on restart, with every object it encrypted")
 	}
 
-	if configured > 0 {
-		glog.Warningf("Local KMS: keys are configured, so requests that name no key fail, including S3 writes to a bucket whose default encryption names no key")
+	if configured > 0 && p.keys[awsS3KeyAlias] == nil {
+		glog.Warningf("Local KMS: no configured key has the alias aws/s3, so requests that name no key fail, including S3 writes to a bucket whose default encryption names no key")
 	}
 
 	glog.V(2).Infof("Local KMS: %d configured keys, enableOnDemandCreate = %v", configured, p.enableOnDemandCreate)
@@ -513,9 +517,12 @@ func (p *LocalKMSProvider) getKey(keyIdentifier string) (*LocalKey, error) {
 		return key, nil
 	}
 
-	// Try with default key if no identifier provided
-	if keyIdentifier == "" && p.defaultKeyID != "" {
-		if key, exists := p.keys[p.defaultKeyID]; exists {
+	if keyIdentifier == "" {
+		defaultKeyID := p.defaultKeyID
+		if defaultKeyID == "" {
+			defaultKeyID = awsS3KeyAlias
+		}
+		if key, exists := p.keys[defaultKeyID]; exists {
 			p.mu.RUnlock()
 			return key, nil
 		}

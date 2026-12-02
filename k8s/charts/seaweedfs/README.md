@@ -388,7 +388,8 @@ filer:
 - Every reload also re-creates the KMS providers configured in the identities file. The
   `local` provider reads its `keys` list again, so objects encrypted under those keys stay
   readable. The keys it generates in memory are lost on a reload, as on a restart, so list
-  every key that protects objects you need to keep.
+  every key that protects objects you need to keep, and give the alias `aws/s3` to the one
+  that should serve requests naming no key.
 - The pod shares its process namespace (see [Sharing the process namespace](#sharing-the-process-namespace)),
   so the sidecar can see SeaweedFS. It uses the component's image and container security
   context, because it must run as the same user as SeaweedFS to signal it. If it can't

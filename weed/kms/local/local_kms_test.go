@@ -227,6 +227,21 @@ func TestConfiguredKeysLeaveNoGeneratedFallback(t *testing.T) {
 	}
 }
 
+func TestConfiguredAWSS3AliasServesRequestsNamingNoKey(t *testing.T) {
+	cfg := `{"keys": [{"key_id": "a", "key_material": "KEY_A"}, {"key_id": "b", "key_material": "KEY_B", "aliases": ["aws/s3"]}]}`
+	p := newProvider(t, jsonConfig(t, cfg))
+
+	for _, keyID := range []string{"", "alias/aws/s3"} {
+		resp := wrap(t, p, keyID)
+		if resp.KeyID != "b" {
+			t.Errorf("GenerateDataKey(%q) wrapped by %q, want b", keyID, resp.KeyID)
+		}
+		if got := unwrap(t, newProvider(t, jsonConfig(t, cfg)), resp); !bytes.Equal(got, resp.Plaintext) {
+			t.Errorf("GenerateDataKey(%q): a new provider from the same config unwrapped a different data key", keyID)
+		}
+	}
+}
+
 func TestInvalidKeyConfig(t *testing.T) {
 	short := base64.StdEncoding.EncodeToString(make([]byte, 16))
 	cases := map[string]string{
