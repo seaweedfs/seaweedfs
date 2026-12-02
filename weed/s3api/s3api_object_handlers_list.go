@@ -708,15 +708,16 @@ func (s3a *S3ApiServer) listFilerEntries(ctx context.Context, req listObjectsReq
 				}
 				dirName, entryName, _ := entryUrlEncode(fullDir, latest.Name, encodingTypeUrl)
 				newEntry := newListEntry(s3a, latest, "", dirName, entryName, bucketPrefix, fetchOwner, false, false)
-				insertAt := sort.Search(len(contents), func(j int) bool { return contents[j].Key > newEntry.Key })
-				contents = append(contents, ListEntry{})
-				copy(contents[insertAt+1:], contents[insertAt:])
-				contents[insertAt] = newEntry
+				contents = append(contents, newEntry)
 				added++
 			}
 			if added == 0 && !strings.HasSuffix(walkMarker, s3_constants.VersionsFolder) {
 				return walkMarker, nil
 			}
+			// Encoded keys do not sort like raw ones ("a%20b-1/x" before "a+b").
+			sort.SliceStable(contents, func(i, j int) bool {
+				return listEntryRawKey(contents[i].Key, encodingTypeUrl) < listEntryRawKey(contents[j].Key, encodingTypeUrl)
+			})
 			for ; added > 0; added-- {
 				if _, isPrefix, index := lastItem(); isPrefix {
 					commonPrefixes = append(commonPrefixes[:index], commonPrefixes[index+1:]...)
