@@ -616,6 +616,16 @@ func (hms *HybridMessageScanner) isRow(logEntry *filer_pb.LogEntry) bool {
 	return !logstore.IsControlEntry(logEntry) && (len(logEntry.Data) > 0 || hms.isSchemaless())
 }
 
+// countRows is how many of entries a query reads as rows.
+func (hms *HybridMessageScanner) countRows(entries []*filer_pb.LogEntry) (rows int64) {
+	for _, entry := range entries {
+		if hms.isRow(entry) {
+			rows++
+		}
+	}
+	return rows
+}
+
 // isSchemaless checks if the scanner is configured for a schema-less topic
 // Schema-less topics only have system fields: _ts_ns, _key, and _value
 func (hms *HybridMessageScanner) isSchemaless() bool {

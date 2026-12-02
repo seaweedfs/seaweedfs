@@ -67,5 +67,9 @@ func TestScanSkipsWhatCompactionSkips(t *testing.T) {
 		if !slices.Equal(rows, tc.want) {
 			t.Errorf("%s: counted rows at %v, want %v", tc.name, rows, tc.want)
 		}
+		// COUNT(*) adds the broker's unflushed entries by the same rule
+		if got := hms.countRows(entries); got != int64(len(tc.want)) {
+			t.Errorf("%s: %d unflushed rows counted, the scan reads %d", tc.name, got, len(tc.want))
+		}
 	}
 }

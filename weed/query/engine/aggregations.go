@@ -174,11 +174,7 @@ func (opt *FastPathOptimizer) CollectDataSourcesWithTimeFilter(ctx context.Conte
 				if hybridScanner.brokerClient != nil {
 					entries, err := hybridScanner.brokerClient.GetUnflushedMessages(ctx, hybridScanner.topic.Namespace, hybridScanner.topic.Name, partition, 0)
 					if err == nil {
-						for _, entry := range entries {
-							if hybridScanner.isRow(entry) {
-								dataSources.BrokerUnflushedCount++
-							}
-						}
+						dataSources.BrokerUnflushedCount += hybridScanner.countRows(entries)
 						if isDebugMode(ctx) {
 							fmt.Printf("  Found %d unflushed broker messages\n", len(entries))
 						}
