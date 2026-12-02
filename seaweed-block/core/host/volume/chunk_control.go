@@ -268,6 +268,11 @@ func (s *StatusServer) chunkMux() http.Handler {
 // cut slot is held (retryable).
 const codeHostSlotBusy = "host_slot_busy"
 
+// codeInProgress: the upgrade compare pass after a v1.0 store's upgrade has
+// not ended; the request is repeated later (the message carries the pass's
+// progress; status reports it as Chunk.Stats.UpgradePass).
+const codeInProgress = "in_progress"
+
 func writeChunkJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
@@ -302,7 +307,10 @@ func writeChunkFailure(w http.ResponseWriter, err error) {
 // a refused capture reports why it was refused.
 func chunkErrorCode(err error) (int, string, bool) {
 	var ce *chunkstore.CatalogError
+	var pass *storage.ErrUpgradePassInProgress
 	switch {
+	case errors.As(err, &pass):
+		return http.StatusConflict, codeInProgress, true
 	case errors.Is(err, durable.ErrPlainDetachBusy):
 		return http.StatusConflict, "plain_detach_busy", true
 	case errors.Is(err, storage.ErrPrecopyUnknown):

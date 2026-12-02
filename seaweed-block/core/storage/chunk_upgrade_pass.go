@@ -164,6 +164,14 @@ func newUpgradePass(dir string, epoch, chunks uint64, pages upgradePassPages, co
 		cur: c, next: c.Next, wt: c.Next, rew: noRewind, done: c.Next == chunks}, nil
 }
 
+// progress is the pass's work and whether it has ended: the chunks compared
+// (persisted, plus those since the persisted cursor), and the chunks it walks.
+func (p *upgradePass) progress() (compared, total uint64, done bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.cur.Compared + p.pending, p.chunks, p.done
+}
+
 // Admit answers a request that needs every chunk's hash known: nil once the
 // pass has ended, else the typed refusal with its progress.
 func (p *upgradePass) Admit() error {

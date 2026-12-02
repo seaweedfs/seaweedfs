@@ -1,0 +1,183 @@
+package storage
+
+import (
+	"context"
+	"crypto/sha256"
+	"log"
+	"os"
+	"path/filepath"
+	"time"
+
+	"github.com/seaweedfs/seaweed-block/core/chunkkernel"
+)
+
+// The upgrade compare pass in a running layer. After a v1.0 store's upgrade
+// with no clean-stop seed every whole local chunk is unknown; the attach runs
+// the pass (chunk_upgrade_pass.go), which compares each with HEAD and
+// persists its cursor as it goes. A stop never waits for it: the next attach
+// resumes at the persisted cursor. Until it has ended, every request that
+// seals or publishes (a cut, a snapshot, a backup, a sealing detach) is
+// refused with ErrUpgradePassInProgress, which carries the progress, and the
+// pass runs at full rate from then on.
+
+// UpgradePassStatus is the pass's state as holder status reports it: none
+// (the store needs no pass), seeded (a clean-stop seed made every chunk
+// known at the upgrade), running, done, or failed (Outcome says why).
+// Compared counts the chunks the pass found unknown and compared; Total is
+// the chunks it walks. It is carried across a stop by the pass's cursor.
+type UpgradePassStatus struct {
+	State    string
+	Compared uint64
+	Total    uint64
+	Outcome  string `json:",omitempty"`
+}
+
+// startUpgradePass decides the pass at attach and starts it when work
+// remains: a persisted cursor resumes it (or reports it done); with no cursor
+// it starts only if the record holds an unknown chunk. upgradedNow says the
+// store was upgraded by this attach (for the seeded state). Owner: the
+// layer's attach; the pass runs on the layer's context and wait group.
+func (l *chunkLayerImpl) startUpgradePass(upgradedNow bool) error {
+	sh := l.shadow
+	if sh == nil || !sh.v11 {
+		return nil
+	}
+	dir := chunkRecordDir(l.s.path)
+	_, epoch := l.s.ChunkStateMarker()
+	_, statErr := os.Stat(filepath.Join(dir, upgradePassCursorName))
+	if statErr != nil && !os.IsNotExist(statErr) {
+		return statErr
+	}
+	if os.IsNotExist(statErr) && !sh.anyUnknown() {
+		state := "none"
+		if upgradedNow && l.cfg.CleanStop != nil {
+			state = "seeded"
+		}
+		l.stMu.Lock()
+		l.passStatus = UpgradePassStatus{State: state, Total: l.numChunks}
+		l.stMu.Unlock()
+		return nil
+	}
+	p, err := newUpgradePass(dir, epoch, l.numChunks, sh.rec, l.upgradeCompare)
+	if err != nil {
+		return err
+	}
+	l.stMu.Lock()
+	l.pass = p
+	l.stMu.Unlock()
+	if p.Admit() == nil {
+		return nil // ended before this attach
+	}
+	if d := upgradePassTestInterval; d > 0 {
+		p.interval = d
+	}
+	if n := upgradePassTestPersistEvery; n > 0 {
+		p.persistEvery = n
+	}
+	l.wg.Add(1)
+	go func() {
+		defer l.wg.Done()
+		err := p.Run(l.ctx)
+		if err != nil && l.ctx.Err() != nil {
+			// A stop: the pages of every chunk compared so far are written
+			// through and the cursor persisted (at most persistEvery chunks
+			// of work), so the next attach resumes there. The stop waits
+			// for this, never for the rest of the pass.
+			if err := p.advance(); err != nil {
+				log.Printf("level=WARN storage: upgrade compare pass: cursor at stop: %v", err)
+			}
+			return
+		}
+		if err != nil {
+			l.stMu.Lock()
+			l.passErr = err
+			l.stMu.Unlock()
+			log.Printf("level=WARN storage: upgrade compare pass stopped: %v", err)
+		}
+	}()
+	return nil
+}
+
+// upgradePassTestInterval, set by tests only, slows the pass (a pause between
+// chunks) so a test can act while it runs; upgradePassTestPersistEvery
+// persists its cursor more often; upgradeCompareTestHook sees each chunk the
+// pass compares.
+var (
+	upgradePassTestInterval     time.Duration
+	upgradePassTestPersistEvery uint64
+	upgradeCompareTestHook      func(idx uint64)
+)
+
+// upgradeCompare compares one chunk with HEAD for the pass: an unknown local
+// chunk is read and hashed, and its record takes the hash (and HEAD's
+// publication when HEAD names that hash), the same transitions a cut's
+// compare makes. It reports whether the chunk was unknown.
+func (l *chunkLayerImpl) upgradeCompare(_ context.Context, idx uint64) (bool, error) {
+	sh := l.shadow
+	if sh == nil || sh.rec.Kind(idx) != chunkkernel.Unknown {
+		return false, nil
+	}
+	l.stMu.Lock()
+	absent := l.absent[idx]
+	version := l.chunkVersion(idx)
+	base := l.cutBaseLocked(map[uint64]bool{idx: true})
+	l.stMu.Unlock()
+	if absent {
+		return false, nil // not local: nothing to compare
+	}
+	if h := upgradeCompareTestHook; h != nil {
+		h(idx)
+	}
+	data, err := l.readChunk(idx)
+	if err != nil {
+		return false, err
+	}
+	c := capturedChunk{idx: idx, version: version, data: data, sum: sha256.Sum256(data), zero: isAllZero(data)}
+	sh.hashed(c, func() uint64 { return l.chunkVersion(idx) }, base)
+	return true, nil
+}
+
+// admitUpgradePass refuses a request that seals or publishes while the pass
+// has not ended (typed, with its progress) and hurries the pass from then on.
+func (l *chunkLayerImpl) admitUpgradePass() error {
+	l.stMu.Lock()
+	p := l.pass
+	l.stMu.Unlock()
+	if p == nil {
+		return nil
+	}
+	err := p.Admit()
+	if err != nil {
+		l.passHurry.Do(func() { _ = p.Hurry() }) // released never: the pass ends
+	}
+	return err
+}
+
+// upgradePassStatusLocked is the pass's status for Stats. Caller holds stMu.
+func (l *chunkLayerImpl) upgradePassStatusLocked() UpgradePassStatus {
+	if l.pass == nil {
+		return l.passStatus
+	}
+	compared, total, done := l.pass.progress()
+	st := UpgradePassStatus{State: "running", Compared: compared, Total: total}
+	switch {
+	case l.passErr != nil:
+		st.State, st.Outcome = "failed", l.passErr.Error()
+	case done:
+		st.State = "done"
+	}
+	return st
+}
+
+// anyUnknown reports whether the record holds an unknown chunk (O(S), once
+// at attach).
+func (s *chunkRecordShadow) anyUnknown() bool {
+	s.rec.mu.Lock()
+	defer s.rec.mu.Unlock()
+	for _, code := range s.rec.kinds {
+		if kindByCode[code] == chunkkernel.Unknown {
+			return true
+		}
+	}
+	return false
+}
