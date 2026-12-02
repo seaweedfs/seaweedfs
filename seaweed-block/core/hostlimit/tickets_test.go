@@ -510,12 +510,20 @@ func TestOneStalledTicketCostsOneSkipNotEveryHandoff(t *testing.T) {
 	if len(log) < 6 {
 		t.Fatalf("only %d admissions in 10 s", len(log))
 	}
+	// A hand-off that paid the stalled ticket's skip idles at least the skip
+	// window after the release; scheduling and the workers' poll idle far less,
+	// even on a loaded host. So the bound is the skip window itself, not a
+	// fixed fraction of it.
+	gaps := make([]time.Duration, 0, len(log))
+	for i := 1; i < len(log); i++ {
+		gaps = append(gaps, log[i].at.Sub(log[i-1].done).Round(time.Millisecond))
+	}
 	for i := 1; i < len(log); i++ {
 		if log[i].due <= log[i-1].due {
 			t.Fatalf("admissions out of due order at %d", i)
 		}
-		if gap := log[i].at.Sub(log[i-1].done); gap > 200*time.Millisecond {
-			t.Fatalf("hand-off %d idled %s after the release; one stalled ticket must not cost every hand-off a skip (%s)", i, gap.Round(time.Millisecond), skip)
+		if gap := log[i].at.Sub(log[i-1].done); gap >= skip {
+			t.Fatalf("hand-off %d idled %s after the release, at least the skip window (%s): one stalled ticket must not cost every hand-off a skip (hand-off gaps %v)", i, gap.Round(time.Millisecond), skip, gaps)
 		}
 	}
 }
