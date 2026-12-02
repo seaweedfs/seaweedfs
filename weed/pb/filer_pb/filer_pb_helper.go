@@ -49,6 +49,7 @@ func (entry *Entry) MarkPrefixObject() {
 		// No type bit but the directory's: a copied symlink landing on a
 		// directory would otherwise make a mount show it as a regular file.
 		entry.Attributes.FileMode = entry.Attributes.FileMode&^uint32(os.ModeType) | uint32(os.ModeDir) | 0111
+		entry.Attributes.SymlinkTarget = ""
 	}
 	if entry.Extended == nil {
 		entry.Extended = make(map[string][]byte)

@@ -930,6 +930,7 @@ func (f *Filer) ensureParentDirectoryEntry(ctx context.Context, entry *Entry, di
 		// A promoted symlink keeps no type bit but the directory's: with both,
 		// a mount shows the directory as a regular file.
 		dirEntry.Attr.Mode = os.ModeDir | dirEntry.Attr.Mode&restorableModeBits | 0111
+		dirEntry.Attr.SymlinkTarget = ""
 		// Expiring the entry now deletes the directory row and strands the keys under
 		// it, so the prefix object gives up its lazy TTL. The lifecycle worker still
 		// expires it, through the delete that leaves the directory behind.

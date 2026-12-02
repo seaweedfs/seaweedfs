@@ -94,4 +94,7 @@ func TestMarkPrefixObjectDropsOtherTypeBits(t *testing.T) {
 	if mode := os.FileMode(entry.Attributes.FileMode); mode != os.ModeDir|0771 {
 		t.Errorf("FileMode = %v, want %v", mode, os.ModeDir|0771)
 	}
+	if target := entry.Attributes.SymlinkTarget; target != "" {
+		t.Errorf("SymlinkTarget = %q, want none on a directory", target)
+	}
 }

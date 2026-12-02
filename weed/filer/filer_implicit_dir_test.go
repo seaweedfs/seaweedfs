@@ -152,5 +152,6 @@ func TestPromotedSymlinkIsPlainDirectory(t *testing.T) {
 	promoted, err := stub.FindEntry(ctx, link.FullPath)
 	require.NoError(t, err)
 	assert.Equal(t, os.ModeDir|0o771, promoted.Mode)
+	assert.Empty(t, promoted.SymlinkTarget)
 	assert.Equal(t, []byte("true"), promoted.Extended[s3_constants.SeaweedFSPrefixObject])
 }
