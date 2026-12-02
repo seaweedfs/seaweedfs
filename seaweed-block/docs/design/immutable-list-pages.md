@@ -5,6 +5,25 @@ HEAD CAS and cleaning exclusion. It is dormant: no cut/restore/delete driver
 calls the producer or consumer yet, and no automatic cleaner policy changes.
 This is not the final format declaration or the complete V8 producer wiring.
 
+The ProducerSeam r1 encoding reserves four pending-chain slots in HEAD:
+existing `list` plus `lists`, an optional array of at most three `ListCursor`
+values. New v1.1 volumes leave `lists` empty (canonical JSON omits it).
+Every additional cursor passes the existing context/reference checks; no Ref
+may repeat within the array or across `list` and `lists`. Version 0 refuses
+this field. Every existing HEAD transition preserves the array byte-for-byte,
+including the target identities, without consuming it or refusing serving.
+When reserved chains are present, the compatibility cleaner retains all list
+pages rather than interpreting their future ownership. Ordinary `list`
+continuation still works. No producer append, upload or handoff is enabled.
+
+The page format needs no additional field: a later chain extension prepends
+one page with Next naming the old head, the same kind/producer/generation and
+Pages increased by one. A cursor retains its first publishing generation,
+which may be below the enclosing HEAD generation. The kept commit slot is
+derived from the future producer protocol, not another durable field.
+Fixed-byte empty/three-cursor vectors, invalid-slot/reference controls, deep
+clone isolation and every existing HEAD-update cause pin this representation.
+
 Version 1 is compact canonical JSON with keys in this order:
 `version, volume_id, kind, producer, generation, pages, next?, target?, entries`.
 Each reference is `{hash, pages}`. A snapshot target is `{name, gen}`.
@@ -61,12 +80,12 @@ sequenceDiagram
     Consumer->>Store: tags -> current HEAD reachability -> conditional mark/delete
 ```
 
-HEAD has one optional `list` field, containing `ref`, `kind`, `producer`,
+HEAD has an active optional `list` field, containing `ref`, `kind`, `producer`,
 `generation`, and optional captured `target`. It is a serialized admission
 slot: a second outstanding chain is refused, never overwrites unfinished
 work. The slot is bounded and admitted only in version 1; a legacy encoding
-cannot carry it. This slot is for reviewing the chain integration, not an
-approval of final multi-producer queue capacity. The version remains 1;
+cannot carry it. The three reserved `lists` slots are not populated or consumed
+by this binary; their presence does not change the active slot admission. The version remains 1;
 all v1.1 fields belong to the final schema, never to `ext`.
 
 Pages are staged by the already-open snap session. The original base
