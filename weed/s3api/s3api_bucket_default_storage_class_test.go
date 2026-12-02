@@ -67,6 +67,9 @@ func TestRouting_BucketDefaultStorageClass(t *testing.T) {
 		{`<DefaultStorageClassConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><DefaultStorageClass>standard</DefaultStorageClass></DefaultStorageClassConfiguration>`, "InvalidStorageClass"},
 		{`<DefaultStorageClassConfiguration><DefaultStorageClass>`, "MalformedXML"},
 		{"", "MalformedXML"},
+		{`<DefaultStorageClassConfiguration><DefaultStorageClass>STANDARD</DefaultStorageClass></DefaultStorageClassConfiguration><DefaultStorageClassConfiguration/>`, "MalformedXML"},
+		{`<DefaultStorageClassConfiguration><DefaultStorageClass>STANDARD</DefaultStorageClass></DefaultStorageClassConfiguration>junk`, "MalformedXML"},
+		{`<DefaultStorageClassConfiguration><DefaultStorageClass>STANDARD</DefaultStorageClass></DefaultStorageClassConfiguration>` + strings.Repeat(" ", maxDefaultStorageClassBodySize), "MalformedXML"},
 	} {
 		rr := send(http.MethodPut, tc.body)
 		assert.Equal(t, http.StatusBadRequest, rr.Code, tc.body)

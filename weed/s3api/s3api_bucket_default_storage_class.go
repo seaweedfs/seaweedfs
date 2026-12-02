@@ -1,6 +1,7 @@
 package s3api
 
 import (
+	"bytes"
 	"encoding/xml"
 	"io"
 	"net/http"
@@ -30,12 +31,14 @@ func (s3a *S3ApiServer) PutBucketDefaultStorageClassHandler(w http.ResponseWrite
 	glog.V(3).Infof("PutBucketDefaultStorageClass %s", bucket)
 	defer util_http.CloseRequest(r)
 
-	if r.Body == nil || r.Body == http.NoBody {
+	body, err := readRequestBody(r, maxDefaultStorageClassBodySize)
+	if err != nil || len(body) == 0 {
 		s3err.WriteErrorResponse(w, r, s3err.ErrMalformedXML)
 		return
 	}
 	var config DefaultStorageClassConfiguration
-	if err := xml.NewDecoder(io.LimitReader(r.Body, maxDefaultStorageClassBodySize)).Decode(&config); err != nil {
+	dec := xml.NewDecoder(bytes.NewReader(body))
+	if err := dec.Decode(&config); err != nil || !xmlEndsCleanly(dec) {
 		s3err.WriteErrorResponse(w, r, s3err.ErrMalformedXML)
 		return
 	}
@@ -93,4 +96,26 @@ func (s3a *S3ApiServer) applyBucketDefaultStorageClass(h http.Header, bucket str
 		metadata[s3_constants.AmzStorageClass] = []byte(sc)
 	}
 	return errCode
+}
+
+// xmlEndsCleanly reports whether only whitespace, comments and processing instructions follow the decoded element.
+func xmlEndsCleanly(dec *xml.Decoder) bool {
+	for {
+		tok, err := dec.Token()
+		if err == io.EOF {
+			return true
+		}
+		if err != nil {
+			return false
+		}
+		switch t := tok.(type) {
+		case xml.Comment, xml.ProcInst:
+		case xml.CharData:
+			if len(bytes.TrimSpace(t)) != 0 {
+				return false
+			}
+		default:
+			return false
+		}
+	}
 }
