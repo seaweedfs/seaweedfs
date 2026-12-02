@@ -491,9 +491,7 @@ func readFile(ctx context.Context, filers filer_pb.FilerClient, filePath string)
 	if len(entry.Content) > 0 {
 		return entry.Content, nil
 	}
-	reader := filer.NewFileReader(filers, entry)
-	if closer, ok := reader.(io.Closer); ok {
-		defer closer.Close()
-	}
+	reader := filer.NewChunkStreamReaderFromLookup(ctx, filer.LookupFn(filers), entry.GetChunks())
+	defer reader.Close()
 	return io.ReadAll(reader)
 }

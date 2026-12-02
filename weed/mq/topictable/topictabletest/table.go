@@ -51,6 +51,8 @@ type Filer struct {
 	mu     sync.Mutex
 	chunks map[string][]byte
 	nextID int
+	// OnChunk runs before the volume server answers a read of a chunk
+	OnChunk func(fileID string)
 }
 
 // StartFiler starts an in-memory filer with a table bucket and namespace.
@@ -58,9 +60,14 @@ func StartFiler(t testing.TB) *Filer {
 	t.Helper()
 	f := &Filer{MemFiler: s3tablestest.Start(t), chunks: map[string][]byte{}}
 	volume := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fileID := strings.TrimPrefix(r.URL.Path, "/")
 		f.mu.Lock()
-		data, ok := f.chunks[strings.TrimPrefix(r.URL.Path, "/")]
+		data, ok := f.chunks[fileID]
+		hook := f.OnChunk
 		f.mu.Unlock()
+		if hook != nil {
+			hook(fileID)
+		}
 		if !ok {
 			http.NotFound(w, r)
 			return
@@ -103,6 +110,23 @@ func (f *Filer) create(t testing.TB, dir string, entry *filer_pb.Entry) {
 func (f *Filer) PutFile(t testing.TB, filePath string, data []byte) {
 	dir, name := util.FullPath(filePath).DirAndName()
 	f.create(t, dir, &filer_pb.Entry{Name: name, Content: data, Attributes: &filer_pb.FuseAttributes{FileSize: uint64(len(data)), Mtime: time.Now().Unix()}})
+}
+
+// PutChunked stores data at filePath as one chunk the volume server answers,
+// as a file too large to keep inline is.
+func (f *Filer) PutChunked(t testing.TB, filePath string, data []byte) {
+	t.Helper()
+	f.mu.Lock()
+	f.nextID++
+	fileID := fmt.Sprintf("7,%x01020304", f.nextID)
+	f.chunks[fileID] = data
+	f.mu.Unlock()
+	dir, name := util.FullPath(filePath).DirAndName()
+	f.create(t, dir, &filer_pb.Entry{
+		Name:       name,
+		Chunks:     []*filer_pb.FileChunk{{FileId: fileID, Size: uint64(len(data)), ModifiedTsNs: time.Now().UnixNano()}},
+		Attributes: &filer_pb.FuseAttributes{FileSize: uint64(len(data)), Mtime: time.Now().Unix()},
+	})
 }
 
 // PutTopicConf stores conf as t's topic.conf.

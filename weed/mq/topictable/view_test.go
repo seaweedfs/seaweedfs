@@ -2,6 +2,7 @@ package topictable_test
 
 import (
 	"context"
+	"path"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -15,6 +16,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/mq_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/schema_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables"
 	"github.com/seaweedfs/seaweedfs/weed/util/log_buffer"
 	"google.golang.org/protobuf/proto"
 )
@@ -333,6 +335,36 @@ func TestShortReadOpensOnlyTheFilesItNeeds(t *testing.T) {
 	opened.Store(0)
 	if got := read3(58); !slices.Equal(got, []int64{58, 59, 60}) || opened.Load() != 3 {
 		t.Errorf("3 rows from 58: %v, opening %d of 10 files, want 3", got, opened.Load())
+	}
+}
+
+// A view load reading a chunk-backed manifest from a stalled volume server
+// gives up at its caller's deadline.
+func TestViewLoadGivesUpOnAStalledChunk(t *testing.T) {
+	tb, _, _ := twoPartitionTable(t)
+	_, meta := tb.Load(t)
+	listPath := path.Join(s3tables.TablesPath, strings.TrimPrefix(meta.CurrentSnapshot().ManifestList, "s3://"))
+	dir, name := path.Split(listPath)
+	list := tb.Filer.Get(path.Clean(dir), name).Content
+	tb.Filer.PutChunked(t, listPath, list)
+
+	release := make(chan struct{})
+	t.Cleanup(func() { close(release) })
+	tb.Filer.OnChunk = func(string) { <-release }
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := topictable.NewTables(tb.Catalog, tb.Filer.FilerClient()).View(ctx, tb.Topic, tb.Ref, topictable.ViewRefresh)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("loaded a view whose manifest list never arrived")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("a view load outlived its deadline on a stalled chunk")
 	}
 }
 
