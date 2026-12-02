@@ -2,12 +2,15 @@ package shell
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"math"
+	"sort"
 	"time"
 
+	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/storage/types"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb"
@@ -108,6 +111,12 @@ func (c *commandVolumeTierUpload) Do(args []string, commandEnv *CommandEnv, writ
 		return
 	}
 
+	// Fail before any volume is marked read-only when -dest is missing or
+	// names a backend the master does not know about.
+	if err = validateTierUploadDestination(commandEnv, *dest); err != nil {
+		return err
+	}
+
 	vid := needle.VolumeId(*volumeId)
 
 	// volumeId is provided
@@ -115,26 +124,23 @@ func (c *commandVolumeTierUpload) Do(args []string, commandEnv *CommandEnv, writ
 		return doVolumeTierUpload(commandEnv, writer, *collection, vid, *dest, *keepLocalDatFile, *concurrency)
 	}
 
-	var diskType *types.DiskType
-	if disk != nil {
-		_diskType := types.ToDiskType(*disk)
-		diskType = &_diskType
-	}
-
 	// apply to all volumes in the collection
 	// reusing collectVolumeIdsForEcEncode for now
-	volumeIds, _, err := collectVolumeIdsForEcEncode(commandEnv, *collection, diskType, *fullPercentage, *quietPeriod, false)
+	volumeIds, _, err := collectVolumeIdsForEcEncode(commandEnv, *collection, tierUploadDiskType(*disk), *fullPercentage, *quietPeriod, false)
 	if err != nil {
 		return err
 	}
 	fmt.Printf("tier upload volumes: %v\n", volumeIds)
+	var errs []error
 	for _, vid := range volumeIds {
 		if err = doVolumeTierUpload(commandEnv, writer, *collection, vid, *dest, *keepLocalDatFile, *concurrency); err != nil {
-			return err
+			fmt.Fprintf(writer, "volume %d tier upload failed: %v\n", vid, err)
+			errs = append(errs, fmt.Errorf("volume %d: %w", vid, err))
+			continue
 		}
 	}
 
-	return nil
+	return errors.Join(errs...)
 }
 
 func doVolumeTierUpload(commandEnv *CommandEnv, writer io.Writer, collectionPattern string, vid needle.VolumeId, dest string, keepLocalDatFile bool, concurrency int) (err error) {
@@ -163,14 +169,21 @@ func doVolumeTierUpload(commandEnv *CommandEnv, writer io.Writer, collectionPatt
 		return fmt.Errorf("volume %d has no replicas in collection %s", vid, collection)
 	}
 
-	_, err = markVolumeReplicasWritable(context.Background(), commandEnv.option.GrpcDialOption, vid, existingLocations, false, false)
+	// Freeze the replicas for the upload. canDelete keeps deletes accepted so
+	// TTL expiry keeps draining the volume while it is being copied; without
+	// it every delete would fail until the volume server restarts.
+	marked, err := markTierUploadReplicasReadonly(context.Background(), commandEnv.option.GrpcDialOption, vid, existingLocations)
 	if err != nil {
+		restoreTierUploadReplicasWritable(commandEnv, vid, marked)
 		return fmt.Errorf("mark volume %d as readonly on %s: %v", vid, existingLocations[0].Url, err)
 	}
 
 	// copy the .dat file to remote tier
 	err = uploadDatToRemoteTier(commandEnv.option.GrpcDialOption, writer, vid, collection, existingLocations[0].ServerAddress(), dest, keepLocalDatFile, concurrency)
 	if err != nil {
+		// Nothing was detached from local disk yet, so every replica still
+		// holds a complete copy: reopen them all for writes.
+		restoreTierUploadReplicasWritable(commandEnv, vid, existingLocations)
 		return fmt.Errorf("copy dat file for volume %d on %s to %s: %v", vid, existingLocations[0].Url, dest, err)
 	}
 
@@ -187,11 +200,39 @@ func doVolumeTierUpload(commandEnv *CommandEnv, writer io.Writer, collectionPatt
 		fmt.Fprintf(writer, "replicate remote volume %d metadata from %s to %s\n", vid, existingLocations[0].Url, location.Url)
 		err = replicateVolumeToServer(context.Background(), commandEnv.option.GrpcDialOption, writer, vid, existingLocations[0].ServerAddress(), location.ServerAddress(), "", 0)
 		if err != nil {
+			// The source replica is now backed by the remote object and must
+			// stay read-only. This replica and the ones after it still hold
+			// complete local copies, so reopen them for writes.
+			restoreTierUploadReplicasWritable(commandEnv, vid, existingLocations[i:])
 			return fmt.Errorf("replicate volume %d from %s to %s: %v", vid, existingLocations[0].Url, location.Url, err)
 		}
 	}
 
 	return nil
+}
+
+// markTierUploadReplicasReadonly freezes each replica while still accepting
+// deletes (canDelete), returning the ones that took the mark so a failure can
+// roll back exactly those.
+func markTierUploadReplicasReadonly(ctx context.Context, grpcDialOption grpc.DialOption, volumeId needle.VolumeId, locations []wdclient.Location) (marked []wdclient.Location, err error) {
+	for _, location := range locations {
+		if err = markVolumeState(ctx, grpcDialOption, volumeId, location.ServerAddress(), false, true, false); err != nil {
+			return
+		}
+		marked = append(marked, location)
+	}
+	return
+}
+
+// restoreTierUploadReplicasWritable reopens replicas frozen by
+// markTierUploadReplicasReadonly after a failed upload. Failures are logged,
+// not returned, so the original error reaches the caller.
+func restoreTierUploadReplicasWritable(commandEnv *CommandEnv, volumeId needle.VolumeId, locations []wdclient.Location) {
+	for _, location := range locations {
+		if markErr := markVolumeState(context.Background(), commandEnv.option.GrpcDialOption, volumeId, location.ServerAddress(), true, false, false); markErr != nil {
+			glog.Errorf("mark volume %d as writable on %s: %v", volumeId, location.Url, markErr)
+		}
+	}
 }
 
 // collectVolumeTierUploadLocations lists the replica locations of a volume,
@@ -220,6 +261,69 @@ func collectVolumeTierUploadLocations(topoInfo *master_pb.TopologyInfo, vid need
 		}
 	})
 	return append(tiered, local...)
+}
+
+// tierUploadDiskType maps the -disk flag to the batch selector's disk filter.
+// An empty flag must return nil ("any disk"): flag.String always yields a
+// non-nil pointer, and ToDiskType("") is the hdd type, so treating "" as a
+// filter would silently restrict the batch to hard drives.
+func tierUploadDiskType(disk string) *types.DiskType {
+	if disk == "" {
+		return nil
+	}
+	diskType := types.ToDiskType(disk)
+	return &diskType
+}
+
+// validateTierUploadDestination rejects an empty -dest or one the master does
+// not have a storage backend for, before any volume is marked read-only. The
+// volume server resolves the name against its own backend table, which the
+// master distributes from the same configuration, so the master's list is the
+// authoritative check available to the shell.
+func validateTierUploadDestination(commandEnv *CommandEnv, dest string) error {
+	if dest == "" {
+		return fmt.Errorf("-dest is required, e.g. -dest=s3.default")
+	}
+	var backends []*master_pb.StorageBackend
+	err := commandEnv.MasterClient.WithClient(context.Background(), false, func(client master_pb.SeaweedClient) error {
+		resp, err := client.GetMasterConfiguration(context.Background(), &master_pb.GetMasterConfigurationRequest{})
+		if err != nil {
+			return err
+		}
+		backends = resp.GetStorageBackends()
+		return nil
+	})
+	if err != nil {
+		return fmt.Errorf("list storage backends from master: %v", err)
+	}
+	names := tierUploadBackendNames(backends)
+	if !names[dest] {
+		configured := make([]string, 0, len(names))
+		for name := range names {
+			configured = append(configured, name)
+		}
+		sort.Strings(configured)
+		return fmt.Errorf("unknown tier destination %q; configured storage backends: %v", dest, configured)
+	}
+	return nil
+}
+
+// tierUploadBackendNames expands the master's storage backend list into the
+// destination names the volume server accepts, mirroring how
+// backend.LoadFromPbStorageBackends registers "type.id" plus a bare "type"
+// alias for the "default" id.
+func tierUploadBackendNames(backends []*master_pb.StorageBackend) map[string]bool {
+	names := make(map[string]bool)
+	for _, b := range backends {
+		if b == nil || b.Type == "" {
+			continue
+		}
+		names[b.Type+"."+b.Id] = true
+		if b.Id == "default" {
+			names[b.Type] = true
+		}
+	}
+	return names
 }
 
 func uploadDatToRemoteTier(grpcDialOption grpc.DialOption, writer io.Writer, volumeId needle.VolumeId, collection string, sourceVolumeServer pb.ServerAddress, dest string, keepLocalDatFile bool, concurrency int) error {

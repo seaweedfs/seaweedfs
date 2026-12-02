@@ -6,6 +6,7 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
+	"github.com/seaweedfs/seaweedfs/weed/storage/types"
 )
 
 func tierUploadTopo(nodes map[string]*master_pb.VolumeInformationMessage) *master_pb.TopologyInfo {
@@ -52,5 +53,50 @@ func TestCollectVolumeTierUploadLocationsFiltersCollection(t *testing.T) {
 	})
 	if locations := collectVolumeTierUploadLocations(topo, needle.VolumeId(1), "c", io.Discard); len(locations) != 1 || locations[0].Url != "n1" {
 		t.Fatalf("want only n1, got %+v", locations)
+	}
+}
+
+// An unset -disk must not become an hdd-only filter: flag.String always
+// returns a non-nil pointer and ToDiskType("") is the hdd type.
+func TestTierUploadDiskTypeEmptyMeansAnyDisk(t *testing.T) {
+	if got := tierUploadDiskType(""); got != nil {
+		t.Fatalf("want nil disk filter for empty -disk, got %v", *got)
+	}
+}
+
+func TestTierUploadDiskType(t *testing.T) {
+	for disk, want := range map[string]types.DiskType{
+		"hdd":     types.HardDriveType,
+		"ssd":     types.SsdType,
+		"nvme":    types.NvmeType,
+		"archive": types.DiskType("archive"),
+	} {
+		got := tierUploadDiskType(disk)
+		if got == nil || *got != want {
+			t.Fatalf("tierUploadDiskType(%q) = %v, want %q", disk, got, want)
+		}
+	}
+}
+
+// The destination check must accept exactly the names the volume server can
+// resolve: every "type.id" pair plus the bare type alias for id "default".
+func TestTierUploadBackendNames(t *testing.T) {
+	backends := []*master_pb.StorageBackend{
+		{Type: "s3", Id: "default"},
+		{Type: "s3", Id: "telegram"},
+		{Type: "azure", Id: "archive"},
+		nil,
+		{Type: "", Id: "broken"},
+	}
+	names := tierUploadBackendNames(backends)
+	for _, want := range []string{"s3.default", "s3", "s3.telegram", "azure.archive"} {
+		if !names[want] {
+			t.Fatalf("want backend name %q accepted, got %v", want, names)
+		}
+	}
+	for _, unwanted := range []string{"azure", "s3.", "telegram", "broken.x"} {
+		if names[unwanted] {
+			t.Fatalf("backend name %q must not be accepted, got %v", unwanted, names)
+		}
 	}
 }
