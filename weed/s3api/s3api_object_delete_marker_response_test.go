@@ -227,16 +227,20 @@ func TestGetHeadDeleteMarkerConditionalMiss(t *testing.T) {
 	}
 }
 
+// The routed delete runs on the key's owner even when the gateway's own filer
+// has not seen the marker yet.
 func TestDeleteNullDeleteMarker(t *testing.T) {
-	const older = "67127da8ee8502364d1a8a3dc0e500e4"
+	const newer, older = "67127da8ee8502364d1a8a3dc0e500e4", "67127db000000000000000000000000a"
 	for _, tc := range []struct {
-		name          string
-		routed, prior bool
+		name                     string
+		routed, batchPath, prior bool
 	}{
-		{"lock path, prior version", false, true},
-		{"lock path, marker only", false, false},
-		{"routed, prior version", true, true},
-		{"routed, marker only", true, false},
+		{"lock path, prior versions", false, false, true},
+		{"lock path, marker only", false, false, false},
+		{"routed, prior versions", true, false, true},
+		{"routed, marker only", true, false, false},
+		{"routed batch path, prior versions", true, true, true},
+		{"routed batch path, marker only", true, true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := &memCompleteFiler{entries: map[string]map[string]*filer_pb.Entry{}}
@@ -249,25 +253,35 @@ func TestDeleteNullDeleteMarker(t *testing.T) {
 				s3_constants.ExtVersionIdKey:    []byte("null"),
 			}})
 			if tc.prior {
-				f.put("/buckets/b/o.versions", &filer_pb.Entry{Name: "v_" + older, Attributes: &filer_pb.FuseAttributes{Mtime: 784111700}, Extended: map[string][]byte{
-					s3_constants.ExtVersionIdKey: []byte(older),
-				}})
+				for _, id := range []string{newer, older} {
+					f.put("/buckets/b/o.versions", &filer_pb.Entry{Name: "v_" + id, Attributes: &filer_pb.FuseAttributes{Mtime: 784111700}, Extended: map[string][]byte{
+						s3_constants.ExtVersionIdKey: []byte(id),
+					}})
+				}
 			}
 			addr := startFakeFiler(t, f)
 			s3a := newPutTestServer(t, addr)
-			s3a.bucketConfigCache.Set("b", &BucketConfig{Name: "b", Versioning: s3_constants.VersioningSuspended})
 			if tc.routed {
-				s3a.objectWriteLockClient = cluster.NewLockClient(s3a.option.GrpcDialOption, addr)
+				stale := startFakeFiler(t, &memCompleteFiler{entries: map[string]map[string]*filer_pb.Entry{}})
+				s3a = newPutTestServer(t, stale)
+				s3a.objectWriteLockClient = cluster.NewLockClient(s3a.option.GrpcDialOption, stale)
 				s3a.objectWriteLockClient.SetRing([]pb.ServerAddress{addr}, 1)
 			}
+			s3a.bucketConfigCache.Set("b", &BucketConfig{Name: "b", Versioning: s3_constants.VersioningSuspended})
 
 			r := mux.SetURLVars(httptest.NewRequest(http.MethodDelete, "/b/o?versionId=null", nil), map[string]string{"bucket": "b", "object": "o"})
-			w := httptest.NewRecorder()
-			s3a.DeleteObjectHandler(w, r)
-
-			require.Equal(t, http.StatusNoContent, w.Code, w.Body.String())
-			require.Equal(t, "true", w.Header().Get(s3_constants.AmzDeleteMarker))
-			require.Equal(t, "null", w.Header().Get("x-amz-version-id"))
+			if tc.batchPath {
+				result, code := s3a.deleteVersionedObject(r, "b", "o", "null", s3_constants.VersioningSuspended)
+				require.Equal(t, s3err.ErrNone, code)
+				require.True(t, result.deleteMarker)
+				require.Equal(t, "null", result.versionId)
+			} else {
+				w := httptest.NewRecorder()
+				s3a.DeleteObjectHandler(w, r)
+				require.Equal(t, http.StatusNoContent, w.Code, w.Body.String())
+				require.Equal(t, "true", w.Header().Get(s3_constants.AmzDeleteMarker))
+				require.Equal(t, "null", w.Header().Get("x-amz-version-id"))
+			}
 			require.Nil(t, f.entries["/buckets/b/o.versions"]["v_null"])
 			versions := f.entries["/buckets/b"]["o.versions"]
 			if !tc.prior {
@@ -275,8 +289,8 @@ func TestDeleteNullDeleteMarker(t *testing.T) {
 				return
 			}
 			require.NotNil(t, versions)
-			require.Equal(t, older, string(versions.Extended[s3_constants.ExtLatestVersionIdKey]))
-			require.Equal(t, "v_"+older, string(versions.Extended[s3_constants.ExtLatestVersionFileNameKey]))
+			require.Equal(t, newer, string(versions.Extended[s3_constants.ExtLatestVersionIdKey]))
+			require.Equal(t, "v_"+newer, string(versions.Extended[s3_constants.ExtLatestVersionFileNameKey]))
 		})
 	}
 }

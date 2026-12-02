@@ -164,6 +164,15 @@ func (s3a *S3ApiServer) deleteVersionedObject(r *http.Request, bucket, object, v
 		}
 		var deleteErr error
 		if nullMarker {
+			// The marker was read from the key's owner, so it is deleted there.
+			if owner := s3a.routableWriteOwner(bucket, object); owner != "" {
+				var code s3err.ErrorCode
+				if result.logTsNs, code = s3a.routedDeleteSpecificVersion(owner, bucket, object, versionId, false, false, false, nil); code != s3err.ErrNone {
+					return result, code
+				}
+				result.versionId = versionId
+				return result, s3err.ErrNone
+			}
 			deleteErr = s3a.deleteVersionFile(r.Context(), bucket, s3_constants.NormalizeObjectKey(object), versionId, false)
 		} else {
 			deleteErr = s3a.deleteSpecificObjectVersion(r.Context(), bucket, object, versionId, false)
@@ -369,14 +378,21 @@ func (s3a *S3ApiServer) DeleteObjectHandler(w http.ResponseWriter, r *http.Reque
 					}
 				}
 				if versionId == "null" {
-					// A suspended delete's null marker lives under .versions; the lock
-					// path below deletes it and repoints the latest pointer past it.
-					nullMarker := false
+					var marker *filer_pb.Entry
+					var markerErr error
 					if errors.Is(vErr, filer_pb.ErrNotFound) {
-						marker, markerErr := s3a.nullDeleteMarkerEntry(bucket, object)
-						nullMarker = markerErr != nil || marker != nil
+						marker, markerErr = s3a.nullDeleteMarkerEntry(bucket, object)
 					}
-					if !nullMarker {
+					switch {
+					case markerErr != nil:
+						glog.Errorf("DeleteObjectHandler: failed to look up null delete marker for %s/%s: %v", bucket, object, markerErr)
+						deleteCode, deleteHandled = s3err.ErrInternalError, true
+					case marker != nil:
+						// A suspended delete's null marker is a .versions file.
+						deleteResult.deleteMarker = true
+						deleteResult.logTsNs, deleteCode = s3a.routedDeleteSpecificVersion(owner, bucket, object, versionId, false, bypass, false, ifMatch)
+						deleteHandled = true
+					default:
 						deleteResult.logTsNs, deleteCode, deleteHandled = s3a.routedDeleteNullVersion(owner, bucket, object, worm, bypass, false, ifMatch)
 					}
 				} else {
