@@ -78,16 +78,17 @@ var headReaders = map[string]string{
 	"core/frontend/chunkstore/snapshot_operation_cleanup.go deleteSnapshotOperations -> ReadHead": "absent or not-deleted HEAD refuses cleanup without deleting operation authority (TestSnapshotOperationCleanupRequiresDeletedHead)",
 	// above the chunk store: they read through the layout remote's GetHead, so an
 	// absent HEAD reaches them as ErrHeadAbsent, never as a zero HEAD (probe LayoutRemote)
-	"cmd/sw-block/chunk_b.go chunkShowContext -> ReadHead":               "found=false: prints a null head, including via the chunkShow wrapper (probe TestOpsChunk_AbsentVolume)",
-	"cmd/sw-block/chunk_b.go chunkSnapshots -> ReadHead":                 "refuses volume_not_found (probe TestOpsChunk_AbsentVolume)",
-	"core/frontend/durable/provider_chunk.go GetHead -> GetHead":         "ErrHeadAbsent from the layout remote (probe LayoutRemote)",
-	"core/frontend/durable/provider_chunk.go EachSegment -> GetHead":     "a remote without a segment read: ErrHeadAbsent from its GetHead, as GetHead (probe LayoutRemote)",
-	"core/frontend/durable/provider_chunk.go GetHeadRoot -> GetHeadRoot": "ErrHeadAbsent from the layout remote (probe LayoutRemote)",
-	"core/storage/chunk_head_belt.go confirmChunkHead -> GetHead":        "ErrHeadAbsent from the layout remote: not confirmed (probe LayoutRemote)",
-	"core/storage/chunk_head_belt.go confirmChunkHead -> GetHeadRoot":    "ErrHeadAbsent from the layout remote: not confirmed (probe LayoutRemote)",
-	"core/storage/chunk_head_belt.go readChunkHead -> GetHead":           "ErrHeadAbsent from the layout remote (probe LayoutRemote)",
-	"core/storage/chunk_head_belt.go readChunkHeadRoot -> GetHeadRoot":   "ErrHeadAbsent from the layout remote (probe LayoutRemote)",
-	"core/storage/chunk_layer.go readAttachHead -> GetHead":              "ErrHeadAbsent from the layout remote; its segment read (EachSegment) reads HEAD as GetHead does (headIdentityLocked) (probe LayoutRemote)",
+	"cmd/sw-block/chunk_b.go chunkShowContext -> ReadHead":                                   "found=false: prints a null head, including via the chunkShow wrapper (probe TestOpsChunk_AbsentVolume)",
+	"cmd/sw-block/chunk_b.go chunkSnapshots -> ReadHead":                                     "refuses volume_not_found (probe TestOpsChunk_AbsentVolume)",
+	"cmd/sw-block/catalog_snapshot_operation.go chunkAdmitCatalogSnapshotDelete -> ReadHead": "refuses volume_not_found before operation admission when HEAD is absent (probe TestSnapshotDeletePublicAbsentHeadRefuses)",
+	"core/frontend/durable/provider_chunk.go GetHead -> GetHead":                             "ErrHeadAbsent from the layout remote (probe LayoutRemote)",
+	"core/frontend/durable/provider_chunk.go EachSegment -> GetHead":                         "a remote without a segment read: ErrHeadAbsent from its GetHead, as GetHead (probe LayoutRemote)",
+	"core/frontend/durable/provider_chunk.go GetHeadRoot -> GetHeadRoot":                     "ErrHeadAbsent from the layout remote (probe LayoutRemote)",
+	"core/storage/chunk_head_belt.go confirmChunkHead -> GetHead":                            "ErrHeadAbsent from the layout remote: not confirmed (probe LayoutRemote)",
+	"core/storage/chunk_head_belt.go confirmChunkHead -> GetHeadRoot":                        "ErrHeadAbsent from the layout remote: not confirmed (probe LayoutRemote)",
+	"core/storage/chunk_head_belt.go readChunkHead -> GetHead":                               "ErrHeadAbsent from the layout remote (probe LayoutRemote)",
+	"core/storage/chunk_head_belt.go readChunkHeadRoot -> GetHeadRoot":                       "ErrHeadAbsent from the layout remote (probe LayoutRemote)",
+	"core/storage/chunk_layer.go readAttachHead -> GetHead":                                  "ErrHeadAbsent from the layout remote; its segment read (EachSegment) reads HEAD as GetHead does (headIdentityLocked) (probe LayoutRemote)",
 }
 
 // TestHeadReaders_Enumeration lists every HEAD reader in core/ and cmd/ from

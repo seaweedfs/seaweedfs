@@ -131,3 +131,169 @@ func TestSnapshotDeleteOfflineCLIUsesAtomicLogicalStep(t *testing.T) {
 		t.Fatalf("CLI did not use atomic unlink/intent: %+v %v", h, err)
 	}
 }
+
+func TestSnapshotDeletePublicOperationKeepsTargetAcrossRecreation(t *testing.T) {
+	ctx := context.Background()
+	mem := newMemChunkStore()
+	useMemChunkStore(t, mem)
+	v := cliVolume(t, mem, "v1", "daily")
+	cat, _ := chunkstore.NewBCatalog(mem, mem, defaultChunkPathCLI)
+	st, _ := cat.Store(v)
+	h, _, err := st.ReadHead(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := h.Snapshots["daily"]
+	target.Gen = h.Gen + 1
+	h.Version = layout.HeadVersion1
+	h.Snapshots["daily"] = target
+	if err = st.UpdateHead(ctx, h.Gen, h, layout.CauseCommit); err != nil {
+		t.Fatal(err)
+	}
+	args := cliArgs("snapshot-delete", volArgs("volume", v), []string{"--name", "daily", "--request-id", "delete-original"})
+	code, first, logs := runChunk(args...)
+	if code != 0 {
+		t.Fatalf("delete admission: %d %s %s", code, first, logs)
+	}
+	if !strings.Contains(logs, "delete-original") {
+		t.Fatalf("missing resumable identity: %s", logs)
+	}
+	h, _, err = st.ReadHead(ctx)
+	if err != nil || len(h.Snapshots) != 0 || h.List == nil {
+		t.Fatalf("logical delete: %+v %v", h, err)
+	}
+	replacement := target
+	replacement.Gen = h.Gen + 1
+	h.Snapshots = map[string]layout.Snapshot{"daily": replacement}
+	if err = st.UpdateHead(ctx, h.Gen, h, layout.CauseCommit); err != nil {
+		t.Fatal(err)
+	}
+	code, replay, logs := runChunk(args...)
+	if code != 0 || replay != first {
+		t.Fatalf("original reply changed: code=%d first=%s replay=%s logs=%s", code, first, replay, logs)
+	}
+	h, _, err = st.ReadHead(ctx)
+	if err != nil || h.Snapshots["daily"].Gen != replacement.Gen {
+		t.Fatalf("retry removed replacement: %+v %v", h, err)
+	}
+}
+
+func TestSnapshotDeletePublicNoWaitResumesSameAdmission(t *testing.T) {
+	ctx := context.Background()
+	mem := newMemChunkStore()
+	useMemChunkStore(t, mem)
+	v := cliVolume(t, mem, "v1", "daily")
+	cat, _ := chunkstore.NewBCatalog(mem, mem, defaultChunkPathCLI)
+	st, _ := cat.Store(v)
+	h, _, err := st.ReadHead(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap := h.Snapshots["daily"]
+	snap.Gen = h.Gen + 1
+	h.Version = layout.HeadVersion1
+	h.Snapshots["daily"] = snap
+	if err = st.UpdateHead(ctx, h.Gen, h, layout.CauseCommit); err != nil {
+		t.Fatal(err)
+	}
+	args := cliArgs("snapshot-delete", volArgs("volume", v), []string{"--name", "daily", "--request-id", "queued-delete"})
+	code, out, logs := runChunk(append(args, "--no-wait")...)
+	if code != 0 || !strings.Contains(out, `"operation_id":"queued-delete"`) {
+		t.Fatalf("admission: %d %s %s", code, out, logs)
+	}
+	after, _, err := st.ReadHead(ctx)
+	if err != nil || after.Gen != h.Gen+1 || len(after.Snapshots) != 1 {
+		t.Fatalf("no-wait executed: %+v %v", after, err)
+	}
+	op, found, err := st.ReadSnapshotOperation(ctx, "queued-delete", "delete")
+	if err != nil || !found || *op.TargetGeneration != snap.Gen {
+		t.Fatalf("missing durable target: %+v %v", op, err)
+	}
+	code, out, logs = runChunk(args...)
+	if code != 0 || !strings.Contains(out, `"gen":`) {
+		t.Fatalf("resume: %d %s %s", code, out, logs)
+	}
+	after, _, err = st.ReadHead(ctx)
+	if err != nil || len(after.Snapshots) != 0 || after.List == nil {
+		t.Fatalf("resume not logical: %+v %v", after, err)
+	}
+}
+
+func TestSnapshotDeletePublicAbsentHeadRefuses(t *testing.T) {
+	mem := newMemChunkStore()
+	useMemChunkStore(t, mem)
+	id, _ := layout.ParseVolumeID("00000000000000000000000000000001")
+	v := chunkstore.VolumeRef{Name: "missing", ID: id}
+	args := cliArgs("snapshot-delete", volArgs("volume", v), []string{"--name", "daily", "--request-id", "absent"})
+	code, out, _ := runChunk(args...)
+	if code != chunkExitFailed || chunkErrorOut(t, out).Code != "volume_not_found" {
+		t.Fatalf("absent HEAD accepted: %d %s", code, out)
+	}
+}
+
+func TestSnapshotDeletePublicRefusesUnstampedLegacyAndChangedIntent(t *testing.T) {
+	ctx := context.Background()
+	mem := newMemChunkStore()
+	useMemChunkStore(t, mem)
+	v := cliVolume(t, mem, "v1", "daily")
+	args := cliArgs("snapshot-delete", volArgs("volume", v), []string{"--name", "daily", "--request-id", "kept"})
+	code, out, _ := runChunk(args...)
+	if code != chunkExitFailed || chunkErrorOut(t, out).Code != "snapshot_generation_unavailable" || !chunkErrorOut(t, out).Retryable {
+		t.Fatalf("legacy target admitted: %d %s", code, out)
+	}
+	cat, _ := chunkstore.NewBCatalog(mem, mem, defaultChunkPathCLI)
+	st, _ := cat.Store(v)
+	h, _, err := st.ReadHead(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap := h.Snapshots["daily"]
+	snap.Gen = h.Gen + 1
+	h.Version = layout.HeadVersion1
+	h.Snapshots["daily"] = snap
+	if err = st.UpdateHead(ctx, h.Gen, h, layout.CauseCommit); err != nil {
+		t.Fatal(err)
+	}
+	code, out, _ = runChunk(append(args, "--no-wait")...)
+	if code != 0 {
+		t.Fatalf("admission: %d %s", code, out)
+	}
+	changed := cliArgs("snapshot-delete", volArgs("volume", v), []string{"--name", "other", "--request-id", "kept"})
+	code, out, _ = runChunk(changed...)
+	if code != chunkExitFailed || chunkErrorOut(t, out).Code != "operation_intent_conflict" || chunkErrorOut(t, out).Retryable {
+		t.Fatalf("changed intent accepted: %d %s", code, out)
+	}
+	h, _, err = st.ReadHead(ctx)
+	if err != nil || h.Snapshots["daily"].Gen != snap.Gen {
+		t.Fatalf("changed intent wrote HEAD: %+v %v", h, err)
+	}
+}
+
+func TestSnapshotDeletePublicInitiallyAbsentIsRetainedRefusal(t *testing.T) {
+	ctx := context.Background()
+	mem := newMemChunkStore()
+	useMemChunkStore(t, mem)
+	v := cliVolume(t, mem, "v1", "daily")
+	cat, _ := chunkstore.NewBCatalog(mem, mem, defaultChunkPathCLI)
+	st, _ := cat.Store(v)
+	h, _, err := st.ReadHead(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap := h.Snapshots["daily"]
+	snap.Gen = h.Gen + 1
+	h.Version = layout.HeadVersion1
+	h.Snapshots["daily"] = snap
+	if err = st.UpdateHead(ctx, h.Gen, h, layout.CauseCommit); err != nil {
+		t.Fatal(err)
+	}
+	args := cliArgs("snapshot-delete", volArgs("volume", v), []string{"--name", "absent", "--request-id", "missing-delete", "--no-wait"})
+	code, out, _ := runChunk(args...)
+	if code != chunkExitFailed || chunkErrorOut(t, out).Code != "not_found" {
+		t.Fatalf("absence reported accepted: %d %s", code, out)
+	}
+	op, found, err := st.ReadSnapshotOperation(ctx, "missing-delete", "delete")
+	if err != nil || !found || op.State != "refused" || *op.TargetGeneration != 0 {
+		t.Fatalf("absence not retained: %+v %v", op, err)
+	}
+}

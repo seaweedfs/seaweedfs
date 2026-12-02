@@ -205,17 +205,26 @@ func chunkSnapshots(args []string, stdout, stderr io.Writer) int {
 func chunkSnapshotDelete(args []string, stdout, stderr io.Writer) int {
 	c := newBCommand("snapshot-delete", 30*time.Second, stdout, stderr)
 	var vol volumeFlags
-	var name string
+	var name, requestID string
+	var noWait bool
 	c.bindVolume(&vol, "volume", "volume")
 	c.fs.StringVar(&name, "name", "", "snapshot name")
+	c.fs.StringVar(&requestID, "request-id", "", "stable identity for operation-based snapshot deletion; reuse on retry")
+	c.fs.BoolVar(&noWait, "no-wait", false, "persist the delete operation without executing it; requires --request-id")
 	var ref chunkstore.VolumeRef
 	return c.run(args, true, func() (err error) {
 		if name == "" {
 			return errors.New("--name is required")
 		}
+		if noWait && requestID == "" {
+			return errors.New("--no-wait requires --request-id")
+		}
 		ref, err = vol.ref("volume")
 		return err
 	}, func(ctx context.Context, cat *chunkstore.BCatalog) (any, error) {
+		if requestID != "" {
+			return chunkAdmitCatalogSnapshotDelete(ctx, cat, ref, requestID, name, noWait, stderr)
+		}
 		if _, err := cat.DeleteSnapshot(ctx, ref, name); err != nil {
 			return nil, err
 		}
