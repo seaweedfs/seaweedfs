@@ -254,6 +254,20 @@ func checkExt(version int, ext json.RawMessage) error {
 	return nil
 }
 
+// carriesManifestSizes reports whether h carries a v1.1 manifest size: its
+// CurrentBytes or any snapshot's ManifestBytes.
+func (h Head) carriesManifestSizes() bool {
+	if h.CurrentBytes != nil {
+		return true
+	}
+	for _, s := range h.Snapshots {
+		if s.ManifestBytes != nil {
+			return true
+		}
+	}
+	return false
+}
+
 // ErrNoNextPosition: a HEAD position with no room for a next LSN. No
 // commit produces it (Commit refuses); a HEAD that already carries one (an
 // older or broken writer) is still read, written by every other
@@ -266,6 +280,9 @@ func (h Head) check() error {
 	}
 	if err := checkExt(h.Version, h.Ext); err != nil {
 		return err
+	}
+	if h.Version == 0 && h.carriesManifestSizes() {
+		return fmt.Errorf("%w: a v1.0 HEAD carries v1.1 manifest sizes", ErrMalformed)
 	}
 	switch h.State {
 	case StateLive, StateDetached, StateDeleting, StateDeleted:

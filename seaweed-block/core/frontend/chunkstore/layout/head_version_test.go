@@ -102,19 +102,38 @@ func TestCommitRecordsTheManifestSize(t *testing.T) {
 	if err != nil || !changed {
 		t.Fatal(err)
 	}
-	sized := next.withManifestBytes("snap", u64(777))
+	sized := next.withManifestBytes("snap", u64(777), true)
 	if sized.Version != HeadVersion1 || sized.CurrentBytes == nil || *sized.CurrentBytes != 777 {
 		t.Fatalf("sized commit: %+v", sized)
 	}
 	if s := sized.Snapshots["snap"]; s.ManifestBytes == nil || *s.ManifestBytes != 777 {
 		t.Fatalf("the named snapshot's size: %+v", s)
 	}
-	unsized := next.withManifestBytes("snap", nil)
+	unsized := next.withManifestBytes("snap", nil, false)
 	if unsized.Version != 0 || unsized.CurrentBytes != nil || unsized.Snapshots["snap"].ManifestBytes != nil {
-		t.Fatalf("a commit that does not know the size: %+v", unsized)
+		t.Fatalf("a v1.0 commit, which writes no size: %+v", unsized)
+	}
+	// A v1.1 commit that does not know the size (an upgraded volume's first
+	// commit by change) is still version 1, with the size unknown.
+	unknown := next.withManifestBytes("snap", nil, true)
+	if unknown.Version != HeadVersion1 || unknown.CurrentBytes != nil || unknown.Snapshots["snap"].ManifestBytes != nil {
+		t.Fatalf("a v1.1 commit without a size: %+v", unknown)
+	}
+	// A v1.0 HEAD never carries a v1.1 size: Encode refuses one.
+	bad := unsized.clone()
+	bad.CurrentBytes = u64(5)
+	if _, err := bad.Encode(); !errors.Is(err, ErrMalformed) {
+		t.Fatalf("a version-0 HEAD with a manifest size encoded: %v", err)
+	}
+	badSnap := unsized.clone()
+	sn := badSnap.Snapshots["snap"]
+	sn.ManifestBytes = u64(5)
+	badSnap.Snapshots["snap"] = sn
+	if _, err := badSnap.Encode(); !errors.Is(err, ErrMalformed) {
+		t.Fatalf("a version-0 HEAD with a snapshot size encoded: %v", err)
 	}
 	// Written once: a later size never rewrites a snapshot's.
-	again := sized.withManifestBytes("snap", u64(999))
+	again := sized.withManifestBytes("snap", u64(999), true)
 	if s := again.Snapshots["snap"]; *s.ManifestBytes != 777 {
 		t.Fatalf("a snapshot's size was rewritten: %d", *s.ManifestBytes)
 	}
