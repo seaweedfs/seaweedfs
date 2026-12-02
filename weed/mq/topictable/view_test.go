@@ -245,6 +245,46 @@ func TestTimestampsReadBackAcrossTheirRange(t *testing.T) {
 	}
 }
 
+// A table rewritten into data files whose offset ranges overlap, one holding
+// 0-999 and 2000-2999 and another 1000-1999, still reads in offset order from
+// inside the overlap, each offset once, a read that stops early included.
+func TestReadAcrossFilesWhoseOffsetRangesOverlap(t *testing.T) {
+	f := topictabletest.StartFiler(t)
+	tb := topictabletest.NewTable(t, f, viewTopic, recordType)
+	a := topictable.PartitionName(viewTopic, partitionA)
+	at := func(from, to int64) (entries []*filer_pb.LogEntry) {
+		for offset := from; offset <= to; offset++ {
+			entries = append(entries, message(t, offset, day1))
+		}
+		return entries
+	}
+	tb.Append(t, map[string]int64{a: 3000},
+		topictabletest.File{Partition: a, Entries: append(at(0, 999), at(2000, 2999)...)},
+		topictabletest.File{Partition: a, Entries: at(1000, 1999)})
+	view := loadView(t, tb)
+	if files := view.Files(a); len(files) != 2 || files[0].MaxOffset != 2999 {
+		t.Fatalf("files %+v, want one spanning 0-2999", files)
+	}
+
+	got, pos := readAll(t, view.Partition(a), log_buffer.NewMessagePositionFromOffset(1000), 3000, 0)
+	want := make([]int64, 0, 2000)
+	for offset := int64(1000); offset < 3000; offset++ {
+		want = append(want, offset)
+	}
+	if !slices.Equal(offsetsOf(got), want) || pos.Offset != 3000 {
+		t.Fatalf("read %d offsets from 1000, first %v, position %d; want 1000..2999 in order", len(got), offsetsOf(got)[:min(5, len(got))], pos.Offset)
+	}
+
+	var first []int64
+	pos, done, err := view.Partition(a).Read(log_buffer.NewMessagePositionFromOffset(1500), 3000, 0, func(entry *filer_pb.LogEntry) (bool, error) {
+		first = append(first, entry.Offset)
+		return len(first) == 3, nil
+	})
+	if err != nil || !done || !slices.Equal(first, []int64{1500, 1501, 1502}) || pos.Offset != 1503 {
+		t.Fatalf("a read of 3 from 1500: %v, position %d, done %v, %v", first, pos.Offset, done, err)
+	}
+}
+
 func TestRawAndTombstoneRowsReadBackAsWritten(t *testing.T) {
 	f := topictabletest.StartFiler(t)
 	tb := topictabletest.NewTable(t, f, viewTopic, recordType)

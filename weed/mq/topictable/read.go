@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"iter"
 	"math/big"
 	"strconv"
 
@@ -66,19 +67,19 @@ func (p *PartitionView) Read(startPosition log_buffer.MessagePosition, endOffset
 		return eachLogEntryFn(entry)
 	}
 	done := false
-	for _, f := range p.view.Files(p.name) {
-		if f.MinOffset >= endOffset {
-			break
-		}
-		if !r.overlaps(f.MinOffset, f.MaxOffset, f.MinTsNs, f.MaxTsNs) {
-			continue
+	files := p.view.Files(p.name)
+	for i := 0; i < len(files) && !done && files[i].MinOffset < endOffset; {
+		// files whose offset ranges overlap, as a rewrite can leave them, are read together
+		group, last := []DataFile{}, files[i].MaxOffset
+		for ; i < len(files) && files[i].MinOffset <= last; i++ {
+			last = max(last, files[i].MaxOffset)
+			if f := files[i]; f.MinOffset < endOffset && r.overlaps(f.MinOffset, f.MaxOffset, f.MinTsNs, f.MaxTsNs) {
+				group = append(group, f)
+			}
 		}
 		var err error
-		if done, err = p.view.readDataFile(context.Background(), f, r, deliver); err != nil {
-			return startPosition, false, fmt.Errorf("read %s: %w", f.Path, err)
-		}
-		if done {
-			break
+		if done, err = p.view.readMerged(context.Background(), group, r, deliver); err != nil {
+			return startPosition, false, err
 		}
 	}
 	if r.offsetBased {
@@ -88,6 +89,73 @@ func (p *PartitionView) Read(startPosition log_buffer.MessagePosition, endOffset
 		return startPosition, done, nil
 	}
 	return log_buffer.NewMessagePosition(processedTsNs, -2), done, nil
+}
+
+// readMerged delivers the rows of files r wants in offset order, merging
+// those of files whose offset ranges overlap and passing over an offset a
+// second file holds again.
+func (v *View) readMerged(ctx context.Context, files []DataFile, r rowRange, deliver log_buffer.EachLogEntryFuncType) (bool, error) {
+	if len(files) == 1 {
+		done, err := v.readDataFile(ctx, files[0], r, deliver)
+		if err != nil {
+			return false, fmt.Errorf("read %s: %w", files[0].Path, err)
+		}
+		return done, nil
+	}
+	type stream struct {
+		path string
+		next func() (*filer_pb.LogEntry, bool)
+		head *filer_pb.LogEntry
+		err  error
+	}
+	streams := make([]*stream, 0, len(files))
+	advance := func(s *stream) error {
+		var ok bool
+		if s.head, ok = s.next(); !ok {
+			s.head = nil
+			if s.err != nil {
+				return fmt.Errorf("read %s: %w", s.path, s.err)
+			}
+		}
+		return nil
+	}
+	for _, f := range files {
+		s := &stream{path: f.Path}
+		next, stop := iter.Pull(func(yield func(*filer_pb.LogEntry) bool) {
+			_, s.err = v.readDataFile(ctx, f, r, func(entry *filer_pb.LogEntry) (bool, error) {
+				return !yield(entry), nil
+			})
+		})
+		defer stop()
+		s.next = next
+		if err := advance(s); err != nil {
+			return false, err
+		}
+		streams = append(streams, s)
+	}
+	delivered := int64(-1)
+	for {
+		var lowest *stream
+		for _, s := range streams {
+			if s.head != nil && (lowest == nil || s.head.Offset < lowest.head.Offset) {
+				lowest = s
+			}
+		}
+		if lowest == nil {
+			return false, nil
+		}
+		entry := lowest.head
+		if err := advance(lowest); err != nil {
+			return false, err
+		}
+		if entry.Offset == delivered {
+			continue
+		}
+		delivered = entry.Offset
+		if done, err := deliver(entry); err != nil || done {
+			return done, err
+		}
+	}
 }
 
 // rowRange is the rows a read wants.
