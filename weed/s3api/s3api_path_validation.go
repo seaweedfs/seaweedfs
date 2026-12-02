@@ -48,7 +48,7 @@ func hasPathSegmentQuery(rawQuery string) bool {
 // one and may accompany any of these.
 var operationSubresources = map[string]bool{
 	"accelerate": true, "acl": true, "analytics": true, "attributes": true,
-	"cors": true, "delete": true, "encryption": true, "intelligent-tiering": true,
+	"cors": true, "default-storage-class": true, "delete": true, "encryption": true, "intelligent-tiering": true,
 	"inventory": true, "legal-hold": true, "lifecycle": true, "list-type": true,
 	"location": true, "logging": true, "metrics": true, "notification": true,
 	"object-lock": true, "ownershipControls": true, "policy": true, "policyStatus": true,

@@ -43,6 +43,7 @@ var resourceList = []string{
 	"analytics",
 	"attributes",
 	"cors",
+	"default-storage-class",
 	"delete",
 	"encryption",
 	"intelligent-tiering",

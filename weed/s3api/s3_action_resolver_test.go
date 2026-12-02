@@ -289,6 +289,8 @@ func TestResolveS3Action_AdminBucketSubresources(t *testing.T) {
 		{"get ownershipControls", http.MethodGet, "ownershipControls", s3_constants.S3_ACTION_GET_BUCKET_OWNERSHIP_CONTROLS},
 		{"put ownershipControls", http.MethodPut, "ownershipControls", s3_constants.S3_ACTION_PUT_BUCKET_OWNERSHIP_CONTROLS},
 		{"delete ownershipControls", http.MethodDelete, "ownershipControls", s3_constants.S3_ACTION_PUT_BUCKET_OWNERSHIP_CONTROLS},
+		{"get default-storage-class", http.MethodGet, "default-storage-class", s3_constants.S3_ACTION_GET_BUCKET_DEFAULT_STORAGE_CLASS},
+		{"put default-storage-class", http.MethodPut, "default-storage-class", s3_constants.S3_ACTION_PUT_BUCKET_DEFAULT_STORAGE_CLASS},
 	}
 
 	for _, tt := range tests {
