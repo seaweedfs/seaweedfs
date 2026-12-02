@@ -68,7 +68,7 @@ func (b *MessageQueueBroker) retiredPartitionReader(ctx context.Context, t topic
 	if err != nil {
 		return nil, err
 	}
-	r, err := b.getOffsetRangeFromChunkMetadata(t, partition)
+	r, err := b.getOffsetRangeFromChunkMetadata(ctx, t, partition)
 	if err != nil {
 		return nil, fmt.Errorf("%s offsets: %w", dir, err)
 	}
@@ -117,7 +117,7 @@ func (b *MessageQueueBroker) listRetiredPartitions(ctx context.Context, t topic.
 		if err != nil {
 			return nil, err
 		}
-		r, err := b.getOffsetRangeFromChunkMetadata(t, p)
+		r, err := b.getOffsetRangeFromChunkMetadata(ctx, t, p)
 		if err != nil {
 			return nil, err
 		}

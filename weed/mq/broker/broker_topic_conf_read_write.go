@@ -348,7 +348,7 @@ func (b *MessageQueueBroker) assignNewGenerations(t topic.Topic, conf *mq_pb.Con
 func (b *MessageQueueBroker) initializePartitionOffsetFromExistingData(localPartition *topic.LocalPartition, t topic.Topic, partition topic.Partition) error {
 	var earliestOffset int64
 	err := localPartition.LogBuffer.InitializeOffsetFromExistingData(func() (int64, error) {
-		r, err := b.getOffsetRangeFromChunkMetadata(t, partition)
+		r, err := b.getOffsetRangeFromChunkMetadata(context.Background(), t, partition)
 		localPartition.Fence.NoteLogFileTime(r.NewestLogFileTime())
 		localPartition.LogBuffer.LastTsNs.Store(r.NewestTsNs())
 		var highWaterMark int64
@@ -363,13 +363,13 @@ func (b *MessageQueueBroker) initializePartitionOffsetFromExistingData(localPart
 }
 
 // getOffsetRangeFromChunkMetadata reads the offset range recorded on the partition's files.
-func (b *MessageQueueBroker) getOffsetRangeFromChunkMetadata(t topic.Topic, partition topic.Partition) (r mq.OffsetRange, err error) {
+func (b *MessageQueueBroker) getOffsetRangeFromChunkMetadata(ctx context.Context, t topic.Topic, partition topic.Partition) (r mq.OffsetRange, err error) {
 	if b.fca == nil {
 		return r, fmt.Errorf("filer client accessor not available")
 	}
 	err = b.fca.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
 		var scanErr error
-		r, scanErr = mq.ReadOffsetRange(context.Background(), client, topic.PartitionDir(t, partition))
+		r, scanErr = mq.ReadOffsetRange(ctx, client, topic.PartitionDir(t, partition))
 		return scanErr
 	})
 	return
